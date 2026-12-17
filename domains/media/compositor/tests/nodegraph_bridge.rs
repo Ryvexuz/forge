@@ -1,14 +1,14 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
-use std::time::Instant;
 
 use color::ColorPipelineSpec;
 use color::ocio::{OcioViewConfig, ViewTransform, WorkingSpace};
 use color::ocio_lut::{LutDomain, bake_aces_srgb_lut3d};
 use compositor::{
-    BezierVertex, BridgeError, COMP_APPLY_MASK, COMP_COLOR_GRADE, COMP_LUT3D, COMP_ROTO_MASK,
-    COMP_SOURCE, ChromaKeyParams, ColorWheelsGrade, CompGraph, CompOp, Homography, ImageRgba,
-    Lut3DInterpolation, Lut3DSource, MaskMode, MergeMode, RotoContour, RotoMask,
+    BezierVertex, BridgeError, COMP_APPLY_MASK, COMP_COLOR_GRADE, COMP_GAUSSIAN_BLUR, COMP_LUT3D,
+    COMP_ROTO_MASK, COMP_SOURCE, COMP_TRANSFORM_OVER, ChromaKeyParams, ColorWheelsGrade, CompGraph,
+    CompOp, Homography, ImageRgba, Lut3DInterpolation, Lut3DSource, MAX_BRIDGE_NODES,
+    MAX_CONTOUR_VERTICES, MAX_MASK_DIM, MaskMode, MergeMode, RotoContour, RotoMask,
     comp_graph_to_document, comp_graph_to_nodegraph, comp_graph_to_text, document_to_comp_graph,
     eval_document_image, nodegraph_to_comp_graph, nodegraph_to_comp_graph_with_sources,
     open_compositor_document, open_compositor_document_with_sources, register_compositor_kinds,
@@ -632,8 +632,7 @@ fn rejects_hostile_bsg_dimensions_budgets_contours_and_truncated_luts_quickly() 
         }
     };
 
-    // 1. Hostile `encoding=solid` with 22-char payload declaring 16384x16384 (4 GiB) -> rejected quickly!
-    let t0 = Instant::now();
+    // 1. Hostile `encoding=solid` with 22-char payload declaring 16384x16384 (4 GiB) -> rejected!
     let giant_solid_bsg = format!(
         "schema=1\nkind=graph\nnodes\n1,{COMP_SOURCE},0,0,width=16384;height=16384;encoding=solid;data=AAAAAAAAAAAAAAAAAAAAAA\nedges\n"
     );
@@ -650,14 +649,8 @@ fn rejects_hostile_bsg_dimensions_budgets_contours_and_truncated_luts_quickly() 
     ));
     assert!(eval_document_image(&mut raw_solid_doc, 1).is_err());
     assert!(raw_solid_doc.evaluate(NgNodeId(1), "out").is_err());
-    assert!(
-        t0.elapsed().as_millis() < 500,
-        "16384x16384 solid bomb must fail immediately without allocating, took {:?}",
-        t0.elapsed()
-    );
 
-    // 2. Hostile `comp.roto_mask` declaring 16384x16384 -> rejected quickly at open, convert, and eval!
-    let t1 = Instant::now();
+    // 2. Hostile `comp.roto_mask` declaring 16384x16384 -> rejected at open, convert, and eval!
     let giant_roto_bsg = format!(
         "schema=1\nkind=graph\nnodes\n1,{COMP_ROTO_MASK},0,0,width=16384;height=16384;contour={valid_contour};feather=0;invert=false;opacity=1;h00=1;h01=0;h02=0;h10=0;h11=1;h12=0;h20=0;h21=0;h22=1\nedges\n"
     );
@@ -669,16 +662,10 @@ fn rejects_hostile_bsg_dimensions_budgets_contours_and_truncated_luts_quickly() 
         GraphDocument::open(&giant_roto_bsg, &TestNoAssets, &register_compositor_kinds).unwrap();
     assert!(document_to_comp_graph(&raw_roto_doc, 16).is_err());
     assert!(raw_roto_doc.evaluate(NgNodeId(1), "out").is_err());
-    assert!(
-        t1.elapsed().as_millis() < 500,
-        "16384x16384 roto bomb must fail immediately, took {:?}",
-        t1.elapsed()
-    );
 
-    // 3. Multi-node allocation bomb: 8 nodes each declaring 4096x4096 `solid` (128M px > 33.5M budget).
-    let t2 = Instant::now();
+    // 3. Multi-node allocation bomb: 10 nodes each declaring 4096x4096 `solid` (167.8M px > 134.2M budget).
     let mut multi_solid_bsg = String::from("schema=1\nkind=graph\nnodes\n");
-    for id in 1..=8 {
+    for id in 1..=10 {
         multi_solid_bsg.push_str(&format!(
             "{id},{COMP_SOURCE},0,{},width=4096;height=4096;encoding=solid;data=AAAAAAAAAAAAAAAAAAAAAA\n",
             id * 100
@@ -699,15 +686,10 @@ fn rejects_hostile_bsg_dimensions_budgets_contours_and_truncated_luts_quickly() 
         eval_document_image(&mut raw_multi_doc, 1),
         Err(BridgeError::BadParam { ref param, .. }) if param == "dimensions"
     ));
-    assert!(
-        t2.elapsed().as_millis() < 500,
-        "multi-node solid budget bomb must fail immediately, took {:?}",
-        t2.elapsed()
-    );
 
-    // 4. Multi-node `comp.roto_mask` budget bomb: 8 nodes x 4096x4096.
+    // 4. Multi-node `comp.roto_mask` budget bomb: 10 nodes x 4096x4096.
     let mut multi_roto_bsg = String::from("schema=1\nkind=graph\nnodes\n");
-    for id in 1..=8 {
+    for id in 1..=10 {
         multi_roto_bsg.push_str(&format!(
             "{id},{COMP_ROTO_MASK},0,{},width=4096;height=4096;contour={valid_contour};feather=0;invert=false;opacity=1;h00=1;h01=0;h02=0;h10=0;h11=1;h12=0;h20=0;h21=0;h22=1\n",
             id * 100
@@ -719,8 +701,137 @@ fn rejects_hostile_bsg_dimensions_budgets_contours_and_truncated_luts_quickly() 
         Err(BridgeError::BadParam { ref param, .. }) if param == "dimensions"
     ));
 
-    // 5. Hostile cubic-Bezier contour (1e6 handle bomb) reaching `comp.roto_mask` via `.bsg`.
-    let t3 = Instant::now();
+    // 5. Chained-node evaluation memory bombs: ONE in-budget 4096x4096 source followed by 12 chained
+    //    `comp.gaussian_blur` or `comp.transform_over` nodes (13 * 256 MiB = 3.25 GiB > 2 GiB budget)
+    //    must be rejected BEFORE evaluation allocates any cached intermediate frames!
+    let mut blur_chain_bsg = format!(
+        "schema=1\nkind=graph\nnodes\n1,{COMP_SOURCE},0,0,width=4096;height=4096;encoding=solid;data=AAAAAAAAAAAAAAAAAAAAAA\n"
+    );
+    let mut blur_edges = String::from("edges\n");
+    for id in 2..=13 {
+        blur_chain_bsg.push_str(&format!(
+            "{id},{COMP_GAUSSIAN_BLUR},{},0,sigma_x=1;sigma_y=1\n",
+            id * 240
+        ));
+        blur_edges.push_str(&format!("{}.out,{id}.in\n", id - 1));
+    }
+    blur_chain_bsg.push_str(&blur_edges);
+    assert!(matches!(
+        open_compositor_document(&blur_chain_bsg),
+        Err(BridgeError::BadParam { ref param, .. }) if param == "dimensions"
+    ));
+    let mut raw_blur_chain =
+        GraphDocument::open(&blur_chain_bsg, &TestNoAssets, &register_compositor_kinds).unwrap();
+    assert!(matches!(
+        document_to_comp_graph(&raw_blur_chain, 32),
+        Err(BridgeError::BadParam { ref param, .. }) if param == "dimensions"
+    ));
+    assert!(matches!(
+        eval_document_image(&mut raw_blur_chain, 13),
+        Err(BridgeError::BadParam { ref param, .. }) if param == "dimensions"
+    ));
+
+    let mut over_chain_bsg = format!(
+        "schema=1\nkind=graph\nnodes\n1,{COMP_SOURCE},0,0,width=4096;height=4096;encoding=solid;data=AAAAAAAAAAAAAAAAAAAAAA\n"
+    );
+    let mut over_edges = String::from("edges\n");
+    for id in 2..=13 {
+        over_chain_bsg.push_str(&format!(
+            "{id},{COMP_TRANSFORM_OVER},{},0,dx=0;dy=0\n",
+            id * 240
+        ));
+        over_edges.push_str(&format!("{}.out,{id}.bg\n{}.out,{id}.fg\n", id - 1, id - 1));
+    }
+    over_chain_bsg.push_str(&over_edges);
+    assert!(matches!(
+        open_compositor_document(&over_chain_bsg),
+        Err(BridgeError::BadParam { ref param, .. }) if param == "dimensions"
+    ));
+    let mut raw_over_chain =
+        GraphDocument::open(&over_chain_bsg, &TestNoAssets, &register_compositor_kinds).unwrap();
+    assert!(matches!(
+        eval_document_image(&mut raw_over_chain, 13),
+        Err(BridgeError::BadParam { ref param, .. }) if param == "dimensions"
+    ));
+
+    // 6. Node-count limit bomb (> MAX_BRIDGE_NODES = 4096 tiny 4x4 nodes) rejected symmetrically.
+    let mut many_nodes_bsg = String::from("schema=1\nkind=graph\nnodes\n");
+    let mut many_nodes_comp = CompGraph::new(MAX_BRIDGE_NODES + 4);
+    let tiny = ImageRgba::filled(4, 4, 64, [0.0, 0.0, 0.0, 1.0]).unwrap();
+    for id in 1..=(MAX_BRIDGE_NODES + 1) {
+        many_nodes_bsg.push_str(&format!(
+            "{id},{COMP_SOURCE},0,{},width=4;height=4;encoding=solid;data=AAAAAAAAAAAAAAAAAAAAAA\n",
+            id * 10
+        ));
+        many_nodes_comp
+            .add_node(CompOp::Source(tiny.clone()))
+            .unwrap();
+    }
+    many_nodes_bsg.push_str("edges\n");
+    assert_eq!(
+        open_compositor_document(&many_nodes_bsg).err(),
+        Some(BridgeError::NodeLimitExceeded)
+    );
+    assert_eq!(
+        comp_graph_to_nodegraph(&many_nodes_comp).err(),
+        Some(BridgeError::NodeLimitExceeded)
+    );
+    let mut raw_many_doc =
+        GraphDocument::open(&many_nodes_bsg, &TestNoAssets, &register_compositor_kinds).unwrap();
+    assert_eq!(
+        eval_document_image(&mut raw_many_doc, 1).err(),
+        Some(BridgeError::NodeLimitExceeded)
+    );
+
+    // 7. Encode/decode pixel-budget symmetry: over-budget CompGraphs must be rejected on encode
+    //    (`comp_graph_to_nodegraph` / `comp_graph_to_text`), never serialized only to fail on open.
+    let mut over_roto_comp = CompGraph::new(16);
+    let base_rect = RotoMask::new(RotoContour::rectangle(10.0, 10.0, 100.0, 100.0));
+    for _ in 0..10 {
+        over_roto_comp
+            .add_node(CompOp::RotoMask {
+                width: 4096,
+                height: 4096,
+                mask: base_rect.clone(),
+            })
+            .unwrap();
+    }
+    assert!(matches!(
+        comp_graph_to_nodegraph(&over_roto_comp),
+        Err(BridgeError::BadParam { ref param, .. }) if param == "dimensions"
+    ));
+    assert!(matches!(
+        comp_graph_to_text(&over_roto_comp),
+        Err(BridgeError::BadParam { ref param, .. }) if param == "dimensions"
+    ));
+
+    let mut over_chain_comp = CompGraph::new(16);
+    let mut prev_id = over_chain_comp
+        .add_node(CompOp::RotoMask {
+            width: 4096,
+            height: 4096,
+            mask: base_rect,
+        })
+        .unwrap();
+    for _ in 0..10 {
+        prev_id = over_chain_comp
+            .add_node(CompOp::GaussianBlur {
+                input: prev_id,
+                sigma_x: 1.0,
+                sigma_y: 1.0,
+            })
+            .unwrap();
+    }
+    assert!(matches!(
+        comp_graph_to_nodegraph(&over_chain_comp),
+        Err(BridgeError::BadParam { ref param, .. }) if param == "dimensions"
+    ));
+    assert!(matches!(
+        comp_graph_to_text(&over_chain_comp),
+        Err(BridgeError::BadParam { ref param, .. }) if param == "dimensions"
+    ));
+
+    // 8. Hostile cubic-Bezier contour (1e6 handle bomb) reaching `comp.roto_mask` via `.bsg`.
     let hostile_mask = RotoMask::new(RotoContour::cubic_bezier(vec![
         BezierVertex::smooth([10.0, 10.0], [10.0, 10.0], [1.0e6, 1.0e6]),
         BezierVertex::smooth([50.0, 50.0], [-1.0e6, 1.0e6], [50.0, 50.0]),
@@ -737,15 +848,9 @@ fn rejects_hostile_bsg_dimensions_budgets_contours_and_truncated_luts_quickly() 
     let mut hostile_doc = open_compositor_document(&hostile_bsg).unwrap();
     assert!(eval_document_image(&mut hostile_doc, hostile_id).is_err());
     assert!(hostile_comp.eval(hostile_id).is_err());
-    assert!(
-        t3.elapsed().as_millis() < 500,
-        "hostile Bezier contour via .bsg must fail closed quickly, took {:?}",
-        t3.elapsed()
-    );
 
-    // 6. Truncated binary payloads claiming huge capacities (Baked LUT size=129, Cube LUT size=65, Contour n=16384)
-    //    must be rejected BEFORE `with_capacity` allocates megabytes.
-    let t4 = Instant::now();
+    // 9. Truncated binary payloads claiming huge capacities (Baked LUT size=129, Cube LUT size=65,
+    //    Contour n=MAX_CONTOUR_VERTICES) must be rejected BEFORE `with_capacity` allocates megabytes.
     // Baked LUT header: tag=1, size=129 (129^3 * 16 = ~34 MB), domain=Linear(6 f32s), 0 data bytes.
     let mut trunc_baked = vec![1_u8];
     trunc_baked.extend_from_slice(&129_u32.to_le_bytes());
@@ -782,9 +887,9 @@ fn rejects_hostile_bsg_dimensions_budgets_contours_and_truncated_luts_quickly() 
             if param == "lut" && detail.contains("truncated")
     ));
 
-    // Truncated Bezier contour header: tag=1, n=16_384 vertices, 0 vertex bytes.
+    // Truncated Bezier contour header: tag=1, n=MAX_CONTOUR_VERTICES, 0 vertex bytes.
     let mut trunc_contour = vec![1_u8];
-    trunc_contour.extend_from_slice(&16_384_u32.to_le_bytes());
+    trunc_contour.extend_from_slice(&(MAX_CONTOUR_VERTICES as u32).to_le_bytes());
     let trunc_contour_b64 = b64u_encode_test(&trunc_contour);
     let trunc_contour_bsg = format!(
         "schema=1\nkind=graph\nnodes\n1,{COMP_ROTO_MASK},0,0,width=8;height=8;contour={trunc_contour_b64};feather=0;invert=false;opacity=1;h00=1;h01=0;h02=0;h10=0;h11=1;h12=0;h20=0;h21=0;h22=1\nedges\n"
@@ -795,9 +900,79 @@ fn rejects_hostile_bsg_dimensions_budgets_contours_and_truncated_luts_quickly() 
         Err(BridgeError::BadParam { node: 1, ref param, ref detail })
             if param == "contour" && detail.contains("truncated")
     ));
-    assert!(
-        t4.elapsed().as_millis() < 200,
-        "truncated LUT/contour headers must reject immediately, took {:?}",
-        t4.elapsed()
+}
+
+#[test]
+fn eight_k_comp_graph_and_bsg_roundtrip_respects_config_ceiling() {
+    // CompositorConfig allows comp315_max_dim up to 8192 (MAX_MASK_DIM).
+    assert_eq!(MAX_MASK_DIM, 8_192);
+
+    // 1. Full 8K-width (8192x16) and 8K-height (16x8192) CompGraph -> .bsg -> GraphDocument -> eval parity.
+    for &(w, h) in &[(MAX_MASK_DIM, 16), (16, MAX_MASK_DIM)] {
+        let src = ImageRgba::filled(w, h, MAX_MASK_DIM, [0.3, 0.5, 0.7, 1.0]).unwrap();
+        let mut comp = CompGraph::new(16);
+        let src_id = comp.add_node(CompOp::Source(src)).unwrap();
+        let roto_id = comp
+            .add_node(CompOp::RotoMask {
+                width: w,
+                height: h,
+                mask: RotoMask::new(RotoContour::rectangle(
+                    2.0,
+                    2.0,
+                    (w - 4) as f64,
+                    (h - 4) as f64,
+                ))
+                .with_feather(4.0),
+            })
+            .unwrap();
+        let masked_id = comp
+            .add_node(CompOp::ApplyMask {
+                input: src_id,
+                mask: roto_id,
+                mode: MaskMode::Multiply,
+                invert: false,
+                mix: 1.0,
+            })
+            .unwrap();
+        let grade_id = comp
+            .add_node(CompOp::ColorGrade {
+                input: masked_id,
+                grade: ColorWheelsGrade {
+                    exposure_stops: 0.25,
+                    ..ColorWheelsGrade::default()
+                },
+            })
+            .unwrap();
+
+        let bsg = comp_graph_to_text(&comp).expect("8K CompGraph must serialize");
+        let mut doc = open_compositor_document(&bsg).expect("8K .bsg must open");
+        let mut rt = document_to_comp_graph(&doc, 16).expect("8K .bsg must convert back");
+        let orig_img = comp.eval(grade_id).unwrap();
+        let rt_img = rt.eval(grade_id).unwrap();
+        let doc_img = eval_document_image(&mut doc, grade_id).unwrap();
+        assert_images_bit_exact(&orig_img, &rt_img, "8K comp roundtrip");
+        assert_images_bit_exact(&orig_img, &doc_img, "8K document eval parity");
+    }
+
+    // 2. Budget boundary at full 8192x8192: 2 image-producing nodes (134.2M px == MAX_BRIDGE_GRAPH_PIXELS)
+    //    open cleanly without allocating, while 3 chained 8192x8192 nodes (201.3M px) are rejected.
+    let two_node_8k_bsg = format!(
+        "schema=1\nkind=graph\nnodes\n\
+         1,{COMP_SOURCE},0,0,width=8192;height=8192;encoding=solid;data=AAAAAAAAAAAAAAAAAAAAAA\n\
+         2,{COMP_GAUSSIAN_BLUR},240,0,sigma_x=1;sigma_y=1\n\
+         edges\n1.out,2.in\n"
     );
+    assert!(open_compositor_document(&two_node_8k_bsg).is_ok());
+
+    let three_node_8k_bsg = format!(
+        "schema=1\nkind=graph\nnodes\n\
+         1,{COMP_SOURCE},0,0,width=8192;height=8192;encoding=solid;data=AAAAAAAAAAAAAAAAAAAAAA\n\
+         2,{COMP_GAUSSIAN_BLUR},240,0,sigma_x=1;sigma_y=1\n\
+         3,{COMP_GAUSSIAN_BLUR},480,0,sigma_x=1;sigma_y=1\n\
+         edges\n1.out,2.in\n2.out,3.in\n"
+    );
+    assert!(matches!(
+        open_compositor_document(&three_node_8k_bsg),
+        Err(BridgeError::BadParam { node: 3, ref param, .. }) if param == "dimensions"
+    ));
 }

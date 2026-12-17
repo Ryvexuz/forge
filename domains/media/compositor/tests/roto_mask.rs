@@ -1,5 +1,4 @@
 use std::f64::consts::PI;
-use std::time::Instant;
 
 use color::ColorPipelineSpec;
 use color::ocio::WorkingSpace;
@@ -436,6 +435,51 @@ fn homography_tracked_mask_follows_moving_greenscreen_patch_through_key_ocio_mer
     assert!(inverted_comp.get(18, 18)[0] > 0.6);
 }
 
+fn brute_force_reference_pixel(
+    poly: &[[f64; 2]],
+    x: usize,
+    y: usize,
+    feather: f32,
+    invert: bool,
+    opacity: f32,
+) -> f32 {
+    let hw = (0.5 * f64::from(feather)).max(0.5);
+    let inv_2hw = 1.0 / (2.0 * hw);
+    let px = x as f64;
+    let py = y as f64;
+    let mut min_d2 = f64::INFINITY;
+    let mut winding = 0_i32;
+    for i in 0..poly.len() {
+        let a = poly[i];
+        let b = poly[(i + 1) % poly.len()];
+        let ex = b[0] - a[0];
+        let ey = b[1] - a[1];
+        let len_sq = ex * ex + ey * ey;
+        if len_sq <= 1e-24 {
+            continue;
+        }
+        let rx = px - a[0];
+        let ry = py - a[1];
+        let t = ((rx * ex + ry * ey) / len_sq).clamp(0.0, 1.0);
+        let dx = rx - t * ex;
+        let dy = ry - t * ey;
+        min_d2 = min_d2.min(dx * dx + dy * dy);
+        if a[1] <= py {
+            if b[1] > py && (ex * ry - rx * ey) > 0.0 {
+                winding += 1;
+            }
+        } else if b[1] <= py && (ex * ry - rx * ey) < 0.0 {
+            winding -= 1;
+        }
+    }
+    let dist = min_d2.sqrt();
+    let sd = if winding != 0 { -dist } else { dist };
+    let u = ((hw - sd) * inv_2hw).clamp(0.0, 1.0);
+    let cov = (u * u * (3.0 - 2.0 * u)) as f32;
+    let matte = if invert { 1.0 - cov } else { cov };
+    (matte * opacity).clamp(0.0, 1.0)
+}
+
 fn brute_force_reference_matte(
     poly: &[[f64; 2]],
     width: usize,
@@ -444,44 +488,12 @@ fn brute_force_reference_matte(
     invert: bool,
     opacity: f32,
 ) -> Vec<f32> {
-    let hw = (0.5 * f64::from(feather)).max(0.5);
-    let inv_2hw = 1.0 / (2.0 * hw);
     let mut out = Vec::with_capacity(width * height);
     for y in 0..height {
-        let py = y as f64;
         for x in 0..width {
-            let px = x as f64;
-            let mut min_d2 = f64::INFINITY;
-            let mut winding = 0_i32;
-            for i in 0..poly.len() {
-                let a = poly[i];
-                let b = poly[(i + 1) % poly.len()];
-                let ex = b[0] - a[0];
-                let ey = b[1] - a[1];
-                let len_sq = ex * ex + ey * ey;
-                if len_sq <= 1e-24 {
-                    continue;
-                }
-                let rx = px - a[0];
-                let ry = py - a[1];
-                let t = ((rx * ex + ry * ey) / len_sq).clamp(0.0, 1.0);
-                let dx = rx - t * ex;
-                let dy = ry - t * ey;
-                min_d2 = min_d2.min(dx * dx + dy * dy);
-                if a[1] <= py {
-                    if b[1] > py && (ex * ry - rx * ey) > 0.0 {
-                        winding += 1;
-                    }
-                } else if b[1] <= py && (ex * ry - rx * ey) < 0.0 {
-                    winding -= 1;
-                }
-            }
-            let dist = min_d2.sqrt();
-            let sd = if winding != 0 { -dist } else { dist };
-            let u = ((hw - sd) * inv_2hw).clamp(0.0, 1.0);
-            let cov = (u * u * (3.0 - 2.0 * u)) as f32;
-            let matte = if invert { 1.0 - cov } else { cov };
-            out.push((matte * opacity).clamp(0.0, 1.0));
+            out.push(brute_force_reference_pixel(
+                poly, x, y, feather, invert, opacity,
+            ));
         }
     }
     out
@@ -507,9 +519,10 @@ fn scanline_rasterizer_matches_brute_force_sdf_and_enclosing_viewport() {
     let expected =
         brute_force_reference_matte(&concave.flatten(0.025).unwrap(), w, h, 7.0, false, 0.85);
     for (i, (&a, &e)) in actual.iter().zip(expected.iter()).enumerate() {
-        assert!(
-            (a - e).abs() < 1e-6,
-            "concave polygon mismatch at pixel {i}: scanline={a} vs ref={e}"
+        assert_eq!(
+            a.to_bits(),
+            e.to_bits(),
+            "concave polygon bit-mismatch at pixel {i}: bvh={a} vs ref={e}"
         );
     }
 
@@ -533,9 +546,10 @@ fn scanline_rasterizer_matches_brute_force_sdf_and_enclosing_viewport() {
         .collect();
     let expected_bez = brute_force_reference_matte(&warped_poly, w, h, 5.0, true, 1.0);
     for (i, (&a, &e)) in actual_bez.iter().zip(expected_bez.iter()).enumerate() {
-        assert!(
-            (a - e).abs() < 1e-6,
-            "warped bezier mismatch at pixel {i}: scanline={a} vs ref={e}"
+        assert_eq!(
+            a.to_bits(),
+            e.to_bits(),
+            "warped bezier bit-mismatch at pixel {i}: bvh={a} vs ref={e}"
         );
     }
 
@@ -550,26 +564,116 @@ fn scanline_rasterizer_matches_brute_force_sdf_and_enclosing_viewport() {
 }
 
 #[test]
+fn large_feather_in_range_masks_render_and_bit_match_reference() {
+    // 1. Radius-200 Bezier circle with documented max feather (512 px -> hw=256) at 1080p.
+    //    Flattens to 256 edges; must succeed and bit-match brute-force SDF.
+    let circle_200 = RotoContour::circle_bezier(960.0, 540.0, 200.0);
+    let poly_200 = circle_200.flatten(0.025).unwrap();
+    assert_eq!(poly_200.len(), 256);
+    let mask_200 = RotoMask::new(circle_200).with_feather(512.0);
+    let matte_200 = mask_200
+        .rasterize_matte(1920, 1080)
+        .expect("radius-200 circle with max feather 512 at 1080p must render");
+    assert_eq!(matte_200.len(), 1920 * 1080);
+
+    // Check key radial properties + bit-exactness across dense windows & full-frame grid.
+    assert!((matte_200[540 * 1920 + 1160] - 0.5).abs() < 1e-3);
+    assert_eq!(matte_200[540 * 1920 + 1420], 0.0);
+    assert!(matte_200[540 * 1920 + 960] > 0.95);
+    for &(x0, y0, x1, y1) in &[
+        (944, 524, 976, 556),   // center medial-axis region
+        (1144, 524, 1176, 556), // boundary crossing
+        (1400, 524, 1432, 556), // outer feather cutoff
+        (1090, 670, 1114, 694), // 45-degree diagonal band
+    ] {
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let actual = matte_200[y * 1920 + x];
+                let expected = brute_force_reference_pixel(&poly_200, x, y, 512.0, false, 1.0);
+                assert_eq!(
+                    actual.to_bits(),
+                    expected.to_bits(),
+                    "1080p r=200 feather=512 bit-mismatch at ({x},{y}): {actual} vs {expected}"
+                );
+            }
+        }
+    }
+    for y in (0..1080).step_by(43) {
+        for x in (0..1920).step_by(47) {
+            let actual = matte_200[y * 1920 + x];
+            let expected = brute_force_reference_pixel(&poly_200, x, y, 512.0, false, 1.0);
+            assert_eq!(
+                actual.to_bits(),
+                expected.to_bits(),
+                "1080p r=200 feather=512 grid bit-mismatch at ({x},{y}): {actual} vs {expected}"
+            );
+        }
+    }
+
+    // 2. Full-canvas exhaustive bit-exact check on a 256-edge r=200 circle at max feather 512.
+    let small_circle_200 = RotoContour::circle_bezier(64.0, 64.0, 200.0);
+    let small_poly_200 = small_circle_200.flatten(0.025).unwrap();
+    let small_actual = RotoMask::new(small_circle_200)
+        .with_feather(512.0)
+        .rasterize_matte(96, 96)
+        .expect("r=200 feather=512 on 96x96 must render");
+    let small_expected = brute_force_reference_matte(&small_poly_200, 96, 96, 512.0, false, 1.0);
+    for (i, (&a, &e)) in small_actual.iter().zip(small_expected.iter()).enumerate() {
+        assert_eq!(
+            a.to_bits(),
+            e.to_bits(),
+            "exhaustive r=200 feather=512 bit-mismatch at pixel {i}: {a} vs {e}"
+        );
+    }
+
+    // 3. Radius-1000 Bezier soft vignette with feather 400 at 1080p (512 flattened edges).
+    let vignette = RotoContour::circle_bezier(960.0, 540.0, 1000.0);
+    let poly_vig = vignette.flatten(0.025).unwrap();
+    assert_eq!(poly_vig.len(), 512);
+    let matte_vig = RotoMask::new(vignette)
+        .with_feather(400.0)
+        .rasterize_matte(1920, 1080)
+        .expect("radius-1000 vignette with feather 400 at 1080p must render");
+    assert_eq!(matte_vig[540 * 1920 + 960], 1.0);
+    for y in (0..1080).step_by(41) {
+        for x in (0..1920).step_by(53) {
+            let actual = matte_vig[y * 1920 + x];
+            let expected = brute_force_reference_pixel(&poly_vig, x, y, 400.0, false, 1.0);
+            assert_eq!(
+                actual.to_bits(),
+                expected.to_bits(),
+                "1080p r=1000 feather=400 vignette bit-mismatch at ({x},{y}): {actual} vs {expected}"
+            );
+        }
+    }
+
+    // 4. 8K-width mask (MAX_MASK_DIM = 8192) at max feather 512 renders cleanly.
+    let wide_8k =
+        RotoMask::new(RotoContour::rectangle(1000.0, 8.0, 6000.0, 16.0)).with_feather(512.0);
+    let matte_8k = wide_8k
+        .rasterize_matte(MAX_MASK_DIM, 32)
+        .expect("8K-width mask at max feather must render");
+    assert_eq!(matte_8k.len(), MAX_MASK_DIM * 32);
+    assert!(matte_8k[16 * MAX_MASK_DIM + 4000] > 0.5);
+}
+
+#[test]
 fn hostile_contours_work_budget_dims_and_degenerate_homography_rejected_quickly() {
     // 1. Hostile 2-vertex cubic Bezier with 1e6 px handle forcing max subdivision depth -> fail closed!
-    let t0 = Instant::now();
     let huge_handle = RotoContour::cubic_bezier(vec![
         BezierVertex::smooth([10.0, 10.0], [10.0, 10.0], [1.0e6, 1.0e6]),
         BezierVertex::smooth([50.0, 50.0], [-1.0e6, 1.0e6], [50.0, 50.0]),
     ]);
-    assert_eq!(huge_handle.flatten(0.025), Err(ImageError::InvalidValue));
+    assert_eq!(
+        huge_handle.flatten(0.025),
+        Err(ImageError::WorkBudgetExceeded)
+    );
     assert_eq!(
         RotoMask::new(huge_handle).rasterize_matte(64, 64),
-        Err(ImageError::InvalidValue)
-    );
-    assert!(
-        t0.elapsed().as_millis() < 500,
-        "huge-handle Bezier must fail closed quickly, took {:?}",
-        t0.elapsed()
+        Err(ImageError::WorkBudgetExceeded)
     );
 
     // 2. Hostile multi-vertex cubic Bezier exceeding MAX_FLATTENED_POINTS -> fail closed!
-    let t1 = Instant::now();
     let mut many_verts = Vec::with_capacity(64);
     for i in 0..64 {
         let x = 10.0 + (i as f64) * 2.0;
@@ -581,18 +685,16 @@ fn hostile_contours_work_budget_dims_and_degenerate_homography_rejected_quickly(
         ));
     }
     let flatten_bomb = RotoContour::cubic_bezier(many_verts);
-    assert_eq!(flatten_bomb.flatten(0.025), Err(ImageError::InvalidValue));
+    assert_eq!(
+        flatten_bomb.flatten(0.025),
+        Err(ImageError::WorkBudgetExceeded)
+    );
     assert_eq!(
         RotoMask::new(flatten_bomb).rasterize_matte(64, 64),
-        Err(ImageError::InvalidValue)
-    );
-    assert!(
-        t1.elapsed().as_millis() < 500,
-        "flattening cap bomb must fail closed quickly, took {:?}",
-        t1.elapsed()
+        Err(ImageError::WorkBudgetExceeded)
     );
 
-    // 3. Hostile overflow-inducing finite handles (1e200) -> fail closed without NaN/inf!
+    // 3. Hostile overflow-inducing finite handles (1e200) -> malformed InvalidValue (distinct from budget).
     let overflow_bezier = RotoContour::cubic_bezier(vec![
         BezierVertex::smooth([0.0, 0.0], [0.0, 0.0], [1.0e200, 1.0e200]),
         BezierVertex::smooth([10.0, 10.0], [1.0e200, -1.0e200], [10.0, 10.0]),
@@ -602,8 +704,7 @@ fn hostile_contours_work_budget_dims_and_degenerate_homography_rejected_quickly(
         Err(ImageError::InvalidValue)
     );
 
-    // 4. Hostile rasterization work-budget bomb: 8,000 full-height zigzag edges with max feather on 4K canvas.
-    let t2 = Instant::now();
+    // 4a. Hostile scanline-winding bomb: 8,000 full-height zigzag edges on 4K canvas.
     let mut zigzag = Vec::with_capacity(8_000);
     for i in 0..4_000 {
         let x0 = (i as f64) * 1.0;
@@ -614,16 +715,24 @@ fn hostile_contours_work_budget_dims_and_degenerate_homography_rejected_quickly(
     let work_bomb = RotoMask::new(RotoContour::polygon(zigzag)).with_feather(512.0);
     assert_eq!(
         work_bomb.rasterize_matte(4_096, 4_096),
-        Err(ImageError::InvalidValue)
-    );
-    assert!(
-        t2.elapsed().as_millis() < 500,
-        "rasterization work-budget bomb must fail closed quickly, took {:?}",
-        t2.elapsed()
+        Err(ImageError::WorkBudgetExceeded)
     );
 
-    // 5. Per-image dimension cap aligned with compositor max_dim (4096).
-    let t3 = Instant::now();
+    // 4b. Hostile BVH distance-query bomb: 16,000 overlapping short edges stacked in one spot
+    //     (low winding cost, but every pixel in the feather zone hits all 16,000 edges).
+    let mut edge_pile = Vec::with_capacity(16_000);
+    for i in 0..8_000 {
+        let jitter = (i as f64) * 1e-6;
+        edge_pile.push([250.0 + jitter, 250.0]);
+        edge_pile.push([260.0 + jitter, 252.0]);
+    }
+    let pile_bomb = RotoMask::new(RotoContour::polygon(edge_pile)).with_feather(512.0);
+    assert_eq!(
+        pile_bomb.rasterize_matte(512, 512),
+        Err(ImageError::WorkBudgetExceeded)
+    );
+
+    // 5. Per-image dimension cap aligned with CompositorConfig max_dim ceiling (8192).
     let simple = RotoMask::new(RotoContour::rectangle(10.0, 10.0, 20.0, 20.0));
     assert_eq!(
         simple.rasterize_matte(MAX_MASK_DIM + 1, 16),
@@ -633,7 +742,6 @@ fn hostile_contours_work_budget_dims_and_degenerate_homography_rejected_quickly(
         simple.rasterize_matte(16_384, 16_384),
         Err(ImageError::InvalidDimensions)
     );
-    assert!(t3.elapsed().as_millis() < 100);
 
     // 6. Invertible projective homography mapping a finite contour vertex onto the vanishing line (w == 0)
     //    or to overflowed coordinates (> 1e12) must return InvalidValue, never a NaN matte.

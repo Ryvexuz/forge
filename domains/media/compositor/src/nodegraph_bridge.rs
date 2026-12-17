@@ -51,9 +51,18 @@ pub const COMP_APPLY_MASK: &str = "comp.apply_mask";
 const MAX_CODEC_STR_LEN: usize = 65_536;
 const MAX_CUBE_LUT_SIZE: usize = 65;
 const MAX_BAKED_LUT_SIZE: usize = 129;
-/// Maximum cumulative pixels across all `comp.source` and `comp.roto_mask` nodes in a graph
-/// (`33_554_432` = two 4096x4096 frames or four UHD 4K frames, capping total RGBA32F at 512 MiB).
-pub const MAX_BRIDGE_GRAPH_PIXELS: usize = 33_554_432;
+/// Maximum number of nodes allowed in a bridged compositor graph (aligned with
+/// `CompositorConfig`'s `max_nodes <= 4096`).
+pub const MAX_BRIDGE_NODES: usize = 4_096;
+/// Maximum cumulative cached pixels across **all** image-producing nodes in a bridged graph
+/// (`134_217_728` = `2 * 8192^2` = `8 * 4096^2` = `16 * UHD 4K`, bounding total cached RGBA32F
+/// memory during `GraphDocument::evaluate` to `<= 2 GiB`).
+///
+/// Every image-producing node is counted: `comp.source` (including `"solid"`, `"rgba32f_b64u"`,
+/// and external `"ref"` sources, because `GraphDocument::evaluate` caches each resolved `"ref"`
+/// frame as an `ImageBuf`), `comp.roto_mask`, and every downstream compositing operator whose
+/// output frame dimensions propagate from its inputs.
+pub const MAX_BRIDGE_GRAPH_PIXELS: usize = 134_217_728;
 
 /// Optional external frame library for `"ref"`-encoded `comp.source` nodes.
 pub type SourceLibrary = Arc<BTreeMap<String, ImageRgba>>;
@@ -573,12 +582,18 @@ impl AssetSource for NoAssets {
 /// Converts a [`CompGraph`] into a validated [`nodegraph::graph::Graph`], preserving exact
 /// [`NodeId`]s, typed sockets, and all node parameters.
 pub fn comp_graph_to_nodegraph(graph: &CompGraph) -> Result<NgGraph, BridgeError> {
+    if graph.node_count() > MAX_BRIDGE_NODES {
+        return Err(BridgeError::NodeLimitExceeded);
+    }
     let mut registry = KindRegistry::new();
     register_compositor_kinds(&mut registry)
         .map_err(|e| BridgeError::NodeGraph(NgGraphError::Kind(e)))?;
 
     // Compute deterministic topological depths while checking for cycles and missing refs.
     let depths = compute_comp_depths(graph)?;
+    // Enforce the same per-image dimension ceiling and full-graph cached pixel budget on encode
+    // as on open/convert/eval so serialized graphs always satisfy the bridge budget symmetrically.
+    validate_comp_graph_budget(graph, &depths)?;
     let mut row_per_depth: BTreeMap<usize, usize> = BTreeMap::new();
 
     let mut ng = NgGraph::new();
@@ -845,28 +860,204 @@ pub fn eval_document_image(
     }
 }
 
-fn validate_graph_pixel_budget(graph: &NgGraph) -> Result<(), BridgeError> {
+/// Enforces [`MAX_BRIDGE_NODES`], per-image [`MAX_MASK_DIM`], and [`MAX_BRIDGE_GRAPH_PIXELS`]
+/// across every image-producing node in a [`CompGraph`] (encode-side symmetric check).
+fn validate_comp_graph_budget(
+    graph: &CompGraph,
+    depths: &BTreeMap<NodeId, usize>,
+) -> Result<(), BridgeError> {
+    if graph.node_count() > MAX_BRIDGE_NODES {
+        return Err(BridgeError::NodeLimitExceeded);
+    }
+    let mut order: Vec<(usize, NodeId)> = depths.iter().map(|(&id, &d)| (d, id)).collect();
+    order.sort_unstable();
+
+    let mut dims: BTreeMap<NodeId, (usize, usize)> = BTreeMap::new();
     let mut total_pixels: usize = 0;
-    for (ng_id, node) in graph.nodes() {
-        if node.type_name != COMP_SOURCE && node.type_name != COMP_ROTO_MASK {
+
+    for (_, id) in order {
+        let op = graph.node(id).ok_or(GraphError::MissingNode(id))?;
+        let (w, h) = match op {
+            CompOp::Source(img) => {
+                validate_mask_dims(img.width, img.height).map_err(|e| BridgeError::BadParam {
+                    node: id,
+                    param: "dimensions".into(),
+                    detail: format!(
+                        "{}x{} exceeds per-image limit ({MAX_MASK_DIM}x{MAX_MASK_DIM}): {e}",
+                        img.width, img.height
+                    ),
+                })?;
+                (img.width, img.height)
+            }
+            CompOp::RotoMask { width, height, .. } => {
+                validate_mask_dims(*width, *height).map_err(|e| BridgeError::BadParam {
+                    node: id,
+                    param: "dimensions".into(),
+                    detail: format!(
+                        "{width}x{height} exceeds per-image limit ({MAX_MASK_DIM}x{MAX_MASK_DIM}): {e}"
+                    ),
+                })?;
+                (*width, *height)
+            }
+            CompOp::ChromaKey { input, .. }
+            | CompOp::ColorGrade { input, .. }
+            | CompOp::OcioTransform { input, .. }
+            | CompOp::Lut3D { input, .. }
+            | CompOp::GaussianBlur { input, .. }
+            | CompOp::PlanarWarp { input, .. } => dims[input],
+            CompOp::TransformOver { bg, fg, .. } | CompOp::Merge { bg, fg, .. } => {
+                larger_dims(dims[bg], dims[fg])
+            }
+            CompOp::ApplyMask { input, mask, .. } => larger_dims(dims[input], dims[mask]),
+        };
+        dims.insert(id, (w, h));
+        let count = w.checked_mul(h).ok_or_else(|| BridgeError::BadParam {
+            node: id,
+            param: "dimensions".into(),
+            detail: "pixel count overflow".into(),
+        })?;
+        total_pixels = total_pixels
+            .checked_add(count)
+            .ok_or_else(|| BridgeError::BadParam {
+                node: id,
+                param: "dimensions".into(),
+                detail: format!("total graph pixel budget {MAX_BRIDGE_GRAPH_PIXELS} exceeded"),
+            })?;
+        if total_pixels > MAX_BRIDGE_GRAPH_PIXELS {
+            return Err(BridgeError::BadParam {
+                node: id,
+                param: "dimensions".into(),
+                detail: format!(
+                    "total cached graph pixels {total_pixels} exceeds budget {MAX_BRIDGE_GRAPH_PIXELS}"
+                ),
+            });
+        }
+    }
+    Ok(())
+}
+
+#[inline]
+fn larger_dims(a: (usize, usize), b: (usize, usize)) -> (usize, usize) {
+    if a.0.saturating_mul(a.1) >= b.0.saturating_mul(b.1) {
+        a
+    } else {
+        b
+    }
+}
+
+fn upstream_image_nodes(graph: &NgGraph, ng_id: NgNodeId, type_name: &str) -> Vec<NgNodeId> {
+    let ports: &[&str] = match type_name {
+        COMP_CHROMA_KEY | COMP_COLOR_GRADE | COMP_OCIO_TRANSFORM | COMP_LUT3D
+        | COMP_GAUSSIAN_BLUR | COMP_PLANAR_WARP => &["in"],
+        COMP_TRANSFORM_OVER | COMP_MERGE => &["bg", "fg"],
+        COMP_APPLY_MASK => &["in", "mask"],
+        _ => &[],
+    };
+    let mut deps = Vec::with_capacity(ports.len());
+    for &port in ports {
+        if let Some(edge) = graph.source_of(ng_id, port)
+            && edge.from_port == "out"
+        {
+            deps.push(edge.from);
+        }
+    }
+    deps
+}
+
+/// Enforces [`MAX_BRIDGE_NODES`], per-image [`MAX_MASK_DIM`], acyclicity, and
+/// [`MAX_BRIDGE_GRAPH_PIXELS`] across **all** image-producing nodes in `graph`
+/// (`comp.source` including `"ref"` sources, `comp.roto_mask`, and every downstream compositing
+/// operator whose cached output frame inherits upstream dimensions).
+fn validate_graph_pixel_budget(graph: &NgGraph) -> Result<(), BridgeError> {
+    if graph.node_count() > MAX_BRIDGE_NODES {
+        return Err(BridgeError::NodeLimitExceeded);
+    }
+
+    let mut state: BTreeMap<NgNodeId, u8> = BTreeMap::new();
+    let mut resolved_dims: BTreeMap<NgNodeId, Option<(usize, usize)>> = BTreeMap::new();
+    let all_ids: Vec<NgNodeId> = graph.nodes().map(|(id, _)| id).collect();
+
+    for root in all_ids {
+        if state.get(&root).copied() == Some(2) {
             continue;
         }
-        let params: Vec<Value> = node.params.iter().map(|(_, v)| v.clone()).collect();
-        let w = param_usize(&params, 0, "width").map_err(|e| BridgeError::BadParam {
-            node: ng_id.0,
-            param: "width".into(),
-            detail: e.to_string(),
-        })?;
-        let h = param_usize(&params, 1, "height").map_err(|e| BridgeError::BadParam {
-            node: ng_id.0,
-            param: "height".into(),
-            detail: e.to_string(),
-        })?;
-        validate_mask_dims(w, h).map_err(|e| BridgeError::BadParam {
-            node: ng_id.0,
-            param: "dimensions".into(),
-            detail: format!("{w}x{h} exceeds per-image limit ({MAX_MASK_DIM}x{MAX_MASK_DIM}): {e}"),
-        })?;
+        let mut stack = vec![(root, false)];
+        while let Some((ng_id, exiting)) = stack.pop() {
+            if exiting {
+                let node = graph
+                    .node(ng_id)
+                    .ok_or(BridgeError::NodeGraph(NgGraphError::UnknownNode(ng_id)))?;
+                let dims = match node.type_name.as_str() {
+                    COMP_SOURCE | COMP_ROTO_MASK => {
+                        let params: Vec<Value> =
+                            node.params.iter().map(|(_, v)| v.clone()).collect();
+                        let w = param_usize(&params, 0, "width").map_err(|e| {
+                            BridgeError::BadParam {
+                                node: ng_id.0,
+                                param: "width".into(),
+                                detail: e.to_string(),
+                            }
+                        })?;
+                        let h = param_usize(&params, 1, "height").map_err(|e| {
+                            BridgeError::BadParam {
+                                node: ng_id.0,
+                                param: "height".into(),
+                                detail: e.to_string(),
+                            }
+                        })?;
+                        validate_mask_dims(w, h).map_err(|e| BridgeError::BadParam {
+                            node: ng_id.0,
+                            param: "dimensions".into(),
+                            detail: format!(
+                                "{w}x{h} exceeds per-image limit ({MAX_MASK_DIM}x{MAX_MASK_DIM}): {e}"
+                            ),
+                        })?;
+                        Some((w, h))
+                    }
+                    other => {
+                        let deps = upstream_image_nodes(graph, ng_id, other);
+                        let mut best: Option<(usize, usize)> = None;
+                        for dep in deps {
+                            if let Some(d) = resolved_dims.get(&dep).copied().flatten() {
+                                best = Some(match best {
+                                    Some(prev) => larger_dims(prev, d),
+                                    None => d,
+                                });
+                            }
+                        }
+                        best
+                    }
+                };
+                resolved_dims.insert(ng_id, dims);
+                state.insert(ng_id, 2);
+                continue;
+            }
+            match state.get(&ng_id).copied() {
+                Some(1) => return Err(BridgeError::CycleDetected),
+                Some(2) => continue,
+                _ => {}
+            }
+            let node = graph
+                .node(ng_id)
+                .ok_or(BridgeError::NodeGraph(NgGraphError::UnknownNode(ng_id)))?;
+            state.insert(ng_id, 1);
+            stack.push((ng_id, true));
+            for dep in upstream_image_nodes(graph, ng_id, node.type_name.as_str()) {
+                if state.get(&dep).copied() == Some(1) {
+                    return Err(BridgeError::CycleDetected);
+                }
+                if state.get(&dep).copied() != Some(2) {
+                    stack.push((dep, false));
+                }
+            }
+        }
+    }
+
+    let mut total_pixels: usize = 0;
+    for (ng_id, _) in graph.nodes() {
+        let Some((w, h)) = resolved_dims.get(&ng_id).copied().flatten() else {
+            continue;
+        };
         let count = w.checked_mul(h).ok_or_else(|| BridgeError::BadParam {
             node: ng_id.0,
             param: "dimensions".into(),
@@ -884,7 +1075,7 @@ fn validate_graph_pixel_budget(graph: &NgGraph) -> Result<(), BridgeError> {
                 node: ng_id.0,
                 param: "dimensions".into(),
                 detail: format!(
-                    "total graph pixels {total_pixels} exceeds budget {MAX_BRIDGE_GRAPH_PIXELS}"
+                    "total cached graph pixels {total_pixels} exceeds budget {MAX_BRIDGE_GRAPH_PIXELS}"
                 ),
             });
         }
