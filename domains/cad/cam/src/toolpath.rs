@@ -128,11 +128,9 @@ impl CuttingParams {
         {
             return Err(CamError::non_finite("StockSpec"));
         }
-        if stock.max_x <= stock.min_x || stock.max_y <= stock.min_y || stock.top_z <= stock.bottom_z {
-            return Err(CamError::invalid_input(
-                "StockSpec",
-                "invalid stock bounds",
-            ));
+        if stock.max_x <= stock.min_x || stock.max_y <= stock.min_y || stock.top_z <= stock.bottom_z
+        {
+            return Err(CamError::invalid_input("StockSpec", "invalid stock bounds"));
         }
         if self.stepover_mm <= 0.0 || self.stepover_mm > tool.diameter_mm {
             return Err(CamError::invalid_input(
@@ -192,6 +190,48 @@ pub enum PocketStrategy {
     ZigZag,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum DrillCycle {
+    /// Standard drilling cycle (`G81`).
+    Standard,
+    /// Peck drilling cycle (`G83`) with positive peck depth increment `Q` (mm).
+    Peck { peck_depth_mm: f64 },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DrillRetractMode {
+    /// `G98`: retract to initial clearance Z plane between holes.
+    InitialLevel,
+    /// `G99`: retract to `R` plane between holes.
+    RPlane,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DrillHole {
+    pub x: f64,
+    pub y: f64,
+    /// Optional nominal hole diameter in mm. When set, tool diameter must not exceed it.
+    pub diameter_mm: Option<f64>,
+}
+
+impl DrillHole {
+    pub fn new(x: f64, y: f64) -> Self {
+        Self {
+            x,
+            y,
+            diameter_mm: None,
+        }
+    }
+
+    pub fn with_diameter(x: f64, y: f64, diameter_mm: f64) -> Self {
+        Self {
+            x,
+            y,
+            diameter_mm: Some(diameter_mm),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Operation {
     Contour2D {
@@ -207,15 +247,70 @@ pub enum Operation {
         z_top: f64,
         z_bottom: f64,
     },
+    FaceMill {
+        boundary: Polygon2D,
+        z_top: f64,
+        z_bottom: f64,
+    },
+    Drill {
+        holes: Vec<DrillHole>,
+        cycle: DrillCycle,
+        z_top: f64,
+        z_bottom: f64,
+        retract_z: f64,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum ToolMove {
-    SpindleOn { rpm: u32 },
-    Rapid { x: f64, y: f64, z: f64 },
-    Linear { x: f64, y: f64, z: f64, feed: f64 },
-    ArcCw { x: f64, y: f64, z: f64, i: f64, j: f64, feed: f64 },
-    ArcCcw { x: f64, y: f64, z: f64, i: f64, j: f64, feed: f64 },
+    SpindleOn {
+        rpm: u32,
+    },
+    Rapid {
+        x: f64,
+        y: f64,
+        z: f64,
+    },
+    Linear {
+        x: f64,
+        y: f64,
+        z: f64,
+        feed: f64,
+    },
+    ArcCw {
+        x: f64,
+        y: f64,
+        z: f64,
+        i: f64,
+        j: f64,
+        feed: f64,
+    },
+    ArcCcw {
+        x: f64,
+        y: f64,
+        z: f64,
+        i: f64,
+        j: f64,
+        feed: f64,
+    },
+    DrillStandard {
+        x: f64,
+        y: f64,
+        z: f64,
+        retract_z: f64,
+        retract_mode: DrillRetractMode,
+        feed: f64,
+    },
+    DrillPeck {
+        x: f64,
+        y: f64,
+        z: f64,
+        retract_z: f64,
+        peck_q: f64,
+        retract_mode: DrillRetractMode,
+        feed: f64,
+    },
+    CycleCancel,
     SpindleOff,
     ProgramEnd,
 }
@@ -323,16 +418,32 @@ pub fn generate_toolpath(
                             )?;
                         }
                         PocketStrategy::ZigZag => {
-                            emit_pocket_zigzag(
-                                &mut moves,
-                                &eff_bounds,
-                                &eff_islands,
-                                zk,
-                                params,
-                            );
+                            emit_pocket_zigzag(&mut moves, &eff_bounds, &eff_islands, zk, params);
                         }
                     }
                 }
+            }
+            Operation::FaceMill {
+                boundary,
+                z_top,
+                z_bottom,
+            } => {
+                validate_op_z(stock, tool, *z_top, *z_bottom)?;
+                let z_levels = compute_z_levels(*z_top, *z_bottom, params.stepdown_mm);
+                for &zk in &z_levels {
+                    emit_face_mill_raster(&mut moves, boundary, zk, params);
+                }
+            }
+            Operation::Drill {
+                holes,
+                cycle,
+                z_top,
+                z_bottom,
+                retract_z,
+            } => {
+                validate_op_z(stock, tool, *z_top, *z_bottom)?;
+                validate_drill_op(holes, *cycle, *z_top, *retract_z, tool, params)?;
+                emit_drill_cycle(&mut moves, holes, *cycle, *z_bottom, *retract_z, params);
             }
         }
     }
@@ -396,7 +507,10 @@ fn compute_z_levels(z_top: f64, z_bottom: f64, stepdown_mm: f64) -> Vec<f64> {
         } else {
             (z_top - (k as f64) * stepdown_mm).max(z_bottom)
         };
-        if levels.last().is_none_or(|&prev: &f64| (prev - z).abs() > 1e-9) {
+        if levels
+            .last()
+            .is_none_or(|&prev: &f64| (prev - z).abs() > 1e-9)
+        {
             levels.push(z);
         }
     }
@@ -507,7 +621,10 @@ fn arc_points_clear_contour(
     for k in 0..=steps {
         let t = k as f64 / steps as f64;
         let ang = start_ang + t * sweep_ang;
-        let pt = [center[0] + radius * ang.cos(), center[1] + radius * ang.sin()];
+        let pt = [
+            center[0] + radius * ang.cos(),
+            center[1] + radius * ang.sin(),
+        ];
         let ok = match side {
             ContourSide::Outer => {
                 !profile.contains_point(pt) && profile.min_edge_distance(pt) >= tool_r - 1e-6
@@ -535,7 +652,10 @@ fn arc_within_bounds(
     for k in 0..=steps {
         let t = k as f64 / steps as f64;
         let ang = start_ang + t * sweep_ang;
-        let pt = [center[0] + radius * ang.cos(), center[1] + radius * ang.sin()];
+        let pt = [
+            center[0] + radius * ang.cos(),
+            center[1] + radius * ang.sin(),
+        ];
         if pt[0] < bmin[0] - 1e-6
             || pt[0] > bmax[0] + 1e-6
             || pt[1] < bmin[1] - 1e-6
@@ -729,7 +849,10 @@ fn arc_points_in_domain(
     for k in 0..=steps {
         let t = k as f64 / steps as f64;
         let ang = start_ang + t * sweep_ang;
-        let pt = [center[0] + radius * ang.cos(), center[1] + radius * ang.sin()];
+        let pt = [
+            center[0] + radius * ang.cos(),
+            center[1] + radius * ang.sin(),
+        ];
         if !point_in_domain(pt, eff_bounds, eff_islands) {
             return false;
         }
@@ -979,8 +1102,7 @@ fn emit_pocket_offset_contour(
                 {
                     continue;
                 }
-                let pieces =
-                    clip_polyline_to_domain(&poly.vertices, true, eff_bounds, eff_islands);
+                let pieces = clip_polyline_to_domain(&poly.vertices, true, eff_bounds, eff_islands);
                 if !pieces.is_empty() {
                     any_in_bounds = true;
                 }
@@ -1136,6 +1258,214 @@ fn emit_pocket_zigzag(
     }
 }
 
+fn validate_drill_op(
+    holes: &[DrillHole],
+    cycle: DrillCycle,
+    z_top: f64,
+    retract_z: f64,
+    tool: &ToolSpec,
+    params: &CuttingParams,
+) -> Result<(), CamError> {
+    if holes.is_empty() {
+        return Err(CamError::invalid_input(
+            "Operation::Drill",
+            "at least one drill hole is required",
+        ));
+    }
+    if !retract_z.is_finite() {
+        return Err(CamError::non_finite("Operation::Drill retract_z"));
+    }
+    if retract_z <= z_top {
+        return Err(CamError::invalid_input(
+            "Operation::Drill",
+            format!("retract_z={retract_z} must be > z_top={z_top}"),
+        ));
+    }
+    if retract_z > params.safe_z_mm + 1e-9 {
+        return Err(CamError::invalid_input(
+            "Operation::Drill",
+            format!(
+                "retract_z={retract_z} must be <= safe_z_mm={}",
+                params.safe_z_mm
+            ),
+        ));
+    }
+    if let DrillCycle::Peck { peck_depth_mm } = cycle {
+        if !peck_depth_mm.is_finite() {
+            return Err(CamError::non_finite("DrillCycle::Peck peck_depth_mm"));
+        }
+        if peck_depth_mm <= 0.0 {
+            return Err(CamError::invalid_input(
+                "DrillCycle::Peck",
+                format!("peck_depth_mm={peck_depth_mm} must be > 0"),
+            ));
+        }
+    }
+    for (idx, h) in holes.iter().enumerate() {
+        if !h.x.is_finite() || !h.y.is_finite() {
+            return Err(CamError::non_finite(format!("DrillHole[{idx}] coords")));
+        }
+        if let Some(d) = h.diameter_mm {
+            if !d.is_finite() {
+                return Err(CamError::non_finite(format!(
+                    "DrillHole[{idx}] diameter_mm"
+                )));
+            }
+            if d <= 0.0 {
+                return Err(CamError::invalid_input(
+                    "DrillHole::diameter_mm",
+                    format!("hole {idx} diameter_mm={d} must be > 0"),
+                ));
+            }
+            if tool.diameter_mm > d + 1e-6 {
+                return Err(CamError::impossible_tool(format!(
+                    "tool diameter {:.3} mm exceeds hole {idx} diameter {d:.3} mm",
+                    tool.diameter_mm
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn emit_face_mill_raster(
+    moves: &mut Vec<ToolMove>,
+    boundary: &Polygon2D,
+    zk: f64,
+    params: &CuttingParams,
+) {
+    let (bmin, bmax) = boundary.bounds();
+    let min_y = bmin[1];
+    let max_y = bmax[1];
+    let h = max_y - min_y;
+    let n_steps = (h / params.stepover_mm).ceil().max(1.0) as usize;
+    let bounds_slice = [boundary.clone()];
+    let mut cur_at_z: Option<Vec2> = None;
+
+    for row in 0..=n_steps {
+        let y = if h <= 1e-4 {
+            0.5 * (min_y + max_y)
+        } else if row == 0 {
+            min_y + 1e-5
+        } else if row == n_steps {
+            max_y - 1e-5
+        } else {
+            min_y + (row as f64 / n_steps as f64) * h
+        };
+
+        let mut spans = scanline_x_intervals(y, &bounds_slice);
+        if spans.is_empty() {
+            continue;
+        }
+        let reverse = row % 2 == 1;
+        if reverse {
+            spans.reverse();
+        }
+        for (x0, x1) in spans {
+            let (sx, ex) = if reverse { (x1, x0) } else { (x0, x1) };
+            let start_pt = [sx, y];
+            if let Some(prev) = cur_at_z {
+                if dist2(prev, start_pt) <= 2.5 * params.stepover_mm
+                    && segment_inside_domain(prev, start_pt, &bounds_slice, &[])
+                {
+                    moves.push(ToolMove::Linear {
+                        x: sx,
+                        y,
+                        z: zk,
+                        feed: params.feed_xy_mm_min,
+                    });
+                } else {
+                    moves.push(ToolMove::Rapid {
+                        x: prev[0],
+                        y: prev[1],
+                        z: params.safe_z_mm,
+                    });
+                    moves.push(ToolMove::Rapid {
+                        x: sx,
+                        y,
+                        z: params.safe_z_mm,
+                    });
+                    moves.push(ToolMove::Linear {
+                        x: sx,
+                        y,
+                        z: zk,
+                        feed: params.feed_z_mm_min,
+                    });
+                }
+            } else {
+                moves.push(ToolMove::Rapid {
+                    x: sx,
+                    y,
+                    z: params.safe_z_mm,
+                });
+                moves.push(ToolMove::Linear {
+                    x: sx,
+                    y,
+                    z: zk,
+                    feed: params.feed_z_mm_min,
+                });
+            }
+            moves.push(ToolMove::Linear {
+                x: ex,
+                y,
+                z: zk,
+                feed: params.feed_xy_mm_min,
+            });
+            cur_at_z = Some([ex, y]);
+        }
+    }
+
+    if let Some(prev) = cur_at_z {
+        moves.push(ToolMove::Rapid {
+            x: prev[0],
+            y: prev[1],
+            z: params.safe_z_mm,
+        });
+    }
+}
+
+fn emit_drill_cycle(
+    moves: &mut Vec<ToolMove>,
+    holes: &[DrillHole],
+    cycle: DrillCycle,
+    z_bottom: f64,
+    retract_z: f64,
+    params: &CuttingParams,
+) {
+    let first = holes[0];
+    moves.push(ToolMove::Rapid {
+        x: first.x,
+        y: first.y,
+        z: params.safe_z_mm,
+    });
+    for hole in holes {
+        match cycle {
+            DrillCycle::Standard => {
+                moves.push(ToolMove::DrillStandard {
+                    x: hole.x,
+                    y: hole.y,
+                    z: z_bottom,
+                    retract_z,
+                    retract_mode: DrillRetractMode::InitialLevel,
+                    feed: params.feed_z_mm_min,
+                });
+            }
+            DrillCycle::Peck { peck_depth_mm } => {
+                moves.push(ToolMove::DrillPeck {
+                    x: hole.x,
+                    y: hole.y,
+                    z: z_bottom,
+                    retract_z,
+                    peck_q: peck_depth_mm,
+                    retract_mode: DrillRetractMode::InitialLevel,
+                    feed: params.feed_z_mm_min,
+                });
+            }
+        }
+    }
+    moves.push(ToolMove::CycleCancel);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1166,23 +1496,38 @@ mod tests {
         let tool = std_tool();
         let mut p = std_params();
         p.stepover_mm = 0.0;
-        assert!(matches!(p.validate(&tool, &stock), Err(CamError::InvalidInput { .. })));
+        assert!(matches!(
+            p.validate(&tool, &stock),
+            Err(CamError::InvalidInput { .. })
+        ));
 
         p = std_params();
         p.stepover_mm = -1.0;
-        assert!(matches!(p.validate(&tool, &stock), Err(CamError::InvalidInput { .. })));
+        assert!(matches!(
+            p.validate(&tool, &stock),
+            Err(CamError::InvalidInput { .. })
+        ));
 
         p = std_params();
         p.stepover_mm = 7.0; // > tool diameter 6.0
-        assert!(matches!(p.validate(&tool, &stock), Err(CamError::InvalidInput { .. })));
+        assert!(matches!(
+            p.validate(&tool, &stock),
+            Err(CamError::InvalidInput { .. })
+        ));
 
         p = std_params();
         p.stepdown_mm = 0.0;
-        assert!(matches!(p.validate(&tool, &stock), Err(CamError::InvalidInput { .. })));
+        assert!(matches!(
+            p.validate(&tool, &stock),
+            Err(CamError::InvalidInput { .. })
+        ));
 
         p = std_params();
         p.safe_z_mm = 0.0; // <= top_z
-        assert!(matches!(p.validate(&tool, &stock), Err(CamError::InvalidInput { .. })));
+        assert!(matches!(
+            p.validate(&tool, &stock),
+            Err(CamError::InvalidInput { .. })
+        ));
 
         // Impossible inner contour (5mm wide with 6mm tool)
         let narrow = Polygon2D::rect(10.0, 10.0, 40.0, 15.0).unwrap();
@@ -1214,6 +1559,9 @@ mod tests {
                 z_bottom: -2.0,
             }],
         );
-        assert!(matches!(res_p, Err(CamError::ImpossibleToolGeometry { .. })));
+        assert!(matches!(
+            res_p,
+            Err(CamError::ImpossibleToolGeometry { .. })
+        ));
     }
 }

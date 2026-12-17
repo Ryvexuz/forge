@@ -274,6 +274,8 @@ fn outcome(ws: &StudioWorkspace, preset: &StudioPreset, uri: String) -> Result<W
 pub enum StudioAction {
     CadCycleSolid,
     CadExportStep,
+    CadOcctBrepExportStep(crate::cad_workspace::OcctBrepPreset),
+    CadOcctBrepExportGcode(crate::cad_workspace::OcctBrepPreset),
     GeoCyclePreset,
     GeoBuildLevel,
     GeoExportContourSvg,
@@ -298,6 +300,25 @@ pub fn apply_studio_action(ws: &mut StudioWorkspace, action: StudioAction) -> Re
         StudioAction::CadExportStep => {
             ws.switch_mode(StudioMode::Cad);
             let (uri, _) = ws.interactive.cad.export_step_and_publish(&mut ws.context.doc)?;
+            ws.context.selected_uri = Some(uri.clone());
+            Ok(uri)
+        }
+        StudioAction::CadOcctBrepExportStep(preset) => {
+            let (uri, _) = ws
+                .interactive
+                .cad
+                .export_occt_brep_step_and_publish(preset, &mut ws.context.doc)?;
+            ws.switch_mode(StudioMode::Cad);
+            ws.context.selected_uri = Some(uri.clone());
+            Ok(uri)
+        }
+        StudioAction::CadOcctBrepExportGcode(preset) => {
+            let (uri, _) = ws.interactive.cad.export_occt_brep_gcode_and_publish(
+                preset,
+                &mut ws.context.doc,
+                crate::cad_workspace::CamPlanMode::Auto,
+            )?;
+            ws.switch_mode(StudioMode::Cad);
             ws.context.selected_uri = Some(uri.clone());
             Ok(uri)
         }

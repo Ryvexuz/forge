@@ -117,7 +117,10 @@ impl fmt::Display for CamError {
                 "gouge detected at ({x:.4}, {y:.4}, {z:.4}), excess {excess_mm:.4} mm: {detail}"
             ),
             Self::RapidCrashDetected { x, y, z, detail } => {
-                write!(f, "rapid crash detected at ({x:.4}, {y:.4}, {z:.4}): {detail}")
+                write!(
+                    f,
+                    "rapid crash detected at ({x:.4}, {y:.4}, {z:.4}): {detail}"
+                )
             }
             Self::GcodeFormat { line, detail } => {
                 write!(f, "G-code format error at line {line}: {detail}")

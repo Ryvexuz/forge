@@ -4,7 +4,11 @@ use std::collections::BTreeMap;
 use std::f64::consts::TAU;
 use std::fmt::Write as _;
 
+use crate::cad_workspace::{
+    CadStepArtifact, CadWorkspace, CamPlanMode, OcctBrepPreset, StlExportOptions,
+};
 use adaptive_geom::{ParametricSolidKind, SourceMesh};
+use assemblies_drawings::{OcctProjectionOptions, ViewKind};
 use asset_db::{AssetDb, AssetKind};
 use audio_dsp::block::Block;
 use audio_dsp::effect::{BiquadEffect, DelayEffect, GainEffect};
@@ -346,6 +350,194 @@ pub fn execute_real_cad_cam_bundle(
         stl_bytes,
         gcode_text,
         backplot,
+    })
+}
+
+fn publish_occt_cad_solid(
+    doc: &mut LiveDocument,
+    material: MaterialSpec,
+    step: &CadStepArtifact,
+    mesh_vert_count: usize,
+    mesh_tri_count: usize,
+) -> Result<CadPipelineResult, String> {
+    let dims_mm = [
+        (step.mass_props.bbox_max[0] - step.mass_props.bbox_min[0]).max(1e-3),
+        (step.mass_props.bbox_max[1] - step.mass_props.bbox_min[1]).max(1e-3),
+        (step.mass_props.bbox_max[2] - step.mass_props.bbox_min[2]).max(1e-3),
+    ];
+    let geometry = if step.counts.faces == 6 && step.counts.edges == 12 && step.counts.vertices == 8
+    {
+        PartGeometry::RectangularBox
+    } else {
+        PartGeometry::UnsupportedBrep
+    };
+    let vol_m3 =
+        LengthUnit::Millimeters.convert_volume(LengthUnit::Meters, step.mass_props.volume_mm3);
+
+    let uri = format!("cad://exports/{}.step", step.part_id);
+    if let Some(previous) = doc.db.get_by_uri(&uri)
+        && (previous.metadata.get("part") != Some(&step.part_id)
+            || !doc
+                .get_part(&step.part_id)
+                .is_some_and(|p| doc.db.dependencies(previous.id) == [p.asset_id]))
+    {
+        return Err("STEP export URI already belongs to another source".into());
+    }
+    let rec = doc
+        .publish_brep(
+            &step.part_id,
+            dims_mm,
+            material,
+            (mesh_vert_count, mesh_tri_count),
+            geometry,
+            &step.step_bytes,
+        )
+        .map_err(|e| e.to_string())?;
+    let mut meta = rec.source_metadata();
+    meta.insert("origin".into(), "CornerMin".into());
+    meta.insert("format".into(), "STEP-AP214".into());
+    meta.insert("engine".into(), "brep-kernel::occt_native".into());
+    meta.insert("part".into(), step.part_id.clone());
+    meta.insert("unit".into(), "mm".into());
+    meta.insert("up_axis".into(), "Z".into());
+    meta.insert("step_faces".into(), step.counts.faces.to_string());
+    meta.insert("edges".into(), step.counts.edges.to_string());
+    meta.insert("brep_verts".into(), step.counts.vertices.to_string());
+    meta.insert("verts".into(), mesh_vert_count.to_string());
+    meta.insert("tris".into(), mesh_tri_count.to_string());
+    meta.insert("volume_m3".into(), format!("{vol_m3:.9}"));
+
+    let step_id = doc
+        .db
+        .upsert(&uri, AssetKind::Generic, step.step_bytes.clone(), meta);
+    doc.db
+        .add_dependency(step_id, rec.asset_id)
+        .map_err(|e| e.to_string())?;
+
+    Ok(CadPipelineResult {
+        part_id: step.part_id.clone(),
+        step_text: step.step_text.clone(),
+        face_count: step.counts.faces as usize,
+        edge_count: step.counts.edges as usize,
+        vertex_count: step.counts.vertices as usize,
+        volume_m3: vol_m3,
+        mass_kg: vol_m3 * rec.phys.material.density_kg_m3,
+    })
+}
+
+/// Additive OCCT B-rep single-truth STEP export for an explicit [`OcctBrepPreset`].
+///
+/// Fails closed with a clear error when OCCT is absent, tags `MANIFOLD_SOLID_BREP` with the
+/// preset name, and publishes real tessellated mesh vertex/triangle counts.
+pub fn execute_occt_brep_cad_solid(
+    preset: OcctBrepPreset,
+    cad: &mut CadStudioState,
+    doc: &mut LiveDocument,
+    material: MaterialSpec,
+) -> Result<CadPipelineResult, String> {
+    let workspace = CadWorkspace::from_occt_brep_preset(preset, cad)?;
+    let step = workspace.export_step_ap214()?;
+    let tess = workspace.tessellate()?;
+    let mesh_vert_count = tess.vertices.len();
+    let mesh_tri_count = tess.triangles.len();
+    let result = publish_occt_cad_solid(doc, material, &step, mesh_vert_count, mesh_tri_count)?;
+    cad.apply_real_brep_metrics(
+        result.face_count,
+        mesh_vert_count,
+        mesh_tri_count,
+        result.step_text.len(),
+    );
+    Ok(result)
+}
+
+/// Additive OCCT B-rep single-truth CAM G-code generation + backplot verification for an
+/// explicit [`OcctBrepPreset`]. Fails closed with a clear error when OCCT is absent.
+pub fn execute_occt_brep_cad_gcode(
+    preset: OcctBrepPreset,
+    cad: &mut CadStudioState,
+    doc: &mut LiveDocument,
+    mode: CamPlanMode,
+) -> Result<(String, String, BackplotReport), String> {
+    let workspace = CadWorkspace::from_occt_brep_preset(preset, cad)?;
+    let cam_opts = workspace.recommended_cam_options()?;
+    let cam_art = workspace.export_cam_gcode_with_mode(&cam_opts, mode)?;
+    let part_id = workspace.part_id();
+    let gcode = cam_art.plan.gcode;
+    let backplot = cam_art.backplot;
+
+    let bytes = gcode.as_bytes().to_vec();
+    cad.last_gcode_bytes = bytes.len();
+    let uri = format!("cad://cam/{part_id}.nc");
+    let mut meta = BTreeMap::new();
+    meta.insert("format".into(), "RS274-GCODE".into());
+    meta.insert("engine".into(), cam_art.mode.engine_tag().into());
+    meta.insert("part".into(), part_id.to_string());
+    meta.insert("unit".into(), "mm".into());
+    meta.insert("cut_moves".into(), backplot.cut_move_count.to_string());
+    meta.insert("rapid_moves".into(), backplot.rapid_move_count.to_string());
+    meta.insert("gouge_count".into(), backplot.gouge_count.to_string());
+    meta.insert(
+        "rapid_crash_count".into(),
+        backplot.rapid_crash_count.to_string(),
+    );
+    meta.insert(
+        "removed_volume_mm3".into(),
+        format!("{:.3}", backplot.removed_volume_mm3),
+    );
+    doc.db.upsert(&uri, AssetKind::Generic, bytes, meta);
+
+    Ok((uri, gcode, backplot))
+}
+
+/// Additive OCCT B-rep single-truth full CAD/CAM deliverables (VisBuffer, STL, STEP AP214,
+/// DXF R12, and CAM G-code + backplot) from ONE `CadWorkspace`.
+///
+/// Fails closed with a clear error when OCCT is absent.
+pub fn execute_occt_brep_cad_cam_bundle(
+    preset: OcctBrepPreset,
+    cad: &mut CadStudioState,
+    doc: &mut LiveDocument,
+    material: MaterialSpec,
+    stl_opts: StlExportOptions,
+    cam_mode: CamPlanMode,
+) -> Result<CadCamDeliverableResult, String> {
+    let workspace = CadWorkspace::from_occt_brep_preset(preset, cad)?;
+    let cam_opts = workspace.recommended_cam_options()?;
+    let deliverables = workspace.generate_all_deliverables_with_options(
+        &[ViewKind::Top, ViewKind::Front, ViewKind::Right],
+        &OcctProjectionOptions::default(),
+        &cam_opts,
+        stl_opts,
+        cam_mode,
+    )?;
+    workspace.publish_deliverables(&deliverables, doc, material.clone())?;
+
+    let vol_m3 = LengthUnit::Millimeters
+        .convert_volume(LengthUnit::Meters, deliverables.mass_props.volume_mm3);
+    cad.apply_real_brep_metrics(
+        deliverables.counts.faces as usize,
+        deliverables.stl.vertex_count,
+        deliverables.stl.triangle_count,
+        deliverables.step.step_text.len(),
+    );
+    cad.last_stl_bytes = deliverables.stl.stl_bytes.len();
+    cad.last_gcode_bytes = deliverables.cam.plan.gcode.len();
+
+    let cad_res = CadPipelineResult {
+        part_id: deliverables.part_id,
+        step_text: deliverables.step.step_text,
+        face_count: deliverables.counts.faces as usize,
+        edge_count: deliverables.counts.edges as usize,
+        vertex_count: deliverables.counts.vertices as usize,
+        volume_m3: vol_m3,
+        mass_kg: vol_m3 * material.density_kg_m3,
+    };
+
+    Ok(CadCamDeliverableResult {
+        cad: cad_res,
+        stl_bytes: deliverables.stl.stl_bytes,
+        gcode_text: deliverables.cam.plan.gcode,
+        backplot: deliverables.cam.backplot,
     })
 }
 

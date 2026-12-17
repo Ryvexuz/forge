@@ -209,8 +209,7 @@ fn eval_single_mate(
                 })?;
                 let ref_a = normalize3(pose_a.transform_dir(ref_a_local), "world ref_a")?;
                 let ref_b = normalize3(pose_b.transform_dir(ref_b_local), "world ref_b")?;
-                let target_ref =
-                    normalize3(rodrigues_rotate(ref_a, n_a, *theta), "target_ref")?;
+                let target_ref = normalize3(rodrigues_rotate(ref_a, n_a, *theta), "target_ref")?;
                 let perp_target = normalize3(cross3(n_a, target_ref), "perp_target")?;
                 residuals_out.push(dot3(ref_b, perp_target));
                 alignments_out.push(AlignmentCheck {
@@ -286,14 +285,18 @@ pub fn evaluate_mate_residuals(
             });
         }
         mate.kind.validate()?;
-        let pose_a = poses.get(&mate.part_a).ok_or_else(|| AsmError::InvalidInput {
-            context: "evaluate_mate_residuals".to_string(),
-            detail: format!("unknown part_a PartId({})", mate.part_a.0),
-        })?;
-        let pose_b = poses.get(&mate.part_b).ok_or_else(|| AsmError::InvalidInput {
-            context: "evaluate_mate_residuals".to_string(),
-            detail: format!("unknown part_b PartId({})", mate.part_b.0),
-        })?;
+        let pose_a = poses
+            .get(&mate.part_a)
+            .ok_or_else(|| AsmError::InvalidInput {
+                context: "evaluate_mate_residuals".to_string(),
+                detail: format!("unknown part_a PartId({})", mate.part_a.0),
+            })?;
+        let pose_b = poses
+            .get(&mate.part_b)
+            .ok_or_else(|| AsmError::InvalidInput {
+                context: "evaluate_mate_residuals".to_string(),
+                detail: format!("unknown part_b PartId({})", mate.part_b.0),
+            })?;
         eval_single_mate(mate, idx, pose_a, pose_b, &mut residuals, &mut alignments)?;
     }
     Ok(residuals)
@@ -344,14 +347,18 @@ fn validate_assembly_structure(assembly: &Assembly) -> Result<usize, AsmError> {
             });
         }
         mate.kind.validate()?;
-        let &ia = id_to_idx.get(&mate.part_a).ok_or_else(|| AsmError::InvalidInput {
-            context: "solve_assembly".to_string(),
-            detail: format!("unknown part_a PartId({})", mate.part_a.0),
-        })?;
-        let &ib = id_to_idx.get(&mate.part_b).ok_or_else(|| AsmError::InvalidInput {
-            context: "solve_assembly".to_string(),
-            detail: format!("unknown part_b PartId({})", mate.part_b.0),
-        })?;
+        let &ia = id_to_idx
+            .get(&mate.part_a)
+            .ok_or_else(|| AsmError::InvalidInput {
+                context: "solve_assembly".to_string(),
+                detail: format!("unknown part_a PartId({})", mate.part_a.0),
+            })?;
+        let &ib = id_to_idx
+            .get(&mate.part_b)
+            .ok_or_else(|| AsmError::InvalidInput {
+                context: "solve_assembly".to_string(),
+                detail: format!("unknown part_b PartId({})", mate.part_b.0),
+            })?;
         adj[ia].push(ib);
         adj[ib].push(ia);
         total_eqs += mate.kind.equation_count();
@@ -772,7 +779,10 @@ fn apply_orthogonal_kick(
     let rot_world = Se3::from_axis_angle(check.kick_axis_world, FRAC_PI_2, [0.0, 0.0, 0.0])?;
     let to_pivot = Se3::from_translation(pivot_world);
     let from_pivot = Se3::from_translation(scale3(pivot_world, -1.0));
-    let mut new_pose = to_pivot.compose(&rot_world).compose(&from_pivot).compose(&poses[target_idx]);
+    let mut new_pose = to_pivot
+        .compose(&rot_world)
+        .compose(&from_pivot)
+        .compose(&poses[target_idx]);
     new_pose.rotation = orthonormalize_mat3(&new_pose.rotation)?;
     poses[target_idx] = new_pose;
     Ok(true)
@@ -796,11 +806,7 @@ fn run_lm_core(
         }
     }
 
-    let equation_count: usize = assembly
-        .mates
-        .iter()
-        .map(|m| m.kind.equation_count())
-        .sum();
+    let equation_count: usize = assembly.mates.iter().map(|m| m.kind.equation_count()).sum();
     let moving_dof_count = 6 * moving_part_indices.len();
     if equation_count > moving_dof_count {
         return Err(AsmError::OverConstrained {
@@ -868,13 +874,7 @@ fn run_lm_core(
                 .find(|a| a.mate_idx == m_idx && a.dot < 0.15)
                 .copied()
             {
-                if apply_orthogonal_kick(
-                    assembly,
-                    &mut poses,
-                    &id_to_idx,
-                    &bad,
-                    Some(child_idx),
-                )? {
+                if apply_orthogonal_kick(assembly, &mut poses, &id_to_idx, &bad, Some(child_idx))? {
                     kicks_used += 1;
                     let (nr, na, _) = eval_all_with_alignments(assembly, &poses, &id_to_idx)?;
                     r_vec = nr;
@@ -980,10 +980,13 @@ fn run_lm_core(
                 eval_all_with_alignments(assembly, &trial_poses, &id_to_idx)?;
             let (trial_inf, trial_l2) = residual_norms(&trial_r);
 
-            let flipped_neg = alignments.iter().zip(trial_align.iter()).any(|(old_a, new_a)| {
-                (old_a.dot > 0.5 && new_a.dot < -0.5)
-                    || (res_inf < 1e-2 && old_a.dot >= 0.0 && new_a.dot < 0.0)
-            });
+            let flipped_neg = alignments
+                .iter()
+                .zip(trial_align.iter())
+                .any(|(old_a, new_a)| {
+                    (old_a.dot > 0.5 && new_a.dot < -0.5)
+                        || (res_inf < 1e-2 && old_a.dot >= 0.0 && new_a.dot < 0.0)
+                });
 
             if !flipped_neg && (trial_l2 < res_l2 || trial_inf < res_inf) {
                 poses = trial_poses;
@@ -1087,11 +1090,7 @@ fn solve_single_part_with_spin_escape(
         return Ok(poses[moving_sub_idx]);
     }
     // Try deterministic 90/180/270-degree spin seeds around local/world axes to escape double-root folds
-    let axes = [
-        [0.0, 0.0, 1.0],
-        [0.0, 1.0, 0.0],
-        [1.0, 0.0, 0.0],
-    ];
+    let axes = [[0.0, 0.0, 1.0], [0.0, 1.0, 0.0], [1.0, 0.0, 0.0]];
     let base = sub.parts[moving_sub_idx].initial_pose;
     for &axis in &axes {
         for step in 1..=3 {
@@ -1335,8 +1334,7 @@ pub fn solve_assembly(
         part_to_mates[id_to_idx[&mate.part_a]].push(m_idx);
         part_to_mates[id_to_idx[&mate.part_b]].push(m_idx);
     }
-    let (r_vec, alignments, mate_offsets) =
-        eval_all_with_alignments(assembly, &poses, &id_to_idx)?;
+    let (r_vec, alignments, mate_offsets) = eval_all_with_alignments(assembly, &poses, &id_to_idx)?;
     let (res_inf, res_l2) = residual_norms(&r_vec);
     let all_aligned = alignments.iter().all(|a| a.dot > 0.99);
 

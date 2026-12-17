@@ -6,9 +6,8 @@ use brep_kernel::fixtures::fnv1a_64;
 use brep_kernel::math::dist3;
 use parametric_cad::model::FeatureId;
 use parametric_cad::settings::{
-    ParametricConfig, open_safe_under_root, parse_strict_f64, parse_strict_u64,
-    parse_strict_usize, read_bounded_utf8_under_root, reject_non_lf_line_breaks,
-    validate_relative_path,
+    ParametricConfig, open_safe_under_root, parse_strict_f64, parse_strict_u64, parse_strict_usize,
+    read_bounded_utf8_under_root, reject_non_lf_line_breaks, validate_relative_path,
 };
 use parametric_cad::transaction::PartSession;
 
@@ -204,11 +203,15 @@ pub fn parse_expected(input: &str) -> Result<Vec<ExpectedRow>, String> {
         let ln = idx + 1;
         let cols: Vec<&str> = line.split('\t').collect();
         if cols.len() != 29 {
-            return Err(format!("line {ln}: expected 29 columns, got {}", cols.len()));
+            return Err(format!(
+                "line {ln}: expected 29 columns, got {}",
+                cols.len()
+            ));
         }
         let case_id = cols[0].trim().to_string();
         let variant = cols[1].trim().to_string();
-        let feature_id = parse_strict_u64(cols[2].trim(), "feature_id").map_err(|e| e.to_string())?;
+        let feature_id =
+            parse_strict_u64(cols[2].trim(), "feature_id").map_err(|e| e.to_string())?;
         if !seen.insert((case_id.clone(), variant.clone(), feature_id)) {
             return Err(format!(
                 "duplicate expected.tsv key ({case_id}, {variant}, {feature_id})"
@@ -219,7 +222,8 @@ pub fn parse_expected(input: &str) -> Result<Vec<ExpectedRow>, String> {
             "false" => false,
             other => return Err(format!("line {ln}: invalid solid_valid `{other}`")),
         };
-        let pu = |c: usize, n: &str| parse_strict_usize(cols[c].trim(), n).map_err(|e| e.to_string());
+        let pu =
+            |c: usize, n: &str| parse_strict_usize(cols[c].trim(), n).map_err(|e| e.to_string());
         let pf = |c: usize, n: &str| parse_strict_f64(cols[c].trim(), n).map_err(|e| e.to_string());
 
         rows.push(ExpectedRow {
@@ -233,15 +237,35 @@ pub fn parse_expected(input: &str) -> Result<Vec<ExpectedRow>, String> {
             plane_faces: pu(7, "plane_faces")?,
             cyl_faces: pu(8, "cyl_faces")?,
             nurbs_faces: pu(9, "nurbs_faces")?,
-            bbox_min: [pf(10, "bbox_min_x")?, pf(11, "bbox_min_y")?, pf(12, "bbox_min_z")?],
-            bbox_max: [pf(13, "bbox_max_x")?, pf(14, "bbox_max_y")?, pf(15, "bbox_max_z")?],
+            bbox_min: [
+                pf(10, "bbox_min_x")?,
+                pf(11, "bbox_min_y")?,
+                pf(12, "bbox_min_z")?,
+            ],
+            bbox_max: [
+                pf(13, "bbox_max_x")?,
+                pf(14, "bbox_max_y")?,
+                pf(15, "bbox_max_z")?,
+            ],
             volume_mm3: pf(16, "volume_mm3")?,
             volume_uncertainty_mm3: pf(17, "volume_uncertainty_mm3")?,
             surface_area_mm2: pf(18, "surface_area_mm2")?,
             area_uncertainty_mm2: pf(19, "area_uncertainty_mm2")?,
-            centroid: [pf(20, "centroid_x")?, pf(21, "centroid_y")?, pf(22, "centroid_z")?],
-            witness_point: [pf(23, "witness_x")?, pf(24, "witness_y")?, pf(25, "witness_z")?],
-            witness_normal: [pf(26, "witness_nx")?, pf(27, "witness_ny")?, pf(28, "witness_nz")?],
+            centroid: [
+                pf(20, "centroid_x")?,
+                pf(21, "centroid_y")?,
+                pf(22, "centroid_z")?,
+            ],
+            witness_point: [
+                pf(23, "witness_x")?,
+                pf(24, "witness_y")?,
+                pf(25, "witness_z")?,
+            ],
+            witness_normal: [
+                pf(26, "witness_nx")?,
+                pf(27, "witness_ny")?,
+                pf(28, "witness_nz")?,
+            ],
         });
     }
 
@@ -255,12 +279,14 @@ pub fn load_and_verify_inventory(
     fixture_dir: &Path,
     config: &ParametricConfig,
 ) -> Result<OracleInventory, String> {
-    let prov_txt = read_bounded_utf8_under_root(fixture_dir, "provenance.txt", config.max_config_bytes)
-        .map_err(|e| e.to_string())?;
+    let prov_txt =
+        read_bounded_utf8_under_root(fixture_dir, "provenance.txt", config.max_config_bytes)
+            .map_err(|e| e.to_string())?;
     let provenance = parse_provenance(&prov_txt)?;
 
-    let exp_tsv = read_bounded_utf8_under_root(fixture_dir, "expected.tsv", config.max_config_bytes)
-        .map_err(|e| e.to_string())?;
+    let exp_tsv =
+        read_bounded_utf8_under_root(fixture_dir, "expected.tsv", config.max_config_bytes)
+            .map_err(|e| e.to_string())?;
     let expected = parse_expected(&exp_tsv)?;
 
     for p in &provenance {
@@ -453,7 +479,9 @@ pub fn verify_session_against_oracle(
         for face in solid.faces() {
             if let Ok(d) = face.surface.signed_distance_abs(row.witness_point)
                 && d <= cfg.length_tol_mm
-                && let Ok(n) = face.surface.unit_normal_at(row.witness_point, face.same_sense)
+                && let Ok(n) = face
+                    .surface
+                    .unit_normal_at(row.witness_point, face.same_sense)
                 && dist3(n, row.witness_normal) <= cfg.normal_tol
             {
                 witness_ok = true;

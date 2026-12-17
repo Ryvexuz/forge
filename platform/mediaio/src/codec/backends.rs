@@ -15,6 +15,8 @@ use crate::codec::types::{
 pub(crate) mod ffmpeg;
 #[path = "ffmpeg_legacy.rs"]
 pub(crate) mod ffmpeg_legacy;
+#[path = "nvdec.rs"]
+pub(crate) mod nvdec;
 
 pub(crate) type ProbeVideoFn = fn(VideoCodec, CodecDirection, CodecPolicy) -> BackendProbe;
 pub(crate) type ProbeAudioFn = fn(AudioCodec, CodecDirection, CodecPolicy) -> BackendProbe;
@@ -38,8 +40,11 @@ pub(crate) struct BackendEntry {
     pub create_audio_encoder: Option<CreateAudioEncoderFn>,
 }
 
-static REGISTERED_BACKENDS: &[BackendEntry] =
-    &[ffmpeg::BACKEND_ENTRY, ffmpeg_legacy::BACKEND_ENTRY];
+static REGISTERED_BACKENDS: &[BackendEntry] = &[
+    ffmpeg::BACKEND_ENTRY,
+    ffmpeg_legacy::BACKEND_ENTRY,
+    nvdec::BACKEND_ENTRY,
+];
 
 /// Returns all codec backends compiled and registered in this build.
 pub(crate) fn registered_backends() -> &'static [BackendEntry] {

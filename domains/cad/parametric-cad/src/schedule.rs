@@ -258,16 +258,48 @@ mod tests {
             kind: FeatureKind::Sketch(SketchSpec {
                 plane: SketchPlane::XY,
                 points: vec![
-                    SketchPoint { id: 0, x: 0.0, y: 0.0 },
-                    SketchPoint { id: 1, x: 10.0, y: 0.0 },
-                    SketchPoint { id: 2, x: 10.0, y: 10.0 },
-                    SketchPoint { id: 3, x: 0.0, y: 10.0 },
+                    SketchPoint {
+                        id: 0,
+                        x: 0.0,
+                        y: 0.0,
+                    },
+                    SketchPoint {
+                        id: 1,
+                        x: 10.0,
+                        y: 0.0,
+                    },
+                    SketchPoint {
+                        id: 2,
+                        x: 10.0,
+                        y: 10.0,
+                    },
+                    SketchPoint {
+                        id: 3,
+                        x: 0.0,
+                        y: 10.0,
+                    },
                 ],
                 segments: vec![
-                    SketchSegment { id: 0, start: 0, end: 1 },
-                    SketchSegment { id: 1, start: 1, end: 2 },
-                    SketchSegment { id: 2, start: 2, end: 3 },
-                    SketchSegment { id: 3, start: 3, end: 0 },
+                    SketchSegment {
+                        id: 0,
+                        start: 0,
+                        end: 1,
+                    },
+                    SketchSegment {
+                        id: 1,
+                        start: 1,
+                        end: 2,
+                    },
+                    SketchSegment {
+                        id: 2,
+                        start: 2,
+                        end: 3,
+                    },
+                    SketchSegment {
+                        id: 3,
+                        start: 3,
+                        end: 0,
+                    },
                 ],
                 constraints: vec![SketchConstraint::FixedPoint {
                     point: 0,
