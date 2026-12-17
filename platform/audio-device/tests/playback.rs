@@ -168,14 +168,21 @@ fn confined_sdk() {
         );
         return;
     }
+    let empty_sdk =
+        std::env::temp_dir().join(format!("forge-audio-empty-sdk-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&empty_sdk);
+    fs::create_dir(&empty_sdk).unwrap();
     assert!(
         child(case, "dummy")
             .env_remove("FORGE_SDL3_DIR")
+            .env("BROADSWORD_SDK_PREFIX", &empty_sdk)
+            .env("FORGE_NATIVE_ROOT", &empty_sdk)
             .env("EXPECTED_AUDIO_ERROR", "set FORGE_SDL3_DIR")
             .status()
             .unwrap()
             .success()
     );
+    fs::remove_dir(&empty_sdk).unwrap();
     let dir = std::env::temp_dir().join(format!("forge-audio-links-{}", std::process::id()));
     fs::create_dir(&dir).unwrap();
     let link = dir.join("libSDL3.so.0");

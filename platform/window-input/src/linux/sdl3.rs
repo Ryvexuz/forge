@@ -9,12 +9,17 @@
 use core::ffi::{CStr, c_char, c_int, c_void};
 use core::mem::{align_of, offset_of, size_of};
 use foundation::dynlib::DynLib;
+use foundation::native::{NativeLib, resolve_from_manifest_or_cwd};
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::thread::ThreadId;
 
 /// Default Linux shared-object SONAME for SDL3 (no hardcoded filesystem paths).
 pub const SDL3_SONAME: &str = "libSDL3.so.0";
+
+/// Pinned source-built SDL3 SDK package directory names searched under configured SDK roots.
+const SDL3_SDK_SUBDIRS: &[&str] = &["sdl3-3.4.22-linux-x86_64", "sdl3-3.4.22"];
 
 /// Minimum required SDL3 runtime version: 3.2.0 (`major * 1_000_000 + minor * 1_000 + micro`).
 pub const MIN_SDL_VERSION: i32 = 3_002_000;
@@ -487,25 +492,28 @@ pub fn validate_sdl_version(version: i32) -> Result<(i32, i32, i32), String> {
     Ok((major, minor, micro))
 }
 
-/// Resolve only the configured SDK. Allow the usual in-directory SONAME symlink,
-/// but reject links to another installation before executing any library code.
-fn open_sdl3_library(dir: &Path, soname: &str) -> Result<DynLib, String> {
-    if !dir.is_absolute() {
-        return Err("FORGE_SDL3_DIR must be an absolute SDK library directory".into());
+/// Resolve only inside the configured SDK root and library directory.
+/// Allow the usual in-directory SONAME symlink, but reject links escaping
+/// either the library directory or the SDK root before executing any library code.
+fn open_sdl3_library_confined(
+    root: &Path,
+    lib_dir: &Path,
+    soname: &str,
+    label: &str,
+) -> Result<DynLib, String> {
+    if !root.is_absolute() || !lib_dir.is_absolute() {
+        return Err(format!("{label} must be an absolute SDK library directory"));
     }
-    let path = dir.join(soname);
-    let error =
-        |e: std::io::Error| format!("cannot resolve {} in FORGE_SDL3_DIR: {e}", path.display());
-    let dir = dir.canonicalize().map_err(error)?;
-    let file = path.canonicalize().map_err(error)?;
-    if file.parent() != Some(&dir) {
-        return Err(format!(
-            "{} resolves outside FORGE_SDL3_DIR",
-            path.display()
-        ));
+    let path = lib_dir.join(soname);
+    let error = |e: std::io::Error| format!("cannot resolve {} in {label}: {e}", path.display());
+    let canon_root = root.canonicalize().map_err(error)?;
+    let canon_dir = lib_dir.canonicalize().map_err(error)?;
+    let canon_file = path.canonicalize().map_err(error)?;
+    if !canon_dir.starts_with(&canon_root) || canon_file.parent() != Some(canon_dir.as_path()) {
+        return Err(format!("{} resolves outside {label}", path.display()));
     }
-    DynLib::open_path(&file)
-        .map_err(|e| format!("failed to load {} from FORGE_SDL3_DIR: {e}", path.display()))
+    DynLib::open_path(&canon_file)
+        .map_err(|e| format!("failed to load {} from {label}: {e}", path.display()))
 }
 
 /// Load the configured SDK without initializing video or any other subsystem.
@@ -513,19 +521,95 @@ pub fn load_sdl3() -> Result<DynLib, String> {
     load_library(SDL3_SONAME)
 }
 
-fn load_library(soname: &str) -> Result<DynLib, String> {
-    let dir = std::env::var_os("FORGE_SDL3_DIR")
-        .map(PathBuf::from)
-        .ok_or_else(|| {
-            format!("set FORGE_SDL3_DIR to the absolute SDL3 SDK directory containing {soname}")
-        })?;
+fn resolve_sdl3_library_with<F>(
+    soname: &str,
+    mut env_fn: F,
+    native_base: Option<PathBuf>,
+) -> Result<DynLib, String>
+where
+    F: FnMut(&str) -> Option<OsString>,
+{
     // SDL itself can redirect all entry points to a different shared library.
     for key in ["SDL3_DYNAMIC_API", "SDL_DYNAMIC_API"] {
-        if std::env::var_os(key).is_some_and(|v| !v.is_empty()) {
+        if env_fn(key).is_some_and(|v| !v.is_empty()) {
             return Err(format!("unset {key} to use SDL3 from FORGE_SDL3_DIR"));
         }
     }
-    let lib = open_sdl3_library(&dir, soname)?;
+
+    // Explicit FORGE_SDL3_DIR takes precedence and always fails closed (never falls back).
+    if let Some(dir) = env_fn("FORGE_SDL3_DIR") {
+        let dir = PathBuf::from(dir);
+        return open_sdl3_library_confined(&dir, &dir, soname, "FORGE_SDL3_DIR");
+    }
+
+    // Otherwise discover the source-built SDL3 SDK strictly from configured SDK roots:
+    // 1. Forge's configured native root (`FORGE_NATIVE_ROOT` / `forge.toml` `native_dir`).
+    // 2. Broadsword's configured SDK prefix (`BROADSWORD_SDK_PREFIX`, defaulting to
+    //    `$HOME/.local/share/broadsword-sdk`).
+    // System library directories (e.g. `/usr/lib`) are never searched.
+    let mut candidates: Vec<(PathBuf, PathBuf, &'static str)> = Vec::new();
+    if let Some(base) = native_base.filter(|p| p.is_absolute()) {
+        for sub in SDL3_SDK_SUBDIRS {
+            candidates.push((base.clone(), base.join(sub).join("lib"), "Forge native SDK"));
+            candidates.push((base.clone(), base.join(sub), "Forge native SDK"));
+        }
+    }
+
+    let sdk_prefix = match env_fn("BROADSWORD_SDK_PREFIX").filter(|v| !v.is_empty()) {
+        Some(raw) => {
+            let prefix = PathBuf::from(raw);
+            if !prefix.is_absolute() {
+                return Err("BROADSWORD_SDK_PREFIX must be an absolute SDK directory".to_string());
+            }
+            Some((prefix, "BROADSWORD_SDK_PREFIX"))
+        }
+        None => env_fn("HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .filter(|h| h.is_absolute())
+            .map(|h| (h.join(".local/share/broadsword-sdk"), "Broadsword SDK")),
+    };
+    if let Some((prefix, label)) = sdk_prefix {
+        for sub in SDL3_SDK_SUBDIRS {
+            candidates.push((prefix.clone(), prefix.join(sub).join("lib"), label));
+        }
+    }
+
+    let mut searched = Vec::new();
+    for (root, lib_dir, label) in candidates {
+        let path = lib_dir.join(soname);
+        match path.symlink_metadata() {
+            Ok(_) => {
+                // Present (file or symlink): enforce confinement and fail closed.
+                return open_sdl3_library_confined(&root, &lib_dir, soname, label);
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                searched.push(lib_dir.display().to_string());
+            }
+            Err(err) => {
+                return Err(format!(
+                    "cannot inspect {} in {label}: {err}",
+                    path.display()
+                ));
+            }
+        }
+    }
+
+    let detail = if searched.is_empty() {
+        String::new()
+    } else {
+        format!(" (searched: {})", searched.join(", "))
+    };
+    Err(format!(
+        "SDL3 SDK library {soname} not found in configured SDK folders{detail}; \
+         set FORGE_SDL3_DIR to the absolute SDL3 SDK directory containing {soname}"
+    ))
+}
+
+fn load_library(soname: &str) -> Result<DynLib, String> {
+    let native_base =
+        resolve_from_manifest_or_cwd(NativeLib::Base, option_env!("CARGO_MANIFEST_DIR")).ok();
+    let lib = resolve_sdl3_library_with(soname, |k| std::env::var_os(k), native_base)?;
     // SAFETY: SDL_GetVersion takes no arguments and returns an int.
     let get_version: unsafe extern "C" fn() -> c_int =
         unsafe { lib.symbol(c"SDL_GetVersion") }.map_err(|e| e.to_string())?;
@@ -834,6 +918,111 @@ mod tests {
             err.contains("libSDL3_definitely_missing_test.so.0"),
             "error should name the missing library: {err}"
         );
+    }
+
+    #[test]
+    fn sdk_discovery_is_confined_and_never_falls_back_to_system() {
+        let base = std::env::temp_dir().join(format!(
+            "forge-sdl3-discovery-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&base).unwrap();
+
+        // 1. Empty configured SDK roots fail closed and instruct setting FORGE_SDL3_DIR.
+        let empty = base.join("empty");
+        std::fs::create_dir_all(&empty).unwrap();
+        let err = resolve_sdl3_library_with(
+            SDL3_SONAME,
+            |k| match k {
+                "BROADSWORD_SDK_PREFIX" => Some(empty.as_os_str().to_os_string()),
+                _ => None,
+            },
+            Some(empty.clone()),
+        )
+        .expect_err("empty SDK folders must not fall back to system libSDL3");
+        assert!(err.contains("set FORGE_SDL3_DIR"), "{err}");
+        assert!(err.contains(SDL3_SONAME), "{err}");
+
+        // 2. Symlink escaping BROADSWORD_SDK_PREFIX fails closed (never skips to next root).
+        let escape_prefix = base.join("escape-sdk");
+        let escape_lib = escape_prefix.join("sdl3-3.4.22-linux-x86_64/lib");
+        std::fs::create_dir_all(&escape_lib).unwrap();
+        let escape_link = escape_lib.join(SDL3_SONAME);
+        std::os::unix::fs::symlink(std::env::current_exe().unwrap(), &escape_link).unwrap();
+        let err = resolve_sdl3_library_with(
+            SDL3_SONAME,
+            |k| match k {
+                "BROADSWORD_SDK_PREFIX" => Some(escape_prefix.as_os_str().to_os_string()),
+                _ => None,
+            },
+            None,
+        )
+        .expect_err("escaping symlink in configured SDK must be rejected");
+        assert!(err.contains("resolves outside"), "{err}");
+
+        // 3. Explicit FORGE_SDL3_DIR fails closed even when BROADSWORD_SDK_PREFIX is set.
+        let err = resolve_sdl3_library_with(
+            SDL3_SONAME,
+            |k| match k {
+                "FORGE_SDL3_DIR" => Some(empty.as_os_str().to_os_string()),
+                "BROADSWORD_SDK_PREFIX" => Some(escape_prefix.as_os_str().to_os_string()),
+                _ => None,
+            },
+            None,
+        )
+        .expect_err("explicit FORGE_SDL3_DIR must fail closed without falling back");
+        assert!(err.contains("FORGE_SDL3_DIR"), "{err}");
+
+        // 4. Relative BROADSWORD_SDK_PREFIX is rejected.
+        let err = resolve_sdl3_library_with(
+            SDL3_SONAME,
+            |k| match k {
+                "BROADSWORD_SDK_PREFIX" => Some(OsString::from("relative/sdk")),
+                _ => None,
+            },
+            None,
+        )
+        .expect_err("relative BROADSWORD_SDK_PREFIX must be rejected");
+        assert!(err.contains("absolute SDK"), "{err}");
+
+        // 5. SDL_DYNAMIC_API / SDL3_DYNAMIC_API remain rejected under auto-discovery.
+        for key in ["SDL_DYNAMIC_API", "SDL3_DYNAMIC_API"] {
+            let err = resolve_sdl3_library_with(
+                SDL3_SONAME,
+                |k| (k == key).then(|| OsString::from("/tmp/hijack.so")),
+                Some(empty.clone()),
+            )
+            .expect_err("dynamic API redirect must be rejected");
+            assert!(err.contains(&format!("unset {key}")), "{err}");
+        }
+
+        // 6. Auto-discovery finds and loads the real SDK when present without FORGE_SDL3_DIR.
+        if let Some(home) = std::env::var_os("HOME") {
+            let default_prefix = PathBuf::from(home).join(".local/share/broadsword-sdk");
+            let real_lib = default_prefix.join("sdl3-3.4.22-linux-x86_64/lib");
+            if real_lib.join(SDL3_SONAME).exists() {
+                let lib = resolve_sdl3_library_with(
+                    SDL3_SONAME,
+                    |k| match k {
+                        "BROADSWORD_SDK_PREFIX" => Some(default_prefix.as_os_str().to_os_string()),
+                        _ => None,
+                    },
+                    None,
+                )
+                .expect("auto-discovery must load SDL3 from configured SDK prefix");
+                assert!(
+                    lib.path().starts_with(real_lib.canonicalize().unwrap()),
+                    "loaded SDL3 from unexpected path: {}",
+                    lib.path().display()
+                );
+            }
+        }
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
