@@ -36,12 +36,18 @@ pub struct MidiClip {
 impl MidiClip {
     #[must_use]
     pub fn new(ticks_per_beat: u32) -> Self {
-        Self { ticks_per_beat, notes: Vec::new() }
+        Self {
+            ticks_per_beat,
+            notes: Vec::new(),
+        }
     }
 
     pub fn add_note(&mut self, note: MidiNote) -> Result<(), MidiError> {
-        if note.pitch > 127 || note.velocity == 0 || note.velocity > 127 || note.duration_ticks == 0 {
-            return Err(MidiError::InvalidNote("pitch/velocity/duration out of range"));
+        if note.pitch > 127 || note.velocity == 0 || note.velocity > 127 || note.duration_ticks == 0
+        {
+            return Err(MidiError::InvalidNote(
+                "pitch/velocity/duration out of range",
+            ));
         }
         self.notes.push(note);
         Ok(())
@@ -62,6 +68,16 @@ impl MidiClip {
         Ok(())
     }
 
+    /// Tick just past the last sounding note (0 when empty).
+    #[must_use]
+    pub fn end_tick(&self) -> u64 {
+        self.notes
+            .iter()
+            .map(|n| n.start_tick.saturating_add(n.duration_ticks))
+            .max()
+            .unwrap_or(0)
+    }
+
     pub fn transpose(&mut self, semitones: i32) {
         for n in &mut self.notes {
             let shifted = (i32::from(n.pitch) + semitones).clamp(0, 127);
@@ -77,7 +93,8 @@ impl MidiClip {
         let sr = f64::from(sample_rate);
         for n in &self.notes {
             let s0 = ((n.start_tick as f64 / ticks_per_sec) * sr).round() as usize;
-            let s1 = (((n.start_tick + n.duration_ticks) as f64 / ticks_per_sec) * sr).round() as usize;
+            let s1 =
+                (((n.start_tick + n.duration_ticks) as f64 / ticks_per_sec) * sr).round() as usize;
             let freq = 440.0 * 2.0_f64.powf((f64::from(n.pitch) - 69.0) / 12.0);
             let amp = (f64::from(n.velocity) / 127.0) * 0.25;
             let len = s1.saturating_sub(s0).max(1);
