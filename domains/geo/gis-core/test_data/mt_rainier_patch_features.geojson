@@ -1,0 +1,284 @@
+{
+  "type": "FeatureCollection",
+  "name": "mt_rainier_patch_features",
+  "features": [
+    {
+      "type": "Feature",
+      "id": 1,
+      "properties": {
+        "name": "Paradise Valley Rd",
+        "highway": "secondary",
+        "surface": "asphalt"
+      },
+      "geometry": {
+        "type": "LineString",
+        "coordinates": [
+          [
+            -121.7456103,
+            46.7799847
+          ],
+          [
+            -121.7420227,
+            46.7804718
+          ],
+          [
+            -121.7379201,
+            46.7811286
+          ],
+          [
+            -121.7338421,
+            46.7807326
+          ],
+          [
+            -121.7297766,
+            46.7798101
+          ],
+          [
+            -121.7251963,
+            46.7790572
+          ]
+        ]
+      }
+    },
+    {
+      "type": "Feature",
+      "id": 2,
+      "properties": {
+        "name": "Skyline Trail",
+        "highway": "path",
+        "sac_scale": "mountain_hiking"
+      },
+      "geometry": {
+        "type": "LineString",
+        "coordinates": [
+          [
+            -121.7379201,
+            46.7811286
+          ],
+          [
+            -121.7368452,
+            46.783398
+          ],
+          [
+            -121.7347527,
+            46.7854807
+          ],
+          [
+            -121.7369939,
+            46.7879623
+          ],
+          [
+            -121.7359147,
+            46.7904071
+          ],
+          [
+            -121.7325776,
+            46.7910722
+          ]
+        ]
+      }
+    },
+    {
+      "type": "Feature",
+      "id": 3,
+      "properties": {
+        "name": "Glacier Vista Spur",
+        "highway": "track"
+      },
+      "geometry": {
+        "type": "LineString",
+        "coordinates": [
+          [
+            -121.7368452,
+            46.783398
+          ],
+          [
+            -121.7396219,
+            46.7848325
+          ],
+          [
+            -121.7418715,
+            46.7869631
+          ],
+          [
+            -121.743355,
+            46.7890852
+          ]
+        ]
+      }
+    },
+    {
+      "type": "Feature",
+      "id": 4,
+      "properties": {
+        "name": "Edith Creek",
+        "waterway": "stream"
+      },
+      "geometry": {
+        "type": "LineString",
+        "coordinates": [
+          [
+            -121.7282104,
+            46.7920766
+          ],
+          [
+            -121.7293065,
+            46.7889301
+          ],
+          [
+            -121.730662,
+            46.7856109
+          ],
+          [
+            -121.7302296,
+            46.7822719
+          ],
+          [
+            -121.7290352,
+            46.7787489
+          ],
+          [
+            -121.7283104,
+            46.776986
+          ]
+        ]
+      }
+    },
+    {
+      "type": "Feature",
+      "id": 5,
+      "properties": {
+        "name": "Paradise River",
+        "waterway": "river"
+      },
+      "geometry": {
+        "type": "LineString",
+        "coordinates": [
+          [
+            -121.7446296,
+            46.7782191
+          ],
+          [
+            -121.7387478,
+            46.7785054
+          ],
+          [
+            -121.73287,
+            46.778616
+          ],
+          [
+            -121.7290352,
+            46.7787489
+          ],
+          [
+            -121.7247187,
+            46.777648
+          ]
+        ]
+      }
+    },
+    {
+      "type": "Feature",
+      "id": 6,
+      "properties": {
+        "name": "Paradise Inn",
+        "building": "hotel",
+        "tourism": "alpine_hut"
+      },
+      "geometry": {
+        "type": "Polygon",
+        "coordinates": [
+          [
+            [
+              -121.7386904,
+              46.7809616
+            ],
+            [
+              -121.7371581,
+              46.7809447
+            ],
+            [
+              -121.7371375,
+              46.7818219
+            ],
+            [
+              -121.7386699,
+              46.7818388
+            ],
+            [
+              -121.7386904,
+              46.7809616
+            ]
+          ]
+        ]
+      }
+    },
+    {
+      "type": "Feature",
+      "id": 7,
+      "properties": {
+        "name": "Paradise Alpine Meadow",
+        "natural": "meadow"
+      },
+      "geometry": {
+        "type": "Polygon",
+        "coordinates": [
+          [
+            [
+              -121.7429993,
+              46.7824129
+            ],
+            [
+              -121.7394156,
+              46.7827244
+            ],
+            [
+              -121.7388638,
+              46.7844732
+            ],
+            [
+              -121.7424436,
+              46.7843371
+            ],
+            [
+              -121.7429993,
+              46.7824129
+            ]
+          ]
+        ]
+      }
+    },
+    {
+      "type": "Feature",
+      "id": 8,
+      "properties": {
+        "name": "Panorama Point",
+        "natural": "peak",
+        "ele": "2091.5"
+      },
+      "geometry": {
+        "type": "Point",
+        "coordinates": [
+          -121.7359147,
+          46.7904071
+        ]
+      }
+    },
+    {
+      "type": "Feature",
+      "id": 9,
+      "properties": {
+        "name": "Myrtle Falls",
+        "waterway": "waterfall",
+        "tourism": "viewpoint"
+      },
+      "geometry": {
+        "type": "Point",
+        "coordinates": [
+          -121.7302296,
+          46.7822719
+        ]
+      }
+    }
+  ]
+}
