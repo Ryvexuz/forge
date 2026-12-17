@@ -8,6 +8,9 @@ rust-version.workspace = true
 foundation = { path = "../../../core/foundation" }
 numerics = { path = "../../../core/numerics" }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+audio-device = { path = "../../../platform/audio-device" }
+
 [[example]]
 name = "test_gain"
 path = "examples/test_gain.rs"
