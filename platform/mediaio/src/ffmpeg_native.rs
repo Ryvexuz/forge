@@ -329,6 +329,10 @@ pub(crate) mod ffi {
     // `libavcodec/packet.h` / `libavcodec/defs.h`
     pub const AV_PKT_FLAG_KEY: c_int = 1;
     pub const AV_INPUT_BUFFER_PADDING_SIZE: usize = 64;
+    // `libavformat/avformat.h` (`av_seek_frame` flags)
+    pub const AVSEEK_FLAG_BACKWARD: c_int = 1;
+    // `libavutil/avutil.h` (`AV_TIME_BASE`, microseconds)
+    pub const AV_TIME_BASE: i64 = 1_000_000;
     // `libavutil/avutil.h:247`
     pub const AV_NOPTS_VALUE: i64 = i64::MIN;
     // `libavutil/error.h:57` (-MKTAG('E','O','F',' '))
@@ -476,6 +480,7 @@ pub(crate) struct FfmpegApi {
     pub avutil_version: unsafe extern "C" fn() -> c_uint,
     pub avutil_configuration: unsafe extern "C" fn() -> *const c_char,
     pub avutil_license: unsafe extern "C" fn() -> *const c_char,
+    pub av_version_info: unsafe extern "C" fn() -> *const c_char,
     pub av_strerror:
         unsafe extern "C" fn(errnum: c_int, errbuf: *mut c_char, errbuf_size: usize) -> c_int,
     pub av_opt_set: unsafe extern "C" fn(
@@ -612,6 +617,7 @@ pub(crate) struct FfmpegApi {
     pub av_bsf_receive_packet:
         unsafe extern "C" fn(ctx: *mut ffi::AVBSFContext, pkt: *mut ffi::AVPacket) -> c_int,
     pub av_bsf_free: unsafe extern "C" fn(ctx: *mut *mut ffi::AVBSFContext),
+    pub av_bsf_flush: unsafe extern "C" fn(ctx: *mut ffi::AVBSFContext),
 
     // avformat-63
     pub avformat_version: unsafe extern "C" fn() -> c_uint,
@@ -659,6 +665,12 @@ pub(crate) struct FfmpegApi {
     ) -> c_int,
     pub av_read_frame:
         unsafe extern "C" fn(s: *mut ffi::AVFormatContext, pkt: *mut ffi::AVPacket) -> c_int,
+    pub av_seek_frame: unsafe extern "C" fn(
+        s: *mut ffi::AVFormatContext,
+        stream_index: c_int,
+        timestamp: i64,
+        flags: c_int,
+    ) -> c_int,
     pub avformat_close_input: unsafe extern "C" fn(s: *mut *mut ffi::AVFormatContext),
     pub avformat_free_context: unsafe extern "C" fn(s: *mut ffi::AVFormatContext),
 }
@@ -809,6 +821,8 @@ fn expected_struct_layout_entries() -> Vec<(&'static str, i64)> {
             ffi::AV_INPUT_BUFFER_PADDING_SIZE as i64,
         ),
         ("AV_NOPTS_VALUE", ffi::AV_NOPTS_VALUE),
+        ("AVSEEK_FLAG_BACKWARD", i64::from(ffi::AVSEEK_FLAG_BACKWARD)),
+        ("AV_TIME_BASE", ffi::AV_TIME_BASE),
         ("AVERROR_EOF", i64::from(ffi::AVERROR_EOF)),
         ("AVERROR_EAGAIN", i64::from(ffi::AVERROR_EAGAIN)),
         ("AV_SAMPLE_FMT_U8", i64::from(ffi::AV_SAMPLE_FMT_U8)),
@@ -1073,6 +1087,8 @@ int main(void) {
     EMIT_INT("AV_PKT_FLAG_KEY", AV_PKT_FLAG_KEY);
     EMIT_INT("AV_INPUT_BUFFER_PADDING_SIZE", AV_INPUT_BUFFER_PADDING_SIZE);
     EMIT_INT("AV_NOPTS_VALUE", AV_NOPTS_VALUE);
+    EMIT_INT("AVSEEK_FLAG_BACKWARD", AVSEEK_FLAG_BACKWARD);
+    EMIT_INT("AV_TIME_BASE", AV_TIME_BASE);
     EMIT_INT("AVERROR_EOF", AVERROR_EOF);
     EMIT_INT("AVERROR_EAGAIN", AVERROR(EAGAIN));
     EMIT_INT("AV_SAMPLE_FMT_U8", AV_SAMPLE_FMT_U8);
@@ -1567,6 +1583,7 @@ impl FfmpegNative {
                 avutil_version: avutil.symbol("avutil_version")?,
                 avutil_configuration: avutil.symbol("avutil_configuration")?,
                 avutil_license: avutil.symbol("avutil_license")?,
+                av_version_info: avutil.symbol("av_version_info")?,
                 av_strerror: avutil.symbol("av_strerror")?,
                 av_opt_set: avutil.symbol("av_opt_set")?,
                 av_mallocz: avutil.symbol("av_mallocz")?,
@@ -1619,6 +1636,7 @@ impl FfmpegNative {
                 av_bsf_send_packet: avcodec.symbol("av_bsf_send_packet")?,
                 av_bsf_receive_packet: avcodec.symbol("av_bsf_receive_packet")?,
                 av_bsf_free: avcodec.symbol("av_bsf_free")?,
+                av_bsf_flush: avcodec.symbol("av_bsf_flush")?,
 
                 avformat_version: avformat.symbol("avformat_version")?,
                 avformat_configuration: avformat.symbol("avformat_configuration")?,
@@ -1634,6 +1652,7 @@ impl FfmpegNative {
                 avformat_find_stream_info: avformat.symbol("avformat_find_stream_info")?,
                 av_find_best_stream: avformat.symbol("av_find_best_stream")?,
                 av_read_frame: avformat.symbol("av_read_frame")?,
+                av_seek_frame: avformat.symbol("av_seek_frame")?,
                 avformat_close_input: avformat.symbol("avformat_close_input")?,
                 avformat_free_context: avformat.symbol("avformat_free_context")?,
             }
@@ -1702,6 +1721,13 @@ impl FfmpegNative {
     #[must_use]
     pub fn info(&self) -> &FfmpegLibraryInfo {
         &self.info
+    }
+
+    /// FFmpeg release version string reported by `av_version_info()` (e.g. `"9.1"`).
+    #[must_use]
+    pub fn release_version(&self) -> String {
+        // SAFETY: `av_version_info` takes no arguments and returns a static NUL-terminated string.
+        cstr_to_string(unsafe { (self.api.av_version_info)() })
     }
 
     #[inline]
@@ -3004,6 +3030,7 @@ typedef struct AVRational {{ int num; int den; }} AVRational;
 #define AVMEDIA_TYPE_VIDEO 0
 #define AVMEDIA_TYPE_AUDIO 1
 #define AV_NOPTS_VALUE ((int64_t)UINT64_C(0x8000000000000000))
+#define AV_TIME_BASE 1000000
 #define AV_SAMPLE_FMT_U8 0
 #define AV_SAMPLE_FMT_S16 1
 #define AV_SAMPLE_FMT_S32 2
@@ -3162,6 +3189,7 @@ typedef struct AVBSFContext {
 #define AVIO_FLAG_WRITE 2
 #define AVFMT_NOFILE 0x0001
 #define AVFMT_GLOBALHEADER 0x0040
+#define AVSEEK_FLAG_BACKWARD 1
 typedef struct AVIOContext AVIOContext;
 typedef struct AVInputFormat {
     const char *name;

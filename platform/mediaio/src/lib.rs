@@ -16,6 +16,7 @@ pub mod jpeg;
 pub mod limits;
 pub mod pattern;
 pub mod play;
+pub mod pipeline;
 pub mod png;
 pub mod tiled;
 pub mod upscale;

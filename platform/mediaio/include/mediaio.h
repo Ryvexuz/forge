@@ -70,6 +70,45 @@ int32_t mediaio_h264_version(
     size_t out_cap,
     size_t *out_len);
 
+/* `codec_id` values for mediaio_codec_backend_info. */
+#define MEDIAIO_CODEC_AV1 1u
+#define MEDIAIO_CODEC_VP9 2u
+#define MEDIAIO_CODEC_VP8 3u
+#define MEDIAIO_CODEC_FFV1 4u
+#define MEDIAIO_CODEC_MJPEG 5u
+#define MEDIAIO_CODEC_H264 6u
+#define MEDIAIO_CODEC_HEVC 7u
+#define MEDIAIO_CODEC_OPUS 101u
+#define MEDIAIO_CODEC_FLAC 102u
+#define MEDIAIO_CODEC_VORBIS 103u
+#define MEDIAIO_CODEC_PCM_S16LE 104u
+#define MEDIAIO_CODEC_PCM_F32LE 105u
+#define MEDIAIO_CODEC_AAC 106u
+
+/* `direction` values for mediaio_codec_backend_info. */
+#define MEDIAIO_CODEC_DECODE 0u
+#define MEDIAIO_CODEC_ENCODE 1u
+
+/* Writes "<backend> <version>" (e.g. "nvdec 13.0") for the backend selected for
+ * (`codec_id`, `direction`) as UTF-8 + NUL. `*out_len` always receives the string length
+ * (without NUL) once a backend is found, so callers can retry after MEDIAIO_ERR_BUFFER_TOO_SMALL.
+ * Returns MEDIAIO_ERR_INVALID_FORMAT for an unknown codec/direction and
+ * MEDIAIO_ERR_UNSUPPORTED when no backend is available. */
+int32_t mediaio_codec_backend_info(
+    uint32_t codec_id,
+    uint32_t direction,
+    char *out_buf,
+    size_t out_cap,
+    size_t *out_len);
+
+/* Writes "ffmpeg <release> avutil=<v> avcodec=<v> avformat=<v> swscale=<v> swresample=<v>"
+ * for the in-process LGPL FFmpeg libraries as UTF-8 + NUL. Returns MEDIAIO_ERR_UNSUPPORTED when
+ * the staged libraries cannot be loaded. */
+int32_t mediaio_ffmpeg_version(
+    char *out_buf,
+    size_t out_cap,
+    size_t *out_len);
+
 #ifdef __cplusplus
 }
 #endif

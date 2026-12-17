@@ -1,4 +1,5 @@
-//! Panic-caught C ABI boundary over `mediaio` PNG, WAV, and H.264 metadata entrypoints.
+//! Panic-caught C ABI boundary over `mediaio` PNG, WAV, H.264, codec-backend, and FFmpeg
+//! metadata entrypoints.
 //!
 //! Matches `include/mediaio.h`. Every pointer/length pair is validated before slice construction,
 //! all Rust panics across `extern "C"` are caught via `std::panic::catch_unwind`, and named
@@ -8,6 +9,8 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::slice;
 
 use crate::audio::{AudioBuffer, AudioSampleFormat};
+use crate::codec::{AudioCodec, CodecDirection, CodecId, CodecRegistry, VideoCodec};
+use crate::ffmpeg_native::FfmpegNative;
 use crate::h264;
 use crate::image::{ColorTag, Image, SampleFormat};
 use crate::limits::DecodeLimits;
@@ -294,6 +297,142 @@ pub unsafe extern "C" fn mediaio_h264_version(
         dst[..s.len()].copy_from_slice(s.as_bytes());
         dst[s.len()] = 0;
         MEDIAIO_OK
+    }))
+    .unwrap_or(MEDIAIO_ERR_INTERNAL_PANIC)
+}
+
+/// `codec_id` values accepted by [`mediaio_codec_backend_info`] (mirrors `include/mediaio.h`).
+pub const MEDIAIO_CODEC_AV1: u32 = 1;
+pub const MEDIAIO_CODEC_VP9: u32 = 2;
+pub const MEDIAIO_CODEC_VP8: u32 = 3;
+pub const MEDIAIO_CODEC_FFV1: u32 = 4;
+pub const MEDIAIO_CODEC_MJPEG: u32 = 5;
+pub const MEDIAIO_CODEC_H264: u32 = 6;
+pub const MEDIAIO_CODEC_HEVC: u32 = 7;
+pub const MEDIAIO_CODEC_OPUS: u32 = 101;
+pub const MEDIAIO_CODEC_FLAC: u32 = 102;
+pub const MEDIAIO_CODEC_VORBIS: u32 = 103;
+pub const MEDIAIO_CODEC_PCM_S16LE: u32 = 104;
+pub const MEDIAIO_CODEC_PCM_F32LE: u32 = 105;
+pub const MEDIAIO_CODEC_AAC: u32 = 106;
+
+/// `direction` values accepted by [`mediaio_codec_backend_info`].
+pub const MEDIAIO_CODEC_DECODE: u32 = 0;
+pub const MEDIAIO_CODEC_ENCODE: u32 = 1;
+
+/// Maps a C ABI `codec_id` to [`CodecId`].
+#[must_use]
+pub fn codec_id_from_c(codec_id: u32) -> Option<CodecId> {
+    Some(match codec_id {
+        MEDIAIO_CODEC_AV1 => CodecId::Video(VideoCodec::Av1),
+        MEDIAIO_CODEC_VP9 => CodecId::Video(VideoCodec::Vp9),
+        MEDIAIO_CODEC_VP8 => CodecId::Video(VideoCodec::Vp8),
+        MEDIAIO_CODEC_FFV1 => CodecId::Video(VideoCodec::Ffv1),
+        MEDIAIO_CODEC_MJPEG => CodecId::Video(VideoCodec::Mjpeg),
+        MEDIAIO_CODEC_H264 => CodecId::Video(VideoCodec::H264),
+        MEDIAIO_CODEC_HEVC => CodecId::Video(VideoCodec::Hevc),
+        MEDIAIO_CODEC_OPUS => CodecId::Audio(AudioCodec::Opus),
+        MEDIAIO_CODEC_FLAC => CodecId::Audio(AudioCodec::Flac),
+        MEDIAIO_CODEC_VORBIS => CodecId::Audio(AudioCodec::Vorbis),
+        MEDIAIO_CODEC_PCM_S16LE => CodecId::Audio(AudioCodec::PcmS16Le),
+        MEDIAIO_CODEC_PCM_F32LE => CodecId::Audio(AudioCodec::PcmF32Le),
+        MEDIAIO_CODEC_AAC => CodecId::Audio(AudioCodec::Aac),
+        _ => return None,
+    })
+}
+
+fn direction_from_c(direction: u32) -> Option<CodecDirection> {
+    match direction {
+        MEDIAIO_CODEC_DECODE => Some(CodecDirection::Decode),
+        MEDIAIO_CODEC_ENCODE => Some(CodecDirection::Encode),
+        _ => None,
+    }
+}
+
+/// Writes `s` + NUL into `out_buf`, always reporting the string length (without NUL) in
+/// `*out_len`. Caller has checked both pointers are non-null.
+fn write_c_string(s: &str, out_buf: *mut u8, out_cap: usize, out_len: *mut usize) -> i32 {
+    let needed = s.len() + 1;
+    write_opt(out_len, s.len());
+    if out_cap < needed {
+        return MEDIAIO_ERR_BUFFER_TOO_SMALL;
+    }
+    // SAFETY: `out_buf` has `out_cap >= needed` writable bytes per the C ABI contract. Only the
+    // `needed` bytes actually written are borrowed, so an oversized `out_cap` (e.g. `SIZE_MAX`,
+    // beyond `isize::MAX`) never forms an invalid slice.
+    let dst = unsafe { slice::from_raw_parts_mut(out_buf, needed) };
+    dst[..s.len()].copy_from_slice(s.as_bytes());
+    dst[s.len()] = 0;
+    MEDIAIO_OK
+}
+
+/// Writes `"<backend> <version>"` (e.g. `"nvdec 13.0"`, `"ffmpeg-royalty-free 9.1"`) for the
+/// backend [`CodecRegistry::global`] selects for `(codec_id, direction)`, as UTF-8 + NUL.
+///
+/// Returns `MEDIAIO_ERR_INVALID_FORMAT` for an unknown `codec_id`/`direction`,
+/// `MEDIAIO_ERR_UNSUPPORTED` when no backend is available, and
+/// `MEDIAIO_ERR_BUFFER_TOO_SMALL` (with `*out_len` set) when `out_cap` is too small.
+///
+/// # Safety
+/// `out_buf` must point to `out_cap` writable bytes and `out_len` to a writable `size_t`.
+/// Only the first `*out_len + 1` bytes of `out_buf` are ever touched.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mediaio_codec_backend_info(
+    codec_id: u32,
+    direction: u32,
+    out_buf: *mut u8,
+    out_cap: usize,
+    out_len: *mut usize,
+) -> i32 {
+    catch_unwind(AssertUnwindSafe(|| {
+        if out_buf.is_null() || out_len.is_null() {
+            return MEDIAIO_ERR_NULL_PTR;
+        }
+        let (Some(codec), Some(dir)) = (codec_id_from_c(codec_id), direction_from_c(direction))
+        else {
+            return MEDIAIO_ERR_INVALID_FORMAT;
+        };
+        let Some((backend, version)) = CodecRegistry::global().backend_version(codec, dir) else {
+            return MEDIAIO_ERR_UNSUPPORTED;
+        };
+        write_c_string(&format!("{backend} {version}"), out_buf, out_cap, out_len)
+    }))
+    .unwrap_or(MEDIAIO_ERR_INTERNAL_PANIC)
+}
+
+/// Writes the loaded in-process LGPL FFmpeg release and library versions
+/// (`"ffmpeg <release> avutil=<v> avcodec=<v> avformat=<v> swscale=<v> swresample=<v>"`)
+/// as UTF-8 + NUL.
+///
+/// Returns `MEDIAIO_ERR_UNSUPPORTED` when the staged FFmpeg libraries cannot be loaded.
+///
+/// # Safety
+/// `out_buf` must point to `out_cap` writable bytes and `out_len` to a writable `size_t`.
+/// Only the first `*out_len + 1` bytes of `out_buf` are ever touched.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mediaio_ffmpeg_version(
+    out_buf: *mut u8,
+    out_cap: usize,
+    out_len: *mut usize,
+) -> i32 {
+    catch_unwind(AssertUnwindSafe(|| {
+        if out_buf.is_null() || out_len.is_null() {
+            return MEDIAIO_ERR_NULL_PTR;
+        }
+        let Ok(ff) = FfmpegNative::global() else {
+            return MEDIAIO_ERR_UNSUPPORTED;
+        };
+        let v = &ff.info().versions;
+        let s = format!(
+            "ffmpeg {} avutil={} avcodec={} avformat={} swscale={} swresample={}",
+            ff.release_version(),
+            v.avutil,
+            v.avcodec,
+            v.avformat,
+            v.swscale,
+            v.swresample
+        );
+        write_c_string(&s, out_buf, out_cap, out_len)
     }))
     .unwrap_or(MEDIAIO_ERR_INTERNAL_PANIC)
 }

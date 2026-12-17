@@ -6,7 +6,10 @@
 
 use crash_sim_core::vec3::Vec3;
 use mediaio::ffmpeg_native::{demux_decode_yuv420_from_file, encode_mux_yuv420_to_file, EncodeConfig};
+use mediaio::codec::{CodecId, VideoCodec, VideoStreamConfig};
+use mediaio::container::Demuxer;
 use mediaio::limits::DecodeLimits;
+use mediaio::pipeline::{MediaStreamWriter, VideoStreamReader};
 use mediaio::video::VideoFrame;
 use mediaio::yuv::{rgb_to_yuv_bt709_limited, yuv_bt709_limited_pixel};
 
@@ -229,6 +232,299 @@ pub fn decode_mp4(mp4: &[u8], width: u32, height: u32) -> Result<Vec<Vec<u8>>, S
     result
 }
 
+/// In-process container summary of an encoded replay video (no `ffprobe` on `PATH`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VideoContainerProbe {
+    /// FFmpeg demuxer name, e.g. `"matroska,webm"` or `"mov,mp4,m4a,3gp,3g2,mj2"`.
+    pub format_name: String,
+    /// Video codec name, e.g. `"ffv1"` or `"h264"`.
+    pub codec: String,
+    /// Stored (coded) picture width.
+    pub width: u32,
+    /// Stored (coded) picture height. FFV1 replays from [`encode_ffv1_mkv`] store three stacked
+    /// RGB planes, so this is three times the replay height (rounded up to even).
+    pub height: u32,
+    /// Number of video packets (frames) in the container, counted by demuxing.
+    pub frame_count: u64,
+    /// Container duration in microseconds, if known.
+    pub duration_us: Option<i64>,
+}
+
+/// Encode RGB24 frames (each `width * height * 3` bytes) losslessly as FFV1 in Matroska.
+///
+/// FFV1 is royalty-free and always available in the staged LGPL FFmpeg. mediaio's codec layer
+/// carries 8-bit YUV 4:2:0 pictures, and 4:2:0 chroma subsampling cannot hold RGB exactly, so
+/// each replay frame is stored as one picture whose luma holds the R, G and B planes stacked top
+/// to bottom (chroma fixed at 128). The picture is `width x (3 * height)`, each side rounded up
+/// to even as YUV 4:2:0 requires (padding is zero). FFV1 is lossless, so [`decode_video_auto`]
+/// returns the exact input bytes.
+pub fn encode_ffv1_mkv(
+    frames: &[Vec<u8>],
+    width: u32,
+    height: u32,
+    fps: u32,
+) -> Result<Vec<u8>, String> {
+    if frames.is_empty() {
+        return Err("an FFV1 replay needs at least one frame".into());
+    }
+    if fps == 0 {
+        return Err("fps must be greater than 0".into());
+    }
+    if width == 0 || height == 0 {
+        return Err(format!("invalid frame dimensions {width}x{height}"));
+    }
+    let (stored_width, stored_height) = planar_rgb_dimensions(width, height)
+        .ok_or_else(|| format!("frame size {width}x{height} is too large"))?;
+    let need = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|px| px.checked_mul(3))
+        .ok_or_else(|| format!("frame size {width}x{height} is too large"))?;
+    if let Some(i) = frames.iter().position(|f| f.len() != need) {
+        return Err(format!("frame {i} must be {need} bytes"));
+    }
+    let cfg = VideoStreamConfig::encode(VideoCodec::Ffv1, stored_width, stored_height, fps);
+    let dir = PrivateTempDir::new()?;
+    let path = dir.path().join("replay.mkv");
+    (|| {
+        let mut writer = MediaStreamWriter::create(&path, Some("matroska"), Some(&cfg), None)
+            .map_err(|e| format!("opening the FFV1 writer: {e}"))?;
+        let mut picture = planar_rgb_picture(stored_width, stored_height);
+        for (i, rgb) in frames.iter().enumerate() {
+            pack_rgb_planes(rgb, width, height, &mut picture);
+            picture.pts = i as i64;
+            writer
+                .write_video_frame(&picture)
+                .map_err(|e| format!("FFV1 encode of frame {i} failed: {e}"))?;
+        }
+        writer
+            .finish()
+            .map_err(|e| format!("finishing the FFV1 replay: {e}"))?;
+        std::fs::read(&path).map_err(|e| format!("reading the mkv: {e}"))
+    })()
+}
+
+/// Probe an encoded replay video in-process via `mediaio::container` (no `ffprobe` on `PATH`).
+pub fn probe_video_container(bytes: &[u8]) -> Result<VideoContainerProbe, String> {
+    let limits = DecodeLimits::standard_4k();
+    with_temp_media(bytes, &limits, |path| {
+        let mut demuxer =
+            Demuxer::open(path, &limits).map_err(|e| format!("opening the container: {e}"))?;
+        let info = demuxer.info().clone();
+        let track = info
+            .first_video()
+            .ok_or_else(|| "the container has no video track".to_string())?;
+        let mut frame_count = 0_u64;
+        while let Some(pkt) = demuxer
+            .next_packet()
+            .map_err(|e| format!("demuxing: {e}"))?
+        {
+            if pkt.stream_index == track.stream_index {
+                frame_count += 1;
+            }
+        }
+        Ok(VideoContainerProbe {
+            format_name: info.format_name.clone(),
+            codec: track.codec.as_str().to_string(),
+            width: track.width.unwrap_or(0),
+            height: track.height.unwrap_or(0),
+            frame_count,
+            duration_us: info.duration_us,
+        })
+    })
+}
+
+/// Decode any supported replay video back to RGB24 frames of a known size, choosing the
+/// container, codec and backend automatically (`mediaio::pipeline`, hardware-first).
+///
+/// FFV1 pictures with the stacked-plane size [`encode_ffv1_mkv`] writes for `width x height`
+/// decode losslessly from their RGB planes. Pictures of exactly `width x height` (e.g. [`encode_mp4`]
+/// output) are converted from BT.709 limited-range YUV 4:2:0.
+///
+/// Uses [`DecodeLimits::standard_4k`]; see [`decode_video_auto_with_limits`].
+pub fn decode_video_auto(bytes: &[u8], width: u32, height: u32) -> Result<Vec<Vec<u8>>, String> {
+    decode_video_auto_with_limits(bytes, width, height, &DecodeLimits::standard_4k())
+}
+
+/// [`decode_video_auto`] under explicit `limits`. Besides the per-file and per-frame limits the
+/// container and decoders enforce, the total RGB24 output returned is capped at
+/// `limits.max_bytes`, so a small container of many cheap (e.g. skip) frames cannot exhaust memory.
+pub fn decode_video_auto_with_limits(
+    bytes: &[u8],
+    width: u32,
+    height: u32,
+    limits: &DecodeLimits,
+) -> Result<Vec<Vec<u8>>, String> {
+    if width == 0 || height == 0 {
+        return Err(format!("invalid target dimensions {width}x{height}"));
+    }
+    let frame_bytes = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|px| px.checked_mul(3))
+        .ok_or_else(|| format!("frame size {width}x{height} is too large"))?;
+    with_temp_media(bytes, limits, |path| {
+        let mut reader = VideoStreamReader::open(path, limits)
+            .map_err(|e| format!("opening the replay video: {e}"))?;
+        let planar = planar_rgb_dimensions(width, height);
+        let planar_rgb = reader.track().codec == CodecId::Video(VideoCodec::Ffv1)
+            && planar == Some((reader.config().width, reader.config().height));
+        let mut frame = planar_rgb_picture(0, 0);
+        let mut out = Vec::new();
+        let mut total = 0_usize;
+        while reader
+            .read_frame_into(&mut frame)
+            .map_err(|e| format!("decoding frame {}: {e}", out.len()))?
+        {
+            total = total
+                .checked_add(frame_bytes)
+                .filter(|&t| t <= limits.max_bytes)
+                .ok_or_else(|| {
+                    format!(
+                        "decoded output exceeds DecodeLimits max_bytes {} at frame {}",
+                        limits.max_bytes,
+                        out.len()
+                    )
+                })?;
+            if planar_rgb {
+                if planar != Some((frame.width, frame.height)) {
+                    return Err(format!(
+                        "decoded FFV1 picture {}x{} does not match the {width}x{height} plane layout",
+                        frame.width, frame.height
+                    ));
+                }
+                out.push(unpack_rgb_planes(&frame, width, height));
+            } else {
+                if frame.width != width || frame.height != height {
+                    return Err(format!(
+                        "decoded frame dimensions {}x{} do not match expected {width}x{height}",
+                        frame.width, frame.height
+                    ));
+                }
+                out.push(yuv420_frame_to_rgb(&frame));
+            }
+        }
+        Ok(out)
+    })
+}
+
+fn planar_rgb_picture(width: u32, stored_height: u32) -> VideoFrame {
+    let (cw, ch) = VideoFrame::chroma_dimensions(width, stored_height);
+    VideoFrame {
+        width,
+        height: stored_height,
+        y: vec![0; width as usize * stored_height as usize],
+        u: vec![128; cw as usize * ch as usize],
+        v: vec![128; cw as usize * ch as usize],
+        pts: 0,
+    }
+}
+
+/// Stored FFV1 picture size for a `width x height` RGB replay: three stacked planes, each side
+/// rounded up to even. `None` on overflow.
+fn planar_rgb_dimensions(width: u32, height: u32) -> Option<(u32, u32)> {
+    let w = width.checked_add(width & 1)?;
+    let h = height.checked_mul(3)?;
+    Some((w, h.checked_add(h & 1)?))
+}
+
+/// Writes interleaved RGB24 into the luma plane as stacked R, G, B planes of `height` rows each
+/// (row stride `picture.width`).
+fn pack_rgb_planes(rgb: &[u8], width: u32, height: u32, picture: &mut VideoFrame) {
+    let (w, h, stride) = (width as usize, height as usize, picture.width as usize);
+    for (i, px) in rgb.as_chunks::<3>().0.iter().enumerate() {
+        let (row, col) = (i / w, i % w);
+        for (c, &value) in px.iter().enumerate() {
+            picture.y[(c * h + row) * stride + col] = value;
+        }
+    }
+}
+
+fn unpack_rgb_planes(picture: &VideoFrame, width: u32, height: u32) -> Vec<u8> {
+    let (w, h, stride) = (width as usize, height as usize, picture.width as usize);
+    let mut rgb = Vec::with_capacity(w * h * 3);
+    for row in 0..h {
+        for col in 0..w {
+            for c in 0..3 {
+                rgb.push(picture.y[(c * h + row) * stride + col]);
+            }
+        }
+    }
+    rgb
+}
+
+/// Writes `bytes` (at most `limits.max_bytes`) to a new file in a [`PrivateTempDir`], runs `f`
+/// on its path, and removes the directory.
+fn with_temp_media<T>(
+    bytes: &[u8],
+    limits: &DecodeLimits,
+    f: impl FnOnce(&std::path::Path) -> Result<T, String>,
+) -> Result<T, String> {
+    if bytes.is_empty() {
+        return Err("the video byte stream is empty".into());
+    }
+    if bytes.len() > limits.max_bytes {
+        return Err(format!(
+            "video byte stream of {} bytes exceeds DecodeLimits max_bytes {}",
+            bytes.len(),
+            limits.max_bytes
+        ));
+    }
+    let dir = PrivateTempDir::new()?;
+    let path = dir.path().join("input.media");
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&path)
+        .map_err(|e| format!("creating the temp video: {e}"))?;
+    std::io::Write::write_all(&mut file, bytes).map_err(|e| format!("writing the video: {e}"))?;
+    drop(file);
+    f(&path)
+}
+
+/// A freshly created, owner-only (`0700` on Unix) directory under the system temp dir, removed
+/// on drop. Creation fails rather than reusing anything already at the name (including a
+/// symlink), so files inside cannot be redirected by other local users.
+struct PrivateTempDir(std::path::PathBuf);
+
+impl PrivateTempDir {
+    fn new() -> Result<Self, String> {
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        #[cfg(unix)]
+        let builder = {
+            let mut b = std::fs::DirBuilder::new();
+            std::os::unix::fs::DirBuilderExt::mode(&mut b, 0o700);
+            b
+        };
+        // Windows: the per-user %TEMP% already carries an owner-only ACL.
+        #[cfg(not(unix))]
+        let builder = std::fs::DirBuilder::new();
+        let base = std::env::temp_dir();
+        for _ in 0..64 {
+            let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let path = base.join(format!("crash-sim-{}-{seq}-{nanos}", std::process::id()));
+            match builder.create(&path) {
+                Ok(()) => return Ok(Self(path)),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(format!("creating a private temp dir: {e}")),
+            }
+        }
+        Err("could not create a unique private temp dir".into())
+    }
+
+    fn path(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+
+impl Drop for PrivateTempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 fn rgb_to_yuv420_frame(rgb: &[u8], width: u32, height: u32, pts: i64) -> VideoFrame {
     let w = width as usize;
     let h = height as usize;
@@ -366,4 +662,57 @@ fn num(tok: Option<&str>, line: usize) -> Result<f64, String> {
         return Err(format!("line {line}: `{tok}` is not finite"));
     }
     Ok(v)
+}
+
+#[cfg(test)]
+mod temp_media_tests {
+    use super::{DecodeLimits, PrivateTempDir, with_temp_media};
+
+    #[test]
+    fn private_temp_dir_is_owner_only_fresh_and_removed() {
+        let dir = PrivateTempDir::new().expect("private dir");
+        let path = dir.path().to_path_buf();
+        let meta = std::fs::symlink_metadata(&path).expect("stat");
+        assert!(meta.is_dir() && !meta.file_type().is_symlink());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(meta.permissions().mode() & 0o777, 0o700);
+        }
+        let other = PrivateTempDir::new().expect("second dir");
+        assert_ne!(other.path(), path);
+        drop(dir);
+        assert!(!path.exists(), "dir not removed on drop");
+    }
+
+    #[test]
+    fn with_temp_media_writes_a_new_private_file_and_cleans_up() {
+        let limits = DecodeLimits::standard_4k();
+        let mut seen = None;
+        let got = with_temp_media(b"payload", &limits, |p| {
+            seen = Some(p.to_path_buf());
+            assert!(
+                !std::fs::symlink_metadata(p)
+                    .unwrap()
+                    .file_type()
+                    .is_symlink()
+            );
+            std::fs::read(p).map_err(|e| e.to_string())
+        })
+        .expect("temp media");
+        assert_eq!(got, b"payload");
+        let p = seen.unwrap();
+        assert!(
+            !p.exists() && !p.parent().unwrap().exists(),
+            "temp media left behind"
+        );
+
+        let mut tiny = limits;
+        tiny.max_bytes = 3;
+        let err = with_temp_media(b"payload", &tiny, |_| -> Result<(), String> {
+            panic!("must not run for oversized input")
+        })
+        .expect_err("oversized");
+        assert!(err.contains("max_bytes"), "{err}");
+    }
 }
