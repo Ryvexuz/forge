@@ -8,6 +8,7 @@ pub mod numerics;
 pub mod physics;
 pub mod rendering;
 pub mod simulation;
+pub mod studio_pipelines;
 pub mod studio_workflows;
 
 use agent_api::{
@@ -63,5 +64,6 @@ pub fn build_default_provider_registry() -> ProviderRegistry {
     nodegraph::register(&mut reg);
     physics::register(&mut reg);
     simulation::register(&mut reg);
+    studio_pipelines::register(&mut reg);
     reg
 }

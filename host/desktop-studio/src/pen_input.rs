@@ -72,6 +72,24 @@ pub fn pen_sample_to_stylus_dab(
     ))
 }
 
+/// Maps a [`PenSample`] inside `canvas_rect` to a [`StylusDab`] using the sample's own
+/// `rotation` field (from GAP-05 pen rotation support).
+#[must_use]
+pub fn pen_sample_to_stylus_dab_auto(
+    sample: PenSample,
+    canvas_rect: UiRect,
+    doc_width: u32,
+    doc_height: u32,
+) -> Option<StylusDab> {
+    pen_sample_to_stylus_dab(
+        sample,
+        canvas_rect,
+        doc_width,
+        doc_height,
+        f32::from(sample.rotation),
+    )
+}
+
 /// Converts a [`PaintedSample`] (`t0_input_us`, `t1_raster_us`) plus a display
 /// presentation timestamp (`t2_present_us`) into a validated `brush_engine::lag::LagSample`.
 pub fn painted_sample_to_lag(
@@ -92,6 +110,12 @@ pub struct PaintedSample {
 pub(crate) struct PointerState {
     pen: Option<PenSample>,
     pub(crate) painting: bool,
+}
+
+impl PointerState {
+    pub(crate) fn active_pen(&self) -> Option<PenSample> {
+        self.pen
+    }
 }
 
 impl DesktopStudioApp {
@@ -158,6 +182,19 @@ impl DesktopStudioApp {
         self.route_pointer(ev).map(|(keep_running, _)| keep_running)
     }
 
+    /// Records a validated `t0 -> t1 -> t2` lag sample onto the active multi-layer
+    /// `ImageDocument` (returns `Ok(None)` when multi-layer mode is inactive).
+    pub fn record_image_doc_present_lag(
+        &mut self,
+        painted: PaintedSample,
+        present_us: u64,
+    ) -> Result<Option<LagSample>, LagError> {
+        let Some(doc) = self.workspace.interactive.image_doc.as_mut() else {
+            return Ok(None);
+        };
+        doc.record_painted_lag(painted, present_us).map(Some)
+    }
+
     pub(crate) fn cancel_contact(&mut self) {
         if self.pointer.painting || self.pointer.pen.is_some() {
             self.release_pointer();
@@ -168,6 +205,11 @@ impl DesktopStudioApp {
         self.pointer = PointerState::default();
         self.pen_active = false;
         self.pen_pressure = 1.0;
+        if let Some(doc) = self.workspace.interactive.image_doc.as_mut()
+            && doc.has_active_stroke()
+        {
+            let _ = doc.finish_interactive_stroke();
+        }
         self.end_sculpt_stroke();
         self.drag_entity_undo_pushed = false;
     }

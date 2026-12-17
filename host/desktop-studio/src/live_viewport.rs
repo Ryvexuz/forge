@@ -52,6 +52,11 @@ pub struct StudioAssetSync {
     pub db: AssetDb,
     pub watcher: AssetWatcher,
     pub derived_cache: DerivedCache,
+    /// When true, watched files are ingested into the Studio document
+    /// (`workspace.context.doc.db`) and `db` keeps a persisted mirror of them.
+    pub unified: bool,
+    /// Outcome of the latest watched `.png` decode (S05 live sync).
+    pub png_status: crate::asset_live_sync::WatchedPngStatus,
 }
 
 impl StudioAssetSync {
@@ -78,6 +83,8 @@ impl StudioAssetSync {
             db,
             watcher,
             derived_cache,
+            unified: false,
+            png_status: Default::default(),
         })
     }
 
@@ -86,9 +93,25 @@ impl StudioAssetSync {
         &mut self,
         inspector: &mut ViewportInspectorState,
     ) -> Result<Vec<(String, AssetKind, PathBuf)>, String> {
+        self.poll_changes_into(None, inspector)
+    }
+
+    /// Like [`Self::poll_changes`], but ingests into `target` (the Studio document's
+    /// `AssetDb`) when given. The persisted `db` then mirrors only the watched records,
+    /// so a restart reloads the same files without persisting unrelated document assets.
+    pub fn poll_changes_into(
+        &mut self,
+        target: Option<&mut AssetDb>,
+        inspector: &mut ViewportInspectorState,
+    ) -> Result<Vec<(String, AssetKind, PathBuf)>, String> {
+        let mirrored = target.is_some();
+        let db: &mut AssetDb = match target {
+            Some(db) => db,
+            None => &mut self.db,
+        };
         let change_set = self
             .watcher
-            .poll_with_cache(&mut self.db, &mut self.derived_cache)
+            .poll_with_cache(db, &mut self.derived_cache)
             .map_err(|e| format!("AssetWatcher poll failed: {e}"))?;
 
         inspector.watcher.enabled = true;
@@ -97,6 +120,7 @@ impl StudioAssetSync {
         inspector.watcher.poll_count += 1;
 
         let mut reloaded = Vec::new();
+        let mut mirror = Vec::new();
         for ch in &change_set.changes {
             if matches!(ch.change, WatchChangeKind::Created | WatchChangeKind::Modified) {
                 let mut pmap = BTreeMap::new();
@@ -109,11 +133,30 @@ impl StudioAssetSync {
                     pmap,
                 );
                 if let Some(id) = ch.asset_id {
-                    let _ = self.db.set_provenance(id, prov);
+                    let _ = db.set_provenance(id, prov.clone());
+                    if mirrored && let Some(rec) = db.get(id) {
+                        mirror.push((
+                            ch.uri.clone(),
+                            Some((rec.kind, rec.payload.to_vec(), rec.metadata.clone(), prov)),
+                        ));
+                    }
                 }
                 inspector.watcher.reload_count += 1;
                 inspector.watcher.last_reloaded_uri = ch.uri.clone();
                 reloaded.push((ch.uri.clone(), ch.kind, ch.path.clone()));
+            } else if mirrored {
+                mirror.push((ch.uri.clone(), None));
+            }
+        }
+        for (uri, record) in mirror {
+            match record {
+                Some((kind, payload, metadata, prov)) => {
+                    let id = self.db.upsert(uri, kind, payload, metadata);
+                    let _ = self.db.set_provenance(id, prov);
+                }
+                None => {
+                    let _ = self.db.remove_by_uri(&uri);
+                }
             }
         }
 
