@@ -265,3 +265,107 @@ impl FfmpegNative {
         })
     }
 }
+
+/// Bytes in one packed PCM16 stereo frame.
+const PCM16_STEREO_FRAME: usize = 4;
+
+/// One persistent libswresample context converting packed PCM16 stereo between two rates.
+///
+/// Filter history and phase survive between [`Self::convert`] calls, so a stream fed in
+/// chunks produces the same samples as one uninterrupted conversion. The context borrows the
+/// loaded libraries and is freed before they can be unloaded.
+pub(crate) struct Pcm16StereoContext<'a> {
+    native: &'a FfmpegNative,
+    swr: SwrGuard<'a>,
+}
+
+impl FfmpegNative {
+    /// Opens an initialized PCM16 stereo context. Rates must already be validated as positive.
+    pub(crate) fn open_pcm16_stereo_context(
+        &self,
+        in_rate: c_int,
+        out_rate: c_int,
+    ) -> Result<Pcm16StereoContext<'_>, FfmpegError> {
+        let mut layout = ffi::AVChannelLayout::zeroed();
+        // SAFETY: initializes the default layout for two channels.
+        unsafe { (self.api.av_channel_layout_default)(&mut layout, 2) };
+        let mut ptr: *mut ffi::SwrContext = null_mut();
+        // SAFETY: `layout` is initialized; the sample formats and positive rates are valid.
+        let rc = unsafe {
+            (self.api.swr_alloc_set_opts2)(
+                &mut ptr,
+                &layout,
+                ffi::AV_SAMPLE_FMT_S16,
+                out_rate,
+                &layout,
+                ffi::AV_SAMPLE_FMT_S16,
+                in_rate,
+                0,
+                null_mut(),
+            )
+        };
+        // SAFETY: `swr_alloc_set_opts2` copied the layout; release the stack copy.
+        unsafe { (self.api.av_channel_layout_uninit)(&mut layout) };
+        let swr = SwrGuard {
+            api: &self.api,
+            ptr,
+        };
+        self.check_rc("swr_alloc_set_opts2", rc)?;
+        if swr.ptr.is_null() {
+            return Err(FfmpegError::FfmpegCall {
+                op: "swr_alloc_set_opts2",
+                code: -12,
+                detail: "allocation failed".into(),
+            });
+        }
+        // SAFETY: `swr.ptr` is a configured, non-null context.
+        self.check_rc("swr_init", unsafe { (self.api.swr_init)(swr.ptr) })?;
+        Ok(Pcm16StereoContext { native: self, swr })
+    }
+}
+
+impl Pcm16StereoContext<'_> {
+    /// Upper bound on the frames the next conversion of `in_frames` input frames can return,
+    /// including delayed samples (`in_frames == 0` bounds the drain).
+    pub(crate) fn output_bound(&self, in_frames: c_int) -> Result<usize, FfmpegError> {
+        // SAFETY: live initialized context; the query does not change its state.
+        let n = unsafe { (self.native.api.swr_get_out_samples)(self.swr.ptr, in_frames) };
+        self.native.check_rc("swr_get_out_samples", n)?;
+        Ok(n as usize)
+    }
+
+    /// Converts whole packed frames, or drains delayed samples when `input` is `None`, into
+    /// `out`. Both buffers must hold whole frames whose packed byte counts fit `c_int`, because
+    /// `libswresample` computes packed copy sizes in signed `int` bytes. Returns frames written.
+    pub(crate) fn convert(
+        &mut self,
+        input: Option<&[u8]>,
+        out: &mut [u8],
+    ) -> Result<usize, FfmpegError> {
+        let frames = |bytes: usize, what: &str| {
+            c_int::try_from(bytes)
+                .map(|b| b / PCM16_STEREO_FRAME as c_int)
+                .map_err(|_| {
+                    FfmpegError::InvalidInput(format!("{what} of {bytes} bytes exceeds i32"))
+                })
+        };
+        let out_frames = frames(out.len(), "output")?;
+        let dst = out.as_mut_ptr();
+        let (src, in_frames) = match input {
+            Some(data) => (data.as_ptr(), frames(data.len(), "input")?),
+            None => (null(), 0),
+        };
+        let src_planes = if input.is_some() {
+            std::ptr::from_ref(&src)
+        } else {
+            null()
+        };
+        // SAFETY: packed stereo uses one plane; `dst` holds `out_frames` frames and `src` holds
+        // `in_frames` frames. A null input plane flushes the delayed samples.
+        let n = unsafe {
+            (self.native.api.swr_convert)(self.swr.ptr, &dst, out_frames, src_planes, in_frames)
+        };
+        self.native.check_rc("swr_convert", n)?;
+        Ok(n as usize)
+    }
+}
