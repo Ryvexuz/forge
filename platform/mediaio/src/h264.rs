@@ -6,17 +6,15 @@ use std::fmt;
 use std::io::{BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdout, Command, Stdio};
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 use std::thread::JoinHandle;
-
-use foundation::native::NativeLib;
 
 use crate::limits::DecodeLimits;
 use crate::video::VideoFrame;
 
-/// Pinned codec identifier required by `h264_library_present_and_pinned`.
-pub const EXPECTED_LIBRARY_NAME: &str = "ffmpeg";
-pub const EXPECTED_MAJOR_MINOR: &str = "9.1";
+// Temporary compatibility re-exports & forwarding shims over `mediaio::ffmpeg_cli`
+// so WP-6a, WP-6b, and WP-6d can migrate in parallel; WP-1b owns removing these.
+pub use crate::ffmpeg_cli::{EXPECTED_LIBRARY_NAME, EXPECTED_MAJOR_MINOR};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum H264Error {
@@ -41,105 +39,32 @@ impl fmt::Display for H264Error {
 
 impl std::error::Error for H264Error {}
 
-#[cfg(windows)]
-const FFMPEG_EXE_NAME: &str = "ffmpeg.exe";
-#[cfg(not(windows))]
-const FFMPEG_EXE_NAME: &str = "ffmpeg";
-
-static CACHED_FFMPEG: OnceLock<PathBuf> = OnceLock::new();
-
-fn resolve_ffmpeg_root_dir() -> Result<PathBuf, H264Error> {
-    foundation::native::resolve_from_manifest_or_cwd(
-        NativeLib::Ffmpeg,
-        option_env!("CARGO_MANIFEST_DIR"),
-    )
-    .map_err(|e| H264Error::MissingLibrary(e.to_string()))
-}
-
 /// Validates raw `ffmpeg -version` stdout text for pinned 9.1 / n9.1 version and zero-GPL policy.
+///
+/// Temporary compatibility wrapper over [`crate::ffmpeg_cli::validate_ffmpeg_version_output`].
 pub fn validate_ffmpeg_version_output(stdout: &str) -> Result<String, H264Error> {
-    let first_line = stdout.lines().next().unwrap_or("").trim();
-    let raw_version = first_line
-        .split_whitespace()
-        .nth(2)
-        .unwrap_or("unknown");
-    let normalized = raw_version.strip_prefix('n').unwrap_or(raw_version);
-    if !normalized.starts_with(EXPECTED_MAJOR_MINOR) {
-        return Err(H264Error::MissingLibrary(format!(
-            "ffmpeg version '{raw_version}' does not match pinned {EXPECTED_MAJOR_MINOR} / n{EXPECTED_MAJOR_MINOR}"
-        )));
-    }
-    if stdout.contains("--enable-gpl") || stdout.contains("--enable-nonfree") {
-        return Err(H264Error::MissingLibrary(
-            "refusing ffmpeg binary built with --enable-gpl or --enable-nonfree".into(),
-        ));
-    }
-    Ok(normalized.to_string())
+    crate::ffmpeg_cli::validate_ffmpeg_version_output(stdout)
+        .map_err(|e| H264Error::MissingLibrary(e.to_string()))
 }
 
 /// Validates `<root>/bin/ffmpeg(.exe)` without consulting PATH or OS package managers.
+///
+/// Temporary compatibility wrapper over [`crate::ffmpeg_cli::resolve_ffmpeg_in_root`].
 pub fn resolve_ffmpeg_in_root(root_dir: &Path) -> Result<PathBuf, H264Error> {
-    let candidate = root_dir.join("bin").join(FFMPEG_EXE_NAME);
-    if !candidate.is_file() {
-        return Err(H264Error::MissingLibrary(format!(
-            "staged ffmpeg binary not found at {}",
-            candidate.display()
-        )));
-    }
-    let canonical = std::fs::canonicalize(&candidate).map_err(|e| {
-        H264Error::MissingLibrary(format!(
-            "failed to canonicalize {}: {e}",
-            candidate.display()
-        ))
-    })?;
-    if !canonical.is_file() {
-        return Err(H264Error::MissingLibrary(format!(
-            "staged ffmpeg path is not a regular file: {}",
-            canonical.display()
-        )));
-    }
-    let out = Command::new(&canonical)
-        .arg("-version")
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .output()
-        .map_err(|e| H264Error::MissingLibrary(format!("failed to invoke ffmpeg: {e}")))?;
-    if !out.status.success() {
-        return Err(H264Error::MissingLibrary(
-            "staged ffmpeg -version exited non-zero".into(),
-        ));
-    }
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    let _ = validate_ffmpeg_version_output(&stdout)?;
-    Ok(canonical)
+    crate::ffmpeg_cli::resolve_ffmpeg_in_root(root_dir)
+        .map_err(|e| H264Error::MissingLibrary(e.to_string()))
 }
 
 /// Discovers the manifest-pinned `ffmpeg` binary strictly via `foundation::native::NativeLocator`.
+///
+/// Temporary compatibility wrapper over [`crate::ffmpeg_cli::resolve_ffmpeg`].
 pub fn resolve_ffmpeg() -> Result<PathBuf, H264Error> {
-    if let Some(cached) = CACHED_FFMPEG.get() {
-        return Ok(cached.clone());
-    }
-    let root = resolve_ffmpeg_root_dir()?;
-    let verified = resolve_ffmpeg_in_root(&root)?;
-    let _ = CACHED_FFMPEG.set(verified.clone());
-    Ok(verified)
+    crate::ffmpeg_cli::resolve_ffmpeg().map_err(|e| H264Error::MissingLibrary(e.to_string()))
 }
 
 /// Returns `(library_name, version_string)` reported by `ffmpeg -version`.
 pub fn library_info() -> Result<(String, String), H264Error> {
-    let exe = resolve_ffmpeg()?;
-    let out = Command::new(&exe)
-        .arg("-version")
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .output()
-        .map_err(|e| H264Error::MissingLibrary(e.to_string()))?;
-    if !out.status.success() {
-        return Err(H264Error::MissingLibrary("ffmpeg -version exited non-zero".into()));
-    }
-    let text = String::from_utf8_lossy(&out.stdout);
-    let version = validate_ffmpeg_version_output(&text)?;
-    Ok((EXPECTED_LIBRARY_NAME.to_string(), version))
+    crate::ffmpeg_cli::ffmpeg_version_info().map_err(|e| H264Error::MissingLibrary(e.to_string()))
 }
 
 /// Iterates Annex B NAL unit slices (stripping 3- or 4-byte start codes).
@@ -147,7 +72,12 @@ fn split_annex_b_nals(data: &[u8]) -> Vec<&[u8]> {
     let mut starts = Vec::new();
     let mut i = 0_usize;
     while i + 2 < data.len() {
-        if i + 3 < data.len() && data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 0 && data[i + 3] == 1 {
+        if i + 3 < data.len()
+            && data[i] == 0
+            && data[i + 1] == 0
+            && data[i + 2] == 0
+            && data[i + 3] == 1
+        {
             starts.push((i, i + 4));
             i += 4;
         } else if data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 1 {
@@ -270,7 +200,11 @@ fn parse_sps_dimensions(sps_nal: &[u8]) -> Option<(u32, u32)> {
                             let delta = br.read_se()?;
                             next_scale = (last_scale + delta + 256) % 256;
                         }
-                        last_scale = if next_scale == 0 { last_scale } else { next_scale };
+                        last_scale = if next_scale == 0 {
+                            last_scale
+                        } else {
+                            next_scale
+                        };
                     }
                 }
             }
@@ -340,11 +274,15 @@ fn parse_sps_dimensions(sps_nal: &[u8]) -> Option<(u32, u32)> {
 /// Extracts `(width, height)` from the first valid SPS NAL unit and checks for PPS presence.
 pub fn parse_annexb_dimensions(annexb: &[u8]) -> Result<(u32, u32), H264Error> {
     if annexb.len() < 8 {
-        return Err(H264Error::InvalidBitstream("Annex B stream shorter than 8 bytes".into()));
+        return Err(H264Error::InvalidBitstream(
+            "Annex B stream shorter than 8 bytes".into(),
+        ));
     }
     let nals = split_annex_b_nals(annexb);
     if nals.is_empty() {
-        return Err(H264Error::InvalidBitstream("no Annex B NAL start codes found".into()));
+        return Err(H264Error::InvalidBitstream(
+            "no Annex B NAL start codes found".into(),
+        ));
     }
     let mut dims: Option<(u32, u32)> = None;
     let mut has_pps = false;
@@ -359,7 +297,8 @@ pub fn parse_annexb_dimensions(annexb: &[u8]) -> Result<(u32, u32), H264Error> {
             has_pps = true;
         }
     }
-    let (w, h) = dims.ok_or_else(|| H264Error::InvalidBitstream("missing or invalid SPS NAL".into()))?;
+    let (w, h) =
+        dims.ok_or_else(|| H264Error::InvalidBitstream("missing or invalid SPS NAL".into()))?;
     if !has_pps {
         return Err(H264Error::InvalidBitstream("missing PPS NAL".into()));
     }
@@ -585,7 +524,10 @@ impl H264Decoder {
         frame.u.resize(self.c_len, 0);
         frame.v.resize(self.c_len, 0);
 
-        fn read_exact_or_eof(r: &mut BufReader<ChildStdout>, dst: &mut [u8]) -> std::io::Result<usize> {
+        fn read_exact_or_eof(
+            r: &mut BufReader<ChildStdout>,
+            dst: &mut [u8],
+        ) -> std::io::Result<usize> {
             let mut filled = 0_usize;
             while filled < dst.len() {
                 match r.read(&mut dst[filled..]) {
@@ -639,7 +581,10 @@ impl H264Decoder {
 }
 
 /// Decodes all frames of an Annex B stream after verifying SPS/PPS dimensions against `limits`.
-pub fn decode_h264_annexb(annexb: &[u8], limits: &DecodeLimits) -> Result<Vec<VideoFrame>, H264Error> {
+pub fn decode_h264_annexb(
+    annexb: &[u8],
+    limits: &DecodeLimits,
+) -> Result<Vec<VideoFrame>, H264Error> {
     let mut frames = Vec::new();
     decode_h264_stream(annexb, limits, |frame| {
         frames.push(frame);

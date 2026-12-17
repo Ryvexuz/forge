@@ -3,9 +3,12 @@
 
 pub mod audio;
 pub mod capi;
+pub mod codec;
+pub mod container;
 pub mod denoise;
 pub mod enhance;
 pub mod exr;
+pub mod ffmpeg_cli;
 pub mod ffmpeg_native;
 pub mod h264;
 pub mod image;
