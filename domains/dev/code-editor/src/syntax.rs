@@ -67,6 +67,10 @@ impl<'a> EditorSyntaxNode<'a> {
         self.kind.clone()
     }
 
+    /// Optional grammar field name assigned to this node by its parent.
+    ///
+    /// Highlight classification relies on `field_name` for non-repeating fields
+    /// (`name`, `function`, `field`, `macro`, `attribute`, `key`).
     #[must_use]
     pub fn field_name(&self) -> Option<&str> {
         self.field_name.as_deref()
@@ -134,7 +138,7 @@ pub trait EditorSyntaxCursor<'a> {
 }
 
 /// Backend-agnostic concrete syntax tree owned by [`CstDocument`].
-pub trait EditorSyntaxTree: Send {
+pub trait EditorSyntaxTree: Send + Sync {
     /// Returns metadata for the root node of this syntax tree.
     fn root_node(&self) -> EditorSyntaxNode<'_>;
 
@@ -152,7 +156,7 @@ pub trait EditorSyntaxTree: Send {
 }
 
 /// Replaceable incremental CST parsing backend behind [`CstDocument`].
-pub trait EditorSyntaxBackend: Send {
+pub trait EditorSyntaxBackend: Send + Sync {
     /// Human-readable backend identifier (e.g. `"tree-sitter"`).
     fn name(&self) -> &str;
 

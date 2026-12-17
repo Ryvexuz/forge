@@ -47,7 +47,7 @@ impl SyntaxLanguage {
 /// Zero-based `(row, byte_column)` position in a CST document.
 pub type CstPoint = EditorSyntaxPoint;
 
-/// Precomputed byte & point edit descriptor for incremental `Tree::edit`.
+/// Precomputed byte & point edit descriptor for incremental [`EditorSyntaxTree::edit`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CstEdit {
     pub start_byte: usize,
@@ -139,6 +139,11 @@ pub struct CstDocument {
     backend: Box<dyn EditorSyntaxBackend>,
     tree: Option<Box<dyn EditorSyntaxTree>>,
 }
+
+const _: fn() = || {
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<CstDocument>();
+};
 
 impl std::fmt::Debug for CstDocument {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -465,6 +470,11 @@ fn classify_fold_kind(lang: SyntaxLanguage, kind: &str) -> Option<FoldKind> {
     }
 }
 
+// Note: Checking `node.field_name()` against the cursor's ancestor stack is
+// equivalent to `parent.child_by_field_name(f)` for every field inspected by
+// `classify_whole_node_highlight` and `classify_leaf_highlight` (`key`, `name`,
+// `function`, `field`, `macro`, `attribute`), because none of them repeats
+// among siblings.
 fn classify_whole_node_highlight(
     lang: SyntaxLanguage,
     node: &EditorSyntaxNode<'_>,

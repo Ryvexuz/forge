@@ -22,6 +22,12 @@ use code_editor::{
     CaptureKind, CstDocument, CstEdit, EditorError, FoldKind, SyntaxLanguage, TextBuffer,
 };
 
+const _: fn() = || {
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<CstDocument>();
+    assert_send_sync::<TreeSitterEditorBackend>();
+};
+
 #[derive(Debug, Default)]
 struct BackendStats {
     full_parses: AtomicUsize,
@@ -821,10 +827,81 @@ fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-/// Strips `//` line comments, `/* ... */` block comments, and string literals
-/// while preserving line numbers so doc comments or test descriptions mentioning
-/// `tree_sitter` do not cause false positives, while any real `tree_sitter`
-/// import or path outside `src/syntax.rs` is caught immediately.
+fn is_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+/// Checks whether `bytes[i..]` begins a Rust raw string (`r"..."`, `r#"..."#`,
+/// `br#"..."#`, `cr#"..."#`) and returns `(consumed_prefix_len, hash_count)`.
+fn match_raw_string_start(bytes: &[u8], i: usize) -> Option<(usize, usize)> {
+    if i > 0 && is_ident_byte(bytes[i - 1]) {
+        return None;
+    }
+    let r_pos = match bytes[i] {
+        b'r' => i,
+        b'b' | b'c' if i + 1 < bytes.len() && bytes[i + 1] == b'r' => i + 1,
+        _ => return None,
+    };
+    let mut j = r_pos + 1;
+    while j < bytes.len() && bytes[j] == b'#' {
+        j += 1;
+    }
+    if j < bytes.len() && bytes[j] == b'"' {
+        Some((j + 1 - i, j - (r_pos + 1)))
+    } else {
+        None
+    }
+}
+
+/// Checks whether `source[i..]` begins a Rust byte or char literal (`b'"'`,
+/// `b'\''`, `'"'`, `'\''`, `'\u{22}'`) without mistaking lifetimes (`'a`) for
+/// literals, and returns its byte length if so.
+fn match_char_or_byte_literal(source: &str, i: usize) -> Option<usize> {
+    let bytes = source.as_bytes();
+    let quote_pos = if bytes[i] == b'b'
+        && (i == 0 || !is_ident_byte(bytes[i - 1]))
+        && i + 1 < bytes.len()
+        && bytes[i + 1] == b'\''
+    {
+        i + 1
+    } else if bytes[i] == b'\'' {
+        i
+    } else {
+        return None;
+    };
+
+    let mut j = quote_pos + 1;
+    if j >= bytes.len() || bytes[j] == b'\n' {
+        return None;
+    }
+    if bytes[j] == b'\\' {
+        j += 2;
+        while j < bytes.len() && bytes[j] != b'\n' {
+            if bytes[j] == b'\'' {
+                return Some(j + 1 - i);
+            }
+            j += 1;
+        }
+        return None;
+    }
+
+    let ch = source[j..].chars().next()?;
+    if ch == '\'' || ch == '\n' {
+        return None;
+    }
+    let close = j + ch.len_utf8();
+    if close < bytes.len() && bytes[close] == b'\'' {
+        Some(close + 1 - i)
+    } else {
+        None
+    }
+}
+
+/// Strips `//` line comments, nested `/* ... */` block comments, char/byte
+/// literals, normal strings, and raw strings (`r#"..."#`, `br#"..."#`,
+/// `cr#"..."#`) while preserving line numbers so doc comments or literals
+/// mentioning `tree_sitter` do not cause false positives, while any real
+/// `tree_sitter` import or path outside `src/syntax.rs` is caught immediately.
 fn strip_comments_and_strings(source: &str) -> Vec<String> {
     let bytes = source.as_bytes();
     let mut lines = Vec::new();
@@ -832,6 +909,7 @@ fn strip_comments_and_strings(source: &str) -> Vec<String> {
     let mut i = 0;
     let mut block_depth = 0usize;
     let mut in_string = false;
+    let mut raw_string_hashes: Option<usize> = None;
 
     while i < bytes.len() {
         let b = bytes[i];
@@ -847,6 +925,18 @@ fn strip_comments_and_strings(source: &str) -> Vec<String> {
             } else if i + 1 < bytes.len() && b == b'*' && bytes[i + 1] == b'/' {
                 block_depth -= 1;
                 i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if let Some(hashes) = raw_string_hashes {
+            if b == b'"'
+                && i + 1 + hashes <= bytes.len()
+                && bytes[i + 1..i + 1 + hashes].iter().all(|&c| c == b'#')
+            {
+                raw_string_hashes = None;
+                i += 1 + hashes;
             } else {
                 i += 1;
             }
@@ -874,6 +964,17 @@ fn strip_comments_and_strings(source: &str) -> Vec<String> {
             i += 2;
             continue;
         }
+        if let Some((prefix_len, hashes)) = match_raw_string_start(bytes, i) {
+            raw_string_hashes = Some(hashes);
+            cur.push(' ');
+            i += prefix_len;
+            continue;
+        }
+        if let Some(lit_len) = match_char_or_byte_literal(source, i) {
+            cur.push(' ');
+            i += lit_len;
+            continue;
+        }
         if b == b'"' {
             in_string = true;
             cur.push(' ');
@@ -885,6 +986,38 @@ fn strip_comments_and_strings(source: &str) -> Vec<String> {
     }
     lines.push(cur);
     lines
+}
+
+#[test]
+fn strip_comments_and_strings_handles_char_byte_and_raw_string_literals() {
+    let sample = concat!(
+        "fn demo<'a>(x: &'a str) {\n",
+        "    let _q = '\"';\n",
+        "    let _bq = b'\"';\n",
+        "    let _esc = '\\'';\n",
+        "    let _raw = r#\"contains \" and tree_sitter::Parser\"#;\n",
+        "    let _braw = br##\"contains \"# and tree_sitter::Tree\"##;\n",
+        "    let _c = \"tree_sitter::Node\"; // tree_sitter::Language\n",
+        "    /* nested /* tree_sitter::Point */ tree_sitter::InputEdit */\n",
+        "    let _leak = tree_sitter::Parser::new();\n",
+        "}\n",
+    );
+    let stripped = strip_comments_and_strings(sample);
+    assert_eq!(stripped.len(), sample.lines().count() + 1);
+    for (idx, line) in stripped.iter().enumerate() {
+        if idx == 8 {
+            assert!(
+                line.contains("tree_sitter::"),
+                "code after char/byte/raw-string literals must not be hidden: {line:?}"
+            );
+        } else {
+            assert!(
+                !line.contains("tree_sitter::"),
+                "comment or string on line {} should be stripped: {line:?}",
+                idx + 1
+            );
+        }
+    }
 }
 
 #[test]
