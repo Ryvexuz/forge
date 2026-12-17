@@ -19,7 +19,7 @@ pub mod raster;
 pub mod replay;
 pub mod scene;
 pub mod taa;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 pub mod window;
 
 pub use camera::{draw_line_3d, draw_point_3d, Camera, FlyInput};
