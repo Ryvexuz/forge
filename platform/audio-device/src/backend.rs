@@ -12,6 +12,14 @@ use std::fmt;
 
 use crate::config::AudioDeviceConfig;
 
+/// Conservative byte ceiling for the Linux SDL3 playback ring buffer (64 MiB).
+/// Kept distinct from `cfg.capture_max_bytes` (which bounds measurement capture
+/// recordings) and strictly within SDL3's signed `c_int` byte-count range.
+#[cfg(target_os = "linux")]
+pub const PLAYBACK_RING_MAX_BYTES: usize = 64 * 1024 * 1024;
+#[cfg(target_os = "linux")]
+const _: () = assert!(PLAYBACK_RING_MAX_BYTES <= i32::MAX as usize);
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BackendError {
     UncalibratedEndpoints { input: String, output: String },
@@ -91,13 +99,18 @@ pub fn select(cfg: &AudioDeviceConfig, request: Request) -> Result<Backend, Back
         #[cfg(target_os = "linux")]
         Request::Playback => {
             // SDL3 supports 1..=8 channels and takes signed int byte counts.
+            // Playback intentionally reuses `cfg.ring_capacity_frames` (4096 frames
+            // in the default profile, ~93 ms at 44.1 kHz, matching WinMM's 4x735-frame
+            // queue closely enough to preserve Habit's disable-on-full behavior) while
+            // enforcing its own `PLAYBACK_RING_MAX_BYTES` ceiling rather than borrowing
+            // `cfg.capture_max_bytes`.
             let bytes = cfg
                 .ring_capacity_frames
                 .checked_mul(usize::from(cfg.channels) * size_of::<f32>());
             if !valid_f32
                 || cfg.channels > 8
                 || cfg.sample_rate > i32::MAX as u32
-                || bytes.is_none_or(|n| n > cfg.capture_max_bytes || n > i32::MAX as usize)
+                || bytes.is_none_or(|n| n > PLAYBACK_RING_MAX_BYTES)
             {
                 return Err(BackendError::InvalidPlaybackProfile);
             }

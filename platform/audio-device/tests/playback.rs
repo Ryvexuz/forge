@@ -1,6 +1,8 @@
 #![cfg(target_os = "linux")]
 
-use audio_device::backend::{BackendError, Playback, Request, select, verify_loopback_endpoints};
+use audio_device::backend::{
+    BackendError, PLAYBACK_RING_MAX_BYTES, Playback, Request, select, verify_loopback_endpoints,
+};
 use audio_device::config::{AudioDeviceConfig, parse_config_str};
 use audio_device::continuity::ContinuityFault;
 use std::fs;
@@ -25,6 +27,12 @@ fn playback_is_not_a_calibrated_route() {
     ));
     cfg.backend = route.name.into();
     assert!(verify_loopback_endpoints(&cfg).is_err());
+    // Playback ring size is bounded by PLAYBACK_RING_MAX_BYTES, not capture_max_bytes.
+    let small_capture = AudioDeviceConfig {
+        capture_max_bytes: 4,
+        ..cfg.clone()
+    };
+    assert!(select(&small_capture, Request::Playback).is_ok());
     for bad in [
         AudioDeviceConfig {
             channels: 0,
@@ -36,6 +44,10 @@ fn playback_is_not_a_calibrated_route() {
         },
         AudioDeviceConfig {
             sample_format: "i16".into(),
+            ..cfg.clone()
+        },
+        AudioDeviceConfig {
+            ring_capacity_frames: PLAYBACK_RING_MAX_BYTES / (2 * size_of::<f32>()) + 1,
             ..cfg.clone()
         },
         AudioDeviceConfig {
@@ -153,29 +165,45 @@ fn dummy_pcm_and_overflow() {
     let mut again = Playback::open(&cfg).unwrap();
     again.write(&[0.25; 2048]).unwrap();
     drop(again);
+
+    // Verify process-wide SDL3 retention stays cleanly reusable across drop + reopen.
+    let mut reopened = Playback::open(&cfg).unwrap();
+    reopened.write(&[0.125; 1024]).unwrap();
+    let ev = reopened.finish(timeout).unwrap();
+    assert_eq!(ev.driver, "dummy");
+    assert_eq!((ev.frames_submitted, ev.frames_written), (512, 512));
+    assert!(ev.transport_continuity().is_clean(), "{ev:?}");
 }
 
 #[test]
 fn confined_sdk() {
     let case = "confined_sdk";
     if std::env::var("FORGE_SDL_AUDIO_TEST_CASE").as_deref() == Ok(case) {
-        let error = Playback::open(&config())
-            .err()
-            .expect("untrusted SDK accepted");
-        assert!(
-            error.contains(&std::env::var("EXPECTED_AUDIO_ERROR").unwrap()),
-            "{error}"
-        );
+        let expected = std::env::var("EXPECTED_AUDIO_ERROR").unwrap();
+        // Repeat twice to prove failed confined loads are never cached.
+        for _ in 0..2 {
+            let error = Playback::open(&config())
+                .err()
+                .expect("untrusted SDK accepted");
+            assert!(error.contains(&expected), "{error}");
+        }
         return;
     }
+    let empty_sdk =
+        std::env::temp_dir().join(format!("forge-audio-empty-sdk-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&empty_sdk);
+    fs::create_dir(&empty_sdk).unwrap();
     assert!(
         child(case, "dummy")
             .env_remove("FORGE_SDL3_DIR")
+            .env("BROADSWORD_SDK_PREFIX", &empty_sdk)
+            .env("FORGE_NATIVE_ROOT", &empty_sdk)
             .env("EXPECTED_AUDIO_ERROR", "set FORGE_SDL3_DIR")
             .status()
             .unwrap()
             .success()
     );
+    fs::remove_dir(&empty_sdk).unwrap();
     let dir = std::env::temp_dir().join(format!("forge-audio-links-{}", std::process::id()));
     fs::create_dir(&dir).unwrap();
     let link = dir.join("libSDL3.so.0");

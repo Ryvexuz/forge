@@ -71,8 +71,8 @@ fn publish(path: &Path, files: &Files) -> Result<(), String> {
         #[cfg(target_os = "linux")]
         if name == PLAYER {
             use std::os::unix::fs::OpenOptionsExt;
-            // The copied runtime needs execute permission, subject to umask.
-            options.mode(0o777);
+            // The copied runtime needs execute permission without group/world write, subject to umask.
+            options.mode(0o755);
         }
         options
             .open(path.join(name))

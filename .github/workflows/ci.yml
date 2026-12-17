@@ -131,6 +131,7 @@ jobs:
             curl -fL --retry 3 -o sdl.tar.gz https://github.com/libsdl-org/SDL/releases/download/release-3.4.22/SDL3-3.4.22.tar.gz
             echo "60311d7eb782ba4db8dcf29c01c25e04071973a464a31dd96016dcdbe3ec9427  sdl.tar.gz" | sha256sum -c -
             tar -xf sdl.tar.gz
+            # CI builds SDL3 with default flags for dummy/disk tests only and does not verify the SDK receipt or relocation.
             cmake -S SDL3-3.4.22 -B sdl-build -DCMAKE_INSTALL_PREFIX="$RUNNER_TEMP/sdl-sdk" \
               -DCMAKE_INSTALL_LIBDIR=lib -DSDL_UNIX_CONSOLE_BUILD=ON -DSDL_X11=OFF -DSDL_WAYLAND=OFF \
               -DSDL_SHARED=ON -DSDL_STATIC=OFF -DSDL_TEST_LIBRARY=OFF -DSDL_JACK=OFF -DSDL_SNDIO=OFF
