@@ -1,10 +1,12 @@
 //! Node 3.16: Nonlinear timeline edits, decoded preview, streaming movie delivery,
 //! a bounded streaming frame cache, a multi-track audio mixer, proxy-to-full
-//! relinking and a codec-agnostic streaming render pipeline.
+//! relinking, a codec-agnostic streaming render pipeline and a file-backed
+//! FFV1/Matroska variant decoder.
 
 pub mod audio_mix;
 pub mod cache;
 pub mod config;
+pub mod file_variant;
 pub mod linear_preview;
 pub mod movie;
 pub mod preview;
@@ -21,6 +23,7 @@ pub use cache::{
     compose_transition_srgb8, dissolve_srgb8, wipe_split_column,
 };
 pub use config::{ConfigError, NleConfig};
+pub use file_variant::{FileVariantDecoder, FileVariantError, FileVariantSpec};
 pub use linear_preview::{
     LinearDisplayFrame, LinearFrame, LinearPreview, render_linear_frame_to_display,
 };
