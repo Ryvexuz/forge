@@ -21,6 +21,7 @@ pub use copper_zone::{
 };
 pub use drc::{DesignRules, DrcReport, DrcViolation, DrcViolationKind, enforce_drc, run_drc};
 pub use error::EdaError;
+pub use fab::{AssemblyVerificationReport, verify_assembly_csvs};
 pub use fab::{
     DrillHit, FabOutputs, FabPackage, FabPackageOptions, FabPackageVerificationReport,
     FabVerificationReport, GerberPrimitive, MaskBridgeViolation, ParsedExcellon, ParsedGerber,
