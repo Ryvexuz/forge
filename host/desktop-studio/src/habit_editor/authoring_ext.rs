@@ -13,7 +13,7 @@ use crate::{
 };
 use game_editor::{
     HabitPie, HabitProject, PrefabTemplate, ScriptGraph, ScriptOp, ScriptRule, VfxEmitter,
-    VfxEmitterSpec,
+    VfxEmitterSpec, is_safe_token,
 };
 use live_link::level::{LevelBiome, PlayableLevel};
 use std::collections::{BTreeMap, BTreeSet};
@@ -113,12 +113,7 @@ pub struct HabitPieAuthoringSnapshot {
 }
 
 fn validate_token(raw: &str, label: &str) -> Result<(), String> {
-    if raw.is_empty()
-        || raw.len() > 64
-        || raw
-            .chars()
-            .any(|c| c == ',' || c == '\r' || c == '\n' || c.is_control())
-    {
+    if !is_safe_token(raw) {
         return Err(format!("invalid {label} '{raw}'"));
     }
     Ok(())
@@ -291,6 +286,11 @@ impl AuthoringExt {
         if rule.graph.ops.is_empty() || rule.output >= rule.graph.ops.len() {
             return Err(format!("invalid output index in rule '{}'", rule.name));
         }
+        for op in &rule.graph.ops {
+            if let ScriptOp::Param(param_name) = op {
+                validate_token(param_name, "script rule param")?;
+            }
+        }
         let idx = self.script_rules.len();
         self.script_rules.push(rule);
         Ok(idx)
@@ -453,7 +453,7 @@ pub(super) fn draw_ext_controls(
     }
 
     // Draw prefab instances and live VFX preview particles onto the 2D grid map
-    // strictly when v2 features exist (keeping v1 map rendering 100% pixel-identical).
+    // strictly when v2 features exist (leaving the v1 map canvas unchanged).
     for inst in &ext.prefab_instances {
         let (mx, my) = (660 + inst.x * 6, 366 + inst.z * 6);
         fb.fill_rect(mx - 4, my - 4, 9, 9, MAGENTA);
@@ -497,10 +497,44 @@ pub(super) fn apply_authoring_action(
                     props,
                 })?;
             }
-            let n = editor.ext.prefab_instances.len();
-            let candidate_x = -12 + ((n as i32) % 7) * 4;
-            let candidate_z = -12 + ((n as i32) / 7) * 4;
-            let name = format!("beacon_{}", n + 1);
+            let mut chosen = None;
+            let start = editor.ext.prefab_instances.len();
+            for offset in 0..64 {
+                let slot = start + offset;
+                let cx = -12 + ((slot as i32) % 7) * 4;
+                let cz = -12 + ((slot as i32) / 7) * 4;
+                if !(-44..=44).contains(&cx) || !(-44..=44).contains(&cz) {
+                    continue;
+                }
+                let occupied_grid = editor
+                    .current()
+                    .0
+                    .iter()
+                    .any(|&(_, gx, gz)| gx == cx && gz == cz);
+                let occupied_prefab = editor
+                    .ext
+                    .prefab_instances
+                    .iter()
+                    .any(|p| p.x == cx && p.z == cz);
+                if !occupied_grid && !occupied_prefab {
+                    chosen = Some((cx, cz));
+                    break;
+                }
+            }
+            let (candidate_x, candidate_z) = chosen.ok_or("No free cell for default prefab")?;
+            let mut suffix = editor.ext.prefab_instances.len() + 1;
+            let name = loop {
+                let candidate = format!("beacon_{suffix}");
+                if !editor
+                    .ext
+                    .prefab_instances
+                    .iter()
+                    .any(|p| p.instance_name == candidate)
+                {
+                    break candidate;
+                }
+                suffix += 1;
+            };
             editor
                 .ext
                 .instantiate_prefab(PID, &name, candidate_x, candidate_z)?;

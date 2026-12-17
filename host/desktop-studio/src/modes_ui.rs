@@ -266,7 +266,9 @@ pub const DEV_LINE_DOWN_BTN: UiRect = UiRect::new(287, 190, 23, 20);
 
 // Audio rects
 const AUDIO_OPEN_MIX: UiRect = UiRect::new(217, 312, 93, 20);
-pub const AUDIO_DAW_V2_BTN: UiRect = UiRect::new(156, 312, 57, 20);
+// Placed in free space on the right side of the Audio Studio header strip (22..320, 72..116)
+// so it stays completely disjoint from MODE_PANEL_RECT and the bottom Audio readout line.
+pub const AUDIO_DAW_V2_BTN: UiRect = UiRect::new(234, 84, 78, 20);
 pub const AUDIO_PLAY_BTN: UiRect = UiRect::new(32, 142, 62, 20);
 pub const AUDIO_BPM_DEC_BTN: UiRect = UiRect::new(154, 142, 24, 20);
 pub const AUDIO_BPM_INC_BTN: UiRect = UiRect::new(182, 142, 24, 20);

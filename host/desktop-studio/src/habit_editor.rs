@@ -336,6 +336,11 @@ impl DesktopStudioApp {
                 format!("Tool  /  {t:?}")
             }
             A::Place(x, z) => {
+                if e.tool != Tool::Erase
+                    && e.ext.prefab_instances.iter().any(|p| p.x == x && p.z == z)
+                {
+                    return Err("Cell occupied".into());
+                }
                 let mut next = e.current().clone();
                 next.drop_at(e.tool, x, z)?;
                 e.history.truncate(e.cursor + 1);

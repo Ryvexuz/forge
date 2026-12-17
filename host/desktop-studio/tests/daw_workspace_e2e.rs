@@ -14,8 +14,13 @@ use desktop_studio::{
     daw_workspace::{
         DAW_SAMPLE_RATE, DEFAULT_BLOCK_FRAMES, DawAction, DawWorkspace, seconds_to_time,
     },
-    modes_ui::{AUDIO_DAW_V2_BTN, ModeUiAction as UI},
+    modes_ui::{
+        AUDIO_BPM_DEC_BTN, AUDIO_BPM_INC_BTN, AUDIO_DAW_V2_BTN, AUDIO_FX_BTN, AUDIO_GAIN_DEC_BTN,
+        AUDIO_GAIN_INC_BTN, AUDIO_PLAY_BTN, AUDIO_SEL_TRACK_BTN, AUDIO_STEREO_BTN, AUDIO_WAV_BTN,
+        MODE_PANEL_RECT, ModeUiAction as UI, UiRect, hit_test_mode_ui,
+    },
     studio_shell::StudioId,
+    viewport::StudioFramebuffer,
 };
 use std::fs;
 use std::path::PathBuf;
@@ -164,6 +169,105 @@ fn daw_v2_ui_script_and_offline_roundtrip_preserve_legacy_audio_mix() {
     assert_eq!(ws2.save_daw_bytes().unwrap(), raw_v2);
 }
 
+fn rects_overlap(a: UiRect, b: UiRect) -> bool {
+    a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h
+}
+
+#[test]
+fn audio_daw_v2_button_layout_is_disjoint_from_panel_readout_and_header_text() {
+    let mut fb = StudioFramebuffer::new(1280, 720);
+
+    // Header strip box in render_left_inspector: px=12, py=64, pw=318 -> (22, 72, 298, 44).
+    let header_strip = UiRect::new(22, 72, 298, 44);
+    assert!(
+        AUDIO_DAW_V2_BTN.x >= header_strip.x
+            && AUDIO_DAW_V2_BTN.y >= header_strip.y
+            && AUDIO_DAW_V2_BTN.x + AUDIO_DAW_V2_BTN.w <= header_strip.x + header_strip.w
+            && AUDIO_DAW_V2_BTN.y + AUDIO_DAW_V2_BTN.h <= header_strip.y + header_strip.h,
+        "AUDIO_DAW_V2_BTN {AUDIO_DAW_V2_BTN:?} must lie inside Audio header strip {header_strip:?}"
+    );
+
+    // Measured header text ("Audio Studio" at x=34 scale=2, "Node 4.7 | Mode Audio" at x=34 scale=1)
+    // must end strictly left of AUDIO_DAW_V2_BTN.
+    let title_w = fb.measure_text_w("Audio Studio", 2);
+    let sub_w = fb.measure_text_w("Node 4.7 | Mode Audio", 1);
+    assert!(
+        34 + title_w + 8 <= AUDIO_DAW_V2_BTN.x,
+        "header title end {} overlaps AUDIO_DAW_V2_BTN.x {}",
+        34 + title_w,
+        AUDIO_DAW_V2_BTN.x
+    );
+    assert!(
+        34 + sub_w + 8 <= AUDIO_DAW_V2_BTN.x,
+        "header subtitle end {} overlaps AUDIO_DAW_V2_BTN.x {}",
+        34 + sub_w,
+        AUDIO_DAW_V2_BTN.x
+    );
+
+    // Button label must fit cleanly inside AUDIO_DAW_V2_BTN.
+    let btn_label_w = fb.measure_text_w("DAW V2", 1);
+    assert!(
+        btn_label_w + 8 <= AUDIO_DAW_V2_BTN.w,
+        "DAW V2 label ({btn_label_w}px) does not fit inside width {}",
+        AUDIO_DAW_V2_BTN.w
+    );
+
+    // Completely outside MODE_PANEL_RECT and disjoint from every Audio panel button & readout line.
+    assert!(
+        !rects_overlap(AUDIO_DAW_V2_BTN, MODE_PANEL_RECT),
+        "AUDIO_DAW_V2_BTN must not overlap MODE_PANEL_RECT"
+    );
+    let readout_rect = UiRect::new(32, 312, 185, 20);
+    let reopen_mix_rect = UiRect::new(217, 312, 93, 20);
+    for (name, rect) in [
+        ("readout", readout_rect),
+        ("AUDIO_OPEN_MIX", reopen_mix_rect),
+        ("AUDIO_PLAY_BTN", AUDIO_PLAY_BTN),
+        ("AUDIO_BPM_DEC_BTN", AUDIO_BPM_DEC_BTN),
+        ("AUDIO_BPM_INC_BTN", AUDIO_BPM_INC_BTN),
+        ("AUDIO_WAV_BTN", AUDIO_WAV_BTN),
+        ("AUDIO_SEL_TRACK_BTN", AUDIO_SEL_TRACK_BTN),
+        ("AUDIO_GAIN_DEC_BTN", AUDIO_GAIN_DEC_BTN),
+        ("AUDIO_GAIN_INC_BTN", AUDIO_GAIN_INC_BTN),
+        ("AUDIO_FX_BTN", AUDIO_FX_BTN),
+        ("AUDIO_STEREO_BTN", AUDIO_STEREO_BTN),
+    ] {
+        assert!(
+            !rects_overlap(AUDIO_DAW_V2_BTN, rect),
+            "AUDIO_DAW_V2_BTN must not overlap {name} ({rect:?})"
+        );
+    }
+
+    // Confirm realistic readout text fits before REOPEN MIX and has no hit-test interception.
+    let mut app = App::new_cpu_preview();
+    app.select_studio(StudioId::Audio);
+    app.workspace.interactive.audio.last_wav_bytes = 1_920_044;
+    app.workspace.interactive.audio.last_peak = 0.98;
+    app.workspace.interactive.audio.playhead_step = 15;
+    app.step_and_render().unwrap();
+
+    assert_eq!(
+        hit_test_mode_ui(
+            StudioId::Audio,
+            AUDIO_DAW_V2_BTN.x + AUDIO_DAW_V2_BTN.w / 2,
+            AUDIO_DAW_V2_BTN.y + AUDIO_DAW_V2_BTN.h / 2,
+            false
+        ),
+        Some(UI::AudioDaw(DawAction::Open))
+    );
+    assert_eq!(
+        hit_test_mode_ui(StudioId::Audio, 260, 322, false),
+        Some(UI::AudioOpenMix)
+    );
+    for x in (32..217).step_by(8) {
+        assert_eq!(
+            hit_test_mode_ui(StudioId::Audio, x, 320, false),
+            None,
+            "unexpected button hit at readout x={x}, y=320"
+        );
+    }
+}
+
 #[cfg(target_os = "linux")]
 mod linux_e2e {
     use super::*;
@@ -224,12 +328,26 @@ mod linux_e2e {
         assert_eq!(ws.format(), Format::V2);
 
         let discovered = ws.discover_plugins_in_dirs(&[plugin_dir.to_path_buf()]);
-        assert!(
-            discovered.len() >= 2,
-            "expected >=2 discovered CLAP plugins, got {discovered:?}"
+        assert_eq!(
+            discovered.len(),
+            2,
+            "expected 2 distinct CLAP plugins (duplicate id skipped, not overwritten), got {discovered:?}"
+        );
+        assert_eq!(ws.catalog().len(), 2);
+        assert_eq!(
+            ws.duplicate_plugin_ids().len(),
+            1,
+            "duplicate daw_one_pole binary (.so vs .clap) must be recorded instead of silently overwriting"
         );
         assert!(ws.catalog().contains_key("broadsword.test.daw-gain"));
         assert!(ws.catalog().contains_key("broadsword.test.daw-one-pole"));
+        // Explicit duplicate-id registration with a distinct binary path fails closed.
+        let dup_err = ws
+            .register_plugin_path(&pole_so)
+            .expect_err("registering duplicate plugin id from another path must fail");
+        assert!(dup_err.contains("duplicate CLAP plugin id"), "{dup_err}");
+        // Re-registering the already-cataloged canonical path is idempotent.
+        assert!(ws.register_plugin_path(&pole_clap).is_ok());
 
         // Audio takes + strip automation.
         ws.record_audio_take("Drums", seconds_to_time(0.0).unwrap(), &demo_drum_take(4))

@@ -284,12 +284,31 @@ fn authoring_panel_buttons_work_without_breaking_existing_grid_tools() {
     app.execute_mode_ui_action(UI::ImageApplyProcGraph).unwrap();
     app.open_trail_folder(&dir).unwrap();
 
+    // Occupy the first default prefab slot (-12, -12) with a grid prop first;
+    // PlaceDefaultPrefab must respect layout occupancy and pick a free cell.
+    do_habit(&mut app, H::Select(Tool::Prop));
+    do_habit(&mut app, H::Place(-12, -12));
+
     // Click BIOME, PREFAB, RULE, VFX additive buttons in the left panel.
     assert!(app.click_mode_ui(80, 544).unwrap()); // BIOME -> Forest
     assert_eq!(app.habit_authoring_ext().unwrap().biome, LevelBiome::Forest);
 
-    assert!(app.click_mode_ui(180, 544).unwrap()); // PREFAB -> places beacon_1
+    assert!(app.click_mode_ui(180, 544).unwrap()); // PREFAB -> places beacon_1 on free cell
     assert_eq!(app.habit_authoring_ext().unwrap().prefab_instances.len(), 1);
+    let placed = &app.habit_authoring_ext().unwrap().prefab_instances[0];
+    assert_ne!(
+        (placed.x, placed.z),
+        (-12, -12),
+        "PlaceDefaultPrefab must skip cell occupied by layout item"
+    );
+    let (px, pz) = (placed.x, placed.z);
+
+    // Grid placement onto a cell occupied by a prefab instance must be refused.
+    do_habit(&mut app, H::Select(Tool::Crystal));
+    let occ_err = app
+        .execute_mode_ui_action(UI::Habit(H::Place(px, pz)))
+        .expect_err("grid tool must not overwrite prefab cell");
+    assert!(occ_err.contains("Cell occupied"), "{occ_err}");
 
     assert!(app.click_mode_ui(80, 574).unwrap()); // RULE -> adds score_bonus
     assert_eq!(app.habit_authoring_ext().unwrap().script_rules.len(), 1);
@@ -299,8 +318,43 @@ fn authoring_panel_buttons_work_without_breaking_existing_grid_tools() {
     assert!(app.habit_vfx_preview_particles().unwrap() > 0);
 
     // Existing SPAWN & CRYSTAL map clicks still work identically.
+    do_habit(&mut app, H::Select(Tool::Spawn));
     assert!(app.click_mode_ui(660, 426).unwrap()); // Spawn
     assert!(app.click_mode_ui(108, 202).unwrap()); // Select Crystal
     assert!(app.click_mode_ui(660, 366).unwrap()); // Crystal
     app.step_and_render().unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn habit_export_bslevel_refuses_symlinked_target_and_parent() {
+    use std::os::unix::fs::symlink;
+
+    let dir = unique_dir("habit-auth-symlink");
+    let mut app = App::new_cpu_preview();
+    app.execute_mode_ui_action(UI::ImageApplyProcGraph).unwrap();
+    app.open_trail_folder(&dir).unwrap();
+    do_habit(&mut app, H::Place(0, 10));
+    do_habit(&mut app, H::Select(Tool::Crystal));
+    do_habit(&mut app, H::Place(0, 0));
+
+    let victim = dir.join("victim.txt");
+    fs::write(&victim, "KEEP_ME").unwrap();
+    let link_target = dir.join("evil.bslevel");
+    symlink(&victim, &link_target).unwrap();
+    let err = app
+        .habit_export_bslevel(&link_target)
+        .expect_err("Studio habit_export_bslevel must refuse symlinked target");
+    assert!(err.contains("refusing"), "{err}");
+    assert_eq!(fs::read_to_string(&victim).unwrap(), "KEEP_ME");
+
+    let real_sub = dir.join("real_sub");
+    fs::create_dir_all(&real_sub).unwrap();
+    let link_parent = dir.join("link_sub");
+    symlink(&real_sub, &link_parent).unwrap();
+    let err_parent = app
+        .habit_export_bslevel(&link_parent.join("out.bslevel"))
+        .expect_err("Studio habit_export_bslevel must refuse symlinked parent dir");
+    assert!(err_parent.contains("symlink"), "{err_parent}");
+    assert!(!real_sub.join("out.bslevel").exists());
 }

@@ -1,5 +1,7 @@
 //! An author's flat, sculptable Habit field and its isolated play session.
-use super::{SceneEditor, ScriptGraph, ScriptRule, VfxEmitter, VfxEmitterSpec, is_safe_token};
+use super::{
+    SceneEditor, ScriptGraph, ScriptOp, ScriptRule, VfxEmitter, VfxEmitterSpec, is_safe_token,
+};
 use asset_db::AssetId;
 use game_runtime::{
     play::{FIXED_DT, PlayableGame},
@@ -50,20 +52,14 @@ impl HabitProject {
         Ok(level)
     }
 
-    /// Validates, exports, and writes a `.bslevel` file (refusing symlinks).
+    /// Validates, exports, and atomically writes a `.bslevel` file (refusing
+    /// symlinked targets and symlinked parent directories).
     pub fn save_bslevel(&self, path: &Path) -> Result<PlayableLevel, String> {
-        if let Ok(meta) = std::fs::symlink_metadata(path)
-            && meta.file_type().is_symlink()
-        {
-            return Err(format!(
-                "refusing symlinked .bslevel target {}",
-                path.display()
-            ));
-        }
         let level = self.export_bslevel()?;
-        level
-            .save_to_path(path)
-            .map_err(|e| format!("save .bslevel {}: {e}", path.display()))?;
+        let text = level
+            .to_text()
+            .map_err(|e| format!("serialize .bslevel {}: {e}", path.display()))?;
+        project::write_bytes_atomic_safe(path, text.as_bytes(), true, ".bslevel")?;
         Ok(level)
     }
 
@@ -143,6 +139,13 @@ impl HabitProject {
                 ));
             }
         }
+        for op in &self.sprint.ops {
+            if let ScriptOp::Param(name) = op
+                && !is_safe_token(name)
+            {
+                return Err(format!("invalid Habit sprint param '{name}'"));
+            }
+        }
         if scene.script_rules.len() > 32 {
             return Err("Habit exceeds 32 script rules".into());
         }
@@ -159,6 +162,16 @@ impl HabitProject {
                     "invalid output index in script rule '{}'",
                     rule.name
                 ));
+            }
+            for op in &rule.graph.ops {
+                if let ScriptOp::Param(name) = op
+                    && !is_safe_token(name)
+                {
+                    return Err(format!(
+                        "invalid Habit script rule param '{name}' in '{}'",
+                        rule.name
+                    ));
+                }
             }
         }
         if scene.vfx_emitters.len() > 32 {

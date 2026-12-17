@@ -266,3 +266,108 @@ fn v2_prefab_propagation_vs_sticky_overrides_biome_pie_rules_vfx_and_bslevel_par
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn rejects_unsafe_script_param_names_in_rules_and_sprint() {
+    let (_doc, hero) = make_doc();
+    let mut project = make_v1_project(hero);
+
+    let mut bad_rule_graph = ScriptGraph::default();
+    let p = bad_rule_graph.add_node(Param("collected,injected".into()));
+    let bad_rule = ScriptRule {
+        name: "bad_param".into(),
+        graph: bad_rule_graph,
+        output: p,
+    };
+    assert!(
+        project
+            .scene
+            .add_script_rule(bad_rule.clone())
+            .unwrap_err()
+            .contains("invalid param name")
+    );
+
+    // Direct mutation bypassing add_script_rule must still fail in HabitProject::level().
+    project.scene.script_rules.push(bad_rule);
+    assert!(
+        project
+            .to_text()
+            .unwrap_err()
+            .contains("invalid Habit script rule param")
+    );
+    project.scene.script_rules.clear();
+
+    // Newline injection in sprint Param must also fail closed.
+    project.sprint.ops[0] = Param("collected\nnode,99,evil,prop,0,0,0,1,0,-,false".into());
+    assert!(
+        project
+            .to_text()
+            .unwrap_err()
+            .contains("invalid Habit sprint param")
+    );
+    assert!(project.export_bslevel().is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn save_bslevel_and_save_refuse_symlinked_targets_and_parents() {
+    use std::os::unix::fs::symlink;
+
+    let (_doc, hero) = make_doc();
+    let project = make_v1_project(hero);
+
+    let dir = std::env::temp_dir().join(format!("habit-v2-symlink-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // 1. Existing symlinked .bslevel target must be refused without touching victim.
+    let victim = dir.join("victim.txt");
+    std::fs::write(&victim, "DO_NOT_OVERWRITE").unwrap();
+    let linked_bs = dir.join("linked.bslevel");
+    symlink(&victim, &linked_bs).unwrap();
+    let err = project
+        .save_bslevel(&linked_bs)
+        .expect_err("symlinked .bslevel target must be refused");
+    assert!(err.contains("refusing"), "{err}");
+    assert_eq!(
+        std::fs::read_to_string(&victim).unwrap(),
+        "DO_NOT_OVERWRITE"
+    );
+
+    // 2. Dangling symlinked .bslevel target must be refused without creating target.
+    let dangling_target = dir.join("never_created.bslevel");
+    let dangling_link = dir.join("dangling.bslevel");
+    symlink(&dangling_target, &dangling_link).unwrap();
+    assert!(project.save_bslevel(&dangling_link).is_err());
+    assert!(!dangling_target.exists());
+
+    // 3. Symlinked parent directory must be refused for both save_bslevel and save.
+    let real_parent = dir.join("real_parent");
+    std::fs::create_dir_all(&real_parent).unwrap();
+    let linked_parent = dir.join("linked_parent");
+    symlink(&real_parent, &linked_parent).unwrap();
+
+    let nested_bs = linked_parent.join("out.bslevel");
+    let err_parent = project
+        .save_bslevel(&nested_bs)
+        .expect_err("symlinked parent dir must be refused");
+    assert!(err_parent.contains("symlink"), "{err_parent}");
+    assert!(!real_parent.join("out.bslevel").exists());
+
+    let nested_habit = linked_parent.join("out.habit");
+    let err_habit_parent = project
+        .save(&nested_habit)
+        .expect_err("symlinked parent dir must be refused for .habit");
+    assert!(err_habit_parent.contains("symlink"), "{err_habit_parent}");
+    assert!(!real_parent.join("out.habit").exists());
+
+    let linked_habit = dir.join("linked.habit");
+    symlink(&victim, &linked_habit).unwrap();
+    assert!(project.save(&linked_habit).is_err());
+    assert_eq!(
+        std::fs::read_to_string(&victim).unwrap(),
+        "DO_NOT_OVERWRITE"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

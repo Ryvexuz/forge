@@ -10,14 +10,16 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fmt::Write as _,
     fs,
-    io::{Read, Write},
-    path::Path,
+    io::{ErrorKind, Read, Write},
+    path::{Component, Path, PathBuf},
     str::FromStr,
+    sync::atomic::{AtomicU64, Ordering},
 };
 
 const MAX_BYTES: usize = 1024 * 1024;
 const HEADER: &str = "HABIT 1";
 const HEADER_V2: &str = "HABIT 2";
+static SAFE_WRITE_SEQ: AtomicU64 = AtomicU64::new(0);
 
 impl HabitProject {
     pub fn to_text(&self) -> Result<String, String> {
@@ -379,32 +381,8 @@ impl HabitProject {
     }
 
     pub fn save(&self, path: &Path) -> Result<(), String> {
-        if let Ok(meta) = fs::symlink_metadata(path)
-            && meta.file_type().is_symlink()
-        {
-            return Err(format!(
-                "refusing symlinked Habit target {}",
-                path.display()
-            ));
-        }
         let text = self.to_text()?;
-        let name = path.file_name().ok_or("missing Habit file name")?;
-        let tmp = path.with_file_name(format!(
-            ".{}.{}.tmp",
-            name.to_string_lossy(),
-            std::process::id()
-        ));
-        let mut stage =
-            fs::File::create_new(&tmp).map_err(|e| format!("stage {}: {e}", tmp.display()))?;
-        let result = stage
-            .write_all(text.as_bytes())
-            .and_then(|_| stage.sync_all());
-        drop(stage);
-        if let Err(e) = result.and_then(|_| fs::rename(&tmp, path)) {
-            let _ = fs::remove_file(&tmp);
-            return Err(format!("save {}: {e}", path.display()));
-        }
-        Ok(())
+        write_bytes_atomic_safe(path, text.as_bytes(), false, "Habit")
     }
 
     pub fn load(path: &Path) -> Result<Self, String> {
@@ -414,6 +392,104 @@ impl HabitProject {
             .map_err(|e| format!("load {}: {e}", path.display()))?;
         Self::from_text(&text)
     }
+}
+
+fn ensure_safe_parent_dir(parent: &Path, create_missing: bool, label: &str) -> Result<(), String> {
+    if parent.as_os_str().is_empty() {
+        return Ok(());
+    }
+    let mut cur = PathBuf::new();
+    for comp in parent.components() {
+        cur.push(comp);
+        match comp {
+            Component::Prefix(_) | Component::RootDir | Component::CurDir => continue,
+            Component::ParentDir | Component::Normal(_) => {}
+        }
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(format!(
+                    "refusing symlinked {label} parent directory {}",
+                    cur.display()
+                ));
+            }
+            Ok(meta) if !meta.is_dir() => {
+                return Err(format!(
+                    "{label} parent path {} is not a directory",
+                    cur.display()
+                ));
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                if !create_missing {
+                    return Err(format!(
+                        "missing {label} parent directory {}",
+                        cur.display()
+                    ));
+                }
+                match fs::create_dir(&cur) {
+                    Ok(()) => {}
+                    Err(ce) if ce.kind() == ErrorKind::AlreadyExists => {
+                        let meta = fs::symlink_metadata(&cur).map_err(|me| {
+                            format!("failed to inspect {label} dir {}: {me}", cur.display())
+                        })?;
+                        if meta.file_type().is_symlink() || !meta.is_dir() {
+                            return Err(format!(
+                                "refusing unsafe {label} parent directory {}",
+                                cur.display()
+                            ));
+                        }
+                    }
+                    Err(ce) => {
+                        return Err(format!(
+                            "failed to create {label} dir {}: {ce}",
+                            cur.display()
+                        ));
+                    }
+                }
+            }
+            Err(e) => {
+                return Err(format!(
+                    "failed to inspect {label} dir {}: {e}",
+                    cur.display()
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn write_bytes_atomic_safe(
+    path: &Path,
+    bytes: &[u8],
+    create_missing_parents: bool,
+    label: &str,
+) -> Result<(), String> {
+    let name = path
+        .file_name()
+        .ok_or_else(|| format!("missing {label} file name"))?;
+    if let Some(parent) = path.parent() {
+        ensure_safe_parent_dir(parent, create_missing_parents, label)?;
+    }
+    if let Ok(meta) = fs::symlink_metadata(path)
+        && (meta.file_type().is_symlink() || meta.is_dir())
+    {
+        return Err(format!("refusing unsafe {label} target {}", path.display()));
+    }
+    let seq = SAFE_WRITE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_file_name(format!(
+        ".{}.{}.{seq}.tmp",
+        name.to_string_lossy(),
+        std::process::id()
+    ));
+    let mut stage =
+        fs::File::create_new(&tmp).map_err(|e| format!("stage {}: {e}", tmp.display()))?;
+    let result = stage.write_all(bytes).and_then(|_| stage.sync_all());
+    drop(stage);
+    if let Err(e) = result.and_then(|_| fs::rename(&tmp, path)) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("save {}: {e}", path.display()));
+    }
+    Ok(())
 }
 
 fn number<T: FromStr>(value: &str, line: usize) -> Result<T, String> {

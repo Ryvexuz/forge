@@ -151,6 +151,7 @@ pub(super) fn hit(x: i32, y: i32) -> Option<DawAction> {
 pub struct DawWorkspace {
     project: Project,
     catalog: BTreeMap<String, DiscoveredClapPlugin>,
+    duplicate_plugin_ids: Vec<(String, PathBuf)>,
     last_bounce: Option<Bounce>,
     transport: Option<Transport>,
     transport_block_frames: usize,
@@ -176,6 +177,7 @@ impl DawWorkspace {
         Ok(Self {
             project,
             catalog: BTreeMap::new(),
+            duplicate_plugin_ids: Vec::new(),
             last_bounce: None,
             transport: None,
             transport_block_frames: DEFAULT_BLOCK_FRAMES,
@@ -230,6 +232,13 @@ impl DawWorkspace {
     #[must_use]
     pub fn catalog(&self) -> &BTreeMap<String, DiscoveredClapPlugin> {
         &self.catalog
+    }
+
+    /// Duplicate CLAP plugin IDs skipped during discovery instead of silently
+    /// overwriting an already-cataloged plugin binary.
+    #[must_use]
+    pub fn duplicate_plugin_ids(&self) -> &[(String, PathBuf)] {
+        &self.duplicate_plugin_ids
     }
 
     #[must_use]
@@ -378,7 +387,15 @@ impl DawWorkspace {
     }
 
     /// Discovers `.clap` bundles (via `discover_clap_plugins_in`) and on Linux also probes
-    /// `.so` CLAP plugin shared objects inside `search_dirs`.
+    /// non-symlink `.so` CLAP plugin shared objects inside explicit, **trusted** `search_dirs`.
+    ///
+    /// # Security
+    /// Probing a shared object calls `dlopen`, which executes its native library constructors.
+    /// Callers MUST only pass explicit, trusted plugin directories.
+    ///
+    /// When multiple binaries expose the same CLAP plugin ID, the first cataloged entry is kept
+    /// and subsequent conflicting binaries are recorded in [`Self::duplicate_plugin_ids`] rather
+    /// than silently overwriting the catalog entry.
     pub fn discover_plugins_in_dirs(
         &mut self,
         search_dirs: &[PathBuf],
@@ -406,15 +423,31 @@ impl DawWorkspace {
     }
 
     /// Explicitly probes and registers a trusted `.clap` or `.so` plugin file in the catalog.
+    ///
+    /// Returns an error if a different binary path is already registered under the same CLAP
+    /// plugin ID (preventing silent overwrite).
     pub fn register_plugin_path(&mut self, path: &Path) -> Result<DiscoveredClapPlugin, String> {
         let instance = ClapPluginInstance::load(path).map_err(|e| e.to_string())?;
+        let id = instance.identity().id.clone();
+        if let Some(existing) = self.catalog.get(&id) {
+            let existing_canon =
+                fs::canonicalize(&existing.path).unwrap_or_else(|_| existing.path.clone());
+            let new_canon = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+            if existing_canon == new_canon {
+                return Ok(existing.clone());
+            }
+            return Err(format!(
+                "duplicate CLAP plugin id '{id}' (already registered from {}, refusing {})",
+                existing.path.display(),
+                path.display()
+            ));
+        }
         let entry = DiscoveredClapPlugin {
             path: path.to_path_buf(),
             identity: instance.identity().clone(),
             params: instance.params().to_vec(),
         };
-        self.catalog
-            .insert(entry.identity.id.clone(), entry.clone());
+        self.catalog.insert(id, entry.clone());
         Ok(entry)
     }
 
@@ -424,9 +457,29 @@ impl DawWorkspace {
     ) -> Vec<DiscoveredClapPlugin> {
         let mut discovered = Vec::new();
         for path in candidates {
-            if let Ok(entry) = self.register_plugin_path(path) {
-                discovered.push(entry);
+            let Ok(instance) = ClapPluginInstance::load(path) else {
+                continue;
+            };
+            let id = instance.identity().id.clone();
+            if let Some(existing) = self.catalog.get(&id) {
+                let existing_canon =
+                    fs::canonicalize(&existing.path).unwrap_or_else(|_| existing.path.clone());
+                let new_canon = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+                if existing_canon != new_canon {
+                    let dup = (id, path.clone());
+                    if !self.duplicate_plugin_ids.contains(&dup) {
+                        self.duplicate_plugin_ids.push(dup);
+                    }
+                }
+                continue;
             }
+            let entry = DiscoveredClapPlugin {
+                path: path.clone(),
+                identity: instance.identity().clone(),
+                params: instance.params().to_vec(),
+            };
+            self.catalog.insert(id, entry.clone());
+            discovered.push(entry);
         }
         discovered
     }
@@ -732,10 +785,15 @@ impl DawWorkspace {
                 path.display()
             ));
         }
+        let file = fs::File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
+        let opened_meta = file
+            .metadata()
+            .map_err(|e| format!("stat {}: {e}", path.display()))?;
+        if !opened_meta.is_file() {
+            return Err(format!("refusing non-regular DAW file {}", path.display()));
+        }
         let mut bytes = Vec::new();
-        fs::File::open(path)
-            .map_err(|e| format!("open {}: {e}", path.display()))?
-            .take(MAX_DAW_V2_BYTES + 1)
+        file.take(MAX_DAW_V2_BYTES + 1)
             .read_to_end(&mut bytes)
             .map_err(|e| format!("read {}: {e}", path.display()))?;
         if bytes.len() as u64 > MAX_DAW_V2_BYTES {
@@ -980,6 +1038,12 @@ fn collect_linux_so_plugins(
     if depth > MAX_DISCOVERY_DEPTH {
         return;
     }
+    let Ok(dir_meta) = fs::symlink_metadata(dir) else {
+        return;
+    };
+    if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
+        return;
+    }
     let Ok(canon_dir) = fs::canonicalize(dir) else {
         return;
     };
@@ -992,12 +1056,18 @@ fn collect_linux_so_plugins(
     let mut entries: Vec<PathBuf> = rd.filter_map(|e| e.ok().map(|x| x.path())).collect();
     entries.sort();
     for entry in entries {
-        if entry.extension().and_then(|e| e.to_str()) == Some("so") && entry.is_file() {
+        let Ok(meta) = fs::symlink_metadata(&entry) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if entry.extension().and_then(|e| e.to_str()) == Some("so") && meta.is_file() {
             let real = fs::canonicalize(&entry).unwrap_or_else(|_| entry.clone());
             if seen_canon.insert(real) {
                 out.push(entry);
             }
-        } else if entry.is_dir() {
+        } else if meta.is_dir() {
             collect_linux_so_plugins(&entry, depth + 1, visited_dirs, seen_canon, out);
         }
     }

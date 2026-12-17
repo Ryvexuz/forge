@@ -100,6 +100,16 @@ impl SceneEditor {
         if rule.graph.ops.is_empty() || rule.output >= rule.graph.ops.len() {
             return Err(format!("script rule '{}' has invalid output node", rule.name));
         }
+        for op in &rule.graph.ops {
+            if let ScriptOp::Param(param_name) = op
+                && !is_safe_token(param_name)
+            {
+                return Err(format!(
+                    "script rule '{}' has invalid param name '{}'",
+                    rule.name, param_name
+                ));
+            }
+        }
         let idx = self.script_rules.len();
         self.script_rules.push(rule);
         Ok(idx)
@@ -589,7 +599,7 @@ impl VfxEmitterSpec {
     }
 }
 
-pub(crate) fn is_safe_token(raw: &str) -> bool {
+pub fn is_safe_token(raw: &str) -> bool {
     !raw.is_empty()
         && raw.len() <= 64
         && !raw
