@@ -291,6 +291,7 @@ fn linux_maps_the_selected_ocio_runtime_and_bridge() {
         })
         .collect();
     assert!(paths.contains(bridge.as_path()), "missing mapping for {}", bridge.display());
+    // The relocation test requires this pass signal because --exact can succeed with zero tests.
     println!("Mapped {}", bridge.display());
     let runtimes: Vec<_> = paths
         .into_iter()
