@@ -7,11 +7,12 @@ use color::ocio_lut::{LutDomain, bake_aces_srgb_lut3d};
 use compositor::{
     BezierVertex, BridgeError, COMP_APPLY_MASK, COMP_COLOR_GRADE, COMP_GAUSSIAN_BLUR, COMP_LUT3D,
     COMP_ROTO_MASK, COMP_SOURCE, COMP_TRANSFORM_OVER, ChromaKeyParams, ColorWheelsGrade, CompGraph,
-    CompOp, Homography, ImageRgba, Lut3DInterpolation, Lut3DSource, MAX_BRIDGE_NODES,
-    MAX_CONTOUR_VERTICES, MAX_MASK_DIM, MaskMode, MergeMode, RotoContour, RotoMask,
-    comp_graph_to_document, comp_graph_to_nodegraph, comp_graph_to_text, document_to_comp_graph,
-    eval_document_image, nodegraph_to_comp_graph, nodegraph_to_comp_graph_with_sources,
-    open_compositor_document, open_compositor_document_with_sources, register_compositor_kinds,
+    CompOp, Homography, ImageRgba, Lut3DInterpolation, Lut3DSource, MAX_BRIDGE_GRAPH_PIXELS,
+    MAX_BRIDGE_NODES, MAX_CONTOUR_VERTICES, MAX_MASK_DIM, MAX_SOURCE_DIM, MaskMode, MergeMode,
+    RotoContour, RotoMask, comp_graph_to_document, comp_graph_to_nodegraph, comp_graph_to_text,
+    document_to_comp_graph, eval_document_image, nodegraph_to_comp_graph,
+    nodegraph_to_comp_graph_with_sources, open_compositor_document,
+    open_compositor_document_with_sources, register_compositor_kinds,
 };
 use nodegraph::document::{EditError, GraphDocument};
 use nodegraph::eval::EvalError;
@@ -663,9 +664,9 @@ fn rejects_hostile_bsg_dimensions_budgets_contours_and_truncated_luts_quickly() 
     assert!(document_to_comp_graph(&raw_roto_doc, 16).is_err());
     assert!(raw_roto_doc.evaluate(NgNodeId(1), "out").is_err());
 
-    // 3. Multi-node allocation bomb: 10 nodes each declaring 4096x4096 `solid` (167.8M px > 134.2M budget).
+    // 3. Multi-node allocation bomb: 40 nodes each declaring 4096x4096 `solid` (671.1M px > 536.9M budget).
     let mut multi_solid_bsg = String::from("schema=1\nkind=graph\nnodes\n");
-    for id in 1..=10 {
+    for id in 1..=40 {
         multi_solid_bsg.push_str(&format!(
             "{id},{COMP_SOURCE},0,{},width=4096;height=4096;encoding=solid;data=AAAAAAAAAAAAAAAAAAAAAA\n",
             id * 100
@@ -679,7 +680,7 @@ fn rejects_hostile_bsg_dimensions_budgets_contours_and_truncated_luts_quickly() 
     let mut raw_multi_doc =
         GraphDocument::open(&multi_solid_bsg, &TestNoAssets, &register_compositor_kinds).unwrap();
     assert!(matches!(
-        document_to_comp_graph(&raw_multi_doc, 16),
+        document_to_comp_graph(&raw_multi_doc, 64),
         Err(BridgeError::BadParam { ref param, .. }) if param == "dimensions"
     ));
     assert!(matches!(
@@ -687,9 +688,9 @@ fn rejects_hostile_bsg_dimensions_budgets_contours_and_truncated_luts_quickly() 
         Err(BridgeError::BadParam { ref param, .. }) if param == "dimensions"
     ));
 
-    // 4. Multi-node `comp.roto_mask` budget bomb: 10 nodes x 4096x4096.
+    // 4. Multi-node `comp.roto_mask` budget bomb: 40 nodes x 4096x4096.
     let mut multi_roto_bsg = String::from("schema=1\nkind=graph\nnodes\n");
-    for id in 1..=10 {
+    for id in 1..=40 {
         multi_roto_bsg.push_str(&format!(
             "{id},{COMP_ROTO_MASK},0,{},width=4096;height=4096;contour={valid_contour};feather=0;invert=false;opacity=1;h00=1;h01=0;h02=0;h10=0;h11=1;h12=0;h20=0;h21=0;h22=1\n",
             id * 100
@@ -701,14 +702,14 @@ fn rejects_hostile_bsg_dimensions_budgets_contours_and_truncated_luts_quickly() 
         Err(BridgeError::BadParam { ref param, .. }) if param == "dimensions"
     ));
 
-    // 5. Chained-node evaluation memory bombs: ONE in-budget 4096x4096 source followed by 12 chained
-    //    `comp.gaussian_blur` or `comp.transform_over` nodes (13 * 256 MiB = 3.25 GiB > 2 GiB budget)
+    // 5. Chained-node evaluation memory bombs: ONE in-budget 4096x4096 source followed by 40 chained
+    //    `comp.gaussian_blur` or `comp.transform_over` nodes (41 * 256 MiB = 10.25 GiB > 8 GiB budget)
     //    must be rejected BEFORE evaluation allocates any cached intermediate frames!
     let mut blur_chain_bsg = format!(
         "schema=1\nkind=graph\nnodes\n1,{COMP_SOURCE},0,0,width=4096;height=4096;encoding=solid;data=AAAAAAAAAAAAAAAAAAAAAA\n"
     );
     let mut blur_edges = String::from("edges\n");
-    for id in 2..=13 {
+    for id in 2..=41 {
         blur_chain_bsg.push_str(&format!(
             "{id},{COMP_GAUSSIAN_BLUR},{},0,sigma_x=1;sigma_y=1\n",
             id * 240
@@ -723,11 +724,11 @@ fn rejects_hostile_bsg_dimensions_budgets_contours_and_truncated_luts_quickly() 
     let mut raw_blur_chain =
         GraphDocument::open(&blur_chain_bsg, &TestNoAssets, &register_compositor_kinds).unwrap();
     assert!(matches!(
-        document_to_comp_graph(&raw_blur_chain, 32),
+        document_to_comp_graph(&raw_blur_chain, 64),
         Err(BridgeError::BadParam { ref param, .. }) if param == "dimensions"
     ));
     assert!(matches!(
-        eval_document_image(&mut raw_blur_chain, 13),
+        eval_document_image(&mut raw_blur_chain, 41),
         Err(BridgeError::BadParam { ref param, .. }) if param == "dimensions"
     ));
 
@@ -735,7 +736,7 @@ fn rejects_hostile_bsg_dimensions_budgets_contours_and_truncated_luts_quickly() 
         "schema=1\nkind=graph\nnodes\n1,{COMP_SOURCE},0,0,width=4096;height=4096;encoding=solid;data=AAAAAAAAAAAAAAAAAAAAAA\n"
     );
     let mut over_edges = String::from("edges\n");
-    for id in 2..=13 {
+    for id in 2..=41 {
         over_chain_bsg.push_str(&format!(
             "{id},{COMP_TRANSFORM_OVER},{},0,dx=0;dy=0\n",
             id * 240
@@ -750,11 +751,13 @@ fn rejects_hostile_bsg_dimensions_budgets_contours_and_truncated_luts_quickly() 
     let mut raw_over_chain =
         GraphDocument::open(&over_chain_bsg, &TestNoAssets, &register_compositor_kinds).unwrap();
     assert!(matches!(
-        eval_document_image(&mut raw_over_chain, 13),
+        eval_document_image(&mut raw_over_chain, 41),
         Err(BridgeError::BadParam { ref param, .. }) if param == "dimensions"
     ));
 
-    // 6. Node-count limit bomb (> MAX_BRIDGE_NODES = 4096 tiny 4x4 nodes) rejected symmetrically.
+    // 6. Node-count limit bomb (> MAX_BRIDGE_NODES = 4096 tiny 4x4 nodes) rejected on untrusted
+    //    .bsg open/eval, while in-memory CompGraph::new(n > 4096) still encodes and converts when
+    //    the caller supplies an explicit max_nodes ceiling.
     let mut many_nodes_bsg = String::from("schema=1\nkind=graph\nnodes\n");
     let mut many_nodes_comp = CompGraph::new(MAX_BRIDGE_NODES + 4);
     let tiny = ImageRgba::filled(4, 4, 64, [0.0, 0.0, 0.0, 1.0]).unwrap();
@@ -772,23 +775,26 @@ fn rejects_hostile_bsg_dimensions_budgets_contours_and_truncated_luts_quickly() 
         open_compositor_document(&many_nodes_bsg).err(),
         Some(BridgeError::NodeLimitExceeded)
     );
-    assert_eq!(
-        comp_graph_to_nodegraph(&many_nodes_comp).err(),
-        Some(BridgeError::NodeLimitExceeded)
-    );
     let mut raw_many_doc =
         GraphDocument::open(&many_nodes_bsg, &TestNoAssets, &register_compositor_kinds).unwrap();
     assert_eq!(
         eval_document_image(&mut raw_many_doc, 1).err(),
         Some(BridgeError::NodeLimitExceeded)
     );
+    let encoded_many_ng = comp_graph_to_nodegraph(&many_nodes_comp)
+        .expect("encode path must not cap CompGraph nodes");
+    assert_eq!(encoded_many_ng.node_count(), MAX_BRIDGE_NODES + 1);
+    let rt_many_comp =
+        nodegraph_to_comp_graph(&encoded_many_ng, MAX_BRIDGE_NODES + 4).expect("caller max_nodes");
+    assert_eq!(rt_many_comp.node_count(), MAX_BRIDGE_NODES + 1);
 
-    // 7. Encode/decode pixel-budget symmetry: over-budget CompGraphs must be rejected on encode
-    //    (`comp_graph_to_nodegraph` / `comp_graph_to_text`), never serialized only to fail on open.
-    let mut over_roto_comp = CompGraph::new(16);
+    // 7. Encode path does not impose untrusted-document pixel budgets on in-memory CompGraphs,
+    //    while opening the serialized .bsg through `open_compositor_document` still enforces the
+    //    untrusted-document budget.
+    let mut large_roto_comp = CompGraph::new(64);
     let base_rect = RotoMask::new(RotoContour::rectangle(10.0, 10.0, 100.0, 100.0));
-    for _ in 0..10 {
-        over_roto_comp
+    for _ in 0..40 {
+        large_roto_comp
             .add_node(CompOp::RotoMask {
                 width: 4096,
                 height: 4096,
@@ -796,25 +802,23 @@ fn rejects_hostile_bsg_dimensions_budgets_contours_and_truncated_luts_quickly() 
             })
             .unwrap();
     }
+    let large_roto_bsg = comp_graph_to_text(&large_roto_comp)
+        .expect("encode path must serialize in-memory CompGraphs without untrusted pixel caps");
     assert!(matches!(
-        comp_graph_to_nodegraph(&over_roto_comp),
-        Err(BridgeError::BadParam { ref param, .. }) if param == "dimensions"
-    ));
-    assert!(matches!(
-        comp_graph_to_text(&over_roto_comp),
+        open_compositor_document(&large_roto_bsg),
         Err(BridgeError::BadParam { ref param, .. }) if param == "dimensions"
     ));
 
-    let mut over_chain_comp = CompGraph::new(16);
-    let mut prev_id = over_chain_comp
+    let mut large_chain_comp = CompGraph::new(64);
+    let mut prev_id = large_chain_comp
         .add_node(CompOp::RotoMask {
             width: 4096,
             height: 4096,
             mask: base_rect,
         })
         .unwrap();
-    for _ in 0..10 {
-        prev_id = over_chain_comp
+    for _ in 0..40 {
+        prev_id = large_chain_comp
             .add_node(CompOp::GaussianBlur {
                 input: prev_id,
                 sigma_x: 1.0,
@@ -822,12 +826,10 @@ fn rejects_hostile_bsg_dimensions_budgets_contours_and_truncated_luts_quickly() 
             })
             .unwrap();
     }
+    let large_chain_bsg = comp_graph_to_text(&large_chain_comp)
+        .expect("encode path must serialize chained CompGraphs without untrusted pixel caps");
     assert!(matches!(
-        comp_graph_to_nodegraph(&over_chain_comp),
-        Err(BridgeError::BadParam { ref param, .. }) if param == "dimensions"
-    ));
-    assert!(matches!(
-        comp_graph_to_text(&over_chain_comp),
+        open_compositor_document(&large_chain_bsg),
         Err(BridgeError::BadParam { ref param, .. }) if param == "dimensions"
     ));
 
@@ -954,25 +956,258 @@ fn eight_k_comp_graph_and_bsg_roundtrip_respects_config_ceiling() {
         assert_images_bit_exact(&orig_img, &doc_img, "8K document eval parity");
     }
 
-    // 2. Budget boundary at full 8192x8192: 2 image-producing nodes (134.2M px == MAX_BRIDGE_GRAPH_PIXELS)
-    //    open cleanly without allocating, while 3 chained 8192x8192 nodes (201.3M px) are rejected.
-    let two_node_8k_bsg = format!(
+    // 2. Full 8192x8192 graphs: Source + RotoMask + ApplyMask (3 * 8192^2 = 201M px) and up to
+    //    8 * 8192^2 == MAX_BRIDGE_GRAPH_PIXELS open cleanly, while 9 * 8192^2 is rejected.
+    let valid_contour = {
+        let mut g = CompGraph::new(4);
+        let id = g
+            .add_node(CompOp::RotoMask {
+                width: 8,
+                height: 8,
+                mask: RotoMask::new(RotoContour::rectangle(1.0, 1.0, 5.0, 5.0)),
+            })
+            .unwrap();
+        let ng = comp_graph_to_nodegraph(&g).unwrap();
+        match &ng.node(NgNodeId(id)).unwrap().params[2].1 {
+            Value::Text(s) => s.clone(),
+            other => panic!("expected contour text, got {other:?}"),
+        }
+    };
+    let three_node_8k_roto_bsg = format!(
         "schema=1\nkind=graph\nnodes\n\
          1,{COMP_SOURCE},0,0,width=8192;height=8192;encoding=solid;data=AAAAAAAAAAAAAAAAAAAAAA\n\
-         2,{COMP_GAUSSIAN_BLUR},240,0,sigma_x=1;sigma_y=1\n\
-         edges\n1.out,2.in\n"
+         2,{COMP_ROTO_MASK},0,140,width=8192;height=8192;contour={valid_contour};feather=16;invert=false;opacity=1;h00=1;h01=0;h02=0;h10=0;h11=1;h12=0;h20=0;h21=0;h22=1\n\
+         3,{COMP_APPLY_MASK},240,0,mode=multiply;invert=false;mix=1\n\
+         edges\n1.out,3.in\n2.out,3.mask\n"
     );
-    assert!(open_compositor_document(&two_node_8k_bsg).is_ok());
+    assert!(
+        open_compositor_document(&three_node_8k_roto_bsg).is_ok(),
+        "8K Source + RotoMask + ApplyMask must open cleanly"
+    );
 
-    let three_node_8k_bsg = format!(
+    let mut eight_node_8k_bsg = format!(
         "schema=1\nkind=graph\nnodes\n\
-         1,{COMP_SOURCE},0,0,width=8192;height=8192;encoding=solid;data=AAAAAAAAAAAAAAAAAAAAAA\n\
-         2,{COMP_GAUSSIAN_BLUR},240,0,sigma_x=1;sigma_y=1\n\
-         3,{COMP_GAUSSIAN_BLUR},480,0,sigma_x=1;sigma_y=1\n\
-         edges\n1.out,2.in\n2.out,3.in\n"
+         1,{COMP_SOURCE},0,0,width=8192;height=8192;encoding=solid;data=AAAAAAAAAAAAAAAAAAAAAA\n"
     );
+    let mut eight_edges = String::from("edges\n");
+    for id in 2..=8 {
+        eight_node_8k_bsg.push_str(&format!(
+            "{id},{COMP_GAUSSIAN_BLUR},{},0,sigma_x=1;sigma_y=1\n",
+            id * 240
+        ));
+        eight_edges.push_str(&format!("{}.out,{id}.in\n", id - 1));
+    }
+    eight_node_8k_bsg.push_str(&eight_edges);
+    assert_eq!(8 * 8192 * 8192, MAX_BRIDGE_GRAPH_PIXELS);
+    assert!(open_compositor_document(&eight_node_8k_bsg).is_ok());
+
+    let mut nine_node_8k_bsg = format!(
+        "schema=1\nkind=graph\nnodes\n\
+         1,{COMP_SOURCE},0,0,width=8192;height=8192;encoding=solid;data=AAAAAAAAAAAAAAAAAAAAAA\n"
+    );
+    let mut nine_edges = String::from("edges\n");
+    for id in 2..=9 {
+        nine_node_8k_bsg.push_str(&format!(
+            "{id},{COMP_GAUSSIAN_BLUR},{},0,sigma_x=1;sigma_y=1\n",
+            id * 240
+        ));
+        nine_edges.push_str(&format!("{}.out,{id}.in\n", id - 1));
+    }
+    nine_node_8k_bsg.push_str(&nine_edges);
     assert!(matches!(
-        open_compositor_document(&three_node_8k_bsg),
-        Err(BridgeError::BadParam { node: 3, ref param, .. }) if param == "dimensions"
+        open_compositor_document(&nine_node_8k_bsg),
+        Err(BridgeError::BadParam { node: 9, ref param, .. }) if param == "dimensions"
     ));
+}
+
+#[test]
+fn pre_existing_large_graphs_and_panoramas_encode_decode_and_evaluate() {
+    // 1. Pre-existing multi-node graph with several large image nodes (2 x 2048x1024 sources +
+    //    8 pre-existing operators = 10 large image nodes, 0 roto-mask nodes) encodes, reopens,
+    //    and evaluates with bit-exact parity against pre-existing CompGraph::eval.
+    {
+        let (w, h) = (2048, 1024);
+        let bg = ImageRgba::filled(w, h, 4096, [0.12, 0.24, 0.42, 1.0]).unwrap();
+        let fg = ImageRgba::filled(w, h, 4096, [0.65, 0.30, 0.20, 1.0]).unwrap();
+        let mut comp = CompGraph::new(32);
+        let bg_id = comp.add_node(CompOp::Source(bg)).unwrap();
+        let fg_id = comp.add_node(CompOp::Source(fg)).unwrap();
+        let key_id = comp
+            .add_node(CompOp::ChromaKey {
+                input: fg_id,
+                params: ChromaKeyParams::default(),
+            })
+            .unwrap();
+        let g1 = comp
+            .add_node(CompOp::ColorGrade {
+                input: key_id,
+                grade: ColorWheelsGrade {
+                    exposure_stops: 0.2,
+                    ..ColorWheelsGrade::default()
+                },
+            })
+            .unwrap();
+        let g2 = comp
+            .add_node(CompOp::ColorGrade {
+                input: g1,
+                grade: ColorWheelsGrade {
+                    saturation: 1.1,
+                    ..ColorWheelsGrade::default()
+                },
+            })
+            .unwrap();
+        let blur1 = comp
+            .add_node(CompOp::GaussianBlur {
+                input: g2,
+                sigma_x: 0.5,
+                sigma_y: 0.5,
+            })
+            .unwrap();
+        let warp = comp
+            .add_node(CompOp::PlanarWarp {
+                input: blur1,
+                homography: Homography::identity(),
+            })
+            .unwrap();
+        let over = comp
+            .add_node(CompOp::TransformOver {
+                bg: bg_id,
+                fg: warp,
+                dx: 0.0,
+                dy: 0.0,
+            })
+            .unwrap();
+        let merge = comp
+            .add_node(CompOp::Merge {
+                bg: bg_id,
+                fg: over,
+                mode: MergeMode::Screen,
+                mix: 0.5,
+            })
+            .unwrap();
+        let out_id = comp
+            .add_node(CompOp::ColorGrade {
+                input: merge,
+                grade: ColorWheelsGrade {
+                    gain: [1.05, 1.0, 0.95],
+                    ..ColorWheelsGrade::default()
+                },
+            })
+            .unwrap();
+
+        let bsg = comp_graph_to_text(&comp).expect("10-node large pre-existing graph must encode");
+        let mut doc = open_compositor_document(&bsg).expect("10-node large graph must open");
+        let mut rt = document_to_comp_graph(&doc, 32).expect("10-node large graph must convert");
+        let expected = comp.eval(out_id).unwrap();
+        let rt_img = rt.eval(out_id).unwrap();
+        let doc_img = eval_document_image(&mut doc, out_id).unwrap();
+        assert_images_bit_exact(&expected, &rt_img, "pre-existing 10-node large graph rt");
+        assert_images_bit_exact(&expected, &doc_img, "pre-existing 10-node large graph doc");
+    }
+
+    // 2. Pre-existing UHD 4K (3840x2160) graph with 24 image nodes (> 16 nodes!) opens cleanly.
+    {
+        let mut uhd_bsg = format!(
+            "schema=1\nkind=graph\nnodes\n\
+             1,{COMP_SOURCE},0,0,width=3840;height=2160;encoding=solid;data=AAAAAAAAAAAAAAAAAAAAAA\n\
+             2,{COMP_SOURCE},0,140,width=3840;height=2160;encoding=solid;data=AAAAAAAAAAAAAAAAAAAAAA\n"
+        );
+        let mut uhd_edges = String::from("edges\n1.out,24.bg\n");
+        for id in 3..=23 {
+            uhd_bsg.push_str(&format!(
+                "{id},{COMP_GAUSSIAN_BLUR},{},0,sigma_x=1;sigma_y=1\n",
+                id * 240
+            ));
+            uhd_edges.push_str(&format!("{}.out,{id}.in\n", id - 1));
+        }
+        uhd_bsg.push_str(&format!("24,{COMP_TRANSFORM_OVER},5760,0,dx=0;dy=0\n"));
+        uhd_edges.push_str("23.out,24.fg\n");
+        uhd_bsg.push_str(&uhd_edges);
+        let _ = open_compositor_document(&uhd_bsg).expect("24-node UHD 4K graph must open cleanly");
+    }
+
+    // 3. Pre-existing 4096x4096 source followed by 12 operators (13 nodes > old 8-node limit)
+    //    encodes, opens, and converts cleanly.
+    {
+        let mut comp = CompGraph::new(32);
+        let src = ImageRgba::filled(4096, 4096, 4096, [0.25, 0.5, 0.75, 1.0]).unwrap();
+        let mut prev = comp.add_node(CompOp::Source(src)).unwrap();
+        for _ in 0..12 {
+            prev = comp
+                .add_node(CompOp::ColorGrade {
+                    input: prev,
+                    grade: ColorWheelsGrade {
+                        exposure_stops: 0.05,
+                        ..ColorWheelsGrade::default()
+                    },
+                })
+                .unwrap();
+        }
+        let bsg = comp_graph_to_text(&comp).expect("4096^2 + 12 ops must encode");
+        let doc = open_compositor_document(&bsg).expect("4096^2 + 12 ops must open");
+        let rt = document_to_comp_graph(&doc, 32).expect("4096^2 + 12 ops must convert");
+        assert_eq!(rt.node_count(), 13);
+    }
+
+    // 4. Panorama Source wider than 8192 (12000x2000 = 24M px <= MAX_SOURCE_PIXELS, 12000 <= MAX_SOURCE_DIM)
+    //    encodes, reopens, converts, and evaluates cleanly.
+    {
+        assert_eq!(MAX_SOURCE_DIM, 16_384);
+        let pano = ImageRgba::filled(12_000, 2_000, MAX_SOURCE_DIM, [0.2, 0.4, 0.6, 1.0]).unwrap();
+        let mut comp = CompGraph::new(8);
+        let src_id = comp.add_node(CompOp::Source(pano)).unwrap();
+        let grade_id = comp
+            .add_node(CompOp::ColorGrade {
+                input: src_id,
+                grade: ColorWheelsGrade {
+                    gain: [1.2, 1.0, 0.8],
+                    ..ColorWheelsGrade::default()
+                },
+            })
+            .unwrap();
+        let bsg = comp_graph_to_text(&comp).expect("12000x2000 panorama CompGraph must encode");
+        let mut doc = open_compositor_document(&bsg).expect("12000x2000 panorama .bsg must reopen");
+        let rt = document_to_comp_graph(&doc, 8).expect("12000x2000 panorama must convert back");
+        assert_eq!(rt.node_count(), 2);
+        let expected = comp.eval(grade_id).unwrap();
+        let doc_img = eval_document_image(&mut doc, grade_id).unwrap();
+        assert_eq!((doc_img.width, doc_img.height), (12_000, 2_000));
+        assert_eq!(
+            doc_img.get(0, 0)[0].to_bits(),
+            expected.get(0, 0)[0].to_bits()
+        );
+        assert_eq!(
+            doc_img.get(11_999, 1_999)[2].to_bits(),
+            expected.get(11_999, 1_999)[2].to_bits()
+        );
+    }
+
+    // 5. Non-solid gradient 12000x32 panorama (`rgba32f_b64u` encoding) round-trips bit-exactly.
+    {
+        let (w, h) = (12_000, 32);
+        let mut pixels = Vec::with_capacity(w * h);
+        for y in 0..h {
+            for x in 0..w {
+                pixels.push([(x as f32) / (w as f32), (y as f32) / (h as f32), 0.5, 1.0]);
+            }
+        }
+        let img = ImageRgba::from_pixels(w, h, MAX_SOURCE_DIM, pixels).unwrap();
+        let mut comp = CompGraph::new(8);
+        let s = comp.add_node(CompOp::Source(img)).unwrap();
+        let g = comp
+            .add_node(CompOp::GaussianBlur {
+                input: s,
+                sigma_x: 0.75,
+                sigma_y: 0.75,
+            })
+            .unwrap();
+        let bsg = comp_graph_to_text(&comp).unwrap();
+        let mut doc = open_compositor_document(&bsg).unwrap();
+        let mut rt = document_to_comp_graph(&doc, 8).unwrap();
+        let orig_img = comp.eval(g).unwrap();
+        let rt_img = rt.eval(g).unwrap();
+        let doc_img = eval_document_image(&mut doc, g).unwrap();
+        assert_images_bit_exact(&orig_img, &rt_img, "12000x32 gradient panorama rt");
+        assert_images_bit_exact(&orig_img, &doc_img, "12000x32 gradient panorama doc");
+    }
 }

@@ -9,8 +9,10 @@ use crate::tracker::Homography;
 pub const MAX_CONTOUR_VERTICES: usize = 65_536;
 /// Maximum total polyline points produced by [`RotoContour::flatten`].
 pub const MAX_FLATTENED_POINTS: usize = 65_536;
-/// Maximum rasterization work budget across scanline winding and BVH distance queries.
-pub const MAX_RASTER_WORK_OPS: usize = 256_000_000;
+/// Maximum rasterization distance work budget at a full `MAX_MASK_DIM x MAX_MASK_DIM` (8K)
+/// canvas (`48 * MAX_MASK_PIXELS = 3_221_225_472`), scaling linearly with clamped-bbox pixels
+/// so any valid contour at `MAX_FEATHER_PX` renders across a full 8K frame.
+pub const MAX_RASTER_WORK_OPS: usize = MAX_MASK_PIXELS * DIST_OPS_PER_PIXEL_BUDGET;
 /// Maximum feather width in destination pixels.
 pub const MAX_FEATHER_PX: f32 = 512.0;
 /// Maximum mask raster dimension per axis (aligned with `CompositorConfig`'s `max_dim <= 8192`).
@@ -450,15 +452,19 @@ impl RotoMask {
             .collect();
         let bvh = EdgeBvh::build(dist_edges);
 
-        // Distance work budget scales with actual pixels in the clamped bounding box rather than
-        // edges * hw^2, so large-feather masks on 1080p/4K/8K render while degenerate overlapping
-        // edge piles still fail closed with WorkBudgetExceeded.
-        let max_work_ops = bw
-            .saturating_mul(bh)
-            .saturating_mul(DIST_OPS_PER_PIXEL_BUDGET)
-            .clamp(MIN_DIST_WORK_BUDGET, MAX_RASTER_WORK_OPS);
-        let mut work_ops = est_winding_ops;
+        // Distance work budget scales linearly with actual pixels in the clamped bounding box
+        // up to `DIST_OPS_PER_PIXEL_BUDGET * MAX_MASK_PIXELS` at full 8K, so large-feather masks
+        // (including high-perimeter splines at MAX_FEATHER_PX = 512) render on 1080p/4K/8K while
+        // degenerate overlapping edge piles still fail closed with WorkBudgetExceeded.
+        let max_work_ops = (bw as u64)
+            .saturating_mul(bh as u64)
+            .saturating_mul(DIST_OPS_PER_PIXEL_BUDGET as u64)
+            .clamp(MIN_DIST_WORK_BUDGET as u64, MAX_RASTER_WORK_OPS as u64);
+        let mut work_ops = est_winding_ops as u64;
 
+        // Winding work has already been checked above before allocating `out`. Note that `out`
+        // (at most `MAX_MASK_PIXELS * 4` = 256 MiB at 8K) is allocated before distance-work checks
+        // run, so memory remains strictly bounded even if the distance budget later trips.
         let mut out = vec![outside_val; count];
         let mut row_winding_diff = vec![0_i32; bw + 1];
         let mut strip_inside = vec![0_u8; TILE_SIZE * bw];
@@ -594,7 +600,8 @@ impl RotoMask {
 
                 if fast_tile {
                     let tile_pixels = strip_h * (tx1 - tx0);
-                    work_ops = work_ops.saturating_add(tile_pixels * tile_candidates.len());
+                    work_ops =
+                        work_ops.saturating_add((tile_pixels * tile_candidates.len()) as u64);
                     if work_ops > max_work_ops {
                         return Err(ImageError::WorkBudgetExceeded);
                     }
@@ -967,8 +974,8 @@ impl EdgeBvh {
         py: f64,
         mut best_d2: f64,
         mut best_edge: usize,
-        work_ops: &mut usize,
-        max_work_ops: usize,
+        work_ops: &mut u64,
+        max_work_ops: u64,
     ) -> Result<(f64, usize), ImageError> {
         if self.nodes.is_empty() {
             return Ok((best_d2, best_edge));
@@ -991,7 +998,7 @@ impl EdgeBvh {
             if node.count > 0 {
                 let start = node.first as usize;
                 let end = start + node.count as usize;
-                *work_ops = work_ops.saturating_add(node.count as usize);
+                *work_ops = work_ops.saturating_add(u64::from(node.count));
                 if *work_ops > max_work_ops {
                     return Err(ImageError::WorkBudgetExceeded);
                 }
@@ -1044,8 +1051,8 @@ impl EdgeBvh {
         ty1: f64,
         max_dist_sq: f64,
         out: &mut Vec<usize>,
-        work_ops: &mut usize,
-        max_work_ops: usize,
+        work_ops: &mut u64,
+        max_work_ops: u64,
     ) -> Result<bool, ImageError> {
         if self.nodes.is_empty() {
             return Ok(true);

@@ -658,6 +658,108 @@ fn large_feather_in_range_masks_render_and_bit_match_reference() {
 }
 
 #[test]
+fn full_8k_large_feather_bezier_circle_and_spline_bit_match_reference() {
+    let dim = MAX_MASK_DIM;
+    assert_eq!(dim, 8_192);
+
+    // 1. Full-frame 8K (8192x8192) Bezier circle (r=3800, 1024 flattened edges) at MAX_FEATHER_PX=512.
+    {
+        let circle_8k = RotoContour::circle_bezier(4096.0, 4096.0, 3800.0);
+        let poly_8k = circle_8k.flatten(0.025).unwrap();
+        assert_eq!(poly_8k.len(), 1_024);
+        let matte = RotoMask::new(circle_8k)
+            .with_feather(512.0)
+            .rasterize_matte(dim, dim)
+            .expect("full 8K r=3800 Bezier circle at max feather 512 must render");
+        assert_eq!(matte.len(), dim * dim);
+        assert_eq!(matte[4096 * dim + 4096], 1.0);
+        assert!((matte[4096 * dim + (4096 + 3800)] - 0.5).abs() < 1e-3);
+        assert_eq!(matte[0], 0.0);
+
+        // Dense sample windows (boundary, inner/outer feather cutoff, 45-degree diagonal) + full-frame grid.
+        for &(x0, y0, x1, y1) in &[
+            (7888, 4088, 7904, 4104), // right boundary crossing
+            (7632, 4088, 7648, 4104), // inner feather edge (r ~= 3544)
+            (8144, 4088, 8160, 4104), // outer feather edge (r ~= 4056)
+            (6776, 6776, 6792, 6792), // 45-degree diagonal boundary (4096 + 3800/sqrt(2) ~= 6783)
+        ] {
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    let actual = matte[y * dim + x];
+                    let expected = brute_force_reference_pixel(&poly_8k, x, y, 512.0, false, 1.0);
+                    assert_eq!(
+                        actual.to_bits(),
+                        expected.to_bits(),
+                        "8K r=3800 feather=512 window bit-mismatch at ({x},{y}): {actual} vs {expected}"
+                    );
+                }
+            }
+        }
+        for y in (0..dim).step_by(257) {
+            for x in (0..dim).step_by(251) {
+                let actual = matte[y * dim + x];
+                let expected = brute_force_reference_pixel(&poly_8k, x, y, 512.0, false, 1.0);
+                assert_eq!(
+                    actual.to_bits(),
+                    expected.to_bits(),
+                    "8K r=3800 feather=512 grid bit-mismatch at ({x},{y}): {actual} vs {expected}"
+                );
+            }
+        }
+    }
+
+    // 2. Full-frame 8K (8192x8192) high-perimeter smooth cubic-Bezier wavy spline (> 45k px
+    //    perimeter, feather-band covering > 20M pixels) at MAX_FEATHER_PX = 512.
+    {
+        let lobes = 16_usize;
+        let anchors = lobes * 2;
+        let mut verts = Vec::with_capacity(anchors);
+        for i in 0..anchors {
+            let theta = (i as f64) * 2.0 * PI / (anchors as f64);
+            let r = if i % 2 == 0 { 3_750.0 } else { 2_250.0 };
+            let px = 4096.0 + r * theta.cos();
+            let py = 4096.0 + r * theta.sin();
+            let tangent_len = 220.0;
+            let tx = -theta.sin() * tangent_len;
+            let ty = theta.cos() * tangent_len;
+            verts.push(BezierVertex::symmetric([px, py], [tx, ty]));
+        }
+        let spline = RotoContour::cubic_bezier(verts);
+        let poly = spline.flatten(0.025).unwrap();
+        let mut perimeter = 0.0_f64;
+        for i in 0..poly.len() {
+            let a = poly[i];
+            let b = poly[(i + 1) % poly.len()];
+            perimeter += ((b[0] - a[0]).powi(2) + (b[1] - a[1]).powi(2)).sqrt();
+        }
+        assert!(
+            perimeter > 45_000.0,
+            "expected high-perimeter 8K spline (> 45k px), got {perimeter:.1}"
+        );
+
+        let matte = RotoMask::new(spline)
+            .with_feather(512.0)
+            .rasterize_matte(dim, dim)
+            .expect("full 8K high-perimeter wavy spline at max feather 512 must render");
+        assert_eq!(matte.len(), dim * dim);
+        assert_eq!(matte[4096 * dim + 4096], 1.0);
+        assert_eq!(matte[0], 0.0);
+
+        for y in (0..dim).step_by(263) {
+            for x in (0..dim).step_by(257) {
+                let actual = matte[y * dim + x];
+                let expected = brute_force_reference_pixel(&poly, x, y, 512.0, false, 1.0);
+                assert_eq!(
+                    actual.to_bits(),
+                    expected.to_bits(),
+                    "8K wavy spline feather=512 bit-mismatch at ({x},{y}): {actual} vs {expected}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn hostile_contours_work_budget_dims_and_degenerate_homography_rejected_quickly() {
     // 1. Hostile 2-vertex cubic Bezier with 1e6 px handle forcing max subdivision depth -> fail closed!
     let huge_handle = RotoContour::cubic_bezier(vec![
