@@ -14,3 +14,12 @@ Cells divide the positive octant box into five linear tetrahedra each. The small
 The y=0 and z=0 normal displacements vanish by symmetry. Free fixes x only at the origin. BothEnds fixes x on both x faces and allows lateral strain. The output exposes the temperature vertices, all displacement nodes, support indices, reaction forces in N, and net support moment in N·m around the origin. Heat and resultant balance checks use 1e-7 times the heat or nodal load scale (floor 1 W or 1 N). Moment uses the force tolerance times the longest dimension.
 
 The thermal_box tests cover closed-form affine temperature and free displacement fields, uniform restrained expansion and contraction, and refinement under volumetric heating. They are local analytical checks. A matched published COMSOL model and any transport coupling to CFD remain open.
+
+## Coupled thermal problem (GAP2-08)
+
+`CoupledThermalProblem` is a separate, additive entry point, and `ThermalBox` and the existing solvers are unchanged. It solves conduction on 1D bars or on fem's linear `TetMesh`.
+
+* Each element takes a material index into `ThermalMaterial` (conductivity, density and specific heat). Supported loads and BCs are volumetric sources, fixed temperatures, prescribed heat flux, and Robin convection with q = h(T − T_inf) on boundary faces (bar ends or triangles owned by exactly one tet).
+* CFD handoff: `WallHeatFlux` carries a per-face heat flux from fluid into solid. The solution returns a `WallCoupling` per face (mean wall temperature, area, heat in), in the same order. A connected component with no fixed temperature and no h > 0 face is rejected as singular.
+* `solve_steady` and `solve_transient` (backward Euler with consistent capacity) report an `EnergyBalance` covering sources, Dirichlet reactions, convection, prescribed flux, CFD wall flux, the storage rate and the residual.
+* Evidence (`tests/coupled_thermal.rs`): a two-material wall with a fixed temperature on one side and Robin on the other matches the series resistance L1/k1 + L2/k2 + 1/h to < 1e-4 relative (measured about 5e-14). The 3D box reproduces the same 1D solution. The energy balance closes to < 1e-9 relative, in 1D and 3D, with sources, Robin, prescribed flux and CFD wall flux.
