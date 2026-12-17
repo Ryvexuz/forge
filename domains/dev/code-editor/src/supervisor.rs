@@ -260,17 +260,118 @@ mod platform {
 #[cfg(not(windows))]
 mod platform {
     use super::*;
+    use std::os::unix::process::CommandExt;
 
-    pub fn prepare(_cmd: &mut Command) {}
+    const SIGKILL: i32 = 9;
+    const ESRCH: i32 = 3;
+    #[cfg(target_os = "linux")]
+    const PR_SET_PDEATHSIG: i32 = 1;
+    /// Upper bound on waiting for a killed process group to be fully reaped.
+    const GROUP_EXIT_WAIT: Duration = Duration::from_secs(2);
 
-    pub struct ProcessContainment;
+    unsafe extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+        fn getppid() -> i32;
+        #[cfg(target_os = "linux")]
+        fn prctl(option: i32, ...) -> i32;
+    }
+
+    /// Puts the child in a fresh process group (`setpgid(0, 0)`) so the whole tree it spawns can be
+    /// killed as one unit, and on Linux asks the kernel to SIGKILL the child if the spawning thread
+    /// dies (`PR_SET_PDEATHSIG`), so a crashed or killed editor never leaves the server running.
+    ///
+    /// `PR_SET_PDEATHSIG` fires when the *thread* that spawned the child exits, not just the
+    /// process. Spawn and drop a [`super::ChildSupervisor`] on a thread that outlives it.
+    pub fn prepare(cmd: &mut Command) {
+        cmd.process_group(0);
+        #[cfg(target_os = "linux")]
+        {
+            // `getpid()` of the parent, captured before fork.
+            let parent = std::process::id() as i32;
+            // SAFETY: the closure runs in the forked child before exec and only calls the
+            // async-signal-safe syscalls `prctl` and `getppid`; it allocates nothing.
+            unsafe {
+                cmd.pre_exec(move || {
+                    // SAFETY: `PR_SET_PDEATHSIG` takes one integer signal argument.
+                    if prctl(PR_SET_PDEATHSIG, SIGKILL as std::ffi::c_ulong) != 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    // The parent may have died between fork and prctl; then no signal would come.
+                    // SAFETY: `getppid` has no preconditions.
+                    if getppid() != parent {
+                        return Err(std::io::Error::from_raw_os_error(ESRCH));
+                    }
+                    Ok(())
+                });
+            }
+        }
+    }
+
+    /// Owns the child's process group. Killing it reaches every descendant that stayed in the
+    /// group, including grandchildren that inherited the LSP pipes.
+    pub struct ProcessContainment {
+        pgid: i32,
+        killed: bool,
+    }
 
     impl ProcessContainment {
-        pub fn attach(_child: &Child) -> Result<Self, EditorError> {
-            Ok(Self)
+        pub fn attach(child: &Child) -> Result<Self, EditorError> {
+            let pgid = i32::try_from(child.id()).map_err(|_| {
+                EditorError::ProcessError(format!("child pid {} out of range", child.id()))
+            })?;
+            if pgid <= 1 {
+                return Err(EditorError::ProcessError(format!(
+                    "refusing to contain process group {pgid}"
+                )));
+            }
+            Ok(Self {
+                pgid,
+                killed: false,
+            })
         }
 
-        pub fn terminate_and_close(&mut self) {}
+        /// Sends SIGKILL to the whole process group (`kill(-pgid, SIGKILL)`).
+        pub fn terminate_and_close(&mut self) {
+            if !self.killed {
+                self.killed = true;
+                // SAFETY: `kill` has no pointer arguments; `pgid > 1` so this never targets
+                // our own group (0) or every process (-1).
+                let _ = unsafe { kill(-self.pgid, SIGKILL) };
+            }
+        }
+
+        /// True while any member of the group (including unreaped zombies) still exists.
+        fn group_alive(&self) -> bool {
+            // SAFETY: signal 0 only performs the existence/permission check.
+            let rc = unsafe { kill(-self.pgid, 0) };
+            rc == 0 || std::io::Error::last_os_error().raw_os_error() != Some(ESRCH)
+        }
+
+        /// Waits (bounded) until every process of the killed group is gone. Call after the
+        /// direct child has been reaped; orphaned grandchildren are reaped by init/subreaper.
+        pub fn wait_group_exit(&self) -> bool {
+            let deadline = Instant::now() + GROUP_EXIT_WAIT;
+            loop {
+                if !self.group_alive() {
+                    return true;
+                }
+                if Instant::now() >= deadline {
+                    return false;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+    }
+
+    impl Drop for ProcessContainment {
+        /// Matches Windows `KILL_ON_JOB_CLOSE`: descendants still running when the supervisor
+        /// goes away (e.g. after a clean LSP `exit`) are killed with the group.
+        fn drop(&mut self) {
+            if !self.killed {
+                self.terminate_and_close();
+                let _ = self.wait_group_exit();
+            }
+        }
     }
 }
 
@@ -398,6 +499,12 @@ impl ChildSupervisor {
             stderr_overflowed,
             terminated: false,
         })
+    }
+
+    /// OS process id of the direct child (on Unix also its process-group id).
+    #[must_use]
+    pub fn id(&self) -> u32 {
+        self.child.id()
     }
 
     pub fn send_message(&mut self, msg: &JsonValue) -> Result<(), EditorError> {
@@ -566,6 +673,9 @@ impl ChildSupervisor {
         self.containment.terminate_and_close();
         let _ = self.child.kill();
         let _ = self.child.wait();
+        // The group leader is reaped now; wait (bounded) for killed grandchildren to disappear.
+        #[cfg(not(windows))]
+        let _ = self.containment.wait_group_exit();
 
         if let Some(h) = self.stdout_thread.take() {
             let _ = h.join();
