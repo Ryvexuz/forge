@@ -770,9 +770,11 @@ const REQUIRED_FFMPEG_HEADERS: &[&str] = &[
     "libavutil/channel_layout.h",
     "libavcodec/packet.h",
     "libavcodec/avcodec.h",
+    "libavcodec/codec_id.h",
     "libavcodec/codec_par.h",
     "libavcodec/bsf.h",
     "libavformat/avformat.h",
+    "libswscale/swscale.h",
 ];
 
 fn expected_struct_layout_entries() -> Vec<(&'static str, i64)> {
@@ -787,6 +789,7 @@ fn expected_struct_layout_entries() -> Vec<(&'static str, i64)> {
         ),
         ("AV_PIX_FMT_YUV420P", i64::from(ffi::AV_PIX_FMT_YUV420P)),
         ("AV_PIX_FMT_YUVJ420P", i64::from(ffi::AV_PIX_FMT_YUVJ420P)),
+        ("SWS_BILINEAR", i64::from(ffi::SWS_BILINEAR)),
         ("AVMEDIA_TYPE_VIDEO", i64::from(ffi::AVMEDIA_TYPE_VIDEO)),
         ("AVMEDIA_TYPE_AUDIO", i64::from(ffi::AVMEDIA_TYPE_AUDIO)),
         ("AVIO_FLAG_WRITE", i64::from(ffi::AVIO_FLAG_WRITE)),
@@ -805,16 +808,40 @@ fn expected_struct_layout_entries() -> Vec<(&'static str, i64)> {
             "AV_INPUT_BUFFER_PADDING_SIZE",
             ffi::AV_INPUT_BUFFER_PADDING_SIZE as i64,
         ),
+        ("AV_NOPTS_VALUE", ffi::AV_NOPTS_VALUE),
         ("AVERROR_EOF", i64::from(ffi::AVERROR_EOF)),
         ("AVERROR_EAGAIN", i64::from(ffi::AVERROR_EAGAIN)),
         ("AV_SAMPLE_FMT_U8", i64::from(ffi::AV_SAMPLE_FMT_U8)),
         ("AV_SAMPLE_FMT_S16", i64::from(ffi::AV_SAMPLE_FMT_S16)),
         ("AV_SAMPLE_FMT_S32", i64::from(ffi::AV_SAMPLE_FMT_S32)),
         ("AV_SAMPLE_FMT_FLT", i64::from(ffi::AV_SAMPLE_FMT_FLT)),
+        ("AV_SAMPLE_FMT_DBL", i64::from(ffi::AV_SAMPLE_FMT_DBL)),
         ("AV_SAMPLE_FMT_U8P", i64::from(ffi::AV_SAMPLE_FMT_U8P)),
         ("AV_SAMPLE_FMT_S16P", i64::from(ffi::AV_SAMPLE_FMT_S16P)),
         ("AV_SAMPLE_FMT_S32P", i64::from(ffi::AV_SAMPLE_FMT_S32P)),
         ("AV_SAMPLE_FMT_FLTP", i64::from(ffi::AV_SAMPLE_FMT_FLTP)),
+        ("AV_SAMPLE_FMT_DBLP", i64::from(ffi::AV_SAMPLE_FMT_DBLP)),
+        ("AV_CODEC_ID_MJPEG", i64::from(ffi::AV_CODEC_ID_MJPEG)),
+        ("AV_CODEC_ID_H264", i64::from(ffi::AV_CODEC_ID_H264)),
+        ("AV_CODEC_ID_FFV1", i64::from(ffi::AV_CODEC_ID_FFV1)),
+        ("AV_CODEC_ID_VP8", i64::from(ffi::AV_CODEC_ID_VP8)),
+        ("AV_CODEC_ID_VP9", i64::from(ffi::AV_CODEC_ID_VP9)),
+        ("AV_CODEC_ID_HEVC", i64::from(ffi::AV_CODEC_ID_HEVC)),
+        ("AV_CODEC_ID_AV1", i64::from(ffi::AV_CODEC_ID_AV1)),
+        (
+            "AV_CODEC_ID_PCM_S16LE",
+            i64::from(ffi::AV_CODEC_ID_PCM_S16LE),
+        ),
+        (
+            "AV_CODEC_ID_PCM_F32LE",
+            i64::from(ffi::AV_CODEC_ID_PCM_F32LE),
+        ),
+        ("AV_CODEC_ID_AAC", i64::from(ffi::AV_CODEC_ID_AAC)),
+        ("AV_CODEC_ID_VORBIS", i64::from(ffi::AV_CODEC_ID_VORBIS)),
+        ("AV_CODEC_ID_FLAC", i64::from(ffi::AV_CODEC_ID_FLAC)),
+        ("AV_CODEC_ID_OPUS", i64::from(ffi::AV_CODEC_ID_OPUS)),
+        ("AVCOL_RANGE_MPEG", i64::from(ffi::AVCOL_RANGE_MPEG)),
+        ("AVCOL_RANGE_JPEG", i64::from(ffi::AVCOL_RANGE_JPEG)),
         (
             "AVChannelLayout.nb_channels",
             ffi::AVCHLAYOUT_NB_CHANNELS_OFFSET as i64,
@@ -1021,9 +1048,11 @@ const C_OFFSETOF_PROBE_SOURCE: &str = r#"
 #include <libavutil/channel_layout.h>
 #include <libavcodec/packet.h>
 #include <libavcodec/avcodec.h>
+#include <libavcodec/codec_id.h>
 #include <libavcodec/codec_par.h>
 #include <libavcodec/bsf.h>
 #include <libavformat/avformat.h>
+#include <libswscale/swscale.h>
 
 #define EMIT_OFF(s, f) printf("%s.%s=%zu\n", #s, #f, offsetof(s, f))
 #define EMIT_INT(name, val) printf("%s=%lld\n", name, (long long)(val))
@@ -1033,6 +1062,7 @@ int main(void) {
     EMIT_INT("sizeof(AVChannelLayout)", sizeof(AVChannelLayout));
     EMIT_INT("AV_PIX_FMT_YUV420P", AV_PIX_FMT_YUV420P);
     EMIT_INT("AV_PIX_FMT_YUVJ420P", AV_PIX_FMT_YUVJ420P);
+    EMIT_INT("SWS_BILINEAR", SWS_BILINEAR);
     EMIT_INT("AVMEDIA_TYPE_VIDEO", AVMEDIA_TYPE_VIDEO);
     EMIT_INT("AVMEDIA_TYPE_AUDIO", AVMEDIA_TYPE_AUDIO);
     EMIT_INT("AVIO_FLAG_WRITE", AVIO_FLAG_WRITE);
@@ -1042,16 +1072,34 @@ int main(void) {
     EMIT_INT("AV_CODEC_CONFIG_SAMPLE_FORMAT", AV_CODEC_CONFIG_SAMPLE_FORMAT);
     EMIT_INT("AV_PKT_FLAG_KEY", AV_PKT_FLAG_KEY);
     EMIT_INT("AV_INPUT_BUFFER_PADDING_SIZE", AV_INPUT_BUFFER_PADDING_SIZE);
+    EMIT_INT("AV_NOPTS_VALUE", AV_NOPTS_VALUE);
     EMIT_INT("AVERROR_EOF", AVERROR_EOF);
     EMIT_INT("AVERROR_EAGAIN", AVERROR(EAGAIN));
     EMIT_INT("AV_SAMPLE_FMT_U8", AV_SAMPLE_FMT_U8);
     EMIT_INT("AV_SAMPLE_FMT_S16", AV_SAMPLE_FMT_S16);
     EMIT_INT("AV_SAMPLE_FMT_S32", AV_SAMPLE_FMT_S32);
     EMIT_INT("AV_SAMPLE_FMT_FLT", AV_SAMPLE_FMT_FLT);
+    EMIT_INT("AV_SAMPLE_FMT_DBL", AV_SAMPLE_FMT_DBL);
     EMIT_INT("AV_SAMPLE_FMT_U8P", AV_SAMPLE_FMT_U8P);
     EMIT_INT("AV_SAMPLE_FMT_S16P", AV_SAMPLE_FMT_S16P);
     EMIT_INT("AV_SAMPLE_FMT_S32P", AV_SAMPLE_FMT_S32P);
     EMIT_INT("AV_SAMPLE_FMT_FLTP", AV_SAMPLE_FMT_FLTP);
+    EMIT_INT("AV_SAMPLE_FMT_DBLP", AV_SAMPLE_FMT_DBLP);
+    EMIT_INT("AV_CODEC_ID_MJPEG", AV_CODEC_ID_MJPEG);
+    EMIT_INT("AV_CODEC_ID_H264", AV_CODEC_ID_H264);
+    EMIT_INT("AV_CODEC_ID_FFV1", AV_CODEC_ID_FFV1);
+    EMIT_INT("AV_CODEC_ID_VP8", AV_CODEC_ID_VP8);
+    EMIT_INT("AV_CODEC_ID_VP9", AV_CODEC_ID_VP9);
+    EMIT_INT("AV_CODEC_ID_HEVC", AV_CODEC_ID_HEVC);
+    EMIT_INT("AV_CODEC_ID_AV1", AV_CODEC_ID_AV1);
+    EMIT_INT("AV_CODEC_ID_PCM_S16LE", AV_CODEC_ID_PCM_S16LE);
+    EMIT_INT("AV_CODEC_ID_PCM_F32LE", AV_CODEC_ID_PCM_F32LE);
+    EMIT_INT("AV_CODEC_ID_AAC", AV_CODEC_ID_AAC);
+    EMIT_INT("AV_CODEC_ID_VORBIS", AV_CODEC_ID_VORBIS);
+    EMIT_INT("AV_CODEC_ID_FLAC", AV_CODEC_ID_FLAC);
+    EMIT_INT("AV_CODEC_ID_OPUS", AV_CODEC_ID_OPUS);
+    EMIT_INT("AVCOL_RANGE_MPEG", AVCOL_RANGE_MPEG);
+    EMIT_INT("AVCOL_RANGE_JPEG", AVCOL_RANGE_JPEG);
 
     EMIT_OFF(AVChannelLayout, nb_channels);
 
@@ -2890,9 +2938,41 @@ mod tests {
         let avutil = include_dir.join("libavutil");
         let avcodec = include_dir.join("libavcodec");
         let avformat = include_dir.join("libavformat");
+        let swscale = include_dir.join("libswscale");
         std::fs::create_dir_all(&avutil).unwrap();
         std::fs::create_dir_all(&avcodec).unwrap();
         std::fs::create_dir_all(&avformat).unwrap();
+        std::fs::create_dir_all(&swscale).unwrap();
+
+        std::fs::write(
+            swscale.join("swscale.h"),
+            r#"
+#pragma once
+#define SWS_BILINEAR 2
+"#,
+        )
+        .unwrap();
+
+        std::fs::write(
+            avcodec.join("codec_id.h"),
+            r#"
+#pragma once
+#define AV_CODEC_ID_MJPEG 7
+#define AV_CODEC_ID_H264 27
+#define AV_CODEC_ID_FFV1 33
+#define AV_CODEC_ID_VP8 139
+#define AV_CODEC_ID_VP9 166
+#define AV_CODEC_ID_HEVC 172
+#define AV_CODEC_ID_AV1 222
+#define AV_CODEC_ID_PCM_S16LE 65536
+#define AV_CODEC_ID_PCM_F32LE 65557
+#define AV_CODEC_ID_AAC 86018
+#define AV_CODEC_ID_VORBIS 86021
+#define AV_CODEC_ID_FLAC 86028
+#define AV_CODEC_ID_OPUS 86076
+"#,
+        )
+        .unwrap();
 
         std::fs::write(
             avutil.join("channel_layout.h"),
@@ -2919,16 +2999,21 @@ typedef struct AVChannelLayout {
 typedef struct AVRational {{ int num; int den; }} AVRational;
 #define AV_PIX_FMT_YUV420P 0
 #define AV_PIX_FMT_YUVJ420P 12
+#define AVCOL_RANGE_MPEG 1
+#define AVCOL_RANGE_JPEG 2
 #define AVMEDIA_TYPE_VIDEO 0
 #define AVMEDIA_TYPE_AUDIO 1
+#define AV_NOPTS_VALUE ((int64_t)UINT64_C(0x8000000000000000))
 #define AV_SAMPLE_FMT_U8 0
 #define AV_SAMPLE_FMT_S16 1
 #define AV_SAMPLE_FMT_S32 2
 #define AV_SAMPLE_FMT_FLT 3
+#define AV_SAMPLE_FMT_DBL 4
 #define AV_SAMPLE_FMT_U8P 5
 #define AV_SAMPLE_FMT_S16P 6
 #define AV_SAMPLE_FMT_S32P 7
 #define AV_SAMPLE_FMT_FLTP 8
+#define AV_SAMPLE_FMT_DBLP 9
 #define AVERROR(e) (-(e))
 #define AVERROR_EOF (-541478725)
 typedef struct AVFrame {{

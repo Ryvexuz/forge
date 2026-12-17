@@ -857,13 +857,55 @@ fn bitstream_filters_and_ffmpeg_cli_helpers_work_honestly() {
 fn temporary_ffmpeg_bundled_legacy_and_mp4toannexb_bsf_roundtrip() {
     let reg = CodecRegistry::probe_with(CodecPolicy::default());
     // This test verifies the temporary WP-2 `FfmpegBundledLegacy` fallback + `h264_mp4toannexb`
-    // BSF on the pre-WP-1b staged SDK (where `libopenh264` and `h264` exist).
-    let ff = FfmpegNative::global().unwrap();
-    if reg.selected_backend(CodecId::Video(VideoCodec::H264), CodecDirection::Decode)
-        != Some(CodecBackendId::FfmpegBundledLegacy)
-        || !ff.has_encoder("libopenh264").unwrap()
-    {
-        return;
+    // BSF on the pre-WP-1b staged SDK (remove this test when WP-1b deletes `FfmpegBundledLegacy`).
+    // Never silently return: assert every required pre-WP-1b codec is present and open
+    // `FfmpegBundledLegacy` explicitly so adding HW backends (WP-3/4/5) never masks this test.
+    let ff = FfmpegNative::global().expect("staged LGPL FFmpeg must load");
+    assert!(
+        ff.has_encoder("libopenh264").unwrap(),
+        "pre-WP-1b staged FFmpeg SDK must include `libopenh264` encoder for legacy H.264 round-trip test"
+    );
+    assert!(
+        ff.has_decoder("h264").unwrap(),
+        "pre-WP-1b staged FFmpeg SDK must include `h264` decoder for FfmpegBundledLegacy"
+    );
+    assert!(
+        ff.has_decoder("hevc").unwrap(),
+        "pre-WP-1b staged FFmpeg SDK must include `hevc` decoder for FfmpegBundledLegacy"
+    );
+    assert!(
+        ff.has_encoder("aac").unwrap(),
+        "pre-WP-1b staged FFmpeg SDK must include `aac` encoder for legacy AAC round-trip test"
+    );
+    assert!(
+        ff.has_decoder("aac").unwrap(),
+        "pre-WP-1b staged FFmpeg SDK must include `aac` decoder for FfmpegBundledLegacy"
+    );
+
+    // Keep the separate ordering check: `FfmpegBundledLegacy` must remain last in
+    // `capability().attempts` for H.264, HEVC, and AAC decode.
+    for codec in [
+        CodecId::Video(VideoCodec::H264),
+        CodecId::Video(VideoCodec::Hevc),
+        CodecId::Audio(AudioCodec::Aac),
+    ] {
+        let cap = reg
+            .capability(codec, CodecDirection::Decode)
+            .expect("decode capability must be present");
+        let last = cap
+            .attempts
+            .last()
+            .expect("decode capability must record at least one backend attempt");
+        assert_eq!(
+            last.backend,
+            CodecBackendId::FfmpegBundledLegacy,
+            "FfmpegBundledLegacy must remain last in capability().attempts for {codec} decode"
+        );
+        assert_eq!(
+            last.status,
+            BackendStatus::Available { hw: false },
+            "FfmpegBundledLegacy must report Available on pre-WP-1b SDK for {codec} decode"
+        );
     }
 
     let tmp = TempDir::new("legacy_h264_bsf");
@@ -926,8 +968,8 @@ fn temporary_ffmpeg_bundled_legacy_and_mp4toannexb_bsf_roundtrip() {
         .video_stream_config(vtrack.stream_index, DecodeLimits::standard_4k())
         .unwrap();
     let mut dec = reg
-        .open_video_decoder(&vcfg)
-        .expect("FfmpegBundledLegacy H.264 decoder must open");
+        .open_video_decoder_with_backend(CodecBackendId::FfmpegBundledLegacy, &vcfg)
+        .expect("explicit FfmpegBundledLegacy H.264 decoder must open");
     assert_eq!(dec.backend(), CodecBackendId::FfmpegBundledLegacy);
 
     let mut out = VideoFrame {
@@ -968,71 +1010,80 @@ fn temporary_ffmpeg_bundled_legacy_and_mp4toannexb_bsf_roundtrip() {
         assert_eq!(read_index(&rgba, 256, 256).unwrap(), idx as u32);
     }
 
-    // Verify `open_video_decoder_with_backend` honors explicit backend targeting and fails
-    // honestly when an unregistered backend is requested.
-    let mut explicit_legacy = reg
-        .open_video_decoder_with_backend(CodecBackendId::FfmpegBundledLegacy, &vcfg)
-        .expect("explicit FfmpegBundledLegacy open must succeed");
-    assert_eq!(
-        explicit_legacy.backend(),
-        CodecBackendId::FfmpegBundledLegacy
+    // Verify explicit `FfmpegBundledLegacy` HEVC decoder opens, and explicit targeting of
+    // `FfmpegRoyaltyFree` for patent-encumbered H.264 fails honestly with `Unavailable`.
+    let hevc_cfg =
+        VideoStreamConfig::decode(VideoCodec::Hevc, 256, 256, DecodeLimits::standard_4k());
+    let mut hevc_dec = reg
+        .open_video_decoder_with_backend(CodecBackendId::FfmpegBundledLegacy, &hevc_cfg)
+        .expect("explicit FfmpegBundledLegacy HEVC decoder must open");
+    assert_eq!(hevc_dec.backend(), CodecBackendId::FfmpegBundledLegacy);
+    hevc_dec.flush().unwrap();
+
+    let disallowed = reg
+        .open_video_decoder_with_backend(CodecBackendId::FfmpegRoyaltyFree, &vcfg)
+        .err()
+        .expect("FfmpegRoyaltyFree must refuse H.264 decode");
+    assert!(
+        matches!(
+            disallowed,
+            CodecError::Unavailable { ref attempts, .. }
+                if attempts.len() == 1
+                    && attempts[0].backend == CodecBackendId::FfmpegRoyaltyFree
+                    && attempts[0].status == BackendStatus::DisabledByPolicy
+        ),
+        "expected DisabledByPolicy for FfmpegRoyaltyFree H.264 decode, got {disallowed:?}"
     );
-    explicit_legacy.flush().unwrap();
 
-    // Also verify temporary `FfmpegBundledLegacy` AAC audio decode when pre-WP-1b SDK ships `aac`.
-    if reg.selected_backend(CodecId::Audio(AudioCodec::Aac), CodecDirection::Decode)
-        == Some(CodecBackendId::FfmpegBundledLegacy)
-        && ff.has_encoder("aac").unwrap()
-    {
-        let wav_path = tmp.path.join("sine_in.wav");
-        let aac_mp4 = tmp.path.join("sine_aac.mp4");
-        let sine = generate_sine_i16_stereo(48_000, 9_600, 440.0, 440.0);
-        let wav_bytes = mediaio::wav::encode_wav(&sine).unwrap();
-        std::fs::write(&wav_path, wav_bytes).unwrap();
+    // Always verify temporary `FfmpegBundledLegacy` AAC audio decode explicitly.
+    let wav_path = tmp.path.join("sine_in.wav");
+    let aac_mp4 = tmp.path.join("sine_aac.mp4");
+    let sine = generate_sine_i16_stereo(48_000, 9_600, 440.0, 440.0);
+    let wav_bytes = mediaio::wav::encode_wav(&sine).unwrap();
+    std::fs::write(&wav_path, wav_bytes).unwrap();
 
-        let status = Command::new(&ffmpeg_exe)
-            .args(["-hide_banner", "-loglevel", "error", "-y", "-i"])
-            .arg(&wav_path)
-            .args(["-c:a", "aac", "-b:a", "128k"])
-            .arg(&aac_mp4)
-            .status()
-            .expect("run staged ffmpeg for AAC");
-        assert!(status.success(), "staged ffmpeg AAC MP4 generation failed");
+    let status = Command::new(&ffmpeg_exe)
+        .args(["-hide_banner", "-loglevel", "error", "-y", "-i"])
+        .arg(&wav_path)
+        .args(["-c:a", "aac", "-b:a", "128k"])
+        .arg(&aac_mp4)
+        .status()
+        .expect("run staged ffmpeg for AAC");
+    assert!(status.success(), "staged ffmpeg AAC MP4 generation failed");
 
-        let mut a_demux = Demuxer::open(&aac_mp4, &DecodeLimits::standard_4k()).unwrap();
-        let atrack = a_demux.info().first_audio().expect("AAC track").clone();
-        assert_eq!(atrack.codec, CodecId::Audio(AudioCodec::Aac));
-        let acfg = a_demux
-            .audio_stream_config(atrack.stream_index, DecodeLimits::standard_4k())
-            .unwrap();
-        let mut adec = reg
-            .open_audio_decoder(&acfg)
-            .expect("FfmpegBundledLegacy AAC decoder must open");
-        assert_eq!(adec.backend(), CodecBackendId::FfmpegBundledLegacy);
+    let mut a_demux = Demuxer::open(&aac_mp4, &DecodeLimits::standard_4k()).unwrap();
+    let atrack = a_demux.info().first_audio().expect("AAC track").clone();
+    assert_eq!(atrack.codec, CodecId::Audio(AudioCodec::Aac));
+    let acfg = a_demux
+        .audio_stream_config(atrack.stream_index, DecodeLimits::standard_4k())
+        .unwrap();
+    let mut adec = reg
+        .open_audio_decoder_with_backend(CodecBackendId::FfmpegBundledLegacy, &acfg)
+        .expect("explicit FfmpegBundledLegacy AAC decoder must open");
+    assert_eq!(adec.backend(), CodecBackendId::FfmpegBundledLegacy);
 
-        let mut chunk = AudioBuffer {
-            sample_rate: 48_000,
-            channels: 2,
-            format: AudioSampleFormat::F32,
-            data: Vec::new(),
-        };
-        let mut decoded_frames = 0_usize;
-        while let Some(pkt) = a_demux.next_packet().unwrap() {
-            if pkt.stream_index != atrack.stream_index {
-                continue;
-            }
-            adec.push_packet(&pkt.as_encoded()).unwrap();
-            while adec.pull_audio(&mut chunk).unwrap() {
-                decoded_frames += chunk.frame_count();
-            }
+    let mut chunk = AudioBuffer {
+        sample_rate: 48_000,
+        channels: 2,
+        format: AudioSampleFormat::F32,
+        data: Vec::new(),
+    };
+    let mut decoded_frames = 0_usize;
+    while let Some(pkt) = a_demux.next_packet().unwrap() {
+        if pkt.stream_index != atrack.stream_index {
+            continue;
         }
-        adec.flush().unwrap();
+        adec.push_packet(&pkt.as_encoded()).unwrap();
         while adec.pull_audio(&mut chunk).unwrap() {
             decoded_frames += chunk.frame_count();
         }
-        assert!(
-            decoded_frames >= 8_000,
-            "expected >= 8000 decoded AAC frames, got {decoded_frames}"
-        );
     }
+    adec.flush().unwrap();
+    while adec.pull_audio(&mut chunk).unwrap() {
+        decoded_frames += chunk.frame_count();
+    }
+    assert!(
+        decoded_frames >= 8_000,
+        "expected >= 8000 decoded AAC frames, got {decoded_frames}"
+    );
 }
