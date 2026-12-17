@@ -474,8 +474,8 @@ fn manifest_rename_blocked_by_directory_stages_blobs_and_cleans_manifest_temp() 
         manifest_path.display()
     );
 
-    // Blob staging completed before manifest commit, and atomic_write_file cleaned up
-    // the created `.tmp.manifest.txt.*` file while AdvisoryFileLock released `store.lock`.
+    // Blob staging completed before manifest commit, and no `.tmp.manifest.txt.*` or `store.lock`
+    // remains on disk (temp creation and cleanup are directly proven by the `store` unit test).
     assert_eq!(fs::read(blobs_dir.join(&v2_sha)).unwrap(), [2]);
     assert_eq!(
         sorted_dir_entries(dir.path()),

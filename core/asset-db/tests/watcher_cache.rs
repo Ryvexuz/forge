@@ -975,7 +975,7 @@ fn concurrent_derived_cache_contention_never_publishes_partial_or_stale_entries(
                     );
                     observations += 1;
                 }
-                if stop.load(Ordering::Acquire) {
+                if stop.load(Ordering::Acquire) && observations > 0 {
                     break;
                 }
                 // Brief sleep avoids starving writers that poll the cache lock every 10 ms.

@@ -853,7 +853,8 @@ fn linux_proc_self_status_vm_hwm_and_usd_bench_report_positive_peak_rss() {
     );
 
     // Locate `target/<profile>/examples/usd_bench` from either `target/<profile>/deps/<bin>`
-    // or `target/<profile>/build/<pkg>/<hash>/out/<bin>`.
+    // or `target/<profile>/build/<pkg>/<hash>/out/<bin>` (if neither layout applies, an outer
+    // ancestor named `build` may match harmlessly and fall through to the "not found" note).
     let exe = std::env::current_exe().expect("current_exe");
     let usd_bench = exe
         .ancestors()
