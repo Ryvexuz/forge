@@ -410,3 +410,386 @@ fn rejects_invalid_inputs() {
         ));
     }
 }
+
+// ---------------------------------------------------------------------------
+// GAP9-04b regressions: multi-cycle rigid modes, tol honoring, M scale.
+// ---------------------------------------------------------------------------
+
+/// `‖ |A| |x| ‖₂`.
+fn abs_mul_norm(a: &CsrMatrix, x: &DVector) -> f64 {
+    let mut sum = 0.0;
+    for r in 0..a.rows {
+        let mut row = 0.0;
+        for idx in a.row_ptr[r]..a.row_ptr[r + 1] {
+            row += (a.values[idx] * x.data[a.col_idx[idx]]).abs();
+        }
+        sum += row * row;
+    }
+    sum.sqrt()
+}
+
+/// Every returned pair meets `tol` on the documented relative residual, or its
+/// residual is at the roundoff level of forming `A x - λ M x`. The reported
+/// `residual_norms` must match an independent recomputation.
+fn assert_honors_tol(a: &CsrMatrix, m: Option<&CsrMatrix>, res: &SparseEigenResult, tol: f64) {
+    for (i, x) in res.vectors.iter().enumerate() {
+        let lambda = res.values[i];
+        let ax = mat_vec(a, x);
+        let mx = match m {
+            Some(m) => mat_vec(m, x),
+            None => x.clone(),
+        };
+        let mut r = ax.clone();
+        r.axpy(-lambda, &mx).unwrap();
+        let rn = norm(&r);
+        let rel = rn / (norm(&ax) + lambda.abs() * norm(&mx));
+        let m_scale = match m {
+            Some(m) => abs_mul_norm(m, x),
+            None => norm(x),
+        };
+        let floor = 16.0 * f64::EPSILON * (abs_mul_norm(a, x) + lambda.abs() * m_scale);
+        assert!(
+            rel <= tol || rn <= floor,
+            "pair {i}: λ = {lambda:e}, relative residual {rel:e} > tol {tol:e} \
+             and residual {rn:e} above roundoff {floor:e}"
+        );
+        let reported = res.residual_norms[i];
+        assert!(
+            (reported - rel).abs() <= 1e-6 * rel.max(1e-300) + 1e-18,
+            "pair {i}: reported residual {reported:e}, recomputed {rel:e}"
+        );
+    }
+}
+
+/// Graph Laplacian of a path with free (Neumann) ends: singular, constant null vector.
+fn neumann_1d(n: usize) -> CsrMatrix {
+    let mut t = Vec::new();
+    for i in 0..n {
+        let deg = if i == 0 || i + 1 == n { 1.0 } else { 2.0 };
+        t.push((i, i, deg));
+        if i + 1 < n {
+            t.push((i, i + 1, -1.0));
+            t.push((i + 1, i, -1.0));
+        }
+    }
+    CsrMatrix::from_triplets(n, n, &t).unwrap()
+}
+
+/// Graph Laplacian of a `g × g` grid with free (Neumann) edges.
+fn neumann_2d(g: usize) -> CsrMatrix {
+    let id = |i: usize, j: usize| i * g + j;
+    let mut t = Vec::new();
+    for i in 0..g {
+        for j in 0..g {
+            let mut deg = 0.0;
+            for (di, dj) in [(1usize, 0usize), (0, 1)] {
+                if i + di < g && j + dj < g {
+                    t.push((id(i, j), id(i + di, j + dj), -1.0));
+                    t.push((id(i + di, j + dj), id(i, j), -1.0));
+                }
+            }
+            if i > 0 {
+                deg += 1.0;
+            }
+            if i + 1 < g {
+                deg += 1.0;
+            }
+            if j > 0 {
+                deg += 1.0;
+            }
+            if j + 1 < g {
+                deg += 1.0;
+            }
+            t.push((id(i, j), id(i, j), deg));
+        }
+    }
+    CsrMatrix::from_triplets(g * g, g * g, &t).unwrap()
+}
+
+/// Neumann path eigenvalue `4 sin²(mπ / (2n))`, `m = 0..n`.
+fn s_neumann(m: usize, n: usize) -> f64 {
+    let v = (m as f64 * PI / (2.0 * n as f64)).sin();
+    4.0 * v * v
+}
+
+fn assert_constant(x: &DVector) {
+    for v in &x.data {
+        assert!((v - x.data[0]).abs() < 1e-8, "rigid mode is not constant");
+    }
+}
+
+#[test]
+fn neumann_laplacian_rigid_mode_over_several_cycles() {
+    // Shifts below the zero mode with a small spectral gap, so the rigid mode
+    // needs more than one Lanczos cycle.
+    for &(n, shift, k, subspace) in &[
+        (50usize, -1.0, 4usize, 20usize),
+        (100, -1.0, 4, 20),
+        (200, -0.01, 5, 20),
+        (200, -0.01, 3, 1),
+    ] {
+        let a = neumann_1d(n);
+        let cfg = SparseEigenConfig {
+            shift,
+            subspace_size: subspace,
+            ..SparseEigenConfig::default()
+        };
+        let res = sparse_symmetric_eigen_smallest(&a, k, &cfg)
+            .unwrap_or_else(|e| panic!("n = {n}, σ = {shift}: {e:?}"));
+        assert!(
+            res.iterations > 1,
+            "n = {n}: expected several cycles, got {}",
+            res.iterations
+        );
+        assert!(res.values[0].abs() < 1e-12, "rigid λ = {:e}", res.values[0]);
+        assert_constant(&res.vectors[0]);
+        for (m, &got) in res.values.iter().enumerate().skip(1) {
+            let want = s_neumann(m, n);
+            assert!(
+                (got - want).abs() < 1e-10,
+                "n = {n}, mode {m}: got {got:e}, want {want:e}"
+            );
+        }
+        assert_honors_tol(&a, None, &res, cfg.tol);
+        for i in 0..k {
+            for j in 0..k {
+                let d = res.vectors[i].dot(&res.vectors[j]).unwrap();
+                let delta = if i == j { 1.0 } else { 0.0 };
+                assert!((d - delta).abs() < 1e-10, "x_{i}^T x_{j} = {d:e}");
+            }
+        }
+    }
+}
+
+#[test]
+fn neumann_membrane_rigid_mode_and_degenerate_pair() {
+    let g = 20;
+    let a = neumann_2d(g);
+    let cfg = SparseEigenConfig {
+        shift: -1.0,
+        ..SparseEigenConfig::default()
+    };
+    let k = 4;
+    let res = sparse_symmetric_eigen_smallest(&a, k, &cfg).unwrap();
+    let mut expected = Vec::new();
+    for p in 0..4 {
+        for q in 0..4 {
+            expected.push(s_neumann(p, g) + s_neumann(q, g));
+        }
+    }
+    expected.sort_by(|x, y| x.total_cmp(y));
+    assert!(res.values[0].abs() < 1e-12, "rigid λ = {:e}", res.values[0]);
+    assert_constant(&res.vectors[0]);
+    // (0,1) = (1,0) is a double eigenvalue; (1,1) follows.
+    for i in 1..k {
+        assert!(
+            (res.values[i] - expected[i]).abs() < 1e-10,
+            "mode {i}: got {:e}, want {:e}",
+            res.values[i],
+            expected[i]
+        );
+    }
+    assert_honors_tol(&a, None, &res, cfg.tol);
+}
+
+/// `count` disconnected free-free bars: `count` rigid modes at λ = 0.
+fn disconnected_bars(count: usize, nodes: usize) -> (CsrMatrix, CsrMatrix) {
+    let (kb, mb) = bar(nodes, false);
+    let n = count * nodes;
+    let mut kt = Vec::new();
+    let mut mt = Vec::new();
+    for c in 0..count {
+        let off = c * nodes;
+        for (src, dst) in [(&kb, &mut kt), (&mb, &mut mt)] {
+            for r in 0..src.rows {
+                for idx in src.row_ptr[r]..src.row_ptr[r + 1] {
+                    dst.push((off + r, off + src.col_idx[idx], src.values[idx]));
+                }
+            }
+        }
+    }
+    (
+        CsrMatrix::from_triplets(n, n, &kt).unwrap(),
+        CsrMatrix::from_triplets(n, n, &mt).unwrap(),
+    )
+}
+
+#[test]
+fn disconnected_free_bars_return_every_rigid_mode() {
+    for count in 2..=6 {
+        let (k_mat, m_mat) = disconnected_bars(count, 30);
+        let oracle = dense_generalized(&k_mat, &m_mat);
+        let cfg = SparseEigenConfig {
+            shift: -1.0,
+            ..SparseEigenConfig::default()
+        };
+        let k = count + 2;
+        let res = sparse_generalized_eigen_smallest(&k_mat, &m_mat, k, &cfg)
+            .unwrap_or_else(|e| panic!("{count} bars: {e:?}"));
+        assert!(res.iterations > 1);
+        check_generalized(&k_mat, &m_mat, &res, &oracle);
+        for (i, v) in res.values[..count].iter().enumerate() {
+            assert!(v.abs() < 1e-9, "rigid λ_{i} = {v:e}");
+        }
+        // The first elastic modes of the identical bars form a `count`-fold
+        // cluster; the two returned copies match the oracle (checked above)
+        // and are well away from zero.
+        assert!(res.values[count] > 1.0);
+        assert_honors_tol(&k_mat, Some(&m_mat), &res, cfg.tol);
+    }
+}
+
+#[test]
+fn clustered_spectrum_meets_tight_tol() {
+    let n = 200;
+    let t: Vec<(usize, usize, f64)> = (0..n).map(|i| (i, i, 1.0 + i as f64 * 1e-3)).collect();
+    let a = CsrMatrix::from_triplets(n, n, &t).unwrap();
+    for (k, subspace) in [(4usize, 12usize), (6, 12), (3, 1)] {
+        let cfg = SparseEigenConfig {
+            subspace_size: subspace,
+            tol: 1e-12,
+            ..SparseEigenConfig::default()
+        };
+        let res = sparse_symmetric_eigen_smallest(&a, k, &cfg)
+            .unwrap_or_else(|e| panic!("k = {k}, subspace = {subspace}: {e:?}"));
+        for i in 0..k {
+            assert!((res.values[i] - (1.0 + i as f64 * 1e-3)).abs() < 1e-12);
+            // No cancellation here, so the roundoff path cannot apply:
+            // every pair must meet tol itself.
+            assert!(
+                res.residual_norms[i] <= cfg.tol,
+                "k = {k}, pair {i}: residual {:e} > tol",
+                res.residual_norms[i]
+            );
+        }
+        assert_honors_tol(&a, None, &res, cfg.tol);
+    }
+}
+
+#[test]
+fn forced_restart_run_honors_tol() {
+    let a = laplacian_1d(200);
+    let cfg = SparseEigenConfig {
+        subspace_size: 1,
+        ..SparseEigenConfig::default()
+    };
+    let res = sparse_symmetric_eigen_smallest(&a, 4, &cfg).unwrap();
+    assert_honors_tol(&a, None, &res, cfg.tol);
+}
+
+fn scaled(a: &CsrMatrix, s: f64) -> CsrMatrix {
+    let mut b = a.clone();
+    b.values.iter_mut().for_each(|v| *v *= s);
+    b
+}
+
+#[test]
+fn generalized_problem_is_invariant_to_matrix_scale() {
+    let (k_mat, m_mat) = bar(60, true);
+    let oracle = dense_generalized(&k_mat, &m_mat);
+    for s in [1.0, 1e-16, 1e-18, 1e-30, 1e20] {
+        let ks = scaled(&k_mat, s);
+        let ms = scaled(&m_mat, s);
+        for subspace in [1usize, 20] {
+            let cfg = SparseEigenConfig {
+                subspace_size: subspace,
+                ..SparseEigenConfig::default()
+            };
+            let res = sparse_generalized_eigen_smallest(&ks, &ms, 3, &cfg)
+                .unwrap_or_else(|e| panic!("s = {s:e}, subspace = {subspace}: {e:?}"));
+            for i in 0..3 {
+                assert!(
+                    (res.values[i] - oracle[i]).abs() < 1e-9 * oracle[i],
+                    "s = {s:e}: λ_{i} = {:e}, want {:e}",
+                    res.values[i],
+                    oracle[i]
+                );
+            }
+            // M_s-orthonormal vectors.
+            for (i, xi) in res.vectors.iter().enumerate() {
+                let mx = mat_vec(&ms, xi);
+                for (j, xj) in res.vectors.iter().enumerate() {
+                    let d = xj.dot(&mx).unwrap();
+                    let delta = if i == j { 1.0 } else { 0.0 };
+                    assert!(
+                        (d - delta).abs() < 1e-10,
+                        "s = {s:e}: x_{j}^T M x_{i} = {d:e}"
+                    );
+                }
+            }
+            assert_honors_tol(&ks, Some(&ms), &res, cfg.tol);
+        }
+    }
+}
+
+#[test]
+fn zero_restarts_suffice_when_one_cycle_spans_the_space() {
+    // subspace >= n: the first cycle spans the whole space and locks all of it.
+    let n = 8;
+    let a = laplacian_1d(n);
+    let cfg = SparseEigenConfig {
+        max_restarts: 0,
+        ..SparseEigenConfig::default()
+    };
+    let res = sparse_symmetric_eigen_smallest(&a, 3, &cfg).unwrap();
+    assert_eq!(res.iterations, 1);
+    let expected: Vec<f64> = (1..=3).map(|m| s(m, n)).collect();
+    check_standard(&a, &res, &expected);
+}
+
+#[test]
+fn rejects_more_invalid_inputs() {
+    let cfg = SparseEigenConfig::default();
+    let a = laplacian_1d(10);
+
+    // Asymmetric M.
+    let mut t: Vec<(usize, usize, f64)> = (0..10).map(|i| (i, i, 4.0)).collect();
+    t.push((2, 3, 1.0));
+    t.push((3, 2, 0.5));
+    let m_asym = CsrMatrix::from_triplets(10, 10, &t).unwrap();
+    assert!(matches!(
+        sparse_generalized_eigen_smallest(&a, &m_asym, 2, &cfg),
+        Err(NumericsError::InvalidInput(_))
+    ));
+
+    // Singular M (a zero diagonal entry).
+    let mut t: Vec<(usize, usize, f64)> = (0..10).map(|i| (i, i, 1.0)).collect();
+    t[5].2 = 0.0;
+    let m_sing = CsrMatrix::from_triplets(10, 10, &t).unwrap();
+    assert_eq!(
+        sparse_generalized_eigen_smallest(&a, &m_sing, 2, &cfg),
+        Err(NumericsError::NotPositiveDefinite)
+    );
+
+    // Non-positive tol.
+    for tol in [0.0, -1e-12] {
+        let bad = SparseEigenConfig {
+            tol,
+            ..SparseEigenConfig::default()
+        };
+        assert!(matches!(
+            sparse_symmetric_eigen_smallest(&a, 2, &bad),
+            Err(NumericsError::InvalidInput(_))
+        ));
+    }
+
+    // Malformed CSR structure.
+    let mut bad_ptr = a.clone();
+    bad_ptr.row_ptr[3] = bad_ptr.row_ptr[4] + 1;
+    let mut bad_col = a.clone();
+    bad_col.col_idx[0] = 10;
+    let mut bad_len = a.clone();
+    bad_len.values.pop();
+    let mut bad_rows = a.clone();
+    bad_rows.row_ptr.pop();
+    for bad in [bad_ptr, bad_col, bad_len, bad_rows] {
+        assert!(matches!(
+            sparse_symmetric_eigen_smallest(&bad, 2, &cfg),
+            Err(NumericsError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            sparse_generalized_eigen_smallest(&a, &bad, 2, &cfg),
+            Err(NumericsError::InvalidInput(_))
+        ));
+    }
+}

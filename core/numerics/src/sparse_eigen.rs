@@ -11,16 +11,24 @@
 //! `M`-orthogonal complement of the locked (converged) eigenvectors and
 //! solves the projected tridiagonal problem with
 //! [`DMatrix::symmetric_eigen_faer`]. Converged Ritz pairs are locked from the
-//! top of the spectrum down. A restart continues from the top unconverged Ritz
-//! vector. After a lock, a full-weight deterministic pseudo-random vector is
-//! mixed in, so the next Krylov space also contains further directions of
-//! repeated eigenvalues. The solver stops only when a cycle in the complement
-//! converges to an eigenvalue no smaller than the k-th locked one.
+//! top of the spectrum down. Restarts are thick restarts: the next cycle keeps
+//! the unconverged Ritz vectors and continues the same Krylov space, so
+//! progress carries over between cycles and unconverged pairs are never
+//! perturbed. Only a lock made once `k` pairs are locked is followed by a fresh
+//! restart from the top unconverged Ritz vector with a full-weight
+//! deterministic pseudo-random vector mixed in, so the next Krylov space also
+//! contains further directions of repeated eigenvalues. The solver stops only
+//! when such a cycle in the complement converges to an eigenvalue no smaller
+//! than the k-th locked one.
 //!
 //! A pair converges when its true relative residual
-//! `‖A x - λ M x‖₂ / (‖A x‖₂ + |λ| ‖M x‖₂)` is at most `tol`, when the residual
-//! is at the roundoff level of forming it, or when the Ritz value has settled
-//! and further restarts stop reducing the residual (working precision).
+//! `‖A x - λ M x‖₂ / (‖A x‖₂ + |λ| ‖M x‖₂)` is at most `tol`, or when the
+//! residual is at the roundoff level `16 ε (‖|A| |x|‖₂ + |λ| ‖|M| |x|‖₂)` of
+//! forming `A x - λ M x` itself. The second test is what accepts near-zero
+//! (rigid-body) modes, whose relative residual is a `0 / 0` ratio near 1, and
+//! strongly cancelling modes for which `tol` is below the attainable accuracy.
+//! There is no other acceptance path: a pair that reaches neither level makes
+//! the solver return [`NumericsError::DidNotConverge`].
 
 use crate::NumericsError;
 use crate::dense::{DMatrix, DVector};
@@ -39,7 +47,8 @@ pub struct SparseEigenConfig {
     /// most the dimension of the unlocked complement.
     pub subspace_size: usize,
     /// Convergence tolerance on the relative residual
-    /// `‖A x - λ M x‖₂ / (‖A x‖₂ + |λ| ‖M x‖₂)`.
+    /// `‖A x - λ M x‖₂ / (‖A x‖₂ + |λ| ‖M x‖₂)`. A pair whose residual is at
+    /// the roundoff level of forming it is also accepted (see the module docs).
     pub tol: f64,
 }
 
@@ -61,7 +70,9 @@ pub struct SparseEigenResult {
     pub values: Vec<f64>,
     /// `M`-orthonormal eigenvectors; `vectors[i]` belongs to `values[i]`.
     pub vectors: Vec<DVector>,
-    /// Relative residuals `‖A x - λ M x‖₂ / (‖A x‖₂ + |λ| ‖M x‖₂)`.
+    /// Relative residuals `‖A x - λ M x‖₂ / (‖A x‖₂ + |λ| ‖M x‖₂)`. Each is at
+    /// most `tol` unless the pair was accepted at the roundoff level; for a
+    /// near-zero (rigid-body) mode this ratio is `0 / 0` and reads about 1.
     pub residual_norms: Vec<f64>,
     /// Number of Lanczos cycles run (first cycle plus restarts).
     pub iterations: usize,
@@ -206,20 +217,50 @@ impl Metric<'_> {
     }
 }
 
-/// Two passes of classical Gram-Schmidt of `w` against the `M`-orthonormal
-/// sets `(basis, m_basis)`. Returns the accumulated coefficients.
-fn m_orthogonalize(w: &mut [f64], basis: &[Vec<f64>], m_basis: &[Vec<f64>]) -> Vec<f64> {
-    let mut coeffs = vec![0.0; basis.len()];
+/// Two passes of modified Gram-Schmidt of `w` against the `M`-orthonormal
+/// locked set `(locked, m_locked)` and then the `M`-orthonormal Krylov basis
+/// `(basis, m_basis)`. Returns the accumulated coefficients of each set.
+///
+/// Both sets are covered in every pass. Orthogonalizing against the locked
+/// set only once, before the basis, would let the roundoff-level locked
+/// components of the basis vectors leak back into `w`; normalizing by a small
+/// `β` then amplifies them at every Lanczos step.
+fn m_orthogonalize(
+    w: &mut [f64],
+    locked: (&[Vec<f64>], &[Vec<f64>]),
+    basis: (&[Vec<f64>], &[Vec<f64>]),
+) -> (Vec<f64>, Vec<f64>) {
+    let mut coeffs = (vec![0.0; locked.0.len()], vec![0.0; basis.0.len()]);
     for _ in 0..2 {
-        for (i, (q, mq)) in basis.iter().zip(m_basis).enumerate() {
-            let h = dot(mq, w);
-            coeffs[i] += h;
-            for (wv, qv) in w.iter_mut().zip(q) {
-                *wv -= h * qv;
+        for (set, acc) in [(locked, &mut coeffs.0), (basis, &mut coeffs.1)] {
+            for (i, (q, mq)) in set.0.iter().zip(set.1).enumerate() {
+                let h = dot(mq, w);
+                acc[i] += h;
+                for (wv, qv) in w.iter_mut().zip(q) {
+                    *wv -= h * qv;
+                }
             }
         }
     }
     coeffs
+}
+
+fn sum_sq(x: &[f64]) -> f64 {
+    dot(x, x)
+}
+
+/// How a Lanczos cycle starts.
+enum Start {
+    /// A fresh Krylov space from this vector.
+    Vector(Vec<f64>),
+    /// Thick restart: keep the `M`-orthonormal Ritz vectors `ritz` (with Ritz
+    /// values `theta`) of the previous cycle and continue the Krylov space from
+    /// its outgoing residual direction `next`.
+    Thick {
+        ritz: Vec<Vec<f64>>,
+        theta: Vec<f64>,
+        next: Vec<f64>,
+    },
 }
 
 struct Cycle {
@@ -227,74 +268,148 @@ struct Cycle {
     theta: Vec<f64>,
     /// Ritz vectors matching `theta`.
     vectors: Vec<Vec<f64>>,
+    /// `M`-normalized continuation direction of the Krylov space, `None` when
+    /// the cycle ended on an invariant subspace.
+    next: Option<Vec<f64>>,
 }
 
+/// A vector and its product with `M`.
+type VecPair = (Vec<f64>, Vec<f64>);
+
+/// `M`-orthogonalizes `v` against the locked vectors and `(basis, m_basis)` and
+/// `M`-normalizes it. Falls back to a pseudo-random vector when `v` lies
+/// (numerically) in their span. `None` if the complement is empty.
+fn m_normalized(
+    metric: &Metric<'_>,
+    locked: &[Vec<f64>],
+    m_locked: &[Vec<f64>],
+    basis: &[Vec<f64>],
+    m_basis: &[Vec<f64>],
+    v: Vec<f64>,
+    fallback_seed: u64,
+) -> Result<Option<VecPair>, NumericsError> {
+    let mut q = v;
+    // Both norms are `M`-norms, so the cancellation test is invariant to the
+    // scale of `M`.
+    let before = dot(&q, &metric.apply(&q)?).max(0.0).sqrt();
+    m_orthogonalize(&mut q, (locked, m_locked), (basis, m_basis));
+    let mut mq = metric.apply(&q)?;
+    let mut nrm = dot(&q, &mq).max(0.0).sqrt();
+    if nrm.is_nan() || nrm <= 1e-8 * before {
+        q = pseudo_random(q.len(), fallback_seed);
+        m_orthogonalize(&mut q, (locked, m_locked), (basis, m_basis));
+        mq = metric.apply(&q)?;
+        nrm = dot(&q, &mq).max(0.0).sqrt();
+        if nrm == 0.0 || !nrm.is_finite() {
+            return Ok(None);
+        }
+    }
+    let inv = 1.0 / nrm;
+    q.iter_mut().for_each(|v| *v *= inv);
+    mq.iter_mut().for_each(|v| *v *= inv);
+    Ok(Some((q, mq)))
+}
+
+/// One Lanczos cycle of the operator `(A - σ M)⁻¹ M` in the `M`-orthogonal
+/// complement of `locked`, with at most `steps` basis vectors.
+///
+/// The projected matrix is assembled from the Gram-Schmidt coefficients, so it
+/// is the Rayleigh-Ritz matrix of the whole basis, including the Ritz vectors
+/// kept by a thick restart.
 #[allow(clippy::too_many_arguments)]
 fn lanczos_cycle(
     factor: &SparseCholeskyFactor,
     metric: &Metric<'_>,
     locked: &[Vec<f64>],
     m_locked: &[Vec<f64>],
-    start: Vec<f64>,
+    start: Start,
     steps: usize,
     fallback_seed: u64,
 ) -> Result<Option<Cycle>, NumericsError> {
-    // M-normalized start vector in the complement of the locked vectors.
-    let mut q0 = start;
-    m_orthogonalize(&mut q0, locked, m_locked);
-    let mut mq0 = metric.apply(&q0)?;
-    let mut nrm = dot(&q0, &mq0).max(0.0).sqrt();
-    if nrm <= 1e-8 * norm(&q0).max(f64::MIN_POSITIVE) || nrm == 0.0 {
-        q0 = pseudo_random(q0.len(), fallback_seed);
-        m_orthogonalize(&mut q0, locked, m_locked);
-        mq0 = metric.apply(&q0)?;
-        nrm = dot(&q0, &mq0).max(0.0).sqrt();
-        if nrm == 0.0 || !nrm.is_finite() {
+    let mut basis: Vec<Vec<f64>> = Vec::with_capacity(steps);
+    let mut m_basis: Vec<Vec<f64>> = Vec::with_capacity(steps);
+    let mut t = DMatrix::zeros(steps, steps);
+    let first = match start {
+        Start::Vector(v) => v,
+        Start::Thick { ritz, theta, next } => {
+            // Kept Ritz vectors are mutually M-orthogonal and diagonalize the
+            // previous projection: their block of the new projection is
+            // diag(θ). Their coupling to `next` comes from its coefficients.
+            for (i, (y, th)) in ritz.into_iter().zip(theta).enumerate() {
+                let my = metric.apply(&y)?;
+                basis.push(y);
+                m_basis.push(my);
+                t[(i, i)] = th;
+            }
+            next
+        }
+    };
+    let Some((q0, mq0)) = m_normalized(
+        metric,
+        locked,
+        m_locked,
+        &basis,
+        &m_basis,
+        first,
+        fallback_seed,
+    )?
+    else {
+        if basis.is_empty() {
             return Ok(None);
         }
-    }
-    let inv = 1.0 / nrm;
-    q0.iter_mut().for_each(|v| *v *= inv);
-    mq0.iter_mut().for_each(|v| *v *= inv);
+        return finish(&basis, &t, None).map(Some);
+    };
+    basis.push(q0);
+    m_basis.push(mq0);
 
-    let mut basis = vec![q0];
-    let mut m_basis = vec![mq0];
-    let mut alpha: Vec<f64> = Vec::with_capacity(steps);
-    let mut beta: Vec<f64> = Vec::with_capacity(steps);
-
-    for j in 0..steps {
+    let mut next = None;
+    let mut j = basis.len() - 1;
+    loop {
         let mut w = factor.solve(&DVector::from_vec(m_basis[j].clone()))?.data;
-        let w_scale = norm(&w);
-        m_orthogonalize(&mut w, locked, m_locked);
-        let coeffs = m_orthogonalize(&mut w, &basis, &m_basis);
-        alpha.push(coeffs[j]);
+        let (locked_coeffs, coeffs) =
+            m_orthogonalize(&mut w, (locked, m_locked), (&basis, &m_basis));
+        for (i, &c) in coeffs.iter().enumerate() {
+            t[(i, j)] = c;
+            t[(j, i)] = c;
+        }
         let mw = metric.apply(&w)?;
         let b = dot(&w, &mw).max(0.0).sqrt();
-        // Stop at the step limit or on an invariant subspace.
-        let breakdown = b.is_nan() || b <= 64.0 * f64::EPSILON * w_scale.max(alpha[j].abs());
-        if j + 1 == steps || breakdown {
+        // `M`-norm of `w` before orthogonalization (the bases are
+        // M-orthonormal), so the test is invariant to the scale of `M`.
+        let w_scale = (b * b + sum_sq(&locked_coeffs) + sum_sq(&coeffs)).sqrt();
+        // Stop on an invariant subspace (also catches NaN).
+        if b.is_nan() || b <= 64.0 * f64::EPSILON * w_scale {
             break;
         }
-        beta.push(b);
         let inv = 1.0 / b;
-        basis.push(w.iter().map(|v| v * inv).collect());
-        m_basis.push(mw.iter().map(|v| v * inv).collect());
+        let q: Vec<f64> = w.iter().map(|v| v * inv).collect();
+        let mq: Vec<f64> = mw.iter().map(|v| v * inv).collect();
+        if j + 1 == steps {
+            next = Some(q);
+            break;
+        }
+        basis.push(q);
+        m_basis.push(mq);
+        j += 1;
     }
+    finish(&basis, &t, next).map(Some)
+}
 
-    let p = alpha.len();
-    let mut t = DMatrix::zeros(p, p);
+/// Ritz pairs of the projected matrix `t` (leading `basis.len()` block).
+fn finish(basis: &[Vec<f64>], t: &DMatrix, next: Option<Vec<f64>>) -> Result<Cycle, NumericsError> {
+    let p = basis.len();
+    let mut tp = DMatrix::zeros(p, p);
     for i in 0..p {
-        t[(i, i)] = alpha[i];
-        if i + 1 < p {
-            t[(i, i + 1)] = beta[i];
-            t[(i + 1, i)] = beta[i];
+        for j in 0..p {
+            tp[(i, j)] = t[(i, j)];
         }
     }
-    let (evals, evecs) = t.symmetric_eigen_faer()?;
+    let (evals, evecs) = tp.symmetric_eigen_faer()?;
     let n = basis[0].len();
     let mut cycle = Cycle {
         theta: Vec::with_capacity(p),
         vectors: Vec::with_capacity(p),
+        next,
     };
     for c in (0..p).rev() {
         let mut y = vec![0.0; n];
@@ -307,7 +422,7 @@ fn lanczos_cycle(
         cycle.theta.push(evals.data[c]);
         cycle.vectors.push(y);
     }
-    Ok(Some(cycle))
+    Ok(cycle)
 }
 
 /// `‖ |A| |x| ‖₂`, the roundoff scale of computing `A x`.
@@ -370,13 +485,6 @@ fn evaluate(
     })
 }
 
-/// Relative change of the top Ritz value below which it counts as settled.
-const STALL_THETA_RTOL: f64 = 1e-10;
-/// Consecutive non-improving restarts before a settled pair is accepted.
-const STALL_CYCLES: usize = 2;
-/// Largest relative residual a stalled pair may have and still be accepted.
-const STALL_MAX_RESIDUAL: f64 = 1e-8;
-
 fn solve(
     a: &CsrMatrix,
     m: Option<&CsrMatrix>,
@@ -427,20 +535,18 @@ fn solve(
     let mut m_locked: Vec<Vec<f64>> = Vec::new();
     let mut locked_theta: Vec<f64> = Vec::new();
     let mut locked_pairs: Vec<Pair> = Vec::new();
-    let mut start = pseudo_random(n, n as u64);
+    let mut start = Start::Vector(pseudo_random(n, n as u64));
     let mut cycles = 0;
-    // (θ, best residual, stalled cycles) of the top unconverged candidate.
-    let mut stall: Option<(f64, f64, usize)> = None;
 
     loop {
-        if cycles > cfg.max_restarts {
-            return Err(NumericsError::DidNotConverge { iterations: cycles });
-        }
-        cycles += 1;
         let free = n - locked.len();
         if free == 0 {
             break;
         }
+        if cycles > cfg.max_restarts {
+            return Err(NumericsError::DidNotConverge { iterations: cycles });
+        }
+        cycles += 1;
         let steps = cfg.subspace_size.max(2 * k + 2).min(free);
         let seed = (n as u64) ^ ((cycles as u64) << 32);
         let Some(cycle) = lanczos_cycle(&factor, &metric, &locked, &m_locked, start, steps, seed)?
@@ -452,11 +558,12 @@ fn solve(
             return Err(NumericsError::NotPositiveDefinite);
         }
 
-        // k-th largest locked θ before this cycle (the k-th smallest λ).
+        // k-th largest locked θ before this cycle (the k-th smallest λ), and a
+        // roundoff margin for ties with it.
         let kth_theta = if locked_theta.len() >= k {
             let mut sorted = locked_theta.clone();
             sorted.sort_by(|x, y| y.total_cmp(x));
-            Some(sorted[k - 1])
+            Some((sorted[k - 1], 64.0 * f64::EPSILON * sorted[0]))
         } else {
             None
         };
@@ -465,36 +572,14 @@ fn solve(
         let mut i = 0;
         let mut done = false;
         while i < cycle.theta.len() && cycle.theta[i] > 0.0 {
-            let mut pair = evaluate(a, m, &metric, &cycle.vectors[i], cfg.tol)?;
-            if !pair.converged && i == 0 {
-                // Converged to working precision: the Ritz value has settled and
-                // restarts no longer halve the residual, so `tol` lies below the
-                // attainable accuracy for this pair.
-                let theta = cycle.theta[0];
-                stall = match stall {
-                    Some((prev_theta, best, count))
-                        if (theta - prev_theta).abs() <= STALL_THETA_RTOL * theta =>
-                    {
-                        if pair.residual > 0.5 * best {
-                            Some((theta, best, count + 1))
-                        } else {
-                            Some((theta, pair.residual, 0))
-                        }
-                    }
-                    _ => Some((theta, pair.residual, 0)),
-                };
-                if let Some((_, best, count)) = stall {
-                    pair.converged = count >= STALL_CYCLES && best <= STALL_MAX_RESIDUAL;
-                }
-            }
+            let pair = evaluate(a, m, &metric, &cycle.vectors[i], cfg.tol)?;
             if !pair.converged {
                 break;
             }
-            stall = None;
             // The complement holds nothing below the k-th locked eigenvalue.
-            if let Some(kth) = kth_theta
+            if let Some((kth, margin)) = kth_theta
                 && i == 0
-                && cycle.theta[0] <= kth * (1.0 + cfg.tol)
+                && cycle.theta[0] <= kth + margin
             {
                 done = true;
                 break;
@@ -509,24 +594,39 @@ fn solve(
             break;
         }
 
-        // Restart from the top unconverged Ritz vector. After locking, mix in a
-        // full-weight random vector so that further directions of repeated
-        // eigenvalues are present in the next Krylov space.
-        let random_weight = if i > 0 || i == cycle.theta.len() {
-            1.0
-        } else {
-            1e-6
-        };
-        let mut next = pseudo_random(n, seed.wrapping_add(0x5EED));
-        let rnorm = norm(&next).max(f64::MIN_POSITIVE);
-        next.iter_mut().for_each(|v| *v *= random_weight / rnorm);
-        if let Some(y) = cycle.vectors.get(i) {
-            let yn = norm(y).max(f64::MIN_POSITIVE);
-            for (nv, yv) in next.iter_mut().zip(y) {
-                *nv += yv / yn;
+        // Thick restart keeps the unconverged Ritz vectors `i..` and continues
+        // the same Krylov space, so convergence carries over between cycles
+        // without perturbing the unconverged pairs. Once `k` pairs are locked,
+        // a lock is followed by a fresh restart instead (below): the cycle
+        // that ends the solve must explore the whole complement, including
+        // further copies of repeated eigenvalues that a single Krylov space
+        // cannot contain.
+        let next_steps = cfg.subspace_size.max(2 * k + 2).min(n - locked.len());
+        let keep = (next_steps / 2).min(cycle.theta.len() - i);
+        let thick = (i == 0 || locked.len() < k) && keep > 0 && keep + 1 < next_steps;
+        start = match cycle.next {
+            Some(next) if thick => Start::Thick {
+                ritz: cycle.vectors[i..i + keep].to_vec(),
+                theta: cycle.theta[i..i + keep].to_vec(),
+                next,
+            },
+            // Fresh restart (after the k-th or a later lock, or on an
+            // invariant subspace): the top unconverged Ritz vector plus a
+            // full-weight pseudo-random vector, so further directions of
+            // repeated eigenvalues enter the next Krylov space.
+            _ => {
+                let mut v = pseudo_random(n, seed.wrapping_add(0x5EED));
+                let rnorm = norm(&v).max(f64::MIN_POSITIVE);
+                v.iter_mut().for_each(|x| *x /= rnorm);
+                if let Some(y) = cycle.vectors.get(i) {
+                    let yn = norm(y).max(f64::MIN_POSITIVE);
+                    for (vv, yv) in v.iter_mut().zip(y) {
+                        *vv += yv / yn;
+                    }
+                }
+                Start::Vector(v)
             }
-        }
-        start = next;
+        };
     }
 
     if locked_pairs.len() < k {
