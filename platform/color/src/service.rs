@@ -488,6 +488,15 @@ enum CompiledPipeline {
     CubeLut3D(Arc<Lut3D>),
 }
 
+/// A rectangle in pixels with a zero-based, top-left origin.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PixelRect {
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
 /// Unified, thread-safe (`Clone + Send + Sync`) color transform pipeline bridging
 /// native OpenColorIO 2.6.0 (`ocio_native`), pure-Rust view transforms (`ocio`),
 /// and 3D LUTs (`ocio_lut::BakedLut3D` / `ocio::Lut3D`).
@@ -687,6 +696,84 @@ impl ColorPipeline {
                     px[2] = out[2] as f32;
                 }
             }
+        }
+        Ok(())
+    }
+
+    /// Transforms only the RGB channels of a nonempty rectangle in an RGBA32F image.
+    /// `stride_pixels` is the distance between row starts. Storage must cover the
+    /// whole logical image through its last pixel, excluding any final row padding.
+    /// All selected samples (including alpha) are checked before any writes.
+    /// Non-finite sample indices are offsets into `pixels`, including row padding.
+    pub fn apply_rgba_f32_region(
+        &self,
+        width: u32,
+        height: u32,
+        stride_pixels: usize,
+        rect: PixelRect,
+        pixels: &mut [[f32; 4]],
+    ) -> Result<(), ServiceError> {
+        if width == 0 || height == 0 || width > MAX_IMAGE_WIDTH || height > MAX_IMAGE_HEIGHT {
+            return Err(BoundaryError::InvalidDimensions(format!(
+                "{width}x{height} out of bounds"
+            ))
+            .into());
+        }
+        if rect.width == 0
+            || rect.height == 0
+            || rect.width > width.saturating_sub(rect.x)
+            || rect.height > height.saturating_sub(rect.y)
+        {
+            return Err(BoundaryError::InvalidDimensions(format!(
+                "empty or out-of-bounds rectangle {rect:?} for {width}x{height}"
+            ))
+            .into());
+        }
+        let required = (height as usize - 1)
+            .checked_mul(stride_pixels)
+            .and_then(|start| start.checked_add(width as usize))
+            .ok_or_else(|| BoundaryError::InvalidDimensions("image stride overflow".into()))?;
+        if stride_pixels < width as usize || required > MAX_BUFFER_PIXELS || required > pixels.len()
+        {
+            return Err(BoundaryError::InvalidDimensions(format!(
+                "{width}x{height} with stride {stride_pixels} exceeds row or buffer bounds ({} pixels)",
+                pixels.len()
+            ))
+            .into());
+        }
+
+        // The checked image span bounds every row. Preflight the entire selection
+        // before the first slice call so a bad later row cannot leave a partial edit.
+        let spans = (rect.y..rect.y + rect.height).map(|y| {
+            let start = y as usize * stride_pixels + rect.x as usize;
+            start..start + rect.width as usize
+        });
+        for span in spans.clone() {
+            let start = span.start;
+            validate_finite_rgba(&pixels[span]).map_err(|mut err| {
+                if let BoundaryError::NonFiniteSample { pixel, .. } = &mut err {
+                    *pixel += start;
+                }
+                err
+            })?;
+        }
+
+        // Native OCIO can turn -0.0 alpha into +0.0. Save just one row of
+        // alpha and restore it even if the processor reports an error.
+        let mut alpha = Vec::new();
+        for span in spans {
+            let row = &mut pixels[span];
+            if !self.is_ocio_native() {
+                self.apply_rgba_f32_slice(row)?;
+                continue;
+            }
+            alpha.clear();
+            alpha.extend(row.iter().map(|px| px[3]));
+            let result = self.apply_rgba_f32_slice(row);
+            for (px, &a) in row.iter_mut().zip(&alpha) {
+                px[3] = a;
+            }
+            result?;
         }
         Ok(())
     }
