@@ -571,6 +571,7 @@ dependencies = [
  "path-tracer",
  "procedural-geometry",
  "raster",
+ "reflect",
  "rigging-tools",
  "rigid-body",
  "scene",

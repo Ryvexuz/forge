@@ -1004,7 +1004,7 @@ fn render_bottom_legend(fb: &mut StudioFramebuffer, state: &ViewportRenderState<
         },
         rgb(192, 204, 224),
     );
-    for (mode, label, _, rect) in crate::shell_context::VIEWS {
+    for (mode, label, _, rect) in crate::shell_context::view_hitboxes(fb.layout()) {
         crate::modes_ui::draw_button(fb, rect, label, accent, state.active_mode == mode);
     }
     let badge = format!("FRAME {:04}", state.frame_index);

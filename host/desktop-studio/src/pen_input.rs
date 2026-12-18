@@ -287,7 +287,7 @@ impl DesktopStudioApp {
         self.dispatch_host_event(ev)?;
         Ok((self.pointer.painting
             && self.active_studio == StudioId::ImageTexture
-            && IMG_CANVAS_RECT.contains(x, y))
+            && self.mode_ui_frame().rect(IMG_CANVAS_RECT).contains(x, y))
         .then_some(sample))
     }
 }

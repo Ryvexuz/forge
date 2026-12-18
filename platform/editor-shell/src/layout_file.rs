@@ -36,6 +36,18 @@ impl Layout {
         let mode = self.active_mode.clone();
         self.perspective_mut(&mode)
     }
+
+    /// Replace the perspective for `mode` (or append it), leaving every other perspective and its
+    /// dormant panels untouched. The tree is validated before anything changes.
+    pub fn set_perspective(&mut self, mode: &str, tree: DockTree) -> Result<(), LayoutError> {
+        check_ident(mode)?;
+        tree.validate()?;
+        match self.perspective_mut(mode) {
+            Some(existing) => *existing = tree,
+            None => self.perspectives.push((mode.to_string(), tree)),
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

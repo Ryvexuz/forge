@@ -4,6 +4,7 @@
 use std::collections::HashMap;
 
 use editor_shell::dock::{DockNode, DockTree, PanelId, PanelSlot, RATIO_SCALE, Rect, SplitDir};
+use editor_shell::layout_file::{self, Layout};
 use editor_shell::theme::Theme;
 use text::draw::GlyphCache;
 use text::font::FontFace;
@@ -37,89 +38,106 @@ pub struct StudioDockLayout {
     pub panel_rects: Vec<(PanelId, Rect)>,
 }
 
-impl StudioDockLayout {
-    pub fn compute(width: i32, height: i32) -> Self {
-        let top_id = PanelId(1);
-        let insp_hdr_id = PanelId(2);
-        let insp_mode_id = PanelId(3);
-        let insp_ctx_id = PanelId(4);
-        let insp_tel_id = PanelId(5);
-        let vp_id = PanelId(6);
-        let legend_id = PanelId(7);
+/// Perspective name of the Studio dock tree inside an `editor_shell::layout_file` layout.
+pub const STUDIO_PERSPECTIVE: &str = "studio";
+pub const KIND_TOP_BAR: &str = "studio.top_bar";
+pub const KIND_INSPECTOR_HEADER: &str = "studio.inspector.header";
+pub const KIND_INSPECTOR_MODE_PANEL: &str = "studio.inspector.mode_panel";
+pub const KIND_INSPECTOR_CONTEXT: &str = "studio.inspector.core_context";
+pub const KIND_INSPECTOR_TELEMETRY: &str = "studio.inspector.telemetry";
+pub const KIND_VIEWPORT: &str = "studio.viewport_3d";
+pub const KIND_TIMELINE_LEGEND: &str = "studio.timeline_legend";
+/// Split path of the body row (inspector column | viewport) in the default tree.
+pub const BODY_SPLIT_PATH: [usize; 1] = [1];
+/// Smallest extent a dragged Studio split may leave a neighbouring panel.
+pub const MIN_STUDIO_PANEL_PX: i32 = 24;
 
+fn studio_panel(id: u64, kind: &str) -> DockNode {
+    DockNode::Panel(PanelSlot {
+        id: PanelId(id),
+        kind: kind.to_owned(),
+        state: Vec::new(),
+    })
+}
+
+impl StudioDockLayout {
+    /// The built-in Studio dock tree (the 1280×720 reference layout).
+    pub fn default_tree() -> DockTree {
         let inspector_node = DockNode::Split {
             dir: SplitDir::Vertical,
             ratios: vec![7189, 24315, 7824, RATIO_SCALE - 7189 - 24315 - 7824],
             children: vec![
-                DockNode::Panel(PanelSlot {
-                    id: insp_hdr_id,
-                    kind: "studio.inspector.header".to_owned(),
-                    state: Vec::new(),
-                }),
-                DockNode::Panel(PanelSlot {
-                    id: insp_mode_id,
-                    kind: "studio.inspector.mode_panel".to_owned(),
-                    state: Vec::new(),
-                }),
-                DockNode::Panel(PanelSlot {
-                    id: insp_ctx_id,
-                    kind: "studio.inspector.core_context".to_owned(),
-                    state: Vec::new(),
-                }),
-                DockNode::Panel(PanelSlot {
-                    id: insp_tel_id,
-                    kind: "studio.inspector.telemetry".to_owned(),
-                    state: Vec::new(),
-                }),
+                studio_panel(2, KIND_INSPECTOR_HEADER),
+                studio_panel(3, KIND_INSPECTOR_MODE_PANEL),
+                studio_panel(4, KIND_INSPECTOR_CONTEXT),
+                studio_panel(5, KIND_INSPECTOR_TELEMETRY),
             ],
         };
 
         let body_node = DockNode::Split {
             dir: SplitDir::Horizontal,
             ratios: vec![17204, RATIO_SCALE - 17204],
-            children: vec![
-                inspector_node,
-                DockNode::Panel(PanelSlot {
-                    id: vp_id,
-                    kind: "studio.viewport_3d".to_owned(),
-                    state: Vec::new(),
-                }),
-            ],
+            children: vec![inspector_node, studio_panel(6, KIND_VIEWPORT)],
         };
 
         let root = DockNode::Split {
             dir: SplitDir::Vertical,
             ratios: vec![4734, 56434, RATIO_SCALE - 4734 - 56434],
             children: vec![
-                DockNode::Panel(PanelSlot {
-                    id: top_id,
-                    kind: "studio.top_bar".to_owned(),
-                    state: Vec::new(),
-                }),
+                studio_panel(1, KIND_TOP_BAR),
                 body_node,
-                DockNode::Panel(PanelSlot {
-                    id: legend_id,
-                    kind: "studio.timeline_legend".to_owned(),
-                    state: Vec::new(),
-                }),
+                studio_panel(7, KIND_TIMELINE_LEGEND),
             ],
         };
 
-        let tree = DockTree::from_root(root).expect("valid studio DockTree");
-        let panel_rects = tree.rects(width, height).expect("studio DockTree rects");
+        DockTree::from_root(root).expect("valid studio DockTree")
+    }
 
-        let find = |pid: PanelId| -> Rect {
+    pub fn compute(width: i32, height: i32) -> Self {
+        Self::from_tree(Self::default_tree(), width, height).expect("studio DockTree rects")
+    }
+
+    /// Lay out a (possibly user-resized or restored) Studio dock tree.
+    ///
+    /// Panels are found by kind, so restored trees may carry extra or dormant panels. Every
+    /// Studio panel must be visible exactly once, and the four inspector panels must stack, in
+    /// order, as one gap-free column.
+    pub fn from_tree(tree: DockTree, width: i32, height: i32) -> Result<Self, String> {
+        let panel_rects = tree
+            .rects(width, height)
+            .map_err(|e| format!("studio dock layout at {width}x{height}: {e}"))?;
+
+        let find = |kind: &str| -> Result<Rect, String> {
+            let ids = tree.panels_of_kind(kind);
+            let [id] = ids.as_slice() else {
+                return Err(format!(
+                    "studio dock tree has {} '{kind}' panels, expected 1",
+                    ids.len()
+                ));
+            };
             panel_rects
                 .iter()
-                .find(|(id, _)| *id == pid)
+                .find(|(pid, _)| pid == id)
                 .map(|(_, r)| *r)
-                .expect("panel id present in DockTree")
+                .ok_or_else(|| format!("studio panel '{kind}' is not visible"))
         };
 
-        let inspector_header = find(insp_hdr_id);
-        let inspector_mode_panel = find(insp_mode_id);
-        let inspector_context = find(insp_ctx_id);
-        let inspector_telemetry = find(insp_tel_id);
+        let inspector_header = find(KIND_INSPECTOR_HEADER)?;
+        let inspector_mode_panel = find(KIND_INSPECTOR_MODE_PANEL)?;
+        let inspector_context = find(KIND_INSPECTOR_CONTEXT)?;
+        let inspector_telemetry = find(KIND_INSPECTOR_TELEMETRY)?;
+        let column = [
+            inspector_header,
+            inspector_mode_panel,
+            inspector_context,
+            inspector_telemetry,
+        ];
+        if column
+            .windows(2)
+            .any(|p| p[1].x != p[0].x || p[1].w != p[0].w || p[1].y != p[0].y + p[0].h)
+        {
+            return Err("studio inspector panels must form one ordered column".to_owned());
+        }
         let inspector = Rect {
             x: inspector_header.x,
             y: inspector_header.y,
@@ -129,6 +147,9 @@ impl StudioDockLayout {
                 + inspector_context.h
                 + inspector_telemetry.h,
         };
+        let top_bar = find(KIND_TOP_BAR)?;
+        let viewport = find(KIND_VIEWPORT)?;
+        let bottom_legend = find(KIND_TIMELINE_LEGEND)?;
 
         let theme = Theme {
             bg: 0x0f1218ff,
@@ -140,19 +161,75 @@ impl StudioDockLayout {
             ..Theme::default()
         };
 
-        Self {
+        Ok(Self {
             tree,
             theme,
-            top_bar: find(top_id),
+            top_bar,
             inspector,
             inspector_header,
             inspector_mode_panel,
             inspector_context,
             inspector_telemetry,
-            viewport: find(vp_id),
-            bottom_legend: find(legend_id),
+            viewport,
+            bottom_legend,
             panel_rects,
-        }
+        })
+    }
+
+    /// Re-lay out the current tree (keeping its split ratios) for a new window size.
+    pub fn relayout(&self, width: i32, height: i32) -> Result<Self, String> {
+        Self::from_tree(self.tree.clone(), width, height)
+    }
+
+    /// Drag the divider after child `index` of the split at `path` by `delta_px` and re-lay out.
+    /// On any error the layout is left exactly as it was.
+    pub fn drag_split(
+        &mut self,
+        path: &[usize],
+        index: usize,
+        delta_px: i32,
+        width: i32,
+        height: i32,
+    ) -> Result<(), String> {
+        let mut tree = self.tree.clone();
+        let (dir, rect) = tree
+            .split_rect(path, width, height)
+            .map_err(|e| e.to_string())?;
+        let extent = if dir == SplitDir::Horizontal {
+            rect.w
+        } else {
+            rect.h
+        };
+        tree.drag_divider(path, index, delta_px, extent, MIN_STUDIO_PANEL_PX)
+            .map_err(|e| e.to_string())?;
+        *self = Self::from_tree(tree, width, height)?;
+        Ok(())
+    }
+
+    /// Serialize this tree as the `studio` perspective of an `editor_shell::layout_file`.
+    ///
+    /// When `base` is given (a previously loaded file), every other perspective and its dormant
+    /// panels are kept unchanged and only the `studio` perspective is replaced.
+    pub fn save_layout_text(&self, base: Option<&Layout>) -> Result<String, String> {
+        let mut layout = base.cloned().unwrap_or_else(|| Layout {
+            active_mode: STUDIO_PERSPECTIVE.to_owned(),
+            perspectives: Vec::new(),
+        });
+        layout
+            .set_perspective(STUDIO_PERSPECTIVE, self.tree.clone())
+            .map_err(|e| e.to_string())?;
+        Ok(layout_file::save(&layout))
+    }
+
+    /// Restore the `studio` perspective from layout-file text. Returns the layout and the whole
+    /// parsed file, so a later save can keep its other perspectives.
+    pub fn load_layout_text(text: &str, width: i32, height: i32) -> Result<(Self, Layout), String> {
+        let file = layout_file::load(text).map_err(|e| e.to_string())?;
+        let tree = file
+            .perspective(STUDIO_PERSPECTIVE)
+            .ok_or_else(|| format!("layout has no '{STUDIO_PERSPECTIVE}' perspective"))?
+            .clone();
+        Ok((Self::from_tree(tree, width, height)?, file))
     }
 
     #[must_use]
@@ -768,6 +845,8 @@ pub struct StudioUiCompositor {
     pub text: StudioTextEngine,
     pub vector: StudioVectorEngine,
     pub last_ui_composite_ms: f64,
+    /// The last layout file loaded, so saving keeps its other perspectives and dormant panels.
+    persisted: Option<Layout>,
 }
 
 impl StudioUiCompositor {
@@ -777,10 +856,48 @@ impl StudioUiCompositor {
             text: StudioTextEngine::new(),
             vector: StudioVectorEngine::new(),
             last_ui_composite_ms: 0.0,
+            persisted: None,
         }
     }
 
+    /// Re-lay out for a new size, keeping any dragged or restored split ratios. A tree that no
+    /// longer fits falls back to the default Studio layout.
     pub fn resize(&mut self, width: usize, height: usize) {
-        self.layout = StudioDockLayout::compute(width as i32, height as i32);
+        let (w, h) = (width as i32, height as i32);
+        self.layout = self
+            .layout
+            .relayout(w, h)
+            .unwrap_or_else(|_| StudioDockLayout::compute(w, h));
+    }
+
+    /// Write the current dock splits to `path` (via a sibling temporary file and rename).
+    pub fn save_layout(&self, path: &std::path::Path) -> Result<(), String> {
+        let text = self.layout.save_layout_text(self.persisted.as_ref())?;
+        let tmp = path.with_extension("layout.tmp");
+        std::fs::write(&tmp, text).map_err(|e| format!("write {}: {e}", tmp.display()))?;
+        std::fs::rename(&tmp, path).map_err(|e| format!("rename to {}: {e}", path.display()))
+    }
+
+    /// Restore dock splits from `path` for a `width`×`height` surface. On error nothing changes.
+    pub fn load_layout(
+        &mut self,
+        path: &std::path::Path,
+        width: usize,
+        height: usize,
+    ) -> Result<(), String> {
+        let meta = std::fs::metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        if meta.len() > layout_file::MAX_LAYOUT_BYTES as u64 {
+            return Err(format!(
+                "{} exceeds {} bytes",
+                path.display(),
+                layout_file::MAX_LAYOUT_BYTES
+            ));
+        }
+        let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let (layout, file) =
+            StudioDockLayout::load_layout_text(&text, width as i32, height as i32)?;
+        self.layout = layout;
+        self.persisted = Some(file);
+        Ok(())
     }
 }

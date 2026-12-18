@@ -41,9 +41,10 @@ pub mod study_panel;
 mod study_cam;
 mod exit_prompt;
 pub mod pen_input;
+pub mod reflect_inspector;
 pub mod sculpt;
 pub mod session;
-mod shell_context;
+pub mod shell_context;
 pub mod studio_audio;
 pub mod studio_shell;
 pub mod ui_compositor;
@@ -100,7 +101,7 @@ use timeline::video::VideoDriver;
 use timeline::view::TimelineView;
 
 use modes_ui::{
-    ModeUiAction, TimelineDriverSample, hit_test_mode_ui, resolve_forge_and_repo_roots,
+    ModeUiAction, TimelineDriverSample, hit_test_mode_ui_in, resolve_forge_and_repo_roots,
     resolve_scratch_file,
 };
 pub use sculpt::{
@@ -3330,20 +3331,14 @@ impl DesktopStudioApp {
         let brush_radius = self.workspace.interactive.paint.brush_radius;
         let stabilize = self.workspace.interactive.image_stabilize;
         let layer_idx = self.workspace.interactive.active_image_layer_index();
+        let canvas = self.mode_ui_frame().rect(modes_ui::IMG_CANVAS_RECT);
         let Some(doc) = self.workspace.interactive.image_doc.as_mut() else {
             return Ok(());
         };
         let doc_w = doc.width();
         let doc_h = doc.height();
         let dab = active_pen
-            .and_then(|pen| {
-                pen_input::pen_sample_to_stylus_dab_auto(
-                    pen,
-                    modes_ui::IMG_CANVAS_RECT,
-                    doc_w,
-                    doc_h,
-                )
-            })
+            .and_then(|pen| pen_input::pen_sample_to_stylus_dab_auto(pen, canvas, doc_w, doc_h))
             .unwrap_or_else(|| {
                 let cx = f64::from(u.clamp(0.0, 1.0)) * f64::from(doc_w.saturating_sub(1));
                 let cy = f64::from(v.clamp(0.0, 1.0)) * f64::from(doc_h.saturating_sub(1));
@@ -3409,7 +3404,7 @@ impl DesktopStudioApp {
         } else if self.showing_motor() {
             motor_panel::hit(x, y).map(ModeUiAction::Motor)
         } else {
-            hit_test_mode_ui(self.active_studio, x, y, false).filter(|act| {
+            hit_test_mode_ui_in(self.mode_ui_frame(), self.active_studio, x, y, false).filter(|act| {
                 !((self.showing_game() || !self.workspace.interactive.image_doc_active())
                     && matches!(
                         act,
@@ -4367,7 +4362,7 @@ impl DesktopStudioApp {
         {
             return None; // These panels cover the bottom view shortcuts.
         }
-        if let Some(&(mode, ..)) = shell_context::VIEWS.iter().find(|(_, _, _, rect)| rect.contains(x, y)) {
+        if let Some(mode) = shell_context::view_at(self.framebuffer.layout(), x, y) {
             self.select_view(mode);
             return Some(self.active_studio);
         }
@@ -4495,7 +4490,7 @@ impl DesktopStudioApp {
                 self.drag_entity_undo_pushed = false;
                 if !right_button && self.click_mode_ui(x, y)? {
                     self.pointer.painting = self.active_studio == StudioId::ImageTexture
-                        && modes_ui::IMG_CANVAS_RECT.contains(x, y);
+                        && self.mode_ui_frame().rect(modes_ui::IMG_CANVAS_RECT).contains(x, y);
                     return Ok(true);
                 }
                 if !self.model_visible && !self.showing_fem() && self.adaptive_enabled && point_in_viewport(x, y) {
@@ -4608,11 +4603,17 @@ impl DesktopStudioApp {
                 right_button,
                 shift,
             } => {
-                if self.pointer.painting && !modes_ui::IMG_CANVAS_RECT.contains(x, y) {
+                if self.pointer.painting
+                    && !self
+                        .mode_ui_frame()
+                        .rect(modes_ui::IMG_CANVAS_RECT)
+                        .contains(x, y)
+                {
                     return Ok(true);
                 }
                 if !right_button
-                    && let Some(action) = hit_test_mode_ui(self.active_studio, x, y, true)
+                    && let Some(action) =
+                        hit_test_mode_ui_in(self.mode_ui_frame(), self.active_studio, x, y, true)
                 {
                     if matches!(action, ModeUiAction::ImagePaintDrag { .. }) && !self.pointer.painting {
                         return Ok(true);
