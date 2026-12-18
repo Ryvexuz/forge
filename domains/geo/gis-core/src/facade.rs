@@ -27,6 +27,7 @@ use crate::proj_native::{
 };
 use crate::raster::DemGrid;
 
+mod vector_export;
 mod way_profile;
 
 pub use way_profile::{WayProfile, WayProfileSample};

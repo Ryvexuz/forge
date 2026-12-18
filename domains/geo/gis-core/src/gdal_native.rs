@@ -209,6 +209,21 @@ type GdalGetRasterOffsetFn = unsafe extern "C" fn(*mut c_void, *mut c_int) -> f6
 type GdalSetRasterOffsetFn = unsafe extern "C" fn(*mut c_void, f64) -> c_int;
 type GdalGetRasterUnitTypeFn = unsafe extern "C" fn(*mut c_void) -> *const c_char;
 type GdalSetRasterUnitTypeFn = unsafe extern "C" fn(*mut c_void, *const c_char) -> c_int;
+type GdalProgressFunc = unsafe extern "C" fn(f64, *const c_char, *mut c_void) -> c_int;
+type GdalContourGenerateFn = unsafe extern "C" fn(
+    *mut c_void,
+    f64,
+    f64,
+    c_int,
+    *mut f64,
+    c_int,
+    f64,
+    *mut c_void,
+    c_int,
+    c_int,
+    Option<GdalProgressFunc>,
+    *mut c_void,
+) -> c_int;
 
 thread_local! {
     static CAPTURED_CPL_ERROR: RefCell<Option<(c_int, c_int, String)>> = const { RefCell::new(None) };
@@ -382,6 +397,7 @@ struct GdalApi {
     ogr_g_get_y: unsafe extern "C" fn(*mut c_void, c_int) -> f64,
     ogr_g_get_z: unsafe extern "C" fn(*mut c_void, c_int) -> f64,
     ogr_g_get_geometry_type: unsafe extern "C" fn(*mut c_void) -> c_int,
+    ogr_g_get_geometry_name: unsafe extern "C" fn(*mut c_void) -> *const c_char,
     ogr_g_export_to_wkt: unsafe extern "C" fn(*mut c_void, *mut *mut c_char) -> c_int,
     ogr_g_transform: unsafe extern "C" fn(*mut c_void, *mut c_void) -> c_int,
 
@@ -392,6 +408,9 @@ struct GdalApi {
     gdal_set_raster_offset: OnceLock<GdalSetRasterOffsetFn>,
     gdal_get_raster_unit_type: OnceLock<GdalGetRasterUnitTypeFn>,
     gdal_set_raster_unit_type: OnceLock<GdalSetRasterUnitTypeFn>,
+
+    // Lazily resolved opt-in contour generation symbol (`gdal_alg.h`)
+    gdal_contour_generate: OnceLock<GdalContourGenerateFn>,
 }
 
 impl GdalApi {
@@ -446,6 +465,12 @@ impl GdalApi {
         unsafe {
             self.resolve_lazy_symbol(&self.gdal_set_raster_unit_type, c"GDALSetRasterUnitType")
         }
+    }
+
+    fn contour_generate_fn(&self) -> Result<GdalContourGenerateFn, GdalNativeError> {
+        // SAFETY: Matches the 12-argument `CPLErr CPL_DLL GDALContourGenerate(...)` signature
+        // in `gdal_alg.h` lines 317-321.
+        unsafe { self.resolve_lazy_symbol(&self.gdal_contour_generate, c"GDALContourGenerate") }
     }
 }
 
@@ -890,6 +915,7 @@ fn init_gdal_api() -> Result<GdalApi, GdalNativeError> {
             ogr_g_get_y: lib.symbol(c"OGR_G_GetY")?,
             ogr_g_get_z: lib.symbol(c"OGR_G_GetZ")?,
             ogr_g_get_geometry_type: lib.symbol(c"OGR_G_GetGeometryType")?,
+            ogr_g_get_geometry_name: lib.symbol(c"OGR_G_GetGeometryName")?,
             ogr_g_export_to_wkt: lib.symbol(c"OGR_G_ExportToWkt")?,
             ogr_g_transform: lib.symbol(c"OGR_G_Transform")?,
 
@@ -899,6 +925,7 @@ fn init_gdal_api() -> Result<GdalApi, GdalNativeError> {
             gdal_set_raster_offset: OnceLock::new(),
             gdal_get_raster_unit_type: OnceLock::new(),
             gdal_set_raster_unit_type: OnceLock::new(),
+            gdal_contour_generate: OnceLock::new(),
         }
     };
 
@@ -1568,6 +1595,119 @@ impl<'ds> GdalRasterBand<'ds> {
         )
     }
 
+    /// Generates elevation contours from this raster band into `layer` via `GDALContourGenerate`,
+    /// resolving the symbol lazily on first use.
+    ///
+    /// When `fixed_levels` is empty, `interval` must be finite and strictly positive and `base`
+    /// must be finite. When `fixed_levels` is non-empty, all fixed levels must be finite and
+    /// `interval` / `base` must be finite (`interval >= 0.0`). `id_field` and `elev_field` are
+    /// 0-based OGR field indices on `layer` (`None` passes `-1` to omit writing that attribute).
+    #[allow(clippy::too_many_arguments)]
+    pub fn generate_contours(
+        &self,
+        interval: f64,
+        base: f64,
+        fixed_levels: &[f64],
+        nodata: Option<f64>,
+        layer: &mut GdalLayer<'_>,
+        id_field: Option<i32>,
+        elev_field: Option<i32>,
+    ) -> Result<(), GdalNativeError> {
+        if !base.is_finite() {
+            return Err(GdalNativeError::InvalidInput(format!(
+                "contour base must be finite, got {base}"
+            )));
+        }
+        if fixed_levels.is_empty() {
+            if !interval.is_finite() || interval <= 0.0 {
+                return Err(GdalNativeError::InvalidInput(format!(
+                    "contour interval must be finite and positive, got {interval}"
+                )));
+            }
+        } else {
+            if !interval.is_finite() || interval < 0.0 {
+                return Err(GdalNativeError::InvalidInput(format!(
+                    "contour interval must be finite and non-negative when fixed_levels is set, got {interval}"
+                )));
+            }
+            for &lvl in fixed_levels {
+                if !lvl.is_finite() {
+                    return Err(GdalNativeError::InvalidInput(format!(
+                        "contour fixed level must be finite, got {lvl}"
+                    )));
+                }
+            }
+        }
+        let (use_nodata, nodata_val) = match nodata {
+            Some(nd) => {
+                if !nd.is_finite() {
+                    return Err(GdalNativeError::InvalidInput(format!(
+                        "contour nodata value must be finite, got {nd}"
+                    )));
+                }
+                (1_i32, nd)
+            }
+            None => (0_i32, 0.0_f64),
+        };
+        let id_idx = match id_field {
+            Some(idx) if idx < 0 => {
+                return Err(GdalNativeError::InvalidInput(format!(
+                    "contour id_field index must be non-negative, got {idx}"
+                )));
+            }
+            Some(idx) => idx,
+            None => -1,
+        };
+        let elev_idx = match elev_field {
+            Some(idx) if idx < 0 => {
+                return Err(GdalNativeError::InvalidInput(format!(
+                    "contour elev_field index must be non-negative, got {idx}"
+                )));
+            }
+            Some(idx) => idx,
+            None => -1,
+        };
+        let fixed_count = c_int::try_from(fixed_levels.len()).map_err(|_| {
+            GdalNativeError::InvalidInput("contour fixed_levels length exceeds c_int".into())
+        })?;
+        let mut fixed_buf: Vec<f64> = fixed_levels.to_vec();
+        let fixed_ptr = if fixed_buf.is_empty() {
+            null_mut()
+        } else {
+            fixed_buf.as_mut_ptr()
+        };
+
+        let contour_generate = self.api.contour_generate_fn()?;
+        clear_cpl_errors(self.api);
+        // SAFETY: `self.raw` is a valid `GDALRasterBandH`, `layer.raw` is a valid `OGRLayerH`,
+        // `fixed_ptr` is either null (when `fixed_count == 0`) or points to `fixed_count` valid
+        // `f64` values, and `pfnProgress` / `pProgressArg` are null.
+        let rc = unsafe {
+            contour_generate(
+                self.raw.as_ptr(),
+                interval,
+                base,
+                fixed_count,
+                fixed_ptr,
+                use_nodata,
+                nodata_val,
+                layer.raw.as_ptr(),
+                id_idx,
+                elev_idx,
+                None,
+                null_mut(),
+            )
+        };
+        if rc != CE_NONE {
+            return Err(take_cpl_error(
+                self.api,
+                "GDALContourGenerate",
+                format!("contour generation failed (interval={interval}, base={base})"),
+            ));
+        }
+        Ok(())
+    }
+
     /// Bridges this raster band + `geo_transform` into `gis_core::raster::DemGrid`.
     pub fn to_dem_grid(&self, geo_transform: &[f64; 6]) -> Result<DemGrid, GdalNativeError> {
         let cols_i32 = self.x_size();
@@ -1861,28 +2001,148 @@ impl GdalGeometry {
 
     /// Creates a 2D `wkbPolygon` geometry from an exterior ring of `(x, y)` coordinates.
     pub fn polygon_2d(rt: GdalRuntime, ring_pts: &[(f64, f64)]) -> Result<Self, GdalNativeError> {
-        let poly = rt.create_geometry(OgrWkbGeometryType::Polygon)?;
-        let mut ring = rt.create_geometry(OgrWkbGeometryType::LinearRing)?;
-        for &(x, y) in ring_pts {
-            ring.add_point_2d(x, y)?;
+        Self::polygon_2d_with_holes(rt, ring_pts, &[] as &[&[(f64, f64)]])
+    }
+
+    /// Creates a 2D `wkbPolygon` geometry from an exterior ring and zero or more interior hole rings.
+    pub fn polygon_2d_with_holes<R: AsRef<[(f64, f64)]>>(
+        rt: GdalRuntime,
+        exterior: &[(f64, f64)],
+        interiors: &[R],
+    ) -> Result<Self, GdalNativeError> {
+        let mut poly = rt.create_geometry(OgrWkbGeometryType::Polygon)?;
+        let mut ext_ring = rt.create_geometry(OgrWkbGeometryType::LinearRing)?;
+        for &(x, y) in exterior {
+            ext_ring.add_point_2d(x, y)?;
         }
-        // Transfer ownership of `ring` into `poly` via `OGR_G_AddGeometryDirectly`.
-        let ring_owned = ManuallyDrop::new(ring);
-        clear_cpl_errors(poly.api);
-        // SAFETY: Both `poly.raw` and `ring_owned.raw` are valid; ownership transfers on success.
-        let rc = unsafe {
-            (poly.api.ogr_g_add_geometry_directly)(poly.raw.as_ptr(), ring_owned.raw.as_ptr())
-        };
-        if rc != OGRERR_NONE {
-            // Ownership did not transfer on error; destroy `ring_owned` cleanly.
-            drop(ManuallyDrop::into_inner(ring_owned));
-            return Err(take_cpl_error(
-                poly.api,
-                "OGR_G_AddGeometryDirectly",
-                format!("failed to attach polygon ring (ogr_err={rc})"),
-            ));
+        poly.add_geometry(ext_ring)?;
+        for hole in interiors {
+            let mut hole_ring = rt.create_geometry(OgrWkbGeometryType::LinearRing)?;
+            for &(x, y) in hole.as_ref() {
+                hole_ring.add_point_2d(x, y)?;
+            }
+            poly.add_geometry(hole_ring)?;
         }
         Ok(poly)
+    }
+
+    /// Creates a 2D `wkbMultiPoint` geometry from `(x, y)` coordinates.
+    pub fn multipoint_2d(rt: GdalRuntime, pts: &[(f64, f64)]) -> Result<Self, GdalNativeError> {
+        let mut mp = rt.create_geometry(OgrWkbGeometryType::MultiPoint)?;
+        for &(x, y) in pts {
+            let pt = Self::point_2d(rt, x, y)?;
+            mp.add_geometry(pt)?;
+        }
+        Ok(mp)
+    }
+
+    /// Creates a 2D `wkbMultiLineString` geometry from one or more coordinate sequences.
+    pub fn multilinestring_2d<L: AsRef<[(f64, f64)]>>(
+        rt: GdalRuntime,
+        lines: &[L],
+    ) -> Result<Self, GdalNativeError> {
+        let mut mls = rt.create_geometry(OgrWkbGeometryType::MultiLineString)?;
+        for line in lines {
+            let ls = Self::linestring_2d(rt, line.as_ref())?;
+            mls.add_geometry(ls)?;
+        }
+        Ok(mls)
+    }
+
+    /// Creates a 2D `wkbMultiPolygon` geometry from `(exterior, interiors)` polygon definitions.
+    pub fn multipolygon_2d(
+        rt: GdalRuntime,
+        polygons: &[OgrPolygonRings2D],
+    ) -> Result<Self, GdalNativeError> {
+        let mut mp = rt.create_geometry(OgrWkbGeometryType::MultiPolygon)?;
+        for (exterior, interiors) in polygons {
+            let poly = Self::polygon_2d_with_holes(rt, exterior, interiors)?;
+            mp.add_geometry(poly)?;
+        }
+        Ok(mp)
+    }
+
+    /// Builds an owned `GdalGeometry` from a structured [`OgrGeometry2D`].
+    pub fn from_ogr_2d(rt: GdalRuntime, geom: &OgrGeometry2D) -> Result<Self, GdalNativeError> {
+        match geom {
+            OgrGeometry2D::Point((x, y)) => Self::point_2d(rt, *x, *y),
+            OgrGeometry2D::LineString(pts) => Self::linestring_2d(rt, pts),
+            OgrGeometry2D::Polygon {
+                exterior,
+                interiors,
+            } => Self::polygon_2d_with_holes(rt, exterior, interiors),
+            OgrGeometry2D::MultiPoint(pts) => Self::multipoint_2d(rt, pts),
+            OgrGeometry2D::MultiLineString(lines) => Self::multilinestring_2d(rt, lines),
+            OgrGeometry2D::MultiPolygon(polys) => Self::multipolygon_2d(rt, polys),
+        }
+    }
+
+    /// Transfers ownership of `child` into this container geometry (`OGR_G_AddGeometryDirectly`).
+    ///
+    /// Suitable for adding `LinearRing`s to a `Polygon` or member geometries to a `MultiPoint`,
+    /// `MultiLineString`, `MultiPolygon`, or `GeometryCollection`.
+    ///
+    /// Incompatible parent/child geometry types are rejected in Rust with
+    /// [`GdalNativeError::InvalidInput`] before calling GDAL, allowing Rust to drop `child`
+    /// cleanly without leaking. Once `OGR_G_AddGeometryDirectly` is invoked, GDAL takes ownership
+    /// of `child` unconditionally (including destroying it on error), so Rust never drops `child`
+    /// after the FFI call.
+    pub fn add_geometry(&mut self, child: Self) -> Result<(), GdalNativeError> {
+        let (parent_flat, parent_name) = self.flat_type_and_name();
+        let (child_flat, child_name) = child.flat_type_and_name();
+        let child_is_linear_ring = child_name.eq_ignore_ascii_case("LINEARRING");
+
+        let compatible = match parent_flat {
+            // Polygon (2D / 25D / Z / M / ZM) accepts only LinearRing children.
+            // `OGRLinearRing` inherits `OGRLineString::getGeometryType()` (`wkbLineString`), so
+            // `OGRPolygon::isRingCorrectType` distinguishes rings via `OGR_G_GetGeometryName`.
+            3 => child_is_linear_ring,
+            // MultiPoint accepts only Point children.
+            4 => child_flat == 1,
+            // MultiLineString accepts only non-ring LineString children.
+            5 => child_flat == 2 && !child_is_linear_ring,
+            // MultiPolygon accepts only Polygon children.
+            6 => child_flat == 3,
+            // GeometryCollection accepts standalone geometries (not LinearRing / Unknown / None).
+            7 => !child_is_linear_ring && matches!(child_flat, 1..=17),
+            // Non-container geometries (Point, LineString, LinearRing, Unknown, None, ...).
+            _ => false,
+        };
+
+        if !compatible {
+            // `child` is still owned by Rust and drops cleanly on return.
+            return Err(GdalNativeError::InvalidInput(format!(
+                "cannot add child geometry `{child_name}` (flat_type={child_flat}) to `{parent_name}` (flat_type={parent_flat})"
+            )));
+        }
+
+        let child_owned = ManuallyDrop::new(child);
+        clear_cpl_errors(self.api);
+        // SAFETY: Both `self.raw` and `child_owned.raw` are distinct valid `OGRGeometryH` handles.
+        // GDAL's `OGR_G_AddGeometryDirectly` takes ownership of `child_owned` unconditionally:
+        // on success it attaches the child to `self`, and on failure it destroys `child_owned`
+        // internally (`delete poNewSubGeom`), so Rust must never drop `child_owned` afterward.
+        let rc = unsafe {
+            (self.api.ogr_g_add_geometry_directly)(self.raw.as_ptr(), child_owned.raw.as_ptr())
+        };
+        if rc != OGRERR_NONE {
+            return Err(take_cpl_error(
+                self.api,
+                "OGR_G_AddGeometryDirectly",
+                format!("failed to attach child geometry (ogr_err={rc})"),
+            ));
+        }
+        Ok(())
+    }
+
+    fn flat_type_and_name(&self) -> (u32, String) {
+        // SAFETY: `self.raw` is a valid owned `OGRGeometryH`; `OGR_G_GetGeometryName` returns a
+        // borrowed static C string (or null, handled by `cstr_lossy`).
+        unsafe {
+            let raw_ty = (self.api.ogr_g_get_geometry_type)(self.raw.as_ptr());
+            let name = cstr_lossy((self.api.ogr_g_get_geometry_name)(self.raw.as_ptr()));
+            (flatten_wkb_type(raw_ty), name)
+        }
     }
 
     pub fn add_point_2d(&mut self, x: f64, y: f64) -> Result<(), GdalNativeError> {
@@ -2400,10 +2660,18 @@ unsafe fn read_polygon_rings_2d(api: &GdalApi, geom: *mut c_void) -> Option<OgrP
     }
 }
 
+fn flatten_wkb_type(raw: c_int) -> u32 {
+    let stripped = (raw as u32) & !0x8000_0000_u32;
+    if (1000..4000).contains(&stripped) {
+        stripped % 1000
+    } else {
+        stripped
+    }
+}
+
 unsafe fn read_structured_geom_2d(api: &GdalApi, geom: *mut c_void) -> Option<OgrGeometry2D> {
     // SAFETY: Caller guarantees `geom` is a valid non-null `OGRGeometryH`.
-    let raw_type = unsafe { (api.ogr_g_get_geometry_type)(geom) } as u32;
-    let flat_type = (raw_type & !0x8000_0000_u32) % 1000;
+    let flat_type = flatten_wkb_type(unsafe { (api.ogr_g_get_geometry_type)(geom) });
     match flat_type {
         1 => {
             // Point
