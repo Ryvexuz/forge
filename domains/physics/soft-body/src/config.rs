@@ -1,5 +1,7 @@
 use std::fmt::{self, Write as _};
 
+use foundation::json::escape_json_string;
+
 use rigid_body::PhysicsError;
 use scene::character::CharacterError;
 
@@ -266,26 +268,6 @@ fn fmt_f64(v: f64) -> String {
     }
 }
 
-fn json_escape(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 2);
-    out.push('"');
-    for ch in s.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => {
-                let _ = write!(out, "\\u{:04x}", c as u32);
-            }
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-    out
-}
-
 impl PhysicsReport {
     pub fn to_json(&self) -> String {
         let mut s = String::with_capacity(1024);
@@ -337,8 +319,8 @@ impl PhysicsReport {
         );
         let _ = writeln!(
             s,
-            "  \"deterministic_hash\": {},",
-            json_escape(&self.deterministic_hash)
+            "  \"deterministic_hash\": \"{}\",",
+            escape_json_string(&self.deterministic_hash)
         );
         s.push_str("  \"per_panel\": [\n");
         for (i, p) in self.per_panel.iter().enumerate() {
@@ -395,5 +377,49 @@ impl PhysicsReport {
         s.push_str("  ]\n");
         s.push_str("}\n");
         s
+    }
+}
+
+#[cfg(test)]
+mod json_escape_tests {
+    use super::PhysicsReport;
+    use foundation::json::{JsonValue, parse_json};
+
+    fn report(hash: &str) -> PhysicsReport {
+        PhysicsReport {
+            steps: 1,
+            dt: 0.5,
+            substeps: 2,
+            gravity: [0.0, -9.81, 0.0],
+            max_cloth_skin_penetration_m: 0.0,
+            max_hair_skin_penetration_m: 0.0,
+            max_cloth_layer_inversion_m: 0.0,
+            max_joint_limit_violation_rad: 0.0,
+            max_vertex_speed: 0.0,
+            kinetic_energy_initial: 0.0,
+            kinetic_energy_final: 0.0,
+            deterministic_hash: hash.to_owned(),
+            per_panel: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn deterministic_hash_is_escaped_json_string() {
+        let json = report("294f4a06338953a4").to_json();
+        assert!(
+            json.contains("  \"deterministic_hash\": \"294f4a06338953a4\",\n"),
+            "{json}"
+        );
+
+        let json = report("q\"b\\n\nr\rt\t\u{1}é").to_json();
+        assert!(
+            json.contains("  \"deterministic_hash\": \"q\\\"b\\\\n\\nr\\rt\\t\\u0001é\",\n"),
+            "{json}"
+        );
+        let parsed = parse_json(&json).unwrap();
+        assert_eq!(
+            parsed.get("deterministic_hash"),
+            Some(&JsonValue::String("q\"b\\n\nr\rt\t\u{1}é".to_owned()))
+        );
     }
 }

@@ -1,5 +1,6 @@
 //! Headless instance-update benchmark. Timing excludes setup and verification.
 
+use foundation::hash::Fnv1a64Hasher;
 use scene::instance::Instances;
 use std::hint::black_box;
 use std::time::{Duration, Instant};
@@ -54,15 +55,13 @@ fn parse(args: impl IntoIterator<Item = String>) -> Result<Options, String> {
 
 fn checksum(matrices: impl IntoIterator<Item = [f32; 12]>) -> u64 {
     // FNV-1a over every component, in insertion order, including signed zero.
-    let mut hash = 0xcbf29ce484222325_u64;
+    let mut hash = Fnv1a64Hasher::new();
     for matrix in matrices {
         for value in matrix {
-            for byte in value.to_bits().to_le_bytes() {
-                hash = (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3);
-            }
+            hash.update(&value.to_bits().to_le_bytes());
         }
     }
-    hash
+    hash.finish()
 }
 
 fn scalar_checksum(copy: &mut [(f32, f32)], frames: u32) -> u64 {
@@ -231,5 +230,24 @@ mod tests {
         let mut damaged = instances.matrices().to_vec();
         damaged[0][3] = 1.0;
         assert_ne!(checksum(damaged), expected);
+    }
+}
+
+#[cfg(test)]
+mod checksum_tests {
+    use super::checksum;
+
+    /// Pinned from the pre-consolidation inline FNV-1a loop; signed zero stays distinct.
+    #[test]
+    fn checksum_is_unchanged_by_foundation_fnv() {
+        assert_eq!(checksum(std::iter::empty()), 0xcbf2_9ce4_8422_2325);
+        let a = [
+            0.0, -0.0, 1.0, 2.5, -3.75, 1e-30, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0_f32,
+        ];
+        let b = [1.0_f32; 12];
+        assert_eq!(checksum([a, b]), 0x3d0d_2688_6ec1_9b58);
+        let mut c = a;
+        c[1] = 0.0;
+        assert_ne!(checksum([c]), checksum([a]));
     }
 }

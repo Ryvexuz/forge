@@ -243,6 +243,16 @@ fn push_spaces(out: &mut String, count: usize) {
 /// Writes an escaped JSON string literal including surrounding quotes.
 pub fn write_escaped_str(s: &str, out: &mut String) {
     out.push('"');
+    write_escaped_str_contents(s, out);
+    out.push('"');
+}
+
+/// Writes the escaped contents of a JSON string literal, without surrounding quotes.
+///
+/// Escapes `"`, `\\`, `\b`, `\f`, `\n`, `\r` and `\t` by name, other code points below
+/// U+0020 as lower-case `\u00xx`, and passes every other character (including non-ASCII)
+/// through unchanged.
+pub fn write_escaped_str_contents(s: &str, out: &mut String) {
     for ch in s.chars() {
         match ch {
             '"' => out.push_str("\\\""),
@@ -256,7 +266,16 @@ pub fn write_escaped_str(s: &str, out: &mut String) {
             c => out.push(c),
         }
     }
-    out.push('"');
+}
+
+/// Returns `s` escaped as the contents of a JSON string literal, without surrounding quotes.
+///
+/// Same escaping as [`write_escaped_str`]; wrap the result in `"` to form a literal.
+#[must_use]
+pub fn escape_json_string(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    write_escaped_str_contents(s, &mut out);
+    out
 }
 
 /// Parse an RFC-8259 JSON string into a deterministic [`JsonValue`] using default options.

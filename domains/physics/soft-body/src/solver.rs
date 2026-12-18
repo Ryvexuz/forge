@@ -2,6 +2,8 @@ use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
+use foundation::hash::Fnv1a64Hasher;
+
 use mesh_kernel::tangent::compute_corner_tangents;
 use mesh_kernel::vec3::Vec3 as MkVec3;
 use rigid_body::Vec3;
@@ -1040,32 +1042,25 @@ fn max_vertex_speed(
     max_s.max(hair.max_speed())
 }
 
+/// Hashes `v` with signed zero folded to `+0.0`.
 #[inline]
-fn fnv1a_u64(hash: &mut u64, bytes: &[u8]) {
-    const FNV_PRIME: u64 = 0x0000_0100_0000_01B3;
-    for &b in bytes {
-        *hash ^= u64::from(b);
-        *hash = hash.wrapping_mul(FNV_PRIME);
-    }
-}
-
-#[inline]
-fn fnv1a_f32(hash: &mut u64, v: f32) {
+fn fnv1a_f32(hash: &mut Fnv1a64Hasher, v: f32) {
     let bits = if v == 0.0 { 0.0_f32.to_bits() } else { v.to_bits() };
-    fnv1a_u64(hash, &bits.to_le_bytes());
+    hash.update(&bits.to_le_bytes());
 }
 
+/// Hashes `v` with signed zero folded to `+0.0`.
 #[inline]
-fn fnv1a_f64(hash: &mut u64, v: f64) {
+fn fnv1a_f64(hash: &mut Fnv1a64Hasher, v: f64) {
     let bits = if v == 0.0 { 0.0_f64.to_bits() } else { v.to_bits() };
-    fnv1a_u64(hash, &bits.to_le_bytes());
+    hash.update(&bits.to_le_bytes());
 }
 
 pub fn compute_settled_hash(panels: &[SettledPanelSnapshot]) -> String {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    fnv1a_u64(&mut h, &(panels.len() as u64).to_le_bytes());
+    let mut h = Fnv1a64Hasher::new();
+    h.update(&(panels.len() as u64).to_le_bytes());
     for snap in panels {
-        fnv1a_u64(&mut h, &snap.panel_index.to_le_bytes());
+        h.update(&snap.panel_index.to_le_bytes());
         for (pos, rot) in &snap.bone_world_poses {
             for &x in pos {
                 fnv1a_f64(&mut h, x);
@@ -1103,7 +1098,7 @@ pub fn compute_settled_hash(panels: &[SettledPanelSnapshot]) -> String {
             }
         }
     }
-    format!("{h:016x}")
+    format!("{:016x}", h.finish())
 }
 
 /// Simulates all panels in `bundle.turnaround.panels`, stores `SettledPanelSnapshot`s in
@@ -1220,4 +1215,33 @@ pub fn simulate_bundle(
         deterministic_hash,
         per_panel,
     })
+}
+
+#[cfg(test)]
+mod settled_hash_tests {
+    use super::*;
+
+    fn snapshot(panel_index: u32, zero: f32) -> SettledPanelSnapshot {
+        SettledPanelSnapshot {
+            panel_index,
+            bone_world_poses: vec![([0.0, -0.0, 1.25], [0.0, 0.0, 0.0, 1.0])],
+            submesh_positions: vec![vec![[zero, 0.5, -1.5], [2.0, 3.0, 4.0]]],
+            submesh_normals: vec![vec![[0.0, 1.0, 0.0]]],
+            submesh_tangents: vec![vec![[1.0, 0.0, 0.0, -1.0]]],
+            strand_points: vec![vec![[0.125, 0.25, 0.375]], vec![]],
+        }
+    }
+
+    /// Pinned from the pre-consolidation inline FNV-1a helper; it must not move.
+    #[test]
+    fn settled_hash_is_unchanged_by_foundation_fnv() {
+        assert_eq!(compute_settled_hash(&[]), "a8c7f832281a39c5");
+        let panels = [snapshot(0, 0.0), snapshot(3, 7.0)];
+        assert_eq!(compute_settled_hash(&panels), "294f4a06338953a4");
+        // Signed zero is folded before hashing.
+        assert_eq!(
+            compute_settled_hash(&[snapshot(0, -0.0)]),
+            compute_settled_hash(&[snapshot(0, 0.0)])
+        );
+    }
 }

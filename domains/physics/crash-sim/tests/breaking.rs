@@ -309,12 +309,8 @@ fn events_text_format() {
     assert_eq!(events_text(&[]), "");
 }
 
-/// FNV-1a 64 of a byte string (the golden below was taken from the program before nb-35).
-fn fnv(data: &[u8]) -> u64 {
-    data.iter().fold(0xcbf29ce484222325u64, |h, &b| {
-        (h ^ b as u64).wrapping_mul(0x100000001b3)
-    })
-}
+// FNV-1a 64 of a byte string (the golden below was taken from the program before nb-35).
+use foundation::hash::fnv1a64 as fnv;
 
 /// The default cube's CSV is byte-for-byte what it was before breaking existed: 502 lines,
 /// 17067 bytes, FNV-1a 0x76ac6a81de76619f (measured on the nb-34 program).

@@ -9,16 +9,12 @@ use crate::config::{
 use crate::error::CadError;
 use crate::math::{check_finite_f64, within_tol};
 
-pub const FNV1A_64_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
-pub const FNV1A_64_PRIME: u64 = 0x0100_0000_01b3;
+pub const FNV1A_64_OFFSET: u64 = foundation::hash::FNV1A64_OFFSET;
+pub const FNV1A_64_PRIME: u64 = foundation::hash::FNV1A64_PRIME;
 
+/// 64-bit FNV-1a fixture hash; delegates to [`foundation::hash::fnv1a64`].
 pub fn fnv1a_64(bytes: &[u8]) -> u64 {
-    let mut h = FNV1A_64_OFFSET;
-    for &b in bytes {
-        h ^= b as u64;
-        h = h.wrapping_mul(FNV1A_64_PRIME);
-    }
-    h
+    foundation::hash::fnv1a64(bytes)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -395,6 +391,20 @@ fn parse_u64_hex_or_dec(raw: &str, field: &str) -> Result<u64, CadError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// FNV reference vectors (Noll, `test_fnv.c`); the public `fnv1a_64` must keep matching them.
+    #[test]
+    fn fnv1a_64_matches_published_vectors() {
+        assert_eq!(FNV1A_64_OFFSET, 0xcbf2_9ce4_8422_2325);
+        assert_eq!(FNV1A_64_PRIME, 0x100_0000_01b3);
+        assert_eq!(fnv1a_64(b""), 0xcbf2_9ce4_8422_2325);
+        assert_eq!(fnv1a_64(b"a"), 0xaf63_dc4c_8601_ec8c);
+        assert_eq!(fnv1a_64(b"foobar"), 0x8594_4171_f739_67e8);
+        assert_eq!(
+            fnv1a_64(&[0xff, 0x00, 0x80]),
+            foundation::hash::fnv1a64(&[0xff, 0x00, 0x80])
+        );
+    }
 
     #[test]
     fn metric_report_and_interval_comparator_reject_bad_and_non_finite() {
