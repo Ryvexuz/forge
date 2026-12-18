@@ -5,7 +5,8 @@
 //! - [`GeoRaster`] for GeoTIFF / GDAL raster DEM loading, elevation/slope queries,
 //!   reprojection (`GDALWarp`), export, and [`DemGrid`] interop.
 //! - [`CalibratedGeoRaster`] and [`BandCalibration`] for opt-in GDAL band scale/offset/unit
-//!   calibration without mutating raw [`GeoRaster`] samples.
+//!   calibration without mutating raw [`GeoRaster`] samples, plus [`WayProfile`] /
+//!   [`WayProfileSample`] for opt-in OSM way profiling.
 //! - [`GeoVector`] for GeoJSON, GeoPackage (`.gpkg`), OpenStreetMap (`.osm`/`.pbf`),
 //!   and other OGR vector formats with structured geometries and tag/property maps.
 //! - [`CrsTransform`] for owned PROJ 9 coordinate and bounding-box transformations.
@@ -25,6 +26,10 @@ use crate::proj_native::{
     OwnedProjTransform, ProjContext, ProjDirection, ProjGeodesic, ProjNativeError,
 };
 use crate::raster::DemGrid;
+
+mod way_profile;
+
+pub use way_profile::{WayProfile, WayProfileSample};
 
 /// Unified error type for the Broadsword GIS facade.
 #[derive(Debug, Clone, PartialEq, Eq)]
