@@ -29,3 +29,24 @@ The channel test checks a parabolic reference at discrete nodes. The k-epsilon t
 * The pressure Poisson equation is assembled over fluid cells as a symmetric `CsrMatrix` and factored once with `SparseCholeskyFactor`. Each connected fluid region gets one reference cell, or a zero-pressure outflow face. Projection therefore reaches round-off divergence.
 * `step` enforces an advection CFL ≤ 0.8 and an advection-plus-diffusion number ≤ 1, using 4·ν_eff,max to cover the grad-div part of the stress term. A rejected step leaves the state unchanged.
 * Evidence (`tests/turbulent.rs`): the laminar limit (ν_t → 0) reproduces the Poiseuille parabola within 1%. The laminar Re = 100 cavity matches `MacCavity` to 1e-8 and the Ghia samples within 0.03 RMS. With k-ε on, ν_t is positive and finite in every fluid cell. Obstacle flow keeps the maximum cell divergence below 1e-6 (measured about 2e-12). These are verification checks; they do not calibrate the model against turbulent experiments.
+
+## Launder–Spalding wall function (GAP12-01)
+
+`wall::WallTreatment::NoSlip` stays the default, so every existing case keeps the reflected-ghost no-slip behavior described above. `TurbulentFlow::with_wall_treatment(WallTreatment::LaunderSpalding(params))` opts in to a log-law velocity wall function.
+
+* `WallFunctionParams` defaults to κ = 0.41, E = 9.793 and C_mu = 0.09. `validate` rejects non-finite or non-positive constants, and E ≤ e·κ, for which the sublayer line never crosses the log law. `y_plus_crit` solves y⁺ = ln(E y⁺)/κ by Newton iteration (≈ 11.5279 for the defaults), not the hardcoded 11.225, so the wall stress is C0-continuous at the switch.
+* At each wall point u_τk = C_mu^¼ k^½ and y⁺ = u_τk y_p / ν. In the sublayer (y⁺ ≤ y⁺_crit) τ_w = ν u_rel / y_p. In the log layer u⁺ = ln(E y⁺)/κ and τ_w = u_τk u_rel / u⁺. τ_w has the sign of u_rel. u_rel = 0 gives zero stress, and k = 0 gives the sublayer.
+* The momentum predictor replaces the reflected-ghost shear at every wall corner of an active tangential face, including the bottom wall, the moving top wall (relative to the lid speed), closed side walls and obstacle faces. It does not touch open inflow/outflow boundaries, even where `Grid::v_ghost` reflects the inflow ghost. The face k is the mean of the two adjacent fluid cells, and y_p is half a cell.
+* The largest effective wall viscosity τ_w y_p / u_rel is included in the diffusion bound of `step` and `max_stable_dt`.
+* With k-ε, a wall-adjacent cell uses the log-law equilibrium production P_k = |τ_w| u_τk / (κ y_p), taking the largest value over its wall faces, instead of ν_t S². This production is zero in the sublayer. When the velocity follows the log law it equals the wall ε that is already imposed.
+* `TurbulentFlow::wall_diagnostics` reports every wall sample: position, inward normal, y_p, u_rel, k, the applied τ_w and ν_wall,eff, u_τ, y⁺_k, y⁺_τ and u⁺. It also gives sublayer and log-layer counts, the y⁺ range and mean, and the total wall force on the fluid. For `NoSlip` it reports the applied reflected-ghost stress and classifies y⁺ with the default constants for information only.
+* Evidence (`tests/wall_function.rs`):
+  * Root residual: 0.
+  * Continuity across y⁺_crit: below 1e-10.
+  * Sign antisymmetry and invalid-input rejection.
+  * At log-law equilibrium, P_k = ε_wall to 1e-12.
+  * The laminar Poiseuille result is identical to `NoSlip`, with max |Δu| = 0.
+  * The open channel with a moving lid and an obstacle has no samples on the inflow/outflow faces. It has 5/5/3/3 samples on the obstacle sides and lid-relative top-wall velocities.
+  * In the Re_τ = 500 periodic channel, every wall is in the log layer at y⁺ ≈ 31. The wall force balances the body force to 1e-6 (measured 7e-11).
+  * When the wall viscosity dominates, `max_stable_dt` shrinks by 7×.
+* These are consistency checks. They do not calibrate the model against measured turbulent flows.

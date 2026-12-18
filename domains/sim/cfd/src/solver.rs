@@ -371,7 +371,13 @@ pub fn solve_poiseuille_channel(
     neg_dp_dx: f64,
     steps: usize,
 ) -> Result<Vec<f64>, CfdError> {
-    if ny < 4 || !height.is_finite() || height <= 0.0 || !mu.is_finite() || mu <= 0.0 || !neg_dp_dx.is_finite() {
+    if ny < 4
+        || !height.is_finite()
+        || height <= 0.0
+        || !mu.is_finite()
+        || mu <= 0.0
+        || !neg_dp_dx.is_finite()
+    {
         return Err(CfdError::InvalidPhysics("invalid Poiseuille parameters"));
     }
     let dy = height / ny as f64;

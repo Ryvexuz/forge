@@ -27,7 +27,14 @@
 //! gradient of `k` and `epsilon` at walls and obstacle faces, and in every fluid cell next
 //! to a wall `epsilon` is set to its local-equilibrium value
 //! `C_mu^(3/4) k^(3/2) / (kappa y_p)`, where `y_p` is the half-cell distance to the wall.
-//! No log-law velocity wall function is applied.
+//! By default no log-law velocity wall function is applied.
+//!
+//! Opt-in wall function: [`TurbulentFlow::with_wall_treatment`] with
+//! [`WallTreatment::LaunderSpalding`] replaces the reflected-ghost shear stress at every
+//! wall corner of a tangential velocity face (bottom and top walls, closed side walls and
+//! obstacle faces; never the open inflow/outflow boundaries) by the log-law stress of
+//! [`crate::wall`], adds the effective wall viscosity to the time-step bound and uses the
+//! log-law equilibrium production of `k` in wall-adjacent cells.
 //!
 //! Obstacles are a boolean cell mask. Every face touching a solid cell has zero normal
 //! velocity and is never updated.
@@ -38,6 +45,7 @@ use numerics::dense::DVector;
 use numerics::sparse::{CsrMatrix, SparseCholeskyFactor};
 
 use crate::solver::{CfdError, KEpsilonState, flux};
+use crate::wall::{WallDiagnostics, WallFunctionParams, WallPointInput, WallSample, WallTreatment};
 
 /// Left/right (x-direction) boundary treatment. Bottom and top are always no-slip walls.
 #[derive(Debug, Clone, PartialEq)]
@@ -415,6 +423,30 @@ impl Grid {
         ]
     }
 
+    /// Wall corner of the `u` equation: `Some((face row, sign))` when exactly one of the
+    /// rows `cj - 1` and `cj` is a reflected ghost row. `sign` is `+1` for a wall below
+    /// the face and `-1` for a wall above it.
+    fn u_wall_corner(&self, ci: isize, cj: isize) -> Option<(isize, f64)> {
+        match (self.u_ghost(ci, cj - 1), self.u_ghost(ci, cj)) {
+            (true, false) => Some((cj, 1.0)),
+            (false, true) => Some((cj - 1, -1.0)),
+            _ => None,
+        }
+    }
+
+    /// Wall corner of the `v` equation: `Some((face column, sign))` when exactly one of the
+    /// columns `ci - 1` and `ci` is solid next to the corner. `sign` is `+1` for a wall to
+    /// the left. Uses [`Self::cell_solid`], so open inflow/outflow boundaries (which
+    /// [`Self::v_ghost`] reflects or copies) are never walls.
+    fn v_wall_corner(&self, ci: isize, cj: isize) -> Option<(isize, f64)> {
+        let solid_col = |i: isize| self.cell_solid(i, cj - 1) && self.cell_solid(i, cj);
+        match (solid_col(ci - 1), solid_col(ci)) {
+            (true, false) => Some((ci, 1.0)),
+            (false, true) => Some((ci - 1, -1.0)),
+            _ => None,
+        }
+    }
+
     /// Distance from a fluid cell center to the nearest adjacent wall or solid face.
     fn wall_distance(&self, i: isize, j: isize) -> Option<f64> {
         let mut d: Option<f64> = None;
@@ -519,6 +551,20 @@ impl Pressure {
 /// `(k, epsilon, nu_t)` cell fields.
 type KEpsFields = (Vec<f64>, Vec<f64>, Vec<f64>);
 
+/// A wall corner where the momentum predictor sets the tangential shear stress.
+#[derive(Debug, Clone, Copy)]
+struct WallSite {
+    /// `tau_xy` at the corner equals `sign * tau_w(u_rel)`.
+    sign: f64,
+    /// Corner indices.
+    ci: isize,
+    cj: isize,
+    /// `true` for a horizontal wall (`u` equation), `false` for a vertical wall.
+    horizontal: bool,
+    length: f64,
+    input: WallPointInput,
+}
+
 /// Coupled eddy-viscosity Navier-Stokes state.
 pub struct TurbulentFlow {
     grid: Grid,
@@ -534,6 +580,9 @@ pub struct TurbulentFlow {
     eps: Vec<f64>,
     nu_t: Vec<f64>,
     pressure: Pressure,
+    wall: WallTreatment,
+    /// `y+_crit` of the active wall function (unused for `NoSlip`).
+    wall_crit: f64,
 }
 
 impl fmt::Debug for TurbulentFlow {
@@ -545,6 +594,7 @@ impl fmt::Debug for TurbulentFlow {
             .field("ly", &self.ly)
             .field("nu", &self.nu)
             .field("turbulence", &self.turbulence)
+            .field("wall", &self.wall)
             .finish_non_exhaustive()
     }
 }
@@ -685,7 +735,190 @@ impl TurbulentFlow {
             eps,
             nu_t,
             pressure,
+            wall: WallTreatment::NoSlip,
+            wall_crit: 0.0,
         })
+    }
+
+    /// Select the tangential wall treatment. `NoSlip` is the default.
+    pub fn with_wall_treatment(mut self, wall: WallTreatment) -> Result<Self, CfdError> {
+        self.wall_crit = match &wall {
+            WallTreatment::NoSlip => 0.0,
+            WallTreatment::LaunderSpalding(params) => params.y_plus_crit()?,
+        };
+        self.wall = wall;
+        Ok(self)
+    }
+
+    #[must_use]
+    pub fn wall_treatment(&self) -> &WallTreatment {
+        &self.wall
+    }
+
+    fn wall_params(&self) -> Option<&WallFunctionParams> {
+        match &self.wall {
+            WallTreatment::NoSlip => None,
+            WallTreatment::LaunderSpalding(p) => Some(p),
+        }
+    }
+
+    /// Mean `k` of the fluid cells among `a` and `b`.
+    fn face_k(&self, a: (isize, isize), b: (isize, isize)) -> f64 {
+        let g = &self.grid;
+        let (mut sum, mut n) = (0.0, 0.0);
+        for (i, j) in [a, b] {
+            if let Some(c) = g.fluid(i, j) {
+                sum += self.k[c];
+                n += 1.0;
+            }
+        }
+        if n > 0.0 { sum / n } else { 0.0 }
+    }
+
+    /// Wall site of the `u` equation at corner `(ci, cj)`, for an active `u` face.
+    fn u_wall_site(&self, u: &[f64], ci: isize, cj: isize) -> Option<WallSite> {
+        let g = &self.grid;
+        let (fj, sign) = g.u_wall_corner(ci, cj)?;
+        if g.u_kind(ci, fj) != Face::Active {
+            return None;
+        }
+        let ghost_row = if sign > 0.0 { cj - 1 } else { cj };
+        Some(WallSite {
+            sign,
+            ci,
+            cj,
+            horizontal: true,
+            length: g.dx,
+            input: WallPointInput {
+                u_rel: g.u_at(u, ci, fj) - g.wall_speed(ghost_row),
+                y_p: 0.5 * g.dy,
+                k: self.face_k((ci - 1, fj), (ci, fj)),
+                nu: self.nu,
+            },
+        })
+    }
+
+    /// Wall site of the `v` equation at corner `(ci, cj)`, for an active `v` face.
+    fn v_wall_site(&self, v: &[f64], ci: isize, cj: isize) -> Option<WallSite> {
+        let g = &self.grid;
+        let (fi, sign) = g.v_wall_corner(ci, cj)?;
+        if g.mode != XMode::Periodic && (fi < 0 || fi >= g.ni()) {
+            return None;
+        }
+        if g.v_face[g.v_idx(fi, cj)] != Face::Active {
+            return None;
+        }
+        Some(WallSite {
+            sign,
+            ci,
+            cj,
+            horizontal: false,
+            length: g.dy,
+            input: WallPointInput {
+                u_rel: g.v_at(v, fi, cj),
+                y_p: 0.5 * g.dx,
+                k: self.face_k((fi, cj - 1), (fi, cj)),
+                nu: self.nu,
+            },
+        })
+    }
+
+    /// Every wall site of the current velocity field, each counted once.
+    fn wall_sites(&self) -> Vec<WallSite> {
+        let g = &self.grid;
+        let (ni, nj) = (g.ni(), g.nj());
+        let last_u = if g.mode == XMode::Periodic {
+            ni - 1
+        } else {
+            ni
+        };
+        let mut sites = Vec::new();
+        for j in 0..nj {
+            for i in 0..=last_u {
+                if g.u_kind(i, j) == Face::Active {
+                    sites.extend(self.u_wall_site(&self.u, i, j));
+                    sites.extend(self.u_wall_site(&self.u, i, j + 1));
+                }
+            }
+        }
+        for j in 1..nj {
+            for i in 0..ni {
+                if g.v_face[g.v_idx(i, j)] == Face::Active {
+                    sites.extend(self.v_wall_site(&self.v, i, j));
+                    sites.extend(self.v_wall_site(&self.v, i + 1, j));
+                }
+            }
+        }
+        sites
+    }
+
+    /// Largest effective wall viscosity of the active wall function (zero for `NoSlip`).
+    fn max_nu_wall_eff(&self) -> f64 {
+        let Some(params) = self.wall_params() else {
+            return 0.0;
+        };
+        self.wall_sites()
+            .iter()
+            .map(|s| {
+                params
+                    .evaluate_with_crit(&s.input, self.wall_crit)
+                    .nu_wall_eff
+            })
+            .fold(0.0, f64::max)
+    }
+
+    /// Wall shear stress and `y+` at every wall site of the momentum predictor.
+    ///
+    /// For `NoSlip` the samples report the reflected-ghost stress actually applied and
+    /// classify `y+` with default [`WallFunctionParams`] for information only.
+    #[must_use]
+    pub fn wall_diagnostics(&self) -> WallDiagnostics {
+        let g = &self.grid;
+        let (params, crit) = match self.wall_params() {
+            Some(p) => (*p, self.wall_crit),
+            None => {
+                let p = WallFunctionParams::default();
+                (p, p.y_plus_crit().unwrap_or(f64::NAN))
+            }
+        };
+        let samples = self
+            .wall_sites()
+            .into_iter()
+            .map(|s| {
+                let law = params.evaluate_with_crit(&s.input, crit);
+                let (tau_w, nu_wall_eff) = match self.wall {
+                    WallTreatment::LaunderSpalding(_) => (law.tau_w, law.nu_wall_eff),
+                    WallTreatment::NoSlip => (
+                        s.sign
+                            * (self.nu + g.corner_nu_t(&self.nu_t, s.ci, s.cj))
+                            * g.shear(&self.u, &self.v, s.ci, s.cj),
+                        self.nu + g.corner_nu_t(&self.nu_t, s.ci, s.cj),
+                    ),
+                };
+                let u_tau = tau_w.abs().sqrt();
+                WallSample {
+                    x: s.ci as f64 * g.dx,
+                    y: s.cj as f64 * g.dy,
+                    normal: if s.horizontal {
+                        [0.0, s.sign]
+                    } else {
+                        [s.sign, 0.0]
+                    },
+                    length: s.length,
+                    y_p: s.input.y_p,
+                    u_rel: s.input.u_rel,
+                    k: s.input.k,
+                    tau_w,
+                    nu_wall_eff,
+                    u_tau,
+                    y_plus_k: law.y_plus_k,
+                    y_plus_tau: u_tau * s.input.y_p / self.nu,
+                    u_plus: law.u_plus,
+                    log_layer: law.log_layer,
+                }
+            })
+            .collect();
+        WallDiagnostics::from_samples(self.wall, crit, samples)
     }
 
     #[must_use]
@@ -791,7 +1024,7 @@ impl TurbulentFlow {
             TurbulenceModel::Laminar => 1.0,
             TurbulenceModel::KEpsilon(p) => 1.0_f64.max(p.sigma_k.recip()).max(p.sigma_eps.recip()),
         };
-        self.nu + nu_t * scale
+        (self.nu + nu_t * scale).max(self.max_nu_wall_eff())
     }
 
     /// `(advective rate, diffusive rate)` such that the step requires
@@ -855,6 +1088,17 @@ impl TurbulentFlow {
         let nu_e = |i: isize, j: isize| self.nu + g.fluid(i, j).map_or(0.0, |c| nu_t[c]);
         let tau_xy =
             |ci: isize, cj: isize| (self.nu + g.corner_nu_t(nu_t, ci, cj)) * g.shear(u, v, ci, cj);
+        let wall = self.wall_params().map(|p| (p, self.wall_crit));
+        let wall_tau = |site: Option<WallSite>| {
+            let ((p, crit), s) = (wall?, site?);
+            Some(s.sign * p.evaluate_with_crit(&s.input, crit).tau_w)
+        };
+        let tau_xy_u = |ci: isize, cj: isize| {
+            wall_tau(self.u_wall_site(u, ci, cj)).unwrap_or_else(|| tau_xy(ci, cj))
+        };
+        let tau_xy_v = |ci: isize, cj: isize| {
+            wall_tau(self.v_wall_site(v, ci, cj)).unwrap_or_else(|| tau_xy(ci, cj))
+        };
         let [fx, fy] = self.body_force;
         let mut u_star = u.clone();
         let mut v_star = v.clone();
@@ -883,7 +1127,7 @@ impl TurbulentFlow {
                         let tau_e = 2.0 * nu_e(i, j) * (ue - uc) / g.dx;
                         let tau_w = 2.0 * nu_e(i - 1, j) * (uc - uw) / g.dx;
                         let visc =
-                            (tau_e - tau_w) / g.dx + (tau_xy(i, j + 1) - tau_xy(i, j)) / g.dy;
+                            (tau_e - tau_w) / g.dx + (tau_xy_u(i, j + 1) - tau_xy_u(i, j)) / g.dy;
                         u_star[idx] = uc + dt * (visc - du2_dx - duv_dy + fx);
                     }
                 }
@@ -907,7 +1151,7 @@ impl TurbulentFlow {
                 let duv_dx = (flux(ue, vc, ve) - flux(uw, vw, vc)) / g.dx;
                 let tau_n = 2.0 * nu_e(i, j) * (vn - vc) / g.dy;
                 let tau_s = 2.0 * nu_e(i, j - 1) * (vc - vs) / g.dy;
-                let visc = (tau_n - tau_s) / g.dy + (tau_xy(i + 1, j) - tau_xy(i, j)) / g.dx;
+                let visc = (tau_n - tau_s) / g.dy + (tau_xy_v(i + 1, j) - tau_xy_v(i, j)) / g.dx;
                 v_star[idx] = vc + dt * (visc - duv_dx - dv2_dy + fy);
             }
         }
@@ -1027,7 +1271,9 @@ impl TurbulentFlow {
                 };
                 rate
             };
-            let production = tc * g.strain_sq(u, v, i, j);
+            let production = self
+                .wall_production(i, j, uc, vc, kc)
+                .unwrap_or_else(|| tc * g.strain_sq(u, v, i, j));
             let k_explicit = kc + dt * (transport(&self.k, pr.initial_k, pr.sigma_k) + production);
             let k = (k_explicit / (1.0 + dt * ec / kc)).max(pr.k_floor);
             let eps_explicit = ec
@@ -1046,5 +1292,34 @@ impl TurbulentFlow {
             nu_t_new[c] = nu_t;
         }
         Ok((k_new, eps_new, nu_t_new))
+    }
+
+    /// Log-law equilibrium production of `k` in a wall-adjacent fluid cell under the
+    /// wall function: the largest `p_k_wall` over the cell's wall faces, from the
+    /// cell-center tangential velocity. `None` without a wall function or wall face.
+    /// Open inflow/outflow boundaries are not walls.
+    fn wall_production(&self, i: isize, j: isize, uc: f64, vc: f64, k: f64) -> Option<f64> {
+        let params = self.wall_params()?;
+        let g = &self.grid;
+        let mut best: Option<f64> = None;
+        for (di, dj) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+            if !g.cell_solid(i + di, j + dj) {
+                continue;
+            }
+            let (u_rel, y_p) = if dj != 0 {
+                (uc - g.wall_speed(j + dj), 0.5 * g.dy)
+            } else {
+                (vc, 0.5 * g.dx)
+            };
+            let input = WallPointInput {
+                u_rel,
+                y_p,
+                k,
+                nu: self.nu,
+            };
+            let p = params.evaluate_with_crit(&input, self.wall_crit).p_k_wall;
+            best = Some(best.map_or(p, |b: f64| b.max(p)));
+        }
+        best
     }
 }
