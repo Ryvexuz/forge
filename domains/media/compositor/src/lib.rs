@@ -10,6 +10,7 @@ pub mod keyer;
 pub mod mask;
 pub mod nodegraph_bridge;
 pub mod tracker;
+pub mod video_pipeline;
 
 pub use color::{ColorPipeline, ColorPipelineBackend, ColorPipelineSpec};
 pub use config::{CompositorConfig, ConfigError};
@@ -41,4 +42,8 @@ pub use nodegraph_bridge::{
 pub use tracker::{
     Homography, PlanarQuad, PlanarTrackParams, PlanarTrackResult, TrackBox, TrackMatch,
     apply_planar_warp, track_patch_ncc, track_planar_homography,
+};
+pub use video_pipeline::{
+    PlanarTrackBinding, TrackFrameScore, VideoCompConfig, VideoCompError, VideoCompReport,
+    VideoPlateBinding, render_video_comp,
 };
