@@ -2,15 +2,17 @@
 
 use crate::dap_path::dap_path;
 use crate::{
-    DapEvaluateResult, DapStackFrame, DapStoppedBody, DapVariable, LldbDapClient,
-    LldbDapError as Error, LldbDapEvent, StackProfiler, lldb_dap_executable, resolve_lldb_dap_dir,
+    DAP_MAX_ARGUMENT_BYTES, DapEvaluateResult, DapFunctionBreakpoint, DapInitializeCapabilities,
+    DapScope, DapSetVariableResult, DapSourceBreakpoint, DapStackFrame, DapStoppedBody,
+    DapVariable, LldbDapClient, LldbDapError as Error, LldbDapEvent, StackProfiler,
+    lldb_dap_executable, resolve_lldb_dap_dir,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::Read;
-use std::path::{Path, PathBuf};
 #[cfg(windows)]
 use std::path::{Component, Prefix};
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime};
@@ -37,8 +39,11 @@ pub enum DebugState {
 /// trusted local binary that does not launch descendants. This is not a sandbox.
 pub struct RustDebugSession {
     client: Option<LldbDapClient>,
+    scratch_dir: Option<PathBuf>,
     sources: Vec<Source>,
     breakpoints: Vec<Breakpoint>,
+    function_breakpoints: Vec<FunctionBreakpoint>,
+    supports_set_variable: bool,
     state: DebugState,
     profile: BTreeMap<Vec<String>, u64>,
 }
@@ -48,6 +53,16 @@ struct Breakpoint {
     source: usize,
     line: u64,
     id: Option<u64>,
+}
+
+/// A verified function breakpoint: adapter id.
+struct FunctionBreakpoint {
+    id: Option<u64>,
+}
+
+enum BreakpointSpec<'a> {
+    Lines(&'a [u64]),
+    Source(&'a [DapSourceBreakpoint]),
 }
 
 #[derive(Clone, Copy)]
@@ -60,6 +75,7 @@ enum Motion {
 
 const MAX_SOURCES: usize = 16;
 const MAX_LINES_PER_SOURCE: usize = 64;
+const MAX_FUNCTION_BREAKPOINTS: usize = 64;
 const MAX_EXPRESSION: usize = 1024;
 /// Distinct sampled stacks kept per `sample_profile`; later new stacks fold into one bucket.
 const MAX_SAMPLED_STACKS: usize = 4096;
@@ -131,28 +147,119 @@ impl Source {
     }
 }
 
-fn adapter() -> Result<LldbDapClient, Error> {
-    let exe = lldb_dap_executable(&resolve_lldb_dap_dir()?);
-    if !exe.is_file() {
-        return Err(Error::ExecutableNotFound(exe));
+fn validate_argument(field: &str, value: &str) -> Result<(), Error> {
+    if value.is_empty() {
+        return Err(invalid(&format!("{field} must not be empty")));
     }
-    let base = foundation::native::resolve_scratch_dir(Some(Path::new(env!("CARGO_MANIFEST_DIR"))));
-    fs::create_dir_all(&base)?;
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    let dir = loop {
-        let path = base.join(format!(
-            "rust-debug-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
-        match fs::create_dir(&path) {
-            Ok(()) => break path,
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(e.into()),
+    if value.contains('\0') {
+        return Err(invalid(&format!("{field} must not contain NUL")));
+    }
+    if value.len() > DAP_MAX_ARGUMENT_BYTES {
+        return Err(invalid(&format!(
+            "{field} exceeds {DAP_MAX_ARGUMENT_BYTES} bytes"
+        )));
+    }
+    Ok(())
+}
+
+fn find_locals_scope(scopes: Vec<DapScope>) -> Option<DapScope> {
+    scopes
+        .into_iter()
+        .find(|s| s.presentation_hint.as_deref() == Some("locals") || s.name == "Locals")
+}
+
+fn validate_capabilities(
+    caps: &DapInitializeCapabilities,
+    source_breakpoints: &[(&Path, BreakpointSpec<'_>)],
+    function_breakpoints: &[DapFunctionBreakpoint],
+) -> Result<(), Error> {
+    if !caps.supports_configuration_done {
+        return Err(invalid("adapter lacks configurationDone"));
+    }
+    let needs_conditional = source_breakpoints.iter().any(|(_, spec)| match spec {
+        BreakpointSpec::Lines(_) => false,
+        BreakpointSpec::Source(bps) => bps.iter().any(|bp| bp.condition.is_some()),
+    }) || function_breakpoints.iter().any(|bp| bp.condition.is_some());
+    if needs_conditional && !caps.supports_conditional_breakpoints() {
+        return Err(invalid("adapter lacks conditional breakpoints"));
+    }
+    let needs_hit_condition = source_breakpoints.iter().any(|(_, spec)| match spec {
+        BreakpointSpec::Lines(_) => false,
+        BreakpointSpec::Source(bps) => bps.iter().any(|bp| bp.hit_condition.is_some()),
+    }) || function_breakpoints
+        .iter()
+        .any(|bp| bp.hit_condition.is_some());
+    if needs_hit_condition && !caps.supports_hit_conditional_breakpoints() {
+        return Err(invalid("adapter lacks hit-conditional breakpoints"));
+    }
+    let needs_log_points = source_breakpoints.iter().any(|(_, spec)| match spec {
+        BreakpointSpec::Lines(_) => false,
+        BreakpointSpec::Source(bps) => bps.iter().any(|bp| bp.log_message.is_some()),
+    });
+    if needs_log_points && !caps.supports_log_points() {
+        return Err(invalid("adapter lacks logpoints"));
+    }
+    if !function_breakpoints.is_empty() && !caps.supports_function_breakpoints() {
+        return Err(invalid("adapter lacks function breakpoints"));
+    }
+    Ok(())
+}
+
+struct ScratchDirGuard {
+    path: Option<PathBuf>,
+}
+
+impl ScratchDirGuard {
+    fn create() -> Result<Self, Error> {
+        let base =
+            foundation::native::resolve_scratch_dir(Some(Path::new(env!("CARGO_MANIFEST_DIR"))));
+        fs::create_dir_all(&base)?;
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let path = loop {
+            let path = base.join(format!(
+                "rust-debug-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            match fs::create_dir(&path) {
+                Ok(()) => break path,
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e.into()),
+            }
+        };
+        Ok(Self { path: Some(path) })
+    }
+
+    fn path(&self) -> &Path {
+        self.path.as_deref().expect("scratch dir active")
+    }
+
+    fn disarm(mut self) -> PathBuf {
+        self.path.take().expect("scratch dir active")
+    }
+}
+
+impl Drop for ScratchDirGuard {
+    fn drop(&mut self) {
+        if let Some(dir) = self.path.take() {
+            let _ = fs::remove_dir_all(dir);
         }
-    };
-    let mut command = Command::new(&exe);
-    command.env_clear().current_dir(&dir);
+    }
+}
+
+fn adapter() -> Result<(LldbDapClient, PathBuf), Error> {
+    let exe = lldb_dap_executable(&resolve_lldb_dap_dir()?);
+    adapter_for(&exe)
+}
+
+fn adapter_for(exe: &Path) -> Result<(LldbDapClient, PathBuf), Error> {
+    if !exe.is_file() {
+        return Err(Error::ExecutableNotFound(exe.to_path_buf()));
+    }
+    let guard = ScratchDirGuard::create()?;
+    let dir = guard.path();
+    let mut command = Command::new(exe);
+    command.env_clear().current_dir(dir);
     for key in [
         "SystemRoot",
         "WINDIR",
@@ -173,7 +280,7 @@ fn adapter() -> Result<LldbDapClient, Error> {
         "TMP",
         "TMPDIR",
     ] {
-        command.env(key, &dir);
+        command.env(key, dir);
     }
     let mut search = vec![exe.parent().expect("adapter bin").to_owned()];
     if let Some(root) = std::env::var_os("SystemRoot") {
@@ -183,7 +290,8 @@ fn adapter() -> Result<LldbDapClient, Error> {
         "PATH",
         std::env::join_paths(search).map_err(|_| invalid("bad adapter path"))?,
     );
-    LldbDapClient::spawn_configured(command, true)
+    let client = LldbDapClient::spawn_configured(command, true)?;
+    Ok((client, guard.disarm()))
 }
 
 impl RustDebugSession {
@@ -231,9 +339,109 @@ impl RustDebugSession {
                 "expected 1 to 16 sources with 1 to 64 breakpoint lines each",
             ));
         }
+        let specs: Vec<(&Path, BreakpointSpec<'_>)> = breakpoints
+            .iter()
+            .map(|&(path, lines)| (path, BreakpointSpec::Lines(lines)))
+            .collect();
+        Self::launch_session(program, &specs, &[], None, timeout)
+    }
+
+    /// Like [`Self::launch_with_breakpoints`], accepting [`DapSourceBreakpoint`] entries
+    /// (with optional column, condition, hit condition and logpoint message) and
+    /// [`DapFunctionBreakpoint`] entries.
+    ///
+    /// Fails closed before launching the target if the adapter's
+    /// [`DapInitializeCapabilities`] do not advertise every requested feature
+    /// (`supportsConditionalBreakpoints`, `supportsHitConditionalBreakpoints`,
+    /// `supportsLogPoints`, `supportsFunctionBreakpoints`).
+    pub fn launch_with_source_and_function_breakpoints(
+        program: &Path,
+        source_breakpoints: &[(&Path, &[DapSourceBreakpoint])],
+        function_breakpoints: &[DapFunctionBreakpoint],
+        timeout: Duration,
+    ) -> Result<Self, Error> {
+        let specs: Vec<(&Path, BreakpointSpec<'_>)> = source_breakpoints
+            .iter()
+            .map(|&(path, bps)| (path, BreakpointSpec::Source(bps)))
+            .collect();
+        Self::launch_session(program, &specs, function_breakpoints, None, timeout)
+    }
+
+    /// Like [`Self::launch_with_source_and_function_breakpoints`], spawning `adapter_exe`
+    /// instead of resolving `lldb-dap` through [`resolve_lldb_dap_dir`].
+    ///
+    /// The adapter runs with an allowlisted environment, `current_dir` set to a fresh
+    /// scratch directory, and `PATH` containing only `adapter_exe`'s parent directory
+    /// (plus `%SystemRoot%\System32` on Windows).
+    pub fn launch_with_source_and_function_breakpoints_with_adapter(
+        program: &Path,
+        source_breakpoints: &[(&Path, &[DapSourceBreakpoint])],
+        function_breakpoints: &[DapFunctionBreakpoint],
+        adapter_exe: &Path,
+        timeout: Duration,
+    ) -> Result<Self, Error> {
+        let specs: Vec<(&Path, BreakpointSpec<'_>)> = source_breakpoints
+            .iter()
+            .map(|&(path, bps)| (path, BreakpointSpec::Source(bps)))
+            .collect();
+        Self::launch_session(
+            program,
+            &specs,
+            function_breakpoints,
+            Some(adapter_exe),
+            timeout,
+        )
+    }
+
+    fn launch_session(
+        program: &Path,
+        source_breakpoints: &[(&Path, BreakpointSpec<'_>)],
+        function_breakpoints: &[DapFunctionBreakpoint],
+        adapter_exe: Option<&Path>,
+        timeout: Duration,
+    ) -> Result<Self, Error> {
+        if timeout.is_zero() || timeout > Duration::from_secs(60) {
+            return Err(invalid("expected a positive timeout up to 60s"));
+        }
+        if source_breakpoints.len() > MAX_SOURCES
+            || (source_breakpoints.is_empty() && function_breakpoints.is_empty())
+            || source_breakpoints.iter().any(|(_, spec)| match spec {
+                BreakpointSpec::Lines(lines) => {
+                    lines.is_empty() || lines.len() > MAX_LINES_PER_SOURCE
+                }
+                BreakpointSpec::Source(bps) => {
+                    bps.len() > MAX_LINES_PER_SOURCE
+                        || (bps.is_empty() && function_breakpoints.is_empty())
+                }
+            })
+        {
+            return Err(invalid(
+                "expected up to 16 sources with up to 64 breakpoints each, and at least one source or function breakpoint",
+            ));
+        }
+        if function_breakpoints.len() > MAX_FUNCTION_BREAKPOINTS {
+            return Err(invalid("expected at most 64 function breakpoints"));
+        }
+        for (_, spec) in source_breakpoints {
+            if let BreakpointSpec::Source(bps) = spec {
+                for bp in *bps {
+                    if bp.line == 0 {
+                        return Err(invalid("source breakpoint line must be non-zero"));
+                    }
+                    if bp.column == Some(0) {
+                        return Err(invalid("source breakpoint column must be non-zero"));
+                    }
+                }
+            }
+        }
+        for bp in function_breakpoints {
+            validate_argument("function breakpoint name", &bp.name)?;
+        }
+
         let program = local_file(program)?;
-        let mut selected: Vec<(PathBuf, &[u64])> = Vec::with_capacity(breakpoints.len());
-        for &(source, lines) in breakpoints {
+        let mut selected: Vec<(PathBuf, &BreakpointSpec<'_>)> =
+            Vec::with_capacity(source_breakpoints.len());
+        for (source, spec) in source_breakpoints {
             let path = local_file(source)?;
             if path.extension().is_none_or(|s| s != "rs") {
                 return Err(invalid("expected Rust source"));
@@ -241,10 +449,25 @@ impl RustDebugSession {
             if selected.iter().any(|(p, _)| *p == path) {
                 return Err(invalid("duplicate source"));
             }
-            if lines.iter().collect::<BTreeSet<_>>().len() != lines.len() {
-                return Err(invalid("duplicate breakpoint line"));
+            match spec {
+                BreakpointSpec::Lines(lines) => {
+                    if lines.iter().collect::<BTreeSet<_>>().len() != lines.len() {
+                        return Err(invalid("duplicate breakpoint line"));
+                    }
+                }
+                BreakpointSpec::Source(bps) => {
+                    if bps
+                        .iter()
+                        .map(|bp| (bp.line, bp.column))
+                        .collect::<BTreeSet<_>>()
+                        .len()
+                        != bps.len()
+                    {
+                        return Err(invalid("duplicate breakpoint line"));
+                    }
+                }
             }
-            selected.push((path, lines));
+            selected.push((path, spec));
         }
         #[cfg(windows)]
         if program
@@ -277,57 +500,121 @@ impl RustDebugSession {
                 "source is newer than the debug build, rebuild first",
             ));
         }
-        let mut client = adapter()?;
+        let (mut client, scratch_dir) = match adapter_exe {
+            Some(exe) => adapter_for(exe)?,
+            None => adapter()?,
+        };
         client.set_timeout(timeout);
         let mut session = Self {
             client: Some(client),
+            scratch_dir: Some(scratch_dir),
             sources,
             breakpoints: Vec::new(),
+            function_breakpoints: Vec::new(),
+            supports_set_variable: false,
             state: DebugState::Closed,
             profile: BTreeMap::new(),
         };
+        let caps = session.client.as_mut().expect("new adapter").initialize()?;
+        validate_capabilities(&caps, source_breakpoints, function_breakpoints)?;
+        session.supports_set_variable = caps.supports_set_variable();
         let client = session.client.as_mut().expect("new adapter");
-        if !client.initialize()?.supports_configuration_done {
-            return Err(invalid("adapter lacks configurationDone"));
-        }
         client.launch(&program, false)?;
-        for (index, (source, (_, lines))) in session.sources.iter().zip(&selected).enumerate() {
-            let wanted: Vec<u32> = lines.iter().map(|&line| line as u32).collect();
-            let points = client.set_breakpoints(&source.path, &wanted)?;
-            if points.len() != lines.len() {
-                return Err(invalid(if breakpoints.len() == 1 && lines.len() == 1 {
-                    "expected one breakpoint"
-                } else {
-                    "expected one breakpoint per line"
-                }));
-            }
-            for (bp, &line) in points.iter().zip(lines.iter()) {
-                if !bp.verified
-                    || bp.line != Some(line)
-                    || !source.matches(bp.source_path.as_deref())
-                {
-                    return Err(invalid("unverified or relocated breakpoint"));
+        for (index, (source, (_, spec))) in session.sources.iter().zip(&selected).enumerate() {
+            match *spec {
+                BreakpointSpec::Lines(lines) => {
+                    let wanted: Vec<u32> = lines.iter().map(|&line| line as u32).collect();
+                    let points = client.set_breakpoints(&source.path, &wanted)?;
+                    if points.len() != lines.len() {
+                        return Err(invalid(
+                            if source_breakpoints.len() == 1 && lines.len() == 1 {
+                                "expected one breakpoint"
+                            } else {
+                                "expected one breakpoint per line"
+                            },
+                        ));
+                    }
+                    for (bp, &line) in points.iter().zip(lines.iter()) {
+                        if !bp.verified
+                            || bp.line != Some(line)
+                            || !source.matches(bp.source_path.as_deref())
+                        {
+                            return Err(invalid("unverified or relocated breakpoint"));
+                        }
+                        session.breakpoints.push(Breakpoint {
+                            source: index,
+                            line,
+                            id: bp.id,
+                        });
+                    }
                 }
-                session.breakpoints.push(Breakpoint {
-                    source: index,
-                    line,
-                    id: bp.id,
-                });
+                BreakpointSpec::Source(bps) => {
+                    if bps.is_empty() {
+                        continue;
+                    }
+                    let points = client.set_source_breakpoints(&source.path, bps)?;
+                    if points.len() != bps.len() {
+                        return Err(invalid(
+                            if source_breakpoints.len() == 1 && bps.len() == 1 {
+                                "expected one breakpoint"
+                            } else {
+                                "expected one breakpoint per line"
+                            },
+                        ));
+                    }
+                    for (bp, wanted) in points.iter().zip(bps.iter()) {
+                        let line = u64::from(wanted.line);
+                        if !bp.verified
+                            || bp.line != Some(line)
+                            || !source.matches(bp.source_path.as_deref())
+                        {
+                            return Err(invalid("unverified or relocated breakpoint"));
+                        }
+                        session.breakpoints.push(Breakpoint {
+                            source: index,
+                            line,
+                            id: bp.id,
+                        });
+                    }
+                }
+            }
+        }
+        if !function_breakpoints.is_empty() {
+            let points = client.set_function_breakpoints(function_breakpoints)?;
+            if points.len() != function_breakpoints.len() {
+                return Err(invalid("expected one breakpoint per function"));
+            }
+            for bp in &points {
+                if !bp.verified {
+                    return Err(invalid("unverified function breakpoint"));
+                }
+                session
+                    .function_breakpoints
+                    .push(FunctionBreakpoint { id: bp.id });
             }
         }
         client.configuration_done()?;
         let hit = client.wait_for_stopped(timeout)?;
+        let matched_source_bp = session
+            .breakpoints
+            .iter()
+            .any(|bp| bp.id.is_some_and(|id| hit.hit_breakpoint_ids.contains(&id)));
+        let matched_fn_bp = session
+            .function_breakpoints
+            .iter()
+            .any(|bp| bp.id.is_some_and(|id| hit.hit_breakpoint_ids.contains(&id)));
         if hit.reason != "breakpoint"
-            || (!hit.hit_breakpoint_ids.is_empty()
-                && !session
-                    .breakpoints
-                    .iter()
-                    .any(|bp| bp.id.is_some_and(|id| hit.hit_breakpoint_ids.contains(&id))))
+            || (!hit.hit_breakpoint_ids.is_empty() && !matched_source_bp && !matched_fn_bp)
         {
             return Err(invalid("unexpected initial stop"));
         }
         session.observe(hit, true)?;
         Ok(session)
+    }
+
+    /// Scratch working directory allocated for the active adapter, if still present.
+    pub fn scratch_dir(&self) -> Option<&Path> {
+        self.scratch_dir.as_deref()
     }
 
     /// Canonical paths of the selected sources, in launch order.
@@ -376,13 +663,20 @@ impl RustDebugSession {
             .expect("live adapter")
             .stack_trace(thread_id)?;
         let top = frames.first().ok_or_else(|| invalid("empty stack"))?;
+        let hit_fn_bp = self
+            .function_breakpoints
+            .iter()
+            .any(|bp| bp.id.is_some_and(|id| hit.hit_breakpoint_ids.contains(&id)));
         let index = self.source_index(top.source.as_ref().and_then(|s| s.path.as_deref()));
         let outside = match index {
             _ if paused && !at_breakpoint => false,
+            None if self.sources.is_empty() && !self.function_breakpoints.is_empty() => false,
+            None if at_breakpoint && hit_fn_bp => false,
             None => true,
             Some(_) if top.line == 0 => true,
             Some(index) => {
                 at_breakpoint
+                    && !hit_fn_bp
                     && !self
                         .breakpoints
                         .iter()
@@ -396,10 +690,7 @@ impl RustDebugSession {
             return Err(invalid("stack exceeds 256 frames or 16 KiB of names"));
         }
         let client = self.client.as_mut().expect("live adapter");
-        let scope = client
-            .scopes(top.id)?
-            .into_iter()
-            .find(|s| s.presentation_hint.as_deref() == Some("locals") || s.name == "Locals");
+        let scope = find_locals_scope(client.scopes(top.id)?);
         let locals = match scope {
             Some(scope) => client.variables(scope.variables_reference)?,
             None if paused => Vec::new(),
@@ -463,6 +754,66 @@ impl RustDebugSession {
             && !matches!(e, Error::AdapterError { .. })
         {
             let _ = self.close();
+        }
+        result
+    }
+
+    /// Assigns `value` to variable `name` in the top frame's `Locals` scope (DAP
+    /// `setVariable`). Fails closed if the adapter did not advertise `supportsSetVariable`.
+    /// An adapter error (for example a missing variable or rejected value) is returned and
+    /// the session stays stopped. Any other adapter failure closes the session.
+    pub fn set_variable(&mut self, name: &str, value: &str) -> Result<DapSetVariableResult, Error> {
+        let DebugState::Stopped(stop) = &self.state else {
+            return Err(invalid("target is not stopped"));
+        };
+        if !self.supports_set_variable {
+            return Err(invalid("adapter lacks setVariable"));
+        }
+        validate_argument("variable name", name)?;
+        validate_argument("variable value", value)?;
+        let top_frame_id = stop
+            .frames
+            .first()
+            .ok_or_else(|| invalid("empty stack"))?
+            .id;
+        let scopes_result = self
+            .client
+            .as_mut()
+            .expect("live adapter")
+            .scopes(top_frame_id);
+        let scopes = match scopes_result {
+            Ok(scopes) => scopes,
+            Err(e) => {
+                if !matches!(e, Error::AdapterError { .. }) {
+                    let _ = self.close();
+                }
+                return Err(e);
+            }
+        };
+        let Some(scope) = find_locals_scope(scopes).filter(|s| s.variables_reference != 0) else {
+            return Err(invalid("missing locals scope"));
+        };
+        let result = self.client.as_mut().expect("live adapter").set_variable(
+            scope.variables_reference,
+            name,
+            value,
+        );
+        match &result {
+            Ok(updated) => {
+                if let DebugState::Stopped(stop) = &mut self.state
+                    && let Some(local) = stop.locals.iter_mut().find(|v| v.name == name)
+                {
+                    local.value = updated.value.clone();
+                    if updated.var_type.is_some() {
+                        local.var_type = updated.var_type.clone();
+                    }
+                    local.variables_reference = updated.variables_reference;
+                }
+            }
+            Err(e) if !matches!(e, Error::AdapterError { .. }) => {
+                let _ = self.close();
+            }
+            Err(_) => {}
         }
         result
     }
@@ -634,11 +985,18 @@ impl RustDebugSession {
     /// Idempotent. A failed active operation closes the session. Launch anew to recover.
     pub fn close(&mut self) -> Result<(), Error> {
         self.state = DebugState::Closed;
-        if let Some(mut client) = self.client.take() {
+        let disconnect_result = if let Some(mut client) = self.client.take() {
             client.set_timeout(Duration::from_millis(500));
-            client.disconnect(true)?;
+            let res = client.disconnect(true);
+            drop(client);
+            res
+        } else {
+            Ok(())
+        };
+        if let Some(dir) = self.scratch_dir.take() {
+            let _ = fs::remove_dir_all(dir);
         }
-        Ok(())
+        disconnect_result
     }
 }
 
