@@ -6,6 +6,7 @@ pub mod effect;
 pub mod format;
 pub mod graph;
 pub mod midi;
+pub mod pdc;
 pub mod plugin;
 pub mod processor;
 pub mod sink;
