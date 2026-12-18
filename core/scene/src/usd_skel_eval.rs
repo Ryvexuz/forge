@@ -13,7 +13,12 @@
 //! - The skeleton-space point is then deformed by the mesh's remapped `skinning_transforms_f64`
 //!   (`S(t) * B^-1`) using either Linear Blend Skinning (`classicLinear`) or hemisphere-aligned
 //!   Dual Quaternion Skinning (`dualQuaternion`).
-//! - Output positions live in skeleton space.
+//! - [`evaluate_skinned_mesh`] outputs **skeleton-space** positions and normals for skinned meshes
+//!   (and **mesh-local** rest positions and normals for unskinned meshes).
+//! - [`evaluate_skinned_scene`] converts each skinned mesh's skeleton-space positions back into
+//!   **mesh-local** space via `inverse(mesh_prim.world_transform_f64) *
+//!   skeleton_prim.world_transform_f64 * p`, so composing with the [`Scene`] node hierarchy yields
+//!   world-space deformed positions (`skeleton_prim.world_transform_f64 * p_skel`).
 
 use crate::openusd_bridge::{OpenUsdError, UsdMesh, UsdSkeletonData, UsdSkinnedMeshBinding};
 use crate::scene::Scene;
@@ -60,9 +65,17 @@ impl Default for UsdSkelEvalOptions {
 /// Deformed geometry and diagnostics returned by [`evaluate_skinned_mesh`].
 #[derive(Clone, Debug, PartialEq)]
 pub struct SkinnedMeshResult {
-    /// Deformed vertex positions in skeleton space (or rest-pose points if the mesh is unskinned).
+    /// Evaluated vertex positions.
+    ///
+    /// - For skinned meshes (matching an entry in `scene.skinned_bindings`), positions are in
+    ///   **skeleton space** (matching Pixar OpenUSD's `UsdSkelSkinPoints`; transform by
+    ///   `skeleton_prim.world_transform_f64` to obtain world-space positions).
+    /// - For unskinned meshes (no binding), positions are the mesh's **mesh-local** rest points
+    ///   (`mesh.points`).
     pub positions: Vec<[f32; 3]>,
-    /// Recomputed area-weighted unit vertex normals derived from `positions` and `triangle_indices`.
+    /// Recomputed area-weighted unit vertex normals derived from `positions` and
+    /// `triangle_indices`, in the same coordinate space as `positions` (skeleton space for
+    /// skinned meshes; mesh-local space for unskinned meshes).
     pub normals: Vec<[f32; 3]>,
     /// Blend shapes declared on the mesh's `UsdSkelBindingAPI` that were not applied because
     /// `UsdRenderScene` does not carry extracted `UsdSkelBlendShape` vertex-offset deltas.
@@ -77,9 +90,15 @@ enum ResolvedMethod {
 
 /// Evaluate skeletal skinning for a single mesh prim in `scene` at `time_code`.
 ///
-/// If `mesh_path` refers to an existing mesh in `scene.meshes` without a matching entry in
-/// `scene.skinned_bindings`, its rest-pose positions and recomputed area-weighted normals are
-/// returned with an empty `unapplied_blend_shapes` list.
+/// # Coordinate Spaces
+///
+/// - When `mesh_path` has a matching entry in `scene.skinned_bindings`, returned `positions` and
+///   `normals` are in **skeleton space** (matching Pixar OpenUSD's `UsdSkelSkinPoints`).
+/// - When `mesh_path` refers to an existing mesh in `scene.meshes` without a binding, its
+///   **mesh-local** rest-pose positions and recomputed area-weighted normals are returned with an
+///   empty `unapplied_blend_shapes` list.
+/// - Use [`evaluate_skinned_scene`] when you need all meshes in **mesh-local** space ready for
+///   composition with [`Scene::hierarchy`].
 ///
 /// # Errors
 ///
@@ -124,12 +143,17 @@ pub fn evaluate_skinned_mesh(
 /// Convert `scene` into a Broadsword [`Scene`] with all skinned meshes evaluated at `time_code`.
 ///
 /// Unskinned meshes, triangle indices, and scene hierarchy are preserved identically to
-/// [`UsdRenderScene::to_scene`], while skinned meshes receive their deformed `positions`.
+/// [`UsdRenderScene::to_scene`], while each skinned mesh's skeleton-space deformed points are
+/// converted into **mesh-local** space via
+/// `inverse(mesh_prim.world_transform_f64) * skeleton_prim.world_transform_f64 * p`, so that
+/// applying the [`Scene`] node's world transform yields the world-space skinned positions.
 ///
 /// # Errors
 ///
 /// Returns [`UsdBackendError`] under the same conditions as [`evaluate_skinned_mesh`] and
-/// [`UsdRenderScene::to_scene`].
+/// [`UsdRenderScene::to_scene`], and also fails closed if a skinned mesh's bound skeleton prim is
+/// missing from `scene.prims`, if the mesh or skeleton `world_transform_f64` is non-finite, or if
+/// the mesh's `world_transform_f64` is singular (non-invertible).
 pub fn evaluate_skinned_scene(
     scene: &UsdRenderScene,
     time_code: f64,
@@ -145,9 +169,9 @@ pub fn evaluate_skinned_scene(
 
     let mut mesh_idx = 0usize;
     for usd_mesh in &scene.meshes {
-        if !prim_paths.contains_key(usd_mesh.path.as_str()) {
+        let Some(&mesh_prim_idx) = prim_paths.get(usd_mesh.path.as_str()) else {
             continue;
-        }
+        };
         if let Some(binding) = scene
             .skinned_bindings
             .iter()
@@ -155,11 +179,78 @@ pub fn evaluate_skinned_scene(
         {
             validate_mesh_geometry(usd_mesh)?;
             let evaluated = evaluate_bound_mesh(scene, usd_mesh, binding, time_code, options)?;
-            out.meshes[mesh_idx].positions = evaluated.positions;
+            let skel_path = binding.skeleton_path.as_deref().ok_or_else(|| {
+                schema_err(format!(
+                    "skinned mesh '{}' has no bound skeleton_path",
+                    usd_mesh.path
+                ))
+            })?;
+            let skel_prim_idx = prim_paths.get(skel_path).copied().ok_or_else(|| {
+                invalid_path(format!(
+                    "bound skeleton prim '{skel_path}' for mesh '{}' not found in scene.prims",
+                    usd_mesh.path
+                ))
+            })?;
+            let skel_to_mesh_local = compute_skel_to_mesh_local(
+                &scene.prims[mesh_prim_idx].world_transform_f64,
+                &scene.prims[skel_prim_idx].world_transform_f64,
+                &usd_mesh.path,
+                skel_path,
+            )?;
+            out.meshes[mesh_idx].positions =
+                transform_positions_f64(&skel_to_mesh_local, &evaluated.positions, &usd_mesh.path)?;
         }
         mesh_idx += 1;
     }
 
+    Ok(out)
+}
+
+fn compute_skel_to_mesh_local(
+    mesh_world_rows: &[[f64; 4]; 4],
+    skel_world_rows: &[[f64; 4]; 4],
+    mesh_path: &str,
+    skel_path: &str,
+) -> Result<[[f64; 4]; 4], UsdBackendError> {
+    validate_mat4_finite(
+        mesh_world_rows,
+        &format!("mesh prim '{mesh_path}' world_transform_f64"),
+    )?;
+    validate_mat4_finite(
+        skel_world_rows,
+        &format!("skeleton prim '{skel_path}' world_transform_f64"),
+    )?;
+    let mesh_world = DMat4::from_rows(*mesh_world_rows);
+    let inv_mesh_world = mesh_world.inverse().ok_or_else(|| {
+        schema_err(format!(
+            "mesh prim '{mesh_path}' world_transform_f64 is singular (non-invertible)"
+        ))
+    })?;
+    let skel_world = DMat4::from_rows(*skel_world_rows);
+    let skel_to_mesh_local = (inv_mesh_world * skel_world).to_rows();
+    validate_mat4_finite(
+        &skel_to_mesh_local,
+        &format!("skeleton-to-mesh transform for '{mesh_path}'"),
+    )?;
+    Ok(skel_to_mesh_local)
+}
+
+fn transform_positions_f64(
+    m: &[[f64; 4]; 4],
+    positions: &[[f32; 3]],
+    mesh_path: &str,
+) -> Result<Vec<[f32; 3]>, UsdBackendError> {
+    let mut out = Vec::with_capacity(positions.len());
+    for (vi, &p) in positions.iter().enumerate() {
+        let q = transform_point_f64(m, p);
+        let q_f32 = [q.x as f32, q.y as f32, q.z as f32];
+        if !q_f32[0].is_finite() || !q_f32[1].is_finite() || !q_f32[2].is_finite() {
+            return Err(schema_err(format!(
+                "mesh '{mesh_path}' vertex {vi} produced non-finite mesh-local position {q_f32:?}"
+            )));
+        }
+        out.push(q_f32);
+    }
     Ok(out)
 }
 
@@ -478,7 +569,7 @@ fn try_interpolate_via_local(
             &skeleton.parent_indices,
             &inv_bind,
         )?;
-        if !mat4_slices_close(&check0, &lower.skinning_transforms_f64, 1e-2) {
+        if !mat4_slices_close(&check0, &lower.skinning_transforms_f64, 1e-4, 1e-5) {
             return None;
         }
     }
@@ -488,7 +579,7 @@ fn try_interpolate_via_local(
             &skeleton.parent_indices,
             &inv_bind,
         )?;
-        if !mat4_slices_close(&check1, &upper.skinning_transforms_f64, 1e-2) {
+        if !mat4_slices_close(&check1, &upper.skinning_transforms_f64, 1e-4, 1e-5) {
             return None;
         }
     }
@@ -566,13 +657,41 @@ fn invert_all_mat4(mats: &[[[f64; 4]; 4]]) -> Option<Vec<DMat4>> {
         .collect()
 }
 
-fn mat4_slices_close(a: &[[[f64; 4]; 4]], b: &[[[f64; 4]; 4]], eps: f64) -> bool {
+fn mat4_slices_close(
+    a: &[[[f64; 4]; 4]],
+    b: &[[[f64; 4]; 4]],
+    rel_tol: f64,
+    abs_floor: f64,
+) -> bool {
     if a.len() != b.len() {
         return false;
     }
-    a.iter()
-        .zip(b)
-        .all(|(ma, mb)| (0..4).all(|r| (0..4).all(|c| (ma[r][c] - mb[r][c]).abs() <= eps)))
+    a.iter().zip(b).all(|(ma, mb)| {
+        let mut linear_scale = 0.0_f64;
+        let mut full_scale = 0.0_f64;
+        for r in 0..4 {
+            for c in 0..4 {
+                let va = ma[r][c];
+                let vb = mb[r][c];
+                if !va.is_finite() || !vb.is_finite() {
+                    return false;
+                }
+                let mag = va.abs().max(vb.abs());
+                full_scale = full_scale.max(mag);
+                if r < 3 && c < 3 {
+                    linear_scale = linear_scale.max(mag);
+                }
+            }
+        }
+        let linear_tol = abs_floor.max(rel_tol * linear_scale);
+        let full_tol = abs_floor.max(rel_tol * full_scale);
+        (0..4).all(|r| {
+            (0..4).all(|c| {
+                let tol = if r < 3 && c < 3 { linear_tol } else { full_tol };
+                (ma[r][c] - mb[r][c]).abs() <= tol
+            })
+        })
+    })
 }
 
 fn remap_skinning_transforms(
@@ -585,8 +704,23 @@ fn remap_skinning_transforms(
     let target_order = match binding_joint_order {
         Some(order) if !order.is_empty() => order,
         _ => {
-            if skeleton.joints.is_empty() || source_joint_order == skeleton.joints.as_slice() {
+            if source_joint_order == skeleton.joints.as_slice() {
+                if raw_skinning.len() != skeleton.joints.len() {
+                    return Err(schema_err(format!(
+                        "skeleton '{}' skinning transforms length {} does not match skeleton joints length {} for mesh '{mesh_path}'",
+                        skeleton.path,
+                        raw_skinning.len(),
+                        skeleton.joints.len(),
+                    )));
+                }
                 return Ok(raw_skinning.to_vec());
+            }
+            if skeleton.joints.is_empty() {
+                return Err(schema_err(format!(
+                    "skeleton '{}' has empty joints list while skinning transforms length is {} for mesh '{mesh_path}'",
+                    skeleton.path,
+                    raw_skinning.len(),
+                )));
             }
             skeleton.joints.as_slice()
         }
@@ -1286,5 +1420,96 @@ mod tests {
             mid_a.approx_eq_rotation(mid_b, 1e-12),
             "mid_a={mid_a:?} mid_b={mid_b:?}"
         );
+    }
+
+    #[test]
+    fn try_interpolate_via_local_falls_back_when_local_disagrees_with_skinning() {
+        let skeleton = UsdSkeletonData {
+            path: "/World/Rig".to_owned(),
+            joints: vec!["Root".to_owned()],
+            parent_indices: vec![-1],
+            bind_transforms_f64: vec![IDENTITY_MAT4_F64],
+            rest_local_transforms_f64: vec![IDENTITY_MAT4_F64],
+            world_joint_transforms_f64: vec![IDENTITY_MAT4_F64],
+        };
+        let skin_upper = [
+            [1.0, 0.0, 0.0, 10.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ];
+        // Local transforms remain identity at both keyframes while `skinning_transforms_f64`
+        // translates by +10 on X at `t = 10`, forcing the consistency check to reject local
+        // interpolation and fall back to direct skinning-matrix interpolation.
+        let lower = UsdSkelTimeSample {
+            time_code: 0.0,
+            local_joint_transforms_f64: vec![IDENTITY_MAT4_F64],
+            skel_joint_transforms_f64: vec![IDENTITY_MAT4_F64],
+            world_joint_transforms_f64: vec![IDENTITY_MAT4_F64],
+            skinning_transforms_f64: vec![IDENTITY_MAT4_F64],
+            blend_shape_weights: Vec::new(),
+        };
+        let upper = UsdSkelTimeSample {
+            time_code: 10.0,
+            local_joint_transforms_f64: vec![IDENTITY_MAT4_F64],
+            skel_joint_transforms_f64: vec![IDENTITY_MAT4_F64],
+            world_joint_transforms_f64: vec![IDENTITY_MAT4_F64],
+            skinning_transforms_f64: vec![skin_upper],
+            blend_shape_weights: Vec::new(),
+        };
+
+        assert!(
+            try_interpolate_via_local(&skeleton, &lower, &upper, 0.5).is_none(),
+            "local/skinning disagreement must trigger direct-matrix fallback"
+        );
+
+        let interp = interpolate_samples(&skeleton, &lower, &upper, 0.5)
+            .expect("fallback direct interpolation must succeed");
+        assert_eq!(interp.len(), 1);
+        assert!(
+            (interp[0][0][3] - 5.0).abs() < 1e-12
+                && interp[0][1][3].abs() < 1e-12
+                && interp[0][2][3].abs() < 1e-12,
+            "expected midpoint translation (5, 0, 0), got {:?}",
+            interp[0]
+        );
+    }
+
+    #[test]
+    fn mat4_slices_close_scales_tolerance_with_matrix_magnitude_and_rejects_non_finite() {
+        let mut unit_shifted = IDENTITY_MAT4_F64;
+        unit_shifted[0][3] = 5e-4;
+        assert!(
+            !mat4_slices_close(&[IDENTITY_MAT4_F64], &[unit_shifted], 1e-4, 1e-5),
+            "5e-4 error at unit scale must exceed rel_tol=1e-4"
+        );
+
+        let large_a = [
+            [1.0, 0.0, 0.0, 1.0e5],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ];
+        let mut large_b = large_a;
+        large_b[0][3] += 0.5; // 5e-6 relative error on translation
+        assert!(
+            mat4_slices_close(&[large_a], &[large_b], 1e-4, 1e-5),
+            "5e-6 relative translation drift at 1e5 scale should pass rel_tol=1e-4"
+        );
+        let mut large_bad_rot = large_a;
+        large_bad_rot[0][0] += 5e-4; // rotation block stays unit-scaled
+        assert!(
+            !mat4_slices_close(&[large_a], &[large_bad_rot], 1e-4, 1e-5),
+            "rotation-block drift must stay bounded by linear_scale, not translation magnitude"
+        );
+
+        let mut nan_mat = IDENTITY_MAT4_F64;
+        nan_mat[0][0] = f64::NAN;
+        assert!(!mat4_slices_close(
+            &[IDENTITY_MAT4_F64],
+            &[nan_mat],
+            1e-4,
+            1e-5
+        ));
     }
 }

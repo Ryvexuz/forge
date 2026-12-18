@@ -1,6 +1,8 @@
 #![cfg(feature = "openusd")]
 
+use scene::math::Vec3;
 use scene::openusd_bridge::UsdLoadOptions;
+use scene::scene::Scene;
 use scene::usd_backend::{
     PixarNativeUsdBackend, PureRustUsdBackend, UsdBackend, UsdBackendError, UsdBackendKind,
     UsdRenderScene,
@@ -1579,4 +1581,677 @@ fn normals_are_outward_oriented_on_every_non_degenerate_triangle() {
             }
         }
     }
+}
+
+fn mat4_mul_f64(a: &[[f64; 4]; 4], b: &[[f64; 4]; 4]) -> [[f64; 4]; 4] {
+    let mut out = [[0.0_f64; 4]; 4];
+    for r in 0..4 {
+        for c in 0..4 {
+            out[r][c] =
+                a[r][0] * b[0][c] + a[r][1] * b[1][c] + a[r][2] * b[2][c] + a[r][3] * b[3][c];
+        }
+    }
+    out
+}
+
+fn mat4_transpose_f64(m: &[[f64; 4]; 4]) -> [[f64; 4]; 4] {
+    let mut out = [[0.0_f64; 4]; 4];
+    for r in 0..4 {
+        for c in 0..4 {
+            out[r][c] = m[c][r];
+        }
+    }
+    out
+}
+
+/// Column-vector row-major rigid transform matching USD `xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]`:
+/// `M = T(tx, ty, tz) * R_z(rz) * R_y(ry) * R_x(rx)`.
+fn rigid_tr_xyz_col_f64(t: [f64; 3], rot_xyz_deg: [f64; 3]) -> [[f64; 4]; 4] {
+    let (sx, cx) = rot_xyz_deg[0].to_radians().sin_cos();
+    let (sy, cy) = rot_xyz_deg[1].to_radians().sin_cos();
+    let (sz, cz) = rot_xyz_deg[2].to_radians().sin_cos();
+
+    let rx = [
+        [1.0, 0.0, 0.0, 0.0],
+        [0.0, cx, -sx, 0.0],
+        [0.0, sx, cx, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ];
+    let ry = [
+        [cy, 0.0, sy, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [-sy, 0.0, cy, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ];
+    let rz = [
+        [cz, -sz, 0.0, 0.0],
+        [sz, cz, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ];
+    let tr = [
+        [1.0, 0.0, 0.0, t[0]],
+        [0.0, 1.0, 0.0, t[1]],
+        [0.0, 0.0, 1.0, t[2]],
+        [0.0, 0.0, 0.0, 1.0],
+    ];
+    mat4_mul_f64(&tr, &mat4_mul_f64(&rz, &mat4_mul_f64(&ry, &rx)))
+}
+
+/// Exact inverse of a rigid-body column-vector matrix `M = [R t; 0 1]`.
+fn rigid_inv_col_f64(m: &[[f64; 4]; 4]) -> [[f64; 4]; 4] {
+    let t = [m[0][3], m[1][3], m[2][3]];
+    let mut inv = [[0.0_f64; 4]; 4];
+    for r in 0..3 {
+        for c in 0..3 {
+            inv[r][c] = m[c][r];
+        }
+        inv[r][3] = -(inv[r][0] * t[0] + inv[r][1] * t[1] + inv[r][2] * t[2]);
+    }
+    inv[3][3] = 1.0;
+    inv
+}
+
+fn transform_point_col_f64(m: &[[f64; 4]; 4], p: [f64; 3]) -> [f64; 3] {
+    [
+        m[0][0] * p[0] + m[0][1] * p[1] + m[0][2] * p[2] + m[0][3],
+        m[1][0] * p[0] + m[1][1] * p[1] + m[1][2] * p[2] + m[1][3],
+        m[2][0] * p[0] + m[2][1] * p[1] + m[2][2] * p[2] + m[2][3],
+    ]
+}
+
+fn format_mat4_usda_from_col_f64(col_m: &[[f64; 4]; 4]) -> String {
+    let usd_rows = mat4_transpose_f64(col_m);
+    format!(
+        "(\n                ({:.10}, {:.10}, {:.10}, {:.10}),\n                ({:.10}, {:.10}, {:.10}, {:.10}),\n                ({:.10}, {:.10}, {:.10}, {:.10}),\n                ({:.10}, {:.10}, {:.10}, {:.10})\n            )",
+        usd_rows[0][0],
+        usd_rows[0][1],
+        usd_rows[0][2],
+        usd_rows[0][3],
+        usd_rows[1][0],
+        usd_rows[1][1],
+        usd_rows[1][2],
+        usd_rows[1][3],
+        usd_rows[2][0],
+        usd_rows[2][1],
+        usd_rows[2][2],
+        usd_rows[2][3],
+        usd_rows[3][0],
+        usd_rows[3][1],
+        usd_rows[3][2],
+        usd_rows[3][3],
+    )
+}
+
+fn scene_mesh_world_positions(
+    usd_scene: &UsdRenderScene,
+    scene: &Scene,
+    mesh_path: &str,
+) -> (usize, Vec<[f32; 3]>) {
+    let node_idx = usd_scene
+        .prims
+        .iter()
+        .position(|p| p.path == mesh_path)
+        .unwrap_or_else(|| panic!("prim '{mesh_path}' missing from UsdRenderScene::prims"));
+    let mesh_idx = scene.hierarchy.nodes[node_idx]
+        .mesh
+        .unwrap_or_else(|| panic!("node {node_idx} ('{mesh_path}') has no mesh"))
+        as usize;
+    let world_mats = scene
+        .hierarchy
+        .world_matrices()
+        .expect("Scene::hierarchy.world_matrices");
+    let world_m = &world_mats[node_idx];
+    let world_pts = scene.meshes[mesh_idx]
+        .positions
+        .iter()
+        .map(|&p| {
+            let w = world_m.transform_point3(Vec3::new(p[0], p[1], p[2]));
+            [w.x, w.y, w.z]
+        })
+        .collect();
+    (mesh_idx, world_pts)
+}
+
+/// Author a real `.usda` rig with non-identity transforms on:
+/// - `SkelRoot` (`/World/Actor`): translated + rotated
+/// - `Skeleton` (`/World/Actor/Rig`): translated + rotated (distinct from meshes)
+/// - `Mesh` (`/World/Actor/TubeLbs` and `/World/Actor/TubeDqs`): distinct non-identity
+///   mesh `xformOp`s with `primvars:skel:geomBindTransform = W_skel^-1 * W_mesh`
+/// - Two unskinned meshes under transformed hierarchies: `/World/PropGroup/StaticProp`
+///   and `/World/Actor/StaticBadge`
+fn build_transformed_rig_usda() -> String {
+    let l_skel = rigid_tr_xyz_col_f64([1.5, -0.5, 2.0], [0.0, 20.0, 30.0]);
+    let l_lbs = rigid_tr_xyz_col_f64([-2.0, 1.25, -0.75], [10.0, 45.0, -15.0]);
+    let l_dqs = rigid_tr_xyz_col_f64([0.75, 2.0, -1.5], [-25.0, 15.0, 40.0]);
+
+    let inv_l_skel = rigid_inv_col_f64(&l_skel);
+    let g_lbs = mat4_mul_f64(&inv_l_skel, &l_lbs);
+    let g_dqs = mat4_mul_f64(&inv_l_skel, &l_dqs);
+    let inv_g_lbs = rigid_inv_col_f64(&g_lbs);
+    let inv_g_dqs = rigid_inv_col_f64(&g_dqs);
+
+    let bind_pts = tube_bind_points();
+    let lbs_local: Vec<[f64; 3]> = bind_pts
+        .iter()
+        .map(|&p| transform_point_col_f64(&inv_g_lbs, p))
+        .collect();
+    let dqs_local: Vec<[f64; 3]> = bind_pts
+        .iter()
+        .map(|&p| transform_point_col_f64(&inv_g_dqs, p))
+        .collect();
+    let lbs_points_str = format_points_usda(&lbs_local);
+    let dqs_points_str = format_points_usda(&dqs_local);
+    let g_lbs_str = format_mat4_usda_from_col_f64(&g_lbs);
+    let g_dqs_str = format_mat4_usda_from_col_f64(&g_dqs);
+
+    let ring_tip_weights: [f32; TUBE_RINGS] = [0.0, 0.25, 0.5, 0.75, 1.0];
+    let mut joint_indices_vec = Vec::with_capacity((TUBE_APEX_IDX + 1) * 2);
+    let mut joint_weights_vec = Vec::with_capacity((TUBE_APEX_IDX + 1) * 2);
+    for &w_tip in &ring_tip_weights {
+        let w_root = 1.0 - w_tip;
+        for _ in 0..TUBE_SIDES {
+            joint_indices_vec.push(0); // "Root"
+            joint_indices_vec.push(1); // "Root/Tip"
+            joint_weights_vec.push(w_root);
+            joint_weights_vec.push(w_tip);
+        }
+    }
+    joint_indices_vec.push(1);
+    joint_indices_vec.push(0);
+    joint_weights_vec.push(1.0);
+    joint_weights_vec.push(0.0);
+
+    let joint_indices = format_i32_array(&joint_indices_vec);
+    let joint_weights = format_f32_array(&joint_weights_vec);
+
+    let mut face_counts_vec = Vec::new();
+    let mut face_indices_vec = Vec::new();
+    for ring in 0..(TUBE_RINGS - 1) {
+        let base0 = (ring * TUBE_SIDES) as i32;
+        let base1 = ((ring + 1) * TUBE_SIDES) as i32;
+        for side in 0..TUBE_SIDES {
+            let s0 = side as i32;
+            let s1 = ((side + 1) % TUBE_SIDES) as i32;
+            face_counts_vec.push(4);
+            face_indices_vec.extend_from_slice(&[base0 + s0, base0 + s1, base1 + s1, base1 + s0]);
+        }
+    }
+    let top_base = ((TUBE_RINGS - 1) * TUBE_SIDES) as i32;
+    let apex = TUBE_APEX_IDX as i32;
+    for side in 0..TUBE_SIDES {
+        let s0 = side as i32;
+        let s1 = ((side + 1) % TUBE_SIDES) as i32;
+        face_counts_vec.push(3);
+        face_indices_vec.extend_from_slice(&[top_base + s0, top_base + s1, apex]);
+    }
+    let face_counts = format_i32_array(&face_counts_vec);
+    let face_indices = format_i32_array(&face_indices_vec);
+    let half_sqrt2 = std::f64::consts::FRAC_1_SQRT_2;
+
+    format!(
+        r#"#usda 1.0
+(
+    defaultPrim = "World"
+    upAxis = "Y"
+    metersPerUnit = 1
+    startTimeCode = 0
+    endTimeCode = 24
+    timeCodesPerSecond = 24
+)
+
+def Xform "World"
+{{
+    def Xform "PropGroup"
+    {{
+        double3 xformOp:translate = (4.0, 2.0, -1.5)
+        float3 xformOp:rotateXYZ = (10, -30, 15)
+        uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+
+        def Mesh "StaticProp"
+        {{
+            double3 xformOp:translate = (-0.5, 0.75, 1.25)
+            float3 xformOp:rotateXYZ = (0, 25, 0)
+            uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+            int[] faceVertexCounts = [3]
+            int[] faceVertexIndices = [0, 1, 2]
+            point3f[] points = [(1.0, 0.0, 0.0), (2.0, 0.0, 0.0), (1.0, 1.5, 0.5)]
+        }}
+    }}
+
+    def SkelRoot "Actor"
+    {{
+        double3 xformOp:translate = (10.0, -3.5, 5.25)
+        float3 xformOp:rotateXYZ = (15, 35, -20)
+        uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+
+        def Skeleton "Rig" (
+            prepend apiSchemas = ["SkelBindingAPI"]
+        )
+        {{
+            double3 xformOp:translate = (1.5, -0.5, 2.0)
+            float3 xformOp:rotateXYZ = (0, 20, 30)
+            uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+            uniform token[] joints = ["Root", "Root/Tip"]
+            uniform matrix4d[] bindTransforms = [
+                ( (1, 0, 0, 0), (0, 1, 0, 0), (0, 0, 1, 0), (0, 0, 0, 1) ),
+                ( (1, 0, 0, 0), (0, 1, 0, 0), (0, 0, 1, 0), (0, 1, 0, 1) )
+            ]
+            uniform matrix4d[] restTransforms = [
+                ( (1, 0, 0, 0), (0, 1, 0, 0), (0, 0, 1, 0), (0, 0, 0, 1) ),
+                ( (1, 0, 0, 0), (0, 1, 0, 0), (0, 0, 1, 0), (0, 1, 0, 1) )
+            ]
+            rel skel:animationSource = </World/Actor/Anim>
+        }}
+
+        def SkelAnimation "Anim"
+        {{
+            uniform token[] joints = ["Root", "Root/Tip"]
+            float3[] translations.timeSamples = {{
+                0: [(0, 0, 0), (0, 1, 0)],
+                24: [(0, 0, 0), (0, 1, 0)],
+            }}
+            quatf[] rotations.timeSamples = {{
+                0: [(1, 0, 0, 0), (1, 0, 0, 0)],
+                24: [({half_sqrt2:.9}, 0, 0, {half_sqrt2:.9}), (0, 0, 1, 0)],
+            }}
+            half3[] scales.timeSamples = {{
+                0: [(1, 1, 1), (1, 1, 1)],
+                24: [(1, 1, 1), (1, 1, 1)],
+            }}
+        }}
+
+        def Mesh "TubeLbs" (
+            prepend apiSchemas = ["SkelBindingAPI"]
+        )
+        {{
+            double3 xformOp:translate = (-2.0, 1.25, -0.75)
+            float3 xformOp:rotateXYZ = (10, 45, -15)
+            uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+            int[] faceVertexCounts = {face_counts}
+            int[] faceVertexIndices = {face_indices}
+            point3f[] points = {lbs_points_str}
+            uniform token primvars:skel:skinningMethod = "classicLinear"
+            matrix4d primvars:skel:geomBindTransform = {g_lbs_str}
+            int[] primvars:skel:jointIndices = {joint_indices} (
+                elementSize = 2
+                interpolation = "vertex"
+            )
+            float[] primvars:skel:jointWeights = {joint_weights} (
+                elementSize = 2
+                interpolation = "vertex"
+            )
+            rel skel:skeleton = </World/Actor/Rig>
+        }}
+
+        def Mesh "TubeDqs" (
+            prepend apiSchemas = ["SkelBindingAPI"]
+        )
+        {{
+            double3 xformOp:translate = (0.75, 2.0, -1.5)
+            float3 xformOp:rotateXYZ = (-25, 15, 40)
+            uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+            int[] faceVertexCounts = {face_counts}
+            int[] faceVertexIndices = {face_indices}
+            point3f[] points = {dqs_points_str}
+            uniform token primvars:skel:skinningMethod = "dualQuaternion"
+            matrix4d primvars:skel:geomBindTransform = {g_dqs_str}
+            int[] primvars:skel:jointIndices = {joint_indices} (
+                elementSize = 2
+                interpolation = "vertex"
+            )
+            float[] primvars:skel:jointWeights = {joint_weights} (
+                elementSize = 2
+                interpolation = "vertex"
+            )
+            rel skel:skeleton = </World/Actor/Rig>
+        }}
+
+        def Mesh "StaticBadge"
+        {{
+            double3 xformOp:translate = (0.5, -1.0, 0.25)
+            float3 xformOp:rotateXYZ = (20, -10, 5)
+            uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+            int[] faceVertexCounts = [3]
+            int[] faceVertexIndices = [0, 1, 2]
+            point3f[] points = [(0.0, 0.0, 0.0), (0.5, 0.0, 0.0), (0.0, 0.5, 0.25)]
+        }}
+    }}
+}}
+"#
+    )
+}
+
+#[test]
+fn dual_backend_evaluate_skinned_scene_handles_transformed_skel_root_skeleton_and_mesh() {
+    let dir = temp_test_dir("transformed_skinned_scene");
+    let usda_path = dir.0.join("transformed_rig.usda");
+    fs::write(&usda_path, build_transformed_rig_usda()).expect("write transformed_rig.usda");
+
+    let (native_scene, rust_scene) = load_both_backends(&usda_path);
+    let opts = UsdSkelEvalOptions::default();
+
+    let skinned_paths = ["/World/Actor/TubeLbs", "/World/Actor/TubeDqs"];
+    let unskinned_paths = ["/World/PropGroup/StaticProp", "/World/Actor/StaticBadge"];
+
+    // Verify both backends composed identical non-identity world transforms and
+    // self-consistent `geomBindTransform == W_skel^-1 * W_mesh` with `W_mesh != W_skel`.
+    for (label, sc) in [("PixarNative", &native_scene), ("PureRust", &rust_scene)] {
+        let skel_prim = sc
+            .prims
+            .iter()
+            .find(|p| p.path == "/World/Actor/Rig")
+            .expect("skeleton prim");
+        let inv_skel_world = rigid_inv_col_f64(&skel_prim.world_transform_f64);
+        for mesh_path in skinned_paths {
+            let mesh_prim = sc
+                .prims
+                .iter()
+                .find(|p| p.path == mesh_path)
+                .expect("mesh prim");
+            let binding = sc
+                .skinned_bindings
+                .iter()
+                .find(|b| b.mesh_path == mesh_path)
+                .expect("skinned binding");
+            let expected_g = mat4_mul_f64(&inv_skel_world, &mesh_prim.world_transform_f64);
+            let mut max_g_diff = 0.0_f64;
+            let mut max_rel_from_id = 0.0_f64;
+            for r in 0..4 {
+                for c in 0..4 {
+                    max_g_diff = max_g_diff
+                        .max((binding.geom_bind_transform_f64[r][c] - expected_g[r][c]).abs());
+                    let id = if r == c { 1.0 } else { 0.0 };
+                    max_rel_from_id = max_rel_from_id.max((expected_g[r][c] - id).abs());
+                }
+            }
+            assert!(
+                max_g_diff < 1e-6,
+                "{label} {mesh_path}: geomBindTransform != W_skel^-1 * W_mesh (max_diff={max_g_diff:e})"
+            );
+            assert!(
+                max_rel_from_id > 1.0,
+                "{label} {mesh_path}: expected non-trivial W_skel^-1 * W_mesh (max_rel_from_id={max_rel_from_id})"
+            );
+        }
+    }
+
+    let nat_static = native_scene.to_scene().expect("native to_scene");
+    let rus_static = rust_scene.to_scene().expect("rust to_scene");
+
+    for &t in &[0.0_f64, 12.0, 24.0] {
+        let nat_skinned = evaluate_skinned_scene(&native_scene, t, &opts)
+            .unwrap_or_else(|e| panic!("PixarNative evaluate_skinned_scene @ t={t}: {e}"));
+        let rus_skinned = evaluate_skinned_scene(&rust_scene, t, &opts)
+            .unwrap_or_else(|e| panic!("PureRust evaluate_skinned_scene @ t={t}: {e}"));
+
+        // 1. Skinned meshes: world-space positions match `to_scene()` at t=0,
+        //    match `skeleton_prim.world_transform_f64 * evaluate_skinned_mesh(...)` at all t,
+        //    and match across both backends (< 1e-5).
+        for mesh_path in skinned_paths {
+            let (nat_idx, nat_world) =
+                scene_mesh_world_positions(&native_scene, &nat_skinned, mesh_path);
+            let (rus_idx, rus_world) =
+                scene_mesh_world_positions(&rust_scene, &rus_skinned, mesh_path);
+
+            assert_positions_parity(
+                &nat_world,
+                &rus_world,
+                PARITY_TOL,
+                &format!("world positions {mesh_path} @ t={t}"),
+            );
+            assert_positions_parity(
+                &nat_skinned.meshes[nat_idx].positions,
+                &rus_skinned.meshes[rus_idx].positions,
+                PARITY_TOL,
+                &format!("mesh-local positions {mesh_path} @ t={t}"),
+            );
+
+            for (label, usd_sc, static_sc, skin_sc, world_pts, mesh_idx) in [
+                (
+                    "PixarNative",
+                    &native_scene,
+                    &nat_static,
+                    &nat_skinned,
+                    &nat_world,
+                    nat_idx,
+                ),
+                (
+                    "PureRust",
+                    &rust_scene,
+                    &rus_static,
+                    &rus_skinned,
+                    &rus_world,
+                    rus_idx,
+                ),
+            ] {
+                assert_eq!(
+                    skin_sc.meshes[mesh_idx].indices, static_sc.meshes[mesh_idx].indices,
+                    "{label} {mesh_path} @ t={t}: indices changed"
+                );
+
+                // Verify `evaluate_skinned_scene` world positions == `W_skel * evaluate_skinned_mesh(...)`.
+                let skel_prim = usd_sc
+                    .prims
+                    .iter()
+                    .find(|p| p.path == "/World/Actor/Rig")
+                    .expect("skeleton prim");
+                let skel_eval =
+                    evaluate_skinned_mesh(usd_sc, mesh_path, t, &opts).unwrap_or_else(|e| {
+                        panic!("{label} evaluate_skinned_mesh {mesh_path} @ t={t}: {e}")
+                    });
+                let expected_world: Vec<[f32; 3]> = skel_eval
+                    .positions
+                    .iter()
+                    .map(|&p| {
+                        let w = transform_point_col_f64(
+                            &skel_prim.world_transform_f64,
+                            [f64::from(p[0]), f64::from(p[1]), f64::from(p[2])],
+                        );
+                        [w[0] as f32, w[1] as f32, w[2] as f32]
+                    })
+                    .collect();
+                assert_positions_parity(
+                    world_pts,
+                    &expected_world,
+                    PARITY_TOL,
+                    &format!("{label} {mesh_path} @ t={t} world vs W_skel * skel_eval"),
+                );
+
+                // At rest pose t = 0, world-space positions must equal `to_scene()` rest positions,
+                // while skeleton-space points differ markedly from mesh-local points.
+                if t == 0.0 {
+                    let (_, static_world) =
+                        scene_mesh_world_positions(usd_sc, static_sc, mesh_path);
+                    assert_positions_parity(
+                        world_pts,
+                        &static_world,
+                        PARITY_TOL,
+                        &format!("{label} {mesh_path} @ t=0 world vs to_scene() rest"),
+                    );
+                    let max_space_sep = skel_eval
+                        .positions
+                        .iter()
+                        .zip(&skin_sc.meshes[mesh_idx].positions)
+                        .map(|(&a, &b)| dist3(a, b))
+                        .fold(0.0_f32, f32::max);
+                    assert!(
+                        max_space_sep > 1.0,
+                        "{label} {mesh_path} @ t=0: expected skeleton-space vs mesh-local separation > 1.0, got {max_space_sep}"
+                    );
+                }
+            }
+        }
+
+        // 2. Unskinned meshes under transformed hierarchies match `to_scene()` verbatim.
+        for mesh_path in unskinned_paths {
+            let (nat_idx, nat_world) =
+                scene_mesh_world_positions(&native_scene, &nat_skinned, mesh_path);
+            let (_, nat_static_world) =
+                scene_mesh_world_positions(&native_scene, &nat_static, mesh_path);
+            let (rus_idx, rus_world) =
+                scene_mesh_world_positions(&rust_scene, &rus_skinned, mesh_path);
+            let (_, rus_static_world) =
+                scene_mesh_world_positions(&rust_scene, &rus_static, mesh_path);
+
+            assert_eq!(
+                nat_skinned.meshes[nat_idx].positions, nat_static.meshes[nat_idx].positions,
+                "PixarNative {mesh_path} @ t={t}: unskinned local positions changed"
+            );
+            assert_eq!(
+                rus_skinned.meshes[rus_idx].positions, rus_static.meshes[rus_idx].positions,
+                "PureRust {mesh_path} @ t={t}: unskinned local positions changed"
+            );
+            assert_positions_parity(
+                &nat_world,
+                &nat_static_world,
+                1e-6,
+                &format!("PixarNative unskinned {mesh_path} @ t={t} world vs to_scene()"),
+            );
+            assert_positions_parity(
+                &rus_world,
+                &rus_static_world,
+                1e-6,
+                &format!("PureRust unskinned {mesh_path} @ t={t} world vs to_scene()"),
+            );
+            assert_positions_parity(
+                &nat_world,
+                &rus_world,
+                PARITY_TOL,
+                &format!("unskinned {mesh_path} @ t={t} world parity"),
+            );
+        }
+    }
+}
+
+#[test]
+fn evaluate_skinned_scene_rejects_missing_skeleton_prim_singular_and_non_finite_transforms() {
+    let dir = temp_test_dir("skinned_scene_transform_errors");
+    let usda_path = dir.0.join("transformed_rig.usda");
+    fs::write(&usda_path, build_transformed_rig_usda()).expect("write transformed_rig.usda");
+
+    let (native_scene, _rust_scene) = load_both_backends(&usda_path);
+    let opts = UsdSkelEvalOptions::default();
+
+    // 1. Bound skeleton prim missing from `scene.prims` fails closed.
+    {
+        let mut s = native_scene.clone();
+        s.prims.retain(|p| p.path != "/World/Actor/Rig");
+        evaluate_skinned_scene(&s, 0.0, &opts)
+            .expect_err("missing skeleton prim in scene.prims must fail evaluate_skinned_scene");
+    }
+
+    // 2. Singular (non-invertible) mesh `world_transform_f64` fails closed.
+    {
+        let mut s = native_scene.clone();
+        let mesh_prim = s
+            .prims
+            .iter_mut()
+            .find(|p| p.path == "/World/Actor/TubeLbs")
+            .unwrap();
+        mesh_prim.world_transform_f64 = [[0.0; 4]; 4];
+        evaluate_skinned_scene(&s, 0.0, &opts)
+            .expect_err("singular mesh world_transform_f64 must fail evaluate_skinned_scene");
+    }
+
+    // 3. Non-finite mesh `world_transform_f64` fails closed.
+    {
+        let mut s = native_scene.clone();
+        let mesh_prim = s
+            .prims
+            .iter_mut()
+            .find(|p| p.path == "/World/Actor/TubeLbs")
+            .unwrap();
+        mesh_prim.world_transform_f64[0][3] = f64::NAN;
+        evaluate_skinned_scene(&s, 0.0, &opts)
+            .expect_err("NaN mesh world_transform_f64 must fail evaluate_skinned_scene");
+    }
+
+    // 4. Non-finite skeleton `world_transform_f64` fails closed.
+    {
+        let mut s = native_scene.clone();
+        let skel_prim = s
+            .prims
+            .iter_mut()
+            .find(|p| p.path == "/World/Actor/Rig")
+            .unwrap();
+        skel_prim.world_transform_f64[1][3] = f64::INFINITY;
+        evaluate_skinned_scene(&s, 0.0, &opts)
+            .expect_err("infinite skeleton world_transform_f64 must fail evaluate_skinned_scene");
+    }
+}
+
+#[test]
+fn rejects_extra_skinning_transforms_when_binding_joint_order_is_default() {
+    let dir = temp_test_dir("extra_skinning_xforms");
+    let usda_path = dir.0.join("rig.usda");
+    fs::write(&usda_path, build_animated_rig_usda()).expect("write rig.usda");
+
+    let (native_scene, _rust_scene) = load_both_backends(&usda_path);
+    let opts = UsdSkelEvalOptions::default();
+
+    let extra_mat = [
+        [1.0, 0.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ];
+
+    for joint_order in [None, Some(Vec::new())] {
+        let mut s = native_scene.clone();
+        for sample in &mut s.skel_tracks[0].time_samples {
+            sample.skinning_transforms_f64.push(extra_mat);
+        }
+        let b = s
+            .skinned_bindings
+            .iter_mut()
+            .find(|b| b.mesh_path == "/World/Actor/TubeLbs")
+            .unwrap();
+        b.joint_order = joint_order;
+        b.joint_indices[0] = 2; // Past `skeleton.joints.len() == 2`
+
+        evaluate_skinned_mesh(&s, "/World/Actor/TubeLbs", 24.0, &opts).expect_err(
+            "extra skinning_transforms_f64 beyond skeleton.joints.len() must fail closed",
+        );
+    }
+}
+
+#[test]
+fn empty_skinning_method_defaults_to_classic_linear() {
+    let dir = temp_test_dir("empty_skinning_method");
+    let usda_path = dir.0.join("rig.usda");
+    fs::write(&usda_path, build_animated_rig_usda()).expect("write rig.usda");
+
+    let (native_scene, _rust_scene) = load_both_backends(&usda_path);
+    let mut s = native_scene.clone();
+    let dqs_binding = s
+        .skinned_bindings
+        .iter_mut()
+        .find(|b| b.mesh_path == "/World/Actor/TubeDqs")
+        .unwrap();
+    dqs_binding.skinning_method.clear();
+
+    let opts = UsdSkelEvalOptions::default();
+    let empty_eval = evaluate_skinned_mesh(&s, "/World/Actor/TubeDqs", 24.0, &opts)
+        .expect("empty skinning_method must default to classicLinear");
+    let lbs_eval = evaluate_skinned_mesh(&native_scene, "/World/Actor/TubeLbs", 24.0, &opts)
+        .expect("TubeLbs classicLinear eval");
+    let dqs_eval = evaluate_skinned_mesh(&native_scene, "/World/Actor/TubeDqs", 24.0, &opts)
+        .expect("TubeDqs dualQuaternion eval");
+
+    assert_positions_parity(
+        &empty_eval.positions,
+        &lbs_eval.positions,
+        1e-6,
+        "empty skinning_method matches classicLinear",
+    );
+    // Confirm the elbow ring differs substantially from DQS (pinched vs preserved radius 0.5).
+    let elbow_diff = dist3(
+        empty_eval.positions[2 * TUBE_SIDES],
+        dqs_eval.positions[2 * TUBE_SIDES],
+    );
+    assert!(
+        elbow_diff > 0.4,
+        "empty skinning_method must select LBS rather than DQS (elbow_diff={elbow_diff})"
+    );
 }
