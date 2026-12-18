@@ -321,6 +321,35 @@ fn svg_clip_path_object_bounding_box_on_offset_shape() {
 }
 
 #[test]
+fn svg_clip_path_object_bounding_box_transform_order() {
+    // clipPath transform="translate(10, 0)" is in the referencing element's user space
+    // (outside bbox_matrix), while the child rect's transform="translate(0.25, 0)" is in
+    // objectBoundingBox space (inside bbox_matrix).
+    // Shape bbox: [40, 120] x [20, 60] (bw=80, bh=40).
+    // Child rect [0, 0.5] x [0, 1] -> childT -> [0.25, 0.75] x [0, 1]
+    //   -> bbox -> [60, 100] x [20, 60]
+    //   -> clipT -> [70, 110] x [20, 60].
+    let svg = r##"
+    <svg width="160" height="80">
+      <defs>
+        <clipPath id="shifted" clipPathUnits="objectBoundingBox" transform="translate(10, 0)">
+          <rect x="0" y="0" width="0.5" height="1" transform="translate(0.25, 0)"/>
+        </clipPath>
+      </defs>
+      <rect x="40" y="20" width="80" height="40" fill="#ff0000" clip-path="url(#shifted)"/>
+    </svg>
+    "##;
+    let img = render(&parse_svg(svg).unwrap(), 160, 80).unwrap();
+    // Outside shifted clip [40, 70) and (110, 120] must be transparent.
+    assert_eq!(px_rgba(&img, 55, 40), [0, 0, 0, 0]);
+    assert_eq!(px_rgba(&img, 65, 40), [0, 0, 0, 0]);
+    assert_eq!(px_rgba(&img, 115, 40), [0, 0, 0, 0]);
+    // Inside shifted clip [70, 110) must be solid red.
+    assert_eq!(px_rgba(&img, 75, 40), [255, 0, 0, 255]);
+    assert_eq!(px_rgba(&img, 105, 40), [255, 0, 0, 255]);
+}
+
+#[test]
 fn svg_use_href_xlink_transform_and_style_inheritance_parity() {
     let svg_use = r##"
     <svg width="100" height="60">
@@ -412,6 +441,20 @@ fn svg_rejects_cycles_depth_overflow_and_invalid_dasharrays() {
         r##"<svg width="16" height="16"><defs>{deep_defs}</defs><use href="#d0"/></svg>"##
     );
     assert!(matches!(parse_svg(&use_deep), Err(SvgError::InvalidValue(_))));
+
+    // <use> exponential fan-out ("billion laughs": 10^5) exceeds expansion budget.
+    let mut fanout_defs = String::from(r#"<rect id="g0" x="0" y="0" width="4" height="4"/>"#);
+    for level in 1..=5 {
+        let uses = format!(r##"<use href="#g{}"/>"##, level - 1).repeat(10);
+        fanout_defs.push_str(&format!(r#"<g id="g{level}">{uses}</g>"#));
+    }
+    let use_fanout = format!(
+        r##"<svg width="16" height="16"><defs>{fanout_defs}</defs><use href="#g5"/></svg>"##
+    );
+    assert!(matches!(
+        parse_svg(&use_fanout),
+        Err(SvgError::InvalidValue(_))
+    ));
 
     // Invalid stroke-dasharray values: zero-sum, negative, NaN, inf.
     for bad in ["0", "0 0", "0,0,0", "-5 5", "5 -2", "NaN 5", "inf 5", "NaN% 5"] {

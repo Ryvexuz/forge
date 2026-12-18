@@ -16,6 +16,7 @@ use crate::stroke::{DashPattern, LineCap, LineJoin, StrokeStyle, dash_polyline};
 
 const MAX_GRAD_DEPTH: usize = 32;
 const MAX_USE_DEPTH: usize = 32;
+const MAX_USE_EXPANSIONS: usize = 65_536;
 const MAX_CLIP_DEPTH: usize = 32;
 
 /// Errors produced when parsing SVG documents.
@@ -273,7 +274,8 @@ struct ClipProto {
     units: ClipUnits,
     fill_rule: FillRule,
     parent_clip: Option<String>,
-    transform: Matrix,
+    clip_transform: Matrix,
+    child_transform: Matrix,
     path: Path,
 }
 
@@ -1582,6 +1584,7 @@ fn collect_defs<'a>(
                 "clipPath",
                 ctx.dash_ref_dim,
             )?;
+            let clip_transform = clip_st.transform;
             let id = find_attr(&elem.attrs, "id")
                 .ok_or_else(|| SvgError::InvalidValue("<clipPath> missing id".to_owned()))?
                 .to_owned();
@@ -1589,7 +1592,10 @@ fn collect_defs<'a>(
                 if !is_shape_elem(&child.name) {
                     return Err(SvgError::Unsupported(child.name.clone()));
                 }
-                let mut child_st = clip_st.clone();
+                let mut child_st = StyleState {
+                    transform: Matrix::IDENTITY,
+                    ..clip_st.clone()
+                };
                 apply_style_attrs(
                     &mut child_st,
                     &child.attrs,
@@ -1606,7 +1612,8 @@ fn collect_defs<'a>(
                             units,
                             fill_rule: child_st.fill_rule,
                             parent_clip: child_st.clip,
-                            transform: child_st.transform,
+                            clip_transform,
+                            child_transform: child_st.transform,
                             path,
                         },
                     );
@@ -1632,6 +1639,7 @@ struct RenderCtx<'a> {
     elem_by_id: &'a HashMap<String, &'a XmlElem>,
     emitted_clips: HashMap<String, bool>,
     use_stack: Vec<String>,
+    use_expansions: usize,
     seq: usize,
     scene: Scene,
 }
@@ -1735,7 +1743,7 @@ impl<'a> RenderCtx<'a> {
                         id: proto.id.clone(),
                         fill_rule: proto.fill_rule,
                         parent_clip: parent_resolved,
-                        transform: proto.transform,
+                        transform: proto.clip_transform.multiply(proto.child_transform),
                         path: proto.path,
                     });
                     self.emitted_clips.insert(cid.to_owned(), true);
@@ -1768,7 +1776,10 @@ impl<'a> RenderCtx<'a> {
                     id: inst_id.clone(),
                     fill_rule: proto.fill_rule,
                     parent_clip: parent_resolved,
-                    transform: shape_xform.multiply(bbox_matrix).multiply(proto.transform),
+                    transform: shape_xform
+                        .multiply(proto.clip_transform)
+                        .multiply(bbox_matrix)
+                        .multiply(proto.child_transform),
                     path: proto.path,
                 });
                 Ok(Some(Some(inst_id)))
@@ -1846,6 +1857,15 @@ impl<'a> RenderCtx<'a> {
                         SvgError::InvalidValue(format!("unknown <use> target '{target_id}'"))
                     })?;
 
+                if self.use_expansions >= MAX_USE_EXPANSIONS {
+                    if pushed_own {
+                        self.use_stack.pop();
+                    }
+                    return Err(SvgError::InvalidValue(format!(
+                        "<use> expansion budget ({MAX_USE_EXPANSIONS}) exceeded"
+                    )));
+                }
+                self.use_expansions += 1;
                 self.use_stack.push(target_id);
                 let res = self.render_elem(target, &use_style);
                 self.use_stack.pop();
@@ -2031,6 +2051,7 @@ pub fn parse_svg(svg: &str) -> Result<Scene, SvgError> {
         elem_by_id: &collect.elem_by_id,
         emitted_clips: HashMap::new(),
         use_stack: Vec::new(),
+        use_expansions: 0,
         seq: 0,
         scene,
     };
