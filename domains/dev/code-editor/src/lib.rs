@@ -12,6 +12,7 @@ pub mod session;
 pub mod supervisor;
 pub mod syntax;
 pub mod view;
+pub mod workspace_edit;
 
 pub use buffer::{LineEnding, TextBuffer, TextSummary};
 pub use config::EditorConfig;
@@ -41,4 +42,8 @@ pub use syntax::{
 pub use view::{
     FrameAck, HOST_PROTOCOL_VERSION, HostEditEvent, ViewportLine, ViewportRequest,
     ViewportSnapshot, build_viewport_snapshot, validate_frame_ack, validate_host_edit_event,
+};
+pub use workspace_edit::{
+    FileEditReport, FileTextEdits, ParsedTextEdit, ParsedWorkspaceEdit, WorkspaceEditLimits,
+    WorkspaceEditReport, apply_workspace_edit_to_disk, parse_workspace_edit,
 };
