@@ -144,22 +144,10 @@ fn extract_json_u64(json: &str, key: &str) -> Option<u64> {
     }
 }
 
+/// Escapes `s` as JSON string contents (no quotes); delegates to
+/// [`foundation::json::escape_json_string`].
 pub fn escape_json(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for ch in s.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\u{0008}' => out.push_str("\\b"),
-            '\u{000C}' => out.push_str("\\f"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
-            c => out.push(c),
-        }
-    }
-    out
+    foundation::json::escape_json_string(s)
 }
 
 const MAX_DAP_FRAME_BYTES: usize = 64 * 1024 * 1024;
@@ -290,4 +278,19 @@ pub fn parse_json(input: &str) -> Result<JsonValue, String> {
         },
     )
     .map_err(|e| e.0)
+}
+
+#[cfg(test)]
+mod escape_json_tests {
+    use super::escape_json;
+
+    #[test]
+    fn escape_json_is_byte_identical_to_pre_consolidation_output() {
+        assert_eq!(escape_json(""), "");
+        assert_eq!(escape_json("main.rs:12"), "main.rs:12");
+        assert_eq!(escape_json("say \"hi\" C:\\x"), "say \\\"hi\\\" C:\\\\x");
+        assert_eq!(escape_json("\u{8}\u{c}\n\r\t"), "\\b\\f\\n\\r\\t");
+        assert_eq!(escape_json("\u{0}\u{1f}\u{7f}"), "\\u0000\\u001f\u{7f}");
+        assert_eq!(escape_json("Vec<é漢🦀>"), "Vec<é漢🦀>");
+    }
 }

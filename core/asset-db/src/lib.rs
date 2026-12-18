@@ -902,13 +902,9 @@ impl AssetDb {
     }
 }
 
+/// 64-bit FNV-1a content hash; delegates to [`foundation::hash::fnv1a64`].
 pub fn fnv1a_64(bytes: &[u8]) -> u64 {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for &b in bytes {
-        h ^= u64::from(b);
-        h = h.wrapping_mul(0x0100_0000_01b3);
-    }
-    h
+    foundation::hash::fnv1a64(bytes)
 }
 
 /// Canonical schema migration from `asset-manifest v1` to `asset-manifest v2`.
@@ -956,6 +952,18 @@ pub fn migrate_manifest_v1_to_v2(text: &str) -> Result<String, AssetDbError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// FNV reference vectors (Noll, `test_fnv.c`); the public `fnv1a_64` must keep matching them.
+    #[test]
+    fn fnv1a_64_matches_published_vectors() {
+        assert_eq!(fnv1a_64(b""), 0xcbf2_9ce4_8422_2325);
+        assert_eq!(fnv1a_64(b"a"), 0xaf63_dc4c_8601_ec8c);
+        assert_eq!(fnv1a_64(b"foobar"), 0x8594_4171_f739_67e8);
+        assert_eq!(
+            fnv1a_64(&[0xff, 0x00, 0x80]),
+            foundation::hash::fnv1a64(&[0xff, 0x00, 0x80])
+        );
+    }
 
     #[test]
     fn equal_fast_hash_cannot_hide_changed_bytes() {

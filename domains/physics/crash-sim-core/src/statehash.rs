@@ -5,8 +5,7 @@
 //! Floats are hashed bit-exact via `to_bits()` little-endian, so `0.0` and `-0.0` hash
 //! differently by design. NaN is refused: NaN means the simulation already failed.
 
-const OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
-const PRIME: u64 = 0x0000_0100_0000_01b3;
+use foundation::hash::Fnv1a64Hasher;
 
 /// Error from hashing a value that must never reach a state hash.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -25,10 +24,10 @@ impl std::fmt::Display for HashError {
 
 impl std::error::Error for HashError {}
 
-/// Incremental FNV-1a 64 hasher.
+/// Incremental FNV-1a 64 hasher over [`foundation::hash::Fnv1a64Hasher`].
 #[derive(Debug, Clone)]
 pub struct Hasher {
-    state: u64,
+    state: Fnv1a64Hasher,
 }
 
 impl Default for Hasher {
@@ -39,15 +38,14 @@ impl Default for Hasher {
 
 impl Hasher {
     pub fn new() -> Self {
-        Hasher { state: OFFSET }
+        Hasher {
+            state: Fnv1a64Hasher::new(),
+        }
     }
 
     /// Hash raw bytes.
     pub fn write_bytes(&mut self, bytes: &[u8]) {
-        for &b in bytes {
-            self.state ^= u64::from(b);
-            self.state = self.state.wrapping_mul(PRIME);
-        }
+        self.state.update(bytes);
     }
 
     /// Hash a u64 as 8 little-endian bytes.
@@ -76,11 +74,11 @@ impl Hasher {
     }
 
     pub fn finish(&self) -> u64 {
-        self.state
+        self.state.finish()
     }
 
     /// The hash as 16 lower-case hex digits.
     pub fn hex(&self) -> String {
-        format!("{:016x}", self.state)
+        format!("{:016x}", self.state.finish())
     }
 }

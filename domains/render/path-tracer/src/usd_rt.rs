@@ -8,6 +8,9 @@ use std::path::Path;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use foundation::hash::fnv1a64;
+use foundation::json::escape_json_string as json_escape;
+
 use gpu::compute_rt::{
     AccelBuildStats, GpuAddressMode, GpuHdriEnvMap, GpuLut3D, GpuPathTracer, GpuRtMaterial,
     GpuRtTriangle, GpuTextureDesc, GpuTextureFilter, GpuTextureFormat, INVALID_ID,
@@ -310,21 +313,6 @@ impl RtJobOutput {
         let _ = writeln!(s, "}}");
         s
     }
-}
-
-fn json_escape(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    for ch in raw.chars() {
-        match ch {
-            '\\' => out.push_str("\\\\"),
-            '"' => out.push_str("\\\""),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c => out.push(c),
-        }
-    }
-    out
 }
 
 /// Default OpenUSD policy for `path-tracer`: prefer provisioned `PixarNative` (`openusd-26.08`)
@@ -3029,11 +3017,7 @@ fn infer_material_from_prim_path(path: &str) -> GpuRtMaterial {
         return GpuRtMaterial::metallic_roughness([0.74, 0.72, 0.68], 0.0, 0.58);
     }
     // Subtle deterministic albedo tint per prim path so distinct props read cleanly
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for &byte in path.as_bytes() {
-        h ^= u64::from(byte);
-        h = h.wrapping_mul(0x0100_0000_01b3);
-    }
+    let h = fnv1a64(path.as_bytes());
     let b0 = (h & 0xff) as u8;
     let b1 = ((h >> 8) & 0xff) as u8;
     let b2 = ((h >> 16) & 0xff) as u8;
@@ -3659,7 +3643,37 @@ fn add_oriented_softbox(
 
 #[cfg(test)]
 mod tests {
-    use super::{RayTracingBackend::*, RenderSession};
+    use super::{RayTracingBackend::*, RenderSession, infer_material_from_prim_path, json_escape};
+
+    /// Pinned from the pre-consolidation inline FNV-1a loop over the prim path.
+    #[test]
+    fn prim_path_tint_is_unchanged_by_foundation_fnv() {
+        let bits = |path: &str| {
+            infer_material_from_prim_path(path)
+                .base_color
+                .map(f32::to_bits)
+        };
+        assert_eq!(
+            bits("/Geo/Box_17"),
+            [1_058_622_197, 1_058_991_099, 1_060_317_880]
+        );
+        assert_eq!(
+            bits("/Geo/Box_18"),
+            [1_058_313_497, 1_058_704_505, 1_060_317_880]
+        );
+    }
+
+    #[test]
+    fn json_escape_matches_rfc8259_contents() {
+        assert_eq!(
+            json_escape("RTX 4050 \"Ada\" C:\\gpu"),
+            "RTX 4050 \\\"Ada\\\" C:\\\\gpu"
+        );
+        assert_eq!(json_escape("a\nb\rc\td"), "a\\nb\\rc\\td");
+        assert_eq!(json_escape("é漢"), "é漢");
+        // Other C0 controls were emitted raw (invalid JSON) before consolidation.
+        assert_eq!(json_escape("gpu\u{1}\u{8}"), "gpu\\u0001\\b");
+    }
 
     #[test]
     fn upload_requires_matching_scene_and_active_backend() {

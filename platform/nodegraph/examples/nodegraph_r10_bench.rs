@@ -12,6 +12,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 use std::time::Instant;
 
+use foundation::hash::Fnv1a64Hasher;
 use nodegraph::eval::{EvalError, EvalMetrics, EvalStats, Evaluator};
 use nodegraph::graph::{Graph, NodeId, Position};
 use nodegraph::kind::KindRegistry;
@@ -68,25 +69,17 @@ fn compute_stats(samples: &[f64]) -> DistStats {
 }
 
 fn fnv1a_f64_slice(vals: &[f64]) -> u64 {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut h = Fnv1a64Hasher::new();
     for &v in vals {
         let bits = if v == 0.0 { 0.0_f64.to_bits() } else { v.to_bits() };
-        for b in bits.to_le_bytes() {
-            h ^= u64::from(b);
-            h = h.wrapping_mul(0x0100_0000_01b3);
-        }
+        h.update(&bits.to_le_bytes());
     }
-    h
+    h.finish()
 }
 
 fn hash_values(vals: &[Value]) -> u64 {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    let mut mix = |bytes: &[u8]| {
-        for &b in bytes {
-            h ^= u64::from(b);
-            h = h.wrapping_mul(0x0100_0000_01b3);
-        }
-    };
+    let mut h = Fnv1a64Hasher::new();
+    let mut mix = |bytes: &[u8]| h.update(bytes);
     for v in vals {
         match v {
             Value::Bool(b) => {
@@ -117,7 +110,7 @@ fn hash_values(vals: &[Value]) -> u64 {
             }
         }
     }
-    h
+    h.finish()
 }
 
 // ============================================================================
@@ -1561,5 +1554,35 @@ fn main() {
             shm.iqr_ms,
             sov.median_ms / shm.median_ms.max(1e-6)
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nodegraph::value::ImageBuf;
+
+    /// Digests pinned from the pre-consolidation inline FNV-1a loops; they must not move.
+    #[test]
+    fn digests_are_unchanged_by_foundation_fnv() {
+        assert_eq!(fnv1a_f64_slice(&[]), 0xcbf2_9ce4_8422_2325);
+        // `-0.0` is folded to `+0.0` before hashing.
+        assert_eq!(fnv1a_f64_slice(&[-0.0, 1.5]), fnv1a_f64_slice(&[0.0, 1.5]));
+        assert_eq!(
+            fnv1a_f64_slice(&[0.0, 1.5, -2.25, 1e300]),
+            0xbe3a_c4e2_f9db_65d8
+        );
+        let vals = [
+            Value::Bool(true),
+            Value::Int(-7),
+            Value::F64(-0.0),
+            Value::Text("node é".to_owned()),
+            Value::Image(ImageBuf {
+                width: 2,
+                height: 1,
+                pixels: vec![-0.0, 0.25],
+            }),
+        ];
+        assert_eq!(hash_values(&vals), 0x5f52_a949_df74_49df);
     }
 }

@@ -6,6 +6,7 @@
 //! allowed. Named follow-up: allocation-free evaluate path. The benchmark itself
 //! allocates no storage during successful timed evaluations.
 
+use foundation::hash::{FNV1A64_OFFSET, fnv1a64_update};
 use std::hint::black_box;
 use std::time::Instant;
 use timeline::anim::AnimationDriver;
@@ -25,8 +26,6 @@ const TONE_HZ: f64 = 440.0; // Deterministic synthetic audio source.
 const AMPLITUDE: f64 = 0.5; // Plan's bounded sine amplitude.
 const VIDEO_FPS: i64 = 24; // Plan's synthetic video frame rate.
 const MAX_CLIPS: u64 = 10_000_000; // Plan's accepted stress-workload ceiling.
-const FNV_OFFSET: u64 = 0xcbf29ce484222325;
-const FNV_PRIME: u64 = 0x100000001b3;
 
 #[derive(Debug, PartialEq, Eq)]
 struct Args {
@@ -108,11 +107,8 @@ fn clip_at(clips: &[Clip], p: Time) -> Option<usize> {
     (i128::from(p.0) < i128::from(clip.start.0) + i128::from(clip.len.0)).then_some(i)
 }
 
-fn hash_word(mut hash: u64, word: u64) -> u64 {
-    for byte in word.to_le_bytes() {
-        hash = (hash ^ u64::from(byte)).wrapping_mul(FNV_PRIME);
-    }
-    hash
+fn hash_word(hash: u64, word: u64) -> u64 {
+    fnv1a64_update(hash, &word.to_le_bytes())
 }
 
 fn build_error(error: impl std::fmt::Debug) -> String {
@@ -214,7 +210,7 @@ impl Bench {
     }
 
     fn evaluate_at(&self, p: Time, buf: &mut [f64]) -> Result<u64, String> {
-        let mut hash = FNV_OFFSET;
+        let mut hash = FNV1A64_OFFSET;
         for k in 0..self.tracks.len() {
             match self.eval_track(k, p, buf)? {
                 Values::Animation(value) => hash = hash_word(hash, value.to_bits()),
@@ -239,7 +235,7 @@ impl Bench {
             .try_reserve_exact(count)
             .map_err(|e| format!("scrub_bench: FAIL durations {e:?}"))?;
         let mut buf = [0.0; AUDIO_BUFFER];
-        let mut checksum = FNV_OFFSET;
+        let mut checksum = FNV1A64_OFFSET;
         for i in 0..steps {
             let p = Time((i128::from(i) * i128::from(self.span) / i128::from(steps)) as i64);
             let start = Instant::now();
@@ -479,9 +475,7 @@ mod tests {
                 _ => bytes.extend(3_u64.to_le_bytes()),
             }
         }
-        let expected = bytes.into_iter().fold(0xcbf29ce484222325_u64, |h, byte| {
-            (h ^ u64::from(byte)).wrapping_mul(0x100000001b3)
-        });
+        let expected = foundation::hash::fnv1a64(&bytes);
         assert_eq!(b.evaluate_at(p, &mut buf).unwrap(), expected);
         let error = b.eval_track(1, p, &mut []).unwrap_err();
         let too_small = format!("scrub_bench: FAIL eval track=1 t={} BufferTooSmall", p.0);
