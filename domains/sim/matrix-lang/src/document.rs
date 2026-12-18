@@ -1,17 +1,21 @@
 //! Ordered, source-only notebooks. Executing a document never reads or writes a file.
 use crate::{
-    MAX_ELEMENTS, Matrix, Notebook,
+    MAX_ELEMENTS, Matrix, MatrixError, Notebook,
     eval::{BUILTINS, MAX_BYTES, WORK_LIMIT, identifier},
     render_svg_line_plot,
 };
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs::{self, File},
     io::{Read, Write},
     path::Path,
 };
 
 const HEADER: &str = "schema=matrix-notebook-v1";
+/// Longest input name accepted by [`NotebookDocument::run_with_inputs`]. Each
+/// output element repeats its variable name in [`NotebookDocument::outputs_csv`],
+/// so this bounds the CSV a run's inputs can produce.
+pub const MAX_INPUT_NAME_BYTES: usize = 64;
 pub const TUTORIAL: &str = include_str!("../examples/tutorial.book");
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -190,29 +194,55 @@ impl NotebookDocument {
     /// Execute like [`Self::run`], starting from caller-named input matrices
     /// instead of an empty state.
     ///
-    /// Names must be distinct identifiers that are not builtins. Every matrix
-    /// must be non-empty, consistently shaped and finite. Inputs count against
-    /// the same element budget as notebook variables. Inputs are ephemeral:
-    /// they appear in the outputs of this run but never in [`Self::write`].
-    /// Any failure, including a rejected input, leaves no outputs.
+    /// Names must be distinct identifiers of at most [`MAX_INPUT_NAME_BYTES`]
+    /// bytes that are not builtins. Every matrix must be non-empty,
+    /// consistently shaped and finite. Inputs count against the same
+    /// [`MAX_ELEMENTS`] budget as notebook variables. Names and sizes are all
+    /// checked before any input is copied. Inputs are ephemeral: they appear in
+    /// the outputs of this run but never in [`Self::write`]. Any failure,
+    /// including a rejected input, leaves no outputs.
     pub fn run_with_inputs(&mut self, inputs: &[(&str, &Matrix)]) -> Result<(), String> {
         self.outputs = Outputs::default();
-        let mut vars = BTreeMap::new();
+        let mut names = BTreeSet::new();
         let mut used = 0usize;
         for &(name, value) in inputs {
+            if name.len() > MAX_INPUT_NAME_BYTES {
+                return Err(format!(
+                    "invalid input name: {} bytes exceeds {MAX_INPUT_NAME_BYTES}",
+                    name.len()
+                ));
+            }
             if !identifier(name) || BUILTINS.contains(&name) {
                 return Err(format!("invalid input name {name:?}"));
             }
-            let checked =
-                Matrix::from_vec(value.rows, value.cols, value.data.clone(), MAX_ELEMENTS)
-                    .map_err(|e| format!("input {name}: {e}"))?;
-            used += checked.data.len();
+            if !names.insert(name) {
+                return Err(format!("duplicate input {name}"));
+            }
+            let len = value
+                .rows
+                .checked_mul(value.cols)
+                .ok_or(MatrixError::ElementLimitExceeded)
+                .and_then(|len| {
+                    if len == 0 || len != value.data.len() {
+                        Err(MatrixError::ShapeMismatch)
+                    } else if len > MAX_ELEMENTS {
+                        Err(MatrixError::ElementLimitExceeded)
+                    } else {
+                        Ok(len)
+                    }
+                })
+                .map_err(|e| format!("input {name}: {e}"))?;
+            used += len;
             if used > MAX_ELEMENTS {
                 return Err(format!("input {name}: inputs exceed the element budget"));
             }
-            if vars.insert(name.to_string(), checked).is_some() {
-                return Err(format!("duplicate input {name}"));
-            }
+        }
+        let mut vars = BTreeMap::new();
+        for &(name, value) in inputs {
+            let checked =
+                Matrix::from_vec(value.rows, value.cols, value.data.clone(), MAX_ELEMENTS)
+                    .map_err(|e| format!("input {name}: {e}"))?;
+            vars.insert(name.to_string(), checked);
         }
         self.execute(vars)
     }

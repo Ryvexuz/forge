@@ -7,9 +7,11 @@ pub mod eval;
 pub mod matrix;
 
 pub use config::{ConfigError, MatrixLangConfig};
-pub use document::{NotebookDocument, Plot, TUTORIAL};
+pub use document::{MAX_INPUT_NAME_BYTES, NotebookDocument, Plot, TUTORIAL};
 pub use dsp::{conv1d_same, fft_magnitude, fft_real, fir_lowpass, ifft_real};
 pub use eval::{BUILTINS, EvalError, Notebook, render_svg_line_plot, statements};
 pub use matrix::{Index, Matrix, MatrixError};
 
-const MAX_ELEMENTS: usize = 131_072;
+/// Element budget of one notebook run: all variables together, including
+/// inputs passed to [`NotebookDocument::run_with_inputs`].
+pub const MAX_ELEMENTS: usize = 131_072;

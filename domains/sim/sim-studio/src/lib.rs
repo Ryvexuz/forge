@@ -10,7 +10,7 @@ use std::time::Instant;
 use block_sim::{BlockDiagram, BlockKind, BlockSimConfig, MotorMode, MotorSupervisor, SimTrace};
 use cfd::{CfdConfig, MacCavity, measure_cavity};
 use fem::{FemConfig, cantilever_fundamental_omega1, solve_cantilever_beam};
-use matrix_lang::{Matrix, MatrixLangConfig, NotebookDocument, TUTORIAL};
+use matrix_lang::{MAX_ELEMENTS, Matrix, MatrixLangConfig, NotebookDocument, TUTORIAL};
 use multiphysics::{
     AxialRestraint, MultiPhysicsConfig, ThermalBox, solve_bimetallic_strip,
     solve_coupled_thermo_bar, timoshenko_bimetallic_tip_deflection,
@@ -576,10 +576,12 @@ impl SimStudioApp {
 /// Binds the sample times as the `1 x N` row vector `time_name` and the
 /// samples of the scope block `scope_block` as the `1 x N` row vector
 /// `signal_name`, then runs the notebook from a clean state through
-/// [`NotebookDocument::run_with_inputs`]. The trace must contain that scope,
-/// every sample of the channel must come from it, and the channel must have one
-/// sample per time. The bound inputs are never written to the saved notebook.
-/// On any failure the notebook keeps no outputs.
+/// [`NotebookDocument::run_with_inputs`]. Exactly one channel of the trace may
+/// hold samples of that scope, every sample of that channel must come from it,
+/// and the channel must have one sample per time. Times must be finite and
+/// strictly increasing. Sizes are checked against the notebook element budget
+/// before the trace is copied. The bound inputs are never written to the saved
+/// notebook. On any failure the notebook keeps no outputs.
 pub fn run_trace_notebook(
     notebook: &mut NotebookDocument,
     trace: &SimTrace,
@@ -605,26 +607,50 @@ fn bind_scope(trace: &SimTrace, scope_block: usize) -> Result<(Matrix, Matrix), 
         target: FaultTarget::BlockSim,
         detail,
     };
-    let channel = trace
+    let mut channels = trace
         .scope_samples
         .iter()
-        .find(|samples| samples.first().is_some_and(|&(id, _)| id == scope_block))
+        .filter(|samples| samples.iter().any(|&(id, _)| id == scope_block));
+    let channel = channels
+        .next()
         .ok_or_else(|| invalid(format!("trace has no scope block {scope_block}")))?;
+    if channels.next().is_some() {
+        return Err(invalid(format!(
+            "scope {scope_block} is ambiguous: several channels hold its samples"
+        )));
+    }
     if channel.iter().any(|&(id, _)| id != scope_block) {
         return Err(invalid(format!(
             "scope {scope_block} channel mixes samples from other blocks"
         )));
     }
-    if channel.len() != trace.times.len() {
+    let n = trace.times.len();
+    if channel.len() != n {
         return Err(invalid(format!(
-            "scope {scope_block} has {} samples for {} times",
+            "scope {scope_block} has {} samples for {n} times",
             channel.len(),
-            trace.times.len()
         )));
     }
-    let n = trace.times.len();
+    if let Some(k) = trace.times.iter().position(|t| !t.is_finite()) {
+        return Err(invalid(format!("trace time {k} is non-finite")));
+    }
+    if let Some(k) = trace.times.windows(2).position(|w| w[0] >= w[1]) {
+        return Err(invalid(format!(
+            "trace times are not strictly increasing at sample {}: {} then {}",
+            k + 1,
+            trace.times[k],
+            trace.times[k + 1]
+        )));
+    }
+    // Time and signal are both bound, so together they need 2n elements.
+    if n.saturating_mul(2) > MAX_ELEMENTS {
+        return Err(solver_err(
+            FaultTarget::MatrixLang,
+            format!("trace of {n} samples: inputs exceed the element budget of {MAX_ELEMENTS}"),
+        ));
+    }
     let row = |data: Vec<f64>| {
-        Matrix::from_vec(1, n, data, usize::MAX)
+        Matrix::from_vec(1, n, data, MAX_ELEMENTS)
             .map_err(|err| invalid(format!("scope {scope_block} trace: {err}")))
     };
     Ok((

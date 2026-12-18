@@ -1,5 +1,5 @@
 //! `NotebookDocument::run_with_inputs`: caller-named input matrices.
-use matrix_lang::{Matrix, NotebookDocument};
+use matrix_lang::{MAX_ELEMENTS, MAX_INPUT_NAME_BYTES, Matrix, NotebookDocument};
 
 const BOOK: &str = "schema=matrix-notebook-v1
 %% stats plot=y
@@ -215,4 +215,67 @@ fn reopened_notebook_reproduces_outputs() {
     assert_eq!(reopened.outputs_csv(), first.outputs_csv());
     assert_eq!(reopened.plot("stats"), first.plot("stats"));
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn input_names_and_sizes_are_bounded_before_copying() {
+    assert_eq!((MAX_ELEMENTS, MAX_INPUT_NAME_BYTES), (131_072, 64));
+    let mut doc = NotebookDocument::parse(BOOK).unwrap();
+    let x = row((0..16).map(f64::from).collect());
+    let gain = Matrix::scalar(2.0);
+    let full = row(vec![1.0; MAX_ELEMENTS]);
+
+    // A 65537-byte name on a full-budget matrix would put over 8 GiB of names
+    // in the CSV. It is rejected up front, with a short message.
+    let huge = "a".repeat(65_537);
+    doc.run_with_inputs(&[("x", &x), ("gain", &gain)]).unwrap();
+    let err = doc.run_with_inputs(&[(&huge, &full)]).unwrap_err();
+    assert_eq!(err, "invalid input name: 65537 bytes exceeds 64");
+    assert_empty(&doc);
+
+    // The limit is exact, and a name over it fails even after valid inputs.
+    let at = format!("n{}", "_".repeat(MAX_INPUT_NAME_BYTES - 1));
+    let over = format!("{at}x");
+    doc.run_with_inputs(&[("x", &x), ("gain", &gain)]).unwrap();
+    let err = doc
+        .run_with_inputs(&[("x", &x), ("gain", &gain), (&over, &x)])
+        .unwrap_err();
+    assert_eq!(err, "invalid input name: 65 bytes exceeds 64");
+    assert_empty(&doc);
+    doc.run_with_inputs(&[("x", &x), ("gain", &gain), (&at, &x)])
+        .unwrap();
+    assert_eq!(doc.value(&at).unwrap(), &x);
+    let csv = doc.outputs_csv().unwrap();
+    assert_eq!(csv.lines().filter(|l| l.starts_with(&at)).count(), 16);
+
+    // Oversized or inconsistent matrices are rejected by their declared size,
+    // before their data is copied.
+    let oversized = row(vec![1.0; MAX_ELEMENTS + 1]);
+    let lying = Matrix {
+        rows: 1,
+        cols: 2,
+        data: vec![1.0; MAX_ELEMENTS + 1],
+    };
+    for (bad, msg) in [
+        (&oversized, "input x: matrix size exceeds max_elements"),
+        (&lying, "input x: matrix dimension mismatch"),
+    ] {
+        doc.run_with_inputs(&[("x", &x), ("gain", &gain)]).unwrap();
+        let err = doc
+            .run_with_inputs(&[("gain", &gain), ("x", bad)])
+            .unwrap_err();
+        assert_eq!(err, msg);
+        assert_empty(&doc);
+    }
+
+    // A full-budget input fits exactly; one more element anywhere does not.
+    let book = "schema=matrix-notebook-v1\n%% a\ns = mean(big)\n";
+    let mut sum = NotebookDocument::parse(book).unwrap();
+    let err = sum.run_with_inputs(&[("big", &full)]).unwrap_err();
+    assert!(err.starts_with("a: "), "{err}"); // `s` has no room left
+    let err = sum
+        .run_with_inputs(&[("big", &full), ("one", &Matrix::scalar(1.0))])
+        .unwrap_err();
+    assert_eq!(err, "input one: inputs exceed the element budget");
+    assert_eq!(sum.values().count(), 0);
 }

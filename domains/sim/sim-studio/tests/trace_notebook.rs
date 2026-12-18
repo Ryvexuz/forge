@@ -93,11 +93,15 @@ fn check_ramp(doc: &NotebookDocument, slope: f64) {
     let mag = values(doc, "mag");
     assert_eq!(mag.len(), 129);
     close(mag[0], mean, "DC bin");
-    for (b, y) in values(doc, "back").iter().zip(&signal) {
+    let back = values(doc, "back");
+    assert_eq!(back.len(), signal.len(), "back");
+    for (b, y) in back.iter().zip(&signal) {
         close(*b, *y, "ifft_real(fft(signal))");
     }
     // `expected = 2 * t` is the slope-2 reference computed in the notebook.
-    for (e, tk) in values(doc, "expected").iter().zip(&t) {
+    let expected = values(doc, "expected");
+    assert_eq!(expected.len(), t.len(), "expected");
+    for (e, tk) in expected.iter().zip(&t) {
         close(*e, 2.0 * tk, "expected");
     }
 
@@ -171,6 +175,7 @@ fn saved_notebook_analyses_simulated_scope_traces() {
     let doubled = |name| {
         let a = parse_csv(&csv_two)[name].clone();
         let b = values(&doc, name);
+        assert_eq!(a.len(), b.len(), "{name}");
         for ((_, _, x), y) in a.iter().zip(&b) {
             close(2.0 * x, *y, name);
         }
@@ -228,7 +233,33 @@ fn rejects_bad_traces_without_stale_outputs() {
     );
     assert_no_outputs(&doc);
 
-    // Channel identity.
+    // Channel identity: a duplicated scope id is ambiguous, whichever channel
+    // comes first.
+    let four = ramp_trace(4.0, 255);
+    for first in [0, 1] {
+        let mut dup = good.clone();
+        dup.scope_samples
+            .insert(first, four.scope_samples[0].clone());
+        assert!(dup.scope_samples.iter().all(|c| c[0].0 == SCOPE));
+        run(&mut doc, &good).unwrap();
+        block_sim_err(run(&mut doc, &dup).unwrap_err(), "scope 2 is ambiguous");
+        assert_no_outputs(&doc);
+    }
+    // A second channel holding even one sample of the scope is also ambiguous.
+    let mut stray = good.clone();
+    stray.scope_samples.push(vec![(SCOPE, 0.0)]);
+    run(&mut doc, &good).unwrap();
+    block_sim_err(run(&mut doc, &stray).unwrap_err(), "ambiguous");
+    assert_no_outputs(&doc);
+    // Distinct scope ids still select their own channel.
+    let mut other = good.clone();
+    other.scope_samples.insert(
+        0,
+        four.scope_samples[0].iter().map(|&(_, v)| (7, v)).collect(),
+    );
+    run(&mut doc, &other).unwrap();
+    check_ramp(&doc, 2.0);
+
     let mut mixed = good.clone();
     mixed.scope_samples[0][100].0 = 1;
     run(&mut doc, &good).unwrap();
@@ -248,13 +279,50 @@ fn rejects_bad_traces_without_stale_outputs() {
         assert_no_outputs(&doc);
     }
 
+    // Malformed time sequences: decreasing ([0, 1, 0.5]) and repeated times.
+    let small = |times: Vec<f64>| SimTrace {
+        scope_samples: vec![times.iter().map(|&t| (SCOPE, 2.0 * t)).collect()],
+        times,
+    };
+    for (times, want) in [
+        (
+            vec![0.0, 1.0, 0.5],
+            "not strictly increasing at sample 2: 1 then 0.5",
+        ),
+        (
+            vec![0.0, 0.5, 0.5, 1.0],
+            "not strictly increasing at sample 2: 0.5 then 0.5",
+        ),
+        (
+            vec![1.0, 0.0],
+            "not strictly increasing at sample 1: 1 then 0",
+        ),
+    ] {
+        run(&mut doc, &good).unwrap();
+        block_sim_err(run(&mut doc, &small(times)).unwrap_err(), want);
+        assert_no_outputs(&doc);
+    }
+    // The same notebook runs on a short well-ordered trace.
+    let short_ok = small(vec![0.0, 0.5, 1.0, 1.5]);
+    run(&mut doc, &short_ok).unwrap();
+    assert_eq!(values(&doc, "t"), [0.0, 0.5, 1.0, 1.5]);
+    assert_eq!(values(&doc, "signal"), [0.0, 1.0, 2.0, 3.0]);
+    // Late time disorder in a real trace.
+    let mut late = good.clone();
+    late.times[200] = late.times[198];
+    run(&mut doc, &good).unwrap();
+    block_sim_err(run(&mut doc, &late).unwrap_err(), "at sample 200");
+    assert_no_outputs(&doc);
+
     // Cumulative budget: time and signal each fit, together they do not.
+    // The trace is rejected by size before it is copied into matrices.
     let long = ramp_trace(2.0, 65_536);
     run(&mut doc, &good).unwrap();
     let err = run(&mut doc, &long).unwrap_err();
     assert_eq!(err.target(), Some(FaultTarget::MatrixLang));
     assert!(
-        err.to_string().contains("inputs exceed the element budget"),
+        err.to_string()
+            .contains("trace of 65537 samples: inputs exceed the element budget of 131072"),
         "{err}"
     );
     assert_no_outputs(&doc);
