@@ -407,7 +407,8 @@ fn shadow_transmittance_continuous_and_monotonic_across_half() {
     }
 
     let full_pane = pane_vals.last().unwrap().1;
-    let expected_pane = unoccluded.hadamard(tint) * (1.0 - f_r);
+    // Solid dielectrics apply only Fresnel on entry (no base_color surface multiply).
+    let expected_pane = unoccluded * (1.0 - f_r);
     assert!(
         max_abs_diff(full_pane, expected_pane) / expected_pane.max_component() < 5e-3,
         "full pane transmittance {full_pane:?} != expected {expected_pane:?}"
@@ -455,10 +456,9 @@ fn shadow_transmittance_continuous_and_monotonic_across_half() {
     }
 
     let full_slab = slab_vals.last().unwrap().1;
-    let expected_slab = unoccluded
-        .hadamard(tint)
-        .hadamard(beer_lambert_transmittance(sigma_a, d))
-        * ((1.0 - f_r) * (1.0 - f_r));
+    // Matching cpu_rt.rs: BL(d) * (1 - F)^2 with no entry base_color surface multiply.
+    let expected_slab =
+        unoccluded.hadamard(beer_lambert_transmittance(sigma_a, d)) * ((1.0 - f_r) * (1.0 - f_r));
     assert!(
         max_abs_diff(full_slab, expected_slab) / expected_slab.max_component() < 5e-3,
         "full slab transmittance {full_slab:?} != expected {expected_slab:?}"
@@ -484,61 +484,89 @@ fn dielectric_slab_entry_exit_applies_tint_once_not_squared() {
     let sigma_a = dielectric_sigma_a_from_color(base_color);
     let d_thin = 0.005_f64;
     let bl_thin = beer_lambert_transmittance(sigma_a, d_thin);
+    let d_unit = 1.0_f64;
+    let bl_unit = beer_lambert_transmittance(sigma_a, d_unit);
 
     let unoccluded = render_shadow_unoccluded();
 
-    // 1. Shadow transmittance on thin slab (ior = 1.0 eliminates Fresnel loss for exact tint check)
+    // 1. Shadow transmittance: solid glass applies only Fresnel on entry and Beer-Lambert
+    //    on exit (matching cpu_rt.rs). At unit thickness d = 1.0, BL(1.0) == base_color
+    //    (not base_color^2); at thin d = 0.005, BL(d) is nearly clear (not base_color).
     let mut mat_ior1 =
         RichMaterial::from_pbr(PbrMaterial::new(base_color, 0.0, 0.0, 1.0, Vec3::ZERO).unwrap());
     mat_ior1.ior = 1.0;
     mat_ior1.transmission = 1.0;
 
-    let shadow_ratio =
+    let shadow_thin =
         render_shadow_scene(make_slab_z(0.5, 0.5 + d_thin as f32, 2.0, 2.0, 1), mat_ior1);
-    let expected_shadow = unoccluded.hadamard(base_color).hadamard(bl_thin);
-    let double_tinted_shadow = unoccluded.hadamard(squared);
+    let expected_shadow_thin = unoccluded.hadamard(bl_thin);
+    let surface_tinted_shadow = unoccluded.hadamard(base_color);
     assert!(
-        max_abs_diff(shadow_ratio, expected_shadow) / unoccluded.max_component() < 2e-3,
-        "thin slab shadow {shadow_ratio:?} != single-tint Beer-Lambert {expected_shadow:?} (double-tint would be {double_tinted_shadow:?})"
+        max_abs_diff(shadow_thin, expected_shadow_thin) / unoccluded.max_component() < 2e-3,
+        "thin slab shadow {shadow_thin:?} != Beer-Lambert-only {expected_shadow_thin:?} (entry-tinted would be {surface_tinted_shadow:?})"
     );
     assert!(
-        shadow_ratio.x > double_tinted_shadow.x * 1.4
-            && shadow_ratio.y > double_tinted_shadow.y * 2.5
-            && shadow_ratio.z > double_tinted_shadow.z * 1.15,
-        "thin slab shadow regressed toward double tinting: {shadow_ratio:?} vs {double_tinted_shadow:?}"
+        shadow_thin.y > surface_tinted_shadow.y * 2.5,
+        "thin slab shadow regressed toward entry base_color multiply: {shadow_thin:?} vs {surface_tinted_shadow:?}"
     );
 
-    // 2. Primary camera path tracing through thin slab (ior = 1.0)
-    let traced_ior1 = render_through_slab(
+    let shadow_unit =
+        render_shadow_scene(make_slab_z(0.5, 0.5 + d_unit as f32, 2.0, 2.0, 1), mat_ior1);
+    let expected_shadow_unit = unoccluded.hadamard(bl_unit);
+    let double_tinted_shadow = unoccluded.hadamard(squared);
+    assert!(
+        max_abs_diff(shadow_unit, expected_shadow_unit) / unoccluded.max_component() < 2e-3,
+        "unit slab shadow {shadow_unit:?} != single Beer-Lambert {expected_shadow_unit:?} (double-tint would be {double_tinted_shadow:?})"
+    );
+    assert!(
+        shadow_unit.y > double_tinted_shadow.y * 2.5,
+        "unit slab shadow regressed toward double tinting: {shadow_unit:?} vs {double_tinted_shadow:?}"
+    );
+
+    // 2. Primary camera path tracing through unit and thin slabs (ior = 1.0)
+    let traced_thin_ior1 = render_through_slab(
         make_slab_z(-(d_thin as f32) * 0.5, (d_thin as f32) * 0.5, 2.0, 2.0, 1),
         mat_ior1,
         32,
     );
-    let expected_traced_ior1 = base_color.hadamard(bl_thin);
     assert!(
-        max_abs_diff(traced_ior1, expected_traced_ior1) < 5e-3,
-        "thin slab traced (ior=1.0) {traced_ior1:?} != single-tint {expected_traced_ior1:?} (squared={squared:?})"
+        max_abs_diff(traced_thin_ior1, bl_thin) < 5e-3,
+        "thin slab traced (ior=1.0) {traced_thin_ior1:?} != Beer-Lambert-only {bl_thin:?}"
     );
 
-    // 3. Primary camera path tracing through realistic glass slab (ior = 1.5)
+    let traced_unit_ior1 = render_through_slab(
+        make_slab_z(-(d_unit as f32) * 0.5, (d_unit as f32) * 0.5, 2.0, 2.0, 1),
+        mat_ior1,
+        32,
+    );
+    assert!(
+        max_abs_diff(traced_unit_ior1, bl_unit) < 5e-3,
+        "unit slab traced (ior=1.0) {traced_unit_ior1:?} != single Beer-Lambert {bl_unit:?} (squared={squared:?})"
+    );
+    assert!(
+        traced_unit_ior1.y > squared.y * 2.5,
+        "unit slab traced (ior=1.0) regressed toward double tinting: {traced_unit_ior1:?} vs {squared:?}"
+    );
+
+    // 3. Primary camera path tracing through realistic glass slab (ior = 1.5, unit thickness)
     let mut mat_glass = mat_ior1;
     mat_glass.ior = 1.5;
     let f_r = normal_fresnel(1.5);
-    let traced_glass = render_through_slab(
-        make_slab_z(-(d_thin as f32) * 0.5, (d_thin as f32) * 0.5, 2.0, 2.0, 1),
+    let traced_glass_unit = render_through_slab(
+        make_slab_z(-(d_unit as f32) * 0.5, (d_unit as f32) * 0.5, 2.0, 2.0, 1),
         mat_glass,
         512,
     );
-    // Single transmission pass (1-f_r)^2; first internal double-bounce adds (1-f_r)^2 * f_r^2 (~0.0015)
-    let expected_glass = base_color.hadamard(bl_thin) * ((1.0 - f_r) * (1.0 - f_r));
+    // Single transmission pass (1-f_r)^2; first internal double-bounce adds tiny f_r^2 term.
+    let expected_glass_unit = bl_unit * ((1.0 - f_r) * (1.0 - f_r));
     let squared_glass = squared * ((1.0 - f_r) * (1.0 - f_r));
     assert!(
-        max_abs_diff(traced_glass, expected_glass) < 0.02,
-        "thin slab traced (ior=1.5) {traced_glass:?} != single-tint {expected_glass:?} (squared={squared_glass:?})"
+        max_abs_diff(traced_glass_unit, expected_glass_unit) < 0.02,
+        "unit slab traced (ior=1.5) {traced_glass_unit:?} != single Beer-Lambert {expected_glass_unit:?} (squared={squared_glass:?})"
     );
     assert!(
-        traced_glass.y > squared_glass.y * 2.5,
-        "thin glass slab green channel regressed toward double tinting: {traced_glass:?} vs {squared_glass:?}"
+        traced_glass_unit.y > squared_glass.y * 2.5,
+        "unit glass slab green channel regressed toward double tinting: {traced_glass_unit:?} vs {squared_glass:?}"
     );
 }
 
@@ -571,9 +599,7 @@ fn beer_lambert_exact_thickness_scaling() {
     let mut shadow_samples = Vec::new();
     for &d in &thicknesses {
         let rad = render_shadow_scene(make_slab_z(0.5, 0.5 + d as f32, 2.0, 2.0, 1), glass_mat);
-        let expected = unoccluded
-            .hadamard(color)
-            .hadamard(beer_lambert_transmittance(sigma_a, d))
+        let expected = unoccluded.hadamard(beer_lambert_transmittance(sigma_a, d))
             * ((1.0 - f_r) * (1.0 - f_r));
         assert!(
             max_abs_diff(rad, expected) / expected.max_component() < 5e-3,
@@ -602,7 +628,7 @@ fn beer_lambert_exact_thickness_scaling() {
             ior1_mat,
             16,
         );
-        let expected = color.hadamard(beer_lambert_transmittance(sigma_a, d));
+        let expected = beer_lambert_transmittance(sigma_a, d);
         assert!(
             max_abs_diff(rad, expected) < 2e-3,
             "traced (ior=1.0) Beer-Lambert mismatch at d={d}: got {rad:?}, expected {expected:?}"
@@ -626,8 +652,7 @@ fn beer_lambert_exact_thickness_scaling() {
             glass_mat,
             512,
         );
-        let expected =
-            color.hadamard(beer_lambert_transmittance(sigma_a, d)) * ((1.0 - f_r) * (1.0 - f_r));
+        let expected = beer_lambert_transmittance(sigma_a, d) * ((1.0 - f_r) * (1.0 - f_r));
         assert!(
             max_abs_diff(rad, expected) < 0.02,
             "traced (ior=1.5) Beer-Lambert mismatch at d={d}: got {rad:?}, expected {expected:?}"
@@ -843,5 +868,89 @@ fn dielectric_and_eye_cornea_no_nan_inf_no_energy_gain() {
     assert!(
         center[2] > center[0] * 1.3 && center[2] > 0.05,
         "EyeCornea failed to refract blue iris: {center:?}"
+    );
+}
+
+#[test]
+fn unentered_back_face_pane_does_not_absorb_over_distance() {
+    let tint = Vec3::new(0.60, 0.20, 0.80);
+    let ior = 1.5;
+    let f_r = normal_fresnel(ior);
+    let mut glass_mat =
+        RichMaterial::from_pbr(PbrMaterial::new(tint, 0.0, 0.0, 1.0, Vec3::ZERO).unwrap());
+    glass_mat.ior = ior;
+    glass_mat.transmission = 1.0;
+
+    // 1. Shadow rays travel +Z from receiver (z = 0) toward light (z = 2).
+    //    make_quad_z(..., true, 1) faces +Z, so shadow rays strike an unmatched back face.
+    let unoccluded = render_shadow_unoccluded();
+    let expected_shadow = unoccluded * (1.0 - f_r);
+    let shadow_near = render_shadow_scene(make_quad_z(0.5, 2.0, 2.0, true, 1), glass_mat);
+    let shadow_far = render_shadow_scene(make_quad_z(1.5, 2.0, 2.0, true, 1), glass_mat);
+    assert!(
+        max_abs_diff(shadow_near, expected_shadow) / unoccluded.max_component() < 5e-3,
+        "shadow near unentered back face {shadow_near:?} != Fresnel-only {expected_shadow:?}"
+    );
+    assert!(
+        max_abs_diff(shadow_far, expected_shadow) / unoccluded.max_component() < 5e-3,
+        "shadow far unentered back face {shadow_far:?} != Fresnel-only {expected_shadow:?}"
+    );
+    assert!(
+        max_abs_diff(shadow_near, shadow_far) / unoccluded.max_component() < 2e-3,
+        "unentered back-face shadow darkened with receiver distance: near={shadow_near:?}, far={shadow_far:?}"
+    );
+
+    // 2. Primary camera rays travel -Z from eye (+Z) toward emissive wall (z = -3).
+    //    make_quad_z(0.0, ..., false, 1) faces -Z, so camera rays strike an unmatched back face.
+    let render_pane_from_z = |eye_z: f64, mat: RichMaterial, spp: u32| -> Vec3 {
+        let mut tris = make_quad_z(-3.0, 4.0, 4.0, true, 0);
+        tris.extend(make_quad_z(0.0, 4.0, 4.0, false, 1));
+        let bvh = StudioBvh::build(tris, Vec::new(), 1e3).unwrap();
+        let wall =
+            RichMaterial::from_pbr(PbrMaterial::new(Vec3::ZERO, 0.0, 1.0, 0.0, Vec3::ONE).unwrap());
+        let scene = StudioScene {
+            camera: Camera {
+                eye: Vec3::new(0.0, 0.0, eye_z),
+                look_at: Vec3::ZERO,
+                up: Vec3::new(0.0, 1.0, 0.0),
+                fov_y_deg: 8.0,
+            },
+            bvh,
+            materials: vec![wall, mat],
+            textures: Vec::new(),
+            lights: Vec::new(),
+            backdrop: black_backdrop(),
+            character_aabb: None,
+            lights_visible_to_camera: false,
+        };
+        let out = render_tile_mt(&scene, default_params(4, 4, spp, 6, 515));
+        assert_finite_and_bounded(&out, Some(1.0 + 1e-4), "unentered_back_face_camera");
+        mean_radiance(&out)
+    };
+
+    let mut ior1_mat = glass_mat;
+    ior1_mat.ior = 1.0;
+    let cam_near_ior1 = render_pane_from_z(0.5, ior1_mat, 16);
+    let cam_far_ior1 = render_pane_from_z(2.5, ior1_mat, 16);
+    assert!(
+        max_abs_diff(cam_near_ior1, Vec3::ONE) < 1e-3
+            && max_abs_diff(cam_far_ior1, Vec3::ONE) < 1e-3,
+        "unentered back-face pane (ior=1.0) absorbed over camera distance: near={cam_near_ior1:?}, far={cam_far_ior1:?}"
+    );
+
+    let expected_cam = Vec3::splat(1.0 - f_r);
+    let cam_near = render_pane_from_z(0.5, glass_mat, 512);
+    let cam_far = render_pane_from_z(2.5, glass_mat, 512);
+    assert!(
+        max_abs_diff(cam_near, expected_cam) < 0.02,
+        "camera near unentered back face {cam_near:?} != Fresnel-only {expected_cam:?}"
+    );
+    assert!(
+        max_abs_diff(cam_far, expected_cam) < 0.02,
+        "camera far unentered back face {cam_far:?} != Fresnel-only {expected_cam:?}"
+    );
+    assert!(
+        max_abs_diff(cam_near, cam_far) < 0.02,
+        "unentered back-face pane darkened with camera distance: near={cam_near:?}, far={cam_far:?}"
     );
 }

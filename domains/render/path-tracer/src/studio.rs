@@ -584,6 +584,75 @@ pub fn beer_lambert_transmittance(sigma_a: Vec3, dist: f64) -> Vec3 {
     Vec3::new(ch(sigma_a.x), ch(sigma_a.y), ch(sigma_a.z))
 }
 
+#[derive(Clone, Copy)]
+struct MediumEntry {
+    mat_id: u32,
+    sigma_a: Vec3,
+    dist: f64,
+}
+
+/// Fixed-capacity stack tracking entered solid dielectric media so Beer-Lambert absorption
+/// is only applied after a matching front-face entry (never on unmatched back-face hits).
+struct MediumStack {
+    entries: [MediumEntry; 4],
+    len: usize,
+}
+
+impl MediumStack {
+    #[inline]
+    fn new() -> Self {
+        Self {
+            entries: [MediumEntry {
+                mat_id: 0,
+                sigma_a: Vec3::ZERO,
+                dist: 0.0,
+            }; 4],
+            len: 0,
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, mat_id: u32, sigma_a: Vec3) {
+        if let Some(slot) = self.entries[..self.len]
+            .iter_mut()
+            .find(|e| e.mat_id == mat_id)
+        {
+            slot.sigma_a = sigma_a;
+            return;
+        }
+        if self.len < self.entries.len() {
+            self.entries[self.len] = MediumEntry {
+                mat_id,
+                sigma_a,
+                dist: 0.0,
+            };
+            self.len += 1;
+        }
+    }
+
+    #[inline]
+    fn find(&self, mat_id: u32) -> Option<usize> {
+        self.entries[..self.len]
+            .iter()
+            .rposition(|e| e.mat_id == mat_id)
+    }
+
+    #[inline]
+    fn remove(&mut self, idx: usize) {
+        for i in (idx + 1)..self.len {
+            self.entries[i - 1] = self.entries[i];
+        }
+        self.len = self.len.saturating_sub(1);
+    }
+
+    #[inline]
+    fn add_dist(&mut self, d: f64) {
+        if self.len > 0 && d.is_finite() && d > 0.0 {
+            self.entries[self.len - 1].dist += d;
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct EvalSurfaceParams {
     pub pbr: PbrMaterial,
@@ -728,6 +797,7 @@ fn trace_shadow_transmittance(
     mut exclude_hair_seg: Option<u32>,
 ) -> Vec3 {
     let mut trans = Vec3::ONE;
+    let mut med_stack = MediumStack::new();
     for _ in 0..8 {
         let Some(ray) = Ray::new(origin, dir, 1e-5, remaining_dist) else {
             break;
@@ -735,6 +805,7 @@ fn trace_shadow_transmittance(
         let Some(hit) = scene.bvh.intersect_excluding_hair(&ray, exclude_hair_seg) else {
             return trans;
         };
+        med_stack.add_dist(hit.t);
         exclude_hair_seg = None;
         let mat = &scene.materials[hit.material_id as usize];
         if let RichHitKind::Hair { seg_idx, .. } = hit.kind {
@@ -752,6 +823,7 @@ fn trace_shadow_transmittance(
             }
             exclude_hair_seg = Some(seg_idx);
             origin = hit.pos + dir * 2e-5;
+            med_stack.add_dist(2e-5);
             remaining_dist = (remaining_dist - hit.t - 2e-5).max(0.0);
             if remaining_dist <= 1e-5 {
                 return trans;
@@ -762,6 +834,7 @@ fn trace_shadow_transmittance(
             let a = f64::from(scene.textures[tid].sample_alpha(hit.uv[0], hit.uv[1]));
             if a < mat.alpha_cutoff {
                 origin = hit.pos + dir * 2e-5;
+                med_stack.add_dist(2e-5);
                 remaining_dist = (remaining_dist - hit.t - 2e-5).max(0.0);
                 if remaining_dist <= 1e-5 {
                     return trans;
@@ -776,19 +849,26 @@ fn trace_shadow_transmittance(
             let eta = if hit.front_face { 1.0 / ior } else { ior };
             let f_r = fresnel_dielectric_exact(cos_i, eta);
             let fresnel_trans = (1.0 - f_r).clamp(0.0, 1.0);
-            let raw_tint = if let Some(tid) = mat.albedo_tex {
-                scene.textures[tid]
-                    .sample_rgb_f64(hit.uv[0], hit.uv[1])
-                    .hadamard(mat.base.base_color)
-            } else {
-                mat.base.base_color
-            };
-            let tint = clamp_rgb_unit(raw_tint);
+            // Solid dielectrics match cpu_rt.rs: only Fresnel on entry, and Beer-Lambert
+            // absorption on exit when there was a matching entry into this material.
             let step_trans = if hit.front_face {
-                tint
+                let raw_tint = if let Some(tid) = mat.albedo_tex {
+                    scene.textures[tid]
+                        .sample_rgb_f64(hit.uv[0], hit.uv[1])
+                        .hadamard(mat.base.base_color)
+                } else {
+                    mat.base.base_color
+                };
+                let sigma_a = dielectric_sigma_a_from_color(clamp_rgb_unit(raw_tint));
+                med_stack.push(hit.material_id, sigma_a);
+                Vec3::ONE
+            } else if let Some(idx) = med_stack.find(hit.material_id) {
+                let entry = med_stack.entries[idx];
+                let atten = beer_lambert_transmittance(entry.sigma_a, entry.dist);
+                med_stack.remove(idx);
+                atten
             } else {
-                let sigma_a = dielectric_sigma_a_from_color(tint);
-                beer_lambert_transmittance(sigma_a, hit.t)
+                Vec3::ONE
             };
             let weight = (trans_prob * fresnel_trans).clamp(0.0, 1.0);
             trans = clamp_rgb_unit(trans.hadamard(step_trans) * weight);
@@ -796,6 +876,7 @@ fn trace_shadow_transmittance(
                 return Vec3::ZERO;
             }
             origin = hit.pos + dir * 2e-5;
+            med_stack.add_dist(2e-5);
             remaining_dist = (remaining_dist - hit.t - 2e-5).max(0.0);
             if remaining_dist <= 1e-5 {
                 return trans;
@@ -884,6 +965,7 @@ fn trace_studio_path(
     let mut exclude_hair_seg: Option<u32> = None;
     let mut surface_depth = 0_u32;
     let mut hair_bounces = 0_u32;
+    let mut med_stack = MediumStack::new();
 
     for depth in 0..(params.max_depth.saturating_add(6)) {
         let bvh_hit = scene.bvh.intersect_excluding_hair(&ray, exclude_hair_seg);
@@ -929,6 +1011,7 @@ fn trace_studio_path(
         };
 
         let mat = &scene.materials[hit.material_id as usize];
+        med_stack.add_dist(hit.t);
 
         // Cutout alpha test (e.g. eyelash cards)
         if let Some(tid) = mat.alpha_tex {
@@ -940,6 +1023,7 @@ fn trace_studio_path(
                     t_min: 1e-5,
                     t_max: 1e9,
                 };
+                med_stack.add_dist(2e-5);
                 continue;
             }
         }
@@ -1034,6 +1118,7 @@ fn trace_studio_path(
                 t_min: 1e-5,
                 t_max: 1e9,
             };
+            med_stack.add_dist(3e-5);
             continue;
         }
 
@@ -1070,12 +1155,17 @@ fn trace_studio_path(
             // Exact Fresnel importance sampling keeps every reflection/refraction sample
             // energy-conserving (weight 1.0) and avoids grazing/TIR fireflies.
             let p_reflect = f_r.clamp(0.0, 1.0);
-            let internal_atten = if hit.front_face {
-                Vec3::ONE
+            // Apply Beer-Lambert absorption only when exiting or reflecting inside a
+            // solid dielectric that this path actually entered on a prior front-face hit.
+            let med_idx = if hit.front_face {
+                None
             } else {
-                let sigma_a = dielectric_sigma_a_from_color(surf.pbr.base_color);
-                beer_lambert_transmittance(sigma_a, hit.t)
+                med_stack.find(hit.material_id)
             };
+            let internal_atten = med_idx.map_or(Vec3::ONE, |idx| {
+                let entry = med_stack.entries[idx];
+                beer_lambert_transmittance(entry.sigma_a, entry.dist)
+            });
             if rng.next_f64() < p_reflect {
                 let wi = (h_vec * (2.0 * wo.dot(h_vec)) - wo)
                     .normalize_checked()
@@ -1084,6 +1174,9 @@ fn trace_studio_path(
                     break;
                 }
                 throughput = throughput.hadamard(internal_atten);
+                if let Some(idx) = med_idx {
+                    med_stack.entries[idx].dist = 0.0;
+                }
                 prev_specular_delta = alpha_r <= 0.05;
                 prev_bsdf_pdf = 1.0;
                 ray = Ray {
@@ -1092,18 +1185,20 @@ fn trace_studio_path(
                     t_min: 1e-5,
                     t_max: 1e9,
                 };
+                med_stack.add_dist(2e-5);
             } else if let Some(wt) = refract_snell(wo, h_vec, eta) {
                 if wt.dot(hit.geom_normal) >= 0.0 {
                     break;
                 }
-                // Apply surface tint once on entry; apply Beer-Lambert absorption on exit
-                // instead of double-tinting base_color on both faces.
-                let step_trans = if hit.front_face {
-                    surf.pbr.base_color
-                } else {
-                    internal_atten
-                };
-                throughput = throughput.hadamard(step_trans);
+                // Match cpu_rt.rs: no surface base_color multiply on entry for solid
+                // dielectrics; volume attenuation happens via Beer-Lambert on exit.
+                throughput = throughput.hadamard(internal_atten);
+                if hit.front_face {
+                    let sigma_a = dielectric_sigma_a_from_color(surf.pbr.base_color);
+                    med_stack.push(hit.material_id, sigma_a);
+                } else if let Some(idx) = med_idx {
+                    med_stack.remove(idx);
+                }
                 prev_specular_delta = alpha_r <= 0.05;
                 prev_bsdf_pdf = 1.0;
                 ray = Ray {
@@ -1112,12 +1207,16 @@ fn trace_studio_path(
                     t_min: 1e-5,
                     t_max: 1e9,
                 };
+                med_stack.add_dist(2e-5);
             } else {
                 // Total internal reflection fallback
                 let wi = (h_vec * (2.0 * wo.dot(h_vec)) - wo)
                     .normalize_checked()
                     .unwrap_or(surf.shading_normal);
                 throughput = throughput.hadamard(internal_atten);
+                if let Some(idx) = med_idx {
+                    med_stack.entries[idx].dist = 0.0;
+                }
                 prev_specular_delta = true;
                 ray = Ray {
                     origin: hit.pos + hit.geom_normal * 2e-5,
@@ -1125,6 +1224,7 @@ fn trace_studio_path(
                     t_min: 1e-5,
                     t_max: 1e9,
                 };
+                med_stack.add_dist(2e-5);
             }
             if !throughput.is_finite() || throughput.max_component() <= 1e-6 {
                 break;
