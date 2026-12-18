@@ -48,7 +48,8 @@ static STAGING_COUNTER: AtomicU64 = AtomicU64::new(0);
 pub struct VideoPlateBinding {
     /// Target [`CompOp::Source`] node in the compositor graph.
     pub node: NodeId,
-    /// Path to the input video file (must be non-empty, `..`-free, and not a symlink).
+    /// Path to the input video file (must be non-empty, `..`-free, and have no symlink or
+    /// reparse-point components, including ancestor directories).
     pub path: PathBuf,
     /// Container stream index to decode, or `None` to select the first video track.
     pub stream_index: Option<usize>,
@@ -143,7 +144,8 @@ pub struct TrackFrameScore {
 /// Configuration for [`render_video_comp`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct VideoCompConfig {
-    /// Output Matroska file path (must be `..`-free and not a symlink).
+    /// Output Matroska file path (must be `..`-free and have no symlink or reparse-point
+    /// components, including ancestor directories).
     pub destination: PathBuf,
     /// Explicit decode limits enforced when opening input video plates and bounding frame count.
     pub decode_limits: DecodeLimits,
@@ -157,10 +159,15 @@ pub struct VideoCompConfig {
     /// Maximum allowed width or height in pixels.
     pub max_dim: usize,
     /// Optional explicit output framerate in frames per second; `None` infers from the first plate
-    /// (falling back to `30` when container metadata omits framerate).
+    /// with a known framerate (falling back to `30` when container metadata omits framerate).
+    /// Because [`VideoStreamConfig::encode`] takes integer `u32` FPS, fractional NTSC rates such
+    /// as `30000/1001` are rounded to whole FPS (`30`) on output and can drift over long clips.
     pub fps: Option<u32>,
     /// Whether an existing regular file at `destination` may be replaced atomically.
     /// Symlinks and directories are always rejected regardless of this flag.
+    /// When `false`, destination existence is checked before renaming the staged file rather than
+    /// via a no-clobber rename syscall, so a concurrent external writer creating `destination` in
+    /// between those two steps may be overwritten.
     pub overwrite: bool,
 }
 
@@ -232,6 +239,15 @@ pub enum VideoCompError {
         expected: (u32, u32),
         actual: (u32, u32),
     },
+    UnsupportedPlateColorimetry {
+        node: NodeId,
+        detail: String,
+    },
+    MismatchedPlateFramerate {
+        node: NodeId,
+        expected: Rational,
+        actual: Rational,
+    },
     EmptyFrameRange {
         start: usize,
         end: usize,
@@ -292,6 +308,18 @@ impl fmt::Display for VideoCompError {
             } => write!(
                 f,
                 "plate node {node} dimensions {aw}x{ah} do not match expected {ew}x{eh}"
+            ),
+            Self::UnsupportedPlateColorimetry { node, detail } => {
+                write!(f, "plate node {node} has unsupported colorimetry: {detail}")
+            }
+            Self::MismatchedPlateFramerate {
+                node,
+                expected,
+                actual,
+            } => write!(
+                f,
+                "plate node {node} framerate {}/{} does not match expected {}/{}",
+                actual.num, actual.den, expected.num, expected.den
             ),
             Self::EmptyFrameRange { start, end } => {
                 write!(f, "empty or out-of-range frame slice {start}..{end}")
@@ -356,6 +384,29 @@ struct TrackRuntime {
     prev_frame: Option<ImageRgba>,
     curr_quad: PlanarQuad,
     cumulative: Homography,
+}
+
+struct GraphRestoreGuard<'a> {
+    graph: &'a mut CompGraph,
+    saved_ops: Vec<(NodeId, CompOp)>,
+}
+
+impl<'a> GraphRestoreGuard<'a> {
+    fn new(graph: &'a mut CompGraph, saved_ops: Vec<(NodeId, CompOp)>) -> Self {
+        Self { graph, saved_ops }
+    }
+
+    fn graph_mut(&mut self) -> &mut CompGraph {
+        self.graph
+    }
+}
+
+impl Drop for GraphRestoreGuard<'_> {
+    fn drop(&mut self) {
+        for (node, op) in self.saved_ops.drain(..) {
+            let _ = self.graph.set_op(node, op);
+        }
+    }
 }
 
 struct StagedVideoWriter {
@@ -492,6 +543,23 @@ impl Drop for StagedVideoWriter {
 /// sibling temporary file created with `create_new`, and atomically renames to `config.destination`
 /// only after `finish()` succeeds. Any validation, decoding, tracking, evaluation, or encoding
 /// error cleans up the staging file and leaves `config.destination` untouched.
+///
+/// # Graph preservation
+/// The original [`CompOp`] of every bound [`CompOp::Source`] and [`CompOp::PlanarWarp`] node is
+/// saved before rendering and restored on every exit path (both success and error), so callers can
+/// safely reuse the same [`CompGraph`] across multiple renders.
+///
+/// # Colorimetry, alpha, and framerate notes
+/// - Input plates are validated against BT.709 limited-range colorimetry: full-range streams and
+///   non-BT.709 matrix or primaries tags are rejected; untagged streams are accepted.
+/// - All plates with a known container framerate must match as exact rationals.
+/// - Output is encoded as BT.709 limited-range YUV420p FFV1; the composited alpha channel is
+///   dropped on output.
+/// - When `config.color_pipeline` is `None`, the output stream is tagged with H.273 transfer code
+///   `13` (sRGB), matching Desktop Studio (note that `nle::file_variant` currently requires
+///   transfer code `1`).
+/// - Because the Matroska encoder configuration accepts integer `u32` FPS, fractional NTSC rates
+///   such as `30000/1001` are rounded to whole FPS on output.
 pub fn render_video_comp(
     graph: &mut CompGraph,
     output_node: NodeId,
@@ -637,6 +705,7 @@ pub fn render_video_comp(
     let mut open_plates: Vec<OpenPlate> = Vec::with_capacity(plates.len());
     let mut input_backends: BTreeMap<NodeId, CodecBackendId> = BTreeMap::new();
     let mut expected_dims: Option<(u32, u32)> = None;
+    let mut expected_rate: Option<Rational> = None;
     let mut inferred_fps: Option<u32> = None;
 
     for (idx, (plate, abs_path)) in plates.iter().zip(&validated_plate_paths).enumerate() {
@@ -655,15 +724,11 @@ pub fn render_video_comp(
         let w = reader.track().width.unwrap_or(reader.config().width);
         let h = reader.track().height.unwrap_or(reader.config().height);
         validate_dimensions(w, h, config.max_dim, &config.decode_limits)?;
+        validate_plate_colorimetry(plate.node, reader.track().color.or(reader.config().color))?;
 
         match expected_dims {
             None => {
                 expected_dims = Some((w, h));
-                inferred_fps = reader
-                    .track()
-                    .framerate
-                    .and_then(rational_to_fps)
-                    .or_else(|| reader.config().framerate.and_then(rational_to_fps));
             }
             Some((ew, eh)) if (w, h) != (ew, eh) => {
                 return Err(VideoCompError::MismatchedPlateDimensions {
@@ -673,6 +738,28 @@ pub fn render_video_comp(
                 });
             }
             Some(_) => {}
+        }
+
+        let plate_rate = reader
+            .track()
+            .framerate
+            .and_then(valid_positive_rational)
+            .or_else(|| reader.config().framerate.and_then(valid_positive_rational));
+        if let Some(rate) = plate_rate {
+            match expected_rate {
+                None => {
+                    expected_rate = Some(rate);
+                    inferred_fps = rational_to_fps(rate);
+                }
+                Some(expected) if !rationals_equal(expected, rate) => {
+                    return Err(VideoCompError::MismatchedPlateFramerate {
+                        node: plate.node,
+                        expected,
+                        actual: rate,
+                    });
+                }
+                Some(_) => {}
+            }
         }
 
         input_backends.insert(plate.node, reader.backend());
@@ -743,6 +830,26 @@ pub fn render_video_comp(
     let mut frames_written: usize = 0;
     let mut track_scores: Vec<TrackFrameScore> = Vec::new();
     let mut decoded_images: Vec<Option<ImageRgba>> = vec![None; open_plates.len()];
+
+    // Snapshot original ops of all bound Source and PlanarWarp nodes so they are restored on every
+    // exit path (success or error) and callers can safely reuse the same CompGraph.
+    let mut saved_ops: Vec<(NodeId, CompOp)> =
+        Vec::with_capacity(open_plates.len() + track_runtimes.len());
+    for plate in &open_plates {
+        let op = graph
+            .node(plate.node)
+            .cloned()
+            .ok_or(VideoCompError::MissingNode(plate.node))?;
+        saved_ops.push((plate.node, op));
+    }
+    for tr in &track_runtimes {
+        let op = graph
+            .node(tr.warp_node)
+            .cloned()
+            .ok_or(VideoCompError::MissingNode(tr.warp_node))?;
+        saved_ops.push((tr.warp_node, op));
+    }
+    let mut graph_guard = GraphRestoreGuard::new(graph, saved_ops);
 
     let mut frame_index: usize = 0;
     loop {
@@ -860,11 +967,11 @@ pub fn render_video_comp(
                 })?;
 
             if frame_index == tr.reference_frame {
-                tr.prev_frame = Some(curr_img.clone());
+                copy_image_into_slot(&mut tr.prev_frame, curr_img);
                 tr.curr_quad = tr.initial_quad;
                 tr.cumulative = Homography::identity();
                 if in_emit_range {
-                    graph.set_op(
+                    graph_guard.graph_mut().set_op(
                         tr.warp_node,
                         CompOp::PlanarWarp {
                             input: tr.warp_input,
@@ -937,10 +1044,10 @@ pub fn render_video_comp(
 
                 tr.cumulative = cum;
                 tr.curr_quad = next_quad;
-                tr.prev_frame = Some(curr_img.clone());
+                copy_image_into_slot(&mut tr.prev_frame, curr_img);
 
                 if in_emit_range {
-                    graph.set_op(
+                    graph_guard.graph_mut().set_op(
                         tr.warp_node,
                         CompOp::PlanarWarp {
                             input: tr.warp_input,
@@ -968,11 +1075,15 @@ pub fn render_video_comp(
                         plate.node
                     ))
                 })?;
-                graph.set_op(plate.node, CompOp::Source(img))?;
+                graph_guard
+                    .graph_mut()
+                    .set_op(plate.node, CompOp::Source(img))?;
             }
 
             if let Some(pipeline) = &compiled_pipeline {
-                let (ew, eh, display_rgba8) = graph.eval_to_display_rgba8(output_node, pipeline)?;
+                let (ew, eh, display_rgba8) = graph_guard
+                    .graph_mut()
+                    .eval_to_display_rgba8(output_node, pipeline)?;
                 if ew != width_usize || eh != height_usize {
                     return Err(VideoCompError::InvalidDimensions {
                         width: u32::try_from(ew).unwrap_or(u32::MAX),
@@ -984,7 +1095,7 @@ pub fn render_video_comp(
                 }
                 rgba8_pixels_to_yuv420_bt709_limited_into(&display_rgba8, &mut out_frame);
             } else {
-                let linear = graph.eval(output_node)?;
+                let linear = graph_guard.graph_mut().eval(output_node)?;
                 if linear.width != width_usize || linear.height != height_usize {
                     return Err(VideoCompError::InvalidDimensions {
                         width: u32::try_from(linear.width).unwrap_or(u32::MAX),
@@ -1094,6 +1205,59 @@ fn validate_track_params(params: &PlanarTrackParams) -> Result<(), VideoCompErro
         ));
     }
     Ok(())
+}
+
+fn validate_plate_colorimetry(
+    node: NodeId,
+    color: Option<ColorMetadata>,
+) -> Result<(), VideoCompError> {
+    let Some(c) = color else {
+        return Ok(());
+    };
+    if c.full_range == Some(true) {
+        return Err(VideoCompError::UnsupportedPlateColorimetry {
+            node,
+            detail: "full-range video; only BT.709 limited range is supported".into(),
+        });
+    }
+    if let Some(m) = c.matrix
+        && m != BT709_CODE
+    {
+        return Err(VideoCompError::UnsupportedPlateColorimetry {
+            node,
+            detail: format!("matrix code {m}; only BT.709 limited range is supported"),
+        });
+    }
+    if let Some(p) = c.primaries
+        && p != BT709_CODE
+    {
+        return Err(VideoCompError::UnsupportedPlateColorimetry {
+            node,
+            detail: format!("primaries code {p}; only BT.709 limited range is supported"),
+        });
+    }
+    Ok(())
+}
+
+fn valid_positive_rational(r: Rational) -> Option<Rational> {
+    (r.num > 0 && r.den > 0).then_some(r)
+}
+
+fn rationals_equal(a: Rational, b: Rational) -> bool {
+    debug_assert!(a.num > 0 && a.den > 0 && b.num > 0 && b.den > 0);
+    i64::from(a.num) * i64::from(b.den) == i64::from(b.num) * i64::from(a.den)
+}
+
+fn copy_image_into_slot(slot: &mut Option<ImageRgba>, src: &ImageRgba) {
+    if let Some(dst) = slot
+        && dst.width == src.width
+        && dst.height == src.height
+        && dst.pixels.len() == src.pixels.len()
+    {
+        dst.pixels.copy_from_slice(&src.pixels);
+    } else {
+        *slot = Some(src.clone());
+    }
 }
 
 fn rational_to_fps(r: Rational) -> Option<u32> {
@@ -1535,6 +1699,134 @@ mod tests {
         assert_eq!(rational_to_fps(Rational::new(0, 1)), None);
         assert_eq!(rational_to_fps(Rational::new(24, 0)), None);
         assert_eq!(rational_to_fps(Rational::new(-24, 1)), None);
+    }
+
+    #[test]
+    fn rational_comparison_and_validation_handle_reduced_and_ntsc_rates() {
+        assert_eq!(
+            valid_positive_rational(Rational::new(24, 1)),
+            Some(Rational::new(24, 1))
+        );
+        assert_eq!(valid_positive_rational(Rational::new(0, 1)), None);
+        assert_eq!(valid_positive_rational(Rational::new(24, 0)), None);
+        assert_eq!(valid_positive_rational(Rational::new(-24, 1)), None);
+        assert_eq!(valid_positive_rational(Rational::new(24, -1)), None);
+
+        assert!(rationals_equal(
+            Rational::new(24, 1),
+            Rational::new(24_000, 1_000)
+        ));
+        assert!(rationals_equal(
+            Rational::new(24_000, 1001),
+            Rational::new(48_000, 2002)
+        ));
+        assert!(!rationals_equal(Rational::new(24, 1), Rational::new(30, 1)));
+        assert!(!rationals_equal(
+            Rational::new(30_000, 1001),
+            Rational::new(30, 1)
+        ));
+        assert!(rationals_equal(
+            Rational::new(i32::MAX, 1),
+            Rational::new(i32::MAX, 1)
+        ));
+    }
+
+    #[test]
+    fn plate_colorimetry_validation_matches_bt709_limited_rules() {
+        // Untagged or partially untagged BT.709 limited metadata is accepted.
+        assert!(validate_plate_colorimetry(1, None).is_ok());
+        assert!(
+            validate_plate_colorimetry(
+                1,
+                Some(ColorMetadata {
+                    primaries: Some(1),
+                    transfer: Some(1),
+                    matrix: Some(1),
+                    full_range: Some(false),
+                })
+            )
+            .is_ok()
+        );
+        // Output files tagged with sRGB transfer (13) remain valid BT.709 limited inputs.
+        assert!(
+            validate_plate_colorimetry(
+                1,
+                Some(ColorMetadata {
+                    primaries: Some(1),
+                    transfer: Some(13),
+                    matrix: Some(1),
+                    full_range: Some(false),
+                })
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_plate_colorimetry(
+                1,
+                Some(ColorMetadata {
+                    primaries: None,
+                    transfer: None,
+                    matrix: Some(1),
+                    full_range: None,
+                })
+            )
+            .is_ok()
+        );
+
+        // Full range rejected.
+        let err = validate_plate_colorimetry(
+            7,
+            Some(ColorMetadata {
+                primaries: Some(1),
+                transfer: Some(1),
+                matrix: Some(1),
+                full_range: Some(true),
+            }),
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            VideoCompError::UnsupportedPlateColorimetry { node: 7, ref detail }
+            if detail.contains("full-range")
+        ));
+
+        // Non-709 matrix (BT.601 = 6, BT.2020 = 9, RGB/identity = 0) rejected.
+        for bad_matrix in [0u8, 5, 6, 9] {
+            let err = validate_plate_colorimetry(
+                8,
+                Some(ColorMetadata {
+                    primaries: Some(1),
+                    transfer: Some(1),
+                    matrix: Some(bad_matrix),
+                    full_range: Some(false),
+                }),
+            )
+            .unwrap_err();
+            assert!(matches!(
+                err,
+                VideoCompError::UnsupportedPlateColorimetry { node: 8, ref detail }
+                if detail.contains("matrix")
+            ));
+        }
+
+        // Non-709 primaries (BT.601 = 6, BT.2020 = 9, Display P3 = 12) rejected.
+        for bad_primaries in [5u8, 6, 9, 12] {
+            let err = validate_plate_colorimetry(
+                9,
+                Some(ColorMetadata {
+                    primaries: Some(bad_primaries),
+                    transfer: Some(1),
+                    matrix: Some(1),
+                    full_range: Some(false),
+                }),
+            )
+            .unwrap_err();
+            assert!(matches!(
+                err,
+                VideoCompError::UnsupportedPlateColorimetry { node: 9, ref detail }
+                if detail.contains("primaries")
+            ));
+        }
     }
 
     #[test]

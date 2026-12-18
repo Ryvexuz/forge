@@ -12,7 +12,8 @@ use compositor::{
 };
 use foundation::sha256::sha256_reader;
 use mediaio::codec::{
-    CodecBackendId, CodecRegistry, EncodedPacket, Rational, VideoCodec, VideoStreamConfig,
+    CodecBackendId, CodecRegistry, ColorMetadata, EncodedPacket, Rational, VideoCodec,
+    VideoStreamConfig,
 };
 use mediaio::container::Muxer;
 use mediaio::image::{ColorTag, Image, SampleFormat};
@@ -240,12 +241,18 @@ fn rgba8_to_yuv420_frame(width: u32, height: u32, rgba: &[[u8; 4]], pts: i64) ->
     }
 }
 
-fn write_ffv1_plate(path: &Path, frames: &[ImageRgba], fps: u32) -> CodecBackendId {
+fn write_ffv1_plate_with_color(
+    path: &Path,
+    frames: &[ImageRgba],
+    fps: u32,
+    color: Option<ColorMetadata>,
+) -> CodecBackendId {
     assert!(!frames.is_empty());
     let width = frames[0].width as u32;
     let height = frames[0].height as u32;
     let registry = CodecRegistry::royalty_free_only();
-    let cfg = VideoStreamConfig::encode(VideoCodec::Ffv1, width, height, fps);
+    let mut cfg = VideoStreamConfig::encode(VideoCodec::Ffv1, width, height, fps);
+    cfg.color = color;
     let mut writer = MediaStreamWriter::create_with_registry(
         &registry,
         path,
@@ -269,6 +276,10 @@ fn write_ffv1_plate(path: &Path, frames: &[ImageRgba], fps: u32) -> CodecBackend
     }
     writer.finish().expect("finish FFV1 plate");
     backend
+}
+
+fn write_ffv1_plate(path: &Path, frames: &[ImageRgba], fps: u32) -> CodecBackendId {
+    write_ffv1_plate_with_color(path, frames, fps, None)
 }
 
 fn write_mjpeg_plate_any_dims(path: &Path, width: u32, height: u32, frame_count: usize, fps: u32) {
@@ -478,6 +489,10 @@ fn full_clip_and_partial_range_chroma_key_track_warp_merge_grade_roundtrip() {
     let full_out_path = full_out_dir.join("comp_full.mkv");
 
     let (mut graph, nodes) = build_shot_graph(WIDTH as usize, HEIGHT as usize, grade);
+    let orig_bg_op = graph.node(nodes.bg).unwrap().clone();
+    let orig_fg_op = graph.node(nodes.fg).unwrap().clone();
+    let orig_warp_op = graph.node(nodes.warp).unwrap().clone();
+
     let plates = vec![
         VideoPlateBinding::new(nodes.bg, &bg_path),
         VideoPlateBinding::new(nodes.fg, &fg_path),
@@ -491,6 +506,11 @@ fn full_clip_and_partial_range_chroma_key_track_warp_merge_grade_roundtrip() {
 
     let full_report = render_video_comp(&mut graph, nodes.grade, &plates, &tracks, &full_cfg)
         .expect("full render");
+
+    // Bound Source and PlanarWarp ops must be restored immediately after render returns.
+    assert_eq!(graph.node(nodes.bg), Some(&orig_bg_op));
+    assert_eq!(graph.node(nodes.fg), Some(&orig_fg_op));
+    assert_eq!(graph.node(nodes.warp), Some(&orig_warp_op));
 
     assert_eq!(full_report.frames_written, CLIP_FRAMES);
     assert_eq!((full_report.width, full_report.height), (WIDTH, HEIGHT));
@@ -656,27 +676,20 @@ fn full_clip_and_partial_range_chroma_key_track_warp_merge_grade_roundtrip() {
         "first and last rendered frames must reflect temporal motion"
     );
 
-    // --- 2. Partial-range `1..5` E2E render ---
+    // --- 2. Partial-range `1..5` E2E render on the SAME CompGraph (proving no double-warp) ---
     let part_out_dir = tmp.path().join("partial_out");
     fs::create_dir_all(&part_out_dir).unwrap();
     let part_out_path = part_out_dir.join("comp_partial_1_5.mkv");
 
-    let (mut p_graph, p_nodes) = build_shot_graph(WIDTH as usize, HEIGHT as usize, grade);
-    let p_plates = vec![
-        VideoPlateBinding::new(p_nodes.bg, &bg_path),
-        VideoPlateBinding::new(p_nodes.fg, &fg_path),
-    ];
-    let p_tracks = vec![
-        PlanarTrackBinding::new(p_nodes.bg, p_nodes.warp, base_quad())
-            .with_params(PlanarTrackParams::default())
-            .with_reference_frame(0),
-    ];
     let mut part_cfg = VideoCompConfig::new(&part_out_path, DecodeLimits::standard_4k());
     part_cfg.frame_range = Some(1..5);
 
-    let part_report =
-        render_video_comp(&mut p_graph, p_nodes.grade, &p_plates, &p_tracks, &part_cfg)
-            .expect("partial range 1..5 render");
+    let part_report = render_video_comp(&mut graph, nodes.grade, &plates, &tracks, &part_cfg)
+        .expect("partial range 1..5 render on reused graph");
+
+    assert_eq!(graph.node(nodes.bg), Some(&orig_bg_op));
+    assert_eq!(graph.node(nodes.fg), Some(&orig_fg_op));
+    assert_eq!(graph.node(nodes.warp), Some(&orig_warp_op));
 
     assert_eq!(part_report.frames_written, 4);
     assert_eq!((part_report.width, part_report.height), (WIDTH, HEIGHT));
@@ -686,11 +699,11 @@ fn full_clip_and_partial_range_chroma_key_track_warp_merge_grade_roundtrip() {
         CodecBackendId::FfmpegRoyaltyFree
     );
     assert_eq!(
-        part_report.input_backends.get(&p_nodes.bg),
+        part_report.input_backends.get(&nodes.bg),
         Some(&CodecBackendId::FfmpegRoyaltyFree)
     );
     assert_eq!(
-        part_report.input_backends.get(&p_nodes.fg),
+        part_report.input_backends.get(&nodes.fg),
         Some(&CodecBackendId::FfmpegRoyaltyFree)
     );
     assert_eq!(part_report.output_sha256, file_sha256(&part_out_path));
@@ -699,7 +712,7 @@ fn full_clip_and_partial_range_chroma_key_track_warp_merge_grade_roundtrip() {
     assert_eq!(part_report.track_scores.len(), 4);
     for (k, score) in part_report.track_scores.iter().enumerate() {
         let src_frame = k + 1;
-        assert_eq!(score.warp_node, p_nodes.warp);
+        assert_eq!(score.warp_node, nodes.warp);
         assert_eq!(score.frame_index, src_frame);
         assert!(score.ncc_score.is_finite() && score.ncc_score > 0.95);
         assert!(score.rmse.is_finite() && score.rmse < 0.05);
@@ -1350,6 +1363,8 @@ fn mid_stream_aborts_leave_no_destination_and_no_temp_files() {
     fs::create_dir_all(&dir_a).unwrap();
     let dst_a = dir_a.join("aborted_eof.mkv");
     let (mut g_a, n_a) = build_shot_graph(WIDTH as usize, HEIGHT as usize, non_trivial_grade());
+    let orig_a_bg = g_a.node(n_a.bg).unwrap().clone();
+    let orig_a_fg = g_a.node(n_a.fg).unwrap().clone();
     let cfg_a = VideoCompConfig::new(&dst_a, DecodeLimits::standard_4k());
     let err = render_video_comp(
         &mut g_a,
@@ -1371,6 +1386,16 @@ fn mid_stream_aborts_leave_no_destination_and_no_temp_files() {
             } if node == n_a.fg
         ),
         "expected MidStreamEof at frame 3 on shorter fg plate, got {err:?}"
+    );
+    assert_eq!(
+        g_a.node(n_a.bg),
+        Some(&orig_a_bg),
+        "bg Source op must be restored after mid-stream EOF"
+    );
+    assert_eq!(
+        g_a.node(n_a.fg),
+        Some(&orig_a_fg),
+        "fg Source op must be restored after mid-stream EOF"
     );
     assert!(
         !dst_a.exists(),
@@ -1419,6 +1444,8 @@ fn mid_stream_aborts_leave_no_destination_and_no_temp_files() {
     fs::create_dir_all(&dir_c).unwrap();
     let dst_c = dir_c.join("aborted_track.mkv");
     let (mut g_c, n_c) = build_shot_graph(WIDTH as usize, HEIGHT as usize, non_trivial_grade());
+    let orig_c_bg = g_c.node(n_c.bg).unwrap().clone();
+    let orig_c_warp = g_c.node(n_c.warp).unwrap().clone();
     let cfg_c = VideoCompConfig::new(&dst_c, DecodeLimits::standard_4k());
     let err = render_video_comp(
         &mut g_c,
@@ -1439,6 +1466,16 @@ fn mid_stream_aborts_leave_no_destination_and_no_temp_files() {
             } if warp_node == n_c.warp && source_node == n_c.bg
         ),
         "expected TrackingFailed at frame 2 on textureless frame, got {err:?}"
+    );
+    assert_eq!(
+        g_c.node(n_c.bg),
+        Some(&orig_c_bg),
+        "bg Source op must be restored after mid-stream TrackingFailed"
+    );
+    assert_eq!(
+        g_c.node(n_c.warp),
+        Some(&orig_c_warp),
+        "PlanarWarp op must be restored after mid-stream TrackingFailed"
     );
     assert!(!dst_c.exists());
     assert_eq!(
@@ -1478,4 +1515,339 @@ fn mid_stream_aborts_leave_no_destination_and_no_temp_files() {
         0,
         "sibling temp file must be removed when range extends past EOF"
     );
+}
+
+#[test]
+fn reuses_same_graph_with_base_homography_and_restores_on_error() {
+    let tmp = TempDir::new("graph-restore-reuse");
+    let bg_path = tmp.path().join("moving_bg.mkv");
+    let fg_path = tmp.path().join("greenscreen_insert.mkv");
+    let flat_break_path = tmp.path().join("bg_flat_break.mkv");
+
+    let bg_frames: Vec<ImageRgba> = (0..CLIP_FRAMES)
+        .map(|i| render_moving_bg_frame(WIDTH as usize, HEIGHT as usize, i))
+        .collect();
+    let fg_frames: Vec<ImageRgba> = (0..CLIP_FRAMES)
+        .map(|i| render_greenscreen_insert_frame(WIDTH as usize, HEIGHT as usize, i))
+        .collect();
+    let flat_seq = vec![
+        render_moving_bg_frame(WIDTH as usize, HEIGHT as usize, 0),
+        render_moving_bg_frame(WIDTH as usize, HEIGHT as usize, 1),
+        ImageRgba::filled(
+            WIDTH as usize,
+            HEIGHT as usize,
+            MAX_DIM,
+            [0.35, 0.35, 0.35, 1.0],
+        )
+        .unwrap(),
+    ];
+
+    write_ffv1_plate(&bg_path, &bg_frames, FPS);
+    write_ffv1_plate(&fg_path, &fg_frames, FPS);
+    write_ffv1_plate(&flat_break_path, &flat_seq, FPS);
+
+    let (mut graph, nodes) = build_shot_graph(WIDTH as usize, HEIGHT as usize, non_trivial_grade());
+    let warp_input = match graph.node(nodes.warp).unwrap() {
+        CompOp::PlanarWarp { input, .. } => *input,
+        _ => unreachable!(),
+    };
+    let base_h = Homography {
+        m: [[1.0, 0.0, 2.0], [0.0, 1.0, -1.5], [0.0, 0.0, 1.0]],
+    };
+    graph
+        .set_op(
+            nodes.warp,
+            CompOp::PlanarWarp {
+                input: warp_input,
+                homography: base_h,
+            },
+        )
+        .unwrap();
+
+    let orig_bg = graph.node(nodes.bg).unwrap().clone();
+    let orig_fg = graph.node(nodes.fg).unwrap().clone();
+    let orig_warp = graph.node(nodes.warp).unwrap().clone();
+
+    let plates = vec![
+        VideoPlateBinding::new(nodes.bg, &bg_path),
+        VideoPlateBinding::new(nodes.fg, &fg_path),
+    ];
+    let tracks = vec![PlanarTrackBinding::new(nodes.bg, nodes.warp, base_quad())];
+
+    let full_path = tmp.path().join("full.mkv");
+    let full_cfg = VideoCompConfig::new(&full_path, DecodeLimits::standard_4k());
+    let full_report = render_video_comp(&mut graph, nodes.grade, &plates, &tracks, &full_cfg)
+        .expect("full render with non-identity base homography");
+    assert_eq!(graph.node(nodes.bg), Some(&orig_bg));
+    assert_eq!(graph.node(nodes.fg), Some(&orig_fg));
+    assert_eq!(graph.node(nodes.warp), Some(&orig_warp));
+
+    let part_path = tmp.path().join("partial.mkv");
+    let mut part_cfg = VideoCompConfig::new(&part_path, DecodeLimits::standard_4k());
+    part_cfg.frame_range = Some(1..5);
+    let part_report = render_video_comp(&mut graph, nodes.grade, &plates, &tracks, &part_cfg)
+        .expect("partial render on same graph");
+    assert_eq!(graph.node(nodes.bg), Some(&orig_bg));
+    assert_eq!(graph.node(nodes.fg), Some(&orig_fg));
+    assert_eq!(graph.node(nodes.warp), Some(&orig_warp));
+
+    let (_, full_frames) = read_all_frames_royalty_free(&full_path);
+    let (_, part_frames) = read_all_frames_royalty_free(&part_path);
+    assert_eq!(part_frames.len(), 4);
+    for k in 0..4 {
+        assert_eq!(part_report.track_scores[k], full_report.track_scores[k + 1]);
+        assert_eq!(part_frames[k].y, full_frames[k + 1].y);
+        assert_eq!(part_frames[k].u, full_frames[k + 1].u);
+        assert_eq!(part_frames[k].v, full_frames[k + 1].v);
+    }
+
+    // Trigger a mid-stream tracking failure on the same graph after frames 0 & 1 were written
+    // and verify every bound node op is still restored to its original value.
+    let fail_path = tmp.path().join("fail_track.mkv");
+    let fail_cfg = VideoCompConfig::new(&fail_path, DecodeLimits::standard_4k());
+    let err = render_video_comp(
+        &mut graph,
+        nodes.grade,
+        &[
+            VideoPlateBinding::new(nodes.bg, &flat_break_path),
+            VideoPlateBinding::new(nodes.fg, &fg_path),
+        ],
+        &tracks,
+        &fail_cfg,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err, VideoCompError::TrackingFailed { frame_index: 2, .. }),
+        "expected TrackingFailed at frame 2, got {err:?}"
+    );
+    assert!(!fail_path.exists());
+    assert_eq!(graph.node(nodes.bg), Some(&orig_bg));
+    assert_eq!(graph.node(nodes.fg), Some(&orig_fg));
+    assert_eq!(graph.node(nodes.warp), Some(&orig_warp));
+}
+
+#[test]
+fn rejects_unsupported_input_plate_colorimetry() {
+    let tmp = TempDir::new("neg-colorimetry");
+    let frames = vec![
+        render_moving_bg_frame(64, 64, 0),
+        render_moving_bg_frame(64, 64, 1),
+    ];
+
+    let full_range_path = tmp.path().join("full_range.mkv");
+    write_ffv1_plate_with_color(
+        &full_range_path,
+        &frames,
+        FPS,
+        Some(ColorMetadata {
+            primaries: Some(1),
+            transfer: Some(1),
+            matrix: Some(1),
+            full_range: Some(true),
+        }),
+    );
+
+    let bt601_matrix_path = tmp.path().join("bt601_matrix.mkv");
+    write_ffv1_plate_with_color(
+        &bt601_matrix_path,
+        &frames,
+        FPS,
+        Some(ColorMetadata {
+            primaries: Some(1),
+            transfer: Some(1),
+            matrix: Some(6),
+            full_range: Some(false),
+        }),
+    );
+
+    let bt2020_primaries_path = tmp.path().join("bt2020_primaries.mkv");
+    write_ffv1_plate_with_color(
+        &bt2020_primaries_path,
+        &frames,
+        FPS,
+        Some(ColorMetadata {
+            primaries: Some(9),
+            transfer: Some(1),
+            matrix: Some(1),
+            full_range: Some(false),
+        }),
+    );
+
+    let bt709_ok_path = tmp.path().join("bt709_limited.mkv");
+    write_ffv1_plate_with_color(
+        &bt709_ok_path,
+        &frames,
+        FPS,
+        Some(ColorMetadata {
+            primaries: Some(1),
+            transfer: Some(1),
+            matrix: Some(1),
+            full_range: Some(false),
+        }),
+    );
+
+    let out_dir = tmp.path().join("out");
+    fs::create_dir_all(&out_dir).unwrap();
+    let dst = out_dir.join("rejected.mkv");
+    let cfg = VideoCompConfig::new(&dst, DecodeLimits::standard_4k());
+    let (mut g, nodes) = build_shot_graph(64, 64, ColorWheelsGrade::default());
+
+    // 1. Full-range input plate rejected.
+    let err = render_video_comp(
+        &mut g,
+        nodes.bg,
+        &[VideoPlateBinding::new(nodes.bg, &full_range_path)],
+        &[],
+        &cfg,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            VideoCompError::UnsupportedPlateColorimetry { node, ref detail }
+            if node == nodes.bg && detail.contains("full-range")
+        ),
+        "expected UnsupportedPlateColorimetry for full-range plate, got {err:?}"
+    );
+    assert!(!dst.exists());
+    assert_eq!(dir_entry_count(&out_dir), 0);
+
+    // 2. BT.601 matrix input plate rejected.
+    let err = render_video_comp(
+        &mut g,
+        nodes.bg,
+        &[VideoPlateBinding::new(nodes.bg, &bt601_matrix_path)],
+        &[],
+        &cfg,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            VideoCompError::UnsupportedPlateColorimetry { node, ref detail }
+            if node == nodes.bg && detail.contains("matrix")
+        ),
+        "expected UnsupportedPlateColorimetry for BT.601 matrix plate, got {err:?}"
+    );
+    assert!(!dst.exists());
+    assert_eq!(dir_entry_count(&out_dir), 0);
+
+    // 3. BT.2020 primaries input plate rejected.
+    let err = render_video_comp(
+        &mut g,
+        nodes.bg,
+        &[VideoPlateBinding::new(nodes.bg, &bt2020_primaries_path)],
+        &[],
+        &cfg,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            VideoCompError::UnsupportedPlateColorimetry { node, ref detail }
+            if node == nodes.bg && detail.contains("primaries")
+        ),
+        "expected UnsupportedPlateColorimetry for BT.2020 primaries plate, got {err:?}"
+    );
+    assert!(!dst.exists());
+    assert_eq!(dir_entry_count(&out_dir), 0);
+
+    // 4. Positive control: explicitly tagged BT.709 limited plate succeeds.
+    let ok_dst = out_dir.join("bt709_ok.mkv");
+    let ok_cfg = VideoCompConfig::new(&ok_dst, DecodeLimits::standard_4k());
+    let report = render_video_comp(
+        &mut g,
+        nodes.bg,
+        &[VideoPlateBinding::new(nodes.bg, &bt709_ok_path)],
+        &[],
+        &ok_cfg,
+    )
+    .expect("explicit BT.709 limited plate must succeed");
+    assert_eq!(report.frames_written, 2);
+
+    // 5. Positive control: render_video_comp's own output (BT.709 limited + transfer 13 sRGB)
+    // is accepted as an input plate on a subsequent pass.
+    let pass2_dst = out_dir.join("bt709_pass2.mkv");
+    let pass2_cfg = VideoCompConfig::new(&pass2_dst, DecodeLimits::standard_4k());
+    let report2 = render_video_comp(
+        &mut g,
+        nodes.bg,
+        &[VideoPlateBinding::new(nodes.bg, &ok_dst)],
+        &[],
+        &pass2_cfg,
+    )
+    .expect("render_video_comp output must be accepted as a valid BT.709 limited plate");
+    assert_eq!(report2.frames_written, 2);
+}
+
+#[test]
+fn rejects_mismatched_plate_framerates() {
+    let tmp = TempDir::new("neg-framerate");
+    let frames = vec![
+        render_moving_bg_frame(64, 64, 0),
+        render_moving_bg_frame(64, 64, 1),
+    ];
+    let plate_24_path = tmp.path().join("plate_24fps.mkv");
+    let plate_30_path = tmp.path().join("plate_30fps.mkv");
+    write_ffv1_plate(&plate_24_path, &frames, 24);
+    write_ffv1_plate(&plate_30_path, &frames, 30);
+
+    let out_dir = tmp.path().join("out");
+    fs::create_dir_all(&out_dir).unwrap();
+    let dst = out_dir.join("mismatched_fps.mkv");
+
+    let (mut g, nodes) = build_shot_graph(64, 64, ColorWheelsGrade::default());
+    let mismatched_plates = [
+        VideoPlateBinding::new(nodes.bg, &plate_24_path),
+        VideoPlateBinding::new(nodes.fg, &plate_30_path),
+    ];
+
+    // 1. Inferred fps rejects 24 fps vs 30 fps plates.
+    let cfg = VideoCompConfig::new(&dst, DecodeLimits::standard_4k());
+    let err = render_video_comp(&mut g, nodes.merge, &mismatched_plates, &[], &cfg).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            VideoCompError::MismatchedPlateFramerate {
+                node,
+                expected,
+                actual,
+            } if node == nodes.fg
+                && i64::from(expected.num) == 24 * i64::from(expected.den)
+                && i64::from(actual.num) == 30 * i64::from(actual.den)
+        ),
+        "expected MismatchedPlateFramerate(24 vs 30), got {err:?}"
+    );
+    assert!(!dst.exists());
+    assert_eq!(dir_entry_count(&out_dir), 0);
+
+    // 2. Even with explicit config.fps override, mismatched input plate rates are still rejected.
+    let mut override_cfg = VideoCompConfig::new(&dst, DecodeLimits::standard_4k());
+    override_cfg.fps = Some(24);
+    let err =
+        render_video_comp(&mut g, nodes.merge, &mismatched_plates, &[], &override_cfg).unwrap_err();
+    assert!(
+        matches!(err, VideoCompError::MismatchedPlateFramerate { node, .. } if node == nodes.fg),
+        "expected MismatchedPlateFramerate even with explicit config.fps, got {err:?}"
+    );
+    assert!(!dst.exists());
+    assert_eq!(dir_entry_count(&out_dir), 0);
+
+    // 3. Matching plate framerates succeed cleanly.
+    let ok_dst = out_dir.join("matched_24fps.mkv");
+    let ok_cfg = VideoCompConfig::new(&ok_dst, DecodeLimits::standard_4k());
+    let report = render_video_comp(
+        &mut g,
+        nodes.merge,
+        &[
+            VideoPlateBinding::new(nodes.bg, &plate_24_path),
+            VideoPlateBinding::new(nodes.fg, &plate_24_path),
+        ],
+        &[],
+        &ok_cfg,
+    )
+    .expect("matching 24 fps plates must succeed");
+    assert_eq!(report.frames_written, 2);
+    assert_eq!(report.fps, 24);
+    assert_eq!(dir_entry_count(&out_dir), 1);
 }
