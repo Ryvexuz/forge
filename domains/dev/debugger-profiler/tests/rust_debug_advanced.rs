@@ -2,9 +2,11 @@
 //! scratch-dir RAII cleanup, advanced source/function breakpoints, capability gating,
 //! and `set_variable` semantics. Runs without requiring an external `lldb-dap` binary.
 
+// The fake-adapter shebang script (chmod 0755) and ELF `sample_bin` fixture are Unix-specific.
+#![cfg(unix)]
+
 use std::collections::BTreeSet;
 use std::fs;
-#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::RwLock;
@@ -149,12 +151,9 @@ impl FakeAdapter {
             .replace("__CONFIG_PATH__", &json_str(&config_path.to_string_lossy()))
             .replace("__LOG_PATH__", &json_str(&log_path.to_string_lossy()));
         fs::write(&exe_path, script).expect("write fake adapter script");
-        #[cfg(unix)]
-        {
-            let mut perms = fs::metadata(&exe_path).expect("stat script").permissions();
-            perms.set_mode(0o755);
-            fs::set_permissions(&exe_path, perms).expect("chmod +x fake adapter");
-        }
+        let mut perms = fs::metadata(&exe_path).expect("stat script").permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&exe_path, perms).expect("chmod +x fake adapter");
         Self {
             exe: exe_path,
             log: log_path,
@@ -456,14 +455,11 @@ fn scratch_dir_cleaned_on_missing_and_non_executable_adapter_spawn_failure() {
     // Existing regular file without execute permission passes `is_file()` and fails `Command::spawn()`.
     let non_exec = tmp.path().join("not_executable_adapter");
     fs::write(&non_exec, b"#!/usr/bin/python3\n").expect("write non-exec file");
-    #[cfg(unix)]
-    {
-        let mut perms = fs::metadata(&non_exec)
-            .expect("stat non-exec")
-            .permissions();
-        perms.set_mode(0o644);
-        fs::set_permissions(&non_exec, perms).expect("chmod 0644");
-    }
+    let mut perms = fs::metadata(&non_exec)
+        .expect("stat non-exec")
+        .permissions();
+    perms.set_mode(0o644);
+    fs::set_permissions(&non_exec, perms).expect("chmod 0644");
     let err = RustDebugSession::launch_with_source_and_function_breakpoints_with_adapter(
         &program,
         &[(&source, &[DapSourceBreakpoint::at_line(2)])],
@@ -862,6 +858,57 @@ fn launch_supports_function_breakpoints_only() {
     assert!(session.sources().is_empty());
     assert!(session.breakpoints().is_empty());
     assert!(matches!(session.state(), DebugState::Stopped(_)));
+
+    let scratch = session.scratch_dir().expect("scratch_dir").to_path_buf();
+    session.close().expect("close");
+    assert!(!scratch.exists());
+}
+
+#[test]
+fn mixed_breakpoints_accept_function_hit_outside_selected_sources() {
+    let _shared = SCRATCH_LOCK.read().expect("scratch read lock");
+    let tmp = TempDirGuard::new("mixed_fn_outside");
+    let (program, source) = write_fixture_files(tmp.path());
+    let other_source = tmp.path().join("other.rs");
+    fs::write(&other_source, "pub fn f() -> i32 {\n    7\n}\n").expect("write other.rs");
+    let src_str = canonical_path_str(&source);
+    let other_str = canonical_path_str(&other_source);
+    let frames = format!(
+        r#"[{{"id":1,"name":"other::f","line":2,"column":1,"source":{{"name":"other.rs","path":{}}}}},{{"id":2,"name":"sample::main","line":6,"column":1,"source":{{"name":"sample.rs","path":{}}}}}]"#,
+        json_str(&other_str),
+        json_str(&src_str),
+    );
+    // Source bp gets id 100, function bp gets id 200; stop hits the function bp in unselected other.rs.
+    let cfg = format!(r#"{{"frames":{frames},"stop_hit_ids":[200],"function_bp_line":2}}"#);
+    let adapter = FakeAdapter::write(tmp.path(), &cfg);
+
+    let mut session = RustDebugSession::launch_with_source_and_function_breakpoints_with_adapter(
+        &program,
+        &[(&source, &[DapSourceBreakpoint::at_line(2)])],
+        &[DapFunctionBreakpoint::named("other::f")],
+        &adapter.exe,
+        WAIT,
+    )
+    .expect("mixed launch hitting function breakpoint in unselected source must succeed");
+
+    assert_eq!(adapter.request_events("setBreakpoints").len(), 1);
+    assert_eq!(adapter.request_events("setFunctionBreakpoints").len(), 1);
+    let canonical_source = source.canonicalize().expect("canonical source");
+    assert_eq!(session.sources(), vec![canonical_source.as_path()]);
+    assert_eq!(session.breakpoints(), vec![(canonical_source.as_path(), 2)]);
+    let DebugState::Stopped(stop) = session.state() else {
+        panic!("expected stopped state, got {:?}", session.state());
+    };
+    assert_eq!(stop.reason, "breakpoint");
+    assert_eq!(stop.frames[0].name, "other::f");
+    assert_eq!(stop.frames[0].line, 2);
+    assert_eq!(
+        stop.frames[0]
+            .source
+            .as_ref()
+            .and_then(|s| s.path.as_deref()),
+        Some(other_str.as_str())
+    );
 
     let scratch = session.scratch_dir().expect("scratch_dir").to_path_buf();
     session.close().expect("close");

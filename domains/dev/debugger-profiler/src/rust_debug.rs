@@ -671,6 +671,7 @@ impl RustDebugSession {
         let outside = match index {
             _ if paused && !at_breakpoint => false,
             None if self.sources.is_empty() && !self.function_breakpoints.is_empty() => false,
+            None if at_breakpoint && hit_fn_bp => false,
             None => true,
             Some(_) if top.line == 0 => true,
             Some(index) => {
