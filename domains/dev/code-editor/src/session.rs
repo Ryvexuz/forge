@@ -404,6 +404,38 @@ impl LspSession {
         ))
     }
 
+    /// Builds a `textDocument/rename` request for an open document. The response is a
+    /// `WorkspaceEdit` (see [`crate::workspace_edit::parse_workspace_edit`]); like other
+    /// document requests it is rejected as stale if the document changes before it arrives.
+    pub fn begin_rename(
+        &mut self,
+        uri: &str,
+        pos: LspPosition,
+        new_name: &str,
+    ) -> Result<(i64, JsonValue), EditorError> {
+        let ver = self.doc_versions.get(uri).copied().ok_or_else(|| {
+            EditorError::ProtocolError(format!("rename for unopened document '{uri}'"))
+        })?;
+        if new_name.is_empty() {
+            return Err(EditorError::ProtocolError(
+                "rename newName cannot be empty".into(),
+            ));
+        }
+        let mut params = text_doc_position_params(uri, pos);
+        if let JsonValue::Object(map) = &mut params {
+            map.insert(
+                "newName".to_string(),
+                JsonValue::String(new_name.to_string()),
+            );
+        }
+        Ok(self.alloc_request(
+            "textDocument/rename",
+            Some(uri.to_string()),
+            Some(ver),
+            params,
+        ))
+    }
+
     pub fn cancel_request(&mut self, id: i64) -> Result<JsonValue, EditorError> {
         let pending = self.in_flight.get_mut(&id).ok_or_else(|| {
             EditorError::ProtocolError(format!("cannot cancel unknown request id {id}"))
