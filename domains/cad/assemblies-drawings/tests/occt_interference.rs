@@ -92,6 +92,68 @@ fn flush_mated_boxes_touch_without_solid_overlap() {
 }
 
 #[test]
+fn fully_contained_box_reports_its_entire_volume() {
+    let outer = OcctShape::box_mm(DEPTH, WIDTH, HEIGHT).unwrap();
+    let inner = OcctShape::box_at_mm([1.0; 3], [2.0, 3.0, 4.0]).unwrap();
+    let shapes = BTreeMap::from([(PartId(1), &inner), (PartId(2), &outer)]);
+    let report =
+        check_occt_assembly_interference(&mated_boxes(6.0), &shapes, &Default::default()).unwrap();
+    assert_eq!(report.clashes.len(), 1);
+    let clash = &report.clashes[0];
+    assert_volume(clash.overlap_volume_mm3, 24.0);
+    assert_bounds(clash.bbox_min, [5.0, 1.0, 1.0]);
+    assert_bounds(clash.bbox_max, [7.0, 4.0, 5.0]);
+}
+
+#[test]
+fn non_solid_geometry_is_an_error_naming_the_part() {
+    let solid = OcctShape::box_mm(DEPTH, WIDTH, HEIGHT).unwrap();
+    let solved = mated_boxes(2.5);
+    let reject = |shape: &OcctShape| {
+        let shapes = BTreeMap::from([(PartId(1), shape), (PartId(2), &solid)]);
+        let err = check_occt_assembly_interference(&solved, &shapes, &Default::default())
+            .expect_err("invalid part geometry must not produce a clash report");
+        assert!(matches!(err, AsmError::DegenerateGeometry { .. }), "{err}");
+        assert!(err.to_string().contains("PartId(1)"), "{err}");
+        assert!(err.to_string().contains("closed solid"), "{err}");
+    };
+
+    // Reuse the STEP box's faces and points. Expose five faces as a surface
+    // model so the reader preserves the open shell, even alongside a solid.
+    let step = include_str!("../../brep-kernel/tests/fixtures/box-mm.step");
+    for (items, solids, faces, edges) in [
+        ("#77", 0, 1, 4),         // single face
+        ("#128", 0, 5, 12),       // open shell
+        ("#130", 0, 0, 1),        // polyline
+        ("#124,#128", 1, 11, 24), // solid plus open shell
+    ] {
+        let input = step.replace(
+            "ADVANCED_BREP_SHAPE_REPRESENTATION('',(#124,#17),#13);",
+            &format!(
+                "SHAPE_REPRESENTATION('',({items},#17),#13);
+                 #127=OPEN_SHELL('',(#77,#86,#95,#104,#113));
+                 #128=SHELL_BASED_SURFACE_MODEL('',(#127));
+                 #129=POLYLINE('',(#18,#20,#22));
+                 #130=GEOMETRIC_CURVE_SET('',(#129));"
+            ),
+        );
+        let shape = OcctShape::from_step_bytes(input.as_bytes(), false)
+            .unwrap()
+            .shape;
+        let counts = shape.counts().unwrap();
+        assert_eq!(
+            (counts.solids, counts.faces, counts.edges),
+            (solids, faces, edges)
+        );
+        assert!(!counts.is_closed_solid);
+        reject(&shape);
+    }
+    let empty = solid.cut(&solid, false).unwrap();
+    assert_eq!(empty.counts().unwrap().solids, 0);
+    reject(&empty);
+}
+
+#[test]
 fn penetrating_boxes_have_exact_world_bounds_and_strict_volume_cutoff() {
     let solid = OcctShape::box_mm(DEPTH, WIDTH, HEIGHT).unwrap();
     let shapes = BTreeMap::from([(PartId(1), &solid), (PartId(2), &solid)]);

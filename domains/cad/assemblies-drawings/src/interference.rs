@@ -96,12 +96,30 @@ struct WorldPart {
     props: OcctMassProps,
 }
 
+fn validate_solid_volume(id: PartId, volume_mm3: f64) -> Result<(), AsmError> {
+    if !volume_mm3.is_finite() || volume_mm3 <= 0.0 {
+        return Err(AsmError::DegenerateGeometry {
+            detail: format!(
+                "OCCT part {id:?} needs a finite positive volume, got {volume_mm3} mm³"
+            ),
+        });
+    }
+    Ok(())
+}
+
 impl WorldPart {
     fn place(id: PartId, local: &OcctShape, pose: &Se3) -> Result<Self, AsmError> {
         pose.validate()?;
         let error = |e: CadError| AsmError::DegenerateGeometry {
             detail: format!("OCCT part {id:?}: {e}"),
         };
+        // The bridge checks shell closure, free faces and BRep validity together.
+        let counts = local.counts().map_err(error)?;
+        if counts.solids == 0 || !counts.is_closed_solid {
+            return Err(AsmError::DegenerateGeometry {
+                detail: format!("OCCT part {id:?} must contain only valid closed solids"),
+            });
+        }
         let mut shape = match axis_angle(&pose.rotation)? {
             Some((axis, angle)) => local.rotate([0.0; 3], axis, angle),
             None => local.try_clone(),
@@ -111,6 +129,7 @@ impl WorldPart {
             shape = shape.translate(pose.translation).map_err(error)?;
         }
         let props = shape.mass_properties().map_err(error)?;
+        validate_solid_volume(id, props.volume_mm3)?;
         Ok(Self { id, shape, props })
     }
 
@@ -148,6 +167,7 @@ impl WorldPart {
 
 /// Check each pair of solved parts using caller-supplied, part-local OCCT solids.
 /// Every part needs a pose and a shape. Extra shapes are ignored.
+/// Each shape must contain valid closed solids with finite, positive total volume.
 pub fn check_occt_assembly_interference(
     solved: &SolvedAssembly,
     shapes: &BTreeMap<PartId, &OcctShape>,
@@ -191,4 +211,19 @@ pub fn check_occt_assembly_interference(
         }
     }
     Ok(report)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn non_positive_and_non_finite_solid_volumes_identify_the_part() {
+        for volume in [-1.0, 0.0, f64::NEG_INFINITY, f64::INFINITY, f64::NAN] {
+            let err = validate_solid_volume(PartId(7), volume).unwrap_err();
+            assert!(matches!(err, AsmError::DegenerateGeometry { .. }), "{err}");
+            assert!(err.to_string().contains("PartId(7)"), "{err}");
+            assert!(err.to_string().contains("volume"), "{err}");
+        }
+    }
 }
