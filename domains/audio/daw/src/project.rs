@@ -12,11 +12,19 @@
 //! buses keep their exact `BSDAW2LE` bytes. Bus returns render as extra
 //! stems after the track stems. MIDI tracks import from and export to
 //! Standard MIDI Files (`.mid`).
+//!
+//! [`Project::export_flac_matroska`] optionally writes the master and every
+//! stem to disk as lossless stereo PCM16 FLAC in Matroska.
+mod flac_export;
 mod insert;
 mod media_take;
 mod render;
 mod storage;
 
+pub use flac_export::{
+    DEFAULT_FLAC_CHUNK_FRAMES, FlacExportError, FlacExportOptions, FlacExportReport,
+    MAX_FLAC_CHUNK_FRAMES, export_stem_render_to_flac_matroska,
+};
 pub use media_take::{FlacTakeImportReport, FlacTakeRequest, MediaTakeError, SampleRange};
 pub use render::StemRender;
 
