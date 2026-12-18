@@ -10,7 +10,7 @@ pub mod spatial;
 
 pub use facade::{
     BandCalibration, CalibratedGeoRaster, CrsInfo, CrsTransform, GeoBounds, GeoFeature,
-    GeoGeometry, GeoLayer, GeoRaster, GeoVector, GisError,
+    GeoGeometry, GeoLayer, GeoRaster, GeoVector, GisError, WayProfile, WayProfileSample,
 };
 
 pub use osm::{OsmDataset, OsmNode, OsmWay};
