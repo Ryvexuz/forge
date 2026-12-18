@@ -357,6 +357,108 @@ fn non_convergence_and_line_search_limits_fail_closed() {
 }
 
 #[test]
+fn overflowing_radiation_residual_fails_closed() {
+    // T_amb^4 overflows f64, so the residual and its scale are +inf; an
+    // `inf <= inf` threshold test must not report convergence.
+    let mut p = uniform_bar(0.1, 4, 0.01, 10.0);
+    p.fix_temperature(0, 300.0);
+    p.add_radiation(BoundaryFace::BarEnd(4), 0.5, 1e100)
+        .unwrap();
+    let opts = NonlinearThermalOptions {
+        initial_k: Some(vec![300.0; 5]),
+        ..NonlinearThermalOptions::default()
+    };
+    let msg = invalid_msg(p.solve_steady_nonlinear_with(&limits(), &opts).unwrap_err());
+    assert!(msg.contains("not finite"), "{msg}");
+    // Default start (mean of 300 K and 1e100 K): T^4 overflows too.
+    let msg = invalid_msg(p.solve_steady_nonlinear(&limits()).unwrap_err());
+    assert!(msg.contains("not finite"), "{msg}");
+}
+
+/// Bar held at 300 K at both ends with a heat sink strong enough that the
+/// linear solution dips far below 0 K at mid-span.
+fn overcooled_bar() -> CoupledThermalProblem {
+    let n = 8;
+    let mut p = uniform_bar(1.0, n, 1.0, 1.0);
+    for e in 0..n {
+        p.add_volumetric_source(e, -1.0e5);
+    }
+    p.fix_temperature(0, 300.0);
+    p.fix_temperature(n, 300.0);
+    p
+}
+
+#[test]
+fn step_criterion_never_accepts_non_positive_kelvin() {
+    // The exact Newton step lands below 0 K. A permissive step_rel_tol
+    // must not let the step criterion accept it.
+    let p = overcooled_bar();
+    for step_rel_tol in [1e-13, 1.0, 1e6] {
+        let opts = NonlinearThermalOptions {
+            step_rel_tol,
+            ..NonlinearThermalOptions::default()
+        };
+        match p.solve_steady_nonlinear_with(&limits(), &opts) {
+            Ok(s) => panic!("step_rel_tol {step_rel_tol}: accepted {s:?}"),
+            Err(e) => {
+                invalid_msg(e);
+            }
+        }
+    }
+}
+
+#[test]
+fn zero_step_rel_tol_disables_step_criterion() {
+    let p = newton_bar();
+    let opts = NonlinearThermalOptions {
+        step_rel_tol: 0.0,
+        residual_rel_tol: 1e-11,
+        ..NonlinearThermalOptions::default()
+    };
+    let s = p.solve_steady_nonlinear_with(&limits(), &opts).unwrap();
+    assert!(!s.converged_on_step, "{s:?}");
+    assert!(s.residual_norm_w <= s.tolerance_w, "{s:?}");
+    // An unreachable residual tolerance with the step criterion disabled
+    // must fail closed rather than stop on a (possibly zero) step.
+    let opts = NonlinearThermalOptions {
+        step_rel_tol: 0.0,
+        residual_abs_tol_w: 0.0,
+        residual_rel_tol: 1e-300,
+        ..NonlinearThermalOptions::default()
+    };
+    match p.solve_steady_nonlinear_with(&limits(), &opts) {
+        Ok(s) => panic!("converged on an unreachable tolerance: {s:?}"),
+        Err(e) => {
+            invalid_msg(e);
+        }
+    }
+    // A residual (~1e-151 W) above tolerance whose Newton step (~1e-331 K)
+    // underflows to exactly zero: `0 <= 0 * max T` must not count as step
+    // convergence. The tiny (subnormal but positive) kelvin keeps `K T`
+    // from absorbing the load in round-off.
+    let t0 = 1e-320;
+    let mut stiff = uniform_bar(1.0, 2, 1.0, 1e180);
+    for e in 0..2 {
+        stiff.add_volumetric_source(e, 1e-150);
+    }
+    stiff.fix_temperature(0, t0);
+    let opts = NonlinearThermalOptions {
+        step_rel_tol: 0.0,
+        residual_abs_tol_w: 1e-200,
+        residual_rel_tol: 0.0,
+        initial_k: Some(vec![t0; 3]),
+        ..NonlinearThermalOptions::default()
+    };
+    match stiff.solve_steady_nonlinear_with(&limits(), &opts) {
+        Ok(s) => panic!("zero step accepted with step_rel_tol = 0: {s:?}"),
+        Err(e) => {
+            let msg = invalid_msg(e);
+            assert!(msg.contains("line search"), "{msg}");
+        }
+    }
+}
+
+#[test]
 fn invalid_radiation_inputs_are_rejected() {
     let mut p = uniform_bar(0.1, 4, 0.01, 10.0);
     let end = BoundaryFace::BarEnd(4);

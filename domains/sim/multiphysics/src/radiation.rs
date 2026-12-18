@@ -97,7 +97,9 @@ pub struct NonlinearThermalOptions {
     /// Round-off safety net: a full Newton step with
     /// `max |dT| <= step_rel_tol * max T` is taken and ends the iteration
     /// even if the residual sits on its round-off floor above the residual
-    /// tolerance. Zero disables it.
+    /// tolerance. The step is taken only if every temperature stays finite
+    /// positive kelvin and the residual stays finite; otherwise the damped
+    /// line search handles it. Zero disables it.
     pub step_rel_tol: f64,
     /// Starting temperatures, one per node, finite and positive kelvin. Fixed
     /// nodes are overwritten with their fixed value. `None` starts from the
@@ -325,7 +327,8 @@ impl CoupledThermalProblem {
     /// [`Self::solve_steady_nonlinear`] with explicit Newton controls.
     ///
     /// Fails closed on invalid inputs, non-positive kelvin fixed or initial
-    /// temperatures, an unanchored part, a line search that cannot reduce
+    /// temperatures, a non-finite (for example overflowing) residual, an
+    /// unanchored part, a line search that cannot reduce
     /// the residual within `max_step_halvings`, and no convergence within
     /// `max_iterations` (all [`MultiPhysicsError::InvalidParams`] except the
     /// unanchored case, which is [`MultiPhysicsError::SingularSystem`]).
@@ -380,17 +383,31 @@ impl CoupledThermalProblem {
         let (mut r, mut scale) = residual(self, &asm, &rad, &temps, &free);
         let mut norm = free_norm(&r, &free);
         let threshold = |scale: f64| opts.residual_abs_tol_w + opts.residual_rel_tol * scale;
+        let finite = |norm: f64, scale: f64| {
+            norm.is_finite() && scale.is_finite() && threshold(scale).is_finite()
+        };
+        // Residual, scale and norm at a candidate iterate, or `None` unless
+        // every temperature is finite positive kelvin and all three are finite.
+        let evaluate = |trial: &[f64]| {
+            if trial.iter().any(|t| !(t.is_finite() && *t > 0.0)) {
+                return None;
+            }
+            let (tr, ts) = residual(self, &asm, &rad, trial, &free);
+            let tn = free_norm(&tr, &free);
+            finite(tn, ts).then_some((tr, ts, tn))
+        };
         let mut history = vec![norm];
         let mut iterations = 0;
         let mut halvings = 0;
         let mut converged_on_step = false;
         let mut last_step_k = 0.0;
         loop {
+            // Checked first: an overflowing residual gives `inf <= inf`.
+            if !finite(norm, scale) {
+                return Err(invalid("nonlinear thermal residual is not finite"));
+            }
             if norm <= threshold(scale) {
                 break;
-            }
-            if !norm.is_finite() {
-                return Err(invalid("nonlinear thermal residual is not finite"));
             }
             if iterations == opts.max_iterations {
                 return Err(invalid(
@@ -416,16 +433,18 @@ impl CoupledThermalProblem {
                 .map_err(map_solver)?;
             let step_max = step.iter().map(|d| d.abs()).fold(0.0, f64::max);
             let t_max = temps.iter().copied().fold(0.0, f64::max);
-            if step_max <= opts.step_rel_tol * t_max {
-                for (t, d) in temps.iter_mut().zip(&step) {
-                    *t += d;
+            if opts.step_rel_tol > 0.0 && step_max <= opts.step_rel_tol * t_max {
+                let trial: Vec<f64> = temps.iter().zip(&step).map(|(t, d)| t + d).collect();
+                // A full step to non-positive or non-finite kelvin, or to a
+                // non-finite residual, falls through to the line search.
+                if let Some((tr, ts, tn)) = evaluate(&trial) {
+                    temps = trial;
+                    (r, scale, norm) = (tr, ts, tn);
+                    history.push(norm);
+                    last_step_k = step_max;
+                    converged_on_step = true;
+                    break;
                 }
-                (r, scale) = residual(self, &asm, &rad, &temps, &free);
-                norm = free_norm(&r, &free);
-                history.push(norm);
-                last_step_k = step_max;
-                converged_on_step = true;
-                break;
             }
             let mut alpha = 1.0;
             let mut accepted = false;
@@ -439,11 +458,9 @@ impl CoupledThermalProblem {
                     .zip(&step)
                     .map(|(t, s)| t + alpha * s)
                     .collect();
-                if trial.iter().any(|t| !(t.is_finite() && *t > 0.0)) {
+                let Some((tr, ts, tn)) = evaluate(&trial) else {
                     continue;
-                }
-                let (tr, ts) = residual(self, &asm, &rad, &trial, &free);
-                let tn = free_norm(&tr, &free);
+                };
                 if tn <= (1.0 - 1e-4 * alpha) * norm || tn <= threshold(ts) {
                     temps = trial;
                     last_step_k = alpha * step_max;
