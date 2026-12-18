@@ -5,6 +5,9 @@ use std::fmt;
 use std::fs;
 use std::path::Path;
 
+pub mod grid_registration;
+pub use grid_registration::{GridRegistration, MappedLevelPoint};
+
 pub const LEVEL_HEADER: &str = "BSLEVEL 1";
 pub const MAX_LEVEL_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_LEVEL_ENTITIES: usize = 10_000;
@@ -587,73 +590,15 @@ impl PlayableLevel {
             )));
         }
 
-        let mut valid_sum = 0.0_f64;
-        let mut valid_cnt = 0usize;
-        for &v in &raw_values {
-            if v.is_finite() && (v - nodata).abs() >= 1e-9 {
-                valid_sum += v;
-                valid_cnt += 1;
-            }
-        }
-        if valid_cnt == 0 {
-            return Err(LevelError::Malformed("DEM contains no valid elevation cells".into()));
-        }
-        let mean_v = valid_sum / valid_cnt as f64;
-        let mut min_v = f64::INFINITY;
-        let mut max_v = f64::NEG_INFINITY;
-        let clean: Vec<f64> = raw_values
-            .into_iter()
-            .map(|v| {
-                let c = if v.is_finite() && (v - nodata).abs() >= 1e-9 {
-                    v
-                } else {
-                    mean_v
-                };
-                min_v = min_v.min(c);
-                max_v = max_v.max(c);
-                c
-            })
-            .collect();
-
-        let span = (max_v - min_v).max(1e-6);
-        let dst_c = src_c.min(129);
-        let dst_r = src_r.min(129);
-        let mut heights = Vec::with_capacity(dst_c * dst_r);
-        for dz in 0..dst_r {
-            let fz = (dz as f64 / (dst_r - 1) as f64) * (src_r - 1) as f64;
-            let r0 = (fz.floor() as usize).min(src_r - 1);
-            let r1 = (r0 + 1).min(src_r - 1);
-            let tz = fz - r0 as f64;
-            for dx in 0..dst_c {
-                let fx = (dx as f64 / (dst_c - 1) as f64) * (src_c - 1) as f64;
-                let c0 = (fx.floor() as usize).min(src_c - 1);
-                let c1 = (c0 + 1).min(src_c - 1);
-                let tx = fx - c0 as f64;
-                let z00 = clean[r0 * src_c + c0];
-                let z10 = clean[r0 * src_c + c1];
-                let z01 = clean[r1 * src_c + c0];
-                let z11 = clean[r1 * src_c + c1];
-                let top = z00 + (z10 - z00) * tx;
-                let bot = z01 + (z11 - z01) * tx;
-                let interp = top + (bot - top) * tz;
-                let norm = ((interp - min_v) / span) as f32;
-                heights.push(norm * target_max_height);
-            }
-        }
-
-        let hf = TerrainHeightfield {
-            ncols: dst_c,
-            nrows: dst_r,
-            heights,
-        };
-        let spawn_y = hf.sample_bilinear(0.5, 0.5);
-        let mut level = PlayableLevel::new(name);
-        level.terrain_world_size = world_size;
-        level.terrain_height_scale = target_max_height;
-        level.player_spawn = [0.0, spawn_y, 0.0];
-        level.heightfield = Some(hf);
-        level.validate()?;
-        Ok(level)
+        build_level_from_dem_cells(
+            name,
+            src_c,
+            src_r,
+            nodata,
+            raw_values,
+            world_size,
+            target_max_height,
+        )
     }
 
     pub fn save_to_path(&self, path: &Path) -> Result<(), LevelError> {
@@ -677,6 +622,86 @@ impl PlayableLevel {
         let text = fs::read_to_string(path).map_err(|e| LevelError::Io(e.to_string()))?;
         Self::from_text(&text)
     }
+}
+
+fn build_level_from_dem_cells(
+    name: String,
+    src_c: usize,
+    src_r: usize,
+    nodata: f64,
+    raw_values: Vec<f64>,
+    world_size: f32,
+    target_max_height: f32,
+) -> Result<PlayableLevel, LevelError> {
+    let mut valid_sum = 0.0_f64;
+    let mut valid_cnt = 0usize;
+    for &v in &raw_values {
+        if v.is_finite() && (v - nodata).abs() >= 1e-9 {
+            valid_sum += v;
+            valid_cnt += 1;
+        }
+    }
+    if valid_cnt == 0 {
+        return Err(LevelError::Malformed(
+            "DEM contains no valid elevation cells".into(),
+        ));
+    }
+    let mean_v = valid_sum / valid_cnt as f64;
+    let mut min_v = f64::INFINITY;
+    let mut max_v = f64::NEG_INFINITY;
+    let clean: Vec<f64> = raw_values
+        .into_iter()
+        .map(|v| {
+            let c = if v.is_finite() && (v - nodata).abs() >= 1e-9 {
+                v
+            } else {
+                mean_v
+            };
+            min_v = min_v.min(c);
+            max_v = max_v.max(c);
+            c
+        })
+        .collect();
+
+    let span = (max_v - min_v).max(1e-6);
+    let dst_c = src_c.min(129);
+    let dst_r = src_r.min(129);
+    let mut heights = Vec::with_capacity(dst_c * dst_r);
+    for dz in 0..dst_r {
+        let fz = (dz as f64 / (dst_r - 1) as f64) * (src_r - 1) as f64;
+        let r0 = (fz.floor() as usize).min(src_r - 1);
+        let r1 = (r0 + 1).min(src_r - 1);
+        let tz = fz - r0 as f64;
+        for dx in 0..dst_c {
+            let fx = (dx as f64 / (dst_c - 1) as f64) * (src_c - 1) as f64;
+            let c0 = (fx.floor() as usize).min(src_c - 1);
+            let c1 = (c0 + 1).min(src_c - 1);
+            let tx = fx - c0 as f64;
+            let z00 = clean[r0 * src_c + c0];
+            let z10 = clean[r0 * src_c + c1];
+            let z01 = clean[r1 * src_c + c0];
+            let z11 = clean[r1 * src_c + c1];
+            let top = z00 + (z10 - z00) * tx;
+            let bot = z01 + (z11 - z01) * tx;
+            let interp = top + (bot - top) * tz;
+            let norm = ((interp - min_v) / span) as f32;
+            heights.push(norm * target_max_height);
+        }
+    }
+
+    let hf = TerrainHeightfield {
+        ncols: dst_c,
+        nrows: dst_r,
+        heights,
+    };
+    let spawn_y = hf.sample_bilinear(0.5, 0.5);
+    let mut level = PlayableLevel::new(name);
+    level.terrain_world_size = world_size;
+    level.terrain_height_scale = target_max_height;
+    level.player_spawn = [0.0, spawn_y, 0.0];
+    level.heightfield = Some(hf);
+    level.validate()?;
+    Ok(level)
 }
 
 fn validate_safe_name(name: &str) -> Result<(), LevelError> {
