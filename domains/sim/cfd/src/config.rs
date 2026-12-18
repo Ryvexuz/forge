@@ -51,7 +51,10 @@ impl CfdConfig {
     pub fn parse_toml_str(raw: &str) -> Result<Self, ConfigError> {
         const HARD_CAP: usize = 1_048_576;
         if raw.len() > HARD_CAP {
-            return Err(ConfigError::ExceedsMaxBytes { len: raw.len(), cap: HARD_CAP });
+            return Err(ConfigError::ExceedsMaxBytes {
+                len: raw.len(),
+                cap: HARD_CAP,
+            });
         }
         let mut map = BTreeMap::new();
         for (idx, line) in raw.lines().enumerate() {
@@ -78,7 +81,10 @@ impl CfdConfig {
         };
         let parse_f64 = |k: &'static str| -> Result<f64, ConfigError> {
             let s = map.get(k).ok_or(ConfigError::MissingKey(k))?;
-            let v: f64 = s.trim_matches('"').parse().map_err(|_| ConfigError::InvalidValue(k))?;
+            let v: f64 = s
+                .trim_matches('"')
+                .parse()
+                .map_err(|_| ConfigError::InvalidValue(k))?;
             if !v.is_finite() || v <= 0.0 {
                 return Err(ConfigError::InvalidValue(k));
             }
@@ -90,7 +96,11 @@ impl CfdConfig {
                 return Err(ConfigError::InvalidValue(k));
             }
             let inner = s[1..s.len() - 1].trim().to_string();
-            if inner.is_empty() || inner.contains("..") || inner.contains('/') || inner.contains('\\') {
+            if inner.is_empty()
+                || inner.contains("..")
+                || inner.contains('/')
+                || inner.contains('\\')
+            {
                 return Err(ConfigError::InvalidValue(k));
             }
             Ok(inner)
@@ -98,7 +108,10 @@ impl CfdConfig {
 
         let max_config_bytes = parse_usize("cfd320_max_config_bytes")?;
         if raw.len() > max_config_bytes {
-            return Err(ConfigError::ExceedsMaxBytes { len: raw.len(), cap: max_config_bytes });
+            return Err(ConfigError::ExceedsMaxBytes {
+                len: raw.len(),
+                cap: max_config_bytes,
+            });
         }
         let sor_omega = parse_f64("cfd320_sor_omega")?;
         if !(0.1..1.99).contains(&sor_omega) {

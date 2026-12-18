@@ -1,8 +1,6 @@
 use std::path::PathBuf;
 
-use cfd::{
-    solve_poiseuille_channel, CfdConfig, CfdError, ConfigError, KEpsilonState, MacCavity,
-};
+use cfd::{CfdConfig, CfdError, ConfigError, KEpsilonState, MacCavity, solve_poiseuille_channel};
 
 fn crate_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -12,7 +10,10 @@ fn crate_dir() -> PathBuf {
 fn cfd_inventory_and_rejections() {
     let cfg = CfdConfig::load_from_crate_dir(&crate_dir()).unwrap();
     assert_eq!(cfg.max_grid, 256);
-    assert_eq!(CfdConfig::parse_toml_str("bad"), Err(ConfigError::MalformedLine(1)));
+    assert_eq!(
+        CfdConfig::parse_toml_str("bad"),
+        Err(ConfigError::MalformedLine(1))
+    );
     assert_eq!(
         MacCavity::new(32, 32, 1.0, 1.0, -10.0, 1.0, cfg.max_grid).unwrap_err(),
         CfdError::InvalidPhysics("Re, domain, and u_lid must be positive finite")
@@ -43,7 +44,11 @@ fn cfd_lid_driven_cavity_ghia_re100() {
     for _ in 0..2500 {
         max_div = sim.step(dt, cfg.pressure_iters, cfg.sor_omega).unwrap();
     }
-    assert!(max_div <= cfg.div_tol, "divergence {max_div} > {}", cfg.div_tol);
+    assert!(
+        max_div <= cfg.div_tol,
+        "divergence {max_div} > {}",
+        cfg.div_tol
+    );
 
     // Ghia, Ghia & Shin (1982) Re=100 vertical centerline u(0.5, y)
     let ghia_u: &[(f64, f64)] = &[
@@ -87,8 +92,16 @@ fn cfd_lid_driven_cavity_ghia_re100() {
         / ghia_v.len() as f64)
         .sqrt();
 
-    assert!(rms_u <= cfg.ghia_rms_tol, "Ghia u RMS {rms_u:.5} > {}", cfg.ghia_rms_tol);
-    assert!(rms_v <= cfg.ghia_rms_tol, "Ghia v RMS {rms_v:.5} > {}", cfg.ghia_rms_tol);
+    assert!(
+        rms_u <= cfg.ghia_rms_tol,
+        "Ghia u RMS {rms_u:.5} > {}",
+        cfg.ghia_rms_tol
+    );
+    assert!(
+        rms_v <= cfg.ghia_rms_tol,
+        "Ghia v RMS {rms_v:.5} > {}",
+        cfg.ghia_rms_tol
+    );
 }
 
 #[test]
@@ -106,5 +119,8 @@ fn cfd_k_epsilon_turbulence_positivity_and_eddy_viscosity() {
 fn cfd_negative_controls_reject_invalid_re_and_cfl() {
     let cfg = CfdConfig::load_from_crate_dir(&crate_dir()).unwrap();
     let mut sim = MacCavity::new(16, 16, 1.0, 1.0, 100.0, 1.0, cfg.max_grid).unwrap();
-    assert_eq!(sim.step(1.0, cfg.pressure_iters, cfg.sor_omega), Err(CfdError::UnstableCfl));
+    assert_eq!(
+        sim.step(1.0, cfg.pressure_iters, cfg.sor_omega),
+        Err(CfdError::UnstableCfl)
+    );
 }

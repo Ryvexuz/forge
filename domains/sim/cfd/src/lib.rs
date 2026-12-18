@@ -4,11 +4,15 @@ mod cavity;
 pub mod config;
 pub mod solver;
 pub mod turbulent;
+pub mod wall;
 
-pub use cavity::{measure_cavity, CavityReport};
+pub use cavity::{CavityReport, measure_cavity};
 pub use config::{CfdConfig, ConfigError};
-pub use solver::{solve_poiseuille_channel, CfdError, KEpsilonState, MacCavity};
+pub use solver::{CfdError, KEpsilonState, MacCavity, solve_poiseuille_channel};
 pub use turbulent::{
     FlowBoundary, KEpsilonParams, TurbulenceModel, TurbulentFlow, TurbulentFlowConfig, XBoundary,
     rectangle_mask,
+};
+pub use wall::{
+    WallDiagnostics, WallFunctionParams, WallPointInput, WallPointResult, WallSample, WallTreatment,
 };
