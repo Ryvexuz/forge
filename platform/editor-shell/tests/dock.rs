@@ -110,3 +110,157 @@ fn dock_edits_keep_tree_valid() {
         Err(DockError::PanelNotFound(_))
     ));
 }
+
+fn three_way() -> DockTree {
+    let slot = |id: u64, kind: &str| {
+        DockNode::Panel(PanelSlot {
+            id: PanelId(id),
+            kind: kind.into(),
+            state: Vec::new(),
+        })
+    };
+    DockTree::from_root(DockNode::Split {
+        dir: SplitDir::Horizontal,
+        ratios: vec![16384, 32768, 16384],
+        children: vec![
+            slot(1, "a.left"),
+            DockNode::Tabs {
+                active: 0,
+                tabs: vec![
+                    PanelSlot {
+                        id: PanelId(2),
+                        kind: "a.mid".into(),
+                        state: Vec::new(),
+                    },
+                    PanelSlot {
+                        id: PanelId(3),
+                        kind: "a.left".into(),
+                        state: vec![7],
+                    },
+                ],
+            },
+            slot(4, "a.right"),
+        ],
+    })
+    .unwrap()
+}
+
+#[test]
+fn panels_of_kind_lists_visible_and_dormant_tabs_in_tree_order() {
+    let tree = three_way();
+    assert_eq!(tree.panels_of_kind("a.left"), vec![PanelId(1), PanelId(3)]);
+    assert_eq!(tree.panels_of_kind("a.right"), vec![PanelId(4)]);
+    assert!(tree.panels_of_kind("missing").is_empty());
+}
+
+#[test]
+fn drag_divider_moves_only_the_two_neighbours_and_clamps_to_min_extent() {
+    let mut tree = three_way();
+    // 1024 px wide: 64 ratio units per pixel. Drag the first divider 32 px right.
+    let old = tree.drag_divider(&[], 0, 32, 1024, 8).unwrap();
+    assert_eq!(old, vec![16384, 32768, 16384]);
+    assert_eq!(
+        tree.split_ratios(&[]).unwrap(),
+        vec![16384 + 2048, 32768 - 2048, 16384]
+    );
+    let rects = tree.rects(1024, 600).unwrap();
+    assert_eq!(rects[0].1.w, 256 + 32);
+    assert_eq!(rects[2].1.x, 768);
+    assert_tiling(&rects, 1024, 600);
+
+    // A huge drag stops when the right neighbour reaches the 8 px minimum.
+    tree.drag_divider(&[], 1, 5000, 1024, 8).unwrap();
+    let rects = tree.rects(1024, 600).unwrap();
+    assert_eq!(rects[2].1.w, 8);
+    assert_tiling(&rects, 1024, 600);
+    assert_eq!(
+        tree.split_ratios(&[]).unwrap().iter().sum::<u32>(),
+        RATIO_SCALE
+    );
+
+    // A huge negative drag stops at the left neighbour's minimum.
+    tree.drag_divider(&[], 0, -5000, 1024, 8).unwrap();
+    let rects = tree.rects(1024, 600).unwrap();
+    assert_eq!(rects[0].1.w, 8);
+    assert_tiling(&rects, 1024, 600);
+
+    // Errors leave the ratios unchanged.
+    let before = tree.split_ratios(&[]).unwrap();
+    assert_eq!(
+        tree.drag_divider(&[], 2, 4, 1024, 8),
+        Err(DockError::InvalidSplitPath)
+    );
+    assert_eq!(
+        tree.drag_divider(&[0], 0, 4, 1024, 8),
+        Err(DockError::InvalidSplitPath)
+    );
+    assert!(matches!(
+        tree.drag_divider(&[], 0, 4, 4, 8),
+        Err(DockError::WindowTooSmall { .. })
+    ));
+    assert_eq!(tree.split_ratios(&[]).unwrap(), before);
+}
+
+#[test]
+fn split_rect_matches_the_rects_of_its_children() {
+    let tree = DockTree::from_root(DockNode::Split {
+        dir: SplitDir::Vertical,
+        ratios: vec![4734, 56434, 4368],
+        children: vec![
+            DockNode::Panel(PanelSlot {
+                id: PanelId(1),
+                kind: "top".into(),
+                state: Vec::new(),
+            }),
+            DockNode::Split {
+                dir: SplitDir::Horizontal,
+                ratios: vec![17204, 48332],
+                children: vec![
+                    DockNode::Panel(PanelSlot {
+                        id: PanelId(2),
+                        kind: "left".into(),
+                        state: Vec::new(),
+                    }),
+                    DockNode::Panel(PanelSlot {
+                        id: PanelId(3),
+                        kind: "right".into(),
+                        state: Vec::new(),
+                    }),
+                ],
+            },
+            DockNode::Panel(PanelSlot {
+                id: PanelId(4),
+                kind: "bottom".into(),
+                state: Vec::new(),
+            }),
+        ],
+    })
+    .unwrap();
+    for (w, h) in [(1280, 720), (1024, 640), (1919, 1081)] {
+        let rects = tree.rects(w, h).unwrap();
+        assert_eq!(
+            tree.split_rect(&[], w, h).unwrap(),
+            (SplitDir::Vertical, Rect { x: 0, y: 0, w, h })
+        );
+        let (dir, body) = tree.split_rect(&[1], w, h).unwrap();
+        assert_eq!(dir, SplitDir::Horizontal);
+        let (left, right) = (rects[1].1, rects[2].1);
+        assert_eq!(
+            body,
+            Rect {
+                x: 0,
+                y: left.y,
+                w: left.w + right.w,
+                h: left.h
+            }
+        );
+    }
+    assert_eq!(
+        tree.split_rect(&[0], 10, 10),
+        Err(DockError::InvalidSplitPath)
+    );
+    assert_eq!(
+        tree.split_rect(&[7], 10, 10),
+        Err(DockError::InvalidSplitPath)
+    );
+}

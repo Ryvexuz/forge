@@ -327,6 +327,198 @@ pub const SIM_STIFF_INC_BTN: UiRect = UiRect::new(274, 196, 36, 20);
 pub const SIM_SOLVE_BTN: UiRect = UiRect::new(32, 224, 165, 22);
 pub const SIM_CHECK_MESH_BTN: UiRect = UiRect::new(203, 224, 107, 22);
 
+/// Inspector column (`StudioDockLayout::inspector`) at the 1280×720 reference layout. Every
+/// literal mode-panel rect above was authored against it.
+pub const REFERENCE_INSPECTOR: UiRect = UiRect::new(0, 52, 336, 620);
+
+/// Places the reference mode-panel hitboxes inside the current inspector column.
+///
+/// Each rect edge is mapped with the same monotone floor map, so rects that are disjoint (or
+/// inside the column) at the reference stay disjoint (and inside) at any column size, and the
+/// map is the identity at the reference layout.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ModeUiFrame {
+    pub inspector: UiRect,
+}
+
+impl ModeUiFrame {
+    pub const REFERENCE: Self = Self {
+        inspector: REFERENCE_INSPECTOR,
+    };
+
+    pub fn from_layout(layout: &crate::ui_compositor::StudioDockLayout) -> Self {
+        let r = layout.inspector;
+        Self {
+            inspector: UiRect::new(r.x, r.y, r.w, r.h),
+        }
+    }
+
+    const fn map(v: i32, from0: i32, from_len: i32, to0: i32, to_len: i32) -> i32 {
+        to0 + ((v - from0) as i64 * to_len as i64).div_euclid(from_len as i64) as i32
+    }
+
+    /// Where the reference rect `r` lies in this frame.
+    pub const fn rect(self, r: UiRect) -> UiRect {
+        let (f, t) = (REFERENCE_INSPECTOR, self.inspector);
+        let x0 = Self::map(r.x, f.x, f.w, t.x, t.w);
+        let x1 = Self::map(r.x + r.w, f.x, f.w, t.x, t.w);
+        let y0 = Self::map(r.y, f.y, f.h, t.y, t.h);
+        let y1 = Self::map(r.y + r.h, f.y, f.h, t.y, t.h);
+        UiRect::new(x0, y0, x1 - x0, y1 - y0)
+    }
+}
+
+fn audio_pad_rect(track: usize, step: usize) -> UiRect {
+    UiRect::new(
+        AUDIO_GRID_X0 + step as i32 * AUDIO_PAD_PITCH_X,
+        AUDIO_GRID_Y0 + track as i32 * AUDIO_PAD_PITCH_Y,
+        AUDIO_PAD_W,
+        AUDIO_PAD_H,
+    )
+}
+
+/// Every reference click target `hit_test_mode_ui` resolves for `studio` (the Image canvas, the
+/// Media timeline and the EDA grid count as one target each).
+pub fn mode_ui_hitboxes(studio: StudioId) -> Vec<UiRect> {
+    match studio {
+        StudioId::Dcc => {
+            let mut v: Vec<UiRect> = MODEL_CONTROLS.iter().map(|c| c.0).collect();
+            v.extend([
+                DCC_STAGE_SCRUB_BTN,
+                DCC_STAGE_IK_BTN,
+                DCC_STAGE_USD_BTN,
+                DCC_STAGE_LOOKDEV_BTN,
+            ]);
+            v
+        }
+        StudioId::Cad => vec![
+            CAD_CYCLE_BTN,
+            CAD_FILLET_DEC_BTN,
+            CAD_FILLET_INC_BTN,
+            CAD_EXPORT_STEP_BTN,
+            CAD_EXPORT_STL_BTN,
+            CAD_EXPORT_GCODE_BTN,
+            CAD_IMPORT_VIS_BTN,
+            CAD_RETURN_TERRAIN_BTN,
+            CAD_STUDY_BTN,
+        ],
+        StudioId::Geo => vec![
+            GEO_CYCLE_BTN,
+            GEO_ELEV_DEC_BTN,
+            GEO_ELEV_INC_BTN,
+            GEO_APPLY_TERRAIN_BTN,
+            GEO_EXPORT_SVG_BTN,
+            GEO_BIOME_BTN,
+            GEO_PKG_GAME_BTN,
+            GEO_IMPORT_REAL_BTN,
+        ],
+        StudioId::ImageTexture => vec![
+            IMG_CANVAS_RECT,
+            IMG_COLOR_BTN,
+            IMG_UNDO_BTN,
+            IMG_REDO_BTN,
+            IMG_ERASER_BTN,
+            IMG_RAD_DEC_BTN,
+            IMG_RAD_INC_BTN,
+            IMG_COMMIT_BTN,
+            IMG_EXPORT_PNG_BTN,
+            IMG_VIEW_HERO_BTN,
+            IMG_PROC_GRAPH_BTN,
+            IMG_GAME_PREVIEW_BTN,
+            IMG_NODE_SOLID_BTN,
+            IMG_NODE_UNDO_BTN,
+            IMG_NODE_REDO_BTN,
+            IMG_LAYER_MODE_BTN,
+            IMG_LAYER_ADD_BTN,
+            IMG_LAYER_PREV_BTN,
+            IMG_LAYER_NEXT_BTN,
+            IMG_LAYER_VIS_BTN,
+            IMG_PBR_CHANNEL_BTN,
+            IMG_SYNC_HABIT_BTN,
+        ],
+        StudioId::DevSelfHost => vec![
+            DEV_CRATE_PREV_BTN,
+            DEV_CRATE_NEXT_BTN,
+            DEV_SCAN_BTN,
+            DEV_SYM_NEXT_BTN,
+            DEV_JMP_ERR_BTN,
+            DEV_FILE_PREV_BTN,
+            DEV_FILE_NEXT_BTN,
+            DEV_RUN_CHECK_BTN,
+            DEV_RUN_TEST_BTN,
+            DEV_RUN_CLIPPY_BTN,
+            DEV_EDIT_BTN,
+            DEV_SAVE_BTN,
+            DEV_LOG_BTN,
+            DEV_LINE_UP_BTN,
+            DEV_LINE_DOWN_BTN,
+            DEV_BUILD_DEBUG,
+            DEV_DIFF,
+            DEV_BOOKMARK,
+            DEV_REOPEN,
+            DEV_GOTO_DEF,
+            DEV_RENAME,
+        ],
+        StudioId::Media => vec![
+            MEDIA_TIMELINE_RECT,
+            MEDIA_CUT_BTN,
+            MEDIA_PLAY_BTN,
+            MEDIA_CLIP_BTN,
+            MEDIA_SPLIT_BTN,
+            MEDIA_EDL_BTN,
+            MEDIA_MP4_BTN,
+            MEDIA_TRIM_DEC_BTN,
+            MEDIA_TRIM_INC_BTN,
+            MEDIA_GAIN_DEC_BTN,
+            MEDIA_GAIN_INC_BTN,
+        ],
+        StudioId::Eda => {
+            let mut v: Vec<UiRect> = EDA_CONTROLS.iter().map(|c| c.0).collect();
+            v.extend([
+                EDA_LAYER_BTN,
+                EDA_DRC_BTN,
+                EDA_CLEAR_BTN,
+                EDA_GERBER_BTN,
+                EDA_GRID_RECT,
+            ]);
+            v
+        }
+        StudioId::SimAnalysis => vec![
+            crate::sim_notebook::REOPEN,
+            crate::motor_panel::TOGGLE,
+            crate::sim_suite_panel::TOGGLE_BTN,
+            SIM_PRESET_BTN,
+            SIM_FOOTPRINT_BTN,
+            SIM_CHECK_MESH_BTN,
+            SIM_LOAD_DEC_BTN,
+            SIM_LOAD_INC_BTN,
+            SIM_STIFF_DEC_BTN,
+            SIM_STIFF_INC_BTN,
+            SIM_SOLVE_BTN,
+        ],
+        StudioId::Audio => {
+            let mut v = vec![
+                AUDIO_OPEN_MIX,
+                AUDIO_DAW_V2_BTN,
+                AUDIO_PLAY_BTN,
+                AUDIO_BPM_DEC_BTN,
+                AUDIO_BPM_INC_BTN,
+                AUDIO_WAV_BTN,
+                AUDIO_SEL_TRACK_BTN,
+                AUDIO_GAIN_DEC_BTN,
+                AUDIO_GAIN_INC_BTN,
+                AUDIO_FX_BTN,
+                AUDIO_STEREO_BTN,
+            ];
+            for track in 0..4 {
+                v.push(audio_track_mute_rect(track));
+                v.extend((0..16).map(|step| audio_pad_rect(track, step)));
+            }
+            v
+        }
+    }
+}
+
 pub const fn has_interactive_panel(studio: StudioId) -> bool {
     matches!(
         studio,
@@ -348,72 +540,86 @@ pub fn hit_test_mode_ui(
     y: i32,
     is_drag: bool,
 ) -> Option<ModeUiAction> {
+    hit_test_mode_ui_in(ModeUiFrame::REFERENCE, studio, x, y, is_drag)
+}
+
+/// Hit-test the mode panel with every hitbox placed by `f` (see [`ModeUiFrame`]).
+pub fn hit_test_mode_ui_in(
+    f: ModeUiFrame,
+    studio: StudioId,
+    x: i32,
+    y: i32,
+    is_drag: bool,
+) -> Option<ModeUiAction> {
     match studio {
         StudioId::Dcc if !is_drag => MODEL_CONTROLS
             .iter()
-            .find_map(|(rect, _, cmd)| rect.contains(x, y).then_some(ModeUiAction::ModelCommand(cmd)))
+            .find_map(|(rect, _, cmd)| f.rect(*rect).contains(x, y).then_some(ModeUiAction::ModelCommand(cmd)))
             .or_else(|| {
-                if DCC_STAGE_SCRUB_BTN.contains(x, y) {
+                if f.rect(DCC_STAGE_SCRUB_BTN).contains(x, y) {
                     Some(ModeUiAction::DccStageScrubNext)
-                } else if DCC_STAGE_IK_BTN.contains(x, y) {
+                } else if f.rect(DCC_STAGE_IK_BTN).contains(x, y) {
                     Some(ModeUiAction::DccStageToggleFootIk)
-                } else if DCC_STAGE_USD_BTN.contains(x, y) {
+                } else if f.rect(DCC_STAGE_USD_BTN).contains(x, y) {
                     Some(ModeUiAction::DccStageInspectUsd)
-                } else if DCC_STAGE_LOOKDEV_BTN.contains(x, y) {
+                } else if f.rect(DCC_STAGE_LOOKDEV_BTN).contains(x, y) {
                     Some(ModeUiAction::DccStageRenderLookdev)
                 } else {
                     None
                 }
             }),
         StudioId::Cad if !is_drag => {
-            if CAD_CYCLE_BTN.contains(x, y) {
+            if f.rect(CAD_CYCLE_BTN).contains(x, y) {
                 Some(ModeUiAction::CadCycleSolid)
-            } else if CAD_FILLET_DEC_BTN.contains(x, y) {
+            } else if f.rect(CAD_FILLET_DEC_BTN).contains(x, y) {
                 Some(ModeUiAction::CadAdjustFillet(-0.004))
-            } else if CAD_FILLET_INC_BTN.contains(x, y) {
+            } else if f.rect(CAD_FILLET_INC_BTN).contains(x, y) {
                 Some(ModeUiAction::CadAdjustFillet(0.004))
-            } else if CAD_EXPORT_STEP_BTN.contains(x, y) {
+            } else if f.rect(CAD_EXPORT_STEP_BTN).contains(x, y) {
                 Some(ModeUiAction::CadExportStep)
-            } else if CAD_EXPORT_STL_BTN.contains(x, y) {
+            } else if f.rect(CAD_EXPORT_STL_BTN).contains(x, y) {
                 Some(ModeUiAction::CadExportStl)
-            } else if CAD_EXPORT_GCODE_BTN.contains(x, y) {
+            } else if f.rect(CAD_EXPORT_GCODE_BTN).contains(x, y) {
                 Some(ModeUiAction::CadExportGcode)
-            } else if CAD_IMPORT_VIS_BTN.contains(x, y) {
+            } else if f.rect(CAD_IMPORT_VIS_BTN).contains(x, y) {
                 Some(ModeUiAction::CadImportVisBuffer)
-            } else if CAD_STUDY_BTN.contains(x, y) {
+            } else if f.rect(CAD_STUDY_BTN).contains(x, y) {
                 Some(ModeUiAction::StudyCommand("study_show"))
-            } else if CAD_RETURN_TERRAIN_BTN.contains(x, y) {
+            } else if f.rect(CAD_RETURN_TERRAIN_BTN).contains(x, y) {
                 Some(ModeUiAction::ReturnToTerrain)
             } else {
                 None
             }
         }
         StudioId::Geo if !is_drag => {
-            if GEO_CYCLE_BTN.contains(x, y) {
+            if f.rect(GEO_CYCLE_BTN).contains(x, y) {
                 Some(ModeUiAction::GeoCyclePreset)
-            } else if GEO_ELEV_DEC_BTN.contains(x, y) {
+            } else if f.rect(GEO_ELEV_DEC_BTN).contains(x, y) {
                 Some(ModeUiAction::GeoAdjustElevation(-2.0))
-            } else if GEO_ELEV_INC_BTN.contains(x, y) {
+            } else if f.rect(GEO_ELEV_INC_BTN).contains(x, y) {
                 Some(ModeUiAction::GeoAdjustElevation(2.0))
-            } else if GEO_APPLY_TERRAIN_BTN.contains(x, y) {
+            } else if f.rect(GEO_APPLY_TERRAIN_BTN).contains(x, y) {
                 Some(ModeUiAction::GeoApplyDemToTerrain)
-            } else if GEO_EXPORT_SVG_BTN.contains(x, y) {
+            } else if f.rect(GEO_EXPORT_SVG_BTN).contains(x, y) {
                 Some(ModeUiAction::GeoExportSvg)
-            } else if GEO_BIOME_BTN.contains(x, y) {
+            } else if f.rect(GEO_BIOME_BTN).contains(x, y) {
                 Some(ModeUiAction::GeoCycleBiome)
-            } else if GEO_PKG_GAME_BTN.contains(x, y) {
+            } else if f.rect(GEO_PKG_GAME_BTN).contains(x, y) {
                 Some(ModeUiAction::GeoPackageGame)
-            } else if GEO_IMPORT_REAL_BTN.contains(x, y) {
+            } else if f.rect(GEO_IMPORT_REAL_BTN).contains(x, y) {
                 Some(ModeUiAction::GeoImportRealDem)
             } else {
                 None
             }
         }
         StudioId::ImageTexture => {
-            if IMG_CANVAS_RECT.contains(x, y) {
-                // blit_rgba_2x displays each texel in a 2×2 square. Dabs use UV × (size − 1).
-                let u = ((x - IMG_CANVAS_RECT.x) / 2) as f32 / (IMG_CANVAS_RECT.w / 2 - 1) as f32;
-                let v = ((y - IMG_CANVAS_RECT.y) / 2) as f32 / (IMG_CANVAS_RECT.h / 2 - 1) as f32;
+            let canvas = f.rect(IMG_CANVAS_RECT);
+            if canvas.contains(x, y) {
+                // blit_rgba_2x displays each texel in a 2×2 square (at the reference size).
+                // Dabs use UV × (size − 1).
+                let (tw, th) = (IMG_CANVAS_RECT.w / 2, IMG_CANVAS_RECT.h / 2);
+                let u = ((x - canvas.x) * tw / canvas.w) as f32 / (tw - 1) as f32;
+                let v = ((y - canvas.y) * th / canvas.h) as f32 / (th - 1) as f32;
                 if is_drag {
                     Some(ModeUiAction::ImagePaintDrag {
                         u: u.clamp(0.0, 1.0),
@@ -427,210 +633,209 @@ pub fn hit_test_mode_ui(
                 }
             } else if is_drag {
                 None
-            } else if IMG_COLOR_BTN.contains(x, y) {
+            } else if f.rect(IMG_COLOR_BTN).contains(x, y) {
                 Some(ModeUiAction::ImageCycleColor)
-            } else if IMG_UNDO_BTN.contains(x, y) {
+            } else if f.rect(IMG_UNDO_BTN).contains(x, y) {
                 Some(ModeUiAction::ImageUndo)
-            } else if IMG_REDO_BTN.contains(x, y) {
+            } else if f.rect(IMG_REDO_BTN).contains(x, y) {
                 Some(ModeUiAction::ImageRedo)
-            } else if IMG_ERASER_BTN.contains(x, y) {
+            } else if f.rect(IMG_ERASER_BTN).contains(x, y) {
                 Some(ModeUiAction::ImageToggleEraser)
-            } else if IMG_RAD_DEC_BTN.contains(x, y) {
+            } else if f.rect(IMG_RAD_DEC_BTN).contains(x, y) {
                 Some(ModeUiAction::ImageAdjustRadius(-1.0))
-            } else if IMG_RAD_INC_BTN.contains(x, y) {
+            } else if f.rect(IMG_RAD_INC_BTN).contains(x, y) {
                 Some(ModeUiAction::ImageAdjustRadius(1.0))
-            } else if IMG_COMMIT_BTN.contains(x, y) {
+            } else if f.rect(IMG_COMMIT_BTN).contains(x, y) {
                 Some(ModeUiAction::ImageCommitAssetDb)
-            } else if IMG_EXPORT_PNG_BTN.contains(x, y) {
+            } else if f.rect(IMG_EXPORT_PNG_BTN).contains(x, y) {
                 Some(ModeUiAction::ImageExportPng)
-            } else if IMG_VIEW_HERO_BTN.contains(x, y) {
+            } else if f.rect(IMG_VIEW_HERO_BTN).contains(x, y) {
                 Some(ModeUiAction::ImageApplyToHero3d)
-            } else if IMG_GAME_PREVIEW_BTN.contains(x, y) {
+            } else if f.rect(IMG_GAME_PREVIEW_BTN).contains(x, y) {
                 Some(ModeUiAction::ImageToggleGamePreview)
-            } else if IMG_PROC_GRAPH_BTN.contains(x, y) {
+            } else if f.rect(IMG_PROC_GRAPH_BTN).contains(x, y) {
                 Some(ModeUiAction::ImageApplyProcGraph)
-            } else if IMG_NODE_SOLID_BTN.contains(x, y) {
+            } else if f.rect(IMG_NODE_SOLID_BTN).contains(x, y) {
                 Some(ModeUiAction::ImageCycleProcSolid)
-            } else if IMG_NODE_UNDO_BTN.contains(x, y) {
+            } else if f.rect(IMG_NODE_UNDO_BTN).contains(x, y) {
                 Some(ModeUiAction::ImageProcUndo)
-            } else if IMG_NODE_REDO_BTN.contains(x, y) {
+            } else if f.rect(IMG_NODE_REDO_BTN).contains(x, y) {
                 Some(ModeUiAction::ImageProcRedo)
-            } else if IMG_LAYER_MODE_BTN.contains(x, y) {
+            } else if f.rect(IMG_LAYER_MODE_BTN).contains(x, y) {
                 Some(ModeUiAction::ImageToggleLayerMode)
-            } else if IMG_LAYER_ADD_BTN.contains(x, y) {
+            } else if f.rect(IMG_LAYER_ADD_BTN).contains(x, y) {
                 Some(ModeUiAction::ImageLayerAdd)
-            } else if IMG_LAYER_PREV_BTN.contains(x, y) {
+            } else if f.rect(IMG_LAYER_PREV_BTN).contains(x, y) {
                 Some(ModeUiAction::ImageLayerPrev)
-            } else if IMG_LAYER_NEXT_BTN.contains(x, y) {
+            } else if f.rect(IMG_LAYER_NEXT_BTN).contains(x, y) {
                 Some(ModeUiAction::ImageLayerNext)
-            } else if IMG_LAYER_VIS_BTN.contains(x, y) {
+            } else if f.rect(IMG_LAYER_VIS_BTN).contains(x, y) {
                 Some(ModeUiAction::ImageLayerToggleVisible)
-            } else if IMG_PBR_CHANNEL_BTN.contains(x, y) {
+            } else if f.rect(IMG_PBR_CHANNEL_BTN).contains(x, y) {
                 Some(ModeUiAction::ImageCyclePbrChannel)
-            } else if IMG_SYNC_HABIT_BTN.contains(x, y) {
+            } else if f.rect(IMG_SYNC_HABIT_BTN).contains(x, y) {
                 Some(ModeUiAction::ImageSyncToHabit)
             } else {
                 None
             }
         }
         StudioId::DevSelfHost if !is_drag => {
-            if DEV_CRATE_PREV_BTN.contains(x, y) {
+            if f.rect(DEV_CRATE_PREV_BTN).contains(x, y) {
                 Some(ModeUiAction::DevPrevCrate)
-            } else if DEV_CRATE_NEXT_BTN.contains(x, y) {
+            } else if f.rect(DEV_CRATE_NEXT_BTN).contains(x, y) {
                 Some(ModeUiAction::DevNextCrate)
-            } else if DEV_SCAN_BTN.contains(x, y) {
+            } else if f.rect(DEV_SCAN_BTN).contains(x, y) {
                 Some(ModeUiAction::DevScanWorkspace)
-            } else if DEV_SYM_NEXT_BTN.contains(x, y) {
+            } else if f.rect(DEV_SYM_NEXT_BTN).contains(x, y) {
                 Some(ModeUiAction::DevJumpNextSymbol)
-            } else if DEV_JMP_ERR_BTN.contains(x, y) {
+            } else if f.rect(DEV_JMP_ERR_BTN).contains(x, y) {
                 Some(ModeUiAction::DevJumpError)
-            } else if DEV_FILE_PREV_BTN.contains(x, y) {
+            } else if f.rect(DEV_FILE_PREV_BTN).contains(x, y) {
                 Some(ModeUiAction::DevPrevFile)
-            } else if DEV_FILE_NEXT_BTN.contains(x, y) {
+            } else if f.rect(DEV_FILE_NEXT_BTN).contains(x, y) {
                 Some(ModeUiAction::DevNextFile)
-            } else if DEV_RUN_CHECK_BTN.contains(x, y) {
+            } else if f.rect(DEV_RUN_CHECK_BTN).contains(x, y) {
                 Some(ModeUiAction::DevRunCheck)
-            } else if DEV_RUN_TEST_BTN.contains(x, y) {
+            } else if f.rect(DEV_RUN_TEST_BTN).contains(x, y) {
                 Some(ModeUiAction::DevRunTest)
-            } else if DEV_RUN_CLIPPY_BTN.contains(x, y) {
+            } else if f.rect(DEV_RUN_CLIPPY_BTN).contains(x, y) {
                 Some(ModeUiAction::DevRunClippy)
-            } else if DEV_EDIT_BTN.contains(x, y) {
+            } else if f.rect(DEV_EDIT_BTN).contains(x, y) {
                 Some(ModeUiAction::DevToggleEdit)
-            } else if DEV_SAVE_BTN.contains(x, y) {
+            } else if f.rect(DEV_SAVE_BTN).contains(x, y) {
                 Some(ModeUiAction::DevSaveFile)
-            } else if DEV_LOG_BTN.contains(x, y) {
+            } else if f.rect(DEV_LOG_BTN).contains(x, y) {
                 Some(ModeUiAction::DevToggleLog)
-            } else if DEV_LINE_UP_BTN.contains(x, y) {
+            } else if f.rect(DEV_LINE_UP_BTN).contains(x, y) {
                 Some(ModeUiAction::DevCursorUp)
-            } else if DEV_LINE_DOWN_BTN.contains(x, y) {
+            } else if f.rect(DEV_LINE_DOWN_BTN).contains(x, y) {
                 Some(ModeUiAction::DevCursorDown)
-            } else if DEV_BUILD_DEBUG.contains(x, y) {
+            } else if f.rect(DEV_BUILD_DEBUG).contains(x, y) {
                 Some(ModeUiAction::DevBuildDebug)
-            } else if DEV_DIFF.contains(x, y) {
+            } else if f.rect(DEV_DIFF).contains(x, y) {
                 Some(ModeUiAction::DevDiff)
-            } else if DEV_BOOKMARK.contains(x, y) {
+            } else if f.rect(DEV_BOOKMARK).contains(x, y) {
                 Some(ModeUiAction::DevBookmark)
-            } else if DEV_REOPEN.contains(x, y) {
+            } else if f.rect(DEV_REOPEN).contains(x, y) {
                 Some(ModeUiAction::DevReopen)
-            } else if DEV_GOTO_DEF.contains(x, y) {
+            } else if f.rect(DEV_GOTO_DEF).contains(x, y) {
                 Some(ModeUiAction::DevGoToDefinition)
-            } else if DEV_RENAME.contains(x, y) {
+            } else if f.rect(DEV_RENAME).contains(x, y) {
                 Some(ModeUiAction::DevSafeRename)
             } else {
                 None
             }
         }
         StudioId::Media => {
-            if MEDIA_TIMELINE_RECT.contains(x, y) {
-                let norm = ((x - MEDIA_TIMELINE_RECT.x) as f32 + 0.5) / MEDIA_TIMELINE_RECT.w as f32;
+            let timeline = f.rect(MEDIA_TIMELINE_RECT);
+            if timeline.contains(x, y) {
+                let norm = ((x - timeline.x) as f32 + 0.5) / timeline.w as f32;
                 Some(ModeUiAction::MediaScrub(norm.clamp(0.0, 1.0)))
             } else if is_drag {
                 None
-            } else if MEDIA_CUT_BTN.contains(x, y) {
+            } else if f.rect(MEDIA_CUT_BTN).contains(x, y) {
                 Some(ModeUiAction::MediaOpenCut)
-            } else if MEDIA_PLAY_BTN.contains(x, y) {
+            } else if f.rect(MEDIA_PLAY_BTN).contains(x, y) {
                 Some(ModeUiAction::MediaTogglePlay)
-            } else if MEDIA_CLIP_BTN.contains(x, y) {
+            } else if f.rect(MEDIA_CLIP_BTN).contains(x, y) {
                 Some(ModeUiAction::MediaNextClip)
-            } else if MEDIA_SPLIT_BTN.contains(x, y) {
+            } else if f.rect(MEDIA_SPLIT_BTN).contains(x, y) {
                 Some(ModeUiAction::MediaSplitClip)
-            } else if MEDIA_EDL_BTN.contains(x, y) {
+            } else if f.rect(MEDIA_EDL_BTN).contains(x, y) {
                 Some(ModeUiAction::MediaExportEdl)
-            } else if MEDIA_MP4_BTN.contains(x, y) {
+            } else if f.rect(MEDIA_MP4_BTN).contains(x, y) {
                 Some(ModeUiAction::MediaExportMp4)
-            } else if MEDIA_TRIM_DEC_BTN.contains(x, y) {
+            } else if f.rect(MEDIA_TRIM_DEC_BTN).contains(x, y) {
                 Some(ModeUiAction::MediaTrimSelected(-0.5))
-            } else if MEDIA_TRIM_INC_BTN.contains(x, y) {
+            } else if f.rect(MEDIA_TRIM_INC_BTN).contains(x, y) {
                 Some(ModeUiAction::MediaTrimSelected(0.5))
-            } else if MEDIA_GAIN_DEC_BTN.contains(x, y) {
+            } else if f.rect(MEDIA_GAIN_DEC_BTN).contains(x, y) {
                 Some(ModeUiAction::MediaAdjustGain(-2.0))
-            } else if MEDIA_GAIN_INC_BTN.contains(x, y) {
+            } else if f.rect(MEDIA_GAIN_INC_BTN).contains(x, y) {
                 Some(ModeUiAction::MediaAdjustGain(2.0))
             } else {
                 None
             }
         }
         StudioId::Eda if !is_drag => {
-            if let Some((_,_,cmd)) = EDA_CONTROLS.iter().find(|(r,_,_)| r.contains(x,y)) {
+            if let Some((_,_,cmd)) = EDA_CONTROLS.iter().find(|(r, _, _)| f.rect(*r).contains(x, y)) {
                 Some(ModeUiAction::EdaProject(cmd))
-            } else if EDA_LAYER_BTN.contains(x, y) {
+            } else if f.rect(EDA_LAYER_BTN).contains(x, y) {
                 Some(ModeUiAction::EdaToggleLayer)
-            } else if EDA_DRC_BTN.contains(x, y) {
+            } else if f.rect(EDA_DRC_BTN).contains(x, y) {
                 Some(ModeUiAction::EdaRunDrc)
-            } else if EDA_CLEAR_BTN.contains(x, y) {
+            } else if f.rect(EDA_CLEAR_BTN).contains(x, y) {
                 Some(ModeUiAction::EdaClearTraces)
-            } else if EDA_GERBER_BTN.contains(x, y) {
+            } else if f.rect(EDA_GERBER_BTN).contains(x, y) {
                 Some(ModeUiAction::EdaExportGerber)
-            } else if EDA_GRID_RECT.contains(x, y) {
-                let gx = (((x - EDA_GRID_RECT.x) * 16) / EDA_GRID_RECT.w).clamp(0, 15) as usize;
-                let gy = (((y - EDA_GRID_RECT.y) * 10) / EDA_GRID_RECT.h).clamp(0, 9) as usize;
+            } else if f.rect(EDA_GRID_RECT).contains(x, y) {
+                let grid = f.rect(EDA_GRID_RECT);
+                let gx = (((x - grid.x) * 16) / grid.w).clamp(0, 15) as usize;
+                let gy = (((y - grid.y) * 10) / grid.h).clamp(0, 9) as usize;
                 Some(ModeUiAction::EdaToggleCell { gx, gy })
             } else {
                 None
             }
         }
         StudioId::SimAnalysis if !is_drag => {
-            if crate::sim_notebook::REOPEN.contains(x, y) {
+            if f.rect(crate::sim_notebook::REOPEN).contains(x, y) {
                 Some(ModeUiAction::Notebook(crate::sim_notebook::Action::Reopen))
-            } else if crate::motor_panel::TOGGLE.contains(x, y) {
+            } else if f.rect(crate::motor_panel::TOGGLE).contains(x, y) {
                 Some(ModeUiAction::Motor(crate::motor_panel::MotorAction::Toggle))
-            } else if crate::sim_suite_panel::TOGGLE_BTN.contains(x, y) {
+            } else if f.rect(crate::sim_suite_panel::TOGGLE_BTN).contains(x, y) {
                 Some(ModeUiAction::SimSuite(
                     crate::sim_suite_panel::SimSuiteAction::Toggle,
                 ))
-            } else if SIM_PRESET_BTN.contains(x, y) {
+            } else if f.rect(SIM_PRESET_BTN).contains(x, y) {
                 Some(ModeUiAction::SimCyclePreset)
-            } else if SIM_FOOTPRINT_BTN.contains(x, y) {
+            } else if f.rect(SIM_FOOTPRINT_BTN).contains(x, y) {
                 Some(ModeUiAction::SimToggleFootprint)
-            } else if SIM_CHECK_MESH_BTN.contains(x, y) {
+            } else if f.rect(SIM_CHECK_MESH_BTN).contains(x, y) {
                 Some(ModeUiAction::SimCheckMesh)
-            } else if SIM_LOAD_DEC_BTN.contains(x, y) {
+            } else if f.rect(SIM_LOAD_DEC_BTN).contains(x, y) {
                 Some(ModeUiAction::SimAdjustLoad(-4.0))
-            } else if SIM_LOAD_INC_BTN.contains(x, y) {
+            } else if f.rect(SIM_LOAD_INC_BTN).contains(x, y) {
                 Some(ModeUiAction::SimAdjustLoad(4.0))
-            } else if SIM_STIFF_DEC_BTN.contains(x, y) {
+            } else if f.rect(SIM_STIFF_DEC_BTN).contains(x, y) {
                 Some(ModeUiAction::SimAdjustStiffness(-25.0))
-            } else if SIM_STIFF_INC_BTN.contains(x, y) {
+            } else if f.rect(SIM_STIFF_INC_BTN).contains(x, y) {
                 Some(ModeUiAction::SimAdjustStiffness(25.0))
-            } else if SIM_SOLVE_BTN.contains(x, y) {
+            } else if f.rect(SIM_SOLVE_BTN).contains(x, y) {
                 Some(ModeUiAction::SimSolveAndPublish)
             } else {
                 None
             }
         }
         StudioId::Audio if !is_drag => {
-            if AUDIO_OPEN_MIX.contains(x, y) {
+            if f.rect(AUDIO_OPEN_MIX).contains(x, y) {
                 Some(ModeUiAction::AudioOpenMix)
-            } else if AUDIO_DAW_V2_BTN.contains(x, y) {
+            } else if f.rect(AUDIO_DAW_V2_BTN).contains(x, y) {
                 Some(ModeUiAction::AudioDaw(crate::daw_workspace::DawAction::Open))
-            } else if AUDIO_PLAY_BTN.contains(x, y) {
+            } else if f.rect(AUDIO_PLAY_BTN).contains(x, y) {
                 Some(ModeUiAction::AudioTogglePlay)
-            } else if AUDIO_BPM_DEC_BTN.contains(x, y) {
+            } else if f.rect(AUDIO_BPM_DEC_BTN).contains(x, y) {
                 Some(ModeUiAction::AudioAdjustBpm(-5.0))
-            } else if AUDIO_BPM_INC_BTN.contains(x, y) {
+            } else if f.rect(AUDIO_BPM_INC_BTN).contains(x, y) {
                 Some(ModeUiAction::AudioAdjustBpm(5.0))
-            } else if AUDIO_WAV_BTN.contains(x, y) {
+            } else if f.rect(AUDIO_WAV_BTN).contains(x, y) {
                 Some(ModeUiAction::AudioPublishWav)
-            } else if AUDIO_SEL_TRACK_BTN.contains(x, y) {
+            } else if f.rect(AUDIO_SEL_TRACK_BTN).contains(x, y) {
                 Some(ModeUiAction::AudioSelectNextTrack)
-            } else if AUDIO_GAIN_DEC_BTN.contains(x, y) {
+            } else if f.rect(AUDIO_GAIN_DEC_BTN).contains(x, y) {
                 Some(ModeUiAction::AudioAdjustSelectedGain(-0.15))
-            } else if AUDIO_GAIN_INC_BTN.contains(x, y) {
+            } else if f.rect(AUDIO_GAIN_INC_BTN).contains(x, y) {
                 Some(ModeUiAction::AudioAdjustSelectedGain(0.15))
-            } else if AUDIO_FX_BTN.contains(x, y) {
+            } else if f.rect(AUDIO_FX_BTN).contains(x, y) {
                 Some(ModeUiAction::AudioCycleMasterFx)
-            } else if AUDIO_STEREO_BTN.contains(x, y) {
+            } else if f.rect(AUDIO_STEREO_BTN).contains(x, y) {
                 Some(ModeUiAction::AudioToggleStereo)
             } else {
                 for track in 0..4 {
-                    if audio_track_mute_rect(track).contains(x, y) {
+                    if f.rect(audio_track_mute_rect(track)).contains(x, y) {
                         return Some(ModeUiAction::AudioToggleMute(track));
                     }
                     for step in 0..16 {
-                        let px = AUDIO_GRID_X0 + step as i32 * AUDIO_PAD_PITCH_X;
-                        let py = AUDIO_GRID_Y0 + track as i32 * AUDIO_PAD_PITCH_Y;
-                        let pad = UiRect::new(px, py, AUDIO_PAD_W, AUDIO_PAD_H);
-                        if pad.contains(x, y) {
+                        if f.rect(audio_pad_rect(track, step)).contains(x, y) {
                             return Some(ModeUiAction::AudioToggleStep { track, step });
                         }
                     }

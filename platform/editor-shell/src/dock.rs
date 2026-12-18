@@ -181,6 +181,85 @@ impl DockTree {
         find_panel_mut_in(&mut self.root, id)
     }
 
+    /// Ids of every panel whose `kind` equals `kind`, in depth-first order (inactive tabs included).
+    pub fn panels_of_kind(&self, kind: &str) -> Vec<PanelId> {
+        self.panel_ids()
+            .into_iter()
+            .filter(|&id| self.find_panel(id).is_some_and(|slot| slot.kind == kind))
+            .collect()
+    }
+
+    /// Drag the divider between children `index` and `index + 1` of the split at `path` by
+    /// `delta_px` pixels, for a split laid out over `extent_px` pixels.
+    ///
+    /// The move is clamped so neither neighbour shrinks below `min_px` (and never below one ratio
+    /// unit); the other children keep their ratios. Returns the previous ratios.
+    pub fn drag_divider(
+        &mut self,
+        path: &[usize],
+        index: usize,
+        delta_px: i32,
+        extent_px: i32,
+        min_px: i32,
+    ) -> Result<Vec<u32>, DockError> {
+        if extent_px < min_px.max(1) {
+            return Err(DockError::WindowTooSmall {
+                width: extent_px,
+                height: extent_px,
+                min_size: min_px,
+            });
+        }
+        let mut ratios = self.split_ratios(path)?;
+        if index + 1 >= ratios.len() {
+            return Err(DockError::InvalidSplitPath);
+        }
+        let scale = i64::from(RATIO_SCALE);
+        let extent = i64::from(extent_px);
+        let min_ratio = ((i64::from(min_px.max(0)) * scale + extent - 1) / extent).max(1);
+        let (a, b) = (i64::from(ratios[index]), i64::from(ratios[index + 1]));
+        let wanted = (i64::from(delta_px) * scale).div_euclid(extent);
+        // Never let either neighbour go below the minimum, even when it already started there.
+        let low = (min_ratio - a).min(0);
+        let high = (b - min_ratio).max(0);
+        let moved = wanted.clamp(low, high);
+        ratios[index] = (a + moved) as u32;
+        ratios[index + 1] = (b - moved) as u32;
+        self.resize(path, ratios)
+    }
+
+    /// Pixel rectangle and axis of the split node at `path` when the tree fills `width`×`height`.
+    pub fn split_rect(
+        &self,
+        path: &[usize],
+        width: i32,
+        height: i32,
+    ) -> Result<(SplitDir, Rect), DockError> {
+        let mut rect = Rect {
+            x: 0,
+            y: 0,
+            w: width,
+            h: height,
+        };
+        let mut node = &self.root;
+        for &child in path {
+            let DockNode::Split {
+                dir,
+                ratios,
+                children,
+            } = node
+            else {
+                return Err(DockError::InvalidSplitPath);
+            };
+            node = children.get(child).ok_or(DockError::InvalidSplitPath)?;
+            validate_ratios(ratios, children.len())?;
+            rect = split_child_rect(*dir, ratios, rect, child);
+        }
+        match node {
+            DockNode::Split { dir, .. } => Ok((*dir, rect)),
+            _ => Err(DockError::InvalidSplitPath),
+        }
+    }
+
     pub fn split_paths(&self) -> Vec<Vec<usize>> {
         let mut out = Vec::new();
         let mut cur = Vec::new();
@@ -814,36 +893,40 @@ fn compute_rects(
             children,
         } => {
             validate_ratios(ratios, children.len())?;
-            let extent = match dir {
-                SplitDir::Horizontal => rect.w,
-                SplitDir::Vertical => rect.h,
-            };
-            let mut offset = 0i32;
-            let last_idx = children.len() - 1;
             for (idx, child) in children.iter().enumerate() {
-                let child_ext = if idx == last_idx {
-                    extent - offset
-                } else {
-                    ((extent as i64 * ratios[idx] as i64) / (RATIO_SCALE as i64)) as i32
-                };
-                let child_rect = match dir {
-                    SplitDir::Horizontal => Rect {
-                        x: rect.x + offset,
-                        y: rect.y,
-                        w: child_ext,
-                        h: rect.h,
-                    },
-                    SplitDir::Vertical => Rect {
-                        x: rect.x,
-                        y: rect.y + offset,
-                        w: rect.w,
-                        h: child_ext,
-                    },
-                };
+                let child_rect = split_child_rect(*dir, ratios, rect, idx);
                 compute_rects(child, child_rect, min_size, include_inactive_tabs, out)?;
-                offset += child_ext;
             }
             Ok(())
         }
+    }
+}
+
+/// Rectangle of child `idx` in a split of `rect`; the last child takes the remainder pixels.
+fn split_child_rect(dir: SplitDir, ratios: &[u32], rect: Rect, idx: usize) -> Rect {
+    let extent = match dir {
+        SplitDir::Horizontal => rect.w,
+        SplitDir::Vertical => rect.h,
+    };
+    let part = |r: u32| ((extent as i64 * r as i64) / (RATIO_SCALE as i64)) as i32;
+    let offset: i32 = ratios[..idx].iter().map(|&r| part(r)).sum();
+    let child_ext = if idx == ratios.len() - 1 {
+        extent - offset
+    } else {
+        part(ratios[idx])
+    };
+    match dir {
+        SplitDir::Horizontal => Rect {
+            x: rect.x + offset,
+            y: rect.y,
+            w: child_ext,
+            h: rect.h,
+        },
+        SplitDir::Vertical => Rect {
+            x: rect.x,
+            y: rect.y + offset,
+            w: rect.w,
+            h: child_ext,
+        },
     }
 }

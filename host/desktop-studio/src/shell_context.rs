@@ -3,7 +3,7 @@
 use crate::{
     DesktopStudioApp,
     game_preview::GamePreview,
-    modes_ui::UiRect,
+    modes_ui::{ModeUiFrame, UiRect},
     studio_shell::{MediaStudioState, StudioId, StudioMode},
 };
 use timeline::{
@@ -11,7 +11,8 @@ use timeline::{
     time::{TICKS_PER_SECOND, Time},
 };
 
-pub(crate) const VIEWS: [(StudioMode, &str, &str, UiRect); 4] = [
+/// Footer view buttons at the 1280×720 reference layout (see [`view_hitboxes`]).
+pub const VIEWS: [(StudioMode, &str, &str, UiRect); 4] = [
     (
         StudioMode::Model,
         "MODEL",
@@ -38,14 +39,58 @@ pub(crate) const VIEWS: [(StudioMode, &str, &str, UiRect); 4] = [
     ),
 ];
 
+/// Bottom legend (`StudioDockLayout::bottom_legend`) at the 1280×720 reference layout.
+pub const REFERENCE_LEGEND: UiRect = UiRect::new(0, 672, 1280, 48);
+
+/// The MODEL / PAINT / ENGINE / EDIT footer buttons placed in `layout`'s bottom legend.
+///
+/// The row keeps its reference spacing from the legend's right edge and top, so it is
+/// identical to [`VIEWS`] at 1280×720 and follows the legend when the window or splits change.
+pub fn view_hitboxes(
+    layout: &crate::ui_compositor::StudioDockLayout,
+) -> [(StudioMode, &'static str, &'static str, UiRect); 4] {
+    let legend = layout.bottom_legend;
+    let right = REFERENCE_LEGEND.x + REFERENCE_LEGEND.w;
+    VIEWS.map(|(mode, label, action, r)| {
+        let x = legend.x + legend.w - (right - r.x);
+        let y = legend.y + (r.y - REFERENCE_LEGEND.y);
+        let h = r.h.min(legend.y + legend.h - y);
+        (mode, label, action, UiRect::new(x, y, r.w, h))
+    })
+}
+
+/// The view whose footer button contains `(x, y)` in `layout`.
+pub fn view_at(
+    layout: &crate::ui_compositor::StudioDockLayout,
+    x: i32,
+    y: i32,
+) -> Option<StudioMode> {
+    view_hitboxes(layout)
+        .into_iter()
+        .find(|(.., rect)| rect.contains(x, y))
+        .map(|(mode, ..)| mode)
+}
+
+/// The view a function key selects under `keymap` (F1–F4 by default), resolved through the same
+/// action names as the footer buttons.
+pub fn view_for_function_key(keymap: &crate::studio_shell::Keymap, n: u8) -> Option<StudioMode> {
+    let binding = keymap.bindings.get(&format!("F{n}"))?;
+    VIEWS
+        .iter()
+        .find(|(_, _, action, _)| *action == binding)
+        .map(|&(mode, ..)| mode)
+}
+
 impl DesktopStudioApp {
     pub(crate) fn function_key(&mut self, n: u8) {
-        let key = format!("F{n}");
-        if let Some(binding) = self.workspace.keymap.bindings.get(&key)
-            && let Some(&(mode, ..)) = VIEWS.iter().find(|(_, _, action, _)| *action == binding)
-        {
+        if let Some(mode) = view_for_function_key(&self.workspace.keymap, n) {
             self.select_view(mode);
         }
+    }
+
+    /// Where the mode-panel hitboxes sit in the current dock layout.
+    pub(crate) fn mode_ui_frame(&self) -> ModeUiFrame {
+        ModeUiFrame::from_layout(self.framebuffer.layout())
     }
 
     pub(crate) fn select_view(&mut self, mode: StudioMode) {

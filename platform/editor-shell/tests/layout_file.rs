@@ -202,3 +202,46 @@ fn layout_keeps_dormant_panels() {
         .unwrap();
     assert_eq!(orig_line, saved_line);
 }
+
+#[test]
+fn set_perspective_replaces_one_mode_and_keeps_dormant_panels_elsewhere() {
+    let raw = std::fs::read_to_string(fixture_path())
+        .expect("read layout_v1.txt")
+        .replace("\r\n", "\n");
+    let mut layout = layout_file::load(&raw).expect("parse layout_v1.txt");
+    let model_before = layout.perspective("model").unwrap().clone();
+
+    // Resize a split in the "render" perspective and store it back.
+    let mut render = layout.perspective("render").unwrap().clone();
+    render.resize(&[], vec![32768, 32768]).unwrap();
+    layout.set_perspective("render", render.clone()).unwrap();
+    // Append a brand-new perspective.
+    let fresh = DockTree::new_single("studio.viewport_3d", vec![1, 2]).unwrap();
+    layout.set_perspective("studio", fresh.clone()).unwrap();
+
+    let reloaded = layout_file::load(&layout_file::save(&layout)).unwrap();
+    assert_eq!(reloaded, layout);
+    assert_eq!(reloaded.perspective("render"), Some(&render));
+    assert_eq!(reloaded.perspective("studio"), Some(&fresh));
+    // The dormant panel in the untouched perspective is preserved byte for byte.
+    assert_eq!(reloaded.perspective("model"), Some(&model_before));
+    assert!(layout_file::save(&reloaded).contains("dormant.unknown.panel deadbeef"));
+    assert_eq!(reloaded.perspectives.len(), 4);
+
+    // Unsafe mode names and invalid trees are refused without changing the layout.
+    assert!(matches!(
+        layout.set_perspective("../x", fresh.clone()),
+        Err(LayoutError::UnsafeIdentifier(_))
+    ));
+    let mut broken = fresh;
+    broken.root = DockNode::Split {
+        dir: SplitDir::Vertical,
+        ratios: vec![1, 2],
+        children: vec![broken.root.clone(), broken.root.clone()],
+    };
+    assert!(matches!(
+        layout.set_perspective("studio", broken),
+        Err(LayoutError::Dock(_))
+    ));
+    assert_eq!(reloaded, layout);
+}
