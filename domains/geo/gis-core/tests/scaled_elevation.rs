@@ -1339,7 +1339,7 @@ mod osm_way_profile {
     use std::path::Path;
 
     use foundation::json::JsonValue;
-    use gis_core::gdal_native::GdalRuntime;
+    use gis_core::gdal_native::{GdalDataType, GdalRuntime, RasterSpec};
     use gis_core::proj_native::{ProjContext, ProjLibrary};
     use gis_core::{
         BandCalibration, CalibratedGeoRaster, CrsTransform, GeoRaster, GisError, LonLat,
@@ -1502,7 +1502,13 @@ mod osm_way_profile {
         let coords: Vec<LonLat> = profile
             .samples()
             .iter()
-            .map(|s| osm.node(s.node_id).expect("node exists in OSM").coord)
+            .map(|s| {
+                osm.nodes
+                    .iter()
+                    .find(|n| n.id == s.node_id)
+                    .expect("node exists in OSM")
+                    .coord
+            })
             .collect();
         let expected = independent_cumulative_vincenty_m(&coords);
         assert_eq!(profile.len(), expected.len());
@@ -2187,5 +2193,397 @@ mod osm_way_profile {
                 );
             }
         }
+    }
+
+    #[test]
+    fn way_profile_reprojects_custom_projected_geotiff_inheriting_geogcs_authority() {
+        let rt = assert_real_native_proj_and_gdal();
+        let tmp = TempDir::new("way_profile_custom_proj");
+
+        // 4x4 Int16 scaled GeoTIFF in a custom Transverse Mercator CRS on WGS84 with no PROJCS
+        // EPSG authority code. GDAL writes GeographicTypeGeoKey=4326 and ProjectedCSTypeGeoKey
+        // user-defined, so on reopen CrsInfo has is_geographic=false while authority_pair() falls
+        // back to GEOGCS -> Some("EPSG:4326").
+        // With lon_0=-123, lat_0=0, x_0=500123, y_0=0:
+        //   WGS84 (-123, 0) projects to (500123, 0) == cell_center(1, 1).
+        let gt = [500_048.0, 50.0, 0.0, 75.0, 0.0, -50.0];
+        let pixels: [i16; 16] = [
+            100, 120, 140, 160, // row 0 -> [150, 160, 170, 180]
+            200, 220, 240, 260, // row 1 -> [200, 210, 220, 230]
+            300, 320, 340, 360, // row 2 -> [250, 260, 270, 280]
+            400, 420, 440, 460, // row 3 -> [300, 310, 320, 330]
+        ];
+
+        let custom_wgs84_wkt = concat!(
+            r#"PROJCS["Custom_TM_WGS84","#,
+            r#"GEOGCS["WGS 84","#,
+            r#"DATUM["WGS_1984","#,
+            r#"SPHEROID["WGS 84",6378137,298.257223563,AUTHORITY["EPSG","7030"]],"#,
+            r#"AUTHORITY["EPSG","6326"]],"#,
+            r#"PRIMEM["Greenwich",0,AUTHORITY["EPSG","8901"]],"#,
+            r#"UNIT["degree",0.0174532925199433,AUTHORITY["EPSG","9122"]],"#,
+            r#"AUTHORITY["EPSG","4326"]],"#,
+            r#"PROJECTION["Transverse_Mercator"],"#,
+            r#"PARAMETER["latitude_of_origin",0],"#,
+            r#"PARAMETER["central_meridian",-123],"#,
+            r#"PARAMETER["scale_factor",1],"#,
+            r#"PARAMETER["false_easting",500123],"#,
+            r#"PARAMETER["false_northing",0],"#,
+            r#"UNIT["metre",1,AUTHORITY["EPSG","9001"]],"#,
+            r#"AXIS["Easting",EAST],AXIS["Northing",NORTH]]"#,
+        );
+        let custom_wgs84_tif = tmp.path().join("custom_tmerc_wgs84.tif");
+        {
+            let mut ds = rt
+                .create_raster(
+                    "GTiff",
+                    &custom_wgs84_tif,
+                    RasterSpec {
+                        width: 4,
+                        height: 4,
+                        bands: 1,
+                        data_type: GdalDataType::Int16,
+                    },
+                    &["COMPRESS=NONE"],
+                )
+                .expect("create custom projected GeoTIFF");
+            let srs = rt
+                .srs_from_wkt(custom_wgs84_wkt)
+                .expect("parse custom WGS84 projected WKT");
+            ds.set_spatial_ref(&srs).expect("set custom projected SRS");
+            ds.set_geo_transform(&gt).expect("set geotransform");
+            {
+                let mut band = ds.band(1).expect("band 1");
+                band.set_nodata_value(-9999.0).expect("set nodata");
+                band.set_scale(0.5).expect("set scale");
+                band.set_offset(100.0).expect("set offset");
+                band.set_unit_type("metre").expect("set unit type");
+                band.write_i16(0, 0, 4, 4, &pixels)
+                    .expect("write Int16 pixels");
+            }
+            ds.flush_cache().expect("flush custom projected GeoTIFF");
+            ds.close().expect("close custom projected GeoTIFF");
+        }
+
+        let calibrated =
+            CalibratedGeoRaster::open(&custom_wgs84_tif).expect("open custom projected GeoTIFF");
+        assert!(
+            !calibrated.crs().is_geographic,
+            "custom projected GeoTIFF must report is_geographic == false"
+        );
+        assert_eq!(
+            calibrated.crs().epsg(),
+            Some(4326),
+            "regression precondition: custom projected GeoTIFF inherits GEOGCS EPSG:4326 authority"
+        );
+        assert!(!calibrated.crs_wkt().is_empty());
+
+        let c11 = calibrated.cell_center(1, 1);
+        let c21 = calibrated.cell_center(2, 1);
+        let c22 = calibrated.cell_center(2, 2);
+        assert!((c11.0 - 500_123.0).abs() < 1e-9 && c11.1.abs() < 1e-9);
+
+        let inv = CrsTransform::new(calibrated.crs_wkt(), "EPSG:4326")
+            .expect("custom projected WKT -> EPSG:4326");
+        let (lon_c21, lat_c21) = inv.forward(c21.0, c21.1).expect("c21 -> WGS84");
+        let (lon_c22, lat_c22) = inv.forward(c22.0, c22.1).expect("c22 -> WGS84");
+
+        let osm_xml = build_osm_xml(
+            &[
+                (1, 0.0, -123.0),      // exact origin -> (500123, 0) -> value 210.0
+                (2, lat_c21, lon_c21), // (500173, 0) -> value 220.0
+                (3, lat_c22, lon_c22), // (500173, -50) -> value 270.0
+            ],
+            &[(7001, &[1, 2, 3])],
+        );
+        let osm = OsmDataset::from_xml(&osm_xml).expect("parse custom proj OSM");
+
+        let profile = calibrated
+            .profile_osm_way(&osm, 7001)
+            .expect("profile way on custom projected GeoTIFF");
+        assert_eq!(profile.way_id, 7001);
+        assert_eq!(profile.unit_type(), Some("metre"));
+        assert_eq!(profile.len(), 3);
+
+        // Vertex 0 must reproject (-123, 0) -> (500123, 0) and recover valid elevation 210.0.
+        let s0 = profile.samples()[0];
+        assert_eq!(s0.node_id, 1);
+        assert!(
+            (s0.raster_xy.0 - 500_123.0).abs() <= 1e-3 && s0.raster_xy.1.abs() <= 1e-3,
+            "expected projected (500123, 0) instead of raw lon/lat, got {:?}",
+            s0.raster_xy
+        );
+        let v0 = s0
+            .value
+            .expect("vertex 0 must sample valid calibrated elevation");
+        assert!((v0 - 210.0).abs() <= 1e-3, "expected 210.0, got {v0}");
+
+        let s1 = profile.samples()[1];
+        assert_eq!(s1.node_id, 2);
+        assert!(
+            (s1.raster_xy.0 - c21.0).hypot(s1.raster_xy.1 - c21.1) <= 0.02,
+            "vertex 1 XY {:?} drifted from {c21:?}",
+            s1.raster_xy
+        );
+        let v1 = s1.value.expect("vertex 1 must sample valid elevation");
+        assert!((v1 - 220.0).abs() <= 0.02, "expected 220.0, got {v1}");
+
+        let s2 = profile.samples()[2];
+        assert_eq!(s2.node_id, 3);
+        assert!(
+            (s2.raster_xy.0 - c22.0).hypot(s2.raster_xy.1 - c22.1) <= 0.02,
+            "vertex 2 XY {:?} drifted from {c22:?}",
+            s2.raster_xy
+        );
+        let v2 = s2.value.expect("vertex 2 must sample valid elevation");
+        assert!((v2 - 270.0).abs() <= 0.02, "expected 270.0, got {v2}");
+
+        assert_cumulative_distances_match_vincenty(&profile, &osm, 0.01);
+
+        // Also verify a custom projected GeoTIFF whose inherited GEOGCS authority is NOT 4326
+        // (NAD83 EPSG:4269): must still use the full projected WKT rather than "EPSG:4269".
+        let custom_nad83_wkt = concat!(
+            r#"PROJCS["Custom_TM_NAD83","#,
+            r#"GEOGCS["NAD83","#,
+            r#"DATUM["North_American_Datum_1983","#,
+            r#"SPHEROID["GRS 1980",6378137,298.257222101,AUTHORITY["EPSG","7019"]],"#,
+            r#"AUTHORITY["EPSG","6269"]],"#,
+            r#"PRIMEM["Greenwich",0,AUTHORITY["EPSG","8901"]],"#,
+            r#"UNIT["degree",0.0174532925199433,AUTHORITY["EPSG","9122"]],"#,
+            r#"AUTHORITY["EPSG","4269"]],"#,
+            r#"PROJECTION["Transverse_Mercator"],"#,
+            r#"PARAMETER["latitude_of_origin",0],"#,
+            r#"PARAMETER["central_meridian",-123],"#,
+            r#"PARAMETER["scale_factor",1],"#,
+            r#"PARAMETER["false_easting",500123],"#,
+            r#"PARAMETER["false_northing",0],"#,
+            r#"UNIT["metre",1,AUTHORITY["EPSG","9001"]],"#,
+            r#"AXIS["Easting",EAST],AXIS["Northing",NORTH]]"#,
+        );
+        let custom_nad83_tif = tmp.path().join("custom_tmerc_nad83.tif");
+        {
+            let mut ds = rt
+                .create_raster(
+                    "GTiff",
+                    &custom_nad83_tif,
+                    RasterSpec {
+                        width: 4,
+                        height: 4,
+                        bands: 1,
+                        data_type: GdalDataType::Int16,
+                    },
+                    &["COMPRESS=NONE"],
+                )
+                .expect("create custom NAD83 projected GeoTIFF");
+            let srs = rt
+                .srs_from_wkt(custom_nad83_wkt)
+                .expect("parse custom NAD83 projected WKT");
+            ds.set_spatial_ref(&srs)
+                .expect("set custom NAD83 projected SRS");
+            ds.set_geo_transform(&gt).expect("set geotransform");
+            {
+                let mut band = ds.band(1).expect("band 1");
+                band.set_scale(0.5).expect("set scale");
+                band.set_offset(100.0).expect("set offset");
+                band.set_unit_type("metre").expect("set unit type");
+                band.write_i16(0, 0, 4, 4, &pixels)
+                    .expect("write Int16 pixels");
+            }
+            ds.flush_cache().expect("flush custom NAD83 GeoTIFF");
+            ds.close().expect("close custom NAD83 GeoTIFF");
+        }
+        let cal_nad83 = CalibratedGeoRaster::open(&custom_nad83_tif)
+            .expect("open custom NAD83 projected GeoTIFF");
+        assert!(!cal_nad83.crs().is_geographic);
+        assert_eq!(cal_nad83.crs().epsg(), Some(4269));
+        let prof_nad83 = cal_nad83
+            .profile_osm_way(&osm, 7001)
+            .expect("profile way on custom NAD83 projected GeoTIFF");
+        let n0 = prof_nad83.samples()[0];
+        assert!(
+            (n0.raster_xy.0 - 500_123.0).abs() <= 2.0 && n0.raster_xy.1.abs() <= 2.0,
+            "expected NAD83 custom projected XY near (500123, 0), got {:?}",
+            n0.raster_xy
+        );
+        assert!(
+            n0.value.is_some(),
+            "custom NAD83 projected vertex 0 must sample valid calibrated elevation"
+        );
+    }
+
+    #[test]
+    fn way_profile_handles_mutated_osm_dataset_vectors_without_panics_or_mislabeling() {
+        let _rt = assert_real_native_proj_and_gdal();
+        let rainier_tif = test_data_dir().join("mt_rainier_patch_utm10n.tif");
+        let rainier_osm_path = test_data_dir().join("mt_rainier_patch_features.osm");
+        let calibrated =
+            CalibratedGeoRaster::open(&rainier_tif).expect("open Rainier calibrated raster");
+        let rainier_xml = fs::read_to_string(&rainier_osm_path).expect("read Rainier OSM");
+        let base_osm = OsmDataset::from_xml(&rainier_xml).expect("parse Rainier OSM");
+
+        let baseline = calibrated
+            .profile_osm_way(&base_osm, 2001)
+            .expect("baseline Rainier way 2001 profile");
+        assert_eq!(baseline.len(), 6);
+
+        // 1. Clearing `ways` invalidates `way_index` -> must return InvalidInput, never panic.
+        let mut cleared_ways = base_osm.clone();
+        cleared_ways.ways.clear();
+        assert!(matches!(
+            calibrated.profile_osm_way(&cleared_ways, 2001),
+            Err(GisError::InvalidInput(_))
+        ));
+
+        // 2. Clearing `nodes` invalidates `node_index` -> must return InvalidInput, never panic.
+        let mut cleared_nodes = base_osm.clone();
+        cleared_nodes.nodes.clear();
+        assert!(matches!(
+            calibrated.profile_osm_way(&cleared_nodes, 2001),
+            Err(GisError::InvalidInput(_))
+        ));
+
+        // 3. Removing a referenced node shifts subsequent indices into its slot -> must return
+        //    InvalidInput rather than silently mislabeling node 1001 with node 1002's coordinates.
+        let mut missing_first_node = base_osm.clone();
+        let idx_1001 = missing_first_node
+            .nodes
+            .iter()
+            .position(|n| n.id == 1001)
+            .expect("node 1001 present");
+        missing_first_node.nodes.remove(idx_1001);
+        assert!(matches!(
+            calibrated.profile_osm_way(&missing_first_node, 2001),
+            Err(GisError::InvalidInput(_))
+        ));
+
+        // 4. Removing the target way while another way shifts into index 0 -> must return
+        //    InvalidInput rather than silently profiling another way under way_id 2001.
+        let mut removed_target_way = base_osm.clone();
+        let idx_2001 = removed_target_way
+            .ways
+            .iter()
+            .position(|w| w.id == 2001)
+            .expect("way 2001 present");
+        assert!(removed_target_way.ways.len() > idx_2001 + 1);
+        removed_target_way.ways.remove(idx_2001);
+        assert!(matches!(
+            calibrated.profile_osm_way(&removed_target_way, 2001),
+            Err(GisError::InvalidInput(_))
+        ));
+
+        // 5. Removing an earlier unreferenced node AND an earlier unreferenced way shifts EVERY
+        //    remaining vector index out of sync with private caches -> must still produce the
+        //    exact baseline profile with zero mislabeling and zero panic.
+        let shifted_xml = build_osm_xml(
+            &[
+                (900_001, 46.7800, -121.7400), // unreferenced prefix node at index 0
+                (
+                    1001,
+                    base_osm.node(1001).unwrap().coord.lat_deg,
+                    base_osm.node(1001).unwrap().coord.lon_deg,
+                ),
+                (
+                    1002,
+                    base_osm.node(1002).unwrap().coord.lat_deg,
+                    base_osm.node(1002).unwrap().coord.lon_deg,
+                ),
+                (
+                    1003,
+                    base_osm.node(1003).unwrap().coord.lat_deg,
+                    base_osm.node(1003).unwrap().coord.lon_deg,
+                ),
+                (
+                    1004,
+                    base_osm.node(1004).unwrap().coord.lat_deg,
+                    base_osm.node(1004).unwrap().coord.lon_deg,
+                ),
+                (
+                    1005,
+                    base_osm.node(1005).unwrap().coord.lat_deg,
+                    base_osm.node(1005).unwrap().coord.lon_deg,
+                ),
+                (
+                    1006,
+                    base_osm.node(1006).unwrap().coord.lat_deg,
+                    base_osm.node(1006).unwrap().coord.lon_deg,
+                ),
+            ],
+            &[
+                (900_100, &[900_001]), // unreferenced prefix way at index 0
+                (2001, &[1001, 1002, 1003, 1004, 1005, 1006]),
+            ],
+        );
+        let mut shifted_osm = OsmDataset::from_xml(&shifted_xml).expect("parse shifted OSM");
+        shifted_osm.nodes.remove(0);
+        shifted_osm.ways.remove(0);
+        let shifted_prof = calibrated
+            .profile_osm_way(&shifted_osm, 2001)
+            .expect("shifted vectors must still resolve by validated ID");
+        assert_eq!(shifted_prof, baseline);
+
+        // 6. Reordering both `nodes` and `ways` -> still resolves every vertex identically.
+        let mut reversed_osm = base_osm.clone();
+        reversed_osm.nodes.reverse();
+        reversed_osm.ways.reverse();
+        let reversed_prof = calibrated
+            .profile_osm_way(&reversed_osm, 2001)
+            .expect("reversed vectors must still resolve identically");
+        assert_eq!(reversed_prof, baseline);
+
+        // 7. Mutating a referenced node ID or way ID in place -> fails with InvalidInput.
+        let mut mutated_node_id = base_osm.clone();
+        mutated_node_id
+            .nodes
+            .iter_mut()
+            .find(|n| n.id == 1003)
+            .unwrap()
+            .id = 999_003;
+        assert!(matches!(
+            calibrated.profile_osm_way(&mutated_node_id, 2001),
+            Err(GisError::InvalidInput(_))
+        ));
+
+        let mut mutated_way_id = base_osm.clone();
+        mutated_way_id
+            .ways
+            .iter_mut()
+            .find(|w| w.id == 2001)
+            .unwrap()
+            .id = 999_2001;
+        assert!(matches!(
+            calibrated.profile_osm_way(&mutated_way_id, 2001),
+            Err(GisError::InvalidInput(_))
+        ));
+
+        // 8. Duplicate way ID or duplicate referenced node ID -> fails with InvalidInput.
+        let mut dup_way = base_osm.clone();
+        let cloned_way = dup_way.ways.iter().find(|w| w.id == 2001).unwrap().clone();
+        dup_way.ways.push(cloned_way);
+        assert!(matches!(
+            calibrated.profile_osm_way(&dup_way, 2001),
+            Err(GisError::InvalidInput(_))
+        ));
+
+        let mut dup_node = base_osm.clone();
+        let cloned_node = dup_node
+            .nodes
+            .iter()
+            .find(|n| n.id == 1002)
+            .unwrap()
+            .clone();
+        dup_node.nodes.push(cloned_node);
+        assert!(matches!(
+            calibrated.profile_osm_way(&dup_node, 2001),
+            Err(GisError::InvalidInput(_))
+        ));
+
+        // 9. Manually populated OsmDataset::default() (empty private indices) -> works cleanly.
+        let mut manual_osm = OsmDataset::default();
+        manual_osm.nodes.extend(base_osm.nodes.iter().cloned());
+        manual_osm.ways.extend(base_osm.ways.iter().cloned());
+        let manual_prof = calibrated
+            .profile_osm_way(&manual_osm, 2001)
+            .expect("manually populated OsmDataset must profile identically");
+        assert_eq!(manual_prof, baseline);
     }
 }
