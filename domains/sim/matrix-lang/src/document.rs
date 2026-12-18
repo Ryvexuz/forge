@@ -1,7 +1,7 @@
 //! Ordered, source-only notebooks. Executing a document never reads or writes a file.
 use crate::{
     MAX_ELEMENTS, Matrix, Notebook,
-    eval::{MAX_BYTES, WORK_LIMIT, identifier},
+    eval::{BUILTINS, MAX_BYTES, WORK_LIMIT, identifier},
     render_svg_line_plot,
 };
 use std::{
@@ -184,8 +184,48 @@ impl NotebookDocument {
 
     /// Execute from a clean state in source order and publish the result as a unit.
     pub fn run(&mut self) -> Result<(), String> {
+        self.execute(BTreeMap::new())
+    }
+
+    /// Execute like [`Self::run`], starting from caller-named input matrices
+    /// instead of an empty state.
+    ///
+    /// Names must be distinct identifiers that are not builtins. Every matrix
+    /// must be non-empty, consistently shaped and finite. Inputs count against
+    /// the same element budget as notebook variables. Inputs are ephemeral:
+    /// they appear in the outputs of this run but never in [`Self::write`].
+    /// Any failure, including a rejected input, leaves no outputs.
+    pub fn run_with_inputs(&mut self, inputs: &[(&str, &Matrix)]) -> Result<(), String> {
+        self.outputs = Outputs::default();
+        let mut vars = BTreeMap::new();
+        let mut used = 0usize;
+        for &(name, value) in inputs {
+            if !identifier(name) || BUILTINS.contains(&name) {
+                return Err(format!("invalid input name {name:?}"));
+            }
+            let checked =
+                Matrix::from_vec(value.rows, value.cols, value.data.clone(), MAX_ELEMENTS)
+                    .map_err(|e| format!("input {name}: {e}"))?;
+            used += checked.data.len();
+            if used > MAX_ELEMENTS {
+                return Err(format!("input {name}: inputs exceed the element budget"));
+            }
+            if vars.insert(name.to_string(), checked).is_some() {
+                return Err(format!("duplicate input {name}"));
+            }
+        }
+        self.execute(vars)
+    }
+
+    /// Discard the outputs of the last run.
+    pub fn clear_outputs(&mut self) {
+        self.outputs = Outputs::default();
+    }
+
+    fn execute(&mut self, inputs: BTreeMap<String, Matrix>) -> Result<(), String> {
         self.outputs = Outputs::default();
         let mut notebook = Notebook::new(MAX_ELEMENTS);
+        notebook.vars = inputs;
         let mut work = WORK_LIMIT;
         let mut plots = BTreeMap::new();
         let mut points = 0;

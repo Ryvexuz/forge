@@ -7,10 +7,10 @@
 use std::fmt;
 use std::time::Instant;
 
-use block_sim::{BlockDiagram, BlockKind, BlockSimConfig, MotorMode, MotorSupervisor};
+use block_sim::{BlockDiagram, BlockKind, BlockSimConfig, MotorMode, MotorSupervisor, SimTrace};
 use cfd::{CfdConfig, MacCavity, measure_cavity};
 use fem::{FemConfig, cantilever_fundamental_omega1, solve_cantilever_beam};
-use matrix_lang::{MatrixLangConfig, NotebookDocument, TUTORIAL};
+use matrix_lang::{Matrix, MatrixLangConfig, NotebookDocument, TUTORIAL};
 use multiphysics::{
     AxialRestraint, MultiPhysicsConfig, ThermalBox, solve_bimetallic_strip,
     solve_coupled_thermo_bar, timoshenko_bimetallic_tip_deflection,
@@ -569,6 +569,68 @@ impl SimStudioApp {
             thermal_field,
         })
     }
+}
+
+/// Run `notebook` on one scope of a batch block-sim trace.
+///
+/// Binds the sample times as the `1 x N` row vector `time_name` and the
+/// samples of the scope block `scope_block` as the `1 x N` row vector
+/// `signal_name`, then runs the notebook from a clean state through
+/// [`NotebookDocument::run_with_inputs`]. The trace must contain that scope,
+/// every sample of the channel must come from it, and the channel must have one
+/// sample per time. The bound inputs are never written to the saved notebook.
+/// On any failure the notebook keeps no outputs.
+pub fn run_trace_notebook(
+    notebook: &mut NotebookDocument,
+    trace: &SimTrace,
+    scope_block: usize,
+    time_name: &str,
+    signal_name: &str,
+) -> Result<(), StudioError> {
+    let bound = bind_scope(trace, scope_block);
+    let (time, signal) = match bound {
+        Ok(pair) => pair,
+        Err(err) => {
+            notebook.clear_outputs();
+            return Err(err);
+        }
+    };
+    notebook
+        .run_with_inputs(&[(time_name, &time), (signal_name, &signal)])
+        .map_err(|err| solver_err(FaultTarget::MatrixLang, err))
+}
+
+fn bind_scope(trace: &SimTrace, scope_block: usize) -> Result<(Matrix, Matrix), StudioError> {
+    let invalid = |detail: String| StudioError::ValidationFailure {
+        target: FaultTarget::BlockSim,
+        detail,
+    };
+    let channel = trace
+        .scope_samples
+        .iter()
+        .find(|samples| samples.first().is_some_and(|&(id, _)| id == scope_block))
+        .ok_or_else(|| invalid(format!("trace has no scope block {scope_block}")))?;
+    if channel.iter().any(|&(id, _)| id != scope_block) {
+        return Err(invalid(format!(
+            "scope {scope_block} channel mixes samples from other blocks"
+        )));
+    }
+    if channel.len() != trace.times.len() {
+        return Err(invalid(format!(
+            "scope {scope_block} has {} samples for {} times",
+            channel.len(),
+            trace.times.len()
+        )));
+    }
+    let n = trace.times.len();
+    let row = |data: Vec<f64>| {
+        Matrix::from_vec(1, n, data, usize::MAX)
+            .map_err(|err| invalid(format!("scope {scope_block} trace: {err}")))
+    };
+    Ok((
+        row(trace.times.clone())?,
+        row(channel.iter().map(|&(_, v)| v).collect())?,
+    ))
 }
 
 fn solver_err<E: fmt::Display>(target: FaultTarget, err: E) -> StudioError {
