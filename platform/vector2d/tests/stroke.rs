@@ -1,7 +1,10 @@
 use vector2d::geom::{Point, Polyline};
 use vector2d::path::FillRule;
 use vector2d::raster::fill;
-use vector2d::stroke::{LineCap, LineJoin, StrokeStyle, stroke};
+use vector2d::stroke::{
+    DashPattern, LineCap, LineJoin, StrokeError, StrokeStyle, dash_polyline, stroke,
+    stroke_dashed_polyline,
+};
 
 fn supersampled_area(polys: &[Polyline], w: u32, h: u32, scale: u32) -> f64 {
     let scaled: Vec<Polyline> = polys
@@ -188,4 +191,384 @@ fn stroke_area_joins_caps() {
     assert!(stroke(&line, StrokeStyle { width: 0.0, ..Default::default() }).is_err());
     assert!(stroke(&line, StrokeStyle { width: -2.0, ..Default::default() }).is_err());
     assert!(stroke(&line, StrokeStyle { width: f32::NAN, ..Default::default() }).is_err());
+}
+
+fn assert_point_close(actual: Point, expected: Point, eps: f32) {
+    assert!(
+        (actual.x - expected.x).abs() <= eps && (actual.y - expected.y).abs() <= eps,
+        "point mismatch: actual={actual:?} expected={expected:?} (eps={eps})"
+    );
+}
+
+fn assert_polylines_close(actual: &[Polyline], expected: &[Polyline], eps: f32) {
+    assert_eq!(
+        actual.len(),
+        expected.len(),
+        "polyline count mismatch: actual={} expected={}",
+        actual.len(),
+        expected.len()
+    );
+    for (i, (a, e)) in actual.iter().zip(expected.iter()).enumerate() {
+        assert_eq!(a.closed, e.closed, "closed mismatch at dash {i}");
+        assert_eq!(
+            a.points.len(),
+            e.points.len(),
+            "point count mismatch at dash {i}: actual={:?} expected={:?}",
+            a.points,
+            e.points
+        );
+        for (j, (&pa, &pe)) in a.points.iter().zip(e.points.iter()).enumerate() {
+            assert!(
+                (pa.x - pe.x).abs() <= eps && (pa.y - pe.y).abs() <= eps,
+                "dash {i} point {j} mismatch: actual={pa:?} expected={pe:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn dash_odd_length_doubles_per_svg_spec() {
+    let line = Polyline::new(vec![Point::new(0.0, 0.0), Point::new(50.0, 0.0)], false);
+
+    let single = dash_polyline(
+        &line,
+        &DashPattern {
+            array: vec![10.0],
+            offset: 0.0,
+        },
+    )
+    .unwrap();
+    let doubled_single = dash_polyline(
+        &line,
+        &DashPattern {
+            array: vec![10.0, 10.0],
+            offset: 0.0,
+        },
+    )
+    .unwrap();
+    assert_polylines_close(&single, &doubled_single, 1e-4);
+    assert_eq!(single.len(), 3);
+    assert!(single.iter().all(|p| !p.closed));
+
+    let triple = dash_polyline(
+        &line,
+        &DashPattern {
+            array: vec![5.0, 2.0, 3.0],
+            offset: 2.0,
+        },
+    )
+    .unwrap();
+    let doubled_triple = dash_polyline(
+        &line,
+        &DashPattern {
+            array: vec![5.0, 2.0, 3.0, 5.0, 2.0, 3.0],
+            offset: 2.0,
+        },
+    )
+    .unwrap();
+    assert_polylines_close(&triple, &doubled_triple, 1e-4);
+}
+
+#[test]
+fn dash_offset_wraps_positive_and_negative() {
+    let line = Polyline::new(vec![Point::new(0.0, 0.0), Point::new(60.0, 0.0)], false);
+    let array = vec![8.0, 4.0, 3.0, 5.0];
+    let cycle: f32 = array.iter().sum();
+
+    let base = dash_polyline(
+        &line,
+        &DashPattern {
+            array: array.clone(),
+            offset: 3.0,
+        },
+    )
+    .unwrap();
+    let pos_wrapped = dash_polyline(
+        &line,
+        &DashPattern {
+            array: array.clone(),
+            offset: cycle + 3.0,
+        },
+    )
+    .unwrap();
+    let neg_wrapped = dash_polyline(
+        &line,
+        &DashPattern {
+            array: array.clone(),
+            offset: -cycle + 3.0,
+        },
+    )
+    .unwrap();
+    let multi_neg = dash_polyline(
+        &line,
+        &DashPattern {
+            array,
+            offset: -3.0 * cycle + 3.0,
+        },
+    )
+    .unwrap();
+
+    assert_polylines_close(&pos_wrapped, &base, 1e-4);
+    assert_polylines_close(&neg_wrapped, &base, 1e-4);
+    assert_polylines_close(&multi_neg, &base, 1e-4);
+}
+
+#[test]
+fn dash_preserves_corners_and_closed_closing_segment() {
+    // L-shaped open polyline: dash of 10 crosses corner at (6, 0) -> (6, 4).
+    let corner = Polyline::new(
+        vec![
+            Point::new(0.0, 0.0),
+            Point::new(6.0, 0.0),
+            Point::new(6.0, 20.0),
+        ],
+        false,
+    );
+    let dashes = dash_polyline(
+        &corner,
+        &DashPattern {
+            array: vec![10.0, 6.0],
+            offset: 0.0,
+        },
+    )
+    .unwrap();
+    assert_eq!(dashes.len(), 2);
+    assert!(!dashes[0].closed);
+    assert_eq!(dashes[0].points.len(), 3);
+    assert_point_close(dashes[0].points[0], Point::new(0.0, 0.0), 1e-4);
+    assert_point_close(dashes[0].points[1], Point::new(6.0, 0.0), 1e-4);
+    assert_point_close(dashes[0].points[2], Point::new(6.0, 4.0), 1e-4);
+    assert_eq!(dashes[1].points.len(), 2);
+    assert_point_close(dashes[1].points[0], Point::new(6.0, 10.0), 1e-4);
+    assert_point_close(dashes[1].points[1], Point::new(6.0, 20.0), 1e-4);
+
+    // Closed square of side 10 (perimeter 40). Dash 15, gap 10 -> runs [0..15] and [25..40].
+    // Second run traverses (10,10)->(5,10)->(0,10)->(0,0), covering closing segment.
+    let square = Polyline::new(
+        vec![
+            Point::new(0.0, 0.0),
+            Point::new(10.0, 0.0),
+            Point::new(10.0, 10.0),
+            Point::new(0.0, 10.0),
+        ],
+        true,
+    );
+    let sq_dashes = dash_polyline(
+        &square,
+        &DashPattern {
+            array: vec![15.0, 10.0],
+            offset: 0.0,
+        },
+    )
+    .unwrap();
+    assert_eq!(sq_dashes.len(), 2);
+    assert!(sq_dashes.iter().all(|d| !d.closed));
+    assert_eq!(sq_dashes[0].points.len(), 3);
+    assert_point_close(sq_dashes[0].points[0], Point::new(0.0, 0.0), 1e-4);
+    assert_point_close(sq_dashes[0].points[1], Point::new(10.0, 0.0), 1e-4);
+    assert_point_close(sq_dashes[0].points[2], Point::new(10.0, 5.0), 1e-4);
+    assert_eq!(sq_dashes[1].points.len(), 3);
+    assert_point_close(sq_dashes[1].points[0], Point::new(5.0, 10.0), 1e-4);
+    assert_point_close(sq_dashes[1].points[1], Point::new(0.0, 10.0), 1e-4);
+    assert_point_close(sq_dashes[1].points[2], Point::new(0.0, 0.0), 1e-4);
+}
+
+#[test]
+fn dash_validation_and_zero_length_entries() {
+    let line = Polyline::new(vec![Point::new(0.0, 0.0), Point::new(20.0, 0.0)], false);
+
+    // Invalid dash patterns
+    let bad_patterns = [
+        DashPattern {
+            array: vec![],
+            offset: 0.0,
+        },
+        DashPattern {
+            array: vec![0.0],
+            offset: 0.0,
+        },
+        DashPattern {
+            array: vec![0.0, 0.0],
+            offset: 0.0,
+        },
+        DashPattern {
+            array: vec![5.0, -1.0],
+            offset: 0.0,
+        },
+        DashPattern {
+            array: vec![f32::NAN, 5.0],
+            offset: 0.0,
+        },
+        DashPattern {
+            array: vec![f32::INFINITY, 5.0],
+            offset: 0.0,
+        },
+        DashPattern {
+            array: vec![5.0, 5.0],
+            offset: f32::NAN,
+        },
+        DashPattern {
+            array: vec![5.0, 5.0],
+            offset: f32::NEG_INFINITY,
+        },
+    ];
+    for pattern in &bad_patterns {
+        assert_eq!(
+            dash_polyline(&line, pattern),
+            Err(StrokeError::InvalidDashPattern),
+            "expected InvalidDashPattern for {pattern:?}"
+        );
+    }
+
+    // Non-finite polyline coordinates
+    let bad_line = Polyline::new(vec![Point::new(0.0, 0.0), Point::new(f32::NAN, 0.0)], false);
+    assert_eq!(
+        dash_polyline(
+            &bad_line,
+            &DashPattern {
+                array: vec![5.0, 5.0],
+                offset: 0.0,
+            }
+        ),
+        Err(StrokeError::NonFiniteCoordinate)
+    );
+
+    // Zero-length entries inside valid non-zero-sum array do not infinite-loop.
+    let zero_entries = dash_polyline(
+        &line,
+        &DashPattern {
+            array: vec![0.0, 5.0, 5.0, 0.0],
+            offset: 0.0,
+        },
+    )
+    .unwrap();
+    assert_eq!(zero_entries.len(), 2);
+    assert_point_close(zero_entries[0].points[0], Point::new(5.0, 0.0), 1e-4);
+    assert_point_close(zero_entries[0].points[1], Point::new(10.0, 0.0), 1e-4);
+    assert_point_close(zero_entries[1].points[0], Point::new(15.0, 0.0), 1e-4);
+    assert_point_close(zero_entries[1].points[1], Point::new(20.0, 0.0), 1e-4);
+
+    // Zero-length gap yields continuous dash across full line without breaking.
+    let solid_zero_gap = dash_polyline(
+        &line,
+        &DashPattern {
+            array: vec![5.0, 0.0],
+            offset: 0.0,
+        },
+    )
+    .unwrap();
+    assert_eq!(solid_zero_gap.len(), 1);
+    assert_point_close(solid_zero_gap[0].points[0], Point::new(0.0, 0.0), 1e-4);
+    assert_point_close(solid_zero_gap[0].points[1], Point::new(20.0, 0.0), 1e-4);
+
+    // Degenerate polylines (empty, single-point, duplicate zero-length segments)
+    assert!(
+        dash_polyline(
+            &Polyline::new(vec![], false),
+            &DashPattern {
+                array: vec![5.0, 5.0],
+                offset: 0.0,
+            }
+        )
+        .unwrap()
+        .is_empty()
+    );
+    assert!(
+        dash_polyline(
+            &Polyline::new(vec![Point::new(1.0, 2.0), Point::new(1.0, 2.0)], false),
+            &DashPattern {
+                array: vec![5.0, 5.0],
+                offset: 0.0,
+            }
+        )
+        .unwrap()
+        .is_empty()
+    );
+}
+
+#[test]
+fn dash_tiny_period_clamps_bounded_and_fast() {
+    let long_line = Polyline::new(
+        vec![Point::new(0.0, 0.0), Point::new(1_000_000.0, 0.0)],
+        false,
+    );
+    let tiny = DashPattern {
+        array: vec![0.001, 0.001],
+        offset: 0.0,
+    };
+
+    let start = std::time::Instant::now();
+    let dashes = dash_polyline(&long_line, &tiny).unwrap();
+    let elapsed = start.elapsed();
+
+    assert!(!dashes.is_empty());
+    assert!(
+        dashes.len() <= 16_384,
+        "expected bounded dash count, got {}",
+        dashes.len()
+    );
+    assert!(
+        elapsed < std::time::Duration::from_secs(2),
+        "dash_polyline took too long on tiny cycle: {elapsed:?}"
+    );
+}
+
+#[test]
+fn stroke_dashed_polyline_ribbons_and_error_propagation() {
+    let line = Polyline::new(vec![Point::new(10.0, 20.0), Point::new(60.0, 20.0)], false);
+    let pattern = DashPattern {
+        array: vec![10.0, 10.0],
+        offset: 0.0,
+    };
+    let style = StrokeStyle {
+        width: 4.0,
+        cap: LineCap::Butt,
+        join: LineJoin::Miter,
+        miter_limit: 4.0,
+    };
+
+    let ribbons = stroke_dashed_polyline(&line, style, &pattern).unwrap();
+    assert_eq!(ribbons.len(), 3);
+    assert!(ribbons.iter().all(|r| r.closed));
+    // Expected area = 3 dashes * length 10 * width 4 = 120
+    let area = supersampled_area(&ribbons, 80, 40, 4);
+    assert!(
+        ((area - 120.0).abs() / 120.0) < 0.02,
+        "dashed stroke area {area} vs 120.0"
+    );
+
+    // Propagates style validation errors
+    assert_eq!(
+        stroke_dashed_polyline(
+            &line,
+            StrokeStyle {
+                width: 0.0,
+                ..style
+            },
+            &pattern
+        ),
+        Err(StrokeError::InvalidWidth)
+    );
+    assert_eq!(
+        stroke_dashed_polyline(
+            &line,
+            StrokeStyle {
+                miter_limit: -1.0,
+                ..style
+            },
+            &pattern
+        ),
+        Err(StrokeError::InvalidMiterLimit)
+    );
+    assert_eq!(
+        stroke_dashed_polyline(
+            &line,
+            style,
+            &DashPattern {
+                array: vec![0.0],
+                offset: 0.0
+            }
+        ),
+        Err(StrokeError::InvalidDashPattern)
+    );
 }

@@ -51,6 +51,7 @@ pub enum StrokeError {
     InvalidWidth,
     InvalidMiterLimit,
     NonFiniteCoordinate,
+    InvalidDashPattern,
 }
 
 impl fmt::Display for StrokeError {
@@ -59,11 +60,30 @@ impl fmt::Display for StrokeError {
             Self::InvalidWidth => write!(f, "stroke width must be finite and > 0"),
             Self::InvalidMiterLimit => write!(f, "stroke miter_limit must be finite and >= 0"),
             Self::NonFiniteCoordinate => write!(f, "stroke polyline contains NaN or infinity"),
+            Self::InvalidDashPattern => write!(
+                f,
+                "dash pattern must have finite non-negative entries with positive sum and finite offset"
+            ),
         }
     }
 }
 
 impl std::error::Error for StrokeError {}
+
+/// Dash pattern parameters following SVG `stroke-dasharray` / `stroke-dashoffset` semantics.
+///
+/// Odd-length `array` values are doubled so each cycle alternates evenly between
+/// "on" (dash) and "off" (gap) lengths. [`dash_polyline`] rejects empty arrays,
+/// negative or non-finite entries, zero-sum arrays, and non-finite offsets with
+/// [`StrokeError::InvalidDashPattern`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct DashPattern {
+    pub array: Vec<f32>,
+    pub offset: f32,
+}
+
+const MAX_DASH_CYCLES: usize = 4_096;
+const MAX_DASH_RUNS: usize = 16_384;
 
 fn disk_polygon(center: Point, radius: f32) -> Polyline {
     let steps = ((std::f32::consts::PI / (1.0 - (0.005_f32 / radius.max(0.5)).min(0.5)).acos())
@@ -405,4 +425,232 @@ pub fn stroke(polylines: &[Polyline], style: StrokeStyle) -> Result<Vec<Polyline
     }
 
     Ok(out)
+}
+
+/// Splits `polyline` into open "on" dash sub-polylines according to `pattern`.
+///
+/// Follows SVG dash semantics:
+/// - Odd-length `pattern.array` is doubled before cycling.
+/// - `pattern.offset` (positive or negative) is wrapped into `[0, cycle_len)`.
+/// - Closed polylines include the closing segment back to `points[0]`.
+/// - Intermediate vertices crossed by a dash are preserved verbatim.
+/// - Extremely tiny dash cycles relative to total polyline length are clamped
+///   by scaling the cycle length up to keep runtime and output bounded.
+///
+/// Returns [`StrokeError::NonFiniteCoordinate`] if any polyline point is non-finite,
+/// and [`StrokeError::InvalidDashPattern`] if `pattern.offset` is non-finite or
+/// `pattern.array` is empty, contains negative/non-finite values, or sums to `<= 0`.
+pub fn dash_polyline(
+    polyline: &Polyline,
+    pattern: &DashPattern,
+) -> Result<Vec<Polyline>, StrokeError> {
+    for p in &polyline.points {
+        if !p.is_finite() {
+            return Err(StrokeError::NonFiniteCoordinate);
+        }
+    }
+
+    if !pattern.offset.is_finite() || pattern.array.is_empty() {
+        return Err(StrokeError::InvalidDashPattern);
+    }
+
+    let mut dashes: Vec<f64> = Vec::with_capacity(
+        if pattern.array.len() % 2 == 1 {
+            pattern.array.len() * 2
+        } else {
+            pattern.array.len()
+        },
+    );
+    let mut raw_sum = 0.0_f64;
+    for &v in &pattern.array {
+        if !v.is_finite() || v < 0.0 {
+            return Err(StrokeError::InvalidDashPattern);
+        }
+        let vf = v as f64;
+        raw_sum += vf;
+        dashes.push(vf);
+    }
+    if !raw_sum.is_finite() || raw_sum <= 0.0 {
+        return Err(StrokeError::InvalidDashPattern);
+    }
+
+    if dashes.len() % 2 == 1 {
+        let copy = dashes.clone();
+        dashes.extend(copy);
+    }
+    let mut cycle_len: f64 = dashes.iter().sum();
+    if !cycle_len.is_finite() || cycle_len <= 0.0 {
+        return Err(StrokeError::InvalidDashPattern);
+    }
+
+    if polyline.points.len() < 2 {
+        return Ok(Vec::new());
+    }
+
+    let seg_count = if polyline.closed {
+        polyline.points.len()
+    } else {
+        polyline.points.len() - 1
+    };
+    let mut segments = Vec::with_capacity(seg_count);
+    let mut total_len = 0.0_f64;
+    for i in 0..seg_count {
+        let a = polyline.points[i];
+        let b = polyline.points[(i + 1) % polyline.points.len()];
+        let dx = b.x as f64 - a.x as f64;
+        let dy = b.y as f64 - a.y as f64;
+        let len = dx.hypot(dy);
+        if !len.is_finite() {
+            return Err(StrokeError::NonFiniteCoordinate);
+        }
+        if len > 0.0 {
+            total_len += len;
+            segments.push((a, b, len));
+        }
+    }
+    if segments.is_empty() || total_len <= 0.0 {
+        return Ok(Vec::new());
+    }
+
+    let mut phase = (pattern.offset as f64).rem_euclid(cycle_len);
+    if phase >= cycle_len {
+        phase = 0.0;
+    }
+
+    // Clamp runaway cycle counts by scaling the cycle proportionally while preserving phase.
+    let min_cycle_len = total_len / (MAX_DASH_CYCLES as f64);
+    if cycle_len < min_cycle_len {
+        let scale = min_cycle_len / cycle_len;
+        for d in &mut dashes {
+            *d *= scale;
+        }
+        phase *= scale;
+        cycle_len = min_cycle_len;
+        if phase >= cycle_len {
+            phase = 0.0;
+        }
+    }
+
+    // Locate starting pattern entry (skipping zero-length entries safely).
+    let mut dash_idx = 0usize;
+    let mut dash_rem = 0.0_f64;
+    for _ in 0..dashes.len() {
+        let d = dashes[dash_idx];
+        if d > 0.0 && phase < d {
+            dash_rem = d - phase;
+            break;
+        }
+        phase -= d;
+        dash_idx = (dash_idx + 1) % dashes.len();
+    }
+    if dash_rem <= 0.0 {
+        for (i, &d) in dashes.iter().enumerate() {
+            if d > 0.0 {
+                dash_idx = i;
+                dash_rem = d;
+                break;
+            }
+        }
+    }
+
+    let lerp = |a: Point, b: Point, t: f64| -> Point {
+        Point::new(
+            (a.x as f64 + (b.x as f64 - a.x as f64) * t) as f32,
+            (a.y as f64 + (b.y as f64 - a.y as f64) * t) as f32,
+        )
+    };
+
+    let mut out: Vec<Polyline> = Vec::new();
+    let mut current_run: Vec<Point> = Vec::new();
+    let mut on = dash_idx.is_multiple_of(2);
+
+    'segments: for (a, b, seg_len) in segments {
+        let mut seg_pos = 0.0_f64;
+
+        if on && current_run.is_empty() {
+            current_run.push(a);
+        }
+
+        while seg_pos < seg_len {
+            let seg_rem = seg_len - seg_pos;
+            let step = seg_rem.min(dash_rem);
+            let next_pos = seg_pos + step;
+            if next_pos <= seg_pos {
+                break;
+            }
+
+            let consumes_dash = dash_rem <= seg_rem;
+            if consumes_dash {
+                let mut next_rem = 0.0_f64;
+                for _ in 0..dashes.len() {
+                    dash_idx = (dash_idx + 1) % dashes.len();
+                    if dashes[dash_idx] > 0.0 {
+                        next_rem = dashes[dash_idx];
+                        break;
+                    }
+                }
+                let next_on = dash_idx.is_multiple_of(2);
+                dash_rem = next_rem;
+
+                if on {
+                    if !next_on || next_pos >= seg_len {
+                        let p_end = if next_pos >= seg_len {
+                            b
+                        } else {
+                            lerp(a, b, next_pos / seg_len)
+                        };
+                        if current_run
+                            .last()
+                            .is_none_or(|prev| prev.distance(p_end) > 0.0)
+                        {
+                            current_run.push(p_end);
+                        }
+                    }
+                    if !next_on {
+                        if current_run.len() >= 2 {
+                            out.push(Polyline::new(std::mem::take(&mut current_run), false));
+                            if out.len() >= MAX_DASH_RUNS {
+                                break 'segments;
+                            }
+                        } else {
+                            current_run.clear();
+                        }
+                    }
+                } else if next_on && next_pos < seg_len {
+                    let p = lerp(a, b, next_pos / seg_len);
+                    current_run.clear();
+                    current_run.push(p);
+                }
+
+                on = next_on;
+                seg_pos = next_pos;
+                if dash_rem <= 0.0 {
+                    break 'segments;
+                }
+            } else {
+                if on && current_run.last().is_none_or(|prev| prev.distance(b) > 0.0) {
+                    current_run.push(b);
+                }
+                dash_rem -= step;
+                seg_pos = seg_len;
+            }
+        }
+    }
+
+    if on && current_run.len() >= 2 && out.len() < MAX_DASH_RUNS {
+        out.push(Polyline::new(current_run, false));
+    }
+
+    Ok(out)
+}
+
+/// Splits `polyline` with [`dash_polyline`] and strokes the resulting open dash
+/// runs with [`stroke`].
+pub fn stroke_dashed_polyline(
+    polyline: &Polyline,
+    style: StrokeStyle,
+    pattern: &DashPattern,
+) -> Result<Vec<Polyline>, StrokeError> {
+    let dashed = dash_polyline(polyline, pattern)?;
+    stroke(&dashed, style)
 }
