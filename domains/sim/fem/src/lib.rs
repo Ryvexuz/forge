@@ -28,5 +28,9 @@ pub use nonlinear::{
 };
 pub use quadratic::{Tet10Mesh, Tet10Solution};
 pub use solid_modal::{modal_3d_lowest_modes, SolidMaterial, SolidMode};
+pub use solid_modal::{
+    SolidModalOptions, SolidModalResult, SolidModalSystem, assemble_solid_tet10,
+    modal_3d_lowest_modes_sparse, solve_solid_modal_system, to_numerics_csr,
+};
 pub use solver::{solve_dense, CsrBuilder, CsrMatrix, DirectFactor, SolverError};
 pub use thermal::solve_tet3d_thermal;
