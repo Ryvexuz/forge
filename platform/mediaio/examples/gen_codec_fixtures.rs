@@ -7,6 +7,12 @@
 //!   `256x256` [`mediaio::pattern::generate_yuv420_frame`] frames to Annex B H.264 and HEVC,
 //!   wraps them in MP4 via bundled LGPL `ffmpeg -c:v copy` (stream-copy muxer only), and writes
 //!   `PROVENANCE.md` with hardware caps, sizes, and SHA-256 checksums.
+//! - `--av1` (Linux NVENC, GAP3-02): royalty-free AV1 counterpart of `--video`. Loads the same
+//!   NVENC library via [`DynLib::open_path`], confirms `NV_ENC_CODEC_AV1_GUID` and its Main
+//!   profile are enumerated by the GPU (Ada or newer), records AV1 `NvEncGetEncodeCaps`, encodes
+//!   the same 4 pattern frames to a low-overhead AV1 OBU stream, writes it as
+//!   `pattern_256x256_4f.ivf`, stream-copies it to `pattern_256x256_4f_av1.mp4` (`av01`/`av1C`)
+//!   via bundled LGPL `ffmpeg -c:v copy`, and upserts an AV1 section in `PROVENANCE.md`.
 //! - `--audio` (Windows Media Foundation, WP-F2 skeleton): reserved entry point for generating
 //!   `sine_48khz_05s.mp4` and `sine_48khz_05s.adts` via the inbox Windows MF AAC Encoder MFT.
 
@@ -19,6 +25,7 @@ const DEFAULT_NVENC_LIB: &str = "/usr/lib/x86_64-linux-gnu/libnvidia-encode.so.1
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Mode {
     Video,
+    Av1,
     Audio,
 }
 
@@ -31,9 +38,11 @@ struct CliArgs {
 fn usage() -> &'static str {
     "Usage:\n  \
      gen_codec_fixtures --video [--out-dir <dir>] [--nvenc-lib <abs-path>]\n  \
+     gen_codec_fixtures --av1 [--out-dir <dir>] [--nvenc-lib <abs-path>]\n  \
      gen_codec_fixtures --audio [--out-dir <dir>]\n\n\
      Options:\n  \
        --video                Generate 256x256 4-frame H.264/HEVC fixtures and PROVENANCE.md (Linux NVENC)\n  \
+       --av1                  Generate 256x256 4-frame AV1 .ivf/.mp4 fixtures and their PROVENANCE.md section (Ada NVENC)\n  \
        --audio                Generate 48 kHz 0.5 s AAC fixtures and append PROVENANCE.md (Windows MF, WP-F2)\n  \
        --out-dir <dir>        Output directory (default: platform/mediaio/tests/fixtures/codec)\n  \
        --nvenc-lib <abs-path> Explicit absolute path to libnvidia-encode.so.1\n                         \
@@ -52,13 +61,19 @@ fn parse_args() -> Result<Option<CliArgs>, String> {
             "-h" | "--help" => return Ok(None),
             "--video" => {
                 if mode.is_some() {
-                    return Err("specify exactly one of --video or --audio".into());
+                    return Err("specify exactly one of --video, --av1 or --audio".into());
                 }
                 mode = Some(Mode::Video);
             }
+            "--av1" => {
+                if mode.is_some() {
+                    return Err("specify exactly one of --video, --av1 or --audio".into());
+                }
+                mode = Some(Mode::Av1);
+            }
             "--audio" => {
                 if mode.is_some() {
-                    return Err("specify exactly one of --video or --audio".into());
+                    return Err("specify exactly one of --video, --av1 or --audio".into());
                 }
                 mode = Some(Mode::Audio);
             }
@@ -88,7 +103,7 @@ fn parse_args() -> Result<Option<CliArgs>, String> {
 
     let Some(mode) = mode else {
         return Err(format!(
-            "missing required mode flag (--video or --audio)\n\n{}",
+            "missing required mode flag (--video, --av1 or --audio)\n\n{}",
             usage()
         ));
     };
@@ -115,6 +130,7 @@ fn main() -> ExitCode {
 
     let result = match cli.mode {
         Mode::Video => run_video_mode(&cli.out_dir, &cli.nvenc_lib),
+        Mode::Av1 => run_av1_mode(&cli.out_dir, &cli.nvenc_lib),
         Mode::Audio => run_audio_mode(&cli.out_dir),
     };
 
@@ -136,6 +152,19 @@ fn run_video_mode(out_dir: &Path, nvenc_lib: &Path) -> Result<(), String> {
 fn run_video_mode(_out_dir: &Path, _nvenc_lib: &Path) -> Result<(), String> {
     Err(
         "--video fixture generation requires Linux with NVIDIA NVENC (`libnvidia-encode.so.1`)"
+            .into(),
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn run_av1_mode(out_dir: &Path, nvenc_lib: &Path) -> Result<(), String> {
+    linux_video::generate_av1_fixtures(out_dir, nvenc_lib)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn run_av1_mode(_out_dir: &Path, _nvenc_lib: &Path) -> Result<(), String> {
+    Err(
+        "--av1 fixture generation requires Linux with an AV1-capable NVIDIA NVENC (Ada or newer, `libnvidia-encode.so.1`)"
             .into(),
     )
 }
@@ -314,6 +343,37 @@ mod linux_video {
         data4: [0x87, 0x8f, 0xf1, 0x25, 0x3b, 0x4d, 0xfd, 0xec],
     };
 
+    // `NV_ENC_CODEC_AV1_GUID` (Ada / Video Codec SDK >= 12.0).
+    const NV_ENC_CODEC_AV1_GUID: Guid = Guid {
+        data1: 0x0a35_2289,
+        data2: 0x0aa7,
+        data3: 0x4759,
+        data4: [0x86, 0x2d, 0x5d, 0x15, 0xcd, 0x16, 0xd2, 0x54],
+    };
+
+    const NV_ENC_AV1_PROFILE_MAIN_GUID: Guid = Guid {
+        data1: 0x5f2a_39f5,
+        data2: 0xf14e,
+        data3: 0x4f95,
+        data4: [0x9a, 0x9e, 0xb7, 0x6d, 0x56, 0x8f, 0xcf, 0x97],
+    };
+
+    // `NV_ENC_CONFIG_AV1` byte offsets inside `NV_ENC_CONFIG::encodeCodecConfig`:
+    // `level`(0) `tier`(4) `minPartSize`(8) `maxPartSize`(12) bitfield word (16) `idrPeriod`(20).
+    const AV1_FLAGS_OFFSET: usize = 16;
+    const AV1_IDR_PERIOD_OFFSET: usize = 20;
+    const AV1_OUTPUT_ANNEXB_BIT: u32 = 1 << 0;
+    const AV1_DISABLE_SEQ_HDR_BIT: u32 = 1 << 4;
+    const AV1_REPEAT_SEQ_HDR_BIT: u32 = 1 << 5;
+    const AV1_CHROMA_FORMAT_IDC_SHIFT: u32 = 7;
+    const AV1_CHROMA_FORMAT_IDC_MASK: u32 = 0x3 << AV1_CHROMA_FORMAT_IDC_SHIFT;
+
+    type FnNvEncGetEncodeGuidCount = unsafe extern "C" fn(*mut c_void, *mut u32) -> i32;
+    type FnNvEncGetEncodeGuids = unsafe extern "C" fn(*mut c_void, *mut Guid, u32, *mut u32) -> i32;
+    type FnNvEncGetEncodeProfileGuidCount =
+        unsafe extern "C" fn(*mut c_void, Guid, *mut u32) -> i32;
+    type FnNvEncGetEncodeProfileGuids =
+        unsafe extern "C" fn(*mut c_void, Guid, *mut Guid, u32, *mut u32) -> i32;
     type FnNvEncGetEncodeCaps =
         unsafe extern "C" fn(*mut c_void, Guid, *mut NvEncCapsParam, *mut c_int) -> i32;
     type FnNvEncInitializeEncoder =
@@ -342,10 +402,10 @@ mod linux_video {
         version: u32,
         reserved: u32,
         nv_enc_open_encode_session: *mut c_void,
-        nv_enc_get_encode_guid_count: *mut c_void,
-        nv_enc_get_encode_profile_guid_count: *mut c_void,
-        nv_enc_get_encode_profile_guids: *mut c_void,
-        nv_enc_get_encode_guids: *mut c_void,
+        nv_enc_get_encode_guid_count: Option<FnNvEncGetEncodeGuidCount>,
+        nv_enc_get_encode_profile_guid_count: Option<FnNvEncGetEncodeProfileGuidCount>,
+        nv_enc_get_encode_profile_guids: Option<FnNvEncGetEncodeProfileGuids>,
+        nv_enc_get_encode_guids: Option<FnNvEncGetEncodeGuids>,
         nv_enc_get_input_format_count: *mut c_void,
         nv_enc_get_input_formats: *mut c_void,
         nv_enc_get_encode_caps: Option<FnNvEncGetEncodeCaps>,
@@ -630,6 +690,15 @@ mod linux_video {
     const _: () = {
         assert!(size_of::<Guid>() == 16);
         assert!(size_of::<NvEncodeApiFunctionList>() == 2552);
+        assert!(offset_of!(NvEncodeApiFunctionList, nv_enc_get_encode_guid_count) == 16);
+        assert!(
+            offset_of!(
+                NvEncodeApiFunctionList,
+                nv_enc_get_encode_profile_guid_count
+            ) == 24
+        );
+        assert!(offset_of!(NvEncodeApiFunctionList, nv_enc_get_encode_profile_guids) == 32);
+        assert!(offset_of!(NvEncodeApiFunctionList, nv_enc_get_encode_guids) == 40);
         assert!(offset_of!(NvEncodeApiFunctionList, nv_enc_get_encode_caps) == 64);
         assert!(offset_of!(NvEncodeApiFunctionList, nv_enc_initialize_encoder) == 96);
         assert!(offset_of!(NvEncodeApiFunctionList, nv_enc_create_input_buffer) == 104);
@@ -1428,6 +1497,58 @@ mod linux_video {
             Ok(val)
         }
 
+        /// Lists the codec GUIDs (`nvEncGetEncodeGUIDs`) or, with `Some(codec)`, that codec's
+        /// profile GUIDs (`nvEncGetEncodeProfileGUIDs`) supported by this GPU.
+        fn list_guids(&self, codec: Option<Guid>) -> Result<Vec<Guid>, String> {
+            let fns = &self.api.fns;
+            let mut count: u32 = 0;
+            // SAFETY: Valid session handle and writable `count`.
+            let rc = unsafe {
+                match codec {
+                    None => (fns
+                        .nv_enc_get_encode_guid_count
+                        .ok_or("missing nvEncGetEncodeGUIDCount")?)(
+                        self.encoder, &mut count
+                    ),
+                    Some(c) => (fns
+                        .nv_enc_get_encode_profile_guid_count
+                        .ok_or("missing nvEncGetEncodeProfileGUIDCount")?)(
+                        self.encoder,
+                        c,
+                        &mut count,
+                    ),
+                }
+            };
+            self.check("nvEncGetEncode(Profile)GUIDCount", rc)?;
+            let mut guids = vec![Guid::default(); count as usize];
+            let mut written: u32 = 0;
+            // SAFETY: `guids` holds `count` writable GUIDs; `written` is writable.
+            let rc = unsafe {
+                match codec {
+                    None => (fns
+                        .nv_enc_get_encode_guids
+                        .ok_or("missing nvEncGetEncodeGUIDs")?)(
+                        self.encoder,
+                        guids.as_mut_ptr(),
+                        count,
+                        &mut written,
+                    ),
+                    Some(c) => (fns
+                        .nv_enc_get_encode_profile_guids
+                        .ok_or("missing nvEncGetEncodeProfileGUIDs")?)(
+                        self.encoder,
+                        c,
+                        guids.as_mut_ptr(),
+                        count,
+                        &mut written,
+                    ),
+                }
+            };
+            self.check("nvEncGetEncode(Profile)GUIDs", rc)?;
+            guids.truncate(written.min(count) as usize);
+            Ok(guids)
+        }
+
         fn query_dimension_caps(
             &self,
             codec: &'static str,
@@ -1502,6 +1623,7 @@ mod linux_video {
     enum NvEncCodec {
         H264,
         Hevc,
+        Av1,
     }
 
     impl NvEncCodec {
@@ -1509,6 +1631,7 @@ mod linux_video {
             match self {
                 Self::H264 => "H.264",
                 Self::Hevc => "HEVC",
+                Self::Av1 => "AV1",
             }
         }
 
@@ -1516,6 +1639,7 @@ mod linux_video {
             match self {
                 Self::H264 => NV_ENC_CODEC_H264_GUID,
                 Self::Hevc => NV_ENC_CODEC_HEVC_GUID,
+                Self::Av1 => NV_ENC_CODEC_AV1_GUID,
             }
         }
 
@@ -1523,6 +1647,7 @@ mod linux_video {
             match self {
                 Self::H264 => NV_ENC_H264_PROFILE_MAIN_GUID,
                 Self::Hevc => NV_ENC_HEVC_PROFILE_MAIN_GUID,
+                Self::Av1 => NV_ENC_AV1_PROFILE_MAIN_GUID,
             }
         }
     }
@@ -1563,6 +1688,17 @@ mod linux_video {
         codec: NvEncCodec,
         frames: &[VideoFrame],
     ) -> Result<Vec<u8>, String> {
+        Ok(encode_pattern_packets(api, cuda, codec, frames)?.concat())
+    }
+
+    /// Encodes `frames` and returns one compressed packet per completed NVENC output buffer
+    /// (one access unit / AV1 temporal unit per input frame, in decode order).
+    fn encode_pattern_packets(
+        api: &NvEncApi,
+        cuda: &CudaContext,
+        codec: NvEncCodec,
+        frames: &[VideoFrame],
+    ) -> Result<Vec<Vec<u8>>, String> {
         let session = api.open_session(cuda)?;
 
         let preset_fn = api
@@ -1650,6 +1786,19 @@ mod linux_video {
                 config.write_codec_u32(16, flags);
                 config.write_codec_u32(20, frames.len() as u32);
             }
+            NvEncCodec::Av1 => {
+                // Low-overhead OBU stream (Section 5, not Annex B), sequence header present and
+                // repeated on key frames, 4:2:0, and a single key frame per `frames.len()` GOP.
+                let preset_flags = config.read_codec_u32(AV1_FLAGS_OFFSET);
+                let flags = (preset_flags
+                    & !(AV1_CHROMA_FORMAT_IDC_MASK
+                        | AV1_OUTPUT_ANNEXB_BIT
+                        | AV1_DISABLE_SEQ_HDR_BIT))
+                    | AV1_REPEAT_SEQ_HDR_BIT
+                    | (1 << AV1_CHROMA_FORMAT_IDC_SHIFT);
+                config.write_codec_u32(AV1_FLAGS_OFFSET, flags);
+                config.write_codec_u32(AV1_IDR_PERIOD_OFFSET, frames.len() as u32);
+            }
         }
 
         let mut init_params = NvEncInitializeParams::zeroed();
@@ -1711,31 +1860,32 @@ mod linux_video {
             });
         }
 
-        let mut annexb = Vec::new();
+        let mut packets: Vec<Vec<u8>> = Vec::new();
         let mut pending_outputs: Vec<*mut c_void> = Vec::new();
 
-        let drain_output = |out_ptr: *mut c_void, annexb: &mut Vec<u8>| -> Result<(), String> {
-            let mut lock = NvEncLockBitstream::zeroed();
-            lock.version = NV_ENC_LOCK_BITSTREAM_VER;
-            lock.output_bitstream = out_ptr;
-            // SAFETY: Locks completed output bitstream buffer for CPU readback.
-            let rc = unsafe { lock_out_fn(session.encoder, &mut lock) };
-            session.check("nvEncLockBitstream", rc)?;
-            if lock.bitstream_size_in_bytes > 0 && !lock.bitstream_buffer_ptr.is_null() {
-                // SAFETY: Locked bitstream pointer is valid for `bitstream_size_in_bytes` until unlock.
-                let slice = unsafe {
-                    core::slice::from_raw_parts(
-                        lock.bitstream_buffer_ptr.cast::<u8>(),
-                        lock.bitstream_size_in_bytes as usize,
-                    )
-                };
-                annexb.extend_from_slice(slice);
-            }
-            // SAFETY: Unlocks previously locked bitstream buffer.
-            let rc = unsafe { unlock_out_fn(session.encoder, out_ptr) };
-            session.check("nvEncUnlockBitstream", rc)?;
-            Ok(())
-        };
+        let drain_output =
+            |out_ptr: *mut c_void, packets: &mut Vec<Vec<u8>>| -> Result<(), String> {
+                let mut lock = NvEncLockBitstream::zeroed();
+                lock.version = NV_ENC_LOCK_BITSTREAM_VER;
+                lock.output_bitstream = out_ptr;
+                // SAFETY: Locks completed output bitstream buffer for CPU readback.
+                let rc = unsafe { lock_out_fn(session.encoder, &mut lock) };
+                session.check("nvEncLockBitstream", rc)?;
+                if lock.bitstream_size_in_bytes > 0 && !lock.bitstream_buffer_ptr.is_null() {
+                    // SAFETY: Locked bitstream pointer is valid for `bitstream_size_in_bytes` until unlock.
+                    let slice = unsafe {
+                        core::slice::from_raw_parts(
+                            lock.bitstream_buffer_ptr.cast::<u8>(),
+                            lock.bitstream_size_in_bytes as usize,
+                        )
+                    };
+                    packets.push(slice.to_vec());
+                }
+                // SAFETY: Unlocks previously locked bitstream buffer.
+                let rc = unsafe { unlock_out_fn(session.encoder, out_ptr) };
+                session.check("nvEncUnlockBitstream", rc)?;
+                Ok(())
+            };
 
         for (idx, frame) in frames.iter().enumerate() {
             let mut lock_in = NvEncLockInputBuffer::zeroed();
@@ -1785,7 +1935,7 @@ mod linux_video {
             pending_outputs.push(output_bufs[idx].ptr);
             if rc == NV_ENC_SUCCESS {
                 for out_ptr in pending_outputs.drain(..) {
-                    drain_output(out_ptr, &mut annexb)?;
+                    drain_output(out_ptr, &mut packets)?;
                 }
             } else if rc == NV_ENC_ERR_NEED_MORE_INPUT {
                 continue;
@@ -1802,16 +1952,16 @@ mod linux_video {
         let rc = unsafe { encode_fn(session.encoder, &mut eos) };
         session.check("nvEncEncodePicture(EOS)", rc)?;
         for out_ptr in pending_outputs.drain(..) {
-            drain_output(out_ptr, &mut annexb)?;
+            drain_output(out_ptr, &mut packets)?;
         }
 
-        if annexb.is_empty() {
+        if packets.is_empty() {
             return Err(format!(
                 "NVENC {} encode produced empty bitstream",
                 codec.label()
             ));
         }
-        Ok(annexb)
+        Ok(packets)
     }
 
     fn mux_annexb_to_mp4(
@@ -2063,6 +2213,12 @@ mod linux_video {
         );
 
         let prov_path = out_dir.join("PROVENANCE.md");
+        // Preserve a previously generated `--av1` section verbatim.
+        if let Ok(existing) = fs::read_to_string(&prov_path)
+            && let Some((start, end)) = av1_section_range(&existing)
+        {
+            md = upsert_av1_section(&md, &existing[start..end]);
+        }
         fs::write(&prov_path, md)
             .map_err(|e| format!("failed to write {}: {e}", prov_path.display()))?;
         Ok(())
@@ -2192,6 +2348,463 @@ mod linux_video {
         )?;
 
         println!("Generated WP-F1 codec fixtures in {}:", out_dir.display());
+        for entry in &fixtures {
+            println!(
+                "  {:<28} {:>7} bytes  sha256={}",
+                entry.filename, entry.size, entry.sha256
+            );
+        }
+        Ok(())
+    }
+
+    // -------------------------------------------------------------------------
+    // GAP3-02: royalty-free AV1 (Ada NVENC) fixtures
+    // -------------------------------------------------------------------------
+
+    const AV1_SECTION_HEADING: &str = "## GAP3-02 AV1 Fixtures (Linux Ada NVENC)";
+    const WP_F2_SECTION_HEADING: &str = "## WP-F2 Audio Fixtures";
+    const IVF_FILE: &str = "pattern_256x256_4f.ivf";
+    const AV1_MP4_FILE: &str = "pattern_256x256_4f_av1.mp4";
+
+    const OBU_SEQUENCE_HEADER: u8 = 1;
+    const OBU_TEMPORAL_DELIMITER: u8 = 2;
+    const OBU_FRAME_HEADER: u8 = 3;
+    const OBU_FRAME: u8 = 6;
+
+    /// Wraps one AV1 temporal unit per frame in an IVF container (`DKIF`, `AV01`, timebase
+    /// `1/FPS`, frame `i` at PTS `i`).
+    fn write_ivf(packets: &[Vec<u8>]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(32 + packets.iter().map(|p| 12 + p.len()).sum::<usize>());
+        out.extend_from_slice(b"DKIF");
+        out.extend_from_slice(&0_u16.to_le_bytes()); // version
+        out.extend_from_slice(&32_u16.to_le_bytes()); // header size
+        out.extend_from_slice(b"AV01");
+        out.extend_from_slice(&(WIDTH as u16).to_le_bytes());
+        out.extend_from_slice(&(HEIGHT as u16).to_le_bytes());
+        out.extend_from_slice(&FPS.to_le_bytes()); // timebase denominator (rate)
+        out.extend_from_slice(&1_u32.to_le_bytes()); // timebase numerator (scale)
+        out.extend_from_slice(&(packets.len() as u32).to_le_bytes());
+        out.extend_from_slice(&0_u32.to_le_bytes()); // unused
+        for (pts, pkt) in packets.iter().enumerate() {
+            out.extend_from_slice(&(pkt.len() as u32).to_le_bytes());
+            out.extend_from_slice(&(pts as u64).to_le_bytes());
+            out.extend_from_slice(pkt);
+        }
+        out
+    }
+
+    fn read_leb128(data: &[u8], pos: &mut usize) -> Result<u64, String> {
+        let mut value = 0_u64;
+        for i in 0..8 {
+            let byte = *data.get(*pos).ok_or("truncated leb128")?;
+            *pos += 1;
+            value |= u64::from(byte & 0x7F) << (7 * i);
+            if byte & 0x80 == 0 {
+                return Ok(value);
+            }
+        }
+        Err("leb128 longer than 8 bytes".into())
+    }
+
+    /// Splits a low-overhead AV1 OBU stream (every OBU carries `obu_has_size_field`) into
+    /// `(obu_type, payload)` pairs.
+    fn split_obus(data: &[u8]) -> Result<Vec<(u8, &[u8])>, String> {
+        let mut obus = Vec::new();
+        let mut pos = 0;
+        while pos < data.len() {
+            let header = data[pos];
+            if header & 0x80 != 0 {
+                return Err(format!("OBU at byte {pos} has forbidden bit set"));
+            }
+            let obu_type = (header >> 3) & 0x0F;
+            let has_extension = header & 0x04 != 0;
+            if header & 0x02 == 0 {
+                return Err(format!("OBU at byte {pos} lacks obu_has_size_field"));
+            }
+            pos += 1 + usize::from(has_extension);
+            let size = read_leb128(data, &mut pos)? as usize;
+            let payload = data
+                .get(pos..pos + size)
+                .ok_or_else(|| format!("OBU type {obu_type} overruns its temporal unit"))?;
+            obus.push((obu_type, payload));
+            pos += size;
+        }
+        Ok(obus)
+    }
+
+    struct BitReader<'a> {
+        data: &'a [u8],
+        bit: usize,
+    }
+
+    impl BitReader<'_> {
+        fn read(&mut self, n: u32) -> Result<u32, String> {
+            let mut v = 0_u32;
+            for _ in 0..n {
+                let byte = *self
+                    .data
+                    .get(self.bit / 8)
+                    .ok_or("truncated sequence header")?;
+                v = (v << 1) | u32::from((byte >> (7 - self.bit % 8)) & 1);
+                self.bit += 1;
+            }
+            Ok(v)
+        }
+    }
+
+    /// Parses `seq_profile` and `max_frame_{width,height}_minus_1 + 1` from an AV1
+    /// `sequence_header_obu()` (AV1 spec §5.5; no timing/decoder model info, as NVENC emits
+    /// with `enableTimingInfo = enableDecoderModelInfo = 0`).
+    fn parse_av1_sequence_header(payload: &[u8]) -> Result<(u32, u32, u32), String> {
+        let mut r = BitReader {
+            data: payload,
+            bit: 0,
+        };
+        let seq_profile = r.read(3)?;
+        let _still_picture = r.read(1)?;
+        let reduced_still_picture_header = r.read(1)?;
+        if reduced_still_picture_header == 1 {
+            r.read(5)?; // seq_level_idx[0]
+        } else {
+            if r.read(1)? == 1 {
+                return Err("sequence header carries timing_info (unexpected for fixture)".into());
+            }
+            let initial_display_delay_present = r.read(1)?;
+            let op_count = r.read(5)? + 1;
+            for _ in 0..op_count {
+                r.read(12)?; // operating_point_idc
+                if r.read(5)? > 7 {
+                    r.read(1)?; // seq_tier
+                }
+                if initial_display_delay_present == 1 && r.read(1)? == 1 {
+                    r.read(4)?;
+                }
+            }
+        }
+        let width_bits = r.read(4)? + 1;
+        let height_bits = r.read(4)? + 1;
+        let width = r.read(width_bits)? + 1;
+        let height = r.read(height_bits)? + 1;
+        Ok((seq_profile, width, height))
+    }
+
+    /// Verifies the NVENC AV1 output: one temporal unit per frame, each starting with a
+    /// temporal delimiter and carrying exactly one shown frame, a sequence header announcing
+    /// `WIDTH x HEIGHT` Main profile in the first unit.
+    fn validate_av1_temporal_units(packets: &[Vec<u8>]) -> Result<(), String> {
+        if packets.len() != FRAME_COUNT as usize {
+            return Err(format!(
+                "NVENC AV1 produced {} temporal units, expected {FRAME_COUNT}",
+                packets.len()
+            ));
+        }
+        for (idx, tu) in packets.iter().enumerate() {
+            let obus = split_obus(tu).map_err(|e| format!("AV1 temporal unit {idx}: {e}"))?;
+            if obus.first().map(|o| o.0) != Some(OBU_TEMPORAL_DELIMITER) {
+                return Err(format!(
+                    "AV1 temporal unit {idx} does not start with a temporal delimiter"
+                ));
+            }
+            let frames = obus
+                .iter()
+                .filter(|o| o.0 == OBU_FRAME || o.0 == OBU_FRAME_HEADER)
+                .count();
+            if frames != 1 {
+                return Err(format!(
+                    "AV1 temporal unit {idx} carries {frames} frame/frame-header OBUs, expected 1"
+                ));
+            }
+            let seq = obus.iter().find(|o| o.0 == OBU_SEQUENCE_HEADER);
+            match (idx, seq) {
+                (0, None) => return Err("first AV1 temporal unit lacks a sequence header".into()),
+                (_, Some((_, payload))) => {
+                    let (profile, w, h) = parse_av1_sequence_header(payload)?;
+                    if (profile, w, h) != (0, WIDTH, HEIGHT) {
+                        return Err(format!(
+                            "AV1 sequence header reports profile {profile} {w}x{h}, expected Main {WIDTH}x{HEIGHT}"
+                        ));
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    fn format_guid(g: Guid) -> String {
+        format!(
+            "{:08x}-{:04x}-{:04x}-{:02x}{:02x}-{}",
+            g.data1,
+            g.data2,
+            g.data3,
+            g.data4[0],
+            g.data4[1],
+            g.data4[2..]
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>()
+        )
+    }
+
+    /// Returns the byte range of the AV1 section (heading up to the next `## ` heading).
+    fn av1_section_range(text: &str) -> Option<(usize, usize)> {
+        let start = text.find(AV1_SECTION_HEADING)?;
+        let body = start + AV1_SECTION_HEADING.len();
+        let end = text[body..]
+            .find("\n## ")
+            .map_or(text.len(), |i| body + i + 1);
+        Some((start, end))
+    }
+
+    /// Inserts or replaces the AV1 section, keeping every other section byte-for-byte.
+    fn upsert_av1_section(existing: &str, section: &str) -> String {
+        if let Some((start, end)) = av1_section_range(existing) {
+            return format!("{}{section}{}", &existing[..start], &existing[end..]);
+        }
+        if let Some(at) = existing.find(WP_F2_SECTION_HEADING) {
+            return format!("{}{section}{}", &existing[..at], &existing[at..]);
+        }
+        let sep = if existing.is_empty() || existing.ends_with("\n\n") {
+            ""
+        } else if existing.ends_with('\n') {
+            "\n"
+        } else {
+            "\n\n"
+        };
+        format!("{existing}{sep}{section}")
+    }
+
+    struct Av1Report<'a> {
+        host_os: &'a str,
+        gpu_name: &'a str,
+        nvidia_driver: &'a str,
+        cuda_driver_ver: (i32, i32),
+        nvenc_api: &'a NvEncApi,
+        codec_guid_count: usize,
+        av1_profile_guids: &'a [Guid],
+        nvenc_caps: &'a CodecCapRow,
+        nvdec_caps: &'a CodecCapRow,
+        fixtures: &'a [FixtureEntry],
+    }
+
+    fn render_av1_section(r: &Av1Report<'_>) -> String {
+        let mut md = String::new();
+        let _ = writeln!(md, "{AV1_SECTION_HEADING}\n");
+        let _ = writeln!(
+            md,
+            "AV1 is royalty-free (AOMedia Patent License 1.0) and is the always-available fallback\n\
+             format in `docs/DECISIONS.md` (Codecs). These fixtures carry the same first-party\n\
+             `generate_yuv420_frame(256, 256, i)` content as the WP-F1 fixtures, encoded by the\n\
+             GPU's NVENC AV1 engine; bundled LGPL FFmpeg only stream-copies (`-c:v copy`) the IVF\n\
+             into MP4 and never encodes.\n"
+        );
+        let _ = writeln!(
+            md,
+            "- **Generator command:** `cargo run -p mediaio --example gen_codec_fixtures -- --av1`"
+        );
+        let _ = writeln!(md, "- **Host OS:** {}", r.host_os);
+        let _ = writeln!(md, "- **GPU:** {}", r.gpu_name);
+        let _ = writeln!(
+            md,
+            "- **NVIDIA driver:** `{}` (CUDA driver API {}.{}, NVENC max API {}.{})",
+            r.nvidia_driver,
+            r.cuda_driver_ver.0,
+            r.cuda_driver_ver.1,
+            r.nvenc_api.max_api_version.0,
+            r.nvenc_api.max_api_version.1
+        );
+        let _ = writeln!(
+            md,
+            "- **NVENC library (`DynLib::open_path`):** `{}`",
+            r.nvenc_api.lib_path
+        );
+        let _ = writeln!(
+            md,
+            "- **Codec GUID:** `NV_ENC_CODEC_AV1_GUID` (`{}`) listed by `nvEncGetEncodeGUIDs` ({} codec GUIDs enumerated)",
+            format_guid(NV_ENC_CODEC_AV1_GUID),
+            r.codec_guid_count
+        );
+        let _ = writeln!(
+            md,
+            "- **Profile GUID:** `NV_ENC_AV1_PROFILE_MAIN_GUID` (`{}`) listed by `nvEncGetEncodeProfileGUIDs` ({} AV1 profile GUIDs enumerated)",
+            format_guid(NV_ENC_AV1_PROFILE_MAIN_GUID),
+            r.av1_profile_guids.len()
+        );
+        let _ = writeln!(
+            md,
+            "- **Encoder settings:** NVENC Preset `P4`, `HIGH_QUALITY` tuning, ConstQP `{CONST_QP}`, \
+             AV1 Main profile (8-bit 4:2:0 NV12), `gopLength={FRAME_COUNT}`, `idrPeriod={FRAME_COUNT}`, \
+             `frameIntervalP=1` (no B-frames), `repeatSeqHdr=1`, low-overhead OBU format \
+             (`outputAnnexBFormat=0`), `{FPS}` fps."
+        );
+        let _ = writeln!(
+            md,
+            "- **Containers:** IVF written by the generator (32-byte `DKIF` header, FourCC `AV01`, \
+             timebase `1/{FPS}`, one temporal unit per frame at PTS `0..{}`); MP4 (`av01` + `av1C`) \
+             via bundled LGPL `ffmpeg -f ivf -c:v copy` only.",
+            FRAME_COUNT - 1
+        );
+        let _ = writeln!(
+            md,
+            "- **Bitstream check:** {FRAME_COUNT} temporal units, each opening with a temporal \
+             delimiter OBU and carrying one frame; the sequence header OBU parses as \
+             `seq_profile=0`, `max_frame_width/height={WIDTH}x{HEIGHT}`.\n"
+        );
+
+        let _ = writeln!(md, "### AV1 Hardware Capability Caps (Live-Queried)\n");
+        let _ = writeln!(
+            md,
+            "| Engine | Codec | Supported | Min width | Min height | Max width | Max height |"
+        );
+        let _ = writeln!(md, "|---|---|---|---:|---:|---:|---:|");
+        for (engine, row) in [
+            (
+                "NVENC (`NvEncGetEncodeCaps`: `NV_ENC_CAPS_WIDTH_MIN`/`HEIGHT_MIN`/`WIDTH_MAX`/`HEIGHT_MAX`)",
+                r.nvenc_caps,
+            ),
+            ("NVDEC (`cuvidGetDecoderCaps`, 8-bit 4:2:0)", r.nvdec_caps),
+        ] {
+            let _ = writeln!(
+                md,
+                "| {engine} | {} | {} | {} | {} | {} | {} |",
+                row.codec,
+                if row.supported { "yes" } else { "no" },
+                row.min_w,
+                row.min_h,
+                row.max_w,
+                row.max_h
+            );
+        }
+        let _ = writeln!(md);
+
+        let _ = writeln!(md, "### AV1 Generated Files & SHA-256 Checksums\n");
+        let _ = writeln!(
+            md,
+            "| File | Format | Dimensions | Frames | Size (bytes) | SHA-256 |"
+        );
+        let _ = writeln!(md, "|---|---|---|---:|---:|---|");
+        for entry in r.fixtures {
+            let _ = writeln!(
+                md,
+                "| `{}` | {} | {}x{} | {} | {} | `{}` |",
+                entry.filename, entry.format, WIDTH, HEIGHT, FRAME_COUNT, entry.size, entry.sha256
+            );
+        }
+        let _ = writeln!(md);
+        md
+    }
+
+    pub fn generate_av1_fixtures(out_dir: &Path, nvenc_lib: &Path) -> Result<(), String> {
+        let ffmpeg_exe = resolve_ffmpeg().map_err(|e| {
+            format!(
+                "failed to resolve bundled LGPL ffmpeg via mediaio::ffmpeg_cli::resolve_ffmpeg \
+                 (stage native deps or set FORGE_NATIVE_ROOT): {e}"
+            )
+        })?;
+
+        let cuda = CudaContext::new()?;
+        let nvdec_caps = query_cuvid_decoder_caps(&cuda)?
+            .into_iter()
+            .find(|row| row.codec == "AV1")
+            .ok_or("cuvidGetDecoderCaps returned no AV1 row")?;
+        let nvenc_api = NvEncApi::load(nvenc_lib)?;
+
+        let (codec_guid_count, av1_profile_guids, nvenc_caps) = {
+            let session = nvenc_api.open_session(&cuda)?;
+            let codecs = session.list_guids(None)?;
+            if !codecs.contains(&NV_ENC_CODEC_AV1_GUID) {
+                return Err(format!(
+                    "this GPU's NVENC does not list NV_ENC_CODEC_AV1_GUID among {} codec GUIDs \
+                     (AV1 encode needs an Ada-generation or newer NVIDIA GPU)",
+                    codecs.len()
+                ));
+            }
+            let profiles = session.list_guids(Some(NV_ENC_CODEC_AV1_GUID))?;
+            if !profiles.contains(&NV_ENC_AV1_PROFILE_MAIN_GUID) {
+                return Err("NVENC AV1 does not list NV_ENC_AV1_PROFILE_MAIN_GUID".into());
+            }
+            let caps = session.query_dimension_caps("AV1", NV_ENC_CODEC_AV1_GUID)?;
+            (codecs.len(), profiles, caps)
+        };
+        for row in [&nvenc_caps, &nvdec_caps] {
+            if !row.supported
+                || WIDTH < row.min_w
+                || HEIGHT < row.min_h
+                || WIDTH > row.max_w
+                || HEIGHT > row.max_h
+            {
+                return Err(format!(
+                    "{} caps ({}x{}..{}x{}, supported={}) do not cover {WIDTH}x{HEIGHT}",
+                    row.codec, row.min_w, row.min_h, row.max_w, row.max_h, row.supported
+                ));
+            }
+        }
+
+        let frames: Vec<VideoFrame> = (0..FRAME_COUNT)
+            .map(|idx| generate_yuv420_frame(WIDTH, HEIGHT, idx))
+            .collect();
+        let temporal_units = encode_pattern_packets(&nvenc_api, &cuda, NvEncCodec::Av1, &frames)?;
+        validate_av1_temporal_units(&temporal_units)?;
+
+        fs::create_dir_all(out_dir)
+            .map_err(|e| format!("failed to create {}: {e}", out_dir.display()))?;
+        let ivf_path = out_dir.join(IVF_FILE);
+        let mp4_path = out_dir.join(AV1_MP4_FILE);
+        let ivf_bytes = write_ivf(&temporal_units);
+        fs::write(&ivf_path, &ivf_bytes)
+            .map_err(|e| format!("failed to write {}: {e}", ivf_path.display()))?;
+        mux_annexb_to_mp4(&ffmpeg_exe, "ivf", &ivf_path, &mp4_path, &[])?;
+        let mp4_bytes = fs::read(&mp4_path)
+            .map_err(|e| format!("failed to read {}: {e}", mp4_path.display()))?;
+        if !mp4_bytes.windows(4).any(|w| w == b"av1C") {
+            return Err(format!(
+                "{} lacks an `av1C` configuration box",
+                mp4_path.display()
+            ));
+        }
+
+        let fixtures = vec![
+            FixtureEntry {
+                filename: IVF_FILE,
+                format: "IVF (`AV01`, low-overhead AV1 OBUs, NVENC Main)",
+                size: ivf_bytes.len(),
+                sha256: sha256_hex(&ivf_bytes),
+            },
+            FixtureEntry {
+                filename: AV1_MP4_FILE,
+                format: "MP4 (`av01` + `av1C`, stream-copy muxed from the IVF)",
+                size: mp4_bytes.len(),
+                sha256: sha256_hex(&mp4_bytes),
+            },
+        ];
+
+        let host_os = detect_host_os();
+        let nvidia_driver = detect_nvidia_driver_version(&nvenc_api.lib_path);
+        let section = render_av1_section(&Av1Report {
+            host_os: &host_os,
+            gpu_name: &cuda.gpu_name,
+            nvidia_driver: &nvidia_driver,
+            cuda_driver_ver: cuda.driver_version,
+            nvenc_api: &nvenc_api,
+            codec_guid_count,
+            av1_profile_guids: &av1_profile_guids,
+            nvenc_caps: &nvenc_caps,
+            nvdec_caps: &nvdec_caps,
+            fixtures: &fixtures,
+        });
+        let prov_path = out_dir.join("PROVENANCE.md");
+        let existing = match fs::read_to_string(&prov_path) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(e) => return Err(format!("failed to read {}: {e}", prov_path.display())),
+        };
+        fs::write(&prov_path, upsert_av1_section(&existing, &section))
+            .map_err(|e| format!("failed to write {}: {e}", prov_path.display()))?;
+
+        println!(
+            "Generated GAP3-02 AV1 codec fixtures in {}:",
+            out_dir.display()
+        );
         for entry in &fixtures {
             println!(
                 "  {:<28} {:>7} bytes  sha256={}",

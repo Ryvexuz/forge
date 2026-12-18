@@ -686,3 +686,488 @@ fn wp_f1_mp4_fixtures_decode_via_codec_registry_and_match_pattern_indices() {
         VideoCodec::Hevc,
     );
 }
+
+// ---------------------------------------------------------------------------
+// GAP3-02: royalty-free AV1 fixtures (Ada NVENC → IVF + `av1C` MP4)
+// ---------------------------------------------------------------------------
+
+const AV1_FIXTURES: [&str; 2] = ["pattern_256x256_4f.ivf", "pattern_256x256_4f_av1.mp4"];
+
+const OBU_SEQUENCE_HEADER: u8 = 1;
+const OBU_TEMPORAL_DELIMITER: u8 = 2;
+const OBU_FRAME_HEADER: u8 = 3;
+const OBU_FRAME: u8 = 6;
+
+/// One IVF frame: `(pts, temporal_unit)`.
+type IvfFrame = (i64, Vec<u8>);
+
+fn read_ivf(name: &str) -> (u16, u16, (u32, u32), Vec<IvfFrame>) {
+    let data = std::fs::read(fixture_dir().join(name)).expect("read IVF fixture");
+    assert!(
+        data.len() >= 32,
+        "{name}: shorter than the 32-byte IVF header"
+    );
+    assert_eq!(&data[0..4], b"DKIF", "{name}: IVF signature");
+    assert_eq!(
+        u16::from_le_bytes([data[4], data[5]]),
+        0,
+        "{name}: IVF version"
+    );
+    assert_eq!(
+        u16::from_le_bytes([data[6], data[7]]),
+        32,
+        "{name}: IVF header size"
+    );
+    assert_eq!(&data[8..12], b"AV01", "{name}: IVF FourCC");
+    let le32 = |at: usize| u32::from_le_bytes(data[at..at + 4].try_into().unwrap());
+    let mut frames = Vec::new();
+    let mut pos = 32;
+    while pos < data.len() {
+        assert!(pos + 12 <= data.len(), "{name}: truncated IVF frame header");
+        let size = le32(pos) as usize;
+        let pts = i64::from_le_bytes(data[pos + 4..pos + 12].try_into().unwrap());
+        pos += 12;
+        assert!(
+            pos + size <= data.len(),
+            "{name}: IVF frame overruns the file"
+        );
+        frames.push((pts, data[pos..pos + size].to_vec()));
+        pos += size;
+    }
+    assert_eq!(
+        frames.len(),
+        le32(24) as usize,
+        "{name}: IVF header frame count"
+    );
+    (
+        u16::from_le_bytes([data[12], data[13]]),
+        u16::from_le_bytes([data[14], data[15]]),
+        (le32(16), le32(20)),
+        frames,
+    )
+}
+
+/// Splits a low-overhead OBU stream into `(obu_type, whole_obu, payload)`.
+fn split_obus<'a>(data: &'a [u8], label: &str) -> Vec<(u8, &'a [u8], &'a [u8])> {
+    let mut out = Vec::new();
+    let mut pos = 0;
+    while pos < data.len() {
+        let header = data[pos];
+        assert_eq!(header & 0x80, 0, "{label}: OBU forbidden bit at byte {pos}");
+        assert_eq!(header & 0x01, 0, "{label}: OBU reserved bit at byte {pos}");
+        assert_ne!(
+            header & 0x02,
+            0,
+            "{label}: OBU lacks obu_has_size_field at byte {pos}"
+        );
+        let mut p = pos + 1 + usize::from(header & 0x04 != 0);
+        let mut size = 0_usize;
+        for i in 0..8 {
+            let b = *data
+                .get(p)
+                .unwrap_or_else(|| panic!("{label}: truncated leb128"));
+            p += 1;
+            size |= usize::from(b & 0x7F) << (7 * i);
+            if b & 0x80 == 0 {
+                break;
+            }
+        }
+        assert!(p + size <= data.len(), "{label}: OBU overruns its buffer");
+        out.push((
+            (header >> 3) & 0x0F,
+            &data[pos..p + size],
+            &data[p..p + size],
+        ));
+        pos = p + size;
+    }
+    out
+}
+
+struct Bits<'a> {
+    data: &'a [u8],
+    bit: usize,
+}
+
+impl Bits<'_> {
+    fn f(&mut self, n: u32) -> u32 {
+        let mut v = 0;
+        for _ in 0..n {
+            let byte = self.data[self.bit / 8];
+            v = (v << 1) | u32::from((byte >> (7 - self.bit % 8)) & 1);
+            self.bit += 1;
+        }
+        v
+    }
+}
+
+/// `sequence_header_obu()` (AV1 §5.5.1) → `(seq_profile, reduced_still_picture_header,
+/// max_frame_width, max_frame_height)`.
+fn parse_sequence_header(payload: &[u8]) -> (u32, u32, u32, u32) {
+    let mut r = Bits {
+        data: payload,
+        bit: 0,
+    };
+    let seq_profile = r.f(3);
+    let _still_picture = r.f(1);
+    let reduced = r.f(1);
+    if reduced == 1 {
+        r.f(5);
+    } else {
+        assert_eq!(
+            r.f(1),
+            0,
+            "fixture sequence header must not carry timing_info"
+        );
+        let initial_display_delay_present = r.f(1);
+        for _ in 0..=r.f(5) {
+            r.f(12);
+            if r.f(5) > 7 {
+                r.f(1);
+            }
+            if initial_display_delay_present == 1 && r.f(1) == 1 {
+                r.f(4);
+            }
+        }
+    }
+    let wb = r.f(4) + 1;
+    let hb = r.f(4) + 1;
+    let w = r.f(wb) + 1;
+    let h = r.f(hb) + 1;
+    (seq_profile, reduced, w, h)
+}
+
+#[test]
+fn gap3_02_av1_fixtures_and_provenance_exist_are_small_and_match_sha256() {
+    let dir = fixture_dir();
+    let provenance =
+        std::fs::read_to_string(dir.join("PROVENANCE.md")).expect("read PROVENANCE.md as UTF-8");
+    for required in [
+        "## GAP3-02 AV1 Fixtures",
+        "gen_codec_fixtures -- --av1",
+        "NV_ENC_CODEC_AV1_GUID",
+        "NV_ENC_AV1_PROFILE_MAIN_GUID",
+        "nvEncGetEncodeGUIDs",
+        "nvEncGetEncodeProfileGUIDs",
+        "NvEncGetEncodeCaps",
+        "cuvidGetDecoderCaps",
+        "DynLib::open_path",
+        "-c:v copy",
+        "royalty-free",
+    ] {
+        assert!(
+            provenance.contains(required),
+            "PROVENANCE.md AV1 section must record `{required}`"
+        );
+    }
+
+    // Live-queried AV1 caps rows for both NVENC and NVDEC must cover the 256x256 fixtures.
+    for engine in ["| NVENC (", "| NVDEC ("] {
+        let row = provenance
+            .lines()
+            .find(|l| l.starts_with(engine) && l.contains("| AV1 |"))
+            .unwrap_or_else(|| panic!("PROVENANCE.md lacks an AV1 caps row for {engine}"));
+        let cells: Vec<&str> = row.split('|').map(str::trim).collect();
+        // ["", engine, codec, supported, min_w, min_h, max_w, max_h, ""]
+        assert_eq!(cells.len(), 9, "malformed caps row: {row}");
+        assert_eq!(cells[3], "yes", "{row}");
+        let n: Vec<u32> = cells[4..8]
+            .iter()
+            .map(|c| {
+                c.parse()
+                    .unwrap_or_else(|_| panic!("non-numeric cap in {row}"))
+            })
+            .collect();
+        assert!(
+            n[0] <= EXPECTED_WIDTH
+                && n[1] <= EXPECTED_HEIGHT
+                && n[2] >= EXPECTED_WIDTH
+                && n[3] >= EXPECTED_HEIGHT,
+            "AV1 caps {n:?} must cover {EXPECTED_WIDTH}x{EXPECTED_HEIGHT}: {row}"
+        );
+    }
+
+    for filename in AV1_FIXTURES {
+        let bytes = std::fs::read(dir.join(filename))
+            .unwrap_or_else(|e| panic!("missing GAP3-02 fixture `{filename}`: {e}"));
+        assert!(!bytes.is_empty(), "fixture `{filename}` must be non-empty");
+        assert!(
+            bytes.len() <= MAX_FIXTURE_BYTES,
+            "fixture `{filename}` is {} bytes, over the {MAX_FIXTURE_BYTES}-byte ceiling",
+            bytes.len()
+        );
+        let (recorded, has_size) = extract_provenance_entry(&provenance, filename, bytes.len());
+        assert_eq!(
+            sha256_hex(&bytes),
+            recorded,
+            "SHA-256 mismatch for `{filename}` between file on disk and PROVENANCE.md"
+        );
+        assert!(
+            has_size,
+            "PROVENANCE.md entry for `{filename}` must record exact byte size {}",
+            bytes.len()
+        );
+    }
+}
+
+#[test]
+fn gap3_02_ivf_has_one_key_then_inter_temporal_units_with_main_256x256_sequence_header() {
+    let (w, h, timebase, frames) = read_ivf("pattern_256x256_4f.ivf");
+    assert_eq!(
+        (u32::from(w), u32::from(h)),
+        (EXPECTED_WIDTH, EXPECTED_HEIGHT)
+    );
+    assert_eq!(timebase, (30, 1), "IVF timebase rate/scale");
+    assert_eq!(frames.len(), EXPECTED_FRAMES);
+    for (idx, (pts, tu)) in frames.iter().enumerate() {
+        let label = format!("IVF temporal unit {idx}");
+        assert_eq!(*pts, idx as i64, "{label}: PTS");
+        let obus = split_obus(tu, &label);
+        assert_eq!(
+            obus.first().map(|o| o.0),
+            Some(OBU_TEMPORAL_DELIMITER),
+            "{label}: must open with a temporal delimiter"
+        );
+        assert!(
+            obus[0].2.is_empty(),
+            "{label}: temporal delimiter has a payload"
+        );
+        let seq = obus.iter().find(|o| o.0 == OBU_SEQUENCE_HEADER);
+        if idx == 0 {
+            let seq = seq.unwrap_or_else(|| panic!("{label}: missing sequence header"));
+            assert_eq!(
+                parse_sequence_header(seq.2),
+                (0, 0, EXPECTED_WIDTH, EXPECTED_HEIGHT),
+                "{label}: Main profile 256x256 sequence header"
+            );
+        }
+        let frame_obus: Vec<_> = obus
+            .iter()
+            .filter(|o| o.0 == OBU_FRAME || o.0 == OBU_FRAME_HEADER)
+            .collect();
+        assert_eq!(frame_obus.len(), 1, "{label}: exactly one frame per unit");
+        let mut r = Bits {
+            data: frame_obus[0].2,
+            bit: 0,
+        };
+        assert_eq!(r.f(1), 0, "{label}: show_existing_frame");
+        let frame_type = r.f(2);
+        assert_eq!(
+            frame_type,
+            if idx == 0 { 0 } else { 1 },
+            "{label}: frame_type (KEY_FRAME first, INTER_FRAME after)"
+        );
+        assert_eq!(r.f(1), 1, "{label}: show_frame");
+    }
+}
+
+#[test]
+fn gap3_02_av1_containers_demux_cleanly_and_mp4_is_a_pure_stream_copy() {
+    let _ff = FfmpegNative::global().expect("staged LGPL FFmpeg must load");
+    let (_, _, _, ivf_frames) = read_ivf("pattern_256x256_4f.ivf");
+    let ivf_seq_obu = split_obus(&ivf_frames[0].1, "IVF TU 0")
+        .into_iter()
+        .find(|o| o.0 == OBU_SEQUENCE_HEADER)
+        .expect("IVF sequence header")
+        .1
+        .to_vec();
+    let limits = DecodeLimits::standard_4k();
+
+    for filename in AV1_FIXTURES {
+        let path = fixture_dir().join(filename);
+        let info = probe_file(&path, &limits)
+            .unwrap_or_else(|e| panic!("probe_file failed on {filename}: {e}"));
+        let vtrack = info
+            .first_video()
+            .unwrap_or_else(|| panic!("{filename}: missing video track"));
+        assert_eq!(vtrack.kind, TrackKind::Video);
+        assert_eq!(vtrack.codec, CodecId::Video(VideoCodec::Av1), "{filename}");
+        assert_eq!(
+            (vtrack.width, vtrack.height),
+            (Some(EXPECTED_WIDTH), Some(EXPECTED_HEIGHT)),
+            "{filename}: dimensions"
+        );
+
+        let mut demux = Demuxer::open(&path, &limits)
+            .unwrap_or_else(|e| panic!("Demuxer::open failed on {filename}: {e}"));
+        let stream_idx = demux.info().first_video().expect("video").stream_index;
+        for narrow in [
+            DecodeLimits {
+                max_width: 128,
+                ..DecodeLimits::standard_4k()
+            },
+            DecodeLimits {
+                max_pixels: 128 * 128,
+                ..DecodeLimits::standard_4k()
+            },
+        ] {
+            assert!(
+                matches!(
+                    demux.video_stream_config(stream_idx, narrow),
+                    Err(ContainerError::LimitsExceeded(_))
+                ),
+                "{filename}: video_stream_config must enforce {narrow:?}"
+            );
+        }
+        let cfg = demux
+            .video_stream_config(stream_idx, limits)
+            .unwrap_or_else(|e| panic!("{filename}: video_stream_config: {e}"));
+        assert_eq!(cfg.codec, VideoCodec::Av1);
+        assert_eq!((cfg.width, cfg.height), (EXPECTED_WIDTH, EXPECTED_HEIGHT));
+        let is_mp4 = filename.ends_with(".mp4");
+        if is_mp4 {
+            // ISO/IEC AV1-in-ISOBMFF `av1C`: marker/version byte, Main profile, then the
+            // configOBUs, which must be exactly the encoder's in-band sequence header.
+            let av1c = &cfg.extradata;
+            assert!(av1c.len() > 4, "{filename}: av1C missing");
+            assert_eq!(av1c[0], 0x81, "{filename}: av1C marker=1 version=1");
+            assert_eq!(av1c[1] >> 5, 0, "{filename}: av1C seq_profile");
+            assert_eq!(&av1c[4..], &ivf_seq_obu[..], "{filename}: av1C configOBUs");
+        }
+
+        let mut packets = Vec::new();
+        while let Some(pkt) = demux
+            .next_packet()
+            .unwrap_or_else(|e| panic!("{filename}: next_packet failed: {e}"))
+        {
+            if pkt.stream_index == stream_idx {
+                packets.push(pkt);
+            }
+        }
+        assert_eq!(packets.len(), EXPECTED_FRAMES, "{filename}: packet count");
+        assert!(
+            packets[0].is_keyframe,
+            "{filename}: first packet must be a keyframe"
+        );
+        assert_eq!(
+            packets.iter().filter(|p| p.is_keyframe).count(),
+            1,
+            "{filename}: single-GOP fixture carries exactly one keyframe"
+        );
+        for pair in packets.windows(2) {
+            assert!(
+                pair[1].pts > pair[0].pts,
+                "{filename}: non-monotonic PTS ({} after {})",
+                pair[1].pts,
+                pair[0].pts
+            );
+        }
+        for (idx, (pkt, (_, tu))) in packets.iter().zip(&ivf_frames).enumerate() {
+            // `-c:v copy` must only drop the temporal delimiter (ISOBMFF forbids it in samples);
+            // every other OBU byte is the NVENC output verbatim.
+            let expected: Vec<u8> = if is_mp4 {
+                split_obus(tu, "IVF")
+                    .into_iter()
+                    .filter(|o| o.0 != OBU_TEMPORAL_DELIMITER)
+                    .flat_map(|o| o.1.to_vec())
+                    .collect()
+            } else {
+                tu.clone()
+            };
+            assert_eq!(pkt.data, expected, "{filename}: packet {idx} bytes");
+        }
+    }
+}
+
+#[test]
+fn gap3_02_av1_fixtures_decode_via_codec_registry_and_match_pattern_indices() {
+    let _ff = FfmpegNative::global().expect("staged LGPL FFmpeg must load");
+    let reg = CodecRegistry::probe_with(CodecPolicy::default());
+    let cap = reg
+        .capability(CodecId::Video(VideoCodec::Av1), CodecDirection::Decode)
+        .expect("AV1 decode capability entry must exist");
+    let limits = DecodeLimits::standard_4k();
+
+    for filename in AV1_FIXTURES {
+        let path = fixture_dir().join(filename);
+        let mut demux =
+            Demuxer::open(&path, &limits).unwrap_or_else(|e| panic!("open {filename}: {e}"));
+        let stream_idx = demux.info().first_video().expect("video").stream_index;
+        let vcfg = demux
+            .video_stream_config(stream_idx, limits)
+            .unwrap_or_else(|e| panic!("{filename}: video_stream_config: {e}"));
+
+        let Some(expected_backend) = cap.selected else {
+            // No GPU AV1 decoder and no staged software AV1 decoder: fail honestly.
+            let err = reg
+                .open_video_decoder(&vcfg)
+                .err()
+                .expect("unavailable AV1 decode must fail to open");
+            assert!(
+                matches!(err, CodecError::Unavailable { ref guidance, .. } if !guidance.is_empty()),
+                "{filename}: expected CodecError::Unavailable with guidance, got {err:?}"
+            );
+            eprintln!(
+                "DECODER_ABSENT: {filename} (AV1) has no available decoder on this host; verified CodecError::Unavailable"
+            );
+            continue;
+        };
+
+        let mut dec = reg
+            .open_video_decoder(&vcfg)
+            .unwrap_or_else(|e| panic!("{filename}: open_video_decoder ({expected_backend}): {e}"));
+        assert_eq!(dec.backend(), expected_backend, "{filename}: backend");
+
+        let mut out = VideoFrame {
+            width: 0,
+            height: 0,
+            y: Vec::new(),
+            u: Vec::new(),
+            v: Vec::new(),
+            pts: 0,
+        };
+        let mut decoded = Vec::new();
+        let mut packet_pts = Vec::new();
+        while let Some(pkt) = demux
+            .next_packet()
+            .unwrap_or_else(|e| panic!("{filename}: next_packet: {e}"))
+        {
+            if pkt.stream_index != stream_idx {
+                continue;
+            }
+            packet_pts.push(pkt.pts);
+            dec.push_packet(&pkt.as_encoded())
+                .unwrap_or_else(|e| panic!("{filename}: push_packet: {e}"));
+            while dec
+                .pull_frame_into(&mut out)
+                .unwrap_or_else(|e| panic!("{filename}: pull_frame_into: {e}"))
+            {
+                decoded.push(out.clone());
+            }
+        }
+        dec.flush()
+            .unwrap_or_else(|e| panic!("{filename}: flush: {e}"));
+        while dec
+            .pull_frame_into(&mut out)
+            .unwrap_or_else(|e| panic!("{filename}: drain: {e}"))
+        {
+            decoded.push(out.clone());
+        }
+
+        assert_eq!(
+            decoded.len(),
+            EXPECTED_FRAMES,
+            "{filename}: decoded frame count from {expected_backend}"
+        );
+        let mut indices = Vec::new();
+        for (idx, frame) in decoded.iter().enumerate() {
+            assert_eq!(
+                (frame.width, frame.height),
+                (EXPECTED_WIDTH, EXPECTED_HEIGHT),
+                "{filename}: frame {idx} dimensions"
+            );
+            assert!(frame.is_valid_layout(), "{filename}: frame {idx} layout");
+            assert_eq!(frame.pts, packet_pts[idx], "{filename}: frame {idx} PTS");
+            let rgba = yuv420_to_rgba8(frame, YuvSpec::BT709_LIMITED)
+                .unwrap_or_else(|e| panic!("{filename}: frame {idx} yuv420_to_rgba8: {e}"));
+            indices.push(
+                read_index(&rgba, EXPECTED_WIDTH, EXPECTED_HEIGHT)
+                    .unwrap_or_else(|e| panic!("{filename}: frame {idx} read_index: {e}")),
+            );
+        }
+        assert!(
+            packet_pts.windows(2).all(|p| p[1] > p[0]),
+            "{filename}: monotonic PTS"
+        );
+        assert_eq!(indices, [0, 1, 2, 3], "{filename}: pattern indices");
+    }
+}

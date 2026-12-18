@@ -6,6 +6,11 @@
 //! `decoder.backend() == CodecBackendId::Nvdec` (never passing via `FfmpegBundledLegacy`).
 //! Only when either is absent do tests print `HARDWARE_ABSENT` — after verifying that the
 //! registry reports NVDEC honestly unavailable.
+//!
+//! GAP3-02 adds live AV1 hardware decode of the royalty-free NVENC fixtures
+//! (`pattern_256x256_4f.ivf` raw OBUs and `pattern_256x256_4f_av1.mp4` with `av1C`): frame
+//! count, monotonic PTS, `read_index`, PSNR, buffer reuse, `DecodeLimits`, NVDEC caps, and
+//! corrupt/truncated OBU safety.
 
 #[cfg(target_os = "linux")]
 mod linux {
@@ -245,6 +250,125 @@ mod linux {
                 VideoCodec::Hevc,
             ),
         ]
+    }
+
+    // -------------------------------------------------------------------------------------
+    // GAP3-02 AV1 helpers (IVF container + low-overhead OBU stream)
+    // -------------------------------------------------------------------------------------
+
+    const OBU_SEQUENCE_HEADER: u8 = 1;
+    const OBU_TEMPORAL_DELIMITER: u8 = 2;
+    const OBU_FRAME: u8 = 6;
+
+    /// A parsed IVF file: `(width, height, (rate, scale), [(pts, temporal_unit)])`.
+    type Ivf = (u16, u16, (u32, u32), Vec<(i64, Vec<u8>)>);
+
+    fn parse_ivf(data: &[u8]) -> Ivf {
+        assert!(data.len() >= 32, "IVF shorter than its 32-byte header");
+        assert_eq!(&data[0..4], b"DKIF", "IVF signature");
+        assert_eq!(u16::from_le_bytes([data[4], data[5]]), 0, "IVF version");
+        let header_len = usize::from(u16::from_le_bytes([data[6], data[7]]));
+        assert_eq!(header_len, 32, "IVF header size");
+        assert_eq!(&data[8..12], b"AV01", "IVF FourCC");
+        let le32 = |at: usize| u32::from_le_bytes(data[at..at + 4].try_into().unwrap());
+        let width = u16::from_le_bytes([data[12], data[13]]);
+        let height = u16::from_le_bytes([data[14], data[15]]);
+        let timebase = (le32(16), le32(20));
+        let declared_frames = le32(24) as usize;
+        let mut frames = Vec::new();
+        let mut pos = header_len;
+        while pos < data.len() {
+            assert!(pos + 12 <= data.len(), "truncated IVF frame header");
+            let size = le32(pos) as usize;
+            let pts = i64::from_le_bytes(data[pos + 4..pos + 12].try_into().unwrap());
+            pos += 12;
+            assert!(pos + size <= data.len(), "IVF frame overruns the file");
+            frames.push((pts, data[pos..pos + size].to_vec()));
+            pos += size;
+        }
+        assert_eq!(frames.len(), declared_frames, "IVF header frame count");
+        (width, height, timebase, frames)
+    }
+
+    /// Returns `(obu_type, header_offset, payload_range)` for each OBU in a temporal unit.
+    fn obus(data: &[u8]) -> Vec<(u8, usize, std::ops::Range<usize>)> {
+        let mut out = Vec::new();
+        let mut pos = 0;
+        while pos < data.len() {
+            let header = data[pos];
+            assert_eq!(header & 0x80, 0, "OBU forbidden bit at byte {pos}");
+            assert_ne!(header & 0x02, 0, "OBU without size field at byte {pos}");
+            let obu_type = (header >> 3) & 0x0F;
+            let mut p = pos + 1 + usize::from(header & 0x04 != 0);
+            let mut size = 0_usize;
+            for i in 0.. {
+                let b = data[p];
+                p += 1;
+                size |= usize::from(b & 0x7F) << (7 * i);
+                if b & 0x80 == 0 {
+                    break;
+                }
+            }
+            assert!(p + size <= data.len(), "OBU overruns its temporal unit");
+            out.push((obu_type, pos, p..p + size));
+            pos = p + size;
+        }
+        out
+    }
+
+    /// AV1 fixture packets from the raw IVF (unknown 0x0 geometry, no extradata: NVDEC learns
+    /// everything from the in-band sequence header OBU).
+    fn ivf_stream(label: &'static str) -> Stream {
+        let data = std::fs::read(fixture("pattern_256x256_4f.ivf")).expect("read IVF fixture");
+        let (w, h, timebase, frames) = parse_ivf(&data);
+        assert_eq!((u32::from(w), u32::from(h)), (W, H), "{label}: IVF size");
+        assert_eq!(timebase, (30, 1), "{label}: IVF timebase");
+        assert_eq!(frames.len(), FRAMES, "{label}: IVF frame count");
+        for (pts, tu) in &frames {
+            assert_eq!(
+                obus(tu).first().map(|o| o.0),
+                Some(OBU_TEMPORAL_DELIMITER),
+                "{label}: IVF temporal unit {pts} must open with a temporal delimiter"
+            );
+        }
+        let mut config =
+            VideoStreamConfig::decode(VideoCodec::Av1, 0, 0, DecodeLimits::standard_4k());
+        config.time_base = mediaio::codec::Rational::new(1, 30);
+        Stream {
+            label,
+            config,
+            packets: frames.into_iter().map(|(pts, tu)| (tu, pts)).collect(),
+        }
+    }
+
+    fn av1_streams() -> Vec<Stream> {
+        vec![
+            mp4_stream(
+                "pattern_256x256_4f_av1.mp4 (av1C)",
+                "pattern_256x256_4f_av1.mp4",
+                false,
+            ),
+            ivf_stream("pattern_256x256_4f.ivf (raw OBU)"),
+        ]
+    }
+
+    fn assert_av1c(stream: &Stream) {
+        let label = stream.label;
+        let av1c = &stream.config.extradata;
+        assert!(
+            av1c.len() > 4,
+            "{label}: av1C record missing ({} bytes)",
+            av1c.len()
+        );
+        assert_eq!(av1c[0], 0x81, "{label}: av1C marker=1, version=1");
+        assert_eq!(av1c[1] >> 5, 0, "{label}: av1C seq_profile (Main)");
+        let config_obus = obus(&av1c[4..]);
+        assert_eq!(
+            config_obus.first().map(|o| o.0),
+            Some(OBU_SEQUENCE_HEADER),
+            "{label}: av1C configOBUs must carry the sequence header"
+        );
+        assert_eq!((stream.config.width, stream.config.height), (W, H));
     }
 
     // -------------------------------------------------------------------------------------
@@ -624,15 +748,24 @@ mod linux {
         }
 
         // Through the registry, an out-of-caps stream falls back past NVDEC with the attempt
-        // recorded (pre-WP-1b the bundled legacy decoder takes over).
+        // recorded: to VA-API when this host has a VA driver for HEVC (registry order Nvdec →
+        // VaApi → FfmpegBundledLegacy), else pre-WP-1b to the bundled legacy decoder.
         let small_hevc =
             VideoStreamConfig::decode(VideoCodec::Hevc, 64, 64, DecodeLimits::standard_4k());
         let ff = FfmpegNative::global().expect("staged LGPL FFmpeg must load");
+        let hevc_cap = reg
+            .capability(CodecId::Video(VideoCodec::Hevc), CodecDirection::Decode)
+            .expect("HEVC decode capability");
+        let vaapi_available = hevc_cap.attempts.iter().any(|a| {
+            a.backend == CodecBackendId::VaApi
+                && matches!(a.status, BackendStatus::Available { .. })
+        });
         match reg.open_video_decoder(&small_hevc) {
-            Ok(dec) => {
-                assert!(ff.has_decoder("hevc").unwrap());
-                assert_eq!(dec.backend(), CodecBackendId::FfmpegBundledLegacy);
-            }
+            Ok(dec) => match dec.backend() {
+                CodecBackendId::VaApi => assert!(vaapi_available, "VA-API opened unprobed"),
+                CodecBackendId::FfmpegBundledLegacy => assert!(ff.has_decoder("hevc").unwrap()),
+                other => panic!("64x64 HEVC must fall back past NVDEC, got {other}"),
+            },
             Err(CodecError::Unavailable { attempts, .. }) => {
                 let nv = attempts
                     .iter()
@@ -771,6 +904,332 @@ mod linux {
                 .err()
                 .expect("malformed avcC must be rejected");
             assert!(matches!(err, CodecError::InvalidBitstream(_)), "{err:?}");
+        }
+    }
+
+    // -------------------------------------------------------------------------------------
+    // GAP3-02: live AV1 hardware decode
+    // -------------------------------------------------------------------------------------
+
+    #[test]
+    fn nvdec_decodes_av1_ivf_and_av1c_mp4_fixtures_via_codec_registry() {
+        if !hardware_or_verify_absent("nvdec_decodes_av1_ivf_and_av1c_mp4_fixtures") {
+            return;
+        }
+        let reg = default_registry();
+        let cap = reg
+            .capability(CodecId::Video(VideoCodec::Av1), CodecDirection::Decode)
+            .expect("AV1 decode capability");
+        assert_eq!(
+            cap.attempts[0].status,
+            BackendStatus::Available { hw: true },
+            "RTX-class NVDEC must report AV1 available: {:?}",
+            cap.attempts[0]
+        );
+        assert_eq!(cap.selected, Some(CodecBackendId::Nvdec));
+
+        for stream in av1_streams() {
+            if !stream.config.extradata.is_empty() {
+                assert_av1c(&stream);
+            }
+            // Hardware-first selection through the registry (no explicit backend pinning).
+            let mut dec = reg
+                .open_video_decoder(&stream.config)
+                .unwrap_or_else(|e| panic!("{}: open_video_decoder: {e}", stream.label));
+            assert_eq!(
+                dec.backend(),
+                CodecBackendId::Nvdec,
+                "{}: registry must select NVDEC for AV1 on NVIDIA hardware",
+                stream.label
+            );
+            // `decode_all` also asserts every frame lands in the caller's preallocated planes.
+            let frames = decode_all(dec.as_mut(), &stream);
+            verify_frames(&stream, &frames);
+        }
+    }
+
+    #[test]
+    fn nvdec_av1_flush_allows_reuse_across_threads_and_containers() {
+        if !hardware_or_verify_absent("nvdec_av1_flush_allows_reuse_across_threads_and_containers")
+        {
+            return;
+        }
+        let ivf = ivf_stream("pattern_256x256_4f.ivf");
+        let mut dec = open_nvdec(&ivf.config);
+        let first = decode_all(dec.as_mut(), &ivf);
+        verify_frames(&ivf, &first);
+
+        let handle = std::thread::spawn(move || {
+            // Same decoder, after flush, on another thread: the IVF again, then the MP4's
+            // samples (whose key sample still carries the in-band sequence header).
+            let again = decode_all(dec.as_mut(), &ivf);
+            verify_frames(&ivf, &again);
+            let mp4 = mp4_stream(
+                "pattern_256x256_4f_av1.mp4",
+                "pattern_256x256_4f_av1.mp4",
+                false,
+            );
+            let frames = decode_all(dec.as_mut(), &mp4);
+            verify_frames(&mp4, &frames);
+            for (a, b) in again.iter().zip(&frames) {
+                assert_eq!(
+                    (&a.y, &a.u, &a.v),
+                    (&b.y, &b.u, &b.v),
+                    "IVF and MP4 carry the same AV1 bitstream and must decode identically"
+                );
+            }
+            assert!(!dec.pull_frame_into(&mut blank_frame()).unwrap());
+        });
+        handle.join().expect("decode thread");
+
+        // Dropping a decoder mid-stream (pending frames, no flush) is clean.
+        let ivf = ivf_stream("pattern_256x256_4f.ivf");
+        let mut dec = open_nvdec(&ivf.config);
+        for (data, pts) in ivf.packets.iter().take(2) {
+            push(dec.as_mut(), data, *pts).expect("push");
+        }
+        drop(dec);
+    }
+
+    #[test]
+    fn nvdec_av1_enforces_decode_limits_and_decoder_caps() {
+        if !hardware_or_verify_absent("nvdec_av1_enforces_decode_limits_and_decoder_caps") {
+            return;
+        }
+        let reg = default_registry();
+        for narrow in [
+            DecodeLimits {
+                max_width: 128,
+                ..DecodeLimits::standard_4k()
+            },
+            DecodeLimits {
+                max_height: 128,
+                ..DecodeLimits::standard_4k()
+            },
+        ] {
+            // Declared dimensions beyond DecodeLimits are refused before any NVDEC work.
+            let err = reg
+                .open_video_decoder_with_backend(
+                    CodecBackendId::Nvdec,
+                    &VideoStreamConfig::decode(VideoCodec::Av1, W, H, narrow),
+                )
+                .err()
+                .expect("256x256 AV1 exceeds a 128-pixel limit");
+            assert!(matches!(err, CodecError::LimitsExceeded(_)), "{err:?}");
+
+            // The in-band sequence header is checked against DecodeLimits by the backend.
+            let stream = ivf_stream("limits");
+            let mut dec = open_nvdec(&VideoStreamConfig::decode(VideoCodec::Av1, 0, 0, narrow));
+            let mut saw_limits = false;
+            for (data, pts) in &stream.packets {
+                match push(dec.as_mut(), data, *pts) {
+                    Err(CodecError::LimitsExceeded(_)) => saw_limits = true,
+                    Err(e) => panic!("unexpected AV1 error {e}"),
+                    Ok(()) => {}
+                }
+            }
+            match dec.flush() {
+                Err(CodecError::LimitsExceeded(_)) => saw_limits = true,
+                Err(e) => panic!("unexpected AV1 flush error {e}"),
+                Ok(()) => {}
+            }
+            assert!(saw_limits, "in-band 256x256 AV1 must violate {narrow:?}");
+            assert!(
+                !dec.pull_frame_into(&mut blank_frame()).unwrap(),
+                "no AV1 frame may be produced beyond DecodeLimits"
+            );
+        }
+
+        // `max_frames` caps the number of produced pictures.
+        let stream = ivf_stream("max_frames");
+        let two = DecodeLimits {
+            max_frames: 2,
+            ..DecodeLimits::standard_4k()
+        };
+        let mut dec = open_nvdec(&VideoStreamConfig::decode(VideoCodec::Av1, 0, 0, two));
+        let mut produced = 0;
+        let mut saw_limits = false;
+        let mut out = blank_frame();
+        for (data, pts) in &stream.packets {
+            match push(dec.as_mut(), data, *pts) {
+                Err(CodecError::LimitsExceeded(_)) => saw_limits = true,
+                Err(e) => panic!("unexpected error {e}"),
+                Ok(()) => {}
+            }
+            while dec.pull_frame_into(&mut out).unwrap() {
+                produced += 1;
+            }
+        }
+        if let Err(e) = dec.flush() {
+            assert!(matches!(e, CodecError::LimitsExceeded(_)), "{e:?}");
+            saw_limits = true;
+        }
+        while dec.pull_frame_into(&mut out).unwrap() {
+            produced += 1;
+        }
+        assert!(saw_limits, "AV1 max_frames=2 must be reported");
+        assert_eq!(
+            produced, 2,
+            "exactly max_frames AV1 pictures may be produced"
+        );
+
+        // cuvidGetDecoderCaps AV1 minimum (128x128 on Ada) and maximum are enforced at open.
+        let huge = DecodeLimits {
+            max_width: 16384,
+            max_height: 16384,
+            max_pixels: 1 << 30,
+            max_bytes: 1 << 33,
+            ..DecodeLimits::standard_4k()
+        };
+        for (w, h) in [(64, 64), (16384, 16384)] {
+            let err = reg
+                .open_video_decoder_with_backend(
+                    CodecBackendId::Nvdec,
+                    &VideoStreamConfig::decode(VideoCodec::Av1, w, h, huge),
+                )
+                .err()
+                .unwrap_or_else(|| panic!("AV1 {w}x{h} is outside NVDEC caps"));
+            assert!(
+                matches!(err, CodecError::UnsupportedProfile(ref m) if m.contains("cuvidGetDecoderCaps")),
+                "AV1 {w}x{h}: {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn nvdec_av1_survives_corrupt_truncated_and_random_obus() {
+        if !hardware_or_verify_absent("nvdec_av1_survives_corrupt_truncated_and_random_obus") {
+            return;
+        }
+        let mut rng = Rng(0xA5A5_1F1F_2D2D_3C3C);
+        let clean = ivf_stream("corrupt-av1");
+        let cfg = clean.config.clone();
+
+        // 1. Pure random packets, half of them opening with a plausible temporal delimiter.
+        let mut dec = open_nvdec(&cfg);
+        let random: Vec<(Vec<u8>, i64)> = (0..64)
+            .map(|i| {
+                let len = 1 + rng.below(4096);
+                let mut data: Vec<u8> = (0..len).map(|_| rng.next() as u8).collect();
+                if len > 4 && i % 2 == 0 {
+                    data[..2].copy_from_slice(&[0x12, 0x00]);
+                }
+                (data, i)
+            })
+            .collect();
+        feed_tolerant(dec.as_mut(), &random);
+        // The same decoder recovers on the clean stream after flush.
+        let frames = decode_all(dec.as_mut(), &clean);
+        verify_frames(&clean, &frames);
+
+        // 2. Truncated temporal units (each cut in half, mid-OBU).
+        let truncated: Vec<(Vec<u8>, i64)> = clean
+            .packets
+            .iter()
+            .map(|(d, p)| (d[..d.len() / 2].to_vec(), *p))
+            .collect();
+        let frames = feed_tolerant(open_nvdec(&cfg).as_mut(), &truncated);
+        assert!(frames.len() <= FRAMES);
+
+        // 3. Bit-flipped tile data (OBU headers and frame header bits intact).
+        let mut flipped = clean.packets.clone();
+        for (data, _) in &mut flipped {
+            let frame = obus(data)
+                .into_iter()
+                .find(|o| o.0 == OBU_FRAME)
+                .expect("frame OBU");
+            let body = frame.2.start + 8;
+            for _ in 0..16 {
+                if body < frame.2.end {
+                    let at = body + rng.below(frame.2.end - body);
+                    data[at] ^= 1 << rng.below(8);
+                }
+            }
+        }
+        let frames = feed_tolerant(open_nvdec(&cfg).as_mut(), &flipped);
+        assert!(frames.len() <= FRAMES);
+        for f in &frames {
+            assert_eq!((f.width, f.height), (W, H));
+        }
+
+        // 4. OBU size fields that overrun the packet, and forbidden bits set.
+        let mut oversized = clean.packets.clone();
+        for (data, _) in &mut oversized {
+            let frame = obus(data)
+                .into_iter()
+                .find(|o| o.0 == OBU_FRAME)
+                .expect("frame OBU");
+            // Rewrite the frame OBU's leb128 size as a maximal 8-byte value.
+            let mut patched = data[..frame.1 + 1].to_vec();
+            patched.extend_from_slice(&[0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x7F]);
+            patched.extend_from_slice(&data[frame.2.clone()]);
+            *data = patched;
+        }
+        feed_tolerant(open_nvdec(&cfg).as_mut(), &oversized);
+        let mut forbidden = clean.packets.clone();
+        for (data, _) in &mut forbidden {
+            for (_, header, _) in obus(&data.clone()) {
+                data[header] |= 0x80;
+            }
+        }
+        let frames = feed_tolerant(open_nvdec(&cfg).as_mut(), &forbidden);
+        assert!(frames.len() <= FRAMES);
+
+        // 5. Sequence header stripped: inter/key frames without any sequence header.
+        let headerless: Vec<(Vec<u8>, i64)> = clean
+            .packets
+            .iter()
+            .map(|(d, p)| {
+                let kept: Vec<u8> = obus(d)
+                    .into_iter()
+                    .filter(|o| o.0 != OBU_SEQUENCE_HEADER)
+                    .flat_map(|(_, header, payload)| d[header..payload.end].to_vec())
+                    .collect();
+                (kept, *p)
+            })
+            .collect();
+        let frames = feed_tolerant(open_nvdec(&cfg).as_mut(), &headerless);
+        assert!(frames.len() <= FRAMES);
+
+        // 6. Whole stream cut mid-OBU as a single packet, plus empty packets.
+        let whole: Vec<u8> = clean.packets.iter().flat_map(|(d, _)| d.clone()).collect();
+        let cut = whole[..whole.len() * 3 / 5].to_vec();
+        let frames = feed_tolerant(
+            open_nvdec(&cfg).as_mut(),
+            &[(Vec::new(), 0), (cut, 0), (Vec::new(), 1)],
+        );
+        assert!(frames.len() <= FRAMES);
+
+        // 7. Mismatched codecs: H.264 Annex B into an AV1 decoder and AV1 into an H.264 one.
+        let h264 = annexb_stream("mismatch", "pattern_256x256_4f.h264", VideoCodec::H264);
+        feed_tolerant(open_nvdec(&cfg).as_mut(), &h264.packets);
+        feed_tolerant(
+            open_nvdec(&VideoStreamConfig::decode(
+                VideoCodec::H264,
+                0,
+                0,
+                DecodeLimits::standard_4k(),
+            ))
+            .as_mut(),
+            &clean.packets,
+        );
+
+        // 8. Malformed av1C configOBUs never panic: rejected at open, or survived at decode.
+        for bad in [
+            vec![0x81_u8, 0, 0, 0, 0xFF, 0xFF],
+            vec![0x81, 0, 0, 0, 0x0A, 0x7F],
+            vec![0x81, 0, 0, 0, 0x0A, 0x05, 0, 0],
+        ] {
+            let mut cfg =
+                VideoStreamConfig::decode(VideoCodec::Av1, W, H, DecodeLimits::standard_4k());
+            cfg.extradata = bad;
+            match default_registry().open_video_decoder_with_backend(CodecBackendId::Nvdec, &cfg) {
+                Ok(mut dec) => {
+                    let frames = feed_tolerant(dec.as_mut(), &clean.packets);
+                    assert!(frames.len() <= FRAMES);
+                }
+                Err(err) => assert!(matches!(err, CodecError::InvalidBitstream(_)), "{err:?}"),
+            }
         }
     }
 }
