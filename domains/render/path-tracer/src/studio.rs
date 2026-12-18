@@ -487,6 +487,9 @@ fn charlie_v(n_dot_v: f64, n_dot_l: f64, r: f64) -> f64 {
 
 #[inline]
 fn fresnel_dielectric_exact(cos_theta_i: f64, eta_i_over_t: f64) -> f64 {
+    if !cos_theta_i.is_finite() || !eta_i_over_t.is_finite() || eta_i_over_t <= 0.0 {
+        return 0.0;
+    }
     let cos_i = cos_theta_i.clamp(0.0, 1.0);
     let sin2_t = eta_i_over_t * eta_i_over_t * (1.0 - cos_i * cos_i);
     if sin2_t >= 1.0 {
@@ -495,7 +498,12 @@ fn fresnel_dielectric_exact(cos_theta_i: f64, eta_i_over_t: f64) -> f64 {
     let cos_t = (1.0 - sin2_t).sqrt();
     let r_par = (cos_i - eta_i_over_t * cos_t) / (cos_i + eta_i_over_t * cos_t).max(1e-12);
     let r_perp = (eta_i_over_t * cos_i - cos_t) / (eta_i_over_t * cos_i + cos_t).max(1e-12);
-    0.5 * (r_par * r_par + r_perp * r_perp)
+    let f = 0.5 * (r_par * r_par + r_perp * r_perp);
+    if f.is_finite() {
+        f.clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
 }
 
 #[inline]
@@ -507,6 +515,73 @@ fn refract_snell(wi: Vec3, n: Vec3, eta_i_over_t: f64) -> Option<Vec3> {
     }
     let cos_t = (1.0 - sin2_t).sqrt();
     (n * (eta_i_over_t * cos_i - cos_t) - wi * eta_i_over_t).normalize_checked()
+}
+
+#[inline]
+fn clamp_rgb_unit(c: Vec3) -> Vec3 {
+    let ch = |v: f64| if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 };
+    Vec3::new(ch(c.x), ch(c.y), ch(c.z))
+}
+
+#[inline]
+fn clamp_transmission_prob(t: f64) -> f64 {
+    if t.is_finite() {
+        t.clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
+#[inline]
+fn safe_ior(ior: f64) -> f64 {
+    if ior.is_finite() { ior.max(1.0) } else { 1.0 }
+}
+
+/// Computes the physical Beer-Lambert absorption coefficient `sigma_a = -ln(T)` per unit
+/// distance from a dielectric base transmittance color, consistent with `src/cpu_rt.rs`.
+/// Non-finite channels are treated as unit transmittance (`sigma_a = 0.0`).
+#[inline]
+#[must_use]
+pub fn dielectric_sigma_a_from_color(base_color: Vec3) -> Vec3 {
+    let ch = |c: f64| {
+        if c.is_finite() {
+            (-c.clamp(1e-3, 1.0).ln()).max(0.0)
+        } else {
+            0.0
+        }
+    };
+    Vec3::new(ch(base_color.x), ch(base_color.y), ch(base_color.z))
+}
+
+/// Evaluates physical Beer-Lambert medium transmittance `exp(-sigma_a * dist)` with safe
+/// clamping for `sigma_a >= 0`, `dist >= 0`, and finite RGB bounds in `[0.0, 1.0]`.
+#[inline]
+#[must_use]
+pub fn beer_lambert_transmittance(sigma_a: Vec3, dist: f64) -> Vec3 {
+    let d = if dist.is_finite() {
+        dist.clamp(0.0, 1e4)
+    } else {
+        0.0
+    };
+    let ch = |s: f64| {
+        if s.is_nan() {
+            return 1.0;
+        }
+        if s.is_infinite() {
+            return if s.is_sign_positive() && d > 0.0 {
+                0.0
+            } else {
+                1.0
+            };
+        }
+        let t = (-s.max(0.0) * d).exp();
+        if t.is_finite() {
+            t.clamp(0.0, 1.0)
+        } else {
+            0.0
+        }
+    };
+    Vec3::new(ch(sigma_a.x), ch(sigma_a.y), ch(sigma_a.z))
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -557,11 +632,7 @@ fn resolve_surface(scene: &StudioScene, mat: &RichMaterial, hit: &RichHit) -> Ev
     };
 
     let pbr = PbrMaterial {
-        base_color: Vec3::new(
-            base_color.x.clamp(0.0, 1.0),
-            base_color.y.clamp(0.0, 1.0),
-            base_color.z.clamp(0.0, 1.0),
-        ),
+        base_color: clamp_rgb_unit(base_color),
         metallic: mat.base.metallic,
         roughness,
         specular_weight: mat.base.specular_weight,
@@ -698,19 +769,30 @@ fn trace_shadow_transmittance(
                 continue;
             }
         }
-        if mat.transmission > 0.5 {
+        let trans_prob = clamp_transmission_prob(mat.transmission);
+        if trans_prob > 0.0 {
             let cos_i = hit.geom_normal.dot(-dir).abs();
-            let eta = if hit.front_face { 1.0 / mat.ior } else { mat.ior };
+            let ior = safe_ior(mat.ior);
+            let eta = if hit.front_face { 1.0 / ior } else { ior };
             let f_r = fresnel_dielectric_exact(cos_i, eta);
-            let tint = if let Some(tid) = mat.albedo_tex {
+            let fresnel_trans = (1.0 - f_r).clamp(0.0, 1.0);
+            let raw_tint = if let Some(tid) = mat.albedo_tex {
                 scene.textures[tid]
                     .sample_rgb_f64(hit.uv[0], hit.uv[1])
                     .hadamard(mat.base.base_color)
             } else {
                 mat.base.base_color
             };
-            trans = trans.hadamard(tint) * (mat.transmission * (1.0 - f_r));
-            if trans.max_component() <= 1e-4 {
+            let tint = clamp_rgb_unit(raw_tint);
+            let step_trans = if hit.front_face {
+                tint
+            } else {
+                let sigma_a = dielectric_sigma_a_from_color(tint);
+                beer_lambert_transmittance(sigma_a, hit.t)
+            };
+            let weight = (trans_prob * fresnel_trans).clamp(0.0, 1.0);
+            trans = clamp_rgb_unit(trans.hadamard(step_trans) * weight);
+            if !trans.is_finite() || trans.max_component() <= 1e-4 {
                 return Vec3::ZERO;
             }
             origin = hit.pos + dir * 2e-5;
@@ -973,8 +1055,10 @@ fn trace_studio_path(
         }
 
         // Dielectric transmission / refraction branch (e.g. EyeCornea ior = 1.376)
-        if mat.transmission > 0.0 && rng.next_f64() < mat.transmission {
-            let eta = if hit.front_face { 1.0 / mat.ior } else { mat.ior };
+        let trans_prob = clamp_transmission_prob(mat.transmission);
+        if trans_prob > 0.0 && rng.next_f64() < trans_prob {
+            let ior = safe_ior(mat.ior);
+            let eta = if hit.front_face { 1.0 / ior } else { ior };
             let alpha_r = surf.pbr.effective_alpha();
             let h_vec = if alpha_r <= 0.03 {
                 surf.shading_normal
@@ -983,9 +1067,15 @@ fn trace_studio_path(
             };
             let cos_i = wo.dot(h_vec).clamp(0.0, 1.0);
             let f_r = fresnel_dielectric_exact(cos_i, eta);
-
-            // Evaluate softbox specular catchlight directly if near-delta reflection
-            let p_reflect = f_r.clamp(0.02, 0.98);
+            // Exact Fresnel importance sampling keeps every reflection/refraction sample
+            // energy-conserving (weight 1.0) and avoids grazing/TIR fireflies.
+            let p_reflect = f_r.clamp(0.0, 1.0);
+            let internal_atten = if hit.front_face {
+                Vec3::ONE
+            } else {
+                let sigma_a = dielectric_sigma_a_from_color(surf.pbr.base_color);
+                beer_lambert_transmittance(sigma_a, hit.t)
+            };
             if rng.next_f64() < p_reflect {
                 let wi = (h_vec * (2.0 * wo.dot(h_vec)) - wo)
                     .normalize_checked()
@@ -993,7 +1083,7 @@ fn trace_studio_path(
                 if wi.dot(hit.geom_normal) <= 0.0 {
                     break;
                 }
-                throughput *= f_r / p_reflect;
+                throughput = throughput.hadamard(internal_atten);
                 prev_specular_delta = alpha_r <= 0.05;
                 prev_bsdf_pdf = 1.0;
                 ray = Ray {
@@ -1006,7 +1096,14 @@ fn trace_studio_path(
                 if wt.dot(hit.geom_normal) >= 0.0 {
                     break;
                 }
-                throughput = throughput.hadamard(surf.pbr.base_color) * ((1.0 - f_r) / (1.0 - p_reflect));
+                // Apply surface tint once on entry; apply Beer-Lambert absorption on exit
+                // instead of double-tinting base_color on both faces.
+                let step_trans = if hit.front_face {
+                    surf.pbr.base_color
+                } else {
+                    internal_atten
+                };
+                throughput = throughput.hadamard(step_trans);
                 prev_specular_delta = alpha_r <= 0.05;
                 prev_bsdf_pdf = 1.0;
                 ray = Ray {
@@ -1020,7 +1117,7 @@ fn trace_studio_path(
                 let wi = (h_vec * (2.0 * wo.dot(h_vec)) - wo)
                     .normalize_checked()
                     .unwrap_or(surf.shading_normal);
-                throughput *= 1.0 / (1.0 - p_reflect);
+                throughput = throughput.hadamard(internal_atten);
                 prev_specular_delta = true;
                 ray = Ray {
                     origin: hit.pos + hit.geom_normal * 2e-5,
