@@ -397,6 +397,7 @@ struct GdalApi {
     ogr_g_get_y: unsafe extern "C" fn(*mut c_void, c_int) -> f64,
     ogr_g_get_z: unsafe extern "C" fn(*mut c_void, c_int) -> f64,
     ogr_g_get_geometry_type: unsafe extern "C" fn(*mut c_void) -> c_int,
+    ogr_g_get_geometry_name: unsafe extern "C" fn(*mut c_void) -> *const c_char,
     ogr_g_export_to_wkt: unsafe extern "C" fn(*mut c_void, *mut *mut c_char) -> c_int,
     ogr_g_transform: unsafe extern "C" fn(*mut c_void, *mut c_void) -> c_int,
 
@@ -914,6 +915,7 @@ fn init_gdal_api() -> Result<GdalApi, GdalNativeError> {
             ogr_g_get_y: lib.symbol(c"OGR_G_GetY")?,
             ogr_g_get_z: lib.symbol(c"OGR_G_GetZ")?,
             ogr_g_get_geometry_type: lib.symbol(c"OGR_G_GetGeometryType")?,
+            ogr_g_get_geometry_name: lib.symbol(c"OGR_G_GetGeometryName")?,
             ogr_g_export_to_wkt: lib.symbol(c"OGR_G_ExportToWkt")?,
             ogr_g_transform: lib.symbol(c"OGR_G_Transform")?,
 
@@ -2078,18 +2080,52 @@ impl GdalGeometry {
     /// Transfers ownership of `child` into this container geometry (`OGR_G_AddGeometryDirectly`).
     ///
     /// Suitable for adding `LinearRing`s to a `Polygon` or member geometries to a `MultiPoint`,
-    /// `MultiLineString`, `MultiPolygon`, or `GeometryCollection`. On failure, `child` is
-    /// destroyed cleanly without leaking or double-freeing.
+    /// `MultiLineString`, `MultiPolygon`, or `GeometryCollection`.
+    ///
+    /// Incompatible parent/child geometry types are rejected in Rust with
+    /// [`GdalNativeError::InvalidInput`] before calling GDAL, allowing Rust to drop `child`
+    /// cleanly without leaking. Once `OGR_G_AddGeometryDirectly` is invoked, GDAL takes ownership
+    /// of `child` unconditionally (including destroying it on error), so Rust never drops `child`
+    /// after the FFI call.
     pub fn add_geometry(&mut self, child: Self) -> Result<(), GdalNativeError> {
+        let (parent_flat, parent_name) = self.flat_type_and_name();
+        let (child_flat, child_name) = child.flat_type_and_name();
+        let child_is_linear_ring = child_name.eq_ignore_ascii_case("LINEARRING");
+
+        let compatible = match parent_flat {
+            // Polygon (2D / 25D / Z / M / ZM) accepts only LinearRing children.
+            // `OGRLinearRing` inherits `OGRLineString::getGeometryType()` (`wkbLineString`), so
+            // `OGRPolygon::isRingCorrectType` distinguishes rings via `OGR_G_GetGeometryName`.
+            3 => child_is_linear_ring,
+            // MultiPoint accepts only Point children.
+            4 => child_flat == 1,
+            // MultiLineString accepts only non-ring LineString children.
+            5 => child_flat == 2 && !child_is_linear_ring,
+            // MultiPolygon accepts only Polygon children.
+            6 => child_flat == 3,
+            // GeometryCollection accepts standalone geometries (not LinearRing / Unknown / None).
+            7 => !child_is_linear_ring && matches!(child_flat, 1..=17),
+            // Non-container geometries (Point, LineString, LinearRing, Unknown, None, ...).
+            _ => false,
+        };
+
+        if !compatible {
+            // `child` is still owned by Rust and drops cleanly on return.
+            return Err(GdalNativeError::InvalidInput(format!(
+                "cannot add child geometry `{child_name}` (flat_type={child_flat}) to `{parent_name}` (flat_type={parent_flat})"
+            )));
+        }
+
         let child_owned = ManuallyDrop::new(child);
         clear_cpl_errors(self.api);
-        // SAFETY: Both `self.raw` and `child_owned.raw` are distinct valid `OGRGeometryH` handles;
-        // GDAL takes ownership of `child_owned` iff `OGRERR_NONE` is returned.
+        // SAFETY: Both `self.raw` and `child_owned.raw` are distinct valid `OGRGeometryH` handles.
+        // GDAL's `OGR_G_AddGeometryDirectly` takes ownership of `child_owned` unconditionally:
+        // on success it attaches the child to `self`, and on failure it destroys `child_owned`
+        // internally (`delete poNewSubGeom`), so Rust must never drop `child_owned` afterward.
         let rc = unsafe {
             (self.api.ogr_g_add_geometry_directly)(self.raw.as_ptr(), child_owned.raw.as_ptr())
         };
         if rc != OGRERR_NONE {
-            drop(ManuallyDrop::into_inner(child_owned));
             return Err(take_cpl_error(
                 self.api,
                 "OGR_G_AddGeometryDirectly",
@@ -2097,6 +2133,16 @@ impl GdalGeometry {
             ));
         }
         Ok(())
+    }
+
+    fn flat_type_and_name(&self) -> (u32, String) {
+        // SAFETY: `self.raw` is a valid owned `OGRGeometryH`; `OGR_G_GetGeometryName` returns a
+        // borrowed static C string (or null, handled by `cstr_lossy`).
+        unsafe {
+            let raw_ty = (self.api.ogr_g_get_geometry_type)(self.raw.as_ptr());
+            let name = cstr_lossy((self.api.ogr_g_get_geometry_name)(self.raw.as_ptr()));
+            (flatten_wkb_type(raw_ty), name)
+        }
     }
 
     pub fn add_point_2d(&mut self, x: f64, y: f64) -> Result<(), GdalNativeError> {
@@ -2614,10 +2660,18 @@ unsafe fn read_polygon_rings_2d(api: &GdalApi, geom: *mut c_void) -> Option<OgrP
     }
 }
 
+fn flatten_wkb_type(raw: c_int) -> u32 {
+    let stripped = (raw as u32) & !0x8000_0000_u32;
+    if (1000..4000).contains(&stripped) {
+        stripped % 1000
+    } else {
+        stripped
+    }
+}
+
 unsafe fn read_structured_geom_2d(api: &GdalApi, geom: *mut c_void) -> Option<OgrGeometry2D> {
     // SAFETY: Caller guarantees `geom` is a valid non-null `OGRGeometryH`.
-    let raw_type = unsafe { (api.ogr_g_get_geometry_type)(geom) } as u32;
-    let flat_type = (raw_type & !0x8000_0000_u32) % 1000;
+    let flat_type = flatten_wkb_type(unsafe { (api.ogr_g_get_geometry_type)(geom) });
     match flat_type {
         1 => {
             // Point

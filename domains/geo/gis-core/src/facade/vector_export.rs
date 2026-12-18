@@ -26,8 +26,10 @@ impl GeoVector {
     /// place only after GDAL flushes and closes the dataset cleanly.
     ///
     /// Rejects empty datasets, empty/duplicate layer names, invalid/non-finite geometries,
-    /// empty/conflicting attribute keys, `..` path traversal, and symlinked destinations or
-    /// parent directories with [`GisError::InvalidInput`].
+    /// empty/conflicting attribute keys, non-UTF-8 output paths, `..` path traversal, and
+    /// symlinked destinations or any symlinked ancestor directory in the output parent path with
+    /// [`GisError::InvalidInput`]. Empty-string attribute values are written as empty strings,
+    /// but [`GeoVector::open`] omits empty values on read-back.
     pub fn write_geopackage(&self, path: &Path) -> Result<(), GisError> {
         validate_vector_layers(&self.layers, VectorExportDriver::GeoPackage)?;
         write_vector_staged(&self.layers, path, VectorExportDriver::GeoPackage)
@@ -41,8 +43,10 @@ impl GeoVector {
     /// cleanly.
     ///
     /// Rejects empty or multi-layer datasets (`layers.len() != 1`), empty layer names,
-    /// invalid/non-finite geometries, empty attribute keys, `..` path traversal, and symlinked
-    /// destinations or parent directories with [`GisError::InvalidInput`].
+    /// invalid/non-finite geometries, empty attribute keys, non-UTF-8 output paths, `..` path
+    /// traversal, and symlinked destinations or any symlinked ancestor directory in the output
+    /// parent path with [`GisError::InvalidInput`]. Empty-string attribute values are written as
+    /// empty strings, but [`GeoVector::open`] omits empty values on read-back.
     pub fn write_geojson(&self, path: &Path) -> Result<(), GisError> {
         validate_vector_layers(&self.layers, VectorExportDriver::GeoJson)?;
         write_vector_staged(&self.layers, path, VectorExportDriver::GeoJson)

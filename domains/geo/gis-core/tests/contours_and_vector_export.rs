@@ -3,7 +3,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use gis_core::gdal_native::{GdalDataType, GdalRuntime, RasterSpec};
+use gis_core::gdal_native::{
+    GdalDataType, GdalGeometry, GdalNativeError, GdalRuntime, OgrWkbGeometryType, RasterSpec,
+};
 use gis_core::{
     CalibratedGeoRaster, CrsInfo, GeoBounds, GeoFeature, GeoGeometry, GeoLayer, GeoVector, GisError,
 };
@@ -1353,5 +1355,175 @@ fn rejects_symlinked_destinations_and_parent_dirs_without_touching_targets() {
         dir_entry_names(tmp.path()),
         before_parent,
         "symlinked parent rejection left stray temp files behind"
+    );
+}
+
+#[test]
+fn add_geometry_rejects_incompatible_child_types_without_double_free() {
+    let rt = GdalRuntime::global().expect("init staged GDAL runtime");
+
+    // 1. Adding a Point to a Polygon must return Err without crashing or double-freeing.
+    let mut poly = rt
+        .create_geometry(OgrWkbGeometryType::Polygon)
+        .expect("create Polygon");
+    for i in 0..8 {
+        let pt = GdalGeometry::point_2d(rt, -121.735 + f64::from(i) * 0.001, 46.785)
+            .expect("create Point");
+        let err = poly
+            .add_geometry(pt)
+            .expect_err("adding Point to Polygon must fail");
+        assert!(
+            matches!(err, GdalNativeError::InvalidInput(_)),
+            "expected InvalidInput for Point -> Polygon, got {err:?}"
+        );
+    }
+
+    // 2. Adding a non-ring LineString to a Polygon must also fail (even though GDAL's
+    //    OGRLinearRing inherits OGRLineString::getGeometryType() == wkbLineString).
+    let non_ring_line = GdalGeometry::linestring_2d(
+        rt,
+        &[(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0), (0.0, 0.0)],
+    )
+    .expect("create LineString");
+    let err = poly
+        .add_geometry(non_ring_line)
+        .expect_err("adding non-ring LineString to Polygon must fail");
+    assert!(
+        matches!(err, GdalNativeError::InvalidInput(_)),
+        "expected InvalidInput for LineString -> Polygon, got {err:?}"
+    );
+
+    // 3. Other incompatible container/child and non-container combinations must fail cleanly.
+    let mut mls = rt
+        .create_geometry(OgrWkbGeometryType::MultiLineString)
+        .expect("create MultiLineString");
+    let pt_for_mls = GdalGeometry::point_2d(rt, 1.0, 2.0).expect("create Point");
+    assert!(matches!(
+        mls.add_geometry(pt_for_mls),
+        Err(GdalNativeError::InvalidInput(_))
+    ));
+    let ring_for_mls = rt
+        .create_geometry(OgrWkbGeometryType::LinearRing)
+        .expect("create LinearRing");
+    assert!(matches!(
+        mls.add_geometry(ring_for_mls),
+        Err(GdalNativeError::InvalidInput(_))
+    ));
+
+    let mut mpt = rt
+        .create_geometry(OgrWkbGeometryType::MultiPoint)
+        .expect("create MultiPoint");
+    let line_for_mpt =
+        GdalGeometry::linestring_2d(rt, &[(0.0, 0.0), (1.0, 1.0)]).expect("create LineString");
+    assert!(matches!(
+        mpt.add_geometry(line_for_mpt),
+        Err(GdalNativeError::InvalidInput(_))
+    ));
+
+    let mut mpoly = rt
+        .create_geometry(OgrWkbGeometryType::MultiPolygon)
+        .expect("create MultiPolygon");
+    let pt_for_mpoly = GdalGeometry::point_2d(rt, 3.0, 4.0).expect("create Point");
+    assert!(matches!(
+        mpoly.add_geometry(pt_for_mpoly),
+        Err(GdalNativeError::InvalidInput(_))
+    ));
+
+    let mut gc = rt
+        .create_geometry(OgrWkbGeometryType::GeometryCollection)
+        .expect("create GeometryCollection");
+    let ring_for_gc = rt
+        .create_geometry(OgrWkbGeometryType::LinearRing)
+        .expect("create LinearRing");
+    assert!(matches!(
+        gc.add_geometry(ring_for_gc),
+        Err(GdalNativeError::InvalidInput(_))
+    ));
+
+    let mut leaf_pt = GdalGeometry::point_2d(rt, 0.0, 0.0).expect("create leaf Point");
+    let child_pt = GdalGeometry::point_2d(rt, 1.0, 1.0).expect("create child Point");
+    assert!(matches!(
+        leaf_pt.add_geometry(child_pt),
+        Err(GdalNativeError::InvalidInput(_))
+    ));
+
+    let mut leaf_line =
+        GdalGeometry::linestring_2d(rt, &[(0.0, 0.0), (1.0, 1.0)]).expect("create leaf LineString");
+    let child_pt2 = GdalGeometry::point_2d(rt, 2.0, 2.0).expect("create child Point");
+    assert!(matches!(
+        leaf_line.add_geometry(child_pt2),
+        Err(GdalNativeError::InvalidInput(_))
+    ));
+
+    let mut leaf_ring = rt
+        .create_geometry(OgrWkbGeometryType::LinearRing)
+        .expect("create leaf LinearRing");
+    let child_pt3 = GdalGeometry::point_2d(rt, 3.0, 3.0).expect("create child Point");
+    assert!(matches!(
+        leaf_ring.add_geometry(child_pt3),
+        Err(GdalNativeError::InvalidInput(_))
+    ));
+
+    // 4. Valid additions into the same containers still succeed and serialize cleanly.
+    let mut ring = rt
+        .create_geometry(OgrWkbGeometryType::LinearRing)
+        .expect("create LinearRing");
+    for &(x, y) in &[
+        (0.0, 0.0),
+        (10.0, 0.0),
+        (10.0, 10.0),
+        (0.0, 10.0),
+        (0.0, 0.0),
+    ] {
+        ring.add_point_2d(x, y).expect("add ring vertex");
+    }
+    poly.add_geometry(ring)
+        .expect("adding LinearRing to Polygon must succeed");
+    assert!(
+        poly.to_wkt()
+            .expect("Polygon WKT")
+            .starts_with("POLYGON ((")
+    );
+
+    let ok_pt = GdalGeometry::point_2d(rt, 1.0, 2.0).expect("create Point");
+    mpt.add_geometry(ok_pt)
+        .expect("adding Point to MultiPoint must succeed");
+    assert!(
+        mpt.to_wkt()
+            .expect("MultiPoint WKT")
+            .starts_with("MULTIPOINT (")
+    );
+
+    let ok_ls =
+        GdalGeometry::linestring_2d(rt, &[(0.0, 0.0), (2.0, 3.0)]).expect("create LineString");
+    mls.add_geometry(ok_ls)
+        .expect("adding LineString to MultiLineString must succeed");
+    assert!(
+        mls.to_wkt()
+            .expect("MultiLineString WKT")
+            .starts_with("MULTILINESTRING (")
+    );
+
+    mpoly
+        .add_geometry(poly)
+        .expect("adding Polygon to MultiPolygon must succeed");
+    assert!(
+        mpoly
+            .to_wkt()
+            .expect("MultiPolygon WKT")
+            .starts_with("MULTIPOLYGON (")
+    );
+
+    let gc_pt = GdalGeometry::point_2d(rt, 5.0, 6.0).expect("create GC Point");
+    let gc_ls =
+        GdalGeometry::linestring_2d(rt, &[(0.0, 0.0), (5.0, 6.0)]).expect("create GC LineString");
+    gc.add_geometry(gc_pt)
+        .expect("adding Point to GeometryCollection must succeed");
+    gc.add_geometry(gc_ls)
+        .expect("adding LineString to GeometryCollection must succeed");
+    assert!(
+        gc.to_wkt()
+            .expect("GeometryCollection WKT")
+            .starts_with("GEOMETRYCOLLECTION (")
     );
 }
