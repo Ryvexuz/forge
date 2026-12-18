@@ -21,6 +21,8 @@ use crate::video::VideoFrame;
 
 mod resample;
 
+pub(crate) use resample::Pcm16StereoContext;
+
 pub const EXPECTED_AVUTIL_MAJOR: u32 = 61;
 pub const EXPECTED_AVCODEC_MAJOR: u32 = 63;
 pub const EXPECTED_AVFORMAT_MAJOR: u32 = 63;
