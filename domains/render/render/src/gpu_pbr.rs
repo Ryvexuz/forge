@@ -5,17 +5,42 @@ use crate::color::encode_srgb;
 use crate::framebuffer::Framebuffer;
 use crate::ibl::{BrdfLut, EnvMap};
 use crate::math::{Mat4, Vec3};
-use crate::pbr::{validate_pbr, AntiAlias, Coverage, PbrObject, PbrScene, RgbaTexture};
+use crate::pbr::{
+    AntiAlias, Coverage, PbrObject, PbrScene, RgbaTexture, blend_draw_order,
+    resolve_blended_display, validate_pbr,
+};
 use crate::post::HdrImage;
 use crate::raster::{LightSpace, RenderError};
 use bytemuck::{cast_slice, Pod, Zeroable};
 use gpu::{shared_context, GpuContext};
 use std::collections::HashMap;
 use std::num::NonZeroU64;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use wgpu::util::DeviceExt;
 
 const PBR_WGSL: &str = include_str!("../shaders/pbr.wgsl");
+
+/// Color format of a scene with `Coverage::Blend` surfaces. `Rgba32Float` is not blendable without an
+/// optional feature wgpu 24 does not expose, so blended scenes render to half floats on every adapter.
+const BLEND_HDR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
+/// Accumulated blend coverage, in the red channel.
+const BLEND_COVERAGE_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
+
+/// Pipelines for scenes with `Coverage::Blend` surfaces, built the first time such a scene is drawn.
+struct BlendPipelines {
+    /// `fs_hdr` into [`BLEND_HDR_FORMAT`], depth write on: the opaque and mask surfaces.
+    opaque_cull: wgpu::RenderPipeline,
+    opaque_nocull: wgpu::RenderPipeline,
+    /// `fs_hdr_blend`, `BlendState::ALPHA_BLENDING`, depth test on and depth write off.
+    blend_cull: wgpu::RenderPipeline,
+    blend_nocull: wgpu::RenderPipeline,
+}
+
+/// The extra target and pipelines `execute_pass` needs to draw blended surfaces.
+struct BlendPass<'a> {
+    coverage_view: &'a wgpu::TextureView,
+    pipelines: &'a BlendPipelines,
+}
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -78,6 +103,9 @@ pub struct GpuPbrRenderer {
     pipeline_hdr_cull: wgpu::RenderPipeline,
     pipeline_hdr_nocull: wgpu::RenderPipeline,
     pipeline_shadow: wgpu::RenderPipeline,
+    shader: wgpu::ShaderModule,
+    main_layout: wgpu::PipelineLayout,
+    blend_pipelines: OnceLock<BlendPipelines>,
     linear_repeat_sampler: wgpu::Sampler,
     default_white_srgb_view: wgpu::TextureView,
     default_white_linear_view: wgpu::TextureView,
@@ -267,6 +295,9 @@ impl GpuPbrRenderer {
             pipeline_hdr_cull,
             pipeline_hdr_nocull,
             pipeline_shadow,
+            shader,
+            main_layout,
+            blend_pipelines: OnceLock::new(),
             linear_repeat_sampler,
             default_white_srgb_view,
             default_white_linear_view,
@@ -306,6 +337,37 @@ impl GpuPbrRenderer {
         validate_pbr(scene)?;
         let (w, h) = validate_dimensions(width, height)?;
         let bg = scene.background_srgb & 0x00FF_FFFF;
+
+        if has_blend(scene) {
+            // Blending happens in linear radiance, so a blended scene renders HDR and is resolved
+            // on the CPU by the same rule as the software renderer.
+            let scale: u32 = match scene.aa {
+                AntiAlias::None => 1,
+                AntiAlias::Ssaa2 => 2,
+            };
+            let rw = width
+                .checked_mul(scale)
+                .ok_or_else(|| RenderError::Unsupported("SSAA2 dimensions overflow".into()))?;
+            let rh = height
+                .checked_mul(scale)
+                .ok_or_else(|| RenderError::Unsupported("SSAA2 dimensions overflow".into()))?;
+            let _ = validate_dimensions(rw, rh)?;
+            let layers = self.render_blend_layers(scene, camera, rw, rh)?;
+            let mut fb =
+                Framebuffer::new(w, h).map_err(|e| RenderError::Unsupported(e.to_string()))?;
+            resolve_blended_display(
+                &layers.radiance,
+                &layers.opaque,
+                &layers.coverage,
+                w,
+                h,
+                scale as usize,
+                bg,
+                scene.exposure,
+                fb.pixels_mut(),
+            );
+            return Ok(fb);
+        }
 
         match scene.aa {
             AntiAlias::None => {
@@ -391,7 +453,117 @@ impl GpuPbrRenderer {
             ));
         }
         let _ = validate_dimensions(width, height)?;
+        if has_blend(scene) {
+            return self
+                .render_blend_layers(scene, camera, width, height)
+                .map(BlendLayers::into_hdr);
+        }
         self.render_hdr_pass(scene, camera, width, height)
+    }
+
+    fn blend_pipelines(&self) -> &BlendPipelines {
+        self.blend_pipelines.get_or_init(|| {
+            let opaque = |cull, label| {
+                create_main_pipeline(
+                    &self.device,
+                    &self.main_layout,
+                    &self.shader,
+                    "fs_hdr",
+                    BLEND_HDR_FORMAT,
+                    cull,
+                    label,
+                )
+            };
+            let blend = |cull, label| {
+                create_blend_pipeline(&self.device, &self.main_layout, &self.shader, cull, label)
+            };
+            BlendPipelines {
+                opaque_cull: opaque(Some(wgpu::Face::Back), "pbr-blendscene-opaque-cull"),
+                opaque_nocull: opaque(None, "pbr-blendscene-opaque-nocull"),
+                blend_cull: blend(Some(wgpu::Face::Back), "pbr-blend-cull"),
+                blend_nocull: blend(None, "pbr-blend-nocull"),
+            }
+        })
+    }
+
+    /// Draws a scene with blended surfaces: opaque and mask surfaces first, then the blended
+    /// triangles back to front, into a half-float radiance target and a coverage target.
+    fn render_blend_layers(
+        &self,
+        scene: &PbrScene,
+        camera: &Camera,
+        width: u32,
+        height: u32,
+    ) -> Result<BlendLayers, RenderError> {
+        let pipelines = self.blend_pipelines();
+        let make_target = |format, label| {
+            self.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some(label),
+                size: wgpu::Extent3d {
+                    width,
+                    height,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+                view_formats: &[],
+            })
+        };
+        let color_tex = make_target(BLEND_HDR_FORMAT, "pbr-blendscene-target");
+        let coverage_tex = make_target(BLEND_COVERAGE_FORMAT, "pbr-blend-coverage");
+        let color_view = color_tex.create_view(&wgpu::TextureViewDescriptor::default());
+        let coverage_view = coverage_tex.create_view(&wgpu::TextureViewDescriptor::default());
+        let clear = wgpu::Color {
+            r: 0.0,
+            g: 0.0,
+            b: 0.0,
+            a: -2.0,
+        };
+        self.execute_pass(
+            scene,
+            camera,
+            width,
+            height,
+            &color_view,
+            clear,
+            &pipelines.opaque_cull,
+            &pipelines.opaque_nocull,
+            Some(BlendPass {
+                coverage_view: &coverage_view,
+                pipelines,
+            }),
+        );
+        let n = width as usize * height as usize;
+        let color_raw = self.readback_texture(&color_tex, width, height, 8);
+        let coverage_raw = self.readback_texture(&coverage_tex, width, height, 8);
+        let color: &[u16] = cast_slice(&color_raw);
+        let cov: &[u16] = cast_slice(&coverage_raw);
+        let mut layers = BlendLayers {
+            width: width as usize,
+            height: height as usize,
+            radiance: vec![[0.0; 3]; n],
+            opaque: vec![false; n],
+            coverage: vec![0.0; n],
+            depth: vec![f32::INFINITY; n],
+        };
+        for i in 0..n {
+            let off = i * 4;
+            let marker = f16_to_f32(color[off + 3]);
+            layers.radiance[i] = [
+                f16_to_f32(color[off]),
+                f16_to_f32(color[off + 1]),
+                f16_to_f32(color[off + 2]),
+            ];
+            layers.coverage[i] = f16_to_f32(cov[off]);
+            if marker >= -1.5 && marker.is_finite() {
+                layers.opaque[i] = true;
+                layers.depth[i] = marker;
+            }
+        }
+        Ok(layers)
     }
 
     fn render_srgb_pass(
@@ -428,6 +600,7 @@ impl GpuPbrRenderer {
             clear,
             &self.pipeline_srgb_cull,
             &self.pipeline_srgb_nocull,
+            None,
         );
         Ok(self.readback_texture(&color_tex, width, height, 4))
     }
@@ -460,6 +633,7 @@ impl GpuPbrRenderer {
             clear,
             &self.pipeline_hdr_cull,
             &self.pipeline_hdr_nocull,
+            None,
         );
 
         let w = width as usize;
@@ -516,6 +690,7 @@ impl GpuPbrRenderer {
         clear_color: wgpu::Color,
         cull_pipeline: &wgpu::RenderPipeline,
         nocull_pipeline: &wgpu::RenderPipeline,
+        blend: Option<BlendPass<'_>>,
     ) {
         let (env_view, lut_view) = self.ensure_ibl_views(scene);
         let to_light = scene.light.to_light.normalize_recip();
@@ -572,7 +747,7 @@ impl GpuPbrRenderer {
             rpass.set_pipeline(&self.pipeline_shadow);
             rpass.set_bind_group(0, &shadow_frame_bg, &[]);
             for obj in &prepared {
-                if !obj.casts_shadow || obj.index_count == 0 {
+                if !obj.casts_shadow || obj.blend || obj.index_count == 0 {
                     continue;
                 }
                 rpass.set_bind_group(1, &obj.shadow_bg, &[]);
@@ -623,7 +798,7 @@ impl GpuPbrRenderer {
                 occlusion_query_set: None,
             });
             for obj in &prepared {
-                if obj.index_count == 0 {
+                if obj.blend || obj.index_count == 0 {
                     continue;
                 }
                 let pipe = if obj.double_sided { nocull_pipeline } else { cull_pipeline };
@@ -636,8 +811,111 @@ impl GpuPbrRenderer {
             }
         }
 
+        if let Some(bp) = blend {
+            self.encode_blend_pass(
+                &mut encoder,
+                scene,
+                camera,
+                &prepared,
+                &frame_bg,
+                color_view,
+                &depth_view,
+                &bp,
+            );
+        }
+
         self.queue.submit(std::iter::once(encoder.finish()));
         self.device.poll(wgpu::Maintain::Wait);
+    }
+
+    /// Draws the `Coverage::Blend` triangles in [`blend_draw_order`], each run of consecutive
+    /// triangles from one object as one indexed draw, over the opaque color and depth.
+    #[allow(clippy::too_many_arguments)]
+    fn encode_blend_pass(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        scene: &PbrScene,
+        camera: &Camera,
+        prepared: &[PreparedObject],
+        frame_bg: &wgpu::BindGroup,
+        color_view: &wgpu::TextureView,
+        depth_view: &wgpu::TextureView,
+        bp: &BlendPass<'_>,
+    ) {
+        // Per object, its triangles in global draw order; and the runs that interleave objects.
+        let mut sorted: Vec<Vec<u32>> = vec![Vec::new(); prepared.len()];
+        let mut runs: Vec<(usize, u32, u32)> = Vec::new();
+        for (oi, ti) in blend_draw_order(scene.objects, camera.position, camera.forward()) {
+            let Some(tri) = prepared[oi].triangles[ti] else {
+                continue;
+            };
+            let first = (sorted[oi].len() / 3) as u32;
+            sorted[oi].extend_from_slice(&tri);
+            match runs.last_mut() {
+                Some((last, _, count)) if *last == oi => *count += 1,
+                _ => runs.push((oi, first, 1)),
+            }
+        }
+        let index_buffers: Vec<Option<wgpu::Buffer>> = sorted
+            .iter()
+            .map(|idx| {
+                (!idx.is_empty()).then(|| {
+                    self.device
+                        .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                            label: Some("pbr-blend-sorted-ib"),
+                            contents: cast_slice(idx),
+                            usage: wgpu::BufferUsages::INDEX,
+                        })
+                })
+            })
+            .collect();
+        let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("pbr-blend-pass"),
+            color_attachments: &[
+                Some(wgpu::RenderPassColorAttachment {
+                    view: color_view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: wgpu::StoreOp::Store,
+                    },
+                }),
+                Some(wgpu::RenderPassColorAttachment {
+                    view: bp.coverage_view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        store: wgpu::StoreOp::Store,
+                    },
+                }),
+            ],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: depth_view,
+                depth_ops: Some(wgpu::Operations {
+                    load: wgpu::LoadOp::Load,
+                    store: wgpu::StoreOp::Discard,
+                }),
+                stencil_ops: None,
+            }),
+            timestamp_writes: None,
+            occlusion_query_set: None,
+        });
+        for (oi, first, count) in runs {
+            let (obj, Some(ib)) = (&prepared[oi], &index_buffers[oi]) else {
+                continue;
+            };
+            let pipe = if obj.double_sided {
+                &bp.pipelines.blend_nocull
+            } else {
+                &bp.pipelines.blend_cull
+            };
+            rpass.set_pipeline(pipe);
+            rpass.set_bind_group(0, frame_bg, &[]);
+            rpass.set_bind_group(1, &obj.bg, &[]);
+            rpass.set_vertex_buffer(0, obj.vb.slice(..));
+            rpass.set_index_buffer(ib.slice(..), wgpu::IndexFormat::Uint32);
+            rpass.draw_indexed(first * 3..(first + count) * 3, 0, 0..1);
+        }
     }
 
     fn ensure_ibl_views(&self, scene: &PbrScene) -> (wgpu::TextureView, wgpu::TextureView) {
@@ -666,10 +944,10 @@ impl GpuPbrRenderer {
         let mut out = Vec::with_capacity(scene.objects.len());
 
         for obj in scene.objects {
-            let (vb, ib, index_count) = upload_mesh(&self.device, obj);
+            let (vb, ib, index_count, triangles) = upload_mesh(&self.device, obj);
             let cutoff = match obj.material.coverage {
                 Coverage::Mask { cutoff } => cutoff,
-                Coverage::Opaque | Coverage::BlendAsOpaque => -1.0,
+                Coverage::Opaque | Coverage::BlendAsOpaque | Coverage::Blend => -1.0,
             };
             let ubo = ObjectUniform {
                 model: transpose_mat4(&obj.model),
@@ -757,6 +1035,8 @@ impl GpuPbrRenderer {
                 shadow_bg,
                 double_sided: obj.material.double_sided,
                 casts_shadow: obj.casts_shadow,
+                blend: obj.material.coverage.is_blend(),
+                triangles,
             });
         }
         out
@@ -825,6 +1105,46 @@ struct PreparedObject {
     shadow_bg: wgpu::BindGroup,
     double_sided: bool,
     casts_shadow: bool,
+    /// `Coverage::Blend`: skipped by the shadow and opaque draws, drawn by the blend pass.
+    blend: bool,
+    /// For each source triangle, its three entries in `vb`; `None` when the upload dropped it.
+    triangles: Vec<Option<[u32; 3]>>,
+}
+
+/// A blended scene read back from the GPU: per pixel, the radiance (premultiplied over black where
+/// no opaque surface landed), whether an opaque or mask surface landed, the blend coverage and depth.
+struct BlendLayers {
+    width: usize,
+    height: usize,
+    radiance: Vec<[f32; 3]>,
+    opaque: Vec<bool>,
+    coverage: Vec<f32>,
+    depth: Vec<f32>,
+}
+
+impl BlendLayers {
+    /// The same layout `Renderer::render_pbr_hdr` returns for a blended scene.
+    fn into_hdr(self) -> HdrImage {
+        let n = self.radiance.len();
+        let mut hdr = HdrImage {
+            width: self.width,
+            height: self.height,
+            radiance: self.radiance,
+            covered: vec![false; n],
+            depth: self.depth,
+        };
+        for i in 0..n {
+            hdr.covered[i] = self.opaque[i] || self.coverage[i] > 0.0;
+            if !hdr.covered[i] {
+                hdr.radiance[i] = [0.0; 3];
+            }
+        }
+        hdr
+    }
+}
+
+fn has_blend(scene: &PbrScene) -> bool {
+    scene.objects.iter().any(|o| o.material.coverage.is_blend())
 }
 
 fn validate_dimensions(width: u32, height: u32) -> Result<(usize, usize), RenderError> {
@@ -949,9 +1269,71 @@ fn create_main_pipeline(
     })
 }
 
-fn upload_mesh(device: &wgpu::Device, obj: &PbrObject) -> (wgpu::Buffer, wgpu::Buffer, u32) {
+/// Source-over in linear radiance: `BlendState::ALPHA_BLENDING` on the radiance target with the alpha
+/// channel masked off (it carries the opaque depth marker), and on the coverage target. Depth is
+/// tested but not written.
+fn create_blend_pipeline(
+    device: &wgpu::Device,
+    layout: &wgpu::PipelineLayout,
+    shader: &wgpu::ShaderModule,
+    cull_mode: Option<wgpu::Face>,
+    label: &str,
+) -> wgpu::RenderPipeline {
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some(label),
+        layout: Some(layout),
+        vertex: wgpu::VertexState {
+            module: shader,
+            entry_point: Some("vs_main"),
+            buffers: &[vertex_layout()],
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+        },
+        fragment: Some(wgpu::FragmentState {
+            module: shader,
+            entry_point: Some("fs_hdr_blend"),
+            targets: &[
+                Some(wgpu::ColorTargetState {
+                    format: BLEND_HDR_FORMAT,
+                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::COLOR,
+                }),
+                Some(wgpu::ColorTargetState {
+                    format: BLEND_COVERAGE_FORMAT,
+                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                }),
+            ],
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+        }),
+        primitive: wgpu::PrimitiveState {
+            topology: wgpu::PrimitiveTopology::TriangleList,
+            strip_index_format: None,
+            front_face: wgpu::FrontFace::Ccw,
+            cull_mode,
+            unclipped_depth: false,
+            polygon_mode: wgpu::PolygonMode::Fill,
+            conservative: false,
+        },
+        depth_stencil: Some(wgpu::DepthStencilState {
+            format: wgpu::TextureFormat::Depth32Float,
+            depth_write_enabled: false,
+            depth_compare: wgpu::CompareFunction::Less,
+            stencil: wgpu::StencilState::default(),
+            bias: wgpu::DepthBiasState::default(),
+        }),
+        multisample: wgpu::MultisampleState::default(),
+        multiview: None,
+        cache: None,
+    })
+}
+
+fn upload_mesh(
+    device: &wgpu::Device,
+    obj: &PbrObject,
+) -> (wgpu::Buffer, wgpu::Buffer, u32, Vec<Option<[u32; 3]>>) {
     let mesh = obj.mesh;
     let has_uv = mesh.uvs.len() == mesh.positions.len();
+    let mut triangles: Vec<Option<[u32; 3]>> = Vec::with_capacity(mesh.triangles.len());
     let (vertices, indices): (Vec<GpuVertex>, Vec<u32>) = if mesh.normals.is_empty() {
         let mut verts = Vec::with_capacity(mesh.triangles.len() * 3);
         let mut idx = Vec::with_capacity(mesh.triangles.len() * 3);
@@ -962,6 +1344,7 @@ fn upload_mesh(device: &wgpu::Device, obj: &PbrObject) -> (wgpu::Buffer, wgpu::B
             let n = (p1 - p0).cross(p2 - p0);
             let len = n.length();
             if len <= 0.0 || !len.is_finite() {
+                triangles.push(None);
                 continue;
             }
             let n = n * (1.0 / len);
@@ -976,6 +1359,7 @@ fn upload_mesh(device: &wgpu::Device, obj: &PbrObject) -> (wgpu::Buffer, wgpu::B
                 });
             }
             idx.extend_from_slice(&[base, base + 1, base + 2]);
+            triangles.push(Some([base, base + 1, base + 2]));
         }
         (verts, idx)
     } else {
@@ -993,6 +1377,7 @@ fn upload_mesh(device: &wgpu::Device, obj: &PbrObject) -> (wgpu::Buffer, wgpu::B
         let mut idx = Vec::with_capacity(mesh.triangles.len() * 3);
         for t in &mesh.triangles {
             idx.extend_from_slice(t);
+            triangles.push(Some(*t));
         }
         (verts, idx)
     };
@@ -1010,7 +1395,7 @@ fn upload_mesh(device: &wgpu::Device, obj: &PbrObject) -> (wgpu::Buffer, wgpu::B
         contents: ib_data,
         usage: wgpu::BufferUsages::INDEX,
     });
-    (vb, ib, index_count)
+    (vb, ib, index_count, triangles)
 }
 
 fn upload_rgba_texture(
@@ -1135,7 +1520,11 @@ fn shadow_z_bounds(scene: &PbrScene, light_space: Option<&LightSpace>) -> (f32, 
     };
     let mut z_min = f32::INFINITY;
     let mut z_max = f32::NEG_INFINITY;
-    for obj in scene.objects.iter().filter(|o| o.casts_shadow) {
+    for obj in scene
+        .objects
+        .iter()
+        .filter(|o| o.casts_shadow && !o.material.coverage.is_blend())
+    {
         for &p in &obj.mesh.positions {
             let w = obj.model.transform_point3(p);
             let d = (w - ls.centre).dot(ls.forward);

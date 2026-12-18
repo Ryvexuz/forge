@@ -46,6 +46,8 @@ let ppm = fb.to_ppm();
 
 `Coverage::Mask { cutoff }` discards pixels below the cutoff. `Coverage::BlendAsOpaque` is drawn solid.
 
+`Coverage::Blend` is real alpha blending, on both `Renderer` and `GpuPbrRenderer`. Opaque and mask surfaces are drawn first. Then the blended triangles are drawn from back to front by the view-space depth of their centroids, and composited in linear radiance as `out = src * alpha + dst * (1 - alpha)`. Blended surfaces are depth-tested against the opaque ones but write no depth and cast no shadow. Where only blended surfaces land, `render_pbr` mixes the tone-mapped color with `background_srgb` by the accumulated alpha. `render_pbr_hdr` marks those pixels covered with infinite depth, and their radiance is premultiplied over black. On the GPU, a blended scene renders to half-float linear targets and is resolved on the CPU by the same rule. `render::load_gltf_with_blending` maps glTF `BLEND` materials to `Coverage::Blend`. `load_gltf` still maps them to `BlendAsOpaque`.
+
 Normals may be empty: the triangle's geometric normal is used. UVs may be empty: textures then sample (0, 0). `model` may rotate, translate and scale uniformly. A non-uniform scale skews normals, same as the Lambert path.
 
 ## glTF
