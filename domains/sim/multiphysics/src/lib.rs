@@ -2,10 +2,14 @@
 
 pub mod config;
 mod coupled;
+mod msh_study;
 pub mod solver;
 mod thermal_box;
 mod thermo_elastic;
 
+pub use msh_study::{
+    GmshThermoElasticBuilder, MshStudyError, MshSurfaceMechanicalBc, MshSurfaceThermalBc,
+};
 pub use thermal_box::{AxialRestraint, ThermalBox, ThermalStudy};
 pub use thermo_elastic::{CoupledThermoElasticProblem, ThermoElasticSolution};
 
