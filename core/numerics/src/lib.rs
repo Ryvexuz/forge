@@ -7,6 +7,7 @@ pub mod nedo;
 pub mod ode;
 pub mod optimize;
 pub mod sparse;
+pub mod sparse_eigen;
 pub mod tol;
 
 use core::fmt;
