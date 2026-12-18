@@ -4,6 +4,7 @@ mod cache;
 pub mod codec;
 pub mod graph;
 mod lock;
+mod refresh;
 mod sha256;
 mod store;
 mod watcher;
