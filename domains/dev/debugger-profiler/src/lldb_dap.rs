@@ -144,6 +144,157 @@ pub struct DapInitializeCapabilities {
     pub raw: JsonValue,
 }
 
+impl DapInitializeCapabilities {
+    fn raw_flag(&self, key: &str) -> bool {
+        self.raw
+            .get(key)
+            .and_then(JsonValue::as_bool)
+            .unwrap_or(false)
+    }
+
+    /// `supportsConditionalBreakpoints` from the adapter's `initialize` response.
+    pub fn supports_conditional_breakpoints(&self) -> bool {
+        self.raw_flag("supportsConditionalBreakpoints")
+    }
+
+    /// `supportsHitConditionalBreakpoints` from the adapter's `initialize` response.
+    pub fn supports_hit_conditional_breakpoints(&self) -> bool {
+        self.raw_flag("supportsHitConditionalBreakpoints")
+    }
+
+    /// `supportsLogPoints` from the adapter's `initialize` response.
+    pub fn supports_log_points(&self) -> bool {
+        self.raw_flag("supportsLogPoints")
+    }
+
+    /// `supportsFunctionBreakpoints` from the adapter's `initialize` response.
+    pub fn supports_function_breakpoints(&self) -> bool {
+        self.raw_flag("supportsFunctionBreakpoints")
+    }
+
+    /// `supportsSetVariable` from the adapter's `initialize` response.
+    pub fn supports_set_variable(&self) -> bool {
+        self.raw_flag("supportsSetVariable")
+    }
+}
+
+/// Maximum byte length accepted for breakpoint conditions, hit conditions, log messages,
+/// function names, variable names and values before any DAP traffic is sent.
+pub const DAP_MAX_ARGUMENT_BYTES: usize = 4096;
+
+/// One DAP `SourceBreakpoint` for [`LldbDapClient::set_source_breakpoints`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DapSourceBreakpoint {
+    /// 1-based source line; must be non-zero.
+    pub line: u32,
+    /// Optional 1-based column; must be non-zero when present.
+    pub column: Option<u32>,
+    /// Expression that must evaluate true for the breakpoint to stop (e.g. `i == 7`).
+    pub condition: Option<String>,
+    /// Adapter hit-count expression (e.g. `"3"` stops on the third hit).
+    pub hit_condition: Option<String>,
+    /// Logpoint message; `{expr}` segments are interpolated and the target does not stop.
+    pub log_message: Option<String>,
+}
+
+impl DapSourceBreakpoint {
+    /// A plain line breakpoint with no column, condition, hit condition or log message.
+    pub fn at_line(line: u32) -> Self {
+        Self {
+            line,
+            ..Self::default()
+        }
+    }
+}
+
+/// One DAP `FunctionBreakpoint` for [`LldbDapClient::set_function_breakpoints`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DapFunctionBreakpoint {
+    /// Function symbol name; must be non-empty.
+    pub name: String,
+    pub condition: Option<String>,
+    pub hit_condition: Option<String>,
+}
+
+impl DapFunctionBreakpoint {
+    /// An unconditional breakpoint on entry to `name`.
+    pub fn named(name: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            ..Self::default()
+        }
+    }
+}
+
+/// Result of a DAP `setVariable` request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DapSetVariableResult {
+    pub value: String,
+    pub var_type: Option<String>,
+    pub variables_reference: u64,
+}
+
+fn validate_dap_text(field: &str, value: &str) -> Result<(), LldbDapError> {
+    if value.is_empty() {
+        return Err(LldbDapError::Protocol(format!("{field} must not be empty")));
+    }
+    if value.contains('\0') {
+        return Err(LldbDapError::Protocol(format!(
+            "{field} must not contain NUL"
+        )));
+    }
+    if value.len() > DAP_MAX_ARGUMENT_BYTES {
+        return Err(LldbDapError::Protocol(format!(
+            "{field} exceeds {DAP_MAX_ARGUMENT_BYTES} bytes"
+        )));
+    }
+    Ok(())
+}
+
+fn insert_optional_text(
+    map: &mut BTreeMap<String, JsonValue>,
+    key: &str,
+    field: &str,
+    value: Option<&str>,
+) -> Result<(), LldbDapError> {
+    if let Some(value) = value {
+        validate_dap_text(field, value)?;
+        map.insert(key.to_string(), JsonValue::String(value.to_string()));
+    }
+    Ok(())
+}
+
+fn parse_dap_breakpoints(resp: &DapRawResponse) -> Result<Vec<DapBreakpoint>, LldbDapError> {
+    let arr = resp
+        .body
+        .get("breakpoints")
+        .and_then(JsonValue::as_array)
+        .ok_or_else(|| {
+            LldbDapError::Protocol(format!("{} response missing breakpoints", resp.command))
+        })?;
+    Ok(arr
+        .iter()
+        .map(|item| DapBreakpoint {
+            id: item.get("id").and_then(JsonValue::as_u64),
+            verified: item
+                .get("verified")
+                .and_then(JsonValue::as_bool)
+                .unwrap_or(false),
+            line: item.get("line").and_then(JsonValue::as_u64),
+            column: item.get("column").and_then(JsonValue::as_u64),
+            source_path: item
+                .get("source")
+                .and_then(|s| s.get("path"))
+                .and_then(JsonValue::as_str)
+                .map(|path| dap_path(path).to_owned()),
+            message: item
+                .get("message")
+                .and_then(JsonValue::as_str)
+                .map(str::to_string),
+        })
+        .collect())
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DapBreakpoint {
     pub id: Option<u64>,
@@ -542,6 +693,167 @@ impl LldbDapClient {
             });
         }
         Ok(out)
+    }
+
+    /// Replaces all breakpoints in `source_path` with `breakpoints` (DAP `setBreakpoints`),
+    /// including column, condition, hit-condition and logpoint fields.
+    ///
+    /// Every line (and column, when set) must be non-zero and every string non-empty,
+    /// NUL-free and at most [`DAP_MAX_ARGUMENT_BYTES`]; violations fail with
+    /// [`LldbDapError::Protocol`] before any DAP traffic is sent.
+    pub fn set_source_breakpoints(
+        &mut self,
+        source_path: &Path,
+        breakpoints: &[DapSourceBreakpoint],
+    ) -> Result<Vec<DapBreakpoint>, LldbDapError> {
+        let path = source_path.to_string_lossy();
+        validate_dap_text("source path", &path)?;
+        let mut bp_items = Vec::with_capacity(breakpoints.len());
+        for bp in breakpoints {
+            if bp.line == 0 {
+                return Err(LldbDapError::Protocol(
+                    "source breakpoint line must be non-zero".into(),
+                ));
+            }
+            let mut m = BTreeMap::new();
+            m.insert("line".to_string(), JsonValue::Int(i64::from(bp.line)));
+            if let Some(column) = bp.column {
+                if column == 0 {
+                    return Err(LldbDapError::Protocol(
+                        "source breakpoint column must be non-zero".into(),
+                    ));
+                }
+                m.insert("column".to_string(), JsonValue::Int(i64::from(column)));
+            }
+            insert_optional_text(
+                &mut m,
+                "condition",
+                "breakpoint condition",
+                bp.condition.as_deref(),
+            )?;
+            insert_optional_text(
+                &mut m,
+                "hitCondition",
+                "breakpoint hit condition",
+                bp.hit_condition.as_deref(),
+            )?;
+            insert_optional_text(
+                &mut m,
+                "logMessage",
+                "logpoint message",
+                bp.log_message.as_deref(),
+            )?;
+            bp_items.push(JsonValue::Object(m));
+        }
+
+        let mut source_obj = BTreeMap::new();
+        source_obj.insert(
+            "path".to_string(),
+            JsonValue::String(dap_path(&path).to_owned()),
+        );
+        let mut args = BTreeMap::new();
+        args.insert("source".to_string(), JsonValue::Object(source_obj));
+        args.insert("breakpoints".to_string(), JsonValue::Array(bp_items));
+
+        let seq = self.send_request("setBreakpoints", Some(JsonValue::Object(args)))?;
+        let resp = self.wait_for_response(seq, "setBreakpoints", self.timeout)?;
+        ensure_success(&resp)?;
+        parse_dap_breakpoints(&resp)
+    }
+
+    /// Replaces all function breakpoints with `breakpoints` (DAP `setFunctionBreakpoints`).
+    ///
+    /// Names must be non-empty; names and optional conditions must be NUL-free and at most
+    /// [`DAP_MAX_ARGUMENT_BYTES`]. Violations fail with [`LldbDapError::Protocol`] before any
+    /// DAP traffic is sent.
+    pub fn set_function_breakpoints(
+        &mut self,
+        breakpoints: &[DapFunctionBreakpoint],
+    ) -> Result<Vec<DapBreakpoint>, LldbDapError> {
+        let mut bp_items = Vec::with_capacity(breakpoints.len());
+        for bp in breakpoints {
+            validate_dap_text("function breakpoint name", &bp.name)?;
+            let mut m = BTreeMap::new();
+            m.insert("name".to_string(), JsonValue::String(bp.name.clone()));
+            insert_optional_text(
+                &mut m,
+                "condition",
+                "breakpoint condition",
+                bp.condition.as_deref(),
+            )?;
+            insert_optional_text(
+                &mut m,
+                "hitCondition",
+                "breakpoint hit condition",
+                bp.hit_condition.as_deref(),
+            )?;
+            bp_items.push(JsonValue::Object(m));
+        }
+        let mut args = BTreeMap::new();
+        args.insert("breakpoints".to_string(), JsonValue::Array(bp_items));
+
+        let seq = self.send_request("setFunctionBreakpoints", Some(JsonValue::Object(args)))?;
+        let resp = self.wait_for_response(seq, "setFunctionBreakpoints", self.timeout)?;
+        ensure_success(&resp)?;
+        parse_dap_breakpoints(&resp)
+    }
+
+    /// Assigns `value` to the variable `name` in container `variables_reference`
+    /// (DAP `setVariable`) while the target is stopped.
+    ///
+    /// `variables_reference` must be non-zero and `name`/`value` non-empty, NUL-free and at
+    /// most [`DAP_MAX_ARGUMENT_BYTES`]; violations fail with [`LldbDapError::Protocol`]
+    /// before any DAP traffic is sent. Adapter rejections (unknown variable, bad value)
+    /// return [`LldbDapError::AdapterError`] and leave the session usable.
+    pub fn set_variable(
+        &mut self,
+        variables_reference: u64,
+        name: &str,
+        value: &str,
+    ) -> Result<DapSetVariableResult, LldbDapError> {
+        if variables_reference == 0 {
+            return Err(LldbDapError::Protocol(
+                "setVariable variables_reference must be non-zero".into(),
+            ));
+        }
+        let variables_reference_json = i64::try_from(variables_reference).map_err(|_| {
+            LldbDapError::Protocol("setVariable variables_reference exceeds i64".into())
+        })?;
+        validate_dap_text("variable name", name)?;
+        validate_dap_text("variable value", value)?;
+
+        let mut args = BTreeMap::new();
+        args.insert(
+            "variablesReference".to_string(),
+            JsonValue::Int(variables_reference_json),
+        );
+        args.insert("name".to_string(), JsonValue::String(name.to_string()));
+        args.insert("value".to_string(), JsonValue::String(value.to_string()));
+
+        let seq = self.send_request("setVariable", Some(JsonValue::Object(args)))?;
+        let resp = self.wait_for_response(seq, "setVariable", self.timeout)?;
+        ensure_success(&resp)?;
+        let value = resp
+            .body
+            .get("value")
+            .and_then(JsonValue::as_str)
+            .ok_or_else(|| LldbDapError::Protocol("setVariable response missing value".into()))?
+            .to_string();
+        let var_type = resp
+            .body
+            .get("type")
+            .and_then(JsonValue::as_str)
+            .map(str::to_string);
+        let variables_reference = resp
+            .body
+            .get("variablesReference")
+            .and_then(JsonValue::as_u64)
+            .unwrap_or(0);
+        Ok(DapSetVariableResult {
+            value,
+            var_type,
+            variables_reference,
+        })
     }
 
     pub fn configuration_done(&mut self) -> Result<(), LldbDapError> {
