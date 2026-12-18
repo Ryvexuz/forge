@@ -272,3 +272,238 @@ pub fn apply_foot_ik(
         pelvis_offset_y: pelvis_shift_y,
     })
 }
+
+/// Configuration parameters for multi-bone FABRIK inverse kinematics.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FabrikConfig {
+    pub tolerance: f64,
+    pub max_iterations: usize,
+    pub pole_hint: Option<Vec3>,
+}
+
+impl Default for FabrikConfig {
+    fn default() -> Self {
+        Self {
+            tolerance: 1e-4,
+            max_iterations: 32,
+            pole_hint: None,
+        }
+    }
+}
+
+/// Result of solving a multi-bone chain with FABRIK inverse kinematics.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FabrikSolution {
+    pub positions: Vec<Vec3>,
+    pub iterations: usize,
+    pub end_error: f64,
+    pub converged: bool,
+    pub reachable: bool,
+}
+
+fn unit_dir_or_fallback(v: Vec3, fallback: Vec3) -> Vec3 {
+    v.try_normalize(1e-12).unwrap_or_else(|| {
+        fallback
+            .try_normalize(1e-12)
+            .unwrap_or(Vec3::new(0.0, 1.0, 0.0))
+    })
+}
+
+fn compute_bend_dir(axis: Vec3, pole_hint: Option<Vec3>) -> Vec3 {
+    let mut bend = match pole_hint {
+        Some(hint) => hint - axis * hint.dot(axis),
+        None => Vec3::ZERO,
+    };
+    if bend.length_sq() <= 1e-14 {
+        let fallback_axis = if axis.x.abs() < 0.9 {
+            Vec3::new(1.0, 0.0, 0.0)
+        } else {
+            Vec3::new(0.0, 0.0, 1.0)
+        };
+        bend = axis.cross(fallback_axis);
+    }
+    bend.try_normalize(1e-12)
+        .unwrap_or(Vec3::new(0.0, 0.0, 1.0))
+}
+
+fn project_to_pole_half_plane(positions: &mut [Vec3], root: Vec3, axis: Vec3, bend_dir: Vec3) {
+    let n = positions.len();
+    for pos in &mut positions[1..n - 1] {
+        let rel = *pos - root;
+        let along = axis * rel.dot(axis);
+        let perp = rel - along;
+        *pos = root + along + bend_dir * perp.length();
+    }
+}
+
+fn backward_pass(positions: &mut [Vec3], lengths: &[f64], root: Vec3, fallback_axis: Vec3) {
+    positions[0] = root;
+    for i in 0..lengths.len() {
+        let dir = unit_dir_or_fallback(positions[i + 1] - positions[i], fallback_axis);
+        positions[i + 1] = positions[i] + dir * lengths[i];
+    }
+}
+
+/// Solves a multi-bone chain toward `target` using Forward And Backward Reaching Inverse Kinematics.
+pub fn solve_fabrik_ik(
+    joints: &[Vec3],
+    target: Vec3,
+    config: FabrikConfig,
+) -> Result<FabrikSolution, AnimError> {
+    if joints.len() < 2 {
+        return Err(AnimError::InvalidInput(
+            "FABRIK requires at least 2 joints".into(),
+        ));
+    }
+    if joints.iter().any(|j| !j.is_finite()) || !target.is_finite() {
+        return Err(AnimError::NonFinite(
+            "FABRIK input contains non-finite coordinates".into(),
+        ));
+    }
+    if let Some(pole) = config.pole_hint
+        && !pole.is_finite()
+    {
+        return Err(AnimError::NonFinite(
+            "FABRIK pole hint contains non-finite coordinates".into(),
+        ));
+    }
+    if !config.tolerance.is_finite() {
+        return Err(AnimError::NonFinite(
+            "FABRIK tolerance must be finite".into(),
+        ));
+    }
+    if config.tolerance <= 0.0 {
+        return Err(AnimError::InvalidInput(
+            "FABRIK tolerance must be positive".into(),
+        ));
+    }
+    if config.max_iterations < 1 {
+        return Err(AnimError::InvalidInput(
+            "FABRIK max_iterations must be at least 1".into(),
+        ));
+    }
+
+    let n = joints.len();
+    let mut lengths = Vec::with_capacity(n - 1);
+    let mut total_length = 0.0;
+    for pair in joints.windows(2) {
+        let len = (pair[1] - pair[0]).length();
+        if !len.is_finite() {
+            return Err(AnimError::NonFinite(
+                "FABRIK bone length is non-finite".into(),
+            ));
+        }
+        if len <= 1e-12 {
+            return Err(AnimError::InvalidInput(
+                "FABRIK bone lengths must be positive".into(),
+            ));
+        }
+        lengths.push(len);
+        total_length += len;
+    }
+    if !total_length.is_finite() {
+        return Err(AnimError::NonFinite(
+            "FABRIK total chain length is non-finite".into(),
+        ));
+    }
+
+    let root = joints[0];
+    let to_target = target - root;
+    let target_dist = to_target.length();
+    if !target_dist.is_finite() {
+        return Err(AnimError::NonFinite(
+            "FABRIK target distance is non-finite".into(),
+        ));
+    }
+
+    // Unreachable target: stretch straight along root -> target preserving exact bone lengths.
+    if target_dist >= total_length {
+        let dir = unit_dir_or_fallback(to_target, Vec3::new(0.0, 1.0, 0.0));
+        let mut positions = Vec::with_capacity(n);
+        positions.push(root);
+        for &len in &lengths {
+            let next = *positions.last().unwrap_or(&root) + dir * len;
+            positions.push(next);
+        }
+        let end_error = (positions[n - 1] - target).length();
+        return Ok(FabrikSolution {
+            positions,
+            iterations: 0,
+            end_error,
+            converged: false,
+            reachable: false,
+        });
+    }
+
+    let axis = to_target
+        .try_normalize(1e-12)
+        .or_else(|| (joints[n - 1] - root).try_normalize(1e-12))
+        .or_else(|| (joints[1] - root).try_normalize(1e-12))
+        .unwrap_or(Vec3::new(0.0, 1.0, 0.0));
+
+    let mut positions = joints.to_vec();
+    if n >= 3 {
+        let bend_dir = compute_bend_dir(axis, config.pole_hint);
+        let mut adjusted = false;
+        if config.pole_hint.is_some() {
+            project_to_pole_half_plane(&mut positions, root, axis, bend_dir);
+            adjusted = true;
+        }
+        let max_perp = positions[1..n - 1]
+            .iter()
+            .map(|&p| {
+                let rel = p - root;
+                (rel - axis * rel.dot(axis)).length()
+            })
+            .fold(0.0_f64, f64::max);
+        if max_perp <= 1e-6 * total_length {
+            let ideal_height = 0.5
+                * (total_length * total_length - target_dist * target_dist)
+                    .max(0.0)
+                    .sqrt();
+            let arch = ideal_height
+                .min(0.35 * total_length)
+                .max(1e-4 * total_length);
+            let mut cum_len = 0.0;
+            for i in 1..n - 1 {
+                cum_len += lengths[i - 1];
+                let s = (cum_len / total_length).clamp(0.0, 1.0);
+                let weight = (s * std::f64::consts::PI).sin();
+                positions[i] = root + axis * (s * target_dist) + bend_dir * (weight * arch);
+            }
+            adjusted = true;
+        }
+        if adjusted {
+            backward_pass(&mut positions, &lengths, root, axis);
+        }
+    }
+
+    let mut end_error = (positions[n - 1] - target).length();
+    let mut iterations = 0;
+
+    if end_error > config.tolerance {
+        for iter in 1..=config.max_iterations {
+            positions[n - 1] = target;
+            for i in (0..n - 1).rev() {
+                let dir = unit_dir_or_fallback(positions[i] - positions[i + 1], -axis);
+                positions[i] = positions[i + 1] + dir * lengths[i];
+            }
+
+            backward_pass(&mut positions, &lengths, root, axis);
+
+            iterations = iter;
+            end_error = (positions[n - 1] - target).length();
+            if end_error <= config.tolerance {
+                break;
+            }
+        }
+    }
+
+    Ok(FabrikSolution {
+        positions,
+        iterations,
+        end_error,
+        converged: end_error <= config.tolerance,
+        reachable: true,
+    })
+}

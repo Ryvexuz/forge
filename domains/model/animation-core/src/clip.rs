@@ -254,3 +254,226 @@ fn parse_f64(s: &str) -> Result<f64, AnimError> {
     }
     Ok(val)
 }
+
+/// Keyframe interpolation mode matching glTF 2.0 animation samplers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InterpolationMode {
+    Linear,
+    Step,
+    CubicSpline,
+}
+
+/// Keyframe sample for cubic Hermite spline interpolation (`in_tangent`, `value`, `out_tangent`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CubicKey<T> {
+    pub in_tangent: T,
+    pub value: T,
+    pub out_tangent: T,
+}
+
+/// Typed keyframe channel carrying its interpolation mode and samples.
+#[derive(Debug, Clone, PartialEq)]
+pub enum TrackKeys<T> {
+    Linear(Vec<(f64, T)>),
+    Step(Vec<(f64, T)>),
+    CubicSpline(Vec<(f64, CubicKey<T>)>),
+}
+
+impl<T> TrackKeys<T> {
+    /// Returns the interpolation mode of this channel.
+    pub fn mode(&self) -> InterpolationMode {
+        match self {
+            Self::Linear(_) => InterpolationMode::Linear,
+            Self::Step(_) => InterpolationMode::Step,
+            Self::CubicSpline(_) => InterpolationMode::CubicSpline,
+        }
+    }
+
+    /// Returns `true` if this channel contains no keyframes.
+    pub fn is_empty(&self) -> bool {
+        match self {
+            Self::Linear(keys) | Self::Step(keys) => keys.is_empty(),
+            Self::CubicSpline(keys) => keys.is_empty(),
+        }
+    }
+
+    /// Returns the number of keyframes in this channel.
+    pub fn len(&self) -> usize {
+        match self {
+            Self::Linear(keys) | Self::Step(keys) => keys.len(),
+            Self::CubicSpline(keys) => keys.len(),
+        }
+    }
+}
+
+/// Named-joint TRS keyframe channels with per-channel interpolation modes.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SampledJointTrack {
+    pub joint_name: String,
+    pub translation: Option<TrackKeys<Vec3>>,
+    pub rotation: Option<TrackKeys<Quat>>,
+    pub scale: Option<TrackKeys<Vec3>>,
+}
+
+/// Skeletal animation clip preserving per-channel interpolation modes for glTF sampling.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SampledClip {
+    pub name: String,
+    pub duration: f64,
+    pub tracks: Vec<SampledJointTrack>,
+}
+
+impl SampledClip {
+    /// Samples the clip into a full pose using `skeleton.rest_pose()` for untracked or unmatched channels.
+    pub fn sample(&self, skeleton: &Skeleton, time: f64, looping: bool) -> Pose {
+        let mut pose = skeleton.rest_pose();
+        let t = if looping && self.duration > 0.0 {
+            let m = time.rem_euclid(self.duration);
+            if m == 0.0 && time > 0.0 { 0.0 } else { m }
+        } else {
+            time.clamp(0.0, self.duration.max(0.0))
+        };
+        let t = if t.is_finite() { t } else { 0.0 };
+
+        for track in &self.tracks {
+            let Some(joint_idx) = skeleton.joint_index(&track.joint_name) else {
+                continue;
+            };
+            let Some(local) = pose.locals.get_mut(joint_idx) else {
+                continue;
+            };
+            if let Some(keys) = &track.translation
+                && !keys.is_empty()
+            {
+                local.translation = sample_track_vec3(keys, t);
+            }
+            if let Some(keys) = &track.rotation
+                && !keys.is_empty()
+            {
+                local.rotation = sample_track_quat(keys, t);
+            }
+            if let Some(keys) = &track.scale
+                && !keys.is_empty()
+            {
+                local.scale = sample_track_vec3(keys, t);
+            }
+        }
+        pose
+    }
+}
+
+fn sample_track_vec3(keys: &TrackKeys<Vec3>, t: f64) -> Vec3 {
+    match keys {
+        TrackKeys::Linear(k) => sample_vec3(k, t),
+        TrackKeys::Step(k) => sample_step(k, t).unwrap_or(Vec3::ZERO),
+        TrackKeys::CubicSpline(k) => sample_cubic_hermite_vec3(k, t),
+    }
+}
+
+fn sample_track_quat(keys: &TrackKeys<Quat>, t: f64) -> Quat {
+    match keys {
+        TrackKeys::Linear(k) => sample_quat(k, t),
+        TrackKeys::Step(k) => sample_step(k, t).map_or(Quat::IDENTITY, Quat::normalized),
+        TrackKeys::CubicSpline(k) => sample_cubic_hermite_quat(k, t),
+    }
+}
+
+fn sample_step<T: Copy>(keys: &[(f64, T)], t: f64) -> Option<T> {
+    if keys.is_empty() {
+        return None;
+    }
+    if keys.len() == 1 || t <= keys[0].0 || t.is_nan() {
+        return Some(keys[0].1);
+    }
+    let last = keys[keys.len() - 1];
+    if t >= last.0 {
+        return Some(last.1);
+    }
+    let idx = keys.partition_point(|k| k.0 <= t).max(1);
+    Some(keys[idx - 1].1)
+}
+
+/// Evaluates a glTF 2.0 cubic Hermite spline for `Vec3` keyframes.
+///
+/// Returns `Vec3::ZERO` if `keys` is empty, clamps to endpoint values outside the key range,
+/// and evaluates:
+/// `p(u) = (2u^3 - 3u^2 + 1) * v0 + dt * (u^3 - 2u^2 + u) * out_tangent0 + (-2u^3 + 3u^2) * v1 + dt * (u^3 - u^2) * in_tangent1`.
+pub fn sample_cubic_hermite_vec3(keys: &[(f64, CubicKey<Vec3>)], t: f64) -> Vec3 {
+    if keys.is_empty() {
+        return Vec3::ZERO;
+    }
+    if keys.len() == 1 || t <= keys[0].0 || t.is_nan() {
+        return keys[0].1.value;
+    }
+    let last = keys[keys.len() - 1];
+    if t >= last.0 {
+        return last.1.value;
+    }
+    let idx = keys.partition_point(|k| k.0 <= t).max(1);
+    let (t0, k0) = keys[idx - 1];
+    if t == t0 {
+        return k0.value;
+    }
+    let (t1, k1) = keys[idx];
+    if t == t1 {
+        return k1.value;
+    }
+    let dt = t1 - t0;
+    if dt <= 0.0 {
+        return k0.value;
+    }
+    let u = (t - t0) / dt;
+    let u2 = u * u;
+    let u3 = u2 * u;
+    let h00 = 2.0 * u3 - 3.0 * u2 + 1.0;
+    let h10 = dt * (u3 - 2.0 * u2 + u);
+    let h01 = -2.0 * u3 + 3.0 * u2;
+    let h11 = dt * (u3 - u2);
+    k0.value * h00 + k0.out_tangent * h10 + k1.value * h01 + k1.in_tangent * h11
+}
+
+/// Evaluates a glTF 2.0 cubic Hermite spline for `Quat` keyframes component-wise in `(x, y, z, w)`
+/// and normalizes the result.
+///
+/// Falls back to `v0.normalized()` (or `Quat::IDENTITY` if `v0` is degenerate) when the interpolated
+/// quaternion has near-zero or non-finite length, and returns `Quat::IDENTITY` if `keys` is empty.
+pub fn sample_cubic_hermite_quat(keys: &[(f64, CubicKey<Quat>)], t: f64) -> Quat {
+    if keys.is_empty() {
+        return Quat::IDENTITY;
+    }
+    if keys.len() == 1 || t <= keys[0].0 || t.is_nan() {
+        return keys[0].1.value.normalized();
+    }
+    let last = keys[keys.len() - 1];
+    if t >= last.0 {
+        return last.1.value.normalized();
+    }
+    let idx = keys.partition_point(|k| k.0 <= t).max(1);
+    let (t0, k0) = keys[idx - 1];
+    if t == t0 {
+        return k0.value.normalized();
+    }
+    let (t1, k1) = keys[idx];
+    if t == t1 {
+        return k1.value.normalized();
+    }
+    let dt = t1 - t0;
+    if dt <= 0.0 {
+        return k0.value.normalized();
+    }
+    let u = (t - t0) / dt;
+    let u2 = u * u;
+    let u3 = u2 * u;
+    let h00 = 2.0 * u3 - 3.0 * u2 + 1.0;
+    let h10 = dt * (u3 - 2.0 * u2 + u);
+    let h01 = -2.0 * u3 + 3.0 * u2;
+    let h11 = dt * (u3 - u2);
+    let x = h00 * k0.value.x + h10 * k0.out_tangent.x + h01 * k1.value.x + h11 * k1.in_tangent.x;
+    let y = h00 * k0.value.y + h10 * k0.out_tangent.y + h01 * k1.value.y + h11 * k1.in_tangent.y;
+    let z = h00 * k0.value.z + h10 * k0.out_tangent.z + h01 * k1.value.z + h11 * k1.in_tangent.z;
+    let w = h00 * k0.value.w + h10 * k0.out_tangent.w + h01 * k1.value.w + h11 * k1.in_tangent.w;
+    Quat::new(x, y, z, w)
+        .0
+        .try_normalize(1e-12)
+        .map_or_else(|| k0.value.normalized(), Quat)
+}
