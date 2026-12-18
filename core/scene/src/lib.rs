@@ -18,4 +18,12 @@ pub mod transform;
 pub mod usd;
 #[cfg(feature = "openusd")]
 pub mod usd_backend;
+#[cfg(feature = "openusd")]
+pub mod usd_skel_eval;
 pub mod usd_write;
+
+#[cfg(feature = "openusd")]
+pub use crate::usd_skel_eval::{
+    SkinnedMeshResult, UsdSkelEvalOptions, UsdSkelMethod, evaluate_skinned_mesh,
+    evaluate_skinned_scene,
+};
