@@ -5,6 +5,7 @@ pub mod drawing;
 pub mod dxf;
 pub mod error;
 pub mod hlr;
+pub mod interference;
 pub mod math;
 pub mod regenerated;
 pub mod solver;
@@ -30,6 +31,9 @@ pub use dxf::{
 };
 pub use error::AsmError;
 pub use hlr::{DrawingProjector, HlrConfig, RustHybridHlrProjector, ViewProjectionResult};
+pub use interference::{
+    InterferenceOptions, InterferenceReport, PartInterference, check_occt_assembly_interference,
+};
 pub use math::{Mat3, Se3, Vec2, Vec3};
 pub use regenerated::{BrepPart, BrepPartSource, RegeneratedBrepDrawing, part_shape_from_session};
 pub use solver::{SolvedAssembly, SolverOptions, evaluate_mate_residuals, solve_assembly};
