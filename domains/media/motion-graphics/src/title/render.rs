@@ -99,6 +99,31 @@ fn letters(
     Ok(p)
 }
 
+fn paint_pixel(bg: &mut [u8; 4], fg: &[u8; 4]) {
+    use color::linear::{linear_to_srgb_f64, srgb_to_linear_f64};
+
+    if fg[3] == 0 {
+        return;
+    }
+    if fg[3] == 255 || bg[3] == 0 {
+        *bg = *fg;
+        return;
+    }
+
+    // Keep the weighted sum in f64 through sRGB encoding. An intermediate
+    // f32 rounding can move a channel across a half-code boundary.
+    let unit = |v| f64::from(v) / 255.;
+    let linear = |v| srgb_to_linear_f64(unit(v));
+    let src = unit(fg[3]);
+    let dst = unit(bg[3]) * (1. - src);
+    let alpha = src + dst;
+    for i in 0..3 {
+        let rgb = (linear(fg[i]) * src + linear(bg[i]) * dst) / alpha;
+        bg[i] = (linear_to_srgb_f64(rgb) * 255.).round() as u8;
+    }
+    bg[3] = (alpha * 255.).round() as u8;
+}
+
 impl Title {
     /// Use a 4:1 card in the lower left, keeping outer edges on chroma cells.
     fn card(&self, at: Time, width: u32, height: u32) -> Result<Option<Card>, String> {
@@ -202,6 +227,50 @@ impl Title {
             }
         }
         Ok(output)
+    }
+
+    /// Paint the card over tightly packed, straight sRGB8 RGBA in linear light.
+    /// Supply the absolute edit tick, including when rendering a subrange.
+    /// The instant must map exactly to a platform tick. On error all bytes
+    /// are unchanged. Canvas bounds are the same as for [`Self::frame`].
+    pub fn paint_rgba8(
+        &self,
+        edit_tick: u64,
+        ticks_per_second: u64,
+        width: u32,
+        height: u32,
+        rgba: &mut [u8],
+    ) -> Result<(), String> {
+        let len = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|pixels| pixels.checked_mul(4));
+        if len != Some(rgba.len()) {
+            return Err("invalid title RGBA buffer length".into());
+        }
+        if ticks_per_second == 0 {
+            return Err("expected a positive edit clock".into());
+        }
+        // The product of a u64 tick and the i64 clock always fits in i128.
+        let scaled = i128::from(edit_tick) * i128::from(timeline::time::TICKS_PER_SECOND);
+        let clock = i128::from(ticks_per_second);
+        if scaled % clock != 0 {
+            return Err("edit time needs fractional timeline ticks".into());
+        }
+        let at = Time(i64::try_from(scaled / clock).map_err(|_| "edit time out of range")?);
+        let Some(c) = self.card(at, width, height)? else {
+            return Ok(());
+        };
+
+        let (pixels, _) = rgba.as_chunks_mut::<4>();
+        let (card, _) = c.pixels.as_chunks::<4>();
+        for (y, row) in card.chunks_exact(c.w).enumerate() {
+            let start = (c.top + y) * width as usize + c.left;
+            let dst = &mut pixels[start..start + c.w];
+            for (bg, fg) in dst.iter_mut().zip(row) {
+                paint_pixel(bg, fg);
+            }
+        }
+        Ok(())
     }
 
     /// MovieQueue callback for limited BT.709 planes with sRGB transfer.
