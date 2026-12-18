@@ -16,6 +16,7 @@ pub use elasticity::{
     ElasticMaterial, TetElasticProblem, TetElasticSolution, ThermalStrainLoad, TractionFace,
     solve_cantilever_beam, solve_tet3d_elasticity, solve_tet3d_elasticity_general, von_mises,
 };
+pub use elasticity::{PressureLoadError, pressure_traction_faces};
 pub use mesh::{tet_det6, MeshError, TetMesh, Vec3};
 pub use modal::cantilever_fundamental_omega1;
 pub use msh_import::{
