@@ -49,6 +49,11 @@ impl MixerGraph {
         self.nodes.get(id).map(|n| n.kind)
     }
 
+    /// Source nodes feeding `id`, in edge insertion order (empty for unknown IDs).
+    pub(crate) fn incoming_of(&self, id: NodeId) -> &[NodeId] {
+        self.incoming.get(id).map_or(&[], Vec::as_slice)
+    }
+
     /// Adds a named node to the graph, rejecting duplicate or empty names.
     pub fn add_node(
         &mut self,
