@@ -21,9 +21,9 @@ use mediaio::{
     yuv::{YuvSpec, rgb_to_yuv_bt709_limited, yuv420_to_rgba8},
 };
 use nle::{
-    AudioMixer, Fade, FadeCurve, FileVariantDecoder, FileVariantSpec, MatroskaExportConfig,
-    MatroskaExportError, MatroskaStreamSink, NleTimeline, ProxyAssetRegistry, RenderedFrame,
-    ResolutionTier, StereoF32, StreamingPreview, StreamingRenderPipeline, TrackKind,
+    AudioMixer, Fade, FadeCurve, FileVariantDecoder, FileVariantSpec, FrameAudioSink,
+    MatroskaExportConfig, MatroskaExportError, MatroskaStreamSink, NleTimeline, ProxyAssetRegistry,
+    RenderedFrame, ResolutionTier, StereoF32, StreamingPreview, StreamingRenderPipeline, TrackKind,
     dissolve_srgb8,
 };
 use std::{
@@ -1213,4 +1213,674 @@ fn mid_render_abort_leaves_no_destination_or_staging_file() {
         dir_entries(&pipe_dir).is_empty(),
         "mid-render pipeline abort must leave no sibling staging temp file"
     );
+}
+
+fn write_source_mkv_at_fps(
+    path: &Path,
+    size: (u32, u32),
+    fps: u32,
+    base: u32,
+    frames: u32,
+) -> SourceClip {
+    let mut cfg = VideoStreamConfig::encode(VideoCodec::Ffv1, size.0, size.1, fps);
+    cfg.time_base = Rational::new(1, fps as i32);
+    cfg.color = Some(bt709_limited());
+    let mut writer = MediaStreamWriter::create_with_registry(
+        &CodecRegistry::royalty_free_only(),
+        path,
+        Some("matroska"),
+        Some(&cfg),
+        None,
+    )
+    .expect("create FFV1/Matroska source writer through royalty-free registry");
+    assert_eq!(
+        writer.video_backend(),
+        Some(CodecBackendId::FfmpegRoyaltyFree),
+        "source clip write must use FfmpegRoyaltyFree"
+    );
+
+    let mut rgba = Vec::with_capacity(frames as usize);
+    for i in 0..frames {
+        let mut frame = generate_yuv420_frame(size.0, size.1, base + i);
+        frame.pts = i64::from(i);
+        writer
+            .write_video_frame(&frame)
+            .expect("write FFV1 source frame");
+        rgba.push(yuv420_to_rgba8(&frame, YuvSpec::BT709_LIMITED).expect("source frame rgba"));
+    }
+    assert_eq!(writer.video_frames_written(), u64::from(frames));
+    writer.finish().expect("finish FFV1 source clip");
+
+    SourceClip {
+        path: path.to_path_buf(),
+        rgba,
+        base,
+    }
+}
+
+fn dummy_frame_at<'a>(
+    index: u64,
+    audio_first_sample: u64,
+    rgba: &'a [u8],
+    audio: &'a [StereoF32],
+) -> RenderedFrame<'a> {
+    RenderedFrame {
+        index,
+        tick: index * STEP,
+        width: SIZE.0,
+        height: SIZE.1,
+        rgba,
+        incoming: None,
+        outgoing: None,
+        transition: None,
+        audio_first_sample,
+        audio,
+    }
+}
+
+#[test]
+fn rejects_missing_mixer_and_mismatched_sample_rate_in_pipeline() {
+    let dir = TempDir::new("pipeline_audio_validation");
+    let clip_a = write_source_mkv(&dir.file("clip_a.mkv"), SIZE, BASE_A, SRC_FRAMES);
+
+    let mut tl = NleTimeline::new(TPS, u64::from(FPS), 2, 8);
+    let v1 = tl.add_track("V1").unwrap();
+    let a1 = tl.add_track_kind("a1", TrackKind::Audio).unwrap();
+    let src_len = u64::from(SRC_FRAMES) * STEP;
+    tl.add_clip(v1, ASSET_A, 0, 3 * STEP, 0, src_len).unwrap();
+    tl.add_clip(a1, AUDIO_MUSIC, 0, 3 * STEP, 0, 3 * STEP)
+        .unwrap();
+
+    let mut registry =
+        ProxyAssetRegistry::new(FileVariantDecoder::new(DecodeLimits::standard_4k()), FPS).unwrap();
+    registry.declare_from_timeline(&tl).unwrap();
+    let mut preview = StreamingPreview::new(registry, FPS, FULL_SIZE, SIZE, CACHE_BUDGET).unwrap();
+    preview
+        .relink_file(ASSET_A, ResolutionTier::Proxy720p, &clip_a.path)
+        .unwrap();
+
+    let make_mixer = |sample_rate: u32| {
+        let len = (3 * u64::from(sample_rate) / u64::from(FPS)) as usize;
+        let samples: Vec<StereoF32> = (0..len)
+            .map(|i| {
+                let t = i as f32 / sample_rate as f32;
+                [
+                    0.25 * (std::f32::consts::TAU * 440.0 * t).sin(),
+                    -0.25 * (std::f32::consts::TAU * 554.37 * t).cos(),
+                ]
+            })
+            .collect();
+        let mut sources = BTreeMap::new();
+        sources.insert(AUDIO_MUSIC, Arc::from(samples));
+        AudioMixer::from_timeline(
+            &tl,
+            sample_rate,
+            &sources,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+        )
+        .expect("build audio mixer")
+    };
+    let mixer_48k = make_mixer(48_000);
+    let mixer_44k = make_mixer(44_100);
+
+    // 1. No mixer (`None`) into an audio-enabled sink fails with MissingAudio.
+    {
+        let out_dir = dir.subdir("no_mixer");
+        let dest = out_dir.join("no_mixer.mkv");
+        let mut sink = MatroskaStreamSink::create(
+            &dest,
+            MatroskaExportConfig::new(SIZE.0, SIZE.1, FPS, Some(48_000)),
+        )
+        .expect("create audio-enabled sink");
+
+        let err = StreamingRenderPipeline::new(ResolutionTier::Proxy720p)
+            .render(&tl, &mut preview, None, &mut sink)
+            .expect_err("render without mixer into audio-enabled sink must fail");
+        let expected = MatroskaExportError::MissingAudio {
+            frame_index: 0,
+            sample_rate: 48_000,
+        };
+        assert_eq!(err, expected.to_string());
+        assert_eq!(sink.video_frames_written(), 0);
+        assert_eq!(sink.audio_samples_written(), 0);
+        assert!(
+            !dest.exists() && dir_entries(&out_dir).is_empty(),
+            "staging file must be cleaned up immediately on MissingAudio"
+        );
+        assert!(
+            matches!(sink.finish(), Err(MatroskaExportError::Aborted(_))),
+            "finish() on aborted sink must fail"
+        );
+        assert!(!dest.exists());
+        assert!(dir_entries(&out_dir).is_empty());
+    }
+
+    // 2. 44.1 kHz mixer into a 48 kHz sink fails with AudioBlockLengthMismatch.
+    {
+        let out_dir = dir.subdir("mixer_44k_sink_48k");
+        let dest = out_dir.join("mismatch_44_48.mkv");
+        let mut sink = MatroskaStreamSink::create(
+            &dest,
+            MatroskaExportConfig::new(SIZE.0, SIZE.1, FPS, Some(48_000)),
+        )
+        .expect("create 48 kHz sink");
+
+        let err = StreamingRenderPipeline::new(ResolutionTier::Proxy720p)
+            .render(&tl, &mut preview, Some(&mixer_44k), &mut sink)
+            .expect_err("44.1 kHz mixer into 48 kHz sink must fail");
+        let expected = MatroskaExportError::AudioBlockLengthMismatch {
+            frame_index: 0,
+            expected_min: 1_600,
+            expected_max: 1_600,
+            found: 1_470,
+            sample_rate: 48_000,
+            fps: FPS,
+        };
+        assert_eq!(err, expected.to_string());
+        assert_eq!(sink.video_frames_written(), 0);
+        assert_eq!(sink.audio_samples_written(), 0);
+        assert!(
+            !dest.exists() && dir_entries(&out_dir).is_empty(),
+            "staging file must be cleaned up immediately on 44.1k->48k mismatch"
+        );
+        assert!(matches!(
+            sink.finish(),
+            Err(MatroskaExportError::Aborted(_))
+        ));
+        assert!(!dest.exists());
+        assert!(dir_entries(&out_dir).is_empty());
+    }
+
+    // 3. 48 kHz mixer into a 44.1 kHz sink fails with AudioBlockLengthMismatch.
+    {
+        let out_dir = dir.subdir("mixer_48k_sink_44k");
+        let dest = out_dir.join("mismatch_48_44.mkv");
+        let mut sink = MatroskaStreamSink::create(
+            &dest,
+            MatroskaExportConfig::new(SIZE.0, SIZE.1, FPS, Some(44_100)),
+        )
+        .expect("create 44.1 kHz sink");
+
+        let err = StreamingRenderPipeline::new(ResolutionTier::Proxy720p)
+            .render(&tl, &mut preview, Some(&mixer_48k), &mut sink)
+            .expect_err("48 kHz mixer into 44.1 kHz sink must fail");
+        let expected = MatroskaExportError::AudioBlockLengthMismatch {
+            frame_index: 0,
+            expected_min: 1_470,
+            expected_max: 1_470,
+            found: 1_600,
+            sample_rate: 44_100,
+            fps: FPS,
+        };
+        assert_eq!(err, expected.to_string());
+        assert_eq!(sink.video_frames_written(), 0);
+        assert_eq!(sink.audio_samples_written(), 0);
+        assert!(
+            !dest.exists() && dir_entries(&out_dir).is_empty(),
+            "staging file must be cleaned up immediately on 48k->44.1k mismatch"
+        );
+        assert!(matches!(
+            sink.finish(),
+            Err(MatroskaExportError::Aborted(_))
+        ));
+        assert!(!dest.exists());
+        assert!(dir_entries(&out_dir).is_empty());
+    }
+
+    // 4. Subtle close-rate mismatch (44_112 Hz mixer into 44_100 Hz sink at 24 fps):
+    //    frame 0 passes per-frame bounds (1838 in 1837..=1838), then frame 1 fails
+    //    the cumulative sample-count check (3676 outside 3675..=3675) and cleans up staging.
+    {
+        const FPS_24: u32 = 24;
+        const TPS_24: u64 = 24_000;
+        const STEP_24: u64 = TPS_24 / FPS_24 as u64;
+        let clip_24 =
+            write_source_mkv_at_fps(&dir.file("clip_24.mkv"), SIZE, FPS_24, BASE_A, SRC_FRAMES);
+
+        let mut tl24 = NleTimeline::new(TPS_24, u64::from(FPS_24), 2, 8);
+        let v1_24 = tl24.add_track("V1").unwrap();
+        let a1_24 = tl24.add_track_kind("a1", TrackKind::Audio).unwrap();
+        tl24.add_clip(
+            v1_24,
+            ASSET_A,
+            0,
+            4 * STEP_24,
+            0,
+            u64::from(SRC_FRAMES) * STEP_24,
+        )
+        .unwrap();
+        tl24.add_clip(a1_24, AUDIO_MUSIC, 0, 4 * STEP_24, 0, 4 * STEP_24)
+            .unwrap();
+
+        let drift_rate = 44_112u32; // 44_112 / 24 == 1_838 samples/frame exact
+        let mut sources = BTreeMap::new();
+        sources.insert(AUDIO_MUSIC, Arc::from(vec![[0.1f32, -0.1]; 4 * 1_838]));
+        let drift_mixer = AudioMixer::from_timeline(
+            &tl24,
+            drift_rate,
+            &sources,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+        )
+        .expect("build 44_112 Hz mixer");
+
+        let mut reg24 =
+            ProxyAssetRegistry::new(FileVariantDecoder::new(DecodeLimits::standard_4k()), FPS_24)
+                .unwrap();
+        reg24.declare_from_timeline(&tl24).unwrap();
+        let mut prev24 =
+            StreamingPreview::new(reg24, FPS_24, FULL_SIZE, SIZE, CACHE_BUDGET).unwrap();
+        prev24
+            .relink_file(ASSET_A, ResolutionTier::Proxy720p, &clip_24.path)
+            .unwrap();
+
+        let out_dir = dir.subdir("subtle_rate_drift");
+        let dest = out_dir.join("drift_44112_44100.mkv");
+        let mut sink = MatroskaStreamSink::create(
+            &dest,
+            MatroskaExportConfig::new(SIZE.0, SIZE.1, FPS_24, Some(44_100)),
+        )
+        .expect("create 44.1 kHz @ 24 fps sink");
+
+        let err = StreamingRenderPipeline::new(ResolutionTier::Proxy720p)
+            .render(&tl24, &mut prev24, Some(&drift_mixer), &mut sink)
+            .expect_err(
+                "44_112 Hz mixer into 44_100 Hz sink at 24 fps must fail on cumulative drift",
+            );
+        let expected = MatroskaExportError::AudioSampleCountMismatch {
+            frame_index: 1,
+            expected_min: 3_675,
+            expected_max: 3_675,
+            found: 3_676,
+            sample_rate: 44_100,
+            fps: FPS_24,
+        };
+        assert_eq!(err, expected.to_string());
+        assert_eq!(sink.video_frames_written(), 1);
+        assert_eq!(sink.audio_samples_written(), 1_838);
+        assert!(
+            !dest.exists() && dir_entries(&out_dir).is_empty(),
+            "staging file must be cleaned up immediately on cumulative drift"
+        );
+        assert!(matches!(
+            sink.finish(),
+            Err(MatroskaExportError::Aborted(_))
+        ));
+        assert!(!dest.exists());
+        assert!(dir_entries(&out_dir).is_empty());
+    }
+}
+
+#[test]
+fn rejects_invalid_audio_blocks_and_offsets_via_direct_sink_api() {
+    let dir = TempDir::new("direct_sink_audio_validation");
+    let black = [0u8, 0, 0, 255].repeat((SIZE.0 * SIZE.1) as usize);
+    let silence_1600 = vec![[0.0f32, 0.0]; SAMPLES_PER_FRAME];
+
+    // 1a. Empty audio block on frame 0 via write_rendered_frame.
+    {
+        let out_dir = dir.subdir("empty_frame0");
+        let dest = out_dir.join("empty0.mkv");
+        let mut sink = MatroskaStreamSink::create(
+            &dest,
+            MatroskaExportConfig::new(SIZE.0, SIZE.1, FPS, Some(RATE)),
+        )
+        .expect("create sink");
+        let err = sink
+            .write_rendered_frame(&dummy_frame_at(0, 0, &black, &[]))
+            .expect_err("empty audio block must fail");
+        assert_eq!(
+            err,
+            MatroskaExportError::MissingAudio {
+                frame_index: 0,
+                sample_rate: RATE,
+            }
+        );
+        assert_eq!(sink.video_frames_written(), 0);
+        assert_eq!(sink.audio_samples_written(), 0);
+        assert!(!dest.exists() && dir_entries(&out_dir).is_empty());
+        assert!(matches!(
+            sink.finish(),
+            Err(MatroskaExportError::Aborted(_))
+        ));
+        assert!(!dest.exists() && dir_entries(&out_dir).is_empty());
+    }
+
+    // 1b. Empty audio block on frame 1 via FrameAudioSink::write_frame trait method.
+    {
+        let out_dir = dir.subdir("empty_frame1_trait");
+        let dest = out_dir.join("empty1.mkv");
+        let mut sink = MatroskaStreamSink::create(
+            &dest,
+            MatroskaExportConfig::new(SIZE.0, SIZE.1, FPS, Some(RATE)),
+        )
+        .expect("create sink");
+        FrameAudioSink::write_frame(&mut sink, &dummy_frame_at(0, 0, &black, &silence_1600))
+            .expect("frame 0 valid");
+        let err = FrameAudioSink::write_frame(
+            &mut sink,
+            &dummy_frame_at(1, SAMPLES_PER_FRAME as u64, &black, &[]),
+        )
+        .expect_err("empty audio block on frame 1 must fail");
+        assert_eq!(
+            err,
+            MatroskaExportError::MissingAudio {
+                frame_index: 1,
+                sample_rate: RATE,
+            }
+            .to_string()
+        );
+        assert_eq!(sink.video_frames_written(), 1);
+        assert_eq!(sink.audio_samples_written(), SAMPLES_PER_FRAME as u64);
+        assert!(!dest.exists() && dir_entries(&out_dir).is_empty());
+        assert!(matches!(
+            sink.finish(),
+            Err(MatroskaExportError::Aborted(_))
+        ));
+        assert!(!dest.exists() && dir_entries(&out_dir).is_empty());
+    }
+
+    // 2. Block size outside floor(rate/fps)..=ceil(rate/fps) for integer and non-integer rate/fps.
+    for (tag, fps, rate, expected_min, expected_max, bad_len) in [
+        (
+            "int_too_short",
+            30u32,
+            48_000u32,
+            1_600usize,
+            1_600usize,
+            1_599usize,
+        ),
+        ("int_too_long", 30, 48_000, 1_600, 1_600, 1_601),
+        ("frac_too_short", 24, 44_100, 1_837, 1_838, 1_836),
+        ("frac_too_long", 24, 44_100, 1_837, 1_838, 1_839),
+    ] {
+        let out_dir = dir.subdir(tag);
+        let dest = out_dir.join(format!("{tag}.mkv"));
+        let mut sink = MatroskaStreamSink::create(
+            &dest,
+            MatroskaExportConfig::new(SIZE.0, SIZE.1, fps, Some(rate)),
+        )
+        .expect("create sink");
+        let bad_audio = vec![[0.0f32, 0.0]; bad_len];
+        let err = sink
+            .write_rendered_frame(&dummy_frame_at(0, 0, &black, &bad_audio))
+            .expect_err("out-of-range block length must fail");
+        assert_eq!(
+            err,
+            MatroskaExportError::AudioBlockLengthMismatch {
+                frame_index: 0,
+                expected_min,
+                expected_max,
+                found: bad_len,
+                sample_rate: rate,
+                fps,
+            },
+            "{tag}"
+        );
+        assert_eq!(sink.video_frames_written(), 0, "{tag}");
+        assert_eq!(sink.audio_samples_written(), 0, "{tag}");
+        assert!(
+            !dest.exists() && dir_entries(&out_dir).is_empty(),
+            "{tag}: no destination or staging file may remain"
+        );
+        assert!(matches!(
+            sink.finish(),
+            Err(MatroskaExportError::Aborted(_))
+        ));
+        assert!(!dest.exists() && dir_entries(&out_dir).is_empty(), "{tag}");
+    }
+
+    // 3a. Non-zero audio_first_sample on frame 0.
+    {
+        let out_dir = dir.subdir("offset_nonzero_start");
+        let dest = out_dir.join("offset0.mkv");
+        let mut sink = MatroskaStreamSink::create(
+            &dest,
+            MatroskaExportConfig::new(SIZE.0, SIZE.1, FPS, Some(RATE)),
+        )
+        .expect("create sink");
+        let err = sink
+            .write_rendered_frame(&dummy_frame_at(0, 1_600, &black, &silence_1600))
+            .expect_err("non-zero initial audio_first_sample must fail");
+        assert_eq!(
+            err,
+            MatroskaExportError::AudioSampleOffsetMismatch {
+                frame_index: 0,
+                expected: 0,
+                found: 1_600,
+            }
+        );
+        assert_eq!(sink.video_frames_written(), 0);
+        assert_eq!(sink.audio_samples_written(), 0);
+        assert!(!dest.exists() && dir_entries(&out_dir).is_empty());
+        assert!(matches!(
+            sink.finish(),
+            Err(MatroskaExportError::Aborted(_))
+        ));
+        assert!(!dest.exists() && dir_entries(&out_dir).is_empty());
+    }
+
+    // 3b. audio_first_sample gap (+1) on frame 1 via write_rendered_frame, and
+    // 3c. audio_first_sample overlap (-1) on frame 1 via FrameAudioSink::write_frame.
+    for (tag, bad_offset, use_trait) in [
+        ("offset_gap", SAMPLES_PER_FRAME as u64 + 1, false),
+        ("offset_overlap_trait", SAMPLES_PER_FRAME as u64 - 1, true),
+    ] {
+        let out_dir = dir.subdir(tag);
+        let dest = out_dir.join(format!("{tag}.mkv"));
+        let mut sink = MatroskaStreamSink::create(
+            &dest,
+            MatroskaExportConfig::new(SIZE.0, SIZE.1, FPS, Some(RATE)),
+        )
+        .expect("create sink");
+        sink.write_rendered_frame(&dummy_frame_at(0, 0, &black, &silence_1600))
+            .expect("frame 0 valid");
+        let expected = MatroskaExportError::AudioSampleOffsetMismatch {
+            frame_index: 1,
+            expected: SAMPLES_PER_FRAME as u64,
+            found: bad_offset,
+        };
+        if use_trait {
+            let err = FrameAudioSink::write_frame(
+                &mut sink,
+                &dummy_frame_at(1, bad_offset, &black, &silence_1600),
+            )
+            .expect_err("discontinuous audio_first_sample must fail");
+            assert_eq!(err, expected.to_string(), "{tag}");
+        } else {
+            let err = sink
+                .write_rendered_frame(&dummy_frame_at(1, bad_offset, &black, &silence_1600))
+                .expect_err("discontinuous audio_first_sample must fail");
+            assert_eq!(err, expected, "{tag}");
+        }
+        assert_eq!(sink.video_frames_written(), 1, "{tag}");
+        assert_eq!(
+            sink.audio_samples_written(),
+            SAMPLES_PER_FRAME as u64,
+            "{tag}"
+        );
+        assert!(
+            !dest.exists() && dir_entries(&out_dir).is_empty(),
+            "{tag}: no destination or staging file may remain"
+        );
+        assert!(matches!(
+            sink.finish(),
+            Err(MatroskaExportError::Aborted(_))
+        ));
+        assert!(!dest.exists() && dir_entries(&out_dir).is_empty(), "{tag}");
+    }
+
+    // 4. Running-total drift exceeding 1 sample from frames * rate / fps (44_100 Hz @ 24 fps = 1837.5).
+    for (tag, block_len, expected_total, use_trait) in [
+        ("drift_overshoot", 1_838usize, 3_676u64, false),
+        ("drift_undershoot_trait", 1_837usize, 3_674u64, true),
+    ] {
+        let out_dir = dir.subdir(tag);
+        let dest = out_dir.join(format!("{tag}.mkv"));
+        let mut sink = MatroskaStreamSink::create(
+            &dest,
+            MatroskaExportConfig::new(SIZE.0, SIZE.1, 24, Some(44_100)),
+        )
+        .expect("create 44.1 kHz @ 24 fps sink");
+        let block = vec![[0.0f32, 0.0]; block_len];
+
+        // Frame 0 is valid (1837 or 1838 is in floor(1837.5)..=ceil(1837.5)).
+        sink.write_rendered_frame(&dummy_frame_at(0, 0, &black, &block))
+            .expect("frame 0 within floor..=ceil");
+
+        // Frame 1 repeats the same ceiling/floor length, drifting outside exact 2 * 44_100 / 24 = 3675.
+        let expected = MatroskaExportError::AudioSampleCountMismatch {
+            frame_index: 1,
+            expected_min: 3_675,
+            expected_max: 3_675,
+            found: expected_total,
+            sample_rate: 44_100,
+            fps: 24,
+        };
+        if use_trait {
+            let err = FrameAudioSink::write_frame(
+                &mut sink,
+                &dummy_frame_at(1, block_len as u64, &black, &block),
+            )
+            .expect_err("running-total drift must fail");
+            assert_eq!(err, expected.to_string(), "{tag}");
+        } else {
+            let err = sink
+                .write_rendered_frame(&dummy_frame_at(1, block_len as u64, &black, &block))
+                .expect_err("running-total drift must fail");
+            assert_eq!(err, expected, "{tag}");
+        }
+        assert_eq!(sink.video_frames_written(), 1, "{tag}");
+        assert_eq!(sink.audio_samples_written(), block_len as u64, "{tag}");
+        assert!(
+            !dest.exists() && dir_entries(&out_dir).is_empty(),
+            "{tag}: no destination or staging file may remain"
+        );
+        assert!(matches!(
+            sink.finish(),
+            Err(MatroskaExportError::Aborted(_))
+        ));
+        assert!(!dest.exists() && dir_entries(&out_dir).is_empty(), "{tag}");
+    }
+}
+
+#[test]
+fn streams_non_integer_audio_rate_full_and_partial_ranges_to_mkv() {
+    const FPS_24: u32 = 24;
+    const TPS_24: u64 = 24_000;
+    const STEP_24: u64 = TPS_24 / FPS_24 as u64;
+    const RATE_44K: u32 = 44_100; // 44_100 / 24 = 1837.5 samples/frame (alternates 1837 and 1838)
+    const EDIT_FRAMES: u64 = 6;
+
+    let dir = TempDir::new("non_integer_rate_e2e");
+    let clip_24 =
+        write_source_mkv_at_fps(&dir.file("clip_24.mkv"), SIZE, FPS_24, BASE_A, SRC_FRAMES);
+
+    let mut tl = NleTimeline::new(TPS_24, u64::from(FPS_24), 2, 8);
+    let v1 = tl.add_track("V1").unwrap();
+    let a1 = tl.add_track_kind("music", TrackKind::Audio).unwrap();
+    tl.add_clip(
+        v1,
+        ASSET_A,
+        0,
+        EDIT_FRAMES * STEP_24,
+        0,
+        u64::from(SRC_FRAMES) * STEP_24,
+    )
+    .unwrap();
+    tl.add_clip(
+        a1,
+        AUDIO_MUSIC,
+        0,
+        EDIT_FRAMES * STEP_24,
+        0,
+        EDIT_FRAMES * STEP_24,
+    )
+    .unwrap();
+
+    let total_samples = (EDIT_FRAMES * u64::from(RATE_44K) / u64::from(FPS_24)) as usize;
+    assert_eq!(total_samples, 11_025);
+    let samples: Vec<StereoF32> = (0..total_samples)
+        .map(|i| {
+            let t = i as f32 / RATE_44K as f32;
+            [
+                0.4 * (std::f32::consts::TAU * 440.0 * t).sin(),
+                -0.35 * (std::f32::consts::TAU * 660.0 * t).cos(),
+            ]
+        })
+        .collect();
+    let mut sources = BTreeMap::new();
+    sources.insert(AUDIO_MUSIC, Arc::from(samples));
+    let mixer =
+        AudioMixer::from_timeline(&tl, RATE_44K, &sources, &BTreeMap::new(), &BTreeMap::new())
+            .expect("build 44.1 kHz mixer");
+
+    let mut registry =
+        ProxyAssetRegistry::new(FileVariantDecoder::new(DecodeLimits::standard_4k()), FPS_24)
+            .unwrap();
+    registry.declare_from_timeline(&tl).unwrap();
+    let mut preview =
+        StreamingPreview::new(registry, FPS_24, FULL_SIZE, SIZE, CACHE_BUDGET).unwrap();
+    preview
+        .relink_file(ASSET_A, ResolutionTier::Proxy720p, &clip_24.path)
+        .unwrap();
+
+    let audio_at = |frame: u64| frame * u64::from(RATE_44K) / u64::from(FPS_24);
+
+    // Full 0..6 (11_025 samples), even-length odd-start 1..5 (7_350 samples), and
+    // odd-length odd-start 1..4 (5_513 samples == ceil(3 * 44_100 / 24), exercising +1 bound).
+    for (tag, range) in [
+        ("full_0_6", 0..6u64),
+        ("partial_1_5", 1..5u64),
+        ("partial_1_4_ceil_bound", 1..4u64),
+    ] {
+        let out_dir = dir.subdir(tag);
+        let dest = out_dir.join(format!("{tag}.mkv"));
+        let mut sink = MatroskaStreamSink::create(
+            &dest,
+            MatroskaExportConfig::new(SIZE.0, SIZE.1, FPS_24, Some(RATE_44K)),
+        )
+        .expect("create 44.1 kHz @ 24 fps sink");
+
+        let origin = audio_at(range.start);
+        let expected_audio_len = audio_at(range.end) - origin;
+        let expected_frames = range.end - range.start;
+
+        let render_report = StreamingRenderPipeline::new(ResolutionTier::Proxy720p)
+            .with_range(range.clone())
+            .render(&tl, &mut preview, Some(&mixer), &mut sink)
+            .unwrap_or_else(|e| panic!("{tag}: render failed: {e}"));
+        assert_eq!(render_report.frames, expected_frames, "{tag}");
+        assert_eq!(render_report.audio_samples, expected_audio_len, "{tag}");
+
+        let export_report = sink
+            .finish()
+            .unwrap_or_else(|e| panic!("{tag}: finish failed: {e}"));
+        assert_eq!(export_report.video_frames, expected_frames, "{tag}");
+        assert_eq!(export_report.audio_samples, expected_audio_len, "{tag}");
+        assert_eq!(export_report.audio_sample_rate, Some(RATE_44K), "{tag}");
+        assert_eq!(
+            dir_entries(&out_dir),
+            vec![dest.clone()],
+            "{tag}: no staging file left behind"
+        );
+
+        let (v_backend, v_codec, decoded_yuv) = read_all_video_frames(&dest);
+        assert_eq!(v_backend, CodecBackendId::FfmpegRoyaltyFree, "{tag}");
+        assert_eq!(v_codec, CodecId::Video(VideoCodec::Ffv1), "{tag}");
+        assert_eq!(decoded_yuv.len(), expected_frames as usize, "{tag}");
+
+        let (a_backend, a_codec, a_rate, decoded_pcm) = read_all_stereo_pcm16(&dest);
+        assert_eq!(a_backend, CodecBackendId::FfmpegRoyaltyFree, "{tag}");
+        assert_eq!(a_codec, CodecId::Audio(AudioCodec::Flac), "{tag}");
+        assert_eq!(a_rate, RATE_44K, "{tag}");
+        let (expected_pcm, mix_stats) = mixer.mix_pcm16(origin, expected_audio_len as usize);
+        assert_eq!(mix_stats.clipped, 0, "{tag}");
+        assert_eq!(mix_stats.non_finite, 0, "{tag}");
+        assert_eq!(
+            decoded_pcm, expected_pcm,
+            "{tag}: decoded 44.1 kHz FLAC PCM16 must match mixer exactly"
+        );
+    }
 }
