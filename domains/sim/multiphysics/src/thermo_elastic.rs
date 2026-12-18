@@ -13,7 +13,8 @@
 //! [`ThermalBox`](crate::ThermalBox) and the thermal solver are untouched.
 
 use crate::{
-    CoupledThermalProblem, EnergyBalance, MultiPhysicsError, ThermalGeometry, ThermalSolution,
+    CoupledThermalProblem, EnergyBalance, MultiPhysicsConfig, MultiPhysicsError, ThermalGeometry,
+    ThermalSolution,
 };
 use fem::{
     ElasticMaterial, FemConfig, SolverError, TetElasticProblem, TetElasticSolution, TetMesh,
@@ -41,6 +42,41 @@ pub struct ThermoElasticSolution {
     pub reference_k: f64,
     pub thermal_energy: EnergyBalance,
     pub elastic: TetElasticSolution,
+}
+
+/// Peaks of one step of [`CoupledThermoElasticProblem::solve_transient`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ThermoElasticTransientStep {
+    pub time_s: f64,
+    /// Highest and lowest nodal temperature, K.
+    pub peak_temperature_k: f64,
+    pub min_temperature_k: f64,
+    /// Largest nodal displacement magnitude, m.
+    pub peak_displacement_m: f64,
+    /// Largest element von Mises stress, Pa.
+    pub peak_von_mises_pa: f64,
+    /// Largest magnitude of any element Cauchy stress component, Pa.
+    pub peak_abs_stress_pa: f64,
+    /// Thermal energy balance of the step (includes heat storage).
+    pub thermal_energy: EnergyBalance,
+}
+
+/// Quasi-static thermo-elastic response along a backward-Euler thermal
+/// transient, with the envelope over all steps.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ThermoElasticTransientHistory {
+    /// One entry per thermal step, in time order.
+    pub steps: Vec<ThermoElasticTransientStep>,
+    /// Envelope maxima over all steps and the time each first occurred.
+    pub peak_temperature_k: f64,
+    pub peak_temperature_time_s: f64,
+    pub peak_displacement_m: f64,
+    pub peak_displacement_time_s: f64,
+    pub peak_von_mises_pa: f64,
+    pub peak_von_mises_time_s: f64,
+    pub peak_abs_stress_pa: f64,
+    /// Full solution at the last step.
+    pub final_solution: ThermoElasticSolution,
 }
 
 fn invalid(msg: &'static str) -> MultiPhysicsError {
@@ -200,6 +236,88 @@ impl CoupledThermoElasticProblem {
             reference_k: self.reference_k,
             thermal_energy: thermal.energy,
             elastic,
+        })
+    }
+
+    /// Steps `thermal` with
+    /// [`CoupledThermalProblem::solve_transient`] from `initial_k` and solves
+    /// the quasi-static elastic problem at every step (inertia neglected),
+    /// recording per-step and envelope peaks.
+    ///
+    /// `thermal` must have the same tet mesh and element material map this
+    /// problem was built from. Thermal and elastic input errors fail closed
+    /// as in the underlying solvers.
+    pub fn solve_transient(
+        &self,
+        thermal: &CoupledThermalProblem,
+        limits: &MultiPhysicsConfig,
+        cfg: &FemConfig,
+        initial_k: &[f64],
+        dt_s: f64,
+        steps: usize,
+    ) -> Result<ThermoElasticTransientHistory, MultiPhysicsError> {
+        match thermal.geometry() {
+            ThermalGeometry::Tet(mesh) if *mesh == self.mesh => {}
+            _ => {
+                return Err(invalid(
+                    "thermal problem mesh differs from the elastic mesh",
+                ));
+            }
+        }
+        if thermal.element_material() != self.element_material.as_slice() {
+            return Err(invalid(
+                "thermal element material map differs from the elastic one",
+            ));
+        }
+        let states = thermal.solve_transient(limits, initial_k, dt_s, steps)?;
+        let mut out = Vec::with_capacity(states.len());
+        let mut last = None;
+        for state in &states {
+            let sol = self.solve(state, cfg)?;
+            let temps = &sol.temperatures_k;
+            let el = &sol.elastic;
+            out.push(ThermoElasticTransientStep {
+                time_s: state.time_s,
+                peak_temperature_k: temps.iter().copied().fold(f64::NEG_INFINITY, f64::max),
+                min_temperature_k: temps.iter().copied().fold(f64::INFINITY, f64::min),
+                peak_displacement_m: (0..self.mesh.nodes.len())
+                    .map(|n| el.displacement(n).length())
+                    .fold(0.0, f64::max),
+                peak_von_mises_pa: el.element_von_mises_pa.iter().copied().fold(0.0, f64::max),
+                peak_abs_stress_pa: el
+                    .element_stress_pa
+                    .iter()
+                    .flatten()
+                    .map(|c| c.abs())
+                    .fold(0.0, f64::max),
+                thermal_energy: state.energy,
+            });
+            last = Some(sol);
+        }
+        let final_solution = last.ok_or(invalid("transient produced no steps"))?;
+        let envelope = |key: fn(&ThermoElasticTransientStep) -> f64| {
+            out.iter().fold((f64::NEG_INFINITY, 0.0), |(best, t), s| {
+                if key(s) > best {
+                    (key(s), s.time_s)
+                } else {
+                    (best, t)
+                }
+            })
+        };
+        let (peak_temperature_k, peak_temperature_time_s) = envelope(|s| s.peak_temperature_k);
+        let (peak_displacement_m, peak_displacement_time_s) = envelope(|s| s.peak_displacement_m);
+        let (peak_von_mises_pa, peak_von_mises_time_s) = envelope(|s| s.peak_von_mises_pa);
+        let (peak_abs_stress_pa, _) = envelope(|s| s.peak_abs_stress_pa);
+        Ok(ThermoElasticTransientHistory {
+            steps: out,
+            peak_temperature_k,
+            peak_temperature_time_s,
+            peak_displacement_m,
+            peak_displacement_time_s,
+            peak_von_mises_pa,
+            peak_von_mises_time_s,
+            peak_abs_stress_pa,
+            final_solution,
         })
     }
 }
