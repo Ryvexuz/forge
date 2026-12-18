@@ -333,6 +333,7 @@ impl SampledClip {
         } else {
             time.clamp(0.0, self.duration.max(0.0))
         };
+        let t = if t.is_finite() { t } else { 0.0 };
 
         for track in &self.tracks {
             let Some(joint_idx) = skeleton.joint_index(&track.joint_name) else {

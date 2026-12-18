@@ -1188,3 +1188,65 @@ fn fabrik_ik_converges_preserves_lengths_and_validates() {
         Err(AnimError::InvalidInput(_))
     ));
 }
+
+#[test]
+fn sampled_clip_linear_handles_non_finite_times() {
+    let skeleton = simple_two_joint_skeleton();
+    let p0 = Vec3::new(0.0, 1.0, 2.0);
+    let p1 = Vec3::new(3.0, -1.0, 4.0);
+    let p2 = Vec3::new(-2.0, 5.0, 0.5);
+    let r0 = Quat::IDENTITY;
+    let r1 = Quat::from_axis_angle(Vec3::new(0.0, 1.0, 0.0), 0.8);
+    let r2 = Quat::from_axis_angle(Vec3::new(1.0, 0.0, 0.0), -0.6);
+    let s0 = Vec3::new(1.0, 1.0, 1.0);
+    let s1 = Vec3::new(1.5, 0.5, 2.0);
+    let s2 = Vec3::new(0.75, 1.25, 1.0);
+
+    let clip = SampledClip {
+        name: "linear_non_finite".into(),
+        duration: 2.0,
+        tracks: vec![SampledJointTrack {
+            joint_name: "root".into(),
+            translation: Some(TrackKeys::Linear(vec![(0.0, p0), (1.0, p1), (2.0, p2)])),
+            rotation: Some(TrackKeys::Linear(vec![(0.0, r0), (1.0, r1), (2.0, r2)])),
+            scale: Some(TrackKeys::Linear(vec![(0.0, s0), (1.0, s1), (2.0, s2)])),
+        }],
+    };
+
+    for (time, looping) in [
+        (f64::NAN, false),
+        (f64::NAN, true),
+        (f64::INFINITY, true),
+        (f64::NEG_INFINITY, true),
+        (f64::INFINITY, false),
+        (f64::NEG_INFINITY, false),
+    ] {
+        let pose = clip.sample(&skeleton, time, looping);
+        let root = pose.locals[0];
+        assert!(
+            root.translation.is_finite(),
+            "non-finite translation for time={time}, looping={looping}"
+        );
+        assert!(
+            root.rotation.is_finite() && (root.rotation.length() - 1.0).abs() < 1e-12,
+            "invalid rotation for time={time}, looping={looping}"
+        );
+        assert!(
+            root.scale.is_finite(),
+            "non-finite scale for time={time}, looping={looping}"
+        );
+    }
+
+    // NaN and ±Inf (when looping) normalize to t = 0.0.
+    for (time, looping) in [
+        (f64::NAN, false),
+        (f64::NAN, true),
+        (f64::INFINITY, true),
+        (f64::NEG_INFINITY, true),
+    ] {
+        let pose = clip.sample(&skeleton, time, looping);
+        assert_eq!(pose.locals[0].translation, p0);
+        assert_quat_close(pose.locals[0].rotation, r0, 1e-12, "non-finite rot");
+        assert_eq!(pose.locals[0].scale, s0);
+    }
+}
