@@ -11,10 +11,14 @@ pub use msh_study::{
     GmshThermoElasticBuilder, MshStudyError, MshSurfaceMechanicalBc, MshSurfaceThermalBc,
 };
 pub use thermal_box::{AxialRestraint, ThermalBox, ThermalStudy};
-pub use thermo_elastic::{CoupledThermoElasticProblem, ThermoElasticSolution};
+pub use thermo_elastic::{
+    CoupledThermoElasticProblem, ThermoElasticSolution, ThermoElasticTransientHistory,
+    ThermoElasticTransientStep,
+};
 
 pub use coupled::{
-    BoundaryFace, ConvectiveFace, CoupledThermalProblem, EnergyBalance, ThermalGeometry,
+    BoundaryFace, ConvectiveFace, CoupledThermalProblem, EnergyBalance, NonlinearThermalOptions,
+    NonlinearThermalSolution, RadiativeFace, STEFAN_BOLTZMANN_W_M2_K4, ThermalGeometry,
     ThermalMaterial, ThermalSolution, WallCoupling, WallHeatFlux,
 };
 

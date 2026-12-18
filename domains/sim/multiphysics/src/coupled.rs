@@ -28,6 +28,12 @@ use crate::{MultiPhysicsConfig, MultiPhysicsError};
 use fem::{CsrBuilder, SolverError, TetMesh, Vec3, tet_det6};
 use std::collections::BTreeMap;
 
+#[path = "radiation.rs"]
+mod radiation;
+pub use radiation::{
+    NonlinearThermalOptions, NonlinearThermalSolution, RadiativeFace, STEFAN_BOLTZMANN_W_M2_K4,
+};
+
 /// Material constants. Density and specific heat are used only by
 /// [`CoupledThermalProblem::solve_transient`] and
 /// [`CoupledThermalProblem::stored_energy_j`].
@@ -103,9 +109,13 @@ pub struct EnergyBalance {
     pub convection_w: f64,
     pub prescribed_flux_w: f64,
     pub wall_flux_w: f64,
+    /// Net Stefan-Boltzmann exchange into the solid. Zero unless the problem
+    /// has radiative faces and was solved with
+    /// [`CoupledThermalProblem::solve_steady_nonlinear`].
+    pub radiation_w: f64,
     /// Rate of increase of stored heat. Zero for steady solves.
     pub storage_rate_w: f64,
-    /// `source + dirichlet + convection + flux + wall - storage`.
+    /// `source + dirichlet + convection + flux + wall + radiation - storage`.
     pub residual_w: f64,
     /// `|residual|` over the sum of the magnitudes of all terms.
     pub relative_residual: f64,
@@ -141,6 +151,7 @@ pub struct CoupledThermalProblem {
     fluxes: Vec<(BoundaryFace, f64)>,
     convection: Vec<ConvectiveFace>,
     walls: Vec<WallHeatFlux>,
+    radiation: Vec<RadiativeFace>,
 }
 
 struct Element {
@@ -213,6 +224,7 @@ impl CoupledThermalProblem {
             fluxes: Vec::new(),
             convection: Vec::new(),
             walls: Vec::new(),
+            radiation: Vec::new(),
         }
     }
 
@@ -589,6 +601,16 @@ impl CoupledThermalProblem {
     /// Every connected part of the mesh needs a fixed node or a face with
     /// `h > 0`, or the steady problem has no unique solution.
     fn check_anchored(&self, asm: &Assembly) -> Result<(), MultiPhysicsError> {
+        self.check_anchored_with(asm, &[])
+    }
+
+    /// [`Self::check_anchored`] with `extra` nodes also counted as anchors
+    /// (radiative faces, whose tangent `4 eps sigma T^3` is positive).
+    fn check_anchored_with(
+        &self,
+        asm: &Assembly,
+        extra: &[usize],
+    ) -> Result<(), MultiPhysicsError> {
         let n = asm.load.len();
         let mut parent: Vec<usize> = (0..n).collect();
         fn root(parent: &mut [usize], mut i: usize) -> usize {
@@ -605,13 +627,18 @@ impl CoupledThermalProblem {
             }
         }
         let mut anchored = vec![false; n];
-        let anchors = self.fixed.iter().map(|&(node, _)| node).chain(
-            self.convection
-                .iter()
-                .zip(&asm.convection)
-                .filter(|(c, _)| c.h_w_m2_k > 0.0)
-                .map(|(_, (nodes, _))| nodes[0]),
-        );
+        let anchors = self
+            .fixed
+            .iter()
+            .map(|&(node, _)| node)
+            .chain(
+                self.convection
+                    .iter()
+                    .zip(&asm.convection)
+                    .filter(|(c, _)| c.h_w_m2_k > 0.0)
+                    .map(|(_, (nodes, _))| nodes[0]),
+            )
+            .chain(extra.iter().copied());
         for node in anchors.collect::<Vec<_>>() {
             let r = root(&mut parent, node);
             anchored[r] = true;
@@ -631,6 +658,20 @@ impl CoupledThermalProblem {
         temps: Vec<f64>,
         dirichlet_heat_in_w: Vec<f64>,
         storage_rate_w: f64,
+    ) -> ThermalSolution {
+        self.post_with_radiation(asm, time_s, temps, dirichlet_heat_in_w, storage_rate_w, &[])
+    }
+
+    /// [`Self::post`] with the net heat into the solid through each radiative
+    /// face, which enters the energy balance as `radiation_w`.
+    fn post_with_radiation(
+        &self,
+        asm: &Assembly,
+        time_s: f64,
+        temps: Vec<f64>,
+        dirichlet_heat_in_w: Vec<f64>,
+        storage_rate_w: f64,
+        radiation_heat_in_w: &[f64],
     ) -> ThermalSolution {
         let convection_heat_in_w: Vec<f64> = self
             .convection
@@ -686,6 +727,7 @@ impl CoupledThermalProblem {
             flux_heat_in_w.iter().sum(),
             walls.iter().flat_map(|w| &w.heat_in_w).sum(),
             -storage_rate_w,
+            radiation_heat_in_w.iter().sum(),
         ];
         let residual_w: f64 = terms.iter().sum();
         let scale: f64 = source
@@ -701,13 +743,15 @@ impl CoupledThermalProblem {
                 .flat_map(|w| &w.heat_in_w)
                 .map(|v| v.abs())
                 .sum::<f64>()
-            + storage_rate_w.abs();
+            + storage_rate_w.abs()
+            + radiation_heat_in_w.iter().map(|v| v.abs()).sum::<f64>();
         let energy = EnergyBalance {
             source_w,
             dirichlet_w: terms[1],
             convection_w: terms[2],
             prescribed_flux_w: terms[3],
             wall_flux_w: terms[4],
+            radiation_w: terms[6],
             storage_rate_w,
             residual_w,
             relative_residual: if scale > 0.0 {
@@ -728,11 +772,13 @@ impl CoupledThermalProblem {
         }
     }
 
-    /// Steady conduction.
+    /// Steady conduction. Fails on radiative faces, which need
+    /// [`Self::solve_steady_nonlinear`].
     pub fn solve_steady(
         &self,
         limits: &MultiPhysicsConfig,
     ) -> Result<ThermalSolution, MultiPhysicsError> {
+        self.reject_radiation()?;
         let asm = self.assemble(limits, false)?;
         self.check_anchored(&asm)?;
         let (temps, reactions) = self.solve_system(&asm, 0.0, asm.load.clone())?;
@@ -741,7 +787,7 @@ impl CoupledThermalProblem {
 
     /// Backward-Euler transient conduction from `initial_k`. Fixed nodes take
     /// their fixed value from the first step. Returns the state after each
-    /// step. Every material needs `rho * cp > 0`.
+    /// step. Every material needs `rho * cp > 0`. Radiative faces are rejected.
     pub fn solve_transient(
         &self,
         limits: &MultiPhysicsConfig,
@@ -752,6 +798,7 @@ impl CoupledThermalProblem {
         if !(dt_s.is_finite() && dt_s > 0.0) || steps == 0 {
             return Err(invalid("transient needs dt > 0 and at least one step"));
         }
+        self.reject_radiation()?;
         // Assembly checks that rho and cp are finite and non-negative.
         let asm = self.assemble(limits, true)?;
         if self
