@@ -817,6 +817,11 @@ mod platform {
         pool: Vec<StagedFrame>,
         staging: Vec<u8>,
         error: Option<CodecError>,
+        /// Why the parser's current sequence was refused (`DecodeLimits`, caps, profile).
+        /// Pictures of that sequence that arrive without their own sequence header (AV1 inter
+        /// temporal units) make `cuvidParseVideoData` fail without calling back, so this keeps
+        /// the real cause until a sequence is accepted or the decoder is flushed.
+        rejected_sequence: Option<CodecError>,
         displayed: u64,
     }
 
@@ -838,6 +843,16 @@ mod platform {
         }
 
         fn on_sequence(&mut self, fmt: &CuvideoFormat) -> c_int {
+            let surfaces = self.accept_sequence(fmt);
+            self.rejected_sequence = if surfaces == 0 {
+                self.error.clone()
+            } else {
+                None
+            };
+            surfaces
+        }
+
+        fn accept_sequence(&mut self, fmt: &CuvideoFormat) -> c_int {
             if fmt.codec != self.cuda_codec {
                 return self.fail(CodecError::InvalidBitstream(format!(
                     "NVDEC parser reported codec {} for a {} stream",
@@ -1229,6 +1244,7 @@ mod platform {
                 pool: Vec::new(),
                 staging: Vec::new(),
                 error: None,
+                rejected_sequence: None,
                 displayed: 0,
             }));
             let mut dec = Self {
@@ -1300,6 +1316,9 @@ mod platform {
                 return Err(err);
             }
             if rc != CUDA_SUCCESS {
+                if let Some(err) = self.state().rejected_sequence.clone() {
+                    return Err(err);
+                }
                 return Err(CodecError::InvalidBitstream(format!(
                     "cuvidParseVideoData failed: {}",
                     self.rt.error_name(rc)
@@ -1360,7 +1379,10 @@ mod platform {
 
         fn flush(&mut self) -> Result<(), CodecError> {
             self.ingest.reset();
-            self.parse(CUVID_PKT_ENDOFSTREAM, null(), 0, 0)
+            let res = self.parse(CUVID_PKT_ENDOFSTREAM, null(), 0, 0);
+            // A refused sequence ends with its stream; the next stream starts clean.
+            self.state().rejected_sequence = None;
+            res
         }
     }
 
