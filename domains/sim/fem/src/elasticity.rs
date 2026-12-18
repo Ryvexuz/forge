@@ -5,6 +5,9 @@ use crate::mesh::{tet_det6, TetMesh, Vec3};
 use crate::solver::{CsrBuilder, SolverError};
 use std::collections::HashMap;
 
+mod pressure;
+pub use pressure::{PressureLoadError, pressure_traction_faces};
+
 /// Solves cantilever beam with `n_elems` equal segments, clamped at `x = 0`, tip load `tip_force_y`.
 pub fn solve_cantilever_beam(
     length: f64,

@@ -7,6 +7,7 @@ use fem::{
     TetMesh, TractionFace, Vec3, read_msh_file, read_msh_file_with_boundary, read_msh_str_with,
     read_msh_str_with_boundary, solve_tet3d_elasticity_general, tet_det6,
 };
+use fem::{PressureLoadError, pressure_traction_faces};
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
@@ -684,4 +685,348 @@ fn huge_counts_fail_as_syntax_errors_without_large_allocations() {
         );
         assert_eq!(read_msh_str_with(&bad, opts), Err(err), "{name}");
     }
+}
+
+// Uniform pressure (`pressure_traction_faces`) on the imported box: normals come from the
+// owning tet, so the load does not depend on the file winding of the surface triangles.
+const PRESSURE: f64 = 3.0e5;
+
+/// The box text with the listed top triangles (indices into `TOP`) written in reverse order.
+fn box_msh_with_reversed_top(reversed: &[usize]) -> String {
+    let mut src = box_msh(&[]);
+    for &i in reversed {
+        let [a, b, c] = TOP[i].map(|n| TAGS[n]);
+        let e = 20 + i;
+        let line = format!("\n{e} {a} {b} {c}\n");
+        assert_eq!(src.matches(&line).count(), 1);
+        src = src.replacen(&line, &format!("\n{e} {c} {b} {a}\n"), 1);
+    }
+    src
+}
+
+/// Clamps entity 7 and solves with `tractions`.
+fn solve_box(imported: &MshBoundaryImport, tractions: &[TractionFace]) -> fem::TetElasticSolution {
+    let dirichlet: Vec<(usize, f64)> = imported
+        .surface(7)
+        .unwrap()
+        .nodes
+        .iter()
+        .flat_map(|&n| (0..3).map(move |axis| (3 * n + axis, 0.0)))
+        .collect();
+    let problem = TetElasticProblem {
+        mesh: &imported.mesh,
+        materials: &[STEEL],
+        element_material: &[0; 6],
+        dirichlet: &dirichlet,
+        nodal_forces: &[],
+        tractions,
+        thermal: None,
+    };
+    solve_tet3d_elasticity_general(&problem, &config()).unwrap()
+}
+
+fn max_abs_diff(a: &[f64], b: &[f64]) -> f64 {
+    assert_eq!(a.len(), b.len());
+    a.iter()
+        .zip(b)
+        .map(|(x, y)| (x - y).abs())
+        .fold(0.0, f64::max)
+}
+
+#[test]
+fn pressure_on_imported_top_pushes_down_with_exact_resultant() {
+    let imported = read_msh_str_with_boundary(&box_msh(&[]), MshImportOptions::default()).unwrap();
+    let mesh = &imported.mesh;
+    let top = imported.surface(5).unwrap();
+    let tractions = pressure_traction_faces(mesh, &top.triangles, PRESSURE).unwrap();
+    assert_eq!(tractions.len(), 2);
+    for (tf, &nodes) in tractions.iter().zip(&top.triangles) {
+        assert_eq!(tf.nodes, nodes, "caller node order is kept");
+        assert_eq!(tf.traction_pa, Vec3::new(0.0, 0.0, -PRESSURE));
+    }
+    let sol = solve_box(&imported, &tractions);
+    let total = PRESSURE * BOX[0] * BOX[1];
+    assert_eq!(total, 600_000.0);
+    assert!(
+        rel(sol.applied_force.z, -total) < 1e-12,
+        "{:?}",
+        sol.applied_force
+    );
+    assert!(sol.applied_force.x.abs() < 1e-12 * total);
+    assert!(sol.applied_force.y.abs() < 1e-12 * total);
+    assert!(
+        rel(sol.reaction_force.z, total) < 1e-9,
+        "{:?}",
+        sol.reaction_force
+    );
+    assert!(
+        sol.relative_force_residual < 1e-9,
+        "{:e}",
+        sol.relative_force_residual
+    );
+    assert!(
+        sol.relative_moment_residual < 1e-9,
+        "{:e}",
+        sol.relative_moment_residual
+    );
+    for c in 4..8 {
+        let n = node_of(mesh, c);
+        assert!(
+            sol.displacement(n).z < 0.0,
+            "top corner {c}: {:?}",
+            sol.displacement(n)
+        );
+    }
+}
+
+#[test]
+fn pressure_ignores_file_winding_and_matches_explicit_downward_traction() {
+    let baseline = read_msh_str_with_boundary(&box_msh(&[]), MshImportOptions::default()).unwrap();
+    let explicit: Vec<TractionFace> = baseline
+        .surface(5)
+        .unwrap()
+        .triangles
+        .iter()
+        .map(|&nodes| TractionFace {
+            nodes,
+            traction_pa: Vec3::new(0.0, 0.0, -PRESSURE),
+        })
+        .collect();
+    let reference = solve_box(&baseline, &explicit);
+    let u_scale = reference
+        .displacements
+        .iter()
+        .fold(0.0_f64, |m, u| m.max(u.abs()));
+    let s_scale = reference
+        .element_stress_pa
+        .iter()
+        .flatten()
+        .fold(0.0_f64, |m, s| m.max(s.abs()));
+    assert!(u_scale > 0.0 && s_scale > 0.0);
+
+    for reversed in [&[0][..], &[1][..], &[0, 1][..]] {
+        let imported = read_msh_str_with_boundary(
+            &box_msh_with_reversed_top(reversed),
+            MshImportOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(imported.mesh, baseline.mesh);
+        let mesh = &imported.mesh;
+        let top = imported.surface(5).unwrap();
+        for (i, (&t, &b)) in top
+            .triangles
+            .iter()
+            .zip(&baseline.surface(5).unwrap().triangles)
+            .enumerate()
+        {
+            if reversed.contains(&i) {
+                assert_eq!(t, [b[2], b[1], b[0]], "{reversed:?}: file winding reversed");
+                // A normal from file node order now points out of the body (+Z), which a
+                // naive `p * normal` would turn into tension on this triangle.
+                let [p0, p1, p2] = t.map(|n| mesh.nodes[n]);
+                assert!((p1 - p0).cross(p2 - p0).z > 0.0);
+            } else {
+                assert_eq!(t, b);
+            }
+        }
+        let tractions = pressure_traction_faces(mesh, &top.triangles, PRESSURE).unwrap();
+        for tf in &tractions {
+            assert_eq!(
+                tf.traction_pa,
+                Vec3::new(0.0, 0.0, -PRESSURE),
+                "{reversed:?}"
+            );
+        }
+        let sol = solve_box(&imported, &tractions);
+        let du = max_abs_diff(&sol.displacements, &reference.displacements);
+        assert!(
+            du <= 1e-12 * u_scale,
+            "{reversed:?}: displacement diff {du:e}"
+        );
+        assert_eq!(
+            sol.element_stress_pa.len(),
+            reference.element_stress_pa.len()
+        );
+        for (s, r) in sol
+            .element_stress_pa
+            .iter()
+            .zip(&reference.element_stress_pa)
+        {
+            let ds = max_abs_diff(s, r);
+            assert!(ds <= 1e-12 * s_scale, "{reversed:?}: stress diff {ds:e}");
+        }
+        assert!(rel(sol.applied_force.z, -PRESSURE * BOX[0] * BOX[1]) < 1e-12);
+        assert!(rel(sol.reaction_force.z, PRESSURE * BOX[0] * BOX[1]) < 1e-9);
+        assert!(sol.relative_force_residual < 1e-9);
+        assert!(sol.relative_moment_residual < 1e-9);
+    }
+}
+
+fn unit_tet() -> TetMesh {
+    TetMesh::from_validated(
+        vec![
+            Vec3::ZERO,
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            Vec3::new(0.0, 0.0, 1.0),
+        ],
+        vec![[0, 1, 2, 3]],
+    )
+    .unwrap()
+}
+
+#[test]
+fn pressure_on_unit_tet_sloped_face_has_resultant_minus_half_p_ones() {
+    let mesh = unit_tet();
+    let p = 1.0e6;
+    let expected = Vec3::new(1.0, 1.0, 1.0) * (-p / 2.0);
+    for sloped in [[1, 2, 3], [3, 2, 1], [2, 1, 3]] {
+        let tf = pressure_traction_faces(&mesh, &[sloped], p).unwrap();
+        let resultant = tf[0].traction_pa * tri_area(&mesh, sloped);
+        assert!(
+            (resultant - expected).length() < 1e-12 * expected.length(),
+            "{sloped:?}: {resultant:?}"
+        );
+    }
+    // Axis-aligned faces push along +axis (into the body), and the closed surface carries
+    // no net force.
+    let faces = [[0, 2, 1], [0, 1, 3], [0, 3, 2], [1, 2, 3]];
+    let tfs = pressure_traction_faces(&mesh, &faces, p).unwrap();
+    assert_eq!(tfs[0].traction_pa, Vec3::new(0.0, 0.0, p));
+    assert_eq!(tfs[1].traction_pa, Vec3::new(0.0, p, 0.0));
+    assert_eq!(tfs[2].traction_pa, Vec3::new(p, 0.0, 0.0));
+    let net: Vec3 = tfs
+        .iter()
+        .map(|tf| tf.traction_pa * tri_area(&mesh, tf.nodes))
+        .fold(Vec3::ZERO, |a, b| a + b);
+    assert!(net.length() < 1e-12 * p, "{net:?}");
+    // Through the solver: the sloped face's consistent loads sum to the same resultant.
+    let tf = pressure_traction_faces(&mesh, &[[1, 2, 3]], p).unwrap();
+    // Statically determinate 3-2-1 support: node 0 in x, y, z; node 1 in y, z; node 2 in z.
+    let dirichlet: Vec<(usize, f64)> = [0, 1, 2, 4, 5, 8].map(|dof| (dof, 0.0)).to_vec();
+    let problem = TetElasticProblem {
+        mesh: &mesh,
+        materials: &[STEEL],
+        element_material: &[0],
+        dirichlet: &dirichlet,
+        nodal_forces: &[],
+        tractions: &tf,
+        thermal: None,
+    };
+    let sol = solve_tet3d_elasticity_general(&problem, &config()).unwrap();
+    assert!((sol.applied_force - expected).length() < 1e-12 * expected.length());
+    assert!(sol.relative_force_residual < 1e-9);
+}
+
+#[test]
+fn pressure_rejects_invalid_faces_and_loads() {
+    let imported = read_msh_str_with_boundary(&box_msh(&[]), MshImportOptions::default()).unwrap();
+    let mesh = &imported.mesh;
+    let tri = |t: [usize; 3]| t.map(|c| node_of(mesh, c));
+    let top0 = tri(TOP[0]);
+    let top1 = tri(TOP[1]);
+    let [a, b, c] = top0;
+
+    let cases: Vec<(&str, Vec<[usize; 3]>, f64, PressureLoadError)> = vec![
+        (
+            "interior face",
+            vec![top0, tri([0, 3, 7])],
+            PRESSURE,
+            PressureLoadError::InvalidOwnership { face: 1, owners: 2 },
+        ),
+        (
+            "not a tet face",
+            vec![tri([1, 2, 4])],
+            PRESSURE,
+            PressureLoadError::InvalidOwnership { face: 0, owners: 0 },
+        ),
+        (
+            "duplicate with reversed winding",
+            vec![top0, top1, [c, b, a]],
+            PRESSURE,
+            PressureLoadError::DuplicateFace { face: 2, first: 0 },
+        ),
+        (
+            "duplicate rotated",
+            vec![top0, [b, c, a]],
+            PRESSURE,
+            PressureLoadError::DuplicateFace { face: 1, first: 0 },
+        ),
+        (
+            "invalid index",
+            vec![top0, [a, b, mesh.nodes.len()]],
+            PRESSURE,
+            PressureLoadError::IndexOutOfRange {
+                face: 1,
+                node: mesh.nodes.len(),
+            },
+        ),
+        (
+            "repeated node",
+            vec![[a, a, b]],
+            PRESSURE,
+            PressureLoadError::DegenerateFace { face: 0 },
+        ),
+        (
+            "NaN pressure",
+            vec![top0],
+            f64::NAN,
+            PressureLoadError::NonFinitePressure,
+        ),
+        (
+            "+inf pressure",
+            vec![top0],
+            f64::INFINITY,
+            PressureLoadError::NonFinitePressure,
+        ),
+        (
+            "-inf pressure",
+            vec![top0],
+            f64::NEG_INFINITY,
+            PressureLoadError::NonFinitePressure,
+        ),
+    ];
+    for (name, faces, p, err) in cases {
+        assert_eq!(pressure_traction_faces(mesh, &faces, p), Err(err), "{name}");
+    }
+
+    // Finite coordinates and pressure, but the area or the resultant (pressure times area)
+    // is not representable.
+    let scaled = |k: f64| {
+        TetMesh::from_validated(
+            unit_tet().nodes.iter().map(|&p| p * k).collect(),
+            vec![[0, 1, 2, 3]],
+        )
+        .unwrap()
+    };
+    let huge = scaled(1e78);
+    assert_eq!(
+        pressure_traction_faces(&huge, &[[1, 2, 3]], 1.0),
+        Err(PressureLoadError::DegenerateFace { face: 0 }),
+        "area overflows"
+    );
+    let big = scaled(1e70);
+    assert_eq!(
+        pressure_traction_faces(&big, &[[1, 2, 3]], 1e200),
+        Err(PressureLoadError::NonFiniteLoad { face: 0 }),
+        "resultant overflows"
+    );
+    let ok = pressure_traction_faces(&big, &[[1, 2, 3]], 1e100).unwrap();
+    assert!((ok[0].traction_pa.length() - 1e100).abs() < 1e-12 * 1e100);
+
+    // An unvalidated mesh with an inverted tet is reported, not loaded.
+    let mut inverted = mesh.clone();
+    inverted.tets[0].swap(2, 3);
+    assert!(matches!(
+        pressure_traction_faces(&inverted, &[top0], PRESSURE),
+        Err(PressureLoadError::Mesh(fem::MeshError::InvertedTet {
+            tet: 0,
+            ..
+        }))
+    ));
+
+    // No faces: no loads; suction is a negative pressure and pulls outward.
+    assert_eq!(pressure_traction_faces(mesh, &[], PRESSURE), Ok(vec![]));
+    let suction = pressure_traction_faces(mesh, &[top0], -PRESSURE).unwrap();
+    assert_eq!(suction[0].traction_pa, Vec3::new(0.0, 0.0, PRESSURE));
 }
