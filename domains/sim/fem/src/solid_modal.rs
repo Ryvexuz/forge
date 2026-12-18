@@ -14,6 +14,13 @@ use crate::solver::{CsrBuilder, CsrMatrix, SolverError};
 use numerics::dense::DMatrix;
 use std::collections::HashMap;
 
+pub mod sparse;
+
+pub use sparse::{
+    SolidModalOptions, SolidModalResult, SolidModalSystem, assemble_solid_tet10,
+    modal_3d_lowest_modes_sparse, solve_solid_modal_system, to_numerics_csr,
+};
+
 const EDGES: [(usize, usize); 6] = [(0, 1), (0, 2), (0, 3), (1, 2), (1, 3), (2, 3)];
 const MAX_ITERS: usize = 500;
 /// Converged when `|K x - lambda M x| <= RESIDUAL_TOL * |K x|` for every requested mode.
