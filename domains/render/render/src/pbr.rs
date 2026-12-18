@@ -23,8 +23,21 @@ pub enum Coverage {
     Opaque,
     /// Discard the pixel when the base-color alpha is below `cutoff` (glTF MASK).
     Mask { cutoff: f32 },
-    /// Drawn opaque. Alpha blending is not implemented.
+    /// Drawn opaque, ignoring alpha. The default glTF BLEND mapping; [`Coverage::Blend`] is the opt-in
+    /// that composites.
     BlendAsOpaque,
+    /// Alpha-blended (glTF BLEND). Drawn after every `Opaque` and `Mask` surface, triangle by triangle
+    /// back to front by view-space depth, and composited in linear radiance with source-over:
+    /// `out = src * alpha + dst * (1 - alpha)`. Depth is tested against the opaque surfaces but never
+    /// written, and a blended surface casts no shadow.
+    Blend,
+}
+
+impl Coverage {
+    /// True for [`Coverage::Blend`].
+    pub fn is_blend(&self) -> bool {
+        matches!(self, Coverage::Blend)
+    }
 }
 
 /// An 8-bit texture, row 0 at the top, four bytes per pixel.
@@ -267,10 +280,32 @@ impl Renderer {
         self.stats.shadow_ms = started.elapsed().as_secs_f64() * 1000.0;
 
         let started = std::time::Instant::now();
-        let linear = color_pass(self, rw, rh, cam, scene, light_space.as_ref(), to_light, [0.0, 0.0]);
+        let (linear, blend_coverage) = color_pass(
+            self,
+            rw,
+            rh,
+            cam,
+            scene,
+            light_space.as_ref(),
+            to_light,
+            [0.0, 0.0],
+        );
         let bg = scene.background_srgb & 0x00FF_FFFF;
         let pixels = fb.pixels_mut();
-        if scale == 1 {
+        if let Some(coverage) = blend_coverage {
+            let opaque: Vec<bool> = self.depth.iter().map(|z| z.is_finite()).collect();
+            resolve_blended_display(
+                &linear,
+                &opaque,
+                &coverage,
+                w,
+                h,
+                scale,
+                bg,
+                scene.exposure,
+                pixels,
+            );
+        } else if scale == 1 {
             for i in 0..w * h {
                 pixels[i] = if self.depth[i].is_finite() { encode_srgb(linear[i], scene.exposure) } else { bg };
             }
@@ -332,6 +367,12 @@ impl Renderer {
     /// Covered pixels hold the shaded radiance before exposure and tone mapping, so a value above 1
     /// is kept. Uncovered pixels have `covered == false`, radiance 0 and depth `+∞`. The same scene
     /// with `AntiAlias::None` and zero jitter, resolved with Khronos PBR Neutral, matches `render_pbr`.
+    ///
+    /// [`Coverage::Blend`] surfaces are composited over the opaque radiance with source-over. Where
+    /// only blended surfaces land, the radiance is source-over onto black (premultiplied by the
+    /// accumulated alpha), `covered` is true and the depth stays `+∞`, because blending writes no
+    /// depth. Such pixels resolve over black, not over `background_srgb`; `render_pbr` composites
+    /// them over the background.
     pub fn render_pbr_hdr(
         &mut self,
         width: usize,
@@ -359,7 +400,16 @@ impl Renderer {
         let light_space = shadow_pass(self, scene, to_light);
         self.stats.shadow_ms = started.elapsed().as_secs_f64() * 1000.0;
         let started = std::time::Instant::now();
-        let radiance = color_pass(self, width, height, cam, scene, light_space.as_ref(), to_light, jitter_px);
+        let (radiance, blend_coverage) = color_pass(
+            self,
+            width,
+            height,
+            cam,
+            scene,
+            light_space.as_ref(),
+            to_light,
+            jitter_px,
+        );
         self.stats.main_ms = started.elapsed().as_secs_f64() * 1000.0;
         let mut image = HdrImage::new(width, height).map_err(|_| {
             RenderError::Unsupported(format!("image size {width}x{height} is invalid"))
@@ -367,7 +417,8 @@ impl Renderer {
         image.radiance = radiance;
         image.depth = self.depth.clone();
         for (i, z) in image.depth.iter().enumerate() {
-            image.covered[i] = z.is_finite();
+            let blended = blend_coverage.as_ref().is_some_and(|c| c[i] > 0.0);
+            image.covered[i] = z.is_finite() || blended;
             if !image.covered[i] {
                 image.radiance[i] = [0.0, 0.0, 0.0];
             }
@@ -382,7 +433,8 @@ fn shadow_pass(renderer: &mut Renderer, scene: &PbrScene, to_light: Vec3) -> Opt
         let size = s.map_size;
         renderer.shadow_map.clear();
         renderer.shadow_map.resize(size * size, f32::INFINITY);
-        for obj in scene.objects.iter().filter(|o| o.casts_shadow) {
+        // A blended surface writes no shadow-map depth, as it writes no view depth.
+        for obj in scene.objects.iter().filter(|o| o.casts_shadow && !o.material.coverage.is_blend()) {
             let world: Vec<Vec3> = obj.mesh.positions.iter().map(|&p| obj.model.transform_point3(p)).collect();
             let mapped: Vec<(f32, f32, f32)> = world.iter().map(|&p| ls.map(p)).collect();
             for t in &obj.mesh.triangles {
@@ -409,6 +461,9 @@ fn shadow_pass(renderer: &mut Renderer, scene: &PbrScene, to_light: Vec3) -> Opt
     light_space
 }
 
+/// Draws every opaque and mask surface with depth writes, then every [`Coverage::Blend`] triangle
+/// back to front with a read-only depth test. The second value is the accumulated blend alpha per
+/// pixel, `None` when the scene has no blended surface (the picture is then exactly the opaque pass).
 fn color_pass(
     renderer: &mut Renderer,
     width: usize,
@@ -418,16 +473,234 @@ fn color_pass(
     light_space: Option<&LightSpace>,
     to_light: Vec3,
     jitter: [f32; 2],
-) -> Vec<[f32; 3]> {
+) -> (Vec<[f32; 3]>, Option<Vec<f32>>) {
     renderer.depth.clear();
     renderer.depth.resize(width * height, f32::INFINITY);
     let mut linear = vec![[0.0f32; 3]; width * height];
     let view_proj = cam.view_proj();
     let eye = cam.position;
-    for obj in scene.objects {
+    for obj in scene.objects.iter().filter(|o| !o.material.coverage.is_blend()) {
         draw_object(renderer, &mut linear, width, height, &view_proj, eye, obj, scene, light_space, to_light, jitter);
     }
-    linear
+    if !scene.objects.iter().any(|o| o.material.coverage.is_blend()) {
+        return (linear, None);
+    }
+    let mut coverage = vec![0.0f32; width * height];
+    let prepared: Vec<Option<PreparedObject>> = scene
+        .objects
+        .iter()
+        .map(|o| {
+            if o.material.coverage.is_blend() {
+                Some(PreparedObject::new(o))
+            } else {
+                None
+            }
+        })
+        .collect();
+    for (oi, ti) in blend_draw_order(scene.objects, eye, cam.forward()) {
+        let (Some(prep), obj) = (&prepared[oi], &scene.objects[oi]) else {
+            continue;
+        };
+        let t = &obj.mesh.triangles[ti];
+        let target = Target {
+            linear: &mut linear,
+            coverage: Some(&mut coverage),
+        };
+        if draw_triangle(
+            renderer,
+            target,
+            width,
+            height,
+            &view_proj,
+            eye,
+            obj,
+            prep,
+            t,
+            scene,
+            light_space,
+            to_light,
+            jitter,
+        ) {
+            renderer.stats.triangles_main += 1;
+        }
+    }
+    (linear, Some(coverage))
+}
+
+/// The order `Coverage::Blend` triangles are drawn in, as `(object index, triangle index)`: farthest
+/// first by the view-space depth of the triangle's world-space centroid along `forward`. Equal depths
+/// keep scene order (object, then triangle), so the order does not depend on the sort algorithm. The
+/// software and `wgpu` renderers both draw in exactly this order.
+pub(crate) fn blend_draw_order(
+    objects: &[PbrObject],
+    eye: Vec3,
+    forward: Vec3,
+) -> Vec<(usize, usize)> {
+    let mut keyed: Vec<(f32, usize, usize)> = Vec::new();
+    for (oi, obj) in objects.iter().enumerate() {
+        if !obj.material.coverage.is_blend() {
+            continue;
+        }
+        let world: Vec<Vec3> = obj
+            .mesh
+            .positions
+            .iter()
+            .map(|&p| obj.model.transform_point3(p))
+            .collect();
+        for (ti, t) in obj.mesh.triangles.iter().enumerate() {
+            let c =
+                (world[t[0] as usize] + world[t[1] as usize] + world[t[2] as usize]) * (1.0 / 3.0);
+            keyed.push(((c - eye).dot(forward), oi, ti));
+        }
+    }
+    // Stable: ties keep the scene order the vector was built in.
+    keyed.sort_by(|a, b| b.0.total_cmp(&a.0));
+    keyed.into_iter().map(|(_, oi, ti)| (oi, ti)).collect()
+}
+
+/// Writes the 8-bit picture of a scene that has blended surfaces. `opaque[i]` is true where an
+/// `Opaque` or `Mask` surface landed (its radiance in `linear` already has the blended layers over
+/// it); `coverage[i]` is the accumulated blend alpha and, where no opaque surface landed, `linear[i]`
+/// is the blended radiance premultiplied by that alpha.
+///
+/// The background is a display color that is never tone-mapped, so a blended-only sample is the
+/// tone-mapped un-premultiplied color mixed with the background bytes by its coverage. A pixel whose
+/// samples are all fully covered resolves exactly as `render_pbr` resolves a fully covered pixel (the
+/// mean linear radiance, then the tone map); any other pixel averages the per-sample display colors
+/// and rounds half up, which is the partly covered rule of `render_pbr`. With every alpha 1 the result
+/// is the opaque picture, and with every alpha 0 it is the picture without the blended surfaces.
+pub(crate) fn resolve_blended_display(
+    linear: &[[f32; 3]],
+    opaque: &[bool],
+    coverage: &[f32],
+    w: usize,
+    h: usize,
+    scale: usize,
+    bg: u32,
+    exposure: f32,
+    pixels: &mut [u32],
+) {
+    let rw = w * scale;
+    let bg_ch = [
+        ((bg >> 16) & 255) as f32,
+        ((bg >> 8) & 255) as f32,
+        (bg & 255) as f32,
+    ];
+    let full = |i: usize| opaque[i] || coverage[i] >= 1.0;
+    let unpremultiplied = |i: usize| -> [f32; 3] {
+        if opaque[i] {
+            linear[i]
+        } else {
+            let inv = 1.0 / coverage[i].min(1.0);
+            [linear[i][0] * inv, linear[i][1] * inv, linear[i][2] * inv]
+        }
+    };
+    let display = |i: usize| -> [f32; 3] {
+        let c = if opaque[i] {
+            1.0
+        } else {
+            coverage[i].clamp(0.0, 1.0)
+        };
+        if !(c > 0.0) {
+            return bg_ch;
+        }
+        let e = encode_srgb(unpremultiplied(i), exposure);
+        let e = [
+            ((e >> 16) & 255) as f32,
+            ((e >> 8) & 255) as f32,
+            (e & 255) as f32,
+        ];
+        let keep = 1.0 - c;
+        [
+            e[0] * c + bg_ch[0] * keep,
+            e[1] * c + bg_ch[1] * keep,
+            e[2] * c + bg_ch[2] * keep,
+        ]
+    };
+    let pack = |c: [f32; 3]| {
+        let ch = |v: f32| ((v + 0.5).floor()).clamp(0.0, 255.0) as u32;
+        ch(c[0]) << 16 | ch(c[1]) << 8 | ch(c[2])
+    };
+    let samples = (scale * scale) as f32;
+    for y in 0..h {
+        for x in 0..w {
+            let ids = (0..scale)
+                .flat_map(|sy| (0..scale).map(move |sx| (y * scale + sy) * rw + (x * scale + sx)));
+            if ids.clone().all(full) {
+                let mut acc = [0.0f32; 3];
+                for i in ids {
+                    let l = unpremultiplied(i);
+                    acc[0] += l[0];
+                    acc[1] += l[1];
+                    acc[2] += l[2];
+                }
+                pixels[y * w + x] = if scale == 1 {
+                    encode_srgb(acc, exposure)
+                } else {
+                    let k = 1.0 / samples;
+                    encode_srgb([acc[0] * k, acc[1] * k, acc[2] * k], exposure)
+                };
+            } else if ids.clone().all(|i| !opaque[i] && !(coverage[i] > 0.0)) {
+                pixels[y * w + x] = bg;
+            } else {
+                let mut sum = [0.0f32; 3];
+                for i in ids {
+                    let d = display(i);
+                    sum[0] += d[0];
+                    sum[1] += d[1];
+                    sum[2] += d[2];
+                }
+                pixels[y * w + x] = pack([sum[0] / samples, sum[1] / samples, sum[2] / samples]);
+            }
+        }
+    }
+}
+
+/// Where a triangle's fragments go. `coverage` is `None` for the opaque pass (overwrite and write
+/// depth) and `Some` for the blend pass (source-over, depth read-only).
+struct Target<'a> {
+    linear: &'a mut [[f32; 3]],
+    coverage: Option<&'a mut [f32]>,
+}
+
+/// An object's world-space vertices and normals, computed once per pass.
+struct PreparedObject {
+    world: Vec<Vec3>,
+    normals: Vec<Vec3>,
+    smooth: bool,
+    has_uv: bool,
+    sides: Sides,
+}
+
+impl PreparedObject {
+    fn new(obj: &PbrObject) -> PreparedObject {
+        let world: Vec<Vec3> = obj
+            .mesh
+            .positions
+            .iter()
+            .map(|&p| obj.model.transform_point3(p))
+            .collect();
+        let normals: Vec<Vec3> = obj
+            .mesh
+            .normals
+            .iter()
+            .map(|&n| obj.model.transform_dir(n).normalize_recip())
+            .collect();
+        let smooth = !normals.is_empty();
+        let has_uv = obj.mesh.uvs.len() == world.len();
+        let sides = if obj.material.double_sided {
+            Sides::Both
+        } else {
+            Sides::FrontOnly
+        };
+        PreparedObject {
+            world,
+            normals,
+            smooth,
+            has_uv,
+            sides,
+        }
+    }
 }
 
 fn draw_object(
@@ -443,75 +716,147 @@ fn draw_object(
     to_light: Vec3,
     jitter: [f32; 2],
 ) {
-    let world: Vec<Vec3> = obj.mesh.positions.iter().map(|&p| obj.model.transform_point3(p)).collect();
-    let normals: Vec<Vec3> = obj.mesh.normals.iter().map(|&n| obj.model.transform_dir(n).normalize_recip()).collect();
-    let smooth = !normals.is_empty();
-    let has_uv = obj.mesh.uvs.len() == world.len();
-    let sides = if obj.material.double_sided { Sides::Both } else { Sides::FrontOnly };
+    let prep = PreparedObject::new(obj);
     for t in &obj.mesh.triangles {
-        let ids = [t[0] as usize, t[1] as usize, t[2] as usize];
-        let geometric = (world[ids[1]] - world[ids[0]]).cross(world[ids[2]] - world[ids[0]]);
-        let glen = geometric.length();
-        if !(glen > 0.0) {
-            continue;
-        }
-        let geometric = geometric * (1.0 / glen);
-        let bias = match &scene.shadow {
-            Some(s) => {
-                let cos = geometric.dot(to_light).abs();
-                let sin = (1.0 - cos * cos).max(0.0).sqrt();
-                let slope = if cos > 0.0 { (sin / cos).min(s.max_slope) } else { s.max_slope };
-                // The extra texels cover the PCF kernel: a tap `pcf_radius` away must still clear the surface.
-                let reach = s.bias_const_texels + scene.pcf_radius as f32;
-                2.0 * s.focus_radius / s.map_size as f32 * (reach + s.bias_slope * slope)
-            }
-            None => 0.0,
+        let target = Target {
+            linear: &mut *linear,
+            coverage: None,
         };
-        let mut poly = [Vert::new(); 4];
-        let corners = [
-            vert_of(world[ids[0]], if smooth { normals[ids[0]] } else { geometric }, uv_at(obj, has_uv, ids[0]), view_proj),
-            vert_of(world[ids[1]], if smooth { normals[ids[1]] } else { geometric }, uv_at(obj, has_uv, ids[1]), view_proj),
-            vert_of(world[ids[2]], if smooth { normals[ids[2]] } else { geometric }, uv_at(obj, has_uv, ids[2]), view_proj),
-        ];
-        let n = clip_near(&corners, &mut poly);
-        if n < 3 {
-            continue;
+        if draw_triangle(
+            renderer,
+            target,
+            width,
+            height,
+            view_proj,
+            eye,
+            obj,
+            &prep,
+            t,
+            scene,
+            light_space,
+            to_light,
+            jitter,
+        ) {
+            renderer.stats.triangles_main += 1;
         }
-        let mut screen = [Screen::default(); 4];
-        let mut ok_w = true;
-        for i in 0..n {
-            let c = poly[i].clip;
-            if !(c[3] > 0.0) {
-                ok_w = false;
-                break;
-            }
-            let inv_w = 1.0 / c[3];
-            if !inv_w.is_finite() {
-                ok_w = false;
-                break;
-            }
-            let mut x = (c[0] * inv_w * 0.5 + 0.5) * width as f32;
-            let mut y = (0.5 - c[1] * inv_w * 0.5) * height as f32;
-            // Zero jitter keeps the expression `render_pbr` has always used. Adding 0.0 is not
-            // done on that path, so a signed zero stays a signed zero.
-            if jitter[0] != 0.0 {
-                x += jitter[0];
-            }
-            if jitter[1] != 0.0 {
-                y += jitter[1];
-            }
-            screen[i] = Screen { x, y, z: c[2] * inv_w, inv_w };
+    }
+}
+
+/// Rasterizes one triangle. True when any part of it reached the raster.
+fn draw_triangle(
+    renderer: &mut Renderer,
+    target: Target<'_>,
+    width: usize,
+    height: usize,
+    view_proj: &Mat4,
+    eye: Vec3,
+    obj: &PbrObject,
+    prep: &PreparedObject,
+    t: &[u32; 3],
+    scene: &PbrScene,
+    light_space: Option<&LightSpace>,
+    to_light: Vec3,
+    jitter: [f32; 2],
+) -> bool {
+    let Target {
+        linear,
+        mut coverage,
+    } = target;
+    let (world, normals, smooth, has_uv, sides) = (
+        &prep.world,
+        &prep.normals,
+        prep.smooth,
+        prep.has_uv,
+        prep.sides,
+    );
+    let ids = [t[0] as usize, t[1] as usize, t[2] as usize];
+    let geometric = (world[ids[1]] - world[ids[0]]).cross(world[ids[2]] - world[ids[0]]);
+    let glen = geometric.length();
+    if !(glen > 0.0) {
+        return false;
+    }
+    let geometric = geometric * (1.0 / glen);
+    let bias = match &scene.shadow {
+        Some(s) => {
+            let cos = geometric.dot(to_light).abs();
+            let sin = (1.0 - cos * cos).max(0.0).sqrt();
+            let slope = if cos > 0.0 {
+                (sin / cos).min(s.max_slope)
+            } else {
+                s.max_slope
+            };
+            // The extra texels cover the PCF kernel: a tap `pcf_radius` away must still clear the surface.
+            let reach = s.bias_const_texels + scene.pcf_radius as f32;
+            2.0 * s.focus_radius / s.map_size as f32 * (reach + s.bias_slope * slope)
         }
-        if !ok_w {
-            continue;
+        None => 0.0,
+    };
+    let mut poly = [Vert::new(); 4];
+    let corners = [
+        vert_of(
+            world[ids[0]],
+            if smooth { normals[ids[0]] } else { geometric },
+            uv_at(obj, has_uv, ids[0]),
+            view_proj,
+        ),
+        vert_of(
+            world[ids[1]],
+            if smooth { normals[ids[1]] } else { geometric },
+            uv_at(obj, has_uv, ids[1]),
+            view_proj,
+        ),
+        vert_of(
+            world[ids[2]],
+            if smooth { normals[ids[2]] } else { geometric },
+            uv_at(obj, has_uv, ids[2]),
+            view_proj,
+        ),
+    ];
+    let n = clip_near(&corners, &mut poly);
+    if n < 3 {
+        return false;
+    }
+    let mut screen = [Screen::default(); 4];
+    for i in 0..n {
+        let c = poly[i].clip;
+        if !(c[3] > 0.0) {
+            return false;
         }
-        let mut drew = false;
-        for i in 1..n - 1 {
-            let (sa, sb, sc) = (screen[0], screen[i], screen[i + 1]);
-            let (va, vb, vc) = (poly[0], poly[i], poly[i + 1]);
-            let depth = &mut renderer.depth;
-            let map = renderer.shadow_map.as_slice();
-            let drawn = fill_triangle(width, height, [(sa.x, sa.y), (sb.x, sb.y), (sc.x, sc.y)], sides, |x, y, bary| {
+        let inv_w = 1.0 / c[3];
+        if !inv_w.is_finite() {
+            return false;
+        }
+        let mut x = (c[0] * inv_w * 0.5 + 0.5) * width as f32;
+        let mut y = (0.5 - c[1] * inv_w * 0.5) * height as f32;
+        // Zero jitter keeps the expression `render_pbr` has always used. Adding 0.0 is not
+        // done on that path, so a signed zero stays a signed zero.
+        if jitter[0] != 0.0 {
+            x += jitter[0];
+        }
+        if jitter[1] != 0.0 {
+            y += jitter[1];
+        }
+        screen[i] = Screen {
+            x,
+            y,
+            z: c[2] * inv_w,
+            inv_w,
+        };
+    }
+    let mut drew = false;
+    for i in 1..n - 1 {
+        let (sa, sb, sc) = (screen[0], screen[i], screen[i + 1]);
+        let (va, vb, vc) = (poly[0], poly[i], poly[i + 1]);
+        let depth = &mut renderer.depth;
+        let map = renderer.shadow_map.as_slice();
+        let linear = &mut *linear;
+        let coverage = &mut coverage;
+        let drawn = fill_triangle(
+            width,
+            height,
+            [(sa.x, sa.y), (sb.x, sb.y), (sc.x, sc.y)],
+            sides,
+            |x, y, bary| {
                 let idx = y * width + x;
                 let z = bary[0] * sa.z + bary[1] * sb.z + bary[2] * sc.z;
                 if !(z < depth[idx]) || z > 1.0 {
@@ -531,28 +876,63 @@ fn draw_object(
                 ];
                 let (_base, alpha, _metallic, _roughness) = obj.material.sample(uv);
                 if let Coverage::Mask { cutoff } = obj.material.coverage
-                    && alpha < cutoff {
-                        return;
-                    }
+                    && alpha < cutoff
+                {
+                    return;
+                }
+                // A blended fragment with no alpha leaves the pixel exactly as it was.
+                if coverage.is_some() && !(alpha > 0.0) {
+                    return;
+                }
                 let visibility = match (&scene.shadow, light_space) {
                     (Some(settings), Some(ls)) => {
                         let (u, v, dist) = ls.map(world_p);
-                        shadow_visibility(map, settings.map_size as i32, u, v, dist, bias, scene.pcf_radius as i32)
+                        shadow_visibility(
+                            map,
+                            settings.map_size as i32,
+                            u,
+                            v,
+                            dist,
+                            bias,
+                            scene.pcf_radius as i32,
+                        )
                     }
                     _ => 1.0,
                 };
                 let view = eye - world_p;
-                linear[idx] = shade(normal, view, uv, &obj.material, &scene.light, visibility, &scene.image);
-                depth[idx] = z;
-            });
-            if drawn {
-                drew = true;
-            }
-        }
-        if drew {
-            renderer.stats.triangles_main += 1;
+                let src = shade(
+                    normal,
+                    view,
+                    uv,
+                    &obj.material,
+                    &scene.light,
+                    visibility,
+                    &scene.image,
+                );
+                match coverage.as_deref_mut() {
+                    None => {
+                        linear[idx] = src;
+                        depth[idx] = z;
+                    }
+                    Some(cov) => {
+                        // Source-over in linear radiance. Depth is read, never written.
+                        let keep = 1.0 - alpha;
+                        let dst = linear[idx];
+                        linear[idx] = [
+                            src[0] * alpha + dst[0] * keep,
+                            src[1] * alpha + dst[1] * keep,
+                            src[2] * alpha + dst[2] * keep,
+                        ];
+                        cov[idx] = alpha + cov[idx] * keep;
+                    }
+                }
+            },
+        );
+        if drawn {
+            drew = true;
         }
     }
+    drew
 }
 
 /// 1 when the point is lit. `radius` 0 matches the Lambert nearest-texel test.

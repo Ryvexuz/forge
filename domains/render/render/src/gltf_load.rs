@@ -61,6 +61,20 @@ pub fn load_gltf(bytes: &[u8]) -> Result<Vec<GltfPrimitive>, GltfError> {
     Ok(out)
 }
 
+/// [`load_gltf`] with glTF `alphaMode: BLEND` materials mapped to [`Coverage::Blend`], so they are
+/// alpha-blended instead of drawn opaque. Every other field, and every other alpha mode, is exactly
+/// what [`load_gltf`] returns; `load_gltf` itself keeps mapping BLEND to [`Coverage::BlendAsOpaque`].
+pub fn load_gltf_with_blending(bytes: &[u8]) -> Result<Vec<GltfPrimitive>, GltfError> {
+    let mut prims = load_gltf(bytes)?;
+    for prim in &mut prims {
+        // `load_material` produces `BlendAsOpaque` only for `AlphaMode::Blend`.
+        if prim.material.coverage == Coverage::BlendAsOpaque {
+            prim.material.coverage = Coverage::Blend;
+        }
+    }
+    Ok(prims)
+}
+
 fn walk(
     node: gltf::Node<'_>,
     parent: Mat4,

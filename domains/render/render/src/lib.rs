@@ -32,7 +32,7 @@ pub use dir_play::{
     GLTF_REPLAY_MAX_NODES, GLTF_REPLAY_MAX_PIXELS,
 };
 pub use framebuffer::{Framebuffer, FramebufferError};
-pub use gltf_load::{load_gltf, GltfError, GltfPrimitive};
+pub use gltf_load::{load_gltf, load_gltf_with_blending, GltfError, GltfPrimitive};
 pub use gpu_pbr::GpuPbrRenderer;
 pub use math::{Mat4, Vec3};
 pub use mesh::{

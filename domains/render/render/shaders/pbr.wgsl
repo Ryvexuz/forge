@@ -381,3 +381,24 @@ fn fs_hdr(in: VertexOut) -> @location(0) vec4<f32> {
     let z_ndc_gl = in.clip_zw.x / in.clip_zw.y;
     return vec4<f32>(linear, z_ndc_gl);
 }
+
+struct BlendOut {
+    // rgb = linear radiance, a = alpha. Blended with ALPHA_BLENDING; the alpha channel of this target
+    // holds the opaque pass's depth marker and is masked off.
+    @location(0) color: vec4<f32>,
+    // rgb = 1 blended with ALPHA_BLENDING, so the red channel accumulates a + dst * (1 - a): the
+    // blended coverage of the pixel.
+    @location(1) coverage: vec4<f32>,
+}
+
+@fragment
+fn fs_hdr_blend(in: VertexOut) -> BlendOut {
+    // Sample before shade_linear so the texture read stays in uniform control flow.
+    let tex_base = textureSample(base_color_tex, base_color_samp, in.uv);
+    let alpha = clamp(obj.base_color.a * tex_base.a, 0.0, 1.0);
+    let linear = shade_linear(in);
+    var out: BlendOut;
+    out.color = vec4<f32>(linear, alpha);
+    out.coverage = vec4<f32>(1.0, 1.0, 1.0, alpha);
+    return out;
+}
