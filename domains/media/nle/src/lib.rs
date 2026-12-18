@@ -12,6 +12,7 @@ pub mod movie;
 pub mod preview;
 pub mod proxy_relink;
 pub mod render_queue;
+pub mod stream_export;
 pub mod streaming_render;
 pub mod timeline;
 
@@ -33,6 +34,9 @@ pub use proxy_relink::{
     AssetMediaVariant, ProxyAssetRegistry, RelinkError, RelinkReport, VariantDecoder,
 };
 pub use render_queue::{RenderError, RenderReport, execute_render_queue};
+pub use stream_export::{
+    MatroskaExportConfig, MatroskaExportError, MatroskaExportReport, MatroskaStreamSink,
+};
 pub use streaming_render::{
     FrameAudioSink, RenderedFrame, StreamingRenderPipeline, StreamingRenderReport,
 };
