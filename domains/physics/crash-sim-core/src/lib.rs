@@ -8,6 +8,7 @@ pub mod car_contact;
 pub mod collide;
 pub mod cora;
 pub mod drive_input;
+pub mod injury;
 pub mod ls_deck;
 pub mod model;
 pub mod multi_car;
