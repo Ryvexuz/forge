@@ -11,7 +11,7 @@
 //! referenced blob are intact. It never touches `manifest.txt` or the permanent
 //! `store.lock.guard` sidecar.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::Path;
@@ -382,7 +382,15 @@ fn audit_manifest(
         return None;
     }
 
-    let mut lines = body.lines();
+    // Split exactly like the loader: `\n` only, so a CRLF manifest keeps its `\r`
+    // and is rejected instead of being silently normalized.
+    let Some(trimmed_body) = body.strip_suffix('\n') else {
+        report
+            .issues
+            .push("manifest body missing newline".to_string());
+        return None;
+    };
+    let mut lines = trimmed_body.split('\n');
     let schema_line = lines.next().unwrap_or("");
     report.schema = schema_line
         .strip_prefix("schema=")
@@ -412,6 +420,9 @@ fn audit_manifest(
     let mut ids: BTreeSet<u64> = BTreeSet::new();
     let mut uris: BTreeSet<String> = BTreeSet::new();
     let mut prov_ids: BTreeSet<u64> = BTreeSet::new();
+    let mut meta_keys: BTreeSet<(u64, String)> = BTreeSet::new();
+    let mut prov_param_keys: BTreeSet<(u64, String)> = BTreeSet::new();
+    let mut dep_edges: Vec<(u64, u64)> = Vec::new();
     let mut structural_issues = Vec::new();
 
     for (idx, raw_line) in lines.enumerate() {
@@ -420,10 +431,15 @@ fn audit_manifest(
             audit_record_line(rest, next_id, &mut ids, &mut uris, &mut expectations)
         } else if let Some(rest) = raw_line.strip_prefix("meta ") {
             audit_id_line(rest, "id", &ids, "meta")
+                .and_then(|id| audit_unique_key_val(rest, id, &mut meta_keys, "metadata key"))
         } else if let Some(rest) = raw_line.strip_prefix("dep ") {
-            audit_dep_line(rest, &ids)
+            audit_dep_line(rest).map(|(from, to)| {
+                dep_edges.push((from, to));
+                from
+            })
         } else if let Some(rest) = raw_line.strip_prefix("prov ") {
             audit_id_line(rest, "id", &ids, "prov").and_then(|id| {
+                audit_prov_fields(rest)?;
                 if prov_ids.insert(id) {
                     Ok(id)
                 } else {
@@ -431,13 +447,23 @@ fn audit_manifest(
                 }
             })
         } else if let Some(rest) = raw_line.strip_prefix("prov_param ") {
-            audit_id_line(rest, "id", &prov_ids, "prov_param")
+            audit_id_line(rest, "id", &prov_ids, "prov_param").and_then(|id| {
+                audit_unique_key_val(rest, id, &mut prov_param_keys, "provenance param")
+            })
         } else {
             Err(format!("unrecognized manifest line '{raw_line}'"))
         };
         if let Err(msg) = result {
             structural_issues.push(format!("manifest line {line_no}: {msg}"));
         }
+    }
+
+    // Like the loader's `pending_deps`, edges are checked only once every record
+    // is known, so a `dep` line may precede the records it names.
+    if structural_issues.is_empty()
+        && let Err(msg) = audit_dep_graph(&ids, &dep_edges)
+    {
+        structural_issues.push(format!("manifest dependency graph: {msg}"));
     }
 
     if !structural_issues.is_empty() {
@@ -520,19 +546,112 @@ fn audit_id_line(line: &str, key: &str, known: &BTreeSet<u64>, kind: &str) -> Re
     Ok(id)
 }
 
-fn audit_dep_line(line: &str, known: &BTreeSet<u64>) -> Result<u64, String> {
+/// Require `key` and `val` (as the loader's `parse_meta_line` does) and reject a
+/// repeated `(id, key)` pair, matching the loader's duplicate-key checks.
+fn audit_unique_key_val(
+    line: &str,
+    id: u64,
+    seen: &mut BTreeSet<(u64, String)>,
+    what: &str,
+) -> Result<u64, String> {
+    let fields = parse_kv_tokens(line).map_err(|e| e.to_string())?;
+    let key = require_field(&fields, "key")
+        .and_then(percent_decode)
+        .map_err(|e| e.to_string())?;
+    require_field(&fields, "val")
+        .and_then(percent_decode)
+        .map_err(|e| e.to_string())?;
+    if !seen.insert((id, key.clone())) {
+        return Err(format!("duplicate {what} '{key}' for asset {id}"));
+    }
+    Ok(id)
+}
+
+/// Mirror the loader's `parse_prov_line` field checks: `tool`, `ver`, `transform`,
+/// a `u128` `ts`, and `parents` as comma-separated SHA-256 hex digests.
+fn audit_prov_fields(line: &str) -> Result<(), String> {
+    let fields = parse_kv_tokens(line).map_err(|e| e.to_string())?;
+    for key in ["tool", "ver", "transform"] {
+        require_field(&fields, key)
+            .and_then(percent_decode)
+            .map_err(|e| e.to_string())?;
+    }
+    let ts_raw = require_field(&fields, "ts").map_err(|e| e.to_string())?;
+    ts_raw
+        .parse::<u128>()
+        .map_err(|_| format!("invalid timestamp '{ts_raw}'"))?;
+    let parents_raw = require_field(&fields, "parents")
+        .and_then(percent_decode)
+        .map_err(|e| e.to_string())?;
+    if !parents_raw.is_empty() {
+        for h in parents_raw.split(',') {
+            validate_sha256_hex(h, "provenance parent").map_err(|e| e.to_string())?;
+        }
+    }
+    Ok(())
+}
+
+fn audit_dep_line(line: &str) -> Result<(u64, u64), String> {
     let fields = parse_kv_tokens(line).map_err(|e| e.to_string())?;
     let from = parse_u64_field(&fields, "from").map_err(|e| e.to_string())?;
     let to = parse_u64_field(&fields, "to").map_err(|e| e.to_string())?;
-    for id in [from, to] {
-        if !known.contains(&id) {
-            return Err(format!("dep line references unknown asset {id}"));
+    Ok((from, to))
+}
+
+/// Check every edge endpoint against the full record set and run the same Kahn
+/// topological check as `AssetDb::add_dependencies_batch_kahn`.
+fn audit_dep_graph(known: &BTreeSet<u64>, edges: &[(u64, u64)]) -> Result<(), String> {
+    let mut fwd: BTreeMap<u64, BTreeSet<u64>> = BTreeMap::new();
+    let mut rev: BTreeMap<u64, BTreeSet<u64>> = BTreeMap::new();
+    for &(from, to) in edges {
+        for id in [from, to] {
+            if !known.contains(&id) {
+                return Err(format!("dep line references unknown asset {id}"));
+            }
+        }
+        if from == to {
+            return Err(format!("dep line is a self-edge on asset {from}"));
+        }
+        if fwd.entry(from).or_default().insert(to) {
+            rev.entry(to).or_default().insert(from);
         }
     }
-    if from == to {
-        return Err(format!("dep line is a self-edge on asset {from}"));
+
+    let mut out_deg: BTreeMap<u64, usize> = BTreeMap::new();
+    let mut queue = VecDeque::new();
+    for &id in known {
+        let deg = fwd.get(&id).map_or(0, BTreeSet::len);
+        out_deg.insert(id, deg);
+        if deg == 0 {
+            queue.push_back(id);
+        }
     }
-    Ok(from)
+    let mut visited = 0usize;
+    while let Some(u) = queue.pop_front() {
+        visited += 1;
+        for &dependent in rev.get(&u).into_iter().flatten() {
+            if let Some(d) = out_deg.get_mut(&dependent)
+                && *d > 0
+            {
+                *d -= 1;
+                if *d == 0 {
+                    queue.push_back(dependent);
+                }
+            }
+        }
+    }
+    if visited == known.len() {
+        return Ok(());
+    }
+    let cyclic: Vec<String> = out_deg
+        .iter()
+        .filter(|&(_, &d)| d > 0)
+        .map(|(id, _)| id.to_string())
+        .collect();
+    Err(format!(
+        "dependency cycle among assets {}",
+        cyclic.join(", ")
+    ))
 }
 
 /// Stream each referenced blob through SHA-256 and FNV-1a in fixed-size chunks.

@@ -4,8 +4,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use asset_db::{
-    AssetDb, AssetDbError, AssetKind, StoreAuditReport, gc_store_unreferenced_blobs, sha256_hex,
-    verify_store_dir,
+    AssetDb, AssetDbError, AssetKind, ProvenanceRecord, StoreAuditReport,
+    gc_store_unreferenced_blobs, sha256_hex, verify_store_dir,
 };
 
 static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -589,4 +589,244 @@ fn issues_only_describe_real_findings() {
     assert!(report.manifest_valid);
     assert_eq!(report.stale_temp_files, vec!["blobs/.tmp.only.1.1"]);
     assert_only_issue_mentions(&report, "stale temporary file blobs/.tmp.only.1.1");
+}
+
+/// `sample_db` plus provenance on `mat/hero.mat` with a parent digest and two params.
+fn provenance_db() -> AssetDb {
+    let mut db = sample_db();
+    let mat = db.get_by_uri("mat/hero.mat").unwrap().id;
+    let prov = ProvenanceRecord::new(
+        "baker tool",
+        "1.2",
+        "bake/normal",
+        vec![sha256_hex(b"albedo-pixels"), sha256_hex(b"roughness=0.4")],
+        meta(&[("lod", "2"), ("quality", "high")]),
+    );
+    db.set_provenance(mat, prov).unwrap();
+    db
+}
+
+/// Rewrite the manifest body with `edit` and store a matching checksum trailer, so
+/// only the structural checks can reject it.
+fn rewrite_body_with_valid_checksum(dir: &Path, edit: impl FnOnce(&str) -> String) {
+    let manifest = dir.join("manifest.txt");
+    let text = fs::read_to_string(&manifest).unwrap();
+    let split = text.strip_suffix('\n').unwrap().rfind('\n').unwrap() + 1;
+    let body = edit(&text[..split]);
+    assert_ne!(body, text[..split], "edit must change the manifest body");
+    fs::write(
+        &manifest,
+        format!("{body}manifest_sha256={}\n", sha256_hex(body.as_bytes())),
+    )
+    .unwrap();
+}
+
+/// Apply `edit` to every manifest line starting with `prefix`.
+fn edit_lines(body: &str, prefix: &str, edit: impl Fn(&str) -> String) -> String {
+    body.split_inclusive('\n')
+        .map(|line| {
+            if line.starts_with(prefix) {
+                let bare = line.strip_suffix('\n').unwrap();
+                format!("{}\n", edit(bare))
+            } else {
+                line.to_string()
+            }
+        })
+        .collect()
+}
+
+/// Replace (or with `None`, drop) the `key=` token of one manifest line.
+fn set_token(line: &str, key: &str, value: Option<&str>) -> String {
+    let prefix = format!("{key}=");
+    let mut found = false;
+    let tokens: Vec<String> = line
+        .split(' ')
+        .filter_map(|tok| {
+            if tok.starts_with(&prefix) {
+                found = true;
+                value.map(|v| format!("{key}={v}"))
+            } else {
+                Some(tok.to_string())
+            }
+        })
+        .collect();
+    assert!(found, "line '{line}' has no '{key}' token");
+    tokens.join(" ")
+}
+
+/// The audit and the loader must both reject the store, and the audit must say why.
+fn assert_rejected_by_audit_and_loader(dir: &Path, needle: &str) {
+    let report = verify_store_dir(dir).unwrap();
+    assert!(!report.manifest_valid, "audit accepted: {needle}");
+    assert!(!report.is_clean());
+    assert!(
+        report.issues.iter().any(|i| i.contains(needle)),
+        "expected an issue mentioning '{needle}', got {:?}",
+        report.issues
+    );
+    assert!(
+        AssetDb::load_from_dir(dir).is_err(),
+        "loader accepted a manifest the audit rejects ({needle})"
+    );
+}
+
+fn fresh_store(prefix: &str, db: &AssetDb) -> TempDir {
+    let dir = TempDir::new(prefix);
+    db.save_to_dir(dir.path()).unwrap();
+    dir
+}
+
+#[test]
+fn valid_provenance_and_params_pass_audit_and_load() {
+    let db = provenance_db();
+    let dir = fresh_store("prov_ok", &db);
+    let text = fs::read_to_string(dir.path().join("manifest.txt")).unwrap();
+    assert_eq!(text.matches("\nprov ").count(), 1);
+    assert_eq!(text.matches("\nprov_param ").count(), 2);
+
+    let report = verify_store_dir(dir.path()).unwrap();
+    assert!(report.is_clean(), "{:?}", report.issues);
+    assert_eq!(report.asset_count, 3);
+    let loaded = AssetDb::load_from_dir(dir.path()).unwrap();
+    let mat = loaded.get_by_uri("mat/hero.mat").unwrap().id;
+    let prov = loaded.provenance(mat).unwrap();
+    assert_eq!(prov.parent_hashes.len(), 2);
+    assert_eq!(prov.params.len(), 2);
+}
+
+#[test]
+fn checksummed_but_corrupt_meta_lines_are_rejected() {
+    let db = sample_db();
+
+    let dir = fresh_store("meta_no_val", &db);
+    rewrite_body_with_valid_checksum(dir.path(), |b| {
+        edit_lines(b, "meta ", |l| set_token(l, "val", None))
+    });
+    assert_rejected_by_audit_and_loader(dir.path(), "val");
+
+    let dir = fresh_store("meta_no_key", &db);
+    rewrite_body_with_valid_checksum(dir.path(), |b| {
+        edit_lines(b, "meta ", |l| set_token(l, "key", None))
+    });
+    assert_rejected_by_audit_and_loader(dir.path(), "key");
+
+    let dir = fresh_store("meta_dup", &db);
+    rewrite_body_with_valid_checksum(dir.path(), |b| {
+        edit_lines(b, "meta ", |l| {
+            format!("{l}\n{}", set_token(l, "val", Some("jpg")))
+        })
+    });
+    assert_rejected_by_audit_and_loader(dir.path(), "duplicate metadata key 'format'");
+}
+
+#[test]
+fn checksummed_but_corrupt_prov_lines_are_rejected() {
+    let db = provenance_db();
+    let bad_parent = format!("{},zz", sha256_hex(b"albedo-pixels"));
+    let cases: [(&str, &str, Option<&str>, &str); 6] = [
+        ("prov_no_tool", "tool", None, "tool"),
+        ("prov_no_ver", "ver", None, "ver"),
+        ("prov_no_transform", "transform", None, "transform"),
+        ("prov_bad_ts", "ts", Some("12x"), "invalid timestamp"),
+        ("prov_no_parents", "parents", None, "parents"),
+        (
+            "prov_bad_parent",
+            "parents",
+            Some(bad_parent.as_str()),
+            "provenance parent",
+        ),
+    ];
+    for (prefix, key, value, needle) in cases {
+        let dir = fresh_store(prefix, &db);
+        rewrite_body_with_valid_checksum(dir.path(), |b| {
+            edit_lines(b, "prov ", |l| set_token(l, key, value))
+        });
+        assert_rejected_by_audit_and_loader(dir.path(), needle);
+    }
+
+    // A timestamp beyond u64 still fits the loader's u128 and stays valid.
+    let dir = fresh_store("prov_big_ts", &db);
+    let big = (u128::from(u64::MAX) + 1).to_string();
+    rewrite_body_with_valid_checksum(dir.path(), |b| {
+        edit_lines(b, "prov ", |l| set_token(l, "ts", Some(&big)))
+    });
+    assert!(verify_store_dir(dir.path()).unwrap().is_clean());
+    AssetDb::load_from_dir(dir.path()).unwrap();
+}
+
+#[test]
+fn checksummed_but_corrupt_prov_param_lines_are_rejected() {
+    let db = provenance_db();
+
+    let dir = fresh_store("param_no_val", &db);
+    rewrite_body_with_valid_checksum(dir.path(), |b| {
+        edit_lines(b, "prov_param ", |l| set_token(l, "val", None))
+    });
+    assert_rejected_by_audit_and_loader(dir.path(), "val");
+
+    let dir = fresh_store("param_no_key", &db);
+    rewrite_body_with_valid_checksum(dir.path(), |b| {
+        edit_lines(b, "prov_param ", |l| set_token(l, "key", None))
+    });
+    assert_rejected_by_audit_and_loader(dir.path(), "key");
+
+    let dir = fresh_store("param_dup", &db);
+    rewrite_body_with_valid_checksum(dir.path(), |b| {
+        edit_lines(b, "prov_param ", |l| set_token(l, "key", Some("lod")))
+    });
+    assert_rejected_by_audit_and_loader(dir.path(), "duplicate provenance param 'lod'");
+}
+
+#[test]
+fn checksummed_crlf_manifest_is_rejected() {
+    let dir = fresh_store("crlf", &sample_db());
+    rewrite_body_with_valid_checksum(dir.path(), |b| b.replace('\n', "\r\n"));
+    assert_rejected_by_audit_and_loader(dir.path(), "unsupported store schema");
+}
+
+#[test]
+fn checksummed_multi_node_dependency_cycle_is_rejected() {
+    // sample_db has mat(3) -> tex(1); adding tex(1) -> mat(3) closes a two-node cycle.
+    let dir = fresh_store("cycle2", &sample_db());
+    rewrite_body_with_valid_checksum(dir.path(), |b| format!("{b}dep from=1 to=3\n"));
+    assert_rejected_by_audit_and_loader(dir.path(), "dependency cycle");
+
+    // A three-node cycle 1 -> 2 -> 3 -> 1 through the existing 3 -> 1 edge.
+    let dir = fresh_store("cycle3", &sample_db());
+    rewrite_body_with_valid_checksum(dir.path(), |b| {
+        let without_3_to_2 = b.replace("dep from=3 to=2\n", "");
+        format!("{without_3_to_2}dep from=1 to=2\ndep from=2 to=3\n")
+    });
+    assert_rejected_by_audit_and_loader(dir.path(), "dependency cycle");
+
+    // An edge to an asset that no record declares is rejected after all records parse.
+    let dir = fresh_store("dep_unknown", &sample_db());
+    rewrite_body_with_valid_checksum(dir.path(), |b| format!("{b}dep from=3 to=99\n"));
+    assert_rejected_by_audit_and_loader(dir.path(), "unknown asset 99");
+}
+
+#[test]
+fn dependency_line_before_its_records_is_valid() {
+    let dir = fresh_store("dep_first", &sample_db());
+    rewrite_body_with_valid_checksum(dir.path(), |b| {
+        let mut deps = String::new();
+        let mut rest = String::new();
+        for line in b.split_inclusive('\n') {
+            if line.starts_with("dep ") {
+                deps.push_str(line);
+            } else {
+                rest.push_str(line);
+            }
+        }
+        assert_eq!(deps.lines().count(), 2);
+        // Insert the dep lines right after the schema and next_id headers.
+        let header_end = rest.match_indices('\n').nth(1).unwrap().0 + 1;
+        format!("{}{deps}{}", &rest[..header_end], &rest[header_end..])
+    });
+
+    let loaded = AssetDb::load_from_dir(dir.path()).unwrap();
+    assert!(loaded.diff_against(&sample_db()).is_empty());
+    let report = verify_store_dir(dir.path()).unwrap();
+    assert!(report.is_clean(), "{:?}", report.issues);
+    assert_eq!(report.asset_count, 3);
 }
