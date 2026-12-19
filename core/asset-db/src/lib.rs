@@ -7,6 +7,7 @@ mod lock;
 mod refresh;
 mod sha256;
 mod store;
+pub mod store_audit;
 mod watcher;
 
 use std::cell::RefCell;
@@ -32,6 +33,10 @@ pub use graph::{
 };
 pub use lock::{AdvisoryFileLock, LockPolicy};
 pub use sha256::{Sha256Hasher, sha256, sha256_hex, sha256_reader};
+pub use store_audit::{
+    AssetDbResult, AssetDiff, StoreAuditReport, StoreGcReport, gc_store_unreferenced_blobs,
+    verify_store_dir,
+};
 pub use watcher::{
     AssetWatcher, WatchChange, WatchChangeKind, WatchChangeSet, WatchedFileState, WatcherConfig,
 };
