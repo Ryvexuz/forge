@@ -51,3 +51,4 @@ pub use timeline::{
     ClipId, EditError, MediaClip, NleTimeline, ResolutionTier, ResolvedSample, TimelineState,
     TrackId, TrackKind, TransitionKind, VideoMix,
 };
+pub use timeline::{IntegrityIssue, IntegrityReport};
