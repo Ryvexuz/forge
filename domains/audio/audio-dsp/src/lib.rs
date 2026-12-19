@@ -2,7 +2,9 @@
 
 pub mod automation;
 pub mod block;
+pub mod dynamics;
 pub mod effect;
+pub mod filters;
 pub mod format;
 pub mod graph;
 pub mod midi;
