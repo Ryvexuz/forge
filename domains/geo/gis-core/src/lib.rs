@@ -7,6 +7,7 @@ pub mod proj;
 pub mod proj_native;
 pub mod raster;
 pub mod spatial;
+pub mod tile_cache;
 
 pub use facade::{
     BandCalibration, CalibratedGeoRaster, CrsInfo, CrsTransform, GeoBounds, GeoFeature,
@@ -21,4 +22,9 @@ pub use proj::{
     web_mercator_to_wgs84, wgs84_to_utm, wgs84_to_utm_in_zone, wgs84_to_web_mercator,
 };
 pub use raster::DemGrid;
+pub use tile_cache::{
+    MAX_SLIPPY_ZOOM, TileByteSize, TileCache, TileCacheConfig, TileCacheError, TileCacheStats,
+    TileKey, tile_bounds_intersect, tile_children, tile_parent, tiles_covering_wgs84,
+    validate_tile_coord,
+};
 pub use spatial::{Aabb, Quadtree, SpatialPoint, brute_force_nearest, brute_force_rect};
