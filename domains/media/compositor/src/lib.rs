@@ -8,6 +8,7 @@ pub mod graph;
 pub mod image;
 pub mod keyer;
 pub mod mask;
+pub mod matte;
 pub mod nodegraph_bridge;
 pub mod tracker;
 pub mod video_pipeline;
@@ -28,6 +29,12 @@ pub use keyer::{ChromaKeyParams, apply_chroma_key, chroma_key_pixel};
 pub use mask::{
     BezierVertex, MAX_CONTOUR_VERTICES, MAX_FLATTENED_POINTS, MAX_MASK_DIM, MAX_MASK_PIXELS,
     MAX_RASTER_WORK_OPS, MaskMode, RotoContour, RotoMask, apply_mask, rasterize_roto_mask,
+};
+pub use matte::{
+    ColorDiffKeyParams, LumaKeyParams, MAX_MATTE_RADIUS, MatteCombineMode, MatteLevels,
+    MatteRefineParams, ScreenKind, apply_alpha_levels, apply_color_diff_key, apply_luma_key,
+    apply_matte_levels, choke_matte, combine_matte_images, dilate_matte, erode_matte,
+    premultiply_rgba, refine_alpha, unpremultiply_rgba,
 };
 pub use nodegraph_bridge::{
     BridgeError, COMP_APPLY_MASK, COMP_CHROMA_KEY, COMP_COLOR_GRADE, COMP_GAUSSIAN_BLUR,
