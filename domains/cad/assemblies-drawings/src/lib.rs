@@ -1,4 +1,5 @@
 pub mod assembly;
+pub mod bom;
 pub mod brep_convert;
 pub mod config;
 pub mod drawing;
@@ -8,11 +9,16 @@ pub mod hlr;
 pub mod interference;
 pub mod math;
 pub mod regenerated;
+pub mod sheet_frame;
 pub mod solver;
 
 pub use assembly::{
     Assembly, BrepAnalyticSurface, BrepCurve3D, BrepMeshData, CoincidentAlignment, DistanceMode,
     LocalDatum, Mate, MateId, MateKind, PartId, PartShape, RigidPart,
+};
+pub use bom::{
+    BOM_CSV_HEADERS, BillOfMaterials, BomGrouping, BomPartMetadata, BomRow,
+    part_shape_envelope_mm, part_shape_geometry_metrics, part_shape_kind, part_shape_volume_mm3,
 };
 pub use brep_convert::{
     OcctProjectionOptions, generate_occt_drawing, generate_occt_drawing_dxf,
@@ -36,4 +42,8 @@ pub use interference::{
 };
 pub use math::{Mat3, Se3, Vec2, Vec3};
 pub use regenerated::{BrepPart, BrepPartSource, RegeneratedBrepDrawing, part_shape_from_session};
+pub use sheet_frame::{
+    FramedDrawingSheet, ProjectionStandard, SheetFrameOptions, SheetStandard, TitleBlockMetadata,
+    compose_framed_drawing, export_framed_dxf_r12, verify_framed_dxf_round_trip,
+};
 pub use solver::{SolvedAssembly, SolverOptions, evaluate_mate_residuals, solve_assembly};
