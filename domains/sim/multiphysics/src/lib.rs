@@ -2,10 +2,16 @@
 
 pub mod config;
 mod coupled;
+pub mod joule;
 mod msh_study;
 pub mod solver;
 mod thermal_box;
 mod thermo_elastic;
+
+pub use joule::{
+    CurrentFluxFace, ElectricalMaterial, ElectricalSolution, JouleCouplingOptions,
+    JouleHeatingProblem, JouleThermalSolution, JouleThermoElasticSolution,
+};
 
 pub use msh_study::{
     GmshThermoElasticBuilder, MshStudyError, MshSurfaceMechanicalBc, MshSurfaceThermalBc,
