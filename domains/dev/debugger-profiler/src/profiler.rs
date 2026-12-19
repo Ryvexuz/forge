@@ -2,6 +2,10 @@
 
 use std::collections::BTreeMap;
 
+mod formats;
+
+pub use formats::{CallTreeView, PerfImportStats};
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct FrameStats {
     pub self_us: u64,

@@ -18,7 +18,9 @@ pub use lldb_dap::{
     LldbDapEvent, clang_executable, lldb_dap_executable, query_lldb_dap_version,
     resolve_lldb_dap_dir, resolve_lldb_dap_dir_from,
 };
-pub use profiler::{FrameDiff, FrameStats, ProfileDiff, StackProfiler};
+pub use profiler::{
+    CallTreeView, FrameDiff, FrameStats, PerfImportStats, ProfileDiff, StackProfiler,
+};
 pub use rust_debug::{DebugState, DebugStop, RustDebugSession};
 pub use targets::{
     DebugTarget, LlBytecodeTarget, LlInstr, LlOp, RustFunction, RustSourceTarget, RustStmt,
