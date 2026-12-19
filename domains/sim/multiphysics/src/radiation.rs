@@ -21,10 +21,18 @@
 //! The linear [`CoupledThermalProblem::solve_steady`] and
 //! [`CoupledThermalProblem::solve_transient`] reject problems with radiative
 //! faces instead of silently dropping them.
+//!
+//! [`CoupledThermalProblem::solve_transient_nonlinear`] integrates
+//! `C dT/dt = f + r(T) - K T` by backward Euler. Step `k` solves
+//! `R(T) = f + (C / dt) T^{k-1} + r(T) - (K + C / dt) T = 0` with the same
+//! damped Newton iteration and tangent `K + C / dt + D(T)`, warm-started from
+//! `T^{k-1}`. With `rho * cp > 0` the capacity term makes the tangent
+//! nonsingular, so no Dirichlet, Robin or radiative anchor is needed.
 
 use super::{Assembly, BoundaryFace, CoupledThermalProblem, ThermalSolution, invalid, map_solver};
 use crate::{MultiPhysicsConfig, MultiPhysicsError};
 use fem::CsrBuilder;
+use std::collections::BTreeMap;
 
 /// Stefan-Boltzmann constant, W/(m^2 K^4) (CODATA 2018, exact in SI).
 pub const STEFAN_BOLTZMANN_W_M2_K4: f64 = 5.670_374_419e-8;
@@ -199,6 +207,7 @@ impl CoupledThermalProblem {
     /// `(0, 1]` and `ambient_k` is finite and positive kelvin. The face itself
     /// is checked at solve time. Only
     /// [`Self::solve_steady_nonlinear`] accepts radiative faces.
+    /// [`Self::solve_transient_nonlinear`] accepts them as well.
     pub fn add_radiation(
         &mut self,
         face: BoundaryFace,
@@ -504,5 +513,370 @@ impl CoupledThermalProblem {
             converged_on_step,
             last_step_k,
         })
+    }
+}
+
+/// Sparse rows of an effective operator, such as `K + C / dt`.
+type Rows = [BTreeMap<usize, f64>];
+
+/// Residual `b + r(T) - A T` per node and the free-node flow scale for an
+/// effective operator `A` and load `b` (the transient counterpart of
+/// [`residual`], whose `A = K` and `b = f`).
+fn residual_with(
+    p: &CoupledThermalProblem,
+    op: &Rows,
+    load: &[f64],
+    rad: &RadFaces,
+    temps: &[f64],
+    free: &[bool],
+) -> (Vec<f64>, f64) {
+    let mut r = load.to_vec();
+    let mut scale: Vec<f64> = load.iter().map(|f| f.abs()).collect();
+    for (face, (nodes, area)) in p.radiation.iter().zip(rad) {
+        let w = area / nodes.len() as f64;
+        for &n in nodes {
+            let q = w * face.net_flux_in_w_m2(temps[n]);
+            r[n] += q;
+            scale[n] += q.abs();
+        }
+    }
+    for (i, row) in op.iter().enumerate() {
+        for (&j, &a) in row {
+            r[i] -= a * temps[j];
+            scale[i] += (a * temps[j]).abs();
+        }
+    }
+    let scale = scale
+        .iter()
+        .zip(free)
+        .filter(|&(_, &f)| f)
+        .map(|(s, _)| s)
+        .sum();
+    (r, scale)
+}
+
+/// Converged damped Newton iterate and its diagnostics.
+struct NewtonOutcome {
+    temps: Vec<f64>,
+    residual: Vec<f64>,
+    norm: f64,
+    tolerance_w: f64,
+    iterations: usize,
+    halvings: usize,
+    converged_on_step: bool,
+    last_step_k: f64,
+    history: Vec<f64>,
+}
+
+/// Checks the Newton controls shared by the nonlinear solvers.
+fn check_options(opts: &NonlinearThermalOptions) -> Result<(), MultiPhysicsError> {
+    if opts.max_iterations == 0 {
+        return Err(invalid("nonlinear solve needs max_iterations >= 1"));
+    }
+    let tol_ok = |t: f64| t.is_finite() && t >= 0.0;
+    if !tol_ok(opts.residual_abs_tol_w)
+        || !tol_ok(opts.residual_rel_tol)
+        || !tol_ok(opts.step_rel_tol)
+        || opts.residual_abs_tol_w + opts.residual_rel_tol <= 0.0
+    {
+        return Err(invalid(
+            "nonlinear tolerances must be finite, non-negative and not both zero",
+        ));
+    }
+    Ok(())
+}
+
+/// Damped Newton-Raphson on `R(T) = b + r(T) - A T` over the free nodes,
+/// from `temps` (fixed nodes already at their fixed value). Each iteration
+/// solves `(A + D(T)) dT = R(T)` and halves the step until every temperature
+/// stays finite positive kelvin and `|R|_2` decreases (Armijo), exactly as
+/// [`CoupledThermalProblem::solve_steady_nonlinear_with`] does for `A = K`.
+fn damped_newton(
+    p: &CoupledThermalProblem,
+    op: &Rows,
+    load: &[f64],
+    rad: &RadFaces,
+    free: &[bool],
+    mut temps: Vec<f64>,
+    opts: &NonlinearThermalOptions,
+) -> Result<NewtonOutcome, MultiPhysicsError> {
+    let n = load.len();
+    let zero_bcs: Vec<(usize, f64)> = p.fixed.iter().map(|&(node, _)| (node, 0.0)).collect();
+    let threshold = |scale: f64| opts.residual_abs_tol_w + opts.residual_rel_tol * scale;
+    let finite = |norm: f64, scale: f64| {
+        norm.is_finite() && scale.is_finite() && threshold(scale).is_finite()
+    };
+    // Residual, scale and norm at a candidate iterate, or `None` unless every
+    // temperature is finite positive kelvin and all three are finite.
+    let evaluate = |trial: &[f64]| {
+        if trial.iter().any(|t| !(t.is_finite() && *t > 0.0)) {
+            return None;
+        }
+        let (tr, ts) = residual_with(p, op, load, rad, trial, free);
+        let tn = free_norm(&tr, free);
+        finite(tn, ts).then_some((tr, ts, tn))
+    };
+    let (mut r, mut scale) = residual_with(p, op, load, rad, &temps, free);
+    let mut norm = free_norm(&r, free);
+    let mut history = vec![norm];
+    let mut iterations = 0;
+    let mut halvings = 0;
+    let mut converged_on_step = false;
+    let mut last_step_k = 0.0;
+    loop {
+        // Checked first: an overflowing residual gives `inf <= inf`.
+        if !finite(norm, scale) {
+            return Err(invalid("nonlinear thermal residual is not finite"));
+        }
+        if norm <= threshold(scale) {
+            break;
+        }
+        if iterations == opts.max_iterations {
+            return Err(invalid(
+                "nonlinear thermal solve did not converge within max_iterations",
+            ));
+        }
+        iterations += 1;
+        let mut builder = CsrBuilder::new(n, n).map_err(map_solver)?;
+        for (i, row) in op.iter().enumerate() {
+            for (&j, &a) in row {
+                builder.add_entry(i, j, a);
+            }
+        }
+        for (d, node) in p.radiative_diagonal(rad, &temps) {
+            builder.add_entry(node, node, d);
+        }
+        let mut rhs = r.clone();
+        for &(node, _) in &p.fixed {
+            rhs[node] = 0.0;
+        }
+        let (step, _) = builder
+            .solve_with_reactions(rhs, &zero_bcs)
+            .map_err(map_solver)?;
+        let step_max = step.iter().map(|d| d.abs()).fold(0.0, f64::max);
+        let t_max = temps.iter().copied().fold(0.0, f64::max);
+        if opts.step_rel_tol > 0.0 && step_max <= opts.step_rel_tol * t_max {
+            let trial: Vec<f64> = temps.iter().zip(&step).map(|(t, d)| t + d).collect();
+            // A full step to non-positive or non-finite kelvin, or to a
+            // non-finite residual, falls through to the line search.
+            if let Some((tr, ts, tn)) = evaluate(&trial) {
+                temps = trial;
+                (r, scale, norm) = (tr, ts, tn);
+                history.push(norm);
+                last_step_k = step_max;
+                converged_on_step = true;
+                break;
+            }
+        }
+        let mut alpha = 1.0;
+        let mut accepted = false;
+        for h in 0..=opts.max_step_halvings {
+            if h > 0 {
+                alpha *= 0.5;
+                halvings += 1;
+            }
+            let trial: Vec<f64> = temps
+                .iter()
+                .zip(&step)
+                .map(|(t, s)| t + alpha * s)
+                .collect();
+            let Some((tr, ts, tn)) = evaluate(&trial) else {
+                continue;
+            };
+            if tn <= (1.0 - 1e-4 * alpha) * norm || tn <= threshold(ts) {
+                temps = trial;
+                last_step_k = alpha * step_max;
+                (r, scale, norm) = (tr, ts, tn);
+                accepted = true;
+                break;
+            }
+        }
+        if !accepted {
+            return Err(invalid(
+                "nonlinear thermal line search failed to reduce the residual",
+            ));
+        }
+        history.push(norm);
+    }
+    Ok(NewtonOutcome {
+        temps,
+        residual: r,
+        norm,
+        tolerance_w: threshold(scale),
+        iterations,
+        halvings,
+        converged_on_step,
+        last_step_k,
+        history,
+    })
+}
+
+impl CoupledThermalProblem {
+    /// [`Self::nonlinear_setup`] with the heat capacity assembled, for
+    /// transient solves. Fails unless every material has `rho * cp > 0`.
+    fn transient_nonlinear_setup(
+        &self,
+        limits: &MultiPhysicsConfig,
+    ) -> Result<(Assembly, RadFaces, Vec<bool>), MultiPhysicsError> {
+        // Assembly checks that rho and cp are finite and non-negative.
+        let asm = self.assemble(limits, true)?;
+        if self.materials.iter().any(|m| {
+            let rho_cp = m.density_kg_m3 * m.specific_heat_j_kg_k;
+            !(rho_cp.is_finite() && rho_cp > 0.0)
+        }) {
+            return Err(invalid("transient needs rho * cp > 0 for every material"));
+        }
+        let rad = self
+            .radiation
+            .iter()
+            .map(|f| {
+                f.validate()?;
+                self.face_geometry(f.face)
+            })
+            .collect::<Result<RadFaces, _>>()?;
+        if self.fixed.iter().any(|&(_, t)| t <= 0.0) {
+            return Err(invalid(
+                "nonlinear solve needs positive kelvin fixed temperatures",
+            ));
+        }
+        let mut free = vec![true; asm.load.len()];
+        for &(n, _) in &self.fixed {
+            free[n] = false;
+        }
+        Ok((asm, rad, free))
+    }
+
+    /// Backward-Euler transient conduction with radiative faces, by damped
+    /// Newton-Raphson at every step with default [`NonlinearThermalOptions`].
+    /// Works without radiative faces too, where it matches
+    /// [`Self::solve_transient`].
+    pub fn solve_transient_nonlinear(
+        &self,
+        limits: &MultiPhysicsConfig,
+        initial_k: &[f64],
+        dt_s: f64,
+        steps: usize,
+    ) -> Result<Vec<NonlinearThermalSolution>, MultiPhysicsError> {
+        self.solve_transient_nonlinear_with(
+            limits,
+            initial_k,
+            dt_s,
+            steps,
+            &NonlinearThermalOptions::default(),
+        )
+    }
+
+    /// [`Self::solve_transient_nonlinear`] with explicit Newton controls.
+    ///
+    /// Starts from `initial_k` (one finite positive kelvin value per node);
+    /// fixed nodes take their fixed value from the first step. Step
+    /// `k = 1..=steps` solves
+    /// `f + (C / dt) T^{k-1} + r(T) - (K + C / dt) T = 0` on the free nodes,
+    /// warm-started from `T^{k-1}`, and reports `time_s = k * dt_s`, the
+    /// storage rate `sum_ij C_ij (T_j - T^{k-1}_j) / dt` and the Newton
+    /// diagnostics of that step. The residual tolerance scale includes the
+    /// `C / dt` terms.
+    ///
+    /// Fails closed (all [`MultiPhysicsError::InvalidParams`]) unless
+    /// `dt_s` is finite and positive with a finite `1 / dt_s` and capacity
+    /// operator, `steps >= 1`, every material has `rho * cp > 0`, fixed
+    /// temperatures are positive kelvin and `opts.initial_k` is `None` (the
+    /// start is `initial_k`); and on a non-finite (for example overflowing
+    /// `T^4`) residual, a failed line search or no convergence within
+    /// `max_iterations` at any step.
+    pub fn solve_transient_nonlinear_with(
+        &self,
+        limits: &MultiPhysicsConfig,
+        initial_k: &[f64],
+        dt_s: f64,
+        steps: usize,
+        opts: &NonlinearThermalOptions,
+    ) -> Result<Vec<NonlinearThermalSolution>, MultiPhysicsError> {
+        if !(dt_s.is_finite() && dt_s > 0.0) || steps == 0 {
+            return Err(invalid("transient needs dt > 0 and at least one step"));
+        }
+        if opts.initial_k.is_some() {
+            return Err(invalid(
+                "transient nonlinear solve starts from initial_k: opts.initial_k must be None",
+            ));
+        }
+        check_options(opts)?;
+        let (asm, rad, free) = self.transient_nonlinear_setup(limits)?;
+        self.check_temps(initial_k)?;
+        let inv_dt = 1.0 / dt_s;
+        if !inv_dt.is_finite() {
+            return Err(invalid("transient time step is too small"));
+        }
+        let mut op = asm.stiffness.clone();
+        for (row, cap) in op.iter_mut().zip(&asm.capacity) {
+            for (&j, &c) in cap {
+                *row.entry(j).or_insert(0.0) += c * inv_dt;
+            }
+        }
+        if op
+            .iter()
+            .flat_map(|row| row.values())
+            .any(|a| !a.is_finite())
+        {
+            return Err(invalid("transient capacity operator C / dt is not finite"));
+        }
+
+        let mut old = initial_k.to_vec();
+        let mut out = Vec::with_capacity(steps);
+        for step in 1..=steps {
+            let mut load = asm.load.clone();
+            for (b, row) in load.iter_mut().zip(&asm.capacity) {
+                *b += row.iter().map(|(&j, &c)| c * inv_dt * old[j]).sum::<f64>();
+            }
+            let mut start = old.clone();
+            for &(node, t) in &self.fixed {
+                start[node] = t;
+            }
+            let nt = damped_newton(self, &op, &load, &rad, &free, start, opts)?;
+            let temps = nt.temps;
+            let storage_rate_w: f64 = asm
+                .capacity
+                .iter()
+                .flat_map(|row| row.iter().map(|(&j, &c)| c * (temps[j] - old[j]) * inv_dt))
+                .sum();
+            let reactions: Vec<f64> = self
+                .fixed
+                .iter()
+                .map(|&(node, _)| -nt.residual[node])
+                .collect();
+            let radiation_heat_in_w: Vec<f64> = self
+                .radiation
+                .iter()
+                .zip(&rad)
+                .map(|(face, (nodes, area))| {
+                    let w = area / nodes.len() as f64;
+                    nodes
+                        .iter()
+                        .map(|&node| w * face.net_flux_in_w_m2(temps[node]))
+                        .sum()
+                })
+                .collect();
+            old.clone_from(&temps);
+            let thermal = self.post_with_radiation(
+                &asm,
+                step as f64 * dt_s,
+                temps,
+                reactions,
+                storage_rate_w,
+                &radiation_heat_in_w,
+            );
+            out.push(NonlinearThermalSolution {
+                thermal,
+                radiation_heat_in_w,
+                iterations: nt.iterations,
+                step_halvings: nt.halvings,
+                residual_norm_w: nt.norm,
+                tolerance_w: nt.tolerance_w,
+                converged_on_step: nt.converged_on_step,
+                last_step_k: nt.last_step_k,
+                residual_history_w: nt.history,
+            });
+        }
+        Ok(out)
     }
 }
