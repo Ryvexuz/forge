@@ -4,6 +4,7 @@ pub mod audio_fx;
 pub mod manifest;
 pub mod physics;
 pub mod play;
+pub mod replication;
 pub mod win32_game;
 
 #[cfg(target_os = "linux")]
@@ -12,6 +13,7 @@ pub use audio_device::backend::Playback as GameAudioOut;
 pub use live_link::audio_out::WinmmAudioOut as GameAudioOut;
 
 pub use audio_fx::{GameAudioEngine, GameAudioKind, SpatialAudioEvent};
+pub use replication::{FullStateDelta, InputTape, playable_game_checksum};
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BinaryHeap};
