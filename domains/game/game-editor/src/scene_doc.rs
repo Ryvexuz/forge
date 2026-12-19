@@ -548,10 +548,17 @@ fn parse_document(text: &str) -> Result<SceneEditor, SceneDocError> {
                 let output = toks[2]
                     .parse::<usize>()
                     .map_err(|_| err(format!("bad index '{}'", toks[2])))?;
+                if toks.len() - 3 > ScriptGraph::MAX_NODES {
+                    return Err(err(format!(
+                        "script rule exceeds {} nodes",
+                        ScriptGraph::MAX_NODES
+                    )));
+                }
                 let mut graph = ScriptGraph::default();
                 for tok in &toks[3..] {
                     graph.add_node(decode_op(tok).map_err(&err)?);
                 }
+                validate_script_graph(&graph).map_err(&err)?;
                 ed.add_script_rule(ScriptRule {
                     name,
                     graph,
@@ -591,6 +598,14 @@ fn parse_document(text: &str) -> Result<SceneEditor, SceneDocError> {
 
     ed.validate_hierarchy().map_err(SceneDocError::Invalid)?;
     for node in ed.nodes.values() {
+        if let Some(pid) = node.prefab_id.as_deref()
+            && !ed.prefabs.contains_key(pid)
+        {
+            return Err(SceneDocError::Invalid(format!(
+                "node {} references unregistered prefab '{pid}'",
+                node.id
+            )));
+        }
         if node.overridden_keys.is_empty() {
             continue;
         }
@@ -618,6 +633,72 @@ fn parse_document(text: &str) -> Result<SceneEditor, SceneDocError> {
         }
     }
     Ok(ed)
+}
+
+/// Structural checks a loaded script graph must pass before it is installed:
+/// node budget, finite constants, finite and ordered clamp bounds, in-bounds
+/// operand indices and no cycles (checked over every node, not only those
+/// reachable from the output, so a disconnected cycle cannot hide).
+fn validate_script_graph(graph: &ScriptGraph) -> Result<(), String> {
+    let n = graph.ops.len();
+    if n > ScriptGraph::MAX_NODES {
+        return Err(format!(
+            "script rule exceeds {} nodes",
+            ScriptGraph::MAX_NODES
+        ));
+    }
+    let check = |i: usize, j: usize| {
+        if j < n {
+            Ok(j)
+        } else {
+            Err(format!("script node {i} references out-of-range node {j}"))
+        }
+    };
+    let mut deps: Vec<Vec<usize>> = Vec::with_capacity(n);
+    for (i, op) in graph.ops.iter().enumerate() {
+        deps.push(match op {
+            ScriptOp::Const(v) => {
+                if !v.is_finite() {
+                    return Err(format!("non-finite constant at script node {i}"));
+                }
+                Vec::new()
+            }
+            ScriptOp::Param(_) => Vec::new(),
+            ScriptOp::Add(a, b) | ScriptOp::Mul(a, b) => vec![check(i, *a)?, check(i, *b)?],
+            ScriptOp::Clamp { src, min, max } => {
+                if !min.is_finite() || !max.is_finite() || min > max {
+                    return Err(format!("invalid clamp bounds at script node {i}"));
+                }
+                vec![check(i, *src)?]
+            }
+        });
+    }
+    // Iterative three-colour DFS: 0 = unvisited, 1 = on stack, 2 = done.
+    let mut state = vec![0_u8; n];
+    for root in 0..n {
+        if state[root] != 0 {
+            continue;
+        }
+        let mut stack = vec![(root, 0_usize)];
+        state[root] = 1;
+        while let Some(&mut (node, ref mut next)) = stack.last_mut() {
+            if let Some(&dep) = deps[node].get(*next) {
+                *next += 1;
+                match state[dep] {
+                    0 => {
+                        state[dep] = 1;
+                        stack.push((dep, 0));
+                    }
+                    1 => return Err(format!("script cycle at node {dep}")),
+                    _ => {}
+                }
+            } else {
+                state[node] = 2;
+                stack.pop();
+            }
+        }
+    }
+    Ok(())
 }
 
 fn parse_f64(tok: &str) -> Result<f64, String> {

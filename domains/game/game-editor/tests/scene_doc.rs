@@ -523,3 +523,68 @@ fn snap_to_grid_is_exact_and_undoable() {
     assert!(ed.snap_to_grid(&[off_grid, 999], cell).is_err());
     assert_eq!(ed.save_scene_text(), before);
 }
+
+#[test]
+fn rejects_dangling_prefab_without_overrides() {
+    let base = small_scene().save_scene_text();
+    let line = base.lines().find(|l| l.starts_with("node 1 ")).unwrap();
+    let dangling = line.strip_suffix(" -").unwrap().to_string() + " ghost";
+    let doc = replace_line(&base, "node 1 ", &dangling);
+    let err = assert_rejected(&doc, "dangling prefab without overrides");
+    assert!(
+        err.to_string().contains("unregistered prefab 'ghost'"),
+        "{err}"
+    );
+
+    // Same reference resolves once the prefab is declared.
+    let declared = doc.replacen("node 1 ", "prefab ghost 1.0\nnode 1 ", 1);
+    SceneEditor::new().load_scene_text(&declared).unwrap();
+}
+
+#[test]
+fn rejects_invalid_script_rules() {
+    let base = small_scene().save_scene_text();
+    let cases = [
+        ("rule r 0 c:NaN", "constant"),
+        ("rule r 0 c:inf", "constant"),
+        ("rule r 0 c:-inf", "constant"),
+        ("rule r 1 c:0.0 k:0:NaN:1.0", "clamp bounds"),
+        ("rule r 1 c:0.0 k:0:0.0:inf", "clamp bounds"),
+        ("rule r 1 c:0.0 k:0:5.0:1.0", "clamp bounds"),
+        ("rule r 0 a:999:999", "out-of-range"),
+        ("rule r 1 c:1.0 m:0:2", "out-of-range"),
+        ("rule r 0 k:7:0.0:1.0", "out-of-range"),
+        ("rule r 0 a:0:0", "cycle"),
+        ("rule r 0 k:0:0.0:1.0", "cycle"),
+        // Disconnected cycle (nodes 1 and 2) not reachable from output 0.
+        ("rule r 0 c:1.0 a:2:0 m:1:0", "cycle"),
+    ];
+    for (rule, expect) in cases {
+        let doc = base.replacen("end\n", &format!("{rule}\nend\n"), 1);
+        let err = assert_rejected(&doc, rule);
+        assert!(err.to_string().contains(expect), "{rule}: {err}");
+    }
+
+    // Exactly MAX_NODES ops are accepted; one more is rejected.
+    let ops = |n: usize| vec!["c:1.0"; n].join(" ");
+    let at_cap = base.replacen(
+        "end\n",
+        &format!("rule r 0 {}\nend\n", ops(ScriptGraph::MAX_NODES)),
+        1,
+    );
+    SceneEditor::new().load_scene_text(&at_cap).unwrap();
+    let over = base.replacen(
+        "end\n",
+        &format!("rule r 0 {}\nend\n", ops(ScriptGraph::MAX_NODES + 1)),
+        1,
+    );
+    let err = assert_rejected(&over, "oversized script graph");
+    assert!(err.to_string().contains("1024 nodes"), "{err}");
+
+    // A valid diamond DAG (shared input) still loads and evaluates.
+    let good = base.replacen("end\n", "rule r 3 c:2.0 a:0:0 m:1:0 k:2:0.0:5.0\nend\n", 1);
+    let mut ed = SceneEditor::new();
+    ed.load_scene_text(&good).unwrap();
+    let rule = &ed.script_rules[0];
+    assert_eq!(rule.graph.eval(rule.output, &BTreeMap::new()).unwrap(), 5.0);
+}
