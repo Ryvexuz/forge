@@ -9,6 +9,7 @@ pub mod nonlinear;
 pub mod quadratic;
 pub mod solid_modal;
 pub mod solver;
+pub mod stress_analysis;
 pub mod thermal;
 
 pub use config::{ConfigError, FemConfig};
@@ -33,4 +34,9 @@ pub use solid_modal::{
     modal_3d_lowest_modes_sparse, solve_solid_modal_system, to_numerics_csr,
 };
 pub use solver::{solve_dense, CsrBuilder, CsrMatrix, DirectFactor, SolverError};
+pub use stress_analysis::{
+    FailureCriterion, PrincipalStresses, SafetyFactorReport, StressAnalysisError,
+    equivalent_stress, evaluate_field_safety, evaluate_von_mises_scalar_safety,
+    hydrostatic_stress, principal_stresses, stress_triaxiality, tresca_stress,
+};
 pub use thermal::solve_tet3d_thermal;
