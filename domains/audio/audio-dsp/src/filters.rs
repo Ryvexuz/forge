@@ -191,13 +191,36 @@ pub fn rbj_coeffs(
         }
     };
 
-    Ok(BiquadCoeffs {
+    let coeffs = BiquadCoeffs {
         b0: b0 / a0,
         b1: b1 / a0,
         b2: b2 / a0,
         a1: a1 / a0,
         a2: a2 / a0,
-    })
+    };
+    // Extreme-but-finite inputs (e.g. a subnormal `q`) can overflow `alpha`
+    // to `inf` (`inf / inf = NaN`), or round `a2` to exactly `-1` so a pole
+    // lands on/outside the unit circle. Exactly evaluated, every valid RBJ
+    // design is strictly stable, so reject anything non-finite or outside the
+    // stability triangle `|a2| < 1, |a1| < 1 + a2` rather than hand out a
+    // filter that would blow up or poison the TDF-II state.
+    let finite = alpha.is_finite()
+        && [coeffs.b0, coeffs.b1, coeffs.b2, coeffs.a1, coeffs.a2]
+            .iter()
+            .all(|c| c.is_finite());
+    if !finite {
+        return Err(DspError::InvalidConfig(format!(
+            "filter coefficients are not finite for f0 = {f0}, q = {q} at sample_rate {sample_rate}"
+        )));
+    }
+    if !(coeffs.a2.abs() < 1.0 && coeffs.a1.abs() < 1.0 + coeffs.a2) {
+        return Err(DspError::InvalidConfig(format!(
+            "filter is not strictly stable after rounding for f0 = {f0}, q = {q} \
+             at sample_rate {sample_rate} (a1 = {}, a2 = {})",
+            coeffs.a1, coeffs.a2
+        )));
+    }
+    Ok(coeffs)
 }
 
 /// Evaluates `|H(e^{jω})|` of `c` at frequency `f` (Hz) for sample rate `sr`, in `f64`.

@@ -85,6 +85,24 @@ fn check_channels(channels: usize) -> Result<(), DspError> {
     Ok(())
 }
 
+/// Computes the interleaved lookahead delay length `lookahead * channels`,
+/// rejecting `usize` overflow instead of wrapping or panicking.
+fn delay_len(lookahead: usize, channels: usize) -> Result<usize, DspError> {
+    lookahead.checked_mul(channels).ok_or_else(|| {
+        DspError::InvalidConfig(format!(
+            "lookahead delay size ({lookahead} * {channels} channels) overflows usize"
+        ))
+    })
+}
+
+/// Ensures `buf` can hold `len` elements without a further allocation, turning
+/// capacity overflow / allocation failure into `InvalidConfig` (no abort).
+/// Leaves the contents untouched so callers can fail before mutating state.
+fn reserve_len<T>(buf: &mut Vec<T>, len: usize) -> Result<(), DspError> {
+    buf.try_reserve_exact(len.saturating_sub(buf.len()))
+        .map_err(|e| DspError::InvalidConfig(format!("cannot allocate {len} samples: {e}")))
+}
+
 fn check_block(
     who: &str,
     prepared: bool,
@@ -320,13 +338,15 @@ impl Processor for Compressor {
         if sample_rate == 0 {
             return Err(DspError::InvalidConfig("sample_rate must be > 0".into()));
         }
+        let delay_total = delay_len(self.params.lookahead_samples, self.channels)?;
+        reserve_len(&mut self.mean_square, self.channels)?;
+        reserve_len(&mut self.delay, delay_total)?;
         self.sample_rate = sample_rate as f64;
         self.update_coeffs();
         self.mean_square.clear();
         self.mean_square.resize(self.channels, 0.0);
         self.delay.clear();
-        self.delay
-            .resize(self.params.lookahead_samples * self.channels, 0.0);
+        self.delay.resize(delay_total, 0.0);
         self.delay_pos = 0;
         self.gr_db = 0.0;
         self.prepared = true;
@@ -504,9 +524,11 @@ impl Limiter {
         self.lookahead
     }
 
-    /// Current gain reduction (non-negative dB).
+    /// Current gain reduction (non-negative dB). A fully closed gain (the
+    /// fixed-point box average can floor to exactly `0`) reports the finite
+    /// floor `-LEVEL_FLOOR_DB` rather than `+inf`.
     pub fn gain_reduction_db(&self) -> f32 {
-        (-20.0 * self.gain.log10()).max(0.0) as f32
+        (-level_db(self.gain)).max(0.0) as f32
     }
 
     fn push_min(&mut self, index: u64, value: f64) {
@@ -537,6 +559,8 @@ impl Processor for Limiter {
         if sample_rate == 0 {
             return Err(DspError::InvalidConfig("sample_rate must be > 0".into()));
         }
+        let delay_total = delay_len(self.lookahead, self.channels)?;
+        reserve_len(&mut self.delay, delay_total)?;
         self.sample_rate = sample_rate as f64;
         self.target_lin = self.ceiling_lin() * (1.0 - LIMITER_ROUNDING_HEADROOM);
         self.alpha_release = one_pole(self.release_ms, self.sample_rate);
@@ -553,7 +577,7 @@ impl Processor for Limiter {
         self.box_pos = 0;
         self.box_sum = FIXED_ONE as u64 * window as u64;
         self.delay.clear();
-        self.delay.resize(self.lookahead * self.channels, 0.0);
+        self.delay.resize(delay_total, 0.0);
         self.delay_pos = 0;
         self.prepared = true;
         Ok(())

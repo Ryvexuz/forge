@@ -400,3 +400,77 @@ fn set_params_retunes_prepared_filter() {
     assert_eq!(fx.f0(), 2_000.0);
     assert_eq!(fx.coeffs(), Some(c));
 }
+
+// ---------------------------------------------------------------------------
+// HR-G1902 regressions
+// ---------------------------------------------------------------------------
+
+/// A tiny but finite positive `q` makes `alpha = sin(w0) / (2q)` overflow to
+/// `inf` (`inf / inf = NaN` coefficients) or become so large that `a2` rounds
+/// to exactly `-1` (a pole outside the unit circle). Both used to come back as
+/// `Ok`; every kind must now reject them with `InvalidConfig`.
+#[test]
+fn rbj_rejects_tiny_q_that_overflows_alpha() {
+    for &q in &[1e-309, f64::MIN_POSITIVE, 5e-324] {
+        for kind in all_kinds(6.0) {
+            assert_invalid(
+                rbj_coeffs(kind, SR, 1000.0, q),
+                &format!("{kind:?} q = {q:e}"),
+            );
+        }
+    }
+}
+
+/// Any `Ok` result over a sweep of extreme-but-finite `q` (including values
+/// just above the overflow edge) and gains has only finite coefficients and
+/// strictly stable poles (inside the stability triangle).
+#[test]
+fn rbj_ok_results_are_always_finite_for_extreme_q() {
+    let qs = [
+        1e-300,
+        1e-200,
+        1e-100,
+        1e-20,
+        1e-3,
+        1e3,
+        1e100,
+        1e300,
+        f64::MAX,
+    ];
+    for &q in &qs {
+        for &gain_db in &[-48.0, 0.0, 48.0] {
+            for kind in all_kinds(gain_db) {
+                for &f0 in &[1e-3, 20.0, 1000.0, 23_999.0] {
+                    if let Ok(c) = rbj_coeffs(kind, SR, f0, q) {
+                        for (name, v) in [
+                            ("b0", c.b0),
+                            ("b1", c.b1),
+                            ("b2", c.b2),
+                            ("a1", c.a1),
+                            ("a2", c.a2),
+                        ] {
+                            assert!(v.is_finite(), "{kind:?} f0={f0} q={q:e}: {name} = {v}");
+                        }
+                        assert!(
+                            c.a2.abs() < 1.0 && c.a1.abs() < 1.0 + c.a2,
+                            "{kind:?} f0={f0} q={q:e}: unstable a1={} a2={}",
+                            c.a1,
+                            c.a2
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// `FilterEffect` prepare propagates the rejection and stays unprepared, so a
+/// NaN filter can never poison the TDF-II state.
+#[test]
+fn filter_effect_prepare_rejects_tiny_q() {
+    let mut f = FilterEffect::new(RbjKind::Peaking { gain_db: 6.0 }, 1000.0, 1e-309)
+        .expect("construction validates ranges only");
+    assert_invalid(f.prepare(48_000, 64), "FilterEffect tiny q");
+    let mut b = Block::from_interleaved(4, 2, 48_000, vec![0.25; 8]).expect("blk");
+    assert!(f.process(&mut b).is_err(), "must stay unprepared");
+}

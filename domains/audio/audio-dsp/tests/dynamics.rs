@@ -535,3 +535,85 @@ fn channel_mismatch_is_block_mismatch() {
         Err(DspError::BlockMismatch(_))
     ));
 }
+
+// ---------------------------------------------------------------------------
+// HR-G1902 regressions
+// ---------------------------------------------------------------------------
+
+/// `lookahead * channels` overflowing `usize` must be rejected by `prepare`
+/// (no debug-build panic, no release-build wrap to an empty delay line) and
+/// must leave the processor unprepared.
+#[test]
+fn prepare_rejects_lookahead_channel_overflow() {
+    let huge = usize::MAX / 2 + 1;
+
+    let mut lim = Limiter::with_channels(-1.0, 50.0, 2, huge).expect("construct");
+    assert_invalid(
+        lim.prepare(SR_U, 480),
+        "limiter lookahead*channels overflow",
+    );
+    let mut lim = Limiter::with_channels(-1.0, 50.0, MAX_LOOKAHEAD_SAMPLES, huge).expect("c");
+    assert_invalid(lim.prepare(SR_U, 480), "limiter max lookahead overflow");
+    // Not prepared: process must still fail closed.
+    let mut b = Block::from_interleaved(1, 1, SR_U, vec![0.5]).expect("blk");
+    assert!(lim.process(&mut b).is_err(), "limiter must stay unprepared");
+
+    let mut params = base_params(0.0);
+    params.lookahead_samples = 2;
+    let mut comp = Compressor::with_channels(params, Detector::Peak, huge).expect("construct");
+    assert_invalid(
+        comp.prepare(SR_U, 480),
+        "compressor lookahead*channels overflow",
+    );
+    let mut b = Block::from_interleaved(1, 1, SR_U, vec![0.5]).expect("blk");
+    assert!(
+        comp.process(&mut b).is_err(),
+        "compressor must stay unprepared"
+    );
+}
+
+/// Sizes that do not overflow `usize` but exceed `isize::MAX` bytes are
+/// reported as `InvalidConfig` instead of aborting on allocation.
+#[test]
+fn prepare_rejects_unallocatable_buffers() {
+    let huge = usize::MAX / 2 + 1;
+
+    let mut lim = Limiter::with_channels(-1.0, 50.0, 1, huge).expect("construct");
+    assert_invalid(lim.prepare(SR_U, 480), "limiter delay capacity overflow");
+
+    // Zero lookahead: the per-channel detector state alone is unallocatable.
+    let mut comp = Compressor::with_channels(base_params(0.0), Detector::Peak, huge).expect("c");
+    assert_invalid(
+        comp.prepare(SR_U, 480),
+        "compressor detector capacity overflow",
+    );
+}
+
+/// When the peak exceeds the ceiling by more than the fixed-point resolution
+/// (`2^32`), the limiter's gain floors to exactly zero. The reported gain
+/// reduction must stay finite (the `-LEVEL_FLOOR_DB` floor), never `+inf`,
+/// and the output must still respect the ceiling.
+#[test]
+fn limiter_gain_reduction_is_finite_when_gain_floors_to_zero() {
+    for &(ceiling_db, amp) in &[(-120.0, 1.0e5f32), (0.0, 1.0e10f32)] {
+        let lookahead = 4;
+        let mut lim = Limiter::with_channels(ceiling_db, 50.0, lookahead, 1).expect("lim");
+        lim.prepare(SR_U, 64).expect("prepare");
+        let frames = 64;
+        let mut b = Block::from_interleaved(frames, 1, SR_U, vec![amp; frames]).expect("blk");
+        lim.process(&mut b).expect("process");
+        let gr = lim.gain_reduction_db();
+        assert!(
+            gr.is_finite(),
+            "ceiling {ceiling_db} dB, amp {amp}: gr = {gr}"
+        );
+        assert_eq!(gr, 200.0, "ceiling {ceiling_db} dB, amp {amp}: floor GR");
+        let ceiling = lim.ceiling_lin();
+        for (i, &s) in b.samples().iter().enumerate().skip(lookahead) {
+            assert!(
+                (s as f64).abs() <= ceiling,
+                "sample {i}: |{s}| > ceiling {ceiling}"
+            );
+        }
+    }
+}
