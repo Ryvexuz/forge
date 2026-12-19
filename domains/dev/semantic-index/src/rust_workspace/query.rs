@@ -123,7 +123,7 @@ impl RustWorkspaceIndex {
             .unwrap_or_default()
     }
 
-    fn normalize_indexed_file(&self, file: &str) -> Result<String> {
+    pub(super) fn normalize_indexed_file(&self, file: &str) -> Result<String> {
         let relative = match Path::new(file).strip_prefix(&self.root) {
             Ok(stripped) if Path::new(file).is_absolute() => stripped
                 .to_str()
@@ -201,7 +201,7 @@ fn symbol_order(a: &WorkspaceSymbol, b: &WorkspaceSymbol) -> Ordering {
 }
 
 /// Module segments implied by a file's position in Cargo's default layout.
-fn file_module_segments(file: &str, crate_dir: &str) -> Vec<String> {
+pub(super) fn file_module_segments(file: &str, crate_dir: &str) -> Vec<String> {
     let in_crate = if crate_dir.is_empty() {
         file
     } else {
@@ -238,7 +238,7 @@ fn file_module_segments(file: &str, crate_dir: &str) -> Vec<String> {
 }
 
 /// Names of the inline `mod` blocks enclosing a definition, outermost first.
-fn inline_module_segments(name_node: SyntaxNode<'_>, src: &str) -> Vec<String> {
+pub(super) fn inline_module_segments(name_node: SyntaxNode<'_>, src: &str) -> Vec<String> {
     let mut segs = Vec::new();
     let mut cur = name_node.parent().and_then(|item| item.parent());
     while let Some(node) = cur {
