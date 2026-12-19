@@ -5,6 +5,7 @@ use std::fmt;
 
 use crate::automation::AutomationLane;
 use crate::midi::MidiClip;
+use crate::tempo_map::{TempoMap, render_midi_with_tempo_map};
 
 pub const MASTER_BUS: usize = 0;
 
@@ -215,9 +216,46 @@ impl DawSession {
     }
 
     pub fn mixdown_stereo(&self, total_frames: usize, bpm: f64) -> Result<(Vec<[f64; 2]>, MixStats), SessionError> {
+        if !bpm.is_finite() || bpm <= 0.0 {
+            return Err(SessionError::InvalidRange);
+        }
+        self.mixdown_stereo_with(total_frames, |m| {
+            Ok(m.render_stereo(total_frames, self.sample_rate, bpm))
+        })
+    }
+
+    /// Mixes down all tracks and buses using a [`TempoMap`] for MIDI clip rendering.
+    ///
+    /// Matches [`Self::mixdown_stereo`] bit-for-bit at constant tempo when `sample_rate`
+    /// matches `self.sample_rate`.
+    pub fn mixdown_stereo_with_tempo_map(
+        &self,
+        tempo_map: &TempoMap,
+        total_frames: usize,
+        sample_rate: u32,
+    ) -> Result<(Vec<[f64; 2]>, MixStats), SessionError> {
+        if sample_rate == 0 {
+            return Err(SessionError::InvalidRange);
+        }
+        self.mixdown_stereo_with(total_frames, |m| {
+            render_midi_with_tempo_map(m, tempo_map, total_frames, sample_rate)
+                .map_err(|_| SessionError::InvalidRange)
+        })
+    }
+
+    fn mixdown_stereo_with<F>(
+        &self,
+        total_frames: usize,
+        render_midi: F,
+    ) -> Result<(Vec<[f64; 2]>, MixStats), SessionError>
+    where
+        F: Fn(&MidiClip) -> Result<Vec<[f64; 2]>, SessionError>,
+    {
         let master_bus = self.buses.get(&MASTER_BUS).ok_or(SessionError::MissingBus(MASTER_BUS))?;
-        if total_frames == 0 || !bpm.is_finite() || bpm <= 0.0 || !master_bus.gain.is_finite()
-            || !self.limiter_ceiling.is_finite() || self.limiter_ceiling <= 0.0
+        if total_frames == 0
+            || !master_bus.gain.is_finite()
+            || !self.limiter_ceiling.is_finite()
+            || self.limiter_ceiling <= 0.0
         {
             return Err(SessionError::InvalidRange);
         }
@@ -235,10 +273,10 @@ impl DawSession {
             if !bus_bufs.contains_key(&tr.output_bus) {
                 return Err(SessionError::MissingBus(tr.output_bus));
             }
-            let midi_buf = tr
-                .midi_clip
-                .as_ref()
-                .map(|m| m.render_stereo(total_frames, self.sample_rate, bpm));
+            let midi_buf = match tr.midi_clip.as_ref() {
+                Some(m) => Some(render_midi(m)?),
+                None => None,
+            };
             let angle = (tr.pan.clamp(-1.0, 1.0) + 1.0) * std::f64::consts::FRAC_PI_4;
             let (pan_l, pan_r) = (angle.cos(), angle.sin());
 
