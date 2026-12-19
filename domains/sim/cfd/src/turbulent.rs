@@ -551,6 +551,15 @@ impl Pressure {
 /// `(k, epsilon, nu_t)` cell fields.
 type KEpsFields = (Vec<f64>, Vec<f64>, Vec<f64>);
 
+/// Candidate mutable fields produced by a single explicit flow step (or the displaced
+/// previous fields retained for atomic rollback if a coupled stage fails).
+pub(crate) struct FlowStepFields {
+    u: Vec<f64>,
+    v: Vec<f64>,
+    p: Vec<f64>,
+    turbulence: Option<KEpsFields>,
+}
+
 /// A wall corner where the momentum predictor sets the tangential shear stress.
 #[derive(Debug, Clone, Copy)]
 struct WallSite {
@@ -1050,6 +1059,26 @@ impl TurbulentFlow {
     /// Advance one explicit step and return the maximum absolute fluid-cell divergence
     /// after projection. On error the state is unchanged.
     pub fn step(&mut self, dt: f64) -> Result<f64, CfdError> {
+        let (mut next, max_div) = self.compute_step_with_v_body_force(dt, None)?;
+        self.swap_step_fields(&mut next);
+        Ok(max_div)
+    }
+
+    /// Compute one explicit step with an optional per-`v`-face vertical body-force
+    /// acceleration (`m/s^2`, row-major `nx x (ny + 1)`) added to `body_force[1]`,
+    /// without mutating `self`.
+    pub(crate) fn compute_step_with_v_body_force(
+        &self,
+        dt: f64,
+        v_force: Option<&[f64]>,
+    ) -> Result<(FlowStepFields, f64), CfdError> {
+        if let Some(vf) = v_force
+            && (vf.len() != self.v.len() || vf.iter().any(|x| !x.is_finite()))
+        {
+            return Err(CfdError::InvalidPhysics(
+                "vertical body force must have nx * (ny + 1) finite values",
+            ));
+        }
         let (adv, diff) = self.rates();
         if !dt.is_finite()
             || dt <= 0.0
@@ -1059,7 +1088,7 @@ impl TurbulentFlow {
         {
             return Err(CfdError::UnstableCfl);
         }
-        let (mut u, mut v) = self.predict(dt);
+        let (mut u, mut v) = self.predict(dt, v_force);
         let p = self.project(&mut u, &mut v, dt)?;
         let turbulence = match self.turbulence {
             TurbulenceModel::Laminar => None,
@@ -1069,19 +1098,31 @@ impl TurbulentFlow {
         if !max_div.is_finite() || u.iter().chain(&v).any(|x| !x.is_finite()) {
             return Err(CfdError::InvalidPhysics("non-finite velocity"));
         }
-        self.u = u;
-        self.v = v;
-        self.p = p;
-        if let Some((k, eps, nu_t)) = turbulence {
-            self.k = k;
-            self.eps = eps;
-            self.nu_t = nu_t;
+        Ok((
+            FlowStepFields {
+                u,
+                v,
+                p,
+                turbulence,
+            },
+            max_div,
+        ))
+    }
+
+    /// Exchange all mutable field vectors of `self` with `fields` in O(1) without cloning.
+    pub(crate) fn swap_step_fields(&mut self, fields: &mut FlowStepFields) {
+        std::mem::swap(&mut self.u, &mut fields.u);
+        std::mem::swap(&mut self.v, &mut fields.v);
+        std::mem::swap(&mut self.p, &mut fields.p);
+        if let Some((k, eps, nu_t)) = &mut fields.turbulence {
+            std::mem::swap(&mut self.k, k);
+            std::mem::swap(&mut self.eps, eps);
+            std::mem::swap(&mut self.nu_t, nu_t);
         }
-        Ok(max_div)
     }
 
     /// Explicit momentum predictor from the current fields.
-    fn predict(&self, dt: f64) -> (Vec<f64>, Vec<f64>) {
+    fn predict(&self, dt: f64, v_force: Option<&[f64]>) -> (Vec<f64>, Vec<f64>) {
         let g = &self.grid;
         let (u, v, nu_t) = (&self.u, &self.v, &self.nu_t);
         let (ni, nj) = (g.ni(), g.nj());
@@ -1152,7 +1193,11 @@ impl TurbulentFlow {
                 let tau_n = 2.0 * nu_e(i, j) * (vn - vc) / g.dy;
                 let tau_s = 2.0 * nu_e(i, j - 1) * (vc - vs) / g.dy;
                 let visc = (tau_n - tau_s) / g.dy + (tau_xy_v(i + 1, j) - tau_xy_v(i, j)) / g.dx;
-                v_star[idx] = vc + dt * (visc - duv_dx - dv2_dy + fy);
+                let total_fy = match v_force {
+                    Some(vf) => fy + vf[idx],
+                    None => fy,
+                };
+                v_star[idx] = vc + dt * (visc - duv_dx - dv2_dy + total_fy);
             }
         }
         self.sync_u_boundaries(&mut u_star);
@@ -1344,5 +1389,10 @@ impl TurbulentFlow {
     /// Constants of the active Launder–Spalding wall function, if any.
     pub(crate) fn wall_function_params(&self) -> Option<WallFunctionParams> {
         self.wall_params().copied()
+    }
+
+    /// Tangential speed of the top wall (`y = ly`).
+    pub(crate) fn lid_speed(&self) -> f64 {
+        self.grid.lid
     }
 }
