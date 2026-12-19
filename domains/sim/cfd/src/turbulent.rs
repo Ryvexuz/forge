@@ -551,6 +551,15 @@ impl Pressure {
 /// `(k, epsilon, nu_t)` cell fields.
 type KEpsFields = (Vec<f64>, Vec<f64>, Vec<f64>);
 
+/// Candidate mutable fields produced by a single explicit flow step (or the displaced
+/// previous fields retained for atomic rollback if a coupled stage fails).
+pub(crate) struct FlowStepFields {
+    u: Vec<f64>,
+    v: Vec<f64>,
+    p: Vec<f64>,
+    turbulence: Option<KEpsFields>,
+}
+
 /// A wall corner where the momentum predictor sets the tangential shear stress.
 #[derive(Debug, Clone, Copy)]
 struct WallSite {
@@ -1050,16 +1059,19 @@ impl TurbulentFlow {
     /// Advance one explicit step and return the maximum absolute fluid-cell divergence
     /// after projection. On error the state is unchanged.
     pub fn step(&mut self, dt: f64) -> Result<f64, CfdError> {
-        self.step_with_v_body_force(dt, None)
+        let (mut next, max_div) = self.compute_step_with_v_body_force(dt, None)?;
+        self.swap_step_fields(&mut next);
+        Ok(max_div)
     }
 
-    /// Advance one explicit step with an optional per-`v`-face vertical body-force
-    /// acceleration (`m/s^2`, row-major `nx x (ny + 1)`) added to `body_force[1]`.
-    pub(crate) fn step_with_v_body_force(
-        &mut self,
+    /// Compute one explicit step with an optional per-`v`-face vertical body-force
+    /// acceleration (`m/s^2`, row-major `nx x (ny + 1)`) added to `body_force[1]`,
+    /// without mutating `self`.
+    pub(crate) fn compute_step_with_v_body_force(
+        &self,
         dt: f64,
         v_force: Option<&[f64]>,
-    ) -> Result<f64, CfdError> {
+    ) -> Result<(FlowStepFields, f64), CfdError> {
         if let Some(vf) = v_force
             && (vf.len() != self.v.len() || vf.iter().any(|x| !x.is_finite()))
         {
@@ -1086,15 +1098,27 @@ impl TurbulentFlow {
         if !max_div.is_finite() || u.iter().chain(&v).any(|x| !x.is_finite()) {
             return Err(CfdError::InvalidPhysics("non-finite velocity"));
         }
-        self.u = u;
-        self.v = v;
-        self.p = p;
-        if let Some((k, eps, nu_t)) = turbulence {
-            self.k = k;
-            self.eps = eps;
-            self.nu_t = nu_t;
+        Ok((
+            FlowStepFields {
+                u,
+                v,
+                p,
+                turbulence,
+            },
+            max_div,
+        ))
+    }
+
+    /// Exchange all mutable field vectors of `self` with `fields` in O(1) without cloning.
+    pub(crate) fn swap_step_fields(&mut self, fields: &mut FlowStepFields) {
+        std::mem::swap(&mut self.u, &mut fields.u);
+        std::mem::swap(&mut self.v, &mut fields.v);
+        std::mem::swap(&mut self.p, &mut fields.p);
+        if let Some((k, eps, nu_t)) = &mut fields.turbulence {
+            std::mem::swap(&mut self.k, k);
+            std::mem::swap(&mut self.eps, eps);
+            std::mem::swap(&mut self.nu_t, nu_t);
         }
-        Ok(max_div)
     }
 
     /// Explicit momentum predictor from the current fields.

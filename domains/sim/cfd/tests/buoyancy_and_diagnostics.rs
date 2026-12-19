@@ -1033,3 +1033,223 @@ fn stably_stratified_top_hot_cavity_remains_quiescent_with_unit_nusselt() {
     assert!(rel_err(nu_cold, 1.0) < 1e-5, "nu_cold = {nu_cold}");
     assert!(rel_err(nu_mean, 1.0) < 1e-5, "nu_mean = {nu_mean}");
 }
+
+#[derive(Debug, PartialEq, Eq)]
+struct BuoyantBitsSnapshot {
+    u: Vec<u64>,
+    v: Vec<u64>,
+    p: Vec<u64>,
+    k: Vec<u64>,
+    eps: Vec<u64>,
+    nu_t: Vec<u64>,
+    temperature: Vec<u64>,
+}
+
+fn snapshot_buoyant_bits(buoyant: &BuoyantFlow) -> BuoyantBitsSnapshot {
+    let to_bits = |slice: &[f64]| slice.iter().map(|x| x.to_bits()).collect();
+    BuoyantBitsSnapshot {
+        u: to_bits(buoyant.flow.u()),
+        v: to_bits(buoyant.flow.v()),
+        p: to_bits(buoyant.flow.p()),
+        k: to_bits(buoyant.flow.k()),
+        eps: to_bits(buoyant.flow.epsilon()),
+        nu_t: to_bits(buoyant.flow.nu_t()),
+        temperature: to_bits(buoyant.thermal.temperature()),
+    }
+}
+
+#[test]
+fn buoyant_step_rolls_back_laminar_state_on_post_flow_thermal_cfl_failure() {
+    let build = || {
+        let (nx, ny) = (8, 8);
+        let (ra, pr, nu, length, delta_t, t_ref) = (1.0e5, 0.5, 0.5, 1.0, 10.0, 300.0);
+        let (buoyancy, alpha) =
+            BoussinesqConfig::from_rayleigh(ra, pr, nu, length, delta_t, t_ref).unwrap();
+        let flow = TurbulentFlow::new(
+            make_flow_cfg(
+                (nx, ny),
+                (length, length),
+                nu,
+                FlowBoundary::cavity(0.0),
+                TurbulenceModel::Laminar,
+                [0.0, 0.0],
+            ),
+            vec![false; nx * ny],
+        )
+        .unwrap();
+        let boundary = ThermalBoundary {
+            left: ThermalWallBc::FixedTemperature(t_ref + 0.5 * delta_t),
+            right: ThermalWallBc::FixedTemperature(t_ref - 0.5 * delta_t),
+            bottom: ThermalWallBc::Adiabatic,
+            top: ThermalWallBc::Adiabatic,
+            ..ThermalBoundary::default()
+        };
+        let thermal = ThermalScalar::new(
+            &flow,
+            ThermalConfig {
+                diffusivity: alpha,
+                pr_t: 0.85,
+                rho_cp: 1.0,
+                initial_t: t_ref,
+                boundary,
+                source_w_m3: 0.0,
+                use_wall_function: false,
+            },
+        )
+        .unwrap();
+        BuoyantFlow::new(flow, thermal, buoyancy).unwrap()
+    };
+
+    let mut buoyant = build();
+    let mut twin = build();
+
+    // Advance a few valid steps so u, v, p, and temperature are all non-trivial before rejection.
+    for _ in 0..3 {
+        let dt_warm = 0.5 * buoyant.max_stable_dt();
+        buoyant.step(dt_warm).unwrap();
+        twin.step(dt_warm).unwrap();
+    }
+    assert!(l2_norm(buoyant.flow.u()) > 0.0);
+    assert!(l2_norm(buoyant.flow.v()) > 0.0);
+    assert!(l2_norm(buoyant.flow.p()) > 0.0);
+    assert!(
+        buoyant
+            .thermal
+            .temperature()
+            .iter()
+            .any(|&t| (t - 300.0).abs() > 1e-6)
+    );
+
+    let dt_flow = buoyant.flow.max_stable_dt();
+    let dt_thermal_pre = buoyant.thermal.max_stable_dt(&buoyant.flow);
+    let dt_reject = 0.99 * dt_flow.min(dt_thermal_pre);
+    // Strictly below both the flow stability limit and the pre-flow thermal limit, so the flow
+    // step itself succeeds and rejection happens specifically in the post-flow thermal step.
+    assert!(dt_reject < dt_flow);
+    assert!(dt_reject < dt_thermal_pre);
+
+    let before = snapshot_buoyant_bits(&buoyant);
+    assert_eq!(buoyant.step(dt_reject), Err(CfdError::UnstableCfl));
+    let after = snapshot_buoyant_bits(&buoyant);
+    assert_eq!(
+        after, before,
+        "rejected BuoyantFlow::step must leave flow and temperature bit-for-bit unchanged"
+    );
+
+    // Subsequent valid step must match an untouched twin bit-for-bit.
+    let dt_safe = 0.5 * buoyant.max_stable_dt();
+    assert_eq!(
+        buoyant.step(dt_safe).unwrap().to_bits(),
+        twin.step(dt_safe).unwrap().to_bits()
+    );
+    assert_eq!(
+        snapshot_buoyant_bits(&buoyant),
+        snapshot_buoyant_bits(&twin)
+    );
+}
+
+#[test]
+fn buoyant_step_rolls_back_turbulent_wall_law_state_on_post_flow_thermal_cfl_failure() {
+    let build = || {
+        let (nx, ny) = (8, 8);
+        let nu = 1.0e-2;
+        let pr = 0.25;
+        let alpha = nu / pr;
+        let t_ref = 300.0;
+        let buoyancy = BoussinesqConfig {
+            gravity_m_s2: 9.81,
+            beta_per_k: 1.0e-4,
+            t_ref_k: t_ref,
+        };
+        // Start with initial_eps above the near-wall equilibrium value so advance_k_epsilon
+        // lowers wall-adjacent epsilon and raises eddy viscosity nu_t during the flow step,
+        // tightening the post-flow thermal stability limit even for dt < buoyant.max_stable_dt().
+        let ke = KEpsilonParams {
+            initial_k: 1.0,
+            initial_eps: 40.0,
+            ..KEpsilonParams::default()
+        };
+        let flow = TurbulentFlow::new(
+            make_flow_cfg(
+                (nx, ny),
+                (1.0, 1.0),
+                nu,
+                FlowBoundary::cavity(0.05),
+                TurbulenceModel::KEpsilon(ke),
+                [0.0, 0.0],
+            ),
+            vec![false; nx * ny],
+        )
+        .unwrap()
+        .with_wall_treatment(WallTreatment::LaunderSpalding(WallFunctionParams::default()))
+        .unwrap();
+        let boundary = ThermalBoundary {
+            left: ThermalWallBc::FixedTemperature(t_ref + 2.0),
+            right: ThermalWallBc::FixedTemperature(t_ref - 2.0),
+            bottom: ThermalWallBc::Adiabatic,
+            top: ThermalWallBc::Adiabatic,
+            ..ThermalBoundary::default()
+        };
+        let thermal = ThermalScalar::new(
+            &flow,
+            ThermalConfig {
+                diffusivity: alpha,
+                pr_t: 0.85,
+                rho_cp: 1.0,
+                initial_t: t_ref,
+                boundary,
+                source_w_m3: 0.0,
+                use_wall_function: true,
+            },
+        )
+        .unwrap();
+        BuoyantFlow::new(flow, thermal, buoyancy).unwrap()
+    };
+
+    let mut buoyant = build();
+    let mut twin = build();
+
+    // Even a step strictly below max_stable_dt() (hence below dt_flow, dt_thermal_pre, and
+    // dt_coupled) fails in the post-flow thermal check once the flow step updates u, v, p, k,
+    // eps, and nu_t.
+    let dt_coupled = buoyant.max_stable_dt();
+    let dt_flow = buoyant.flow.max_stable_dt();
+    let dt_thermal_pre = buoyant.thermal.max_stable_dt(&buoyant.flow);
+    let dt_reject = 0.95 * dt_coupled;
+    assert!(dt_reject < dt_coupled);
+    assert!(dt_reject < dt_flow);
+    assert!(dt_reject < dt_thermal_pre);
+
+    let before = snapshot_buoyant_bits(&buoyant);
+    assert_eq!(buoyant.step(dt_reject), Err(CfdError::UnstableCfl));
+    let after = snapshot_buoyant_bits(&buoyant);
+    assert_eq!(
+        after, before,
+        "rejected turbulent BuoyantFlow::step must leave u, v, p, k, eps, nu_t, and T bit-for-bit unchanged"
+    );
+
+    // Advance both with a smaller valid step so u, v, p, k, eps, nu_t, and T all evolve, and
+    // confirm bit-for-bit parity with the untouched twin.
+    let dt_safe = 0.25 * buoyant.max_stable_dt();
+    assert_eq!(
+        buoyant.step(dt_safe).unwrap().to_bits(),
+        twin.step(dt_safe).unwrap().to_bits()
+    );
+    assert!(l2_norm(buoyant.flow.u()) > 0.0);
+    assert!(l2_norm(buoyant.flow.v()) > 0.0);
+    assert!(l2_norm(buoyant.flow.p()) > 0.0);
+    assert!(l2_norm(buoyant.flow.k()) > 0.0);
+    assert!(l2_norm(buoyant.flow.epsilon()) > 0.0);
+    assert!(l2_norm(buoyant.flow.nu_t()) > 0.0);
+    assert!(
+        buoyant
+            .thermal
+            .temperature()
+            .iter()
+            .any(|&t| (t - 300.0).abs() > 1e-6)
+    );
+    assert_eq!(
+        snapshot_buoyant_bits(&buoyant),
+        snapshot_buoyant_bits(&twin)
+    );
+}

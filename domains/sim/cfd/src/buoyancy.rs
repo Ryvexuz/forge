@@ -13,7 +13,27 @@
 
 use crate::solver::CfdError;
 use crate::thermal::{ThermalScalar, ThermalWallBc};
-use crate::turbulent::TurbulentFlow;
+use crate::turbulent::{FlowStepFields, TurbulentFlow};
+
+/// Restores displaced [`TurbulentFlow`] fields on drop unless [`Self::commit`] is called.
+struct FlowRollbackGuard<'a> {
+    flow: &'a mut TurbulentFlow,
+    previous: Option<FlowStepFields>,
+}
+
+impl FlowRollbackGuard<'_> {
+    fn commit(mut self) {
+        self.previous = None;
+    }
+}
+
+impl Drop for FlowRollbackGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(mut previous) = self.previous.take() {
+            self.flow.swap_step_fields(&mut previous);
+        }
+    }
+}
 
 /// Standard terrestrial gravitational acceleration (`m/s^2`).
 const STANDARD_GRAVITY_M_S2: f64 = 9.81;
@@ -190,6 +210,10 @@ impl BuoyantFlow {
 
     /// Advance one explicit coupled Boussinesq step and return the maximum absolute fluid-cell
     /// velocity divergence after projection.
+    ///
+    /// Atomic on error: if either the flow or thermal update fails (including when post-flow
+    /// velocities, eddy viscosity, or wall-law `k` tighten the thermal stability limit), both
+    /// `self.flow` and `self.thermal` are left bit-for-bit unchanged.
     pub fn step(&mut self, dt: f64) -> Result<f64, CfdError> {
         self.buoyancy.validate()?;
         if !dt.is_finite() || dt <= 0.0 {
@@ -203,8 +227,16 @@ impl BuoyantFlow {
             return Err(CfdError::UnstableCfl);
         }
         let v_force = self.compute_v_body_force();
-        let max_div = self.flow.step_with_v_body_force(dt, Some(&v_force))?;
-        self.thermal.step(&self.flow, dt)?;
+        let (mut staged_flow, max_div) = self
+            .flow
+            .compute_step_with_v_body_force(dt, Some(&v_force))?;
+        self.flow.swap_step_fields(&mut staged_flow);
+        let guard = FlowRollbackGuard {
+            flow: &mut self.flow,
+            previous: Some(staged_flow),
+        };
+        self.thermal.step(guard.flow, dt)?;
+        guard.commit();
         Ok(max_div)
     }
 
