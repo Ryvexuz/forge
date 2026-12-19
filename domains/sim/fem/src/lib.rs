@@ -7,6 +7,7 @@ pub mod modal;
 pub mod msh_import;
 pub mod nonlinear;
 pub mod quadratic;
+pub mod recovery;
 pub mod solid_modal;
 pub mod solver;
 pub mod stress_analysis;
@@ -28,6 +29,10 @@ pub use nonlinear::{
     solve_tet3d_nonlinear_nedo, HyperelasticModel, NonlinearFemConfig, NonlinearFemResult,
 };
 pub use quadratic::{Tet10Mesh, Tet10Solution};
+pub use recovery::{
+    MeshQualitySummary, RecoveryError, TetQuality, ZzErrorReport, dorfler_mark, quality_summary,
+    recover_nodal_stress, tet_quality, zz_error_estimate,
+};
 pub use solid_modal::{modal_3d_lowest_modes, SolidMaterial, SolidMode};
 pub use solid_modal::{
     SolidModalOptions, SolidModalResult, SolidModalSystem, assemble_solid_tet10,
