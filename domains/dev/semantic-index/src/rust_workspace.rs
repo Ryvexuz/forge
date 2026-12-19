@@ -28,10 +28,12 @@
 
 mod dead_code;
 mod manifest;
+mod navigation;
 mod query;
 mod rename;
 
 pub use dead_code::WorkspaceDeadItem;
+pub use navigation::{CrateGraph, ImplementationSite, ReferenceKind, WorkspaceReference};
 pub use query::WorkspaceSymbol;
 pub use rename::WorkspaceRename;
 
@@ -610,6 +612,8 @@ struct DiscoveredWorkspace {
     crates: Vec<WorkspaceCrate>,
     lib_names: BTreeSet<String>,
     paths: BTreeMap<String, PathBuf>,
+    /// Library and path-dependency facts, parallel to `crates`.
+    links: Vec<navigation::CrateLinks>,
 }
 
 fn discover_workspace(root: &Path, include_custom_targets: bool) -> Result<DiscoveredWorkspace> {
@@ -649,6 +653,7 @@ fn discover_workspace(root: &Path, include_custom_targets: bool) -> Result<Disco
     let mut crates = Vec::new();
     let mut lib_names = BTreeSet::new();
     let mut paths: BTreeMap<String, PathBuf> = BTreeMap::new();
+    let mut manifests = Vec::new();
     for dir in &package_dirs {
         let manifest = if dir.is_empty() {
             parse_manifest(&root_text)
@@ -661,15 +666,22 @@ fn discover_workspace(root: &Path, include_custom_targets: bool) -> Result<Disco
         };
         let (krate, lib_name) =
             discover_package(root, dir, &manifest, include_custom_targets, &mut paths)?;
-        if let Some(lib) = lib_name {
-            lib_names.insert(lib);
+        if let Some(lib) = &lib_name {
+            lib_names.insert(lib.clone());
         }
         crates.push(krate);
+        manifests.push(navigation::PackageManifest {
+            lib_name,
+            lib_path: manifest.lib_path,
+            deps: manifest.deps,
+        });
     }
+    let links = navigation::link_crates(root, &root_manifest.workspace_deps, &crates, manifests);
     Ok(DiscoveredWorkspace {
         crates,
         lib_names,
         paths,
+        links,
     })
 }
 
@@ -696,6 +708,8 @@ pub struct RustWorkspaceIndex {
     defs: Vec<ItemDef>,
     def_at: BTreeMap<(String, usize), usize>,
     index: SemanticIndex,
+    /// Library and path-dependency facts, parallel to `crates`.
+    links: Vec<navigation::CrateLinks>,
 }
 
 impl std::fmt::Debug for RustWorkspaceIndex {
@@ -743,6 +757,7 @@ impl RustWorkspaceIndex {
             crates,
             lib_names,
             paths,
+            links,
         } = discover_workspace(root, include_custom_targets)?;
         let mut files = BTreeMap::new();
         for (rel, path) in &paths {
@@ -768,6 +783,7 @@ impl RustWorkspaceIndex {
             defs,
             def_at,
             index,
+            links,
         })
     }
 
@@ -780,6 +796,7 @@ impl RustWorkspaceIndex {
             crates,
             lib_names,
             paths,
+            links,
         } = discover_workspace(&self.root, self.include_custom_targets)?;
         let mut stats = RefreshStats::default();
         let mut reused: Vec<(String, usize)> = Vec::new();
@@ -812,7 +829,8 @@ impl RustWorkspaceIndex {
             .collect();
         stats.removed_files = removed.len();
 
-        let crates_changed = self.crates != crates || self.lib_names != lib_names;
+        let crates_changed =
+            self.crates != crates || self.lib_names != lib_names || self.links != links;
         for rel in removed {
             self.files.remove(&rel);
         }
@@ -826,6 +844,7 @@ impl RustWorkspaceIndex {
         }
         self.crates = crates;
         self.lib_names = lib_names;
+        self.links = links;
 
         if stats.reparsed_files > 0 || stats.removed_files > 0 || crates_changed {
             let tables = assemble_workspace_tables(&self.files);

@@ -16,8 +16,9 @@ pub use refactor::{RenameError, safe_rename};
 pub use rust_project::{RustDocuments, RustLibrary, RustRename, RustSite, RustSymbol};
 pub use rust_toolchain::{is_valid_toolchain_name, rust_tool_command};
 pub use rust_workspace::{
-    RefreshStats, RustWorkspaceIndex, WorkspaceCrate, WorkspaceDeadItem, WorkspaceItemKind,
-    WorkspaceLocation, WorkspaceRename, WorkspaceSymbol,
+    CrateGraph, ImplementationSite, ReferenceKind, RefreshStats, RustWorkspaceIndex,
+    WorkspaceCrate, WorkspaceDeadItem, WorkspaceItemKind, WorkspaceLocation, WorkspaceReference,
+    WorkspaceRename, WorkspaceSymbol,
 };
 pub use syntax::{
     SyntaxBackend, SyntaxNode, SyntaxNodeSpec, SyntaxSpan, SyntaxTree, SyntaxTreeBuilder,
