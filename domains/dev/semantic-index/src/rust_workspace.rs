@@ -28,9 +28,11 @@
 
 mod dead_code;
 mod manifest;
+mod query;
 mod rename;
 
 pub use dead_code::WorkspaceDeadItem;
+pub use query::WorkspaceSymbol;
 pub use rename::WorkspaceRename;
 
 use std::{
