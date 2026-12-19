@@ -3348,6 +3348,12 @@ fn glyph_strokes(ch: char) -> &'static [(f64, f64, f64, f64)] {
 mod assembly_check;
 pub use assembly_check::{AssemblyVerificationReport, verify_assembly_csvs};
 
+mod ipc_d356;
+pub use ipc_d356::{
+    IpcD356Options, IpcD356Record, IpcD356RecordKind, IpcD356VerificationReport, ParsedIpcD356,
+    export_ipc_d356, parse_ipc_d356, verify_ipc_d356_against_drills, verify_ipc_d356_round_trip,
+};
+
 fn resolve_component_meta(
     board: &PcbBoard,
     schematic: Option<&Schematic>,
