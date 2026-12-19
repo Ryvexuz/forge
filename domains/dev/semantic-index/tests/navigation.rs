@@ -507,3 +507,186 @@ fn crate_graph_reports_a_cycle_and_tracks_refresh() {
         }
     );
 }
+
+/// Workspace of library crates under `c/`, each `(name, deps, lib.rs)`.
+fn load_libs(libs: &[(&str, &[&str], &str)]) -> (Scratch, RustWorkspaceIndex) {
+    let scratch = scratch_root();
+    let root = &scratch.0;
+    write(root, "Cargo.toml", "[workspace]\nmembers = [\"c/*\"]\n");
+    for (name, deps, lib) in libs {
+        let mut manifest =
+            format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
+        if !deps.is_empty() {
+            manifest.push_str("\n[dependencies]\n");
+            for dep in *deps {
+                manifest.push_str(&format!("{dep} = {{ path = \"../{dep}\" }}\n"));
+            }
+        }
+        write(root, &format!("c/{name}/Cargo.toml"), &manifest);
+        write(root, &format!("c/{name}/src/lib.rs"), lib);
+    }
+    let ws = RustWorkspaceIndex::load(root).expect("workspace loads");
+    (scratch, ws)
+}
+
+fn lib(name: &str) -> String {
+    format!("c/{name}/src/lib.rs")
+}
+
+#[test]
+fn deep_reexport_chains_resolve_independently_of_visit_order() {
+    use ReferenceKind::*;
+    const E: &str = "pub use f::target;\n\npub fn call_e() {\n    target();\n}\n";
+    // `a` is visited first and reaches `e` at the hop limit; that truncated
+    // resolution must not hide `e`'s own call when `e` is visited later.
+    let (_scratch, ws) = load_libs(&[
+        ("a", &["b"], "pub use b::target;\n"),
+        ("b", &["c"], "pub use c::target;\n"),
+        ("c", &["d"], "pub use d::target;\n"),
+        ("d", &["e"], "pub use e::target;\n"),
+        ("e", &["f"], E),
+        ("f", &["g"], "pub use g::target;\n"),
+        ("g", &[], "pub fn target() {}\n"),
+    ]);
+    let (b, c, d, e, f, g) = (lib("b"), lib("c"), lib("d"), lib("e"), lib("f"), lib("g"));
+    let expected = [
+        (b.as_str(), 0, Import),
+        (c.as_str(), 0, Import),
+        (d.as_str(), 0, Import),
+        (e.as_str(), 0, Import),
+        (e.as_str(), 3, Call),
+        (f.as_str(), 0, Import),
+        (g.as_str(), 0, Definition),
+    ];
+    let from_def = ws.references_at(&g, 7, true).unwrap();
+    assert_eq!(rows(&ws, &from_def, "target"), expected);
+    let from_call = ws
+        .references_at(&e, nth_offset(E, "target", 1), true)
+        .unwrap();
+    assert_eq!(from_call, from_def);
+    let from_import = ws.references_at(&f, 11, true).unwrap();
+    assert_eq!(from_import, from_def);
+}
+
+#[test]
+fn function_local_use_is_scoped_to_its_block() {
+    use ReferenceKind::*;
+    const HOST: &str = "pub fn run() {}
+
+fn helper() {
+    use other::run;
+    run();
+    {
+        run();
+    }
+}
+
+fn caller() {
+    run();
+}
+
+pub fn nested() {
+    fn inner() {
+        run();
+    }
+    use other::run as _;
+    inner();
+}
+";
+    const OTHER: &str = "pub fn run() {}\n";
+    let (_scratch, ws) = load_libs(&[("host", &["other"], HOST), ("other", &[], OTHER)]);
+    let (host, other) = (lib("host"), lib("other"));
+
+    // The module's own `run`: `caller` and `inner` see it, `helper` does not.
+    let refs = ws.references_at(&host, 7, true).unwrap();
+    assert_eq!(
+        rows(&ws, &refs, "run"),
+        [
+            (host.as_str(), 0, Definition),
+            (host.as_str(), 11, Call),
+            (host.as_str(), 16, Call),
+        ]
+    );
+    // Same set when queried from the call in `caller`.
+    let at = nth_offset(HOST, "run", 5);
+    assert_eq!(ws.references_at(&host, at, true).unwrap(), refs);
+
+    // `other::run`: only the block-local import and the calls it covers,
+    // including the nested block, plus the anonymous `as _` import.
+    let refs = ws.references_at(&other, 7, true).unwrap();
+    assert_eq!(
+        rows(&ws, &refs, "run"),
+        [
+            (host.as_str(), 3, Import),
+            (host.as_str(), 4, Call),
+            (host.as_str(), 6, Call),
+            (host.as_str(), 18, Import),
+            (other.as_str(), 0, Definition),
+        ]
+    );
+    let at = nth_offset(HOST, "run", 2);
+    assert_eq!(ws.references_at(&host, at, true).unwrap(), refs);
+}
+
+#[test]
+fn only_visible_use_declarations_are_reexports() {
+    use ReferenceKind::*;
+    const SRC: &str = "pub fn run() {}\n";
+    const MID: &str = "use src::run;
+
+pub(crate) use src::run as _;
+
+pub mod open {
+    pub use src::run;
+}
+
+pub mod hidden {
+    pub(crate) use src::run;
+}
+
+pub mod local {
+    pub fn f() {
+        pub use src::run;
+    }
+}
+
+pub mod child {
+    pub fn g() {
+        super::run();
+        crate::hidden::run();
+    }
+}
+";
+    const APP: &str = "pub fn go() {
+    mid::run();
+    mid::open::run();
+    mid::hidden::run();
+    mid::local::run();
+}
+";
+    let (_scratch, ws) = load_libs(&[
+        ("app", &["mid"], APP),
+        ("mid", &["src"], MID),
+        ("src", &[], SRC),
+    ]);
+    let (app, mid, src) = (lib("app"), lib("mid"), lib("src"));
+    let refs = ws.references_at(&src, 7, true).unwrap();
+    // From another crate only `pub use` (`mid::open::run`) re-exports; the
+    // private root `use`, `pub(crate) use` and the block-local `pub use` do
+    // not. Inside `mid`, the private root import is visible to `child`
+    // through `super::` and the `pub(crate)` one through `crate::hidden`.
+    assert_eq!(
+        rows(&ws, &refs, "run"),
+        [
+            (app.as_str(), 2, Call),
+            (mid.as_str(), 0, Import),
+            (mid.as_str(), 2, Import),
+            (mid.as_str(), 5, Import),
+            (mid.as_str(), 9, Import),
+            (mid.as_str(), 14, Import),
+            (mid.as_str(), 20, Call),
+            (mid.as_str(), 21, Call),
+            (src.as_str(), 0, Definition),
+        ]
+    );
+}

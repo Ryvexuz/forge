@@ -12,9 +12,17 @@
 //!   against the scope of each same-named definition; a path that resolves
 //!   nowhere in the workspace (`std::…`, other crates) is not a reference.
 //! * `Type::name` and `Self::name` match associated items of that type name.
-//! * Bare names resolve through the `use` declarations of the enclosing
-//!   module, then definitions of the same module, then the closest unique
-//!   definition (same file, same package, workspace).
+//! * Bare names resolve through the `use` declarations of the innermost
+//!   enclosing block that has one (a `use` inside a function body is only
+//!   visible in that block), then those of the enclosing module, then
+//!   definitions of the same module, then the closest unique definition
+//!   (same file, same package, workspace).
+//! * A path into another module also follows that module's re-exports:
+//!   `pub use` from any crate, `pub(…) use` from the same crate, and a
+//!   private `use` only from that module and its descendants. Block-local
+//!   `use` declarations are never re-exports. Re-export chains are followed
+//!   for at most four hops counted from each occurrence, so
+//!   the result does not depend on the order files are visited in.
 //! * `recv.name()` matches every workspace method of that name, because the
 //!   receiver type is unknown.
 //!
@@ -326,6 +334,81 @@ fn free_type(d: &ItemDef) -> bool {
     d.item.is_type() && d.container.is_none()
 }
 
+/// Visibility of a `use` declaration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UseVis {
+    /// No visibility modifier.
+    Private,
+    /// `pub(crate)`, `pub(super)`, `pub(self)`, `pub(in …)`.
+    Restricted,
+    /// Plain `pub`.
+    Public,
+}
+
+/// One `use` binding of the resolver's name.
+#[derive(Debug, Clone)]
+struct UseBinding {
+    /// Module the declaration sits in.
+    scope: Scope,
+    /// Byte range of the innermost enclosing block for a block-local `use`
+    /// (visible only inside it), `None` for a module-level one.
+    block: Option<(usize, usize)>,
+    vis: UseVis,
+    /// Definitions the binding may denote.
+    defs: Vec<usize>,
+}
+
+impl UseBinding {
+    /// Whether this binding re-exports its name to a path written in `from`.
+    fn reexported_to(&self, from: &Scope) -> bool {
+        if self.block.is_some() {
+            return false;
+        }
+        let same_crate = from.krate == self.scope.krate && from.target == self.scope.target;
+        match self.vis {
+            UseVis::Public => true,
+            UseVis::Restricted => same_crate,
+            UseVis::Private => same_crate && from.module.starts_with(&self.scope.module),
+        }
+    }
+}
+
+/// Visibility of the `use_declaration` enclosing `node`, and the byte range
+/// of its innermost enclosing block when it is block-local.
+fn use_context(node: SyntaxNode<'_>, src: &str) -> (UseVis, Option<(usize, usize)>) {
+    let mut cur = node.parent();
+    let mut decl = None;
+    while let Some(n) = cur {
+        if n.kind() == "use_declaration" {
+            decl = Some(n);
+            break;
+        }
+        cur = n.parent();
+    }
+    let Some(decl) = decl else {
+        return (UseVis::Private, None);
+    };
+    let vis = decl
+        .children()
+        .find(|c| c.kind() == "visibility_modifier")
+        .map_or(UseVis::Private, |v| {
+            if text(v, src).trim() == "pub" {
+                UseVis::Public
+            } else {
+                UseVis::Restricted
+            }
+        });
+    let mut cur = decl.parent();
+    while let Some(n) = cur {
+        match n.kind() {
+            "mod_item" | "source_file" => return (vis, None),
+            "block" => return (vis, Some((n.start_byte(), n.end_byte()))),
+            _ => cur = n.parent(),
+        }
+    }
+    (vis, None)
+}
+
 /// Bound on `use`-chain hops followed while resolving one occurrence.
 const MAX_IMPORT_DEPTH: u8 = 4;
 
@@ -335,9 +418,10 @@ struct Resolver<'w> {
     name: String,
     /// Definitions carrying the name, with their scope.
     named: Vec<(usize, Scope)>,
-    /// Per file: `(scope that sees the binding, definitions it may denote)`
-    /// for each `use` binding of the name.
-    imports: BTreeMap<String, Vec<(Scope, Vec<usize>)>>,
+    /// Per `(file, depth)`: each `use` binding of the name, resolved with
+    /// the hop budget left at `depth`. Keying on the depth keeps a
+    /// depth-truncated resolution from being reused at a shallower depth.
+    imports: BTreeMap<(String, u8), Vec<UseBinding>>,
 }
 
 impl<'w> Resolver<'w> {
@@ -484,7 +568,7 @@ impl<'w> Resolver<'w> {
     ) -> Vec<usize> {
         let here = self.scope_of(file, node);
         if depth < MAX_IMPORT_DEPTH
-            && let Some(imported) = self.imported(file, &here, depth)
+            && let Some(imported) = self.imported(file, &here, node.start_byte(), depth)
         {
             return imported
                 .into_iter()
@@ -507,6 +591,7 @@ impl<'w> Resolver<'w> {
         depth: u8,
     ) -> Vec<usize> {
         let here = self.scope_of(file, node);
+        let from = here.clone();
         let (mut scope, rest, relative) = match qualifier[0].as_str() {
             "crate" => (
                 Scope {
@@ -549,7 +634,7 @@ impl<'w> Resolver<'w> {
             return exact;
         }
         if depth < MAX_IMPORT_DEPTH {
-            let reexported = self.reexported(&scope, depth);
+            let reexported = self.reexported(&scope, &from, depth);
             if !reexported.is_empty() {
                 return reexported
                     .into_iter()
@@ -568,23 +653,30 @@ impl<'w> Resolver<'w> {
         Vec::new()
     }
 
-    /// Union of the `use` bindings of the name visible in `here`, or `None`
-    /// when the file binds no such name there.
-    fn imported(&mut self, file: &str, here: &Scope, depth: u8) -> Option<Vec<usize>> {
-        self.ensure_bindings(file, depth);
-        let mut hit = false;
-        let mut out = Vec::new();
-        for (scope, defs) in &self.imports[file] {
-            if scope == here {
-                hit = true;
-                out.extend(defs.iter().copied());
-            }
-        }
-        hit.then_some(out)
+    /// Union of the `use` bindings of the name visible at byte `pos` in
+    /// `here`, or `None` when the file binds no such name there. Bindings of
+    /// the innermost enclosing block that has any shadow outer ones.
+    fn imported(&mut self, file: &str, here: &Scope, pos: usize, depth: u8) -> Option<Vec<usize>> {
+        let key = self.ensure_bindings(file, depth);
+        let visible: Vec<&UseBinding> = self.imports[&key]
+            .iter()
+            .filter(|b| &b.scope == here && b.block.is_none_or(|(s, e)| s <= pos && pos < e))
+            .collect();
+        // Nested blocks containing `pos` start later the deeper they are.
+        let innermost = visible.iter().map(|b| b.block.map(|(s, _)| s)).max()?;
+        let mut out: Vec<usize> = visible
+            .into_iter()
+            .filter(|b| b.block.map(|(s, _)| s) == innermost)
+            .flat_map(|b| b.defs.iter().copied())
+            .collect();
+        out.sort_unstable();
+        out.dedup();
+        Some(out)
     }
 
-    /// Definitions re-exported into `scope` by `use` bindings of the name.
-    fn reexported(&mut self, scope: &Scope, depth: u8) -> Vec<usize> {
+    /// Definitions re-exported into `scope` by `use` bindings of the name
+    /// that a path written in `from` can see.
+    fn reexported(&mut self, scope: &Scope, from: &Scope, depth: u8) -> Vec<usize> {
         let ws = self.ws;
         let files: Vec<&String> = ws
             .files
@@ -596,10 +688,10 @@ impl<'w> Resolver<'w> {
             .collect();
         let mut out = Vec::new();
         for rel in files {
-            self.ensure_bindings(rel, depth);
-            for (s, defs) in &self.imports[rel] {
-                if s == scope {
-                    out.extend(defs.iter().copied());
+            let key = self.ensure_bindings(rel, depth);
+            for b in &self.imports[&key] {
+                if &b.scope == scope && b.reexported_to(from) {
+                    out.extend(b.defs.iter().copied());
                 }
             }
         }
@@ -608,9 +700,12 @@ impl<'w> Resolver<'w> {
         out
     }
 
-    fn ensure_bindings(&mut self, file: &str, depth: u8) {
-        if self.imports.contains_key(file) {
-            return;
+    /// Resolves the `use` bindings of the name in `file` with the hop budget
+    /// left at `depth` and returns their cache key.
+    fn ensure_bindings(&mut self, file: &str, depth: u8) -> (String, u8) {
+        let key = (file.to_string(), depth);
+        if self.imports.contains_key(&key) {
+            return key;
         }
         let ws = self.ws;
         let sf = &ws.files[file];
@@ -626,16 +721,25 @@ impl<'w> Resolver<'w> {
         let mut bindings = Vec::new();
         for n in found {
             let scope = self.scope_of(file, n);
-            if is_use_alias(n) {
+            let (vis, block) = use_context(n, &sf.text);
+            let defs = if is_use_alias(n) {
                 // `use x::other as name;` binds the name to something else.
-                bindings.push((scope, Vec::new()));
+                Vec::new()
             } else if is_use_binding(n) {
                 let role = ws.classify(file, &sf.text, n);
-                let defs = self.candidates(file, n, &role, depth + 1);
-                bindings.push((scope, defs));
-            }
+                self.candidates(file, n, &role, depth + 1)
+            } else {
+                continue;
+            };
+            bindings.push(UseBinding {
+                scope,
+                block,
+                vis,
+                defs,
+            });
         }
-        self.imports.insert(file.to_string(), bindings);
+        self.imports.insert(key.clone(), bindings);
+        key
     }
 }
 
