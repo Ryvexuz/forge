@@ -7,6 +7,7 @@ pub mod midi;
 pub mod project;
 pub mod session;
 pub mod smf;
+pub mod tempo_map;
 pub mod transport;
 
 pub use automation::{AutoError, AutoPoint, AutomationLane};
@@ -21,3 +22,7 @@ pub use session::{
     SessionError, MASTER_BUS,
 };
 pub use smf::{Smf, SmfError, SmfFormat, SmfReport, SmfTrack, TempoChange};
+pub use tempo_map::{
+    BarBeatTick, MetronomeConfig, TempoEntry, TempoError, TempoMap, TempoSegment, TimeSignature,
+    TimeSignatureChange, quantize_with_swing, render_click_track, render_midi_with_tempo_map,
+};
