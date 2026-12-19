@@ -21,7 +21,7 @@ use crate::model::{
     ProfileSegment2D, SemanticRef, SketchConstraint, SketchPlane, SketchPoint, SketchSegment,
     SketchSpec,
 };
-use crate::schedule::{dirty_descendants, full_evaluation_order, validate_dag};
+use crate::schedule::{dirty_descendants, evaluation_order, full_evaluation_order, validate_dag};
 use crate::settings::{ParametricConfig, ParametricError};
 use crate::transaction::{FailedProposal, PartSession};
 
@@ -369,6 +369,25 @@ impl OcctPartEval {
     }
 }
 
+/// Per-commit regeneration statistics for [`OcctPartSession`].
+///
+/// After every successful commit `evaluated_features` and `reused_features` are disjoint
+/// and their union is exactly the set of active (non-suppressed) features of the
+/// committed document. Lists are in dependency evaluation order (evaluated / reused) or
+/// ascending id order (removed / inactive).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct OcctRegenStats {
+    /// Active features rebuilt in OCCT during this regeneration.
+    pub evaluated_features: Vec<FeatureId>,
+    /// Active features whose cached OCCT results were reused unchanged.
+    pub reused_features: Vec<FeatureId>,
+    /// Features present in the previous document but absent from the committed one.
+    pub removed_features: Vec<FeatureId>,
+    /// Features present in the committed document but inactive (suppressed or
+    /// downstream of a suppressed feature).
+    pub inactive_features: Vec<FeatureId>,
+}
+
 /// Transactional parametric CAD session backed by live OCCT B-rep evaluation.
 ///
 /// Mirrors [`PartSession`]'s command history, dimension editing, undo/redo, suppression,
@@ -385,6 +404,9 @@ pub struct OcctPartSession {
     eval: OcctPartEval,
     history: CommandHistory,
     last_failed_proposal: Option<FailedProposal>,
+    occt_sketches: BTreeMap<FeatureId, SolvedOcctSketch>,
+    metas: BTreeMap<FeatureId, SolidMeta>,
+    last_regen_stats: Option<OcctRegenStats>,
 }
 
 impl OcctPartSession {
@@ -399,6 +421,9 @@ impl OcctPartSession {
             eval: OcctPartEval::empty(),
             history: CommandHistory::new(),
             last_failed_proposal: None,
+            occt_sketches: BTreeMap::new(),
+            metas: BTreeMap::new(),
+            last_regen_stats: None,
         })
     }
 
@@ -413,12 +438,24 @@ impl OcctPartSession {
         history.validate(&config)?;
 
         let rev = doc.revision;
-        let eval =
-            evaluate_document_occt_inner(&doc, &config, &brep_config).map_err(|(_fid, err)| err)?;
+        let full = evaluate_document_occt_with_caches(&doc, &config, &brep_config)
+            .map_err(|(_fid, err)| err)?;
         let _ = encode_document(&doc, &history, &config)?;
+        let OcctFullEval {
+            eval,
+            occt_sketches,
+            metas,
+            evaluated,
+            inactive,
+        } = full;
+        let last_regen_stats = Some(OcctRegenStats {
+            evaluated_features: evaluated,
+            reused_features: Vec::new(),
+            removed_features: Vec::new(),
+            inactive_features: inactive.iter().copied().collect(),
+        });
 
         let mut feature_revisions = BTreeMap::new();
-        let inactive = inactive_features(&doc)?;
         for node in &doc.features {
             if !inactive.contains(&node.id) {
                 feature_revisions.insert(node.id, rev);
@@ -434,6 +471,9 @@ impl OcctPartSession {
             eval,
             history,
             last_failed_proposal: None,
+            occt_sketches,
+            metas,
+            last_regen_stats,
         })
     }
 
@@ -492,6 +532,13 @@ impl OcctPartSession {
 
     pub fn eval(&self) -> &OcctPartEval {
         &self.eval
+    }
+
+    /// Statistics of the most recent successful regeneration, or `None` for a fresh
+    /// empty session that has not committed anything yet. Failed edits leave this
+    /// unchanged.
+    pub fn last_regen_stats(&self) -> Option<&OcctRegenStats> {
+        self.last_regen_stats.as_ref()
     }
 
     pub fn final_shape(&self) -> Option<&OcctShape> {
@@ -685,15 +732,6 @@ impl OcctPartSession {
             }
         };
 
-        let cand_eval =
-            match evaluate_document_occt_inner(&cand_doc, &self.config, &self.brep_config) {
-                Ok(e) => e,
-                Err((failing_fid, err)) => {
-                    self.record_failure(cand_rev, failing_fid, &err);
-                    return Err(err);
-                }
-            };
-
         let inactive = match inactive_features(&cand_doc) {
             Ok(s) => s,
             Err(err) => {
@@ -702,6 +740,20 @@ impl OcctPartSession {
             }
         };
 
+        let staged = match self.stage_incremental(&cand_doc, &dirty_set, &inactive) {
+            Ok(st) => st,
+            Err((failing_fid, err)) => {
+                self.record_failure(cand_rev, failing_fid, &err);
+                return Err(err);
+            }
+        };
+        let StagedRegen {
+            eval: cand_eval,
+            occt_sketches: cand_sketches,
+            metas: cand_metas,
+            stats: cand_stats,
+        } = staged;
+
         let mut cand_revs = self.feature_revisions.clone();
         for rem in removed {
             cand_revs.remove(rem);
@@ -709,10 +761,8 @@ impl OcctPartSession {
         for fid in &inactive {
             cand_revs.remove(fid);
         }
-        for fid in &dirty_set {
-            if !inactive.contains(fid) {
-                cand_revs.insert(*fid, cand_rev);
-            }
+        for fid in &cand_stats.evaluated_features {
+            cand_revs.insert(*fid, cand_rev);
         }
         for node in &cand_doc.features {
             if !inactive.contains(&node.id) {
@@ -731,7 +781,124 @@ impl OcctPartSession {
         self.feature_revisions = cand_revs;
         self.eval = cand_eval;
         self.history = cand_hist;
+        self.occt_sketches = cand_sketches;
+        self.metas = cand_metas;
+        self.last_regen_stats = Some(cand_stats);
         Ok(())
+    }
+
+    /// Returns `true` when every cache entry the feature's kind produces is present.
+    fn has_cached_result(&self, node: &FeatureNode) -> bool {
+        let fid = node.id;
+        match &node.kind {
+            FeatureKind::Sketch(_) | FeatureKind::ConstrainedSketch(_) => {
+                self.occt_sketches.contains_key(&fid)
+                    && self.eval.solved_sketches.contains_key(&fid)
+            }
+            FeatureKind::CircleSketch(_) | FeatureKind::ProfileSketch(_) => {
+                self.occt_sketches.contains_key(&fid)
+            }
+            _ => self.eval.intermediate_shapes.contains_key(&fid) && self.metas.contains_key(&fid),
+        }
+    }
+
+    /// Builds the candidate evaluation for `cand_doc` reusing cached OCCT results for
+    /// every active feature outside the dirty closure. Never mutates `self`.
+    fn stage_incremental(
+        &self,
+        cand_doc: &PartDocument,
+        dirty_set: &BTreeSet<FeatureId>,
+        inactive: &BTreeSet<FeatureId>,
+    ) -> Result<StagedRegen, (Option<FeatureId>, ParametricError)> {
+        let full_order = full_evaluation_order(cand_doc).map_err(|e| (None, e))?;
+
+        // Roots that must be rebuilt: explicitly dirty features, plus any active feature
+        // whose node differs from the committed document or that has no cached result
+        // (newly added, restored from suppression, or re-added by undo).
+        let mut roots: Vec<FeatureId> = Vec::new();
+        for &fid in &full_order {
+            if inactive.contains(&fid) || dirty_set.contains(&fid) {
+                continue;
+            }
+            let node = cand_doc.feature(fid).unwrap();
+            let unchanged = self.document.feature(fid).is_some_and(|prev| prev == node);
+            if !unchanged || !self.has_cached_result(node) {
+                roots.push(fid);
+            }
+        }
+        let mut to_eval: BTreeSet<FeatureId> = dirty_set.clone();
+        if !roots.is_empty() {
+            to_eval.extend(dirty_descendants(cand_doc, &roots).map_err(|e| (None, e))?);
+        }
+        to_eval.retain(|fid| !inactive.contains(fid));
+
+        let mut occt_sketches: BTreeMap<FeatureId, SolvedOcctSketch> = BTreeMap::new();
+        let mut solved_sketches: BTreeMap<FeatureId, SolvedSketch> = BTreeMap::new();
+        let mut shapes: BTreeMap<FeatureId, OcctShape> = BTreeMap::new();
+        let mut metas: BTreeMap<FeatureId, SolidMeta> = BTreeMap::new();
+        let mut reused: Vec<FeatureId> = Vec::new();
+
+        // Seed candidate caches with clean active entries; removed and inactive
+        // features are purged simply by not being copied.
+        for &fid in &full_order {
+            if inactive.contains(&fid) || to_eval.contains(&fid) {
+                continue;
+            }
+            if let Some(sk) = self.occt_sketches.get(&fid) {
+                occt_sketches.insert(fid, sk.clone());
+            }
+            if let Some(ss) = self.eval.solved_sketches.get(&fid) {
+                solved_sketches.insert(fid, ss.clone());
+            }
+            if let Some(shape) = self.eval.intermediate_shapes.get(&fid) {
+                let cloned = shape
+                    .try_clone()
+                    .map_err(|e| (Some(fid), ParametricError::from(e)))?;
+                shapes.insert(fid, cloned);
+            }
+            if let Some(meta) = self.metas.get(&fid) {
+                metas.insert(fid, meta.clone());
+            }
+            reused.push(fid);
+        }
+
+        let order = evaluation_order(cand_doc, &to_eval).map_err(|e| (None, e))?;
+        for &fid in &order {
+            let node = cand_doc.feature(fid).unwrap();
+            eval_feature_node(
+                node,
+                &self.config,
+                &self.brep_config,
+                &mut occt_sketches,
+                &mut solved_sketches,
+                &mut shapes,
+                &mut metas,
+            )?;
+        }
+
+        let eval = finalize_occt_eval(cand_doc, &full_order, shapes, solved_sketches)?;
+
+        let removed_features: Vec<FeatureId> = self
+            .document
+            .features
+            .iter()
+            .map(|n| n.id)
+            .filter(|fid| cand_doc.feature(*fid).is_none())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+
+        Ok(StagedRegen {
+            eval,
+            occt_sketches,
+            metas,
+            stats: OcctRegenStats {
+                evaluated_features: order,
+                reused_features: reused,
+                removed_features,
+                inactive_features: inactive.iter().copied().collect(),
+            },
+        })
     }
 
     fn record_failure(
@@ -746,6 +913,14 @@ impl OcctPartSession {
             error_message: err.to_string(),
         });
     }
+}
+
+/// Candidate state produced by [`OcctPartSession::stage_incremental`].
+struct StagedRegen {
+    eval: OcctPartEval,
+    occt_sketches: BTreeMap<FeatureId, SolvedOcctSketch>,
+    metas: BTreeMap<FeatureId, SolidMeta>,
+    stats: OcctRegenStats,
 }
 
 /// Evaluates an arbitrary `PartDocument` directly into live OCCT shapes.
@@ -828,6 +1003,24 @@ fn evaluate_document_occt_inner(
     config: &ParametricConfig,
     brep_config: &BrepConfig,
 ) -> Result<OcctPartEval, (Option<FeatureId>, ParametricError)> {
+    evaluate_document_occt_with_caches(doc, config, brep_config).map(|full| full.eval)
+}
+
+/// Full from-scratch evaluation that also returns the per-feature OCCT sketch and solid
+/// metadata caches used by [`OcctPartSession`] for incremental regeneration.
+struct OcctFullEval {
+    eval: OcctPartEval,
+    occt_sketches: BTreeMap<FeatureId, SolvedOcctSketch>,
+    metas: BTreeMap<FeatureId, SolidMeta>,
+    evaluated: Vec<FeatureId>,
+    inactive: BTreeSet<FeatureId>,
+}
+
+fn evaluate_document_occt_with_caches(
+    doc: &PartDocument,
+    config: &ParametricConfig,
+    brep_config: &BrepConfig,
+) -> Result<OcctFullEval, (Option<FeatureId>, ParametricError)> {
     let order = full_evaluation_order(doc).map_err(|e| (None, e))?;
     let inactive = inactive_features(doc).map_err(|e| (None, e))?;
 
@@ -835,230 +1028,43 @@ fn evaluate_document_occt_inner(
     let mut solved_sketches: BTreeMap<FeatureId, SolvedSketch> = BTreeMap::new();
     let mut shapes: BTreeMap<FeatureId, OcctShape> = BTreeMap::new();
     let mut metas: BTreeMap<FeatureId, SolidMeta> = BTreeMap::new();
+    let mut evaluated = Vec::new();
 
     for &fid in &order {
         if inactive.contains(&fid) {
             continue;
         }
+        evaluated.push(fid);
         let node = doc.feature(fid).unwrap();
-        node.validate(config).map_err(|e| (Some(fid), e))?;
-
-        match &node.kind {
-            FeatureKind::Sketch(spec) => {
-                let frame = resolve_plane(&spec.plane, &metas, fid).map_err(|e| (Some(fid), e))?;
-                let solved = solve_sketch_on_frame(spec, frame, config, brep_config)
-                    .map_err(|e| (Some(fid), e))?;
-                solved_sketches.insert(fid, solved.clone());
-                occt_sketches.insert(fid, SolvedOcctSketch::Polygon(solved));
-            }
-            FeatureKind::ConstrainedSketch(spec) => {
-                let frame = resolve_plane(&spec.plane, &metas, fid).map_err(|e| (Some(fid), e))?;
-                let solved = solve_constrained_sketch_on_frame(spec, frame, config, brep_config)
-                    .map_err(|e| (Some(fid), e))?;
-                solved_sketches.insert(fid, solved.clone());
-                occt_sketches.insert(fid, SolvedOcctSketch::Polygon(solved));
-            }
-            FeatureKind::CircleSketch(spec) => {
-                let frame = resolve_plane(&spec.plane, &metas, fid).map_err(|e| (Some(fid), e))?;
-                occt_sketches.insert(
-                    fid,
-                    SolvedOcctSketch::Circle {
-                        plane_frame: frame,
-                        center_uv: [spec.center_u_mm, spec.center_v_mm],
-                        radius_mm: spec.radius_mm,
-                    },
-                );
-            }
-            FeatureKind::ProfileSketch(spec) => {
-                let frame = resolve_plane(&spec.plane, &metas, fid).map_err(|e| (Some(fid), e))?;
-                occt_sketches.insert(
-                    fid,
-                    SolvedOcctSketch::Profile {
-                        plane_frame: frame,
-                        outer: spec.outer.clone(),
-                        holes: spec.holes.clone(),
-                    },
-                );
-            }
-            FeatureKind::Extrude(spec) => {
-                let sk = occt_sketches
-                    .get(&spec.sketch)
-                    .ok_or_else(|| dangling(fid, spec.sketch))?;
-
-                let (raw_shape, mut meta) = build_extrude_shape(
-                    fid,
-                    sk,
-                    spec.height_mm,
-                    spec.direction_sign,
-                    spec.base_solid.is_some(),
-                )
-                .map_err(|e| (Some(fid), e))?;
-
-                let final_shape = match (&spec.base_solid, &spec.attach_face) {
-                    (None, None) => raw_shape,
-                    (Some(base_id), Some(face_ref)) => {
-                        let base_shape =
-                            shapes.get(base_id).ok_or_else(|| dangling(fid, *base_id))?;
-                        let base_meta =
-                            metas.get(base_id).ok_or_else(|| dangling(fid, *base_id))?;
-                        // Verify the attach face exists on the base solid metadata
-                        let _ = resolve_face_frame(base_meta, face_ref, fid)
-                            .map_err(|e| (Some(fid), e))?;
-
-                        let fused = base_shape
-                            .fuse(&raw_shape, false)
-                            .map_err(|e| (Some(fid), ParametricError::from(e)))?;
-                        meta.inherit_from(base_meta);
-                        fused
-                    }
-                    _ => {
-                        return Err((
-                            Some(fid),
-                            ParametricError::invalid_input(
-                                "extrude",
-                                "inconsistent base_solid/attach_face pairing",
-                            ),
-                        ));
-                    }
-                };
-
-                validate_occt_solid(&final_shape, config).map_err(|e| (Some(fid), e))?;
-                shapes.insert(fid, final_shape);
-                metas.insert(fid, meta);
-            }
-            FeatureKind::Revolve(spec) => {
-                let sk = occt_sketches
-                    .get(&spec.sketch)
-                    .ok_or_else(|| dangling(fid, spec.sketch))?;
-                let (shape, meta) =
-                    build_revolve_shape(fid, sk, spec.axis_origin, spec.axis_dir, spec.angle_deg)
-                        .map_err(|e| (Some(fid), e))?;
-                validate_occt_solid(&shape, config).map_err(|e| (Some(fid), e))?;
-                shapes.insert(fid, shape);
-                metas.insert(fid, meta);
-            }
-            FeatureKind::ExtrudeCut(spec) => {
-                let sk = occt_sketches
-                    .get(&spec.sketch)
-                    .ok_or_else(|| dangling(fid, spec.sketch))?;
-                let target = shapes
-                    .get(&spec.target_solid)
-                    .ok_or_else(|| dangling(fid, spec.target_solid))?;
-                let target_meta = metas.get(&spec.target_solid).cloned().unwrap_or_default();
-
-                let tool = build_cut_tool_shape(
-                    sk,
-                    target,
-                    spec.depth_mm,
-                    spec.direction_sign,
-                    spec.through_all,
-                )
-                .map_err(|e| (Some(fid), e))?;
-                let cut_shape = target
-                    .cut(&tool, false)
-                    .map_err(|e| (Some(fid), ParametricError::from(e)))?;
-                validate_occt_solid(&cut_shape, config).map_err(|e| (Some(fid), e))?;
-                shapes.insert(fid, cut_shape);
-                metas.insert(fid, target_meta);
-            }
-            FeatureKind::Boolean(spec) => {
-                let target = shapes
-                    .get(&spec.target_solid)
-                    .ok_or_else(|| dangling(fid, spec.target_solid))?;
-                let tool = shapes
-                    .get(&spec.tool_solid)
-                    .ok_or_else(|| dangling(fid, spec.tool_solid))?;
-                let result = match spec.op {
-                    BooleanOpKind::Fuse => target.fuse(tool, false),
-                    BooleanOpKind::Cut => target.cut(tool, false),
-                    BooleanOpKind::Common => target.common(tool, false),
-                }
-                .map_err(|e| (Some(fid), ParametricError::from(e)))?;
-                validate_occt_solid(&result, config).map_err(|e| (Some(fid), e))?;
-
-                let mut meta = metas.get(&spec.target_solid).cloned().unwrap_or_default();
-                if spec.op == BooleanOpKind::Fuse
-                    && let Some(tool_meta) = metas.get(&spec.tool_solid)
-                {
-                    meta.inherit_from(tool_meta);
-                }
-                shapes.insert(fid, result);
-                metas.insert(fid, meta);
-            }
-            FeatureKind::Hole(spec) => {
-                let target = shapes
-                    .get(&spec.target_solid)
-                    .ok_or_else(|| dangling(fid, spec.target_solid))?;
-                let frame = resolve_plane(&spec.plane, &metas, fid).map_err(|e| (Some(fid), e))?;
-                let target_meta = metas.get(&spec.target_solid).cloned().unwrap_or_default();
-
-                let mut current = target
-                    .try_clone()
-                    .map_err(|e| (Some(fid), ParametricError::from(e)))?;
-                for &center_uv in &spec.centers_uv {
-                    let cyl_sketch = SolvedOcctSketch::Circle {
-                        plane_frame: frame,
-                        center_uv,
-                        radius_mm: spec.radius_mm,
-                    };
-                    let tool = build_cut_tool_shape(
-                        &cyl_sketch,
-                        &current,
-                        spec.depth_mm,
-                        spec.direction_sign,
-                        spec.through_all,
-                    )
-                    .map_err(|e| (Some(fid), e))?;
-                    current = current
-                        .cut(&tool, false)
-                        .map_err(|e| (Some(fid), ParametricError::from(e)))?;
-                }
-                validate_occt_solid(&current, config).map_err(|e| (Some(fid), e))?;
-                shapes.insert(fid, current);
-                metas.insert(fid, target_meta);
-            }
-            FeatureKind::Fillet(spec) => {
-                let target = shapes
-                    .get(&spec.target_solid)
-                    .ok_or_else(|| dangling(fid, spec.target_solid))?;
-                let target_meta = metas.get(&spec.target_solid).cloned().unwrap_or_default();
-                let mid = resolve_edge_midpoint(&target_meta, &spec.edge, fid)
-                    .map_err(|e| (Some(fid), e))?;
-                let filleted = target
-                    .fillet_edge_by_midpoint(mid, 1e-2, spec.radius_mm)
-                    .map_err(|e| (Some(fid), ParametricError::from(e)))?;
-                validate_occt_solid(&filleted, config).map_err(|e| (Some(fid), e))?;
-                shapes.insert(fid, filleted);
-                metas.insert(fid, target_meta);
-            }
-            FeatureKind::Chamfer(spec) => {
-                let target = shapes
-                    .get(&spec.target_solid)
-                    .ok_or_else(|| dangling(fid, spec.target_solid))?;
-                let target_meta = metas.get(&spec.target_solid).cloned().unwrap_or_default();
-                let mid = resolve_edge_midpoint(&target_meta, &spec.edge, fid)
-                    .map_err(|e| (Some(fid), e))?;
-                let chamfered = target
-                    .chamfer_edge_by_midpoint(mid, 1e-2, spec.distance_mm)
-                    .map_err(|e| (Some(fid), ParametricError::from(e)))?;
-                validate_occt_solid(&chamfered, config).map_err(|e| (Some(fid), e))?;
-                shapes.insert(fid, chamfered);
-                metas.insert(fid, target_meta);
-            }
-            FeatureKind::FilletSet(spec) => {
-                let target = shapes
-                    .get(&spec.target_solid)
-                    .ok_or_else(|| dangling(fid, spec.target_solid))?;
-                let target_meta = metas.get(&spec.target_solid).cloned().unwrap_or_default();
-                let filleted = apply_fillet_set(target, &target_meta, spec, fid)
-                    .map_err(|e| (Some(fid), e))?;
-                validate_occt_solid(&filleted, config).map_err(|e| (Some(fid), e))?;
-                shapes.insert(fid, filleted);
-                metas.insert(fid, target_meta);
-            }
-        }
+        eval_feature_node(
+            node,
+            config,
+            brep_config,
+            &mut occt_sketches,
+            &mut solved_sketches,
+            &mut shapes,
+            &mut metas,
+        )?;
     }
 
+    let eval = finalize_occt_eval(doc, &order, shapes, solved_sketches)?;
+    Ok(OcctFullEval {
+        eval,
+        occt_sketches,
+        metas,
+        evaluated,
+        inactive,
+    })
+}
+
+/// Picks the last active solid-producing feature in `order` as the final shape and
+/// derives mass properties and topology counts from it.
+fn finalize_occt_eval(
+    doc: &PartDocument,
+    order: &[FeatureId],
+    shapes: BTreeMap<FeatureId, OcctShape>,
+    solved_sketches: BTreeMap<FeatureId, SolvedSketch>,
+) -> Result<OcctPartEval, (Option<FeatureId>, ParametricError)> {
     let final_id = order.iter().rev().copied().find(|fid| {
         doc.feature(*fid)
             .is_some_and(|n| n.is_solid_producing() && shapes.contains_key(fid))
@@ -1088,6 +1094,235 @@ fn evaluate_document_occt_inner(
         mass_properties,
         counts,
     })
+}
+
+/// Evaluates a single active feature node into the OCCT caches, reading its parents
+/// from (and inserting its own results into) the supplied maps.
+fn eval_feature_node(
+    node: &FeatureNode,
+    config: &ParametricConfig,
+    brep_config: &BrepConfig,
+    occt_sketches: &mut BTreeMap<FeatureId, SolvedOcctSketch>,
+    solved_sketches: &mut BTreeMap<FeatureId, SolvedSketch>,
+    shapes: &mut BTreeMap<FeatureId, OcctShape>,
+    metas: &mut BTreeMap<FeatureId, SolidMeta>,
+) -> Result<(), (Option<FeatureId>, ParametricError)> {
+    let fid = node.id;
+    node.validate(config).map_err(|e| (Some(fid), e))?;
+
+    match &node.kind {
+        FeatureKind::Sketch(spec) => {
+            let frame = resolve_plane(&spec.plane, metas, fid).map_err(|e| (Some(fid), e))?;
+            let solved = solve_sketch_on_frame(spec, frame, config, brep_config)
+                .map_err(|e| (Some(fid), e))?;
+            solved_sketches.insert(fid, solved.clone());
+            occt_sketches.insert(fid, SolvedOcctSketch::Polygon(solved));
+        }
+        FeatureKind::ConstrainedSketch(spec) => {
+            let frame = resolve_plane(&spec.plane, metas, fid).map_err(|e| (Some(fid), e))?;
+            let solved = solve_constrained_sketch_on_frame(spec, frame, config, brep_config)
+                .map_err(|e| (Some(fid), e))?;
+            solved_sketches.insert(fid, solved.clone());
+            occt_sketches.insert(fid, SolvedOcctSketch::Polygon(solved));
+        }
+        FeatureKind::CircleSketch(spec) => {
+            let frame = resolve_plane(&spec.plane, metas, fid).map_err(|e| (Some(fid), e))?;
+            occt_sketches.insert(
+                fid,
+                SolvedOcctSketch::Circle {
+                    plane_frame: frame,
+                    center_uv: [spec.center_u_mm, spec.center_v_mm],
+                    radius_mm: spec.radius_mm,
+                },
+            );
+        }
+        FeatureKind::ProfileSketch(spec) => {
+            let frame = resolve_plane(&spec.plane, metas, fid).map_err(|e| (Some(fid), e))?;
+            occt_sketches.insert(
+                fid,
+                SolvedOcctSketch::Profile {
+                    plane_frame: frame,
+                    outer: spec.outer.clone(),
+                    holes: spec.holes.clone(),
+                },
+            );
+        }
+        FeatureKind::Extrude(spec) => {
+            let sk = occt_sketches
+                .get(&spec.sketch)
+                .ok_or_else(|| dangling(fid, spec.sketch))?;
+
+            let (raw_shape, mut meta) = build_extrude_shape(
+                fid,
+                sk,
+                spec.height_mm,
+                spec.direction_sign,
+                spec.base_solid.is_some(),
+            )
+            .map_err(|e| (Some(fid), e))?;
+
+            let final_shape = match (&spec.base_solid, &spec.attach_face) {
+                (None, None) => raw_shape,
+                (Some(base_id), Some(face_ref)) => {
+                    let base_shape = shapes.get(base_id).ok_or_else(|| dangling(fid, *base_id))?;
+                    let base_meta = metas.get(base_id).ok_or_else(|| dangling(fid, *base_id))?;
+                    // Verify the attach face exists on the base solid metadata
+                    let _ =
+                        resolve_face_frame(base_meta, face_ref, fid).map_err(|e| (Some(fid), e))?;
+
+                    let fused = base_shape
+                        .fuse(&raw_shape, false)
+                        .map_err(|e| (Some(fid), ParametricError::from(e)))?;
+                    meta.inherit_from(base_meta);
+                    fused
+                }
+                _ => {
+                    return Err((
+                        Some(fid),
+                        ParametricError::invalid_input(
+                            "extrude",
+                            "inconsistent base_solid/attach_face pairing",
+                        ),
+                    ));
+                }
+            };
+
+            validate_occt_solid(&final_shape, config).map_err(|e| (Some(fid), e))?;
+            shapes.insert(fid, final_shape);
+            metas.insert(fid, meta);
+        }
+        FeatureKind::Revolve(spec) => {
+            let sk = occt_sketches
+                .get(&spec.sketch)
+                .ok_or_else(|| dangling(fid, spec.sketch))?;
+            let (shape, meta) =
+                build_revolve_shape(fid, sk, spec.axis_origin, spec.axis_dir, spec.angle_deg)
+                    .map_err(|e| (Some(fid), e))?;
+            validate_occt_solid(&shape, config).map_err(|e| (Some(fid), e))?;
+            shapes.insert(fid, shape);
+            metas.insert(fid, meta);
+        }
+        FeatureKind::ExtrudeCut(spec) => {
+            let sk = occt_sketches
+                .get(&spec.sketch)
+                .ok_or_else(|| dangling(fid, spec.sketch))?;
+            let target = shapes
+                .get(&spec.target_solid)
+                .ok_or_else(|| dangling(fid, spec.target_solid))?;
+            let target_meta = metas.get(&spec.target_solid).cloned().unwrap_or_default();
+
+            let tool = build_cut_tool_shape(
+                sk,
+                target,
+                spec.depth_mm,
+                spec.direction_sign,
+                spec.through_all,
+            )
+            .map_err(|e| (Some(fid), e))?;
+            let cut_shape = target
+                .cut(&tool, false)
+                .map_err(|e| (Some(fid), ParametricError::from(e)))?;
+            validate_occt_solid(&cut_shape, config).map_err(|e| (Some(fid), e))?;
+            shapes.insert(fid, cut_shape);
+            metas.insert(fid, target_meta);
+        }
+        FeatureKind::Boolean(spec) => {
+            let target = shapes
+                .get(&spec.target_solid)
+                .ok_or_else(|| dangling(fid, spec.target_solid))?;
+            let tool = shapes
+                .get(&spec.tool_solid)
+                .ok_or_else(|| dangling(fid, spec.tool_solid))?;
+            let result = match spec.op {
+                BooleanOpKind::Fuse => target.fuse(tool, false),
+                BooleanOpKind::Cut => target.cut(tool, false),
+                BooleanOpKind::Common => target.common(tool, false),
+            }
+            .map_err(|e| (Some(fid), ParametricError::from(e)))?;
+            validate_occt_solid(&result, config).map_err(|e| (Some(fid), e))?;
+
+            let mut meta = metas.get(&spec.target_solid).cloned().unwrap_or_default();
+            if spec.op == BooleanOpKind::Fuse
+                && let Some(tool_meta) = metas.get(&spec.tool_solid)
+            {
+                meta.inherit_from(tool_meta);
+            }
+            shapes.insert(fid, result);
+            metas.insert(fid, meta);
+        }
+        FeatureKind::Hole(spec) => {
+            let target = shapes
+                .get(&spec.target_solid)
+                .ok_or_else(|| dangling(fid, spec.target_solid))?;
+            let frame = resolve_plane(&spec.plane, metas, fid).map_err(|e| (Some(fid), e))?;
+            let target_meta = metas.get(&spec.target_solid).cloned().unwrap_or_default();
+
+            let mut current = target
+                .try_clone()
+                .map_err(|e| (Some(fid), ParametricError::from(e)))?;
+            for &center_uv in &spec.centers_uv {
+                let cyl_sketch = SolvedOcctSketch::Circle {
+                    plane_frame: frame,
+                    center_uv,
+                    radius_mm: spec.radius_mm,
+                };
+                let tool = build_cut_tool_shape(
+                    &cyl_sketch,
+                    &current,
+                    spec.depth_mm,
+                    spec.direction_sign,
+                    spec.through_all,
+                )
+                .map_err(|e| (Some(fid), e))?;
+                current = current
+                    .cut(&tool, false)
+                    .map_err(|e| (Some(fid), ParametricError::from(e)))?;
+            }
+            validate_occt_solid(&current, config).map_err(|e| (Some(fid), e))?;
+            shapes.insert(fid, current);
+            metas.insert(fid, target_meta);
+        }
+        FeatureKind::Fillet(spec) => {
+            let target = shapes
+                .get(&spec.target_solid)
+                .ok_or_else(|| dangling(fid, spec.target_solid))?;
+            let target_meta = metas.get(&spec.target_solid).cloned().unwrap_or_default();
+            let mid =
+                resolve_edge_midpoint(&target_meta, &spec.edge, fid).map_err(|e| (Some(fid), e))?;
+            let filleted = target
+                .fillet_edge_by_midpoint(mid, 1e-2, spec.radius_mm)
+                .map_err(|e| (Some(fid), ParametricError::from(e)))?;
+            validate_occt_solid(&filleted, config).map_err(|e| (Some(fid), e))?;
+            shapes.insert(fid, filleted);
+            metas.insert(fid, target_meta);
+        }
+        FeatureKind::Chamfer(spec) => {
+            let target = shapes
+                .get(&spec.target_solid)
+                .ok_or_else(|| dangling(fid, spec.target_solid))?;
+            let target_meta = metas.get(&spec.target_solid).cloned().unwrap_or_default();
+            let mid =
+                resolve_edge_midpoint(&target_meta, &spec.edge, fid).map_err(|e| (Some(fid), e))?;
+            let chamfered = target
+                .chamfer_edge_by_midpoint(mid, 1e-2, spec.distance_mm)
+                .map_err(|e| (Some(fid), ParametricError::from(e)))?;
+            validate_occt_solid(&chamfered, config).map_err(|e| (Some(fid), e))?;
+            shapes.insert(fid, chamfered);
+            metas.insert(fid, target_meta);
+        }
+        FeatureKind::FilletSet(spec) => {
+            let target = shapes
+                .get(&spec.target_solid)
+                .ok_or_else(|| dangling(fid, spec.target_solid))?;
+            let target_meta = metas.get(&spec.target_solid).cloned().unwrap_or_default();
+            let filleted =
+                apply_fillet_set(target, &target_meta, spec, fid).map_err(|e| (Some(fid), e))?;
+            validate_occt_solid(&filleted, config).map_err(|e| (Some(fid), e))?;
+            shapes.insert(fid, filleted);
+            metas.insert(fid, target_meta);
+        }
+    }
+    Ok(())
 }
 
 fn dangling(fid: FeatureId, missing_parent: FeatureId) -> (Option<FeatureId>, ParametricError) {
