@@ -413,6 +413,14 @@ impl Matrix {
     /// Eigenvalues of a real symmetric matrix, ascending, as an `n x 1` column.
     /// Mirrored entries must agree to `1e-12` relative to the largest entry.
     pub fn eig_sym(&self) -> Result<Self, MatrixError> {
+        let n = self.validate_symmetric()?;
+        let (vals, _) = self.dense()?.symmetric_eigen_faer().map_err(numerics_err)?;
+        Self::from_vec(n, 1, vals.data, n)
+    }
+
+    /// Square, finite and symmetric to `1e-12` relative to the largest entry.
+    /// Returns the order `n`.
+    fn validate_symmetric(&self) -> Result<usize, MatrixError> {
         self.validate()?;
         if self.rows != self.cols {
             return Err(MatrixError::NotSymmetric);
@@ -427,8 +435,7 @@ impl Matrix {
                 }
             }
         }
-        let (vals, _) = self.dense()?.symmetric_eigen_faer().map_err(numerics_err)?;
-        Self::from_vec(n, 1, vals.data, n)
+        Ok(n)
     }
 
     /// Minimum-norm least-squares solution of `A x = b` (`b` is an `m x 1`
@@ -452,6 +459,190 @@ impl Matrix {
         }
         let l = self.dense()?.cholesky().map_err(numerics_err)?;
         Self::from_vec(l.rows, l.cols, l.data, self.data.len())
+    }
+}
+
+/// Linear algebra completeness: determinant, inverse, trace, diagonal, full
+/// decompositions and SVD-based conditioning, rank and pseudo-inverse.
+impl Matrix {
+    fn require_square(&self) -> Result<usize, MatrixError> {
+        self.validate()?;
+        if self.rows != self.cols {
+            return Err(MatrixError::ShapeMismatch);
+        }
+        Ok(self.rows)
+    }
+
+    /// Determinant of a square matrix via partially pivoted LU; `0.0` when the
+    /// matrix is singular. An overflowing determinant is [`MatrixError::InvalidValue`].
+    pub fn det(&self) -> Result<f64, MatrixError> {
+        self.require_square()?;
+        finite(self.dense()?.det().map_err(numerics_err)?)
+    }
+
+    /// Inverse of a square matrix. Singular (or numerically singular, i.e. an
+    /// inverse that overflows) input is [`MatrixError::SingularMatrix`].
+    pub fn inv(&self) -> Result<Self, MatrixError> {
+        let n = self.require_square()?;
+        let inv = self.dense()?.inverse().map_err(numerics_err)?;
+        if inv.data.iter().any(|v| !v.is_finite()) {
+            return Err(MatrixError::SingularMatrix);
+        }
+        Self::from_vec(n, n, inv.data, self.data.len())
+    }
+
+    /// Sum of the main diagonal of a square matrix.
+    pub fn trace(&self) -> Result<f64, MatrixError> {
+        let n = self.require_square()?;
+        finite((0..n).map(|i| self.data[i * n + i]).sum())
+    }
+
+    /// MATLAB-style `diag`: a vector becomes the `len x len` diagonal matrix;
+    /// any other matrix yields its main diagonal as a `min(m, n) x 1` column.
+    /// A scalar is a vector, so `diag(s)` is the `1 x 1` matrix `s`.
+    pub fn diag(&self, max_elements: usize) -> Result<Self, MatrixError> {
+        self.validate()?;
+        if self.rows == 1 || self.cols == 1 {
+            let n = self.data.len();
+            let len = n.checked_mul(n).ok_or(MatrixError::ElementLimitExceeded)?;
+            if len > max_elements {
+                return Err(MatrixError::ElementLimitExceeded);
+            }
+            let mut out = Self::zeros(n, n, max_elements)?;
+            for (i, &v) in self.data.iter().enumerate() {
+                out.data[i * n + i] = v;
+            }
+            return Ok(out);
+        }
+        let k = self.rows.min(self.cols);
+        let data = (0..k).map(|i| self.data[i * self.cols + i]).collect();
+        Self::from_vec(k, 1, data, max_elements)
+    }
+
+    /// Full thin SVD `A = U * diag(sigma) * Vt` with `k = min(m, n)`: `U` is
+    /// `m x k`, `sigma` a descending `k x 1` column and `Vt` is `k x n`.
+    /// All three together must fit in `max_elements`.
+    pub fn svd_full(&self, max_elements: usize) -> Result<(Self, Self, Self), MatrixError> {
+        self.validate()?;
+        let (m, n) = (self.rows, self.cols);
+        let k = m.min(n);
+        let total = m
+            .checked_mul(k)
+            .and_then(|a| a.checked_add(k))
+            .and_then(|a| n.checked_mul(k).and_then(|b| a.checked_add(b)))
+            .ok_or(MatrixError::ElementLimitExceeded)?;
+        if total > max_elements {
+            return Err(MatrixError::ElementLimitExceeded);
+        }
+        let (u, sigma, vt) = self.dense()?.svd().map_err(numerics_err)?;
+        if u.rows != m || u.cols != k || sigma.data.len() != k || vt.rows != k || vt.cols != n {
+            return Err(MatrixError::ShapeMismatch);
+        }
+        Ok((
+            Self::from_vec(m, k, u.data, max_elements)?,
+            Self::from_vec(k, 1, sigma.data, max_elements)?,
+            Self::from_vec(k, n, vt.data, max_elements)?,
+        ))
+    }
+
+    /// Eigen-decomposition of a real symmetric matrix: ascending eigenvalues as
+    /// an `n x 1` column and the matching orthonormal eigenvectors as the
+    /// columns of an `n x n` matrix, so `A * V = V * diag(vals)`. Both together
+    /// must fit in `max_elements`.
+    pub fn eig_sym_full(&self, max_elements: usize) -> Result<(Self, Self), MatrixError> {
+        let n = self.validate_symmetric()?;
+        let total = n
+            .checked_mul(n)
+            .and_then(|a| a.checked_add(n))
+            .ok_or(MatrixError::ElementLimitExceeded)?;
+        if total > max_elements {
+            return Err(MatrixError::ElementLimitExceeded);
+        }
+        let (vals, vecs) = self.dense()?.symmetric_eigen_faer().map_err(numerics_err)?;
+        if vals.data.len() != n || vecs.rows != n || vecs.cols != n {
+            return Err(MatrixError::ShapeMismatch);
+        }
+        Ok((
+            Self::from_vec(n, 1, vals.data, max_elements)?,
+            Self::from_vec(n, n, vecs.data, max_elements)?,
+        ))
+    }
+
+    /// Singular values, descending.
+    fn singular_values(&self) -> Result<Vec<f64>, MatrixError> {
+        let (_, sigma, _) = self.dense()?.svd().map_err(numerics_err)?;
+        Ok(sigma.data)
+    }
+
+    /// Singular-value cutoff: an explicit `tol` (finite and `>= 0`) or the
+    /// default `max(m, n) * eps * s_max`.
+    fn sv_cutoff(&self, tol: Option<f64>, s_max: f64) -> Result<f64, MatrixError> {
+        match tol {
+            Some(t) if !t.is_finite() || t < 0.0 => Err(MatrixError::InvalidValue),
+            Some(t) => Ok(t),
+            None => Ok(self.rows.max(self.cols) as f64 * f64::EPSILON * s_max),
+        }
+    }
+
+    /// 2-norm condition number `s_max / s_min` over the `min(m, n)` singular
+    /// values. Rank-deficient input is [`MatrixError::SingularMatrix`].
+    pub fn cond(&self) -> Result<f64, MatrixError> {
+        let s = self.singular_values()?;
+        let s_max = s.iter().copied().fold(0.0_f64, f64::max);
+        let s_min = s.iter().copied().fold(f64::INFINITY, f64::min);
+        if s.is_empty() || s_min == 0.0 {
+            return Err(MatrixError::SingularMatrix);
+        }
+        let ratio = s_max / s_min;
+        ratio
+            .is_finite()
+            .then_some(ratio)
+            .ok_or(MatrixError::SingularMatrix)
+    }
+
+    /// Numerical rank: the number of singular values strictly above `tol`
+    /// (default `max(m, n) * eps * s_max`). A negative or non-finite `tol` is
+    /// [`MatrixError::InvalidValue`].
+    pub fn rank(&self, tol: Option<f64>) -> Result<usize, MatrixError> {
+        self.validate()?;
+        let s = self.singular_values()?;
+        let s_max = s.iter().copied().fold(0.0_f64, f64::max);
+        let cutoff = self.sv_cutoff(tol, s_max)?;
+        Ok(s.iter().filter(|&&v| v > cutoff).count())
+    }
+
+    /// Moore-Penrose pseudo-inverse (`n x m`) via the thin SVD, inverting only
+    /// singular values strictly above `tol` (default `max(m, n) * eps * s_max`).
+    pub fn pinv(&self, tol: Option<f64>, max_elements: usize) -> Result<Self, MatrixError> {
+        self.validate()?;
+        let (m, n) = (self.rows, self.cols);
+        if n.checked_mul(m).is_none_or(|len| len > max_elements) {
+            return Err(MatrixError::ElementLimitExceeded);
+        }
+        if let Some(t) = tol {
+            self.sv_cutoff(Some(t), 0.0)?;
+        }
+        let (u, sigma, vt) = self.dense()?.svd().map_err(numerics_err)?;
+        let s = &sigma.data;
+        let s_max = s.iter().copied().fold(0.0_f64, f64::max);
+        let cutoff = self.sv_cutoff(tol, s_max)?;
+        let mut data = vec![0.0; n * m];
+        for (r, &sv) in s.iter().enumerate() {
+            if sv <= cutoff {
+                continue;
+            }
+            let inv = 1.0 / sv;
+            for j in 0..n {
+                let v = vt[(r, j)] * inv;
+                if v == 0.0 {
+                    continue;
+                }
+                for i in 0..m {
+                    data[j * m + i] += v * u[(i, r)];
+                }
+            }
+        }
+        Self::from_vec(n, m, data, max_elements)
     }
 }
 
