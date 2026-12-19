@@ -1323,3 +1323,26 @@ impl TurbulentFlow {
         best
     }
 }
+
+/// Crate-internal read access for the passive-scalar / thermal solver (GAP15-01).
+impl TurbulentFlow {
+    /// Molecular kinematic viscosity.
+    pub(crate) fn molecular_nu(&self) -> f64 {
+        self.nu
+    }
+
+    /// Whether the x direction is periodic.
+    pub(crate) fn x_periodic(&self) -> bool {
+        self.grid.mode == XMode::Periodic
+    }
+
+    /// Whether the x boundaries are an open inflow (`x = 0`) / outflow (`x = lx`) pair.
+    pub(crate) fn x_open(&self) -> bool {
+        self.grid.mode == XMode::Open
+    }
+
+    /// Constants of the active Launder–Spalding wall function, if any.
+    pub(crate) fn wall_function_params(&self) -> Option<WallFunctionParams> {
+        self.wall_params().copied()
+    }
+}

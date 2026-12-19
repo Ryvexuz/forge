@@ -3,12 +3,17 @@
 mod cavity;
 pub mod config;
 pub mod solver;
+pub mod thermal;
 pub mod turbulent;
 pub mod wall;
 
 pub use cavity::{CavityReport, measure_cavity};
 pub use config::{CfdConfig, ConfigError};
 pub use solver::{CfdError, KEpsilonState, MacCavity, solve_poiseuille_channel};
+pub use thermal::{
+    ThermalBoundary, ThermalConfig, ThermalScalar, ThermalWallBc, ThermalWallDiagnostics,
+    ThermalWallLaw, WallHeatSample,
+};
 pub use turbulent::{
     FlowBoundary, KEpsilonParams, TurbulenceModel, TurbulentFlow, TurbulentFlowConfig, XBoundary,
     rectangle_mask,
