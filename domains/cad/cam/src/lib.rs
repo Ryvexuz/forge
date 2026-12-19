@@ -4,6 +4,7 @@ pub mod config;
 pub mod error;
 pub mod gcode;
 pub mod geometry;
+pub mod post;
 pub mod surfacing;
 pub mod toolpath;
 
@@ -19,6 +20,10 @@ pub use config::{
 pub use error::CamError;
 pub use gcode::{ParsedGcodeProgram, export_gcode_rs274, parse_gcode_rs274};
 pub use geometry::{Polygon2D, Vec2};
+pub use post::{
+    CycleTimeOptions, CycleTimeReport, MAX_POST_MOVES, PostDialect, PostOptions, WorkOffset,
+    estimate_gcode_cycle_time, estimate_toolpath_cycle_time, post_process_toolpath,
+};
 pub use surfacing::{
     SurfaceBackplotConfig, SurfaceBackplotReport, SurfaceIndex, SurfaceMesh, SurfaceStrategy,
     analyze_surface_gcode, ball_nose_stepover_for_scallop, simulate_and_verify_surface_gcode,
