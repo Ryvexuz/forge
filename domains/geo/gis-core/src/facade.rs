@@ -7,6 +7,8 @@
 //! - [`CalibratedGeoRaster`] and [`BandCalibration`] for opt-in GDAL band scale/offset/unit
 //!   calibration without mutating raw [`GeoRaster`] samples, plus [`WayProfile`] /
 //!   [`WayProfileSample`] for opt-in OSM way profiling.
+//! - [`TiledGeoRaster`] for bounded-memory windowed, bounds, overview, and tiled streaming
+//!   reads with [`StreamingRasterStats`].
 //! - [`GeoVector`] for GeoJSON, GeoPackage (`.gpkg`), OpenStreetMap (`.osm`/`.pbf`),
 //!   and other OGR vector formats with structured geometries and tag/property maps.
 //! - [`CrsTransform`] for owned PROJ 9 coordinate and bounding-box transformations.
@@ -27,9 +29,11 @@ use crate::proj_native::{
 };
 use crate::raster::DemGrid;
 
+mod tiled_raster;
 mod vector_export;
 mod way_profile;
 
+pub use tiled_raster::{PixelWindow, RasterTile, StreamingRasterStats, TiledGeoRaster};
 pub use way_profile::{WayProfile, WayProfileSample};
 
 /// Unified error type for the Broadsword GIS facade.
