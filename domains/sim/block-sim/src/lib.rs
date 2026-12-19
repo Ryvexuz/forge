@@ -2,10 +2,16 @@
 
 pub mod config;
 pub mod graph_bridge;
+pub mod metrics;
 pub mod motor;
 pub mod sim;
 
 pub use config::{BlockSimConfig, ConfigError};
+pub use metrics::{
+    MetricsError, StepResponseMetrics, StepResponseSpec, TrackingIntegrals,
+    analyze_graph_channel, analyze_step_response, graph_channel_integrals,
+    tracking_error_integrals,
+};
 pub use sim::{
     BlockDiagram, BlockKind, MotorMode, MotorSupervisor, ScopeRow, SimError, SimTrace, StreamEnd,
 };
