@@ -10,6 +10,9 @@ use live_link::level::{LevelBiome, LevelEntity, LevelEntityKind, PlayableLevel, 
 mod habit;
 pub use habit::{HabitPie, HabitProject};
 
+mod scene_doc;
+pub use scene_doc::{SCENE_DOC_MAX_BYTES, SceneDocError, SceneLoadReport};
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct SceneNode {
     pub id: u64,
@@ -47,6 +50,10 @@ pub struct SceneEditor {
     redo_stack: Vec<BTreeMap<u64, SceneNode>>,
     sculpt_undo_stack: Vec<Vec<SculptStamp>>,
     sculpt_redo_stack: Vec<Vec<SculptStamp>>,
+    /// Parallel to `undo_stack`/`redo_stack`: whole-document steps (scene loads) also
+    /// snapshot the non-node state so one undo restores the entire previous scene.
+    undo_aux: Vec<Option<scene_doc::SceneAux>>,
+    redo_aux: Vec<Option<scene_doc::SceneAux>>,
 }
 
 impl Default for SceneEditor {
@@ -71,6 +78,8 @@ impl SceneEditor {
             redo_stack: Vec::new(),
             sculpt_undo_stack: Vec::new(),
             sculpt_redo_stack: Vec::new(),
+            undo_aux: Vec::new(),
+            redo_aux: Vec::new(),
         }
     }
 
@@ -188,14 +197,18 @@ impl SceneEditor {
 
     fn push_undo(&mut self) {
         self.undo_stack.push(self.nodes.clone());
+        self.undo_aux.push(None);
         self.redo_stack.clear();
+        self.redo_aux.clear();
     }
 
     pub fn undo(&mut self) -> bool {
         let Some(prev) = self.undo_stack.pop() else {
             return false;
         };
+        let aux = self.undo_aux.pop().flatten().map(|aux| self.swap_aux(aux));
         self.redo_stack.push(self.nodes.clone());
+        self.redo_aux.push(aux);
         self.nodes = prev;
         true
     }
@@ -204,7 +217,9 @@ impl SceneEditor {
         let Some(next) = self.redo_stack.pop() else {
             return false;
         };
+        let aux = self.redo_aux.pop().flatten().map(|aux| self.swap_aux(aux));
         self.undo_stack.push(self.nodes.clone());
+        self.undo_aux.push(aux);
         self.nodes = next;
         true
     }
