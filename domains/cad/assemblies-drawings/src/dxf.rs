@@ -83,7 +83,9 @@ fn layer_and_ltype(vis: EdgeVisibility) -> (&'static str, &'static str) {
     }
 }
 
-fn sheet_to_entities(sheet: &DrawingSheet) -> Result<(Vec<String>, Vec<DxfEntity>), AsmError> {
+pub(crate) fn sheet_to_entities(
+    sheet: &DrawingSheet,
+) -> Result<(Vec<String>, Vec<DxfEntity>), AsmError> {
     if sheet.views.is_empty() {
         return Err(AsmError::InvalidInput {
             context: "export_dxf_r12".to_string(),
@@ -302,8 +304,150 @@ fn push_group_f64(out: &mut String, code: i32, val: f64) {
     let _ = writeln!(out, "{code:>3}\n{s}");
 }
 
-pub fn export_dxf_r12(sheet: &DrawingSheet) -> Result<String, AsmError> {
-    let (layers, entities) = sheet_to_entities(sheet)?;
+fn check_dxf_token(val: &str, context: &str, allow_empty: bool) -> Result<(), AsmError> {
+    if !allow_empty && val.trim().is_empty() {
+        return Err(AsmError::InvalidInput {
+            context: context.to_string(),
+            detail: "DXF string field must not be empty".to_string(),
+        });
+    }
+    if val.contains('\n') || val.contains('\r') || val.contains('\0') {
+        return Err(AsmError::InvalidInput {
+            context: context.to_string(),
+            detail: "DXF string field must not contain line breaks or NUL".to_string(),
+        });
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_dxf_entity(ent: &DxfEntity) -> Result<(), AsmError> {
+    match ent {
+        DxfEntity::Line {
+            layer,
+            linetype,
+            x1,
+            y1,
+            x2,
+            y2,
+        } => {
+            check_dxf_token(layer, "DxfEntity::Line.layer", false)?;
+            check_dxf_token(linetype, "DxfEntity::Line.linetype", false)?;
+            check_finite_f64(*x1, "DxfEntity::Line.x1")?;
+            check_finite_f64(*y1, "DxfEntity::Line.y1")?;
+            check_finite_f64(*x2, "DxfEntity::Line.x2")?;
+            check_finite_f64(*y2, "DxfEntity::Line.y2")?;
+        }
+        DxfEntity::Circle {
+            layer,
+            linetype,
+            cx,
+            cy,
+            radius,
+        } => {
+            check_dxf_token(layer, "DxfEntity::Circle.layer", false)?;
+            check_dxf_token(linetype, "DxfEntity::Circle.linetype", false)?;
+            check_finite_f64(*cx, "DxfEntity::Circle.cx")?;
+            check_finite_f64(*cy, "DxfEntity::Circle.cy")?;
+            let r = check_finite_f64(*radius, "DxfEntity::Circle.radius")?;
+            if r <= 0.0 {
+                return Err(AsmError::DegenerateGeometry {
+                    detail: format!("circle radius must be > 0, got {r}"),
+                });
+            }
+        }
+        DxfEntity::Arc {
+            layer,
+            linetype,
+            cx,
+            cy,
+            radius,
+            start_angle_deg,
+            end_angle_deg,
+        } => {
+            check_dxf_token(layer, "DxfEntity::Arc.layer", false)?;
+            check_dxf_token(linetype, "DxfEntity::Arc.linetype", false)?;
+            check_finite_f64(*cx, "DxfEntity::Arc.cx")?;
+            check_finite_f64(*cy, "DxfEntity::Arc.cy")?;
+            let r = check_finite_f64(*radius, "DxfEntity::Arc.radius")?;
+            if r <= 0.0 {
+                return Err(AsmError::DegenerateGeometry {
+                    detail: format!("arc radius must be > 0, got {r}"),
+                });
+            }
+            check_finite_f64(*start_angle_deg, "DxfEntity::Arc.start_angle_deg")?;
+            check_finite_f64(*end_angle_deg, "DxfEntity::Arc.end_angle_deg")?;
+        }
+        DxfEntity::Text {
+            layer,
+            x,
+            y,
+            height,
+            text,
+        } => {
+            check_dxf_token(layer, "DxfEntity::Text.layer", false)?;
+            check_dxf_token(text, "DxfEntity::Text.text", true)?;
+            check_finite_f64(*x, "DxfEntity::Text.x")?;
+            check_finite_f64(*y, "DxfEntity::Text.y")?;
+            let h = check_finite_f64(*height, "DxfEntity::Text.height")?;
+            if h <= 0.0 {
+                return Err(AsmError::InvalidInput {
+                    context: "DxfEntity::Text.height".to_string(),
+                    detail: format!("text height must be > 0, got {h}"),
+                });
+            }
+        }
+        DxfEntity::Dimension {
+            layer,
+            p1_x,
+            p1_y,
+            p2_x,
+            p2_y,
+            def_x,
+            def_y,
+            text_mid_x,
+            text_mid_y,
+            measurement,
+            text_override,
+            ..
+        } => {
+            check_dxf_token(layer, "DxfEntity::Dimension.layer", false)?;
+            check_dxf_token(text_override, "DxfEntity::Dimension.text_override", true)?;
+            check_finite_f64(*p1_x, "DxfEntity::Dimension.p1_x")?;
+            check_finite_f64(*p1_y, "DxfEntity::Dimension.p1_y")?;
+            check_finite_f64(*p2_x, "DxfEntity::Dimension.p2_x")?;
+            check_finite_f64(*p2_y, "DxfEntity::Dimension.p2_y")?;
+            check_finite_f64(*def_x, "DxfEntity::Dimension.def_x")?;
+            check_finite_f64(*def_y, "DxfEntity::Dimension.def_y")?;
+            check_finite_f64(*text_mid_x, "DxfEntity::Dimension.text_mid_x")?;
+            check_finite_f64(*text_mid_y, "DxfEntity::Dimension.text_mid_y")?;
+            check_finite_f64(*measurement, "DxfEntity::Dimension.measurement")?;
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn write_dxf_r12_entities(
+    ext_min: Vec2,
+    ext_max: Vec2,
+    layers: &[String],
+    entities: &[DxfEntity],
+) -> Result<String, AsmError> {
+    check_finite_f64(ext_min[0], "ext_min[0]")?;
+    check_finite_f64(ext_min[1], "ext_min[1]")?;
+    check_finite_f64(ext_max[0], "ext_max[0]")?;
+    check_finite_f64(ext_max[1], "ext_max[1]")?;
+    if entities.is_empty() {
+        return Err(AsmError::DegenerateGeometry {
+            detail: "DXF entity list is empty".to_string(),
+        });
+    }
+    for layer in layers {
+        check_dxf_token(layer, "write_dxf_r12_entities.layer", false)?;
+    }
+    for ent in entities {
+        validate_dxf_entity(ent)?;
+    }
+
     let mut out = String::with_capacity(entities.len() * 128 + 1024);
 
     // HEADER section
@@ -314,12 +458,12 @@ pub fn export_dxf_r12(sheet: &DrawingSheet) -> Result<String, AsmError> {
     push_group_str(&mut out, 9, "$INSUNITS");
     push_group_i32(&mut out, 70, 4);
     push_group_str(&mut out, 9, "$EXTMIN");
-    push_group_f64(&mut out, 10, sheet.sheet_min[0]);
-    push_group_f64(&mut out, 20, sheet.sheet_min[1]);
+    push_group_f64(&mut out, 10, ext_min[0]);
+    push_group_f64(&mut out, 20, ext_min[1]);
     push_group_f64(&mut out, 30, 0.0);
     push_group_str(&mut out, 9, "$EXTMAX");
-    push_group_f64(&mut out, 10, sheet.sheet_max[0]);
-    push_group_f64(&mut out, 20, sheet.sheet_max[1]);
+    push_group_f64(&mut out, 10, ext_max[0]);
+    push_group_f64(&mut out, 20, ext_max[1]);
     push_group_f64(&mut out, 30, 0.0);
     push_group_str(&mut out, 0, "ENDSEC");
 
@@ -353,7 +497,7 @@ pub fn export_dxf_r12(sheet: &DrawingSheet) -> Result<String, AsmError> {
     push_group_str(&mut out, 0, "TABLE");
     push_group_str(&mut out, 2, "LAYER");
     push_group_i32(&mut out, 70, layers.len() as i32);
-    for layer in &layers {
+    for layer in layers {
         push_group_str(&mut out, 0, "LAYER");
         push_group_str(&mut out, 2, layer);
         push_group_i32(&mut out, 70, 0);
@@ -362,6 +506,9 @@ pub fn export_dxf_r12(sheet: &DrawingSheet) -> Result<String, AsmError> {
             "HIDDEN" => (8, "DASHED"),
             "DIMS" => (2, "CONTINUOUS"),
             "TEXT" => (3, "CONTINUOUS"),
+            "BORDER" => (7, "CONTINUOUS"),
+            "TITLEBLOCK" => (7, "CONTINUOUS"),
+            "BOM" => (5, "CONTINUOUS"),
             _ => (7, "CONTINUOUS"),
         };
         push_group_i32(&mut out, 62, color);
@@ -391,7 +538,7 @@ pub fn export_dxf_r12(sheet: &DrawingSheet) -> Result<String, AsmError> {
     push_group_str(&mut out, 0, "SECTION");
     push_group_str(&mut out, 2, "ENTITIES");
 
-    for ent in &entities {
+    for ent in entities {
         match ent {
             DxfEntity::Line {
                 layer,
@@ -498,6 +645,11 @@ pub fn export_dxf_r12(sheet: &DrawingSheet) -> Result<String, AsmError> {
     push_group_str(&mut out, 0, "ENDSEC");
     push_group_str(&mut out, 0, "EOF");
     Ok(out)
+}
+
+pub fn export_dxf_r12(sheet: &DrawingSheet) -> Result<String, AsmError> {
+    let (layers, entities) = sheet_to_entities(sheet)?;
+    write_dxf_r12_entities(sheet.sheet_min, sheet.sheet_max, &layers, &entities)
 }
 
 struct GroupPair<'a> {
@@ -1096,8 +1248,11 @@ fn parse_dxf(input: &str, require_mm: bool) -> Result<DxfDocument, AsmError> {
     })
 }
 
-pub fn verify_dxf_round_trip(
-    sheet: &DrawingSheet,
+pub(crate) fn verify_entities_round_trip(
+    expected_ext_min: Vec2,
+    expected_ext_max: Vec2,
+    expected_layers: Option<&[String]>,
+    expected: &[DxfEntity],
     dxf_text: &str,
     tol_mm: f64,
 ) -> Result<RoundTripReport, AsmError> {
@@ -1110,7 +1265,17 @@ pub fn verify_dxf_round_trip(
     }
 
     let doc = parse_dxf(dxf_text, true)?;
-    let (_, expected) = sheet_to_entities(sheet)?;
+
+    if let Some(exp_layers) = expected_layers
+        && doc.layers != exp_layers
+    {
+        return Err(AsmError::RoundTripMismatch {
+            detail: format!(
+                "layer table mismatch: expected {:?}, parsed {:?}",
+                exp_layers, doc.layers
+            ),
+        });
+    }
 
     let mut max_err = 0.0_f64;
     let check_close = |a: f64, b: f64, ctx: &str, max_err: &mut f64| -> Result<(), AsmError> {
@@ -1129,25 +1294,25 @@ pub fn verify_dxf_round_trip(
     };
 
     check_close(
-        sheet.sheet_min[0],
+        expected_ext_min[0],
         doc.ext_min[0],
         "ext_min.x",
         &mut max_err,
     )?;
     check_close(
-        sheet.sheet_min[1],
+        expected_ext_min[1],
         doc.ext_min[1],
         "ext_min.y",
         &mut max_err,
     )?;
     check_close(
-        sheet.sheet_max[0],
+        expected_ext_max[0],
         doc.ext_max[0],
         "ext_max.x",
         &mut max_err,
     )?;
     check_close(
-        sheet.sheet_max[1],
+        expected_ext_max[1],
         doc.ext_max[1],
         "ext_max.y",
         &mut max_err,
@@ -1349,4 +1514,20 @@ pub fn verify_dxf_round_trip(
         ext_min: doc.ext_min,
         ext_max: doc.ext_max,
     })
+}
+
+pub fn verify_dxf_round_trip(
+    sheet: &DrawingSheet,
+    dxf_text: &str,
+    tol_mm: f64,
+) -> Result<RoundTripReport, AsmError> {
+    let (_, expected) = sheet_to_entities(sheet)?;
+    verify_entities_round_trip(
+        sheet.sheet_min,
+        sheet.sheet_max,
+        None,
+        &expected,
+        dxf_text,
+        tol_mm,
+    )
 }
