@@ -17,7 +17,7 @@ pub use rust_project::{RustDocuments, RustLibrary, RustRename, RustSite, RustSym
 pub use rust_toolchain::{is_valid_toolchain_name, rust_tool_command};
 pub use rust_workspace::{
     RefreshStats, RustWorkspaceIndex, WorkspaceCrate, WorkspaceDeadItem, WorkspaceItemKind,
-    WorkspaceLocation, WorkspaceRename,
+    WorkspaceLocation, WorkspaceRename, WorkspaceSymbol,
 };
 pub use syntax::{
     SyntaxBackend, SyntaxNode, SyntaxNodeSpec, SyntaxSpan, SyntaxTree, SyntaxTreeBuilder,
