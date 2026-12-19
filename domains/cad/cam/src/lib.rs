@@ -2,6 +2,7 @@ pub mod backplot;
 pub mod brep_cam;
 pub mod config;
 pub mod error;
+pub mod fixture;
 pub mod gcode;
 pub mod geometry;
 pub mod post;
@@ -18,6 +19,11 @@ pub use config::{
     CamConfig, discover_broadsword_scratch_dir, read_scratch_artifact, write_scratch_artifact,
 };
 pub use error::CamError;
+pub use fixture::{
+    ClampBox, ClearanceOptions, FixtureClearanceReport, FixtureMoveKind, FixtureSet,
+    FixtureViolation, HolderSpec, MAX_FIXTURE_BOXES, ToolBody, check_gcode_fixture_clearance,
+    check_toolpath_fixture_clearance, enforce_fixture_clearance,
+};
 pub use gcode::{ParsedGcodeProgram, export_gcode_rs274, parse_gcode_rs274};
 pub use geometry::{Polygon2D, Vec2};
 pub use post::{
