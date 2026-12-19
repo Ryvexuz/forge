@@ -1,7 +1,7 @@
 //! `forge-model` command line: `eval`, `inspect`, `serve --mcp`.
 
 use std::collections::BTreeSet;
-use std::io::{BufRead, Read, Write};
+use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::str::FromStr;
 
@@ -264,20 +264,11 @@ fn cmd_serve(opts: Opts, config: SessionConfig) -> i32 {
         out_root: opts.out,
     };
     let mut server = McpServer::new(ModelSession::new(config), cfg);
-    let stdin = std::io::stdin();
-    let mut stdout = std::io::stdout().lock();
-    for line in stdin.lock().lines() {
-        let Ok(line) = line else {
-            break;
-        };
-        if line.trim().is_empty() {
-            continue;
-        }
-        if let Some(reply) = server.handle_line(&line)
-            && (writeln!(stdout, "{reply}").is_err() || stdout.flush().is_err())
-        {
-            break;
+    match server.serve(std::io::stdin().lock(), std::io::stdout().lock()) {
+        Ok(()) => 0,
+        Err(e) => {
+            eprintln!("forge-model: stdio error: {e}");
+            1
         }
     }
-    0
 }

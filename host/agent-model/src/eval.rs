@@ -14,6 +14,14 @@ pub const MAX_HOLES: usize = 1024;
 /// Maximum profile points.
 pub const MAX_PROFILE_POINTS: usize = 4096;
 const MAX_HISTORY: usize = 256;
+/// Deepest evaluator recursion; a backstop behind the parser's [`crate::dsl::parser::MAX_DEPTH`].
+pub const MAX_EVAL_DEPTH: usize = 2 * crate::dsl::parser::MAX_DEPTH;
+/// Most value nodes (numbers, strings, list items, profile points...) one value may hold.
+pub const MAX_VALUE_NODES: usize = 1 << 16;
+/// Deepest nesting of tuples and lists inside one value.
+pub const MAX_VALUE_NESTING: usize = 16;
+/// Most value nodes one request may build or copy in total.
+pub const MAX_REQUEST_NODES: usize = 1 << 20;
 
 /// Dimension of a numeric value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -115,6 +123,11 @@ pub const RESERVED: &[&str] = &[
     "removed",
     "exports",
     "truncated",
+    // Keys `tx` adds next to part entries in its diff.
+    "op",
+    "undo",
+    "redo",
+    "checkpoints",
 ];
 
 fn signature(name: &str) -> Option<&'static [&'static str]> {
@@ -164,6 +177,30 @@ pub struct Evaluator<'a> {
     pub removed: BTreeSet<String>,
     /// `features_added` per touched part.
     pub added: BTreeMap<String, Vec<String>>,
+    /// Current [`Evaluator::eval`] recursion depth.
+    depth: usize,
+    /// Value nodes built or copied so far by this request.
+    nodes: usize,
+}
+
+/// `(nodes, nesting)` of a value. Nesting is bounded by [`MAX_VALUE_NESTING`] at construction,
+/// so the recursion here is shallow.
+fn value_size(v: &Value) -> (usize, usize) {
+    match v {
+        Value::Tuple(items) | Value::List(items) => {
+            let mut nodes = 1usize;
+            let mut nesting = 0;
+            for it in items {
+                let (n, d) = value_size(it);
+                nodes = nodes.saturating_add(n);
+                nesting = nesting.max(d);
+            }
+            (nodes, nesting + 1)
+        }
+        Value::Profile(p) => (1 + p.len(), 0),
+        Value::Str(s) => (1 + s.len() / 64, 0),
+        Value::Num(_) | Value::Bool(_) | Value::Shape(_) => (1, 0),
+    }
 }
 
 struct Bound<'c> {
@@ -222,7 +259,37 @@ impl Evaluator<'_> {
             origin: BTreeMap::new(),
             removed: BTreeSet::new(),
             added: BTreeMap::new(),
+            depth: 0,
+            nodes: 0,
         }
+    }
+
+    /// Charges a built or copied value against the per-value and per-request budgets.
+    fn charge(&mut self, v: &Value, pos: Pos) -> Result<(), ModelError> {
+        let (n, nesting) = value_size(v);
+        if nesting > MAX_VALUE_NESTING {
+            return Err(bad(
+                pos,
+                format!("tuples and lists nest more than {MAX_VALUE_NESTING} levels"),
+                "flatten the value",
+            ));
+        }
+        if n > MAX_VALUE_NODES {
+            return Err(bad(
+                pos,
+                format!("value has more than {MAX_VALUE_NODES} elements"),
+                "build smaller lists",
+            ));
+        }
+        self.nodes = self.nodes.saturating_add(n);
+        if self.nodes > MAX_REQUEST_NODES {
+            return Err(bad(
+                pos,
+                format!("request builds more than {MAX_REQUEST_NODES} value elements"),
+                "split the work or reuse smaller values",
+            ));
+        }
+        Ok(())
     }
 
     /// Executes one statement (1-based `index`) against the candidate state.
@@ -393,41 +460,65 @@ impl Evaluator<'_> {
     }
 
     pub fn eval(&mut self, e: &Expr) -> Result<Value, ModelError> {
-        self.eval_inner(e).map_err(|err| err.at(e.pos))
+        if self.depth >= MAX_EVAL_DEPTH {
+            return Err(bad(
+                e.pos,
+                "expression nested too deeply",
+                "simplify the expression",
+            ));
+        }
+        self.depth += 1;
+        let r = self.eval_inner(e);
+        self.depth -= 1;
+        r.map_err(|err| err.at(e.pos))
+    }
+
+    fn literal(value: f64, unit: Option<UnitSuffix>) -> Quantity {
+        match unit {
+            None => Quantity {
+                v: value,
+                dim: Dim::Plain,
+            },
+            Some(UnitSuffix::Mm) => Quantity {
+                v: value,
+                dim: Dim::Length,
+            },
+            Some(UnitSuffix::Cm) => Quantity {
+                v: value * 10.0,
+                dim: Dim::Length,
+            },
+            Some(UnitSuffix::M) => Quantity {
+                v: value * 1000.0,
+                dim: Dim::Length,
+            },
+            Some(UnitSuffix::In) => Quantity {
+                v: value * 25.4,
+                dim: Dim::Length,
+            },
+            Some(UnitSuffix::Deg) => Quantity {
+                v: value,
+                dim: Dim::Angle,
+            },
+            Some(UnitSuffix::Rad) => Quantity {
+                v: value.to_degrees(),
+                dim: Dim::Angle,
+            },
+        }
     }
 
     fn eval_inner(&mut self, e: &Expr) -> Result<Value, ModelError> {
         match &e.kind {
-            ExprKind::Num { value, unit } => Ok(Value::Num(match unit {
-                None => Quantity {
-                    v: *value,
-                    dim: Dim::Plain,
-                },
-                Some(UnitSuffix::Mm) => Quantity {
-                    v: *value,
-                    dim: Dim::Length,
-                },
-                Some(UnitSuffix::Cm) => Quantity {
-                    v: value * 10.0,
-                    dim: Dim::Length,
-                },
-                Some(UnitSuffix::M) => Quantity {
-                    v: value * 1000.0,
-                    dim: Dim::Length,
-                },
-                Some(UnitSuffix::In) => Quantity {
-                    v: value * 25.4,
-                    dim: Dim::Length,
-                },
-                Some(UnitSuffix::Deg) => Quantity {
-                    v: *value,
-                    dim: Dim::Angle,
-                },
-                Some(UnitSuffix::Rad) => Quantity {
-                    v: value.to_degrees(),
-                    dim: Dim::Angle,
-                },
-            })),
+            ExprKind::Num { value, unit } => {
+                let q = Self::literal(*value, *unit);
+                if !q.v.is_finite() {
+                    return Err(bad(
+                        e.pos,
+                        "number is out of range after unit conversion",
+                        format!("keep lengths within {MAX_LENGTH_MM} mm"),
+                    ));
+                }
+                Ok(Value::Num(q))
+            }
             ExprKind::Str(s) => Ok(Value::Str(s.clone())),
             ExprKind::Bool(b) => Ok(Value::Bool(*b)),
             ExprKind::Ident(name) => {
@@ -439,7 +530,9 @@ impl Evaluator<'_> {
                     }));
                 }
                 if let Some(v) = self.state.vars.get(name) {
-                    return Ok(v.clone());
+                    let v = v.clone();
+                    self.charge(&v, e.pos)?;
+                    return Ok(v);
                 }
                 if signature(name).is_some() {
                     return Err(ModelError::new(
@@ -451,8 +544,16 @@ impl Evaluator<'_> {
                 }
                 Err(self.unknown_name(name, e.pos))
             }
-            ExprKind::Tuple(items) => Ok(Value::Tuple(self.eval_all(items)?)),
-            ExprKind::List(items) => Ok(Value::List(self.eval_all(items)?)),
+            ExprKind::Tuple(items) => {
+                let v = Value::Tuple(self.eval_all(items)?);
+                self.charge(&v, e.pos)?;
+                Ok(v)
+            }
+            ExprKind::List(items) => {
+                let v = Value::List(self.eval_all(items)?);
+                self.charge(&v, e.pos)?;
+                Ok(v)
+            }
             ExprKind::Neg(inner) => match self.eval(inner)? {
                 Value::Num(q) => Ok(Value::Num(Quantity {
                     v: -q.v,
@@ -989,7 +1090,15 @@ impl Evaluator<'_> {
             Value::Num(Quantity {
                 v,
                 dim: Dim::Angle | Dim::Plain,
-            }) => Ok(v),
+            }) if v.is_finite() => Ok(v),
+            Value::Num(Quantity {
+                dim: Dim::Angle | Dim::Plain,
+                ..
+            }) => Err(bad(
+                pos,
+                "angle is not a finite number",
+                "write e.g. 45 or 45deg",
+            )),
             Value::Num(_) => Err(ModelError::new(
                 ErrorCode::UnitError,
                 "expected an angle, got a length",
@@ -1033,11 +1142,17 @@ impl Evaluator<'_> {
                 ));
             }
         };
-        let len = (a[0] * a[0] + a[1] * a[1] + a[2] * a[2]).sqrt();
-        if len.is_nan() || len <= 1e-12 {
+        if a.iter().any(|c| !c.is_finite()) {
+            return Err(bad(pos, "axis components must be finite", "e.g. (0, 0, 1)"));
+        }
+        // Scale by the largest component first so the squared norm cannot overflow.
+        let m = a.iter().fold(0.0f64, |m, c| m.max(c.abs()));
+        if !m.is_finite() || m <= 1e-12 {
             return Err(bad(pos, "axis direction has zero length", "e.g. (0, 0, 1)"));
         }
-        Ok([a[0] / len, a[1] / len, a[2] / len])
+        let s = [a[0] / m, a[1] / m, a[2] / m];
+        let len = (s[0] * s[0] + s[1] * s[1] + s[2] * s[2]).sqrt();
+        Ok([s[0] / len, s[1] / len, s[2] / len])
     }
 
     fn opt_point3(&self, b: &mut Bound<'_>, k: &str) -> Result<Option<[f64; 3]>, ModelError> {

@@ -14,8 +14,17 @@ use crate::session::{Part, State};
 pub const HARD_CAP_TOKENS: usize = 400;
 
 /// Rounds to `decimals` places and emits an integer when the result is whole.
+///
+/// Non-finite input becomes `null` (JSON has no NaN or infinity); values too large to scale
+/// are emitted unrounded.
 pub fn num(v: f64, decimals: i32) -> JsonValue {
+    if !v.is_finite() {
+        return JsonValue::Null;
+    }
     let f = 10f64.powi(decimals);
+    if !(v * f).is_finite() {
+        return JsonValue::Float(v);
+    }
     let r = (v * f).round() / f;
     let r = if r == 0.0 { 0.0 } else { r };
     if r.fract() == 0.0 && r.abs() < 1e15 {
@@ -35,6 +44,9 @@ fn vol(v: f64) -> JsonValue {
 
 fn rounded(v: f64, decimals: i32) -> f64 {
     let f = 10f64.powi(decimals);
+    if !(v * f).is_finite() {
+        return v;
+    }
     (v * f).round() / f
 }
 
@@ -72,11 +84,11 @@ pub fn part_entry(
         let ps = &p.summary;
         let size = |x: &crate::kernel::Summary, i: usize| x.bbox_max[i] - x.bbox_min[i];
         let d: [f64; 3] = std::array::from_fn(|i| rounded(size(s, i), 3) - rounded(size(ps, i), 3));
-        if d.iter().any(|c| rounded(*c, 3) != 0.0) {
+        if d.iter().all(|c| c.is_finite()) && d.iter().any(|c| rounded(*c, 3) != 0.0) {
             m.insert("d_bbox_mm".to_string(), triple(d));
         }
         let dv = rounded(s.volume_mm3, 1) - rounded(ps.volume_mm3, 1);
-        if rounded(dv, 1) != 0.0 {
+        if dv.is_finite() && rounded(dv, 1) != 0.0 {
             m.insert("d_volume_mm3".to_string(), vol(dv));
         }
         let df = s.faces as i64 - ps.faces as i64;
@@ -229,6 +241,20 @@ mod tests {
         assert_eq!(num(1.23456, 3), JsonValue::Float(1.235));
         assert_eq!(num(-0.0001, 3), JsonValue::Int(0));
         assert_eq!(num(38412.649, 1), JsonValue::Float(38412.6));
+    }
+
+    #[test]
+    fn non_finite_numbers_stay_valid_json() {
+        assert_eq!(num(f64::NAN, 3), JsonValue::Null);
+        assert_eq!(num(f64::INFINITY, 1), JsonValue::Null);
+        assert_eq!(num(f64::NEG_INFINITY, 3), JsonValue::Null);
+        // Scaling 1e306 by 1e3 overflows; the value is emitted unrounded instead of as inf.
+        assert_eq!(num(1e306, 3), JsonValue::Float(1e306));
+        assert_eq!(rounded(f64::MAX, 3), f64::MAX);
+        let v = JsonValue::Array(vec![num(f64::NAN, 3), num(1e306, 3)]);
+        let text = to_text(&v);
+        assert!(!text.is_empty(), "serialization must not fail");
+        assert!(!text.contains("inf") && !text.contains("NaN"), "{text}");
     }
 
     #[test]

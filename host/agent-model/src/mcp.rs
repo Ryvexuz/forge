@@ -6,6 +6,7 @@
 //! read-only, so a server started without `--grant` can look but never change or write anything.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::{BufRead, Read, Write};
 use std::path::PathBuf;
 
 use agent_api::mcp::{
@@ -15,6 +16,7 @@ use agent_api::mcp::{
 use agent_api::{JsonValue, PermissionScope};
 
 use crate::error::{ErrorCode, ModelError};
+use crate::eval::valid_label;
 use crate::export::{ExportFormat, export_to, parse_step_schema};
 use crate::inspect::{InspectRequest, inspect};
 use crate::session::{EvalOptions, ModelSession};
@@ -109,7 +111,24 @@ pub fn tool_specs() -> Vec<(&'static str, &'static str, JsonValue)> {
                     ("expected_rev", t("integer")),
                     (
                         "out",
-                        s("array of {part, format, name?} exported after commit"),
+                        json_obj(vec![
+                            ("type", JsonValue::String("array".into())),
+                            (
+                                "description",
+                                JsonValue::String("exports run after commit".into()),
+                            ),
+                            (
+                                "items",
+                                schema(
+                                    vec![
+                                        ("part", t("string")),
+                                        ("format", e(&["step", "stl"])),
+                                        ("name", t("string")),
+                                    ],
+                                    &["part", "format"],
+                                ),
+                            ),
+                        ]),
                     ),
                 ],
                 &["code"],
@@ -294,6 +313,14 @@ impl McpServer {
             Err(msg) => return Some(rpc_error(JsonValue::Null, PARSE_ERROR, &msg, None)),
         };
         let id = req.get("id").cloned();
+        if req.get("jsonrpc").and_then(JsonValue::as_str) != Some("2.0") {
+            return Some(rpc_error(
+                id.unwrap_or(JsonValue::Null),
+                INVALID_REQUEST,
+                "jsonrpc must be \"2.0\"",
+                None,
+            ));
+        }
         let Some(method) = req.get("method").and_then(JsonValue::as_str) else {
             return Some(rpc_error(
                 id.unwrap_or(JsonValue::Null),
@@ -446,9 +473,14 @@ impl McpServer {
                     .eval(code, &opts)
                     .map_err(|e| tool_err(&e, true))?;
                 if !targets.is_empty() {
-                    let records = self.run_fused_exports(&targets);
+                    let (records, failed) = self.run_fused_exports(&targets);
                     if let JsonValue::Object(m) = &mut diff {
                         m.insert("exports".into(), JsonValue::Array(records));
+                    }
+                    if failed {
+                        // The eval stays committed (`ok` and `rev` describe it); `isError`
+                        // flags that at least one `exports` entry is an error record.
+                        return Err(Refusal::Tool(diff));
                     }
                 }
                 Ok(diff)
@@ -534,27 +566,109 @@ impl McpServer {
                 .str("format")?
                 .ok_or_else(|| invalid("each `out` entry needs `format`"))?;
             let format = ExportFormat::parse(fmt).map_err(|e| tool_err(&e, false))?;
-            out.push((part.to_string(), format, a.str("name")?.map(str::to_string)));
+            let stem = a.str("name")?;
+            if let Some(stem) = stem
+                && !valid_label(stem)
+            {
+                let e = ModelError::new(
+                    ErrorCode::PathRejected,
+                    format!("export name `{stem}` is not a valid file stem"),
+                )
+                .with_hint("use 1-64 characters from [A-Za-z0-9_-]");
+                return Err(tool_err(&e, false));
+            }
+            out.push((part.to_string(), format, stem.map(str::to_string)));
         }
         Ok(out)
     }
 
+    /// Runs the exports after a committed eval; returns the records and whether any failed.
     fn run_fused_exports(
         &self,
         targets: &[(String, ExportFormat, Option<String>)],
-    ) -> Vec<JsonValue> {
+    ) -> (Vec<JsonValue>, bool) {
         let Some(root) = self.cfg.out_root.as_deref() else {
-            return Vec::new();
+            return (Vec::new(), true);
         };
-        targets
+        let mut failed = false;
+        let records = targets
             .iter()
             .map(|(part, format, stem)| {
                 let schema = brep_kernel::occt_native::StepWriteSchema::Ap214Is;
                 match export_to(&self.session, root, part, *format, stem.as_deref(), schema) {
                     Ok(r) => r.to_json(),
-                    Err(e) => e.to_json(false),
+                    Err(e) => {
+                        failed = true;
+                        e.to_json(false)
+                    }
                 }
             })
-            .collect()
+            .collect();
+        (records, failed)
+    }
+
+    /// Serves newline-delimited JSON-RPC until end of input, flushing each reply.
+    ///
+    /// Reads at most [`MAX_LINE_BYTES`] + 1 bytes per line: longer lines are discarded and
+    /// answered with `INVALID_REQUEST`, non-UTF-8 lines with `PARSE_ERROR`.
+    pub fn serve<R: BufRead, W: Write>(
+        &mut self,
+        mut input: R,
+        mut output: W,
+    ) -> std::io::Result<()> {
+        loop {
+            let mut raw = Vec::new();
+            let read = (&mut input)
+                .take(MAX_LINE_BYTES as u64 + 1)
+                .read_until(b'\n', &mut raw)?;
+            if read == 0 {
+                return Ok(());
+            }
+            let reply = if raw.len() > MAX_LINE_BYTES && !raw.ends_with(b"\n") {
+                discard_line(&mut input)?;
+                Some(rpc_error(
+                    JsonValue::Null,
+                    INVALID_REQUEST,
+                    "request line too long",
+                    None,
+                ))
+            } else {
+                match std::str::from_utf8(&raw) {
+                    Ok(line) if line.trim().is_empty() => None,
+                    Ok(line) => self.handle_line(line.trim_end_matches(['\n', '\r'])),
+                    Err(_) => Some(rpc_error(
+                        JsonValue::Null,
+                        PARSE_ERROR,
+                        "request is not UTF-8",
+                        None,
+                    )),
+                }
+            };
+            if let Some(reply) = reply {
+                output.write_all(reply.as_bytes())?;
+                output.write_all(b"\n")?;
+                output.flush()?;
+            }
+        }
+    }
+}
+
+/// Skips input up to and including the next newline (or end of input).
+fn discard_line<R: BufRead>(input: &mut R) -> std::io::Result<()> {
+    loop {
+        let buf = match input.fill_buf() {
+            Ok(buf) => buf,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        if buf.is_empty() {
+            return Ok(());
+        }
+        if let Some(end) = buf.iter().position(|&b| b == b'\n') {
+            input.consume(end + 1);
+            return Ok(());
+        }
+        let len = buf.len();
+        input.consume(len);
     }
 }

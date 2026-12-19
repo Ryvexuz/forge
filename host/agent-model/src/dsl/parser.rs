@@ -17,8 +17,10 @@ use super::ast::{Arg, BinOp, Call, Expr, ExprKind, Stmt, StmtKind};
 use super::lexer::{Tok, Token, tokenize};
 use crate::error::{ErrorCode, ModelError, Pos};
 
-/// Maximum nesting depth of expressions.
-const MAX_DEPTH: usize = 64;
+/// Maximum depth of the expression tree. Parentheses, calls, list items, negation and every
+/// link of a `|`, `+ -` or `* /` chain each count one level, so no parsed tree is deeper than
+/// this and recursive evaluation and drop stay bounded.
+pub const MAX_DEPTH: usize = 128;
 /// Maximum statements in one request.
 pub const MAX_STATEMENTS: usize = 1024;
 
@@ -183,6 +185,7 @@ impl Parser {
         let pos = self.peek().pos;
         self.enter(pos)?;
         let mut lhs = self.sum()?;
+        let mut links = 0;
         loop {
             // A newline followed by `|` continues the pipe chain.
             let mut k = 0;
@@ -195,7 +198,9 @@ impl Parser {
             for _ in 0..k {
                 self.bump();
             }
-            self.bump();
+            let pipe_pos = self.bump().pos;
+            self.enter(pipe_pos)?;
+            links += 1;
             // Allow a line break right after `|`.
             while self.peek().tok == Tok::Newline {
                 self.bump();
@@ -230,12 +235,13 @@ impl Parser {
                 },
             };
         }
-        self.depth -= 1;
+        self.depth -= 1 + links;
         Ok(lhs)
     }
 
     fn sum(&mut self) -> Result<Expr, ModelError> {
         let mut lhs = self.product()?;
+        let mut links = 0;
         loop {
             let op = match self.peek().tok {
                 Tok::Plus => BinOp::Add,
@@ -243,6 +249,8 @@ impl Parser {
                 _ => break,
             };
             let pos = self.bump().pos;
+            self.enter(pos)?;
+            links += 1;
             let rhs = self.product()?;
             lhs = Expr {
                 pos,
@@ -253,11 +261,13 @@ impl Parser {
                 },
             };
         }
+        self.depth -= links;
         Ok(lhs)
     }
 
     fn product(&mut self) -> Result<Expr, ModelError> {
         let mut lhs = self.unary()?;
+        let mut links = 0;
         loop {
             let op = match self.peek().tok {
                 Tok::Star => BinOp::Mul,
@@ -265,6 +275,8 @@ impl Parser {
                 _ => break,
             };
             let pos = self.bump().pos;
+            self.enter(pos)?;
+            links += 1;
             let rhs = self.unary()?;
             lhs = Expr {
                 pos,
@@ -275,6 +287,7 @@ impl Parser {
                 },
             };
         }
+        self.depth -= links;
         Ok(lhs)
     }
 
