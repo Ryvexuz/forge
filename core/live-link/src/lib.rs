@@ -3,6 +3,7 @@
 pub mod audio_out;
 pub mod level;
 pub mod profile;
+pub mod round_trip;
 pub mod studio_bridges;
 pub mod units;
 
@@ -19,6 +20,10 @@ pub use studio_bridges::{
     export_glb_textured_bytes, export_parametric_gcode, export_parametric_step_ap214,
     export_pcb_excellon_drl, export_pcb_gerber_rs274x, generate_synthetic_dem_ascii,
     import_glb_mesh_bytes, step_brep_summary,
+};
+pub use round_trip::{
+    DocumentDiff, PartDiff, PartDiffKind, PartRoundTripEntry, PartRoundTripStatus,
+    RoundTripReport, SAFETY_FACTOR_REL_TOL, diff_part_maps,
 };
 pub use profile::{
     BeamStudy, PartProfile, ProfileMassProperties, SectionProperties, cantilever_beam_fem,
