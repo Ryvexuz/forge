@@ -5,6 +5,7 @@ pub mod acceptance;
 pub mod boundary;
 pub mod hash;
 pub mod icc;
+pub mod icc_transform;
 pub mod linear;
 pub mod ocio;
 pub mod ocio_lut;
