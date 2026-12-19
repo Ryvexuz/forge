@@ -8,6 +8,7 @@ pub mod pressure;
 pub mod replay;
 pub mod smudge;
 pub mod stabilizer;
+pub mod symmetry;
 pub mod tiles;
 
 pub use lag::{LagError, LagRecorder, LagSample, LagStats, StageStats};
