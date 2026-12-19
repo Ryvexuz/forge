@@ -270,11 +270,143 @@ impl SceneEditor {
         if new_parent == Some(id) {
             return Err("cannot parent node to itself".into());
         }
+        if let Some(p) = new_parent {
+            if !self.nodes.contains_key(&p) {
+                return Err(format!("parent node {p} not found"));
+            }
+            let mut visited = BTreeSet::new();
+            let mut cur = Some(p);
+            while let Some(anc) = cur {
+                if anc == id {
+                    return Err(format!("reparenting node {id} under {p} would create a cycle"));
+                }
+                if !visited.insert(anc) {
+                    return Err(format!("hierarchy cycle detected at node {anc}"));
+                }
+                let Some(node) = self.nodes.get(&anc) else {
+                    return Err(format!("dangling parent reference to missing node {anc}"));
+                };
+                cur = node.parent;
+            }
+        }
         self.push_undo();
         if let Some(n) = self.nodes.get_mut(&id) {
             n.parent = new_parent;
         }
         Ok(())
+    }
+
+    pub fn children_of(&self, id: u64) -> Vec<u64> {
+        self.nodes
+            .values()
+            .filter(|n| n.parent == Some(id))
+            .map(|n| n.id)
+            .collect()
+    }
+
+    pub fn ancestors_of(&self, id: u64) -> Result<Vec<u64>, String> {
+        let mut node = self
+            .nodes
+            .get(&id)
+            .ok_or_else(|| format!("node {id} not found"))?;
+        let mut visited = BTreeSet::new();
+        visited.insert(id);
+        let mut ancestors = Vec::new();
+        while let Some(parent_id) = node.parent {
+            if !visited.insert(parent_id) {
+                return Err(format!("hierarchy cycle detected at node {parent_id}"));
+            }
+            let parent = self
+                .nodes
+                .get(&parent_id)
+                .ok_or_else(|| format!("node {} has dangling parent {parent_id}", node.id))?;
+            ancestors.push(parent_id);
+            node = parent;
+        }
+        Ok(ancestors)
+    }
+
+    fn collect_subtree(&self, id: u64) -> Vec<u64> {
+        let mut children: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
+        for node in self.nodes.values() {
+            if let Some(parent_id) = node.parent {
+                children.entry(parent_id).or_default().push(node.id);
+            }
+        }
+        let mut visited = BTreeSet::new();
+        let mut order = Vec::new();
+        let mut stack = vec![id];
+        while let Some(cur) = stack.pop() {
+            if !visited.insert(cur) {
+                continue;
+            }
+            order.push(cur);
+            if let Some(kids) = children.get(&cur) {
+                for &kid in kids.iter().rev() {
+                    if !visited.contains(&kid) {
+                        stack.push(kid);
+                    }
+                }
+            }
+        }
+        order
+    }
+
+    pub fn subtree_of(&self, id: u64) -> Result<Vec<u64>, String> {
+        if !self.nodes.contains_key(&id) {
+            return Err(format!("node {id} not found"));
+        }
+        Ok(self.collect_subtree(id))
+    }
+
+    pub fn validate_hierarchy(&self) -> Result<(), String> {
+        let mut verified = BTreeSet::new();
+        for &id in self.nodes.keys() {
+            if verified.contains(&id) {
+                continue;
+            }
+            let mut chain = Vec::new();
+            let mut visiting = BTreeSet::new();
+            let mut cur = Some(id);
+            while let Some(node_id) = cur {
+                if verified.contains(&node_id) {
+                    break;
+                }
+                if !visiting.insert(node_id) {
+                    return Err(format!("hierarchy cycle detected at node {node_id}"));
+                }
+                let Some(node) = self.nodes.get(&node_id) else {
+                    let child_id = chain.last().copied().unwrap_or(id);
+                    return Err(format!("node {child_id} has dangling parent {node_id}"));
+                };
+                chain.push(node_id);
+                cur = node.parent;
+            }
+            verified.extend(chain);
+        }
+        Ok(())
+    }
+
+    pub fn world_position(&self, id: u64) -> Result<[f64; 3], String> {
+        let node = self
+            .nodes
+            .get(&id)
+            .ok_or_else(|| format!("node {id} not found"))?;
+        check_finite_vec3(node.pos, "pos", id)?;
+        check_finite_vec3(node.rot_euler, "rot_euler", id)?;
+        check_finite_vec3(node.scale, "scale", id)?;
+
+        let ancestors = self.ancestors_of(id)?;
+        let mut world = node.pos;
+        for anc_id in ancestors {
+            let anc = &self.nodes[&anc_id];
+            check_finite_vec3(anc.pos, "pos", anc_id)?;
+            check_finite_vec3(anc.rot_euler, "rot_euler", anc_id)?;
+            check_finite_vec3(anc.scale, "scale", anc_id)?;
+            world = apply_trs(world, anc.pos, anc.rot_euler, anc.scale);
+            check_finite_vec3(world, "world position", id)?;
+        }
+        Ok(world)
     }
 
     pub fn delete_node(&mut self, id: u64) -> bool {
@@ -284,6 +416,18 @@ impl SceneEditor {
         self.push_undo();
         self.nodes.remove(&id);
         true
+    }
+
+    pub fn delete_subtree(&mut self, id: u64) -> Vec<u64> {
+        if !self.nodes.contains_key(&id) {
+            return Vec::new();
+        }
+        let removed = self.collect_subtree(id);
+        self.push_undo();
+        for node_id in &removed {
+            self.nodes.remove(node_id);
+        }
+        removed
     }
 
     pub fn register_prefab(&mut self, prefab: PrefabTemplate) {
@@ -511,6 +655,43 @@ impl SceneEditor {
         }
         self.next_id = max_id + 1;
     }
+}
+
+fn check_finite_vec3(v: [f64; 3], field: &str, id: u64) -> Result<(), String> {
+    if v.iter().all(|c| c.is_finite()) {
+        Ok(())
+    } else {
+        Err(format!("non-finite {field} on node {id}"))
+    }
+}
+
+/// Applies local TRS (`T * Rz * Ry * Rx * S`, radians) to a point in local space.
+/// Matches `foundation::DQuat::from_euler_xyz` and `DTransform::transform_point`.
+fn apply_trs(point: [f64; 3], pos: [f64; 3], rot_euler: [f64; 3], scale: [f64; 3]) -> [f64; 3] {
+    let sx_p = point[0] * scale[0];
+    let sy_p = point[1] * scale[1];
+    let sz_p = point[2] * scale[2];
+
+    let (sx, cx) = rot_euler[0].sin_cos();
+    let (sy, cy) = rot_euler[1].sin_cos();
+    let (sz, cz) = rot_euler[2].sin_cos();
+
+    // Rx
+    let x1 = sx_p;
+    let y1 = cx * sy_p - sx * sz_p;
+    let z1 = sx * sy_p + cx * sz_p;
+
+    // Ry
+    let x2 = cy * x1 + sy * z1;
+    let y2 = y1;
+    let z2 = -sy * x1 + cy * z1;
+
+    // Rz
+    let x3 = cz * x2 - sz * y2;
+    let y3 = sz * x2 + cz * y2;
+    let z3 = z2;
+
+    [x3 + pos[0], y3 + pos[1], z3 + pos[2]]
 }
 
 pub struct PieSession {
