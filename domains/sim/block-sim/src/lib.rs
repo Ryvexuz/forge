@@ -2,11 +2,17 @@
 
 pub mod config;
 pub mod graph_bridge;
+pub mod lti;
 pub mod metrics;
 pub mod motor;
 pub mod sim;
 
 pub use config::{BlockSimConfig, ConfigError};
+pub use lti::{
+    BodePoint, C64, DiscreteStateSpace, LtiError, Margins, RouthReport, StateSpace,
+    TransferFunction, bode, c2d_zoh, routh_hurwitz, stability_margins, step_response,
+    to_state_space,
+};
 pub use metrics::{
     MetricsError, StepResponseMetrics, StepResponseSpec, TrackingIntegrals,
     analyze_graph_channel, analyze_step_response, graph_channel_integrals,
