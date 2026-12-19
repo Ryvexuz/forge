@@ -67,11 +67,11 @@ fn rotate_diag_to_voigt(r: [[f64; 3]; 3], d: [f64; 3]) -> [f64; 6] {
 }
 
 fn assert_right_handed_orthonormal(dirs: [[f64; 3]; 3], ctx: &str) {
-    for i in 0..3 {
-        for j in 0..3 {
+    for (i, di) in dirs.iter().enumerate() {
+        for (j, dj) in dirs.iter().enumerate() {
             let want = if i == j { 1.0 } else { 0.0 };
             assert_close(
-                dot(dirs[i], dirs[j]),
+                dot(*di, *dj),
                 want,
                 1e-12,
                 &format!("{ctx}: dot(d{i}, d{j})"),
