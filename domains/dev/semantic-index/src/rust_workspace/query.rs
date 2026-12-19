@@ -125,7 +125,7 @@ impl RustWorkspaceIndex {
 
     pub(super) fn normalize_indexed_file(&self, file: &str) -> Result<String> {
         let relative = match Path::new(file).strip_prefix(&self.root) {
-            Ok(stripped) if Path::new(file).is_absolute() => stripped
+            Ok(stripped) if Path::new(file).has_root() => stripped
                 .to_str()
                 .ok_or_else(|| format!("file path is not UTF-8: {file}"))?
                 .to_string(),

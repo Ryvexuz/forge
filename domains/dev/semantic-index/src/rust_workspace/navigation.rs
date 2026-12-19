@@ -211,9 +211,14 @@ pub(super) fn link_crates(
 
 /// `base/path` normalized lexically to a `/`-separated path relative to the
 /// workspace root; `None` when it leaves the root.
+///
+/// A rooted `path` (`/ws/x`, `\ws\x` or `C:\ws\x`) is taken relative to
+/// `root` instead of `base`. `has_root` rather than `is_absolute` keeps
+/// prefix-less rooted paths such as `/ws/x` rooted on Windows, where they are
+/// not absolute; on Unix the two are identical.
 fn lexical_join(root: &Path, base: &str, path: &str) -> Option<String> {
     let absolute;
-    let (base, path) = if Path::new(path).is_absolute() {
+    let (base, path) = if Path::new(path).has_root() {
         absolute = Path::new(path)
             .strip_prefix(root)
             .ok()?
@@ -1009,5 +1014,18 @@ mod tests {
             Some("crates/y")
         );
         assert_eq!(lexical_join(root, "a", "/elsewhere/y"), None);
+    }
+
+    #[test]
+    fn lexical_join_rooted_paths_ignore_base() {
+        let root = Path::new("/ws");
+        assert_eq!(lexical_join(root, "a/b", "/ws").as_deref(), Some(""));
+        assert_eq!(
+            lexical_join(root, "a/b", "/ws/crates/./y/../z").as_deref(),
+            Some("crates/z")
+        );
+        assert_eq!(lexical_join(root, "a/b", "/ws/../x"), None);
+        assert_eq!(lexical_join(root, "a/b", "/wsx/y"), None);
+        assert_eq!(lexical_join(root, "", "/"), None);
     }
 }
