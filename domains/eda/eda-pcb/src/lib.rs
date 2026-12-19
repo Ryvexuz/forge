@@ -7,6 +7,7 @@ pub mod fab;
 pub mod gerber_verifier;
 pub mod router;
 pub mod schematic;
+pub mod signal_integrity;
 
 pub use board::{
     ComponentMetadata, FootprintPlacement, KeepoutZone, Layer, MountingHole, PadDef, PadLayers,
@@ -41,4 +42,9 @@ pub use router::{RouteSummary, RouterOptions, route_board};
 pub use schematic::{
     NetId, Netlist, NetlistEntry, PinDirection, PinRef, Schematic, SchematicComponent,
     SchematicNet, SchematicPin, compile_netlist, run_erc,
+};
+pub use signal_integrity::{
+    COPPER_THICKNESS_MM_PER_OZ, CurrentViolation, LengthMatchReport, MM_PER_MIL, NetLength,
+    Stackup, check_length_match, check_trace_currents, ipc2221_max_current_a, ipc2221_min_width_mm,
+    microstrip_z0_ohms, net_length_report, trace_impedance_report,
 };
