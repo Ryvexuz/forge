@@ -23,6 +23,10 @@ pub use drc::{DesignRules, DrcReport, DrcViolation, DrcViolationKind, enforce_dr
 pub use error::EdaError;
 pub use fab::{AssemblyVerificationReport, verify_assembly_csvs};
 pub use fab::{
+    IpcD356Options, IpcD356Record, IpcD356RecordKind, IpcD356VerificationReport, ParsedIpcD356,
+    export_ipc_d356, parse_ipc_d356, verify_ipc_d356_against_drills, verify_ipc_d356_round_trip,
+};
+pub use fab::{
     DrillHit, FabOutputs, FabPackage, FabPackageOptions, FabPackageVerificationReport,
     FabVerificationReport, GerberPrimitive, MaskBridgeViolation, ParsedExcellon, ParsedGerber,
     check_solder_mask_bridges, export_fab_files, export_fab_files_with_rules, export_fab_package,
