@@ -1050,6 +1050,23 @@ impl TurbulentFlow {
     /// Advance one explicit step and return the maximum absolute fluid-cell divergence
     /// after projection. On error the state is unchanged.
     pub fn step(&mut self, dt: f64) -> Result<f64, CfdError> {
+        self.step_with_v_body_force(dt, None)
+    }
+
+    /// Advance one explicit step with an optional per-`v`-face vertical body-force
+    /// acceleration (`m/s^2`, row-major `nx x (ny + 1)`) added to `body_force[1]`.
+    pub(crate) fn step_with_v_body_force(
+        &mut self,
+        dt: f64,
+        v_force: Option<&[f64]>,
+    ) -> Result<f64, CfdError> {
+        if let Some(vf) = v_force
+            && (vf.len() != self.v.len() || vf.iter().any(|x| !x.is_finite()))
+        {
+            return Err(CfdError::InvalidPhysics(
+                "vertical body force must have nx * (ny + 1) finite values",
+            ));
+        }
         let (adv, diff) = self.rates();
         if !dt.is_finite()
             || dt <= 0.0
@@ -1059,7 +1076,7 @@ impl TurbulentFlow {
         {
             return Err(CfdError::UnstableCfl);
         }
-        let (mut u, mut v) = self.predict(dt);
+        let (mut u, mut v) = self.predict(dt, v_force);
         let p = self.project(&mut u, &mut v, dt)?;
         let turbulence = match self.turbulence {
             TurbulenceModel::Laminar => None,
@@ -1081,7 +1098,7 @@ impl TurbulentFlow {
     }
 
     /// Explicit momentum predictor from the current fields.
-    fn predict(&self, dt: f64) -> (Vec<f64>, Vec<f64>) {
+    fn predict(&self, dt: f64, v_force: Option<&[f64]>) -> (Vec<f64>, Vec<f64>) {
         let g = &self.grid;
         let (u, v, nu_t) = (&self.u, &self.v, &self.nu_t);
         let (ni, nj) = (g.ni(), g.nj());
@@ -1152,7 +1169,11 @@ impl TurbulentFlow {
                 let tau_n = 2.0 * nu_e(i, j) * (vn - vc) / g.dy;
                 let tau_s = 2.0 * nu_e(i, j - 1) * (vc - vs) / g.dy;
                 let visc = (tau_n - tau_s) / g.dy + (tau_xy_v(i + 1, j) - tau_xy_v(i, j)) / g.dx;
-                v_star[idx] = vc + dt * (visc - duv_dx - dv2_dy + fy);
+                let total_fy = match v_force {
+                    Some(vf) => fy + vf[idx],
+                    None => fy,
+                };
+                v_star[idx] = vc + dt * (visc - duv_dx - dv2_dy + total_fy);
             }
         }
         self.sync_u_boundaries(&mut u_star);
@@ -1344,5 +1365,10 @@ impl TurbulentFlow {
     /// Constants of the active Launder–Spalding wall function, if any.
     pub(crate) fn wall_function_params(&self) -> Option<WallFunctionParams> {
         self.wall_params().copied()
+    }
+
+    /// Tangential speed of the top wall (`y = ly`).
+    pub(crate) fn lid_speed(&self) -> f64 {
+        self.grid.lid
     }
 }
