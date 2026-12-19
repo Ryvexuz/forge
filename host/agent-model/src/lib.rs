@@ -1,0 +1,35 @@
+//! Forge agent modeling surface (Layer 3 host crate).
+//!
+//! A compact declarative language (`.fmodel`), named parts on two kernels (`brep` default via
+//! OCCT with a faceted pure-Rust fallback, `mesh` opt-in via `mesh_kernel`), transactional
+//! evaluation with an invariant gate and strict rollback, compact spatial diffs, STEP/STL export
+//! and a four-tool MCP server (`eval`, `inspect`, `tx`, `export`).
+//!
+//! ```no_run
+//! use agent_model::{EvalOptions, ModelSession};
+//! let mut s = ModelSession::default();
+//! let diff = s.eval("plate = box(80, 50, 8) | holes(d=6.6, at=[(10,10), (70,40)])", &EvalOptions::default());
+//! assert!(diff.is_ok());
+//! ```
+
+#![deny(unsafe_code)]
+
+pub mod cli;
+pub mod diff;
+pub mod dsl;
+pub mod error;
+pub mod eval;
+pub mod export;
+pub mod inspect;
+pub mod kernel;
+pub mod mcp;
+pub mod session;
+pub mod tx;
+
+pub use error::{ErrorCode, ModelError, Pos};
+pub use export::{ExportFormat, ExportRecord};
+pub use inspect::InspectRequest;
+pub use kernel::{BrepBackend, KernelTag};
+pub use mcp::{McpServer, ServerConfig};
+pub use session::{EvalOptions, ModelSession, SessionConfig};
+pub use tx::TxOp;

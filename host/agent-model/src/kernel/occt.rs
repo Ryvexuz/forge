@@ -1,0 +1,130 @@
+//! Exact B-rep adapter over `brep_kernel::occt_native::OcctShape`.
+//!
+//! The OCCT C-ABI bridge is loaded at runtime by `brep_kernel`. [`available`] probes it once per
+//! process; when it is missing the session's `brep` kernel runs on the faceted backend instead.
+
+use std::sync::OnceLock;
+
+use brep_kernel::occt_native::{
+    OcctPlane, OcctProfile2D, OcctProfileLoop2D, OcctShape, StepWriteSchema, StepWriteUnit,
+    occt_version,
+};
+use mesh_kernel::halfedge::Mesh;
+
+use super::mesh::BoolKind;
+use crate::error::{ErrorCode, ModelError};
+
+/// Linear tessellation deflection (mm) for STL export and B-rep -> mesh conversion.
+pub const LIN_DEFLECTION_MM: f64 = 0.05;
+/// Angular tessellation deflection (radians).
+pub const ANG_DEFLECTION_RAD: f64 = 0.25;
+const WELD_TOL_MM: f64 = 1e-7;
+
+static PROBE: OnceLock<Result<String, String>> = OnceLock::new();
+
+fn probe() -> &'static Result<String, String> {
+    PROBE.get_or_init(|| match occt_version() {
+        Ok(v) => Ok(v.full),
+        Err(e) => Err(e.to_string()),
+    })
+}
+
+/// True when the OCCT bridge loaded and answered a version query.
+pub fn available() -> bool {
+    probe().is_ok()
+}
+
+/// OCCT version string, or the load failure reason.
+pub fn status() -> Result<&'static str, &'static str> {
+    match probe() {
+        Ok(v) => Ok(v.as_str()),
+        Err(e) => Err(e.as_str()),
+    }
+}
+
+fn kerr(op: &str, e: impl std::fmt::Display) -> ModelError {
+    let hint = match op {
+        "union" | "cut" | "intersect" => {
+            "check that both operands are closed solids and overlap as intended"
+        }
+        "extrude" | "revolve" | "revolve profile" => {
+            "profiles must be simple (non-self-intersecting) polygons"
+        }
+        "tessellate" | "tessellation to mesh" => "try a larger tol in to_mesh(tol=...)",
+        _ => "check the dimensions passed to this operation",
+    };
+    ModelError::new(ErrorCode::KernelError, format!("OCCT {op}: {e}")).with_hint(hint)
+}
+
+pub fn make_box(origin: [f64; 3], size: [f64; 3]) -> Result<OcctShape, ModelError> {
+    OcctShape::box_at_mm(origin, size).map_err(|e| kerr("box", e))
+}
+
+pub fn make_cylinder(base: [f64; 3], radius: f64, height: f64) -> Result<OcctShape, ModelError> {
+    OcctShape::cylinder_mm(base, [0.0, 0.0, 1.0], radius, height).map_err(|e| kerr("cylinder", e))
+}
+
+pub fn make_sphere(center: [f64; 3], radius: f64) -> Result<OcctShape, ModelError> {
+    OcctShape::sphere_mm(center, radius).map_err(|e| kerr("sphere", e))
+}
+
+pub fn make_prism(profile: &[[f64; 2]], z0: f64, height: f64) -> Result<OcctShape, ModelError> {
+    OcctShape::prism_polygon(&OcctPlane::xy_at_z(z0), profile, height)
+        .map_err(|e| kerr("extrude", e))
+}
+
+/// Revolves an `(r, z)` profile drawn on the XZ plane about the world Z axis.
+pub fn make_revolve(profile_rz: &[[f64; 2]], angle_rad: f64) -> Result<OcctShape, ModelError> {
+    // XZ plane: local u -> world +X (radius), local v -> world +Z (height).
+    let plane = OcctPlane::new([0.0; 3], [0.0, -1.0, 0.0], [1.0, 0.0, 0.0])
+        .map_err(|e| kerr("revolve plane", e))?;
+    let outer = OcctProfileLoop2D::polygon(profile_rz).map_err(|e| kerr("revolve profile", e))?;
+    let profile = OcctProfile2D::new(plane, outer);
+    OcctShape::revol_profile(&profile, [0.0; 3], [0.0, 0.0, 1.0], angle_rad)
+        .map_err(|e| kerr("revolve", e))
+}
+
+pub fn translate(s: &OcctShape, d: [f64; 3]) -> Result<OcctShape, ModelError> {
+    s.translate(d).map_err(|e| kerr("move", e))
+}
+
+pub fn rotate(
+    s: &OcctShape,
+    origin: [f64; 3],
+    axis: [f64; 3],
+    angle_rad: f64,
+) -> Result<OcctShape, ModelError> {
+    s.rotate(origin, axis, angle_rad)
+        .map_err(|e| kerr("rotate", e))
+}
+
+/// Serial (deterministic) OCCT boolean.
+pub fn boolean(a: &OcctShape, b: &OcctShape, kind: BoolKind) -> Result<OcctShape, ModelError> {
+    let r = match kind {
+        BoolKind::Union => a.fuse(b, false),
+        BoolKind::Cut => a.cut(b, false),
+        BoolKind::Intersect => a.common(b, false),
+    };
+    r.map_err(|e| kerr(kind.name(), e))
+}
+
+pub fn step_bytes(s: &OcctShape, schema: StepWriteSchema) -> Result<Vec<u8>, ModelError> {
+    s.to_step_bytes(schema, StepWriteUnit::Mm)
+        .map_err(|e| kerr("STEP export", e))
+}
+
+pub fn stl_bytes(s: &OcctShape) -> Result<Vec<u8>, ModelError> {
+    let t = s
+        .tessellate(LIN_DEFLECTION_MM, ANG_DEFLECTION_RAD, false, WELD_TOL_MM)
+        .map_err(|e| kerr("tessellate", e))?;
+    Ok(t.to_binary_stl())
+}
+
+/// One-way B-rep -> half-edge mesh tessellation.
+pub fn to_mesh(s: &OcctShape, lin_deflection: f64) -> Result<Mesh, ModelError> {
+    let t = s
+        .tessellate(lin_deflection, ANG_DEFLECTION_RAD, false, WELD_TOL_MM)
+        .map_err(|e| kerr("tessellate", e))?;
+    t.to_halfedge_mesh()
+        .map_err(|e| kerr("tessellation to mesh", e))
+}

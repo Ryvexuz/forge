@@ -1,0 +1,192 @@
+//! STEP / STL export and the output-root sandbox.
+//!
+//! Files are written only directly inside a configured export root, named `<stem>.<ext>` where the
+//! stem is a validated label (`[A-Za-z0-9_-]{1,64}`), so no separator, `..`, drive prefix or
+//! absolute path can reach the filesystem. Writes go to an exclusive temp file that is renamed
+//! into place, so a pre-planted symlink at the destination is replaced, never followed.
+
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+use agent_api::JsonValue;
+use agent_api::mcp::json_obj;
+use brep_kernel::occt_native::StepWriteSchema;
+
+use crate::error::{ErrorCode, ModelError};
+use crate::eval::valid_label;
+use crate::session::ModelSession;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExportFormat {
+    Step,
+    Stl,
+}
+
+impl ExportFormat {
+    pub fn parse(s: &str) -> Result<Self, ModelError> {
+        match s {
+            "step" | "stp" => Ok(Self::Step),
+            "stl" => Ok(Self::Stl),
+            "gltf" | "usda" | "dxf" | "png" => Err(ModelError::new(
+                ErrorCode::Unsupported,
+                format!("export format `{s}` is not available in this build"),
+            )
+            .with_hint("supported formats: step, stl")),
+            other => Err(ModelError::new(
+                ErrorCode::BadArgument,
+                format!("unknown export format `{other}`"),
+            )
+            .with_hint("supported formats: step, stl")),
+        }
+    }
+
+    pub fn extension(self) -> &'static str {
+        match self {
+            Self::Step => "step",
+            Self::Stl => "stl",
+        }
+    }
+}
+
+/// Parses `ap214` (default), `ap203` or `ap242`.
+pub fn parse_step_schema(s: Option<&str>) -> Result<StepWriteSchema, ModelError> {
+    match s {
+        None | Some("ap214") => Ok(StepWriteSchema::Ap214Is),
+        Some("ap203") => Ok(StepWriteSchema::Ap203),
+        Some("ap242") => Ok(StepWriteSchema::Ap242Dis),
+        Some(other) => Err(ModelError::new(
+            ErrorCode::BadArgument,
+            format!("unknown step_schema `{other}`"),
+        )
+        .with_hint("use ap214, ap203 or ap242")),
+    }
+}
+
+/// Encodes a part without touching the filesystem.
+pub fn export_bytes(
+    session: &ModelSession,
+    part: &str,
+    format: ExportFormat,
+    schema: StepWriteSchema,
+) -> Result<Vec<u8>, ModelError> {
+    let p = session.part(part).ok_or_else(|| {
+        let hint =
+            match crate::eval::nearest(part, session.state().parts.keys().map(String::as_str)) {
+                Some(n) => format!("did you mean `{n}`?"),
+                None => format!("parts: {}", session.part_names().join(", ")),
+            };
+        ModelError::new(ErrorCode::UnknownName, format!("unknown part `{part}`")).with_hint(hint)
+    })?;
+    match format {
+        ExportFormat::Step => p.body.step_bytes(schema),
+        ExportFormat::Stl => p.body.stl_bytes(),
+    }
+}
+
+/// Result of a file export.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExportRecord {
+    pub path: PathBuf,
+    pub bytes: usize,
+    pub format: ExportFormat,
+    pub sha256: String,
+}
+
+impl ExportRecord {
+    pub fn to_json(&self) -> JsonValue {
+        json_obj(vec![
+            ("path", JsonValue::String(self.path.display().to_string())),
+            ("bytes", JsonValue::Int(self.bytes as i64)),
+            ("format", JsonValue::String(self.format.extension().into())),
+            ("sha256", JsonValue::String(self.sha256.clone())),
+        ])
+    }
+}
+
+fn rejected(msg: impl Into<String>) -> ModelError {
+    ModelError::new(ErrorCode::PathRejected, msg)
+        .with_hint("`name` is a bare file stem of 1-64 characters from [A-Za-z0-9_-]; files land directly under --out")
+}
+
+/// Resolves `<root>/<stem>.<ext>` after validating the stem and the root.
+pub fn sandboxed_path(root: &Path, stem: &str, ext: &str) -> Result<PathBuf, ModelError> {
+    if !valid_label(stem) {
+        return Err(rejected(format!(
+            "export name `{stem}` is not a plain file stem"
+        )));
+    }
+    let root = fs::canonicalize(root)
+        .map_err(|e| rejected(format!("export root {} is unusable: {e}", root.display())))?;
+    if !root.is_dir() {
+        return Err(rejected(format!(
+            "export root {} is not a directory",
+            root.display()
+        )));
+    }
+    let path = root.join(format!("{stem}.{ext}"));
+    if path.parent() != Some(root.as_path()) {
+        return Err(rejected("export path escapes the export root"));
+    }
+    if let Ok(meta) = fs::symlink_metadata(&path)
+        && meta.is_dir()
+    {
+        return Err(rejected(format!("{} is a directory", path.display())));
+    }
+    Ok(path)
+}
+
+/// Writes `bytes` to `<root>/<stem>.<ext>` atomically.
+pub fn write_sandboxed(
+    root: &Path,
+    stem: &str,
+    ext: &str,
+    bytes: &[u8],
+) -> Result<PathBuf, ModelError> {
+    let path = sandboxed_path(root, stem, ext)?;
+    let dir = path
+        .parent()
+        .ok_or_else(|| rejected("export path has no parent"))?;
+    let io =
+        |e: std::io::Error| ModelError::new(ErrorCode::ExportError, format!("write failed: {e}"));
+    let tmp = dir.join(format!(".{stem}.{ext}.{}.tmp", std::process::id()));
+    let _ = fs::remove_file(&tmp);
+    let mut f = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp)
+        .map_err(io)?;
+    let written = f.write_all(bytes).and_then(|()| f.sync_all());
+    drop(f);
+    if let Err(e) = written.and_then(|()| fs::rename(&tmp, &path)) {
+        let _ = fs::remove_file(&tmp);
+        return Err(io(e));
+    }
+    Ok(path)
+}
+
+/// Exports `part` into `root`; the stem defaults to the part's label, then its name.
+pub fn export_to(
+    session: &ModelSession,
+    root: &Path,
+    part: &str,
+    format: ExportFormat,
+    stem: Option<&str>,
+    schema: StepWriteSchema,
+) -> Result<ExportRecord, ModelError> {
+    let default_stem = session
+        .part(part)
+        .and_then(|p| p.label.clone())
+        .unwrap_or_else(|| part.to_string());
+    let stem = stem.unwrap_or(&default_stem);
+    // Validate the destination before spending time encoding.
+    sandboxed_path(root, stem, format.extension())?;
+    let bytes = export_bytes(session, part, format, schema)?;
+    let path = write_sandboxed(root, stem, format.extension(), &bytes)?;
+    Ok(ExportRecord {
+        path,
+        bytes: bytes.len(),
+        format,
+        sha256: foundation::sha256::sha256_hex(&bytes),
+    })
+}
