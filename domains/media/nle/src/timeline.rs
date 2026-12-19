@@ -3,6 +3,10 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
+mod advanced_edit;
+
+pub use advanced_edit::{IntegrityIssue, IntegrityReport};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrackKind {
     Video,
