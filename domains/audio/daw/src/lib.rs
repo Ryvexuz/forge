@@ -2,6 +2,7 @@
 
 pub mod automation;
 pub mod config;
+pub mod metering;
 pub mod midi;
 pub mod project;
 pub mod session;
@@ -10,6 +11,10 @@ pub mod transport;
 
 pub use automation::{AutoError, AutoPoint, AutomationLane};
 pub use config::{ConfigError, DawConfig};
+pub use metering::{
+    measure_pcm16, measure_stereo, normalize_to_lufs, normalize_to_true_peak, BiquadCoefficients,
+    KWeightFilter, LoudnessReport, MeterError, TruePeakDetector,
+};
 pub use midi::{MidiClip, MidiError, MidiNote};
 pub use session::{
     decode_pcm16_wav, encode_pcm16_wav, AuxBus, BusSend, DawSession, DawTrack, MixStats,
