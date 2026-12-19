@@ -58,6 +58,18 @@ pub const BUILTINS: [&str; 19] = [
     "abs",
 ];
 
+/// Linear algebra, reduction and elementwise math builtins added after
+/// [`BUILTINS`]. They follow the same rule: the name always means the builtin.
+pub const EXTRA_BUILTINS: [&str; 13] = [
+    "det", "inv", "trace", "diag", "cond", "rank", "pinv", "sum", "min", "max", "sqrt", "exp", "ln",
+];
+
+/// Whether `name` is a builtin from [`BUILTINS`] or [`EXTRA_BUILTINS`].
+#[must_use]
+pub fn is_builtin(name: &str) -> bool {
+    BUILTINS.contains(&name) || EXTRA_BUILTINS.contains(&name)
+}
+
 /// Split a script into trimmed, non-empty statements. `#` starts a comment
 /// and `;` separates statements, except inside `[...]` where it separates
 /// matrix-literal rows. Literals cannot span lines.
@@ -582,7 +594,7 @@ impl Parser<'_> {
                         return Err(EvalError::Syntax("expected )".into()));
                     }
                     self.pos += 1;
-                    if !BUILTINS.contains(&name.as_str()) && self.nb.vars.contains_key(&name) {
+                    if !is_builtin(&name) && self.nb.vars.contains_key(&name) {
                         return self.index_var(&name, &args);
                     }
                     let args = args
@@ -729,12 +741,99 @@ impl Parser<'_> {
                 let y = ifft_real(&x.data[..n], &x.data[n..]);
                 Ok(Matrix::from_vec(1, n, y, max_e)?)
             }
+            ("det", [a]) => {
+                self.charge(a.rows.saturating_pow(3))?;
+                Ok(Matrix::scalar(a.det()?))
+            }
+            ("inv", [a]) => {
+                self.charge(a.rows.saturating_pow(3))?;
+                Ok(a.inv()?)
+            }
+            ("trace", [a]) => {
+                self.charge(a.data.len())?;
+                Ok(Matrix::scalar(a.trace()?))
+            }
+            // A vector becomes a square diagonal matrix, so charge its output.
+            ("diag", [m]) => {
+                let n = m.data.len();
+                let out = if m.rows == 1 || m.cols == 1 {
+                    n.saturating_mul(n)
+                } else {
+                    m.rows.min(m.cols)
+                };
+                self.charge(n.max(out))?;
+                Ok(m.diag(max_e)?)
+            }
+            ("cond", [a]) => {
+                self.charge(dense_cost(a.rows, a.cols, a.rows.min(a.cols)))?;
+                Ok(Matrix::scalar(a.cond()?))
+            }
+            ("rank", [a, rest @ ..]) if rest.len() <= 1 => {
+                let tol = scalar_arg(rest)?;
+                self.charge(dense_cost(a.rows, a.cols, a.rows.min(a.cols)))?;
+                Ok(Matrix::scalar(a.rank(tol)? as f64))
+            }
+            ("pinv", [a, rest @ ..]) if rest.len() <= 1 => {
+                let tol = scalar_arg(rest)?;
+                self.charge(dense_cost(a.rows, a.cols, a.rows.min(a.cols)))?;
+                Ok(a.pinv(tol, max_e)?)
+            }
+            // Reductions run over every element, like `norm` and `mean`.
+            ("sum", [m]) => {
+                self.charge(m.data.len())?;
+                Ok(Matrix::scalar(finite_value(m.data.iter().sum())?))
+            }
+            ("min", [m]) => {
+                self.charge(m.data.len())?;
+                Ok(Matrix::scalar(
+                    m.data.iter().copied().fold(f64::INFINITY, f64::min),
+                ))
+            }
+            ("max", [m]) => {
+                self.charge(m.data.len())?;
+                Ok(Matrix::scalar(
+                    m.data.iter().copied().fold(f64::NEG_INFINITY, f64::max),
+                ))
+            }
+            ("sqrt", [m]) => {
+                self.charge(m.data.len())?;
+                if m.data.iter().any(|&x| x < 0.0) {
+                    return Err(MatrixError::InvalidValue.into());
+                }
+                Ok(m.map(f64::sqrt))
+            }
+            ("exp", [m]) => {
+                self.charge(m.data.len())?;
+                let out = m.map(f64::exp);
+                out.validate()?;
+                Ok(out)
+            }
+            ("ln", [m]) => {
+                self.charge(m.data.len())?;
+                if m.data.iter().any(|&x| x <= 0.0) {
+                    return Err(MatrixError::InvalidValue.into());
+                }
+                Ok(m.map(f64::ln))
+            }
             _ => Err(EvalError::UnknownIdentifier(format!(
                 "{name}/{}",
                 args.len()
             ))),
         }
     }
+}
+
+/// Optional trailing scalar argument (e.g. the `tol` of `rank(A, tol)`).
+fn scalar_arg(rest: &[Matrix]) -> Result<Option<f64>, MatrixError> {
+    match rest {
+        [] => Ok(None),
+        [t] if t.is_scalar() => Ok(Some(t.data[0])),
+        _ => Err(MatrixError::ShapeMismatch),
+    }
+}
+
+fn finite_value(x: f64) -> Result<f64, MatrixError> {
+    x.is_finite().then_some(x).ok_or(MatrixError::InvalidValue)
 }
 
 /// Work estimate for an `m x n` dense decomposition with `k = min(m, n)`.

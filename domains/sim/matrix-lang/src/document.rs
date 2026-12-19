@@ -1,7 +1,7 @@
 //! Ordered, source-only notebooks. Executing a document never reads or writes a file.
 use crate::{
     MAX_ELEMENTS, Matrix, MatrixError, Notebook,
-    eval::{BUILTINS, MAX_BYTES, WORK_LIMIT, identifier},
+    eval::{MAX_BYTES, WORK_LIMIT, identifier, is_builtin},
     render_svg_line_plot,
 };
 use std::{
@@ -212,7 +212,7 @@ impl NotebookDocument {
                     name.len()
                 ));
             }
-            if !identifier(name) || BUILTINS.contains(&name) {
+            if !identifier(name) || is_builtin(name) {
                 return Err(format!("invalid input name {name:?}"));
             }
             if !names.insert(name) {
