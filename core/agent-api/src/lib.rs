@@ -1,5 +1,6 @@
 //! Public sandboxed agent automation API & text-brief level builder (`core/agent-api`, Node 5.3).
 
+pub mod brief_exec;
 pub mod capabilities;
 pub mod headless;
 pub mod json;
@@ -13,6 +14,10 @@ use std::fmt;
 use asset_db::{AssetId, AssetKind};
 use live_link::{LiveDocument, MaterialSpec};
 
+pub use brief_exec::{
+    BriefExecutionReport, compile_plan_to_playable_level, decode_command_log_json,
+    encode_command_log_json, execute_brief_to_playable_level,
+};
 pub use capabilities::{
     BackendDescriptor, BackendMaturity, BoundsPolicy, CAPABILITY_SCHEMA_VERSION,
     CapabilityBudget, CapabilityContract, CapabilityDescriptor, CapabilityDomain, CapabilityOutcome,
@@ -452,4 +457,269 @@ impl AgentSession {
 
         self.snapshot_level(brief.trim())
     }
+
+    /// Validates invariants on a [`BuiltLevel`] snapshot: finite positions, positive finite
+    /// entity scales, unique non-blank entity IDs, and spawn/goal separation `>= 1.0`.
+    pub fn validate_built_level(level: &BuiltLevel) -> Result<(), AgentError> {
+        if !level.spawn_pos.iter().all(|v| v.is_finite()) {
+            return Err(AgentError::ValidationFailed(
+                "spawn_pos must be finite".into(),
+            ));
+        }
+        if !level.goal_pos.iter().all(|v| v.is_finite()) {
+            return Err(AgentError::ValidationFailed(
+                "goal_pos must be finite".into(),
+            ));
+        }
+        let dx = level.goal_pos[0] - level.spawn_pos[0];
+        let dy = level.goal_pos[1] - level.spawn_pos[1];
+        let dz = level.goal_pos[2] - level.spawn_pos[2];
+        let dist_sq = dx * dx + dy * dy + dz * dz;
+        if !dist_sq.is_finite() && dx.abs() < 1.0 && dy.abs() < 1.0 && dz.abs() < 1.0 {
+            return Err(AgentError::ValidationFailed(
+                "goal/spawn separation calculation overflowed".into(),
+            ));
+        }
+        if dist_sq < 1.0 {
+            return Err(AgentError::ValidationFailed(
+                "goal must be separated from spawn by at least 1.0".into(),
+            ));
+        }
+        let mut seen_ids = BTreeSet::new();
+        for entity in &level.entities {
+            if entity.id.trim().is_empty() {
+                return Err(AgentError::ValidationFailed(
+                    "entity id must not be blank".into(),
+                ));
+            }
+            if !seen_ids.insert(&entity.id) {
+                return Err(AgentError::ValidationFailed(format!(
+                    "duplicate entity id '{}'",
+                    entity.id
+                )));
+            }
+            if !entity.pos.iter().all(|v| v.is_finite()) {
+                return Err(AgentError::ValidationFailed(format!(
+                    "entity '{}' pos must be finite",
+                    entity.id
+                )));
+            }
+            if !entity.scale.iter().all(|v| v.is_finite() && *v > 0.0) {
+                return Err(AgentError::ValidationFailed(format!(
+                    "entity '{}' scale must be finite and > 0",
+                    entity.id
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Validates and applies a batch of commands atomically inside `self.doc.stage_update(...)`.
+    /// On any error, `entities`, `spawn_pos`, `goal_pos`, `history`, `commands_used`, and the
+    /// underlying `LiveDocument`/`AssetDb` remain unchanged.
+    pub fn apply_batch_atomic(&mut self, cmds: &[AgentCommand]) -> Result<usize, AgentError> {
+        for cmd in cmds {
+            brief_exec::validate_command(cmd)?;
+            let kind_name = brief_exec::command_kind_as_str(&cmd.kind);
+            if self.budget.denied_commands.contains(kind_name) {
+                return Err(AgentError::PolicyDenied(format!(
+                    "{kind_name} blocked by policy"
+                )));
+            }
+            if cmd.kind == CommandKind::RemoveEntity && !self.budget.allow_destructive {
+                return Err(AgentError::PolicyDenied(
+                    "destructive RemoveEntity denied by policy".into(),
+                ));
+            }
+        }
+        let projected_commands = self
+            .commands_used
+            .checked_add(cmds.len())
+            .ok_or_else(|| AgentError::BudgetExceeded("command count overflow".into()))?;
+        if projected_commands > self.budget.max_commands {
+            return Err(AgentError::BudgetExceeded(format!(
+                "max_commands ({}) would be exceeded by batch of {}",
+                self.budget.max_commands,
+                cmds.len()
+            )));
+        }
+
+        let mut staged_state = StagedSessionState {
+            entities: self.entities.clone(),
+            spawn_pos: self.spawn_pos,
+            goal_pos: self.goal_pos,
+            history: self.history.clone(),
+            commands_used: self.commands_used,
+        };
+        let budget = &self.budget;
+
+        self.doc.stage_update(|staged_doc| {
+            for cmd in cmds {
+                apply_single_staged(staged_doc, budget, &mut staged_state, cmd.clone())?;
+            }
+            Ok::<(), AgentError>(())
+        })?;
+
+        self.entities = staged_state.entities;
+        self.spawn_pos = staged_state.spawn_pos;
+        self.goal_pos = staged_state.goal_pos;
+        self.history = staged_state.history;
+        self.commands_used = staged_state.commands_used;
+        Ok(cmds.len())
+    }
+
+    /// Exports the session's current command history as canonical `v1` JSON.
+    pub fn export_command_log_json(&self) -> Result<String, AgentError> {
+        let commands = self.command_log();
+        brief_exec::encode_command_log_json(&commands)
+    }
+
+    /// Decodes a strict `v1` JSON command log and applies it atomically to this session.
+    pub fn replay_command_log_json(&mut self, json: &str) -> Result<usize, AgentError> {
+        let commands = brief_exec::decode_command_log_json(json)?;
+        self.apply_batch_atomic(&commands)
+    }
+}
+
+struct StagedSessionState {
+    entities: BTreeMap<String, LevelEntity>,
+    spawn_pos: Option<[f64; 3]>,
+    goal_pos: Option<[f64; 3]>,
+    history: Vec<HistoryEntry>,
+    commands_used: usize,
+}
+
+fn apply_single_staged(
+    doc: &mut LiveDocument,
+    budget: &PolicyBudget,
+    state: &mut StagedSessionState,
+    cmd: AgentCommand,
+) -> Result<(), AgentError> {
+    if state.commands_used >= budget.max_commands {
+        return Err(AgentError::BudgetExceeded(format!(
+            "max_commands ({}) reached",
+            budget.max_commands
+        )));
+    }
+    let kind_name = brief_exec::command_kind_as_str(&cmd.kind);
+    if budget.denied_commands.contains(kind_name) {
+        return Err(AgentError::PolicyDenied(format!(
+            "{kind_name} blocked by policy"
+        )));
+    }
+    if cmd.kind == CommandKind::RemoveEntity && !budget.allow_destructive {
+        return Err(AgentError::PolicyDenied(
+            "destructive RemoveEntity denied by policy".into(),
+        ));
+    }
+
+    let prev_entities = state.entities.clone();
+    let prev_spawn = state.spawn_pos;
+    let prev_goal = state.goal_pos;
+
+    match cmd.kind {
+        CommandKind::SpawnBox => {
+            if !state.entities.contains_key(&cmd.entity_id)
+                && state.entities.len() >= budget.max_entities
+            {
+                return Err(AgentError::BudgetExceeded(format!(
+                    "max_entities ({}) reached",
+                    budget.max_entities
+                )));
+            }
+            let mat_name = cmd
+                .material
+                .clone()
+                .unwrap_or_else(|| "ASTM-A36-Steel".to_string());
+            let mat = if mat_name.contains("Al") {
+                MaterialSpec::aluminum_6061()
+            } else {
+                MaterialSpec::structural_steel()
+            };
+            let dims = [
+                cmd.scale[0].abs().max(0.1),
+                cmd.scale[1].abs().max(0.1),
+                cmd.scale[2].abs().max(0.1),
+            ];
+            let rec = doc
+                .publish_cad_part(&cmd.entity_id, dims, mat, 24, 12)
+                .map_err(|e| AgentError::ValidationFailed(e.to_string()))?;
+            state.entities.insert(
+                cmd.entity_id.clone(),
+                LevelEntity {
+                    id: cmd.entity_id.clone(),
+                    role: "geometry".to_string(),
+                    pos: cmd.pos,
+                    scale: cmd.scale,
+                    asset_id: rec.asset_id,
+                    material: mat_name,
+                },
+            );
+        }
+        CommandKind::PlaceSpawn => {
+            let asset_id = doc.db.upsert(
+                format!("level://markers/{}", cmd.entity_id),
+                AssetKind::Scene,
+                b"spawn_marker".to_vec(),
+                BTreeMap::new(),
+            );
+            state.spawn_pos = Some(cmd.pos);
+            state.entities.insert(
+                cmd.entity_id.clone(),
+                LevelEntity {
+                    id: cmd.entity_id.clone(),
+                    role: "spawn".to_string(),
+                    pos: cmd.pos,
+                    scale: [1.0, 2.0, 1.0],
+                    asset_id,
+                    material: "marker".to_string(),
+                },
+            );
+        }
+        CommandKind::PlaceGoal => {
+            let asset_id = doc.db.upsert(
+                format!("level://markers/{}", cmd.entity_id),
+                AssetKind::Scene,
+                b"goal_marker".to_vec(),
+                BTreeMap::new(),
+            );
+            state.goal_pos = Some(cmd.pos);
+            state.entities.insert(
+                cmd.entity_id.clone(),
+                LevelEntity {
+                    id: cmd.entity_id.clone(),
+                    role: "goal".to_string(),
+                    pos: cmd.pos,
+                    scale: [1.5, 1.5, 1.5],
+                    asset_id,
+                    material: "marker".to_string(),
+                },
+            );
+        }
+        CommandKind::AssignMaterial => {
+            let ent = state
+                .entities
+                .get_mut(&cmd.entity_id)
+                .ok_or_else(|| AgentError::UnknownEntity(cmd.entity_id.clone()))?;
+            let mat = cmd
+                .material
+                .clone()
+                .unwrap_or_else(|| "Al-6061-T6".to_string());
+            ent.material = mat;
+        }
+        CommandKind::RemoveEntity => {
+            if state.entities.remove(&cmd.entity_id).is_none() {
+                return Err(AgentError::UnknownEntity(cmd.entity_id));
+            }
+        }
+    }
+
+    state.commands_used += 1;
+    state.history.push(HistoryEntry {
+        cmd,
+        entities: prev_entities,
+        spawn_pos: prev_spawn,
+        goal_pos: prev_goal,
+    });
+    Ok(())
 }
