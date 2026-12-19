@@ -8,6 +8,25 @@ pub struct FrameStats {
     pub total_us: u64,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FrameDiff {
+    pub symbol: String,
+    pub baseline_self_us: u64,
+    pub current_self_us: u64,
+    pub self_delta_us: i128,
+    pub baseline_total_us: u64,
+    pub current_total_us: u64,
+    pub total_delta_us: i128,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ProfileDiff {
+    pub baseline_total_us: u64,
+    pub current_total_us: u64,
+    pub total_delta_us: i128,
+    pub frames: BTreeMap<String, FrameDiff>,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct StackProfiler {
     folded: BTreeMap<String, u64>,
@@ -34,6 +53,152 @@ impl StackProfiler {
             lines.push(format!("{stack} {weight}"));
         }
         lines.join("\n")
+    }
+
+    pub fn from_folded_text(text: &str) -> Result<Self, String> {
+        let mut profiler = Self::new();
+        profiler.merge_folded_text(text)?;
+        Ok(profiler)
+    }
+
+    pub fn merge_folded_text(&mut self, text: &str) -> Result<usize, String> {
+        let mut staged: BTreeMap<String, u64> = BTreeMap::new();
+        let mut staged_total = 0_u64;
+        let mut merged_lines = 0_usize;
+
+        for (idx, raw_line) in text.lines().enumerate() {
+            let line_no = idx + 1;
+            let trimmed = raw_line.trim_matches(|c| c == '\r' || c == '\n').trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+
+            let Some(split_idx) = trimmed.rfind(|c: char| c.is_ascii_whitespace()) else {
+                return Err(format!(
+                    "line {line_no}: expected '<stack> <weight_us>', got {trimmed:?}"
+                ));
+            };
+
+            let stack_part = trimmed[..split_idx].trim_end_matches(|c: char| c.is_ascii_whitespace());
+            let weight_part = &trimmed[split_idx + 1..];
+
+            if stack_part.is_empty() {
+                return Err(format!("line {line_no}: missing stack frames"));
+            }
+            for (seg_idx, segment) in stack_part.split(';').enumerate() {
+                if segment.trim().is_empty() {
+                    return Err(format!(
+                        "line {line_no}: empty or blank frame segment at index {seg_idx}"
+                    ));
+                }
+            }
+
+            if weight_part.is_empty() || !weight_part.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(format!(
+                    "line {line_no}: invalid weight {weight_part:?}, expected positive integer"
+                ));
+            }
+            let weight: u64 = weight_part.parse().map_err(|_| {
+                format!("line {line_no}: weight {weight_part:?} overflows u64")
+            })?;
+            if weight == 0 {
+                return Err(format!("line {line_no}: weight must be greater than zero"));
+            }
+
+            let new_staged_entry = staged
+                .get(stack_part)
+                .copied()
+                .unwrap_or(0)
+                .checked_add(weight)
+                .ok_or_else(|| {
+                    format!("line {line_no}: weight overflow for stack {stack_part:?}")
+                })?;
+            let existing_entry = self.folded.get(stack_part).copied().unwrap_or(0);
+            existing_entry.checked_add(new_staged_entry).ok_or_else(|| {
+                format!("line {line_no}: merged weight overflow for stack {stack_part:?}")
+            })?;
+
+            let new_staged_total = staged_total
+                .checked_add(weight)
+                .ok_or_else(|| format!("line {line_no}: total_us overflow"))?;
+            self.total_us
+                .checked_add(new_staged_total)
+                .ok_or_else(|| format!("line {line_no}: merged total_us overflow"))?;
+
+            staged.insert(stack_part.to_string(), new_staged_entry);
+            staged_total = new_staged_total;
+            merged_lines += 1;
+        }
+
+        for (stack, weight) in staged {
+            *self.folded.entry(stack).or_insert(0) += weight;
+        }
+        self.total_us += staged_total;
+        Ok(merged_lines)
+    }
+
+    pub fn top_self(&self, limit: usize) -> Vec<(String, FrameStats)> {
+        let mut items: Vec<(String, FrameStats)> = self.function_totals().into_iter().collect();
+        items.sort_by(|(sym_a, stats_a), (sym_b, stats_b)| {
+            stats_b
+                .self_us
+                .cmp(&stats_a.self_us)
+                .then_with(|| sym_a.cmp(sym_b))
+        });
+        items.truncate(limit);
+        items
+    }
+
+    pub fn top_total(&self, limit: usize) -> Vec<(String, FrameStats)> {
+        let mut items: Vec<(String, FrameStats)> = self.function_totals().into_iter().collect();
+        items.sort_by(|(sym_a, stats_a), (sym_b, stats_b)| {
+            stats_b
+                .total_us
+                .cmp(&stats_a.total_us)
+                .then_with(|| sym_a.cmp(sym_b))
+        });
+        items.truncate(limit);
+        items
+    }
+
+    pub fn diff_against(&self, baseline: &StackProfiler) -> ProfileDiff {
+        let baseline_totals = baseline.function_totals();
+        let current_totals = self.function_totals();
+        let mut frames: BTreeMap<String, FrameDiff> = BTreeMap::new();
+
+        for (sym, base) in &baseline_totals {
+            let curr = current_totals.get(sym).cloned().unwrap_or_default();
+            frames.insert(
+                sym.clone(),
+                FrameDiff {
+                    symbol: sym.clone(),
+                    baseline_self_us: base.self_us,
+                    current_self_us: curr.self_us,
+                    self_delta_us: i128::from(curr.self_us) - i128::from(base.self_us),
+                    baseline_total_us: base.total_us,
+                    current_total_us: curr.total_us,
+                    total_delta_us: i128::from(curr.total_us) - i128::from(base.total_us),
+                },
+            );
+        }
+        for (sym, curr) in current_totals {
+            frames.entry(sym.clone()).or_insert_with(|| FrameDiff {
+                symbol: sym,
+                baseline_self_us: 0,
+                current_self_us: curr.self_us,
+                self_delta_us: i128::from(curr.self_us),
+                baseline_total_us: 0,
+                current_total_us: curr.total_us,
+                total_delta_us: i128::from(curr.total_us),
+            });
+        }
+
+        ProfileDiff {
+            baseline_total_us: baseline.total_us,
+            current_total_us: self.total_us,
+            total_delta_us: i128::from(self.total_us) - i128::from(baseline.total_us),
+            frames,
+        }
     }
 
     pub fn function_totals(&self) -> BTreeMap<String, FrameStats> {
@@ -93,6 +258,72 @@ impl StackProfiler {
         }
         svg.push_str("</svg>");
         svg
+    }
+
+    pub fn render_diff_flamegraph_svg(
+        &self,
+        baseline: &StackProfiler,
+        title: &str,
+        width_px: u32,
+    ) -> String {
+        let row_h = 18_u32;
+        let top_pad = 28_u32;
+        let max_depth = self
+            .folded
+            .keys()
+            .map(|k| k.split(';').count())
+            .max()
+            .unwrap_or(1);
+        let height_px = top_pad + (max_depth as u32 + 1) * row_h + 12;
+        let escaped_title = xml_escape(title);
+        let mut svg = format!(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="{width_px}" height="{height_px}" viewBox="0 0 {width_px} {height_px}"><rect width="100%" height="100%" fill="#1e1e24"/><text x="10" y="18" fill="#f0f0f0" font-size="13" font-family="monospace">{escaped_title}</text>"##
+        );
+
+        if self.folded.is_empty() || self.total_us == 0 {
+            svg.push_str("</svg>");
+            return svg;
+        }
+
+        let total = self.total_us as f64;
+        let mut x_cursor = 0_u64;
+        for (stack, &current_weight) in &self.folded {
+            let baseline_weight = baseline.folded.get(stack).copied().unwrap_or(0);
+            let delta = i128::from(current_weight) - i128::from(baseline_weight);
+            let fill = diff_fill_color(delta, current_weight.max(baseline_weight));
+            let x = (x_cursor as f64 / total) * f64::from(width_px);
+            let w = ((current_weight as f64 / total) * f64::from(width_px)).max(0.5);
+            for (depth, sym) in stack.split(';').enumerate() {
+                let y = height_px - 10 - (depth as u32 + 1) * row_h;
+                let escaped_sym = xml_escape(sym);
+                svg.push_str(&format!(
+                    r##"<g><title>{escaped_sym} ({current_weight} us, delta {delta:+} us)</title><rect x="{x:.2}" y="{y}" width="{w:.2}" height="{}" fill="{fill}" stroke="#1e1e24" stroke-width="0.5"/></g>"##,
+                    row_h - 1
+                ));
+            }
+            x_cursor += current_weight;
+        }
+
+        svg.push_str("</svg>");
+        svg
+    }
+}
+
+fn diff_fill_color(delta: i128, reference: u64) -> String {
+    if delta == 0 {
+        return "rgb(160,160,160)".to_string();
+    }
+    let denom = u128::from(reference.max(1));
+    let mag = (delta.unsigned_abs().min(denom) as f64 / denom as f64).clamp(0.0, 1.0);
+    let intensity = (mag * 130.0).round() as u8;
+    if delta > 0 {
+        let r = 200_u8.saturating_add((mag * 45.0).round() as u8);
+        let gb = 175_u8.saturating_sub(intensity);
+        format!("rgb({r},{gb},{gb})")
+    } else {
+        let b = 200_u8.saturating_add((mag * 45.0).round() as u8);
+        let rg = 175_u8.saturating_sub(intensity);
+        format!("rgb({rg},{rg},{b})")
     }
 }
 
