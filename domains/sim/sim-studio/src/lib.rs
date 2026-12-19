@@ -4,6 +4,10 @@
 //! `block-sim`, `matrix-lang`) in one deterministic benchmark workflow with
 //! fail-closed validation and targeted fault injection.
 
+pub mod cht;
+
+pub use cht::{ChtConfig, ChtIteration, ChtReport, ChtWall, solve_cht_picard};
+
 use std::fmt;
 use std::time::Instant;
 
