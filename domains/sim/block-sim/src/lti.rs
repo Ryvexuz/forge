@@ -641,8 +641,42 @@ impl DiscreteStateSpace {
         self.n
     }
 
+    fn validate(&self) -> Result<(), LtiError> {
+        let expected_ad = self
+            .n
+            .checked_mul(self.n)
+            .ok_or(LtiError::NumericalOverflow)?;
+        if self.ad.len() != expected_ad {
+            return Err(LtiError::InvalidDimension {
+                expected: expected_ad,
+                got: self.ad.len(),
+            });
+        }
+        if self.bd.len() != self.n {
+            return Err(LtiError::InvalidDimension {
+                expected: self.n,
+                got: self.bd.len(),
+            });
+        }
+        if self.c.len() != self.n {
+            return Err(LtiError::InvalidDimension {
+                expected: self.n,
+                got: self.c.len(),
+            });
+        }
+        if !self.ad.iter().all(|v| v.is_finite())
+            || !self.bd.iter().all(|v| v.is_finite())
+            || !self.c.iter().all(|v| v.is_finite())
+            || !self.d.is_finite()
+        {
+            return Err(LtiError::NonFiniteCoefficient);
+        }
+        Ok(())
+    }
+
     /// Compute output `y[k]` and advance `state` in place to `x[k+1]` for input `u[k]`.
     pub fn step(&self, state: &mut [f64], u: f64) -> Result<f64, LtiError> {
+        self.validate()?;
         if state.len() != self.n {
             return Err(LtiError::InvalidDimension {
                 expected: self.n,

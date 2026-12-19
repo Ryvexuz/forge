@@ -3,8 +3,9 @@
 use std::f64::consts::PI;
 
 use block_sim::lti::{
-    BodePoint, C64, LtiError, MAX_ORDER, Margins, RouthReport, StateSpace, TransferFunction, bode,
-    c2d_zoh, routh_hurwitz, stability_margins, step_response, to_state_space,
+    BodePoint, C64, DiscreteStateSpace, LtiError, MAX_ORDER, Margins, RouthReport, StateSpace,
+    TransferFunction, bode, c2d_zoh, routh_hurwitz, stability_margins, step_response,
+    to_state_space,
 };
 use block_sim::metrics::{StepResponseSpec, analyze_step_response};
 use block_sim::sim::{BlockDiagram, BlockKind};
@@ -662,4 +663,209 @@ fn invalid_inputs_are_rejected() {
     // LtiError Display works cleanly.
     let msg = LtiError::ZeroLeadingDenominator.to_string();
     assert!(!msg.is_empty());
+}
+
+#[test]
+fn discrete_state_space_step_validates_dimensions_and_finiteness() {
+    // Exact repro from review: empty matrices with n = 2 must return InvalidDimension, not panic.
+    let empty_n2 = DiscreteStateSpace {
+        n: 2,
+        ad: vec![],
+        bd: vec![],
+        c: vec![],
+        d: 0.0,
+        dt: 0.1,
+    };
+    let mut state = [1.0, 2.0];
+    assert_eq!(
+        empty_n2.step(&mut state, 1.0),
+        Err(LtiError::InvalidDimension {
+            expected: 4,
+            got: 0,
+        })
+    );
+    assert_eq!(state, [1.0, 2.0]);
+
+    // Mismatched ad length (shorter and longer).
+    for (bad_ad, got) in [(vec![1.0, 0.0, 0.0], 3), (vec![0.0; 5], 5)] {
+        let dss = DiscreteStateSpace {
+            n: 2,
+            ad: bad_ad,
+            bd: vec![0.0, 1.0],
+            c: vec![1.0, 0.0],
+            d: 0.0,
+            dt: 0.1,
+        };
+        let mut s = [0.5, -0.5];
+        assert_eq!(
+            dss.step(&mut s, 1.0),
+            Err(LtiError::InvalidDimension { expected: 4, got })
+        );
+        assert_eq!(s, [0.5, -0.5]);
+    }
+
+    // Mismatched bd length (shorter and longer).
+    for (bad_bd, got) in [(vec![1.0], 1), (vec![1.0, 2.0, 3.0], 3)] {
+        let dss = DiscreteStateSpace {
+            n: 2,
+            ad: vec![1.0, 0.0, 0.0, 1.0],
+            bd: bad_bd,
+            c: vec![1.0, 0.0],
+            d: 0.0,
+            dt: 0.1,
+        };
+        let mut s = [0.5, -0.5];
+        assert_eq!(
+            dss.step(&mut s, 1.0),
+            Err(LtiError::InvalidDimension { expected: 2, got })
+        );
+        assert_eq!(s, [0.5, -0.5]);
+    }
+
+    // Mismatched c length (shorter and longer must both fail instead of silently zipping).
+    for (bad_c, got) in [(vec![1.0], 1), (vec![1.0, 2.0, 3.0], 3)] {
+        let dss = DiscreteStateSpace {
+            n: 2,
+            ad: vec![1.0, 0.0, 0.0, 1.0],
+            bd: vec![0.0, 1.0],
+            c: bad_c,
+            d: 0.0,
+            dt: 0.1,
+        };
+        let mut s = [0.5, -0.5];
+        assert_eq!(
+            dss.step(&mut s, 1.0),
+            Err(LtiError::InvalidDimension { expected: 2, got })
+        );
+        assert_eq!(s, [0.5, -0.5]);
+    }
+
+    // n == 0 with non-empty matrix/vector fields.
+    assert_eq!(
+        DiscreteStateSpace {
+            n: 0,
+            ad: vec![0.0],
+            bd: vec![],
+            c: vec![],
+            d: 1.0,
+            dt: 0.1,
+        }
+        .step(&mut [], 1.0),
+        Err(LtiError::InvalidDimension {
+            expected: 0,
+            got: 1,
+        })
+    );
+    assert_eq!(
+        DiscreteStateSpace {
+            n: 0,
+            ad: vec![],
+            bd: vec![0.0],
+            c: vec![],
+            d: 1.0,
+            dt: 0.1,
+        }
+        .step(&mut [], 1.0),
+        Err(LtiError::InvalidDimension {
+            expected: 0,
+            got: 1,
+        })
+    );
+    assert_eq!(
+        DiscreteStateSpace {
+            n: 0,
+            ad: vec![],
+            bd: vec![],
+            c: vec![0.0],
+            d: 1.0,
+            dt: 0.1,
+        }
+        .step(&mut [], 1.0),
+        Err(LtiError::InvalidDimension {
+            expected: 0,
+            got: 1,
+        })
+    );
+
+    // checked_mul overflow on n * n.
+    for huge_n in [usize::MAX, 1usize << (usize::BITS / 2)] {
+        let dss = DiscreteStateSpace {
+            n: huge_n,
+            ad: vec![],
+            bd: vec![],
+            c: vec![],
+            d: 0.0,
+            dt: 0.1,
+        };
+        assert_eq!(dss.step(&mut [], 1.0), Err(LtiError::NumericalOverflow));
+    }
+
+    // Non-finite ad, bd, c, d entries.
+    for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        let mut s = [1.0, 2.0];
+        let bad_ad = DiscreteStateSpace {
+            n: 2,
+            ad: vec![1.0, 0.0, bad, 1.0],
+            bd: vec![0.0, 1.0],
+            c: vec![1.0, 0.0],
+            d: 0.0,
+            dt: 0.1,
+        };
+        assert_eq!(
+            bad_ad.step(&mut s, 0.0),
+            Err(LtiError::NonFiniteCoefficient)
+        );
+        assert_eq!(s, [1.0, 2.0]);
+
+        let bad_bd = DiscreteStateSpace {
+            n: 2,
+            ad: vec![1.0, 0.0, 0.0, 1.0],
+            bd: vec![0.0, bad],
+            c: vec![1.0, 0.0],
+            d: 0.0,
+            dt: 0.1,
+        };
+        assert_eq!(
+            bad_bd.step(&mut s, 0.0),
+            Err(LtiError::NonFiniteCoefficient)
+        );
+        assert_eq!(s, [1.0, 2.0]);
+
+        let bad_c = DiscreteStateSpace {
+            n: 2,
+            ad: vec![1.0, 0.0, 0.0, 1.0],
+            bd: vec![0.0, 1.0],
+            c: vec![1.0, bad],
+            d: 0.0,
+            dt: 0.1,
+        };
+        assert_eq!(bad_c.step(&mut s, 0.0), Err(LtiError::NonFiniteCoefficient));
+        assert_eq!(s, [1.0, 2.0]);
+
+        let bad_d = DiscreteStateSpace {
+            n: 2,
+            ad: vec![1.0, 0.0, 0.0, 1.0],
+            bd: vec![0.0, 1.0],
+            c: vec![1.0, 0.0],
+            d: bad,
+            dt: 0.1,
+        };
+        assert_eq!(bad_d.step(&mut s, 0.0), Err(LtiError::NonFiniteCoefficient));
+        assert_eq!(s, [1.0, 2.0]);
+    }
+
+    // Valid hand-constructed model still steps accurately.
+    let valid = DiscreteStateSpace {
+        n: 2,
+        ad: vec![1.0, 0.5, 0.0, 1.0],
+        bd: vec![0.25, 0.5],
+        c: vec![2.0, -1.0],
+        d: 3.0,
+        dt: 0.1,
+    };
+    let mut s = [1.0, 2.0];
+    let y = valid.step(&mut s, 2.0).expect("valid step");
+    assert_close(y, 6.0, 1e-15, "valid dss y");
+    assert_close(s[0], 2.5, 1e-15, "valid dss x0");
+    assert_close(s[1], 3.0, 1e-15, "valid dss x1");
 }
