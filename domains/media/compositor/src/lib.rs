@@ -10,6 +10,8 @@ pub mod keyer;
 pub mod mask;
 pub mod matte;
 pub mod nodegraph_bridge;
+pub mod scopes;
+pub mod secondary;
 pub mod tracker;
 pub mod video_pipeline;
 
@@ -45,6 +47,15 @@ pub use nodegraph_bridge::{
     nodegraph_to_comp_graph_with_sources, open_compositor_document,
     open_compositor_document_with_sources, register_compositor_kinds,
     register_compositor_kinds_with_sources,
+};
+pub use scopes::{
+    HistogramBins, Vectorscope, WaveformScope, compute_histogram, compute_vectorscope,
+    compute_waveform_and_parade, smpte75_targets,
+};
+pub use secondary::{
+    AscCdlParams, HslQualifierParams, MAX_TONE_CURVE_POINTS, MIN_TONE_CURVE_POINTS, RgbToneCurves,
+    ToneCurve, apply_asc_cdl, apply_secondary_grade, apply_tone_curves, asc_cdl_pixel,
+    extract_hsl_qualifier_matte,
 };
 pub use tracker::{
     Homography, PlanarQuad, PlanarTrackParams, PlanarTrackResult, TrackBox, TrackMatch,
