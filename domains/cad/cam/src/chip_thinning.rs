@@ -230,12 +230,23 @@ pub fn ball_nose_effective_rpm(
 ) -> Result<f64, ChipThinningError> {
     let vc = positive(target_sfm_or_vc_m_min, "target_sfm_or_vc_m_min")?;
     let d_eff = ball_nose_effective_diameter(ball_dia, axial_doc)?;
-    let mut rpm = 1000.0 * vc / (PI * d_eff);
-    if !rpm.is_finite() {
-        // Retry in factored order to avoid intermediate overflow when both
-        // inputs are very large and comparable in magnitude.
-        rpm = (vc / d_eff) * (1000.0 / PI);
-    }
+    let num = 1000.0 * vc;
+    let den = PI * d_eff;
+    // An overflowed intermediate must never reach the quotient: an infinite
+    // denominator alone would silently yield 0 rpm, which looks finite.
+    let rpm = if num.is_finite() && den.is_finite() {
+        num / den
+    } else {
+        let k = 1000.0 / PI;
+        let scaled = vc * k;
+        if scaled.is_finite() {
+            // Only D_eff is huge: divide last so a small quotient stays normal.
+            scaled / d_eff
+        } else {
+            // vc is huge too: divide first so nothing overflows.
+            (vc / d_eff) * k
+        }
+    };
     finite_output(rpm, "rpm")
 }
 

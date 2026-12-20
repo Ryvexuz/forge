@@ -393,6 +393,30 @@ fn ball_nose_rpm_at_extreme_scales() {
 }
 
 #[test]
+fn ball_nose_rpm_survives_overflowing_denominator() {
+    // HR-G2705-R2: ap = D/2 -> D_eff = D = 1e308, so pi * D_eff overflows
+    // while 1000 vc stays finite; the old guard returned Ok(0.0).
+    let k = 1000.0 / PI;
+    let cases = [
+        (1e305, 1.0 / PI),
+        (1e300, 3.183098861837907e-6),
+        (1.0, 3.1830988618379064e-306),
+    ];
+    for (vc, expected) in cases {
+        let rpm = ball_nose_effective_rpm(vc, 1e308, 5e307).unwrap();
+        assert!(rpm > 0.0, "rpm must be positive for vc = {vc}, got {rpm}");
+        assert_rel(rpm, expected, 1e-14);
+        assert_rel(rpm, k * vc / 1e308, 1e-14);
+    }
+    // Both intermediates overflow (vc and D_eff huge): divide first.
+    assert_rel(
+        ball_nose_effective_rpm(f64::MAX, f64::MAX, f64::MAX).unwrap(),
+        k,
+        1e-14,
+    );
+}
+
+#[test]
 fn scallop_at_extreme_scales() {
     // t = s / D = 0.1: h = R t^2 / (1 + sqrt(1 - t^2)).
     let unit = 0.5 * 0.01 / (1.0 + 0.99_f64.sqrt());
