@@ -361,7 +361,11 @@ impl ThermalNetwork {
             link_count: self.links.len(),
         })?;
         validate_link(link, l, self.nodes.len())?;
-        Ok(l.conductance_w_per_k * (temps[l.a] - temps[l.b]))
+        let q = l.conductance_w_per_k * (temps[l.a] - temps[l.b]);
+        if !q.is_finite() {
+            return Err(NetError::NonFiniteSystem);
+        }
+        Ok(q)
     }
 
     /// Net heat in W flowing into each node: its source plus the heat
@@ -384,8 +388,14 @@ impl ThermalNetwork {
             .collect();
         for l in &self.links {
             let q = l.conductance_w_per_k * (temps[l.a] - temps[l.b]);
+            if !q.is_finite() {
+                return Err(NetError::NonFiniteSystem);
+            }
             net[l.a] -= q;
             net[l.b] += q;
+        }
+        if net.iter().any(|q| !q.is_finite()) {
+            return Err(NetError::NonFiniteSystem);
         }
         Ok(net)
     }
@@ -393,12 +403,20 @@ impl ThermalNetwork {
     /// Largest `|net heat into node|` over the free nodes, in W.
     pub fn steady_state_residual(&self, temps: &[f64]) -> Result<f64, NetError> {
         let net = self.net_heat_into(temps)?;
-        Ok(self
+        let mut residual = 0.0_f64;
+        for (_, q) in self
             .nodes
             .iter()
             .zip(&net)
             .filter(|(n, _)| n.fixed_temp.is_none())
-            .fold(0.0_f64, |acc, (_, q)| acc.max(q.abs())))
+        {
+            // `f64::max` drops NaN, so reject non-finite values explicitly.
+            if !q.is_finite() {
+                return Err(NetError::NonFiniteSystem);
+            }
+            residual = residual.max(q.abs());
+        }
+        Ok(residual)
     }
 
     fn check_temperatures(&self, temps: &[f64]) -> Result<(), NetError> {
@@ -802,11 +820,14 @@ impl Transient {
                 _ => {}
             }
         }
-        let source_power_w = part
+        let source_power_w: f64 = part
             .free_nodes
             .iter()
             .map(|&i| net.nodes[i].heat_source_w)
             .sum();
+        if !source_power_w.is_finite() {
+            return Err(NetError::NonFiniteSystem);
+        }
 
         let temps = part.initial_temperatures(net);
         let mut transient = Self {
@@ -831,7 +852,7 @@ impl Transient {
             boundary_energy: KahanSum::default(),
         };
         transient.project_algebraic()?;
-        transient.reset_bookkeeping();
+        transient.reset_bookkeeping()?;
         Ok(transient)
     }
 
@@ -849,7 +870,10 @@ impl Transient {
             self.temps = previous;
             return Err(e);
         }
-        self.reset_bookkeeping();
+        if let Err(e) = self.reset_bookkeeping() {
+            self.temps = previous;
+            return Err(e);
+        }
         Ok(())
     }
 
@@ -958,11 +982,18 @@ impl Transient {
             - (self.source_energy.value() - self.boundary_energy.value())
     }
 
-    fn reset_bookkeeping(&mut self) {
+    /// Restarts the clock and energy bookkeeping. Fails without changing
+    /// anything if the stored energy `Σ C_i T_i` overflows.
+    fn reset_bookkeeping(&mut self) -> Result<(), NetError> {
+        let initial_energy = self.stored_energy();
+        if !initial_energy.is_finite() {
+            return Err(NetError::NonFiniteSystem);
+        }
         self.steps = 0;
         self.source_energy = KahanSum::default();
         self.boundary_energy = KahanSum::default();
-        self.initial_energy = self.stored_energy();
+        self.initial_energy = initial_energy;
+        Ok(())
     }
 
     /// Solves `K_AA T_A = b_A - K_AC T_C` so algebraic nodes are consistent

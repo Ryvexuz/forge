@@ -653,3 +653,91 @@ fn errors_display_their_context() {
     let err: Box<dyn std::error::Error> = Box::new(NetError::FloatingSubnetwork { node: 2 });
     assert!(err.to_string().contains("node 2"));
 }
+
+// ------------------------------------------------- overflow regressions (HR-G2302)
+
+/// Free node 0 between fixed nodes at ±1e200 through `g = 1e200` links: every
+/// input is finite, but each link flow overflows to ±inf.
+fn overflowing_flow_network() -> (ThermalNetwork, Vec<f64>) {
+    let mut net = ThermalNetwork::new();
+    net.add_node(Node::free(1.0, 0.0)).unwrap();
+    net.add_node(Node::fixed(1e200)).unwrap();
+    net.add_node(Node::fixed(-1e200)).unwrap();
+    net.add_link(Link::new(0, 1, 1e200)).unwrap();
+    net.add_link(Link::new(0, 2, 1e200)).unwrap();
+    (net, vec![0.0, 1e200, -1e200])
+}
+
+#[test]
+fn heat_flow_overflow_is_rejected() {
+    let (net, temps) = overflowing_flow_network();
+    assert_eq!(net.heat_flow(0, &temps), Err(NetError::NonFiniteSystem));
+    assert_eq!(net.heat_flow(1, &temps), Err(NetError::NonFiniteSystem));
+}
+
+#[test]
+fn net_heat_into_overflow_is_rejected() {
+    let (net, temps) = overflowing_flow_network();
+    assert_eq!(net.net_heat_into(&temps), Err(NetError::NonFiniteSystem));
+}
+
+#[test]
+fn net_heat_into_rejects_overflowing_sum_of_finite_flows() {
+    // Each link flow is 1e308 (finite), but node 0 receives 2e308 = inf.
+    let mut net = ThermalNetwork::new();
+    net.add_node(Node::free(1.0, 0.0)).unwrap();
+    net.add_node(Node::fixed(1e308)).unwrap();
+    net.add_node(Node::fixed(1e308)).unwrap();
+    net.add_link(Link::new(0, 1, 1.0)).unwrap();
+    net.add_link(Link::new(0, 2, 1.0)).unwrap();
+    let temps = [0.0, 1e308, 1e308];
+    assert_eq!(net.heat_flow(0, &temps), Ok(-1e308));
+    assert_eq!(net.net_heat_into(&temps), Err(NetError::NonFiniteSystem));
+    assert_eq!(
+        net.steady_state_residual(&temps),
+        Err(NetError::NonFiniteSystem)
+    );
+}
+
+#[test]
+fn steady_state_residual_does_not_swallow_nan() {
+    // Before the fix the NaN residual at node 0 was folded away to Ok(0.0).
+    let (net, temps) = overflowing_flow_network();
+    assert_eq!(
+        net.steady_state_residual(&temps),
+        Err(NetError::NonFiniteSystem)
+    );
+}
+
+#[test]
+fn overflowing_total_source_power_is_rejected() {
+    let mut net = ThermalNetwork::new();
+    net.add_node(Node::free(1.0, 1e308)).unwrap();
+    net.add_node(Node::free(1.0, 1e308)).unwrap();
+    net.add_node(Node::fixed(0.0)).unwrap();
+    net.add_link(Link::new(0, 2, 1.0)).unwrap();
+    net.add_link(Link::new(1, 2, 1.0)).unwrap();
+    for scheme in [Scheme::BackwardEuler, Scheme::CrankNicolson] {
+        assert_eq!(
+            Transient::new(&net, scheme, 1.0).err(),
+            Some(NetError::NonFiniteSystem)
+        );
+    }
+}
+
+#[test]
+fn overflowing_stored_energy_is_rejected_and_rolled_back() {
+    let net = single_rc(1e300, 1.0);
+    let mut tr = Transient::new(&net, Scheme::BackwardEuler, 1.0).unwrap();
+    tr.step();
+    let before = tr.temperatures().to_vec();
+    let steps = tr.steps();
+    // C * T = 1e300 * 1e100 overflows.
+    assert_eq!(
+        tr.set_temperatures(&[1e100, 0.0]),
+        Err(NetError::NonFiniteSystem)
+    );
+    assert_eq!(tr.temperatures(), &before[..]);
+    assert_eq!(tr.steps(), steps);
+    assert!(tr.energy_balance_residual().is_finite());
+}
