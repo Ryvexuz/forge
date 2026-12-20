@@ -4,6 +4,7 @@
 //! transactional debris handoff, weld/bolt threshold breaking, and deterministic chunk settling.
 
 pub mod config;
+pub mod convex_plane_slice;
 pub mod fragment_distribution;
 pub mod griffith_fracture;
 pub mod handoff;
