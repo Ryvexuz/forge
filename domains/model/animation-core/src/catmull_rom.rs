@@ -61,8 +61,12 @@ pub enum SplineError {
     /// Points `index` and the next one (wrapping for closed splines) coincide,
     /// which gives a zero knot interval under centripetal or chordal spacing.
     CoincidentPoints { index: usize },
+    /// The knot after point `index` does not strictly exceed the one before it
+    /// once accumulated in `f64`. This happens when a tiny chord follows a
+    /// huge one (mixed point scales), so the tiny interval rounds away.
+    DegenerateKnots { index: usize },
     /// A segment index, local parameter `u` or global parameter `s` is out of
-    /// range or NaN.
+    /// range or NaN, or a sample count is too large to allocate.
     ParamOutOfRange,
 }
 
@@ -73,6 +77,12 @@ impl fmt::Display for SplineError {
             Self::NonFinite { index } => write!(f, "non-finite control point at index {index}"),
             Self::CoincidentPoints { index } => {
                 write!(f, "control point {index} coincides with the next point")
+            }
+            Self::DegenerateKnots { index } => {
+                write!(
+                    f,
+                    "knot interval after control point {index} vanishes in f64"
+                )
             }
             Self::ParamOutOfRange => write!(f, "parameter out of range"),
         }
@@ -114,8 +124,9 @@ impl CatmullRom {
     /// Builds a spline through `points`.
     ///
     /// # Errors
-    /// [`SplineError::TooFewPoints`], [`SplineError::NonFinite`] or
-    /// [`SplineError::CoincidentPoints`] (centripetal/chordal only).
+    /// [`SplineError::TooFewPoints`], [`SplineError::NonFinite`],
+    /// [`SplineError::CoincidentPoints`] (centripetal/chordal only) or
+    /// [`SplineError::DegenerateKnots`].
     pub fn new(
         points: Vec<[f64; 3]>,
         param: Parameterization,
@@ -139,29 +150,29 @@ impl CatmullRom {
                 return Err(SplineError::NonFinite { index: i });
             }
             let dt = param.interval(chord);
-            if dt <= 0.0 {
+            if dt.is_nan() || dt <= 0.0 {
                 return Err(SplineError::CoincidentPoints { index: i });
             }
             intervals.push(dt);
         }
 
+        // Every knot must be finite and strictly above its predecessor:
+        // accumulation can overflow, or round a small interval away after a
+        // large one, and either would divide by zero during evaluation.
         let mut knots = Vec::with_capacity(n + 3);
         knots.push(0.0);
-        if closed {
-            // Wrapped sequence index j maps to point (j + n - 1) % n.
-            for j in 0..n + 2 {
-                let i = (j + n - 1) % n;
-                let next = knots[j] + intervals[i];
-                knots.push(next);
+        let steps = if closed { n + 2 } else { n - 1 };
+        for j in 0..steps {
+            // Closed: wrapped sequence index j maps to point (j + n - 1) % n.
+            let i = if closed { (j + n - 1) % n } else { j };
+            let next = knots[j] + intervals[i];
+            if !next.is_finite() {
+                return Err(SplineError::NonFinite { index: i });
             }
-        } else {
-            for (j, dt) in intervals.iter().enumerate() {
-                let next = knots[j] + dt;
-                knots.push(next);
+            if next <= knots[j] {
+                return Err(SplineError::DegenerateKnots { index: i });
             }
-        }
-        if knots.iter().any(|k| !k.is_finite()) {
-            return Err(SplineError::NonFinite { index: n - 1 });
+            knots.push(next);
         }
 
         Ok(Self {
@@ -289,29 +300,35 @@ impl CatmullRom {
     /// Returns `segment_count * n_per_segment + 1` points, or none when
     /// `n_per_segment` is 0. For closed splines the final point equals the
     /// first.
-    #[must_use]
-    pub fn sample(&self, n_per_segment: usize) -> Vec<[f64; 3]> {
+    ///
+    /// # Errors
+    /// [`SplineError::ParamOutOfRange`] when the point count overflows `usize`
+    /// or the output buffer cannot be allocated.
+    pub fn sample(&self, n_per_segment: usize) -> Result<Vec<[f64; 3]>, SplineError> {
         if n_per_segment == 0 {
-            return Vec::new();
+            return Ok(Vec::new());
         }
         let count = self.segment_count();
-        let mut out = Vec::with_capacity(count * n_per_segment + 1);
+        let total = count
+            .checked_mul(n_per_segment)
+            .and_then(|c| c.checked_add(1))
+            .ok_or(SplineError::ParamOutOfRange)?;
+        let mut out = Vec::new();
+        out.try_reserve_exact(total)
+            .map_err(|_| SplineError::ParamOutOfRange)?;
         #[allow(clippy::cast_precision_loss)]
         let step = 1.0 / n_per_segment as f64;
         for seg in 0..count {
-            let Ok((p, t)) = self.segment_data(seg) else {
-                return Vec::new();
-            };
+            let (p, t) = self.segment_data(seg)?;
             for k in 0..n_per_segment {
                 #[allow(clippy::cast_precision_loss)]
                 let u = k as f64 * step;
                 out.push(barry_goldman(&p, &t, u).0);
             }
         }
-        if let Ok((p, t)) = self.segment_data(count - 1) {
-            out.push(barry_goldman(&p, &t, 1.0).0);
-        }
-        out
+        let (p, t) = self.segment_data(count - 1)?;
+        out.push(barry_goldman(&p, &t, 1.0).0);
+        Ok(out)
     }
 }
 
@@ -324,27 +341,33 @@ fn barry_goldman(p: &[Vec3; 4], k: &[f64; 4], u: f64) -> (Vec3, Vec3) {
     let a1 = lin((t1 - t) / (t1 - t0), p[0], (t - t0) / (t1 - t0), p[1]);
     let a2 = lin((t2 - t) / (t2 - t1), p[1], (t - t1) / (t2 - t1), p[2]);
     let a3 = lin((t3 - t) / (t3 - t2), p[2], (t - t2) / (t3 - t2), p[3]);
-    let da1 = scale(1.0 / (t1 - t0), sub(p[1], p[0]));
-    let da2 = scale(1.0 / (t2 - t1), sub(p[2], p[1]));
-    let da3 = scale(1.0 / (t3 - t2), sub(p[3], p[2]));
+    let da1 = div(sub(p[1], p[0]), t1 - t0);
+    let da2 = div(sub(p[2], p[1]), t2 - t1);
+    let da3 = div(sub(p[3], p[2]), t3 - t2);
 
     let b1 = lin((t2 - t) / (t2 - t0), a1, (t - t0) / (t2 - t0), a2);
     let b2 = lin((t3 - t) / (t3 - t1), a2, (t - t1) / (t3 - t1), a3);
     let db1 = add(
-        scale(1.0 / (t2 - t0), sub(a2, a1)),
+        div(sub(a2, a1), t2 - t0),
         lin((t2 - t) / (t2 - t0), da1, (t - t0) / (t2 - t0), da2),
     );
     let db2 = add(
-        scale(1.0 / (t3 - t1), sub(a3, a2)),
+        div(sub(a3, a2), t3 - t1),
         lin((t3 - t) / (t3 - t1), da2, (t - t1) / (t3 - t1), da3),
     );
 
     let c = lin((t2 - t) / (t2 - t1), b1, (t - t1) / (t2 - t1), b2);
     let dc = add(
-        scale(1.0 / (t2 - t1), sub(b2, b1)),
+        div(sub(b2, b1), t2 - t1),
         lin((t2 - t) / (t2 - t1), db1, (t - t1) / (t2 - t1), db2),
     );
     (c, dc)
+}
+
+/// Component-wise `a / d`. Dividing directly avoids `1.0 / d` overflowing to
+/// infinity when `d` is subnormal.
+fn div(a: Vec3, d: f64) -> Vec3 {
+    [a[0] / d, a[1] / d, a[2] / d]
 }
 
 fn scale(s: f64, a: Vec3) -> Vec3 {

@@ -252,13 +252,17 @@ fn centripetal_avoids_self_intersection_on_cusp_case() {
     ];
     let hull = hull_2d(&pts);
 
-    let uniform = build(pts.clone(), Parameterization::Uniform, false).sample(200);
+    let uniform = build(pts.clone(), Parameterization::Uniform, false)
+        .sample(200)
+        .unwrap();
     assert!(
         polyline_self_intersects(&uniform),
         "test configuration must make uniform Catmull-Rom loop"
     );
 
-    let centripetal = build(pts, Parameterization::Centripetal, false).sample(200);
+    let centripetal = build(pts, Parameterization::Centripetal, false)
+        .sample(200)
+        .unwrap();
     assert!(!polyline_self_intersects(&centripetal));
     for q in centripetal {
         assert!(inside_hull(&hull, q), "{q:?} leaves the control hull");
@@ -349,7 +353,7 @@ fn sample_count_and_contents() {
     for closed in [false, true] {
         let s = build(wiggly(), Parameterization::Chordal, closed);
         let n = 7;
-        let out = s.sample(n);
+        let out = s.sample(n).unwrap();
         assert_eq!(out.len(), s.segment_count() * n + 1);
         assert_eq!(out[0], s.eval(0, 0.0).unwrap());
         assert_eq!(out[n], s.eval(1, 0.0).unwrap());
@@ -359,8 +363,8 @@ fn sample_count_and_contents() {
         );
     }
     let s = build(wiggly(), Parameterization::Chordal, false);
-    assert!(s.sample(0).is_empty());
-    assert_eq!(s.sample(1).len(), s.segment_count() + 1);
+    assert!(s.sample(0).unwrap().is_empty());
+    assert_eq!(s.sample(1).unwrap().len(), s.segment_count() + 1);
 }
 
 // ---------------------------------------------------------------- errors
@@ -484,8 +488,8 @@ fn deterministic_repeat_evaluation() {
         let a = build(wiggly(), p, true);
         let b = build(wiggly(), p, true);
         assert_eq!(a, b);
-        let sa = a.sample(13);
-        let sb = b.sample(13);
+        let sa = a.sample(13).unwrap();
+        let sb = b.sample(13).unwrap();
         assert_eq!(sa.len(), sb.len());
         for (x, y) in sa.iter().zip(&sb) {
             for c in 0..3 {
@@ -528,4 +532,121 @@ fn accessors_return_inputs() {
     assert_eq!(s.knots().len(), pts.len());
     let c = build(pts.clone(), Parameterization::Uniform, true);
     assert_eq!(c.knots().len(), pts.len() + 3);
+}
+
+// ---------------------------------------------------------------- HR-G2807 regressions
+
+#[test]
+fn mixed_scale_points_with_collapsing_knots_rejected() {
+    // Each chord is finite and positive, but the unit chords round away when
+    // added to the huge first knot, so t1 == t2 == t3 in f64.
+    let chordal = vec![
+        [0.0, 0.0, 0.0],
+        [1e20, 0.0, 0.0],
+        [1e20, 1.0, 0.0],
+        [1e20, 2.0, 0.0],
+    ];
+    let centripetal = vec![
+        [0.0, 0.0, 0.0],
+        [1e35, 0.0, 0.0],
+        [1e35, 1.0, 0.0],
+        [1e35, 2.0, 0.0],
+    ];
+    for closed in [false, true] {
+        assert_eq!(
+            CatmullRom::new(chordal.clone(), Parameterization::Chordal, closed),
+            Err(SplineError::DegenerateKnots { index: 1 })
+        );
+        assert_eq!(
+            CatmullRom::new(centripetal.clone(), Parameterization::Centripetal, closed),
+            Err(SplineError::DegenerateKnots { index: 1 })
+        );
+    }
+    // Uniform knots are small integers and never collapse here.
+    let s = build(chordal, Parameterization::Uniform, false);
+    for c in s.eval(0, 0.5).unwrap() {
+        assert!(c.is_finite());
+    }
+}
+
+#[test]
+fn accepted_splines_have_strictly_increasing_knots() {
+    for p in ALL {
+        for closed in [false, true] {
+            let s = build(wiggly(), p, closed);
+            assert!(s.knots().windows(2).all(|w| w[1] > w[0]));
+            for seg in 0..s.segment_count() {
+                assert!(s.knot_span(seg).unwrap() > 0.0);
+            }
+        }
+    }
+}
+
+#[test]
+fn overflowing_knot_sum_is_non_finite() {
+    // Each chord is finite, but their running sum overflows to infinity.
+    let pts = vec![
+        [0.0, 0.0, 0.0],
+        [1e308, 0.0, 0.0],
+        [0.0, 0.0, 0.0],
+        [1e308, 0.0, 0.0],
+    ];
+    assert_eq!(
+        CatmullRom::new(pts, Parameterization::Chordal, false),
+        Err(SplineError::NonFinite { index: 1 })
+    );
+}
+
+#[test]
+fn sample_count_overflow_fails_closed() {
+    let s = build(wiggly(), Parameterization::Centripetal, false);
+    // segment_count * n overflows usize.
+    assert_eq!(s.sample(usize::MAX), Err(SplineError::ParamOutOfRange));
+    // The count fits in usize but the byte size cannot be allocated.
+    assert_eq!(s.sample(usize::MAX / 8), Err(SplineError::ParamOutOfRange));
+    // A one-segment spline overflows on the trailing `+ 1`.
+    let one = build(wiggly()[..4].to_vec(), Parameterization::Chordal, false);
+    assert_eq!(one.segment_count(), 1);
+    assert_eq!(one.sample(usize::MAX), Err(SplineError::ParamOutOfRange));
+}
+
+#[test]
+fn subnormal_chords_give_finite_tangents() {
+    let pts = vec![
+        [0.0, 0.0, 0.0],
+        [1e-310, 0.0, 0.0],
+        [2e-310, 0.0, 0.0],
+        [3e-310, 0.0, 0.0],
+    ];
+    // Premise: the knot-interval reciprocal itself overflows.
+    assert!((1.0 / std::hint::black_box(1e-310_f64)).is_infinite());
+    for p in [Parameterization::Chordal, Parameterization::Centripetal] {
+        let s = build(pts.clone(), p, false);
+        let span = s.knot_span(0).unwrap();
+        for u in [0.0, 0.25, 0.5, 1.0] {
+            let pos = s.eval(0, u).unwrap();
+            let tan = s.tangent(0, u).unwrap();
+            for c in pos.iter().chain(&tan) {
+                assert!(c.is_finite(), "{p:?} u={u}: {pos:?} {tan:?}");
+            }
+            assert_eq!(tan[1], 0.0);
+            assert_eq!(tan[2], 0.0);
+            assert!(tan[0] > 0.0, "{p:?} u={u}: {tan:?}");
+        }
+        // Equally spaced collinear points: the chordal curve is linear, so
+        // its tangent equals the chord P2 - P1.
+        if p == Parameterization::Chordal {
+            let tan = s.tangent(0, 0.5).unwrap();
+            assert!((tan[0] / 1e-310 - 1.0).abs() < 1e-6, "{tan:?} span {span}");
+        }
+    }
+}
+
+#[test]
+fn degenerate_knots_display() {
+    assert!(
+        SplineError::DegenerateKnots { index: 7 }
+            .to_string()
+            .contains('7')
+    );
 }
