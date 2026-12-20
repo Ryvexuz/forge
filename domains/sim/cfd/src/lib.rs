@@ -8,6 +8,7 @@ pub mod dimensionless;
 pub mod laminar_profiles;
 pub mod lattice_boltzmann;
 pub mod multigrid;
+pub mod pipe_friction;
 pub mod riemann_exact;
 pub mod solver;
 pub mod thermal;

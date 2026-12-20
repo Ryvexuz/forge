@@ -7,6 +7,7 @@ pub mod demangle;
 pub mod flame_fold;
 pub mod leb128;
 pub mod lldb_dap;
+pub mod log_histogram;
 pub mod profiler;
 mod rust_debug;
 pub mod targets;

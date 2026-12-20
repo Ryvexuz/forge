@@ -14,5 +14,6 @@ pub mod integral_image;
 pub mod layer;
 pub mod mask;
 pub mod morphology;
+pub mod otsu_threshold;
 pub mod paint;
 pub mod tile;
