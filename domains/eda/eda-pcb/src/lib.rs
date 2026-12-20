@@ -12,6 +12,7 @@ pub mod refdes_ranges;
 pub mod router;
 pub mod schematic;
 pub mod signal_integrity;
+pub mod trace_ampacity;
 
 pub use board::{
     ComponentMetadata, FootprintPlacement, KeepoutZone, Layer, MountingHole, PadDef, PadLayers,

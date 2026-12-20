@@ -1,5 +1,6 @@
 //! Broadsword Debugger & Profiler (`groups/dev/debugger-profiler`, Node 3.25).
 
+pub mod addr_range_map;
 pub mod dap;
 mod dap_path;
 pub mod demangle;

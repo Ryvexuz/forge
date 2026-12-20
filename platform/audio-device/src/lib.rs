@@ -2,6 +2,7 @@
 //! continuity monitoring, and evidence gating (Node 1.10). Linux playback uses the configured SDL3 SDK.
 
 pub mod backend;
+pub mod biquad;
 pub mod channel_map;
 pub mod config;
 pub mod continuity;

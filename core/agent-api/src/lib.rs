@@ -4,6 +4,7 @@ pub mod brief_exec;
 pub mod capabilities;
 pub mod headless;
 pub mod json;
+pub mod json_pointer;
 pub mod level_brief;
 pub mod mcp;
 pub mod protocol;

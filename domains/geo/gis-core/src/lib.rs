@@ -9,6 +9,7 @@ pub mod polyline_codec;
 pub mod proj;
 pub mod proj_native;
 pub mod raster;
+pub mod rhumb_line;
 pub mod simplify;
 pub mod spatial;
 pub mod terrain;
