@@ -2,6 +2,7 @@
 
 pub mod agent_model_bridge;
 pub mod agent_stdio;
+pub mod asset_gen;
 pub mod asset_live_sync;
 pub mod background_jobs;
 mod background_render;
