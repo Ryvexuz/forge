@@ -398,3 +398,54 @@ fn error_display_is_descriptive() {
         }
     }
 }
+
+/// `re` values where `rel_rough / 3.7 + 5.74 / re^0.9 == 1` (Swamee-Jain pole).
+const SJ_POLE_SMOOTH: f64 = 6.970_042_656_811_545;
+const SJ_POLE_ROUGH: f64 = 7.076_211_997_930_08;
+
+fn ulp_neighbourhood(center: f64, n: i64) -> impl Iterator<Item = f64> {
+    (-n..=n).map(move |k| f64::from_bits((center.to_bits() as i64 + k) as u64))
+}
+
+#[test]
+fn swamee_jain_fails_closed_outside_its_branch() {
+    // ε/(3.7 D) + 5.74/Re^0.9 >= 1 makes the implied 1/sqrt(f) non-positive.
+    for (rr, pole) in [(0.0, SJ_POLE_SMOOTH), (0.05, SJ_POLE_ROUGH)] {
+        for re in [1.0e-12, 1.0e-10, 1.0e-3, 1.0, 5.0, pole * 0.999] {
+            assert!(rr / 3.7 + 5.74 / re.powf(0.9) >= 1.0);
+            assert_eq!(
+                swamee_jain(re, rr),
+                Err(FrictionError::NonFinite),
+                "re={re} rr={rr}"
+            );
+        }
+        let f = swamee_jain(10.0, rr).unwrap();
+        assert!(f.is_finite() && f > 0.0);
+    }
+}
+
+#[test]
+fn colebrook_converges_at_swamee_jain_pole() {
+    for (rr, pole) in [(0.0, SJ_POLE_SMOOTH), (0.05, SJ_POLE_ROUGH)] {
+        for re in ulp_neighbourhood(pole, 50) {
+            let f = colebrook(re, rr).unwrap();
+            assert!((1.0..1.3).contains(&f), "re={re} rr={rr} f={f}");
+            let r = colebrook_residual(re, rr, f);
+            assert!(r.abs() < 1.0e-10, "re={re} rr={rr} residual={r:e}");
+        }
+    }
+    let f = colebrook(SJ_POLE_SMOOTH, 0.0).unwrap();
+    assert!(rel_err(f, 1.130_648_5) < 1.0e-6, "f={f}");
+}
+
+#[test]
+fn colebrook_converges_at_very_low_reynolds() {
+    for re in [1.0e-12, 1.0e-10, 1.0e-6] {
+        for rr in [0.0, 0.05] {
+            let f = colebrook(re, rr).unwrap();
+            assert!(f.is_finite() && f > 0.0, "re={re} rr={rr} f={f}");
+            let r = colebrook_residual(re, rr, f);
+            assert!(r.abs() < 1.0e-10, "re={re} rr={rr} residual={r:e}");
+        }
+    }
+}

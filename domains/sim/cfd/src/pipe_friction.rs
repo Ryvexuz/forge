@@ -18,7 +18,9 @@ pub const RE_LAMINAR_MAX: f64 = 2300.0;
 pub const RE_TURBULENT_MIN: f64 = 4000.0;
 /// Largest accepted relative roughness `ε/D`.
 pub const MAX_REL_ROUGHNESS: f64 = 0.05;
-/// Newton step tolerance on `x = 1/sqrt(f)` for [`colebrook`].
+/// Relative Newton step tolerance on `x = 1/sqrt(f)` for [`colebrook`]
+/// (`|Δx| <= tol * x`), also used as the residual tolerance
+/// `|g(x)| <= tol * (1 + x)` checked on the updated iterate.
 pub const COLEBROOK_TOL: f64 = 1e-12;
 /// Newton iteration limit for [`colebrook`].
 pub const COLEBROOK_MAX_ITER: u32 = 50;
@@ -135,9 +137,17 @@ pub fn laminar(re: f64) -> Result<f64, FrictionError> {
 
 /// Swamee-Jain explicit approximation
 /// `f = 0.25 / log10(ε/(3.7 D) + 5.74/Re^0.9)^2`.
+///
+/// The formula implies `1/sqrt(f) = -2 log10(...)`, so it is only defined
+/// while the logarithm is negative. When `ε/(3.7 D) + 5.74/Re^0.9 >= 1`
+/// (`Re <~ 7`) it returns [`FrictionError::NonFinite`] instead of the
+/// unphysical branch.
 pub fn swamee_jain(re: f64, rel_rough: f64) -> Result<f64, FrictionError> {
     check_turbulent_inputs(re, rel_rough)?;
     let log = (rel_rough / 3.7 + 5.74 / re.powf(0.9)).log10();
+    if !(log.is_finite() && log < 0.0) {
+        return Err(FrictionError::NonFinite);
+    }
     finite_positive(0.25 / (log * log))
 }
 
@@ -154,15 +164,48 @@ pub fn haaland(re: f64, rel_rough: f64) -> Result<f64, FrictionError> {
 
 /// Colebrook-White friction factor
 /// `1/sqrt(f) = -2 log10(ε/(3.7 D) + 2.51/(Re sqrt(f)))`, solved by Newton
-/// iteration in `x = 1/sqrt(f)` from a Swamee-Jain seed until
-/// `|Δx| < 1e-12`, with at most 50 iterations.
+/// iteration in `x = 1/sqrt(f)` from a seed left of the root until the
+/// relative step `|Δx| <= 1e-12 x` and the residual at the new iterate is
+/// at most `1e-12 (1 + x)`, with at most 50 iterations.
 pub fn colebrook(re: f64, rel_rough: f64) -> Result<f64, FrictionError> {
     colebrook_with_max_iterations(re, rel_rough, COLEBROOK_MAX_ITER)
 }
 
+/// Colebrook residual `g(x) = x + 2 log10(a + b x)` with `a = ε/(3.7 D)` and
+/// `b = 2.51/Re`, or `None` if the logarithm argument left its domain.
+fn colebrook_g(a: f64, b: f64, x: f64) -> Option<(f64, f64)> {
+    let arg = a + b * x;
+    if !(arg.is_finite() && arg > 0.0) {
+        return None;
+    }
+    Some((x + 2.0 * arg.log10(), arg))
+}
+
+/// Newton seed for [`colebrook`].
+///
+/// `g` is increasing and concave with `g(0+) < 0`, so Newton started at or
+/// left of the root climbs to it monotonically without overshoot.
+/// `x_safe = min(1, Re/25.1)` is always at or left of the root: it gives
+/// `x_safe <= 1` and `b x_safe <= 0.1`, so `a + b x_safe <= 0.0135 + 0.1`
+/// and `-2 log10(a + b x_safe) >= 1.89 > x_safe`, i.e. `g(x_safe) < 0`.
+/// The Swamee-Jain estimate is used instead only where it is defined and
+/// larger, so a near-pole Swamee-Jain value (huge `f`, tiny `x`) never
+/// becomes the seed.
+fn colebrook_seed(re: f64, rel_rough: f64) -> f64 {
+    let safe = (re / 25.1).min(1.0);
+    match swamee_jain(re, rel_rough) {
+        Ok(f) => {
+            let x = 1.0 / f.sqrt();
+            if x.is_finite() && x > safe { x } else { safe }
+        }
+        Err(_) => safe,
+    }
+}
+
 /// [`colebrook`] with an explicit Newton iteration limit. Returns
-/// [`FrictionError::NoConvergence`] if `|Δx| < 1e-12` is not reached within
-/// `max_iter` steps (so `max_iter = 0` always fails).
+/// [`FrictionError::NoConvergence`] if the step and residual tolerances
+/// are not both met within `max_iter` steps (so `max_iter = 0` always
+/// fails).
 pub fn colebrook_with_max_iterations(
     re: f64,
     rel_rough: f64,
@@ -171,14 +214,12 @@ pub fn colebrook_with_max_iterations(
     check_turbulent_inputs(re, rel_rough)?;
     let a = rel_rough / 3.7;
     let b = 2.51 / re;
-    let mut x = 1.0 / swamee_jain(re, rel_rough)?.sqrt();
+    let mut x = colebrook_seed(re, rel_rough);
     for _ in 0..max_iter {
-        let arg = a + b * x;
-        if !(arg.is_finite() && arg > 0.0) {
+        let Some((g, arg)) = colebrook_g(a, b, x) else {
             return Err(FrictionError::NoConvergence);
-        }
-        // g(x) = x + 2 log10(a + b x);  g'(x) = 1 + 2 b / (ln10 (a + b x)).
-        let g = x + 2.0 * arg.log10();
+        };
+        // g'(x) = 1 + 2 b / (ln10 (a + b x)).
         let dg = 1.0 + 2.0 * b / (LN_10 * arg);
         let dx = g / dg;
         if !dx.is_finite() {
@@ -186,17 +227,25 @@ pub fn colebrook_with_max_iterations(
         }
         let next = x - dx;
         if !(next.is_finite() && next > 0.0) {
-            // g is increasing and concave with g(0+) < 0, so a full Newton
-            // step from right of the root lands left of it and can leave the
-            // domain x > 0 when the seed is poor (very low Re). Halving x
-            // moves towards the root side where plain Newton then climbs
-            // monotonically to the root without overshoot.
+            // A full Newton step from right of the root lands left of it and
+            // can leave the domain x > 0 if the seed overshot the root.
+            // Halving x moves towards the root side where plain Newton then
+            // climbs monotonically to the root without overshoot.
             x *= 0.5;
             continue;
         }
         x = next;
-        if dx.abs() < COLEBROOK_TOL {
-            return finite_positive(1.0 / (x * x));
+        // A relative (not absolute) step test: near x -> 0, g' ~ 1/x is huge,
+        // so an absolute |Δx| can be tiny while g is still far from zero.
+        // Since x g'(x) <= x + 2/ln10, |Δx| <= tol x bounds the residual;
+        // it is also checked directly on the updated iterate.
+        if dx.abs() <= COLEBROOK_TOL * x {
+            let Some((g_next, _)) = colebrook_g(a, b, x) else {
+                return Err(FrictionError::NoConvergence);
+            };
+            if g_next.abs() <= COLEBROOK_TOL * (1.0 + x) {
+                return finite_positive(1.0 / (x * x));
+            }
         }
     }
     Err(FrictionError::NoConvergence)
