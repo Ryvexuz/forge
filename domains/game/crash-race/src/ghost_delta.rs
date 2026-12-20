@@ -190,12 +190,24 @@ impl GhostLap {
     }
 }
 
+/// Maximum number of trace points [`delta_trace`] will emit, including the
+/// final endpoint.
+///
+/// The step bound is conservatively checked against `MAX_DELTA_TRACE_POINTS - 2`
+/// so rounding in `start + k * step_m` cannot push the returned trace past this
+/// limit.
+pub const MAX_DELTA_TRACE_POINTS: usize = 1_000_000;
+
 /// Sample the time delta (`current - ghost`) over the shared distance overlap
 /// `[max(start), min(end)]` in steps of `step_m`.
 ///
 /// The final shared distance is always included as the last entry. Distance
 /// positions are computed from an integer step counter (`start + k * step_m`)
 /// rather than floating-point accumulation for cross-platform determinism.
+///
+/// Returns [`GhostError::OutOfRange`] if `step_m` would produce more than
+/// [`MAX_DELTA_TRACE_POINTS`] points (checked via `floor(span / step_m)`) or
+/// cannot advance past `start` in `f64` when `span > 0.0`.
 pub fn delta_trace(
     ghost: &GhostLap,
     current: &GhostLap,
@@ -225,16 +237,18 @@ pub fn delta_trace(
     }
 
     let span = end - start;
-    if !(span / step_m).is_finite() {
+    let n = (span / step_m).floor();
+    let max_steps = (MAX_DELTA_TRACE_POINTS - 2) as f64;
+    if !n.is_finite() || n > max_steps || (span > 0.0 && start + step_m == start) {
         return Err(GhostError::OutOfRange {
             distance: step_m,
             max: span,
         });
     }
 
+    let step_count = n as u64;
     let mut trace = Vec::new();
-    let mut k: u64 = 0;
-    loop {
+    for k in 0..=step_count {
         let d = start + (k as f64) * step_m;
         if !d.is_finite() || d >= end {
             break;
@@ -242,10 +256,6 @@ pub fn delta_trace(
         let g_time = ghost.time_at(d)?;
         let c_time = current.time_at(d)?;
         trace.push((d, c_time - g_time));
-        match k.checked_add(1) {
-            Some(next_k) => k = next_k,
-            None => break,
-        }
     }
 
     let g_end = ghost.time_at(end)?;

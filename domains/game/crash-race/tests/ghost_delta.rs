@@ -1,6 +1,8 @@
 //! Integration tests for `crash_race::ghost_delta`.
 
-use crash_race::ghost_delta::{GhostError, GhostLap, GhostSample, delta_trace};
+use crash_race::ghost_delta::{
+    GhostError, GhostLap, GhostSample, MAX_DELTA_TRACE_POINTS, delta_trace,
+};
 
 fn sample(distance_m: f64, time_s: f64) -> GhostSample {
     GhostSample { distance_m, time_s }
@@ -416,6 +418,77 @@ fn delta_rejects_non_finite_current_time() {
         ghost.delta(50.0, f64::INFINITY),
         Err(GhostError::NonFinite { index: 0 })
     );
+}
+
+#[test]
+fn delta_trace_rejects_non_advancing_step() {
+    // Ratio is finite (~1e302) so the old is_finite() guard let this through.
+    let ghost = GhostLap::new(vec![sample(0.0, 0.0), sample(100.0, 10.0)]).unwrap();
+    let current = GhostLap::new(vec![sample(0.0, 0.0), sample(100.0, 11.0)]).unwrap();
+    assert_eq!(
+        delta_trace(&ghost, &current, 1e-300),
+        Err(GhostError::OutOfRange {
+            distance: 1e-300,
+            max: 100.0,
+        })
+    );
+
+    // Non-zero start where start + step_m == start directly.
+    let offset_ghost = GhostLap::new(vec![sample(100.0, 10.0), sample(200.0, 20.0)]).unwrap();
+    let offset_current = GhostLap::new(vec![sample(100.0, 10.0), sample(200.0, 21.0)]).unwrap();
+    assert_eq!(
+        delta_trace(&offset_ghost, &offset_current, 1e-300),
+        Err(GhostError::OutOfRange {
+            distance: 1e-300,
+            max: 100.0,
+        })
+    );
+
+    // Step count (100) is well under the point cap, but f64 precision at 1e16
+    // means start + step_m == start.
+    let far_start = 1e16;
+    let far_end = far_start + 100.0;
+    let far_ghost = GhostLap::new(vec![sample(far_start, 0.0), sample(far_end, 10.0)]).unwrap();
+    let far_current = GhostLap::new(vec![sample(far_start, 0.0), sample(far_end, 11.0)]).unwrap();
+    assert_eq!(
+        delta_trace(&far_ghost, &far_current, 1.0),
+        Err(GhostError::OutOfRange {
+            distance: 1.0,
+            max: far_end - far_start,
+        })
+    );
+}
+
+#[test]
+fn delta_trace_rejects_too_fine_step() {
+    let ghost = GhostLap::new(vec![sample(0.0, 0.0), sample(1e6, 1000.0)]).unwrap();
+    let current = GhostLap::new(vec![sample(0.0, 0.0), sample(1e6, 1001.0)]).unwrap();
+    assert_eq!(
+        delta_trace(&ghost, &current, 1e-9),
+        Err(GhostError::OutOfRange {
+            distance: 1e-9,
+            max: 1e6,
+        })
+    );
+
+    // Verify the exact MAX_DELTA_TRACE_POINTS boundary.
+    let over_span = (MAX_DELTA_TRACE_POINTS - 1) as f64;
+    let over_ghost = GhostLap::new(vec![sample(0.0, 0.0), sample(over_span, 10.0)]).unwrap();
+    let over_current = GhostLap::new(vec![sample(0.0, 0.0), sample(over_span, 11.0)]).unwrap();
+    assert_eq!(
+        delta_trace(&over_ghost, &over_current, 1.0),
+        Err(GhostError::OutOfRange {
+            distance: 1.0,
+            max: over_span,
+        })
+    );
+
+    let ok_span = (MAX_DELTA_TRACE_POINTS - 2) as f64;
+    let ok_ghost = GhostLap::new(vec![sample(0.0, 0.0), sample(ok_span, 10.0)]).unwrap();
+    let ok_current = GhostLap::new(vec![sample(0.0, 0.0), sample(ok_span, 11.0)]).unwrap();
+    let trace = delta_trace(&ok_ghost, &ok_current, 1.0).unwrap();
+    assert_eq!(trace.len(), MAX_DELTA_TRACE_POINTS - 1);
+    assert_eq!(trace.last().unwrap().0.to_bits(), ok_span.to_bits());
 }
 
 #[test]
