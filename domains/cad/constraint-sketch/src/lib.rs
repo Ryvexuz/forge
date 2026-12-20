@@ -10,4 +10,5 @@ pub mod dof;
 pub mod fillet;
 pub mod format;
 pub mod geom;
+pub mod region_props;
 pub mod solve;
