@@ -8,6 +8,7 @@
 pub mod blend;
 pub mod csg;
 pub mod faceted;
+pub mod localize;
 pub mod mesh;
 pub mod occt;
 
@@ -192,21 +193,15 @@ impl Summary {
     }
 }
 
-/// Triangle-solid boolean: `mesh_kernel::boolean` (exact predicates) first; when it refuses a
-/// coplanar or touching configuration, the BSP polygon CSG in [`csg`] handles it.
+/// Triangle-solid boolean through the localized CSG in [`localize`]: only triangles near the
+/// other operand are cut (exact `mesh_kernel` predicates, BSP for coplanar contact), far
+/// components are kept or dropped wholesale, and anything it cannot localize safely runs the
+/// full boolean (`mesh_kernel::boolean`, then the BSP polygon CSG in [`csg`]).
 fn tri_boolean(a: &Mesh, b: &Mesh, kind: BoolKind) -> Result<Mesh, ModelError> {
-    let result = match mesh::boolean_op(a, b, kind) {
-        Ok(m) => Ok(m),
-        Err(first) => csg::boolean(a, b, kind).map_err(|second| {
-            ModelError::new(
-                ErrorCode::KernelError,
-                format!("{}; coplanar fallback: {}", first.message, second.message),
-            )
-            .with_hint(second.hint.or(first.hint).unwrap_or_default())
-        }),
-    };
+    let (m, stats) = localize::boolean_localized(a, b, kind)?;
+    localize::set_last(stats);
     // Clean-up keeps the surface: weld 1e-9 mm near-duplicates, then flip zero-area caps.
-    result.map(|m| mesh::remove_caps(mesh::weld_close(m, 1e-9)))
+    Ok(mesh::remove_caps(mesh::weld_close(m, 1e-9)))
 }
 
 fn need_brep(op: &str) -> ModelError {
