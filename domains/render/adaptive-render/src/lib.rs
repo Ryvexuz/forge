@@ -7,6 +7,7 @@
 pub mod hilbert_curve;
 pub mod lod_select;
 pub mod meshlet_cone;
+pub mod oct_normal;
 
 use std::fmt;
 use std::num::NonZeroU64;
