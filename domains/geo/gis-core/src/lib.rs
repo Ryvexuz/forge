@@ -6,6 +6,7 @@ pub mod osm;
 pub mod proj;
 pub mod proj_native;
 pub mod raster;
+pub mod simplify;
 pub mod spatial;
 pub mod terrain;
 pub mod tile_cache;
@@ -24,10 +25,13 @@ pub use proj::{
     web_mercator_to_wgs84, wgs84_to_utm, wgs84_to_utm_in_zone, wgs84_to_web_mercator,
 };
 pub use raster::DemGrid;
+pub use simplify::{
+    SimplifyError, douglas_peucker, simplify_ring, visvalingam_to_count, visvalingam_whyatt,
+};
+pub use spatial::{Aabb, Quadtree, SpatialPoint, brute_force_nearest, brute_force_rect};
+pub use terrain::{HillshadeParams, LineOfSightResult, compute_hillshade, line_of_sight};
 pub use tile_cache::{
     MAX_SLIPPY_ZOOM, TileByteSize, TileCache, TileCacheConfig, TileCacheError, TileCacheStats,
     TileKey, tile_bounds_intersect, tile_children, tile_parent, tiles_covering_wgs84,
     validate_tile_coord,
 };
-pub use terrain::{HillshadeParams, LineOfSightResult, compute_hillshade, line_of_sight};
-pub use spatial::{Aabb, Quadtree, SpatialPoint, brute_force_nearest, brute_force_rect};
