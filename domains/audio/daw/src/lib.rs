@@ -1,6 +1,7 @@
 //! Node 3.18: Multitrack DAW session, MIDI piano-roll, Standard MIDI File I/O, sample-accurate automation, bus routing, WAV export, and opt-in FLAC-in-Matroska file export.
 
 pub mod automation;
+pub mod clip_fades;
 pub mod config;
 pub mod metering;
 pub mod midi;
