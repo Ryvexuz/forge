@@ -6,6 +6,7 @@ pub mod config;
 pub mod diagnostics;
 pub mod lattice_boltzmann;
 pub mod multigrid;
+pub mod riemann_exact;
 pub mod solver;
 pub mod thermal;
 pub mod turbulent;
