@@ -2,6 +2,7 @@
 //! stroke stabilization, smudging, replay, tiled rendering, and latency tracking.
 
 pub mod dab;
+pub mod flood_fill;
 pub mod lag;
 pub mod ppm;
 pub mod pressure;
