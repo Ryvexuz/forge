@@ -1,5 +1,6 @@
-//! IW1-B acceptance tests: headless save -> drop -> reopen roundtrip for all 4
-//! persisted Studio project documents (`image_doc`, `cad`, `dcc_stage`, `media`),
+//! IW1-B / IW2 acceptance tests: headless save -> drop -> reopen roundtrip for
+//! all 7 persisted Studio project documents (`image_doc`, `cad`, `dcc_stage`,
+//! `media`, `sim_analysis`, `dev_workspace`, `eda_board`),
 //! dirty-tracking baselines, absent-doc reset, and fail-closed corruption with
 //! zero partial mutation of an existing valid project.
 
@@ -18,6 +19,7 @@ use desktop_studio::{
         DEFAULT_CAD_TESS_LIN_DEFLECTION_MM, DeferredCadPart, OcctBrepPreset, is_occt_available,
     },
     dcc_stage::{DccIkTarget, DccStageState},
+    eda_board_doc::EdaBoardDocument,
     media_workspace::MediaWorkspaceConfig,
     project_docs,
     studio_shell::{ImageDocument, ImagePreviewChannel, StudioId},
@@ -300,6 +302,45 @@ fn author_rich_dcc_stage(app: &mut DesktopStudioApp, variant: u8) {
     session.state.lookdev.elevation_deg = 18.0;
     session.state.lookdev.distance_scale = 2.25;
     session.state.lookdev.focal_length_mm = 50.0;
+}
+
+/// A one-crate Forge tree for the DevSelfHost crate scan.
+fn synthetic_forge_root(dir: &std::path::Path) -> PathBuf {
+    let root = dir.join("synthetic_forge");
+    let src = root.join("core").join("smoke-crate").join("src");
+    fs::create_dir_all(&src).expect("create synthetic crate");
+    fs::write(
+        root.join("core").join("smoke-crate").join("Cargo.toml"),
+        "[package]\nname = \"smoke-crate\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    )
+    .expect("write synthetic Cargo.toml");
+    fs::write(src.join("lib.rs"), "pub fn smoke() -> u32 { 42 }\n").expect("write lib.rs");
+    root
+}
+
+/// Authors the IW2 Sim Analysis, DevSelfHost and EDA documents.
+fn author_iw2_docs(app: &mut DesktopStudioApp, forge_root: &std::path::Path) {
+    let sim = &mut app.workspace.interactive.sim;
+    sim.cycle_preset();
+    sim.adjust_load(12.0);
+
+    // Open the editor without typing: unsaved source edits ("Dev source")
+    // belong to the source file, not the project.
+    let dev = &mut app.workspace.interactive.dev;
+    assert_eq!(
+        dev.scan_workspace(forge_root)
+            .expect("scan synthetic forge"),
+        1
+    );
+    dev.toggle_editing();
+    assert!(dev.editing && !dev.dirty);
+
+    let eda = &mut app.workspace.interactive.eda;
+    eda.toggle_layer();
+    assert!(eda.toggle_trace(4, 3));
+    app.set_eda_board_doc(Some(
+        EdaBoardDocument::reference_regulator_sensor_board().expect("reference board"),
+    ));
 }
 
 fn author_rich_media(app: &mut DesktopStudioApp, variant: u8) {
@@ -673,8 +714,9 @@ fn media_workspace_roundtrip_via_saved_project() {
 }
 
 #[test]
-fn all_four_docs_roundtrip_dirty_tracking_and_absent_doc_reset() {
-    let dir = test_dir("all-four-docs");
+fn all_managed_docs_roundtrip_dirty_tracking_and_absent_doc_reset() {
+    let dir = test_dir("all-managed-docs");
+    let forge_root = synthetic_forge_root(&dir);
     let full_path = dir.join("full_project.bssession");
     let empty_path = dir.join("settings_only.bssession");
 
@@ -683,6 +725,7 @@ fn all_four_docs_roundtrip_dirty_tracking_and_absent_doc_reset() {
     author_rich_cad(&mut app, 0);
     author_rich_dcc_stage(&mut app, 0);
     author_rich_media(&mut app, 0);
+    author_iw2_docs(&mut app, &forge_root);
 
     let dirty = app.dirty_documents();
     for expected in [
@@ -690,6 +733,9 @@ fn all_four_docs_roundtrip_dirty_tracking_and_absent_doc_reset() {
         StudioDoc::Cad,
         StudioDoc::DccStage,
         StudioDoc::Media,
+        StudioDoc::SimAnalysis,
+        StudioDoc::DevWorkspace,
+        StudioDoc::Eda,
     ] {
         assert!(
             dirty.contains(&expected),
@@ -705,7 +751,7 @@ fn all_four_docs_roundtrip_dirty_tracking_and_absent_doc_reset() {
     );
     assert!(!app.project_is_dirty());
 
-    // Verify the saved file contains all 4 canonical keys.
+    // Verify the saved file contains all 7 canonical keys.
     let saved_data = StudioSessionData::load_from_path(&full_path).expect("load saved data");
     for key in project_docs::MANAGED_DOC_KEYS {
         assert!(
@@ -738,8 +784,20 @@ fn all_four_docs_roundtrip_dirty_tracking_and_absent_doc_reset() {
     assert!(reopened.active_cad_part().is_some());
     assert!(reopened.workspace.interactive.dcc.session().is_some());
     assert!(reopened.media_workspace().is_some());
+    assert_eq!(reopened.workspace.interactive.sim.preset_idx, 1);
+    assert!(reopened.workspace.interactive.dev.editing);
+    assert!(
+        reopened
+            .workspace
+            .interactive
+            .dev
+            .crates
+            .iter()
+            .any(|c| c == "core/smoke-crate")
+    );
+    assert!(reopened.eda_board_doc().is_some());
 
-    // Opening a project with NO studio doc keys resets all 4 studios cleanly.
+    // Opening a project with NO studio doc keys resets all 7 studios cleanly.
     let clean_app = DesktopStudioApp::new_cpu_preview();
     clean_app
         .save_session_to_path(&empty_path)
@@ -752,6 +810,93 @@ fn all_four_docs_roundtrip_dirty_tracking_and_absent_doc_reset() {
     assert!(reopened.active_cad_part().is_none());
     assert!(reopened.workspace.interactive.dcc.session().is_none());
     assert!(reopened.media_workspace().is_none());
+    assert_eq!(
+        project_docs::sim_analysis::dirty_digest(&reopened),
+        Ok(None)
+    );
+    assert_eq!(
+        project_docs::dev_workspace::dirty_digest(&reopened),
+        Ok(None)
+    );
+    assert_eq!(project_docs::eda_board::dirty_digest(&reopened), Ok(None));
+}
+
+/// Every project document is saved. The DevSelfHost buffer still holds a
+/// typed edit, which only saving the source file clears.
+fn assert_project_saved_but_dev_source(app: &DesktopStudioApp) {
+    assert!(
+        app.dirty_documents().is_empty(),
+        "{:?}",
+        app.dirty_documents()
+    );
+    assert_eq!(app.unsaved_documents(), ["Dev source"]);
+}
+
+#[test]
+fn sim_dev_eda_edits_mark_project_dirty_and_save_clears_them() {
+    let dir = test_dir("iw2-dirty");
+    let path = dir.join("iw2.bssession");
+    let forge_root = synthetic_forge_root(&dir);
+
+    let mut app = DesktopStudioApp::new_cpu_preview();
+    assert!(!app.project_is_dirty(), "{:?}", app.dirty_documents());
+
+    // Opening DevSelfHost scans the crates; that alone is not an edit.
+    app.select_studio(StudioId::DevSelfHost);
+    assert!(
+        !app.dirty_documents().contains(&StudioDoc::DevWorkspace),
+        "{:?}",
+        app.dirty_documents()
+    );
+
+    app.workspace.interactive.sim.adjust_load(5.0);
+    assert!(app.dirty_documents().contains(&StudioDoc::SimAnalysis));
+    let dev = &mut app.workspace.interactive.dev;
+    dev.scan_workspace(&forge_root)
+        .expect("scan synthetic forge");
+    dev.toggle_editing();
+    dev.insert_char('/');
+    assert!(app.dirty_documents().contains(&StudioDoc::DevWorkspace));
+    assert!(app.workspace.interactive.eda.toggle_trace(4, 3));
+    assert!(app.dirty_documents().contains(&StudioDoc::Eda));
+    let unsaved = app.unsaved_documents();
+    for label in ["Sim analysis", "Dev workspace", "EDA board"] {
+        assert!(unsaved.contains(&label), "{label} missing from {unsaved:?}");
+    }
+
+    app.save_project_as(&path).expect("save project");
+    assert_project_saved_but_dev_source(&app);
+
+    // Each studio re-dirties on its own edit, and saving clears it again.
+    app.workspace.interactive.sim.adjust_stiffness(10.0);
+    assert_eq!(app.dirty_documents(), [StudioDoc::SimAnalysis]);
+    app.save_project().expect("resave sim");
+    assert_project_saved_but_dev_source(&app);
+
+    app.workspace.interactive.dev.insert_char('/');
+    assert_eq!(app.dirty_documents(), [StudioDoc::DevWorkspace]);
+    app.save_project().expect("resave dev");
+    assert_project_saved_but_dev_source(&app);
+
+    app.workspace.interactive.eda.toggle_layer();
+    assert!(app.workspace.interactive.eda.toggle_trace(5, 3));
+    assert_eq!(app.dirty_documents(), [StudioDoc::Eda]);
+    app.save_project().expect("resave eda copper");
+    assert_project_saved_but_dev_source(&app);
+
+    app.set_eda_board_doc(Some(
+        EdaBoardDocument::reference_regulator_sensor_board().expect("reference board"),
+    ));
+    assert_eq!(app.dirty_documents(), [StudioDoc::Eda]);
+    app.save_project().expect("resave eda board");
+    assert_project_saved_but_dev_source(&app);
+    drop(app);
+
+    let mut reopened = DesktopStudioApp::new_cpu_preview();
+    reopened.open_project(&path).expect("open saved project");
+    assert_project_saved_but_dev_source(&reopened);
+    assert!(reopened.eda_board_doc().is_some());
+    assert!(reopened.workspace.interactive.dev.dirty);
 }
 
 #[test]

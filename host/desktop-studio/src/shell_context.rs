@@ -138,11 +138,12 @@ impl DesktopStudioApp {
             if studio == StudioId::Media {
                 self.evaluate_live_timeline();
             }
-            if studio == StudioId::DevSelfHost
-                && self.workspace.interactive.dev.crates.is_empty()
-                && let Err(error) = self.scan_dev_workspace()
-            {
-                self.mode_status = error;
+            if studio == StudioId::DevSelfHost && self.workspace.interactive.dev.crates.is_empty() {
+                let was_clean = self.dev_workspace_clean();
+                match self.scan_dev_workspace() {
+                    Ok(_) => self.rebaseline_dev_workspace_if(was_clean),
+                    Err(error) => self.mode_status = error,
+                }
             }
             if studio == StudioId::SimAnalysis
                 && let Err(error) = crate::capability_pipeline::providers::simulation::preview_solid(
