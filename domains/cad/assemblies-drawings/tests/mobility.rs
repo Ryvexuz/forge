@@ -1112,6 +1112,187 @@ fn far_planar_joint_with_second_link_keeps_constraints() {
     }
 }
 
+/// Largest row-normalized residual `|row · v| / |row|` over the free motions
+/// and every Jacobian row, and the largest `|b_i · b_j - δ_ij|`. The row is
+/// scaled by its largest entry first so huge moments cannot overflow.
+fn row_residual_and_orthogonality(m: &Mechanism) -> (f64, f64) {
+    let jac = m.constraint_jacobian().unwrap();
+    let stacked: Vec<Vec<f64>> = m
+        .free_motions()
+        .unwrap()
+        .iter()
+        .map(|fm| {
+            jac.bodies
+                .iter()
+                .flat_map(|id| fm[id].iter().copied())
+                .collect()
+        })
+        .collect();
+    let mut residual = 0.0_f64;
+    for row in &jac.rows {
+        let n = norm(row);
+        if n == 0.0 {
+            continue;
+        }
+        let top = row.iter().fold(0.0_f64, |a, x| a.max(x.abs()));
+        for v in &stacked {
+            let r: f64 = row.iter().zip(v).map(|(a, b)| (a / top) * b).sum();
+            residual = residual.max(r.abs() * top / n);
+        }
+    }
+    let mut orth = 0.0_f64;
+    for (i, a) in stacked.iter().enumerate() {
+        for (k, b) in stacked.iter().enumerate() {
+            let d: f64 = a.iter().zip(b).map(|(x, y)| x * y).sum();
+            orth = orth.max((d - if i == k { 1.0 } else { 0.0 }).abs());
+        }
+    }
+    (residual, orth)
+}
+
+/// `t` equals `expected` up to an overall sign (the sign convention picks
+/// between tied entries by rounding).
+fn assert_twist_up_to_sign(t: [f64; 6], expected: [f64; 6], label: &str) {
+    let sign = if t.iter().zip(&expected).map(|(a, b)| a * b).sum::<f64>() < 0.0 {
+        -1.0
+    } else {
+        1.0
+    };
+    for k in 0..6 {
+        assert!((sign * t[k] - expected[k]).abs() < 1e-12, "{label}: {t:?}");
+    }
+}
+
+#[test]
+fn far_planar_with_near_joint_on_same_body_keeps_linear_velocity() {
+    // HR-G2304-R5: one global moment scale from the Planar origin at 1e14
+    // treated the genuine O(1) linear velocity of the rotation about the
+    // near axis as rounding residue (max |J v| = 1.0).
+    for near in [
+        rev(0, 1, [0.0, 1.0, 0.0], X),
+        sph(0, 1, [0.0, 1.0, 0.0], X),
+        Joint::new(JointKind::Cylindrical, 0, 1, [0.0, 1.0, 0.0], X),
+    ] {
+        let m = mech(&[0], &[1], &[planar(0, 1, [1e14, 0.0, 0.0], X), near]);
+        let motions = world_basis(&m, 1);
+        let residual = max_abs_residual(&m);
+        assert!(residual < 1e-12, "{:?}: max |J v| {residual}", near.kind);
+        // Rotation about x through (0, 1, 0): v_0 = -x × (0, 1, 0) = -z.
+        let t = motions[0][&1];
+        let s = 0.5_f64.sqrt();
+        let expected = [-s, 0.0, 0.0, 0.0, 0.0, s];
+        assert_twist_up_to_sign(t, expected, &format!("{:?}", near.kind));
+    }
+}
+
+#[test]
+fn far_planar_with_near_joint_on_second_body_keeps_linear_velocity() {
+    // HR-G2304-R5: max |J v| was 1.0 (Revolute) and 0.98 (Spherical).
+    for (near, dof) in [
+        (rev(1, 2, [1.0, 0.0, 0.0], Z), 4),
+        (sph(1, 2, [1.0, 0.0, 0.0], Z), 6),
+    ] {
+        let m = mech(&[0], &[1, 2], &[planar(0, 1, [1e14, 0.0, 0.0], X), near]);
+        world_basis(&m, dof);
+        let residual = max_abs_residual(&m);
+        assert!(residual < 1e-12, "{:?}: max |J v| {residual}", near.kind);
+    }
+}
+
+#[test]
+fn far_fixed_link_does_not_rescale_disconnected_hinge() {
+    // HR-G2304-R5: body 2 rotated about the world origin instead of its
+    // hinge at (1, 0, 0) (row-normalized residual 1.0 from 1e13).
+    for x in [1e13, 1e14, 1e200] {
+        let m = mech(
+            &[0],
+            &[1, 2],
+            &[fixed(0, 1, [x, 0.0, 0.0], X), rev(0, 2, [1.0, 0.0, 0.0], Z)],
+        );
+        let motions = world_basis(&m, 1);
+        let (residual, orth) = row_residual_and_orthogonality(&m);
+        assert!(residual < 1e-12 && orth < 1e-12, "x {x}: {residual} {orth}");
+        // Rotation about z through (1, 0, 0): v_0 = -z × (1, 0, 0) = -y.
+        let s = 0.5_f64.sqrt();
+        let expected = [0.0, 0.0, s, 0.0, -s, 0.0];
+        assert_twist_up_to_sign(motions[0][&2], expected, &format!("x {x}"));
+        assert_eq!(motions[0][&1], [0.0; 6], "x {x}");
+    }
+}
+
+/// Far joint origin `sc · (-0.2, 0.9, 0.7)` used by the HR-G2304-R5
+/// mixed-scale repros.
+fn far_origin(sc: f64) -> [f64; 3] {
+    [-0.2 * sc, 0.9 * sc, 0.7 * sc]
+}
+
+const MIXED_SCALES: [f64; 4] = [1e9, 1e12, 1e13, 1e14];
+
+fn assert_mixed_scale_basis(m: &Mechanism, dof: usize, label: &str) {
+    assert_eq!(analyze_huge(m).jacobian_dof, dof, "{label}");
+    let (residual, orth) = row_residual_and_orthogonality(m);
+    assert!(residual < 1e-12, "{label}: row-normalized |J v| {residual}");
+    assert!(orth < 1e-12, "{label}: orthonormality error {orth}");
+}
+
+#[test]
+fn far_and_near_disconnected_links_keep_orthonormal_basis() {
+    // HR-G2304-R5: one global σ made the near link's linear parts
+    // O(ε)-accurate only relative to the far link (max_orth up to 1.5e-4,
+    // row-normalized |J v| up to 1.17).
+    for sc in MIXED_SCALES {
+        let m = mech(
+            &[0],
+            &[1, 2, 3],
+            &[
+                sph(1, 2, far_origin(sc), X),
+                rev(0, 3, [0.6, -1.0, 0.2], [-0.6, -0.6, 0.7]),
+            ],
+        );
+        assert_mixed_scale_basis(&m, 10, &format!("Spherical + Revolute, sc {sc}"));
+
+        let m = mech(
+            &[0],
+            &[1, 2, 3],
+            &[
+                Joint::new(
+                    JointKind::Universal,
+                    1,
+                    2,
+                    far_origin(sc),
+                    [0.2587, 0.4131, -0.3131],
+                ),
+                Joint::new(
+                    JointKind::Cylindrical,
+                    0,
+                    3,
+                    [0.5966, -0.9991, -0.0145],
+                    [-0.5981, -0.6173, 0.7398],
+                ),
+            ],
+        );
+        assert_mixed_scale_basis(&m, 10, &format!("Universal + Cylindrical, sc {sc}"));
+    }
+}
+
+#[test]
+fn near_hinge_carrying_far_spherical_keeps_orthonormal_basis() {
+    // HR-G2304-R5: O(ε) leakage of the far rows into the hinge rotation was
+    // magnified by σ (row-normalized |J v| 1.2e-7 at 1e10, 9.9e-5 at 1e12,
+    // 0.83 from 1e13).
+    for sc in [1e9, 1e10, 1e12, 1e13, 1e14] {
+        let m = mech(
+            &[0],
+            &[1, 2],
+            &[
+                rev(0, 1, [0.6, -1.0, 0.2], [-0.6, -0.6, 0.7]),
+                sph(1, 2, far_origin(sc), X),
+            ],
+        );
+        assert_mixed_scale_basis(&m, 4, &format!("Revolute + Spherical, sc {sc}"));
+    }
+}
+
 #[test]
 fn multiple_grounded_bodies_merge_into_ground() {
     // A revolute between two grounded bodies only adds redundant rows; the

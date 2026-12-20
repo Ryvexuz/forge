@@ -18,8 +18,10 @@
 //! `[m; f]`, so `row · T = f · v + m · ω` (the reciprocal product).
 //!
 //! [`Mechanism::constraint_jacobian`] uses the world origin as the velocity
-//! reference point. The rank and null-space analysis instead works in an
-//! analysis frame: velocities are referred to the centroid `p_ref` of the
+//! reference point. The rank and null-space analysis splits the ungrounded
+//! bodies into connected components (bodies linked directly by joints),
+//! which share no unknowns or rows, and works on each in its own analysis
+//! frame: velocities are referred to the centroid `p_ref` of the
 //! joint origins and lengths are measured in units of `L`, the power of two
 //! nearest below the largest joint-origin distance from `p_ref` on any axis
 //! (`L = 1` when that distance is at most 1, so sub-unit rounding noise is
@@ -30,7 +32,7 @@
 //! unit force and couple rows wherever the mechanism sits and whatever its
 //! size.
 //!
-//! [`Mechanism::free_motions`] does not map the analysis-frame vectors
+//! [`Mechanism::free_motions`] (again per component) does not map the analysis-frame vectors
 //! one by one: dividing `ω'` by `L` would magnify their `O(ε)` rounding in
 //! `v_ref` by `L`, and shifting by `ω × p_ref` would swamp small differences
 //! between them. It builds the world-origin basis from the structure of
@@ -42,8 +44,10 @@
 //!   the analysis-frame null space;
 //! * each rotation's linear part is solved from the world-origin Jacobian
 //!   (moment arms scaled by a power of two), orthogonal to the
-//!   translations, and a one-sided Jacobi SVD of those linear parts makes
-//!   the rotational vectors orthogonal in world units without cancellation.
+//!   translations; a one-sided Jacobi SVD of those linear parts grades the
+//!   rotations by scale, each linear part is re-solved from its final
+//!   direction, and Gram–Schmidt in world units, largest linear part first,
+//!   makes the rotational vectors orthonormal without cancellation.
 //!
 //! The numeric rank comes from a column-pivoted Householder QR of `Jᵀ` with a
 //! relative tolerance of `1e-10 · ‖J‖_F`. `Jᵀ` is scaled by its largest
@@ -82,9 +86,11 @@ pub const RANK_RTOL: f64 = 1e-10;
 /// Axes shorter than this are rejected as zero-length.
 const MIN_AXIS_NORM: f64 = 1e-12;
 
-/// A free rotation whose world-origin constraint residual with zero linear
-/// velocity is at most this fraction of the largest scaled moment entry is
-/// returned with `v = 0`: its computed linear part is rounding residue.
+/// A free rotation `ω` whose moment `m_i · ω` is at most this fraction of
+/// `|m_i|` in every constraint row `i` is returned with `v = 0`: its
+/// computed linear part is rounding residue. Each row is judged against its
+/// own moment, so a far joint never hides the genuine velocity of a near
+/// one.
 const ZERO_VELOCITY_RTOL: f64 = 1e-13;
 
 /// Sweep limit for the one-sided Jacobi SVD (it converges in far fewer).
@@ -349,97 +355,122 @@ impl Mechanism {
         Ok(())
     }
 
-    /// Assemble the constraint Jacobian at the current pose, with twists
-    /// referred to the world origin.
-    pub fn constraint_jacobian(&self) -> Result<ConstraintJacobian, MobilityError> {
-        self.assemble(&self.canonical_joints(), [0.0; 3], 1.0)
-    }
-
-    /// Assemble the Jacobian with twists referred to the point `reference`
-    /// and lengths measured in units of `length`.
-    fn assemble(
-        &self,
-        joints: &[Joint],
-        reference: [f64; 3],
-        length: f64,
-    ) -> Result<ConstraintJacobian, MobilityError> {
-        self.validate()?;
-        let free: Vec<BodyId> = self
-            .bodies
+    /// Ungrounded body ids in ascending order (the Jacobian body order).
+    fn free_bodies(&self) -> Vec<BodyId> {
+        self.bodies
             .values()
             .filter(|b| !b.grounded)
             .map(|b| b.id)
-            .collect();
-        let column_of: BTreeMap<BodyId, usize> = free
-            .iter()
-            .enumerate()
-            .map(|(k, &id)| (id, 6 * k))
-            .collect();
-        let cols = 6 * free.len();
-
-        let mut rows = Vec::new();
-        for joint in joints {
-            for wrench in constraint_wrenches(joint, reference, length) {
-                let mut row = vec![0.0; cols];
-                if let Some(&c) = column_of.get(&joint.b) {
-                    row[c..c + 6].copy_from_slice(&wrench);
-                }
-                if let Some(&c) = column_of.get(&joint.a) {
-                    for (dst, w) in row[c..c + 6].iter_mut().zip(wrench) {
-                        *dst = -w;
-                    }
-                }
-                rows.push(row);
-            }
-        }
-        if rows.iter().flatten().any(|x| !x.is_finite()) {
-            return Err(MobilityError::NonFiniteJacobian);
-        }
-        Ok(ConstraintJacobian { bodies: free, rows })
+            .collect()
     }
 
-    /// Rank and null space of the Jacobian in the analysis frame. The
-    /// world-origin Jacobian must also be finite so that
+    /// Assemble the constraint Jacobian at the current pose, with twists
+    /// referred to the world origin.
+    pub fn constraint_jacobian(&self) -> Result<ConstraintJacobian, MobilityError> {
+        self.validate()?;
+        assemble(&self.canonical_joints(), &self.free_bodies(), [0.0; 3], 1.0)
+    }
+
+    /// The connected components of the ungrounded bodies, where two bodies
+    /// are connected when a joint links them directly. Joints to ground
+    /// belong to the component of their free body; joints between two
+    /// grounded bodies belong to none (their rows are zero). Components are
+    /// ordered by their smallest body id and keep `joints`' order.
+    fn components(&self, joints: &[Joint]) -> Vec<Component> {
+        let free = self.free_bodies();
+        let index: BTreeMap<BodyId, usize> =
+            free.iter().enumerate().map(|(k, &id)| (id, k)).collect();
+        let mut parent: Vec<usize> = (0..free.len()).collect();
+        fn root(parent: &mut [usize], mut k: usize) -> usize {
+            while parent[k] != k {
+                parent[k] = parent[parent[k]];
+                k = parent[k];
+            }
+            k
+        }
+        for j in joints {
+            if let (Some(&x), Some(&y)) = (index.get(&j.a), index.get(&j.b)) {
+                let (rx, ry) = (root(&mut parent, x), root(&mut parent, y));
+                parent[rx.max(ry)] = rx.min(ry);
+            }
+        }
+        let mut slot = BTreeMap::new();
+        let mut comps: Vec<Component> = Vec::new();
+        for (k, &id) in free.iter().enumerate() {
+            let r = root(&mut parent, k);
+            let c = *slot.entry(r).or_insert_with(|| {
+                comps.push(Component::default());
+                comps.len() - 1
+            });
+            comps[c].bodies.push(id);
+        }
+        for j in joints {
+            let end = index.get(&j.a).or_else(|| index.get(&j.b));
+            if let Some(&k) = end {
+                let r = root(&mut parent, k);
+                comps[slot[&r]].joints.push(*j);
+            }
+        }
+        comps
+    }
+
+    /// The world-origin Jacobian (which must be finite, so that
     /// [`Self::constraint_jacobian`] and [`Self::free_motions`] agree on
-    /// which mechanisms are valid.
+    /// which mechanisms are valid), and the rank and null space of every
+    /// connected component in its own analysis frame.
+    ///
+    /// Components share no unknowns and no rows, so the rank is the sum of
+    /// their ranks and the null space is the direct sum of theirs. Analyzing
+    /// each one on its own keeps a far or large component from setting the
+    /// length unit, and with it the rounding level, of a near or small one.
     fn decompose(&self) -> Result<Decomposition, MobilityError> {
+        self.validate()?;
         let joints = self.canonical_joints();
-        self.assemble(&joints, [0.0; 3], 1.0)?;
-        let (reference, length) = analysis_frame(&joints)?;
-        let jac = self.assemble(&joints, reference, length)?;
-        let (rank, null) = rank_and_null_space(&jac);
-        Ok(Decomposition {
-            joints,
-            jac,
-            rank,
-            null,
-        })
+        let jac = assemble(&joints, &self.free_bodies(), [0.0; 3], 1.0)?;
+        let mut parts = Vec::new();
+        for component in self.components(&joints) {
+            let (reference, length) = analysis_frame(&component.joints)?;
+            let local = assemble(&component.joints, &component.bodies, reference, length)?;
+            let (rank, null) = rank_and_null_space(&local);
+            parts.push(Part {
+                component,
+                rank,
+                null,
+            });
+        }
+        Ok(Decomposition { jac, parts })
     }
 
     /// Run the Grübler and Jacobian mobility analysis.
     pub fn analyze(&self) -> Result<MobilityReport, MobilityError> {
-        let Decomposition {
-            jac, rank, null, ..
-        } = self.decompose()?;
+        let Decomposition { jac, parts } = self.decompose()?;
         let coordinates = jac.cols();
         let constraint_rows = jac.rows.len();
         let gruebler_dof = to_i64(coordinates) - to_i64(constraint_rows);
+        let rank: usize = parts.iter().map(|p| p.rank).sum();
 
-        let underconstrained_bodies = jac
-            .bodies
+        let mut underconstrained_bodies: Vec<BodyId> = parts
             .iter()
-            .enumerate()
-            .filter(|(k, _)| {
-                // The analysis-frame basis is orthonormal; a body's block is
-                // non-zero exactly when its world-origin twist is.
-                let block = scaled_norm(
-                    null.iter()
-                        .flat_map(|v| v[6 * k..6 * k + 6].iter().copied()),
-                );
-                block > 1e-8
+            .flat_map(|p| {
+                p.component
+                    .bodies
+                    .iter()
+                    .enumerate()
+                    .filter(|(k, _)| {
+                        // The analysis-frame basis is orthonormal; a body's
+                        // block is non-zero exactly when its world-origin
+                        // twist is.
+                        let block = scaled_norm(
+                            p.null
+                                .iter()
+                                .flat_map(|v| v[6 * k..6 * k + 6].iter().copied()),
+                        );
+                        block > 1e-8
+                    })
+                    .map(|(_, &id)| id)
             })
-            .map(|(_, &id)| id)
             .collect();
+        underconstrained_bodies.sort_unstable();
 
         let redundant_constraints = constraint_rows - rank;
         Ok(MobilityReport {
@@ -458,122 +489,209 @@ impl Mechanism {
     /// the constraint Jacobian). Each basis vector maps every ungrounded body
     /// to its twist `[ωx, ωy, ωz, vx, vy, vz]`; the twist's linear part is
     /// the velocity of the body point at the world origin.
+    ///
+    /// Vectors are grouped by connected component (ordered by smallest body
+    /// id); bodies outside a vector's component have a zero twist.
     pub fn free_motions(&self) -> Result<Vec<FreeMotion>, MobilityError> {
-        let Decomposition {
-            joints, jac, null, ..
-        } = self.decompose()?;
-        Ok(self
-            .world_basis(&joints, &null)?
-            .into_iter()
-            .map(|v| {
-                jac.bodies
-                    .iter()
-                    .enumerate()
-                    .map(|(k, &id)| {
-                        let mut t = [0.0; 6];
-                        t.copy_from_slice(&v[6 * k..6 * k + 6]);
-                        (id, t)
-                    })
-                    .collect()
-            })
-            .collect())
-    }
-
-    /// Orthonormal world-origin basis of the null space spanned by the
-    /// analysis-frame basis `null` (twists `[L ω; v_ref]`).
-    ///
-    /// The null space splits into pure translations `[0; t]` with
-    /// `J_v t = 0`, and one rotation per direction `ω` of the projection of
-    /// the null space onto the `ω` coordinates, paired with the linear part
-    /// `v = -J_v⁺ J_ω ω` that is orthogonal to the translations. Both are
-    /// computed in world units, so no `O(ε)` analysis-frame rounding is
-    /// rescaled by `L` or shifted by `ω × p_ref`:
-    ///
-    /// * the translations are trailing columns of the orthogonal factor of
-    ///   a pivoted QR of `J_vᵀ` (unit force directions in every frame);
-    /// * the rotation directions `W` come from a pivoted QR of the `ω` rows
-    ///   of `null`, which are `O(1)` there;
-    /// * the linear parts `A = -J_v⁺ J_ω W` are solved from the world
-    ///   Jacobian with its moment arms divided by a power of two `σ`, which
-    ///   makes the world twists `[W; σ A]`.
-    ///
-    /// A one-sided Jacobi SVD `A V = U Σ` then gives the columns
-    /// `[W v_j; σ_j u_j]`, which are mutually orthogonal because both `W V`
-    /// and `U` are, and orthogonal to the translations because `A` lies in
-    /// the row space of `J_v`. Each is normalized on its own, so huge or
-    /// tiny `σ_j` cannot cancel against another vector.
-    fn world_basis(
-        &self,
-        joints: &[Joint],
-        null: &[Vec<f64>],
-    ) -> Result<Vec<Vec<f64>>, MobilityError> {
-        let dof = null.len();
-        // Moment arms `p / σ` have components below 2, so `J_s` and every
-        // product with a unit vector stay finite.
-        let extent = joints
-            .iter()
-            .flat_map(|j| j.origin)
-            .fold(0.0_f64, |acc, c| acc.max(c.abs()));
-        let sigma = power_of_two_below(extent);
-        let jac = self.assemble(joints, [0.0; 3], sigma)?;
-        let n3 = 3 * jac.bodies.len();
-        let omega_rows: Vec<Vec<f64>> = jac.rows.iter().map(|r| half(r, 0)).collect();
-        let force_rows: Vec<Vec<f64>> = jac.rows.iter().map(|r| half(r, 3)).collect();
-
-        // Forces have unit entries: no prescaling needed.
-        let tol = RANK_RTOL * scaled_norm(force_rows.iter().flatten().copied());
-        let forces = pivoted_qr(force_rows, n3, tol, usize::MAX);
-        let translations_of_jv = n3 - forces.steps;
-        // In exact arithmetic `translations_of_jv <= dof <= translations_of_jv + n3`;
-        // clamp so that rounding can never change the basis size.
-        let rotations = (dof - translations_of_jv.min(dof)).min(n3);
-        let translations = dof - rotations;
-        let solve_rank = forces.steps.min(n3 - translations);
-
-        let omega_cols: Vec<Vec<f64>> = null.iter().map(|v| half(v, 0)).collect();
-        let dirs = pivoted_qr(omega_cols, n3, -1.0, rotations);
-        let mut w: Vec<Vec<f64>> = (0..rotations).map(|c| column(&dirs.q, c)).collect();
-        let mut a: Vec<Vec<f64>> = w
-            .iter()
-            .map(|wj| {
-                let b: Vec<f64> = omega_rows.iter().map(|row| dot_n(row, wj)).collect();
-                forces.solve_rows(&b, solve_rank)
-            })
-            .collect();
-        jacobi_orthogonalize(&mut a, &mut w);
-
-        let moment_max = omega_rows
-            .iter()
-            .flatten()
-            .fold(0.0_f64, |acc, x| acc.max(x.abs()));
-        let mut basis = Vec::with_capacity(dof);
-        for (wj, aj) in w.iter().zip(&mut a) {
-            let residual = omega_rows
-                .iter()
-                .fold(0.0_f64, |acc, row| acc.max(dot_n(row, wj).abs()));
-            if residual <= ZERO_VELOCITY_RTOL * moment_max {
-                aj.fill(0.0);
+        let Decomposition { jac, parts } = self.decompose()?;
+        let mut motions = Vec::new();
+        for part in &parts {
+            let bodies = &part.component.bodies;
+            for v in world_basis(&part.component.joints, bodies, &part.null)? {
+                let mut fm: FreeMotion = jac.bodies.iter().map(|&id| (id, [0.0; 6])).collect();
+                for (&id, t) in bodies.iter().zip(v.as_chunks::<6>().0) {
+                    fm.insert(id, *t);
+                }
+                motions.push(fm);
             }
-            basis.push(world_twist(wj, aj, sigma));
         }
-        let zero = vec![0.0; n3];
-        for c in n3 - translations..n3 {
-            basis.push(interleave(&zero, &column(&forces.q, c)));
-        }
-        for v in &mut basis {
-            apply_sign_convention(v);
-        }
-        Ok(basis)
+        Ok(motions)
     }
 }
 
-/// Canonical joints, and the Jacobian, rank and null-space basis in the
-/// analysis frame.
-struct Decomposition {
+/// Ungrounded bodies linked by joints, with every joint that constrains one
+/// of them (in canonical order).
+#[derive(Debug, Default)]
+struct Component {
+    bodies: Vec<BodyId>,
     joints: Vec<Joint>,
-    jac: ConstraintJacobian,
+}
+
+/// A component with the rank and null-space basis of its Jacobian in its
+/// analysis frame.
+struct Part {
+    component: Component,
     rank: usize,
     null: Vec<Vec<f64>>,
+}
+
+/// The world-origin Jacobian of the whole mechanism and its components.
+struct Decomposition {
+    jac: ConstraintJacobian,
+    parts: Vec<Part>,
+}
+
+/// Assemble the Jacobian of `joints` over the unknown twists of the `free`
+/// bodies (ascending ids), with twists referred to the point `reference`
+/// and lengths measured in units of `length`. A joint with no free end
+/// gives zero rows.
+fn assemble(
+    joints: &[Joint],
+    free: &[BodyId],
+    reference: [f64; 3],
+    length: f64,
+) -> Result<ConstraintJacobian, MobilityError> {
+    let column_of: BTreeMap<BodyId, usize> = free
+        .iter()
+        .enumerate()
+        .map(|(k, &id)| (id, 6 * k))
+        .collect();
+    let cols = 6 * free.len();
+
+    let mut rows = Vec::new();
+    for joint in joints {
+        for wrench in constraint_wrenches(joint, reference, length) {
+            let mut row = vec![0.0; cols];
+            if let Some(&c) = column_of.get(&joint.b) {
+                row[c..c + 6].copy_from_slice(&wrench);
+            }
+            if let Some(&c) = column_of.get(&joint.a) {
+                for (dst, w) in row[c..c + 6].iter_mut().zip(wrench) {
+                    *dst = -w;
+                }
+            }
+            rows.push(row);
+        }
+    }
+    if rows.iter().flatten().any(|x| !x.is_finite()) {
+        return Err(MobilityError::NonFiniteJacobian);
+    }
+    Ok(ConstraintJacobian {
+        bodies: free.to_vec(),
+        rows,
+    })
+}
+
+/// Orthonormal world-origin basis of one connected component's null space,
+/// spanned by the analysis-frame basis `null` (twists `[L ω; v_ref]` of the
+/// component's `bodies`).
+///
+/// The null space splits into pure translations `[0; t]` with
+/// `J_v t = 0`, and one rotation per direction `ω` of the projection of
+/// the null space onto the `ω` coordinates, paired with the linear part
+/// `v = -J_v⁺ J_ω ω` that is orthogonal to the translations. Both are
+/// computed in world units, so no `O(ε)` analysis-frame rounding is
+/// rescaled by `L` or shifted by `ω × p_ref`:
+///
+/// * the translations are trailing columns of the orthogonal factor of
+///   a pivoted QR of `J_vᵀ` (unit force directions in every frame);
+/// * the rotation directions `W` come from a pivoted QR of the `ω` rows
+///   of `null`, which are `O(1)` there;
+/// * the linear parts `A = -J_v⁺ J_ω W` are solved from the world
+///   Jacobian with its moment arms divided by a power of two `σ`, which
+///   makes the world twists `[W; σ A]`.
+///
+/// A one-sided Jacobi SVD `A V = U Σ` grades the directions `W V` by the
+/// size of their linear parts, so that rotations about far axes (large
+/// `|a_j|`) and about near ones (small `|a_j|`) no longer mix. The rotation
+/// also rounds each column by `ε` times the largest one, so each linear part
+/// is then solved again from its own final direction: `[w_j; σ a_j]` is a
+/// null vector to working precision whatever its scale. A direction whose
+/// moment `m_i · w_j` is within rounding of `0` in every row (relative to
+/// that row's own moment) has `a_j = 0` exactly.
+///
+/// The direction errors of `O(ε)` that the re-solve turns into components
+/// along the far rotations are removed by modified Gram–Schmidt in world
+/// units, in decreasing order of `|a_j|` after the translations: each
+/// vector is only corrected by earlier vectors whose `ω` is smaller, so the
+/// relative accuracy of tiny far-rotation `ω` and the exact `ω = 0` of the
+/// translations are kept. Within one component this holds while the
+/// pollution `ε σ` of a near rotation stays below about `1 / ε`, i.e. for
+/// components spanning up to roughly `1e20` units; beyond that a near
+/// rotation chained to a far joint needs its `ω` exact to `ε / σ`, which a
+/// dense absolute-coordinate basis cannot provide.
+fn world_basis(
+    joints: &[Joint],
+    bodies: &[BodyId],
+    null: &[Vec<f64>],
+) -> Result<Vec<Vec<f64>>, MobilityError> {
+    let dof = null.len();
+    // Moment arms `p / σ` have components below 2, so `J_s` and every
+    // product with a unit vector stay finite.
+    let extent = joints
+        .iter()
+        .flat_map(|j| j.origin)
+        .fold(0.0_f64, |acc, c| acc.max(c.abs()));
+    let sigma = power_of_two_below(extent);
+    let jac = assemble(joints, bodies, [0.0; 3], sigma)?;
+    let n3 = 3 * bodies.len();
+    let omega_rows: Vec<Vec<f64>> = jac.rows.iter().map(|r| half(r, 0)).collect();
+    let moment_norms: Vec<f64> = omega_rows
+        .iter()
+        .map(|r| scaled_norm(r.iter().copied()))
+        .collect();
+    let force_rows: Vec<Vec<f64>> = jac.rows.iter().map(|r| half(r, 3)).collect();
+
+    // Forces have unit entries: no prescaling needed.
+    let tol = RANK_RTOL * scaled_norm(force_rows.iter().flatten().copied());
+    let forces = pivoted_qr(force_rows, n3, tol, usize::MAX);
+    let translations_of_jv = n3 - forces.steps;
+    // In exact arithmetic `translations_of_jv <= dof <= translations_of_jv + n3`;
+    // clamp so that rounding can never change the basis size.
+    let rotations = (dof - translations_of_jv.min(dof)).min(n3);
+    let translations = dof - rotations;
+    let solve_rank = forces.steps.min(n3 - translations);
+    let linear_part = |wj: &[f64]| -> Vec<f64> {
+        let b: Vec<f64> = omega_rows.iter().map(|row| dot_n(row, wj)).collect();
+        let noise = b
+            .iter()
+            .zip(&moment_norms)
+            .all(|(bi, mi)| bi.abs() <= ZERO_VELOCITY_RTOL * mi);
+        if noise {
+            vec![0.0; n3]
+        } else {
+            forces.solve_rows(&b, solve_rank)
+        }
+    };
+
+    let omega_cols: Vec<Vec<f64>> = null.iter().map(|v| half(v, 0)).collect();
+    let dirs = pivoted_qr(omega_cols, n3, -1.0, rotations);
+    let mut w: Vec<Vec<f64>> = (0..rotations).map(|c| column(&dirs.q, c)).collect();
+    let mut a: Vec<Vec<f64>> = w.iter().map(|wj| linear_part(wj)).collect();
+    jacobi_orthogonalize(&mut a, &mut w);
+    let mut graded: Vec<(f64, Vec<f64>)> = w
+        .iter()
+        .map(|wj| {
+            let aj = linear_part(wj);
+            (scaled_norm(aj.iter().copied()), world_twist(wj, &aj, sigma))
+        })
+        .collect();
+    // Stable, so equal scales keep the Jacobi order.
+    graded.sort_by(|x, y| y.0.total_cmp(&x.0));
+
+    let zero = vec![0.0; n3];
+    let mut basis: Vec<Vec<f64>> = (n3 - translations..n3)
+        .map(|c| interleave(&zero, &column(&forces.q, c)))
+        .collect();
+    for (_, mut t) in graded {
+        // Twice is enough (Kahan–Parlett): the corrections are tiny.
+        for _ in 0..2 {
+            for prev in &basis {
+                let c = dot_n(&t, prev);
+                for (x, p) in t.iter_mut().zip(prev) {
+                    *x -= c * p;
+                }
+            }
+        }
+        normalize_in_place(&mut t);
+        basis.push(t);
+    }
+    // Rotations first, then translations.
+    basis.rotate_left(translations);
+    for v in &mut basis {
+        apply_sign_convention(v);
+    }
+    Ok(basis)
 }
 
 fn to_i64(n: usize) -> i64 {
