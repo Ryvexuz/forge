@@ -6,6 +6,7 @@ mod coupled;
 pub mod fin_efficiency;
 pub mod joule;
 mod msh_study;
+pub mod slab_transient;
 pub mod solver;
 mod thermal_box;
 pub mod thermal_network;
