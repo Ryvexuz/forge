@@ -14,7 +14,7 @@
 //! without changing anything, when the session has moved on.
 
 use std::collections::BTreeSet;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use agent_api::mcp::json_obj;
 use agent_api::{JsonValue, PermissionScope};
@@ -90,7 +90,6 @@ pub struct PanelSnapshot {
 /// The studio-side owner of one agent modeling session.
 pub struct AgentModelBridge {
     server: McpServer,
-    out_root: Option<PathBuf>,
 }
 
 impl AgentModelBridge {
@@ -109,11 +108,13 @@ impl AgentModelBridge {
         let cfg = ServerConfig {
             scopes,
             deny: BTreeSet::new(),
-            out_root: out_root.clone(),
+            out_root,
+            // `<out>/agent-model/` is created only right before a validated write, never for a
+            // refused, stale or failing call, and is refused if it is a symlink.
+            create_out_root: true,
         };
         Self {
             server: McpServer::new(session, cfg),
-            out_root,
         }
     }
 
@@ -140,31 +141,16 @@ impl AgentModelBridge {
                 "method_not_found",
             ));
         };
-        if self.writes(tool, args)
-            && let Some(root) = &self.out_root
-        {
-            // The studio root itself must already be usable; only our subdirectory is created.
-            let parent_ok = root.parent().is_some_and(Path::is_dir);
-            if parent_ok {
-                std::fs::create_dir_all(root).map_err(|e| {
-                    ToolError::Tool(
-                        agent_model::ModelError::new(
-                            agent_model::ErrorCode::ExportError,
-                            format!("cannot create {}: {e}", root.display()),
-                        )
-                        .to_json(false),
-                    )
-                })?;
-            }
-        }
         self.server.call_tool(tool, args)
     }
 
-    /// Whether a call may write files (export, or eval with `preview` / `out`).
-    fn writes(&self, tool: &str, args: &JsonValue) -> bool {
-        match tool {
-            "export" => true,
-            "eval" => {
+    /// Whether a bridged call may write files (`model.export`, or `model.eval` with
+    /// `preview: true` / a non-empty `out`). The studio gate must also authorize
+    /// [`TOOL_EXPORT`] for such calls, so `--deny model.export` covers fused writes.
+    pub fn writes_files(name: &str, args: &JsonValue) -> bool {
+        match name {
+            TOOL_EXPORT => true,
+            TOOL_EVAL => {
                 args.get("preview").and_then(JsonValue::as_bool) == Some(true)
                     || args
                         .get("out")
@@ -334,6 +320,113 @@ mod tests {
         // The handoff is a copy: the session is unchanged.
         assert_eq!(b.rev(), 1);
         assert!(b.viewport_mesh("zz").is_err());
+    }
+
+    fn scratch(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("bs-am-bridge-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn entries(dir: &Path) -> Vec<String> {
+        let mut v: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        v.sort();
+        v
+    }
+
+    #[test]
+    fn out_subdir_is_created_only_for_a_validated_write() {
+        let out = scratch("lazy");
+        let sub = out.join(OUT_SUBDIR);
+        let mut b = AgentModelBridge::new(all_scopes(), Some(&out));
+        b.call(TOOL_EVAL, &args(r#"{"code":"a = box(10,10,10)"}"#))
+            .unwrap();
+        assert!(!sub.exists(), "a plain eval created {}", sub.display());
+        for (tool, a) in [
+            (
+                TOOL_EXPORT,
+                r#"{"part":"a","format":"stl","name":"../evil"}"#,
+            ),
+            (TOOL_EXPORT, r#"{"part":"zz","format":"stl"}"#),
+            (TOOL_EXPORT, r#"{"part":"a","format":"nope"}"#),
+            (
+                TOOL_EVAL,
+                r#"{"code":"b = box(1,1,1)","expected_rev":0,"preview":true}"#,
+            ),
+            (
+                TOOL_EVAL,
+                r#"{"code":"b = box(1,1,1)","expected_rev":0,"out":[{"part":"a","format":"stl"}]}"#,
+            ),
+            (TOOL_EVAL, r#"{"code":"b = box(1,1,","preview":true}"#),
+            (
+                TOOL_EVAL,
+                r#"{"code":"b = nope(1)","out":[{"part":"a","format":"stl"}]}"#,
+            ),
+            (
+                TOOL_EVAL,
+                r#"{"code":"b = box(1,1,1)","out":[{"part":"a","format":"stl","name":"../evil"}]}"#,
+            ),
+        ] {
+            assert!(b.call(tool, &args(a)).is_err(), "{tool} {a} ran");
+            assert!(!sub.exists(), "{tool} {a} created {}", sub.display());
+        }
+        assert_eq!(b.rev(), 1);
+        assert_eq!(entries(&out), Vec::<String>::new());
+        // A validated export creates the subdirectory and writes into it.
+        b.call(TOOL_EXPORT, &args(r#"{"part":"a","format":"stl"}"#))
+            .unwrap();
+        assert_eq!(entries(&sub), ["a.stl"]);
+        b.call(
+            TOOL_EVAL,
+            &args(r#"{"code":"b = box(1,1,1,at=(20,0,0))","preview":true}"#),
+        )
+        .unwrap();
+        assert_eq!(entries(&sub), ["a.stl", "preview.png"]);
+        let _ = std::fs::remove_dir_all(&out);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_or_non_directory_out_subdir_is_refused() {
+        let out = scratch("link");
+        let target = scratch("link-target");
+        std::os::unix::fs::symlink(&target, out.join(OUT_SUBDIR)).unwrap();
+        let mut b = AgentModelBridge::new(all_scopes(), Some(&out));
+        b.call(TOOL_EVAL, &args(r#"{"code":"a = box(10,10,10)"}"#))
+            .unwrap();
+        let writes = [
+            (TOOL_EXPORT, r#"{"part":"a","format":"stl"}"#),
+            (TOOL_EVAL, r#"{"code":"b = box(1,1,1)","preview":true}"#),
+            (
+                TOOL_EVAL,
+                r#"{"code":"b = box(1,1,1)","out":[{"part":"a","format":"stl"}]}"#,
+            ),
+        ];
+        for (tool, a) in writes {
+            let Err(ToolError::Tool(e)) = b.call(tool, &args(a)) else {
+                panic!("{tool} {a} was not refused");
+            };
+            assert_eq!(
+                e.get("code").and_then(JsonValue::as_str),
+                Some("path_rejected"),
+                "{e:?}"
+            );
+        }
+        assert_eq!(entries(&target), Vec::<String>::new());
+        assert_eq!(b.rev(), 1);
+        // A regular file in its place is refused the same way.
+        std::fs::remove_file(out.join(OUT_SUBDIR)).unwrap();
+        std::fs::write(out.join(OUT_SUBDIR), b"x").unwrap();
+        for (tool, a) in writes {
+            assert!(b.call(tool, &args(a)).is_err(), "{tool} {a} ran");
+        }
+        assert_eq!(std::fs::read(out.join(OUT_SUBDIR)).unwrap(), b"x");
+        let _ = std::fs::remove_dir_all(&out);
+        let _ = std::fs::remove_dir_all(&target);
     }
 
     #[test]

@@ -719,6 +719,14 @@ impl AgentStdioServer {
             .ok_or_else(|| invalid(format!("{name}: missing or unknown `op`")))?;
         let cost = usize::from(scope != PermissionScope::ReadOnly);
         self.authorize(&[name], scope, cost)?;
+        if name != agent_model_bridge::TOOL_EXPORT && AgentModelBridge::writes_files(name, args) {
+            // `model.eval` with `preview` / `out` writes files: `--deny model.export` covers it.
+            self.authorize(
+                &[agent_model_bridge::TOOL_EXPORT],
+                PermissionScope::SceneMutate,
+                0,
+            )?;
+        }
         let Some(bridge) = self.model.as_mut() else {
             return Err(Refusal::Rpc(
                 METHOD_NOT_FOUND,
@@ -1206,6 +1214,56 @@ mod tests {
             Some(POLICY_DENIED)
         );
         assert_eq!(b.model_bridge().unwrap().session().part_names(), ["a"]);
+    }
+
+    #[test]
+    fn deny_model_export_also_blocks_model_eval_file_writes() {
+        let out = std::env::temp_dir().join(format!("bs-agent-model-deny-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&out);
+        std::fs::create_dir_all(&out).unwrap();
+        let mut grant = AgentGrant {
+            out_dir: Some(out.clone()),
+            model_tools: true,
+            ..AgentGrant::default()
+        };
+        grant.scopes.insert(PermissionScope::SceneMutate);
+        grant
+            .budget
+            .denied_commands
+            .insert(agent_model_bridge::TOOL_EXPORT.into());
+        let mut s = AgentStdioServer::new(grant, false);
+        // A plain eval (no preview, no out) still runs.
+        let ok = call(&mut s, 1, "model.eval", r#"{"code":"a = box(10, 10, 10)"}"#);
+        assert!(ok.get("result").is_some(), "{ok:?}");
+        let empty_out = call(
+            &mut s,
+            2,
+            "model.eval",
+            r#"{"code":"c = box(1,1,1,at=(20,0,0))","out":[],"preview":false}"#,
+        );
+        assert!(empty_out.get("result").is_some(), "{empty_out:?}");
+        for (m, p) in [
+            ("model.export", r#"{"part":"a","format":"stl"}"#),
+            (
+                "model.eval",
+                r#"{"code":"b = box(1,1,1,at=(40,0,0))","preview":true}"#,
+            ),
+            (
+                "model.eval",
+                r#"{"code":"b = box(1,1,1,at=(40,0,0))","out":[{"part":"a","format":"stl"}]}"#,
+            ),
+        ] {
+            assert_eq!(
+                error_code(&call(&mut s, 3, m, p)),
+                Some(POLICY_DENIED),
+                "{m} {p}"
+            );
+        }
+        assert_eq!(s.model_bridge().unwrap().rev(), 2);
+        assert_eq!(s.commands_used(), 2);
+        assert!(!out.join(agent_model_bridge::OUT_SUBDIR).exists());
+        assert_eq!(std::fs::read_dir(&out).unwrap().count(), 0);
+        let _ = std::fs::remove_dir_all(&out);
     }
 
     #[test]

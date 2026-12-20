@@ -407,6 +407,7 @@ fn cmd_serve(opts: Opts, config: SessionConfig) -> i32 {
         scopes,
         deny: opts.deny,
         out_root: opts.out,
+        create_out_root: false,
     };
     let mut server = McpServer::new(ModelSession::new(config), cfg);
     match server.serve(std::io::stdin().lock(), std::io::stdout().lock()) {

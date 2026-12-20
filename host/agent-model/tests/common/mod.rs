@@ -84,6 +84,7 @@ impl Client {
             scopes: scopes.iter().copied().collect(),
             deny: Default::default(),
             out_root: out,
+            create_out_root: false,
         };
         Self {
             server: McpServer::new(session(backend), cfg),

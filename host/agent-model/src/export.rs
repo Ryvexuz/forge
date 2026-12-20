@@ -238,6 +238,30 @@ pub fn export_to(
     export_to_with(session, root, part, format, stem, &opts)
 }
 
+/// Exports `part`, asking `root` for the destination directory only after the stem is
+/// validated and the part encoded, so a refused or failing export touches no directory.
+pub fn export_with_root(
+    session: &ModelSession,
+    part: &str,
+    format: ExportFormat,
+    stem: Option<&str>,
+    opts: &ExportOptions,
+    root: impl FnOnce() -> Result<PathBuf, ModelError>,
+) -> Result<ExportRecord, ModelError> {
+    let default_stem = session
+        .part(part)
+        .and_then(|p| p.label.clone())
+        .unwrap_or_else(|| part.to_string());
+    let stem = stem.unwrap_or(&default_stem);
+    if !valid_label(stem) {
+        return Err(rejected(format!(
+            "export name `{stem}` is not a plain file stem"
+        )));
+    }
+    let bytes = export_bytes_with(session, part, format, opts)?;
+    write_record(&root()?, stem, format, &bytes)
+}
+
 /// [`export_to`] with explicit [`ExportOptions`].
 pub fn export_to_with(
     session: &ModelSession,
@@ -285,4 +309,20 @@ pub fn preview_to(
     sandboxed_path(root, stem, "png")?;
     let bytes = preview::session_png(session, &[], opts)?;
     write_record(root, stem, ExportFormat::Png, &bytes)
+}
+
+/// [`preview_to`] that asks `root` for the destination only once the sheet is rendered.
+pub fn preview_with_root(
+    session: &ModelSession,
+    stem: &str,
+    opts: &PreviewOptions,
+    root: impl FnOnce() -> Result<PathBuf, ModelError>,
+) -> Result<ExportRecord, ModelError> {
+    if !valid_label(stem) {
+        return Err(rejected(format!(
+            "export name `{stem}` is not a plain file stem"
+        )));
+    }
+    let bytes = preview::session_png(session, &[], opts)?;
+    write_record(&root()?, stem, ExportFormat::Png, &bytes)
 }

@@ -7,7 +7,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use agent_api::mcp::{
     INVALID_PARAMS, INVALID_REQUEST, METHOD_NOT_FOUND, PARSE_ERROR, json_obj,
@@ -17,7 +17,9 @@ use agent_api::{JsonValue, PermissionScope};
 
 use crate::error::{ErrorCode, ModelError};
 use crate::eval::valid_label;
-use crate::export::{ExportFormat, ExportOptions, export_to_with, parse_step_schema, preview_to};
+use crate::export::{
+    ExportFormat, ExportOptions, export_with_root, parse_step_schema, preview_with_root,
+};
 use crate::inspect::{InspectRequest, inspect};
 use crate::preview::{PreviewOptions, View, parse_views};
 use crate::session::{EvalOptions, ModelSession};
@@ -40,6 +42,10 @@ pub struct ServerConfig {
     pub scopes: BTreeSet<PermissionScope>,
     pub deny: BTreeSet<String>,
     pub out_root: Option<PathBuf>,
+    /// `out_root` is a subdirectory the server owns (e.g. the studio's `<out>/agent-model`):
+    /// it is created lazily, just before the first validated write, under an existing parent,
+    /// and a symlink or non-directory at that path is refused.
+    pub create_out_root: bool,
 }
 
 impl Default for ServerConfig {
@@ -48,6 +54,7 @@ impl Default for ServerConfig {
             scopes: BTreeSet::from([PermissionScope::ReadOnly]),
             deny: BTreeSet::new(),
             out_root: None,
+            create_out_root: false,
         }
     }
 }
@@ -491,6 +498,57 @@ impl McpServer {
         })
     }
 
+    /// Checks the export root (`create`: false) or makes it ready for a write (`create`: true,
+    /// which creates an owned root that does not exist yet). Never follows a symlinked owned root.
+    fn export_root(&self, create: bool) -> Result<PathBuf, ModelError> {
+        let root =
+            self.cfg.out_root.clone().ok_or_else(|| {
+                ModelError::new(ErrorCode::PathRejected, "no export root granted")
+            })?;
+        let not_dir = |what: &str| {
+            ModelError::new(
+                ErrorCode::PathRejected,
+                format!("export root {} is {what}", root.display()),
+            )
+            .with_hint("restart the server with --out pointing at a directory")
+        };
+        let unusable = |err: &dyn std::fmt::Display| {
+            ModelError::new(
+                ErrorCode::PathRejected,
+                format!("export root {} is unusable: {err}", root.display()),
+            )
+            .with_hint("create the directory or restart the server with a valid --out")
+        };
+        if self.cfg.create_out_root {
+            match std::fs::symlink_metadata(&root) {
+                Ok(m) if m.file_type().is_symlink() => return Err(not_dir("a symlink")),
+                Ok(m) if !m.is_dir() => return Err(not_dir("not a directory")),
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    if !root.parent().is_some_and(Path::is_dir) {
+                        return Err(unusable(&e));
+                    }
+                    if create {
+                        // `create_dir` (not `_all`) fails if anything appeared at the path.
+                        std::fs::create_dir(&root).map_err(|e| {
+                            ModelError::new(
+                                ErrorCode::ExportError,
+                                format!("cannot create {}: {e}", root.display()),
+                            )
+                        })?;
+                    }
+                    return Ok(root);
+                }
+                Err(e) => return Err(unusable(&e)),
+            }
+        }
+        match std::fs::canonicalize(&root) {
+            Ok(r) if r.is_dir() => Ok(root),
+            Ok(_) => Err(not_dir("not a directory")),
+            Err(e) => Err(unusable(&e)),
+        }
+    }
+
     /// Mutable access for embedders (e.g. the desktop-studio bridge).
     pub fn session_mut(&mut self) -> &mut ModelSession {
         &mut self.session
@@ -549,9 +607,12 @@ impl McpServer {
                 if preview {
                     // Same checks as a fused export, before anything commits.
                     self.authorize("export", PermissionScope::SceneMutate)?;
-                    let root = self.out_root()?;
-                    crate::export::sandboxed_path(&root, PREVIEW_STEM, "png")
-                        .map_err(|e| tool_err(&e, false))?;
+                    self.out_root()?;
+                    let root = self.export_root(false).map_err(|e| tool_err(&e, false))?;
+                    if root.is_dir() {
+                        crate::export::sandboxed_path(&root, PREVIEW_STEM, "png")
+                            .map_err(|e| tool_err(&e, false))?;
+                    }
                 }
                 let mut diff = self
                     .session
@@ -566,18 +627,12 @@ impl McpServer {
                     }
                 }
                 if preview {
-                    let rec = match self.cfg.out_root.as_deref() {
-                        Some(root) => preview_to(
-                            &self.session,
-                            root,
-                            PREVIEW_STEM,
-                            &PreviewOptions::default(),
-                        ),
-                        None => Err(ModelError::new(
-                            ErrorCode::PathRejected,
-                            "no export root granted",
-                        )),
-                    };
+                    let rec = preview_with_root(
+                        &self.session,
+                        PREVIEW_STEM,
+                        &PreviewOptions::default(),
+                        || self.export_root(true),
+                    );
                     if let JsonValue::Object(m) = &mut diff {
                         match rec {
                             Ok(r) => {
@@ -637,7 +692,7 @@ impl McpServer {
             }
             "export" => {
                 self.authorize(name, PermissionScope::SceneMutate)?;
-                let root = self.out_root()?;
+                self.out_root()?;
                 let a = Args::new(args, &["part", "format", "name", "step_schema", "views"])?;
                 let part = a
                     .str("part")?
@@ -652,9 +707,12 @@ impl McpServer {
                     views: a.views()?,
                     ..ExportOptions::default()
                 };
-                export_to_with(&self.session, &root, part, format, a.str("name")?, &opts)
-                    .map(|r| r.to_json())
-                    .map_err(|e| tool_err(&e, false))
+                self.export_root(false).map_err(|e| tool_err(&e, false))?;
+                export_with_root(&self.session, part, format, a.str("name")?, &opts, || {
+                    self.export_root(true)
+                })
+                .map(|r| r.to_json())
+                .map_err(|e| tool_err(&e, false))
             }
             other => Err(invalid(format!(
                 "unknown tool '{other}' (eval, inspect, tx, export)"
@@ -677,27 +735,9 @@ impl McpServer {
             return Ok(Vec::new());
         }
         self.authorize("export", PermissionScope::SceneMutate)?;
-        let root = self.out_root()?;
-        // The root must exist and be a directory before anything commits.
-        match std::fs::canonicalize(&root) {
-            Ok(r) if r.is_dir() => {}
-            Ok(r) => {
-                let e = ModelError::new(
-                    ErrorCode::PathRejected,
-                    format!("export root {} is not a directory", r.display()),
-                )
-                .with_hint("restart the server with --out pointing at a directory");
-                return Err(tool_err(&e, false));
-            }
-            Err(err) => {
-                let e = ModelError::new(
-                    ErrorCode::PathRejected,
-                    format!("export root {} is unusable: {err}", root.display()),
-                )
-                .with_hint("create the directory or restart the server with a valid --out");
-                return Err(tool_err(&e, false));
-            }
-        }
+        self.out_root()?;
+        // The root must be usable (an owned root may still be pending) before anything commits.
+        self.export_root(false).map_err(|e| tool_err(&e, false))?;
         let mut out = Vec::with_capacity(items.len());
         for it in items {
             let a = Args::new(it, &["part", "format", "name", "views"])?;
@@ -737,9 +777,9 @@ impl McpServer {
 
     /// Runs the exports after a committed eval; returns the records and whether any failed.
     fn run_fused_exports(&self, targets: &[FusedExport]) -> (Vec<JsonValue>, bool) {
-        let Some(root) = self.cfg.out_root.as_deref() else {
+        if self.cfg.out_root.is_none() {
             return (Vec::new(), true);
-        };
+        }
         let mut failed = false;
         let records = targets
             .iter()
@@ -748,13 +788,13 @@ impl McpServer {
                     views: t.views.clone(),
                     ..ExportOptions::default()
                 };
-                match export_to_with(
+                match export_with_root(
                     &self.session,
-                    root,
                     &t.part,
                     t.format,
                     t.stem.as_deref(),
                     &opts,
+                    || self.export_root(true),
                 ) {
                     Ok(r) => r.to_json(),
                     Err(e) => {
