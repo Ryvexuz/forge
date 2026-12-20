@@ -4,7 +4,8 @@
 //! Peak stress and the stress ratio are preview values only.
 use crate::{
     capability_pipeline::providers::{
-        simulation::solve_cad_candidate, studio_workflows::publish_cad_solid,
+        simulation::{solve_cad_candidate, verify_fem_export},
+        studio_workflows::publish_cad_solid,
     },
     game_preview::StudyLevel,
     studio_shell::SimStudioState,
@@ -288,7 +289,13 @@ impl Revision {
             let identity = sha256_hex(&bytes(&Value::List(prefix.clone()))?);
             let generated =
                 brep_kernel::step::export_step_solid(solid, part.brep_config()).map_err(err)?;
-            let file_name = format!("FILE_NAME('{name}-r{}-{identity}.step'", i + 1);
+            // Stamp the CAD geometry revision the publication below must carry,
+            // so the STEP bytes, FEM export and runtime body name the same one.
+            let geometry_revision = doc.next_geometry_revision(name);
+            let file_name = format!(
+                "FILE_NAME('{name}-r{}-g{geometry_revision}-{identity}.step'",
+                i + 1
+            );
             step = generated.replacen("FILE_NAME('export.step'", &file_name, 1);
             if generated == step {
                 return Err("missing STEP revision header".into());
@@ -302,7 +309,11 @@ impl Revision {
                 solid,
                 step.clone(),
             )?;
-            let dims = doc.verified_part(name).map_err(err)?.dimensions_m;
+            let published = doc.verified_part(name).map_err(err)?;
+            if published.geometry_revision != geometry_revision {
+                return Err("CAD publication skipped its stamped geometry revision".into());
+            }
+            let dims = published.dimensions_m;
             let mut sim = SimStudioState {
                 preset_idx: usize::from(spec.support == Support::PinRoller),
                 supported_strip: false,
@@ -313,6 +324,10 @@ impl Revision {
             };
             study_uri =
                 solve_cad_candidate(&mut sim, &mut doc, name, dims, &spec.material)?.asset_uri;
+            let solved = doc.verified_part(name).map_err(err)?;
+            if solved.geometry_revision != geometry_revision {
+                return Err("FEM re-solve is not bound to the edited CAD geometry".into());
+            }
         }
         Ok(Self {
             name: name.into(),
@@ -335,6 +350,7 @@ impl Revision {
         if self.doc.db.dependencies(record.id) != [part.asset_id] {
             return Err("foreign FEM export".into());
         }
+        verify_fem_export(part, &record.payload)?;
         Ok(record.payload.as_slice())
     }
 }
@@ -396,6 +412,10 @@ impl EngineeringProject {
     }
     pub fn part(&self) -> &PartSession {
         &self.current.part
+    }
+    /// CAD geometry revision shared by the STEP export, FEM export and running body.
+    pub fn geometry_revision(&self) -> u64 {
+        self.level.source().part.geometry_revision
     }
 
     pub fn encode(&self) -> Result<Vec<u8>, String> {
@@ -471,10 +491,19 @@ impl EngineeringProject {
         if current.step.as_bytes() != blob("step")? {
             return Err("stale or foreign STEP revision".into());
         }
+        // Name a stale or tampered revision binding before the byte comparison.
+        verify_fem_export(
+            current.doc.verified_part(&current.name).map_err(err)?,
+            blob("fem")?,
+        )?;
         if current.fem()? != blob("fem")? {
             return Err("stale or foreign FEM analysis".into());
         }
         let level = StudyLevel::open(&current.doc, blob("level")?)?;
+        let part = current.doc.verified_part(&current.name).map_err(err)?;
+        if level.source().part.geometry_revision != part.geometry_revision {
+            return Err("stale runtime body: geometry_revision does not match CAD".into());
+        }
         let project = Self { current, level };
         if project.encode()? != payload {
             return Err("noncanonical project".into());
@@ -730,13 +759,17 @@ pub struct LinkReport {
     pub level_source_sha256: String,
     /// FEM asset bound into the level's body record.
     pub level_fem_sha256: String,
+    /// `geometry_revision` of the CAD part, the FEM asset and the level body.
+    pub geometry_revision: u64,
+    pub fem_geometry_revision: u64,
+    pub level_geometry_revision: u64,
 }
 
 impl std::fmt::Display for LinkReport {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "part={} generation={} profile={} source_version={} cad_sha256={} fem_source_sha256={} fem_sha256={} level_source_sha256={} level_fem_sha256={}",
+            "part={} generation={} profile={} source_version={} cad_sha256={} fem_source_sha256={} fem_sha256={} level_source_sha256={} level_fem_sha256={} geometry_revision={} fem_geometry_revision={} level_geometry_revision={}",
             self.part,
             self.generation,
             self.profile,
@@ -745,7 +778,10 @@ impl std::fmt::Display for LinkReport {
             self.fem_source_sha256,
             self.fem_sha256,
             self.level_source_sha256,
-            self.level_fem_sha256
+            self.level_fem_sha256,
+            self.geometry_revision,
+            self.fem_geometry_revision,
+            self.level_geometry_revision
         )
     }
 }
@@ -879,6 +915,13 @@ impl ProfileProject {
             fem_sha256: sha256_hex(&fem.payload),
             level_source_sha256: source.source.payload_sha256.clone(),
             level_fem_sha256: sha256_hex(&level_fem.payload),
+            geometry_revision: self.doc.verified_part(part).map_err(err)?.geometry_revision,
+            fem_geometry_revision: fem
+                .metadata
+                .get("geometry_revision")
+                .and_then(|v| v.parse().ok())
+                .ok_or("FEM asset lacks its geometry revision")?,
+            level_geometry_revision: source.geometry_revision,
         })
     }
 }
@@ -899,17 +942,24 @@ pub fn run_engineering_headless(path: &Path) -> Result<String, String> {
         if report.cad_sha256 != report.fem_source_sha256
             || report.cad_sha256 != report.level_source_sha256
             || report.fem_sha256 != report.level_fem_sha256
+            || report.geometry_revision != report.fem_geometry_revision
+            || report.geometry_revision != report.level_geometry_revision
         {
             return Err(format!("live-link hash mismatch: {report}"));
         }
         return Ok(report.to_string());
     }
     let project = EngineeringProject::open(path)?;
+    let body = &project.level().source().desc;
     Ok(format!(
-        "part={} generation={} profile=box step_sha256={} fem_sha256={}",
+        "part={} generation={} profile=box step_sha256={} fem_sha256={} geometry_revision={} mass_kg={:?} safety_factor={}",
         project.level().source().part.part_id,
         project.generation(),
         sha256_hex(project.step_bytes()),
-        sha256_hex(project.fem_bytes())
+        sha256_hex(project.fem_bytes()),
+        project.geometry_revision(),
+        body.mass_kg,
+        body.fem_safety_factor
+            .map_or_else(|| "none".into(), |sf| format!("{sf:?}"))
     ))
 }

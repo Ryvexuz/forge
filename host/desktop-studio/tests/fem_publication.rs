@@ -511,7 +511,9 @@ fn mesh_check_distinguishes_a_line_from_an_equal_force_strip() {
         refined["peak_position_m"].as_array().unwrap()[1].as_f64(),
         Some(0.)
     );
-    assert_eq!(data["mesh_convergence_verified"], JsonValue::Bool(false));
+    // Every refined change is below 0.2% with the peak on the same node.
+    assert_eq!(data["mesh_convergence_verified"], JsonValue::Bool(true));
+    assert_eq!(data["mesh_convergence_status"].as_str(), Some("converged"));
 
     sim.load_kn *= 2.;
     let doubled = solve(&mut sim, &mut doc).unwrap();
