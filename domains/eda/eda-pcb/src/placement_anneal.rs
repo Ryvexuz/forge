@@ -76,6 +76,9 @@ impl Rect {
             && self.h.is_finite()
             && self.w > 0.0
             && self.h > 0.0
+            && self.x1().is_finite()
+            && self.y1().is_finite()
+            && self.area().is_finite()
     }
 }
 
@@ -201,9 +204,11 @@ pub struct AnnealStats {
 /// Validation errors for placement inputs.
 #[derive(Debug, Clone, PartialEq)]
 pub enum PlacementError {
-    /// The board rectangle is non-finite or has a non-positive size.
+    /// The board rectangle is non-finite (including an overflowing far corner
+    /// or area) or has a non-positive size.
     InvalidBoard,
-    /// A keepout rectangle is non-finite or has a non-positive size.
+    /// A keepout rectangle is non-finite (including an overflowing far corner
+    /// or area) or has a non-positive size.
     InvalidKeepout { index: usize },
     /// The problem has no components.
     NoComponents,
@@ -260,6 +265,11 @@ pub enum PlacementError {
     GridTooFine,
     /// Two fixed components overlap, so no legal placement exists.
     FixedOverlap { a: usize, b: usize },
+    /// A fixed component intrudes into a keepout, so no legal placement exists.
+    FixedKeepout { index: usize, keepout: usize },
+    /// A cost term or cost difference is not finite (coordinates, pin offsets
+    /// or weights too large to evaluate in `f64`).
+    CostOverflow,
     /// No free grid site was found for a component.
     LegalizationFailed { index: usize },
 }
@@ -320,6 +330,10 @@ impl fmt::Display for PlacementError {
             Self::FixedOverlap { a, b } => {
                 write!(f, "fixed components {a} and {b} overlap")
             }
+            Self::FixedKeepout { index, keepout } => {
+                write!(f, "fixed component {index} intrudes into keepout {keepout}")
+            }
+            Self::CostOverflow => write!(f, "placement cost is not finite"),
             Self::LegalizationFailed { index } => {
                 write!(f, "no legal grid site for component {index}")
             }
@@ -623,7 +637,7 @@ impl<'a> CostModel<'a> {
     /// Full cost breakdown of `placement`.
     pub fn breakdown(&self, placement: &Placement) -> Result<CostBreakdown, PlacementError> {
         validate_placement(self.problem.comps.len(), placement)?;
-        Ok(self.breakdown_unchecked(placement))
+        finite_breakdown(self.breakdown_unchecked(placement))
     }
 
     /// Cost change from moving component `idx` to `pos` with rotation `rot`.
@@ -645,7 +659,7 @@ impl<'a> CostModel<'a> {
         if rot >= 4 {
             return Err(PlacementError::BadRotation { index: idx });
         }
-        Ok(self.delta_unchecked(placement, &[Change { idx, pos, rot }]))
+        finite_delta(self.delta_unchecked(placement, &[Change { idx, pos, rot }]))
     }
 
     /// Cost change from exchanging the positions of components `a` and `b`
@@ -666,16 +680,24 @@ impl<'a> CostModel<'a> {
         if a == b {
             return Err(PlacementError::SelfSwap { index: a });
         }
-        Ok(self.delta_unchecked(placement, &swap_changes(placement, a, b)))
+        finite_delta(self.delta_unchecked(placement, &swap_changes(placement, a, b)))
     }
 
     fn weighted(&self, hpwl: f64, overlap: f64, keepout: f64, boundary: f64) -> f64 {
         let w = &self.problem.weights;
-        hpwl + w.overlap * overlap + w.keepout * keepout + w.boundary * boundary
+        hpwl + scaled(w.overlap, overlap)
+            + scaled(w.keepout, keepout)
+            + scaled(w.boundary, boundary)
     }
 
+    /// Weighted HPWL of one net: `0.0` for a zero-weight net, otherwise a
+    /// non-negative value that is `+inf` (never NaN) when a pin coordinate or
+    /// the span overflows.
     fn net_hpwl(&self, net_idx: usize, placement: &Placement, changes: &[Change]) -> f64 {
         let net = &self.problem.nets[net_idx];
+        if net.weight == 0.0 {
+            return 0.0;
+        }
         let mut lo = [f64::INFINITY; 2];
         let mut hi = [f64::NEG_INFINITY; 2];
         for &(comp, off) in &net.pins {
@@ -683,6 +705,9 @@ impl<'a> CostModel<'a> {
             let o = rotate_offset(off, rot);
             for axis in 0..2 {
                 let v = pos[axis] + o[axis];
+                if !v.is_finite() {
+                    return f64::INFINITY;
+                }
                 lo[axis] = lo[axis].min(v);
                 hi[axis] = hi[axis].max(v);
             }
@@ -772,6 +797,31 @@ impl<'a> CostModel<'a> {
                 );
         }
         self.weighted(d_hpwl, d_overlap, d_keepout, d_boundary)
+    }
+}
+
+/// `weight · value` with a zero weight contributing exactly zero, so an
+/// infinite unweighted term never turns into NaN.
+fn scaled(weight: f64, value: f64) -> f64 {
+    if weight == 0.0 { 0.0 } else { weight * value }
+}
+
+fn finite_breakdown(b: CostBreakdown) -> Result<CostBreakdown, PlacementError> {
+    if [b.hpwl, b.overlap, b.keepout, b.boundary, b.total]
+        .iter()
+        .all(|v| v.is_finite())
+    {
+        Ok(b)
+    } else {
+        Err(PlacementError::CostOverflow)
+    }
+}
+
+fn finite_delta(d: f64) -> Result<f64, PlacementError> {
+    if d.is_finite() {
+        Ok(d)
+    } else {
+        Err(PlacementError::CostOverflow)
     }
 }
 
@@ -888,7 +938,9 @@ pub fn anneal(
         .collect();
 
     let mut current = initial_placement(problem, &mut rng);
-    let mut current_cost = model.breakdown_unchecked(&current).total;
+    // A finite starting cost keeps every later delta free of `inf - inf`: a
+    // move to a non-finite state yields `+inf` and is always rejected.
+    let mut current_cost = finite_breakdown(model.breakdown_unchecked(&current))?.total;
     let initial_cost = current_cost;
     let mut best = current.clone();
     let mut best_cost = current_cost;
@@ -931,6 +983,9 @@ pub fn anneal(
                 };
                 let changes = &changes[..count];
                 let delta = model.delta_unchecked(&current, changes);
+                if delta.is_nan() {
+                    return Err(PlacementError::CostOverflow);
+                }
                 let accept = delta <= 0.0 || rng.next_f64() < det_exp_nonpos(-delta / t);
                 if accept {
                     apply(&mut current, changes);
@@ -943,7 +998,7 @@ pub fn anneal(
                 }
             }
             // Resynchronise to remove floating-point drift from accumulated deltas.
-            current_cost = model.breakdown_unchecked(&current).total;
+            current_cost = finite_breakdown(model.breakdown_unchecked(&current))?.total;
             if current_cost < best_cost {
                 best_cost = current_cost;
                 best.clone_from(&current);
@@ -953,7 +1008,7 @@ pub fn anneal(
         t *= schedule.alpha;
     }
 
-    let best_breakdown = model.breakdown_unchecked(&best);
+    let best_breakdown = finite_breakdown(model.breakdown_unchecked(&best))?;
     Ok((
         best,
         AnnealStats {
@@ -974,7 +1029,8 @@ pub fn anneal(
 /// current spot when that spot is already legal, otherwise it moves to the
 /// legal grid site (corners at `board.x + i·grid`, `board.y + j·grid`) nearest
 /// its current centre, trying its current rotation first and, if allowed, a
-/// quarter turn. The result has zero overlap, zero keepout intrusion and every
+/// quarter turn. Fixed components that overlap each other or intrude into a
+/// keepout make the problem unsolvable and are rejected. The result has zero overlap, zero keepout intrusion and every
 /// footprint inside the board.
 pub fn legalize(
     problem: &PlaceProblem,
@@ -1008,6 +1064,9 @@ pub fn legalize(
             if overlap_area(f, footprint(&comps[j], out.pos[j], 0)) > 0.0 {
                 return Err(PlacementError::FixedOverlap { a: j, b: i });
             }
+        }
+        if let Some(keepout) = keepouts.iter().position(|&k| overlap_area(f, k) > 0.0) {
+            return Err(PlacementError::FixedKeepout { index: i, keepout });
         }
         placed.push(f);
     }

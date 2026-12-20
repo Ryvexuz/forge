@@ -491,6 +491,39 @@ fn legalization_reports_failure_when_no_site_exists() {
     );
 }
 
+#[test]
+fn legalization_rejects_fixed_part_in_keepout() {
+    // HR-G2306: a fixed part intruding into a keepout must fail closed instead
+    // of returning a placement with non-zero keepout intrusion.
+    let p = PlaceProblem::new(
+        board(10.0, 10.0),
+        vec![Rect::new(8.0, 8.0, 2.0, 2.0), Rect::new(2.0, 2.0, 2.0, 2.0)],
+        vec![comp("M", 1.0, 1.0), fixed("F", 2.0, 2.0, [4.0, 4.0])],
+        vec![],
+    );
+    let pl = Placement {
+        pos: vec![[7.0, 1.0], [4.0, 4.0]],
+        rot: vec![0, 0],
+    };
+    assert!(cost(&p, &pl).unwrap().keepout > 0.0);
+    assert_eq!(
+        legalize(&p, &pl, 0.5),
+        Err(PlacementError::FixedKeepout {
+            index: 1,
+            keepout: 1
+        })
+    );
+    // Merely abutting a keepout is legal.
+    let mut abut = p.clone();
+    abut.comps[1].fixed = Some([5.0, 5.0]);
+    let apl = Placement {
+        pos: vec![[7.0, 1.0], [5.0, 5.0]],
+        rot: vec![0, 0],
+    };
+    let legal = legalize(&abut, &apl, 0.5).unwrap();
+    assert_eq!(cost(&abut, &legal).unwrap().keepout, 0.0);
+}
+
 // ---------------------------------------------------------------- validation
 
 fn expect_err(p: &PlaceProblem, err: PlacementError) {
@@ -541,6 +574,102 @@ fn rejects_board_too_small_for_total_area() {
     );
     let p = PlaceProblem::new(board(4.0, 12.0), vec![], vec![comp("L", 10.0, 2.0)], vec![]);
     expect_err(&p, PlacementError::ComponentTooLarge { index: 0 });
+}
+
+#[test]
+fn rejects_board_and_keepouts_whose_extent_overflows() {
+    // HR-G2306: finite corner + size whose far corner or area overflows f64.
+    let tiny = vec![comp("A", 1e-12, 1e-12)];
+    for b in [
+        Rect::new(1e308, 0.0, 1e308, 1e-10),
+        Rect::new(0.0, 1e308, 1e-10, 1e308),
+        Rect::new(0.0, 0.0, 1e200, 1e200),
+    ] {
+        let p = PlaceProblem::new(b, vec![], tiny.clone(), vec![]);
+        expect_err(&p, PlacementError::InvalidBoard);
+    }
+    for k in [
+        Rect::new(1e308, 0.0, 1e308, 1.0),
+        Rect::new(0.0, 1e308, 1.0, 1e308),
+        Rect::new(0.0, 0.0, 1e200, 1e200),
+    ] {
+        let p = PlaceProblem::new(board(10.0, 10.0), vec![k], tiny.clone(), vec![]);
+        expect_err(&p, PlacementError::InvalidKeepout { index: 0 });
+    }
+}
+
+#[test]
+fn zero_weight_net_with_huge_span_costs_zero() {
+    // HR-G2306: opposite 1e308 offsets give an infinite span; a zero weight
+    // must contribute exactly 0 instead of `0 * inf = NaN`.
+    let p = PlaceProblem::new(
+        board(10.0, 10.0),
+        vec![],
+        vec![comp("A", 1.0, 1.0), comp("B", 1.0, 1.0)],
+        vec![
+            net(&[(0, [-1e308, 0.0]), (1, [1e308, 0.0])], 0.0),
+            net(&[(0, [0.0, 0.0]), (1, [0.0, 0.0])], 1.0),
+        ],
+    );
+    let pl = Placement {
+        pos: vec![[2.0, 2.0], [6.0, 2.0]],
+        rot: vec![0, 0],
+    };
+    let c = cost(&p, &pl).unwrap();
+    assert_eq!(c.hpwl, 4.0);
+    assert_eq!(c.total, 4.0);
+    let model = CostModel::new(&p).unwrap();
+    assert_eq!(model.delta_move(&pl, 1, [3.0, 2.0], 0), Ok(-3.0));
+    let (best, stats) = anneal(&p, &schedule(5)).unwrap();
+    assert!(stats.initial_cost.is_finite());
+    assert!(stats.best_trace.iter().all(|v| v.is_finite()));
+    assert!(stats.best.total.is_finite());
+    assert_eq!(cost(&p, &best).unwrap(), stats.best);
+}
+
+#[test]
+fn overflowing_pin_coordinates_fail_closed() {
+    // HR-G2306: finite position + finite offset overflowing to inf must not
+    // yield NaN costs or an `Ok` result.
+    let p = PlaceProblem::new(
+        board(10.0, 10.0),
+        vec![],
+        vec![comp("A", 1.0, 1.0), comp("B", 1.0, 1.0)],
+        vec![net(&[(0, [1e308, 0.0]), (1, [1e308, 0.0])], 1.0)],
+    );
+    let far = Placement {
+        pos: vec![[1e308, 0.0], [1e308, 0.0]],
+        rot: vec![0, 0],
+    };
+    assert_eq!(cost(&p, &far), Err(PlacementError::CostOverflow));
+    let near = Placement {
+        pos: vec![[2.0, 2.0], [6.0, 2.0]],
+        rot: vec![0, 0],
+    };
+    let model = CostModel::new(&p).unwrap();
+    // Near the origin the pins sit at ~1e308 and the cost is still finite.
+    let base = model.breakdown(&near).unwrap();
+    assert!(base.hpwl.is_finite() && base.total.is_finite());
+    assert_eq!(
+        model.delta_move(&near, 0, [1e308, 2.0], 0),
+        Err(PlacementError::CostOverflow)
+    );
+    assert_eq!(
+        model.delta_move(&far, 0, [2.0, 2.0], 0),
+        Err(PlacementError::CostOverflow)
+    );
+
+    // A board near f64::MAX whose interior pins overflow: anneal fails closed.
+    let big = PlaceProblem::new(
+        Rect::new(8e307, 0.0, 1e307, 10.0),
+        vec![],
+        vec![comp("A", 1.0, 1.0), comp("B", 1.0, 1.0)],
+        vec![net(&[(0, [1e308, 0.0]), (1, [1e308, 0.0])], 1.0)],
+    );
+    assert_eq!(
+        anneal(&big, &schedule(1)).map(|_| ()),
+        Err(PlacementError::CostOverflow)
+    );
 }
 
 #[test]
@@ -685,4 +814,11 @@ fn errors_have_readable_messages() {
     assert!(msg.contains("alpha"));
     let msg = PlacementError::LegalizationFailed { index: 4 }.to_string();
     assert!(msg.contains('4'));
+    let msg = PlacementError::FixedKeepout {
+        index: 2,
+        keepout: 7,
+    }
+    .to_string();
+    assert!(msg.contains('2') && msg.contains('7') && msg.contains("keepout"));
+    assert!(PlacementError::CostOverflow.to_string().contains("finite"));
 }
