@@ -1,4 +1,4 @@
-//! STEP / STL / DXF / PNG / 3MF / OBJ export and the output-root sandbox.
+//! STEP / STL / DXF / PNG / 3MF / OBJ / USDA / USDZ export and the output-root sandbox.
 //!
 //! Files are written only directly inside a configured export root, named `<stem>.<ext>` where the
 //! stem is a validated label (`[A-Za-z0-9_-]{1,64}`), so no separator, `..`, drive prefix or
@@ -30,14 +30,19 @@ pub enum ExportFormat {
     ThreeMf,
     /// Wavefront OBJ with LSCM UVs (`vt`, `f v/vt`); `part: "*"` packs every part in one atlas.
     Obj,
+    /// OpenUSD ASCII layer (mm, Z up, preview materials, LSCM `primvars:st`); `part: "*"`
+    /// writes every part under one `/Assembly`.
+    Usda,
+    /// USDZ package (stored, 64-byte aligned) holding the `.usda` layer as `<stem>.usda`.
+    Usdz,
 }
 
-/// `part` value that selects every part (3MF assembly export).
+/// `part` value that selects every part (3MF / OBJ / USD assembly export).
 pub const ALL_PARTS: &str = "*";
 /// Default file stem of an all-parts export.
 pub const ASSEMBLY_STEM: &str = "assembly";
 
-const FORMATS_HINT: &str = "supported formats: step, stl, dxf, png, 3mf, obj";
+const FORMATS_HINT: &str = "supported formats: step, stl, dxf, png, 3mf, obj, usda, usdz";
 
 impl ExportFormat {
     pub fn parse(s: &str) -> Result<Self, ModelError> {
@@ -48,7 +53,9 @@ impl ExportFormat {
             "png" => Ok(Self::Png),
             "3mf" => Ok(Self::ThreeMf),
             "obj" => Ok(Self::Obj),
-            "gltf" | "usda" => Err(ModelError::new(
+            "usda" => Ok(Self::Usda),
+            "usdz" => Ok(Self::Usdz),
+            "gltf" => Err(ModelError::new(
                 ErrorCode::Unsupported,
                 format!("export format `{s}` is not available in this build"),
             )
@@ -69,6 +76,8 @@ impl ExportFormat {
             Self::Png => "png",
             Self::ThreeMf => "3mf",
             Self::Obj => "obj",
+            Self::Usda => "usda",
+            Self::Usdz => "usdz",
         }
     }
 }
@@ -81,7 +90,7 @@ pub struct ExportOptions {
     pub views: Vec<View>,
     /// Sheet size for `png`.
     pub size: (u32, u32),
-    /// Unwrap settings for `obj`.
+    /// Unwrap settings for `obj`, `usda` and `usdz`.
     pub uv: crate::uv::UvOptions,
 }
 
@@ -124,13 +133,37 @@ pub fn export_bytes(
     export_bytes_with(session, part, format, &opts)
 }
 
-/// Encodes a part with explicit [`ExportOptions`] (views, PNG size, STEP schema).
+/// Encodes a part with explicit [`ExportOptions`] (views, PNG size, STEP schema). A `usdz`
+/// package names its root layer after [`default_stem`].
 pub fn export_bytes_with(
     session: &ModelSession,
     part: &str,
     format: ExportFormat,
     opts: &ExportOptions,
 ) -> Result<Vec<u8>, ModelError> {
+    export_bytes_named(session, part, format, opts, &default_stem(session, part))
+}
+
+/// [`export_bytes_with`] for a file named `<stem>.<ext>` (the `usdz` root layer is
+/// `<stem>.usda`).
+pub fn export_bytes_named(
+    session: &ModelSession,
+    part: &str,
+    format: ExportFormat,
+    opts: &ExportOptions,
+    stem: &str,
+) -> Result<Vec<u8>, ModelError> {
+    if format == ExportFormat::Usdz && !valid_label(stem) {
+        return Err(rejected(format!(
+            "export name `{stem}` is not a plain file stem"
+        )));
+    }
+    if format == ExportFormat::Usda && part == ALL_PARTS {
+        return crate::usd::session_usda(session, part, &opts.uv);
+    }
+    if format == ExportFormat::Usdz && part == ALL_PARTS {
+        return crate::usd::session_usdz(session, part, stem, &opts.uv);
+    }
     if format == ExportFormat::ThreeMf && part == ALL_PARTS {
         let names = session.part_names();
         if names.is_empty() {
@@ -182,6 +215,8 @@ pub fn export_bytes_with(
             let mesh = crate::threemf::body_mesh(part, &p.body)?;
             crate::uv::unwrap_meshes(&[mesh], &opts.uv).map(|a| a.obj_bytes())
         }
+        ExportFormat::Usda => crate::usd::session_usda(session, part, &opts.uv),
+        ExportFormat::Usdz => crate::usd::session_usdz(session, part, stem, &opts.uv),
     }
 }
 
@@ -311,7 +346,7 @@ pub fn export_with_root(
             "export name `{stem}` is not a plain file stem"
         )));
     }
-    let bytes = export_bytes_with(session, part, format, opts)?;
+    let bytes = export_bytes_named(session, part, format, opts, stem)?;
     write_record(&root()?, stem, format, &bytes)
 }
 
@@ -328,7 +363,7 @@ pub fn export_to_with(
     let stem = stem.unwrap_or(&default_stem);
     // Validate the destination before spending time encoding.
     sandboxed_path(root, stem, format.extension())?;
-    let bytes = export_bytes_with(session, part, format, opts)?;
+    let bytes = export_bytes_named(session, part, format, opts, stem)?;
     write_record(root, stem, format, &bytes)
 }
 

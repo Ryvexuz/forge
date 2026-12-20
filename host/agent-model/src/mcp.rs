@@ -59,13 +59,16 @@ impl Default for ServerConfig {
     }
 }
 
-const EVAL_DESC: &str = "Run .fmodel DSL as one transaction. Returns a compact diff; errors roll back. \
-Syntax: `name = expr`, `a | op(...)` pipes a into op, units mm (cm, m, in; deg). \
-Solids: box(dx,dy,dz,at=(x,y,z)), cylinder(d,h,at=), sphere(d), extrude(profile,h), revolve(profile,deg); profiles rect(w,h), circle(d), [(x,y),...]. \
+/// Export formats accepted by `export` and `eval` `out`.
+const FORMATS: &[&str] = &["step", "stl", "dxf", "png", "3mf", "obj", "usda", "usdz"];
+
+const EVAL_DESC: &str = "One .fmodel transaction (compact diff; errors roll back). \
+`name = expr`; `a | op(...)` pipes a into op; units mm (cm, m, in; deg). \
+Solids: box(dx,dy,dz,at=), cylinder(d,h,at=), sphere(d), extrude(profile,h), revolve(profile,deg); profiles rect(w,h), circle(d), [(x,y),...]. \
 Ops: union/cut/intersect(b), holes(d, at=[(x,y)], through=true|depth=h), move(dx,dy,dz), rotate(z,deg), to_mesh(), \
 fillet(r, edges=SEL), chamfer(d, edges=SEL), bore(d, through=true), on(base.top), align(x, center, base), mirror(x), pattern_linear(n, dx=), pattern_radial(n). \
 SEL: vertical, top.outer_rim, feature(\"boss\").base_junction, a & !b. \
-Also: kernel brep|mesh, name(part,\"label\"). Docs: inspect topic=dsl|selectors.";
+Also kernel brep|mesh, name(part,\"label\"). Docs: inspect topic=dsl|selectors.";
 
 fn s(desc: &str) -> JsonValue {
     json_obj(vec![
@@ -93,11 +96,14 @@ fn t(ty: &str) -> JsonValue {
     json_obj(vec![("type", JsonValue::String(ty.into()))])
 }
 
+/// An object schema; an empty `required` list is omitted (JSON Schema's default).
 fn schema(props: Vec<(&str, JsonValue)>, required: &[&str]) -> JsonValue {
-    json_obj(vec![
+    let mut fields = vec![
         ("type", JsonValue::String("object".into())),
         ("properties", json_obj(props)),
-        (
+    ];
+    if !required.is_empty() {
+        fields.push((
             "required",
             JsonValue::Array(
                 required
@@ -105,8 +111,9 @@ fn schema(props: Vec<(&str, JsonValue)>, required: &[&str]) -> JsonValue {
                     .map(|r| JsonValue::String((*r).into()))
                     .collect(),
             ),
-        ),
-    ])
+        ));
+    }
+    json_obj(fields)
 }
 
 /// `(name, description, inputSchema)` for the four tools.
@@ -129,14 +136,14 @@ pub fn tool_specs() -> Vec<(&'static str, &'static str, JsonValue)> {
                             ("type", JsonValue::String("array".into())),
                             (
                                 "description",
-                                JsonValue::String("exports run after commit".into()),
+                                JsonValue::String("written after commit".into()),
                             ),
                             (
                                 "items",
                                 schema(
                                     vec![
                                         ("part", t("string")),
-                                        ("format", e(&["step", "stl", "dxf", "png", "3mf", "obj"])),
+                                        ("format", e(FORMATS)),
                                         ("name", t("string")),
                                     ],
                                     &["part", "format"],
@@ -186,11 +193,11 @@ pub fn tool_specs() -> Vec<(&'static str, &'static str, JsonValue)> {
         ),
         (
             "export",
-            "Write a part to --out as <name>.<format> (dxf: blueprint, png: preview; views: front,top,right,iso).",
+            "Write part (* = all) to --out as <name>.<format>; views front,top,right,iso.",
             schema(
                 vec![
                     ("part", t("string")),
-                    ("format", e(&["step", "stl", "dxf", "png", "3mf", "obj"])),
+                    ("format", e(FORMATS)),
                     ("name", t("string")),
                     ("step_schema", e(&["ap214", "ap203", "ap242"])),
                     ("views", t("array")),

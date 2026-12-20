@@ -21,7 +21,7 @@ Usage:
                       [--part NAME] [--selector SEL] [--topic NAME] [--near-gap MM]
                       [--overhang-deg DEG] [--min-wall MM] [--build-volume X,Y,Z]
                       [--seam-angle DEG] [--margin UV] [--full] [FILE.fmodel]
-  forge-model export --out DIR --format step|stl|dxf|png|3mf|obj [--part NAME|'*'] [--name STEM]
+  forge-model export --out DIR --format step|stl|dxf|png|3mf|obj|usda|usdz [--part NAME|'*'] [--name STEM]
                      [--views front,top,right,iso] [--step-schema ap214|ap203|ap242]
                      [--seam-angle DEG] [--margin UV] [FILE.fmodel | -]
   forge-model serve --mcp [--grant read_only|scene_mutate[,..]] [--out DIR] [--deny TOOL]... [--brep-backend ..]
@@ -29,8 +29,8 @@ Usage:
 eval runs the script as one transaction and prints the spatial diff (JSON). With --out every
 part is exported to DIR (brep parts as .step, mesh parts as .stl); --render also writes the 4-view
 preview DIR/preview.png. export evaluates the script and writes one part (default: every part)
-in the given format (3mf/obj with --part '*': every part in one assembly file; obj carries LSCM
-UVs). inspect --what print checks printability (watertight, overhangs, thin walls, bed contact,
+in the given format (3mf/obj/usda/usdz with --part '*': every part in one assembly file; obj
+and usd carry LSCM UVs). inspect --what print checks printability (watertight, overhangs, thin walls, bed contact,
 build volume); inspect --what uv reports the UV unwrap (charts, seams, distortion, overlap). serve speaks MCP JSON-RPC on stdin/stdout; the default grant is read_only.";
 
 #[derive(Debug, Default)]
