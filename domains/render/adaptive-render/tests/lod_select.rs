@@ -478,3 +478,120 @@ fn budget_empty_object_list() {
     assert_eq!(plan_budget(&[], &v, 0).unwrap(), Vec::<usize>::new());
     assert_eq!(plan_budget(&[], &v, 1_000).unwrap(), Vec::<usize>::new());
 }
+
+fn assert_rel(got: f64, expected: f64, tol: f64) {
+    assert!(
+        got.is_finite() && (got - expected).abs() <= tol * expected.abs(),
+        "got {got}, expected {expected}"
+    );
+}
+
+fn wide_view() -> ViewParams {
+    ViewParams {
+        viewport_height_px: 1080.0,
+        vertical_fov_rad: 2.0 * PI / 3.0,
+    }
+}
+
+/// Every factor is tiny, so `geom_err * h` and `2 * d * tan(fov / 2)` both underflow to `0`.
+fn tiny_view() -> ViewParams {
+    ViewParams {
+        viewport_height_px: 1e-200,
+        vertical_fov_rad: 1e-200,
+    }
+}
+
+#[test]
+fn projection_survives_intermediate_overflow() {
+    // `1e306 * 1080` and `2 * 1e308` both overflow; the true ratio is a few pixels.
+    let wide = projected_error_px(1e306, 1e308, &wide_view()).unwrap();
+    assert_rel(wide, 10.8 / (2.0 * (PI / 3.0).tan()), 1e-9);
+    let narrow = projected_error_px(1e306, 1e308, &view()).unwrap();
+    assert_rel(narrow, 10.8 / (2.0 * (PI / 6.0).tan()), 1e-9);
+    // Linear in geometric error through the slow path as well.
+    let tenth = projected_error_px(1e305, 1e308, &view()).unwrap();
+    assert_rel(tenth, narrow / 10.0, 1e-9);
+}
+
+#[test]
+fn projection_survives_intermediate_underflow() {
+    // `1e-200 * 1e-200` and `2 * 1e-200 * tan(5e-201)` both underflow; the true ratio is 1.
+    let got = projected_error_px(1e-200, 1e-200, &tiny_view()).unwrap();
+    assert_rel(got, 1.0, 1e-9);
+}
+
+#[test]
+fn projection_out_of_range_saturates_without_nan() {
+    // True result ~1e-600 underflows to zero, ~1e600 overflows to infinity; never NaN.
+    let tiny = projected_error_px(1e-300, 1e300, &view()).unwrap();
+    assert_eq!(tiny, 0.0);
+    let huge = projected_error_px(1e300, 1e-300, &view()).unwrap();
+    assert_eq!(huge, f64::INFINITY);
+    // A FOV whose half-angle tangent underflows to zero is infinitely narrow.
+    let degenerate = ViewParams {
+        viewport_height_px: 1080.0,
+        vertical_fov_rad: f64::from_bits(1),
+    };
+    assert_eq!(
+        projected_error_px(1.0, 1.0, &degenerate).unwrap(),
+        f64::INFINITY
+    );
+}
+
+#[test]
+fn select_uses_rescaled_projection_on_extreme_inputs() {
+    let huge = LodChain::new(vec![level(1e305, 1_000), level(1e306, 10)]).unwrap();
+    // ~3.118 px (wide) and ~9.353 px (narrow) for the coarse level.
+    assert_eq!(
+        select(&huge, 1e308, &wide_view(), &policy(5.0, 0.0), None),
+        Ok(1)
+    );
+    assert_eq!(
+        select(&huge, 1e308, &view(), &policy(10.0, 0.0), None),
+        Ok(1)
+    );
+    assert_eq!(
+        select(&huge, 1e308, &view(), &policy(1.0, 0.0), None),
+        Ok(0)
+    );
+
+    let tiny = LodChain::new(vec![level(1e-201, 100), level(1e-200, 10)]).unwrap();
+    // Coarse level projects to 1 px, fine level to 0.1 px.
+    assert_eq!(
+        select(&tiny, 1e-200, &tiny_view(), &policy(5.0, 0.0), None),
+        Ok(1)
+    );
+    assert_eq!(
+        select(&tiny, 1e-200, &tiny_view(), &policy(1.0, 0.0), None),
+        Ok(1)
+    );
+    assert_eq!(
+        select(&tiny, 1e-200, &tiny_view(), &policy(0.5, 0.0), None),
+        Ok(0)
+    );
+}
+
+#[test]
+fn budget_uses_rescaled_projection_on_extreme_inputs() {
+    // Overflowing object gains ~8.4 px for 990 triangles; the ordinary near object gains
+    // ~112 px for 450 triangles, so it must be refined first (a NaN gain used to win).
+    let huge = LodChain::new(vec![level(1e305, 1_000), level(1e306, 10)]).unwrap();
+    let c = chain();
+    let v = view();
+    let objects = [(&huge, 1e308), (&c, 1.0)];
+    assert_eq!(plan_budget(&objects, &v, 610).unwrap(), vec![1, 2]);
+    assert_eq!(plan_budget(&[(&huge, 1e308)], &v, 1_000).unwrap(), vec![0]);
+    assert_eq!(plan_budget(&[(&huge, 1e308)], &v, 999).unwrap(), vec![1]);
+
+    // Underflowing objects: the nearer one (index 1) has twice the gain and is refined first.
+    let tiny = LodChain::new(vec![level(1e-201, 100), level(1e-200, 10)]).unwrap();
+    let objects = [(&tiny, 2e-200), (&tiny, 1e-200)];
+    assert_eq!(
+        plan_budget(&objects, &tiny_view(), 110).unwrap(),
+        vec![1, 0]
+    );
+    assert_eq!(
+        plan_budget(&objects, &tiny_view(), 200).unwrap(),
+        vec![0, 0]
+    );
+}

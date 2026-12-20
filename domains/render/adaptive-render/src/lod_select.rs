@@ -200,8 +200,23 @@ fn projected_unchecked(geom_err: f64, distance: f64, view: &ViewParams) -> f64 {
     if distance == 0.0 {
         return f64::INFINITY;
     }
-    let denom = 2.0 * distance * (view.vertical_fov_rad * 0.5).tan();
-    geom_err * view.viewport_height_px / denom
+    let half_tan = (view.vertical_fov_rad * 0.5).tan();
+    if half_tan == 0.0 {
+        // A subnormal FOV whose half-angle tangent underflows: the view is infinitely narrow.
+        return f64::INFINITY;
+    }
+    let num = geom_err * view.viewport_height_px;
+    let denom = 2.0 * distance * half_tan;
+    if num.is_normal() && denom.is_normal() {
+        // Both intermediates are representable without overflow or precision loss, so the
+        // quotient (including a final overflow to `+INF` or underflow to `0`) is correctly rounded.
+        return num / denom;
+    }
+    // An intermediate overflowed, underflowed or went subnormal (e.g. `INF / INF` or `0 / 0`).
+    // All factors are positive and finite here, so recompute in the log domain; `exp2` saturates
+    // to `+INF` or `0` only when the true result is out of range.
+    (geom_err.log2() + view.viewport_height_px.log2() - 1.0 - distance.log2() - half_tan.log2())
+        .exp2()
 }
 
 /// Projects a world-space geometric error at `distance` to screen-space pixels.
