@@ -12,3 +12,4 @@ pub mod mesh;
 pub mod model_scene;
 pub mod multires;
 pub mod symmetry;
+pub mod taubin_smooth;
