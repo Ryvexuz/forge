@@ -12,7 +12,7 @@
 
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -52,6 +52,9 @@ pub const ASSET_GEN_TOOLS: &[&str] = &[
     TOOL_PROVIDER_HEALTH,
 ];
 
+/// Maximum allowed byte size when reading `source_path` from disk.
+pub const MAX_SOURCE_IMAGE_BYTES: usize = 16 * 1024 * 1024;
+
 const DEFAULT_IMAGE_WIDTH: u32 = 512;
 const DEFAULT_IMAGE_HEIGHT: u32 = 512;
 const DEFAULT_IMAGE_FORMAT: &str = "png";
@@ -78,18 +81,8 @@ pub fn required_scope(tool_name: &str) -> Option<PermissionScope> {
     }
 }
 
-fn s(desc: &str) -> JsonValue {
-    json_obj(vec![
-        ("type", JsonValue::String("string".into())),
-        ("description", JsonValue::String(desc.into())),
-    ])
-}
-
-fn ty_desc(ty: &str, desc: &str) -> JsonValue {
-    json_obj(vec![
-        ("type", JsonValue::String(ty.into())),
-        ("description", JsonValue::String(desc.into())),
-    ])
+fn ty(name: &str) -> JsonValue {
+    json_obj(vec![("type", JsonValue::String(name.into()))])
 }
 
 fn schema(props: Vec<(&str, JsonValue)>, required: &[&str]) -> JsonValue {
@@ -117,169 +110,96 @@ pub fn tool_specs() -> Vec<(&'static str, &'static str, JsonValue)> {
     vec![
         (
             TOOL_GENERATE_IMAGE,
-            "Generate an image from a text prompt using the active or selected asset-gen provider.",
+            "Text to image",
             schema(
                 vec![
-                    ("prompt", s("Non-empty text prompt describing the image.")),
-                    ("negative_prompt", s("Optional terms to discourage.")),
-                    (
-                        "width",
-                        ty_desc("integer", "Output width in pixels (> 0, default 512)."),
-                    ),
-                    (
-                        "height",
-                        ty_desc("integer", "Output height in pixels (> 0, default 512)."),
-                    ),
-                    ("seed", ty_desc("integer", "Optional deterministic seed.")),
-                    (
-                        "steps",
-                        ty_desc("integer", "Optional sampling step count (> 0)."),
-                    ),
-                    (
-                        "guidance_scale",
-                        ty_desc("number", "Optional non-negative finite guidance scale."),
-                    ),
-                    ("format", s("Output image format (default \"png\").")),
-                    ("provider_id", s("Optional registered provider ID override.")),
-                    (
-                        "save_rel_path",
-                        s("Optional relative path under --out to save the generated artifact."),
-                    ),
+                    ("prompt", ty("string")),
+                    ("negative_prompt", ty("string")),
+                    ("width", ty("integer")),
+                    ("height", ty("integer")),
+                    ("seed", ty("integer")),
+                    ("steps", ty("integer")),
+                    ("guidance_scale", ty("number")),
+                    ("format", ty("string")),
+                    ("provider_id", ty("string")),
+                    ("save_rel_path", ty("string")),
                 ],
                 &["prompt"],
             ),
         ),
         (
             TOOL_EDIT_IMAGE,
-            "Edit a source image according to a prompt and optional mask.",
+            "Edit image",
             schema(
                 vec![
-                    (
-                        "source_image_base64",
-                        s("Strict RFC 4648 base64 source image bytes (mutually exclusive with source_path)."),
-                    ),
-                    (
-                        "source_path",
-                        s("Relative path under --out to the source image (mutually exclusive with source_image_base64)."),
-                    ),
-                    (
-                        "mask_image_base64",
-                        s("Optional strict RFC 4648 base64 mask image bytes."),
-                    ),
-                    ("prompt", s("Non-empty edit prompt.")),
+                    ("source_image_base64", ty("string")),
+                    ("source_path", ty("string")),
+                    ("mask_image_base64", ty("string")),
+                    ("prompt", ty("string")),
                     (
                         "strength",
                         json_obj(vec![
                             ("type", JsonValue::String("number".into())),
                             ("minimum", JsonValue::Float(0.0)),
                             ("maximum", JsonValue::Float(1.0)),
-                            (
-                                "description",
-                                JsonValue::String("Edit strength in [0.0, 1.0] (default 0.75).".into()),
-                            ),
                         ]),
                     ),
-                    ("seed", ty_desc("integer", "Optional deterministic seed.")),
-                    (
-                        "steps",
-                        ty_desc("integer", "Optional sampling step count (> 0)."),
-                    ),
-                    ("format", s("Output image format (default \"png\").")),
-                    ("provider_id", s("Optional registered provider ID override.")),
-                    (
-                        "save_rel_path",
-                        s("Optional relative path under --out to save the edited artifact."),
-                    ),
+                    ("seed", ty("integer")),
+                    ("steps", ty("integer")),
+                    ("format", ty("string")),
+                    ("provider_id", ty("string")),
+                    ("save_rel_path", ty("string")),
                 ],
                 &["prompt"],
             ),
         ),
         (
             TOOL_IMAGE_TO_3D,
-            "Reconstruct a 3D mesh asset from a source image.",
+            "Image to 3D mesh",
             schema(
                 vec![
-                    (
-                        "source_image_base64",
-                        s("Strict RFC 4648 base64 source image bytes (mutually exclusive with source_path)."),
-                    ),
-                    (
-                        "source_path",
-                        s("Relative path under --out to the source image (mutually exclusive with source_image_base64)."),
-                    ),
-                    ("prompt", s("Optional guidance prompt.")),
-                    (
-                        "target_polycount",
-                        ty_desc("integer", "Optional target polygon count (> 0)."),
-                    ),
-                    ("seed", ty_desc("integer", "Optional deterministic seed.")),
-                    ("mesh_format", s("Output mesh format (default \"glb\").")),
-                    (
-                        "generate_textures",
-                        ty_desc("boolean", "Whether to generate textures (default true)."),
-                    ),
-                    ("provider_id", s("Optional registered provider ID override.")),
-                    (
-                        "save_rel_path",
-                        s("Optional relative path under --out to save the generated mesh artifact."),
-                    ),
+                    ("source_image_base64", ty("string")),
+                    ("source_path", ty("string")),
+                    ("prompt", ty("string")),
+                    ("target_polycount", ty("integer")),
+                    ("seed", ty("integer")),
+                    ("mesh_format", ty("string")),
+                    ("generate_textures", ty("boolean")),
+                    ("provider_id", ty("string")),
+                    ("save_rel_path", ty("string")),
                 ],
                 &[],
             ),
         ),
         (
             TOOL_REMOVE_BG,
-            "Remove the background from a source image.",
+            "Remove background",
             schema(
                 vec![
-                    (
-                        "source_image_base64",
-                        s("Strict RFC 4648 base64 source image bytes (mutually exclusive with source_path)."),
-                    ),
-                    (
-                        "source_path",
-                        s("Relative path under --out to the source image (mutually exclusive with source_image_base64)."),
-                    ),
-                    (
-                        "alpha_matting",
-                        ty_desc("boolean", "Enable alpha matting refinement (default false)."),
-                    ),
-                    ("format", s("Output image format (default \"png\").")),
-                    ("provider_id", s("Optional registered provider ID override.")),
-                    (
-                        "save_rel_path",
-                        s("Optional relative path under --out to save the output artifact."),
-                    ),
+                    ("source_image_base64", ty("string")),
+                    ("source_path", ty("string")),
+                    ("alpha_matting", ty("boolean")),
+                    ("format", ty("string")),
+                    ("provider_id", ty("string")),
+                    ("save_rel_path", ty("string")),
                 ],
                 &[],
             ),
         ),
         (
             TOOL_JOB_STATUS,
-            "Query the status and artifacts of a previously submitted asset-gen job.",
-            schema(
-                vec![("job_id", s("Identifier returned by a generation tool."))],
-                &["job_id"],
-            ),
+            "Get job status",
+            schema(vec![("job_id", ty("string"))], &["job_id"]),
         ),
         (
             TOOL_CANCEL_JOB,
-            "Request cancellation of a previously submitted asset-gen job.",
-            schema(
-                vec![("job_id", s("Identifier returned by a generation tool."))],
-                &["job_id"],
-            ),
+            "Cancel job",
+            schema(vec![("job_id", ty("string"))], &["job_id"]),
         ),
         (
             TOOL_PROVIDER_HEALTH,
-            "List registered asset-gen providers, capabilities, fallback policy, and health probes.",
-            schema(
-                vec![(
-                    "provider_id",
-                    s("Optional provider ID to probe specifically."),
-                )],
-                &[],
-            ),
+            "Provider health",
+            schema(vec![("provider_id", ty("string"))], &[]),
         ),
     ]
 }
@@ -475,12 +395,7 @@ impl<'a> Args<'a> {
             (None, Some(path_str)) => {
                 let root = require_out_root(out_root)?;
                 let validated = validate_path_under_root(root, path_str, false, "source_path")?;
-                let bytes = fs::read(&validated.abs_path)
-                    .map_err(|e| invalid(format!("cannot read `source_path`: {e}")))?;
-                if bytes.is_empty() {
-                    return Err(invalid("`source_path` file must not be empty"));
-                }
-                Ok(bytes)
+                read_source_image_bounded(&validated.abs_path)
             }
         }
     }
@@ -494,6 +409,33 @@ impl<'a> Args<'a> {
             }
         }
     }
+}
+
+fn read_source_image_bounded(path: &Path) -> Result<Vec<u8>, ToolError> {
+    let file =
+        fs::File::open(path).map_err(|e| invalid(format!("cannot read `source_path`: {e}")))?;
+    let len = file
+        .metadata()
+        .map_err(|e| invalid(format!("cannot inspect `source_path`: {e}")))?
+        .len();
+    if len > MAX_SOURCE_IMAGE_BYTES as u64 {
+        return Err(invalid(format!(
+            "`source_path` exceeds maximum size of {MAX_SOURCE_IMAGE_BYTES} bytes (got {len} bytes)"
+        )));
+    }
+    let mut bytes = Vec::with_capacity(len as usize);
+    file.take(MAX_SOURCE_IMAGE_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| invalid(format!("cannot read `source_path`: {e}")))?;
+    if bytes.len() > MAX_SOURCE_IMAGE_BYTES {
+        return Err(invalid(format!(
+            "`source_path` exceeds maximum size of {MAX_SOURCE_IMAGE_BYTES} bytes"
+        )));
+    }
+    if bytes.is_empty() {
+        return Err(invalid("`source_path` file must not be empty"));
+    }
+    Ok(bytes)
 }
 
 fn decode_non_empty_base64(encoded: &str, field: &str) -> Result<Vec<u8>, ToolError> {
@@ -521,10 +463,19 @@ where
         return Err(provider_err(err));
     }
     let result = run(registry);
-    if let Some(prev_id) = prev
-        && prev_id != target
-    {
-        let _ = registry.set_active(prev_id);
+    match prev {
+        Some(prev_id) if prev_id != target => {
+            let _ = registry.set_active(prev_id);
+        }
+        None => {
+            // AssetGenRegistry has no clear_active(); unregistering clears
+            // active_provider_id when it matches `target`, and re-registering
+            // keeps the provider registered without resetting active_provider_id.
+            if let Some(provider) = registry.unregister(target) {
+                registry.register(provider);
+            }
+        }
+        Some(_) => {}
     }
     result.map_err(provider_err)
 }
@@ -1281,5 +1232,45 @@ mod tests {
             required_scope(TOOL_GENERATE_IMAGE),
             Some(PermissionScope::SceneMutate)
         );
+    }
+
+    #[test]
+    fn with_provider_override_restores_none_active_provider() {
+        use agent_api::asset_gen::{DeterministicMockProvider, MockProviderConfig, OFFLINE_PROVIDER_ID};
+
+        let mut reg = AssetGenRegistry::new();
+        reg.register(Box::new(DeterministicMockProvider::new(MockProviderConfig {
+            provider_id: "mock_temp".to_string(),
+            display_name: "Temp Mock".to_string(),
+            ..Default::default()
+        })));
+        assert_eq!(reg.active_provider_id(), None);
+
+        let args = json_obj(vec![
+            ("prompt", JsonValue::String("crate".into())),
+            ("provider_id", JsonValue::String("mock_temp".into())),
+        ]);
+        let res = dispatch(&mut reg, TOOL_GENERATE_IMAGE, &args, None);
+        assert!(res.is_ok(), "override call should succeed: {res:?}");
+        assert_eq!(reg.active_provider_id(), None);
+        assert_eq!(reg.list_providers().len(), 1);
+
+        // Also handle overriding to OFFLINE_PROVIDER_ID when it is not registered.
+        let offline_args = json_obj(vec![
+            ("prompt", JsonValue::String("crate".into())),
+            ("provider_id", JsonValue::String(OFFLINE_PROVIDER_ID.into())),
+        ]);
+        let err = dispatch(&mut reg, TOOL_GENERATE_IMAGE, &offline_args, None);
+        assert!(err.is_err(), "offline override should fail gracefully");
+        assert_eq!(reg.active_provider_id(), None);
+        assert_eq!(reg.list_providers().len(), 1);
+
+        // Unknown override must leave active_provider_id as None.
+        let bad_args = json_obj(vec![
+            ("prompt", JsonValue::String("crate".into())),
+            ("provider_id", JsonValue::String("no_such_provider".into())),
+        ]);
+        assert!(dispatch(&mut reg, TOOL_GENERATE_IMAGE, &bad_args, None).is_err());
+        assert_eq!(reg.active_provider_id(), None);
     }
 }

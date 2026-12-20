@@ -43,8 +43,7 @@ fn flanged_plate_end_to_end_over_mcp() {
                 .is_none()
         );
 
-        // tools/list: four core modeling tools (within the 900-token budget) plus the seven
-        // asset-generation tools.
+        // tools/list: four core modeling tools plus seven asset-generation tools, within budget.
         let list = c.rpc("tools/list", json_obj(vec![]));
         let tools = get(&list, &["result", "tools"]).as_array().unwrap();
         let names: Vec<&str> = tools
@@ -64,7 +63,7 @@ fn flanged_plate_end_to_end_over_mcp() {
                 "asset_provider_health",
             ]
         );
-        let budget = estimate_tokens(&text(&agent_model::mcp::tools_list()));
+        let budget = estimate_tokens(&text(get(&list, &["result"])));
         assert!(budget <= 900, "tools/list is ~{budget} tokens (budget 900)");
 
         // eval: the whole plate in one transaction.

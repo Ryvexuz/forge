@@ -209,15 +209,10 @@ pub fn tool_specs() -> Vec<(&'static str, &'static str, JsonValue)> {
     ]
 }
 
-/// `(name, description, inputSchema)` for the four core modeling tools plus the seven
-/// asset-generation tools served by [`McpServer`].
-pub fn all_tool_specs() -> Vec<(&'static str, &'static str, JsonValue)> {
+/// The unified `tools/list` result served by [`McpServer`] (4 core modeling + 7 asset-gen tools).
+pub fn tools_list() -> JsonValue {
     let mut specs = tool_specs();
     specs.extend(crate::asset_gen_tools::tool_specs());
-    specs
-}
-
-fn encode_tools_list(specs: Vec<(&'static str, &'static str, JsonValue)>) -> JsonValue {
     let tools = specs
         .into_iter()
         .map(|(name, description, input)| {
@@ -229,16 +224,6 @@ fn encode_tools_list(specs: Vec<(&'static str, &'static str, JsonValue)>) -> Jso
         })
         .collect();
     json_obj(vec![("tools", JsonValue::Array(tools))])
-}
-
-/// The `tools/list` result for the four core modeling tools (`eval`, `inspect`, `tx`, `export`).
-pub fn tools_list() -> JsonValue {
-    encode_tools_list(tool_specs())
-}
-
-/// The full `tools/list` result served by [`McpServer`] (modeling + asset-gen tools).
-pub fn server_tools_list() -> JsonValue {
-    encode_tools_list(all_tool_specs())
 }
 
 /// A refused or failed tool call.
@@ -519,7 +504,7 @@ impl McpServer {
                 "call initialize first".into(),
                 "not_initialized",
             )),
-            "tools/list" => Ok(server_tools_list()),
+            "tools/list" => Ok(tools_list()),
             "tools/call" => {
                 let name = params
                     .get("name")

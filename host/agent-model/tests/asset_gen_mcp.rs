@@ -22,8 +22,9 @@ use agent_api::asset_gen::{
 use agent_api::mcp::json_obj;
 use agent_api::{JsonValue, PermissionScope, parse_json};
 use agent_model::asset_gen_tools::{
-    ASSET_GEN_TOOLS, TOOL_CANCEL_JOB, TOOL_EDIT_IMAGE, TOOL_GENERATE_IMAGE, TOOL_IMAGE_TO_3D,
-    TOOL_JOB_STATUS, TOOL_PROVIDER_HEALTH, TOOL_REMOVE_BG, base64_encode,
+    ASSET_GEN_TOOLS, MAX_SOURCE_IMAGE_BYTES, TOOL_CANCEL_JOB, TOOL_EDIT_IMAGE,
+    TOOL_GENERATE_IMAGE, TOOL_IMAGE_TO_3D, TOOL_JOB_STATUS, TOOL_PROVIDER_HEALTH, TOOL_REMOVE_BG,
+    base64_encode,
 };
 use agent_model::{BrepBackend, McpServer, ServerConfig};
 use common::{Client, f, get, s, scratch, session, text};
@@ -882,4 +883,45 @@ fn graceful_offline_fallback_never_crashes_mcp_server() {
         get(&r3, &["result", "structuredContent", "ok"]),
         &JsonValue::Bool(true)
     );
+}
+
+#[test]
+fn oversized_source_path_is_rejected_with_invalid_params() {
+    let out = scratch("asset-gen-oversized-src");
+    let big_file = out.join("huge.png");
+    let f = std::fs::File::create(&big_file).expect("create sparse test file");
+    f.set_len(MAX_SOURCE_IMAGE_BYTES as u64 + 1)
+        .expect("set sparse length");
+    drop(f);
+
+    let mut c = client_with_registry(
+        &[PermissionScope::ReadOnly, PermissionScope::SceneMutate],
+        &[],
+        Some(out.clone()),
+        Some(default_mock_registry("mock")),
+        true,
+    );
+
+    let (code, kind) = c.tool_rpc_error(
+        TOOL_REMOVE_BG,
+        json_obj(vec![("source_path", s("huge.png"))]),
+    );
+    assert_eq!(
+        (code, kind.as_str()),
+        (agent_api::mcp::INVALID_PARAMS, "invalid_params")
+    );
+
+    let (code, kind) = c.tool_rpc_error(
+        TOOL_EDIT_IMAGE,
+        json_obj(vec![
+            ("source_path", s("huge.png")),
+            ("prompt", s("brighten")),
+        ]),
+    );
+    assert_eq!(
+        (code, kind.as_str()),
+        (agent_api::mcp::INVALID_PARAMS, "invalid_params")
+    );
+
+    let _ = std::fs::remove_dir_all(&out);
 }
