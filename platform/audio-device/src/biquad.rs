@@ -219,7 +219,12 @@ pub fn design(
 /// Returns NaN when `sample_rate` is not a positive finite number or `freq` or a coefficient is
 /// not finite; it never panics.
 pub fn magnitude_at(c: &Coeffs, freq: f64, sample_rate: f64) -> f64 {
-    if !(sample_rate.is_finite() && sample_rate > 0.0 && freq.is_finite()) {
+    let coeffs_finite = c.b0.is_finite()
+        && c.b1.is_finite()
+        && c.b2.is_finite()
+        && c.a1.is_finite()
+        && c.a2.is_finite();
+    if !(coeffs_finite && sample_rate.is_finite() && sample_rate > 0.0 && freq.is_finite()) {
         return f64::NAN;
     }
     let w = 2.0 * PI * freq / sample_rate;

@@ -507,6 +507,49 @@ fn magnitude_at_rejects_bad_inputs_without_panicking() {
 }
 
 #[test]
+fn magnitude_at_returns_nan_for_non_finite_coefficients() {
+    let base = design(FilterKind::LowPass, FS, 1e3, 1.0).unwrap();
+    let setters: [fn(&mut Coeffs, f64); 5] = [
+        |c, v| c.b0 = v,
+        |c, v| c.b1 = v,
+        |c, v| c.b2 = v,
+        |c, v| c.a1 = v,
+        |c, v| c.a2 = v,
+    ];
+    for (field, set) in setters.iter().enumerate() {
+        for bad in [f64::INFINITY, f64::NEG_INFINITY, f64::NAN] {
+            let mut c = base;
+            set(&mut c, bad);
+            for freq in [0.0, 1e3, 0.25 * FS] {
+                let m = magnitude_at(&c, freq, FS);
+                assert!(m.is_nan(), "field {field} = {bad} at {freq} Hz gave {m}");
+            }
+        }
+    }
+
+    // Reviewer cases: an infinite a1 used to collapse to 0, an infinite b0 to INFINITY, and a
+    // NaN numerator over a unit-circle pole at DC (den == 0) to INFINITY.
+    let a1_inf = Coeffs {
+        a1: f64::INFINITY,
+        ..base
+    };
+    assert!(magnitude_at(&a1_inf, 1e3, FS).is_nan());
+    let b0_inf = Coeffs {
+        b0: f64::INFINITY,
+        ..base
+    };
+    assert!(magnitude_at(&b0_inf, 1e3, FS).is_nan());
+    let nan_over_pole = Coeffs {
+        b0: f64::NAN,
+        b1: 0.0,
+        b2: 0.0,
+        a1: -1.0,
+        a2: 0.0,
+    };
+    assert!(magnitude_at(&nan_over_pole, 0.0, FS).is_nan());
+}
+
+#[test]
 fn works_at_44_1_khz() {
     let fs = 44_100.0;
     let lp = design(FilterKind::LowPass, fs, 10_000.0, BUTTERWORTH_Q).unwrap();
