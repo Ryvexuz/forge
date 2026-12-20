@@ -25,6 +25,11 @@ use std::fmt;
 /// before it counts as out of range.
 const UPPER_SLACK: f64 = 1e-12;
 
+/// Below this side-to-separation ratio [`parallel_rectangles`] uses the
+/// slender-rectangle limit, whose `O(ratio²)` relative error is then smaller
+/// than `f64` rounding.
+const SLENDER: f64 = 1e-8;
+
 /// Validation errors for view factor calculations.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum ViewFactorError {
@@ -96,6 +101,22 @@ fn checked_factor(value: f64) -> Result<f64, ViewFactorError> {
 ///
 /// The result is symmetric in `a` and `b`.
 ///
+/// The textbook form loses all precision in the far field: the logarithm
+/// and the `atan` differences each cancel down from `O(X² + Y²)` to
+/// `O(X² Y²)`. It is therefore evaluated without cancellation:
+///
+/// - The logarithm is `½ ln(1 + X² Y² / (1 + X² + Y²))`, computed with
+///   `ln_1p`.
+/// - With `Sx = √(1+X²)` and `Dx = Sx − 1 = X² / (Sx + 1)`, the `atan`
+///   identity `atan p − atan q = atan((p − q)/(1 + p q))` turns
+///   `Y Sx atan(Y/Sx) − Y atan Y` into
+///   `Y [Dx atan(Y/Sx) − atan(Y Dx / (Sx + Y²))]`, and likewise with `X`
+///   and `Y` swapped. Every remaining term is positive.
+/// - If the smaller of `X`, `Y` (call it `s`, the larger `t`) is below
+///   `1e-8`, the slender-rectangle limit `F = s atan(t) / π` is used. Its
+///   relative error is `O(s²)`, below `f64` precision, and it cannot
+///   underflow the way the `O(s² t²)` bracket would.
+///
 /// # Errors
 ///
 /// Returns [`ViewFactorError::NonFinite`] or [`ViewFactorError::NonPositive`]
@@ -105,19 +126,24 @@ pub fn parallel_rectangles(a: f64, b: f64, c: f64) -> Result<f64, ViewFactorErro
     let a = positive(a, "a")?;
     let b = positive(b, "b")?;
     let c = positive(c, "c")?;
-    let x = a / c;
-    let y = b / c;
-    let x2 = x * x;
-    let y2 = y * y;
-    let sx = (1.0 + x2).sqrt();
-    let sy = (1.0 + y2).sqrt();
-    // ln √(p/q) written as ½(ln(1+X²) + ln(1+Y²) − ln(1+X²+Y²)), using
-    // `ln_1p` so the small-X, small-Y far field keeps precision.
-    let log_term = 0.5 * (x2.ln_1p() + y2.ln_1p() - (x2 + y2).ln_1p());
-    let bracket = log_term + x * sy * (x / sy).atan() + y * sx * (y / sx).atan()
-        - x * x.atan()
-        - y * y.atan();
-    checked_factor(2.0 / (PI * x * y) * bracket)
+    // Order the sides so the result is exactly symmetric in `a` and `b`.
+    let s = a.min(b) / c;
+    let t = a.max(b) / c;
+    if s < SLENDER {
+        return checked_factor(s * t.atan() / PI);
+    }
+    let s2 = s * s;
+    let t2 = t * t;
+    let root_s = (1.0 + s2).sqrt();
+    let root_t = (1.0 + t2).sqrt();
+    let excess_s = s2 / (root_s + 1.0);
+    let excess_t = t2 / (root_t + 1.0);
+    // X²Y²/(1+X²+Y²) grouped so that the product X²Y² cannot overflow.
+    let log_term = 0.5 * (s2 * (t2 / (1.0 + s2 + t2))).ln_1p();
+    let s_term = s * (excess_t * (s / root_t).atan() - (s * excess_t / (root_t + s2)).atan());
+    let t_term = t * (excess_s * (t / root_s).atan() - (t * excess_s / (root_s + t2)).atan());
+    let bracket = log_term + s_term + t_term;
+    checked_factor(2.0 / PI * (bracket / s / t))
 }
 
 /// View factor from rectangle 1 (`l × w`) to rectangle 2 (`l × h`), where the
@@ -177,9 +203,15 @@ pub fn perpendicular_rectangles_common_edge(
 /// F = ½ [ X − √(X² − 4 (R2/R1)²) ]
 /// ```
 ///
-/// This is evaluated in the equivalent form
-/// `F = 2 (R2/R1)² / (X + √(X² − 4 (R2/R1)²))`, which avoids cancellation
-/// when the disks are far apart.
+/// Multiplying through by `R1²` gives the equivalent form
+///
+/// ```text
+/// F = 2 R2² / (R1² + R2² + 1 + √(((R2 − R1)² + 1)((R2 + R1)² + 1)))
+/// ```
+///
+/// which has no cancellation. It is evaluated on `r1`, `r2` and `h` scaled
+/// by their maximum, with the square root as a product of two `hypot`
+/// factors, so no intermediate can overflow for any finite inputs.
 ///
 /// # Errors
 ///
@@ -190,17 +222,11 @@ pub fn coaxial_parallel_disks(r1: f64, r2: f64, h: f64) -> Result<f64, ViewFacto
     let r1 = positive(r1, "r1")?;
     let r2 = positive(r2, "r2")?;
     let h = positive(h, "h")?;
-    let big_r1 = r1 / h;
-    let big_r2 = r2 / h;
-    let ratio = big_r2 / big_r1;
-    let ratio2 = ratio * ratio;
-    let x = 1.0 + (1.0 + big_r2 * big_r2) / (big_r1 * big_r1);
-    // X² − 4k² = (X − 2k)(X + 2k), and X − 2k = ((R2 − R1)² + 1) / R1² > 0.
-    let gap = big_r2 - big_r1;
-    let minus = (gap * gap + 1.0) / (big_r1 * big_r1);
-    let plus = x + 2.0 * ratio;
-    let disc = (minus * plus).sqrt();
-    checked_factor(2.0 * ratio2 / (x + disc))
+    let m = r1.max(r2).max(h);
+    let (a, b, c) = (r1 / m, r2 / m, h / m);
+    let disc = (b - a).hypot(c) * (b + a).hypot(c);
+    let denominator = a * a + b * b + c * c + disc;
+    checked_factor(2.0 * b * (b / denominator))
 }
 
 /// View factor from a differential area to a parallel disk of radius `r`

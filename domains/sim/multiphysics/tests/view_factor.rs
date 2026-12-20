@@ -262,6 +262,77 @@ fn parallel_rectangles_near_field_tends_to_one() {
     assert!(f > 1.0 - 1e-5 && f <= 1.0, "F={f}");
 }
 
+/// Relative closeness, for factors spanning many orders of magnitude.
+fn assert_rel(actual: f64, expected: f64, rel: f64) {
+    assert!(
+        actual.is_finite() && (actual - expected).abs() <= rel * expected.abs(),
+        "expected {expected} (rel ± {rel}), got {actual}"
+    );
+}
+
+// Reference values below were computed from the textbook closed forms with
+// 400-digit arithmetic (mpmath).
+
+#[test]
+fn parallel_rectangles_far_field_keeps_precision() {
+    // HR-G2703: the textbook form cancelled to 5%, 393% and 100% (zero)
+    // error here, and gave a negative factor for (1.3, 1, 1e12).
+    for &(a, b, c, exact) in &[
+        (1.0, 1.0, 1e7, 3.1830988618378856e-15),
+        (1.0, 1.0, 1e8, 3.183098861837907e-17),
+        (1.0, 1.0, 1e9, 3.1830988618379065e-19),
+        (1.0, 2.0, 1e9, 6.366197723675813e-19),
+        (1.3, 1.0, 1e12, 4.138028520389279e-25),
+        (1e-3, 1e-3, 1.0, 3.183096739773803e-07),
+    ] {
+        assert_rel(parallel_rectangles(a, b, c).unwrap(), exact, 1e-13);
+        assert_rel(parallel_rectangles(b, a, c).unwrap(), exact, 1e-13);
+    }
+}
+
+#[test]
+fn parallel_rectangles_slender_keeps_precision() {
+    // HR-G2703: (1e-8, 1, 1) and (1e-9, 1, 1) used to return exactly 0.
+    // Cases on both sides of the slender-limit switch at side/c = 1e-8.
+    for &(a, b, c, exact) in &[
+        (1e-8, 1.0, 1.0, 2.5e-9),
+        (1e-9, 1.0, 1.0, 2.5e-10),
+        (2e-8, 1.0, 1.0, 4.999999999999999e-09),
+        (1e-6, 3.0, 1.0, 3.975836176503259e-07),
+        (1e-12, 1e6, 1.0, 4.999996816901138e-13),
+    ] {
+        assert_rel(parallel_rectangles(a, b, c).unwrap(), exact, 1e-13);
+        assert_rel(parallel_rectangles(b, a, c).unwrap(), exact, 1e-13);
+    }
+}
+
+#[test]
+fn parallel_rectangles_huge_sides() {
+    // X²Y² would overflow if formed directly.
+    assert_rel(parallel_rectangles(1e100, 1e100, 1.0).unwrap(), 1.0, 1e-13);
+    assert_rel(
+        parallel_rectangles(1e100, 1.0, 1.0).unwrap(),
+        0.414_213_562_373_095_05,
+        1e-13,
+    );
+}
+
+#[test]
+fn coaxial_disks_extreme_ratios() {
+    // HR-G2703: the unscaled discriminant overflowed, giving 0.0 or a NaN
+    // error for these.
+    for &(r1, r2, h, exact) in &[
+        (1e-77, 2.0, 1.0, 0.8),
+        (1.0, 2e77, 1.0, 1.0),
+        (1.0, 1e154, 1.0, 1.0),
+        (1.0, 1e300, 1.0, 1.0),
+        (1e-300, 1.0, 1.0, 0.5),
+        (1.0, 1.0, 1e-300, 1.0),
+    ] {
+        assert_rel(coaxial_parallel_disks(r1, r2, h).unwrap(), exact, 1e-14);
+    }
+}
+
 #[test]
 fn parallel_rectangles_symmetry() {
     for &(a, b, c) in &[(2.0, 3.0, 1.0), (0.1, 7.0, 0.4), (5.0, 0.2, 3.0)] {
@@ -330,7 +401,9 @@ fn outputs_clamped_to_unit_interval() {
         values.push(differential_to_parallel_disk(s, 1.0).unwrap());
     }
     for v in values {
-        assert!(v.is_finite() && (0.0..=1.0).contains(&v), "value {v}");
+        // Every configuration here has a positive true factor well above the
+        // f64 underflow threshold, so 0 would be a precision failure.
+        assert!(v.is_finite() && v > 0.0 && v <= 1.0, "value {v}");
     }
 }
 
