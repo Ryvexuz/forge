@@ -1,6 +1,7 @@
 //! Unified versioned asset database (`core/asset-db`, Node 5.1).
 
 mod cache;
+pub mod cdc;
 pub mod codec;
 pub mod graph;
 mod lock;
