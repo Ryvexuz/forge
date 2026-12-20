@@ -777,3 +777,35 @@ fn test_27_orientation_measure_saturates_past_half_pi() {
         }
     }
 }
+
+#[test]
+fn test_28_reordered_node_power_overflow_rejected() {
+    // In-order sum stays finite (MAX + e rounds back to MAX), but the tree groups the
+    // three lights at x = -1 and their reordered sum overflows.
+    let e = 2.0_f64.powi(969);
+    let spot = |x: f64, power: f64| LightPrim::spot([x, 0.0, 0.0], power, [x, 0.0, 0.0], 0.1);
+    for sign in [1.0, -1.0] {
+        let lights = [
+            spot(-sign, f64::MAX),
+            spot(-sign, e),
+            spot(-sign, e),
+            spot(sign, e),
+        ];
+        assert!(lights.iter().map(|l| l.power).sum::<f64>().is_finite());
+        assert_eq!(
+            LightTree::build(&lights),
+            Err(LtError::TotalPowerOverflow),
+            "sign {sign}"
+        );
+    }
+    // Every node of an accepted tree near the limit holds finite power and finite pdfs.
+    let lights = [spot(-1.0, f64::MAX / 4.0), spot(-1.0, e), spot(1.0, e)];
+    let tree = LightTree::build(&lights).unwrap();
+    assert!(tree.nodes().iter().all(|n| n.power.is_finite()));
+    for i in 0..lights.len() {
+        let pdf = tree.pdf([0.0; 3], NO_NORMAL, i).unwrap();
+        assert!(pdf.is_finite() && (0.0..=1.0).contains(&pdf), "{i}: {pdf}");
+    }
+    let s = tree.sample([0.0; 3], NO_NORMAL, 0.5).unwrap().unwrap();
+    assert!(s.pdf.is_finite() && s.pdf > 0.0);
+}

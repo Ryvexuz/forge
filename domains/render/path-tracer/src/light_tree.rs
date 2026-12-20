@@ -380,7 +380,7 @@ pub enum LtError {
         /// Offending light index.
         index: usize,
     },
-    /// The summed power of all lights overflows to infinity.
+    /// The summed power of all lights, or of any tree node, overflows to infinity.
     TotalPowerOverflow,
     /// The shading point has a NaN or infinite component.
     NonFiniteShadingPoint,
@@ -591,8 +591,9 @@ impl LightTree {
             .enumerate()
             .map(|(i, l)| l.validated(i))
             .collect::<Result<Vec<_>, _>>()?;
-        // Every node power is a partial sum of positive light powers, so a finite total
-        // keeps all node powers (and SAOH bucket powers) finite.
+        // Cheap early reject. Float addition is not associative, so a finite in-order
+        // total does not bound the tree's reordered node sums: the bottom-up sweep below
+        // checks every interior node as well.
         if !prims.iter().map(|l| l.power).sum::<f64>().is_finite() {
             return Err(LtError::TotalPowerOverflow);
         }
@@ -654,7 +655,11 @@ impl LightTree {
                 let (l, r) = (nodes[left], nodes[right]);
                 nodes[idx].bounds = l.bounds.union(&r.bounds);
                 nodes[idx].cone = l.cone.union(&r.cone);
-                nodes[idx].power = l.power + r.power;
+                let power = l.power + r.power;
+                if !power.is_finite() {
+                    return Err(LtError::TotalPowerOverflow);
+                }
+                nodes[idx].power = power;
             }
         }
 
