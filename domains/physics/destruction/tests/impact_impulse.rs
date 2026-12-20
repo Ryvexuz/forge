@@ -671,6 +671,93 @@ fn indefinite_inertia_fails_closed() {
     assert_eq!(resolve(&a, &wall(), &c), Err(ImpactError::NonFinite));
 }
 
+// HR-G2604 blocker 1: an indefinite tangential effective mass must fail closed rather than
+// silently dropping friction.
+#[test]
+fn indefinite_tangential_mass_fails_closed() {
+    let a = Body {
+        inv_mass: 1.0,
+        inv_inertia: [[-10.0, 0.0, 0.0], ZERO3, ZERO3],
+        velocity: [0.0, 1.0, -1.0],
+        angular_velocity: ZERO3,
+    };
+    let c = Contact {
+        point_offset_a: [0.0, 0.0, 1.0],
+        point_offset_b: ZERO3,
+        normal: [0.0, 0.0, -1.0],
+        restitution: 0.0,
+        friction: 0.5,
+    };
+    // The normal direction alone is well posed.
+    assert_close(
+        effective_mass_along(&a, &wall(), &c, c.normal).unwrap(),
+        1.0,
+        EPS,
+        "knn",
+    );
+    assert_eq!(resolve(&a, &wall(), &c), Err(ImpactError::NonFinite));
+}
+
+// HR-G2604 blocker 2: a finite slip whose squared length overflows still gets Coulomb friction.
+#[test]
+fn huge_finite_slip_still_applies_coulomb_cap() {
+    let a = point_mass(1.0, [1e155, 1.0, 0.0]);
+    let r = resolve(&a, &wall(), &centered([0.0, 1.0, 0.0], 0.0, 0.5)).unwrap();
+    assert_close(r.normal_impulse, 1.0, EPS, "j");
+    assert_vec_close(r.tangent_impulse, [0.5, 0.0, 0.0], EPS, "tangent impulse");
+    assert_vec_close(r.delta_v_a, [-0.5, -1.0, 0.0], EPS, "delta_v_a");
+}
+
+// HR-G2604 blocker 2: a post-normal slip that overflows to non-finite must fail closed rather
+// than silently dropping friction. Velocities and deltas are all finite; only the post-impulse
+// contact-point velocity of A (1e308 linear + 1e308 from the new spin) overflows.
+#[test]
+fn non_finite_post_normal_slip_fails_closed() {
+    let a = Body {
+        inv_mass: 1.0,
+        inv_inertia: [ZERO3, [1e308, 0.0, 0.0], ZERO3],
+        velocity: [1e308, 1.0, 0.0],
+        angular_velocity: ZERO3,
+    };
+    let c = Contact {
+        point_offset_a: [0.0, 0.0, 1.0],
+        point_offset_b: ZERO3,
+        normal: [0.0, 1.0, 0.0],
+        restitution: 0.0,
+        friction: 0.5,
+    };
+    assert_eq!(resolve(&a, &wall(), &c), Err(ImpactError::NonFinite));
+    let frictionless = Contact { friction: 0.0, ..c };
+    assert_eq!(
+        resolve(&a, &wall(), &frictionless),
+        Err(ImpactError::NonFinite)
+    );
+}
+
+// HR-G2604 blocker 3: `effective_mass_along` rejects a non-positive value.
+#[test]
+fn effective_mass_along_rejects_non_positive() {
+    let mut a = point_mass(1.0, ZERO3);
+    a.inv_inertia = diag([-10.0; 3]);
+    let c = Contact {
+        point_offset_a: [0.0, 1.0, 0.0],
+        point_offset_b: ZERO3,
+        normal: [1.0, 0.0, 0.0],
+        restitution: 0.0,
+        friction: 0.0,
+    };
+    assert_eq!(
+        effective_mass_along(&a, &wall(), &c, [1.0, 0.0, 0.0]),
+        Err(ImpactError::NonFinite)
+    );
+    // An exact cancellation to zero is degenerate too: 1 / m + (-1) = 0.
+    a.inv_inertia = diag([-1.0; 3]);
+    assert_eq!(
+        effective_mass_along(&a, &wall(), &c, [1.0, 0.0, 0.0]),
+        Err(ImpactError::NonFinite)
+    );
+}
+
 #[test]
 fn non_unit_normal_is_rejected() {
     let a = point_mass(1.0, [1.0, 0.0, 0.0]);

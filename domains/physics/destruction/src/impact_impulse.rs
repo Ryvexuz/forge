@@ -127,6 +127,9 @@ pub fn relative_velocity(a: &Body, b: &Body, c: &Contact) -> [f64; 3] {
 /// This is the inverse of the effective mass along `dir`: an impulse `λ·dir` changes the
 /// relative contact velocity along `dir` by `λ·(d·K·d)`. For a point mass `m` against a static
 /// body it equals `1/m`.
+///
+/// Returns [`ImpactError::NonFinite`] when the value is non-finite or not strictly positive
+/// (for example from an indefinite inertia tensor).
 pub fn effective_mass_along(
     a: &Body,
     b: &Body,
@@ -143,7 +146,7 @@ pub fn effective_mass_along(
     }
     check_unit(dir)?;
     let k = quad_k(a, b, c, dir);
-    if !k.is_finite() {
+    if !k.is_finite() || k <= 0.0 {
         return Err(ImpactError::NonFinite);
     }
     Ok(k)
@@ -203,18 +206,23 @@ pub fn resolve(a: &Body, b: &Body, c: &Contact) -> Result<ImpulseResult, ImpactE
         c.point_offset_b,
     );
     let slip = sub(v_rel_after_normal, scale(n, dot(v_rel_after_normal, n)));
-    let slip_speed = norm(slip);
+    if !all_finite(&slip) {
+        return Err(ImpactError::NonFinite);
+    }
 
     let mut tangent_impulse = [0.0; 3];
-    if c.friction > 0.0 && j > 0.0 && slip_speed > 0.0 && slip_speed.is_finite() {
-        let t = scale(slip, 1.0 / slip_speed);
+    if c.friction > 0.0
+        && j > 0.0
+        && let Some((t, slip_speed)) = unit_and_length(slip)?
+    {
         let ktt = quad_k(a, b, c, t);
-        if ktt.is_finite() && ktt > 0.0 {
-            let stick = slip_speed / ktt;
-            let cap = c.friction * j;
-            let magnitude = stick.min(cap);
-            tangent_impulse = scale(t, -magnitude);
+        if !ktt.is_finite() || ktt <= 0.0 {
+            return Err(ImpactError::NonFinite);
         }
+        let stick = slip_speed / ktt;
+        let cap = c.friction * j;
+        let magnitude = stick.min(cap);
+        tangent_impulse = scale(t, -magnitude);
     }
 
     let total = add(normal_p, tangent_impulse);
@@ -340,8 +348,37 @@ fn scale(a: [f64; 3], s: f64) -> [f64; 3] {
     [a[0] * s, a[1] * s, a[2] * s]
 }
 
+/// Euclidean length with max-component scaling, so finite vectors whose squared length would
+/// overflow (components above roughly `1.34e154`) still get a finite length.
 fn norm(a: [f64; 3]) -> f64 {
-    dot(a, a).sqrt()
+    let m = max_abs(a);
+    if m == 0.0 || !m.is_finite() {
+        return m;
+    }
+    let s = scale(a, 1.0 / m);
+    m * dot(s, s).sqrt()
+}
+
+/// Unit direction and length of a finite vector, `None` for the zero vector.
+///
+/// The direction is formed from the max-scaled vector so it stays finite even when the length
+/// overflows; an overflowing length is reported as [`ImpactError::NonFinite`].
+fn unit_and_length(a: [f64; 3]) -> Result<Option<([f64; 3], f64)>, ImpactError> {
+    let m = max_abs(a);
+    if m == 0.0 {
+        return Ok(None);
+    }
+    let s = scale(a, 1.0 / m);
+    let scaled_len = dot(s, s).sqrt();
+    let len = m * scaled_len;
+    if !len.is_finite() {
+        return Err(ImpactError::NonFinite);
+    }
+    Ok(Some((scale(s, 1.0 / scaled_len), len)))
+}
+
+fn max_abs(a: [f64; 3]) -> f64 {
+    a[0].abs().max(a[1].abs()).max(a[2].abs())
 }
 
 fn mat_vec(m: &[[f64; 3]; 3], v: [f64; 3]) -> [f64; 3] {
