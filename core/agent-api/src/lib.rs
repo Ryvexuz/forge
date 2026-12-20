@@ -2,6 +2,7 @@
 
 pub mod brief_exec;
 pub mod capabilities;
+pub mod glob_match;
 pub mod headless;
 pub mod json;
 pub mod json_patch;

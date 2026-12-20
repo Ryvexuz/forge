@@ -1,6 +1,7 @@
 //! Core skeletal animation, keyframe curves, blending, two-bone/foot IK, and glTF skin/clip import.
 
 pub mod arc_length_table;
+pub mod bezier_fit;
 pub mod catmull_rom;
 pub mod clip;
 pub mod curve;

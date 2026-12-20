@@ -6,6 +6,7 @@ pub mod config;
 pub mod drawing;
 pub mod dxf;
 pub mod error;
+pub mod helical_spring;
 pub mod hlr;
 pub mod interference;
 pub mod limit_fit;

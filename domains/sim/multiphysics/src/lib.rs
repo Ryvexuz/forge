@@ -8,6 +8,7 @@ pub mod joule;
 mod msh_study;
 pub mod slab_transient;
 pub mod solver;
+pub mod stefan_melt;
 mod thermal_box;
 pub mod thermal_network;
 mod thermo_elastic;

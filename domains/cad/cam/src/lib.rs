@@ -1,3 +1,4 @@
+pub mod arc_fit;
 pub mod backplot;
 pub mod brep_cam;
 pub mod chip_thinning;

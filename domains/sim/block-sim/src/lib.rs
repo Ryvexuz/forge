@@ -8,6 +8,7 @@ pub mod metrics;
 pub mod motor;
 pub mod pid_controller;
 pub mod rk45;
+pub mod routh_hurwitz;
 pub mod sim;
 pub mod slew_limit;
 pub mod tustin_discretize;
