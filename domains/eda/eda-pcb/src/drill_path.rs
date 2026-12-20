@@ -107,8 +107,10 @@ fn distance_nm(a: (i64, i64), b: (i64, i64)) -> u128 {
     while lo < hi {
         let mid = lo + (hi - lo).div_ceil(2);
         let k = mid - (1u128 << 64);
-        let k2 = k * k;
-        let le_sum = match k.checked_shl(65).and_then(|t| t.checked_add(k2)) {
+        let le_sum = match k
+            .checked_mul(1u128 << 65)
+            .and_then(|t| t.checked_add(k * k))
+        {
             Some(rhs) => rhs <= sum_lo,
             None => false,
         };
@@ -350,22 +352,67 @@ mod tests {
         assert!(!two_opt_pass((0, 0), &mut tour));
     }
 
+    fn mul_u128_wide(a: u128, b: u128) -> (u128, u128) {
+        let a_lo = a & u128::from(u64::MAX);
+        let a_hi = a >> 64;
+        let b_lo = b & u128::from(u64::MAX);
+        let b_hi = b >> 64;
+        let p0 = a_lo * b_lo;
+        let p1 = a_lo * b_hi;
+        let p2 = a_hi * b_lo;
+        let p3 = a_hi * b_hi;
+        let (lo1, c1) = p0.overflowing_add(p1 << 64);
+        let (lo, c2) = lo1.overflowing_add(p2 << 64);
+        let hi = p3 + (p1 >> 64) + (p2 >> 64) + u128::from(c1) + u128::from(c2);
+        (hi, lo)
+    }
+
+    fn add_u256(a: (u128, u128), b: (u128, u128)) -> (u128, u128) {
+        let (lo, carry) = a.1.overflowing_add(b.1);
+        let hi =
+            a.0.checked_add(b.0 + u128::from(carry))
+                .expect("sum fits in u256");
+        (hi, lo)
+    }
+
+    fn assert_exact_distance(a: (i64, i64), b: (i64, i64)) -> u128 {
+        let d = distance_nm(a, b);
+        let dx = (i128::from(b.0) - i128::from(a.0)).unsigned_abs();
+        let dy = (i128::from(b.1) - i128::from(a.1)).unsigned_abs();
+        let sum = add_u256(mul_u128_wide(dx, dx), mul_u128_wide(dy, dy));
+        let d2 = mul_u128_wide(d, d);
+        let d_next = d.checked_add(1).expect("d + 1 fits in u128");
+        let d_next2 = mul_u128_wide(d_next, d_next);
+        assert!(d2 <= sum, "d^2 > dx^2 + dy^2 for {a:?} -> {b:?}: d={d}");
+        assert!(
+            sum < d_next2,
+            "(d+1)^2 <= dx^2 + dy^2 for {a:?} -> {b:?}: d={d}"
+        );
+        d
+    }
+
     #[test]
     fn distance_nm_handles_extreme_i64_coords() {
         // |dx| = |dy| = 2^64 - 1, exact floor(sqrt(2 * (2^64 - 1)^2)).
-        let d = distance_nm((i64::MIN, i64::MIN), (i64::MAX, i64::MAX));
-        let side = (i128::from(i64::MAX) - i128::from(i64::MIN)).unsigned_abs();
-        assert!(d > side);
-        // Check d^2 <= 2*side^2 < (d+1)^2 using exact split around 2^64.
-        let s2 = side * side;
-        let (sum_lo, carry) = s2.overflowing_add(s2);
-        assert!(carry);
-        let k = d - (1u128 << 64);
-        assert!((k << 65) + k * k <= sum_lo);
-        let k_next = k + 1;
-        let next_overflow = k_next
-            .checked_shl(65)
-            .and_then(|t| t.checked_add(k_next * k_next));
-        assert!(next_overflow.is_none_or(|rhs| rhs > sum_lo));
+        let d = assert_exact_distance((i64::MIN, i64::MIN), (i64::MAX, i64::MAX));
+        assert_eq!(d, 26_087_635_650_665_564_423_u128);
+        assert_eq!(
+            assert_exact_distance((i64::MIN, i64::MAX), (i64::MAX, i64::MIN)),
+            d
+        );
+        // Exact transition across carry = false (2^64 - 1) -> carry = true (2^64).
+        assert_eq!(
+            assert_exact_distance((i64::MIN, i64::MIN), (i64::MAX, i64::MIN + 6_074_000_999)),
+            (1u128 << 64) - 1
+        );
+        assert_eq!(
+            assert_exact_distance((i64::MIN, i64::MIN), (i64::MAX, i64::MIN + 6_074_001_000)),
+            1u128 << 64
+        );
+        // Exact transition past (2^64 + 1)^2 = 2^128 + 2^65 + 1.
+        assert_eq!(
+            assert_exact_distance((i64::MIN, i64::MIN), (i64::MAX, i64::MIN + 8_589_934_592)),
+            (1u128 << 64) + 1
+        );
     }
 }

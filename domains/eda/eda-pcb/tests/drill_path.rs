@@ -294,6 +294,40 @@ fn travel_length_exact_on_3_4_5_triangle() {
 }
 
 #[test]
+fn travel_length_exact_on_extreme_i64_coordinates() {
+    // Public travel_length bypasses plan() validation and exercises the u128-overflow fallback.
+    let diag = [hole(1, i64::MAX, i64::MAX, 1)];
+    assert_eq!(
+        travel_length((i64::MIN, i64::MIN), &diag),
+        26_087_635_650_665_564_423_u128
+    );
+
+    // Exact transition across carry = false (2^64 - 1) -> carry = true (2^64).
+    assert_eq!(
+        travel_length(
+            (i64::MIN, i64::MIN),
+            &[hole(1, i64::MAX, i64::MIN + 6_074_000_999, 1)]
+        ),
+        (1u128 << 64) - 1
+    );
+    assert_eq!(
+        travel_length(
+            (i64::MIN, i64::MIN),
+            &[hole(1, i64::MAX, i64::MIN + 6_074_001_000, 1)]
+        ),
+        1u128 << 64
+    );
+    // Exact transition past (2^64 + 1)^2 = 2^128 + 2^65 + 1.
+    assert_eq!(
+        travel_length(
+            (i64::MIN, i64::MIN),
+            &[hole(1, i64::MAX, i64::MIN + 8_589_934_592, 1)]
+        ),
+        (1u128 << 64) + 1
+    );
+}
+
+#[test]
 fn empty_input_is_rejected() {
     assert_eq!(plan(&[], (0, 0), 5), Err(DrillPathError::Empty));
     assert_eq!(plan_naive(&[], (0, 0)), Err(DrillPathError::Empty));
