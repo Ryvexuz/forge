@@ -19,6 +19,7 @@ pub mod morton_tile;
 pub mod pbr;
 pub mod post;
 pub mod raster;
+pub mod ray_aabb;
 pub mod replay;
 pub mod scene;
 pub mod taa;
