@@ -4,6 +4,7 @@
 //! and samples 3D `VoxelGiGrid` irradiance using portable WGSL core 32-bit `atomicMax`
 //! visibility buffers.
 
+pub mod hilbert_curve;
 pub mod lod_select;
 pub mod meshlet_cone;
 
