@@ -6,6 +6,7 @@
 pub mod brush;
 pub mod config;
 pub mod dyntopo;
+pub mod falloff_curve;
 pub mod gpu_sculpt;
 pub mod mesh;
 pub mod model_scene;
