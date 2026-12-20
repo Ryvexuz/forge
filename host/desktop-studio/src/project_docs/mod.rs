@@ -13,6 +13,7 @@ pub mod cad_part;
 pub mod dcc_stage;
 pub mod image_doc;
 pub mod media_ws;
+pub mod sim_analysis;
 
 use crate::{DesktopStudioApp, session::StudioSessionData};
 
