@@ -937,6 +937,181 @@ fn spherical_joints_at_max_and_origin_keep_unit_basis() {
     assert_unit_orthonormal(&m, 6);
 }
 
+const TILTED: [f64; 3] = [1.0, 1.0, 1.0];
+
+fn planar(a: BodyId, b: BodyId, origin: [f64; 3], axis: [f64; 3]) -> Joint {
+    Joint::new(JointKind::Planar, a, b, origin, axis)
+}
+
+/// Stacked free-motion vectors of `m`, with [`analyze_huge`]'s relative
+/// residual and orthonormality checks plus unit norms and the dof count.
+fn world_basis(m: &Mechanism, dof: usize) -> Vec<FreeMotion> {
+    let r = analyze_huge(m);
+    assert_eq!(r.jacobian_dof, dof);
+    assert_unit_orthonormal(m, dof);
+    m.free_motions().unwrap()
+}
+
+/// Largest `|J v|` over the free motions, in world units. Only meaningful
+/// when the world Jacobian has no huge entries.
+fn max_abs_residual(m: &Mechanism) -> f64 {
+    let jac = m.constraint_jacobian().unwrap();
+    let entry = jac
+        .rows
+        .iter()
+        .flatten()
+        .fold(0.0_f64, |a, x| a.max(x.abs()));
+    assert!(entry <= 1.0, "world Jacobian entry {entry}");
+    m.free_motions()
+        .unwrap()
+        .iter()
+        .map(|fm| {
+            let v: Vec<f64> = jac
+                .bodies
+                .iter()
+                .flat_map(|id| fm[id].iter().copied())
+                .collect();
+            jac.apply(&v)
+                .unwrap()
+                .iter()
+                .fold(0.0_f64, |a, x| a.max(x.abs()))
+        })
+        .fold(0.0_f64, f64::max)
+}
+
+#[test]
+fn far_tilted_planar_joint_keeps_unit_orthonormal_basis() {
+    // HR-G2304-R4: shrinking each vector by |ω| · r before the shift made
+    // the two in-plane translations collapse onto the rotation (dot 0.707
+    // at 1e17, 1.0 from 1e20) or cancel to all-zero vectors (1e300).
+    let s = norm(&TILTED);
+    for x in [1e17, 1e20, 1e300, f64::MAX] {
+        let m = mech(&[0], &[1], &[planar(0, 1, [x, 0.0, 0.0], TILTED)]);
+        let motions = world_basis(&m, 3);
+        let mut rotations = 0;
+        for fm in &motions {
+            let t = fm[&1];
+            // Pure translations stay in the plane; the rotation is about
+            // the normal.
+            let w = norm(&t[..3]);
+            if w == 0.0 {
+                let normal: f64 = (0..3).map(|k| t[3 + k] * TILTED[k] / s).sum();
+                assert!(normal.abs() < 1e-12, "x {x}: {t:?}");
+            } else {
+                rotations += 1;
+                for k in 0..3 {
+                    assert!((t[k] / w - TILTED[k] / s).abs() < 1e-12, "x {x}: {t:?}");
+                }
+            }
+        }
+        assert_eq!(rotations, 1, "x {x}");
+    }
+}
+
+#[test]
+fn tilted_planar_on_far_fixed_link_keeps_unit_orthonormal_basis() {
+    // HR-G2304-R4: at 1e162 a basis vector was all zero, at 1e17 two were
+    // collinear. Body 1 is welded to ground, so it never moves.
+    for x in [1e17, 1e162] {
+        let m = mech(
+            &[0],
+            &[1, 2],
+            &[
+                fixed(0, 1, [x, 0.0, 0.0], X),
+                planar(1, 2, [x, 0.0, 0.0], TILTED),
+            ],
+        );
+        for fm in world_basis(&m, 3) {
+            assert!(norm(&fm[&1]) < 1e-12, "x {x}: {:?}", fm[&1]);
+        }
+    }
+}
+
+#[test]
+fn far_tilted_cylindrical_and_spherical_keep_unit_orthonormal_basis() {
+    // HR-G2304-R4: max |b_i · b_j| was 1.0 and 0.873.
+    let m = mech(
+        &[0],
+        &[1],
+        &[Joint::new(
+            JointKind::Cylindrical,
+            0,
+            1,
+            [f64::MAX, 0.0, 0.0],
+            TILTED,
+        )],
+    );
+    world_basis(&m, 2);
+
+    let m = mech(
+        &[0],
+        &[1, 2],
+        &[
+            fixed(0, 1, [1e100, 0.0, 0.0], X),
+            sph(1, 2, [1e100, 0.0, 0.0], TILTED),
+        ],
+    );
+    for fm in world_basis(&m, 3) {
+        assert!(norm(&fm[&1]) < 1e-12, "{:?}", fm[&1]);
+    }
+}
+
+#[test]
+fn coplanar_planar_joints_spanning_huge_extent_do_not_translate_off_plane() {
+    // HR-G2304-R3/R4: dividing ω' by L ~ 2^1023 magnified the O(ε) QR noise
+    // in v_ref into a unit translation along the normal (max |J v| = 1.0).
+    for x in [1e10, 1e16, 1e20, f64::MAX] {
+        let m = mech(
+            &[0],
+            &[1],
+            &[
+                planar(0, 1, [x, 0.0, 0.0], X),
+                planar(0, 1, [-x, 0.0, 0.0], X),
+            ],
+        );
+        let motions = world_basis(&m, 3);
+        let residual = max_abs_residual(&m);
+        assert!(residual < 1e-12, "x {x}: max |J v| {residual}");
+        for fm in &motions {
+            assert!(fm[&1][3].abs() < 1e-12, "x {x}: {:?}", fm[&1]);
+        }
+    }
+}
+
+#[test]
+fn far_planar_joint_with_second_link_keeps_constraints() {
+    // HR-G2304-R4: Planar (X) at [1e16, 0, 0] plus a Planar (X) or a
+    // Prismatic (Y) at the origin gave max |J v| = 0.556 and 0.665. Both
+    // second-joint attachments (to ground and to body 1) are covered.
+    for x in [1e12, 1e15, 1e16, f64::MAX] {
+        for (a, dof) in [(0, 6), (1, 6)] {
+            let m = mech(
+                &[0],
+                &[1, 2],
+                &[
+                    planar(0, 1, [x, 0.0, 0.0], X),
+                    planar(a, 2, [0.0, 0.0, 0.0], X),
+                ],
+            );
+            world_basis(&m, dof);
+            let residual = max_abs_residual(&m);
+            assert!(residual < 1e-12, "x {x}, a {a}: max |J v| {residual}");
+
+            let m = mech(
+                &[0],
+                &[1, 2],
+                &[
+                    planar(0, 1, [x, 0.0, 0.0], X),
+                    Joint::new(JointKind::Prismatic, a, 2, [0.0; 3], Y),
+                ],
+            );
+            world_basis(&m, 4);
+            let residual = max_abs_residual(&m);
+            assert!(residual < 1e-12, "x {x}, a {a}: max |J v| {residual}");
+        }
+    }
+}
+
 #[test]
 fn multiple_grounded_bodies_merge_into_ground() {
     // A revolute between two grounded bodies only adds redundant rows; the

@@ -28,9 +28,22 @@
 //! `[L ω; v_ref]`. A shift of the reference point and a column scaling both
 //! leave the rank unchanged. They keep the moment rows comparable to the
 //! unit force and couple rows wherever the mechanism sits and whatever its
-//! size. The null-space twists are mapped back to the world origin
-//! (`ω = ω' / L`, `v_0 = v_ref - ω × p_ref`) and re-orthonormalized before
-//! [`Mechanism::free_motions`] returns them.
+//! size.
+//!
+//! [`Mechanism::free_motions`] does not map the analysis-frame vectors
+//! one by one: dividing `ω'` by `L` would magnify their `O(ε)` rounding in
+//! `v_ref` by `L`, and shifting by `ω × p_ref` would swamp small differences
+//! between them. It builds the world-origin basis from the structure of
+//! the null space instead:
+//!
+//! * the pure translations (`ω = 0`) are the null space of the force block
+//!   `J_v`, whose unit entries are the same in every frame;
+//! * the rotation directions are an orthonormal basis of the `ω` rows of
+//!   the analysis-frame null space;
+//! * each rotation's linear part is solved from the world-origin Jacobian
+//!   (moment arms scaled by a power of two), orthogonal to the
+//!   translations, and a one-sided Jacobi SVD of those linear parts makes
+//!   the rotational vectors orthogonal in world units without cancellation.
 //!
 //! The numeric rank comes from a column-pivoted Householder QR of `Jᵀ` with a
 //! relative tolerance of `1e-10 · ‖J‖_F`. `Jᵀ` is scaled by its largest
@@ -68,6 +81,14 @@ pub const RANK_RTOL: f64 = 1e-10;
 
 /// Axes shorter than this are rejected as zero-length.
 const MIN_AXIS_NORM: f64 = 1e-12;
+
+/// A free rotation whose world-origin constraint residual with zero linear
+/// velocity is at most this fraction of the largest scaled moment entry is
+/// returned with `v = 0`: its computed linear part is rounding residue.
+const ZERO_VELOCITY_RTOL: f64 = 1e-13;
+
+/// Sweep limit for the one-sided Jacobi SVD (it converges in far fewer).
+const MAX_JACOBI_SWEEPS: usize = 64;
 
 /// Errors produced by mobility analysis.
 #[derive(Debug, Clone, PartialEq)]
@@ -388,11 +409,10 @@ impl Mechanism {
         let jac = self.assemble(&joints, reference, length)?;
         let (rank, null) = rank_and_null_space(&jac);
         Ok(Decomposition {
+            joints,
             jac,
             rank,
             null,
-            reference,
-            length,
         })
     }
 
@@ -440,13 +460,10 @@ impl Mechanism {
     /// the velocity of the body point at the world origin.
     pub fn free_motions(&self) -> Result<Vec<FreeMotion>, MobilityError> {
         let Decomposition {
-            jac,
-            null,
-            reference,
-            length,
-            ..
+            joints, jac, null, ..
         } = self.decompose()?;
-        Ok(to_world_basis(null, reference, length)
+        Ok(self
+            .world_basis(&joints, &null)?
             .into_iter()
             .map(|v| {
                 jac.bodies
@@ -461,16 +478,102 @@ impl Mechanism {
             })
             .collect())
     }
+
+    /// Orthonormal world-origin basis of the null space spanned by the
+    /// analysis-frame basis `null` (twists `[L ω; v_ref]`).
+    ///
+    /// The null space splits into pure translations `[0; t]` with
+    /// `J_v t = 0`, and one rotation per direction `ω` of the projection of
+    /// the null space onto the `ω` coordinates, paired with the linear part
+    /// `v = -J_v⁺ J_ω ω` that is orthogonal to the translations. Both are
+    /// computed in world units, so no `O(ε)` analysis-frame rounding is
+    /// rescaled by `L` or shifted by `ω × p_ref`:
+    ///
+    /// * the translations are trailing columns of the orthogonal factor of
+    ///   a pivoted QR of `J_vᵀ` (unit force directions in every frame);
+    /// * the rotation directions `W` come from a pivoted QR of the `ω` rows
+    ///   of `null`, which are `O(1)` there;
+    /// * the linear parts `A = -J_v⁺ J_ω W` are solved from the world
+    ///   Jacobian with its moment arms divided by a power of two `σ`, which
+    ///   makes the world twists `[W; σ A]`.
+    ///
+    /// A one-sided Jacobi SVD `A V = U Σ` then gives the columns
+    /// `[W v_j; σ_j u_j]`, which are mutually orthogonal because both `W V`
+    /// and `U` are, and orthogonal to the translations because `A` lies in
+    /// the row space of `J_v`. Each is normalized on its own, so huge or
+    /// tiny `σ_j` cannot cancel against another vector.
+    fn world_basis(
+        &self,
+        joints: &[Joint],
+        null: &[Vec<f64>],
+    ) -> Result<Vec<Vec<f64>>, MobilityError> {
+        let dof = null.len();
+        // Moment arms `p / σ` have components below 2, so `J_s` and every
+        // product with a unit vector stay finite.
+        let extent = joints
+            .iter()
+            .flat_map(|j| j.origin)
+            .fold(0.0_f64, |acc, c| acc.max(c.abs()));
+        let sigma = power_of_two_below(extent);
+        let jac = self.assemble(joints, [0.0; 3], sigma)?;
+        let n3 = 3 * jac.bodies.len();
+        let omega_rows: Vec<Vec<f64>> = jac.rows.iter().map(|r| half(r, 0)).collect();
+        let force_rows: Vec<Vec<f64>> = jac.rows.iter().map(|r| half(r, 3)).collect();
+
+        // Forces have unit entries: no prescaling needed.
+        let tol = RANK_RTOL * scaled_norm(force_rows.iter().flatten().copied());
+        let forces = pivoted_qr(force_rows, n3, tol, usize::MAX);
+        let translations_of_jv = n3 - forces.steps;
+        // In exact arithmetic `translations_of_jv <= dof <= translations_of_jv + n3`;
+        // clamp so that rounding can never change the basis size.
+        let rotations = (dof - translations_of_jv.min(dof)).min(n3);
+        let translations = dof - rotations;
+        let solve_rank = forces.steps.min(n3 - translations);
+
+        let omega_cols: Vec<Vec<f64>> = null.iter().map(|v| half(v, 0)).collect();
+        let dirs = pivoted_qr(omega_cols, n3, -1.0, rotations);
+        let mut w: Vec<Vec<f64>> = (0..rotations).map(|c| column(&dirs.q, c)).collect();
+        let mut a: Vec<Vec<f64>> = w
+            .iter()
+            .map(|wj| {
+                let b: Vec<f64> = omega_rows.iter().map(|row| dot_n(row, wj)).collect();
+                forces.solve_rows(&b, solve_rank)
+            })
+            .collect();
+        jacobi_orthogonalize(&mut a, &mut w);
+
+        let moment_max = omega_rows
+            .iter()
+            .flatten()
+            .fold(0.0_f64, |acc, x| acc.max(x.abs()));
+        let mut basis = Vec::with_capacity(dof);
+        for (wj, aj) in w.iter().zip(&mut a) {
+            let residual = omega_rows
+                .iter()
+                .fold(0.0_f64, |acc, row| acc.max(dot_n(row, wj).abs()));
+            if residual <= ZERO_VELOCITY_RTOL * moment_max {
+                aj.fill(0.0);
+            }
+            basis.push(world_twist(wj, aj, sigma));
+        }
+        let zero = vec![0.0; n3];
+        for c in n3 - translations..n3 {
+            basis.push(interleave(&zero, &column(&forces.q, c)));
+        }
+        for v in &mut basis {
+            apply_sign_convention(v);
+        }
+        Ok(basis)
+    }
 }
 
-/// Jacobian, rank and null-space basis in the analysis frame
-/// (`reference`, `length`).
+/// Canonical joints, and the Jacobian, rank and null-space basis in the
+/// analysis frame.
 struct Decomposition {
+    joints: Vec<Joint>,
     jac: ConstraintJacobian,
     rank: usize,
     null: Vec<Vec<f64>>,
-    reference: [f64; 3],
-    length: f64,
 }
 
 fn to_i64(n: usize) -> i64 {
@@ -545,9 +648,8 @@ fn centroid(joints: &[Joint]) -> [f64; 3] {
 ///
 /// `L` is clamped to `1` for mechanisms that span at most one unit: their
 /// shifted moment arms already lie in `[-1, 1]`, and a smaller `L` would
-/// magnify rounding noise in the origins (and in `ω'` when mapping back via
-/// `ω = ω' / L`) into spurious moment rows and rotations. Fails if an offset
-/// overflows.
+/// magnify rounding noise in the origins into spurious moment rows (and
+/// the rank decision with them). Fails if an offset overflows.
 fn analysis_frame(joints: &[Joint]) -> Result<([f64; 3], f64), MobilityError> {
     let reference = centroid(joints);
     let mut extent = 0.0_f64;
@@ -560,77 +662,123 @@ fn analysis_frame(joints: &[Joint]) -> Result<([f64; 3], f64), MobilityError> {
             extent = extent.max(d.abs());
         }
     }
-    let length = if extent > 1.0 {
-        // Power of two, so dividing by it is exact. Keeping only the
-        // exponent bits of the finite, normal `extent` gives exactly
-        // `2^floor(log2 extent) <= 2^1023`; `log2()` would round up to
-        // `1024` near `f64::MAX` and overflow to infinity.
-        f64::from_bits(extent.to_bits() & 0x7ff0_0000_0000_0000)
-    } else {
-        1.0
-    };
-    Ok((reference, length))
+    Ok((reference, power_of_two_below(extent)))
 }
 
-/// Map an orthonormal basis of analysis-frame twists `[L ω; v_ref]` to an
-/// orthonormal basis of the same motions as world-origin twists
-/// `[ω; v_ref - ω × reference]`.
+/// `2^floor(log2 x)` for finite `x > 1`, else `1`.
 ///
-/// Each vector is rescaled by positive factors on the way, which keeps its
-/// span the same, so `ω / L` and the moment term `ω × reference` cannot
-/// overflow. The result is then re-orthonormalized (modified Gram–Schmidt,
-/// applied twice) and given the same sign convention as
-/// [`rank_and_null_space`].
-fn to_world_basis(null: Vec<Vec<f64>>, reference: [f64; 3], length: f64) -> Vec<Vec<f64>> {
-    let r = reference.iter().fold(1.0_f64, |acc, c| acc.max(c.abs()));
-    let mut basis: Vec<Vec<f64>> = Vec::with_capacity(null.len());
-    for mut v in null {
-        // ω = ω' / L with L >= 1, so this cannot overflow.
-        for t in v.as_chunks_mut::<6>().0 {
-            for x in &mut t[..3] {
-                *x /= length;
-            }
-        }
-        let w_max = v
-            .as_chunks::<6>()
-            .0
-            .iter()
-            .flat_map(|t| t[..3].iter())
-            .fold(0.0_f64, |acc, x| acc.max(x.abs()));
-        // Shrink only when `w_max · r > 1`, dividing by w_max then r so that
-        // |ω| <= 1 / r and |ω × reference| <= 2. Shrinking a vector whose ω
-        // is already at most 1 / r would push it to ~1 / r^2 and underflow.
-        let shrink = w_max > 1.0 / r;
-        for t in v.as_chunks_mut::<6>().0 {
-            if shrink {
-                for x in t.iter_mut() {
-                    *x = *x / w_max / r;
+/// A power of two, so dividing by it is exact. Keeping only the exponent
+/// bits of the finite, normal `x` gives exactly `2^floor(log2 x) <= 2^1023`;
+/// `log2()` would round up to `1024` near `f64::MAX` and overflow to
+/// infinity.
+fn power_of_two_below(x: f64) -> f64 {
+    if x > 1.0 {
+        f64::from_bits(x.to_bits() & 0x7ff0_0000_0000_0000)
+    } else {
+        1.0
+    }
+}
+
+/// The `ω` (`offset = 0`) or `v` (`offset = 3`) half of every body's twist
+/// in a stacked twist vector or Jacobian row.
+fn half(v: &[f64], offset: usize) -> Vec<f64> {
+    v.as_chunks::<6>()
+        .0
+        .iter()
+        .flat_map(|t| t[offset..offset + 3].iter().copied())
+        .collect()
+}
+
+/// Stack per-body `ω` and `v` halves back into `[ω; v]` twists.
+fn interleave(omega: &[f64], v: &[f64]) -> Vec<f64> {
+    omega
+        .as_chunks::<3>()
+        .0
+        .iter()
+        .zip(v.as_chunks::<3>().0)
+        .flat_map(|(w, t)| w.iter().chain(t).copied())
+        .collect()
+}
+
+/// Column `c` of a matrix stored as rows.
+fn column(rows: &[Vec<f64>], c: usize) -> Vec<f64> {
+    rows.iter().map(|row| row[c]).collect()
+}
+
+fn dot_n(a: &[f64], b: &[f64]) -> f64 {
+    a.iter().zip(b).map(|(x, y)| x * y).sum()
+}
+
+/// Unit world twist `[ω; σ v]` (normalized) for a unit `ω` and `v` with
+/// `|v| <= ~1`, without overflowing `σ v` or underflowing `ω / (σ |v|)`.
+fn world_twist(omega: &[f64], v: &[f64], sigma: f64) -> Vec<f64> {
+    let c = scaled_norm(v.iter().copied());
+    let mut t = if c <= 1.0 / sigma {
+        // `σ |v| <= 1`: no overflow, and `ω` keeps full precision.
+        let sv: Vec<f64> = v.iter().map(|x| x * sigma).collect();
+        interleave(omega, &sv)
+    } else {
+        // Divide by `σ |v| > 1` instead: `|ω| / c <= σ` stays finite.
+        let w: Vec<f64> = omega.iter().map(|x| x / c / sigma).collect();
+        let u: Vec<f64> = v.iter().map(|x| x / c).collect();
+        interleave(&w, &u)
+    };
+    normalize_in_place(&mut t);
+    t
+}
+
+/// One-sided (Hestenes) Jacobi SVD: rotate the columns `a` until they are
+/// mutually orthogonal to working precision relative to their own norms,
+/// applying the same plane rotations to the companion columns `w`.
+///
+/// The orthogonality is relative, so a tiny column stays accurate next to
+/// a huge one. Rotations preserve the orthonormality of `w`.
+fn jacobi_orthogonalize(a: &mut [Vec<f64>], w: &mut [Vec<f64>]) {
+    let k = a.len();
+    for _ in 0..MAX_JACOBI_SWEEPS {
+        let mut rotated = false;
+        for i in 0..k {
+            for j in i + 1..k {
+                let alpha = scaled_norm(a[i].iter().copied());
+                let beta = scaled_norm(a[j].iter().copied());
+                if alpha == 0.0 || beta == 0.0 {
+                    continue;
+                }
+                // Cosine of the angle between the columns.
+                let gamma = a[i]
+                    .iter()
+                    .zip(&a[j])
+                    .map(|(x, y)| (x / alpha) * (y / beta))
+                    .sum::<f64>();
+                if gamma.abs() <= 8.0 * f64::EPSILON {
+                    continue;
+                }
+                // Rotation angle that zeroes `a_i · a_j`:
+                // cot(2θ) = (β² - α²) / (2 a_i · a_j).
+                let zeta = (beta / alpha - alpha / beta) / (2.0 * gamma);
+                let t = zeta.signum() / (zeta.abs() + zeta.hypot(1.0));
+                if t == 0.0 {
+                    // Norm ratio beyond the f64 range: the rotation is
+                    // below rounding.
+                    continue;
+                }
+                rotated = true;
+                let cs = 1.0 / t.hypot(1.0);
+                let sn = cs * t;
+                for cols in [&mut *a, &mut *w] {
+                    let (lo, hi) = cols.split_at_mut(j);
+                    for (x, y) in lo[i].iter_mut().zip(hi[0].iter_mut()) {
+                        let (p, q) = (*x, *y);
+                        *x = cs * p - sn * q;
+                        *y = sn * p + cs * q;
+                    }
                 }
             }
-            let wxp = cross([t[0], t[1], t[2]], reference);
-            t[3] -= wxp[0];
-            t[4] -= wxp[1];
-            t[5] -= wxp[2];
         }
-        // Normalize first: after shrinking, a translation-heavy vector can
-        // have norm ~1 / r, and projecting before normalizing would
-        // underflow the `d * b` terms (~1 / r^2) and cancel it to zero.
-        normalize_in_place(&mut v);
-        for _ in 0..2 {
-            for b in &basis {
-                let d: f64 = v.iter().zip(b).map(|(x, y)| x * y).sum();
-                for (x, y) in v.iter_mut().zip(b) {
-                    *x -= d * y;
-                }
-            }
-            normalize_in_place(&mut v);
+        if !rotated {
+            break;
         }
-        basis.push(v);
     }
-    for v in &mut basis {
-        apply_sign_convention(v);
-    }
-    basis
 }
 
 /// Scale `v` to unit Euclidean norm (left unchanged if it is zero).
@@ -763,8 +911,6 @@ fn joint_order(x: &Joint, y: &Joint) -> Ordering {
 /// of the norms, Householder vectors or reflections can overflow.
 fn rank_and_null_space(jac: &ConstraintJacobian) -> (usize, Vec<Vec<f64>>) {
     let n = jac.cols();
-    let m = jac.rows.len();
-
     // a[i][j] = J[j][i], stored column-major as Vec of columns for pivoting.
     let mut cols: Vec<Vec<f64>> = jac.rows.clone();
     let scale = cols
@@ -777,13 +923,63 @@ fn rank_and_null_space(jac: &ConstraintJacobian) -> (usize, Vec<Vec<f64>>) {
         }
     }
     let tol = RANK_RTOL * scaled_norm(cols.iter().flatten().copied());
-    // q is n × n, stored as rows.
-    let mut q: Vec<Vec<f64>> = (0..n)
-        .map(|i| (0..n).map(|j| if i == j { 1.0 } else { 0.0 }).collect())
+    let qr = pivoted_qr(cols, n, tol, usize::MAX);
+    let rank = qr.steps;
+    let null = (rank..n)
+        .map(|c| {
+            let mut v = column(&qr.q, c);
+            apply_sign_convention(&mut v);
+            v
+        })
+        .collect();
+    (rank, null)
+}
+
+/// Column-pivoted Householder QR `A P = Q R` of the `len × cols.len()`
+/// matrix with columns `cols`, stopped after `max_steps` reflections or
+/// once every remaining trailing column norm is at most `tol`.
+struct PivotedQr {
+    /// The full `len × len` orthogonal factor `Q`, stored as rows.
+    q: Vec<Vec<f64>>,
+    /// The columns of `R` in pivot order: `r[c][i]` is `R[i][c]` for
+    /// `i < steps`.
+    r: Vec<Vec<f64>>,
+    /// `perm[c]` is the original index of pivot column `c`.
+    perm: Vec<usize>,
+    /// Number of reflections applied (the numeric rank when stopped by
+    /// `tol`).
+    steps: usize,
+}
+
+impl PivotedQr {
+    /// Minimal-norm `x` in the span of the leading `rank <= steps` columns
+    /// of `Q` with `Aᵀ x = -b` on the `rank` pivot rows of `Aᵀ`.
+    ///
+    /// Row `perm[c]` of `Aᵀ` is `(Q R e_c)ᵀ`, so with `x = Q₁ y` the pivot
+    /// equations are the lower-triangular system `R₁₁ᵀ y = -b_perm`.
+    fn solve_rows(&self, b: &[f64], rank: usize) -> Vec<f64> {
+        let mut y = vec![0.0; rank];
+        for c in 0..rank {
+            let rc = &self.r[c];
+            let s: f64 = rc[..c].iter().zip(&y).map(|(r, y)| r * y).sum();
+            y[c] = (-b[self.perm[c]] - s) / rc[c];
+        }
+        self.q
+            .iter()
+            .map(|row| row[..rank].iter().zip(&y).map(|(q, y)| q * y).sum())
+            .collect()
+    }
+}
+
+fn pivoted_qr(mut cols: Vec<Vec<f64>>, len: usize, tol: f64, max_steps: usize) -> PivotedQr {
+    let mut perm: Vec<usize> = (0..cols.len()).collect();
+    // q is len × len, stored as rows.
+    let mut q: Vec<Vec<f64>> = (0..len)
+        .map(|i| (0..len).map(|j| if i == j { 1.0 } else { 0.0 }).collect())
         .collect();
 
-    let mut rank = 0;
-    for j in 0..n.min(m) {
+    let mut steps = 0;
+    for j in 0..len.min(cols.len()).min(max_steps) {
         // Pivot: the remaining column with the largest trailing norm.
         let mut best = j;
         let mut best_norm = -1.0;
@@ -798,39 +994,39 @@ fn rank_and_null_space(jac: &ConstraintJacobian) -> (usize, Vec<Vec<f64>>) {
             break;
         }
         cols.swap(j, best);
+        perm.swap(j, best);
 
-        // Householder vector for cols[j][j..].
+        // Householder reflector `H = I - τ u uᵀ` with `u[0] = 1` mapping
+        // cols[j][j..] to `β e_0` (LAPACK `dlarfg`). It is the identity when
+        // the column is already `α e_0`, and `u = x / (α - β)` keeps
+        // axis-aligned columns exact (no `1 / √2` normalization).
         let x = &cols[j][j..];
-        let alpha = if x[0] >= 0.0 { -best_norm } else { best_norm };
-        let mut v: Vec<f64> = x.to_vec();
-        v[0] -= alpha;
-        let vn = scaled_norm(v.iter().copied());
-        if vn > 0.0 {
-            for t in &mut v {
-                *t /= vn;
-            }
+        let alpha = x[0];
+        if scaled_norm(x[1..].iter().copied()) > 0.0 {
+            let beta = if alpha >= 0.0 { -best_norm } else { best_norm };
+            let scale = alpha - beta;
+            let mut u: Vec<f64> = x.iter().map(|t| t / scale).collect();
+            u[0] = 1.0;
+            let tau = (beta - alpha) / beta;
             for col in cols.iter_mut().skip(j) {
-                let d: f64 = col[j..].iter().zip(&v).map(|(a, b)| a * b).sum();
-                for (a, b) in col[j..].iter_mut().zip(&v) {
-                    *a -= 2.0 * d * b;
+                let d = tau * dot_n(&col[j..], &u);
+                for (a, b) in col[j..].iter_mut().zip(&u) {
+                    *a -= d * b;
                 }
             }
             for row in &mut q {
-                let d: f64 = row[j..].iter().zip(&v).map(|(a, b)| a * b).sum();
-                for (a, b) in row[j..].iter_mut().zip(&v) {
-                    *a -= 2.0 * d * b;
+                let d = tau * dot_n(&row[j..], &u);
+                for (a, b) in row[j..].iter_mut().zip(&u) {
+                    *a -= d * b;
                 }
             }
         }
-        rank += 1;
+        steps += 1;
     }
-
-    let null = (rank..n)
-        .map(|c| {
-            let mut v: Vec<f64> = q.iter().map(|row| row[c]).collect();
-            apply_sign_convention(&mut v);
-            v
-        })
-        .collect();
-    (rank, null)
+    PivotedQr {
+        q,
+        r: cols,
+        perm,
+        steps,
+    }
 }
