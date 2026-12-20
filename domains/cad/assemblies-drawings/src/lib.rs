@@ -7,6 +7,7 @@ pub mod dxf;
 pub mod error;
 pub mod hlr;
 pub mod interference;
+pub mod limit_fit;
 pub mod math;
 pub mod mobility;
 pub mod regenerated;
