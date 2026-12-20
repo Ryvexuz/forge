@@ -13,6 +13,7 @@ pub mod mobility;
 pub mod regenerated;
 pub mod sheet_frame;
 pub mod solver;
+pub mod spur_gear;
 pub mod tolerance_stack;
 
 pub use assembly::{
