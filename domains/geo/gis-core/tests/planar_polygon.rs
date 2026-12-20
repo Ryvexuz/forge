@@ -729,6 +729,67 @@ fn near_f64_max_perimeter_reports_overflow() {
 }
 
 #[test]
+fn overflowing_edge_span_winding_and_locate() {
+    let s = 1.0e308;
+    // Edge A->B has dx = 2e308, overflowing unscaled f64 subtraction.
+    let tri_ccw = [[-s, 0.0], [s, s], [-s, s]];
+    let tri_cw = [[-s, 0.0], [-s, s], [s, s]];
+
+    let inside = [-0.5 * s, 0.75 * s];
+    assert_eq!(winding_number(&tri_ccw, inside), Ok(1));
+    assert_eq!(locate(&tri_ccw, inside, 0.0), Ok(PointLocation::Inside));
+    assert_eq!(winding_number(&tri_cw, inside), Ok(-1));
+    assert_eq!(locate(&tri_cw, inside, 0.0), Ok(PointLocation::Inside));
+
+    // Points lying strictly on the overflowing diagonal edge A->B.
+    for on_edge in [[0.0, 0.5 * s], [-0.5 * s, 0.25 * s]] {
+        assert_eq!(
+            locate(&tri_ccw, on_edge, 0.0),
+            Ok(PointLocation::OnBoundary)
+        );
+        assert_eq!(locate(&tri_cw, on_edge, 0.0), Ok(PointLocation::OnBoundary));
+    }
+
+    // Points strictly outside below the overflowing diagonal edge A->B.
+    for outside in [[0.0, 0.25 * s], [0.5 * s, 0.0]] {
+        assert_eq!(winding_number(&tri_ccw, outside), Ok(0));
+        assert_eq!(locate(&tri_ccw, outside, 0.0), Ok(PointLocation::Outside));
+    }
+
+    // Full f64::MAX span where both coordinate differences and 0.5-scaled hypot overflow.
+    let m = f64::MAX;
+    let max_tri = [[-m, -m], [m, m], [-m, m]];
+    assert_eq!(winding_number(&max_tri, [-0.5 * m, 0.5 * m]), Ok(1));
+    assert_eq!(
+        locate(&max_tri, [-0.5 * m, 0.5 * m], 0.0),
+        Ok(PointLocation::Inside)
+    );
+    assert_eq!(
+        locate(&max_tri, [0.0, 0.0], 0.0),
+        Ok(PointLocation::OnBoundary)
+    );
+    assert_eq!(winding_number(&max_tri, [0.5 * m, -0.5 * m]), Ok(0));
+    assert_eq!(
+        locate(&max_tri, [0.5 * m, -0.5 * m], 0.0),
+        Ok(PointLocation::Outside)
+    );
+
+    // Subnormal offset from an overflowing horizontal edge must not collapse to OnBoundary.
+    let horiz = [[-m, 0.0], [m, 0.0], [0.0, m]];
+    let subnormal_in = [0.0, f64::from_bits(1)];
+    assert_eq!(winding_number(&horiz, subnormal_in), Ok(1));
+    assert_eq!(locate(&horiz, subnormal_in, 0.0), Ok(PointLocation::Inside));
+    assert_eq!(
+        locate(&horiz, subnormal_in, f64::from_bits(2)),
+        Ok(PointLocation::OnBoundary)
+    );
+    assert_eq!(
+        locate(&horiz, [0.5 * m, -0.5 * m], f64::INFINITY),
+        Ok(PointLocation::OnBoundary)
+    );
+}
+
+#[test]
 fn tiny_square_1e_minus_200_orientation_and_centroid() {
     let s = 1.0e-200;
     let sq = [[0.0, 0.0], [s, 0.0], [s, s], [0.0, s]];

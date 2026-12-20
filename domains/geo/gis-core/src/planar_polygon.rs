@@ -180,14 +180,8 @@ fn validate_polygon(poly: &[[f64; 2]]) -> Result<&[[f64; 2]], PolygonError> {
     Ok(ring)
 }
 
-/// Returns exact power-of-two scale factors `(inv, scale)` with `inv * scale == 1.0`
-/// that map the largest coordinate magnitude in `ring` into `[0.5, 4.0)` (or `(1.0, 1.0)`
-/// when all coordinates are zero).
-fn coord_scale_factors(ring: &[[f64; 2]]) -> (f64, f64) {
-    let mut max_abs = 0.0f64;
-    for v in ring {
-        max_abs = max_abs.max(v[0].abs()).max(v[1].abs());
-    }
+#[inline]
+fn scale_factors_for_max(max_abs: f64) -> (f64, f64) {
     if max_abs == 0.0 {
         return (1.0, 1.0);
     }
@@ -196,6 +190,17 @@ fn coord_scale_factors(ring: &[[f64; 2]]) -> (f64, f64) {
     let inv = f64::from_bits(((1023 - shift) as u64) << 52);
     let scale = f64::from_bits(((1023 + shift) as u64) << 52);
     (inv, scale)
+}
+
+/// Returns exact power-of-two scale factors `(inv, scale)` with `inv * scale == 1.0`
+/// that map the largest coordinate magnitude in `ring` into `[0.5, 4.0)` (or `(1.0, 1.0)`
+/// when all coordinates are zero).
+fn coord_scale_factors(ring: &[[f64; 2]]) -> (f64, f64) {
+    let mut max_abs = 0.0f64;
+    for v in ring {
+        max_abs = max_abs.max(v[0].abs()).max(v[1].abs());
+    }
+    scale_factors_for_max(max_abs)
 }
 
 /// Computes `(2 * scaled_signed_area, scale)` relative to the first vertex `ring[0]`,
@@ -218,6 +223,8 @@ fn scaled_twice_signed_area(ring: &[[f64; 2]]) -> (f64, f64) {
 ///
 /// Counter-clockwise polygons have positive area; clockwise polygons have negative area.
 /// Returns [`PolygonError::Overflow`] if the resulting area exceeds the finite `f64` range.
+/// Very small polygons whose true area lies below the subnormal `f64` range may underflow
+/// to `Ok(0.0)` while [`orientation`] still resolves the winding sign via scaling.
 pub fn signed_area(poly: &[[f64; 2]]) -> Result<f64, PolygonError> {
     let ring = validate_polygon(poly)?;
     let (area2, scale) = scaled_twice_signed_area(ring);
@@ -329,10 +336,19 @@ pub fn perimeter(poly: &[[f64; 2]]) -> Result<f64, PolygonError> {
 /// Returns > 0 if `p` is left of directed line `a -> b`, 0 if collinear, < 0 if right.
 #[inline]
 fn is_left(a: [f64; 2], b: [f64; 2], p: [f64; 2]) -> f64 {
-    let abx = b[0] - a[0];
-    let aby = b[1] - a[1];
-    let apx = p[0] - a[0];
-    let apy = p[1] - a[1];
+    let mut abx = b[0] - a[0];
+    let mut apx = p[0] - a[0];
+    if !abx.is_finite() || !apx.is_finite() {
+        abx = 0.5 * b[0] - 0.5 * a[0];
+        apx = 0.5 * p[0] - 0.5 * a[0];
+    }
+
+    let mut aby = b[1] - a[1];
+    let mut apy = p[1] - a[1];
+    if !aby.is_finite() || !apy.is_finite() {
+        aby = 0.5 * b[1] - 0.5 * a[1];
+        apy = 0.5 * p[1] - 0.5 * a[1];
+    }
 
     let t1 = abx * apy;
     let t2 = apx * aby;
@@ -340,14 +356,18 @@ fn is_left(a: [f64; 2], b: [f64; 2], p: [f64; 2]) -> f64 {
     if cross.is_normal() || (t1.is_normal() && t2.is_normal()) {
         return cross;
     }
+    if cross.is_finite() && cross != 0.0 && (t1 == 0.0 || t2 == 0.0) {
+        return cross;
+    }
 
-    // Rescale by the largest component magnitude when products overflow or underflow
+    // Rescale by an exact power of two when products overflow or underflow
     // so extreme-scale polygons retain exact orientation sign.
-    let scale = abx.abs().max(aby.abs()).max(apx.abs()).max(apy.abs());
-    if scale == 0.0 || !scale.is_finite() {
+    let max_abs = abx.abs().max(aby.abs()).max(apx.abs()).max(apy.abs());
+    if max_abs == 0.0 {
         return 0.0;
     }
-    (abx / scale) * (apy / scale) - (apx / scale) * (aby / scale)
+    let (inv, _scale) = scale_factors_for_max(max_abs);
+    (abx * inv) * (apy * inv) - (apx * inv) * (aby * inv)
 }
 
 #[inline]
@@ -384,10 +404,11 @@ pub fn winding_number(poly: &[[f64; 2]], p: [f64; 2]) -> Result<i32, PolygonErro
     Ok(winding_number_unchecked(ring, p))
 }
 
-/// Shortest Euclidean distance from point `p` to closed segment `a..=b`.
-fn point_to_segment_distance(p: [f64; 2], a: [f64; 2], b: [f64; 2]) -> f64 {
+/// Returns `true` if the shortest Euclidean distance from point `p` to closed
+/// segment `a..=b` is `<= tol`.
+fn point_to_segment_within(p: [f64; 2], a: [f64; 2], b: [f64; 2], tol: f64) -> bool {
     if p == a || p == b {
-        return 0.0;
+        return true;
     }
 
     let abx = b[0] - a[0];
@@ -395,25 +416,100 @@ fn point_to_segment_distance(p: [f64; 2], a: [f64; 2], b: [f64; 2]) -> f64 {
     let apx = p[0] - a[0];
     let apy = p[1] - a[1];
 
-    let len_sq = abx * abx + aby * aby;
-    if len_sq.is_normal() {
-        let t = ((apx * abx + apy * aby) / len_sq).clamp(0.0, 1.0);
-        let cx = apx - t * abx;
-        let cy = apy - t * aby;
-        return cx.hypot(cy);
+    if abx.is_finite() && aby.is_finite() && apx.is_finite() && apy.is_finite() {
+        let len_sq = abx * abx + aby * aby;
+        if len_sq.is_normal() {
+            let dot = apx * abx + apy * aby;
+            if dot.is_finite() {
+                let t = (dot / len_sq).clamp(0.0, 1.0);
+                let cx = apx - t * abx;
+                let cy = apy - t * aby;
+                let dist = cx.hypot(cy);
+                if dist.is_finite() {
+                    return dist <= tol;
+                }
+            }
+        } else {
+            let len = abx.hypot(aby);
+            if len == 0.0 {
+                let dist = apx.hypot(apy);
+                if dist.is_finite() {
+                    return dist <= tol;
+                }
+            } else if len.is_finite() {
+                let ux = abx / len;
+                let uy = aby / len;
+                let dot = apx * ux + apy * uy;
+                if dot.is_finite() {
+                    let proj = dot.clamp(0.0, len);
+                    let cx = apx - proj * ux;
+                    let cy = apy - proj * uy;
+                    let dist = cx.hypot(cy);
+                    if dist.is_finite() {
+                        return dist <= tol;
+                    }
+                }
+            }
+        }
     }
 
-    let len = abx.hypot(aby);
-    if len == 0.0 {
-        return apx.hypot(apy);
+    // Handle axis-aligned spans directly so tiny perpendicular offsets are never
+    // rounded to zero by the 0.25 scaling fallback below.
+    if a[1] == b[1] && p[0] >= a[0].min(b[0]) && p[0] <= a[0].max(b[0]) {
+        let dy = (p[1] - a[1]).abs();
+        return if dy.is_finite() {
+            dy <= tol
+        } else {
+            tol.is_infinite()
+        };
+    }
+    if a[0] == b[0] && p[1] >= a[1].min(b[1]) && p[1] <= a[1].max(b[1]) {
+        let dx = (p[0] - a[0]).abs();
+        return if dx.is_finite() {
+            dx <= tol
+        } else {
+            tol.is_infinite()
+        };
     }
 
-    let ux = abx / len;
-    let uy = aby / len;
-    let proj = (apx * ux + apy * uy).clamp(0.0, len);
-    let cx = apx - proj * ux;
-    let cy = apy - proj * uy;
-    cx.hypot(cy)
+    // Exact collinearity check inside the segment bounding box ensures points on
+    // overflowing diagonal edges stay consistent with `is_left` even if `dot / len_sq`
+    // rounds by 1 ulp (e.g. for reversed edge direction).
+    if p[0] >= a[0].min(b[0])
+        && p[0] <= a[0].max(b[0])
+        && p[1] >= a[1].min(b[1])
+        && p[1] <= a[1].max(b[1])
+        && is_left(a, b, p) == 0.0
+    {
+        return true;
+    }
+
+    // Overflow-safe fallback: scale by 0.25 so every difference and segment length
+    // stays well within the finite f64 range, then rescale by an exact power of two
+    // so the projection parameter avoids unnecessary rounding.
+    let abx = 0.25 * b[0] - 0.25 * a[0];
+    let aby = 0.25 * b[1] - 0.25 * a[1];
+    let apx = 0.25 * p[0] - 0.25 * a[0];
+    let apy = 0.25 * p[1] - 0.25 * a[1];
+    let max_abs = abx.abs().max(aby.abs()).max(apx.abs()).max(apy.abs());
+    if max_abs == 0.0 {
+        return true;
+    }
+    let (inv, scale) = scale_factors_for_max(max_abs);
+    let sabx = abx * inv;
+    let saby = aby * inv;
+    let sapx = apx * inv;
+    let sapy = apy * inv;
+    let len_sq = sabx * sabx + saby * saby;
+    let sdist = if len_sq == 0.0 {
+        sapx.hypot(sapy)
+    } else {
+        let t = ((sapx * sabx + sapy * saby) / len_sq).clamp(0.0, 1.0);
+        let cx = sapx - t * sabx;
+        let cy = sapy - t * saby;
+        cx.hypot(cy)
+    };
+    sdist * scale <= 0.25 * tol
 }
 
 /// Classifies point `p` relative to `poly` with boundary distance tolerance `tol`.
@@ -429,11 +525,11 @@ pub fn locate(poly: &[[f64; 2]], p: [f64; 2], tol: f64) -> Result<PointLocation,
     }
 
     for pair in ring.windows(2) {
-        if point_to_segment_distance(p, pair[0], pair[1]) <= tol {
+        if point_to_segment_within(p, pair[0], pair[1], tol) {
             return Ok(PointLocation::OnBoundary);
         }
     }
-    if point_to_segment_distance(p, ring[ring.len() - 1], ring[0]) <= tol {
+    if point_to_segment_within(p, ring[ring.len() - 1], ring[0], tol) {
         return Ok(PointLocation::OnBoundary);
     }
 
