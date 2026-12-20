@@ -701,3 +701,39 @@ fn error_display_is_descriptive() {
             .contains("degenerate")
     );
 }
+
+#[test]
+fn invariants_hydrostatic_rounding_noise_is_zero_deviator() {
+    // Exact hydrostatic tensor whose mean `(s + s + s) / 3` is 1 ulp off `s`;
+    // I1, I2, I3 are all normal, so the call must succeed with J2 = J3 = 0.
+    let s = 1.7e-87;
+    let inv = invariants(&StressTensor3::new(s, s, s, 0.0, 0.0, 0.0)).unwrap();
+    assert_rel(inv.i1, 3.0 * s, 1e-15, 3.0 * s, "hydro i1");
+    assert_rel(inv.i2, 3.0 * s * s, 1e-15, 3.0 * s * s, "hydro i2");
+    assert_rel(inv.i3, s * s * s, 1e-15, s * s * s, "hydro i3");
+    assert_eq!(inv.j2, 0.0, "hydro j2");
+    assert_eq!(inv.j3, 0.0, "hydro j3");
+
+    // Sweep the reported failing range: every exact hydrostatic tensor
+    // with normal I3 yields zero deviatoric invariants.
+    let mut s = 1e-102;
+    while s <= 1e-80 {
+        let inv = invariants(&StressTensor3::new(s, s, s, 0.0, 0.0, 0.0))
+            .unwrap_or_else(|e| panic!("s={s:e}: {e:?}"));
+        assert_eq!((inv.j2, inv.j3), (0.0, 0.0), "s={s:e}");
+        s *= 1.27;
+    }
+
+    // Unit scale with shear far below the hydrostatic tolerance: the other
+    // measures treat it as hydrostatic, so invariants must agree.
+    let t = StressTensor3::new(1.0, 1.0, 1.0, 1e-155, 0.0, 0.0);
+    let inv = invariants(&t).unwrap();
+    assert_eq!(inv.i1, 3.0);
+    assert_eq!(inv.i2, 3.0);
+    assert_eq!(inv.i3, 1.0);
+    assert_eq!((inv.j2, inv.j3), (0.0, 0.0));
+    assert_eq!(tresca(&t).unwrap(), 0.0);
+    assert_eq!(max_shear(&t).unwrap(), 0.0);
+    let p = principal_3d(&t).unwrap();
+    assert_eq!((p.s1, p.s2, p.s3), (1.0, 1.0, 1.0));
+}

@@ -470,12 +470,23 @@ pub fn invariants(t: &StressTensor3) -> Result<Invariants, PrincipalError> {
     let i2 = xx * yy + yy * zz + zz * xx - xy * xy - yz * yz - zx * zx;
     let i3 = det3(&[[xx, xy, zx], [xy, yy, yz], [zx, yz, zz]]);
     let dev = deviator(n.c);
+    // A numerically hydrostatic deviator is rounding noise (for example a
+    // 1 ulp artifact of the mean); report exact zeros, as `principal_3d`,
+    // `tresca` and `max_shear` do, instead of rejecting its tiny cube.
+    let (j2, j3) = if dev.is_hydrostatic() {
+        (0.0, 0.0)
+    } else {
+        (
+            unscale_deg(dev.j2, n.exp, 2)?,
+            unscale_deg(dev.j3, n.exp, 3)?,
+        )
+    };
     Ok(Invariants {
         i1: unscale_deg(i1, n.exp, 1)?,
         i2: unscale_deg(i2, n.exp, 2)?,
         i3: unscale_deg(i3, n.exp, 3)?,
-        j2: unscale_deg(dev.j2, n.exp, 2)?,
-        j3: unscale_deg(dev.j3, n.exp, 3)?,
+        j2,
+        j3,
     })
 }
 
