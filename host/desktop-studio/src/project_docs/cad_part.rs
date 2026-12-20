@@ -15,8 +15,15 @@
 
 use std::collections::BTreeMap;
 
+use brep_kernel::brep::TopoRole;
 use foundation::json::{JsonOptions, JsonValue, parse_json_with_options, to_json_canonical};
-use foundation::sha256::sha256;
+use foundation::sha256::Sha256Hasher;
+use parametric_cad::history::{Command, CommandHistory};
+use parametric_cad::model::{
+    BooleanOpKind, CylinderEnd, DimensionAxis, EdgeSelector, FeatureId, FeatureKind, FeatureNode,
+    GeometricConstraint, PartDocument, ProfileSegment2D, SemanticRef, SketchConstraint,
+    SketchPlane, SketchPoint, SketchSegment,
+};
 
 use crate::cad_workspace::{
     ActiveCadPart, CadPreset, OcctBrepPreset, is_occt_available, validate_cad_part_id,
@@ -129,29 +136,591 @@ pub fn reset(app: &mut crate::DesktopStudioApp) {
     app.cached_occt_cad_vis_mesh = None;
 }
 
-/// Computes a deterministic SHA-256 digest of all persisted CAD workspace and OCCT part state.
+/// Computes a deterministic SHA-256 digest of all persisted CAD workspace and OCCT part state
+/// by streaming directly into [`Sha256Hasher`] without serializing `PCAD_V1` or allocating
+/// intermediate buffers.
 pub fn state_digest(app: &crate::DesktopStudioApp) -> Result<[u8; 32], String> {
+    let mut h = Sha256Hasher::new();
     let cad = &app.workspace.interactive.cad;
-    let mut bytes = Vec::with_capacity(128);
-    bytes.extend_from_slice(&(cad.solid_kind_idx as u64).to_le_bytes());
+    hash_u64(&mut h, cad.solid_kind_idx as u64);
     for d in cad.dims_m {
-        bytes.extend_from_slice(&d.to_bits().to_le_bytes());
+        hash_f32(&mut h, d);
     }
-    bytes.extend_from_slice(&cad.fillet_r_m.to_bits().to_le_bytes());
-    bytes.extend_from_slice(&(cad.last_step_bytes as u64).to_le_bytes());
-    bytes.extend_from_slice(&(cad.last_stl_bytes as u64).to_le_bytes());
-    bytes.extend_from_slice(&(cad.last_gcode_bytes as u64).to_le_bytes());
-    bytes.extend_from_slice(&(cad.last_tri_count as u64).to_le_bytes());
-    bytes.extend_from_slice(&(cad.last_vert_count as u64).to_le_bytes());
-    bytes.extend_from_slice(&(cad.last_step_face_count as u64).to_le_bytes());
+    hash_f32(&mut h, cad.fillet_r_m);
+    hash_u64(&mut h, cad.last_step_bytes as u64);
+    hash_u64(&mut h, cad.last_stl_bytes as u64);
+    hash_u64(&mut h, cad.last_gcode_bytes as u64);
+    hash_u64(&mut h, cad.last_tri_count as u64);
+    hash_u64(&mut h, cad.last_vert_count as u64);
+    hash_u64(&mut h, cad.last_step_face_count as u64);
     match app.cad_part.as_ref() {
         Some(part) => {
-            bytes.push(1);
-            bytes.extend_from_slice(&part.state_digest()?);
+            h.update(&[1]);
+            hash_active_cad_part(&mut h, part);
         }
-        None => bytes.push(0),
+        None => h.update(&[0]),
     }
-    Ok(sha256(&bytes))
+    Ok(h.finalize())
+}
+
+#[inline]
+fn hash_u8(h: &mut Sha256Hasher, v: u8) {
+    h.update(&[v]);
+}
+
+#[inline]
+fn hash_bool(h: &mut Sha256Hasher, v: bool) {
+    h.update(&[u8::from(v)]);
+}
+
+#[inline]
+fn hash_i8(h: &mut Sha256Hasher, v: i8) {
+    h.update(&v.to_le_bytes());
+}
+
+#[inline]
+fn hash_u32(h: &mut Sha256Hasher, v: u32) {
+    h.update(&v.to_le_bytes());
+}
+
+#[inline]
+fn hash_u64(h: &mut Sha256Hasher, v: u64) {
+    h.update(&v.to_le_bytes());
+}
+
+#[inline]
+fn hash_f32(h: &mut Sha256Hasher, v: f32) {
+    h.update(&v.to_bits().to_le_bytes());
+}
+
+#[inline]
+fn hash_f64(h: &mut Sha256Hasher, v: f64) {
+    h.update(&v.to_bits().to_le_bytes());
+}
+
+#[inline]
+fn hash_str(h: &mut Sha256Hasher, s: &str) {
+    hash_u64(h, s.len() as u64);
+    h.update(s.as_bytes());
+}
+
+#[inline]
+fn hash_opt_str(h: &mut Sha256Hasher, s: Option<&str>) {
+    match s {
+        Some(s) => {
+            hash_u8(h, 1);
+            hash_str(h, s);
+        }
+        None => hash_u8(h, 0),
+    }
+}
+
+#[inline]
+fn hash_opt_feature_id(h: &mut Sha256Hasher, id: Option<FeatureId>) {
+    match id {
+        Some(id) => {
+            hash_u8(h, 1);
+            hash_u64(h, id.0);
+        }
+        None => hash_u8(h, 0),
+    }
+}
+
+fn hash_active_cad_part(h: &mut Sha256Hasher, part: &ActiveCadPart) {
+    hash_str(h, part.part_id());
+    hash_opt_str(h, part.preset().map(OcctBrepPreset::name));
+    hash_f64(h, part.tess_lin_deflection_mm());
+    hash_f64(h, part.tess_ang_deflection_rad());
+    hash_u64(h, part.revision());
+    hash_part_document(h, part.document());
+    hash_command_history(h, part.history());
+}
+
+fn hash_part_document(h: &mut Sha256Hasher, doc: &PartDocument) {
+    hash_str(h, &doc.unit);
+    hash_u64(h, doc.revision);
+    hash_u64(h, doc.suppressed.len() as u64);
+    for id in &doc.suppressed {
+        hash_u64(h, id.0);
+    }
+    hash_u64(h, doc.features.len() as u64);
+    for node in &doc.features {
+        hash_feature_node(h, node);
+    }
+}
+
+fn hash_command_history(h: &mut Sha256Hasher, history: &CommandHistory) {
+    hash_u64(h, history.cursor() as u64);
+    let entries = history.entries();
+    hash_u64(h, entries.len() as u64);
+    for cmd in entries {
+        hash_command(h, cmd);
+    }
+}
+
+fn hash_command(h: &mut Sha256Hasher, cmd: &Command) {
+    match cmd {
+        Command::AddFeature(node) => {
+            hash_u8(h, 0);
+            hash_feature_node(h, node);
+        }
+        Command::SetSuppressed {
+            feature_id,
+            suppressed,
+        } => {
+            hash_u8(h, 1);
+            hash_u64(h, feature_id.0);
+            hash_bool(h, *suppressed);
+        }
+        Command::EditDimension {
+            feature_id,
+            dim_name,
+            old_value_mm,
+            new_value_mm,
+        } => {
+            hash_u8(h, 2);
+            hash_u64(h, feature_id.0);
+            hash_str(h, dim_name);
+            hash_f64(h, *old_value_mm);
+            hash_f64(h, *new_value_mm);
+        }
+        Command::EditFeatureParam {
+            feature_id,
+            param_name,
+            old_value_mm,
+            new_value_mm,
+        } => {
+            hash_u8(h, 3);
+            hash_u64(h, feature_id.0);
+            hash_str(h, param_name);
+            hash_f64(h, *old_value_mm);
+            hash_f64(h, *new_value_mm);
+        }
+        Command::Group { label, commands } => {
+            hash_u8(h, 4);
+            hash_str(h, label);
+            hash_u64(h, commands.len() as u64);
+            for sub in commands {
+                hash_command(h, sub);
+            }
+        }
+        Command::AddSketchConstraint {
+            feature_id,
+            constraint,
+        } => {
+            hash_u8(h, 5);
+            hash_u64(h, feature_id.0);
+            hash_geometric_constraint(h, constraint);
+        }
+    }
+}
+
+fn hash_feature_node(h: &mut Sha256Hasher, node: &FeatureNode) {
+    hash_u64(h, node.id.0);
+    match &node.kind {
+        FeatureKind::Sketch(s) => {
+            hash_u8(h, 0);
+            hash_sketch_plane(h, &s.plane);
+            hash_sketch_points(h, &s.points);
+            hash_sketch_segments(h, &s.segments);
+            hash_u64(h, s.constraints.len() as u64);
+            for c in &s.constraints {
+                hash_sketch_constraint(h, c);
+            }
+        }
+        FeatureKind::Extrude(e) => {
+            hash_u8(h, 1);
+            hash_u64(h, e.sketch.0);
+            hash_opt_feature_id(h, e.base_solid);
+            hash_opt_semantic_ref(h, e.attach_face.as_ref());
+            hash_f64(h, e.height_mm);
+            hash_opt_str(h, e.height_dim_name.as_deref());
+            hash_i8(h, e.direction_sign);
+        }
+        FeatureKind::Revolve(r) => {
+            hash_u8(h, 2);
+            hash_u64(h, r.sketch.0);
+            hash_f64(h, r.axis_origin[0]);
+            hash_f64(h, r.axis_origin[1]);
+            hash_f64(h, r.axis_dir[0]);
+            hash_f64(h, r.axis_dir[1]);
+            hash_f64(h, r.angle_deg);
+        }
+        FeatureKind::Fillet(f) => {
+            hash_u8(h, 3);
+            hash_u64(h, f.target_solid.0);
+            hash_semantic_ref(h, &f.edge);
+            hash_f64(h, f.radius_mm);
+        }
+        FeatureKind::Chamfer(c) => {
+            hash_u8(h, 4);
+            hash_u64(h, c.target_solid.0);
+            hash_semantic_ref(h, &c.edge);
+            hash_f64(h, c.distance_mm);
+        }
+        FeatureKind::CircleSketch(cs) => {
+            hash_u8(h, 5);
+            hash_sketch_plane(h, &cs.plane);
+            hash_f64(h, cs.center_u_mm);
+            hash_f64(h, cs.center_v_mm);
+            hash_f64(h, cs.radius_mm);
+            hash_opt_str(h, cs.radius_dim_name.as_deref());
+        }
+        FeatureKind::ProfileSketch(ps) => {
+            hash_u8(h, 6);
+            hash_sketch_plane(h, &ps.plane);
+            hash_profile_loop(h, &ps.outer);
+            hash_u64(h, ps.holes.len() as u64);
+            for hole in &ps.holes {
+                hash_profile_loop(h, hole);
+            }
+        }
+        FeatureKind::ExtrudeCut(ec) => {
+            hash_u8(h, 7);
+            hash_u64(h, ec.sketch.0);
+            hash_u64(h, ec.target_solid.0);
+            hash_f64(h, ec.depth_mm);
+            hash_opt_str(h, ec.depth_dim_name.as_deref());
+            hash_i8(h, ec.direction_sign);
+            hash_bool(h, ec.through_all);
+        }
+        FeatureKind::Boolean(b) => {
+            hash_u8(h, 8);
+            let op_tag = match b.op {
+                BooleanOpKind::Fuse => 0,
+                BooleanOpKind::Cut => 1,
+                BooleanOpKind::Common => 2,
+            };
+            hash_u8(h, op_tag);
+            hash_u64(h, b.target_solid.0);
+            hash_u64(h, b.tool_solid.0);
+        }
+        FeatureKind::Hole(hole) => {
+            hash_u8(h, 9);
+            hash_u64(h, hole.target_solid.0);
+            hash_sketch_plane(h, &hole.plane);
+            hash_u64(h, hole.centers_uv.len() as u64);
+            for c in &hole.centers_uv {
+                hash_f64(h, c[0]);
+                hash_f64(h, c[1]);
+            }
+            hash_f64(h, hole.radius_mm);
+            hash_opt_str(h, hole.radius_dim_name.as_deref());
+            hash_f64(h, hole.depth_mm);
+            hash_opt_str(h, hole.depth_dim_name.as_deref());
+            hash_i8(h, hole.direction_sign);
+            hash_bool(h, hole.through_all);
+        }
+        FeatureKind::FilletSet(fs) => {
+            hash_u8(h, 10);
+            hash_u64(h, fs.target_solid.0);
+            hash_edge_selector(h, &fs.selector);
+            hash_f64(h, fs.radius_mm);
+            hash_opt_str(h, fs.radius_dim_name.as_deref());
+        }
+        FeatureKind::ConstrainedSketch(cs) => {
+            hash_u8(h, 11);
+            hash_sketch_plane(h, &cs.plane);
+            hash_sketch_points(h, &cs.points);
+            hash_sketch_segments(h, &cs.segments);
+            hash_u64(h, cs.constraints.len() as u64);
+            for c in &cs.constraints {
+                hash_geometric_constraint(h, c);
+            }
+        }
+    }
+}
+
+fn hash_topo_role(h: &mut Sha256Hasher, role: TopoRole) {
+    match role {
+        TopoRole::CapStart => hash_u8(h, 0),
+        TopoRole::CapEnd => hash_u8(h, 1),
+        TopoRole::SideWall(id) => {
+            hash_u8(h, 2);
+            hash_u32(h, id);
+        }
+        TopoRole::RevolveStep(id) => {
+            hash_u8(h, 3);
+            hash_u32(h, id);
+        }
+        TopoRole::RevolveOuter(id) => {
+            hash_u8(h, 4);
+            hash_u32(h, id);
+        }
+        TopoRole::FilletCyl(id) => {
+            hash_u8(h, 5);
+            hash_u32(h, id);
+        }
+        TopoRole::ChamferBevel(id) => {
+            hash_u8(h, 6);
+            hash_u32(h, id);
+        }
+        TopoRole::BossWall(id) => {
+            hash_u8(h, 7);
+            hash_u32(h, id);
+        }
+        TopoRole::BossTop => hash_u8(h, 8),
+        TopoRole::Imported(id) => {
+            hash_u8(h, 9);
+            hash_u32(h, id);
+        }
+    }
+}
+
+fn hash_semantic_ref(h: &mut Sha256Hasher, r: &SemanticRef) {
+    match r {
+        SemanticRef::EdgeByProvenance {
+            owner_feature,
+            role,
+            local_id,
+        } => {
+            hash_u8(h, 0);
+            hash_u64(h, owner_feature.0);
+            hash_topo_role(h, *role);
+            hash_u32(h, *local_id);
+        }
+        SemanticRef::FaceByProvenance {
+            owner_feature,
+            role,
+            local_id,
+        } => {
+            hash_u8(h, 1);
+            hash_u64(h, owner_feature.0);
+            hash_topo_role(h, *role);
+            hash_u32(h, *local_id);
+        }
+        SemanticRef::EdgeBySharedFaces {
+            face_a,
+            face_b,
+            tag,
+        } => {
+            hash_u8(h, 2);
+            hash_semantic_ref(h, face_a);
+            hash_semantic_ref(h, face_b);
+            match tag {
+                Some(t) => {
+                    hash_u8(h, 1);
+                    hash_u32(h, *t);
+                }
+                None => hash_u8(h, 0),
+            }
+        }
+    }
+}
+
+fn hash_opt_semantic_ref(h: &mut Sha256Hasher, r: Option<&SemanticRef>) {
+    match r {
+        Some(r) => {
+            hash_u8(h, 1);
+            hash_semantic_ref(h, r);
+        }
+        None => hash_u8(h, 0),
+    }
+}
+
+fn hash_sketch_plane(h: &mut Sha256Hasher, plane: &SketchPlane) {
+    match plane {
+        SketchPlane::XY => hash_u8(h, 0),
+        SketchPlane::XZ => hash_u8(h, 1),
+        SketchPlane::YZ => hash_u8(h, 2),
+        SketchPlane::OnParentFace { parent, face } => {
+            hash_u8(h, 3);
+            hash_u64(h, parent.0);
+            hash_semantic_ref(h, face);
+        }
+    }
+}
+
+fn hash_sketch_points(h: &mut Sha256Hasher, points: &[SketchPoint]) {
+    hash_u64(h, points.len() as u64);
+    for pt in points {
+        hash_u32(h, pt.id);
+        hash_f64(h, pt.x);
+        hash_f64(h, pt.y);
+    }
+}
+
+fn hash_sketch_segments(h: &mut Sha256Hasher, segments: &[SketchSegment]) {
+    hash_u64(h, segments.len() as u64);
+    for seg in segments {
+        hash_u32(h, seg.id);
+        hash_u32(h, seg.start);
+        hash_u32(h, seg.end);
+    }
+}
+
+fn hash_sketch_constraint(h: &mut Sha256Hasher, c: &SketchConstraint) {
+    match c {
+        SketchConstraint::FixedPoint { point, x, y } => {
+            hash_u8(h, 0);
+            hash_u32(h, *point);
+            hash_f64(h, *x);
+            hash_f64(h, *y);
+        }
+        SketchConstraint::Coincident { p1, p2 } => {
+            hash_u8(h, 1);
+            hash_u32(h, *p1);
+            hash_u32(h, *p2);
+        }
+        SketchConstraint::Horizontal { p1, p2 } => {
+            hash_u8(h, 2);
+            hash_u32(h, *p1);
+            hash_u32(h, *p2);
+        }
+        SketchConstraint::Vertical { p1, p2 } => {
+            hash_u8(h, 3);
+            hash_u32(h, *p1);
+            hash_u32(h, *p2);
+        }
+        SketchConstraint::DistanceX { p1, p2, value_mm } => {
+            hash_u8(h, 4);
+            hash_u32(h, *p1);
+            hash_u32(h, *p2);
+            hash_f64(h, *value_mm);
+        }
+        SketchConstraint::DistanceY { p1, p2, value_mm } => {
+            hash_u8(h, 5);
+            hash_u32(h, *p1);
+            hash_u32(h, *p2);
+            hash_f64(h, *value_mm);
+        }
+        SketchConstraint::Distance { p1, p2, value_mm } => {
+            hash_u8(h, 6);
+            hash_u32(h, *p1);
+            hash_u32(h, *p2);
+            hash_f64(h, *value_mm);
+        }
+        SketchConstraint::NamedDimension {
+            name,
+            p1,
+            p2,
+            axis,
+            value_mm,
+        } => {
+            hash_u8(h, 7);
+            hash_str(h, name);
+            hash_u32(h, *p1);
+            hash_u32(h, *p2);
+            let axis_tag = match axis {
+                DimensionAxis::X => 0,
+                DimensionAxis::Y => 1,
+                DimensionAxis::Euclidean => 2,
+            };
+            hash_u8(h, axis_tag);
+            hash_f64(h, *value_mm);
+        }
+    }
+}
+
+fn hash_geometric_constraint(h: &mut Sha256Hasher, c: &GeometricConstraint) {
+    match c {
+        GeometricConstraint::Fix { point, x, y } => {
+            hash_u8(h, 0);
+            hash_u32(h, *point);
+            hash_f64(h, *x);
+            hash_f64(h, *y);
+        }
+        GeometricConstraint::Coincident { p1, p2 } => {
+            hash_u8(h, 1);
+            hash_u32(h, *p1);
+            hash_u32(h, *p2);
+        }
+        GeometricConstraint::Horizontal { segment } => {
+            hash_u8(h, 2);
+            hash_u32(h, *segment);
+        }
+        GeometricConstraint::Vertical { segment } => {
+            hash_u8(h, 3);
+            hash_u32(h, *segment);
+        }
+        GeometricConstraint::Parallel {
+            segment_a,
+            segment_b,
+        } => {
+            hash_u8(h, 4);
+            hash_u32(h, *segment_a);
+            hash_u32(h, *segment_b);
+        }
+        GeometricConstraint::Perpendicular {
+            segment_a,
+            segment_b,
+        } => {
+            hash_u8(h, 5);
+            hash_u32(h, *segment_a);
+            hash_u32(h, *segment_b);
+        }
+        GeometricConstraint::Distance {
+            p1,
+            p2,
+            value_mm,
+            dim_name,
+        } => {
+            hash_u8(h, 6);
+            hash_u32(h, *p1);
+            hash_u32(h, *p2);
+            hash_f64(h, *value_mm);
+            hash_opt_str(h, dim_name.as_deref());
+        }
+    }
+}
+
+fn hash_profile_loop(h: &mut Sha256Hasher, segs: &[ProfileSegment2D]) {
+    hash_u64(h, segs.len() as u64);
+    for seg in segs {
+        match seg {
+            ProfileSegment2D::Line { start, end } => {
+                hash_u8(h, 0);
+                hash_f64(h, start[0]);
+                hash_f64(h, start[1]);
+                hash_f64(h, end[0]);
+                hash_f64(h, end[1]);
+            }
+            ProfileSegment2D::Arc3Pt { start, mid, end } => {
+                hash_u8(h, 1);
+                hash_f64(h, start[0]);
+                hash_f64(h, start[1]);
+                hash_f64(h, mid[0]);
+                hash_f64(h, mid[1]);
+                hash_f64(h, end[0]);
+                hash_f64(h, end[1]);
+            }
+            ProfileSegment2D::Circle { center, radius_mm } => {
+                hash_u8(h, 2);
+                hash_f64(h, center[0]);
+                hash_f64(h, center[1]);
+                hash_f64(h, *radius_mm);
+            }
+        }
+    }
+}
+
+fn hash_edge_selector(h: &mut Sha256Hasher, sel: &EdgeSelector) {
+    match sel {
+        EdgeSelector::AllEdges => hash_u8(h, 0),
+        EdgeSelector::CircularJunction {
+            cylinder_feature,
+            end,
+        } => {
+            hash_u8(h, 1);
+            hash_u64(h, cylinder_feature.0);
+            let end_tag = match end {
+                CylinderEnd::Start => 0,
+                CylinderEnd::End => 1,
+            };
+            hash_u8(h, end_tag);
+        }
+        EdgeSelector::PrismSideEdges { prism_feature } => {
+            hash_u8(h, 2);
+            hash_u64(h, prism_feature.0);
+        }
+        EdgeSelector::NearPoint { point_mm, tol_mm } => {
+            hash_u8(h, 3);
+            hash_f64(h, point_mm[0]);
+            hash_f64(h, point_mm[1]);
+            hash_f64(h, point_mm[2]);
+            hash_f64(h, *tol_mm);
+        }
+    }
 }
 
 fn cad_state_is_default(cad: &CadStudioState) -> bool {
@@ -884,5 +1453,161 @@ mod tests {
                 "corrupt case `{label}` must fail closed in prepare()"
             );
         }
+    }
+
+    #[test]
+    fn state_digest_tracks_authored_fields_without_serialization() {
+        let base_app = DesktopStudioApp::new_cpu_preview();
+        let base = state_digest(&base_app).expect("base digest");
+
+        // Workspace fields.
+        let mut mutated = DesktopStudioApp::new_cpu_preview();
+        mutated.workspace.interactive.cad.solid_kind_idx = 1;
+        assert_ne!(state_digest(&mutated).expect("solid_kind"), base);
+
+        let mut mutated = DesktopStudioApp::new_cpu_preview();
+        mutated.workspace.interactive.cad.dims_m[0] += 0.01;
+        assert_ne!(state_digest(&mutated).expect("dims_m"), base);
+
+        let mut mutated = DesktopStudioApp::new_cpu_preview();
+        mutated.workspace.interactive.cad.fillet_r_m += 0.001;
+        assert_ne!(state_digest(&mutated).expect("fillet_r_m"), base);
+
+        let mut mutated = DesktopStudioApp::new_cpu_preview();
+        mutated.workspace.interactive.cad.last_step_bytes = 512;
+        assert_ne!(state_digest(&mutated).expect("last_step_bytes"), base);
+
+        // Parametric part metadata, geometry/dimensions, suppression, and history.
+        let cfg = ParametricConfig::default_config().expect("default config");
+        let pcad = sample_pcad_v1();
+        let part_base = DeferredCadPart::from_pcad_str(
+            "part_a",
+            Some(OcctBrepPreset::FlangedBracketBrep),
+            &pcad,
+            0.02,
+            0.10,
+        )
+        .expect("part_base");
+        let mut app_with_part = DesktopStudioApp::new_cpu_preview();
+        app_with_part.cad_part = Some(ActiveCadPart::deferred(part_base));
+        let part_digest = state_digest(&app_with_part).expect("part digest");
+        assert_ne!(part_digest, base);
+
+        // Different part_id.
+        let part_id_changed = DeferredCadPart::from_pcad_str(
+            "part_b",
+            Some(OcctBrepPreset::FlangedBracketBrep),
+            &pcad,
+            0.02,
+            0.10,
+        )
+        .expect("part_id_changed");
+        app_with_part.cad_part = Some(ActiveCadPart::deferred(part_id_changed));
+        assert_ne!(state_digest(&app_with_part).expect("part_id"), part_digest);
+
+        // Different preset.
+        let part_preset_changed = DeferredCadPart::from_pcad_str(
+            "part_a",
+            Some(OcctBrepPreset::BossFlangedPlate),
+            &pcad,
+            0.02,
+            0.10,
+        )
+        .expect("part_preset_changed");
+        app_with_part.cad_part = Some(ActiveCadPart::deferred(part_preset_changed));
+        assert_ne!(state_digest(&app_with_part).expect("preset"), part_digest);
+
+        // Different deflection.
+        let part_deflect_changed = DeferredCadPart::from_pcad_str(
+            "part_a",
+            Some(OcctBrepPreset::FlangedBracketBrep),
+            &pcad,
+            0.03,
+            0.10,
+        )
+        .expect("part_deflect_changed");
+        app_with_part.cad_part = Some(ActiveCadPart::deferred(part_deflect_changed));
+        assert_ne!(
+            state_digest(&app_with_part).expect("deflection"),
+            part_digest
+        );
+
+        // Different parametric dimension inside PCAD_V1 document.
+        let edited_doc = build_flanged_bracket_document(FlangedBracketParams {
+            flange_width_mm: 125.0,
+            flange_depth_mm: 90.0,
+            flange_thickness_mm: 14.0,
+            ..FlangedBracketParams::default()
+        })
+        .expect("edited doc");
+        let edited_pcad = encode_document(&edited_doc, &CommandHistory::new(), &cfg)
+            .expect("encode edited doc");
+        let part_dim_changed = DeferredCadPart::from_pcad_str(
+            "part_a",
+            Some(OcctBrepPreset::FlangedBracketBrep),
+            &edited_pcad,
+            0.02,
+            0.10,
+        )
+        .expect("part_dim_changed");
+        app_with_part.cad_part = Some(ActiveCadPart::deferred(part_dim_changed));
+        assert_ne!(
+            state_digest(&app_with_part).expect("dimension"),
+            part_digest
+        );
+
+        // Different suppression set.
+        let mut suppressed_doc = build_flanged_bracket_document(FlangedBracketParams {
+            flange_width_mm: 120.0,
+            flange_depth_mm: 90.0,
+            flange_thickness_mm: 14.0,
+            ..FlangedBracketParams::default()
+        })
+        .expect("suppressed doc");
+        suppressed_doc.suppressed.insert(FeatureId(8));
+        let suppressed_pcad = encode_document(&suppressed_doc, &CommandHistory::new(), &cfg)
+            .expect("encode suppressed doc");
+        let part_suppressed = DeferredCadPart::from_pcad_str(
+            "part_a",
+            Some(OcctBrepPreset::FlangedBracketBrep),
+            &suppressed_pcad,
+            0.02,
+            0.10,
+        )
+        .expect("part_suppressed");
+        app_with_part.cad_part = Some(ActiveCadPart::deferred(part_suppressed));
+        assert_ne!(
+            state_digest(&app_with_part).expect("suppressed"),
+            part_digest
+        );
+
+        // Different history entry / cursor.
+        let mut hist = CommandHistory::new();
+        hist.push_committed(
+            Command::SetSuppressed {
+                feature_id: FeatureId(8),
+                suppressed: false,
+            },
+            &cfg,
+        )
+        .expect("push history cmd");
+        let hist_doc = build_flanged_bracket_document(FlangedBracketParams {
+            flange_width_mm: 120.0,
+            flange_depth_mm: 90.0,
+            flange_thickness_mm: 14.0,
+            ..FlangedBracketParams::default()
+        })
+        .expect("hist doc");
+        let hist_pcad = encode_document(&hist_doc, &hist, &cfg).expect("encode hist doc");
+        let part_hist = DeferredCadPart::from_pcad_str(
+            "part_a",
+            Some(OcctBrepPreset::FlangedBracketBrep),
+            &hist_pcad,
+            0.02,
+            0.10,
+        )
+        .expect("part_hist");
+        app_with_part.cad_part = Some(ActiveCadPart::deferred(part_hist));
+        assert_ne!(state_digest(&app_with_part).expect("history"), part_digest);
     }
 }
