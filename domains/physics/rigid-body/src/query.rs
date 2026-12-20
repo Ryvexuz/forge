@@ -189,6 +189,11 @@ fn slab(origin: Vec3, dir: Vec3, min: Vec3, max: Vec3, max_t: f64) -> Option<(f6
         // of `0 * inf == NaN`.
         let t_lo = (lo - o) / d;
         let t_hi = (hi - o) / d;
+        if t_lo.is_nan() || t_hi.is_nan() {
+            // Every comparison against NaN is false, which would otherwise
+            // skip this axis and can report a bogus inside hit.
+            return None;
+        }
         let (t_near, t_far, near_sign) = if t_lo <= t_hi {
             (t_lo, t_hi, -1.0)
         } else {
@@ -266,9 +271,21 @@ pub fn ray_sphere(
         });
     }
 
-    let m = ray.origin - center;
+    // Solve in coordinates scaled by a power of two so `origin - center`,
+    // `|m|^2`, `r^2` and `b^2` cannot overflow to `inf` (and `inf - inf` to
+    // NaN) for large but finite inputs. Power-of-two scaling is exact, so
+    // results are bitwise unchanged whenever the unscaled form does not
+    // overflow or underflow.
+    let scale = pow2_floor(
+        ray.origin
+            .max_abs_component()
+            .max(center.max_abs_component())
+            .max(radius),
+    );
+    let m = ray.origin / scale - center / scale;
+    let rs = radius / scale;
     let b = m.dot(ray.dir);
-    let c = m.norm_sq() - radius * radius;
+    let c = m.norm_sq() - rs * rs;
     if c < 0.0 || (c == 0.0 && b >= 0.0) {
         // Inside, or on the surface without entering.
         return Ok(Some(inside_hit(ray)));
@@ -277,17 +294,34 @@ pub fn ray_sphere(
         // Outside and pointing away.
         return Ok(None);
     }
-    let disc = b * b - c;
-    if disc < 0.0 {
+    // `r^2 - |perp|^2` (perpendicular distance from the center to the line)
+    // avoids the catastrophic cancellation of `b^2 - c` for distant rays.
+    let perp = m - ray.dir * b;
+    let disc = rs * rs - perp.norm_sq();
+    if disc.is_nan() || disc < 0.0 {
         return Ok(None);
     }
-    let t = (-b - disc.sqrt()).max(0.0);
-    if t > max_t {
+    let ts = (-b - disc.sqrt()).max(0.0);
+    let t = ts * scale;
+    if !t.is_finite() || t > max_t {
         return Ok(None);
     }
     let point = ray.at(t);
-    let normal = (point - center).try_normalized(0.0).unwrap_or(-ray.dir);
+    let normal = (m + ray.dir * ts).try_normalized(0.0).unwrap_or(-ray.dir);
     Ok(Some(RayHit { t, point, normal }))
+}
+
+/// Largest power of two `<= x` for finite `x > 0` (clamped to the smallest
+/// normal power for subnormal `x`). Dividing by it is exact and maps `x`
+/// into `[1, 2)` (or below 1 for subnormals).
+fn pow2_floor(x: f64) -> f64 {
+    debug_assert!(x.is_finite() && x > 0.0);
+    let exp_bits = x.to_bits() & 0x7ff0_0000_0000_0000;
+    if exp_bits == 0 {
+        f64::MIN_POSITIVE
+    } else {
+        f64::from_bits(exp_bits)
+    }
 }
 
 /// Casts `ray` against the half-space `{ x : normal · x <= offset }`.
@@ -354,8 +388,15 @@ pub fn ray_obb(
     let q = xf.orientation.try_normalized("obb.orientation")?;
     validate_half_extents(half_extents)?;
 
-    let local_origin = q.inv_rotate_vec3(ray.origin - xf.position);
+    // Large finite inputs can overflow `origin - position` to `inf`, and the
+    // quaternion rotation then yields NaN (`0 * inf`, `inf - inf`). Fail
+    // closed rather than let `slab` read NaN as an inside hit.
+    let offset = ray.origin - xf.position;
+    validate_vec3(offset, "obb.local_origin")?;
+    let local_origin = q.inv_rotate_vec3(offset);
+    validate_vec3(local_origin, "obb.local_origin")?;
     let local_dir = q.inv_rotate_vec3(ray.dir);
+    validate_vec3(local_dir, "obb.local_dir")?;
     let hit = slab(local_origin, local_dir, -half_extents, half_extents, max_t);
     Ok(hit.map(|(t, local_normal)| match local_normal {
         None => inside_hit(ray),

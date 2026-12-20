@@ -627,3 +627,89 @@ fn normals_have_unit_length_across_sweep() {
     }
     assert_eq!(hits, 64 * 3);
 }
+
+// ---------------------------------------------------------------- Overflow regressions (HR-G2002)
+
+#[test]
+fn sphere_overflowing_c_does_not_report_false_zero_hit() {
+    // Unscaled: |m|^2 overflows to inf, disc = inf - inf = NaN, t clamped to 0.
+    let r = Ray::new(Vec3::new(-1e160, 100.0, 0.0), Vec3::X).unwrap();
+    assert_eq!(ray_sphere(&r, Vec3::ZERO, 1.0, 1.0).unwrap(), None);
+    // The same ray with an unbounded range still misses (it passes 100 above).
+    assert_eq!(ray_sphere(&r, Vec3::ZERO, 1.0, f64::MAX).unwrap(), None);
+}
+
+#[test]
+fn sphere_overflowing_radius_squared_does_not_report_false_zero_hit() {
+    // Unscaled: |m|^2 and r^2 both overflow, c = inf - inf = NaN.
+    let r = Ray::new(Vec3::new(2e200, 0.0, 0.0), -Vec3::X).unwrap();
+    assert_eq!(ray_sphere(&r, Vec3::ZERO, 1e200, 1.0).unwrap(), None);
+    // With enough range it hits the near surface at t = 1e200.
+    let hit = ray_sphere(&r, Vec3::ZERO, 1e200, 1e300)
+        .unwrap()
+        .expect("hit");
+    assert!((hit.t - 1e200).abs() <= 1e200 * 1e-12, "t = {:e}", hit.t);
+    assert_vec_close(hit.normal, Vec3::X, 1e-12);
+}
+
+#[test]
+fn sphere_overflowing_origin_minus_center_misses() {
+    // origin - center overflows to inf without scaling.
+    let r = Ray::new(Vec3::new(1e308, 0.0, 0.0), Vec3::X).unwrap();
+    assert_eq!(
+        ray_sphere(&r, Vec3::new(-1e308, 0.0, 0.0), 1.0, 1e300).unwrap(),
+        None
+    );
+    // Heading toward it, the sphere is 2e308 away: beyond any finite max_t.
+    let r = Ray::new(Vec3::new(1e308, 0.0, 0.0), -Vec3::X).unwrap();
+    assert_eq!(
+        ray_sphere(&r, Vec3::new(-1e308, 0.0, 0.0), 1.0, f64::MAX).unwrap(),
+        None
+    );
+}
+
+#[test]
+fn sphere_large_coordinates_hit_matches_analytic() {
+    let c = Vec3::new(1e300, 0.0, 0.0);
+    let r = Ray::new(Vec3::new(1e300 - 5e299, 0.0, 0.0), Vec3::X).unwrap();
+    let hit = ray_sphere(&r, c, 1e299, f64::MAX).unwrap().expect("hit");
+    assert!((hit.t - 4e299).abs() <= 4e299 * 1e-12, "t = {:e}", hit.t);
+    assert_vec_close(hit.normal, -Vec3::X, 1e-12);
+}
+
+#[test]
+fn obb_overflowing_local_origin_fails_closed() {
+    let r = Ray::new(Vec3::new(1e308, 1e308, 0.0), Vec3::X).unwrap();
+    let xf = Transform::new(
+        Vec3::new(-1e308, -1e308, 0.0),
+        quat_axis_angle(Vec3::Z, std::f64::consts::FRAC_PI_2),
+    );
+    let res = ray_obb(&r, &xf, Vec3::ONE, 100.0);
+    assert!(
+        matches!(&res, Err(PhysicsError::NonFinite { context }) if context == "obb.local_origin"),
+        "got {res:?}"
+    );
+    // cast_nearest propagates the error instead of reporting a t = 0 hit.
+    let shapes = [(
+        7,
+        QueryShape::Obb {
+            xf,
+            half_extents: Vec3::ONE,
+        },
+    )];
+    assert!(matches!(
+        cast_nearest(&r, &shapes, 100.0),
+        Err(PhysicsError::NonFinite { .. })
+    ));
+}
+
+#[test]
+fn obb_large_but_representable_offset_still_misses() {
+    // Offset is finite (2e307): normal path, plain miss behind the ray.
+    let r = Ray::new(Vec3::new(1e307, 0.0, 0.0), Vec3::X).unwrap();
+    let xf = Transform::new(
+        Vec3::new(-1e307, 0.0, 0.0),
+        quat_axis_angle(Vec3::Z, std::f64::consts::FRAC_PI_2),
+    );
+    assert_eq!(ray_obb(&r, &xf, Vec3::ONE, 100.0).unwrap(), None);
+}
