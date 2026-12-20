@@ -10,3 +10,4 @@ pub mod gpu_sculpt;
 pub mod mesh;
 pub mod model_scene;
 pub mod multires;
+pub mod symmetry;
