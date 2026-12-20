@@ -3,6 +3,7 @@
 
 pub mod acceptance;
 pub mod boundary;
+pub mod delta_e;
 pub mod hash;
 pub mod icc;
 pub mod icc_transform;
