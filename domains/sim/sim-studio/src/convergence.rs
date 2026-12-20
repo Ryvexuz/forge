@@ -61,6 +61,10 @@ pub enum ConvergenceError {
     /// The fine solution value at `index` is zero, so the relative error the
     /// GCI is built on is undefined.
     ZeroValue { index: usize },
+    /// Finite inputs produced a NaN or infinite result (overflow, or division
+    /// by a value that underflowed to zero). The study is rejected rather
+    /// than reported with non-finite numbers.
+    NonFiniteResult,
 }
 
 impl fmt::Display for ConvergenceError {
@@ -97,6 +101,9 @@ impl fmt::Display for ConvergenceError {
                     f,
                     "solution value at index {index} is zero; relative error undefined"
                 )
+            }
+            Self::NonFiniteResult => {
+                write!(f, "finite inputs produced a non-finite result")
             }
         }
     }
@@ -207,7 +214,11 @@ pub fn richardson_extrapolate(
     if !denom.is_finite() || denom <= 0.0 {
         return Err(ConvergenceError::IndeterminateOrder(order));
     }
-    Ok(fine + (fine - coarse) / denom)
+    let extrapolated = fine + (fine - coarse) / denom;
+    if !extrapolated.is_finite() {
+        return Err(ConvergenceError::NonFiniteResult);
+    }
+    Ok(extrapolated)
 }
 
 /// Grid Convergence Index study on the three finest levels.
@@ -244,11 +255,19 @@ pub fn grid_convergence_index(
 
     let r21p = r21.powf(order);
     let r32p = r32.powf(order);
+    let r21_denom = r21p - 1.0;
+    let r32_denom = r32p - 1.0;
+    if !r21_denom.is_finite() || r21_denom <= 0.0 || !r32_denom.is_finite() || r32_denom <= 0.0 {
+        return Err(ConvergenceError::IndeterminateOrder(order));
+    }
     let e21_rel = ((fine.value - medium.value) / fine.value).abs();
     let e32_rel = ((medium.value - coarse.value) / medium.value).abs();
-    let gci_fine = safety_factor * e21_rel / (r21p - 1.0);
-    let gci_coarse = safety_factor * e32_rel / (r32p - 1.0);
+    let gci_fine = safety_factor * e21_rel / r21_denom;
+    let gci_coarse = safety_factor * e32_rel / r32_denom;
     let asymptotic_ratio = gci_coarse / (r21p * gci_fine);
+    if !(gci_fine.is_finite() && gci_coarse.is_finite() && asymptotic_ratio.is_finite()) {
+        return Err(ConvergenceError::NonFiniteResult);
+    }
 
     Ok(GciReport {
         order,

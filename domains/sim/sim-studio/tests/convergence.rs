@@ -346,3 +346,94 @@ fn errors_display_and_iteration_bound_exposed() {
     let err: Box<dyn std::error::Error> = Box::new(ConvergenceError::ZeroDifference);
     assert!(!err.to_string().is_empty());
 }
+
+// HR-G2001 regression: finite inputs that overflow or divide by an underflowed
+// value must fail closed instead of returning non-finite numbers inside Ok.
+
+#[test]
+fn richardson_overflow_fails_closed() {
+    assert_eq!(
+        richardson_extrapolate(1e308, -1e308, 2.0, 2.0),
+        Err(ConvergenceError::NonFiniteResult)
+    );
+    assert_eq!(
+        richardson_extrapolate(-1e308, 1e308, 2.0, 2.0),
+        Err(ConvergenceError::NonFiniteResult)
+    );
+}
+
+#[test]
+fn gci_extrapolation_overflow_fails_closed() {
+    let levels = [lvl(4.0, 1e308), lvl(2.0, -1e307), lvl(1.0, -1e308)];
+    assert_eq!(
+        grid_convergence_index(&levels, 1.25),
+        Err(ConvergenceError::NonFiniteResult)
+    );
+}
+
+#[test]
+fn gci_subnormal_medium_value_fails_closed() {
+    // gci_coarse and asymptotic_ratio were +inf before the fix.
+    let levels = [lvl(4.0, 2.0), lvl(2.0, 1e-310), lvl(1.0, -1.0)];
+    assert_eq!(
+        grid_convergence_index(&levels, 1.25),
+        Err(ConvergenceError::NonFiniteResult)
+    );
+}
+
+#[test]
+fn gci_subnormal_fine_value_fails_closed() {
+    // gci_fine was +inf before the fix.
+    let levels = [lvl(4.0, 3.0), lvl(2.0, 1.0), lvl(1.0, 1e-310)];
+    assert_eq!(
+        grid_convergence_index(&levels, 1.25),
+        Err(ConvergenceError::NonFiniteResult)
+    );
+}
+
+#[test]
+fn gci_normal_tiny_fine_value_fails_closed() {
+    // All inputs are normal f64; gci_fine was +inf before the fix.
+    let levels = [lvl(4.0, 1e200), lvl(2.0, 1e100), lvl(1.0, 1e-210)];
+    assert_eq!(
+        grid_convergence_index(&levels, 1.25),
+        Err(ConvergenceError::NonFiniteResult)
+    );
+}
+
+#[test]
+fn gci_ok_reports_are_always_finite() {
+    // Sweep magnitudes across the f64 range; every Ok report must be finite.
+    let mags = [
+        1e-300, 1e-200, 1e-100, 1e-10, 1.0, 1e10, 1e100, 1e200, 1e300,
+    ];
+    for &a in &mags {
+        for &b in &mags {
+            for &c in &mags {
+                for signs in [(1.0, 1.0, 1.0), (1.0, 1.0, -1.0), (1.0, -1.0, -1.0)] {
+                    let levels = [
+                        lvl(4.0, signs.0 * a),
+                        lvl(2.0, signs.1 * b),
+                        lvl(1.0, signs.2 * c),
+                    ];
+                    if let Ok(r) = grid_convergence_index(&levels, 1.25) {
+                        assert!(
+                            r.order.is_finite()
+                                && r.extrapolated.is_finite()
+                                && r.gci_fine.is_finite()
+                                && r.gci_coarse.is_finite()
+                                && r.asymptotic_ratio.is_finite(),
+                            "non-finite Ok report {r:?} for {levels:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn non_finite_result_error_displays() {
+    let msg = ConvergenceError::NonFiniteResult.to_string();
+    assert!(msg.contains("non-finite"));
+}
