@@ -130,6 +130,8 @@ pub struct EvalOptions {
     pub full: bool,
     /// Refuse the call when the session revision differs (staleness check).
     pub expected_rev: Option<u64>,
+    /// Treat `INTERFERING` part pairs that involve a changed part as invariant-gate findings.
+    pub check_interference: bool,
 }
 
 impl Default for EvalOptions {
@@ -138,6 +140,7 @@ impl Default for EvalOptions {
             strict: true,
             full: false,
             expected_rev: None,
+            check_interference: false,
         }
     }
 }
@@ -226,14 +229,7 @@ impl ModelSession {
 
     fn check_rev(&self, expected: Option<u64>) -> Result<(), ModelError> {
         match expected {
-            Some(e) if e != self.rev => Err(ModelError::new(
-                ErrorCode::TxError,
-                format!(
-                    "stale request: expected rev {e}, session is at rev {}",
-                    self.rev
-                ),
-            )
-            .with_hint("re-read state with inspect or tx status, then retry")),
+            Some(e) if e != self.rev => Err(ModelError::stale_rev(e, self.rev)),
             _ => Ok(()),
         }
     }
@@ -291,6 +287,25 @@ impl ModelSession {
         }
         if let Some(e) = first_fail {
             return Err(e);
+        }
+        if opts.check_interference && candidate.parts.len() > 1 {
+            let clashes = interference_findings(&candidate, &touched)?;
+            if !clashes.is_empty() {
+                if opts.strict {
+                    let name = clashes[0].0.clone();
+                    let (stmt, pos) = origin.get(&name).copied().unwrap_or_default();
+                    let mut e = ModelError::new(
+                        ErrorCode::GateFailed,
+                        format!("`{name}` interferes with another part"),
+                    )
+                    .with_hint("move the parts apart (inspect what=contacts lists every pair)")
+                    .at(pos)
+                    .in_stmt(stmt);
+                    e.gate = clashes.into_iter().map(|(_, f)| f).collect();
+                    return Err(e);
+                }
+                warn.extend(clashes.into_iter().map(|(_, f)| f));
+            }
         }
         // Commit.
         let pre = std::mem::replace(&mut self.state, candidate);
@@ -438,6 +453,37 @@ impl ModelSession {
             ),
         ])
     }
+}
+
+/// `(changed part, finding)` for every interfering pair that involves a part in `touched`.
+fn interference_findings(
+    state: &State,
+    touched: &[String],
+) -> Result<Vec<(String, String)>, ModelError> {
+    let pairs = crate::contacts::classify(
+        &state.parts,
+        &[],
+        None,
+        &crate::contacts::ContactOptions::default(),
+    )?;
+    Ok(pairs
+        .into_iter()
+        .filter(|p| p.kind == crate::contacts::ContactKind::Interfering)
+        .filter_map(|p| {
+            let changed = if touched.contains(&p.a) {
+                p.a.clone()
+            } else if touched.contains(&p.b) {
+                p.b.clone()
+            } else {
+                return None;
+            };
+            let vol = p
+                .volume_mm3
+                .map(|v| format!(" ({v:.1} mm3)"))
+                .unwrap_or_default();
+            Some((changed, format!("{}/{}: interfering{vol}", p.a, p.b)))
+        })
+        .collect())
 }
 
 pub(crate) fn str_list(items: &[String]) -> JsonValue {

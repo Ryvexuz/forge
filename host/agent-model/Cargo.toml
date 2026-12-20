@@ -20,6 +20,8 @@ agent-api = { path = "../../core/agent-api" }
 mesh-kernel = { path = "../../core/mesh-kernel" }
 brep-kernel = { path = "../../domains/cad/brep-kernel" }
 parametric-cad = { path = "../../domains/cad/parametric-cad" }
+assemblies-drawings = { path = "../../domains/cad/assemblies-drawings" }
+mediaio = { path = "../../platform/mediaio" }
 
 [dev-dependencies]
 

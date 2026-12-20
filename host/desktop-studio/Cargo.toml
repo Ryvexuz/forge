@@ -50,6 +50,7 @@ asset-db = { path = "../../core/asset-db" }
 live-link = { path = "../../core/live-link" }
 adaptive-geom = { path = "../../core/adaptive-geom" }
 agent-api = { path = "../../core/agent-api" }
+agent-model = { path = "../agent-model" }
 mesh-kernel = { path = "../../core/mesh-kernel" }
 numerics = { path = "../../core/numerics", features = ["nedo"] }
 scene = { path = "../../core/scene" }

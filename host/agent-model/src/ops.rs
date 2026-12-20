@@ -1,7 +1,7 @@
 //! Phase 2 operations: selector-driven fillet/chamfer, feature-derived bore, placement
 //! (`on`, `align`), `mirror` and linear/radial patterns, on both kernels.
 
-use crate::error::{ErrorCode, ModelError};
+use crate::error::{ErrorCode, ModelError, Pos};
 use crate::eval::{Shape, fmt_num};
 use crate::kernel::blend::{self, BlendEdge};
 use crate::kernel::{Body, BoolKind, Engine};
@@ -63,6 +63,15 @@ pub fn transform(s: Shape, xf: Xf, op: &str) -> Result<Shape, ModelError> {
     Ok(with(s, body, op, prov))
 }
 
+/// Source positions of a blend call's arguments, so errors point at the right one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct BlendPos {
+    /// The `edges=` selector: selector resolution errors.
+    pub edges: Pos,
+    /// The `r=` / `d=` size: room checks and kernel blend failures.
+    pub size: Pos,
+}
+
 /// `fillet(r, edges=SEL)` (`chamfer = false`) or `chamfer(d, edges=SEL)`.
 pub fn blend(
     s: Shape,
@@ -70,7 +79,19 @@ pub fn blend(
     sel: &Sel,
     size: f64,
     chamfer: bool,
+    at: BlendPos,
 ) -> Result<Shape, ModelError> {
+    let (t, ids) = blend_targets(&s, label, sel, chamfer).map_err(|e| e.at(at.edges))?;
+    blend_apply(s, &t, &ids, size, chamfer).map_err(|e| e.at(at.size))
+}
+
+/// Resolves the edges a blend acts on (selector errors).
+fn blend_targets(
+    s: &Shape,
+    label: &str,
+    sel: &Sel,
+    chamfer: bool,
+) -> Result<(Topo, Vec<usize>), ModelError> {
     let op = if chamfer { "chamfer" } else { "fillet" };
     if s.body.engine() == Engine::Mesh {
         return Err(ModelError::new(
@@ -79,7 +100,7 @@ pub fn blend(
         )
         .with_hint("create the part under `kernel brep`; mesh parts have no exact edges"));
     }
-    let t = topo_of(&s)?;
+    let t = topo_of(s)?;
     let r = Resolver {
         topo: &t,
         feats: &s.prov.feats,
@@ -106,7 +127,19 @@ pub fn blend(
         }
         None => r.resolve(sel, Kind::Edge)?.ids,
     };
-    check_room(&t, &ids, size, chamfer)?;
+    Ok((t, ids))
+}
+
+/// Applies the blend of `size` to the resolved edges (size and kernel errors).
+fn blend_apply(
+    s: Shape,
+    t: &Topo,
+    ids: &[usize],
+    size: f64,
+    chamfer: bool,
+) -> Result<Shape, ModelError> {
+    let op = if chamfer { "chamfer" } else { "fillet" };
+    check_room(t, ids, size, chamfer)?;
     let mids: Vec<V3> = ids.iter().map(|i| t.edges[*i].mid).collect();
     let rec = |geom: FeatGeom| FeatureRec {
         name: op.to_string(),
@@ -146,8 +179,8 @@ pub fn blend(
         _ => {
             let mut body = s.body.clone();
             let mut prov = s.prov.clone();
-            for i in &ids {
-                let e = blend_edge(&t, *i, op)?;
+            for i in ids {
+                let e = blend_edge(t, *i, op)?;
                 let tool = blend::tool(&e, size, !chamfer)?;
                 let tb = Body::from_triangles(body.engine(), tool.mesh)?;
                 let kind = if tool.add {
@@ -157,12 +190,20 @@ pub fn blend(
                 };
                 body = body.boolean(&tb, kind).map_err(|err| {
                     let mut err = err;
-                    err.hint = Some(format!(
-                        "the {op} tool for the edge at ({}) could not be applied; try a smaller size",
-                        fmt_point(t.edges[*i].mid)
-                    ));
+                    err.hint = Some(
+                        format!(
+                            "the {op} tool for the edge at ({}) could not be applied; try a smaller size",
+                            fmt_point(t.edges[*i].mid)
+                        )
+                        .into(),
+                    );
                     err
                 })?;
+                // A polygonal arc meets each face tangentially, so the boolean can leave an
+                // intersection vertex a few picometres from the tangent point. On very small
+                // blends that sliver falls under the degenerate-triangle area limit; edges that
+                // short are below the faceted B-rep's own minimum length, so weld them away.
+                body = body.welded(crate::kernel::faceted::MIN_EDGE_MM);
                 let geom = match tool.arc {
                     Some((o, w, len)) => FeatGeom::Cyl {
                         base: o,

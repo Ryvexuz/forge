@@ -17,8 +17,9 @@ use agent_api::{JsonValue, PermissionScope};
 
 use crate::error::{ErrorCode, ModelError};
 use crate::eval::valid_label;
-use crate::export::{ExportFormat, export_to, parse_step_schema};
+use crate::export::{ExportFormat, ExportOptions, export_to_with, parse_step_schema, preview_to};
 use crate::inspect::{InspectRequest, inspect};
+use crate::preview::{PreviewOptions, View, parse_views};
 use crate::session::{EvalOptions, ModelSession};
 use crate::tx::TxOp;
 
@@ -30,6 +31,8 @@ pub const NOT_INITIALIZED: i64 = -32003;
 pub const MAX_LINE_BYTES: usize = 1 << 20;
 /// Maximum fused exports per eval.
 pub const MAX_FUSED_EXPORTS: usize = 16;
+/// File stem of the `eval preview:true` sheet.
+pub const PREVIEW_STEM: &str = "preview";
 
 /// Server policy.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -49,7 +52,7 @@ impl Default for ServerConfig {
     }
 }
 
-const EVAL_DESC: &str = "Run .fmodel DSL as one transaction. Returns a compact diff {rev, changed, <part>:{kernel, bbox_mm, volume_mm3, faces, d_*}}; errors roll back with {ok:false, code, line, hint}. \
+const EVAL_DESC: &str = "Run .fmodel DSL as one transaction. Returns a compact diff; errors roll back ({ok:false, code, line, hint}). \
 Syntax: `name = expr`, `a | op(...)` pipes a into op, units mm (cm, m, in; deg). \
 Solids: box(dx,dy,dz,at=(x,y,z)), cylinder(d,h,at=), sphere(d), extrude(profile,h), revolve(profile,deg); profiles rect(w,h), circle(d), [(x,y),...]. \
 Ops: union/cut/intersect(b), holes(d, at=[(x,y)], through=true|depth=h), move(dx,dy,dz), rotate(z,deg), to_mesh(), \
@@ -111,6 +114,8 @@ pub fn tool_specs() -> Vec<(&'static str, &'static str, JsonValue)> {
                     ("strict", t("boolean")),
                     ("detail", e(&["compact", "full"])),
                     ("expected_rev", t("integer")),
+                    ("preview", t("boolean")),
+                    ("check_interference", t("boolean")),
                     (
                         "out",
                         json_obj(vec![
@@ -124,7 +129,7 @@ pub fn tool_specs() -> Vec<(&'static str, &'static str, JsonValue)> {
                                 schema(
                                     vec![
                                         ("part", t("string")),
-                                        ("format", e(&["step", "stl"])),
+                                        ("format", e(&["step", "stl", "dxf", "png"])),
                                         ("name", t("string")),
                                     ],
                                     &["part", "format"],
@@ -138,17 +143,19 @@ pub fn tool_specs() -> Vec<(&'static str, &'static str, JsonValue)> {
         ),
         (
             "inspect",
-            "Read-only: part summary, history, kernel, features, lint, select (selector dry run), or docs (topics).",
+            "Read-only (select: selector dry run; contacts: part pairs; topic: docs).",
             schema(
                 vec![
                     (
                         "what",
                         e(&[
-                            "part", "history", "kernel", "features", "lint", "select", "topics",
+                            "part", "history", "kernel", "features", "lint", "select", "contacts",
+                            "topics",
                         ]),
                     ),
                     ("part", t("string")),
                     ("selector", t("string")),
+                    ("near_gap", t("number")),
                     ("topic", t("string")),
                     ("detail", e(&["compact", "full"])),
                 ],
@@ -157,7 +164,7 @@ pub fn tool_specs() -> Vec<(&'static str, &'static str, JsonValue)> {
         ),
         (
             "tx",
-            "Transactions: checkpoint(name), rollback(name?), undo, redo, reset, status.",
+            "Session undo/redo; rollback(name?) to a checkpoint.",
             schema(
                 vec![
                     (
@@ -172,13 +179,14 @@ pub fn tool_specs() -> Vec<(&'static str, &'static str, JsonValue)> {
         ),
         (
             "export",
-            "Write a part under the --out root as <name>.step|stl. Returns {path, bytes, format, sha256}.",
+            "Write a part to --out as <name>.<format> (dxf: blueprint, png: preview; views: front,top,right,iso).",
             schema(
                 vec![
                     ("part", t("string")),
-                    ("format", e(&["step", "stl"])),
-                    ("name", s("file stem [A-Za-z0-9_-]")),
+                    ("format", e(&["step", "stl", "dxf", "png"])),
+                    ("name", t("string")),
                     ("step_schema", e(&["ap214", "ap203", "ap242"])),
+                    ("views", t("array")),
                 ],
                 &["part", "format"],
             ),
@@ -201,17 +209,21 @@ pub fn tools_list() -> JsonValue {
     json_obj(vec![("tools", JsonValue::Array(tools))])
 }
 
-enum Refusal {
+/// A refused or failed tool call.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ToolError {
+    /// JSON-RPC level error: `(code, message, kind)` (policy, invalid params).
     Rpc(i64, String, &'static str),
+    /// The tool ran and failed; the payload is the structured error (`isError: true`).
     Tool(JsonValue),
 }
 
-fn invalid(msg: impl Into<String>) -> Refusal {
-    Refusal::Rpc(INVALID_PARAMS, msg.into(), "invalid_params")
+fn invalid(msg: impl Into<String>) -> ToolError {
+    ToolError::Rpc(INVALID_PARAMS, msg.into(), "invalid_params")
 }
 
-fn tool_err(e: &ModelError, rolled_back: bool) -> Refusal {
-    Refusal::Tool(e.to_json(rolled_back))
+fn tool_err(e: &ModelError, rolled_back: bool) -> ToolError {
+    ToolError::Tool(e.to_json(rolled_back))
 }
 
 fn tool_result(value: JsonValue, is_error: bool) -> JsonValue {
@@ -234,7 +246,7 @@ struct Args<'a> {
 }
 
 impl<'a> Args<'a> {
-    fn new(v: &'a JsonValue, allowed: &[&str]) -> Result<Self, Refusal> {
+    fn new(v: &'a JsonValue, allowed: &[&str]) -> Result<Self, ToolError> {
         let map = v
             .as_object()
             .ok_or_else(|| invalid("arguments must be an object"))?;
@@ -247,7 +259,7 @@ impl<'a> Args<'a> {
         Ok(Self { map })
     }
 
-    fn str(&self, k: &str) -> Result<Option<&'a str>, Refusal> {
+    fn str(&self, k: &str) -> Result<Option<&'a str>, ToolError> {
         match self.map.get(k) {
             None | Some(JsonValue::Null) => Ok(None),
             Some(v) => v
@@ -257,7 +269,7 @@ impl<'a> Args<'a> {
         }
     }
 
-    fn bool(&self, k: &str) -> Result<Option<bool>, Refusal> {
+    fn bool(&self, k: &str) -> Result<Option<bool>, ToolError> {
         match self.map.get(k) {
             None | Some(JsonValue::Null) => Ok(None),
             Some(v) => v
@@ -267,7 +279,7 @@ impl<'a> Args<'a> {
         }
     }
 
-    fn u64(&self, k: &str) -> Result<Option<u64>, Refusal> {
+    fn u64(&self, k: &str) -> Result<Option<u64>, ToolError> {
         match self.map.get(k) {
             None | Some(JsonValue::Null) => Ok(None),
             Some(v) => v
@@ -277,13 +289,48 @@ impl<'a> Args<'a> {
         }
     }
 
-    fn full(&self) -> Result<bool, Refusal> {
+    fn f64(&self, k: &str) -> Result<Option<f64>, ToolError> {
+        match self.map.get(k) {
+            None | Some(JsonValue::Null) => Ok(None),
+            Some(v) => v
+                .as_f64()
+                .filter(|x| x.is_finite())
+                .map(Some)
+                .ok_or_else(|| invalid(format!("`{k}` must be a finite number"))),
+        }
+    }
+
+    fn views(&self) -> Result<Vec<View>, ToolError> {
+        let names = match self.map.get("views") {
+            None | Some(JsonValue::Null) => return Ok(View::ALL.to_vec()),
+            Some(JsonValue::Array(items)) => items
+                .iter()
+                .map(|v| {
+                    v.as_str()
+                        .map(str::to_string)
+                        .ok_or_else(|| invalid("`views` must be an array of strings"))
+                })
+                .collect::<Result<Vec<_>, _>>()?,
+            Some(_) => return Err(invalid("`views` must be an array of strings")),
+        };
+        parse_views(Some(&names)).map_err(|e| tool_err(&e, false))
+    }
+
+    fn full(&self) -> Result<bool, ToolError> {
         match self.str("detail")? {
             None | Some("compact") => Ok(false),
             Some("full") => Ok(true),
             Some(o) => Err(invalid(format!("detail `{o}` must be compact or full"))),
         }
     }
+}
+
+/// One validated `eval` `out` entry.
+struct FusedExport {
+    part: String,
+    format: ExportFormat,
+    stem: Option<String>,
+    views: Vec<View>,
 }
 
 /// Stateful stdio MCP server around one [`ModelSession`].
@@ -345,17 +392,17 @@ impl McpServer {
         let id = id?;
         Some(match result {
             Ok(v) => rpc_result(id, v),
-            Err(Refusal::Rpc(code, msg, kind)) => rpc_error(
+            Err(ToolError::Rpc(code, msg, kind)) => rpc_error(
                 id,
                 code,
                 &msg,
                 Some(json_obj(vec![("code", JsonValue::String(kind.into()))])),
             ),
-            Err(Refusal::Tool(v)) => rpc_result(id, tool_result(v, true)),
+            Err(ToolError::Tool(v)) => rpc_result(id, tool_result(v, true)),
         })
     }
 
-    fn dispatch(&mut self, method: &str, params: &JsonValue) -> Result<JsonValue, Refusal> {
+    fn dispatch(&mut self, method: &str, params: &JsonValue) -> Result<JsonValue, ToolError> {
         match method {
             "initialize" => {
                 self.initialized = true;
@@ -386,7 +433,7 @@ impl McpServer {
                 ]))
             }
             "notifications/initialized" | "ping" => Ok(json_obj(vec![])),
-            _ if !self.initialized => Err(Refusal::Rpc(
+            _ if !self.initialized => Err(ToolError::Rpc(
                 NOT_INITIALIZED,
                 "call initialize first".into(),
                 "not_initialized",
@@ -404,7 +451,7 @@ impl McpServer {
                     .unwrap_or_else(|| json_obj(vec![]));
                 self.call_tool(&name, &args).map(|v| tool_result(v, false))
             }
-            _ => Err(Refusal::Rpc(
+            _ => Err(ToolError::Rpc(
                 METHOD_NOT_FOUND,
                 format!("unknown method '{method}'"),
                 "method_not_found",
@@ -412,16 +459,16 @@ impl McpServer {
         }
     }
 
-    fn authorize(&self, tool: &str, scope: PermissionScope) -> Result<(), Refusal> {
+    fn authorize(&self, tool: &str, scope: PermissionScope) -> Result<(), ToolError> {
         if self.cfg.deny.contains(tool) {
-            return Err(Refusal::Rpc(
+            return Err(ToolError::Rpc(
                 POLICY_DENIED,
                 format!("tool '{tool}' is denied by --deny"),
                 "policy_denied",
             ));
         }
         if !self.cfg.scopes.contains(&scope) {
-            return Err(Refusal::Rpc(
+            return Err(ToolError::Rpc(
                 POLICY_DENIED,
                 format!(
                     "scope '{}' is not granted (start with --grant {})",
@@ -434,9 +481,9 @@ impl McpServer {
         Ok(())
     }
 
-    fn out_root(&self) -> Result<PathBuf, Refusal> {
+    fn out_root(&self) -> Result<PathBuf, ToolError> {
         self.cfg.out_root.clone().ok_or_else(|| {
-            Refusal::Rpc(
+            ToolError::Rpc(
                 POLICY_DENIED,
                 "no export root granted (start with --out <dir>)".into(),
                 "policy_denied",
@@ -444,8 +491,37 @@ impl McpServer {
         })
     }
 
-    /// Runs one tool by name with JSON arguments (also used by tests and the CLI).
-    fn call_tool(&mut self, name: &str, args: &JsonValue) -> Result<JsonValue, Refusal> {
+    /// Mutable access for embedders (e.g. the desktop-studio bridge).
+    pub fn session_mut(&mut self) -> &mut ModelSession {
+        &mut self.session
+    }
+
+    /// The server policy.
+    pub fn config(&self) -> &ServerConfig {
+        &self.cfg
+    }
+
+    /// The scope a call needs: `read_only` for `inspect` and `tx status`, `scene_mutate` for
+    /// `eval`, mutating `tx` ops and `export`. `None` for unknown tools or tx ops.
+    pub fn required_scope(name: &str, args: &JsonValue) -> Option<PermissionScope> {
+        match name {
+            "inspect" => Some(PermissionScope::ReadOnly),
+            "eval" | "export" => Some(PermissionScope::SceneMutate),
+            "tx" => {
+                let op = TxOp::parse(args.get("op").and_then(JsonValue::as_str)?)?;
+                Some(if op.mutates() {
+                    PermissionScope::SceneMutate
+                } else {
+                    PermissionScope::ReadOnly
+                })
+            }
+            _ => None,
+        }
+    }
+
+    /// Runs one tool by name with JSON arguments, after this server's own policy gate (also
+    /// used by tests, the CLI and embedders that run their own gate first).
+    pub fn call_tool(&mut self, name: &str, args: &JsonValue) -> Result<JsonValue, ToolError> {
         match name {
             "eval" => {
                 self.authorize(name, PermissionScope::SceneMutate)?;
@@ -462,46 +538,82 @@ impl McpServer {
                     ],
                 )?;
                 let code = a.str("code")?.ok_or_else(|| invalid("eval needs `code`"))?;
+                let preview = a.bool("preview")? == Some(true);
                 let opts = EvalOptions {
                     strict: a.bool("strict")?.unwrap_or(true),
                     full: a.full()?,
                     expected_rev: a.u64("expected_rev")?,
+                    check_interference: a.bool("check_interference")?.unwrap_or(false),
                 };
-                if a.bool("preview")? == Some(true) || a.bool("check_interference")? == Some(true) {
-                    let e = ModelError::new(
-                        ErrorCode::Unsupported,
-                        "preview and check_interference are not available in this build",
-                    )
-                    .with_hint("omit them or set them to false");
-                    return Err(tool_err(&e, true));
-                }
                 let targets = self.parse_fused_exports(a.map.get("out"))?;
+                if preview {
+                    // Same checks as a fused export, before anything commits.
+                    self.authorize("export", PermissionScope::SceneMutate)?;
+                    let root = self.out_root()?;
+                    crate::export::sandboxed_path(&root, PREVIEW_STEM, "png")
+                        .map_err(|e| tool_err(&e, false))?;
+                }
                 let mut diff = self
                     .session
                     .eval(code, &opts)
                     .map_err(|e| tool_err(&e, true))?;
+                let mut failed = false;
                 if !targets.is_empty() {
-                    let (records, failed) = self.run_fused_exports(&targets);
+                    let (records, f) = self.run_fused_exports(&targets);
+                    failed |= f;
                     if let JsonValue::Object(m) = &mut diff {
                         m.insert("exports".into(), JsonValue::Array(records));
                     }
-                    if failed {
-                        // The eval stays committed (`ok` and `rev` describe it); `isError`
-                        // flags that at least one `exports` entry is an error record.
-                        return Err(Refusal::Tool(diff));
+                }
+                if preview {
+                    let rec = match self.cfg.out_root.as_deref() {
+                        Some(root) => preview_to(
+                            &self.session,
+                            root,
+                            PREVIEW_STEM,
+                            &PreviewOptions::default(),
+                        ),
+                        None => Err(ModelError::new(
+                            ErrorCode::PathRejected,
+                            "no export root granted",
+                        )),
+                    };
+                    if let JsonValue::Object(m) = &mut diff {
+                        match rec {
+                            Ok(r) => {
+                                m.insert(
+                                    "preview_path".into(),
+                                    JsonValue::String(r.path.display().to_string()),
+                                );
+                                m.insert("preview_sha256".into(), JsonValue::String(r.sha256));
+                            }
+                            Err(e) => {
+                                failed = true;
+                                m.insert("preview_error".into(), e.to_json(false));
+                            }
+                        }
                     }
+                }
+                if failed {
+                    // The eval stays committed (`ok` and `rev` describe it); `isError` flags
+                    // that an `exports` entry or the preview failed.
+                    return Err(ToolError::Tool(diff));
                 }
                 Ok(diff)
             }
             "inspect" => {
                 self.authorize(name, PermissionScope::ReadOnly)?;
-                let a = Args::new(args, &["what", "part", "topic", "detail", "selector"])?;
+                let a = Args::new(
+                    args,
+                    &["what", "part", "topic", "detail", "selector", "near_gap"],
+                )?;
                 let req = InspectRequest {
                     what: a.str("what")?.map(str::to_string),
                     part: a.str("part")?.map(str::to_string),
                     topic: a.str("topic")?.map(str::to_string),
                     selector: a.str("selector")?.map(str::to_string),
                     full: a.full()?,
+                    near_gap: a.f64("near_gap")?,
                 };
                 inspect(&self.session, &req).map_err(|e| tool_err(&e, false))
             }
@@ -534,9 +646,13 @@ impl McpServer {
                     .str("format")?
                     .ok_or_else(|| invalid("export needs `format`"))?;
                 let format = ExportFormat::parse(fmt).map_err(|e| tool_err(&e, false))?;
-                let schema =
-                    parse_step_schema(a.str("step_schema")?).map_err(|e| tool_err(&e, false))?;
-                export_to(&self.session, &root, part, format, a.str("name")?, schema)
+                let opts = ExportOptions {
+                    step_schema: parse_step_schema(a.str("step_schema")?)
+                        .map_err(|e| tool_err(&e, false))?,
+                    views: a.views()?,
+                    ..ExportOptions::default()
+                };
+                export_to_with(&self.session, &root, part, format, a.str("name")?, &opts)
                     .map(|r| r.to_json())
                     .map_err(|e| tool_err(&e, false))
             }
@@ -546,10 +662,7 @@ impl McpServer {
         }
     }
 
-    fn parse_fused_exports(
-        &self,
-        out: Option<&JsonValue>,
-    ) -> Result<Vec<(String, ExportFormat, Option<String>)>, Refusal> {
+    fn parse_fused_exports(&self, out: Option<&JsonValue>) -> Result<Vec<FusedExport>, ToolError> {
         let items = match out {
             None | Some(JsonValue::Null) => return Ok(Vec::new()),
             Some(JsonValue::Array(items)) => items,
@@ -587,7 +700,7 @@ impl McpServer {
         }
         let mut out = Vec::with_capacity(items.len());
         for it in items {
-            let a = Args::new(it, &["part", "format", "name"])?;
+            let a = Args::new(it, &["part", "format", "name", "views"])?;
             let part = a
                 .str("part")?
                 .ok_or_else(|| invalid("each `out` entry needs `part`"))?;
@@ -612,25 +725,37 @@ impl McpServer {
                 });
                 return Err(tool_err(&e, false));
             }
-            out.push((part.to_string(), format, stem.map(str::to_string)));
+            out.push(FusedExport {
+                part: part.to_string(),
+                format,
+                stem: stem.map(str::to_string),
+                views: a.views()?,
+            });
         }
         Ok(out)
     }
 
     /// Runs the exports after a committed eval; returns the records and whether any failed.
-    fn run_fused_exports(
-        &self,
-        targets: &[(String, ExportFormat, Option<String>)],
-    ) -> (Vec<JsonValue>, bool) {
+    fn run_fused_exports(&self, targets: &[FusedExport]) -> (Vec<JsonValue>, bool) {
         let Some(root) = self.cfg.out_root.as_deref() else {
             return (Vec::new(), true);
         };
         let mut failed = false;
         let records = targets
             .iter()
-            .map(|(part, format, stem)| {
-                let schema = brep_kernel::occt_native::StepWriteSchema::Ap214Is;
-                match export_to(&self.session, root, part, *format, stem.as_deref(), schema) {
+            .map(|t| {
+                let opts = ExportOptions {
+                    views: t.views.clone(),
+                    ..ExportOptions::default()
+                };
+                match export_to_with(
+                    &self.session,
+                    root,
+                    &t.part,
+                    t.format,
+                    t.stem.as_deref(),
+                    &opts,
+                ) {
                     Ok(r) => r.to_json(),
                     Err(e) => {
                         failed = true;

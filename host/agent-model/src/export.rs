@@ -1,4 +1,4 @@
-//! STEP / STL export and the output-root sandbox.
+//! STEP / STL / DXF / PNG export and the output-root sandbox.
 //!
 //! Files are written only directly inside a configured export root, named `<stem>.<ext>` where the
 //! stem is a validated label (`[A-Za-z0-9_-]{1,64}`), so no separator, `..`, drive prefix or
@@ -15,29 +15,38 @@ use brep_kernel::occt_native::StepWriteSchema;
 
 use crate::error::{ErrorCode, ModelError};
 use crate::eval::valid_label;
+use crate::preview::{self, PreviewOptions, View};
 use crate::session::ModelSession;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExportFormat {
     Step,
     Stl,
+    /// DXF R12 orthographic blueprint (`views`).
+    Dxf,
+    /// CPU-rendered orthographic preview sheet (`views`).
+    Png,
 }
+
+const FORMATS_HINT: &str = "supported formats: step, stl, dxf, png";
 
 impl ExportFormat {
     pub fn parse(s: &str) -> Result<Self, ModelError> {
         match s {
             "step" | "stp" => Ok(Self::Step),
             "stl" => Ok(Self::Stl),
-            "gltf" | "usda" | "dxf" | "png" => Err(ModelError::new(
+            "dxf" => Ok(Self::Dxf),
+            "png" => Ok(Self::Png),
+            "gltf" | "usda" => Err(ModelError::new(
                 ErrorCode::Unsupported,
                 format!("export format `{s}` is not available in this build"),
             )
-            .with_hint("supported formats: step, stl")),
+            .with_hint(FORMATS_HINT)),
             other => Err(ModelError::new(
                 ErrorCode::BadArgument,
                 format!("unknown export format `{other}`"),
             )
-            .with_hint("supported formats: step, stl")),
+            .with_hint(FORMATS_HINT)),
         }
     }
 
@@ -45,6 +54,28 @@ impl ExportFormat {
         match self {
             Self::Step => "step",
             Self::Stl => "stl",
+            Self::Dxf => "dxf",
+            Self::Png => "png",
+        }
+    }
+}
+
+/// Per-export settings beyond the format.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ExportOptions {
+    pub step_schema: StepWriteSchema,
+    /// Views for `dxf` and `png` (all four by default).
+    pub views: Vec<View>,
+    /// Sheet size for `png`.
+    pub size: (u32, u32),
+}
+
+impl Default for ExportOptions {
+    fn default() -> Self {
+        Self {
+            step_schema: StepWriteSchema::Ap214Is,
+            views: View::ALL.to_vec(),
+            size: (preview::DEFAULT_SIZE, preview::DEFAULT_SIZE),
         }
     }
 }
@@ -70,6 +101,20 @@ pub fn export_bytes(
     format: ExportFormat,
     schema: StepWriteSchema,
 ) -> Result<Vec<u8>, ModelError> {
+    let opts = ExportOptions {
+        step_schema: schema,
+        ..ExportOptions::default()
+    };
+    export_bytes_with(session, part, format, &opts)
+}
+
+/// Encodes a part with explicit [`ExportOptions`] (views, PNG size, STEP schema).
+pub fn export_bytes_with(
+    session: &ModelSession,
+    part: &str,
+    format: ExportFormat,
+    opts: &ExportOptions,
+) -> Result<Vec<u8>, ModelError> {
     let p = session.part(part).ok_or_else(|| {
         let hint =
             match crate::eval::nearest(part, session.state().parts.keys().map(String::as_str)) {
@@ -79,8 +124,20 @@ pub fn export_bytes(
         ModelError::new(ErrorCode::UnknownName, format!("unknown part `{part}`")).with_hint(hint)
     })?;
     match format {
-        ExportFormat::Step => p.body.step_bytes(schema),
+        ExportFormat::Step => p.body.step_bytes(opts.step_schema),
         ExportFormat::Stl => p.body.stl_bytes(),
+        ExportFormat::Dxf => {
+            let title = p.label.as_deref().unwrap_or(part);
+            crate::drawing::dxf_bytes(&p.body, &opts.views, title)
+        }
+        ExportFormat::Png => {
+            let popts = PreviewOptions {
+                width: opts.size.0,
+                height: opts.size.1,
+                views: opts.views.clone(),
+            };
+            preview::session_png(session, &[part.to_string()], &popts)
+        }
     }
 }
 
@@ -174,6 +231,22 @@ pub fn export_to(
     stem: Option<&str>,
     schema: StepWriteSchema,
 ) -> Result<ExportRecord, ModelError> {
+    let opts = ExportOptions {
+        step_schema: schema,
+        ..ExportOptions::default()
+    };
+    export_to_with(session, root, part, format, stem, &opts)
+}
+
+/// [`export_to`] with explicit [`ExportOptions`].
+pub fn export_to_with(
+    session: &ModelSession,
+    root: &Path,
+    part: &str,
+    format: ExportFormat,
+    stem: Option<&str>,
+    opts: &ExportOptions,
+) -> Result<ExportRecord, ModelError> {
     let default_stem = session
         .part(part)
         .and_then(|p| p.label.clone())
@@ -181,12 +254,35 @@ pub fn export_to(
     let stem = stem.unwrap_or(&default_stem);
     // Validate the destination before spending time encoding.
     sandboxed_path(root, stem, format.extension())?;
-    let bytes = export_bytes(session, part, format, schema)?;
-    let path = write_sandboxed(root, stem, format.extension(), &bytes)?;
+    let bytes = export_bytes_with(session, part, format, opts)?;
+    write_record(root, stem, format, &bytes)
+}
+
+/// Writes already-encoded bytes under `root` and describes the file.
+pub fn write_record(
+    root: &Path,
+    stem: &str,
+    format: ExportFormat,
+    bytes: &[u8],
+) -> Result<ExportRecord, ModelError> {
+    let path = write_sandboxed(root, stem, format.extension(), bytes)?;
     Ok(ExportRecord {
         path,
         bytes: bytes.len(),
         format,
-        sha256: foundation::sha256::sha256_hex(&bytes),
+        sha256: foundation::sha256::sha256_hex(bytes),
     })
+}
+
+/// Renders the whole session (every part, in name order) as a preview PNG at
+/// `<root>/<stem>.png`.
+pub fn preview_to(
+    session: &ModelSession,
+    root: &Path,
+    stem: &str,
+    opts: &PreviewOptions,
+) -> Result<ExportRecord, ModelError> {
+    sandboxed_path(root, stem, "png")?;
+    let bytes = preview::session_png(session, &[], opts)?;
+    write_record(root, stem, ExportFormat::Png, &bytes)
 }
