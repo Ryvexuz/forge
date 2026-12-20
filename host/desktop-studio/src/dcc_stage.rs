@@ -24,7 +24,7 @@ use animation_core::ik::{
 use animation_core::math::{Mat4 as AnimMat4, Quat as AnimQuat};
 use animation_core::skeleton::{Pose as AnimPose, Skeleton as AnimSkeleton};
 use character_assets::{CharacterGenConfig, generate_character_bundle, load_open_character};
-use foundation::json::{JsonValue, parse_json, to_json_pretty};
+use foundation::json::{JsonOptions, JsonValue, parse_json_with_options, to_json_pretty};
 use rigging_tools::{
     LocalPose, Quat as RigQuat, Skeleton as RigSkeleton, SkinWeightTable, Vec3 as RigVec3,
     WorldPose, default_biped_skeleton, deform_dqs, evaluate_walk_pose, invert_world_poses,
@@ -51,8 +51,17 @@ pub const MAX_LOOKDEV_SPP: u32 = 1024;
 /// Maximum turnaround frame count accepted from stage state or configs.
 pub const MAX_LOOKDEV_TURNTABLE_FRAMES: u32 = 64;
 
+/// Maximum number of explicit 2-bone IK targets accepted in persisted [`DccStageState`].
+pub const MAX_DCC_STAGE_IK_TARGETS: usize = 64;
+
 const MAX_RIG_VERTICES: usize = 250_000;
 const MAX_STAGE_STATE_JSON_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_STAGE_JSON_DEPTH: usize = 16;
+const MAX_STAGE_NAME_BYTES: usize = 256;
+const MAX_STAGE_PATH_BYTES: usize = 4096;
+const MAX_LIGHTING_PRESET_BYTES: usize = 128;
+const MAX_CLIP_DURATION_SEC: f64 = 86_400.0;
+const MAX_IK_COORD: f64 = 1_000_000.0;
 const MAX_RIG_PROJECT_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_GLTF_JSON_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_GLTF_BIN_BYTES: u64 = 128 * 1024 * 1024;
@@ -2124,17 +2133,202 @@ impl DccStageState {
         JsonValue::Object(root)
     }
 
+    /// Validates all fields, bounds, finite numbers, and state invariants of this [`DccStageState`].
+    pub fn validate(&self) -> Result<(), DccStageError> {
+        if self.schema_version != DCC_STAGE_SCHEMA_VERSION {
+            return Err(DccStageError::Persistence(format!(
+                "unsupported DCC stage schema_version {} (expected {DCC_STAGE_SCHEMA_VERSION})",
+                self.schema_version
+            )));
+        }
+        validate_non_empty_str(&self.stage_name, "stage_name", MAX_STAGE_NAME_BYTES)?;
+        if let Some(path) = self.usd_stage_path.as_deref() {
+            validate_non_empty_str(path, "usd_stage_path", MAX_STAGE_PATH_BYTES)?;
+        }
+        if self.usd_stage_path.is_none() && self.usd_active_backend.is_some() {
+            return Err(DccStageError::Persistence(
+                "usd_active_backend cannot be set without usd_stage_path".into(),
+            ));
+        }
+        if let Some(tc) = self.usd_time_code
+            && !tc.is_finite()
+        {
+            return Err(DccStageError::Persistence(
+                "usd_time_code must be finite".into(),
+            ));
+        }
+        if let Some(path) = self.rig_asset_path.as_deref() {
+            validate_non_empty_str(path, "rig_asset_path", MAX_STAGE_PATH_BYTES)?;
+        }
+        validate_non_empty_str(
+            &self.active_clip_name,
+            "active_clip_name",
+            MAX_STAGE_NAME_BYTES,
+        )?;
+        if !self.clip_duration_sec.is_finite()
+            || self.clip_duration_sec <= 0.0
+            || self.clip_duration_sec > MAX_CLIP_DURATION_SEC
+        {
+            return Err(DccStageError::Persistence(format!(
+                "clip_duration_sec {} out of bounds (0.0 < t <= {MAX_CLIP_DURATION_SEC})",
+                self.clip_duration_sec
+            )));
+        }
+        if !self.scrub_time_sec.is_finite()
+            || self.scrub_time_sec < 0.0
+            || self.scrub_time_sec > MAX_CLIP_DURATION_SEC
+        {
+            return Err(DccStageError::Persistence(format!(
+                "scrub_time_sec {} out of bounds (0.0..={MAX_CLIP_DURATION_SEC})",
+                self.scrub_time_sec
+            )));
+        }
+        if !self.foot_ik.slope_deg.is_finite() || !(-85.0..=85.0).contains(&self.foot_ik.slope_deg)
+        {
+            return Err(DccStageError::Persistence(format!(
+                "foot_ik.slope_deg {} out of bounds (-85.0..=85.0)",
+                self.foot_ik.slope_deg
+            )));
+        }
+        if !self.foot_ik.sole_offset.is_finite()
+            || !(-10.0..=10.0).contains(&self.foot_ik.sole_offset)
+        {
+            return Err(DccStageError::Persistence(format!(
+                "foot_ik.sole_offset {} out of bounds (-10.0..=10.0)",
+                self.foot_ik.sole_offset
+            )));
+        }
+        if self.ik_targets.len() > MAX_DCC_STAGE_IK_TARGETS {
+            return Err(DccStageError::Persistence(format!(
+                "ik_targets count {} exceeds max ({MAX_DCC_STAGE_IK_TARGETS})",
+                self.ik_targets.len()
+            )));
+        }
+        for (idx, target) in self.ik_targets.iter().enumerate() {
+            validate_non_empty_str(
+                &target.effector,
+                &format!("ik_targets[{idx}].effector"),
+                MAX_STAGE_NAME_BYTES,
+            )?;
+            validate_vec3_bounded(&target.target, &format!("ik_targets[{idx}].target"))?;
+            validate_vec3_bounded(&target.pole, &format!("ik_targets[{idx}].pole"))?;
+        }
+        if let Some(path) = self.character_asset_path.as_deref() {
+            validate_non_empty_str(path, "character_asset_path", MAX_STAGE_PATH_BYTES)?;
+        }
+        let [res_w, res_h] = self.lookdev.resolution;
+        if res_w == 0 || res_w > MAX_LOOKDEV_DIMENSION {
+            return Err(DccStageError::Persistence(format!(
+                "lookdev.resolution width {res_w} out of bounds (1..={MAX_LOOKDEV_DIMENSION})"
+            )));
+        }
+        if res_h == 0 || res_h > MAX_LOOKDEV_DIMENSION {
+            return Err(DccStageError::Persistence(format!(
+                "lookdev.resolution height {res_h} out of bounds (1..={MAX_LOOKDEV_DIMENSION})"
+            )));
+        }
+        if self.lookdev.spp == 0 || self.lookdev.spp > MAX_LOOKDEV_SPP {
+            return Err(DccStageError::Persistence(format!(
+                "lookdev.spp {} out of bounds (1..={MAX_LOOKDEV_SPP})",
+                self.lookdev.spp
+            )));
+        }
+        if self.lookdev.turntable_frames == 0
+            || self.lookdev.turntable_frames > MAX_LOOKDEV_TURNTABLE_FRAMES
+        {
+            return Err(DccStageError::Persistence(format!(
+                "lookdev.turntable_frames {} out of bounds (1..={MAX_LOOKDEV_TURNTABLE_FRAMES})",
+                self.lookdev.turntable_frames
+            )));
+        }
+        if !self.lookdev.turntable_yaw_deg.is_finite()
+            || !(-3600.0..=3600.0).contains(&self.lookdev.turntable_yaw_deg)
+        {
+            return Err(DccStageError::Persistence(format!(
+                "lookdev.turntable_yaw_deg {} out of bounds (-3600.0..=3600.0)",
+                self.lookdev.turntable_yaw_deg
+            )));
+        }
+        if !self.lookdev.elevation_deg.is_finite()
+            || !(-89.0..=89.0).contains(&self.lookdev.elevation_deg)
+        {
+            return Err(DccStageError::Persistence(format!(
+                "lookdev.elevation_deg {} out of bounds (-89.0..=89.0)",
+                self.lookdev.elevation_deg
+            )));
+        }
+        if !self.lookdev.distance_scale.is_finite()
+            || !(0.05..=100.0).contains(&self.lookdev.distance_scale)
+        {
+            return Err(DccStageError::Persistence(format!(
+                "lookdev.distance_scale {} out of bounds (0.05..=100.0)",
+                self.lookdev.distance_scale
+            )));
+        }
+        if !self.lookdev.focal_length_mm.is_finite()
+            || !(1.0..=2000.0).contains(&self.lookdev.focal_length_mm)
+        {
+            return Err(DccStageError::Persistence(format!(
+                "lookdev.focal_length_mm {} out of bounds (1.0..=2000.0)",
+                self.lookdev.focal_length_mm
+            )));
+        }
+        validate_non_empty_str(
+            &self.lookdev.lighting_preset,
+            "lookdev.lighting_preset",
+            MAX_LIGHTING_PRESET_BYTES,
+        )?;
+        if let Some(path) = self.last_lookdev_output_png.as_deref() {
+            validate_non_empty_str(path, "last_lookdev_output_png", MAX_STAGE_PATH_BYTES)?;
+        }
+        Ok(())
+    }
+
     /// Serializes this stage state to deterministic pretty-printed JSON.
     pub fn to_json_string(&self) -> Result<String, DccStageError> {
+        self.validate()?;
         to_json_pretty(&self.to_json_value())
             .map_err(|e| DccStageError::Persistence(format!("JSON encode failed: {e}")))
     }
 
     /// Deserializes a [`DccStageState`] from a parsed [`JsonValue`].
     pub fn from_json_value(val: &JsonValue) -> Result<Self, DccStageError> {
+        const ROOT_KEYS: &[&str] = &[
+            "schema_version",
+            "stage_name",
+            "usd_stage_path",
+            "usd_backend_preference",
+            "usd_active_backend",
+            "usd_time_code",
+            "rig_asset_path",
+            "active_clip_name",
+            "clip_duration_sec",
+            "scrub_time_sec",
+            "foot_ik",
+            "ik_targets",
+            "character_asset_path",
+            "use_procedural_character_fallback",
+            "lookdev",
+            "last_lookdev_output_png",
+        ];
+        const FOOT_IK_KEYS: &[&str] = &["enabled", "slope_deg", "sole_offset"];
+        const IK_TARGET_KEYS: &[&str] = &["effector", "target", "pole", "enabled"];
+        const LOOKDEV_KEYS: &[&str] = &[
+            "resolution",
+            "spp",
+            "turntable_frames",
+            "turntable_yaw_deg",
+            "elevation_deg",
+            "distance_scale",
+            "focal_length_mm",
+            "lighting_preset",
+        ];
+
         let obj = val
             .as_object()
             .ok_or_else(|| DccStageError::Persistence("expected root JSON object".into()))?;
+        reject_unknown_keys(obj, ROOT_KEYS, "DCC stage state")?;
+
         let schema_version = obj
             .get("schema_version")
             .and_then(JsonValue::as_u32)
@@ -2159,16 +2353,12 @@ impl DccStageState {
         let active_clip_name = req_str(obj, "active_clip_name")?;
         let clip_duration_sec = req_f64(obj, "clip_duration_sec")?;
         let scrub_time_sec = req_f64(obj, "scrub_time_sec")?;
-        if clip_duration_sec <= 0.0 {
-            return Err(DccStageError::Persistence(
-                "clip_duration_sec must be > 0".into(),
-            ));
-        }
 
         let foot_ik_obj = obj
             .get("foot_ik")
             .and_then(JsonValue::as_object)
             .ok_or_else(|| DccStageError::Persistence("missing foot_ik object".into()))?;
+        reject_unknown_keys(foot_ik_obj, FOOT_IK_KEYS, "foot_ik")?;
         let foot_ik = DccFootIkSettings {
             enabled: req_bool(foot_ik_obj, "enabled")?,
             slope_deg: req_f64(foot_ik_obj, "slope_deg")?,
@@ -2179,11 +2369,18 @@ impl DccStageState {
             .get("ik_targets")
             .and_then(JsonValue::as_array)
             .ok_or_else(|| DccStageError::Persistence("missing ik_targets array".into()))?;
+        if ik_arr.len() > MAX_DCC_STAGE_IK_TARGETS {
+            return Err(DccStageError::Persistence(format!(
+                "ik_targets count {} exceeds max ({MAX_DCC_STAGE_IK_TARGETS})",
+                ik_arr.len()
+            )));
+        }
         let mut ik_targets = Vec::with_capacity(ik_arr.len());
         for item in ik_arr {
             let m = item
                 .as_object()
                 .ok_or_else(|| DccStageError::Persistence("ik_target must be object".into()))?;
+            reject_unknown_keys(m, IK_TARGET_KEYS, "ik_target")?;
             ik_targets.push(DccIkTarget {
                 effector: req_str(m, "effector")?,
                 target: req_vec3_f64(m, "target")?,
@@ -2199,6 +2396,7 @@ impl DccStageState {
             .get("lookdev")
             .and_then(JsonValue::as_object)
             .ok_or_else(|| DccStageError::Persistence("missing lookdev object".into()))?;
+        reject_unknown_keys(lookdev_obj, LOOKDEV_KEYS, "lookdev")?;
         let res_arr = lookdev_obj
             .get("resolution")
             .and_then(JsonValue::as_array)
@@ -2211,37 +2409,17 @@ impl DccStageState {
         let res_w = res_arr[0]
             .as_u32()
             .ok_or_else(|| DccStageError::Persistence("invalid lookdev width".into()))?;
-        if res_w == 0 || res_w > MAX_LOOKDEV_DIMENSION {
-            return Err(DccStageError::Persistence(format!(
-                "lookdev.resolution width {res_w} out of bounds (1..={MAX_LOOKDEV_DIMENSION})"
-            )));
-        }
         let res_h = res_arr[1]
             .as_u32()
             .ok_or_else(|| DccStageError::Persistence("invalid lookdev height".into()))?;
-        if res_h == 0 || res_h > MAX_LOOKDEV_DIMENSION {
-            return Err(DccStageError::Persistence(format!(
-                "lookdev.resolution height {res_h} out of bounds (1..={MAX_LOOKDEV_DIMENSION})"
-            )));
-        }
         let spp = lookdev_obj
             .get("spp")
             .and_then(JsonValue::as_u32)
             .ok_or_else(|| DccStageError::Persistence("invalid lookdev.spp".into()))?;
-        if spp == 0 || spp > MAX_LOOKDEV_SPP {
-            return Err(DccStageError::Persistence(format!(
-                "lookdev.spp {spp} out of bounds (1..={MAX_LOOKDEV_SPP})"
-            )));
-        }
         let turntable_frames = lookdev_obj
             .get("turntable_frames")
             .and_then(JsonValue::as_u32)
             .ok_or_else(|| DccStageError::Persistence("invalid lookdev.turntable_frames".into()))?;
-        if turntable_frames == 0 || turntable_frames > MAX_LOOKDEV_TURNTABLE_FRAMES {
-            return Err(DccStageError::Persistence(format!(
-                "lookdev.turntable_frames {turntable_frames} out of bounds (1..={MAX_LOOKDEV_TURNTABLE_FRAMES})"
-            )));
-        }
         let lookdev = DccLookdevCameraState {
             resolution: [res_w, res_h],
             spp,
@@ -2255,7 +2433,7 @@ impl DccStageState {
 
         let last_lookdev_output_png = opt_str(obj, "last_lookdev_output_png")?;
 
-        Ok(Self {
+        let state = Self {
             schema_version,
             stage_name,
             usd_stage_path,
@@ -2272,12 +2450,26 @@ impl DccStageState {
             use_procedural_character_fallback,
             lookdev,
             last_lookdev_output_png,
-        })
+        };
+        state.validate()?;
+        Ok(state)
     }
 
-    /// Parses a [`DccStageState`] from a JSON string.
+    /// Parses a [`DccStageState`] from a JSON string with strict bounds and duplicate-key checks.
     pub fn from_json_string(raw: &str) -> Result<Self, DccStageError> {
-        let val = parse_json(raw)
+        if raw.len() as u64 > MAX_STAGE_STATE_JSON_BYTES {
+            return Err(DccStageError::Persistence(format!(
+                "stage state JSON exceeds max size ({} > {MAX_STAGE_STATE_JSON_BYTES} bytes)",
+                raw.len()
+            )));
+        }
+        let opts = JsonOptions {
+            max_bytes: MAX_STAGE_STATE_JSON_BYTES as usize,
+            max_depth: MAX_STAGE_JSON_DEPTH,
+            reject_duplicate_keys: true,
+            overflow_int_to_float: false,
+        };
+        let val = parse_json_with_options(raw, opts)
             .map_err(|e| DccStageError::Persistence(format!("JSON parse failed: {e}")))?;
         Self::from_json_value(&val)
     }
@@ -2541,27 +2733,29 @@ impl DccStageSession {
         .into_bytes()
     }
 
-    /// Saves [`DccStageState`] to `path`.
-    pub fn save_state(&self, path: &Path) -> Result<(), DccStageError> {
-        self.state.save_to_file(path)
+    /// Serializes this session's [`DccStageState`] to deterministic pretty-printed JSON.
+    pub fn to_json_string(&self) -> Result<String, DccStageError> {
+        self.state.to_json_string()
     }
 
-    /// Loads [`DccStageState`] from `path` and re-hydrates referenced USD, rig, and character files when present.
-    pub fn load_state(path: &Path) -> Result<Self, DccStageError> {
-        let state = DccStageState::load_from_file(path)?;
+    /// Reconstructs a live [`DccStageSession`] from a validated [`DccStageState`],
+    /// re-hydrating referenced regular non-symlink USD, rig, and character files when present
+    /// on disk and evaluating the DQS-skinned pose at `state.scrub_time_sec`.
+    pub fn from_state(state: DccStageState) -> Result<Self, DccStageError> {
+        state.validate()?;
         let mut session = Self::new()?;
         session.state = state.clone();
 
         if let Some(usd_path) = state.usd_stage_path.as_deref() {
             let p = Path::new(usd_path);
-            if p.is_file() {
+            if check_referenced_asset_file(p, "USD stage")? {
                 let _ =
                     session.open_usd_stage(p, state.usd_backend_preference, state.usd_time_code)?;
             }
         }
         if let Some(rig_path) = state.rig_asset_path.as_deref() {
             let p = Path::new(rig_path);
-            if p.is_file() {
+            if check_referenced_asset_file(p, "rig asset")? {
                 if p.extension().and_then(|e| e.to_str()) == Some("gltf") {
                     let asset = load_rigged_gltf(p)?;
                     session.gltf_rig = Some(asset);
@@ -2574,7 +2768,7 @@ impl DccStageSession {
         }
         if let Some(char_path) = state.character_asset_path.as_deref() {
             let p = Path::new(char_path);
-            if p.is_file() {
+            if check_referenced_asset_file(p, "character asset")? {
                 let (asset, summary) = load_open_character_asset(p)?;
                 session.open_character = Some(asset);
                 session.character_summary = Some(summary);
@@ -2592,6 +2786,23 @@ impl DccStageSession {
         let t = session.state.scrub_time_sec;
         let _ = session.scrub_pose(t)?;
         Ok(session)
+    }
+
+    /// Parses [`DccStageState`] JSON and reconstructs a live [`DccStageSession`].
+    pub fn from_json_str(raw: &str) -> Result<Self, DccStageError> {
+        let state = DccStageState::from_json_string(raw)?;
+        Self::from_state(state)
+    }
+
+    /// Saves [`DccStageState`] to `path`.
+    pub fn save_state(&self, path: &Path) -> Result<(), DccStageError> {
+        self.state.save_to_file(path)
+    }
+
+    /// Loads [`DccStageState`] from `path` and re-hydrates referenced USD, rig, and character files when present.
+    pub fn load_state(path: &Path) -> Result<Self, DccStageError> {
+        let state = DccStageState::load_from_file(path)?;
+        Self::from_state(state)
     }
 }
 
@@ -2746,6 +2957,64 @@ fn req_bool(obj: &BTreeMap<String, JsonValue>, key: &str) -> Result<bool, DccSta
     obj.get(key)
         .and_then(JsonValue::as_bool)
         .ok_or_else(|| DccStageError::Persistence(format!("missing or invalid bool `{key}`")))
+}
+
+fn check_referenced_asset_file(path: &Path, label: &str) -> Result<bool, DccStageError> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => Err(DccStageError::Persistence(format!(
+            "refusing symlinked {label} `{}`",
+            path.display()
+        ))),
+        Ok(meta) if meta.is_file() => Ok(true),
+        Ok(_) => Ok(false),
+        Err(_) => Ok(false),
+    }
+}
+
+fn validate_non_empty_str(s: &str, field: &str, max_bytes: usize) -> Result<(), DccStageError> {
+    if s.trim().is_empty() {
+        return Err(DccStageError::Persistence(format!(
+            "`{field}` must not be empty"
+        )));
+    }
+    if s.len() > max_bytes {
+        return Err(DccStageError::Persistence(format!(
+            "`{field}` exceeds max length ({} > {max_bytes} bytes)",
+            s.len()
+        )));
+    }
+    if s.contains('\0') {
+        return Err(DccStageError::Persistence(format!(
+            "`{field}` contains invalid NUL byte"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_vec3_bounded(v: &[f64; 3], field: &str) -> Result<(), DccStageError> {
+    for (idx, &coord) in v.iter().enumerate() {
+        if !coord.is_finite() || coord.abs() > MAX_IK_COORD {
+            return Err(DccStageError::Persistence(format!(
+                "`{field}[{idx}]` ({coord}) out of bounds (-{MAX_IK_COORD}..={MAX_IK_COORD})"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn reject_unknown_keys(
+    obj: &BTreeMap<String, JsonValue>,
+    allowed: &[&str],
+    context: &str,
+) -> Result<(), DccStageError> {
+    for key in obj.keys() {
+        if !allowed.contains(&key.as_str()) {
+            return Err(DccStageError::Persistence(format!(
+                "unknown field `{key}` in {context}"
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn req_vec3_f64(obj: &BTreeMap<String, JsonValue>, key: &str) -> Result<[f64; 3], DccStageError> {

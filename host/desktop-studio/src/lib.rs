@@ -41,6 +41,7 @@ pub mod sim_suite_panel;
 pub mod study_panel;
 mod study_cam;
 mod exit_prompt;
+pub mod project_docs;
 mod project_lifecycle;
 pub mod pen_input;
 pub mod reflect_inspector;
@@ -178,9 +179,9 @@ pub struct PlaytestState {
     pub distance_moved: f32,
 }
 
-type OcctCadVisCacheKey = (cad_workspace::OcctBrepPreset, [u32; 3], u32);
+pub(crate) type OcctCadVisCacheKey = (cad_workspace::OcctBrepPreset, [u32; 3], u32);
 
-struct CachedOcctCadVisMesh {
+pub(crate) struct CachedOcctCadVisMesh {
     key: OcctCadVisCacheKey,
     name: String,
     mesh: SourceMesh,
@@ -231,7 +232,8 @@ pub struct DesktopStudioApp {
     daw_ws: Option<Box<daw_workspace::DawWorkspace>>,
     cut_editor: Option<media_cut::CutEditor>,
     last_cut_dir: Option<PathBuf>,
-    media_workspace: Option<Box<media_workspace::LiveMedia>>,
+    pub(crate) media_workspace: Option<Box<media_workspace::LiveMedia>>,
+    pub(crate) cad_part: Option<cad_workspace::ActiveCadPart>,
     notebook: Option<sim_notebook::Editor>,
     last_notebook: Option<PathBuf>,
     study: study_panel::StudyPanel,
@@ -254,8 +256,8 @@ pub struct DesktopStudioApp {
     /// Changes on a full material restore even if the saved ID and version repeat.
     pub material_generation: u64,
     pub timeline_view: TimelineView,
-    timeline_undo: UndoStack,
-    media_history: shell_context::MediaHistory,
+    pub(crate) timeline_undo: UndoStack,
+    pub(crate) media_history: shell_context::MediaHistory,
     pub timeline_sample: TimelineDriverSample,
     next_entity_id: u64,
     pub last_level_status: String,
@@ -292,7 +294,7 @@ pub struct DesktopStudioApp {
     dev_cargo: Option<dev_jobs::DevCargoJob>,
     /// Cached VisBuffer mesh for the additive OCCT B-rep CAD mode so repeated refreshes avoid
     /// redundant OCCT regeneration and tessellation.
-    cached_occt_cad_vis_mesh: Option<CachedOcctCadVisMesh>,
+    pub(crate) cached_occt_cad_vis_mesh: Option<CachedOcctCadVisMesh>,
     pub camera_pan_offset: [f32; 3],
     last_watched_poll_frame: u64,
     sculpt_positions: Vec<[f32; 3]>,
@@ -427,6 +429,7 @@ impl DesktopStudioApp {
             daw_ws: None,
             cut_editor: None,
             media_workspace: None,
+            cad_part: None,
             last_cut_dir: None,
             close_prompt: Default::default(),
             notebook: None,
@@ -1439,7 +1442,41 @@ impl DesktopStudioApp {
     pub fn capture_project(&self) -> Result<StudioSessionData, String> {
         let mut data = self.capture_material_project()?;
         data.model = self.model.as_ref().map(|m| (self.model_visible, m.serialize()));
+        project_docs::capture_all(self, &mut data)?;
         Ok(data)
+    }
+
+    /// Returns the active live OCCT CAD workspace, if one is loaded.
+    pub fn cad_workspace(&self) -> Option<&cad_workspace::CadWorkspace> {
+        self.cad_part
+            .as_ref()
+            .and_then(cad_workspace::ActiveCadPart::as_live)
+    }
+
+    /// Returns a mutable reference to the active live OCCT CAD workspace, if one is loaded.
+    /// Invalidates the cached OCCT VisBuffer mesh so subsequent renders reflect edits.
+    pub fn cad_workspace_mut(&mut self) -> Option<&mut cad_workspace::CadWorkspace> {
+        self.cached_occt_cad_vis_mesh = None;
+        self.cad_part
+            .as_mut()
+            .and_then(cad_workspace::ActiveCadPart::as_live_mut)
+    }
+
+    /// Installs a live OCCT CAD workspace on this Studio session.
+    pub fn set_cad_workspace(&mut self, ws: cad_workspace::CadWorkspace) {
+        self.cad_part = Some(cad_workspace::ActiveCadPart::live(ws));
+        self.cached_occt_cad_vis_mesh = None;
+    }
+
+    /// Returns the active CAD part (live OCCT or pure-Rust deferred validated state).
+    pub fn active_cad_part(&self) -> Option<&cad_workspace::ActiveCadPart> {
+        self.cad_part.as_ref()
+    }
+
+    /// Installs or clears the active CAD part (live OCCT or deferred validated state).
+    pub fn set_active_cad_part(&mut self, part: Option<cad_workspace::ActiveCadPart>) {
+        self.cad_part = part;
+        self.cached_occt_cad_vis_mesh = None;
     }
 
     fn capture_material_project(&self) -> Result<StudioSessionData, String> {
@@ -1458,19 +1495,60 @@ impl DesktopStudioApp {
         if self.graph_draft.is_some() {
             return Err("assign or abort the graph draft before loading".into());
         }
-        let draft = data.graph_draft.as_deref().map(material_graph::open_graph).transpose()?;
+        // Phase 1: Pure validation & reconstruction. Do NOT mutate `self` until
+        // every project section (draft, model, studio docs, material, graph) passes.
+        let draft = data
+            .graph_draft
+            .as_deref()
+            .map(material_graph::open_graph)
+            .transpose()?;
         let model = self.prepare_project_model(data.model.as_ref())?;
+        let prepared_docs = project_docs::prepare_all(data)?;
         let loading_material = data.material.is_some();
-        if let Some(material) = data.restored_material()? {
-            let generation = self.material_generation.checked_add(1).ok_or("generation exhausted")?;
-            self.workspace.context.doc.db.restore_source(
-                &material.pin,
-                material.paint.pixels.as_flattened().to_vec(),
-            ).map_err(|e| e.to_string())?;
+        let restored_material = data.restored_material()?;
+        let next_generation = if restored_material.is_some() {
+            Some(
+                self.material_generation
+                    .checked_add(1)
+                    .ok_or("generation exhausted")?,
+            )
+        } else {
+            None
+        };
+        let fallback_graph = if restored_material.is_none()
+            && self
+                .workspace
+                .context
+                .doc
+                .db
+                .get_by_uri(session::SOURCE)
+                .is_none()
+        {
+            // A settings-only import has no artwork to replace an active graph or canvas.
+            let mut graph = ProceduralTextureGraph::new();
+            graph.set_blend_factor(data.nodegraph_blend)?;
+            graph.set_solid_luma(data.nodegraph_solid)?;
+            Some(graph)
+        } else {
+            None
+        };
+        if let Some(material) = &restored_material {
+            self.workspace
+                .context
+                .doc
+                .db
+                .restore_source(&material.pin, material.paint.pixels.as_flattened().to_vec())
+                .map_err(|e| e.to_string())?;
+        }
+
+        // Phase 2: Infallible installation into `self`.
+        if let (Some(material), Some(generation)) = (restored_material, next_generation) {
             self.proc_graph = material.graph;
             let mut paint = material.paint;
             paint.resume_preview(
-                &mut self.workspace.interactive.paint, generation, &mut self.workspace.context.doc.db,
+                &mut self.workspace.interactive.paint,
+                generation,
+                &mut self.workspace.context.doc.db,
             );
             self.workspace.interactive.paint = paint;
             self.workspace.context.selected_uri = Some(material.pin.uri);
@@ -1478,11 +1556,7 @@ impl DesktopStudioApp {
             if !self.proc_graph.authored {
                 self.refresh_active_hero();
             }
-        } else if self.workspace.context.doc.db.get_by_uri(session::SOURCE).is_none() {
-            // A settings-only import has no artwork to replace an active graph or canvas.
-            let mut graph = ProceduralTextureGraph::new();
-            graph.set_blend_factor(data.nodegraph_blend)?;
-            graph.set_solid_luma(data.nodegraph_solid)?;
+        } else if let Some(graph) = fallback_graph {
             self.proc_graph = graph;
         }
         if let Some(studio) = STUDIO_ORDER.get(data.active_studio_idx).copied() {
@@ -1532,6 +1606,7 @@ impl DesktopStudioApp {
             self.graph_draft = Some(draft);
             self.mode_status = "Recovered graph draft. Assign or abort it before saving.".into();
         }
+        project_docs::install_all(self, prepared_docs);
         self.apply_project_docs(data);
         Ok(())
     }
@@ -5342,7 +5417,7 @@ fn build_terrain_gi_grid_with_sun(
     gi_grid
 }
 
-fn build_studio_timeline() -> Timeline {
+pub(crate) fn build_studio_timeline() -> Timeline {
     Timeline {
         tracks: vec![
             Track {

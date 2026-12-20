@@ -9,8 +9,8 @@ use crate::{
     DesktopStudioApp,
     dcc_stage::DccStageState,
     modes_ui::{UiRect, draw_button, resolve_scratch_file},
+    project_docs,
     session::StudioSessionData,
-    studio_shell::{CadStudioState, MediaStudioState},
     viewport::rgb,
     win32_host::HostEvent,
 };
@@ -114,8 +114,11 @@ pub(crate) struct ProjectState {
     path: RefCell<Option<PathBuf>>,
     material: Cell<Option<Digest>>,
     settings: Cell<Option<Digest>>,
-    cad: Cell<Option<(usize, u32)>>,
+    image_doc: Cell<Option<Digest>>,
+    cad: Cell<Option<Digest>>,
     dcc: RefCell<Option<DccStageState>>,
+    dcc_scrub_step: Cell<Option<u64>>,
+    media: Cell<Option<Option<Digest>>>,
     /// Studio documents read from the project. Resaving keeps them, and
     /// later tracks replace entries here before saving.
     docs: RefCell<BTreeMap<String, String>>,
@@ -214,6 +217,18 @@ fn image_digest(doc: &crate::studio_shell::ImageDocument) -> Digest {
     sha256(&bytes)
 }
 
+/// Digest of the active multilayer Image document plus persisted interactive view settings.
+fn current_image_doc_digest(app: &DesktopStudioApp) -> Option<Digest> {
+    let interactive = &app.workspace.interactive;
+    let doc = interactive.image_doc.as_ref()?;
+    let mut bytes = Vec::with_capacity(64);
+    bytes.extend_from_slice(&image_digest(doc));
+    bytes.extend_from_slice(&(interactive.active_image_layer_index() as u64).to_le_bytes());
+    bytes.extend_from_slice(interactive.image_preview_channel.as_key().as_bytes());
+    bytes.push(u8::from(interactive.image_stabilize));
+    Some(sha256(&bytes))
+}
+
 /// Studio adds `.bssession` when the typed name has no extension.
 fn project_file(raw: &str) -> Result<PathBuf, String> {
     let raw = raw.trim();
@@ -276,26 +291,42 @@ impl DesktopStudioApp {
             Err(_) => dirty.push(StudioDoc::Material),
         }
         let interactive = &self.workspace.interactive;
-        if let Some(doc) = interactive.image_doc.as_ref() {
-            // The document is saved once it syncs back to the paint canvas.
-            // Until then any edit, including fills, masks and layer
-            // properties on a single layer, differs from a fresh seed.
-            let seed = crate::studio_shell::ImageDocument::from_habit_canvas_scaled(
-                &interactive.paint,
-                doc.width(),
-                doc.height(),
-            );
-            if doc.has_active_stroke()
-                || doc.undo_len() > 0
-                || !seed.is_ok_and(|seed| image_digest(&seed) == image_digest(doc))
-            {
-                dirty.push(StudioDoc::ImageDoc);
+        match state.image_doc.get() {
+            Some(saved) => {
+                let dirty_image = match interactive.image_doc.as_ref() {
+                    Some(doc) => {
+                        doc.has_active_stroke() || current_image_doc_digest(self) != Some(saved)
+                    }
+                    None => true,
+                };
+                if dirty_image {
+                    dirty.push(StudioDoc::ImageDoc);
+                }
+            }
+            None => {
+                if let Some(doc) = interactive.image_doc.as_ref() {
+                    // When no Image document was saved yet, a fresh Habit seed is clean;
+                    // any fill, stroke, mask, layer, or property edit marks it dirty.
+                    let seed = crate::studio_shell::ImageDocument::from_habit_canvas_scaled(
+                        &interactive.paint,
+                        doc.width(),
+                        doc.height(),
+                    );
+                    if doc.has_active_stroke()
+                        || doc.undo_len() > 0
+                        || !seed.is_ok_and(|seed| image_digest(&seed) == image_digest(doc))
+                    {
+                        dirty.push(StudioDoc::ImageDoc);
+                    }
+                }
             }
         }
         if self.daw_ws.as_ref().is_some_and(|daw| daw.dirty()) {
             dirty.push(StudioDoc::Daw);
         }
-        if let Some(session) = interactive.dcc.session() {
+        let saved_scrub_step = state.dcc_scrub_step.get().unwrap_or(0.25_f64.to_bits());
+        let dcc_step_dirty = interactive.dcc.scrub_step_sec.to_bits() != saved_scrub_step;
+        let dcc_session_dirty = if let Some(session) = interactive.dcc.session() {
             let mut saved = state.dcc.borrow_mut();
             if saved.is_none() {
                 // Nothing was saved or loaded: compare with a fresh stage.
@@ -303,18 +334,21 @@ impl DesktopStudioApp {
                     .ok()
                     .map(|fresh| fresh.state);
             }
-            if saved.as_ref() != Some(&session.state) {
-                dirty.push(StudioDoc::DccStage);
-            }
+            saved.as_ref() != Some(&session.state)
+        } else {
+            state.dcc.borrow().is_some()
+        };
+        if dcc_session_dirty || dcc_step_dirty {
+            dirty.push(StudioDoc::DccStage);
         }
-        let cad = &interactive.cad;
-        if state.cad.get() != Some((cad.solid_kind_idx, cad.fillet_r_m.to_bits()))
-            || cad.dims_m != CadStudioState::default().dims_m
-        {
-            dirty.push(StudioDoc::Cad);
+        match project_docs::cad_part::state_digest(self) {
+            Ok(digest) if state.cad.get() == Some(digest) => {}
+            _ => dirty.push(StudioDoc::Cad),
         }
-        if interactive.media.clips != MediaStudioState::default().clips {
-            dirty.push(StudioDoc::Media);
+        let saved_media = state.media.get().unwrap_or(None);
+        match project_docs::media_ws::dirty_digest(self) {
+            Ok(current) if current == saved_media => {}
+            _ => dirty.push(StudioDoc::Media),
         }
         if self.study.dirty() {
             dirty.push(StudioDoc::Study);
@@ -406,10 +440,14 @@ impl DesktopStudioApp {
         let state = &self.project;
         state.material.set(Some(material_digest(data)));
         state.settings.set(Some(settings_digest(data)));
-        let cad = &self.workspace.interactive.cad;
+        state.image_doc.set(current_image_doc_digest(self));
         state
             .cad
-            .set(Some((cad.solid_kind_idx, cad.fillet_r_m.to_bits())));
+            .set(project_docs::cad_part::state_digest(self).ok());
+        self.mark_dcc_stage_saved();
+        state
+            .media
+            .set(project_docs::media_ws::dirty_digest(self).ok());
         *state.saved_docs.borrow_mut() = docs_digest(&data.studio_docs);
     }
 
@@ -479,7 +517,7 @@ impl DesktopStudioApp {
         result
     }
 
-    /// The DCC stage now matches a stage file on disk.
+    /// The DCC stage now matches a stage file or project on disk.
     pub(crate) fn mark_dcc_stage_saved(&self) {
         *self.project.dcc.borrow_mut() = self
             .workspace
@@ -487,6 +525,9 @@ impl DesktopStudioApp {
             .dcc
             .session()
             .map(|session| session.state.clone());
+        self.project.dcc_scrub_step.set(Some(
+            self.workspace.interactive.dcc.scrub_step_sec.to_bits(),
+        ));
     }
 
     pub(crate) fn remember_close_names(&self) -> bool {

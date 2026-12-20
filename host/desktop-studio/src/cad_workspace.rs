@@ -41,15 +41,17 @@ use cam::{
     extract_cam_plan_from_occt, generate_toolpath, simulate_and_verify_gcode,
     simulate_and_verify_gcode_against_occt,
 };
+use foundation::sha256::sha256;
 use live_link::{
     LengthUnit, LiveDocument, MaterialSpec, PartGeometry, SpatialFrame, UpAxis,
     export_binary_stl_bytes,
 };
-use parametric_cad::history::Command;
+use parametric_cad::codec::{decode_document, encode_document};
+use parametric_cad::history::{Command, CommandHistory};
 use parametric_cad::model::{
     ChamferSpec, CircleSketchSpec, DimensionAxis, EdgeSelector, ExtrudeCutSpec, ExtrudeSpec,
-    FeatureId, FeatureKind, FeatureNode, FilletSetSpec, HoleSpec, SemanticRef, SketchConstraint,
-    SketchPlane, SketchPoint, SketchSegment, SketchSpec,
+    FeatureId, FeatureKind, FeatureNode, FilletSetSpec, HoleSpec, PartDocument, SemanticRef,
+    SketchConstraint, SketchPlane, SketchPoint, SketchSegment, SketchSpec,
 };
 use parametric_cad::occt::{FlangedBracketParams, OcctPartSession, build_flanged_bracket_commands};
 use parametric_cad::settings::ParametricConfig;
@@ -61,6 +63,59 @@ use crate::studio_shell::CadStudioState;
 pub const DEFAULT_CAD_TESS_LIN_DEFLECTION_MM: f64 = 0.02;
 /// Default angular tessellation deflection (rad) for OCCT B-rep single-truth VisBuffer & STL output.
 pub const DEFAULT_CAD_TESS_ANG_DEFLECTION_RAD: f64 = 0.10;
+/// Maximum allowed UTF-8 byte length of a persisted CAD part identifier.
+pub const MAX_CAD_PART_ID_LEN: usize = 128;
+/// Minimum allowed linear tessellation deflection (mm) for persisted CAD parts.
+pub const MIN_CAD_TESS_LIN_DEFLECTION_MM: f64 = 1e-5;
+/// Maximum allowed linear tessellation deflection (mm) for persisted CAD parts.
+pub const MAX_CAD_TESS_LIN_DEFLECTION_MM: f64 = 100.0;
+/// Minimum allowed angular tessellation deflection (rad) for persisted CAD parts.
+pub const MIN_CAD_TESS_ANG_DEFLECTION_RAD: f64 = 1e-4;
+/// Maximum allowed angular tessellation deflection (rad) for persisted CAD parts.
+pub const MAX_CAD_TESS_ANG_DEFLECTION_RAD: f64 = std::f64::consts::PI;
+
+/// Validates a persisted CAD part identifier.
+pub fn validate_cad_part_id(part_id: &str) -> Result<(), String> {
+    if part_id.is_empty() || part_id.trim().is_empty() {
+        return Err("CAD part_id must not be empty".into());
+    }
+    if part_id.len() > MAX_CAD_PART_ID_LEN {
+        return Err(format!(
+            "CAD part_id length {} exceeds limit {MAX_CAD_PART_ID_LEN}",
+            part_id.len()
+        ));
+    }
+    if part_id.chars().any(char::is_control) {
+        return Err("CAD part_id must not contain control characters".into());
+    }
+    Ok(())
+}
+
+/// Validates linear and angular tessellation deflections for persisted CAD parts.
+pub fn validate_cad_tessellation_deflection(
+    lin_deflection_mm: f64,
+    ang_deflection_rad: f64,
+) -> Result<(), String> {
+    if !lin_deflection_mm.is_finite()
+        || !(MIN_CAD_TESS_LIN_DEFLECTION_MM..=MAX_CAD_TESS_LIN_DEFLECTION_MM)
+            .contains(&lin_deflection_mm)
+    {
+        return Err(format!(
+            "invalid CAD linear tessellation deflection {lin_deflection_mm} mm \
+             (expected {MIN_CAD_TESS_LIN_DEFLECTION_MM}..={MAX_CAD_TESS_LIN_DEFLECTION_MM})"
+        ));
+    }
+    if !ang_deflection_rad.is_finite()
+        || !(MIN_CAD_TESS_ANG_DEFLECTION_RAD..=MAX_CAD_TESS_ANG_DEFLECTION_RAD)
+            .contains(&ang_deflection_rad)
+    {
+        return Err(format!(
+            "invalid CAD angular tessellation deflection {ang_deflection_rad} rad \
+             (expected {MIN_CAD_TESS_ANG_DEFLECTION_RAD}..={MAX_CAD_TESS_ANG_DEFLECTION_RAD})"
+        ));
+    }
+    Ok(())
+}
 
 /// Returns `true` if the native OCCT bridge library loads in the current process environment.
 pub fn is_occt_available() -> bool {
@@ -416,6 +471,14 @@ impl CadWorkspace {
         self.preset
     }
 
+    pub fn tess_lin_deflection_mm(&self) -> f64 {
+        self.tess_lin_deflection_mm
+    }
+
+    pub fn tess_ang_deflection_rad(&self) -> f64 {
+        self.tess_ang_deflection_rad
+    }
+
     pub fn occt_session(&self) -> &OcctPartSession {
         self.session.as_ref()
     }
@@ -426,6 +489,72 @@ impl CadWorkspace {
 
     pub fn revision(&self) -> u64 {
         self.session.revision()
+    }
+
+    /// Reconstructs a live [`CadWorkspace`] from an already-loaded `OcctPartSession` and
+    /// persisted workspace metadata.
+    pub fn from_restored_occt_session(
+        part_id: impl Into<String>,
+        preset: Option<OcctBrepPreset>,
+        session: OcctPartSession,
+        tess_lin_deflection_mm: f64,
+        tess_ang_deflection_rad: f64,
+    ) -> Result<Self, String> {
+        let part_id = part_id.into();
+        validate_cad_part_id(&part_id)?;
+        validate_cad_tessellation_deflection(tess_lin_deflection_mm, tess_ang_deflection_rad)?;
+        Ok(Self {
+            part_id,
+            preset,
+            session: Box::new(session),
+            tess_lin_deflection_mm,
+            tess_ang_deflection_rad,
+        })
+    }
+
+    /// Serializes the underlying `OcctPartSession` into canonical `PCAD_V1` text.
+    pub fn save_pcad_string(&self) -> Result<String, String> {
+        self.session
+            .save_to_string()
+            .map_err(|e| format!("failed to serialize OCCT part session: {e}"))
+    }
+
+    /// Restores a live [`CadWorkspace`] from canonical `PCAD_V1` text via
+    /// [`OcctPartSession::load_from_str`]. Fails closed when native OCCT is unavailable or when
+    /// the document is invalid.
+    pub fn load_from_pcad_str(
+        part_id: impl Into<String>,
+        preset: Option<OcctBrepPreset>,
+        pcad_v1: &str,
+        tess_lin_deflection_mm: f64,
+        tess_ang_deflection_rad: f64,
+    ) -> Result<Self, String> {
+        let part_id = part_id.into();
+        validate_cad_part_id(&part_id)?;
+        validate_cad_tessellation_deflection(tess_lin_deflection_mm, tess_ang_deflection_rad)?;
+        require_occt_available(&format!("OCCT B-rep restore `{part_id}`"))?;
+        let cfg = ParametricConfig::default_config().map_err(|e| e.to_string())?;
+        let session = OcctPartSession::load_from_str(pcad_v1, cfg)
+            .map_err(|e| format!("failed to load OCCT part session from PCAD_V1: {e}"))?;
+        Self::from_restored_occt_session(
+            part_id,
+            preset,
+            session,
+            tess_lin_deflection_mm,
+            tess_ang_deflection_rad,
+        )
+    }
+
+    /// Deterministic SHA-256 digest of this workspace's persisted metadata and `PCAD_V1` state.
+    pub fn state_digest(&self) -> Result<[u8; 32], String> {
+        let pcad = self.save_pcad_string()?;
+        Ok(compute_cad_part_digest(
+            &self.part_id,
+            self.preset,
+            self.tess_lin_deflection_mm,
+            self.tess_ang_deflection_rad,
+            &pcad,
+        ))
     }
 
     /// Resolves [`CamPlanMode::Auto`] into a concrete CAM strategy for this OCCT workspace.
@@ -848,6 +977,284 @@ impl CadWorkspace {
             .map_err(|e| e.to_string())?;
 
         Ok(())
+    }
+}
+
+fn compute_cad_part_digest(
+    part_id: &str,
+    preset: Option<OcctBrepPreset>,
+    tess_lin_deflection_mm: f64,
+    tess_ang_deflection_rad: f64,
+    pcad_v1: &str,
+) -> [u8; 32] {
+    let mut bytes = Vec::with_capacity(part_id.len() + pcad_v1.len() + 64);
+    bytes.extend_from_slice(&(part_id.len() as u64).to_le_bytes());
+    bytes.extend_from_slice(part_id.as_bytes());
+    let preset_name = preset.map_or("", OcctBrepPreset::name);
+    bytes.extend_from_slice(&(preset_name.len() as u64).to_le_bytes());
+    bytes.extend_from_slice(preset_name.as_bytes());
+    bytes.extend_from_slice(&tess_lin_deflection_mm.to_bits().to_le_bytes());
+    bytes.extend_from_slice(&tess_ang_deflection_rad.to_bits().to_le_bytes());
+    bytes.extend_from_slice(&(pcad_v1.len() as u64).to_le_bytes());
+    bytes.extend_from_slice(pcad_v1.as_bytes());
+    sha256(&bytes)
+}
+
+/// Validated parametric CAD part preserved when the native OCCT library is unavailable at runtime.
+///
+/// Even without native OCCT, `parametric_cad::codec::decode_document` has verified the `PCAD_V1`
+/// wire format, feature specifications, DAG acyclicity, and command history so genuinely corrupt
+/// payloads fail closed while valid parts round-trip cleanly without panicking or losing data.
+#[derive(Debug, Clone)]
+pub struct DeferredCadPart {
+    part_id: String,
+    preset: Option<OcctBrepPreset>,
+    document: PartDocument,
+    history: CommandHistory,
+    pcad_v1: String,
+    tess_lin_deflection_mm: f64,
+    tess_ang_deflection_rad: f64,
+}
+
+impl DeferredCadPart {
+    /// Parses and validates `PCAD_V1` text in pure Rust (without requiring native OCCT).
+    pub fn from_pcad_str(
+        part_id: impl Into<String>,
+        preset: Option<OcctBrepPreset>,
+        pcad_v1: &str,
+        tess_lin_deflection_mm: f64,
+        tess_ang_deflection_rad: f64,
+    ) -> Result<Self, String> {
+        let part_id = part_id.into();
+        validate_cad_part_id(&part_id)?;
+        validate_cad_tessellation_deflection(tess_lin_deflection_mm, tess_ang_deflection_rad)?;
+        let cfg = ParametricConfig::default_config().map_err(|e| e.to_string())?;
+        let (document, history) = decode_document(pcad_v1, &cfg)
+            .map_err(|e| format!("invalid PCAD_V1 parametric CAD document: {e}"))?;
+        let canonical = encode_document(&document, &history, &cfg)
+            .map_err(|e| format!("failed to canonicalize PCAD_V1 parametric CAD document: {e}"))?;
+        Ok(Self {
+            part_id,
+            preset,
+            document,
+            history,
+            pcad_v1: canonical,
+            tess_lin_deflection_mm,
+            tess_ang_deflection_rad,
+        })
+    }
+
+    pub fn part_id(&self) -> &str {
+        &self.part_id
+    }
+
+    pub fn preset(&self) -> Option<OcctBrepPreset> {
+        self.preset
+    }
+
+    pub fn document(&self) -> &PartDocument {
+        &self.document
+    }
+
+    pub fn history(&self) -> &CommandHistory {
+        &self.history
+    }
+
+    pub fn revision(&self) -> u64 {
+        self.document.revision
+    }
+
+    pub fn pcad_v1(&self) -> &str {
+        &self.pcad_v1
+    }
+
+    pub fn tess_lin_deflection_mm(&self) -> f64 {
+        self.tess_lin_deflection_mm
+    }
+
+    pub fn tess_ang_deflection_rad(&self) -> f64 {
+        self.tess_ang_deflection_rad
+    }
+
+    /// Evaluates this deferred part into a live OCCT [`CadWorkspace`] if OCCT is available.
+    pub fn upgrade_to_live(&self) -> Result<CadWorkspace, String> {
+        CadWorkspace::load_from_pcad_str(
+            self.part_id.clone(),
+            self.preset,
+            &self.pcad_v1,
+            self.tess_lin_deflection_mm,
+            self.tess_ang_deflection_rad,
+        )
+    }
+
+    pub fn state_digest(&self) -> [u8; 32] {
+        compute_cad_part_digest(
+            &self.part_id,
+            self.preset,
+            self.tess_lin_deflection_mm,
+            self.tess_ang_deflection_rad,
+            &self.pcad_v1,
+        )
+    }
+}
+
+/// Active parametric CAD part held by `DesktopStudioApp`.
+///
+/// Holds a live OCCT [`CadWorkspace`] whenever the native OCCT library is present, and degrades
+/// gracefully to a validated [`DeferredCadPart`] when opening a project on a host without OCCT.
+pub enum ActiveCadPart {
+    Live(Box<CadWorkspace>),
+    Deferred(DeferredCadPart),
+}
+
+impl ActiveCadPart {
+    pub fn live(workspace: CadWorkspace) -> Self {
+        Self::Live(Box::new(workspace))
+    }
+
+    pub fn deferred(part: DeferredCadPart) -> Self {
+        Self::Deferred(part)
+    }
+
+    /// Restores an [`ActiveCadPart`] from persisted metadata and `PCAD_V1` text.
+    ///
+    /// Always validates the `PCAD_V1` document fail-closed in pure Rust first. When the native
+    /// OCCT library is available, evaluates it via [`OcctPartSession::load_from_str`] into
+    /// [`Self::Live`]; when OCCT is absent, preserves the validated [`Self::Deferred`] part
+    /// without panicking.
+    pub fn restore_from_pcad_str(
+        part_id: impl Into<String>,
+        preset: Option<OcctBrepPreset>,
+        pcad_v1: &str,
+        tess_lin_deflection_mm: f64,
+        tess_ang_deflection_rad: f64,
+    ) -> Result<Self, String> {
+        Self::restore_from_pcad_str_with_occt(
+            part_id,
+            preset,
+            pcad_v1,
+            tess_lin_deflection_mm,
+            tess_ang_deflection_rad,
+            is_occt_available(),
+        )
+    }
+
+    pub(crate) fn restore_from_pcad_str_with_occt(
+        part_id: impl Into<String>,
+        preset: Option<OcctBrepPreset>,
+        pcad_v1: &str,
+        tess_lin_deflection_mm: f64,
+        tess_ang_deflection_rad: f64,
+        allow_live_occt: bool,
+    ) -> Result<Self, String> {
+        let part_id = part_id.into();
+        let deferred = DeferredCadPart::from_pcad_str(
+            part_id.clone(),
+            preset,
+            pcad_v1,
+            tess_lin_deflection_mm,
+            tess_ang_deflection_rad,
+        )?;
+        if allow_live_occt && is_occt_available() {
+            let ws = CadWorkspace::load_from_pcad_str(
+                part_id,
+                preset,
+                pcad_v1,
+                tess_lin_deflection_mm,
+                tess_ang_deflection_rad,
+            )?;
+            Ok(Self::Live(Box::new(ws)))
+        } else {
+            Ok(Self::Deferred(deferred))
+        }
+    }
+
+    pub fn is_live(&self) -> bool {
+        matches!(self, Self::Live(_))
+    }
+
+    pub fn as_live(&self) -> Option<&CadWorkspace> {
+        match self {
+            Self::Live(ws) => Some(ws.as_ref()),
+            Self::Deferred(_) => None,
+        }
+    }
+
+    pub fn as_live_mut(&mut self) -> Option<&mut CadWorkspace> {
+        match self {
+            Self::Live(ws) => Some(ws.as_mut()),
+            Self::Deferred(_) => None,
+        }
+    }
+
+    pub fn as_deferred(&self) -> Option<&DeferredCadPart> {
+        match self {
+            Self::Live(_) => None,
+            Self::Deferred(part) => Some(part),
+        }
+    }
+
+    pub fn part_id(&self) -> &str {
+        match self {
+            Self::Live(ws) => ws.part_id(),
+            Self::Deferred(part) => part.part_id(),
+        }
+    }
+
+    pub fn preset(&self) -> Option<OcctBrepPreset> {
+        match self {
+            Self::Live(ws) => ws.preset(),
+            Self::Deferred(part) => part.preset(),
+        }
+    }
+
+    pub fn document(&self) -> &PartDocument {
+        match self {
+            Self::Live(ws) => ws.occt_session().document(),
+            Self::Deferred(part) => part.document(),
+        }
+    }
+
+    pub fn history(&self) -> &CommandHistory {
+        match self {
+            Self::Live(ws) => ws.occt_session().history(),
+            Self::Deferred(part) => part.history(),
+        }
+    }
+
+    pub fn revision(&self) -> u64 {
+        match self {
+            Self::Live(ws) => ws.revision(),
+            Self::Deferred(part) => part.revision(),
+        }
+    }
+
+    pub fn tess_lin_deflection_mm(&self) -> f64 {
+        match self {
+            Self::Live(ws) => ws.tess_lin_deflection_mm(),
+            Self::Deferred(part) => part.tess_lin_deflection_mm(),
+        }
+    }
+
+    pub fn tess_ang_deflection_rad(&self) -> f64 {
+        match self {
+            Self::Live(ws) => ws.tess_ang_deflection_rad(),
+            Self::Deferred(part) => part.tess_ang_deflection_rad(),
+        }
+    }
+
+    pub fn save_pcad_string(&self) -> Result<String, String> {
+        match self {
+            Self::Live(ws) => ws.save_pcad_string(),
+            Self::Deferred(part) => Ok(part.pcad_v1().to_string()),
+        }
+    }
+
+    pub fn state_digest(&self) -> Result<[u8; 32], String> {
+        match self {
+            Self::Live(ws) => ws.state_digest(),
+            Self::Deferred(part) => Ok(part.state_digest()),
+        }
     }
 }
 

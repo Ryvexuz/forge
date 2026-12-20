@@ -468,16 +468,25 @@ fn close_guard_lists_every_unsaved_studio_document() {
     // Saving the project clears what it stores, and only that.
     a.save_project_as(&d.join("docs")).unwrap();
     let unsaved = a.unsaved_documents();
-    assert!(!unsaved.contains(&"CAD workspace"), "{unsaved:?}");
-    assert!(!unsaved.contains(&"Project settings"), "{unsaved:?}");
     for label in [
+        "CAD workspace",
         "Media workspace",
         "DCC stage",
         "Image layers",
-        "DAW workspace",
+        "Project settings",
     ] {
-        assert!(unsaved.contains(&label), "{label} lost from {unsaved:?}");
+        assert!(
+            !unsaved.contains(&label),
+            "{label} stayed dirty after project save: {unsaved:?}"
+        );
     }
+    assert!(
+        unsaved.contains(&"DAW workspace"),
+        "DAW workspace lost from {unsaved:?}"
+    );
+    // A subsequent DCC stage edit marks DCC dirty again, and saving standalone stage JSON clears it.
+    a.dcc_stage_toggle_foot_ik().unwrap();
+    assert!(a.unsaved_documents().contains(&"DCC stage"));
     a.dcc_stage_save_state(&d.join("stage.json")).unwrap();
     assert!(!a.unsaved_documents().contains(&"DCC stage"));
 }
@@ -490,14 +499,14 @@ fn studio_documents_survive_resave_and_recovery_follows_the_named_project() {
     let mut data = a.capture_project().unwrap();
     data.set_studio_doc("daw", "tracks=2\nline two\n".into())
         .unwrap();
-    data.set_studio_doc("dcc_stage", "doc=fake 3\nabc".into())
+    data.set_studio_doc("study", "doc=fake 3\nabc".into())
         .unwrap();
     assert!(data.set_studio_doc("Bad Name", String::new()).is_err());
     let text = data.to_text();
     assert!(text.starts_with("BSSESSION 6\n"));
     let parsed = StudioSessionData::from_text(&text).unwrap();
     assert_eq!(parsed, data);
-    assert_eq!(parsed.studio_doc("dcc_stage"), Some("doc=fake 3\nabc"));
+    assert_eq!(parsed.studio_doc("study"), Some("doc=fake 3\nabc"));
     let tampered = text.replacen("tracks=2", "tracks=3", 1);
     assert!(StudioSessionData::from_text(&tampered).is_err());
     fs::write(&path, &text).unwrap();
@@ -514,11 +523,11 @@ fn studio_documents_survive_resave_and_recovery_follows_the_named_project() {
         b.project_doc("daw").as_deref(),
         Some("tracks=2\nline two\n")
     );
-    b.set_project_doc("media", "clips=3".into()).unwrap();
+    b.set_project_doc("eda", "nets=3".into()).unwrap();
     assert!(b.set_project_doc("../escape", String::new()).is_err());
     b.save_project().unwrap();
     let resaved = StudioSessionData::load_from_path(&path).unwrap();
-    assert_eq!(resaved.studio_doc("media"), Some("clips=3"));
+    assert_eq!(resaved.studio_doc("eda"), Some("nets=3"));
 
     // A recovery copy of the named project reopens with the same canvas.
     let named = b.save_project_as(&d.join("renamed")).unwrap();

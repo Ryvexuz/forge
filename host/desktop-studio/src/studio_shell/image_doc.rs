@@ -336,6 +336,51 @@ impl ImageDocument {
         Ok(doc)
     }
 
+    /// Reconstructs an [`ImageDocument`] from fully validated persisted layers and
+    /// metadata, marking all tiles dirty so preview caches rebuild cleanly on sync.
+    pub fn from_restored_parts(
+        width: u32,
+        height: u32,
+        layers: Vec<ImageLayer>,
+        stroke_count: u64,
+    ) -> Result<Self, ImageDocError> {
+        if width == 0 || height == 0 {
+            return Err(ImageDocError::ZeroDimensions { width, height });
+        }
+        if layers.is_empty() {
+            return Err(ImageDocError::MissingLayer(0));
+        }
+        for layer in &layers {
+            if !layer.opacity.is_finite() || !(0.0..=1.0).contains(&layer.opacity) {
+                return Err(ImageDocError::InvalidOpacity(layer.opacity));
+            }
+            if !layer.default_roughness.is_finite()
+                || !(0.0..=1.0).contains(&layer.default_roughness)
+            {
+                return Err(ImageDocError::InvalidPbrParameter("roughness"));
+            }
+            if !layer.default_metallic.is_finite() || !(0.0..=1.0).contains(&layer.default_metallic)
+            {
+                return Err(ImageDocError::InvalidPbrParameter("metallic"));
+            }
+        }
+        let mut dirty_tiles = DirtyTiles::new(width as usize, height as usize, DEFAULT_TILE_SIZE)?;
+        let full = TileRect::new(0, 0, width as usize, height as usize);
+        let _ = dirty_tiles.mark_rect(full)?;
+        Ok(Self {
+            width,
+            height,
+            layers,
+            dirty_tiles,
+            lag_recorder: LagRecorder::new(),
+            undo_stack: VecDeque::new(),
+            redo_stack: Vec::new(),
+            max_undo: DEFAULT_MAX_UNDO,
+            active_stroke: None,
+            stroke_count,
+        })
+    }
+
     #[must_use]
     pub fn width(&self) -> u32 {
         self.width
@@ -1501,6 +1546,29 @@ impl ImagePreviewChannel {
             Self::ActiveLayer => "LAYER",
             Self::Orm => "ORM",
             Self::Normal => "NORMAL",
+        }
+    }
+
+    /// Stable serialization key for this preview channel.
+    #[must_use]
+    pub const fn as_key(self) -> &'static str {
+        match self {
+            Self::Composite => "composite",
+            Self::ActiveLayer => "active_layer",
+            Self::Orm => "orm",
+            Self::Normal => "normal",
+        }
+    }
+
+    /// Parses a serialized preview channel key strictly.
+    #[must_use]
+    pub fn from_key(key: &str) -> Option<Self> {
+        match key {
+            "composite" => Some(Self::Composite),
+            "active_layer" => Some(Self::ActiveLayer),
+            "orm" => Some(Self::Orm),
+            "normal" => Some(Self::Normal),
+            _ => None,
         }
     }
 }
