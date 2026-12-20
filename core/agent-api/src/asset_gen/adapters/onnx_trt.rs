@@ -3,8 +3,9 @@
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{self, Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -23,9 +24,17 @@ use super::http::{
 };
 
 const MAX_STDERR_BYTES: usize = 64 * 1024;
+const MAX_ARTIFACTS_PER_RESPONSE: usize = 16;
+const MAX_TOTAL_ARTIFACT_BYTES: usize = 32 * 1024 * 1024;
 const ERROR_SNIPPET_BYTES: usize = 512;
 const POLL_INTERVAL: Duration = Duration::from_millis(5);
 const READ_CHUNK_BYTES: usize = 8192;
+
+#[derive(Clone, Copy)]
+enum ArtifactFilePolicy<'a> {
+    DisabledHttp,
+    CliWorkDir(Option<&'a Path>),
+}
 
 /// Transport configuration for [`OnnxTrtAdapter`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -134,7 +143,7 @@ impl OnnxTrtAdapter {
         payload: &JsonValue,
     ) -> Result<AssetGenResponse, AssetGenError> {
         let pid = self.provider_id();
-        let (value, base_dir) = match &self.config.transport {
+        let (value, file_policy) = match &self.config.transport {
             OnnxTrtTransport::Cli {
                 binary,
                 base_args,
@@ -143,7 +152,7 @@ impl OnnxTrtAdapter {
             } => {
                 let value =
                     run_cli_json(pid, binary, base_args, work_dir.as_deref(), *timeout_ms, payload)?;
-                (value, work_dir.as_deref())
+                (value, ArtifactFilePolicy::CliWorkDir(work_dir.as_deref()))
             }
             OnnxTrtTransport::Http {
                 base_url,
@@ -152,10 +161,10 @@ impl OnnxTrtAdapter {
                 let url = join_url(base_url, "/v1/infer");
                 let client = HttpClient::with_timeout_ms(*timeout_ms);
                 let value = client.post_json_expect_ok(&url, payload, Some(pid))?;
-                (value, None)
+                (value, ArtifactFilePolicy::DisabledHttp)
             }
         };
-        parse_infer_response(pid, op, &value, base_dir)
+        parse_infer_response(pid, op, &value, file_policy)
     }
 
     fn health_check_cli(
@@ -321,7 +330,7 @@ impl AssetGenProvider for OnnxTrtAdapter {
             return Err(AssetGenError::invalid_request("job_id must not be blank"));
         }
         let pid = self.provider_id();
-        let (value, base_dir) = match &self.config.transport {
+        let (value, file_policy) = match &self.config.transport {
             OnnxTrtTransport::Cli {
                 binary,
                 base_args,
@@ -342,7 +351,7 @@ impl AssetGenProvider for OnnxTrtAdapter {
                     *timeout_ms,
                     &JsonValue::Object(map),
                 )?;
-                (value, work_dir.as_deref())
+                (value, ArtifactFilePolicy::CliWorkDir(work_dir.as_deref()))
             }
             OnnxTrtTransport::Http {
                 base_url,
@@ -353,10 +362,10 @@ impl AssetGenProvider for OnnxTrtAdapter {
                 let client = HttpClient::with_timeout_ms(*timeout_ms);
                 let resp = client.get(&url, Some(pid))?;
                 let value = parse_job_http_response(pid, job_id, &resp)?;
-                (value, None)
+                (value, ArtifactFilePolicy::DisabledHttp)
             }
         };
-        parse_job_status(pid, job_id, &value, None, base_dir)
+        parse_job_status(pid, job_id, &value, None, file_policy)
     }
 
     fn cancel_job(&self, job_id: &AssetGenJobId) -> Result<AssetGenJobStatus, AssetGenError> {
@@ -364,7 +373,7 @@ impl AssetGenProvider for OnnxTrtAdapter {
             return Err(AssetGenError::invalid_request("job_id must not be blank"));
         }
         let pid = self.provider_id();
-        let (value, base_dir) = match &self.config.transport {
+        let (value, file_policy) = match &self.config.transport {
             OnnxTrtTransport::Cli {
                 binary,
                 base_args,
@@ -385,7 +394,7 @@ impl AssetGenProvider for OnnxTrtAdapter {
                     *timeout_ms,
                     &JsonValue::Object(map),
                 )?;
-                (value, work_dir.as_deref())
+                (value, ArtifactFilePolicy::CliWorkDir(work_dir.as_deref()))
             }
             OnnxTrtTransport::Http {
                 base_url,
@@ -396,10 +405,16 @@ impl AssetGenProvider for OnnxTrtAdapter {
                 let client = HttpClient::with_timeout_ms(*timeout_ms);
                 let resp = client.delete(&url, Some(pid))?;
                 let value = parse_job_http_response(pid, job_id, &resp)?;
-                (value, None)
+                (value, ArtifactFilePolicy::DisabledHttp)
             }
         };
-        parse_job_status(pid, job_id, &value, Some(AssetGenJobState::Cancelled), base_dir)
+        parse_job_status(
+            pid,
+            job_id,
+            &value,
+            Some(AssetGenJobState::Cancelled),
+            file_policy,
+        )
     }
 }
 
@@ -578,6 +593,50 @@ fn read_bounded_lossy<R: Read>(mut reader: R, limit: usize) -> io::Result<Vec<u8
     }
 }
 
+fn recv_before_deadline<T>(
+    rx: &mpsc::Receiver<T>,
+    deadline: Instant,
+    provider_id: &str,
+    timeout_ms: u128,
+    binary: &str,
+    stream_name: &str,
+) -> Result<T, AssetGenError> {
+    match rx.try_recv() {
+        Ok(val) => return Ok(val),
+        Err(mpsc::TryRecvError::Disconnected) => {
+            return Err(AssetGenError::transport(
+                Some(provider_id),
+                format!("CLI {stream_name} worker thread terminated unexpectedly"),
+            ));
+        }
+        Err(mpsc::TryRecvError::Empty) => {}
+    }
+
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return Err(AssetGenError::timeout(
+            Some(provider_id),
+            format!(
+                "onnx_trt CLI binary '{binary}' timed out after {timeout_ms}ms waiting for {stream_name}"
+            ),
+        ));
+    }
+
+    match rx.recv_timeout(remaining) {
+        Ok(val) => Ok(val),
+        Err(mpsc::RecvTimeoutError::Timeout) => Err(AssetGenError::timeout(
+            Some(provider_id),
+            format!(
+                "onnx_trt CLI binary '{binary}' timed out after {timeout_ms}ms waiting for {stream_name}"
+            ),
+        )),
+        Err(mpsc::RecvTimeoutError::Disconnected) => Err(AssetGenError::transport(
+            Some(provider_id),
+            format!("CLI {stream_name} worker thread terminated unexpectedly"),
+        )),
+    }
+}
+
 fn run_cli_json(
     provider_id: &str,
     binary: &str,
@@ -619,26 +678,60 @@ fn run_cli_json(
         }
     })?;
 
-    let mut stdin = child.stdin.take().ok_or_else(|| {
-        AssetGenError::transport(Some(provider_id), "failed to open CLI process stdin")
-    })?;
-    let stdout = child.stdout.take().ok_or_else(|| {
-        AssetGenError::transport(Some(provider_id), "failed to open CLI process stdout")
-    })?;
-    let stderr = child.stderr.take().ok_or_else(|| {
-        AssetGenError::transport(Some(provider_id), "failed to open CLI process stderr")
-    })?;
+    let (mut stdin, stdout, stderr) = match (
+        child.stdin.take(),
+        child.stdout.take(),
+        child.stderr.take(),
+    ) {
+        (Some(stdin), Some(stdout), Some(stderr)) => (stdin, stdout, stderr),
+        (None, _, _) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(AssetGenError::transport(
+                Some(provider_id),
+                "failed to open CLI process stdin",
+            ));
+        }
+        (_, None, _) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(AssetGenError::transport(
+                Some(provider_id),
+                "failed to open CLI process stdout",
+            ));
+        }
+        (_, _, None) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(AssetGenError::transport(
+                Some(provider_id),
+                "failed to open CLI process stderr",
+            ));
+        }
+    };
 
-    let stdout_handle = thread::spawn(move || read_bounded(stdout, MAX_RESPONSE_BYTES));
-    let stderr_handle = thread::spawn(move || read_bounded_lossy(stderr, MAX_STDERR_BYTES));
+    let (stdout_tx, stdout_rx) = mpsc::channel();
+    thread::spawn(move || {
+        let res = read_bounded(stdout, MAX_RESPONSE_BYTES);
+        let _ = stdout_tx.send(res);
+    });
+
+    let (stderr_tx, stderr_rx) = mpsc::channel();
+    thread::spawn(move || {
+        let res = read_bounded_lossy(stderr, MAX_STDERR_BYTES);
+        let _ = stderr_tx.send(res);
+    });
+
+    let (stdin_tx, stdin_rx) = mpsc::channel();
     let stdin_bytes = request_line.into_bytes();
-    let stdin_handle = thread::spawn(move || {
+    thread::spawn(move || {
         let res = stdin.write_all(&stdin_bytes);
         drop(stdin);
-        res
+        let _ = stdin_tx.send(res);
     });
 
     let timeout = Duration::from_millis(timeout_ms.max(1));
+    let timeout_ms_actual = timeout.as_millis();
     let deadline = Instant::now() + timeout;
     let status = loop {
         match child.try_wait() {
@@ -647,14 +740,11 @@ fn run_cli_json(
                 if Instant::now() >= deadline {
                     let _ = child.kill();
                     let _ = child.wait();
-                    let _ = stdin_handle.join();
-                    let _ = stdout_handle.join();
-                    let _ = stderr_handle.join();
+                    // Detach I/O helper threads by dropping channel receivers instead of joining.
                     return Err(AssetGenError::timeout(
                         Some(provider_id),
                         format!(
-                            "onnx_trt CLI binary '{binary}' timed out after {}ms",
-                            timeout.as_millis()
+                            "onnx_trt CLI binary '{binary}' timed out after {timeout_ms_actual}ms"
                         ),
                     ));
                 }
@@ -664,9 +754,6 @@ fn run_cli_json(
             Err(err) => {
                 let _ = child.kill();
                 let _ = child.wait();
-                let _ = stdin_handle.join();
-                let _ = stdout_handle.join();
-                let _ = stderr_handle.join();
                 return Err(map_io_error(
                     &err,
                     Some(provider_id),
@@ -676,18 +763,23 @@ fn run_cli_json(
         }
     };
 
-    let stdin_res = stdin_handle.join().map_err(|_| {
-        AssetGenError::transport(Some(provider_id), "CLI stdin writer thread panicked")
-    })?;
-    let stdout_res = stdout_handle.join().map_err(|_| {
-        AssetGenError::transport(Some(provider_id), "CLI stdout reader thread panicked")
-    })?;
-    let stderr_bytes = stderr_handle
-        .join()
-        .map_err(|_| {
-            AssetGenError::transport(Some(provider_id), "CLI stderr reader thread panicked")
-        })?
-        .unwrap_or_default();
+    let stdout_res = recv_before_deadline(
+        &stdout_rx,
+        deadline,
+        provider_id,
+        timeout_ms_actual,
+        binary,
+        "stdout",
+    )?;
+    let stderr_bytes = recv_before_deadline(
+        &stderr_rx,
+        deadline,
+        provider_id,
+        timeout_ms_actual,
+        binary,
+        "stderr",
+    )?
+    .unwrap_or_default();
 
     let stdout_bytes = match stdout_res {
         Ok(bytes) => bytes,
@@ -732,6 +824,14 @@ fn run_cli_json(
         ));
     }
 
+    let stdin_res = recv_before_deadline(
+        &stdin_rx,
+        deadline,
+        provider_id,
+        timeout_ms_actual,
+        binary,
+        "stdin",
+    )?;
     if let Err(err) = stdin_res
         && err.kind() != io::ErrorKind::BrokenPipe
     {
@@ -856,7 +956,7 @@ fn parse_infer_response(
     provider_id: &str,
     op: AssetGenOperation,
     value: &JsonValue,
-    base_dir: Option<&Path>,
+    file_policy: ArtifactFilePolicy<'_>,
 ) -> Result<AssetGenResponse, AssetGenError> {
     let map = value.as_object().ok_or_else(|| {
         AssetGenError::backend_failure(
@@ -915,7 +1015,7 @@ fn parse_infer_response(
 
     let artifacts = match map.get("artifacts") {
         Some(JsonValue::Null) | None => Vec::new(),
-        Some(v) => parse_artifacts(provider_id, op, v, base_dir)?,
+        Some(v) => parse_artifacts(provider_id, op, v, file_policy)?,
     };
 
     let seed_used = map
@@ -971,7 +1071,7 @@ fn parse_job_status(
     requested_job_id: &AssetGenJobId,
     value: &JsonValue,
     default_state: Option<AssetGenJobState>,
-    base_dir: Option<&Path>,
+    file_policy: ArtifactFilePolicy<'_>,
 ) -> Result<AssetGenJobStatus, AssetGenError> {
     let map = value.as_object().ok_or_else(|| {
         AssetGenError::backend_failure(
@@ -1055,7 +1155,7 @@ fn parse_job_status(
 
     let artifacts = match map.get("artifacts") {
         Some(JsonValue::Null) | None => Vec::new(),
-        Some(v) => parse_artifacts(provider_id, operation, v, base_dir)?,
+        Some(v) => parse_artifacts(provider_id, operation, v, file_policy)?,
     };
 
     let error = match map.get("error") {
@@ -1178,7 +1278,7 @@ fn parse_artifacts(
     provider_id: &str,
     op: AssetGenOperation,
     value: &JsonValue,
-    base_dir: Option<&Path>,
+    file_policy: ArtifactFilePolicy<'_>,
 ) -> Result<Vec<AssetGenArtifact>, AssetGenError> {
     let arr = value.as_array().ok_or_else(|| {
         AssetGenError::backend_failure(
@@ -1188,9 +1288,44 @@ fn parse_artifacts(
             false,
         )
     })?;
+    if arr.len() > MAX_ARTIFACTS_PER_RESPONSE {
+        return Err(AssetGenError::backend_failure(
+            Some(provider_id),
+            "too_many_artifacts",
+            format!(
+                "response contains {} artifacts, exceeding limit of {MAX_ARTIFACTS_PER_RESPONSE}",
+                arr.len()
+            ),
+            false,
+        ));
+    }
+    let mut total_bytes = 0_usize;
     let mut out = Vec::with_capacity(arr.len());
     for (idx, item) in arr.iter().enumerate() {
-        out.push(parse_artifact(provider_id, op, idx, item, base_dir)?);
+        let remaining = MAX_TOTAL_ARTIFACT_BYTES.saturating_sub(total_bytes);
+        let artifact = parse_artifact(provider_id, op, idx, item, file_policy, remaining)?;
+        let new_total = total_bytes
+            .checked_add(artifact.bytes.len())
+            .ok_or_else(|| {
+                AssetGenError::backend_failure(
+                    Some(provider_id),
+                    "artifact_too_large",
+                    format!("total artifact size exceeded {MAX_TOTAL_ARTIFACT_BYTES} bytes"),
+                    false,
+                )
+            })?;
+        if new_total > MAX_TOTAL_ARTIFACT_BYTES {
+            return Err(AssetGenError::backend_failure(
+                Some(provider_id),
+                "artifact_too_large",
+                format!(
+                    "total artifact size ({new_total} bytes) exceeded {MAX_TOTAL_ARTIFACT_BYTES} bytes"
+                ),
+                false,
+            ));
+        }
+        total_bytes = new_total;
+        out.push(artifact);
     }
     Ok(out)
 }
@@ -1200,7 +1335,8 @@ fn parse_artifact(
     op: AssetGenOperation,
     idx: usize,
     value: &JsonValue,
-    base_dir: Option<&Path>,
+    file_policy: ArtifactFilePolicy<'_>,
+    remaining_bytes: usize,
 ) -> Result<AssetGenArtifact, AssetGenError> {
     let map = value.as_object().ok_or_else(|| {
         AssetGenError::backend_failure(
@@ -1224,22 +1360,93 @@ fn parse_artifact(
         .and_then(JsonValue::as_str)
         .filter(|s| !s.trim().is_empty());
 
+    if matches!(file_policy, ArtifactFilePolicy::DisabledHttp) && file_path.is_some() {
+        return Err(AssetGenError::backend_failure(
+            Some(provider_id),
+            "invalid_artifact",
+            format!(
+                "artifact[{idx}] path/file_path is not allowed in HTTP mode; return inline base64 bytes"
+            ),
+            false,
+        ));
+    }
+
     let inline_b64 = map
         .get("data_base64")
         .or_else(|| map.get("bytes_base64"))
         .and_then(JsonValue::as_str);
 
     let bytes = if let Some(b64) = inline_b64 {
-        base64_decode(b64).map_err(|err| {
+        let mut non_ws = 0_usize;
+        let mut trailing_eq = 0_usize;
+        for b in b64.bytes() {
+            if !b.is_ascii_whitespace() {
+                non_ws = non_ws.saturating_add(1);
+                if b == b'=' {
+                    trailing_eq = trailing_eq.saturating_add(1);
+                } else {
+                    trailing_eq = 0;
+                }
+            }
+        }
+        let est_decoded = (non_ws / 4)
+            .saturating_mul(3)
+            .saturating_sub(trailing_eq.min(2));
+        if est_decoded > remaining_bytes {
+            return Err(AssetGenError::backend_failure(
+                Some(provider_id),
+                "artifact_too_large",
+                format!(
+                    "artifact[{idx}] inline base64 payload exceeds remaining artifact byte budget ({remaining_bytes} bytes; total limit {MAX_TOTAL_ARTIFACT_BYTES} bytes)"
+                ),
+                false,
+            ));
+        }
+        let decoded = base64_decode(b64).map_err(|err| {
             AssetGenError::backend_failure(
                 Some(provider_id),
                 "invalid_artifact",
                 format!("artifact[{idx}] has invalid base64 payload: {err}"),
                 false,
             )
-        })?
+        })?;
+        if decoded.len() > remaining_bytes {
+            return Err(AssetGenError::backend_failure(
+                Some(provider_id),
+                "artifact_too_large",
+                format!(
+                    "artifact[{idx}] decoded payload ({} bytes) exceeds remaining artifact byte budget ({remaining_bytes} bytes; total limit {MAX_TOTAL_ARTIFACT_BYTES} bytes)",
+                    decoded.len()
+                ),
+                false,
+            ));
+        }
+        decoded
     } else if let Some(raw_path) = file_path {
-        read_artifact_file(provider_id, idx, raw_path, base_dir)?
+        let work_dir = match file_policy {
+            ArtifactFilePolicy::DisabledHttp => {
+                return Err(AssetGenError::backend_failure(
+                    Some(provider_id),
+                    "invalid_artifact",
+                    format!(
+                        "artifact[{idx}] path/file_path is not allowed in HTTP mode; return inline base64 bytes"
+                    ),
+                    false,
+                ));
+            }
+            ArtifactFilePolicy::CliWorkDir(None) => {
+                return Err(AssetGenError::backend_failure(
+                    Some(provider_id),
+                    "invalid_artifact",
+                    format!(
+                        "artifact[{idx}] path/file_path requires work_dir to be configured in CLI mode"
+                    ),
+                    false,
+                ));
+            }
+            ArtifactFilePolicy::CliWorkDir(Some(dir)) => dir,
+        };
+        read_artifact_file(provider_id, idx, raw_path, work_dir, remaining_bytes)?
     } else {
         return Err(AssetGenError::backend_failure(
             Some(provider_id),
@@ -1336,25 +1543,130 @@ fn read_artifact_file(
     provider_id: &str,
     idx: usize,
     raw_path: &str,
-    base_dir: Option<&Path>,
+    work_dir: &Path,
+    remaining_bytes: usize,
 ) -> Result<Vec<u8>, AssetGenError> {
-    let path = Path::new(raw_path);
-    let resolved = if path.is_relative() {
-        match base_dir {
-            Some(dir) => dir.join(path),
-            None => path.to_path_buf(),
-        }
-    } else {
-        path.to_path_buf()
-    };
+    if raw_path.contains('\0') {
+        return Err(AssetGenError::backend_failure(
+            Some(provider_id),
+            "invalid_artifact",
+            format!("artifact[{idx}] path must not contain NUL bytes"),
+            false,
+        ));
+    }
 
-    let meta = std::fs::metadata(&resolved).map_err(|err| {
+    let path = Path::new(raw_path);
+    let mut has_normal = false;
+    for component in path.components() {
+        match component {
+            Component::Normal(_) => has_normal = true,
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(AssetGenError::backend_failure(
+                    Some(provider_id),
+                    "invalid_artifact",
+                    format!(
+                        "artifact[{idx}] path '{raw_path}' must be a relative path within work_dir without '..' or root components"
+                    ),
+                    false,
+                ));
+            }
+        }
+    }
+    if !has_normal {
+        return Err(AssetGenError::backend_failure(
+            Some(provider_id),
+            "invalid_artifact",
+            format!("artifact[{idx}] path '{raw_path}' must name a file within work_dir"),
+            false,
+        ));
+    }
+
+    let canonical_work_dir = std::fs::canonicalize(work_dir).map_err(|err| {
+        AssetGenError::backend_failure(
+            Some(provider_id),
+            "artifact_read_error",
+            format!(
+                "artifact[{idx}] failed to canonicalize work_dir '{}': {err}",
+                work_dir.display()
+            ),
+            false,
+        )
+    })?;
+
+    let resolved = canonical_work_dir.join(path);
+    let canonical_file = std::fs::canonicalize(&resolved).map_err(|err| {
+        AssetGenError::backend_failure(
+            Some(provider_id),
+            "artifact_read_error",
+            format!(
+                "artifact[{idx}] failed to resolve '{}': {err}",
+                resolved.display()
+            ),
+            false,
+        )
+    })?;
+    if !canonical_file.starts_with(&canonical_work_dir) {
+        return Err(AssetGenError::backend_failure(
+            Some(provider_id),
+            "invalid_artifact",
+            format!("artifact[{idx}] path '{raw_path}' escapes work_dir"),
+            false,
+        ));
+    }
+
+    let pre_meta = std::fs::metadata(&canonical_file).map_err(|err| {
         AssetGenError::backend_failure(
             Some(provider_id),
             "artifact_read_error",
             format!(
                 "artifact[{idx}] failed to stat '{}': {err}",
-                resolved.display()
+                canonical_file.display()
+            ),
+            false,
+        )
+    })?;
+    if !pre_meta.is_file() {
+        return Err(AssetGenError::backend_failure(
+            Some(provider_id),
+            "artifact_read_error",
+            format!(
+                "artifact[{idx}] path '{}' is not a regular file",
+                canonical_file.display()
+            ),
+            false,
+        ));
+    }
+    if pre_meta.len() > remaining_bytes as u64 {
+        return Err(AssetGenError::backend_failure(
+            Some(provider_id),
+            "artifact_too_large",
+            format!(
+                "artifact[{idx}] file '{}' exceeds remaining artifact byte budget ({remaining_bytes} bytes; total limit {MAX_TOTAL_ARTIFACT_BYTES} bytes)",
+                canonical_file.display()
+            ),
+            false,
+        ));
+    }
+
+    let file = File::open(&canonical_file).map_err(|err| {
+        AssetGenError::backend_failure(
+            Some(provider_id),
+            "artifact_read_error",
+            format!(
+                "artifact[{idx}] failed to open '{}': {err}",
+                canonical_file.display()
+            ),
+            false,
+        )
+    })?;
+    let meta = file.metadata().map_err(|err| {
+        AssetGenError::backend_failure(
+            Some(provider_id),
+            "artifact_read_error",
+            format!(
+                "artifact[{idx}] failed to stat '{}': {err}",
+                canonical_file.display()
             ),
             false,
         )
@@ -1363,54 +1675,52 @@ fn read_artifact_file(
         return Err(AssetGenError::backend_failure(
             Some(provider_id),
             "artifact_read_error",
-            format!("artifact[{idx}] path '{}' is not a regular file", resolved.display()),
+            format!(
+                "artifact[{idx}] path '{}' is not a regular file",
+                canonical_file.display()
+            ),
             false,
         ));
     }
-    if meta.len() > MAX_RESPONSE_BYTES as u64 {
+    if meta.len() > remaining_bytes as u64 {
         return Err(AssetGenError::backend_failure(
             Some(provider_id),
             "artifact_too_large",
             format!(
-                "artifact[{idx}] file '{}' exceeds {MAX_RESPONSE_BYTES} bytes",
-                resolved.display()
+                "artifact[{idx}] file '{}' exceeds remaining artifact byte budget ({remaining_bytes} bytes; total limit {MAX_TOTAL_ARTIFACT_BYTES} bytes)",
+                canonical_file.display()
             ),
             false,
         ));
     }
 
-    let file = File::open(&resolved).map_err(|err| {
-        AssetGenError::backend_failure(
-            Some(provider_id),
-            "artifact_read_error",
-            format!(
-                "artifact[{idx}] failed to open '{}': {err}",
-                resolved.display()
-            ),
-            false,
-        )
-    })?;
-    match read_bounded(file, MAX_RESPONSE_BYTES) {
-        Ok(bytes) => Ok(bytes),
-        Err(ReadBoundedError::TooLarge(limit)) => Err(AssetGenError::backend_failure(
+    let cap_u64 = (remaining_bytes as u64).saturating_add(1);
+    let mut bytes = Vec::new();
+    file.take(cap_u64)
+        .read_to_end(&mut bytes)
+        .map_err(|err| {
+            AssetGenError::backend_failure(
+                Some(provider_id),
+                "artifact_read_error",
+                format!(
+                    "artifact[{idx}] failed to read '{}': {err}",
+                    canonical_file.display()
+                ),
+                false,
+            )
+        })?;
+    if bytes.len() > remaining_bytes {
+        return Err(AssetGenError::backend_failure(
             Some(provider_id),
             "artifact_too_large",
             format!(
-                "artifact[{idx}] file '{}' exceeded {limit} bytes while reading",
-                resolved.display()
+                "artifact[{idx}] file '{}' exceeded remaining artifact byte budget ({remaining_bytes} bytes; total limit {MAX_TOTAL_ARTIFACT_BYTES} bytes) while reading",
+                canonical_file.display()
             ),
             false,
-        )),
-        Err(ReadBoundedError::Io(err)) => Err(AssetGenError::backend_failure(
-            Some(provider_id),
-            "artifact_read_error",
-            format!(
-                "artifact[{idx}] failed to read '{}': {err}",
-                resolved.display()
-            ),
-            false,
-        )),
+        ));
     }
+    Ok(bytes)
 }
 
 fn infer_artifact_kind(

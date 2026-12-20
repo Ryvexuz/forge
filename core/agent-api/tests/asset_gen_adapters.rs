@@ -1,23 +1,28 @@
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+#[cfg(unix)]
+use std::time::Instant;
 
 use agent_api::asset_gen::adapters::http::{
     HttpClient, HttpClientConfig, HttpMethod, HttpUrl, base64_decode, base64_encode,
 };
+#[cfg(unix)]
+use agent_api::asset_gen::DiffusersTransport;
 use agent_api::asset_gen::{
     AssetGenArtifactKind, AssetGenErrorKind, AssetGenHealthState, AssetGenJobId,
     AssetGenJobState, AssetGenOperation, AssetGenProvider, AssetGenRegistry, ComfyUiAdapter,
     ComfyUiConfig, DeterministicMockProvider, DiffusersAdapter, DiffusersConfig, EditImageRequest,
     FallbackPolicy, GenerateImageRequest, ImageTo3dRequest, MockProviderConfig,
-    OFFLINE_PROVIDER_ID, OnnxTrtAdapter, OnnxTrtConfig, RemoveBgRequest, sha256_hex,
+    OFFLINE_PROVIDER_ID, OnnxTrtAdapter, OnnxTrtConfig, OnnxTrtTransport, RemoveBgRequest,
+    sha256_hex,
 };
-use agent_api::json::{JsonValue, parse_json};
+use agent_api::json::{JsonValue, parse_json, to_json_canonical};
 
 const PNG_MAGIC: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
 const SAMPLE_PNG_BYTES: &[u8] = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDRfake-png-payload";
@@ -232,6 +237,49 @@ impl Drop for TempFileGuard {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.path);
     }
+}
+
+struct TempDirGuard {
+    path: PathBuf,
+}
+
+impl TempDirGuard {
+    fn create(name: &str) -> Self {
+        let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let path = std::env::temp_dir().join(format!(
+            "forge-agent-api-dir-{}-{seq}-{nanos}-{name}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&path).expect("create temp directory");
+        Self { path }
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+
+    fn write_file(&self, rel: &str, bytes: &[u8]) -> PathBuf {
+        let full = self.path.join(rel);
+        if let Some(parent) = full.parent() {
+            std::fs::create_dir_all(parent).expect("create parent directory inside temp dir");
+        }
+        std::fs::write(&full, bytes).expect("write temp file inside temp dir");
+        full
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+fn json_string(value: &str) -> String {
+    to_json_canonical(&JsonValue::String(value.to_owned())).expect("serialize JSON string")
 }
 
 fn valid_generate_req(prompt: &str) -> GenerateImageRequest {
@@ -633,28 +681,31 @@ fn onnx_trt_cli_inline_base64_artifact_path_and_missing_binary() {
     assert_eq!(inline_res.artifacts[0].bytes, SAMPLE_PNG_BYTES);
     assert_eq!(inline_res.artifacts[0].sha256_hex, sha256_hex(SAMPLE_PNG_BYTES));
 
-    // Artifact file path mode with guaranteed cleanup via TempFileGuard.
-    let guard = TempFileGuard::create("onnx-cutout.png", SAMPLE_RGBA_PNG_BYTES);
-    let path_str = guard.path().to_string_lossy().into_owned();
-    let temp_path_check = guard.path().clone();
+    // Artifact file path mode confined to work_dir with guaranteed cleanup via TempDirGuard.
+    let dir_guard = TempDirGuard::create("onnx-cutout");
+    let temp_path_check = dir_guard.write_file("onnx-cutout.png", SAMPLE_RGBA_PNG_BYTES);
     let expected_sha = sha256_hex(SAMPLE_RGBA_PNG_BYTES);
     let file_resp = format!(
-        r#"{{"job_id":"onnx-job-file","operation":"remove_bg","state":"completed","artifacts":[{{"id":"onnx-file-1","kind":"image_png","mime_type":"image/png","filename":"cutout.png","path":"{path_str}","sha256_hex":"{expected_sha}"}}]}}"#
+        r#"{{"job_id":"onnx-job-file","operation":"remove_bg","state":"completed","artifacts":[{{"id":"onnx-file-1","kind":"image_png","mime_type":"image/png","filename":"cutout.png","path":"onnx-cutout.png","sha256_hex":"{expected_sha}"}}]}}"#
     );
     let file_script = format!(
         "IFS= read -r line || exit 1; printf '%s\\n' {}",
         single_quoted_sh(&file_resp),
     );
-    let file_adapter = OnnxTrtAdapter::new(OnnxTrtConfig::cli(
+    let mut file_cfg = OnnxTrtConfig::cli(
         "onnx-cli-file",
         "/bin/sh",
         vec!["-c".to_owned(), file_script],
-    ));
+    );
+    if let OnnxTrtTransport::Cli { work_dir, .. } = &mut file_cfg.transport {
+        *work_dir = Some(dir_guard.path().to_path_buf());
+    }
+    let file_adapter = OnnxTrtAdapter::new(file_cfg);
     let file_res = file_adapter.remove_bg(&valid_remove_bg_req()).unwrap();
     assert_eq!(file_res.job_id.as_ref(), "onnx-job-file");
     assert_eq!(file_res.artifacts[0].bytes, SAMPLE_RGBA_PNG_BYTES);
     assert_eq!(file_res.artifacts[0].sha256_hex, expected_sha);
-    drop(guard);
+    drop(dir_guard);
     assert!(!temp_path_check.exists(), "temp artifact file should be cleaned up");
 
     // Missing binary => Offline.
@@ -912,4 +963,373 @@ fn registry_failover_with_offline_adapters_and_fallback_policies() {
     let err = reg_offline.generate_image(&valid_generate_req("granite")).unwrap_err();
     assert_eq!(err.kind, AssetGenErrorKind::Offline);
     assert_eq!(err.provider_id.as_deref(), Some(OFFLINE_PROVIDER_ID));
+}
+
+#[test]
+fn onnx_trt_http_rejects_file_path_and_path_artifacts() {
+    let secret = TempFileGuard::create("secret-http.png", SAMPLE_PNG_BYTES);
+    let secret_json = json_string(&secret.path().to_string_lossy());
+    let secret_for_srv = secret_json.clone();
+
+    let server = MockHttpServer::start(move |req| match (req.method.as_str(), req.target.as_str()) {
+        ("POST", "/v1/infer") => {
+            let body = String::from_utf8_lossy(&req.body);
+            let key = if body.contains("use-file-path") {
+                "file_path"
+            } else {
+                "path"
+            };
+            MockResponse::json(
+                200,
+                "OK",
+                &format!(
+                    r#"{{"job_id":"trt-path-job","op":"generate_image","state":"succeeded","artifacts":[{{"id":"a1","kind":"image_png","mime_type":"image/png","filename":"out.png","{key}":{secret_for_srv}}}]}}"#
+                ),
+            )
+        }
+        ("GET", "/v1/jobs/path-job") => MockResponse::json(
+            200,
+            "OK",
+            &format!(
+                r#"{{"job_id":"path-job","op":"generate_image","state":"succeeded","artifacts":[{{"id":"a1","kind":"image_png","mime_type":"image/png","filename":"out.png","path":{secret_for_srv}}}]}}"#
+            ),
+        ),
+        ("GET", "/v1/jobs/file-path-job") => MockResponse::json(
+            200,
+            "OK",
+            &format!(
+                r#"{{"job_id":"file-path-job","op":"generate_image","state":"succeeded","artifacts":[{{"id":"a1","kind":"image_png","mime_type":"image/png","filename":"out.png","file_path":{secret_for_srv}}}]}}"#
+            ),
+        ),
+        _ => MockResponse::json(404, "Not Found", r#"{"error":"not found"}"#),
+    });
+
+    let adapter = OnnxTrtAdapter::new(OnnxTrtConfig::http("onnx-http-sec", server.base_url()));
+
+    let err_path = adapter
+        .generate_image(&valid_generate_req("use-path"))
+        .unwrap_err();
+    assert_eq!(err_path.kind, AssetGenErrorKind::BackendFailure);
+
+    let err_file_path = adapter
+        .generate_image(&valid_generate_req("use-file-path"))
+        .unwrap_err();
+    assert_eq!(err_file_path.kind, AssetGenErrorKind::BackendFailure);
+
+    let err_job_path = adapter
+        .job_status(&AssetGenJobId("path-job".to_owned()))
+        .unwrap_err();
+    assert_eq!(err_job_path.kind, AssetGenErrorKind::BackendFailure);
+
+    let err_job_file_path = adapter
+        .job_status(&AssetGenJobId("file-path-job".to_owned()))
+        .unwrap_err();
+    assert_eq!(err_job_file_path.kind, AssetGenErrorKind::BackendFailure);
+}
+
+#[test]
+fn onnx_trt_cli_path_confinement_and_valid_relative_path() {
+    let root = TempDirGuard::create("onnx-confinement");
+    let work_dir = root.path().join("work");
+    std::fs::create_dir_all(&work_dir).expect("create work_dir");
+    let escape_path = root.write_file("escape.png", SAMPLE_PNG_BYTES);
+    let valid_rel = "nested/valid.png";
+    let valid_full = work_dir.join(valid_rel);
+    std::fs::create_dir_all(valid_full.parent().expect("nested parent"))
+        .expect("create nested dir");
+    std::fs::write(&valid_full, SAMPLE_RGBA_PNG_BYTES).expect("write valid artifact");
+
+    let run_with_path = |cfg_work_dir: Option<PathBuf>, key: &str, raw_path: &str| {
+        let resp = format!(
+            r#"{{"job_id":"onnx-conf","operation":"generate_image","state":"succeeded","artifacts":[{{"id":"a0","kind":"image_png","mime_type":"image/png","filename":"out.png","{key}":{}}}]}}"#,
+            json_string(raw_path),
+        );
+        let script = format!(
+            "IFS= read -r _line || exit 1; printf '%s\\n' {}",
+            single_quoted_sh(&resp),
+        );
+        let mut cfg = OnnxTrtConfig::cli("onnx-conf", "/bin/sh", vec!["-c".to_owned(), script]);
+        if let OnnxTrtTransport::Cli { work_dir, .. } = &mut cfg.transport {
+            *work_dir = cfg_work_dir;
+        }
+        OnnxTrtAdapter::new(cfg).generate_image(&valid_generate_req("confine"))
+    };
+
+    // Valid relative path inside configured work_dir succeeds for both `path` and `file_path`.
+    for key in ["path", "file_path"] {
+        let ok = run_with_path(Some(work_dir.clone()), key, valid_rel).unwrap();
+        assert_eq!(ok.artifacts.len(), 1);
+        assert_eq!(ok.artifacts[0].bytes, SAMPLE_RGBA_PNG_BYTES);
+        assert_eq!(ok.artifacts[0].sha256_hex, sha256_hex(SAMPLE_RGBA_PNG_BYTES));
+    }
+
+    // Unset work_dir rejects both relative and absolute paths.
+    let err_unset_rel = run_with_path(None, "path", valid_rel).unwrap_err();
+    assert_eq!(err_unset_rel.kind, AssetGenErrorKind::BackendFailure);
+    let abs_escape = escape_path.to_string_lossy().into_owned();
+    let err_unset_abs = run_with_path(None, "file_path", &abs_escape).unwrap_err();
+    assert_eq!(err_unset_abs.kind, AssetGenErrorKind::BackendFailure);
+
+    // Parent traversal (`../`) and absolute paths are rejected even when target exists.
+    for bad_path in ["../escape.png", "nested/../../escape.png", abs_escape.as_str()] {
+        let err = run_with_path(Some(work_dir.clone()), "path", bad_path).unwrap_err();
+        assert_eq!(
+            err.kind,
+            AssetGenErrorKind::BackendFailure,
+            "expected BackendFailure for path {bad_path:?}"
+        );
+    }
+
+    // Symlink escaping work_dir is rejected on Unix.
+    #[cfg(unix)]
+    {
+        let link_path = work_dir.join("escape-link.png");
+        std::os::unix::fs::symlink(&escape_path, &link_path).expect("create escaping symlink");
+        let err_symlink = run_with_path(Some(work_dir.clone()), "path", "escape-link.png")
+            .unwrap_err();
+        assert_eq!(err_symlink.kind, AssetGenErrorKind::BackendFailure);
+        let err_symlink_fp = run_with_path(Some(work_dir), "file_path", "escape-link.png")
+            .unwrap_err();
+        assert_eq!(err_symlink_fp.kind, AssetGenErrorKind::BackendFailure);
+    }
+}
+
+#[test]
+fn onnx_trt_cli_enforces_max_artifacts_and_total_byte_budget() {
+    let make_inline_artifacts = |count: usize| -> String {
+        (0..count)
+            .map(|i| {
+                artifact_json_inline(
+                    &format!("art-{i}"),
+                    "image_png",
+                    "image/png",
+                    &format!("art-{i}.png"),
+                    SAMPLE_PNG_BYTES,
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(",")
+    };
+
+    let run_cli = |cfg_work_dir: Option<PathBuf>, artifacts_json: String| {
+        let resp = format!(
+            r#"{{"job_id":"onnx-cap","operation":"generate_image","state":"succeeded","artifacts":[{artifacts_json}]}}"#
+        );
+        let script = format!(
+            "IFS= read -r _line || exit 1; printf '%s\\n' {}",
+            single_quoted_sh(&resp),
+        );
+        let mut cfg = OnnxTrtConfig::cli("onnx-cap", "/bin/sh", vec!["-c".to_owned(), script]);
+        if let OnnxTrtTransport::Cli { work_dir, .. } = &mut cfg.transport {
+            *work_dir = cfg_work_dir;
+        }
+        OnnxTrtAdapter::new(cfg).generate_image(&valid_generate_req("caps"))
+    };
+
+    // Exactly 16 artifacts succeeds; 17 fails cleanly with BackendFailure.
+    let ok_16 = run_cli(None, make_inline_artifacts(16)).unwrap();
+    assert_eq!(ok_16.artifacts.len(), 16);
+
+    let err_17 = run_cli(None, make_inline_artifacts(17)).unwrap_err();
+    assert_eq!(err_17.kind, AssetGenErrorKind::BackendFailure);
+
+    // Repeating a single 17 MiB file twice stays under the per-artifact limit (32 MiB)
+    // but exceeds the cumulative 32 MiB budget (34 MiB total).
+    let dir_guard = TempDirGuard::create("onnx-budget");
+    let big_path = dir_guard.path().join("chunk.bin");
+    let file = std::fs::File::create(&big_path).expect("create chunk.bin");
+    file.set_len(17 * 1024 * 1024).expect("size chunk.bin to 17 MiB");
+    drop(file);
+
+    let repeated_json = r#"{"id":"c0","kind":"image_rgba","mime_type":"application/octet-stream","filename":"c0.rgba","path":"chunk.bin"},{"id":"c1","kind":"image_rgba","mime_type":"application/octet-stream","filename":"c1.rgba","file_path":"chunk.bin"}"#.to_owned();
+    let err_budget = run_cli(Some(dir_guard.path().to_path_buf()), repeated_json).unwrap_err();
+    assert_eq!(err_budget.kind, AssetGenErrorKind::BackendFailure);
+}
+
+#[test]
+fn diffusers_http_enforces_max_artifacts() {
+    let make_inline_artifacts = |count: usize| -> String {
+        (0..count)
+            .map(|i| {
+                artifact_json_inline(
+                    &format!("diff-{i}"),
+                    "image_png",
+                    "image/png",
+                    &format!("diff-{i}.png"),
+                    SAMPLE_PNG_BYTES,
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(",")
+    };
+    let resp_16 = format!(
+        r#"{{"job_id":"diff-16","status":"completed","artifacts":[{}]}}"#,
+        make_inline_artifacts(16)
+    );
+    let resp_17 = format!(
+        r#"{{"job_id":"diff-17","status":"completed","artifacts":[{}]}}"#,
+        make_inline_artifacts(17)
+    );
+
+    let server = MockHttpServer::start(move |req| {
+        let body = String::from_utf8_lossy(&req.body);
+        if body.contains("seventeen") {
+            MockResponse::json(200, "OK", &resp_17)
+        } else {
+            MockResponse::json(200, "OK", &resp_16)
+        }
+    });
+
+    let adapter = DiffusersAdapter::new(DiffusersConfig::http("diff-cap", server.base_url()));
+    let ok_16 = adapter
+        .generate_image(&valid_generate_req("sixteen"))
+        .unwrap();
+    assert_eq!(ok_16.artifacts.len(), 16);
+
+    let err_17 = adapter
+        .generate_image(&valid_generate_req("seventeen"))
+        .unwrap_err();
+    assert_eq!(err_17.kind, AssetGenErrorKind::BackendFailure);
+}
+
+#[test]
+fn comfyui_enforces_max_artifacts_and_total_byte_budget() {
+    let view_calls_many = Arc::new(AtomicU64::new(0));
+    let view_calls_many_srv = Arc::clone(&view_calls_many);
+    let prompt_idx = Arc::new(AtomicU64::new(0));
+    let prompt_idx_srv = Arc::clone(&prompt_idx);
+    let seventeen_mib = Arc::new(vec![0x5Au8; 17 * 1024 * 1024]);
+    let seventeen_mib_srv = Arc::clone(&seventeen_mib);
+
+    let many_images = (0..17)
+        .map(|i| format!(r#"{{"filename":"many-{i}.png","subfolder":"","type":"output"}}"#))
+        .collect::<Vec<_>>()
+        .join(",");
+    let many_history = format!(
+        r#"{{"prompt-many":{{"status":{{"status_str":"success","completed":true}},"outputs":{{"9":{{"images":[{many_images}]}}}}}}}}"#
+    );
+    let big_history = r#"{"prompt-big":{"status":{"status_str":"success","completed":true},"outputs":{"9":{"images":[{"filename":"big-0.png","subfolder":"","type":"output"},{"filename":"big-1.png","subfolder":"","type":"output"}]}}}}"#;
+
+    let server = MockHttpServer::start(move |req| match (req.method.as_str(), req.target.as_str()) {
+        ("POST", "/prompt") => {
+            let idx = prompt_idx_srv.fetch_add(1, Ordering::Relaxed);
+            let id = if idx == 0 { "prompt-many" } else { "prompt-big" };
+            MockResponse::json(200, "OK", &format!(r#"{{"prompt_id":"{id}"}}"#))
+        }
+        ("GET", "/history/prompt-many") => MockResponse::json(200, "OK", &many_history),
+        ("GET", "/history/prompt-big") => MockResponse::json(200, "OK", big_history),
+        ("GET", target) if target.starts_with("/view?filename=many-") => {
+            view_calls_many_srv.fetch_add(1, Ordering::Relaxed);
+            MockResponse::bytes(200, "OK", "image/png", SAMPLE_PNG_BYTES)
+        }
+        ("GET", target) if target.starts_with("/view?filename=big-") => {
+            MockResponse::bytes(200, "OK", "image/png", &seventeen_mib_srv)
+        }
+        _ => MockResponse::json(404, "Not Found", r#"{"error":"not found"}"#),
+    });
+
+    let mut cfg = ComfyUiConfig::new("comfy-caps", server.base_url());
+    cfg.workflow_templates.insert(
+        AssetGenOperation::GenerateImage,
+        r#"{"1":{"inputs":{"text":"{{prompt}}"}}}"#.to_owned(),
+    );
+    let adapter = ComfyUiAdapter::new(cfg);
+
+    let err_many = adapter
+        .generate_image(&valid_generate_req("too many"))
+        .unwrap_err();
+    assert_eq!(err_many.kind, AssetGenErrorKind::BackendFailure);
+    assert!(
+        view_calls_many.load(Ordering::Acquire) <= 16,
+        "ComfyUI should not fetch more than 16 artifacts before rejecting"
+    );
+
+    let err_big = adapter
+        .generate_image(&valid_generate_req("too big"))
+        .unwrap_err();
+    assert_eq!(err_big.kind, AssetGenErrorKind::BackendFailure);
+}
+
+#[cfg(unix)]
+#[test]
+fn onnx_trt_cli_timeout_and_exit_with_grandchild_holding_stdout() {
+    let run_script = |script: String, timeout_ms: u64| {
+        let mut cfg = OnnxTrtConfig::cli(
+            "onnx-pipe-hang",
+            "/bin/sh",
+            vec!["-c".to_owned(), script],
+        );
+        if let OnnxTrtTransport::Cli { timeout_ms: t, .. } = &mut cfg.transport {
+            *t = timeout_ms;
+        }
+        let start = Instant::now();
+        let res = OnnxTrtAdapter::new(cfg).generate_image(&valid_generate_req("hang"));
+        (res, start.elapsed())
+    };
+
+    // Timeout path: parent waits while background sleeper holds stdout open for 3s.
+    let (res_timeout, elapsed_timeout) =
+        run_script("IFS= read -r _line; sleep 3 & wait".to_owned(), 200);
+    assert_eq!(res_timeout.unwrap_err().kind, AssetGenErrorKind::Timeout);
+    assert!(
+        elapsed_timeout < Duration::from_millis(1_500),
+        "expected bounded timeout well under 3s sleeper, elapsed={elapsed_timeout:?}"
+    );
+
+    // Normal exit path: parent writes JSON and exits 0 while grandchild holds stdout open for 3s.
+    let art = artifact_json_inline("g-1", "image_png", "image/png", "g.png", SAMPLE_PNG_BYTES);
+    let json = format!(
+        r#"{{"job_id":"onnx-gc","operation":"generate_image","state":"succeeded","artifacts":[{art}]}}"#
+    );
+    let exit_script = format!(
+        "IFS= read -r _line; (sleep 3) & printf '%s\\n' {}; exit 0",
+        single_quoted_sh(&json)
+    );
+    let (res_exit, elapsed_exit) = run_script(exit_script, 250);
+    assert_eq!(res_exit.unwrap_err().kind, AssetGenErrorKind::Timeout);
+    assert!(
+        elapsed_exit < Duration::from_millis(1_500),
+        "expected bounded exit wait well under 3s sleeper, elapsed={elapsed_exit:?}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn diffusers_subprocess_timeout_and_exit_with_grandchild_holding_stdout() {
+    let run_script = |script: String, timeout_ms: u64| {
+        let mut cfg = DiffusersConfig::subprocess(
+            "diff-pipe-hang",
+            "/bin/sh",
+            vec!["-c".to_owned(), script],
+        );
+        if let DiffusersTransport::Subprocess { timeout_ms: t, .. } = &mut cfg.transport {
+            *t = timeout_ms;
+        }
+        let start = Instant::now();
+        let res = DiffusersAdapter::new(cfg).generate_image(&valid_generate_req("hang"));
+        (res, start.elapsed())
+    };
+
+    // Timeout path: parent waits while background sleeper holds stdout open for 3s.
+    let (res_timeout, elapsed_timeout) =
+        run_script("IFS= read -r _line; sleep 3 & wait".to_owned(), 200);
+    assert_eq!(res_timeout.unwrap_err().kind, AssetGenErrorKind::Timeout);
+    assert!(
+        elapsed_timeout < Duration::from_millis(1_500),
+        "expected bounded timeout well under 3s sleeper, elapsed={elapsed_timeout:?}"
+    );
+
+    // Normal exit path: parent writes JSON and exits 0 while grandchild holds stdout open for 3s.
+    let art = artifact_json_inline("g-1", "image_png", "image/png", "g.png", SAMPLE_PNG_BYTES);
+    let json = format!(r#"{{"job_id":"diff-gc","status":"completed","artifacts":[{art}]}}"#);
+    let exit_script = format!(
+        "IFS= read -r _line; (sleep 3) & printf '%s\\n' {}; exit 0",
+        single_quoted_sh(&json)
+    );
+    let (res_exit, elapsed_exit) = run_script(exit_script, 250);
+    assert_eq!(res_exit.unwrap_err().kind, AssetGenErrorKind::Timeout);
+    assert!(
+        elapsed_exit < Duration::from_millis(1_500),
+        "expected bounded exit wait well under 3s sleeper, elapsed={elapsed_exit:?}"
+    );
 }

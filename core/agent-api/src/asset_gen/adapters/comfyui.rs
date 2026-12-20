@@ -6,16 +6,16 @@ use std::time::Instant;
 
 use crate::asset_gen::provider::AssetGenProvider;
 use crate::asset_gen::types::{
-    AssetGenArtifact, AssetGenArtifactKind, AssetGenCapabilities, AssetGenError, AssetGenHealth,
-    AssetGenHealthState, AssetGenJobId, AssetGenJobState, AssetGenJobStatus, AssetGenOperation,
-    AssetGenProviderInfo, AssetGenResponse, EditImageRequest, GenerateImageRequest,
-    ImageTo3dRequest, RemoveBgRequest,
+    AssetGenArtifact, AssetGenArtifactKind, AssetGenCapabilities, AssetGenError,
+    AssetGenErrorKind, AssetGenHealth, AssetGenHealthState, AssetGenJobId, AssetGenJobState,
+    AssetGenJobStatus, AssetGenOperation, AssetGenProviderInfo, AssetGenResponse, EditImageRequest,
+    GenerateImageRequest, ImageTo3dRequest, RemoveBgRequest,
 };
 use crate::json::{JsonValue, parse_json, to_json_canonical};
 
 use super::http::{
-    DEFAULT_HEALTH_TIMEOUT_MS, DEFAULT_OP_TIMEOUT_MS, HttpClient, base64_encode, join_url,
-    percent_encode_query,
+    DEFAULT_HEALTH_TIMEOUT_MS, DEFAULT_OP_TIMEOUT_MS, HttpClient, HttpClientConfig, base64_encode,
+    join_url, percent_encode_query,
 };
 
 const COMFYUI_MAX_RES: [u32; 2] = [4096, 4096];
@@ -23,6 +23,8 @@ const DEFAULT_STEPS: u32 = 20;
 const DEFAULT_GUIDANCE_SCALE: f32 = 7.5;
 const OUTPUT_KEYS: [&str; 4] = ["images", "gifs", "meshes", "files"];
 const MAX_ERROR_SNIPPET_CHARS: usize = 256;
+const MAX_ARTIFACTS_PER_RESPONSE: usize = 16;
+const MAX_TOTAL_ARTIFACT_BYTES: usize = 32 * 1024 * 1024;
 
 /// Configuration for [`ComfyUiAdapter`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -78,6 +80,12 @@ impl ComfyUiAdapter {
 
     fn client(&self, timeout_ms: u64) -> HttpClient {
         HttpClient::with_timeout_ms(timeout_ms)
+    }
+
+    fn client_with_max_bytes(&self, timeout_ms: u64, max_response_bytes: usize) -> HttpClient {
+        let mut config = HttpClientConfig::with_timeout_ms(timeout_ms);
+        config.max_response_bytes = max_response_bytes;
+        HttpClient::new(config)
     }
 
     fn pid(&self) -> &str {
@@ -152,7 +160,7 @@ impl ComfyUiAdapter {
             });
         };
 
-        match self.parse_history_entry(&client, &job_id, &entry)? {
+        match self.parse_history_entry(&job_id, &entry)? {
             HistoryOutcome::Completed(artifacts) => Ok(AssetGenResponse {
                 job_id,
                 provider_id: self.config.id.clone(),
@@ -220,7 +228,6 @@ impl ComfyUiAdapter {
 
     fn parse_history_entry(
         &self,
-        client: &HttpClient,
         job_id: &AssetGenJobId,
         entry: &BTreeMap<String, JsonValue>,
     ) -> Result<HistoryOutcome, AssetGenError> {
@@ -244,13 +251,12 @@ impl ComfyUiAdapter {
             }
         }
 
-        let artifacts = self.fetch_outputs(client, job_id, entry)?;
+        let artifacts = self.fetch_outputs(job_id, entry)?;
         Ok(HistoryOutcome::Completed(artifacts))
     }
 
     fn fetch_outputs(
         &self,
-        client: &HttpClient,
         job_id: &AssetGenJobId,
         entry: &BTreeMap<String, JsonValue>,
     ) -> Result<Vec<AssetGenArtifact>, AssetGenError> {
@@ -258,6 +264,7 @@ impl ComfyUiAdapter {
             return Ok(Vec::new());
         };
         let mut artifacts = Vec::new();
+        let mut total_bytes: usize = 0;
         for (node_id, node_val) in outputs {
             let Some(node_obj) = node_val.as_object() else {
                 continue;
@@ -277,6 +284,17 @@ impl ComfyUiAdapter {
                     if filename.is_empty() {
                         continue;
                     }
+                    if artifacts.len() >= MAX_ARTIFACTS_PER_RESPONSE {
+                        return Err(AssetGenError::backend_failure(
+                            Some(self.pid()),
+                            "too_many_artifacts",
+                            format!(
+                                "ComfyUI job '{job_id}' returned more than {MAX_ARTIFACTS_PER_RESPONSE} artifacts"
+                            ),
+                            false,
+                        ));
+                    }
+                    let remaining_bytes = MAX_TOTAL_ARTIFACT_BYTES.saturating_sub(total_bytes);
                     let subfolder = item_obj
                         .get("subfolder")
                         .and_then(JsonValue::as_str)
@@ -293,7 +311,22 @@ impl ComfyUiAdapter {
                         percent_encode_query(file_type),
                     );
                     let view_url = join_url(&self.config.base_url, &view_path);
-                    let resp = client.get(&view_url, Some(self.pid()))?;
+                    let view_client =
+                        self.client_with_max_bytes(self.config.timeout_ms, remaining_bytes);
+                    let resp = view_client.get(&view_url, Some(self.pid())).map_err(|err| {
+                        if is_response_size_exceeded(&err) {
+                            AssetGenError::backend_failure(
+                                Some(self.pid()),
+                                "artifact_size_limit_exceeded",
+                                format!(
+                                    "ComfyUI job '{job_id}' artifact '{filename}' exceeded remaining byte budget ({remaining_bytes} bytes; total limit {MAX_TOTAL_ARTIFACT_BYTES} bytes)"
+                                ),
+                                false,
+                            )
+                        } else {
+                            err
+                        }
+                    })?;
                     if !(200..300).contains(&resp.status_code) {
                         let snippet = body_snippet(&resp.body);
                         return Err(AssetGenError::backend_failure(
@@ -306,6 +339,27 @@ impl ComfyUiAdapter {
                             (500..=599).contains(&resp.status_code),
                         ));
                     }
+                    let next_total = total_bytes.checked_add(resp.body.len()).ok_or_else(|| {
+                        AssetGenError::backend_failure(
+                            Some(self.pid()),
+                            "artifact_size_limit_exceeded",
+                            format!(
+                                "ComfyUI job '{job_id}' total artifact size overflowed usize"
+                            ),
+                            false,
+                        )
+                    })?;
+                    if next_total > MAX_TOTAL_ARTIFACT_BYTES {
+                        return Err(AssetGenError::backend_failure(
+                            Some(self.pid()),
+                            "artifact_size_limit_exceeded",
+                            format!(
+                                "ComfyUI job '{job_id}' total artifact size ({next_total} bytes) exceeds limit ({MAX_TOTAL_ARTIFACT_BYTES} bytes)"
+                            ),
+                            false,
+                        ));
+                    }
+                    total_bytes = next_total;
 
                     let (kind, mime_type) = classify_artifact(
                         output_key,
@@ -526,7 +580,7 @@ impl AssetGenProvider for ComfyUiAdapter {
         let op = self.lookup_job_op(job_id);
 
         if let Some(entry) = self.fetch_history_entry(&client, job_id)? {
-            return match self.parse_history_entry(&client, job_id, &entry)? {
+            return match self.parse_history_entry(job_id, &entry)? {
                 HistoryOutcome::Completed(artifacts) => Ok(AssetGenJobStatus::new(
                     job_id.clone(),
                     self.config.id.clone(),
@@ -656,6 +710,12 @@ enum HistoryOutcome {
     Completed(Vec<AssetGenArtifact>),
     Running,
     Failed(AssetGenError),
+}
+
+fn is_response_size_exceeded(err: &AssetGenError) -> bool {
+    err.kind == AssetGenErrorKind::Transport
+        && (err.message.contains("exceeds max_response_bytes")
+            || err.message.contains("body size overflowed usize"))
 }
 
 fn elapsed_ms(started: Instant) -> u64 {

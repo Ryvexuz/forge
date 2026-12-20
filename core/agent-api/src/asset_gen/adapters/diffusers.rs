@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 use std::io::{self, Read, Write};
 use std::process::{Child, Command, Stdio};
+use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -23,6 +24,8 @@ use super::http::{
 const MAX_STDERR_BYTES: usize = 64 * 1024;
 const MAX_SNIPPET_CHARS: usize = 512;
 const SUBPROCESS_POLL_INTERVAL_MS: u64 = 5;
+const MAX_ARTIFACTS_PER_RESPONSE: usize = 16;
+const MAX_TOTAL_ARTIFACT_BYTES: usize = 32 * 1024 * 1024;
 
 /// Transport backend configuration for [`DiffusersAdapter`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -603,6 +606,58 @@ fn kill_and_wait(child: &mut Child) {
     let _ = child.wait();
 }
 
+fn poll_channel<T>(rx: &mpsc::Receiver<T>, slot: &mut Option<T>, default: impl FnOnce() -> T) {
+    if slot.is_none() {
+        match rx.try_recv() {
+            Ok(val) => *slot = Some(val),
+            Err(mpsc::TryRecvError::Empty) => {}
+            Err(mpsc::TryRecvError::Disconnected) => *slot = Some(default()),
+        }
+    }
+}
+
+fn wait_one_channel<T>(
+    rx: &mpsc::Receiver<T>,
+    timeout: Duration,
+    default: impl FnOnce() -> T,
+) -> Option<T> {
+    match rx.recv_timeout(timeout) {
+        Ok(val) => Some(val),
+        Err(mpsc::RecvTimeoutError::Timeout) => None,
+        Err(mpsc::RecvTimeoutError::Disconnected) => Some(default()),
+    }
+}
+
+fn wait_channel_with_deadline<T>(
+    rx: &mpsc::Receiver<T>,
+    slot: Option<T>,
+    deadline: Instant,
+    default: impl FnOnce() -> T,
+) -> Option<T> {
+    if slot.is_some() {
+        return slot;
+    }
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    wait_one_channel(rx, remaining, default)
+}
+
+fn format_stderr_outcome(outcome: &BoundedReadOutcome) -> String {
+    match outcome {
+        BoundedReadOutcome::Ok(bytes) => truncate_utf8(bytes, MAX_SNIPPET_CHARS),
+        BoundedReadOutcome::TooLarge => "[stderr truncated]".to_owned(),
+        BoundedReadOutcome::Io(_) => String::new(),
+    }
+}
+
+fn stdout_too_large_error(provider_id: &str, program: &str, stderr_suffix: &str) -> AssetGenError {
+    AssetGenError::transport(
+        Some(provider_id),
+        format!(
+            "diffusers subprocess '{program}' stdout exceeded {MAX_RESPONSE_BYTES} bytes{stderr_suffix}"
+        ),
+    )
+}
+
 fn run_subprocess_json(
     program: &str,
     args: &[String],
@@ -631,51 +686,101 @@ fn run_subprocess_json(
             }
         })?;
 
-    let mut stdin = child.stdin.take();
+    let stdin = child.stdin.take();
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
 
-    let writer_handle = thread::spawn(move || -> Result<(), io::Error> {
-        if let Some(mut input) = stdin.take() {
-            input.write_all(request_line.as_bytes())?;
-            input.flush()?;
-        }
-        Ok(())
-    });
+    let (write_tx, write_rx) = mpsc::channel::<Result<(), io::Error>>();
+    let (stdout_tx, stdout_rx) = mpsc::channel::<BoundedReadOutcome>();
+    let (stderr_tx, stderr_rx) = mpsc::channel::<BoundedReadOutcome>();
 
-    let stdout_handle = thread::spawn(move || match stdout {
-        Some(out) => read_stream_bounded(out, MAX_RESPONSE_BYTES, false),
-        None => BoundedReadOutcome::Ok(Vec::new()),
-    });
+    // Detach I/O threads by dropping their JoinHandles so a grandchild holding pipes open
+    // can never block timeout enforcement or normal-exit completion past `deadline`.
+    drop(thread::spawn(move || {
+        let res = match stdin {
+            Some(mut input) => input
+                .write_all(request_line.as_bytes())
+                .and_then(|()| input.flush()),
+            None => Ok(()),
+        };
+        let _ = write_tx.send(res);
+    }));
 
-    let stderr_handle = thread::spawn(move || match stderr {
-        Some(err_pipe) => read_stream_bounded(err_pipe, MAX_STDERR_BYTES, true),
-        None => BoundedReadOutcome::Ok(Vec::new()),
-    });
+    drop(thread::spawn(move || {
+        let outcome = match stdout {
+            Some(out) => read_stream_bounded(out, MAX_RESPONSE_BYTES, false),
+            None => BoundedReadOutcome::Ok(Vec::new()),
+        };
+        let _ = stdout_tx.send(outcome);
+    }));
+
+    drop(thread::spawn(move || {
+        let outcome = match stderr {
+            Some(err_pipe) => read_stream_bounded(err_pipe, MAX_STDERR_BYTES, true),
+            None => BoundedReadOutcome::Ok(Vec::new()),
+        };
+        let _ = stderr_tx.send(outcome);
+    }));
+
+    let mut write_res: Option<Result<(), io::Error>> = None;
+    let mut stdout_outcome: Option<BoundedReadOutcome> = None;
+    let mut stderr_outcome: Option<BoundedReadOutcome> = None;
 
     let deadline = Instant::now() + Duration::from_millis(timeout_ms.max(1));
+    let timeout_err = || {
+        AssetGenError::timeout(
+            Some(provider_id),
+            format!("diffusers subprocess '{program}' timed out after {timeout_ms}ms"),
+        )
+    };
+
     let exit_status = loop {
+        poll_channel(&write_rx, &mut write_res, || Ok(()));
+        poll_channel(&stdout_rx, &mut stdout_outcome, || {
+            BoundedReadOutcome::Ok(Vec::new())
+        });
+        poll_channel(&stderr_rx, &mut stderr_outcome, || {
+            BoundedReadOutcome::Ok(Vec::new())
+        });
+
         match child.try_wait() {
             Ok(Some(status)) => break status,
             Ok(None) => {
-                if Instant::now() >= deadline {
+                if matches!(stdout_outcome, Some(BoundedReadOutcome::TooLarge)) {
                     kill_and_wait(&mut child);
-                    let _ = writer_handle.join();
-                    let _ = stdout_handle.join();
-                    let _ = stderr_handle.join();
-                    return Err(AssetGenError::timeout(
-                        Some(provider_id),
-                        format!("diffusers subprocess '{program}' timed out after {timeout_ms}ms"),
+                    poll_channel(&stderr_rx, &mut stderr_outcome, || {
+                        BoundedReadOutcome::Ok(Vec::new())
+                    });
+                    let stderr_snippet = stderr_outcome
+                        .as_ref()
+                        .map(format_stderr_outcome)
+                        .unwrap_or_default();
+                    return Err(stdout_too_large_error(
+                        provider_id,
+                        program,
+                        &format_stderr_suffix(&stderr_snippet),
                     ));
                 }
+                if Instant::now() >= deadline {
+                    kill_and_wait(&mut child);
+                    return Err(timeout_err());
+                }
                 let remaining = deadline.saturating_duration_since(Instant::now());
-                thread::sleep(remaining.min(Duration::from_millis(SUBPROCESS_POLL_INTERVAL_MS)));
+                let wait = remaining.min(Duration::from_millis(SUBPROCESS_POLL_INTERVAL_MS));
+                if stdout_outcome.is_none() {
+                    stdout_outcome =
+                        wait_one_channel(&stdout_rx, wait, || BoundedReadOutcome::Ok(Vec::new()));
+                } else if stderr_outcome.is_none() {
+                    stderr_outcome =
+                        wait_one_channel(&stderr_rx, wait, || BoundedReadOutcome::Ok(Vec::new()));
+                } else if write_res.is_none() {
+                    write_res = wait_one_channel(&write_rx, wait, || Ok(()));
+                } else {
+                    thread::sleep(wait);
+                }
             }
             Err(err) => {
                 kill_and_wait(&mut child);
-                let _ = writer_handle.join();
-                let _ = stdout_handle.join();
-                let _ = stderr_handle.join();
                 return Err(map_io_error(
                     &err,
                     Some(provider_id),
@@ -685,30 +790,38 @@ fn run_subprocess_json(
         }
     };
 
-    let write_res = writer_handle.join().unwrap_or(Ok(()));
-    let stdout_outcome = stdout_handle
-        .join()
-        .unwrap_or_else(|_| BoundedReadOutcome::Ok(Vec::new()));
-    let stderr_outcome = stderr_handle
-        .join()
-        .unwrap_or_else(|_| BoundedReadOutcome::Ok(Vec::new()));
+    let stdout_outcome = wait_channel_with_deadline(&stdout_rx, stdout_outcome, deadline, || {
+        BoundedReadOutcome::Ok(Vec::new())
+    })
+    .ok_or_else(timeout_err)?;
+    if matches!(stdout_outcome, BoundedReadOutcome::TooLarge) {
+        poll_channel(&stderr_rx, &mut stderr_outcome, || {
+            BoundedReadOutcome::Ok(Vec::new())
+        });
+        let stderr_snippet = stderr_outcome
+            .as_ref()
+            .map(format_stderr_outcome)
+            .unwrap_or_default();
+        return Err(stdout_too_large_error(
+            provider_id,
+            program,
+            &format_stderr_suffix(&stderr_snippet),
+        ));
+    }
+    let stderr_outcome = wait_channel_with_deadline(&stderr_rx, stderr_outcome, deadline, || {
+        BoundedReadOutcome::Ok(Vec::new())
+    })
+    .ok_or_else(timeout_err)?;
+    let write_res =
+        wait_channel_with_deadline(&write_rx, write_res, deadline, || Ok(())).ok_or_else(timeout_err)?;
 
-    let stderr_snippet = match stderr_outcome {
-        BoundedReadOutcome::Ok(bytes) => truncate_utf8(&bytes, MAX_SNIPPET_CHARS),
-        BoundedReadOutcome::TooLarge => "[stderr truncated]".to_owned(),
-        BoundedReadOutcome::Io(_) => String::new(),
-    };
+    let stderr_snippet = format_stderr_outcome(&stderr_outcome);
     let stderr_suffix = format_stderr_suffix(&stderr_snippet);
 
     let stdout_bytes = match stdout_outcome {
         BoundedReadOutcome::Ok(bytes) => bytes,
         BoundedReadOutcome::TooLarge => {
-            return Err(AssetGenError::transport(
-                Some(provider_id),
-                format!(
-                    "diffusers subprocess '{program}' stdout exceeded {MAX_RESPONSE_BYTES} bytes{stderr_suffix}"
-                ),
-            ));
+            return Err(stdout_too_large_error(provider_id, program, &stderr_suffix));
         }
         BoundedReadOutcome::Io(err) => {
             return Err(map_io_error(
@@ -1038,7 +1151,20 @@ fn parse_artifacts(
         )
     })?;
 
+    if items.len() > MAX_ARTIFACTS_PER_RESPONSE {
+        return Err(AssetGenError::backend_failure(
+            Some(provider_id),
+            "too_many_artifacts",
+            format!(
+                "diffusers response contained {} artifacts, exceeding limit of {MAX_ARTIFACTS_PER_RESPONSE}",
+                items.len()
+            ),
+            false,
+        ));
+    }
+
     let mut artifacts = Vec::with_capacity(items.len());
+    let mut total_artifact_bytes = 0usize;
     for (idx, item) in items.iter().enumerate() {
         let map = item.as_object().ok_or_else(|| {
             AssetGenError::backend_failure(
@@ -1094,6 +1220,19 @@ fn parse_artifacts(
                         false,
                     ));
                 }
+                total_artifact_bytes = total_artifact_bytes
+                    .checked_add(decoded.len())
+                    .filter(|&total| total <= MAX_TOTAL_ARTIFACT_BYTES)
+                    .ok_or_else(|| {
+                        AssetGenError::backend_failure(
+                            Some(provider_id),
+                            "artifact_too_large",
+                            format!(
+                                "total artifact bytes exceed {MAX_TOTAL_ARTIFACT_BYTES} bytes"
+                            ),
+                            false,
+                        )
+                    })?;
                 if let Some(expected_hex) = declared_sha {
                     let actual_hex = sha256_hex(&decoded);
                     if !actual_hex.eq_ignore_ascii_case(expected_hex.trim()) {
