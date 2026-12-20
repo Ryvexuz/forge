@@ -58,6 +58,72 @@ fn finite(value: f64, name: &'static str) -> Result<f64, LaminarError> {
     }
 }
 
+/// Exact power of two `2^k` for `k` in the normal exponent range.
+fn pow2(k: i32) -> f64 {
+    debug_assert!((-1022..=1023).contains(&k));
+    f64::from_bits(((k + 1023) as u64) << 52)
+}
+
+/// Splits a finite `x` into `(m, e)` with `x = m · 2^e` and `|m|` in `[1, 2)`.
+/// Zero and non-finite values are returned unchanged with `e = 0`.
+fn frexp(x: f64) -> (f64, i32) {
+    if x == 0.0 || !x.is_finite() {
+        return (x, 0);
+    }
+    let (x, adjust) = if x.abs() < f64::MIN_POSITIVE {
+        (x * pow2(54), -54)
+    } else {
+        (x, 0)
+    };
+    let bits = x.to_bits();
+    let exp = ((bits >> 52) & 0x7ff) as i32 - 1023;
+    let mantissa = f64::from_bits((bits & !(0x7ff_u64 << 52)) | (1023_u64 << 52));
+    (mantissa, exp + adjust)
+}
+
+/// Returns `m · 2^e`, rounding only in the final step.
+fn ldexp(mut m: f64, mut e: i32) -> f64 {
+    while e > 1000 {
+        m *= pow2(1000);
+        e -= 1000;
+        if !m.is_finite() {
+            return m;
+        }
+    }
+    while e < -1000 {
+        m *= pow2(-1000);
+        e += 1000;
+        if m == 0.0 {
+            return m;
+        }
+    }
+    m * pow2(e)
+}
+
+/// `Π numerators / Π denominators` evaluated without intermediate overflow or
+/// underflow: mantissas and binary exponents are accumulated separately, so
+/// the result is infinite or zero only when the true value is out of range.
+fn scaled_product(numerators: &[f64], denominators: &[f64]) -> f64 {
+    let mut m = 1.0_f64;
+    let mut e = 0_i32;
+    for &x in numerators {
+        let (xm, xe) = frexp(x);
+        let (nm, ne) = frexp(m * xm);
+        m = nm;
+        e = e.saturating_add(xe).saturating_add(ne);
+    }
+    for &x in denominators {
+        let (xm, xe) = frexp(x);
+        let (nm, ne) = frexp(m / xm);
+        m = nm;
+        e = e.saturating_sub(xe).saturating_add(ne);
+    }
+    if m == 0.0 || !m.is_finite() {
+        return m;
+    }
+    ldexp(m, e)
+}
+
 fn positive(value: f64, name: &'static str) -> Result<f64, LaminarError> {
     let value = finite(value, name)?;
     if value > 0.0 {
@@ -104,8 +170,8 @@ impl ChannelFlow {
             wall_speed,
         };
         // Bound on |u| over the domain: |dpdx| h² / (2μ) + |U|.
-        let poiseuille_peak = dpdx.abs() / (2.0 * viscosity) * half_height * half_height;
-        finite(poiseuille_peak + wall_speed.abs(), "velocity scale")?;
+        let poiseuille_peak = finite(flow.poiseuille_centreline(), "velocity scale")?;
+        finite(poiseuille_peak.abs() + wall_speed.abs(), "velocity scale")?;
         finite(flow.flow_rate_per_width(), "flow_rate_per_width")?;
         finite(flow.mean_velocity(), "mean_velocity")?;
         finite(flow.wall_shear_lower(), "wall_shear_lower")?;
@@ -133,42 +199,53 @@ impl ChannelFlow {
         self.wall_speed
     }
 
+    /// Pressure-driven centreline velocity `-dpdx h² / (2μ)` (m/s).
+    fn poiseuille_centreline(&self) -> f64 {
+        let h = self.half_height;
+        scaled_product(&[-0.5, self.dpdx, h, h], &[self.viscosity])
+    }
+
+    /// Viscous Couette wall-shear contribution `μ U / (2h)` (Pa).
+    fn couette_shear(&self) -> f64 {
+        scaled_product(&[0.5, self.viscosity, self.wall_speed], &[self.half_height])
+    }
+
     /// Streamwise velocity at `y`, valid for `|y| <= h (1 + 1e-12)`.
     ///
     /// Coordinates within the tolerance band beyond a wall are evaluated at
     /// the wall itself, so no-slip holds exactly there.
     pub fn velocity(&self, y: f64) -> Result<f64, LaminarError> {
         let y = finite(y, "y")?;
-        let h = self.half_height;
-        if y.abs() > h * (1.0 + CHANNEL_DOMAIN_TOL) {
+        // Work in the dimensionless coordinate `eta = y / h` so no step can
+        // overflow: every factor below is bounded by the validated scales.
+        let eta = y / self.half_height;
+        if eta.abs() > 1.0 + CHANNEL_DOMAIN_TOL {
             return Err(LaminarError::OutsideDomain { coord: y });
         }
-        let y = y.clamp(-h, h);
-        let poiseuille = -(self.dpdx / (2.0 * self.viscosity)) * ((h - y) * (h + y));
-        let couette = self.wall_speed * (y + h) / (2.0 * h);
+        let eta = eta.clamp(-1.0, 1.0);
+        let poiseuille = self.poiseuille_centreline() * ((1.0 - eta) * (1.0 + eta));
+        let couette = self.wall_speed * (0.5 * (1.0 + eta));
         Ok(poiseuille + couette)
     }
 
     /// Volumetric flow rate per unit span, `Q = -2 dpdx h³ / (3μ) + U h` (m²/s).
     pub fn flow_rate_per_width(&self) -> f64 {
-        let h = self.half_height;
-        -2.0 * self.dpdx * h * h * h / (3.0 * self.viscosity) + self.wall_speed * h
+        scaled_product(&[2.0, self.half_height, self.mean_velocity()], &[])
     }
 
     /// Bulk mean velocity `Q / (2h)` (m/s).
     pub fn mean_velocity(&self) -> f64 {
-        let h = self.half_height;
-        -self.dpdx * h * h / (3.0 * self.viscosity) + 0.5 * self.wall_speed
+        self.poiseuille_centreline() * (2.0 / 3.0) + 0.5 * self.wall_speed
     }
 
     /// Shear stress `μ du/dy` at the lower wall `y = -h` (Pa).
     pub fn wall_shear_lower(&self) -> f64 {
-        -self.dpdx * self.half_height + self.viscosity * self.wall_speed / (2.0 * self.half_height)
+        -(self.dpdx * self.half_height) + self.couette_shear()
     }
 
     /// Shear stress `μ du/dy` at the upper wall `y = +h` (Pa).
     pub fn wall_shear_upper(&self) -> f64 {
-        self.dpdx * self.half_height + self.viscosity * self.wall_speed / (2.0 * self.half_height)
+        self.dpdx * self.half_height + self.couette_shear()
     }
 
     /// Location of the velocity extremum (zero shear, `du/dy = 0`).
@@ -182,7 +259,7 @@ impl ChannelFlow {
             return None;
         }
         let h = self.half_height;
-        let y = -self.viscosity * self.wall_speed / (2.0 * h * self.dpdx);
+        let y = scaled_product(&[-0.5, self.viscosity, self.wall_speed], &[h, self.dpdx]);
         (y.is_finite() && y.abs() <= h).then_some(y)
     }
 }
@@ -238,38 +315,45 @@ impl PipeFlow {
     /// Axial velocity at radius `r`, valid for `0 <= r <= R`.
     pub fn velocity(&self, r: f64) -> Result<f64, LaminarError> {
         let r = finite(r, "r")?;
-        let big_r = self.radius;
-        if !(0.0..=big_r).contains(&r) {
+        if !(0.0..=self.radius).contains(&r) {
             return Err(LaminarError::OutsideDomain { coord: r });
         }
-        Ok(-(self.dpdx / (4.0 * self.viscosity)) * ((big_r - r) * (big_r + r)))
+        // Dimensionless radius keeps every factor bounded by the validated
+        // centreline velocity.
+        let eta = (r / self.radius).min(1.0);
+        Ok(self.centreline_velocity() * ((1.0 - eta) * (1.0 + eta)))
     }
 
     /// Centreline (maximum-magnitude) velocity `-dpdx R² / (4μ)` (m/s).
     pub fn centreline_velocity(&self) -> f64 {
-        -(self.dpdx / (4.0 * self.viscosity)) * self.radius * self.radius
+        let r = self.radius;
+        scaled_product(&[-0.25, self.dpdx, r, r], &[self.viscosity])
     }
 
     /// Volumetric flow rate `Q = -π R⁴ dpdx / (8μ)` (m³/s).
     pub fn flow_rate(&self) -> f64 {
-        let r2 = self.radius * self.radius;
-        -PI * r2 * r2 * self.dpdx / (8.0 * self.viscosity)
+        let r = self.radius;
+        scaled_product(&[-PI / 8.0, self.dpdx, r, r, r, r], &[self.viscosity])
     }
 
     /// Bulk mean velocity `Q / (π R²)`, half the centreline velocity (m/s).
     pub fn mean_velocity(&self) -> f64 {
-        -(self.dpdx / (8.0 * self.viscosity)) * self.radius * self.radius
+        let r = self.radius;
+        scaled_product(&[-0.125, self.dpdx, r, r], &[self.viscosity])
     }
 
     /// Shear stress `μ du/dr` at the wall `r = R`, equal to `dpdx R / 2` (Pa).
     pub fn wall_shear(&self) -> f64 {
-        0.5 * self.dpdx * self.radius
+        scaled_product(&[0.5, self.dpdx, self.radius], &[])
     }
 
     /// Reynolds number `ρ |V̄| D / μ` based on diameter and mean speed.
     pub fn reynolds(&self, density: f64) -> Result<f64, LaminarError> {
         let density = positive(density, "density")?;
-        let re = density * self.mean_velocity().abs() * (2.0 * self.radius) / self.viscosity;
+        let re = scaled_product(
+            &[2.0, density, self.mean_velocity().abs(), self.radius],
+            &[self.viscosity],
+        );
         finite(re, "reynolds")
     }
 
@@ -280,11 +364,11 @@ impl PipeFlow {
     /// undefined.
     pub fn darcy_friction(&self, density: f64) -> Result<f64, LaminarError> {
         let density = positive(density, "density")?;
-        let mean = self.mean_velocity();
-        let dynamic = finite(density * mean * mean, "dynamic pressure")?;
-        if dynamic == 0.0 {
+        let mean = self.mean_velocity().abs();
+        if mean == 0.0 {
             return Err(LaminarError::NonPositive("mean speed"));
         }
-        finite(8.0 * self.wall_shear().abs() / dynamic, "darcy_friction")
+        let friction = scaled_product(&[8.0, self.wall_shear().abs()], &[density, mean, mean]);
+        finite(friction, "darcy_friction")
     }
 }

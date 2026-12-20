@@ -462,3 +462,97 @@ fn deterministic_bitwise() {
     };
     assert_eq!(run(), run());
 }
+
+// HR-G2704 regressions: extreme but valid scales must not overflow internally.
+
+#[test]
+fn channel_huge_half_height_poiseuille_stays_finite() {
+    // (h - y)(h + y) would overflow for h = 1e160.
+    let flow = ChannelFlow::new(1e160, 1.0, 0.0, 0.0).unwrap();
+    assert_eq!(flow.velocity(0.0).unwrap(), 0.0);
+
+    let flow = ChannelFlow::new(1e160, 1.0, -1e-320, 0.0).unwrap();
+    let expected = 0.5 * 1e-320 * 1e160 * 1e160;
+    let u = flow.velocity(0.0).unwrap();
+    assert!(u.is_finite());
+    // dpdx is subnormal (~11 significant bits), so compare loosely.
+    assert!(rel_close(u, expected, 1e-3), "{u} vs {expected}");
+    assert_eq!(flow.velocity(1e160).unwrap(), 0.0);
+    assert_eq!(flow.velocity(-1e160).unwrap(), 0.0);
+}
+
+#[test]
+fn channel_huge_wall_speed_couette_stays_finite() {
+    let flow = ChannelFlow::new(1.0, 1.0, 0.0, 1e308).unwrap();
+    assert_eq!(flow.velocity(1.0).unwrap(), 1e308);
+    assert_eq!(flow.velocity(-1.0).unwrap(), 0.0);
+    assert!(rel_close(flow.velocity(0.0).unwrap(), 5e307, 1e-15));
+}
+
+#[test]
+fn channel_huge_half_height_domain_check() {
+    let flow = ChannelFlow::new(1e308, 1.0, 0.0, 0.0).unwrap();
+    assert_eq!(flow.velocity(1e308).unwrap(), 0.0);
+    assert_eq!(flow.velocity(-1e308).unwrap(), 0.0);
+    assert_eq!(
+        flow.velocity(f64::MAX),
+        Err(LaminarError::OutsideDomain { coord: f64::MAX })
+    );
+    assert_eq!(
+        flow.velocity(-f64::MAX),
+        Err(LaminarError::OutsideDomain { coord: -f64::MAX })
+    );
+
+    // Q = U h stays finite for U = 1; U = 2 genuinely overflows Q.
+    let moving = ChannelFlow::new(1e308, 1.0, 0.0, 1.0).unwrap();
+    assert_eq!(moving.velocity(1e308).unwrap(), 1.0);
+    assert_eq!(moving.velocity(0.0).unwrap(), 0.5);
+    assert_eq!(
+        ChannelFlow::new(1e308, 1.0, 0.0, 2.0),
+        Err(LaminarError::NonFinite("flow_rate_per_width"))
+    );
+}
+
+#[test]
+fn pipe_huge_viscosity_keeps_nonzero_flow() {
+    // 8μ would overflow for μ = 1e308 and silently zero the flow.
+    let flow = PipeFlow::new(1.0, 1e308, -1e307).unwrap();
+    assert_eq!(flow.wall_shear(), -5e306);
+    assert!(rel_close(flow.mean_velocity(), 0.0125, 1e-14));
+    assert!(rel_close(flow.centreline_velocity(), 0.025, 1e-14));
+    assert!(rel_close(flow.velocity(0.0).unwrap(), 0.025, 1e-14));
+    assert!(rel_close(flow.flow_rate(), PI * 0.0125, 1e-14));
+    // At rho = 1, Re = 2.5e-310 and f = 64 / Re genuinely overflows.
+    assert_eq!(
+        flow.darcy_friction(1.0),
+        Err(LaminarError::NonFinite("darcy_friction"))
+    );
+    let rho = 1e10;
+    let f = flow.darcy_friction(rho).unwrap();
+    let re = flow.reynolds(rho).unwrap();
+    assert!(rel_close(re, 2.5e-300, 1e-14), "Re = {re}");
+    assert!(rel_close(f * re, 64.0, 1e-12), "f*Re = {}", f * re);
+}
+
+#[test]
+fn channel_huge_viscosity_keeps_nonzero_flow() {
+    let flow = ChannelFlow::new(1.0, 1e308, -1e307, 0.0).unwrap();
+    assert!(rel_close(flow.velocity(0.0).unwrap(), 0.05, 1e-14));
+    assert!(rel_close(flow.mean_velocity(), 0.1 / 3.0, 1e-14));
+    assert!(rel_close(flow.flow_rate_per_width(), 0.2 / 3.0, 1e-14));
+    assert_eq!(flow.wall_shear_lower(), 1e307);
+    assert_eq!(flow.wall_shear_upper(), -1e307);
+    assert_eq!(flow.max_velocity_location(), Some(0.0));
+}
+
+#[test]
+fn pipe_huge_radius_velocity_stays_finite() {
+    // R² overflows, but every reported quantity is in range.
+    let flow = PipeFlow::new(1e160, 1e20, -1e-320).unwrap();
+    let u = flow.velocity(0.0).unwrap();
+    let expected = 1e-320 * 1e160 / 4e20 * 1e160; // ≈ 2.5e-21
+    assert!(rel_close(u, expected, 1e-3), "{u} vs {expected}");
+    assert_eq!(u, flow.centreline_velocity());
+    assert!(rel_close(flow.velocity(0.5e160).unwrap(), 0.75 * u, 1e-14));
+    assert_eq!(flow.velocity(1e160).unwrap(), 0.0);
+}
