@@ -6,6 +6,7 @@ pub mod change;
 pub mod crc32;
 pub mod desc;
 pub mod diff;
+pub mod fnv1a;
 pub mod ident_case;
 pub mod inspector;
 pub mod limits;
