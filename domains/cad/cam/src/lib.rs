@@ -1,5 +1,6 @@
 pub mod backplot;
 pub mod brep_cam;
+pub mod chip_thinning;
 pub mod config;
 pub mod error;
 pub mod feeds_speeds;
