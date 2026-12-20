@@ -472,3 +472,56 @@ fn rejects_non_finite_sample_time() {
     );
     assert!(!SquadError::InvalidKey(3).to_string().is_empty());
 }
+
+// ------------------------------------------------- HR-G2405 regressions
+
+#[test]
+fn log_of_negative_identity_round_trips() {
+    let q = Quatd::new(-1.0, 0.0, 0.0, 0.0);
+    let l = q.log();
+    assert_eq!(l.w, 0.0);
+    let mag = l.vector().iter().map(|c| c * c).sum::<f64>().sqrt();
+    assert!((mag - PI).abs() <= 1e-15, "|log(-1)| = {mag}");
+    assert_quat_close(l.exp(), q, 1e-15);
+}
+
+#[test]
+fn log_near_negative_identity_round_trips_and_is_continuous() {
+    // Below, at and just above the small-vector threshold (1e-12), plus a
+    // subnormal vector part that must not overflow during axis rescaling.
+    for v in [1e-13, 1e-12, 2e-12, 1e-310] {
+        let q = Quatd::new(-1.0, v, 0.0, 0.0);
+        let l = q.log();
+        assert!(l.vector().iter().all(|c| c.is_finite()), "{l:?}");
+        // Half-angle is pi - atan(v) along +x.
+        assert_vec_close(l.vector(), [PI - v, 0.0, 0.0], 1e-15);
+        let r = l.exp();
+        assert!(r.dot(q) > 1.0 - 1e-15, "exp(log(q)) = {r:?} for q = {q:?}");
+        assert_quat_close(r, q, 1e-15);
+    }
+    // Off-axis small vector keeps its direction.
+    let q = Quatd::new(-1.0, 3e-13, -4e-13, 0.0);
+    let l = q.log();
+    assert_vec_close(l.vector(), [PI * 0.6, -PI * 0.8, 0.0], 1e-12);
+    assert_quat_close(l.exp(), q, 1e-15);
+}
+
+#[test]
+fn angular_velocity_on_tiny_constant_span_is_zero_not_nan() {
+    let spline = QuatSpline::new(&[0.0, 1e-302], &[Quatd::IDENTITY, Quatd::IDENTITY]).unwrap();
+    for t in [0.0, 0.25e-302, 0.5e-302, 1e-302] {
+        assert_eq!(spline.angular_velocity(t).unwrap(), [0.0; 3], "t = {t}");
+    }
+}
+
+#[test]
+fn angular_velocity_on_tiny_rotating_span_is_finite_or_errors() {
+    let spline =
+        QuatSpline::new(&[0.0, 1e-302], &[Quatd::IDENTITY, qa([0.0, 0.0, 1.0], 1.0)]).unwrap();
+    for t in [0.0, 0.5e-302, 1e-302] {
+        match spline.angular_velocity(t) {
+            Ok(w) => assert!(w.iter().all(|c| c.is_finite()), "t = {t}: {w:?}"),
+            Err(e) => assert_eq!(e, SquadError::NonFiniteVelocity),
+        }
+    }
+}

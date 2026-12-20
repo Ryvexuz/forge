@@ -124,11 +124,23 @@ impl Quatd {
             return Self::pure([0.0; 3]);
         };
         let s = (q.x * q.x + q.y * q.y + q.z * q.z).sqrt();
+        if q.w < 0.0 && s <= SMALL_VECTOR {
+            // Near -identity the half-angle is atan2(s, w) -> pi, not 0, so
+            // the result is pi along the (tiny) vector direction. The axis is
+            // rescaled by its largest component first so subnormal parts do
+            // not overflow; at exactly -identity any axis works and we pick x.
+            let half = s.atan2(q.w);
+            let m = q.x.abs().max(q.y.abs()).max(q.z.abs());
+            if m == 0.0 {
+                return Self::pure([half, 0.0, 0.0]);
+            }
+            let u = [q.x / m, q.y / m, q.z / m];
+            let k = half / (u[0] * u[0] + u[1] * u[1] + u[2] * u[2]).sqrt();
+            return Self::pure([u[0] * k, u[1] * k, u[2] * k]);
+        }
         if s <= SMALL_VECTOR {
-            // atan2(s, w) / s -> 1 / w as s -> 0 (w = +-1). For w = -1 the
-            // axis is undefined; the vector part is (numerically) zero anyway.
-            let k = if q.w >= 0.0 { 1.0 } else { -1.0 };
-            return Self::pure([q.x * k, q.y * k, q.z * k]);
+            // atan2(s, w) / s -> 1 / w = 1 as s -> 0 for w = +1.
+            return Self::pure([q.x, q.y, q.z]);
         }
         let half = s.atan2(q.w);
         let k = half / s;
@@ -222,6 +234,9 @@ pub enum SquadError {
     NonFiniteParameter,
     /// An argument quaternion is non-finite or not normalizable.
     InvalidQuaternion,
+    /// The angular velocity is not representable (the time span is so small
+    /// that the finite-difference rate overflows `f64`).
+    NonFiniteVelocity,
 }
 
 impl fmt::Display for SquadError {
@@ -236,6 +251,7 @@ impl fmt::Display for SquadError {
             Self::InvalidKey(i) => write!(f, "key {i} is not a normalizable finite quaternion"),
             Self::NonFiniteParameter => write!(f, "sample parameter is not finite"),
             Self::InvalidQuaternion => write!(f, "quaternion is not finite and normalizable"),
+            Self::NonFiniteVelocity => write!(f, "angular velocity is not finite"),
         }
     }
 }
@@ -495,7 +511,17 @@ impl QuatSpline {
         let qa = self.sample_clamped(ta);
         let qb = self.sample_clamped(tb).aligned_to(qa);
         let delta = (qb * qa.conj()).log().vector();
-        let k = 2.0 / dt;
-        Ok([delta[0] * k, delta[1] * k, delta[2] * k])
+        // Divide before scaling: `2.0 / dt` overflows for subnormal `dt`
+        // (tiny but valid spans), which would turn a zero delta into NaN.
+        let omega = [
+            2.0 * (delta[0] / dt),
+            2.0 * (delta[1] / dt),
+            2.0 * (delta[2] / dt),
+        ];
+        if omega.iter().all(|c| c.is_finite()) {
+            Ok(omega)
+        } else {
+            Err(SquadError::NonFiniteVelocity)
+        }
     }
 }
