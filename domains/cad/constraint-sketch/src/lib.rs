@@ -6,6 +6,7 @@
 pub mod constraint;
 pub mod diagnose;
 pub mod dof;
+pub mod fillet;
 pub mod format;
 pub mod geom;
 pub mod solve;
