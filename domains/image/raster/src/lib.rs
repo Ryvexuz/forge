@@ -10,6 +10,7 @@ pub mod dither;
 pub mod gpu_compose;
 pub mod graph_bridge;
 pub mod histogram;
+pub mod integral_image;
 pub mod layer;
 pub mod mask;
 pub mod morphology;

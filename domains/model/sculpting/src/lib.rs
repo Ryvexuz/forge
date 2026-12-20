@@ -13,3 +13,4 @@ pub mod model_scene;
 pub mod multires;
 pub mod symmetry;
 pub mod taubin_smooth;
+pub mod tri_closest_point;

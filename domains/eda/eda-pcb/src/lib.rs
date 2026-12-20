@@ -4,6 +4,7 @@ pub mod copper_zone;
 pub mod drc;
 pub mod drill_path;
 pub mod error;
+pub mod eseries_values;
 pub mod fab;
 pub mod gerber_verifier;
 pub mod netlist_partition;

@@ -10,6 +10,7 @@ pub mod pid_controller;
 pub mod rk45;
 pub mod sim;
 pub mod slew_limit;
+pub mod ziegler_nichols;
 
 pub use config::{BlockSimConfig, ConfigError};
 pub use lti::{

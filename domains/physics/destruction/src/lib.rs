@@ -5,6 +5,7 @@
 
 pub mod config;
 pub mod fragment_distribution;
+pub mod griffith_fracture;
 pub mod handoff;
 pub mod impact_impulse;
 pub mod joints;
