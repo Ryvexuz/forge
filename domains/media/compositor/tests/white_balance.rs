@@ -732,3 +732,96 @@ fn deterministic_bit_identical_output() {
         }
     }
 }
+
+#[test]
+fn apply_rgb_rejects_non_finite_overflow_and_nan_output() {
+    let wb = WhiteBalance::to_d65(
+        2856.0,
+        0.0,
+        Illuminant::Planckian,
+        ChromaticAdaptation::Bradford,
+    )
+    .expect("2856K -> D65 Bradford");
+
+    // Blue gain > 1 overflows f64::MAX to +inf / -inf.
+    assert_eq!(
+        wb.apply_rgb([0.0, 0.0, f64::MAX]),
+        Err(WhiteBalanceError::NonFinite("output"))
+    );
+    assert_eq!(
+        wb.apply_rgb([0.0, 0.0, -f64::MAX]),
+        Err(WhiteBalanceError::NonFinite("output"))
+    );
+
+    // Opposite-sign matrix entries with f64::MAX produce inf - inf = NaN.
+    let cancel_wb = WhiteBalance {
+        matrix: [[2.0, -2.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+    };
+    assert_eq!(
+        cancel_wb.apply_rgb([f64::MAX, f64::MAX, 0.0]),
+        Err(WhiteBalanceError::NonFinite("output"))
+    );
+}
+
+#[test]
+fn apply_rgb_f32_and_rgba_f32_reject_f32_cast_overflow() {
+    let wb = WhiteBalance::to_d65(
+        2856.0,
+        0.0,
+        Illuminant::Planckian,
+        ChromaticAdaptation::Bradford,
+    )
+    .expect("2856K -> D65 Bradford");
+
+    // Finite in f64 (exceeds f32::MAX), so apply_rgb succeeds while f32 variants must fail.
+    let f64_out = wb
+        .apply_rgb([0.0, 0.0, f64::from(3.0e38_f32)])
+        .expect("finite in f64");
+    assert!(f64_out[2].is_finite() && f64_out[2] > f64::from(f32::MAX));
+
+    assert_eq!(
+        wb.apply_rgb_f32([0.0, 0.0, 3.0e38_f32]),
+        Err(WhiteBalanceError::NonFinite("output"))
+    );
+    assert_eq!(
+        wb.apply_rgb_f32([0.0, 0.0, -3.0e38_f32]),
+        Err(WhiteBalanceError::NonFinite("output"))
+    );
+    assert_eq!(
+        wb.apply_rgb_f32([3.0e38_f32, 3.0e38_f32, 3.0e38_f32]),
+        Err(WhiteBalanceError::NonFinite("output"))
+    );
+    assert_eq!(
+        wb.apply_rgba_f32([0.0, 0.0, 3.0e38_f32, 1.0]),
+        Err(WhiteBalanceError::NonFinite("output"))
+    );
+    assert_eq!(
+        wb.apply_rgba_f32([3.0e38_f32, 3.0e38_f32, 3.0e38_f32, 0.5]),
+        Err(WhiteBalanceError::NonFinite("output"))
+    );
+}
+
+#[test]
+fn apply_image_rejects_pixel_overflow_to_non_finite_f32() {
+    let wb = WhiteBalance::to_d65(
+        2856.0,
+        0.0,
+        Illuminant::Planckian,
+        ChromaticAdaptation::Bradford,
+    )
+    .expect("2856K -> D65 Bradford");
+
+    let img = ImageRgba {
+        width: 2,
+        height: 1,
+        pixels: vec![[0.25, 0.5, 0.75, 1.0], [0.5, 0.5, 3.0e38_f32, 1.0]],
+    };
+    // Confirm the input image itself is valid.
+    assert!(WhiteBalance::identity().apply_image(&img).is_ok());
+
+    // Transforming through 2856K -> D65 Bradford overflows the blue channel past f32::MAX.
+    assert_eq!(
+        wb.apply_image(&img),
+        Err(WhiteBalanceError::NonFinite("output"))
+    );
+}

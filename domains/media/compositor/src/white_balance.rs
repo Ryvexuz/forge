@@ -149,7 +149,7 @@ impl ChromaticAdaptation {
 /// Errors returned by white balance, chromaticity conversion, and chromatic adaptation routines.
 #[derive(Debug, Clone, PartialEq)]
 pub enum WhiteBalanceError {
-    /// An input coordinate, temperature, tint, or pixel component was `NaN` or infinite.
+    /// A coordinate, temperature, tint, matrix entry, or pixel component was `NaN` or infinite.
     NonFinite(&'static str),
     /// Kelvin temperature fell outside the valid range for the selected illuminant locus.
     KelvinOutOfRange {
@@ -171,7 +171,7 @@ pub enum WhiteBalanceError {
 impl fmt::Display for WhiteBalanceError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::NonFinite(field) => write!(f, "non-finite white balance input: {field}"),
+            Self::NonFinite(field) => write!(f, "non-finite white balance value: {field}"),
             Self::KelvinOutOfRange {
                 kelvin,
                 illuminant,
@@ -851,13 +851,21 @@ impl WhiteBalance {
         validate_finite(rgb[0], "r")?;
         validate_finite(rgb[1], "g")?;
         validate_finite(rgb[2], "b")?;
-        Ok(mat3_mul_vec(self.matrix, rgb))
+        let out = mat3_mul_vec(self.matrix, rgb);
+        for v in out {
+            validate_finite(v, "output")?;
+        }
+        Ok(out)
     }
 
     /// Applies white balance to a single linear Rec.709 / sRGB `[f32; 3]` pixel.
     pub fn apply_rgb_f32(&self, rgb: [f32; 3]) -> Result<[f32; 3], WhiteBalanceError> {
         let out = self.apply_rgb([f64::from(rgb[0]), f64::from(rgb[1]), f64::from(rgb[2])])?;
-        Ok([out[0] as f32, out[1] as f32, out[2] as f32])
+        let out_f32 = [out[0] as f32, out[1] as f32, out[2] as f32];
+        for v in out_f32 {
+            validate_finite(f64::from(v), "output")?;
+        }
+        Ok(out_f32)
     }
 
     /// Applies white balance to a linear Rec.709 / sRGB `[f32; 4]` RGBA pixel, preserving alpha.
@@ -877,7 +885,11 @@ impl WhiteBalance {
                 self.matrix,
                 [f64::from(px[0]), f64::from(px[1]), f64::from(px[2])],
             );
-            pixels.push([rgb[0] as f32, rgb[1] as f32, rgb[2] as f32, px[3]]);
+            let out = [rgb[0] as f32, rgb[1] as f32, rgb[2] as f32];
+            for v in out {
+                validate_finite(f64::from(v), "output")?;
+            }
+            pixels.push([out[0], out[1], out[2], px[3]]);
         }
         Ok(ImageRgba {
             width: image.width,
