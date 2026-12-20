@@ -6,6 +6,7 @@ pub mod biquad;
 pub mod channel_map;
 pub mod config;
 pub mod continuity;
+pub mod dc_blocker;
 pub mod evidence;
 pub mod latency;
 pub mod level_meter;
