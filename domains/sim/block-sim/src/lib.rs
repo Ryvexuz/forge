@@ -5,6 +5,7 @@ pub mod graph_bridge;
 pub mod lti;
 pub mod metrics;
 pub mod motor;
+pub mod rk45;
 pub mod sim;
 
 pub use config::{BlockSimConfig, ConfigError};
