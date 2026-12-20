@@ -4,14 +4,22 @@
 //! `index == 0`). Subsequent points extend the polyline; pressure is linearly interpolated along
 //! each segment, and each emitted dab schedules the next dab at arc-length distance
 //! `max(min_spacing_px, spacing_ratio * base_radius_px * pressure_at_dab)`, clamped to at least
-//! [`MIN_EFFECTIVE_SPACING_PX`] to guarantee termination. Unconsumed distance carries across
-//! segment boundaries so collinear subdivision yields identical dab placements up to floating-point
-//! rounding.
+//! [`MIN_EFFECTIVE_SPACING_PX`]. Per-segment dab emission is bounded by [`MAX_DABS_PER_SEGMENT`],
+//! and segments whose worst-case dab count exceeds that cap or where floating-point spacing stops
+//! advancing fail with [`SpacingError::TooManyDabs`] before mutating spacer state. Unconsumed
+//! distance carries across segment boundaries so collinear subdivision yields identical dab
+//! placements up to floating-point rounding.
 
 use std::fmt;
 
-/// Lower bound on effective dab spacing in pixels to guarantee loop termination.
+/// Lower bound on effective dab spacing in pixels to avoid zero-distance dab steps.
 pub const MIN_EFFECTIVE_SPACING_PX: f64 = 1e-6;
+
+/// Upper bound on dabs emitted by a single [`StrokeSpacer::add_point`] segment.
+///
+/// Segments whose worst-case dab count exceeds this limit, or where floating-point spacing stops
+/// advancing `remaining`, return [`SpacingError::TooManyDabs`] without modifying spacer state.
+pub const MAX_DABS_PER_SEGMENT: usize = 1_000_000;
 
 /// One input vertex along a polyline stroke.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -52,6 +60,8 @@ pub enum SpacingError {
     NonPositiveRadius,
     /// `min_spacing_px` was `< 0.0`.
     NegativeMin,
+    /// Segment would exceed [`MAX_DABS_PER_SEGMENT`] or spacing stopped advancing in `f64`.
+    TooManyDabs,
 }
 
 impl fmt::Display for SpacingError {
@@ -62,6 +72,7 @@ impl fmt::Display for SpacingError {
             Self::NonPositiveRatio => "spacing_ratio must be strictly positive",
             Self::NonPositiveRadius => "base_radius_px must be strictly positive",
             Self::NegativeMin => "min_spacing_px must be non-negative",
+            Self::TooManyDabs => "segment would emit too many dabs or spacing stopped advancing",
         })
     }
 }
@@ -130,13 +141,24 @@ impl StrokeSpacer {
             return Err(SpacingError::NonFinite);
         }
 
-        let mut dabs = Vec::new();
         let mut remaining = self.remaining;
+        if remaining <= seg_len {
+            let min_spacing = self.effective_spacing(prev.pressure.min(point.pressure));
+            let worst_case_dabs = seg_len / min_spacing;
+            if !worst_case_dabs.is_finite() || worst_case_dabs > MAX_DABS_PER_SEGMENT as f64 {
+                return Err(SpacingError::TooManyDabs);
+            }
+        }
+
+        let mut dabs = Vec::new();
         let mut next_index = self.next_index;
         let base_dist = self.total_length;
         let dp = point.pressure - prev.pressure;
 
         while remaining <= seg_len {
+            if dabs.len() >= MAX_DABS_PER_SEGMENT {
+                return Err(SpacingError::TooManyDabs);
+            }
             let t = (remaining / seg_len).clamp(0.0, 1.0);
             let x = prev.x + dx * t;
             let y = prev.y + dy * t;
@@ -151,7 +173,12 @@ impl StrokeSpacer {
                 index: next_index,
             });
             next_index += 1;
-            remaining += self.effective_spacing(pressure);
+            let spacing = self.effective_spacing(pressure);
+            let next_remaining = remaining + spacing;
+            if !next_remaining.is_finite() || next_remaining <= remaining {
+                return Err(SpacingError::TooManyDabs);
+            }
+            remaining = next_remaining;
         }
 
         self.remaining = remaining - seg_len;

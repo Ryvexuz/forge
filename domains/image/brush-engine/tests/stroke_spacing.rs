@@ -1,7 +1,8 @@
 use std::error::Error;
 
 use brush_engine::stroke_spacing::{
-    DabPlacement, MIN_EFFECTIVE_SPACING_PX, SpacingConfig, SpacingError, StrokePoint, StrokeSpacer,
+    DabPlacement, MAX_DABS_PER_SEGMENT, MIN_EFFECTIVE_SPACING_PX, SpacingConfig, SpacingError,
+    StrokePoint, StrokeSpacer,
 };
 
 const EPS: f64 = 1e-9;
@@ -542,6 +543,91 @@ fn determinism_identical_runs_produce_bitwise_equal_output() {
 }
 
 #[test]
+fn error_long_segment_zero_pressure_zero_min_leaves_state_unchanged() {
+    let cfg = SpacingConfig {
+        spacing_ratio: 0.5,
+        min_spacing_px: 0.0,
+        base_radius_px: 20.0,
+    };
+    let mut spacer = StrokeSpacer::new(cfg).unwrap();
+    let d0 = spacer.add_point(pt(0.0, 0.0, 0.0)).unwrap();
+    assert_eq!(d0.len(), 1);
+
+    assert_eq!(
+        spacer.add_point(pt(1000.0, 0.0, 0.0)).unwrap_err(),
+        SpacingError::TooManyDabs
+    );
+    assert_eq!(spacer.total_length(), 0.0);
+
+    // State was preserved, so a short segment still continues from (0, 0).
+    let len = 5.0 * MIN_EFFECTIVE_SPACING_PX;
+    let d1 = spacer.add_point(pt(len, 0.0, 0.0)).unwrap();
+    assert_eq!(d1.len(), 5);
+    assert_eq!(d1[0].index, 1);
+    assert!((d1[0].distance_along - MIN_EFFECTIVE_SPACING_PX).abs() < 1e-12);
+    assert!((spacer.total_length() - len).abs() < 1e-15);
+
+    // Also rejects when only the endpoint drops to zero pressure.
+    let mut ramp_spacer = StrokeSpacer::new(cfg).unwrap();
+    ramp_spacer.add_point(pt(0.0, 0.0, 1.0)).unwrap();
+    assert_eq!(
+        ramp_spacer.add_point(pt(1000.0, 0.0, 0.0)).unwrap_err(),
+        SpacingError::TooManyDabs
+    );
+    assert_eq!(ramp_spacer.total_length(), 0.0);
+}
+
+#[test]
+fn error_huge_segment_1e18_leaves_state_unchanged() {
+    let mut spacer = StrokeSpacer::new(default_cfg()).unwrap();
+    let d0 = spacer.add_point(pt(0.0, 0.0, 1.0)).unwrap();
+    assert_eq!(d0.len(), 1);
+
+    assert_eq!(
+        spacer.add_point(pt(1e18, 0.0, 1.0)).unwrap_err(),
+        SpacingError::TooManyDabs
+    );
+    assert_eq!(spacer.total_length(), 0.0);
+
+    // State was preserved, so the next valid segment continues from (0, 0).
+    let d1 = spacer.add_point(pt(20.0, 0.0, 1.0)).unwrap();
+    assert_eq!(d1.len(), 2);
+    assert!((d1[0].x - 10.0).abs() < EPS);
+    assert!((d1[1].x - 20.0).abs() < EPS);
+    assert_eq!(d1[0].index, 1);
+    assert_eq!(d1[1].index, 2);
+    assert!((spacer.total_length() - 20.0).abs() < EPS);
+}
+
+#[test]
+fn error_segment_just_over_max_dabs_and_large_remaining_stall() {
+    let mut spacer = StrokeSpacer::new(default_cfg()).unwrap();
+    spacer.add_point(pt(0.0, 0.0, 1.0)).unwrap();
+    let spacing = 10.0;
+    let over = (MAX_DABS_PER_SEGMENT as f64 + 1.0) * spacing;
+    assert_eq!(
+        spacer.add_point(pt(over, 0.0, 1.0)).unwrap_err(),
+        SpacingError::TooManyDabs
+    );
+    assert_eq!(spacer.total_length(), 0.0);
+
+    // When remaining equals a huge segment length and the endpoint drops to zero pressure,
+    // remaining + MIN_EFFECTIVE_SPACING_PX would equal remaining in f64; must error cleanly.
+    let huge_cfg = SpacingConfig {
+        spacing_ratio: 1.0,
+        min_spacing_px: 0.0,
+        base_radius_px: 1e20,
+    };
+    let mut huge_spacer = StrokeSpacer::new(huge_cfg).unwrap();
+    huge_spacer.add_point(pt(0.0, 0.0, 1.0)).unwrap();
+    assert_eq!(
+        huge_spacer.add_point(pt(1e20, 0.0, 0.0)).unwrap_err(),
+        SpacingError::TooManyDabs
+    );
+    assert_eq!(huge_spacer.total_length(), 0.0);
+}
+
+#[test]
 fn error_display_and_std_error_impl() {
     for err in [
         SpacingError::NonFinite,
@@ -549,6 +635,7 @@ fn error_display_and_std_error_impl() {
         SpacingError::NonPositiveRatio,
         SpacingError::NonPositiveRadius,
         SpacingError::NegativeMin,
+        SpacingError::TooManyDabs,
     ] {
         let msg = err.to_string();
         assert!(!msg.is_empty(), "empty Display for {err:?}");
