@@ -2,26 +2,31 @@
 //! (`StudioSessionData::studio_docs` key `"dev_workspace"`).
 //!
 //! Two-phase atomic contract:
-//! - [`capture`] serializes the live `DevWorkspaceState` public state into
-//!   deterministic canonical JSON (`broadsword.dev_workspace` v1), returning
-//!   `Ok(None)` when the workspace is untouched at fresh default state.
+//! - [`capture`] serializes the live `DevWorkspaceState` state (including
+//!   private `endings`, `loaded`, and sorted `drafts`) into deterministic
+//!   canonical JSON (`broadsword.dev_workspace` v1), returning `Ok(None)` when
+//!   the workspace is untouched at fresh default state. Undo/redo history stacks
+//!   are transient and reset empty on restore; the `code` mirror is lazily
+//!   rebuilt on sync.
 //! - [`prepare`] purely parses and fail-closed validates the payload without
 //!   mutating [`DesktopStudioApp`], rejecting unknown versions, duplicate or
-//!   unknown keys, non-integer indices, out-of-bounds cursors/selections,
-//!   unsafe path components, and oversized counts or payloads.
+//!   unknown keys, non-integer indices, out-of-bounds or mid-UTF-8 cursors,
+//!   mismatched or invalid line endings, duplicate or unsafe paths, and
+//!   oversized counts or payloads.
 //! - [`install`] / [`reset`] infallibly restore validated state or reset to
 //!   defaults.
 //! - [`dirty_digest`] computes a deterministic SHA-256 digest of the canonical
 //!   persisted state, returning `Ok(None)` at default state.
 
-use std::collections::BTreeMap;
-use std::path::{Component, Path};
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Component, Path, PathBuf};
 
 use foundation::json::{JsonOptions, JsonValue, parse_json_with_options, to_json_canonical};
 use foundation::sha256::sha256;
 
 use crate::DesktopStudioApp;
 use crate::studio_shell::DevWorkspaceState;
+use crate::studio_shell::interactive::{DevDraftSnapshot, DevEditSnapshot};
 
 /// Canonical `StudioSessionData::studio_docs` key for DevSelfHost state.
 pub const DOC_KEY: &str = "dev_workspace";
@@ -50,9 +55,13 @@ pub const MAX_PREVIEW_LINES: usize = 128;
 /// Maximum number of captured command output lines permitted.
 pub const MAX_OUTPUT_LINES: usize = 8_192;
 
+/// Maximum number of stashed unsaved file drafts permitted in a document.
+pub const MAX_DRAFTS: usize = 256;
+
 const MAX_JSON_DEPTH: usize = 8;
 const MAX_PATH_BYTES: usize = 1_024;
 const MAX_LINE_BYTES: usize = 64 * 1024;
+const MAX_ENDING_BYTES: usize = 2;
 const MAX_QUERY_BYTES: usize = 1_024;
 const MAX_COMMAND_BYTES: usize = 4_096;
 const MAX_SAVE_ERROR_BYTES: usize = 4_096;
@@ -62,14 +71,17 @@ const ROOT_KEYS: &[&str] = &[
     "cursor_col",
     "cursor_line",
     "dirty",
+    "drafts",
     "edit_lines",
     "editing",
+    "endings",
     "files",
     "format",
     "last_command",
     "last_exit_code",
     "last_match_line",
     "last_output_lines",
+    "loaded",
     "output_scroll",
     "preview_lines",
     "save_error",
@@ -79,6 +91,10 @@ const ROOT_KEYS: &[&str] = &[
     "show_output",
     "version",
 ];
+
+const LOADED_KEYS: &[&str] = &["original", "path"];
+
+const DRAFT_KEYS: &[&str] = &["col", "endings", "line", "lines", "original", "path"];
 
 /// Fully validated DevSelfHost workspace payload ready for infallible install.
 #[derive(Debug, Clone)]
@@ -183,6 +199,11 @@ pub fn prepare(payload: &str) -> Result<PreparedDevWorkspace, String> {
     )?;
     state.save_error = require_opt_bounded_string(obj, "save_error", MAX_SAVE_ERROR_BYTES)?;
 
+    let endings = require_endings_vec(obj, "endings")?;
+    let loaded = require_opt_loaded(obj, "loaded")?;
+    let drafts = require_drafts_vec(obj, "drafts")?;
+    state.restore_private_state(endings, loaded, drafts);
+
     validate_state(&state)?;
     Ok(PreparedDevWorkspace { state })
 }
@@ -205,6 +226,9 @@ fn is_default(dev: &DevWorkspaceState) -> bool {
         && dev.selected_file_idx == 0
         && dev.preview_lines.is_empty()
         && dev.edit_lines.is_empty()
+        && dev.endings().is_empty()
+        && dev.loaded().is_none()
+        && dev.drafts_empty()
         && dev.cursor_line == 0
         && dev.cursor_col == 0
         && dev.search_query.is_empty()
@@ -243,6 +267,9 @@ fn encode_dev_workspace(dev: &DevWorkspaceState) -> Result<String, String> {
         strings_to_json(&dev.preview_lines),
     );
     root.insert("edit_lines".to_owned(), strings_to_json(&dev.edit_lines));
+    root.insert("endings".to_owned(), endings_to_json(dev.endings()));
+    root.insert("loaded".to_owned(), encode_loaded(dev.loaded())?);
+    root.insert("drafts".to_owned(), encode_drafts(dev.draft_snapshots())?);
     root.insert(
         "cursor_line".to_owned(),
         usize_to_json(dev.cursor_line, "cursor_line")?,
@@ -305,7 +332,55 @@ fn validate_state(dev: &DevWorkspaceState) -> Result<(), String> {
     validate_rel_paths(&dev.files, "files", MAX_FILES)?;
     validate_lines(&dev.preview_lines, "preview_lines", MAX_PREVIEW_LINES)?;
     validate_lines(&dev.edit_lines, "edit_lines", MAX_EDIT_LINES)?;
+    validate_endings(&dev.edit_lines, dev.endings(), "endings")?;
     validate_lines(&dev.last_output_lines, "last_output_lines", MAX_OUTPUT_LINES)?;
+
+    if let Some((path, original)) = dev.loaded() {
+        let path_str = path_to_utf8(path, "loaded.path")?;
+        validate_file_path(path_str, "loaded.path")?;
+        if original.len() > MAX_PAYLOAD_BYTES {
+            return Err(format!(
+                "dev_workspace `loaded.original` exceeds {MAX_PAYLOAD_BYTES} bytes"
+            ));
+        }
+    }
+
+    let drafts = dev.draft_snapshots();
+    if drafts.len() > MAX_DRAFTS {
+        return Err(format!(
+            "dev_workspace `drafts` count ({}) exceeds max ({MAX_DRAFTS})",
+            drafts.len()
+        ));
+    }
+    let mut seen_strings = BTreeSet::new();
+    let mut seen_paths = BTreeSet::new();
+    for (idx, draft) in drafts.iter().enumerate() {
+        let prefix = format!("drafts[{idx}]");
+        let path_str = path_to_utf8(&draft.path, &format!("{prefix}.path"))?;
+        validate_file_path(path_str, &format!("{prefix}.path"))?;
+        if !seen_strings.insert(path_str.to_owned()) || !seen_paths.insert(draft.path.clone()) {
+            return Err(format!(
+                "dev_workspace `{prefix}.path` duplicates another draft path: '{path_str}'"
+            ));
+        }
+        if draft.original.len() > MAX_PAYLOAD_BYTES {
+            return Err(format!(
+                "dev_workspace `{prefix}.original` exceeds {MAX_PAYLOAD_BYTES} bytes"
+            ));
+        }
+        validate_lines(&draft.edit.lines, &format!("{prefix}.lines"), MAX_EDIT_LINES)?;
+        validate_endings(
+            &draft.edit.lines,
+            &draft.edit.endings,
+            &format!("{prefix}.endings"),
+        )?;
+        validate_cursor(
+            &draft.edit.lines,
+            draft.edit.line,
+            draft.edit.col,
+            &prefix,
+        )?;
+    }
 
     if dev.search_query.len() > MAX_QUERY_BYTES {
         return Err(format!(
@@ -355,43 +430,25 @@ fn validate_state(dev: &DevWorkspaceState) -> Result<(), String> {
         ));
     }
 
+    validate_cursor(
+        &dev.edit_lines,
+        dev.cursor_line,
+        dev.cursor_col,
+        "edit_lines",
+    )?;
     if dev.edit_lines.is_empty() {
-        if dev.cursor_line != 0 || dev.cursor_col != 0 {
-            return Err(format!(
-                "dev_workspace cursor ({}, {}) must be (0, 0) when edit_lines is empty",
-                dev.cursor_line, dev.cursor_col
-            ));
-        }
         if let Some(line) = dev.last_match_line {
             return Err(format!(
                 "dev_workspace `last_match_line` ({line}) out of bounds when edit_lines is empty"
             ));
         }
-    } else {
-        if dev.cursor_line >= dev.edit_lines.len() {
-            return Err(format!(
-                "dev_workspace `cursor_line` ({}) out of bounds for {} edit_lines",
-                dev.cursor_line,
-                dev.edit_lines.len()
-            ));
-        }
-        let line = &dev.edit_lines[dev.cursor_line];
-        if dev.cursor_col > line.len() || !line.is_char_boundary(dev.cursor_col) {
-            return Err(format!(
-                "dev_workspace `cursor_col` ({}) invalid for line {} (len {})",
-                dev.cursor_col,
-                dev.cursor_line,
-                line.len()
-            ));
-        }
-        if let Some(match_line) = dev.last_match_line
-            && match_line >= dev.edit_lines.len()
-        {
-            return Err(format!(
-                "dev_workspace `last_match_line` ({match_line}) out of bounds for {} edit_lines",
-                dev.edit_lines.len()
-            ));
-        }
+    } else if let Some(match_line) = dev.last_match_line
+        && match_line >= dev.edit_lines.len()
+    {
+        return Err(format!(
+            "dev_workspace `last_match_line` ({match_line}) out of bounds for {} edit_lines",
+            dev.edit_lines.len()
+        ));
     }
 
     if dev.last_output_lines.is_empty() {
@@ -410,6 +467,264 @@ fn validate_state(dev: &DevWorkspaceState) -> Result<(), String> {
     }
 
     Ok(())
+}
+
+fn validate_cursor(
+    lines: &[String],
+    cursor_line: usize,
+    cursor_col: usize,
+    context: &str,
+) -> Result<(), String> {
+    if lines.is_empty() {
+        if cursor_line != 0 || cursor_col != 0 {
+            return Err(format!(
+                "dev_workspace `{context}` cursor ({cursor_line}, {cursor_col}) must be (0, 0) when empty"
+            ));
+        }
+        return Ok(());
+    }
+    if cursor_line >= lines.len() {
+        return Err(format!(
+            "dev_workspace `{context}` cursor_line ({cursor_line}) out of bounds for {} lines",
+            lines.len()
+        ));
+    }
+    let line = &lines[cursor_line];
+    if cursor_col > line.len() || !line.is_char_boundary(cursor_col) {
+        return Err(format!(
+            "dev_workspace `{context}` cursor_col ({cursor_col}) invalid for line {cursor_line} (len {})",
+            line.len()
+        ));
+    }
+    Ok(())
+}
+
+fn validate_endings(
+    lines: &[String],
+    endings: &[&'static str],
+    field: &str,
+) -> Result<(), String> {
+    if lines.is_empty() {
+        if !endings.is_empty() {
+            return Err(format!(
+                "dev_workspace `{field}` must be empty when buffer has no lines (got {})",
+                endings.len()
+            ));
+        }
+        return Ok(());
+    }
+    let expected = lines.len() - 1;
+    if endings.len() != expected {
+        return Err(format!(
+            "dev_workspace `{field}` length ({}) does not match expected ({expected}) for {} lines",
+            endings.len(),
+            lines.len()
+        ));
+    }
+    for (idx, ending) in endings.iter().enumerate() {
+        let _ = parse_ending(ending, field, idx)?;
+    }
+    Ok(())
+}
+
+fn parse_ending(raw: &str, field: &str, idx: usize) -> Result<&'static str, String> {
+    match raw {
+        "\n" => Ok("\n"),
+        "\r\n" => Ok("\r\n"),
+        _ => Err(format!(
+            "dev_workspace `{field}[{idx}]` has invalid line ending {raw:?}"
+        )),
+    }
+}
+
+fn path_to_utf8<'a>(path: &'a Path, field: &str) -> Result<&'a str, String> {
+    path.to_str()
+        .ok_or_else(|| format!("dev_workspace `{field}` is not valid UTF-8"))
+}
+
+fn validate_file_path(path: &str, field: &str) -> Result<(), String> {
+    if path.is_empty() {
+        return Err(format!("dev_workspace `{field}` must not be empty"));
+    }
+    if path.len() > MAX_PATH_BYTES {
+        return Err(format!(
+            "dev_workspace `{field}` exceeds {MAX_PATH_BYTES} bytes"
+        ));
+    }
+    if path.contains('\0') {
+        return Err(format!("dev_workspace `{field}` contains NUL byte"));
+    }
+    if path.ends_with('/') || path.ends_with('\\') {
+        return Err(format!(
+            "dev_workspace `{field}` must name a file, not a directory: '{path}'"
+        ));
+    }
+    let p = Path::new(path);
+    let has_parent_dir = p
+        .components()
+        .any(|c| matches!(c, Component::ParentDir))
+        || path.split(['/', '\\']).any(|seg| seg == "..");
+    if has_parent_dir {
+        return Err(format!(
+            "dev_workspace `{field}` contains parent traversal: '{path}'"
+        ));
+    }
+    if p.file_name().is_none() {
+        return Err(format!(
+            "dev_workspace `{field}` must include a file name: '{path}'"
+        ));
+    }
+    Ok(())
+}
+
+fn endings_to_json(endings: &[&'static str]) -> JsonValue {
+    JsonValue::Array(
+        endings
+            .iter()
+            .map(|e| JsonValue::String((*e).to_owned()))
+            .collect(),
+    )
+}
+
+fn encode_loaded(loaded: Option<(&Path, &str)>) -> Result<JsonValue, String> {
+    let Some((path, original)) = loaded else {
+        return Ok(JsonValue::Null);
+    };
+    let path_str = path_to_utf8(path, "loaded.path")?;
+    let mut obj = BTreeMap::new();
+    obj.insert("path".to_owned(), JsonValue::String(path_str.to_owned()));
+    obj.insert(
+        "original".to_owned(),
+        JsonValue::String(original.to_owned()),
+    );
+    Ok(JsonValue::Object(obj))
+}
+
+fn encode_drafts(drafts: Vec<DevDraftSnapshot>) -> Result<JsonValue, String> {
+    let mut keyed = Vec::with_capacity(drafts.len());
+    for (idx, draft) in drafts.into_iter().enumerate() {
+        let path_str = path_to_utf8(&draft.path, &format!("drafts[{idx}].path"))?.to_owned();
+        keyed.push((path_str, draft));
+    }
+    keyed.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let mut out = Vec::with_capacity(keyed.len());
+    for (idx, (path_str, draft)) in keyed.into_iter().enumerate() {
+        let prefix = format!("drafts[{idx}]");
+        let mut obj = BTreeMap::new();
+        obj.insert("path".to_owned(), JsonValue::String(path_str));
+        obj.insert("original".to_owned(), JsonValue::String(draft.original));
+        obj.insert("lines".to_owned(), strings_to_json(&draft.edit.lines));
+        obj.insert("endings".to_owned(), endings_to_json(&draft.edit.endings));
+        obj.insert(
+            "line".to_owned(),
+            usize_to_json(draft.edit.line, &format!("{prefix}.line"))?,
+        );
+        obj.insert(
+            "col".to_owned(),
+            usize_to_json(draft.edit.col, &format!("{prefix}.col"))?,
+        );
+        out.push(JsonValue::Object(obj));
+    }
+    Ok(JsonValue::Array(out))
+}
+
+fn require_endings_vec(
+    obj: &BTreeMap<String, JsonValue>,
+    key: &str,
+) -> Result<Vec<&'static str>, String> {
+    let items = obj
+        .get(key)
+        .and_then(JsonValue::as_array)
+        .ok_or_else(|| format!("dev_workspace `{key}` must be an array of strings"))?;
+    if items.len() > MAX_EDIT_LINES {
+        return Err(format!(
+            "dev_workspace `{key}` count ({}) exceeds max ({MAX_EDIT_LINES})",
+            items.len()
+        ));
+    }
+    let mut out = Vec::with_capacity(items.len());
+    for (idx, item) in items.iter().enumerate() {
+        let raw = item
+            .as_str()
+            .ok_or_else(|| format!("dev_workspace `{key}[{idx}]` must be a string"))?;
+        if raw.len() > MAX_ENDING_BYTES {
+            return Err(format!(
+                "dev_workspace `{key}[{idx}]` has invalid line ending {raw:?}"
+            ));
+        }
+        out.push(parse_ending(raw, key, idx)?);
+    }
+    Ok(out)
+}
+
+fn require_opt_loaded(
+    obj: &BTreeMap<String, JsonValue>,
+    key: &str,
+) -> Result<Option<(PathBuf, String)>, String> {
+    match obj.get(key) {
+        Some(JsonValue::Null) => Ok(None),
+        Some(JsonValue::Object(map)) => {
+            check_exact_keys(map, LOADED_KEYS, "dev_workspace loaded")?;
+            let path = require_bounded_string(map, "path", MAX_PATH_BYTES)?;
+            validate_file_path(&path, "loaded.path")?;
+            let original = require_bounded_string(map, "original", MAX_PAYLOAD_BYTES)?;
+            Ok(Some((PathBuf::from(path), original)))
+        }
+        _ => Err(format!("dev_workspace `{key}` must be an object or null")),
+    }
+}
+
+fn require_drafts_vec(
+    obj: &BTreeMap<String, JsonValue>,
+    key: &str,
+) -> Result<Vec<DevDraftSnapshot>, String> {
+    let items = obj
+        .get(key)
+        .and_then(JsonValue::as_array)
+        .ok_or_else(|| format!("dev_workspace `{key}` must be an array of draft objects"))?;
+    if items.len() > MAX_DRAFTS {
+        return Err(format!(
+            "dev_workspace `{key}` count ({}) exceeds max ({MAX_DRAFTS})",
+            items.len()
+        ));
+    }
+    let mut out = Vec::with_capacity(items.len());
+    let mut seen_strings = BTreeSet::new();
+    let mut seen_paths = BTreeSet::new();
+    for (idx, item) in items.iter().enumerate() {
+        let context = format!("dev_workspace `{key}[{idx}]`");
+        let map = item
+            .as_object()
+            .ok_or_else(|| format!("{context} must be an object"))?;
+        check_exact_keys(map, DRAFT_KEYS, &context)?;
+        let path_str = require_bounded_string(map, "path", MAX_PATH_BYTES)?;
+        validate_file_path(&path_str, &format!("{key}[{idx}].path"))?;
+        let path_buf = PathBuf::from(&path_str);
+        if !seen_strings.insert(path_str.clone()) || !seen_paths.insert(path_buf.clone()) {
+            return Err(format!(
+                "dev_workspace `{key}[{idx}].path` duplicates another draft path: '{path_str}'"
+            ));
+        }
+        let original = require_bounded_string(map, "original", MAX_PAYLOAD_BYTES)?;
+        let lines = require_string_vec(map, "lines", MAX_EDIT_LINES, MAX_LINE_BYTES)?;
+        let endings = require_endings_vec(map, "endings")?;
+        let line = require_usize(map, "line")?;
+        let col = require_usize(map, "col")?;
+        validate_endings(&lines, &endings, &format!("{key}[{idx}].endings"))?;
+        validate_cursor(&lines, line, col, &format!("{key}[{idx}]"))?;
+        out.push(DevDraftSnapshot {
+            path: path_buf,
+            original,
+            edit: DevEditSnapshot {
+                lines,
+                endings,
+                line,
+                col,
+            },
+        });
+    }
+    Ok(out)
 }
 
 fn validate_rel_paths(paths: &[String], field: &str, max_count: usize) -> Result<(), String> {
