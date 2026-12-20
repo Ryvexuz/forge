@@ -17,6 +17,7 @@ pub mod list_numbering;
 pub mod ngram_similarity;
 pub mod raster;
 pub mod shape;
+pub mod soundex;
 pub mod tab_stops;
 pub mod viewport;
 pub mod wire;
