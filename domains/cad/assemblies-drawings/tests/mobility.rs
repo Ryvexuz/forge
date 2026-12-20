@@ -537,6 +537,226 @@ fn rank_is_stable_at_millimetre_scale() {
     assert_eq!(r.redundant_constraints, 3);
 }
 
+// ------------------------------------------------- far / huge geometry
+
+const Y: [f64; 3] = [0.0, 1.0, 0.0];
+
+/// Like [`analyze`], but for Jacobians with huge entries: the free-motion
+/// residual is checked relative to the largest Jacobian entry (backward
+/// error), since an absolute bound is below the rounding of one product.
+fn analyze_huge(m: &Mechanism) -> MobilityReport {
+    let r = m.analyze().unwrap();
+    assert_invariants(&r);
+    let jac = m.constraint_jacobian().unwrap();
+    let scale = jac
+        .rows
+        .iter()
+        .flatten()
+        .fold(0.0_f64, |a, x| a.max(x.abs()));
+    assert!(scale.is_finite() && scale > 0.0);
+    let motions = m.free_motions().unwrap();
+    assert_eq!(motions.len(), r.jacobian_dof);
+    let stacked: Vec<Vec<f64>> = motions
+        .iter()
+        .map(|fm| {
+            jac.bodies
+                .iter()
+                .flat_map(|id| fm[id].iter().copied())
+                .collect()
+        })
+        .collect();
+    for v in &stacked {
+        assert!(v.iter().all(|x| x.is_finite()));
+        // Scale the row entries first so the products cannot overflow.
+        let worst = jac
+            .rows
+            .iter()
+            .map(|row| {
+                row.iter()
+                    .zip(v)
+                    .map(|(a, b)| (a / scale) * b)
+                    .sum::<f64>()
+                    .abs()
+            })
+            .fold(0.0_f64, f64::max);
+        assert!(worst < 1e-12, "relative J v residual {worst}");
+    }
+    for (i, a) in stacked.iter().enumerate() {
+        for (k, b) in stacked.iter().enumerate() {
+            let d: f64 = a.iter().zip(b).map(|(x, y)| x * y).sum();
+            let expected = if i == k { 1.0 } else { 0.0 };
+            assert!((d - expected).abs() < 1e-9, "basis not orthonormal");
+        }
+    }
+    r
+}
+
+fn fixed(a: BodyId, b: BodyId, origin: [f64; 3], axis: [f64; 3]) -> Joint {
+    Joint::new(JointKind::Fixed, a, b, origin, axis)
+}
+
+#[test]
+fn fixed_joint_far_from_origin_is_rigid() {
+    // World-origin moment arms of 1e11 would push `1e-10 · ‖J‖_F` above the
+    // unit force and couple rows and drop them from the rank.
+    let m = mech(&[0], &[1], &[fixed(0, 1, [1e11, 0.0, 0.0], Z)]);
+    let r = analyze(&m);
+    assert_eq!(r.rank, 6);
+    assert_eq!(r.jacobian_dof, 0);
+    assert_eq!(r.redundant_constraints, 0);
+    assert!(!r.overconstrained);
+    assert!(r.underconstrained_bodies.is_empty());
+}
+
+#[test]
+fn four_bar_far_from_origin_keeps_one_dof() {
+    let joints: Vec<Joint> = four_bar_joints()
+        .into_iter()
+        .map(|mut j| {
+            j.origin[0] += 1e11;
+            j
+        })
+        .collect();
+    let m = mech(&[0], &[1, 2, 3], &joints);
+    let r = analyze(&m);
+    assert_eq!(r.rank, 17);
+    assert_eq!(r.jacobian_dof, 1);
+    assert_eq!(r.redundant_constraints, 3);
+    assert_eq!(r.underconstrained_bodies, vec![1, 2, 3]);
+    // World-origin convention: the crank rotates about z through its
+    // ground pivot p, so its world-origin velocity is v_0 = -ω × p.
+    let crank = m.free_motions().unwrap()[0][&1];
+    let w = [crank[0], crank[1], crank[2]];
+    assert!(w[0].abs() < 1e-20 && w[1].abs() < 1e-20 && w[2].abs() > 0.0);
+    let wxp = cross(w, joints[0].origin);
+    for k in 0..3 {
+        assert!((crank[3 + k] + wxp[k]).abs() < 1e-9, "{crank:?}");
+    }
+}
+
+#[test]
+fn jacobian_norm_does_not_overflow_for_huge_finite_entries() {
+    let p = 1e155;
+    let m = mech(&[0], &[1], &[fixed(0, 1, [p, 0.0, 0.0], Y)]);
+    let jac = m.constraint_jacobian().unwrap();
+    let n = jac.norm();
+    assert!(n.is_finite());
+    // Two moment entries of magnitude p dominate: ‖J‖_F ≈ p·√2.
+    assert!((n / (p * std::f64::consts::SQRT_2) - 1.0).abs() < 1e-12);
+    let r = analyze_huge(&m);
+    assert_eq!(r.rank, 6);
+    assert_eq!(r.jacobian_dof, 0);
+    assert!(!r.overconstrained);
+}
+
+#[test]
+fn householder_norm_does_not_overflow() {
+    // ‖J‖_F ≈ 1.27e154 is finite, but squaring the Householder entry
+    // 2 · 9e153 overflows without scaling.
+    let m = mech(&[0], &[1], &[fixed(0, 1, [0.0, 9e153, 0.0], Z)]);
+    let r = analyze_huge(&m);
+    assert_eq!(r.rank, 6);
+    assert_eq!(r.jacobian_dof, 0);
+    assert!(!r.overconstrained);
+
+    // Centroid at the origin: the huge moment arms stay in the Jacobian.
+    let m = mech(
+        &[0],
+        &[1],
+        &[
+            fixed(0, 1, [0.0, 9e153, 0.0], Z),
+            fixed(0, 1, [0.0, -9e153, 0.0], Z),
+        ],
+    );
+    let r = analyze_huge(&m);
+    assert_eq!(r.rank, 6);
+    assert_eq!(r.jacobian_dof, 0);
+    assert_eq!(r.redundant_constraints, 6);
+}
+
+/// The single free motion of body 1 is a rotation about the x axis through
+/// the world origin, for a mechanism of size `span`. In world units the
+/// unit-normalized twist has `|ω| ~ 1 / span`, so the origin velocity is
+/// compared with the motion scale `|ω| · span`, not with 1.
+fn assert_rotation_about_x_through_origin(m: &Mechanism, span: f64) {
+    let motions = m.free_motions().unwrap();
+    assert_eq!(motions.len(), 1);
+    let t = motions[0][&1];
+    let w = norm(&t[..3]);
+    assert!(w > 0.0, "{t:?}");
+    assert!(t[1].abs() < 1e-12 * w && t[2].abs() < 1e-12 * w, "{t:?}");
+    assert!(norm(&t[3..]) < 1e-12 * w * span, "{t:?}");
+}
+
+#[test]
+fn coaxial_hinges_spanning_huge_distance_keep_one_dof() {
+    // Hinges at ±1e155 on the x axis: the centroid is the origin, so the
+    // QR sees moment entries of 1e155 directly.
+    let m = mech(
+        &[0],
+        &[1],
+        &[
+            rev(0, 1, [1e155, 0.0, 0.0], X),
+            rev(0, 1, [-1e155, 0.0, 0.0], X),
+        ],
+    );
+    let r = analyze_huge(&m);
+    assert_eq!(r.rank, 5);
+    assert_eq!(r.jacobian_dof, 1);
+    assert_eq!(r.redundant_constraints, 5);
+    assert_rotation_about_x_through_origin(&m, 1e155);
+}
+
+#[test]
+fn coaxial_hinges_spanning_large_distance_keep_one_dof() {
+    // Hinges 1e11 apart: the centroid shift alone leaves moment arms of
+    // 5e10, which would still drop the unit couple rows from the rank.
+    let m = mech(
+        &[0],
+        &[1],
+        &[rev(0, 1, [0.0; 3], X), rev(0, 1, [1e11, 0.0, 0.0], X)],
+    );
+    let r = analyze_huge(&m);
+    assert_eq!(r.rank, 5);
+    assert_eq!(r.jacobian_dof, 1);
+    assert_eq!(r.redundant_constraints, 5);
+    assert_rotation_about_x_through_origin(&m, 1e11);
+}
+
+#[test]
+fn origins_whose_offsets_overflow_are_rejected() {
+    // Centroid MAX/3: the offset of the -MAX origin overflows.
+    let mut m = mech(&[0], &[1], &[]);
+    for x in [f64::MAX, f64::MAX, -f64::MAX] {
+        m.add_joint(Joint::new(JointKind::Spherical, 0, 1, [x, 0.0, 0.0], X))
+            .unwrap();
+    }
+    assert!(m.constraint_jacobian().is_ok());
+    assert_eq!(m.analyze(), Err(MobilityError::NonFiniteJacobian));
+    assert_eq!(m.free_motions(), Err(MobilityError::NonFiniteJacobian));
+}
+
+#[test]
+fn max_magnitude_origin_with_finite_jacobian_is_analyzed() {
+    // `p × d` = (0, 0, -MAX) stays finite for this axis, so the mechanism is
+    // valid and must not be reported as rank 0.
+    let m = mech(&[0], &[1], &[rev(0, 1, [f64::MAX, f64::MAX, 0.0], X)]);
+    let r = analyze_huge(&m);
+    assert_eq!(r.rank, 5);
+    assert_eq!(r.jacobian_dof, 1);
+    assert_eq!(r.redundant_constraints, 0);
+    let t = m.free_motions().unwrap()[0][&1];
+    assert!(t.iter().all(|x| x.is_finite()), "{t:?}");
+    // Rotation about x through (MAX, MAX, 0): ω ∥ x, v_0 = -ω × p ∥ z.
+    // The sign convention makes the dominant entry v_z positive, which
+    // fixes ω_x negative.
+    assert!(t[0] < 0.0 && t[1] == 0.0 && t[2] == 0.0, "{t:?}");
+    assert!(
+        t[3] == 0.0 && t[4] == 0.0 && (t[5] - 1.0).abs() < 1e-12,
+        "{t:?}"
+    );
+}
+
 #[test]
 fn multiple_grounded_bodies_merge_into_ground() {
     // A revolute between two grounded bodies only adds redundant rows; the

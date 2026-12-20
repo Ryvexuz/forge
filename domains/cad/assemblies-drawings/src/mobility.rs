@@ -17,10 +17,25 @@
 //! `(f = 0, m = d)`. The row applied to the relative twist `T_b - T_a` is
 //! `[m; f]`, so `row · T = f · v + m · ω` (the reciprocal product).
 //!
+//! [`Mechanism::constraint_jacobian`] uses the world origin as the velocity
+//! reference point. The rank and null-space analysis instead works in an
+//! analysis frame: velocities are referred to the centroid `p_ref` of the
+//! joint origins and lengths are measured in units of `L`, the power of two
+//! nearest below the largest joint-origin distance from `p_ref` on any axis
+//! (`L = 1` when all origins coincide). So each joint contributes moment arms
+//! `(p - p_ref) / L` with every component in `[-2, 2]`, and the unknowns are
+//! `[L ω; v_ref]`. A shift of the reference point and a column scaling both
+//! leave the rank unchanged. They keep the moment rows comparable to the
+//! unit force and couple rows wherever the mechanism sits and whatever its
+//! size. The null-space twists are mapped back to the world origin
+//! (`ω = ω' / L`, `v_0 = v_ref - ω × p_ref`) and re-orthonormalized before
+//! [`Mechanism::free_motions`] returns them.
+//!
 //! The numeric rank comes from a column-pivoted Householder QR of `Jᵀ` with a
-//! relative tolerance of `1e-10 · ‖J‖_F`. The trailing columns of the full
-//! orthogonal factor span the null space of `J`, which is returned by
-//! [`Mechanism::free_motions`].
+//! relative tolerance of `1e-10 · ‖J‖_F`. `Jᵀ` is scaled by its largest
+//! entry first and every norm is overflow-safe, so huge but finite entries
+//! cannot overflow the factorization. The trailing columns of the full
+//! orthogonal factor span the null space of `J`.
 //!
 //! Joint axis conventions (the axis is normalized internally):
 //!
@@ -46,7 +61,8 @@ use std::fmt;
 pub type BodyId = u64;
 
 /// Relative rank tolerance: singular values below `RANK_RTOL · ‖J‖_F` count
-/// as zero.
+/// as zero, where `J` is assembled in the analysis frame (see the module
+/// docs).
 pub const RANK_RTOL: f64 = 1e-10;
 
 /// Axes shorter than this are rejected as zero-length.
@@ -70,7 +86,8 @@ pub enum MobilityError {
     /// A joint origin contains NaN/infinite components.
     InvalidOrigin,
     /// The joint geometry produced a non-finite Jacobian entry (for example
-    /// an origin so large that `p × d` overflows).
+    /// an origin so large that `p × d` overflows, or joint origins whose
+    /// offsets from their centroid overflow).
     NonFiniteJacobian,
 }
 
@@ -211,14 +228,10 @@ impl ConstraintJacobian {
         6 * self.bodies.len()
     }
 
-    /// Frobenius norm.
+    /// Frobenius norm, computed without intermediate overflow. Returns
+    /// `inf` only when the norm itself exceeds `f64::MAX`.
     pub fn norm(&self) -> f64 {
-        self.rows
-            .iter()
-            .flatten()
-            .map(|x| x * x)
-            .sum::<f64>()
-            .sqrt()
+        scaled_norm(self.rows.iter().flatten().copied())
     }
 
     /// `J v` for a stacked twist vector of length [`Self::cols`]. Returns
@@ -314,8 +327,20 @@ impl Mechanism {
         Ok(())
     }
 
-    /// Assemble the constraint Jacobian at the current pose.
+    /// Assemble the constraint Jacobian at the current pose, with twists
+    /// referred to the world origin.
     pub fn constraint_jacobian(&self) -> Result<ConstraintJacobian, MobilityError> {
+        self.assemble(&self.canonical_joints(), [0.0; 3], 1.0)
+    }
+
+    /// Assemble the Jacobian with twists referred to the point `reference`
+    /// and lengths measured in units of `length`.
+    fn assemble(
+        &self,
+        joints: &[Joint],
+        reference: [f64; 3],
+        length: f64,
+    ) -> Result<ConstraintJacobian, MobilityError> {
         self.validate()?;
         let free: Vec<BodyId> = self
             .bodies
@@ -331,8 +356,8 @@ impl Mechanism {
         let cols = 6 * free.len();
 
         let mut rows = Vec::new();
-        for joint in self.canonical_joints() {
-            for wrench in constraint_wrenches(&joint) {
+        for joint in joints {
+            for wrench in constraint_wrenches(joint, reference, length) {
                 let mut row = vec![0.0; cols];
                 if let Some(&c) = column_of.get(&joint.b) {
                     row[c..c + 6].copy_from_slice(&wrench);
@@ -351,15 +376,30 @@ impl Mechanism {
         Ok(ConstraintJacobian { bodies: free, rows })
     }
 
-    fn decompose(&self) -> Result<(ConstraintJacobian, usize, Vec<Vec<f64>>), MobilityError> {
-        let jac = self.constraint_jacobian()?;
+    /// Rank and null space of the Jacobian in the analysis frame. The
+    /// world-origin Jacobian must also be finite so that
+    /// [`Self::constraint_jacobian`] and [`Self::free_motions`] agree on
+    /// which mechanisms are valid.
+    fn decompose(&self) -> Result<Decomposition, MobilityError> {
+        let joints = self.canonical_joints();
+        self.assemble(&joints, [0.0; 3], 1.0)?;
+        let (reference, length) = analysis_frame(&joints)?;
+        let jac = self.assemble(&joints, reference, length)?;
         let (rank, null) = rank_and_null_space(&jac);
-        Ok((jac, rank, null))
+        Ok(Decomposition {
+            jac,
+            rank,
+            null,
+            reference,
+            length,
+        })
     }
 
     /// Run the Grübler and Jacobian mobility analysis.
     pub fn analyze(&self) -> Result<MobilityReport, MobilityError> {
-        let (jac, rank, null) = self.decompose()?;
+        let Decomposition {
+            jac, rank, null, ..
+        } = self.decompose()?;
         let coordinates = jac.cols();
         let constraint_rows = jac.rows.len();
         let gruebler_dof = to_i64(coordinates) - to_i64(constraint_rows);
@@ -369,12 +409,13 @@ impl Mechanism {
             .iter()
             .enumerate()
             .filter(|(k, _)| {
-                let block: f64 = null
-                    .iter()
-                    .flat_map(|v| v[6 * k..6 * k + 6].iter())
-                    .map(|x| x * x)
-                    .sum();
-                block.sqrt() > 1e-8
+                // The analysis-frame basis is orthonormal; a body's block is
+                // non-zero exactly when its world-origin twist is.
+                let block = scaled_norm(
+                    null.iter()
+                        .flat_map(|v| v[6 * k..6 * k + 6].iter().copied()),
+                );
+                block > 1e-8
             })
             .map(|(_, &id)| id)
             .collect();
@@ -397,8 +438,14 @@ impl Mechanism {
     /// to its twist `[ωx, ωy, ωz, vx, vy, vz]`; the twist's linear part is
     /// the velocity of the body point at the world origin.
     pub fn free_motions(&self) -> Result<Vec<FreeMotion>, MobilityError> {
-        let (jac, _, null) = self.decompose()?;
-        Ok(null
+        let Decomposition {
+            jac,
+            null,
+            reference,
+            length,
+            ..
+        } = self.decompose()?;
+        Ok(to_world_basis(null, reference, length)
             .into_iter()
             .map(|v| {
                 jac.bodies
@@ -413,6 +460,16 @@ impl Mechanism {
             })
             .collect())
     }
+}
+
+/// Jacobian, rank and null-space basis in the analysis frame
+/// (`reference`, `length`).
+struct Decomposition {
+    jac: ConstraintJacobian,
+    rank: usize,
+    null: Vec<Vec<f64>>,
+    reference: [f64; 3],
+    length: f64,
 }
 
 fn to_i64(n: usize) -> i64 {
@@ -434,6 +491,137 @@ fn normalize(v: [f64; 3]) -> Option<[f64; 3]> {
         return None;
     }
     Some([s[0] / n, s[1] / n, s[2] / n])
+}
+
+/// Euclidean norm without intermediate overflow or underflow: the entries are
+/// divided by the largest magnitude before squaring. NaN propagates.
+fn scaled_norm<I>(xs: I) -> f64
+where
+    I: Iterator<Item = f64> + Clone,
+{
+    let mut m = 0.0_f64;
+    for x in xs.clone() {
+        if x.is_nan() {
+            return f64::NAN;
+        }
+        m = m.max(x.abs());
+    }
+    if m == 0.0 || m.is_infinite() {
+        return m;
+    }
+    m * xs.map(|x| (x / m) * (x / m)).sum::<f64>().sqrt()
+}
+
+/// Mean of the joint origins (the world origin when there are no joints).
+/// Each origin is divided by the count before summing so the mean of finite
+/// origins cannot overflow.
+fn centroid(joints: &[Joint]) -> [f64; 3] {
+    let mut c = [0.0; 3];
+    if joints.is_empty() {
+        return c;
+    }
+    let n = joints.len() as f64;
+    for j in joints {
+        for (ck, pk) in c.iter_mut().zip(j.origin) {
+            *ck += pk / n;
+        }
+    }
+    c
+}
+
+/// Analysis frame: the joint-origin centroid and the power-of-two length
+/// unit `L` with `L <= max|p - centroid| < 2L` (`L = 1` when every origin
+/// coincides with the centroid). Fails if an offset overflows.
+fn analysis_frame(joints: &[Joint]) -> Result<([f64; 3], f64), MobilityError> {
+    let reference = centroid(joints);
+    let mut extent = 0.0_f64;
+    for j in joints {
+        for (o, r) in j.origin.iter().zip(reference) {
+            let d = o - r;
+            if !d.is_finite() {
+                return Err(MobilityError::NonFiniteJacobian);
+            }
+            extent = extent.max(d.abs());
+        }
+    }
+    let length = if extent.is_normal() {
+        // Power of two, so dividing by it is exact.
+        2.0_f64.powi(extent.log2().floor() as i32)
+    } else {
+        1.0
+    };
+    Ok((reference, length))
+}
+
+/// Map an orthonormal basis of analysis-frame twists `[L ω; v_ref]` to an
+/// orthonormal basis of the same motions as world-origin twists
+/// `[ω; v_ref - ω × reference]`.
+///
+/// Each vector is rescaled by positive factors on the way, which keeps its
+/// span the same, so `ω / L` and the moment term `ω × reference` cannot
+/// overflow. The result is then re-orthonormalized (modified Gram–Schmidt,
+/// applied twice) and given the same sign convention as
+/// [`rank_and_null_space`].
+fn to_world_basis(null: Vec<Vec<f64>>, reference: [f64; 3], length: f64) -> Vec<Vec<f64>> {
+    let r = reference.iter().fold(1.0_f64, |acc, c| acc.max(c.abs()));
+    let mut basis: Vec<Vec<f64>> = Vec::with_capacity(null.len());
+    for mut v in null {
+        // ω = ω' / L; entries are at most 1 / L <= 2^1022, so finite.
+        for t in v.as_chunks_mut::<6>().0 {
+            for x in &mut t[..3] {
+                *x /= length;
+            }
+        }
+        let w_max = v
+            .as_chunks::<6>()
+            .0
+            .iter()
+            .flat_map(|t| t[..3].iter())
+            .fold(1.0_f64, |acc, x| acc.max(x.abs()));
+        for t in v.as_chunks_mut::<6>().0 {
+            // Divide by w_max then r: |ω| <= 1 / r, so |ω × reference| <= 2.
+            let w = [t[0] / w_max / r, t[1] / w_max / r, t[2] / w_max / r];
+            let wxp = cross(w, reference);
+            t[0] = w[0];
+            t[1] = w[1];
+            t[2] = w[2];
+            t[3] = t[3] / w_max / r - wxp[0];
+            t[4] = t[4] / w_max / r - wxp[1];
+            t[5] = t[5] / w_max / r - wxp[2];
+        }
+        for _ in 0..2 {
+            for b in &basis {
+                let d: f64 = v.iter().zip(b).map(|(x, y)| x * y).sum();
+                for (x, y) in v.iter_mut().zip(b) {
+                    *x -= d * y;
+                }
+            }
+            let n = scaled_norm(v.iter().copied());
+            if n > 0.0 {
+                for x in &mut v {
+                    *x /= n;
+                }
+            }
+        }
+        basis.push(v);
+    }
+    for v in &mut basis {
+        apply_sign_convention(v);
+    }
+    basis
+}
+
+/// Make the largest-magnitude entry (first on ties) positive.
+fn apply_sign_convention(v: &mut [f64]) {
+    if v.is_empty() {
+        return;
+    }
+    let k = argmax_abs(v);
+    if v[k] < 0.0 {
+        for t in v.iter_mut() {
+            *t = -*t;
+        }
+    }
 }
 
 fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
@@ -483,9 +671,14 @@ fn frame(s: [f64; 3]) -> ([f64; 3], [f64; 3]) {
     (u, w)
 }
 
-/// Constraint wrench rows `[m; f]` of a canonical joint.
-fn constraint_wrenches(joint: &Joint) -> Vec<[f64; 6]> {
-    let p = joint.origin;
+/// Constraint wrench rows `[m; f]` of a canonical joint, with moments taken
+/// about `reference` and lengths in units of `length`.
+fn constraint_wrenches(joint: &Joint, reference: [f64; 3], length: f64) -> Vec<[f64; 6]> {
+    let p = [
+        (joint.origin[0] - reference[0]) / length,
+        (joint.origin[1] - reference[1]) / length,
+        (joint.origin[2] - reference[2]) / length,
+    ];
     let s = joint.axis;
     let (u, w) = frame(s);
     let force = |d: [f64; 3]| {
@@ -532,13 +725,26 @@ fn joint_order(x: &Joint, y: &Joint) -> Ordering {
 /// coordinates and `m` constraint rows): `A P = Q R`. The leading `rank`
 /// columns of `Q` span the row space of `J`; the remaining `n - rank`
 /// columns span its null space.
+///
+/// `A` is divided by its largest-magnitude entry first. Rank and null space
+/// are invariant under that scaling, and with every entry in `[-1, 1]` none
+/// of the norms, Householder vectors or reflections can overflow.
 fn rank_and_null_space(jac: &ConstraintJacobian) -> (usize, Vec<Vec<f64>>) {
     let n = jac.cols();
     let m = jac.rows.len();
-    let tol = RANK_RTOL * jac.norm();
 
     // a[i][j] = J[j][i], stored column-major as Vec of columns for pivoting.
     let mut cols: Vec<Vec<f64>> = jac.rows.clone();
+    let scale = cols
+        .iter()
+        .flatten()
+        .fold(0.0_f64, |acc, x| acc.max(x.abs()));
+    if scale > 0.0 {
+        for x in cols.iter_mut().flatten() {
+            *x /= scale;
+        }
+    }
+    let tol = RANK_RTOL * scaled_norm(cols.iter().flatten().copied());
     // q is n × n, stored as rows.
     let mut q: Vec<Vec<f64>> = (0..n)
         .map(|i| (0..n).map(|j| if i == j { 1.0 } else { 0.0 }).collect())
@@ -550,7 +756,7 @@ fn rank_and_null_space(jac: &ConstraintJacobian) -> (usize, Vec<Vec<f64>>) {
         let mut best = j;
         let mut best_norm = -1.0;
         for (c, col) in cols.iter().enumerate().skip(j) {
-            let norm = col[j..].iter().map(|x| x * x).sum::<f64>().sqrt();
+            let norm = scaled_norm(col[j..].iter().copied());
             if norm > best_norm {
                 best_norm = norm;
                 best = c;
@@ -566,7 +772,7 @@ fn rank_and_null_space(jac: &ConstraintJacobian) -> (usize, Vec<Vec<f64>>) {
         let alpha = if x[0] >= 0.0 { -best_norm } else { best_norm };
         let mut v: Vec<f64> = x.to_vec();
         v[0] -= alpha;
-        let vn = v.iter().map(|t| t * t).sum::<f64>().sqrt();
+        let vn = scaled_norm(v.iter().copied());
         if vn > 0.0 {
             for t in &mut v {
                 *t /= vn;
@@ -590,14 +796,7 @@ fn rank_and_null_space(jac: &ConstraintJacobian) -> (usize, Vec<Vec<f64>>) {
     let null = (rank..n)
         .map(|c| {
             let mut v: Vec<f64> = q.iter().map(|row| row[c]).collect();
-            // Sign convention: the largest-magnitude entry (first on ties) is
-            // positive.
-            let k = argmax_abs(&v);
-            if v[k] < 0.0 {
-                for t in &mut v {
-                    *t = -*t;
-                }
-            }
+            apply_sign_convention(&mut v);
             v
         })
         .collect();
