@@ -15,5 +15,6 @@ pub mod settings;
 pub mod shell;
 pub mod speed_profile;
 pub mod standings;
+pub mod start_grid;
 pub mod track;
 pub mod vec3;
