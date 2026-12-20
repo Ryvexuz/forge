@@ -8,6 +8,7 @@ pub mod graph;
 pub mod image;
 pub mod keyer;
 pub mod lens;
+pub mod lut3d;
 pub mod mask;
 pub mod matte;
 pub mod nodegraph_bridge;
