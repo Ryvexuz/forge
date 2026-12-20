@@ -5,6 +5,7 @@ mod cavity;
 pub mod config;
 pub mod diagnostics;
 pub mod dimensionless;
+pub mod laminar_profiles;
 pub mod lattice_boltzmann;
 pub mod multigrid;
 pub mod riemann_exact;
