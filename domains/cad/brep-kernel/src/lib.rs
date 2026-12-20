@@ -9,3 +9,4 @@ pub mod math;
 pub mod nurbs;
 pub mod occt_native;
 pub mod step;
+pub mod tessellated_props;
