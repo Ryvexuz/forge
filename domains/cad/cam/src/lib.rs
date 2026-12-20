@@ -8,6 +8,7 @@ pub mod fixture;
 pub mod gcode;
 pub mod geometry;
 pub mod post;
+pub mod scallop_height;
 pub mod surfacing;
 pub mod toolpath;
 pub mod trochoidal;
