@@ -8,6 +8,7 @@ pub mod menu;
 pub mod net;
 pub mod race;
 pub mod save;
+pub mod sectors;
 pub mod settings;
 pub mod shell;
 pub mod speed_profile;
