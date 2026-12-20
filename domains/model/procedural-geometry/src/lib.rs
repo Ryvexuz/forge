@@ -9,3 +9,4 @@ pub mod attribute;
 pub mod config;
 pub mod graph;
 pub mod mesh;
+pub mod subdivision;
