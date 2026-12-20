@@ -7,6 +7,7 @@ pub mod grade;
 pub mod graph;
 pub mod image;
 pub mod keyer;
+pub mod lens;
 pub mod mask;
 pub mod matte;
 pub mod nodegraph_bridge;
@@ -28,6 +29,7 @@ pub use image::{
     place_straight_exr_layer,
 };
 pub use keyer::{ChromaKeyParams, apply_chroma_key, chroma_key_pixel};
+pub use lens::{LensError, LensModel, apply_distortion, apply_vignette, remove_distortion};
 pub use mask::{
     BezierVertex, MAX_CONTOUR_VERTICES, MAX_FLATTENED_POINTS, MAX_MASK_DIM, MAX_MASK_PIXELS,
     MAX_RASTER_WORK_OPS, MaskMode, RotoContour, RotoMask, apply_mask, rasterize_roto_mask,
