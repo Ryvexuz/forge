@@ -18,14 +18,9 @@ const POLE_EPS: f64 = 1e-300;
 const BISECT_REL_TOL: f64 = 1e-10;
 /// Hard cap on bisection steps (the bracket halves each step, so this is ample).
 const BISECT_MAX_ITERS: usize = 256;
-/// Largest principal phase step accepted when tracking phase continuously from ω = 0.
-const CONT_MAX_STEP_DEG: f64 = 30.0;
-/// Step-size scale for the continuous-phase walk, in radians of `|q'/q|·Δω`.
-const CONT_STEP_RAD: f64 = 0.2;
-/// Smallest relative step width in the continuous-phase walk.
-const CONT_MIN_REL_STEP: f64 = 1e-13;
-/// Evaluation budget for the continuous-phase walk.
-const CONT_MAX_EVALS: usize = 100_000;
+/// Hard cap on root-isolation bisection steps; f64 has about 2100 binades, so
+/// a bracket reaches adjacent floats well before this.
+const ROOT_BISECT_MAX_ITERS: usize = 4096;
 
 /// Errors from building or evaluating a transfer function.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -162,15 +157,33 @@ impl C64 {
     }
 
     /// Smith's algorithm: avoids overflow/underflow of `|d|²`.
+    ///
+    /// Operands with a component above `f64::MAX / 4` are first scaled by an
+    /// exact 1/4, so neither `d.re + d.im·r` nor the numerator sums (each at
+    /// most twice the largest component) can overflow for finite inputs.
     fn div(self, d: Self) -> Self {
+        let largest = self
+            .re
+            .abs()
+            .max(self.im.abs())
+            .max(d.re.abs())
+            .max(d.im.abs());
+        let (n, d) = if largest > 0.25 * f64::MAX {
+            (
+                Self::new(0.25 * self.re, 0.25 * self.im),
+                Self::new(0.25 * d.re, 0.25 * d.im),
+            )
+        } else {
+            (self, d)
+        };
         if d.re.abs() >= d.im.abs() {
             let r = d.im / d.re;
             let t = d.re + d.im * r;
-            Self::new((self.re + self.im * r) / t, (self.im - self.re * r) / t)
+            Self::new((n.re + n.im * r) / t, (n.im - n.re * r) / t)
         } else {
             let r = d.re / d.im;
             let t = d.re * r + d.im;
-            Self::new((self.re * r + self.im) / t, (self.im * r - self.re) / t)
+            Self::new((n.re * r + n.im) / t, (n.im * r - n.re) / t)
         }
     }
 }
@@ -245,85 +258,139 @@ fn split_origin_roots(coeffs: &[f64]) -> (usize, &[f64]) {
     (coeffs.len() - keep, &coeffs[..keep])
 }
 
-/// Continuous change of `arg q(jω)` in degrees as ω moves from 0 to `target`.
-///
-/// Steps outward from ω = 0 with a step no larger than
-/// `CONT_STEP_RAD / |q'(jω) / q(jω)|`. Since `q'/q = Σ 1/(s - rᵢ)`, this keeps
-/// each step short relative to the distance to the nearest root, so a fast
-/// phase swing (e.g. a lightly damped pair) is walked through rather than
-/// aliased by ±360°. A step whose principal change exceeds `CONT_MAX_STEP_DEG`
-/// is halved and retried. The walk is bounded by `CONT_MAX_EVALS` and a
-/// minimum relative step, so it always terminates deterministically.
-fn arg_change_from_zero(q: &[f64], target: f64) -> Result<f64, FreqError> {
-    let width = target.abs();
-    if width == 0.0 {
-        return Ok(0.0);
+/// Horner evaluation of a real polynomial with coefficients in ascending powers.
+fn horner_asc(coeffs: &[f64], x: f64) -> f64 {
+    coeffs.iter().rev().fold(0.0, |acc, &c| acc * x + c)
+}
+
+/// Bisects a strict sign change of `p` on `[lo, hi]` (`flo = p(lo)`) down to
+/// adjacent floating-point values. Always terminates: the bracket shrinks every
+/// step and the loop stops once the midpoint is no longer strictly inside.
+fn bisect_root(p: &[f64], mut lo: f64, mut hi: f64, mut flo: f64) -> f64 {
+    for _ in 0..ROOT_BISECT_MAX_ITERS {
+        let m = lo + 0.5 * (hi - lo);
+        if m <= lo || m >= hi {
+            break;
+        }
+        let fm = horner_asc(p, m);
+        if fm == 0.0 {
+            return m;
+        }
+        if (fm < 0.0) == (flo < 0.0) {
+            lo = m;
+            flo = fm;
+        } else {
+            hi = m;
+        }
     }
-    let dir = target.signum();
-    let dq: Vec<f64> = {
-        let deg = q.len().saturating_sub(1);
-        q.iter()
-            .take(deg)
-            .enumerate()
-            .map(|(i, &c)| c * (deg - i) as f64)
-            .collect()
-    };
-    // Returns (principal arg in degrees, |q'/q|) at ω = dir·x.
-    let probe = |x: f64| -> Result<(f64, f64), FreqError> {
-        let s = C64::new(0.0, dir * x);
-        let v = horner(q, s);
-        let dv = horner(&dq, s);
-        if !v.is_finite() || !dv.is_finite() {
+    lo + 0.5 * (hi - lo)
+}
+
+/// Sign-changing real roots of `p` (ascending coefficients) in the open
+/// interval `(a, b)`, in increasing order.
+///
+/// The real roots of `p'` split `[a, b]` into intervals on which `p` is
+/// monotone, so each holds at most one root, found by bisection on a sign
+/// change. The derivative's roots are found the same way, recursing on the
+/// degree. Coefficients are normalised to a unit maximum at every level so the
+/// derivative cannot overflow. A root that `p` only touches (even multiplicity)
+/// is reported only if `p` evaluates to exactly zero there; missing it is
+/// harmless for quadrant counting because the sign does not change.
+fn real_roots_in(p: &[f64], a: f64, b: f64) -> Result<Vec<f64>, FreqError> {
+    let len = p.iter().rposition(|&c| c != 0.0).map_or(0, |i| i + 1);
+    if len <= 1 {
+        return Ok(Vec::new());
+    }
+    let scale = p[..len].iter().fold(0.0_f64, |m, c| m.max(c.abs()));
+    let p: Vec<f64> = p[..len].iter().map(|c| c / scale).collect();
+    let dp: Vec<f64> = p[1..]
+        .iter()
+        .enumerate()
+        .map(|(i, &c)| c * (i + 1) as f64)
+        .collect();
+    let mut knots = vec![a];
+    knots.extend(real_roots_in(&dp, a, b)?);
+    knots.push(b);
+    let last = knots.len() - 1;
+    let mut roots = Vec::new();
+    let mut lo = a;
+    let mut flo = horner_asc(&p, a);
+    for (idx, &hi) in knots.iter().enumerate().skip(1) {
+        let fhi = horner_asc(&p, hi);
+        if flo.is_nan() || fhi.is_nan() {
             return Err(FreqError::NonFinite);
         }
-        let mag = v.abs();
-        let rate = if mag > 0.0 {
-            dv.abs() / mag
-        } else {
-            f64::INFINITY
-        };
-        Ok((v.im.atan2(v.re).to_degrees(), rate))
-    };
-    let min_step = CONT_MIN_REL_STEP * width;
-    let step_for = |rate: f64| -> f64 {
-        if rate > 0.0 {
-            (CONT_STEP_RAD / rate).max(min_step)
-        } else {
-            width
+        if flo != 0.0 && fhi != 0.0 && (flo < 0.0) != (fhi < 0.0) {
+            roots.push(bisect_root(&p, lo, hi, flo));
         }
-    };
-    let (mut arg_prev, rate0) = probe(0.0)?;
-    let mut x = 0.0_f64;
-    let mut h = step_for(rate0).min(width);
-    let mut total = 0.0;
-    let mut evals = 0usize;
-    while x < width {
-        let last_resort = evals >= CONT_MAX_EVALS;
-        let x_next = if last_resort {
-            width
-        } else {
-            (x + h).min(width)
-        };
-        let (arg_next, rate_next) = probe(x_next)?;
-        evals += 1;
-        let d = wrap180(arg_next - arg_prev);
-        if d.abs() > CONT_MAX_STEP_DEG && h > min_step && !last_resort {
-            h = (0.5 * h).max(min_step);
-            continue;
+        if fhi == 0.0 && idx < last {
+            roots.push(hi);
         }
-        total += d;
-        arg_prev = arg_next;
-        let taken = x_next - x;
-        x = x_next;
-        h = step_for(rate_next).min(2.0 * taken.max(min_step));
+        lo = hi;
+        flo = fhi;
     }
-    Ok(total)
+    Ok(roots)
+}
+
+/// Continuous change of `arg q(jω)` in degrees as ω moves from 0 to `target`.
+///
+/// Writes `q(jx) = R(x) + j·x·J(x)` with real polynomials `R` and `J` and finds
+/// every real root of `R` and `J` in `(0, |target|)`. Between consecutive roots
+/// both signs are fixed, so `q(jx)` stays inside one quadrant; sampling `arg q`
+/// at the midpoint of every such interval (plus both ends) therefore gives
+/// consecutive samples that differ by less than 180°, and summing their
+/// wrapped differences is exact regardless of how sharp or how many the phase
+/// swings are. No step-size heuristic is involved, so lightly damped or
+/// clustered resonances cannot alias the result by ±360°.
+///
+/// For negative `target`, `q(-jx) = conj(q(jx))` (real coefficients), so the
+/// change is the negation of the change up to `|target|`.
+fn arg_change_from_zero(q: &[f64], target: f64) -> Result<f64, FreqError> {
+    let width = target.abs();
+    if width == 0.0 || q.len() <= 1 {
+        return Ok(0.0);
+    }
+    // q(jx) = Σ c_k j^k x^k with j^k cycling 1, j, -1, -j.
+    let mut re_poly = vec![0.0; q.len()];
+    let mut im_poly = vec![0.0; q.len()];
+    for (k, &c) in q.iter().rev().enumerate() {
+        let signed = if (k / 2) % 2 == 0 { c } else { -c };
+        if k % 2 == 0 {
+            re_poly[k] = signed;
+        } else {
+            im_poly[k - 1] = signed;
+        }
+    }
+    let mut knots = real_roots_in(&re_poly, 0.0, width)?;
+    knots.extend(real_roots_in(&im_poly, 0.0, width)?);
+    knots.sort_by(f64::total_cmp);
+    knots.dedup();
+    let arg_at = |x: f64| -> Result<f64, FreqError> {
+        let v = horner(q, C64::new(0.0, x));
+        if !v.is_finite() {
+            return Err(FreqError::NonFinite);
+        }
+        Ok(v.im.atan2(v.re).to_degrees())
+    };
+    let mut prev_knot = 0.0_f64;
+    let mut prev_arg = arg_at(0.0)?;
+    let mut total = 0.0;
+    for &k in knots.iter().chain(std::iter::once(&width)) {
+        let mid = prev_knot + 0.5 * (k - prev_knot);
+        let arg_mid = arg_at(mid)?;
+        total += wrap180(arg_mid - prev_arg);
+        prev_arg = arg_mid;
+        prev_knot = k;
+    }
+    total += wrap180(arg_at(width)? - prev_arg);
+    Ok(if target < 0.0 { -total } else { total })
 }
 
 /// Phase of `H(jω)` in degrees, continuous in ω from ω = 0⁺.
 ///
 /// Uses `H(s) = s^(kn-kd) · qn(s)/qd(s)`: the origin roots contribute
-/// `±90°·(kn-kd)`, a negative `qn(0)/qd(0)` contributes -180°, and the rest is
+/// `±90°·(kn-kd)`, opposite signs of `qn(0)` and `qd(0)` contribute -180°
+/// (compared sign-by-sign: the ratio can underflow to `-0.0`), and the rest is
 /// the continuous phase change of `qn` minus that of `qd` from ω = 0.
 fn continuous_phase(tf: &TransferFn, omega: f64) -> Result<f64, FreqError> {
     let (kn, qn) = split_origin_roots(&tf.num);
@@ -331,7 +398,7 @@ fn continuous_phase(tf: &TransferFn, omega: f64) -> Result<f64, FreqError> {
     let quarter = if omega < 0.0 { -90.0 } else { 90.0 };
     let mut phase = quarter * (kn as f64 - kd as f64);
     if let (Some(&n0), Some(&d0)) = (qn.last(), qd.last())
-        && n0 / d0 < 0.0
+        && (n0 < 0.0) != (d0 < 0.0)
     {
         phase -= 180.0;
     }

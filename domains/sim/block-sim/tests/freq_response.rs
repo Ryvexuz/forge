@@ -403,3 +403,126 @@ fn margins_found_when_sweep_starts_above_low_frequency_region() {
     // Gain crossover (≈ 0.749) lies below the range.
     assert_eq!(m.gain_crossover, None);
 }
+
+// ---- HR-G2607 regression tests ----
+
+/// Continuous phase (degrees) of `1 / (s² + 2ζωₙ s + ωₙ²)` at `omega`, measured
+/// from ω = 0: `-atan2(2ζωₙω, ωₙ² - ω²)`. Valid for either sign of ζ.
+fn pair_phase(zeta: f64, wn: f64, omega: f64) -> f64 {
+    -(2.0 * zeta * wn * omega)
+        .atan2(wn * wn - omega * omega)
+        .to_degrees()
+}
+
+/// Descending coefficients of the product of two polynomials.
+fn poly_mul(a: &[f64], b: &[f64]) -> Vec<f64> {
+    let mut out = vec![0.0; a.len() + b.len() - 1];
+    for (i, &x) in a.iter().enumerate() {
+        for (j, &y) in b.iter().enumerate() {
+            out[i + j] += x * y;
+        }
+    }
+    out
+}
+
+fn pair(zeta: f64, wn: f64) -> Vec<f64> {
+    vec![1.0, 2.0 * zeta * wn, wn * wn]
+}
+
+#[test]
+fn cascaded_lightly_damped_pairs_first_point_is_not_wrapped_by_360() {
+    for zeta in [0.04, 0.01, 1e-4] {
+        let den = poly_mul(&pair(zeta, 1.0), &pair(zeta, 1.0));
+        let t = tf(&[1.0], &den);
+        for omega in [2.0, 5.0, 10.0] {
+            let expected = 2.0 * pair_phase(zeta, 1.0, omega);
+            assert!(expected < -340.0);
+            assert_close(point(&t, omega).phase_deg, expected, 1e-9);
+        }
+    }
+}
+
+#[test]
+fn reviewer_reported_cascade_values() {
+    let t = tf(&[1.0], &poly_mul(&pair(0.04, 1.0), &pair(0.04, 1.0)));
+    assert_close(point(&t, 2.0).phase_deg, -353.894_2, 1e-4);
+    let t = tf(&[1.0], &poly_mul(&pair(0.01, 1.0), &pair(0.01, 1.0)));
+    assert_close(point(&t, 2.0).phase_deg, -358.472_2, 1e-4);
+    let t = tf(&[1.0], &poly_mul(&pair(0.01, 1.0), &pair(0.01, 1.1)));
+    assert_close(point(&t, 2.0).phase_deg, -358.332_6, 1e-4);
+}
+
+#[test]
+fn closely_spaced_lightly_damped_modes_sweep_starting_above_resonance() {
+    let (z, w1, w2) = (0.01, 1.0, 1.1);
+    let t = tf(&[1.0], &poly_mul(&pair(z, w1), &pair(z, w2)));
+    let omegas = logspace(2.0, 100.0, 40).unwrap();
+    for p in bode(&t, &omegas).unwrap() {
+        let expected = pair_phase(z, w1, p.omega) + pair_phase(z, w2, p.omega);
+        assert_close(p.phase_deg, expected, 1e-9);
+    }
+}
+
+#[test]
+fn non_minimum_phase_cascade_first_point_is_on_true_branch() {
+    // 1/(s² - 0.02 s + 1)²: unstable pair, phase climbs towards +360°.
+    let t = tf(&[1.0], &poly_mul(&pair(-0.01, 1.0), &pair(-0.01, 1.0)));
+    for omega in [2.0, 5.0, 10.0] {
+        let expected = 2.0 * pair_phase(-0.01, 1.0, omega);
+        assert!(expected > 340.0);
+        assert_close(point(&t, omega).phase_deg, expected, 1e-9);
+    }
+}
+
+#[test]
+fn three_cascaded_resonances_match_per_factor_phase_everywhere() {
+    let modes = [(0.005, 1.0), (0.002, 1.05), (0.01, 3.0)];
+    let den = modes
+        .iter()
+        .fold(vec![1.0], |acc, &(z, w)| poly_mul(&acc, &pair(z, w)));
+    let t = tf(&[1.0], &den);
+    for omega in [0.5, 1.02, 1.5, 2.9, 3.5, 20.0] {
+        let expected: f64 = modes.iter().map(|&(z, w)| pair_phase(z, w, omega)).sum();
+        assert_close(point(&t, omega).phase_deg, expected, 1e-9);
+    }
+}
+
+#[test]
+fn margins_with_sweep_starting_above_two_resonances() {
+    // Phase is already near -360° at ω = 2, so there is no -180° crossing above it.
+    let t = tf(&[1.0], &poly_mul(&pair(0.01, 1.0), &pair(0.01, 1.0)));
+    let m = margins(&t, 2.0, 100.0, 200).unwrap();
+    assert_eq!(m.phase_crossover, None);
+    assert_eq!(m.gain_margin_db, None);
+}
+
+#[test]
+fn sign_offset_survives_underflowing_dc_ratio() {
+    // qn(0)/qd(0) = 1e-200 / -1e160 underflows to -0.0, but the signs differ.
+    let t = tf(&[1e-100, 1e-200], &[1e-100, -1e160]);
+    let p = point(&t, 1.0);
+    assert!(p.mag_db.is_finite());
+    assert_close(p.mag_db, -5200.0, 1e-6);
+    assert_close(p.phase_deg, -90.0, 1e-9);
+}
+
+#[test]
+fn division_near_f64_max_does_not_silently_return_zero() {
+    let t = tf(&[1.5e308], &[1.5e308, 1.5e308]);
+    let (re, im) = eval(&t, 1.0).unwrap();
+    assert_close(re, 0.5, 1e-15);
+    assert_close(im, -0.5, 1e-15);
+    let p = point(&t, 1.0);
+    assert_close(p.mag_db, -3.010_299_956_639_812, 1e-12);
+    assert_close(p.phase_deg, -45.0, 1e-12);
+}
+
+#[test]
+fn division_near_f64_max_with_dominant_imaginary_denominator() {
+    // d = 1e308 + 1.5e308 j: Smith's t = d.re·r + d.im would overflow unscaled.
+    // H = 1.5 / (1 + 1.5 j) = 1.5 (1 - 1.5 j) / 3.25.
+    let t = tf(&[1.5e308], &[1.5e308, 1e308]);
+    let (re, im) = eval(&t, 1.0).unwrap();
+    assert_close(re, 1.5 / 3.25, 1e-15);
+    assert_close(im, -2.25 / 3.25, 1e-15);
+}
