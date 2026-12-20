@@ -16,6 +16,7 @@ pub mod scopes;
 pub mod secondary;
 pub mod tracker;
 pub mod video_pipeline;
+pub mod white_balance;
 
 pub use color::{ColorPipeline, ColorPipelineBackend, ColorPipelineSpec};
 pub use config::{CompositorConfig, ConfigError};
