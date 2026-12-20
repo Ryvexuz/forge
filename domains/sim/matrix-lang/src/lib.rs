@@ -5,6 +5,7 @@ mod document;
 pub mod dsp;
 pub mod eval;
 pub mod matrix;
+pub mod poly;
 
 pub use config::{ConfigError, MatrixLangConfig};
 pub use document::{MAX_INPUT_NAME_BYTES, NotebookDocument, Plot, TUTORIAL};

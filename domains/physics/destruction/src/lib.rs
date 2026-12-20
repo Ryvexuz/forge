@@ -6,6 +6,7 @@
 pub mod config;
 pub mod handoff;
 pub mod joints;
+pub mod mass_props;
 pub mod settle;
 pub mod support_graph;
 pub mod voronoi;

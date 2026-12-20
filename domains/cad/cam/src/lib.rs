@@ -8,6 +8,7 @@ pub mod geometry;
 pub mod post;
 pub mod surfacing;
 pub mod toolpath;
+pub mod trochoidal;
 
 pub use backplot::{BackplotConfig, BackplotReport, simulate_and_verify_gcode};
 pub use brep_cam::{

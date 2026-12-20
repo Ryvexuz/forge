@@ -4,6 +4,7 @@ pub mod cst;
 pub mod digest;
 pub mod edit;
 pub mod error;
+pub mod fuzzy;
 pub mod highlight;
 pub mod indent_detect;
 pub mod json;

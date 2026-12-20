@@ -9,6 +9,7 @@ pub mod error;
 pub mod fallback;
 pub mod ffi;
 pub mod font;
+pub mod hyphenate;
 pub mod image;
 pub mod layout;
 pub mod raster;

@@ -7,6 +7,7 @@ pub mod joule;
 mod msh_study;
 pub mod solver;
 mod thermal_box;
+pub mod thermal_network;
 mod thermo_elastic;
 
 pub use joule::{

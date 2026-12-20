@@ -8,6 +8,7 @@ pub mod error;
 pub mod hlr;
 pub mod interference;
 pub mod math;
+pub mod mobility;
 pub mod regenerated;
 pub mod sheet_frame;
 pub mod solver;
