@@ -561,8 +561,11 @@ fn analysis_frame(joints: &[Joint]) -> Result<([f64; 3], f64), MobilityError> {
         }
     }
     let length = if extent > 1.0 {
-        // Power of two, so dividing by it is exact.
-        2.0_f64.powi(extent.log2().floor() as i32)
+        // Power of two, so dividing by it is exact. Keeping only the
+        // exponent bits of the finite, normal `extent` gives exactly
+        // `2^floor(log2 extent) <= 2^1023`; `log2()` would round up to
+        // `1024` near `f64::MAX` and overflow to infinity.
+        f64::from_bits(extent.to_bits() & 0x7ff0_0000_0000_0000)
     } else {
         1.0
     };
@@ -593,18 +596,26 @@ fn to_world_basis(null: Vec<Vec<f64>>, reference: [f64; 3], length: f64) -> Vec<
             .0
             .iter()
             .flat_map(|t| t[..3].iter())
-            .fold(1.0_f64, |acc, x| acc.max(x.abs()));
+            .fold(0.0_f64, |acc, x| acc.max(x.abs()));
+        // Shrink only when `w_max · r > 1`, dividing by w_max then r so that
+        // |ω| <= 1 / r and |ω × reference| <= 2. Shrinking a vector whose ω
+        // is already at most 1 / r would push it to ~1 / r^2 and underflow.
+        let shrink = w_max > 1.0 / r;
         for t in v.as_chunks_mut::<6>().0 {
-            // Divide by w_max then r: |ω| <= 1 / r, so |ω × reference| <= 2.
-            let w = [t[0] / w_max / r, t[1] / w_max / r, t[2] / w_max / r];
-            let wxp = cross(w, reference);
-            t[0] = w[0];
-            t[1] = w[1];
-            t[2] = w[2];
-            t[3] = t[3] / w_max / r - wxp[0];
-            t[4] = t[4] / w_max / r - wxp[1];
-            t[5] = t[5] / w_max / r - wxp[2];
+            if shrink {
+                for x in t.iter_mut() {
+                    *x = *x / w_max / r;
+                }
+            }
+            let wxp = cross([t[0], t[1], t[2]], reference);
+            t[3] -= wxp[0];
+            t[4] -= wxp[1];
+            t[5] -= wxp[2];
         }
+        // Normalize first: after shrinking, a translation-heavy vector can
+        // have norm ~1 / r, and projecting before normalizing would
+        // underflow the `d * b` terms (~1 / r^2) and cancel it to zero.
+        normalize_in_place(&mut v);
         for _ in 0..2 {
             for b in &basis {
                 let d: f64 = v.iter().zip(b).map(|(x, y)| x * y).sum();
@@ -612,12 +623,7 @@ fn to_world_basis(null: Vec<Vec<f64>>, reference: [f64; 3], length: f64) -> Vec<
                     *x -= d * y;
                 }
             }
-            let n = scaled_norm(v.iter().copied());
-            if n > 0.0 {
-                for x in &mut v {
-                    *x /= n;
-                }
-            }
+            normalize_in_place(&mut v);
         }
         basis.push(v);
     }
@@ -625,6 +631,16 @@ fn to_world_basis(null: Vec<Vec<f64>>, reference: [f64; 3], length: f64) -> Vec<
         apply_sign_convention(v);
     }
     basis
+}
+
+/// Scale `v` to unit Euclidean norm (left unchanged if it is zero).
+fn normalize_in_place(v: &mut [f64]) {
+    let n = scaled_norm(v.iter().copied());
+    if n > 0.0 {
+        for x in v {
+            *x /= n;
+        }
+    }
 }
 
 /// Make the largest-magnitude entry (first on ties) positive.

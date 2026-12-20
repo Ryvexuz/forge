@@ -97,8 +97,14 @@ fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
     ]
 }
 
+/// Euclidean norm, scaled by the largest entry so tiny entries do not
+/// underflow when squared.
 fn norm(v: &[f64]) -> f64 {
-    v.iter().map(|x| x * x).sum::<f64>().sqrt()
+    let m = v.iter().fold(0.0_f64, |a, x| a.max(x.abs()));
+    if m == 0.0 {
+        return 0.0;
+    }
+    m * v.iter().map(|x| (x / m) * (x / m)).sum::<f64>().sqrt()
 }
 
 // ---------------------------------------------------------------- mechanisms
@@ -824,6 +830,111 @@ fn max_magnitude_origin_with_finite_jacobian_is_analyzed() {
         t[3] == 0.0 && t[4] == 0.0 && (t[5] - 1.0).abs() < 1e-12,
         "{t:?}"
     );
+}
+
+fn sph(a: BodyId, b: BodyId, origin: [f64; 3], axis: [f64; 3]) -> Joint {
+    Joint::new(JointKind::Spherical, a, b, origin, axis)
+}
+
+#[test]
+fn spherical_pair_spanning_max_extent_keeps_spin_about_their_line() {
+    // Extent `MAX`: `MAX.log2()` rounds up to 1024, so a log2-derived length
+    // unit overflows to infinity and zeroes every moment arm.
+    let m = mech(
+        &[0],
+        &[1],
+        &[
+            sph(0, 1, [f64::MAX, 0.0, 0.0], X),
+            sph(0, 1, [-f64::MAX, 0.0, 0.0], X),
+        ],
+    );
+    let r = analyze_huge(&m);
+    assert_eq!(r.rank, 5);
+    assert_eq!(r.jacobian_dof, 1);
+    assert_eq!(r.redundant_constraints, 1);
+    assert_rotation_about_x_through_origin(&m, f64::MAX);
+}
+
+#[test]
+fn parallel_hinges_spanning_max_extent_are_rigid() {
+    let m = mech(
+        &[0],
+        &[1],
+        &[
+            rev(0, 1, [f64::MAX, f64::MAX, 0.0], X),
+            rev(0, 1, [-f64::MAX, -f64::MAX, 0.0], X),
+        ],
+    );
+    let r = analyze_huge(&m);
+    assert_eq!(r.rank, 6);
+    assert_eq!(r.jacobian_dof, 0);
+    assert_eq!(r.redundant_constraints, 4);
+    assert!(m.free_motions().unwrap().is_empty());
+}
+
+/// Each free-motion vector, stacked over the Jacobian bodies, has unit norm
+/// and the vectors are mutually orthogonal.
+fn assert_unit_orthonormal(m: &Mechanism, dof: usize) {
+    let jac = m.constraint_jacobian().unwrap();
+    let motions = m.free_motions().unwrap();
+    assert_eq!(motions.len(), dof);
+    let stacked: Vec<Vec<f64>> = motions
+        .iter()
+        .map(|fm| {
+            jac.bodies
+                .iter()
+                .flat_map(|id| fm[id].iter().copied())
+                .collect()
+        })
+        .collect();
+    for (i, a) in stacked.iter().enumerate() {
+        assert!((norm(a) - 1.0).abs() < 1e-12, "vector {i} norm {}", norm(a));
+        for b in &stacked[..i] {
+            let d: f64 = a.iter().zip(b).map(|(x, y)| x * y).sum();
+            assert!(d.abs() < 1e-12, "vector {i} not orthogonal: {d}");
+        }
+    }
+}
+
+#[test]
+fn far_fixed_joint_with_free_body_keeps_unit_basis() {
+    // r = 1e200: translation-only vectors have norm ~1e-200 before
+    // normalization, and their squares underflow.
+    let m = mech(&[0], &[1, 2], &[fixed(0, 1, [1e200, 0.0, 0.0], Z)]);
+    let r = analyze_huge(&m);
+    assert_eq!(r.rank, 6);
+    assert_eq!(r.jacobian_dof, 6);
+    assert_eq!(r.underconstrained_bodies, vec![2]);
+    assert_unit_orthonormal(&m, 6);
+}
+
+#[test]
+fn max_planar_joint_with_free_body_keeps_unit_basis() {
+    let m = mech(
+        &[0],
+        &[1, 2],
+        &[Joint::new(JointKind::Planar, 0, 1, [f64::MAX, 0.0, 0.0], X)],
+    );
+    let r = analyze_huge(&m);
+    assert_eq!(r.rank, 3);
+    assert_eq!(r.jacobian_dof, 9);
+    assert_unit_orthonormal(&m, 9);
+}
+
+#[test]
+fn spherical_joints_at_max_and_origin_keep_unit_basis() {
+    let m = mech(
+        &[0],
+        &[1, 2],
+        &[
+            sph(0, 1, [f64::MAX, 0.0, 0.0], X),
+            sph(0, 2, [0.0, 0.0, 0.0], X),
+        ],
+    );
+    let r = analyze_huge(&m);
+    assert_eq!(r.rank, 6);
+    assert_eq!(r.jacobian_dof, 6);
+    assert_unit_orthonormal(&m, 6);
 }
 
 #[test]
