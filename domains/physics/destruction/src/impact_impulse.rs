@@ -277,7 +277,9 @@ fn validate_contact(c: &Contact) -> Result<(), ImpactError> {
 }
 
 fn check_unit(v: [f64; 3]) -> Result<(), ImpactError> {
-    if (norm(v) - 1.0).abs() > UNIT_TOLERANCE {
+    // A `NaN` norm (e.g. from a `NaN` component) compares false both ways, so reject it explicitly.
+    let err = (norm(v) - 1.0).abs();
+    if err.is_nan() || err > UNIT_TOLERANCE {
         return Err(ImpactError::NonUnitNormal);
     }
     Ok(())
@@ -355,7 +357,7 @@ fn norm(a: [f64; 3]) -> f64 {
     if m == 0.0 || !m.is_finite() {
         return m;
     }
-    let s = scale(a, 1.0 / m);
+    let s = div_scalar(a, m);
     m * dot(s, s).sqrt()
 }
 
@@ -368,7 +370,7 @@ fn unit_and_length(a: [f64; 3]) -> Result<Option<([f64; 3], f64)>, ImpactError> 
     if m == 0.0 {
         return Ok(None);
     }
-    let s = scale(a, 1.0 / m);
+    let s = div_scalar(a, m);
     let scaled_len = dot(s, s).sqrt();
     let len = m * scaled_len;
     if !len.is_finite() {
@@ -377,10 +379,56 @@ fn unit_and_length(a: [f64; 3]) -> Result<Option<([f64; 3], f64)>, ImpactError> 
     Ok(Some((scale(s, 1.0 / scaled_len), len)))
 }
 
+/// Component-wise division. Unlike `scale(a, 1.0 / m)`, this stays in `[-1, 1]` when `m` is the
+/// max component and subnormal (where `1.0 / m` would overflow to infinity and `0 * inf = NaN`).
+fn div_scalar(a: [f64; 3], m: f64) -> [f64; 3] {
+    [a[0] / m, a[1] / m, a[2] / m]
+}
+
 fn max_abs(a: [f64; 3]) -> f64 {
     a[0].abs().max(a[1].abs()).max(a[2].abs())
 }
 
 fn mat_vec(m: &[[f64; 3]; 3], v: [f64; 3]) -> [f64; 3] {
     [dot(m[0], v), dot(m[1], v), dot(m[2], v)]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // HR-G2604-R2: subnormal vectors must not overflow `1.0 / max` into `NaN`.
+    #[test]
+    fn norm_of_subnormal_vectors_is_finite() {
+        assert_eq!(norm([1e-320, 0.0, 0.0]), 1e-320);
+        assert_eq!(norm([5e-309, 0.0, 0.0]), 5e-309);
+        let n = norm([1e-320, 1e-320, 1e-320]);
+        assert!(n.is_finite() && n > 1e-320 && n < 2e-320, "{n:e}");
+    }
+
+    #[test]
+    fn unit_and_length_handles_subnormals() {
+        assert_eq!(
+            unit_and_length([1e-320, 0.0, 0.0]),
+            Ok(Some(([1.0, 0.0, 0.0], 1e-320)))
+        );
+        let (u, len) = unit_and_length([1e-320, 1e-320, 1e-320]).unwrap().unwrap();
+        assert!(len.is_finite() && len > 0.0);
+        assert!((norm(u) - 1.0).abs() < 1e-12, "{u:?}");
+    }
+
+    // HR-G2604-R2: a `NaN` norm fails the unit check closed instead of passing it.
+    #[test]
+    fn check_unit_rejects_nan_and_subnormal() {
+        assert_eq!(
+            check_unit([f64::NAN, 1.0, 0.0]),
+            Err(ImpactError::NonUnitNormal)
+        );
+        assert_eq!(check_unit([f64::NAN; 3]), Err(ImpactError::NonUnitNormal));
+        assert_eq!(
+            check_unit([1e-320, 0.0, 0.0]),
+            Err(ImpactError::NonUnitNormal)
+        );
+        assert_eq!(check_unit([0.0, 1.0, 0.0]), Ok(()));
+    }
 }

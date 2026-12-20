@@ -758,6 +758,68 @@ fn effective_mass_along_rejects_non_positive() {
     );
 }
 
+// HR-G2604-R2 blocker: subnormal normals must be rejected. Scaling by `1.0 / max` overflowed to
+// infinity for subnormal components, turning zero components into `NaN` and letting the unit
+// check pass.
+#[test]
+fn subnormal_normal_is_rejected() {
+    let a = point_mass(1.0, [1.0, 0.0, 0.0]);
+    for normal in [
+        [1e-320, 0.0, 0.0],
+        [5e-309, 0.0, 0.0],
+        [0.0, -1e-320, 0.0],
+        [1e-320, 1e-320, 1e-320],
+        [f64::MIN_POSITIVE / 2.0, 0.0, 0.0],
+    ] {
+        let c = centered(normal, 0.0, 0.0);
+        assert_eq!(
+            resolve(&a, &wall(), &c),
+            Err(ImpactError::NonUnitNormal),
+            "resolve with normal {normal:?}"
+        );
+        assert_eq!(
+            effective_mass_along(&point_mass(1.0, ZERO3), &wall(), &c, normal),
+            Err(ImpactError::NonUnitNormal),
+            "effective_mass_along with direction {normal:?}"
+        );
+    }
+}
+
+// HR-G2604-R2 blocker: a `NaN` direction component is rejected (as non-finite input, ahead of
+// the unit check; the unit check itself also fails closed on `NaN`, see the module unit tests).
+#[test]
+fn nan_direction_component_is_rejected() {
+    let c = centered([1.0, 0.0, 0.0], 0.0, 0.0);
+    assert_eq!(
+        effective_mass_along(&point_mass(1.0, ZERO3), &wall(), &c, [f64::NAN, 1.0, 0.0]),
+        Err(ImpactError::NonFinite)
+    );
+}
+
+// HR-G2604-R2 blocker: a subnormal (nonzero) slip still gets a finite direction and length, so
+// friction resolves it instead of failing with `NonFinite`.
+#[test]
+fn subnormal_slip_sticks() {
+    for slip in [1e-320, 5e-309] {
+        let a = point_mass(1.0, [slip, 1.0, 0.0]);
+        let r = resolve(&a, &wall(), &centered([0.0, 1.0, 0.0], 0.0, 0.5)).unwrap();
+        assert_close(r.normal_impulse, 1.0, EPS, "j");
+        // Under the cap, so friction exactly cancels the subnormal slip.
+        assert_eq!(
+            r.tangent_impulse,
+            [slip, 0.0, 0.0],
+            "tangent impulse for {slip:e}"
+        );
+        assert_eq!(r.delta_v_a, [-slip, -1.0, 0.0], "delta_v_a for {slip:e}");
+    }
+    // Subnormal in every tangential component (normal along z).
+    let s = 1e-320;
+    let a = point_mass(1.0, [s, s, 1.0]);
+    let r = resolve(&a, &wall(), &centered([0.0, 0.0, 1.0], 0.0, 0.5)).unwrap();
+    assert!(r.tangent_impulse[0] > 0.0 && r.tangent_impulse[1] > 0.0);
+    assert_vec_close(r.delta_v_a, [0.0, 0.0, -1.0], EPS, "delta_v_a");
+}
+
 #[test]
 fn non_unit_normal_is_rejected() {
     let a = point_mass(1.0, [1.0, 0.0, 0.0]);
