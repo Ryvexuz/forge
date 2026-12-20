@@ -460,9 +460,13 @@ fn from_occt(
 /// and OCCT blends get the same flat-face room check.
 ///
 /// The in-face direction of face A is `±(n_A x w)`. Which sign points into the face follows
-/// from the edge's convexity, probed by classifying a point just off the edge along the inward
-/// bisector `-(n_A + n_B)`: inside the solid for a convex edge, outside for a concave one. The
-/// direction into A then points against `n_B` (convex) or along it (concave).
+/// from the edge's convexity, probed by classifying a point just off the edge along
+/// `d = n_A - n_B`. For any non-parallel pair `d·n_A > 0` and `d·n_B < 0`, so `d` leaves the
+/// solid through A's side of a convex edge (outside) and enters the extra material of a
+/// concave one (inside). (The bisector `-(n_A + n_B)` is inside for both, so it cannot tell
+/// them apart.) The direction into A then points against `n_B` (convex) or along it (concave).
+/// A probe on the boundary (thin feature, near-tangent faces) leaves `inward` empty, so the
+/// room pre-check skips that edge and OCCT decides.
 fn occt_inward(
     shape: &brep_kernel::occt_native::OcctShape,
     faces: &[TFace],
@@ -480,18 +484,22 @@ fn occt_inward(
         else {
             continue;
         };
-        let (Some(w), Some(bis)) = (unit(sub(b, a)), unit(add(na, nb))) else {
+        let (Some(w), Some(dir)) = (unit(sub(b, a)), unit(sub(na, nb))) else {
             continue;
         };
         if norm(cross(na, nb)) <= 1e-9 {
             continue;
         }
         cands.push((i, [na, nb], w));
-        probes.push(sub(e.mid, scale(bis, PROBE_MM)));
+        probes.push(add(e.mid, scale(dir, PROBE_MM)));
     }
     let states = shape.classify_points(&probes, 1e-7).map_err(kerr)?;
     for ((i, [na, nb], w), st) in cands.into_iter().zip(states) {
-        let convex = st == brep_kernel::occt_native::OcctPointState::Inside;
+        let convex = match st {
+            brep_kernel::occt_native::OcctPointState::Outside => true,
+            brep_kernel::occt_native::OcctPointState::Inside => false,
+            brep_kernel::occt_native::OcctPointState::OnBoundary => continue,
+        };
         let into = |n: V3, other: V3| {
             let c = unit(cross(n, w)).unwrap_or([0.0; 3]);
             if (dot(c, other) < 0.0) == convex {

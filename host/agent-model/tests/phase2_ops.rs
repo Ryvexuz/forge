@@ -472,3 +472,54 @@ fn room_check_rejects_oversized_blends_on_every_backend() {
         assert_eq!(e.code, ErrorCode::BadArgument, "{b:?}: {e}");
     }
 }
+
+#[test]
+fn room_check_accepts_concave_straight_edge_blends() {
+    // Explicit backends: `BrepBackend::Occt` errors instead of falling back to faceted.
+    let mut bs = vec![BrepBackend::Faceted];
+    if occt::available() {
+        bs.push(BrepBackend::Occt);
+    } else {
+        eprintln!("OCCT unavailable: {:?}", occt::status());
+    }
+    for b in bs {
+        let mut s = session(b);
+        // L-bracket: the inner plate/wall edge is concave; a blend there adds material.
+        run(
+            &mut s,
+            "plate = box(80, 50, 8)\nwall = box(80, 8, 30) | on(plate.top)\nl = plate | union(wall)",
+        );
+        let v0 = vol(&s, "l");
+        run(&mut s, "lf = l | fillet(r=3, edges=near(40, 8, 8))");
+        let want = v0 + (1.0 - PI / 4.0) * 9.0 * 80.0;
+        assert!(
+            close(vol(&s, "lf"), want, 2e-3),
+            "{b:?}: L fillet {} vs {want}",
+            vol(&s, "lf")
+        );
+        run(&mut s, "lc = l | chamfer(d=2, edges=near(40, 8, 8))");
+        let want = v0 + 0.5 * 4.0 * 80.0;
+        assert!(
+            close(vol(&s, "lc"), want, 2e-3),
+            "{b:?}: L chamfer {} vs {want}",
+            vol(&s, "lc")
+        );
+        // Rib on a plate: its two concave base edges face away from each other, so the rib
+        // width (4 mm) does not limit a 3 mm fillet on both.
+        run(
+            &mut s,
+            "p = box(40, 40, 10)\nr = box(4, 20, 10, at=(18, 10, 10))\npr = p | union(r)",
+        );
+        let v0 = vol(&s, "pr");
+        run(
+            &mut s,
+            "prf = pr | fillet(r=3, edges=near(18, 20, 10) | near(22, 20, 10))",
+        );
+        let want = v0 + 2.0 * (1.0 - PI / 4.0) * 9.0 * 20.0;
+        assert!(
+            close(vol(&s, "prf"), want, 2e-3),
+            "{b:?}: rib fillet {} vs {want}",
+            vol(&s, "prf")
+        );
+    }
+}
