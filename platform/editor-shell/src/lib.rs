@@ -4,6 +4,7 @@
 pub mod atlas;
 pub mod dock;
 pub mod frame;
+pub mod fuzzy;
 pub mod hotkey;
 pub mod layout_cmd;
 pub mod layout_file;

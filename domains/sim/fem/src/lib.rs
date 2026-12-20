@@ -8,6 +8,7 @@ pub mod msh_import;
 pub mod nonlinear;
 pub mod quadratic;
 pub mod recovery;
+pub mod section_props;
 pub mod solid_modal;
 pub mod solver;
 pub mod stress_analysis;

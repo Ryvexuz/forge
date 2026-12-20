@@ -4,6 +4,7 @@
 // This boundary is reserved for the future C interface.
 pub mod capi;
 
+pub mod autolayout;
 #[forbid(unsafe_code)]
 pub mod document;
 #[forbid(unsafe_code)]

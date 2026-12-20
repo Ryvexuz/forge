@@ -2,6 +2,7 @@
 
 pub mod dap;
 mod dap_path;
+pub mod demangle;
 pub mod lldb_dap;
 pub mod profiler;
 mod rust_debug;

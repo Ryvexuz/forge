@@ -5,6 +5,7 @@ pub mod diagnostics;
 pub mod fire;
 pub mod flip;
 pub mod harness;
+pub mod levelset;
 pub mod pressure;
 pub mod smoke;
 pub mod sph;
