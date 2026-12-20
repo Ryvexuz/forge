@@ -8,6 +8,7 @@ pub mod motor;
 pub mod pid_controller;
 pub mod rk45;
 pub mod sim;
+pub mod slew_limit;
 
 pub use config::{BlockSimConfig, ConfigError};
 pub use lti::{
