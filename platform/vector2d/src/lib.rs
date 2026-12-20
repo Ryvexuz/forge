@@ -1,5 +1,6 @@
 //! Pure-std 2D vector renderer, SVG 1.1 subset parser, PNG decoder, and C ABI.
 
+pub mod arc_length;
 pub mod clip;
 pub mod ffi;
 pub mod flatten;
