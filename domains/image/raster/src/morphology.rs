@@ -229,7 +229,7 @@ impl Border {
     }
 }
 
-/// Validation failure returned by grayscale morphology operations.
+/// Validation or arithmetic failure returned by grayscale morphology operations.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MorphError {
     ZeroDimension {
@@ -242,6 +242,10 @@ pub enum MorphError {
         actual: usize,
     },
     NonFiniteSample {
+        index: usize,
+        value_bits: u32,
+    },
+    NonFiniteResult {
         index: usize,
         value_bits: u32,
     },
@@ -283,6 +287,12 @@ impl fmt::Display for MorphError {
                 write!(
                     f,
                     "sample at index {index} must be finite (bits 0x{value_bits:08x})"
+                )
+            }
+            Self::NonFiniteResult { index, value_bits } => {
+                write!(
+                    f,
+                    "output sample at index {index} is non-finite (bits 0x{value_bits:08x})"
                 )
             }
             Self::RadiusTooLarge { radius, max } => {
@@ -374,6 +384,9 @@ pub fn close(
 }
 
 /// Beucher morphological gradient: `dilate(image, se, border) - erode(image, se, border)`.
+///
+/// Returns [`MorphError::NonFiniteResult`] if subtracting any pixel pair overflows to a
+/// non-finite `f32`.
 pub fn morphological_gradient(
     image: &GrayImage,
     se: &StructuringElement,
@@ -382,12 +395,7 @@ pub fn morphological_gradient(
     validate_inputs(image, se, border)?;
     let dilated = apply_op(image, se, border, Op::Max);
     let eroded = apply_op(image, se, border, Op::Min);
-    let data = dilated
-        .data
-        .iter()
-        .zip(eroded.data.iter())
-        .map(|(&d, &e)| d - e)
-        .collect();
+    let data = subtract_finite(&dilated.data, &eroded.data)?;
     Ok(GrayImage {
         width: image.width,
         height: image.height,
@@ -397,7 +405,8 @@ pub fn morphological_gradient(
 
 /// White top-hat transform: `image - open(image, se, border)`.
 ///
-/// Isolates bright structures smaller than `se`.
+/// Isolates bright structures smaller than `se`. Returns [`MorphError::NonFiniteResult`] if
+/// subtracting any pixel pair overflows to a non-finite `f32`.
 pub fn top_hat(
     image: &GrayImage,
     se: &StructuringElement,
@@ -406,12 +415,7 @@ pub fn top_hat(
     validate_inputs(image, se, border)?;
     let eroded = apply_op(image, se, border, Op::Min);
     let opened = apply_op(&eroded, se, border, Op::Max);
-    let data = image
-        .data
-        .iter()
-        .zip(opened.data.iter())
-        .map(|(&orig, &o)| orig - o)
-        .collect();
+    let data = subtract_finite(&image.data, &opened.data)?;
     Ok(GrayImage {
         width: image.width,
         height: image.height,
@@ -421,7 +425,8 @@ pub fn top_hat(
 
 /// Black-hat (bottom-hat) transform: `close(image, se, border) - image`.
 ///
-/// Isolates dark structures smaller than `se`.
+/// Isolates dark structures smaller than `se`. Returns [`MorphError::NonFiniteResult`] if
+/// subtracting any pixel pair overflows to a non-finite `f32`.
 pub fn black_hat(
     image: &GrayImage,
     se: &StructuringElement,
@@ -430,17 +435,28 @@ pub fn black_hat(
     validate_inputs(image, se, border)?;
     let dilated = apply_op(image, se, border, Op::Max);
     let closed = apply_op(&dilated, se, border, Op::Min);
-    let data = closed
-        .data
-        .iter()
-        .zip(image.data.iter())
-        .map(|(&c, &orig)| c - orig)
-        .collect();
+    let data = subtract_finite(&closed.data, &image.data)?;
     Ok(GrayImage {
         width: image.width,
         height: image.height,
         data,
     })
+}
+
+fn subtract_finite(lhs: &[f32], rhs: &[f32]) -> Result<Vec<f32>, MorphError> {
+    debug_assert_eq!(lhs.len(), rhs.len());
+    let mut data = Vec::with_capacity(lhs.len());
+    for (index, (&a, &b)) in lhs.iter().zip(rhs.iter()).enumerate() {
+        let diff = a - b;
+        if !diff.is_finite() {
+            return Err(MorphError::NonFiniteResult {
+                index,
+                value_bits: diff.to_bits(),
+            });
+        }
+        data.push(diff);
+    }
+    Ok(data)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

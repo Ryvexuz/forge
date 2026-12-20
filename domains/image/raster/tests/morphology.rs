@@ -1320,6 +1320,10 @@ fn gray_image_constructors_and_display_formatting() {
             index: 1,
             value_bits: f32::NAN.to_bits(),
         },
+        MorphError::NonFiniteResult {
+            index: 2,
+            value_bits: f32::INFINITY.to_bits(),
+        },
         MorphError::RadiusTooLarge {
             radius: 5000,
             max: MAX_RADIUS,
@@ -1347,4 +1351,96 @@ fn gray_image_constructors_and_display_formatting() {
         let msg = err.to_string();
         assert!(!msg.is_empty());
     }
+}
+
+#[test]
+fn subtraction_ops_fail_closed_on_finite_overflow() {
+    let rect_1d = StructuringElement::Rect { rx: 1, ry: 0 };
+
+    // morphological_gradient: dilate([MAX, -MAX]) - erode([MAX, -MAX]) = MAX - (-MAX) = +inf
+    let grad_pos_img = GrayImage::new(2, 1, vec![f32::MAX, -f32::MAX]).unwrap();
+    assert_eq!(
+        morphological_gradient(&grad_pos_img, &rect_1d, Border::Replicate),
+        Err(MorphError::NonFiniteResult {
+            index: 0,
+            value_bits: f32::INFINITY.to_bits(),
+        })
+    );
+
+    // morphological_gradient negative overflow (-inf) via shifted Custom SE
+    // erode reads dx=+1, dilate reflects to dx=-1: at x=1, dilate=-MAX, erode=+MAX -> -MAX - MAX = -inf
+    let grad_neg_img = GrayImage::new(3, 1, vec![-f32::MAX, 0.0, f32::MAX]).unwrap();
+    let shifted_right = StructuringElement::Custom {
+        w: 3,
+        h: 1,
+        mask: vec![false, false, true],
+        anchor: (1, 0),
+    };
+    assert_eq!(
+        morphological_gradient(&grad_neg_img, &shifted_right, Border::Replicate),
+        Err(MorphError::NonFiniteResult {
+            index: 1,
+            value_bits: f32::NEG_INFINITY.to_bits(),
+        })
+    );
+
+    // top_hat: image - open(image)
+    // [-MAX, MAX, -MAX] -> erode=[-MAX, -MAX, -MAX] -> open=[-MAX, -MAX, -MAX]
+    // index 0 is 0.0 (finite); index 1 is MAX - (-MAX) = +inf
+    let top_pos_img = GrayImage::new(3, 1, vec![-f32::MAX, f32::MAX, -f32::MAX]).unwrap();
+    assert_eq!(
+        top_hat(&top_pos_img, &rect_1d, Border::Replicate),
+        Err(MorphError::NonFiniteResult {
+            index: 1,
+            value_bits: f32::INFINITY.to_bits(),
+        })
+    );
+
+    // top_hat negative overflow (-inf) via Border::Constant(f32::MAX)
+    let top_neg_img = GrayImage::new(2, 1, vec![-f32::MAX, -f32::MAX]).unwrap();
+    assert_eq!(
+        top_hat(&top_neg_img, &rect_1d, Border::Constant(f32::MAX)),
+        Err(MorphError::NonFiniteResult {
+            index: 0,
+            value_bits: f32::NEG_INFINITY.to_bits(),
+        })
+    );
+
+    // black_hat: close(image) - image
+    // [MAX, -MAX, MAX] -> dilate=[MAX, MAX, MAX] -> close=[MAX, MAX, MAX]
+    // index 0 is 0.0 (finite); index 1 is MAX - (-MAX) = +inf
+    let black_pos_img = GrayImage::new(3, 1, vec![f32::MAX, -f32::MAX, f32::MAX]).unwrap();
+    assert_eq!(
+        black_hat(&black_pos_img, &rect_1d, Border::Replicate),
+        Err(MorphError::NonFiniteResult {
+            index: 1,
+            value_bits: f32::INFINITY.to_bits(),
+        })
+    );
+
+    // black_hat negative overflow (-inf) via Border::Constant(-f32::MAX)
+    let black_neg_img = GrayImage::new(2, 1, vec![f32::MAX, f32::MAX]).unwrap();
+    assert_eq!(
+        black_hat(&black_neg_img, &rect_1d, Border::Constant(-f32::MAX)),
+        Err(MorphError::NonFiniteResult {
+            index: 0,
+            value_bits: f32::NEG_INFINITY.to_bits(),
+        })
+    );
+
+    // Large finite values whose difference stays finite must still succeed and validate.
+    let half_max = f32::MAX / 2.0;
+    let ok_top = GrayImage::new(3, 1, vec![-half_max, half_max, -half_max]).unwrap();
+    let grad = morphological_gradient(&ok_top, &rect_1d, Border::Replicate).unwrap();
+    grad.validate().unwrap();
+    assert_eq!(grad.data, vec![f32::MAX, f32::MAX, f32::MAX]);
+
+    let th = top_hat(&ok_top, &rect_1d, Border::Replicate).unwrap();
+    th.validate().unwrap();
+    assert_eq!(th.data, vec![0.0, f32::MAX, 0.0]);
+
+    let ok_black = GrayImage::new(3, 1, vec![half_max, -half_max, half_max]).unwrap();
+    let bh = black_hat(&ok_black, &rect_1d, Border::Replicate).unwrap();
+    bh.validate().unwrap();
+    assert_eq!(bh.data, vec![0.0, f32::MAX, 0.0]);
 }
