@@ -650,3 +650,78 @@ fn error_display_is_informative() {
     let e: Box<dyn std::error::Error> = Box::new(ShapeMatchError::Degenerate);
     assert!(!e.to_string().is_empty());
 }
+
+/// Unit cube corners centred exactly on the origin (all coordinates ±0.5).
+fn centred_cube() -> Vec<V3> {
+    let mut pts = Vec::new();
+    for &x in &[-0.5, 0.5] {
+        for &y in &[-0.5, 0.5] {
+            for &z in &[-0.5, 0.5] {
+                pts.push([x, y, z]);
+            }
+        }
+    }
+    pts
+}
+
+// Regression (HR-G2102 #1): `Aqq⁻¹` must survive `|det Aqq|` overflowing or
+// underflowing f64 when `Aqq` itself is finite and well conditioned.
+#[test]
+fn linear_mode_handles_extreme_masses() {
+    let rest = cube();
+    let rot = axis_angle([0.3, -0.5, 0.8], 0.9);
+    let moved = transform(&rest, &rot, [1.0, -2.0, 0.5]);
+    // Aqq = 2e103·I (det 8e309 overflows) and 2e-110·I (det 8e-330 underflows).
+    for mass in [1e103, 1e-110] {
+        let body = ShapeMatchBody::new(rest.clone(), vec![mass; 8]).unwrap();
+        for beta in [0.0, 0.5, 1.0] {
+            let g = body
+                .goals(&moved, Mode::Linear { beta })
+                .unwrap_or_else(|e| panic!("mass {mass} beta {beta}: {e}"));
+            assert_pts_close(&g, &moved, 1e-12);
+        }
+    }
+}
+
+// Regression (HR-G2102 #1): huge rest geometry gives `Aqq ≈ 2e104·I`.
+#[test]
+fn linear_mode_handles_huge_rest_geometry() {
+    let s = 1e52;
+    let rest: Vec<V3> = cube()
+        .iter()
+        .map(|p| [p[0] * s, p[1] * s, p[2] * s])
+        .collect();
+    let body = ShapeMatchBody::new(rest.clone(), vec![1.0; 8]).unwrap();
+    let rot = axis_angle([-0.2, 0.7, 0.4], 1.3);
+    let moved = transform(&rest, &rot, [3.0 * s, -s, 0.5 * s]);
+    for beta in [0.0, 0.5, 1.0] {
+        let g = body
+            .goals(&moved, Mode::Linear { beta })
+            .unwrap_or_else(|e| panic!("beta {beta}: {e}"));
+        assert_pts_close(&g, &moved, 1e-11 * s);
+    }
+}
+
+// Regression (HR-G2102 #2): `A/∛det(A)` is scale invariant, so a uniformly
+// scaled and rotated body must yield the rotated rest shape, not collapse to
+// the centre of mass (det overflow) or report non-finite values (underflow).
+#[test]
+fn linear_mode_is_scale_invariant_for_extreme_uniform_scales() {
+    let rest = centred_cube();
+    let body = ShapeMatchBody::new(rest.clone(), vec![1.0; 8]).unwrap();
+    // Exact 90° turn about z: every product is exact, so the current centre
+    // of mass is exactly the origin and goals must equal R·x⁰ᵢ.
+    let rot: M3 = [[0.0, -1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]];
+    let expected = transform(&rest, &rot, [0.0; 3]);
+    for s in [1e110, 1e-110] {
+        let scaled_rot: M3 = [[0.0, -s, 0.0], [s, 0.0, 0.0], [0.0, 0.0, s]];
+        let current = transform(&rest, &scaled_rot, [0.0; 3]);
+        for beta in [0.0, 0.5, 1.0] {
+            let g = body
+                .goals(&current, Mode::Linear { beta })
+                .unwrap_or_else(|e| panic!("scale {s} beta {beta}: {e}"));
+            assert_pts_close(&g, &expected, 1e-12);
+            assert_same_shape(&g, &rest, 1e-12);
+        }
+    }
+}

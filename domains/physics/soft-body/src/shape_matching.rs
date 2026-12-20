@@ -196,21 +196,34 @@ fn sub_v(a: &V3, b: &V3) -> V3 {
 /// Returns `true` when `a` is numerically singular relative to its own scale
 /// (`|det A| < 1e-12·‖A‖³_F`), including the all-zero matrix.
 fn is_singular(a: &M3) -> bool {
-    let n = fro(a);
-    if n == 0.0 || !n.is_finite() {
-        return true;
-    }
-    let d = det(&scale(a, 1.0 / n));
-    d.is_nan() || d.abs() < SINGULAR_REL_DET
+    normalized_with_det(a).is_none()
 }
 
-/// Inverse via the adjugate; `None` when singular.
-fn inverse(a: &M3) -> Option<M3> {
-    if is_singular(a) {
+/// `a / ‖a‖_F` and `det(a / ‖a‖_F)`, or `None` when `a` is singular relative
+/// to its own scale. Working on the unit-norm matrix keeps the determinant
+/// from overflowing or underflowing for finite, well-conditioned inputs of any
+/// magnitude.
+fn normalized_with_det(a: &M3) -> Option<(M3, f64, f64)> {
+    let n = fro(a);
+    if n == 0.0 || !n.is_finite() {
         return None;
     }
-    let d = det(a);
-    let inv = scale(&transpose(&cofactor(a)), 1.0 / d);
+    let unit = scale(a, 1.0 / n);
+    let d = det(&unit);
+    if !d.is_finite() || d.abs() < SINGULAR_REL_DET {
+        return None;
+    }
+    Some((unit, n, d))
+}
+
+/// Inverse via the adjugate of the Frobenius-normalised matrix; `None` when
+/// singular or when the inverse is not representable.
+///
+/// `A⁻¹ = adj(Â) / (det(Â)·‖A‖_F)` with `Â = A/‖A‖_F`, so neither `det A`
+/// nor `adj A` is ever formed at the original scale.
+fn inverse(a: &M3) -> Option<M3> {
+    let (unit, n, d) = normalized_with_det(a)?;
+    let inv = scale(&scale(&transpose(&cofactor(&unit)), 1.0 / d), 1.0 / n);
     m_is_finite(&inv).then_some(inv)
 }
 
@@ -326,7 +339,9 @@ pub fn polar_rotation(a: &M3) -> Result<M3, ShapeMatchError> {
     if det(&x) < 0.0 {
         // A = U·H with H = Uᵀ·A symmetric positive definite. Negating the
         // singular direction of the smallest singular value: R = U(I − 2vvᵀ).
-        let h = mul(&transpose(&x), a);
+        // H is only used for its eigenvectors, which are scale invariant;
+        // the unit-norm input keeps the Jacobi sums away from overflow.
+        let h = mul(&transpose(&x), &scale(a, 1.0 / fro(a)));
         let h = [
             [
                 h[0][0],
@@ -549,10 +564,10 @@ impl ShapeMatchBody {
             Mode::Linear { beta } => {
                 let aqq_inv = self.aqq_inv.ok_or(ShapeMatchError::Degenerate)?;
                 let a = mul(&apq, &aqq_inv);
-                if is_singular(&a) {
-                    return Err(ShapeMatchError::Degenerate);
-                }
-                let linear = scale(&a, 1.0 / det(&a).cbrt());
+                // A/∛det(A) is scale invariant, so evaluate it on the unit-norm
+                // matrix: det(A) itself can overflow or underflow.
+                let (unit, _, d) = normalized_with_det(&a).ok_or(ShapeMatchError::Degenerate)?;
+                let linear = scale(&unit, 1.0 / d.cbrt());
                 let rot = best_fit_rotation(&apq)?;
                 add_scaled(&scale(&rot, 1.0 - beta), &linear, beta)
             }
