@@ -59,12 +59,16 @@ pub struct Pos {
 pub struct ModelError {
     pub code: ErrorCode,
     pub message: String,
-    pub hint: Option<String>,
+    /// One-line fix hint (boxed `str`: keeps `ModelError` small for `Result` returns).
+    pub hint: Option<Box<str>>,
     pub pos: Option<Pos>,
     /// 1-based statement index within the request.
     pub stmt: Option<usize>,
     /// Invariant-gate findings, e.g. `"part: not a closed solid"`.
     pub gate: Vec<String>,
+    /// `(expected_rev, current_rev)` when the request was refused as stale (boxed: it is rare
+    /// and keeps `ModelError` small).
+    pub stale: Option<Box<(u64, u64)>>,
 }
 
 impl ModelError {
@@ -76,11 +80,23 @@ impl ModelError {
             pos: None,
             stmt: None,
             gate: Vec::new(),
+            stale: None,
         }
     }
 
+    /// A staleness refusal: the caller expected `expected` but the session is at `current`.
+    pub fn stale_rev(expected: u64, current: u64) -> Self {
+        let mut e = Self::new(
+            ErrorCode::TxError,
+            format!("stale request: expected rev {expected}, session is at rev {current}"),
+        )
+        .with_hint("re-read state with inspect or tx status, then retry");
+        e.stale = Some(Box::new((expected, current)));
+        e
+    }
+
     pub fn with_hint(mut self, hint: impl Into<String>) -> Self {
-        self.hint = Some(hint.into());
+        self.hint = Some(hint.into().into_boxed_str());
         self
     }
 
@@ -114,7 +130,12 @@ impl ModelError {
             e.push(("col", JsonValue::Int(p.col as i64)));
         }
         if let Some(h) = &self.hint {
-            e.push(("hint", JsonValue::String(h.clone())));
+            e.push(("hint", JsonValue::String(h.to_string())));
+        }
+        if let Some((expected, current)) = self.stale.as_deref().copied() {
+            e.push(("stale", JsonValue::Bool(true)));
+            e.push(("expected_rev", JsonValue::Int(expected as i64)));
+            e.push(("current_rev", JsonValue::Int(current as i64)));
         }
         if !self.gate.is_empty() {
             e.push((
