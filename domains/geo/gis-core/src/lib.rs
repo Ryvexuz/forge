@@ -5,6 +5,7 @@ pub mod gdal_native;
 pub mod geohash;
 pub mod great_circle;
 pub mod osm;
+pub mod planar_polygon;
 pub mod polyline_codec;
 pub mod proj;
 pub mod proj_native;
