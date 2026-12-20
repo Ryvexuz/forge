@@ -15,12 +15,17 @@ type Control = (UiRect, &'static str, Action);
 const fn button(x: i32, y: i32, width: i32, title: &'static str, a: Action) -> Control {
     (UiRect::new(x, y, width, 34), title, a)
 }
+const fn compact_button(x: i32, y: i32, width: i32, title: &'static str, a: Action) -> Control {
+    (UiRect::new(x, y, width, 28), title, a)
+}
 const TOOLS: &[Control] = &[
     button(264, 72, 86, "NEW", A::New),
     button(360, 72, 86, "COPY LIVE", A::Copy),
     button(456, 72, 86, "UNDO", A::Undo),
     button(552, 72, 86, "REDO", A::Redo),
     button(648, 72, 148, "DISCARD DRAFT", A::Discard),
+    button(958, 72, 68, "SAVE G", A::SaveNamedGraph),
+    button(1032, 72, 68, "LOAD G", A::LoadNamedGraph),
     button(1110, 72, 138, "BACK TO PAINT", A::Leave),
     button(38, 133, 104, "+ GRADIENT", A::Add("image.gradient")),
     button(152, 133, 104, "+ SOLID", A::Add("image.solid")),
@@ -30,6 +35,15 @@ const TOOLS: &[Control] = &[
     button(608, 133, 76, "REMOVE", A::Remove),
     button(700, 133, 42, "PREV", A::Page(false)),
     button(817, 133, 42, "NEXT", A::Page(true)),
+    compact_button(38, 173, 104, "+ ADD", A::Add("image.add")),
+    compact_button(152, 173, 104, "+ MULTIPLY", A::Add("image.multiply")),
+    compact_button(266, 173, 112, "+ THRESHOLD", A::Add("image.threshold")),
+    compact_button(390, 173, 30, "<", A::NamedGroup(false)),
+    compact_button(424, 173, 30, ">", A::NamedGroup(true)),
+    compact_button(460, 173, 94, "LINK GRP", A::InsertLinked),
+    compact_button(560, 173, 94, "EDIT GRP", A::LoadNamedGroup),
+    compact_button(660, 173, 96, "SAVE LIB", A::SaveNamedGroup),
+    compact_button(762, 173, 97, "RELOAD", A::ReloadLinked),
     button(930, 354, 64, "- 0.05", A::Adjust(-0.05)),
     button(1162, 354, 64, "+ 0.05", A::Adjust(0.05)),
     button(930, 404, 143, "USE AS SOLID", A::Solid),
@@ -47,14 +61,37 @@ fn origin(i: usize) -> (i32, i32) {
 fn mark(x: i32, y: i32) -> UiRect {
     UiRect::new(x + 136, y + 4, 28, 20)
 }
-fn input(x: i32, y: i32, i: usize) -> UiRect {
-    UiRect::new(x + 6, y + 29 + i as i32 * 28, 72, 24)
+fn input(x: i32, y: i32, i: usize, count: usize) -> UiRect {
+    if count <= 2 {
+        UiRect::new(x + 6, y + 29 + i as i32 * 28, 72, 24)
+    } else {
+        let step = (52 / count as i32).max(14);
+        UiRect::new(x + 6, y + 29 + i as i32 * step, 72, (step - 2).max(12))
+    }
 }
 fn output(x: i32, y: i32) -> UiRect {
     UiRect::new(x + 104, y + 42, 60, 24)
 }
 fn id_label(id: Option<NodeId>) -> String {
     id.map_or_else(|| "--".into(), |n| format!("#{}", n.0))
+}
+fn card_title(id: NodeId, type_name: &str) -> String {
+    if let Some(rest) = type_name.strip_prefix("asset/") {
+        let stem: String = rest
+            .strip_suffix(".bsg")
+            .unwrap_or(rest)
+            .to_ascii_uppercase()
+            .chars()
+            .take(12)
+            .collect();
+        format!("#{}  @{stem}", id.0)
+    } else {
+        let name = type_name.trim_start_matches("image.").to_ascii_uppercase();
+        format!("#{}  {name}", id.0)
+    }
+}
+fn port_tag(name: &str) -> String {
+    name.to_ascii_uppercase().chars().take(6).collect()
 }
 
 impl Panel {
@@ -79,8 +116,9 @@ impl Panel {
             if output(left, top).contains(x, y) {
                 return A::Output(id);
             }
-            for i in 0..node.inputs.len() {
-                if input(left, top, i).contains(x, y) {
+            let input_count = node.inputs.len();
+            for i in 0..input_count {
+                if input(left, top, i, input_count).contains(x, y) {
                     return A::Input(id, i);
                 }
             }
@@ -94,6 +132,7 @@ impl Panel {
     fn draw_nodes(&self, fb: &mut Frame, g: &Graph) {
         // Route around card bodies. Numbered inputs still identify off-page sources.
         for (id, node, (x, y)) in self.cards(g) {
+            let input_count = node.inputs.len();
             for (i, port) in node.inputs.iter().enumerate() {
                 let Some(edge) = g.source_of(id, &port.name) else {
                     continue;
@@ -110,7 +149,8 @@ impl Panel {
                 };
                 let (a, b) = (sx + 181, x - 10 - i as i32 * 6);
                 let row = sy + 90 + (sx - 50) / 212 * 5;
-                let dest = input(x, y, i).y + 12;
+                let dest_rect = input(x, y, i, input_count);
+                let dest = dest_rect.y + dest_rect.h / 2;
                 fb.fill_rect(sx + 168, sy + 53, 15, 2, color);
                 if x == sx + 212 && y == sy {
                     fb.fill_rect(a, (sy + 53).min(dest), 2, (dest - sy - 53).abs() + 2, color);
@@ -126,6 +166,7 @@ impl Panel {
         for (id, node, (x, y)) in self.cards(g) {
             let selected = self.selected == Some(id);
             let marked = self.marked.contains(&id);
+            let linked = node.type_name.starts_with("asset/");
             fb.fill_rounded_rect(x, y, 170, 86, 7, SURFACE);
             fb.stroke_rounded_rect(
                 x,
@@ -137,20 +178,24 @@ impl Panel {
                     GOLD
                 } else if marked {
                     MINT
+                } else if linked {
+                    SKY
                 } else {
                     rgb(61, 84, 109)
                 },
             );
-            let name = node
-                .type_name
-                .trim_start_matches("image.")
-                .to_ascii_uppercase();
             fb.draw_text(
                 x + 9,
                 y + 10,
                 1,
-                &format!("#{}  {name}", id.0),
-                if selected { GOLD } else { PAPER },
+                &card_title(id, &node.type_name),
+                if selected {
+                    GOLD
+                } else if linked {
+                    SKY
+                } else {
+                    PAPER
+                },
             );
             draw_button(
                 fb,
@@ -159,12 +204,13 @@ impl Panel {
                 MINT,
                 marked,
             );
+            let input_count = node.inputs.len();
             for (i, port) in node.inputs.iter().enumerate() {
                 let source = g.source_of(id, &port.name).map(|e| e.from);
-                let label = format!("{}  {}", port.name.to_ascii_uppercase(), id_label(source));
+                let label = format!("{}  {}", port_tag(&port.name), id_label(source));
                 draw_button(
                     fb,
-                    input(x, y, i),
+                    input(x, y, i, input_count),
                     &label,
                     if i == 0 { SKY } else { MINT },
                     source.is_some() || self.wire.is_some(),
@@ -177,11 +223,15 @@ impl Panel {
 
 impl DesktopStudioApp {
     pub(crate) fn present_material(&mut self) {
+        let lib_dir = self.material_library_dir();
+        let named_groups = groups::list_groups(&lib_dir).unwrap_or_default();
+        let named_graphs = groups::list_graphs(&lib_dir).unwrap_or_default();
         let p = &self.material_panel;
         // Draft evaluation must never change the live graph or paint.
         let preview = self.graph_draft.as_mut().and_then(|doc| {
             let id = p.selected?;
-            let Value::Image(image) = doc.evaluate(id, "out").ok()? else {
+            let port = doc.graph().node(id)?.outputs.first()?.name.clone();
+            let Value::Image(image) = doc.evaluate(id, &port).ok()? else {
                 return None;
             };
             Some(
@@ -202,6 +252,9 @@ impl DesktopStudioApp {
         let g = doc.graph();
         let fb = &mut self.framebuffer;
         let draft = self.graph_draft.is_some();
+        let has_named_group = !named_groups.is_empty();
+        let has_named_graph = !named_graphs.is_empty();
+        let has_linked = g.nodes().any(|(_, n)| n.type_name.starts_with("asset/"));
         let stage = if draft {
             "DRAFT"
         } else if self.proc_graph.authored {
@@ -235,19 +288,24 @@ impl DesktopStudioApp {
                 A::Undo => doc.undo_len() > 0,
                 A::Redo => doc.redo_len() > 0,
                 A::Save => !p.marked.is_empty(),
+                A::InsertLinked => draft && has_named_group,
+                A::LoadNamedGroup => !draft && has_named_group,
+                A::SaveNamedGroup => !p.marked.is_empty() || (draft && g.node_count() > 0),
+                A::ReloadLinked => has_linked,
+                A::SaveNamedGraph => g.node_count() > 0,
+                A::LoadNamedGraph => !draft && has_named_graph,
                 _ => false,
             };
-            draw_button(
-                fb,
-                r,
-                label,
-                if matches!(action, A::Add(_)) {
-                    SKY
-                } else {
-                    MINT
-                },
-                active,
-            );
+            let accent = match action {
+                A::Add(_)
+                | A::NamedGroup(_)
+                | A::InsertLinked
+                | A::LoadNamedGroup
+                | A::SaveNamedGroup
+                | A::ReloadLinked => SKY,
+                _ => MINT,
+            };
+            draw_button(fb, r, label, accent, active);
         }
         if g.node_count() == 0 {
             fb.draw_text(260, 356, 2, "BUILD YOUR FIRST BLEND", PAPER);
@@ -340,6 +398,23 @@ impl DesktopStudioApp {
             SKY,
         );
         fb.draw_text(1048, 563, 1, &format!("SLOT {:02}", p.slot + 1), PAPER);
+        let lib_label = match p.selected_named_group(&named_groups) {
+            Some(name) => format!(
+                "LIB: {}  ({} GRP / {} G)",
+                name.to_ascii_uppercase()
+                    .chars()
+                    .take(16)
+                    .collect::<String>(),
+                named_groups.len(),
+                named_graphs.len()
+            ),
+            None => format!(
+                "LIB: --  ({} GRP / {} G)",
+                named_groups.len(),
+                named_graphs.len()
+            ),
+        };
+        fb.draw_text(930, 638, 1, &lib_label, SKY);
         fb.draw_text(
             38,
             680,

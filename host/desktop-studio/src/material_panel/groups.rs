@@ -1,9 +1,14 @@
-//! The on-disk group is a regular nodegraph asset. Expand into editable nodes
-//! in one transaction so assigned materials remain self-contained.
-use crate::material_graph::{MAX_BYTES, MAX_NODES, parse_image};
+//! The on-disk legacy slot group is a regular nodegraph asset expanded into
+//! editable nodes in one transaction. Named library groups (`.bsg`) and named
+//! graphs (`.bsgraph`) delegate to `material_graph`'s fail-closed library API.
+use crate::material_graph::{
+    MAX_BYTES, MAX_NODES, expanded_node_count, insert_linked_group, list_named_graphs,
+    list_named_groups, load_named_graph_as_draft, load_named_group_as_draft, parse_image,
+    save_named_graph as save_library_graph, save_named_group,
+};
 use nodegraph::{
     document::GraphDocument,
-    graph::{GraphError, NodeId},
+    graph::{GraphError, NodeId, Position},
 };
 use std::{
     collections::BTreeMap,
@@ -37,7 +42,11 @@ pub(super) fn save(doc: &GraphDocument, selection: &[NodeId], path: &Path) -> Re
     })
 }
 
-pub(super) fn insert(doc: &mut GraphDocument, path: &Path) -> Result<Vec<NodeId>, String> {
+pub(super) fn insert(
+    doc: &mut GraphDocument,
+    path: &Path,
+    library_dir: &Path,
+) -> Result<Vec<NodeId>, String> {
     if !path.symlink_metadata().is_ok_and(|m| m.is_file()) {
         return Err("Choose a slot containing a regular group file".into());
     }
@@ -52,7 +61,10 @@ pub(super) fn insert(doc: &mut GraphDocument, path: &Path) -> Result<Vec<NodeId>
     if nodegraph::subgraph::save_asset(&group).map_err(|e| e.to_string())? != text {
         return Err("Expected a canonical nodegraph asset".into());
     }
-    if group.node_count() + doc.graph().node_count() > MAX_NODES {
+    let current_expanded = expanded_node_count(doc.graph(), library_dir)?;
+    if group.node_count() + doc.graph().node_count() > MAX_NODES
+        || group.node_count().saturating_add(current_expanded) > MAX_NODES
+    {
         return Err("Group would exceed the 64 node limit".into());
     }
     let mut positions = super::free_positions(doc.graph())
@@ -81,4 +93,42 @@ pub(super) fn insert(doc: &mut GraphDocument, path: &Path) -> Result<Vec<NodeId>
         Ok(remap.into_values().collect())
     })
     .map_err(|e| e.to_string())
+}
+
+pub(super) fn list_groups(dir: &Path) -> Result<Vec<String>, String> {
+    list_named_groups(dir)
+}
+
+pub(super) fn list_graphs(dir: &Path) -> Result<Vec<String>, String> {
+    list_named_graphs(dir)
+}
+
+pub(super) fn save_named(
+    doc: &GraphDocument,
+    selection: &[NodeId],
+    name: &str,
+    dir: &Path,
+) -> Result<(), String> {
+    save_named_group(doc, selection, name, dir)
+}
+
+pub(super) fn insert_linked(
+    doc: &mut GraphDocument,
+    name: &str,
+    dir: &Path,
+    position: Position,
+) -> Result<NodeId, String> {
+    insert_linked_group(doc, name, dir, position)
+}
+
+pub(super) fn load_named_group(name: &str, dir: &Path) -> Result<GraphDocument, String> {
+    load_named_group_as_draft(name, dir)
+}
+
+pub(super) fn save_named_graph(doc: &GraphDocument, name: &str, dir: &Path) -> Result<(), String> {
+    save_library_graph(doc, name, dir)
+}
+
+pub(super) fn load_named_graph(name: &str, dir: &Path) -> Result<GraphDocument, String> {
+    load_named_graph_as_draft(name, dir)
 }
