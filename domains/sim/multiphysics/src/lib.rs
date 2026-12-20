@@ -1,6 +1,7 @@
 //! Node 3.21: Weak-form PDE solver and coupled thermo-elasticity.
 
 pub mod config;
+pub mod contact_resistance;
 mod coupled;
 pub mod joule;
 mod msh_study;
