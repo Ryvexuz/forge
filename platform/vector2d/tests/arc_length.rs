@@ -424,6 +424,14 @@ fn uniform_points_edge_cases() {
     let table = ArcLengthTable::build(q, 16).unwrap();
 
     assert_eq!(table.uniform_points(0), Err(ArcError::InvalidPointCount(0)));
+    assert_eq!(
+        table.uniform_points(MAX_SAMPLES + 1),
+        Err(ArcError::InvalidPointCount(MAX_SAMPLES + 1))
+    );
+    assert_eq!(
+        table.uniform_points(usize::MAX),
+        Err(ArcError::InvalidPointCount(usize::MAX))
+    );
     assert_eq!(table.uniform_points(1).unwrap(), vec![q.p0]);
     assert_eq!(table.uniform_points(2).unwrap(), vec![q.p0, q.p2]);
 
@@ -702,9 +710,59 @@ fn large_and_small_scale_curves() {
 }
 
 #[test]
+fn non_finite_length_from_extreme_finite_control_points() {
+    // Control points are finite, but p1 - p0 and p2 - p1 overflow to +inf and -inf,
+    // yielding inf - inf = NaN inside the derivative.
+    let nan_quad = QuadBez::new(
+        Pt::new(-1e308, 0.0),
+        Pt::new(1e308, 0.0),
+        Pt::new(-1e308, 0.0),
+    );
+    assert_eq!(arc_length(nan_quad, 1e-10), Err(ArcError::NonFiniteLength));
+    assert_eq!(
+        arc_length_between(nan_quad, 0.1, 0.9, 1e-10),
+        Err(ArcError::NonFiniteLength)
+    );
+    assert_eq!(
+        ArcLengthTable::build(nan_quad, 16),
+        Err(ArcError::NonFiniteLength)
+    );
+
+    // Finite control points whose derivative overflows to +inf without cancellation.
+    let inf_quad = QuadBez::new(Pt::new(0.0, 0.0), Pt::new(1e308, 0.0), Pt::new(1e308, 0.0));
+    assert_eq!(arc_length(inf_quad, 1e-10), Err(ArcError::NonFiniteLength));
+    assert_eq!(
+        arc_length_between(inf_quad, 0.0, 0.5, 1e-10),
+        Err(ArcError::NonFiniteLength)
+    );
+    assert_eq!(
+        ArcLengthTable::build(inf_quad, 16),
+        Err(ArcError::NonFiniteLength)
+    );
+
+    // Cubic with alternating extremes producing NaN derivatives.
+    let nan_cubic = CubicBez::new(
+        Pt::new(-1e308, 0.0),
+        Pt::new(1e308, 0.0),
+        Pt::new(-1e308, 0.0),
+        Pt::new(1e308, 0.0),
+    );
+    assert_eq!(arc_length(nan_cubic, 1e-10), Err(ArcError::NonFiniteLength));
+    assert_eq!(
+        arc_length_between(nan_cubic, 0.2, 0.8, 1e-10),
+        Err(ArcError::NonFiniteLength)
+    );
+    assert_eq!(
+        ArcLengthTable::build(nan_cubic, 16),
+        Err(ArcError::NonFiniteLength)
+    );
+}
+
+#[test]
 fn error_display_messages_are_non_empty() {
     let errs = [
         ArcError::NonFiniteControlPoint,
+        ArcError::NonFiniteLength,
         ArcError::InvalidTolerance(f64::NAN),
         ArcError::InvalidSamples(1),
         ArcError::InvalidParameter,
@@ -713,6 +771,7 @@ fn error_display_messages_are_non_empty() {
             length: 1.0,
         },
         ArcError::InvalidPointCount(0),
+        ArcError::InvalidPointCount(MAX_SAMPLES + 1),
     ];
     for e in errs {
         let msg = e.to_string();

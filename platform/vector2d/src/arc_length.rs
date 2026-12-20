@@ -50,6 +50,8 @@ const GL16_HALF: [(f64, f64); 8] = [
 pub enum ArcError {
     /// One or more control points contain NaN or infinite coordinates.
     NonFiniteControlPoint,
+    /// Computed arc length overflowed to infinity or became NaN.
+    NonFiniteLength,
     /// Tolerance is non-finite or outside `[MIN_TOL, MAX_TOL]`.
     InvalidTolerance(f64),
     /// Sample count is outside `MIN_SAMPLES..=MAX_SAMPLES`.
@@ -58,7 +60,7 @@ pub enum ArcError {
     InvalidParameter,
     /// Requested arc length `s` is non-finite or outside `[0.0, length]`.
     LengthOutOfRange { s: f64, length: f64 },
-    /// Requested uniform point count is invalid (zero).
+    /// Requested uniform point count is outside `1..=MAX_SAMPLES`.
     InvalidPointCount(usize),
 }
 
@@ -66,6 +68,7 @@ impl fmt::Display for ArcError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::NonFiniteControlPoint => write!(f, "curve contains a non-finite control point"),
+            Self::NonFiniteLength => write!(f, "computed arc length is non-finite"),
             Self::InvalidTolerance(tol) => {
                 write!(f, "tolerance {tol} is outside [{MIN_TOL}, {MAX_TOL}]")
             }
@@ -80,7 +83,7 @@ impl fmt::Display for ArcError {
                 write!(f, "arc length {s} is outside [0.0, {length}]")
             }
             Self::InvalidPointCount(n) => {
-                write!(f, "uniform point count must be >= 1, got {n}")
+                write!(f, "uniform point count {n} is outside [1, {MAX_SAMPLES}]")
             }
         }
     }
@@ -390,19 +393,22 @@ fn adaptive_gl16<C: BezierCurve>(
     tol: f64,
     depth: u32,
 ) -> f64 {
+    if !whole.is_finite() {
+        return whole;
+    }
     let mid = 0.5 * (a + b);
     if mid == a || mid == b {
-        return whole.max(0.0);
+        return whole;
     }
     let left = gl16_integrate(curve, a, mid);
     let right = gl16_integrate(curve, mid, b);
     let sum = left + right;
     if depth >= MAX_DEPTH || !sum.is_finite() {
-        return sum.max(0.0);
+        return sum;
     }
     let eff_tol = tol.max(8.0 * f64::EPSILON * sum.abs());
     if (sum - whole).abs() <= eff_tol {
-        return sum.max(0.0);
+        return sum;
     }
     let half_tol = 0.5 * tol;
     adaptive_gl16(curve, a, mid, left, half_tol, depth + 1)
@@ -428,7 +434,11 @@ pub fn arc_length<C: BezierCurve>(curve: C, tol: f64) -> Result<f64, ArcError> {
     if curve.is_degenerate() {
         return Ok(0.0);
     }
-    Ok(integrate_range(curve, 0.0, 1.0, tol))
+    let len = integrate_range(curve, 0.0, 1.0, tol);
+    if !len.is_finite() {
+        return Err(ArcError::NonFiniteLength);
+    }
+    Ok(len)
 }
 
 /// Computes the arc length of a Bezier curve over the parameter interval `[t0, t1]`.
@@ -448,7 +458,11 @@ pub fn arc_length_between<C: BezierCurve>(
     if curve.is_degenerate() || t0 == t1 {
         return Ok(0.0);
     }
-    Ok(integrate_range(curve, t0, t1, tol))
+    let len = integrate_range(curve, t0, t1, tol);
+    if !len.is_finite() {
+        return Err(ArcError::NonFiniteLength);
+    }
+    Ok(len)
 }
 
 /// Monotone cumulative arc-length lookup table for a Bezier curve.
@@ -509,9 +523,16 @@ impl<C: BezierCurve> ArcLengthTable<C> {
             } else {
                 i as f64 / denom
             };
-            let seg = integrate_range(curve, prev_t, t, seg_tol).max(0.0);
+            let seg = integrate_range(curve, prev_t, t, seg_tol);
+            if !seg.is_finite() {
+                return Err(ArcError::NonFiniteLength);
+            }
+            let next_accum = accum + seg;
+            if !next_accum.is_finite() {
+                return Err(ArcError::NonFiniteLength);
+            }
             // Enforce strict non-decreasing monotonicity against floating-point edge cases.
-            accum = (accum + seg).max(accum);
+            accum = next_accum.max(accum);
             params.push(t);
             lengths.push(accum);
             prev_t = t;
@@ -607,11 +628,11 @@ impl<C: BezierCurve> ArcLengthTable<C> {
 
     /// Returns `n` points equally spaced by arc length from `s = 0` to `s = L`.
     ///
-    /// Returns `Err(ArcError::InvalidPointCount(0))` when `n == 0`.
+    /// Returns `Err(ArcError::InvalidPointCount(n))` when `n == 0` or `n > MAX_SAMPLES`.
     /// When `n == 1`, returns `[B(0)]`.
     pub fn uniform_points(&self, n: usize) -> Result<Vec<Pt>, ArcError> {
-        if n == 0 {
-            return Err(ArcError::InvalidPointCount(0));
+        if n == 0 || n > MAX_SAMPLES {
+            return Err(ArcError::InvalidPointCount(n));
         }
         let mut pts = Vec::with_capacity(n);
         if n == 1 {
