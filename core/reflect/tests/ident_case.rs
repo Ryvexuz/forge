@@ -286,7 +286,17 @@ fn to_rust_field_keywords_digits_and_empty() {
     assert_eq!(to_rust_field("match"), "r#match");
     assert_eq!(to_rust_field("async"), "r#async");
     assert_eq!(to_rust_field("yield"), "r#yield");
-    assert_eq!(to_rust_field("Self"), "r#self");
+    assert_eq!(to_rust_field("Self"), "self_");
+    assert_eq!(to_rust_field("self"), "self_");
+    assert_eq!(to_rust_field("super"), "super_");
+    assert_eq!(to_rust_field("crate"), "crate_");
+    assert_eq!(to_rust_field("r#Self"), "self_");
+    assert_eq!(to_rust_field("r#self"), "self_");
+    assert_eq!(to_rust_field("r#super"), "super_");
+    assert_eq!(to_rust_field("r#crate"), "crate_");
+    for input in ["Self", "self", "super", "crate"] {
+        assert!(is_valid_rust_ident(&to_rust_field(input)));
+    }
     assert_eq!(to_rust_field("r#type"), "r#type");
     assert_eq!(to_rust_field("r#normal"), "normal");
 
@@ -355,6 +365,42 @@ fn convert_is_idempotent() {
                 "convert({input:?}, {case:?}) is not idempotent: {once:?} -> {twice:?}"
             );
         }
+    }
+}
+
+#[test]
+fn to_rust_field_sanitizes_punctuation() {
+    assert_eq!(to_rust_field("foo::bar"), "foo_bar");
+    assert_eq!(to_rust_field("a+b"), "a_b");
+    assert_eq!(to_rust_field("x@y"), "x_y");
+    assert_eq!(to_rust_field("(foo)"), "foo");
+    assert_eq!(to_rust_field("foo[0]"), "foo_0");
+    assert_eq!(to_rust_field("a++b--c"), "a_b_c");
+    assert_eq!(to_rust_field("3+foo"), "_3_foo");
+    assert_eq!(to_rust_field(":::"), "_");
+    assert_eq!(to_rust_field("!@#$%"), "_");
+    assert_eq!(to_rust_field("self!"), "self_");
+    assert_eq!(to_rust_field("type!"), "r#type");
+    assert_eq!(to_rust_field("foo::BarBaz"), "foo_bar_baz");
+    assert_eq!(to_rust_field("r#a+b"), "a_b");
+
+    for input in [
+        "foo::bar",
+        "a+b",
+        "x@y",
+        "(foo)",
+        "foo[0]",
+        "a++b--c",
+        "3+foo",
+        "self!",
+        "foo::BarBaz",
+        "r#a+b",
+    ] {
+        let field = to_rust_field(input);
+        assert!(
+            is_valid_rust_ident(&field),
+            "to_rust_field({input:?}) produced invalid ident {field:?}"
+        );
     }
 }
 

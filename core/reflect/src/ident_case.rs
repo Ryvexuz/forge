@@ -382,13 +382,25 @@ pub fn is_valid_rust_ident(s: &str) -> bool {
 
 /// Converts `s` into a Rust field name in `snake_case`.
 ///
-/// Returns `"_"` for empty or separator-only input, prefixes `"_"` when the converted name
-/// starts with an ASCII digit, and prefixes `"r#"` when the converted name is a Rust 2021
-/// strict or reserved keyword.
+/// Strips a leading `r#` prefix, treats any character that is not alphanumeric or `_` as a
+/// word separator, returns `"_"` for empty or separator-only input, prefixes `"_"` when the
+/// converted name starts with an ASCII digit, appends `"_"` for keywords that cannot be raw
+/// identifiers (`self`, `Self`, `super`, `crate`), and prefixes `"r#"` for all other Rust
+/// 2021 strict or reserved keywords.
 pub fn to_rust_field(s: &str) -> String {
     let stripped = s.strip_prefix("r#").unwrap_or(s);
+    let sanitized: String = stripped
+        .chars()
+        .map(|c| {
+            if c.is_alphanumeric() || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
     let words = split_words_with(
-        stripped,
+        &sanitized,
         SplitOptions {
             digits_attach: true,
         },
@@ -406,6 +418,13 @@ pub fn to_rust_field(s: &str) -> String {
         let mut out = String::with_capacity(snake.len() + 1);
         out.push('_');
         out.push_str(&snake);
+        return out;
+    }
+
+    if matches!(snake.as_str(), "self" | "super" | "crate") {
+        let mut out = String::with_capacity(snake.len() + 1);
+        out.push_str(&snake);
+        out.push('_');
         return out;
     }
 
