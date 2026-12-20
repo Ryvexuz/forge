@@ -7,6 +7,7 @@ pub mod cct_estimate;
 pub mod chromatic_adaptation;
 pub mod delta_e;
 pub mod hash;
+pub mod hsv_hsl;
 pub mod icc;
 pub mod icc_transform;
 pub mod linear;
