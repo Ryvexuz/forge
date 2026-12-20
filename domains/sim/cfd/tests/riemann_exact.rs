@@ -555,3 +555,32 @@ fn errors_have_display_messages() {
     msgs.dedup();
     assert_eq!(msgs.len(), all.len(), "messages are distinct");
 }
+
+// ---------------------------------------------------------------------------
+// HR-G2402 regressions: overflow-safe Newton convergence near f64::MAX.
+// ---------------------------------------------------------------------------
+
+/// Symmetric collision `(rho, +-u, p)`: both waves are shocks and the exact
+/// root satisfies `f_K(p*) = u` with Toro's shock branch. Evaluated here in an
+/// overflow-safe order so the check is valid for `p*` close to `f64::MAX`.
+fn assert_symmetric_collision_root(rho: f64, u: f64, p: f64) {
+    let sol = solve((rho, u, p), (rho, -u, p));
+    let s = sol.star();
+    assert!(s.p_star.is_finite() && s.p_star > p, "p* {:e}", s.p_star);
+    assert_eq!(sol.left_wave(), WaveKind::Shock);
+    assert_eq!(sol.right_wave(), WaveKind::Shock);
+    let a = 2.0 / ((GAMMA + 1.0) * rho);
+    let b = (GAMMA - 1.0) / (GAMMA + 1.0) * p;
+    let f = (s.p_star - p) * (a / (s.p_star + b)).sqrt();
+    assert_rel(f, u, 1e-10, "f_K(p*) = u residual");
+    assert_abs(s.u_star, 0.0, 1e-10 * u, "symmetric u*");
+}
+
+#[test]
+fn newton_does_not_falsely_converge_when_iterate_sum_overflows() {
+    // Each case previously returned p* with a 3-17% residual because
+    // `p_new + p` overflowed and the relative change evaluated to 0.
+    assert_symmetric_collision_root(1.0, 1e154, 1e307);
+    assert_symmetric_collision_root(1.0, 0.9e154, 1e307);
+    assert_symmetric_collision_root(1.0, 1.0e154, 1.0);
+}

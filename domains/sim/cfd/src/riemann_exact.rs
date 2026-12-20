@@ -354,9 +354,12 @@ fn solve_star_pressure(
             // Positivity clamp: step halfway toward zero instead.
             p_new = 0.5 * p;
         }
-        let change = 2.0 * (p_new - p).abs() / (p_new + p);
+        // Relative change against the larger iterate. Avoids `p_new + p` and
+        // `2 * delta`, both of which overflow to infinity near `f64::MAX` and
+        // would turn the ratio into a false `0.0` convergence signal.
+        let change = (p_new - p).abs() / p_new.max(p);
         p = p_new;
-        if change < NEWTON_TOL {
+        if change < 0.5 * NEWTON_TOL {
             return Ok((p, iterations));
         }
     }
@@ -381,13 +384,29 @@ fn solve_star_pressure(
             return Err(RiemannError::NoConvergence);
         }
     }
+    let (root, steps) = bisect_root(lo, hi, |p| residual(p).0)?;
+    Ok((root, iterations + steps))
+}
+
+/// Overflow-safe midpoint of `lo <= hi` (never sums the endpoints).
+fn midpoint(lo: f64, hi: f64) -> f64 {
+    lo + 0.5 * (hi - lo)
+}
+
+/// Bisects a monotone increasing `f` on `[lo, hi]` with `f(hi) >= 0`.
+fn bisect_root(
+    mut lo: f64,
+    mut hi: f64,
+    f: impl Fn(f64) -> f64,
+) -> Result<(f64, usize), RiemannError> {
+    let mut iterations = 0;
     for _ in 0..BISECTION_MAX_ITER {
         iterations += 1;
-        let mid = 0.5 * (lo + hi);
+        let mid = midpoint(lo, hi);
         if mid <= lo || mid >= hi {
             break;
         }
-        let (f_mid, _) = residual(mid);
+        let f_mid = f(mid);
         if !f_mid.is_finite() {
             return Err(RiemannError::NoConvergence);
         }
@@ -400,7 +419,7 @@ fn solve_star_pressure(
             break;
         }
     }
-    let root = 0.5 * (lo + hi);
+    let root = midpoint(lo, hi);
     if root > 0.0 && root.is_finite() {
         Ok((root, iterations))
     } else {
@@ -535,5 +554,31 @@ impl RiemannSolution {
                 self.try_sample(xi)
             })
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn midpoint_does_not_overflow_near_f64_max() {
+        let (lo, hi) = (0.7e308_f64, 1.4e308_f64);
+        assert!((lo + hi).is_infinite(), "probe must exercise the overflow");
+        let mid = midpoint(lo, hi);
+        assert!(mid.is_finite() && mid > lo && mid < hi);
+        assert_eq!(midpoint(f64::MAX, f64::MAX), f64::MAX);
+    }
+
+    #[test]
+    fn bisection_finds_root_whose_bracket_sum_overflows() {
+        let target = 1.2e308;
+        let (root, iterations) =
+            bisect_root(0.7e308, 1.4e308, |p| p - target).expect("finite root");
+        assert!(
+            (root - target).abs() <= 1e-11 * target,
+            "root {root:e} vs {target:e}"
+        );
+        assert!(iterations > 1);
     }
 }
