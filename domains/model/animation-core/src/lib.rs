@@ -8,6 +8,7 @@ pub mod gltf_import;
 pub mod ik;
 pub mod math;
 pub mod skeleton;
+pub mod spring_damper;
 pub mod squad;
 
 use std::fmt;
