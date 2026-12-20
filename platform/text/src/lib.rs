@@ -13,6 +13,7 @@ pub mod font;
 pub mod hyphenate;
 pub mod image;
 pub mod layout;
+pub mod list_numbering;
 pub mod raster;
 pub mod shape;
 pub mod tab_stops;
