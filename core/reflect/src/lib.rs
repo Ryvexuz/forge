@@ -3,6 +3,7 @@
 pub mod abi;
 pub mod change;
 pub mod desc;
+pub mod diff;
 pub mod inspector;
 pub mod limits;
 pub mod macros;
