@@ -1,4 +1,5 @@
 pub mod assembly;
+pub mod bolt_preload;
 pub mod bom;
 pub mod brep_convert;
 pub mod config;
