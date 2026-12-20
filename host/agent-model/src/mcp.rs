@@ -59,7 +59,7 @@ impl Default for ServerConfig {
     }
 }
 
-const EVAL_DESC: &str = "Run .fmodel DSL as one transaction. Returns a compact diff; errors roll back ({ok:false, code, line, hint}). \
+const EVAL_DESC: &str = "Run .fmodel DSL as one transaction. Returns a compact diff; errors roll back. \
 Syntax: `name = expr`, `a | op(...)` pipes a into op, units mm (cm, m, in; deg). \
 Solids: box(dx,dy,dz,at=(x,y,z)), cylinder(d,h,at=), sphere(d), extrude(profile,h), revolve(profile,deg); profiles rect(w,h), circle(d), [(x,y),...]. \
 Ops: union/cut/intersect(b), holes(d, at=[(x,y)], through=true|depth=h), move(dx,dy,dz), rotate(z,deg), to_mesh(), \
@@ -136,7 +136,7 @@ pub fn tool_specs() -> Vec<(&'static str, &'static str, JsonValue)> {
                                 schema(
                                     vec![
                                         ("part", t("string")),
-                                        ("format", e(&["step", "stl", "dxf", "png"])),
+                                        ("format", e(&["step", "stl", "dxf", "png", "3mf"])),
                                         ("name", t("string")),
                                     ],
                                     &["part", "format"],
@@ -157,7 +157,7 @@ pub fn tool_specs() -> Vec<(&'static str, &'static str, JsonValue)> {
                         "what",
                         e(&[
                             "part", "history", "kernel", "features", "lint", "select", "contacts",
-                            "topics",
+                            "print", "topics",
                         ]),
                     ),
                     ("part", t("string")),
@@ -190,7 +190,7 @@ pub fn tool_specs() -> Vec<(&'static str, &'static str, JsonValue)> {
             schema(
                 vec![
                     ("part", t("string")),
-                    ("format", e(&["step", "stl", "dxf", "png"])),
+                    ("format", e(&["step", "stl", "dxf", "png", "3mf"])),
                     ("name", t("string")),
                     ("step_schema", e(&["ap214", "ap203", "ap242"])),
                     ("views", t("array")),
@@ -305,6 +305,25 @@ impl<'a> Args<'a> {
                 .map(Some)
                 .ok_or_else(|| invalid(format!("`{k}` must be a finite number"))),
         }
+    }
+
+    /// `[x, y, z]` of finite numbers.
+    fn vec3(&self, k: &str) -> Result<Option<[f64; 3]>, ToolError> {
+        let Some(v) = self.map.get(k).filter(|v| !matches!(v, JsonValue::Null)) else {
+            return Ok(None);
+        };
+        let bad = || invalid(format!("`{k}` must be an array of three finite numbers"));
+        let JsonValue::Array(items) = v else {
+            return Err(bad());
+        };
+        if items.len() != 3 {
+            return Err(bad());
+        }
+        let mut out = [0.0; 3];
+        for (o, it) in out.iter_mut().zip(items) {
+            *o = it.as_f64().filter(|x| x.is_finite()).ok_or_else(bad)?;
+        }
+        Ok(Some(out))
     }
 
     fn views(&self) -> Result<Vec<View>, ToolError> {
@@ -660,7 +679,17 @@ impl McpServer {
                 self.authorize(name, PermissionScope::ReadOnly)?;
                 let a = Args::new(
                     args,
-                    &["what", "part", "topic", "detail", "selector", "near_gap"],
+                    &[
+                        "what",
+                        "part",
+                        "topic",
+                        "detail",
+                        "selector",
+                        "near_gap",
+                        "overhang_deg",
+                        "min_wall_mm",
+                        "build_volume_mm",
+                    ],
                 )?;
                 let req = InspectRequest {
                     what: a.str("what")?.map(str::to_string),
@@ -669,6 +698,9 @@ impl McpServer {
                     selector: a.str("selector")?.map(str::to_string),
                     full: a.full()?,
                     near_gap: a.f64("near_gap")?,
+                    overhang_deg: a.f64("overhang_deg")?,
+                    min_wall_mm: a.f64("min_wall_mm")?,
+                    build_volume_mm: a.vec3("build_volume_mm")?,
                 };
                 inspect(&self.session, &req).map_err(|e| tool_err(&e, false))
             }
@@ -751,8 +783,8 @@ impl McpServer {
             let stem = a.str("name")?;
             // Without `name` the file stem falls back to the part's label (validated when set)
             // or its name, so the part name must be a valid stem too.
-            let label = self.session.part(part).and_then(|p| p.label.clone());
-            let effective = stem.or(label.as_deref()).unwrap_or(part);
+            let fallback = crate::export::default_stem(&self.session, part);
+            let effective = stem.unwrap_or(&fallback);
             if !valid_label(effective) {
                 let e = ModelError::new(
                     ErrorCode::PathRejected,

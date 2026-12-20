@@ -1,5 +1,5 @@
 //! Read-only inspection: part summaries, DSL history, kernel status, geometry features, lint,
-//! selector dry runs and on-demand topic docs.
+//! selector dry runs, contacts, 3D-printability checks and on-demand topic docs.
 
 use agent_api::JsonValue;
 use agent_api::mcp::json_obj;
@@ -63,12 +63,13 @@ leaves the session untouched on any error; strict=false commits statements befor
     ),
     (
         "export",
-        "export {part, format: step|stl|dxf|png, name?, step_schema: ap214|ap203|ap242, views?}. Files are written as \
+        "export {part, format: step|stl|dxf|png|3mf, name?, step_schema: ap214|ap203|ap242, views?}. Files are written as \
 <name>.<ext> directly under the server's --out root; name is [A-Za-z0-9_-]{1,64} and defaults to the part label or name. \
 dxf: R12 blueprint, one orthographic view per entry of views (front, top, right, iso; default all), hidden lines \
 dashed; OCCT parts get exact arcs/circles, faceted and mesh parts straight/crease edges. png: CPU-rendered 512x512 \
 sheet of the same views (2x2), flat shaded with silhouette lines, deterministic bytes. \
-Returns {path, bytes, format, sha256}. eval accepts out:[{part, format, name?, views?}] to export after a successful \
+3mf: 3MF Core package (mm, ZIP stored, deterministic bytes); part \"*\" writes every part as one \
+assembly (default name assembly). Returns {path, bytes, format, sha256}. eval accepts out:[{part, format, name?, views?}] to export after a successful \
 commit, and preview:true to write every part as preview.png (returns preview_path).",
     ),
     (
@@ -112,6 +113,19 @@ others: triangle test, volume when the boolean succeeds), CONTACT (closest dista
 failure (strict: rolled back; non-strict: warn).",
     ),
     (
+        "print",
+        "inspect what=print [part] [overhang_deg=45] [min_wall_mm=0.8] [build_volume_mm=[256,256,256]] -> \
+{printable, watertight, manifold, overhang_area_mm2, overhang_triangles, worst_overhang_deg, min_wall_mm, \
+bed_contact_area_mm2, bounds_mm, build_volume_mm, component_count, floating_components, findings:[{rule, \
+severity, part, where, value, limit, hint}]}. Without part every part is checked as one assembly on a shared \
+bed at the lowest z. printable is true iff no error. Rules (error): degenerate_triangles, not_watertight \
+(boundary edges), non_manifold (edge on >2 faces), inconsistent_winding, inverted_shell (negative volume), \
+bad_euler (odd V-E+F), exceeds_build_volume, floating_component (above the bed with nothing below). (warn): \
+overhang (downward faces off the bed steeper than overhang_deg from vertical; 90 = flat ceiling), thin_wall \
+(ray from each face into the material meets an opposing face closer than min_wall_mm), no_bed_contact, \
+low_bed_contact (< 5% of the footprint, or height > 10x sqrt(contact)). OCCT parts are tessellated like a 3mf export.",
+    ),
+    (
         "tx",
         "tx op: checkpoint(name?) | rollback(name?: last checkpoint) | undo | redo | reset | status. Every committed \
 eval is one undo step. Mutating ops return the diff of what changed plus {op, undo, redo, checkpoints}. \
@@ -134,6 +148,24 @@ pub struct InspectRequest {
     pub full: bool,
     /// `contacts`: largest clearance reported as `NEAR_GAP` (mm).
     pub near_gap: Option<f64>,
+    /// `print`: largest overhang from vertical (degrees, default 45).
+    pub overhang_deg: Option<f64>,
+    /// `print`: thinnest acceptable wall (mm, default 0.8).
+    pub min_wall_mm: Option<f64>,
+    /// `print`: printer build volume `[x, y, z]` (mm, default 256 cubed).
+    pub build_volume_mm: Option<[f64; 3]>,
+}
+
+impl InspectRequest {
+    /// The `print` options: defaults overridden by the request's fields.
+    pub fn print_options(&self) -> crate::print_check::PrintCheckOptions {
+        let d = crate::print_check::PrintCheckOptions::default();
+        crate::print_check::PrintCheckOptions {
+            overhang_deg: self.overhang_deg.unwrap_or(d.overhang_deg),
+            min_wall_mm: self.min_wall_mm.unwrap_or(d.min_wall_mm),
+            build_volume_mm: self.build_volume_mm.unwrap_or(d.build_volume_mm),
+        }
+    }
 }
 
 fn unknown_part(session: &ModelSession, name: &str) -> ModelError {
@@ -340,10 +372,18 @@ pub fn inspect(session: &ModelSession, req: &InspectRequest) -> Result<JsonValue
             };
             crate::contacts::report(session, req.part.as_deref(), &opts)
         }
+        "print" => {
+            if let Some(n) = &req.part {
+                session.part(n).ok_or_else(|| unknown_part(session, n))?;
+            }
+            crate::print_check::check_session(session, req.part.as_deref(), &req.print_options())
+        }
         other => Err(ModelError::new(
             ErrorCode::BadArgument,
             format!("unknown inspect target `{other}`"),
         )
-        .with_hint("what: part | history | kernel | features | lint | select | contacts | topics")),
+        .with_hint(
+            "what: part | history | kernel | features | lint | select | contacts | print | topics",
+        )),
     }
 }

@@ -1,4 +1,4 @@
-//! STEP / STL / DXF / PNG export and the output-root sandbox.
+//! STEP / STL / DXF / PNG / 3MF export and the output-root sandbox.
 //!
 //! Files are written only directly inside a configured export root, named `<stem>.<ext>` where the
 //! stem is a validated label (`[A-Za-z0-9_-]{1,64}`), so no separator, `..`, drive prefix or
@@ -26,9 +26,16 @@ pub enum ExportFormat {
     Dxf,
     /// CPU-rendered orthographic preview sheet (`views`).
     Png,
+    /// 3MF Core package (`part: "*"` writes every part as one assembly).
+    ThreeMf,
 }
 
-const FORMATS_HINT: &str = "supported formats: step, stl, dxf, png";
+/// `part` value that selects every part (3MF assembly export).
+pub const ALL_PARTS: &str = "*";
+/// Default file stem of an all-parts export.
+pub const ASSEMBLY_STEM: &str = "assembly";
+
+const FORMATS_HINT: &str = "supported formats: step, stl, dxf, png, 3mf";
 
 impl ExportFormat {
     pub fn parse(s: &str) -> Result<Self, ModelError> {
@@ -37,6 +44,7 @@ impl ExportFormat {
             "stl" => Ok(Self::Stl),
             "dxf" => Ok(Self::Dxf),
             "png" => Ok(Self::Png),
+            "3mf" => Ok(Self::ThreeMf),
             "gltf" | "usda" => Err(ModelError::new(
                 ErrorCode::Unsupported,
                 format!("export format `{s}` is not available in this build"),
@@ -56,6 +64,7 @@ impl ExportFormat {
             Self::Stl => "stl",
             Self::Dxf => "dxf",
             Self::Png => "png",
+            Self::ThreeMf => "3mf",
         }
     }
 }
@@ -115,6 +124,24 @@ pub fn export_bytes_with(
     format: ExportFormat,
     opts: &ExportOptions,
 ) -> Result<Vec<u8>, ModelError> {
+    if format == ExportFormat::ThreeMf && part == ALL_PARTS {
+        let names = session.part_names();
+        if names.is_empty() {
+            return Err(
+                ModelError::new(ErrorCode::ExportError, "the session has no parts")
+                    .with_hint("create one with eval first"),
+            );
+        }
+        let meshes = names
+            .iter()
+            .filter_map(|n| {
+                session
+                    .part(n)
+                    .map(|p| crate::threemf::body_mesh(n, &p.body))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        return crate::threemf::encode(&meshes);
+    }
     let p = session.part(part).ok_or_else(|| {
         let hint =
             match crate::eval::nearest(part, session.state().parts.keys().map(String::as_str)) {
@@ -137,6 +164,9 @@ pub fn export_bytes_with(
                 views: opts.views.clone(),
             };
             preview::session_png(session, &[part.to_string()], &popts)
+        }
+        ExportFormat::ThreeMf => {
+            crate::threemf::encode(&[crate::threemf::body_mesh(part, &p.body)?])
         }
     }
 }
@@ -222,6 +252,18 @@ pub fn write_sandboxed(
     Ok(path)
 }
 
+/// File stem used when an export names none: the part's label, then its name
+/// ([`ASSEMBLY_STEM`] for [`ALL_PARTS`]).
+pub fn default_stem(session: &ModelSession, part: &str) -> String {
+    if part == ALL_PARTS {
+        return ASSEMBLY_STEM.to_string();
+    }
+    session
+        .part(part)
+        .and_then(|p| p.label.clone())
+        .unwrap_or_else(|| part.to_string())
+}
+
 /// Exports `part` into `root`; the stem defaults to the part's label, then its name.
 pub fn export_to(
     session: &ModelSession,
@@ -248,10 +290,7 @@ pub fn export_with_root(
     opts: &ExportOptions,
     root: impl FnOnce() -> Result<PathBuf, ModelError>,
 ) -> Result<ExportRecord, ModelError> {
-    let default_stem = session
-        .part(part)
-        .and_then(|p| p.label.clone())
-        .unwrap_or_else(|| part.to_string());
+    let default_stem = default_stem(session, part);
     let stem = stem.unwrap_or(&default_stem);
     if !valid_label(stem) {
         return Err(rejected(format!(
@@ -271,10 +310,7 @@ pub fn export_to_with(
     stem: Option<&str>,
     opts: &ExportOptions,
 ) -> Result<ExportRecord, ModelError> {
-    let default_stem = session
-        .part(part)
-        .and_then(|p| p.label.clone())
-        .unwrap_or_else(|| part.to_string());
+    let default_stem = default_stem(session, part);
     let stem = stem.unwrap_or(&default_stem);
     // Validate the destination before spending time encoding.
     sandboxed_path(root, stem, format.extension())?;
