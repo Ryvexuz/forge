@@ -12,8 +12,9 @@
 //! # Features
 //! - Builds the full `(n + 1)`-row Routh array ([`routh_table`]).
 //! - Normalises negative leading coefficients by multiplying the polynomial by `-1`.
-//! - Handles singular zero first-column elements (non-zero row) via epsilon
-//!   substitution `ε = 1e-9 * max|coeff|`.
+//! - Handles singular zero first-column elements (non-zero row) via formal
+//!   Laurent-series epsilon substitution in the `ε → 0⁺` limit (cross-checked by
+//!   reciprocal reversal when `ε → 0⁺` and `ε → 0⁻` differ due to `±jω` roots).
 //! - Handles all-zero rows by differentiating the preceding auxiliary polynomial
 //!   and counts pure imaginary (`±jω`) root pairs.
 //! - Detects roots at the origin (`a_0 == 0`).
@@ -153,6 +154,678 @@ fn differentiate_aux_row(
     Ok(deriv)
 }
 
+/// Truncated formal Laurent series in an infinitesimal `ε`:
+///
+/// `ε^{exp} * (coeffs[0] + coeffs[1] * ε + ... + coeffs[m - 1] * ε^{m - 1})`.
+///
+/// Invariants:
+/// - Exact zero is represented by `coeffs.is_empty()` and `exp == 0`.
+/// - Any non-zero value has `coeffs[0] != 0.0` and all entries finite.
+#[derive(Debug, Clone)]
+struct Laurent {
+    exp: i32,
+    coeffs: Vec<f64>,
+}
+
+impl Laurent {
+    fn zero() -> Self {
+        Self {
+            exp: 0,
+            coeffs: Vec::new(),
+        }
+    }
+
+    fn from_const(v: f64) -> Self {
+        if v == 0.0 {
+            Self::zero()
+        } else {
+            Self {
+                exp: 0,
+                coeffs: vec![clean_zero(v)],
+            }
+        }
+    }
+
+    fn scaled_eps(scale: f64, exp: i32) -> Self {
+        debug_assert!(scale.is_finite() && scale > 0.0);
+        Self {
+            exp,
+            coeffs: vec![scale],
+        }
+    }
+
+    #[inline]
+    fn is_zero(&self) -> bool {
+        self.coeffs.is_empty()
+    }
+
+    /// Sign in the limit `ε → 0⁺` (`-1.0`, `0.0`, or `+1.0`).
+    fn leading_sign_pos(&self) -> f64 {
+        if self.coeffs.is_empty() {
+            0.0
+        } else {
+            self.coeffs[0].signum()
+        }
+    }
+
+    /// Sign in the limit `ε → 0⁻` (`-1.0`, `0.0`, or `+1.0`).
+    fn leading_sign_neg(&self) -> f64 {
+        if self.coeffs.is_empty() {
+            0.0
+        } else if self.exp.rem_euclid(2) != 0 {
+            -self.coeffs[0].signum()
+        } else {
+            self.coeffs[0].signum()
+        }
+    }
+
+    fn normalize(&mut self, max_terms: usize) -> Result<(), RouthError> {
+        if !self.coeffs.iter().all(|c| c.is_finite()) {
+            return Err(RouthError::NonFinite);
+        }
+        let Some(first_nz) = self.coeffs.iter().position(|&c| c != 0.0) else {
+            self.exp = 0;
+            self.coeffs.clear();
+            return Ok(());
+        };
+        if first_nz > 0 {
+            self.exp = self
+                .exp
+                .checked_add(first_nz as i32)
+                .ok_or(RouthError::NonFinite)?;
+            self.coeffs.drain(0..first_nz);
+        }
+        if self.coeffs.len() > max_terms {
+            self.coeffs.truncate(max_terms);
+        }
+        while self.coeffs.last() == Some(&0.0) {
+            self.coeffs.pop();
+        }
+        for c in &mut self.coeffs {
+            *c = clean_zero(*c);
+        }
+        Ok(())
+    }
+
+    fn scale_by(&self, factor: f64) -> Result<Self, RouthError> {
+        if self.is_zero() || factor == 0.0 {
+            return Ok(Self::zero());
+        }
+        let mut coeffs = Vec::with_capacity(self.coeffs.len());
+        for &c in &self.coeffs {
+            let v = clean_zero(c * factor);
+            if !v.is_finite() {
+                return Err(RouthError::NonFinite);
+            }
+            coeffs.push(v);
+        }
+        let mut out = Self {
+            exp: self.exp,
+            coeffs,
+        };
+        out.normalize(out.coeffs.len().max(1))?;
+        Ok(out)
+    }
+
+    fn sub(&self, rhs: &Self, max_terms: usize) -> Result<Self, RouthError> {
+        if rhs.is_zero() {
+            let mut out = self.clone();
+            out.normalize(max_terms)?;
+            return Ok(out);
+        }
+        if self.is_zero() {
+            return rhs.scale_by(-1.0);
+        }
+
+        let diff_exp = (rhs.exp as i64) - (self.exp as i64);
+        if diff_exp >= max_terms as i64 {
+            let mut out = self.clone();
+            out.normalize(max_terms)?;
+            return Ok(out);
+        }
+        if -diff_exp >= max_terms as i64 {
+            let mut out = rhs.scale_by(-1.0)?;
+            out.normalize(max_terms)?;
+            return Ok(out);
+        }
+
+        let min_exp = self.exp.min(rhs.exp);
+        let off_a = (self.exp - min_exp) as usize;
+        let off_b = (rhs.exp - min_exp) as usize;
+        let span = (off_a + self.coeffs.len()).max(off_b + rhs.coeffs.len());
+
+        let mut coeffs = Vec::with_capacity(span);
+        for k in 0..span {
+            let va = if k >= off_a {
+                self.coeffs.get(k - off_a).copied().unwrap_or(0.0)
+            } else {
+                0.0
+            };
+            let vb = if k >= off_b {
+                rhs.coeffs.get(k - off_b).copied().unwrap_or(0.0)
+            } else {
+                0.0
+            };
+            let d = va - vb;
+            if !d.is_finite() {
+                return Err(RouthError::NonFinite);
+            }
+            let scale = va.abs().max(vb.abs());
+            let val = if d.abs() <= ZERO_TOL_REL * scale {
+                0.0
+            } else {
+                clean_zero(d)
+            };
+            coeffs.push(val);
+        }
+
+        let mut out = Self {
+            exp: min_exp,
+            coeffs,
+        };
+        out.normalize(max_terms)?;
+        Ok(out)
+    }
+
+    fn mul(&self, rhs: &Self, max_terms: usize) -> Result<Self, RouthError> {
+        if self.is_zero() || rhs.is_zero() {
+            return Ok(Self::zero());
+        }
+        let exp = self.exp.checked_add(rhs.exp).ok_or(RouthError::NonFinite)?;
+        let len = (self.coeffs.len() + rhs.coeffs.len() - 1).min(max_terms);
+        let mut coeffs = Vec::with_capacity(len);
+        for k in 0..len {
+            let i_start = k.saturating_sub(rhs.coeffs.len() - 1);
+            let i_end = k.min(self.coeffs.len() - 1);
+            let mut sum = 0.0_f64;
+            let mut scale = 0.0_f64;
+            let mut overflowed = false;
+            for i in i_start..=i_end {
+                let term = self.coeffs[i] * rhs.coeffs[k - i];
+                if !term.is_finite() {
+                    if k == 0 {
+                        return Err(RouthError::NonFinite);
+                    }
+                    overflowed = true;
+                    break;
+                }
+                scale = scale.max(term.abs());
+                sum += term;
+                if !sum.is_finite() {
+                    if k == 0 {
+                        return Err(RouthError::NonFinite);
+                    }
+                    overflowed = true;
+                    break;
+                }
+            }
+            if overflowed {
+                break;
+            }
+            let val = if sum.abs() <= ZERO_TOL_REL * scale {
+                0.0
+            } else {
+                clean_zero(sum)
+            };
+            coeffs.push(val);
+        }
+        let mut out = Self { exp, coeffs };
+        out.normalize(max_terms)?;
+        Ok(out)
+    }
+
+    fn div(&self, rhs: &Self, max_terms: usize) -> Result<Self, RouthError> {
+        debug_assert!(!rhs.is_zero());
+        if self.is_zero() {
+            return Ok(Self::zero());
+        }
+        let exp = self.exp.checked_sub(rhs.exp).ok_or(RouthError::NonFinite)?;
+        let b0 = rhs.coeffs[0];
+        let mut q: Vec<f64> = Vec::with_capacity(max_terms);
+        for k in 0..max_terms {
+            let a_k = self.coeffs.get(k).copied().unwrap_or(0.0);
+            let mut num = a_k;
+            let mut scale = a_k.abs();
+            let mut overflowed = false;
+            let j_limit = rhs.coeffs.len().min(k + 1);
+            for j in 1..j_limit {
+                let term = q[k - j] * rhs.coeffs[j];
+                if !term.is_finite() {
+                    overflowed = true;
+                    break;
+                }
+                scale = scale.max(term.abs());
+                num -= term;
+                if !num.is_finite() {
+                    overflowed = true;
+                    break;
+                }
+            }
+            if overflowed {
+                if k == 0 {
+                    return Err(RouthError::NonFinite);
+                }
+                break;
+            }
+            if num.abs() <= ZERO_TOL_REL * scale {
+                num = 0.0;
+            }
+            let qk = clean_zero(num / b0);
+            if !qk.is_finite() {
+                if k == 0 {
+                    return Err(RouthError::NonFinite);
+                }
+                break;
+            }
+            q.push(qk);
+        }
+        let mut out = Self { exp, coeffs: q };
+        out.normalize(max_terms)?;
+        Ok(out)
+    }
+
+    /// Evaluate the Laurent series at a concrete non-zero `t`, guaranteeing a
+    /// finite `f64` whose sign matches the formal `ε → 0⁺` (for `t > 0`) or
+    /// `ε → 0⁻` (for `t < 0`) limit.
+    fn eval_f64(&self, t: f64) -> f64 {
+        if self.is_zero() {
+            return 0.0;
+        }
+        let expected_sign = if t >= 0.0 {
+            self.leading_sign_pos()
+        } else {
+            self.leading_sign_neg()
+        };
+        let mut poly_val = 0.0_f64;
+        for &c in self.coeffs.iter().rev() {
+            poly_val = poly_val * t + c;
+        }
+        let val = poly_val * t.powi(self.exp);
+        if val.is_finite() && val != 0.0 && val.signum() == expected_sign {
+            return clean_zero(val);
+        }
+        if self.exp < 0 {
+            expected_sign * 1e300
+        } else if self.exp > 0 {
+            expected_sign * 1e-300
+        } else {
+            clean_zero(self.coeffs[0])
+        }
+    }
+}
+
+/// Differentiate a Laurent-series auxiliary row of degree `deg_prev`.
+fn differentiate_aux_row_laurent(
+    prev_row: &[Laurent],
+    deg_prev: usize,
+    cols: usize,
+) -> Result<Vec<Laurent>, RouthError> {
+    let mut deriv = Vec::with_capacity(cols);
+    for j in 0..cols {
+        let p = (deg_prev - 2 * j) as f64;
+        let val = match prev_row.get(j) {
+            Some(entry) => entry.scale_by(p)?,
+            None => Laurent::zero(),
+        };
+        deriv.push(val);
+    }
+    Ok(deriv)
+}
+
+/// Count sign changes in the first column of a numeric Routh table (skipping exact zeros).
+fn count_f64_sign_changes(rows: &[Vec<f64>]) -> usize {
+    let mut sign_changes = 0usize;
+    let mut prev_sign = rows[0][0].signum();
+    for row in &rows[1..] {
+        let val = row[0];
+        if val == 0.0 {
+            continue;
+        }
+        let s = val.signum();
+        if s != prev_sign {
+            sign_changes += 1;
+            prev_sign = s;
+        }
+    }
+    sign_changes
+}
+
+/// Outcome of the fast `f64` Routh-table builder (which handles regular and
+/// auxiliary-polynomial rows directly, and signals when a zero leading entry
+/// in a non-zero row requires exact Laurent-series analysis).
+enum F64RouthOutcome {
+    Complete {
+        rows: Vec<Vec<f64>>,
+        used_aux_poly: bool,
+        first_aux_row: Option<usize>,
+    },
+    HitEpsilon,
+}
+
+/// Fast `f64` Routh array builder for a normalized polynomial (`poly[0] > 0`,
+/// `poly.len() >= 2`).
+fn build_routh_f64(poly: &[f64]) -> Result<F64RouthOutcome, RouthError> {
+    let n = poly.len() - 1;
+    let mut rows: Vec<Vec<f64>> = Vec::with_capacity(n + 1);
+    let mut used_aux_poly = false;
+    let mut first_aux_row: Option<usize> = None;
+
+    let r0: Vec<f64> = poly.iter().step_by(2).copied().collect();
+    let mut r1: Vec<f64> = poly.iter().skip(1).step_by(2).copied().collect();
+    rows.push(r0);
+
+    if n == 1 {
+        rows.push(r1);
+        return Ok(F64RouthOutcome::Complete {
+            rows,
+            used_aux_poly,
+            first_aux_row,
+        });
+    }
+
+    if r1.iter().all(|&v| v == 0.0) {
+        used_aux_poly = true;
+        first_aux_row = Some(0);
+        let cols = (n - 1) / 2 + 1;
+        r1 = differentiate_aux_row(&rows[0], n, cols)?;
+    } else if r1[0] == 0.0 {
+        return Ok(F64RouthOutcome::HitEpsilon);
+    }
+    rows.push(r1);
+
+    for r in 2..=n {
+        let deg = n - r;
+        let cols = deg / 2 + 1;
+        let a0 = rows[r - 2][0];
+        let b0 = rows[r - 1][0];
+
+        let mut curr = Vec::with_capacity(cols);
+        for j in 0..cols {
+            let a_next = rows[r - 2].get(j + 1).copied().unwrap_or(0.0);
+            let b_next = rows[r - 1].get(j + 1).copied().unwrap_or(0.0);
+
+            let val = if b_next == 0.0 {
+                clean_zero(a_next)
+            } else {
+                let ratio = a0 / b0;
+                let prod = ratio * b_next;
+                let p1 = b0 * a_next;
+                let p2 = a0 * b_next;
+                let raw = if p1.is_finite() && p2.is_finite() {
+                    (p1 - p2) / b0
+                } else {
+                    a_next - prod
+                };
+                if !raw.is_finite() {
+                    return Err(RouthError::NonFinite);
+                }
+                let term_scale = a_next.abs().max(prod.abs());
+                if raw.abs() <= ZERO_TOL_REL * term_scale {
+                    0.0
+                } else {
+                    clean_zero(raw)
+                }
+            };
+            curr.push(val);
+        }
+
+        if r < n {
+            if curr.iter().all(|&v| v == 0.0) {
+                used_aux_poly = true;
+                if first_aux_row.is_none() {
+                    first_aux_row = Some(r - 1);
+                }
+                curr = differentiate_aux_row(&rows[r - 1], deg + 1, cols)?;
+            } else if curr[0] == 0.0 {
+                return Ok(F64RouthOutcome::HitEpsilon);
+            }
+        }
+        rows.push(curr);
+    }
+
+    Ok(F64RouthOutcome::Complete {
+        rows,
+        used_aux_poly,
+        first_aux_row,
+    })
+}
+
+/// Choose a well-conditioned positive scale `s` and exponent `exp_eps` for a
+/// zero leading entry in row `curr` following row `prev`, so that the next
+/// Routh row's Laurent coefficients stay near `O(1)` relative to each other.
+fn choose_epsilon_term(prev: &[Laurent], curr: &[Laurent]) -> (f64, i32) {
+    let min_other_exp = curr[1..]
+        .iter()
+        .filter(|e| !e.is_zero())
+        .map(|e| e.exp)
+        .min()
+        .unwrap_or(0);
+    let exp_eps = if min_other_exp >= 1 {
+        min_other_exp + 1
+    } else {
+        1
+    };
+
+    let a0_abs = prev[0].coeffs[0].abs();
+    let mut min_log_scale: Option<f64> = None;
+    for j in 0..curr.len().saturating_sub(1) {
+        let b_next = &curr[j + 1];
+        let Some(a_next) = prev.get(j + 1) else {
+            continue;
+        };
+        if b_next.is_zero() || a_next.is_zero() {
+            continue;
+        }
+        let log_s = a0_abs.ln() + b_next.coeffs[0].abs().ln() - a_next.coeffs[0].abs().ln();
+        if log_s.is_finite() {
+            min_log_scale = Some(match min_log_scale {
+                Some(cur) => cur.min(log_s),
+                None => log_s,
+            });
+        }
+    }
+
+    let scale = match min_log_scale {
+        Some(log_s) => log_s.clamp(-575.0, 575.0).exp(),
+        None => a0_abs.clamp(1e-250, 1e250),
+    };
+    (scale, exp_eps)
+}
+
+/// Count sign changes in the first column of a Laurent-series Routh array for
+/// either `ε → 0⁺` (`positive_limit = true`) or `ε → 0⁻` (`false`).
+fn count_laurent_sign_changes(l_rows: &[Vec<Laurent>], positive_limit: bool) -> usize {
+    let sign_of = |entry: &Laurent| {
+        if positive_limit {
+            entry.leading_sign_pos()
+        } else {
+            entry.leading_sign_neg()
+        }
+    };
+    let mut sign_changes = 0usize;
+    let mut prev_sign = sign_of(&l_rows[0][0]);
+    for row in &l_rows[1..] {
+        let s = sign_of(&row[0]);
+        if s == 0.0 {
+            continue;
+        }
+        if s != prev_sign {
+            sign_changes += 1;
+            prev_sign = s;
+        }
+    }
+    sign_changes
+}
+
+/// Try reversing the non-zero-constant part of `poly` (`s → 1/s`) via the fast
+/// `f64` Routh builder. Returns `Some(sign_changes)` if reversal completes
+/// cleanly without hitting any zero leading entry.
+fn try_reversed_sign_changes(poly: &[f64]) -> Option<usize> {
+    let last_nz = poly.iter().rposition(|&c| c != 0.0)?;
+    if last_nz == 0 {
+        return Some(0);
+    }
+    let mut rev: Vec<f64> = poly[..=last_nz].iter().rev().copied().collect();
+    let sign = if rev[0] < 0.0 { -1.0 } else { 1.0 };
+    for c in &mut rev {
+        *c = clean_zero(*c * sign);
+    }
+    match build_routh_f64(&rev) {
+        Ok(F64RouthOutcome::Complete { rows, .. }) => Some(count_f64_sign_changes(&rows)),
+        _ => None,
+    }
+}
+
+/// Result of exact Laurent-series Routh construction.
+struct LaurentRouthResult {
+    rows: Vec<Vec<f64>>,
+    sign_changes: usize,
+    used_aux_poly: bool,
+    first_aux_row: Option<usize>,
+}
+
+/// Build the Routh array using formal Laurent series in `ε` so every leading
+/// sign is computed in the exact `ε → 0⁺` limit regardless of coefficient scale.
+fn build_routh_laurent(poly: &[f64]) -> Result<LaurentRouthResult, RouthError> {
+    let n = poly.len() - 1;
+    let max_terms = (2 * n + 4).min(64);
+    let max_coeff = poly.iter().fold(0.0_f64, |m, &c| m.max(c.abs()));
+
+    let mut l_rows: Vec<Vec<Laurent>> = Vec::with_capacity(n + 1);
+    let mut used_aux_poly = false;
+    let mut first_aux_row: Option<usize> = None;
+    let mut first_eps_scale: Option<f64> = None;
+
+    let r0: Vec<Laurent> = poly
+        .iter()
+        .step_by(2)
+        .map(|&c| Laurent::from_const(c))
+        .collect();
+    let mut r1: Vec<Laurent> = poly
+        .iter()
+        .skip(1)
+        .step_by(2)
+        .map(|&c| Laurent::from_const(c))
+        .collect();
+    l_rows.push(r0);
+
+    if r1.iter().all(Laurent::is_zero) {
+        used_aux_poly = true;
+        first_aux_row = Some(0);
+        let cols = (n - 1) / 2 + 1;
+        r1 = differentiate_aux_row_laurent(&l_rows[0], n, cols)?;
+    } else if r1[0].is_zero() {
+        let (scale, exp_eps) = choose_epsilon_term(&l_rows[0], &r1);
+        first_eps_scale = Some(scale);
+        r1[0] = Laurent::scaled_eps(scale, exp_eps);
+    }
+    l_rows.push(r1);
+
+    for r in 2..=n {
+        let deg = n - r;
+        let cols = deg / 2 + 1;
+        let a0 = &l_rows[r - 2][0];
+        let b0 = &l_rows[r - 1][0];
+        let ratio = a0.div(b0, max_terms)?;
+
+        let mut curr = Vec::with_capacity(cols);
+        for j in 0..cols {
+            let a_next = l_rows[r - 2]
+                .get(j + 1)
+                .cloned()
+                .unwrap_or_else(Laurent::zero);
+            let b_next = l_rows[r - 1].get(j + 1);
+            let val = match b_next {
+                Some(bn) if !bn.is_zero() => {
+                    let prod = ratio.mul(bn, max_terms)?;
+                    a_next.sub(&prod, max_terms)?
+                }
+                _ => a_next,
+            };
+            curr.push(val);
+        }
+
+        if r < n {
+            if curr.iter().all(Laurent::is_zero) {
+                used_aux_poly = true;
+                if first_aux_row.is_none() {
+                    first_aux_row = Some(r - 1);
+                }
+                curr = differentiate_aux_row_laurent(&l_rows[r - 1], deg + 1, cols)?;
+            } else if curr[0].is_zero() {
+                let (scale, exp_eps) = choose_epsilon_term(&l_rows[r - 1], &curr);
+                if first_eps_scale.is_none() {
+                    first_eps_scale = Some(scale);
+                }
+                curr[0] = Laurent::scaled_eps(scale, exp_eps);
+            }
+        }
+        l_rows.push(curr);
+    }
+
+    let v_pos = count_laurent_sign_changes(&l_rows, true);
+    let v_neg = count_laurent_sign_changes(&l_rows, false);
+
+    // When `ε → 0⁺` and `ε → 0⁻` disagree, an imaginary-axis root pair was
+    // perturbed across the jω axis. Cross-check with the reciprocal polynomial
+    // `s → 1/s` (which preserves RHP root count without needing ε when regular).
+    let (sign_changes, use_neg_eval) = if v_pos == v_neg {
+        (v_pos, false)
+    } else if let Some(v_rev) = try_reversed_sign_changes(poly) {
+        if v_rev > 0 {
+            (v_rev, v_rev == v_neg)
+        } else {
+            (v_pos.min(v_neg), v_neg < v_pos)
+        }
+    } else {
+        (v_pos.min(v_neg), v_neg < v_pos)
+    };
+
+    // Choose a concrete `t > 0` in the asymptotic regime of every Laurent entry
+    // so the returned `RouthTable` has finite entries with the exact limiting signs.
+    let s_first = first_eps_scale.unwrap_or(1.0);
+    let target_t = (EPSILON_REL * max_coeff) / s_first;
+    let mut t = if target_t.is_finite() && target_t > 0.0 {
+        target_t.min(1e-6)
+    } else {
+        EPSILON_REL
+    };
+    for row in &l_rows {
+        for entry in row {
+            if entry.coeffs.len() < 2 {
+                continue;
+            }
+            let c0 = entry.coeffs[0].abs();
+            for (k, &ck) in entry.coeffs.iter().enumerate().skip(1) {
+                if ck == 0.0 {
+                    continue;
+                }
+                let ratio = ck.abs() / c0;
+                if ratio.is_finite() && ratio > 0.0 {
+                    let bound = (1e-3 / ratio).powf(1.0 / (k as f64));
+                    if bound.is_finite() && bound > 0.0 {
+                        t = t.min(bound);
+                    }
+                }
+            }
+        }
+    }
+    t = t.max(1e-30);
+    let eval_t = if use_neg_eval { -t } else { t };
+
+    let rows: Vec<Vec<f64>> = l_rows
+        .iter()
+        .map(|row| row.iter().map(|e| e.eval_f64(eval_t)).collect())
+        .collect();
+
+    Ok(LaurentRouthResult {
+        rows,
+        sign_changes,
+        used_aux_poly,
+        first_aux_row,
+    })
+}
+
 /// Core Routh-Hurwitz builder returning both the public [`RouthReport`] and the
 /// row index of the first auxiliary polynomial (if any).
 fn build_routh_internal(coeffs: &[f64]) -> Result<RouthInternal, RouthError> {
@@ -178,110 +851,46 @@ fn build_routh_internal(coeffs: &[f64]) -> Result<RouthInternal, RouthError> {
         });
     }
 
-    let max_coeff = poly.iter().fold(0.0_f64, |m, &c| m.max(c.abs()));
-    let epsilon = EPSILON_REL * max_coeff;
-    if !epsilon.is_finite() || epsilon == 0.0 {
-        return Err(RouthError::NonFinite);
-    }
-
     let has_origin_root = poly[n] == 0.0;
+    let has_non_positive_non_const = poly[1..n].iter().any(|&c| c <= 0.0);
+    let has_negative_coeff = poly[1..].iter().any(|&c| c < 0.0);
 
-    let mut rows: Vec<Vec<f64>> = Vec::with_capacity(n + 1);
-    let mut used_epsilon = false;
-    let mut used_aux_poly = false;
-    let mut first_aux_row: Option<usize> = None;
-
-    // Row 0 (s^n) and Row 1 (s^{n-1}).
-    let r0: Vec<f64> = poly.iter().step_by(2).copied().collect();
-    let mut r1: Vec<f64> = poly.iter().skip(1).step_by(2).copied().collect();
-    rows.push(r0);
-
-    if n == 1 {
-        // Degree 1: row 1 is the s^0 row [a_0]; no further rows are derived.
-        rows.push(r1);
-    } else {
-        // Check Row 1 for all-zero or zero-leading singular cases.
-        if r1.iter().all(|&v| v == 0.0) {
-            used_aux_poly = true;
-            first_aux_row = Some(0);
-            let cols = (n - 1) / 2 + 1;
-            r1 = differentiate_aux_row(&rows[0], n, cols)?;
-        } else if r1[0] == 0.0 {
-            used_epsilon = true;
-            r1[0] = epsilon;
-        }
-        rows.push(r1);
-
-        // Compute rows r = 2..=n.
-        for r in 2..=n {
-            let deg = n - r;
-            let cols = deg / 2 + 1;
-            let a0 = rows[r - 2][0];
-            let b0 = rows[r - 1][0];
-
-            let mut curr = Vec::with_capacity(cols);
-            for j in 0..cols {
-                let a_next = rows[r - 2].get(j + 1).copied().unwrap_or(0.0);
-                let b_next = rows[r - 1].get(j + 1).copied().unwrap_or(0.0);
-
-                let ratio = a0 / b0;
-                let prod = ratio * b_next;
-                let p1 = b0 * a_next;
-                let p2 = a0 * b_next;
-                let raw = if p1.is_finite() && p2.is_finite() {
-                    (p1 - p2) / b0
-                } else {
-                    a_next - prod
-                };
-                if !raw.is_finite() {
-                    return Err(RouthError::NonFinite);
-                }
-
-                let term_scale = a_next.abs().max(prod.abs());
-                let val = if raw.abs() <= ZERO_TOL_REL * term_scale {
-                    0.0
-                } else {
-                    clean_zero(raw)
-                };
-                curr.push(val);
+    let (rows, sign_changes, used_epsilon, used_aux_poly, first_aux_row) =
+        match build_routh_f64(&poly)? {
+            F64RouthOutcome::Complete {
+                rows,
+                used_aux_poly,
+                first_aux_row,
+            } => {
+                let sign_changes = count_f64_sign_changes(&rows);
+                (rows, sign_changes, false, used_aux_poly, first_aux_row)
             }
-
-            if r < n {
-                if curr.iter().all(|&v| v == 0.0) {
-                    used_aux_poly = true;
-                    if first_aux_row.is_none() {
-                        first_aux_row = Some(r - 1);
-                    }
-                    curr = differentiate_aux_row(&rows[r - 1], deg + 1, cols)?;
-                } else if curr[0] == 0.0 {
-                    used_epsilon = true;
-                    curr[0] = epsilon;
-                }
+            F64RouthOutcome::HitEpsilon => {
+                let res = build_routh_laurent(&poly)?;
+                (
+                    res.rows,
+                    res.sign_changes,
+                    true,
+                    res.used_aux_poly,
+                    res.first_aux_row,
+                )
             }
-            rows.push(curr);
-        }
-    }
-
-    // Count sign changes in the first column (skipping exact 0.0 on the s^0 row).
-    let mut sign_changes = 0usize;
-    let mut prev_sign = rows[0][0].signum();
-    for row in &rows[1..] {
-        let val = row[0];
-        if val == 0.0 {
-            continue;
-        }
-        let s = val.signum();
-        if s != prev_sign {
-            sign_changes += 1;
-            prev_sign = s;
-        }
-    }
+        };
 
     // Determine stability classification and jω root pair count.
-    let stability = if sign_changes > 0 {
-        Stability::Unstable {
-            rhp_roots: sign_changes,
-        }
+    // A zero leading entry in a non-zero row (`used_epsilon`) implies a vanishing
+    // Hurwitz determinant and at least one open RHP root; similarly, any normalized
+    // coefficient other than a_0 that is <= 0 prevents Hurwitz stability.
+    let (final_sign_changes, stability) = if sign_changes > 0 {
+        (
+            sign_changes,
+            Stability::Unstable {
+                rhp_roots: sign_changes,
+            },
+        )
+    } else if used_epsilon || has_negative_coeff {
+        let rhp_roots = if poly[n] < 0.0 { 1 } else { 2 };
+        (rhp_roots, Stability::Unstable { rhp_roots })
     } else if let Some(aux_idx) = first_aux_row {
         // The first auxiliary polynomial A(s) has the form s^k * B(s), where B(s)
         // is an even polynomial with B(0) != 0 and degree 2 * last_nz.
@@ -289,23 +898,28 @@ fn build_routh_internal(coeffs: &[f64]) -> Result<RouthInternal, RouthError> {
         // LHP roots, so all 2 * last_nz roots of B(s) are pure imaginary ±jω pairs.
         let aux_row = &rows[aux_idx];
         let last_nz = aux_row.iter().rposition(|&v| v != 0.0).unwrap_or(0);
-        if last_nz > 0 || has_origin_root {
-            Stability::MarginallyStable {
-                jw_root_pairs: last_nz,
-            }
+        if last_nz > 0 || has_origin_root || has_non_positive_non_const {
+            (
+                0,
+                Stability::MarginallyStable {
+                    jw_root_pairs: last_nz,
+                },
+            )
         } else {
-            Stability::Stable
+            (0, Stability::Stable)
         }
     } else if has_origin_root {
-        Stability::MarginallyStable { jw_root_pairs: 0 }
+        (0, Stability::MarginallyStable { jw_root_pairs: 0 })
+    } else if has_non_positive_non_const {
+        (2, Stability::Unstable { rhp_roots: 2 })
     } else {
-        Stability::Stable
+        (0, Stability::Stable)
     };
 
     Ok(RouthInternal {
         report: RouthReport {
             table: RouthTable { rows },
-            sign_changes,
+            sign_changes: final_sign_changes,
             stability,
             used_epsilon,
             used_aux_poly,

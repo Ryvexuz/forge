@@ -636,3 +636,97 @@ fn scaling_invariance_and_overflow_fails_closed() {
         Err(RouthError::NonFinite)
     );
 }
+
+#[test]
+fn regression_epsilon_limit_ill_scaled_cubics() {
+    // s^3 + s + 1e-12 = (s + δ)(s^2 - δs + 1) has 2 RHP roots at Re ≈ +δ/2.
+    // A fixed ε = 1e-9 wrongly gave r2 = +0.999 and Stability::Stable.
+    let c1 = [1.0, 0.0, 1.0, 1e-12];
+    let r1 = routh_table(&c1).unwrap();
+    assert_table_shape(&r1.table, 3);
+    assert!(r1.used_epsilon);
+    assert!(!r1.used_aux_poly);
+    assert_eq!(r1.sign_changes, 2);
+    assert_eq!(r1.stability, Stability::Unstable { rhp_roots: 2 });
+    assert!(r1.table.rows[2][0] < 0.0);
+    assert!(!is_hurwitz_stable(&c1).unwrap());
+
+    // s^3 + 1e6 s + 1e-4 also has 2 RHP roots.
+    let c2 = [1.0, 0.0, 1e6, 1e-4];
+    let r2 = routh_table(&c2).unwrap();
+    assert_table_shape(&r2.table, 3);
+    assert!(r2.used_epsilon);
+    assert!(!r2.used_aux_poly);
+    assert_eq!(r2.sign_changes, 2);
+    assert_eq!(r2.stability, Stability::Unstable { rhp_roots: 2 });
+    assert!(r2.table.rows[2][0] < 0.0);
+    assert!(!is_hurwitz_stable(&c2).unwrap());
+
+    // Negated polynomial yields identical report.
+    let neg_c1: Vec<f64> = c1.iter().map(|&v| -v).collect();
+    assert_eq!(routh_table(&neg_c1).unwrap(), r1);
+
+    // Scaling invariance across wide magnitudes.
+    for scale in [1e-50, 1e-6, 1e6, 1e50] {
+        let scaled: Vec<f64> = c1.iter().map(|&v| v * scale).collect();
+        let rep = routh_table(&scaled).unwrap();
+        assert_eq!(rep.stability, Stability::Unstable { rhp_roots: 2 });
+        assert_eq!(rep.sign_changes, 2);
+    }
+
+    // critical_gain must not falsely bracket s^3 + s + K as stable near K = 1e-12.
+    assert_eq!(critical_gain(&[1.0, 0.0, 1.0, 0.0], &[1.0]).unwrap(), None);
+}
+
+#[test]
+fn regression_epsilon_limit_higher_order_and_extreme_ratios() {
+    // s^4 + 2s^3 + 2s^2 + 4s + 1e-12: all coefficients strictly positive, but
+    // Row 2 is [0, 1e-12] and true RHP root count is 2.
+    let c_pos = [1.0, 2.0, 2.0, 4.0, 1e-12];
+    let r_pos = routh_table(&c_pos).unwrap();
+    assert_table_shape(&r_pos.table, 4);
+    assert!(r_pos.used_epsilon);
+    assert_eq!(r_pos.sign_changes, 2);
+    assert_eq!(r_pos.stability, Stability::Unstable { rhp_roots: 2 });
+    assert!(!is_hurwitz_stable(&c_pos).unwrap());
+
+    // Extreme ratios below f64::EPSILON and down to 1e-300.
+    for coeffs in [
+        [1.0, 0.0, 1.0, 1e-20],
+        [1.0, 0.0, -1.0, 1e-12],
+        [1.0, 0.0, 1e10, 1e-300],
+    ] {
+        let rep = routh_table(&coeffs).unwrap();
+        assert_table_shape(&rep.table, 3);
+        assert!(rep.used_epsilon);
+        assert_eq!(rep.sign_changes, 2);
+        assert_eq!(rep.stability, Stability::Unstable { rhp_roots: 2 });
+    }
+
+    // s^3 + s - 1e-12 has 1 RHP real root and 2 LHP complex roots.
+    let r_one = routh_table(&[1.0, 0.0, 1.0, -1e-12]).unwrap();
+    assert!(r_one.used_epsilon);
+    assert_eq!(r_one.sign_changes, 1);
+    assert_eq!(r_one.stability, Stability::Unstable { rhp_roots: 1 });
+
+    // s(s^3 + s + 1e-12): root at origin combined with ill-scaled epsilon row.
+    let r_orig = routh_table(&[1.0, 0.0, 1.0, 1e-12, 0.0]).unwrap();
+    assert!(r_orig.used_epsilon);
+    assert_eq!(r_orig.sign_changes, 2);
+    assert_eq!(r_orig.stability, Stability::Unstable { rhp_roots: 2 });
+
+    // (s^2 + 1)(s^3 + 2s + 1) = s^5 + 3s^3 + s^2 + 2s + 1:
+    // jω pair ±j combined with an earlier zero leading entry; true RHP roots = 2.
+    let r_jw_eps = routh_table(&[1.0, 0.0, 3.0, 1.0, 2.0, 1.0]).unwrap();
+    assert_table_shape(&r_jw_eps.table, 5);
+    assert!(r_jw_eps.used_epsilon);
+    assert_eq!(r_jw_eps.sign_changes, 2);
+    assert_eq!(r_jw_eps.stability, Stability::Unstable { rhp_roots: 2 });
+
+    // s^7 + 1: triple consecutive epsilon rows, roots e^{i pi (2k+1)/7} -> 4 RHP roots.
+    let r_s7 = routh_table(&[1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0]).unwrap();
+    assert_table_shape(&r_s7.table, 7);
+    assert!(r_s7.used_epsilon);
+    assert_eq!(r_s7.sign_changes, 4);
+    assert_eq!(r_s7.stability, Stability::Unstable { rhp_roots: 4 });
+}
