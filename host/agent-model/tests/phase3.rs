@@ -365,6 +365,85 @@ fn contacts_classify_every_pair_on_every_backend() {
 }
 
 #[test]
+fn coincident_solids_interfere_on_faceted_and_mesh() {
+    use ContactKind::*;
+    let cases = [
+        ("a = box(10, 10, 10)\nb = box(10, 10, 10)", Interfering),
+        (
+            "a = cylinder(d=10, h=10)\nb = cylinder(d=10, h=10)",
+            Interfering,
+        ),
+        ("a = sphere(d=10)\nb = sphere(d=10)", Interfering),
+        // Partly coincident: b fills the lower half of a, sharing five faces.
+        ("a = box(10, 10, 10)\nb = box(10, 10, 5)", Interfering),
+        (
+            "a = box(10, 10, 10)\nb = box(10, 10, 10, at=(10, 0, 0))",
+            Contact,
+        ),
+        (
+            "a = box(10, 10, 10)\nb = box(10, 10, 10, at=(10, 10, 10))",
+            Contact,
+        ),
+    ];
+    for (kernel, backend) in [
+        ("", BrepBackend::Faceted),
+        ("kernel mesh\n", BrepBackend::Auto),
+    ] {
+        for (code, want) in cases {
+            let mut ses = session(backend);
+            let code = format!("{kernel}{code}");
+            eval(&mut ses, &code);
+            let pairs =
+                classify(&ses.state().parts, &[], None, &ContactOptions::default()).unwrap();
+            assert_eq!(pairs.len(), 1);
+            let p = &pairs[0];
+            assert_eq!(p.kind, want, "{code}: {p:?}");
+            match want {
+                Interfering => {
+                    assert!(p.gap_mm.is_none(), "{code}: {p:?}");
+                    let v = p.volume_mm3.unwrap_or_else(|| panic!("{code}: {p:?}"));
+                    assert!(v > 0.0, "{code}: {p:?}");
+                }
+                _ => assert_eq!(p.gap_mm, Some(0.0), "{code}: {p:?}"),
+            }
+            // The same verdict through `inspect what=contacts`.
+            let v = inspect(
+                &ses,
+                &InspectRequest {
+                    what: Some("contacts".into()),
+                    ..InspectRequest::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(
+                get(&v, &["counts", want.as_str()]).as_i64(),
+                Some(1),
+                "{code}"
+            );
+        }
+        // check_interference rolls a duplicate solid back in strict mode.
+        let mut ses = session(backend);
+        eval(&mut ses, &format!("{kernel}a = cylinder(d=10, h=10)"));
+        let opts = EvalOptions {
+            check_interference: true,
+            ..EvalOptions::default()
+        };
+        let e = ses
+            .eval(&format!("{kernel}b = cylinder(d=10, h=10)"), &opts)
+            .unwrap_err();
+        assert_eq!(e.code, ErrorCode::GateFailed, "{kernel}: {e}");
+        assert!(e.gate.iter().any(|g| g.contains("a/b: interfering")), "{e}");
+        assert_eq!(ses.part_names(), ["a"]);
+        // Touching is still fine.
+        ses.eval(
+            &format!("{kernel}c = box(10, 10, 10, at=(5, -5, 10))"),
+            &opts,
+        )
+        .unwrap();
+    }
+}
+
+#[test]
 fn contacts_inspect_focus_and_validation() {
     let mut c = Client::ready(BrepBackend::Faceted, None);
     let (d, err) = c.eval(ASSEMBLY);

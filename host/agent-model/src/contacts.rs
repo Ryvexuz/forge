@@ -333,6 +333,39 @@ fn sample_inside(a: &PartGeom<'_>, b: &PartGeom<'_>, tol: f64) -> bool {
     false
 }
 
+/// Whether a probe just inside a face of `a` (inset along the face normal, toward `a`'s
+/// interior) lies inside `b` deeper than `tol`. Coincident or partly coincident solids share
+/// faces, so they give no strict edge crossing and no strictly interior sample; their overlap
+/// still shows up here. Face-touching solids do not: the inset probe stays on `a`'s side.
+fn inset_inside(a: &PartGeom<'_>, b: &PartGeom<'_>, tol: f64) -> bool {
+    let depth = 4.0 * tol;
+    let inside_box = |p: V3| (0..3).all(|k| p[k] > b.lo[k] + tol && p[k] < b.hi[k] - tol);
+    for t in &a.tris {
+        let nrm = cross(sub(t[1], t[0]), sub(t[2], t[0]));
+        let l = len(nrm);
+        if l <= 1e-300 {
+            continue;
+        }
+        let centroid = scale(add(add(t[0], t[1]), t[2]), 1.0 / 3.0);
+        for side in [-1.0, 1.0] {
+            let p = add(centroid, scale(nrm, side * depth / l));
+            if inside_box(p)
+                && winding(p, &a.tris) > 0.5
+                && winding(p, &b.tris) > 0.5
+                && dist_to_surface(p, &b.tris, tol) > tol
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Whether the boxes of `a` and `b` overlap by more than `tol` on every axis.
+fn boxes_overlap(a: &PartGeom<'_>, b: &PartGeom<'_>, tol: f64) -> bool {
+    (0..3).all(|k| a.hi[k].min(b.hi[k]) - a.lo[k].max(b.lo[k]) > tol)
+}
+
 /// Edges of `a` that pass through the interior of a face of `b` with both ends beyond `tol`.
 fn crossings(a: &PartGeom<'_>, b: &PartGeom<'_>, tol: f64) -> usize {
     let mut n = 0;
@@ -546,7 +579,11 @@ pub fn classify(
                 }
                 None => {
                     let n = crossings(a, b, tol) + crossings(b, a, tol);
-                    let hit = n > 0 || sample_inside(a, b, tol) || sample_inside(b, a, tol);
+                    let hit = n > 0
+                        || sample_inside(a, b, tol)
+                        || sample_inside(b, a, tol)
+                        || (boxes_overlap(a, b, tol)
+                            && (inset_inside(a, b, tol) || inset_inside(b, a, tol)));
                     if hit {
                         rec.crossings = Some(n);
                         rec.volume_mm3 = mesh_overlap_volume(a.body, b.body);

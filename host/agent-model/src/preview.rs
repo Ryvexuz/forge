@@ -175,7 +175,7 @@ impl Scene {
 
     /// Adds one part's world-space triangles (non-finite triangles are skipped).
     pub fn add_triangles(&mut self, tris: &[[V3; 3]]) -> Result<(), ModelError> {
-        if self.tris.len() + tris.len() > MAX_TRIANGLES {
+        if self.tris.len().saturating_add(tris.len()) > MAX_TRIANGLES {
             return Err(ModelError::new(
                 ErrorCode::BadArgument,
                 format!("preview needs more than {MAX_TRIANGLES} triangles"),
