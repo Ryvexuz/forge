@@ -117,7 +117,8 @@ impl SpurGear {
     ///   positive.
     /// - `teeth` must be at least `3`.
     /// - `pressure_angle_deg` must lie strictly within `(0.0, 45.0)`.
-    /// - Derived pitch, tip, and root diameters must be finite.
+    /// - Derived pitch and tip diameters must be finite, and the derived root
+    ///   diameter must be finite and strictly positive.
     pub fn new(
         module: f64,
         teeth: u32,
@@ -157,6 +158,9 @@ impl SpurGear {
         }
         if !gear.root_diameter().is_finite() {
             return Err(GearError::NonFinite("root_diameter"));
+        }
+        if gear.root_diameter() <= 0.0 {
+            return Err(GearError::NonPositive("root_diameter"));
         }
 
         Ok(gear)
@@ -255,7 +259,7 @@ impl GearPair {
     /// Creates a validated meshing pair from a pinion and mating gear.
     ///
     /// Modules must agree within `1e-12` relative, pressure angles must be
-    /// equal, and the derived center distance must be finite.
+    /// equal, and the derived center distance and contact ratio must be finite.
     pub fn new(pinion: SpurGear, gear: SpurGear) -> Result<Self, GearError> {
         let max_mod = pinion.module.max(gear.module);
         if (pinion.module - gear.module).abs() > MODULE_REL_TOL * max_mod {
@@ -268,6 +272,9 @@ impl GearPair {
         let pair = Self { pinion, gear };
         if !pair.center_distance().is_finite() {
             return Err(GearError::NonFinite("center_distance"));
+        }
+        if !pair.contact_ratio().is_finite() {
+            return Err(GearError::NonFinite("contact_ratio"));
         }
         Ok(pair)
     }

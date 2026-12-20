@@ -396,6 +396,43 @@ fn calculations_are_deterministic_bitwise() {
 }
 
 #[test]
+fn non_positive_root_diameter_rejected() {
+    // Negative root diameter: d = 3, 2 * h_f * m = 10 -> d_f = -7.
+    assert_eq!(
+        SpurGear::new(1.0, 3, 20.0, 1.0, 5.0),
+        Err(GearError::NonPositive("root_diameter"))
+    );
+    // Zero root diameter: d = 3, 2 * h_f * m = 3 -> d_f = 0.
+    assert_eq!(
+        SpurGear::new(1.0, 3, 20.0, 1.0, 1.5),
+        Err(GearError::NonPositive("root_diameter"))
+    );
+    // Strictly positive root diameter still accepted.
+    assert!(SpurGear::new(1.0, 3, 20.0, 1.0, 1.25).is_ok());
+}
+
+#[test]
+fn extreme_addendum_non_finite_contact_ratio_rejected() {
+    // Tip and root diameters are finite and positive, but contact_ratio overflows to inf/inf = NaN.
+    let extreme = SpurGear::new(1e-170, 20, 20.0, 1e160, 1.25).expect("diameters finite");
+    assert_eq!(
+        GearPair::new(extreme, extreme),
+        Err(GearError::NonFinite("contact_ratio"))
+    );
+
+    // Also rejected when only one gear in the pair has an extreme addendum coefficient.
+    let normal = SpurGear::standard(1e-170, 20).expect("valid normal gear");
+    assert_eq!(
+        GearPair::new(extreme, normal),
+        Err(GearError::NonFinite("contact_ratio"))
+    );
+    assert_eq!(
+        GearPair::new(normal, extreme),
+        Err(GearError::NonFinite("contact_ratio"))
+    );
+}
+
+#[test]
 fn extreme_module_overflow_fails_closed() {
     assert_eq!(
         SpurGear::standard(f64::MAX, 20),
