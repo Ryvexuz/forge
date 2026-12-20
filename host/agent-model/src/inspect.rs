@@ -1,5 +1,5 @@
 //! Read-only inspection: part summaries, DSL history, kernel status, geometry features, lint,
-//! selector dry runs, contacts, 3D-printability checks and on-demand topic docs.
+//! selector dry runs, contacts, 3D-printability checks, UV unwraps and on-demand topic docs.
 
 use agent_api::JsonValue;
 use agent_api::mcp::json_obj;
@@ -52,7 +52,7 @@ extrude/revolve need brep. `part | to_mesh(tol)` converts brep -> mesh one way; 
 bore, on, align, mirror and patterns work on mesh parts; fillet and chamfer need brep. Mesh selectors group \
 coplanar triangles into faces; cylinders/spheres are recognised from recorded features. \
 Booleans use mesh_kernel (exact predicates) and fall back to a BSP polygon CSG for flush/coplanar faces; \
-operands touching only along an edge or at a point are rejected as non-manifold. Mesh parts export as stl only.",
+operands touching only along an edge or at a point are rejected as non-manifold. Mesh parts export as stl, 3mf and obj.",
     ),
     (
         "errors",
@@ -63,13 +63,14 @@ leaves the session untouched on any error; strict=false commits statements befor
     ),
     (
         "export",
-        "export {part, format: step|stl|dxf|png|3mf, name?, step_schema: ap214|ap203|ap242, views?}. Files are written as \
+        "export {part, format: step|stl|dxf|png|3mf|obj, name?, step_schema: ap214|ap203|ap242, views?}. Files are written as \
 <name>.<ext> directly under the server's --out root; name is [A-Za-z0-9_-]{1,64} and defaults to the part label or name. \
 dxf: R12 blueprint, one orthographic view per entry of views (front, top, right, iso; default all), hidden lines \
 dashed; OCCT parts get exact arcs/circles, faceted and mesh parts straight/crease edges. png: CPU-rendered 512x512 \
 sheet of the same views (2x2), flat shaded with silhouette lines, deterministic bytes. \
 3mf: 3MF Core package (mm, ZIP stored, deterministic bytes); part \"*\" writes every part as one \
-assembly (default name assembly). Returns {path, bytes, format, sha256}. eval accepts out:[{part, format, name?, views?}] to export after a successful \
+assembly (default name assembly). obj: Wavefront OBJ (mm) with LSCM UVs (v, vt, f v/vt; seam vertices get one vt \
+per chart), optional seam_angle_deg and margin as in topic uv; part \"*\" packs every part into one atlas. Returns {path, bytes, format, sha256}. eval accepts out:[{part, format, name?, views?}] to export after a successful \
 commit, and preview:true to write every part as preview.png (returns preview_path).",
     ),
     (
@@ -126,6 +127,19 @@ overhang (downward faces off the bed steeper than overhang_deg from vertical; 90
 low_bed_contact (< 5% of the footprint, or height > 10x sqrt(contact)). OCCT parts are tessellated like a 3mf export.",
     ),
     (
+        "uv",
+        "inspect what=uv [part] [seam_angle_deg=30] [margin=0.01] [detail=full] -> {chart_count, seam_edge_count, \
+triangle_count, uv_vertex_count, total_uv_area, coverage, packing_efficiency, texel_density (uv per mm), \
+flipped_triangles, overlap, overlap_count, fallback_charts, conformal_distortion{mean,max}, \
+area_distortion{min,max,mean}, stretch_l2, stretch_linf, per_part, charts:[{id, part, triangles, area_mm2, \
+uv_area, bbox}]}; detail=full adds uv:[{name, vt, f}]. Without part every part shares one atlas. Seams: \
+boundary, non-manifold or inconsistently wound edges and dihedral angles above seam_angle_deg (0..180). Charts \
+grow from the largest triangle while normals stay within 60 deg of the seed, then a spanning-tree cut makes \
+each a disk. Each chart is solved by LSCM (two farthest boundary pins, conjugate gradients; seed-plane \
+projection if that fails: fallback_charts), scaled to its 3D area, rotated (never mirrored) and shelf-packed \
+into [0,1]^2 with margin (0..0.25) around islands. Deterministic. export format=obj writes the same UVs.",
+    ),
+    (
         "tx",
         "tx op: checkpoint(name?) | rollback(name?: last checkpoint) | undo | redo | reset | status. Every committed \
 eval is one undo step. Mutating ops return the diff of what changed plus {op, undo, redo, checkpoints}. \
@@ -154,6 +168,10 @@ pub struct InspectRequest {
     pub min_wall_mm: Option<f64>,
     /// `print`: printer build volume `[x, y, z]` (mm, default 256 cubed).
     pub build_volume_mm: Option<[f64; 3]>,
+    /// `uv`: dihedral seam angle (degrees, default 30).
+    pub seam_angle_deg: Option<f64>,
+    /// `uv`: island gutter (UV units, default 0.01).
+    pub margin: Option<f64>,
 }
 
 impl InspectRequest {
@@ -164,6 +182,15 @@ impl InspectRequest {
             overhang_deg: self.overhang_deg.unwrap_or(d.overhang_deg),
             min_wall_mm: self.min_wall_mm.unwrap_or(d.min_wall_mm),
             build_volume_mm: self.build_volume_mm.unwrap_or(d.build_volume_mm),
+        }
+    }
+
+    /// The `uv` options: defaults overridden by the request's fields.
+    pub fn uv_options(&self) -> crate::uv::UvOptions {
+        let d = crate::uv::UvOptions::default();
+        crate::uv::UvOptions {
+            seam_angle_deg: self.seam_angle_deg.unwrap_or(d.seam_angle_deg),
+            margin: self.margin.unwrap_or(d.margin),
         }
     }
 }
@@ -378,12 +405,18 @@ pub fn inspect(session: &ModelSession, req: &InspectRequest) -> Result<JsonValue
             }
             crate::print_check::check_session(session, req.part.as_deref(), &req.print_options())
         }
+        "uv" => {
+            if let Some(n) = &req.part {
+                session.part(n).ok_or_else(|| unknown_part(session, n))?;
+            }
+            crate::uv::report(session, req.part.as_deref(), &req.uv_options(), req.full)
+        }
         other => Err(ModelError::new(
             ErrorCode::BadArgument,
             format!("unknown inspect target `{other}`"),
         )
         .with_hint(
-            "what: part | history | kernel | features | lint | select | contacts | print | topics",
+            "what: part | history | kernel | features | lint | select | contacts | print | uv | topics",
         )),
     }
 }

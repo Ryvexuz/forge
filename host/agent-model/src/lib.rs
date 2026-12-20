@@ -2,9 +2,10 @@
 //!
 //! A compact declarative language (`.fmodel`), named parts on two kernels (`brep` default via
 //! OCCT with a faceted pure-Rust fallback, `mesh` opt-in via `mesh_kernel`), transactional
-//! evaluation with an invariant gate and strict rollback, compact spatial diffs, STEP/STL/3MF
+//! evaluation with an invariant gate and strict rollback, compact spatial diffs, STEP/STL/3MF/OBJ
 //! export, a CPU 4-view PNG preview, DXF R12 blueprints, assembly contact classification,
-//! 3D-printability checks and a four-tool MCP server (`eval`, `inspect`, `tx`, `export`).
+//! 3D-printability checks, a deterministic LSCM UV unwrap and a four-tool MCP server (`eval`,
+//! `inspect`, `tx`, `export`).
 //!
 //! ```no_run
 //! use agent_model::{EvalOptions, ModelSession};
@@ -36,6 +37,7 @@ pub mod select;
 pub mod session;
 pub mod threemf;
 pub mod tx;
+pub mod uv;
 
 pub use contacts::{ContactKind, ContactOptions};
 pub use error::{ErrorCode, ModelError, Pos};
@@ -47,3 +49,4 @@ pub use preview::{PreviewOptions, View};
 pub use print_check::PrintCheckOptions;
 pub use session::{EvalOptions, ModelSession, SessionConfig};
 pub use tx::TxOp;
+pub use uv::{UvAtlas, UvOptions};

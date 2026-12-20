@@ -1,4 +1,4 @@
-//! STEP / STL / DXF / PNG / 3MF export and the output-root sandbox.
+//! STEP / STL / DXF / PNG / 3MF / OBJ export and the output-root sandbox.
 //!
 //! Files are written only directly inside a configured export root, named `<stem>.<ext>` where the
 //! stem is a validated label (`[A-Za-z0-9_-]{1,64}`), so no separator, `..`, drive prefix or
@@ -28,6 +28,8 @@ pub enum ExportFormat {
     Png,
     /// 3MF Core package (`part: "*"` writes every part as one assembly).
     ThreeMf,
+    /// Wavefront OBJ with LSCM UVs (`vt`, `f v/vt`); `part: "*"` packs every part in one atlas.
+    Obj,
 }
 
 /// `part` value that selects every part (3MF assembly export).
@@ -35,7 +37,7 @@ pub const ALL_PARTS: &str = "*";
 /// Default file stem of an all-parts export.
 pub const ASSEMBLY_STEM: &str = "assembly";
 
-const FORMATS_HINT: &str = "supported formats: step, stl, dxf, png, 3mf";
+const FORMATS_HINT: &str = "supported formats: step, stl, dxf, png, 3mf, obj";
 
 impl ExportFormat {
     pub fn parse(s: &str) -> Result<Self, ModelError> {
@@ -45,6 +47,7 @@ impl ExportFormat {
             "dxf" => Ok(Self::Dxf),
             "png" => Ok(Self::Png),
             "3mf" => Ok(Self::ThreeMf),
+            "obj" => Ok(Self::Obj),
             "gltf" | "usda" => Err(ModelError::new(
                 ErrorCode::Unsupported,
                 format!("export format `{s}` is not available in this build"),
@@ -65,6 +68,7 @@ impl ExportFormat {
             Self::Dxf => "dxf",
             Self::Png => "png",
             Self::ThreeMf => "3mf",
+            Self::Obj => "obj",
         }
     }
 }
@@ -77,6 +81,8 @@ pub struct ExportOptions {
     pub views: Vec<View>,
     /// Sheet size for `png`.
     pub size: (u32, u32),
+    /// Unwrap settings for `obj`.
+    pub uv: crate::uv::UvOptions,
 }
 
 impl Default for ExportOptions {
@@ -85,6 +91,7 @@ impl Default for ExportOptions {
             step_schema: StepWriteSchema::Ap214Is,
             views: View::ALL.to_vec(),
             size: (preview::DEFAULT_SIZE, preview::DEFAULT_SIZE),
+            uv: crate::uv::UvOptions::default(),
         }
     }
 }
@@ -142,6 +149,9 @@ pub fn export_bytes_with(
             .collect::<Result<Vec<_>, _>>()?;
         return crate::threemf::encode(&meshes);
     }
+    if format == ExportFormat::Obj && part == ALL_PARTS {
+        return crate::uv::unwrap_session(session, None, &opts.uv).map(|a| a.obj_bytes());
+    }
     let p = session.part(part).ok_or_else(|| {
         let hint =
             match crate::eval::nearest(part, session.state().parts.keys().map(String::as_str)) {
@@ -167,6 +177,10 @@ pub fn export_bytes_with(
         }
         ExportFormat::ThreeMf => {
             crate::threemf::encode(&[crate::threemf::body_mesh(part, &p.body)?])
+        }
+        ExportFormat::Obj => {
+            let mesh = crate::threemf::body_mesh(part, &p.body)?;
+            crate::uv::unwrap_meshes(&[mesh], &opts.uv).map(|a| a.obj_bytes())
         }
     }
 }
