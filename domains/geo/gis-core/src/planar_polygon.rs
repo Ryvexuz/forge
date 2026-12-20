@@ -66,6 +66,8 @@ pub enum PolygonError {
     ZeroArea,
     /// The boundary tolerance was negative or `NaN`.
     NegativeTolerance,
+    /// Intermediate or final computation overflowed the finite `f64` range.
+    Overflow,
 }
 
 impl fmt::Display for PolygonError {
@@ -81,6 +83,9 @@ impl fmt::Display for PolygonError {
             Self::ZeroArea => write!(f, "polygon has zero signed area"),
             Self::NegativeTolerance => {
                 write!(f, "boundary tolerance must be non-negative and not NaN")
+            }
+            Self::Overflow => {
+                write!(f, "polygon computation overflowed finite f64 range")
             }
         }
     }
@@ -175,36 +180,69 @@ fn validate_polygon(poly: &[[f64; 2]]) -> Result<&[[f64; 2]], PolygonError> {
     Ok(ring)
 }
 
-/// Computes `2 * signed_area` relative to the first vertex `ring[0]`.
-fn twice_signed_area_unchecked(ring: &[[f64; 2]]) -> f64 {
-    let origin = ring[0];
+/// Returns exact power-of-two scale factors `(inv, scale)` with `inv * scale == 1.0`
+/// that map the largest coordinate magnitude in `ring` into `[0.5, 4.0)` (or `(1.0, 1.0)`
+/// when all coordinates are zero).
+fn coord_scale_factors(ring: &[[f64; 2]]) -> (f64, f64) {
+    let mut max_abs = 0.0f64;
+    for v in ring {
+        max_abs = max_abs.max(v[0].abs()).max(v[1].abs());
+    }
+    if max_abs == 0.0 {
+        return (1.0, 1.0);
+    }
+    let biased_exp = ((max_abs.to_bits() >> 52) & 0x7ff) as i32;
+    let shift = (biased_exp - 1023).clamp(-1022, 1022);
+    let inv = f64::from_bits(((1023 - shift) as u64) << 52);
+    let scale = f64::from_bits(((1023 + shift) as u64) << 52);
+    (inv, scale)
+}
+
+/// Computes `(2 * scaled_signed_area, scale)` relative to the first vertex `ring[0]`,
+/// scaling coordinates by an exact power of two to prevent intermediate overflow/underflow.
+fn scaled_twice_signed_area(ring: &[[f64; 2]]) -> (f64, f64) {
+    let (inv, scale) = coord_scale_factors(ring);
+    let origin = [ring[0][0] * inv, ring[0][1] * inv];
     let mut acc = NeumaierSum::new();
     for pair in ring[1..].windows(2) {
-        let ax = pair[0][0] - origin[0];
-        let ay = pair[0][1] - origin[1];
-        let bx = pair[1][0] - origin[0];
-        let by = pair[1][1] - origin[1];
+        let ax = pair[0][0] * inv - origin[0];
+        let ay = pair[0][1] * inv - origin[1];
+        let bx = pair[1][0] * inv - origin[0];
+        let by = pair[1][1] * inv - origin[1];
         acc.add(ax * by - bx * ay);
     }
-    acc.finish()
+    (acc.finish(), scale)
 }
 
 /// Signed area of a planar polygon via the shoelace formula relative to the first vertex.
 ///
 /// Counter-clockwise polygons have positive area; clockwise polygons have negative area.
+/// Returns [`PolygonError::Overflow`] if the resulting area exceeds the finite `f64` range.
 pub fn signed_area(poly: &[[f64; 2]]) -> Result<f64, PolygonError> {
     let ring = validate_polygon(poly)?;
-    Ok(0.5 * twice_signed_area_unchecked(ring))
+    let (area2, scale) = scaled_twice_signed_area(ring);
+    let area = ((0.5 * area2) * scale) * scale;
+    if !area.is_finite() {
+        return Err(PolygonError::Overflow);
+    }
+    Ok(area)
 }
 
 /// Winding orientation of a non-degenerate planar polygon.
 ///
-/// Returns [`PolygonError::ZeroArea`] when the signed area is zero.
+/// Uses power-of-two scaling so orientation remains well-defined even when the polygon's
+/// area exceeds `f64::MAX` or underflows below `f64::MIN_POSITIVE`.
+/// Returns [`PolygonError::ZeroArea`] when the signed area is zero, and
+/// [`PolygonError::Overflow`] if the scaled area is non-finite.
 pub fn orientation(poly: &[[f64; 2]]) -> Result<Orientation, PolygonError> {
-    let area = signed_area(poly)?;
-    if area > 0.0 {
+    let ring = validate_polygon(poly)?;
+    let (area2, _scale) = scaled_twice_signed_area(ring);
+    if !area2.is_finite() {
+        return Err(PolygonError::Overflow);
+    }
+    if area2 > 0.0 {
         Ok(Orientation::CounterClockwise)
-    } else if area < 0.0 {
+    } else if area2 < 0.0 {
         Ok(Orientation::Clockwise)
     } else {
         Err(PolygonError::ZeroArea)
@@ -213,21 +251,24 @@ pub fn orientation(poly: &[[f64; 2]]) -> Result<Orientation, PolygonError> {
 
 /// Area-weighted centroid `[cx, cy]` of a non-degenerate planar polygon.
 ///
-/// Computed relative to the first vertex with compensated summation for numeric stability.
-/// Returns [`PolygonError::ZeroArea`] when the signed area is zero.
+/// Computed relative to the first vertex with exact power-of-two scaling and compensated
+/// summation for numeric stability across extreme coordinate magnitudes.
+/// Returns [`PolygonError::ZeroArea`] when the signed area is zero, and
+/// [`PolygonError::Overflow`] if an intermediate or final result is non-finite.
 pub fn centroid(poly: &[[f64; 2]]) -> Result<[f64; 2], PolygonError> {
     let ring = validate_polygon(poly)?;
-    let origin = ring[0];
+    let (inv, scale) = coord_scale_factors(ring);
+    let origin = [ring[0][0] * inv, ring[0][1] * inv];
 
     let mut twice_area = NeumaierSum::new();
     let mut cx_acc = NeumaierSum::new();
     let mut cy_acc = NeumaierSum::new();
 
     for pair in ring[1..].windows(2) {
-        let ax = pair[0][0] - origin[0];
-        let ay = pair[0][1] - origin[1];
-        let bx = pair[1][0] - origin[0];
-        let by = pair[1][1] - origin[1];
+        let ax = pair[0][0] * inv - origin[0];
+        let ay = pair[0][1] * inv - origin[1];
+        let bx = pair[1][0] * inv - origin[0];
+        let by = pair[1][1] * inv - origin[1];
         let cross = ax * by - bx * ay;
         twice_area.add(cross);
         cx_acc.add((ax + bx) * cross);
@@ -235,30 +276,54 @@ pub fn centroid(poly: &[[f64; 2]]) -> Result<[f64; 2], PolygonError> {
     }
 
     let area2 = twice_area.finish();
+    if !area2.is_finite() {
+        return Err(PolygonError::Overflow);
+    }
     if area2 == 0.0 {
         return Err(PolygonError::ZeroArea);
     }
 
+    let cx_sum = cx_acc.finish();
+    let cy_sum = cy_acc.finish();
+    if !cx_sum.is_finite() || !cy_sum.is_finite() {
+        return Err(PolygonError::Overflow);
+    }
+
     let denom = 3.0 * area2;
-    Ok([
-        origin[0] + cx_acc.finish() / denom,
-        origin[1] + cy_acc.finish() / denom,
-    ])
+    let cx = (origin[0] + cx_sum / denom) * scale;
+    let cy = (origin[1] + cy_sum / denom) * scale;
+    if !cx.is_finite() || !cy.is_finite() {
+        return Err(PolygonError::Overflow);
+    }
+    Ok([cx, cy])
 }
 
 /// Total perimeter length of a planar polygon including the implicit closing edge.
+///
+/// Returns [`PolygonError::Overflow`] if any edge length or the total perimeter
+/// exceeds the finite `f64` range.
 pub fn perimeter(poly: &[[f64; 2]]) -> Result<f64, PolygonError> {
     let ring = validate_polygon(poly)?;
     let mut acc = NeumaierSum::new();
     for pair in ring.windows(2) {
-        let dx = pair[1][0] - pair[0][0];
-        let dy = pair[1][1] - pair[0][1];
-        acc.add(dx.hypot(dy));
+        let edge = (pair[1][0] - pair[0][0]).hypot(pair[1][1] - pair[0][1]);
+        if !edge.is_finite() {
+            return Err(PolygonError::Overflow);
+        }
+        acc.add(edge);
     }
     let last = ring[ring.len() - 1];
     let first = ring[0];
-    acc.add((first[0] - last[0]).hypot(first[1] - last[1]));
-    Ok(acc.finish())
+    let closing = (first[0] - last[0]).hypot(first[1] - last[1]);
+    if !closing.is_finite() {
+        return Err(PolygonError::Overflow);
+    }
+    acc.add(closing);
+    let total = acc.finish();
+    if !total.is_finite() {
+        return Err(PolygonError::Overflow);
+    }
+    Ok(total)
 }
 
 /// Returns > 0 if `p` is left of directed line `a -> b`, 0 if collinear, < 0 if right.

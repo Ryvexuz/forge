@@ -637,6 +637,109 @@ fn determinism_across_repeated_calls() {
 }
 
 #[test]
+fn large_square_1e155_no_nan_or_inf() {
+    let s = 1.0e155;
+    let ccw = [[0.0, 0.0], [s, 0.0], [s, s], [0.0, s]];
+    let cw = [[0.0, 0.0], [0.0, s], [s, s], [s, 0.0]];
+
+    // Mathematical area 1e310 exceeds f64::MAX, so signed_area must report Overflow.
+    assert_eq!(signed_area(&ccw), Err(PolygonError::Overflow));
+    assert_eq!(signed_area(&cw), Err(PolygonError::Overflow));
+
+    // Scaled orientation and centroid remain exact and finite, matching locate/winding_number.
+    assert_eq!(orientation(&ccw), Ok(Orientation::CounterClockwise));
+    assert_eq!(orientation(&cw), Ok(Orientation::Clockwise));
+
+    let c_ccw = centroid(&ccw).unwrap();
+    assert!(c_ccw[0].is_finite() && c_ccw[1].is_finite());
+    assert_rel_approx(c_ccw[0], 0.5 * s, 1e-12, "1e155 ccw centroid.x");
+    assert_rel_approx(c_ccw[1], 0.5 * s, 1e-12, "1e155 ccw centroid.y");
+
+    let c_cw = centroid(&cw).unwrap();
+    assert!(c_cw[0].is_finite() && c_cw[1].is_finite());
+    assert_rel_approx(c_cw[0], 0.5 * s, 1e-12, "1e155 cw centroid.x");
+    assert_rel_approx(c_cw[1], 0.5 * s, 1e-12, "1e155 cw centroid.y");
+
+    let p = perimeter(&ccw).unwrap();
+    assert!(p.is_finite());
+    assert_rel_approx(p, 4.0 * s, 1e-12, "1e155 perimeter");
+
+    assert_eq!(winding_number(&ccw, c_ccw).unwrap(), 1);
+    assert_eq!(locate(&ccw, c_ccw, 0.0).unwrap(), PointLocation::Inside);
+}
+
+#[test]
+fn large_square_1e103_centroid_and_area_finite() {
+    let s = 1.0e103;
+    let sq = [[0.0, 0.0], [s, 0.0], [s, s], [0.0, s]];
+
+    let area = signed_area(&sq).unwrap();
+    assert!(area.is_finite());
+    assert_rel_approx(area, s * s, 1e-12, "1e103 area");
+
+    assert_eq!(orientation(&sq), Ok(Orientation::CounterClockwise));
+
+    let c = centroid(&sq).unwrap();
+    assert!(c[0].is_finite() && c[1].is_finite());
+    assert_rel_approx(c[0], 0.5 * s, 1e-12, "1e103 centroid.x");
+    assert_rel_approx(c[1], 0.5 * s, 1e-12, "1e103 centroid.y");
+
+    let p = perimeter(&sq).unwrap();
+    assert!(p.is_finite());
+    assert_rel_approx(p, 4.0 * s, 1e-12, "1e103 perimeter");
+}
+
+#[test]
+fn large_square_1e154_signed_area_remains_finite() {
+    let s = 1.0e154;
+    let sq = [[0.0, 0.0], [s, 0.0], [s, s], [0.0, s]];
+
+    // True area 1e308 < f64::MAX, though 2 * area would overflow without scaling.
+    let area = signed_area(&sq).unwrap();
+    assert!(area.is_finite());
+    assert_rel_approx(area, 1.0e308, 1e-12, "1e154 area");
+    assert_eq!(orientation(&sq), Ok(Orientation::CounterClockwise));
+
+    let c = centroid(&sq).unwrap();
+    assert_rel_approx(c[0], 0.5 * s, 1e-12, "1e154 centroid.x");
+    assert_rel_approx(c[1], 0.5 * s, 1e-12, "1e154 centroid.y");
+}
+
+#[test]
+fn near_f64_max_perimeter_reports_overflow() {
+    let s = 1.0e308;
+    let sq = [[0.0, 0.0], [s, 0.0], [s, s], [0.0, s]];
+    assert_eq!(perimeter(&sq), Err(PolygonError::Overflow));
+    assert_eq!(signed_area(&sq), Err(PolygonError::Overflow));
+    assert_eq!(orientation(&sq), Ok(Orientation::CounterClockwise));
+    let c = centroid(&sq).unwrap();
+    assert!(c[0].is_finite() && c[1].is_finite());
+    assert_rel_approx(c[0], 0.5 * s, 1e-12, "1e308 sq centroid.x");
+    assert_rel_approx(c[1], 0.5 * s, 1e-12, "1e308 sq centroid.y");
+
+    // Edge difference 1e308 - (-1e308) overflows to infinity.
+    let tri = [[-s, 0.0], [s, 0.0], [0.0, s]];
+    assert_eq!(perimeter(&tri), Err(PolygonError::Overflow));
+    assert_eq!(signed_area(&tri), Err(PolygonError::Overflow));
+    assert_eq!(orientation(&tri), Ok(Orientation::CounterClockwise));
+    let ct = centroid(&tri).unwrap();
+    assert!(ct[0].is_finite() && ct[1].is_finite());
+    assert_approx(ct[0], 0.0, 1e-12 * s, "1e308 tri centroid.x");
+    assert_rel_approx(ct[1], s / 3.0, 1e-12, "1e308 tri centroid.y");
+}
+
+#[test]
+fn tiny_square_1e_minus_200_orientation_and_centroid() {
+    let s = 1.0e-200;
+    let sq = [[0.0, 0.0], [s, 0.0], [s, s], [0.0, s]];
+    assert_eq!(orientation(&sq), Ok(Orientation::CounterClockwise));
+    let c = centroid(&sq).unwrap();
+    assert!(c[0].is_finite() && c[1].is_finite());
+    assert_approx(c[0], 0.5 * s, 1e-12 * s, "1e-200 centroid.x");
+    assert_approx(c[1], 0.5 * s, 1e-12 * s, "1e-200 centroid.y");
+}
+
+#[test]
 fn display_formats_are_non_empty() {
     let messages = [
         Orientation::CounterClockwise.to_string(),
@@ -649,6 +752,7 @@ fn display_formats_are_non_empty() {
         PolygonError::NonFinite { index: usize::MAX }.to_string(),
         PolygonError::ZeroArea.to_string(),
         PolygonError::NegativeTolerance.to_string(),
+        PolygonError::Overflow.to_string(),
     ];
     for msg in messages {
         assert!(!msg.is_empty());
