@@ -9,6 +9,7 @@ pub mod config;
 pub mod edl;
 pub mod file_variant;
 pub mod linear_preview;
+pub mod loudness_meter;
 pub mod movie;
 pub mod preview;
 pub mod proxy_relink;
