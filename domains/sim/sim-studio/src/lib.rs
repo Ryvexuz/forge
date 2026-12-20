@@ -5,6 +5,7 @@
 //! fail-closed validation and targeted fault injection.
 
 pub mod cht;
+pub mod convergence;
 
 pub use cht::{ChtConfig, ChtIteration, ChtReport, ChtWall, solve_cht_picard};
 
