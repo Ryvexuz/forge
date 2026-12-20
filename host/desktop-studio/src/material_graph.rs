@@ -871,22 +871,6 @@ fn validate_roles(graph: &Graph, output: NodeId, solid: NodeId) -> Result<(), St
 }
 
 impl ProceduralTextureGraph {
-    pub(crate) fn authored(
-        text: &str,
-        blend_node: NodeId,
-        solid_node: NodeId,
-    ) -> Result<Self, String> {
-        let document = open_graph(text)?;
-        validate_roles(document.graph(), blend_node, solid_node)?;
-        Ok(Self {
-            document,
-            blend_node,
-            solid_node,
-            authored: true,
-            applied_tint: None,
-        })
-    }
-
     /// Opens a bounded image graph document using an explicit library directory,
     /// without reading or mutating `ACTIVE_LIBRARY_DIR`.
     pub fn open_graph_in_dir(text: &str, dir: &Path) -> Result<GraphDocument, String> {

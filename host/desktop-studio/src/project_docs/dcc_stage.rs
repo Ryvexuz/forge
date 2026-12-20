@@ -229,9 +229,11 @@ mod tests {
     }
 
     fn base_valid_json() -> String {
-        let mut state = DccStageState::default();
-        state.stage_name = "unit_test_stage".to_owned();
-        state.scrub_time_sec = 0.25;
+        let state = DccStageState {
+            stage_name: "unit_test_stage".to_owned(),
+            scrub_time_sec: 0.25,
+            ..Default::default()
+        };
         state.to_json_string().expect("serialize base valid state")
     }
 

@@ -1486,12 +1486,26 @@ impl DesktopStudioApp {
             &self.proc_graph,
             &self.workspace.interactive.paint,
             &self.workspace.context.doc.db,
+            &self.material_library_dir(),
         )?;
         self.note_material_capture(&data);
         Ok(data)
     }
 
+    /// Applies a project, resolving linked material groups from the current
+    /// material library folder.
     pub fn apply_session(&mut self, data: &StudioSessionData) -> Result<(), String> {
+        let library_dir = self.material_library_dir();
+        self.apply_session_in(data, &library_dir)
+    }
+
+    /// Applies a project, resolving linked `.bsg` material groups strictly
+    /// from `library_dir` (normally the project's folder).
+    fn apply_session_in(
+        &mut self,
+        data: &StudioSessionData,
+        library_dir: &Path,
+    ) -> Result<(), String> {
         if self.graph_draft.is_some() {
             return Err("assign or abort the graph draft before loading".into());
         }
@@ -1500,12 +1514,12 @@ impl DesktopStudioApp {
         let draft = data
             .graph_draft
             .as_deref()
-            .map(material_graph::open_graph)
+            .map(|text| material_graph::open_graph_in_dir(text, library_dir))
             .transpose()?;
         let model = self.prepare_project_model(data.model.as_ref())?;
         let prepared_docs = project_docs::prepare_all(data)?;
         let loading_material = data.material.is_some();
-        let restored_material = data.restored_material()?;
+        let restored_material = data.restored_material(library_dir)?;
         let next_generation = if restored_material.is_some() {
             Some(
                 self.material_generation
@@ -1640,7 +1654,8 @@ impl DesktopStudioApp {
 
     pub fn load_session_from_path(&mut self, path: &Path) -> Result<StudioSessionData, String> {
         let (data, key, digest) = session::storage::Projects::open(path)?;
-        self.apply_session(&data)?;
+        let folder = key.parent().ok_or("Missing project folder")?;
+        self.apply_session_in(&data, folder)?;
         self.material_panel.beside(&key);
         self.session_files.remember(key, digest);
         if let Some((_, text)) = &data.model {

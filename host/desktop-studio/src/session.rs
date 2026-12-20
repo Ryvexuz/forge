@@ -8,7 +8,7 @@ pub(crate) mod storage;
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 
-use crate::material_graph::open_graph;
+use crate::material_graph::{active_library_dir, open_graph, open_graph_in_dir};
 use crate::studio_shell::AudioMasterFx;
 use live_link::level::LevelBiome;
 use nodegraph::document::GraphDocument;
@@ -289,6 +289,7 @@ impl StudioSessionData {
         graph: &ProceduralTextureGraph,
         paint: &TexturePaintCanvas,
         db: &AssetDb,
+        library_dir: &Path,
     ) -> Result<(), String> {
         let Some(source) = db.get_by_uri(SOURCE) else {
             if paint.stroke_count != 0 || paint.pixels != TexturePaintCanvas::default().pixels {
@@ -307,10 +308,11 @@ impl StudioSessionData {
         // The graph is the base layer. Save only pixels overridden by painting.
         let base = if graph.authored {
             paint.check_source(db)?;
-            let mut copy = ProceduralTextureGraph::authored(
+            let mut copy = ProceduralTextureGraph::authored_in_dir(
                 &graph.source()?,
                 graph.blend_node,
                 graph.solid_node,
+                library_dir,
             )?;
             copy.base_pixels(graph.applied_tint)?
         } else {
@@ -359,7 +361,12 @@ impl StudioSessionData {
         Ok(())
     }
 
-    pub(crate) fn restored_material(&self) -> Result<Option<RestoredMaterial>, String> {
+    /// Rebuilds the saved material. Linked `.bsg` groups resolve from
+    /// `library_dir` (the project's folder), never from thread-local state.
+    pub(crate) fn restored_material(
+        &self,
+        library_dir: &Path,
+    ) -> Result<Option<RestoredMaterial>, String> {
         let Some(body) = self.material.as_ref() else {
             return Ok(None);
         };
@@ -425,7 +432,12 @@ impl StudioSessionData {
                 .and_then(|s| s.split_once(','))
                 .ok_or("invalid material roles")?;
             let id = |s: &str| s.parse::<u64>().map(NodeId).map_err(|_| "invalid role ID");
-            let graph = ProceduralTextureGraph::authored(source, id(output)?, id(solid)?)?;
+            let graph = ProceduralTextureGraph::authored_in_dir(
+                source,
+                id(output)?,
+                id(solid)?,
+                library_dir,
+            )?;
             if graph.blend_factor() != self.nodegraph_blend
                 || graph.solid_luma() != self.nodegraph_solid
                 || tint.is_none()
@@ -572,7 +584,7 @@ impl StudioSessionData {
         format!("{body}session_sha256={}\n", sha256_hex(body.as_bytes()))
     }
 
-    fn parse_docs(text: &str) -> Result<Self, String> {
+    fn parse_docs(text: &str, library_dir: &Path) -> Result<Self, String> {
         if text.len() > MAX_FILE_BYTES {
             return Err("project exceeds size limit".into());
         }
@@ -608,7 +620,7 @@ impl StudioSessionData {
         if core.starts_with(DOCS_HEADER) {
             return Err("nested studio documents".into());
         }
-        let mut data = Self::from_text(core)?;
+        let mut data = Self::from_text_in(core, library_dir)?;
         for (name, doc) in docs {
             data.set_studio_doc(&name, doc)?;
         }
@@ -698,9 +710,18 @@ impl StudioSessionData {
         out
     }
 
+    /// Parses a project, resolving linked material groups from the active
+    /// material library. Prefer [`Self::from_text_in`] when the project's
+    /// folder is known.
     pub fn from_text(text: &str) -> Result<Self, String> {
+        Self::from_text_in(text, &active_library_dir())
+    }
+
+    /// Parses a project, resolving linked `.bsg` material groups strictly
+    /// from `library_dir`.
+    pub fn from_text_in(text: &str, library_dir: &Path) -> Result<Self, String> {
         if text.starts_with(DOCS_HEADER) {
-            return Self::parse_docs(text);
+            return Self::parse_docs(text, library_dir);
         }
         if text.len() > MAX_PROJECT_BYTES {
             return Err("session exceeds size limit".into());
@@ -716,23 +737,23 @@ impl StudioSessionData {
             let (project, _) = rest
                 .rsplit_once("session_sha256=")
                 .ok_or("missing recovery checksum")?;
-            let mut data = Self::parse_project(project)?;
-            open_graph(draft)?;
+            let mut data = Self::parse_project(project, library_dir)?;
+            open_graph_in_dir(draft, library_dir)?;
             data.graph_draft = Some(draft.to_string());
             if data.to_text() != text {
                 return Err("recovery checksum mismatch or noncanonical project".into());
             }
             return Ok(data);
         }
-        Self::parse_project(text)
+        Self::parse_project(text, library_dir)
     }
 
-    fn parse_project(text: &str) -> Result<Self, String> {
+    fn parse_project(text: &str, library_dir: &Path) -> Result<Self, String> {
         if text.len() > MAX_SAVED_BYTES {
             return Err("project exceeds size limit".into());
         }
         if !text.starts_with(MODEL_HEADER) {
-            return Self::parse_base(text);
+            return Self::parse_base(text, library_dir);
         }
         let (body, checksum) = text
             .rsplit_once("session_sha256=")
@@ -756,7 +777,7 @@ impl StudioSessionData {
             .filter(|n| (1..=MODEL_BYTES).contains(n))
             .ok_or("invalid model size")?;
         let (scene, base) = payload.split_at_checked(size).ok_or("truncated model")?;
-        let mut data = Self::parse_base(base)?;
+        let mut data = Self::parse_base(base, library_dir)?;
         data.model = Some((visible, scene.to_owned()));
         if data.to_text() != text {
             return Err("noncanonical model project".into());
@@ -765,7 +786,7 @@ impl StudioSessionData {
         Ok(data)
     }
 
-    fn parse_base(text: &str) -> Result<Self, String> {
+    fn parse_base(text: &str, library_dir: &Path) -> Result<Self, String> {
         if text.len() > MAX_SESSION_BYTES {
             return Err("session exceeds size limit".into());
         }
@@ -784,7 +805,7 @@ impl StudioSessionData {
             if data.to_text() != text {
                 return Err("invalid or incomplete project settings".into());
             }
-            data.restored_material()?;
+            data.restored_material(library_dir)?;
             return Ok(data);
         }
         Self::parse_settings(text)
@@ -930,7 +951,11 @@ impl StudioSessionData {
     }
 
     pub fn load_from_path(path: &Path) -> Result<Self, String> {
-        Self::from_text(&storage::read(path)?)
+        let folder = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        Self::from_text_in(&storage::read(path)?, folder)
     }
 }
 

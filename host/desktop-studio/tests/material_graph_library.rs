@@ -1412,3 +1412,120 @@ fn dir_explicit_open_and_authored_ignore_and_preserve_thread_local_library_dir()
     .join()
     .expect("fresh thread test must not panic");
 }
+
+/// Builds a linked-group material in `dir`, saves `dir/project.bssession` and
+/// returns the committed canvas. `scale`/`bias` define the `rust_metal` group
+/// (`gradient * scale + bias`).
+fn author_linked_project(dir: &Path, scale: f32, bias: f32) -> Vec<[u8; 4]> {
+    let mut app = App::new_cpu_preview();
+    app.set_material_library_dir(dir);
+    app.run_script_text(&format!(
+        "graph_new
+         graph_add image.gradient 0 0
+         graph_add image.solid 0 100 {scale}
+         graph_add image.multiply 200 0
+         graph_add image.solid 200 100 {bias}
+         graph_add image.add 400 0
+         graph_connect 0 2 a
+         graph_connect 1 2 b
+         graph_connect 2 4 a
+         graph_connect 3 4 b
+         graph_group_save rust_metal 1 2 3 4
+         graph_abort
+         graph_new"
+    ))
+    .unwrap();
+    let mut add = |line: &str| app.run_script_text(line).unwrap().queries.remove(0).1;
+    let grad = add("graph_add image.gradient 0 0");
+    let grp = add("graph_group_insert rust_metal 200 0");
+    let solid = add("graph_add image.solid 0 120 0.25");
+    let blend = add("graph_add image.blend 400 0 0.0");
+    let (in_ports, _) = query_ports(&mut app, &grp);
+    app.run_script_text(&format!(
+        "graph_connect {grad} {grp} {}
+         graph_connect {grp} {blend} a
+         graph_connect {solid} {blend} b
+         graph_assign {blend} {solid}",
+        in_ports[0]
+    ))
+    .unwrap();
+    assert_canvas_matches_luma(&app, |x, _| gradient_luma(x) * scale + bias);
+    app.save_session_to_path(&dir.join("project.bssession"))
+        .unwrap();
+    app.workspace.interactive.paint.pixels.clone()
+}
+
+/// HR-IW1-C blocker #1: a saved `.bssession` that references a linked `.bsg`
+/// group must reopen cold, in a fresh app on a fresh thread, without any prior
+/// `set_material_library_dir`. The group resolves from the project's folder,
+/// not from whatever library the thread last selected.
+#[test]
+fn cold_bssession_reopen_resolves_linked_group_from_project_folder() {
+    let dir = scratch_dir("matlib-cold-reopen");
+    let decoy = scratch_dir("matlib-cold-decoy");
+
+    let author_dir = dir.clone();
+    let expected = std::thread::spawn(move || author_linked_project(&author_dir, 0.5, 0.1))
+        .join()
+        .expect("authoring thread must not panic");
+    // A different `rust_metal` (gradient * 0.25 + 0.3) in another folder.
+    let decoy_dir = decoy.clone();
+    let decoy_pixels = std::thread::spawn(move || author_linked_project(&decoy_dir, 0.25, 0.3))
+        .join()
+        .expect("decoy thread must not panic");
+    assert_ne!(expected, decoy_pixels);
+
+    // 1) Cold open: fresh thread (library thread-local unset), fresh app,
+    //    no `set_material_library_dir`.
+    let cold_dir = dir.clone();
+    let cold_expected = expected.clone();
+    std::thread::spawn(move || {
+        let scene = cold_dir.join("project.bssession");
+        let mut app = App::new_cpu_preview();
+        app.load_session_from_path(&scene)
+            .expect("cold reopen of a linked-group project must succeed");
+        assert_canvas_matches_luma(&app, |x, _| gradient_luma(x) * 0.5 + 0.1);
+        assert_eq!(app.workspace.interactive.paint.pixels, cold_expected);
+        assert!(query_graph(&mut app).contains("asset/rust_metal.bsg"));
+        assert_eq!(app.material_library_dir(), cold_dir.canonicalize().unwrap());
+        // Reload re-resolves from the same project folder.
+        app.reload_linked_material_groups().unwrap();
+        assert_eq!(app.workspace.interactive.paint.pixels, cold_expected);
+    })
+    .join()
+    .expect("cold reopen thread must not panic");
+
+    // 2) A library selected for another folder must not leak into the load.
+    let stale_dir = dir.clone();
+    let stale_decoy = decoy.clone();
+    std::thread::spawn(move || {
+        let mut other = App::new_cpu_preview();
+        other.set_material_library_dir(&stale_decoy);
+        let mut app = App::new_cpu_preview();
+        app.load_session_from_path(&stale_dir.join("project.bssession"))
+            .expect("reopen with a stale library selection must succeed");
+        assert_canvas_matches_luma(&app, |x, _| gradient_luma(x) * 0.5 + 0.1);
+        assert_eq!(app.workspace.interactive.paint.pixels, expected);
+    })
+    .join()
+    .expect("stale-library thread must not panic");
+
+    // 3) Without the group beside the project, the cold open fails closed.
+    let orphan = scratch_dir("matlib-cold-orphan");
+    fs::copy(
+        dir.join("project.bssession"),
+        orphan.join("project.bssession"),
+    )
+    .unwrap();
+    std::thread::spawn(move || {
+        let mut app = App::new_cpu_preview();
+        let before = app.workspace.interactive.paint.pixels.clone();
+        assert!(
+            app.load_session_from_path(&orphan.join("project.bssession"))
+                .is_err()
+        );
+        assert_eq!(app.workspace.interactive.paint.pixels, before);
+    })
+    .join()
+    .expect("orphan thread must not panic");
+}

@@ -812,7 +812,7 @@ fn parse_display(cursor: &mut &str) -> Result<ColorPipelineSpec, String> {
                 return Err("baked_lut3d byte length mismatch".into());
             }
             let mut data = Vec::with_capacity(raw.len() / 16);
-            for chunk in raw.chunks_exact(16) {
+            for chunk in raw.as_chunks::<16>().0 {
                 let mut px = [0.0f32; 4];
                 for (i, slot) in px.iter_mut().enumerate() {
                     let v = f32::from_le_bytes([
@@ -871,7 +871,7 @@ fn parse_cube_lut(cursor: &mut &str) -> Result<Lut3D, String> {
         return Err("ws_cube_lut byte length mismatch".into());
     }
     let mut data = Vec::with_capacity(raw_bytes.len() / 24);
-    for chunk in raw_bytes.chunks_exact(24) {
+    for chunk in raw_bytes.as_chunks::<24>().0 {
         let mut rgb = [0.0f64; 3];
         for (i, slot) in rgb.iter_mut().enumerate() {
             let off = i * 8;
@@ -1298,7 +1298,7 @@ fn decode_hex_str(s: &str, max_bytes: usize, field: &str) -> Result<String, Stri
     }
     let mut bytes = Vec::with_capacity(s.len() / 2);
     let raw = s.as_bytes();
-    for pair in raw.chunks_exact(2) {
+    for pair in raw.as_chunks::<2>().0 {
         let hi = hex_nibble(pair[0]).ok_or_else(|| format!("invalid hex byte in {field}"))?;
         let lo = hex_nibble(pair[1]).ok_or_else(|| format!("invalid hex byte in {field}"))?;
         bytes.push((hi << 4) | lo);
@@ -1354,7 +1354,7 @@ fn decode_base64(input: &str, max_bytes: usize) -> Result<Vec<u8>, String> {
     }
     let mut out = Vec::with_capacity((bytes.len() / 4) * 3);
     let last_quartet = bytes.len() - 4;
-    for (offset, q) in bytes.chunks_exact(4).enumerate() {
+    for (offset, q) in bytes.as_chunks::<4>().0.iter().enumerate() {
         let is_last = offset * 4 == last_quartet;
         let v0 = b64_val(q[0]).ok_or("invalid base64 character")?;
         let v1 = b64_val(q[1]).ok_or("invalid base64 character")?;

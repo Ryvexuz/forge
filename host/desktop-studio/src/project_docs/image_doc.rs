@@ -514,12 +514,12 @@ fn parse_unit_f32_hex(raw: &str, name: &str) -> Result<f32, String> {
     Ok(val)
 }
 
-fn parse_tile_header<'a>(
-    raw: &'a str,
+fn parse_tile_header(
+    raw: &str,
     tiles_x: i32,
     tiles_y: i32,
     prev_coord: Option<(i32, i32)>,
-) -> Result<((i32, i32), &'a str), String> {
+) -> Result<((i32, i32), &str), String> {
     let (coords, b64) = raw
         .split_once(' ')
         .ok_or_else(|| format!("malformed tile entry '{raw}'"))?;
@@ -615,7 +615,7 @@ fn decode_hex_utf8(raw: &str, max_bytes: usize) -> Result<String, String> {
         ));
     }
     let mut out = Vec::with_capacity(decoded_len);
-    for pair in bytes.chunks_exact(2) {
+    for pair in bytes.as_chunks::<2>().0 {
         let hi = lower_hex_nibble(pair[0]).ok_or("invalid hex character in layer name")?;
         let lo = lower_hex_nibble(pair[1]).ok_or("invalid hex character in layer name")?;
         out.push((hi << 4) | lo);
@@ -804,7 +804,7 @@ where
                     .ok_or("RLE literal offset overflow")?;
                 let slice = data.get(pos..end).ok_or("truncated RLE literal run")?;
                 pos = end;
-                for chunk in slice.chunks_exact(ITEM_BYTES) {
+                for chunk in slice.as_chunks::<ITEM_BYTES>().0 {
                     out.push(read_item(chunk));
                 }
             }
@@ -957,7 +957,7 @@ fn decode_base64_strict(input: &str, max_decoded_bytes: usize) -> Result<Vec<u8>
     }
     let mut out = Vec::with_capacity(decoded_len);
     let num_chunks = bytes.len() / 4;
-    for (idx, chunk) in bytes.chunks_exact(4).enumerate() {
+    for (idx, chunk) in bytes.as_chunks::<4>().0.iter().enumerate() {
         let is_last = idx + 1 == num_chunks;
         let c0 = decode_base64_char(chunk[0]).ok_or("invalid base64 character")?;
         let c1 = decode_base64_char(chunk[1]).ok_or("invalid base64 character")?;

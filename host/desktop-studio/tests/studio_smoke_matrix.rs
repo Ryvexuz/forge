@@ -28,7 +28,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use compositor::ColorWheelsGrade;
 use desktop_studio::DesktopStudioApp;
-use desktop_studio::cad_workspace::OcctBrepPreset;
+use desktop_studio::cad_workspace::{CadWorkspace, OcctBrepPreset};
 use desktop_studio::eda_board_doc::EdaBoardDocument;
 use desktop_studio::session::StudioSessionData;
 use desktop_studio::studio_shell::{AudioMasterFx, StudioId};
@@ -338,18 +338,31 @@ fn run_cad(temp_dir: &Path) -> (MatrixRow, Iw1bStatus) {
     assert_ne!(expected_solid, initial_solid);
 
     // IW1-B OCCT B-rep CAD part check (gracefully record if native OCCT is unavailable).
+    // The `"cad"` project document persists the active parametric OCCT part, so the
+    // exported STEP must come from a live part installed on the app. The exported
+    // asset itself is derived output: after reopen it must be reproducible from the
+    // restored part, not stored in the project.
+    let preset = OcctBrepPreset::BossFlangedPlate;
     let occt_result = app
         .workspace
         .interactive
         .cad
-        .export_occt_brep_step_and_publish(
-            OcctBrepPreset::BossFlangedPlate,
-            &mut app.workspace.context.doc,
+        .export_occt_brep_step_and_publish(preset, &mut app.workspace.context.doc)
+        .and_then(|_| CadWorkspace::from_occt_brep_preset(preset, &app.workspace.interactive.cad))
+        .and_then(|ws| {
+            let step = ws.export_step_ap214()?;
+            let part_id = ws.part_id().to_owned();
+            app.set_cad_workspace(ws);
+            Ok((part_id, step.counts, step.step_bytes.len()))
+        });
+    let occt_info = occt_result.map(|(part_id, counts, part_step_len)| {
+        let exported = app.workspace.interactive.cad.last_step_bytes;
+        assert_eq!(
+            exported, part_step_len,
+            "Cad: exported STEP and installed part disagree"
         );
-    let occt_info = match occt_result {
-        Ok((uri, _)) => Ok((uri, app.workspace.interactive.cad.last_step_bytes)),
-        Err(err) => Err(err),
-    };
+        (part_id, counts, exported)
+    });
 
     let (_, reopened, _) = save_and_reopen(temp_dir, StudioId::Cad, app);
 
@@ -369,16 +382,25 @@ fn run_cad(temp_dir: &Path) -> (MatrixRow, Iw1bStatus) {
     );
 
     let (occt_status, occt_note) = match occt_info {
-        Ok((uri, bytes)) => {
-            let asset_kept = reopened.workspace.context.doc.db.get_by_uri(&uri).is_some();
+        Ok((part_id, counts, bytes)) => {
+            let restored = reopened.cad_workspace();
+            let part_kept = restored.is_some_and(|ws| ws.part_id() == part_id);
+            let step_counts = restored
+                .and_then(|ws| ws.export_step_ap214().ok())
+                .filter(|step| !step.step_bytes.is_empty())
+                .map(|step| step.counts);
+            let geometry_kept = step_counts == Some(counts);
             let metrics_kept =
                 reopened.workspace.interactive.cad.last_step_bytes == bytes && bytes > 0;
-            let survived = asset_kept && metrics_kept;
+            let survived = part_kept && geometry_kept && metrics_kept;
             let note = if survived {
-                format!("IW1-B occt_cad_part survived ({bytes}B)")
+                format!(
+                    "IW1-B occt_cad_part survived ({part_id}, {} faces, {bytes}B)",
+                    counts.faces
+                )
             } else {
                 format!(
-                    "IW1-B occt_cad_part dropped (asset={asset_kept}, step_bytes={})",
+                    "IW1-B occt_cad_part dropped (part={part_kept}, geometry={geometry_kept}, step_bytes={})",
                     reopened.workspace.interactive.cad.last_step_bytes
                 )
             };
@@ -762,8 +784,8 @@ fn run_geo(temp_dir: &Path) -> MatrixRow {
 fn print_matrix(rows: &[MatrixRow], iw1b_checks: &[(&str, Iw1bStatus)]) {
     println!();
     println!(
-        "{:<13} | {:<31} | {:<5} | {:<8} | {:<12} | {}",
-        "STUDIO", "EDIT", "SAVED", "REOPENED", "DOC_SURVIVED", "NOTES"
+        "{:<13} | {:<31} | {:<5} | {:<8} | {:<12} | NOTES",
+        "STUDIO", "EDIT", "SAVED", "REOPENED", "DOC_SURVIVED"
     );
     println!(
         "{:-<13}-+-{:-<31}-+-{:-<5}-+-{:-<8}-+-{:-<12}-+-{:-<48}",
@@ -843,4 +865,15 @@ fn studio_smoke_matrix_all_nine_studios() {
 
     assert_eq!(rows.len(), 9);
     assert!(rows.iter().all(|r| r.saved && r.reopened));
+    // An IW1-B document may be skipped only when its native backend is absent;
+    // one that was authored must survive save and reopen.
+    let dropped: Vec<&str> = iw1b_checks
+        .iter()
+        .filter(|(_, st)| *st == Iw1bStatus::Dropped)
+        .map(|(name, _)| *name)
+        .collect();
+    assert!(
+        dropped.is_empty(),
+        "IW1-B documents dropped on reopen: {dropped:?}"
+    );
 }

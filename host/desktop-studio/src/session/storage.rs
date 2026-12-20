@@ -46,10 +46,13 @@ impl Projects {
         self.0.borrow_mut().insert(path, digest);
     }
 
+    /// Opens a project. Linked material groups resolve from the project's
+    /// own folder, so a cold open needs no prior library selection.
     pub(crate) fn open(path: &Path) -> Result<(StudioSessionData, PathBuf, Digest), String> {
         let path = key(path)?;
         let text = read(&path)?;
-        let data = StudioSessionData::from_text(&text)?;
+        let folder = path.parent().ok_or("Missing project folder")?;
+        let data = StudioSessionData::from_text_in(&text, folder)?;
         Ok((data, path, sha256(text.as_bytes())))
     }
 

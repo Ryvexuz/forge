@@ -172,6 +172,7 @@ fn snapshot(app: &DesktopStudioApp) -> Result<StudioSessionData, String> {
         &app.proc_graph,
         &app.workspace.interactive.paint,
         &app.workspace.context.doc.db,
+        &app.material_library_dir(),
     )?;
     data.model = app
         .model

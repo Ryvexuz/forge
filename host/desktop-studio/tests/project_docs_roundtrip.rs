@@ -556,7 +556,7 @@ fn cad_part_roundtrip_via_saved_project() {
             orig_vol
         );
         assert_eq!(counts.faces, orig_faces);
-        assert!(orig_step_len > 0 && step.step_bytes.len() > 0);
+        assert!(orig_step_len > 0 && !step.step_bytes.is_empty());
     }
 }
 
