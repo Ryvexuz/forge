@@ -182,12 +182,13 @@ impl Contributor {
 
     /// Half of the scaled tolerance band.
     fn half_band(&self) -> f64 {
-        self.sensitivity.abs() * (self.plus + self.minus) / 2.0
+        // Halve before adding so two near-`f64::MAX` magnitudes cannot overflow.
+        self.sensitivity.abs() * (self.plus / 2.0 + self.minus / 2.0)
     }
 
     /// Centred (mean) contribution to the closing dimension.
     fn centred(&self) -> f64 {
-        self.coefficient() * (self.nominal + (self.plus - self.minus) / 2.0)
+        self.coefficient() * (self.nominal + (self.plus / 2.0 - self.minus / 2.0))
     }
 
     /// Standard deviation of this contributor's effect on the closing dimension.
@@ -328,12 +329,40 @@ pub fn worst_case(contributors: &[Contributor]) -> Result<StackResult, Tolerance
     })
 }
 
+/// Per-contributor sigmas plus the largest of them.
+///
+/// Fails closed when a sigma is not finite (for example when a huge band is
+/// divided by a subnormal `sigmas`).
+fn sigmas(contributors: &[Contributor]) -> Result<(Vec<f64>, f64), ToleranceStackError> {
+    let mut out = Vec::with_capacity(contributors.len());
+    let mut max_sigma = 0.0_f64;
+    for c in contributors {
+        let sigma = c.sigma();
+        finite(sigma, &c.name, "sigma")?;
+        max_sigma = max_sigma.max(sigma);
+        out.push(sigma);
+    }
+    Ok((out, max_sigma))
+}
+
+/// Variances normalised by `max_sigma²`, so each term lies in `[0, 1]` and
+/// squaring can neither overflow (huge sigmas) nor underflow (tiny sigmas).
+/// Returns all zeros when `max_sigma` is zero.
+fn scaled_variances(sigmas: &[f64], max_sigma: f64) -> Vec<f64> {
+    if max_sigma > 0.0 {
+        sigmas.iter().map(|s| (s / max_sigma).powi(2)).collect()
+    } else {
+        vec![0.0; sigmas.len()]
+    }
+}
+
 fn rss_parts(contributors: &[Contributor]) -> Result<(f64, f64, f64), ToleranceStackError> {
     validate(contributors)?;
     let nominal = nominal_sum(contributors);
     let mean = contributors.iter().map(Contributor::centred).sum();
-    let variance: f64 = contributors.iter().map(|c| c.sigma().powi(2)).sum();
-    Ok((nominal, mean, variance.sqrt()))
+    let (sigmas, max_sigma) = sigmas(contributors)?;
+    let scaled: f64 = scaled_variances(&sigmas, max_sigma).iter().sum();
+    Ok((nominal, mean, max_sigma * scaled.sqrt()))
 }
 
 /// Root-sum-square statistical stack, reported at ±3σ about the centred mean.
@@ -377,16 +406,19 @@ pub fn contributions(
     contributors: &[Contributor],
 ) -> Result<Vec<(String, f64)>, ToleranceStackError> {
     validate(contributors)?;
-    let variances: Vec<f64> = contributors.iter().map(|c| c.sigma().powi(2)).collect();
-    let total: f64 = variances.iter().sum();
-    finite(total, "contributions", "total variance")?;
-    if total <= 0.0 {
+    let (sigmas, max_sigma) = sigmas(contributors)?;
+    if max_sigma <= 0.0 {
         return Err(ToleranceStackError::ZeroVariance);
     }
+    // Every scaled variance is in [0, 1] and the largest is exactly 1, so the
+    // scaled total is in [1, n] and the ratio below cannot overflow.
+    let scaled = scaled_variances(&sigmas, max_sigma);
+    let total: f64 = scaled.iter().sum();
+    finite(total, "contributions", "total variance")?;
     let mut out: Vec<(String, f64)> = contributors
         .iter()
-        .zip(&variances)
-        .map(|(c, v)| (c.name.clone(), 100.0 * v / total))
+        .zip(&scaled)
+        .map(|(c, v)| (c.name.clone(), 100.0 * (v / total)))
         .collect();
     out.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
     Ok(out)
@@ -399,6 +431,12 @@ pub fn check(result: &StackResult, spec: &StackSpec) -> Result<StackVerdict, Tol
         return Err(ToleranceStackError::InvalidParameter(format!(
             "result min {} exceeds max {}",
             result.min, result.max
+        )));
+    }
+    if result.mean < result.min || result.mean > result.max {
+        return Err(ToleranceStackError::InvalidParameter(format!(
+            "result mean {} lies outside [{}, {}]",
+            result.mean, result.min, result.max
         )));
     }
     if let Some(sigma) = result.sigma
@@ -428,18 +466,35 @@ pub fn check(result: &StackResult, spec: &StackSpec) -> Result<StackVerdict, Tol
         _ => {}
     }
 
+    let context = "stack verdict";
     let margin_low = spec.lower_limit.map(|lower| result.min - lower);
     let margin_high = spec.upper_limit.map(|upper| upper - result.max);
+    if let Some(m) = margin_low {
+        finite(m, context, "margin_low")?;
+    }
+    if let Some(m) = margin_high {
+        finite(m, context, "margin_high")?;
+    }
     let passes = margin_low.is_none_or(|m| m >= 0.0) && margin_high.is_none_or(|m| m >= 0.0);
 
     let cpk = match result.sigma {
         Some(sigma) if sigma > 0.0 => {
+            // Divide by sigma first and by 3 afterwards so a huge sigma cannot
+            // overflow `3 * sigma` into a spurious Cpk of 0.
             let low = spec
                 .lower_limit
-                .map(|lower| (result.mean - lower) / (3.0 * sigma));
+                .map(|lower| ((result.mean - lower) / sigma) / 3.0);
             let high = spec
                 .upper_limit
-                .map(|upper| (upper - result.mean) / (3.0 * sigma));
+                .map(|upper| ((upper - result.mean) / sigma) / 3.0);
+            // Check each side before `min` so a NaN or infinity on one side
+            // cannot be masked by the other.
+            if let Some(v) = low {
+                finite(v, context, "cpk")?;
+            }
+            if let Some(v) = high {
+                finite(v, context, "cpk")?;
+            }
             match (low, high) {
                 (Some(a), Some(b)) => Some(a.min(b)),
                 (a, b) => a.or(b),

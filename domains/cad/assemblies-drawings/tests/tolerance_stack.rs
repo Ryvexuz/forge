@@ -432,3 +432,127 @@ fn default_distribution_and_errors_display() {
             .contains("`q`")
     );
 }
+
+fn result(mean: f64, min: f64, max: f64, sigma: Option<f64>) -> StackResult {
+    StackResult {
+        nominal: mean,
+        mean,
+        min,
+        max,
+        sigma,
+    }
+}
+
+fn spec(lower: Option<f64>, upper: Option<f64>) -> StackSpec {
+    StackSpec {
+        lower_limit: lower,
+        upper_limit: upper,
+    }
+}
+
+fn is_non_finite(r: Result<impl std::fmt::Debug, ToleranceStackError>) -> bool {
+    matches!(r, Err(ToleranceStackError::NonFinite { .. }))
+}
+
+#[test]
+fn contributions_large_magnitude_does_not_overflow() {
+    let c = [sym("a", 0.0, 1e154, Direction::Positive)];
+    let out = contributions(&c).unwrap();
+    assert_eq!(out.len(), 1);
+    assert_close(out[0].1, 100.0);
+
+    let c = [
+        sym("a", 0.0, 3e154, Direction::Positive),
+        sym("b", 0.0, 4e154, Direction::Negative),
+    ];
+    let out = contributions(&c).unwrap();
+    assert_eq!(out[0].0, "b");
+    assert_close(out[0].1, 64.0);
+    assert_close(out[1].1, 36.0);
+}
+
+#[test]
+fn contributions_tiny_magnitude_does_not_underflow() {
+    let c = [
+        sym("a", 0.0, 3e-170, Direction::Positive),
+        sym("b", 0.0, 4e-170, Direction::Positive),
+    ];
+    let out = contributions(&c).unwrap();
+    assert_eq!(out[0].0, "b");
+    assert_close(out[0].1, 64.0);
+    assert_close(out[1].1, 36.0);
+}
+
+#[test]
+fn rss_large_and_tiny_sigma_is_exact() {
+    // sigma = tol / 3 per contributor, 3-4-5 triangle.
+    let big = [
+        sym("a", 0.0, 9e200, Direction::Positive),
+        sym("b", 0.0, 12e200, Direction::Positive),
+    ];
+    let r = rss(&big).unwrap();
+    assert!((r.sigma.unwrap() / 5e200 - 1.0).abs() < 1e-12);
+    assert!((r.max / 15e200 - 1.0).abs() < 1e-12);
+
+    let tiny = [
+        sym("a", 0.0, 9e-200, Direction::Positive),
+        sym("b", 0.0, 12e-200, Direction::Positive),
+    ];
+    let r = rss(&tiny).unwrap();
+    let sigma = r.sigma.unwrap();
+    assert!(sigma > 0.0);
+    assert!((sigma / 5e-200 - 1.0).abs() < 1e-12);
+}
+
+#[test]
+fn rss_overflowing_sigma_fails_closed() {
+    let c = [sym("a", 0.0, f64::MAX, Direction::Positive)
+        .with_distribution(Distribution::Normal { sigmas: 1e-300 })];
+    assert!(is_non_finite(rss(&c)));
+    assert!(is_non_finite(contributions(&c)));
+}
+
+#[test]
+fn check_huge_sigma_cpk_is_not_spuriously_zero() {
+    let r = result(0.0, -1.0, 1.0, Some(1e308));
+    let v = check(&r, &spec(None, Some(10.0))).unwrap();
+    let cpk = v.cpk.unwrap();
+    assert!(cpk > 0.0);
+    assert!((cpk / (10.0 / 1e308 / 3.0) - 1.0).abs() < 1e-12);
+}
+
+#[test]
+fn check_nan_cpk_fails_closed() {
+    let r = result(-1e308, -1e308, -1e308, Some(1e308));
+    assert!(is_non_finite(check(&r, &spec(Some(1e308), None))));
+    // Even with an upper limit, the NaN/inf side must not be masked by `min`.
+    assert!(is_non_finite(check(&r, &spec(Some(1e308), Some(f64::MAX)))));
+}
+
+#[test]
+fn check_overflowing_margin_fails_closed() {
+    let r = result(-1e308, -1e308, -1e308, None);
+    assert!(is_non_finite(check(&r, &spec(Some(1e308), None))));
+    let r = result(1e308, 1e308, 1e308, None);
+    assert!(is_non_finite(check(&r, &spec(None, Some(-1e308)))));
+}
+
+#[test]
+fn check_subnormal_sigma_infinite_cpk_fails_closed() {
+    let r = result(0.0, 0.0, 0.0, Some(1e-320));
+    assert!(is_non_finite(check(&r, &spec(None, Some(1e10)))));
+}
+
+#[test]
+fn check_rejects_mean_outside_band() {
+    let spec = spec(Some(-10.0), Some(10.0));
+    for r in [
+        result(2.0, -1.0, 1.0, Some(0.1)),
+        result(-2.0, -1.0, 1.0, Some(0.1)),
+    ] {
+        assert!(matches!(
+            check(&r, &spec),
+            Err(ToleranceStackError::InvalidParameter(_))
+        ));
+    }
+}
