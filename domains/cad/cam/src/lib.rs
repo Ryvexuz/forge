@@ -2,6 +2,7 @@ pub mod backplot;
 pub mod brep_cam;
 pub mod config;
 pub mod error;
+pub mod feeds_speeds;
 pub mod fixture;
 pub mod gcode;
 pub mod geometry;
