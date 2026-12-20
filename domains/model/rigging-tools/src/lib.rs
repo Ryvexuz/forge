@@ -3,6 +3,7 @@
 pub mod config;
 pub mod constraints;
 pub mod dqs;
+pub mod fabrik;
 pub mod limits;
 pub mod project;
 pub mod sequence;
