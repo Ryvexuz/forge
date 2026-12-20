@@ -17,18 +17,21 @@ pub const USAGE: &str = "\
 Usage:
   forge-model eval [--no-strict] [--full] [--check-interference] [--brep-backend auto|occt|faceted]
                    [--out DIR] [--render] [FILE.fmodel | -]
-  forge-model inspect [--what part|history|kernel|features|lint|select|contacts|print|topics]
+  forge-model inspect [--what part|history|kernel|features|lint|select|contacts|print|uv|topics]
                       [--part NAME] [--selector SEL] [--topic NAME] [--near-gap MM]
-                      [--overhang-deg DEG] [--min-wall MM] [--build-volume X,Y,Z] [FILE.fmodel]
-  forge-model export --out DIR --format step|stl|dxf|png|3mf [--part NAME|'*'] [--name STEM]
-                     [--views front,top,right,iso] [--step-schema ap214|ap203|ap242] [FILE.fmodel | -]
+                      [--overhang-deg DEG] [--min-wall MM] [--build-volume X,Y,Z]
+                      [--seam-angle DEG] [--margin UV] [--full] [FILE.fmodel]
+  forge-model export --out DIR --format step|stl|dxf|png|3mf|obj [--part NAME|'*'] [--name STEM]
+                     [--views front,top,right,iso] [--step-schema ap214|ap203|ap242]
+                     [--seam-angle DEG] [--margin UV] [FILE.fmodel | -]
   forge-model serve --mcp [--grant read_only|scene_mutate[,..]] [--out DIR] [--deny TOOL]... [--brep-backend ..]
 
 eval runs the script as one transaction and prints the spatial diff (JSON). With --out every
 part is exported to DIR (brep parts as .step, mesh parts as .stl); --render also writes the 4-view
 preview DIR/preview.png. export evaluates the script and writes one part (default: every part)
-in the given format (3mf with --part '*': every part in one assembly.3mf). inspect --what print
-checks printability (watertight, overhangs, thin walls, bed contact, build volume). serve speaks MCP JSON-RPC on stdin/stdout; the default grant is read_only.";
+in the given format (3mf/obj with --part '*': every part in one assembly file; obj carries LSCM
+UVs). inspect --what print checks printability (watertight, overhangs, thin walls, bed contact,
+build volume); inspect --what uv reports the UV unwrap (charts, seams, distortion, overlap). serve speaks MCP JSON-RPC on stdin/stdout; the default grant is read_only.";
 
 #[derive(Debug, Default)]
 struct Opts {
@@ -50,6 +53,8 @@ struct Opts {
     overhang_deg: Option<f64>,
     min_wall: Option<f64>,
     build_volume: Option<[f64; 3]>,
+    seam_angle: Option<f64>,
+    margin: Option<f64>,
     format: Option<String>,
     name: Option<String>,
     views: Option<Vec<String>>,
@@ -86,17 +91,18 @@ fn parse_opts(args: &[String]) -> Result<Opts, String> {
                 );
                 i += 1;
             }
-            "--overhang-deg" | "--min-wall" => {
+            "--overhang-deg" | "--min-wall" | "--seam-angle" | "--margin" => {
                 let v = value(i, a)?;
                 let x = v
                     .parse::<f64>()
                     .ok()
                     .filter(|x| x.is_finite())
                     .ok_or_else(|| format!("{a} expects a number, not {v}"))?;
-                if a == "--overhang-deg" {
-                    o.overhang_deg = Some(x);
-                } else {
-                    o.min_wall = Some(x);
+                match a {
+                    "--overhang-deg" => o.overhang_deg = Some(x),
+                    "--min-wall" => o.min_wall = Some(x),
+                    "--seam-angle" => o.seam_angle = Some(x),
+                    _ => o.margin = Some(x),
                 }
                 i += 1;
             }
@@ -343,6 +349,8 @@ fn cmd_inspect(opts: &Opts, config: SessionConfig) -> i32 {
         overhang_deg: opts.overhang_deg,
         min_wall_mm: opts.min_wall,
         build_volume_mm: opts.build_volume,
+        seam_angle_deg: opts.seam_angle,
+        margin: opts.margin,
     };
     match inspect(&session, &req) {
         Ok(v) => {
@@ -376,9 +384,14 @@ fn cmd_export(opts: &Opts, config: SessionConfig) -> i32 {
     };
     let views = crate::preview::parse_views(opts.views.as_deref());
     let schema = parse_step_schema(opts.step_schema.as_deref());
-    let (views, step_schema) = match (views, schema) {
-        (Ok(v), Ok(s)) => (v, s),
-        (Err(e), _) | (_, Err(e)) => {
+    let d = crate::uv::UvOptions::default();
+    let uv = crate::uv::UvOptions {
+        seam_angle_deg: opts.seam_angle.unwrap_or(d.seam_angle_deg),
+        margin: opts.margin.unwrap_or(d.margin),
+    };
+    let (views, step_schema) = match (views, schema, uv.validate()) {
+        (Ok(v), Ok(s), Ok(())) => (v, s),
+        (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => {
             print_json(&e.to_json(false));
             return 2;
         }
@@ -398,6 +411,7 @@ fn cmd_export(opts: &Opts, config: SessionConfig) -> i32 {
     let eo = ExportOptions {
         step_schema,
         views,
+        uv,
         ..ExportOptions::default()
     };
     let parts = match &opts.part {

@@ -136,7 +136,7 @@ pub fn tool_specs() -> Vec<(&'static str, &'static str, JsonValue)> {
                                 schema(
                                     vec![
                                         ("part", t("string")),
-                                        ("format", e(&["step", "stl", "dxf", "png", "3mf"])),
+                                        ("format", e(&["step", "stl", "dxf", "png", "3mf", "obj"])),
                                         ("name", t("string")),
                                     ],
                                     &["part", "format"],
@@ -150,14 +150,14 @@ pub fn tool_specs() -> Vec<(&'static str, &'static str, JsonValue)> {
         ),
         (
             "inspect",
-            "Read-only (select: selector dry run; contacts: part pairs; topic: docs).",
+            "Read-only (select: selector dry run; topic: docs).",
             schema(
                 vec![
                     (
                         "what",
                         e(&[
                             "part", "history", "kernel", "features", "lint", "select", "contacts",
-                            "print", "topics",
+                            "print", "uv", "topics",
                         ]),
                     ),
                     ("part", t("string")),
@@ -190,7 +190,7 @@ pub fn tool_specs() -> Vec<(&'static str, &'static str, JsonValue)> {
             schema(
                 vec![
                     ("part", t("string")),
-                    ("format", e(&["step", "stl", "dxf", "png", "3mf"])),
+                    ("format", e(&["step", "stl", "dxf", "png", "3mf", "obj"])),
                     ("name", t("string")),
                     ("step_schema", e(&["ap214", "ap203", "ap242"])),
                     ("views", t("array")),
@@ -342,6 +342,17 @@ impl<'a> Args<'a> {
         parse_views(Some(&names)).map_err(|e| tool_err(&e, false))
     }
 
+    /// `seam_angle_deg` / `margin` over the defaults, validated (before anything commits).
+    fn uv(&self) -> Result<crate::uv::UvOptions, ToolError> {
+        let d = crate::uv::UvOptions::default();
+        let o = crate::uv::UvOptions {
+            seam_angle_deg: self.f64("seam_angle_deg")?.unwrap_or(d.seam_angle_deg),
+            margin: self.f64("margin")?.unwrap_or(d.margin),
+        };
+        o.validate().map_err(|e| tool_err(&e, false))?;
+        Ok(o)
+    }
+
     fn full(&self) -> Result<bool, ToolError> {
         match self.str("detail")? {
             None | Some("compact") => Ok(false),
@@ -357,6 +368,7 @@ struct FusedExport {
     format: ExportFormat,
     stem: Option<String>,
     views: Vec<View>,
+    uv: crate::uv::UvOptions,
 }
 
 /// Stateful stdio MCP server around one [`ModelSession`].
@@ -689,6 +701,8 @@ impl McpServer {
                         "overhang_deg",
                         "min_wall_mm",
                         "build_volume_mm",
+                        "seam_angle_deg",
+                        "margin",
                     ],
                 )?;
                 let req = InspectRequest {
@@ -701,6 +715,8 @@ impl McpServer {
                     overhang_deg: a.f64("overhang_deg")?,
                     min_wall_mm: a.f64("min_wall_mm")?,
                     build_volume_mm: a.vec3("build_volume_mm")?,
+                    seam_angle_deg: a.f64("seam_angle_deg")?,
+                    margin: a.f64("margin")?,
                 };
                 inspect(&self.session, &req).map_err(|e| tool_err(&e, false))
             }
@@ -725,7 +741,18 @@ impl McpServer {
             "export" => {
                 self.authorize(name, PermissionScope::SceneMutate)?;
                 self.out_root()?;
-                let a = Args::new(args, &["part", "format", "name", "step_schema", "views"])?;
+                let a = Args::new(
+                    args,
+                    &[
+                        "part",
+                        "format",
+                        "name",
+                        "step_schema",
+                        "views",
+                        "seam_angle_deg",
+                        "margin",
+                    ],
+                )?;
                 let part = a
                     .str("part")?
                     .ok_or_else(|| invalid("export needs `part`"))?;
@@ -737,6 +764,7 @@ impl McpServer {
                     step_schema: parse_step_schema(a.str("step_schema")?)
                         .map_err(|e| tool_err(&e, false))?,
                     views: a.views()?,
+                    uv: a.uv()?,
                     ..ExportOptions::default()
                 };
                 self.export_root(false).map_err(|e| tool_err(&e, false))?;
@@ -772,7 +800,17 @@ impl McpServer {
         self.export_root(false).map_err(|e| tool_err(&e, false))?;
         let mut out = Vec::with_capacity(items.len());
         for it in items {
-            let a = Args::new(it, &["part", "format", "name", "views"])?;
+            let a = Args::new(
+                it,
+                &[
+                    "part",
+                    "format",
+                    "name",
+                    "views",
+                    "seam_angle_deg",
+                    "margin",
+                ],
+            )?;
             let part = a
                 .str("part")?
                 .ok_or_else(|| invalid("each `out` entry needs `part`"))?;
@@ -802,6 +840,7 @@ impl McpServer {
                 format,
                 stem: stem.map(str::to_string),
                 views: a.views()?,
+                uv: a.uv()?,
             });
         }
         Ok(out)
@@ -818,6 +857,7 @@ impl McpServer {
             .map(|t| {
                 let opts = ExportOptions {
                     views: t.views.clone(),
+                    uv: t.uv,
                     ..ExportOptions::default()
                 };
                 match export_with_root(
