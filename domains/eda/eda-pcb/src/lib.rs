@@ -2,6 +2,7 @@ pub mod board;
 pub mod config;
 pub mod copper_zone;
 pub mod drc;
+pub mod drill_path;
 pub mod error;
 pub mod fab;
 pub mod gerber_verifier;
