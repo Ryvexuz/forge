@@ -271,6 +271,22 @@ pub enum AssetGenArtifactKind {
 }
 
 impl AssetGenArtifactKind {
+    /// Every artifact kind, in declaration order.
+    pub const ALL: [Self; 6] = [
+        Self::ImagePng,
+        Self::ImageRgba,
+        Self::MeshGlb,
+        Self::MeshObj,
+        Self::MaskPng,
+        Self::MetadataJson,
+    ];
+
+    /// Inverse of [`Self::as_str`]: parses the canonical snake_case kind name (e.g. from the
+    /// `kind` field of [`AssetGenArtifact::to_json`]). Aliases are not accepted.
+    pub fn from_name(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|kind| kind.as_str() == name)
+    }
+
     pub const fn as_str(&self) -> &'static str {
         match self {
             Self::ImagePng => "image_png",

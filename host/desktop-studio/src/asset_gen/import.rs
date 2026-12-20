@@ -4,11 +4,15 @@ use std::collections::BTreeMap;
 use std::error::Error;
 use std::fmt;
 use std::fs;
-use std::io;
+use std::io::{self, Read};
 use std::path::{Component, Path, PathBuf};
 
+use agent_api::asset_gen::adapters::MAX_RESPONSE_BYTES;
 use agent_api::asset_gen::{AssetGenArtifact, AssetGenArtifactKind, AssetGenJobId, sha256_hex};
 use foundation::json::JsonValue;
+
+/// Largest artifact file read back from disk for import (the adapters' response-size cap).
+pub const MAX_SAVED_ARTIFACT_BYTES: usize = MAX_RESPONSE_BYTES;
 
 /// Studio destinations that can receive a generated asset artifact.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -128,6 +132,15 @@ pub enum ArtifactImportError {
         expected: String,
         actual: String,
     },
+    /// A saved-artifact descriptor (e.g. an `asset_gen` tool result entry) is malformed.
+    InvalidDescriptor {
+        reason: String,
+    },
+    /// A saved artifact file is missing, a symlink or non-file, outside its root, or too large.
+    InvalidSource {
+        path: PathBuf,
+        reason: String,
+    },
 }
 
 impl fmt::Display for ArtifactImportError {
@@ -153,11 +166,85 @@ impl fmt::Display for ArtifactImportError {
                     "artifact sha256 mismatch: expected {expected}, got {actual}"
                 )
             }
+            Self::InvalidDescriptor { reason } => {
+                write!(f, "invalid saved-artifact descriptor: {reason}")
+            }
+            Self::InvalidSource { path, reason } => {
+                write!(f, "invalid saved artifact '{}': {reason}", path.display())
+            }
         }
     }
 }
 
 impl Error for ArtifactImportError {}
+
+/// An artifact that an external producer already wrote to disk, such as one entry of the
+/// `artifacts` array returned by `agent-model`'s `asset_gen` MCP tool when called with
+/// `save_rel_path` under its `--out` root. Load it with
+/// [`ArtifactImporter::load_saved_artifact`] before importing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SavedArtifactRef {
+    pub id: String,
+    pub kind: AssetGenArtifactKind,
+    pub mime_type: String,
+    pub filename: String,
+    /// Digest claimed by the producer; verified against the file bytes on import.
+    pub sha256_hex: String,
+    pub saved_path: PathBuf,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+}
+
+impl SavedArtifactRef {
+    /// Parses one saved artifact entry (`id`, `kind`, `mime_type`, `filename`, `sha256_hex`,
+    /// `saved_path`, optional `width`/`height`) as produced by the `asset_gen` MCP tool.
+    pub fn from_tool_json(entry: &JsonValue) -> Result<Self, ArtifactImportError> {
+        let field = |key: &str| -> Result<&str, ArtifactImportError> {
+            entry
+                .get(key)
+                .and_then(JsonValue::as_str)
+                .filter(|value| !value.is_empty())
+                .ok_or_else(|| ArtifactImportError::InvalidDescriptor {
+                    reason: format!("missing or empty string field '{key}'"),
+                })
+        };
+        let dimension = |key: &str| -> Result<Option<u32>, ArtifactImportError> {
+            match entry.get(key) {
+                None | Some(JsonValue::Null) => Ok(None),
+                Some(value) => value
+                    .as_i64()
+                    .and_then(|v| u32::try_from(v).ok())
+                    .map(Some)
+                    .ok_or_else(|| ArtifactImportError::InvalidDescriptor {
+                        reason: format!("field '{key}' must be a non-negative 32-bit integer"),
+                    }),
+            }
+        };
+
+        let kind_name = field("kind")?;
+        let kind = AssetGenArtifactKind::from_name(kind_name).ok_or_else(|| {
+            ArtifactImportError::InvalidDescriptor {
+                reason: format!("unknown artifact kind '{kind_name}'"),
+            }
+        })?;
+        let sha = field("sha256_hex")?;
+        if sha.len() != 64 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(ArtifactImportError::InvalidDescriptor {
+                reason: "field 'sha256_hex' must be 64 hex digits".to_owned(),
+            });
+        }
+        Ok(Self {
+            id: field("id")?.to_owned(),
+            kind,
+            mime_type: field("mime_type")?.to_owned(),
+            filename: field("filename")?.to_owned(),
+            sha256_hex: sha.to_ascii_lowercase(),
+            saved_path: PathBuf::from(field("saved_path")?),
+            width: dimension("width")?,
+            height: dimension("height")?,
+        })
+    }
+}
 
 /// Validates and optionally stages generated artifacts into studio destinations.
 #[derive(Debug, Default, Clone)]
@@ -255,6 +342,73 @@ impl ArtifactImporter {
     /// Builds the canonical `assetdb://generated/<target>/<safe_filename>` URI.
     pub fn asset_uri(target: StudioImportTarget, safe_filename: &str) -> String {
         format!("assetdb://generated/{}/{safe_filename}", target.as_str())
+    }
+
+    /// Reads a saved artifact back from disk, confined to `source_root` (the producer's output
+    /// root, e.g. the `--out` directory of `forge-model serve --mcp`).
+    ///
+    /// The file must be a regular file (not a symlink) that resolves inside `source_root` and is
+    /// at most [`MAX_SAVED_ARTIFACT_BYTES`]. The returned artifact keeps the producer's claimed
+    /// digest, so [`Self::import_artifact`] rejects files whose bytes no longer match it.
+    pub fn load_saved_artifact(
+        source_root: &Path,
+        saved: &SavedArtifactRef,
+    ) -> Result<AssetGenArtifact, ArtifactImportError> {
+        let path = saved.saved_path.as_path();
+        let reject = |reason: String| ArtifactImportError::InvalidSource {
+            path: path.to_owned(),
+            reason,
+        };
+
+        let meta = fs::symlink_metadata(path).map_err(|err| reject(err.to_string()))?;
+        if meta.file_type().is_symlink() {
+            return Err(reject("saved artifact must not be a symlink".to_owned()));
+        }
+        if !meta.is_file() {
+            return Err(reject("saved artifact is not a regular file".to_owned()));
+        }
+        let canon_root =
+            fs::canonicalize(source_root).map_err(|err| ArtifactImportError::InvalidSource {
+                path: source_root.to_owned(),
+                reason: format!("source root is not accessible: {err}"),
+            })?;
+        let canon_path = fs::canonicalize(path).map_err(|err| reject(err.to_string()))?;
+        if !canon_path.starts_with(&canon_root) {
+            return Err(reject(format!(
+                "saved artifact is outside source root '{}'",
+                canon_root.display()
+            )));
+        }
+
+        let limit = MAX_SAVED_ARTIFACT_BYTES as u64;
+        if meta.len() > limit {
+            return Err(reject(format!(
+                "saved artifact is {} bytes, above the {MAX_SAVED_ARTIFACT_BYTES}-byte limit",
+                meta.len()
+            )));
+        }
+        let file = fs::File::open(&canon_path).map_err(|err| reject(err.to_string()))?;
+        let mut bytes = Vec::new();
+        file.take(limit + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|err| reject(err.to_string()))?;
+        if bytes.len() > MAX_SAVED_ARTIFACT_BYTES {
+            return Err(reject(format!(
+                "saved artifact grew above the {MAX_SAVED_ARTIFACT_BYTES}-byte limit while reading"
+            )));
+        }
+
+        Ok(AssetGenArtifact {
+            id: saved.id.clone(),
+            kind: saved.kind,
+            mime_type: saved.mime_type.clone(),
+            filename: saved.filename.clone(),
+            bytes,
+            sha256_hex: saved.sha256_hex.clone(),
+            width: saved.width,
+            height: saved.height,
+            metadata: BTreeMap::new(),
+        })
     }
 
     /// Validates compatibility, filename safety, and SHA-256 digest, optionally staging bytes.

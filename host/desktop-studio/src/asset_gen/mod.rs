@@ -5,7 +5,8 @@ pub mod panel;
 pub mod state;
 
 pub use import::{
-    ArtifactImportError, ArtifactImporter, AssetImportRecord, StudioImportTarget,
+    ArtifactImportError, ArtifactImporter, AssetImportRecord, MAX_SAVED_ARTIFACT_BYTES,
+    SavedArtifactRef, StudioImportTarget,
 };
 pub use panel::{
     AssetGenPanelAction, AssetGenPanelEvent, AssetGenPanelSnapshot, JobRowView, ProviderBadge,

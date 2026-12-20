@@ -10,7 +10,9 @@ use agent_api::asset_gen::{
     ImageTo3dRequest, OFFLINE_PROVIDER_ID, RemoveBgRequest,
 };
 
-use crate::asset_gen::import::{ArtifactImporter, AssetImportRecord, StudioImportTarget};
+use crate::asset_gen::import::{
+    ArtifactImporter, AssetImportRecord, SavedArtifactRef, StudioImportTarget,
+};
 
 const DEFAULT_IMAGE_WIDTH: u32 = 512;
 const DEFAULT_IMAGE_HEIGHT: u32 = 512;
@@ -582,13 +584,7 @@ impl AssetGenStudioController {
         ) {
             Ok(record) => {
                 job.imported_target = Some(record.clone());
-                self.imported_assets.push(record.clone());
-                self.last_error = None;
-                self.last_notice = Some(format!(
-                    "Imported '{}' to {}",
-                    record.asset_uri,
-                    target.display_name()
-                ));
+                self.record_import(&record);
                 Ok(record)
             }
             Err(err) => {
@@ -597,6 +593,52 @@ impl AssetGenStudioController {
                 Err(msg)
             }
         }
+    }
+
+    /// Imports an artifact that another producer already saved to disk (for example the
+    /// `agent-model` `asset_gen` MCP tool writing under its `--out` root) into the selected
+    /// Studio target workspace.
+    ///
+    /// The file is read back confined to `source_root` and its bytes must match the producer's
+    /// digest. The job is not added to the queue (it ran outside this controller); the import
+    /// record is appended to [`Self::imported_assets`].
+    pub fn import_saved_artifact(
+        &mut self,
+        job_id: &AssetGenJobId,
+        source_root: &Path,
+        saved: &SavedArtifactRef,
+        target: StudioImportTarget,
+    ) -> Result<AssetImportRecord, String> {
+        let result =
+            ArtifactImporter::load_saved_artifact(source_root, saved).and_then(|artifact| {
+                self.importer.import_artifact(
+                    job_id,
+                    &artifact,
+                    target,
+                    self.staging_dir.as_deref(),
+                )
+            });
+        match result {
+            Ok(record) => {
+                self.record_import(&record);
+                Ok(record)
+            }
+            Err(err) => {
+                let msg = err.to_string();
+                self.last_error = Some(msg.clone());
+                Err(msg)
+            }
+        }
+    }
+
+    fn record_import(&mut self, record: &AssetImportRecord) {
+        self.imported_assets.push(record.clone());
+        self.last_error = None;
+        self.last_notice = Some(format!(
+            "Imported '{}' to {}",
+            record.asset_uri,
+            record.target.display_name()
+        ));
     }
 
     fn record_submit_result(
