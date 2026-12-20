@@ -738,10 +738,10 @@ fn open_mesh_is_not_closed() {
 
 #[test]
 fn closedness_check_is_optional() {
-    // Tetrahedron with its z = 0 base face missing. The volume integral uses
-    // only the x-flux, which the base face (normal along z) does not carry,
-    // so with the check off the volume is still exact; with it on, the mesh
-    // must be rejected.
+    // Tetrahedron with its z = 0 base face missing: with the check on the
+    // mesh must be rejected. With it off the integrals run, but the missing
+    // face's flux leaves a non-physical tensor (Ixx = Iyy < 0 about the
+    // computed center), which the solid-body result check rejects.
     let v = vec![
         [0.0, 0.0, 0.0],
         [1.0, 0.0, 0.0],
@@ -757,8 +757,10 @@ fn closedness_check_is_optional() {
         from_triangle_mesh_with(&v, &open, 1.0, true),
         Err(MassError::NotClosed)
     );
-    let unchecked = from_triangle_mesh_with(&v, &open, 1.0, false).expect("unchecked");
-    assert_scalar(unchecked.mass, 1.0 / 6.0, 1e-15, "open-cone volume");
+    assert_eq!(
+        from_triangle_mesh_with(&v, &open, 1.0, false),
+        Err(MassError::Degenerate)
+    );
     let closed = vec![[0, 2, 1], [0, 1, 3], [0, 3, 2], [1, 2, 3]];
     assert_eq!(
         from_triangle_mesh_with(&v, &closed, 1.0, false),
@@ -886,4 +888,172 @@ fn errors_display_meaningful_text() {
             assert_ne!(a, b);
         }
     }
+}
+
+// ------------------------------------------------------- HR-G2203 regressions
+
+/// `R diag(1, 2, 3) Rᵀ` scaled by `s`, with R a generic rotation.
+fn scaled_rotated_tensor(s: f64) -> (M3, M3) {
+    let r = rotation([0.3, -0.7, 0.5], 0.9);
+    let d = [1.0, 2.0, 3.0];
+    let mut out = [[0.0; 3]; 3];
+    for i in 0..3 {
+        for j in 0..3 {
+            let v: f64 = (0..3).map(|k| r[i][k] * d[k] * r[j][k]).sum();
+            out[i][j] = v * s;
+        }
+    }
+    (out, r)
+}
+
+#[test]
+fn principal_survives_huge_and_tiny_tensors() {
+    // Squaring entries of these tensors overflows (1e200) or underflows
+    // (1e-268, 1e-160) in f64; the Jacobi solver must still find the moments
+    // and axes instead of returning NaN or zeros with identity axes.
+    for (mass, s) in [(1.0, 1e200), (4.8e-169, 1e-268), (1.0, 1e-160)] {
+        let (inertia, r) = scaled_rotated_tensor(s);
+        let props = MassProps {
+            mass,
+            center: [0.0; 3],
+            inertia,
+        };
+        let p = props.principal().expect("principal");
+        assert_v3(
+            [p.moments[0] / s, p.moments[1] / s, p.moments[2] / s],
+            [1.0, 2.0, 3.0],
+            1e-12,
+            &format!("moments at scale {s:e}"),
+        );
+        assert_principal_frame(&p, &inertia, 1e-12);
+        for k in 0..3 {
+            let got = dot(column(&p.axes, k), column(&r, k)).abs();
+            assert_scalar(got, 1.0, 1e-12, &format!("axis {k} at scale {s:e}"));
+        }
+    }
+    // A small but representable analytic body also has well-defined axes.
+    let tiny = solid_box([1e-50, 2e-50, 3e-50], 1.0).expect("tiny box");
+    let p = tiny.principal().expect("tiny principal");
+    let mut diag = [tiny.inertia[0][0], tiny.inertia[1][1], tiny.inertia[2][2]];
+    diag.sort_by(f64::total_cmp);
+    assert_v3(
+        [
+            p.moments[0] / diag[0],
+            p.moments[1] / diag[1],
+            p.moments[2] / diag[2],
+        ],
+        [1.0; 3],
+        1e-12,
+        "tiny box moments",
+    );
+}
+
+#[test]
+fn inconsistently_wound_closed_meshes_are_not_closed() {
+    let (v, t) = box_mesh([0.0; 3], [1.0; 3]);
+    // One -z face flipped: every undirected edge is still shared twice and
+    // the x-flux volume is still +8, but the surface is not oriented.
+    let mut one = t.clone();
+    one[0] = [0, 1, 2];
+    assert_eq!(from_triangle_mesh(&v, &one, 1.0), Err(MassError::NotClosed));
+    // Both -z faces flipped.
+    let mut both = one.clone();
+    both[1] = [1, 3, 2];
+    assert_eq!(
+        from_triangle_mesh(&v, &both, 1.0),
+        Err(MassError::NotClosed)
+    );
+    // Duplicate same-wound faces: each undirected edge twice, same direction.
+    let dup_v = vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
+    let dup_t = vec![[0, 1, 2], [0, 1, 2]];
+    assert_eq!(
+        from_triangle_mesh(&dup_v, &dup_t, 1.0),
+        Err(MassError::NotClosed)
+    );
+    // Non-orientable: a tetrahedron with one face flipped.
+    let tv = vec![
+        [0.0, 0.0, 0.0],
+        [1.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0],
+        [0.0, 0.0, 1.0],
+    ];
+    let tt = vec![[0, 1, 2], [0, 1, 3], [0, 3, 2], [1, 2, 3]];
+    assert_eq!(from_triangle_mesh(&tv, &tt, 1.0), Err(MassError::NotClosed));
+    // A collapsed edge is never part of a closed surface.
+    let mut collapsed = t.clone();
+    collapsed.push([0, 0, 1]);
+    assert_eq!(
+        from_triangle_mesh(&v, &collapsed, 1.0),
+        Err(MassError::NotClosed)
+    );
+    // Consistent windings still work: outward gives the box, uniformly
+    // inward reaches the negative-volume check.
+    let ok = from_triangle_mesh(&v, &t, 1.0).expect("outward box");
+    assert_props(&ok, &solid_box([1.0; 3], 1.0).unwrap(), 1e-14);
+    let inward: Vec<[u32; 3]> = t.iter().map(|&[a, b, c]| [a, c, b]).collect();
+    assert_eq!(
+        from_triangle_mesh(&v, &inward, 1.0),
+        Err(MassError::NegativeVolume)
+    );
+}
+
+#[test]
+fn underflowed_mass_or_inertia_is_degenerate() {
+    // Mass underflows to zero.
+    assert_eq!(solid_box([1e-110; 3], 1.0), Err(MassError::Degenerate));
+    assert_eq!(solid_sphere(1e-110, 1.0), Err(MassError::Degenerate));
+    assert_eq!(
+        solid_cylinder(1e-110, 1e-110, 1.0),
+        Err(MassError::Degenerate)
+    );
+    assert_eq!(
+        solid_capsule(1e-110, 1e-110, 1.0),
+        Err(MassError::Degenerate)
+    );
+    let (v, t) = box_mesh([0.0; 3], [1e-60; 3]);
+    assert_eq!(
+        from_triangle_mesh(&v, &t, 1e-200),
+        Err(MassError::Degenerate)
+    );
+    // Mass is positive but the inertia underflows to zero.
+    let b = solid_box([1e-100; 3], 1.0);
+    assert_eq!(b, Err(MassError::Degenerate));
+    assert_eq!(solid_sphere(1e-100, 1.0), Err(MassError::Degenerate));
+    let (v, t) = box_mesh([0.0; 3], [1e-80; 3]);
+    assert_eq!(from_triangle_mesh(&v, &t, 1.0), Err(MassError::Degenerate));
+    // Every accepted body supports every operation.
+    for body in [
+        solid_box([1e-50; 3], 1.0).unwrap(),
+        solid_sphere(1e-50, 1.0).unwrap(),
+        solid_cylinder(1e-50, 1e-50, 1.0).unwrap(),
+        solid_capsule(1e-50, 1e-50, 1.0).unwrap(),
+    ] {
+        assert!(body.mass > 0.0);
+        body.translated([1.0, 2.0, 3.0]).expect("translated");
+        body.rotated(rotation([1.0, 1.0, 0.0], 0.4))
+            .expect("rotated");
+        body.inertia_about([1.0, 0.0, 0.0]).expect("inertia_about");
+        body.principal().expect("principal");
+        combine(&[body, body]).expect("combine");
+    }
+}
+
+#[test]
+fn combine_handles_subnormal_masses() {
+    let point = |mass: f64, center: V3| MassProps {
+        mass,
+        center,
+        inertia: [[1e-300, 0.0, 0.0], [0.0, 1e-300, 0.0], [0.0, 0.0, 1e-300]],
+    };
+    for center in [[0.0; 3], [1.0, -2.0, 3.0]] {
+        let single = point(1e-315, center);
+        let merged = combine(&[single]).expect("single subnormal body");
+        assert_eq!(merged.mass, single.mass);
+        assert_v3(merged.center, center, 1e-15, "single center");
+        assert_m3(&merged.inertia, &single.inertia, 1e-15, "single inertia");
+    }
+    // Two equal subnormal bodies merge at their midpoint.
+    let merged = combine(&[point(1e-315, [0.0; 3]), point(1e-315, [2.0, 4.0, -6.0])])
+        .expect("two subnormal bodies");
+    assert_v3(merged.center, [1.0, 2.0, -3.0], 1e-15, "midpoint");
 }

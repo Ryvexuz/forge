@@ -45,7 +45,8 @@ pub enum MassError {
     IndexOutOfRange,
     /// Density is zero or negative.
     NonPositiveDensity,
-    /// Some undirected edge is not shared by exactly two triangles.
+    /// The mesh is not a closed, consistently wound surface: some edge is not
+    /// shared by exactly two triangles traversing it in opposite directions.
     NotClosed,
     /// The mesh encloses negative volume (inward-facing winding).
     NegativeVolume,
@@ -177,12 +178,22 @@ fn check_dimension(d: f64) -> Result<(), MassError> {
     Ok(())
 }
 
+/// Final check on every computed result: it must satisfy [`validate`], so a
+/// mass that underflowed to zero is [`MassError::Degenerate`], not `Ok`.
 fn finish(props: MassProps) -> Result<MassProps, MassError> {
-    if props.mass.is_finite() && finite_v3(&props.center) && finite_m3(&props.inertia) {
-        Ok(props)
-    } else {
-        Err(MassError::NonFinite)
+    validate(&props)?;
+    Ok(props)
+}
+
+/// [`finish`] for a freshly built solid body, whose principal moments are all
+/// strictly positive: a diagonal inertia entry that underflowed to zero (or
+/// went negative through rounding) is [`MassError::Degenerate`].
+fn finish_solid(props: MassProps) -> Result<MassProps, MassError> {
+    validate(&props)?;
+    if (0..3).any(|k| props.inertia[k][k] <= 0.0) {
+        return Err(MassError::Degenerate);
     }
+    Ok(props)
 }
 
 fn validate(props: &MassProps) -> Result<(), MassError> {
@@ -261,11 +272,13 @@ pub fn from_triangle_mesh(
 
 /// Mass properties of a triangle mesh (Mirtich/Eberly polyhedral integrals).
 ///
-/// When `check_closed` is true, every undirected edge must be shared by
-/// exactly two triangles, otherwise [`MassError::NotClosed`]. Triangles must be
-/// wound counter-clockwise seen from outside; inward winding gives
+/// When `check_closed` is true, every edge must be shared by exactly two
+/// triangles that traverse it in opposite directions (closed and consistently
+/// wound), otherwise [`MassError::NotClosed`]. Triangles must be wound
+/// counter-clockwise seen from outside; uniformly inward winding gives
 /// [`MassError::NegativeVolume`] and zero enclosed volume gives
-/// [`MassError::Degenerate`].
+/// [`MassError::Degenerate`], as does a mass or principal moment that
+/// underflows to zero.
 ///
 /// Coordinates are integrated relative to the vertex bounding-box center to
 /// limit cancellation, and per-triangle contributions are summed with an
@@ -375,7 +388,7 @@ pub fn from_triangle_mesh_with(
         [-r * xy, r * (xx + zz), -r * yz],
         [-r * zx, -r * yz, r * (xx + yy)],
     ];
-    finish(MassProps {
+    finish_solid(MassProps {
         mass: r * volume,
         center: add(c, origin),
         inertia,
@@ -408,18 +421,28 @@ fn subexpressions(w0: f64, w1: f64, w2: f64) -> Sub {
     }
 }
 
-/// True when every undirected edge is used by exactly two triangles.
+/// True when the mesh is a closed, consistently oriented surface: every
+/// directed half-edge `(a, b)` occurs exactly once and its twin `(b, a)` also
+/// occurs exactly once. This rejects open and non-manifold meshes, but also
+/// individually flipped faces, non-orientable surfaces and duplicated
+/// same-wound faces, which the x-flux volume integral alone cannot detect.
+/// Edges joining a vertex to itself are rejected too. A uniformly
+/// inward-wound mesh passes here and is caught as negative volume.
 fn is_closed(tris: &[[u32; 3]]) -> bool {
-    let mut edges: BTreeMap<(u32, u32), u32> = BTreeMap::new();
+    let mut half_edges: BTreeMap<(u32, u32), u32> = BTreeMap::new();
     for t in tris {
         for k in 0..3 {
             let (a, b) = (t[k], t[(k + 1) % 3]);
-            let key = if a <= b { (a, b) } else { (b, a) };
-            let count = edges.entry(key).or_insert(0);
+            if a == b {
+                return false;
+            }
+            let count = half_edges.entry((a, b)).or_insert(0);
             *count = count.saturating_add(1);
         }
     }
-    edges.values().all(|&c| c == 2)
+    half_edges
+        .iter()
+        .all(|(&(a, b), &c)| c == 1 && half_edges.get(&(b, a)) == Some(&1))
 }
 
 // ------------------------------------------------------------------ analytic
@@ -432,7 +455,7 @@ pub fn solid_box(half_extents: V3, density: f64) -> Result<MassProps, MassError>
     }
     let [a, b, c] = half_extents;
     let m = 8.0 * a * b * c * density;
-    finish(diagonal(
+    finish_solid(diagonal(
         m,
         m * (b * b + c * c) / 3.0,
         m * (a * a + c * c) / 3.0,
@@ -446,7 +469,7 @@ pub fn solid_sphere(r: f64, density: f64) -> Result<MassProps, MassError> {
     check_dimension(r)?;
     let m = 4.0 / 3.0 * std::f64::consts::PI * r * r * r * density;
     let i = 0.4 * m * r * r;
-    finish(diagonal(m, i, i, i))
+    finish_solid(diagonal(m, i, i, i))
 }
 
 /// Solid cylinder of radius `r` and full height `h` along Y, centered at the
@@ -457,7 +480,7 @@ pub fn solid_cylinder(r: f64, h: f64, density: f64) -> Result<MassProps, MassErr
     check_dimension(h)?;
     let m = std::f64::consts::PI * r * r * h * density;
     let side = m * (3.0 * r * r + h * h) / 12.0;
-    finish(diagonal(m, side, 0.5 * m * r * r, side))
+    finish_solid(diagonal(m, side, 0.5 * m * r * r, side))
 }
 
 /// Solid capsule along Y centered at the origin: a cylinder of radius `r` and
@@ -481,7 +504,7 @@ pub fn solid_capsule(r: f64, h: f64, density: f64) -> Result<MassProps, MassErro
     // ms (2r^2/5 + h^2/4 + 3hr/8).
     let side =
         mc * (3.0 * r * r + h * h) / 12.0 + ms * (0.4 * r * r + 0.25 * h * h + 0.375 * h * r);
-    finish(diagonal(mc + ms, side, axial, side))
+    finish_solid(diagonal(mc + ms, side, axial, side))
 }
 
 // ---------------------------------------------------------------- operations
@@ -501,11 +524,12 @@ pub fn combine(bodies: &[MassProps]) -> Result<MassProps, MassError> {
     if !mass.is_finite() {
         return Err(MassError::NonFinite);
     }
-    let mut weighted = [0.0; 3];
+    // Weights b.mass / mass lie in (0, 1], so neither a reciprocal of a
+    // subnormal mass nor a product with a tiny mass can overflow or underflow.
+    let mut center = [0.0; 3];
     for b in bodies {
-        weighted = add(weighted, scale(b.center, b.mass));
+        center = add(center, scale(b.center, b.mass / mass));
     }
-    let center = scale(weighted, 1.0 / mass);
     let mut inertia = [[0.0; 3]; 3];
     for b in bodies {
         let shifted = mat_add(
@@ -627,12 +651,16 @@ impl MassProps {
 fn jacobi_eigen(m: &M3) -> (V3, M3) {
     const MAX_SWEEPS: usize = 50;
     const TOL: f64 = 1e-14;
-    let mut a = *m;
     let mut v = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
-    let norm = a.iter().flatten().map(|x| x * x).sum::<f64>().sqrt();
-    if norm == 0.0 {
+    // Normalize to entries in [-1, 1] so the squared norms below cannot
+    // overflow or underflow for very large or very small tensors; the
+    // eigenvalues are scaled back at the end (eigenvectors are unchanged).
+    let scale_factor = m.iter().flatten().fold(0.0_f64, |acc, x| acc.max(x.abs()));
+    if scale_factor == 0.0 {
         return ([0.0; 3], v);
     }
+    let mut a = m.map(|row| row.map(|x| x / scale_factor));
+    let norm = a.iter().flatten().map(|x| x * x).sum::<f64>().sqrt();
     for _ in 0..MAX_SWEEPS {
         let off = (a[0][1] * a[0][1] + a[0][2] * a[0][2] + a[1][2] * a[1][2]).sqrt();
         if off <= TOL * norm {
@@ -671,5 +699,12 @@ fn jacobi_eigen(m: &M3) -> (V3, M3) {
             }
         }
     }
-    ([a[0][0], a[1][1], a[2][2]], v)
+    (
+        [
+            a[0][0] * scale_factor,
+            a[1][1] * scale_factor,
+            a[2][2] * scale_factor,
+        ],
+        v,
+    )
 }
