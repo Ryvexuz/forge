@@ -8,11 +8,15 @@
 mod scratch;
 
 use desktop_studio::{
-    DesktopStudioApp as App, modes_ui::ModeUiAction, studio_shell::StudioId,
-    win32_host::HostEvent as E,
+    DesktopStudioApp as App, ProceduralTextureGraph, modes_ui::ModeUiAction,
+    studio_shell::StudioId, win32_host::HostEvent as E,
 };
 use nodegraph::graph::NodeId;
-use std::{fs, path::PathBuf};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    time::{Duration, Instant},
+};
 
 fn scratch_dir(label: &str) -> PathBuf {
     scratch::create_dir(foundation::native::resolve_scratch_dir(None), label)
@@ -1081,4 +1085,330 @@ fn fail_closed_size_cap_unknown_kinds_cycles_invalid_names_and_symlinks() {
         assert!(app.save_material_graph("link_graph").is_err());
         app.run_script_text("graph_abort").unwrap();
     }
+}
+
+fn write_solid_bsg(dir: &Path, stem: &str, value: &str) {
+    let text = format!(
+        "schema=1\nkind=subgraph\nnodes\n\
+         0,image.solid,0,0,width=64;height=64;value={value}\n\
+         edges\n\
+         exports\n\
+         out_0_out,0.out,out\n"
+    );
+    fs::write(dir.join(format!("{stem}.bsg")), text).unwrap();
+}
+
+#[test]
+fn exponential_diamond_dags_rejected_quickly_before_subgraph_traversal() {
+    let dir = scratch_dir("matlib-diamond-dag");
+    let budget = Duration::from_millis(100);
+
+    // 1) Wide bounded-depth diamond DAG (depth == MAX_DEPTH == 8, 71 valid canonical `.bsg`
+    //    files, 10^7 paths in non-memoized `nodegraph::subgraph::detect()`).
+    for i in 0..10 {
+        write_solid_bsg(&dir, &format!("w7_{i}"), "0.5");
+    }
+    for layer in (1..=6).rev() {
+        let child_export = if layer == 6 { "out_0_out" } else { "out_0" };
+        let mut body = String::from("schema=1\nkind=subgraph\nnodes\n");
+        for j in 0..10 {
+            body.push_str(&format!(
+                "{j},asset/w{}_{j}.bsg,{},0,instance=0\n",
+                layer + 1,
+                j * 100
+            ));
+        }
+        body.push_str(&format!("edges\nexports\nout_0,0.{child_export},out\n"));
+        for i in 0..10 {
+            fs::write(dir.join(format!("w{layer}_{i}.bsg")), &body).unwrap();
+        }
+    }
+    let mut wide_root = String::from("schema=1\nkind=subgraph\nnodes\n");
+    for j in 0..10 {
+        wide_root.push_str(&format!("{j},asset/w1_{j}.bsg,{},0,instance=0\n", j * 100));
+    }
+    wide_root.push_str("edges\nexports\nout_0,0.out_0,out\n");
+    fs::write(dir.join("w0.bsg"), &wide_root).unwrap();
+
+    let wide_graph_text = "schema=1\nkind=graph\nnodes\n\
+        0,asset/w0.bsg,0,0,instance=0\n\
+        1,image.solid,0,100,width=64;height=64;value=0.5\n\
+        2,image.blend,200,0,factor=0\n\
+        edges\n\
+        0.out_0,2.a\n\
+        1.out,2.b\n";
+    fs::write(dir.join("wide_graph.bsgraph"), wide_graph_text).unwrap();
+
+    // 2) Deep binary diamond DAG (depth 28, 2x fanout per level -> 2^28 paths).
+    write_solid_bsg(&dir, "d28_a", "0.5");
+    write_solid_bsg(&dir, "d28_b", "0.5");
+    for layer in (1..=27).rev() {
+        let child_export = if layer == 27 { "out_0_out" } else { "out_0" };
+        let body = format!(
+            "schema=1\nkind=subgraph\nnodes\n\
+             0,asset/d{:02}_a.bsg,0,0,instance=0\n\
+             1,asset/d{:02}_b.bsg,100,0,instance=0\n\
+             edges\n\
+             exports\n\
+             out_0,0.{child_export},out\n",
+            layer + 1,
+            layer + 1
+        );
+        fs::write(dir.join(format!("d{layer:02}_a.bsg")), &body).unwrap();
+        fs::write(dir.join(format!("d{layer:02}_b.bsg")), &body).unwrap();
+    }
+    let deep_root = "schema=1\nkind=subgraph\nnodes\n\
+        0,asset/d01_a.bsg,0,0,instance=0\n\
+        1,asset/d01_b.bsg,100,0,instance=0\n\
+        edges\n\
+        exports\n\
+        out_0,0.out_0,out\n";
+    fs::write(dir.join("d00.bsg"), deep_root).unwrap();
+
+    let deep_graph_text = "schema=1\nkind=graph\nnodes\n\
+        0,asset/d00.bsg,0,0,instance=0\n\
+        1,image.solid,0,100,width=64;height=64;value=0.5\n\
+        2,image.blend,200,0,factor=0\n\
+        edges\n\
+        0.out_0,2.a\n\
+        1.out,2.b\n";
+    fs::write(dir.join("deep_graph.bsgraph"), deep_graph_text).unwrap();
+
+    let mut app = App::new_cpu_preview();
+    app.set_material_library_dir(&dir);
+
+    for (label, graph_text, group_name, graph_name) in [
+        ("wide_10e7_dag", wide_graph_text, "w0", "wide_graph"),
+        ("deep_2e28_dag", deep_graph_text, "d00", "deep_graph"),
+    ] {
+        let t0 = Instant::now();
+        assert!(
+            ProceduralTextureGraph::open_graph_in_dir(graph_text, &dir).is_err(),
+            "{label}: open_graph_in_dir must reject"
+        );
+        assert!(
+            t0.elapsed() < budget,
+            "{label}: open_graph_in_dir took {:?}",
+            t0.elapsed()
+        );
+
+        let t0 = Instant::now();
+        assert!(
+            ProceduralTextureGraph::authored_in_dir(graph_text, NodeId(2), NodeId(1), &dir)
+                .is_err(),
+            "{label}: authored_in_dir must reject"
+        );
+        assert!(
+            t0.elapsed() < budget,
+            "{label}: authored_in_dir took {:?}",
+            t0.elapsed()
+        );
+
+        app.run_script_text("graph_new").unwrap();
+        let t0 = Instant::now();
+        assert!(
+            app.insert_linked_material_group(group_name, None).is_err(),
+            "{label}: insert_linked_group must reject"
+        );
+        assert!(
+            t0.elapsed() < budget,
+            "{label}: insert_linked_group took {:?}",
+            t0.elapsed()
+        );
+        app.run_script_text("graph_abort").unwrap();
+
+        let t0 = Instant::now();
+        assert!(
+            app.load_material_group_draft(group_name).is_err(),
+            "{label}: load_named_group_as_draft must reject"
+        );
+        assert!(
+            t0.elapsed() < budget,
+            "{label}: load_named_group_as_draft took {:?}",
+            t0.elapsed()
+        );
+
+        let t0 = Instant::now();
+        assert!(
+            app.load_material_graph_draft(graph_name).is_err(),
+            "{label}: load_named_graph_as_draft must reject"
+        );
+        assert!(
+            t0.elapsed() < budget,
+            "{label}: load_named_graph_as_draft took {:?}",
+            t0.elapsed()
+        );
+    }
+
+    // 3) `save_named_group`, `expanded_node_count` (via `graph_add`), and `reload` when an
+    //    already-referenced group on disk is replaced with the 10^7-path diamond DAG.
+    write_solid_bsg(&dir, "swap_target", "0.5");
+    app.run_script_text(
+        "graph_new
+         graph_group_insert swap_target 0 0",
+    )
+    .unwrap();
+    // Overwrite `swap_target.bsg` on disk with the wide 10^7-path diamond DAG root.
+    fs::write(dir.join("swap_target.bsg"), &wide_root).unwrap();
+
+    let t0 = Instant::now();
+    assert!(
+        app.save_material_group("wrapped_wide", &[NodeId(0)])
+            .is_err(),
+        "save_named_group must reject swapped diamond DAG"
+    );
+    assert!(
+        t0.elapsed() < budget,
+        "save_named_group took {:?}",
+        t0.elapsed()
+    );
+
+    let t0 = Instant::now();
+    assert!(
+        app.run_script_text("graph_add image.solid 100 0 0.5")
+            .is_err(),
+        "graph_add expanded_node_count must reject swapped diamond DAG"
+    );
+    assert!(t0.elapsed() < budget, "graph_add took {:?}", t0.elapsed());
+
+    let t0 = Instant::now();
+    assert!(
+        app.reload_linked_material_groups().is_err(),
+        "reload must reject swapped diamond DAG"
+    );
+    assert!(t0.elapsed() < budget, "reload took {:?}", t0.elapsed());
+    app.run_script_text("graph_abort").unwrap();
+
+    // 4) Depth boundary sanity: exact MAX_DEPTH == 8 linear chain succeeds, depth 9 fails.
+    write_solid_bsg(&dir, "chain_8", "0.5");
+    for level in (1..=7).rev() {
+        let child_export = if level == 7 { "out_0_out" } else { "out_0" };
+        let body = format!(
+            "schema=1\nkind=subgraph\nnodes\n\
+             0,asset/chain_{}.bsg,0,0,instance=0\n\
+             edges\n\
+             exports\n\
+             out_0,0.{child_export},out\n",
+            level + 1
+        );
+        fs::write(dir.join(format!("chain_{level}.bsg")), body).unwrap();
+    }
+    let chain_9 = "schema=1\nkind=subgraph\nnodes\n\
+        0,asset/chain_1.bsg,0,0,instance=0\n\
+        edges\n\
+        exports\n\
+        out_0,0.out_0,out\n";
+    fs::write(dir.join("chain_0.bsg"), chain_9).unwrap();
+
+    let chain_8_graph = "schema=1\nkind=graph\nnodes\n\
+        0,asset/chain_1.bsg,0,0,instance=0\n\
+        1,image.solid,0,100,width=64;height=64;value=0.5\n\
+        2,image.blend,200,0,factor=0\n\
+        edges\n\
+        0.out_0,2.a\n\
+        1.out,2.b\n";
+    let chain_9_graph = chain_8_graph.replace("chain_1.bsg", "chain_0.bsg");
+    assert!(
+        ProceduralTextureGraph::open_graph_in_dir(chain_8_graph, &dir).is_ok(),
+        "depth-8 chain must be accepted"
+    );
+    assert!(
+        ProceduralTextureGraph::open_graph_in_dir(&chain_9_graph, &dir).is_err(),
+        "depth-9 chain must be rejected"
+    );
+}
+
+#[test]
+fn dir_explicit_open_and_authored_ignore_and_preserve_thread_local_library_dir() {
+    let dir_a = scratch_dir("matlib-explicit-a");
+    let dir_b = scratch_dir("matlib-explicit-b");
+    let empty_dir = scratch_dir("matlib-explicit-empty");
+
+    // Two directories with the same group name `tint_grp.bsg` producing distinct lumas.
+    write_solid_bsg(&dir_a, "tint_grp", "0.25");
+    write_solid_bsg(&dir_b, "tint_grp", "0.85");
+
+    let graph_text = "schema=1\nkind=graph\nnodes\n\
+        0,asset/tint_grp.bsg,0,0,instance=0\n\
+        1,image.solid,0,100,width=64;height=64;value=0.1\n\
+        2,image.blend,200,0,factor=0\n\
+        edges\n\
+        0.out_0_out,2.a\n\
+        1.out,2.b\n";
+    let tint = [200, 150, 100, 255];
+
+    // 1) Fresh thread where `ACTIVE_LIBRARY_DIR` is guaranteed unset (`None`).
+    let dir_a_thread = dir_a.clone();
+    let dir_b_thread = dir_b.clone();
+    let empty_thread = empty_dir.clone();
+    std::thread::spawn(move || {
+        let doc_a = ProceduralTextureGraph::open_graph_in_dir(graph_text, &dir_a_thread)
+            .expect("open_graph_in_dir succeeds on fresh thread with unset TLS");
+        assert!(doc_a.write().unwrap().contains("asset/tint_grp.bsg"));
+
+        let mut ptg_a = ProceduralTextureGraph::authored_in_dir(
+            graph_text,
+            NodeId(2),
+            NodeId(1),
+            &dir_a_thread,
+        )
+        .expect("authored_in_dir succeeds on fresh thread with unset TLS");
+        let pixels_a = ptg_a.evaluate_rgba(tint).unwrap();
+        assert_eq!(pixels_a, vec![expected_rgba(0.25, tint); 64 * 64]);
+
+        // Unset TLS must not have been mutated to `dir_a_thread`.
+        let untouched = App::new_cpu_preview();
+        assert_ne!(untouched.material_library_dir(), dir_a_thread);
+
+        // 2) Point `ACTIVE_LIBRARY_DIR` at `dir_b_thread`, then resolve from `dir_a_thread`
+        //    and `empty_thread` to prove zero TLS reliance and zero TLS mutation.
+        let mut other_app = App::new_cpu_preview();
+        other_app.set_material_library_dir(&dir_b_thread);
+
+        let doc_a2 = ProceduralTextureGraph::open_graph_in_dir(graph_text, &dir_a_thread)
+            .expect("open_graph_in_dir uses explicit dir_a despite TLS pointing to dir_b");
+        assert!(doc_a2.write().unwrap().contains("asset/tint_grp.bsg"));
+
+        let mut ptg_a2 = ProceduralTextureGraph::authored_in_dir(
+            graph_text,
+            NodeId(2),
+            NodeId(1),
+            &dir_a_thread,
+        )
+        .expect("authored_in_dir uses explicit dir_a despite TLS pointing to dir_b");
+        assert_eq!(
+            ptg_a2.evaluate_rgba(tint).unwrap(),
+            vec![expected_rgba(0.25, tint); 64 * 64]
+        );
+
+        let mut ptg_b = ProceduralTextureGraph::authored_in_dir(
+            graph_text,
+            NodeId(2),
+            NodeId(1),
+            &dir_b_thread,
+        )
+        .expect("authored_in_dir resolves explicit dir_b");
+        assert_eq!(
+            ptg_b.evaluate_rgba(tint).unwrap(),
+            vec![expected_rgba(0.85, tint); 64 * 64]
+        );
+
+        // Empty explicit dir must fail closed (never fall back to TLS `dir_b_thread`).
+        assert!(ProceduralTextureGraph::open_graph_in_dir(graph_text, &empty_thread).is_err());
+        assert!(
+            ProceduralTextureGraph::authored_in_dir(
+                graph_text,
+                NodeId(2),
+                NodeId(1),
+                &empty_thread,
+            )
+            .is_err()
+        );
+
+        // TLS must still point at `dir_b_thread` (never mutated by dir-explicit calls).
+        let after = App::new_cpu_preview();
+        assert_eq!(after.material_library_dir(), dir_b_thread);
+    })
+    .join()
+    .expect("fresh thread test must not panic");
 }

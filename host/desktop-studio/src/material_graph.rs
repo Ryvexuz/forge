@@ -297,6 +297,206 @@ fn validate_image_params(node: NodeId, params: &[(String, Value)]) -> Result<(),
     Ok(())
 }
 
+#[derive(Clone, Copy)]
+struct PreflightSummary {
+    expanded_nodes: usize,
+    max_depth: usize,
+}
+
+fn preflight_nodes_text(
+    text: &str,
+    expected_header: &str,
+    is_subgraph: bool,
+    source: &dyn AssetSource,
+    depth: usize,
+    visiting: &mut BTreeSet<String>,
+    memo: &mut BTreeMap<String, PreflightSummary>,
+) -> Result<PreflightSummary, String> {
+    if text.len() > MAX_BYTES
+        || !text.starts_with(expected_header)
+        || !text.ends_with('\n')
+        || text.contains('\r')
+    {
+        return Err(if is_subgraph {
+            "expected a bounded image subgraph".into()
+        } else {
+            "expected a bounded image graph".into()
+        });
+    }
+    let mut saw_edges = false;
+    let mut local_nodes = 0usize;
+    let mut expanded_nodes = 0usize;
+    let mut max_child_depth = 0usize;
+    for line in text[expected_header.len()..].split_terminator('\n') {
+        if line == "edges" {
+            saw_edges = true;
+            break;
+        }
+        if line.is_empty() {
+            return Err("empty line in material graph nodes section".into());
+        }
+        local_nodes += 1;
+        if local_nodes > MAX_NODES {
+            return Err(format!("hero graph limit is {MAX_NODES} nodes"));
+        }
+        let mut cols = line.splitn(6, ',');
+        let (Some(raw_id), Some(type_name), Some(_), Some(_), Some(_), None) = (
+            cols.next(),
+            cols.next(),
+            cols.next(),
+            cols.next(),
+            cols.next(),
+            cols.next(),
+        ) else {
+            return Err("malformed node line in material graph".into());
+        };
+        id(raw_id)?;
+        if type_name.starts_with(ASSET_PREFIX) {
+            let rel_path = validate_asset_ref(type_name)?;
+            let child = preflight_asset(rel_path, source, depth + 1, visiting, memo)?;
+            expanded_nodes = expanded_nodes.saturating_add(child.expanded_nodes);
+            max_child_depth = max_child_depth.max(child.max_depth);
+        } else {
+            kind(type_name)?;
+            expanded_nodes = expanded_nodes.saturating_add(1);
+        }
+        if expanded_nodes > MAX_NODES {
+            return Err(format!(
+                "expanded material graph exceeds {MAX_NODES}-node limit"
+            ));
+        }
+    }
+    if !saw_edges {
+        return Err("malformed material graph: missing edges section".into());
+    }
+    if is_subgraph && local_nodes == 0 {
+        return Err("linked group must contain at least one node".into());
+    }
+    Ok(PreflightSummary {
+        expanded_nodes,
+        max_depth: if is_subgraph {
+            1 + max_child_depth
+        } else {
+            max_child_depth
+        },
+    })
+}
+
+fn preflight_asset(
+    rel_path: &str,
+    source: &dyn AssetSource,
+    depth: usize,
+    visiting: &mut BTreeSet<String>,
+    memo: &mut BTreeMap<String, PreflightSummary>,
+) -> Result<PreflightSummary, String> {
+    if visiting.contains(rel_path) {
+        return Err(format!("linked group cycle involving {rel_path}"));
+    }
+    if depth > nodegraph::subgraph::MAX_DEPTH {
+        return Err(format!(
+            "linked group nesting exceeds depth limit ({}) at {rel_path}",
+            nodegraph::subgraph::MAX_DEPTH
+        ));
+    }
+    if let Some(&summary) = memo.get(rel_path) {
+        if depth.saturating_sub(1).saturating_add(summary.max_depth)
+            > nodegraph::subgraph::MAX_DEPTH
+        {
+            return Err(format!(
+                "linked group nesting exceeds depth limit ({}) at {rel_path}",
+                nodegraph::subgraph::MAX_DEPTH
+            ));
+        }
+        return Ok(summary);
+    }
+    visiting.insert(rel_path.to_owned());
+    let result = (|| -> Result<PreflightSummary, String> {
+        let text = source
+            .read(rel_path)
+            .map_err(|e| format!("linked group {rel_path}: {e}"))?;
+        preflight_nodes_text(
+            &text,
+            "schema=1\nkind=subgraph\nnodes\n",
+            true,
+            source,
+            depth,
+            visiting,
+            memo,
+        )
+        .map_err(|e| format!("linked group {rel_path}: {e}"))
+    })();
+    visiting.remove(rel_path);
+    if let Ok(summary) = result {
+        memo.insert(rel_path.to_owned(), summary);
+    }
+    result
+}
+
+fn preflight_graph_text(text: &str, source: &dyn AssetSource) -> Result<PreflightSummary, String> {
+    let mut visiting = BTreeSet::new();
+    let mut memo = BTreeMap::new();
+    preflight_nodes_text(
+        text,
+        "schema=1\nkind=graph\nnodes\n",
+        false,
+        source,
+        0,
+        &mut visiting,
+        &mut memo,
+    )
+}
+
+fn preflight_asset_root(
+    rel_path: &str,
+    source: &dyn AssetSource,
+) -> Result<PreflightSummary, String> {
+    let mut visiting = BTreeSet::new();
+    let mut memo = BTreeMap::new();
+    preflight_asset(rel_path, source, 1, &mut visiting, &mut memo)
+}
+
+fn preflight_graph_with_memo(
+    graph: &Graph,
+    source: &dyn AssetSource,
+    visiting: &mut BTreeSet<String>,
+    memo: &mut BTreeMap<String, PreflightSummary>,
+) -> Result<PreflightSummary, String> {
+    if graph.node_count() > MAX_NODES {
+        return Err(format!("hero graph limit is {MAX_NODES} nodes"));
+    }
+    let mut expanded_nodes = 0usize;
+    let mut max_depth = 0usize;
+    for (node, n) in graph.nodes() {
+        if node.0 >= MAX_NODES as u64 {
+            return Err("image node ID exceeds limit".into());
+        }
+        if n.type_name.starts_with(ASSET_PREFIX) {
+            let rel_path = validate_asset_ref(&n.type_name)?;
+            let child = preflight_asset(rel_path, source, 1, visiting, memo)?;
+            expanded_nodes = expanded_nodes.saturating_add(child.expanded_nodes);
+            max_depth = max_depth.max(child.max_depth);
+        } else {
+            kind(&n.type_name)?;
+            expanded_nodes = expanded_nodes.saturating_add(1);
+        }
+        if expanded_nodes > MAX_NODES {
+            return Err(format!(
+                "expanded material graph exceeds {MAX_NODES}-node limit"
+            ));
+        }
+    }
+    Ok(PreflightSummary {
+        expanded_nodes,
+        max_depth,
+    })
+}
+
+fn preflight_graph(graph: &Graph, source: &dyn AssetSource) -> Result<PreflightSummary, String> {
+    let mut visiting = BTreeSet::new();
+    let mut memo = BTreeMap::new();
+    preflight_graph_with_memo(graph, source, &mut visiting, &mut memo)
+}
+
 fn validate_graph_and_count(
     graph: &Graph,
     source: &dyn AssetSource,
@@ -381,7 +581,15 @@ fn validate_asset_tree(
     result
 }
 
+fn validate_asset_tree_checked(rel_path: &str, source: &dyn AssetSource) -> Result<usize, String> {
+    preflight_asset_root(rel_path, source)?;
+    let mut visiting = BTreeSet::new();
+    let mut memo = BTreeMap::new();
+    validate_asset_tree(rel_path, source, &mut visiting, &mut memo)
+}
+
 fn validate_graph_tree(graph: &Graph, source: &dyn AssetSource) -> Result<usize, String> {
+    preflight_graph(graph, source)?;
     let mut visiting = BTreeSet::new();
     let mut memo = BTreeMap::new();
     validate_graph_and_count(graph, source, &mut visiting, &mut memo)
@@ -410,7 +618,9 @@ fn open_standalone_graph(text: &str) -> Result<GraphDocument, String> {
     GraphDocument::open(text, &NoAssets, &image::register).map_err(|e| format!("graph open: {e}"))
 }
 
-pub(crate) fn open_graph_in_dir(text: &str, dir: &Path) -> Result<GraphDocument, String> {
+/// Opens a bounded image graph document, resolving any linked `.bsg` assets
+/// strictly from `dir` without reading or mutating `ACTIVE_LIBRARY_DIR`.
+pub fn open_graph_in_dir(text: &str, dir: &Path) -> Result<GraphDocument, String> {
     if text.len() > MAX_BYTES
         || !text.starts_with("schema=1\nkind=graph\nnodes\n")
         || text.lines().count() > 4 + 3 * MAX_NODES
@@ -421,6 +631,7 @@ pub(crate) fn open_graph_in_dir(text: &str, dir: &Path) -> Result<GraphDocument,
         return open_standalone_graph(text);
     }
     let source = LibraryAssetSource { dir };
+    preflight_graph_text(text, &source)?;
     let doc = GraphDocument::open(text, &source, &image::register)
         .map_err(|e| format!("graph open: {e}"))?;
     validate_graph_tree(doc.graph(), &source)?;
@@ -467,12 +678,11 @@ pub(crate) fn save_named_group(
         override_text: &text,
         base: &base,
     };
+    preflight_asset_root(&asset_path, &overlay)?;
     let mut probe_registry = KindRegistry::new();
     nodegraph::subgraph::load_asset(&asset_path, &overlay, &image::register, &mut probe_registry)
         .map_err(|e| format!("invalid group '{name}': {e}"))?;
-    let mut visiting = BTreeSet::new();
-    let mut memo = BTreeMap::new();
-    validate_asset_tree(&asset_path, &overlay, &mut visiting, &mut memo)?;
+    validate_asset_tree_checked(&asset_path, &overlay)?;
     write_regular_atomic(&dir.join(&asset_path), &text)
 }
 
@@ -486,17 +696,42 @@ pub(crate) fn insert_linked_group(
     if !position.x.is_finite() || !position.y.is_finite() {
         return Err("invalid node position".into());
     }
+    if doc.graph().node_count() >= MAX_NODES {
+        return Err(format!("hero graph limit is {MAX_NODES} nodes"));
+    }
     let asset_path = format!("{name}.bsg");
     let source = LibraryAssetSource { dir };
+    let mut preflight_visiting = BTreeSet::new();
+    let mut preflight_memo = BTreeMap::new();
+    let asset_preflight = preflight_asset(
+        &asset_path,
+        &source,
+        1,
+        &mut preflight_visiting,
+        &mut preflight_memo,
+    )?;
+    let current_preflight = preflight_graph_with_memo(
+        doc.graph(),
+        &source,
+        &mut preflight_visiting,
+        &mut preflight_memo,
+    )?;
+    if current_preflight
+        .expanded_nodes
+        .saturating_add(asset_preflight.expanded_nodes)
+        > MAX_NODES
+    {
+        return Err(format!(
+            "inserting group '{name}' ({} nodes) would exceed the {MAX_NODES}-node limit",
+            asset_preflight.expanded_nodes
+        ));
+    }
     let mut probe_registry = KindRegistry::new();
     nodegraph::subgraph::load_asset(&asset_path, &source, &image::register, &mut probe_registry)
         .map_err(|e| format!("invalid linked group '{name}': {e}"))?;
     let mut visiting = BTreeSet::new();
     let mut memo = BTreeMap::new();
     let asset_expanded = validate_asset_tree(&asset_path, &source, &mut visiting, &mut memo)?;
-    if doc.graph().node_count() >= MAX_NODES {
-        return Err(format!("hero graph limit is {MAX_NODES} nodes"));
-    }
     let current_expanded =
         validate_graph_and_count(doc.graph(), &source, &mut visiting, &mut memo)?;
     if current_expanded.saturating_add(asset_expanded) > MAX_NODES {
@@ -530,12 +765,11 @@ pub(crate) fn load_named_group_as_draft(name: &str, dir: &Path) -> Result<GraphD
     let text = source
         .read(&asset_path)
         .map_err(|e| format!("cannot load group '{name}': {e}"))?;
+    preflight_asset_root(&asset_path, &source)?;
     let mut probe_registry = KindRegistry::new();
     nodegraph::subgraph::load_asset(&asset_path, &source, &image::register, &mut probe_registry)
         .map_err(|e| format!("invalid group '{name}': {e}"))?;
-    let mut visiting = BTreeSet::new();
-    let mut memo = BTreeMap::new();
-    validate_asset_tree(&asset_path, &source, &mut visiting, &mut memo)?;
+    validate_asset_tree_checked(&asset_path, &source)?;
     let (body, _) = text
         .split_once("\nexports\n")
         .ok_or_else(|| format!("group '{name}' is missing exports section"))?;
@@ -653,7 +887,15 @@ impl ProceduralTextureGraph {
         })
     }
 
-    pub(crate) fn authored_in_dir(
+    /// Opens a bounded image graph document using an explicit library directory,
+    /// without reading or mutating `ACTIVE_LIBRARY_DIR`.
+    pub fn open_graph_in_dir(text: &str, dir: &Path) -> Result<GraphDocument, String> {
+        open_graph_in_dir(text, dir)
+    }
+
+    /// Opens and validates an authored procedural texture graph using an explicit
+    /// library directory, without reading or mutating `ACTIVE_LIBRARY_DIR`.
+    pub fn authored_in_dir(
         text: &str,
         blend_node: NodeId,
         solid_node: NodeId,
@@ -923,7 +1165,7 @@ impl DesktopStudioApp {
                 if self.graph_draft.is_some() {
                     return Err("assign or abort the existing draft".into());
                 }
-                self.graph_draft = Some(open_graph(EMPTY)?);
+                self.graph_draft = Some(open_standalone_graph(EMPTY)?);
             }
             ["graph_abort"] => {
                 self.graph_draft.take().ok_or("no graph draft")?;
