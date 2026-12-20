@@ -369,3 +369,106 @@ fn occt_mirror_replays_fillets() {
     let (mlo, mhi) = bbox(&s, "m");
     assert!((mlo[1] - (-6.0 - hi[1])).abs() < 1e-6 && (mhi[1] - (-6.0 - lo[1])).abs() < 1e-6);
 }
+
+/// Edges an `inspect what=select` call reports for `sel` on `part`.
+fn selected(s: &ModelSession, part: &str, sel: &str) -> i64 {
+    let v = agent_model::inspect::inspect(
+        s,
+        &agent_model::InspectRequest {
+            what: Some("select".into()),
+            part: Some(part.into()),
+            selector: Some(sel.into()),
+            ..Default::default()
+        },
+    )
+    .unwrap_or_else(|e| panic!("select {sel}: {e}"));
+    common::get(&v, &["count"]).as_i64().unwrap()
+}
+
+#[test]
+fn near_blends_exactly_the_selected_edges() {
+    for b in backends() {
+        let mut s = session(b);
+        run(&mut s, "b = box(10, 10, 10)");
+        let sel = "near(5, 0, 0, tol=8)";
+        // Midpoints of the four neighbouring edges are ~7.07 mm away, inside tol, but only the
+        // edge through the point is nearest.
+        assert_eq!(selected(&s, "b", sel), 1, "{b:?}");
+        let v0 = vol(&s, "b");
+        run(&mut s, &format!("f = b | fillet(r=1, edges={sel})"));
+        let want = v0 - (1.0 - PI / 4.0) * 10.0;
+        assert!(
+            close(vol(&s, "f"), want, 2e-3),
+            "{b:?}: {} vs {want} (one edge)",
+            vol(&s, "f")
+        );
+        run(&mut s, &format!("c = b | chamfer(d=1, edges={sel})"));
+        let want = v0 - 0.5 * 10.0;
+        assert!(
+            close(vol(&s, "c"), want, 2e-3),
+            "{b:?}: {} vs {want} (one edge)",
+            vol(&s, "c")
+        );
+    }
+}
+
+#[test]
+fn room_check_accepts_blends_across_cutouts() {
+    for b in backends() {
+        let mut s = session(b);
+        // U-bracket: the inner slot walls face away from each other across the gap.
+        run(
+            &mut s,
+            "u = box(40, 30, 10) | cut(box(20, 20, 12, at=(10, 10, -1)))",
+        );
+        let v0 = vol(&s, "u");
+        run(&mut s, "uf = u | fillet(r=1, edges=top.outer_rim)");
+        assert!(
+            vol(&s, "uf") < v0,
+            "{b:?}: U-bracket fillet removed material"
+        );
+        // Plate with a rectangular through-hole: the hole walls face away from each other.
+        run(
+            &mut s,
+            "p = box(40, 40, 10) | cut(box(10, 10, 12, at=(15, 15, -1)))",
+        );
+        let v0 = vol(&s, "p");
+        run(&mut s, "pc = p | chamfer(d=0.5, edges=top_rim)");
+        assert!(
+            vol(&s, "pc") < v0,
+            "{b:?}: through-hole chamfer removed material"
+        );
+    }
+}
+
+#[test]
+fn room_check_rejects_oversized_blends_on_every_backend() {
+    for b in backends() {
+        let mut s = session(b);
+        run(&mut s, "plate = box(80, 50, 8)");
+        let rev = s.rev();
+        // Two opposite edges of a 50 mm face cannot both take a 30 mm fillet; the room check
+        // (not the kernel) must say so on OCCT as well as faceted.
+        let e = s
+            .eval(
+                "plate = plate | fillet(r=30, edges=top.outer_rim)",
+                &EvalOptions::default(),
+            )
+            .unwrap_err();
+        assert_eq!(e.code, ErrorCode::BadArgument, "{b:?}: {e}");
+        assert!(e.message.contains("mm is free"), "{b:?}: {e}");
+        assert_eq!(s.rev(), rev, "{b:?}: rolled back");
+        // Across a cutout the opposite walls do not compete, but a wall still needs room.
+        run(
+            &mut s,
+            "u = box(40, 30, 10) | cut(box(20, 20, 12, at=(10, 10, -1)))",
+        );
+        let e = s
+            .eval(
+                "u = u | fillet(r=12, edges=top.outer_rim)",
+                &EvalOptions::default(),
+            )
+            .unwrap_err();
+        assert_eq!(e.code, ErrorCode::BadArgument, "{b:?}: {e}");
+    }
+}

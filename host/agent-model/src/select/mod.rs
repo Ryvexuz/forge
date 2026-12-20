@@ -74,6 +74,26 @@ pub const SELECTOR_FUNCS: &[&str] = &[
 
 /// Default `near(...)` search radius (mm).
 pub const NEAR_TOL_MM: f64 = 1.0;
+
+/// `near(...)` semantics shared by selection and blending: the elements of `base` closest to the
+/// point (ties within 1e-6 mm), provided the closest one lies within `tol`.
+pub fn nearest_within(
+    base: impl IntoIterator<Item = usize>,
+    d: impl Fn(usize) -> f64,
+    tol: f64,
+) -> BTreeSet<usize> {
+    let scored: Vec<(usize, f64)> = base.into_iter().map(|i| (i, d(i))).collect();
+    let best = scored.iter().map(|x| x.1).fold(f64::INFINITY, f64::min);
+    if best <= tol {
+        scored
+            .into_iter()
+            .filter(|x| x.1 <= best + 1e-6)
+            .map(|x| x.0)
+            .collect()
+    } else {
+        BTreeSet::new()
+    }
+}
 /// Most items a dry run lists.
 pub const MAX_LISTED: usize = 24;
 
@@ -422,7 +442,10 @@ impl Resolver<'_> {
             std::collections::BTreeMap::new();
         for (i, &e) in edges.iter().enumerate() {
             let pts = &self.topo.edges[e].pts;
-            let ends = [pts[0], pts[pts.len() - 1]];
+            let (Some(&first), Some(&last)) = (pts.first(), pts.last()) else {
+                continue;
+            };
+            let ends = [first, last];
             for p in ends {
                 match owner.get(&key(p)) {
                     Some(&j) => {
@@ -568,8 +591,9 @@ impl Resolver<'_> {
             ),
             "horizontal" => edges(
                 &|e| {
-                    let z0 = e.pts[0][2];
-                    e.pts.iter().all(|p| (p[2] - z0).abs() <= 1e-6)
+                    e.pts
+                        .first()
+                        .is_some_and(|p0| e.pts.iter().all(|p| (p[2] - p0[2]).abs() <= 1e-6))
                 },
                 ctx_edges(),
             ),
@@ -727,12 +751,7 @@ impl Resolver<'_> {
                     Kind::Edge => self.topo.edges[i].distance_to(*p),
                     Kind::Face => face_distance(&self.topo.faces[i], *p),
                 };
-                let best = base.iter().map(|i| d(*i)).fold(f64::INFINITY, f64::min);
-                let ids = if best <= tol {
-                    base.into_iter().filter(|i| d(*i) <= best + 1e-6).collect()
-                } else {
-                    BTreeSet::new()
-                };
+                let ids = nearest_within(base, d, tol);
                 Ok(Scoped {
                     set: match kind {
                         Kind::Face => Set::Faces(ids),

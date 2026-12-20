@@ -187,7 +187,8 @@ pub struct TEdge {
     pub pts: Vec<V3>,
     /// Outward normals of the adjacent faces at the midpoint (same order as `faces`).
     pub normals: Vec<V3>,
-    /// In-face unit directions from the edge into each adjacent face (triangle bodies only).
+    /// In-face unit directions from the edge into each adjacent face (triangle bodies, and OCCT
+    /// straight edges between two planes).
     pub inward: Vec<V3>,
 }
 
@@ -445,6 +446,7 @@ fn from_occt(
             inward: Vec::new(),
         });
     }
+    occt_inward(shape, &faces, &mut edges)?;
     Ok(Topo {
         engine,
         faces,
@@ -452,6 +454,55 @@ fn from_occt(
         bmin: [0.0; 3],
         bmax: [0.0; 3],
     })
+}
+
+/// Fills [`TEdge::inward`] for straight OCCT edges between two non-parallel planes, so faceted
+/// and OCCT blends get the same flat-face room check.
+///
+/// The in-face direction of face A is `±(n_A x w)`. Which sign points into the face follows
+/// from the edge's convexity, probed by classifying a point just off the edge along the inward
+/// bisector `-(n_A + n_B)`: inside the solid for a convex edge, outside for a concave one. The
+/// direction into A then points against `n_B` (convex) or along it (concave).
+fn occt_inward(
+    shape: &brep_kernel::occt_native::OcctShape,
+    faces: &[TFace],
+    edges: &mut [TEdge],
+) -> Result<(), ModelError> {
+    const PROBE_MM: f64 = 1e-3;
+    let mut cands: Vec<(usize, [V3; 2], V3)> = Vec::new();
+    let mut probes: Vec<V3> = Vec::new();
+    for (i, e) in edges.iter().enumerate() {
+        let (Curve::Line { a, b }, [fa, fb]) = (e.curve, e.faces.as_slice()) else {
+            continue;
+        };
+        let (Surf::Plane { n: na, .. }, Surf::Plane { n: nb, .. }) =
+            (faces[*fa].surf, faces[*fb].surf)
+        else {
+            continue;
+        };
+        let (Some(w), Some(bis)) = (unit(sub(b, a)), unit(add(na, nb))) else {
+            continue;
+        };
+        if norm(cross(na, nb)) <= 1e-9 {
+            continue;
+        }
+        cands.push((i, [na, nb], w));
+        probes.push(sub(e.mid, scale(bis, PROBE_MM)));
+    }
+    let states = shape.classify_points(&probes, 1e-7).map_err(kerr)?;
+    for ((i, [na, nb], w), st) in cands.into_iter().zip(states) {
+        let convex = st == brep_kernel::occt_native::OcctPointState::Inside;
+        let into = |n: V3, other: V3| {
+            let c = unit(cross(n, w)).unwrap_or([0.0; 3]);
+            if (dot(c, other) < 0.0) == convex {
+                c
+            } else {
+                scale(c, -1.0)
+            }
+        };
+        edges[i].inward = vec![into(na, nb), into(nb, na)];
+    }
+    Ok(())
 }
 
 /// Region-level data for triangle bodies.

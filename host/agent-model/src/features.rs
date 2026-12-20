@@ -54,12 +54,16 @@ pub fn wall_thickness(body: &Body) -> Result<Option<Wall>, ModelError> {
     if !mesh.is_watertight() {
         return Ok(None);
     }
-    let q = SpatialMeshQuery::from_mesh_oriented(&mesh)
-        .map_err(|e| ModelError::new(ErrorCode::KernelError, format!("wall thickness BVH: {e}")))?;
+    // Non-finite coordinates make the BVH fail; lint reports those as `invalid_shape` instead.
     let (v, t) = mesh.to_triangles();
-    if t.is_empty() {
+    if t.is_empty()
+        || v.iter()
+            .any(|p| !(p.x.is_finite() && p.y.is_finite() && p.z.is_finite()))
+    {
         return Ok(None);
     }
+    let q = SpatialMeshQuery::from_mesh_oriented(&mesh)
+        .map_err(|e| ModelError::new(ErrorCode::KernelError, format!("wall thickness BVH: {e}")))?;
     let (lo, hi) = q.aabb();
     let diag = (hi - lo).length();
     let offset = (diag * 1e-6).max(1e-4);
