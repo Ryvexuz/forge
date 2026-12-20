@@ -8,6 +8,7 @@ pub mod gltf_import;
 pub mod hash;
 pub mod layers;
 pub mod mesh_paint;
+pub mod seamless;
 
 pub use bake::{bake_high_to_low, tangent_normal_error_deg, BakeError, BakeOptions, BakeResult};
 pub use config::{ConfigError, TextureAuthorConfig};
@@ -24,3 +25,4 @@ pub use mesh_paint::{
     MeshBrushStroke, MeshSurface, MeshTriangle, MeshVertex, PaintError, PaintLayerBuffer,
     TexelSample, Vec2, Vec3,
 };
+pub use seamless::{SeamlessError, TexBuf, make_tileable, offset_half, seam_error};
