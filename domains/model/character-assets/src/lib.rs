@@ -5,6 +5,7 @@
 //! is formally deprecated in favor of vetted artist-authored `.glb` / `.vrm` character pipelines;
 //! `generate_character_bundle` remains intact solely for minimal CI determinism & serialization smoke tests.
 
+pub mod blend_shapes;
 pub mod body;
 pub mod fit;
 pub mod garments;
