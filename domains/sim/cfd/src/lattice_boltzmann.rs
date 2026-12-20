@@ -376,13 +376,25 @@ fn wrap(coord: usize, delta: i32, len: usize) -> usize {
 }
 
 /// D2Q9 lattice state.
-#[derive(Debug, Clone, PartialEq)]
+///
+/// Equality compares the configuration, populations, solid mask and step
+/// counter; the internal streaming buffer is not part of the state.
+#[derive(Debug, Clone)]
 pub struct Lattice {
     cfg: LbmConfig,
     f: Vec<[f64; Q]>,
     solid: Vec<bool>,
     scratch: Vec<[f64; Q]>,
     steps: u64,
+}
+
+impl PartialEq for Lattice {
+    fn eq(&self, other: &Self) -> bool {
+        self.cfg == other.cfg
+            && self.f == other.f
+            && self.solid == other.solid
+            && self.steps == other.steps
+    }
 }
 
 impl Lattice {
@@ -437,12 +449,23 @@ impl Lattice {
     }
 
     /// Equilibrium populations whose Guo-corrected velocity equals `u`.
-    fn forced_equilibrium(&self, rho: f64, u: [f64; 2]) -> [f64; Q] {
+    ///
+    /// Validates `rho`, `u`, the force-shifted equilibrium velocity and the
+    /// resulting populations; a small `rho` with a body force can push the
+    /// shifted velocity past [`MAX_MACH`] or overflow it.
+    fn forced_equilibrium(&self, rho: f64, u: [f64; 2]) -> Result<[f64; Q], LbmError> {
+        check_density(rho)?;
+        check_velocity(u)?;
         let shift = [
             u[0] - 0.5 * self.cfg.body_force[0] / rho,
             u[1] - 0.5 * self.cfg.body_force[1] / rho,
         ];
-        equilibrium(rho, shift)
+        check_velocity(shift)?;
+        let feq = equilibrium(rho, shift);
+        if !feq.iter().all(|v| v.is_finite()) {
+            return Err(LbmError::NonFinite("equilibrium populations"));
+        }
+        Ok(feq)
     }
 
     /// Marks a cell as a solid bounce-back obstacle; its populations are cleared.
@@ -467,9 +490,7 @@ impl Lattice {
     /// Sets every fluid cell to the equilibrium with density `rho` and velocity
     /// `u`, and resets the step counter.
     pub fn init_equilibrium(&mut self, rho: f64, u: [f64; 2]) -> Result<(), LbmError> {
-        check_density(rho)?;
-        check_velocity(u)?;
-        let feq = self.forced_equilibrium(rho, u);
+        let feq = self.forced_equilibrium(rho, u)?;
         for (cell, &solid) in self.f.iter_mut().zip(&self.solid) {
             *cell = if solid { [0.0; Q] } else { feq };
         }
@@ -486,9 +507,7 @@ impl Lattice {
         u: [f64; 2],
     ) -> Result<(), LbmError> {
         let idx = self.fluid_index(x, y)?;
-        check_density(rho)?;
-        check_velocity(u)?;
-        self.f[idx] = self.forced_equilibrium(rho, u);
+        self.f[idx] = self.forced_equilibrium(rho, u)?;
         Ok(())
     }
 
@@ -552,7 +571,7 @@ impl Lattice {
                 }
                 let cell = &self.scratch[idx];
                 let rho: f64 = cell.iter().sum();
-                if !(cell.iter().all(|v| v.is_finite()) && rho > 0.0) {
+                if !(cell.iter().all(|v| v.is_finite()) && rho.is_finite() && rho > 0.0) {
                     return Err(diverged(x, y));
                 }
             }
@@ -598,6 +617,13 @@ impl Lattice {
             f[1] = f[3] + 2.0 / 3.0 * rho * u[0];
             f[5] = f[7] - half_diff + rho * u[0] / 6.0 + 0.5 * rho * u[1];
             f[8] = f[6] + half_diff + rho * u[0] / 6.0 - 0.5 * rho * u[1];
+            if !f.iter().all(|v| v.is_finite()) {
+                return Err(LbmError::Diverged {
+                    step: self.steps,
+                    x: 0,
+                    y,
+                });
+            }
             updates.push((idx, f));
         }
         for (idx, f) in updates {
@@ -633,6 +659,13 @@ impl Lattice {
             f[3] = f[1] - 2.0 / 3.0 * rho * ux;
             f[7] = f[5] + half_diff - rho * ux / 6.0;
             f[6] = f[8] - half_diff - rho * ux / 6.0;
+            if !f.iter().all(|v| v.is_finite()) {
+                return Err(LbmError::Diverged {
+                    step: self.steps,
+                    x,
+                    y,
+                });
+            }
             updates.push((idx, f));
         }
         for (idx, f) in updates {

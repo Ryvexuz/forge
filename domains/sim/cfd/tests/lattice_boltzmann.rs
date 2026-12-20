@@ -572,6 +572,7 @@ fn step_fails_closed_when_one_cell_goes_negative() {
     lat.run(3).unwrap();
     lat.set_populations(3, 5, [-0.1; Q]).unwrap();
     let before = lat.state_hash();
+    let snapshot = lat.clone();
     assert_eq!(
         lat.step(),
         Err(LbmError::Diverged {
@@ -582,6 +583,12 @@ fn step_fails_closed_when_one_cell_goes_negative() {
     );
     assert_eq!(lat.state_hash(), before);
     assert_eq!(lat.steps(), 3);
+    // Cells before (3, 5) already wrote the streaming buffer; equality must
+    // still hold because that buffer is not part of the lattice state.
+    assert_eq!(
+        lat, snapshot,
+        "failed step must compare equal to the snapshot"
+    );
 }
 
 #[test]
@@ -691,4 +698,129 @@ fn error_messages_are_descriptive() {
     messages.sort();
     messages.dedup();
     assert_eq!(messages.len(), errors.len());
+}
+
+#[test]
+fn equilibrium_init_rejects_force_shift_beyond_mach_limit() {
+    let cfg = LbmConfig::new(8, 8, 0.8).with_body_force([1e-3, 0.0]);
+    let mut lat = Lattice::new(cfg).unwrap();
+    lat.run(2).unwrap();
+    let before = lat.clone();
+    // shift = -F / (2 rho) is finite but far beyond MAX_MACH.
+    for rho in [1e-308, 5e-4] {
+        assert!(matches!(
+            lat.init_equilibrium(rho, [0.0, 0.0]),
+            Err(LbmError::MachTooHigh { .. })
+        ));
+        assert!(matches!(
+            lat.set_equilibrium(3, 3, rho, [0.0, 0.0]),
+            Err(LbmError::MachTooHigh { .. })
+        ));
+    }
+    // F / (2 rho) overflows to infinity for the smallest subnormal density.
+    let tiny = f64::from_bits(1);
+    assert_eq!(
+        lat.init_equilibrium(tiny, [0.0, 0.0]),
+        Err(LbmError::NonFinite("velocity"))
+    );
+    assert_eq!(
+        lat.set_equilibrium(3, 3, tiny, [0.0, 0.0]),
+        Err(LbmError::NonFinite("velocity"))
+    );
+    assert_eq!(lat, before, "rejected equilibrium must not mutate");
+    assert_eq!(lat.steps(), 2);
+    // A density large enough to keep the shift small is still accepted.
+    lat.init_equilibrium(1.0, [0.0, 0.0]).unwrap();
+    assert!(
+        lat.populations(3, 3)
+            .unwrap()
+            .iter()
+            .all(|v| v.is_finite() && *v > 0.0)
+    );
+}
+
+#[test]
+fn step_rejects_density_overflow_from_finite_populations() {
+    let mut lat = Lattice::new(LbmConfig::new(7, 7, 0.8)).unwrap();
+    let rho = 1.7e308;
+    lat.set_equilibrium(3, 3, rho, [0.0, 0.0]).unwrap();
+    // Every neighbour moves towards (3, 3) at |u| = 0.16 (Mach ~0.28).
+    for (i, c) in VELOCITIES.iter().enumerate().skip(1) {
+        let x = (3 + c[0]) as usize;
+        let y = (3 + c[1]) as usize;
+        let inward = [-f64::from(c[0]), -f64::from(c[1])];
+        let norm = inward[0].hypot(inward[1]);
+        let u = [0.16 * inward[0] / norm, 0.16 * inward[1] / norm];
+        lat.set_equilibrium(x, y, rho, u).unwrap();
+        assert!(lat.populations(x, y).unwrap()[OPPOSITE[i]].is_finite());
+    }
+    let before = lat.clone();
+    assert_eq!(
+        lat.step(),
+        Err(LbmError::Diverged {
+            step: 1,
+            x: 3,
+            y: 3
+        })
+    );
+    assert_eq!(lat, before, "overflowing density must not be committed");
+    assert_eq!(lat.steps(), 0);
+}
+
+/// Populations whose `f[2] - f[4]` overflows while `f[2] + f[4]` cancels.
+fn overflowing_transverse_populations() -> [f64; Q] {
+    let mut f = equilibrium(1.0, [0.0, 0.0]);
+    f[0] = 1.0;
+    f[2] = 1e308;
+    f[4] = -1e308;
+    f
+}
+
+#[test]
+fn zou_he_inlet_rejects_non_finite_reconstruction() {
+    let mut lat = Lattice::new(LbmConfig::new(10, 7, 0.8)).unwrap();
+    lat.set_populations(0, 3, overflowing_transverse_populations())
+        .unwrap();
+    let before = lat.clone();
+    assert_eq!(
+        lat.apply_zou_he_velocity_inlet([0.04, 0.0]),
+        Err(LbmError::Diverged {
+            step: 0,
+            x: 0,
+            y: 3
+        })
+    );
+    assert_eq!(lat, before, "rejected inlet must not mutate");
+}
+
+#[test]
+fn zou_he_outlet_rejects_non_finite_reconstruction() {
+    let mut lat = Lattice::new(LbmConfig::new(10, 7, 0.8)).unwrap();
+    lat.set_populations(9, 3, overflowing_transverse_populations())
+        .unwrap();
+    let before = lat.clone();
+    assert_eq!(
+        lat.apply_zou_he_pressure_outlet(1.0),
+        Err(LbmError::Diverged {
+            step: 0,
+            x: 9,
+            y: 3
+        })
+    );
+    assert_eq!(lat, before, "rejected outlet must not mutate");
+}
+
+#[test]
+fn lattice_equality_ignores_streaming_buffer_but_not_state() {
+    let mut a = Lattice::new(LbmConfig::new(6, 6, 0.8)).unwrap();
+    let b = a.clone();
+    a.set_populations(4, 4, [-0.1; Q]).unwrap();
+    let mut c = a.clone();
+    assert_ne!(a, b, "different populations must compare unequal");
+    // The failed step fills part of the streaming buffer of `c` only.
+    assert!(c.step().is_err());
+    assert_eq!(c, a);
+    let mut d = b.clone();
+    d.step().unwrap();
+    assert_ne!(d, b, "the step counter and populations are compared");
 }
