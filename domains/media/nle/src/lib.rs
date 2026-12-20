@@ -13,6 +13,7 @@ pub mod movie;
 pub mod preview;
 pub mod proxy_relink;
 pub mod render_queue;
+pub mod retime;
 pub mod stream_export;
 pub mod streaming_render;
 pub mod timecode;
