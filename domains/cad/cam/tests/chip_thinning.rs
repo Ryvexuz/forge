@@ -303,3 +303,142 @@ fn error_display_is_descriptive() {
     .to_string();
     assert!(msg.contains("11") && msg.contains("10"));
 }
+
+fn assert_rel(actual: f64, expected: f64, rel: f64) {
+    assert!(
+        actual.is_finite() && ((actual - expected) / expected).abs() <= rel,
+        "expected {expected}, got {actual} (rel {rel})"
+    );
+}
+
+#[test]
+fn thinning_is_scale_invariant_at_extreme_scales() {
+    // ae / D = 0.1 -> sin(phi) = 2 sqrt(0.09) = 0.6.
+    for (d, ae) in [(1e-200, 1e-201), (1e200, 1e199)] {
+        assert_rel(
+            radial_chip_thinning_factor(d, ae).unwrap(),
+            1.0 / 0.6,
+            1e-14,
+        );
+        assert_rel(
+            adjusted_feed_per_tooth(0.05, d, ae).unwrap(),
+            0.05 / 0.6,
+            1e-14,
+        );
+        assert_rel(max_chip_thickness(0.05, d, ae).unwrap(), 0.03, 1e-14);
+    }
+}
+
+#[test]
+fn thinning_survives_ratio_underflow() {
+    // ae / D = 1e-320 is subnormal; sin(phi) = 2 sqrt(1e-320) = 2e-160.
+    let d = 1e300;
+    let ae = 1e-20;
+    assert_rel(max_chip_thickness(1.0, d, ae).unwrap(), 2e-160, 1e-12);
+    assert_rel(adjusted_feed_per_tooth(1.0, d, ae).unwrap(), 5e159, 1e-12);
+    assert_rel(radial_chip_thinning_factor(d, ae).unwrap(), 5e159, 1e-12);
+}
+
+#[test]
+fn thinning_outputs_that_overflow_are_rejected() {
+    assert_eq!(
+        adjusted_feed_per_tooth(1e300, 10.0, 1e-20),
+        Err(ChipThinningError::NonFinite("feed_per_tooth"))
+    );
+    // 1 / sin(phi) = 1 / (2 sqrt(ae / D)) overflows here.
+    assert_eq!(
+        radial_chip_thinning_factor(1.7e308, 5e-324),
+        Err(ChipThinningError::NonFinite("radial_chip_thinning_factor"))
+    );
+}
+
+#[test]
+fn ball_nose_diameter_at_extreme_scales() {
+    // ap / D = 0.1 -> D_eff = D * 2 sqrt(0.09) = 0.6 D.
+    assert_rel(
+        ball_nose_effective_diameter(1e200, 1e199).unwrap(),
+        6e199,
+        1e-14,
+    );
+    assert_rel(
+        ball_nose_effective_diameter(1e-200, 1e-201).unwrap(),
+        6e-201,
+        1e-14,
+    );
+}
+
+#[test]
+fn ball_nose_rpm_at_extreme_scales() {
+    let k = 1000.0 / PI;
+    assert_rel(
+        ball_nose_effective_rpm(100.0, 1e200, 1e199).unwrap(),
+        k * 100.0 / 6e199,
+        1e-14,
+    );
+    assert_rel(
+        ball_nose_effective_rpm(100.0, 1e-200, 1e-201).unwrap(),
+        k * 100.0 / 6e-201,
+        1e-14,
+    );
+    // ap = D/2 -> D_eff = D; 1000 vc overflows unless factored.
+    assert_rel(
+        ball_nose_effective_rpm(1e307, 1e307, 5e306).unwrap(),
+        k,
+        1e-14,
+    );
+    assert_eq!(
+        ball_nose_effective_rpm(1e300, 1e-300, 1e-300),
+        Err(ChipThinningError::NonFinite("rpm"))
+    );
+}
+
+#[test]
+fn scallop_at_extreme_scales() {
+    // t = s / D = 0.1: h = R t^2 / (1 + sqrt(1 - t^2)).
+    let unit = 0.5 * 0.01 / (1.0 + 0.99_f64.sqrt());
+    assert_rel(scallop_height(1e200, 1e199).unwrap(), unit * 1e200, 1e-14);
+    assert_rel(
+        scallop_height(1e-200, 1e-201).unwrap(),
+        unit * 1e-200,
+        1e-14,
+    );
+    assert_rel(
+        scallop_height(f64::MAX, 0.9 * f64::MAX).unwrap(),
+        {
+            let r = 0.5 * f64::MAX;
+            r - (r * (1.0 - 0.81_f64).sqrt())
+        },
+        1e-12,
+    );
+}
+
+#[test]
+fn engagement_angle_at_extreme_scales() {
+    // ae / D = 0.9 -> phi = acos(-0.8).
+    assert_rel(
+        engagement_angle(1e308, 9e307).unwrap(),
+        (-0.8_f64).acos(),
+        1e-14,
+    );
+    assert_rel(
+        engagement_angle(1e-300, 9e-301).unwrap(),
+        (-0.8_f64).acos(),
+        1e-14,
+    );
+    assert_rel(engagement_angle(10.0, 1.0).unwrap(), 0.8_f64.acos(), 1e-14);
+}
+
+#[test]
+fn engagement_angle_small_angle_keeps_precision() {
+    // phi = 2 asin(sqrt(ae / D)) ~ 2 sqrt(ae / D) for tiny engagements.
+    assert_rel(
+        engagement_angle(10.0, 1e-16).unwrap(),
+        2.0 * 1e-17_f64.sqrt(),
+        1e-12,
+    );
+    // Ratio below the normal range: ae / D = 1e-320 -> phi = 2e-160.
+    assert_rel(engagement_angle(1e300, 1e-20).unwrap(), 2e-160, 1e-12);
+    // Continuity across ae = D/2 and the full slot remain exact.
+    assert_eq!(engagement_angle(10.0, 5.0).unwrap(), FRAC_PI_2);
+    assert_eq!(engagement_angle(10.0, 10.0).unwrap(), PI);
+}
