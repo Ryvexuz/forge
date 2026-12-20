@@ -737,8 +737,14 @@ fn reversed(mut p: MeshPart) -> MeshPart {
 fn frame_part(name: &str) -> MeshPart {
     let outer = [[0.0, 0.0], [30.0, 0.0], [30.0, 30.0], [0.0, 30.0]];
     let inner = [[10.0, 10.0], [20.0, 10.0], [20.0, 20.0], [10.0, 20.0]];
+    ring_frame(name, &outer, &inner)
+}
+
+/// Frame between two counter-clockwise convex quads (`inner` inside `outer`, vertex `k` of each
+/// facing the other), `z` in `[0, 10]`: a closed genus-1 shell with outward triangles.
+fn ring_frame(name: &str, outer: &[[f64; 2]; 4], inner: &[[f64; 2]; 4]) -> MeshPart {
     let mut vertices = Vec::new();
-    for (ring, z) in [(&outer, 0.0), (&outer, 10.0), (&inner, 0.0), (&inner, 10.0)] {
+    for (ring, z) in [(outer, 0.0), (outer, 10.0), (inner, 0.0), (inner, 10.0)] {
         vertices.extend(ring.iter().map(|p| [p[0], p[1], z]));
     }
     let (ob, ot, ib, it) = (
@@ -801,6 +807,48 @@ fn solid_in_frame_through_hole_floats_and_is_not_a_void() {
 }
 
 #[test]
+fn solid_in_diamond_through_hole_floats() {
+    let opts = PrintCheckOptions::default();
+    // A 45-degree rotated (diamond) frame: |x-15| + |y-15| in [8, 15]. Its diagonal hole walls
+    // span the cube's bottom level and their XY boxes overlap the cube's, but at z = 3 they are
+    // (8 - 4) / sqrt(2) = 2.83 mm from the cube's corners.
+    let outer = [[15.0, 0.0], [30.0, 15.0], [15.0, 30.0], [0.0, 15.0]];
+    let inner = [[15.0, 7.0], [23.0, 15.0], [15.0, 23.0], [7.0, 15.0]];
+    let frame = ring_frame("d", &outer, &inner);
+    let r = check_meshes(std::slice::from_ref(&frame), &opts).unwrap();
+    assert!(
+        r.printable && r.watertight && r.manifold,
+        "{:?}",
+        r.findings
+    );
+
+    let cube = box_part("d", [13.0, 13.0, 3.0], [4.0; 3]);
+    let r = check_meshes(&[merged("d", &[frame.clone(), cube])], &opts).unwrap();
+    let errs = error_rules(&r);
+    assert!(!errs.contains(&"inverted_shell"), "{:?}", r.findings);
+    assert_eq!(errs, ["floating_component"], "{:?}", r.findings);
+    assert_eq!(r.component_count, 2);
+    assert_eq!(r.floating_components, 1);
+
+    // A cube sitting on the ring's top face is supported (flat contact at its lowest level).
+    let on_top = box_part("d", [14.0, 3.0, 10.0], [2.0; 3]);
+    let r = check_meshes(&[merged("d", &[frame.clone(), on_top])], &opts).unwrap();
+    assert_eq!(r.floating_components, 0, "{:?}", r.findings);
+
+    // Edge and point contacts at the lowest level still support.
+    let base = box_part("e", [0.0; 3], [10.0; 3]);
+    for lo in [[10.0, 0.0, 10.0], [10.0, 10.0, 10.0]] {
+        let top = box_part("e", lo, [10.0; 3]);
+        let r = check_meshes(&[merged("e", &[base.clone(), top])], &opts).unwrap();
+        assert_eq!(r.floating_components, 0, "{lo:?}: {:?}", r.findings);
+    }
+    // A cube beside the base, a hair apart, is not.
+    let beside = box_part("e", [10.5, 0.0, 10.0], [10.0; 3]);
+    let r = check_meshes(&[merged("e", &[base, beside])], &opts).unwrap();
+    assert_eq!(r.floating_components, 1, "{:?}", r.findings);
+}
+
+#[test]
 fn solid_island_in_void_is_solid() {
     let opts = PrintCheckOptions::default();
     let outer = box_part("h", [0.0; 3], [20.0; 3]);
@@ -835,6 +883,39 @@ fn solid_island_in_void_is_solid() {
         "{:?}",
         r.findings
     );
+}
+
+#[test]
+fn void_in_floating_island_is_not_supported_by_outer_shell() {
+    // Depth 3: outer (on the bed) -> void1 -> floating island -> void2 -> core on void2's floor.
+    let outer = box_part("n", [0.0; 3], [40.0; 3]);
+    let void1 = reversed(box_part("n", [5.0; 3], [30.0; 3]));
+    let island = box_part("n", [10.0; 3], [20.0; 3]);
+    let void2 = reversed(box_part("n", [15.0; 3], [10.0; 3]));
+    let core = box_part("n", [18.0, 18.0, 15.0], [4.0; 3]);
+    let r = check_meshes(
+        &[merged("n", &[outer, void1, island, void2, core])],
+        &PrintCheckOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(r.component_count, 5);
+    let errs = error_rules(&r);
+    assert!(!errs.contains(&"inverted_shell"), "{:?}", r.findings);
+    assert_eq!(
+        errs,
+        ["floating_component", "floating_component"],
+        "{:?}",
+        r.findings
+    );
+    assert_eq!(r.floating_components, 2);
+    let mut lows: Vec<f64> = r
+        .findings
+        .iter()
+        .filter(|f| f.rule == "floating_component")
+        .map(|f| f.value.unwrap())
+        .collect();
+    lows.sort_by(f64::total_cmp);
+    assert_eq!(lows, [10.0, 15.0]);
 }
 
 #[test]

@@ -269,22 +269,137 @@ fn encloses(tris: &[Tri], outer: &Component, inner: &Component) -> bool {
             .is_some_and(|w| w > 0.5)
 }
 
-/// Whether supported component `s` touches `c` at `c`'s lowest level, so `c` rests on it: a
-/// triangle of `s` reaches `c.lo.z` and overlaps `c`'s footprint.
-fn rests_on(s: &Component, s_tris: &[Tri], c: &Component) -> bool {
-    let z = c.lo[2];
-    s.tris.iter().any(|&k| {
-        let p = &s_tris[k].p;
-        let (zlo, zhi) = p.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |m, q| {
-            (m.0.min(q[2]), m.1.max(q[2]))
-        });
-        zlo <= z + PLATE_EPS_MM
-            && zhi >= z - PLATE_EPS_MM
-            && (0..2).all(|d| {
-                let lo = p.iter().map(|q| q[d]).fold(f64::INFINITY, f64::min);
-                let hi = p.iter().map(|q| q[d]).fold(f64::NEG_INFINITY, f64::max);
-                lo <= c.hi[d] + PLATE_EPS_MM && c.lo[d] <= hi + PLATE_EPS_MM
-            })
+/// A 2D point in the XY plane.
+type P2 = [f64; 2];
+
+/// The part of triangle `p` inside the slab `z0 - eps <= z <= z0 + eps`, projected to XY: a
+/// convex polygon of up to 5 vertices (collinear for vertical triangles, one point for a vertex
+/// touch), empty when the triangle misses the slab.
+fn slab_slice(p: &[V3; 3], z0: f64, eps: f64) -> Vec<P2> {
+    let mut poly: Vec<V3> = p.to_vec();
+    for (sign, bound) in [(1.0, z0 - eps), (-1.0, z0 + eps)] {
+        let mut out = Vec::with_capacity(poly.len() + 1);
+        for (i, &a) in poly.iter().enumerate() {
+            let b = poly[(i + 1) % poly.len()];
+            let (da, db) = (sign * (a[2] - bound), sign * (b[2] - bound));
+            if da >= 0.0 {
+                out.push(a);
+            }
+            if (da >= 0.0) != (db >= 0.0) {
+                out.push(add(a, scale(sub(b, a), da / (da - db))));
+            }
+        }
+        poly = out;
+        if poly.is_empty() {
+            break;
+        }
+    }
+    poly.iter().map(|q| [q[0], q[1]]).collect()
+}
+
+/// The XY slices (see [`slab_slice`]) of the triangles `idx` of `tris` that meet the slab around
+/// `z0`, each with its XY bounding box.
+fn slices(tris: &[Tri], idx: &[usize], z0: f64, eps: f64) -> Vec<(Vec<P2>, P2, P2)> {
+    idx.iter()
+        .map(|&k| slab_slice(&tris[k].p, z0, eps))
+        .filter(|s| !s.is_empty())
+        .map(|s| {
+            let lo = [0, 1].map(|d| s.iter().map(|q| q[d]).fold(f64::INFINITY, f64::min));
+            let hi = [0, 1].map(|d| s.iter().map(|q| q[d]).fold(f64::NEG_INFINITY, f64::max));
+            (s, lo, hi)
+        })
+        .collect()
+}
+
+fn cross2(o: P2, a: P2, b: P2) -> f64 {
+    (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0])
+}
+
+fn point_seg_dist(p: P2, a: P2, b: P2) -> f64 {
+    let ab = [b[0] - a[0], b[1] - a[1]];
+    let len2 = ab[0] * ab[0] + ab[1] * ab[1];
+    let t = if len2 > 0.0 {
+        (((p[0] - a[0]) * ab[0] + (p[1] - a[1]) * ab[1]) / len2).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    (p[0] - a[0] - t * ab[0]).hypot(p[1] - a[1] - t * ab[1])
+}
+
+/// Distance between segments `a0 a1` and `b0 b1` (either may be a point).
+fn seg_dist(a0: P2, a1: P2, b0: P2, b1: P2) -> f64 {
+    let (d1, d2) = (cross2(a0, a1, b0), cross2(a0, a1, b1));
+    let (d3, d4) = (cross2(b0, b1, a0), cross2(b0, b1, a1));
+    if d1 * d2 < 0.0 && d3 * d4 < 0.0 {
+        return 0.0;
+    }
+    point_seg_dist(a0, b0, b1)
+        .min(point_seg_dist(a1, b0, b1))
+        .min(point_seg_dist(b0, a0, a1))
+        .min(point_seg_dist(b1, a0, a1))
+}
+
+/// Whether `p` lies inside the convex polygon `poly` (either winding; never for degenerate ones,
+/// whose edges [`convex_near`] tests directly).
+fn in_convex(p: P2, poly: &[P2]) -> bool {
+    if poly.len() < 3 {
+        return false;
+    }
+    let area2: f64 = (1..poly.len() - 1)
+        .map(|i| cross2(poly[0], poly[i], poly[i + 1]))
+        .sum();
+    let scale2 = poly
+        .iter()
+        .map(|q| (q[0] - poly[0][0]).abs() + (q[1] - poly[0][1]).abs())
+        .fold(0.0, f64::max);
+    if area2.abs() <= 1e-12 * scale2 * scale2 {
+        return false;
+    }
+    (0..poly.len()).all(|i| area2.signum() * cross2(poly[i], poly[(i + 1) % poly.len()], p) >= 0.0)
+}
+
+/// Whether convex polygons (or segments, or points) `a` and `b` are within `eps` of each other.
+fn convex_near(a: &[P2], b: &[P2], eps: f64) -> bool {
+    if in_convex(a[0], b) || in_convex(b[0], a) {
+        return true;
+    }
+    let edges = |s: &[P2]| -> Vec<(P2, P2)> {
+        (0..s.len()).map(|i| (s[i], s[(i + 1) % s.len()])).collect()
+    };
+    let eb = edges(b);
+    edges(a)
+        .iter()
+        .any(|&(a0, a1)| eb.iter().any(|&(b0, b1)| seg_dist(a0, a1, b0, b1) <= eps))
+}
+
+/// Whether supported component `s` touches `c` at `c`'s lowest level `z0`, so `c` rests on it:
+/// some slice of `s` in the slab `z0 +- PLATE_EPS_MM` is within `PLATE_EPS_MM` (in XY) of a slice
+/// of `c` there (its actual bottom footprint). Flat, edge and point contacts count; sloped or
+/// vertical walls that merely span `z0` beside `c` (e.g. a diagonal through-hole) do not.
+fn rests_on(s: &Component, s_tris: &[Tri], c: &Component, c_tris: &[Tri]) -> bool {
+    let (z0, eps) = (c.lo[2], PLATE_EPS_MM);
+    let overlaps = |alo: P2, ahi: P2, blo: P2, bhi: P2| {
+        (0..2).all(|d| alo[d] <= bhi[d] + eps && blo[d] <= ahi[d] + eps)
+    };
+    let (clo, chi) = ([c.lo[0], c.lo[1]], [c.hi[0], c.hi[1]]);
+    if !overlaps([s.lo[0], s.lo[1]], [s.hi[0], s.hi[1]], clo, chi)
+        || s.lo[2] > z0 + eps
+        || s.hi[2] < z0 - eps
+    {
+        return false;
+    }
+    let ss = slices(s_tris, &s.tris, z0, eps);
+    let ss: Vec<_> = ss
+        .into_iter()
+        .filter(|(_, lo, hi)| overlaps(*lo, *hi, clo, chi))
+        .collect();
+    if ss.is_empty() {
+        return false;
+    }
+    let cs = slices(c_tris, &c.tris, z0, eps);
+    ss.iter().any(|(sp, slo, shi)| {
+        cs.iter()
+            .any(|(cp, clo, chi)| overlaps(*slo, *shi, *clo, *chi) && convex_near(sp, cp, eps))
     })
 }
 
@@ -877,10 +992,18 @@ pub fn check_meshes(
             }
             let c = &comps[i];
             let rests = if c.cavity {
-                c.enclosers.iter().any(|&j| supported[j])
+                // Only the innermost encloser (the most deeply nested one) holds the void: a void
+                // inside a floating island is not supported by the material around that island.
+                c.enclosers
+                    .iter()
+                    .copied()
+                    .max_by_key(|&j| comps[j].enclosers.len())
+                    .is_some_and(|j| supported[j])
             } else {
                 (0..comps.len()).any(|j| {
-                    j != i && supported[j] && rests_on(&comps[j], &data[comps[j].part].tris, c)
+                    j != i
+                        && supported[j]
+                        && rests_on(&comps[j], &data[comps[j].part].tris, c, &data[c.part].tris)
                 })
             };
             if rests {
