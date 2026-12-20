@@ -753,3 +753,142 @@ fn error_display_is_descriptive() {
     assert_eq!(Side::Positive.sign(), 1.0);
     assert_eq!(Side::Negative.sign(), -1.0);
 }
+
+/// HR-G2404: the line-circle chord half-width must not overflow or underflow
+/// when `rho * rho` leaves the `f64` range at large or tiny finite scales.
+#[test]
+fn line_circle_extreme_scales_keep_chord_width() {
+    let x = Line2::new([0.0, 0.0], [1.0, 0.0]);
+    let half_width = 1.75_f64.sqrt();
+    for k in [1.0, 1e154, 1e155, 1e200, 1e-165, 1e-200] {
+        // Offset-line distance 1.5k against external offset radius 2k.
+        let b = Circle2::new(0.0, 2.5 * k, k);
+        let out = tangent_circles_line_circle(&x, &b, k).unwrap();
+        assert_eq!(out.len(), 2, "scale {k:e}");
+        for (c, sign) in out.iter().zip([1.0, -1.0]) {
+            assert_eq!(c.contact_b, Contact::Circle(TangentKind::External));
+            assert_eq!(c.side_a, Side::Positive);
+            assert_close(c.center, [sign * half_width * k, k], 1e-12 * k);
+            assert!(check_tangent_circle_line_circle(&x, &b, c), "scale {k:e}");
+        }
+        assert!(out[0].center[0] > out[1].center[0], "scale {k:e}");
+    }
+}
+
+#[test]
+fn line_circle_offset_radius_overflow_is_non_finite() {
+    let x = Line2::new([0.0, 0.0], [1.0, 0.0]);
+    let b = Circle2::new(0.0, 0.0, f64::MAX);
+    assert_eq!(
+        tangent_circles_line_circle(&x, &b, f64::MAX),
+        Err(TangentError::NonFinite)
+    );
+}
+
+#[test]
+fn checks_hold_at_extreme_scales() {
+    for k in [1e154, 1e200, 1e-165, 1e-300] {
+        let c = Circle2::new(0.0, 0.0, k);
+        let p = [2.0 * k, 0.0];
+        let ts = point_circle_tangents(p, &c).unwrap();
+        assert_eq!(ts.len(), 2, "scale {k:e}");
+        for t in ts {
+            assert!(check_point_tangent(p, &c, t), "scale {k:e}");
+        }
+        let b = Circle2::new(4.0 * k, 0.0, k);
+        for l in circle_circle_tangents(&c, &b).unwrap() {
+            assert!(check_tangent_line(&c, &b, &l), "scale {k:e}");
+        }
+    }
+}
+
+/// HR-G2404: the `check_*` functions must fail closed on non-finite inputs
+/// and non-positive radii instead of inflating the tolerance to infinity.
+#[test]
+fn checks_reject_non_finite_and_non_positive_inputs() {
+    let unit = Circle2::new(0.0, 0.0, 1.0);
+    let inf = f64::INFINITY;
+    let nan = f64::NAN;
+
+    assert!(!check_point_tangent([inf, 0.0], &unit, [1.0, 0.0]));
+    assert!(!check_point_tangent([nan, 0.0], &unit, [1.0, 0.0]));
+    assert!(!check_point_tangent([2.0, 0.0], &unit, [inf, 0.0]));
+    assert!(!check_point_tangent(
+        [2.0, 0.0],
+        &Circle2::new(0.0, 0.0, inf),
+        [1.0, 0.0]
+    ));
+    assert!(!check_point_tangent(
+        [0.0, 2.0],
+        &Circle2::new(0.0, 0.0, -1.0),
+        [0.0, -1.0]
+    ));
+    assert!(!check_point_tangent(
+        [0.0, 0.0],
+        &Circle2::new(0.0, 0.0, 0.0),
+        [0.0, 0.0]
+    ));
+
+    let line = TangentLine {
+        p_on_a: [0.6, inf],
+        p_on_b: [0.6, 0.0],
+        kind: TangentKind::External,
+        normal: [0.6, 0.8],
+    };
+    assert!(!check_tangent_line(&unit, &unit, &line));
+    let a = Circle2::new(0.0, 0.0, 1.0);
+    let b = Circle2::new(4.0, 0.0, 1.0);
+    let good = circle_circle_tangents(&a, &b).unwrap()[0];
+    assert!(check_tangent_line(&a, &b, &good));
+    let mut bad = good;
+    bad.normal = [nan, 1.0];
+    assert!(!check_tangent_line(&a, &b, &bad));
+    assert!(!check_tangent_line(&Circle2::new(0.0, 0.0, inf), &b, &good));
+    assert!(!check_tangent_line(
+        &a,
+        &Circle2::new(4.0, 0.0, -1.0),
+        &good
+    ));
+
+    let x = Line2::new([0.0, 0.0], [1.0, 0.0]);
+    let y = Line2::new([0.0, 0.0], [0.0, 1.0]);
+    let negative = TangentCircle {
+        center: [1.0, -1.0],
+        radius: -1.0,
+        p_on_a: [1.0, 0.0],
+        p_on_b: [0.0, -1.0],
+        side_a: Side::Positive,
+        contact_b: Contact::Line(Side::Positive),
+    };
+    assert!(!check_tangent_circle_lines(&x, &y, &negative));
+    let fillet = tangent_circles_line_line(&x, &y, 1.0).unwrap()[0];
+    assert!(check_tangent_circle_lines(&x, &y, &fillet));
+    let mut inf_center = fillet;
+    inf_center.center = [inf, 1.0];
+    assert!(!check_tangent_circle_lines(&x, &y, &inf_center));
+    let mut zero = fillet;
+    zero.radius = 0.0;
+    assert!(!check_tangent_circle_lines(&x, &y, &zero));
+    let inf_line = Line2::new([0.0, 0.0], [inf, 0.0]);
+    assert!(!check_tangent_circle_lines(&inf_line, &y, &fillet));
+
+    let b = Circle2::new(0.0, 3.0, 1.0);
+    let c = tangent_circles_line_circle(&x, &b, 1.0).unwrap()[0];
+    assert!(check_tangent_circle_line_circle(&x, &b, &c));
+    let mut neg_c = c;
+    neg_c.radius = -1.0;
+    assert!(!check_tangent_circle_line_circle(&x, &b, &neg_c));
+    let mut inf_p = c;
+    inf_p.p_on_b = [nan, 0.0];
+    assert!(!check_tangent_circle_line_circle(&x, &b, &inf_p));
+    assert!(!check_tangent_circle_line_circle(
+        &x,
+        &Circle2::new(0.0, 3.0, -1.0),
+        &c
+    ));
+    assert!(!check_tangent_circle_line_circle(
+        &x,
+        &Circle2::new(0.0, inf, 1.0),
+        &c
+    ));
+}

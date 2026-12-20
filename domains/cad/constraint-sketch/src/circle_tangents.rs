@@ -102,7 +102,7 @@ impl Line2 {
         if len == 0.0 {
             return Err(TangentError::Coincident);
         }
-        let t = scale(d, 1.0 / len);
+        let t = div(d, len);
         Ok((t, perp(t)))
     }
 }
@@ -228,7 +228,7 @@ pub fn point_circle_tangents(p: [f64; 2], c: &Circle2) -> Result<Vec<[f64; 2]>, 
     if d < c.r - tol {
         return Ok(Vec::new());
     }
-    let u = scale(v, 1.0 / d);
+    let u = div(v, d);
     let out = if d <= c.r + tol {
         vec![add(center, scale(u, c.r))]
     } else {
@@ -273,7 +273,7 @@ pub fn circle_circle_tangents(a: &Circle2, b: &Circle2) -> Result<Vec<TangentLin
     if d <= tol {
         return Err(TangentError::Coincident);
     }
-    let u = scale(v, 1.0 / d);
+    let u = div(v, d);
     let diff = a.r - b.r;
     let sum = a.r + b.r;
     let mut out = Vec::with_capacity(4);
@@ -412,6 +412,9 @@ pub fn tangent_circles_line_circle(
             TangentKind::External => b.r + r,
             TangentKind::Internal => (b.r - r).abs(),
         };
+        if !rho.is_finite() {
+            return Err(TangentError::NonFinite);
+        }
         if kind == TangentKind::Internal && rho <= tol {
             continue;
         }
@@ -425,7 +428,10 @@ pub fn tangent_circles_line_circle(
             let centers: Vec<[f64; 2]> = if delta.abs() >= rho - tol {
                 vec![foot]
             } else {
-                let w = (rho * rho - delta * delta).max(0.0).sqrt();
+                // Normalize by `rho` before squaring so large or tiny
+                // configurations neither overflow nor underflow.
+                let q = delta / rho;
+                let w = rho * ((1.0 - q) * (1.0 + q)).max(0.0).sqrt();
                 vec![add(foot, scale(t, w)), sub(foot, scale(t, w))]
             };
             for center in centers {
@@ -435,7 +441,7 @@ pub fn tangent_circles_line_circle(
                 if !(len.is_finite() && len > 0.0) {
                     return Err(TangentError::NonFinite);
                 }
-                let dir = scale(to_center, 1.0 / len);
+                let dir = div(to_center, len);
                 let reach = if kind == TangentKind::Internal && r > b.r {
                     -b.r
                 } else {
@@ -461,24 +467,46 @@ pub fn tangent_circles_line_circle(
 /// is perpendicular to the line from `t` to `p`, within
 /// `VERIFY_TOL * scale` where `scale` is the largest of the radius and the
 /// absolute coordinates involved.
+///
+/// Non-finite inputs and non-positive radii fail the check.
 pub fn check_point_tangent(p: [f64; 2], c: &Circle2, t: [f64; 2]) -> bool {
+    if !(finite2(p) && finite2(t) && c.validate().is_ok()) {
+        return false;
+    }
     let s = scale_of(&[p, c.center(), t], &[c.r]);
+    if !s.is_finite() {
+        return false;
+    }
     let tol = VERIFY_TOL * s;
     let radial = sub(t, c.center());
     let on_circle = (norm(radial) - c.r).abs() <= tol;
-    let perpendicular = (dot(radial, sub(p, t)) / c.r).abs() <= tol;
+    // `|radial . (p - t)| / r <= VERIFY_TOL * s`, evaluated on vectors
+    // divided by `s` so the product cannot overflow or underflow.
+    let perpendicular = dot(div(radial, s), div(sub(p, t), s)).abs() * (s / c.r) <= VERIFY_TOL;
     on_circle && perpendicular
 }
 
 /// Verifies a common tangent line of `a` and `b`: both tangent points lie on
 /// their circles, each radius is parallel to the line normal (so it is
 /// perpendicular to the line), both points lie on one line, and the circle
-/// sides match the tangent kind.
+/// sides match the tangent kind. Non-finite inputs and non-positive radii
+/// fail the check.
 pub fn check_tangent_line(a: &Circle2, b: &Circle2, line: &TangentLine) -> bool {
+    if !(a.validate().is_ok()
+        && b.validate().is_ok()
+        && finite2(line.p_on_a)
+        && finite2(line.p_on_b)
+        && finite2(line.normal))
+    {
+        return false;
+    }
     let s = scale_of(
         &[a.center(), b.center(), line.p_on_a, line.p_on_b],
         &[a.r, b.r],
     );
+    if !s.is_finite() {
+        return false;
+    }
     let tol = VERIFY_TOL * s;
     let n = line.normal;
     if (norm(n) - 1.0).abs() > 1e-12 {
@@ -499,29 +527,43 @@ pub fn check_tangent_line(a: &Circle2, b: &Circle2, line: &TangentLine) -> bool 
         && dot(sub(line.p_on_b, line.p_on_a), n).abs() <= tol
 }
 
-/// Verifies a tangent circle against line `a` and line `b`.
+/// Verifies a tangent circle against line `a` and line `b`. Non-finite
+/// inputs and non-positive radii fail the check.
 pub fn check_tangent_circle_lines(a: &Line2, b: &Line2, c: &TangentCircle) -> bool {
     let Contact::Line(side_b) = c.contact_b else {
         return false;
     };
+    if !(valid_line(a) && valid_line(b) && valid_tangent_circle(c)) {
+        return false;
+    }
     let s = scale_of(
         &[a.a, a.b, b.a, b.b, c.center, c.p_on_a, c.p_on_b],
         &[c.radius],
     );
+    if !s.is_finite() {
+        return false;
+    }
     let tol = VERIFY_TOL * s;
     check_line_contact(a, c, c.p_on_a, c.side_a, tol)
         && check_line_contact(b, c, c.p_on_b, side_b, tol)
 }
 
-/// Verifies a tangent circle against line `a` and circle `b`.
+/// Verifies a tangent circle against line `a` and circle `b`. Non-finite
+/// inputs and non-positive radii fail the check.
 pub fn check_tangent_circle_line_circle(a: &Line2, b: &Circle2, c: &TangentCircle) -> bool {
     let Contact::Circle(kind) = c.contact_b else {
         return false;
     };
+    if !(valid_line(a) && b.validate().is_ok() && valid_tangent_circle(c)) {
+        return false;
+    }
     let s = scale_of(
         &[a.a, a.b, b.center(), c.center, c.p_on_a, c.p_on_b],
         &[b.r, c.radius],
     );
+    if !s.is_finite() {
+        return false;
+    }
     let tol = VERIFY_TOL * s;
     if !check_line_contact(a, c, c.p_on_a, c.side_a, tol) {
         return false;
@@ -534,12 +576,15 @@ pub fn check_tangent_circle_line_circle(a: &Line2, b: &Circle2, c: &TangentCircl
     let rc = sub(c.p_on_b, c.center);
     let centers = sub(c.center, b.center());
     // Both radii at the contact lie on the line of centers, so they share
-    // the normal of the common tangent there.
+    // the normal of the common tangent there. The cross products are taken
+    // on vectors divided by `s` (`|cross| / s <= VERIFY_TOL * s`) so they
+    // cannot overflow or underflow.
+    let centers_s = div(centers, s);
     (norm(centers) - expected).abs() <= tol
         && (norm(rb) - b.r).abs() <= tol
         && (norm(rc) - c.radius).abs() <= tol
-        && (cross(rb, centers) / s).abs() <= tol
-        && (cross(rc, centers) / s).abs() <= tol
+        && cross(div(rb, s), centers_s).abs() <= VERIFY_TOL
+        && cross(div(rc, s), centers_s).abs() <= VERIFY_TOL
 }
 
 fn check_line_contact(l: &Line2, c: &TangentCircle, p: [f64; 2], side: Side, tol: f64) -> bool {
@@ -550,6 +595,18 @@ fn check_line_contact(l: &Line2, c: &TangentCircle, p: [f64; 2], side: Side, tol
     dot(sub(p, l.a), n).abs() <= tol
         && cross(radial, n).abs() <= tol
         && (dot(radial, n) - side.sign() * c.radius).abs() <= tol
+}
+
+fn valid_line(l: &Line2) -> bool {
+    finite2(l.a) && finite2(l.b)
+}
+
+fn valid_tangent_circle(c: &TangentCircle) -> bool {
+    c.radius.is_finite()
+        && c.radius > 0.0
+        && finite2(c.center)
+        && finite2(c.p_on_a)
+        && finite2(c.p_on_b)
 }
 
 fn validate_radius(r: f64) -> Result<(), TangentError> {
@@ -614,6 +671,12 @@ fn sub(a: [f64; 2], b: [f64; 2]) -> [f64; 2] {
 
 fn scale(a: [f64; 2], k: f64) -> [f64; 2] {
     [a[0] * k, a[1] * k]
+}
+
+/// Divides componentwise; unlike `scale(a, 1.0 / k)` this does not overflow
+/// for tiny `k`.
+fn div(a: [f64; 2], k: f64) -> [f64; 2] {
+    [a[0] / k, a[1] / k]
 }
 
 fn dot(a: [f64; 2], b: [f64; 2]) -> f64 {
