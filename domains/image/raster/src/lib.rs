@@ -11,5 +11,6 @@ pub mod gpu_compose;
 pub mod graph_bridge;
 pub mod layer;
 pub mod mask;
+pub mod morphology;
 pub mod paint;
 pub mod tile;

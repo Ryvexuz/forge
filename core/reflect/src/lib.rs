@@ -13,6 +13,7 @@ pub mod registry;
 pub mod sample;
 pub mod schema;
 pub mod script;
+pub mod semver;
 pub mod text;
 pub mod value;
 pub mod watch;

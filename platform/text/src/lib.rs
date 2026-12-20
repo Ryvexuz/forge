@@ -5,6 +5,7 @@
 pub mod bidi;
 pub mod doc;
 pub mod draw;
+pub mod edit_distance;
 pub mod error;
 pub mod fallback;
 pub mod ffi;

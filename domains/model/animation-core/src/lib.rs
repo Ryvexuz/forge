@@ -7,6 +7,7 @@ pub mod gltf_import;
 pub mod ik;
 pub mod math;
 pub mod skeleton;
+pub mod squad;
 
 use std::fmt;
 

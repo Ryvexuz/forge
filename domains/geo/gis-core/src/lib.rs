@@ -3,6 +3,7 @@
 pub mod facade;
 pub mod gdal_native;
 pub mod geohash;
+pub mod great_circle;
 pub mod osm;
 pub mod proj;
 pub mod proj_native;

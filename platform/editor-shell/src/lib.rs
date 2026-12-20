@@ -9,6 +9,7 @@ pub mod hotkey;
 pub mod layout_cmd;
 pub mod layout_file;
 pub mod mode;
+pub mod mru;
 pub mod paint;
 pub mod panel;
 pub mod plugin;
