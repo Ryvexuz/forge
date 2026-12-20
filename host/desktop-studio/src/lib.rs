@@ -2223,7 +2223,9 @@ impl DesktopStudioApp {
     }
 
     /// Additive OCCT B-rep mode: exports STEP AP214 for an explicit
-    /// [`cad_workspace::OcctBrepPreset`] into scratch and `LiveDocument`.
+    /// [`cad_workspace::OcctBrepPreset`] into scratch and `LiveDocument`, and installs the
+    /// matching live [`cad_workspace::CadWorkspace`] so the exported part persists in saved
+    /// project sessions.
     ///
     /// Fails closed with a clear error when OCCT is absent.
     pub fn export_occt_brep_step_to_scratch(
@@ -2239,10 +2241,15 @@ impl DesktopStudioApp {
             &mut self.workspace.context.doc,
             live_link::MaterialSpec::aluminum_6061(),
         )?;
+        let ws = cad_workspace::CadWorkspace::from_occt_brep_preset(
+            preset,
+            &self.workspace.interactive.cad,
+        )?;
+        let out_path = write_scratch_text(&format!("{}.step", res.part_id), &res.step_text)?;
+        self.set_cad_workspace(ws);
         self.workspace.switch_mode(StudioMode::Cad);
         let uri = format!("cad://exports/{}.step", res.part_id);
         self.workspace.context.selected_uri = Some(uri.clone());
-        let out_path = write_scratch_text(&format!("{}.step", res.part_id), &res.step_text)?;
         self.last_step_export_path = Some(out_path.clone());
         self.mode_status = format!(
             "OCCT STEP {} ({}B, {} faces)",
