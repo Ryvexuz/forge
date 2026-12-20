@@ -82,9 +82,22 @@ fn check_layout(
         return Err(LevelSetError::NonFiniteSpacing);
     }
     check_finite3(origin)?;
-    nx.checked_mul(ny)
+    let len = nx
+        .checked_mul(ny)
         .and_then(|v| v.checked_mul(nz))
-        .ok_or(LevelSetError::SizeMismatch)
+        .ok_or(LevelSetError::SizeMismatch)?;
+    // `redistance` clamps unreached nodes to `max_extent`, so it must be
+    // finite for the "every value is finite" invariant to hold.
+    if !grid_extent(nx, ny, nz, dx).is_finite() {
+        return Err(LevelSetError::NonFiniteSpacing);
+    }
+    Ok(len)
+}
+
+/// `dx * sqrt(nx^2 + ny^2 + nz^2)`; see [`LevelSet3::max_extent`].
+fn grid_extent(nx: usize, ny: usize, nz: usize, dx: f64) -> f64 {
+    let (x, y, z) = (nx as f64, ny as f64, nz as f64);
+    dx * (x * x + y * y + z * z).sqrt()
 }
 
 /// `true` when `phi` counts as inside (strictly negative).
@@ -92,7 +105,7 @@ fn inside(v: f64) -> bool {
     v < 0.0
 }
 
-/// Deterministic `sin(x)` for `x` in `[-pi, pi]` using only `+ - *`.
+/// Deterministic `sin(x)` for `x` in `[-pi, pi]` using only `+ - * /`.
 fn det_sin(x: f64) -> f64 {
     use std::f64::consts::PI;
     // Reflect into [-pi/2, pi/2] where the Taylor series converges quickly.
@@ -292,8 +305,7 @@ impl LevelSet3 {
     /// Clamp value used for cells no interface distance reaches:
     /// `dx * sqrt(nx^2 + ny^2 + nz^2)`, which exceeds every in-grid distance.
     pub fn max_extent(&self) -> f64 {
-        let (x, y, z) = (self.nx as f64, self.ny as f64, self.nz as f64);
-        self.dx * (x * x + y * y + z * z).sqrt()
+        grid_extent(self.nx, self.ny, self.nz, self.dx)
     }
 
     /// Linear index of node `(i, j, k)`, or `None` when out of bounds.
@@ -441,30 +453,53 @@ impl LevelSet3 {
     /// interpolation along each axis with a sign change, combined as
     /// `1 / sqrt(sum 1 / d_a^2)` (exact for planar interfaces). `None` when
     /// the node has no 6-neighbor across the interface.
+    ///
+    /// Both steps are evaluated in scaled form so that no intermediate
+    /// overflows or underflows for any finite `phi` and `dx`: the straddle
+    /// ratio `|v| / (|v| + |w|)` is computed relative to `max(|v|, |w|)`, and
+    /// the axis distances are combined relative to their minimum `d_min` as
+    /// `d_min / sqrt(sum (d_min / d_a)^2)`, where every ratio lies in `(0, 1]`.
     fn interface_distance(&self, i: usize, j: usize, k: usize) -> Option<f64> {
         let idx = i + self.nx * (j + self.ny * k);
         let v = self.phi[idx];
-        let mut inv_sum = 0.0;
-        let mut any = false;
+        let av = v.abs();
+        let mut dists = [0.0; 3];
+        let mut m = 0;
         for axis in 0..3 {
             let mut best = f64::INFINITY;
             for nb in self.axis_neighbors(i, j, k, axis).into_iter().flatten() {
                 let w = self.phi[nb];
                 if inside(v) != inside(w) {
-                    // v and w straddle zero, so v - w is non-zero.
-                    let theta = v / (v - w);
-                    best = best.min(theta.abs() * self.dx);
+                    // v and w straddle zero with v != w, so scale > 0 and the
+                    // scaled sum lies in [1, 2].
+                    let aw = w.abs();
+                    let scale = av.max(aw);
+                    let (sv, sw) = (av / scale, aw / scale);
+                    let theta = sv / (sv + sw);
+                    best = best.min(theta * self.dx);
                 }
             }
             if best.is_finite() {
-                any = true;
                 if best <= 0.0 {
                     return Some(0.0);
                 }
-                inv_sum += 1.0 / (best * best);
+                dists[m] = best;
+                m += 1;
             }
         }
-        any.then(|| 1.0 / inv_sum.sqrt())
+        if m == 0 {
+            return None;
+        }
+        let dists = &dists[..m];
+        let d_min = dists.iter().copied().fold(f64::INFINITY, f64::min);
+        let sum: f64 = dists
+            .iter()
+            .map(|&d| {
+                let r = d_min / d;
+                r * r
+            })
+            .sum();
+        Some(d_min / sum.sqrt())
     }
 
     /// Sorted node indices that have a sign change with a 6-neighbor; these

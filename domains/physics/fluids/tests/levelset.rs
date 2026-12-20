@@ -119,6 +119,44 @@ fn bad_spacing_is_rejected() {
 }
 
 #[test]
+fn spacing_with_overflowing_extent_is_rejected() {
+    // dx is finite but dx * sqrt(nx^2 + ny^2 + nz^2) overflows to infinity,
+    // which redistance would otherwise write into phi.
+    assert_eq!(
+        LevelSet3::new(2, 2, 2, 1e308, ORIGIN, 1.0),
+        Err(LevelSetError::NonFiniteSpacing)
+    );
+    assert_eq!(
+        LevelSet3::from_values(2, 1, 1, 1e308, ORIGIN, vec![-1.0, 1.0]),
+        Err(LevelSetError::NonFiniteSpacing)
+    );
+    assert_eq!(
+        LevelSet3::from_fn(2, 2, 2, 1e308, ORIGIN, |_| 1.0),
+        Err(LevelSetError::NonFiniteSpacing)
+    );
+}
+
+#[test]
+fn huge_spacing_with_finite_extent_stays_finite() {
+    let mut ls = LevelSet3::from_values(2, 1, 1, 1e300, ORIGIN, vec![-1.0, 1.0]).unwrap();
+    assert!(ls.max_extent().is_finite());
+    ls.redistance(2);
+    assert_eq!(ls.phi(), &[-0.5e300, 0.5e300]);
+    let s = ls.sample([0.25e300, 0.0, 0.0]).unwrap();
+    assert!(s.is_finite());
+    assert!(
+        ls.gradient([0.25e300, 0.0, 0.0])
+            .unwrap()
+            .iter()
+            .all(|g| g.is_finite())
+    );
+
+    let mut out = LevelSet3::new(2, 2, 2, 1e300, ORIGIN, 1.0).unwrap();
+    out.redistance(2);
+    assert!(out.phi().iter().all(|v| v.is_finite()));
+}
+
+#[test]
 fn size_mismatch_is_rejected() {
     assert_eq!(
         LevelSet3::from_values(2, 2, 2, 1.0, ORIGIN, vec![0.0; 7]),
@@ -434,6 +472,54 @@ fn frozen_band_uses_linear_interpolation_along_axes() {
             assert!((ls.get(5, j, k).unwrap() - 0.95).abs() < 1e-12);
         }
     }
+}
+
+#[test]
+fn interface_distance_does_not_overflow_for_huge_spacing() {
+    // best * best would overflow for dx = 1e155, collapsing to max_extent.
+    let mut ls = LevelSet3::from_values(2, 1, 1, 1e155, ORIGIN, vec![-1.0, 1.0]).unwrap();
+    ls.redistance(1);
+    assert_eq!(ls.phi(), &[-0.5e155, 0.5e155]);
+}
+
+#[test]
+fn interface_distance_does_not_underflow_for_tiny_spacing() {
+    // best * best would underflow to zero for dx = 1e-200, collapsing to 0.
+    let mut ls = LevelSet3::from_values(2, 1, 1, 1e-200, ORIGIN, vec![-1.0, 1.0]).unwrap();
+    ls.redistance(1);
+    assert_eq!(ls.phi(), &[-0.5e-200, 0.5e-200]);
+}
+
+#[test]
+fn interface_distance_combines_axes_at_extreme_spacing() {
+    // Node (0, 0) straddles along x and y with theta = 0.5 on each axis, so
+    // its distance is 0.5 * dx / sqrt(2) at any scale.
+    for dx in [1e200, 1.0, 1e-200] {
+        let mut ls =
+            LevelSet3::from_values(2, 2, 1, dx, ORIGIN, vec![-1.0, 1.0, 1.0, 3.0]).unwrap();
+        ls.redistance(1);
+        let want = -0.5 * dx / 2f64.sqrt();
+        let got = ls.get(0, 0, 0).unwrap();
+        assert!(
+            ((got - want) / want).abs() < 1e-15,
+            "dx = {dx}: {got} vs {want}"
+        );
+        assert!(ls.phi().iter().all(|v| v.is_finite() && *v != 0.0));
+    }
+}
+
+#[test]
+fn interface_distance_handles_extreme_opposite_values() {
+    // v - w would overflow to -inf, giving theta = 0 instead of 0.5.
+    let mut ls = LevelSet3::from_values(2, 1, 1, 1.0, ORIGIN, vec![-1e308, 1e308]).unwrap();
+    ls.redistance(1);
+    assert_eq!(ls.phi(), &[-0.5, 0.5]);
+
+    let mut ls =
+        LevelSet3::from_values(2, 1, 1, 1.0, ORIGIN, vec![-f64::MAX, f64::MAX / 3.0]).unwrap();
+    ls.redistance(1);
+    assert!((ls.get(0, 0, 0).unwrap() + 0.75).abs() < 1e-15);
+    assert!((ls.get(1, 0, 0).unwrap() - 0.25).abs() < 1e-15);
 }
 
 #[test]
