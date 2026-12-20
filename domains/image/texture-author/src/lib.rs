@@ -2,6 +2,7 @@
 
 pub mod atlas_pack;
 pub mod bake;
+pub mod bc1_block;
 pub mod character_maps;
 pub mod config;
 pub mod export;
