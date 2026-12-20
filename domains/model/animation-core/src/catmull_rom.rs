@@ -1,0 +1,356 @@
+//! Uniform, centripetal and chordal Catmull-Rom splines in 3D, evaluated with
+//! the Barry-Goldman pyramidal recursion.
+//!
+//! Knots follow `t[j+1] = t[j] + |P[j+1] - P[j]|^alpha` with `alpha` 0
+//! (uniform), 0.5 (centripetal) or 1 (chordal). Centripetal parameterization
+//! never forms cusps or self-intersections within a segment (Yuksel, Schaefer
+//! and Keyser 2011).
+//!
+//! Segment layout:
+//! - **Open** splines need at least 4 points. Segment `i` uses
+//!   `P[i]..=P[i+3]` and runs from `P[i+1]` to `P[i+2]`, so the curve
+//!   interpolates `P[1]..=P[n-2]` over `n - 3` segments.
+//! - **Closed** splines need at least 3 points and have `n` segments. Segment
+//!   `i` uses `P[i-1], P[i], P[i+1], P[i+2]` (indices modulo `n`) and runs from
+//!   `P[i]` to `P[(i+1) % n]`, so the last segment ends at the first point.
+//!
+//! Every entry point validates its inputs and fails closed with
+//! [`SplineError`]; nothing panics on bad input.
+
+use std::fmt;
+
+/// Knot spacing rule for a Catmull-Rom spline.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Parameterization {
+    /// `alpha = 0`: unit knot intervals (classic Catmull-Rom).
+    Uniform,
+    /// `alpha = 0.5`: square root of the chord length.
+    Centripetal,
+    /// `alpha = 1`: chord length.
+    Chordal,
+}
+
+impl Parameterization {
+    /// Exponent applied to the chord length to get a knot interval.
+    #[must_use]
+    pub const fn alpha(self) -> f64 {
+        match self {
+            Self::Uniform => 0.0,
+            Self::Centripetal => 0.5,
+            Self::Chordal => 1.0,
+        }
+    }
+
+    fn interval(self, chord: f64) -> f64 {
+        match self {
+            Self::Uniform => 1.0,
+            Self::Centripetal => chord.sqrt(),
+            Self::Chordal => chord,
+        }
+    }
+}
+
+/// Errors returned by [`CatmullRom`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SplineError {
+    /// Fewer than 4 points (open) or 3 points (closed).
+    TooFewPoints,
+    /// The point at `index` has a NaN or infinite coordinate, or its distance
+    /// to the next point overflows.
+    NonFinite { index: usize },
+    /// Points `index` and the next one (wrapping for closed splines) coincide,
+    /// which gives a zero knot interval under centripetal or chordal spacing.
+    CoincidentPoints { index: usize },
+    /// A segment index, local parameter `u` or global parameter `s` is out of
+    /// range or NaN.
+    ParamOutOfRange,
+}
+
+impl fmt::Display for SplineError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::TooFewPoints => write!(f, "too few control points"),
+            Self::NonFinite { index } => write!(f, "non-finite control point at index {index}"),
+            Self::CoincidentPoints { index } => {
+                write!(f, "control point {index} coincides with the next point")
+            }
+            Self::ParamOutOfRange => write!(f, "parameter out of range"),
+        }
+    }
+}
+
+impl std::error::Error for SplineError {}
+
+/// A validated Catmull-Rom spline.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CatmullRom {
+    points: Vec<[f64; 3]>,
+    /// Open: one knot per point (`knots[0] == 0`). Closed: `n + 3` knots for
+    /// the wrapped sequence `P[n-1], P[0], .., P[n-1], P[0], P[1]`.
+    knots: Vec<f64>,
+    closed: bool,
+}
+
+type Vec3 = [f64; 3];
+
+fn sub(a: Vec3, b: Vec3) -> Vec3 {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+/// `wa * a + wb * b`.
+fn lin(wa: f64, a: Vec3, wb: f64, b: Vec3) -> Vec3 {
+    [
+        wa * a[0] + wb * b[0],
+        wa * a[1] + wb * b[1],
+        wa * a[2] + wb * b[2],
+    ]
+}
+
+fn norm(a: Vec3) -> f64 {
+    a[0].hypot(a[1]).hypot(a[2])
+}
+
+impl CatmullRom {
+    /// Builds a spline through `points`.
+    ///
+    /// # Errors
+    /// [`SplineError::TooFewPoints`], [`SplineError::NonFinite`] or
+    /// [`SplineError::CoincidentPoints`] (centripetal/chordal only).
+    pub fn new(
+        points: Vec<[f64; 3]>,
+        param: Parameterization,
+        closed: bool,
+    ) -> Result<Self, SplineError> {
+        let n = points.len();
+        let min = if closed { 3 } else { 4 };
+        if n < min {
+            return Err(SplineError::TooFewPoints);
+        }
+        if let Some(index) = points.iter().position(|p| p.iter().any(|c| !c.is_finite())) {
+            return Err(SplineError::NonFinite { index });
+        }
+
+        // Interval between point `i` and its successor (wrapping when closed).
+        let pairs = if closed { n } else { n - 1 };
+        let mut intervals = Vec::with_capacity(pairs);
+        for i in 0..pairs {
+            let chord = norm(sub(points[(i + 1) % n], points[i]));
+            if !chord.is_finite() {
+                return Err(SplineError::NonFinite { index: i });
+            }
+            let dt = param.interval(chord);
+            if dt <= 0.0 {
+                return Err(SplineError::CoincidentPoints { index: i });
+            }
+            intervals.push(dt);
+        }
+
+        let mut knots = Vec::with_capacity(n + 3);
+        knots.push(0.0);
+        if closed {
+            // Wrapped sequence index j maps to point (j + n - 1) % n.
+            for j in 0..n + 2 {
+                let i = (j + n - 1) % n;
+                let next = knots[j] + intervals[i];
+                knots.push(next);
+            }
+        } else {
+            for (j, dt) in intervals.iter().enumerate() {
+                let next = knots[j] + dt;
+                knots.push(next);
+            }
+        }
+        if knots.iter().any(|k| !k.is_finite()) {
+            return Err(SplineError::NonFinite { index: n - 1 });
+        }
+
+        Ok(Self {
+            points,
+            knots,
+            closed,
+        })
+    }
+
+    /// Control points as given to [`CatmullRom::new`].
+    #[must_use]
+    pub fn points(&self) -> &[[f64; 3]] {
+        &self.points
+    }
+
+    /// Knot vector (see the type-level docs for the closed layout).
+    #[must_use]
+    pub fn knots(&self) -> &[f64] {
+        &self.knots
+    }
+
+    /// Whether the spline wraps around.
+    #[must_use]
+    pub const fn is_closed(&self) -> bool {
+        self.closed
+    }
+
+    /// Number of curve segments: `n - 3` (open) or `n` (closed).
+    #[must_use]
+    pub fn segment_count(&self) -> usize {
+        if self.closed {
+            self.points.len()
+        } else {
+            self.points.len() - 3
+        }
+    }
+
+    /// Knot-space length of `segment`, i.e. `t2 - t1`. Dividing
+    /// [`CatmullRom::tangent`] by this gives the derivative with respect to the
+    /// knot parameter, which is continuous across segments.
+    ///
+    /// # Errors
+    /// [`SplineError::ParamOutOfRange`] for a bad segment index.
+    pub fn knot_span(&self, segment: usize) -> Result<f64, SplineError> {
+        let (_, t) = self.segment_data(segment)?;
+        Ok(t[2] - t[1])
+    }
+
+    fn segment_data(&self, segment: usize) -> Result<([Vec3; 4], [f64; 4]), SplineError> {
+        if segment >= self.segment_count() {
+            return Err(SplineError::ParamOutOfRange);
+        }
+        let n = self.points.len();
+        let p = if self.closed {
+            [
+                self.points[(segment + n - 1) % n],
+                self.points[segment],
+                self.points[(segment + 1) % n],
+                self.points[(segment + 2) % n],
+            ]
+        } else {
+            [
+                self.points[segment],
+                self.points[segment + 1],
+                self.points[segment + 2],
+                self.points[segment + 3],
+            ]
+        };
+        let k = &self.knots[segment..segment + 4];
+        Ok((p, [k[0], k[1], k[2], k[3]]))
+    }
+
+    fn check_u(u: f64) -> Result<(), SplineError> {
+        if (0.0..=1.0).contains(&u) {
+            Ok(())
+        } else {
+            Err(SplineError::ParamOutOfRange)
+        }
+    }
+
+    /// Point on `segment` at local parameter `u` in `[0, 1]`.
+    ///
+    /// # Errors
+    /// [`SplineError::ParamOutOfRange`] for a bad segment index or `u`.
+    pub fn eval(&self, segment: usize, u: f64) -> Result<[f64; 3], SplineError> {
+        Self::check_u(u)?;
+        let (p, t) = self.segment_data(segment)?;
+        Ok(barry_goldman(&p, &t, u).0)
+    }
+
+    /// Derivative of [`CatmullRom::eval`] with respect to `u`.
+    ///
+    /// # Errors
+    /// [`SplineError::ParamOutOfRange`] for a bad segment index or `u`.
+    pub fn tangent(&self, segment: usize, u: f64) -> Result<[f64; 3], SplineError> {
+        Self::check_u(u)?;
+        let (p, t) = self.segment_data(segment)?;
+        let (_, d_dt) = barry_goldman(&p, &t, u);
+        let span = t[2] - t[1];
+        Ok(scale(span, d_dt))
+    }
+
+    /// Point at global parameter `s` in `[0, segment_count]`; segment
+    /// `floor(s)` at `u = fract(s)`, with `s == segment_count` mapping to the
+    /// end of the last segment.
+    ///
+    /// # Errors
+    /// [`SplineError::ParamOutOfRange`] when `s` is NaN or outside the range.
+    pub fn eval_global(&self, s: f64) -> Result<[f64; 3], SplineError> {
+        let count = self.segment_count();
+        #[allow(clippy::cast_precision_loss)]
+        let max = count as f64;
+        if !(0.0..=max).contains(&s) {
+            return Err(SplineError::ParamOutOfRange);
+        }
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let segment = (s.floor() as usize).min(count - 1);
+        #[allow(clippy::cast_precision_loss)]
+        let u = (s - segment as f64).clamp(0.0, 1.0);
+        self.eval(segment, u)
+    }
+
+    /// Samples every segment at `u = k / n_per_segment` for
+    /// `k in 0..n_per_segment`, then appends the end of the last segment.
+    /// Returns `segment_count * n_per_segment + 1` points, or none when
+    /// `n_per_segment` is 0. For closed splines the final point equals the
+    /// first.
+    #[must_use]
+    pub fn sample(&self, n_per_segment: usize) -> Vec<[f64; 3]> {
+        if n_per_segment == 0 {
+            return Vec::new();
+        }
+        let count = self.segment_count();
+        let mut out = Vec::with_capacity(count * n_per_segment + 1);
+        #[allow(clippy::cast_precision_loss)]
+        let step = 1.0 / n_per_segment as f64;
+        for seg in 0..count {
+            let Ok((p, t)) = self.segment_data(seg) else {
+                return Vec::new();
+            };
+            for k in 0..n_per_segment {
+                #[allow(clippy::cast_precision_loss)]
+                let u = k as f64 * step;
+                out.push(barry_goldman(&p, &t, u).0);
+            }
+        }
+        if let Ok((p, t)) = self.segment_data(count - 1) {
+            out.push(barry_goldman(&p, &t, 1.0).0);
+        }
+        out
+    }
+}
+
+/// Barry-Goldman recursion at local parameter `u`; returns the point and its
+/// derivative with respect to the knot parameter `t`.
+fn barry_goldman(p: &[Vec3; 4], k: &[f64; 4], u: f64) -> (Vec3, Vec3) {
+    let [t0, t1, t2, t3] = *k;
+    let t = t1 + u * (t2 - t1);
+
+    let a1 = lin((t1 - t) / (t1 - t0), p[0], (t - t0) / (t1 - t0), p[1]);
+    let a2 = lin((t2 - t) / (t2 - t1), p[1], (t - t1) / (t2 - t1), p[2]);
+    let a3 = lin((t3 - t) / (t3 - t2), p[2], (t - t2) / (t3 - t2), p[3]);
+    let da1 = scale(1.0 / (t1 - t0), sub(p[1], p[0]));
+    let da2 = scale(1.0 / (t2 - t1), sub(p[2], p[1]));
+    let da3 = scale(1.0 / (t3 - t2), sub(p[3], p[2]));
+
+    let b1 = lin((t2 - t) / (t2 - t0), a1, (t - t0) / (t2 - t0), a2);
+    let b2 = lin((t3 - t) / (t3 - t1), a2, (t - t1) / (t3 - t1), a3);
+    let db1 = add(
+        scale(1.0 / (t2 - t0), sub(a2, a1)),
+        lin((t2 - t) / (t2 - t0), da1, (t - t0) / (t2 - t0), da2),
+    );
+    let db2 = add(
+        scale(1.0 / (t3 - t1), sub(a3, a2)),
+        lin((t3 - t) / (t3 - t1), da2, (t - t1) / (t3 - t1), da3),
+    );
+
+    let c = lin((t2 - t) / (t2 - t1), b1, (t - t1) / (t2 - t1), b2);
+    let dc = add(
+        scale(1.0 / (t2 - t1), sub(b2, b1)),
+        lin((t2 - t) / (t2 - t1), db1, (t - t1) / (t2 - t1), db2),
+    );
+    (c, dc)
+}
+
+fn scale(s: f64, a: Vec3) -> Vec3 {
+    [s * a[0], s * a[1], s * a[2]]
+}
+
+fn add(a: Vec3, b: Vec3) -> Vec3 {
+    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+}
