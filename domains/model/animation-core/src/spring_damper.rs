@@ -106,14 +106,22 @@ impl SpringParams {
         Ok(params)
     }
 
-    /// Damping ratio `ζ = c / (2·√(k·m))`.
+    /// Damping ratio `ζ = c / (2·√(k·m))`, evaluated as `α / ω0` so that
+    /// neither `k·m` nor `2·m` can overflow or underflow.
     pub fn damping_ratio(&self) -> f64 {
-        self.damping / (2.0 * (self.stiffness * self.mass).sqrt())
+        self.decay_rate() / self.natural_frequency()
     }
 
-    /// Undamped natural angular frequency `ω0 = √(k/m)` in radians per second.
+    /// Undamped natural angular frequency `ω0 = √(k/m)` in radians per second,
+    /// evaluated as `√k / √m` so that `k / m` cannot overflow or underflow.
     pub fn natural_frequency(&self) -> f64 {
-        (self.stiffness / self.mass).sqrt()
+        self.stiffness.sqrt() / self.mass.sqrt()
+    }
+
+    /// Envelope decay rate `α = c / 2m`, evaluated as `(c/m)·0.5` so that
+    /// `2·m` cannot overflow.
+    fn decay_rate(&self) -> f64 {
+        (self.damping / self.mass) * 0.5
     }
 
     /// Damping regime; critical when `|ζ - 1| < 1e-9`.
@@ -135,10 +143,18 @@ impl SpringParams {
         if self.mass <= 0.0 {
             return Err(SpringError::NonPositiveMass);
         }
-        let alpha = self.damping / (2.0 * self.mass);
+        let alpha = self.decay_rate();
         let omega0 = self.natural_frequency();
-        let zeta = self.damping_ratio();
-        if !alpha.is_finite() || !omega0.is_finite() || !zeta.is_finite() || omega0 <= 0.0 {
+        if !alpha.is_finite() || !omega0.is_finite() || omega0 <= 0.0 {
+            return Err(SpringError::NonFinite);
+        }
+        // A positive damping whose decay rate underflowed to zero would
+        // silently simulate an undamped spring.
+        if self.damping > 0.0 && alpha == 0.0 {
+            return Err(SpringError::NonFinite);
+        }
+        let zeta = alpha / omega0;
+        if !zeta.is_finite() {
             return Err(SpringError::NonFinite);
         }
         Ok(Derived {
@@ -154,6 +170,21 @@ struct Derived {
     alpha: f64,
     omega0: f64,
     zeta: f64,
+}
+
+/// Overdamped roots without squaring `ζ`, `α` or `ω0`: returns `(β/α, σ)`
+/// where `β = √(α² - ω0²)` and `σ = ω0²/(α + β)` is the slow decay rate.
+/// Both are bounded (`β/α ∈ (0, 1)`, `σ <= ω0`), so they cannot overflow.
+fn overdamped_roots(d: Derived) -> (f64, f64) {
+    let r = d.omega0 / d.alpha;
+    let beta_over_alpha = if d.zeta < 2.0 {
+        // (ζ - 1)(ζ + 1) keeps precision near ζ = 1 and cannot overflow here.
+        ((d.zeta - 1.0) * (d.zeta + 1.0)).sqrt() / d.zeta
+    } else {
+        ((1.0 - r) * (1.0 + r)).sqrt()
+    };
+    let sigma = d.omega0 * r / (1.0 + beta_over_alpha);
+    (beta_over_alpha, sigma)
 }
 
 fn regime_of(zeta: f64) -> Regime {
@@ -181,19 +212,22 @@ fn basis(d: Derived, t: f64) -> (f64, f64) {
             (decay, t * decay)
         }
         Regime::Overdamped => {
-            let beta = d.omega0 * ((d.zeta - 1.0) * (d.zeta + 1.0)).sqrt();
             // Slow root r1 = -α + β written as -ω0²/(α + β) to avoid cancellation.
-            let fast = d.alpha + beta;
-            let slow = d.omega0 * d.omega0 / fast;
+            let (beta_over_alpha, slow) = overdamped_roots(d);
+            let beta = d.alpha * beta_over_alpha;
+            let alpha_t = d.alpha * t;
             let e_slow = (-slow * t).exp();
-            let e_fast = (-fast * t).exp();
-            let two_beta_t = 2.0 * beta * t;
+            // Fast rate α + β = α·(1 + β/α); an overflowing exponent is the
+            // exact limit e^{-∞} = 0, never inf · 0.
+            let e_fast = (-alpha_t * (1.0 + beta_over_alpha)).exp();
+            let two_beta_t = 2.0 * beta_over_alpha * alpha_t;
             let diff = if two_beta_t < 1.0 {
                 e_fast * two_beta_t.exp_m1()
             } else {
                 e_slow - e_fast
             };
-            (0.5 * (e_slow + e_fast), diff / (2.0 * beta))
+            // 0.5/β instead of 1/(2β): 2β may overflow while β cannot.
+            (0.5 * (e_slow + e_fast), diff * (0.5 / beta))
         }
     }
 }
@@ -222,8 +256,13 @@ pub fn step(
         return Err(SpringError::NonFinite);
     }
     let (c, s) = basis(d, dt);
-    let y = y0 * c + (v + d.alpha * y0) * s;
-    let v_new = v * c - (d.omega0 * d.omega0 * y0 + d.alpha * v) * s;
+    if !c.is_finite() || !s.is_finite() {
+        return Err(SpringError::NonFinite);
+    }
+    // α·S and ω0·S are bounded where α or ω0² alone may overflow.
+    let alpha_s = d.alpha * s;
+    let y = y0 * (c + alpha_s) + v * s;
+    let v_new = v * (c - alpha_s) - d.omega0 * (d.omega0 * s) * y0;
     let x_new = target + y;
     if !x_new.is_finite() || !v_new.is_finite() {
         return Err(SpringError::NonFinite);
@@ -269,18 +308,29 @@ pub fn settle_time(p: &SpringParams, tolerance: f64) -> Result<f64, SpringError>
     }
     let sigma = match regime_of(d.zeta) {
         Regime::Underdamped | Regime::Critical => d.alpha,
-        Regime::Overdamped => {
-            let beta = d.omega0 * ((d.zeta - 1.0) * (d.zeta + 1.0)).sqrt();
-            d.omega0 * d.omega0 / (d.alpha + beta)
-        }
+        Regime::Overdamped => overdamped_roots(d).1,
     };
-    // In u = αt with q = σ/α ∈ (0, 1]: solve g(u) = q·u - ln(1 + u) - L = 0,
-    // L = -ln(tol) > 0. g is convex with g(0) = -L < 0, so the root is unique.
-    let q = (sigma / d.alpha).min(1.0);
+    // Solve g(t) = σ·t - ln(1 + αt) - L = 0 with σ <= α and L = -ln(tol) > 0.
+    // g is convex with g(0) = -L < 0, so the root is unique. Working in t
+    // (not αt) keeps the bracket finite when σ/α is tiny; ln(1 + αt) falls
+    // back to ln α + ln t where αt itself would overflow.
+    let alpha = d.alpha;
+    let sigma = sigma.min(alpha);
     let l = -tolerance.ln();
-    let g = |u: f64| q * u - u.ln_1p() - l;
+    let g = |t: f64| {
+        let at = alpha * t;
+        let log_term = if at.is_finite() {
+            at.ln_1p()
+        } else {
+            alpha.ln() + t.ln()
+        };
+        sigma * t - log_term - l
+    };
     let mut lo = 0.0_f64;
-    let mut hi = l / q + 1.0;
+    let mut hi = (l + 1.0) / sigma;
+    if !hi.is_finite() {
+        return Err(SpringError::NonFinite);
+    }
     let mut guard = 0;
     while g(hi) <= 0.0 {
         lo = hi;
@@ -301,9 +351,5 @@ pub fn settle_time(p: &SpringParams, tolerance: f64) -> Result<f64, SpringError>
             hi = mid;
         }
     }
-    let t = hi / d.alpha;
-    if !t.is_finite() {
-        return Err(SpringError::NonFinite);
-    }
-    Ok(t)
+    Ok(hi)
 }

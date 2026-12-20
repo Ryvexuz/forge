@@ -398,3 +398,103 @@ fn error_display_is_nonempty() {
         assert!(!e.to_string().is_empty());
     }
 }
+
+// HR-G2605 regression: overdamped `β` must not be computed by squaring `ζ`.
+#[test]
+fn huge_damping_ratio_does_not_teleport() {
+    let p = spring(1.0, 1e155);
+    assert_eq!(p.regime(), Regime::Overdamped);
+    // σ = ω0²/(α + β) ≈ π·1e-155, so the spring barely moves in a microsecond.
+    let (x, v) = step(&p, 10.0, 0.0, 0.0, 1e-6).unwrap();
+    assert!(close(x, 10.0, 1e-12), "x = {x}");
+    assert!(v.abs() < 1e-100, "v = {v}");
+    let (x1, v1) = step(&p, 10.0, 0.0, 0.0, 1e-6).unwrap();
+    let (x2, v2) = step(&p, x1, v1, 0.0, 1e-6).unwrap();
+    let (xs, vs) = step(&p, 10.0, 0.0, 0.0, 2e-6).unwrap();
+    assert!(close(x2, xs, 1e-12), "{x2} vs {xs}");
+    assert!(close(v2, vs, 1e-100), "{v2} vs {vs}");
+    let t = settle_time(&p, 1e-3).unwrap();
+    assert!(t.is_finite() && t > 1e150, "t = {t}");
+}
+
+// HR-G2605 regression: `α` near f64::MAX must not overflow `α + β` or `2β`.
+#[test]
+fn near_max_decay_rate_matches_slow_root() {
+    // α = 1e307, ω0² = 1e307, so σ = ω0²/(α + β) = 0.5 to within rounding and
+    // the fast mode vanishes instantly: y(t) = y0·e^{-t/2}, v = -y/2.
+    let p = SpringParams {
+        stiffness: 1e307,
+        damping: 2e307,
+        mass: 1.0,
+    };
+    assert_eq!(p.regime(), Regime::Overdamped);
+    let expect = 10.0 * (-0.5_f64).exp();
+    let (x, v) = step(&p, 10.0, 0.0, 0.0, 1.0).unwrap();
+    assert!(close(x, expect, 1e-12), "x = {x}");
+    assert!(close(v, -0.5 * expect, 1e-12), "v = {v}");
+    let (xh, vh) = step(&p, 10.0, 0.0, 0.0, 0.5).unwrap();
+    let (x2, v2) = step(&p, xh, vh, 0.0, 0.5).unwrap();
+    assert!(
+        close(x2, x, 1e-12) && close(v2, v, 1e-12),
+        "{x2},{v2} vs {x},{v}"
+    );
+    let t = settle_time(&p, 1e-3).unwrap();
+    assert!(t.is_finite() && t > 0.0, "t = {t}");
+}
+
+// HR-G2605 regression: `k·m` and `2·m` must not overflow or underflow.
+#[test]
+fn extreme_scale_parameters_keep_their_physics() {
+    let unit_critical = SpringParams {
+        stiffness: 1.0,
+        damping: 2.0,
+        mass: 1.0,
+    };
+    let reference = step(&unit_critical, 10.0, 0.0, 0.0, 1.0).unwrap();
+    assert!(close(reference.0, 20.0 / std::f64::consts::E, 1e-12));
+    for scale in [1e200, 1e-200] {
+        let p = SpringParams {
+            stiffness: scale,
+            damping: 2.0 * scale,
+            mass: scale,
+        };
+        assert!(close(p.damping_ratio(), 1.0, 1e-15), "scale {scale}");
+        assert!(close(p.natural_frequency(), 1.0, 1e-15), "scale {scale}");
+        assert_eq!(p.regime(), Regime::Critical, "scale {scale}");
+        let (x, v) = step(&p, 10.0, 0.0, 0.0, 1.0).unwrap();
+        assert!(close(x, reference.0, 1e-12), "scale {scale}: x = {x}");
+        assert!(close(v, reference.1, 1e-12), "scale {scale}: v = {v}");
+    }
+
+    // True α = 0.5, ω0 = 1, ζ = 0.5; `2·m` alone would overflow.
+    let big = SpringParams {
+        stiffness: 1e308,
+        damping: 1e308,
+        mass: 1e308,
+    };
+    let unit = SpringParams {
+        stiffness: 1.0,
+        damping: 1.0,
+        mass: 1.0,
+    };
+    assert!(close(big.damping_ratio(), 0.5, 1e-15));
+    assert_eq!(big.regime(), Regime::Underdamped);
+    let (xb, vb) = step(&big, 10.0, 0.0, 0.0, 1.3).unwrap();
+    let (xu, vu) = step(&unit, 10.0, 0.0, 0.0, 1.3).unwrap();
+    assert!(close(xb, xu, 1e-12) && close(vb, vu, 1e-12));
+    let tb = settle_time(&big, 1e-3).unwrap();
+    let tu = settle_time(&unit, 1e-3).unwrap();
+    assert!(tb.is_finite() && close(tb, tu, 1e-9 * tu), "{tb} vs {tu}");
+}
+
+#[test]
+fn underflowed_decay_rate_fails_closed() {
+    // c/m underflows to zero although c > 0: refuse rather than run undamped.
+    let p = SpringParams {
+        stiffness: 1.0,
+        damping: 1e-300,
+        mass: 1e300,
+    };
+    assert_eq!(step(&p, 1.0, 0.0, 0.0, 0.1), Err(SpringError::NonFinite));
+    assert_eq!(settle_time(&p, 1e-3), Err(SpringError::NonFinite));
+}
