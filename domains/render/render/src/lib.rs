@@ -14,6 +14,7 @@ pub mod gpu_pbr;
 pub mod ibl;
 pub mod math;
 pub mod mesh;
+pub mod morton_tile;
 pub mod pbr;
 pub mod post;
 pub mod raster;

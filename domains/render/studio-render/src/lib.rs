@@ -6,6 +6,8 @@
 //! à-trous denoising into resumable `<tile_dir>/panel_<i>.rgb8` caches, and streams
 //! horizontal scanlines into `png::Encoder::stream_writer` with `< 64 MB` assembly RAM.
 
+pub mod aov_layout;
+
 use std::collections::HashMap;
 use std::fmt;
 use std::fs::{self, File, OpenOptions};

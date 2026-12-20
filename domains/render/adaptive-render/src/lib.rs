@@ -4,6 +4,8 @@
 //! and samples 3D `VoxelGiGrid` irradiance using portable WGSL core 32-bit `atomicMax`
 //! visibility buffers.
 
+pub mod lod_select;
+
 use std::fmt;
 use std::num::NonZeroU64;
 use std::sync::Arc;

@@ -1,6 +1,7 @@
 //! Cross-mode Live Link document preserving physical properties CAD -> FEM -> Game (Node 5.2).
 
 pub mod audio_out;
+pub mod jitter_buffer;
 pub mod level;
 pub mod profile;
 pub mod round_trip;

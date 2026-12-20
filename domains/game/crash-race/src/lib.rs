@@ -5,6 +5,7 @@
 pub mod ai;
 pub mod ai_params;
 pub mod elo_rating;
+pub mod lap_timer;
 pub mod menu;
 pub mod net;
 pub mod race;

@@ -9,6 +9,7 @@ pub mod pressure;
 pub mod replay;
 pub mod smudge;
 pub mod stabilizer;
+pub mod stroke_spacing;
 pub mod symmetry;
 pub mod tiles;
 

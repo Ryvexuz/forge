@@ -3,6 +3,7 @@
 pub mod cst_index;
 pub mod index;
 pub mod lexer;
+pub mod line_index;
 pub mod refactor;
 pub mod rust_project;
 pub mod rust_toolchain;
