@@ -11,6 +11,7 @@ pub mod ident_case;
 pub mod inspector;
 pub mod limits;
 pub mod macros;
+pub mod msgpack;
 pub mod path;
 pub mod registry;
 pub mod sample;
