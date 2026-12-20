@@ -586,3 +586,129 @@ fn normal_cone_new_validates() {
     assert_eq!(cone.cos_half_angle, NEVER_CULLABLE_COS);
     assert!(!is_backfacing(&cone, [0.0, 0.0, -10.0]));
 }
+
+fn to_f64(v: [f32; 3]) -> [f64; 3] {
+    v.map(f64::from)
+}
+
+fn sub64(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+fn dot64(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+/// `f64` unit normal of the `f32` triangle `(a, b, c)`.
+fn normal64(a: [f32; 3], b: [f32; 3], c: [f32; 3]) -> Option<[f64; 3]> {
+    let (a, b, c) = (to_f64(a), to_f64(b), to_f64(c));
+    let (e1, e2) = (sub64(b, a), sub64(c, a));
+    let n = [
+        e1[1] * e2[2] - e1[2] * e2[1],
+        e1[2] * e2[0] - e1[0] * e2[2],
+        e1[0] * e2[1] - e1[1] * e2[0],
+    ];
+    let l = dot64(n, n).sqrt();
+    (l > 1e-6).then(|| [n[0] / l, n[1] / l, n[2] / l])
+}
+
+/// Largest `f64` plane distance `dot(n, p - v)` over every vertex of every triangle.
+fn max_plane_distance(positions: &[[f32; 3]], triangles: &[[u32; 3]], p: [f32; 3]) -> f64 {
+    let mut worst = f64::NEG_INFINITY;
+    for t in triangles {
+        let [a, b, c] = t.map(|i| positions[i as usize]);
+        if let Some(n) = normal64(a, b, c) {
+            for v in [a, b, c] {
+                worst = worst.max(dot64(n, sub64(to_f64(p), to_f64(v))));
+            }
+        }
+    }
+    worst
+}
+
+/// HR-G2601 reproducer: a wide (`min_dot ~ 0.0049`) cone whose `f64` apex was behind every
+/// plane but whose `f32`-rounded apex landed in front of `tri1`, culling a visible eye.
+#[test]
+fn wide_cone_rounded_apex_stays_behind_planes() {
+    let positions = vec![
+        [-0.0, -3.015_778_5, 4.892_263],
+        [0.455_530_08, -3.246_393, 4.750_103_5],
+        [-0.270_907, -3.402_184_7, 4.651_016_7],
+        [0.0, 3.015_778_5, -4.892_263],
+        [-0.455_530_08, 3.246_393, -4.750_103_5],
+        [-0.270_907, 2.626_647, -5.129_088],
+    ];
+    let triangles = vec![[0, 1, 2], [3, 4, 5]];
+    let cone = build_cone(&positions, &triangles).unwrap();
+    assert!(
+        max_plane_distance(&positions, &triangles, cone.apex) <= 0.0,
+        "stored apex {:?} is in front of a triangle plane",
+        cone.apex
+    );
+    let eye = [-599.544_07, -858.171_14, -529.009_6];
+    assert!(max_plane_distance(&positions, &triangles, eye) > 0.0);
+    assert!(
+        !is_backfacing(&cone, eye),
+        "cone {cone:?} culled eye {eye:?} that sees a front face"
+    );
+}
+
+/// Rotated two-triangle meshlets with `min_dot` in `0.005..=0.02`: the stored `f32` apex must
+/// lie behind every plane, and every cull must be confirmed by an `f64` brute force.
+#[test]
+fn rotated_wide_cones_never_false_cull() {
+    let mut rng = Lcg(0x0601_c0de);
+    let mut culled = 0usize;
+    for &min_dot in &[0.005f32, 0.0075, 0.01, 0.015, 0.02] {
+        let s = (1.0 - min_dot * min_dot).sqrt();
+        for case in 0..300 {
+            let axis = normalize([rng.unit(), rng.unit(), rng.unit() + 1e-3]);
+            let helper = if axis[0].abs() < 0.9 {
+                [1.0, 0.0, 0.0]
+            } else {
+                [0.0, 1.0, 0.0]
+            };
+            let u = normalize(cross(helper, axis));
+            let mut positions = Vec::new();
+            let mut triangles = Vec::new();
+            for sign in [1.0f32, -1.0] {
+                let n: [f32; 3] = std::array::from_fn(|k| min_dot * axis[k] + sign * s * u[k]);
+                let base = positions.len();
+                push_tangent_triangle(n, &mut positions, &mut triangles);
+                // Scale the tangent triangle out to radius ~5, like the reproducer.
+                for p in &mut positions[base..] {
+                    *p = p.map(|c| c * 5.0);
+                }
+            }
+            let cone = build_cone(&positions, &triangles).unwrap();
+            if !cone.is_cullable() {
+                continue;
+            }
+            assert!(
+                max_plane_distance(&positions, &triangles, cone.apex) <= 0.0,
+                "min_dot {min_dot} case {case}: apex {:?} in front of a plane",
+                cone.apex
+            );
+            // Eyes jittered around the apex and deep inside the anti-cone.
+            let scale = cone.apex.iter().fold(1.0f32, |m, c| m.max(c.abs()));
+            for e in 0..20 {
+                let back = scale * (e as f32) * 0.05;
+                let jitter = scale * 1e-4;
+                let eye: [f32; 3] = std::array::from_fn(|k| {
+                    cone.apex[k] - cone.axis[k] * back + rng.unit() * jitter
+                });
+                if is_backfacing(&cone, eye) {
+                    culled += 1;
+                    assert!(
+                        max_plane_distance(&positions, &triangles, eye) < 0.0,
+                        "min_dot {min_dot} case {case}: cone {cone:?} culled eye {eye:?}"
+                    );
+                }
+            }
+        }
+    }
+    assert!(
+        culled > 0,
+        "wide cones should still cull deep anti-cone eyes"
+    );
+}

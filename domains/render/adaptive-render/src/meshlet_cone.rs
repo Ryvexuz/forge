@@ -8,7 +8,7 @@
 //!
 //! All intermediate math runs in `f64` and the stored `f32` values are rounded in the
 //! conservative direction (the cosine is rounded down and the apex is pushed back along the
-//! axis), so a `true` result is never contradicted by any triangle. Cones whose spread is at
+//! axis until the stored `f32` apex itself is verified behind every plane), so a `true` result is never contradicted by any triangle. Cones whose spread is at
 //! least a hemisphere are stored as never cullable (`cos_half_angle == -1.0`).
 
 use std::fmt;
@@ -23,6 +23,10 @@ const COS_ONE_SNAP: f64 = 1e-12;
 const ANGULAR_SLACK: f64 = 1e-5;
 /// Backward apex offset relative to the coordinate magnitude, covering `f32` rounding.
 const APEX_MARGIN_REL: f64 = 1e-6;
+/// Maximum number of times the rounded apex is pushed back before giving up.
+const APEX_MAX_PUSHES: usize = 16;
+/// Relative `f64` error allowance when checking the rounded apex against a plane.
+const PLANE_EVAL_REL: f64 = 8.0 * f64::EPSILON;
 
 /// Cosine stored for cones that can never be backface culled.
 pub const NEVER_CULLABLE_COS: f32 = -1.0;
@@ -220,12 +224,34 @@ pub fn build_cone(positions: &[[f32; 3]], triangles: &[[u32; 3]]) -> Result<Norm
             t = t.max(dot(*n, sub(center, *v)) / along);
         }
     }
-    let margin = APEX_MARGIN_REL * max_abs / min_dot;
-    let apex = sub(center, scale(axis, t + margin));
-    let apex32 = to_f32(apex);
-    if !all_finite(apex32) {
-        return Ok(never_cullable(axis, center));
+    // Rounding the apex to `f32` moves it by up to half an ulp of its own magnitude, which
+    // for wide cones (small `min_dot`, large `t`) far exceeds the coordinate scale. Verify the
+    // stored `f32` apex against every plane and push it back until it is strictly behind all
+    // of them, giving up (never cullable) if that does not converge.
+    let mut margin = APEX_MARGIN_REL * max_abs / min_dot;
+    let mut apex32 = None;
+    for _ in 0..APEX_MAX_PUSHES {
+        let apex = sub(center, scale(axis, t + margin));
+        let candidate = to_f32(apex);
+        if !all_finite(candidate) {
+            break;
+        }
+        let rounding = rounding_bound(candidate);
+        let worst = worst_plane_violation(&valid, to_f64(candidate));
+        if !worst.is_finite() {
+            break;
+        }
+        if worst <= 0.0 {
+            apex32 = Some(candidate);
+            break;
+        }
+        // Moving back by `delta` along the axis lowers every plane distance by at least
+        // `delta * min_dot`; also cover the rounding of the next candidate.
+        margin += 2.0 * (worst + rounding) / min_dot;
     }
+    let Some(apex32) = apex32 else {
+        return Ok(never_cullable(axis, center));
+    };
 
     Ok(NormalCone {
         axis: to_f32(axis),
@@ -258,6 +284,28 @@ pub fn is_backfacing(cone: &NormalCone, eye: [f32; 3]) -> bool {
     let c = f64::from(cone.cos_half_angle);
     let sin = (1.0 - c * c).max(0.0).sqrt();
     -dot(d, axis) > (sin + ANGULAR_SLACK) * d_len
+}
+
+/// Largest signed plane distance `dot(n, apex - v)` over every vertex of every triangle,
+/// padded by a bound on the `f64` evaluation error, so `<= 0.0` proves `apex` is behind or on
+/// every plane.
+fn worst_plane_violation(valid: &[([[f64; 3]; 3], [f64; 3])], apex: [f64; 3]) -> f64 {
+    let mut worst = f64::NEG_INFINITY;
+    for (verts, n) in valid {
+        for v in verts {
+            let d = sub(apex, *v);
+            let err = PLANE_EVAL_REL * (d[0].abs() + d[1].abs() + d[2].abs() + 1.0);
+            worst = worst.max(dot(*n, d) + err);
+        }
+    }
+    worst
+}
+
+/// Upper bound on the displacement (along any unit direction) caused by rounding an `f64`
+/// point to the `f32` value `p`.
+fn rounding_bound(p: [f32; 3]) -> f64 {
+    let m = p.iter().fold(0.0f64, |m, c| m.max(f64::from(c.abs())));
+    3.0f64.sqrt() * f64::from(f32::EPSILON) * m + f64::from(f32::MIN_POSITIVE)
 }
 
 fn never_cullable(axis: [f64; 3], center: [f64; 3]) -> NormalCone {
