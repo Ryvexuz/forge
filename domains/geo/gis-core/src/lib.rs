@@ -14,6 +14,7 @@ pub mod simplify;
 pub mod spatial;
 pub mod terrain;
 pub mod tile_cache;
+pub mod utm_zone;
 
 pub use facade::{
     BandCalibration, CalibratedGeoRaster, CrsInfo, CrsTransform, GeoBounds, GeoFeature,
