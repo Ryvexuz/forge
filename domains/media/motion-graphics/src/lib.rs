@@ -11,6 +11,7 @@ pub mod motion_blur;
 pub mod reflect_codec;
 pub mod scene;
 pub mod shaped_text;
+pub mod spring;
 pub mod title;
 pub mod trim;
 
