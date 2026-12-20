@@ -9,6 +9,7 @@ pub mod gltf_import;
 pub mod hash;
 pub mod layers;
 pub mod mesh_paint;
+pub mod mipmap;
 pub mod seamless;
 
 pub use bake::{bake_high_to_low, tangent_normal_error_deg, BakeError, BakeOptions, BakeResult};
