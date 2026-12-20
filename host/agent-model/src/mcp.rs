@@ -9,6 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, Read, Write};
 use std::path::{Path, PathBuf};
 
+use agent_api::asset_gen::AssetGenRegistry;
 use agent_api::mcp::{
     INVALID_PARAMS, INVALID_REQUEST, METHOD_NOT_FOUND, PARSE_ERROR, json_obj,
     negotiate_mcp_version, parse_rpc_line, rpc_error, rpc_result,
@@ -208,9 +209,16 @@ pub fn tool_specs() -> Vec<(&'static str, &'static str, JsonValue)> {
     ]
 }
 
-/// The `tools/list` result.
-pub fn tools_list() -> JsonValue {
-    let tools = tool_specs()
+/// `(name, description, inputSchema)` for the four core modeling tools plus the seven
+/// asset-generation tools served by [`McpServer`].
+pub fn all_tool_specs() -> Vec<(&'static str, &'static str, JsonValue)> {
+    let mut specs = tool_specs();
+    specs.extend(crate::asset_gen_tools::tool_specs());
+    specs
+}
+
+fn encode_tools_list(specs: Vec<(&'static str, &'static str, JsonValue)>) -> JsonValue {
+    let tools = specs
         .into_iter()
         .map(|(name, description, input)| {
             json_obj(vec![
@@ -221,6 +229,16 @@ pub fn tools_list() -> JsonValue {
         })
         .collect();
     json_obj(vec![("tools", JsonValue::Array(tools))])
+}
+
+/// The `tools/list` result for the four core modeling tools (`eval`, `inspect`, `tx`, `export`).
+pub fn tools_list() -> JsonValue {
+    encode_tools_list(tool_specs())
+}
+
+/// The full `tools/list` result served by [`McpServer`] (modeling + asset-gen tools).
+pub fn server_tools_list() -> JsonValue {
+    encode_tools_list(all_tool_specs())
 }
 
 /// A refused or failed tool call.
@@ -241,7 +259,7 @@ fn tool_err(e: &ModelError, rolled_back: bool) -> ToolError {
 }
 
 fn tool_result(value: JsonValue, is_error: bool) -> JsonValue {
-    let text = agent_api::to_json_canonical(&value).unwrap_or_else(|_| "null".into());
+    let text = foundation::json::to_json_compact(&value).unwrap_or_else(|_| "null".into());
     json_obj(vec![
         (
             "content",
@@ -382,6 +400,7 @@ struct FusedExport {
 pub struct McpServer {
     session: ModelSession,
     cfg: ServerConfig,
+    asset_gen: AssetGenRegistry,
     initialized: bool,
 }
 
@@ -390,8 +409,25 @@ impl McpServer {
         Self {
             session,
             cfg,
+            asset_gen: AssetGenRegistry::with_offline_default(),
             initialized: false,
         }
+    }
+
+    /// Replaces the asset-generation provider registry (e.g. for mock providers or adapters).
+    pub fn with_asset_gen_registry(mut self, registry: AssetGenRegistry) -> Self {
+        self.asset_gen = registry;
+        self
+    }
+
+    /// Shared access to the asset-generation provider registry.
+    pub fn asset_gen_registry(&self) -> &AssetGenRegistry {
+        &self.asset_gen
+    }
+
+    /// Mutable access to the asset-generation provider registry.
+    pub fn asset_gen_registry_mut(&mut self) -> &mut AssetGenRegistry {
+        &mut self.asset_gen
     }
 
     pub fn session(&self) -> &ModelSession {
@@ -483,7 +519,7 @@ impl McpServer {
                 "call initialize first".into(),
                 "not_initialized",
             )),
-            "tools/list" => Ok(tools_list()),
+            "tools/list" => Ok(server_tools_list()),
             "tools/call" => {
                 let name = params
                     .get("name")
@@ -597,8 +633,9 @@ impl McpServer {
         &self.cfg
     }
 
-    /// The scope a call needs: `read_only` for `inspect` and `tx status`, `scene_mutate` for
-    /// `eval`, mutating `tx` ops and `export`. `None` for unknown tools or tx ops.
+    /// The scope a call needs: `read_only` for `inspect`, `tx status`, `asset_job_status` and
+    /// `asset_provider_health`; `scene_mutate` for `eval`, mutating `tx` ops, `export` and the
+    /// mutating asset-gen tools. `None` for unknown tools or tx ops.
     pub fn required_scope(name: &str, args: &JsonValue) -> Option<PermissionScope> {
         match name {
             "inspect" => Some(PermissionScope::ReadOnly),
@@ -611,7 +648,7 @@ impl McpServer {
                     PermissionScope::ReadOnly
                 })
             }
-            _ => None,
+            _ => crate::asset_gen_tools::required_scope(name),
         }
     }
 
@@ -781,8 +818,20 @@ impl McpServer {
                 .map(|r| r.to_json())
                 .map_err(|e| tool_err(&e, false))
             }
+            name if crate::asset_gen_tools::is_asset_gen_tool(name) => {
+                let scope = crate::asset_gen_tools::required_scope(name)
+                    .ok_or_else(|| invalid(format!("unknown tool '{name}'")))?;
+                self.authorize(name, scope)?;
+                crate::asset_gen_tools::dispatch(
+                    &mut self.asset_gen,
+                    name,
+                    args,
+                    self.cfg.out_root.as_deref(),
+                )
+            }
             other => Err(invalid(format!(
-                "unknown tool '{other}' (eval, inspect, tx, export)"
+                "unknown tool '{other}' (eval, inspect, tx, export, {})",
+                crate::asset_gen_tools::ASSET_GEN_TOOLS.join(", ")
             ))),
         }
     }
