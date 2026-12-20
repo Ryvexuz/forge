@@ -98,6 +98,8 @@ fn assert_chain(curves: &[CubicBezier], points: &[P2]) {
             a.length() > 0.0 && b.length() > 0.0,
             "joint handles must be non-degenerate"
         );
+        // Compare unit directions so the check also works at extreme scales.
+        let (a, b) = (a * (1.0 / a.length()), b * (1.0 / b.length()));
         let cross = a.x * b.y - a.y * b.x;
         let angle = cross.atan2(a.dot(b)).abs();
         assert!(angle < 1e-9, "tangent angle at joint is {angle}");
@@ -521,4 +523,38 @@ fn segment_cap_is_enforced() {
     let curves = fit_curve(&few, 1e-12).unwrap();
     assert!(curves.len() <= MAX_SEGMENTS);
     assert_chain(&curves, &few);
+}
+
+/// HR-G2904: a tolerance above `sqrt(f64::MAX)` used to square to infinity,
+/// so `err <= tol_sq` accepted any fit, however far off.
+#[test]
+fn huge_tolerance_does_not_overflow_into_accepting_bad_fits() {
+    let pts = [p(0.0, 0.0), p(0.0, 1e205), p(1e205, 0.0)];
+    assert_fit(&pts, 1e200);
+
+    let big: Vec<P2> = arc(1e205, 0.0, PI, 40);
+    let curves = assert_fit(&big, 1e200);
+    assert!(
+        curves.len() > 1,
+        "a half circle cannot fit one cubic to 1e-5"
+    );
+}
+
+/// HR-G2904: a tolerance below `sqrt(f64::MIN_POSITIVE)` used to square to
+/// zero while tiny errors also squared to zero, so `0.0 <= 0.0` accepted fits
+/// whose error was many orders of magnitude above `max_error`.
+#[test]
+fn tiny_scale_tolerance_does_not_underflow_into_accepting_bad_fits() {
+    let pts = [p(0.0, 0.0), p(0.0, 1e-180), p(1e-180, 0.0)];
+    assert_fit(&pts, 1e-200);
+
+    // 1e-186 is still far below sqrt(f64::MIN_POSITIVE), so both it and the
+    // per-sample errors square to zero, but it stays within f64 precision of
+    // 1e-180-scale coordinates.
+    let small: Vec<P2> = arc(1e-180, 0.0, PI, 40);
+    let curves = assert_fit(&small, 1e-186);
+    assert!(
+        curves.len() > 1,
+        "a half circle cannot fit one cubic to 1e-6"
+    );
 }

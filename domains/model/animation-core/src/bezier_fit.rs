@@ -11,7 +11,9 @@
 //!    ([`chord_length_params`]) and fitted with a cubic whose end tangent
 //!    *directions* are fixed; the two tangent magnitudes come from a 2x2
 //!    least-squares solve.
-//! 3. The parametric error ([`max_sq_distance`]) is measured. If it is too
+//! 3. The parametric error is measured as a true distance (via `hypot`, so it
+//!    neither overflows nor underflows at extreme scales) and compared with
+//!    `max_error` directly; a non-finite error never passes. If it is too
 //!    large, up to [`MAX_REPARAM_ITERATIONS`] Newton-Raphson steps move every
 //!    parameter towards the nearest point of the current cubic and the fit is
 //!    repeated.
@@ -269,14 +271,13 @@ pub fn fit_curve(points: &[P2], max_error: f64) -> Result<Vec<CubicBezier>, FitE
         return Err(FitError::NonFinite);
     };
 
-    let tol_sq = max_error * max_error;
     let mut out: Vec<CubicBezier> = Vec::new();
     // Work stack of (first, last, left tangent, right tangent); the left half
     // of a split is pushed last so segments come out in path order.
     let mut stack = vec![(0usize, last, t_start, t_end)];
     while let Some((first, end, t1, t2)) = stack.pop() {
         let span = &pts[first..=end];
-        match fit_span(span, t1, t2, tol_sq) {
+        match fit_span(span, t1, t2, max_error) {
             SpanFit::Fitted(curve) => {
                 if out.len() == MAX_SEGMENTS {
                     return Err(FitError::TooManySegments);
@@ -349,6 +350,32 @@ pub fn chord_length_params(points: &[P2]) -> Vec<f64> {
     params
 }
 
+/// Largest distance between `points[i]` and `curve.eval(params[i])`, with the
+/// index of the first point attaining it.
+///
+/// Unlike [`max_sq_distance`] this works on unsquared lengths, so it is exact
+/// for errors near `f64::MAX` or `f64::MIN_POSITIVE` where squaring would
+/// overflow to infinity or underflow to zero. A NaN or infinite distance is
+/// reported as `f64::INFINITY` so it can never pass a tolerance check.
+fn max_distance(curve: &CubicBezier, points: &[P2], params: &[f64]) -> (f64, usize) {
+    let mut max = 0.0;
+    let mut index = 0;
+    for (i, (&p, &u)) in points.iter().zip(params).enumerate() {
+        let mut dist = (curve.eval(u) - p).length();
+        if !dist.is_finite() {
+            dist = f64::INFINITY;
+        }
+        if dist > max {
+            max = dist;
+            index = i;
+            if dist == f64::INFINITY {
+                break;
+            }
+        }
+    }
+    (max, index)
+}
+
 enum SpanFit {
     Fitted(CubicBezier),
     /// Split at this index into the span (always interior).
@@ -357,23 +384,23 @@ enum SpanFit {
 
 /// Fits one span with fixed unit end tangents, reparametrising up to
 /// [`MAX_REPARAM_ITERATIONS`] times before asking for a split.
-fn fit_span(span: &[P2], t1: P2, t2: P2, tol_sq: f64) -> SpanFit {
+fn fit_span(span: &[P2], t1: P2, t2: P2, max_error: f64) -> SpanFit {
     let n = span.len();
     if n == 2 {
         return SpanFit::Fitted(heuristic(span, t1, t2));
     }
     let mut params = chord_length_params(span);
     let mut curve = generate_bezier(span, &params, t1, t2);
-    let (mut err, mut split) = max_sq_distance(&curve, span, &params);
-    if err <= tol_sq {
+    let (mut err, mut split) = max_distance(&curve, span, &params);
+    if err <= max_error {
         return SpanFit::Fitted(curve);
     }
     let mut best = (err, split);
     for _ in 0..MAX_REPARAM_ITERATIONS {
         reparameterize(&curve, span, &mut params);
         curve = generate_bezier(span, &params, t1, t2);
-        (err, split) = max_sq_distance(&curve, span, &params);
-        if err <= tol_sq {
+        (err, split) = max_distance(&curve, span, &params);
+        if err <= max_error {
             return SpanFit::Fitted(curve);
         }
         if err < best.0 {
