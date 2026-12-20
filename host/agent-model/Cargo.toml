@@ -19,6 +19,7 @@ foundation = { path = "../../core/foundation" }
 agent-api = { path = "../../core/agent-api" }
 mesh-kernel = { path = "../../core/mesh-kernel" }
 brep-kernel = { path = "../../domains/cad/brep-kernel" }
+parametric-cad = { path = "../../domains/cad/parametric-cad" }
 
 [dev-dependencies]
 

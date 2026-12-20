@@ -43,6 +43,7 @@ dependencies = [
  "brep-kernel",
  "foundation",
  "mesh-kernel",
+ "parametric-cad",
 ]
 
 [[package]]

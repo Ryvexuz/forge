@@ -20,6 +20,9 @@ pub enum Tok {
     Star,
     Slash,
     Semi,
+    Dot,
+    Amp,
+    Bang,
     Newline,
     Eof,
 }
@@ -42,6 +45,9 @@ impl Tok {
             Self::Star => "`*`".to_string(),
             Self::Slash => "`/`".to_string(),
             Self::Semi => "`;`".to_string(),
+            Self::Dot => "`.`".to_string(),
+            Self::Amp => "`&`".to_string(),
+            Self::Bang => "`!`".to_string(),
             Self::Newline => "end of line".to_string(),
             Self::Eof => "end of input".to_string(),
         }
@@ -141,6 +147,11 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, ModelError> {
             }),
             ';' => out.push(Token {
                 tok: Tok::Semi,
+                pos,
+            }),
+            '&' => out.push(Token { tok: Tok::Amp, pos }),
+            '!' => out.push(Token {
+                tok: Tok::Bang,
                 pos,
             }),
             '"' => {
@@ -248,6 +259,7 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, ModelError> {
                 col += i - start;
                 continue;
             }
+            '.' => out.push(Token { tok: Tok::Dot, pos }),
             c if c.is_ascii_alphabetic() || c == '_' => {
                 let start = i;
                 while i < chars.len() && (chars[i].is_ascii_alphanumeric() || chars[i] == '_') {

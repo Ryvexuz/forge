@@ -49,11 +49,13 @@ impl Default for ServerConfig {
     }
 }
 
-const EVAL_DESC: &str = "Run .fmodel DSL statements as one transaction. Returns a compact diff {rev, changed, <part>:{kernel, bbox_mm, volume_mm3, faces, d_*, features_added}}; any error rolls back and returns {ok:false, code, stmt, line, col, hint}. \
-Syntax: one statement per line, `name = expr`, `a | op(...)` pipes a into op, units mm (cm, m, in; deg). \
-Solids: box(dx,dy,dz,at=(x,y,z)), cylinder(d,h,at=), sphere(d,at=), extrude(profile,h), revolve(profile,deg); profiles rect(w,h), circle(d), [(x,y),...]. \
-Ops: union/cut/intersect(b), holes(d, at=[(x,y),...], through=true|depth=h), move(dx,dy,dz), rotate(z,deg), to_mesh(). \
-Statements: kernel brep|mesh, units mm, name(part,\"label\"). Docs: inspect topic=dsl.";
+const EVAL_DESC: &str = "Run .fmodel DSL as one transaction. Returns a compact diff {rev, changed, <part>:{kernel, bbox_mm, volume_mm3, faces, d_*}}; errors roll back with {ok:false, code, line, hint}. \
+Syntax: `name = expr`, `a | op(...)` pipes a into op, units mm (cm, m, in; deg). \
+Solids: box(dx,dy,dz,at=(x,y,z)), cylinder(d,h,at=), sphere(d), extrude(profile,h), revolve(profile,deg); profiles rect(w,h), circle(d), [(x,y),...]. \
+Ops: union/cut/intersect(b), holes(d, at=[(x,y)], through=true|depth=h), move(dx,dy,dz), rotate(z,deg), to_mesh(), \
+fillet(r, edges=SEL), chamfer(d, edges=SEL), bore(d, through=true), on(base.top), align(x, center, base), mirror(x), pattern_linear(n, dx=), pattern_radial(n). \
+SEL: vertical, top.outer_rim, feature(\"boss\").base_junction, a & !b. \
+Also: kernel brep|mesh, name(part,\"label\"). Docs: inspect topic=dsl|selectors.";
 
 fn s(desc: &str) -> JsonValue {
     json_obj(vec![
@@ -136,11 +138,17 @@ pub fn tool_specs() -> Vec<(&'static str, &'static str, JsonValue)> {
         ),
         (
             "inspect",
-            "Read-only: part summary, DSL history, kernel backend, or docs (topic: dsl, units, brep_ops, mesh_ops, errors, export, tx).",
+            "Read-only: part summary, history, kernel, features, lint, select (selector dry run), or docs (topics).",
             schema(
                 vec![
-                    ("what", e(&["part", "history", "kernel", "topics"])),
+                    (
+                        "what",
+                        e(&[
+                            "part", "history", "kernel", "features", "lint", "select", "topics",
+                        ]),
+                    ),
                     ("part", t("string")),
+                    ("selector", t("string")),
                     ("topic", t("string")),
                     ("detail", e(&["compact", "full"])),
                 ],
@@ -492,6 +500,7 @@ impl McpServer {
                     what: a.str("what")?.map(str::to_string),
                     part: a.str("part")?.map(str::to_string),
                     topic: a.str("topic")?.map(str::to_string),
+                    selector: a.str("selector")?.map(str::to_string),
                     full: a.full()?,
                 };
                 inspect(&self.session, &req).map_err(|e| tool_err(&e, false))
@@ -555,7 +564,27 @@ impl McpServer {
             return Ok(Vec::new());
         }
         self.authorize("export", PermissionScope::SceneMutate)?;
-        self.out_root()?;
+        let root = self.out_root()?;
+        // The root must exist and be a directory before anything commits.
+        match std::fs::canonicalize(&root) {
+            Ok(r) if r.is_dir() => {}
+            Ok(r) => {
+                let e = ModelError::new(
+                    ErrorCode::PathRejected,
+                    format!("export root {} is not a directory", r.display()),
+                )
+                .with_hint("restart the server with --out pointing at a directory");
+                return Err(tool_err(&e, false));
+            }
+            Err(err) => {
+                let e = ModelError::new(
+                    ErrorCode::PathRejected,
+                    format!("export root {} is unusable: {err}", root.display()),
+                )
+                .with_hint("create the directory or restart the server with a valid --out");
+                return Err(tool_err(&e, false));
+            }
+        }
         let mut out = Vec::with_capacity(items.len());
         for it in items {
             let a = Args::new(it, &["part", "format", "name"])?;
@@ -567,14 +596,20 @@ impl McpServer {
                 .ok_or_else(|| invalid("each `out` entry needs `format`"))?;
             let format = ExportFormat::parse(fmt).map_err(|e| tool_err(&e, false))?;
             let stem = a.str("name")?;
-            if let Some(stem) = stem
-                && !valid_label(stem)
-            {
+            // Without `name` the file stem falls back to the part's label (validated when set)
+            // or its name, so the part name must be a valid stem too.
+            let label = self.session.part(part).and_then(|p| p.label.clone());
+            let effective = stem.or(label.as_deref()).unwrap_or(part);
+            if !valid_label(effective) {
                 let e = ModelError::new(
                     ErrorCode::PathRejected,
-                    format!("export name `{stem}` is not a valid file stem"),
+                    format!("export name `{effective}` is not a valid file stem"),
                 )
-                .with_hint("use 1-64 characters from [A-Za-z0-9_-]");
+                .with_hint(if stem.is_some() {
+                    "use 1-64 characters from [A-Za-z0-9_-]"
+                } else {
+                    "the part name is used as the file stem; pass name=\"...\" with 1-64 characters from [A-Za-z0-9_-]"
+                });
                 return Err(tool_err(&e, false));
             }
             out.push((part.to_string(), format, stem.map(str::to_string)));

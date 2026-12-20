@@ -128,3 +128,95 @@ pub fn to_mesh(s: &OcctShape, lin_deflection: f64) -> Result<Mesh, ModelError> {
     t.to_halfedge_mesh()
         .map_err(|e| kerr("tessellation to mesh", e))
 }
+
+/// Cylinder from `base` along unit `axis`.
+pub fn make_cylinder_axis(
+    base: [f64; 3],
+    axis: [f64; 3],
+    radius: f64,
+    height: f64,
+) -> Result<OcctShape, ModelError> {
+    OcctShape::cylinder_mm(base, axis, radius, height).map_err(|e| kerr("cylinder", e))
+}
+
+fn blend_err(op: &str, e: impl std::fmt::Display) -> ModelError {
+    ModelError::new(ErrorCode::KernelError, format!("OCCT {op}: {e}")).with_hint(format!(
+        "use a smaller {} or select fewer edges (dry-run with inspect what=select)",
+        if op == "fillet" { "r" } else { "d" }
+    ))
+}
+
+/// Fillets edges by `inspect_edges` id.
+pub fn fillet_edges(s: &OcctShape, ids: &[u32], r: f64) -> Result<OcctShape, ModelError> {
+    s.fillet_edges_by_indices(ids, r)
+        .map_err(|e| blend_err("fillet", e))
+}
+
+/// Chamfers edges by `inspect_edges` id.
+pub fn chamfer_edges(s: &OcctShape, ids: &[u32], d: f64) -> Result<OcctShape, ModelError> {
+    s.chamfer_edges_by_indices(ids, d)
+        .map_err(|e| blend_err("chamfer", e))
+}
+
+/// Rebuilds a shape from its construction recipe (used to mirror OCCT bodies).
+pub fn build(r: &crate::prov::Recipe) -> Result<OcctShape, ModelError> {
+    use crate::prov::{Recipe, Xf};
+    match r {
+        Recipe::Box { origin, size } => make_box(*origin, *size),
+        Recipe::Cyl { base, axis, r, h } => make_cylinder_axis(*base, *axis, *r, *h),
+        Recipe::Sphere { c, r } => make_sphere(*c, *r),
+        Recipe::Prism {
+            origin,
+            normal,
+            x_axis,
+            profile,
+            vector,
+        } => {
+            let plane =
+                OcctPlane::new(*origin, *normal, *x_axis).map_err(|e| kerr("extrude", e))?;
+            let pts = super::mesh::ccw_profile(profile)?;
+            let outer = OcctProfileLoop2D::polygon(&pts).map_err(|e| kerr("extrude", e))?;
+            OcctShape::prism_profile(&OcctProfile2D::new(plane, outer), *vector)
+                .map_err(|e| kerr("extrude", e))
+        }
+        Recipe::Revolve {
+            origin,
+            normal,
+            x_axis,
+            profile,
+            axis_origin,
+            axis_dir,
+            angle_rad,
+        } => {
+            let plane =
+                OcctPlane::new(*origin, *normal, *x_axis).map_err(|e| kerr("revolve", e))?;
+            let pts = super::mesh::ccw_profile(profile)?;
+            let outer = OcctProfileLoop2D::polygon(&pts).map_err(|e| kerr("revolve", e))?;
+            OcctShape::revol_profile(
+                &OcctProfile2D::new(plane, outer),
+                *axis_origin,
+                *axis_dir,
+                *angle_rad,
+            )
+            .map_err(|e| kerr("revolve", e))
+        }
+        Recipe::Bool(kind, a, b) => boolean(&build(a)?, &build(b)?, *kind),
+        Recipe::Xf(inner, xf) => {
+            let s = build(inner)?;
+            match *xf {
+                Xf::Translate(d) => translate(&s, d),
+                Xf::Rotate { origin, axis, rad } => rotate(&s, origin, axis, rad),
+                Xf::Mirror { .. } => Err(ModelError::new(
+                    ErrorCode::KernelError,
+                    "internal: unexpanded mirror in recipe",
+                )),
+            }
+        }
+        Recipe::Fillet { base, mids, r } => build(base)?
+            .fillet_edges_by_midpoints(mids, 1e-4, *r)
+            .map_err(|e| blend_err("fillet", e)),
+        Recipe::Chamfer { base, mids, d } => build(base)?
+            .chamfer_edges_by_midpoints(mids, 1e-4, *d)
+            .map_err(|e| blend_err("chamfer", e)),
+    }
+}

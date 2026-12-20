@@ -332,6 +332,35 @@ pub fn map_vertices(mesh: &Mesh, f: impl Fn([f64; 3]) -> [f64; 3]) -> Result<Mes
     Mesh::from_triangles(moved, &tris).map_err(|e| mesh_err("transform", e))
 }
 
+/// Maps local `(x, y, z)` to `origin + x*u + y*v + z*w` (a right-handed frame keeps orientation).
+pub fn frame_map(
+    mesh: &Mesh,
+    origin: [f64; 3],
+    u: [f64; 3],
+    v: [f64; 3],
+    w: [f64; 3],
+) -> Result<Mesh, ModelError> {
+    map_vertices(mesh, |p| {
+        std::array::from_fn(|i| origin[i] + p[0] * u[i] + p[1] * v[i] + p[2] * w[i])
+    })
+}
+
+/// Reflection across the plane `coord[axis] = at`, with triangle winding flipped so the
+/// solid still faces outward.
+pub fn reflect(mesh: &Mesh, axis: usize, at: f64) -> Result<Mesh, ModelError> {
+    let (verts, tris) = mesh.to_triangles();
+    let moved = verts
+        .into_iter()
+        .map(|p| {
+            let mut q = [p.x, p.y, p.z];
+            q[axis] = 2.0 * at - q[axis];
+            Vec3::new(q[0], q[1], q[2])
+        })
+        .collect();
+    let flipped: Vec<[usize; 3]> = tris.iter().map(|t| [t[0], t[2], t[1]]).collect();
+    Mesh::from_triangles(moved, &flipped).map_err(|e| mesh_err("mirror", e))
+}
+
 /// Rodrigues rotation of `p` about the axis through `origin` with unit direction `axis`.
 pub fn rotate_point(p: [f64; 3], origin: [f64; 3], axis: [f64; 3], angle_rad: f64) -> [f64; 3] {
     let (s, c) = angle_rad.sin_cos();

@@ -16,7 +16,8 @@ use crate::session::{EvalOptions, ModelSession, SessionConfig};
 pub const USAGE: &str = "\
 Usage:
   forge-model eval [--no-strict] [--full] [--brep-backend auto|occt|faceted] [--out DIR] [FILE.fmodel | -]
-  forge-model inspect [--what part|history|kernel|topics] [--part NAME] [--topic NAME] [FILE.fmodel]
+  forge-model inspect [--what part|history|kernel|features|lint|select|topics] [--part NAME]
+                      [--selector SEL] [--topic NAME] [FILE.fmodel]
   forge-model serve --mcp [--grant read_only|scene_mutate[,..]] [--out DIR] [--deny TOOL]... [--brep-backend ..]
 
 eval runs the script as one transaction and prints the spatial diff (JSON). With --out every
@@ -33,6 +34,7 @@ struct Opts {
     what: Option<String>,
     part: Option<String>,
     topic: Option<String>,
+    selector: Option<String>,
     mcp: bool,
     scopes: BTreeSet<PermissionScope>,
     deny: BTreeSet<String>,
@@ -77,6 +79,10 @@ fn parse_opts(args: &[String]) -> Result<Opts, String> {
             }
             "--topic" => {
                 o.topic = Some(value(i, a)?);
+                i += 1;
+            }
+            "--selector" => {
+                o.selector = Some(value(i, a)?);
                 i += 1;
             }
             "--grant" => {
@@ -231,6 +237,7 @@ fn cmd_inspect(opts: &Opts, config: SessionConfig) -> i32 {
         what: opts.what.clone(),
         part: opts.part.clone(),
         topic: opts.topic.clone(),
+        selector: opts.selector.clone(),
         full: opts.full,
     };
     match inspect(&session, &req) {
