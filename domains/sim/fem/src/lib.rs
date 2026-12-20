@@ -6,6 +6,7 @@ pub mod mesh;
 pub mod modal;
 pub mod msh_import;
 pub mod nonlinear;
+pub mod principal_stress;
 pub mod quadratic;
 pub mod recovery;
 pub mod section_props;
