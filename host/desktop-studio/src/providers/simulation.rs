@@ -1165,14 +1165,37 @@ fn verify_fem_convergence(data: &BTreeMap<String, Json>, yield_pa: f64) -> Resul
                     })?),
                 };
                 match (claimed, expected) {
-                    (Some(c), Some(e)) if (c - e).abs() <= 1e-9 * e.abs().max(1.0) => {
+                    (Some(c), Some(e))
+                        if e.is_finite() && (c - e).abs() <= 1e-9 * e.abs().max(1.0) =>
+                    {
                         within &= c.abs() <= tol;
                     }
                     (None, None) => within = false,
                     _ => return forged(&format!("{change} does not match the exported meshes")),
                 }
             }
-            let stable = flag(fine, "peak_location_stable")?;
+            // The peak location verdict is recomputed from both exported
+            // positions: a stable peak lies within half a refined cell.
+            let position = |obj: &BTreeMap<String, Json>| -> Result<Option<[f64; 3]>, String> {
+                match field(obj, "peak_position_m")? {
+                    Json::Null => Ok(None),
+                    v => finite_vec3(&v)
+                        .map(Some)
+                        .ok_or_else(|| "FEM peak_position_m is not three finite numbers".into()),
+                }
+            };
+            let dims = finite_vec3(&field(data, "dims_m")?)
+                .filter(|d| d.iter().all(|&x| x > 0.0))
+                .ok_or("FEM dims_m is not three positive finite numbers")?;
+            let stable = match (position(data)?, position(fine)?) {
+                (Some(a), Some(b)) => {
+                    (0..3).all(|i| (a[i] - b[i]).abs() <= 0.25 * dims[i] / refined[i] as f64)
+                }
+                _ => false,
+            };
+            if flag(fine, "peak_location_stable")? != stable {
+                return forged("peak_location_stable contradicts the exported peak positions");
+            }
             let converged = stable && within;
             if flag(fine, "converged")? != converged {
                 return forged("refinement converged flag contradicts its own metrics");
@@ -1190,10 +1213,18 @@ fn verify_fem_convergence(data: &BTreeMap<String, Json>, yield_pa: f64) -> Resul
                 let sf = yield_pa / peak;
                 let same = |v: &Json, want: f64| {
                     v.as_f64().is_some_and(|x| {
-                        x.is_finite() && x > 0.0 && (x - want).abs() <= 1e-12 * want
+                        want.is_finite()
+                            && x.is_finite()
+                            && x > 0.0
+                            && (x - want).abs() <= 1e-12 * want
                     })
                 };
-                if !(peak > 0.0 && same(&released[0], peak) && same(&released[1], sf)) {
+                if !(peak > 0.0
+                    && sf.is_finite()
+                    && sf > 0.0
+                    && same(&released[0], peak)
+                    && same(&released[1], sf))
+                {
                     return forged("converged stress or safety factor is not the refined mesh's");
                 }
             }
@@ -1208,6 +1239,16 @@ fn verify_fem_convergence(data: &BTreeMap<String, Json>, yield_pa: f64) -> Resul
         return Err("FEM export releases converged values without a refinement check".into());
     }
     Ok(())
+}
+
+/// Reads a JSON array of exactly three finite numbers.
+fn finite_vec3(v: &Json) -> Option<[f64; 3]> {
+    let items = v.as_array()?;
+    let nums: Vec<f64> = items
+        .iter()
+        .map(|x| x.as_f64().filter(|n| n.is_finite()))
+        .collect::<Option<_>>()?;
+    <[f64; 3]>::try_from(nums).ok()
 }
 
 /// Runs finite-strain 3D tetrahedral hyperelasticity via `fem::nonlinear::solve_tet3d_nonlinear_nedo`.

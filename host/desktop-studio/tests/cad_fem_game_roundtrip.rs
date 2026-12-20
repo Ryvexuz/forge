@@ -617,3 +617,109 @@ fn forged_refinement_evidence_is_refused() {
     let flipped = to_json_canonical(&Json::Object(flipped)).unwrap();
     assert!(verify_fem_export(&part, flipped.as_bytes()).is_err());
 }
+
+#[test]
+fn overflowing_or_unbacked_peak_evidence_is_refused() {
+    let mut doc = LiveDocument::new();
+    let material = MaterialSpec::structural_steel();
+    let part = doc
+        .publish_cad_part("plate", [2.0, 0.14, 0.1], material, 8, 12)
+        .unwrap();
+    let mut sim = SimStudioState {
+        preset_idx: 1,
+        supported_strip: true,
+        ..Default::default()
+    };
+    let cad = check_cad_fem_mesh(&mut sim, &mut doc, &part).unwrap();
+    let good = doc.db.get_by_uri(&cad.asset_uri).unwrap().payload.clone();
+    let part = doc.verified_part("plate").unwrap().clone();
+    verify_fem_export(&part, &good).unwrap();
+    let yield_pa = part.phys.material.yield_strength_pa;
+    let refuse = |fem: &[u8], what: &str, reason: &str| {
+        let why = verify_fem_export(&part, fem)
+            .err()
+            .unwrap_or_else(|| panic!("accepted {what}"));
+        assert!(why.contains(reason), "{what}: {why}");
+    };
+    // Rewrites the coarse and refined peak and the released values to match.
+    let with_peaks = |coarse: f64, fine: f64, sf: f64| {
+        let mut data = json(&reforge(&good, |f| {
+            f.insert("max_von_mises_pa".into(), Json::Float(fine));
+            f.insert("peak_change_pct".into(), Json::Float(0.0));
+        }));
+        data.insert("max_von_mises_pa".into(), Json::Float(coarse));
+        data.insert("converged_max_von_mises_pa".into(), Json::Float(fine));
+        data.insert("converged_sf".into(), Json::Float(sf));
+        to_json_canonical(&Json::Object(data)).unwrap().into_bytes()
+    };
+
+    // A peak ratio that overflows to infinity cannot satisfy `<= inf`.
+    refuse(
+        &with_peaks(1e-300, 1e300, yield_pa / 1e300),
+        "an overflowing peak change",
+        "peak_change_pct does not match",
+    );
+    // A subnormal refined peak makes the safety factor infinite, which no
+    // released safety factor may match.
+    let tiny = 1e-320;
+    assert!((yield_pa / tiny).is_infinite());
+    for sf in [1.0, f64::MAX] {
+        refuse(
+            &with_peaks(tiny, tiny, sf),
+            "an infinite safety factor",
+            "converged stress or safety factor",
+        );
+    }
+
+    // A peak that moves, vanishes or is malformed is not stable.
+    let fine_peak = json(&good)["refinement"].as_object().unwrap()["peak_position_m"]
+        .as_array()
+        .unwrap()
+        .to_vec();
+    let mut moved = fine_peak.clone();
+    moved[0] = Json::Float(moved[0].as_f64().unwrap() - 1.0);
+    let moving = reforge(&good, |f| {
+        f.insert("peak_position_m".into(), Json::Array(moved));
+    });
+    refuse(&moving, "a moving peak", "peak_location_stable contradicts");
+    refuse(
+        &reforge(&good, |f| {
+            f.insert("peak_position_m".into(), Json::Null);
+        }),
+        "a null refined peak",
+        "peak_location_stable contradicts",
+    );
+    refuse(
+        &retag(&good, "peak_position_m", Json::Null),
+        "a null coarse peak",
+        "peak_location_stable contradicts",
+    );
+    for bad in [
+        Json::Array(fine_peak[..2].to_vec()),
+        Json::String("tip".into()),
+        Json::Array(vec![Json::Float(0.0), Json::Null, Json::Float(0.0)]),
+    ] {
+        refuse(
+            &reforge(&good, |f| {
+                f.insert("peak_position_m".into(), bad);
+            }),
+            "a malformed refined peak",
+            "peak_position_m is not three finite numbers",
+        );
+    }
+    // JSON cannot carry a non-finite float, but an overflowing literal can.
+    let overflow = reforge(&good, |f| {
+        let mut far = fine_peak.clone();
+        far[0] = Json::String("OVERFLOW".into());
+        f.insert("peak_position_m".into(), Json::Array(far));
+    });
+    let overflow = String::from_utf8(overflow)
+        .unwrap()
+        .replace("\"OVERFLOW\"", "1e999");
+    refuse(overflow.as_bytes(), "an overflowing refined peak", "FEM");
+    refuse(
+        &reforge(&good, |f| drop(f.remove("peak_position_m"))),
+        "a missing refined peak",
+        "lacks peak_position_m",
+    );
+}
