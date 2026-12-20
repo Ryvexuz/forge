@@ -15,3 +15,4 @@ pub mod symmetry;
 pub mod taubin_smooth;
 pub mod tri_closest_point;
 pub mod tri_quality;
+pub mod vertex_weld;
