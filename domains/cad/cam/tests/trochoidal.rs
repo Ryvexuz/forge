@@ -715,3 +715,96 @@ fn z_height_and_cycle_time_are_reported() {
     assert!(len > 0.8 * approx && len < 1.5 * approx, "length {len}");
     assert!((path.cycle_time_min() - len / p.feed_xy).abs() < 1e-12);
 }
+
+// HR-G2305 blocker 1: unscaled squaring overflowed/underflowed to NaN, which
+// `f64::max` swallowed to 0.0 and let `max_engagement` caps pass.
+
+#[test]
+fn engagement_angle_at_is_scale_invariant_for_huge_and_tiny_inputs() {
+    for beta in [0.0, 0.3, 1.0, 1.7, 2.5, 4.0] {
+        let base = engagement_angle_at(5.0, 3.0, 2.0, beta);
+        assert!(base.is_finite());
+        for scale in [1e200, 1e-170, 1e-300] {
+            let v = engagement_angle_at(5.0 * scale, 3.0 * scale, 2.0 * scale, beta);
+            assert!(
+                (v - base).abs() < 1e-12,
+                "beta {beta} scale {scale}: {v} vs {base}"
+            );
+        }
+    }
+    let base = engagement_angle(5.0, 3.0, 2.0);
+    assert!(base > 0.0);
+    for scale in [1e200, 1e-170] {
+        let v = engagement_angle(5.0 * scale, 3.0 * scale, 2.0 * scale);
+        assert!((v - base).abs() < 1e-12, "scale {scale}: {v} vs {base}");
+    }
+}
+
+#[test]
+fn huge_scale_engagement_matches_unit_scale_and_cap_fails_closed() {
+    let scale = 1e199;
+    let mut p = params();
+    p.tool_diameter *= scale;
+    p.slot_width *= scale;
+    p.stepover *= scale;
+    let slot = SlotPath::line([0.0, 0.0], [50.0 * scale, 0.0]);
+    let base = max_radial_engagement(&params(), &straight()).unwrap();
+    let huge = max_radial_engagement(&p, &slot).unwrap();
+    assert!(base > 0.5);
+    assert!((huge - base).abs() < 1e-9, "{huge} vs {base}");
+
+    let options = TrochoidOptions {
+        max_engagement: Some(0.5),
+        ..TrochoidOptions::default()
+    };
+    match generate_trochoidal(&p, &slot, &options).unwrap_err() {
+        TrochoidError::EngagementExceeded { angle, cap } => {
+            assert_eq!(cap, 0.5);
+            assert!((angle - base).abs() < 1e-9);
+        }
+        e => panic!("unexpected error {e:?}"),
+    }
+    match check_radial_engagement(&p, &slot, 0.5).unwrap_err() {
+        TrochoidError::EngagementExceeded { angle, .. } => assert!((angle - base).abs() < 1e-9),
+        e => panic!("unexpected error {e:?}"),
+    }
+    let path = generate_trochoidal(&p, &slot, &TrochoidOptions::default()).unwrap();
+    assert!((path.max_engagement - base).abs() < 1e-9);
+    assert!(path.points.iter().flatten().all(|v| v.is_finite()));
+}
+
+#[test]
+fn overflowing_engagement_inputs_propagate_nan_not_zero() {
+    // rho = trochoid + tool overflows to infinity: the result must be NaN
+    // (which callers reject), never a silently swallowed 0.0.
+    assert!(engagement_angle_at(f64::MAX, f64::MAX, f64::MAX, 0.0).is_nan());
+    assert!(engagement_angle(f64::MAX, f64::MAX, f64::MAX).is_nan());
+    assert!(engagement_angle(-1.0, 3.0, 2.0).is_nan());
+}
+
+// HR-G2305 blocker 2: a segment too short to advance the cumulative arc
+// length was silently skipped and produced NaN points.
+
+#[test]
+fn rejects_segment_lost_to_cumulative_precision() {
+    let p = TrochoidParams {
+        tool_diameter: 2e15,
+        slot_width: 4e15,
+        stepover: 1e15,
+        ..params()
+    };
+    let slot = SlotPath::polyline(vec![[0.0, 0.0], [1e16, 0.0], [1e16, 1.0]]);
+    assert_eq!(
+        Trochoid::new(&p, &slot).unwrap_err(),
+        TrochoidError::SegmentBelowPrecision { index: 1 }
+    );
+    assert_eq!(
+        generate_trochoidal(&p, &slot, &TrochoidOptions::default()).unwrap_err(),
+        TrochoidError::SegmentBelowPrecision { index: 1 }
+    );
+    assert!(
+        TrochoidError::SegmentBelowPrecision { index: 1 }
+            .to_string()
+            .contains("segment 1")
+    );
+}

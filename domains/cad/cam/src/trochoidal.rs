@@ -193,6 +193,7 @@ pub enum TrochoidError {
     TooFewSegments { got: u32, min: u32 },
     TooFewPoints { got: usize },
     ZeroLengthSegment { index: usize },
+    SegmentBelowPrecision { index: usize },
     InvalidArcTolerance { tolerance: f64 },
     InvalidEngagementCap { cap: f64 },
     EngagementExceeded { angle: f64, cap: f64 },
@@ -226,6 +227,10 @@ impl fmt::Display for TrochoidError {
             Self::ZeroLengthSegment { index } => {
                 write!(f, "slot centreline segment {index} has zero length")
             }
+            Self::SegmentBelowPrecision { index } => write!(
+                f,
+                "slot centreline segment {index} is too short to advance the cumulative length"
+            ),
             Self::InvalidArcTolerance { tolerance } => {
                 write!(f, "arc tolerance {tolerance} must be finite and positive")
             }
@@ -288,15 +293,26 @@ pub fn engagement_angle_at(tool_radius: f64, trochoid_radius: f64, advance: f64,
     // Tool centre relative to the previous loop centre (advance along +x).
     let w = [trochoid_radius * cb + advance, trochoid_radius * sb];
     let e = w[0].hypot(w[1]);
+    // Overflowed intermediates would otherwise satisfy `inf <= inf` below and
+    // silently report zero engagement.
+    if !(rho.is_finite() && e.is_finite()) {
+        return f64::NAN;
+    }
     if e + big_r <= rho {
         return 0.0;
     }
     let half = if e - big_r >= rho {
         PI
     } else {
-        ((rho * rho - e * e - big_r * big_r) / (2.0 * big_r * e))
-            .clamp(-1.0, 1.0)
-            .acos()
+        // Normalise before squaring so huge or tiny (but finite) inputs
+        // neither overflow nor underflow; the angle is scale-invariant.
+        let scale = rho.max(e);
+        let (p, q, r) = (rho / scale, e / scale, big_r / scale);
+        let cos_half = ((p - q) * (p + q) - r * r) / (2.0 * r * q);
+        if cos_half.is_nan() {
+            return f64::NAN;
+        }
+        cos_half.clamp(-1.0, 1.0).acos()
     };
     // Direction of `w` measured from the loop radial direction u = (cb, sb).
     let delta = (cb * w[1] - sb * w[0]).atan2(cb * w[0] + sb * w[1]);
@@ -317,8 +333,14 @@ pub fn engagement_angle(tool_radius: f64, trochoid_radius: f64, advance: f64) ->
     let step = TAU / ENGAGEMENT_GRID as f64;
     let mut best_j = 0usize;
     let mut best = f(0.0);
+    if best.is_nan() {
+        return f64::NAN;
+    }
     for j in 1..ENGAGEMENT_GRID {
         let v = f(step * j as f64);
+        if v.is_nan() {
+            return f64::NAN;
+        }
         if v > best {
             best = v;
             best_j = j;
@@ -333,6 +355,10 @@ pub fn engagement_angle(tool_radius: f64, trochoid_radius: f64, advance: f64) ->
     let mut f1 = f(x1);
     let mut f2 = f(x2);
     for _ in 0..ENGAGEMENT_REFINE_STEPS {
+        // `f64::max` would silently drop a `NaN`; propagate it instead.
+        if f1.is_nan() || f2.is_nan() {
+            return f64::NAN;
+        }
         best = best.max(f1).max(f2);
         if f1 < f2 {
             lo = x1;
@@ -347,6 +373,9 @@ pub fn engagement_angle(tool_radius: f64, trochoid_radius: f64, advance: f64) ->
             x1 = hi - inv_phi * (hi - lo);
             f1 = f(x1);
         }
+    }
+    if f1.is_nan() || f2.is_nan() {
+        return f64::NAN;
     }
     best.max(f1).max(f2)
 }
@@ -510,9 +539,14 @@ impl Trochoid {
             .saturating_sub(1)
             .min(segs - 1);
         let seg_len = self.cumulative[idx + 1] - self.cumulative[idx];
-        let f = ((s - self.cumulative[idx]) / seg_len).clamp(0.0, 1.0);
         let a = self.vertices[idx];
         let b = self.vertices[idx + 1];
+        // `validate_path` guarantees strictly increasing cumulative lengths;
+        // never divide by a non-positive length regardless.
+        if seg_len.is_nan() || seg_len <= 0.0 {
+            return a;
+        }
+        let f = ((s - self.cumulative[idx]) / seg_len).clamp(0.0, 1.0);
         [a[0] + f * (b[0] - a[0]), a[1] + f * (b[1] - a[1])]
     }
 
@@ -580,17 +614,28 @@ impl Trochoid {
     ///
     /// Loop advances are rounded up to a grid of `advance_per_rev * 2^-40`
     /// and each distinct value is evaluated once (in sorted order, so the
-    /// result is deterministic).
+    /// result is deterministic). Returns `NaN` if any advance or engagement
+    /// is not finite.
     pub fn max_radial_engagement(&self) -> f64 {
         let quantum = self.advance * (-40.0f64).exp2();
-        let keys: BTreeSet<u64> = self
-            .loop_advances()
+        let advances = self.loop_advances();
+        if advances.iter().any(|d| !d.is_finite()) {
+            return f64::NAN;
+        }
+        let keys: BTreeSet<u64> = advances
             .into_iter()
             .map(|d| (d / quantum).ceil() as u64)
             .collect();
-        keys.into_iter()
-            .map(|k| engagement_angle(self.tool_radius, self.radius, k as f64 * quantum))
-            .fold(0.0, f64::max)
+        let mut best = 0.0f64;
+        for k in keys {
+            let angle = engagement_angle(self.tool_radius, self.radius, k as f64 * quantum);
+            // `f64::max` would silently drop a `NaN`; propagate it instead.
+            if angle.is_nan() {
+                return f64::NAN;
+            }
+            best = best.max(angle);
+        }
+        best
     }
 
     /// Numerical estimate of [`Self::max_radial_engagement`]: for every
@@ -633,6 +678,11 @@ impl Trochoid {
     pub fn generate(&self, options: &TrochoidOptions) -> Result<TrochoidPath, TrochoidError> {
         validate_options(options)?;
         let max_engagement = self.max_radial_engagement();
+        if !max_engagement.is_finite() {
+            return Err(TrochoidError::NonFinite {
+                field: "radial engagement",
+            });
+        }
         if let Some(cap) = options.max_engagement
             && max_engagement > cap
         {
@@ -644,6 +694,11 @@ impl Trochoid {
 
         let count = self.point_count();
         let xy: Vec<[f64; 2]> = (0..count).map(|i| self.point_at_index(i)).collect();
+        if xy.iter().flatten().any(|v| !v.is_finite()) {
+            return Err(TrochoidError::NonFinite {
+                field: "generated point",
+            });
+        }
         let arcs = match options.arc_tolerance {
             Some(tol) => self.fit_arcs(&xy, tol),
             None => Vec::new(),
@@ -759,6 +814,11 @@ pub fn check_radial_engagement(
 ) -> Result<f64, TrochoidError> {
     validate_cap(cap)?;
     let angle = max_radial_engagement(params, path)?;
+    if !angle.is_finite() {
+        return Err(TrochoidError::NonFinite {
+            field: "radial engagement",
+        });
+    }
     if angle > cap {
         return Err(TrochoidError::EngagementExceeded { angle, cap });
     }
@@ -830,7 +890,18 @@ fn validate_path(points: &[[f64; 2]]) -> Result<ValidatedPath, TrochoidError> {
         if len <= MIN_SEGMENT_LENGTH {
             return Err(TrochoidError::ZeroLengthSegment { index });
         }
-        total += len;
+        let next = total + len;
+        if !next.is_finite() {
+            return Err(TrochoidError::NonFinite {
+                field: "centreline length",
+            });
+        }
+        // A segment too short to advance the running length in f64 would be
+        // skipped and divide by zero when evaluated; fail closed.
+        if next <= total {
+            return Err(TrochoidError::SegmentBelowPrecision { index });
+        }
+        total = next;
         cumulative.push(total);
     }
     Ok((points.to_vec(), cumulative))
