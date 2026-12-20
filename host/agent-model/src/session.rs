@@ -67,7 +67,21 @@ pub struct Part {
     pub label: Option<String>,
     /// Operation lineage (bounded).
     pub features: Vec<String>,
+    /// Feature provenance and construction recipe (selectors, mirror).
+    pub prov: crate::prov::Prov,
+    /// Process-unique id of this part revision (keys the features cache).
+    pub uid: u64,
 }
+
+static NEXT_UID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// A fresh part-revision id.
+pub fn next_part_uid() -> u64 {
+    NEXT_UID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Feature reports kept per session (part revisions, most recent last).
+pub const FEATURE_CACHE_SIZE: usize = 16;
 
 /// One committed eval in the DSL log.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -135,6 +149,8 @@ pub struct ModelSession {
     rev: u64,
     tx: TxLog,
     config: SessionConfig,
+    /// `inspect features` reports keyed by part revision uid.
+    feature_cache: std::cell::RefCell<Vec<(u64, JsonValue)>>,
 }
 
 impl Default for ModelSession {
@@ -158,7 +174,26 @@ impl ModelSession {
             rev: 0,
             tx: TxLog::new(config.max_undo, config.max_checkpoints),
             config,
+            feature_cache: std::cell::RefCell::new(Vec::new()),
         }
+    }
+
+    /// Cached features report for a part revision, computing it with `make` on a miss.
+    pub fn cached_features(
+        &self,
+        uid: u64,
+        make: impl FnOnce() -> Result<JsonValue, ModelError>,
+    ) -> Result<(JsonValue, bool), ModelError> {
+        if let Some((_, v)) = self.feature_cache.borrow().iter().find(|(u, _)| *u == uid) {
+            return Ok((v.clone(), true));
+        }
+        let v = make()?;
+        let mut c = self.feature_cache.borrow_mut();
+        if c.len() >= FEATURE_CACHE_SIZE {
+            c.remove(0);
+        }
+        c.push((uid, v.clone()));
+        Ok((v, false))
     }
 
     pub fn config(&self) -> SessionConfig {

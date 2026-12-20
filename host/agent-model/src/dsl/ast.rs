@@ -33,6 +33,10 @@ pub enum BinOp {
     Sub,
     Mul,
     Div,
+    /// `a & b` (selector intersection).
+    And,
+    /// `a | b` where `b` is not an operation call (selector union).
+    Or,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -59,6 +63,13 @@ pub enum ExprKind {
     Tuple(Vec<Expr>),
     List(Vec<Expr>),
     Neg(Box<Expr>),
+    /// `!a` (selector complement).
+    Not(Box<Expr>),
+    /// `a.name` or `a.name(args)` (selector refinement, e.g. `base.top`, `top.outer_rim`).
+    Member {
+        lhs: Box<Expr>,
+        call: Call,
+    },
     Bin {
         op: BinOp,
         lhs: Box<Expr>,
