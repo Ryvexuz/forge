@@ -3,6 +3,7 @@
 //! Geometry is the initial data layer; the remaining modules reserve the
 //! planned constraint, solver, analysis, and file-format boundaries.
 
+pub mod circle_tangents;
 pub mod constraint;
 pub mod diagnose;
 pub mod dof;
