@@ -4,6 +4,7 @@ pub mod buoyancy;
 mod cavity;
 pub mod config;
 pub mod diagnostics;
+pub mod dimensionless;
 pub mod lattice_boltzmann;
 pub mod multigrid;
 pub mod riemann_exact;
