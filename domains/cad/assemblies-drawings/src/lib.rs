@@ -11,6 +11,7 @@ pub mod math;
 pub mod regenerated;
 pub mod sheet_frame;
 pub mod solver;
+pub mod tolerance_stack;
 
 pub use assembly::{
     Assembly, BrepAnalyticSurface, BrepCurve3D, BrepMeshData, CoincidentAlignment, DistanceMode,
