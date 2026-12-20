@@ -16,4 +16,5 @@ pub mod script;
 pub mod semver;
 pub mod text;
 pub mod value;
+pub mod varint;
 pub mod watch;
