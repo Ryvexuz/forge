@@ -431,3 +431,84 @@ fn errors_display_and_are_std_errors() {
     assert!(e.to_string().contains("[0, 1]"));
     assert!(SlabError::NonFinite("time").to_string().contains("time"));
 }
+
+// Regression tests for HR-G2801: the root solver used to stop on an absolute
+// scaled residual of 1e-12, which ended the first-root search near ζ ≈ 7e-13
+// for tiny Bi (where the residual ≈ ζ) and stopped ~7e-13 short of (k + ½)π
+// for huge Bi.
+
+#[test]
+fn tiny_biot_first_root_is_sqrt_biot_to_full_precision() {
+    for bi in [
+        1e-16,
+        1e-22,
+        1e-24,
+        1e-25,
+        1e-30,
+        1e-50,
+        1e-100,
+        1e-200,
+        1e-300,
+        f64::MIN_POSITIVE,
+        f64::from_bits(1), // smallest subnormal
+    ] {
+        let z = eigenvalues(bi, 1).unwrap()[0];
+        // ζ1 = √Bi (1 - Bi/6 + O(Bi²)); the correction is below f64 resolution here.
+        let expected = bi.sqrt();
+        let rel = ((z - expected) / expected).abs();
+        assert!(
+            rel <= 4.0 * f64::EPSILON,
+            "Bi={bi:e}: ζ1={z:e}, √Bi={expected:e}, rel={rel:e}"
+        );
+    }
+}
+
+#[test]
+fn tiny_biot_lumped_decay_at_unit_biot_fourier_product() {
+    // At Bi·Fo = 1 the exact solution is θ* = C1·exp(-ζ1²/Bi)·cos(ζ1 x*) plus
+    // terms of order Bi·exp(-π²/Bi); for Bi ≤ 1e-16 this is e⁻¹ to f64 precision.
+    let e_inv = (-1.0f64).exp();
+    for bi in [1e-16, 1e-22, 1e-24, 1e-25, 1e-30, 1e-50, 1e-100] {
+        let p = unit_slab(bi);
+        let t = 1.0 / bi;
+        for x in [0.0, 0.5, 1.0] {
+            let th = theta_star(&p, x, t, 5).unwrap();
+            assert!(
+                (th - e_inv).abs() < 1e-12,
+                "Bi={bi:e}, x*={x}: θ*={th}, want {e_inv}"
+            );
+        }
+        let q = energy_fraction(&p, t, 5).unwrap();
+        assert!(
+            (q - (1.0 - e_inv)).abs() < 1e-12,
+            "Bi={bi:e}: Q/Q0={q}, want {}",
+            1.0 - e_inv
+        );
+    }
+}
+
+#[test]
+fn huge_biot_roots_resolve_to_ulps_of_half_odd_multiples_of_pi() {
+    for bi in [1e15, 1e16, 1e18, 1e20, 1e50, 1e300] {
+        let zs = eigenvalues(bi, 11).unwrap();
+        for (k, &z) in zs.iter().enumerate() {
+            let limit = (k as f64 + 0.5) * PI;
+            // ζ tan ζ = Bi with ζ = limit - δ gives δ ≈ limit / Bi.
+            let expected = limit - limit / bi;
+            let err = (z - expected).abs();
+            assert!(
+                err <= 4.0 * f64::EPSILON * limit,
+                "Bi={bi:e}, k={k}: ζ={z}, want {expected}, err={err:e}"
+            );
+        }
+    }
+}
+
+#[test]
+fn huge_biot_surface_temperature_is_at_fluid_temperature() {
+    // For Bi → ∞ the surface sits at T_inf: θ*(1, Fo) = O(1/Bi).
+    for bi in [1e15, 1e16, 1e20, 1e50] {
+        let th = theta_star(&unit_slab(bi), 1.0, 0.5, TERMS).unwrap();
+        assert!(th < 1e-14, "Bi={bi:e}: surface θ*={th:e}");
+    }
+}

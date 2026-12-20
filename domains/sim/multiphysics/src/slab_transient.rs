@@ -22,8 +22,10 @@
 
 use std::f64::consts::{FRAC_PI_2, PI};
 
-/// Target for the scaled residual `(ζ sin ζ - Bi cos ζ) / (ζ + Bi)`.
-const ROOT_RESIDUAL_TOL: f64 = 1e-12;
+/// Relative bracket width at which a root counts as converged: a few ulps of
+/// the root itself, so tiny roots (`ζ1 ≈ √Bi` for `Bi → 0`) and roots that sit
+/// within ulps of `(k + ½)π` (`Bi → ∞`) are both resolved to full precision.
+const ROOT_REL_TOL: f64 = 4.0 * f64::EPSILON;
 /// Hard cap on solver iterations per root (bisection alone needs < 1100 steps
 /// to exhaust every representable value in a bracket of width π/2).
 const ROOT_MAX_ITER: usize = 2000;
@@ -119,12 +121,15 @@ pub fn fourier(p: &SlabParams, t: f64) -> Result<f64, SlabError> {
 /// Root `k` (1-based) lies in `((k-1)π, (k-1)π + π/2)`. Each root is found by
 /// Newton iteration on `f(ζ) = ζ sin ζ - Bi cos ζ` safeguarded by a sign
 /// bracket: any Newton step that leaves the bracket is replaced by bisection.
-/// Convergence is judged on the scaled residual `r(ζ) = f(ζ) / (ζ + Bi)`,
-/// whose slope at the root is of order one for every `Bi` and every root
-/// index (the raw `f` has slope ~`max(ζ, Bi)`, so its absolute residual is
-/// limited by `f64` spacing rather than by the solver). Iteration stops when
-/// `|r| < 1e-12` or the bracket can no longer shrink in `f64` (the root is
-/// then the nearest representable value).
+/// Newton runs on the scaled residual `r(ζ) = f(ζ) / (ζ + Bi)`, which keeps
+/// the root and sign pattern of `f`. For the first root the upper bracket end
+/// is tightened to `min(√Bi, π/2)`, since `tan ζ > ζ` on `(0, π/2)` gives
+/// `ζ1 ≤ √Bi`. There is no absolute residual exit (an absolute tolerance on
+/// `r` stops orders of magnitude short of the root when `ζ1` or the distance
+/// to `(k + ½)π` is below it). Iteration stops only when `r` is exactly zero,
+/// when the bracket width falls to a few ulps of the root (relative
+/// convergence), or when the bracket can no longer shrink in `f64`; the root
+/// is then within a few representable values of the exact one.
 pub fn eigenvalues(bi: f64, n: usize) -> Result<Vec<f64>, SlabError> {
     positive_finite(bi, "biot")?;
     if n == 0 {
@@ -133,7 +138,13 @@ pub fn eigenvalues(bi: f64, n: usize) -> Result<Vec<f64>, SlabError> {
     let mut roots = Vec::with_capacity(n);
     for k in 0..n {
         let lo = k as f64 * PI;
-        let root = solve_root(bi, lo, lo + FRAC_PI_2);
+        // ζ tan ζ ≥ ζ² on [0, π/2), so the first root satisfies ζ1 ≤ √Bi.
+        let hi = if k == 0 {
+            bi.sqrt().min(FRAC_PI_2)
+        } else {
+            lo + FRAC_PI_2
+        };
+        let root = solve_root(bi, lo, hi);
         if !root.is_finite() {
             return Err(SlabError::NonFinite("eigenvalue"));
         }
@@ -149,15 +160,22 @@ fn solve_root(bi: f64, lo_end: f64, hi_end: f64) -> f64 {
     let s = if lo_end.cos() >= 0.0 { 1.0 } else { -1.0 };
     // Scaling by the positive constant-sign factor `1/(ζ + Bi)` keeps the
     // root and sign pattern; Newton uses the derivative of the scaled form.
-    let f = |z: f64| z * z.sin() - bi * z.cos();
-    let df = |z: f64| (1.0 + bi) * z.sin() + z * z.cos();
-    let g = |z: f64| s * f(z) / (z + bi);
-    let dg = |z: f64| s * (df(z) * (z + bi) - f(z)) / ((z + bi) * (z + bi));
+    // The weights are divided out before multiplying by sin/cos so that tiny
+    // first roots (`ζ1 ≈ √Bi`, e.g. 1e-160) never form underflowing `ζ²`,
+    // `Bi·cos ζ` or `(ζ + Bi)²` products.
+    let r = |z: f64| (z / (z + bi)) * z.sin() - (bi / (z + bi)) * z.cos();
+    let g = |z: f64| s * r(z);
+    // d/dζ [f/(ζ+Bi)] = f'/(ζ+Bi) - f/(ζ+Bi)², with f' = (1+Bi) sin ζ + ζ cos ζ.
+    let dg = |z: f64| {
+        let w = z + bi;
+        s * (((1.0 + bi) / w) * z.sin() + (z / w) * z.cos() - r(z) / w)
+    };
 
     let mut lo = lo_end;
     let mut hi = hi_end;
     if g(hi) <= 0.0 {
-        // Root is closer to (2k-1)π/2 than the f64 grid can resolve.
+        // Root is closer to the bracket end ((2k-1)π/2, or √Bi for the first
+        // root) than the f64 grid can resolve.
         return hi;
     }
     if g(lo) >= 0.0 {
@@ -167,13 +185,17 @@ fn solve_root(bi: f64, lo_end: f64, hi_end: f64) -> f64 {
     let mut z = 0.5 * (lo + hi);
     for _ in 0..ROOT_MAX_ITER {
         let gz = g(z);
-        if gz.abs() < ROOT_RESIDUAL_TOL {
+        if gz == 0.0 {
             return z;
         }
         if gz < 0.0 {
             lo = z;
         } else {
             hi = z;
+        }
+        if hi - lo <= ROOT_REL_TOL * hi.abs() {
+            // Relative bracket convergence: both ends within ulps of the root.
+            return if g(lo).abs() <= g(hi).abs() { lo } else { hi };
         }
         let d = dg(z);
         let newton = if d.is_finite() && d != 0.0 {
