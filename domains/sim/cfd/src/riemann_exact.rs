@@ -184,12 +184,15 @@ fn pressure_function(p: f64, k: &GasState, a_k: f64, c: &GammaConsts) -> (f64, f
         let df = ratio.powf(-c.g2) / (k.rho * a_k);
         (f, df)
     } else {
-        // Shock branch.
+        // Shock branch. `p` is factored out of `p + b` so the sum cannot
+        // overflow near `f64::MAX`: here `p > k.p > 0` and `0 < g6 < 1`, so
+        // `b / p` lies in `(0, 1)` and `denom` in `(1, 2)`.
         let a = c.g5 / k.rho;
         let b = c.g6 * k.p;
-        let q = (a / (p + b)).sqrt();
+        let denom = 1.0 + b / p;
+        let q = (a / denom).sqrt() / p.sqrt();
         let f = (p - k.p) * q;
-        let df = q * (1.0 - 0.5 * (p - k.p) / (b + p));
+        let df = q * (1.0 - 0.5 * (1.0 - k.p / p) / denom);
         (f, df)
     }
 }
@@ -560,6 +563,34 @@ impl RiemannSolution {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shock_branch_stays_finite_when_p_plus_b_overflows() {
+        let gamma = 1.4;
+        let c = GammaConsts::new(gamma);
+        let k = GasState::new(1.0, 0.0, 1.2e308);
+        let a_k = k.sound_speed(gamma);
+        let p = 1.7328e308;
+        assert!((p + c.g6 * k.p).is_infinite(), "probe must overflow p + b");
+        let (f, df) = pressure_function(p, &k, a_k, &c);
+        assert!(f.is_finite() && f > 0.0, "f {f:e}");
+        assert!(df.is_finite() && df > 0.0, "df {df:e}");
+        // Compare with the algebraically identical form evaluated at a
+        // scale where nothing overflows: f(s p; s pk) = sqrt(s) f(p; pk).
+        let s = 1e-300;
+        let ks = GasState::new(k.rho, k.u, k.p * s);
+        let (fs, dfs) = pressure_function(p * s, &ks, ks.sound_speed(gamma), &c);
+        assert!(
+            (f - fs / s.sqrt()).abs() <= 1e-14 * f,
+            "{f:e} vs {:e}",
+            fs / s.sqrt()
+        );
+        assert!(
+            (df - dfs * s.sqrt()).abs() <= 1e-14 * df,
+            "{df:e} vs {:e}",
+            dfs * s.sqrt()
+        );
+    }
 
     #[test]
     fn midpoint_does_not_overflow_near_f64_max() {

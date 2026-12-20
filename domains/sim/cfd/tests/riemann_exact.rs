@@ -584,3 +584,72 @@ fn newton_does_not_falsely_converge_when_iterate_sum_overflows() {
     assert_symmetric_collision_root(1.0, 0.9e154, 1e307);
     assert_symmetric_collision_root(1.0, 1.0e154, 1.0);
 }
+
+// ---------------------------------------------------------------------------
+// HR-G2402-R2 regressions: shock-branch `p + b` overflow in `f_K(p)`.
+// ---------------------------------------------------------------------------
+
+/// Toro's `f_K(p)` evaluated with `p` factored out of `p + b`, so it stays
+/// finite for `p` close to `f64::MAX`.
+fn overflow_safe_f(p: f64, k: GasState, gamma: f64) -> f64 {
+    if p <= k.p {
+        let a_k = k.sound_speed(gamma);
+        2.0 * a_k / (gamma - 1.0) * ((p / k.p).powf((gamma - 1.0) / (2.0 * gamma)) - 1.0)
+    } else {
+        let a = 2.0 / ((gamma + 1.0) * k.rho);
+        let b_over_p = (gamma - 1.0) / (gamma + 1.0) * k.p / p;
+        (p - k.p) * (a / (1.0 + b_over_p)).sqrt() / p.sqrt()
+    }
+}
+
+fn assert_near_max_root(
+    gamma: f64,
+    left: (f64, f64, f64),
+    right: (f64, f64, f64),
+    p_ref: f64,
+    u_ref: f64,
+) {
+    let l = GasState::new(left.0, left.1, left.2);
+    let r = GasState::new(right.0, right.1, right.2);
+    let sol = RiemannProblem::new(l, r, gamma)
+        .expect("valid problem")
+        .solve()
+        .expect("solvable problem");
+    let s = sol.star();
+    assert!(s.p_star.is_finite(), "p* {:e}", s.p_star);
+    assert_rel(s.p_star, p_ref, 1e-5, "p* near f64::MAX");
+    assert_rel(s.u_star, u_ref, 1e-3, "u* near f64::MAX");
+    let du = r.u - l.u;
+    let residual = overflow_safe_f(s.p_star, l, gamma) + overflow_safe_f(s.p_star, r, gamma) + du;
+    assert!(
+        residual.abs() <= 1e-12 * du.abs(),
+        "f_L + f_R + du residual {residual:e} vs du {du:e}"
+    );
+    let u_check = 0.5 * (l.u + r.u)
+        + 0.5 * (overflow_safe_f(s.p_star, r, gamma) - overflow_safe_f(s.p_star, l, gamma));
+    assert_rel(s.u_star, u_check, 1e-10, "u* consistent with f_K(p*)");
+}
+
+#[test]
+fn shock_branch_does_not_collapse_when_p_plus_b_overflows_gamma_1_4() {
+    // Previously returned Ok with p* = 1.7328e308 (+36%) and u* = -4.8e138.
+    assert_near_max_root(
+        1.4,
+        (1.0, 0.0, 1.2e308),
+        (10.0, -3.8e153, 1e10),
+        1.27229e308,
+        -5.439e152,
+    );
+}
+
+#[test]
+fn shock_branch_does_not_collapse_when_p_plus_b_overflows_gamma_5_3() {
+    // Previously returned Ok with p* = 1.7500e308 (+51%) and u* = +1.9e138.
+    assert_near_max_root(
+        5.0 / 3.0,
+        (1.0, 0.0, 1.067829642e308),
+        (10.0, -3.622844186547354e153, 1e10),
+        1.16061e308,
+        -6.725e152,
+    );
+}
