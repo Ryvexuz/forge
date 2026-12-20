@@ -6,6 +6,7 @@ pub mod ai;
 pub mod ai_params;
 pub mod elo_rating;
 pub mod ghost_delta;
+pub mod knockout_bracket;
 pub mod lap_timer;
 pub mod menu;
 pub mod net;
