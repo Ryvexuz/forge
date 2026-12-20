@@ -593,6 +593,100 @@ fn extreme_magnitudes_do_not_overflow() {
     );
 }
 
+/// Corner tetrahedron `{lo, lo + span·e_x, lo + span·e_y, lo + span·e_z}` given as
+/// `[lo, far]` per vertex coordinate.
+fn corner_tet(lo: f64, far: f64) -> Vec<[f64; 3]> {
+    vec![[lo, lo, lo], [far, lo, lo], [lo, far, lo], [lo, lo, far]]
+}
+
+/// HR-G2806: queries on hulls whose span exceeds `f64::MAX` stay finite where the true value
+/// is finite, saturate (never NaN) where it is not, and `contains` rejects far-outside points.
+#[test]
+fn queries_on_hulls_spanning_more_than_f64_max() {
+    for (lo, far) in [(-1e308, 1e308), (f64::MIN, f64::MAX)] {
+        let points = corner_tet(lo, far);
+        let hull = convex_hull(&points).unwrap();
+        assert_eq!(hull.vertices.len(), 4);
+        assert_eq!(hull.faces.len(), 4);
+        assert_edge_manifold(&hull);
+
+        // True values exceed f64::MAX: +inf, not NaN.
+        assert_eq!(hull.volume(), f64::INFINITY);
+        assert_eq!(hull.surface_area(), f64::INFINITY);
+
+        // Centroid = lo + span / 4 per axis = 0.75·lo + 0.25·far.
+        let expected = lo * 0.75 + far * 0.25;
+        let c = hull.centroid();
+        for k in 0..3 {
+            assert!(close(c[k], expected, 1e-12 * expected.abs()), "{c:?}");
+        }
+        assert!(hull.contains(c, 0.0));
+        for v in &points {
+            assert!(hull.contains(*v, 0.0));
+        }
+
+        // Outside the slanted face x + y + z <= 2·lo + far.
+        assert!(!hull.contains([0.0; 3], 0.0));
+        assert!(!hull.contains([far; 3], 0.0));
+        assert!(!hull.contains([far * 0.5, far * 0.5, 0.0], 0.0));
+        let tol = tolerance(&points).unwrap();
+        assert!(!hull.contains([0.0; 3], tol));
+    }
+
+    // Finite huge volume is still evaluated accurately: span 2e102, volume (2e102)^3 / 6.
+    let hull = convex_hull(&corner_tet(-1e102, 1e102)).unwrap();
+    assert!(close(hull.volume(), 8e306 / 6.0, 1e-12 * 8e306));
+    assert!(close(
+        hull.surface_area(),
+        (1.5 + 0.5 * 3f64.sqrt()) * 4e204,
+        1e-12 * 4e204
+    ));
+}
+
+/// HR-G2806: hull values with a subnormal extent (not produced by `convex_hull`, but valid
+/// `Hull` data) give finite results and a fail-closed `contains`.
+#[test]
+fn queries_on_subnormal_extent_hulls_stay_finite() {
+    let unit = convex_hull(&corner_tet(0.0, 1.0)).unwrap();
+    let tiny = Hull {
+        vertices: unit
+            .vertices
+            .iter()
+            .map(|v| v.map(|c| c * 1e-310))
+            .collect(),
+        faces: unit.faces.clone(),
+    };
+    let volume = tiny.volume();
+    assert!(volume.is_finite() && volume >= 0.0, "{volume}");
+    let area = tiny.surface_area();
+    assert!(area.is_finite() && area >= 0.0, "{area}");
+
+    let c = tiny.centroid();
+    for k in 0..3 {
+        assert!(close(c[k], 0.25e-310, 1e-323), "{c:?}");
+    }
+    assert!(tiny.contains(c, 0.0));
+    for v in &tiny.vertices {
+        assert!(tiny.contains(*v, 0.0));
+    }
+    assert!(!tiny.contains([1.0; 3], 0.0));
+    assert!(!tiny.contains([1e-310; 3], 0.0));
+    assert!(!tiny.contains([-1e-310, 0.0, 0.0], 0.0));
+    assert!(!tiny.contains([1e300, 0.0, 0.0], 1.0));
+    assert!(tiny.contains([1e300, 0.0, 0.0], 2e300));
+}
+
+/// HR-G2806: `tolerance` stays `1e-10 · diag` for bounding boxes wider than `f64::MAX`.
+#[test]
+fn tolerance_does_not_overflow_on_huge_boxes() {
+    let t = tolerance(&cube_corners(-1e308, 1e308)).unwrap();
+    let expected = 1e-10 * 3f64.sqrt() * 2.0 * 1e100 * 1e208;
+    assert!(close(t, expected, 1e-12 * expected), "{t}");
+    let t = tolerance(&cube_corners(f64::MIN, f64::MAX)).unwrap();
+    let expected = 1e-10 * 3f64.sqrt() * 2.0 * f64::MAX;
+    assert!(close(t, expected, 1e-12 * expected), "{t}");
+}
+
 #[test]
 fn queries_on_malformed_hulls_do_not_panic() {
     let bad = Hull {

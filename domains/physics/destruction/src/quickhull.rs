@@ -192,9 +192,9 @@ impl Frame {
 
     /// Tolerance in input units: `RELATIVE_EPSILON · diag + ABSOLUTE_EPSILON`.
     fn tolerance(&self) -> f64 {
-        // diag = diag_n · (largest half-extent) = diag_n · 2 · half_scale.
-        let diag = self.diag_n * 2.0 * self.half_scale;
-        (RELATIVE_EPSILON * diag + ABSOLUTE_EPSILON).min(f64::MAX)
+        // diag = diag_n · (largest half-extent) = diag_n · 2 · half_scale. The relative factor
+        // is applied before `half_scale` so that no intermediate overflows for finite input.
+        (RELATIVE_EPSILON * (self.diag_n * 2.0)) * self.half_scale + ABSOLUTE_EPSILON
     }
 }
 
@@ -904,65 +904,141 @@ pub fn convex_hull(points: &[[f64; 3]]) -> Result<Hull, HullError> {
 // Hull queries
 // ---------------------------------------------------------------------------
 
+/// `2^600`: lifts hulls with a subnormal extent into the normal range without rounding.
+const TINY_PRESCALE: f64 = f64::from_bits((1023 + 600) << 52);
+
+/// Uniform map from hull coordinates into a local frame centred on the vertex bounding box with
+/// largest half-extent one: `local = (pre·v / 2 − centre_half) / half_scale`. Like [`Frame`] it
+/// halves before combining, so no intermediate overflows for finite vertices, and it lifts
+/// subnormal extents by an exact power of two so that `half_scale` is always normal.
+struct QueryFrame {
+    /// Exact power-of-two prescale (one unless the extent is subnormal).
+    pre: f64,
+    /// Half of the (prescaled) bounding-box centre.
+    centre_half: [f64; 3],
+    /// Half of the largest (prescaled) bounding-box half-extent; normal and finite.
+    half_scale: f64,
+}
+
+impl QueryFrame {
+    fn new(vertices: &[[f64; 3]]) -> QueryFrame {
+        let identity = QueryFrame {
+            pre: 1.0,
+            centre_half: [0.0; 3],
+            half_scale: 0.5,
+        };
+        let Some(first) = vertices.first().copied() else {
+            return identity;
+        };
+        let (mut lo, mut hi) = (first, first);
+        for v in vertices {
+            for (k, &c) in v.iter().enumerate() {
+                lo[k] = lo[k].min(c);
+                hi[k] = hi[k].max(c);
+            }
+        }
+        let frame = |pre: f64| {
+            let (lo, hi) = (scale(lo, pre), scale(hi, pre));
+            let centre_half: [f64; 3] = std::array::from_fn(|k| lo[k] * 0.25 + hi[k] * 0.25);
+            let half_scale = (0..3)
+                .map(|k| hi[k] * 0.25 - lo[k] * 0.25)
+                .fold(0.0_f64, f64::max);
+            QueryFrame {
+                pre,
+                centre_half,
+                half_scale,
+            }
+        };
+        let f = frame(1.0);
+        if f.half_scale >= f64::MIN_POSITIVE && f.half_scale.is_finite() {
+            return f;
+        }
+        if f.half_scale > 0.0 && f.half_scale.is_finite() {
+            // Subnormal extent: the coordinates along the widest axis are below 2^-967, so the
+            // lift is exact there. A flat hull far from the origin along a zero-extent axis
+            // would overflow; it keeps unit prescale with the smallest normal scale instead.
+            let lifted = frame(TINY_PRESCALE);
+            if lifted.centre_half.iter().all(|c| c.is_finite()) {
+                return lifted;
+            }
+            return QueryFrame {
+                half_scale: f64::MIN_POSITIVE,
+                ..f
+            };
+        }
+        // All vertices coincide (or the hull is malformed): map them onto the local origin.
+        QueryFrame {
+            half_scale: 0.5,
+            ..f
+        }
+    }
+
+    fn to_local(&self, v: [f64; 3]) -> [f64; 3] {
+        std::array::from_fn(|k| ((v[k] * self.pre) * 0.5 - self.centre_half[k]) / self.half_scale)
+    }
+
+    fn to_world(&self, l: [f64; 3]) -> [f64; 3] {
+        std::array::from_fn(|k| (l[k] * self.half_scale + self.centre_half[k]) * 2.0 / self.pre)
+    }
+
+    /// Converts a local quantity of the given length dimension (1: length, 2: area,
+    /// 3: volume) to input units. One length factor at a time, so the result over- or
+    /// underflows only if the true value does.
+    fn to_world_measure(&self, x: f64, dimension: u32) -> f64 {
+        let unit = 2.0 * self.half_scale;
+        (0..dimension).fold(x, |acc, _| acc * unit / self.pre)
+    }
+}
+
 impl Hull {
-    /// Reference point and length scale for queries: vertices are evaluated as
-    /// `(v - origin) / scale`, which keeps products of three coordinates representable for
-    /// hulls of any finite size.
-    fn query_frame(&self) -> ([f64; 3], f64) {
-        let origin = self.vertices.first().copied().unwrap_or([0.0; 3]);
-        let extent = self
-            .vertices
-            .iter()
-            .flat_map(|v| sub(*v, origin))
-            .map(f64::abs)
-            .fold(0.0_f64, f64::max);
-        let scale = if extent > 0.0 && extent.is_finite() {
-            extent
-        } else {
-            1.0
-        };
-        (origin, scale)
+    fn query_frame(&self) -> QueryFrame {
+        QueryFrame::new(&self.vertices)
     }
 
-    /// Face corners in query-frame coordinates; faces with out-of-range indices are skipped.
-    fn local_triangles(&self) -> impl Iterator<Item = [[f64; 3]; 3]> + '_ {
-        let (origin, s) = self.query_frame();
-        let local = move |i: u32| -> Option<[f64; 3]> {
-            let v = self.vertices.get(i as usize)?;
-            Some(scale(sub(*v, origin), 1.0 / s))
-        };
-        self.faces
-            .iter()
-            .filter_map(move |f| Some([local(f[0])?, local(f[1])?, local(f[2])?]))
+    /// Face corners in query-frame coordinates together with the first corner in input
+    /// coordinates; faces with out-of-range indices are skipped.
+    fn local_triangles<'a>(
+        &'a self,
+        frame: &'a QueryFrame,
+    ) -> impl Iterator<Item = ([[f64; 3]; 3], [f64; 3])> + 'a {
+        self.faces.iter().filter_map(move |f| {
+            let [a, b, c] = [f[0], f[1], f[2]].map(|i| self.vertices.get(i as usize).copied());
+            let (a, b, c) = (a?, b?, c?);
+            Some(([a, b, c].map(|v| frame.to_local(v)), a))
+        })
     }
 
-    /// Enclosed volume (positive for an outward-oriented closed mesh).
+    /// Enclosed volume (positive for an outward-oriented closed mesh). Saturates to infinity
+    /// when the true volume exceeds the `f64` range.
     pub fn volume(&self) -> f64 {
-        let (_, s) = self.query_frame();
+        let frame = self.query_frame();
         let six: f64 = self
-            .local_triangles()
-            .map(|[a, b, c]| dot(a, cross(b, c)))
+            .local_triangles(&frame)
+            .map(|([a, b, c], _)| dot(a, cross(b, c)))
             .sum();
-        six / 6.0 * s * s * s
+        frame.to_world_measure(six / 6.0, 3)
     }
 
-    /// Total face area.
+    /// Total face area. Saturates to infinity when the true area exceeds the `f64` range.
     pub fn surface_area(&self) -> f64 {
-        let (_, s) = self.query_frame();
+        let frame = self.query_frame();
         let area: f64 = self
-            .local_triangles()
-            .map(|[a, b, c]| 0.5 * norm(cross(sub(b, a), sub(c, a))))
+            .local_triangles(&frame)
+            .map(|([a, b, c], _)| 0.5 * norm(cross(sub(b, a), sub(c, a))))
             .sum();
-        area * s * s
+        frame.to_world_measure(area, 2)
     }
 
     /// Centroid of the enclosed solid. Falls back to the vertex mean when the volume is zero
     /// (and to the origin for an empty hull).
     pub fn centroid(&self) -> [f64; 3] {
-        let (origin, s) = self.query_frame();
+        if self.vertices.is_empty() {
+            return [0.0; 3];
+        }
+        let frame = self.query_frame();
         let mut six_vol = 0.0;
         let mut acc = [0.0; 3];
-        for [a, b, c] in self.local_triangles() {
+        for ([a, b, c], _) in self.local_triangles(&frame) {
             let w = dot(a, cross(b, c));
             six_vol += w;
             for (k, sum) in acc.iter_mut().enumerate() {
@@ -972,38 +1048,50 @@ impl Hull {
         let local = if six_vol != 0.0 && six_vol.is_finite() {
             // Tetrahedron (origin, a, b, c) has centroid (a + b + c) / 4 in local coordinates.
             scale(acc, 1.0 / (4.0 * six_vol))
-        } else if self.vertices.is_empty() {
-            return [0.0; 3];
         } else {
             let mut sum = [0.0; 3];
             for v in &self.vertices {
-                let u = scale(sub(*v, origin), 1.0 / s);
+                let u = frame.to_local(*v);
                 for (k, total) in sum.iter_mut().enumerate() {
                     *total += u[k];
                 }
             }
             scale(sum, 1.0 / self.vertices.len() as f64)
         };
-        std::array::from_fn(|k| origin[k] + local[k] * s)
+        frame.to_world(local)
     }
 
     /// Whether `p` lies inside the hull or within `tol` outside every face plane.
     ///
-    /// Returns `false` for an empty hull, a non-finite `p`, or a NaN `tol`. Zero-area faces are
-    /// ignored.
+    /// Returns `false` for an empty hull, a non-finite `p`, a NaN `tol`, or a face whose normal
+    /// cannot be evaluated. Zero-area faces are ignored.
     pub fn contains(&self, p: [f64; 3], tol: f64) -> bool {
         if self.faces.is_empty() || tol.is_nan() || p.iter().any(|c| !c.is_finite()) {
             return false;
         }
-        let (origin, s) = self.query_frame();
-        let lp = scale(sub(p, origin), 1.0 / s);
-        self.local_triangles().all(|[a, b, c]| {
+        let frame = self.query_frame();
+        let lp = frame.to_local(p);
+        let local_ok = lp.iter().all(|c| c.is_finite());
+        self.local_triangles(&frame).all(|([a, b, c], world_a)| {
             let n = cross(sub(b, a), sub(c, a));
             let len = norm(n);
-            if !(len > 0.0 && len.is_finite()) {
+            if len == 0.0 {
                 return true;
             }
-            dot(n, sub(lp, a)) / len * s <= tol
+            if !len.is_finite() {
+                return false;
+            }
+            if local_ok {
+                frame.to_world_measure(dot(n, sub(lp, a)) / len, 1) <= tol
+            } else {
+                // `p` is too far from the hull for the local frame: measure in input units,
+                // quartered so that the differences cannot overflow.
+                let u = scale(n, 1.0 / len);
+                let d4: f64 = (0..3)
+                    .map(|k| u[k] * (p[k] * 0.25 - world_a[k] * 0.25))
+                    .sum();
+                d4 <= tol * 0.25
+            }
         })
     }
 
