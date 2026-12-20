@@ -8,4 +8,5 @@ pub mod continuity;
 pub mod evidence;
 pub mod latency;
 pub mod ring;
+pub mod sample_convert;
 pub mod synthetic;
