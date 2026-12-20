@@ -6,6 +6,7 @@ pub use brush_engine;
 
 pub mod adjust;
 pub mod blend;
+pub mod connected_label;
 pub mod dither;
 pub mod gpu_compose;
 pub mod graph_bridge;
