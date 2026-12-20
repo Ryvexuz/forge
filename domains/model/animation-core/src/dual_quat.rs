@@ -151,6 +151,9 @@ impl Quat {
             return Err(DqError::NonFinite);
         }
         let len = dot3(axis, axis).sqrt();
+        if !len.is_finite() {
+            return Err(DqError::NonFinite);
+        }
         if len < NORM_EPSILON {
             return Err(DqError::ZeroNorm);
         }
@@ -369,7 +372,12 @@ impl DualQuat {
             return Err(DqError::NonFinite);
         }
         let real = q.normalize()?;
-        let dual = Quat::from_vector(t).product(real).scale(0.5);
+        // Halve before the product so translations near `f64::MAX` do not overflow needlessly.
+        let half_t = [0.5 * t[0], 0.5 * t[1], 0.5 * t[2]];
+        let dual = Quat::from_vector(half_t).product(real);
+        if !dual.is_finite() {
+            return Err(DqError::NonFinite);
+        }
         Ok(Self { real, dual })
     }
 
@@ -459,10 +467,14 @@ impl DualQuat {
         }
         let real_inv = self.real.conjugate().scale(1.0 / n2);
         let dual_inv = -real_inv.product(self.dual).product(real_inv);
-        Ok(Self {
+        let out = Self {
             real: real_inv,
             dual: dual_inv,
-        })
+        };
+        if !out.is_finite() {
+            return Err(DqError::NonFinite);
+        }
+        Ok(out)
     }
 
     /// Unit dual quaternion: unit real part and dual part orthogonal to it. Idempotent.
@@ -712,7 +724,9 @@ pub fn skin_vertices(
             });
         }
     }
-    for ((p, infl), dst) in rest.iter().zip(influences).zip(out.iter_mut()) {
+    // Blend and transform every vertex before writing, so a late failure leaves `out` untouched.
+    let mut skinned = Vec::with_capacity(rest.len());
+    for (p, infl) in rest.iter().zip(influences) {
         let sum: f64 = infl.iter().map(|&(_, w)| f64::from(w)).sum();
         let mut pivot: Option<Quat> = None;
         let mut acc = DualQuat::new(Quat::ZERO, Quat::ZERO);
@@ -730,7 +744,8 @@ pub fn skin_vertices(
             acc = acc.add(q.scale(sign * f64::from(w) / sum));
         }
         let blended = acc.normalize()?;
-        *dst = blended.transform_point(*p);
+        skinned.push(blended.transform_point(*p));
     }
+    out.copy_from_slice(&skinned);
     Ok(())
 }

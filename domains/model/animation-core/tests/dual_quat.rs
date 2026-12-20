@@ -599,3 +599,70 @@ fn deterministic_repeated_evaluation() {
     );
     assert_eq!(r1, r2);
 }
+
+// HR-G2204 regressions.
+
+#[test]
+fn from_axis_angle_rejects_overflowing_axis_length() {
+    assert_eq!(
+        Quat::from_axis_angle([1e200, 0.0, 0.0], PI),
+        Err(DqError::NonFinite)
+    );
+    assert_eq!(
+        Quat::from_axis_angle([f64::MAX, f64::MAX, 0.0], FRAC_PI_2),
+        Err(DqError::NonFinite)
+    );
+}
+
+#[test]
+fn from_rotation_translation_huge_translation_stays_finite() {
+    let q = Quat::from_axis_angle([0.0, 0.0, 1.0], FRAC_PI_2).unwrap();
+    let t = [1.5e308, 1.5e308, 0.0];
+    let dq = DualQuat::from_rotation_translation(q, t).unwrap();
+    assert!(dq.is_finite(), "{dq:?}");
+    let back = dq.translation();
+    for i in 0..3 {
+        assert!(
+            (back[i] - t[i]).abs() <= 1e-12 * 1.5e308,
+            "{back:?} vs {t:?}"
+        );
+    }
+
+    let m: Mat4 = [
+        [0.0, 1.0, 0.0, 0.0],
+        [-1.0, 0.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+        [1.5e308, 1.5e308, 0.0, 1.0],
+    ];
+    assert!(DualQuat::from_mat4(&m).unwrap().is_finite());
+}
+
+#[test]
+fn inverse_rejects_overflowing_dual_part() {
+    let dq = DualQuat::new(
+        Quat::new(1e-10, 0.0, 0.0, 0.0),
+        Quat::new(0.0, 1e290, 0.0, 0.0),
+    );
+    assert_eq!(dq.inverse(), Err(DqError::NonFinite));
+}
+
+#[test]
+fn skin_vertices_late_blend_failure_leaves_out_untouched() {
+    let joints = [
+        DualQuat::IDENTITY,
+        DualQuat::new(Quat::new(0.0, 1.0, 0.0, 0.0), Quat::ZERO),
+        DualQuat::new(Quat::new(0.0, -1.0, 0.0, 0.0), Quat::ZERO),
+    ];
+    let rest = [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]];
+    let influences = [
+        [(0, 1.0), (0, 0.0), (0, 0.0), (0, 0.0)],
+        [(0, 1e-13), (1, 1.0), (2, 1.0), (0, 0.0)],
+    ];
+    let sentinel = [[-7.0, -8.0, -9.0], [-10.0, -11.0, -12.0]];
+    let mut out = sentinel;
+    assert_eq!(
+        skin_vertices(&rest, &joints, &influences, &mut out),
+        Err(DqError::ZeroNorm)
+    );
+    assert_eq!(out, sentinel);
+}
