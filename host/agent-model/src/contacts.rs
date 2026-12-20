@@ -349,10 +349,12 @@ fn inset_inside(a: &PartGeom<'_>, b: &PartGeom<'_>, tol: f64) -> bool {
         let centroid = scale(add(add(t[0], t[1]), t[2]), 1.0 / 3.0);
         for side in [-1.0, 1.0] {
             let p = add(centroid, scale(nrm, side * depth / l));
+            // Cheapest test first: the distance scan stops early near `b`'s surface, while
+            // each winding number visits every triangle.
             if inside_box(p)
-                && winding(p, &a.tris) > 0.5
-                && winding(p, &b.tris) > 0.5
                 && dist_to_surface(p, &b.tris, tol) > tol
+                && winding(p, &b.tris) > 0.5
+                && winding(p, &a.tris) > 0.5
             {
                 return true;
             }

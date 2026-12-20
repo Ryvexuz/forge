@@ -460,11 +460,8 @@ pub fn lint_part(name: &str, part: &Part, t: &Topo, wall: Option<Wall>) -> Vec<F
     out
 }
 
-/// Sorts findings deterministically (severity, rule, position) and renders the payload.
-pub fn render(mut findings: Vec<Finding>) -> JsonValue {
-    if findings.is_empty() {
-        return json_obj(vec![("clean", JsonValue::Bool(true))]);
-    }
+/// Sorts findings deterministically: severity, rule, part, then position (z, y, x).
+pub fn sort_findings(findings: &mut [Finding]) {
     let sev = |s: &str| match s {
         "error" => 0,
         "warn" => 1,
@@ -482,6 +479,14 @@ pub fn render(mut findings: Vec<Finding>) -> JsonValue {
             q(p[0]),
         )
     });
+}
+
+/// Sorts findings deterministically (severity, rule, position) and renders the payload.
+pub fn render(mut findings: Vec<Finding>) -> JsonValue {
+    if findings.is_empty() {
+        return json_obj(vec![("clean", JsonValue::Bool(true))]);
+    }
+    sort_findings(&mut findings);
     let total = findings.len();
     let mut out = vec![
         ("clean", JsonValue::Bool(false)),

@@ -17,16 +17,18 @@ pub const USAGE: &str = "\
 Usage:
   forge-model eval [--no-strict] [--full] [--check-interference] [--brep-backend auto|occt|faceted]
                    [--out DIR] [--render] [FILE.fmodel | -]
-  forge-model inspect [--what part|history|kernel|features|lint|select|contacts|topics] [--part NAME]
-                      [--selector SEL] [--topic NAME] [--near-gap MM] [FILE.fmodel]
-  forge-model export --out DIR --format step|stl|dxf|png [--part NAME] [--name STEM]
+  forge-model inspect [--what part|history|kernel|features|lint|select|contacts|print|topics]
+                      [--part NAME] [--selector SEL] [--topic NAME] [--near-gap MM]
+                      [--overhang-deg DEG] [--min-wall MM] [--build-volume X,Y,Z] [FILE.fmodel]
+  forge-model export --out DIR --format step|stl|dxf|png|3mf [--part NAME|'*'] [--name STEM]
                      [--views front,top,right,iso] [--step-schema ap214|ap203|ap242] [FILE.fmodel | -]
   forge-model serve --mcp [--grant read_only|scene_mutate[,..]] [--out DIR] [--deny TOOL]... [--brep-backend ..]
 
 eval runs the script as one transaction and prints the spatial diff (JSON). With --out every
 part is exported to DIR (brep parts as .step, mesh parts as .stl); --render also writes the 4-view
 preview DIR/preview.png. export evaluates the script and writes one part (default: every part)
-in the given format. serve speaks MCP JSON-RPC on stdin/stdout; the default grant is read_only.";
+in the given format (3mf with --part '*': every part in one assembly.3mf). inspect --what print
+checks printability (watertight, overhangs, thin walls, bed contact, build volume). serve speaks MCP JSON-RPC on stdin/stdout; the default grant is read_only.";
 
 #[derive(Debug, Default)]
 struct Opts {
@@ -45,6 +47,9 @@ struct Opts {
     render: bool,
     check_interference: bool,
     near_gap: Option<f64>,
+    overhang_deg: Option<f64>,
+    min_wall: Option<f64>,
+    build_volume: Option<[f64; 3]>,
     format: Option<String>,
     name: Option<String>,
     views: Option<Vec<String>>,
@@ -79,6 +84,33 @@ fn parse_opts(args: &[String]) -> Result<Opts, String> {
                         .filter(|x| x.is_finite())
                         .ok_or_else(|| format!("--near-gap expects a number, not {v}"))?,
                 );
+                i += 1;
+            }
+            "--overhang-deg" | "--min-wall" => {
+                let v = value(i, a)?;
+                let x = v
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|x| x.is_finite())
+                    .ok_or_else(|| format!("{a} expects a number, not {v}"))?;
+                if a == "--overhang-deg" {
+                    o.overhang_deg = Some(x);
+                } else {
+                    o.min_wall = Some(x);
+                }
+                i += 1;
+            }
+            "--build-volume" => {
+                let v = value(i, a)?;
+                let xs: Vec<f64> = v
+                    .split(',')
+                    .map(|p| p.trim().parse::<f64>().ok().filter(|x| x.is_finite()))
+                    .collect::<Option<_>>()
+                    .ok_or_else(|| format!("--build-volume expects X,Y,Z in mm, not {v}"))?;
+                let [x, y, z] = xs[..] else {
+                    return Err(format!("--build-volume expects X,Y,Z in mm, not {v}"));
+                };
+                o.build_volume = Some([x, y, z]);
                 i += 1;
             }
             "--format" => {
@@ -308,6 +340,9 @@ fn cmd_inspect(opts: &Opts, config: SessionConfig) -> i32 {
         selector: opts.selector.clone(),
         full: opts.full,
         near_gap: opts.near_gap,
+        overhang_deg: opts.overhang_deg,
+        min_wall_mm: opts.min_wall,
+        build_volume_mm: opts.build_volume,
     };
     match inspect(&session, &req) {
         Ok(v) => {
