@@ -10,6 +10,7 @@ pub mod lap_timer;
 pub mod menu;
 pub mod net;
 pub mod race;
+pub mod race_points;
 pub mod save;
 pub mod sectors;
 pub mod settings;
