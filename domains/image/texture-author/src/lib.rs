@@ -1,5 +1,6 @@
 //! Node 3.8: Texture painting, layered smart-material wear authoring, and high-to-low baking.
 
+pub mod atlas_pack;
 pub mod bake;
 pub mod character_maps;
 pub mod config;
