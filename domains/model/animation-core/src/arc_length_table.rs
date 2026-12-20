@@ -37,10 +37,23 @@ const RANGE_SLACK: f64 = 1e-12;
 /// Relative tolerance for adaptive interval integration in [`ArcLengthTable`].
 const ADAPTIVE_REL_TOL: f64 = 1e-13;
 
-/// Maximum bisection depth of adaptive interval integration. Refinement only
-/// recurses where the panel estimate has not converged (cusps, tight bends),
-/// so the cost stays proportional to the depth rather than `2^depth`.
+/// Absolute convergence floor of adaptive integration, as a multiple of
+/// `speed_bound · width` (see [`CubicBezier3::speed_bound`]). Evaluating
+/// `|B'(t)|` rounds with an absolute error of a few `f64::EPSILON ·
+/// speed_bound`, so where the speed is tiny (between close cusps, near-cusp
+/// bends) the relative test alone can never pass and every sub-panel would
+/// recurse. `64 · EPSILON` sits well above that noise and below
+/// [`ADAPTIVE_REL_TOL`] times any non-negligible piece.
+const ADAPTIVE_ABS_FLOOR: f64 = 64.0 * f64::EPSILON;
+
+/// Maximum bisection depth of adaptive interval integration.
 const ADAPTIVE_MAX_DEPTH: u32 = 24;
+
+/// Maximum number of panel bisections per adaptively integrated piece.
+/// Refinement only recurses where the estimate has not converged (cusps,
+/// tight bends), which normally takes a few bisections per level; this cap
+/// bounds the worst case so it can never approach `2^ADAPTIVE_MAX_DEPTH`.
+const ADAPTIVE_MAX_SPLITS: u32 = 4096;
 
 /// Maximum safeguarded Newton iterations in [`ArcLengthTable::t_at_distance`].
 const MAX_NEWTON_STEPS: usize = 8;
@@ -233,30 +246,68 @@ impl CubicBezier3 {
         sum + self.adaptive_length(lo, b)
     }
 
-    /// Arc length between `a <= b` with adaptive 5-point Gauss-Legendre: a
-    /// panel is split in half until the two halves agree with the whole to
-    /// [`ADAPTIVE_REL_TOL`] (relative to `scale`) or [`ADAPTIVE_MAX_DEPTH`] is
-    /// reached. The split points depend only on `a`, `b` and the curve, so
-    /// results are deterministic.
-    fn adaptive_length(&self, a: f64, b: f64) -> f64 {
-        let whole = self.gauss_panel(a, b);
-        self.adaptive_step(a, b, whole, ADAPTIVE_MAX_DEPTH)
+    /// Upper bound on `|B'(t)|` for `t` in `[0, 1]`: `B'` is a convex
+    /// combination of `3 (p[i+1] - p[i])`, so its norm is at most
+    /// `3 · max |p[i+1] - p[i]|`.
+    fn speed_bound(&self) -> f64 {
+        (0..3)
+            .map(|i| {
+                let d = [
+                    self.p[i + 1][0] - self.p[i][0],
+                    self.p[i + 1][1] - self.p[i][1],
+                    self.p[i + 1][2] - self.p[i][2],
+                ];
+                3.0 * norm(d)
+            })
+            .fold(0.0, f64::max)
     }
 
-    fn adaptive_step(&self, a: f64, b: f64, whole: f64, depth: u32) -> f64 {
+    /// Arc length between `a <= b` with adaptive 5-point Gauss-Legendre: a
+    /// panel is split in half until the two halves agree with the whole to
+    /// [`ADAPTIVE_REL_TOL`] relative to the panel length, or to
+    /// [`ADAPTIVE_ABS_FLOOR`] relative to `speed_bound · width` (the speed
+    /// rounding noise), or until [`ADAPTIVE_MAX_DEPTH`] or
+    /// [`ADAPTIVE_MAX_SPLITS`] is reached. The split points depend only on
+    /// `a`, `b` and the curve, so results are deterministic.
+    fn adaptive_length(&self, a: f64, b: f64) -> f64 {
+        self.adaptive_length_counted(a, b).0
+    }
+
+    /// [`Self::adaptive_length`] plus the number of bisections it performed.
+    fn adaptive_length_counted(&self, a: f64, b: f64) -> (f64, u32) {
+        let whole = self.gauss_panel(a, b);
+        let mut budget = ADAPTIVE_MAX_SPLITS;
+        let floor = ADAPTIVE_ABS_FLOOR * self.speed_bound();
+        let len = self.adaptive_step(a, b, whole, ADAPTIVE_MAX_DEPTH, floor, &mut budget);
+        (len, ADAPTIVE_MAX_SPLITS - budget)
+    }
+
+    fn adaptive_step(
+        &self,
+        a: f64,
+        b: f64,
+        whole: f64,
+        depth: u32,
+        floor: f64,
+        budget: &mut u32,
+    ) -> f64 {
         let mid = 0.5 * (a + b);
         let left = self.gauss_panel(a, mid);
         let right = self.gauss_panel(mid, b);
         let refined = left + right;
+        let tol = (ADAPTIVE_REL_TOL * refined.abs()).max(floor * (b - a));
         if depth == 0
+            || *budget == 0
             || !refined.is_finite()
-            || (refined - whole).abs() <= ADAPTIVE_REL_TOL * refined.abs()
+            || (refined - whole).abs() <= tol
             || mid <= a
             || mid >= b
         {
             return refined;
         }
-        self.adaptive_step(a, mid, left, depth - 1) + self.adaptive_step(mid, b, right, depth - 1)
+        *budget -= 1;
+        self.adaptive_step(a, mid, left, depth - 1, floor, budget)
+            + self.adaptive_step(mid, b, right, depth - 1, floor, budget)
     }
 
     /// Total arc length using 5-point Gauss-Legendre on `segments` equal
@@ -463,5 +514,83 @@ impl ArcLengthTable {
             out.push(self.curve.eval(t));
         }
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// HR-G2707-R2 reproducer: cusps at `0.5 ± eps` on the x axis, optionally
+    /// lifted into a regular 3D curve by `y`.
+    fn close_cusps(eps: f64, y: f64) -> CubicBezier3 {
+        let (r1, r2) = (0.5 - eps, 0.5 + eps);
+        let d0 = r1 * r2;
+        let e = -(r1 + r2) / 2.0;
+        let d1 = d0 + e;
+        let d2 = 1.0 - d0 + 2.0 * d1;
+        CubicBezier3::new([
+            [0.0, 0.0, 0.0],
+            [d0, 0.0, 0.0],
+            [d0 + d1, y, 0.0],
+            [d0 + d1 + d2, 2.0 * y, 0.0],
+        ])
+        .unwrap()
+    }
+
+    /// Total bisections over every piece of `[a, b]` split at the breaks.
+    fn splits(c: &CubicBezier3, a: f64, b: f64) -> u32 {
+        let breaks = c.speed_breaks();
+        let mut lo = a;
+        let mut n = 0;
+        for &k in breaks.iter().filter(|k| **k > a && **k < b) {
+            n += c.adaptive_length_counted(lo, k).1;
+            lo = k;
+        }
+        n + c.adaptive_length_counted(lo, b).1
+    }
+
+    #[test]
+    fn adaptive_refinement_stays_bounded_near_close_cusps() {
+        let cases = [
+            (1e-3, 0.0),
+            (2e-4, 0.0),
+            (1e-4, 0.0),
+            (5e-5, 0.0),
+            (1e-5, 0.0),
+            (1e-4, 1e-8),
+            (1e-4, 1e-10),
+        ];
+        for (eps, y) in cases {
+            let c = close_cusps(eps, y);
+            for (a, b) in [(0.0, 1.0), (0.0, 0.5), (0.25, 0.75)] {
+                let n = splits(&c, a, b);
+                assert!(n <= 512, "eps={eps} y={y} [{a}, {b}]: {n} bisections");
+            }
+        }
+    }
+
+    #[test]
+    fn adaptive_refinement_stays_bounded_on_near_cusp_bend() {
+        // `last_interval_cusp(2)` lifted by 1e-6: a regular, very tight bend.
+        let t0: f64 = 1.0 - 0.05;
+        let a = ((1.0 - t0).powi(2) - t0 * t0) / (2.0 * (1.0 - t0) * t0);
+        let c = CubicBezier3::new([
+            [0.0, 0.0, 0.0],
+            [-1.0, 0.0, 0.0],
+            [-1.0 + a, 1e-6, 0.0],
+            [a, 2e-6, 0.0],
+        ])
+        .unwrap();
+        let n = splits(&c, 0.0, 1.0);
+        assert!(n <= 512, "{n} bisections");
+    }
+
+    #[test]
+    fn split_budget_caps_worst_case() {
+        let c = close_cusps(1e-4, 0.0);
+        let (len, n) = c.adaptive_length_counted(0.0, 1.0);
+        assert!(len.is_finite());
+        assert!(n <= ADAPTIVE_MAX_SPLITS);
     }
 }

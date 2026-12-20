@@ -513,3 +513,78 @@ fn error_display_is_informative() {
             .contains("3.5")
     );
 }
+
+/// HR-G2707-R2 reproducer: x' has roots at `0.5 ± eps`, so the curve runs
+/// forward, back a tiny distance between the cusps, then forward again.
+/// `y` lifts it off the axis into a regular (cusp-free) 3D curve.
+fn close_cusps(eps: f64, y: f64) -> (CubicBezier3, [f64; 2]) {
+    let (r1, r2) = (0.5 - eps, 0.5 + eps);
+    let d0 = r1 * r2;
+    let e = -(r1 + r2) / 2.0;
+    let d1 = d0 + e;
+    let d2 = 1.0 - d0 + 2.0 * d1;
+    let c = curve([
+        [0.0, 0.0, 0.0],
+        [d0, 0.0, 0.0],
+        [d0 + d1, y, 0.0],
+        [d0 + d1 + d2, 2.0 * y, 0.0],
+    ]);
+    (c, [r1, r2])
+}
+
+/// Exact length of the planar-x part: the sum of the three monotone runs.
+fn close_cusps_axis_length(c: &CubicBezier3, r: [f64; 2]) -> f64 {
+    let x = |t: f64| c.eval(t)[0];
+    (x(r[0]) - x(0.0)).abs() + (x(r[1]) - x(r[0])).abs() + (x(1.0) - x(r[1])).abs()
+}
+
+fn assert_round_trips(tab: &ArcLengthTable) {
+    let l = tab.total_length();
+    for k in 1..64 {
+        let s = l * k as f64 / 64.0;
+        let t = tab.t_at_distance(s).unwrap();
+        let back = tab.distance_at_t(t).unwrap();
+        assert!((back - s).abs() <= 1e-9 * l, "s={s} t={t} back={back}");
+    }
+}
+
+#[test]
+fn two_close_cusps_length_exact_and_invertible() {
+    for eps in [1e-3, 2e-4, 1e-4, 5e-5, 1e-5] {
+        let (c, r) = close_cusps(eps, 0.0);
+        let exact = close_cusps_axis_length(&c, r);
+        for samples in [2, 64] {
+            let tab = table(c, samples);
+            let l = tab.total_length();
+            assert!(
+                (l - exact).abs() <= 1e-12 * exact,
+                "eps={eps} samples={samples} L={l} exact={exact}"
+            );
+            let d = tab.distance_at_t(0.5).unwrap();
+            let x = |t: f64| c.eval(t)[0];
+            let to_mid = (x(r[0]) - x(0.0)).abs() + (x(0.5) - x(r[0])).abs();
+            assert!((d - to_mid).abs() <= 1e-12 * exact, "eps={eps} d={d}");
+            assert_round_trips(&tab);
+            assert_distance_bounded_and_invertible(&tab);
+        }
+    }
+}
+
+#[test]
+fn smooth_near_cusp_3d_length_bounded_and_invertible() {
+    // The lift adds at most the y variation 2y to the axis length.
+    for y in [1e-8, 1e-10] {
+        let (c, r) = close_cusps(1e-4, y);
+        let axis = close_cusps_axis_length(&c, r);
+        for samples in [2, 64] {
+            let tab = table(c, samples);
+            let l = tab.total_length();
+            assert!(
+                l >= axis - 1e-12 && l <= axis + 2.0 * y + 1e-12,
+                "y={y} samples={samples} L={l} axis={axis}"
+            );
+            assert_round_trips(&tab);
+            assert_distance_bounded_and_invertible(&tab);
+        }
+    }
+}
