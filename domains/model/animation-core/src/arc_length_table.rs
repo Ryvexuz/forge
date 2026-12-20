@@ -2,9 +2,9 @@
 //!
 //! [`CubicBezier3`] is a 3D cubic Bézier over plain `[f64; 3]` points.
 //! [`ArcLengthTable`] samples its cumulative arc length on a uniform parameter
-//! grid (each interval integrated with 5-point Gauss-Legendre) and inverts it,
-//! mapping a travelled distance `s` back to the curve parameter `t`. That gives
-//! constant-speed motion along the curve.
+//! grid (each interval integrated with adaptive 5-point Gauss-Legendre) and
+//! inverts it, mapping a travelled distance `s` back to the curve parameter
+//! `t`. That gives constant-speed motion along the curve.
 //!
 //! The module uses only `std` and has no dependency on the crate's math types.
 
@@ -33,6 +33,14 @@ const MIN_TOTAL_LENGTH: f64 = 1e-12;
 
 /// Slack allowed outside `[0, 1]` / `[0, L]` before reporting `OutOfRange`.
 const RANGE_SLACK: f64 = 1e-12;
+
+/// Relative tolerance for adaptive interval integration in [`ArcLengthTable`].
+const ADAPTIVE_REL_TOL: f64 = 1e-13;
+
+/// Maximum bisection depth of adaptive interval integration. Refinement only
+/// recurses where the panel estimate has not converged (cusps, tight bends),
+/// so the cost stays proportional to the depth rather than `2^depth`.
+const ADAPTIVE_MAX_DEPTH: u32 = 24;
 
 /// Maximum safeguarded Newton iterations in [`ArcLengthTable::t_at_distance`].
 const MAX_NEWTON_STEPS: usize = 8;
@@ -135,6 +143,122 @@ impl CubicBezier3 {
         sum * half
     }
 
+    /// Parameters in `(0, 1)` where `|B'(t)|^2` has a critical point, i.e. the
+    /// sign changes of the cubic `g(t) = B'(t) · B''(t)`, sorted ascending.
+    ///
+    /// The speed `|B'|` is smooth except where `B'` vanishes (a cusp), and
+    /// every such zero is a minimum of `|B'|^2`, hence one of these points.
+    /// Splitting quadrature here puts each kink on a panel endpoint, where
+    /// Gauss-Legendre stays accurate; without it a kink just past a panel's
+    /// last node is invisible to both a panel and its halves (the integrand
+    /// is an exact quadratic up to the kink), so adaptive refinement would
+    /// accept a wrong result.
+    fn speed_breaks(&self) -> Vec<f64> {
+        let mut c = [0.0; 4];
+        for k in 0..3 {
+            // B'/3 = d0 + 2 e t + q t^2, B''/6 = e + q t.
+            let d0 = self.p[1][k] - self.p[0][k];
+            let d1 = self.p[2][k] - self.p[1][k];
+            let d2 = self.p[3][k] - self.p[2][k];
+            let e = d1 - d0;
+            let q = d0 - 2.0 * d1 + d2;
+            c[0] += d0 * e;
+            c[1] += d0 * q + 2.0 * e * e;
+            c[2] += 3.0 * e * q;
+            c[3] += q * q;
+        }
+        if !c.iter().all(|v| v.is_finite()) {
+            return Vec::new();
+        }
+        let g = |t: f64| ((c[3] * t + c[2]) * t + c[1]) * t + c[0];
+        // Split [0, 1] at the roots of g' = c1 + 2 c2 t + 3 c3 t^2 so g is
+        // monotone on each piece, then bisect pieces with a sign change.
+        let mut nodes = vec![0.0];
+        let (qa, qb, qc) = (3.0 * c[3], 2.0 * c[2], c[1]);
+        let mut crit = Vec::new();
+        if qa != 0.0 {
+            let disc = qb * qb - 4.0 * qa * qc;
+            if disc >= 0.0 {
+                let r = -0.5 * (qb + qb.signum() * disc.sqrt());
+                if r != 0.0 {
+                    crit.push(qc / r);
+                }
+                crit.push(r / qa);
+            }
+        } else if qb != 0.0 {
+            crit.push(-qc / qb);
+        }
+        crit.retain(|t| t.is_finite() && *t > 0.0 && *t < 1.0);
+        crit.sort_by(f64::total_cmp);
+        nodes.extend(crit);
+        nodes.push(1.0);
+        let mut out = Vec::new();
+        for w in nodes.windows(2) {
+            let (mut lo, mut hi) = (w[0], w[1]);
+            let (glo, ghi) = (g(lo), g(hi));
+            if glo == 0.0 {
+                out.push(lo);
+                continue;
+            }
+            if glo.signum() == ghi.signum() || ghi == 0.0 {
+                continue;
+            }
+            loop {
+                let mid = 0.5 * (lo + hi);
+                if mid <= lo || mid >= hi {
+                    break;
+                }
+                if g(mid).signum() == glo.signum() {
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
+            }
+            out.push(0.5 * (lo + hi));
+        }
+        out.retain(|t| *t > 0.0 && *t < 1.0);
+        out.dedup();
+        out
+    }
+
+    /// Arc length between `a <= b`, split at the `breaks` inside `(a, b)`
+    /// (see [`Self::speed_breaks`]) with each piece integrated adaptively.
+    fn split_length(&self, breaks: &[f64], a: f64, b: f64) -> f64 {
+        let mut lo = a;
+        let mut sum = 0.0;
+        for &k in breaks.iter().filter(|k| **k > a && **k < b) {
+            sum += self.adaptive_length(lo, k);
+            lo = k;
+        }
+        sum + self.adaptive_length(lo, b)
+    }
+
+    /// Arc length between `a <= b` with adaptive 5-point Gauss-Legendre: a
+    /// panel is split in half until the two halves agree with the whole to
+    /// [`ADAPTIVE_REL_TOL`] (relative to `scale`) or [`ADAPTIVE_MAX_DEPTH`] is
+    /// reached. The split points depend only on `a`, `b` and the curve, so
+    /// results are deterministic.
+    fn adaptive_length(&self, a: f64, b: f64) -> f64 {
+        let whole = self.gauss_panel(a, b);
+        self.adaptive_step(a, b, whole, ADAPTIVE_MAX_DEPTH)
+    }
+
+    fn adaptive_step(&self, a: f64, b: f64, whole: f64, depth: u32) -> f64 {
+        let mid = 0.5 * (a + b);
+        let left = self.gauss_panel(a, mid);
+        let right = self.gauss_panel(mid, b);
+        let refined = left + right;
+        if depth == 0
+            || !refined.is_finite()
+            || (refined - whole).abs() <= ADAPTIVE_REL_TOL * refined.abs()
+            || mid <= a
+            || mid >= b
+        {
+            return refined;
+        }
+        self.adaptive_step(a, mid, left, depth - 1) + self.adaptive_step(mid, b, right, depth - 1)
+    }
+
     /// Total arc length using 5-point Gauss-Legendre on `segments` equal
     /// parameter intervals (`0` is treated as `1`).
     pub fn length_gauss(&self, segments: usize) -> f64 {
@@ -160,6 +284,8 @@ pub struct ArcLengthTable {
     curve: CubicBezier3,
     ts: Vec<f64>,
     lengths: Vec<f64>,
+    /// Speed critical points used to split quadrature (cusps, tight bends).
+    breaks: Vec<f64>,
 }
 
 impl ArcLengthTable {
@@ -168,7 +294,10 @@ impl ArcLengthTable {
 
     /// Build a table with `samples` evenly spaced parameter values in `[0, 1]`.
     ///
-    /// Each interval's length is integrated with 5-point Gauss-Legendre.
+    /// Each interval is split at the critical points of the speed (so cusps
+    /// land on panel endpoints) and integrated with adaptive 5-point
+    /// Gauss-Legendre (panels are halved until converged), so cusps and tight
+    /// bends inside an interval are resolved.
     /// Fails with `TooFewSamples` for `samples < 2` and `DegenerateCurve` when
     /// the total length is below `1e-12` or the table is not strictly
     /// increasing.
@@ -184,11 +313,12 @@ impl ArcLengthTable {
         let ts: Vec<f64> = (0..samples)
             .map(|i| if i == last { 1.0 } else { i as f64 * inv })
             .collect();
+        let breaks = curve.speed_breaks();
         let mut lengths = Vec::with_capacity(samples);
         let mut acc = 0.0;
         lengths.push(acc);
         for w in ts.windows(2) {
-            acc += curve.gauss_panel(w[0], w[1]);
+            acc += curve.split_length(&breaks, w[0], w[1]);
             lengths.push(acc);
         }
         if !acc.is_finite() {
@@ -197,7 +327,12 @@ impl ArcLengthTable {
         if acc < MIN_TOTAL_LENGTH || lengths.windows(2).any(|w| w[1] <= w[0]) {
             return Err(ArcLengthError::DegenerateCurve);
         }
-        Ok(Self { curve, ts, lengths })
+        Ok(Self {
+            curve,
+            ts,
+            lengths,
+            breaks,
+        })
     }
 
     /// The curve this table was built from.
@@ -249,8 +384,14 @@ impl ArcLengthTable {
         Ok(self.local_distance(i, t))
     }
 
+    /// Arc length to `t` inside interval `i`, bounded to the table bracket
+    /// `[lengths[i], lengths[i + 1]]`. The bound keeps `distance_at_t`
+    /// monotone across interval boundaries and within `[0, L]` even when the
+    /// partial-interval quadrature and the tabulated interval length differ by
+    /// rounding or residual quadrature error.
     fn local_distance(&self, i: usize, t: f64) -> f64 {
-        self.lengths[i] + self.curve.gauss_panel(self.ts[i], t)
+        let partial = self.curve.split_length(&self.breaks, self.ts[i], t);
+        (self.lengths[i] + partial).clamp(self.lengths[i], self.lengths[i + 1])
     }
 
     /// Parameter `t` at which the arc length from the start equals `s`.

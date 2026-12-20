@@ -262,8 +262,10 @@ fn too_few_samples_rejected() {
             Err(ArcLengthError::TooFewSamples { got: n, min: 2 })
         );
     }
+    // The minimum table (one interval) is still integrated to convergence.
     let tab = table(s_curve(), 2);
-    assert!((tab.total_length() - s_curve().length_gauss(1)).abs() < 1e-15);
+    let reference = s_curve().length_gauss(1 << 14);
+    assert!((tab.total_length() - reference).abs() <= 1e-12 * reference);
 }
 
 #[test]
@@ -393,6 +395,111 @@ fn cusp_curve_handled_without_panic() {
         }
         let pts = tab.uniform_points(9).unwrap();
         assert!(pts.iter().flatten().all(|v| v.is_finite()));
+    }
+}
+
+/// Collinear curve along x whose speed has its only zero (an off-center
+/// cusp / reversal) at `t0`, placed 5% of an interval before `t = 1`.
+fn last_interval_cusp(samples: usize) -> (CubicBezier3, f64) {
+    let h = 1.0 / (samples - 1) as f64;
+    let t0 = 1.0 - 0.05 * h;
+    let a = ((1.0 - t0).powi(2) - t0 * t0) / (2.0 * (1.0 - t0) * t0);
+    let c = curve([
+        [0.0, 0.0, 0.0],
+        [-1.0, 0.0, 0.0],
+        [-1.0 + a, 0.0, 0.0],
+        [a, 0.0, 0.0],
+    ]);
+    (c, t0)
+}
+
+/// Checks the HR-G2707 invariants on `t` values dense near the end and
+/// across every interval boundary: `distance_at_t` stays in `[0, L]`, is
+/// monotone, and always inverts through `t_at_distance`.
+fn assert_distance_bounded_and_invertible(tab: &ArcLengthTable) {
+    let l = tab.total_length();
+    let mut ts: Vec<f64> = (1..1000).map(|k| k as f64 / 1000.0).collect();
+    ts.extend((1..200).map(|k| 1.0 - k as f64 * 1e-4 / 200.0));
+    for w in tab.ts().windows(2) {
+        let h = w[1] - w[0];
+        ts.extend([w[1] - 1e-9 * h, w[1] - 0.05 * h, w[1] - 0.01 * h]);
+    }
+    ts.retain(|t| *t > 0.0 && *t < 1.0);
+    ts.sort_by(f64::total_cmp);
+    let mut prev = 0.0;
+    for &t in &ts {
+        let d = tab.distance_at_t(t).unwrap();
+        assert!((0.0..=l).contains(&d), "t={t} d={d} L={l}");
+        assert!(d >= prev, "non-monotone at t={t}: {d} < {prev}");
+        prev = d;
+        let back = tab
+            .t_at_distance(d)
+            .unwrap_or_else(|e| panic!("t={t} d={d}: {e}"));
+        assert!((0.0..=1.0).contains(&back));
+    }
+}
+
+#[test]
+fn off_center_cusp_in_last_interval_stays_in_range() {
+    for samples in [2, 3, 8, 16, 32, 64] {
+        let (c, t0) = last_interval_cusp(samples);
+        assert!(c.speed(t0) < 1e-9 * c.speed(0.0), "samples={samples}");
+        let tab = table(c, samples);
+        let l = tab.total_length();
+        let d = tab.distance_at_t(t0).unwrap();
+        assert!(d <= l, "samples={samples} d={d} L={l}");
+        assert!(tab.t_at_distance(d).is_ok(), "samples={samples}");
+        assert_distance_bounded_and_invertible(&tab);
+    }
+}
+
+#[test]
+fn off_center_cusp_length_matches_exact() {
+    // Speed has a single zero at t0 in (0, 1); the other root of x'(t) is
+    // 1 / (2 a t0) < 0. So the exact length is the sum of the two monotone
+    // runs |x(t0) - x(0)| + |x(1) - x(t0)|.
+    for samples in [2, 8, 64] {
+        let (c, t0) = last_interval_cusp(samples);
+        let x0 = c.eval(0.0)[0];
+        let xc = c.eval(t0)[0];
+        let x1 = c.eval(1.0)[0];
+        let to_cusp = (xc - x0).abs();
+        let exact = to_cusp + (x1 - xc).abs();
+        let tab = table(c, samples);
+        let l = tab.total_length();
+        assert!(
+            (l - exact).abs() <= 1e-9 * exact,
+            "samples={samples} L={l} exact={exact}"
+        );
+        let d = tab.distance_at_t(t0).unwrap();
+        assert!(
+            (d - to_cusp).abs() <= 1e-9 * exact,
+            "samples={samples} d={d} exact={to_cusp}"
+        );
+    }
+}
+
+#[test]
+fn tight_smooth_bend_in_single_interval_stays_in_range() {
+    let (base, t0) = last_interval_cusp(2);
+    let mut p = base.control_points();
+    p[2][1] = 0.1;
+    p[3][1] = 0.2;
+    let c = curve(p);
+    let min_speed = (1..10_000)
+        .map(|k| c.speed(k as f64 / 10_000.0))
+        .fold(f64::INFINITY, f64::min);
+    assert!(min_speed > 0.0, "bend must stay regular");
+    for samples in [2, 4, 16] {
+        let tab = table(c, samples);
+        let d = tab.distance_at_t(t0).unwrap();
+        assert!(d <= tab.total_length(), "samples={samples}");
+        assert!(tab.t_at_distance(d).is_ok());
+        assert!(
+            (tab.total_length() - c.length_gauss(1 << 14)).abs() <= 1e-9 * tab.total_length(),
+            "samples={samples}"
+        );
+        assert_distance_bounded_and_invertible(&tab);
     }
 }
 
