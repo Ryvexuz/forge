@@ -435,3 +435,24 @@ fn max_value_bucket_is_last_and_recordable() {
         assert_eq!(h.quantile(0.0).unwrap(), 0);
     }
 }
+
+#[test]
+fn quantile_one_is_exact_max_when_total_rounds_down_above_2_pow_53() {
+    // total = 2^53 + 1, which `as f64` rounds down to 2^53.
+    let mut h = hist(4, u64::MAX);
+    h.record_n(10, 1 << 53).expect("in range");
+    h.record(1_000_000).expect("in range");
+    assert_eq!(h.total(), (1 << 53) + 1);
+    assert_eq!(h.quantile(1.0).expect("non-empty"), 1_000_000);
+}
+
+#[test]
+fn quantile_one_is_exact_max_near_u64_max_total() {
+    // total = u64::MAX - 1025, which `as f64` rounds down by 1022, below the
+    // rank of every one of the 1022 max outliers.
+    let mut h = hist(4, u64::MAX);
+    h.record_n(10, u64::MAX - 2047).expect("in range");
+    h.record_n(1_000_000, 1022).expect("in range");
+    assert_eq!(h.total(), u64::MAX - 1025);
+    assert_eq!(h.quantile(1.0).expect("non-empty"), 1_000_000);
+}

@@ -247,8 +247,16 @@ impl LogHistogram {
         if self.is_empty() {
             return Err(HistError::Empty);
         }
+        if q == 1.0 {
+            // Answer `q = 1` before any `f64` math: above 2^53 `total as f64`
+            // can round below `total`, so the computed rank would miss the
+            // last-ranked value.
+            return Ok(self.max);
+        }
+        // `target` is finite and non-negative but only approximates
+        // `q * total`: above 2^53 `total as f64` rounds, possibly above
+        // `total`. The cast saturates and the clamp restores `[1, total]`.
         let target = (q * self.total as f64).ceil();
-        // `target` is in [0, total] and finite; the cast saturates.
         let rank = (target as u64).clamp(1, self.total);
         if rank == self.total {
             // The last-ranked value is the exact maximum. Answering directly
