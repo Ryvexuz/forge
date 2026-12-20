@@ -11,6 +11,7 @@ pub mod framebuffer;
 pub mod frustum;
 pub mod gltf_load;
 pub mod gpu_pbr;
+pub mod halton_sequence;
 pub mod ibl;
 pub mod math;
 pub mod mesh;
