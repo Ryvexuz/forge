@@ -9,6 +9,7 @@ pub mod refactor;
 pub mod rust_project;
 pub mod rust_toolchain;
 pub mod rust_workspace;
+pub mod suffix_array;
 pub mod syntax;
 
 pub use cst_index::CstIndex;
