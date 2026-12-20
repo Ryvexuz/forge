@@ -215,9 +215,13 @@ impl LtCone {
     }
 
     /// Solid-angle orientation measure `M_omega` used by the SAOH.
-    fn orientation_measure(&self) -> f64 {
+    ///
+    /// Emission falloff is `cos(theta_p).max(0)`, which is zero past `pi / 2`, so
+    /// `theta_e` is clamped to `pi / 2` here; otherwise the closed form would subtract
+    /// the negative cosine lobe and shrink (even zero) the measure of wide emitters.
+    pub fn orientation_measure(&self) -> f64 {
         let theta_o = self.theta_o;
-        let theta_w = (theta_o + self.theta_e).min(PI);
+        let theta_w = (theta_o + self.theta_e.min(FRAC_PI_2)).min(PI);
         let (sin_o, cos_o) = theta_o.sin_cos();
         2.0 * PI * (1.0 - cos_o)
             + FRAC_PI_2
@@ -376,6 +380,8 @@ pub enum LtError {
         /// Offending light index.
         index: usize,
     },
+    /// The summed power of all lights overflows to infinity.
+    TotalPowerOverflow,
     /// The shading point has a NaN or infinite component.
     NonFiniteShadingPoint,
     /// The shading normal is non-finite. A zero normal means "no normal".
@@ -411,6 +417,7 @@ impl fmt::Display for LtError {
             Self::ThetaOutOfRange { index } => {
                 write!(f, "light {index} theta_o and theta_e must lie in [0, pi]")
             }
+            Self::TotalPowerOverflow => write!(f, "total light power must be finite"),
             Self::NonFiniteShadingPoint => write!(f, "shading point must be finite"),
             Self::InvalidNormal => write!(f, "shading normal must be finite"),
             Self::UOutOfRange => write!(f, "u must lie in [0, 1)"),
@@ -478,7 +485,8 @@ fn importance(bounds: &Aabb, cone: &LtCone, power: f64, q: &Query) -> f64 {
         (theta_p.cos().max(0.0), cos_i)
     };
     let num = power * cos_p * cos_i;
-    if num <= 0.0 {
+    // NaN (e.g. `inf * 0`) must never leak into sampling.
+    if num.is_nan() || num <= 0.0 {
         0.0
     } else if d2 == 0.0 {
         f64::INFINITY
@@ -501,8 +509,11 @@ fn left_probability(i_left: f64, i_right: f64, p_left: f64, p_right: f64) -> f64
     } else if sum > 0.0 {
         let (l, r) = (0.5 * i_left, 0.5 * i_right);
         l / (l + r)
-    } else {
+    } else if (p_left + p_right).is_finite() {
         p_left / (p_left + p_right)
+    } else {
+        let (l, r) = (0.5 * p_left, 0.5 * p_right);
+        l / (l + r)
     }
 }
 
@@ -580,6 +591,11 @@ impl LightTree {
             .enumerate()
             .map(|(i, l)| l.validated(i))
             .collect::<Result<Vec<_>, _>>()?;
+        // Every node power is a partial sum of positive light powers, so a finite total
+        // keeps all node powers (and SAOH bucket powers) finite.
+        if !prims.iter().map(|l| l.power).sum::<f64>().is_finite() {
+            return Err(LtError::TotalPowerOverflow);
+        }
 
         let n = prims.len();
         let mut order: Vec<usize> = (0..n).collect();

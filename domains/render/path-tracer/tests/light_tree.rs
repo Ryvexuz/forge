@@ -709,3 +709,71 @@ fn test_25_normal_is_normalized_and_validated() {
         Err(LtError::InvalidNormal)
     );
 }
+
+#[test]
+fn test_26_total_power_overflow_rejected_and_huge_powers_stay_finite() {
+    // Each light is valid alone, but the summed root power would overflow.
+    let overflow = [
+        LightPrim::point([0.0, 0.0, 1.0], f64::MAX),
+        LightPrim::point([0.0, 0.0, 2.0], f64::MAX),
+    ];
+    assert_eq!(
+        LightTree::build(&overflow),
+        Err(LtError::TotalPowerOverflow)
+    );
+
+    // Largest powers whose sum is still finite: no NaN, no 0/1 split.
+    let huge = [
+        LightPrim::point([1.0, 0.0, -2.0], f64::MAX / 2.0),
+        LightPrim::point([-1.0, 0.0, -2.0], f64::MAX / 2.0),
+    ];
+    let tree = LightTree::build(&huge).unwrap();
+    assert!(tree.power().is_finite());
+    // Both lights behind the surface: exactly zero, never NaN.
+    let n = [0.0, 0.0, 1.0];
+    assert_eq!(tree.root_importance([0.0; 3], n).unwrap(), 0.0);
+    assert_eq!(tree.sample([0.0; 3], n, 0.5).unwrap(), None);
+    for i in 0..2 {
+        assert_eq!(tree.pdf([0.0; 3], n, i).unwrap(), 0.0);
+    }
+    // Facing the lights: symmetric configuration splits 0.5 / 0.5.
+    let up = [0.0, 0.0, -1.0];
+    for i in 0..2 {
+        assert_eq!(tree.pdf([0.0; 3], up, i).unwrap(), 0.5);
+    }
+    let s = tree.sample([0.0; 3], up, 0.25).unwrap().unwrap();
+    assert_eq!(s.pdf, 0.5);
+}
+
+#[test]
+fn test_27_orientation_measure_saturates_past_half_pi() {
+    let cone = |theta_o: f64, theta_e: f64| LtCone {
+        axis: [0.0, 0.0, 1.0],
+        theta_o,
+        theta_e,
+    };
+    // One-sided cosine emitter covers the hemisphere: measure pi.
+    assert!((cone(0.0, FRAC_PI_2).orientation_measure() - PI).abs() < 1e-12);
+    // Emission falloff is zero past pi / 2, so wider theta_e adds nothing.
+    for e in [0.75 * PI, PI] {
+        assert!((cone(0.0, e).orientation_measure() - PI).abs() < 1e-12);
+    }
+    let half = cone(0.1, FRAC_PI_2).orientation_measure();
+    assert!((half - 3.650).abs() < 1e-3, "{half}");
+    assert_eq!(cone(0.1, PI).orientation_measure(), half);
+    // Non-decreasing in theta_e for every theta_o.
+    for i in 0..=16 {
+        let o = PI * f64::from(i) / 16.0;
+        let mut prev = cone(o, 0.0).orientation_measure();
+        assert!(prev > 0.0 || o == 0.0, "theta_o {o}: {prev}");
+        for j in 1..=32 {
+            let e = PI * f64::from(j) / 32.0;
+            let m = cone(o, e).orientation_measure();
+            assert!(
+                m.is_finite() && m >= prev - 1e-12,
+                "theta_o {o}, theta_e {e}"
+            );
+            prev = m;
+        }
+    }
+}
