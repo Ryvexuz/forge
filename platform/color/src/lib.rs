@@ -4,6 +4,7 @@
 pub mod acceptance;
 pub mod boundary;
 pub mod cct_estimate;
+pub mod chromatic_adaptation;
 pub mod delta_e;
 pub mod hash;
 pub mod icc;
