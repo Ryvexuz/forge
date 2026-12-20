@@ -1,7 +1,7 @@
 //! Paint's material editor uses the same document transactions as graph scripts.
 use crate::{
     DesktopStudioApp,
-    material_graph::open_graph,
+    material_graph::{open_graph_in_dir, set_active_library_dir},
     modes_ui::{UiRect, resolve_scratch_file},
     studio_shell::StudioMode,
     win32_host::HostEvent,
@@ -41,6 +41,8 @@ pub(super) struct Panel {
     blend: Option<NodeId>,
     page: usize,
     slot: u8,
+    named_group: Option<String>,
+    named_graph: Option<String>,
     folder: Option<PathBuf>,
 }
 
@@ -66,14 +68,34 @@ enum Action {
     Slot(bool),
     Save,
     Insert,
+    NamedGroup(bool),
+    SaveNamedGroup,
+    InsertLinked,
+    LoadNamedGroup,
+    ReloadLinked,
+    SaveNamedGraph,
+    LoadNamedGraph,
     Cancel,
 }
 
 impl Panel {
     pub(super) fn beside(&mut self, project: &Path) {
         self.folder = project.parent().map(Path::to_owned);
+        set_active_library_dir(self.folder.clone());
         self.reset();
         self.slot = 0;
+        self.named_group = None;
+        self.named_graph = None;
+    }
+
+    pub(crate) fn folder(&self) -> Option<&Path> {
+        self.folder.as_deref()
+    }
+
+    pub(crate) fn set_folder(&mut self, dir: PathBuf) {
+        self.folder = Some(dir);
+        self.named_group = None;
+        self.named_graph = None;
     }
 
     fn group_path(&self) -> PathBuf {
@@ -82,6 +104,40 @@ impl Panel {
             Some(dir) => dir.join(name),
             None => resolve_scratch_file(&name),
         }
+    }
+
+    fn selected_named_group<'a>(&'a self, list: &'a [String]) -> Option<&'a str> {
+        self.named_group
+            .as_deref()
+            .filter(|name| list.iter().any(|entry| entry == name))
+            .or_else(|| list.first().map(String::as_str))
+    }
+
+    fn cycle_named_group(&mut self, list: &[String], next: bool) -> Option<String> {
+        if list.is_empty() {
+            self.named_group = None;
+            return None;
+        }
+        let current = self
+            .named_group
+            .as_deref()
+            .and_then(|name| list.iter().position(|entry| entry == name))
+            .unwrap_or(0);
+        let idx = if next {
+            (current + 1) % list.len()
+        } else {
+            (current + list.len() - 1) % list.len()
+        };
+        let picked = list[idx].clone();
+        self.named_group = Some(picked.clone());
+        Some(picked)
+    }
+
+    fn selected_named_graph<'a>(&'a self, list: &'a [String]) -> Option<&'a str> {
+        self.named_graph
+            .as_deref()
+            .filter(|name| list.iter().any(|entry| entry == name))
+            .or_else(|| list.first().map(String::as_str))
     }
 
     fn reset(&mut self) {
@@ -219,7 +275,10 @@ impl DesktopStudioApp {
                 if self.graph_draft.is_some() {
                     return Err("Finish the existing draft first".into());
                 }
-                self.graph_draft = Some(open_graph(&doc.write().map_err(|e| e.to_string())?)?);
+                let text = doc.write().map_err(|e| e.to_string())?;
+                let dir = self.material_library_dir();
+                self.graph_draft = Some(open_graph_in_dir(&text, &dir)?);
+                let panel = &mut self.material_panel;
                 panel.reset();
                 panel.blend = Some(self.proc_graph.blend_node);
                 panel.solid = Some(self.proc_graph.solid_node);
@@ -261,7 +320,7 @@ impl DesktopStudioApp {
                 let x = pos.x.to_string();
                 let y = pos.y.to_string();
                 let mut tokens = vec!["graph_add", name, &x, &y];
-                if matches!(name, "image.solid" | "image.blend") {
+                if matches!(name, "image.solid" | "image.blend" | "image.threshold") {
                     tokens.push("0.5");
                 }
                 let id = self.graph_script(&tokens)?.ok_or("No new node ID")?;
@@ -283,6 +342,14 @@ impl DesktopStudioApp {
                     .wire
                     .take()
                     .ok_or("Choose OUT on a source node first")?;
+                let from_port = g
+                    .node(from)
+                    .ok_or("Missing source node")?
+                    .outputs
+                    .first()
+                    .ok_or("Source node has no output port")?
+                    .name
+                    .clone();
                 let port = &g.node(id).ok_or("Missing node")?.inputs[index].name;
                 let cmd = if g.source_of(id, port).is_some() {
                     "graph_rewire"
@@ -290,7 +357,13 @@ impl DesktopStudioApp {
                     "graph_connect"
                 };
                 let port = port.clone();
-                self.graph_script(&[cmd, &from.0.to_string(), &id.0.to_string(), &port])?;
+                let from_id = from.0.to_string();
+                let to_id = id.0.to_string();
+                if from_port == "out" {
+                    self.graph_script(&[cmd, &from_id, &to_id, &port])?;
+                } else {
+                    self.graph_script(&[cmd, &from_id, &from_port, &to_id, &port])?;
+                }
                 self.material_panel.selected = Some(id);
                 return Ok(format!("Connected #{} to #{}.{}", from.0, id.0, port));
             }
@@ -311,8 +384,9 @@ impl DesktopStudioApp {
                 };
             }
             A::Adjust(amount) => {
-                let (id, key, value) =
-                    panel.parameter(g).ok_or("Select a solid or blend header")?;
+                let (id, key, value) = panel
+                    .parameter(g)
+                    .ok_or("Select a solid, blend, or threshold header")?;
                 let key = key.to_owned();
                 let value = (value + amount).clamp(0., 1.);
                 self.graph_script(&["graph_set", &id.0.to_string(), &key, &value.to_string()])?;
@@ -359,18 +433,143 @@ impl DesktopStudioApp {
             }
             A::Insert => {
                 let slot = panel.group_path();
+                let dir = self.material_library_dir();
                 let draft = self
                     .graph_draft
                     .as_mut()
                     .ok_or("Start a draft before inserting a group")?;
                 let first = draft.graph().node_count();
-                panel.marked = groups::insert(draft, &slot)?;
+                let marked = groups::insert(draft, &slot, &dir)?;
+                let panel = &mut self.material_panel;
+                panel.marked = marked;
                 panel.selected = panel.marked.first().copied();
                 panel.page = first / PAGE;
                 return Ok(format!(
                     "Inserted {} nodes as one edit. Wire the exposed sockets.",
                     panel.marked.len()
                 ));
+            }
+            A::NamedGroup(next) => {
+                let dir = self.material_library_dir();
+                let list = groups::list_groups(&dir)?;
+                return match self.material_panel.cycle_named_group(&list, next) {
+                    Some(name) => Ok(format!("Selected linked group '{name}'")),
+                    None => Ok("No named groups in library yet.".into()),
+                };
+            }
+            A::SaveNamedGroup => {
+                let dir = self.material_library_dir();
+                let list = groups::list_groups(&dir)?;
+                let name = self
+                    .material_panel
+                    .named_group
+                    .clone()
+                    .or_else(|| list.first().cloned())
+                    .unwrap_or_else(|| format!("group_{:02}", self.material_panel.slot + 1));
+                let selection: Vec<NodeId> = if !self.material_panel.marked.is_empty() {
+                    self.material_panel.marked.clone()
+                } else {
+                    g.nodes().map(|(id, _)| id).collect()
+                };
+                if selection.is_empty() {
+                    return Err("Mark nodes with + or add nodes first".into());
+                }
+                groups::save_named(doc, &selection, &name, &dir)?;
+                self.material_panel.named_group = Some(name.clone());
+                return Ok(format!(
+                    "Saved linked group '{name}' ({} nodes)",
+                    selection.len()
+                ));
+            }
+            A::InsertLinked => {
+                let dir = self.material_library_dir();
+                let list = groups::list_groups(&dir)?;
+                let name = self
+                    .material_panel
+                    .selected_named_group(&list)
+                    .ok_or("No named group saved in library")?
+                    .to_owned();
+                let draft = self
+                    .graph_draft
+                    .as_mut()
+                    .ok_or("Start a draft before inserting a linked group")?;
+                let first = draft.graph().node_count();
+                let pos = free_positions(draft.graph())
+                    .next()
+                    .ok_or("Graph limit is 64 nodes")?;
+                let added = groups::insert_linked(draft, &name, &dir, pos)?;
+                let panel = &mut self.material_panel;
+                panel.named_group = Some(name.clone());
+                panel.selected = Some(added);
+                panel.page = first / PAGE;
+                return Ok(format!(
+                    "Inserted linked group '{name}' as #{}. Wire its exposed sockets.",
+                    added.0
+                ));
+            }
+            A::LoadNamedGroup => {
+                if self.graph_draft.is_some() {
+                    return Err("Finish the existing draft first".into());
+                }
+                let dir = self.material_library_dir();
+                let list = groups::list_groups(&dir)?;
+                let name = self
+                    .material_panel
+                    .selected_named_group(&list)
+                    .ok_or("No named group saved in library")?
+                    .to_owned();
+                let draft = groups::load_named_group(&name, &dir)?;
+                self.graph_draft = Some(draft);
+                let panel = &mut self.material_panel;
+                panel.reset();
+                panel.named_group = Some(name.clone());
+                return Ok(format!(
+                    "Loaded group '{name}' into draft. Edit and save to update dependents."
+                ));
+            }
+            A::ReloadLinked => {
+                self.reload_linked_material_groups()?;
+                let g = self
+                    .graph_draft
+                    .as_ref()
+                    .unwrap_or(&self.proc_graph.document)
+                    .graph();
+                let panel = &mut self.material_panel;
+                panel.marked.retain(|&n| g.node(n).is_some());
+                panel.selected = panel.selected.filter(|&n| g.node(n).is_some());
+                panel.page = panel.page.min(g.node_count().saturating_sub(1) / PAGE);
+                return Ok("Reloaded linked groups from library.".into());
+            }
+            A::SaveNamedGraph => {
+                let dir = self.material_library_dir();
+                let list = groups::list_graphs(&dir)?;
+                let name = self
+                    .material_panel
+                    .named_graph
+                    .clone()
+                    .or_else(|| list.first().cloned())
+                    .unwrap_or_else(|| format!("graph_{:02}", self.material_panel.slot + 1));
+                groups::save_named_graph(doc, &name, &dir)?;
+                self.material_panel.named_graph = Some(name.clone());
+                return Ok(format!("Saved named graph '{name}'"));
+            }
+            A::LoadNamedGraph => {
+                if self.graph_draft.is_some() {
+                    return Err("Finish the existing draft first".into());
+                }
+                let dir = self.material_library_dir();
+                let list = groups::list_graphs(&dir)?;
+                let name = self
+                    .material_panel
+                    .selected_named_graph(&list)
+                    .ok_or("No named graph saved in library")?
+                    .to_owned();
+                let draft = groups::load_named_graph(&name, &dir)?;
+                self.graph_draft = Some(draft);
+                let panel = &mut self.material_panel;
+                panel.reset();
+                panel.named_graph = Some(name.clone());
+                return Ok(format!("Loaded named graph '{name}' into draft"));
             }
             A::Cancel => {}
         }
