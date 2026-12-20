@@ -8,6 +8,7 @@ pub mod json_patch;
 pub mod json_pointer;
 pub mod level_brief;
 pub mod mcp;
+pub mod percent_codec;
 pub mod protocol;
 
 use std::collections::{BTreeMap, BTreeSet};
