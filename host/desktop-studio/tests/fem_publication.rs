@@ -428,7 +428,10 @@ fn cantilever_peak_is_near_the_root_and_stress_is_independent_of_the_drawn_curve
     assert_eq!(x, 0.125);
     assert_eq!(stress[1], 1.);
     for (&relative, bin) in stress.iter().zip(bins) {
-        assert_eq!(relative, (bin.as_f64().unwrap() / r.max_von_mises_pa) as f32);
+        assert_eq!(
+            relative,
+            (bin.as_f64().unwrap() / r.max_von_mises_pa) as f32
+        );
     }
     assert!(stress[15] < 0.2);
     let moment = data["reaction_moment_about_origin_nm"].as_array().unwrap();
@@ -511,7 +514,9 @@ fn mesh_check_distinguishes_a_line_from_an_equal_force_strip() {
         refined["peak_position_m"].as_array().unwrap()[1].as_f64(),
         Some(0.)
     );
-    assert_eq!(data["mesh_convergence_verified"], JsonValue::Bool(false));
+    // Every refined change is below 0.2% with the peak on the same node.
+    assert_eq!(data["mesh_convergence_verified"], JsonValue::Bool(true));
+    assert_eq!(data["mesh_convergence_status"].as_str(), Some("converged"));
 
     sim.load_kn *= 2.;
     let doubled = solve(&mut sim, &mut doc).unwrap();

@@ -131,8 +131,18 @@ pub enum HostEvent {
     Undo,
     Redo,
     DeleteSelected,
+    /// Ctrl+L / Ctrl+Shift+L export or reload the scratch level. Inside
+    /// editors with their own document, Ctrl+S and Ctrl+O map here.
     SaveLevel,
     LoadLevel,
+    /// Ctrl+S: save the current project (Save As when untitled).
+    SaveProject,
+    /// Ctrl+Shift+S: save under a typed path.
+    SaveProjectAs,
+    /// Ctrl+O: open a project from a typed path.
+    OpenProject,
+    /// Ctrl+N: start an untitled project.
+    NewProject,
     TogglePlaytest,
     PlaytestMove {
         forward: f32,
@@ -234,6 +244,37 @@ pub struct Win32Window {
     last_mouse: (i32, i32),
     last_input_us: Option<u64>,
     input_events: Vec<InputEvent>,
+}
+
+/// Keys while text input is captured (Dev editor, notebook, typed prompts).
+/// Printable keys arrive as text; project and quick save shortcuts stay
+/// available so Ctrl+Shift+S, Ctrl+O, Ctrl+N, F6 and F7 behave the same as
+/// outside text entry.
+fn text_capture_key(vk: usize, ctrl: bool, shift: bool) -> Option<HostEvent> {
+    Some(match vk {
+        VK_ESCAPE => HostEvent::TextEscape,
+        VK_BACK => HostEvent::TextBackspace,
+        VK_RETURN => HostEvent::TextEnter,
+        VK_UP => HostEvent::TextCursorMove(-1),
+        VK_DOWN => HostEvent::TextCursorMove(1),
+        VK_LEFT => HostEvent::TextColMove(-1),
+        VK_RIGHT => HostEvent::TextColMove(1),
+        VK_HOME => HostEvent::TextHome,
+        VK_END => HostEvent::TextEnd,
+        VK_PRIOR => HostEvent::TextCursorMove(-10),
+        VK_NEXT => HostEvent::TextCursorMove(10),
+        0x46 if ctrl => HostEvent::DevFindNext,
+        0x4A if ctrl => HostEvent::DevJumpError,
+        0x4E if ctrl => HostEvent::NewProject,
+        0x4F if ctrl => HostEvent::OpenProject,
+        0x53 if ctrl && shift => HostEvent::SaveProjectAs,
+        0x53 if ctrl => HostEvent::DevSaveFile,
+        0x59 if ctrl => HostEvent::Redo,
+        0x5A if ctrl => HostEvent::Undo,
+        0x75 => HostEvent::QuickSaveSession,
+        0x76 => HostEvent::QuickLoadSession,
+        _ => return None,
+    })
 }
 
 impl Win32Window {
@@ -576,25 +617,7 @@ impl Win32Window {
                         continue;
                     }
                     if self.text_capture.load(Ordering::Relaxed) {
-                        match vk {
-                            VK_ESCAPE => out.push(HostEvent::TextEscape),
-                            VK_BACK => out.push(HostEvent::TextBackspace),
-                            VK_RETURN => out.push(HostEvent::TextEnter),
-                            VK_UP => out.push(HostEvent::TextCursorMove(-1)),
-                            VK_DOWN => out.push(HostEvent::TextCursorMove(1)),
-                            VK_LEFT => out.push(HostEvent::TextColMove(-1)),
-                            VK_RIGHT => out.push(HostEvent::TextColMove(1)),
-                            VK_HOME => out.push(HostEvent::TextHome),
-                            VK_END => out.push(HostEvent::TextEnd),
-                            VK_PRIOR => out.push(HostEvent::TextCursorMove(-10)),
-                            VK_NEXT => out.push(HostEvent::TextCursorMove(10)),
-                            0x46 if ctrl => out.push(HostEvent::DevFindNext),
-                            0x4A if ctrl => out.push(HostEvent::DevJumpError),
-                            0x53 if ctrl => out.push(HostEvent::DevSaveFile),
-                            0x59 if ctrl => out.push(HostEvent::Redo),
-                            0x5A if ctrl => out.push(HostEvent::Undo),
-                            _ => {}
-                        }
+                        out.extend(text_capture_key(vk, ctrl, shift));
                         continue;
                     }
                     match vk {
@@ -625,20 +648,19 @@ impl Win32Window {
                         0x46 if !ctrl => out.push(HostEvent::ResetViewportCamera),
                         0x47 => out.push(HostEvent::ToggleAdaptive),
                         0x4A if ctrl => out.push(HostEvent::DevJumpError),
-                        0x4C if !ctrl => out.push(HostEvent::CycleSunAngle),
+                        0x4C if ctrl && shift => out.push(HostEvent::LoadLevel),
+                        0x4C if ctrl => out.push(HostEvent::SaveLevel),
+                        0x4C => out.push(HostEvent::CycleSunAngle),
                         0x4D if !ctrl => out.push(HostEvent::CycleBiome),
-                        0x4E if !ctrl => out.push(HostEvent::ToggleHeroAnim),
-                        0x4F if ctrl => out.push(HostEvent::LoadLevel),
+                        0x4E if ctrl => out.push(HostEvent::NewProject),
+                        0x4E => out.push(HostEvent::ToggleHeroAnim),
+                        0x4F if ctrl => out.push(HostEvent::OpenProject),
                         0x50 => out.push(HostEvent::TogglePlaytest),
                         0x51 if !ctrl => out.push(HostEvent::CycleGizmoMode),
                         0x52 => out.push(HostEvent::RunPreset),
-                        0x53 => {
-                            if ctrl {
-                                out.push(HostEvent::SaveLevel);
-                            } else {
-                                out.push(HostEvent::ToggleSculptMode);
-                            }
-                        }
+                        0x53 if ctrl && shift => out.push(HostEvent::SaveProjectAs),
+                        0x53 if ctrl => out.push(HostEvent::SaveProject),
+                        0x53 => out.push(HostEvent::ToggleSculptMode),
                         0x54 if !ctrl => out.push(HostEvent::TogglePathTraced),
                         0x55 => out.push(HostEvent::ToggleGpuVisBuffer),
                         0x56 => out.push(HostEvent::CycleAdaptiveViz),
@@ -1076,5 +1098,41 @@ impl Drop for Win32Window {
         // Drop wgpu::Surface / OffscreenPresenter before DesktopWindow destroys the native window.
         self.surface_presenter = None;
         self.offscreen_presenter = None;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{HostEvent, text_capture_key};
+
+    #[test]
+    fn text_capture_keeps_project_shortcuts() {
+        assert_eq!(
+            text_capture_key(0x53, true, true),
+            Some(HostEvent::SaveProjectAs)
+        );
+        assert_eq!(
+            text_capture_key(0x53, true, false),
+            Some(HostEvent::DevSaveFile)
+        );
+        assert_eq!(
+            text_capture_key(0x4F, true, false),
+            Some(HostEvent::OpenProject)
+        );
+        assert_eq!(
+            text_capture_key(0x4E, true, false),
+            Some(HostEvent::NewProject)
+        );
+        assert_eq!(
+            text_capture_key(0x75, false, false),
+            Some(HostEvent::QuickSaveSession)
+        );
+        assert_eq!(
+            text_capture_key(0x76, false, false),
+            Some(HostEvent::QuickLoadSession)
+        );
+        // Plain letters are typed text, never shortcuts.
+        assert_eq!(text_capture_key(0x53, false, false), None);
+        assert_eq!(text_capture_key(0x4F, false, true), None);
     }
 }

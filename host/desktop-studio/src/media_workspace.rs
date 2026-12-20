@@ -251,6 +251,21 @@ impl<S: FrameSource + Clone + Send + 'static> MediaWorkspace<S> {
         &self.display
     }
 
+    #[must_use]
+    pub fn grade(&self) -> ColorWheelsGrade {
+        self.grade
+    }
+
+    #[must_use]
+    pub fn title_comp(&self) -> Option<&MotionComp> {
+        self.title.as_ref().map(|t| &t.comp)
+    }
+
+    #[must_use]
+    pub fn title_start_sec(&self) -> Option<f64> {
+        self.title.as_ref().map(|t| t.start_sec)
+    }
+
     /// Whole output frames in the edit.
     #[must_use]
     pub fn frame_count(&self) -> u64 {
@@ -792,12 +807,53 @@ pub fn workspace_from_studio(
     Ok(ws)
 }
 
+/// Persistent snapshot of an open [`LiveMedia`] workspace.
+pub(crate) struct LiveMediaSnapshot {
+    pub config: MediaWorkspaceConfig,
+    pub grade: ColorWheelsGrade,
+    pub display: ColorPipelineSpec,
+    pub title: Option<(MotionComp, f64)>,
+}
+
 /// Live Media Studio workspace state held by the app.
 pub(crate) struct LiveMedia {
     ws: MediaWorkspace,
     clips: Vec<crate::studio_shell::MediaClip>,
     shown: Option<MediaFrame>,
     export: Option<MediaExportJob>,
+}
+
+impl LiveMedia {
+    pub(crate) fn snapshot_state(&self) -> LiveMediaSnapshot {
+        LiveMediaSnapshot {
+            config: self.ws.config,
+            grade: self.ws.grade,
+            display: self.ws.display.clone(),
+            title: self
+                .ws
+                .title
+                .as_ref()
+                .map(|t| (t.comp.clone(), t.start_sec)),
+        }
+    }
+
+    pub(crate) fn restore(
+        media: &MediaStudioState,
+        snapshot: LiveMediaSnapshot,
+    ) -> Result<Self, String> {
+        let mut ws = workspace_from_studio(media, snapshot.config)?;
+        ws.set_grade(snapshot.grade)?;
+        ws.set_display(snapshot.display)?;
+        if let Some((comp, start_sec)) = snapshot.title {
+            ws.set_title(comp, start_sec)?;
+        }
+        Ok(Self {
+            ws,
+            clips: media.clips.clone(),
+            shown: None,
+            export: None,
+        })
+    }
 }
 
 impl DesktopStudioApp {
@@ -858,6 +914,12 @@ impl DesktopStudioApp {
         }
         self.media_workspace = None;
         Ok(())
+    }
+
+    /// Read-only access to the live workspace (config, edit, grade, display, title).
+    #[must_use]
+    pub fn media_workspace(&self) -> Option<&MediaWorkspace> {
+        self.media_workspace.as_ref().map(|l| &l.ws)
     }
 
     /// Mutable access to the live workspace (grade, display transform, title, audio).

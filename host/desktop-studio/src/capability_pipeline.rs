@@ -34,10 +34,9 @@ use providers::rendering::{
     pack_vec3_rgba32f,
 };
 pub use providers::simulation::{
-    FemEquilibrium, FemPipelineResult, MeshComparison, check_cad_fem_mesh, check_fem_mesh,
-    default_fem_config, execute_real_fem_nonlinear,
-    execute_real_fem_solve,
-    execute_real_fem_solve_with_spec,
+    FemEquilibrium, FemPipelineResult, MESH_CONVERGENCE_TOL_PCT, MeshComparison,
+    check_cad_fem_mesh, check_fem_mesh, default_fem_config, execute_real_fem_nonlinear,
+    execute_real_fem_solve, execute_real_fem_solve_with_spec, verify_fem_export,
 };
 pub use providers::studio_workflows::{
     AudioDspResult, CadCamDeliverableResult, CadPipelineResult, GeoPipelineResult,

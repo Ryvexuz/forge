@@ -76,6 +76,19 @@ impl MotorPanel {
     pub fn visible(&self) -> bool {
         self.shown
     }
+    /// The diagram differs from its file, or from a new diagram when it
+    /// was never opened or saved.
+    pub fn dirty(&self) -> bool {
+        let Some(diagram) = &self.diagram else {
+            return false;
+        };
+        let saved = match &self.saved {
+            Some((_, text)) => Some(text.clone()),
+            None => MotorDiagram::new().and_then(|fresh| fresh.write()).ok(),
+        };
+        diagram.write().ok() != saved
+    }
+
     pub fn diagram(&self) -> Option<&MotorDiagram> {
         self.diagram.as_ref()
     }

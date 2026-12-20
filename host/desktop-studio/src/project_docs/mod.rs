@@ -1,0 +1,156 @@
+//! Unified project-document persistence for Studio workspaces inside
+//! `StudioSessionData::studio_docs` (`BSSESSION 6`).
+//!
+//! Each studio document module implements a two-phase atomic contract:
+//! - `capture`: serializes live studio state into a deterministic UTF-8 payload
+//!   (returning `Ok(None)` when the studio is untouched at fresh default state).
+//! - `prepare`: purely parses and fail-closed validates a payload without
+//!   mutating [`DesktopStudioApp`].
+//! - `install` / `reset`: infallibly installs validated state (or resets to
+//!   defaults when the document key is absent from the loaded project).
+
+pub mod cad_part;
+pub mod dcc_stage;
+pub mod image_doc;
+pub mod media_ws;
+
+use crate::{DesktopStudioApp, session::StudioSessionData};
+
+/// Canonical `StudioSessionData::studio_docs` keys owned by IW1-B studio modules.
+pub const MANAGED_DOC_KEYS: &[&str] = &[
+    image_doc::DOC_KEY,
+    cad_part::DOC_KEY,
+    dcc_stage::DOC_KEY,
+    media_ws::DOC_KEY,
+];
+
+/// Fully validated studio documents ready for infallible installation into
+/// [`DesktopStudioApp`] after all session checks succeed.
+pub struct PreparedProjectDocs {
+    pub image_doc: Option<image_doc::PreparedImageDoc>,
+    pub cad_part: Option<cad_part::PreparedCadPart>,
+    pub dcc_stage: Option<dcc_stage::PreparedDccStage>,
+    pub media_ws: Option<media_ws::PreparedMediaWs>,
+}
+
+impl PreparedProjectDocs {
+    /// Returns `true` when at least one managed studio document is present.
+    #[must_use]
+    pub fn any_present(&self) -> bool {
+        self.image_doc.is_some()
+            || self.cad_part.is_some()
+            || self.dcc_stage.is_some()
+            || self.media_ws.is_some()
+    }
+}
+
+/// Captures all 4 managed studio documents from `app` into `data.studio_docs`,
+/// preserving any unmanaged entries (e.g. `daw`, `study`, `eda`) and enforcing
+/// `StudioSessionData::set_studio_doc` count and byte limits.
+///
+/// If a managed studio is at its unedited default state (`Ok(None)`), any stale
+/// entry under its key is removed so previously saved docs do not resurrect
+/// after being cleared/disabled.
+pub fn capture_all(app: &DesktopStudioApp, data: &mut StudioSessionData) -> Result<(), String> {
+    update_doc(data, image_doc::DOC_KEY, image_doc::capture(app)?)?;
+    update_doc(data, cad_part::DOC_KEY, cad_part::capture(app)?)?;
+    update_doc(data, dcc_stage::DOC_KEY, dcc_stage::capture(app)?)?;
+    update_doc(data, media_ws::DOC_KEY, media_ws::capture(app)?)?;
+    Ok(())
+}
+
+fn update_doc(
+    data: &mut StudioSessionData,
+    key: &str,
+    payload: Option<String>,
+) -> Result<(), String> {
+    match payload {
+        Some(text) => data.set_studio_doc(key, text),
+        None => {
+            data.remove_studio_doc(key);
+            Ok(())
+        }
+    }
+}
+
+/// Pure, fail-closed parse and validation of every managed studio document
+/// present in `data`. Performs zero mutation of [`DesktopStudioApp`].
+pub fn prepare_all(data: &StudioSessionData) -> Result<PreparedProjectDocs, String> {
+    let image_doc = data
+        .studio_doc(image_doc::DOC_KEY)
+        .map(image_doc::prepare)
+        .transpose()
+        .map_err(|e| format!("project document '{}' invalid: {e}", image_doc::DOC_KEY))?;
+    let cad_part = data
+        .studio_doc(cad_part::DOC_KEY)
+        .map(cad_part::prepare)
+        .transpose()
+        .map_err(|e| format!("project document '{}' invalid: {e}", cad_part::DOC_KEY))?;
+    let dcc_stage = data
+        .studio_doc(dcc_stage::DOC_KEY)
+        .map(dcc_stage::prepare)
+        .transpose()
+        .map_err(|e| format!("project document '{}' invalid: {e}", dcc_stage::DOC_KEY))?;
+    let media_ws = data
+        .studio_doc(media_ws::DOC_KEY)
+        .map(media_ws::prepare)
+        .transpose()
+        .map_err(|e| format!("project document '{}' invalid: {e}", media_ws::DOC_KEY))?;
+    Ok(PreparedProjectDocs {
+        image_doc,
+        cad_part,
+        dcc_stage,
+        media_ws,
+    })
+}
+
+/// Infallibly installs all prepared studio documents into `app`, resetting any
+/// managed studio whose key was absent from the loaded project.
+pub fn install_all(app: &mut DesktopStudioApp, prepared: PreparedProjectDocs) {
+    match prepared.image_doc {
+        Some(doc) => image_doc::install(app, doc),
+        None => image_doc::reset(app),
+    }
+    match prepared.cad_part {
+        Some(part) => cad_part::install(app, part),
+        None => cad_part::reset(app),
+    }
+    match prepared.dcc_stage {
+        Some(stage) => dcc_stage::install(app, stage),
+        None => dcc_stage::reset(app),
+    }
+    match prepared.media_ws {
+        Some(ws) => media_ws::install(app, ws),
+        None => media_ws::reset(app),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::DesktopStudioApp;
+
+    #[test]
+    fn default_app_captures_no_managed_docs() {
+        let app = DesktopStudioApp::new_cpu_preview();
+        let data = app.capture_project().expect("capture default project");
+        for key in MANAGED_DOC_KEYS {
+            assert_eq!(
+                data.studio_doc(key),
+                None,
+                "default app should not emit managed doc '{key}'"
+            );
+        }
+    }
+
+    #[test]
+    fn unmanaged_docs_are_preserved_across_capture_all() {
+        let mut app = DesktopStudioApp::new_cpu_preview();
+        app.set_project_doc("daw", "tracks=4".into()).unwrap();
+        let data = app.capture_project().expect("capture project");
+        assert_eq!(data.studio_doc("daw"), Some("tracks=4"));
+        for key in MANAGED_DOC_KEYS {
+            assert_eq!(data.studio_doc(key), None);
+        }
+    }
+}

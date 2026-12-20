@@ -1,6 +1,6 @@
 //! Shared by normal Studio saves and automatic recovery copies.
 //! An observed project is replaceable only at its observed revision.
-use super::{MAX_PROJECT_BYTES, StudioSessionData};
+use super::{MAX_FILE_BYTES, StudioSessionData};
 use foundation::sha256::sha256;
 use std::{
     cell::RefCell,
@@ -27,9 +27,9 @@ fn key(path: &Path) -> Result<PathBuf, String> {
 
 fn read_text(file: &File) -> io::Result<String> {
     let mut value = String::new();
-    file.take(MAX_PROJECT_BYTES as u64 + 1)
+    file.take(MAX_FILE_BYTES as u64 + 1)
         .read_to_string(&mut value)?;
-    if value.len() > MAX_PROJECT_BYTES {
+    if value.len() > MAX_FILE_BYTES {
         return Err(io::Error::other("project exceeds size limit"));
     }
     Ok(value)
@@ -46,10 +46,13 @@ impl Projects {
         self.0.borrow_mut().insert(path, digest);
     }
 
+    /// Opens a project. Linked material groups resolve from the project's
+    /// own folder, so a cold open needs no prior library selection.
     pub(crate) fn open(path: &Path) -> Result<(StudioSessionData, PathBuf, Digest), String> {
         let path = key(path)?;
         let text = read(&path)?;
-        let data = StudioSessionData::from_text(&text)?;
+        let folder = path.parent().ok_or("Missing project folder")?;
+        let data = StudioSessionData::from_text_in(&text, folder)?;
         Ok((data, path, sha256(text.as_bytes())))
     }
 
@@ -63,6 +66,42 @@ impl Projects {
             .copied()
             .map_or(Target::Create, Target::Matching);
         let digest = publish(&path, data, expected)?;
+        self.remember(path, digest);
+        Ok(())
+    }
+
+    /// Save the named project. Only the open project (`current`) may be
+    /// replaced, at its observed revision. Any other existing file is refused,
+    /// even one this session opened or saved earlier.
+    pub(crate) fn save_project(
+        &self,
+        path: &Path,
+        current: Option<&Path>,
+        data: &StudioSessionData,
+    ) -> Result<(), String> {
+        prepare(path)?;
+        let path = key(path)?;
+        let is_current = current
+            .and_then(|current| key(current).ok())
+            .is_some_and(|current| current == path);
+        let expected = match self.0.borrow().get(&path) {
+            Some(digest) if is_current => Target::Matching(*digest),
+            _ => Target::Create,
+        };
+        let digest = publish(&path, data, expected)?;
+        self.remember(path, digest);
+        Ok(())
+    }
+
+    /// Replace a Studio-owned slot (the F6 quicksave) whatever it holds.
+    pub(crate) fn save_replacing(
+        &self,
+        path: &Path,
+        data: &StudioSessionData,
+    ) -> Result<(), String> {
+        prepare(path)?;
+        let path = key(path)?;
+        let digest = publish(&path, data, Target::Replace)?;
         self.remember(path, digest);
         Ok(())
     }
@@ -104,7 +143,16 @@ pub(super) fn publish(
             Target::Replace => fs::rename(&temp, path),
             Target::Create => {
                 // Publish a complete file without a check-then-overwrite race.
-                fs::hard_link(&temp, path)?;
+                fs::hard_link(&temp, path).map_err(|e| {
+                    if e.kind() == io::ErrorKind::AlreadyExists {
+                        io::Error::new(
+                            e.kind(),
+                            "refusing to overwrite a file that is not the open project. Open it first or choose another name",
+                        )
+                    } else {
+                        e
+                    }
+                })?;
                 fs::remove_file(&temp)
             }
             Target::Matching(previous) => {

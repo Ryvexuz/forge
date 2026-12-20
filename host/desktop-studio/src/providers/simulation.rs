@@ -14,8 +14,10 @@ use fem::{
     TetMesh, Vec3 as FemVec3, cantilever_fundamental_omega1, solve_cantilever_beam,
     solve_tet3d_elasticity, solve_tet3d_nonlinear_nedo,
 };
-use foundation::json::{JsonValue as Json, to_json_canonical};
-use live_link::{FemAnalysisPayload, LiveDocument, MaterialSpec, PartGeometry, PhysicalAssetRecord};
+use foundation::json::{JsonValue as Json, parse_json, to_json_canonical};
+use live_link::{
+    FemAnalysisPayload, LiveDocument, MaterialSpec, PartGeometry, PhysicalAssetRecord,
+};
 use std::sync::Arc;
 
 use super::contract_from_registry;
@@ -52,6 +54,8 @@ pub struct FemPipelineResult {
     pub rms_von_mises_pa: f64,
     pub peak_position_m: Option<[f64; 3]>,
     pub refinement: Option<MeshComparison>,
+    /// True only when a doubled mesh agreed with this one; see [`MeshComparison::converged`].
+    pub mesh_convergence_verified: bool,
     pub equilibrium: FemEquilibrium,
     /// Preview only. Yield divided by the recovered peak, with no convergence or certification claim.
     pub safety_factor: Option<f64>,
@@ -78,23 +82,65 @@ pub struct MeshComparison {
     pub peak_position_m: Option<[f64; 3]>,
     pub peak_change_pct: Option<f64>,
     pub rms_change_pct: Option<f64>,
+    /// Both meshes put the stress peak on the same node. A peak that moves
+    /// with the mesh marks a stress singularity, which never converges.
+    pub peak_location_stable: bool,
+    /// Every stress and displacement change is defined and within
+    /// [`MESH_CONVERGENCE_TOL_PCT`], and the peak location is stable.
+    pub converged: bool,
 }
 
+/// Largest relative change, in percent, between the base and doubled meshes
+/// for the peak and RMS stress and the maximum and loaded-mean deflection.
+pub const MESH_CONVERGENCE_TOL_PCT: f64 = 1.0;
+
 impl MeshComparison {
-    fn between(base: &FemPipelineResult, fine: &FemPipelineResult) -> Self {
+    fn between(base: &FemPipelineResult, fine: &FemPipelineResult, dims_m: [f64; 3]) -> Self {
         let percent = |a: f64, b: f64| (a > 0.0).then(|| 100.0 * (b / a - 1.0));
-        Self {
+        // Every base node is also a refined node, so a stable peak lies within
+        // half a refined cell on each axis.
+        let peak_location_stable = match (base.peak_position_m, fine.peak_position_m) {
+            (Some(a), Some(b)) => {
+                (0..3).all(|i| (a[i] - b[i]).abs() <= 0.25 * dims_m[i] / REFINED_CELLS[i] as f64)
+            }
+            _ => false,
+        };
+        let mut check = Self {
             cells: REFINED_CELLS,
             peak_pa: fine.max_von_mises_pa,
             rms_pa: fine.rms_von_mises_pa,
             max_y_m: fine.tet_max_deflection_m,
             loaded_mean_deflection_m: fine.loaded_mean_deflection_m,
             max_y_change_pct: percent(base.tet_max_deflection_m, fine.tet_max_deflection_m),
-            loaded_mean_change_pct: percent(base.loaded_mean_deflection_m, fine.loaded_mean_deflection_m),
+            loaded_mean_change_pct: percent(
+                base.loaded_mean_deflection_m,
+                fine.loaded_mean_deflection_m,
+            ),
             equilibrium: fine.equilibrium,
             peak_position_m: fine.peak_position_m,
             peak_change_pct: percent(base.max_von_mises_pa, fine.max_von_mises_pa),
             rms_change_pct: percent(base.rms_von_mises_pa, fine.rms_von_mises_pa),
+            peak_location_stable,
+            converged: false,
+        };
+        check.converged = check.peak_location_stable
+            && [
+                check.peak_change_pct,
+                check.rms_change_pct,
+                check.max_y_change_pct,
+                check.loaded_mean_change_pct,
+            ]
+            .iter()
+            .all(|d| d.is_some_and(|d| d.abs() <= MESH_CONVERGENCE_TOL_PCT));
+        check
+    }
+
+    /// The value recorded as `mesh_convergence_status` in the FEM export.
+    fn status(check: Option<&Self>) -> &'static str {
+        match check {
+            None => "unchecked",
+            Some(c) if c.converged => "converged",
+            Some(_) => "unconverged",
         }
     }
 }
@@ -126,7 +172,10 @@ impl FemEquilibrium {
         let moment_tol = force_tol * span;
         let within = |v: FemVec3, tol: f64| tol.is_finite() && v.length_hypot() <= tol;
         if !within(self.applied_force_n - requested, force_tol)
-            || !within(self.applied_moment_about_origin_nm - center.cross(requested), moment_tol)
+            || !within(
+                self.applied_moment_about_origin_nm - center.cross(requested),
+                moment_tol,
+            )
         {
             return Err("FEM applied force or moment disagrees with requested load".into());
         }
@@ -141,14 +190,23 @@ impl FemEquilibrium {
     fn export(&self, fields: &mut BTreeMap<String, Json>) {
         for (name, value) in [
             ("applied_force_n", self.applied_force_n),
-            ("applied_moment_about_origin_nm", self.applied_moment_about_origin_nm),
+            (
+                "applied_moment_about_origin_nm",
+                self.applied_moment_about_origin_nm,
+            ),
             ("left_reaction_n", self.left_reaction_n),
             ("right_reaction_n", self.right_reaction_n),
-            ("reaction_moment_about_origin_nm", self.reaction_moment_about_origin_nm),
+            (
+                "reaction_moment_about_origin_nm",
+                self.reaction_moment_about_origin_nm,
+            ),
             ("force_residual_n", self.force_residual_n()),
             ("moment_residual_nm", self.moment_residual_nm()),
         ] {
-            fields.insert(name.into(), Json::Array(value.to_array().map(Json::Float).to_vec()));
+            fields.insert(
+                name.into(),
+                Json::Array(value.to_array().map(Json::Float).to_vec()),
+            );
         }
     }
 }
@@ -248,13 +306,19 @@ pub fn check_cad_fem_mesh(
     doc: &mut LiveDocument,
     expected: &PhysicalAssetRecord,
 ) -> Result<FemPipelineResult, String> {
-    let part = doc.verified_part(&expected.part_id).map_err(|e| e.to_string())?;
+    let part = doc
+        .verified_part(&expected.part_id)
+        .map_err(|e| e.to_string())?;
     if part != expected {
         return Err("stale CAD study input".into());
     }
     publish_study(
-        sim, doc, &expected.part_id, expected.dimensions_m,
-        &expected.phys.material, StudyTarget::CheckCadMesh,
+        sim,
+        doc,
+        &expected.part_id,
+        expected.dimensions_m,
+        &expected.phys.material,
+        StudyTarget::CheckCadMesh,
     )
 }
 
@@ -548,6 +612,7 @@ fn compute_study(
             rms_von_mises_pa: solution.rms_von_mises_pa,
             peak_position_m,
             refinement: None,
+            mesh_convergence_verified: false,
             equilibrium,
             safety_factor,
             beam_model,
@@ -586,11 +651,7 @@ impl Study {
         }));
     }
 
-    fn export(
-        &self,
-        sim: &SimStudioState,
-        part: &PhysicalAssetRecord,
-    ) -> Result<String, String> {
+    fn export(&self, sim: &SimStudioState, part: &PhysicalAssetRecord) -> Result<String, String> {
         let dims = part.dimensions_m;
         let mat = &part.phys.material;
         let source = &part.source;
@@ -604,9 +665,18 @@ impl Study {
                 ("max_von_mises_pa".into(), Json::Float(check.peak_pa)),
                 ("rms_von_mises_pa".into(), Json::Float(check.rms_pa)),
                 ("max_abs_y_m".into(), Json::Float(check.max_y_m)),
-                ("loaded_mean_deflection_m".into(), Json::Float(check.loaded_mean_deflection_m)),
-                ("max_y_change_pct".into(), check.max_y_change_pct.map_or(Json::Null, Json::Float)),
-                ("loaded_mean_change_pct".into(), check.loaded_mean_change_pct.map_or(Json::Null, Json::Float)),
+                (
+                    "loaded_mean_deflection_m".into(),
+                    Json::Float(check.loaded_mean_deflection_m),
+                ),
+                (
+                    "max_y_change_pct".into(),
+                    check.max_y_change_pct.map_or(Json::Null, Json::Float),
+                ),
+                (
+                    "loaded_mean_change_pct".into(),
+                    check.loaded_mean_change_pct.map_or(Json::Null, Json::Float),
+                ),
                 (
                     "peak_position_m".into(),
                     check.peak_position_m.map_or(Json::Null, vector),
@@ -619,10 +689,19 @@ impl Study {
                     "rms_change_pct".into(),
                     check.rms_change_pct.map_or(Json::Null, Json::Float),
                 ),
+                (
+                    "peak_location_stable".into(),
+                    Json::Bool(check.peak_location_stable),
+                ),
+                ("converged".into(), Json::Bool(check.converged)),
             ]);
             check.equilibrium.export(&mut fields);
             Json::Object(fields)
         });
+        let converged = r
+            .refinement
+            .as_ref()
+            .filter(|c| c.converged && r.mesh_convergence_verified);
         let support = if sim.load_case() == BeamCase::SimplySupported {
             "pin_roller"
         } else {
@@ -631,15 +710,37 @@ impl Study {
         let fields = [
             ("part_id", Json::String(part.part_id.clone())),
             ("part_revision", Json::Int(part.revision as i64)),
-            ("geometry_revision", Json::Int(part.geometry_revision as i64)),
+            (
+                "geometry_revision",
+                Json::Int(part.geometry_revision as i64),
+            ),
             ("source_asset", Json::Int(source.id.0 as i64)),
             ("source_version", Json::Int(source.version as i64)),
             ("source_sha256", Json::String(source.payload_sha256.clone())),
-            ("source_manifest_sha256", Json::String(source.manifest_sha256.clone())),
-            ("step_sha256", source.metadata.get("step_sha256").cloned().map_or(Json::Null, Json::String)),
-            ("source_unit", Json::String(part.source_frame.unit.as_str().into())),
-            ("source_up_axis", Json::String(part.source_frame.up_axis.as_str().into())),
-            ("source_origin", Json::String(format!("{:?}", part.source_frame.origin))),
+            (
+                "source_manifest_sha256",
+                Json::String(source.manifest_sha256.clone()),
+            ),
+            (
+                "step_sha256",
+                source
+                    .metadata
+                    .get("step_sha256")
+                    .cloned()
+                    .map_or(Json::Null, Json::String),
+            ),
+            (
+                "source_unit",
+                Json::String(part.source_frame.unit.as_str().into()),
+            ),
+            (
+                "source_up_axis",
+                Json::String(part.source_frame.up_axis.as_str().into()),
+            ),
+            (
+                "source_origin",
+                Json::String(format!("{:?}", part.source_frame.origin)),
+            ),
             ("unit", Json::String("m".into())),
             ("origin", Json::String("CornerMin".into())),
             ("friction_coeff", Json::Float(mat.friction_coeff)),
@@ -672,10 +773,37 @@ impl Study {
                 "stress_recovery",
                 Json::String("element_vertex_peak".into()),
             ),
-            ("mesh_convergence_verified", Json::Bool(false)),
+            (
+                "mesh_convergence_verified",
+                Json::Bool(r.mesh_convergence_verified),
+            ),
+            (
+                "mesh_convergence_status",
+                Json::String(MeshComparison::status(r.refinement.as_ref()).into()),
+            ),
+            (
+                "mesh_convergence_tol_pct",
+                Json::Float(MESH_CONVERGENCE_TOL_PCT),
+            ),
+            // Released only after a passing refinement check, from the finer mesh.
+            (
+                "converged_max_von_mises_pa",
+                converged.map_or(Json::Null, |c| Json::Float(c.peak_pa)),
+            ),
+            (
+                "converged_sf",
+                converged
+                    .filter(|c| c.peak_pa > 0.0)
+                    .map_or(Json::Null, |c| {
+                        Json::Float(mat.yield_strength_pa / c.peak_pa)
+                    }),
+            ),
             ("stress_verified", Json::Bool(false)),
             ("safety_factor_verified", Json::Bool(false)),
-            ("safety_factor_basis", Json::String("yield_over_preview_peak".into())),
+            (
+                "safety_factor_basis",
+                Json::String("yield_over_preview_peak".into()),
+            ),
             ("geometry", Json::String("rectangular_box".into())),
             ("up_axis", Json::String("Y".into())),
             ("dims_m", vector(dims)),
@@ -785,11 +913,16 @@ fn publish_candidate(
                 .map_err(|e| e.to_string())?;
         }
     }
-    let input = doc.verified_part(part_id).map_err(|e| e.to_string())?.clone();
+    let input = doc
+        .verified_part(part_id)
+        .map_err(|e| e.to_string())?
+        .clone();
     let mut study = compute_study(sim, dims, material, SOLID_CELLS)?;
     if matches!(target, StudyTarget::CheckMesh | StudyTarget::CheckCadMesh) {
         let fine = compute_study(sim, dims, material, REFINED_CELLS)?;
-        study.result.refinement = Some(MeshComparison::between(&study.result, &fine.result));
+        let check = MeshComparison::between(&study.result, &fine.result, dims);
+        study.result.mesh_convergence_verified = check.converged;
+        study.result.refinement = Some(check);
     }
     let r = &study.result;
     let fem = FemAnalysisPayload {
@@ -822,6 +955,8 @@ fn publish_candidate(
         )
         .map_err(|e| e.to_string())?;
     let payload = study.export(sim, &attached)?;
+    // The written export must bind to the exact geometry revision it was solved on.
+    verify_fem_export(&attached, payload.as_bytes())?;
     let mut meta = attached.source_metadata();
     meta.insert("origin".into(), "CornerMin".into());
     meta.insert("format".into(), "fem_json".into());
@@ -845,6 +980,275 @@ fn publish_candidate(
     study.display(sim);
     study.result.asset_uri = uri;
     Ok(study.result)
+}
+
+/// Fail closed unless a FEM JSON export was solved on exactly `part`: the same
+/// part, `geometry_revision`, analysis revision, CAD source, units, dimensions
+/// and material. A convergence claim must carry its passing refinement check.
+pub fn verify_fem_export(part: &PhysicalAssetRecord, payload: &[u8]) -> Result<(), String> {
+    let text = std::str::from_utf8(payload).map_err(|_| "foreign FEM export: not UTF-8")?;
+    let json = parse_json(text).map_err(|e| format!("foreign FEM export: unreadable JSON: {e}"))?;
+    let data = json
+        .as_object()
+        .ok_or("foreign FEM export: not an object")?;
+    let get = |key: &str| {
+        data.get(key)
+            .ok_or_else(|| format!("FEM export lacks {key}"))
+    };
+    let uint = |key: &str| {
+        get(key)?
+            .as_u64()
+            .ok_or_else(|| format!("FEM {key} is not an integer"))
+    };
+    let string = |key: &str| {
+        get(key)?
+            .as_str()
+            .ok_or_else(|| format!("FEM {key} is not text"))
+    };
+    let float = |key: &str| {
+        get(key)?
+            .as_f64()
+            .ok_or_else(|| format!("FEM {key} is not a number"))
+    };
+    if string("part_id")? != part.part_id {
+        return Err("foreign FEM export: another part".into());
+    }
+    let geometry = uint("geometry_revision")?;
+    if geometry != part.geometry_revision {
+        return Err(format!(
+            "stale FEM result: geometry_revision {geometry} does not match CAD geometry_revision {}",
+            part.geometry_revision
+        ));
+    }
+    if uint("part_revision")? != part.revision
+        || uint("source_asset")? != part.source.id.0
+        || uint("source_version")? != part.source.version
+        || string("source_sha256")? != part.source.payload_sha256
+        || string("source_manifest_sha256")? != part.source.manifest_sha256
+    {
+        return Err("stale FEM result: solved on another CAD source revision".into());
+    }
+    if string("unit")? != "m"
+        || string("up_axis")? != "Y"
+        || string("source_unit")? != part.source_frame.unit.as_str()
+        || string("source_up_axis")? != part.source_frame.up_axis.as_str()
+    {
+        return Err("FEM export units or frame do not match the CAD part".into());
+    }
+    let dims = get("dims_m")?
+        .as_array()
+        .ok_or("FEM dims_m is not an array")?;
+    if dims.len() != 3
+        || dims
+            .iter()
+            .zip(part.dimensions_m)
+            .any(|(v, d)| v.as_f64() != Some(d))
+    {
+        return Err("FEM export dimensions do not match the CAD part".into());
+    }
+    let mat = &part.phys.material;
+    if string("material")? != mat.name
+        || float("youngs_modulus_pa")? != mat.youngs_modulus_pa
+        || float("nu")? != mat.poisson_ratio
+        || float("density_kg_m3")? != mat.density_kg_m3
+        || float("yield_strength_pa")? != mat.yield_strength_pa
+    {
+        return Err("FEM export material does not match the CAD part".into());
+    }
+    verify_fem_convergence(data, mat.yield_strength_pa)
+}
+
+/// Recomputes the convergence verdict from the exported coarse and refined
+/// numbers. The self-declared `converged`, `mesh_convergence_verified` and
+/// `mesh_convergence_status` must all agree with it, and the converged stress
+/// and safety factor are released only from a passing refined mesh.
+fn verify_fem_convergence(data: &BTreeMap<String, Json>, yield_pa: f64) -> Result<(), String> {
+    let forged = |why: &str| {
+        Err(format!(
+            "FEM convergence claim is not backed by its refinement: {why}"
+        ))
+    };
+    let field = |obj: &BTreeMap<String, Json>, key: &str| {
+        obj.get(key)
+            .cloned()
+            .ok_or_else(|| format!("FEM export lacks {key}"))
+    };
+    let finite = |obj: &BTreeMap<String, Json>, key: &str| {
+        field(obj, key)?
+            .as_f64()
+            .filter(|v| v.is_finite())
+            .ok_or_else(|| format!("FEM {key} is not a finite number"))
+    };
+    let flag = |obj: &BTreeMap<String, Json>, key: &str| {
+        field(obj, key)?
+            .as_bool()
+            .ok_or_else(|| format!("FEM {key} is not a flag"))
+    };
+    let cells = |obj: &BTreeMap<String, Json>| -> Result<[u64; 3], String> {
+        let v = field(obj, "mesh_cells")?;
+        let axes: Vec<u64> = v
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .filter_map(Json::as_u64)
+                    .filter(|&n| n > 0)
+                    .collect()
+            })
+            .unwrap_or_default();
+        <[u64; 3]>::try_from(axes).map_err(|_| "FEM mesh_cells is not three positive counts".into())
+    };
+    let verified = flag(data, "mesh_convergence_verified")?;
+    let status = field(data, "mesh_convergence_status")?;
+    let status = status
+        .as_str()
+        .ok_or("FEM mesh_convergence_status is not text")?;
+    let tol = finite(data, "mesh_convergence_tol_pct")?;
+    if !(tol > 0.0 && tol <= MESH_CONVERGENCE_TOL_PCT) {
+        return forged("mesh_convergence_tol_pct is outside (0, MESH_CONVERGENCE_TOL_PCT]");
+    }
+    let released = [
+        field(data, "converged_max_von_mises_pa")?,
+        field(data, "converged_sf")?,
+    ];
+    let refinement = field(data, "refinement")?;
+    let converged = match &refinement {
+        Json::Null => {
+            if status != "unchecked" {
+                return forged("no refinement, so mesh_convergence_status must be unchecked");
+            }
+            false
+        }
+        Json::Object(fine) => {
+            let coarse = cells(data)?;
+            let refined = cells(fine)?;
+            if (0..3).any(|i| refined[i] <= coarse[i]) {
+                return forged(
+                    "refined mesh_cells is not finer than the solved mesh on every axis",
+                );
+            }
+            // Each change is recomputed from the coarse result and the refined
+            // mesh, so a forged percentage cannot hide a moving peak.
+            let mut within = true;
+            for (change, coarse_key, fine_key, scale) in [
+                (
+                    "peak_change_pct",
+                    "max_von_mises_pa",
+                    "max_von_mises_pa",
+                    1.0,
+                ),
+                (
+                    "rms_change_pct",
+                    "rms_von_mises_pa",
+                    "rms_von_mises_pa",
+                    1.0,
+                ),
+                (
+                    "max_y_change_pct",
+                    "tet_max_deflection_mm",
+                    "max_abs_y_m",
+                    1e-3,
+                ),
+                (
+                    "loaded_mean_change_pct",
+                    "loaded_mean_deflection_m",
+                    "loaded_mean_deflection_m",
+                    1.0,
+                ),
+            ] {
+                let base = finite(data, coarse_key)? * scale;
+                let next = finite(fine, fine_key)?;
+                let expected = (base > 0.0).then(|| 100.0 * (next / base - 1.0));
+                let claimed = match field(fine, change)? {
+                    Json::Null => None,
+                    v => Some(v.as_f64().filter(|d| d.is_finite()).ok_or_else(|| {
+                        format!("FEM refinement {change} is not a finite number")
+                    })?),
+                };
+                match (claimed, expected) {
+                    (Some(c), Some(e))
+                        if e.is_finite() && (c - e).abs() <= 1e-9 * e.abs().max(1.0) =>
+                    {
+                        within &= c.abs() <= tol;
+                    }
+                    (None, None) => within = false,
+                    _ => return forged(&format!("{change} does not match the exported meshes")),
+                }
+            }
+            // The peak location verdict is recomputed from both exported
+            // positions: a stable peak lies within half a refined cell.
+            let position = |obj: &BTreeMap<String, Json>| -> Result<Option<[f64; 3]>, String> {
+                match field(obj, "peak_position_m")? {
+                    Json::Null => Ok(None),
+                    v => finite_vec3(&v)
+                        .map(Some)
+                        .ok_or_else(|| "FEM peak_position_m is not three finite numbers".into()),
+                }
+            };
+            let dims = finite_vec3(&field(data, "dims_m")?)
+                .filter(|d| d.iter().all(|&x| x > 0.0))
+                .ok_or("FEM dims_m is not three positive finite numbers")?;
+            let stable = match (position(data)?, position(fine)?) {
+                (Some(a), Some(b)) => {
+                    (0..3).all(|i| (a[i] - b[i]).abs() <= 0.25 * dims[i] / refined[i] as f64)
+                }
+                _ => false,
+            };
+            if flag(fine, "peak_location_stable")? != stable {
+                return forged("peak_location_stable contradicts the exported peak positions");
+            }
+            let converged = stable && within;
+            if flag(fine, "converged")? != converged {
+                return forged("refinement converged flag contradicts its own metrics");
+            }
+            let expected = if converged {
+                "converged"
+            } else {
+                "unconverged"
+            };
+            if status != expected {
+                return forged(&format!("mesh_convergence_status must be {expected}"));
+            }
+            if converged {
+                let peak = finite(fine, "max_von_mises_pa")?;
+                let sf = yield_pa / peak;
+                let same = |v: &Json, want: f64| {
+                    v.as_f64().is_some_and(|x| {
+                        want.is_finite()
+                            && x.is_finite()
+                            && x > 0.0
+                            && (x - want).abs() <= 1e-12 * want
+                    })
+                };
+                if !(peak > 0.0
+                    && sf.is_finite()
+                    && sf > 0.0
+                    && same(&released[0], peak)
+                    && same(&released[1], sf))
+                {
+                    return forged("converged stress or safety factor is not the refined mesh's");
+                }
+            }
+            converged
+        }
+        _ => return Err("FEM refinement is not an object".into()),
+    };
+    if verified != converged {
+        return forged("mesh_convergence_verified disagrees with the refinement check");
+    }
+    if !converged && released.iter().any(|v| *v != Json::Null) {
+        return Err("FEM export releases converged values without a refinement check".into());
+    }
+    Ok(())
+}
+
+/// Reads a JSON array of exactly three finite numbers.
+fn finite_vec3(v: &Json) -> Option<[f64; 3]> {
+    let items = v.as_array()?;
+    let nums: Vec<f64> = items
+        .iter()
+        .map(|x| x.as_f64().filter(|n| n.is_finite()))
+        .collect::<Option<_>>()?;
+    <[f64; 3]>::try_from(nums).ok()
 }
 
 /// Runs finite-strain 3D tetrahedral hyperelasticity via `fem::nonlinear::solve_tet3d_nonlinear_nedo`.

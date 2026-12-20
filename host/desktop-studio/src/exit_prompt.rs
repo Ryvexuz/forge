@@ -21,7 +21,8 @@ pub(super) enum Prompt {
 }
 
 impl DesktopStudioApp {
-    fn unsaved_editors(&self) -> Vec<&'static str> {
+    /// Every editor and studio document with changes that are not saved.
+    pub fn unsaved_documents(&self) -> Vec<&'static str> {
         let mut editors = Vec::new();
         if self.graph_draft.is_some() {
             editors.push("Graph draft");
@@ -50,6 +51,7 @@ impl DesktopStudioApp {
         {
             editors.push("Dev source");
         }
+        editors.extend(self.dirty_documents().into_iter().map(|doc| doc.label()));
         editors
     }
 
@@ -63,7 +65,7 @@ impl DesktopStudioApp {
         use HostEvent as E;
         use Prompt::*;
         if self.close_prompt == Hidden {
-            if self.unsaved_editors().is_empty() {
+            if !self.remember_close_names() {
                 return false;
             }
             self.close_prompt = Opening;
@@ -113,7 +115,7 @@ impl DesktopStudioApp {
         if self.close_prompt == Prompt::Opening {
             self.close_prompt = Prompt::Visible;
         }
-        let names = self.unsaved_editors().join("  /  ");
+        let names = self.close_names();
         let fb = &mut self.framebuffer;
         let ink = rgb(237, 242, 250);
         let muted = rgb(173, 195, 221);
@@ -122,7 +124,25 @@ impl DesktopStudioApp {
         fb.fill_rounded_rect(348, 206, 584, 298, 12, rgb(25, 34, 49));
         fb.draw_text(388, 241, 1, "B R O A D S W O R D    /    E X I T", accent);
         fb.draw_text(388, 275, 2, "Unsaved changes", ink);
-        fb.draw_text(388, 319, 1, &names, muted);
+        // Wrap the list so every unsaved document stays inside the panel.
+        let mut lines = vec![String::new()];
+        for name in names {
+            let line = lines.last_mut().expect("one line");
+            let next = if line.is_empty() {
+                name.to_string()
+            } else {
+                format!("{line}  /  {name}")
+            };
+            if !line.is_empty() && fb.measure_text_w(&next, 1) > 500 {
+                lines.push(name.to_string());
+            } else {
+                *line = next;
+            }
+        }
+        let top = 326 - 7 * lines.len().min(3) as i32;
+        for (i, line) in lines.iter().take(3).enumerate() {
+            fb.draw_text(388, top + 14 * i as i32, 1, line, muted);
+        }
         fb.draw_text(
             388,
             357,

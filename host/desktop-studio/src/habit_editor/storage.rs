@@ -82,7 +82,7 @@ impl Kit {
             return Err("Expected artwork only".into());
         }
         let mat = art
-            .restored_material()?
+            .restored_material(&crate::material_graph::active_library_dir())?
             .ok_or("Paint or apply a graph first")?;
         let mut doc = LiveDocument::new();
         doc.db

@@ -1,13 +1,14 @@
 //! Hosted `nodegraph` procedural texture pipeline (`Node 1.7`), unified `BSSESSION`
 //! workspace persistence (`Nodes 4.2`-`4.7`), and tablet latency CSV logging (`Nodes 1.1`/`2.2`).
 
+use std::collections::BTreeMap;
 use std::fs::File;
 pub mod recovery;
 pub(crate) mod storage;
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 
-use crate::material_graph::open_graph;
+use crate::material_graph::{active_library_dir, open_graph, open_graph_in_dir};
 use crate::studio_shell::AudioMasterFx;
 use live_link::level::LevelBiome;
 use nodegraph::document::GraphDocument;
@@ -226,6 +227,13 @@ const MODEL_BYTES: usize = 1 << 20;
 const MAX_SAVED_BYTES: usize = MODEL_BYTES + MAX_SESSION_BYTES + 128;
 const MAX_PROJECT_BYTES: usize = MAX_SAVED_BYTES + 16 * 1024 + 128;
 const DRAFT_HEADER: &str = "BSSESSION 5\ndraft=";
+/// Outer envelope for named studio documents (DAW, DCC stage, CAD, media, image).
+const DOCS_HEADER: &str = "BSSESSION 6\n";
+const DOCS_END: &str = "docs_end\n";
+const MAX_DOCS: usize = 64;
+const MAX_DOCS_BYTES: usize = 8 << 20;
+/// Largest file the storage layer reads: a project plus its studio documents.
+const MAX_FILE_BYTES: usize = MAX_PROJECT_BYTES + MAX_DOCS_BYTES + MAX_DOCS * 96 + 256;
 pub(crate) const SOURCE: &str = "textures://hero/painted_albedo.png";
 
 pub(crate) struct RestoredMaterial {
@@ -281,6 +289,7 @@ impl StudioSessionData {
         graph: &ProceduralTextureGraph,
         paint: &TexturePaintCanvas,
         db: &AssetDb,
+        library_dir: &Path,
     ) -> Result<(), String> {
         let Some(source) = db.get_by_uri(SOURCE) else {
             if paint.stroke_count != 0 || paint.pixels != TexturePaintCanvas::default().pixels {
@@ -299,10 +308,11 @@ impl StudioSessionData {
         // The graph is the base layer. Save only pixels overridden by painting.
         let base = if graph.authored {
             paint.check_source(db)?;
-            let mut copy = ProceduralTextureGraph::authored(
+            let mut copy = ProceduralTextureGraph::authored_in_dir(
                 &graph.source()?,
                 graph.blend_node,
                 graph.solid_node,
+                library_dir,
             )?;
             copy.base_pixels(graph.applied_tint)?
         } else {
@@ -351,7 +361,12 @@ impl StudioSessionData {
         Ok(())
     }
 
-    pub(crate) fn restored_material(&self) -> Result<Option<RestoredMaterial>, String> {
+    /// Rebuilds the saved material. Linked `.bsg` groups resolve from
+    /// `library_dir` (the project's folder), never from thread-local state.
+    pub(crate) fn restored_material(
+        &self,
+        library_dir: &Path,
+    ) -> Result<Option<RestoredMaterial>, String> {
         let Some(body) = self.material.as_ref() else {
             return Ok(None);
         };
@@ -417,7 +432,12 @@ impl StudioSessionData {
                 .and_then(|s| s.split_once(','))
                 .ok_or("invalid material roles")?;
             let id = |s: &str| s.parse::<u64>().map(NodeId).map_err(|_| "invalid role ID");
-            let graph = ProceduralTextureGraph::authored(source, id(output)?, id(solid)?)?;
+            let graph = ProceduralTextureGraph::authored_in_dir(
+                source,
+                id(output)?,
+                id(solid)?,
+                library_dir,
+            )?;
             if graph.blend_factor() != self.nodegraph_blend
                 || graph.solid_luma() != self.nodegraph_solid
                 || tint.is_none()
@@ -492,10 +512,125 @@ pub struct StudioSessionData {
     pub(crate) material: Option<String>,
     pub(crate) model: Option<(bool, String)>,
     pub(crate) graph_draft: Option<String>,
+    /// Studio documents saved inside the project file, keyed by a stable name
+    /// such as `daw` or `dcc_stage`. Unknown entries are preserved on resave.
+    pub(crate) studio_docs: BTreeMap<String, String>,
+}
+
+pub(crate) fn valid_doc_name(name: &str) -> bool {
+    (1..=48).contains(&name.len())
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
+}
+
+/// Whether `docs` may hold `text` under `name`: a valid name, at most
+/// `MAX_DOCS` documents and `MAX_DOCS_BYTES` in total.
+pub(crate) fn check_studio_doc(
+    docs: &BTreeMap<String, String>,
+    name: &str,
+    text: &str,
+) -> Result<(), String> {
+    if !valid_doc_name(name) {
+        return Err(format!("invalid studio document name '{name}'"));
+    }
+    let others: usize = docs
+        .iter()
+        .filter(|(key, _)| key.as_str() != name)
+        .map(|(_, body)| body.len())
+        .sum();
+    if others + text.len() > MAX_DOCS_BYTES || (!docs.contains_key(name) && docs.len() >= MAX_DOCS)
+    {
+        return Err("studio documents exceed the project size limit".into());
+    }
+    Ok(())
 }
 
 impl StudioSessionData {
+    /// Returns a studio document stored in this project.
+    pub fn studio_doc(&self, name: &str) -> Option<&str> {
+        self.studio_docs.get(name).map(String::as_str)
+    }
+
+    /// Names and contents of every stored studio document, in canonical order.
+    pub fn studio_docs(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.studio_docs
+            .iter()
+            .map(|(name, text)| (name.as_str(), text.as_str()))
+    }
+
+    /// Stores a studio document. Names are lowercase `[a-z0-9_-]`, at most 48 bytes.
+    pub fn set_studio_doc(&mut self, name: &str, text: String) -> Result<(), String> {
+        check_studio_doc(&self.studio_docs, name, &text)?;
+        self.studio_docs.insert(name.to_owned(), text);
+        Ok(())
+    }
+
+    pub fn remove_studio_doc(&mut self, name: &str) -> Option<String> {
+        self.studio_docs.remove(name)
+    }
+
     pub fn to_text(&self) -> String {
+        let core = self.core_text();
+        if self.studio_docs.is_empty() {
+            return core;
+        }
+        let mut body = String::from(DOCS_HEADER);
+        for (name, text) in &self.studio_docs {
+            body.push_str(&format!("doc={name} {}\n{text}\n", text.len()));
+        }
+        body.push_str(DOCS_END);
+        body.push_str(&core);
+        format!("{body}session_sha256={}\n", sha256_hex(body.as_bytes()))
+    }
+
+    fn parse_docs(text: &str, library_dir: &Path) -> Result<Self, String> {
+        if text.len() > MAX_FILE_BYTES {
+            return Err("project exceeds size limit".into());
+        }
+        let (body, checksum) = text
+            .rsplit_once("session_sha256=")
+            .ok_or("missing project checksum")?;
+        if checksum.strip_suffix('\n') != Some(sha256_hex(body.as_bytes()).as_str()) {
+            return Err("project checksum mismatch".into());
+        }
+        let mut rest = &body[DOCS_HEADER.len()..];
+        let mut docs = BTreeMap::new();
+        while let Some(entry) = rest.strip_prefix("doc=") {
+            let (fields, payload) = entry.split_once('\n').ok_or("truncated studio document")?;
+            let (name, size) = fields.split_once(' ').ok_or("missing document size")?;
+            let size = size
+                .parse::<usize>()
+                .ok()
+                .filter(|n| *n <= MAX_DOCS_BYTES)
+                .ok_or("invalid studio document size")?;
+            let (doc, after) = payload
+                .split_at_checked(size)
+                .ok_or("truncated studio document")?;
+            rest = after
+                .strip_prefix('\n')
+                .ok_or("unterminated studio document")?;
+            if !valid_doc_name(name) || docs.insert(name.to_owned(), doc.to_owned()).is_some() {
+                return Err(format!("invalid or repeated studio document '{name}'"));
+            }
+        }
+        let core = rest
+            .strip_prefix(DOCS_END)
+            .ok_or("missing end of studio documents")?;
+        if core.starts_with(DOCS_HEADER) {
+            return Err("nested studio documents".into());
+        }
+        let mut data = Self::from_text_in(core, library_dir)?;
+        for (name, doc) in docs {
+            data.set_studio_doc(&name, doc)?;
+        }
+        if data.to_text() != text {
+            return Err("noncanonical studio documents".into());
+        }
+        Ok(data)
+    }
+
+    fn core_text(&self) -> String {
         let Some(draft) = &self.graph_draft else {
             return self.project_text();
         };
@@ -575,7 +710,19 @@ impl StudioSessionData {
         out
     }
 
+    /// Parses a project, resolving linked material groups from the active
+    /// material library. Prefer [`Self::from_text_in`] when the project's
+    /// folder is known.
     pub fn from_text(text: &str) -> Result<Self, String> {
+        Self::from_text_in(text, &active_library_dir())
+    }
+
+    /// Parses a project, resolving linked `.bsg` material groups strictly
+    /// from `library_dir`.
+    pub fn from_text_in(text: &str, library_dir: &Path) -> Result<Self, String> {
+        if text.starts_with(DOCS_HEADER) {
+            return Self::parse_docs(text, library_dir);
+        }
         if text.len() > MAX_PROJECT_BYTES {
             return Err("session exceeds size limit".into());
         }
@@ -590,23 +737,23 @@ impl StudioSessionData {
             let (project, _) = rest
                 .rsplit_once("session_sha256=")
                 .ok_or("missing recovery checksum")?;
-            let mut data = Self::parse_project(project)?;
-            open_graph(draft)?;
+            let mut data = Self::parse_project(project, library_dir)?;
+            open_graph_in_dir(draft, library_dir)?;
             data.graph_draft = Some(draft.to_string());
             if data.to_text() != text {
                 return Err("recovery checksum mismatch or noncanonical project".into());
             }
             return Ok(data);
         }
-        Self::parse_project(text)
+        Self::parse_project(text, library_dir)
     }
 
-    fn parse_project(text: &str) -> Result<Self, String> {
+    fn parse_project(text: &str, library_dir: &Path) -> Result<Self, String> {
         if text.len() > MAX_SAVED_BYTES {
             return Err("project exceeds size limit".into());
         }
         if !text.starts_with(MODEL_HEADER) {
-            return Self::parse_base(text);
+            return Self::parse_base(text, library_dir);
         }
         let (body, checksum) = text
             .rsplit_once("session_sha256=")
@@ -630,7 +777,7 @@ impl StudioSessionData {
             .filter(|n| (1..=MODEL_BYTES).contains(n))
             .ok_or("invalid model size")?;
         let (scene, base) = payload.split_at_checked(size).ok_or("truncated model")?;
-        let mut data = Self::parse_base(base)?;
+        let mut data = Self::parse_base(base, library_dir)?;
         data.model = Some((visible, scene.to_owned()));
         if data.to_text() != text {
             return Err("noncanonical model project".into());
@@ -639,7 +786,7 @@ impl StudioSessionData {
         Ok(data)
     }
 
-    fn parse_base(text: &str) -> Result<Self, String> {
+    fn parse_base(text: &str, library_dir: &Path) -> Result<Self, String> {
         if text.len() > MAX_SESSION_BYTES {
             return Err("session exceeds size limit".into());
         }
@@ -658,7 +805,7 @@ impl StudioSessionData {
             if data.to_text() != text {
                 return Err("invalid or incomplete project settings".into());
             }
-            data.restored_material()?;
+            data.restored_material(library_dir)?;
             return Ok(data);
         }
         Self::parse_settings(text)
@@ -695,6 +842,7 @@ impl StudioSessionData {
             material: None,
             model: None,
             graph_draft: None,
+            studio_docs: BTreeMap::new(),
         };
 
         for line in lines {
@@ -803,7 +951,11 @@ impl StudioSessionData {
     }
 
     pub fn load_from_path(path: &Path) -> Result<Self, String> {
-        Self::from_text(&storage::read(path)?)
+        let folder = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        Self::from_text_in(&storage::read(path)?, folder)
     }
 }
 

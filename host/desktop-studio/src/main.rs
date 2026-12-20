@@ -3,9 +3,25 @@
 use std::path::PathBuf;
 
 use desktop_studio::{
-    analyze_latency_csv_path, export_deliverables_bundle, export_portable_game_package_with_cli,
-    run_interactive_with_assets, run_smoke_session_with_options, run_studio_script_file,
+    StudioCliInputs, analyze_latency_csv_path, export_deliverables_bundle_with_session,
+    export_portable_game_package_with_cli, run_interactive_with_assets,
+    run_smoke_session_with_options, run_studio_script_file_with_inputs,
 };
+
+/// Exit with a usage error when `mode` is combined with flags it cannot honour.
+fn refuse_with(mode: &str, conflicts: &[(&str, bool)]) {
+    let used: Vec<&str> = conflicts
+        .iter()
+        .filter_map(|(flag, set)| set.then_some(*flag))
+        .collect();
+    if !used.is_empty() {
+        eprintln!(
+            "broadsword_studio: {mode} cannot be combined with {}",
+            used.join(", ")
+        );
+        std::process::exit(1);
+    }
+}
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -233,7 +249,7 @@ fn main() {
                 println!("broadsword-studio --debug-rust <trusted-program> <source.rs>\nOpens a read-only preview. Select a line and click Break + Run to execute.");
                 println!("broadsword-studio --agent [--mcp] [--grant <scope>,...] [--out <dir>] [--max-commands <n>] [--deny <tool>]\nServe local JSON-RPC (MCP with --mcp) on stdin/stdout. Read-only unless granted. See --agent --help.");
                 println!(
-                    "Usage: broadsword-studio [--level <path.bslevel>] [--obj <path.obj>] [--glb <path.glb>] [--session <path.bssession>] [--log-latency <path.csv>] [--analyze-latency <path.csv>] [--script <path.bs>] [--play] [--export-deliverables <dir>] [--package-game <dir>] [--smoke-frames <n>] [--corrupt-studio] [--assets <dir>]\nInteractive --session keeps a numbered recovery copy beside the project during edits. After interruption open that copy with --session."
+                    "Usage: broadsword-studio [--level <path.bslevel>] [--obj <path.obj>] [--glb <path.glb>] [--session <path.bssession>] [--log-latency <path.csv>] [--analyze-latency <path.csv>] [--script <path.bs>] [--play] [--export-deliverables <dir>] [--package-game <dir>] [--smoke-frames <n>] [--corrupt-studio] [--assets <dir>]\nInteractive --session keeps a numbered recovery copy beside the project during edits. After interruption open that copy with --session.\n--script loads --session/--level/--obj/--glb/--assets first; project_save writes back to --session.\n--export-deliverables --session <path> exports that saved project.\nIn the window: Ctrl+S Save, Ctrl+Shift+S Save As, Ctrl+O Open, Ctrl+N New, F6/F7 quick save/reload, Ctrl+L / Ctrl+Shift+L level save/load."
                 );
                 return;
             }
@@ -245,8 +261,26 @@ fn main() {
         i += 1;
     }
 
+    let inputs = StudioCliInputs {
+        session: session_path.as_deref(),
+        level: level_path.as_deref(),
+        obj: obj_path.as_deref(),
+        glb: glb_path.as_deref(),
+        assets: assets_dir.as_deref(),
+    };
+    let headless_only = [
+        ("--package-game", package_game_dir.is_some()),
+        ("--analyze-latency", analyze_latency_path.is_some()),
+        ("--smoke-frames", smoke_frames.is_some()),
+        ("--corrupt-studio", corrupt),
+        ("--play", start_playtest),
+        ("--log-latency", latency_csv_path.is_some()),
+    ];
     if let Some(script) = script_path {
-        match run_studio_script_file(&script) {
+        let mut conflicts = headless_only.to_vec();
+        conflicts.push(("--export-deliverables", deliverables_dir.is_some()));
+        refuse_with("--script", &conflicts);
+        match run_studio_script_file_with_inputs(&script, inputs) {
             Ok(summary) => {
                 println!("broadsword_studio: {summary}");
                 return;
@@ -259,7 +293,15 @@ fn main() {
     }
 
     if let Some(dir) = deliverables_dir {
-        match export_deliverables_bundle(&dir) {
+        let mut conflicts = headless_only.to_vec();
+        conflicts.extend([
+            ("--level", level_path.is_some()),
+            ("--obj", obj_path.is_some()),
+            ("--glb", glb_path.is_some()),
+            ("--assets", assets_dir.is_some()),
+        ]);
+        refuse_with("--export-deliverables", &conflicts);
+        match export_deliverables_bundle_with_session(&dir, session_path.as_deref()) {
             Ok(summary) => {
                 println!("broadsword_studio: {summary}");
                 return;
