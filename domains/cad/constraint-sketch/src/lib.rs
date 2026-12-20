@@ -4,6 +4,7 @@
 //! planned constraint, solver, analysis, and file-format boundaries.
 
 pub mod constraint;
+pub mod diagnose;
 pub mod dof;
 pub mod format;
 pub mod geom;
