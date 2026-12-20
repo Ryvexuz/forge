@@ -52,7 +52,7 @@ extrude/revolve need brep. `part | to_mesh(tol)` converts brep -> mesh one way; 
 bore, on, align, mirror and patterns work on mesh parts; fillet and chamfer need brep. Mesh selectors group \
 coplanar triangles into faces; cylinders/spheres are recognised from recorded features. \
 Booleans use mesh_kernel (exact predicates) and fall back to a BSP polygon CSG for flush/coplanar faces; \
-operands touching only along an edge or at a point are rejected as non-manifold. Mesh parts export as stl, 3mf and obj.",
+operands touching only along an edge or at a point are rejected as non-manifold. Mesh parts export as stl, 3mf, obj, usda and usdz.",
     ),
     (
         "errors",
@@ -63,14 +63,14 @@ leaves the session untouched on any error; strict=false commits statements befor
     ),
     (
         "export",
-        "export {part, format: step|stl|dxf|png|3mf|obj, name?, step_schema: ap214|ap203|ap242, views?}. Files are written as \
+        "export {part, format: step|stl|dxf|png|3mf|obj|usda|usdz, name?, step_schema: ap214|ap203|ap242, views?}. Files are written as \
 <name>.<ext> directly under the server's --out root; name is [A-Za-z0-9_-]{1,64} and defaults to the part label or name. \
 dxf: R12 blueprint, one orthographic view per entry of views (front, top, right, iso; default all), hidden lines \
 dashed; OCCT parts get exact arcs/circles, faceted and mesh parts straight/crease edges. png: CPU-rendered 512x512 \
 sheet of the same views (2x2), flat shaded with silhouette lines, deterministic bytes. \
 3mf: 3MF Core package (mm, ZIP stored, deterministic bytes); part \"*\" writes every part as one \
 assembly (default name assembly). obj: Wavefront OBJ (mm) with LSCM UVs (v, vt, f v/vt; seam vertices get one vt \
-per chart), optional seam_angle_deg and margin as in topic uv; part \"*\" packs every part into one atlas. Returns {path, bytes, format, sha256}. eval accepts out:[{part, format, name?, views?}] to export after a successful \
+per chart), optional seam_angle_deg and margin as in topic uv; part \"*\" packs every part into one atlas. usda: OpenUSD layer (mm: metersPerUnit 0.001, upAxis Z), /Assembly Xform with one component Xform + Mesh per part (faceVarying normals, primvars:st from the LSCM unwrap when it succeeds, UsdPreviewSurface material in /Assembly/Looks); prim names are labels reduced to [A-Za-z0-9_] (collisions get _2, _3). usdz: the same layer as <name>.usda in a stored, 64-byte aligned ZIP. part \"*\" exports every part (default name assembly). Returns {path, bytes, format, sha256}. eval accepts out:[{part, format, name?, views?}] to export after a successful \
 commit, and preview:true to write every part as preview.png (returns preview_path).",
     ),
     (
