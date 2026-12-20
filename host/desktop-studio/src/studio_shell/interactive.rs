@@ -936,7 +936,83 @@ struct DevDraft {
     redo: Vec<DevEdit>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct DevEditSnapshot {
+    pub lines: Vec<String>,
+    pub endings: Vec<&'static str>,
+    pub line: usize,
+    pub col: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct DevDraftSnapshot {
+    pub path: PathBuf,
+    pub original: String,
+    pub edit: DevEditSnapshot,
+}
+
 impl DevWorkspaceState {
+    pub(crate) fn endings(&self) -> &[&'static str] {
+        &self.endings
+    }
+
+    pub(crate) fn loaded(&self) -> Option<(&Path, &str)> {
+        self.loaded
+            .as_ref()
+            .map(|(path, original)| (path.as_path(), original.as_str()))
+    }
+
+    pub(crate) fn drafts_empty(&self) -> bool {
+        self.drafts.is_empty()
+    }
+
+    pub(crate) fn draft_snapshots(&self) -> Vec<DevDraftSnapshot> {
+        self.drafts
+            .iter()
+            .map(|(path, draft)| DevDraftSnapshot {
+                path: path.clone(),
+                original: draft.original.clone(),
+                edit: DevEditSnapshot {
+                    lines: draft.edit.lines.clone(),
+                    endings: draft.edit.endings.clone(),
+                    line: draft.edit.line,
+                    col: draft.edit.col,
+                },
+            })
+            .collect()
+    }
+
+    pub(crate) fn restore_private_state(
+        &mut self,
+        endings: Vec<&'static str>,
+        loaded: Option<(PathBuf, String)>,
+        drafts: Vec<DevDraftSnapshot>,
+    ) {
+        self.endings = endings;
+        self.loaded = loaded;
+        self.drafts = drafts
+            .into_iter()
+            .map(|draft| {
+                (
+                    draft.path,
+                    DevDraft {
+                        original: draft.original,
+                        edit: DevEdit {
+                            lines: draft.edit.lines,
+                            endings: draft.edit.endings,
+                            line: draft.edit.line,
+                            col: draft.edit.col,
+                        },
+                        undo: Vec::new(),
+                        redo: Vec::new(),
+                    },
+                )
+            })
+            .collect();
+        self.edit_undo_stack.clear();
+        self.edit_redo_stack.clear();
+    }
+
     pub(crate) fn require_clean_buffers(&self) -> Result<(), String> {
         if self.dirty || !self.drafts.is_empty() || self.loaded.as_ref().is_some_and(|(_, original)| {
             self.edit_text().as_ref() != Some(original)
