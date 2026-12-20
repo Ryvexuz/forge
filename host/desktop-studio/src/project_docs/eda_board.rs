@@ -14,7 +14,7 @@
 //!
 //! The `"eda_board"` key is distinct from the unmanaged legacy `"eda"` key.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use asset_db::sha256_hex;
 use foundation::json::{JsonOptions, JsonValue, parse_json_with_options, to_json_canonical};
@@ -37,9 +37,6 @@ pub const FORMAT_VERSION: u64 = 1;
 pub const MAX_PAYLOAD_BYTES: usize = 4 * 1024 * 1024;
 
 const MAX_JSON_DEPTH: usize = 16;
-const MAX_GRID_DIM: usize = 256;
-const MAX_GRID_CELLS: usize = 16_384;
-const MAX_PADS: usize = 1024;
 const MAX_STRING_BYTES: usize = 1024;
 const MAX_METRIC_COUNT: usize = 1_000_000;
 const MAX_GERBER_BYTES: usize = 256 << 20;
@@ -68,7 +65,7 @@ pub struct PreparedEdaBoard {
 }
 
 impl PreparedEdaBoard {
-    /// Returns the validated interactive 16x10 (or custom-grid) EDA state.
+    /// Returns the validated interactive 16x10 EDA state.
     #[must_use]
     pub fn eda_state(&self) -> &EdaStudioState {
         &self.eda
@@ -275,68 +272,7 @@ fn validate_string(value: &str, name: &str) -> Result<(), String> {
 }
 
 fn validate_eda_state(eda: &EdaStudioState) -> Result<(), String> {
-    if eda.width == 0 || eda.width > MAX_GRID_DIM || eda.height == 0 || eda.height > MAX_GRID_DIM {
-        return Err(format!(
-            "eda_board grid dimensions {}x{} out of range (must be 1..={MAX_GRID_DIM})",
-            eda.width, eda.height
-        ));
-    }
-    let cell_count = eda
-        .width
-        .checked_mul(eda.height)
-        .filter(|&n| n <= MAX_GRID_CELLS)
-        .ok_or_else(|| format!("eda_board grid cell count exceeds limit ({MAX_GRID_CELLS})"))?;
-    if eda.active_layer > 1 {
-        return Err(format!(
-            "eda_board active_layer {} out of range (expected 0 or 1)",
-            eda.active_layer
-        ));
-    }
-    if eda.top_copper.len() != cell_count {
-        return Err(format!(
-            "eda_board top_copper length {} does not match grid {}x{} ({cell_count})",
-            eda.top_copper.len(),
-            eda.width,
-            eda.height
-        ));
-    }
-    if eda.bottom_copper.len() != cell_count {
-        return Err(format!(
-            "eda_board bottom_copper length {} does not match grid {}x{} ({cell_count})",
-            eda.bottom_copper.len(),
-            eda.width,
-            eda.height
-        ));
-    }
-    if eda.pads.len() > MAX_PADS {
-        return Err(format!(
-            "eda_board pad count {} exceeds limit {MAX_PADS}",
-            eda.pads.len()
-        ));
-    }
-    let mut seen_pads = BTreeSet::new();
-    for (idx, pad) in eda.pads.iter().enumerate() {
-        if pad.x >= eda.width || pad.y >= eda.height {
-            return Err(format!(
-                "eda_board pad[{idx}] ({}, {}) out of bounds for grid {}x{}",
-                pad.x, pad.y, eda.width, eda.height
-            ));
-        }
-        if !seen_pads.insert((pad.x, pad.y)) {
-            return Err(format!(
-                "eda_board duplicate pad coordinate ({}, {})",
-                pad.x, pad.y
-            ));
-        }
-        validate_string(&pad.label, "pad.label")?;
-        let cell_idx = pad.y * eda.width + pad.x;
-        if eda.top_copper[cell_idx] || eda.bottom_copper[cell_idx] {
-            return Err(format!(
-                "eda_board copper trace overlaps pad[{idx}] at ({}, {})",
-                pad.x, pad.y
-            ));
-        }
-    }
+    crate::eda_project::validate(eda).map_err(|e| format!("eda_board {e}"))?;
     if eda.drc_violations > MAX_METRIC_COUNT {
         return Err(format!(
             "eda_board drc_violations {} exceeds limit {MAX_METRIC_COUNT}",
@@ -552,17 +488,16 @@ fn require_string<'a>(
 fn parse_interactive(val: &JsonValue) -> Result<EdaStudioState, String> {
     let map = require_exact_object(val, INTERACTIVE_KEYS, "interactive")?;
 
-    let width = require_strict_usize(map, "width", MAX_GRID_DIM)?;
-    let height = require_strict_usize(map, "height", MAX_GRID_DIM)?;
-    if width == 0 || height == 0 {
+    let template = EdaStudioState::default();
+    let width = require_strict_usize(map, "width", usize::MAX)?;
+    let height = require_strict_usize(map, "height", usize::MAX)?;
+    if (width, height) != (template.width, template.height) {
         return Err(format!(
-            "eda_board grid dimensions {width}x{height} must be non-zero"
+            "eda_board expected a {}x{} board with two layers (got {width}x{height})",
+            template.width, template.height
         ));
     }
-    let cell_count = width
-        .checked_mul(height)
-        .filter(|&n| n <= MAX_GRID_CELLS)
-        .ok_or_else(|| format!("eda_board grid cell count exceeds limit ({MAX_GRID_CELLS})"))?;
+    let cell_count = template.top_copper.len();
 
     let active_layer = require_strict_u8(map, "active_layer", 1)?;
     let top_copper = parse_copper_bits(require_string(map, "top_copper")?, cell_count, "top_copper")?;
@@ -576,10 +511,11 @@ fn parse_interactive(val: &JsonValue) -> Result<EdaStudioState, String> {
         .get("pads")
         .and_then(JsonValue::as_array)
         .ok_or("eda_board `pads` must be an array")?;
-    if pads_arr.len() > MAX_PADS {
+    if pads_arr.len() != template.pads.len() {
         return Err(format!(
-            "eda_board pad count {} exceeds limit {MAX_PADS}",
-            pads_arr.len()
+            "eda_board pad count {} does not match expected {}",
+            pads_arr.len(),
+            template.pads.len()
         ));
     }
     let mut pads = Vec::with_capacity(pads_arr.len());

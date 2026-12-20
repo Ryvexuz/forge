@@ -358,3 +358,144 @@ fn dirty_digest_tracks_copper_layer_and_board_doc_changes() {
     eda_board::reset(&mut app);
     assert_eq!(eda_board::dirty_digest(&app).expect("after reset"), None);
 }
+
+fn make_dirty_app() -> DesktopStudioApp {
+    let mut app = DesktopStudioApp::new_cpu_preview();
+    app.workspace.interactive.eda.toggle_layer();
+    assert!(app.workspace.interactive.eda.toggle_trace(4, 3));
+    let board_doc = EdaBoardDocument::reference_regulator_sensor_board()
+        .expect("reference_regulator_sensor_board");
+    app.set_eda_board_doc(Some(board_doc));
+    app
+}
+
+fn assert_app_unmutated(
+    app: &DesktopStudioApp,
+    before_eda: &EdaStudioState,
+    before_bspcb2: &str,
+) {
+    assert_eda_eq(&app.workspace.interactive.eda, before_eda);
+    assert_eq!(
+        app.eda_board_doc()
+            .expect("board doc must remain present")
+            .encode_bspcb2()
+            .expect("encode after"),
+        before_bspcb2
+    );
+}
+
+fn interactive_payload(
+    width: usize,
+    height: usize,
+    top_copper: &str,
+    bottom_copper: &str,
+    pads_json: &str,
+) -> String {
+    format!(
+        r#"{{"board_doc_bspcb2":null,"format":"{FORMAT_TAG}","interactive":{{"active_layer":0,"bottom_copper":"{bottom_copper}","drc_engine":"16x10_grid_clearance","drc_summary":"16x10 GRID DRC: 0 ERR","drc_violations":0,"height":{height},"last_gerber_bytes":0,"pads":{pads_json},"top_copper":"{top_copper}","width":{width}}},"version":1}}"#
+    )
+}
+
+const STANDARD_PADS_JSON: &str = r#"[{"label":"U1.VCC","net":1,"x":2,"y":2},{"label":"J1.VCC","net":1,"x":13,"y":2},{"label":"U1.GND","net":2,"x":2,"y":7},{"label":"J1.GND","net":2,"x":13,"y":7}]"#;
+
+#[test]
+fn prepare_rejects_1x1_grid_without_mutating_app() {
+    let app = make_dirty_app();
+    let before_eda = app.workspace.interactive.eda.clone();
+    let before_bspcb2 = app
+        .eda_board_doc()
+        .expect("before doc")
+        .encode_bspcb2()
+        .expect("encode before");
+
+    let payload = interactive_payload(1, 1, "0", "0", "[]");
+    assert!(
+        eda_board::prepare(&payload).is_err(),
+        "prepare must reject 1x1 grid"
+    );
+    assert_app_unmutated(&app, &before_eda, &before_bspcb2);
+}
+
+#[test]
+fn prepare_rejects_20x20_grid_without_mutating_app() {
+    let app = make_dirty_app();
+    let before_eda = app.workspace.interactive.eda.clone();
+    let before_bspcb2 = app
+        .eda_board_doc()
+        .expect("before doc")
+        .encode_bspcb2()
+        .expect("encode before");
+
+    let zeros = "0".repeat(20 * 20);
+    let payload = interactive_payload(20, 20, &zeros, &zeros, STANDARD_PADS_JSON);
+    assert!(
+        eda_board::prepare(&payload).is_err(),
+        "prepare must reject 20x20 grid"
+    );
+    assert_app_unmutated(&app, &before_eda, &before_bspcb2);
+}
+
+#[test]
+fn prepare_rejects_moved_pads_without_mutating_app() {
+    let app = make_dirty_app();
+    let before_eda = app.workspace.interactive.eda.clone();
+    let before_bspcb2 = app
+        .eda_board_doc()
+        .expect("before doc")
+        .encode_bspcb2()
+        .expect("encode before");
+
+    let zeros = "0".repeat(16 * 10);
+    let moved_pads = STANDARD_PADS_JSON.replace(r#""x":2,"y":2"#, r#""x":3,"y":3"#);
+    assert_ne!(moved_pads, STANDARD_PADS_JSON);
+    let payload = interactive_payload(16, 10, &zeros, &zeros, &moved_pads);
+    assert!(
+        eda_board::prepare(&payload).is_err(),
+        "prepare must reject moved pads"
+    );
+    assert_app_unmutated(&app, &before_eda, &before_bspcb2);
+}
+
+#[test]
+fn prepare_rejects_copper_on_pad_cell_without_mutating_app() {
+    let app = make_dirty_app();
+    let before_eda = app.workspace.interactive.eda.clone();
+    let before_bspcb2 = app
+        .eda_board_doc()
+        .expect("before doc")
+        .encode_bspcb2()
+        .expect("encode before");
+
+    let zeros = "0".repeat(16 * 10);
+    // U1.VCC is at (2, 2) -> cell index 34.
+    let mut top_on_pad = zeros.clone().into_bytes();
+    top_on_pad[2 * 16 + 2] = b'1';
+    let top_payload = interactive_payload(
+        16,
+        10,
+        std::str::from_utf8(&top_on_pad).expect("utf8"),
+        &zeros,
+        STANDARD_PADS_JSON,
+    );
+    assert!(
+        eda_board::prepare(&top_payload).is_err(),
+        "prepare must reject top copper on pad cell"
+    );
+    assert_app_unmutated(&app, &before_eda, &before_bspcb2);
+
+    // J1.GND is at (13, 7) -> cell index 125.
+    let mut bottom_on_pad = zeros.clone().into_bytes();
+    bottom_on_pad[7 * 16 + 13] = b'1';
+    let bottom_payload = interactive_payload(
+        16,
+        10,
+        &zeros,
+        std::str::from_utf8(&bottom_on_pad).expect("utf8"),
+        STANDARD_PADS_JSON,
+    );
+    assert!(
+        eda_board::prepare(&bottom_payload).is_err(),
+        "prepare must reject bottom copper on pad cell"
+    );
+    assert_app_unmutated(&app, &before_eda, &before_bspcb2);
+}
