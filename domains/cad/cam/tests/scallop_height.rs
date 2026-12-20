@@ -481,3 +481,185 @@ fn error_display_is_descriptive() {
             .contains("concave")
     );
 }
+
+fn scaled_cutter(c: Cutter, k: f64) -> Cutter {
+    match c {
+        Cutter::Ball { radius } => Cutter::Ball { radius: k * radius },
+        Cutter::BullNose {
+            radius,
+            corner_radius,
+        } => Cutter::BullNose {
+            radius: k * radius,
+            corner_radius: k * corner_radius,
+        },
+        Cutter::Flat { radius } => Cutter::Flat { radius: k * radius },
+    }
+}
+
+fn scaled_surface(s: SurfaceKind, k: f64) -> SurfaceKind {
+    match s {
+        SurfaceKind::Flat => SurfaceKind::Flat,
+        SurfaceKind::Convex { radius } => SurfaceKind::Convex { radius: k * radius },
+        SurfaceKind::Concave { radius } => SurfaceKind::Concave { radius: k * radius },
+    }
+}
+
+fn assert_rel(actual: f64, expected: f64, rel: f64) {
+    assert!(
+        actual.is_finite() && (actual - expected).abs() <= rel * expected.abs(),
+        "expected {expected}, got {actual} (rel {rel})"
+    );
+}
+
+/// HR-G2803 #1: the formulas are homogeneous of degree one, so scaling every
+/// length by a power of ten must scale the result, with no overflow to
+/// `inf`, NaN collapsed to `0`, or underflow to `0` at extreme magnitudes.
+#[test]
+fn extreme_scales_neither_overflow_nor_underflow() {
+    let cases = [
+        (Cutter::Ball { radius: 1.0 }, 1.0),
+        (Cutter::Ball { radius: 1.0 }, 1.9),
+        (
+            Cutter::BullNose {
+                radius: 1.0,
+                corner_radius: 0.5,
+            },
+            1.5,
+        ),
+    ];
+    let unit_surfaces = [
+        SurfaceKind::Flat,
+        SurfaceKind::Convex { radius: 1.0 },
+        SurfaceKind::Concave { radius: 3.0 },
+    ];
+    for k in [1e200, 1e-200, 1e150, 1e-150, 1e-300] {
+        for (cutter, s) in cases {
+            for surface in unit_surfaces {
+                let h1 = scallop_from_stepover(cutter, surface, s).unwrap();
+                let (ck, sk) = (scaled_cutter(cutter, k), scaled_surface(surface, k));
+                let hk = scallop_from_stepover(ck, sk, k * s).unwrap();
+                assert_rel(hk, k * h1, 1e-13);
+                let back = stepover_from_scallop(ck, sk, hk).unwrap();
+                assert_rel(back, k * s, 1e-9);
+                assert!(scallop_from_stepover(ck, sk, back).unwrap() <= hk);
+            }
+        }
+    }
+    // Reviewer's examples: R = s = 1e200 must give ~1.34e199 on a flat
+    // surface, and a convex surface must not silently report zero.
+    let big = Cutter::Ball { radius: 1e200 };
+    let flat = scallop_from_stepover(big, SurfaceKind::Flat, 1e200).unwrap();
+    assert_rel(flat, 1e200 * (1.0 - 0.75f64.sqrt()), 1e-14);
+    let convex = scallop_from_stepover(big, SurfaceKind::Convex { radius: 1e200 }, 1e200).unwrap();
+    assert!(convex > 0.0 && convex < flat);
+    let tiny = Cutter::Ball { radius: 1e-200 };
+    let h = scallop_from_stepover(tiny, SurfaceKind::Flat, 1e-200).unwrap();
+    assert_rel(h, 1e-200 * (1.0 - 0.75f64.sqrt()), 1e-14);
+    assert!(stepover_from_scallop(tiny, SurfaceKind::Flat, 0.5 * h).unwrap() > 0.0);
+}
+
+/// HR-G2803 #1: `rho + R` and the bisection bracket sum overflow near
+/// `f64::MAX`; results must stay finite and scale correctly.
+#[test]
+fn near_f64_max_lengths_stay_finite() {
+    let k = 1e308;
+    let unit = Cutter::Ball { radius: 1.0 };
+    let big = Cutter::Ball { radius: k };
+    for surface in [SurfaceKind::Flat, SurfaceKind::Convex { radius: 1.0 }] {
+        let h1 = scallop_from_stepover(unit, surface, 1.0).unwrap();
+        let sk = scaled_surface(surface, k);
+        let hk = scallop_from_stepover(big, sk, k).unwrap();
+        assert_rel(hk, k * h1, 1e-13);
+        let back = stepover_from_scallop(big, sk, hk).unwrap();
+        assert_rel(back, k, 1e-9);
+    }
+    // A stepover whose true value exceeds f64::MAX fails closed rather than
+    // returning infinity.
+    let max_ball = Cutter::Ball { radius: f64::MAX };
+    assert!(scallop_from_stepover(max_ball, SurfaceKind::Flat, f64::MAX).is_ok());
+    assert_eq!(
+        stepover_from_scallop(max_ball, SurfaceKind::Flat, 0.9 * f64::MAX),
+        Err(ScallopError::StepoverOverflow)
+    );
+    let max_flat = Cutter::Flat { radius: f64::MAX };
+    assert_eq!(
+        scallop_from_stepover(max_flat, SurfaceKind::Flat, f64::MAX),
+        Ok(0.0)
+    );
+    assert_eq!(
+        stepover_from_scallop(max_flat, SurfaceKind::Flat, 1.0),
+        Err(ScallopError::StepoverOverflow)
+    );
+    let max_bull = Cutter::BullNose {
+        radius: f64::MAX,
+        corner_radius: 1.0,
+    };
+    assert_eq!(
+        stepover_from_scallop(max_bull, SurfaceKind::Flat, 0.5),
+        Err(ScallopError::StepoverOverflow)
+    );
+    assert!(!ScallopError::StepoverOverflow.to_string().is_empty());
+}
+
+/// HR-G2803 #2: a target just below the supremum must yield a stepover that
+/// `scallop_from_stepover` accepts, with a cusp not above the target.
+#[test]
+fn target_just_below_supremum_round_trips_within_bounds() {
+    let cases = [
+        (BALL, SurfaceKind::Flat),
+        (BALL, SurfaceKind::Convex { radius: 20.0 }),
+        (BALL, SurfaceKind::Concave { radius: 20.0 }),
+        (BALL, SurfaceKind::Concave { radius: 7.0 }),
+        (BULL, SurfaceKind::Flat),
+        (BULL, SurfaceKind::Convex { radius: 20.0 }),
+        (BULL, SurfaceKind::Concave { radius: 20.0 }),
+    ];
+    for (cutter, surface) in cases {
+        // Locate the supremum: the smallest target that is rejected.
+        let (mut ok, mut bad) = (1e-6_f64, 100.0_f64);
+        assert!(stepover_from_scallop(cutter, surface, bad).is_err());
+        while ok.next_up() < bad {
+            let mid = ok + 0.5 * (bad - ok);
+            if stepover_from_scallop(cutter, surface, mid).is_ok() {
+                ok = mid;
+            } else {
+                bad = mid;
+            }
+        }
+        assert_eq!(
+            stepover_from_scallop(cutter, surface, bad),
+            Err(ScallopError::ScallopTooLarge)
+        );
+        for target in [ok, ok.next_down(), ok.next_down().next_down()] {
+            let s = stepover_from_scallop(cutter, surface, target).unwrap();
+            let h = scallop_from_stepover(cutter, surface, s)
+                .unwrap_or_else(|e| panic!("{cutter:?} {surface:?} target={target}: {e}"));
+            assert!(h <= target, "{cutter:?} {surface:?} {h} > {target}");
+        }
+    }
+}
+
+/// HR-G2803 #2: across the whole range the returned stepover never exceeds
+/// the target when fed back, and the next representable stepover does (or
+/// is out of range) for bisection-inverted curved surfaces.
+#[test]
+fn stepover_never_overshoots_target() {
+    for (cutter, _) in rounded_cases() {
+        for surface in surfaces() {
+            for i in 1..400 {
+                let target = 1.4 * f64::from(i) / 400.0;
+                let Ok(s) = stepover_from_scallop(cutter, surface, target) else {
+                    continue;
+                };
+                let h = scallop_from_stepover(cutter, surface, s).unwrap();
+                assert!(h <= target, "{cutter:?} {surface:?} {h} > {target}");
+                if matches!(cutter, Cutter::Ball { .. }) && surface != SurfaceKind::Flat {
+                    match scallop_from_stepover(cutter, surface, s.next_up()) {
+                        Ok(above) => assert!(above > target, "{cutter:?} {surface:?} {target}"),
+                        Err(e) => assert_eq!(e, ScallopError::StepoverTooLarge),
+                    }
+                }
+            }
+        }
+    }
+}

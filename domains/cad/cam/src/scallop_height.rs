@@ -22,8 +22,11 @@
 //! approximation `h ~ s^2 / (8 R_eff)` with `R_eff = R (rho + R) / rho`
 //! (convex) and `R_eff = R (rho - R) / rho` (concave), so at equal stepover a
 //! convex surface leaves a lower cusp than a flat one, and a concave surface a
-//! higher one. Every `a - sqrt(a^2 - q)` term is evaluated as
-//! `q / (a + sqrt(a^2 - q))` so tiny stepovers keep full relative precision.
+//! higher one. Every `a - sqrt(a^2 - q)` term is evaluated through the
+//! dimensionless ratio `u = (s/2) / a` as `(s/2) u / (1 + sqrt(1 - u^2))`, so
+//! tiny stepovers keep full relative precision and no intermediate squares a
+//! length: inputs anywhere in the finite `f64` range neither overflow nor
+//! underflow before the result itself would.
 //!
 //! **Bull-nose of radius `R`, corner radius `r`.** The flat bottom of width
 //! `2 (R - r)` leaves no scallop, so `h = 0` while `s <= 2 (R - r)`. Beyond
@@ -37,7 +40,8 @@
 //!
 //! **Limits.** A stepover must be positive and strictly below the cutter's
 //! maximum (`2 R` for ball and bull-nose; on a concave surface also the
-//! geometric limit `2 (rho - R)` of the corner circle), and a flat end mill
+//! geometric limit `2 (rho - r)` of the corner circle, with `r = R` for a
+//! ball), and a flat end mill
 //! accepts `s <= 2 R`. A concave surface needs `rho > R`, otherwise the cutter
 //! cannot fit and [`ScallopError::ConcaveRadiusTooSmall`] is returned. A target
 //! scallop must be positive and strictly below the supremum the cutter can
@@ -47,7 +51,11 @@
 //! not exceed the target. For ball and bull-nose cutters on a flat surface it
 //! is closed form; on curved surfaces the strictly increasing `h(s)` is
 //! inverted by bisection until the bracket collapses (well below `1e-12`
-//! relative). For a flat end mill it is `2 R`.
+//! relative). For a flat end mill it is `2 R`. The result is then stepped
+//! down by whole ulps, if rounding requires it, until [`scallop_from_stepover`]
+//! accepts it and returns a cusp no higher than the target. A result too large
+//! to represent as a finite `f64` is reported as
+//! [`ScallopError::StepoverOverflow`].
 
 use std::fmt;
 
@@ -108,6 +116,8 @@ pub enum ScallopError {
     ScallopTooLarge,
     /// A concave surface radius was not larger than the cutter radius.
     ConcaveRadiusTooSmall,
+    /// The resulting stepover is too large to represent as a finite `f64`.
+    StepoverOverflow,
 }
 
 impl fmt::Display for ScallopError {
@@ -123,6 +133,7 @@ impl fmt::Display for ScallopError {
             Self::ConcaveRadiusTooSmall => {
                 write!(f, "concave surface radius must exceed the cutter radius")
             }
+            Self::StepoverOverflow => write!(f, "stepover is not representable as a finite f64"),
         }
     }
 }
@@ -130,25 +141,29 @@ impl fmt::Display for ScallopError {
 impl std::error::Error for ScallopError {}
 
 /// Validated cross-section geometry shared by both directions.
+///
+/// Limits are stored as radii (half stepovers) so they never overflow; a
+/// doubled limit that rounds to infinity is still a correct upper bound for
+/// any finite stepover.
 #[derive(Debug, Clone, Copy)]
 enum Model {
-    /// Zero scallop up to and including `max_stepover`.
-    FlatEnd { max_stepover: f64 },
+    /// Zero scallop up to and including a stepover of `2 * radius`.
+    FlatEnd { radius: f64 },
     /// Zero scallop for `s <= flat_width`, then a ball of `ball_radius` on
-    /// `surface` for the remaining stepover, which must stay below
-    /// `max_ball_stepover`.
+    /// `surface` for the remaining stepover, whose half must stay below
+    /// `max_half`.
     Rounded {
         flat_width: f64,
         ball_radius: f64,
         surface: Curvature,
-        max_ball_stepover: f64,
+        max_half: f64,
     },
 }
 
 #[derive(Debug, Clone, Copy)]
 enum Curvature {
     Flat,
-    /// Centre-path radius `rho + r`.
+    /// Surface radius `rho`; the cutter centres run at `rho + r`.
     Convex(f64),
     /// Centre-path radius `rho - r`.
     Concave(f64),
@@ -206,40 +221,76 @@ impl Model {
             return Err(ScallopError::ConcaveRadiusTooSmall);
         }
         let Some(r) = corner else {
-            return Ok(Self::FlatEnd {
-                max_stepover: 2.0 * radius,
-            });
+            return Ok(Self::FlatEnd { radius });
         };
-        let (curvature, max_ball_stepover) = match surface {
-            SurfaceKind::Flat => (Curvature::Flat, 2.0 * r),
-            SurfaceKind::Convex { radius: rho } => (Curvature::Convex(rho + r), 2.0 * r),
+        let (curvature, max_half) = match surface {
+            SurfaceKind::Flat => (Curvature::Flat, r),
+            SurfaceKind::Convex { radius: rho } => (Curvature::Convex(rho), r),
             SurfaceKind::Concave { radius: rho } => {
                 let d = rho - r;
-                (Curvature::Concave(d), (2.0 * r).min(2.0 * d))
+                (Curvature::Concave(d), r.min(d))
             }
         };
         Ok(Self::Rounded {
             flat_width: 2.0 * (radius - r),
             ball_radius: r,
             surface: curvature,
-            max_ball_stepover,
+            max_half,
         })
+    }
+
+    /// Forward map for an already validated positive `stepover`.
+    fn scallop(self, stepover: f64) -> Result<f64, ScallopError> {
+        match self {
+            Self::FlatEnd { radius } => {
+                if stepover > 2.0 * radius {
+                    Err(ScallopError::StepoverTooLarge)
+                } else {
+                    Ok(0.0)
+                }
+            }
+            Self::Rounded {
+                flat_width,
+                ball_radius,
+                surface,
+                max_half,
+            } => {
+                if stepover <= flat_width {
+                    return Ok(0.0);
+                }
+                let ball_stepover = stepover - flat_width;
+                if ball_stepover >= 2.0 * max_half {
+                    return Err(ScallopError::StepoverTooLarge);
+                }
+                Ok(ball_scallop(ball_radius, surface, 0.5 * ball_stepover))
+            }
+        }
     }
 }
 
-/// `a - sqrt(a^2 - q)` without cancellation; requires `q <= a^2`.
-fn sagitta(a: f64, q: f64) -> f64 {
-    q / (a + (a * a - q).max(0.0).sqrt())
+/// `a - sqrt(a^2 - half^2)` from `half` and `u = half / a <= 1`, without
+/// cancellation and without squaring a length.
+fn sagitta(half: f64, u: f64) -> f64 {
+    half * u / (1.0 + (1.0 - u * u).max(0.0).sqrt())
 }
 
-fn ball_scallop(radius: f64, surface: Curvature, stepover: f64) -> f64 {
-    let half = 0.5 * stepover;
-    let q = half * half;
-    let base = sagitta(radius, q);
+/// `half / (rho + r)`, rescaled when the sum overflows.
+fn convex_ratio(half: f64, rho: f64, r: f64) -> f64 {
+    let d = rho + r;
+    if d.is_finite() {
+        half / d
+    } else {
+        (0.5 * half) / (0.5 * rho + 0.5 * r)
+    }
+}
+
+/// Cusp height of a ball of `radius` for half stepover `half <= radius`.
+fn ball_scallop(radius: f64, surface: Curvature, half: f64) -> f64 {
+    let base = sagitta(half, half / radius);
     match surface {
         Curvature::Flat => base,
-        Curvature::Convex(d) => (base - sagitta(d, q)).max(0.0),
-        Curvature::Concave(d) => base + sagitta(d, q),
+        Curvature::Convex(rho) => (base - sagitta(half, convex_ratio(half, rho, radius))).max(0.0),
+        Curvature::Concave(d) => base + sagitta(half, half / d),
     }
 }
 
@@ -260,43 +311,23 @@ pub fn scallop_from_stepover(
 ) -> Result<f64, ScallopError> {
     let model = Model::new(cutter, surface, stepover)?;
     positive(stepover, "stepover")?;
-    match model {
-        Model::FlatEnd { max_stepover } => {
-            if stepover > max_stepover {
-                Err(ScallopError::StepoverTooLarge)
-            } else {
-                Ok(0.0)
-            }
-        }
-        Model::Rounded {
-            flat_width,
-            ball_radius,
-            surface,
-            max_ball_stepover,
-        } => {
-            if stepover <= flat_width {
-                return Ok(0.0);
-            }
-            let ball_stepover = stepover - flat_width;
-            if ball_stepover >= max_ball_stepover {
-                return Err(ScallopError::StepoverTooLarge);
-            }
-            Ok(ball_scallop(ball_radius, surface, ball_stepover))
-        }
-    }
+    model.scallop(stepover)
 }
 
 /// Largest stepover whose cusp height does not exceed `scallop_height`.
 ///
-/// For ball and bull-nose cutters this is the exact inverse of
-/// [`scallop_from_stepover`]; for a flat end mill it is the full `2 R`.
+/// For ball and bull-nose cutters this is the inverse of
+/// [`scallop_from_stepover`], rounded down so that feeding the result back
+/// always succeeds with a cusp no higher than `scallop_height`; for a flat end
+/// mill it is the full `2 R`.
 ///
 /// # Errors
 ///
 /// Fails closed on non-finite or non-positive inputs, a corner radius above
-/// the tool radius, a concave surface radius not above the tool radius, or a
+/// the tool radius, a concave surface radius not above the tool radius, a
 /// target at or beyond the largest scallop the cutter can leave on the
-/// surface (the tool radius for a flat end mill).
+/// surface (the tool radius for a flat end mill), or a result too large to
+/// represent as a finite `f64`.
 pub fn stepover_from_scallop(
     cutter: Cutter,
     surface: SurfaceKind,
@@ -304,52 +335,68 @@ pub fn stepover_from_scallop(
 ) -> Result<f64, ScallopError> {
     let model = Model::new(cutter, surface, scallop_height)?;
     positive(scallop_height, "scallop_height")?;
-    match model {
-        Model::FlatEnd { max_stepover } => {
-            if scallop_height >= 0.5 * max_stepover {
-                Err(ScallopError::ScallopTooLarge)
-            } else {
-                Ok(max_stepover)
+    let stepover = match model {
+        Model::FlatEnd { radius } => {
+            if scallop_height >= radius {
+                return Err(ScallopError::ScallopTooLarge);
             }
+            2.0 * radius
         }
         Model::Rounded {
             flat_width,
             ball_radius,
             surface,
-            max_ball_stepover,
+            max_half,
         } => {
-            let sup = ball_scallop(ball_radius, surface, max_ball_stepover);
+            let sup = ball_scallop(ball_radius, surface, max_half);
             if scallop_height >= sup {
                 return Err(ScallopError::ScallopTooLarge);
             }
-            let ball_stepover = match surface {
+            let half = match surface {
                 Curvature::Flat => {
+                    // sqrt(h (2 R - h)) without forming 2 R or h R.
                     let h = scallop_height;
-                    2.0 * (h * (2.0 * ball_radius - h)).sqrt()
+                    h.sqrt() * ball_radius.sqrt() * (2.0 - h / ball_radius).sqrt()
                 }
                 Curvature::Convex(_) | Curvature::Concave(_) => {
-                    bisect(ball_radius, surface, max_ball_stepover, scallop_height)
+                    bisect(ball_radius, surface, max_half, scallop_height)
                 }
             };
-            Ok(flat_width + ball_stepover)
+            let mut stepover = flat_width + 2.0 * half;
+            // Rounding in the closed form or the sum may leave the result a
+            // few ulps past the target or on the stepover limit. Stepping
+            // down terminates: at or below `flat_width` the cusp is zero.
+            while stepover.is_finite()
+                && stepover > flat_width
+                && !matches!(model.scallop(stepover), Ok(h) if h <= scallop_height)
+            {
+                stepover = stepover.next_down();
+            }
+            stepover
         }
+    };
+    if stepover.is_finite() {
+        Ok(stepover)
+    } else {
+        Err(ScallopError::StepoverOverflow)
     }
 }
 
-/// Inverts the strictly increasing `ball_scallop` on `(0, hi)` until the
-/// bracket can no longer be split in `f64`.
-fn bisect(radius: f64, surface: Curvature, hi: f64, target: f64) -> f64 {
-    let (mut lo, mut hi) = (0.0_f64, hi);
-    for _ in 0..2100 {
-        let mid = 0.5 * (lo + hi);
+/// Largest half stepover in `[0, max_half)` found by bisection whose cusp
+/// does not exceed `target`, given `target < ball_scallop(max_half)`.
+fn bisect(radius: f64, surface: Curvature, max_half: f64, target: f64) -> f64 {
+    let (mut lo, mut hi) = (0.0_f64, max_half);
+    // Each step halves `hi - lo`; 2200 steps cover the whole f64 range.
+    for _ in 0..2200 {
+        let mid = lo + 0.5 * (hi - lo);
         if mid <= lo || mid >= hi {
             break;
         }
-        if ball_scallop(radius, surface, mid) < target {
+        if ball_scallop(radius, surface, mid) <= target {
             lo = mid;
         } else {
             hi = mid;
         }
     }
-    0.5 * (lo + hi)
+    lo
 }
