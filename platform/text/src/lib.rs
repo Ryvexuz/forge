@@ -14,6 +14,7 @@ pub mod hyphenate;
 pub mod image;
 pub mod layout;
 pub mod list_numbering;
+pub mod ngram_similarity;
 pub mod raster;
 pub mod shape;
 pub mod tab_stops;
