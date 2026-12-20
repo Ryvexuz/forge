@@ -233,6 +233,27 @@ fn visvalingam_whyatt_effective_area_clamping() {
 }
 
 #[test]
+fn visvalingam_whyatt_large_coordinates_no_overflow_drop() {
+    // Direct cross product overflows to inf - inf = NaN; scaled area is ~5e399 (+inf),
+    // so the middle vertex must be retained for every finite min_area threshold.
+    let pts = [[0.0, 0.0], [1e200, 1e200], [1e200, 2e200]];
+    assert_eq!(visvalingam_whyatt(&pts, 1.0).unwrap(), vec![0, 1, 2]);
+    assert_eq!(visvalingam_whyatt(&pts, f64::MAX).unwrap(), vec![0, 1, 2]);
+
+    // Collinear extreme coordinates still have zero area and collapse to endpoints.
+    let collinear = [[0.0, 0.0], [1e200, 1e200], [2e200, 2e200]];
+    assert_eq!(visvalingam_whyatt(&collinear, 1.0).unwrap(), vec![0, 2]);
+
+    // Coordinates spanning ±1e308 where raw differences b - a themselves overflow.
+    let extreme_span = [[-1e308, 0.0], [1e308, 1e308], [1e308, -1e308]];
+    assert_eq!(
+        visvalingam_whyatt(&extreme_span, f64::MAX).unwrap(),
+        vec![0, 1, 2]
+    );
+    assert_eq!(visvalingam_to_count(&extreme_span, 2).unwrap(), vec![0, 2]);
+}
+
+#[test]
 fn visvalingam_whyatt_hundred_thousand_points() {
     let n = 100_000;
     let pts: Vec<[f64; 2]> = (0..n)

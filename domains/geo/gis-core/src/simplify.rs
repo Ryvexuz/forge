@@ -233,11 +233,27 @@ pub fn douglas_peucker(points: &[[f64; 2]], tolerance: f64) -> Result<Vec<usize>
 }
 
 /// Area of the triangle formed by three 2D points.
+///
+/// Uses the direct cross product when finite and falls back to half-difference
+/// scaling for extreme finite coordinates so the result never becomes `NaN`.
 #[inline]
 fn triangle_area(a: [f64; 2], b: [f64; 2], c: [f64; 2]) -> f64 {
     let cross = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
-    let area = 0.5 * cross.abs();
-    if area == 0.0 { 0.0 } else { area }
+    if cross.is_finite() {
+        let area = 0.5 * cross.abs();
+        return if area == 0.0 { 0.0 } else { area };
+    }
+    let u = [0.5 * b[0] - 0.5 * a[0], 0.5 * b[1] - 0.5 * a[1]];
+    let v = [0.5 * c[0] - 0.5 * a[0], 0.5 * c[1] - 0.5 * a[1]];
+    let s = u[0].abs().max(u[1].abs()).max(v[0].abs()).max(v[1].abs());
+    if s == 0.0 {
+        return 0.0;
+    }
+    let cross_s = (u[0] / s) * (v[1] / s) - (u[1] / s) * (v[0] / s);
+    if cross_s == 0.0 {
+        return 0.0;
+    }
+    2.0 * cross_s.abs() * s * s
 }
 
 /// Min-heap entry for Visvalingam-Whyatt ordered by `(area, index)` ascending.
