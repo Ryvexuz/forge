@@ -14,7 +14,7 @@ use brep_kernel::brep::TopoRole;
 use parametric_cad::model::{CylinderEnd, EdgeSelector, FeatureId, SemanticRef};
 
 use super::topo::{Curve, TEdge, TFace, Topo};
-use super::{NEAR_TOL_MM, Sel};
+use super::{NEAR_TOL_MM, Sel, nearest_within};
 use crate::prov::{FeatGeom, FeatureRec, Role, V3, add, dist, scale};
 
 fn fid(k: usize) -> FeatureId {
@@ -202,9 +202,12 @@ pub fn resolve_edge_selector(es: &EdgeSelector, topo: &Topo, feats: &[FeatureRec
     let all = 0..topo.edges.len();
     match es {
         EdgeSelector::AllEdges => all.collect(),
-        EdgeSelector::NearPoint { point_mm, tol_mm } => all
-            .filter(|i| dist(topo.edges[*i].mid, *point_mm) <= *tol_mm)
-            .collect(),
+        // Same rule as `inspect what=select`: the edges nearest the point, if within `tol_mm`.
+        EdgeSelector::NearPoint { point_mm, tol_mm } => {
+            nearest_within(all, |i| topo.edges[i].distance_to(*point_mm), *tol_mm)
+                .into_iter()
+                .collect()
+        }
         EdgeSelector::CircularJunction {
             cylinder_feature,
             end,

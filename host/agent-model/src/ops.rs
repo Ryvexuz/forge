@@ -208,8 +208,11 @@ fn check_room(t: &Topo, ids: &[usize], size: f64, chamfer: bool) -> Result<(), M
                     continue;
                 }
                 for (m, g) in t.edges[*j].faces.iter().enumerate() {
-                    if g == f && dot(e.t[k], o.t[m]) < -0.99 {
-                        room = room.min(dot(sub(o.a, e.a), e.t[k]) - other);
+                    // Only an opposite edge that lies ahead of this one (inside the face, not
+                    // across a cutout in another lobe) and overlaps it along the edge competes.
+                    let gap = dot(sub(o.a, e.a), e.t[k]);
+                    if g == f && dot(e.t[k], o.t[m]) < -0.99 && gap > 0.0 && overlaps(e, o) {
+                        room = room.min(gap - other);
                     }
                 }
             }
@@ -228,6 +231,18 @@ fn check_room(t: &Topo, ids: &[usize], size: f64, chamfer: bool) -> Result<(), M
         }
     }
     Ok(())
+}
+
+/// Whether parallel edges `e` and `o` overlap (by more than 1e-6 mm) along `e`'s direction.
+fn overlaps(e: &BlendEdge, o: &BlendEdge) -> bool {
+    let d = sub(e.b, e.a);
+    let len = dot(d, d).sqrt();
+    if len <= 1e-12 {
+        return false;
+    }
+    let w = scale(d, 1.0 / len);
+    let (p, q) = (dot(sub(o.a, e.a), w), dot(sub(o.b, e.a), w));
+    p.max(q).min(len) - p.min(q).max(0.0) > 1e-6
 }
 
 fn fmt_point(p: V3) -> String {
