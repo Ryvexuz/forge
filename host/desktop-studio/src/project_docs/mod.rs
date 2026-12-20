@@ -12,6 +12,7 @@
 pub mod cad_part;
 pub mod dcc_stage;
 pub mod dev_workspace;
+pub mod eda_board;
 pub mod image_doc;
 pub mod media_ws;
 pub mod sim_analysis;
