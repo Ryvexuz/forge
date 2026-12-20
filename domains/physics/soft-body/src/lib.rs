@@ -9,6 +9,7 @@ pub mod hair;
 pub mod math;
 pub mod multibody;
 pub mod nedo_backend;
+pub mod shape_matching;
 pub mod solver;
 pub mod spatial_hash;
 pub mod tissue;
