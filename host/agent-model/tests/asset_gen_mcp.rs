@@ -1,13 +1,16 @@
-//! End-to-end MCP JSON-RPC tests for the seven asset-generation tools.
+//! End-to-end MCP JSON-RPC tests for the asset-generation tool surface.
 //!
 //! Covers:
-//! 1. `tools/list` schema exposure for all 7 asset-gen tools alongside the 4 modeling tools.
-//! 2. Policy enforcement (`ReadOnly` defaults, `--deny`, missing `--out` root).
+//! 1. `tools/list` schema exposure for the compact `asset_gen` tool (all 7 ops in `op` enum)
+//!    alongside the 4 modeling tools, within the 900-token budget.
+//! 2. Policy enforcement (`ReadOnly` defaults, `--deny` on both `asset_gen` and per-op alias
+//!    names, missing `--out` root).
 //! 3. Schema and safety validation (`INVALID_PARAMS`, non-finite/out-of-range numbers, strict
 //!    base64 rejection, path traversal, and Unix symlink escapes on both `save_rel_path` and
-//!    `source_path`).
-//! 4. Full deterministic workflow with `DeterministicMockProvider` (sync + async staged +
-//!    cancellation + `provider_id` override + artifact sha256/byte-length/header checks).
+//!    `source_path`, plus missing/unknown/invalid `op` on `asset_gen` and unknown `op` on aliases).
+//! 4. Full deterministic workflow with `DeterministicMockProvider` via both multiplexed `asset_gen`
+//!    and direct alias tool names (sync + async staged + cancellation + `provider_id` override +
+//!    artifact sha256/byte-length/header checks).
 //! 5. Graceful offline fallback using the default `AssetGenRegistry::with_offline_default()`.
 
 mod common;
@@ -22,10 +25,11 @@ use agent_api::asset_gen::{
 use agent_api::mcp::json_obj;
 use agent_api::{JsonValue, PermissionScope, parse_json};
 use agent_model::asset_gen_tools::{
-    ASSET_GEN_TOOLS, MAX_SOURCE_IMAGE_BYTES, TOOL_CANCEL_JOB, TOOL_EDIT_IMAGE,
+    ASSET_GEN_OPS, MAX_SOURCE_IMAGE_BYTES, TOOL_ASSET_GEN, TOOL_CANCEL_JOB, TOOL_EDIT_IMAGE,
     TOOL_GENERATE_IMAGE, TOOL_IMAGE_TO_3D, TOOL_JOB_STATUS, TOOL_PROVIDER_HEALTH, TOOL_REMOVE_BG,
     base64_encode,
 };
+use agent_model::diff::estimate_tokens;
 use agent_model::{BrepBackend, McpServer, ServerConfig};
 use common::{Client, f, get, s, scratch, session, text};
 
@@ -121,13 +125,17 @@ fn assert_saved_artifact_matches(
 }
 
 #[test]
-fn tools_list_exposes_all_seven_asset_gen_tools_with_valid_schemas() {
+fn tools_list_exposes_compact_asset_gen_tool_within_budget() {
     let mut c = client_with_registry(&[PermissionScope::ReadOnly], &[], None, None, true);
     let list = c.rpc("tools/list", json_obj(vec![]));
-    let tools = get(&list, &["result", "tools"]).as_array().unwrap();
-    assert_eq!(tools.len(), 11, "expected 4 modeling + 7 asset-gen tools");
+    let result = get(&list, &["result"]);
+    let tools = get(result, &["tools"]).as_array().unwrap();
+    let names: Vec<&str> = tools
+        .iter()
+        .map(|t| get(t, &["name"]).as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["eval", "inspect", "tx", "export", TOOL_ASSET_GEN]);
 
-    let mut seen = BTreeSet::new();
     for tool in tools {
         let name = get(tool, &["name"]).as_str().unwrap();
         let desc = get(tool, &["description"]).as_str().unwrap();
@@ -138,63 +146,69 @@ fn tools_list_exposes_all_seven_asset_gen_tools_with_valid_schemas() {
             get(schema, &["properties"]).as_object().is_some(),
             "missing properties object for {name}"
         );
-        if ASSET_GEN_TOOLS.contains(&name) {
-            assert_eq!(
-                schema.get("additionalProperties"),
-                Some(&JsonValue::Bool(false)),
-                "{name} schema should forbid additionalProperties"
-            );
-            seen.insert(name);
-        }
     }
 
-    let expected: BTreeSet<&str> = [
-        TOOL_GENERATE_IMAGE,
-        TOOL_EDIT_IMAGE,
-        TOOL_IMAGE_TO_3D,
-        TOOL_REMOVE_BG,
-        TOOL_JOB_STATUS,
-        TOOL_CANCEL_JOB,
-        TOOL_PROVIDER_HEALTH,
+    let asset_gen = tools
+        .iter()
+        .find(|t| get(t, &["name"]).as_str() == Some(TOOL_ASSET_GEN))
+        .unwrap();
+    let schema = get(asset_gen, &["inputSchema"]);
+    assert_eq!(
+        schema.get("additionalProperties"),
+        Some(&JsonValue::Bool(false)),
+        "asset_gen schema should forbid additionalProperties"
+    );
+    let required: Vec<&str> = get(schema, &["required"])
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert_eq!(required, ["op"]);
+
+    let props = get(schema, &["properties"]).as_object().unwrap();
+    let op_enum: Vec<&str> = get(get(schema, &["properties", "op"]), &["enum"])
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert_eq!(op_enum, ASSET_GEN_OPS);
+
+    let expected_keys: BTreeSet<&str> = [
+        "op",
+        "prompt",
+        "negative_prompt",
+        "width",
+        "height",
+        "seed",
+        "steps",
+        "guidance_scale",
+        "format",
+        "source_image_base64",
+        "source_path",
+        "mask_image_base64",
+        "strength",
+        "target_polycount",
+        "mesh_format",
+        "generate_textures",
+        "alpha_matting",
+        "job_id",
+        "provider_id",
+        "save_rel_path",
     ]
     .into_iter()
     .collect();
-    assert_eq!(seen, expected);
+    let actual_keys: BTreeSet<&str> = props.keys().map(String::as_str).collect();
+    assert_eq!(actual_keys, expected_keys);
 
-    let find = |name: &str| {
-        tools
-            .iter()
-            .find(|t| get(t, &["name"]).as_str() == Some(name))
-            .unwrap()
-    };
-    let edit_strength = get(find(TOOL_EDIT_IMAGE), &["inputSchema", "properties", "strength"]);
-    assert_eq!(get(edit_strength, &["type"]).as_str(), Some("number"));
-    assert_eq!(f(get(edit_strength, &["minimum"])), 0.0);
-    assert_eq!(f(get(edit_strength, &["maximum"])), 1.0);
+    let strength = get(schema, &["properties", "strength"]);
+    assert_eq!(get(strength, &["type"]).as_str(), Some("number"));
+    assert_eq!(f(get(strength, &["minimum"])), 0.0);
+    assert_eq!(f(get(strength, &["maximum"])), 1.0);
 
-    let gen_req: Vec<&str> = get(find(TOOL_GENERATE_IMAGE), &["inputSchema", "required"])
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|v| v.as_str().unwrap())
-        .collect();
-    assert_eq!(gen_req, ["prompt"]);
-
-    let status_req: Vec<&str> = get(find(TOOL_JOB_STATUS), &["inputSchema", "required"])
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|v| v.as_str().unwrap())
-        .collect();
-    assert_eq!(status_req, ["job_id"]);
-
-    let cancel_req: Vec<&str> = get(find(TOOL_CANCEL_JOB), &["inputSchema", "required"])
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|v| v.as_str().unwrap())
-        .collect();
-    assert_eq!(cancel_req, ["job_id"]);
+    let budget = estimate_tokens(&text(result));
+    assert!(budget <= 900, "tools/list is ~{budget} tokens (budget 900)");
 }
 
 #[test]
@@ -846,7 +860,7 @@ fn graceful_offline_fallback_never_crashes_mcp_server() {
 
         // Server remains healthy and handles subsequent requests.
         let list = c.rpc("tools/list", json_obj(vec![]));
-        assert_eq!(get(&list, &["result", "tools"]).as_array().unwrap().len(), 11);
+        assert_eq!(get(&list, &["result", "tools"]).as_array().unwrap().len(), 5);
         let (health2, is_err) = c.tool(TOOL_PROVIDER_HEALTH, json_obj(vec![]));
         assert!(!is_err);
         assert_eq!(get(&health2, &["ok"]), &JsonValue::Bool(true));
@@ -864,25 +878,31 @@ fn graceful_offline_fallback_never_crashes_mcp_server() {
         r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}"#,
         r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"asset_generate_image","arguments":{"prompt":"offline test"}}}"#,
         r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"asset_provider_health","arguments":{}}}"#,
+        r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"asset_gen","arguments":{"op":"generate_image","prompt":"offline mux"}}}"#,
+        r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"asset_gen","arguments":{"op":"health"}}}"#,
     ]
     .join("\n")
         + "\n";
     let mut output = Vec::new();
     server.serve(Cursor::new(input.as_bytes()), &mut output).unwrap();
     let lines: Vec<&str> = std::str::from_utf8(&output).unwrap().lines().collect();
-    assert_eq!(lines.len(), 3, "server must reply to all 3 requests");
-    let r2 = parse_json(lines[1]).unwrap();
-    assert_eq!(get(&r2, &["result", "isError"]), &JsonValue::Bool(true));
-    assert_eq!(
-        get(&r2, &["result", "structuredContent", "error", "kind"]).as_str(),
-        Some("offline")
-    );
-    let r3 = parse_json(lines[2]).unwrap();
-    assert_eq!(get(&r3, &["result", "isError"]), &JsonValue::Bool(false));
-    assert_eq!(
-        get(&r3, &["result", "structuredContent", "ok"]),
-        &JsonValue::Bool(true)
-    );
+    assert_eq!(lines.len(), 5, "server must reply to all 5 requests");
+    for idx in [1, 3] {
+        let r = parse_json(lines[idx]).unwrap();
+        assert_eq!(get(&r, &["result", "isError"]), &JsonValue::Bool(true));
+        assert_eq!(
+            get(&r, &["result", "structuredContent", "error", "kind"]).as_str(),
+            Some("offline")
+        );
+    }
+    for idx in [2, 4] {
+        let r = parse_json(lines[idx]).unwrap();
+        assert_eq!(get(&r, &["result", "isError"]), &JsonValue::Bool(false));
+        assert_eq!(
+            get(&r, &["result", "structuredContent", "ok"]),
+            &JsonValue::Bool(true)
+        );
+    }
 }
 
 #[test]
@@ -922,6 +942,297 @@ fn oversized_source_path_is_rejected_with_invalid_params() {
         (code, kind.as_str()),
         (agent_api::mcp::INVALID_PARAMS, "invalid_params")
     );
+
+    let _ = std::fs::remove_dir_all(&out);
+}
+
+#[test]
+fn multiplexed_asset_gen_dispatch_policy_and_validation() {
+    let out = scratch("asset-gen-mux");
+    let out_canon = std::fs::canonicalize(&out).unwrap();
+    let tiny_b64 = base64_encode(b"pixels");
+
+    // 1. ReadOnly scope via multiplexed `asset_gen`.
+    let mut ro = client_with_registry(
+        &[PermissionScope::ReadOnly],
+        &[],
+        None,
+        Some(default_mock_registry("mock")),
+        true,
+    );
+    let (health, is_err) = ro.tool(TOOL_ASSET_GEN, json_obj(vec![("op", s("health"))]));
+    assert!(!is_err, "health via asset_gen should succeed: {}", text(&health));
+    assert_eq!(get(&health, &["ok"]), &JsonValue::Bool(true));
+
+    let (status, is_err) = ro.tool(
+        TOOL_ASSET_GEN,
+        json_obj(vec![("op", s("job_status")), ("job_id", s("missing"))]),
+    );
+    assert!(is_err);
+    assert_eq!(get(&status, &["error", "kind"]).as_str(), Some("job_not_found"));
+
+    for args in [
+        json_obj(vec![("op", s("generate_image")), ("prompt", s("crate"))]),
+        json_obj(vec![
+            ("op", s("edit_image")),
+            ("source_image_base64", s(&tiny_b64)),
+            ("prompt", s("moss")),
+        ]),
+        json_obj(vec![
+            ("op", s("image_to_3d")),
+            ("source_image_base64", s(&tiny_b64)),
+        ]),
+        json_obj(vec![
+            ("op", s("remove_bg")),
+            ("source_image_base64", s(&tiny_b64)),
+        ]),
+        json_obj(vec![("op", s("cancel_job")), ("job_id", s("job-1"))]),
+    ] {
+        let (code, kind) = ro.tool_rpc_error(TOOL_ASSET_GEN, args);
+        assert_eq!(
+            (code, kind.as_str()),
+            (agent_model::mcp::POLICY_DENIED, "policy_denied")
+        );
+    }
+
+    // 2. `--deny asset_gen` blocks both multiplexed calls and direct aliases.
+    let mut denied_all = client_with_registry(
+        &[PermissionScope::ReadOnly, PermissionScope::SceneMutate],
+        &[TOOL_ASSET_GEN],
+        None,
+        Some(default_mock_registry("mock")),
+        true,
+    );
+    for (tool, args) in [
+        (TOOL_ASSET_GEN, json_obj(vec![("op", s("health"))])),
+        (
+            TOOL_ASSET_GEN,
+            json_obj(vec![("op", s("generate_image")), ("prompt", s("crate"))]),
+        ),
+        (TOOL_PROVIDER_HEALTH, json_obj(vec![])),
+        (TOOL_GENERATE_IMAGE, json_obj(vec![("prompt", s("crate"))])),
+    ] {
+        let (code, kind) = denied_all.tool_rpc_error(tool, args);
+        assert_eq!(
+            (code, kind.as_str()),
+            (agent_model::mcp::POLICY_DENIED, "policy_denied"),
+            "expected --deny asset_gen to block {tool}"
+        );
+    }
+
+    // 3. `--deny <alias>` blocks both direct alias and multiplexed `asset_gen` with that op,
+    //    without blocking other ops.
+    let mut denied_some = client_with_registry(
+        &[PermissionScope::ReadOnly, PermissionScope::SceneMutate],
+        &[TOOL_GENERATE_IMAGE, TOOL_PROVIDER_HEALTH],
+        None,
+        Some(default_mock_registry("mock")),
+        true,
+    );
+    for (tool, args) in [
+        (
+            TOOL_ASSET_GEN,
+            json_obj(vec![("op", s("generate_image")), ("prompt", s("crate"))]),
+        ),
+        (TOOL_ASSET_GEN, json_obj(vec![("op", s("health"))])),
+        (TOOL_GENERATE_IMAGE, json_obj(vec![("prompt", s("crate"))])),
+        (TOOL_PROVIDER_HEALTH, json_obj(vec![])),
+    ] {
+        let (code, kind) = denied_some.tool_rpc_error(tool, args);
+        assert_eq!(
+            (code, kind.as_str()),
+            (agent_model::mcp::POLICY_DENIED, "policy_denied"),
+            "expected per-op deny to block {tool}"
+        );
+    }
+    let (rm, is_err) = denied_some.tool(
+        TOOL_ASSET_GEN,
+        json_obj(vec![
+            ("op", s("remove_bg")),
+            ("source_image_base64", s(&tiny_b64)),
+        ]),
+    );
+    assert!(!is_err, "non-denied op should succeed: {}", text(&rm));
+
+    // 4. Missing `--out` denies filesystem ops via `asset_gen`.
+    let mut no_out = client_with_registry(
+        &[PermissionScope::ReadOnly, PermissionScope::SceneMutate],
+        &[],
+        None,
+        Some(default_mock_registry("mock")),
+        true,
+    );
+    let (code, kind) = no_out.tool_rpc_error(
+        TOOL_ASSET_GEN,
+        json_obj(vec![
+            ("op", s("generate_image")),
+            ("prompt", s("brick")),
+            ("save_rel_path", s("out.png")),
+        ]),
+    );
+    assert_eq!(
+        (code, kind.as_str()),
+        (agent_model::mcp::POLICY_DENIED, "policy_denied")
+    );
+    let (code, kind) = no_out.tool_rpc_error(
+        TOOL_ASSET_GEN,
+        json_obj(vec![("op", s("remove_bg")), ("source_path", s("in.png"))]),
+    );
+    assert_eq!(
+        (code, kind.as_str()),
+        (agent_model::mcp::POLICY_DENIED, "policy_denied")
+    );
+
+    // 5. Op validation and full workflow via `asset_gen`.
+    let mut reg = AssetGenRegistry::with_offline_default();
+    reg.register(Box::new(DeterministicMockProvider::new(MockProviderConfig {
+        provider_id: "mock_a".to_string(),
+        display_name: "Mock A".to_string(),
+        ..Default::default()
+    })));
+    reg.register(Box::new(DeterministicMockProvider::new(MockProviderConfig {
+        provider_id: "mock_b".to_string(),
+        display_name: "Mock B".to_string(),
+        async_staged: true,
+        async_steps: 2,
+        ..Default::default()
+    })));
+    reg.set_active("mock_a").unwrap();
+
+    let mut c = client_with_registry(
+        &[PermissionScope::ReadOnly, PermissionScope::SceneMutate],
+        &[],
+        Some(out.clone()),
+        Some(reg),
+        true,
+    );
+
+    for bad_args in [
+        json_obj(vec![]),
+        json_obj(vec![("op", s(""))]),
+        json_obj(vec![("op", JsonValue::Int(1))]),
+        json_obj(vec![("op", s("nope"))]),
+        JsonValue::Array(vec![]),
+        json_obj(vec![
+            ("op", s("generate_image")),
+            ("prompt", s("ok")),
+            ("bogus", JsonValue::Bool(true)),
+        ]),
+        json_obj(vec![
+            ("op", s("health")),
+            ("prompt", s("not allowed for health")),
+        ]),
+    ] {
+        let (code, kind) = c.tool_rpc_error(TOOL_ASSET_GEN, bad_args);
+        assert_eq!(
+            (code, kind.as_str()),
+            (agent_api::mcp::INVALID_PARAMS, "invalid_params")
+        );
+    }
+
+    // Direct alias must still reject `op`.
+    let (code, kind) = c.tool_rpc_error(
+        TOOL_GENERATE_IMAGE,
+        json_obj(vec![("op", s("generate_image")), ("prompt", s("ok"))]),
+    );
+    assert_eq!(
+        (code, kind.as_str()),
+        (agent_api::mcp::INVALID_PARAMS, "invalid_params")
+    );
+
+    // generate_image -> edit_image -> image_to_3d -> remove_bg -> job_status/cancel_job.
+    let (generated, is_err) = c.tool(
+        TOOL_ASSET_GEN,
+        json_obj(vec![
+            ("op", s("generate_image")),
+            ("prompt", s("basalt tile")),
+            ("width", JsonValue::Int(32)),
+            ("height", JsonValue::Int(32)),
+            ("seed", JsonValue::Int(9)),
+            ("save_rel_path", s("mux/basalt.png")),
+        ]),
+    );
+    assert!(!is_err, "{}", text(&generated));
+    let basalt_bytes = assert_saved_artifact_matches(
+        &out_canon,
+        &get(&generated, &["artifacts"]).as_array().unwrap()[0],
+        "mux/basalt.png",
+    );
+    assert_valid_png_bytes(&basalt_bytes);
+
+    let (edit, is_err) = c.tool(
+        TOOL_ASSET_GEN,
+        json_obj(vec![
+            ("op", s("edit_image")),
+            ("source_path", s("mux/basalt.png")),
+            ("prompt", s("wet surface")),
+            ("strength", JsonValue::Float(0.4)),
+            ("save_rel_path", s("mux/basalt_wet.png")),
+        ]),
+    );
+    assert!(!is_err, "{}", text(&edit));
+    let _ = assert_saved_artifact_matches(
+        &out_canon,
+        &get(&edit, &["artifacts"]).as_array().unwrap()[0],
+        "mux/basalt_wet.png",
+    );
+
+    let (mesh, is_err) = c.tool(
+        TOOL_ASSET_GEN,
+        json_obj(vec![
+            ("op", s("image_to_3d")),
+            ("source_path", s("mux/basalt_wet.png")),
+            ("mesh_format", s("glb")),
+            ("save_rel_path", s("mux/basalt.glb")),
+        ]),
+    );
+    assert!(!is_err, "{}", text(&mesh));
+    let glb_bytes = assert_saved_artifact_matches(
+        &out_canon,
+        &get(&mesh, &["artifacts"]).as_array().unwrap()[0],
+        "mux/basalt.glb",
+    );
+    assert_valid_glb_bytes(&glb_bytes);
+
+    let (rm, is_err) = c.tool(
+        TOOL_ASSET_GEN,
+        json_obj(vec![
+            ("op", s("remove_bg")),
+            ("source_path", s("mux/basalt.png")),
+            ("save_rel_path", s("mux/basalt_cutout.png")),
+        ]),
+    );
+    assert!(!is_err, "{}", text(&rm));
+    let cutout = assert_saved_artifact_matches(
+        &out_canon,
+        &get(&rm, &["artifacts"]).as_array().unwrap()[0],
+        "mux/basalt_cutout.png",
+    );
+    assert_valid_png_bytes(&cutout);
+
+    let (q, is_err) = c.tool(
+        TOOL_ASSET_GEN,
+        json_obj(vec![
+            ("op", s("generate_image")),
+            ("prompt", s("cancel via mux")),
+            ("provider_id", s("mock_b")),
+        ]),
+    );
+    assert!(!is_err, "{}", text(&q));
+    let q_id = get(&q, &["job_id"]).as_str().unwrap().to_string();
+    let (st, is_err) = c.tool(
+        TOOL_ASSET_GEN,
+        json_obj(vec![("op", s("job_status")), ("job_id", s(&q_id))]),
+    );
+    assert!(!is_err, "{}", text(&st));
+    assert_eq!(get(&st, &["state"]).as_str(), Some("running"));
+
+    let (cancelled, is_err) = c.tool(
+        TOOL_ASSET_GEN,
+        json_obj(vec![("op", s("cancel_job")), ("job_id", s(&q_id))]),
+    );
+    assert!(!is_err, "{}", text(&cancelled));
+    assert_eq!(get(&cancelled, &["state"]).as_str(), Some("cancelled"));
 
     let _ = std::fs::remove_dir_all(&out);
 }

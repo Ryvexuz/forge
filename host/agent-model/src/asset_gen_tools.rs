@@ -1,7 +1,9 @@
 //! Backend-agnostic MCP tool surface over [`agent_api::asset_gen::AssetGenRegistry`].
 //!
-//! Exposes seven tools (`asset_generate_image`, `asset_edit_image`, `asset_image_to_3d`,
-//! `asset_remove_bg`, `asset_job_status`, `asset_cancel_job`, `asset_provider_health`) with:
+//! Advertises one compact multiplexed tool (`asset_gen`) in `tools/list` and also accepts the
+//! seven individual tool names (`asset_generate_image`, `asset_edit_image`, `asset_image_to_3d`,
+//! `asset_remove_bg`, `asset_job_status`, `asset_cancel_job`, `asset_provider_health`) as direct
+//! `tools/call` aliases, with:
 //! - strict JSON Schema definitions compatible with [`crate::mcp::tool_specs`],
 //! - strict RFC 4648 base64 encoding/decoding without extra crate dependencies,
 //! - `out_root`-sandboxed path validation for both `save_rel_path` and `source_path`
@@ -26,6 +28,8 @@ use agent_api::{JsonValue, PermissionScope};
 
 use crate::mcp::{POLICY_DENIED, ToolError};
 
+/// Tool name: multiplexed asset-generation tool advertised in `tools/list`.
+pub const TOOL_ASSET_GEN: &str = "asset_gen";
 /// Tool name: text-to-image generation.
 pub const TOOL_GENERATE_IMAGE: &str = "asset_generate_image";
 /// Tool name: prompt-guided image editing / inpainting.
@@ -41,7 +45,18 @@ pub const TOOL_CANCEL_JOB: &str = "asset_cancel_job";
 /// Tool name: read-only provider registry and health probe.
 pub const TOOL_PROVIDER_HEALTH: &str = "asset_provider_health";
 
-/// Canonical list of all seven asset-generation MCP tool names.
+/// Canonical list of all seven `op` values accepted by [`TOOL_ASSET_GEN`].
+pub const ASSET_GEN_OPS: &[&str] = &[
+    "generate_image",
+    "edit_image",
+    "image_to_3d",
+    "remove_bg",
+    "job_status",
+    "cancel_job",
+    "health",
+];
+
+/// Canonical list of all seven asset-generation direct alias MCP tool names.
 pub const ASSET_GEN_TOOLS: &[&str] = &[
     TOOL_GENERATE_IMAGE,
     TOOL_EDIT_IMAGE,
@@ -66,12 +81,28 @@ const BASE64_TABLE: &[u8; 64] =
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-/// Returns `true` if `tool_name` is one of the seven asset-generation MCP tools.
+/// Returns `true` if `tool_name` is [`TOOL_ASSET_GEN`] or one of the seven direct aliases.
 pub fn is_asset_gen_tool(tool_name: &str) -> bool {
-    ASSET_GEN_TOOLS.contains(&tool_name)
+    tool_name == TOOL_ASSET_GEN || ASSET_GEN_TOOLS.contains(&tool_name)
 }
 
-/// Returns the [`PermissionScope`] required to invoke `tool_name`, or `None` if unknown.
+/// Maps a multiplexed [`TOOL_ASSET_GEN`] `op` value to its canonical alias tool name.
+pub fn op_tool_name(op: &str) -> Option<&'static str> {
+    match op {
+        "generate_image" => Some(TOOL_GENERATE_IMAGE),
+        "edit_image" => Some(TOOL_EDIT_IMAGE),
+        "image_to_3d" => Some(TOOL_IMAGE_TO_3D),
+        "remove_bg" => Some(TOOL_REMOVE_BG),
+        "job_status" => Some(TOOL_JOB_STATUS),
+        "cancel_job" => Some(TOOL_CANCEL_JOB),
+        "health" => Some(TOOL_PROVIDER_HEALTH),
+        _ => None,
+    }
+}
+
+/// Returns the [`PermissionScope`] required to invoke a direct asset-gen tool alias, or `None`
+/// if unknown (or for [`TOOL_ASSET_GEN`], which depends on `args["op"]` — use
+/// [`required_scope_for_call`]).
 pub fn required_scope(tool_name: &str) -> Option<PermissionScope> {
     match tool_name {
         TOOL_GENERATE_IMAGE | TOOL_EDIT_IMAGE | TOOL_IMAGE_TO_3D | TOOL_REMOVE_BG
@@ -79,6 +110,42 @@ pub fn required_scope(tool_name: &str) -> Option<PermissionScope> {
         TOOL_JOB_STATUS | TOOL_PROVIDER_HEALTH => Some(PermissionScope::ReadOnly),
         _ => None,
     }
+}
+
+/// Returns the [`PermissionScope`] required to invoke `tool_name` with `args`, or `None` if the
+/// tool name (or `op` for [`TOOL_ASSET_GEN`]) is unknown.
+pub fn required_scope_for_call(tool_name: &str, args: &JsonValue) -> Option<PermissionScope> {
+    if tool_name == TOOL_ASSET_GEN {
+        let op = args.get("op").and_then(JsonValue::as_str)?;
+        return op_tool_name(op).and_then(required_scope);
+    }
+    required_scope(tool_name)
+}
+
+/// Validates and strips the `op` discriminator from a [`TOOL_ASSET_GEN`] call, returning
+/// `(canonical_alias_name, inner_args)`.
+pub fn resolve_asset_gen_call(args: &JsonValue) -> Result<(&'static str, JsonValue), ToolError> {
+    let map = args
+        .as_object()
+        .ok_or_else(|| invalid("arguments must be an object"))?;
+    let op_val = map
+        .get("op")
+        .ok_or_else(|| invalid("missing required string `op`"))?;
+    let op = op_val
+        .as_str()
+        .ok_or_else(|| invalid("`op` must be a string"))?;
+    if op.trim().is_empty() {
+        return Err(invalid("`op` must not be blank"));
+    }
+    let alias = op_tool_name(op).ok_or_else(|| {
+        invalid(format!(
+            "unknown asset_gen op '{op}' (expected one of: {})",
+            ASSET_GEN_OPS.join(", ")
+        ))
+    })?;
+    let mut inner = map.clone();
+    inner.remove("op");
+    Ok((alias, JsonValue::Object(inner)))
 }
 
 fn ty(name: &str) -> JsonValue {
@@ -105,118 +172,83 @@ fn schema(props: Vec<(&str, JsonValue)>, required: &[&str]) -> JsonValue {
     json_obj(fields)
 }
 
-/// `(name, description, inputSchema)` specifications for all seven asset-generation MCP tools.
+/// `(name, description, inputSchema)` specification for the compact multiplexed `asset_gen` tool.
+pub fn tool_spec() -> (&'static str, &'static str, JsonValue) {
+    (
+        TOOL_ASSET_GEN,
+        "Asset gen.",
+        schema(
+            vec![
+                (
+                    "op",
+                    json_obj(vec![
+                        ("type", JsonValue::String("string".into())),
+                        (
+                            "enum",
+                            JsonValue::Array(
+                                ASSET_GEN_OPS
+                                    .iter()
+                                    .map(|op| JsonValue::String((*op).into()))
+                                    .collect(),
+                            ),
+                        ),
+                    ]),
+                ),
+                ("prompt", ty("string")),
+                ("negative_prompt", ty("string")),
+                ("width", ty("integer")),
+                ("height", ty("integer")),
+                ("seed", ty("integer")),
+                ("steps", ty("integer")),
+                ("guidance_scale", ty("number")),
+                ("format", ty("string")),
+                ("source_image_base64", ty("string")),
+                ("source_path", ty("string")),
+                ("mask_image_base64", ty("string")),
+                (
+                    "strength",
+                    json_obj(vec![
+                        ("type", JsonValue::String("number".into())),
+                        ("minimum", JsonValue::Int(0)),
+                        ("maximum", JsonValue::Int(1)),
+                    ]),
+                ),
+                ("target_polycount", ty("integer")),
+                ("mesh_format", ty("string")),
+                ("generate_textures", ty("boolean")),
+                ("alpha_matting", ty("boolean")),
+                ("job_id", ty("string")),
+                ("provider_id", ty("string")),
+                ("save_rel_path", ty("string")),
+            ],
+            &["op"],
+        ),
+    )
+}
+
+/// `(name, description, inputSchema)` specifications advertised for asset generation in `tools/list`.
 pub fn tool_specs() -> Vec<(&'static str, &'static str, JsonValue)> {
-    vec![
-        (
-            TOOL_GENERATE_IMAGE,
-            "Text to image",
-            schema(
-                vec![
-                    ("prompt", ty("string")),
-                    ("negative_prompt", ty("string")),
-                    ("width", ty("integer")),
-                    ("height", ty("integer")),
-                    ("seed", ty("integer")),
-                    ("steps", ty("integer")),
-                    ("guidance_scale", ty("number")),
-                    ("format", ty("string")),
-                    ("provider_id", ty("string")),
-                    ("save_rel_path", ty("string")),
-                ],
-                &["prompt"],
-            ),
-        ),
-        (
-            TOOL_EDIT_IMAGE,
-            "Edit image",
-            schema(
-                vec![
-                    ("source_image_base64", ty("string")),
-                    ("source_path", ty("string")),
-                    ("mask_image_base64", ty("string")),
-                    ("prompt", ty("string")),
-                    (
-                        "strength",
-                        json_obj(vec![
-                            ("type", JsonValue::String("number".into())),
-                            ("minimum", JsonValue::Float(0.0)),
-                            ("maximum", JsonValue::Float(1.0)),
-                        ]),
-                    ),
-                    ("seed", ty("integer")),
-                    ("steps", ty("integer")),
-                    ("format", ty("string")),
-                    ("provider_id", ty("string")),
-                    ("save_rel_path", ty("string")),
-                ],
-                &["prompt"],
-            ),
-        ),
-        (
-            TOOL_IMAGE_TO_3D,
-            "Image to 3D mesh",
-            schema(
-                vec![
-                    ("source_image_base64", ty("string")),
-                    ("source_path", ty("string")),
-                    ("prompt", ty("string")),
-                    ("target_polycount", ty("integer")),
-                    ("seed", ty("integer")),
-                    ("mesh_format", ty("string")),
-                    ("generate_textures", ty("boolean")),
-                    ("provider_id", ty("string")),
-                    ("save_rel_path", ty("string")),
-                ],
-                &[],
-            ),
-        ),
-        (
-            TOOL_REMOVE_BG,
-            "Remove background",
-            schema(
-                vec![
-                    ("source_image_base64", ty("string")),
-                    ("source_path", ty("string")),
-                    ("alpha_matting", ty("boolean")),
-                    ("format", ty("string")),
-                    ("provider_id", ty("string")),
-                    ("save_rel_path", ty("string")),
-                ],
-                &[],
-            ),
-        ),
-        (
-            TOOL_JOB_STATUS,
-            "Get job status",
-            schema(vec![("job_id", ty("string"))], &["job_id"]),
-        ),
-        (
-            TOOL_CANCEL_JOB,
-            "Cancel job",
-            schema(vec![("job_id", ty("string"))], &["job_id"]),
-        ),
-        (
-            TOOL_PROVIDER_HEALTH,
-            "Provider health",
-            schema(vec![("provider_id", ty("string"))], &[]),
-        ),
-    ]
+    vec![tool_spec()]
 }
 
 /// Dispatches an asset-generation MCP tool call against `registry`.
 ///
-/// `out_root` is required only when a request specifies `save_rel_path` or `source_path`.
-/// Validation errors return [`ToolError::Rpc`] with `INVALID_PARAMS` (`-32602`), missing
-/// `out_root` for filesystem parameters returns [`ToolError::Rpc`] with `POLICY_DENIED`
-/// (`-32001`), and offline/provider/job failures return [`ToolError::Tool`] with structured
-/// JSON (`isError: true`) so the MCP server never crashes.
+/// Accepts [`TOOL_ASSET_GEN`] (dispatching on `args["op"]`) as well as any of the seven direct
+/// aliases in [`ASSET_GEN_TOOLS`]. `out_root` is required only when a request specifies
+/// `save_rel_path` or `source_path`. Validation errors return [`ToolError::Rpc`] with
+/// `INVALID_PARAMS` (`-32602`), missing `out_root` for filesystem parameters returns
+/// [`ToolError::Rpc`] with `POLICY_DENIED` (`-32001`), and offline/provider/job failures return
+/// [`ToolError::Tool`] with structured JSON (`isError: true`) so the MCP server never crashes.
 pub fn dispatch(
     registry: &mut AssetGenRegistry,
     tool_name: &str,
     args: &JsonValue,
     out_root: Option<&Path>,
 ) -> Result<JsonValue, ToolError> {
+    if tool_name == TOOL_ASSET_GEN {
+        let (alias, inner) = resolve_asset_gen_call(args)?;
+        return dispatch(registry, alias, &inner, out_root);
+    }
     match tool_name {
         TOOL_GENERATE_IMAGE => handle_generate_image(registry, args, out_root),
         TOOL_EDIT_IMAGE => handle_edit_image(registry, args, out_root),
@@ -226,7 +258,7 @@ pub fn dispatch(
         TOOL_CANCEL_JOB => handle_cancel_job(registry, args),
         TOOL_PROVIDER_HEALTH => handle_provider_health(registry, args),
         other => Err(invalid(format!(
-            "unknown asset-gen tool '{other}' (expected one of: {})",
+            "unknown asset-gen tool '{other}' (expected {TOOL_ASSET_GEN} or one of: {})",
             ASSET_GEN_TOOLS.join(", ")
         ))),
     }
@@ -250,19 +282,19 @@ fn error_hint(err: &AssetGenError) -> Option<&'static str> {
     match err.kind {
         AssetGenErrorKind::Offline => Some(
             "no asset-generation backend is online; configure/register a healthy AssetGenProvider \
-             and call asset_provider_health to inspect registered backends",
+             and call asset_gen (op: \"health\") to inspect registered backends",
         ),
         AssetGenErrorKind::ProviderNotFound => {
-            Some("call asset_provider_health to list registered provider IDs")
+            Some("call asset_gen (op: \"health\") to list registered provider IDs")
         }
-        AssetGenErrorKind::UnsupportedOperation => {
-            Some("call asset_provider_health to check capabilities or pass another provider_id")
-        }
+        AssetGenErrorKind::UnsupportedOperation => Some(
+            "call asset_gen (op: \"health\") to check capabilities or pass another provider_id",
+        ),
         AssetGenErrorKind::JobNotFound => {
             Some("verify the job_id returned by a previous asset generation call")
         }
         AssetGenErrorKind::Timeout | AssetGenErrorKind::Transport => {
-            Some("backend request failed transiently; retry or inspect asset_provider_health")
+            Some("backend request failed transiently; retry or inspect asset_gen (op: \"health\")")
         }
         AssetGenErrorKind::InvalidRequest
         | AssetGenErrorKind::Cancelled
@@ -1209,11 +1241,38 @@ mod tests {
     #[test]
     fn scope_and_tool_list_are_complete() {
         assert_eq!(ASSET_GEN_TOOLS.len(), 7);
-        assert_eq!(tool_specs().len(), 7);
+        assert_eq!(ASSET_GEN_OPS.len(), 7);
+        let specs = tool_specs();
+        assert_eq!(specs.len(), 1);
+        assert_eq!(specs[0].0, TOOL_ASSET_GEN);
+        assert!(is_asset_gen_tool(TOOL_ASSET_GEN));
+        assert_eq!(required_scope(TOOL_ASSET_GEN), None);
         for &name in ASSET_GEN_TOOLS {
             assert!(is_asset_gen_tool(name));
             assert!(required_scope(name).is_some());
         }
+        for &op in ASSET_GEN_OPS {
+            let alias = op_tool_name(op).unwrap();
+            assert!(ASSET_GEN_TOOLS.contains(&alias));
+            assert_eq!(
+                required_scope_for_call(
+                    TOOL_ASSET_GEN,
+                    &json_obj(vec![("op", JsonValue::String(op.into()))])
+                ),
+                required_scope(alias)
+            );
+        }
+        assert_eq!(
+            required_scope_for_call(TOOL_ASSET_GEN, &json_obj(vec![])),
+            None
+        );
+        assert_eq!(
+            required_scope_for_call(
+                TOOL_ASSET_GEN,
+                &json_obj(vec![("op", JsonValue::String("unknown".into()))])
+            ),
+            None
+        );
         assert!(!is_asset_gen_tool("eval"));
         assert_eq!(required_scope("eval"), None);
         assert_eq!(

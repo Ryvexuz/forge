@@ -1,9 +1,11 @@
-//! Four-tool MCP server (`eval`, `inspect`, `tx`, `export`) over `agent_api::mcp` JSON-RPC framing.
+//! Five-tool MCP server (`eval`, `inspect`, `tx`, `export`, `asset_gen`) over `agent_api::mcp`
+//! JSON-RPC framing (plus the seven individual `asset_*` direct aliases in `tools/call`).
 //!
 //! Policy gate (before any work): known tool -> not in `--deny` -> required `PermissionScope`
-//! granted -> export root configured (file writes only). `inspect` and `tx status` need
-//! `read_only`; `eval`, mutating `tx` ops and `export` need `scene_mutate`. The default grant is
-//! read-only, so a server started without `--grant` can look but never change or write anything.
+//! granted -> export root configured (file writes only). `inspect`, `tx status`, and `asset_gen`
+//! `job_status`/`health` need `read_only`; `eval`, mutating `tx` ops, `export`, and mutating
+//! `asset_gen` ops need `scene_mutate`. The default grant is read-only, so a server started
+//! without `--grant` can look but never change or write anything.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, Read, Write};
@@ -63,20 +65,7 @@ impl Default for ServerConfig {
 /// Export formats accepted by `export` and `eval` `out`.
 const FORMATS: &[&str] = &["step", "stl", "dxf", "png", "3mf", "obj", "usda", "usdz"];
 
-const EVAL_DESC: &str = "One .fmodel transaction (compact diff; errors roll back). \
-`name = expr`; `a | op(...)` pipes a into op; units mm (cm, m, in; deg). \
-Solids: box(dx,dy,dz,at=), cylinder(d,h,at=), sphere(d), extrude(profile,h), revolve(profile,deg); profiles rect(w,h), circle(d), [(x,y),...]. \
-Ops: union/cut/intersect(b), holes(d, at=[(x,y)], through=true|depth=h), move(dx,dy,dz), rotate(z,deg), to_mesh(), \
-fillet(r, edges=SEL), chamfer(d, edges=SEL), bore(d, through=true), on(base.top), align(x, center, base), mirror(x), pattern_linear(n, dx=), pattern_radial(n). \
-SEL: vertical, top.outer_rim, feature(\"boss\").base_junction, a & !b. \
-Also kernel brep|mesh, name(part,\"label\"). Docs: inspect topic=dsl|selectors.";
-
-fn s(desc: &str) -> JsonValue {
-    json_obj(vec![
-        ("type", JsonValue::String("string".into())),
-        ("description", JsonValue::String(desc.into())),
-    ])
-}
+const EVAL_DESC: &str = "DSL tx; fillet,bore,pattern_radial. Docs: inspect topic=dsl|selectors.";
 
 fn e(values: &[&str]) -> JsonValue {
     json_obj(vec![
@@ -117,7 +106,7 @@ fn schema(props: Vec<(&str, JsonValue)>, required: &[&str]) -> JsonValue {
     json_obj(fields)
 }
 
-/// `(name, description, inputSchema)` for the four tools.
+/// `(name, description, inputSchema)` for the four core modeling tools.
 pub fn tool_specs() -> Vec<(&'static str, &'static str, JsonValue)> {
     vec![
         (
@@ -125,7 +114,7 @@ pub fn tool_specs() -> Vec<(&'static str, &'static str, JsonValue)> {
             EVAL_DESC,
             schema(
                 vec![
-                    ("code", s("DSL source")),
+                    ("code", t("string")),
                     ("strict", t("boolean")),
                     ("detail", e(&["compact", "full"])),
                     ("expected_rev", t("integer")),
@@ -135,10 +124,6 @@ pub fn tool_specs() -> Vec<(&'static str, &'static str, JsonValue)> {
                         "out",
                         json_obj(vec![
                             ("type", JsonValue::String("array".into())),
-                            (
-                                "description",
-                                JsonValue::String("written after commit".into()),
-                            ),
                             (
                                 "items",
                                 schema(
@@ -158,7 +143,7 @@ pub fn tool_specs() -> Vec<(&'static str, &'static str, JsonValue)> {
         ),
         (
             "inspect",
-            "Read-only (select: selector dry run; topic: docs).",
+            "Read-only.",
             schema(
                 vec![
                     (
@@ -179,7 +164,7 @@ pub fn tool_specs() -> Vec<(&'static str, &'static str, JsonValue)> {
         ),
         (
             "tx",
-            "Session undo/redo; rollback(name?) to a checkpoint.",
+            "Undo/redo.",
             schema(
                 vec![
                     (
@@ -194,7 +179,7 @@ pub fn tool_specs() -> Vec<(&'static str, &'static str, JsonValue)> {
         ),
         (
             "export",
-            "Write part (* = all) to --out as <name>.<format>; views front,top,right,iso.",
+            "Export to --out.",
             schema(
                 vec![
                     ("part", t("string")),
@@ -209,7 +194,7 @@ pub fn tool_specs() -> Vec<(&'static str, &'static str, JsonValue)> {
     ]
 }
 
-/// The unified `tools/list` result served by [`McpServer`] (4 core modeling + 7 asset-gen tools).
+/// The unified `tools/list` result served by [`McpServer`] (4 core modeling + `asset_gen`).
 pub fn tools_list() -> JsonValue {
     let mut specs = tool_specs();
     specs.extend(crate::asset_gen_tools::tool_specs());
@@ -618,9 +603,9 @@ impl McpServer {
         &self.cfg
     }
 
-    /// The scope a call needs: `read_only` for `inspect`, `tx status`, `asset_job_status` and
-    /// `asset_provider_health`; `scene_mutate` for `eval`, mutating `tx` ops, `export` and the
-    /// mutating asset-gen tools. `None` for unknown tools or tx ops.
+    /// The scope a call needs: `read_only` for `inspect`, `tx status`, and `asset_gen`
+    /// `job_status`/`health` (or their direct aliases); `scene_mutate` for `eval`, mutating `tx`
+    /// ops, `export`, and the mutating asset-gen ops. `None` for unknown tools or ops.
     pub fn required_scope(name: &str, args: &JsonValue) -> Option<PermissionScope> {
         match name {
             "inspect" => Some(PermissionScope::ReadOnly),
@@ -633,7 +618,7 @@ impl McpServer {
                     PermissionScope::ReadOnly
                 })
             }
-            _ => crate::asset_gen_tools::required_scope(name),
+            _ => crate::asset_gen_tools::required_scope_for_call(name, args),
         }
     }
 
@@ -804,19 +789,38 @@ impl McpServer {
                 .map_err(|e| tool_err(&e, false))
             }
             name if crate::asset_gen_tools::is_asset_gen_tool(name) => {
-                let scope = crate::asset_gen_tools::required_scope(name)
+                if self.cfg.deny.contains(crate::asset_gen_tools::TOOL_ASSET_GEN) {
+                    return Err(ToolError::Rpc(
+                        POLICY_DENIED,
+                        format!(
+                            "tool '{}' is denied by --deny",
+                            crate::asset_gen_tools::TOOL_ASSET_GEN
+                        ),
+                        "policy_denied",
+                    ));
+                }
+                let (alias, inner);
+                let (policy_name, call_args) = if name == crate::asset_gen_tools::TOOL_ASSET_GEN {
+                    let resolved = crate::asset_gen_tools::resolve_asset_gen_call(args)?;
+                    alias = resolved.0;
+                    inner = resolved.1;
+                    (alias, &inner)
+                } else {
+                    (name, args)
+                };
+                let scope = crate::asset_gen_tools::required_scope(policy_name)
                     .ok_or_else(|| invalid(format!("unknown tool '{name}'")))?;
-                self.authorize(name, scope)?;
+                self.authorize(policy_name, scope)?;
                 crate::asset_gen_tools::dispatch(
                     &mut self.asset_gen,
-                    name,
-                    args,
+                    policy_name,
+                    call_args,
                     self.cfg.out_root.as_deref(),
                 )
             }
             other => Err(invalid(format!(
                 "unknown tool '{other}' (eval, inspect, tx, export, {})",
-                crate::asset_gen_tools::ASSET_GEN_TOOLS.join(", ")
+                crate::asset_gen_tools::TOOL_ASSET_GEN
             ))),
         }
     }
