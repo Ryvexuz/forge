@@ -257,7 +257,7 @@ pub fn detect(text: &str, opts: &DetectOptions) -> Result<IndentReport, IndentDe
     let line_ending = classify_line_ending(saw_lf, saw_crlf, saw_cr);
     let indented_total = tab_lines.len() + space_lines.len() + both_lines.len();
 
-    if indented_total < opts.min_lines {
+    if indented_total == 0 || indented_total < opts.min_lines {
         return Ok(IndentReport {
             style: IndentStyle::Spaces(opts.default_width),
             confidence: 0.0,

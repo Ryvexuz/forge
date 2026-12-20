@@ -307,6 +307,35 @@ fn empty_text_returns_none_line_ending_and_default_width() {
 }
 
 #[test]
+fn min_lines_zero_with_no_indented_lines_returns_default_width() {
+    let opts = DetectOptions {
+        max_lines: 100,
+        min_lines: 0,
+        default_width: 2,
+    };
+
+    let empty = detect("", &opts).unwrap();
+    assert_eq!(empty.style, IndentStyle::Spaces(2));
+    assert_close(empty.confidence, 0.0);
+    assert_eq!(empty.lines_considered, 0);
+    assert_eq!(empty.line_ending, LineEnding::None);
+    assert!(empty.inconsistent_lines.is_empty());
+    assert_eq!(reindent("", empty.style, IndentStyle::Tabs).unwrap(), "");
+
+    let unindented_text = "alpha\nbeta\ngamma\n";
+    let unindented = detect(unindented_text, &opts).unwrap();
+    assert_eq!(unindented.style, IndentStyle::Spaces(2));
+    assert_close(unindented.confidence, 0.0);
+    assert_eq!(unindented.lines_considered, 3);
+    assert_eq!(unindented.line_ending, LineEnding::Lf);
+    assert!(unindented.inconsistent_lines.is_empty());
+    assert_eq!(
+        reindent(unindented_text, unindented.style, IndentStyle::Tabs).unwrap(),
+        unindented_text
+    );
+}
+
+#[test]
 fn unicode_content_after_indent_is_preserved() {
     let input = "fn greet() {\n  let msg = \"こんにちは 🚀 café\";\n    let pi = \"π ≈ 3.14\";\n  let end = \"αβγ\";\n}\n";
     let report = detect(input, &DetectOptions::default()).unwrap();
