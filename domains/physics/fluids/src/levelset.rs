@@ -528,19 +528,29 @@ impl LevelSet3 {
 
     /// Godunov upwind solve of `sum ((u - a_m) / h)^2 = 1` over the sorted
     /// finite upwind values `a`.
+    ///
+    /// Solved in the normalized unknown `x = (u - a[0]) / h` with offsets
+    /// `d_m = (a[m] - a[0]) / h`, so no intermediate squares `h * h` or
+    /// `a_m * a_m` can overflow or underflow at extreme spacing. Every term
+    /// that is squared is bounded by the accepted root (`x <= sqrt(3)`).
     fn godunov(a: &[f64], h: f64) -> f64 {
-        let mut u = a[0] + h;
-        if a.len() >= 2 && u > a[1] {
-            let diff = a[0] - a[1];
-            u = (a[0] + a[1] + (2.0 * h * h - diff * diff).max(0.0).sqrt()) / 2.0;
-            if a.len() == 3 && u > a[2] {
-                let s = a[0] + a[1] + a[2];
-                let q = a[0] * a[0] + a[1] * a[1] + a[2] * a[2];
-                let disc = (s * s - 3.0 * (q - h * h)).max(0.0);
-                u = (s + disc.sqrt()) / 3.0;
+        let mut x = 1.0;
+        if a.len() >= 2 {
+            let d1 = (a[1] - a[0]) / h;
+            if d1 < x {
+                x = 0.5 * (d1 + (2.0 - d1 * d1).max(0.0).sqrt());
+                if a.len() == 3 {
+                    let d2 = (a[2] - a[0]) / h;
+                    if d2 < x {
+                        let s = d1 + d2;
+                        let q = d1 * d1 + d2 * d2;
+                        let disc = (s * s - 3.0 * (q - 1.0)).max(0.0);
+                        x = (s + disc.sqrt()) / 3.0;
+                    }
+                }
             }
         }
-        u
+        a[0] + h * x
     }
 
     /// Reinitialize `phi` to a signed distance with Zhao's fast sweeping

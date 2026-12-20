@@ -505,6 +505,46 @@ fn interface_distance_combines_axes_at_extreme_spacing() {
             "dx = {dx}: {got} vs {want}"
         );
         assert!(ls.phi().iter().all(|v| v.is_finite() && *v != 0.0));
+        // Node (1, 1) is swept from two frozen neighbors at 0.5 * dx each.
+        let want = (0.5 + 0.5f64.sqrt()) * dx;
+        let got = ls.get(1, 1, 0).unwrap();
+        assert!(
+            ((got - want) / want).abs() < 1e-15,
+            "dx = {dx}: {got} vs {want}"
+        );
+    }
+}
+
+#[test]
+fn godunov_sweep_is_scale_invariant_in_3d() {
+    // Only (0, 0, 0) is inside: its three neighbors freeze at 0.5 * dx,
+    // the face-diagonal nodes take the 2D update 0.5 + 1/sqrt(2), and
+    // (1, 1, 1) takes the 3D update from three equal upwind values, adding
+    // 1/sqrt(3). Squaring dx = 1e200 or 1e-200 would overflow or underflow.
+    let mut values = vec![1.0; 8];
+    values[0] = -1.0;
+    let face = 0.5 + 0.5f64.sqrt();
+    let corner = face + 1.0 / 3f64.sqrt();
+    for dx in [1e200, 1.0, 1e-200] {
+        let mut ls = LevelSet3::from_values(2, 2, 2, dx, ORIGIN, values.clone()).unwrap();
+        ls.redistance(1);
+        let cases = [
+            ((1, 0, 0), 0.5),
+            ((0, 1, 0), 0.5),
+            ((0, 0, 1), 0.5),
+            ((1, 1, 0), face),
+            ((1, 0, 1), face),
+            ((0, 1, 1), face),
+            ((1, 1, 1), corner),
+        ];
+        for ((i, j, k), scale) in cases {
+            let want = scale * dx;
+            let got = ls.get(i, j, k).unwrap();
+            assert!(
+                ((got - want) / want).abs() < 1e-15,
+                "dx = {dx}, node ({i}, {j}, {k}): {got} vs {want}"
+            );
+        }
     }
 }
 
