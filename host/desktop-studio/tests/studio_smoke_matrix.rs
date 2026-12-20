@@ -16,11 +16,18 @@
 //! - `Geo`: `active_biome`, `sun_angle_idx`, `preset_idx`, `elevation_scale`,
 //!   `loaded_dem_name`.
 //!
-//! IW1-B documents checked and reported without failing on `origin/main`:
+//! - `SimAnalysis`: `preset_idx`, `load_kn`, `stiffness_gpa` (`sim_analysis` doc).
+//! - `DevSelfHost`: scanned crate list and the dirty edit buffer (`dev_workspace` doc).
+//! - `Eda`: active layer, routed copper and the `.bspcb2` board (`eda_board` doc).
+//!
+//! IW1-B documents, also required to survive:
 //! - `dcc_stage` (`DccStageSession` scrub time + foot IK)
 //! - `image_doc` (multi-layer `ImageDocument` layer count + name)
-//! - `occt_cad_part` (OCCT B-rep STEP artifact + `last_step_bytes`)
+//! - `occt_cad_part` (OCCT B-rep STEP artifact + `last_step_bytes`; needs the
+//!   native OCCT bridge)
 //! - `media_workspace` (live `MediaWorkspace` + edited clip list)
+//!
+//! Every studio must report `DOC_SURVIVED=YES`: 9/9, no PARTIAL, no NO.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -594,6 +601,11 @@ fn run_sim_analysis(temp_dir: &Path) -> MatrixRow {
     let survived = got.preset_idx == expected_preset
         && approx_eq(got.load_kn, expected_load, 1e-3)
         && approx_eq(got.stiffness_gpa, expected_stiffness, 1e-3);
+    assert!(
+        survived,
+        "SimAnalysis: sim_analysis did not survive reopen (preset={}, load={}, E={})",
+        got.preset_idx, got.load_kn, got.stiffness_gpa
+    );
 
     MatrixRow {
         studio: StudioId::SimAnalysis,
@@ -645,6 +657,11 @@ fn run_dev_self_host(temp_dir: &Path) -> MatrixRow {
             .edit_lines
             .first()
             .is_some_and(|line| line.starts_with("// "));
+    assert!(
+        survived,
+        "DevSelfHost: dev_workspace did not survive reopen (smoke_crate={has_smoke_crate}, dirty={})",
+        got.dirty
+    );
 
     MatrixRow {
         studio: StudioId::DevSelfHost,
@@ -690,6 +707,15 @@ fn run_eda(temp_dir: &Path) -> MatrixRow {
     let copper_survived =
         got.active_layer == expected_layer && got.top_copper[trace_idx] == expected_trace;
     let board_survived = reopened.eda_board_doc().is_some();
+    assert!(
+        copper_survived,
+        "Eda: copper did not survive reopen (layer={}, trace_kept={})",
+        got.active_layer, got.top_copper[trace_idx]
+    );
+    assert!(
+        board_survived,
+        "Eda: .bspcb2 board document did not survive reopen"
+    );
 
     let doc_survived = match (copper_survived, board_survived) {
         (true, true) => DocSurvival::Yes,
@@ -781,7 +807,8 @@ fn run_geo(temp_dir: &Path) -> MatrixRow {
     }
 }
 
-fn print_matrix(rows: &[MatrixRow], iw1b_checks: &[(&str, Iw1bStatus)]) {
+/// Prints the matrix and returns `(yes, partial, no)` survival counts.
+fn print_matrix(rows: &[MatrixRow], iw1b_checks: &[(&str, Iw1bStatus)]) -> (usize, usize, usize) {
     println!();
     println!(
         "{:<13} | {:<31} | {:<5} | {:<8} | {:<12} | NOTES",
@@ -836,6 +863,7 @@ fn print_matrix(rows: &[MatrixRow], iw1b_checks: &[(&str, Iw1bStatus)]) {
         "IW1-B CHECKS: {iw1b_ok}/{} ({iw1b_detail})",
         iw1b_checks.len()
     );
+    (yes_count, partial_count, no_count)
 }
 
 #[test]
@@ -861,19 +889,33 @@ fn studio_smoke_matrix_all_nine_studios() {
         ("media_workspace", media_iw1b),
     ];
 
-    print_matrix(&rows, &iw1b_checks);
+    let (yes_count, partial_count, no_count) = print_matrix(&rows, &iw1b_checks);
 
     assert_eq!(rows.len(), 9);
     assert!(rows.iter().all(|r| r.saved && r.reopened));
-    // An IW1-B document may be skipped only when its native backend is absent;
-    // one that was authored must survive save and reopen.
-    let dropped: Vec<&str> = iw1b_checks
+    // Every IW1-B document must survive save and reopen. A skipped OCCT part
+    // means the native OCCT bridge is missing, which leaves CAD unverified.
+    let not_survived: Vec<String> = iw1b_checks
         .iter()
-        .filter(|(_, st)| *st == Iw1bStatus::Dropped)
-        .map(|(name, _)| *name)
+        .filter(|(_, st)| *st != Iw1bStatus::Survived)
+        .map(|(name, st)| format!("{name}={}", st.label()))
         .collect();
     assert!(
-        dropped.is_empty(),
-        "IW1-B documents dropped on reopen: {dropped:?}"
+        not_survived.is_empty(),
+        "IW1-B documents did not survive reopen: {not_survived:?}"
+    );
+    let failing: Vec<String> = rows
+        .iter()
+        .filter(|r| r.doc_survived != DocSurvival::Yes)
+        .map(|r| format!("{:?}={} ({})", r.studio, r.doc_survived.label(), r.notes))
+        .collect();
+    assert!(
+        failing.is_empty(),
+        "studio documents did not survive: {failing:?}"
+    );
+    assert_eq!(
+        (yes_count, partial_count, no_count),
+        (9, 0, 0),
+        "doc_survived must be YES:9 PARTIAL:0 NO:0"
     );
 }

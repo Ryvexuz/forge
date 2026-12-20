@@ -936,7 +936,83 @@ struct DevDraft {
     redo: Vec<DevEdit>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct DevEditSnapshot {
+    pub lines: Vec<String>,
+    pub endings: Vec<&'static str>,
+    pub line: usize,
+    pub col: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct DevDraftSnapshot {
+    pub path: PathBuf,
+    pub original: String,
+    pub edit: DevEditSnapshot,
+}
+
 impl DevWorkspaceState {
+    pub(crate) fn endings(&self) -> &[&'static str] {
+        &self.endings
+    }
+
+    pub(crate) fn loaded(&self) -> Option<(&Path, &str)> {
+        self.loaded
+            .as_ref()
+            .map(|(path, original)| (path.as_path(), original.as_str()))
+    }
+
+    pub(crate) fn drafts_empty(&self) -> bool {
+        self.drafts.is_empty()
+    }
+
+    pub(crate) fn draft_snapshots(&self) -> Vec<DevDraftSnapshot> {
+        self.drafts
+            .iter()
+            .map(|(path, draft)| DevDraftSnapshot {
+                path: path.clone(),
+                original: draft.original.clone(),
+                edit: DevEditSnapshot {
+                    lines: draft.edit.lines.clone(),
+                    endings: draft.edit.endings.clone(),
+                    line: draft.edit.line,
+                    col: draft.edit.col,
+                },
+            })
+            .collect()
+    }
+
+    pub(crate) fn restore_private_state(
+        &mut self,
+        endings: Vec<&'static str>,
+        loaded: Option<(PathBuf, String)>,
+        drafts: Vec<DevDraftSnapshot>,
+    ) {
+        self.endings = endings;
+        self.loaded = loaded;
+        self.drafts = drafts
+            .into_iter()
+            .map(|draft| {
+                (
+                    draft.path,
+                    DevDraft {
+                        original: draft.original,
+                        edit: DevEdit {
+                            lines: draft.edit.lines,
+                            endings: draft.edit.endings,
+                            line: draft.edit.line,
+                            col: draft.edit.col,
+                        },
+                        undo: Vec::new(),
+                        redo: Vec::new(),
+                    },
+                )
+            })
+            .collect();
+        self.edit_undo_stack.clear();
+        self.edit_redo_stack.clear();
+    }
+
     pub(crate) fn require_clean_buffers(&self) -> Result<(), String> {
         if self.dirty || !self.drafts.is_empty() || self.loaded.as_ref().is_some_and(|(_, original)| {
             self.edit_text().as_ref() != Some(original)
@@ -2368,12 +2444,23 @@ impl MediaStudioState {
         }
     }
 
+    /// Ensures `next_clip_id` is strictly greater than `max_existing_id`
+    /// (saturating at `u32::MAX`) so subsequent splits do not collide with
+    /// restored clip IDs.
+    pub fn ensure_next_clip_id_above(&mut self, max_existing_id: u32) {
+        self.next_clip_id = self.next_clip_id.max(max_existing_id.saturating_add(1));
+    }
+
     pub fn split_selected_at_playhead(&mut self) -> bool {
         if self.clips.len() >= 16 || self.selected_clip_idx >= self.clips.len() {
             return false;
         }
         let orig = self.clips[self.selected_clip_idx].clone();
         if orig.duration_sec < 1.0 {
+            return false;
+        }
+        let id = self.next_clip_id;
+        if self.clips.iter().any(|c| c.id == id) {
             return false;
         }
         let split_at = if self.playhead_sec > orig.start_sec + 0.25
@@ -2386,8 +2473,7 @@ impl MediaStudioState {
         let d1 = (split_at - orig.start_sec).max(0.25);
         let d2 = (orig.duration_sec - d1).max(0.25);
         self.clips[self.selected_clip_idx].duration_sec = d1;
-        let id = self.next_clip_id;
-        self.next_clip_id += 1;
+        self.next_clip_id = self.next_clip_id.saturating_add(1);
         let right = MediaClip {
             id,
             name: format!("{}_B", orig.name),

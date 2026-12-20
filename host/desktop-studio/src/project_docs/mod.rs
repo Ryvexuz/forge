@@ -11,8 +11,11 @@
 
 pub mod cad_part;
 pub mod dcc_stage;
+pub mod dev_workspace;
+pub mod eda_board;
 pub mod image_doc;
 pub mod media_ws;
+pub mod sim_analysis;
 
 use crate::{DesktopStudioApp, session::StudioSessionData};
 
@@ -22,6 +25,9 @@ pub const MANAGED_DOC_KEYS: &[&str] = &[
     cad_part::DOC_KEY,
     dcc_stage::DOC_KEY,
     media_ws::DOC_KEY,
+    sim_analysis::DOC_KEY,
+    dev_workspace::DOC_KEY,
+    eda_board::DOC_KEY,
 ];
 
 /// Fully validated studio documents ready for infallible installation into
@@ -31,6 +37,9 @@ pub struct PreparedProjectDocs {
     pub cad_part: Option<cad_part::PreparedCadPart>,
     pub dcc_stage: Option<dcc_stage::PreparedDccStage>,
     pub media_ws: Option<media_ws::PreparedMediaWs>,
+    pub sim_analysis: Option<sim_analysis::PreparedSimAnalysis>,
+    pub dev_workspace: Option<dev_workspace::PreparedDevWorkspace>,
+    pub eda_board: Option<eda_board::PreparedEdaBoard>,
 }
 
 impl PreparedProjectDocs {
@@ -41,11 +50,14 @@ impl PreparedProjectDocs {
             || self.cad_part.is_some()
             || self.dcc_stage.is_some()
             || self.media_ws.is_some()
+            || self.sim_analysis.is_some()
+            || self.dev_workspace.is_some()
+            || self.eda_board.is_some()
     }
 }
 
-/// Captures all 4 managed studio documents from `app` into `data.studio_docs`,
-/// preserving any unmanaged entries (e.g. `daw`, `study`, `eda`) and enforcing
+/// Captures all 7 managed studio documents from `app` into `data.studio_docs`,
+/// preserving any unmanaged entries (e.g. `daw`, `study`, `motor`) and enforcing
 /// `StudioSessionData::set_studio_doc` count and byte limits.
 ///
 /// If a managed studio is at its unedited default state (`Ok(None)`), any stale
@@ -56,6 +68,9 @@ pub fn capture_all(app: &DesktopStudioApp, data: &mut StudioSessionData) -> Resu
     update_doc(data, cad_part::DOC_KEY, cad_part::capture(app)?)?;
     update_doc(data, dcc_stage::DOC_KEY, dcc_stage::capture(app)?)?;
     update_doc(data, media_ws::DOC_KEY, media_ws::capture(app)?)?;
+    update_doc(data, sim_analysis::DOC_KEY, sim_analysis::capture(app)?)?;
+    update_doc(data, dev_workspace::DOC_KEY, dev_workspace::capture(app)?)?;
+    update_doc(data, eda_board::DOC_KEY, eda_board::capture(app)?)?;
     Ok(())
 }
 
@@ -96,11 +111,29 @@ pub fn prepare_all(data: &StudioSessionData) -> Result<PreparedProjectDocs, Stri
         .map(media_ws::prepare)
         .transpose()
         .map_err(|e| format!("project document '{}' invalid: {e}", media_ws::DOC_KEY))?;
+    let sim_analysis = data
+        .studio_doc(sim_analysis::DOC_KEY)
+        .map(sim_analysis::prepare)
+        .transpose()
+        .map_err(|e| format!("project document '{}' invalid: {e}", sim_analysis::DOC_KEY))?;
+    let dev_workspace = data
+        .studio_doc(dev_workspace::DOC_KEY)
+        .map(dev_workspace::prepare)
+        .transpose()
+        .map_err(|e| format!("project document '{}' invalid: {e}", dev_workspace::DOC_KEY))?;
+    let eda_board = data
+        .studio_doc(eda_board::DOC_KEY)
+        .map(eda_board::prepare)
+        .transpose()
+        .map_err(|e| format!("project document '{}' invalid: {e}", eda_board::DOC_KEY))?;
     Ok(PreparedProjectDocs {
         image_doc,
         cad_part,
         dcc_stage,
         media_ws,
+        sim_analysis,
+        dev_workspace,
+        eda_board,
     })
 }
 
@@ -122,6 +155,18 @@ pub fn install_all(app: &mut DesktopStudioApp, prepared: PreparedProjectDocs) {
     match prepared.media_ws {
         Some(ws) => media_ws::install(app, ws),
         None => media_ws::reset(app),
+    }
+    match prepared.sim_analysis {
+        Some(sim) => sim_analysis::install(app, sim),
+        None => sim_analysis::reset(app),
+    }
+    match prepared.dev_workspace {
+        Some(dev) => dev_workspace::install(app, dev),
+        None => dev_workspace::reset(app),
+    }
+    match prepared.eda_board {
+        Some(board) => eda_board::install(app, board),
+        None => eda_board::reset(app),
     }
 }
 

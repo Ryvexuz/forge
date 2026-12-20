@@ -23,19 +23,25 @@ use color::{
     ocio_native::TransformDirection,
 };
 use compositor::ColorWheelsGrade;
-use foundation::sha256::sha256;
-use motion_graphics::{MotionComp, load_comp_reflect_text_with_fonts, save_comp_reflect_text};
-use text::font::FontFace;
+use foundation::sha256::Sha256Hasher;
+use motion_graphics::{
+    LayerContent, MotionComp, TrimMode, load_comp_reflect_text_with_fonts, save_comp_reflect_text,
+};
+use text::{font::FontFace, shape::TextDirection};
 use timeline::{
     format as timeline_format,
     time::{TICKS_PER_SECOND, Time},
-    track::Timeline,
+    track::{Interp, Timeline},
     view::TimelineView,
+};
+use vector2d::{
+    path::{FillRule, PathCmd},
+    stroke::{LineCap, LineJoin},
 };
 
 use crate::{
     DesktopStudioApp,
-    media_workspace::{LiveMedia, LiveMediaSnapshot, MediaWorkspaceConfig},
+    media_workspace::{LiveMedia, LiveMediaSnapshot, MediaWorkspace, MediaWorkspaceConfig},
     studio_shell::{MediaClip, MediaStudioState},
 };
 
@@ -119,13 +125,59 @@ pub fn capture(app: &DesktopStudioApp) -> Result<Option<String>, String> {
 
 /// Deterministic SHA-256 digest of authored Media Workspace content, ignoring
 /// transient playhead position so scrubbing does not falsely mark a saved
-/// project dirty. Returns `Ok(None)` when unauthored.
+/// project dirty. Streams fields directly into [`Sha256Hasher`] without full
+/// payload serialization or cloning the live workspace. Returns `Ok(None)`
+/// when unauthored.
 pub fn dirty_digest(app: &DesktopStudioApp) -> Result<Option<[u8; 32]>, String> {
     if !is_authored(app) {
         return Ok(None);
     }
-    let text = encode_app(app, true)?;
-    Ok(Some(sha256(text.as_bytes())))
+    let media = &app.workspace.interactive.media;
+    validate_media_state(media)?;
+
+    let timeline_zoom = app.timeline_view.zoom();
+    if !(1..=MAX_TIMELINE_ZOOM).contains(&timeline_zoom) {
+        return Err("media timeline_zoom out of range".into());
+    }
+    let timeline_scroll = app.timeline_view.scroll().0;
+    if !(0..=MAX_TIMELINE_TICKS).contains(&timeline_scroll) {
+        return Err("media timeline_scroll out of range".into());
+    }
+    validate_timeline(&app.timeline_view.timeline)?;
+
+    let mut h = Sha256Hasher::new();
+    h.update(b"BSMEDIA_DIGEST 1\0");
+
+    let selected_clip_idx = if media.clips.is_empty() {
+        0
+    } else {
+        media.selected_clip_idx
+    };
+    hash_u64(&mut h, selected_clip_idx as u64);
+    // Transient `playhead_sec` and `playing` are intentionally excluded.
+    hash_f32(&mut h, media.timeline_len_sec);
+    hash_u64(&mut h, media.clips.len() as u64);
+    for clip in &media.clips {
+        hash_u32(&mut h, clip.id);
+        hash_u8(&mut h, clip.track);
+        hash_f32(&mut h, clip.start_sec);
+        hash_f32(&mut h, clip.duration_sec);
+        hash_f32(&mut h, clip.gain_db);
+        hash_str(&mut h, &clip.name);
+    }
+
+    hash_u64(&mut h, timeline_zoom);
+    hash_i64(&mut h, timeline_scroll);
+    hash_timeline(&mut h, &app.timeline_view.timeline);
+
+    if let Some(ws) = app.media_workspace() {
+        hash_u8(&mut h, 1);
+        hash_live_workspace(&mut h, media, ws)?;
+    } else {
+        hash_u8(&mut h, 0);
+    }
+
+    Ok(Some(h.finalize()))
 }
 
 /// Pure, fail-closed parse and full reconstruction of a `BSMEDIA 1` document.
@@ -271,6 +323,508 @@ pub fn reset(app: &mut DesktopStudioApp) {
     app.timeline_undo.clear();
     app.media_history = Default::default();
     app.sync_timeline_playhead_from_media();
+}
+
+// ---------------------------------------------------------------------------
+// Streaming dirty digest
+
+fn hash_u8(h: &mut Sha256Hasher, v: u8) {
+    h.update(&[v]);
+}
+
+fn hash_u32(h: &mut Sha256Hasher, v: u32) {
+    h.update(&v.to_le_bytes());
+}
+
+fn hash_u64(h: &mut Sha256Hasher, v: u64) {
+    h.update(&v.to_le_bytes());
+}
+
+fn hash_i64(h: &mut Sha256Hasher, v: i64) {
+    h.update(&v.to_le_bytes());
+}
+
+fn hash_f32(h: &mut Sha256Hasher, v: f32) {
+    h.update(&clean_f32(v).to_bits().to_le_bytes());
+}
+
+fn hash_f64(h: &mut Sha256Hasher, v: f64) {
+    h.update(&clean_f64(v).to_bits().to_le_bytes());
+}
+
+fn hash_bytes(h: &mut Sha256Hasher, bytes: &[u8]) {
+    hash_u64(h, bytes.len() as u64);
+    h.update(bytes);
+}
+
+fn hash_str(h: &mut Sha256Hasher, s: &str) {
+    hash_bytes(h, s.as_bytes());
+}
+
+fn hash_opt_str(h: &mut Sha256Hasher, s: Option<&str>) {
+    match s {
+        None => hash_u8(h, 0),
+        Some(v) => {
+            hash_u8(h, 1);
+            hash_str(h, v);
+        }
+    }
+}
+
+fn hash_opt_rgba(h: &mut Sha256Hasher, c: Option<[u8; 4]>) {
+    match c {
+        None => hash_u8(h, 0),
+        Some(rgba) => {
+            hash_u8(h, 1);
+            h.update(&rgba);
+        }
+    }
+}
+
+fn hash_timeline(h: &mut Sha256Hasher, timeline: &Timeline) {
+    hash_u64(h, timeline.tracks.len() as u64);
+    for track in &timeline.tracks {
+        hash_u64(h, track.id);
+        hash_str(h, &track.kind);
+        hash_str(h, &track.name);
+        hash_u64(h, track.clips.len() as u64);
+        for clip in &track.clips {
+            hash_i64(h, clip.start.0);
+            hash_i64(h, clip.len.0);
+            hash_str(h, &clip.source);
+            hash_i64(h, clip.source_offset.0);
+            hash_str(h, &clip.name);
+        }
+        hash_u64(h, track.channels.len() as u64);
+        for chan in &track.channels {
+            hash_str(h, &chan.target);
+            hash_u64(h, chan.keys.len() as u64);
+            for key in &chan.keys {
+                hash_i64(h, key.time.0);
+                hash_f64(h, key.value);
+                let interp_tag = match key.interp {
+                    Interp::Step => 0,
+                    Interp::Linear => 1,
+                    Interp::Bezier => 2,
+                    Interp::Hermite => 3,
+                };
+                hash_u8(h, interp_tag);
+                match key.handles {
+                    None => hash_u8(h, 0),
+                    Some([(a, b), (c, d)]) => {
+                        hash_u8(h, 1);
+                        hash_f64(h, a);
+                        hash_f64(h, b);
+                        hash_f64(h, c);
+                        hash_f64(h, d);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn hash_live_workspace(
+    h: &mut Sha256Hasher,
+    media: &MediaStudioState,
+    ws: &MediaWorkspace,
+) -> Result<(), String> {
+    let c = ws.config();
+    validate_ws_config(c)?;
+    validate_live_audio_budget(media, c)?;
+    let g = ws.grade();
+    validate_grade(g)?;
+    let display = ws.display();
+    display.validate().map_err(|e| e.to_string())?;
+
+    hash_u32(h, c.width);
+    hash_u32(h, c.height);
+    hash_u32(h, c.fps);
+    hash_u32(h, c.sample_rate);
+    hash_u64(h, c.cache_bytes as u64);
+
+    for v in g.lift {
+        hash_f32(h, v);
+    }
+    for v in g.gamma {
+        hash_f32(h, v);
+    }
+    for v in g.gain {
+        hash_f32(h, v);
+    }
+    hash_f32(h, g.saturation);
+    hash_f32(h, g.exposure_stops);
+
+    hash_display(h, display)?;
+
+    if let Some(comp) = ws.title_comp() {
+        let start_sec = ws
+            .title_start_sec()
+            .ok_or("missing media title start_sec")?;
+        if !start_sec.is_finite() || start_sec < 0.0 || start_sec > f64::from(MAX_TIMELINE_SEC) {
+            return Err("media title start_sec out of range".into());
+        }
+        if !comp.duration.is_finite() || comp.duration <= 0.0 {
+            return Err("media title duration out of range".into());
+        }
+        if comp.fonts().len() > MAX_TITLE_FONTS {
+            return Err("media title font count exceeds limit".into());
+        }
+        hash_u8(h, 1);
+        hash_f64(h, start_sec);
+        hash_u64(h, comp.fonts().len() as u64);
+        for font in comp.fonts() {
+            let raw = font.raw_bytes();
+            if raw.is_empty() || raw.len() > MAX_FONT_BYTES {
+                return Err("media title font exceeds size limit".into());
+            }
+            hash_u32(h, font.face_index());
+            hash_bytes(h, raw);
+        }
+        hash_motion_comp(h, comp);
+    } else {
+        hash_u8(h, 0);
+    }
+    Ok(())
+}
+
+fn hash_display(h: &mut Sha256Hasher, spec: &ColorPipelineSpec) -> Result<(), String> {
+    match spec {
+        ColorPipelineSpec::RustView(cfg) => {
+            validate_display_str("config_id", &cfg.config_id)?;
+            if !cfg.exposure_stops.is_finite() {
+                return Err("non-finite display exposure_stops".into());
+            }
+            hash_u8(h, 0);
+            let ws_tag = match cfg.working_space {
+                WorkingSpace::LinearSrgb => 0,
+                WorkingSpace::AcesCg => 1,
+            };
+            let view_tag = match cfg.view {
+                ViewTransform::IdentityDisplaySrgb => 0,
+                ViewTransform::KhronosPbrNeutral => 1,
+                ViewTransform::AgxPunchy => 2,
+            };
+            hash_u8(h, ws_tag);
+            hash_u8(h, view_tag);
+            hash_f64(h, cfg.exposure_stops);
+            hash_str(h, &cfg.config_id);
+            match &cfg.look_lut {
+                None => hash_u8(h, 0),
+                Some(lut) => {
+                    hash_u8(h, 1);
+                    hash_cube_lut(h, lut)?;
+                }
+            }
+        }
+        ColorPipelineSpec::OcioNativeDisplayView {
+            config_uri,
+            src_colorspace,
+            display,
+            view,
+            direction,
+        } => {
+            validate_display_str("config_uri", config_uri)?;
+            validate_display_str("src_colorspace", src_colorspace)?;
+            validate_display_str("display", display)?;
+            validate_display_str("view", view)?;
+            hash_u8(h, 1);
+            let dir_tag = match direction {
+                TransformDirection::Forward => 0,
+                TransformDirection::Inverse => 1,
+            };
+            hash_u8(h, dir_tag);
+            hash_str(h, config_uri);
+            hash_str(h, src_colorspace);
+            hash_str(h, display);
+            hash_str(h, view);
+        }
+        ColorPipelineSpec::OcioNativeColorSpace {
+            config_uri,
+            src_colorspace,
+            dst_colorspace,
+        } => {
+            validate_display_str("config_uri", config_uri)?;
+            validate_display_str("src_colorspace", src_colorspace)?;
+            validate_display_str("dst_colorspace", dst_colorspace)?;
+            hash_u8(h, 2);
+            hash_str(h, config_uri);
+            hash_str(h, src_colorspace);
+            hash_str(h, dst_colorspace);
+        }
+        ColorPipelineSpec::BakedLut3D { lut, tetrahedral } => {
+            let expected_raw = expected_baked_lut_bytes(lut.size)?;
+            if lut.data.len().checked_mul(16) != Some(expected_raw) {
+                return Err("BakedLut3D entry count mismatch".into());
+            }
+            hash_u8(h, 3);
+            hash_u32(h, lut.size);
+            hash_u8(h, u8::from(*tetrahedral));
+            match lut.domain {
+                LutDomain::Linear { min, max } => {
+                    hash_u8(h, 0);
+                    for v in min {
+                        hash_f32(h, v);
+                    }
+                    for v in max {
+                        hash_f32(h, v);
+                    }
+                }
+                LutDomain::Log2Shaper {
+                    epsilon,
+                    max_linear,
+                } => {
+                    hash_u8(h, 1);
+                    hash_f32(h, epsilon);
+                    hash_f32(h, max_linear);
+                }
+            }
+            for px in &lut.data {
+                for &v in px {
+                    if !v.is_finite() {
+                        return Err("non-finite BakedLut3D entry".into());
+                    }
+                    hash_f32(h, v);
+                }
+            }
+        }
+        ColorPipelineSpec::CubeLut3D(lut) => {
+            hash_u8(h, 4);
+            hash_cube_lut(h, lut)?;
+        }
+    }
+    Ok(())
+}
+
+fn hash_cube_lut(h: &mut Sha256Hasher, lut: &Lut3D) -> Result<(), String> {
+    let expected_raw = expected_cube_lut_bytes(lut.size)?;
+    if lut.data.len().checked_mul(24) != Some(expected_raw) {
+        return Err("Lut3D entry count mismatch".into());
+    }
+    hash_u64(h, lut.size as u64);
+    for v in lut.domain_min {
+        hash_f64(h, v);
+    }
+    for v in lut.domain_max {
+        hash_f64(h, v);
+    }
+    for rgb in &lut.data {
+        for &v in rgb {
+            if !v.is_finite() {
+                return Err("non-finite Lut3D entry".into());
+            }
+            hash_f64(h, v);
+        }
+    }
+    Ok(())
+}
+
+fn hash_motion_comp(h: &mut Sha256Hasher, comp: &MotionComp) {
+    hash_u64(h, comp.width as u64);
+    hash_u64(h, comp.height as u64);
+    hash_u64(h, comp.max_layers as u64);
+    hash_u64(h, comp.max_expr_ops as u64);
+    hash_f64(h, comp.duration);
+    h.update(&comp.background());
+    hash_u64(h, comp.layers.len() as u64);
+    for layer in &comp.layers {
+        hash_u64(h, layer.id as u64);
+        match layer.parent {
+            None => hash_u8(h, 0),
+            Some(p) => {
+                hash_u8(h, 1);
+                hash_u64(h, p as u64);
+            }
+        }
+        hash_f64(h, layer.transform.tx);
+        hash_f64(h, layer.transform.ty);
+        hash_f64(h, layer.transform.sx);
+        hash_f64(h, layer.transform.sy);
+        hash_f64(h, layer.transform.rot_rad);
+        hash_opt_str(h, layer.tx_expr.as_deref());
+        hash_opt_str(h, layer.ty_expr.as_deref());
+        match &layer.content {
+            LayerContent::RectShape {
+                width,
+                height,
+                trim_start,
+                trim_end,
+                rgba,
+            } => {
+                hash_u8(h, 0);
+                hash_f64(h, *width);
+                hash_f64(h, *height);
+                hash_f64(h, *trim_start);
+                hash_f64(h, *trim_end);
+                h.update(rgba);
+            }
+            LayerContent::TextAnimator {
+                text,
+                glyph_advance,
+                glyph_size,
+                stagger_per_glyph,
+                anim_duration,
+                lift_y,
+                rgba,
+            } => {
+                hash_u8(h, 1);
+                hash_str(h, text);
+                hash_f64(h, *glyph_advance);
+                hash_f64(h, *glyph_size);
+                hash_f64(h, *stagger_per_glyph);
+                hash_f64(h, *anim_duration);
+                hash_f64(h, *lift_y);
+                h.update(rgba);
+            }
+            LayerContent::VectorPath {
+                path,
+                trim,
+                trim_start_expr,
+                trim_end_expr,
+                trim_offset_expr,
+                fill_rgba,
+                fill_rule,
+                stroke_rgba,
+                stroke_style,
+                opacity,
+            } => {
+                hash_u8(h, 2);
+                hash_u64(h, path.cmds.len() as u64);
+                for cmd in &path.cmds {
+                    match *cmd {
+                        PathCmd::MoveTo { x, y } => {
+                            hash_u8(h, 0);
+                            hash_f32(h, x);
+                            hash_f32(h, y);
+                        }
+                        PathCmd::LineTo { x, y } => {
+                            hash_u8(h, 1);
+                            hash_f32(h, x);
+                            hash_f32(h, y);
+                        }
+                        PathCmd::QuadTo { cx, cy, x, y } => {
+                            hash_u8(h, 2);
+                            hash_f32(h, cx);
+                            hash_f32(h, cy);
+                            hash_f32(h, x);
+                            hash_f32(h, y);
+                        }
+                        PathCmd::CubicTo {
+                            c1x,
+                            c1y,
+                            c2x,
+                            c2y,
+                            x,
+                            y,
+                        } => {
+                            hash_u8(h, 3);
+                            hash_f32(h, c1x);
+                            hash_f32(h, c1y);
+                            hash_f32(h, c2x);
+                            hash_f32(h, c2y);
+                            hash_f32(h, x);
+                            hash_f32(h, y);
+                        }
+                        PathCmd::ArcTo {
+                            rx,
+                            ry,
+                            x_axis_rotation_deg,
+                            large_arc,
+                            sweep,
+                            x,
+                            y,
+                        } => {
+                            hash_u8(h, 4);
+                            hash_f32(h, rx);
+                            hash_f32(h, ry);
+                            hash_f32(h, x_axis_rotation_deg);
+                            hash_u8(h, u8::from(large_arc));
+                            hash_u8(h, u8::from(sweep));
+                            hash_f32(h, x);
+                            hash_f32(h, y);
+                        }
+                        PathCmd::Close => hash_u8(h, 5),
+                    }
+                }
+                hash_f64(h, trim.start);
+                hash_f64(h, trim.end);
+                hash_f64(h, trim.offset);
+                hash_u8(
+                    h,
+                    match trim.mode {
+                        TrimMode::Sequential => 0,
+                        TrimMode::Simultaneous => 1,
+                    },
+                );
+                hash_opt_str(h, trim_start_expr.as_deref());
+                hash_opt_str(h, trim_end_expr.as_deref());
+                hash_opt_str(h, trim_offset_expr.as_deref());
+                hash_opt_rgba(h, *fill_rgba);
+                hash_u8(
+                    h,
+                    match fill_rule {
+                        FillRule::NonZero => 0,
+                        FillRule::EvenOdd => 1,
+                    },
+                );
+                hash_opt_rgba(h, *stroke_rgba);
+                hash_f32(h, stroke_style.width);
+                hash_u8(
+                    h,
+                    match stroke_style.cap {
+                        LineCap::Butt => 0,
+                        LineCap::Square => 1,
+                        LineCap::Round => 2,
+                    },
+                );
+                hash_u8(
+                    h,
+                    match stroke_style.join {
+                        LineJoin::Miter => 0,
+                        LineJoin::Bevel => 1,
+                        LineJoin::Round => 2,
+                    },
+                );
+                hash_f32(h, stroke_style.miter_limit);
+                hash_f64(h, *opacity);
+            }
+            LayerContent::ShapedText { style, opacity } => {
+                hash_u8(h, 3);
+                hash_str(h, &style.text);
+                hash_f64(h, style.font_size);
+                hash_u8(h, u8::from(style.prefer_bold));
+                hash_u8(h, u8::from(style.prefer_italic));
+                match style.base_direction {
+                    None => hash_u8(h, 0),
+                    Some(TextDirection::Ltr) => hash_u8(h, 1),
+                    Some(TextDirection::Rtl) => hash_u8(h, 2),
+                }
+                hash_opt_rgba(h, style.fill_rgba);
+                hash_opt_rgba(h, style.stroke_rgba);
+                hash_f64(h, style.stroke_width);
+                hash_f64(h, *opacity);
+                let a = &style.animator;
+                hash_f64(h, a.stagger_per_glyph);
+                hash_f64(h, a.anim_duration);
+                hash_f64(h, a.start_time);
+                hash_f64(h, a.ease.x1);
+                hash_f64(h, a.ease.y1);
+                hash_f64(h, a.ease.x2);
+                hash_f64(h, a.ease.y2);
+                hash_f64(h, a.offset_x);
+                hash_f64(h, a.offset_y);
+                hash_f64(h, a.start_scale_x);
+                hash_f64(h, a.start_scale_y);
+                hash_f64(h, a.start_rotation_rad);
+                hash_f64(h, a.start_opacity);
+                hash_f64(h, a.end_opacity);
+                hash_f64(h, a.start_tracking);
+                hash_f64(h, a.end_tracking);
+                hash_f64(h, a.range_start);
+                hash_f64(h, a.range_end);
+            }
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1173,22 +1727,7 @@ fn build_media_studio_state(
 ) -> MediaStudioState {
     let mut state = MediaStudioState::default();
     let max_id = clips.iter().map(|c| c.id).max().unwrap_or(0);
-    // Keep private `next_clip_id` ahead of restored clip IDs so subsequent
-    // splits never collide with existing clip IDs.
-    if (5..=4096).contains(&max_id) {
-        let mut advancer = MediaStudioState::default();
-        advancer.clips.truncate(1);
-        advancer.selected_clip_idx = 0;
-        advancer.playhead_sec = 0.0;
-        for _ in 0..(max_id - 4) {
-            advancer.clips[0].duration_sec = 4.0;
-            if !advancer.split_selected_at_playhead() {
-                break;
-            }
-            advancer.clips.truncate(1);
-        }
-        state.swap_edit_list(&mut advancer);
-    }
+    state.ensure_next_clip_id_above(max_id);
     state.clips = clips;
     state.selected_clip_idx = selected_clip_idx;
     state.playhead_sec = playhead_sec;

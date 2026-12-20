@@ -51,6 +51,10 @@ pub enum StudioDoc {
     Eda,
     /// Sim motor diagram.
     Motor,
+    /// Sim Analysis beam preset and load parameters.
+    SimAnalysis,
+    /// DevSelfHost crate browser, editor buffer and drafts.
+    DevWorkspace,
     /// Default-view terrain sculpt and placed entities.
     Terrain,
 }
@@ -68,6 +72,8 @@ impl StudioDoc {
             Self::Study => "Engineering study",
             Self::Eda => "EDA board",
             Self::Motor => "Motor diagram",
+            Self::SimAnalysis => "Sim analysis",
+            Self::DevWorkspace => "Dev workspace",
             Self::Terrain => "Terrain level",
         }
     }
@@ -85,6 +91,8 @@ impl StudioDoc {
             Self::Study => "study",
             Self::Eda => "eda",
             Self::Motor => "motor",
+            Self::SimAnalysis => project_docs::sim_analysis::DOC_KEY,
+            Self::DevWorkspace => project_docs::dev_workspace::DOC_KEY,
             Self::Terrain => "terrain",
         }
     }
@@ -119,6 +127,11 @@ pub(crate) struct ProjectState {
     dcc: RefCell<Option<DccStageState>>,
     dcc_scrub_step: Cell<Option<u64>>,
     media: Cell<Option<Option<Digest>>>,
+    /// Sim Analysis, DevSelfHost and EDA project documents as last loaded or
+    /// saved (`Some(None)` when the studio was at its untouched default).
+    sim: Cell<Option<Option<Digest>>>,
+    dev: Cell<Option<Option<Digest>>>,
+    eda: Cell<Option<Option<Digest>>>,
     /// Studio documents read from the project. Resaving keeps them, and
     /// later tracks replace entries here before saving.
     docs: RefCell<BTreeMap<String, String>>,
@@ -353,11 +366,19 @@ impl DesktopStudioApp {
         if self.study.dirty() {
             dirty.push(StudioDoc::Study);
         }
-        if self.eda_copper_dirty() || self.eda_doc_dirty() {
+        if self.eda_dirty() {
             dirty.push(StudioDoc::Eda);
         }
         if interactive.motor.dirty() {
             dirty.push(StudioDoc::Motor);
+        }
+        let saved_sim = state.sim.get().unwrap_or(None);
+        match project_docs::sim_analysis::dirty_digest(self) {
+            Ok(current) if current == saved_sim => {}
+            _ => dirty.push(StudioDoc::SimAnalysis),
+        }
+        if self.dev_workspace_dirty() {
+            dirty.push(StudioDoc::DevWorkspace);
         }
         let level = state.level.borrow();
         let (stamps, entities) = level
@@ -390,11 +411,54 @@ impl DesktopStudioApp {
     fn doc_category(name: &str) -> StudioDoc {
         use StudioDoc::*;
         [
-            Material, Settings, ImageDoc, Daw, DccStage, Cad, Media, Study, Eda, Motor, Terrain,
+            Material,
+            Settings,
+            ImageDoc,
+            Daw,
+            DccStage,
+            Cad,
+            Media,
+            Study,
+            Eda,
+            Motor,
+            SimAnalysis,
+            DevWorkspace,
+            Terrain,
         ]
         .into_iter()
         .find(|doc| doc.doc_name() == name)
         .unwrap_or(Settings)
+    }
+
+    /// EDA state is saved when it matches the last project save or load (the
+    /// `eda_board` project document), or when the copper matches a board file
+    /// saved or opened since and the `.bspcb2` board document matches its file.
+    fn eda_dirty(&self) -> bool {
+        let saved = self.project.eda.get().unwrap_or(None);
+        let in_project =
+            matches!(project_docs::eda_board::dirty_digest(self), Ok(current) if current == saved);
+        let in_files =
+            self.saved_copper.is_some() && !self.eda_copper_dirty() && !self.eda_doc_dirty();
+        !(in_project || in_files)
+    }
+
+    fn dev_workspace_dirty(&self) -> bool {
+        let saved = self.project.dev.get().unwrap_or(None);
+        !matches!(project_docs::dev_workspace::dirty_digest(self), Ok(current) if current == saved)
+    }
+
+    /// Scanning the Forge crates when DevSelfHost first opens is not an edit:
+    /// a clean workspace stays clean.
+    pub(crate) fn rebaseline_dev_workspace_if(&self, was_clean: bool) {
+        if was_clean {
+            self.project
+                .dev
+                .set(project_docs::dev_workspace::dirty_digest(self).ok());
+        }
+    }
+
+    pub(crate) fn dev_workspace_clean(&self) -> bool {
+        !self.dev_workspace_dirty()
     }
 
     fn eda_doc_dirty(&self) -> bool {
@@ -448,6 +512,15 @@ impl DesktopStudioApp {
         state
             .media
             .set(project_docs::media_ws::dirty_digest(self).ok());
+        state
+            .sim
+            .set(project_docs::sim_analysis::dirty_digest(self).ok());
+        state
+            .dev
+            .set(project_docs::dev_workspace::dirty_digest(self).ok());
+        state
+            .eda
+            .set(project_docs::eda_board::dirty_digest(self).ok());
         *state.saved_docs.borrow_mut() = docs_digest(&data.studio_docs);
     }
 
