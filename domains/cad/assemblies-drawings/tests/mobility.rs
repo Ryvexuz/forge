@@ -737,6 +737,75 @@ fn origins_whose_offsets_overflow_are_rejected() {
 }
 
 #[test]
+fn coincident_max_origins_do_not_overflow_the_centroid() {
+    // `MAX / 3` rounds up, so summing `o / n` three times overflows; the
+    // Jacobian is finite (`p × x = 0`, `p × y`, `p × z` are ±MAX).
+    let mut m = mech(&[0], &[1], &[]);
+    for _ in 0..3 {
+        m.add_joint(Joint::new(
+            JointKind::Spherical,
+            0,
+            1,
+            [f64::MAX, 0.0, 0.0],
+            X,
+        ))
+        .unwrap();
+    }
+    let r = analyze_huge(&m);
+    assert_eq!(r.rank, 3);
+    assert_eq!(r.jacobian_dof, 3);
+    assert_eq!(r.redundant_constraints, 6);
+    for fm in m.free_motions().unwrap() {
+        assert!(fm[&1].iter().all(|x| x.is_finite()), "{:?}", fm[&1]);
+    }
+}
+
+/// Origins `0` and `gap` on the x axis, where `gap` is at or below one unit.
+const SUB_UNIT_GAPS: [f64; 2] = [0.1 + 0.2 - 0.3, 1e-12];
+
+#[test]
+fn near_coincident_prismatic_joints_translate_without_rotation() {
+    let s = [1.0, 2.0, 3.0];
+    let sn = norm(&s);
+    for gap in SUB_UNIT_GAPS {
+        assert!(gap > 0.0);
+        let m = mech(
+            &[0],
+            &[1],
+            &[
+                Joint::new(JointKind::Prismatic, 0, 1, [0.0; 3], s),
+                Joint::new(JointKind::Prismatic, 0, 1, [gap, 0.0, 0.0], s),
+            ],
+        );
+        let r = analyze(&m);
+        assert_eq!(r.rank, 5, "gap {gap}");
+        assert_eq!(r.jacobian_dof, 1, "gap {gap}");
+        let t = assert_null_space(&m)[0][&1];
+        assert!(norm(&t[..3]) < 1e-12, "gap {gap}: spurious rotation {t:?}");
+        for k in 0..3 {
+            assert!((t[3 + k].abs() - s[k] / sn).abs() < 1e-12, "{t:?}");
+        }
+    }
+}
+
+#[test]
+fn near_coincident_coaxial_hinges_keep_one_dof() {
+    for gap in SUB_UNIT_GAPS {
+        let m = mech(
+            &[0],
+            &[1],
+            &[rev(0, 1, [0.0; 3], Z), rev(0, 1, [gap, 0.0, 0.0], Z)],
+        );
+        let r = analyze(&m);
+        assert_eq!(r.rank, 5, "gap {gap}");
+        assert_eq!(r.jacobian_dof, 1, "gap {gap}");
+        assert_eq!(r.redundant_constraints, 5, "gap {gap}");
+        let t = assert_null_space(&m)[0][&1];
+        assert!((t[2].abs() - 1.0).abs() < 1e-9, "rotation about z: {t:?}");
+    }
+}
+
+#[test]
 fn max_magnitude_origin_with_finite_jacobian_is_analyzed() {
     // `p × d` = (0, 0, -MAX) stays finite for this axis, so the mechanism is
     // valid and must not be reported as rank 0.

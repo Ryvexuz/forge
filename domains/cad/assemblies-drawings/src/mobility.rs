@@ -22,7 +22,8 @@
 //! analysis frame: velocities are referred to the centroid `p_ref` of the
 //! joint origins and lengths are measured in units of `L`, the power of two
 //! nearest below the largest joint-origin distance from `p_ref` on any axis
-//! (`L = 1` when all origins coincide). So each joint contributes moment arms
+//! (`L = 1` when that distance is at most 1, so sub-unit rounding noise is
+//! never magnified). So each joint contributes moment arms
 //! `(p - p_ref) / L` with every component in `[-2, 2]`, and the unknowns are
 //! `[L ω; v_ref]`. A shift of the reference point and a column scaling both
 //! leave the rank unchanged. They keep the moment rows comparable to the
@@ -513,25 +514,40 @@ where
 }
 
 /// Mean of the joint origins (the world origin when there are no joints).
-/// Each origin is divided by the count before summing so the mean of finite
-/// origins cannot overflow.
+///
+/// Each axis is averaged in units of its largest origin magnitude `m`, so the
+/// partial sums stay within `±n` and cannot overflow. The result is clamped
+/// to `[-m, m]`: the mean of finite origins lies in that range, and rounding
+/// of `(Σ o_k / m) / n · m` must not push it past `f64::MAX`.
 fn centroid(joints: &[Joint]) -> [f64; 3] {
     let mut c = [0.0; 3];
     if joints.is_empty() {
         return c;
     }
     let n = joints.len() as f64;
-    for j in joints {
-        for (ck, pk) in c.iter_mut().zip(j.origin) {
-            *ck += pk / n;
+    for (k, ck) in c.iter_mut().enumerate() {
+        let m = joints
+            .iter()
+            .fold(0.0_f64, |acc, j| acc.max(j.origin[k].abs()));
+        if m == 0.0 || !m.is_finite() {
+            // Zero, or non-finite input that `analysis_frame` rejects.
+            *ck = m;
+            continue;
         }
+        let s: f64 = joints.iter().map(|j| j.origin[k] / m).sum();
+        *ck = ((s / n) * m).clamp(-m, m);
     }
     c
 }
 
 /// Analysis frame: the joint-origin centroid and the power-of-two length
-/// unit `L` with `L <= max|p - centroid| < 2L` (`L = 1` when every origin
-/// coincides with the centroid). Fails if an offset overflows.
+/// unit `L` with `L <= max|p - centroid| < 2L`, never below `1`.
+///
+/// `L` is clamped to `1` for mechanisms that span at most one unit: their
+/// shifted moment arms already lie in `[-1, 1]`, and a smaller `L` would
+/// magnify rounding noise in the origins (and in `ω'` when mapping back via
+/// `ω = ω' / L`) into spurious moment rows and rotations. Fails if an offset
+/// overflows.
 fn analysis_frame(joints: &[Joint]) -> Result<([f64; 3], f64), MobilityError> {
     let reference = centroid(joints);
     let mut extent = 0.0_f64;
@@ -544,7 +560,7 @@ fn analysis_frame(joints: &[Joint]) -> Result<([f64; 3], f64), MobilityError> {
             extent = extent.max(d.abs());
         }
     }
-    let length = if extent.is_normal() {
+    let length = if extent > 1.0 {
         // Power of two, so dividing by it is exact.
         2.0_f64.powi(extent.log2().floor() as i32)
     } else {
@@ -566,7 +582,7 @@ fn to_world_basis(null: Vec<Vec<f64>>, reference: [f64; 3], length: f64) -> Vec<
     let r = reference.iter().fold(1.0_f64, |acc, c| acc.max(c.abs()));
     let mut basis: Vec<Vec<f64>> = Vec::with_capacity(null.len());
     for mut v in null {
-        // ω = ω' / L; entries are at most 1 / L <= 2^1022, so finite.
+        // ω = ω' / L with L >= 1, so this cannot overflow.
         for t in v.as_chunks_mut::<6>().0 {
             for x in &mut t[..3] {
                 *x /= length;
