@@ -6,13 +6,14 @@
 //!
 //! - **mesh**: boundary edges (`not_watertight`), edges shared by more than two triangles
 //!   (`non_manifold`), shared edges walked the same way twice (`inconsistent_winding`),
-//!   degenerate or non-finite triangles, shells with negative signed volume (`inverted_shell`)
+//!   degenerate or non-finite triangles, shells with negative signed volume (`inverted_shell`;
+//!   positive for voids, i.e. shells inside an odd number of closed shells by winding number)
 //!   and closed shells whose Euler characteristic `V - E + F` is odd (`bad_euler`).
 //! - **overhang**: downward faces not on the build plate steeper than `overhang_deg` from vertical.
 //! - **thin_wall**: a ray from each face centroid into the material that first meets an opposing
 //!   face (`dot(n1, n2) < -0.7`) closer than `min_wall_mm` (BVH accelerated).
 //! - **bed / volume**: bounds against `build_volume_mm`, contact area on `z = min_z`, and
-//!   components floating above the bed with nothing under them.
+//!   components floating above the bed with nothing touching them from below.
 //!
 //! Findings use the [`crate::lint::Finding`] shape and ordering.
 
@@ -212,8 +213,12 @@ struct Component {
     closed: bool,
     /// Lowest vertex (for reporting).
     low_point: V3,
-    /// A shell enclosed by another shell of the same part (an internal void).
+    /// A shell enclosed by an odd number of closed shells of the same part (an internal void).
     cavity: bool,
+    /// Indices into the part's valid triangles.
+    tris: Vec<usize>,
+    /// Global indices of the closed shells of the same part that enclose this one.
+    enclosers: Vec<usize>,
 }
 
 struct PartData<'a> {
@@ -229,13 +234,63 @@ fn union_find_root(parent: &mut [usize], mut x: usize) -> usize {
     x
 }
 
-fn box_inside(lo: V3, hi: V3, olo: V3, ohi: V3) -> bool {
-    (0..3).all(|k| lo[k] >= olo[k] - PLATE_EPS_MM && hi[k] <= ohi[k] + PLATE_EPS_MM)
-        && (0..3).any(|k| lo[k] > olo[k] + PLATE_EPS_MM || hi[k] < ohi[k] - PLATE_EPS_MM)
+/// Generalized winding number of `p` against the triangles `idx` (van Oosterom-Strackee solid
+/// angles): `+-1` inside a closed shell (sign follows its orientation), `0` outside. `None` when
+/// `p` lies on one of the triangles, where the solid angle is undefined.
+fn winding(p: V3, tris: &[Tri], idx: &[usize]) -> Option<f64> {
+    let mut sum = 0.0;
+    for &k in idx {
+        let [a, b, c] = tris[k].p.map(|q| sub(q, p));
+        let (la, lb, lc) = (norm(a), norm(b), norm(c));
+        let det = dot(a, cross(b, c));
+        let den = la * lb * lc + dot(a, b) * lc + dot(b, c) * la + dot(c, a) * lb;
+        // Coplanar with the triangle and within its angle (or at a vertex): on the surface.
+        if det.abs() <= 1e-9 * la * lb * lc && den <= 1e-12 * la * lb * lc {
+            return None;
+        }
+        sum += 2.0 * det.atan2(den);
+    }
+    Some(sum / (4.0 * std::f64::consts::PI))
 }
 
-/// Mesh-integrity findings for one part; returns its components.
+/// Whether the closed shell `outer` geometrically encloses `inner`: the winding number of a
+/// point of `inner` clearly off `outer`'s surface (the first triangle centroid not on it).
+fn encloses(tris: &[Tri], outer: &Component, inner: &Component) -> bool {
+    let boxed = (0..3).all(|k| {
+        inner.lo[k] >= outer.lo[k] - PLATE_EPS_MM && inner.hi[k] <= outer.hi[k] + PLATE_EPS_MM
+    });
+    boxed
+        && inner
+            .tris
+            .iter()
+            .filter_map(|&k| winding(tris[k].centroid(), tris, &outer.tris))
+            .map(f64::abs)
+            .find(|w| (w - 0.5).abs() > 0.25)
+            .is_some_and(|w| w > 0.5)
+}
+
+/// Whether supported component `s` touches `c` at `c`'s lowest level, so `c` rests on it: a
+/// triangle of `s` reaches `c.lo.z` and overlaps `c`'s footprint.
+fn rests_on(s: &Component, s_tris: &[Tri], c: &Component) -> bool {
+    let z = c.lo[2];
+    s.tris.iter().any(|&k| {
+        let p = &s_tris[k].p;
+        let (zlo, zhi) = p.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |m, q| {
+            (m.0.min(q[2]), m.1.max(q[2]))
+        });
+        zlo <= z + PLATE_EPS_MM
+            && zhi >= z - PLATE_EPS_MM
+            && (0..2).all(|d| {
+                let lo = p.iter().map(|q| q[d]).fold(f64::INFINITY, f64::min);
+                let hi = p.iter().map(|q| q[d]).fold(f64::NEG_INFINITY, f64::max);
+                lo <= c.hi[d] + PLATE_EPS_MM && c.lo[d] <= hi + PLATE_EPS_MM
+            })
+    })
+}
+
+/// Mesh-integrity findings for one part; returns its components (global indices from `base`).
 fn check_topology(
+    base: usize,
     pi: usize,
     part: &MeshPart,
     tris: &[Tri],
@@ -331,9 +386,10 @@ fn check_topology(
         verts: std::collections::BTreeSet<usize>,
         edges: usize,
         open: bool,
+        tris: Vec<usize>,
     }
     let mut comps: BTreeMap<usize, Acc> = BTreeMap::new();
-    for t in tris {
+    for (ti, t) in tris.iter().enumerate() {
         let r = union_find_root(&mut parent, t.v[0]);
         let a = comps.entry(r).or_insert_with(|| Acc {
             lo: [f64::INFINITY; 3],
@@ -344,7 +400,9 @@ fn check_topology(
             verts: Default::default(),
             edges: 0,
             open: false,
+            tris: Vec::new(),
         });
+        a.tris.push(ti);
         for (k, p) in t.p.iter().enumerate() {
             for d in 0..3 {
                 a.lo[d] = a.lo[d].min(p[d]);
@@ -390,16 +448,24 @@ fn check_topology(
             closed,
             low_point: a.low_point,
             cavity: false,
+            tris: a.tris.clone(),
+            enclosers: Vec::new(),
         });
     }
-    // Shells inside another shell of the same part are voids; a void's negative volume is
-    // correct orientation, a free shell's is not.
-    let boxes: Vec<(V3, V3)> = out.iter().map(|c| (c.lo, c.hi)).collect();
-    for (i, c) in out.iter_mut().enumerate() {
-        c.cavity = boxes
-            .iter()
-            .enumerate()
-            .any(|(j, b)| j != i && box_inside(c.lo, c.hi, b.0, b.1));
+    // A shell inside an odd number of closed shells of the same part is a void (a solid island
+    // in a void is inside two); open shells enclose nothing. A void's negative volume is correct
+    // orientation, a free shell's is not.
+    let enclosers: Vec<Vec<usize>> = (0..out.len())
+        .map(|i| {
+            (0..out.len())
+                .filter(|&j| j != i && out[j].closed && encloses(tris, &out[j], &out[i]))
+                .map(|j| base + j)
+                .collect()
+        })
+        .collect();
+    for (c, e) in out.iter_mut().zip(enclosers) {
+        c.cavity = e.len() % 2 == 1;
+        c.enclosers = e;
     }
     for c in &out {
         let inverted = if c.cavity {
@@ -628,7 +694,14 @@ pub fn check_meshes(
                 "the part has no usable triangles",
             ));
         }
-        comps.extend(check_topology(pi, part, &tris, &degenerate, &mut findings));
+        comps.extend(check_topology(
+            comps.len(),
+            pi,
+            part,
+            &tris,
+            &degenerate,
+            &mut findings,
+        ));
         data.push(PartData {
             name: &part.name,
             tris,
@@ -789,7 +862,8 @@ pub fn check_meshes(
         }
     }
 
-    // Floating components: not on the plate and not resting on a supported component.
+    // Floating components: not on the plate and not touching a supported component from below.
+    // A void is supported with the material around it, so islands can rest on its floor.
     let solid: Vec<usize> = (0..comps.len()).filter(|&i| !comps[i].cavity).collect();
     let mut supported: Vec<bool> = comps
         .iter()
@@ -797,21 +871,18 @@ pub fn check_meshes(
         .collect();
     loop {
         let mut changed = false;
-        for &i in &solid {
+        for i in 0..comps.len() {
             if supported[i] {
                 continue;
             }
             let c = &comps[i];
-            let rests = solid.iter().any(|&j| {
-                let s = &comps[j];
-                j != i
-                    && supported[j]
-                    && s.lo[2] < c.lo[2]
-                    && s.hi[2] >= c.lo[2] - PLATE_EPS_MM
-                    && (0..2).all(|k| {
-                        s.lo[k] <= c.hi[k] + PLATE_EPS_MM && c.lo[k] <= s.hi[k] + PLATE_EPS_MM
-                    })
-            });
+            let rests = if c.cavity {
+                c.enclosers.iter().any(|&j| supported[j])
+            } else {
+                (0..comps.len()).any(|j| {
+                    j != i && supported[j] && rests_on(&comps[j], &data[comps[j].part].tris, c)
+                })
+            };
             if rests {
                 supported[i] = true;
                 changed = true;

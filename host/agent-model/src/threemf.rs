@@ -97,6 +97,8 @@ pub fn zip_store(entries: &[(&str, &[u8])]) -> Result<Vec<u8>, ModelError> {
     let mut out = Vec::new();
     let mut central = Vec::new();
     for (name, data) in entries {
+        // General-purpose bit 11: the name is UTF-8.
+        let flags: u16 = if name.is_ascii() { 0 } else { 0x0800 };
         let name_len = u16_field(name.len(), "entry name length")?;
         let size = u32_field(data.len(), "entry size")?;
         let offset = u32_field(out.len(), "offset")?;
@@ -104,7 +106,7 @@ pub fn zip_store(entries: &[(&str, &[u8])]) -> Result<Vec<u8>, ModelError> {
         // Local file header.
         out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
         out.extend_from_slice(&ZIP_VERSION.to_le_bytes());
-        out.extend_from_slice(&0u16.to_le_bytes()); // flags
+        out.extend_from_slice(&flags.to_le_bytes());
         out.extend_from_slice(&0u16.to_le_bytes()); // method: stored
         out.extend_from_slice(&DOS_TIME.to_le_bytes());
         out.extend_from_slice(&DOS_DATE.to_le_bytes());
@@ -119,8 +121,8 @@ pub fn zip_store(entries: &[(&str, &[u8])]) -> Result<Vec<u8>, ModelError> {
         central.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
         central.extend_from_slice(&ZIP_VERSION.to_le_bytes()); // made by
         central.extend_from_slice(&ZIP_VERSION.to_le_bytes()); // needed
-        central.extend_from_slice(&0u16.to_le_bytes());
-        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&flags.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes()); // method: stored
         central.extend_from_slice(&DOS_TIME.to_le_bytes());
         central.extend_from_slice(&DOS_DATE.to_le_bytes());
         central.extend_from_slice(&crc.to_le_bytes());
@@ -138,7 +140,11 @@ pub fn zip_store(entries: &[(&str, &[u8])]) -> Result<Vec<u8>, ModelError> {
     let cd_offset = u32_field(out.len(), "central directory offset")?;
     let cd_size = u32_field(central.len(), "central directory size")?;
     out.extend_from_slice(&central);
-    u32_field(out.len() + 22, "archive size")?;
+    let total = out
+        .len()
+        .checked_add(22)
+        .ok_or_else(|| export_err("3mf package archive size overflows"))?;
+    u32_field(total, "archive size")?;
     // End of central directory record.
     out.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
     out.extend_from_slice(&0u16.to_le_bytes()); // this disk
@@ -165,6 +171,11 @@ pub fn xml_escape(s: &str) -> String {
         }
     }
     out
+}
+
+/// Whether `c` may appear in an XML 1.0 document (`Char` production; tab, LF and CR allowed).
+pub fn xml_char(c: char) -> bool {
+    !matches!(c, '\0'..='\u{8}' | '\u{B}' | '\u{C}' | '\u{E}'..='\u{1F}' | '\u{FFFE}' | '\u{FFFF}')
 }
 
 /// Deterministic coordinate text: six decimals (1 nm), trailing zeros trimmed, never `-0`.
@@ -195,6 +206,13 @@ fn area2(a: [f64; 3], b: [f64; 3], c: [f64; 3]) -> f64 {
 /// Checks that `part` is a non-empty, finite mesh of in-range, non-degenerate triangles.
 pub fn validate(part: &MeshPart) -> Result<(), ModelError> {
     let name = &part.name;
+    if let Some(c) = name.chars().find(|&c| !xml_char(c)) {
+        return Err(export_err(format!(
+            "part name {name:?} has character U+{:04X}, which XML 1.0 forbids",
+            u32::from(c)
+        ))
+        .with_hint("rename the part without control characters"));
+    }
     if part.vertices.is_empty() || part.triangles.is_empty() {
         return Err(export_err(format!("part `{name}` has an empty mesh"))
             .with_hint("3mf needs at least one triangle per part"));
