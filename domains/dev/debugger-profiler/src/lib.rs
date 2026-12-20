@@ -3,6 +3,7 @@
 pub mod dap;
 mod dap_path;
 pub mod demangle;
+pub mod flame_fold;
 pub mod lldb_dap;
 pub mod profiler;
 mod rust_debug;
