@@ -650,3 +650,138 @@ fn degenerate_knots_display() {
             .contains('7')
     );
 }
+
+fn assert_finite_segment(s: &CatmullRom, label: &str) {
+    for seg in 0..s.segment_count() {
+        for u in [0.0, 0.1, 0.25, 0.5, 0.75, 0.9, 1.0] {
+            let pos = s.eval(seg, u).unwrap();
+            let tan = s.tangent(seg, u).unwrap();
+            for c in pos.iter().chain(&tan) {
+                assert!(c.is_finite(), "{label} seg {seg} u={u}: {pos:?} {tan:?}");
+            }
+        }
+    }
+    for q in s.sample(16).unwrap() {
+        assert!(q.iter().all(|c| c.is_finite()), "{label}: sample {q:?}");
+    }
+}
+
+/// HR-G2807-R2 blocker 1: a tiny knot interval before a huge one made the
+/// extrapolation weight `(t - t0) / (t1 - t0)` overflow and `a1` turn NaN.
+#[test]
+fn small_then_huge_knot_intervals_stay_finite() {
+    let cases = [
+        (
+            Parameterization::Chordal,
+            vec![
+                [0.0, 0.0, 0.0],
+                [1e-150, 0.0, 0.0],
+                [1e160, 0.0, 0.0],
+                [2e160, 0.0, 0.0],
+            ],
+        ),
+        (
+            Parameterization::Chordal,
+            vec![
+                [1.0, 0.0, 0.0],
+                [1.0 + 1e-15, 0.0, 0.0],
+                [1e300, 0.0, 0.0],
+                [2e300, 0.0, 0.0],
+            ],
+        ),
+        (
+            Parameterization::Centripetal,
+            vec![
+                [0.0, 0.0, 0.0],
+                [1e-323, 0.0, 0.0],
+                [1e307, 0.0, 0.0],
+                [2e307, 0.0, 0.0],
+            ],
+        ),
+    ];
+    // The mirror image (huge interval, then tiny) cannot reach `a3`: the tiny
+    // interval rounds away in the knot sum and `new` rejects it.
+    for (param, pts) in cases {
+        let s = build(pts.clone(), param, false);
+        let k = s.knots();
+        // Premise: the old weight `(t - t0) / (t1 - t0)` at `u = 1` overflows.
+        let ratio = (k[2] - k[0]) / (k[1] - k[0]);
+        assert!(ratio.is_infinite(), "{param:?}: premise {k:?}");
+        assert_finite_segment(&s, &format!("{param:?} {pts:?}"));
+        // Endpoints interpolate exactly where it matters most.
+        assert_close(
+            s.eval(0, 0.0).unwrap(),
+            pts[1],
+            1e-12 * pts[1][0].abs().max(1e-300),
+        );
+        let end = s.eval(0, 1.0).unwrap();
+        assert!(
+            (end[0] - pts[2][0]).abs() <= 1e-12 * pts[2][0].abs(),
+            "{param:?}: end {end:?} vs {:?}",
+            pts[2]
+        );
+        assert_close(s.eval_global(0.5).unwrap(), s.eval(0, 0.5).unwrap(), 0.0);
+    }
+}
+
+/// HR-G2807-R2 blocker 2: control points near `f64::MAX` overflowed the
+/// Barry-Goldman intermediates (`2 * 1e308`) and `0 * inf` became NaN.
+#[test]
+fn coordinates_near_f64_max_stay_finite() {
+    let square = vec![
+        [1e308, 0.0, 0.0],
+        [1e308, 1e308, 0.0],
+        [0.0, 1e308, 0.0],
+        [0.0, 0.0, 0.0],
+    ];
+    for param in [Parameterization::Uniform, Parameterization::Centripetal] {
+        let s = build(square.clone(), param, false);
+        assert_finite_segment(&s, &format!("{param:?} square"));
+        assert_close(s.eval(0, 0.0).unwrap(), square[1], 1e308 * 1e-15);
+        assert_close(s.eval(0, 1.0).unwrap(), square[2], 1e308 * 1e-15);
+        // Scaling is exact, so the huge square is the unit square scaled up.
+        let unit = build(
+            square.iter().map(|p| scaled(*p, 1e-308)).collect(),
+            param,
+            false,
+        );
+        for u in [0.0, 0.1, 0.5, 0.9, 1.0] {
+            let big = s.eval(0, u).unwrap();
+            let small = scaled(unit.eval(0, u).unwrap(), 1e308);
+            assert_close(big, small, 1e308 * 1e-12);
+            let tb = s.tangent(0, u).unwrap();
+            let ts = scaled(unit.tangent(0, u).unwrap(), 1e308);
+            assert_close(tb, ts, 1e308 * 1e-12);
+        }
+    }
+    // Uniform tangent at an endpoint is (P2 - P0) / 2.
+    let s = build(square.clone(), Parameterization::Uniform, false);
+    assert_close(
+        s.tangent(0, 0.0).unwrap(),
+        [-5e307, 5e307, 0.0],
+        1e308 * 1e-15,
+    );
+}
+
+/// A result whose true value lies beyond `f64::MAX` fails closed instead of
+/// returning infinity.
+#[test]
+fn unrepresentable_tangent_reports_overflow() {
+    let m = 0.9 * f64::MAX;
+    let pts = vec![
+        [0.0, 0.0, 0.0],
+        [m, 0.0, 0.0],
+        [0.0, 0.0, 0.0],
+        [m, 0.0, 0.0],
+    ];
+    let s = build(pts, Parameterization::Uniform, false);
+    // Classic uniform form: tangent(0.5) = 1.5 (P2 - P1) - 0.25 (P3 - P0)
+    // = -1.75 m, beyond f64::MAX.
+    assert_eq!(s.tangent(0, 0.5), Err(SplineError::Overflow));
+    // Endpoint tangents (P2 - P0) / 2 and positions stay representable.
+    assert_close(s.tangent(0, 0.0).unwrap(), [0.0, 0.0, 0.0], 0.0);
+    for u in [0.0, 0.5, 1.0] {
+        assert!(s.eval(0, u).unwrap()[0].is_finite());
+    }
+    assert!(SplineError::Overflow.to_string().contains("f64"));
+}

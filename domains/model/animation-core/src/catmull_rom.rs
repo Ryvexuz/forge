@@ -16,6 +16,14 @@
 //!
 //! Every entry point validates its inputs and fails closed with
 //! [`SplineError`]; nothing panics on bad input.
+//!
+//! Evaluation never forms the unbounded extrapolation ratio
+//! `(t - t0) / (t1 - t0)`: the two extrapolating Barry-Goldman steps use the
+//! slope-offset form `P + (t - t_k) * slope`, and every other step blends
+//! with weights in `[0, 1]`. Segments whose coordinates exceed `2^1000` are
+//! evaluated in a frame scaled by an exact power of two so intermediates stay
+//! finite. A result that is itself beyond `f64` range is reported as
+//! [`SplineError::Overflow`] rather than returned as infinity or NaN.
 
 use std::fmt;
 
@@ -68,6 +76,9 @@ pub enum SplineError {
     /// A segment index, local parameter `u` or global parameter `s` is out of
     /// range or NaN, or a sample count is too large to allocate.
     ParamOutOfRange,
+    /// The requested point or tangent lies outside the finite `f64` range,
+    /// e.g. a tangent of a spline whose control points are near `f64::MAX`.
+    Overflow,
 }
 
 impl fmt::Display for SplineError {
@@ -85,6 +96,7 @@ impl fmt::Display for SplineError {
                 )
             }
             Self::ParamOutOfRange => write!(f, "parameter out of range"),
+            Self::Overflow => write!(f, "result exceeds the finite f64 range"),
         }
     }
 }
@@ -256,23 +268,23 @@ impl CatmullRom {
     /// Point on `segment` at local parameter `u` in `[0, 1]`.
     ///
     /// # Errors
-    /// [`SplineError::ParamOutOfRange`] for a bad segment index or `u`.
+    /// [`SplineError::ParamOutOfRange`] for a bad segment index or `u`;
+    /// [`SplineError::Overflow`] when the result exceeds the `f64` range.
     pub fn eval(&self, segment: usize, u: f64) -> Result<[f64; 3], SplineError> {
         Self::check_u(u)?;
         let (p, t) = self.segment_data(segment)?;
-        Ok(barry_goldman(&p, &t, u).0)
+        finite(eval_segment(&p, &t, u).0)
     }
 
     /// Derivative of [`CatmullRom::eval`] with respect to `u`.
     ///
     /// # Errors
-    /// [`SplineError::ParamOutOfRange`] for a bad segment index or `u`.
+    /// [`SplineError::ParamOutOfRange`] for a bad segment index or `u`;
+    /// [`SplineError::Overflow`] when the result exceeds the `f64` range.
     pub fn tangent(&self, segment: usize, u: f64) -> Result<[f64; 3], SplineError> {
         Self::check_u(u)?;
         let (p, t) = self.segment_data(segment)?;
-        let (_, d_dt) = barry_goldman(&p, &t, u);
-        let span = t[2] - t[1];
-        Ok(scale(span, d_dt))
+        finite(eval_segment(&p, &t, u).1)
     }
 
     /// Point at global parameter `s` in `[0, segment_count]`; segment
@@ -280,7 +292,8 @@ impl CatmullRom {
     /// end of the last segment.
     ///
     /// # Errors
-    /// [`SplineError::ParamOutOfRange`] when `s` is NaN or outside the range.
+    /// [`SplineError::ParamOutOfRange`] when `s` is NaN or outside the range;
+    /// [`SplineError::Overflow`] when the point exceeds the `f64` range.
     pub fn eval_global(&self, s: f64) -> Result<[f64; 3], SplineError> {
         let count = self.segment_count();
         #[allow(clippy::cast_precision_loss)]
@@ -303,7 +316,8 @@ impl CatmullRom {
     ///
     /// # Errors
     /// [`SplineError::ParamOutOfRange`] when the point count overflows `usize`
-    /// or the output buffer cannot be allocated.
+    /// or the output buffer cannot be allocated; [`SplineError::Overflow`]
+    /// when a sampled point is outside the finite `f64` range.
     pub fn sample(&self, n_per_segment: usize) -> Result<Vec<[f64; 3]>, SplineError> {
         if n_per_segment == 0 {
             return Ok(Vec::new());
@@ -323,27 +337,74 @@ impl CatmullRom {
             for k in 0..n_per_segment {
                 #[allow(clippy::cast_precision_loss)]
                 let u = k as f64 * step;
-                out.push(barry_goldman(&p, &t, u).0);
+                out.push(finite(eval_segment(&p, &t, u).0)?);
             }
         }
         let (p, t) = self.segment_data(count - 1)?;
-        out.push(barry_goldman(&p, &t, 1.0).0);
+        out.push(finite(eval_segment(&p, &t, 1.0).0)?);
         Ok(out)
     }
 }
 
+fn finite(v: Vec3) -> Result<Vec3, SplineError> {
+    if v.iter().all(|c| c.is_finite()) {
+        Ok(v)
+    } else {
+        Err(SplineError::Overflow)
+    }
+}
+
+/// Coordinates above this magnitude are evaluated in a scaled frame. With
+/// every coordinate at most `2^1000`, chords stay below `4 * 2^1000` and the
+/// Barry-Goldman intermediates below `8 * 2^1000`, well inside `f64::MAX`
+/// (about `2^1024`).
+const SCALE_THRESHOLD_EXP: i32 = 1000;
+/// Exact power-of-two shrink applied to large segments.
+const SCALE_SHIFT_EXP: i32 = 64;
+
+/// Evaluates one segment at local parameter `u`; returns the point and its
+/// derivative with respect to `u`.
+///
+/// Segments with a coordinate above `2^1000` are shrunk by `2^-64` before the
+/// recursion and grown back afterwards. Both factors are powers of two, so
+/// the rescaling is exact apart from coordinates below `2^-1010`, which are
+/// far beneath the rounding error of such a segment anyway.
+fn eval_segment(p: &[Vec3; 4], k: &[f64; 4], u: f64) -> (Vec3, Vec3) {
+    let span = k[2] - k[1];
+    let max = p
+        .iter()
+        .flat_map(|q| q.iter())
+        .fold(0.0_f64, |m, c| m.max(c.abs()));
+    if max <= 2f64.powi(SCALE_THRESHOLD_EXP) {
+        let (c, d_dt) = barry_goldman(p, k, u);
+        return (c, scale(span, d_dt));
+    }
+    let down = 2f64.powi(-SCALE_SHIFT_EXP);
+    let up = 2f64.powi(SCALE_SHIFT_EXP);
+    let q = p.map(|v| scale(down, v));
+    let (c, d_dt) = barry_goldman(&q, k, u);
+    (scale(up, c), scale(up, scale(span, d_dt)))
+}
+
 /// Barry-Goldman recursion at local parameter `u`; returns the point and its
 /// derivative with respect to the knot parameter `t`.
+///
+/// `t` lies in `[t1, t2]`, so `a2`, `b1`, `b2` and `c` blend with weights in
+/// `[0, 1]`. `a1` and `a3` extrapolate the outer chords; they use the
+/// slope-offset form `P + (t - t_k) * slope` because the equivalent weights
+/// `(t - t0) / (t1 - t0)` and `(t3 - t) / (t3 - t2)` overflow when a tiny knot
+/// interval sits next to a huge one. The offsets are bounded by
+/// `chord_out^(1 - alpha) * chord_mid^alpha <= max(chord_out, chord_mid)`.
 fn barry_goldman(p: &[Vec3; 4], k: &[f64; 4], u: f64) -> (Vec3, Vec3) {
     let [t0, t1, t2, t3] = *k;
     let t = t1 + u * (t2 - t1);
 
-    let a1 = lin((t1 - t) / (t1 - t0), p[0], (t - t0) / (t1 - t0), p[1]);
-    let a2 = lin((t2 - t) / (t2 - t1), p[1], (t - t1) / (t2 - t1), p[2]);
-    let a3 = lin((t3 - t) / (t3 - t2), p[2], (t - t2) / (t3 - t2), p[3]);
     let da1 = div(sub(p[1], p[0]), t1 - t0);
     let da2 = div(sub(p[2], p[1]), t2 - t1);
     let da3 = div(sub(p[3], p[2]), t3 - t2);
+    let a1 = add(p[1], scale(t - t1, da1));
+    let a2 = lin((t2 - t) / (t2 - t1), p[1], (t - t1) / (t2 - t1), p[2]);
+    let a3 = add(p[2], scale(t - t2, da3));
 
     let b1 = lin((t2 - t) / (t2 - t0), a1, (t - t0) / (t2 - t0), a2);
     let b2 = lin((t3 - t) / (t3 - t1), a2, (t - t1) / (t3 - t1), a3);
