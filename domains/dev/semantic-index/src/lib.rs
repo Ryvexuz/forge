@@ -6,6 +6,7 @@ pub mod ident_words;
 pub mod index;
 pub mod lexer;
 pub mod line_index;
+pub mod myers_diff;
 pub mod refactor;
 pub mod rust_project;
 pub mod rust_toolchain;
