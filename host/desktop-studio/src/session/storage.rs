@@ -1,6 +1,6 @@
 //! Shared by normal Studio saves and automatic recovery copies.
 //! An observed project is replaceable only at its observed revision.
-use super::{MAX_PROJECT_BYTES, StudioSessionData};
+use super::{MAX_FILE_BYTES, StudioSessionData};
 use foundation::sha256::sha256;
 use std::{
     cell::RefCell,
@@ -27,9 +27,9 @@ fn key(path: &Path) -> Result<PathBuf, String> {
 
 fn read_text(file: &File) -> io::Result<String> {
     let mut value = String::new();
-    file.take(MAX_PROJECT_BYTES as u64 + 1)
+    file.take(MAX_FILE_BYTES as u64 + 1)
         .read_to_string(&mut value)?;
-    if value.len() > MAX_PROJECT_BYTES {
+    if value.len() > MAX_FILE_BYTES {
         return Err(io::Error::other("project exceeds size limit"));
     }
     Ok(value)
@@ -63,6 +63,19 @@ impl Projects {
             .copied()
             .map_or(Target::Create, Target::Matching);
         let digest = publish(&path, data, expected)?;
+        self.remember(path, digest);
+        Ok(())
+    }
+
+    /// Replace a Studio-owned slot (the F6 quicksave) whatever it holds.
+    pub(crate) fn save_replacing(
+        &self,
+        path: &Path,
+        data: &StudioSessionData,
+    ) -> Result<(), String> {
+        prepare(path)?;
+        let path = key(path)?;
+        let digest = publish(&path, data, Target::Replace)?;
         self.remember(path, digest);
         Ok(())
     }
@@ -104,7 +117,16 @@ pub(super) fn publish(
             Target::Replace => fs::rename(&temp, path),
             Target::Create => {
                 // Publish a complete file without a check-then-overwrite race.
-                fs::hard_link(&temp, path)?;
+                fs::hard_link(&temp, path).map_err(|e| {
+                    if e.kind() == io::ErrorKind::AlreadyExists {
+                        io::Error::new(
+                            e.kind(),
+                            "refusing to overwrite a file this session did not open. Open it first or choose another name",
+                        )
+                    } else {
+                        e
+                    }
+                })?;
                 fs::remove_file(&temp)
             }
             Target::Matching(previous) => {

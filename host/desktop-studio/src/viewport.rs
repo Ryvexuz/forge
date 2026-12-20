@@ -1000,7 +1000,7 @@ fn render_bottom_legend(fb: &mut StudioFramebuffer, state: &ViewportRenderState<
         } else if state.showing_fem() {
             "[1-9] Studio   [Drag/Arrows] Orbit   [Wheel] Zoom   [R] Solve   [Esc] Exit"
         } else {
-            "[1-9] Studio  [Drag/Arrows] Orbit  S:SCULPT  M:BIOME  L:SUN  N:ANIM  P:PIE  Ctrl+Z/Y:Undo  Ctrl+S/O:Lvl  [Esc] Exit"
+            "[1-9] Studio  [Drag] Orbit  S:SCULPT  M:BIOME  L:SUN  N:ANIM  P:PIE  Ctrl+Z/Y:Undo  Ctrl+S/O/N:Project  Ctrl+L:Lvl  [Esc] Exit"
         },
         rgb(192, 204, 224),
     );

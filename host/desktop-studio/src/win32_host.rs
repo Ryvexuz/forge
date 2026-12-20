@@ -131,8 +131,18 @@ pub enum HostEvent {
     Undo,
     Redo,
     DeleteSelected,
+    /// Ctrl+L / Ctrl+Shift+L export or reload the scratch level. Inside
+    /// editors with their own document, Ctrl+S and Ctrl+O map here.
     SaveLevel,
     LoadLevel,
+    /// Ctrl+S: save the current project (Save As when untitled).
+    SaveProject,
+    /// Ctrl+Shift+S: save under a typed path.
+    SaveProjectAs,
+    /// Ctrl+O: open a project from a typed path.
+    OpenProject,
+    /// Ctrl+N: start an untitled project.
+    NewProject,
     TogglePlaytest,
     PlaytestMove {
         forward: f32,
@@ -625,20 +635,19 @@ impl Win32Window {
                         0x46 if !ctrl => out.push(HostEvent::ResetViewportCamera),
                         0x47 => out.push(HostEvent::ToggleAdaptive),
                         0x4A if ctrl => out.push(HostEvent::DevJumpError),
-                        0x4C if !ctrl => out.push(HostEvent::CycleSunAngle),
+                        0x4C if ctrl && shift => out.push(HostEvent::LoadLevel),
+                        0x4C if ctrl => out.push(HostEvent::SaveLevel),
+                        0x4C => out.push(HostEvent::CycleSunAngle),
                         0x4D if !ctrl => out.push(HostEvent::CycleBiome),
-                        0x4E if !ctrl => out.push(HostEvent::ToggleHeroAnim),
-                        0x4F if ctrl => out.push(HostEvent::LoadLevel),
+                        0x4E if ctrl => out.push(HostEvent::NewProject),
+                        0x4E => out.push(HostEvent::ToggleHeroAnim),
+                        0x4F if ctrl => out.push(HostEvent::OpenProject),
                         0x50 => out.push(HostEvent::TogglePlaytest),
                         0x51 if !ctrl => out.push(HostEvent::CycleGizmoMode),
                         0x52 => out.push(HostEvent::RunPreset),
-                        0x53 => {
-                            if ctrl {
-                                out.push(HostEvent::SaveLevel);
-                            } else {
-                                out.push(HostEvent::ToggleSculptMode);
-                            }
-                        }
+                        0x53 if ctrl && shift => out.push(HostEvent::SaveProjectAs),
+                        0x53 if ctrl => out.push(HostEvent::SaveProject),
+                        0x53 => out.push(HostEvent::ToggleSculptMode),
                         0x54 if !ctrl => out.push(HostEvent::TogglePathTraced),
                         0x55 => out.push(HostEvent::ToggleGpuVisBuffer),
                         0x56 => out.push(HostEvent::CycleAdaptiveViz),

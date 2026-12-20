@@ -49,7 +49,11 @@ impl Default for Keymap {
         bindings.insert("F3".into(), "switch_engine".into());
         bindings.insert("F4".into(), "switch_edit".into());
         bindings.insert("Ctrl+Z".into(), "undo".into());
+        // `save_workspace` is the script alias of `project_save`.
         bindings.insert("Ctrl+S".into(), "save_workspace".into());
+        bindings.insert("Ctrl+Shift+S".into(), "project_save_as".into());
+        bindings.insert("Ctrl+O".into(), "project_open".into());
+        bindings.insert("Ctrl+N".into(), "project_new".into());
         Self { bindings }
     }
 }

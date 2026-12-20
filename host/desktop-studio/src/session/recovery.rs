@@ -36,6 +36,11 @@ impl Recovery {
         }
     }
 
+    /// The project this recovery copy protects.
+    pub fn project(&self) -> &Path {
+        &self.project
+    }
+
     pub fn path(&self) -> Option<&Path> {
         self.copy.as_ref().map(|(path, _)| path.as_path())
     }
@@ -145,7 +150,7 @@ impl Recovery {
         self.retire()
     }
 
-    pub(crate) fn retire(&mut self) -> Result<(), String> {
+    pub fn retire(&mut self) -> Result<(), String> {
         // Only retire our own unchanged temporary copy on a successful save
         // or an explicit discard. Keep every pre-existing recovery project.
         if let Some((file, digest)) = self.copy.take()
@@ -177,6 +182,7 @@ fn snapshot(app: &DesktopStudioApp) -> Result<StudioSessionData, String> {
             .write()
             .map_err(|e| format!("Recovery graph draft: {e}"))?,
     );
+    // `capture_session` already carries the project's studio documents.
     Ok(data)
 }
 

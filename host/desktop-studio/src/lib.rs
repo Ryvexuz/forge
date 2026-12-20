@@ -41,6 +41,7 @@ pub mod sim_suite_panel;
 pub mod study_panel;
 mod study_cam;
 mod exit_prompt;
+mod project_lifecycle;
 pub mod pen_input;
 pub mod reflect_inspector;
 pub mod sculpt;
@@ -57,6 +58,7 @@ pub mod win32_host;
 mod scratch;
 
 pub use capability_pipeline::CapabilityPipeline;
+pub use project_lifecycle::StudioDoc;
 
 pub use session::{
     GAME_EXE_PACKAGE_NAME, JsonValue, LAUNCHER_SCRIPT_NAME, LatencyCsvLogger, LatencyCsvReport,
@@ -266,6 +268,7 @@ pub struct DesktopStudioApp {
     // A project snapshot is a recovery point, never permission to replace a .model file.
     project_model_digest: std::cell::Cell<Option<[u8; 32]>>,
     session_files: session::storage::Projects,
+    project: project_lifecycle::ProjectState,
     model_visible: bool,
     cli_level_input: Option<String>,
     cli_obj_input: Option<String>,
@@ -466,6 +469,7 @@ impl DesktopStudioApp {
             model_saved: None,
             project_model_digest: Default::default(),
             session_files: Default::default(),
+            project: Default::default(),
             model_visible: false,
             cli_level_input: None,
             cli_obj_input: None,
@@ -498,6 +502,7 @@ impl DesktopStudioApp {
         let view = app.compute_camera_view();
         app.last_cut = app.dag().select_cut(&view, &app.cut_config);
         app.sync_timeline_playhead_from_media();
+        app.mark_project_saved();
         app
     }
 
@@ -1426,6 +1431,7 @@ impl DesktopStudioApp {
             material: None,
             model: None,
             graph_draft: None,
+            studio_docs: self.project_docs(),
         }
     }
 
@@ -1443,6 +1449,7 @@ impl DesktopStudioApp {
             &self.workspace.interactive.paint,
             &self.workspace.context.doc.db,
         )?;
+        self.note_material_capture(&data);
         Ok(data)
     }
 
@@ -1527,13 +1534,22 @@ impl DesktopStudioApp {
         Ok(())
     }
 
+    /// Write the project to `path` without changing the current project.
+    /// Refuses to replace a file this session did not open, or one that
+    /// changed on disk since it was opened or saved.
     pub fn save_session_to_path(&self, path: &Path) -> Result<(), String> {
+        self.write_project(path).map(|_| ())
+    }
+
+    fn write_project(&self, path: &Path) -> Result<StudioSessionData, String> {
         let data = self.capture_project()?;
         self.session_files.save(path, &data)?;
-        self.project_model_digest.set(data.model.as_ref().map(|(_, text)| {
-            foundation::sha256::sha256(text.as_bytes())
-        }));
-        Ok(())
+        self.project_model_digest.set(
+            data.model
+                .as_ref()
+                .map(|(_, text)| foundation::sha256::sha256(text.as_bytes())),
+        );
+        Ok(data)
     }
 
     pub fn load_session_from_path(&mut self, path: &Path) -> Result<StudioSessionData, String> {
@@ -1550,6 +1566,8 @@ impl DesktopStudioApp {
                 .unwrap_or("session.bssession")
                 .to_string(),
         );
+        self.set_project_target(path);
+        self.adopt_opened_docs(&data);
         Ok(data)
     }
 
@@ -1669,6 +1687,19 @@ impl DesktopStudioApp {
             match tokens[0] {
                 "load_session" if tokens.len() == 2 => {
                     self.load_session_from_path(Path::new(tokens[1]))?;
+                    out.executed_commands += 1;
+                }
+                "project_new" | "project_open" | "project_save" | "project_save_as"
+                | "save_workspace" => {
+                    let reply = self
+                        .project_command(&tokens)
+                        .map_err(|e| format!("script line {line_no}: {e}"))?;
+                    out.queries.push(("project".into(), reply));
+                    out.executed_commands += 1;
+                }
+                "query" if tokens == ["query", "project"] => {
+                    let reply = self.project_command(&tokens)?;
+                    out.queries.push(("project".into(), reply));
                     out.executed_commands += 1;
                 }
                 "checkpoint_session" if tokens.len() == 2 => {
@@ -2498,7 +2529,7 @@ impl DesktopStudioApp {
             }
         }
         match action {
-            ModeUiAction::Habit(action) => self.habit_action(action)?,
+            ModeUiAction::Habit(action) => self.habit_action_tracked(action)?,
             ModeUiAction::StudyCommand(command) => {
                 self.study_command(command)?;
             }
@@ -3575,6 +3606,7 @@ impl DesktopStudioApp {
     /// Saves the active DCC Stage state JSON to `path`.
     pub fn dcc_stage_save_state(&mut self, path: &Path) -> Result<(), String> {
         self.workspace.interactive.dcc.save_state(path)?;
+        self.mark_dcc_stage_saved();
         self.mode_status = format!(
             "dcc stage saved: {}",
             path.file_name()
@@ -3587,6 +3619,7 @@ impl DesktopStudioApp {
     /// Reloads DCC Stage state JSON from `path` and syncs the deterministic mesh descriptor.
     pub fn dcc_stage_load_state(&mut self, path: &Path) -> Result<(), String> {
         self.workspace.interactive.dcc.load_state(path)?;
+        self.mark_dcc_stage_saved();
         self.sync_dcc_stage_mesh_descriptor();
         self.mode_status = format!(
             "dcc stage loaded: {}",
@@ -4374,6 +4407,9 @@ impl DesktopStudioApp {
 
     /// Processes a single window host event. Returns `Ok(false)` when close is requested.
     fn dispatch_host_event(&mut self, ev: HostEvent) -> Result<bool, String> {
+        if let Some(keep_running) = self.project_event(ev)? {
+            return Ok(keep_running);
+        }
         if self.showing_material() && self.material_event(ev) {
             return Ok(true);
         }
@@ -4840,27 +4876,16 @@ impl DesktopStudioApp {
             HostEvent::CycleBiome => {
                 let _ = self.cycle_biome();
             }
-            HostEvent::QuickSaveSession => {
-                self.mode_status = match self.save_session_to_path(&resolve_scratch_file("studio_quicksave.bssession")) {
-                    Ok(()) if self.model.is_some() => "Session saved. Save model separately.".into(),
-                    Ok(()) => "session saved (F6)".into(),
-                    Err(e) => format!("Session save failed: {e}"),
-                };
-            }
+            HostEvent::QuickSaveSession => self.quick_save(),
             HostEvent::QuickLoadSession if self.graph_draft.is_some() => {
                 self.mode_status = "Assign or discard the graph draft first".into();
             }
-            HostEvent::QuickLoadSession => {
-                let p = resolve_scratch_file("studio_quicksave.bssession");
-                if p.is_file() {
-                    let loaded = self.load_session_from_path(&p)?;
-                    if !loaded.is_settings_only() {
-                        self.mode_status = "session loaded (F7)".to_string();
-                    }
-                } else {
-                    self.mode_status = "no quicksave session yet".to_string();
-                }
-            }
+            HostEvent::QuickLoadSession => self.quick_load()?,
+            // Handled by `project_event` before any studio sees them.
+            HostEvent::SaveProject
+            | HostEvent::SaveProjectAs
+            | HostEvent::OpenProject
+            | HostEvent::NewProject => {}
             HostEvent::PackagePortableGame => {
                 let summary = self.export_portable_game_package(&resolve_scratch_file("studio_game_pkg"), None)?;
                 self.mode_status = summary;
@@ -4901,6 +4926,14 @@ impl DesktopStudioApp {
     }
 
     pub fn step_and_render(&mut self) -> Result<u64, String> {
+        let hash = self.step_and_render_frame()?;
+        if self.project_prompt_active() && !self.confirming_close() {
+            return Ok(self.draw_project_prompt());
+        }
+        Ok(hash)
+    }
+
+    fn step_and_render_frame(&mut self) -> Result<u64, String> {
         if self.confirming_close() {
             self.frame_index += 1;
             return Ok(self.draw_close_prompt());
@@ -5786,11 +5819,66 @@ pub fn run_interactive_with_args(
     run_interactive_with_options(level_path, obj_path, None, false)
 }
 
+/// Project inputs named on the command line. Headless modes load them before
+/// they run, exactly as the interactive window does.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct StudioCliInputs<'a> {
+    pub session: Option<&'a Path>,
+    pub level: Option<&'a Path>,
+    pub obj: Option<&'a Path>,
+    pub glb: Option<&'a Path>,
+    pub assets: Option<&'a Path>,
+}
+
+impl DesktopStudioApp {
+    /// Load `--session`, `--level`, `--obj`, `--glb` and `--assets`. A named
+    /// session must exist: headless runs never start from an empty project
+    /// in place of the one asked for.
+    pub fn load_cli_inputs(&mut self, inputs: StudioCliInputs<'_>) -> Result<(), String> {
+        if let Some(path) = inputs.session {
+            if !path.is_file() {
+                return Err(format!(
+                    "--session {}: no such project file",
+                    path.display()
+                ));
+            }
+            self.load_session_from_path(path)
+                .map_err(|e| format!("--session {}: {e}", path.display()))?;
+        }
+        if let Some(path) = inputs.level {
+            self.load_level_from_path(path)
+                .map_err(|e| format!("--level {}: {e}", path.display()))?;
+        }
+        if let Some(path) = inputs.obj {
+            self.load_obj_from_path(path)
+                .map_err(|e| format!("--obj {}: {e}", path.display()))?;
+        }
+        if let Some(path) = inputs.glb {
+            self.load_glb_from_path(path)
+                .map_err(|e| format!("--glb {}: {e}", path.display()))?;
+        }
+        if let Some(dir) = inputs.assets {
+            self.attach_assets_dir(Some(dir))?;
+        }
+        Ok(())
+    }
+}
+
 /// Executes a headless `.bs` studio automation script against a fresh `DesktopStudioApp`.
 pub fn run_studio_script_file(path: &Path) -> Result<String, String> {
+    run_studio_script_file_with_inputs(path, StudioCliInputs::default())
+}
+
+/// Like [`run_studio_script_file`], after loading the CLI project inputs.
+/// `project_save` in the script then writes back to `--session`.
+pub fn run_studio_script_file_with_inputs(
+    path: &Path,
+    inputs: StudioCliInputs<'_>,
+) -> Result<String, String> {
     let text = std::fs::read_to_string(path)
         .map_err(|e| format!("failed to read script {}: {e}", path.display()))?;
     let mut app = DesktopStudioApp::new();
+    app.load_cli_inputs(inputs)?;
     let out = app.run_script_text(&text)?;
     let queries: Vec<String> = out
         .queries
@@ -5990,8 +6078,16 @@ fn run_window(options: WindowOptions<'_>) -> Result<(), String> {
     }
     if let Some(path) = session_path {
         app.material_panel.beside(path);
+        // A missing --session file names the project that Save creates.
+        if app.project_path().is_none() {
+            app.set_project_target(path);
+        }
     }
-    let mut recovery = session_path.map(session::recovery::Recovery::new);
+    // Startup content (the demo dab, CLI imports) is the clean baseline.
+    app.mark_project_saved();
+    let mut recovery = app
+        .project_path()
+        .map(|p| session::recovery::Recovery::new(&p));
     if let Some(copy) = recovery.as_ref().and_then(|r| r.previous()) {
         app.mode_status = format!("Recovery available. Open with --session \"{}\"", copy.display());
         eprintln!("{}", app.mode_status);
@@ -6011,7 +6107,7 @@ fn run_window(options: WindowOptions<'_>) -> Result<(), String> {
 
     // Always dispatch close requests, including those arriving during present.
     loop {
-        let dialog = app.confirming_close();
+        let dialog = app.confirming_close() || app.project_prompt_active();
         window.set_text_capture(dialog || app.is_dev_text_editing() || app.showing_notebook());
         let mut painted = Vec::new();
         let events = app.trail_events(&mut window);
@@ -6045,6 +6141,22 @@ fn run_window(options: WindowOptions<'_>) -> Result<(), String> {
                     handled_inputs,
                 );
                 return Ok(());
+            }
+        }
+        // Recovery copies follow the current project through Open and Save As.
+        let current = app.project_path();
+        if recovery.as_ref().map(|r| r.project()) != current.as_deref() {
+            if let Some(r) = &mut recovery
+                && let Err(message) = r.retire()
+            {
+                app.mode_status = format!("Recovery failed  /  {message}");
+            }
+            recovery = current.as_deref().map(session::recovery::Recovery::new);
+            if let Some(copy) = recovery.as_ref().and_then(|r| r.previous()) {
+                app.mode_status = format!(
+                    "Recovery available. Open with --session \"{}\"",
+                    copy.display()
+                );
             }
         }
         if let Some(r) = &mut recovery
@@ -6293,7 +6405,20 @@ fn write_scratch_text(filename: &str, contents: &str) -> Result<PathBuf, String>
 
 /// Exports end-user studio deliverables across `4.5-cad`, `4.6-media`, `4.7-audio`, `4.10-eda`, and `4.11-geo`.
 pub fn export_deliverables_bundle(out_dir: &Path) -> Result<String, String> {
+    export_deliverables_bundle_with_session(out_dir, None)
+}
+
+/// Exports the deliverables of a saved project. Without a session the bundle
+/// uses the built-in demo canvas.
+pub fn export_deliverables_bundle_with_session(
+    out_dir: &Path,
+    session: Option<&Path>,
+) -> Result<String, String> {
     let mut app = DesktopStudioApp::new();
+    app.load_cli_inputs(StudioCliInputs {
+        session,
+        ..Default::default()
+    })?;
 
     let dcc_dir = out_dir.join("4.3-dcc");
     let img_dir = out_dir.join("4.4-image");
@@ -6315,13 +6440,16 @@ pub fn export_deliverables_bundle(out_dir: &Path) -> Result<String, String> {
             .map_err(|e| format!("failed to create deliverables dir {}: {e}", d.display()))?;
     }
 
-    // 4.4 Image/Texture: painted hero albedo PNG (authored first so 4.3 GLB embeds it)
+    // 4.4 Image/Texture: painted hero albedo PNG (authored first so 4.3 GLB embeds it).
+    // A saved project exports its own canvas, never the demo strokes.
     app.select_studio(StudioId::ImageTexture);
-    app.workspace.interactive.paint.begin_stroke();
-    app.workspace.interactive.paint.paint_dab(0.42, 0.48);
-    app.workspace.interactive.paint.cycle_color();
-    app.workspace.interactive.paint.begin_stroke();
-    app.workspace.interactive.paint.paint_dab(0.58, 0.52);
+    if session.is_none() {
+        app.workspace.interactive.paint.begin_stroke();
+        app.workspace.interactive.paint.paint_dab(0.42, 0.48);
+        app.workspace.interactive.paint.cycle_color();
+        app.workspace.interactive.paint.begin_stroke();
+        app.workspace.interactive.paint.paint_dab(0.58, 0.52);
+    }
     let png_bytes = app
         .workspace
         .interactive

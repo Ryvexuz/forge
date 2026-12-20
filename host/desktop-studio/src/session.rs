@@ -1,6 +1,7 @@
 //! Hosted `nodegraph` procedural texture pipeline (`Node 1.7`), unified `BSSESSION`
 //! workspace persistence (`Nodes 4.2`-`4.7`), and tablet latency CSV logging (`Nodes 1.1`/`2.2`).
 
+use std::collections::BTreeMap;
 use std::fs::File;
 pub mod recovery;
 pub(crate) mod storage;
@@ -226,6 +227,13 @@ const MODEL_BYTES: usize = 1 << 20;
 const MAX_SAVED_BYTES: usize = MODEL_BYTES + MAX_SESSION_BYTES + 128;
 const MAX_PROJECT_BYTES: usize = MAX_SAVED_BYTES + 16 * 1024 + 128;
 const DRAFT_HEADER: &str = "BSSESSION 5\ndraft=";
+/// Outer envelope for named studio documents (DAW, DCC stage, CAD, media, image).
+const DOCS_HEADER: &str = "BSSESSION 6\n";
+const DOCS_END: &str = "docs_end\n";
+const MAX_DOCS: usize = 64;
+const MAX_DOCS_BYTES: usize = 8 << 20;
+/// Largest file the storage layer reads: a project plus its studio documents.
+const MAX_FILE_BYTES: usize = MAX_PROJECT_BYTES + MAX_DOCS_BYTES + MAX_DOCS * 96 + 256;
 pub(crate) const SOURCE: &str = "textures://hero/painted_albedo.png";
 
 pub(crate) struct RestoredMaterial {
@@ -492,10 +500,116 @@ pub struct StudioSessionData {
     pub(crate) material: Option<String>,
     pub(crate) model: Option<(bool, String)>,
     pub(crate) graph_draft: Option<String>,
+    /// Studio documents saved inside the project file, keyed by a stable name
+    /// such as `daw` or `dcc_stage`. Unknown entries are preserved on resave.
+    pub(crate) studio_docs: BTreeMap<String, String>,
+}
+
+pub(crate) fn valid_doc_name(name: &str) -> bool {
+    (1..=48).contains(&name.len())
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
 }
 
 impl StudioSessionData {
+    /// Returns a studio document stored in this project.
+    pub fn studio_doc(&self, name: &str) -> Option<&str> {
+        self.studio_docs.get(name).map(String::as_str)
+    }
+
+    /// Names and contents of every stored studio document, in canonical order.
+    pub fn studio_docs(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.studio_docs
+            .iter()
+            .map(|(name, text)| (name.as_str(), text.as_str()))
+    }
+
+    /// Stores a studio document. Names are lowercase `[a-z0-9_-]`, at most 48 bytes.
+    pub fn set_studio_doc(&mut self, name: &str, text: String) -> Result<(), String> {
+        if !valid_doc_name(name) {
+            return Err(format!("invalid studio document name '{name}'"));
+        }
+        let others: usize = self
+            .studio_docs
+            .iter()
+            .filter(|(key, _)| key.as_str() != name)
+            .map(|(_, body)| body.len())
+            .sum();
+        if others + text.len() > MAX_DOCS_BYTES
+            || (!self.studio_docs.contains_key(name) && self.studio_docs.len() >= MAX_DOCS)
+        {
+            return Err("studio documents exceed the project size limit".into());
+        }
+        self.studio_docs.insert(name.to_owned(), text);
+        Ok(())
+    }
+
+    pub fn remove_studio_doc(&mut self, name: &str) -> Option<String> {
+        self.studio_docs.remove(name)
+    }
+
     pub fn to_text(&self) -> String {
+        let core = self.core_text();
+        if self.studio_docs.is_empty() {
+            return core;
+        }
+        let mut body = String::from(DOCS_HEADER);
+        for (name, text) in &self.studio_docs {
+            body.push_str(&format!("doc={name} {}\n{text}\n", text.len()));
+        }
+        body.push_str(DOCS_END);
+        body.push_str(&core);
+        format!("{body}session_sha256={}\n", sha256_hex(body.as_bytes()))
+    }
+
+    fn parse_docs(text: &str) -> Result<Self, String> {
+        if text.len() > MAX_FILE_BYTES {
+            return Err("project exceeds size limit".into());
+        }
+        let (body, checksum) = text
+            .rsplit_once("session_sha256=")
+            .ok_or("missing project checksum")?;
+        if checksum.strip_suffix('\n') != Some(sha256_hex(body.as_bytes()).as_str()) {
+            return Err("project checksum mismatch".into());
+        }
+        let mut rest = &body[DOCS_HEADER.len()..];
+        let mut docs = BTreeMap::new();
+        while let Some(entry) = rest.strip_prefix("doc=") {
+            let (fields, payload) = entry.split_once('\n').ok_or("truncated studio document")?;
+            let (name, size) = fields.split_once(' ').ok_or("missing document size")?;
+            let size = size
+                .parse::<usize>()
+                .ok()
+                .filter(|n| *n <= MAX_DOCS_BYTES)
+                .ok_or("invalid studio document size")?;
+            let (doc, after) = payload
+                .split_at_checked(size)
+                .ok_or("truncated studio document")?;
+            rest = after
+                .strip_prefix('\n')
+                .ok_or("unterminated studio document")?;
+            if !valid_doc_name(name) || docs.insert(name.to_owned(), doc.to_owned()).is_some() {
+                return Err(format!("invalid or repeated studio document '{name}'"));
+            }
+        }
+        let core = rest
+            .strip_prefix(DOCS_END)
+            .ok_or("missing end of studio documents")?;
+        if core.starts_with(DOCS_HEADER) {
+            return Err("nested studio documents".into());
+        }
+        let mut data = Self::from_text(core)?;
+        for (name, doc) in docs {
+            data.set_studio_doc(&name, doc)?;
+        }
+        if data.to_text() != text {
+            return Err("noncanonical studio documents".into());
+        }
+        Ok(data)
+    }
+
+    fn core_text(&self) -> String {
         let Some(draft) = &self.graph_draft else {
             return self.project_text();
         };
@@ -576,6 +690,9 @@ impl StudioSessionData {
     }
 
     pub fn from_text(text: &str) -> Result<Self, String> {
+        if text.starts_with(DOCS_HEADER) {
+            return Self::parse_docs(text);
+        }
         if text.len() > MAX_PROJECT_BYTES {
             return Err("session exceeds size limit".into());
         }
@@ -695,6 +812,7 @@ impl StudioSessionData {
             material: None,
             model: None,
             graph_draft: None,
+            studio_docs: BTreeMap::new(),
         };
 
         for line in lines {
