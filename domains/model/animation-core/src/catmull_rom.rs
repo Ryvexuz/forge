@@ -369,7 +369,24 @@ const SCALE_SHIFT_EXP: i32 = 64;
 /// recursion and grown back afterwards. Both factors are powers of two, so
 /// the rescaling is exact apart from coordinates below `2^-1010`, which are
 /// far beneath the rounding error of such a segment anyway.
+///
+/// The exact endpoints `u = 0` and `u = 1` return `p[1]` and `p[2]` as the
+/// position. The recursion blends two equal points there with weights that
+/// round independently, so it can land one ulp past the control point, which
+/// overflows when the point sits at `f64::MAX` or flushes a subnormal
+/// coordinate in the scaled frame.
 fn eval_segment(p: &[Vec3; 4], k: &[f64; 4], u: f64) -> (Vec3, Vec3) {
+    let (c, d) = eval_segment_raw(p, k, u);
+    if u == 0.0 {
+        (p[1], d)
+    } else if u == 1.0 {
+        (p[2], d)
+    } else {
+        (c, d)
+    }
+}
+
+fn eval_segment_raw(p: &[Vec3; 4], k: &[f64; 4], u: f64) -> (Vec3, Vec3) {
     let span = k[2] - k[1];
     let max = p
         .iter()

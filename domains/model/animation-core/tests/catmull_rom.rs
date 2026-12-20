@@ -776,7 +776,7 @@ fn unrepresentable_tangent_reports_overflow() {
     ];
     let s = build(pts, Parameterization::Uniform, false);
     // Classic uniform form: tangent(0.5) = 1.5 (P2 - P1) - 0.25 (P3 - P0)
-    // = -1.75 m, beyond f64::MAX.
+    // = -1.5 m, beyond f64::MAX.
     assert_eq!(s.tangent(0, 0.5), Err(SplineError::Overflow));
     // Endpoint tangents (P2 - P0) / 2 and positions stay representable.
     assert_close(s.tangent(0, 0.0).unwrap(), [0.0, 0.0, 0.0], 0.0);
@@ -784,4 +784,37 @@ fn unrepresentable_tangent_reports_overflow() {
         assert!(s.eval(0, u).unwrap()[0].is_finite());
     }
     assert!(SplineError::Overflow.to_string().contains("f64"));
+}
+
+/// Exact endpoints interpolate their control points even when a coordinate is
+/// `f64::MAX`; blending two equal points must not round past them.
+#[test]
+fn max_coordinate_square_interpolates_exact_endpoints() {
+    let m = f64::MAX;
+    let sq = vec![[m, 0.0, 0.0], [m, m, 0.0], [0.0, m, 0.0], [0.0, 0.0, 0.0]];
+    let open = build(sq.clone(), Parameterization::Centripetal, false);
+    assert_eq!(open.eval(0, 0.0), Ok(sq[1]));
+    assert_eq!(open.eval(0, 1.0), Ok(sq[2]));
+    assert_eq!(open.eval_global(1.0), Ok(sq[2]));
+    // The midpoint genuinely exceeds f64::MAX.
+    assert_eq!(open.eval(0, 0.5), Err(SplineError::Overflow));
+    assert_eq!(open.sample(1), Ok(vec![sq[1], sq[2]]));
+
+    let closed = build(sq.clone(), Parameterization::Centripetal, true);
+    for seg in 0..closed.segment_count() {
+        let n = sq.len();
+        assert_eq!(
+            closed.eval(seg, 0.0),
+            Ok(sq[seg % n]),
+            "segment {seg} start"
+        );
+        assert_eq!(
+            closed.eval(seg, 1.0),
+            Ok(sq[(seg + 1) % n]),
+            "segment {seg} end"
+        );
+    }
+    let mut ring = sq.clone();
+    ring.push(sq[0]);
+    assert_eq!(closed.sample(1), Ok(ring));
 }
