@@ -10,6 +10,7 @@ pub mod handoff;
 pub mod impact_impulse;
 pub mod joints;
 pub mod mass_props;
+pub mod quickhull;
 pub mod settle;
 pub mod support_graph;
 pub mod voronoi;
