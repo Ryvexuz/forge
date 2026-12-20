@@ -1,9 +1,14 @@
 //! Provider-agnostic asset-generation contracts, offline/mock providers, and registry.
 
+pub mod adapters;
 pub mod provider;
 pub mod registry;
 pub mod types;
 
+pub use adapters::{
+    ComfyUiAdapter, ComfyUiConfig, DiffusersAdapter, DiffusersConfig, DiffusersTransport,
+    OnnxTrtAdapter, OnnxTrtConfig, OnnxTrtTransport,
+};
 pub use provider::{
     AssetGenProvider, DeterministicMockProvider, MockProviderConfig, OFFLINE_PROVIDER_ID,
     OfflineFallbackProvider,
