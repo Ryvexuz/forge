@@ -543,3 +543,56 @@ fn errors_have_messages() {
         assert!(!err.to_string().is_empty());
     }
 }
+
+// ---------------------------------------------------------------- overflow
+
+const UNIT: PhaseProps = PhaseProps {
+    k: 1.0,
+    rho: 1.0,
+    cp: 1.0,
+};
+
+#[test]
+fn huge_symmetric_temperatures_converge_to_erf_half() {
+    // HR-G2905-R2 blocker 1: the term sum overflowed to +inf while F stayed
+    // finite, so the first midpoint was accepted (23% error at 5.5e307).
+    // With identical phases and t_wall = -t_initial = dt the Neumann equation
+    // is l sqrt(pi) = (dt/sqrt(pi)) (h(l) - g(l)); for dt ~ 1e308 the lead
+    // term is negligible and the root is erf(l) = erfc(l), i.e. erf(l) = 1/2.
+    let erf_half = 0.476_936_276_204_469_9;
+    assert_close(erf(erf_half), 0.5, 1e-15, "erf(erf_half)");
+    for dt in [5.5e307, 1.0e308] {
+        let input = StefanInput {
+            liquid: UNIT,
+            solid: UNIT,
+            latent_heat: 1.0,
+            t_melt: 0.0,
+            t_wall: dt,
+            t_initial: -dt,
+        };
+        let lambda = solve_two_phase(&input).unwrap().lambda;
+        assert_rel(lambda, erf_half, 1e-12, &format!("dt={dt:e}"));
+    }
+}
+
+#[test]
+fn solid_term_overflow_moves_bracket_left() {
+    // HR-G2905-R2 blocker 2: F = +inf from solid-term overflow at the upper
+    // end used to move the bracket right until NoConvergence. Coefficients
+    // are chosen so liquid = solid = 1.5e308 at the exact root lambda = 0.3.
+    let input = StefanInput {
+        liquid: PhaseProps {
+            k: 1.0,
+            rho: 1.0e-40,
+            cp: 1.0,
+        },
+        solid: UNIT,
+        latent_heat: 1.0,
+        t_melt: 0.0,
+        t_wall: 5.393624e307,
+        t_initial: -2.820948e268,
+    };
+    let sol = solve_two_phase(&input).unwrap();
+    assert_close(sol.lambda, 0.3, 1e-6, "lambda");
+    assert!(sol.residual.is_finite());
+}

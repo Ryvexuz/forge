@@ -348,7 +348,10 @@ struct Neumann {
 }
 
 impl Neumann {
-    /// Returns `(F, F', scale)` where `scale` is the sum of term magnitudes.
+    /// Returns `(F, F', scale)` where `scale` is the largest term magnitude.
+    ///
+    /// The largest term, unlike their sum, cannot overflow while every term
+    /// is finite, and at a root it is half the sum (`liquid = lead + solid`).
     fn eval(&self, lambda: f64) -> (f64, f64, f64) {
         let sqrt_pi = PI.sqrt();
         // h = e^{-l^2}/erf(l); h' = -2 l h - (2/sqrt(pi)) h^2.
@@ -370,7 +373,7 @@ impl Neumann {
         (
             lead - liquid + solid,
             sqrt_pi + d_liquid + d_solid,
-            lead + liquid + solid,
+            lead.max(liquid).max(solid),
         )
     }
 
@@ -392,16 +395,26 @@ impl Neumann {
         let mut best = (f64::INFINITY, x, 1.0);
         for _ in 0..MAX_ROOT_ITERATIONS {
             let (f, df, scale) = self.eval(x);
-            if !f.is_finite() {
-                // Only reachable at the lower end (erf underflow); move right.
-                lo = x;
+            if f.is_nan() {
+                // Both the liquid and solid terms overflowed: no sign to follow.
+                return Err(StefanError::NoConvergence);
+            }
+            if f.is_infinite() {
+                // `-inf`: erf underflow or liquid-term overflow near the lower
+                // end; `+inf`: solid-term overflow near the upper end.
+                if f < 0.0 {
+                    lo = x;
+                } else {
+                    hi = x;
+                }
                 x = 0.5 * (lo + hi);
                 continue;
             }
             if f.abs() < best.0 {
                 best = (f.abs(), x, scale);
             }
-            if f.abs() <= 4.0 * f64::EPSILON * scale {
+            // 8 eps of the largest term is 4 eps of the term sum at a root.
+            if scale.is_finite() && f.abs() <= 8.0 * f64::EPSILON * scale {
                 return Ok((x, f.abs()));
             }
             if f < 0.0 {
@@ -423,7 +436,7 @@ impl Neumann {
         // (erfcx loses about two digits below SERIES_LIMIT) bounds |F| only
         // relative to the term magnitudes, so the tolerance scales with them.
         let (residual, root, scale) = best;
-        if residual <= FALLBACK_RELATIVE_TOL * scale.max(1.0) {
+        if scale.is_finite() && residual <= FALLBACK_RELATIVE_TOL * scale.max(1.0) {
             Ok((root, residual))
         } else {
             Err(StefanError::NoConvergence)
@@ -443,7 +456,14 @@ impl Neumann {
             let mut hi = start;
             let mut lo = start * 0.5;
             for _ in 0..MAX_BRACKET_STEPS {
-                if lo == 0.0 || self.value(lo) < 0.0 {
+                if lo == 0.0 {
+                    return Ok((lo, hi));
+                }
+                let f = self.value(lo);
+                if f.is_nan() {
+                    return Err(StefanError::NoConvergence);
+                }
+                if f < 0.0 {
                     return Ok((lo, hi));
                 }
                 hi = lo;
@@ -456,7 +476,11 @@ impl Neumann {
                 if !hi.is_finite() {
                     break;
                 }
-                if self.value(hi) > 0.0 {
+                let f = self.value(hi);
+                if f.is_nan() {
+                    return Err(StefanError::NoConvergence);
+                }
+                if f > 0.0 {
                     return Ok((lo, hi));
                 }
                 lo = hi;
@@ -585,7 +609,7 @@ pub fn neumann_residual(input: &StefanInput, lambda: f64) -> f64 {
 
 #[cfg(test)]
 mod tests {
-    use super::{erfc_ratio, erfcx};
+    use super::{Neumann, StefanError, erfc_ratio, erfcx};
 
     #[test]
     fn erfcx_asymptote_does_not_underflow_near_max() {
@@ -612,5 +636,35 @@ mod tests {
             (r / 4.722_477_243_385_805e-3 - 1.0).abs() < 1e-13,
             "ratio {r}"
         );
+    }
+
+    #[test]
+    fn nan_residual_fails_fast_instead_of_bracketing_through_it() {
+        // HR-G2905-R2: `NaN < 0.0` is false, so the bracket kept halving
+        // through `inf - inf`. Here F(1) = +inf (solid overflow) and
+        // F(0.5) = NaN (liquid and solid both overflow).
+        let n = Neumann {
+            a: 1.5e308,
+            beta: 1.5e308,
+            nu: 1.0,
+        };
+        assert_eq!(n.value(1.0), f64::INFINITY);
+        assert!(n.value(0.5).is_nan());
+        assert_eq!(n.bracket(1.0), Err(StefanError::NoConvergence));
+        assert_eq!(n.solve(1.0), Err(StefanError::NoConvergence));
+    }
+
+    #[test]
+    fn scale_is_finite_when_terms_are_finite() {
+        // HR-G2905-R2: `lead + liquid + solid` overflowed to +inf with every
+        // term finite, making the acceptance test trivially true.
+        let n = Neumann {
+            a: 1.0e308,
+            beta: 1.0e308,
+            nu: 1.0,
+        };
+        let (f, _, scale) = n.eval(0.6);
+        assert!(f.is_finite(), "F = {f:e}");
+        assert!(scale.is_finite(), "scale = {scale:e}");
     }
 }
