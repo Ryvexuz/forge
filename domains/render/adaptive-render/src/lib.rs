@@ -5,6 +5,7 @@
 //! visibility buffers.
 
 pub mod lod_select;
+pub mod meshlet_cone;
 
 use std::fmt;
 use std::num::NonZeroU64;
