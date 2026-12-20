@@ -8,6 +8,7 @@ pub mod config;
 pub mod continuity;
 pub mod evidence;
 pub mod latency;
+pub mod level_meter;
 pub mod ring;
 pub mod sample_convert;
 pub mod synthetic;
