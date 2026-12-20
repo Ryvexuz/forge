@@ -48,6 +48,10 @@ const ERFCX_ASYMPTOTIC_LIMIT: f64 = 1.0e8;
 /// Iteration cap for the root finder (Newton + bisection).
 const MAX_ROOT_ITERATIONS: usize = 400;
 
+/// Residual tolerance, relative to the sum of term magnitudes, accepted when
+/// the bracket collapses to adjacent floats without meeting the strict test.
+const FALLBACK_RELATIVE_TOL: f64 = 1.0e-12;
+
 /// Cap on bracket expansion steps (each halves or doubles the bound).
 const MAX_BRACKET_STEPS: usize = 2200;
 
@@ -156,7 +160,8 @@ impl StefanSolution {
     ///
     /// For `t <= 0` this is the initial state: `t_wall` at `x <= 0` and
     /// `t_initial` elsewhere. Negative `x` is clamped to the wall. NaN inputs
-    /// give NaN.
+    /// give NaN, as does `x = t = +inf` (the similarity variable `x/sqrt(t)`
+    /// is undefined there).
     #[must_use]
     pub fn temperature(&self, x: f64, t: f64) -> f64 {
         if x.is_nan() || t.is_nan() {
@@ -168,10 +173,13 @@ impl StefanSolution {
         if t <= 0.0 {
             return self.t_initial;
         }
+        if x.is_infinite() && t.is_infinite() {
+            return f64::NAN;
+        }
         let front = self.front_position(t);
         if x <= front {
             let eta = x / (2.0 * (self.alpha_liquid * t).sqrt());
-            let ratio = (erf(eta) / erf(self.lambda)).min(1.0);
+            let ratio = clamp_ratio(erf(eta) / erf(self.lambda));
             return self.t_wall - (self.t_wall - self.t_melt) * ratio;
         }
         if x.is_infinite() {
@@ -179,9 +187,15 @@ impl StefanSolution {
         }
         let eta_s = x / (2.0 * (self.alpha_solid * t).sqrt());
         let eta_front = self.lambda * (self.alpha_liquid / self.alpha_solid).sqrt();
-        let ratio = erfc_ratio(eta_s, eta_front).min(1.0);
+        let ratio = clamp_ratio(erfc_ratio(eta_s, eta_front));
         self.t_initial + (self.t_melt - self.t_initial) * ratio
     }
+}
+
+/// Caps a profile ratio at 1 against rounding, keeping NaN visible
+/// (`f64::min` would turn NaN into 1).
+fn clamp_ratio(ratio: f64) -> f64 {
+    if ratio > 1.0 { 1.0 } else { ratio }
 }
 
 /// Errors of the Stefan solvers.
@@ -282,7 +296,8 @@ fn erfcx_cf(x: f64) -> f64 {
         return 0.0;
     }
     if x > ERFCX_ASYMPTOTIC_LIMIT {
-        return 1.0 / (x * PI.sqrt());
+        // Divide last: `x * sqrt(pi)` overflows near f64::MAX.
+        return (0.5 * TWO_OVER_SQRT_PI) / x;
     }
     const TINY: f64 = 1.0e-300;
     let two_x2 = 2.0 * x * x;
@@ -313,7 +328,10 @@ fn erfcx_cf(x: f64) -> f64 {
 
 /// `erfc(a) / erfc(b)` for `a >= b >= 0` without underflow.
 fn erfc_ratio(a: f64, b: f64) -> f64 {
-    let decay = ((b - a) * (b + a)).exp();
+    // b^2 - a^2 as d b + d a: `b + a` alone can overflow for huge arguments,
+    // giving `0 * inf = NaN` at a == b or a spurious `-inf` just past it.
+    let d = b - a;
+    let decay = (d * b + d * a).exp();
     if decay == 0.0 {
         return 0.0;
     }
@@ -370,7 +388,8 @@ impl Neumann {
         let (mut lo, mut hi) = self.bracket(start)?;
 
         let mut x = if lo > 0.0 { 0.5 * (lo + hi) } else { hi * 0.5 };
-        let mut best = (f64::INFINITY, x);
+        // (|F|, lambda, scale) of the smallest residual seen.
+        let mut best = (f64::INFINITY, x, 1.0);
         for _ in 0..MAX_ROOT_ITERATIONS {
             let (f, df, scale) = self.eval(x);
             if !f.is_finite() {
@@ -380,7 +399,7 @@ impl Neumann {
                 continue;
             }
             if f.abs() < best.0 {
-                best = (f.abs(), x);
+                best = (f.abs(), x, scale);
             }
             if f.abs() <= 4.0 * f64::EPSILON * scale {
                 return Ok((x, f.abs()));
@@ -400,8 +419,11 @@ impl Neumann {
                 0.5 * (lo + hi)
             };
         }
-        let (residual, root) = best;
-        if residual < 1.0e-12 {
+        // The bracket collapsed to adjacent floats. Rounding in the terms
+        // (erfcx loses about two digits below SERIES_LIMIT) bounds |F| only
+        // relative to the term magnitudes, so the tolerance scales with them.
+        let (residual, root, scale) = best;
+        if residual <= FALLBACK_RELATIVE_TOL * scale.max(1.0) {
             Ok((root, residual))
         } else {
             Err(StefanError::NoConvergence)
@@ -536,7 +558,10 @@ pub fn solve_two_phase(input: &StefanInput) -> Result<StefanSolution, StefanErro
 }
 
 /// Residual `F(lambda)` of the two-phase Neumann equation for `input`
-/// (dimensionless; see module docs). Returns NaN for invalid input.
+/// (dimensionless; see module docs). Returns NaN unless `lambda` is finite
+/// and positive and the derived coefficients are finite. Inputs that
+/// `solve_two_phase` rejects on physical grounds (e.g. `t_initial > t_melt`)
+/// are still evaluated.
 #[must_use]
 pub fn neumann_residual(input: &StefanInput, lambda: f64) -> f64 {
     let lc = input.liquid;
@@ -547,8 +572,45 @@ pub fn neumann_residual(input: &StefanInput, lambda: f64) -> f64 {
             / input.latent_heat,
         nu: (lc.diffusivity() / sc.diffusivity()).sqrt(),
     };
-    if !(lambda > 0.0 && eq.a.is_finite() && eq.beta.is_finite() && eq.nu.is_finite()) {
+    if !(lambda.is_finite()
+        && lambda > 0.0
+        && eq.a.is_finite()
+        && eq.beta.is_finite()
+        && eq.nu.is_finite())
+    {
         return f64::NAN;
     }
     eq.value(lambda)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{erfc_ratio, erfcx};
+
+    #[test]
+    fn erfcx_asymptote_does_not_underflow_near_max() {
+        // `1 / (x sqrt(pi))` overflowed the denominator and returned 0.
+        let v = erfcx(f64::MAX);
+        assert!(v > 0.0, "erfcx(MAX) = {v:e}");
+        let expected = 1.0 / (1.0e300 * std::f64::consts::PI.sqrt());
+        assert!((erfcx(1.0e300) / expected - 1.0).abs() < 1e-15);
+    }
+
+    #[test]
+    fn erfc_ratio_is_one_at_equal_huge_arguments() {
+        // HR-G2905: `(b - a) * (b + a)` was `0 * inf = NaN` here.
+        for b in [1.0e160, 1.0e300, f64::MAX] {
+            assert_eq!(erfc_ratio(b, b), 1.0, "b={b:e}");
+        }
+        // Adjacent floats at 1e300 differ by ~2e284, so b^2 - a^2 ~ -4e584
+        // and the true ratio underflows to 0.
+        let b = 1.0e300;
+        assert_eq!(erfc_ratio(b * (1.0 + f64::EPSILON), b), 0.0);
+        // Moderate arguments keep full accuracy: erfc(3)/erfc(2) = 4.7224...e-3.
+        let r = erfc_ratio(3.0, 2.0);
+        assert!(
+            (r / 4.722_477_243_385_805e-3 - 1.0).abs() < 1e-13,
+            "ratio {r}"
+        );
+    }
 }

@@ -151,6 +151,20 @@ fn one_phase_large_stefan_100_converges() {
 }
 
 #[test]
+fn one_phase_huge_stefan_converges_to_machine_precision() {
+    // HR-G2905: |F| here exceeds 1e-12 absolute at the float-adjacent root,
+    // so the fallback must judge the residual relative to the term scale.
+    let sqrt_pi = std::f64::consts::PI.sqrt();
+    for st in [1e200, 1e300] {
+        let lambda = one_phase_lambda(st).unwrap_or_else(|e| panic!("St={st}: {e:?}"));
+        let lead = lambda * sqrt_pi;
+        // F = lead - St e^{-l^2}/erf(l); at the root both terms equal `lead`.
+        let liquid = st * (-lambda * lambda).exp() / erf(lambda);
+        assert_rel(liquid, lead, 1e-13, "one-phase equation at huge St");
+    }
+}
+
+#[test]
 fn one_phase_rejects_invalid_stefan_numbers() {
     assert_eq!(one_phase_lambda(0.0), Err(StefanError::NonPositiveProperty));
     assert_eq!(
@@ -231,6 +245,39 @@ fn two_phase_large_stefan_100_converges() {
     assert!(sol.residual < 1e-12, "residual {}", sol.residual);
     assert!(sol.lambda < one_phase_lambda(100.0).unwrap());
     assert!(sol.lambda > 1.0);
+}
+
+#[test]
+fn two_phase_huge_stefan_converges_to_machine_precision() {
+    // HR-G2905: (a, beta, nu) = (1e4, 1e2, 1), (1e5, 1e3, 1), (1e6, 1e4, 1)
+    // used to return NoConvergence one ulp from the root.
+    let same = PhaseProps {
+        k: 1.0,
+        rho: 1.0,
+        cp: 1.0,
+    };
+    let sqrt_pi = std::f64::consts::PI.sqrt();
+    for (a, beta) in [(1e4, 1e2), (1e5, 1e3), (1e6, 1e4)] {
+        let input = StefanInput {
+            liquid: same,
+            solid: same,
+            latent_heat: 1.0,
+            t_melt: 0.0,
+            t_wall: a,
+            t_initial: -beta,
+        };
+        let sol = solve_two_phase(&input).unwrap_or_else(|e| panic!("a={a}: {e:?}"));
+        let l = sol.lambda;
+        // Sum of term magnitudes: lead + liquid + solid = 2 (lead + solid) at the root.
+        let scale = 2.0 * (l * sqrt_pi + beta * (-l * l).exp() / erfc(l));
+        let f = neumann_residual(&input, l);
+        assert!(f.abs() <= 1e-12 * scale, "a={a}: |F|={f:e}, scale={scale}");
+        assert!(
+            sol.residual <= 1e-12 * scale,
+            "a={a}: residual {}",
+            sol.residual
+        );
+    }
 }
 
 #[test]
@@ -337,6 +384,16 @@ fn temperature_before_heating_is_initial_state() {
     assert_eq!(sol.temperature(0.01, -1.0), input.t_initial);
     assert!(sol.temperature(f64::NAN, 1.0).is_nan());
     assert!(sol.temperature(0.01, f64::NAN).is_nan());
+}
+
+#[test]
+fn temperature_at_infinite_depth_and_time_is_nan() {
+    // HR-G2905: x/sqrt(t) is undefined; `.min(1.0)` used to mask the NaN as t_melt.
+    let sol = solve_two_phase(&ice_melt()).unwrap();
+    assert!(sol.temperature(f64::INFINITY, f64::INFINITY).is_nan());
+    // Either limit alone stays well defined.
+    assert_eq!(sol.temperature(f64::INFINITY, 1.0), sol.t_initial);
+    assert_eq!(sol.temperature(1.0, f64::INFINITY), sol.t_wall);
 }
 
 #[test]
@@ -455,6 +512,15 @@ fn rejects_wall_not_above_melt() {
     assert_eq!(solve_two_phase(&input), Err(StefanError::WallNotAboveMelt));
     input.t_wall = input.t_melt - 5.0;
     assert_eq!(solve_two_phase(&input), Err(StefanError::WallNotAboveMelt));
+}
+
+#[test]
+fn residual_rejects_non_finite_or_non_positive_lambda() {
+    let input = ice_melt();
+    for lambda in [f64::INFINITY, f64::NEG_INFINITY, f64::NAN, 0.0, -0.1] {
+        assert!(neumann_residual(&input, lambda).is_nan(), "lambda={lambda}");
+    }
+    assert!(neumann_residual(&input, 0.2).is_finite());
 }
 
 #[test]
