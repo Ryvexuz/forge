@@ -113,7 +113,7 @@ fn assert_invariants(mask: &[bool], out: &Labels) {
     for (&fg, &lbl) in mask.iter().zip(out.labels.iter()) {
         if fg {
             fg_count += 1;
-            assert!(lbl >= 1 && lbl <= out.count, "invalid fg label {lbl}");
+            assert!((1..=out.count).contains(&lbl), "invalid fg label {lbl}");
             // First-occurrence order invariant: first time a new label appears
             // in raster scan order it must equal max_seen + 1.
             if lbl > max_seen {
@@ -137,10 +137,12 @@ fn assert_invariants(mask: &[bool], out: &Labels) {
     for (i, r) in regions.iter().enumerate() {
         assert_eq!(r.label, (i + 1) as u32);
         assert!(r.area >= 1);
-        assert!(r.min_x <= r.max_x && r.max_x < out.width);
-        assert!(r.min_y <= r.max_y && r.max_y < out.height);
-        assert!(r.centroid.0 >= r.min_x as f64 && r.centroid.0 <= r.max_x as f64);
-        assert!(r.centroid.1 >= r.min_y as f64 && r.centroid.1 <= r.max_y as f64);
+        assert!(r.min_x <= r.max_x);
+        assert!(r.max_x < out.width);
+        assert!(r.min_y <= r.max_y);
+        assert!(r.max_y < out.height);
+        assert!((r.min_x as f64..=r.max_x as f64).contains(&r.centroid.0));
+        assert!((r.min_y as f64..=r.max_y as f64).contains(&r.centroid.1));
         total_area += r.area;
 
         // Verify bounding box contains all pixels of this region and is tight.
@@ -155,8 +157,8 @@ fn assert_invariants(mask: &[bool], out: &Labels) {
         for y in 0..out.height {
             for x in 0..out.width {
                 if out.labels[y * out.width + x] == r.label {
-                    assert!(x >= r.min_x && x <= r.max_x);
-                    assert!(y >= r.min_y && y <= r.max_y);
+                    assert!((r.min_x..=r.max_x).contains(&x));
+                    assert!((r.min_y..=r.max_y).contains(&y));
                     hit_min_x |= x == r.min_x;
                     hit_max_x |= x == r.max_x;
                     hit_min_y |= y == r.min_y;
