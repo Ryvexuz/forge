@@ -6,6 +6,7 @@
 pub mod config;
 pub mod fragment_distribution;
 pub mod handoff;
+pub mod impact_impulse;
 pub mod joints;
 pub mod mass_props;
 pub mod settle;
