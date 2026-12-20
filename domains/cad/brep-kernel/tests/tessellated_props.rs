@@ -582,6 +582,38 @@ fn rotated_box_preserves_principal_moments() {
 }
 
 #[test]
+fn rotated_box_principal_frame_survives_extreme_density_scales() {
+    // Inertia entries beyond sqrt(f64::MAX) or below sqrt(f64::MIN_POSITIVE) used to
+    // overflow/underflow the Jacobi convergence norms and return the unrotated diagonal.
+    let dims = [3.0, 1.0, 2.0];
+    let base = boxed([-1.5, -0.5, -1.0], [1.5, 0.5, 1.0]);
+    let r = rotation([1.0, 2.0, 3.0], 0.7);
+    let moved = translate(&rotate(&base, &r), [4.0, -2.0, 9.0]);
+    let long_axis = apply(&r, [1.0, 0.0, 0.0]);
+    let mid_axis = apply(&r, [0.0, 0.0, 1.0]);
+    let short_axis = apply(&r, [0.0, 1.0, 0.0]);
+    for density in [1e160, 1e-165] {
+        let p = props(&moved, density);
+        let off_diag = p.inertia_centroid[0][1].abs()
+            + p.inertia_centroid[0][2].abs()
+            + p.inertia_centroid[1][2].abs();
+        assert!(off_diag > 0.0, "rotated box must have products of inertia");
+        let expected = box_inertia(p.mass, dims);
+        // Relative checks: `assert_close` has an absolute floor of 1.0, which would make
+        // the tiny-density moments pass vacuously.
+        assert!(rel_err(p.mass, 6.0 * density) < 1e-13);
+        for (k, idx) in [0usize, 2, 1].into_iter().enumerate() {
+            let err = rel_err(p.principal_moments[k], expected[idx][idx]);
+            assert!(err < 1e-12, "density {density} moment {k} rel err {err}");
+        }
+        assert_close(dot(p.principal_axes[0], long_axis).abs(), 1.0, 1e-12);
+        assert_close(dot(p.principal_axes[1], mid_axis).abs(), 1.0, 1e-12);
+        assert_close(dot(p.principal_axes[2], short_axis).abs(), 1.0, 1e-12);
+        assert_frame_valid(&p);
+    }
+}
+
+#[test]
 fn principal_moments_satisfy_triangle_inequality() {
     let blob = uv_sphere(24, 12, |t, f| 1.0 + 0.3 * (3.0 * t).sin() * (2.0 * f).cos());
     let shapes = [

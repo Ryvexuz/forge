@@ -471,9 +471,18 @@ fn principal_frame(m: &[[f64; 3]; 3]) -> ([f64; 3], [[f64; 3]; 3]) {
 
 /// Cyclic Jacobi eigen solver for a symmetric 3x3 matrix. Returns eigenvalues and the
 /// eigenvector matrix whose columns are the eigenvectors.
+///
+/// The matrix is normalised by its largest absolute entry before the sweeps so that the
+/// squared norms and `2 * apq` can neither overflow nor underflow for any finite input
+/// (entries near `sqrt(f64::MAX)` or `sqrt(f64::MIN_POSITIVE)` would otherwise make the
+/// convergence test pass on sweep 0 and return the unrotated diagonal).
 fn jacobi_eigen(m: &[[f64; 3]; 3]) -> ([f64; 3], [[f64; 3]; 3]) {
-    let mut a = *m;
     let mut v = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+    let scale = m.iter().flatten().map(|x| x.abs()).fold(0.0_f64, f64::max);
+    if scale == 0.0 || !scale.is_finite() {
+        return ([m[0][0], m[1][1], m[2][2]], v);
+    }
+    let mut a = m.map(|row| row.map(|x| x / scale));
     let frob2: f64 = a.iter().flatten().map(|x| x * x).sum();
     for _ in 0..MAX_JACOBI_SWEEPS {
         let off = a[0][1] * a[0][1] + a[0][2] * a[0][2] + a[1][2] * a[1][2];
@@ -511,7 +520,7 @@ fn jacobi_eigen(m: &[[f64; 3]; 3]) -> ([f64; 3], [[f64; 3]; 3]) {
             }
         }
     }
-    ([a[0][0], a[1][1], a[2][2]], v)
+    ([a[0][0] * scale, a[1][1] * scale, a[2][2] * scale], v)
 }
 
 fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
