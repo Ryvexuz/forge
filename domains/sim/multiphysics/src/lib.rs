@@ -10,6 +10,7 @@ pub mod solver;
 mod thermal_box;
 pub mod thermal_network;
 mod thermo_elastic;
+pub mod view_factor;
 
 pub use joule::{
     CurrentFluxFace, ElectricalMaterial, ElectricalSolution, JouleCouplingOptions,
