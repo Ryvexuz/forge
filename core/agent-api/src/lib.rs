@@ -1,5 +1,6 @@
 //! Public sandboxed agent automation API & text-brief level builder (`core/agent-api`, Node 5.3).
 
+pub mod asset_gen;
 pub mod brief_exec;
 pub mod capabilities;
 pub mod glob_match;
