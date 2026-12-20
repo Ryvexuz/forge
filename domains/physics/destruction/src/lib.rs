@@ -7,4 +7,5 @@ pub mod config;
 pub mod handoff;
 pub mod joints;
 pub mod settle;
+pub mod support_graph;
 pub mod voronoi;
