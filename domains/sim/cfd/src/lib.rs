@@ -14,6 +14,7 @@ pub mod solver;
 pub mod thermal;
 pub mod turbulent;
 pub mod wall;
+pub mod weno5;
 
 pub use buoyancy::{BoussinesqConfig, BuoyantFlow};
 pub use cavity::{CavityReport, measure_cavity};
