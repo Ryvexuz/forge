@@ -14,6 +14,7 @@ pub mod env;
 pub mod hair;
 pub mod hash;
 pub mod integrator;
+pub mod low_discrepancy;
 pub mod material;
 pub mod math;
 pub mod parity;
