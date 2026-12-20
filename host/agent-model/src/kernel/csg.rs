@@ -445,7 +445,7 @@ pub fn boolean(a: &Mesh, b: &Mesh, kind: BoolKind) -> Result<Mesh, ModelError> {
 }
 
 /// Localized BSP boolean: only the `active` triangles of each operand are clipped, against BSP
-/// trees of the full operands, reproducing [`boolean`]'s clip sequence polygon by polygon. An
+/// trees of the full (unclipped) operands, with [`boolean`]'s keep rules per operation. An
 /// active triangle none of whose fragments was removed is emitted as the original triangle
 /// (fragments merged back). `fixed` (the kept far triangles, already oriented) pass through
 /// verbatim; the call fails closed when a seam would split one of their edges or the result is
@@ -532,7 +532,11 @@ pub(super) fn boolean_local(
     assemble(fixed, polys, kind.name())
 }
 
-/// True when a referenced point at index `>= first_new` lies strictly inside a fixed edge.
+/// True when a referenced point at index `>= first_new` lies strictly inside a fixed edge, or
+/// when that cannot be certified: points are projected onto the unit edge direction (no squared
+/// lengths, which overflow for huge finite coordinates), and a non-finite length or projection,
+/// or an edge whose coordinates are too large for [`WELD`] to exceed their rounding, counts as a
+/// hit so the caller fails closed.
 fn fixed_edge_hit(pts: &[P], first_new: usize, fixed: &[[usize; 3]]) -> bool {
     let mut new: Vec<usize> = (first_new..pts.len()).collect();
     if new.is_empty() {
@@ -543,11 +547,19 @@ fn fixed_edge_hit(pts: &[P], first_new: usize, fixed: &[[usize; 3]]) -> bool {
     for t in fixed {
         for k in 0..3 {
             let (a, b) = (pts[t[k]], pts[t[(k + 1) % 3]]);
+            let mag = a.iter().chain(&b).fold(0.0_f64, |m, c| m.max(c.abs()));
+            if mag * 64.0 * f64::EPSILON > WELD || mag.is_nan() {
+                return true;
+            }
             let d = sub(b, a);
             let len = norm(d);
+            if !len.is_finite() {
+                return true;
+            }
             if len <= WELD {
                 continue;
             }
+            let u = scale(d, 1.0 / len);
             let (lo, hi) = (a[0].min(b[0]) - WELD, a[0].max(b[0]) + WELD);
             let start = xs.partition_point(|&x| x < lo);
             for &v in &new[start..] {
@@ -555,11 +567,15 @@ fn fixed_edge_hit(pts: &[P], first_new: usize, fixed: &[[usize; 3]]) -> bool {
                     break;
                 }
                 let r = sub(pts[v], a);
-                let s = dot(r, d) / (len * len);
-                if s * len <= WELD || (1.0 - s) * len <= WELD {
+                let s = dot(r, u);
+                if !s.is_finite() {
+                    return true;
+                }
+                if s <= WELD || len - s <= WELD {
                     continue;
                 }
-                if norm(sub(r, scale(d, s))) <= WELD {
+                let off = norm(sub(r, scale(u, s)));
+                if off <= WELD || off.is_nan() {
                     return true;
                 }
             }
@@ -607,6 +623,32 @@ impl Welder {
         self.cells.entry(k).or_default().push(i);
         i
     }
+}
+
+/// Splits a repaired loop at repeated vertices into simple loops, dropping pieces with fewer
+/// than three vertices. A loop repeats a vertex when one of its own vertices lies within
+/// [`WELD`] of one of its edges (a sliver thinner than the weld tolerance): T-junction repair
+/// inserts it into that edge, and the two-vertex pieces it leaves are the collapsed sliver. The
+/// neighbours carry the inserted vertex too, so dropping the pieces keeps the surface closed.
+fn simple_loops(ids: Vec<usize>) -> Vec<Vec<usize>> {
+    let mut out = Vec::new();
+    let mut stack: Vec<usize> = Vec::with_capacity(ids.len());
+    for v in ids {
+        if let Some(j) = stack.iter().position(|&u| u == v) {
+            let piece = stack.split_off(j + 1);
+            if piece.len() >= 2 {
+                let mut sub = Vec::with_capacity(piece.len() + 1);
+                sub.push(v);
+                sub.extend(piece);
+                out.push(sub);
+            }
+        } else {
+            stack.push(v);
+        }
+    }
+    out.push(stack);
+    out.retain(|l| l.len() >= 3);
+    out
 }
 
 fn polygons_to_mesh(polys: Vec<Poly>, op: &str) -> Result<Mesh, ModelError> {
@@ -691,7 +733,9 @@ fn assemble(fixed: &[[P; 3]], polys: Vec<Poly>, op: &str) -> Result<Mesh, ModelE
             on_edge.sort_by(|x, y| x.0.total_cmp(&y.0).then(x.1.cmp(&y.1)));
             out.extend(on_edge.into_iter().map(|(_, v)| v));
         }
-        repaired.push((out, plane));
+        for sub in simple_loops(out) {
+            repaired.push((sub, plane));
+        }
     }
     if !fixed_ids.is_empty() && fixed_edge_hit(&pts, fixed_points, &fixed_ids) {
         return Err(ModelError::new(
@@ -774,6 +818,74 @@ mod tests {
 
     fn vol(m: &Mesh) -> f64 {
         stats(m).volume_mm3
+    }
+
+    #[test]
+    fn sliver_loops_split_at_repeated_vertices() {
+        // [a, b, c, b]: b was inserted into its own edge c -> a, the sliver collapses.
+        assert!(simple_loops(vec![0, 1, 2, 1]).is_empty());
+        // A quad whose vertex 3 also lands on edge 1 -> 2: a triangle survives.
+        assert_eq!(simple_loops(vec![0, 1, 3, 2, 3]), vec![vec![0, 1, 3]]);
+        assert_eq!(simple_loops(vec![4, 5, 6]), vec![vec![4, 5, 6]]);
+    }
+
+    #[test]
+    fn fixed_edge_hit_detects_seam_points_and_fails_closed_on_huge_edges() {
+        // A fixed edge along x, a new point at its middle and another off it.
+        let pts = [
+            [0.0; 3],
+            [10.0, 0.0, 0.0],
+            [0.0, 10.0, 0.0],
+            [5.0, 0.0, 0.0],
+        ];
+        assert!(fixed_edge_hit(&pts, 3, &[[0, 1, 2]]));
+        let off = [
+            [0.0; 3],
+            [10.0, 0.0, 0.0],
+            [0.0, 10.0, 0.0],
+            [5.0, 1e-3, 0.0],
+        ];
+        assert!(!fixed_edge_hit(&off, 3, &[[0, 1, 2]]));
+        let end = [
+            [0.0; 3],
+            [10.0, 0.0, 0.0],
+            [0.0, 10.0, 0.0],
+            [10.0, 0.0, 0.0],
+        ];
+        assert!(
+            !fixed_edge_hit(&end, 3, &[[0, 1, 2]]),
+            "endpoints are not inside"
+        );
+        // At 1e200 the squared length overflows; the guard must still report the hit.
+        let huge = [
+            [0.0; 3],
+            [1e200, 0.0, 0.0],
+            [0.0, 1e200, 0.0],
+            [5e199, 0.0, 0.0],
+        ];
+        assert!(fixed_edge_hit(&huge, 3, &[[0, 1, 2]]));
+        let inf = [
+            [0.0; 3],
+            [1.7e308, 0.0, 0.0],
+            [-1.7e308, 1.0, 0.0],
+            [1.0, 1.0, 1.0],
+        ];
+        assert!(fixed_edge_hit(&inf, 3, &[[0, 1, 2]]));
+    }
+
+    #[test]
+    fn assemble_refuses_a_seam_point_on_a_fixed_edge() {
+        // Fixed triangle (0,0,0) (10,0,0) (0,10,0); the polygon below it puts a vertex at
+        // (5, 0, 0), strictly inside the fixed edge, so the localized result must fail closed.
+        let fixed = [[[0.0; 3], [10.0, 0.0, 0.0], [0.0, 10.0, 0.0]]];
+        let plane = Plane::from_points([0.0; 3], [5.0, 0.0, 0.0], [5.0, -5.0, 0.0]).unwrap();
+        let poly = Poly {
+            v: vec![[0.0; 3], [5.0, -5.0, 0.0], [5.0, 0.0, 0.0]],
+            plane,
+            src: 0,
+        };
+        let e = assemble(&fixed, vec![poly], "union").unwrap_err();
+        assert!(e.message.contains("would split a preserved edge"), "{e}");
     }
 
     #[test]

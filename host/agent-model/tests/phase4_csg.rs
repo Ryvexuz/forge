@@ -294,6 +294,44 @@ fn overlapping_boxes_without_surface_contact_are_nested() {
     assert!(boolean_localized(&frame, &inner, BoolKind::Intersect).is_err());
 }
 
+#[test]
+fn nested_solid_with_an_existing_cavity() {
+    let big = box_mesh([0.0; 3], [20.0; 3]).unwrap();
+    let small = box_mesh([5.0; 3], [5.0; 3]).unwrap();
+    let (hollow, _) = local(&big, &small, BoolKind::Cut);
+    assert!(close(vol(&hollow), 7875.0, 1e-9));
+    let outer = box_mesh([-10.0; 3], [40.0; 3]).unwrap();
+    // Cutting the hollow box out of a bigger one leaves a 20 mm cavity with the small box as an
+    // island inside it: three shells, every far component kept or dropped whole.
+    let (c, st) = local(&outer, &hollow, BoolKind::Cut);
+    assert_eq!(st.path, CsgPath::Nested, "{st:?}");
+    assert_eq!((st.a_far_kept, st.b_far_kept), (12, 24), "{st:?}");
+    assert!(c.is_watertight());
+    assert!(
+        close(vol(&c), 64_000.0 - 8000.0 + 125.0, 1e-9),
+        "{}",
+        vol(&c)
+    );
+    assert_eq!(stats(&c).euler, 6, "outer shell, cavity shell, island");
+    let (u, st) = local(&outer, &hollow, BoolKind::Union);
+    assert_eq!((st.path, st.b_far_dropped), (CsgPath::Nested, 24));
+    assert_eq!(tri_keys(&u), tri_keys(&outer));
+    let (i, st) = local(&outer, &hollow, BoolKind::Intersect);
+    assert_eq!((st.path, st.a_far_dropped), (CsgPath::Nested, 12));
+    assert_eq!(
+        tri_keys(&i),
+        tri_keys(&hollow),
+        "intersect is the hollow box"
+    );
+    assert!(close(vol(&i), 7875.0, 1e-9));
+    // The full boolean agrees.
+    assert!(close(
+        vol(&boolean_full(&outer, &hollow, BoolKind::Cut).unwrap()),
+        vol(&c),
+        1e-9
+    ));
+}
+
 // ---------------------------------------------------------------------------------------------
 // Localized booleans on a high-poly plate
 
@@ -528,16 +566,9 @@ fn grazing_sphere_cut_and_tangent_cylinder() {
     assert!(close(vol(&i), removed, 1e-6));
     assert_far_verbatim(&a, &c, bbox(&s), 2.6, false);
 
-    // A sphere resting on the top face: its lowest vertex lies exactly on z = 5. The localized
-    // BSP keeps the two shells apart (point contact), so the union is closed with both volumes.
-    let rest = sphere_mesh([50.3, 50.7, 9.0], 4.0).unwrap();
-    assert_eq!(bbox(&rest).0[2], 5.0);
-    let (u, st) = local(&a, &rest, BoolKind::Union);
-    assert_eq!(st.path, CsgPath::LocalBsp, "{st:?}");
-    closed_and_printable(&u);
-    assert!(close(vol(&u), 50_000.0 + vol(&rest), 1e-6), "{}", vol(&u));
-    assert_eq!(stats(&u).euler, 4, "two shells touching at a point");
-    assert_far_verbatim(&a, &u, bbox(&rest), 2.6, false);
+    // A sphere resting on the top face touches it at one point (zero-volume contact); the
+    // point-contact rule must not depend on the plate triangulation under it.
+    sphere_point_contact_is_triangulation_independent(&a);
 
     // A horizontal cylinder whose side just touches the top face along a line: no overlap.
     let tangent = {
@@ -561,6 +592,74 @@ fn grazing_sphere_cut_and_tangent_cylinder() {
         }
         Err(e) => assert_eq!(e.code, ErrorCode::KernelError),
     }
+}
+
+/// A sphere resting on the plate's top face with its lowest vertex on a face interior, on a grid
+/// edge and on a grid vertex: union is refused in all three (the shells would touch at a point),
+/// cut leaves the plate and intersect is empty, the same way each time.
+fn sphere_point_contact_is_triangulation_independent(a: &Mesh) {
+    // The plate's top grid has a 2.5 mm pitch: (50, 50) is a vertex, (50, 51.25) is on an edge.
+    for (place, c) in [
+        ("face interior", [50.3, 50.7]),
+        ("edge", [50.0, 51.25]),
+        ("vertex", [50.0, 50.0]),
+    ] {
+        let rest = sphere_mesh([c[0], c[1], 9.0], 4.0).unwrap();
+        assert_eq!(bbox(&rest).0[2], 5.0, "{place}");
+        let e = boolean_localized(a, &rest, BoolKind::Union)
+            .map(|(_, st)| st)
+            .expect_err(place);
+        assert_eq!(e.code, ErrorCode::KernelError, "{place}: {e}");
+        assert!(
+            e.hint.as_deref().is_some_and(|h| h.contains("at a point")),
+            "{place}: {e}"
+        );
+        let (c, st) = local(a, &rest, BoolKind::Cut);
+        assert!(st.a_far_kept > 6000, "{place}: {st:?}");
+        closed_and_printable(&c);
+        assert!(close(vol(&c), 50_000.0, 1e-6), "{place}: {}", vol(&c));
+        assert_eq!(stats(&c).euler, 2, "{place}: one shell");
+        assert!(
+            boolean_localized(a, &rest, BoolKind::Intersect).is_err(),
+            "{place}"
+        );
+        // The full boolean follows the same rule.
+        assert!(boolean_full(a, &rest, BoolKind::Union).is_err(), "{place}");
+    }
+}
+
+#[test]
+fn high_poly_edge_touching_boxes_fail_closed_on_the_local_path() {
+    let a = grid_box([0.0; 3], [10.0; 3], [8, 8, 8]);
+    let b = grid_box([10.0, 10.0, 0.0], [10.0; 3], [8, 8, 8]);
+    let e = boolean_localized(&a, &b, BoolKind::Union).unwrap_err();
+    assert_eq!(e.code, ErrorCode::KernelError, "{e}");
+    assert!(boolean_localized(&a, &b, BoolKind::Intersect).is_err());
+    // Cut leaves A: only the triangles along the shared edge are active.
+    let (c, st) = local(&a, &b, BoolKind::Cut);
+    assert!(
+        matches!(st.path, CsgPath::LocalExact | CsgPath::LocalBsp),
+        "{st:?}"
+    );
+    assert!(st.a_far_kept > 0 && st.a_active < st.a_triangles, "{st:?}");
+    assert_eq!(
+        st.a_active + st.a_far_kept + st.a_far_dropped,
+        st.a_triangles
+    );
+    closed_and_printable(&c);
+    assert!(close(vol(&c), 1000.0, 1e-9), "{}", vol(&c));
+    assert_far_verbatim(&a, &c, bbox(&b), 1.3, false);
+    // A box resting edge-on high-poly plate face: the local BSP keeps the plate far triangles.
+    let p = plate();
+    let bar = grid_box([40.3, 40.7, 5.0], [10.0, 10.0, 3.0], [4, 4, 2]);
+    let (u, st) = local(&p, &bar, BoolKind::Union);
+    assert!(
+        matches!(st.path, CsgPath::LocalExact | CsgPath::LocalBsp),
+        "{st:?}"
+    );
+    assert!(st.a_far_kept > 6000, "{st:?}");
+    closed_and_printable(&u);
+    assert!(close(vol(&u), 50_000.0 + 300.0, 1e-6), "{}", vol(&u));
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -681,6 +780,41 @@ fn invalid_inputs_fail_closed() {
     }
 }
 
+#[test]
+fn huge_finite_coordinates_are_not_localized() {
+    // Overlapping boxes around 1e200: squared lengths overflow there, so nothing is localized
+    // (path `Full`, every triangle active) and any result is a finite closed solid.
+    let a = grid_box([1e200; 3], [1e199; 3], [3, 3, 3]);
+    let b = grid_box([1.05e200; 3], [1e199; 3], [3, 3, 3]);
+    for kind in [BoolKind::Union, BoolKind::Cut, BoolKind::Intersect] {
+        match boolean_localized(&a, &b, kind) {
+            Ok((m, st)) => {
+                assert_eq!(st.path, CsgPath::Full, "{kind:?}");
+                assert_eq!((st.a_active, st.b_active), (a.faces.len(), b.faces.len()));
+                assert_eq!(st.a_far_kept + st.b_far_kept, 0, "{kind:?}");
+                assert!(m.is_watertight() && stats(&m).finite, "{kind:?}");
+            }
+            Err(e) => assert_eq!(e.code, ErrorCode::KernelError, "{kind:?}: {e}"),
+        }
+    }
+    // Disjoint operands at that scale still take the exact concatenation fast path.
+    let c = grid_box([-1e200; 3], [1e199; 3], [2, 2, 2]);
+    let (u, st) = local(&a, &c, BoolKind::Union);
+    assert!(st.disjoint_fast_path && u.is_watertight());
+    assert_eq!(u.faces.len(), a.faces.len() + c.faces.len());
+    // Just past the localization limit the same plate-and-hole cut runs the full boolean.
+    let shift = 2e9;
+    let p = grid_box([shift, 0.0, 0.0], [100.0, 100.0, 5.0], [10, 10, 2]);
+    let tool = cylinder_mesh([shift + 50.3, 50.7, -1.0], 4.0, 7.0).unwrap();
+    match boolean_localized(&p, &tool, BoolKind::Cut) {
+        Ok((m, st)) => {
+            assert_eq!(st.path, CsgPath::Full);
+            assert!(m.is_watertight());
+        }
+        Err(e) => assert_eq!(e.code, ErrorCode::KernelError, "{e}"),
+    }
+}
+
 // ---------------------------------------------------------------------------------------------
 // Integration through eval
 
@@ -716,14 +850,20 @@ fn eval_plate_with_holes_reaches_the_localized_path() {
         "{} vs {expected}",
         part.summary.volume_mm3
     );
-    // A flush boss on the holed plate: the coplanar contact goes through the localized BSP or
-    // the full BSP (small operands), either way a closed solid with the boss volume added.
+    // A flush boss on the holed plate: the coplanar contact is localized too (small operands
+    // take the same path order as large ones), a closed solid with the boss volume added.
     let before = part.summary.volume_mm3;
     ses.eval(
         "part = plate | union(cylinder(d=10, h=4, at=(40, 60, 6)))",
         &EvalOptions::default(),
     )
     .unwrap_or_else(|e| panic!("{e}"));
+    let st = localize::last_stats().expect("the boss union ran");
+    assert!(
+        matches!(st.path, CsgPath::LocalExact | CsgPath::LocalBsp),
+        "{st:?}"
+    );
+    assert!(st.a_far_kept > 0 && st.a_active < st.a_triangles, "{st:?}");
     let p = ses.part("part").unwrap();
     assert!(p.summary.closed && p.summary.valid);
     assert!(close(

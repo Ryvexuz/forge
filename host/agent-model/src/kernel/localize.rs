@@ -17,10 +17,12 @@
 //! order, so the exact local result is bit-identical to the full exact boolean.
 //!
 //! When the exact kernel refuses (near-coincident or tangent faces), the localized BSP path
-//! (`csg::boolean_local`) runs; below [`LOCAL_BSP_MIN_TRIANGLES`] the full BSP runs first and the
-//! localized one only rescues what it cannot close, so small chains keep their long-standing
-//! triangulation. Whenever the localized BSP cannot keep the far edges intact, the full boolean
-//! runs. Disjoint boxes and nested operands (no contact at all) never split anything.
+//! (`csg::boolean_local`) runs on every operand size; whenever it cannot keep the far edges intact
+//! the full BSP runs. Disjoint boxes and nested operands (no contact at all) never split anything.
+//!
+//! Every result that cut something must be a closed solid whose shells do not touch: shells that
+//! meet at a point or along a line (zero-volume contact) are refused with the same structured
+//! error wherever the contact lands (face interior, edge or vertex), see [`touching_shells`].
 
 use std::cell::Cell;
 
@@ -42,9 +44,11 @@ const PAD_ABS: f64 = 1e-5;
 const PAD_REL: f64 = 1e-9;
 /// Triangles at or below this area (mm^2) cannot represent a far component.
 const REP_AREA: f64 = 1e-12;
-/// Operand triangle total from which the localized BSP runs before the full BSP. Below it the
-/// full BSP costs little, and its result (the long-standing coplanar fallback) is kept.
-pub const LOCAL_BSP_MIN_TRIANGLES: usize = 2048;
+/// Coordinates beyond this magnitude (mm) are not localized: the BSP weld tolerance (1e-6 mm)
+/// is then below a few ulps and seam checks cannot be certified, so the full boolean runs.
+const LOCAL_MAX_COORD: f64 = 1e9;
+/// Distance (mm) at which two result shells count as touching: the BSP weld tolerance.
+const TOUCH: f64 = 1e-6;
 
 /// Which path produced a localized boolean.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -84,7 +88,8 @@ thread_local! {
     static LAST: Cell<Option<CsgStats>> = const { Cell::new(None) };
 }
 
-/// Stats of the last triangle boolean evaluated on this thread (for tests and diagnostics).
+/// Stats of the last triangle boolean evaluated on this thread (for tests and diagnostics);
+/// `None` when it failed.
 pub fn last_stats() -> Option<CsgStats> {
     LAST.with(Cell::get)
 }
@@ -93,19 +98,48 @@ pub(super) fn set_last(stats: CsgStats) {
     LAST.with(|c| c.set(Some(stats)));
 }
 
+pub(super) fn clear_last() {
+    LAST.with(|c| c.set(None));
+}
+
 /// The full boolean: `mesh_kernel::boolean` (exact predicates) first; when it refuses a coplanar
-/// or touching configuration, the BSP polygon CSG handles it.
+/// or touching configuration, the BSP polygon CSG handles it. Results whose shells touch are
+/// refused (see [`touching_shells`]).
 pub fn boolean_full(a: &Mesh, b: &Mesh, kind: BoolKind) -> Result<Mesh, ModelError> {
     match mesh::boolean_op(a, b, kind) {
-        Ok(m) => Ok(m),
-        Err(first) => csg::boolean(a, b, kind).map_err(|second| {
+        Ok(m) => checked(m, kind),
+        Err(first) => bsp_fallback(a, b, kind, &first),
+    }
+}
+
+/// The full BSP after the exact kernel refused with `first`.
+fn bsp_fallback(
+    a: &Mesh,
+    b: &Mesh,
+    kind: BoolKind,
+    first: &ModelError,
+) -> Result<Mesh, ModelError> {
+    csg::boolean(a, b, kind)
+        .and_then(|m| checked(m, kind))
+        .map_err(|second| {
             ModelError::new(
                 ErrorCode::KernelError,
                 format!("{}; coplanar fallback: {}", first.message, second.message),
             )
-            .with_hint(second.hint.or(first.hint).unwrap_or_default())
-        }),
+            .with_hint(second.hint.or(first.hint.clone()).unwrap_or_default())
+        })
+}
+
+/// `m` unless two of its shells touch.
+fn checked(m: Mesh, kind: BoolKind) -> Result<Mesh, ModelError> {
+    if touching_shells(&m) {
+        return Err(ModelError::new(
+            ErrorCode::KernelError,
+            format!("{}: result shells touch with zero volume", kind.name()),
+        )
+        .with_hint("operands that touch only along an edge or at a point give non-manifold results; overlap them"));
     }
+    Ok(m)
 }
 
 /// Contact padding (mm) for operands whose coordinates reach `max_abs`.
@@ -239,16 +273,24 @@ fn far_components(m: &Mesh, active: &[bool]) -> (Vec<Option<usize>>, usize) {
     (comp, count)
 }
 
+/// Triangle area, overflow-safe: the cross product is taken of edge vectors scaled to unit
+/// magnitude, so huge finite coordinates give a finite (or `+inf`, never NaN) area.
 fn area(pts: &[P], t: [usize; 3]) -> f64 {
     let (a, b, c) = (pts[t[0]], pts[t[1]], pts[t[2]]);
     let u = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
     let v = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
+    let su = u.iter().fold(0.0_f64, |m, x| m.max(x.abs()));
+    let sv = v.iter().fold(0.0_f64, |m, x| m.max(x.abs()));
+    if !(su > 0.0 && sv > 0.0) {
+        return 0.0;
+    }
+    let (u, v) = (u.map(|x| x / su), v.map(|x| x / sv));
     let n = [
         u[1] * v[2] - u[2] * v[1],
         u[2] * v[0] - u[0] * v[2],
         u[0] * v[1] - u[1] * v[0],
     ];
-    0.5 * (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt()
+    0.5 * (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt() * su * sv
 }
 
 /// Inside/outside of each far component against `solid`, by one representative per component
@@ -435,7 +477,9 @@ fn local_exact(
     let sides_a = classify_regions(&split_a, &seams_a, b);
     let sides_b = classify_regions(&split_b, &seams_b, a);
     // Emit in `mesh_kernel::boolean`'s order (each operand's faces in order, the pieces of a
-    // split face in place of it), so results match the full exact boolean bit for bit.
+    // split face in place of it), so results match the full exact boolean bit for bit. The split
+    // keeps each face's pieces contiguous and in face order; their areas mark where a face ends.
+    // Ordering only affects triangle order, never geometry: every piece is emitted exactly once.
     let mut out = Out::default();
     for (part, split, sides, subs, is_a) in [
         (pa, &split_a, sides_a, &fa, true),
@@ -461,13 +505,19 @@ fn local_exact(
                 out.tri(t.map(|i| part.pts[i]));
                 far.next();
             }
-            // Pieces of face `g` tile it: take them until their area covers it.
-            let target = area(&part.pts, part.tris[g]) * (1.0 - 1e-9);
+            // Pieces of face `g` tile it: take them until their area covers it, but never a piece
+            // that would overshoot it (that one starts the next face).
+            let whole = area(&part.pts, part.tris[g]);
+            let (lo, hi) = (whole * (1.0 - 1e-9), whole * (1.0 + 1e-6) + REP_AREA);
             let mut acc = 0.0;
             let mut first = true;
-            while k < faces.len() && (first || acc < target) {
+            while k < faces.len() {
+                let a = area(&v, faces[k]);
+                if !first && (acc >= lo || acc + a > hi) {
+                    break;
+                }
                 first = false;
-                acc += area(&v, faces[k]);
+                acc += a;
                 piece(k, &mut out);
                 k += 1;
             }
@@ -481,6 +531,44 @@ fn local_exact(
         }
     }
     out.finish(kind)
+}
+
+/// One operand's points, triangles and active flags.
+type Operand = (Vec<P>, Vec<[usize; 3]>, Vec<bool>);
+
+/// Both operands' partitions: far components classified against the other solid and kept
+/// (with the boolean's winding) or dropped. `None` when a component cannot be classified.
+fn far_parts(a: &Mesh, b: &Mesh, kind: BoolKind, ops: [Operand; 2]) -> Option<(Part, Part)> {
+    let [(pa, ta, active_a), (pb, tb, active_b)] = ops;
+    let mut parts = Vec::with_capacity(2);
+    for (mesh, pts, tris, active, solid, is_a) in [
+        (a, pa, ta, active_a, b, true),
+        (b, pb, tb, active_b, a, false),
+    ] {
+        let (comp, count) = far_components(mesh, &active);
+        let inside = classify_far(&pts, &tris, &comp, count, solid)?;
+        let mut far = Vec::new();
+        let mut far_dropped = 0;
+        for (f, c) in comp.iter().enumerate() {
+            let Some(c) = *c else { continue };
+            match keep_far(kind, is_a, inside[c]) {
+                Some(rev) => {
+                    let t = tris[f];
+                    far.push((f, if rev { [t[0], t[2], t[1]] } else { t }));
+                }
+                None => far_dropped += 1,
+            }
+        }
+        parts.push(Part {
+            pts,
+            tris,
+            active,
+            far,
+            far_dropped,
+        });
+    }
+    let part_b = parts.pop()?;
+    Some((parts.pop()?, part_b))
 }
 
 /// Localized boolean with stats. Disjoint and nested operands never split anything; otherwise
@@ -504,9 +592,15 @@ pub fn boolean_localized(
         b_triangles: tb.len(),
         ..CsgStats::default()
     };
+    // Stats of the full boolean: every triangle active, nothing far.
+    let full_st = CsgStats {
+        a_active: st.a_triangles,
+        b_active: st.b_triangles,
+        ..st
+    };
     let full = |st: CsgStats| boolean_full(a, b, kind).map(|m| (m, st));
     if !a.is_watertight() || !b.is_watertight() {
-        return full(st);
+        return full(full_st);
     }
     let (amin, amax) = bounds(&pa, &ta);
     let (bmin, bmax) = bounds(&pb, &tb);
@@ -518,7 +612,7 @@ pub fn boolean_localized(
     let extents_ok =
         (0..3).all(|k| (amax[k] - amin[k]).is_finite() && (bmax[k] - bmin[k]).is_finite());
     if !pad.is_finite() || !extents_ok || !(max_abs + 4.0 * pad).is_finite() {
-        return full(st);
+        return full(full_st);
     }
     if (0..3).any(|k| amin[k] > bmax[k] + pad || bmin[k] > amax[k] + pad) {
         st.path = CsgPath::Disjoint;
@@ -544,6 +638,11 @@ pub fn boolean_localized(
         };
         return Ok((m, st));
     }
+    // Concatenation is exact at any finite scale; cutting is not localized beyond
+    // `LOCAL_MAX_COORD`, where seam checks lose their precision.
+    if max_abs > LOCAL_MAX_COORD {
+        return full(full_st);
+    }
     let window = (
         std::array::from_fn(|k| amin[k].max(bmin[k]) - pad),
         std::array::from_fn(|k| amax[k].min(bmax[k]) + pad),
@@ -560,40 +659,11 @@ pub fn boolean_localized(
     st.a_active = active_a.iter().filter(|&&x| x).count();
     st.b_active = active_b.iter().filter(|&&x| x).count();
     if !pairs.is_empty() && st.a_active == ta.len() && st.b_active == tb.len() {
-        return full(st);
+        return full(full_st);
     }
-    let mut parts = Vec::with_capacity(2);
-    for (mesh, pts, tris, active, solid, is_a) in [
-        (a, pa, ta, active_a, b, true),
-        (b, pb, tb, active_b, a, false),
-    ] {
-        let (comp, count) = far_components(mesh, &active);
-        let Some(inside) = classify_far(&pts, &tris, &comp, count, solid) else {
-            return full(st);
-        };
-        let mut far = Vec::new();
-        let mut far_dropped = 0;
-        for (f, c) in comp.iter().enumerate() {
-            let Some(c) = *c else { continue };
-            match keep_far(kind, is_a, inside[c]) {
-                Some(rev) => {
-                    let t = tris[f];
-                    far.push((f, if rev { [t[0], t[2], t[1]] } else { t }));
-                }
-                None => far_dropped += 1,
-            }
-        }
-        parts.push(Part {
-            pts,
-            tris,
-            active,
-            far,
-            far_dropped,
-        });
-    }
-    let (part_b, part_a) = (parts.pop(), parts.pop());
-    let (Some(part_a), Some(part_b)) = (part_a, part_b) else {
-        return full(st);
+    let Some((part_a, part_b)) = far_parts(a, b, kind, [(pa, ta, active_a), (pb, tb, active_b)])
+    else {
+        return full(full_st);
     };
     st.a_far_kept = part_a.far.len();
     st.b_far_kept = part_b.far.len();
@@ -607,35 +677,293 @@ pub fn boolean_localized(
         }
         return out.finish(kind).map(|m| (m, st));
     }
-    if let Ok(m) = local_exact(a, b, &part_a, &part_b, &pairs, kind) {
-        st.path = CsgPath::LocalExact;
-        return Ok((m, st));
-    }
+    // The exact local boolean reproduces the full exact one, so when it refuses, the full exact
+    // kernel would too: the localized BSP runs next, then (once) the full BSP.
+    let first = match local_exact(a, b, &part_a, &part_b, &pairs, kind) {
+        Ok(m) => {
+            st.path = CsgPath::LocalExact;
+            return checked(m, kind).map(|m| (m, st));
+        }
+        Err(e) => e,
+    };
     let fixed: Vec<[P; 3]> = [&part_a, &part_b]
         .iter()
         .flat_map(|p| p.far.iter().map(|(_, t)| t.map(|i| p.pts[i])))
         .collect();
-    let local_bsp = || csg::boolean_local(a, b, kind, [&part_a.active, &part_b.active], &fixed);
-    let mut full_st = st;
-    full_st.path = CsgPath::Full;
-    full_st.a_active = st.a_triangles;
-    full_st.b_active = st.b_triangles;
-    full_st.a_far_kept = 0;
-    full_st.b_far_kept = 0;
-    full_st.a_far_dropped = 0;
-    full_st.b_far_dropped = 0;
     st.path = CsgPath::LocalBsp;
-    if st.a_triangles + st.b_triangles < LOCAL_BSP_MIN_TRIANGLES {
-        // Small operands: the full BSP is cheap, so it runs first and the localized BSP only
-        // rescues configurations it cannot close.
-        match boolean_full(a, b, kind) {
-            Ok(m) => Ok((m, full_st)),
-            Err(e) => local_bsp().map(|m| (m, st)).map_err(|_| e),
+    match csg::boolean_local(a, b, kind, [&part_a.active, &part_b.active], &fixed) {
+        // A touching result is a property of the operands, not of the localization: no retry.
+        Ok(m) => checked(m, kind).map(|m| (m, st)),
+        Err(_) => bsp_fallback(a, b, kind, &first).map(|m| (m, full_st)),
+    }
+}
+
+/// True when two edge-connected shells of `m` come within [`TOUCH`] of each other (a vertex on
+/// a face or edge of the other shell, or two edges meeting), or when that cannot be decided
+/// (non-finite distances): the solid would be pinched at a point or along a line. A single
+/// shell, or shells apart (a cavity, separate bodies), passes.
+pub(super) fn touching_shells(m: &Mesh) -> bool {
+    let (comp, count) = far_components(m, &vec![false; m.faces.len()]);
+    if count < 2 {
+        return false;
+    }
+    let pts: Vec<P> = m.vertices.iter().map(|p| [p.x, p.y, p.z]).collect();
+    let tris = m.to_triangles().1;
+    let mut items: Vec<((P, P), usize, usize)> = tris
+        .iter()
+        .enumerate()
+        .map(|(f, &t)| (tri_box(&pts, t, TOUCH), comp[f].unwrap_or(0), f))
+        .collect();
+    items.sort_by(|x, y| x.0.0[0].total_cmp(&y.0.0[0]).then(x.2.cmp(&y.2)));
+    let mut open: Vec<usize> = Vec::new();
+    for idx in 0..items.len() {
+        let (bx, c, f) = items[idx];
+        open.retain(|&j| items[j].0.1[0] >= bx.0[0]);
+        for &j in &open {
+            let (by, cj, g) = items[j];
+            if cj != c && boxes_meet(&bx, &by) {
+                let d = tri_distance(tris[f].map(|i| pts[i]), tris[g].map(|i| pts[i]));
+                if d <= TOUCH || d.is_nan() {
+                    return true;
+                }
+            }
         }
+        open.push(idx);
+    }
+    false
+}
+
+fn sub3(a: P, b: P) -> P {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+fn dot3(a: P, b: P) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+fn lerp(a: P, d: P, t: f64) -> P {
+    [a[0] + d[0] * t, a[1] + d[1] * t, a[2] + d[2] * t]
+}
+
+fn dist(a: P, b: P) -> f64 {
+    let d = sub3(a, b);
+    dot3(d, d).sqrt()
+}
+
+/// Closest point of triangle `t` to `p` (Voronoi-region walk).
+fn closest_on_triangle(p: P, t: [P; 3]) -> P {
+    let [a, b, c] = t;
+    let (ab, ac, ap) = (sub3(b, a), sub3(c, a), sub3(p, a));
+    let (d1, d2) = (dot3(ab, ap), dot3(ac, ap));
+    if d1 <= 0.0 && d2 <= 0.0 {
+        return a;
+    }
+    let bp = sub3(p, b);
+    let (d3, d4) = (dot3(ab, bp), dot3(ac, bp));
+    if d3 >= 0.0 && d4 <= d3 {
+        return b;
+    }
+    let vc = d1 * d4 - d3 * d2;
+    if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
+        return lerp(a, ab, d1 / (d1 - d3));
+    }
+    let cp = sub3(p, c);
+    let (d5, d6) = (dot3(ab, cp), dot3(ac, cp));
+    if d6 >= 0.0 && d5 <= d6 {
+        return c;
+    }
+    let vb = d5 * d2 - d1 * d6;
+    if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
+        return lerp(a, ac, d2 / (d2 - d6));
+    }
+    let va = d3 * d6 - d5 * d4;
+    if va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0 {
+        return lerp(b, sub3(c, b), (d4 - d3) / ((d4 - d3) + (d5 - d6)));
+    }
+    let denom = 1.0 / (va + vb + vc);
+    let (v, w) = (vb * denom, vc * denom);
+    lerp(lerp(a, ab, v), ac, w)
+}
+
+/// Distance between segments `p0 p1` and `q0 q1`.
+fn segment_distance(p0: P, p1: P, q0: P, q1: P) -> f64 {
+    let (d1, d2, r) = (sub3(p1, p0), sub3(q1, q0), sub3(p0, q0));
+    let (a, e, f) = (dot3(d1, d1), dot3(d2, d2), dot3(d2, r));
+    let (s, t) = if a <= 0.0 && e <= 0.0 {
+        (0.0, 0.0)
+    } else if a <= 0.0 {
+        (0.0, (f / e).clamp(0.0, 1.0))
     } else {
-        match local_bsp() {
-            Ok(m) => Ok((m, st)),
-            Err(_) => full(full_st),
+        let c = dot3(d1, r);
+        if e <= 0.0 {
+            ((-c / a).clamp(0.0, 1.0), 0.0)
+        } else {
+            let b = dot3(d1, d2);
+            let denom = a * e - b * b;
+            let mut s = if denom > 0.0 {
+                ((b * f - c * e) / denom).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let mut t = (b * s + f) / e;
+            if t < 0.0 {
+                t = 0.0;
+                s = (-c / a).clamp(0.0, 1.0);
+            } else if t > 1.0 {
+                t = 1.0;
+                s = ((b - c) / a).clamp(0.0, 1.0);
+            }
+            (s, t)
         }
+    };
+    dist(lerp(p0, d1, s), lerp(q0, d2, t))
+}
+
+/// Distance between two non-crossing triangles: the least vertex-to-triangle and edge-to-edge
+/// distance (NaN propagates, so undecidable inputs never pass as apart).
+fn tri_distance(x: [P; 3], y: [P; 3]) -> f64 {
+    let mut d = f64::INFINITY;
+    let mut take = |v: f64| {
+        d = if d.is_nan() || v.is_nan() {
+            f64::NAN
+        } else {
+            d.min(v)
+        }
+    };
+    for (p, t) in x.iter().map(|&p| (p, y)).chain(y.iter().map(|&p| (p, x))) {
+        take(dist(p, closest_on_triangle(p, t)));
+    }
+    for i in 0..3 {
+        for j in 0..3 {
+            take(segment_distance(x[i], x[(i + 1) % 3], y[j], y[(j + 1) % 3]));
+        }
+    }
+    d
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Closed box with every face subdivided into `n x n` cells (two triangles each).
+    fn grid_box(origin: P, size: f64, n: usize) -> Mesh {
+        let mut index = std::collections::BTreeMap::new();
+        let mut verts = Vec::new();
+        let mut tris = Vec::new();
+        for ax in 0..3 {
+            let (u, v) = ((ax + 1) % 3, (ax + 2) % 3);
+            for side in [0, n] {
+                for i in 0..n {
+                    for j in 0..n {
+                        let mut id = |di: usize, dj: usize| {
+                            let mut l = [0; 3];
+                            (l[ax], l[u], l[v]) = (side, i + di, j + dj);
+                            *index.entry(l).or_insert_with(|| {
+                                let p: P = std::array::from_fn(|k| {
+                                    origin[k] + size * l[k] as f64 / n as f64
+                                });
+                                verts.push(Vec3::new(p[0], p[1], p[2]));
+                                verts.len() - 1
+                            })
+                        };
+                        let (a, b, c, d) = (id(0, 0), id(1, 0), id(1, 1), id(0, 1));
+                        if side == 0 {
+                            tris.extend([[a, c, b], [a, d, c]]);
+                        } else {
+                            tris.extend([[a, b, c], [a, c, d]]);
+                        }
+                    }
+                }
+            }
+        }
+        Mesh::from_triangles(verts, &tris).unwrap()
+    }
+
+    #[test]
+    fn local_bsp_refuses_high_poly_edge_contact() {
+        // Two subdivided boxes sharing only an edge: the union is pinched along that edge.
+        let a = grid_box([0.0; 3], 10.0, 8);
+        let b = grid_box([10.0, 10.0, 0.0], 10.0, 8);
+        assert!(a.is_watertight() && b.is_watertight());
+        let (pa, pb) = (points(&a).unwrap(), points(&b).unwrap());
+        let (ta, tb) = (a.to_triangles().1, b.to_triangles().1);
+        let pad = pad_for(20.0);
+        let window = (
+            [10.0 - pad, 10.0 - pad, -pad],
+            [10.0 + pad, 10.0 + pad, 10.0 + pad],
+        );
+        let pairs = contact_pairs(&pa, &ta, &pb, &tb, &window, pad);
+        assert!(!pairs.is_empty());
+        let mut contact = (vec![false; ta.len()], vec![false; tb.len()]);
+        for &(i, j) in &pairs {
+            (contact.0[i], contact.1[j]) = (true, true);
+        }
+        let active_a = ring(&ta, pa.len(), &contact.0);
+        let active_b = ring(&tb, pb.len(), &contact.1);
+        let n_active = active_a.iter().filter(|&&x| x).count();
+        assert!(n_active > 0 && n_active < ta.len());
+        let (part_a, part_b) = far_parts(
+            &a,
+            &b,
+            BoolKind::Union,
+            [(pa, ta, active_a), (pb, tb, active_b)],
+        )
+        .unwrap();
+        assert_eq!(part_a.far.len() + n_active, part_a.tris.len(), "far A kept");
+        let fixed: Vec<[P; 3]> = [&part_a, &part_b]
+            .iter()
+            .flat_map(|p| p.far.iter().map(|(_, t)| t.map(|i| p.pts[i])))
+            .collect();
+        let active = [&part_a.active[..], &part_b.active[..]];
+        let e = csg::boolean_local(&a, &b, BoolKind::Union, active, &fixed).unwrap_err();
+        assert_eq!(e.code, ErrorCode::KernelError);
+        assert!(e.message.contains("closed manifold"), "{e}");
+        // The whole boolean fails closed the same way.
+        let e = boolean_localized(&a, &b, BoolKind::Union).unwrap_err();
+        assert!(e.hint.as_deref().is_some_and(|h| h.contains("edge")), "{e}");
+    }
+
+    #[test]
+    fn shell_contact_detection() {
+        let big = super::mesh::box_mesh([0.0; 3], [10.0; 3]).unwrap();
+        let resting = super::mesh::box_mesh([3.0, 3.0, 10.0], [2.0; 3]).unwrap();
+        let apart = super::mesh::box_mesh([3.0, 3.0, 10.1], [2.0; 3]).unwrap();
+        let join = |x: &Mesh, y: &Mesh| {
+            let mut out = Out::default();
+            for m in [x, y] {
+                let (v, t) = m.to_triangles();
+                t.iter()
+                    .for_each(|t| out.tri(t.map(|i| [v[i].x, v[i].y, v[i].z])));
+            }
+            out.finish(BoolKind::Union).unwrap()
+        };
+        assert!(!touching_shells(&big));
+        assert!(touching_shells(&join(&big, &resting)), "face contact");
+        assert!(!touching_shells(&join(&big, &apart)), "0.1 mm apart");
+        // Edge-on contact without any shared vertex: a box whose edge crosses the top face.
+        let on_edge = super::mesh::box_mesh([10.0, 3.0, 10.0], [2.0; 3]).unwrap();
+        assert!(touching_shells(&join(&big, &on_edge)), "edge contact");
+        assert!(
+            tri_distance(
+                [[0.0; 3], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+                [[f64::NAN; 3]; 3]
+            )
+            .is_nan()
+        );
+    }
+
+    #[test]
+    fn area_is_overflow_safe() {
+        let pts = [
+            [0.0; 3],
+            [1e200, 0.0, 0.0],
+            [0.0, 1e200, 0.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 2.0, 0.0],
+        ];
+        assert!(area(&pts, [0, 1, 2]).is_infinite());
+        assert!(!area(&pts, [0, 1, 2]).is_nan());
+        assert!((area(&pts, [0, 3, 4]) - 1.0).abs() < 1e-15);
+        assert_eq!(area(&pts, [0, 0, 4]), 0.0);
     }
 }

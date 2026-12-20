@@ -198,6 +198,8 @@ impl Summary {
 /// components are kept or dropped wholesale, and anything it cannot localize safely runs the
 /// full boolean (`mesh_kernel::boolean`, then the BSP polygon CSG in [`csg`]).
 fn tri_boolean(a: &Mesh, b: &Mesh, kind: BoolKind) -> Result<Mesh, ModelError> {
+    // A failed boolean leaves no stats behind, so `last_stats` never reports an older one.
+    localize::clear_last();
     let (m, stats) = localize::boolean_localized(a, b, kind)?;
     localize::set_last(stats);
     // Clean-up keeps the surface: weld 1e-9 mm near-duplicates, then flip zero-area caps.
