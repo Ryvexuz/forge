@@ -1,7 +1,10 @@
 //! Integration tests for `adaptive_render::oct_normal`.
 
+use std::collections::HashSet;
 use std::error::Error;
 use std::f64::consts::PI;
+use std::fmt::Debug;
+use std::hash::Hash;
 
 use adaptive_render::oct_normal::{
     OctError, OctSnorm16, angular_error_deg, decode, decode_snorm16, encode, encode_snorm16,
@@ -629,22 +632,39 @@ fn decode_encode_interior_idempotency() {
 
 #[test]
 fn public_types_traits_and_error_display() {
+    fn assert_traits<T: Copy + Clone + PartialEq + Eq + Hash + Debug>() {}
+    assert_traits::<OctError>();
+    assert_traits::<OctSnorm16>();
+
     let e_nf = OctError::NonFinite;
     let e_zl = OctError::ZeroLength;
-    assert_eq!(e_nf, e_nf);
+    assert_eq!(e_nf, OctError::NonFinite);
+    assert_eq!(e_zl, OctError::ZeroLength);
     assert_ne!(e_nf, e_zl);
     let copied: OctError = e_nf;
-    assert_eq!(copied, e_nf.clone());
+    assert_eq!(copied, OctError::NonFinite);
     assert!(!format!("{e_nf:?}").is_empty());
     assert!(!e_nf.to_string().is_empty());
     assert!(!e_zl.to_string().is_empty());
     let _: &dyn Error = &e_nf;
     let _: &dyn Error = &e_zl;
 
+    let mut err_set = HashSet::new();
+    assert!(err_set.insert(e_nf));
+    assert!(!err_set.insert(copied));
+    assert!(err_set.insert(e_zl));
+    assert_eq!(err_set.len(), 2);
+
     let s = OctSnorm16 { x: -123, y: 456 };
     let s_copy: OctSnorm16 = s;
     assert_eq!(s, s_copy);
-    assert_eq!(s, s.clone());
+    assert_eq!(s_copy, OctSnorm16 { x: -123, y: 456 });
     assert_ne!(s, OctSnorm16 { x: 123, y: 456 });
     assert!(!format!("{s:?}").is_empty());
+
+    let mut snorm_set = HashSet::new();
+    assert!(snorm_set.insert(s));
+    assert!(!snorm_set.insert(s_copy));
+    assert!(snorm_set.insert(OctSnorm16 { x: 123, y: 456 }));
+    assert_eq!(snorm_set.len(), 2);
 }
