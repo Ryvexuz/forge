@@ -5,6 +5,7 @@ pub mod digest;
 pub mod edit;
 pub mod error;
 pub mod highlight;
+pub mod indent_detect;
 pub mod json;
 pub mod lsp;
 pub mod measurement;
