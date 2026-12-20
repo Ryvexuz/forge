@@ -403,7 +403,7 @@ impl LiveDocument {
         {
             return Err(LiveLinkError::InvalidPhysics("invalid box mass or inertia".into()));
         }
-        let rev = self.parts.get(&pid).map_or(1, |r| r.revision + 1);
+        let rev = self.next_geometry_revision(&pid);
         let mut meta = BTreeMap::new();
         let model = match geometry {
             PartGeometry::RectangularBox => "rectangular_box",
@@ -645,6 +645,12 @@ impl LiveDocument {
         self.parts.get(part_id)
     }
 
+    /// The `geometry_revision` the next CAD publication of `part_id` will carry.
+    /// Exporters stamp it into derived files before publishing, then confirm it.
+    pub fn next_geometry_revision(&self, part_id: &str) -> u64 {
+        self.parts.get(part_id).map_or(1, |r| r.revision + 1)
+    }
+
     pub fn part_count(&self) -> usize {
         self.parts.len()
     }
@@ -773,7 +779,7 @@ impl LiveDocument {
         }
         let (mesh_vertices, mesh_triangles) = profile.mesh_counts();
         let dimensions_m = profile.bounds_m();
-        let rev = self.parts.get(pid).map_or(1, |r| r.revision + 1);
+        let rev = self.next_geometry_revision(pid);
         let frame = SpatialFrame::rigid_body();
         let mut meta = BTreeMap::new();
         for (k, v) in [
