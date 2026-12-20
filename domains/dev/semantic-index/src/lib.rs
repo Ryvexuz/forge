@@ -1,6 +1,7 @@
 //! Broadsword Semantic Code Index (`groups/dev/semantic-index`, Node 3.26).
 
 pub mod cst_index;
+pub mod ident_words;
 pub mod index;
 pub mod lexer;
 pub mod line_index;
