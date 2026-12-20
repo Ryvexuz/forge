@@ -3,6 +3,7 @@
 pub mod config;
 pub mod contact_resistance;
 mod coupled;
+pub mod fin_efficiency;
 pub mod joule;
 mod msh_study;
 pub mod solver;
