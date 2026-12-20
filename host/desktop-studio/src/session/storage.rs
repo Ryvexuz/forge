@@ -67,6 +67,29 @@ impl Projects {
         Ok(())
     }
 
+    /// Save the named project. Only the open project (`current`) may be
+    /// replaced, at its observed revision. Any other existing file is refused,
+    /// even one this session opened or saved earlier.
+    pub(crate) fn save_project(
+        &self,
+        path: &Path,
+        current: Option<&Path>,
+        data: &StudioSessionData,
+    ) -> Result<(), String> {
+        prepare(path)?;
+        let path = key(path)?;
+        let is_current = current
+            .and_then(|current| key(current).ok())
+            .is_some_and(|current| current == path);
+        let expected = match self.0.borrow().get(&path) {
+            Some(digest) if is_current => Target::Matching(*digest),
+            _ => Target::Create,
+        };
+        let digest = publish(&path, data, expected)?;
+        self.remember(path, digest);
+        Ok(())
+    }
+
     /// Replace a Studio-owned slot (the F6 quicksave) whatever it holds.
     pub(crate) fn save_replacing(
         &self,
@@ -121,7 +144,7 @@ pub(super) fn publish(
                     if e.kind() == io::ErrorKind::AlreadyExists {
                         io::Error::new(
                             e.kind(),
-                            "refusing to overwrite a file this session did not open. Open it first or choose another name",
+                            "refusing to overwrite a file that is not the open project. Open it first or choose another name",
                         )
                     } else {
                         e

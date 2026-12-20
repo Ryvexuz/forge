@@ -512,6 +512,28 @@ pub(crate) fn valid_doc_name(name: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
 }
 
+/// Whether `docs` may hold `text` under `name`: a valid name, at most
+/// `MAX_DOCS` documents and `MAX_DOCS_BYTES` in total.
+pub(crate) fn check_studio_doc(
+    docs: &BTreeMap<String, String>,
+    name: &str,
+    text: &str,
+) -> Result<(), String> {
+    if !valid_doc_name(name) {
+        return Err(format!("invalid studio document name '{name}'"));
+    }
+    let others: usize = docs
+        .iter()
+        .filter(|(key, _)| key.as_str() != name)
+        .map(|(_, body)| body.len())
+        .sum();
+    if others + text.len() > MAX_DOCS_BYTES || (!docs.contains_key(name) && docs.len() >= MAX_DOCS)
+    {
+        return Err("studio documents exceed the project size limit".into());
+    }
+    Ok(())
+}
+
 impl StudioSessionData {
     /// Returns a studio document stored in this project.
     pub fn studio_doc(&self, name: &str) -> Option<&str> {
@@ -527,20 +549,7 @@ impl StudioSessionData {
 
     /// Stores a studio document. Names are lowercase `[a-z0-9_-]`, at most 48 bytes.
     pub fn set_studio_doc(&mut self, name: &str, text: String) -> Result<(), String> {
-        if !valid_doc_name(name) {
-            return Err(format!("invalid studio document name '{name}'"));
-        }
-        let others: usize = self
-            .studio_docs
-            .iter()
-            .filter(|(key, _)| key.as_str() != name)
-            .map(|(_, body)| body.len())
-            .sum();
-        if others + text.len() > MAX_DOCS_BYTES
-            || (!self.studio_docs.contains_key(name) && self.studio_docs.len() >= MAX_DOCS)
-        {
-            return Err("studio documents exceed the project size limit".into());
-        }
+        check_studio_doc(&self.studio_docs, name, &text)?;
         self.studio_docs.insert(name.to_owned(), text);
         Ok(())
     }

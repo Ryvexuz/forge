@@ -246,6 +246,37 @@ pub struct Win32Window {
     input_events: Vec<InputEvent>,
 }
 
+/// Keys while text input is captured (Dev editor, notebook, typed prompts).
+/// Printable keys arrive as text; project and quick save shortcuts stay
+/// available so Ctrl+Shift+S, Ctrl+O, Ctrl+N, F6 and F7 behave the same as
+/// outside text entry.
+fn text_capture_key(vk: usize, ctrl: bool, shift: bool) -> Option<HostEvent> {
+    Some(match vk {
+        VK_ESCAPE => HostEvent::TextEscape,
+        VK_BACK => HostEvent::TextBackspace,
+        VK_RETURN => HostEvent::TextEnter,
+        VK_UP => HostEvent::TextCursorMove(-1),
+        VK_DOWN => HostEvent::TextCursorMove(1),
+        VK_LEFT => HostEvent::TextColMove(-1),
+        VK_RIGHT => HostEvent::TextColMove(1),
+        VK_HOME => HostEvent::TextHome,
+        VK_END => HostEvent::TextEnd,
+        VK_PRIOR => HostEvent::TextCursorMove(-10),
+        VK_NEXT => HostEvent::TextCursorMove(10),
+        0x46 if ctrl => HostEvent::DevFindNext,
+        0x4A if ctrl => HostEvent::DevJumpError,
+        0x4E if ctrl => HostEvent::NewProject,
+        0x4F if ctrl => HostEvent::OpenProject,
+        0x53 if ctrl && shift => HostEvent::SaveProjectAs,
+        0x53 if ctrl => HostEvent::DevSaveFile,
+        0x59 if ctrl => HostEvent::Redo,
+        0x5A if ctrl => HostEvent::Undo,
+        0x75 => HostEvent::QuickSaveSession,
+        0x76 => HostEvent::QuickLoadSession,
+        _ => return None,
+    })
+}
+
 impl Win32Window {
     pub fn open(
         title: &str,
@@ -586,25 +617,7 @@ impl Win32Window {
                         continue;
                     }
                     if self.text_capture.load(Ordering::Relaxed) {
-                        match vk {
-                            VK_ESCAPE => out.push(HostEvent::TextEscape),
-                            VK_BACK => out.push(HostEvent::TextBackspace),
-                            VK_RETURN => out.push(HostEvent::TextEnter),
-                            VK_UP => out.push(HostEvent::TextCursorMove(-1)),
-                            VK_DOWN => out.push(HostEvent::TextCursorMove(1)),
-                            VK_LEFT => out.push(HostEvent::TextColMove(-1)),
-                            VK_RIGHT => out.push(HostEvent::TextColMove(1)),
-                            VK_HOME => out.push(HostEvent::TextHome),
-                            VK_END => out.push(HostEvent::TextEnd),
-                            VK_PRIOR => out.push(HostEvent::TextCursorMove(-10)),
-                            VK_NEXT => out.push(HostEvent::TextCursorMove(10)),
-                            0x46 if ctrl => out.push(HostEvent::DevFindNext),
-                            0x4A if ctrl => out.push(HostEvent::DevJumpError),
-                            0x53 if ctrl => out.push(HostEvent::DevSaveFile),
-                            0x59 if ctrl => out.push(HostEvent::Redo),
-                            0x5A if ctrl => out.push(HostEvent::Undo),
-                            _ => {}
-                        }
+                        out.extend(text_capture_key(vk, ctrl, shift));
                         continue;
                     }
                     match vk {
@@ -1085,5 +1098,41 @@ impl Drop for Win32Window {
         // Drop wgpu::Surface / OffscreenPresenter before DesktopWindow destroys the native window.
         self.surface_presenter = None;
         self.offscreen_presenter = None;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{HostEvent, text_capture_key};
+
+    #[test]
+    fn text_capture_keeps_project_shortcuts() {
+        assert_eq!(
+            text_capture_key(0x53, true, true),
+            Some(HostEvent::SaveProjectAs)
+        );
+        assert_eq!(
+            text_capture_key(0x53, true, false),
+            Some(HostEvent::DevSaveFile)
+        );
+        assert_eq!(
+            text_capture_key(0x4F, true, false),
+            Some(HostEvent::OpenProject)
+        );
+        assert_eq!(
+            text_capture_key(0x4E, true, false),
+            Some(HostEvent::NewProject)
+        );
+        assert_eq!(
+            text_capture_key(0x75, false, false),
+            Some(HostEvent::QuickSaveSession)
+        );
+        assert_eq!(
+            text_capture_key(0x76, false, false),
+            Some(HostEvent::QuickLoadSession)
+        );
+        // Plain letters are typed text, never shortcuts.
+        assert_eq!(text_capture_key(0x53, false, false), None);
+        assert_eq!(text_capture_key(0x4F, false, true), None);
     }
 }

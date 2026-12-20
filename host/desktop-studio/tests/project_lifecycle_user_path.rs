@@ -6,6 +6,8 @@ mod fixture;
 
 use desktop_studio::{
     DesktopStudioApp as App,
+    modes_ui::ModeUiAction,
+    motor_panel::MotorAction,
     session::{StudioSessionData, recovery::Recovery},
     shell_context::view_hitboxes,
     studio_shell::{Keymap, StudioId},
@@ -554,5 +556,209 @@ fn footer_hint_fits_beside_the_view_buttons() {
     assert!(
         end < first_button,
         "hint ends at {end}, buttons at {first_button}"
+    );
+}
+
+#[test]
+fn ctrl_s_in_the_daw_v2_workspace_saves_the_project() {
+    let d = fixture::scratch();
+    let mut a = material();
+    a.select_studio(StudioId::Audio);
+    run(&mut a, "daw_open\ndaw_add_midi");
+    // Untitled: Ctrl+S asks for a name instead of rendering a mix.
+    assert!(a.handle_event(E::SaveProject).unwrap());
+    let (title, _, _) = a.project_prompt().expect("Save As prompt");
+    assert_eq!(title, "Save project as");
+    type_text(&mut a, &d.join("daw").display().to_string());
+    assert!(a.handle_event(E::TextEnter).unwrap());
+    let path = d.join("daw.bssession");
+    assert_eq!(a.project_path(), Some(path.clone()));
+    // Named: Ctrl+S saves again, and Ctrl+L has no mix to render here.
+    run(&mut a, "graph_set 1 value 0.61");
+    assert!(a.handle_event(E::SaveProject).unwrap());
+    assert!(
+        a.mode_status.starts_with("Saved project"),
+        "{}",
+        a.mode_status
+    );
+    assert!(a.handle_event(E::SaveLevel).unwrap());
+    let mut b = App::new_cpu_preview();
+    b.load_session_from_path(&path).unwrap();
+    assert!(graph(&mut b).contains("value=0.61"), "{}", graph(&mut b));
+    // The DAW edits are not in the project, so they stay listed.
+    assert!(a.unsaved_documents().contains(&"DAW workspace"));
+}
+
+#[test]
+fn save_as_refuses_a_project_visited_earlier_in_the_session() {
+    let d = fixture::scratch();
+    let first = d.join("a.bssession");
+    let second = d.join("b.bssession");
+    let mut a = material();
+    a.save_project_as(&first).unwrap();
+    let kept = fs::read(&first).unwrap();
+
+    // Save As B, edit, Save As back over A: A is no longer the open project.
+    let detour = d.join("detour.bssession");
+    a.save_project_as(&detour).unwrap();
+    run(&mut a, "graph_set 1 value 0.19");
+    assert!(a.save_project_as(&first).is_err());
+    assert_eq!(fs::read(&first).unwrap(), kept);
+    a.save_project().unwrap();
+
+    // New project, edit, Save As over A: refused, A untouched.
+    run(&mut a, "project_new");
+    run(&mut a, BUILD);
+    run(&mut a, "graph_set 1 value 0.27");
+    let refusal = a.save_project_as(&first).unwrap_err();
+    assert!(refusal.contains("refusing to overwrite"), "{refusal}");
+    assert_eq!(fs::read(&first).unwrap(), kept);
+    assert!(a.project_path().is_none());
+    a.handle_event(E::SaveProjectAs).unwrap();
+    type_text(&mut a, &first.display().to_string());
+    a.handle_event(E::TextEnter).unwrap();
+    let (_, _, error) = a.project_prompt().unwrap();
+    assert!(error.unwrap().contains("refusing to overwrite"));
+    a.handle_event(E::TextEscape).unwrap();
+    assert_eq!(fs::read(&first).unwrap(), kept);
+
+    // Open B, edit, Save As over A: refused as well.
+    a.save_project_as(&second).unwrap();
+    run(&mut a, "project_new");
+    run(&mut a, &format!("project_open {}", second.display()));
+    run(&mut a, "graph_set 1 value 0.71");
+    assert!(a.save_project_as(&first).is_err());
+    assert_eq!(fs::read(&first).unwrap(), kept);
+    assert_eq!(a.project_path(), Some(second.clone()));
+    // The open project itself still saves in place.
+    a.save_project_as(&second).unwrap();
+    assert!(a.unsaved_documents().is_empty());
+}
+
+#[test]
+fn close_guard_lists_study_eda_motor_terrain_and_single_layer_image_edits() {
+    let d = fixture::scratch();
+    let mut a = App::new_cpu_preview();
+    assert!(
+        a.unsaved_documents().is_empty(),
+        "{:?}",
+        a.unsaved_documents()
+    );
+    let has = |a: &App, label: &str| a.unsaved_documents().contains(&label);
+
+    // Image document: a fill on the only layer is an edit.
+    a.workspace.interactive.ensure_image_doc(64, 64).unwrap();
+    assert!(!has(&a, "Image layers"), "a fresh seed is not an edit");
+    a.workspace
+        .interactive
+        .image_doc
+        .as_mut()
+        .unwrap()
+        .fill_layer_srgb(0, [10, 200, 30, 255])
+        .unwrap();
+    assert!(has(&a, "Image layers"));
+    a.workspace.interactive.disable_image_doc().unwrap();
+    assert!(!has(&a, "Image layers"));
+
+    // Engineering study.
+    run(&mut a, "switch_mode cad\nstudy_new");
+    assert!(has(&a, "Engineering study"));
+    run(&mut a, &format!("study_save {}", d.join("rail").display()));
+    assert!(!has(&a, "Engineering study"));
+
+    // EDA copper and the board document.
+    a.select_studio(StudioId::Eda);
+    run(&mut a, "eda_clear\neda_route gnd top");
+    assert!(has(&a, "EDA board"));
+    run(&mut a, &format!("eda_save {}", d.join("board").display()));
+    assert!(!has(&a, "EDA board"));
+    run(&mut a, "eda_doc_new_reference");
+    assert!(has(&a, "EDA board"));
+    run(
+        &mut a,
+        &format!("eda_doc_save {}", d.join("ref.bspcb2").display()),
+    );
+    assert!(!has(&a, "EDA board"), "{:?}", a.unsaved_documents());
+
+    // Sim motor diagram: showing it is not an edit, tuning is.
+    a.select_studio(StudioId::SimAnalysis);
+    let motor = |a| ModeUiAction::Motor(a);
+    a.execute_mode_ui_action(motor(MotorAction::Toggle))
+        .unwrap();
+    assert!(!has(&a, "Motor diagram"));
+    a.execute_mode_ui_action(motor(MotorAction::Kp(1))).unwrap();
+    assert!(has(&a, "Motor diagram"));
+
+    // Default-view terrain: placed entities and sculpt until a level save.
+    let mut t = App::new_cpu_preview();
+    t.place_entity_at_norm(0.5, 0.5, live_link::level::LevelEntityKind::Crystal)
+        .expect("placed");
+    assert!(has(&t, "Terrain level"));
+    t.export_level_to_path(&d.join("terrain.bslevel")).unwrap();
+    assert!(!has(&t, "Terrain level"));
+    assert!(t.apply_sculpt_brush(0.5, 0.5, true));
+    assert!(has(&t, "Terrain level"));
+    t.load_level_from_path(&d.join("terrain.bslevel")).unwrap();
+    assert!(!has(&t, "Terrain level"));
+}
+
+#[test]
+fn studio_docs_load_track_dirty_and_respect_limits() {
+    let d = fixture::scratch();
+    let mut a = material();
+    let mut data = a.capture_project().unwrap();
+    data.set_studio_doc("daw", "tracks=1".into()).unwrap();
+
+    // apply_session brings the documents with it.
+    a.apply_session(&data).unwrap();
+    assert_eq!(a.project_doc("daw").as_deref(), Some("tracks=1"));
+
+    let path = a.save_project_as(&d.join("docs")).unwrap();
+    assert!(
+        a.unsaved_documents().is_empty(),
+        "{:?}",
+        a.unsaved_documents()
+    );
+    // Changing, adding or removing a document is an unsaved edit.
+    a.set_project_doc("daw", "tracks=2".into()).unwrap();
+    assert!(a.unsaved_documents().contains(&"DAW workspace"));
+    a.save_project().unwrap();
+    assert!(a.unsaved_documents().is_empty());
+    a.set_project_doc("future_tool", "x".into()).unwrap();
+    assert!(a.unsaved_documents().contains(&"Project settings"));
+    assert_eq!(a.remove_project_doc("future_tool").as_deref(), Some("x"));
+    assert!(a.unsaved_documents().is_empty());
+    assert_eq!(a.remove_project_doc("daw").as_deref(), Some("tracks=2"));
+    assert!(!a.unsaved_documents().is_empty());
+    a.save_project().unwrap();
+    assert_eq!(
+        StudioSessionData::load_from_path(&path)
+            .unwrap()
+            .studio_doc("daw"),
+        None
+    );
+    assert_eq!(a.remove_project_doc("daw"), None);
+
+    // Oversized or too many documents are refused before any save.
+    let big = "x".repeat((8 << 20) + 1);
+    let refused = a.set_project_doc("big", big).unwrap_err();
+    assert!(refused.contains("size limit"), "{refused}");
+    assert_eq!(a.project_doc("big"), None);
+    for i in 0..64 {
+        a.set_project_doc(&format!("doc{i}"), String::new())
+            .unwrap();
+    }
+    assert!(a.set_project_doc("doc64", String::new()).is_err());
+    a.set_project_doc("doc0", "replace".into()).unwrap();
+    a.save_project().unwrap();
+    let mut recovery = Recovery::new(&path);
+    recovery.checkpoint(&a).unwrap();
+    recovery.retire().unwrap();
+    assert_eq!(
+        StudioSessionData::load_from_path(&path)
+            .unwrap()
+            .studio_docs()
+            .count(),
+        64
     );
 }

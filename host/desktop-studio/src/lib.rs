@@ -502,7 +502,7 @@ impl DesktopStudioApp {
         let view = app.compute_camera_view();
         app.last_cut = app.dag().select_cut(&view, &app.cut_config);
         app.sync_timeline_playhead_from_media();
-        app.mark_project_saved();
+        app.mark_startup_baseline();
         app
     }
 
@@ -1137,6 +1137,7 @@ impl DesktopStudioApp {
                 .to_string(),
         );
         self.last_level_status = format!("loaded {}", path.display());
+        self.mark_level_saved();
         Ok(level)
     }
 
@@ -1531,6 +1532,7 @@ impl DesktopStudioApp {
             self.graph_draft = Some(draft);
             self.mode_status = "Recovered graph draft. Assign or abort it before saving.".into();
         }
+        self.apply_project_docs(data);
         Ok(())
     }
 
@@ -1538,18 +1540,27 @@ impl DesktopStudioApp {
     /// Refuses to replace a file this session did not open, or one that
     /// changed on disk since it was opened or saved.
     pub fn save_session_to_path(&self, path: &Path) -> Result<(), String> {
-        self.write_project(path).map(|_| ())
-    }
-
-    fn write_project(&self, path: &Path) -> Result<StudioSessionData, String> {
         let data = self.capture_project()?;
         self.session_files.save(path, &data)?;
+        self.note_project_model(&data);
+        Ok(())
+    }
+
+    /// Save or Save As: only the open project may be replaced.
+    fn write_project(&self, path: &Path) -> Result<StudioSessionData, String> {
+        let data = self.capture_project()?;
+        self.session_files
+            .save_project(path, self.project_path().as_deref(), &data)?;
+        self.note_project_model(&data);
+        Ok(data)
+    }
+
+    fn note_project_model(&self, data: &StudioSessionData) {
         self.project_model_digest.set(
             data.model
                 .as_ref()
                 .map(|(_, text)| foundation::sha256::sha256(text.as_bytes())),
         );
-        Ok(data)
     }
 
     pub fn load_session_from_path(&mut self, path: &Path) -> Result<StudioSessionData, String> {
@@ -1567,7 +1578,7 @@ impl DesktopStudioApp {
                 .to_string(),
         );
         self.set_project_target(path);
-        self.adopt_opened_docs(&data);
+        self.mark_project_saved();
         Ok(data)
     }
 
@@ -3800,6 +3811,7 @@ impl DesktopStudioApp {
         }
         let level = self.export_playable_level("studio_authored");
         level.save_to_path(path).map_err(|e| e.to_string())?;
+        self.mark_level_saved();
         Ok(level)
     }
 
@@ -4435,7 +4447,8 @@ impl DesktopStudioApp {
                     })?;
                     return Ok(true);
                 }
-                HostEvent::SaveLevel => {
+                // The DAW v2 workspace has no mix to render here.
+                HostEvent::SaveLevel if self.showing_cut() || self.showing_mix() => {
                     self.dispatch_ui_action(if self.showing_cut() {
                         ModeUiAction::MediaSaveCut
                     } else {
@@ -5819,6 +5832,46 @@ pub fn run_interactive_with_args(
     run_interactive_with_options(level_path, obj_path, None, false)
 }
 
+/// Recovery copies follow the current project through New, Open and Save As.
+fn follow_project_recovery(
+    app: &mut DesktopStudioApp,
+    recovery: &mut Option<session::recovery::Recovery>,
+) {
+    let current = app.project_path();
+    if recovery.as_ref().map(|r| r.project()) == current.as_deref() {
+        return;
+    }
+    if let Some(r) = recovery
+        && let Err(message) = r.retire()
+    {
+        app.mode_status = format!("Recovery failed  /  {message}");
+    }
+    *recovery = current.as_deref().map(session::recovery::Recovery::new);
+    if let Some(copy) = recovery.as_ref().and_then(|r| r.previous()) {
+        app.mode_status = format!(
+            "Recovery available. Open with --session \"{}\"",
+            copy.display()
+        );
+    }
+}
+
+/// Runs after every window event. New, Open and Save As switch the recovery
+/// copy at once, so a Close later in the same batch never acts on the
+/// previous project. The window closes only when nothing is unsaved or the
+/// user chose Discard: either way the project file stays as it is on disk
+/// and only our own recovery copy is removed.
+fn recovery_after_event(
+    app: &mut DesktopStudioApp,
+    recovery: &mut Option<session::recovery::Recovery>,
+    keep_running: bool,
+) -> Result<(), String> {
+    follow_project_recovery(app, recovery);
+    if !keep_running && let Some(r) = recovery {
+        r.retire()?;
+    }
+    Ok(())
+}
+
 /// Project inputs named on the command line. Headless modes load them before
 /// they run, exactly as the interactive window does.
 #[derive(Clone, Copy, Debug, Default)]
@@ -6084,7 +6137,7 @@ fn run_window(options: WindowOptions<'_>) -> Result<(), String> {
         }
     }
     // Startup content (the demo dab, CLI imports) is the clean baseline.
-    app.mark_project_saved();
+    app.mark_startup_baseline();
     let mut recovery = app
         .project_path()
         .map(|p| session::recovery::Recovery::new(&p));
@@ -6121,14 +6174,8 @@ fn run_window(options: WindowOptions<'_>) -> Result<(), String> {
             if let Some(dab) = dab {
                 painted.push(dab);
             }
+            recovery_after_event(&mut app, &mut recovery, keep_running)?;
             if !keep_running {
-                if let Some(r) = &mut recovery {
-                    if app.confirming_close() {
-                        r.retire()?;
-                    } else {
-                        r.finish(&app)?;
-                    }
-                }
                 eprintln!(
                     "broadsword_studio: closed window={} presenter_mode={} adapter=\"{}\" frames={} skipped_frames={} input_events={}",
                     window.backend_name(),
@@ -6141,22 +6188,6 @@ fn run_window(options: WindowOptions<'_>) -> Result<(), String> {
                     handled_inputs,
                 );
                 return Ok(());
-            }
-        }
-        // Recovery copies follow the current project through Open and Save As.
-        let current = app.project_path();
-        if recovery.as_ref().map(|r| r.project()) != current.as_deref() {
-            if let Some(r) = &mut recovery
-                && let Err(message) = r.retire()
-            {
-                app.mode_status = format!("Recovery failed  /  {message}");
-            }
-            recovery = current.as_deref().map(session::recovery::Recovery::new);
-            if let Some(copy) = recovery.as_ref().and_then(|r| r.previous()) {
-                app.mode_status = format!(
-                    "Recovery available. Open with --session \"{}\"",
-                    copy.display()
-                );
             }
         }
         if let Some(r) = &mut recovery

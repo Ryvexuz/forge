@@ -2,9 +2,9 @@
 //! scripts, the in-app typed path prompt, and the per-document dirty tracking
 //! behind the close guard.
 //!
-//! Saving goes through `session::storage::Projects`, so Save As never replaces
-//! a file this session did not open, and Save refuses a file that changed on
-//! disk since it was opened or last saved.
+//! Saving goes through `session::storage::Projects`, so Save As replaces no
+//! existing file other than the open project, and Save refuses a file that
+//! changed on disk since it was opened or last saved.
 use crate::{
     DesktopStudioApp,
     dcc_stage::DccStageState,
@@ -15,6 +15,7 @@ use crate::{
     win32_host::HostEvent,
 };
 use foundation::sha256::sha256;
+use live_link::{LevelEntity, SculptStamp};
 use std::{
     cell::{Cell, RefCell},
     collections::BTreeMap,
@@ -44,6 +45,14 @@ pub enum StudioDoc {
     Cad,
     /// Media timeline clips.
     Media,
+    /// CAD Engineering Study project.
+    Study,
+    /// EDA PCB copper and the `.bspcb2` board document.
+    Eda,
+    /// Sim motor diagram.
+    Motor,
+    /// Default-view terrain sculpt and placed entities.
+    Terrain,
 }
 
 impl StudioDoc {
@@ -56,6 +65,10 @@ impl StudioDoc {
             Self::DccStage => "DCC stage",
             Self::Cad => "CAD workspace",
             Self::Media => "Media workspace",
+            Self::Study => "Engineering study",
+            Self::Eda => "EDA board",
+            Self::Motor => "Motor diagram",
+            Self::Terrain => "Terrain level",
         }
     }
 
@@ -69,6 +82,10 @@ impl StudioDoc {
             Self::DccStage => "dcc_stage",
             Self::Cad => "cad",
             Self::Media => "media",
+            Self::Study => "study",
+            Self::Eda => "eda",
+            Self::Motor => "motor",
+            Self::Terrain => "terrain",
         }
     }
 }
@@ -86,6 +103,9 @@ struct Prompt {
     kind: PromptKind,
     text: String,
     error: Option<String>,
+    /// Unsaved documents named by a discard confirmation, listed once when
+    /// it opens rather than on every frame.
+    unsaved: String,
 }
 
 /// Current project identity and the saved baselines used for dirty tracking.
@@ -99,6 +119,12 @@ pub(crate) struct ProjectState {
     /// Studio documents read from the project. Resaving keeps them, and
     /// later tracks replace entries here before saving.
     docs: RefCell<BTreeMap<String, String>>,
+    /// Digest of each studio document as last loaded or saved.
+    saved_docs: RefCell<BTreeMap<String, Digest>>,
+    /// Default-view terrain as last loaded or saved as a level.
+    level: RefCell<Option<(Vec<SculptStamp>, Vec<LevelEntity>)>>,
+    /// Revision of the `.bspcb2` board document as last opened or saved.
+    eda_doc: RefCell<Option<String>>,
     close_names: RefCell<Vec<&'static str>>,
     prompt: Option<Prompt>,
     /// Set while a Habit level save runs: the material it pins on disk.
@@ -129,6 +155,63 @@ fn settings_digest(data: &StudioSessionData) -> Digest {
     data.graph_draft = None;
     data.studio_docs.clear();
     sha256(data.to_text().as_bytes())
+}
+
+fn docs_digest(docs: &BTreeMap<String, String>) -> BTreeMap<String, Digest> {
+    docs.iter()
+        .map(|(name, text)| (name.clone(), sha256(text.as_bytes())))
+        .collect()
+}
+
+/// Everything an Image document would save: layer order, properties,
+/// pixels and masks, whether or not a layer is visible.
+fn image_digest(doc: &crate::studio_shell::ImageDocument) -> Digest {
+    use raster::tile::TILE_SIZE;
+    let mut bytes = Vec::new();
+    bytes.extend_from_slice(&doc.width().to_le_bytes());
+    bytes.extend_from_slice(&doc.height().to_le_bytes());
+    let tiles_x = (doc.width() as usize).div_ceil(TILE_SIZE) as i32;
+    let tiles_y = (doc.height() as usize).div_ceil(TILE_SIZE) as i32;
+    for layer in doc.layers() {
+        bytes.extend_from_slice(
+            format!(
+                "{}|{}|{}|{:?}|{}|{}|{}\n",
+                layer.name,
+                layer.visible,
+                layer.opacity.to_bits(),
+                layer.blend_mode,
+                layer.default_roughness.to_bits(),
+                layer.default_metallic.to_bits(),
+                layer.mask.is_some(),
+            )
+            .as_bytes(),
+        );
+        let mut tiles: Vec<_> = layer.tiles.tiles().collect();
+        tiles.sort_by_key(|(coord, _)| **coord);
+        for ((x, y), tile) in tiles {
+            bytes.extend_from_slice(&x.to_le_bytes());
+            bytes.extend_from_slice(&y.to_le_bytes());
+            for px in tile.pixels() {
+                for v in px {
+                    bytes.extend_from_slice(&v.to_bits().to_le_bytes());
+                }
+            }
+        }
+        if let Some(mask) = &layer.mask {
+            for y in 0..tiles_y {
+                for x in 0..tiles_x {
+                    if let Some(values) = mask.tile_at(x, y) {
+                        bytes.extend_from_slice(&x.to_le_bytes());
+                        bytes.extend_from_slice(&y.to_le_bytes());
+                        for v in values {
+                            bytes.extend_from_slice(&v.to_bits().to_le_bytes());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    sha256(&bytes)
 }
 
 /// Studio adds `.bssession` when the typed name has no extension.
@@ -193,12 +276,21 @@ impl DesktopStudioApp {
             Err(_) => dirty.push(StudioDoc::Material),
         }
         let interactive = &self.workspace.interactive;
-        if interactive
-            .image_doc
-            .as_ref()
-            .is_some_and(|doc| doc.stroke_count() > 0 || doc.layer_count() > 1 || doc.has_strokes())
-        {
-            dirty.push(StudioDoc::ImageDoc);
+        if let Some(doc) = interactive.image_doc.as_ref() {
+            // The document is saved once it syncs back to the paint canvas.
+            // Until then any edit, including fills, masks and layer
+            // properties on a single layer, differs from a fresh seed.
+            let seed = crate::studio_shell::ImageDocument::from_habit_canvas_scaled(
+                &interactive.paint,
+                doc.width(),
+                doc.height(),
+            );
+            if doc.has_active_stroke()
+                || doc.undo_len() > 0
+                || !seed.is_ok_and(|seed| image_digest(&seed) == image_digest(doc))
+            {
+                dirty.push(StudioDoc::ImageDoc);
+            }
         }
         if self.daw_ws.as_ref().is_some_and(|daw| daw.dirty()) {
             dirty.push(StudioDoc::Daw);
@@ -224,7 +316,79 @@ impl DesktopStudioApp {
         if interactive.media.clips != MediaStudioState::default().clips {
             dirty.push(StudioDoc::Media);
         }
+        if self.study.dirty() {
+            dirty.push(StudioDoc::Study);
+        }
+        if self.eda_copper_dirty() || self.eda_doc_dirty() {
+            dirty.push(StudioDoc::Eda);
+        }
+        if interactive.motor.dirty() {
+            dirty.push(StudioDoc::Motor);
+        }
+        let level = state.level.borrow();
+        let (stamps, entities) = level
+            .as_ref()
+            .map_or((&[][..], &[][..]), |(s, e)| (&s[..], &e[..]));
+        if self.sculpt_stamps != stamps || self.placed_entities != entities {
+            dirty.push(StudioDoc::Terrain);
+        }
+        if docs_digest(&state.docs.borrow()) != *state.saved_docs.borrow() {
+            // Documents from later studios report under their own category.
+            for (name, text) in state.docs.borrow().iter() {
+                if state.saved_docs.borrow().get(name) != Some(&sha256(text.as_bytes())) {
+                    dirty.push(Self::doc_category(name));
+                }
+            }
+            if state
+                .saved_docs
+                .borrow()
+                .keys()
+                .any(|name| !state.docs.borrow().contains_key(name))
+            {
+                dirty.push(StudioDoc::Settings);
+            }
+        }
+        dirty.sort();
+        dirty.dedup();
         dirty
+    }
+
+    fn doc_category(name: &str) -> StudioDoc {
+        use StudioDoc::*;
+        [
+            Material, Settings, ImageDoc, Daw, DccStage, Cad, Media, Study, Eda, Motor, Terrain,
+        ]
+        .into_iter()
+        .find(|doc| doc.doc_name() == name)
+        .unwrap_or(Settings)
+    }
+
+    fn eda_doc_dirty(&self) -> bool {
+        self.eda_board_doc.as_ref().is_some_and(|doc| {
+            doc.revision_sha256().ok().as_ref() != self.project.eda_doc.borrow().as_ref()
+        })
+    }
+
+    /// The `.bspcb2` board document now matches a file on disk.
+    pub(crate) fn mark_eda_doc_saved(&self) {
+        *self.project.eda_doc.borrow_mut() = self
+            .eda_board_doc
+            .as_ref()
+            .and_then(|doc| doc.revision_sha256().ok());
+    }
+
+    /// The default-view terrain now matches a level file on disk.
+    pub(crate) fn mark_level_saved(&self) {
+        *self.project.level.borrow_mut() =
+            Some((self.sculpt_stamps.clone(), self.placed_entities.clone()));
+    }
+
+    /// Startup content (demo dab, demo course, CLI imports) is the clean
+    /// baseline for every category.
+    pub(crate) fn mark_startup_baseline(&self) {
+        self.mark_project_saved();
+        self.mark_level_saved();
+        self.mark_eda_doc_saved();
     }
 
     pub fn project_is_dirty(&self) -> bool {
@@ -246,6 +410,7 @@ impl DesktopStudioApp {
         state
             .cad
             .set(Some((cad.solid_kind_idx, cad.fillet_r_m.to_bits())));
+        *state.saved_docs.borrow_mut() = docs_digest(&data.studio_docs);
     }
 
     /// Record a project file as the current one after a load or save.
@@ -255,11 +420,9 @@ impl DesktopStudioApp {
         self.project_saved_as(data);
     }
 
-    /// After a load: keep the file's studio documents and treat the loaded
-    /// state as saved.
-    pub(crate) fn adopt_opened_docs(&self, data: &StudioSessionData) {
+    /// A loaded project brings its studio documents with it.
+    pub(crate) fn apply_project_docs(&self, data: &StudioSessionData) {
         *self.project.docs.borrow_mut() = data.studio_docs.clone();
-        self.mark_project_saved();
     }
 
     /// Name a project that does not exist yet. Save creates it.
@@ -277,13 +440,19 @@ impl DesktopStudioApp {
     }
 
     /// Stage a studio document (see [`StudioDoc::doc_name`]) for the next
-    /// project save. Saving validates the size of the whole project.
+    /// project save. Names and the document count and size limits are
+    /// checked here, so a rejected document never reaches a save or a
+    /// recovery copy.
     pub fn set_project_doc(&mut self, name: &str, text: String) -> Result<(), String> {
-        if !crate::session::valid_doc_name(name) {
-            return Err(format!("invalid studio document name '{name}'"));
-        }
-        self.project.docs.borrow_mut().insert(name.to_owned(), text);
+        let mut docs = self.project.docs.borrow_mut();
+        crate::session::check_studio_doc(&docs, name, &text)?;
+        docs.insert(name.to_owned(), text);
         Ok(())
+    }
+
+    /// Drop a studio document from the project. The next save omits it.
+    pub fn remove_project_doc(&mut self, name: &str) -> Option<String> {
+        self.project.docs.borrow_mut().remove(name)
     }
 
     pub(crate) fn note_material_capture(&self, data: &StudioSessionData) {
@@ -355,7 +524,8 @@ impl DesktopStudioApp {
     }
 
     /// Save to a new name and make it the current project. An existing file
-    /// that this session did not open is never replaced.
+    /// other than the open project is never replaced, even one this session
+    /// opened or saved earlier.
     pub fn save_project_as(&mut self, path: &Path) -> Result<PathBuf, String> {
         let path = project_file(&path.to_string_lossy())?;
         self.save_project_to(&path)?;
@@ -389,8 +559,9 @@ impl DesktopStudioApp {
     }
 
     fn fresh_project(&mut self) -> Self {
+        // Overwrite permission never carries into another project: Save As
+        // replaces only the project that is open (see `write_project`).
         let mut next = Self::init_preview(self.corrupt_mode, self.gpu_vis.is_some());
-        next.session_files = std::mem::take(&mut self.session_files);
         next.paused = self.paused;
         next.hero_anim_playing = self.hero_anim_playing;
         next.use_gpu_two_pass = self.use_gpu_two_pass && next.gpu_vis.is_some();
@@ -418,7 +589,6 @@ impl DesktopStudioApp {
                 Ok(())
             }
             Err(error) => {
-                self.session_files = std::mem::take(&mut next.session_files);
                 self.asset_sync = next.asset_sync.take();
                 Err(error)
             }
@@ -498,11 +668,12 @@ impl DesktopStudioApp {
 
     /// Editors with their own document keep Ctrl+S and Ctrl+O.
     fn editor_shortcut(&self, ev: HostEvent) -> Option<HostEvent> {
+        // The DAW v2 workspace has no file of its own behind Ctrl+S, so it
+        // saves the project like the other studios.
         let own_save = self.showing_habit()
             || self.showing_notebook()
             || self.showing_cut()
             || self.showing_mix()
-            || self.showing_daw_workspace()
             || self.showing_eda()
             || self.showing_study();
         let own_open = self.showing_habit() || self.showing_eda() || self.showing_study();
@@ -574,10 +745,17 @@ impl DesktopStudioApp {
 
     fn open_prompt(&mut self, kind: PromptKind, text: String) {
         self.cancel_contact();
+        let unsaved = match kind {
+            PromptKind::ConfirmNew | PromptKind::ConfirmOpen(_) => {
+                self.unsaved_documents().join(", ")
+            }
+            PromptKind::SaveAs | PromptKind::Open => String::new(),
+        };
         self.project.prompt = Some(Prompt {
             kind,
             text,
             error: None,
+            unsaved,
         });
     }
 
@@ -619,10 +797,7 @@ impl DesktopStudioApp {
                     Err(format!("No project file at {}", path.display()))
                 }
                 Ok(path) if self.project_is_dirty() => {
-                    self.project.prompt = Some(Prompt {
-                        kind: PromptKind::ConfirmOpen(path),
-                        ..prompt
-                    });
+                    self.open_prompt(PromptKind::ConfirmOpen(path), prompt.text.clone());
                     return;
                 }
                 Ok(path) => self.open_project_discarding(&path),
@@ -636,6 +811,7 @@ impl DesktopStudioApp {
                         kind: PromptKind::Open,
                         text: prompt.text.clone(),
                         error: None,
+                        unsaved: String::new(),
                     });
                 })
             }
@@ -656,10 +832,10 @@ impl DesktopStudioApp {
 
     /// Draw the prompt over the current frame and return the frame hash.
     pub(crate) fn draw_project_prompt(&mut self) -> u64 {
-        let names = self.unsaved_documents().join(", ");
         let Some(prompt) = self.project.prompt.clone() else {
             return self.framebuffer.fnv1a_hash();
         };
+        let names = &prompt.unsaved;
         let (title, _, _) = self.project_prompt().expect("prompt present");
         let fb = &mut self.framebuffer;
         let ink = rgb(237, 242, 250);
@@ -730,5 +906,72 @@ impl DesktopStudioApp {
             false,
         );
         fb.fnv1a_hash()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::win32_host::HostEvent;
+    use crate::{DesktopStudioApp, recovery_after_event, session::recovery::Recovery};
+    use std::fs;
+
+    fn scratch(name: &str) -> std::path::PathBuf {
+        crate::scratch::create_dir(foundation::native::resolve_scratch_dir(None), name)
+    }
+
+    #[test]
+    fn clean_close_leaves_the_project_file_alone() {
+        let dir = scratch("clean-close");
+        let path = dir.join("a.bssession");
+        let mut app = DesktopStudioApp::new_cpu_preview();
+        app.save_project_as(&path).unwrap();
+        let mut recovery = Some(Recovery::new(&path));
+        recovery.as_mut().unwrap().checkpoint(&app).unwrap();
+        let copy = recovery.as_ref().unwrap().path().unwrap().to_owned();
+        // Another program rewrites the file; a clean close must not
+        // replace it or fail on it.
+        fs::write(&path, "edited elsewhere\n").unwrap();
+        let keep_running = app.handle_event(HostEvent::Close).unwrap();
+        assert!(!keep_running, "{:?}", app.unsaved_documents());
+        recovery_after_event(&mut app, &mut recovery, keep_running).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"edited elsewhere\n");
+        assert!(!copy.exists(), "our recovery copy is cleaned up");
+    }
+
+    #[test]
+    fn recovery_follows_a_project_switch_before_close_in_the_same_batch() {
+        let dir = scratch("switch-close");
+        let first = dir.join("a.bssession");
+        let second = dir.join("b.bssession");
+        let mut app = DesktopStudioApp::new_cpu_preview();
+        app.save_project_as(&first).unwrap();
+        let kept = fs::read(&first).unwrap();
+        let mut recovery = Some(Recovery::new(&first));
+        recovery.as_mut().unwrap().checkpoint(&app).unwrap();
+        let first_copy = recovery.as_ref().unwrap().path().unwrap().to_owned();
+
+        // One event batch: Ctrl+N, then Ctrl+Shift+S typed as B, then Close.
+        let typed = second.display().to_string();
+        let batch = [HostEvent::NewProject, HostEvent::SaveProjectAs]
+            .into_iter()
+            .chain(typed.chars().map(HostEvent::TextChar))
+            .chain([HostEvent::TextEnter, HostEvent::Close]);
+        let mut closed = false;
+        for ev in batch {
+            let keep_running = app.handle_event(ev).unwrap();
+            recovery_after_event(&mut app, &mut recovery, keep_running).unwrap();
+            if !keep_running {
+                closed = true;
+                break;
+            }
+        }
+        assert!(closed);
+        assert_eq!(app.project_path(), Some(second.clone()));
+        assert_eq!(
+            recovery.as_ref().map(|r| r.project().to_owned()),
+            Some(second.clone())
+        );
+        assert!(!first_copy.exists(), "A's copy retired on the switch");
+        assert_eq!(fs::read(&first).unwrap(), kept, "A is never rewritten");
     }
 }

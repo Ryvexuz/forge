@@ -207,6 +207,15 @@ fn revision(eda: &EdaStudioState) -> String {
 }
 
 impl DesktopStudioApp {
+    /// The PCB copper differs from the board last saved or opened.
+    pub(crate) fn eda_copper_dirty(&self) -> bool {
+        let saved = self
+            .saved_copper
+            .clone()
+            .unwrap_or_else(|| revision(&EdaStudioState::default()));
+        revision(&self.workspace.interactive.eda) != saved
+    }
+
     pub fn eda_board_doc(&self) -> Option<&EdaBoardDocument> {
         self.eda_board_doc.as_ref()
     }
@@ -296,6 +305,7 @@ impl DesktopStudioApp {
                     .ok_or("No active .bspcb2 board document")?;
                 let path = PathBuf::from(arg);
                 doc.save_new(&path)?;
+                self.mark_eda_doc_saved();
                 format!("Saved {}", path.display())
             }
             ["eda_doc_open", ..] => {
@@ -306,6 +316,7 @@ impl DesktopStudioApp {
                 let doc = EdaBoardDocument::open(&path)?;
                 let name = doc.name.clone();
                 self.eda_board_doc = Some(doc);
+                self.mark_eda_doc_saved();
                 format!("Opened {name} from {}", path.display())
             }
             ["eda_doc_export", ..] => {

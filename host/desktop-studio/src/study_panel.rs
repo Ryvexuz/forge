@@ -207,6 +207,11 @@ impl DesktopStudioApp {
     }
 }
 impl StudyPanel {
+    /// The open study has edits that are not in its file.
+    pub(crate) fn dirty(&self) -> bool {
+        self.dirty
+    }
+
     pub(crate) fn hit(x: i32, y: i32) -> Option<&'static str> {
         BUTTONS
             .iter()
