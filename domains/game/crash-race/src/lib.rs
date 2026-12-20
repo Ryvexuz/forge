@@ -12,5 +12,6 @@ pub mod sectors;
 pub mod settings;
 pub mod shell;
 pub mod speed_profile;
+pub mod standings;
 pub mod track;
 pub mod vec3;
