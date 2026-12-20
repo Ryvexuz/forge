@@ -480,3 +480,140 @@ fn mesh_convergence_flag_comes_from_a_refinement_comparison() {
     let forged = retag(&payload, "refinement", Json::Null);
     assert!(verify_fem_export(current, &forged).is_err());
 }
+
+/// Rewrites one field of the exported refinement object.
+fn reforge(fem: &[u8], edit: impl FnOnce(&mut BTreeMap<String, Json>)) -> Vec<u8> {
+    let mut fine = json(fem)["refinement"].as_object().unwrap().clone();
+    edit(&mut fine);
+    retag(fem, "refinement", Json::Object(fine))
+}
+
+#[test]
+fn forged_refinement_evidence_is_refused() {
+    let mut doc = LiveDocument::new();
+    let material = MaterialSpec::structural_steel();
+    let part = doc
+        .publish_cad_part("plate", [2.0, 0.14, 0.1], material, 8, 12)
+        .unwrap();
+    let mut sim = SimStudioState {
+        preset_idx: 1,
+        supported_strip: true,
+        ..Default::default()
+    };
+    let cad = check_cad_fem_mesh(&mut sim, &mut doc, &part).unwrap();
+    let good = doc.db.get_by_uri(&cad.asset_uri).unwrap().payload.clone();
+    let part = doc.verified_part("plate").unwrap().clone();
+    verify_fem_export(&part, &good).unwrap();
+    let refuse = |fem: &[u8], what: &str| {
+        let why = verify_fem_export(&part, fem)
+            .err()
+            .unwrap_or_else(|| panic!("accepted {what}"));
+        assert!(why.contains("FEM"), "{what}: {why}");
+    };
+
+    // Missing or undefined metrics.
+    for key in [
+        "peak_change_pct",
+        "rms_change_pct",
+        "max_y_change_pct",
+        "loaded_mean_change_pct",
+        "peak_location_stable",
+        "mesh_cells",
+        "max_von_mises_pa",
+        "converged",
+    ] {
+        refuse(&reforge(&good, |f| drop(f.remove(key))), key);
+    }
+    refuse(
+        &reforge(&good, |f| {
+            f.insert("peak_change_pct".into(), Json::Null);
+        }),
+        "a null peak_change_pct",
+    );
+    // A peak change over tolerance, alone or with a matching refined peak.
+    refuse(
+        &reforge(&good, |f| {
+            f.insert("peak_change_pct".into(), Json::Float(50.0));
+        }),
+        "peak_change_pct 50",
+    );
+    let coarse = json(&good)["max_von_mises_pa"].as_f64().unwrap();
+    refuse(
+        &reforge(&good, |f| {
+            f.insert("max_von_mises_pa".into(), Json::Float(1.5 * coarse));
+            f.insert("peak_change_pct".into(), Json::Float(50.0));
+        }),
+        "a consistent 50% peak change",
+    );
+    // A moving peak never converges.
+    refuse(
+        &reforge(&good, |f| {
+            f.insert("peak_location_stable".into(), Json::Bool(false));
+        }),
+        "an unstable peak",
+    );
+    // A refined mesh that is not finer.
+    refuse(
+        &reforge(&good, |f| {
+            f.insert(
+                "mesh_cells".into(),
+                Json::Array(vec![Json::Int(16), Json::Int(2), Json::Int(2)]),
+            );
+        }),
+        "a refined mesh equal to the solved mesh",
+    );
+    // A loosened or bogus tolerance.
+    for tol in [50.0, 0.0, -1.0] {
+        refuse(
+            &retag(&good, "mesh_convergence_tol_pct", Json::Float(tol)),
+            "a bogus tolerance",
+        );
+    }
+    // Released values must be the refined mesh's.
+    for (key, value) in [
+        ("converged_max_von_mises_pa", Json::Float(coarse * 0.5)),
+        ("converged_max_von_mises_pa", Json::Null),
+        ("converged_sf", Json::Float(100.0)),
+        ("converged_sf", Json::Null),
+    ] {
+        refuse(&retag(&good, key, value), key);
+    }
+
+    // A failed refinement may not be relabelled as unchecked or converged.
+    sim.supported_strip = false;
+    let line = check_cad_fem_mesh(&mut sim, &mut doc, &part).unwrap();
+    let failed = doc.db.get_by_uri(&line.asset_uri).unwrap().payload.clone();
+    let part = doc.verified_part("plate").unwrap().clone();
+    assert!(!line.mesh_convergence_verified);
+    verify_fem_export(&part, &failed).unwrap();
+    for status in ["unchecked", "converged"] {
+        let bogus = retag(
+            &failed,
+            "mesh_convergence_status",
+            Json::String(status.into()),
+        );
+        assert!(
+            verify_fem_export(&part, &bogus).is_err(),
+            "accepted status {status} for a failed refinement"
+        );
+    }
+    // Nor flipped to converged with every self-declared flag agreeing.
+    let mut flipped = json(&reforge(&failed, |f| {
+        f.insert("converged".into(), Json::Bool(true));
+    }));
+    let peak = flipped["refinement"].as_object().unwrap()["max_von_mises_pa"]
+        .as_f64()
+        .unwrap();
+    flipped.insert("mesh_convergence_verified".into(), Json::Bool(true));
+    flipped.insert(
+        "mesh_convergence_status".into(),
+        Json::String("converged".into()),
+    );
+    flipped.insert("converged_max_von_mises_pa".into(), Json::Float(peak));
+    flipped.insert(
+        "converged_sf".into(),
+        Json::Float(part.phys.material.yield_strength_pa / peak),
+    );
+    let flipped = to_json_canonical(&Json::Object(flipped)).unwrap();
+    assert!(verify_fem_export(&part, flipped.as_bytes()).is_err());
+}

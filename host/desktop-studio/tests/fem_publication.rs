@@ -428,7 +428,10 @@ fn cantilever_peak_is_near_the_root_and_stress_is_independent_of_the_drawn_curve
     assert_eq!(x, 0.125);
     assert_eq!(stress[1], 1.);
     for (&relative, bin) in stress.iter().zip(bins) {
-        assert_eq!(relative, (bin.as_f64().unwrap() / r.max_von_mises_pa) as f32);
+        assert_eq!(
+            relative,
+            (bin.as_f64().unwrap() / r.max_von_mises_pa) as f32
+        );
     }
     assert!(stress[15] < 0.2);
     let moment = data["reaction_moment_about_origin_nm"].as_array().unwrap();

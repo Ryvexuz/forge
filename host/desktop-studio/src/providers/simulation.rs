@@ -1055,20 +1055,156 @@ pub fn verify_fem_export(part: &PhysicalAssetRecord, payload: &[u8]) -> Result<(
     {
         return Err("FEM export material does not match the CAD part".into());
     }
-    let verified = get("mesh_convergence_verified")?
-        .as_bool()
-        .ok_or("FEM mesh_convergence_verified is not a flag")?;
-    let checked = get("refinement")?
-        .get("converged")
-        .and_then(Json::as_bool)
-        .unwrap_or(false);
-    if verified != checked || (string("mesh_convergence_status")? == "converged") != verified {
-        return Err("FEM convergence claim lacks a passing refinement check".into());
+    verify_fem_convergence(data, mat.yield_strength_pa)
+}
+
+/// Recomputes the convergence verdict from the exported coarse and refined
+/// numbers. The self-declared `converged`, `mesh_convergence_verified` and
+/// `mesh_convergence_status` must all agree with it, and the converged stress
+/// and safety factor are released only from a passing refined mesh.
+fn verify_fem_convergence(data: &BTreeMap<String, Json>, yield_pa: f64) -> Result<(), String> {
+    let forged = |why: &str| {
+        Err(format!(
+            "FEM convergence claim is not backed by its refinement: {why}"
+        ))
+    };
+    let field = |obj: &BTreeMap<String, Json>, key: &str| {
+        obj.get(key)
+            .cloned()
+            .ok_or_else(|| format!("FEM export lacks {key}"))
+    };
+    let finite = |obj: &BTreeMap<String, Json>, key: &str| {
+        field(obj, key)?
+            .as_f64()
+            .filter(|v| v.is_finite())
+            .ok_or_else(|| format!("FEM {key} is not a finite number"))
+    };
+    let flag = |obj: &BTreeMap<String, Json>, key: &str| {
+        field(obj, key)?
+            .as_bool()
+            .ok_or_else(|| format!("FEM {key} is not a flag"))
+    };
+    let cells = |obj: &BTreeMap<String, Json>| -> Result<[u64; 3], String> {
+        let v = field(obj, "mesh_cells")?;
+        let axes: Vec<u64> = v
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .filter_map(Json::as_u64)
+                    .filter(|&n| n > 0)
+                    .collect()
+            })
+            .unwrap_or_default();
+        <[u64; 3]>::try_from(axes).map_err(|_| "FEM mesh_cells is not three positive counts".into())
+    };
+    let verified = flag(data, "mesh_convergence_verified")?;
+    let status = field(data, "mesh_convergence_status")?;
+    let status = status
+        .as_str()
+        .ok_or("FEM mesh_convergence_status is not text")?;
+    let tol = finite(data, "mesh_convergence_tol_pct")?;
+    if !(tol > 0.0 && tol <= MESH_CONVERGENCE_TOL_PCT) {
+        return forged("mesh_convergence_tol_pct is outside (0, MESH_CONVERGENCE_TOL_PCT]");
     }
-    if !verified
-        && (get("converged_max_von_mises_pa")? != &Json::Null
-            || get("converged_sf")? != &Json::Null)
-    {
+    let released = [
+        field(data, "converged_max_von_mises_pa")?,
+        field(data, "converged_sf")?,
+    ];
+    let refinement = field(data, "refinement")?;
+    let converged = match &refinement {
+        Json::Null => {
+            if status != "unchecked" {
+                return forged("no refinement, so mesh_convergence_status must be unchecked");
+            }
+            false
+        }
+        Json::Object(fine) => {
+            let coarse = cells(data)?;
+            let refined = cells(fine)?;
+            if (0..3).any(|i| refined[i] <= coarse[i]) {
+                return forged(
+                    "refined mesh_cells is not finer than the solved mesh on every axis",
+                );
+            }
+            // Each change is recomputed from the coarse result and the refined
+            // mesh, so a forged percentage cannot hide a moving peak.
+            let mut within = true;
+            for (change, coarse_key, fine_key, scale) in [
+                (
+                    "peak_change_pct",
+                    "max_von_mises_pa",
+                    "max_von_mises_pa",
+                    1.0,
+                ),
+                (
+                    "rms_change_pct",
+                    "rms_von_mises_pa",
+                    "rms_von_mises_pa",
+                    1.0,
+                ),
+                (
+                    "max_y_change_pct",
+                    "tet_max_deflection_mm",
+                    "max_abs_y_m",
+                    1e-3,
+                ),
+                (
+                    "loaded_mean_change_pct",
+                    "loaded_mean_deflection_m",
+                    "loaded_mean_deflection_m",
+                    1.0,
+                ),
+            ] {
+                let base = finite(data, coarse_key)? * scale;
+                let next = finite(fine, fine_key)?;
+                let expected = (base > 0.0).then(|| 100.0 * (next / base - 1.0));
+                let claimed = match field(fine, change)? {
+                    Json::Null => None,
+                    v => Some(v.as_f64().filter(|d| d.is_finite()).ok_or_else(|| {
+                        format!("FEM refinement {change} is not a finite number")
+                    })?),
+                };
+                match (claimed, expected) {
+                    (Some(c), Some(e)) if (c - e).abs() <= 1e-9 * e.abs().max(1.0) => {
+                        within &= c.abs() <= tol;
+                    }
+                    (None, None) => within = false,
+                    _ => return forged(&format!("{change} does not match the exported meshes")),
+                }
+            }
+            let stable = flag(fine, "peak_location_stable")?;
+            let converged = stable && within;
+            if flag(fine, "converged")? != converged {
+                return forged("refinement converged flag contradicts its own metrics");
+            }
+            let expected = if converged {
+                "converged"
+            } else {
+                "unconverged"
+            };
+            if status != expected {
+                return forged(&format!("mesh_convergence_status must be {expected}"));
+            }
+            if converged {
+                let peak = finite(fine, "max_von_mises_pa")?;
+                let sf = yield_pa / peak;
+                let same = |v: &Json, want: f64| {
+                    v.as_f64().is_some_and(|x| {
+                        x.is_finite() && x > 0.0 && (x - want).abs() <= 1e-12 * want
+                    })
+                };
+                if !(peak > 0.0 && same(&released[0], peak) && same(&released[1], sf)) {
+                    return forged("converged stress or safety factor is not the refined mesh's");
+                }
+            }
+            converged
+        }
+        _ => return Err("FEM refinement is not an object".into()),
+    };
+    if verified != converged {
+        return forged("mesh_convergence_verified disagrees with the refinement check");
+    }
+    if !converged && released.iter().any(|v| *v != Json::Null) {
         return Err("FEM export releases converged values without a refinement check".into());
     }
     Ok(())
