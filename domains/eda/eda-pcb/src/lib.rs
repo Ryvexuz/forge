@@ -8,6 +8,7 @@ pub mod fab;
 pub mod gerber_verifier;
 pub mod netlist_partition;
 pub mod placement_anneal;
+pub mod refdes_ranges;
 pub mod router;
 pub mod schematic;
 pub mod signal_integrity;
