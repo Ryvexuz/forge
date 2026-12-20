@@ -1,4 +1,5 @@
 pub mod annular_ring;
+pub mod awg_gauge;
 pub mod board;
 pub mod config;
 pub mod copper_zone;
