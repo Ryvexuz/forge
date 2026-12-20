@@ -6,6 +6,7 @@ pub mod drill_path;
 pub mod error;
 pub mod fab;
 pub mod gerber_verifier;
+pub mod placement_anneal;
 pub mod router;
 pub mod schematic;
 pub mod signal_integrity;
