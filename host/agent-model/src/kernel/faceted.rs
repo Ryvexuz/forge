@@ -17,6 +17,9 @@ use mesh_kernel::halfedge::Mesh;
 use super::mesh::planar_regions;
 use crate::error::{ErrorCode, ModelError};
 
+/// Shortest edge a faceted solid may keep (mm); also the weld tolerance after faceted blends.
+pub const MIN_EDGE_MM: f64 = 1e-7;
+
 /// Kernel configuration for faceted solids (generous counts; 1e-5 mm incidence tolerance).
 pub fn faceted_config() -> Result<BrepConfig, ModelError> {
     BrepConfig::from_limits(BrepLimits {
@@ -29,7 +32,7 @@ pub fn faceted_config() -> Result<BrepConfig, ModelError> {
         max_nurbs_degree: 12,
         max_nurbs_poles: 256,
         coord_abs_max_mm: 1e6,
-        length_min_mm: 1e-7,
+        length_min_mm: MIN_EDGE_MM,
         length_max_mm: 1e6,
         radius_min_mm: 1e-4,
         radius_max_mm: 1e6,

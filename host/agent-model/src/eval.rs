@@ -1082,13 +1082,16 @@ impl Evaluator<'_> {
                 let (t, tpos) = b.require("target")?;
                 let s = self.shape(t, tpos)?;
                 let key = if name == "fillet" { "r" } else { "d" };
-                let size = self.length_arg(&mut b, key, true)?;
+                let (sv, spos) = b.require(key)?;
+                let size = self.positive_length(sv, spos, key)?;
                 let (ev, epos) = b.require("edges")?;
                 let sel = self.selector_value(ev, epos)?;
                 let label = self.target_label(call, tpos);
-                Value::Shape(
-                    ops::blend(s, &label, &sel, size, name == "chamfer").map_err(|e| e.at(epos))?,
-                )
+                let at = ops::BlendPos {
+                    edges: epos,
+                    size: spos,
+                };
+                Value::Shape(ops::blend(s, &label, &sel, size, name == "chamfer", at)?)
             }
             "bore" => self.bore(&mut b)?,
             "on" => {
@@ -1757,7 +1760,7 @@ impl Evaluator<'_> {
             return Err(bad(
                 pos,
                 format!("`{what}` must be > 0 (got {} mm)", fmt_num(mm)),
-                format!("give `{what}` a positive size"),
+                format!("give `{what}` a positive size of at least 0.0001 mm"),
             ));
         }
         Ok(mm)
@@ -2015,6 +2018,12 @@ pub fn valid_label(s: &str) -> bool {
 
 /// Shortest round-trip formatting with at most 3 decimals.
 pub fn fmt_num(v: f64) -> String {
+    // Below 0.01 mm three decimals would hide the value; keep three significant digits.
+    if v != 0.0 && v.is_finite() && v.abs() < 0.01 {
+        let decimals = (2 - v.abs().log10().floor() as i32).clamp(3, 15) as usize;
+        let t = format!("{v:.decimals$}");
+        return t.trim_end_matches('0').trim_end_matches('.').to_string();
+    }
     let r = (v * 1000.0).round() / 1000.0;
     let r = if r == 0.0 { 0.0 } else { r };
     format!("{r}")

@@ -40,8 +40,10 @@ name = "agent-model"
 version = "0.1.0"
 dependencies = [
  "agent-api",
+ "assemblies-drawings",
  "brep-kernel",
  "foundation",
+ "mediaio",
  "mesh-kernel",
  "parametric-cad",
 ]
@@ -541,6 +543,7 @@ version = "0.1.0"
 dependencies = [
  "adaptive-geom",
  "agent-api",
+ "agent-model",
  "animation-core",
  "assemblies-drawings",
  "asset-db",

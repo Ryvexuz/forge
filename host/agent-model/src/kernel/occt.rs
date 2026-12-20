@@ -120,6 +120,25 @@ pub fn stl_bytes(s: &OcctShape) -> Result<Vec<u8>, ModelError> {
     Ok(t.to_binary_stl())
 }
 
+/// Serial OCCT tessellation as world-space triangles (no half-edge conversion, so open or
+/// non-manifold tessellations still render).
+pub fn triangle_soup(s: &OcctShape, lin_deflection: f64) -> Result<Vec<[[f64; 3]; 3]>, ModelError> {
+    let t = s
+        .tessellate(lin_deflection, ANG_DEFLECTION_RAD, false, WELD_TOL_MM)
+        .map_err(|e| kerr("tessellate", e))?;
+    let p = |i: usize| -> Option<[f64; 3]> {
+        let v = t.vertices.get(i)?;
+        Some([v.x, v.y, v.z])
+    };
+    t.triangles
+        .iter()
+        .map(|tri| match (p(tri[0]), p(tri[1]), p(tri[2])) {
+            (Some(a), Some(b), Some(c)) => Ok([a, b, c]),
+            _ => Err(kerr("tessellate", "triangle index out of range")),
+        })
+        .collect()
+}
+
 /// One-way B-rep -> half-edge mesh tessellation.
 pub fn to_mesh(s: &OcctShape, lin_deflection: f64) -> Result<Mesh, ModelError> {
     let t = s

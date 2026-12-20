@@ -1,4 +1,4 @@
-//! `forge-model` command line: `eval`, `inspect`, `serve --mcp`.
+//! `forge-model` command line: `eval`, `inspect`, `export`, `serve --mcp`.
 
 use std::collections::BTreeSet;
 use std::io::{Read, Write};
@@ -7,7 +7,7 @@ use std::str::FromStr;
 
 use agent_api::{JsonValue, PermissionScope};
 
-use crate::export::{ExportFormat, export_to, parse_step_schema};
+use crate::export::{ExportFormat, ExportOptions, export_to, export_to_with, parse_step_schema};
 use crate::inspect::{InspectRequest, inspect};
 use crate::kernel::{BrepBackend, KernelTag};
 use crate::mcp::{McpServer, ServerConfig};
@@ -15,14 +15,18 @@ use crate::session::{EvalOptions, ModelSession, SessionConfig};
 
 pub const USAGE: &str = "\
 Usage:
-  forge-model eval [--no-strict] [--full] [--brep-backend auto|occt|faceted] [--out DIR] [FILE.fmodel | -]
-  forge-model inspect [--what part|history|kernel|features|lint|select|topics] [--part NAME]
-                      [--selector SEL] [--topic NAME] [FILE.fmodel]
+  forge-model eval [--no-strict] [--full] [--check-interference] [--brep-backend auto|occt|faceted]
+                   [--out DIR] [--render] [FILE.fmodel | -]
+  forge-model inspect [--what part|history|kernel|features|lint|select|contacts|topics] [--part NAME]
+                      [--selector SEL] [--topic NAME] [--near-gap MM] [FILE.fmodel]
+  forge-model export --out DIR --format step|stl|dxf|png [--part NAME] [--name STEM]
+                     [--views front,top,right,iso] [--step-schema ap214|ap203|ap242] [FILE.fmodel | -]
   forge-model serve --mcp [--grant read_only|scene_mutate[,..]] [--out DIR] [--deny TOOL]... [--brep-backend ..]
 
 eval runs the script as one transaction and prints the spatial diff (JSON). With --out every
-part is exported to DIR (brep parts as .step, mesh parts as .stl). serve speaks MCP JSON-RPC on
-stdin/stdout; the default grant is read_only.";
+part is exported to DIR (brep parts as .step, mesh parts as .stl); --render also writes the 4-view
+preview DIR/preview.png. export evaluates the script and writes one part (default: every part)
+in the given format. serve speaks MCP JSON-RPC on stdin/stdout; the default grant is read_only.";
 
 #[derive(Debug, Default)]
 struct Opts {
@@ -38,6 +42,13 @@ struct Opts {
     mcp: bool,
     scopes: BTreeSet<PermissionScope>,
     deny: BTreeSet<String>,
+    render: bool,
+    check_interference: bool,
+    near_gap: Option<f64>,
+    format: Option<String>,
+    name: Option<String>,
+    views: Option<Vec<String>>,
+    step_schema: Option<String>,
 }
 
 fn parse_opts(args: &[String]) -> Result<Opts, String> {
@@ -58,6 +69,34 @@ fn parse_opts(args: &[String]) -> Result<Opts, String> {
             "--no-strict" => o.strict = false,
             "--full" => o.full = true,
             "--mcp" => o.mcp = true,
+            "--render" => o.render = true,
+            "--check-interference" => o.check_interference = true,
+            "--near-gap" => {
+                let v = value(i, a)?;
+                o.near_gap = Some(
+                    v.parse::<f64>()
+                        .ok()
+                        .filter(|x| x.is_finite())
+                        .ok_or_else(|| format!("--near-gap expects a number, not {v}"))?,
+                );
+                i += 1;
+            }
+            "--format" => {
+                o.format = Some(value(i, a)?);
+                i += 1;
+            }
+            "--name" => {
+                o.name = Some(value(i, a)?);
+                i += 1;
+            }
+            "--views" => {
+                o.views = Some(value(i, a)?.split(',').map(str::to_string).collect());
+                i += 1;
+            }
+            "--step-schema" => {
+                o.step_schema = Some(value(i, a)?);
+                i += 1;
+            }
             "--brep-backend" => {
                 let v = value(i, a)?;
                 o.backend = BrepBackend::parse(&v).ok_or_else(|| {
@@ -158,6 +197,7 @@ pub fn run(args: &[String]) -> i32 {
     match cmd.as_str() {
         "eval" => cmd_eval(&opts, config),
         "inspect" => cmd_inspect(&opts, config),
+        "export" => cmd_export(&opts, config),
         "serve" => cmd_serve(opts, config),
         other => {
             eprintln!("forge-model: unknown command {other}\n\n{USAGE}");
@@ -175,10 +215,15 @@ fn cmd_eval(opts: &Opts, config: SessionConfig) -> i32 {
         }
     };
     let mut session = ModelSession::new(config);
+    if opts.render && opts.out.is_none() {
+        eprintln!("forge-model: --render needs --out DIR");
+        return 2;
+    }
     let eo = EvalOptions {
         strict: opts.strict,
         full: opts.full,
         expected_rev: None,
+        check_interference: opts.check_interference,
     };
     let mut diff = match session.eval(&src, &eo) {
         Ok(d) => d,
@@ -211,6 +256,29 @@ fn cmd_eval(opts: &Opts, config: SessionConfig) -> i32 {
         if let JsonValue::Object(m) = &mut diff {
             m.insert("exports".into(), JsonValue::Array(records));
         }
+        if opts.render {
+            let rec = crate::export::preview_to(
+                &session,
+                root,
+                crate::mcp::PREVIEW_STEM,
+                &crate::preview::PreviewOptions::default(),
+            );
+            if let JsonValue::Object(m) = &mut diff {
+                match rec {
+                    Ok(r) => {
+                        m.insert(
+                            "preview_path".into(),
+                            JsonValue::String(r.path.display().to_string()),
+                        );
+                        m.insert("preview_sha256".into(), JsonValue::String(r.sha256));
+                    }
+                    Err(e) => {
+                        failed = true;
+                        m.insert("preview_error".into(), e.to_json(false));
+                    }
+                }
+            }
+        }
         print_json(&diff);
         return i32::from(failed);
     }
@@ -239,6 +307,7 @@ fn cmd_inspect(opts: &Opts, config: SessionConfig) -> i32 {
         topic: opts.topic.clone(),
         selector: opts.selector.clone(),
         full: opts.full,
+        near_gap: opts.near_gap,
     };
     match inspect(&session, &req) {
         Ok(v) => {
@@ -250,6 +319,75 @@ fn cmd_inspect(opts: &Opts, config: SessionConfig) -> i32 {
             1
         }
     }
+}
+
+fn cmd_export(opts: &Opts, config: SessionConfig) -> i32 {
+    let usage = |msg: &str| {
+        eprintln!("forge-model: {msg}\n\n{USAGE}");
+        2
+    };
+    let Some(root) = &opts.out else {
+        return usage("export needs --out DIR");
+    };
+    let Some(fmt) = &opts.format else {
+        return usage("export needs --format");
+    };
+    let format = match ExportFormat::parse(fmt) {
+        Ok(f) => f,
+        Err(e) => {
+            print_json(&e.to_json(false));
+            return 2;
+        }
+    };
+    let views = crate::preview::parse_views(opts.views.as_deref());
+    let schema = parse_step_schema(opts.step_schema.as_deref());
+    let (views, step_schema) = match (views, schema) {
+        (Ok(v), Ok(s)) => (v, s),
+        (Err(e), _) | (_, Err(e)) => {
+            print_json(&e.to_json(false));
+            return 2;
+        }
+    };
+    let src = match read_source(opts.file.as_deref()) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("forge-model: {e}");
+            return 2;
+        }
+    };
+    let mut session = ModelSession::new(config);
+    if let Err(e) = session.eval(&src, &EvalOptions::default()) {
+        print_json(&e.to_json(true));
+        return 1;
+    }
+    let eo = ExportOptions {
+        step_schema,
+        views,
+        ..ExportOptions::default()
+    };
+    let parts = match &opts.part {
+        Some(p) => vec![p.clone()],
+        None => session.part_names(),
+    };
+    if opts.name.is_some() && parts.len() > 1 {
+        return usage("--name needs --part when the script has several parts");
+    }
+    let mut records = Vec::new();
+    let mut failed = false;
+    for part in &parts {
+        match export_to_with(&session, root, part, format, opts.name.as_deref(), &eo) {
+            Ok(r) => records.push(r.to_json()),
+            Err(e) => {
+                failed = true;
+                records.push(e.to_json(false));
+            }
+        }
+    }
+    print_json(&agent_api::mcp::json_obj(vec![(
+        "exports",
+        JsonValue::Array(records),
+    )]));
+    i32::from(failed)
 }
 
 fn cmd_serve(opts: Opts, config: SessionConfig) -> i32 {
@@ -269,6 +407,7 @@ fn cmd_serve(opts: Opts, config: SessionConfig) -> i32 {
         scopes,
         deny: opts.deny,
         out_root: opts.out,
+        create_out_root: false,
     };
     let mut server = McpServer::new(ModelSession::new(config), cfg);
     match server.serve(std::io::stdin().lock(), std::io::stdout().lock()) {

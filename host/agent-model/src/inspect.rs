@@ -63,9 +63,13 @@ leaves the session untouched on any error; strict=false commits statements befor
     ),
     (
         "export",
-        "export {part, format: step|stl, name?, step_schema: ap214|ap203|ap242}. Files are written as <name>.<ext> \
-directly under the server's --out root; name is [A-Za-z0-9_-]{1,64} and defaults to the part label or name. \
-Returns {path, bytes, format, sha256}. eval accepts out:[{part, format, name?}] to export after a successful commit.",
+        "export {part, format: step|stl|dxf|png, name?, step_schema: ap214|ap203|ap242, views?}. Files are written as \
+<name>.<ext> directly under the server's --out root; name is [A-Za-z0-9_-]{1,64} and defaults to the part label or name. \
+dxf: R12 blueprint, one orthographic view per entry of views (front, top, right, iso; default all), hidden lines \
+dashed; OCCT parts get exact arcs/circles, faceted and mesh parts straight/crease edges. png: CPU-rendered 512x512 \
+sheet of the same views (2x2), flat shaded with silhouette lines, deterministic bytes. \
+Returns {path, bytes, format, sha256}. eval accepts out:[{part, format, name?, views?}] to export after a successful \
+commit, and preview:true to write every part as preview.png (returns preview_path).",
     ),
     (
         "selectors",
@@ -96,7 +100,16 @@ angle spans first to last).",
 limit, hint}]}. Rules: invalid_shape, not_closed|not_watertight, non_positive_volume, degenerate_triangles, \
 non_manifold (errors); tiny_face <0.01 mm^2, tiny_edge <0.01 mm, sliver_face 4piA/P^2 <0.01, thin_wall <0.8 mm \
 (sampled inward rays), hole_near_edge and holes_too_close (ligament < max(1 mm, hole radius); edge distance to the \
-part bbox), fillet_too_large (r > adjacent wall extent) (warn); small_feature <1e-4 of the area (info).",
+part bbox; parallel holes whose axial spans do not overlap are measured in 3D), fillet_too_large (r > the local wall: \
+distance from an adjacent flat face to the nearest opposite face behind it) (warn); small_feature <1e-4 of the area (info).",
+    ),
+    (
+        "contacts",
+        "inspect what=contacts [near_gap=1] -> {pairs:[{a, b, kind, gap_mm|volume_mm3, method}], counts}. Every \
+unordered part pair (sorted by name) is INTERFERING (overlap deeper than 0.01 mm; OCCT pairs: exact common volume, \
+others: triangle test, volume when the boolean succeeds), CONTACT (closest distance <= 0.01 mm), NEAR_GAP \
+(<= near_gap mm) or DISJOINT. eval check_interference:true makes an interfering pair with a changed part a gate \
+failure (strict: rolled back; non-strict: warn).",
     ),
     (
         "tx",
@@ -119,6 +132,8 @@ pub struct InspectRequest {
     pub topic: Option<String>,
     pub selector: Option<String>,
     pub full: bool,
+    /// `contacts`: largest clearance reported as `NEAR_GAP` (mm).
+    pub near_gap: Option<f64>,
 }
 
 fn unknown_part(session: &ModelSession, name: &str) -> ModelError {
@@ -315,15 +330,20 @@ pub fn inspect(session: &ModelSession, req: &InspectRequest) -> Result<JsonValue
             }
             Ok(v)
         }
-        "contacts" => Err(ModelError::new(
-            ErrorCode::Unsupported,
-            "inspect `contacts` is not available in this build",
-        )
-        .with_hint("available: part, history, kernel, features, lint, select, topics")),
+        "contacts" => {
+            if let Some(n) = &req.part {
+                session.part(n).ok_or_else(|| unknown_part(session, n))?;
+            }
+            let opts = crate::contacts::ContactOptions {
+                near_gap_mm: req.near_gap.unwrap_or(crate::contacts::NEAR_GAP_MM),
+                ..crate::contacts::ContactOptions::default()
+            };
+            crate::contacts::report(session, req.part.as_deref(), &opts)
+        }
         other => Err(ModelError::new(
             ErrorCode::BadArgument,
             format!("unknown inspect target `{other}`"),
         )
-        .with_hint("what: part | history | kernel | features | lint | select | topics")),
+        .with_hint("what: part | history | kernel | features | lint | select | contacts | topics")),
     }
 }

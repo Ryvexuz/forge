@@ -9,6 +9,12 @@
 //! [`PolicyBudget`] command budget. The default grant is `read_only`, so a server started
 //! without `--grant` can inspect but never write (fail closed). Files are only written
 //! under `--out`, into new directories named by a validated slug.
+//!
+//! `--model-tools` (opt-in) adds the agent modeling surface as `model.eval`, `model.inspect`,
+//! `model.tx` and `model.export` ([`crate::agent_model_bridge`]). They pass the same gate:
+//! `model.inspect` and `model.tx` `status` need `read_only`; `model.eval`, mutating `model.tx`
+//! ops and `model.export` need `scene_mutate` and cost one command. Model files are written only
+//! under `--out/agent-model/`.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, Read, Write};
@@ -23,6 +29,7 @@ use agent_api::{
     parse_json,
 };
 
+use crate::agent_model_bridge::{self, AgentModelBridge};
 use crate::capability_pipeline::CapabilityPipeline;
 use crate::habit_editor::brief;
 
@@ -46,6 +53,8 @@ pub struct AgentGrant {
     pub scopes: BTreeSet<PermissionScope>,
     pub budget: PolicyBudget,
     pub out_dir: Option<PathBuf>,
+    /// Serve the opt-in agent modeling tools (`model.*`).
+    pub model_tools: bool,
 }
 
 impl Default for AgentGrant {
@@ -54,11 +63,12 @@ impl Default for AgentGrant {
             scopes: BTreeSet::from([PermissionScope::ReadOnly]),
             budget: PolicyBudget::default(),
             out_dir: None,
+            model_tools: false,
         }
     }
 }
 
-pub const USAGE: &str = "Usage: broadsword-studio --agent [--mcp] [--grant <scope>[,<scope>...]] [--out <dir>] [--max-commands <n>] [--max-entities <n>] [--deny <tool-or-capability>]...\nScopes: read_only (default), scene_mutate, compute, destructive. Reads JSON-RPC 2.0 lines on stdin and answers on stdout. No network listener.";
+pub const USAGE: &str = "Usage: broadsword-studio --agent [--mcp] [--grant <scope>[,<scope>...]] [--out <dir>] [--max-commands <n>] [--max-entities <n>] [--deny <tool-or-capability>]... [--model-tools]\nScopes: read_only (default), scene_mutate, compute, destructive. Reads JSON-RPC 2.0 lines on stdin and answers on stdout. No network listener. --model-tools adds model.eval, model.inspect, model.tx and model.export (agent modeling surface).";
 
 /// Parses the flags that follow `--agent`. Returns the grant and whether MCP framing is on.
 pub fn parse_agent_args(args: &[String]) -> Result<(AgentGrant, bool), String> {
@@ -77,6 +87,7 @@ pub fn parse_agent_args(args: &[String]) -> Result<(AgentGrant, bool), String> {
     while i < args.len() {
         match args[i].as_str() {
             "--mcp" => mcp = true,
+            "--model-tools" => grant.model_tools = true,
             "--grant" => {
                 i += 1;
                 for scope in value(i, "--grant")?.split(',') {
@@ -116,6 +127,8 @@ enum Refusal {
     Rpc(i64, String, &'static str),
     /// The tool ran its own validation and failed without side effects.
     Tool(String),
+    /// A bridged tool failed with a structured error payload.
+    ToolJson(JsonValue),
 }
 
 fn denied(message: impl Into<String>) -> Refusal {
@@ -224,6 +237,7 @@ pub struct AgentStdioServer {
     commands_used: usize,
     pipeline: CapabilityPipeline,
     session: AgentSession,
+    model: Option<AgentModelBridge>,
 }
 
 /// Skips input up to and including the next `\n` (or EOF) without buffering it: memory
@@ -250,6 +264,9 @@ fn discard_line<R: BufRead>(input: &mut R) -> std::io::Result<()> {
 impl AgentStdioServer {
     pub fn new(grant: AgentGrant, mcp: bool) -> Self {
         let session = AgentSession::new(grant.budget.clone());
+        let model = grant
+            .model_tools
+            .then(|| AgentModelBridge::new(grant.scopes.clone(), grant.out_dir.as_deref()));
         Self {
             grant,
             mcp,
@@ -257,7 +274,13 @@ impl AgentStdioServer {
             commands_used: 0,
             pipeline: CapabilityPipeline::new(),
             session,
+            model,
         }
+    }
+
+    /// The agent modeling bridge, when started with `--model-tools`.
+    pub fn model_bridge(&self) -> Option<&AgentModelBridge> {
+        self.model.as_ref()
     }
 
     pub fn commands_used(&self) -> usize {
@@ -357,6 +380,22 @@ impl AgentStdioServer {
                     JsonValue::String("tool_failed".into()),
                 )])),
             ),
+            Err(Refusal::ToolJson(detail)) => {
+                let message = detail
+                    .get("message")
+                    .and_then(JsonValue::as_str)
+                    .unwrap_or("tool failed")
+                    .to_string();
+                rpc_error(
+                    id,
+                    INTERNAL_ERROR,
+                    &message,
+                    Some(json_obj(vec![
+                        ("code", JsonValue::String("tool_failed".into())),
+                        ("detail", detail),
+                    ])),
+                )
+            }
         })
     }
 
@@ -416,6 +455,7 @@ impl AgentStdioServer {
                     Err(Refusal::Tool(message)) => {
                         Ok(tool_result(JsonValue::String(message), true))
                     }
+                    Err(Refusal::ToolJson(detail)) => Ok(tool_result(detail, true)),
                     Err(rpc) => Err(rpc),
                 }
             }
@@ -428,7 +468,7 @@ impl AgentStdioServer {
     }
 
     fn tools_list(&self) -> JsonValue {
-        let tools = tool_specs()
+        let mut tools: Vec<JsonValue> = tool_specs()
             .into_iter()
             .map(|(name, description, schema)| {
                 json_obj(vec![
@@ -438,6 +478,17 @@ impl AgentStdioServer {
                 ])
             })
             .collect();
+        if self.model.is_some() {
+            tools.extend(agent_model_bridge::tool_specs().into_iter().map(
+                |(name, description, schema)| {
+                    json_obj(vec![
+                        ("name", JsonValue::String(name)),
+                        ("description", JsonValue::String(description)),
+                        ("inputSchema", schema),
+                    ])
+                },
+            ));
+        }
         json_obj(vec![("tools", JsonValue::Array(tools))])
     }
 
@@ -647,12 +698,58 @@ impl AgentStdioServer {
                 self.commands_used += 1;
                 Ok(value)
             }
+            model if self.model.is_some() && agent_model_bridge::is_model_tool(model) => {
+                self.call_model_tool(model, args)
+            }
             other => Err(Refusal::Rpc(
                 METHOD_NOT_FOUND,
                 format!("unknown tool '{other}'"),
                 "method_not_found",
             )),
         }
+    }
+
+    /// `model.*`: the shared policy gate, then the agent modeling session. Read-only calls are
+    /// free; calls that change the session or write files cost one command when they run.
+    fn call_model_tool(&mut self, name: &str, args: &JsonValue) -> Result<JsonValue, Refusal> {
+        if args.as_object().is_none() {
+            return Err(invalid("arguments must be an object"));
+        }
+        let scope = AgentModelBridge::required_scope(name, args)
+            .ok_or_else(|| invalid(format!("{name}: missing or unknown `op`")))?;
+        let cost = usize::from(scope != PermissionScope::ReadOnly);
+        self.authorize(&[name], scope, cost)?;
+        if name != agent_model_bridge::TOOL_EXPORT && AgentModelBridge::writes_files(name, args) {
+            // `model.eval` with `preview` / `out` writes files: `--deny model.export` covers it.
+            self.authorize(
+                &[agent_model_bridge::TOOL_EXPORT],
+                PermissionScope::SceneMutate,
+                0,
+            )?;
+        }
+        let Some(bridge) = self.model.as_mut() else {
+            return Err(Refusal::Rpc(
+                METHOD_NOT_FOUND,
+                format!("unknown tool '{name}'"),
+                "method_not_found",
+            ));
+        };
+        let result = bridge.call(name, args);
+        // A fused export may fail after the eval committed (`ok: true`): that still ran.
+        let ran = match &result {
+            Ok(_) => true,
+            Err(agent_model::ToolError::Tool(v)) => {
+                v.get("ok").and_then(JsonValue::as_bool) == Some(true)
+            }
+            Err(agent_model::ToolError::Rpc(..)) => false,
+        };
+        if ran {
+            self.commands_used += cost;
+        }
+        result.map_err(|e| match e {
+            agent_model::ToolError::Tool(v) => Refusal::ToolJson(v),
+            agent_model::ToolError::Rpc(code, message, kind) => Refusal::Rpc(code, message, kind),
+        })
     }
 
     fn capabilities_report(&self) -> JsonValue {
@@ -970,5 +1067,284 @@ mod tests {
         assert_eq!(error_code(&reply), Some(BUDGET_EXCEEDED), "{reply:?}");
         assert_eq!(s.commands_used(), 0);
         assert!(!out.exists(), "a refused call created the output directory");
+    }
+
+    fn model_server(
+        scopes: &[PermissionScope],
+        out: Option<PathBuf>,
+        mcp: bool,
+    ) -> AgentStdioServer {
+        let mut grant = AgentGrant {
+            out_dir: out,
+            model_tools: true,
+            ..AgentGrant::default()
+        };
+        grant.scopes.extend(scopes.iter().copied());
+        AgentStdioServer::new(grant, mcp)
+    }
+
+    fn call(server: &mut AgentStdioServer, id: i64, method: &str, params: &str) -> JsonValue {
+        line(
+            server,
+            &format!(r#"{{"jsonrpc":"2.0","id":{id},"method":"{method}","params":{params}}}"#),
+        )
+    }
+
+    #[test]
+    fn model_tools_are_opt_in_and_listed_after_the_studio_tools() {
+        let (grant, _) = parse_agent_args(&["--model-tools".to_string()]).unwrap();
+        assert!(grant.model_tools);
+        assert!(!AgentGrant::default().model_tools);
+        let mut plain = AgentStdioServer::new(AgentGrant::default(), false);
+        assert!(plain.model_bridge().is_none());
+        let reply = call(&mut plain, 1, "model.inspect", "{}");
+        assert_eq!(error_code(&reply), Some(METHOD_NOT_FOUND));
+        let mut s = model_server(&[], None, false);
+        let list = line(&mut s, r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#);
+        let names: Vec<String> = list
+            .get("result")
+            .and_then(|r| r.get("tools"))
+            .and_then(JsonValue::as_array)
+            .unwrap()
+            .iter()
+            .map(|t| t.get("name").unwrap().as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(
+            names,
+            [
+                TOOL_CAPABILITIES,
+                TOOL_BUILD_LEVEL,
+                TOOL_PLAYTEST,
+                TOOL_INVOKE,
+                "model.eval",
+                "model.inspect",
+                "model.tx",
+                "model.export"
+            ]
+        );
+    }
+
+    #[test]
+    fn model_tools_pass_the_scope_gate() {
+        let mut s = model_server(&[], None, false);
+        // read_only: inspect and tx status run; eval and mutating tx are refused untouched.
+        let topics = call(&mut s, 1, "model.inspect", r#"{"what":"topics"}"#);
+        assert!(topics.get("result").is_some(), "{topics:?}");
+        let status = call(&mut s, 2, "model.tx", r#"{"op":"status"}"#);
+        assert_eq!(
+            status
+                .get("result")
+                .and_then(|r| r.get("rev"))
+                .and_then(JsonValue::as_i64),
+            Some(0)
+        );
+        for (m, p) in [
+            ("model.eval", r#"{"code":"a = box(1,1,1)"}"#),
+            ("model.tx", r#"{"op":"undo"}"#),
+            ("model.export", r#"{"part":"a","format":"step"}"#),
+        ] {
+            assert_eq!(
+                error_code(&call(&mut s, 3, m, p)),
+                Some(POLICY_DENIED),
+                "{m}"
+            );
+        }
+        assert_eq!(
+            error_code(&call(&mut s, 4, "model.tx", r#"{"op":"explode"}"#)),
+            Some(INVALID_PARAMS)
+        );
+        assert_eq!(s.model_bridge().unwrap().rev(), 0);
+        assert_eq!(s.commands_used(), 0);
+    }
+
+    #[test]
+    fn model_eval_charges_the_budget_and_honours_deny_and_staleness() {
+        let mut s = model_server(&[PermissionScope::SceneMutate], None, false);
+        let ok = call(&mut s, 1, "model.eval", r#"{"code":"a = box(10, 10, 10)"}"#);
+        assert_eq!(
+            ok.get("result")
+                .and_then(|r| r.get("rev"))
+                .and_then(JsonValue::as_i64),
+            Some(1),
+            "{ok:?}"
+        );
+        assert_eq!(s.commands_used(), 1);
+        // Read-only calls stay free.
+        call(&mut s, 2, "model.inspect", r#"{"what":"part","part":"a"}"#);
+        assert_eq!(s.commands_used(), 1);
+        // Stale expected_rev: structured refusal, nothing changes, nothing charged.
+        let stale = call(
+            &mut s,
+            3,
+            "model.eval",
+            r#"{"code":"a = box(1,1,1)","expected_rev":0}"#,
+        );
+        let detail = stale
+            .get("error")
+            .and_then(|e| e.get("data"))
+            .and_then(|d| d.get("detail"));
+        assert_eq!(
+            detail.and_then(|d| d.get("stale")),
+            Some(&JsonValue::Bool(true)),
+            "{stale:?}"
+        );
+        assert_eq!(s.model_bridge().unwrap().rev(), 1);
+        assert_eq!(s.commands_used(), 1);
+
+        let mut grant = AgentGrant {
+            model_tools: true,
+            ..AgentGrant::default()
+        };
+        grant.scopes.insert(PermissionScope::SceneMutate);
+        grant.budget.max_commands = 1;
+        grant.budget.denied_commands.insert("model.tx".into());
+        let mut b = AgentStdioServer::new(grant, false);
+        call(&mut b, 1, "model.eval", r#"{"code":"a = box(1,1,1)"}"#);
+        assert_eq!(
+            error_code(&call(
+                &mut b,
+                2,
+                "model.eval",
+                r#"{"code":"b = box(1,1,1)"}"#
+            )),
+            Some(BUDGET_EXCEEDED)
+        );
+        assert_eq!(
+            error_code(&call(&mut b, 3, "model.tx", r#"{"op":"status"}"#)),
+            Some(POLICY_DENIED)
+        );
+        assert_eq!(b.model_bridge().unwrap().session().part_names(), ["a"]);
+    }
+
+    #[test]
+    fn deny_model_export_also_blocks_model_eval_file_writes() {
+        let out = std::env::temp_dir().join(format!("bs-agent-model-deny-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&out);
+        std::fs::create_dir_all(&out).unwrap();
+        let mut grant = AgentGrant {
+            out_dir: Some(out.clone()),
+            model_tools: true,
+            ..AgentGrant::default()
+        };
+        grant.scopes.insert(PermissionScope::SceneMutate);
+        grant
+            .budget
+            .denied_commands
+            .insert(agent_model_bridge::TOOL_EXPORT.into());
+        let mut s = AgentStdioServer::new(grant, false);
+        // A plain eval (no preview, no out) still runs.
+        let ok = call(&mut s, 1, "model.eval", r#"{"code":"a = box(10, 10, 10)"}"#);
+        assert!(ok.get("result").is_some(), "{ok:?}");
+        let empty_out = call(
+            &mut s,
+            2,
+            "model.eval",
+            r#"{"code":"c = box(1,1,1,at=(20,0,0))","out":[],"preview":false}"#,
+        );
+        assert!(empty_out.get("result").is_some(), "{empty_out:?}");
+        for (m, p) in [
+            ("model.export", r#"{"part":"a","format":"stl"}"#),
+            (
+                "model.eval",
+                r#"{"code":"b = box(1,1,1,at=(40,0,0))","preview":true}"#,
+            ),
+            (
+                "model.eval",
+                r#"{"code":"b = box(1,1,1,at=(40,0,0))","out":[{"part":"a","format":"stl"}]}"#,
+            ),
+        ] {
+            assert_eq!(
+                error_code(&call(&mut s, 3, m, p)),
+                Some(POLICY_DENIED),
+                "{m} {p}"
+            );
+        }
+        assert_eq!(s.model_bridge().unwrap().rev(), 2);
+        assert_eq!(s.commands_used(), 2);
+        assert!(!out.join(agent_model_bridge::OUT_SUBDIR).exists());
+        assert_eq!(std::fs::read_dir(&out).unwrap().count(), 0);
+        let _ = std::fs::remove_dir_all(&out);
+    }
+
+    #[test]
+    fn model_export_is_contained_under_out() {
+        let out = std::env::temp_dir().join(format!("bs-agent-model-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&out);
+        // Without --out the export is refused by policy.
+        let mut none = model_server(&[PermissionScope::SceneMutate], None, false);
+        call(
+            &mut none,
+            1,
+            "model.eval",
+            r#"{"code":"a = box(10, 10, 10)"}"#,
+        );
+        assert_eq!(
+            error_code(&call(
+                &mut none,
+                2,
+                "model.export",
+                r#"{"part":"a","format":"stl"}"#
+            )),
+            Some(POLICY_DENIED)
+        );
+        std::fs::create_dir_all(&out).unwrap();
+        let mut s = model_server(&[PermissionScope::SceneMutate], Some(out.clone()), true);
+        line(
+            &mut s,
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}"#,
+        );
+        let tool = |s: &mut AgentStdioServer, id: i64, name: &str, args: &str| {
+            call(
+                s,
+                id,
+                "tools/call",
+                &format!(r#"{{"name":"{name}","arguments":{args}}}"#),
+            )
+        };
+        let ev = tool(&mut s, 2, "model.eval", r#"{"code":"a = box(10, 10, 10)"}"#);
+        assert_eq!(
+            ev.get("result").and_then(|r| r.get("isError")),
+            Some(&JsonValue::Bool(false)),
+            "{ev:?}"
+        );
+        for (fmt, ext) in [("stl", "stl"), ("dxf", "dxf"), ("png", "png")] {
+            let r = tool(
+                &mut s,
+                3,
+                "model.export",
+                &format!(r#"{{"part":"a","format":"{fmt}","name":"plate"}}"#),
+            );
+            let path = r
+                .get("result")
+                .and_then(|r| r.get("structuredContent"))
+                .and_then(|c| c.get("path"))
+                .and_then(JsonValue::as_str)
+                .unwrap_or_else(|| panic!("{fmt}: {r:?}"))
+                .to_string();
+            let want = std::fs::canonicalize(out.join(agent_model_bridge::OUT_SUBDIR))
+                .unwrap()
+                .join(format!("plate.{ext}"));
+            assert_eq!(PathBuf::from(&path), want);
+        }
+        // Escapes are refused as tool errors and write nothing.
+        for bad in ["../evil", "/tmp/evil", "a/b"] {
+            let r = tool(
+                &mut s,
+                4,
+                "model.export",
+                &format!(r#"{{"part":"a","format":"stl","name":"{bad}"}}"#),
+            );
+            let res = r.get("result").unwrap();
+            assert_eq!(res.get("isError"), Some(&JsonValue::Bool(true)), "{bad}");
+        }
+        assert!(!out.join("evil.stl").exists());
+        let mut written: Vec<String> = std::fs::read_dir(out.join(agent_model_bridge::OUT_SUBDIR))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        written.sort();
+        assert_eq!(written, ["plate.dxf", "plate.png", "plate.stl"]);
+        assert_eq!(s.commands_used(), 4);
+        let _ = std::fs::remove_dir_all(&out);
     }
 }

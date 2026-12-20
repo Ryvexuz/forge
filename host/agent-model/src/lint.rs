@@ -132,6 +132,105 @@ fn f(
     }
 }
 
+/// One bore (hole) for the spacing rules: center, radius, canonical axis and axial span
+/// `[s0, s1]` measured as `dot(p, axis)`.
+struct Bore {
+    center: V3,
+    r: f64,
+    axis: V3,
+    s0: f64,
+    s1: f64,
+}
+
+/// Bores of `t`; one hole split into several faces along its axis is merged into one span.
+fn bore_records(t: &Topo) -> Vec<Bore> {
+    let mut bores: Vec<Bore> = Vec::new();
+    for i in 0..t.faces.len() {
+        if !is_bore(&t.faces[i]) {
+            continue;
+        }
+        let Some(rd) = round_of(t, i) else { continue };
+        // Canonical axis direction (largest component positive) so spans compare.
+        let k = (0..3)
+            .max_by(|a, b| rd.axis[*a].abs().total_cmp(&rd.axis[*b].abs()))
+            .unwrap_or(2);
+        let axis = if rd.axis[k] < 0.0 {
+            rd.axis.map(|c| -c)
+        } else {
+            rd.axis
+        };
+        let mid = dot(rd.center, axis);
+        let (s0, s1) = (mid - 0.5 * rd.len, mid + 0.5 * rd.len);
+        let r = rd.d / 2.0;
+        let dup = bores.iter_mut().find(|b| {
+            let v = sub(rd.center, b.center);
+            let along = dot(v, b.axis);
+            (b.r - r).abs() <= 1e-6
+                && dot(b.axis, axis).abs() >= 1.0 - 1e-6
+                && (dot(v, v) - along * along).max(0.0).sqrt() <= 1e-6
+        });
+        match dup {
+            Some(b) => {
+                b.s0 = b.s0.min(s0);
+                b.s1 = b.s1.max(s1);
+            }
+            None => bores.push(Bore {
+                center: rd.center,
+                r,
+                axis,
+                s0,
+                s1,
+            }),
+        }
+    }
+    bores
+}
+
+/// Local wall behind planar face `g` at the fillet `fillet`: the distance from `g` to the nearest
+/// opposite-facing planar face behind it whose extent overlaps the fillet across the wall. Falls
+/// back to the part's extent along an axis-aligned normal when no such face exists.
+fn local_wall(
+    t: &Topo,
+    g: usize,
+    fillet: &crate::select::topo::TFace,
+    s: &crate::kernel::Summary,
+) -> Option<f64> {
+    let Surf::Plane { n, .. } = t.faces[g].surf else {
+        return None;
+    };
+    let tol = t.tol() * 10.0;
+    let origin = t.faces[g].center;
+    let mut best: Option<f64> = None;
+    for (hi, h) in t.faces.iter().enumerate() {
+        if hi == g {
+            continue;
+        }
+        let Surf::Plane { n: m, .. } = h.surf else {
+            continue;
+        };
+        if dot(n, m) > -1.0 + 1e-6 {
+            continue;
+        }
+        let d = dot(sub(origin, h.center), n);
+        if d <= tol {
+            continue;
+        }
+        // Overlap across the wall: compare extents in the directions perpendicular to `n`.
+        let overlaps = (0..3).all(|k| {
+            n[k].abs() >= 1.0 - 1e-9
+                || (h.bmin[k] <= fillet.bmax[k] + tol && fillet.bmin[k] <= h.bmax[k] + tol)
+        });
+        if overlaps {
+            best = Some(best.map_or(d, |b: f64| b.min(d)));
+        }
+    }
+    best.or_else(|| {
+        (0..3)
+            .find(|k| n[*k].abs() >= 1.0 - 1e-9)
+            .map(|k| s.bbox_max[k] - s.bbox_min[k])
+    })
+}
+
 /// Runs every rule on one part.
 pub fn lint_part(name: &str, part: &Part, t: &Topo, wall: Option<Wall>) -> Vec<Finding> {
     let s = &part.summary;
@@ -272,25 +371,9 @@ pub fn lint_part(name: &str, part: &Part, t: &Topo, wall: Option<Wall>) -> Vec<F
         ));
     }
     // Holes: distance to the part boundary and to each other.
-    let mut bores: Vec<(V3, f64, V3)> = Vec::new();
-    for i in 0..t.faces.len() {
-        if !is_bore(&t.faces[i]) {
-            continue;
-        }
-        let Some(rd) = round_of(t, i) else { continue };
-        // One hole split into several faces along its axis counts once.
-        let dup = bores.iter().any(|(c, r, a)| {
-            let v = sub(rd.center, *c);
-            let along = dot(v, *a);
-            (r - rd.d / 2.0).abs() <= 1e-6
-                && dot(*a, rd.axis).abs() >= 1.0 - 1e-6
-                && (dot(v, v) - along * along).max(0.0).sqrt() <= 1e-6
-        });
-        if !dup {
-            bores.push((rd.center, rd.d / 2.0, rd.axis));
-        }
-    }
-    for (c, r, axis) in &bores {
+    let bores = bore_records(t);
+    for h in &bores {
+        let (c, r, axis) = (h.center, h.r, h.axis);
         let Some(k) = (0..3).find(|k| axis[*k].abs() >= 1.0 - 1e-9) else {
             continue;
         };
@@ -298,13 +381,13 @@ pub fn lint_part(name: &str, part: &Part, t: &Topo, wall: Option<Wall>) -> Vec<F
             .filter(|i| *i != k)
             .map(|i| (c[i] - r - s.bbox_min[i]).min(s.bbox_max[i] - c[i] - r))
             .fold(f64::INFINITY, f64::min);
-        let limit = MIN_LIGAMENT_MM.max(*r);
+        let limit = MIN_LIGAMENT_MM.max(r);
         if lig < limit - 1e-9 {
             out.push(f(
                 "hole_near_edge",
                 "warn",
                 name,
-                Some(*c),
+                Some(c),
                 Some(lig),
                 Some(limit),
                 "move the hole inward or reduce its diameter",
@@ -313,18 +396,25 @@ pub fn lint_part(name: &str, part: &Part, t: &Topo, wall: Option<Wall>) -> Vec<F
     }
     for i in 0..bores.len() {
         for j in i + 1..bores.len() {
-            let (ci, ri, ai) = bores[i];
-            let (cj, rj, _) = bores[j];
-            let v = sub(cj, ci);
-            let along = dot(v, ai);
+            let (hi, hj) = (&bores[i], &bores[j]);
+            let v = sub(hj.center, hi.center);
+            let along = dot(v, hi.axis);
             let perp = (dot(v, v) - along * along).max(0.0).sqrt();
-            if perp <= 1e-6 || dot(ai, bores[j].2).abs() < 1.0 - 1e-6 {
+            if perp <= 1e-6 || dot(hi.axis, hj.axis).abs() < 1.0 - 1e-6 {
                 continue;
             }
-            let lig = perp - ri - rj;
-            let limit = MIN_LIGAMENT_MM.max(ri.min(rj));
+            // Material between the two bores: radial clearance, and when their axial spans do
+            // not overlap (stacked at different heights) the 3D distance across the axial gap.
+            let radial = perp - hi.r - hj.r;
+            let axial = (hj.s0 - hi.s1).max(hi.s0 - hj.s1);
+            let lig = if axial > 1e-9 {
+                radial.max(0.0).hypot(axial)
+            } else {
+                radial
+            };
+            let limit = MIN_LIGAMENT_MM.max(hi.r.min(hj.r));
             if lig < limit - 1e-9 {
-                let mid = std::array::from_fn(|k| 0.5 * (ci[k] + cj[k]));
+                let mid = std::array::from_fn(|k| 0.5 * (hi.center[k] + hj.center[k]));
                 out.push(f(
                     "holes_too_close",
                     "warn",
@@ -348,10 +438,10 @@ pub fn lint_part(name: &str, part: &Part, t: &Topo, wall: Option<Wall>) -> Vec<F
         let mut wall_limit = f64::INFINITY;
         for e in t.face_edges(fi) {
             for g in &t.edges[e].faces {
-                if let Surf::Plane { n, .. } = t.faces[*g].surf
-                    && let Some(k) = (0..3).find(|k| n[*k].abs() >= 1.0 - 1e-9)
+                if *g != fi
+                    && let Some(w) = local_wall(t, *g, face, s)
                 {
-                    wall_limit = wall_limit.min(s.bbox_max[k] - s.bbox_min[k]);
+                    wall_limit = wall_limit.min(w);
                 }
             }
         }

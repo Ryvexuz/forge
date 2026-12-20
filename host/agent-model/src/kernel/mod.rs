@@ -427,6 +427,18 @@ impl Body {
         }
     }
 
+    /// Welds triangle-body vertices closer than `tol` (mm) and drops the caps that collapse;
+    /// unchanged when that would open the surface. OCCT bodies are returned as they are.
+    pub fn welded(&self, tol: f64) -> Self {
+        match self {
+            Self::Occt(_) => self.clone(),
+            Self::Faceted(m) | Self::Mesh(m) => Self::tri(
+                self.engine(),
+                mesh::remove_caps(mesh::weld_close((**m).clone(), tol)),
+            ),
+        }
+    }
+
     /// One-way B-rep -> mesh conversion. Mesh bodies are returned unchanged.
     pub fn to_mesh(&self, lin_deflection: f64) -> Result<Self, ModelError> {
         match self {
@@ -529,6 +541,16 @@ impl Body {
         }
     }
 
+    /// World-space triangles of the body (mm). OCCT bodies are tessellated with
+    /// `lin_deflection` (mm, serial meshing, so the result is deterministic); mesh-backed
+    /// bodies return their own triangles.
+    pub fn triangle_soup(&self, lin_deflection: f64) -> Result<Vec<[[f64; 3]; 3]>, ModelError> {
+        match self {
+            Self::Occt(s) => occt::triangle_soup(s, lin_deflection),
+            Self::Faceted(m) | Self::Mesh(m) => Ok(mesh_triangles(m)),
+        }
+    }
+
     /// Underlying triangle mesh for mesh-backed engines.
     pub fn mesh(&self) -> Option<&Mesh> {
         self.triangles()
@@ -541,4 +563,14 @@ impl Body {
             _ => None,
         }
     }
+}
+
+/// World-space triangles of a half-edge mesh, in face order.
+pub fn mesh_triangles(m: &Mesh) -> Vec<[[f64; 3]; 3]> {
+    let (verts, tris) = m.to_triangles();
+    let p = |i: usize| {
+        let v = verts[i];
+        [v.x, v.y, v.z]
+    };
+    tris.iter().map(|t| [p(t[0]), p(t[1]), p(t[2])]).collect()
 }

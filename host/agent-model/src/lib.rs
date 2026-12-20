@@ -2,8 +2,9 @@
 //!
 //! A compact declarative language (`.fmodel`), named parts on two kernels (`brep` default via
 //! OCCT with a faceted pure-Rust fallback, `mesh` opt-in via `mesh_kernel`), transactional
-//! evaluation with an invariant gate and strict rollback, compact spatial diffs, STEP/STL export
-//! and a four-tool MCP server (`eval`, `inspect`, `tx`, `export`).
+//! evaluation with an invariant gate and strict rollback, compact spatial diffs, STEP/STL export,
+//! a CPU 4-view PNG preview, DXF R12 blueprints, assembly contact classification and a four-tool
+//! MCP server (`eval`, `inspect`, `tx`, `export`).
 //!
 //! ```no_run
 //! use agent_model::{EvalOptions, ModelSession};
@@ -15,7 +16,9 @@
 #![deny(unsafe_code)]
 
 pub mod cli;
+pub mod contacts;
 pub mod diff;
+pub mod drawing;
 pub mod dsl;
 pub mod error;
 pub mod eval;
@@ -26,15 +29,18 @@ pub mod kernel;
 pub mod lint;
 pub mod mcp;
 pub mod ops;
+pub mod preview;
 pub mod prov;
 pub mod select;
 pub mod session;
 pub mod tx;
 
+pub use contacts::{ContactKind, ContactOptions};
 pub use error::{ErrorCode, ModelError, Pos};
-pub use export::{ExportFormat, ExportRecord};
+pub use export::{ExportFormat, ExportOptions, ExportRecord};
 pub use inspect::InspectRequest;
 pub use kernel::{BrepBackend, KernelTag};
-pub use mcp::{McpServer, ServerConfig};
+pub use mcp::{McpServer, ServerConfig, ToolError};
+pub use preview::{PreviewOptions, View};
 pub use session::{EvalOptions, ModelSession, SessionConfig};
 pub use tx::TxOp;
