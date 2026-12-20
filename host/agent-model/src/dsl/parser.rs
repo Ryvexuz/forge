@@ -3,10 +3,14 @@
 //! ```text
 //! program := { stmt (NEWLINE | ';') }
 //! stmt    := 'units' IDENT | 'kernel' IDENT | IDENT '=' expr | call
-//! expr    := sum { '|' (call | IDENT) }          # a line starting with `|` continues the statement
+//! expr    := conj { '|' conj }        # a line starting with `|` continues the statement;
+//!                                     # `| call` / `| IDENT` pipes, any other right side is a
+//!                                     # selector union (`top | bottom.outer_rim`)
+//! conj    := sum { '&' sum }
 //! sum     := product { ('+' | '-') product }
 //! product := unary { ('*' | '/') unary }
-//! unary   := '-' unary | primary
+//! unary   := '-' unary | '!' unary | postfix
+//! postfix := primary { '.' (IDENT | call) }
 //! primary := NUMBER[unit] | STRING | 'true' | 'false' | IDENT | call
 //!          | '(' expr ')' | '(' expr ',' expr {',' expr} ')' | '[' [expr {',' expr}] ']'
 //! call    := IDENT '(' [arg {',' arg}] ')'
@@ -184,7 +188,7 @@ impl Parser {
     fn expr(&mut self) -> Result<Expr, ModelError> {
         let pos = self.peek().pos;
         self.enter(pos)?;
-        let mut lhs = self.sum()?;
+        let mut lhs = self.conj()?;
         let mut links = 0;
         loop {
             // A newline followed by `|` continues the pipe chain.
@@ -206,16 +210,39 @@ impl Parser {
                 self.bump();
             }
             let t = self.peek().clone();
-            let call = match (&t.tok, self.peek_at(1)) {
-                (Tok::Ident(_), Tok::LParen) => self.call()?,
-                (Tok::Ident(name), _) => {
-                    self.bump();
-                    Call {
-                        name: name.clone(),
-                        pos: t.pos,
-                        args: Vec::new(),
-                    }
-                }
+            let rhs = self.conj()?;
+            lhs = match rhs.kind {
+                ExprKind::Call(call) => Expr {
+                    pos: lhs.pos,
+                    kind: ExprKind::Pipe {
+                        lhs: Box::new(lhs),
+                        call,
+                    },
+                },
+                ExprKind::Ident(name) if name != "true" && name != "false" => Expr {
+                    pos: lhs.pos,
+                    kind: ExprKind::Pipe {
+                        lhs: Box::new(lhs),
+                        call: Call {
+                            name,
+                            pos: rhs.pos,
+                            args: Vec::new(),
+                        },
+                    },
+                },
+                kind @ (ExprKind::Member { .. }
+                | ExprKind::Not(_)
+                | ExprKind::Bin {
+                    op: BinOp::And | BinOp::Or,
+                    ..
+                }) => Expr {
+                    pos: pipe_pos,
+                    kind: ExprKind::Bin {
+                        op: BinOp::Or,
+                        lhs: Box::new(lhs),
+                        rhs: Box::new(Expr { kind, pos: rhs.pos }),
+                    },
+                },
                 _ => {
                     return Err(perr(
                         t.pos,
@@ -227,15 +254,29 @@ impl Parser {
                     ));
                 }
             };
+        }
+        self.depth -= 1 + links;
+        Ok(lhs)
+    }
+
+    fn conj(&mut self) -> Result<Expr, ModelError> {
+        let mut lhs = self.sum()?;
+        let mut links = 0;
+        while self.peek().tok == Tok::Amp {
+            let pos = self.bump().pos;
+            self.enter(pos)?;
+            links += 1;
+            let rhs = self.sum()?;
             lhs = Expr {
-                pos: lhs.pos,
-                kind: ExprKind::Pipe {
+                pos,
+                kind: ExprKind::Bin {
+                    op: BinOp::And,
                     lhs: Box::new(lhs),
-                    call,
+                    rhs: Box::new(rhs),
                 },
             };
         }
-        self.depth -= 1 + links;
+        self.depth -= links;
         Ok(lhs)
     }
 
@@ -302,7 +343,55 @@ impl Parser {
                 kind: ExprKind::Neg(Box::new(inner)),
             });
         }
-        self.primary()
+        if self.peek().tok == Tok::Bang {
+            let pos = self.bump().pos;
+            self.enter(pos)?;
+            let inner = self.unary()?;
+            self.depth -= 1;
+            return Ok(Expr {
+                pos,
+                kind: ExprKind::Not(Box::new(inner)),
+            });
+        }
+        self.postfix()
+    }
+
+    fn postfix(&mut self) -> Result<Expr, ModelError> {
+        let mut lhs = self.primary()?;
+        let mut links = 0;
+        while self.peek().tok == Tok::Dot {
+            let pos = self.bump().pos;
+            self.enter(pos)?;
+            links += 1;
+            let t = self.peek().clone();
+            let call = match (&t.tok, self.peek_at(1)) {
+                (Tok::Ident(_), Tok::LParen) => self.call()?,
+                (Tok::Ident(name), _) => {
+                    self.bump();
+                    Call {
+                        name: name.clone(),
+                        pos: t.pos,
+                        args: Vec::new(),
+                    }
+                }
+                _ => {
+                    return Err(perr(
+                        t.pos,
+                        format!("expected a name after `.` but found {}", t.tok.describe()),
+                        "refine selectors like `top.outer_rim` or `base.top`",
+                    ));
+                }
+            };
+            lhs = Expr {
+                pos: lhs.pos,
+                kind: ExprKind::Member {
+                    lhs: Box::new(lhs),
+                    call,
+                },
+            };
+        }
+        self.depth -= links;
+        Ok(lhs)
     }
 
     fn primary(&mut self) -> Result<Expr, ModelError> {
@@ -462,5 +551,39 @@ mod tests {
         assert_eq!(e.pos, Some(Pos { line: 1, col: 6 }));
         let e = parse("Box = 1").unwrap_err();
         assert!(e.message.contains("uppercase"));
+    }
+
+    #[test]
+    fn parses_selector_expressions() {
+        let stmts = parse(
+            "p = p | fillet(r=1, edges=top.outer_rim | feature(\"boss\").base_junction & !sharp)",
+        )
+        .unwrap();
+        let StmtKind::Assign { expr, .. } = &stmts[0].kind else {
+            panic!("expected assignment");
+        };
+        let ExprKind::Pipe { call, .. } = &expr.kind else {
+            panic!("expected a pipe");
+        };
+        let edges = &call.args[1].value;
+        // `|` binds loosest: (top.outer_rim) | ((feature.base_junction) & !sharp)
+        let ExprKind::Bin {
+            op: BinOp::Or,
+            lhs,
+            rhs,
+        } = &edges.kind
+        else {
+            panic!("expected a selector union: {edges:?}");
+        };
+        assert!(matches!(lhs.kind, ExprKind::Member { .. }));
+        assert!(matches!(rhs.kind, ExprKind::Bin { op: BinOp::And, .. }));
+        // A plain pipe into an identifier stays a pipe.
+        let stmts = parse("m = p | to_mesh\ns = 0.5 + .25").unwrap();
+        let StmtKind::Assign { expr, .. } = &stmts[0].kind else {
+            panic!("expected assignment");
+        };
+        assert!(matches!(expr.kind, ExprKind::Pipe { .. }));
+        assert!(parse("a = b | 5").is_err());
+        assert!(parse("a = b.").is_err());
     }
 }

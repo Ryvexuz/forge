@@ -1,4 +1,5 @@
-//! Read-only inspection: part summaries, DSL history, kernel status and on-demand topic docs.
+//! Read-only inspection: part summaries, DSL history, kernel status, geometry features, lint,
+//! selector dry runs and on-demand topic docs.
 
 use agent_api::JsonValue;
 use agent_api::mcp::json_obj;
@@ -6,6 +7,7 @@ use agent_api::mcp::json_obj;
 use crate::diff;
 use crate::error::{ErrorCode, ModelError};
 use crate::kernel::occt;
+use crate::select::{Resolver, Sel};
 use crate::session::{ModelSession, str_list};
 
 /// On-demand documentation topics (zero base cost in `tools/list`).
@@ -21,7 +23,10 @@ sphere(d,at=); extrude(profile,h) XY profile along +Z; revolve(profile,angle=360
 Profiles: rect(w,h,at=(x,y)), circle(d,at=(x,y)), polygon([(x,y),...]) or a [(x,y),...] list. \
 Ops: union/cut/intersect(a,b,...), holes(d,at=[(x,y),...],through=true|depth=h) drilled down from the top, \
 move(dx,dy,dz)|move(by=(x,y,z)), rotate(x|y|z|(ax,ay,az), deg, about=(x,y,z)), to_mesh(tol=0.05). \
-`d=` may be replaced by `r=` everywhere.",
+Phase 2: fillet(r, edges=SEL), chamfer(d, edges=SEL), bore(d, through=true|depth=h, feature=\"name\"), \
+on(part.face), align(x|y|z, min|center|max, ref, to=), mirror(x|y|z, at=0, keep=true), \
+pattern_linear(n, dx,dy,dz|by=), pattern_radial(n, axis=z, about=(x,y,z), angle=360). \
+`d=` may be replaced by `r=` everywhere. Topics: selectors, placement, brep_ops, mesh_ops, lint_rules.",
     ),
     (
         "units",
@@ -34,12 +39,18 @@ Diffs always report mm, mm^3.",
         "brep (default) is exact CAD: OCCT when its native bridge loads (exact booleans, analytic cylinders/spheres, \
 STEP AP203/214/242). Without the bridge the session uses the faceted backend: the same operations on closed \
 planar-faced solids (round faces are polygonal, chord tol 0.02 mm), STEP (AP214) via Forge's own writer. inspect what=kernel \
-shows which backend is active.",
+shows which backend is active. fillet(r, edges=SEL) / chamfer(d, edges=SEL) blend the selected edges in one step \
+(OCCT: any edges; faceted: straight edges between flat faces, polygonal arcs, mitred corners). Selectors with a \
+parametric equivalent (vertical on one prism, feature(c).base_junction, near, all) resolve through feature \
+dimensions, so they follow dimension edits. bore(d, through=true|depth=h) drills along a cylinder feature's axis \
+from its top end (feature=\"name\" picks one). mirror rebuilds OCCT parts from their recipe. Failures roll back.",
     ),
     (
         "mesh_ops",
         "`kernel mesh` makes new primitives triangle meshes (box, cylinder, sphere; booleans via mesh_kernel). \
 extrude/revolve need brep. `part | to_mesh(tol)` converts brep -> mesh one way; there is no mesh -> brep. \
+bore, on, align, mirror and patterns work on mesh parts; fillet and chamfer need brep. Mesh selectors group \
+coplanar triangles into faces; cylinders/spheres are recognised from recorded features. \
 Booleans use mesh_kernel (exact predicates) and fall back to a BSP polygon CSG for flush/coplanar faces; \
 operands touching only along an edge or at a point are rejected as non-manifold. Mesh parts export as stl only.",
     ),
@@ -55,6 +66,37 @@ leaves the session untouched on any error; strict=false commits statements befor
         "export {part, format: step|stl, name?, step_schema: ap214|ap203|ap242}. Files are written as <name>.<ext> \
 directly under the server's --out root; name is [A-Za-z0-9_-]{1,64} and defaults to the part label or name. \
 Returns {path, bytes, format, sha256}. eval accepts out:[{part, format, name?}] to export after a successful commit.",
+    ),
+    (
+        "selectors",
+        "Selectors name faces/edges by meaning. Faces: top bottom front back left right (flat faces at the extreme), \
+sides, planar, cylindrical, conical, spherical, toroidal, curved, bore|holes (internal cylinders), boss (external \
+cylinders off the silhouette), fillet_faces, chamfer_faces, outer, inner, faces. Edges: vertical, horizontal (flat \
+in z), sharp, smooth, straight, circular, edges, rim, outer_rim, inner_rim, top_rim, bottom_rim, junction, \
+base_junction. Functions: feature(\"name\") (faces made by the statement or variable `name`), near(x,y,z, tol=1), \
+radius(v)|radius(min=,max=), diameter(..), area(..) mm^2, length(..), all, and(a,b), or(a,b), not(a). \
+Refine with dots: top.outer_rim, feature(\"boss\").base_junction, sides.vertical, base.top (part face for on/align). \
+Combine: a & b, a | b (or a + b), a - b, !a. A face selection used for edges means its rim. Results are ordered \
+by z, y, x then size; an empty result is an error listing selectors that match. Dry run: inspect what=select \
+part=p selector=\"...\" -> {count, items:[{id, type, at, len|area, r, ref}]}; ref names the feature face \
+(boss/cap_end) and stays stable after dimension edits.",
+    ),
+    (
+        "placement",
+        "on(base.top) moves a part along the face normal so it rests on that flat axis-aligned face (one face). \
+align(axis, min|center|max, ref, to=same) moves along x|y|z so the part's anchor meets ref's anchor; ref is a part, \
+part.face or a coordinate; to=max with mode=min puts the part just past ref. mirror(x|y|z, at=0, keep=true) adds the \
+reflection across coord=at (keep=false: reflection only). pattern_linear(n, dx,dy,dz | by=(x,y,z)) and \
+pattern_radial(n, axis=z, about=(x,y,z), angle=360) union n copies including the original (n 2..64; a partial \
+angle spans first to last).",
+    ),
+    (
+        "lint_rules",
+        "inspect what=lint [part] -> {clean:true} or {clean:false, findings:[{rule, severity, part, where, value, \
+limit, hint}]}. Rules: invalid_shape, not_closed|not_watertight, non_positive_volume, degenerate_triangles, \
+non_manifold (errors); tiny_face <0.01 mm^2, tiny_edge <0.01 mm, sliver_face 4piA/P^2 <0.01, thin_wall <0.8 mm \
+(sampled inward rays), hole_near_edge and holes_too_close (ligament < max(1 mm, hole radius); edge distance to the \
+part bbox), fillet_too_large (r > adjacent wall extent) (warn); small_feature <1e-4 of the area (info).",
     ),
     (
         "tx",
@@ -75,6 +117,7 @@ pub struct InspectRequest {
     pub what: Option<String>,
     pub part: Option<String>,
     pub topic: Option<String>,
+    pub selector: Option<String>,
     pub full: bool,
 }
 
@@ -84,6 +127,25 @@ fn unknown_part(session: &ModelSession, name: &str) -> ModelError {
         None => format!("parts: {}", session.part_names().join(", ")),
     };
     ModelError::new(ErrorCode::UnknownName, format!("unknown part `{name}`")).with_hint(hint)
+}
+
+/// The requested part, or the only part when none is named.
+fn one_part(session: &ModelSession, part: Option<&str>, what: &str) -> Result<String, ModelError> {
+    match part {
+        Some(p) => Ok(p.to_string()),
+        None => match session.part_names().as_slice() {
+            [only] => Ok(only.clone()),
+            [] => Err(
+                ModelError::new(ErrorCode::UnknownName, "the session has no parts")
+                    .with_hint("create one with eval first"),
+            ),
+            many => Err(ModelError::new(
+                ErrorCode::BadArgument,
+                format!("inspect {what} needs `part`"),
+            )
+            .with_hint(format!("parts: {}", many.join(", ")))),
+        },
+    }
 }
 
 pub fn inspect(session: &ModelSession, req: &InspectRequest) -> Result<JsonValue, ModelError> {
@@ -181,15 +243,87 @@ pub fn inspect(session: &ModelSession, req: &InspectRequest) -> Result<JsonValue
                         .with_hint(format!("topics: {}", topic_names().join(", ")))
                 }),
         },
-        "features" | "lint" | "select" | "contacts" => Err(ModelError::new(
+        "features" => {
+            let name = one_part(session, req.part.as_deref(), "features")?;
+            let p = session
+                .part(&name)
+                .ok_or_else(|| unknown_part(session, &name))?;
+            let (mut v, cached) = session.cached_features(p.uid, || {
+                let t = crate::select::topo::build(&p.body, &p.prov.feats)?;
+                let wall = crate::features::wall_thickness(&p.body)?;
+                Ok(crate::features::report(&name, p, &t, wall))
+            })?;
+            if let JsonValue::Object(m) = &mut v {
+                m.insert("rev".into(), JsonValue::Int(session.rev() as i64));
+                if cached {
+                    m.insert("cached".into(), JsonValue::Bool(true));
+                }
+            }
+            Ok(v)
+        }
+        "lint" => {
+            let names = match &req.part {
+                Some(n) => {
+                    session.part(n).ok_or_else(|| unknown_part(session, n))?;
+                    vec![n.clone()]
+                }
+                None => session.part_names(),
+            };
+            let mut findings = Vec::new();
+            for name in names {
+                let Some(p) = session.part(&name) else {
+                    continue;
+                };
+                let t = crate::select::topo::build(&p.body, &p.prov.feats)?;
+                let wall = crate::features::wall_thickness(&p.body)?;
+                findings.extend(crate::lint::lint_part(&name, p, &t, wall));
+            }
+            Ok(crate::lint::render(findings))
+        }
+        "select" => {
+            let text = req.selector.as_deref().ok_or_else(|| {
+                ModelError::new(ErrorCode::BadArgument, "inspect select needs `selector`")
+                    .with_hint("e.g. {what:\"select\", part:\"plate\", selector:\"top.outer_rim\"}")
+            })?;
+            let sel = crate::eval::parse_selector(session.state(), text)?;
+            let (root, rest) = sel.split_part();
+            let rest = rest.unwrap_or_else(|| Sel::Word("faces".into()));
+            let name = match (root, &req.part) {
+                (Some(r), Some(p)) if &r != p => {
+                    return Err(ModelError::new(
+                        ErrorCode::BadArgument,
+                        format!("selector names part `{r}` but part is `{p}`"),
+                    )
+                    .with_hint("drop one of them"));
+                }
+                (Some(r), _) => r,
+                (None, p) => one_part(session, p.as_deref(), "select")?,
+            };
+            let p = session
+                .part(&name)
+                .ok_or_else(|| unknown_part(session, &name))?;
+            let t = crate::select::topo::build(&p.body, &p.prov.feats)?;
+            let r = Resolver {
+                topo: &t,
+                feats: &p.prov.feats,
+                part: &name,
+            };
+            let kind = r.natural_kind(&rest)?;
+            let mut v = r.dry_run(&rest, kind)?;
+            if let JsonValue::Object(m) = &mut v {
+                m.insert("rev".into(), JsonValue::Int(session.rev() as i64));
+            }
+            Ok(v)
+        }
+        "contacts" => Err(ModelError::new(
             ErrorCode::Unsupported,
-            format!("inspect `{what}` is not available in this build"),
+            "inspect `contacts` is not available in this build",
         )
-        .with_hint("available: part, history, kernel, topics")),
+        .with_hint("available: part, history, kernel, features, lint, select, topics")),
         other => Err(ModelError::new(
             ErrorCode::BadArgument,
             format!("unknown inspect target `{other}`"),
         )
-        .with_hint("what: part | history | kernel | topics")),
+        .with_hint("what: part | history | kernel | features | lint | select | topics")),
     }
 }

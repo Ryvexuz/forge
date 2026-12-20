@@ -20,9 +20,14 @@ pub mod dsl;
 pub mod error;
 pub mod eval;
 pub mod export;
+pub mod features;
 pub mod inspect;
 pub mod kernel;
+pub mod lint;
 pub mod mcp;
+pub mod ops;
+pub mod prov;
+pub mod select;
 pub mod session;
 pub mod tx;
 

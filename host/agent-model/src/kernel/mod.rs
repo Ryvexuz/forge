@@ -5,6 +5,7 @@
 //! faceted backend (closed planar-faced B-rep built from `mesh_kernel` CSG, exported through
 //! `brep_kernel::step`). Conversion is one-way: brep -> mesh via [`Body::to_mesh`].
 
+pub mod blend;
 pub mod csg;
 pub mod faceted;
 pub mod mesh;
@@ -264,6 +265,62 @@ impl Body {
                 engine,
                 mesh::cylinder_mesh(base, radius, height)?,
             )),
+        }
+    }
+
+    /// Cylinder from `base` along unit `axis` (any direction).
+    pub fn make_cylinder_axis(
+        engine: Engine,
+        base: [f64; 3],
+        axis: [f64; 3],
+        radius: f64,
+        height: f64,
+    ) -> Result<Self, ModelError> {
+        match engine {
+            Engine::Occt => Ok(Self::Occt(Rc::new(occt::make_cylinder_axis(
+                base, axis, radius, height,
+            )?))),
+            _ => {
+                let u = crate::prov::perp(axis);
+                let v = crate::prov::cross(axis, u);
+                let m = mesh::cylinder_mesh([0.0; 3], radius, height)?;
+                Ok(Self::tri(engine, mesh::frame_map(&m, base, u, v, axis)?))
+            }
+        }
+    }
+
+    /// Wraps a triangle mesh built for `engine` (faceted or mesh).
+    pub fn from_triangles(engine: Engine, mesh: Mesh) -> Result<Self, ModelError> {
+        match engine {
+            Engine::Occt => Err(ModelError::new(
+                ErrorCode::KernelError,
+                "internal: triangle tool for an OCCT body",
+            )),
+            _ => Ok(Self::tri(engine, mesh)),
+        }
+    }
+
+    /// Reflection across `coord[axis] = at`. OCCT bodies are rebuilt from their recipe.
+    pub fn mirror(
+        &self,
+        axis: usize,
+        at: f64,
+        recipe: Option<&crate::prov::Recipe>,
+    ) -> Result<Self, ModelError> {
+        match self {
+            Self::Occt(_) => {
+                let r = recipe.ok_or_else(|| {
+                    ModelError::new(
+                        ErrorCode::Unsupported,
+                        "this OCCT body has no construction recipe to mirror",
+                    )
+                    .with_hint("build the part with DSL operations, then mirror it")
+                })?;
+                Ok(Self::Occt(Rc::new(occt::build(&r.mirrored(axis, at))?)))
+            }
+            Self::Faceted(m) | Self::Mesh(m) => {
+                Ok(Self::tri(self.engine(), mesh::reflect(m, axis, at)?))
+            }
         }
     }
 
