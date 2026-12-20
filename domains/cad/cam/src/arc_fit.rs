@@ -24,8 +24,8 @@
 //!   back to lines.
 //!
 //! A line run is accepted when every intermediate point lies within tolerance
-//! of the segment and the points never step backwards along it by more than
-//! the tolerance.
+//! of the segment and the points never step backwards along it, so each
+//! polyline step adds at most `2 * tolerance` of lateral travel.
 //!
 //! Guarantees of the output:
 //!
@@ -389,21 +389,32 @@ fn line_fits(run: &[Pt], tol: f64) -> bool {
     let b = run[run.len() - 1];
     let ab = b.sub(a);
     let len = ab.norm();
-    if len == 0.0 {
+    // Fail closed when the chord overflows or vanishes: every later test
+    // relies on a finite, positive length and unit direction.
+    if !len.is_finite() || len == 0.0 {
         return false;
     }
     let u = ab.scale(1.0 / len);
-    let inner = &run[1..run.len() - 1];
-    if inner.iter().any(|&p| dist_to_segment(p, a, ab, len) > tol) {
+    if !u.is_finite() {
         return false;
     }
-    run.windows(2).all(|w| w[1].sub(w[0]).dot(u) >= -tol)
+    let inner = &run[1..run.len() - 1];
+    // Every distance must be a number within tolerance: a NaN fails closed.
+    let within = |p: Pt| dist_to_segment(p, a, u, len) <= tol;
+    if !inner.iter().all(|&p| within(p)) {
+        return false;
+    }
+    // No backtracking: each step advances along `u`, so its length exceeds
+    // its forward advance by at most the corridor width `2 * tol`.
+    run.windows(2).all(|w| w[1].sub(w[0]).dot(u) >= 0.0)
 }
 
-fn dist_to_segment(p: Pt, a: Pt, ab: Pt, len: f64) -> f64 {
+/// Distance from `p` to the segment from `a` along unit direction `u` for
+/// length `len`. Projects onto `u` directly so no squared length is formed.
+fn dist_to_segment(p: Pt, a: Pt, u: Pt, len: f64) -> f64 {
     let ap = p.sub(a);
-    let t = (ap.dot(ab) / (len * len)).clamp(0.0, 1.0);
-    ap.sub(ab.scale(t)).norm()
+    let s = ap.dot(u).clamp(0.0, len);
+    ap.sub(u.scale(s)).norm()
 }
 
 /// Longest accepted arc run starting at `i`, as `(end, center, ccw)`.
@@ -435,22 +446,26 @@ fn arc_fits(run: &[Pt], params: &ArcFitParams) -> Option<(Pt, bool)> {
     // Each intermediate point q (relative to origin) on the circle satisfies
     // |c - q|^2 = |c|^2, i.e. a * t + b = 0 with a = -2 nrm.q and
     // b = |q|^2 - 2 m.q; solve for t by least squares.
-    let m = e.scale(0.5);
-    let nrm = Pt::new(-e.y / chord, e.x / chord);
+    //
+    // The sums are formed in chord-normalised coordinates (q / chord) so `saa`
+    // is dimensionless, the collinearity threshold is scale invariant, and
+    // squaring cannot overflow or underflow for large or tiny runs.
+    let inv = 1.0 / chord;
+    let mn = e.scale(0.5 * inv);
+    let nrm = Pt::new(-e.y * inv, e.x * inv);
     let (mut saa, mut sab) = (0.0_f64, 0.0_f64);
     for &p in &run[1..last] {
-        let q = p.sub(origin);
+        let q = p.sub(origin).scale(inv);
         let a = -2.0 * nrm.dot(q);
-        let b = q.dot(q) - 2.0 * m.dot(q);
+        let b = q.dot(q) - 2.0 * mn.dot(q);
         saa += a * a;
         sab += a * b;
     }
-    let chord4 = chord * chord * chord * chord;
-    if saa <= 1e-24 * chord4 * (last - 1) as f64 {
+    if !saa.is_finite() || !sab.is_finite() || saa <= 1e-24 * (last - 1) as f64 {
         return None;
     }
     let t = -sab / saa;
-    let c_rel = m.add(nrm.scale(t));
+    let c_rel = mn.add(nrm.scale(t)).scale(chord);
     let r = c_rel.norm();
     if !r.is_finite() || r < params.min_radius || r > params.max_radius || r == 0.0 {
         return None;

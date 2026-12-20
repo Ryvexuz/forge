@@ -623,3 +623,225 @@ fn arcs_never_reach_a_full_turn() {
     assert_continuous(&input, &segs);
     assert_within_tolerance(&input, &segs, 0.003);
 }
+
+// --- HR-G2906 regressions -------------------------------------------------
+
+fn lines_only(segs: &[Seg]) -> bool {
+    segs.iter().all(|s| matches!(s, Seg::Line { .. }))
+}
+
+#[test]
+fn huge_triangle_is_not_collapsed_into_one_line() {
+    // |ab|^2 overflows to inf here; the old projection produced NaN and the
+    // NaN distance slipped past the tolerance test.
+    let input = [
+        Pt::new(0.0, 0.0),
+        Pt::new(5e199, 5e199),
+        Pt::new(1e200, 0.0),
+    ];
+    let segs = fit_arcs(&input, &params(0.001)).unwrap();
+    assert_eq!(segs.len(), 2, "{segs:?}");
+    assert!(lines_only(&segs), "{segs:?}");
+    assert_continuous(&input, &segs);
+    assert_eq!(segs[0].to(), input[1]);
+}
+
+#[test]
+fn tiny_triangle_is_not_collapsed_into_one_line() {
+    // |ab|^2 underflows to zero here; same NaN bypass as above.
+    let input = [
+        Pt::new(0.0, 0.0),
+        Pt::new(5e-200, 5e-200),
+        Pt::new(1e-199, 0.0),
+    ];
+    let mut p = params(1e-205);
+    p.max_radius = 1.0;
+    let segs = fit_arcs(&input, &p).unwrap();
+    assert_eq!(segs.len(), 2, "{segs:?}");
+    assert!(lines_only(&segs), "{segs:?}");
+    assert_continuous(&input, &segs);
+    assert_eq!(segs[0].to(), input[1]);
+}
+
+#[test]
+fn huge_and_tiny_lines_still_merge() {
+    for s in [1e-200, 1e-8, 1e12, 1e200] {
+        let input = line_pts(Pt::new(0.0, 0.0), Pt::new(3.0 * s, 4.0 * s), 50);
+        let segs = fit_arcs(&input, &params(s * 1e-9)).unwrap();
+        assert_eq!(segs.len(), 1, "scale {s}: {segs:?}");
+        assert!(lines_only(&segs));
+        assert_continuous(&input, &segs);
+    }
+}
+
+/// Shallow arc of radius `r` (0.1 mrad sweep) and its tolerance.
+fn shallow_arc(r: f64) -> (Vec<Pt>, f64) {
+    let input = arc_pts(Pt::new(0.0, 0.0), r, 0.0, 1e-4, 200);
+    // Per-step sagitta is r * 3.1e-14; allow ten times that.
+    (input, r * 3.1e-13)
+}
+
+#[test]
+fn large_radius_arcs_are_accepted() {
+    // The old collinearity guard compared an L^2 sum with chord^4 and
+    // rejected every arc with a chord above ~1e12 (chord^4 = inf past 1e77).
+    for r in [1e12, 1e16, 1e100] {
+        let (input, tol) = shallow_arc(r);
+        let mut p = params(tol);
+        p.max_radius = r * 10.0;
+        let segs = fit_arcs(&input, &p).unwrap();
+        assert_eq!(segs.len(), 1, "r {r}: {segs:?}");
+        let rad = segs[0].radius().expect("arc expected");
+        assert!((rad / r - 1.0).abs() < 1e-3, "r {r}: radius {rad}");
+        assert_continuous(&input, &segs);
+    }
+}
+
+#[test]
+fn small_radius_arcs_are_accepted() {
+    for r in [1e-6, 1e-8, 1e-100] {
+        let (input, tol) = shallow_arc(r);
+        let segs = fit_arcs(&input, &params(tol)).unwrap();
+        assert_eq!(segs.len(), 1, "r {r}: {segs:?}");
+        let rad = segs[0].radius().expect("arc expected");
+        assert!((rad / r - 1.0).abs() < 1e-3, "r {r}: radius {rad}");
+        assert_continuous(&input, &segs);
+    }
+}
+
+/// Points along a unit chord with relative lateral noise of `1e-13`, near the
+/// collinearity threshold of short runs.
+fn near_collinear() -> Vec<Pt> {
+    let mut seed = 0xc011_u64;
+    (0..=40)
+        .map(|k| Pt::new(k as f64 / 40.0, noise(&mut seed, 1e-13)))
+        .collect()
+}
+
+fn scale_pt(p: Pt, s: f64) -> Pt {
+    Pt::new(p.x * s, p.y * s)
+}
+
+#[test]
+fn fit_is_exactly_scale_invariant() {
+    // Scaling by a power of two is exact, so a dimensionally consistent fit
+    // must return exactly the scaled result. The old guard compared an L^2
+    // sum with chord^4, so at micro scale it solved centres from noise and at
+    // large scale it rejected valid arcs.
+    let cases = [
+        (near_collinear(), 1e-15),
+        (arc_pts(Pt::new(0.0, 0.0), 1.0, 0.0, 1e-4, 200), 3.1e-13),
+        (line_arc_line(), LAL_TOL),
+        (s_curve(), S_TOL),
+    ];
+    for (input, tol) in cases {
+        let mut p = params(tol);
+        p.max_radius = 1e30;
+        let base = fit_arcs(&input, &p).unwrap();
+        for e in [-300, -30, -20, 40, 300] {
+            let s = 2f64.powi(e);
+            let scaled: Vec<Pt> = input.iter().map(|&q| scale_pt(q, s)).collect();
+            let ps = ArcFitParams {
+                tolerance: tol * s,
+                max_radius: p.max_radius * s,
+                ..p
+            };
+            let got = fit_arcs(&scaled, &ps).unwrap();
+            assert_eq!(got.len(), base.len(), "2^{e}: {got:?} vs {base:?}");
+            for (g, b) in got.iter().zip(&base) {
+                let want = match *b {
+                    Seg::Line { from, to } => Seg::Line {
+                        from: scale_pt(from, s),
+                        to: scale_pt(to, s),
+                    },
+                    Seg::Arc {
+                        from,
+                        to,
+                        center,
+                        ccw,
+                    } => Seg::Arc {
+                        from: scale_pt(from, s),
+                        to: scale_pt(to, s),
+                        center: scale_pt(center, s),
+                        ccw,
+                    },
+                };
+                assert_eq!(*g, want, "2^{e}");
+            }
+        }
+    }
+}
+
+#[test]
+fn backtracking_zigzag_is_not_one_line() {
+    // HR-G2906 counterexample: as one line run it would add sqrt(5) * tol per
+    // step, breaking the documented bound. `line_fits` now refuses any
+    // backward step, so no line run can exceed 2 * tol per step; the greedy
+    // prefix scan also stops early here, and the bound must hold either way.
+    let tol = 1.0;
+    let mut input = vec![Pt::new(0.0, 0.0)];
+    for k in 1..1000 {
+        input.push(if k % 2 == 1 {
+            Pt::new(1.0, 1.0)
+        } else {
+            Pt::new(0.0, -1.0)
+        });
+    }
+    input.push(Pt::new(1.0, 0.0));
+    let segs = fit_arcs(&input, &params(tol)).unwrap();
+    assert!(segs.len() > 1, "{segs:?}");
+    assert_continuous(&input, &segs);
+    let bound = 2.0 * tol * (input.len() - 1) as f64;
+    let diff = (total_len(&segs) - poly_len(&input)).abs();
+    assert!(diff <= bound, "length diff {diff} > bound {bound}");
+}
+
+#[test]
+fn forward_zigzag_respects_length_bound() {
+    // Worst case without backtracking: every step crosses the full corridor.
+    let tol = 0.5;
+    let input: Vec<Pt> = (0..=200)
+        .map(|k| {
+            let y = match k {
+                0 | 200 => 0.0,
+                _ if k % 2 == 1 => tol,
+                _ => -tol,
+            };
+            Pt::new(k as f64 * 1e-3, y)
+        })
+        .collect();
+    let segs = fit_arcs(&input, &params(tol)).unwrap();
+    assert_continuous(&input, &segs);
+    assert_within_tolerance(&input, &segs, tol);
+    let bound = 2.0 * tol * (input.len() - 1) as f64;
+    let diff = (total_len(&segs) - poly_len(&input)).abs();
+    assert!(diff <= bound, "length diff {diff} > bound {bound}");
+}
+
+#[test]
+fn random_paths_respect_documented_guarantees() {
+    let mut seed = 0xb0_u64;
+    for case in 0..60 {
+        let tol = 10f64.powf(noise(&mut seed, 2.0) - 1.0);
+        let step = tol * 10f64.powf(noise(&mut seed, 1.5));
+        let mut pos = Pt::new(0.0, 0.0);
+        let mut heading = 0.0_f64;
+        let turn = noise(&mut seed, 1.0);
+        let mut input = vec![pos];
+        for _ in 0..60 {
+            heading += turn + noise(&mut seed, 0.3);
+            pos = Pt::new(
+                pos.x + step * heading.cos() + noise(&mut seed, tol),
+                pos.y + step * heading.sin() + noise(&mut seed, tol),
+            );
+            input.push(pos);
+        }
+        let segs = fit_arcs(&input, &params(tol)).unwrap();
+        assert_continuous(&input, &segs);
+        assert_sweeps_bounded(&segs);
+        assert_within_tolerance(&input, &segs, tol);
+        let bound = 2.0 * tol * (input.len() - 1) as f64;
+        let diff = (total_len(&segs) - poly_len(&input)).abs();
+        assert!(diff <= bound, "case {case}: diff {diff} > bound {bound}");
+    }
+}
