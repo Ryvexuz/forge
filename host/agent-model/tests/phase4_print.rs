@@ -397,6 +397,17 @@ fn threemf_fails_closed_on_bad_meshes() {
     flat.triangles.push([0, 1, 8]); // collinear: zero area
     assert_eq!(code(&[flat]), ErrorCode::ExportError);
     assert_eq!(code(&[good.clone(), good.clone()]), ErrorCode::ExportError);
+    for bad in ["a\u{0}b", "tab\u{B}", "x\u{1F}", "\u{FFFE}", "\u{FFFF}"] {
+        let mut ctl = good.clone();
+        ctl.name = bad.into();
+        let e = threemf::encode(&[ctl]).unwrap_err();
+        assert_eq!(e.code, ErrorCode::ExportError, "{bad:?}");
+        assert!(e.message.contains("XML 1.0"), "{e:?}");
+    }
+    // Tab, LF, CR and non-ASCII text are legal XML.
+    let mut ok = good.clone();
+    ok.name = "t\tn\nr\r gr\u{fc}n".into();
+    assert!(threemf::encode(&[ok]).is_ok());
     assert!(threemf::encode(&[good]).is_ok());
 }
 
@@ -413,6 +424,13 @@ fn threemf_zip_writer_limits_and_crc() {
     let z = threemf::zip_store(&[("a.txt", b"hello")]).unwrap();
     let back = unzip(&z);
     assert_eq!(back, vec![("a.txt".to_string(), b"hello".to_vec())]);
+    assert_eq!(u16_at(&z, 6), 0, "ASCII name: no flags");
+    // Non-ASCII names carry the UTF-8 flag (bit 11) in both headers.
+    let z = threemf::zip_store(&[("gr\u{fc}n.txt", b"x")]).unwrap();
+    assert_eq!(u16_at(&z, 6), 0x0800, "local header UTF-8 flag");
+    let cd = u32_at(&z, z.len() - 22 + 16) as usize;
+    assert_eq!(u16_at(&z, cd + 8), 0x0800, "central header UTF-8 flag");
+    assert_eq!(unzip(&z)[0].0, "gr\u{fc}n.txt");
 }
 
 #[test]
@@ -689,6 +707,147 @@ fn internal_void_is_not_an_inverted_shell() {
     assert!((r.min_wall_mm.unwrap() - 5.0).abs() < 1e-9);
     // The void's ceiling is a bridge: overhang.
     assert!(r.findings.iter().any(|f| f.rule == "overhang"));
+}
+
+/// `parts` merged into one mesh part named `name` (vertex-disjoint shells).
+fn merged(name: &str, parts: &[MeshPart]) -> MeshPart {
+    let mut out = MeshPart {
+        name: name.into(),
+        vertices: vec![],
+        triangles: vec![],
+    };
+    for p in parts {
+        let off = out.vertices.len();
+        out.vertices.extend(&p.vertices);
+        out.triangles
+            .extend(p.triangles.iter().map(|t| t.map(|i| i + off)));
+    }
+    out
+}
+
+fn reversed(mut p: MeshPart) -> MeshPart {
+    for t in &mut p.triangles {
+        t.swap(1, 2);
+    }
+    p
+}
+
+/// Square frame `[0, 30]^2` with a vertical through-hole `[10, 20]^2`, `z` in `[0, 10]`: a
+/// closed genus-1 shell with outward counter-clockwise triangles.
+fn frame_part(name: &str) -> MeshPart {
+    let outer = [[0.0, 0.0], [30.0, 0.0], [30.0, 30.0], [0.0, 30.0]];
+    let inner = [[10.0, 10.0], [20.0, 10.0], [20.0, 20.0], [10.0, 20.0]];
+    let mut vertices = Vec::new();
+    for (ring, z) in [(&outer, 0.0), (&outer, 10.0), (&inner, 0.0), (&inner, 10.0)] {
+        vertices.extend(ring.iter().map(|p| [p[0], p[1], z]));
+    }
+    let (ob, ot, ib, it) = (
+        |k: usize| k % 4,
+        |k: usize| 4 + k % 4,
+        |k: usize| 8 + k % 4,
+        |k: usize| 12 + k % 4,
+    );
+    let mut triangles = Vec::new();
+    let mut quad = |a: usize, b: usize, c: usize, d: usize| {
+        triangles.push([a, b, c]);
+        triangles.push([a, c, d]);
+    };
+    for k in 0..4 {
+        quad(ob(k), ob(k + 1), ot(k + 1), ot(k)); // outer wall
+        quad(ib(k + 1), ib(k), it(k), it(k + 1)); // hole wall
+        quad(ot(k), ot(k + 1), it(k + 1), it(k)); // top
+        quad(ob(k + 1), ob(k), ib(k), ib(k + 1)); // bottom
+    }
+    MeshPart {
+        name: name.into(),
+        vertices,
+        triangles,
+    }
+}
+
+fn error_rules(r: &agent_model::print_check::PrintReport) -> Vec<&'static str> {
+    r.findings
+        .iter()
+        .filter(|f| f.severity == "error")
+        .map(|f| f.rule)
+        .collect()
+}
+
+#[test]
+fn solid_in_frame_through_hole_floats_and_is_not_a_void() {
+    let opts = PrintCheckOptions::default();
+    let frame = frame_part("f");
+    let r = check_meshes(std::slice::from_ref(&frame), &opts).unwrap();
+    assert!(
+        r.printable && r.watertight && r.manifold,
+        "{:?}",
+        r.findings
+    );
+
+    // A cube hanging in the hole: inside the frame's bounding box but outside its material.
+    let cube = box_part("f", [13.0, 13.0, 3.0], [4.0; 3]);
+    let r = check_meshes(&[merged("f", &[frame, cube])], &opts).unwrap();
+    let errs = error_rules(&r);
+    assert!(!errs.contains(&"inverted_shell"), "{:?}", r.findings);
+    assert_eq!(errs, ["floating_component"], "{:?}", r.findings);
+    assert_eq!(r.component_count, 2);
+    assert_eq!(r.floating_components, 1);
+    let fl = r
+        .findings
+        .iter()
+        .find(|f| f.rule == "floating_component")
+        .unwrap();
+    assert_eq!(fl.value, Some(3.0));
+}
+
+#[test]
+fn solid_island_in_void_is_solid() {
+    let opts = PrintCheckOptions::default();
+    let outer = box_part("h", [0.0; 3], [20.0; 3]);
+    let void = reversed(box_part("h", [5.0; 3], [10.0; 3]));
+
+    // Nesting depth 2: an outward island hanging in the void is a solid that floats.
+    let island = box_part("h", [8.0; 3], [4.0; 3]);
+    let r = check_meshes(
+        &[merged("h", &[outer.clone(), void.clone(), island])],
+        &opts,
+    )
+    .unwrap();
+    assert_eq!(r.component_count, 3);
+    assert_eq!(error_rules(&r), ["floating_component"], "{:?}", r.findings);
+    assert_eq!(r.floating_components, 1);
+
+    // Resting on the void's floor it is supported by the material around the void.
+    let resting = box_part("h", [8.0, 8.0, 5.0], [4.0; 3]);
+    let r = check_meshes(
+        &[merged("h", &[outer.clone(), void.clone(), resting])],
+        &opts,
+    )
+    .unwrap();
+    assert!(r.printable, "{:?}", r.findings);
+    assert_eq!(r.floating_components, 0);
+
+    // An inward-wound island is inside out.
+    let inv = reversed(box_part("h", [8.0; 3], [4.0; 3]));
+    let r = check_meshes(&[merged("h", &[outer, void, inv])], &opts).unwrap();
+    assert!(
+        error_rules(&r).contains(&"inverted_shell"),
+        "{:?}",
+        r.findings
+    );
+}
+
+#[test]
+fn solid_inside_open_shell_is_not_a_void() {
+    let mut open = box_part("o", [0.0; 3], [20.0; 3]);
+    open.triangles.remove(2); // a hole in the top
+    let cube = box_part("o", [5.0; 3], [10.0; 3]);
+    let r = check_meshes(&[merged("o", &[open, cube])], &PrintCheckOptions::default()).unwrap();
+    let errs = error_rules(&r);
+    assert!(errs.contains(&"not_watertight"), "{:?}", r.findings);
+    assert!(!errs.contains(&"inverted_shell"), "{:?}", r.findings);
+    // The cube is a solid (not a void), so it is reported as floating.
+    assert_eq!(r.floating_components, 1, "{:?}", r.findings);
 }
 
 #[test]
