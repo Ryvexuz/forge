@@ -638,3 +638,31 @@ fn ten_thousand_points_on_sphere_surface_performance_and_accuracy() {
     assert_f64_near(m.radius, true_radius, 1e-8);
     assert_all_contained(&m, &pts);
 }
+
+#[test]
+fn v3_distance_non_finite_fails_closed() {
+    let origin = V3::default();
+
+    // NaN on any axis with remaining deltas zero must return NaN (never 0.0).
+    assert!(V3::new(f64::NAN, 0.0, 0.0).distance(origin).is_nan());
+    assert!(V3::new(0.0, f64::NAN, 0.0).distance(origin).is_nan());
+    assert!(V3::new(0.0, 0.0, f64::NAN).distance(origin).is_nan());
+    assert!(origin.distance(V3::new(f64::NAN, 0.0, 0.0)).is_nan());
+    assert!(V3::new(f64::NAN, 1.0, 2.0).distance(origin).is_nan());
+    assert!(
+        V3::new(f64::NAN, f64::INFINITY, 0.0)
+            .distance(origin)
+            .is_nan()
+    );
+
+    // Indeterminate inf - inf delta must also return NaN.
+    assert!(
+        V3::new(f64::INFINITY, 0.0, 0.0)
+            .distance(V3::new(f64::INFINITY, 0.0, 0.0))
+            .is_nan()
+    );
+
+    // Finite-to-infinite distance is +inf (never 0.0 or NaN).
+    let d_inf = V3::new(f64::INFINITY, 0.0, 0.0).distance(origin);
+    assert!(d_inf.is_infinite() && d_inf.is_sign_positive());
+}

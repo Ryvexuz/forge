@@ -70,6 +70,9 @@ impl V3 {
         if sq.is_finite() && (sq > 0.0 || (dx == 0.0 && dy == 0.0 && dz == 0.0)) {
             return sq.sqrt();
         }
+        if dx.is_nan() || dy.is_nan() || dz.is_nan() {
+            return f64::NAN;
+        }
         // Overflow- and underflow-safe fallback for extreme coordinates.
         let (dx, dy, dz) = if dx.is_finite() && dy.is_finite() && dz.is_finite() {
             (dx, dy, dz)
@@ -80,6 +83,9 @@ impl V3 {
             let scale = half_dx.abs().max(half_dy.abs()).max(half_dz.abs());
             if scale == 0.0 {
                 return 0.0;
+            }
+            if scale.is_infinite() {
+                return f64::INFINITY;
             }
             let ux = half_dx / scale;
             let uy = half_dy / scale;
