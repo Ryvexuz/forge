@@ -338,6 +338,68 @@ fn filter_interior_roots(raw_roots: &[f64]) -> Vec<f64> {
     deduped
 }
 
+/// Returns an exact power-of-two scale factor for normalizing a 1D axis whose
+/// maximum absolute coordinate is finite and strictly positive.
+///
+/// Dividing coordinates by a power of two preserves significand bits without
+/// introducing rounding error for normal values, while mapping all coordinates
+/// into `(-2.0, 2.0)` so derivative finite differences cannot overflow.
+#[inline]
+fn axis_scale(max_abs: f64) -> f64 {
+    let exp_bits = max_abs.to_bits() & 0x7ff0_0000_0000_0000;
+    if exp_bits == 0 {
+        f64::MIN_POSITIVE
+    } else {
+        f64::from_bits(exp_bits)
+    }
+}
+
+/// Computes the 1D derivative roots of a quadratic Bézier axis `(p0, p1, p2)`.
+fn quad_axis_extrema(p0: f64, p1: f64, p2: f64) -> Vec<f64> {
+    if !p0.is_finite() || !p1.is_finite() || !p2.is_finite() {
+        return Vec::new();
+    }
+    let max_abs = p0.abs().max(p1.abs()).max(p2.abs());
+    if max_abs == 0.0 {
+        return Vec::new();
+    }
+    let scale = axis_scale(max_abs);
+    let q0 = p0 / scale;
+    let q1 = p1 / scale;
+    let q2 = p2 / scale;
+
+    let d0 = q1 - q0;
+    let d1 = q2 - q1;
+    // B'(t) = 2 * ((d1 - d0) * t + d0) = 0
+    solve_quadratic(0.0, d1 - d0, d0)
+}
+
+/// Computes the 1D derivative roots of a cubic Bézier axis `(p0, p1, p2, p3)`.
+fn cubic_axis_extrema(p0: f64, p1: f64, p2: f64, p3: f64) -> Vec<f64> {
+    if !p0.is_finite() || !p1.is_finite() || !p2.is_finite() || !p3.is_finite() {
+        return Vec::new();
+    }
+    let max_abs = p0.abs().max(p1.abs()).max(p2.abs()).max(p3.abs());
+    if max_abs == 0.0 {
+        return Vec::new();
+    }
+    let scale = axis_scale(max_abs);
+    let q0 = p0 / scale;
+    let q1 = p1 / scale;
+    let q2 = p2 / scale;
+    let q3 = p3 / scale;
+
+    let d0 = q1 - q0;
+    let d1 = q2 - q1;
+    let d2 = q3 - q2;
+
+    // B'(t) = 3 * ((d0 - 2*d1 + d2) * t^2 + 2*(d1 - d0) * t + d0) = 0
+    let a = d0 - 2.0 * d1 + d2;
+    let b = 2.0 * (d1 - d0);
+    let c = d0;
+    solve_quadratic(a, b, c)
+}
+
 /// A quadratic Bézier curve defined by three control points.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct QuadBez {
@@ -378,13 +440,9 @@ impl QuadBez {
     /// Returns the sorted, deduplicated interior parameter values in `(0.0, 1.0)`
     /// where either the `x` or `y` first derivative vanishes.
     pub fn extrema_params(&self) -> Vec<f64> {
-        let d0 = self.p1 - self.p0;
-        let d1 = self.p2 - self.p1;
-
         let mut raw = Vec::with_capacity(2);
-        // B'(t) = 2 * ((d1 - d0) * t + d0) = 0
-        raw.extend(solve_quadratic(0.0, d1.x - d0.x, d0.x));
-        raw.extend(solve_quadratic(0.0, d1.y - d0.y, d0.y));
+        raw.extend(quad_axis_extrema(self.p0.x, self.p1.x, self.p2.x));
+        raw.extend(quad_axis_extrema(self.p0.y, self.p1.y, self.p2.y));
 
         filter_interior_roots(&raw)
     }
@@ -475,22 +533,13 @@ impl CubicBez {
     /// Returns the sorted, deduplicated interior parameter values in `(0.0, 1.0)`
     /// where either the `x` or `y` first derivative vanishes.
     pub fn extrema_params(&self) -> Vec<f64> {
-        let d0 = self.p1 - self.p0;
-        let d1 = self.p2 - self.p1;
-        let d2 = self.p3 - self.p2;
-
-        // B'(t) = 3 * ((d0 - 2*d1 + d2) * t^2 + 2*(d1 - d0) * t + d0) = 0
-        let ax = d0.x - 2.0 * d1.x + d2.x;
-        let bx = 2.0 * (d1.x - d0.x);
-        let cx = d0.x;
-
-        let ay = d0.y - 2.0 * d1.y + d2.y;
-        let by = 2.0 * (d1.y - d0.y);
-        let cy = d0.y;
-
         let mut raw = Vec::with_capacity(4);
-        raw.extend(solve_quadratic(ax, bx, cx));
-        raw.extend(solve_quadratic(ay, by, cy));
+        raw.extend(cubic_axis_extrema(
+            self.p0.x, self.p1.x, self.p2.x, self.p3.x,
+        ));
+        raw.extend(cubic_axis_extrema(
+            self.p0.y, self.p1.y, self.p2.y, self.p3.y,
+        ));
 
         filter_interior_roots(&raw)
     }

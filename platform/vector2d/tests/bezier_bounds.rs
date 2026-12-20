@@ -958,3 +958,151 @@ fn cubic_four_distinct_interior_extrema() {
         );
     }
 }
+
+// ---------------------------------------------------------------------------
+// 19. Extreme coordinate scales (±1e308, ±f64::MAX, and subnormals)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn large_coordinate_quad_no_overflow() {
+    // Worked example from review: raw differences d1 = p2 - p1 overflow f64.
+    let s = 1.0e308;
+    let q = QuadBez::new(Pt::new(0.0, 0.0), Pt::new(0.0, s), Pt::new(0.0, -s)).expect("finite");
+
+    let extrema = q.extrema_params();
+    assert_eq!(extrema.len(), 1);
+    assert_approx(extrema[0], 1.0 / 3.0, 1e-12, "large_quad_t");
+
+    let tight = q.tight_bounds();
+    assert!(tight.is_finite());
+    assert!(q.control_bounds().contains_aabb(&tight));
+    assert_approx(tight.min.x, 0.0, 0.0, "large_quad_min_x");
+    assert_approx(tight.max.x, 0.0, 0.0, "large_quad_max_x");
+    assert_approx(tight.min.y, -s, 1e-12 * s, "large_quad_min_y");
+    assert_approx(tight.max.y, s / 3.0, 1e-12 * s, "large_quad_max_y");
+    assert!(
+        tight.contains_point_eps(q.eval(1.0 / 3.0), 1e-12 * s),
+        "eval(1/3) must lie inside tight bounds"
+    );
+
+    const SAMPLES: usize = 2000;
+    for i in 0..=SAMPLES {
+        let t = (i as f64) / (SAMPLES as f64);
+        let p = q.eval(t);
+        assert!(p.is_finite());
+        assert!(
+            tight.contains_point_eps(p, 1e-12 * s),
+            "large quad at t={t}: point {p:?} outside tight bounds {tight:?}"
+        );
+    }
+
+    // Also verify at the absolute finite boundary ±f64::MAX on both axes.
+    let q_max = QuadBez::new(
+        Pt::new(0.0, 0.0),
+        Pt::new(f64::MAX, f64::MAX),
+        Pt::new(-f64::MAX, -f64::MAX),
+    )
+    .expect("finite");
+    let extrema_max = q_max.extrema_params();
+    assert_eq!(extrema_max.len(), 1);
+    assert_approx(extrema_max[0], 1.0 / 3.0, 1e-12, "f64_max_quad_t");
+    let tight_max = q_max.tight_bounds();
+    assert!(tight_max.is_finite());
+    assert!(q_max.control_bounds().contains_aabb(&tight_max));
+    assert_approx(
+        tight_max.max.x,
+        f64::MAX / 3.0,
+        1e-12 * f64::MAX,
+        "f64_max_quad_max_x",
+    );
+    assert_approx(
+        tight_max.max.y,
+        f64::MAX / 3.0,
+        1e-12 * f64::MAX,
+        "f64_max_quad_max_y",
+    );
+    for i in 0..=SAMPLES {
+        let t = (i as f64) / (SAMPLES as f64);
+        let p = q_max.eval(t);
+        assert!(p.is_finite());
+        assert!(
+            tight_max.contains_point_eps(p, 1e-12 * f64::MAX),
+            "f64::MAX quad at t={t}: point {p:?} outside tight bounds {tight_max:?}"
+        );
+    }
+}
+
+#[test]
+fn large_coordinate_cubic_no_overflow() {
+    // Symmetric cubic whose derivative coefficients (6*s, -6*s) overflow f64
+    // starting around f64::MAX / 4, tested at both f64::MAX / 3, 1e308, and f64::MAX.
+    for s in [f64::MAX / 3.0, 1.0e308, f64::MAX] {
+        let c = CubicBez::new(
+            Pt::new(0.0, 0.0),
+            Pt::new(s, s),
+            Pt::new(-s, s),
+            Pt::new(0.0, 0.0),
+        )
+        .expect("finite");
+
+        let extrema = c.extrema_params();
+        assert_eq!(extrema.len(), 3, "scale={s:e}: extrema={extrema:?}");
+        assert_valid_extrema_params(&extrema);
+
+        let t1 = 0.5 - 3.0_f64.sqrt() / 6.0;
+        let t2 = 0.5;
+        let t3 = 0.5 + 3.0_f64.sqrt() / 6.0;
+        assert_approx(extrema[0], t1, 1e-12, "large_cubic_t1");
+        assert_approx(extrema[1], t2, 1e-12, "large_cubic_t2");
+        assert_approx(extrema[2], t3, 1e-12, "large_cubic_t3");
+
+        let tight = c.tight_bounds();
+        assert!(tight.is_finite());
+        assert!(c.control_bounds().contains_aabb(&tight));
+
+        let expected_x = (3.0_f64.sqrt() / 6.0) * s;
+        let expected_y = 0.75 * s;
+        assert_approx(tight.min.x, -expected_x, 1e-12 * s, "large_cubic_min_x");
+        assert_approx(tight.max.x, expected_x, 1e-12 * s, "large_cubic_max_x");
+        assert_approx(tight.min.y, 0.0, 0.0, "large_cubic_min_y");
+        assert_approx(tight.max.y, expected_y, 1e-12 * s, "large_cubic_max_y");
+
+        const SAMPLES: usize = 2000;
+        for i in 0..=SAMPLES {
+            let t = (i as f64) / (SAMPLES as f64);
+            let p = c.eval(t);
+            assert!(p.is_finite());
+            assert!(
+                tight.contains_point_eps(p, 1e-12 * s),
+                "large cubic (s={s:e}) at t={t}: point {p:?} outside tight bounds {tight:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn subnormal_coordinate_curves_preserve_extrema() {
+    let s = 1.0e-320;
+
+    let q = QuadBez::new(Pt::new(0.0, 0.0), Pt::new(0.0, s), Pt::new(0.0, -s)).expect("finite");
+    let q_ext = q.extrema_params();
+    assert_eq!(q_ext.len(), 1);
+    assert_approx(q_ext[0], 1.0 / 3.0, 1e-12, "subnormal_quad_t");
+    let q_tight = q.tight_bounds();
+    assert!(q_tight.is_finite());
+    assert!(q_tight.max.y > 0.0);
+
+    let c = CubicBez::new(
+        Pt::new(0.0, 0.0),
+        Pt::new(s, s),
+        Pt::new(-s, s),
+        Pt::new(0.0, 0.0),
+    )
+    .expect("finite");
+    let c_ext = c.extrema_params();
+    assert_eq!(c_ext.len(), 3);
+    assert_approx(c_ext[1], 0.5, 1e-12, "subnormal_cubic_t2");
+    let c_tight = c.tight_bounds();
+    assert!(c_tight.is_finite());
+    assert!(c_tight.min.x < 0.0 && c_tight.max.x > 0.0 && c_tight.max.y > 0.0);
+}
