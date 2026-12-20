@@ -11,6 +11,12 @@ use std::fmt;
 /// Maximum supported width or height for mipmap generation (`16384`).
 pub const MAX_MIP_DIM: usize = 16_384;
 
+/// Maximum supported Kaiser filter half-width in destination texels (`16.0`).
+///
+/// Since each mip step downsamples with scale in `[2.0, 3.0]`, this bounds filter
+/// support to at most `48` source texels (at most `97` taps per output pixel).
+pub const MAX_KAISER_WIDTH: f32 = 16.0;
+
 /// Fixed iteration count for alpha-coverage binary search.
 const COVERAGE_BINARY_SEARCH_ITERS: usize = 16;
 
@@ -25,7 +31,7 @@ pub enum MipError {
     LengthMismatch { expected: usize, actual: usize },
     /// Kaiser `alpha` parameter is non-finite or not strictly positive.
     InvalidKaiserAlpha,
-    /// Kaiser `width` parameter is non-finite or not strictly positive.
+    /// Kaiser `width` parameter is non-finite, not strictly positive, or exceeds `MAX_KAISER_WIDTH`.
     InvalidKaiserWidth,
     /// Alpha coverage cutoff is non-finite or outside `0.0..=1.0`.
     InvalidAlphaCoverageCutoff,
@@ -47,7 +53,10 @@ impl fmt::Display for MipError {
                 write!(f, "Kaiser alpha must be finite and strictly positive")
             }
             Self::InvalidKaiserWidth => {
-                write!(f, "Kaiser width must be finite and strictly positive")
+                write!(
+                    f,
+                    "Kaiser width must be finite and in (0.0, {MAX_KAISER_WIDTH}]"
+                )
             }
             Self::InvalidAlphaCoverageCutoff => {
                 write!(f, "alpha coverage cutoff must be finite and in 0.0..=1.0")
@@ -107,7 +116,8 @@ pub enum MipFilter {
     /// Box filter (exact 2-tap average for even dims, Nvidia 3-tap polyphase for odd dims).
     #[default]
     Box,
-    /// Kaiser-windowed sinc filter. Both `alpha` and `width` must be finite and strictly positive.
+    /// Kaiser-windowed sinc filter. `alpha` must be finite and strictly positive;
+    /// `width` must be finite and in `(0.0, MAX_KAISER_WIDTH]`.
     Kaiser { alpha: f32, width: f32 },
 }
 
@@ -157,7 +167,7 @@ impl MipConfig {
             if !alpha.is_finite() || alpha <= 0.0 {
                 return Err(MipError::InvalidKaiserAlpha);
             }
-            if !width.is_finite() || width <= 0.0 {
+            if !width.is_finite() || width <= 0.0 || width > MAX_KAISER_WIDTH {
                 return Err(MipError::InvalidKaiserWidth);
             }
         }

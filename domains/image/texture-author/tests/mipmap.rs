@@ -1,6 +1,7 @@
 use texture_author::mipmap::{
-    MAX_MIP_DIM, MipConfig, MipError, MipFilter, MipInput, WrapMode, f32_to_u8_round_half_up,
-    generate_mipmaps, linear_to_srgb_f32, mip_level_count, srgb_to_linear_f32, u8_to_f32,
+    MAX_KAISER_WIDTH, MAX_MIP_DIM, MipConfig, MipError, MipFilter, MipInput, WrapMode,
+    f32_to_u8_round_half_up, generate_mipmaps, linear_to_srgb_f32, mip_level_count,
+    srgb_to_linear_f32, u8_to_f32,
 };
 
 fn solid_input(width: usize, height: usize, rgba: [u8; 4]) -> MipInput {
@@ -679,6 +680,42 @@ fn invalid_kaiser_params_rejected() {
             "width={bad}"
         );
     }
+}
+
+#[test]
+fn kaiser_width_above_max_rejected_and_max_accepted() {
+    let input = checkerboard_input(8, 8, [20, 40, 60, 255], [220, 200, 180, 255]);
+    for &bad in &[
+        MAX_KAISER_WIDTH.next_up(),
+        MAX_KAISER_WIDTH + 1.0,
+        1e6_f32,
+        f32::MAX,
+    ] {
+        let cfg = MipConfig {
+            filter: MipFilter::Kaiser {
+                alpha: 4.0,
+                width: bad,
+            },
+            ..MipConfig::default()
+        };
+        assert_eq!(
+            generate_mipmaps(&input, &cfg),
+            Err(MipError::InvalidKaiserWidth),
+            "width={bad}"
+        );
+    }
+
+    let cfg_max = MipConfig {
+        filter: MipFilter::Kaiser {
+            alpha: 4.0,
+            width: MAX_KAISER_WIDTH,
+        },
+        ..MipConfig::default()
+    };
+    let chain = generate_mipmaps(&input, &cfg_max).expect("MAX_KAISER_WIDTH should be accepted");
+    assert_eq!(chain.len(), 4);
+    assert_eq!(chain.levels.last().unwrap().width, 1);
+    assert_eq!(chain.levels.last().unwrap().height, 1);
 }
 
 #[test]
