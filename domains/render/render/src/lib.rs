@@ -8,6 +8,7 @@ pub mod camera;
 pub mod color;
 pub mod dir_play;
 pub mod framebuffer;
+pub mod frustum;
 pub mod gltf_load;
 pub mod gpu_pbr;
 pub mod ibl;
