@@ -24,6 +24,9 @@ pub const SHARED_TOL: f64 = 1e-9;
 
 /// Relative tolerance for parallel / collinear detection (sine of the angle).
 const ANGLE_TOL: f64 = 1e-12;
+/// Upper bound on the angular tolerance used to test whether a point lies on
+/// a bounded arc, so small arcs never accept points far outside their span.
+const MAX_ARC_ANGLE_TOL: f64 = 1e-6;
 
 /// A point or vector in the sketch plane.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -291,7 +294,11 @@ fn line_corner(a: Seg, b: Seg) -> Result<LineCorner, FilletError> {
     let far_a = if a_shared_end { a.a } else { a.b };
     let far_b = if b_shared_end { b.a } else { b.b };
     let ua = far_a.sub(vertex).scale(1.0 / la);
-    let ub = far_b.sub(vertex).scale(1.0 / lb);
+    // Measure `b`'s direction from its own shared endpoint so `ub` is a unit
+    // vector even when `b` is short and the endpoints differ by up to
+    // `SHARED_TOL`.
+    let pb = if b_shared_end { b.b } else { b.a };
+    let ub = far_b.sub(pb).scale(1.0 / lb);
     let cross = ua.cross(ub);
     let dot = ua.dot(ub);
     if cross.abs() <= ANGLE_TOL {
@@ -355,6 +362,14 @@ pub fn fillet_lines(a: Seg, b: Seg, r: f64) -> Result<FilletResult, FilletError>
         v.y.atan2(v.x)
     };
     let sweep = turn * (PI - c.theta);
+    if !(tangent_a.is_finite()
+        && tangent_b.is_finite()
+        && center.is_finite()
+        && start_angle.is_finite()
+        && sweep.is_finite())
+    {
+        return Err(FilletError::Degenerate);
+    }
     let arc = Arc {
         center,
         radius: r,
@@ -448,7 +463,9 @@ impl Curve {
     }
 
     fn from_arc(arc: Arc) -> Result<Self, FilletError> {
-        if arc.is_valid() {
+        // Arcs no larger than the shared tolerance have no meaningful
+        // angular resolution.
+        if arc.is_valid() && arc.radius > SHARED_TOL {
             Ok(Self::Circle(arc))
         } else {
             Err(FilletError::Degenerate)
@@ -519,8 +536,7 @@ impl Curve {
             }
             Self::Circle(arc) => {
                 let v = p.sub(arc.center);
-                let tol = SHARED_TOL * arc.radius.max(1.0) / arc.radius;
-                arc.contains_angle(v.y.atan2(v.x), tol)
+                arc.contains_angle(v.y.atan2(v.x), arc_angle_tol(&arc))
             }
         }
     }
@@ -548,11 +564,17 @@ impl Curve {
                 let sign = arc.sweep.signum();
                 let param = arc.param(angle);
                 let span = arc.sweep.abs();
-                // Snap tiny wrap-around just before the start to zero.
-                let param = if param > span && param >= TAU - 1e-9 {
-                    0.0
+                // `contains` accepts points slightly outside the span; snap
+                // those to the nearer endpoint (start for a wrap-around just
+                // before it, end for an overshoot just past it).
+                let param = if param > span {
+                    if TAU - param <= param - span {
+                        0.0
+                    } else {
+                        span
+                    }
                 } else {
-                    param.min(span)
+                    param
                 };
                 // Keep start..p when the arc already flows into the path
                 // (incoming) or flows against it (outgoing).
@@ -634,6 +656,12 @@ fn intersect(p: Offset, q: Offset, out: &mut Vec<P2>) {
             }
         }
     }
+}
+
+/// Angular tolerance matching `SHARED_TOL` along the arc, bounded so that
+/// small arcs keep a tight span test.
+fn arc_angle_tol(arc: &Arc) -> f64 {
+    (SHARED_TOL * arc.radius.max(1.0) / arc.radius).min(MAX_ARC_ANGLE_TOL)
 }
 
 fn fillet_general(a: Curve, b: Curve, r: f64, hint: P2) -> Result<FilletResult, FilletError> {

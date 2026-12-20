@@ -667,3 +667,165 @@ fn random_corners_satisfy_tangency() {
         assert_eq!(res.arc.sweep > 0.0, cross(din, dout) > 0.0);
     }
 }
+
+// --- HR-G2202 regressions -------------------------------------------------
+
+fn arc_has_endpoint_near(c: &Corner, q: P2, tol: f64) -> bool {
+    match c {
+        Corner::Arc(a) => close(a.start_point(), q, tol) || close(a.end_point(), q, tol),
+        Corner::Seg(_) => false,
+    }
+}
+
+#[test]
+fn small_arc_tangent_just_before_start_trims_to_start() {
+    // 1 mm arc in metre units; the fillet touches it a hair before its start.
+    let arc = Arc {
+        center: p(0.0, 0.0),
+        radius: 1e-3,
+        start_angle: 0.0,
+        sweep: FRAC_PI_2,
+    };
+    let y = -5e-4 - 5e-10;
+    let line = seg(p(0.0, y), p(3e-3, y));
+    let res = fillet_line_arc(line, arc, 5e-4, p(1.5e-3, 0.0)).expect("fillet");
+    assert!(close(res.tangent_b, arc.start_point(), 1e-9));
+    assert!(
+        arc_has_endpoint_near(&res.trim_b, res.tangent_b, 1e-9),
+        "trimmed arc {:?} must meet tangent point {:?}",
+        res.trim_b,
+        res.tangent_b
+    );
+}
+
+#[test]
+fn small_negative_arc_tangent_just_before_start_trims_to_start() {
+    // Mirror image: negative sweep from angle 0 down to -π/2.
+    let arc = Arc {
+        center: p(0.0, 0.0),
+        radius: 1e-3,
+        start_angle: 0.0,
+        sweep: -FRAC_PI_2,
+    };
+    let y = 5e-4 + 5e-10;
+    let line = seg(p(0.0, y), p(3e-3, y));
+    let res = fillet_line_arc(line, arc, 5e-4, p(1.5e-3, 0.0)).expect("fillet");
+    assert!(close(res.tangent_b, arc.start_point(), 1e-9));
+    assert!(
+        arc_has_endpoint_near(&res.trim_b, res.tangent_b, 1e-9),
+        "trimmed arc {:?} must meet tangent point {:?}",
+        res.trim_b,
+        res.tangent_b
+    );
+}
+
+#[test]
+fn small_arc_tangent_just_past_end_trims_to_end() {
+    // Arc from -π/2 to 0; the fillet touches it a hair past its end.
+    let arc = Arc {
+        center: p(0.0, 0.0),
+        radius: 1e-3,
+        start_angle: -FRAC_PI_2,
+        sweep: FRAC_PI_2,
+    };
+    let y = 5e-4 + 5e-10;
+    let line = seg(p(0.0, y), p(3e-3, y));
+    let res = fillet_line_arc(line, arc, 5e-4, p(1.5e-3, 0.0)).expect("fillet");
+    assert!(close(res.tangent_b, arc.end_point(), 1e-9));
+    assert!(
+        arc_has_endpoint_near(&res.trim_b, res.tangent_b, 1e-9),
+        "trimmed arc {:?} must meet tangent point {:?}",
+        res.trim_b,
+        res.tangent_b
+    );
+}
+
+#[test]
+fn tiny_arcs_are_degenerate() {
+    let line = seg(p(-1.0, -1.0), p(1.0, -1.0));
+    for radius in [1e-10, 1e-12, 1e-300] {
+        let arc = Arc {
+            center: p(0.0, 0.0),
+            radius,
+            start_angle: 0.0,
+            sweep: FRAC_PI_2,
+        };
+        assert_eq!(
+            fillet_line_arc(line, arc, 0.5, p(0.0, 0.0)).unwrap_err(),
+            FilletError::Degenerate
+        );
+        let other = Arc {
+            center: p(3.0, 0.0),
+            radius: 1.0,
+            start_angle: 0.0,
+            sweep: PI,
+        };
+        assert_eq!(
+            fillet_arcs(arc, other, 0.5, p(0.0, 0.0)).unwrap_err(),
+            FilletError::Degenerate
+        );
+    }
+}
+
+#[test]
+fn small_arc_rejects_tangent_outside_span() {
+    // Radius 1e-6: an unbounded tolerance of SHARED_TOL / r would accept
+    // points 1e-3 rad outside the arc. The tangent here sits 1e-4 rad before
+    // the start, so no fillet exists on the bounded arc.
+    let r_arc = 1e-6;
+    let arc = Arc {
+        center: p(0.0, 0.0),
+        radius: r_arc,
+        start_angle: 0.0,
+        sweep: FRAC_PI_2,
+    };
+    let phi: f64 = -1e-4;
+    let r = 5e-7;
+    // Line tangent to the fillet circle centred on the ray at angle `phi`.
+    let c = p((r_arc + r) * phi.cos(), (r_arc + r) * phi.sin());
+    let y = c.y - r;
+    let line = seg(p(-1e-5, y), p(1e-5, y));
+    match fillet_line_arc(line, arc, r, c) {
+        Err(FilletError::NoSolution) => {}
+        Ok(res) => {
+            let v = p(res.tangent_b.x, res.tangent_b.y);
+            let ang = v.y.atan2(v.x);
+            assert!(
+                (-1e-6..=FRAC_PI_2 + 1e-6).contains(&ang),
+                "tangent angle {ang} outside arc span"
+            );
+            assert!(arc_has_endpoint_near(&res.trim_b, res.tangent_b, 1e-12));
+        }
+        Err(e) => panic!("unexpected error {e:?}"),
+    }
+}
+
+#[test]
+fn fillet_lines_overflow_is_degenerate() {
+    let a = seg(p(-1e308, 1e308), p(0.0, 1e308));
+    let b = seg(p(0.0, 1e308), p(1e308, 1.5e308));
+    assert_eq!(
+        fillet_lines(a, b, 1.5e308).unwrap_err(),
+        FilletError::Degenerate
+    );
+}
+
+#[test]
+fn fillet_lines_short_b_uses_its_own_endpoint() {
+    // `b` is 2e-9 long and starts 0.9e-9 from `a`'s end. The true corner is
+    // 90°, so the fillet sweep must be π/2 and the trimmed `b` must stay on
+    // `b`'s own direction.
+    let a = seg(p(1.0, 0.0), p(0.0, 0.0));
+    let b = seg(p(0.9e-9, 0.0), p(0.9e-9, 2e-9));
+    let res = fillet_lines(a, b, 1e-9).expect("fillet");
+    assert!(
+        (res.arc.sweep.abs() - FRAC_PI_2).abs() < 1e-9,
+        "sweep {}",
+        res.arc.sweep
+    );
+    let d = p(res.tangent_b.x, res.tangent_b.y);
+    assert!(
+        (d.x - 0.0).abs() < 1e-18,
+        "tangent_b {d:?} must follow b's direction from the vertex"
+    );
+}
