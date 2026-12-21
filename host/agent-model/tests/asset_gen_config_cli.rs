@@ -211,6 +211,9 @@ fn rejects_symlinks_directories_missing_and_oversized_files() {
     let dir = scratch("cfg-files");
     let valid_path = write_file(&dir.join("valid.json"), &mock_config_json("m", "M"));
 
+    // Positive control: the regular file itself loads on every platform.
+    AssetGenConfig::from_path(&valid_path).expect("valid config file must load");
+
     // Directory rejected.
     let err = AssetGenConfig::from_path(&dir).expect_err("directory must fail");
     assert!(err.contains("regular file"), "unexpected err: {err}");
