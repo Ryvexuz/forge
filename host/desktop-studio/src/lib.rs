@@ -3,13 +3,17 @@
 pub mod agent_model_bridge;
 pub mod agent_stdio;
 pub mod asset_gen;
+pub mod asset_lineage_bridge;
 pub mod asset_live_sync;
+pub mod audio_game_bridge;
 pub mod background_jobs;
 mod background_render;
+pub mod cad_assembly_bom_bridge;
 pub mod cad_sketch_cam;
 pub mod cad_workspace;
 pub mod capability_pipeline;
 pub mod compositing;
+pub mod control_sim_bridge;
 pub mod crash_agent;
 pub mod crash_cad;
 pub mod crash_race_host;
@@ -23,14 +27,18 @@ pub mod dev_intel_bridge;
 pub mod dev_jobs;
 mod dev_session;
 mod audio_mix;
+pub mod eda_cad_thermal_bridge;
 mod eda_project;
 pub mod eda_board_doc;
 pub mod engineering_project;
+pub mod game_bundle_bridge;
 pub mod game_preview;
 pub mod geo_real_import;
+pub mod geo_terrain_bridge;
 pub mod graph_kinds_host;
 pub mod habit_editor;
 mod iw5_script;
+mod iw6_script;
 pub mod live_viewport;
 pub mod lookdev_turntable;
 mod material_graph;
@@ -46,6 +54,7 @@ pub mod model_agent;
 mod model_editor;
 pub mod modes_ui;
 pub mod motor_panel;
+pub mod pbr_texture_bridge;
 pub mod sim_notebook;
 pub mod sim_suite_panel;
 pub mod study_panel;
@@ -1797,6 +1806,22 @@ impl DesktopStudioApp {
             }
             if self.showing_study() && !matches!(tokens[0], "query" | "switch_mode") {
                 return Err(format!("script line {line_no}: use study_hide to return to CAD first"));
+            }
+            if iw6_script::IW6_BRIDGE_VERBS.contains(&tokens[0]) {
+                let reply = self
+                    .iw6_bridge_command(&tokens)
+                    .map_err(|e| format!("script line {line_no}: {e}"))?;
+                out.queries.push((tokens[0].into(), reply));
+                out.executed_commands += 1;
+                continue;
+            }
+            if iw6_script::IW6_WORKFLOW_VERBS.contains(&tokens[0]) {
+                let reply = self
+                    .iw6_workflow_command(&tokens, &mut out)
+                    .map_err(|e| format!("script line {line_no}: {e}"))?;
+                out.queries.push((tokens[0].into(), reply));
+                out.executed_commands += 1;
+                continue;
             }
             if tokens[0].starts_with("eda_")
                 || tokens == ["query", "eda"]

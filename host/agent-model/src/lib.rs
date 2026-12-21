@@ -41,6 +41,7 @@ pub mod threemf;
 pub mod tx;
 pub mod usd;
 pub mod uv;
+pub mod workflow_mcp;
 
 pub use contacts::{ContactKind, ContactOptions};
 pub use error::{ErrorCode, ModelError, Pos};
