@@ -567,7 +567,19 @@ fn unsafe_material_names_are_rejected() {
         );
     }
     let max_len = "b".repeat(MAX_MATERIAL_NAME_LEN);
-    for ok in ["steel", "Steel_01", "rusty-iron.v2", max_len.as_str()] {
+    for ok in [
+        "steel",
+        "Steel_01",
+        "rusty-iron.v2",
+        max_len.as_str(),
+        // Reserved device names only match as the whole stem.
+        "console",
+        "nul_free",
+        "com10",
+        "lpt0",
+        "COM",
+        "aux-panel.v1",
+    ] {
         validate_material_name(ok).expect(ok);
     }
 }
@@ -720,6 +732,175 @@ fn unwritable_output_fails_without_registering() {
     let err = run_pbr_texture_bridge(&spec, &dir, &mut db).expect_err("io");
     assert!(matches!(err, PbrTextureBridgeError::Io(_)), "{err:?}");
     assert_eq!(db.asset_count(), 0);
+    cleanup(&dir);
+}
+
+#[test]
+fn windows_aliasing_material_names_are_rejected() {
+    let mut bad: Vec<String> = ["steel.", "a.b.", "x..", "steel...", "v2.", "a-."]
+        .iter()
+        .map(|s| (*s).to_owned())
+        .collect();
+    let mut reserved: Vec<String> = ["CON", "PRN", "AUX", "NUL"]
+        .iter()
+        .map(|s| (*s).to_owned())
+        .collect();
+    for d in 1..=9 {
+        reserved.push(format!("COM{d}"));
+        reserved.push(format!("LPT{d}"));
+    }
+    for r in &reserved {
+        bad.push(r.clone());
+        bad.push(r.to_ascii_lowercase());
+        bad.push(format!("{}.v1", r.to_ascii_lowercase()));
+        bad.push(format!("{r}.mat"));
+    }
+    bad.extend(["NUL.v1", "con.mat", "Con", "nUl.tar.gz", "lPt9.x"].map(str::to_owned));
+    for (i, name) in bad.iter().enumerate() {
+        let err = validate_material_name(name).expect_err(name);
+        assert!(
+            matches!(err, PbrTextureBridgeError::InvalidMaterialName(_)),
+            "{name:?}: {err:?}"
+        );
+        let spec = PbrTextureBridgeSpec {
+            material_name: name.clone(),
+            ..PbrTextureBridgeSpec::default()
+        };
+        expect_rejected(&spec, &format!("winname_{i}"));
+    }
+}
+
+/// Lists the material directory's entries by file name.
+fn names_in(dir: &Path) -> BTreeSet<String> {
+    fs::read_dir(dir)
+        .expect("read dir")
+        .map(|e| e.expect("entry").file_name().to_string_lossy().into_owned())
+        .collect()
+}
+
+#[test]
+fn directory_at_target_path_fails_closed_without_partial_writes() {
+    let dir = scratch("dir_target");
+    let spec = PbrTextureBridgeSpec::default();
+    let material_dir = dir.join(&spec.material_name);
+    fs::create_dir_all(material_dir.join(MANIFEST_FILE_NAME)).expect("blocker dir");
+    let mut db = AssetDb::new();
+    let err = run_pbr_texture_bridge(&spec, &dir, &mut db).expect_err("dir target");
+    assert!(matches!(err, PbrTextureBridgeError::Io(_)), "{err:?}");
+    assert!(err.to_string().contains(MANIFEST_FILE_NAME), "{err}");
+    for kind in PbrMapKind::ALL {
+        assert!(
+            !material_dir.join(kind.file_name()).exists(),
+            "{} must not be written",
+            kind.file_name()
+        );
+    }
+    // Only the pre-existing blocker remains: no staging leftovers either.
+    assert_eq!(
+        names_in(&material_dir),
+        BTreeSet::from([MANIFEST_FILE_NAME.to_owned()])
+    );
+    assert!(material_dir.join(MANIFEST_FILE_NAME).is_dir());
+    assert_eq!(db.asset_count(), 0);
+    cleanup(&dir);
+}
+
+#[test]
+fn directory_at_map_path_fails_closed_without_partial_writes() {
+    let dir = scratch("dir_map_target");
+    let spec = PbrTextureBridgeSpec::default();
+    let material_dir = dir.join(&spec.material_name);
+    // The last map is blocked, so a sequential writer would already have written the others.
+    fs::create_dir_all(material_dir.join(PbrMapKind::Orm.file_name())).expect("blocker dir");
+    let mut db = AssetDb::new();
+    let err = run_pbr_texture_bridge(&spec, &dir, &mut db).expect_err("dir target");
+    assert!(matches!(err, PbrTextureBridgeError::Io(_)), "{err:?}");
+    assert_eq!(
+        names_in(&material_dir),
+        BTreeSet::from([PbrMapKind::Orm.file_name().to_owned()])
+    );
+    assert_eq!(db.asset_count(), 0);
+    cleanup(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn symlinked_material_dir_is_rejected_without_writing_outside() {
+    let dir = scratch("symlink_material_dir");
+    let outside = scratch("symlink_material_dir_outside");
+    let spec = PbrTextureBridgeSpec::default();
+    std::os::unix::fs::symlink(&outside, dir.join(&spec.material_name)).expect("symlink");
+    let mut db = AssetDb::new();
+    let err = run_pbr_texture_bridge(&spec, &dir, &mut db).expect_err("symlink dir");
+    assert!(matches!(err, PbrTextureBridgeError::Io(_)), "{err:?}");
+    assert!(err.to_string().contains("symlink"), "{err}");
+    assert!(dir_entries(&outside).is_empty(), "nothing written outside");
+    assert_eq!(db.asset_count(), 0);
+    cleanup(&dir);
+    cleanup(&outside);
+}
+
+#[cfg(unix)]
+#[test]
+fn symlinked_out_dir_is_rejected_without_writing_outside() {
+    let parent = scratch("symlink_out_dir");
+    let outside = scratch("symlink_out_dir_outside");
+    let out_dir = parent.join("out");
+    std::os::unix::fs::symlink(&outside, &out_dir).expect("symlink");
+    let mut db = AssetDb::new();
+    let err = run_pbr_texture_bridge(&PbrTextureBridgeSpec::default(), &out_dir, &mut db)
+        .expect_err("symlink out dir");
+    assert!(err.to_string().contains("symlink"), "{err}");
+    assert!(dir_entries(&outside).is_empty(), "nothing written outside");
+    assert_eq!(db.asset_count(), 0);
+    cleanup(&parent);
+    cleanup(&outside);
+}
+
+#[cfg(unix)]
+#[test]
+fn symlinked_target_file_is_rejected_without_overwriting() {
+    let dir = scratch("symlink_target");
+    let outside = scratch("symlink_target_outside");
+    let victim = outside.join("victim.txt");
+    fs::write(&victim, b"precious").expect("victim");
+    let spec = PbrTextureBridgeSpec::default();
+    let material_dir = dir.join(&spec.material_name);
+    fs::create_dir_all(&material_dir).expect("material dir");
+    let link = material_dir.join(PbrMapKind::Normal.file_name());
+    std::os::unix::fs::symlink(&victim, &link).expect("symlink");
+    let mut db = AssetDb::new();
+    let err = run_pbr_texture_bridge(&spec, &dir, &mut db).expect_err("symlink target");
+    assert!(matches!(err, PbrTextureBridgeError::Io(_)), "{err:?}");
+    assert!(err.to_string().contains("symlink"), "{err}");
+    assert_eq!(fs::read(&victim).expect("victim"), b"precious");
+    assert_eq!(dir_entries(&outside), vec![victim.clone()]);
+    assert!(
+        fs::symlink_metadata(&link)
+            .expect("link")
+            .file_type()
+            .is_symlink()
+    );
+    assert_eq!(
+        names_in(&material_dir),
+        BTreeSet::from([PbrMapKind::Normal.file_name().to_owned()])
+    );
+    assert_eq!(db.asset_count(), 0);
+    cleanup(&dir);
+    cleanup(&outside);
+}
+
+#[test]
+fn rerun_leaves_no_staging_files() {
+    let (dir, _db, report) = run(&PbrTextureBridgeSpec::default(), "no_staging");
+    let mut db = AssetDb::new();
+    run_pbr_texture_bridge(&PbrTextureBridgeSpec::default(), &dir, &mut db).expect("rerun");
+    let mut expected: BTreeSet<String> = PbrMapKind::ALL
+        .iter()
+        .map(|k| k.file_name().to_owned())
+        .collect();
+    expected.insert(MANIFEST_FILE_NAME.to_owned());
+    assert_eq!(names_in(&report.material_dir), expected);
     cleanup(&dir);
 }
 

@@ -25,8 +25,10 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use asset_db::{AssetDb, AssetId, AssetKind, sha256_hex};
 use foundation::json::{JsonValue, to_json_canonical};
@@ -360,8 +362,28 @@ pub fn validate_material_name(name: &str) -> Result<(), PbrTextureBridgeError> {
     {
         return bad("only ASCII letters, digits, '_', '-' and '.' are allowed");
     }
+    if name.ends_with('.') {
+        return bad("must not end with '.' (Windows strips trailing dots)");
+    }
+    // Windows maps these device names to devices regardless of case or extension.
+    let stem = name.split('.').next().unwrap_or(name);
+    if WINDOWS_RESERVED_NAMES
+        .iter()
+        .any(|r| r.eq_ignore_ascii_case(stem))
+    {
+        return bad(
+            "must not be a Windows reserved device name (CON, PRN, AUX, NUL, COM1-9, LPT1-9)",
+        );
+    }
     Ok(())
 }
+
+/// Windows reserved DOS device names, matched case-insensitively against the part of a name
+/// before its first `.`.
+const WINDOWS_RESERVED_NAMES: [&str; 22] = [
+    "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
+    "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+];
 
 fn check_unit(field: &'static str, v: f32) -> Result<(), PbrTextureBridgeError> {
     if v.is_finite() && (0.0..=1.0).contains(&v) {
@@ -916,18 +938,121 @@ fn build_manifest(
     to_json_canonical(&doc).map_err(|e| PbrTextureBridgeError::Manifest(format!("{e:?}")))
 }
 
-/// Writes `bytes` to `path` through a sibling temp file and a rename, so readers never see a
-/// partially written file.
-fn write_file(path: &Path, bytes: &[u8]) -> Result<(), PbrTextureBridgeError> {
-    let io = |e: std::io::Error| PbrTextureBridgeError::Io(format!("{}: {e}", path.display()));
-    let mut tmp = path.as_os_str().to_owned();
-    tmp.push(".tmp");
-    let tmp = PathBuf::from(tmp);
-    fs::write(&tmp, bytes).map_err(io)?;
-    fs::rename(&tmp, path).map_err(|e| {
+fn io_err(path: &Path, e: &std::io::Error) -> PbrTextureBridgeError {
+    PbrTextureBridgeError::Io(format!("{}: {e}", path.display()))
+}
+
+/// Fails if `path` exists as a symlink. Returns its metadata when it exists.
+fn reject_symlink(path: &Path) -> Result<Option<fs::Metadata>, PbrTextureBridgeError> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => Err(PbrTextureBridgeError::Io(format!(
+            "{}: refusing to follow a symlink",
+            path.display()
+        ))),
+        Ok(meta) => Ok(Some(meta)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(io_err(path, &e)),
+    }
+}
+
+/// Creates `<out_dir>/<material_name>` as a real directory, refusing symlinks at `out_dir`
+/// and at the material directory so writes cannot escape `out_dir`.
+fn prepare_material_dir(out_dir: &Path, material_dir: &Path) -> Result<(), PbrTextureBridgeError> {
+    for dir in [out_dir, material_dir] {
+        if let Some(meta) = reject_symlink(dir)?
+            && !meta.is_dir()
+        {
+            return Err(PbrTextureBridgeError::Io(format!(
+                "{}: exists and is not a directory",
+                dir.display()
+            )));
+        }
+    }
+    fs::create_dir_all(material_dir).map_err(|e| io_err(material_dir, &e))?;
+    // Re-check after creation: a symlink planted in between must still be refused.
+    for dir in [out_dir, material_dir] {
+        match reject_symlink(dir)? {
+            Some(meta) if meta.is_dir() => {}
+            _ => {
+                return Err(PbrTextureBridgeError::Io(format!(
+                    "{}: is not a real directory",
+                    dir.display()
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Process-wide counter that keeps staging file names unique across calls and threads.
+static STAGING_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Removes staging files, ignoring errors (best-effort cleanup on a failure path).
+fn remove_staged(staged: &[PathBuf]) {
+    for tmp in staged {
+        let _ = fs::remove_file(tmp);
+    }
+}
+
+/// Creates a new, uniquely named staging file next to `dest` and writes `bytes` into it.
+/// `create_new` never follows or reuses an existing path, symlinks included.
+fn write_staging(dest: &Path, bytes: &[u8]) -> Result<PathBuf, PbrTextureBridgeError> {
+    let dir = dest.parent().unwrap_or_else(|| Path::new("."));
+    let file_name = dest
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let n = STAGING_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp = dir.join(format!(".{file_name}.{}.{n}.staging", std::process::id()));
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp)
+        .map_err(|e| io_err(&tmp, &e))?;
+    let written = file.write_all(bytes).and_then(|()| file.sync_all());
+    drop(file);
+    if let Err(e) = written {
         let _ = fs::remove_file(&tmp);
-        io(e)
-    })
+        return Err(io_err(&tmp, &e));
+    }
+    Ok(tmp)
+}
+
+/// Writes every `(dest, bytes)` pair all-or-nothing as far as the filesystem allows.
+///
+/// All destinations are validated first (none may be a symlink, a directory or another
+/// non-regular file), then every payload is written to its own unique staging file, and
+/// only once all staging writes succeed are they renamed into place. Any failure before
+/// the rename phase removes the staging files, leaving no partial output behind.
+fn write_files_atomically(files: &[(PathBuf, &[u8])]) -> Result<(), PbrTextureBridgeError> {
+    for (dest, _) in files {
+        if let Some(meta) = reject_symlink(dest)?
+            && !meta.is_file()
+        {
+            return Err(PbrTextureBridgeError::Io(format!(
+                "{}: exists and is not a regular file",
+                dest.display()
+            )));
+        }
+    }
+    let mut staged = Vec::with_capacity(files.len());
+    for (dest, bytes) in files {
+        match write_staging(dest, bytes) {
+            Ok(tmp) => staged.push(tmp),
+            Err(e) => {
+                remove_staged(&staged);
+                return Err(e);
+            }
+        }
+    }
+    // `rename` replaces the destination entry itself and never follows a symlink there.
+    for (i, ((dest, _), tmp)) in files.iter().zip(&staged).enumerate() {
+        if let Err(e) = fs::rename(tmp, dest) {
+            remove_staged(&staged[i..]);
+            return Err(io_err(dest, &e));
+        }
+    }
+    Ok(())
 }
 
 /// Refuses to register when the manifest -> texture edges would close a dependency cycle
@@ -1016,13 +1141,15 @@ pub fn run_pbr_texture_bridge(
 
     // Write files.
     let material_dir = out_dir.join(&spec.material_name);
-    fs::create_dir_all(&material_dir)
-        .map_err(|e| PbrTextureBridgeError::Io(format!("{}: {e}", material_dir.display())))?;
-    for map in &baked {
-        write_file(&material_dir.join(map.kind.file_name()), &map.png)?;
-    }
+    prepare_material_dir(out_dir, &material_dir)?;
     let manifest_path = material_dir.join(MANIFEST_FILE_NAME);
-    write_file(&manifest_path, manifest_json.as_bytes())?;
+    let mut files: Vec<(PathBuf, &[u8])> = baked
+        .iter()
+        .map(|map| (material_dir.join(map.kind.file_name()), map.png.as_slice()))
+        .collect();
+    // Manifest last, so it is never renamed into place ahead of the maps it describes.
+    files.push((manifest_path.clone(), manifest_json.as_bytes()));
+    write_files_atomically(&files)?;
 
     // Register in the asset database.
     let mut maps = Vec::with_capacity(baked.len());
