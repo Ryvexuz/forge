@@ -145,6 +145,25 @@ into [0,1]^2 with margin (0..0.25) around islands. Deterministic. export format=
 eval is one undo step. Mutating ops return the diff of what changed plus {op, undo, redo, checkpoints}. \
 Pass expected_rev to refuse stale edits.",
     ),
+    (
+        "asset_gen",
+        "Compact multiplexed MCP tool `asset_gen` with `op`: generate_image | edit_image | image_to_3d | \
+remove_bg | job_status | cancel_job | health. Direct `tools/call` aliases are also accepted: \
+asset_generate_image, asset_edit_image, asset_image_to_3d, asset_remove_bg, asset_job_status, \
+asset_cancel_job, asset_provider_health. Permission scopes: read_only allows `health` and `job_status`; \
+scene_mutate is required for `generate_image`, `edit_image`, `image_to_3d`, `remove_bg`, and `cancel_job` \
+(`--deny` blocks either `asset_gen` or individual alias names). Artifacts and inputs: `save_rel_path` and \
+`source_path` require `--out DIR` and stay sandboxed beneath it (relative POSIX paths only; no `..`, absolute \
+paths, backslashes, or symlinks; atomic temp+rename writes; extra artifacts append numeric suffixes; responses \
+return `saved_path`, `saved_rel_path`, `byte_len`, `sha256_hex` and omit raw bytes; `source_path` is capped at \
+16 MiB). Provider config: `forge-model serve --mcp --asset-gen-config PATH` or env `FORGE_ASSET_GEN_CONFIG` \
+(precedence: CLI flag > env > offline default); optional env `FORGE_ASSET_GEN_PROVIDER` overrides the active \
+provider ID. Config file must be a regular non-symlink UTF-8 JSON file <= 256 KiB (schema: 1, optional \
+`active` and `fallback`: strict|fallback_to_offline|fallback_to_first_healthy, `providers` array with unique \
+non-empty `id`, `kind`: offline|mock|diffusers_http|diffusers_subprocess|onnx_trt_cli|onnx_trt_http|comfyui, \
+optional `display_name`, `endpoint`, `program`, `args`, `work_dir`, `timeout_ms`, `workflow_templates`). \
+Unknown fields and secret/api_key/token fields are rejected and exit with code 2 before starting the server.",
+    ),
 ];
 
 /// Topic names.

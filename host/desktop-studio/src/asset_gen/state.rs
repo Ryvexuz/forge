@@ -195,6 +195,15 @@ impl AssetGenStudioController {
         previous
     }
 
+    /// Replaces the whole provider registry (dropping providers it no longer lists), clears the
+    /// last error, and refreshes the cached health snapshot. Jobs already in the queue keep
+    /// their rows; polling them reports an error if their provider is gone.
+    pub fn replace_registry(&mut self, registry: AssetGenRegistry) {
+        self.registry = registry;
+        self.last_error = None;
+        self.refresh_health();
+    }
+
     /// Selects the active provider by ID and refreshes the cached health snapshot.
     pub fn select_provider(&mut self, id: impl Into<String>) -> Result<(), AssetGenError> {
         let result = self.registry.set_active(id);

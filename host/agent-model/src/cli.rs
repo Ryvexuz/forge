@@ -25,13 +25,14 @@ Usage:
                      [--views front,top,right,iso] [--step-schema ap214|ap203|ap242]
                      [--seam-angle DEG] [--margin UV] [FILE.fmodel | -]
   forge-model serve --mcp [--grant read_only|scene_mutate[,..]] [--out DIR] [--deny TOOL]... [--brep-backend ..]
+                    [--asset-gen-config PATH]
 
 eval runs the script as one transaction and prints the spatial diff (JSON). With --out every
 part is exported to DIR (brep parts as .step, mesh parts as .stl); --render also writes the 4-view
 preview DIR/preview.png. export evaluates the script and writes one part (default: every part)
 in the given format (3mf/obj/usda/usdz with --part '*': every part in one assembly file; obj
 and usd carry LSCM UVs). inspect --what print checks printability (watertight, overhangs, thin walls, bed contact,
-build volume); inspect --what uv reports the UV unwrap (charts, seams, distortion, overlap). serve speaks MCP JSON-RPC on stdin/stdout; the default grant is read_only.";
+build volume); inspect --what uv reports the UV unwrap (charts, seams, distortion, overlap). serve speaks MCP JSON-RPC on stdin/stdout; the default grant is read_only. Asset-gen provider config precedence: --asset-gen-config PATH > FORGE_ASSET_GEN_CONFIG > offline default (FORGE_ASSET_GEN_PROVIDER overrides the active provider).";
 
 #[derive(Debug, Default)]
 struct Opts {
@@ -45,6 +46,7 @@ struct Opts {
     topic: Option<String>,
     selector: Option<String>,
     mcp: bool,
+    asset_gen_config: Option<PathBuf>,
     scopes: BTreeSet<PermissionScope>,
     deny: BTreeSet<String>,
     render: bool,
@@ -144,6 +146,10 @@ fn parse_opts(args: &[String]) -> Result<Opts, String> {
             }
             "--out" => {
                 o.out = Some(PathBuf::from(value(i, a)?));
+                i += 1;
+            }
+            "--asset-gen-config" => {
+                o.asset_gen_config = Some(PathBuf::from(value(i, a)?));
                 i += 1;
             }
             "--what" => {
@@ -450,6 +456,14 @@ fn cmd_serve(opts: Opts, config: SessionConfig) -> i32 {
         eprintln!("forge-model: --out {} is not a directory", out.display());
         return 2;
     }
+    let asset_gen_registry =
+        match crate::asset_gen_config_cli::resolve_registry(opts.asset_gen_config.as_deref()) {
+            Ok(reg) => reg,
+            Err(e) => {
+                eprintln!("forge-model: {e}");
+                return 2;
+            }
+        };
     let mut scopes = opts.scopes;
     scopes.insert(PermissionScope::ReadOnly);
     let cfg = ServerConfig {
@@ -458,7 +472,8 @@ fn cmd_serve(opts: Opts, config: SessionConfig) -> i32 {
         out_root: opts.out,
         create_out_root: false,
     };
-    let mut server = McpServer::new(ModelSession::new(config), cfg);
+    let mut server =
+        McpServer::new(ModelSession::new(config), cfg).with_asset_gen_registry(asset_gen_registry);
     match server.serve(std::io::stdin().lock(), std::io::stdout().lock()) {
         Ok(()) => 0,
         Err(e) => {

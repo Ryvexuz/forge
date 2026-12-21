@@ -25,12 +25,15 @@ pub mod eda_board_doc;
 pub mod engineering_project;
 pub mod game_preview;
 pub mod geo_real_import;
+pub mod graph_kinds_host;
 pub mod habit_editor;
 pub mod live_viewport;
 mod material_graph;
+pub mod material_graph_session;
 mod material_panel;
 mod media_export;
 mod media_cut;
+pub mod media_delivery;
 pub mod media_workspace;
 pub mod orchard;
 pub mod model_agent;
@@ -253,7 +256,15 @@ pub struct DesktopStudioApp {
     pub input_latency_samples: u64,
     pub proc_graph: ProceduralTextureGraph,
     graph_draft: Option<nodegraph::document::GraphDocument>,
+    /// Scalar `math.*` graph edited with the `math_graph_*` verbs (saved as the
+    /// `math_graph` project document).
+    math_graph: Option<graph_kinds_host::MathGraph>,
+    /// Linked-group versions recorded by `graph_linked_scan`, compared by
+    /// `graph_linked_stale`.
+    linked_baseline: Option<nodegraph::linked::LinkedInstanceIndex>,
     material_panel: material_panel::Panel,
+    /// Asset-generation panel controller and the provider profiles saved with the project.
+    asset_gen: asset_gen::studio::AssetGenHost,
     /// Changes on a full material restore even if the saved ID and version repeat.
     pub material_generation: u64,
     pub timeline_view: TimelineView,
@@ -451,7 +462,10 @@ impl DesktopStudioApp {
             input_latency_samples: 0,
             proc_graph: ProceduralTextureGraph::new(),
             graph_draft: None,
+            math_graph: None,
+            linked_baseline: None,
             material_panel: Default::default(),
+            asset_gen: Default::default(),
             material_generation: 0,
             timeline_view: TimelineView::new(
                 build_studio_timeline(),
@@ -1519,6 +1533,8 @@ impl DesktopStudioApp {
             .transpose()?;
         let model = self.prepare_project_model(data.model.as_ref())?;
         let prepared_docs = project_docs::prepare_all(data)?;
+        let asset_gen_profiles = asset_gen::studio::prepare_profiles(data)?;
+        let math_graph = material_graph::prepare_math_graph(data)?;
         let loading_material = data.material.is_some();
         let restored_material = data.restored_material(library_dir)?;
         let next_generation = if restored_material.is_some() {
@@ -1622,15 +1638,49 @@ impl DesktopStudioApp {
             self.mode_status = "Recovered graph draft. Assign or abort it before saving.".into();
         }
         project_docs::install_all(self, prepared_docs);
+        self.install_asset_gen_profiles(asset_gen_profiles);
+        self.math_graph = math_graph;
         self.apply_project_docs(data);
         Ok(())
+    }
+
+    /// Capture for an explicit save. Unlike [`Self::capture_project`], an open
+    /// unassigned graph draft is kept: it is written in the `BSSESSION 5 draft=`
+    /// envelope beside the live material and reopens as the same draft.
+    fn capture_project_for_save(&self) -> Result<StudioSessionData, String> {
+        let Some(draft) = &self.graph_draft else {
+            return self.capture_project();
+        };
+        let dir = self.material_library_dir();
+        let mut base = self.capture_session();
+        if self.proc_graph.authored {
+            self.workspace
+                .interactive
+                .paint
+                .check_source(&self.workspace.context.doc.db)?;
+        }
+        base.attach_material(
+            &self.proc_graph,
+            &self.workspace.interactive.paint,
+            &self.workspace.context.doc.db,
+            &dir,
+        )?;
+        base.model = self
+            .model
+            .as_ref()
+            .map(|m| (self.model_visible, m.serialize()));
+        project_docs::capture_all(self, &mut base)?;
+        let envelope = material_graph_session::capture_with_draft(&base, draft, &dir)?;
+        let data = StudioSessionData::from_text_in(&envelope, &dir)?;
+        self.note_material_capture(&data);
+        Ok(data)
     }
 
     /// Write the project to `path` without changing the current project.
     /// Refuses to replace a file this session did not open, or one that
     /// changed on disk since it was opened or saved.
     pub fn save_session_to_path(&self, path: &Path) -> Result<(), String> {
-        let data = self.capture_project()?;
+        let data = self.capture_project_for_save()?;
         self.session_files.save(path, &data)?;
         self.note_project_model(&data);
         Ok(())
@@ -1638,7 +1688,7 @@ impl DesktopStudioApp {
 
     /// Save or Save As: only the open project may be replaced.
     fn write_project(&self, path: &Path) -> Result<StudioSessionData, String> {
-        let data = self.capture_project()?;
+        let data = self.capture_project_for_save()?;
         self.session_files
             .save_project(path, self.project_path().as_deref(), &data)?;
         self.note_project_model(&data);
@@ -1774,6 +1824,45 @@ impl DesktopStudioApp {
                 if tokens[0] == "query" {
                     out.queries.push(("daw".into(), reply));
                 }
+                out.executed_commands += 1;
+                continue;
+            }
+            if tokens[0].starts_with("asset_gen_")
+                || tokens == ["query", "asset_gen"]
+                || tokens == ["query", "asset_gen_panel"]
+            {
+                let reply = self
+                    .asset_gen_command(&tokens)
+                    .map_err(|e| format!("script line {line_no}: {e}"))?;
+                let key = if tokens[0] == "query" {
+                    tokens[1]
+                } else {
+                    tokens[0]
+                };
+                out.queries.push((key.into(), reply));
+                out.executed_commands += 1;
+                continue;
+            }
+            if tokens[0].starts_with("math_graph_") || tokens == ["query", "math_graph"] {
+                if let Some(reply) = self
+                    .math_graph_script(&tokens)
+                    .map_err(|e| format!("script line {line_no}: {e}"))?
+                {
+                    let key = if tokens[0] == "query" {
+                        "math_graph"
+                    } else {
+                        tokens[0]
+                    };
+                    out.queries.push((key.into(), reply));
+                }
+                out.executed_commands += 1;
+                continue;
+            }
+            if tokens[0] == "media_deliver" {
+                let reply = self
+                    .media_deliver_command(&tokens)
+                    .map_err(|e| format!("script line {line_no}: {e}"))?;
+                out.queries.push(("media_deliver".into(), reply));
                 out.executed_commands += 1;
                 continue;
             }
