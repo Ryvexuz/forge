@@ -644,6 +644,7 @@ pub fn run_dev_diagnostics_bridge(
 
         // Mixed line endings diagnostic.
         if spec.check_line_endings && is_mixed_eol {
+            check_diagnostic_cap(diagnostics.len(), file_diags.len())?;
             file_diags.push(DiagnosticItem {
                 rule_id: "style/mixed-line-endings".to_string(),
                 severity: DiagnosticSeverity::Warning,
@@ -664,6 +665,7 @@ pub fn run_dev_diagnostics_bridge(
                         .first()
                         .map(|idx| idx + 1)
                         .unwrap_or(1);
+                    check_diagnostic_cap(diagnostics.len(), file_diags.len())?;
                     file_diags.push(DiagnosticItem {
                         rule_id: "style/mixed-indentation".to_string(),
                         severity: DiagnosticSeverity::Warning,
@@ -678,6 +680,7 @@ pub fn run_dev_diagnostics_bridge(
                 }
                 IndentStyle::Spaces(width) => {
                     for &zero_idx in &indent_report.inconsistent_lines {
+                        check_diagnostic_cap(diagnostics.len(), file_diags.len())?;
                         file_diags.push(DiagnosticItem {
                             rule_id: "style/inconsistent-indentation".to_string(),
                             severity: DiagnosticSeverity::Note,
@@ -714,6 +717,7 @@ pub fn run_dev_diagnostics_bridge(
             let char_len = line_text.chars().count();
 
             if char_len > spec.max_line_length {
+                check_diagnostic_cap(diagnostics.len(), file_diags.len())?;
                 file_diags.push(DiagnosticItem {
                     rule_id: "style/long-line".to_string(),
                     severity: DiagnosticSeverity::Warning,
@@ -731,6 +735,7 @@ pub fn run_dev_diagnostics_bridge(
             if spec.check_trailing_whitespace
                 && let Some(ws_start_col) = trailing_whitespace_start_col(line_text)
             {
+                check_diagnostic_cap(diagnostics.len(), file_diags.len())?;
                 file_diags.push(DiagnosticItem {
                     rule_id: "style/trailing-whitespace".to_string(),
                     severity: DiagnosticSeverity::Note,
@@ -743,7 +748,11 @@ pub fn run_dev_diagnostics_bridge(
             }
 
             if spec.check_todo_markers {
-                for (col, marker) in find_todo_markers(line_text) {
+                let remaining = MAX_DIAGNOSTICS_TOTAL
+                    .saturating_sub(diagnostics.len().saturating_add(file_diags.len()));
+                for (col, marker) in find_todo_markers_capped(line_text, remaining.saturating_add(1))
+                {
+                    check_diagnostic_cap(diagnostics.len(), file_diags.len())?;
                     file_diags.push(DiagnosticItem {
                         rule_id: "style/todo-marker".to_string(),
                         severity: DiagnosticSeverity::Note,
@@ -776,6 +785,7 @@ pub fn run_dev_diagnostics_bridge(
                     } else {
                         format!("syntax error near '{}'", span.kind)
                     };
+                    check_diagnostic_cap(diagnostics.len(), file_diags.len())?;
                     file_diags.push(DiagnosticItem {
                         rule_id: "syntax/cst-error".to_string(),
                         severity: DiagnosticSeverity::Error,
@@ -792,6 +802,7 @@ pub fn run_dev_diagnostics_bridge(
         // Heuristic per-file complexity score.
         let complexity_score = compute_complexity_score(&src.content, lang_opt);
         if complexity_score > spec.max_complexity {
+            check_diagnostic_cap(diagnostics.len(), file_diags.len())?;
             file_diags.push(DiagnosticItem {
                 rule_id: "complexity/high-file-complexity".to_string(),
                 severity: DiagnosticSeverity::Warning,
@@ -837,12 +848,6 @@ pub fn run_dev_diagnostics_bridge(
         });
 
         diagnostics.extend(file_diags);
-        if diagnostics.len() > MAX_DIAGNOSTICS_TOTAL {
-            return Err(DevDiagnosticsError::TooManyDiagnostics {
-                count: diagnostics.len(),
-                max: MAX_DIAGNOSTICS_TOTAL,
-            });
-        }
     }
 
     // 3. Semantic duplicate & unused symbol candidates.
@@ -867,6 +872,7 @@ pub fn run_dev_diagnostics_bridge(
                 let formatted_locs: Vec<String> =
                     locs.iter().map(|(f, l)| format!("{f}:{l}")).collect();
                 let (first_file, first_line) = locs[0];
+                check_diagnostic_cap(0, diagnostics.len())?;
                 diagnostics.push(DiagnosticItem {
                     rule_id: "semantic/duplicate-symbol".to_string(),
                     severity: DiagnosticSeverity::Warning,
@@ -891,6 +897,7 @@ pub fn run_dev_diagnostics_bridge(
         dead_fns.sort_by(|a, b| a.file.cmp(&b.file).then_with(|| a.line.cmp(&b.line)).then_with(|| a.name.cmp(&b.name)));
         for def in dead_fns {
             let ref_count = ref_count_by_name.get(def.name.as_str()).copied().unwrap_or(0);
+            check_diagnostic_cap(0, diagnostics.len())?;
             diagnostics.push(DiagnosticItem {
                 rule_id: "semantic/unused-function".to_string(),
                 severity: DiagnosticSeverity::Note,
@@ -909,13 +916,6 @@ pub fn run_dev_diagnostics_bridge(
                 line: def.line,
                 scope: def.scope.clone(),
                 reference_count: ref_count,
-            });
-        }
-
-        if diagnostics.len() > MAX_DIAGNOSTICS_TOTAL {
-            return Err(DevDiagnosticsError::TooManyDiagnostics {
-                count: diagnostics.len(),
-                max: MAX_DIAGNOSTICS_TOTAL,
             });
         }
     }
@@ -1093,6 +1093,59 @@ pub fn run_dev_diagnostics_bridge(
     })
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum DagNode {
+    Existing(AssetId),
+    New(usize),
+}
+
+fn dag_reaches(
+    db: &AssetDb,
+    pending_fwd: &BTreeMap<DagNode, Vec<DagNode>>,
+    start: DagNode,
+    target: DagNode,
+) -> bool {
+    let mut stack = vec![start];
+    let mut visited = BTreeSet::new();
+    visited.insert(start);
+    while let Some(cur) = stack.pop() {
+        if cur == target {
+            return true;
+        }
+        if let DagNode::Existing(id) = cur {
+            for next_id in db.dependencies(id) {
+                let next = DagNode::Existing(next_id);
+                if next == target {
+                    return true;
+                }
+                if visited.insert(next) {
+                    stack.push(next);
+                }
+            }
+        }
+        if let Some(pending) = pending_fwd.get(&cur) {
+            for &next in pending {
+                if next == target {
+                    return true;
+                }
+                if visited.insert(next) {
+                    stack.push(next);
+                }
+            }
+        }
+    }
+    false
+}
+
+fn validate_sha256_hex_lowercase(hex: &str, context: &str) -> Result<(), DevDiagnosticsError> {
+    if hex.len() != 64 || !hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        return Err(DevDiagnosticsError::AssetDbError(format!(
+            "invalid sha256 hex '{hex}' for '{context}'"
+        )));
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn register_in_asset_db(
     spec: &DevDiagnosticsSpec,
@@ -1115,24 +1168,98 @@ fn register_in_asset_db(
         metrics_by_path.insert(fm.path.as_str(), fm);
     }
 
-    // Track URIs that did not previously exist so we can remove them on failure.
-    let mut created_uris: Vec<String> = Vec::new();
-    let mut added_edges: Vec<(AssetId, AssetId)> = Vec::new();
-    let mut source_asset_ids: BTreeMap<String, AssetId> = BTreeMap::new();
-    let mut parent_hashes: Vec<String> = Vec::with_capacity(sorted_sources.len());
-
-    let res = (|| -> Result<(AssetId, AssetId, AssetId), DevDiagnosticsError> {
-        for src in sorted_sources {
+    let source_entries: Vec<(String, String)> = sorted_sources
+        .iter()
+        .map(|src| {
             let uri = format!(
                 "dev://diagnostics/{}/sources/{}",
                 spec.project_name, src.path
             );
-            let existed = db.get_by_uri(&uri).is_some();
             let sha = file_sha256s
                 .get(&src.path)
                 .cloned()
                 .unwrap_or_else(|| sha256_hex(src.content.as_bytes()));
-            parent_hashes.push(sha.clone());
+            (uri, sha)
+        })
+        .collect();
+    let parent_hashes: Vec<String> = source_entries.iter().map(|(_, sha)| sha.clone()).collect();
+
+    // Validate all provenance hashes before mutating AssetDb.
+    for h in &parent_hashes {
+        validate_sha256_hex_lowercase(h, "AssetDb provenance parent")?;
+    }
+    validate_sha256_hex_lowercase(sarif_sha256, "AssetDb provenance parent")?;
+    validate_sha256_hex_lowercase(csv_sha256, "AssetDb provenance parent")?;
+
+    let sarif_uri = format!("dev://diagnostics/{}/{SARIF_FILENAME}", spec.project_name);
+    let csv_uri = format!("dev://diagnostics/{}/{HOTSPOT_CSV_FILENAME}", spec.project_name);
+    let summary_uri = format!("dev://diagnostics/{}/{SUMMARY_JSON_FILENAME}", spec.project_name);
+
+    // Pre-validate all planned dependency edges for cycles before mutating any record in db,
+    // so existing payloads, metadata, versions, provenance, AssetIds, and edges remain untouched
+    // when a cycle is detected.
+    let mut next_new_idx = 0usize;
+    let mut existing_count = 0usize;
+    let mut map_node = |uri: &str| -> DagNode {
+        if let Some(rec) = db.get_by_uri(uri) {
+            existing_count += 1;
+            DagNode::Existing(rec.id)
+        } else {
+            let node = DagNode::New(next_new_idx);
+            next_new_idx += 1;
+            node
+        }
+    };
+    let source_nodes: Vec<DagNode> = source_entries
+        .iter()
+        .map(|(uri, _)| map_node(uri))
+        .collect();
+    let sarif_node = map_node(&sarif_uri);
+    let csv_node = map_node(&csv_uri);
+    let summary_node = map_node(&summary_uri);
+
+    if existing_count >= 2 {
+        let mut planned_edges: Vec<(DagNode, DagNode)> =
+            Vec::with_capacity(source_nodes.len() * 2 + 2);
+        for &src_node in &source_nodes {
+            planned_edges.push((sarif_node, src_node));
+            planned_edges.push((csv_node, src_node));
+        }
+        planned_edges.push((summary_node, sarif_node));
+        planned_edges.push((summary_node, csv_node));
+
+        let mut existing_deps_cache: BTreeMap<AssetId, BTreeSet<AssetId>> = BTreeMap::new();
+        let mut pending_fwd: BTreeMap<DagNode, Vec<DagNode>> = BTreeMap::new();
+
+        for (dep, target) in planned_edges {
+            if let (DagNode::Existing(dep_id), DagNode::Existing(target_id)) = (dep, target) {
+                let deps = existing_deps_cache
+                    .entry(dep_id)
+                    .or_insert_with(|| db.dependencies(dep_id).into_iter().collect());
+                if deps.contains(&target_id) {
+                    continue;
+                }
+            }
+            if dep == target || dag_reaches(db, &pending_fwd, target, dep) {
+                return Err(DevDiagnosticsError::AssetDbError(match (dep, target) {
+                    (DagNode::Existing(from), DagNode::Existing(to)) => {
+                        format!("dependency cycle detected adding {from:?} -> {to:?}")
+                    }
+                    _ => format!("dependency cycle detected adding {dep:?} -> {target:?}"),
+                }));
+            }
+            pending_fwd.entry(dep).or_default().push(target);
+        }
+    }
+
+    // Track URIs that did not previously exist and only truly newly added edges for rollback.
+    let mut created_uris: Vec<String> = Vec::new();
+    let mut added_edges: Vec<(AssetId, AssetId)> = Vec::new();
+    let mut source_asset_ids: BTreeMap<String, AssetId> = BTreeMap::new();
+
+    let res = (|| -> Result<(AssetId, AssetId, AssetId), DevDiagnosticsError> {
+        for (src, (uri, sha)) in sorted_sources.iter().zip(source_entries) {
+            let existed = db.get_by_uri(&uri).is_some();
 
             let mut meta = BTreeMap::new();
             meta.insert("schema".to_string(), SCHEMA_VERSION.to_string());
@@ -1167,7 +1294,6 @@ fn register_in_asset_db(
         base_meta.insert("warning_count".to_string(), warning_count.to_string());
         base_meta.insert("note_count".to_string(), note_count.to_string());
 
-        let sarif_uri = format!("dev://diagnostics/{}/{SARIF_FILENAME}", spec.project_name);
         let sarif_existed = db.get_by_uri(&sarif_uri).is_some();
         let mut sarif_meta = base_meta.clone();
         sarif_meta.insert("format".to_string(), "sarif_2_1_0".to_string());
@@ -1183,7 +1309,6 @@ fn register_in_asset_db(
             created_uris.push(sarif_uri);
         }
 
-        let csv_uri = format!("dev://diagnostics/{}/{HOTSPOT_CSV_FILENAME}", spec.project_name);
         let csv_existed = db.get_by_uri(&csv_uri).is_some();
         let mut csv_meta = base_meta.clone();
         csv_meta.insert("format".to_string(), "dev_diagnostics_hotspots_csv".to_string());
@@ -1199,7 +1324,6 @@ fn register_in_asset_db(
             created_uris.push(csv_uri);
         }
 
-        let summary_uri = format!("dev://diagnostics/{}/{SUMMARY_JSON_FILENAME}", spec.project_name);
         let summary_existed = db.get_by_uri(&summary_uri).is_some();
         let mut summary_meta = base_meta;
         summary_meta.insert("format".to_string(), "dev_diagnostics_summary_json".to_string());
@@ -1216,20 +1340,33 @@ fn register_in_asset_db(
         }
 
         // Wire dependency edges: sarif & csv depend on every source; summary depends on sarif & csv.
+        // Record only edges that did not already exist so rollback never deletes pre-existing edges.
+        let sarif_existing: BTreeSet<AssetId> = db.dependencies(sarif_id).into_iter().collect();
+        let csv_existing: BTreeSet<AssetId> = db.dependencies(csv_id).into_iter().collect();
+        let summary_existing: BTreeSet<AssetId> = db.dependencies(summary_id).into_iter().collect();
+
         for &src_id in source_asset_ids.values() {
-            db.add_dependency(sarif_id, src_id)
-                .map_err(|e| DevDiagnosticsError::AssetDbError(e.to_string()))?;
-            added_edges.push((sarif_id, src_id));
-            db.add_dependency(csv_id, src_id)
-                .map_err(|e| DevDiagnosticsError::AssetDbError(e.to_string()))?;
-            added_edges.push((csv_id, src_id));
+            if !sarif_existing.contains(&src_id) {
+                db.add_dependency(sarif_id, src_id)
+                    .map_err(|e| DevDiagnosticsError::AssetDbError(e.to_string()))?;
+                added_edges.push((sarif_id, src_id));
+            }
+            if !csv_existing.contains(&src_id) {
+                db.add_dependency(csv_id, src_id)
+                    .map_err(|e| DevDiagnosticsError::AssetDbError(e.to_string()))?;
+                added_edges.push((csv_id, src_id));
+            }
         }
-        db.add_dependency(summary_id, sarif_id)
-            .map_err(|e| DevDiagnosticsError::AssetDbError(e.to_string()))?;
-        added_edges.push((summary_id, sarif_id));
-        db.add_dependency(summary_id, csv_id)
-            .map_err(|e| DevDiagnosticsError::AssetDbError(e.to_string()))?;
-        added_edges.push((summary_id, csv_id));
+        if !summary_existing.contains(&sarif_id) {
+            db.add_dependency(summary_id, sarif_id)
+                .map_err(|e| DevDiagnosticsError::AssetDbError(e.to_string()))?;
+            added_edges.push((summary_id, sarif_id));
+        }
+        if !summary_existing.contains(&csv_id) {
+            db.add_dependency(summary_id, csv_id)
+                .map_err(|e| DevDiagnosticsError::AssetDbError(e.to_string()))?;
+            added_edges.push((summary_id, csv_id));
+        }
 
         let mut prov_params = BTreeMap::new();
         prov_params.insert("project".to_string(), spec.project_name.clone());
@@ -1665,8 +1802,32 @@ fn trailing_whitespace_start_col(line: &str) -> Option<usize> {
     }
 }
 
+fn check_diagnostic_cap(
+    existing_count: usize,
+    pending_count: usize,
+) -> Result<(), DevDiagnosticsError> {
+    let next_count = existing_count
+        .saturating_add(pending_count)
+        .saturating_add(1);
+    if next_count > MAX_DIAGNOSTICS_TOTAL {
+        return Err(DevDiagnosticsError::TooManyDiagnostics {
+            count: next_count,
+            max: MAX_DIAGNOSTICS_TOTAL,
+        });
+    }
+    Ok(())
+}
+
+#[cfg(test)]
 fn find_todo_markers(line: &str) -> Vec<(usize, &'static str)> {
+    find_todo_markers_capped(line, usize::MAX)
+}
+
+fn find_todo_markers_capped(line: &str, max_hits: usize) -> Vec<(usize, &'static str)> {
     const MARKERS: &[&str] = &["TODO", "FIXME", "HACK", "XXX"];
+    if max_hits == 0 {
+        return Vec::new();
+    }
     let mut hits = Vec::new();
     let bytes = line.as_bytes();
     let mut byte_idx = 0usize;
@@ -1691,6 +1852,9 @@ fn find_todo_markers(line: &str) -> Vec<(usize, &'static str)> {
 
         if let Some(marker) = matched {
             hits.push((col, marker));
+            if hits.len() >= max_hits {
+                break;
+            }
             byte_idx += marker.len();
             col += marker.len();
             continue;

@@ -1,13 +1,13 @@
 #[path = "../src/dev_diagnostics_bridge.rs"]
 mod dev_diagnostics_bridge;
 
-use asset_db::{AssetDb, AssetKind};
+use asset_db::{AssetDb, AssetKind, ProvenanceRecord};
 use code_editor::JsonValue;
 use code_editor::digest::sha256_hex;
 use dev_diagnostics_bridge::{
     DevDiagnosticsError, DevDiagnosticsSpec, DevSourceFile, HARD_MAX_FILE_BYTES,
-    HOTSPOT_CSV_FILENAME, MAX_FILES, SARIF_FILENAME, SARIF_SCHEMA_URI, SARIF_VERSION,
-    SCHEMA_VERSION, SUMMARY_JSON_FILENAME, TOOL_NAME, run_dev_diagnostics_bridge,
+    HOTSPOT_CSV_FILENAME, MAX_DIAGNOSTICS_TOTAL, MAX_FILES, SARIF_FILENAME, SARIF_SCHEMA_URI,
+    SARIF_VERSION, SCHEMA_VERSION, SUMMARY_JSON_FILENAME, TOOL_NAME, run_dev_diagnostics_bridge,
 };
 use std::collections::BTreeMap;
 use std::fs;
@@ -573,20 +573,37 @@ fn rolls_back_disk_artifacts_when_asset_db_dependency_fails() {
     let spec = DevDiagnosticsSpec::new("cycle_proj", vec![DevSourceFile::new("src/a.rs", "pub fn a() {}\n")]);
     let mut db = AssetDb::new();
 
-    // Pre-populate source and sarif records with a reverse dependency edge so
-    // registering `sarif -> src` fails with CycleDetected.
+    // Pre-populate source and sarif records with metadata, provenance, and a reverse dependency
+    // edge so registering `sarif -> src` fails with CycleDetected.
+    let mut src_meta = BTreeMap::new();
+    src_meta.insert("origin".to_string(), "seed_src".to_string());
     let src_id = db.upsert(
         "dev://diagnostics/cycle_proj/sources/src/a.rs",
         AssetKind::Script,
         b"old".to_vec(),
-        BTreeMap::new(),
+        src_meta.clone(),
     );
+    let src_version = db.get(src_id).unwrap().version;
+
+    let mut sarif_meta = BTreeMap::new();
+    sarif_meta.insert("origin".to_string(), "seed_sarif".to_string());
     let sarif_id = db.upsert(
         format!("dev://diagnostics/cycle_proj/{SARIF_FILENAME}"),
         AssetKind::Generic,
         b"old_sarif".to_vec(),
+        sarif_meta.clone(),
+    );
+    let sarif_prov = ProvenanceRecord::new(
+        "seed-tool",
+        "0.1.0",
+        "seed.v1",
+        vec![sha256_hex(b"old")],
         BTreeMap::new(),
     );
+    db.set_provenance(sarif_id, sarif_prov.clone())
+        .expect("seed sarif provenance");
+    let sarif_version = db.get(sarif_id).unwrap().version;
+
     db.add_dependency(src_id, sarif_id).expect("seed reverse edge");
 
     let err = run_dev_diagnostics_bridge(&spec, &out_dir, &mut db)
@@ -607,4 +624,181 @@ fn rolls_back_disk_artifacts_when_asset_db_dependency_fails() {
         db.get_by_uri(&format!("dev://diagnostics/cycle_proj/{SUMMARY_JSON_FILENAME}"))
             .is_none()
     );
+
+    // Pre-existing source and SARIF records & pre-existing edges must survive intact.
+    let src_after = db
+        .get_by_uri("dev://diagnostics/cycle_proj/sources/src/a.rs")
+        .expect("pre-existing src record must survive");
+    assert_eq!(src_after.id, src_id);
+    assert_eq!(src_after.payload.as_slice(), b"old");
+    assert_eq!(src_after.metadata, src_meta);
+    assert_eq!(src_after.version, src_version);
+    assert!(db.provenance(src_id).is_none());
+
+    let sarif_after = db
+        .get_by_uri(&format!("dev://diagnostics/cycle_proj/{SARIF_FILENAME}"))
+        .expect("pre-existing sarif record must survive");
+    assert_eq!(sarif_after.id, sarif_id);
+    assert_eq!(sarif_after.payload.as_slice(), b"old_sarif");
+    assert_eq!(sarif_after.metadata, sarif_meta);
+    assert_eq!(sarif_after.version, sarif_version);
+    assert_eq!(db.provenance(sarif_id), Some(&sarif_prov));
+
+    assert_eq!(db.dependencies(src_id), vec![sarif_id]);
+    assert_eq!(db.dependents(sarif_id), vec![src_id]);
+}
+
+#[test]
+fn rollback_preserves_preexisting_planned_edges_and_records_on_late_cycle() {
+    let tmp = TempOutDir::new("rollback_edges");
+    let out_dir = tmp.path().join("out");
+    fs::create_dir_all(&out_dir).unwrap();
+
+    fs::write(out_dir.join(SARIF_FILENAME), b"disk_sarif").unwrap();
+    fs::write(out_dir.join(HOTSPOT_CSV_FILENAME), b"disk_csv").unwrap();
+    fs::write(out_dir.join(SUMMARY_JSON_FILENAME), b"disk_summary").unwrap();
+
+    let spec = DevDiagnosticsSpec::new(
+        "late_cycle",
+        vec![DevSourceFile::new("src/a.rs", "pub fn a() {}\n")],
+    );
+    let mut db = AssetDb::new();
+
+    let mut meta = BTreeMap::new();
+    meta.insert("seed".to_string(), "1".to_string());
+
+    let src_id = db.upsert(
+        "dev://diagnostics/late_cycle/sources/src/a.rs",
+        AssetKind::Script,
+        b"old_a".to_vec(),
+        meta.clone(),
+    );
+    let sarif_id = db.upsert(
+        format!("dev://diagnostics/late_cycle/{SARIF_FILENAME}"),
+        AssetKind::Generic,
+        b"old_sarif".to_vec(),
+        meta.clone(),
+    );
+    let csv_id = db.upsert(
+        format!("dev://diagnostics/late_cycle/{HOTSPOT_CSV_FILENAME}"),
+        AssetKind::Generic,
+        b"old_csv".to_vec(),
+        meta.clone(),
+    );
+    let summary_id = db.upsert(
+        format!("dev://diagnostics/late_cycle/{SUMMARY_JSON_FILENAME}"),
+        AssetKind::Generic,
+        b"old_summary".to_vec(),
+        meta.clone(),
+    );
+
+    let seed_prov = ProvenanceRecord::new(
+        "seed-tool",
+        "0.2.0",
+        "seed.v2",
+        vec![sha256_hex(b"old_a")],
+        BTreeMap::new(),
+    );
+    db.set_provenance(summary_id, seed_prov.clone()).unwrap();
+
+    // Seed two edges that match the bridge's planned edges plus a reverse edge on summary
+    // so the cycle (`summary -> sarif -> src_a -> summary`) occurs only on the late edge.
+    db.add_dependency(sarif_id, src_id).unwrap();
+    db.add_dependency(csv_id, src_id).unwrap();
+    db.add_dependency(src_id, summary_id).unwrap();
+
+    let err = run_dev_diagnostics_bridge(&spec, &out_dir, &mut db)
+        .expect_err("late cycle must fail and preserve all pre-existing state");
+    assert!(matches!(err, DevDiagnosticsError::AssetDbError(_)));
+
+    assert_eq!(fs::read(out_dir.join(SARIF_FILENAME)).unwrap(), b"disk_sarif");
+    assert_eq!(fs::read(out_dir.join(HOTSPOT_CSV_FILENAME)).unwrap(), b"disk_csv");
+    assert_eq!(fs::read(out_dir.join(SUMMARY_JSON_FILENAME)).unwrap(), b"disk_summary");
+
+    // Pre-existing planned edges and the reverse edge must all remain intact.
+    assert_eq!(db.dependencies(sarif_id), vec![src_id]);
+    assert_eq!(db.dependencies(csv_id), vec![src_id]);
+    assert_eq!(db.dependencies(src_id), vec![summary_id]);
+    assert!(db.dependencies(summary_id).is_empty());
+
+    // Pre-existing payloads, metadata, versions, IDs, and provenance must be unchanged.
+    for (id, payload) in [
+        (src_id, b"old_a".as_slice()),
+        (sarif_id, b"old_sarif".as_slice()),
+        (csv_id, b"old_csv".as_slice()),
+        (summary_id, b"old_summary".as_slice()),
+    ] {
+        let rec = db.get(id).expect("record must remain");
+        assert_eq!(rec.payload.as_slice(), payload);
+        assert_eq!(rec.metadata, meta);
+        assert_eq!(rec.version, 1);
+    }
+    assert_eq!(db.provenance(summary_id), Some(&seed_prov));
+}
+
+#[test]
+fn enforces_diagnostic_cap_eagerly_for_large_single_and_multi_file_inputs() {
+    let tmp = TempOutDir::new("eager_cap");
+    let out_dir = tmp.path().join("out");
+    let mut db = AssetDb::new();
+
+    // Case 1: single file with repeated trailing whitespace lines exceeding MAX_DIAGNOSTICS_TOTAL.
+    let ws_spec = DevDiagnosticsSpec::new(
+        "cap_ws",
+        vec![DevSourceFile::new("many_ws.txt", " \n".repeat(20_000))],
+    );
+    let ws_err = run_dev_diagnostics_bridge(&ws_spec, &out_dir, &mut db)
+        .expect_err("must reject excessive trailing whitespace diagnostics eagerly");
+    assert!(
+        matches!(
+            ws_err,
+            DevDiagnosticsError::TooManyDiagnostics {
+                count,
+                max: MAX_DIAGNOSTICS_TOTAL
+            } if count == MAX_DIAGNOSTICS_TOTAL + 1
+        ),
+        "expected eager TooManyDiagnostics at cap+1, got {ws_err:?}"
+    );
+
+    // Case 2: single line with repeated TODO markers exceeding MAX_DIAGNOSTICS_TOTAL.
+    let todo_spec = DevDiagnosticsSpec::new(
+        "cap_todo",
+        vec![DevSourceFile::new("many_todo.txt", "TODO ".repeat(20_000))],
+    );
+    let todo_err = run_dev_diagnostics_bridge(&todo_spec, &out_dir, &mut db)
+        .expect_err("must reject excessive TODO diagnostics eagerly");
+    assert!(
+        matches!(
+            todo_err,
+            DevDiagnosticsError::TooManyDiagnostics {
+                count,
+                max: MAX_DIAGNOSTICS_TOTAL
+            } if count == MAX_DIAGNOSTICS_TOTAL + 1
+        ),
+        "expected eager TooManyDiagnostics at cap+1, got {todo_err:?}"
+    );
+
+    // Case 3: running total across multiple files triggers cap inside the second file's line loop.
+    let multi_spec = DevDiagnosticsSpec::new(
+        "cap_multi",
+        vec![
+            DevSourceFile::new("a.txt", "a \n".repeat(MAX_DIAGNOSTICS_TOTAL - 1)),
+            DevSourceFile::new("b.txt", "b \n".repeat(50)),
+        ],
+    );
+    let multi_err = run_dev_diagnostics_bridge(&multi_spec, &out_dir, &mut db)
+        .expect_err("must reject running total exceeding cap across files");
+    assert!(
+        matches!(
+            multi_err,
+            DevDiagnosticsError::TooManyDiagnostics {
+                count,
+                max: MAX_DIAGNOSTICS_TOTAL
+            } if count == MAX_DIAGNOSTICS_TOTAL + 1
+        ),
+        "expected eager TooManyDiagnostics at cap+1, got {multi_err:?}"
+    );
+
+    assert_eq!(db.asset_count(), 0);
+    assert!(!out_dir.exists());
 }
