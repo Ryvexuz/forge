@@ -1,5 +1,4 @@
-#[path = "../src/dev_diagnostics_bridge.rs"]
-mod dev_diagnostics_bridge;
+use desktop_studio::dev_diagnostics_bridge;
 
 use asset_db::{AssetDb, AssetKind, ProvenanceRecord};
 use code_editor::JsonValue;

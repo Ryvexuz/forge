@@ -1,7 +1,6 @@
 //! IW7-F: Image/Color Management <-> Vector2D Proof Sheet Bridge integration tests.
 
-#[path = "../src/image_color_sheet_bridge.rs"]
-mod image_color_sheet_bridge;
+use desktop_studio::image_color_sheet_bridge;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;

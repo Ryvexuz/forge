@@ -1,5 +1,4 @@
-#[path = "../src/audio_spectral_bridge.rs"]
-mod audio_spectral_bridge;
+use desktop_studio::audio_spectral_bridge;
 
 use std::collections::BTreeMap;
 use std::fs;

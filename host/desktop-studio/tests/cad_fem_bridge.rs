@@ -1,10 +1,6 @@
 //! Integration tests for IW7-B: CAD Parametric <-> Sim Structural FEM Bridge.
-//!
-//! Loaded standalone via `#[path = "../src/cad_fem_bridge.rs"]` to preserve
-//! strict file-disjointness with `host/desktop-studio/src/lib.rs`.
 
-#[path = "../src/cad_fem_bridge.rs"]
-mod cad_fem_bridge;
+use desktop_studio::cad_fem_bridge;
 
 use std::collections::BTreeSet;
 use std::fs;

@@ -3,13 +3,9 @@
 //! Builds a real multi-track `nle` timeline, exports and re-parses its CMX
 //! 3600 EDL, mixes and loudness-normalizes the audio, bounces a PCM16 WAV and
 //! a contact-sheet PNG, writes a checksummed delivery manifest and publishes
-//! everything into `AssetDb`. The module is loaded standalone until IW7-wire
-//! registers it in `lib.rs`.
+//! everything into `AssetDb`.
 
-// Loaded standalone: items only the future library callers use are unused here.
-#[allow(dead_code)]
-#[path = "../src/nle_delivery_bridge.rs"]
-mod nle_delivery_bridge;
+use desktop_studio::nle_delivery_bridge;
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};

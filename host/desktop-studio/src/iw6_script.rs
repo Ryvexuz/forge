@@ -97,7 +97,7 @@ const MAX_NAME_LEN: usize = 64;
 const DEFAULT_TERRAIN_CELLS: usize = 33;
 
 /// `[A-Za-z0-9_-]{1,64}`: safe as one path segment and inside a URI.
-fn safe_name<'a>(name: &'a str, what: &str) -> Result<&'a str, String> {
+pub(crate) fn safe_name<'a>(name: &'a str, what: &str) -> Result<&'a str, String> {
     let ok = !name.is_empty()
         && name.len() <= MAX_NAME_LEN
         && name
@@ -112,7 +112,7 @@ fn safe_name<'a>(name: &'a str, what: &str) -> Result<&'a str, String> {
     }
 }
 
-fn parse_f64(value: &str, what: &str) -> Result<f64, String> {
+pub(crate) fn parse_f64(value: &str, what: &str) -> Result<f64, String> {
     value
         .parse::<f64>()
         .ok()
@@ -120,7 +120,11 @@ fn parse_f64(value: &str, what: &str) -> Result<f64, String> {
         .ok_or_else(|| format!("bad {what} '{value}'"))
 }
 
-fn parse_count(value: Option<&&str>, what: &str, default: usize) -> Result<usize, String> {
+pub(crate) fn parse_count(
+    value: Option<&&str>,
+    what: &str,
+    default: usize,
+) -> Result<usize, String> {
     match value {
         None => Ok(default),
         Some(raw) => raw
@@ -130,13 +134,13 @@ fn parse_count(value: Option<&&str>, what: &str, default: usize) -> Result<usize
 }
 
 /// Keeps a value readable from the `queries=[k=v,...]` line.
-fn clean(text: &str) -> String {
+pub(crate) fn clean(text: &str) -> String {
     text.replace([',', ';'], "_")
 }
 
 /// Creates `dir` (and parents) and refuses it when it is a symlink or not a
 /// directory.
-fn ensure_real_dir(dir: &Path) -> Result<(), String> {
+pub(crate) fn ensure_real_dir(dir: &Path) -> Result<(), String> {
     fs::create_dir_all(dir).map_err(|e| format!("failed to create {}: {e}", dir.display()))?;
     let meta =
         fs::symlink_metadata(dir).map_err(|e| format!("failed to stat {}: {e}", dir.display()))?;
@@ -148,7 +152,7 @@ fn ensure_real_dir(dir: &Path) -> Result<(), String> {
 
 /// Writes `bytes` to `path` through a temporary sibling and a rename, and
 /// refuses to replace a symlink or a non-file.
-fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
+pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
     if let Ok(meta) = fs::symlink_metadata(path)
         && (meta.file_type().is_symlink() || !meta.is_file())
     {
@@ -167,7 +171,7 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
 }
 
 /// Reads a run journal from a regular, non-symlink file within the size cap.
-fn read_journal(path: &Path) -> Result<WorkflowRunJournal, String> {
+pub(crate) fn read_journal(path: &Path) -> Result<WorkflowRunJournal, String> {
     let shown = path.display();
     let meta = fs::symlink_metadata(path).map_err(|e| format!("journal {shown}: {e}"))?;
     if meta.file_type().is_symlink() || !meta.is_file() {

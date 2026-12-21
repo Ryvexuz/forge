@@ -1,7 +1,6 @@
 //! Integration tests for IW7-D: Sim Matrix-Lang Parameter Sweep <-> Sim Studio Report Bridge.
 
-#[path = "../src/sim_matrix_sweep_bridge.rs"]
-mod sim_matrix_sweep_bridge;
+use desktop_studio::sim_matrix_sweep_bridge;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;

@@ -74,6 +74,15 @@ pub mod studio_shell;
 pub mod ui_compositor;
 pub mod viewport;
 pub mod win32_host;
+pub mod nle_delivery_bridge;
+pub mod cad_fem_bridge;
+pub mod dcc_lod_bridge;
+pub mod sim_matrix_sweep_bridge;
+pub mod crash_telemetry_bridge;
+pub mod image_color_sheet_bridge;
+pub mod audio_spectral_bridge;
+pub mod dev_diagnostics_bridge;
+pub mod iw7_script;
 
 #[cfg(test)]
 #[path = "../tests/scratch/mod.rs"]
@@ -1818,6 +1827,22 @@ impl DesktopStudioApp {
             if iw6_script::IW6_WORKFLOW_VERBS.contains(&tokens[0]) {
                 let reply = self
                     .iw6_workflow_command(&tokens, &mut out)
+                    .map_err(|e| format!("script line {line_no}: {e}"))?;
+                out.queries.push((tokens[0].into(), reply));
+                out.executed_commands += 1;
+                continue;
+            }
+            if iw7_script::IW7_BRIDGE_VERBS.contains(&tokens[0]) {
+                let reply = self
+                    .iw7_bridge_command(&tokens)
+                    .map_err(|e| format!("script line {line_no}: {e}"))?;
+                out.queries.push((tokens[0].into(), reply));
+                out.executed_commands += 1;
+                continue;
+            }
+            if iw7_script::IW7_WORKFLOW_VERBS.contains(&tokens[0]) {
+                let reply = self
+                    .iw7_workflow_command(&tokens, &mut out)
                     .map_err(|e| format!("script line {line_no}: {e}"))?;
                 out.queries.push((tokens[0].into(), reply));
                 out.executed_commands += 1;

@@ -4,11 +4,7 @@
 //! proves bit-exact replay, and checks the published CSV / PNG / JSON artifacts and their
 //! `AssetDb` records, plus the fail-closed refusals.
 
-// The bridge is loaded standalone until IW7-wire registers it in `lib.rs`; items the
-// tests do not touch would otherwise be reported as dead code of this test crate.
-#[allow(dead_code)]
-#[path = "../src/crash_telemetry_bridge.rs"]
-mod crash_telemetry_bridge;
+use desktop_studio::crash_telemetry_bridge;
 
 use std::path::{Path, PathBuf};
 

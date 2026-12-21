@@ -5,8 +5,7 @@
 //! AssetDb records and dependency edges, determinism and fail-closed
 //! rejection of invalid specs and unsafe paths.
 
-#[path = "../src/dcc_lod_bridge.rs"]
-mod dcc_lod_bridge;
+use desktop_studio::dcc_lod_bridge;
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
