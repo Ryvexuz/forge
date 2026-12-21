@@ -1134,6 +1134,53 @@ fn aggregate_expansion_from_small_schedule_is_refused() {
     ));
 }
 
+/// Four steps, each with a full policy of 32 near-maximal artifact paths pinned by digest.
+fn heavy_policy_schedule(matrix: BTreeMap<String, Vec<String>>) -> WorkflowSchedule {
+    let ids = ["s0", "s1", "s2", "s3"];
+    let steps = ids
+        .iter()
+        .map(|id| step(id, StudioKind::Dcc, &["--a=${a}", "--b=${b}"], &[], &[]))
+        .collect();
+    let policies = ids
+        .iter()
+        .map(|id| {
+            let artifacts = (0..32)
+                .map(|i| {
+                    let path = format!("out/{id}/{i:02}/{}", "p".repeat(240));
+                    ArtifactRequirement::new(path, 0, 1).with_sha256("0".repeat(64))
+                })
+                .collect();
+            ((*id).to_owned(), ArtifactPolicy::new(artifacts))
+        })
+        .collect();
+    WorkflowSchedule::new("heavy policies", manifest(steps), matrix, 4, policies)
+        .expect("template itself is within limits")
+}
+
+#[test]
+fn plan_budget_charges_resolved_artifacts() {
+    // 256 cases x 4 steps x 32 artifacts of ~320 bytes => ~10 MiB of plan JSON from a schedule
+    // document under 512 KiB, with every arg and produces entry tiny.
+    let values: Vec<String> = (0..16).map(|i| format!("{i:02}")).collect();
+    let mut matrix = BTreeMap::new();
+    matrix.insert("a".to_owned(), values.clone());
+    matrix.insert("b".to_owned(), values);
+    let text = heavy_policy_schedule(matrix).to_json().unwrap();
+    assert!(text.len() < 512 * 1024, "{} bytes", text.len());
+    let parsed = WorkflowSchedule::from_json(&text).unwrap();
+    match parsed.plan().unwrap_err() {
+        WorkflowScheduleError::TooLarge { bytes, limit } => assert!(bytes > limit),
+        other => panic!("expected TooLarge, got {other:?}"),
+    }
+
+    // The same policies over a small matrix plan and serialize fine.
+    let plan = heavy_policy_schedule(axes(&[("a", &["x", "y"]), ("b", &["z"])]))
+        .plan()
+        .unwrap();
+    let round = SchedulePlan::from_json(&plan.to_json().unwrap()).unwrap();
+    assert_eq!(round, plan);
+}
+
 #[test]
 fn template_arg_count_and_verb_length_are_capped() {
     let args: Vec<&str> = std::iter::repeat_n("${a}", 1025).collect();

@@ -45,7 +45,9 @@ use foundation::json::{
     JsonOptions, JsonValue, MAX_JSON_DEPTH, parse_json_with_options, to_json_canonical,
 };
 
-use crate::workflow_manifest::{MAX_WORKFLOW_STEPS, StudioKind, WorkflowError, WorkflowManifest};
+use crate::workflow_manifest::{
+    MAX_WORKFLOW_STEPS, StudioKind, WorkflowError, WorkflowManifest, WorkflowStep,
+};
 
 /// Schema tag every workflow schedule carries.
 pub const WORKFLOW_SCHEDULE_SCHEMA: &str = "forge.workflow-schedule.v1";
@@ -693,6 +695,7 @@ impl WorkflowSchedule {
                     .map(|d| format!("{}.{d}", case.id))
                     .collect();
                 depends_on.sort();
+                budget.charge_step(&id, &case.id, step, &depends_on, &artifacts)?;
                 nodes.insert(
                     (case.index, step.id.clone()),
                     ScheduledStep {
@@ -1456,14 +1459,62 @@ fn substitute(
     Ok(out)
 }
 
-/// Running lower bound on a plan's serialized size, charged per resolved token.
+/// Canonical JSON framing of one planned step, excluding every value: the nine quoted keys with
+/// their colons (84), the braces (2) and the eight field separators (8).
+const PLANNED_STEP_FRAME_BYTES: usize = 94;
+
+/// Minimum canonical JSON of one artifact requirement excluding `path` and `sha256` values: the
+/// four quoted keys with colons (40), braces (2), three separators (3) and at least one digit
+/// for each of `min_bytes` and `max_bytes` (2).
+const ARTIFACT_FRAME_BYTES: usize = 47;
+
+/// Running lower bound on a plan's serialized size, charged per resolved field.
 #[derive(Default)]
 struct PlanBudget(usize);
 
 impl PlanBudget {
+    /// Charges a string array element: its bytes, quotes and a separator.
     fn charge(&mut self, token: &str) -> Result<(), WorkflowScheduleError> {
-        // Quotes plus a separator: the minimum JSON cost of a string array element.
-        self.0 = self.0.saturating_add(token.len() + 3);
+        self.add(token.len() + 3)
+    }
+
+    /// Charges a string object value: its bytes plus quotes (the key framing holds the separator).
+    fn charge_value(&mut self, value: &str) -> Result<(), WorkflowScheduleError> {
+        self.add(value.len() + 2)
+    }
+
+    /// Charges every field of a planned step not already charged during substitution (`args`
+    /// and `produces` are charged as they resolve).
+    fn charge_step(
+        &mut self,
+        id: &str,
+        case_id: &str,
+        step: &WorkflowStep,
+        depends_on: &[String],
+        artifacts: &ArtifactPolicy,
+    ) -> Result<(), WorkflowScheduleError> {
+        self.add(PLANNED_STEP_FRAME_BYTES)?;
+        self.charge_value(id)?;
+        self.charge_value(case_id)?;
+        self.charge_value(&step.id)?;
+        self.charge_value(step.studio.as_str())?;
+        self.charge_value(&step.verb)?;
+        for dep in depends_on {
+            self.charge(dep)?;
+        }
+        for req in &artifacts.artifacts {
+            self.add(ARTIFACT_FRAME_BYTES)?;
+            self.charge_value(&req.path)?;
+            match &req.sha256 {
+                Some(d) => self.charge_value(d)?,
+                None => self.add("null".len())?,
+            }
+        }
+        Ok(())
+    }
+
+    fn add(&mut self, bytes: usize) -> Result<(), WorkflowScheduleError> {
+        self.0 = self.0.saturating_add(bytes);
         if self.0 > MAX_PLAN_BYTES {
             return Err(WorkflowScheduleError::TooLarge {
                 bytes: self.0,
