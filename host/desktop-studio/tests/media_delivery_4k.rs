@@ -106,6 +106,11 @@ impl FrameSource for Synthetic {
 
 /// Two 24-frame shots over one sine-wave audio clip; 48 frames in total.
 fn edit() -> (NleTimeline, AudioMixer, Synthetic) {
+    edit_at(RATE)
+}
+
+/// [`edit`] with its audio mixed at `rate`.
+fn edit_at(rate: u32) -> (NleTimeline, AudioMixer, Synthetic) {
     let mut tl = NleTimeline::new(TPS, FPS, 4, 8);
     let v = tl.add_track("V1").unwrap();
     let a = tl.add_track_kind("mix", TrackKind::Audio).unwrap();
@@ -113,14 +118,14 @@ fn edit() -> (NleTimeline, AudioMixer, Synthetic) {
     tl.add_clip(v, 2, 24 * STEP, 24 * STEP, 0, 24 * STEP)
         .unwrap();
     tl.add_clip(a, 100, 0, 48 * STEP, 0, 48 * STEP).unwrap();
-    let samples = 48 * RATE as usize / FPS as usize;
+    let samples = 48 * rate as usize / FPS as usize;
     let tone: Vec<StereoF32> = (0..samples)
         .map(|i| {
-            let s = (i as f32 * 440.0 * std::f32::consts::TAU / RATE as f32).sin() * 0.25;
+            let s = (i as f32 * 440.0 * std::f32::consts::TAU / rate as f32).sin() * 0.25;
             [s, s]
         })
         .collect();
-    let mut mixer = AudioMixer::new(RATE).unwrap();
+    let mut mixer = AudioMixer::new(rate).unwrap();
     let track = mixer.add_track(MixTrack::default()).unwrap();
     mixer
         .add_clip(MixClip {
@@ -143,15 +148,18 @@ fn edit() -> (NleTimeline, AudioMixer, Synthetic) {
 }
 
 /// `key=value` lines of ffprobe's default writer for `-select_streams kind`.
-fn probe(movie: &Path, kind: &str, entries: &str) -> Option<BTreeMap<String, String>> {
+/// The staged ffmpeg ships ffprobe beside it; a missing one fails the test.
+fn probe(movie: &Path, kind: &str, entries: &str) -> BTreeMap<String, String> {
     let ffprobe = ffmpeg().with_file_name(if cfg!(windows) {
         "ffprobe.exe"
     } else {
         "ffprobe"
     });
-    if !ffprobe.is_file() {
-        return None;
-    }
+    assert!(
+        ffprobe.is_file(),
+        "staged ffprobe is required next to ffmpeg: {}",
+        ffprobe.display()
+    );
     let out = Command::new(ffprobe)
         .args(["-v", "error", "-count_frames", "-select_streams", kind])
         .args([
@@ -168,13 +176,11 @@ fn probe(movie: &Path, kind: &str, entries: &str) -> Option<BTreeMap<String, Str
         "ffprobe failed: {}",
         String::from_utf8_lossy(&out.stderr)
     );
-    Some(
-        String::from_utf8_lossy(&out.stdout)
-            .lines()
-            .filter_map(|l| l.split_once('='))
-            .map(|(k, v)| (k.to_string(), v.to_string()))
-            .collect(),
-    )
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|l| l.split_once('='))
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect()
 }
 
 fn assert_iso_bmff(bytes: &[u8], brand_hint: &str) {
@@ -270,31 +276,77 @@ fn uhd_chunked_render_streams_a_playable_movie_in_bounded_memory() {
     assert_iso_bmff(&bytes, "mp4");
 
     // Playable: every frame decodes at 3840x2160 and the AAC track spans 2 s.
-    if let Some(v) = probe(
+    let v = probe(
         &out,
         "v:0",
         "stream=codec_name,width,height,pix_fmt,nb_read_frames,color_space",
-    ) {
-        assert_eq!(v["codec_name"], "h264");
-        assert_eq!(
-            (v["width"].as_str(), v["height"].as_str()),
-            ("3840", "2160")
-        );
-        assert_eq!(v["pix_fmt"], "yuv420p");
-        assert_eq!(v["color_space"], "bt709");
-        assert_eq!(v["nb_read_frames"], "48");
-        let a = probe(
-            &out,
-            "a:0",
-            "stream=codec_name,sample_rate,channels,duration",
+    );
+    assert_eq!(v["codec_name"], "h264");
+    assert_eq!(
+        (v["width"].as_str(), v["height"].as_str()),
+        ("3840", "2160")
+    );
+    assert_eq!(v["pix_fmt"], "yuv420p");
+    assert_eq!(v["color_space"], "bt709");
+    assert_eq!(v["nb_read_frames"], "48");
+    let a = probe(
+        &out,
+        "a:0",
+        "stream=codec_name,sample_rate,channels,duration",
+    );
+    assert_eq!(a["codec_name"], "aac");
+    assert_eq!(a["sample_rate"], "48000");
+    assert_eq!(a["channels"], "2");
+    let secs: f64 = a["duration"].parse().unwrap();
+    assert!((secs - 2.0).abs() < 0.05, "audio duration {secs}");
+}
+
+#[test]
+fn ranged_render_off_frame_zero_publishes_aligned_audio() {
+    // 44.1 kHz at 24 fps is 1837.5 samples a frame, so timeline frame 1 carries
+    // 1838 samples while a render from frame 0 would start with 1837.
+    const RATE_44K: u32 = 44_100;
+    let scratch = Scratch::new("range");
+    let out = scratch.0.join("trim_4k.mp4");
+    let (tl, mixer, source) = edit_at(RATE_44K);
+    let sink = MovieSink::create(&out, MovieSinkConfig::uhd_4k(24, Some(RATE_44K))).unwrap();
+    let job = Render4kJob::new(
+        Render4kConfig::new(24)
+            .with_cache_frames(2)
+            .with_range(1..13),
+    )
+    .unwrap()
+    .with_byte_meter(sink.byte_meter());
+    let mut preview = job.preview(source).unwrap();
+    assert_eq!(job.total_frames(&tl).unwrap(), 12);
+    let outcome = job
+        .run(
+            &tl,
+            &mut preview,
+            Some(&mixer),
+            sink,
+            &mut |_| {},
+            MovieSink::finish,
         )
         .unwrap();
-        assert_eq!(a["codec_name"], "aac");
-        assert_eq!(a["sample_rate"], "48000");
-        assert_eq!(a["channels"], "2");
-        let secs: f64 = a["duration"].parse().unwrap();
-        assert!((secs - 2.0).abs() < 0.05, "audio duration {secs}");
-    }
+
+    // floor(13 * 1837.5) - floor(1 * 1837.5) = 23887 - 1837.
+    let expected = 23_887 - 1_837;
+    assert_eq!(outcome.report.render.frames, 12);
+    assert_eq!(outcome.report.render.audio_samples, expected);
+    let movie = outcome.output;
+    assert_eq!((movie.frames, movie.audio_samples), (12, expected));
+    assert_eq!(scratch.entries(), ["trim_4k.mp4"]);
+    let v = probe(&out, "v:0", "stream=codec_name,nb_read_frames");
+    assert_eq!(
+        (v["codec_name"].as_str(), v["nb_read_frames"].as_str()),
+        ("h264", "12")
+    );
+    let a = probe(&out, "a:0", "stream=codec_name,sample_rate");
+    assert_eq!(
+        (a["codec_name"].as_str(), a["sample_rate"].as_str()),
+        ("aac", "44100")
+    );
 }
 
 #[test]
@@ -443,19 +495,86 @@ fn sink_errors_clean_up_and_pcm_mov_publishes_exact_audio() {
     let bytes = fs::read(&out).unwrap();
     assert_eq!(bytes.len() as u64, report.bytes);
     assert_iso_bmff(&bytes, "mov");
-    if let Some(a) = probe(&out, "a:0", "stream=codec_name,nb_read_frames,duration_ts") {
-        assert_eq!(a["codec_name"], "pcm_s16le");
-        assert_eq!(a["duration_ts"], "24000");
-        let v = probe(&out, "v:0", "stream=codec_name,nb_read_frames").unwrap();
-        assert_eq!(
-            (v["codec_name"].as_str(), v["nb_read_frames"].as_str()),
-            ("h264", "12")
-        );
-    }
+    let a = probe(&out, "a:0", "stream=codec_name,nb_read_frames,duration_ts");
+    assert_eq!(a["codec_name"], "pcm_s16le");
+    assert_eq!(a["duration_ts"], "24000");
+    let v = probe(&out, "v:0", "stream=codec_name,nb_read_frames");
+    assert_eq!(
+        (v["codec_name"].as_str(), v["nb_read_frames"].as_str()),
+        ("h264", "12")
+    );
+
+    // At 1837.5 samples a frame either 1837 or 1838 may start a ranged render,
+    // but the running total may never drift by a whole sample.
+    let config_44k = MovieSinkConfig {
+        audio_sample_rate: Some(44_100),
+        ..config
+    };
+    let long = vec![[0.25f32, -0.25]; 1_838];
+    let mut sink = MovieSink::create_with_ffmpeg(&ff, &out, config_44k).unwrap();
+    sink.push_frame(&frame(0, &rgba, &long, 0)).unwrap();
+    let err = sink.push_frame(&frame(1, &rgba, &long, 1_838)).unwrap_err();
+    assert!(matches!(err, MovieSinkError::Stream(_)), "{err}");
+    drop(sink);
+    assert_eq!(scratch.entries(), ["cut.mov"]);
 
     // A missing output directory is a config error that stages nothing.
     let err =
         MovieSink::create_with_ffmpeg(&ff, &scratch.0.join("no/such/dir.mp4"), config).unwrap_err();
     assert!(matches!(err, MovieSinkError::Config(_)), "{err}");
     assert_eq!(scratch.entries(), ["cut.mov"]);
+}
+
+#[cfg(unix)]
+#[test]
+fn output_paths_with_parent_components_or_symlinked_dirs_are_refused() {
+    let scratch = Scratch::new("paths");
+    let elsewhere = Scratch::new("paths-target");
+    let real = scratch.0.join("real");
+    fs::create_dir(&real).unwrap();
+    std::os::unix::fs::symlink(&elsewhere.0, scratch.0.join("link")).unwrap();
+    let ff = ffmpeg();
+    let config = MovieSinkConfig {
+        width: 640,
+        height: 360,
+        ..MovieSinkConfig::uhd_4k(24, Some(RATE))
+    };
+    let refused = [
+        // `..` even when it resolves back into a real directory.
+        real.join("..").join("real").join("a.mp4"),
+        // Symlinked parent.
+        scratch.0.join("link").join("a.mp4"),
+        // Symlinked ancestor.
+        scratch.0.join("link").join("sub").join("a.mp4"),
+        // Directory at the output path.
+        real.clone(),
+    ];
+    fs::create_dir(elsewhere.0.join("sub")).unwrap();
+    for path in refused {
+        let err = MovieSink::create_with_ffmpeg(&ff, &path, config).unwrap_err();
+        assert!(
+            matches!(err, MovieSinkError::Config(_)),
+            "{}: {err}",
+            path.display()
+        );
+    }
+    assert_eq!(scratch.entries(), ["link", "real"]);
+    assert!(fs::read_dir(&real).unwrap().next().is_none());
+    assert_eq!(elsewhere.entries(), ["sub"]);
+    assert!(
+        fs::read_dir(elsewhere.0.join("sub"))
+            .unwrap()
+            .next()
+            .is_none()
+    );
+
+    // The real directory is still accepted and the sink stages inside it.
+    let sink = MovieSink::create_with_ffmpeg(&ff, &real.join("a.mp4"), config).unwrap();
+    assert!(
+        sink.staging_paths()
+            .iter()
+            .all(|p| p.parent() == Some(real.as_path()))
+    );
+    drop(sink);
+    assert!(fs::read_dir(&real).unwrap().next().is_none());
 }

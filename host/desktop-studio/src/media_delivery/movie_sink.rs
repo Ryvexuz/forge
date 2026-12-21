@@ -20,8 +20,8 @@ use std::{
     fmt,
     fs::{self, File, OpenOptions},
     io::{BufWriter, ErrorKind, Read, Write},
-    path::{Path, PathBuf},
-    process::{Child, ChildStdin, Command, Stdio},
+    path::{Component, Path, PathBuf},
+    process::{Child, ChildStderr, ChildStdin, Command, Stdio},
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -149,9 +149,23 @@ impl MovieSinkConfig {
     /// Stereo samples that cover frames `0..frames`: `floor(frames * rate / fps)`.
     #[must_use]
     pub fn audio_samples_for(&self, frames: u64) -> u64 {
-        self.audio_sample_rate.map_or(0, |rate| {
-            let n = u128::from(frames) * u128::from(rate) / u128::from(self.fps.max(1));
-            u64::try_from(n).unwrap_or(u64::MAX)
+        self.audio_samples_bounds(frames).0
+    }
+
+    /// Accepted stereo sample counts for `frames` consecutive frames starting at
+    /// any timeline frame: `floor(frames * rate / fps)..=ceil(frames * rate / fps)`.
+    ///
+    /// A render of timeline frames `s..s + frames` carries
+    /// `floor((s + frames) * rate / fps) - floor(s * rate / fps)` samples, which
+    /// always lies in these bounds, so ranged renders that do not start at frame
+    /// zero are accepted while any other rate is still refused.
+    #[must_use]
+    pub fn audio_samples_bounds(&self, frames: u64) -> (u64, u64) {
+        self.audio_sample_rate.map_or((0, 0), |rate| {
+            let num = u128::from(frames) * u128::from(rate);
+            let fps = u128::from(self.fps.max(1));
+            let clamp = |n: u128| u64::try_from(n).unwrap_or(u64::MAX);
+            (clamp(num / fps), clamp(num.div_ceil(fps)))
         })
     }
 }
@@ -255,32 +269,21 @@ impl MovieSink {
                 ffmpeg.display()
             )));
         }
+        let output = validate_output(output)?;
         let name = output
             .file_name()
             .ok_or_else(|| MovieSinkError::Config("output path has no file name".into()))?
             .to_string_lossy()
             .into_owned();
-        let parent = match output.parent() {
-            Some(p) if !p.as_os_str().is_empty() => p,
-            _ => Path::new("."),
-        };
-        if !parent.is_dir() {
-            return Err(MovieSinkError::Config(format!(
-                "output directory {} does not exist",
-                parent.display()
-            )));
-        }
-        if output.is_dir() {
-            return Err(MovieSinkError::Config(format!(
-                "output {} is a directory",
-                output.display()
-            )));
-        }
+        let parent = output
+            .parent()
+            .ok_or_else(|| MovieSinkError::Config("output path has no parent".into()))?
+            .to_path_buf();
         let has_audio = config.audio_sample_rate.is_some();
         let mut sink = Self {
             config,
             ffmpeg: ffmpeg.to_path_buf(),
-            output: output.to_path_buf(),
+            output: output.clone(),
             video_stage: PathBuf::new(),
             audio_stage: None,
             mux_stage: None,
@@ -296,13 +299,13 @@ impl MovieSink {
             published: false,
         };
         // From here on `Drop` removes whatever was reserved.
-        let (path, _) = reserve(parent, &name, "video")?;
+        let (path, _) = reserve(&parent, &name, "video")?;
         sink.video_stage = path;
         if has_audio {
-            let (path, file) = reserve(parent, &name, "audio")?;
+            let (path, file) = reserve(&parent, &name, "audio")?;
             sink.audio_stage = Some(path);
             sink.audio = Some(BufWriter::with_capacity(1 << 16, file));
-            sink.mux_stage = Some(reserve(parent, &name, "movie")?.0);
+            sink.mux_stage = Some(reserve(&parent, &name, "movie")?.0);
         }
         sink.spawn_encoder()?;
         Ok(sink)
@@ -343,22 +346,7 @@ impl MovieSink {
                 MovieSinkError::Encoder(format!("spawn {}: {e}", self.ffmpeg.display()))
             })?;
         self.stdin = child.stdin.take();
-        self.stderr = child.stderr.take().map(|mut err| {
-            std::thread::spawn(move || {
-                let mut tail = Vec::new();
-                let mut buf = [0u8; 4096];
-                while let Ok(n) = err.read(&mut buf) {
-                    if n == 0 {
-                        break;
-                    }
-                    tail.extend_from_slice(&buf[..n]);
-                    if tail.len() > STDERR_TAIL {
-                        tail.drain(..tail.len() - STDERR_TAIL);
-                    }
-                }
-                String::from_utf8_lossy(&tail).trim().to_string()
-            })
-        });
+        self.stderr = child.stderr.take().map(spawn_stderr_tail);
         self.child = Some(child);
         Ok(())
     }
@@ -464,14 +452,21 @@ impl MovieSink {
                 self.audio_samples
             )));
         }
-        let expected = self.config.audio_samples_for(self.frames + 1)
-            - self.config.audio_samples_for(self.frames);
-        if audio.len() as u64 != expected {
+        // Bounds rather than exact counts: a ranged render's frame `i` is timeline
+        // frame `start + i`, whose block length depends on the unknown `start`.
+        let (min_len, max_len) = self.config.audio_samples_bounds(1);
+        let (min_total, max_total) = self.config.audio_samples_bounds(self.frames + 1);
+        let total = self.audio_samples.checked_add(audio.len() as u64);
+        if !(min_len..=max_len).contains(&(audio.len() as u64))
+            || !total.is_some_and(|t| (min_total..=max_total).contains(&t))
+        {
             return Err(MovieSinkError::Stream(format!(
-                "frame {} carries {} audio samples, expected {expected}: render audio rate \
-                 must match the movie's",
+                "frame {} carries {} audio samples ({} so far), expected {min_len}..={max_len} \
+                 per frame and {min_total}..={max_total} in total: render audio rate must \
+                 match the movie's",
                 self.frames,
-                audio.len()
+                audio.len(),
+                self.audio_samples
             )));
         }
         self.pcm.clear();
@@ -539,10 +534,10 @@ impl MovieSink {
                 .and_then(|()| spool.get_ref().sync_all())
                 .map_err(|e| MovieSinkError::Io(format!("flush audio spool: {e}")))?;
         }
-        let expected = self.config.audio_samples_for(self.frames);
-        if self.audio_samples != expected {
+        let (min_total, max_total) = self.config.audio_samples_bounds(self.frames);
+        if !(min_total..=max_total).contains(&self.audio_samples) {
             return Err(MovieSinkError::Stream(format!(
-                "{} audio samples for {} frames, expected {expected}",
+                "{} audio samples for {} frames, expected {min_total}..={max_total}",
                 self.audio_samples, self.frames
             )));
         }
@@ -602,23 +597,24 @@ impl MovieSink {
             }
             MovieAudioCodec::Pcm16 => cmd.args(["-c:a", "pcm_s16le"]),
         };
-        let out = cmd
+        let mut child = cmd
             .args(["-movflags", "+faststart", "-f", codec.container()])
             .arg(mux)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
-            .output()
+            .spawn()
             .map_err(|e| MovieSinkError::Encoder(format!("spawn ffmpeg mux: {e}")))?;
-        if out.status.success() {
+        let stderr = child.stderr.take().map(spawn_stderr_tail);
+        let status = child.wait();
+        let diag = stderr.and_then(|h| h.join().ok()).unwrap_or_default();
+        let status =
+            status.map_err(|e| MovieSinkError::Encoder(format!("wait for ffmpeg mux: {e}")))?;
+        if status.success() {
             Ok(())
         } else {
-            let diag = String::from_utf8_lossy(&out.stderr);
-            let tail = &diag[diag.len().saturating_sub(STDERR_TAIL)..];
             Err(MovieSinkError::Encoder(format!(
-                "ffmpeg mux exited with {}: {}",
-                out.status,
-                tail.trim()
+                "ffmpeg mux exited with {status}: {diag}"
             )))
         }
     }
@@ -649,6 +645,110 @@ impl Drop for MovieSink {
             }
         }
     }
+}
+
+/// Read a child's stderr to EOF on a thread, keeping only the last
+/// [`STDERR_TAIL`] bytes. The tail is cut on raw bytes and decoded lossily, so
+/// a multi-byte character split at the cut cannot panic.
+fn spawn_stderr_tail(mut err: ChildStderr) -> JoinHandle<String> {
+    std::thread::spawn(move || {
+        let mut tail = Vec::new();
+        let mut buf = [0u8; 4096];
+        while let Ok(n) = err.read(&mut buf) {
+            if n == 0 {
+                break;
+            }
+            tail.extend_from_slice(&buf[..n]);
+            if tail.len() > STDERR_TAIL {
+                tail.drain(..tail.len() - STDERR_TAIL);
+            }
+        }
+        String::from_utf8_lossy(&tail).trim().to_string()
+    })
+}
+
+/// Absolute output path whose parent is an existing real directory.
+///
+/// Refuses `..` components, a missing file name, a directory at the output
+/// path, and a parent that is, or has an ancestor that is, a symbolic link
+/// (or Windows reparse point), so staging files and the published movie can
+/// only land in the directory the caller named. A symlink at the output path
+/// itself is replaced by the final rename, never followed.
+fn validate_output(output: &Path) -> Result<PathBuf, MovieSinkError> {
+    let unsafe_path = |detail: String| {
+        MovieSinkError::Config(format!("unsafe output {}: {detail}", output.display()))
+    };
+    if output.as_os_str().is_empty() {
+        return Err(unsafe_path("path is empty".into()));
+    }
+    if output.components().any(|c| c == Component::ParentDir) {
+        return Err(unsafe_path("path contains a `..` component".into()));
+    }
+    if output.file_name().is_none() {
+        return Err(unsafe_path("path has no file name".into()));
+    }
+    let abs = std::path::absolute(output)
+        .map_err(|e| MovieSinkError::Io(format!("resolve output {}: {e}", output.display())))?;
+    let parent = abs
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .ok_or_else(|| unsafe_path("path has no parent directory".into()))?;
+    for ancestor in parent.ancestors() {
+        if ancestor.parent().is_none() {
+            break;
+        }
+        let meta = match fs::symlink_metadata(ancestor) {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                return Err(MovieSinkError::Config(format!(
+                    "output directory {} does not exist",
+                    parent.display()
+                )));
+            }
+            Err(e) => {
+                return Err(MovieSinkError::Io(format!(
+                    "inspect {}: {e}",
+                    ancestor.display()
+                )));
+            }
+        };
+        if is_link(&meta) {
+            return Err(unsafe_path(format!(
+                "{} is a symbolic link or reparse point",
+                ancestor.display()
+            )));
+        }
+        if !meta.is_dir() {
+            return Err(unsafe_path(format!(
+                "{} is not a directory",
+                ancestor.display()
+            )));
+        }
+    }
+    match fs::symlink_metadata(&abs) {
+        Ok(meta) if meta.is_dir() => Err(MovieSinkError::Config(format!(
+            "output {} is a directory",
+            output.display()
+        ))),
+        Ok(_) => Ok(abs),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(abs),
+        Err(e) => Err(MovieSinkError::Io(format!(
+            "inspect {}: {e}",
+            abs.display()
+        ))),
+    }
+}
+
+#[cfg(windows)]
+fn is_link(meta: &fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+    meta.file_type().is_symlink() || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+}
+
+#[cfg(not(windows))]
+fn is_link(meta: &fs::Metadata) -> bool {
+    meta.file_type().is_symlink()
 }
 
 /// Reserve a fresh hidden sibling `.<name>.<pid>-<n>.<role>.tmp` with `create_new`.
