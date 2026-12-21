@@ -542,6 +542,7 @@ name = "desktop-studio"
 version = "0.1.0"
 dependencies = [
  "adaptive-geom",
+ "adaptive-render",
  "agent-api",
  "agent-model",
  "animation-core",
@@ -564,9 +565,11 @@ dependencies = [
  "crash-sim-io",
  "daw",
  "debugger-profiler",
+ "destruction",
  "eda-pcb",
  "editor-shell",
  "fem",
+ "fluids",
  "foundation",
  "game-editor",
  "game-runtime",
