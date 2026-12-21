@@ -92,6 +92,14 @@ pub mod sculpt_path_tracer_bridge;
 pub mod gis_cam_bridge;
 pub mod daw_mixdown_bridge;
 pub mod iw8_script;
+mod app;
+mod asset_merge;
+mod bridge_jobs;
+mod bridge_support;
+mod live_adapters;
+mod live_script;
+mod script_lexer;
+mod verb_registry;
 
 #[cfg(test)]
 #[path = "../tests/scratch/mod.rs"]
