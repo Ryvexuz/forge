@@ -551,6 +551,13 @@ impl WorkflowSchedule {
         let axes: BTreeSet<&str> = self.matrix.keys().map(String::as_str).collect();
         let mut used: BTreeSet<String> = BTreeSet::new();
         for step in &self.base.steps {
+            let ctx = format!("step '{}'", step.id);
+            if step.verb.len() > MAX_TEXT_BYTES {
+                return Err(invalid(&ctx, "verb is too long"));
+            }
+            if step.args.len() > MAX_FIELD_BYTES || step.produces.len() > MAX_FIELD_BYTES {
+                return Err(invalid(&ctx, "too many args or produces entries"));
+            }
             for (i, arg) in step.args.iter().enumerate() {
                 let ctx = format!("step '{}' args[{i}]", step.id);
                 let refs = placeholders(arg, &ctx)?;
@@ -644,16 +651,24 @@ impl WorkflowSchedule {
         // Resolve every case into a validated manifest plus resolved policies.
         let mut nodes: BTreeMap<(usize, String), ScheduledStep> = BTreeMap::new();
         let mut producers: BTreeMap<String, String> = BTreeMap::new();
+        // Running lower bound on the plan's canonical JSON size: every resolved token costs at
+        // least its bytes plus quotes and a separator. A plan past MAX_PLAN_BYTES can never be
+        // serialized, so refuse as soon as the budget is exceeded instead of after expansion.
+        let mut budget = PlanBudget::default();
         for case in &cases {
             let mut resolved = self.base.clone();
             for step in &mut resolved.steps {
                 for (i, arg) in step.args.iter_mut().enumerate() {
                     let ctx = format!("{} step '{}' args[{i}]", case.id, step.id);
                     *arg = substitute(arg, &case.params, &ctx)?;
+                    validate_resolved_token(arg, true).map_err(|r| invalid(&ctx, r))?;
+                    budget.charge(arg)?;
                 }
                 for (i, uri) in step.produces.iter_mut().enumerate() {
                     let ctx = format!("{} step '{}' produces[{i}]", case.id, step.id);
                     *uri = substitute(uri, &case.params, &ctx)?;
+                    validate_resolved_token(uri, false).map_err(|r| invalid(&ctx, r))?;
+                    budget.charge(uri)?;
                 }
             }
             resolved.validate()?;
@@ -935,6 +950,9 @@ impl SchedulePlan {
                 limit: MAX_PLANNED_STEPS,
             });
         }
+        if self.waves.is_empty() {
+            return Err(invalid("waves", "must hold at least one wave"));
+        }
         let case_ids: BTreeSet<&str> = self.cases.iter().map(|c| c.id.as_str()).collect();
         let mut done: BTreeMap<&str, &str> = BTreeMap::new();
         let mut producers: BTreeMap<&str, &str> = BTreeMap::new();
@@ -985,6 +1003,17 @@ impl SchedulePlan {
                     return Err(invalid(&wctx, format!("duplicate step id '{}'", step.id)));
                 }
             }
+        }
+        let scheduled: BTreeSet<&str> = done.values().copied().collect();
+        if let Some(case) = self
+            .cases
+            .iter()
+            .find(|c| !scheduled.contains(c.id.as_str()))
+        {
+            return Err(invalid(
+                "waves",
+                format!("case '{}' has no scheduled steps", case.id),
+            ));
         }
         Ok(())
     }
@@ -1375,32 +1404,74 @@ fn check_refs(
     }
 }
 
-/// Replaces every `${axis}` in `text` with its value. Every placeholder must resolve.
+/// Replaces every `${axis}` in `text` with its value in a single pass. Every placeholder must
+/// resolve, and the result is refused as soon as it would exceed [`MAX_FIELD_BYTES`], so a short
+/// template cannot allocate an oversized expansion.
 fn substitute(
     text: &str,
     params: &BTreeMap<String, String>,
     ctx: &str,
 ) -> Result<String, WorkflowScheduleError> {
-    let refs = placeholders(text, ctx)?;
-    let mut out = text.to_owned();
-    for name in &refs {
-        let value =
-            params
-                .get(name)
-                .ok_or_else(|| WorkflowScheduleError::UnresolvedPlaceholder {
-                    context: ctx.to_owned(),
-                    detail: format!("no value for '{name}'"),
-                })?;
+    let unresolved = |detail: String| WorkflowScheduleError::UnresolvedPlaceholder {
+        context: ctx.to_owned(),
+        detail,
+    };
+    let too_long = || {
+        invalid(
+            ctx,
+            format!("resolves to more than {MAX_FIELD_BYTES} bytes"),
+        )
+    };
+    let mut out = String::with_capacity(text.len().min(MAX_FIELD_BYTES));
+    let push = |out: &mut String, piece: &str| {
+        if out.len() + piece.len() > MAX_FIELD_BYTES {
+            return Err(too_long());
+        }
+        out.push_str(piece);
+        Ok(())
+    };
+    let mut rest = text;
+    while let Some(pos) = rest.find('$') {
+        push(&mut out, &rest[..pos])?;
+        let Some(body) = rest[pos + 1..].strip_prefix('{') else {
+            return Err(unresolved(
+                "'$' must start a ${axis} placeholder".to_owned(),
+            ));
+        };
+        let Some(end) = body.find('}') else {
+            return Err(unresolved("unterminated '${' placeholder".to_owned()));
+        };
+        let name = &body[..end];
+        if validate_axis_name(name).is_err() {
+            return Err(unresolved(format!("invalid placeholder name {name:?}")));
+        }
+        let value = params
+            .get(name)
+            .ok_or_else(|| unresolved(format!("no value for '{name}'")))?;
         validate_param_value(name, value)?;
-        out = out.replace(&format!("${{{name}}}"), value);
+        push(&mut out, value)?;
+        rest = &body[end + 1..];
     }
-    if out.contains('$') {
-        return Err(WorkflowScheduleError::UnresolvedPlaceholder {
-            context: ctx.to_owned(),
-            detail: "placeholder left after substitution".to_owned(),
-        });
-    }
+    push(&mut out, rest)?;
     Ok(out)
+}
+
+/// Running lower bound on a plan's serialized size, charged per resolved token.
+#[derive(Default)]
+struct PlanBudget(usize);
+
+impl PlanBudget {
+    fn charge(&mut self, token: &str) -> Result<(), WorkflowScheduleError> {
+        // Quotes plus a separator: the minimum JSON cost of a string array element.
+        self.0 = self.0.saturating_add(token.len() + 3);
+        if self.0 > MAX_PLAN_BYTES {
+            return Err(WorkflowScheduleError::TooLarge {
+                bytes: self.0,
+                limit: MAX_PLAN_BYTES,
+            });
+        }
+        Ok(())
+    }
 }
 
 fn validate_matrix(matrix: &BTreeMap<String, Vec<String>>) -> Result<(), WorkflowScheduleError> {

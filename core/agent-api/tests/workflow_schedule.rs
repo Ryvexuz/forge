@@ -1061,3 +1061,169 @@ fn plan_json_is_fail_closed() {
         assert!(SchedulePlan::from_json(junk).is_err(), "{junk:?}");
     }
 }
+
+// ---------------------------------------------------------------------------------------------
+// Expansion bounds and plan coverage (HR-IW7-I)
+// ---------------------------------------------------------------------------------------------
+
+/// 64-byte matrix values, distinct per index.
+fn long_values(n: usize) -> Vec<String> {
+    (0..n).map(|i| format!("v{i:063}")).collect()
+}
+
+#[test]
+fn per_field_substitution_expansion_is_capped() {
+    // 256 placeholders (1024 template bytes) would expand to 16 KiB per arg.
+    let arg = "${a}".repeat(256);
+    let mut matrix = BTreeMap::new();
+    matrix.insert("a".to_owned(), long_values(1));
+    let schedule = WorkflowSchedule::new(
+        "blowup",
+        manifest(vec![step("x", StudioKind::Dcc, &[&arg], &[], &[])]),
+        matrix,
+        4,
+        BTreeMap::new(),
+    )
+    .expect("template itself is within limits");
+    match schedule.plan().unwrap_err() {
+        WorkflowScheduleError::Invalid { reason, .. } => {
+            assert!(reason.contains("more than 1024 bytes"), "{reason}");
+        }
+        other => panic!("expected Invalid, got {other:?}"),
+    }
+
+    // Exactly at the cap is accepted.
+    let arg = "${a}".repeat(16);
+    let mut matrix = BTreeMap::new();
+    matrix.insert("a".to_owned(), long_values(1));
+    let plan = WorkflowSchedule::new(
+        "at cap",
+        manifest(vec![step("x", StudioKind::Dcc, &[&arg], &[], &[])]),
+        matrix,
+        4,
+        BTreeMap::new(),
+    )
+    .unwrap()
+    .plan()
+    .unwrap();
+    assert_eq!(plan.waves[0].steps[0].args[0].len(), 1024);
+}
+
+#[test]
+fn aggregate_expansion_from_small_schedule_is_refused() {
+    // Each of 1024 args resolves to 1024 bytes; 16 cases => ~16 MiB of resolved tokens from a
+    // schedule document well under 256 KiB.
+    let arg = "${a}".repeat(16);
+    let args: Vec<&str> = std::iter::repeat_n(arg.as_str(), 1024).collect();
+    let mut matrix = BTreeMap::new();
+    matrix.insert("a".to_owned(), long_values(16));
+    let schedule = WorkflowSchedule::new(
+        "aggregate",
+        manifest(vec![step("x", StudioKind::Dcc, &args, &[], &[])]),
+        matrix,
+        4,
+        BTreeMap::new(),
+    )
+    .expect("template itself is within limits");
+    let text = schedule.to_json().unwrap();
+    assert!(text.len() < 256 * 1024, "{} bytes", text.len());
+    let parsed = WorkflowSchedule::from_json(&text).unwrap();
+    assert!(matches!(
+        parsed.plan().unwrap_err(),
+        WorkflowScheduleError::TooLarge { .. }
+    ));
+}
+
+#[test]
+fn template_arg_count_and_verb_length_are_capped() {
+    let args: Vec<&str> = std::iter::repeat_n("${a}", 1025).collect();
+    let err = WorkflowSchedule::new(
+        "many args",
+        manifest(vec![step("x", StudioKind::Dcc, &args, &[], &[])]),
+        axes(&[("a", &["1"])]),
+        4,
+        BTreeMap::new(),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err, WorkflowScheduleError::Invalid { .. }),
+        "{err:?}"
+    );
+
+    let uris: Vec<String> = (0..1025).map(|i| format!("asset://o/{i}-${{a}}")).collect();
+    let uris: Vec<&str> = uris.iter().map(String::as_str).collect();
+    let err = WorkflowSchedule::new(
+        "many produces",
+        manifest(vec![step("x", StudioKind::Dcc, &[], &[], &uris)]),
+        axes(&[("a", &["1"])]),
+        4,
+        BTreeMap::new(),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err, WorkflowScheduleError::Invalid { .. }),
+        "{err:?}"
+    );
+
+    let mut long_verb = step("x", StudioKind::Dcc, &["${a}"], &[], &[]);
+    long_verb.verb = "v".repeat(1025);
+    let err = WorkflowSchedule::new(
+        "long verb",
+        manifest(vec![long_verb]),
+        axes(&[("a", &["1"])]),
+        4,
+        BTreeMap::new(),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err, WorkflowScheduleError::Invalid { .. }),
+        "{err:?}"
+    );
+}
+
+#[test]
+fn plan_rejects_empty_waves_and_unscheduled_cases() {
+    // Width 1, one step, two cases => one wave per case.
+    let plan = WorkflowSchedule::new(
+        "coverage",
+        manifest(vec![step(
+            "x",
+            StudioKind::Dcc,
+            &["${a}"],
+            &[],
+            &["asset://x/${a}"],
+        )]),
+        axes(&[("a", &["1", "2"])]),
+        1,
+        BTreeMap::new(),
+    )
+    .unwrap()
+    .plan()
+    .unwrap();
+    assert_eq!(plan.waves.len(), 2);
+    plan.validate().unwrap();
+
+    let mut empty = plan.clone();
+    empty.waves.clear();
+    assert!(matches!(
+        empty.validate().unwrap_err(),
+        WorkflowScheduleError::Invalid { .. }
+    ));
+    assert!(empty.to_json().is_err());
+
+    let mut missing = plan.clone();
+    missing.waves.pop();
+    match missing.validate().unwrap_err() {
+        WorkflowScheduleError::Invalid { reason, .. } => {
+            assert!(reason.contains("case-0001"), "{reason}");
+        }
+        other => panic!("expected Invalid, got {other:?}"),
+    }
+
+    // The same refusals hold for parsed plans.
+    let mut text = plan.to_json().unwrap();
+    let waves_at = text.find("\"waves\":[").unwrap() + "\"waves\":[".len();
+    let close = text.rfind(']').unwrap();
+    text.replace_range(waves_at..close, "");
+    assert!(SchedulePlan::from_json(&text).is_err());
+}
