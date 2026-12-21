@@ -55,28 +55,41 @@ pub type BridgeSupportResult<T> = Result<T, BridgeSupportError>;
 // ---------------------------------------------------------------------------
 
 /// Returns `true` when `name` matches a reserved Windows DOS device name
-/// (`CON`, `PRN`, `AUX`, `NUL`, `COM1`..`COM9`, `LPT1`..`LPT9`),
-/// case-insensitively, including forms with extensions (such as `CON.txt`) or
-/// trailing dots/spaces (such as `NUL. ` or `com1 .json`).
+/// (`CON`, `PRN`, `AUX`, `NUL`, `CONIN$`, `CONOUT$`, `COM0`..`COM9`,
+/// `LPT0`..`LPT9`, `COM¹`..`COM³`, `LPT¹`..`LPT³`), case-insensitively,
+/// including forms with extensions (such as `CON.txt`) or trailing
+/// dots/spaces (such as `NUL. ` or `com1 .json`).
 #[must_use]
 pub fn is_windows_reserved_name(name: &str) -> bool {
     let trimmed = name.trim_end_matches(['.', ' ']);
     if trimmed.is_empty() {
         return false;
     }
-    let stem = trimmed
-        .split('.')
-        .next()
-        .unwrap_or(trimmed)
-        .trim_end_matches(' ');
+    let stem = trimmed.split('.').next().unwrap_or(trimmed).trim_end();
     let upper = stem.to_ascii_uppercase();
-    if matches!(upper.as_str(), "CON" | "PRN" | "AUX" | "NUL") {
+    if matches!(
+        upper.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    ) {
         return true;
     }
     for prefix in ["COM", "LPT"] {
         if let Some(rest) = upper.strip_prefix(prefix)
-            && rest.len() == 1
-            && matches!(rest.as_bytes()[0], b'1'..=b'9')
+            && matches!(
+                rest,
+                "0" | "1"
+                    | "2"
+                    | "3"
+                    | "4"
+                    | "5"
+                    | "6"
+                    | "7"
+                    | "8"
+                    | "9"
+                    | "\u{b9}"
+                    | "\u{b2}"
+                    | "\u{b3}"
+            )
         {
             return true;
         }
@@ -93,7 +106,7 @@ pub fn validate_name(name: &str) -> BridgeSupportResult<()> {
 ///
 /// Rejects:
 /// - empty names or names exceeding `max_len` bytes,
-/// - path separators (`/`, `\`),
+/// - path separators (`/`, `\`) and Windows-forbidden characters (`<>:"|?*`),
 /// - traversal or dot-only names (`.`, `..`, any `..` substring, leading `.`),
 /// - trailing dots or spaces (`.` or `' '`),
 /// - control characters including NUL,
@@ -113,6 +126,11 @@ pub fn validate_name_with_max_len(name: &str, max_len: usize) -> BridgeSupportRe
     if name.contains('/') || name.contains('\\') {
         return Err(BridgeSupportError::InvalidName(format!(
             "{name:?} must not contain path separators"
+        )));
+    }
+    if name.chars().any(|c| "<>:\"|?*".contains(c)) {
+        return Err(BridgeSupportError::InvalidName(format!(
+            "{name:?} must not contain Windows-forbidden characters (<>:\"|?*)"
         )));
     }
     if name == "." || name == ".." || name.contains("..") {
@@ -205,12 +223,6 @@ fn symlink_metadata_checked(path: &Path) -> BridgeSupportResult<Option<fs::Metad
     }
 }
 
-#[cfg(unix)]
-fn is_metadata_symlink(meta: &fs::Metadata) -> bool {
-    meta.file_type().is_symlink()
-}
-
-#[cfg(not(unix))]
 fn is_metadata_symlink(meta: &fs::Metadata) -> bool {
     meta.file_type().is_symlink()
 }
@@ -314,6 +326,12 @@ pub fn resolve_child_path(base_dir: &Path, relative_child: &Path) -> BridgeSuppo
         return Err(BridgeSupportError::InvalidPath(
             "child path must not contain control characters".to_string(),
         ));
+    }
+    if raw_child.contains('\\') {
+        return Err(BridgeSupportError::InvalidPath(format!(
+            "child path {} must not contain backslashes",
+            relative_child.display()
+        )));
     }
     if relative_child.is_absolute() {
         return Err(BridgeSupportError::InvalidPath(format!(
@@ -614,12 +632,10 @@ impl PlotBounds {
             return None;
         }
         if x_min == x_max {
-            x_min -= 0.5;
-            x_max += 0.5;
+            (x_min, x_max) = expand_flat_axis(x_min);
         }
         if y_min == y_max {
-            y_min -= 0.5;
-            y_max += 0.5;
+            (y_min, y_max) = expand_flat_axis(y_min);
         }
         Some(Self {
             x_min,
@@ -628,6 +644,117 @@ impl PlotBounds {
             y_max,
         })
     }
+}
+
+fn expand_flat_axis(val: f64) -> (f64, f64) {
+    let min = val - 0.5;
+    let max = val + 0.5;
+    if min.is_finite() && max.is_finite() && max > min {
+        return (min, max);
+    }
+    let pad = (val.abs() * 0.5).max(0.5);
+    let min = val - pad;
+    let max = val + pad;
+    if min.is_finite() && max.is_finite() && max > min {
+        return (min, max);
+    }
+    // Near f64::MAX / -f64::MAX, step inward toward zero instead of overflowing.
+    if val >= 0.0 {
+        (val * 0.5, val)
+    } else {
+        (val, val * 0.5)
+    }
+}
+
+const OUT_LEFT: u8 = 1;
+const OUT_RIGHT: u8 = 2;
+const OUT_BOTTOM: u8 = 4;
+const OUT_TOP: u8 = 8;
+
+fn outcode(x: f64, y: f64, left: f64, bottom: f64, right: f64, top: f64) -> u8 {
+    let mut code = 0u8;
+    if x < left {
+        code |= OUT_LEFT;
+    } else if x > right {
+        code |= OUT_RIGHT;
+    }
+    if y < bottom {
+        code |= OUT_BOTTOM;
+    } else if y > top {
+        code |= OUT_TOP;
+    }
+    code
+}
+
+/// Clips segment `(x0, y0) -> (x1, y1)` to `[left, right] x [bottom, top]`
+/// using Cohen-Sutherland clipping in `f64` space.
+#[allow(clippy::too_many_arguments)]
+fn clip_segment_to_rect(
+    mut x0: f64,
+    mut y0: f64,
+    mut x1: f64,
+    mut y1: f64,
+    left: f64,
+    bottom: f64,
+    right: f64,
+    top: f64,
+) -> Option<(f64, f64, f64, f64)> {
+    if !x0.is_finite() || !y0.is_finite() || !x1.is_finite() || !y1.is_finite() {
+        return None;
+    }
+    let mut code0 = outcode(x0, y0, left, bottom, right, top);
+    let mut code1 = outcode(x1, y1, left, bottom, right, top);
+
+    for _ in 0..8 {
+        if (code0 | code1) == 0 {
+            return Some((x0, y0, x1, y1));
+        }
+        if (code0 & code1) != 0 {
+            return None;
+        }
+        let dx = x1 - x0;
+        let dy = y1 - y0;
+        if !dx.is_finite() || !dy.is_finite() {
+            return None;
+        }
+
+        let code_out = if code0 != 0 { code0 } else { code1 };
+        let (x, y) = if (code_out & OUT_TOP) != 0 {
+            if dy == 0.0 {
+                return None;
+            }
+            (x0 + dx * ((top - y0) / dy), top)
+        } else if (code_out & OUT_BOTTOM) != 0 {
+            if dy == 0.0 {
+                return None;
+            }
+            (x0 + dx * ((bottom - y0) / dy), bottom)
+        } else if (code_out & OUT_RIGHT) != 0 {
+            if dx == 0.0 {
+                return None;
+            }
+            (right, y0 + dy * ((right - x0) / dx))
+        } else {
+            if dx == 0.0 {
+                return None;
+            }
+            (left, y0 + dy * ((left - x0) / dx))
+        };
+
+        if !x.is_finite() || !y.is_finite() {
+            return None;
+        }
+        if code_out == code0 {
+            x0 = x;
+            y0 = y;
+            code0 = outcode(x0, y0, left, bottom, right, top);
+        } else {
+            x1 = x;
+            y1 = y;
+            code1 = outcode(x1, y1, left, bottom, right, top);
+        }
+    }
+    None
 }
 
 /// Compact deterministic RGBA8 canvas for bridge diagnostic plots.
@@ -783,17 +910,43 @@ impl PlotCanvas {
         (left, top, right, bottom)
     }
 
-    fn map_point(&self, x: f64, y: f64, bounds: PlotBounds, margin: i32) -> Option<(i32, i32)> {
+    fn map_offset_f64(
+        &self,
+        x: f64,
+        y: f64,
+        bounds: PlotBounds,
+        margin: i32,
+    ) -> Option<(f64, f64)> {
         if !bounds.is_valid() || !x.is_finite() || !y.is_finite() {
+            return None;
+        }
+        let x_span = bounds.x_max - bounds.x_min;
+        let y_span = bounds.y_max - bounds.y_min;
+        if !x_span.is_finite() || !y_span.is_finite() || x_span <= 0.0 || y_span <= 0.0 {
             return None;
         }
         let (left, top, right, bottom) = self.plot_rect(margin);
         let span_x = (right - left) as f64;
         let span_y = (bottom - top) as f64;
-        let nx = (x - bounds.x_min) / (bounds.x_max - bounds.x_min);
-        let ny = (y - bounds.y_min) / (bounds.y_max - bounds.y_min);
-        let px = left + (nx * span_x).round() as i32;
-        let py = bottom - (ny * span_y).round() as i32;
+        let ox = ((x - bounds.x_min) / x_span) * span_x;
+        let oy = ((y - bounds.y_min) / y_span) * span_y;
+        if !ox.is_finite() || !oy.is_finite() {
+            return None;
+        }
+        Some((ox, oy))
+    }
+
+    fn map_clipped_point(
+        &self,
+        x: f64,
+        y: f64,
+        bounds: PlotBounds,
+        margin: i32,
+    ) -> Option<(i32, i32)> {
+        let (ox, oy) = self.map_offset_f64(x, y, bounds, margin)?;
+        let (left, top, right, bottom) = self.plot_rect(margin);
+        let px = left.saturating_add(ox.round() as i32).clamp(left, right);
+        let py = bottom.saturating_sub(oy.round() as i32).clamp(top, bottom);
         Some((px, py))
     }
 
@@ -828,7 +981,8 @@ impl PlotCanvas {
         self.draw_line(left, bottom, right, bottom, axis_color);
     }
 
-    /// Draws a polyline connecting consecutive finite points mapped through `bounds`.
+    /// Draws a polyline connecting consecutive finite points mapped through `bounds`,
+    /// clipping each segment to the plot rectangle.
     pub fn draw_polyline(
         &mut self,
         points: &[(f64, f64)],
@@ -839,36 +993,59 @@ impl PlotCanvas {
         if !bounds.is_valid() {
             return;
         }
-        let mut prev: Option<(i32, i32)> = None;
+        let mut prev: Option<(f64, f64)> = None;
         let mut run_len = 0usize;
         for &(x, y) in points {
-            match self.map_point(x, y, bounds, margin) {
-                Some(pt) => {
-                    if let Some(p0) = prev {
-                        self.draw_line(p0.0, p0.1, pt.0, pt.1, color);
-                    }
-                    prev = Some(pt);
-                    run_len += 1;
+            if x.is_finite() && y.is_finite() {
+                if let Some((x0, y0)) = prev
+                    && let Some((cx0, cy0, cx1, cy1)) = clip_segment_to_rect(
+                        x0,
+                        y0,
+                        x,
+                        y,
+                        bounds.x_min,
+                        bounds.y_min,
+                        bounds.x_max,
+                        bounds.y_max,
+                    )
+                    && let (Some((px0, py0)), Some((px1, py1))) = (
+                        self.map_clipped_point(cx0, cy0, bounds, margin),
+                        self.map_clipped_point(cx1, cy1, bounds, margin),
+                    )
+                {
+                    self.draw_line(px0, py0, px1, py1, color);
                 }
-                None => {
-                    if run_len == 1
-                        && let Some((px, py)) = prev
-                    {
-                        self.set_pixel(px, py, color);
-                    }
-                    prev = None;
-                    run_len = 0;
+                prev = Some((x, y));
+                run_len += 1;
+            } else {
+                if run_len == 1
+                    && let Some((px, py)) = prev
+                    && px >= bounds.x_min
+                    && px <= bounds.x_max
+                    && py >= bounds.y_min
+                    && py <= bounds.y_max
+                    && let Some((ix, iy)) = self.map_clipped_point(px, py, bounds, margin)
+                {
+                    self.set_pixel(ix, iy, color);
                 }
+                prev = None;
+                run_len = 0;
             }
         }
         if run_len == 1
             && let Some((px, py)) = prev
+            && px >= bounds.x_min
+            && px <= bounds.x_max
+            && py >= bounds.y_min
+            && py <= bounds.y_max
+            && let Some((ix, iy)) = self.map_clipped_point(px, py, bounds, margin)
         {
-            self.set_pixel(px, py, color);
+            self.set_pixel(ix, iy, color);
         }
     }
 
-    /// Draws filled square point markers of half-size `radius` at each finite point.
+    /// Draws filled square point markers of half-size `radius` at each finite point,
+    /// skipping markers that fall completely outside the canvas.
     pub fn draw_points(
         &mut self,
         points: &[(f64, f64)],
@@ -881,16 +1058,30 @@ impl PlotCanvas {
             return;
         }
         let r = radius.max(0);
-        let size = r.saturating_mul(2).saturating_add(1);
+        let rf = f64::from(r);
+        let w = f64::from(self.width);
+        let h = f64::from(self.height);
+        let min_x = -rf;
+        let min_y = -rf;
+        let max_x = f64::from(self.width.saturating_sub(1)) + rf;
+        let max_y = f64::from(self.height.saturating_sub(1)) + rf;
+        let (left, _, _, bottom) = self.plot_rect(margin);
+        let left_f = f64::from(left);
+        let bottom_f = f64::from(bottom);
         for &(x, y) in points {
-            if let Some((px, py)) = self.map_point(x, y, bounds, margin) {
-                self.fill_rect(
-                    px.saturating_sub(r),
-                    py.saturating_sub(r),
-                    size,
-                    size,
-                    color,
-                );
+            if let Some((ox, oy)) = self.map_offset_f64(x, y, bounds, margin) {
+                let px = left_f + ox.round();
+                let py = bottom_f - oy.round();
+                if px < min_x || px > max_x || py < min_y || py > max_y {
+                    continue;
+                }
+                let x0 = (px - rf).clamp(0.0, w) as i32;
+                let y0 = (py - rf).clamp(0.0, h) as i32;
+                let x1 = (px + rf + 1.0).clamp(0.0, w) as i32;
+                let y1 = (py + rf + 1.0).clamp(0.0, h) as i32;
+                if x1 > x0 && y1 > y0 {
+                    self.fill_rect(x0, y0, x1 - x0, y1 - y0, color);
+                }
             }
         }
     }

@@ -67,6 +67,14 @@ fn validate_name_rejects_traversal_separators_controls_and_reserved() {
         "trail ",
         "a/b",
         "a\\b",
+        "C:evil",
+        "report.json:stream",
+        "a<b",
+        "a>b",
+        "a\"b",
+        "a|b",
+        "a?b",
+        "a*b",
         "foo\0bar",
         "foo\nbar",
         "foo\tbar",
@@ -76,12 +84,26 @@ fn validate_name_rejects_traversal_separators_controls_and_reserved() {
         "PRN",
         "AUX",
         "NUL",
+        "CONIN$",
+        "conin$.txt",
+        "CONOUT$",
+        "conout$.json",
         "nul.json",
         "CON.txt",
+        "COM0",
+        "com0.bin",
         "COM1",
         "com9.bin",
+        "LPT0",
+        "lpt0.txt",
         "LPT1",
         "lpt9.txt",
+        "COM\u{b9}",
+        "com\u{b2}.bin",
+        "COM\u{b3}",
+        "LPT\u{b9}",
+        "lpt\u{b2}.txt",
+        "LPT\u{b3}",
         "CON. ",
         "com1 .json",
         "aux.",
@@ -95,12 +117,33 @@ fn validate_name_rejects_traversal_separators_controls_and_reserved() {
         );
     }
 
-    assert!(is_windows_reserved_name("CON"));
-    assert!(is_windows_reserved_name("nul.json"));
-    assert!(is_windows_reserved_name("lpt9.txt"));
-    assert!(is_windows_reserved_name("com5 .tar.gz"));
-    assert!(!is_windows_reserved_name("COM0"));
-    assert!(!is_windows_reserved_name("LPT0"));
+    for reserved in [
+        "CON",
+        "PRN",
+        "AUX",
+        "NUL",
+        "CONIN$",
+        "conout$",
+        "nul.json",
+        "lpt9.txt",
+        "com5 .tar.gz",
+        "COM0",
+        "LPT0",
+        "COM\u{b9}",
+        "com\u{b2}.part",
+        "COM\u{b3}",
+        "LPT\u{b9}",
+        "LPT\u{b2}",
+        "lpt\u{b3}.log",
+        "con\t.txt",
+    ] {
+        assert!(
+            is_windows_reserved_name(reserved),
+            "expected reserved for {reserved:?}"
+        );
+    }
+    assert!(!is_windows_reserved_name("COM10"));
+    assert!(!is_windows_reserved_name("LPT10"));
     assert!(!is_windows_reserved_name("console"));
     assert!(!is_windows_reserved_name("null_value"));
 
@@ -111,7 +154,14 @@ fn validate_name_rejects_traversal_separators_controls_and_reserved() {
     assert!(validate_name_with_max_len("abcd", 3).is_err());
     assert!(validate_name_with_max_len("abc", 3).is_ok());
 
-    for valid in ["report.json", "my_run-01", "COM0", "LPT0", "a.b", "console"] {
+    for valid in [
+        "report.json",
+        "my_run-01",
+        "COM10",
+        "LPT10",
+        "a.b",
+        "console",
+    ] {
         assert!(validate_name(valid).is_ok(), "expected valid for {valid:?}");
     }
 }
@@ -157,7 +207,13 @@ fn output_dir_validation_and_child_containment() {
         Path::new("sub/../outside.txt"),
         Path::new("CON.txt"),
         Path::new("sub/nul.json"),
+        Path::new("sub/conin$.txt"),
+        Path::new("sub/COM0.bin"),
+        Path::new("sub/LPT\u{b2}.log"),
         Path::new("sub/a\\b.txt"),
+        Path::new("C:evil"),
+        Path::new("report.json:stream"),
+        Path::new("sub/a*b.txt"),
     ];
     for child in bad_children {
         assert!(
@@ -335,4 +391,72 @@ fn plot_canvas_draws_axes_polyline_points_and_exports_ppm_and_png() {
     let png = canvas.to_png_bytes().expect("encode png");
     assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
     assert!(png.len() > 24);
+}
+
+#[test]
+fn plot_canvas_clips_finite_outliers_and_handles_large_flat_bounds() {
+    let bg = [0, 0, 0, 255];
+    let fg = [255, 80, 40, 255];
+    let bounds = PlotBounds {
+        x_min: 0.0,
+        x_max: 1.0,
+        y_min: 0.0,
+        y_max: 1.0,
+    };
+    let margin = 4;
+
+    // Horizontal segment crossing the plot area from huge outliers clips to plot rect.
+    let mut horiz = PlotCanvas::new(32, 32, bg).expect("canvas");
+    horiz.draw_polyline(&[(-1e30, 0.5), (1e30, 0.5)], bounds, margin, fg);
+    // Mid-height pixel on left/right edges of plot rect (4..=27) is drawn.
+    // y = 27 - round(0.5 * 23) = 27 - 12 = 15.
+    assert_eq!(horiz.pixel(4, 15), Some(fg));
+    assert_eq!(horiz.pixel(27, 15), Some(fg));
+    // Margin stays untouched.
+    assert_eq!(horiz.pixel(3, 15), Some(bg));
+    assert_eq!(horiz.pixel(28, 15), Some(bg));
+
+    // Diagonal segment from huge outliers clips corner-to-corner inside plot rect.
+    let mut diag = PlotCanvas::new(32, 32, bg).expect("canvas");
+    diag.draw_polyline(&[(-1e30, -1e30), (1e30, 1e30)], bounds, margin, fg);
+    assert_eq!(diag.pixel(4, 27), Some(fg));
+    assert_eq!(diag.pixel(27, 4), Some(fg));
+    assert_eq!(diag.pixel(3, 28), Some(bg));
+    assert_eq!(diag.pixel(28, 3), Some(bg));
+
+    // Segment ending at f64::MAX clips to right edge without overflow.
+    let mut max_seg = PlotCanvas::new(32, 32, bg).expect("canvas");
+    max_seg.draw_polyline(&[(0.5, 0.5), (f64::MAX, 0.5)], bounds, margin, fg);
+    assert_eq!(max_seg.pixel(16, 15), Some(fg));
+    assert_eq!(max_seg.pixel(27, 15), Some(fg));
+    assert_eq!(max_seg.pixel(28, 15), Some(bg));
+
+    // Off-rect outliers (including 1e7 that would otherwise walk millions of pixels)
+    // and isolated outlier points leave the canvas unchanged.
+    let mut empty = PlotCanvas::new(32, 32, bg).expect("canvas");
+    empty.draw_polyline(&[(1e7, 0.5), (2e7, 0.5)], bounds, margin, fg);
+    empty.draw_polyline(&[(-1e30, 2.0), (1e30, 2.0)], bounds, margin, fg);
+    empty.draw_polyline(
+        &[(f64::NAN, 0.0), (1e30, 1e30), (f64::NAN, 0.0)],
+        bounds,
+        margin,
+        fg,
+    );
+    empty.draw_points(
+        &[(1e30, 1e30), (-1e30, 0.5), (1e7, 1e7), (f64::MAX, f64::MIN)],
+        bounds,
+        margin,
+        3,
+        fg,
+    );
+    empty.draw_points(&[(1e30, 0.5)], bounds, margin, i32::MAX, fg);
+    assert!(empty.rgba().as_chunks::<4>().0.iter().all(|&px| px == bg));
+
+    // Large-magnitude flat axes produce valid, finite bounds.
+    for v in [1e17, -1e17, 1e308, -1e308, f64::MAX, -f64::MAX] {
+        let flat = PlotBounds::from_points(&[(v, v)]).expect("flat bounds");
+        assert!(flat.is_valid(), "expected valid bounds for {v:e}: {flat:?}");
+        assert!(flat.x_min <= v && v <= flat.x_max);
+        assert!(flat.y_min <= v && v <= flat.y_max);
+    }
 }
