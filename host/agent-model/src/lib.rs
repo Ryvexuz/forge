@@ -16,6 +16,7 @@
 
 #![deny(unsafe_code)]
 
+pub mod asset_gen_tools;
 pub mod cli;
 pub mod contacts;
 pub mod diff;
