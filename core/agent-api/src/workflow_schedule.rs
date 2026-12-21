@@ -646,6 +646,11 @@ impl WorkflowSchedule {
 
     /// Validates, expands and batches the schedule into deterministic waves.
     pub fn plan(&self) -> Result<SchedulePlan, WorkflowScheduleError> {
+        self.plan_sized().map(|(plan, _)| plan)
+    }
+
+    /// [`Self::plan`] plus the exact canonical JSON size charged by the plan budget.
+    fn plan_sized(&self) -> Result<(SchedulePlan, usize), WorkflowScheduleError> {
         self.validate()?;
         let schedule_sha256 = asset_db::sha256_hex(self.to_json()?.as_bytes());
         let cases = self.expand_matrix()?;
@@ -653,10 +658,13 @@ impl WorkflowSchedule {
         // Resolve every case into a validated manifest plus resolved policies.
         let mut nodes: BTreeMap<(usize, String), ScheduledStep> = BTreeMap::new();
         let mut producers: BTreeMap<String, String> = BTreeMap::new();
-        // Running lower bound on the plan's canonical JSON size: every resolved token costs at
-        // least its bytes plus quotes and a separator. A plan past MAX_PLAN_BYTES can never be
-        // serialized, so refuse as soon as the budget is exceeded instead of after expansion.
+        // Exact running size of the plan's canonical JSON. A plan past MAX_PLAN_BYTES can never
+        // be serialized, so refuse as soon as the budget is exceeded instead of after expansion.
         let mut budget = PlanBudget::default();
+        budget.charge_root(&self.name, &schedule_sha256, self.max_parallel_per_wave)?;
+        for (position, case) in cases.iter().enumerate() {
+            budget.charge_case(position, case)?;
+        }
         for case in &cases {
             let mut resolved = self.base.clone();
             for step in &mut resolved.steps {
@@ -664,13 +672,13 @@ impl WorkflowSchedule {
                     let ctx = format!("{} step '{}' args[{i}]", case.id, step.id);
                     *arg = substitute(arg, &case.params, &ctx)?;
                     validate_resolved_token(arg, true).map_err(|r| invalid(&ctx, r))?;
-                    budget.charge(arg)?;
+                    budget.charge_element(i, arg)?;
                 }
                 for (i, uri) in step.produces.iter_mut().enumerate() {
                     let ctx = format!("{} step '{}' produces[{i}]", case.id, step.id);
                     *uri = substitute(uri, &case.params, &ctx)?;
                     validate_resolved_token(uri, false).map_err(|r| invalid(&ctx, r))?;
-                    budget.charge(uri)?;
+                    budget.charge_element(i, uri)?;
                 }
             }
             resolved.validate()?;
@@ -714,6 +722,9 @@ impl WorkflowSchedule {
         }
 
         let waves = batch_waves(nodes, self.max_parallel_per_wave)?;
+        for (position, wave) in waves.iter().enumerate() {
+            budget.charge_wave(position, wave)?;
+        }
         let plan = SchedulePlan {
             schema: SCHEDULE_PLAN_SCHEMA.to_owned(),
             schedule_name: self.name.clone(),
@@ -723,7 +734,7 @@ impl WorkflowSchedule {
             waves,
         };
         plan.validate()?;
-        Ok(plan)
+        Ok((plan, budget.0))
     }
 
     fn to_value(&self) -> Result<JsonValue, WorkflowScheduleError> {
@@ -1459,32 +1470,98 @@ fn substitute(
     Ok(out)
 }
 
-/// Canonical JSON framing of one planned step, excluding every value: the nine quoted keys with
-/// their colons (84), the braces (2) and the eight field separators (8).
-const PLANNED_STEP_FRAME_BYTES: usize = 94;
+/// Canonical JSON bytes of an object key: its quoted, escaped text plus the colon.
+fn key_len(key: &str) -> usize {
+    json_str_len(key) + 1
+}
 
-/// Minimum canonical JSON of one artifact requirement excluding `path` and `sha256` values: the
-/// four quoted keys with colons (40), braces (2), three separators (3) and at least one digit
-/// for each of `min_bytes` and `max_bytes` (2).
-const ARTIFACT_FRAME_BYTES: usize = 47;
+/// Canonical JSON bytes of a string literal: its escaped contents plus the two quotes, matching
+/// `foundation::json::write_escaped_str_contents` (`"` and `\\` and the named control escapes
+/// take two bytes, other control characters six).
+fn json_str_len(s: &str) -> usize {
+    let escaped: usize = s
+        .chars()
+        .map(|c| match c {
+            '"' | '\\' | '\x08' | '\x0c' | '\n' | '\r' | '\t' => 2,
+            c if (c as u32) < 0x20 => 6,
+            c => c.len_utf8(),
+        })
+        .sum();
+    escaped + 2
+}
 
-/// Running lower bound on a plan's serialized size, charged per resolved field.
+/// Canonical JSON bytes of a non-negative integer as written by [`u64_json`] / [`usize_json`]
+/// (clamped to `i64::MAX`).
+fn json_uint_len(n: u64) -> usize {
+    n.min(i64::MAX.unsigned_abs())
+        .checked_ilog10()
+        .map_or(1, |d| d as usize + 1)
+}
+
+fn json_usize_len(n: usize) -> usize {
+    json_uint_len(u64::try_from(n).unwrap_or(u64::MAX))
+}
+
+/// Separator before element `index` of a JSON array or object member list.
+fn sep(index: usize) -> usize {
+    usize::from(index > 0)
+}
+
+/// Exact running size of a plan's canonical JSON, charged field by field as the plan is built so
+/// an oversized plan is refused before it is fully expanded. Once every part has been charged
+/// the total equals `SchedulePlan::to_json().len()`.
 #[derive(Default)]
 struct PlanBudget(usize);
 
 impl PlanBudget {
-    /// Charges a string array element: its bytes, quotes and a separator.
-    fn charge(&mut self, token: &str) -> Result<(), WorkflowScheduleError> {
-        self.add(token.len() + 3)
+    /// Charges the plan root object: its six keys, braces, separators, the `cases` and `waves`
+    /// array brackets and the scalar values. Cases and waves are charged separately.
+    fn charge_root(
+        &mut self,
+        schedule_name: &str,
+        schedule_sha256: &str,
+        max_parallel_per_wave: usize,
+    ) -> Result<(), WorkflowScheduleError> {
+        let keys = [
+            "cases",
+            "max_parallel_per_wave",
+            "schedule_name",
+            "schedule_sha256",
+            "schema",
+            "waves",
+        ];
+        self.add(keys.iter().map(|k| key_len(k)).sum::<usize>() + 2 + (keys.len() - 1) + 4)?;
+        self.add(json_usize_len(max_parallel_per_wave))?;
+        self.add(json_str_len(schedule_name))?;
+        self.add(json_str_len(schedule_sha256))?;
+        self.add(json_str_len(SCHEDULE_PLAN_SCHEMA))
     }
 
-    /// Charges a string object value: its bytes plus quotes (the key framing holds the separator).
-    fn charge_value(&mut self, value: &str) -> Result<(), WorkflowScheduleError> {
-        self.add(value.len() + 2)
+    /// Charges element `position` of the `cases` array.
+    fn charge_case(
+        &mut self,
+        position: usize,
+        case: &MatrixCase,
+    ) -> Result<(), WorkflowScheduleError> {
+        // Separator, braces, three keys, two separators and the params braces.
+        self.add(sep(position) + 2 + key_len("id") + key_len("index") + key_len("params") + 2 + 2)?;
+        self.add(json_str_len(&case.id))?;
+        self.add(json_usize_len(case.index))?;
+        for (i, (k, v)) in case.params.iter().enumerate() {
+            self.add(sep(i) + key_len(k) + json_str_len(v))?;
+        }
+        Ok(())
+    }
+
+    /// Charges element `index` of a step's `args` or `produces` string array (the brackets are
+    /// charged by [`Self::charge_step`]).
+    fn charge_element(&mut self, index: usize, token: &str) -> Result<(), WorkflowScheduleError> {
+        self.add(sep(index) + json_str_len(token))
     }
 
     /// Charges every field of a planned step not already charged during substitution (`args`
-    /// and `produces` are charged as they resolve).
+    /// and `produces` elements are charged as they resolve). The separator between steps of a
+    /// wave is charged by [`Self::charge_wave`].
     fn charge_step(
         &mut self,
         id: &str,
@@ -1493,24 +1570,53 @@ impl PlanBudget {
         depends_on: &[String],
         artifacts: &ArtifactPolicy,
     ) -> Result<(), WorkflowScheduleError> {
-        self.add(PLANNED_STEP_FRAME_BYTES)?;
-        self.charge_value(id)?;
-        self.charge_value(case_id)?;
-        self.charge_value(&step.id)?;
-        self.charge_value(step.studio.as_str())?;
-        self.charge_value(&step.verb)?;
-        for dep in depends_on {
-            self.charge(dep)?;
+        let keys = [
+            "args",
+            "artifacts",
+            "case_id",
+            "depends_on",
+            "id",
+            "produces",
+            "step_id",
+            "studio",
+            "verb",
+        ];
+        // Keys, braces, separators and the brackets of the four arrays.
+        self.add(keys.iter().map(|k| key_len(k)).sum::<usize>() + 2 + (keys.len() - 1) + 4 * 2)?;
+        self.add(json_str_len(id))?;
+        self.add(json_str_len(case_id))?;
+        self.add(json_str_len(&step.id))?;
+        self.add(json_str_len(step.studio.as_str()))?;
+        self.add(json_str_len(&step.verb))?;
+        for (i, dep) in depends_on.iter().enumerate() {
+            self.charge_element(i, dep)?;
         }
-        for req in &artifacts.artifacts {
-            self.add(ARTIFACT_FRAME_BYTES)?;
-            self.charge_value(&req.path)?;
+        for (i, req) in artifacts.artifacts.iter().enumerate() {
+            let keys = ["max_bytes", "min_bytes", "path", "sha256"];
+            self.add(
+                sep(i) + keys.iter().map(|k| key_len(k)).sum::<usize>() + 2 + (keys.len() - 1),
+            )?;
+            self.add(json_uint_len(req.min_bytes) + json_uint_len(req.max_bytes))?;
+            self.add(json_str_len(&req.path))?;
             match &req.sha256 {
-                Some(d) => self.charge_value(d)?,
+                Some(d) => self.add(json_str_len(d))?,
                 None => self.add("null".len())?,
             }
         }
         Ok(())
+    }
+
+    /// Charges the framing of wave `position` holding `steps` steps (whose contents were charged
+    /// by [`Self::charge_step`]): separator, braces, keys, separator, the `steps` brackets, the
+    /// index and the separators between steps.
+    fn charge_wave(
+        &mut self,
+        position: usize,
+        wave: &ScheduledWave,
+    ) -> Result<(), WorkflowScheduleError> {
+        self.add(sep(position) + 2 + key_len("index") + key_len("steps") + 1 + 2)?;
+        self.add(json_usize_len(wave.index))?;
+        self.add(wave.steps.len().saturating_sub(1))
     }
 
     fn add(&mut self, bytes: usize) -> Result<(), WorkflowScheduleError> {
@@ -1892,4 +1998,107 @@ fn str_vec(arr: &[JsonValue], ctx: &str) -> Result<Vec<String>, WorkflowSchedule
                 .ok_or_else(|| invalid(ctx, "expected an array of strings"))
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::workflow_manifest::{WORKFLOW_SCHEMA, WorkflowManifest, WorkflowStep};
+
+    fn step(id: &str, args: &[&str], deps: &[&str], produces: &[&str]) -> WorkflowStep {
+        WorkflowStep {
+            id: id.to_owned(),
+            studio: StudioKind::Dcc,
+            verb: "run".to_owned(),
+            args: args.iter().map(|s| (*s).to_owned()).collect(),
+            depends_on: deps.iter().map(|s| (*s).to_owned()).collect(),
+            produces: produces.iter().map(|s| (*s).to_owned()).collect(),
+        }
+    }
+
+    fn assert_budget_exact(schedule: &WorkflowSchedule) {
+        let (plan, charged) = schedule.plan_sized().unwrap();
+        assert_eq!(charged, plan.to_json().unwrap().len());
+    }
+
+    #[test]
+    fn json_lengths_match_canonical_writer() {
+        for s in [
+            "",
+            "a",
+            "\"",
+            "\\",
+            "\"\\\"",
+            "\u{1}\n\t",
+            "é€😀",
+            "a\"b\\c",
+        ] {
+            let written = foundation::json::to_json_canonical(&JsonValue::String(s.to_owned()))
+                .unwrap()
+                .len();
+            assert_eq!(json_str_len(s), written, "{s:?}");
+        }
+        for n in [0, 1, 9, 10, 99, 100, 1 << 40, u64::MAX] {
+            let written = foundation::json::to_json_canonical(&u64_json(n))
+                .unwrap()
+                .len();
+            assert_eq!(json_uint_len(n), written, "{n}");
+        }
+    }
+
+    #[test]
+    fn plan_budget_equals_serialized_size() {
+        let steps = vec![
+            step(
+                "a",
+                &["--q=\"${x}\"", "C:\\${y}\\\"", "plain"],
+                &[],
+                &["asset://a/${x}-${y}"],
+            ),
+            step("b", &[], &[], &[]),
+            step(
+                "c",
+                &["--x=${x}"],
+                &["a", "b"],
+                &["asset://c/${x}-${y}", "asset://c2/${x}-${y}"],
+            ),
+            step("d", &["\\\\"], &["c"], &[]),
+        ];
+        let manifest = WorkflowManifest {
+            schema: WORKFLOW_SCHEMA.to_owned(),
+            name: "exact \"budget\"".to_owned(),
+            description: None,
+            steps,
+        };
+        let mut matrix = BTreeMap::new();
+        matrix.insert(
+            "x".to_owned(),
+            vec!["1".to_owned(), "22".to_owned(), "333".to_owned()],
+        );
+        matrix.insert("y".to_owned(), vec!["p".to_owned(), "q".to_owned()]);
+        let mut policies = BTreeMap::new();
+        policies.insert(
+            "a".to_owned(),
+            ArtifactPolicy::new(vec![
+                ArtifactRequirement::new("out/${x}/a.bin", 0, MAX_ARTIFACT_BYTES),
+                ArtifactRequirement::new("out/${x}/${y}.bin", 12_345, 1 << 33)
+                    .with_sha256("0".repeat(64)),
+            ]),
+        );
+        policies.insert(
+            "c".to_owned(),
+            ArtifactPolicy::new(vec![ArtifactRequirement::new("c.bin", 7, 7)]),
+        );
+        for width in [1, 2, 64] {
+            let schedule = WorkflowSchedule::new(
+                "exact \"budget\" \\ name",
+                manifest.clone(),
+                matrix.clone(),
+                width,
+                policies.clone(),
+            )
+            .unwrap();
+            assert_budget_exact(&schedule);
+        }
+    }
 }

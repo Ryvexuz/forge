@@ -8,9 +8,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use agent_api::workflow_manifest::{StudioKind, WORKFLOW_SCHEMA, WorkflowManifest, WorkflowStep};
 use agent_api::workflow_schedule::{
-    ArtifactFailure, ArtifactPolicy, ArtifactRequirement, MAX_MATRIX_CASES, MAX_PLANNED_STEPS,
-    SCHEDULE_PLAN_SCHEMA, SchedulePlan, WORKFLOW_SCHEDULE_SCHEMA, WorkflowSchedule,
-    WorkflowScheduleError, verify_step_artifacts,
+    ArtifactFailure, ArtifactPolicy, ArtifactRequirement, MAX_ARTIFACT_BYTES, MAX_MATRIX_CASES,
+    MAX_PLAN_BYTES, MAX_PLANNED_STEPS, SCHEDULE_PLAN_SCHEMA, SchedulePlan,
+    WORKFLOW_SCHEDULE_SCHEMA, WorkflowSchedule, WorkflowScheduleError, verify_step_artifacts,
 };
 
 // ---------------------------------------------------------------------------------------------
@@ -1179,6 +1179,78 @@ fn plan_budget_charges_resolved_artifacts() {
         .unwrap();
     let round = SchedulePlan::from_json(&plan.to_json().unwrap()).unwrap();
     assert_eq!(round, plan);
+}
+
+/// `axis_values`^2 cases (two axes) over `steps` copies of one step with the given args and
+/// policy.
+fn wide_schedule(
+    axis_values: usize,
+    steps: usize,
+    args: &[&str],
+    policy: impl Fn(&str) -> ArtifactPolicy,
+) -> WorkflowSchedule {
+    let values: Vec<String> = (0..axis_values).map(|i| format!("{i:02}")).collect();
+    let mut matrix = BTreeMap::new();
+    matrix.insert("a".to_owned(), values.clone());
+    matrix.insert("b".to_owned(), values);
+    let ids: Vec<String> = (0..steps).map(|i| format!("s{i:02}")).collect();
+    let mut all_args = vec!["--a=${a}", "--b=${b}"];
+    all_args.extend_from_slice(args);
+    let step_list = ids
+        .iter()
+        .map(|id| step(id, StudioKind::Dcc, &all_args, &[], &[]))
+        .collect();
+    let policies = ids.iter().map(|id| (id.clone(), policy(id))).collect();
+    WorkflowSchedule::new("wide", manifest(step_list), matrix, 64, policies)
+        .expect("template itself is within limits")
+}
+
+fn assert_plan_too_large(schedule: &WorkflowSchedule, max_schedule_bytes: usize) {
+    let text = schedule.to_json().unwrap();
+    assert!(text.len() < max_schedule_bytes, "{} bytes", text.len());
+    let parsed = WorkflowSchedule::from_json(&text).unwrap();
+    match parsed.plan().unwrap_err() {
+        WorkflowScheduleError::TooLarge { bytes, limit } => {
+            assert_eq!(limit, MAX_PLAN_BYTES);
+            assert!(bytes > limit);
+        }
+        other => panic!("expected TooLarge, got {other:?}"),
+    }
+}
+
+#[test]
+fn plan_budget_charges_artifact_bound_digits() {
+    // 256 cases x 16 steps x 32 artifacts whose bounds are 13-digit `1 << 40` values: ~11 MiB of
+    // plan JSON from a ~44 KiB schedule. Charging one digit per bound under-counted it as ~8 MiB.
+    let policy = |bound: u64| {
+        move |id: &str| {
+            ArtifactPolicy::new(
+                (0..32)
+                    .map(|i| ArtifactRequirement::new(format!("{id}/{i:02}"), bound, bound))
+                    .collect(),
+            )
+        }
+    };
+    assert_plan_too_large(
+        &wide_schedule(16, 16, &[], policy(MAX_ARTIFACT_BYTES)),
+        64 * 1024,
+    );
+
+    // The same shape over 4 cases still plans and serializes within the limit.
+    let plan = wide_schedule(2, 16, &[], policy(MAX_ARTIFACT_BYTES))
+        .plan()
+        .unwrap();
+    assert!(plan.to_json().unwrap().len() <= MAX_PLAN_BYTES);
+}
+
+#[test]
+fn plan_budget_charges_json_escaped_args() {
+    // Each step carries 1200 `"`/`\` bytes of args that serialize as 2400 escaped bytes:
+    // 4096 steps => ~10 MiB of plan JSON, but under 8 MiB when charged by raw UTF-8 length.
+    let quotes = "\"".repeat(600);
+    let slashes = "\\".repeat(600);
+    let schedule = wide_schedule(16, 16, &[&quotes, &slashes], |_| ArtifactPolicy::default());
+    assert_plan_too_large(&schedule, 64 * 1024);
 }
 
 #[test]
