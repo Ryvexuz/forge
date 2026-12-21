@@ -2,8 +2,10 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::sync::{Mutex, PoisonError};
 
 use color::{ColorPipeline, ColorPipelineSpec};
+use foundation::jobs::ThreadPool;
 
 use crate::grade::{
     ColorWheelsGrade, Lut3DInterpolation, Lut3DSource, apply_color_grade, apply_color_pipeline,
@@ -396,31 +398,139 @@ impl CompGraph {
     /// Eliminates per-node intermediate `ImageRgba` heap allocations and `BTreeMap` clones
     /// while preserving bit-exact `f32` parity with [`CompGraph::eval`].
     pub fn eval_fused(&self, root: NodeId) -> Result<ImageRgba, GraphError> {
+        self.eval_fused_inner(root, None)
+    }
+
+    /// Parallel variant of [`CompGraph::eval_fused`] executing independent fused tiles on `pool`
+    /// via `foundation::jobs`.
+    ///
+    /// Output pixels are bit-exact across 1 and N workers because each tile computes identical
+    /// floating-point operations into disjoint frame bands or stack tile buffers.
+    pub fn eval_fused_with_pool(
+        &self,
+        root: NodeId,
+        pool: &ThreadPool,
+    ) -> Result<ImageRgba, GraphError> {
+        self.eval_fused_inner(root, Some(pool))
+    }
+
+    fn eval_fused_inner(
+        &self,
+        root: NodeId,
+        pool: Option<&ThreadPool>,
+    ) -> Result<ImageRgba, GraphError> {
         let plan = FusedPlan::compile(&self.nodes, root)?;
         if plan.has_unfused_op || plan.path_ops > 256 || plan.max_transform_depth > 8 {
             return self.eval_unfused_readonly(root);
         }
         let w = plan.width;
         let h = plan.height;
+        if w == 0 || h == 0 {
+            return Ok(ImageRgba {
+                width: w,
+                height: h,
+                pixels: Vec::new(),
+            });
+        }
         let mut pixels = vec![[0.0_f32; 4]; w * h];
         let tile_dim = if plan.max_transform_depth <= 1 { 16 } else { 8 };
-        let mut out_tile = [[0.0_f32; 4]; 16 * 16]; // 4,096 B in L1
+        let tiles_x = w.div_ceil(tile_dim);
+        let tiles_y = h.div_ceil(tile_dim);
+        let total_tiles = tiles_x * tiles_y;
 
-        let mut ty = 0;
-        while ty < h {
-            let th = (h - ty).min(tile_dim);
-            let mut tx = 0;
-            while tx < w {
-                let tw = (w - tx).min(tile_dim);
-                plan.eval_tile_into(plan.root_idx, tx, ty, tw, th, &mut out_tile[..tw * th])?;
-                for ly in 0..th {
-                    let dst_row = (ty + ly) * w + tx;
-                    let src_row = ly * tw;
-                    pixels[dst_row..dst_row + tw].copy_from_slice(&out_tile[src_row..src_row + tw]);
+        match pool {
+            Some(p) if p.worker_count() > 1 && total_tiles > 1 => {
+                let first_err: Mutex<Option<(usize, GraphError)>> = Mutex::new(None);
+                if tiles_y >= p.worker_count() {
+                    let bands: Vec<Mutex<&mut [[f32; 4]]>> =
+                        pixels.chunks_mut(tile_dim * w).map(Mutex::new).collect();
+                    let plan_ref = &plan;
+                    let bands_ref = &bands;
+                    let err_ref = &first_err;
+                    if let Err(idx) = p.parallel_for(tiles_y, |band_idx| {
+                        let ty = band_idx * tile_dim;
+                        let th = (h - ty).min(tile_dim);
+                        let mut out_tile = [[0.0_f32; 4]; 16 * 16]; // 4,096 B in L1
+                        let mut band = bands_ref[band_idx]
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner);
+                        let mut tx = 0;
+                        while tx < w {
+                            let tw = (w - tx).min(tile_dim);
+                            if let Err(err) = plan_ref.eval_tile_into(
+                                plan_ref.root_idx,
+                                tx,
+                                ty,
+                                tw,
+                                th,
+                                &mut out_tile[..tw * th],
+                            ) {
+                                record_first_err(err_ref, band_idx, err);
+                                return;
+                            }
+                            copy_tile_to_frame(&mut band, w, tx, 0, tw, th, &out_tile[..tw * th]);
+                            tx += tile_dim;
+                        }
+                    }) {
+                        panic!("compositor fused tile worker panicked at band index {idx}");
+                    }
+                } else {
+                    let dst_mutex = Mutex::new(pixels.as_mut_slice());
+                    let plan_ref = &plan;
+                    let dst_ref = &dst_mutex;
+                    let err_ref = &first_err;
+                    if let Err(idx) = p.parallel_for(total_tiles, |tile_idx| {
+                        let tx = (tile_idx % tiles_x) * tile_dim;
+                        let ty = (tile_idx / tiles_x) * tile_dim;
+                        let tw = (w - tx).min(tile_dim);
+                        let th = (h - ty).min(tile_dim);
+                        let mut out_tile = [[0.0_f32; 4]; 16 * 16]; // 4,096 B in L1
+                        if let Err(err) = plan_ref.eval_tile_into(
+                            plan_ref.root_idx,
+                            tx,
+                            ty,
+                            tw,
+                            th,
+                            &mut out_tile[..tw * th],
+                        ) {
+                            record_first_err(err_ref, tile_idx, err);
+                            return;
+                        }
+                        let mut dst = dst_ref.lock().unwrap_or_else(PoisonError::into_inner);
+                        copy_tile_to_frame(&mut dst, w, tx, ty, tw, th, &out_tile[..tw * th]);
+                    }) {
+                        panic!("compositor fused tile worker panicked at tile index {idx}");
+                    }
                 }
-                tx += tile_dim;
+                if let Some((_, err)) = first_err
+                    .into_inner()
+                    .unwrap_or_else(PoisonError::into_inner)
+                {
+                    return Err(err);
+                }
             }
-            ty += tile_dim;
+            _ => {
+                let mut out_tile = [[0.0_f32; 4]; 16 * 16]; // 4,096 B in L1
+                let mut ty = 0;
+                while ty < h {
+                    let th = (h - ty).min(tile_dim);
+                    let mut tx = 0;
+                    while tx < w {
+                        let tw = (w - tx).min(tile_dim);
+                        plan.eval_tile_into(
+                            plan.root_idx,
+                            tx,
+                            ty,
+                            tw,
+                            th,
+                            &mut out_tile[..tw * th],
+                        )?;
+                        copy_tile_to_frame(&mut pixels, w, tx, ty, tw, th, &out_tile[..tw * th]);
+                        tx += tile_dim;
+                    }
+                    ty += tile_dim;
+                }
+            }
         }
         Ok(ImageRgba {
             width: w,
@@ -438,6 +548,26 @@ impl CompGraph {
         &self,
         root: NodeId,
     ) -> Result<(usize, usize, Vec<[u8; 4]>), GraphError> {
+        self.eval_fused_rgba8_inner(root, None)
+    }
+
+    /// Parallel variant of [`CompGraph::eval_fused_rgba8`] executing independent `32x32` fused
+    /// tiles on `pool` via `foundation::jobs`.
+    ///
+    /// Output pixels are bit-exact across 1 and N workers.
+    pub fn eval_fused_rgba8_with_pool(
+        &self,
+        root: NodeId,
+        pool: &ThreadPool,
+    ) -> Result<(usize, usize, Vec<[u8; 4]>), GraphError> {
+        self.eval_fused_rgba8_inner(root, Some(pool))
+    }
+
+    fn eval_fused_rgba8_inner(
+        &self,
+        root: NodeId,
+        pool: Option<&ThreadPool>,
+    ) -> Result<(usize, usize, Vec<[u8; 4]>), GraphError> {
         let plan = FusedPlan::compile(&self.nodes, root)?;
         if plan.has_unfused_op || plan.path_ops > 256 || plan.max_transform_depth > 8 {
             let img = self.eval_unfused_readonly(root)?;
@@ -445,56 +575,132 @@ impl CompGraph {
         }
         let w = plan.width;
         let h = plan.height;
+        if w == 0 || h == 0 {
+            return Ok((w, h, Vec::new()));
+        }
         let mut out = vec![[0_u8; 4]; w * h];
         let sub_dim = if plan.max_transform_depth <= 1 { 16 } else { 8 };
-        let mut f32_tile = [[0.0_f32; 4]; 16 * 16]; // 4,096 B in L1
-        let mut u8_tile = [[0_u8; 4]; 32 * 32]; // 4,096 B in L1 (32x32 RGBA8)
+        let tiles_x = w.div_ceil(32);
+        let tiles_y = h.div_ceil(32);
+        let total_tiles = tiles_x * tiles_y;
 
-        let mut ty32 = 0;
-        while ty32 < h {
-            let th32 = (h - ty32).min(32);
-            let mut tx32 = 0;
-            while tx32 < w {
-                let tw32 = (w - tx32).min(32);
-                let mut sy = 0;
-                while sy < th32 {
-                    let sh = (th32 - sy).min(sub_dim);
-                    let mut sx = 0;
-                    while sx < tw32 {
-                        let sw = (tw32 - sx).min(sub_dim);
-                        plan.eval_tile_into(
-                            plan.root_idx,
-                            tx32 + sx,
-                            ty32 + sy,
-                            sw,
-                            sh,
-                            &mut f32_tile[..sw * sh],
-                        )?;
-                        for ly in 0..sh {
-                            let src_row = ly * sw;
-                            let dst_row = (sy + ly) * tw32 + sx;
-                            for lx in 0..sw {
-                                let p = f32_tile[src_row + lx];
-                                u8_tile[dst_row + lx] = [
-                                    (p[0].clamp(0.0, 1.0) * 255.0).round() as u8,
-                                    (p[1].clamp(0.0, 1.0) * 255.0).round() as u8,
-                                    (p[2].clamp(0.0, 1.0) * 255.0).round() as u8,
-                                    (p[3].clamp(0.0, 1.0) * 255.0).round() as u8,
-                                ];
+        match pool {
+            Some(p) if p.worker_count() > 1 && total_tiles > 1 => {
+                let first_err: Mutex<Option<(usize, GraphError)>> = Mutex::new(None);
+                if tiles_y >= p.worker_count() {
+                    let bands: Vec<Mutex<&mut [[u8; 4]]>> =
+                        out.chunks_mut(32 * w).map(Mutex::new).collect();
+                    let plan_ref = &plan;
+                    let bands_ref = &bands;
+                    let err_ref = &first_err;
+                    if let Err(idx) = p.parallel_for(tiles_y, |band_idx| {
+                        let ty32 = band_idx * 32;
+                        let th32 = (h - ty32).min(32);
+                        let mut f32_tile = [[0.0_f32; 4]; 16 * 16]; // 4,096 B in L1
+                        let mut u8_tile = [[0_u8; 4]; 32 * 32]; // 4,096 B in L1 (32x32 RGBA8)
+                        let mut band = bands_ref[band_idx]
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner);
+                        let mut tx32 = 0;
+                        while tx32 < w {
+                            let tw32 = (w - tx32).min(32);
+                            if let Err(err) = eval_fused_u8_tile(
+                                plan_ref,
+                                sub_dim,
+                                (tx32, ty32, tw32, th32),
+                                &mut f32_tile,
+                                &mut u8_tile,
+                            ) {
+                                record_first_err(err_ref, band_idx, err);
+                                return;
                             }
+                            copy_tile_to_frame(
+                                &mut band,
+                                w,
+                                tx32,
+                                0,
+                                tw32,
+                                th32,
+                                &u8_tile[..tw32 * th32],
+                            );
+                            tx32 += 32;
                         }
-                        sx += sub_dim;
+                    }) {
+                        panic!("compositor fused RGBA8 tile worker panicked at band index {idx}");
                     }
-                    sy += sub_dim;
+                } else {
+                    let dst_mutex = Mutex::new(out.as_mut_slice());
+                    let plan_ref = &plan;
+                    let dst_ref = &dst_mutex;
+                    let err_ref = &first_err;
+                    if let Err(idx) = p.parallel_for(total_tiles, |tile_idx| {
+                        let tx32 = (tile_idx % tiles_x) * 32;
+                        let ty32 = (tile_idx / tiles_x) * 32;
+                        let tw32 = (w - tx32).min(32);
+                        let th32 = (h - ty32).min(32);
+                        let mut f32_tile = [[0.0_f32; 4]; 16 * 16]; // 4,096 B in L1
+                        let mut u8_tile = [[0_u8; 4]; 32 * 32]; // 4,096 B in L1 (32x32 RGBA8)
+                        if let Err(err) = eval_fused_u8_tile(
+                            plan_ref,
+                            sub_dim,
+                            (tx32, ty32, tw32, th32),
+                            &mut f32_tile,
+                            &mut u8_tile,
+                        ) {
+                            record_first_err(err_ref, tile_idx, err);
+                            return;
+                        }
+                        let mut dst = dst_ref.lock().unwrap_or_else(PoisonError::into_inner);
+                        copy_tile_to_frame(
+                            &mut dst,
+                            w,
+                            tx32,
+                            ty32,
+                            tw32,
+                            th32,
+                            &u8_tile[..tw32 * th32],
+                        );
+                    }) {
+                        panic!("compositor fused RGBA8 tile worker panicked at tile index {idx}");
+                    }
                 }
-                for ly in 0..th32 {
-                    let dst_row = (ty32 + ly) * w + tx32;
-                    let src_row = ly * tw32;
-                    out[dst_row..dst_row + tw32].copy_from_slice(&u8_tile[src_row..src_row + tw32]);
+                if let Some((_, err)) = first_err
+                    .into_inner()
+                    .unwrap_or_else(PoisonError::into_inner)
+                {
+                    return Err(err);
                 }
-                tx32 += 32;
             }
-            ty32 += 32;
+            _ => {
+                let mut f32_tile = [[0.0_f32; 4]; 16 * 16]; // 4,096 B in L1
+                let mut u8_tile = [[0_u8; 4]; 32 * 32]; // 4,096 B in L1 (32x32 RGBA8)
+                let mut ty32 = 0;
+                while ty32 < h {
+                    let th32 = (h - ty32).min(32);
+                    let mut tx32 = 0;
+                    while tx32 < w {
+                        let tw32 = (w - tx32).min(32);
+                        eval_fused_u8_tile(
+                            &plan,
+                            sub_dim,
+                            (tx32, ty32, tw32, th32),
+                            &mut f32_tile,
+                            &mut u8_tile,
+                        )?;
+                        copy_tile_to_frame(
+                            &mut out,
+                            w,
+                            tx32,
+                            ty32,
+                            tw32,
+                            th32,
+                            &u8_tile[..tw32 * th32],
+                        );
+                        tx32 += 32;
+                    }
+                    ty32 += 32;
+                }
+            }
         }
         Ok((w, h, out))
     }
@@ -951,13 +1157,13 @@ impl<'a> FusedPlan<'a> {
                 self.eval_tile_into(*fg, fx_min, fy_min, fw, fh, &mut fg_tile[..fw * fh])?;
 
                 let mut x_taps = [(false, 0usize, 0usize, 0.0_f32); 16];
-                for lx in 0..tw {
+                for (lx, tap) in x_taps.iter_mut().enumerate().take(tw) {
                     let sx = (x0 + lx) as f64 - *dx;
                     if (-0.5..=hi_x).contains(&sx) {
                         let fx = sx.clamp(0.0, max_x);
                         let px0 = fx.floor() as usize;
                         let px1 = (px0 + 1).min(w - 1);
-                        x_taps[lx] = (true, px0 - fx_min, px1 - fx_min, (fx - px0 as f64) as f32);
+                        *tap = (true, px0 - fx_min, px1 - fx_min, (fx - px0 as f64) as f32);
                     }
                 }
 
@@ -1078,6 +1284,71 @@ fn apply_point_op_tile(op: &PointOp, out: &mut [[f32; 4]]) {
             }
         }
     }
+}
+
+#[inline]
+fn copy_tile_to_frame<T: Copy>(
+    dst: &mut [T],
+    frame_w: usize,
+    tx: usize,
+    ty: usize,
+    tw: usize,
+    th: usize,
+    tile: &[T],
+) {
+    for ly in 0..th {
+        let dst_row = (ty + ly) * frame_w + tx;
+        let src_row = ly * tw;
+        dst[dst_row..dst_row + tw].copy_from_slice(&tile[src_row..src_row + tw]);
+    }
+}
+
+fn record_first_err(slot: &Mutex<Option<(usize, GraphError)>>, idx: usize, err: GraphError) {
+    let mut g = slot.lock().unwrap_or_else(PoisonError::into_inner);
+    if g.as_ref().is_none_or(|(prev, _)| idx < *prev) {
+        *g = Some((idx, err));
+    }
+}
+
+fn eval_fused_u8_tile(
+    plan: &FusedPlan<'_>,
+    sub_dim: usize,
+    (tx32, ty32, tw32, th32): (usize, usize, usize, usize),
+    f32_tile: &mut [[f32; 4]; 16 * 16],
+    u8_tile: &mut [[u8; 4]; 32 * 32],
+) -> Result<(), GraphError> {
+    let mut sy = 0;
+    while sy < th32 {
+        let sh = (th32 - sy).min(sub_dim);
+        let mut sx = 0;
+        while sx < tw32 {
+            let sw = (tw32 - sx).min(sub_dim);
+            plan.eval_tile_into(
+                plan.root_idx,
+                tx32 + sx,
+                ty32 + sy,
+                sw,
+                sh,
+                &mut f32_tile[..sw * sh],
+            )?;
+            for ly in 0..sh {
+                let src_row = ly * sw;
+                let dst_row = (sy + ly) * tw32 + sx;
+                for lx in 0..sw {
+                    let p = f32_tile[src_row + lx];
+                    u8_tile[dst_row + lx] = [
+                        (p[0].clamp(0.0, 1.0) * 255.0).round() as u8,
+                        (p[1].clamp(0.0, 1.0) * 255.0).round() as u8,
+                        (p[2].clamp(0.0, 1.0) * 255.0).round() as u8,
+                        (p[3].clamp(0.0, 1.0) * 255.0).round() as u8,
+                    ];
+                }
+            }
+            sx += sub_dim;
+        }
+        sy += sub_dim;
+    }
+    Ok(())
 }
 
 fn check_cycle(
