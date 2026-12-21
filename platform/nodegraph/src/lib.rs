@@ -22,6 +22,8 @@ pub mod kind;
 #[forbid(unsafe_code)]
 pub mod kinds;
 #[forbid(unsafe_code)]
+pub mod linked;
+#[forbid(unsafe_code)]
 pub mod subgraph;
 #[forbid(unsafe_code)]
 pub mod value;
