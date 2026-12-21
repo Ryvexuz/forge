@@ -31,7 +31,13 @@ struct Scratch(PathBuf);
 
 impl Scratch {
     fn new(tag: &str) -> Self {
-        let base = fs::canonicalize(std::env::temp_dir()).unwrap_or_else(|_| std::env::temp_dir());
+        // `fs::canonicalize` returns a `\\?\` verbatim path on Windows, where
+        // `/` is not a separator; keep the plain temp dir there.
+        let base = if cfg!(windows) {
+            std::env::temp_dir()
+        } else {
+            fs::canonicalize(std::env::temp_dir()).unwrap_or_else(|_| std::env::temp_dir())
+        };
         let stamp = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
@@ -60,6 +66,14 @@ impl Drop for Scratch {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
     }
+}
+
+/// `root` joined with the `/`-separated relative path `rel` one segment at a
+/// time, so the result uses native separators on every platform.
+fn artifact(root: &Path, rel: &str) -> PathBuf {
+    rel.split('/')
+        .filter(|s| !s.is_empty())
+        .fold(root.to_path_buf(), |p, s| p.join(s))
 }
 
 fn run_studio(dir: &Scratch, args: &[&str]) -> Output {
@@ -304,12 +318,12 @@ project_save
     assert_eq!(field(nle, "edl"), "media/cut/cut.edl", "{nle}");
     let lufs: f64 = field(nle, "lufs").parse().unwrap();
     assert!((lufs + 20.0).abs() <= 0.1, "{nle}");
-    let edl = read_text(&artifacts.join(field(nle, "edl")));
+    let edl = read_text(&artifact(&artifacts, field(nle, "edl")));
     assert!(edl.contains("TITLE:"), "{edl}");
     assert!(field(nle, "events").parse::<usize>().unwrap() >= 3, "{nle}");
-    assert_wav(&artifacts.join(field(nle, "mix")));
-    png_size(&artifacts.join(field(nle, "poster")));
-    let delivery = json(&artifacts.join(field(nle, "manifest")));
+    assert_wav(&artifact(&artifacts, field(nle, "mix")));
+    png_size(&artifact(&artifacts, field(nle, "poster")));
+    let delivery = json(&artifact(&artifacts, field(nle, "manifest")));
     assert_eq!(
         delivery.get("schema").and_then(|v| v.as_str()),
         Some("forge.nle.delivery_manifest.v1")
@@ -322,10 +336,10 @@ project_save
         "cad://fem_bridge/bracket/bracket.cad_part.txt"
     );
     assert!(field(fem, "tets").parse::<usize>().unwrap() > 0, "{fem}");
-    let (header, rows) = csv_rows(&artifacts.join(field(fem, "csv")));
+    let (header, rows) = csv_rows(&artifact(&artifacts, field(fem, "csv")));
     assert!(rows > 0, "{header}");
-    png_size(&artifacts.join(field(fem, "heatmap")));
-    json(&artifacts.join(field(fem, "report")));
+    png_size(&artifact(&artifacts, field(fem, "heatmap")));
+    json(&artifact(&artifacts, field(fem, "report")));
 
     // DCC LOD chain: OBJ levels, metrics CSV, preview PNG, manifest JSON.
     let lod = query(&out, "dcc_lod_chain");
@@ -338,50 +352,56 @@ project_save
         field(lod, "lods").parse::<usize>().unwrap()
     );
     assert!(triangles.windows(2).all(|w| w[1] < w[0]), "{lod}");
-    let obj = read_text(&artifacts.join(field(lod, "lod0")));
+    let obj = read_text(&artifact(&artifacts, field(lod, "lod0")));
     assert!(
         obj.lines().any(|l| l.starts_with("f ")),
         "lod0 has no faces"
     );
-    let (_, metric_rows) = csv_rows(&artifacts.join(field(lod, "metrics")));
+    let (_, metric_rows) = csv_rows(&artifact(&artifacts, field(lod, "metrics")));
     assert_eq!(metric_rows, triangles.len());
-    png_size(&artifacts.join(field(lod, "preview")));
-    json(&artifacts.join(field(lod, "manifest")));
+    png_size(&artifact(&artifacts, field(lod, "preview")));
+    json(&artifact(&artifacts, field(lod, "manifest")));
 
     // Sim matrix sweep: CSV per step, SVG and PNG plots, JSON report.
     let sweep = query(&out, "sim_matrix_sweep");
     assert_eq!(field(sweep, "steps"), "5", "{sweep}");
     assert_eq!(field(sweep, "converged"), "true", "{sweep}");
-    assert_eq!(csv_rows(&artifacts.join(field(sweep, "csv"))).1, 5);
-    assert!(read_text(&artifacts.join(field(sweep, "plot_svg"))).contains("<svg"));
-    png_size(&artifacts.join(field(sweep, "plot_png")));
-    json(&artifacts.join(field(sweep, "report")));
+    assert_eq!(csv_rows(&artifact(&artifacts, field(sweep, "csv"))).1, 5);
+    assert!(read_text(&artifact(&artifacts, field(sweep, "plot_svg"))).contains("<svg"));
+    png_size(&artifact(&artifacts, field(sweep, "plot_png")));
+    json(&artifact(&artifacts, field(sweep, "report")));
 
     // Crash telemetry: CSV, pulse plot, report with bit-exact replay.
     let crash = queries(&out, "sim_crash_telemetry")[0];
     assert_eq!(field(crash, "bit_exact"), "true", "{crash}");
     let samples: usize = field(crash, "samples").parse().unwrap();
     assert_eq!(
-        csv_rows(&artifacts.join(field(crash, "telemetry"))).1,
+        csv_rows(&artifact(&artifacts, field(crash, "telemetry"))).1,
         samples
     );
-    png_size(&artifacts.join(field(crash, "plot")));
-    json(&artifacts.join(field(crash, "report")));
+    png_size(&artifact(&artifacts, field(crash, "plot")));
+    json(&artifact(&artifacts, field(crash, "report")));
 
     // Color proof sheet: PNG, SVG overlay, audit CSV, compliance JSON.
     let sheet = queries(&out, "image_color_sheet")[0];
     let swatches: usize = field(sheet, "swatches").parse().unwrap();
-    assert_eq!(png_size(&artifacts.join(field(sheet, "png"))), (320, 224));
-    assert!(read_text(&artifacts.join(field(sheet, "svg"))).contains("<svg"));
-    assert_eq!(csv_rows(&artifacts.join(field(sheet, "csv"))).1, swatches);
-    json(&artifacts.join(field(sheet, "report")));
+    assert_eq!(
+        png_size(&artifact(&artifacts, field(sheet, "png"))),
+        (320, 224)
+    );
+    assert!(read_text(&artifact(&artifacts, field(sheet, "svg"))).contains("<svg"));
+    assert_eq!(
+        csv_rows(&artifact(&artifacts, field(sheet, "csv"))).1,
+        swatches
+    );
+    json(&artifact(&artifacts, field(sheet, "report")));
 
     // Audio spectral master: WAV, band CSV, spectrogram PNG, diagnostics JSON.
     let audio = query(&out, "audio_spectral");
-    assert_wav(&artifacts.join(field(audio, "wav")));
-    assert!(csv_rows(&artifacts.join(field(audio, "bands"))).1 > 0);
-    png_size(&artifacts.join(field(audio, "spectrogram")));
-    let diag = json(&artifacts.join(field(audio, "report")));
+    assert_wav(&artifact(&artifacts, field(audio, "wav")));
+    assert!(csv_rows(&artifact(&artifacts, field(audio, "bands"))).1 > 0);
+    png_size(&artifact(&artifacts, field(audio, "spectrogram")));
+    let diag = json(&artifact(&artifacts, field(audio, "report")));
     assert_eq!(
         diag.get("schema").and_then(|v| v.as_str()),
         Some("forge.audio.spectral_diagnostics.v1")
@@ -391,13 +411,13 @@ project_save
     // and sweep.json; `.bs` scripts are not indexed): SARIF, hotspots, summary.
     let dev = query(&out, "dev_diagnostics");
     assert_eq!(field(dev, "files"), "3", "{dev}");
-    let sarif = json(&artifacts.join(field(dev, "sarif")));
+    let sarif = json(&artifact(&artifacts, field(dev, "sarif")));
     assert_eq!(sarif.get("version").and_then(|v| v.as_str()), Some("2.1.0"));
     let findings = field(dev, "warnings").parse::<usize>().unwrap()
         + field(dev, "notes").parse::<usize>().unwrap();
     assert!(findings > 0, "trailing space and TODO not reported: {dev}");
-    assert!(csv_rows(&artifacts.join(field(dev, "hotspots"))).1 > 0);
-    json(&artifacts.join(field(dev, "summary")));
+    assert!(csv_rows(&artifact(&artifacts, field(dev, "hotspots"))).1 > 0);
+    json(&artifact(&artifacts, field(dev, "summary")));
 
     // Schedule: 2 speeds x 2 steps in 2 waves; 2 x 4 artifacts verified.
     let sched = query(&out, "workflow_schedule");
@@ -409,20 +429,23 @@ project_save
     assert_eq!(field(sched, "verified"), "8", "{sched}");
     assert!(field(sched, "artifact_bytes").parse::<u64>().unwrap() > 4096);
     assert_eq!(field(sched, "schedule_sha256").len(), 64);
-    let plan = json(&artifacts.join(field(sched, "plan")));
+    let plan = json(&artifact(&artifacts, field(sched, "plan")));
     assert_eq!(
         plan.get("schema").and_then(|v| v.as_str()),
         Some("forge.workflow-schedule-plan.v1")
     );
     for speed in ["10", "14"] {
-        let crash_dir = artifacts.join(format!("crash/crash_{speed}"));
+        let crash_dir = artifact(&artifacts, &format!("crash/crash_{speed}"));
         assert!(crash_dir.join("telemetry.csv").is_file(), "{speed}");
-        png_size(&artifacts.join(format!("image/proof_{speed}/proof_sheet.png")));
+        png_size(&artifact(
+            &artifacts,
+            &format!("image/proof_{speed}/proof_sheet.png"),
+        ));
     }
     // The two speeds produce different telemetry.
     assert_ne!(
-        fs::read(artifacts.join("crash/crash_10/telemetry.csv")).unwrap(),
-        fs::read(artifacts.join("crash/crash_14/telemetry.csv")).unwrap()
+        fs::read(artifact(&artifacts, "crash/crash_10/telemetry.csv")).unwrap(),
+        fs::read(artifact(&artifacts, "crash/crash_14/telemetry.csv")).unwrap()
     );
     let crash_replies = queries(&out, "sim_crash_telemetry");
     assert_eq!(crash_replies.len(), 3, "one direct run and two scheduled");
@@ -454,7 +477,7 @@ project_save
     assert_eq!(field(report, "outcome"), "planned", "{report}");
     assert_eq!(field(report, "journal"), "false");
 
-    let report_json = json(&artifacts.join("reports/chain.report.json"));
+    let report_json = json(&artifact(&artifacts, "reports/chain.report.json"));
     assert_eq!(
         report_json.get("schema").and_then(|v| v.as_str()),
         Some("forge.workflow-report.v1")
@@ -463,16 +486,16 @@ project_save
         report_json.get("workflow_name").and_then(|v| v.as_str()),
         Some("iw7 chain")
     );
-    let md = read_text(&artifacts.join(field(first_report, "md")));
+    let md = read_text(&artifact(&artifacts, field(first_report, "md")));
     assert!(md.starts_with('#'), "{md}");
     assert!(md.contains("fem") && md.contains("proof"), "{md}");
-    let dot = read_text(&artifacts.join(field(first_report, "dot")));
+    let dot = read_text(&artifact(&artifacts, field(first_report, "dot")));
     assert!(dot.starts_with("digraph"), "{dot}");
     assert!(
         dot.contains("\"fem\"") && dot.contains("\"proof\""),
         "{dot}"
     );
-    assert!(artifacts.join("reports/plan.report.dot").is_file());
+    assert!(artifact(&artifacts, "reports/plan.report.dot").is_file());
 
     // ---- Refusals: nested workflows, failed policies, unsafe input.
     let mut nested = sweep_steps();
@@ -591,8 +614,8 @@ project_save
     assert!(!dir.path("nested.run.json").exists());
     // The failed policy stopped the schedule after its first wave; the
     // unsafe policy was refused before any step ran.
-    assert!(artifacts.join("crash/crash_11/telemetry.csv").is_file());
-    assert!(!artifacts.join("image/proof_11").exists());
-    assert!(!artifacts.join("crash/crash_12").exists());
+    assert!(artifact(&artifacts, "crash/crash_11/telemetry.csv").is_file());
+    assert!(!artifact(&artifacts, "image/proof_11").exists());
+    assert!(!artifact(&artifacts, "crash/crash_12").exists());
     assert!(!dir.path("evil.report.json").exists());
 }
