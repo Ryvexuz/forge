@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use asset_db::{AssetDb, AssetKind, sha256_hex};
+use asset_db::{AssetDb, AssetKind, ProvenanceRecord, sha256_hex};
 use mediaio::limits::DecodeLimits;
 use mediaio::png::{PngColorType, decode_png_raw};
 use sim_matrix_sweep_bridge::{
@@ -684,4 +684,122 @@ fn rejects_invalid_parameters_scripts_and_non_finite_outputs() {
     // Zero artifacts written and empty AssetDb after all rejections.
     assert_eq!(fs::read_dir(dir.path()).expect("read dir").count(), 0);
     assert_eq!(db.asset_count(), 0);
+}
+
+#[test]
+fn rollback_preserves_existing_asset_ids_external_edges_and_payloads_on_cycle() {
+    let dir = TempDir::new("rollback_cycle");
+    let mut db = AssetDb::new();
+    let spec = dsp_sweep_spec("cycle_study");
+    let prefix = study_uri_prefix(&spec.study_name);
+
+    let csv_uri = format!("{prefix}/sweep.csv");
+    let svg_uri = format!("{prefix}/plot.svg");
+    let png_uri = format!("{prefix}/plot.png");
+    let json_uri = format!("{prefix}/report.json");
+
+    let csv_payload = b"old,csv\n1,2\n".to_vec();
+    let svg_payload = b"<svg>old</svg>".to_vec();
+    let png_payload = b"old-png-bytes".to_vec();
+    let json_payload = br#"{"old":true}"#.to_vec();
+
+    let mut csv_meta = BTreeMap::new();
+    csv_meta.insert("origin".to_string(), "preexisting_csv".to_string());
+    let mut svg_meta = BTreeMap::new();
+    svg_meta.insert("origin".to_string(), "preexisting_svg".to_string());
+    let mut png_meta = BTreeMap::new();
+    png_meta.insert("origin".to_string(), "preexisting_png".to_string());
+    let mut json_meta = BTreeMap::new();
+    json_meta.insert("origin".to_string(), "preexisting_json".to_string());
+
+    let csv_id = db.upsert(
+        csv_uri.clone(),
+        AssetKind::Generic,
+        csv_payload.clone(),
+        csv_meta.clone(),
+    );
+    let svg_id = db.upsert(
+        svg_uri.clone(),
+        AssetKind::Generic,
+        svg_payload.clone(),
+        svg_meta.clone(),
+    );
+    let png_id = db.upsert(
+        png_uri.clone(),
+        AssetKind::Texture,
+        png_payload.clone(),
+        png_meta.clone(),
+    );
+    let json_id = db.upsert(
+        json_uri.clone(),
+        AssetKind::Generic,
+        json_payload.clone(),
+        json_meta.clone(),
+    );
+
+    let csv_prov = ProvenanceRecord::new(
+        "test-tool",
+        "1.0",
+        "seed-csv",
+        vec![sha256_hex(b"parent")],
+        BTreeMap::from([("keep".to_string(), "yes".to_string())]),
+    );
+    db.set_provenance(csv_id, csv_prov.clone())
+        .expect("set provenance");
+
+    let ext_id = db.upsert(
+        "sim://external/consumer",
+        AssetKind::Generic,
+        b"external".to_vec(),
+        BTreeMap::new(),
+    );
+    // External edge into csv, plus a reverse edge that triggers CycleDetected
+    // on json -> csv after earlier edges (svg->csv, png->svg, png->csv) were added.
+    db.add_dependency(ext_id, csv_id)
+        .expect("add external edge");
+    db.add_dependency(csv_id, json_id)
+        .expect("add reverse edge");
+
+    let err = run_sim_matrix_sweep_bridge(&spec, dir.path(), &mut db)
+        .expect_err("reverse edge must trigger CycleDetected");
+    assert!(
+        matches!(err, SimMatrixSweepError::AssetDb(ref msg) if msg.contains("CycleDetected") || msg.to_lowercase().contains("cycle")),
+        "expected CycleDetected error, got {err:?}"
+    );
+
+    // Existing AssetIds, kinds, payloads, metadata, and provenance must be preserved.
+    let csv_after = db.get_by_uri(&csv_uri).expect("csv still registered");
+    assert_eq!(csv_after.id, csv_id);
+    assert_eq!(csv_after.kind, AssetKind::Generic);
+    assert_eq!(csv_after.payload.as_slice(), csv_payload.as_slice());
+    assert_eq!(csv_after.metadata, csv_meta);
+    assert_eq!(db.provenance(csv_id), Some(&csv_prov));
+
+    let svg_after = db.get_by_uri(&svg_uri).expect("svg still registered");
+    assert_eq!(svg_after.id, svg_id);
+    assert_eq!(svg_after.kind, AssetKind::Generic);
+    assert_eq!(svg_after.payload.as_slice(), svg_payload.as_slice());
+    assert_eq!(svg_after.metadata, svg_meta);
+
+    let png_after = db.get_by_uri(&png_uri).expect("png still registered");
+    assert_eq!(png_after.id, png_id);
+    assert_eq!(png_after.kind, AssetKind::Texture);
+    assert_eq!(png_after.payload.as_slice(), png_payload.as_slice());
+    assert_eq!(png_after.metadata, png_meta);
+
+    let json_after = db.get_by_uri(&json_uri).expect("json still registered");
+    assert_eq!(json_after.id, json_id);
+    assert_eq!(json_after.kind, AssetKind::Generic);
+    assert_eq!(json_after.payload.as_slice(), json_payload.as_slice());
+    assert_eq!(json_after.metadata, json_meta);
+
+    // External edge and pre-existing reverse edge must be preserved; newly added edges rolled back.
+    assert_eq!(db.dependencies(ext_id), vec![csv_id]);
+    assert_eq!(db.dependencies(csv_id), vec![json_id]);
+    assert_eq!(db.dependents(csv_id), vec![ext_id]);
+    assert!(db.dependencies(svg_id).is_empty());
+    assert!(db.dependencies(png_id).is_empty());
+    assert!(db.dependencies(json_id).is_empty());
+    assert_eq!(db.asset_count(), 5);
+    assert_eq!(fs::read_dir(dir.path()).expect("read dir").count(), 0);
 }

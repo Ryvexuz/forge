@@ -1515,13 +1515,19 @@ struct DbRecordSnapshot {
     previous: Option<(AssetKind, Vec<u8>, BTreeMap<String, String>)>,
 }
 
-fn rollback_db_entries(db: &mut AssetDb, uris: &[&str], snapshots: Vec<DbRecordSnapshot>) {
-    for uri in uris {
-        let _ = db.remove_by_uri(uri);
+fn rollback_db_entries(
+    db: &mut AssetDb,
+    snapshots: Vec<DbRecordSnapshot>,
+    added_edges: &[(AssetId, AssetId)],
+) {
+    for &(dep, on) in added_edges {
+        let _ = db.remove_dependency(dep, on);
     }
     for snap in snapshots {
         if let Some((kind, payload, metadata)) = snap.previous {
             db.upsert(snap.uri, kind, payload, metadata);
+        } else {
+            let _ = db.remove_by_uri(&snap.uri);
         }
     }
 }
@@ -1664,15 +1670,28 @@ pub fn run_sim_matrix_sweep_bridge(
     );
 
     // Dependency edges: svg <- csv, png <- svg & csv, json <- csv & svg & png.
-    let edge_res = db
-        .add_dependency(svg_id, csv_id)
-        .and_then(|_| db.add_dependency(png_id, svg_id))
-        .and_then(|_| db.add_dependency(png_id, csv_id))
-        .and_then(|_| db.add_dependency(json_id, csv_id))
-        .and_then(|_| db.add_dependency(json_id, svg_id))
-        .and_then(|_| db.add_dependency(json_id, png_id));
-    if let Err(err) = edge_res {
-        rollback_db_entries(db, &all_uris, previous_records);
+    let edges = [
+        (svg_id, csv_id),
+        (png_id, svg_id),
+        (png_id, csv_id),
+        (json_id, csv_id),
+        (json_id, svg_id),
+        (json_id, png_id),
+    ];
+    let mut added_edges = Vec::with_capacity(edges.len());
+    let mut edge_err = None;
+    for (dep, on) in edges {
+        let already_present = db.dependencies(dep).contains(&on);
+        if let Err(err) = db.add_dependency(dep, on) {
+            edge_err = Some(err);
+            break;
+        }
+        if !already_present {
+            added_edges.push((dep, on));
+        }
+    }
+    if let Some(err) = edge_err {
+        rollback_db_entries(db, previous_records, &added_edges);
         return Err(SimMatrixSweepError::AssetDb(err.to_string()));
     }
 
