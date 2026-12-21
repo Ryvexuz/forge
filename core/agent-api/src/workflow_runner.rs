@@ -386,6 +386,7 @@ impl WorkflowRunner {
         F: FnMut(&WorkflowStep) -> Result<StepExecutionOutput, String>,
     {
         manifest.validate()?;
+        validate_manifest_journal_fields(manifest)?;
         if let Some(prev) = previous {
             prev.validate()?;
         }
@@ -444,8 +445,10 @@ impl WorkflowRunner {
                 let mut sorted = blocked;
                 sorted.sort_unstable();
                 record.status = StepStatus::Skipped;
-                record.summary =
-                    format!("upstream step(s) did not complete: {}", sorted.join(", "));
+                record.summary = sanitize_summary(&format!(
+                    "upstream step(s) did not complete: {}",
+                    sorted.join(", ")
+                ));
             } else if stopped {
                 record.summary = "not run: workflow stopped after a failure".to_owned();
             } else {
@@ -495,6 +498,47 @@ impl WorkflowRunner {
         journal.validate()?;
         Ok(journal)
     }
+}
+
+/// Enforces, before any step runs, the journal invariants that derive from the manifest alone:
+/// the workflow name and every step's id and verb must be storable in a valid journal.
+fn validate_manifest_journal_fields(manifest: &WorkflowManifest) -> Result<(), WorkflowRunError> {
+    validate_workflow_name(&manifest.name)?;
+    if manifest.steps.is_empty() {
+        return Err(invalid("steps", "must not be empty"));
+    }
+    if manifest.steps.len() > MAX_WORKFLOW_STEPS {
+        return Err(invalid(
+            "steps",
+            format!(
+                "{} steps exceed the limit of {MAX_WORKFLOW_STEPS}",
+                manifest.steps.len()
+            ),
+        ));
+    }
+    for step in &manifest.steps {
+        let ctx = format!("step '{}'", step.id);
+        if !validate_step_id(&step.id) {
+            return Err(invalid(&ctx, format!("invalid step id {:?}", step.id)));
+        }
+        if !validate_verb(&step.verb) {
+            return Err(invalid(
+                &ctx,
+                format!("verb must be a safe identifier of at most {MAX_TEXT_BYTES} bytes"),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_workflow_name(name: &str) -> Result<(), WorkflowRunError> {
+    if name.trim().is_empty() || name.len() > MAX_TEXT_BYTES || name.chars().any(char::is_control) {
+        return Err(invalid(
+            "workflow_name",
+            format!("must be 1-{MAX_TEXT_BYTES} bytes without control characters"),
+        ));
+    }
+    Ok(())
 }
 
 type CheckedOutput = (String, BTreeMap<String, String>, u64);
@@ -596,16 +640,7 @@ impl WorkflowRunJournal {
         if self.schema != WORKFLOW_RUN_SCHEMA {
             return Err(WorkflowRunError::WrongSchema(self.schema.clone()));
         }
-        let name = &self.workflow_name;
-        if name.trim().is_empty()
-            || name.len() > MAX_TEXT_BYTES
-            || name.chars().any(char::is_control)
-        {
-            return Err(invalid(
-                "workflow_name",
-                format!("must be 1-{MAX_TEXT_BYTES} bytes without control characters"),
-            ));
-        }
+        validate_workflow_name(&self.workflow_name)?;
         if !is_sha256_hex(&self.manifest_sha256) {
             return Err(invalid(
                 "manifest_sha256",

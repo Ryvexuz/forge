@@ -473,6 +473,100 @@ fn invalid_previous_journal_is_refused_before_executing() {
     assert!(matches!(err, WorkflowRunError::Invalid { .. }), "{err}");
 }
 
+#[test]
+fn oversized_name_or_verb_is_refused_before_executing() {
+    let long = "x".repeat(1025);
+
+    let mut m = pipeline();
+    m.name = format!("pipeline {long}");
+    m.validate()
+        .expect("manifest validation has no name length limit");
+    let mut calls = 0usize;
+    let err = WorkflowRunner::new()
+        .execute_with(&m, None, |s| {
+            calls += 1;
+            Ok(ok_output(s))
+        })
+        .unwrap_err();
+    assert_eq!(calls, 0, "executor ran for an oversized workflow name");
+    assert!(
+        matches!(&err, WorkflowRunError::Invalid { context, .. } if context == "workflow_name"),
+        "{err}"
+    );
+
+    let mut m = pipeline();
+    m.steps[2].verb = format!("sim_{long}");
+    m.validate()
+        .expect("manifest validation has no verb length limit");
+    let mut calls = 0usize;
+    let err = WorkflowRunner::new()
+        .execute_with(&m, None, |s| {
+            calls += 1;
+            Ok(ok_output(s))
+        })
+        .unwrap_err();
+    assert_eq!(calls, 0, "executor ran for an oversized verb");
+    assert!(
+        matches!(&err, WorkflowRunError::Invalid { context, .. } if context == "step 'sim'"),
+        "{err}"
+    );
+
+    // Exactly at the limit is accepted and runs every step.
+    let mut m = pipeline();
+    m.name = "n".repeat(1024);
+    m.steps[2].verb = "s".repeat(1024);
+    let (journal, order) = run(&m, None, &[]);
+    assert_eq!(order.len(), m.steps.len());
+    journal
+        .validate()
+        .expect("journal at the text limits is valid");
+}
+
+#[test]
+fn skipped_summary_with_many_long_upstream_ids_is_bounded() {
+    // One failing root, 62 long-id steps skipped behind it, and a sink blocked by all 63.
+    let long_id = |i: usize| format!("{i:0>128}");
+    let mut steps = vec![step("root", StudioKind::Cad, "cad_box", &[], &[])];
+    let mut sink_deps = vec!["root".to_owned()];
+    for i in 0..62 {
+        let id = long_id(i);
+        steps.push(step(&id, StudioKind::Geo, "geo_terrain", &[], &["root"]));
+        sink_deps.push(id);
+    }
+    let sink_dep_refs: Vec<&str> = sink_deps.iter().map(String::as_str).collect();
+    steps.push(step(
+        "sink",
+        StudioKind::Media,
+        "media_render",
+        &[],
+        &sink_dep_refs,
+    ));
+    let m = WorkflowManifest {
+        schema: "forge.workflow.v1".to_owned(),
+        name: "wide fan-in".to_owned(),
+        description: None,
+        steps,
+    };
+    m.validate().expect("wide fan-in manifest is valid");
+
+    let (journal, order) = run(&m, None, &["root"]);
+    assert_eq!(order, vec!["root".to_owned()]);
+    assert_eq!(status(&journal, "root"), StepStatus::Failed);
+    assert_eq!(status(&journal, &long_id(0)), StepStatus::Skipped);
+    assert_eq!(status(&journal, "sink"), StepStatus::Skipped);
+    let sink = journal.step("sink").expect("sink recorded");
+    assert!(sink.summary.len() <= MAX_STEP_SUMMARY_BYTES);
+    assert!(
+        sink.summary
+            .starts_with("upstream step(s) did not complete: ")
+    );
+    journal
+        .validate()
+        .expect("journal with a long skipped summary is valid");
+    let text = journal.to_json().expect("journal serializes");
+    assert_eq!(WorkflowRunJournal::from_json_str(&text).unwrap(), journal);
+}
+
 fn journal_text() -> String {
     run(&pipeline(), None, &["sim"]).0.to_json().unwrap()
 }
