@@ -2,8 +2,7 @@
 //!
 //! Matches the frozen IW4-A provider configuration schema (`schema`, `active`, `fallback`,
 //! `providers`) using `agent_api::parse_json` and existing `agent_api::asset_gen::*` +
-//! `desktop_studio::asset_gen::*` public APIs.
-// IW4-wire: can reuse agent_api::asset_gen::config
+//! `crate::asset_gen::*` public APIs.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
@@ -224,7 +223,6 @@ impl fmt::Display for ProfileKind {
 }
 
 /// Single persisted provider profile entry matching the frozen IW4-A schema.
-// IW4-wire: can reuse agent_api::asset_gen::config::ProviderProfile
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProviderProfile {
     pub id: String,
@@ -683,7 +681,6 @@ impl ProviderProfile {
 ///
 /// Supports atomic sidecar file persistence (`asset_gen_profiles.json`), `StudioSessionData`
 /// project-doc embedding (`studio_docs`), and controller apply/capture.
-// IW4-wire: can reuse agent_api::asset_gen::config::AssetGenConfig
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AssetGenProfileStore {
     pub schema: u32,
@@ -1032,37 +1029,48 @@ impl AssetGenProfileStore {
         Ok(registry)
     }
 
-    /// Registers all configured providers, updates the fallback policy, and selects the active
-    /// provider on `controller`.
+    /// Replaces the provider registry of `controller` with exactly the configured providers,
+    /// updates the fallback policy, and selects the active provider (`offline` when `active` is
+    /// unset). Providers registered before the call are dropped, so a stale profile never
+    /// lingers after a project or config switch.
     ///
     /// Validates and constructs all providers before mutating `controller` so invalid configs fail
-    /// closed without partial mutation.
-    ///
-    /// // IW4-wire: `AssetGenStudioController` currently exposes `register_provider`,
-    /// // `select_provider`, and `set_fallback_policy`, but has no `unregister_provider`,
-    /// // `clear_active`, or `replace_registry` method. IW4-wire can add
-    /// // `AssetGenStudioController::replace_registry(&mut self, registry: AssetGenRegistry)`
-    /// // (and optionally store the active `AssetGenProfileStore` for lossless round-trips) so
-    /// // applying profiles removes stale providers and avoids eager per-registration health probes.
+    /// closed without partial mutation. Nothing is spawned or contacted while applying.
     pub fn apply_to_controller(
         &self,
-        controller: &mut desktop_studio::asset_gen::AssetGenStudioController,
+        controller: &mut crate::asset_gen::AssetGenStudioController,
     ) -> Result<(), AssetGenProfileError> {
-        let built = self.build_all_providers()?;
+        controller.replace_registry(self.build_controller_registry()?);
+        Ok(())
+    }
 
-        for provider in built {
-            controller.register_provider(provider);
+    /// The registry [`Self::apply_to_controller`] installs: [`Self::build_registry`] with the
+    /// `offline` provider selected when `active` is unset. Building it never spawns or contacts a
+    /// backend, so project loading can validate profiles before mutating any Studio state.
+    pub fn build_controller_registry(&self) -> Result<AssetGenRegistry, AssetGenProfileError> {
+        let mut registry = self.build_registry()?;
+        if self.active.is_none() {
+            registry.set_active(OFFLINE_PROVIDER_ID).map_err(|err| {
+                AssetGenProfileError::ProviderApply {
+                    message: err.to_string(),
+                }
+            })?;
         }
-        controller.set_fallback_policy(self.fallback);
+        Ok(registry)
+    }
 
-        let target_active = self.active.as_deref().unwrap_or(OFFLINE_PROVIDER_ID);
-        controller
-            .select_provider(target_active)
+    /// Converts a validated `agent_api` provider config (the file `forge-model serve --mcp
+    /// --asset-gen-config` reads) into a Studio profile store. Both use the same frozen schema;
+    /// the store re-validates the document with its own fail-closed rules.
+    pub fn from_agent_config(
+        config: &agent_api::asset_gen::config::AssetGenConfig,
+    ) -> Result<Self, AssetGenProfileError> {
+        let json = config
+            .to_json()
             .map_err(|err| AssetGenProfileError::ProviderApply {
                 message: err.to_string(),
             })?;
-
-        Ok(())
+        Self::from_json_str(&json)
     }
 
     /// Captures the currently registered providers, active selection, and fallback policy from
@@ -1071,11 +1079,9 @@ impl AssetGenProfileStore {
     /// Note: [`AssetGenProviderInfo`] does not expose subprocess `args`, `work_dir`, `timeout_ms`,
     /// or ComfyUI `workflow_templates`. Use [`Self::capture_from_controller_preserving`] when an
     /// existing profile store is available to retain those transport details.
-    // IW4-wire: if AssetGenStudioController stores its last-applied AssetGenProfileStore,
-    // capture_from_controller can read rich transport fields directly from it.
     #[must_use]
     pub fn capture_from_controller(
-        controller: &desktop_studio::asset_gen::AssetGenStudioController,
+        controller: &crate::asset_gen::AssetGenStudioController,
     ) -> Self {
         Self::capture_from_controller_preserving(controller, None)
     }
@@ -1085,7 +1091,7 @@ impl AssetGenProfileStore {
     /// profiles.
     #[must_use]
     pub fn capture_from_controller_preserving(
-        controller: &desktop_studio::asset_gen::AssetGenStudioController,
+        controller: &crate::asset_gen::AssetGenStudioController,
         previous: Option<&Self>,
     ) -> Self {
         let registry = controller.registry();

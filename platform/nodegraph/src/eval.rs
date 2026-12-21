@@ -100,7 +100,7 @@ impl IdIndexMap {
     fn rebuild(&mut self, ids: &[NodeId]) {
         self.sparse.clear();
         let n = ids.len();
-        let cap = (n.saturating_mul(4)).max(256).min(4_194_304);
+        let cap = n.saturating_mul(4).clamp(256, 4_194_304);
         let max_direct = ids
             .iter()
             .filter(|id| (id.0 as usize) < cap)
@@ -610,9 +610,10 @@ impl Evaluator {
 
     /// Creates an evaluator with Salsa value-hash early cutoff configured.
     pub fn with_early_cutoff(on: bool) -> Evaluator {
-        let mut ev = Self::default();
-        ev.early_cutoff = on;
-        ev
+        Self {
+            early_cutoff: on,
+            ..Self::default()
+        }
     }
 
     /// Enables or disables Salsa value-hash early cutoff (preserving stamps on identical outputs).
@@ -651,7 +652,7 @@ impl Evaluator {
         if self.pending_invalidations.is_empty() {
             return;
         }
-        let ids: Vec<NodeId> = self.pending_invalidations.drain(..).collect();
+        let ids: Vec<NodeId> = std::mem::take(&mut self.pending_invalidations);
         let mut roots = Vec::with_capacity(ids.len());
         for id in ids {
             if let Some(u) = self.soa.id_map.get(id) {

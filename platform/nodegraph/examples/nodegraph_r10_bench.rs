@@ -757,10 +757,15 @@ impl SparseOverlay {
     }
 }
 
+/// One shared 32-element leaf block of a [`PersistentHamt32`].
+type HamtLeaf = Arc<[f64; 32]>;
+/// One shared interior node of up to 32 leaves.
+type HamtMid = Arc<Vec<HamtLeaf>>;
+
 /// Persistent 32-way RRB/HAMT (`Arc` Copy-on-Write over 32-element leaf blocks)
 #[derive(Clone)]
 struct PersistentHamt32 {
-    root: Arc<Vec<Arc<Vec<Arc<[f64; 32]>>>>>,
+    root: Arc<Vec<HamtMid>>,
 }
 
 impl PersistentHamt32 {
@@ -1009,7 +1014,11 @@ fn build_layered_dag(target_nodes: usize, seed: u64) -> BenchDag {
             // Keep odd lanes strictly sensitive (add/max) so large value changes always reach sink,
             // while even lanes mix add/min/max/subtract.
             let kind = if i % 2 == 1 {
-                if (layer_idx + i) % 3 == 0 { "math.max" } else { "math.add" }
+                if (layer_idx + i).is_multiple_of(3) {
+                    "math.max"
+                } else {
+                    "math.add"
+                }
             } else {
                 match (layer_idx + i) % 4 {
                     0 => "math.add",

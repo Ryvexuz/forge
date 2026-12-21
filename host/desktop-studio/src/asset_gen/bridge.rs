@@ -16,8 +16,8 @@ use std::fs;
 use std::io::Read;
 use std::path::PathBuf;
 
+use crate::asset_gen::{AssetImportRecord, MAX_SAVED_ARTIFACT_BYTES, StudioImportTarget};
 use agent_api::asset_gen::{AssetGenArtifactKind, sha256_hex};
-use desktop_studio::asset_gen::{AssetImportRecord, MAX_SAVED_ARTIFACT_BYTES, StudioImportTarget};
 use foundation::json::{JsonValue, parse_json};
 use mediaio::limits::DecodeLimits;
 use mediaio::png::{DecodedPng, PngColorType, PngError, decode_png_raw};

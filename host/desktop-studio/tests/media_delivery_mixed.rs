@@ -1,21 +1,7 @@
-//! IW4-J: Mixed multi-track audio + 4K streaming delivery orchestration tests.
-//!
-//! Until IW4-wire declares `host/desktop-studio/src/media_delivery/mod.rs`,
-//! this integration test compiles `audio_mixdown`, `movie_sink`, `render_4k`,
-//! and `deliver` as sibling modules so `deliver.rs` uses `super::*` identically
-//! both here and once wired into `desktop_studio::media_delivery`.
+//! IW4-J: Mixed multi-track audio + 4K streaming delivery orchestration tests
+//! for `desktop_studio::media_delivery::{audio_mixdown, movie_sink, render_4k, deliver}`.
 
-#[allow(dead_code)]
-#[path = "../src/media_delivery/audio_mixdown.rs"]
-mod audio_mixdown;
-#[allow(dead_code)]
-#[path = "../src/media_delivery/movie_sink.rs"]
-mod movie_sink;
-#[allow(dead_code)]
-#[path = "../src/media_delivery/render_4k.rs"]
-mod render_4k;
-#[path = "../src/media_delivery/deliver.rs"]
-mod deliver;
+use desktop_studio::media_delivery::{audio_mixdown, deliver, movie_sink, render_4k};
 
 use audio_mixdown::{
     MixdownClipSpec, MixdownSpec, MixdownTrackSpec, VideoRate, aligned_sample_count,

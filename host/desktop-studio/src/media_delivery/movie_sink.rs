@@ -249,10 +249,9 @@ impl fmt::Debug for MovieSink {
 
 impl MovieSink {
     /// Stage a movie with the Studio's validated LGPL ffmpeg
-    /// (`desktop_studio::resolve_studio_ffmpeg`).
+    /// (`crate::resolve_studio_ffmpeg`).
     pub fn create(output: &Path, config: MovieSinkConfig) -> Result<Self, MovieSinkError> {
-        let ffmpeg =
-            desktop_studio::resolve_studio_ffmpeg().map_err(MovieSinkError::FfmpegUnavailable)?;
+        let ffmpeg = crate::resolve_studio_ffmpeg().map_err(MovieSinkError::FfmpegUnavailable)?;
         Self::create_with_ffmpeg(&ffmpeg, output, config)
     }
 

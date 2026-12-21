@@ -5,8 +5,7 @@
 
 mod scratch;
 
-#[path = "../src/asset_gen/bridge.rs"]
-mod asset_gen_bridge_under_test;
+use desktop_studio::asset_gen::bridge as asset_gen_bridge_under_test;
 
 use std::collections::BTreeMap;
 use std::fs;

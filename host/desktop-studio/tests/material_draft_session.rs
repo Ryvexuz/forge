@@ -1,8 +1,7 @@
-//! Tests for `src/material_graph_session.rs` (`capture_with_draft` / `restore_draft`)
-//! included via `#[path]` before `IW4-wire` declares the module in `lib.rs`.
+//! Tests for `desktop_studio::material_graph_session` (`capture_with_draft` /
+//! `restore_draft`).
 
-#[path = "../src/material_graph_session.rs"]
-mod material_graph_session_under_test;
+use desktop_studio::material_graph_session as material_graph_session_under_test;
 mod scratch;
 
 use asset_db::sha256_hex;

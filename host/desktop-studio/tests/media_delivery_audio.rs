@@ -1,5 +1,4 @@
-#[path = "../src/media_delivery/audio_mixdown.rs"]
-mod audio_mixdown_under_test;
+use desktop_studio::media_delivery::audio_mixdown as audio_mixdown_under_test;
 
 use audio_mixdown_under_test::{
     ClipTiming, DEFAULT_BLOCK_FRAMES, DEFAULT_SAMPLE_RATE, MAX_GAIN_DB, MIN_GAIN_DB,

@@ -1,7 +1,6 @@
 //! IW4-I: non-image graph kinds host adapter (math graphs, unsupported families).
 
-#[path = "../src/graph_kinds_host.rs"]
-mod graph_kinds_host_under_test;
+use desktop_studio::graph_kinds_host as graph_kinds_host_under_test;
 
 use graph_kinds_host_under_test::{
     GraphKindEntry, GraphKindsError, HostGraphKind, MATH_OUTPUT_PORT, MAX_BYTES, MAX_NODES,

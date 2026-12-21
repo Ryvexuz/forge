@@ -2,13 +2,17 @@
 //! libraries, and linked reusable subgraphs. A draft may be incomplete, but
 //! only a fully wired, validated graph can be assigned.
 use crate::{
-    DesktopStudioApp, ProceduralTextureGraph, modes_ui::resolve_scratch_file, session::SOURCE,
+    DesktopStudioApp, ProceduralTextureGraph,
+    graph_kinds_host::{MathGraph, registry_listing},
+    modes_ui::resolve_scratch_file,
+    session::{SOURCE, StudioSessionData},
 };
 use nodegraph::{
     document::GraphDocument,
     graph::{Graph, NodeId, Position},
     kind::KindRegistry,
     kinds::image,
+    linked::LinkedInstanceIndex,
     subgraph::{ASSET_PREFIX, AssetSource, SubgraphError},
     value::Value,
 };
@@ -25,6 +29,8 @@ const EMPTY: &str = "schema=1\nkind=graph\nnodes\nedges\n";
 pub(super) const MAX_NODES: usize = 64;
 pub(super) const MAX_BYTES: usize = 16 * 1024;
 const MAX_NAME_LEN: usize = 64;
+/// Project document holding the saved `math_graph_*` graph.
+pub(crate) const MATH_GRAPH_DOC: &str = "math_graph";
 
 thread_local! {
     static ACTIVE_LIBRARY_DIR: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
@@ -219,6 +225,21 @@ fn scalar(s: &str) -> Result<Value, String> {
         .filter(|f| (0.0..=1.0).contains(f))
         .map(Value::F64)
         .ok_or_else(|| "expected graph parameter in [0,1]".into())
+}
+
+fn slot(s: &str) -> Result<u8, String> {
+    s.parse::<u8>()
+        .ok()
+        .filter(|v| (1..=99).contains(v))
+        .ok_or_else(|| format!("invalid material slot {s} (expected 1..=99)"))
+}
+
+/// Phase 1 of a project load: parse and validate the saved math graph, if any.
+pub(crate) fn prepare_math_graph(data: &StudioSessionData) -> Result<Option<MathGraph>, String> {
+    data.studio_doc(MATH_GRAPH_DOC)
+        .map(MathGraph::open)
+        .transpose()
+        .map_err(|e| format!("project document '{MATH_GRAPH_DOC}' invalid: {e}"))
 }
 
 fn coord(s: &str) -> Result<f32, String> {
@@ -1145,6 +1166,82 @@ impl DesktopStudioApp {
             ["graph_library_dir", dir] => {
                 self.set_material_library_dir(Path::new(dir));
             }
+            ["graph_new", "kind=math"] => {
+                self.math_graph = Some(MathGraph::new().map_err(|e| e.to_string())?);
+            }
+            ["graph_kinds"] => {
+                let rows: Vec<String> = registry_listing()
+                    .into_iter()
+                    .map(|entry| match entry.message {
+                        None => format!("{}:{}", entry.kind.name(), entry.node_types.len()),
+                        Some(_) => format!("{}:unsupported", entry.kind.name()),
+                    })
+                    .collect();
+                return Ok(Some(rows.join(";")));
+            }
+            ["graph_linked_scan"] => {
+                let dir = self.sync_library_dir();
+                let doc = self
+                    .graph_draft
+                    .as_ref()
+                    .unwrap_or(&self.proc_graph.document);
+                let index =
+                    LinkedInstanceIndex::scan(doc.graph(), &LibraryAssetSource { dir: &dir })
+                        .map_err(|e| e.to_string())?;
+                let reply = format!(
+                    "instances={};assets={}",
+                    index.instance_count(),
+                    index.asset_count()
+                );
+                self.linked_baseline = Some(index);
+                return Ok(Some(reply));
+            }
+            ["graph_linked_stale"] => {
+                let dir = self.sync_library_dir();
+                let baseline = self
+                    .linked_baseline
+                    .as_ref()
+                    .ok_or("graph_linked_scan required first")?;
+                let report = baseline
+                    .detect_staleness(&LibraryAssetSource { dir: &dir })
+                    .map_err(|e| e.to_string())?;
+                if !report.is_stale() {
+                    return Ok(Some("stale=none".into()));
+                }
+                let nodes: Vec<String> = report
+                    .stale_node_ids()
+                    .iter()
+                    .map(|n| n.0.to_string())
+                    .collect();
+                return Ok(Some(format!(
+                    "stale={};nodes={}",
+                    report.stale_asset_paths().join(" "),
+                    nodes.join(" ")
+                )));
+            }
+            ["graph_group_unlink", node] => {
+                let created = self.graph_group_unlink(id(node)?)?;
+                let ids: Vec<String> = created.iter().map(|n| n.0.to_string()).collect();
+                return Ok(Some(ids.join(" ")));
+            }
+            ["graph_slot_save_linked", n, raw_ids @ ..] => {
+                let ids: Vec<NodeId> = raw_ids.iter().map(|s| id(s)).collect::<Result<_, _>>()?;
+                return self.save_linked_material_slot(slot(n)?, &ids).map(Some);
+            }
+            ["graph_slot_insert_linked", n] => {
+                return self
+                    .insert_linked_material_slot(slot(n)?, None)
+                    .map(|node| Some(node.0.to_string()));
+            }
+            ["graph_slot_insert_linked", n, x, y] => {
+                let pos = Position {
+                    x: coord(x)?,
+                    y: coord(y)?,
+                };
+                return self
+                    .insert_linked_material_slot(slot(n)?, Some(pos))
+                    .map(|node| Some(node.0.to_string()));
+            }
             ["graph_new"] => {
                 if self.graph_draft.is_some() {
                     return Err("assign or abort the existing draft".into());
@@ -1340,5 +1437,78 @@ impl DesktopStudioApp {
             }
         }
         Ok(None)
+    }
+}
+
+impl DesktopStudioApp {
+    /// `math_graph_*` verbs: a scalar `math.*` graph beside the image material graph.
+    /// The image draft and live material are never touched.
+    pub(crate) fn math_graph_script(&mut self, tokens: &[&str]) -> Result<Option<String>, String> {
+        let err = |e: crate::graph_kinds_host::GraphKindsError| e.to_string();
+        let num = |s: &str| -> Result<f64, String> {
+            s.parse::<f64>()
+                .ok()
+                .filter(|v| v.is_finite())
+                .ok_or_else(|| format!("invalid number {s}"))
+        };
+        match tokens {
+            ["math_graph_new"] => {
+                self.math_graph = Some(MathGraph::new().map_err(err)?);
+                return Ok(None);
+            }
+            ["math_graph_open"] => {
+                let text = self
+                    .project_doc(MATH_GRAPH_DOC)
+                    .ok_or("the project has no saved math graph")?;
+                self.math_graph = Some(MathGraph::open(&text).map_err(err)?);
+                return Ok(None);
+            }
+            ["math_graph_close"] => {
+                self.math_graph.take().ok_or("no math graph open")?;
+                return Ok(None);
+            }
+            _ => {}
+        }
+        let graph = self
+            .math_graph
+            .as_mut()
+            .ok_or("math_graph_new or graph_new kind=math required")?;
+        match tokens {
+            ["math_graph_add", kind, params @ ..] => {
+                let params: Vec<f64> = params.iter().map(|p| num(p)).collect::<Result<_, _>>()?;
+                let node = graph.add_node(kind, &params).map_err(err)?;
+                Ok(Some(node.0.to_string()))
+            }
+            ["math_graph_connect", from, to, port] => {
+                graph.connect(id(from)?, id(to)?, port).map_err(err)?;
+                Ok(None)
+            }
+            ["math_graph_set", node, param, value] => {
+                graph
+                    .set_param(id(node)?, param, num(value)?)
+                    .map_err(err)?;
+                Ok(None)
+            }
+            ["math_graph_export", name, node] => {
+                graph.export_output(name, id(node)?).map_err(err)?;
+                Ok(None)
+            }
+            ["math_graph_eval"] => {
+                let values = graph.evaluate().map_err(err)?;
+                let parts: Vec<String> = values.iter().map(|(k, v)| format!("{k}:{v}")).collect();
+                Ok(Some(parts.join(";")))
+            }
+            ["math_graph_save"] => {
+                graph.validate().map_err(err)?;
+                let text = graph.to_text().map_err(err)?;
+                self.set_project_doc(MATH_GRAPH_DOC, text)?;
+                Ok(Some(MATH_GRAPH_DOC.to_string()))
+            }
+            ["query", "math_graph"] => graph.to_text().map(Some).map_err(err),
+            _ => Err(format!(
+                "unsupported math graph command or arguments: {}",
+                tokens[0]
+            )),
+        }
     }
 }

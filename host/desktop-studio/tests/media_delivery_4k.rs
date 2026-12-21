@@ -1,14 +1,9 @@
 //! IW4-F: bounded-memory UHD streaming render into the staged LGPL ffmpeg
 //! movie sink, with chunked progress, cooperative cancel and atomic publish.
 
-// IW4-wire declares these in `media_delivery/mod.rs`; until then they compile
-// here. Entry points kept for IW4-J are not all exercised by this test.
-#[allow(dead_code)]
-#[path = "../src/media_delivery/movie_sink.rs"]
-mod movie_sink_under_test;
-#[allow(dead_code)]
-#[path = "../src/media_delivery/render_4k.rs"]
-mod render_4k_under_test;
+use desktop_studio::media_delivery::{
+    movie_sink as movie_sink_under_test, render_4k as render_4k_under_test,
+};
 
 use movie_sink_under_test::{
     MOVIE_STAGING_SUFFIX, MovieAudioCodec, MovieSink, MovieSinkConfig, MovieSinkError,

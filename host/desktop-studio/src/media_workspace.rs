@@ -241,6 +241,12 @@ impl<S: FrameSource + Clone + Send + 'static> MediaWorkspace<S> {
         &self.edit
     }
 
+    /// Frame source the edit's video clips decode from (cloned for delivery renders).
+    #[must_use]
+    pub fn source(&self) -> &S {
+        &self.source
+    }
+
     #[must_use]
     pub fn preview(&self) -> &StreamingPreview<S> {
         &self.preview

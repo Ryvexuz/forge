@@ -2,8 +2,7 @@
 
 mod scratch;
 
-#[path = "../src/asset_gen/profiles.rs"]
-mod asset_gen_profiles_under_test;
+use desktop_studio::asset_gen::profiles as asset_gen_profiles_under_test;
 
 use std::collections::BTreeMap;
 use std::fs;

@@ -2,14 +2,13 @@
 //! drafts inside the existing `BSSESSION 5\ndraft=` envelope (optionally wrapped
 //! by the `BSSESSION 6` studio-documents outer envelope).
 //!
-//! Kept free of `crate::` / `super::` imports so integration tests can include
-//! this module via `#[path = "../src/material_graph_session.rs"]` before
-//! `IW4-wire` declares it in `lib.rs`.
+//! Explicit saves (`save_session`, `project_save`, `project_save_as`) keep an
+//! open unassigned draft through [`capture_with_draft`]; reopening restores it.
 
 use std::path::Path;
 
+use crate::{ProceduralTextureGraph, StudioSessionData};
 use asset_db::sha256_hex;
-use desktop_studio::{ProceduralTextureGraph, StudioSessionData};
 use nodegraph::document::GraphDocument;
 
 /// Exact envelope markers shared with `session.rs`.

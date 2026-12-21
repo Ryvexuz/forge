@@ -283,7 +283,7 @@ pub struct DeliveryConfig {
     pub av_duration_tolerance_secs: f64,
     /// Relative phase weights for [`DeliveryProgress::overall_percent`].
     pub progress_weights: DeliveryProgressWeights,
-    /// Optional explicit `ffmpeg` binary (defaults to `desktop_studio::resolve_studio_ffmpeg`).
+    /// Optional explicit `ffmpeg` binary (defaults to `crate::resolve_studio_ffmpeg`).
     pub ffmpeg_path: Option<PathBuf>,
     /// Optional explicit `ffprobe` binary (defaults to sibling `ffprobe(.exe)` beside `ffmpeg`).
     pub ffprobe_path: Option<PathBuf>,
@@ -1179,8 +1179,7 @@ impl DeliveryJob {
                 }
                 p.clone()
             }
-            None => desktop_studio::resolve_studio_ffmpeg()
-                .map_err(DeliveryError::ToolUnavailable)?,
+            None => crate::resolve_studio_ffmpeg().map_err(DeliveryError::ToolUnavailable)?,
         };
         let ffprobe = match &self.config.ffprobe_path {
             Some(p) => {

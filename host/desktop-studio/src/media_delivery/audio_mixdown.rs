@@ -8,7 +8,7 @@
 //! Uses only exact integer/rational clock math:
 //! `aligned_sample_count(frames) = floor(frames * sample_rate * fps.den / fps.num)`.
 
-use desktop_studio::media_workspace::MediaWorkspace;
+use crate::media_workspace::MediaWorkspace;
 use nle::{
     AudioMixer, ClipId, Fade, FrameSource, MixClip, MixTrack, NleTimeline, StereoF32, TrackId,
     TrackKind,
