@@ -556,11 +556,31 @@ pub fn run_game_bundle_bridge(
         )));
     }
 
-    // 2. Build NavGrid + check reachability + compile GameRuntime PIE snapshot.
+    // 2. Build NavGrid + check reachability + compile GameRuntime snapshot at resolved world positions.
     let (nav, nav_summary) = build_and_verify_navgrid(spec, &resolved_entities)?;
-    let pie = editor.start_pie(nav);
-    let runtime_bundle_checksum = pie.runtime.state_checksum();
-    let runtime_bytes = pie.runtime.pack_portable_bundle();
+    let world_by_id: BTreeMap<u64, [f64; 3]> = resolved_entities
+        .iter()
+        .map(|ent| (ent.editor_node_id, ent.world_pos))
+        .collect();
+    let mut runtime = GameRuntime::new(nav);
+    for node in editor.nodes.values() {
+        let world_pos = *world_by_id.get(&node.id).ok_or_else(|| {
+            GameBundleError::InvalidHierarchy(format!(
+                "missing resolved world position for node {} ('{}')",
+                node.id, node.name
+            ))
+        })?;
+        runtime.spawn_entity(
+            node.name.clone(),
+            world_pos,
+            [0.0; 3],
+            node.mass_kg,
+            node.restitution,
+            node.asset_id,
+        );
+    }
+    let runtime_bundle_checksum = runtime.state_checksum();
+    let runtime_bytes = runtime.pack_portable_bundle();
     let unpacked_runtime = GameRuntime::unpack_portable_bundle(&runtime_bytes)
         .map_err(GameBundleError::RuntimeVerification)?;
     if unpacked_runtime.state_checksum() != runtime_bundle_checksum {

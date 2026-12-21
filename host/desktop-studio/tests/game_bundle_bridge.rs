@@ -310,6 +310,103 @@ fn hierarchy_world_transforms_resolve_in_level_and_manifest() {
 }
 
 #[test]
+fn runtime_bundle_spawns_entities_at_resolved_world_positions() {
+    let dir = TempDir::new("runtime_world_pos");
+    let mut db = AssetDb::new();
+
+    // Parent offset [10, 0, -5], rotated +90 deg around Y (x -> -z, z -> x), scaled [2, 1, 2].
+    let mut root = GameBundleEntitySpec::new("zone_root", LevelEntityKind::Prop, [10.0, 0.0, -5.0]);
+    root.rot_euler = [0.0, FRAC_PI_2, 0.0];
+    root.scale = [2.0, 1.0, 2.0];
+
+    // Child local [3, 1, 0] => world [10, 1, -11].
+    let mut spawn =
+        GameBundleEntitySpec::new("spawn_child", LevelEntityKind::PlayerSpawn, [3.0, 1.0, 0.0]);
+    spawn.parent_index = Some(0);
+
+    // Child local [-4, 1, 0] => world [10, 1, 3].
+    let mut crystal =
+        GameBundleEntitySpec::new("crystal_goal", LevelEntityKind::Crystal, [-4.0, 1.0, 0.0]);
+    crystal.parent_index = Some(0);
+
+    // Grandchild under spawn_child: local [0, 1, 2] => world [14, 2, -11].
+    let mut drone =
+        GameBundleEntitySpec::new("escort_drone", LevelEntityKind::PatrolDrone, [0.0, 1.0, 2.0]);
+    drone.parent_index = Some(1);
+
+    let spec = GameBundleSpec {
+        bundle_name: "rt_world_pos".into(),
+        biome: LevelBiome::Forest,
+        entities: vec![root, spawn, crystal, drone],
+        sculpt_stamps: Vec::new(),
+        nav_cols: 32,
+        nav_rows: 32,
+        nav_cell_m: 3.0,
+        blocked_cells: Vec::new(),
+        nav_goal_xz: None,
+        sim_ticks: 16,
+        dt: FIXED_DT,
+        input_frames: Vec::new(),
+    };
+
+    let report = run_game_bundle_bridge(&spec, dir.path(), &mut db)
+        .expect("hierarchical runtime bundle should succeed");
+
+    let runtime_bytes = fs::read(&report.runtime_path).expect("read runtime.bswgame");
+    let unpacked = GameRuntime::unpack_portable_bundle(&runtime_bytes)
+        .expect("runtime.bswgame should unpack");
+    assert_eq!(unpacked.entities.len(), report.entities.len());
+
+    let level = PlayableLevel::load_from_path(&report.level_path).expect("level loads");
+
+    for resolved in &report.entities {
+        let rt_ent = unpacked
+            .entities
+            .values()
+            .find(|e| e.name == resolved.name)
+            .unwrap_or_else(|| panic!("missing runtime entity '{}'", resolved.name));
+
+        for axis in 0..3 {
+            assert!(
+                (rt_ent.pos[axis] - resolved.world_pos[axis]).abs() < 1e-6,
+                "entity '{}' axis {axis}: runtime pos {} != resolved world pos {}",
+                resolved.name,
+                rt_ent.pos[axis],
+                resolved.world_pos[axis]
+            );
+        }
+
+        if resolved.parent_name.is_some() {
+            let max_diff_from_local = (0..3)
+                .map(|axis| (rt_ent.pos[axis] - resolved.local_pos[axis]).abs())
+                .fold(0.0_f64, f64::max);
+            assert!(
+                max_diff_from_local > 1e-3,
+                "parented entity '{}' runtime pos {:?} unexpectedly matched local pos {:?}",
+                resolved.name,
+                rt_ent.pos,
+                resolved.local_pos
+            );
+        }
+
+        let lvl_ent = level
+            .entities
+            .iter()
+            .find(|e| e.name == resolved.name)
+            .unwrap_or_else(|| panic!("missing level entity '{}'", resolved.name));
+        for axis in 0..3 {
+            assert!(
+                (rt_ent.pos[axis] - lvl_ent.pos[axis] as f64).abs() < 1e-4,
+                "entity '{}' axis {axis}: runtime pos {} != level pos {}",
+                resolved.name,
+                rt_ent.pos[axis],
+                lvl_ent.pos[axis]
+            );
+        }
+    }
+}
+
+#[test]
 fn bit_exact_replay_determinism_across_independent_runs() {
     let dir_a = TempDir::new("det_a");
     let dir_b = TempDir::new("det_b");
