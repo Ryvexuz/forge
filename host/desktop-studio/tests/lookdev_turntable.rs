@@ -1,5 +1,4 @@
-#[path = "../src/lookdev_turntable.rs"]
-mod lookdev_turntable;
+use desktop_studio::lookdev_turntable;
 
 use std::time::Instant;
 

@@ -1,8 +1,7 @@
 //! Integration tests for IW5-B `project_docs::geo_scene` fail-closed,
 //! two-phase atomic Geo Studio project-document persistence.
 
-#[path = "../src/project_docs/geo_scene.rs"]
-mod geo_scene;
+use desktop_studio::project_docs::geo_scene;
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -34,7 +33,12 @@ fn assert_geo_eq(actual: &GeoStudioState, expected: &GeoStudioState) {
 fn sample_layer_metadata() -> GeoLayerMetadata {
     GeoLayerMetadata {
         crs_label: "EPSG:32610".to_owned(),
-        bounds: Some(GeoSceneBounds::new(592_000.0, 5_185_000.0, 597_000.0, 5_190_000.0)),
+        bounds: Some(GeoSceneBounds::new(
+            592_000.0,
+            5_185_000.0,
+            597_000.0,
+            5_190_000.0,
+        )),
         contour_interval_m: Some(25.5),
         terrain_export: GeoTerrainExportFlags {
             export_svg: true,
@@ -73,7 +77,9 @@ fn make_authored_app() -> DesktopStudioApp {
 }
 
 fn is_sha256_hex(s: &str) -> bool {
-    s.len() == 64 && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    s.len() == 64
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
 #[test]
@@ -172,7 +178,9 @@ fn interactive_only_and_metadata_only_roundtrips() {
     assert_geo_eq(&target.workspace.interactive.geo, &expected_geo);
     assert_eq!(layer_metadata(&target).expect("cleared metadata"), None);
     assert_eq!(
-        capture(&target).expect("re-capture interactive-only").as_deref(),
+        capture(&target)
+            .expect("re-capture interactive-only")
+            .as_deref(),
         Some(payload.as_str())
     );
 
@@ -200,7 +208,10 @@ fn interactive_only_and_metadata_only_roundtrips() {
     let meta_prepared = prepare(&meta_payload).expect("prepare metadata-only");
     let mut reopened = DesktopStudioApp::new_cpu_preview();
     install(&mut reopened, meta_prepared);
-    assert_geo_eq(&reopened.workspace.interactive.geo, &GeoStudioState::default());
+    assert_geo_eq(
+        &reopened.workspace.interactive.geo,
+        &GeoStudioState::default(),
+    );
     assert_eq!(
         layer_metadata(&reopened).expect("restored WKT metadata"),
         Some(wkt_meta)
@@ -232,7 +243,10 @@ fn real_geotiff_fixture_builds_and_roundtrips_layer_metadata() {
     let meta = GeoLayerMetadata::from_real_dataset(&dataset, &opts, flags)
         .expect("build GeoLayerMetadata from real dataset");
     assert_eq!(meta.crs_label, "EPSG:32610");
-    assert_eq!(meta.bounds, Some(GeoSceneBounds::from_gis_bounds(dataset.bounds)));
+    assert_eq!(
+        meta.bounds,
+        Some(GeoSceneBounds::from_gis_bounds(dataset.bounds))
+    );
     assert_eq!(meta.contour_interval_m, Some(50.0));
     assert!(!meta.vector_layers.is_empty());
 
@@ -249,7 +263,10 @@ fn real_geotiff_fixture_builds_and_roundtrips_layer_metadata() {
 
     let mut reopened = DesktopStudioApp::new_cpu_preview();
     install(&mut reopened, prepared);
-    assert_eq!(layer_metadata(&reopened).expect("reopened real meta"), Some(meta));
+    assert_eq!(
+        layer_metadata(&reopened).expect("reopened real meta"),
+        Some(meta)
+    );
     assert_eq!(
         dirty_digest(&reopened).expect("reopened real digest"),
         dirty_digest(&app).expect("orig real digest")
@@ -385,7 +402,10 @@ fn prepare_fails_closed_on_malformed_unknown_version_float_and_control_char_payl
     };
 
     // Format and version rejections.
-    must_reject("wrong_format", valid.replace(FORMAT_TAG, "broadsword.other"));
+    must_reject(
+        "wrong_format",
+        valid.replace(FORMAT_TAG, "broadsword.other"),
+    );
     must_reject("version_0", valid.replace("\"version\":1", "\"version\":0"));
     must_reject("version_2", valid.replace("\"version\":1", "\"version\":2"));
     must_reject(
@@ -431,10 +451,7 @@ fn prepare_fails_closed_on_malformed_unknown_version_float_and_control_char_payl
     );
 
     // Missing required keys.
-    must_reject(
-        "missing_seed",
-        valid.replace(",\"seed\":98765432", ""),
-    );
+    must_reject("missing_seed", valid.replace(",\"seed\":98765432", ""));
     must_reject(
         "missing_crs_label",
         valid.replace(",\"crs_label\":\"EPSG:32610\"", ""),
@@ -505,7 +522,10 @@ fn prepare_fails_closed_on_malformed_unknown_version_float_and_control_char_payl
     );
     must_reject(
         "bounds_epsg4326_bad_lat",
-        valid.replace("\"crs_label\":\"EPSG:32610\"", "\"crs_label\":\"EPSG:4326\""),
+        valid.replace(
+            "\"crs_label\":\"EPSG:32610\"",
+            "\"crs_label\":\"EPSG:4326\"",
+        ),
     );
 
     // Preset / dims / integer checks.
@@ -564,17 +584,11 @@ fn prepare_fails_closed_on_malformed_unknown_version_float_and_control_char_payl
     );
     must_reject(
         "crs_bad_epsg_alpha",
-        valid.replace(
-            "\"crs_label\":\"EPSG:32610\"",
-            "\"crs_label\":\"EPSG:abc\"",
-        ),
+        valid.replace("\"crs_label\":\"EPSG:32610\"", "\"crs_label\":\"EPSG:abc\""),
     );
     must_reject(
         "crs_bad_epsg_zero",
-        valid.replace(
-            "\"crs_label\":\"EPSG:32610\"",
-            "\"crs_label\":\"EPSG:0\"",
-        ),
+        valid.replace("\"crs_label\":\"EPSG:32610\"", "\"crs_label\":\"EPSG:0\""),
     );
     must_reject(
         "crs_leading_space",
@@ -585,10 +599,7 @@ fn prepare_fails_closed_on_malformed_unknown_version_float_and_control_char_payl
     );
     must_reject(
         "crs_non_ascii_byte5_boundary",
-        valid.replace(
-            "\"crs_label\":\"EPSG:32610\"",
-            "\"crs_label\":\"ABCDé\"",
-        ),
+        valid.replace("\"crs_label\":\"EPSG:32610\"", "\"crs_label\":\"ABCDé\""),
     );
     must_reject(
         "crs_non_ascii_epsg_suffix",
@@ -599,10 +610,7 @@ fn prepare_fails_closed_on_malformed_unknown_version_float_and_control_char_payl
     );
     must_reject(
         "crs_non_ascii_multibyte",
-        valid.replace(
-            "\"crs_label\":\"EPSG:32610\"",
-            "\"crs_label\":\"ééé\"",
-        ),
+        valid.replace("\"crs_label\":\"EPSG:32610\"", "\"crs_label\":\"ééé\""),
     );
     must_reject(
         "vector_layer_bad_kind",

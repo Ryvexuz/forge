@@ -1,16 +1,16 @@
 //! Deterministic multi-angle lookdev turntable and contact-sheet render pipeline.
 //!
-//! Bridges `desktop_studio::dcc_lookdev`, `studio_render`, and `path_tracer::studio` into
+//! Bridges `crate::dcc_lookdev`, `studio_render`, and `path_tracer::studio` into
 //! in-memory RGBA8 frames, `mediaio` PNG streams, a stitched grid contact sheet, luminance and
 //! non-blank telemetry, and versioned `asset_db::AssetDb` publication.
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use asset_db::{AssetDb, AssetId, AssetKind, sha256_hex};
-use desktop_studio::dcc_lookdev::{
+use crate::dcc_lookdev::{
     LookdevLightingPreset, LookdevMaterial, LookdevMeshInput, LookdevTurnaroundConfig,
     build_lookdev_bundle,
 };
+use asset_db::{AssetDb, AssetId, AssetKind, sha256_hex};
 use foundation::json::{JsonValue, to_json_canonical};
 use mediaio::export_rgba_png_bytes;
 use path_tracer::math::Vec3;

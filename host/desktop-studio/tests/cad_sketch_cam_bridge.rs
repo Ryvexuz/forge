@@ -1,7 +1,6 @@
 //! End-to-end tests for the constraint-sketch -> STEP AP214 -> CAM G-code bridge.
 
-#[path = "../src/cad_sketch_cam.rs"]
-mod cad_sketch_cam;
+use desktop_studio::cad_sketch_cam;
 
 use asset_db::{AssetDb, AssetKind, sha256_hex};
 use cad_sketch_cam::{

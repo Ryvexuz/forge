@@ -1,10 +1,8 @@
 //! Integration tests for IW5-A `project_docs::audio_daw` two-phase persistence.
 //!
-//! The module is compiled standalone through `#[path]` until IW5-wire registers
-//! it in `project_docs/mod.rs`.
+//! The module is registered in `project_docs/mod.rs` (IW5-wire).
 
-#[path = "../src/project_docs/audio_daw.rs"]
-mod audio_daw;
+use desktop_studio::project_docs::audio_daw;
 
 use std::collections::BTreeMap;
 
@@ -102,7 +100,11 @@ fn session_roundtrip(app: &DesktopStudioApp) -> (String, PreparedAudioDaw) {
         .expect("capture")
         .expect("mutated app must emit a document");
     let mut data: StudioSessionData = app.capture_project().expect("capture project");
-    assert_eq!(data.studio_doc(DOC_KEY), None, "key is not yet wired");
+    assert_eq!(
+        data.studio_doc(DOC_KEY),
+        Some(payload.as_str()),
+        "capture_project writes the wired audio_daw document"
+    );
     data.set_studio_doc(DOC_KEY, payload.clone())
         .expect("store doc in session");
     let stored = data.studio_doc(DOC_KEY).expect("stored doc").to_owned();

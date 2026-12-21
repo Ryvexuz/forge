@@ -1,7 +1,6 @@
 //! Integration tests for `media_mograph_bridge.rs` (Task IW5-I).
 
-#[path = "../src/media_mograph_bridge.rs"]
-mod media_mograph_bridge;
+use desktop_studio::media_mograph_bridge;
 
 use asset_db::{AssetDb, AssetKind, sha256_hex};
 use media_mograph_bridge::{

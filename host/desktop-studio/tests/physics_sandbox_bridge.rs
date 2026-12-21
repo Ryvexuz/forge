@@ -1,7 +1,6 @@
 //! IW5-F: Integration tests for the coupled rigid-body + soft-body physics sandbox bridge.
 
-#[path = "../src/physics_sandbox_bridge.rs"]
-mod physics_sandbox_bridge;
+use desktop_studio::physics_sandbox_bridge;
 
 use asset_db::{AssetDb, AssetKind, sha256_hex};
 use desktop_studio::parse_json;
@@ -96,27 +95,40 @@ fn coupled_sandbox_is_deterministic_finite_and_publishes_to_asset_db() {
     }));
     let mut level = PlayableLevel::new(&cfg.scene_name);
     level.entities = report_a.entities.clone();
-    level.validate().expect("exported entities form a valid PlayableLevel");
-    let text = level.to_text().expect("BSLEVEL text serialization succeeds");
+    level
+        .validate()
+        .expect("exported entities form a valid PlayableLevel");
+    let text = level
+        .to_text()
+        .expect("BSLEVEL text serialization succeeds");
     let roundtrip = PlayableLevel::from_text(&text).expect("BSLEVEL text roundtrip succeeds");
     assert_eq!(roundtrip.entities.len(), report_a.entities.len());
 
     // Published AssetDb record matches canonical JSON and metadata.
     let expected_uri = sandbox_report_uri(&cfg.scene_name);
-    assert_eq!(expected_uri, "physics://sandbox/coupled_drop_v1/report.json");
+    assert_eq!(
+        expected_uri,
+        "physics://sandbox/coupled_drop_v1/report.json"
+    );
     assert_eq!(report_a.asset_uri, expected_uri);
     let rec = db_a
         .get_by_uri(&expected_uri)
         .expect("report must be published in AssetDb");
     assert_eq!(rec.id, report_a.asset_id);
     assert_eq!(rec.kind, AssetKind::Generic);
-    assert_eq!(rec.metadata.get("format").map(String::as_str), Some("application/json"));
+    assert_eq!(
+        rec.metadata.get("format").map(String::as_str),
+        Some("application/json")
+    );
     assert_eq!(
         rec.metadata.get("replay_sha256").map(String::as_str),
         Some(report_a.replay_sha256.as_str())
     );
     assert_eq!(rec.payload.as_slice(), report_a.report_json.as_bytes());
-    assert_eq!(sha256_hex(&rec.payload), sha256_hex(report_b.report_json.as_bytes()));
+    assert_eq!(
+        sha256_hex(&rec.payload),
+        sha256_hex(report_b.report_json.as_bytes())
+    );
 
     // Canonical JSON parses cleanly.
     let parsed = parse_json(&report_a.report_json).expect("report JSON must be valid");
@@ -125,10 +137,7 @@ fn coupled_sandbox_is_deterministic_finite_and_publishes_to_asset_db() {
     assert!(parsed.get("entities").is_some());
 
     // Different simulation parameters produce a different replay digest.
-    let alt_cfg = PhysicsSandboxConfig {
-        steps: 31,
-        ..cfg
-    };
+    let alt_cfg = PhysicsSandboxConfig { steps: 31, ..cfg };
     let mut db_alt = AssetDb::new();
     let report_alt = run_physics_sandbox(&alt_cfg, &mut db_alt).expect("alt run succeeds");
     assert_ne!(report_a.replay_sha256, report_alt.replay_sha256);
@@ -242,9 +251,13 @@ fn rejects_invalid_configs_fail_closed() {
         let mut db = AssetDb::new();
         let err = run_physics_sandbox(cfg, &mut db)
             .expect_err(&format!("invalid case {idx} must be rejected: {cfg:?}"));
-        assert!(!err.is_empty(), "error message must be non-empty for case {idx}");
         assert!(
-            db.get_by_uri(&sandbox_report_uri(&cfg.scene_name)).is_none(),
+            !err.is_empty(),
+            "error message must be non-empty for case {idx}"
+        );
+        assert!(
+            db.get_by_uri(&sandbox_report_uri(&cfg.scene_name))
+                .is_none(),
             "rejected case {idx} must not publish into AssetDb"
         );
     }

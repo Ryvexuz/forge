@@ -7,9 +7,9 @@
 
 use std::collections::BTreeMap;
 
+use crate::capability_pipeline::default_rigid_settings;
+use crate::json_escape;
 use asset_db::{AssetDb, AssetId, AssetKind, Sha256Hasher};
-use desktop_studio::capability_pipeline::default_rigid_settings;
-use desktop_studio::json_escape;
 use live_link::level::{LevelEntity, LevelEntityKind, PlayableLevel};
 use rigid_body::body::{BodyDesc, BodyId};
 use rigid_body::rapier_backend::RigidBackend;
@@ -75,7 +75,8 @@ impl PhysicsSandboxConfig {
                 self.steps
             ));
         }
-        if !self.dt_sec.is_finite() || !(MIN_SANDBOX_DT_SEC..=MAX_SANDBOX_DT_SEC).contains(&self.dt_sec)
+        if !self.dt_sec.is_finite()
+            || !(MIN_SANDBOX_DT_SEC..=MAX_SANDBOX_DT_SEC).contains(&self.dt_sec)
         {
             return Err(format!(
                 "dt_sec {} must be finite and in [{MIN_SANDBOX_DT_SEC}, {MAX_SANDBOX_DT_SEC}]",
@@ -242,10 +243,13 @@ pub fn run_physics_sandbox(
             || !soft_report.final_energy.is_finite()
             || !soft_report.max_penetration.is_finite()
         {
-            return Err(format!("non-finite soft-body report energy/penetration at step {step}"));
+            return Err(format!(
+                "non-finite soft-body report energy/penetration at step {step}"
+            ));
         }
 
-        let coupled_contacts = couple_cloth_with_rigid_boxes(&world, &body_ids, &mut soft_backend, &inv_masses)?;
+        let coupled_contacts =
+            couple_cloth_with_rigid_boxes(&world, &body_ids, &mut soft_backend, &inv_masses)?;
         total_coupled_contacts += coupled_contacts;
         sim_time_sec += dt_f64;
 
@@ -339,7 +343,10 @@ pub fn run_physics_sandbox(
     metadata.insert("scene_name".to_owned(), cfg.scene_name.clone());
     metadata.insert("steps".to_owned(), cfg.steps.to_string());
     metadata.insert("replay_sha256".to_owned(), replay_sha256.clone());
-    metadata.insert("rigid_body_count".to_owned(), cfg.rigid_body_count.to_string());
+    metadata.insert(
+        "rigid_body_count".to_owned(),
+        cfg.rigid_body_count.to_string(),
+    );
     metadata.insert("cloth_grid_n".to_owned(), cfg.cloth_grid_n.to_string());
     metadata.insert("entity_count".to_owned(), entities.len().to_string());
 
@@ -604,7 +611,9 @@ fn compute_cloth_bounds(positions: &[[f32; 3]]) -> Result<ClothBounds, String> {
         for axis in 0..3 {
             let v = f64::from(p[axis]);
             if !v.is_finite() {
-                return Err(format!("non-finite cloth position at vertex {vi} axis {axis}"));
+                return Err(format!(
+                    "non-finite cloth position at vertex {vi} axis {axis}"
+                ));
             }
             min_p[axis] = min_p[axis].min(v);
             max_p[axis] = max_p[axis].max(v);
@@ -620,8 +629,16 @@ fn compute_cloth_bounds(positions: &[[f32; 3]]) -> Result<ClothBounds, String> {
     ];
     Ok(ClothBounds {
         centroid,
-        aabb_min: [norm_zero_f64(min_p[0]), norm_zero_f64(min_p[1]), norm_zero_f64(min_p[2])],
-        aabb_max: [norm_zero_f64(max_p[0]), norm_zero_f64(max_p[1]), norm_zero_f64(max_p[2])],
+        aabb_min: [
+            norm_zero_f64(min_p[0]),
+            norm_zero_f64(min_p[1]),
+            norm_zero_f64(min_p[2]),
+        ],
+        aabb_max: [
+            norm_zero_f64(max_p[0]),
+            norm_zero_f64(max_p[1]),
+            norm_zero_f64(max_p[2]),
+        ],
     })
 }
 
@@ -640,7 +657,9 @@ fn compute_cloth_energy(
     for vi in 0..positions.len() {
         let inv_m = f64::from(inv_masses[vi]);
         if !inv_m.is_finite() {
-            return Err(format!("non-finite cloth inv_mass at vertex {vi} step {step}"));
+            return Err(format!(
+                "non-finite cloth inv_mass at vertex {vi} step {step}"
+            ));
         }
         let p = positions[vi];
         let v = velocities[vi];
@@ -710,7 +729,11 @@ fn build_level_entities(
             id: 1_000 + offset as u64,
             name: (*label).to_owned(),
             kind: LevelEntityKind::Prop,
-            pos: [norm_zero_f32(p[0]), norm_zero_f32(p[1]), norm_zero_f32(p[2])],
+            pos: [
+                norm_zero_f32(p[0]),
+                norm_zero_f32(p[1]),
+                norm_zero_f32(p[2]),
+            ],
             yaw: 0.0,
             speed: norm_zero_f32(speed),
         });
@@ -718,8 +741,9 @@ fn build_level_entities(
 
     let mut mean_speed_sq_sum = 0.0_f64;
     for v in cloth_velocities {
-        mean_speed_sq_sum +=
-            f64::from(v[0]) * f64::from(v[0]) + f64::from(v[1]) * f64::from(v[1]) + f64::from(v[2]) * f64::from(v[2]);
+        mean_speed_sq_sum += f64::from(v[0]) * f64::from(v[0])
+            + f64::from(v[1]) * f64::from(v[1])
+            + f64::from(v[2]) * f64::from(v[2]);
     }
     let centroid_speed = (mean_speed_sq_sum / cloth_velocities.len().max(1) as f64).sqrt() as f32;
     entities.push(LevelEntity {
@@ -786,7 +810,14 @@ fn compute_replay_hash(
         h.update(&[0u8]);
         h.update(e.kind.as_str().as_bytes());
         h.update(&[0u8]);
-        hash_vec3(&mut h, [f64::from(e.pos[0]), f64::from(e.pos[1]), f64::from(e.pos[2])])?;
+        hash_vec3(
+            &mut h,
+            [
+                f64::from(e.pos[0]),
+                f64::from(e.pos[1]),
+                f64::from(e.pos[2]),
+            ],
+        )?;
         h.update(&quantize_f64(f64::from(e.yaw))?.to_le_bytes());
         h.update(&quantize_f64(f64::from(e.speed))?.to_le_bytes());
     }
@@ -847,7 +878,10 @@ fn format_canonical_report_json(
 ) -> Result<String, String> {
     let mut out = String::new();
     out.push('{');
-    out.push_str(&format!("\"schema\":{},", json_escape(REPORT_SCHEMA_VERSION)));
+    out.push_str(&format!(
+        "\"schema\":{},",
+        json_escape(REPORT_SCHEMA_VERSION)
+    ));
     out.push_str(&format!("\"scene_name\":{},", json_escape(&cfg.scene_name)));
     out.push_str(&format!("\"replay_sha256\":\"{replay_sha256}\","));
     out.push_str(&format!(

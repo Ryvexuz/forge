@@ -1,5 +1,4 @@
-#[path = "../src/dev_intel_bridge.rs"]
-mod dev_intel_bridge;
+use desktop_studio::dev_intel_bridge;
 
 use asset_db::AssetDb;
 use desktop_studio::parse_json;

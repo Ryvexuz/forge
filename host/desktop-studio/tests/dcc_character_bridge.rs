@@ -1,5 +1,4 @@
-#[path = "../src/dcc_character_bridge.rs"]
-mod dcc_character_bridge;
+use desktop_studio::dcc_character_bridge;
 
 use asset_db::{AssetDb, sha256_hex};
 use dcc_character_bridge::{

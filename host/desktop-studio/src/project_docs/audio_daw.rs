@@ -21,10 +21,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
+use crate::DesktopStudioApp;
+use crate::daw_workspace::{DAW_SAMPLE_RATE, DawUiSummary, DawWorkspace};
+use crate::studio_shell::{AudioMasterFx, AudioPatternState, StudioId, StudioMode};
 use daw::project::Format;
-use desktop_studio::DesktopStudioApp;
-use desktop_studio::daw_workspace::{DAW_SAMPLE_RATE, DawUiSummary, DawWorkspace};
-use desktop_studio::studio_shell::{AudioMasterFx, AudioPatternState, StudioId, StudioMode};
 use foundation::json::{JsonOptions, JsonValue, parse_json_with_options, to_json_canonical};
 use foundation::sha256::{bytes_to_hex, sha256_hex};
 

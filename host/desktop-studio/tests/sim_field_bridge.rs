@@ -1,8 +1,7 @@
 //! IW5-E: parameterized CFD and multiphysics field studies rendered to heatmap
 //! PNGs, probed and published into `AssetDb`.
 
-#[path = "../src/sim_field_bridge.rs"]
-mod sim_field_bridge;
+use desktop_studio::sim_field_bridge;
 
 use std::collections::BTreeSet;
 use std::time::{Duration, Instant};

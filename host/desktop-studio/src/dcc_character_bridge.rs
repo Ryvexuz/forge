@@ -1,18 +1,18 @@
 //! Character Rigging -> Animation -> Game Runtime Bridge (`IW5-D`).
 //!
-//! Bridges `rigging_tools`, `character_assets`, `animation_core`, and `desktop_studio::dcc_stage`
+//! Bridges `rigging_tools`, `character_assets`, `animation_core`, and `crate::dcc_stage`
 //! into a validated, deterministic character rig + animation clip bundle published to
 //! `asset_db::AssetDb` (`dcc://character/<name>/rig.json` and `dcc://character/<name>/clip.json`),
 //! paired with a finite-output `CharacterPoseSampler` consumable by Game Studio / `game_runtime`.
 
 use std::collections::BTreeMap;
 
+use crate::dcc_stage::{Aabb3, RigRestMesh, build_skeleton_capsule_mesh};
 use animation_core::clip::{AnimationClip, JointTrack};
 use animation_core::math::{Mat4 as AnimMat4, Quat as AnimQuat, Transform as AnimTransform};
 use animation_core::skeleton::{Joint as AnimJoint, Skeleton as AnimSkeleton};
 use asset_db::{AssetDb, AssetId, AssetKind, sha256_hex};
 use character_assets::{AnatomicalRig, build_anatomical_rig};
-use desktop_studio::dcc_stage::{Aabb3, RigRestMesh, build_skeleton_capsule_mesh};
 use foundation::json::{JsonValue, to_json_canonical};
 use rigging_tools::{
     JointLimits, LocalPose, Quat as RigQuat, Skeleton as RigSkeleton, SkinWeightTable,

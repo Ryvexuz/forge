@@ -14,10 +14,10 @@
 
 use std::collections::BTreeMap;
 
+use crate::DesktopStudioApp;
+use crate::geo_real_import::{GeoRealDataset, PrintMapOptions};
+use crate::studio_shell::GeoStudioState;
 use asset_db::AssetKind;
-use desktop_studio::DesktopStudioApp;
-use desktop_studio::geo_real_import::{GeoRealDataset, PrintMapOptions};
-use desktop_studio::studio_shell::GeoStudioState;
 use foundation::json::{JsonOptions, JsonValue, parse_json_with_options, to_json_canonical};
 use foundation::sha256::sha256_hex;
 use gis_core::facade::GeoBounds;
@@ -240,7 +240,10 @@ pub fn set_layer_metadata(
             validate_layer_metadata(meta)?;
             let encoded = encode_layer_metadata_json(meta)?;
             let mut db_meta = BTreeMap::new();
-            db_meta.insert("format".to_owned(), "geo_scene_layer_metadata_v1".to_owned());
+            db_meta.insert(
+                "format".to_owned(),
+                "geo_scene_layer_metadata_v1".to_owned(),
+            );
             db_meta.insert("crs".to_owned(), meta.crs_label.clone());
             app.workspace.context.doc.db.upsert(
                 LAYER_METADATA_URI,
@@ -346,7 +349,10 @@ pub fn install(app: &mut DesktopStudioApp, doc: PreparedGeoScene) {
     match (doc.layer_metadata, doc.encoded_layer_metadata) {
         (Some(meta), Some(encoded)) => {
             let mut db_meta = BTreeMap::new();
-            db_meta.insert("format".to_owned(), "geo_scene_layer_metadata_v1".to_owned());
+            db_meta.insert(
+                "format".to_owned(),
+                "geo_scene_layer_metadata_v1".to_owned(),
+            );
             db_meta.insert("crs".to_owned(), meta.crs_label);
             app.workspace.context.doc.db.upsert(
                 LAYER_METADATA_URI,
@@ -503,7 +509,9 @@ fn validate_crs_label(crs: &str) -> Result<(), String> {
         .and_then(|_| crs.get(5..))
     {
         if code_str.is_empty() || !code_str.bytes().all(|b| b.is_ascii_digit()) {
-            return Err(format!("geo_scene `crs_label` has invalid EPSG code `{crs}`"));
+            return Err(format!(
+                "geo_scene `crs_label` has invalid EPSG code `{crs}`"
+            ));
         }
         let code = code_str
             .parse::<u32>()
@@ -542,8 +550,12 @@ fn validate_dem_dims(dims: (usize, usize)) -> Result<(), String> {
 fn validate_geo_state(geo: &GeoStudioState) -> Result<(), String> {
     let _ = preset_name_for_idx(geo.preset_idx)?;
     validate_elevation_scale(geo.elevation_scale)?;
-    let _ = i64::try_from(geo.seed)
-        .map_err(|_| format!("geo_scene `seed` ({}) exceeds signed 64-bit JSON range", geo.seed))?;
+    let _ = i64::try_from(geo.seed).map_err(|_| {
+        format!(
+            "geo_scene `seed` ({}) exceeds signed 64-bit JSON range",
+            geo.seed
+        )
+    })?;
     validate_non_control_string(&geo.loaded_dem_name, "loaded_dem_name", MAX_NAME_BYTES)?;
     validate_dem_dims(geo.last_dem_dims)?;
     if geo.last_svg_bytes > MAX_SVG_BYTES {
@@ -767,9 +779,7 @@ fn encode_geo_scene(
     );
     interactive_obj.insert(
         "last_svg_bytes".to_owned(),
-        JsonValue::Int(
-            i64::try_from(geo.last_svg_bytes).map_err(|_| "last_svg_bytes overflow")?,
-        ),
+        JsonValue::Int(i64::try_from(geo.last_svg_bytes).map_err(|_| "last_svg_bytes overflow")?),
     );
 
     let layer_val = match meta {
@@ -778,7 +788,10 @@ fn encode_geo_scene(
     };
 
     let mut root = BTreeMap::new();
-    root.insert("format".to_owned(), JsonValue::String(FORMAT_TAG.to_owned()));
+    root.insert(
+        "format".to_owned(),
+        JsonValue::String(FORMAT_TAG.to_owned()),
+    );
     root.insert(
         "version".to_owned(),
         JsonValue::Int(i64::try_from(FORMAT_VERSION).map_err(|_| "version overflow")?),

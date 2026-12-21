@@ -5,10 +5,10 @@
 //! and budget-overrun detection), and publishes deterministic canonical JSON and
 //! compact human-readable text reports into `asset_db::AssetDb`.
 
+use crate::json_escape;
 use asset_db::{AssetDb, AssetKind};
 use debugger_profiler::StackProfiler;
 use debugger_profiler::log_histogram::LogHistogram;
-use desktop_studio::json_escape;
 use semantic_index::{Lang, SemanticIndex, SymbolKind};
 use std::collections::{BTreeMap, BTreeSet};
 
