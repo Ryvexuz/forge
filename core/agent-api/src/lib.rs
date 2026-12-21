@@ -12,6 +12,7 @@ pub mod level_brief;
 pub mod mcp;
 pub mod percent_codec;
 pub mod protocol;
+pub mod workflow_diff;
 pub mod workflow_manifest;
 pub mod workflow_runner;
 pub mod workflow_schedule;
