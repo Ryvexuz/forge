@@ -20,9 +20,10 @@ use mediaio::png::decode_png;
 use nle::{EdlEditType, EdlTrack, TimecodeRate, import_edl_into_timeline, parse_edl};
 use nle_delivery_bridge::{
     AudioClipSpec, LUFS_TOLERANCE_LU, MANIFEST_SCHEMA, MAX_AUDIO_CLIPS, MAX_NAME_LEN,
-    MAX_VIDEO_CLIPS, NleDeliveryError, NleDeliveryReport, NleDeliverySpec, ROLES,
-    TRUE_PEAK_TOLERANCE_DB, URI_PREFIX, VideoClipSpec, artifact_file_names, bridge_uri_prefix,
-    poster_layout, run_nle_delivery_bridge, source_pixel, validate_delivery_name,
+    MAX_VIDEO_CLIPS, NleDeliveryError, NleDeliveryReport, NleDeliverySpec, ROLES, THUMB_MAX_HEIGHT,
+    THUMB_MAX_WIDTH, TRUE_PEAK_TOLERANCE_DB, URI_PREFIX, VideoClipSpec, artifact_file_names,
+    bridge_uri_prefix, poster_layout, run_nle_delivery_bridge, source_pixel,
+    validate_delivery_name,
 };
 
 fn scratch(tag: &str) -> PathBuf {
@@ -403,6 +404,54 @@ fn poster_contact_sheet_is_valid_png_with_one_thumbnail_per_shot() {
     );
 }
 
+#[test]
+fn tall_portrait_poster_with_max_clips_stays_bounded() {
+    // 64 split clips -> 128 thumbnails at the tallest valid aspect ratio.
+    let dir = scratch("poster-tall");
+    let mut spec = NleDeliverySpec::demo("tall_cut");
+    spec.width = 160;
+    spec.height = 4320;
+    spec.video_clips = (0..MAX_VIDEO_CLIPS)
+        .map(|i| VideoClipSpec {
+            split_at_frame: Some(2),
+            ..video(&format!("v{i}"), 10, 0, 4)
+        })
+        .collect();
+    let mut db = AssetDb::new();
+    let report = run_nle_delivery_bridge(&spec, &dir, &mut db).expect("tall delivery succeeds");
+    let events = MAX_VIDEO_CLIPS * 2;
+    let (sw, sh, tw, th) = poster_layout(160, 4320, events);
+    assert!(tw <= THUMB_MAX_WIDTH && th <= THUMB_MAX_HEIGHT, "{tw}x{th}");
+    assert_eq!((tw, th), (3, THUMB_MAX_HEIGHT));
+    assert_eq!(report.poster_size, (sw, sh));
+    let rows = u32::try_from(events.div_ceil(4)).unwrap();
+    assert_eq!(sh, rows * th + (rows + 1) * 4 + 8 + 4);
+    // Largest possible sheet: 4 full-size columns, 32 rows of full-height thumbs.
+    let max_w = 4 * THUMB_MAX_WIDTH + 5 * 4;
+    let max_h = rows * THUMB_MAX_HEIGHT + (rows + 1) * 4 + 8 + 4;
+    assert!(sw <= max_w && sh <= max_h, "{sw}x{sh}");
+
+    let png = read(&report.artifact("poster").unwrap().path);
+    let img = decode_png(&png, &DecodeLimits::standard_4k()).expect("valid PNG");
+    assert_eq!((img.width, img.height), (sw, sh));
+    assert_eq!(img.channels, 4);
+
+    // Every valid spec fits the thumbnail box; extreme inputs saturate.
+    for (w, h) in [(64, 4320), (7680, 64), (1080, 1920), (7680, 4320), (64, 64)] {
+        let (sw, sh, tw, th) = poster_layout(w, h, events);
+        assert!((1..=THUMB_MAX_WIDTH).contains(&tw), "{w}x{h}: tw {tw}");
+        assert!((1..=THUMB_MAX_HEIGHT).contains(&th), "{w}x{h}: th {th}");
+        assert!(sw <= max_w && sh <= max_h, "{w}x{h}: {sw}x{sh}");
+        assert!(
+            DecodeLimits::standard_4k()
+                .check_dimensions(sw, sh, 4)
+                .is_ok()
+        );
+    }
+    let (sw, sh, _, _) = poster_layout(u32::MAX, 1, usize::MAX);
+    assert!(sw > 0 && sh == u32::MAX);
+}
+
 // ---------------------------------------------------------------- manifest
 
 #[test]
@@ -724,6 +773,45 @@ mod symlinks {
             assert_refused(&err);
         }
         assert_eq!(std::fs::read_dir(&target).unwrap().count(), 0);
+        assert!(db_snapshot(&db, "cut").is_empty());
+    }
+
+    #[test]
+    fn symlinked_ancestor_with_missing_child_is_refused() {
+        let dir = scratch("sym-anc-missing");
+        let target = dir.join("real");
+        std::fs::create_dir(&target).unwrap();
+        let link = dir.join("link");
+        symlink(&target, &link).unwrap();
+        let mut db = AssetDb::new();
+        let out = link.join("new_sub").join("deeper");
+        let err =
+            run_nle_delivery_bridge(&NleDeliverySpec::demo("cut"), &out, &mut db).unwrap_err();
+        assert_refused(&err);
+        assert_eq!(std::fs::read_dir(&target).unwrap().count(), 0);
+        assert!(db_snapshot(&db, "cut").is_empty());
+    }
+
+    #[test]
+    fn symlinked_ancestor_with_existing_child_is_refused() {
+        let dir = scratch("sym-anc-existing");
+        let target = dir.join("real");
+        std::fs::create_dir_all(target.join("existing_sub")).unwrap();
+        let link = dir.join("link");
+        symlink(&target, &link).unwrap();
+        let mut db = AssetDb::new();
+        let out = link.join("existing_sub");
+        for path in [out.clone(), out.join(""), out.join(".")] {
+            let err =
+                run_nle_delivery_bridge(&NleDeliverySpec::demo("cut"), &path, &mut db).unwrap_err();
+            assert_refused(&err);
+        }
+        assert_eq!(
+            std::fs::read_dir(target.join("existing_sub"))
+                .unwrap()
+                .count(),
+            0
+        );
         assert!(db_snapshot(&db, "cut").is_empty());
     }
 

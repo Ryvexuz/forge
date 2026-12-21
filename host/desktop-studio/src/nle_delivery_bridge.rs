@@ -96,6 +96,9 @@ pub const CROSS_METER_TOLERANCE: f64 = 0.5;
 pub const TRUE_PEAK_MARGIN_DB: f64 = 0.05;
 /// Maximum contact-sheet thumbnail width in pixels.
 pub const THUMB_MAX_WIDTH: u32 = 160;
+/// Maximum contact-sheet thumbnail height in pixels. Thumbnails keep the
+/// delivery aspect ratio and fit inside `THUMB_MAX_WIDTH x THUMB_MAX_HEIGHT`.
+pub const THUMB_MAX_HEIGHT: u32 = 90;
 /// Contact-sheet columns.
 pub const SHEET_COLUMNS: usize = 4;
 /// Delivery manifest schema identifier.
@@ -110,6 +113,8 @@ const AUDIO_ASSET_BASE: u32 = 1_000;
 const MIXER_GAIN_RANGE_DB: (f64, f64) = (-96.0, 24.0);
 const SHEET_GUTTER: u32 = 4;
 const STRIP_HEIGHT: u32 = 8;
+/// Upper bound on the contact-sheet RGBA buffer; the layout stays far below it.
+const MAX_POSTER_BYTES: usize = 64 * 1024 * 1024;
 const SHEET_BACKGROUND: [u8; 3] = [24, 24, 28];
 
 const WINDOWS_RESERVED: [&str; 22] = [
@@ -1174,16 +1179,35 @@ fn mix_pixel(spec: &NleDeliverySpec, mix: &VideoMix, x: u64, y: u64) -> Delivery
 
 /// Contact-sheet dimensions `(sheet_w, sheet_h, thumb_w, thumb_h)` for a
 /// delivery resolution and number of video events.
+///
+/// Each thumbnail keeps the delivery aspect ratio and fits inside
+/// `THUMB_MAX_WIDTH x THUMB_MAX_HEIGHT`, so tall portrait specs stay as small
+/// as landscape ones. All arithmetic saturates instead of wrapping.
 pub fn poster_layout(width: u32, height: u32, events: usize) -> (u32, u32, u32, u32) {
-    let width = width.max(1);
-    let tw = width.min(THUMB_MAX_WIDTH);
-    let th = (u64::from(tw) * u64::from(height) / u64::from(width)).max(1) as u32;
-    let events = events.max(1);
-    let cols = events.min(SHEET_COLUMNS) as u32;
-    let rows = events.div_ceil(SHEET_COLUMNS) as u32;
-    let sheet_w = cols * tw + (cols + 1) * SHEET_GUTTER;
-    let sheet_h = rows * th + (rows + 1) * SHEET_GUTTER + STRIP_HEIGHT + SHEET_GUTTER;
-    (sheet_w, sheet_h, tw, th)
+    let width = u64::from(width.max(1));
+    let height = u64::from(height.max(1));
+    let max_w = u64::from(THUMB_MAX_WIDTH);
+    let max_h = u64::from(THUMB_MAX_HEIGHT);
+    let mut tw = width.min(max_w);
+    let mut th = (tw * height / width).max(1);
+    if th > max_h {
+        th = max_h;
+        tw = (max_h * width / height).clamp(1, max_w);
+    }
+    let events = u64::try_from(events.max(1)).unwrap_or(u64::MAX);
+    let cols = events.min(SHEET_COLUMNS as u64);
+    let rows = events.div_ceil(SHEET_COLUMNS as u64);
+    let gutter = u64::from(SHEET_GUTTER);
+    let sheet_w = cols
+        .saturating_mul(tw)
+        .saturating_add(cols.saturating_add(1).saturating_mul(gutter));
+    let sheet_h = rows
+        .saturating_mul(th)
+        .saturating_add(rows.saturating_add(1).saturating_mul(gutter))
+        .saturating_add(u64::from(STRIP_HEIGHT))
+        .saturating_add(gutter);
+    let clamp = |v: u64| u32::try_from(v).unwrap_or(u32::MAX);
+    (clamp(sheet_w), clamp(sheet_h), clamp(tw), clamp(th))
 }
 
 fn render_poster(
@@ -1203,7 +1227,12 @@ fn render_poster(
         .collect();
     video.sort_by_key(|c| (c.start_tick, c.id));
     let (sw, sh, tw, th) = poster_layout(spec.width, spec.height, video.len());
-    let mut rgba = vec![0_u8; sw as usize * sh as usize * 4];
+    let bytes = (sw as usize)
+        .checked_mul(sh as usize)
+        .and_then(|px| px.checked_mul(4))
+        .filter(|&b| b <= MAX_POSTER_BYTES)
+        .ok_or_else(|| NleDeliveryError::Render(format!("poster {sw}x{sh} too large")))?;
+    let mut rgba = vec![0_u8; bytes];
     let put = |rgba: &mut [u8], x: u32, y: u32, px: [u8; 3]| {
         let i = (y as usize * sw as usize + x as usize) * 4;
         rgba[i..i + 3].copy_from_slice(&px);
@@ -1444,27 +1473,29 @@ fn require_real_dir(path: &Path, meta: &std::fs::Metadata) -> DeliveryResult<()>
     Ok(())
 }
 
-/// Creates `dir` and any missing parents one level at a time. `dir` itself
-/// and every component created here must end up a real directory.
+/// Creates `dir` and any missing parents one level at a time.
+///
+/// Every existing ancestor of `dir` (up to the filesystem root) and `dir`
+/// itself, if present, must be a real directory, not a symbolic link; this is
+/// checked before anything is created. Every component created here must
+/// also end up a real directory.
 fn create_real_dir_all(dir: &Path) -> DeliveryResult<()> {
     let dir = normalize_path(dir)?;
     let mut missing: Vec<&Path> = Vec::new();
-    let mut cur = dir.as_path();
-    loop {
+    let mut found_existing = false;
+    for cur in dir.ancestors() {
+        if cur.as_os_str().is_empty() {
+            break;
+        }
         match lstat(cur)? {
             Some(meta) => {
-                if missing.is_empty() {
-                    require_real_dir(cur, &meta)?;
-                }
-                break;
+                require_real_dir(cur, &meta)?;
+                found_existing = true;
             }
-            None => {
-                missing.push(cur);
-                match cur.parent() {
-                    Some(p) if !p.as_os_str().is_empty() => cur = p,
-                    _ => break,
-                }
+            None if found_existing => {
+                return Err(io_msg(cur, "ancestor vanished during directory checks"));
             }
+            None => missing.push(cur),
         }
     }
     for d in missing.into_iter().rev() {
