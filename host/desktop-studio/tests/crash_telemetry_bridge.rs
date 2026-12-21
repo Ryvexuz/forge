@@ -13,6 +13,7 @@ mod crash_telemetry_bridge;
 use std::path::{Path, PathBuf};
 
 use asset_db::{AssetDb, AssetKind, sha256_hex};
+use crash_sim_core::injury;
 use crash_telemetry_bridge::{
     CrashTelemetryError, CrashTelemetryReport, CrashTelemetrySpec, PLOT_FILE, PLOT_HEIGHT,
     PLOT_WIDTH, REPORT_FILE, REPORT_SCHEMA, STANDARD_G, TELEMETRY_CSV_HEADER, TELEMETRY_FILE,
@@ -363,6 +364,39 @@ fn oblique_barrier_adds_a_lateral_pulse() {
     );
     assert!(oblique.pulse.peak_g < frontal.pulse.peak_g);
     assert!(oblique.replay.bit_exact);
+
+    // ASI weighting: the bridge's z channel is lateral (EN 1317 9 g limit) and y is
+    // vertical (10 g). The run is planar, so the vertical channel is zero and the reported
+    // ASI must match the CFC 60 x / lateral channels from the CSV weighted as (x, lateral,
+    // vertical) -- not with the lateral pulse divided by the vertical limit.
+    let col = |r: &CrashTelemetryReport, c: usize| -> Vec<f64> {
+        r.telemetry_csv
+            .lines()
+            .skip(1)
+            .map(|l| l.split(',').nth(c).unwrap().parse::<f64>().unwrap())
+            .collect()
+    };
+    let vy = col(&oblique, 3);
+    assert!(
+        vy.iter().all(|v| v.abs() < 1e-9),
+        "oblique run has a vertical velocity"
+    );
+    let ax = col(&oblique, 6);
+    let lat = col(&oblique, 7);
+    let zero = vec![0.0; ax.len()];
+    let dt = spec.dt;
+    let expected = injury::asi(&ax, &lat, &zero, dt).unwrap();
+    let misweighted = injury::asi(&ax, &zero, &lat, dt).unwrap();
+    let tol = 1e-4 * expected.max(1.0);
+    assert!(
+        (oblique.injury.asi - expected).abs() < tol,
+        "asi {} != lateral-weighted {expected}",
+        oblique.injury.asi
+    );
+    assert!(
+        (expected - misweighted).abs() > 100.0 * tol,
+        "lateral pulse too small to tell the 9 g and 10 g limits apart: {expected} vs {misweighted}"
+    );
     let _ = std::fs::remove_dir_all(&out);
 }
 
@@ -532,6 +566,31 @@ fn symlinked_out_dir_job_dir_and_artifacts_are_refused() {
         assert_eq!(db.asset_count(), 0);
     }
     assert_eq!(dir_listing(&victim), vec!["keep.txt"]);
+
+    // out_dir is below a symlinked ancestor: nothing may be created through the link.
+    for out in [
+        out_link.join("nested"),
+        out_link.join("nested").join("deeper"),
+    ] {
+        let mut db = AssetDb::new();
+        let err = run_crash_telemetry_bridge(&spec, &out, &mut db).unwrap_err();
+        assert!(matches!(err, CrashTelemetryError::Io { .. }), "{err:?}");
+        assert_eq!(db.asset_count(), 0);
+        assert_eq!(dir_listing(&victim), vec!["keep.txt"]);
+    }
+    // Also when the out_dir already exists behind the symlinked ancestor.
+    std::fs::create_dir(victim.join("existing")).unwrap();
+    for out in [
+        out_link.join("existing"),
+        out_link.join("existing").join("nested"),
+    ] {
+        let mut db = AssetDb::new();
+        let err = run_crash_telemetry_bridge(&spec, &out, &mut db).unwrap_err();
+        assert!(matches!(err, CrashTelemetryError::Io { .. }), "{err:?}");
+        assert_eq!(db.asset_count(), 0);
+        assert_eq!(dir_listing(&victim.join("existing")), Vec::<String>::new());
+    }
+    std::fs::remove_dir(victim.join("existing")).unwrap();
 
     // The job directory is a symlink inside a real out_dir.
     let out = dir.join("out");

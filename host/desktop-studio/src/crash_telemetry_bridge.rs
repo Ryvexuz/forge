@@ -836,7 +836,9 @@ fn injury_metrics(spec: &CrashTelemetrySpec, ch: &Channels) -> BridgeResult<Inju
     let h36 = injury::hic36(&ch.resultant_g60, dt).map_err(ierr("hic36"))?;
     let clip = injury::clip_3ms(&ch.resultant_g60, dt).map_err(ierr("clip 3 ms"))?;
     let g = |v: &[f64]| -> Vec<f64> { v.iter().map(|a| a / STANDARD_G).collect() };
-    let asi = injury::asi(&g(&ch.ax60), &g(&ch.ay60), &g(&ch.az60), dt).map_err(ierr("asi"))?;
+    // The bridge's y axis is vertical and z is lateral; EN 1317 ASI takes
+    // (longitudinal, lateral / 9 g, vertical / 10 g).
+    let asi = injury::asi(&g(&ch.ax60), &g(&ch.az60), &g(&ch.ay60), dt).map_err(ierr("asi"))?;
     let asi_class = if asi <= 1.0 {
         "A"
     } else if asi <= 1.4 {
@@ -1247,17 +1249,31 @@ fn require_real_dir(path: &Path, meta: &std::fs::Metadata) -> BridgeResult<()> {
     Ok(())
 }
 
-/// Creates `dir` and any missing parents one level at a time; `dir` and every component
-/// created here must end up a real directory, never a symlink.
+/// Fails if `path` or any of its existing ancestors is a symlink or not a directory.
+fn require_real_ancestors(path: &Path) -> BridgeResult<()> {
+    for anc in path.ancestors() {
+        if anc.as_os_str().is_empty() {
+            break;
+        }
+        match lstat(anc)? {
+            Some(meta) => require_real_dir(anc, &meta)?,
+            None => return Err(io_msg(anc, "vanished while checking ancestors")),
+        }
+    }
+    Ok(())
+}
+
+/// Creates `dir` and any missing parents one level at a time. The deepest existing
+/// ancestor and every directory above it must be real directories (never a symlink), so
+/// nothing is ever created through a symlinked ancestor, and every component created here
+/// must end up a real directory too.
 fn create_real_dir_all(dir: &Path) -> BridgeResult<()> {
     let mut missing: Vec<&Path> = Vec::new();
     let mut cur = dir;
     loop {
         match lstat(cur)? {
-            Some(meta) => {
-                if missing.is_empty() {
-                    require_real_dir(cur, &meta)?;
-                }
+            Some(_) => {
+                require_real_ancestors(cur)?;
                 break;
             }
             None => {
@@ -1374,8 +1390,20 @@ fn stage_and_commit(
     let mut failure = None;
     for (file, _) in files {
         let target = job_dir.join(file);
+        // Re-check right before the swap: only a regular file (never a symlink or a
+        // directory) may be moved aside into the backup.
         let had_previous = match lstat(&target) {
-            Ok(m) => m.is_some(),
+            Ok(None) => false,
+            Ok(Some(m)) if !m.file_type().is_symlink() && m.is_file() => true,
+            Ok(Some(m)) => {
+                let why = if m.file_type().is_symlink() {
+                    "refusing to overwrite a symbolic link"
+                } else {
+                    "exists and is not a regular file"
+                };
+                failure = Some(io_msg(&target, why));
+                break;
+            }
             Err(e) => {
                 failure = Some(e);
                 break;
@@ -1426,9 +1454,18 @@ pub fn run_crash_telemetry_bridge(
     spec.validate()?;
     let out_dir = validate_out_dir(out_dir)?;
     let out_dir = out_dir.as_path();
-    // Refuse a symlinked or non-directory out_dir before doing any work.
-    if let Some(meta) = lstat(out_dir)? {
-        require_real_dir(out_dir, &meta)?;
+    // Refuse a symlinked or non-directory out_dir, or one below a symlinked ancestor,
+    // before doing any work.
+    let mut existing = Some(out_dir);
+    while let Some(p) = existing {
+        if p.as_os_str().is_empty() {
+            break;
+        }
+        if lstat(p)?.is_some() {
+            require_real_ancestors(p)?;
+            break;
+        }
+        existing = p.parent();
     }
 
     let body = build_body(spec);
