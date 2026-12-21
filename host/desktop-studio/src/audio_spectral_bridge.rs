@@ -54,6 +54,8 @@ pub const MAX_SAMPLE_RATE: u32 = 96_000;
 pub const MIN_FFT_SIZE: usize = 256;
 /// Maximum accepted FFT size (power of two).
 pub const MAX_FFT_SIZE: usize = 16_384;
+/// Maximum accepted number of STFT analysis windows per run.
+pub const MAX_STFT_WINDOWS: usize = 4_096;
 /// Minimum accepted signal duration in seconds.
 pub const MIN_DURATION_SECS: f64 = 0.1;
 /// Maximum accepted signal duration in seconds.
@@ -105,6 +107,7 @@ const PLOT_MARGIN_RIGHT: u32 = 16;
 const PLOT_MARGIN_TOP: u32 = 14;
 const PLOT_GAP: u32 = 18;
 const PLOT_MARGIN_BOTTOM: u32 = 16;
+const SPECTROGRAM_PLOT_WIDTH: usize = (PLOT_WIDTH - PLOT_MARGIN_X - PLOT_MARGIN_RIGHT) as usize;
 const BAND_BOUNDARIES_HZ: [f64; 4] = [60.0, 250.0, 2_000.0, 6_000.0];
 
 const WINDOWS_RESERVED: [&str; 22] = [
@@ -394,9 +397,10 @@ impl AudioSpectralSpec {
                 self.fft_size
             )));
         }
-        if self.hop_size == 0 || self.hop_size > self.fft_size {
+        let min_hop = (self.fft_size / 8).max(1);
+        if self.hop_size < min_hop || self.hop_size > self.fft_size {
             return Err(invalid(format!(
-                "hop_size {} must be in [1, fft_size={}]",
+                "hop_size {} must be in [{min_hop}, fft_size={}]",
                 self.hop_size, self.fft_size
             )));
         }
@@ -420,6 +424,12 @@ impl AudioSpectralSpec {
             )));
         }
         let frames = frames_f64 as usize;
+        let stft_windows = (frames - self.fft_size) / self.hop_size + 1;
+        if stft_windows > MAX_STFT_WINDOWS {
+            return Err(invalid(format!(
+                "STFT window count {stft_windows} exceeds maximum {MAX_STFT_WINDOWS}"
+            )));
+        }
         check_finite_range(
             "pre_gain_db",
             self.pre_gain_db,
@@ -1087,14 +1097,31 @@ struct StftData {
     half_bins: usize,
     avg_mag: Vec<f64>,
     avg_power: Vec<f64>,
-    frames_db: Vec<Vec<f32>>,
+    spectrogram_cols: Vec<Vec<f32>>,
 }
 
-fn compute_stft(mono: &[f32], fft_size: usize, hop_size: usize) -> Result<StftData, AudioSpectralError> {
+fn compute_stft(
+    mono: &[f32],
+    fft_size: usize,
+    hop_size: usize,
+    store_spectrogram: bool,
+) -> Result<StftData, AudioSpectralError> {
     if mono.len() < fft_size {
         return Err(AudioSpectralError::Dsp(format!(
             "signal length {} < fft_size {fft_size}",
             mono.len()
+        )));
+    }
+    let min_hop = (fft_size / 8).max(1);
+    if hop_size < min_hop || hop_size > fft_size {
+        return Err(invalid(format!(
+            "hop_size {hop_size} must be in [{min_hop}, fft_size={fft_size}]"
+        )));
+    }
+    let expected_windows = (mono.len() - fft_size) / hop_size + 1;
+    if expected_windows > MAX_STFT_WINDOWS {
+        return Err(invalid(format!(
+            "STFT window count {expected_windows} exceeds maximum {MAX_STFT_WINDOWS}"
         )));
     }
     let mut analyzer =
@@ -1111,14 +1138,31 @@ fn compute_stft(mono: &[f32], fft_size: usize, hop_size: usize) -> Result<StftDa
     let mut mag_buf = vec![0.0_f32; fft_size];
     let mut sum_mag = vec![0.0_f64; half_bins];
     let mut sum_power = vec![0.0_f64; half_bins];
-    let mut frames_db = Vec::new();
+    let col_count = expected_windows.min(SPECTROGRAM_PLOT_WIDTH);
+    let mut spectrogram_cols = if store_spectrogram {
+        vec![vec![0.0_f32; half_bins]; col_count]
+    } else {
+        Vec::new()
+    };
+    let mut col_counts = if store_spectrogram {
+        vec![0_u32; col_count]
+    } else {
+        Vec::new()
+    };
 
+    let mut frame_count = 0usize;
     let mut offset = 0usize;
     while offset + fft_size <= mono.len() {
         analyzer
             .magnitude_spectrum(&mono[offset..offset + fft_size], &mut mag_buf)
             .map_err(|e| AudioSpectralError::Dsp(e.to_string()))?;
-        let mut frame_db = Vec::with_capacity(half_bins);
+        let col_idx = if store_spectrogram {
+            let idx = ((frame_count * col_count) / expected_windows).min(col_count - 1);
+            col_counts[idx] += 1;
+            Some(idx)
+        } else {
+            None
+        };
         for k in 0..half_bins {
             let raw = f64::from(mag_buf[k]);
             let amp = if k == 0 || k == fft_size / 2 {
@@ -1133,13 +1177,27 @@ fn compute_stft(mono: &[f32], fft_size: usize, hop_size: usize) -> Result<StftDa
             };
             sum_mag[k] += amp;
             sum_power[k] += power;
-            frame_db.push(lin_to_db(amp) as f32);
+            if let Some(idx) = col_idx {
+                spectrogram_cols[idx][k] += lin_to_db(amp) as f32;
+            }
         }
-        frames_db.push(frame_db);
+        frame_count += 1;
         offset += hop_size;
     }
 
-    let frame_count = frames_db.len();
+    if store_spectrogram {
+        for (col, &count) in spectrogram_cols.iter_mut().zip(&col_counts) {
+            if count > 0 {
+                let inv_c = 1.0 / count as f32;
+                for v in col.iter_mut() {
+                    *v *= inv_c;
+                }
+            } else {
+                col.fill(DB_FLOOR as f32);
+            }
+        }
+    }
+
     let inv = 1.0 / frame_count as f64;
     let avg_mag: Vec<f64> = sum_mag.into_iter().map(|m| m * inv).collect();
     let avg_power: Vec<f64> = sum_power.into_iter().map(|p| p * inv).collect();
@@ -1149,7 +1207,7 @@ fn compute_stft(mono: &[f32], fft_size: usize, hop_size: usize) -> Result<StftDa
         half_bins,
         avg_mag,
         avg_power,
-        frames_db,
+        spectrogram_cols,
     })
 }
 
@@ -1456,19 +1514,24 @@ fn render_spectrogram_png(
     };
 
     // 1. Top panel: time-frequency spectrogram heatmap (post-DSP).
+    if post.spectrogram_cols.is_empty() {
+        return Err(AudioSpectralError::Dsp(
+            "spectrogram column buffer is empty".to_string(),
+        ));
+    }
     let spec_y0 = PLOT_MARGIN_TOP;
     let spec_y1 = spec_y0 + SPECTROGRAM_TOP_HEIGHT;
     let spec_h = spec_y1 - spec_y0;
-    let frame_count = post.frame_count.max(1);
+    let col_count = post.spectrogram_cols.len();
 
     for dy in 0..spec_h {
         let fy = 1.0 - (dy as f64 / (spec_h.saturating_sub(1)).max(1) as f64);
         let freq = f_min * (fy * log_span).exp();
         let bin = freq_to_bin(freq);
         for dx in 0..plot_w {
-            let fi = ((dx as usize) * frame_count) / (plot_w as usize).max(1);
-            let frame_idx = fi.min(post.frame_count.saturating_sub(1));
-            let db = f64::from(post.frames_db[frame_idx][bin]);
+            let ci = ((dx as usize) * col_count) / (plot_w as usize).max(1);
+            let col_idx = ci.min(col_count - 1);
+            let db = f64::from(post.spectrogram_cols[col_idx][bin]);
             let norm = (db - SPECTROGRAM_MIN_DB) / (SPECTROGRAM_MAX_DB - SPECTROGRAM_MIN_DB);
             set_px(&mut rgba, w, h, plot_x0 + dx, spec_y0 + dy, heat_color(norm));
         }
@@ -2018,8 +2081,8 @@ pub fn run_audio_spectral_bridge(
     // Run overlapping Hann-windowed STFT analysis on pre and post mono mixdowns.
     let pre_mono = stereo_f64_to_mono_f32(&pre_stereo);
     let post_mono = stereo_f64_to_mono_f32(&post_stereo);
-    let pre_stft = compute_stft(&pre_mono, spec.fft_size, spec.hop_size)?;
-    let post_stft = compute_stft(&post_mono, spec.fft_size, spec.hop_size)?;
+    let pre_stft = compute_stft(&pre_mono, spec.fft_size, spec.hop_size, false)?;
+    let post_stft = compute_stft(&post_mono, spec.fft_size, spec.hop_size, true)?;
 
     let bin_hz = f64::from(sr) / spec.fft_size as f64;
     let bands = analyze_bands(&pre_stft, &post_stft, sr, spec.fft_size);
@@ -2294,7 +2357,7 @@ mod tests {
         let mono: Vec<f32> = (0..frames)
             .map(|i| (0.5 * (TAU * freq * i as f64 / f64::from(sr)).sin()) as f32)
             .collect();
-        let stft = compute_stft(&mono, fft, 512).unwrap();
+        let stft = compute_stft(&mono, fft, 512, false).unwrap();
         let peaks = detect_top_peaks(&stft.avg_mag, f64::from(sr) / fft as f64, 1);
         assert_eq!(peaks.len(), 1);
         assert!(

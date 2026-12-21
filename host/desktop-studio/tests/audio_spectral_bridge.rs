@@ -9,7 +9,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use asset_db::{AssetDb, AssetKind, sha256_hex};
 use audio_spectral_bridge::{
     AudioSpectralError, AudioSpectralSpec, CompliancePolicy, CompressorSpec, DIAGNOSTICS_SCHEMA,
-    EqBandKind, EqBandSpec, LimiterSpec, PLOT_HEIGHT, PLOT_WIDTH, SpectralBandId, ToneComponent,
+    EqBandKind, EqBandSpec, LimiterSpec, MAX_DURATION_SECS, MAX_FFT_SIZE, MAX_SAMPLE_RATE,
+    MAX_STFT_WINDOWS, MIN_FFT_SIZE, PLOT_HEIGHT, PLOT_WIDTH, SpectralBandId, ToneComponent,
     URI_PREFIX, WAV_TRUE_PEAK_TOLERANCE_DB, run_audio_spectral_bridge,
 };
 
@@ -51,17 +52,22 @@ fn happy_path_emits_verified_artifacts_and_asset_db_graph() {
     assert_eq!(report.name, "master_demo");
     assert_eq!(report.sample_rate, 48_000);
     assert_eq!(report.frames, 24_000);
+    assert!((report.duration_secs - spec.duration_secs).abs() < 1e-12);
+    assert!(report.limiter_trim_db.is_finite() && report.limiter_trim_db <= 0.0);
     assert!(report.compliance.passed, "violations: {:?}", report.compliance.violations);
     assert_eq!(report.wav_metrics.clipped_samples, 0);
     assert!(report.wav_metrics.true_peak_dbtp <= spec.limiter.ceiling_dbtp + WAV_TRUE_PEAK_TOLERANCE_DB);
 
-    // Verify all 4 files exist on disk and match their reported hashes and lengths.
-    for info in [
-        &report.wav,
-        &report.bands_csv,
-        &report.spectrogram_png,
-        &report.diagnostics_json,
+    // Verify all 4 files exist on disk and match their reported hashes, paths, URIs, and lengths.
+    for (info, expected_rel) in [
+        (&report.wav, "mastered.wav"),
+        (&report.bands_csv, "spectral_bands.csv"),
+        (&report.spectrogram_png, "spectrogram.png"),
+        (&report.diagnostics_json, "diagnostics.json"),
     ] {
+        assert_eq!(info.relative_path, expected_rel);
+        assert_eq!(info.uri, format!("{URI_PREFIX}/{}/{expected_rel}", report.name));
+        assert_eq!(db.get(info.asset_id).unwrap().uri, info.uri);
         let disk = fs::read(&info.path).expect("artifact readable");
         assert_eq!(disk.len(), info.byte_len);
         assert_eq!(sha256_hex(&disk), info.sha256);
@@ -352,6 +358,7 @@ fn limiter_enforces_sample_and_true_peak_ceiling_under_heavy_drive() {
 
     let report = run_audio_spectral_bridge(&spec, tmp.path(), &mut db).expect("limiter run passes");
     assert!(report.pre_metrics.sample_peak > 1.0, "input should exceed 0 dBFS");
+    assert!(report.limiter_trim_db.is_finite() && report.limiter_trim_db <= 0.0);
     assert!(
         report.post_metrics.sample_peak_dbfs <= ceiling + 1e-3,
         "post sample peak {} > {ceiling}",
@@ -577,4 +584,69 @@ fn symlinked_output_dir_or_file_is_rejected() {
     assert!(matches!(err, AudioSpectralError::PathUnsafe(_)));
     assert_eq!(fs::read(&decoy).unwrap(), b"orig");
     assert_eq!(db.asset_count(), 0);
+}
+
+#[test]
+fn hostile_hop_size_and_excessive_stft_windows_are_rejected() {
+    let tmp = TempDirGuard::new("stft_limits");
+    let mut db = AssetDb::new();
+
+    // Exact hostile DoS case: 20s @ 96 kHz, fft_size=16384, hop_size=1 (~1.9M FFTs / ~62 GB).
+    let mut hostile = AudioSpectralSpec::demo("hostile_dos");
+    hostile.sample_rate = MAX_SAMPLE_RATE;
+    hostile.duration_secs = MAX_DURATION_SECS;
+    hostile.fft_size = MAX_FFT_SIZE;
+    hostile.hop_size = 1;
+    let err = hostile
+        .validate()
+        .expect_err("hostile hop_size=1 @ 20s/96kHz must be rejected");
+    assert!(matches!(err, AudioSpectralError::InvalidSpec(_)), "got {err}");
+    let err = run_audio_spectral_bridge(&hostile, tmp.path(), &mut db)
+        .expect_err("bridge must reject hostile STFT spec");
+    assert!(matches!(err, AudioSpectralError::InvalidSpec(_)), "got {err}");
+
+    // hop_size below fft_size / 8 must be rejected even when total windows <= MAX_STFT_WINDOWS.
+    let mut tiny_hop = AudioSpectralSpec::demo("tiny_hop");
+    tiny_hop.sample_rate = MAX_SAMPLE_RATE;
+    tiny_hop.duration_secs = 0.2;
+    tiny_hop.fft_size = MAX_FFT_SIZE;
+    tiny_hop.hop_size = MAX_FFT_SIZE / 8 - 1;
+    let err = tiny_hop
+        .validate()
+        .expect_err("hop_size < fft_size / 8 must be rejected");
+    assert!(matches!(err, AudioSpectralError::InvalidSpec(_)), "got {err}");
+
+    // Excessive total STFT window count must be rejected even when hop_size == fft_size.
+    let mut too_many_windows = AudioSpectralSpec::demo("too_many_windows");
+    too_many_windows.sample_rate = MAX_SAMPLE_RATE;
+    too_many_windows.duration_secs = MAX_DURATION_SECS;
+    too_many_windows.fft_size = MIN_FFT_SIZE;
+    too_many_windows.hop_size = MIN_FFT_SIZE;
+    let frames = (too_many_windows.duration_secs * f64::from(too_many_windows.sample_rate)).round() as usize;
+    let expected_windows = (frames - too_many_windows.fft_size) / too_many_windows.hop_size + 1;
+    assert!(expected_windows > MAX_STFT_WINDOWS);
+    let err = too_many_windows
+        .validate()
+        .expect_err("excessive STFT window count must be rejected");
+    assert!(matches!(err, AudioSpectralError::InvalidSpec(_)), "got {err}");
+
+    assert_eq!(db.asset_count(), 0);
+    assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 0);
+
+    // A valid spec whose window count exceeds the spectrogram plot width (576 cols)
+    // but stays within MAX_STFT_WINDOWS must succeed and downsample cleanly.
+    let mut downsampled = AudioSpectralSpec::demo("downsampled_cols");
+    downsampled.sample_rate = 48_000;
+    downsampled.duration_secs = 1.0;
+    downsampled.fft_size = MIN_FFT_SIZE;
+    downsampled.hop_size = MIN_FFT_SIZE / 4;
+    let report = run_audio_spectral_bridge(&downsampled, tmp.path(), &mut db)
+        .expect("bounded high-window-count spec should succeed");
+    assert!(report.spectral.frame_count > PLOT_WIDTH as usize);
+    assert!(report.spectral.frame_count <= MAX_STFT_WINDOWS);
+    let png_bytes = fs::read(&report.spectrogram_png.path).expect("read spectrogram");
+    let decoded = mediaio::png::decode_png(&png_bytes, &mediaio::limits::DecodeLimits::standard_4k())
+        .expect("valid downsampled PNG");
+    assert_eq!(decoded.width, PLOT_WIDTH);
+    assert_eq!(decoded.height, PLOT_HEIGHT);
 }
