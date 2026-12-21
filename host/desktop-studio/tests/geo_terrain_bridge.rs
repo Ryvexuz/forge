@@ -1207,3 +1207,211 @@ fn fail_closed_validation_rejects_bad_inputs_with_zero_side_effects() {
     assert!(!out_dir.exists(), "failed runs must not create out_dir");
     assert_eq!(db.asset_count(), 0, "failed runs must not populate AssetDb");
 }
+
+#[test]
+fn rejects_geographic_and_non_metric_crs_dems_fail_closed() {
+    let tmp = TempDir::new("geographic_crs");
+    let fixture_dir = tmp.path().join("fixtures");
+    fs::create_dir_all(&fixture_dir).expect("create fixture dir");
+    let out_dir = tmp.path().join("must_not_be_created");
+    let mut db = AssetDb::new();
+
+    // 1. Geographic CRS GeoTIFFs (both coarse 0.01 deg that would pass numeric cellsize
+    // bounds and 1-arc-second 1/3600 deg) must fail up front with InvalidCrs.
+    for (tag, cellsize_deg) in [("coarse_deg", 0.01_f64), ("one_arcsec", 1.0_f64 / 3600.0)] {
+        let tif_path = fixture_dir.join(format!("wgs84_{tag}.tif"));
+        let dem = DemGrid {
+            ncols: 5,
+            nrows: 5,
+            xllcorner: -122.0,
+            yllcorner: 46.5,
+            cellsize: cellsize_deg,
+            nodata: -9999.0,
+            data: vec![1_200.0; 25],
+        };
+        GeoRaster::from_dem_grid(&dem, "EPSG:4326")
+            .expect("build geographic GeoRaster")
+            .write_geotiff(&tif_path)
+            .expect("write geographic GeoTIFF");
+
+        let mut spec = GeoTerrainSpec::procedural_alpine(format!("geo_tif_{tag}"), 5, 5);
+        spec.source = TerrainDemSource::GeoTiffPath(tif_path);
+        let err = run_geo_terrain_bridge(&spec, &out_dir, &mut db)
+            .expect_err("geographic CRS GeoTIFF must be rejected");
+        assert!(
+            matches!(err, GeoTerrainError::InvalidCrs(_)),
+            "{tag}: expected InvalidCrs, got {err:?} ({err})"
+        );
+        let msg = err.to_string().to_ascii_lowercase();
+        assert!(
+            msg.contains("geographic") || msg.contains("degree"),
+            "{tag}: error message should explain geographic/degree rejection: {err}"
+        );
+    }
+
+    // 2. ExplicitGrid and Procedural DEMs with geographic CRS definitions must fail closed.
+    for geo_crs in [
+        "EPSG:4326",
+        "EPSG:4269",
+        "+proj=longlat +datum=WGS84 +no_defs",
+    ] {
+        let mut proc_spec = GeoTerrainSpec::procedural_alpine("geo_proc", 4, 4);
+        proc_spec.crs = geo_crs.to_owned();
+        let err = run_geo_terrain_bridge(&proc_spec, &out_dir, &mut db)
+            .expect_err("procedural geographic CRS must be rejected");
+        assert!(
+            matches!(err, GeoTerrainError::InvalidCrs(_)),
+            "procedural {geo_crs}: expected InvalidCrs, got {err:?}"
+        );
+
+        let mut grid_spec = GeoTerrainSpec::procedural_alpine("geo_grid", 4, 4);
+        grid_spec.crs = geo_crs.to_owned();
+        grid_spec.source = TerrainDemSource::ExplicitGrid {
+            ncols: 4,
+            nrows: 4,
+            xllcorner: -122.0,
+            yllcorner: 46.5,
+            cellsize_m: 1.0 / 3600.0,
+            elevations_m: vec![500.0; 16],
+        };
+        let err = run_geo_terrain_bridge(&grid_spec, &out_dir, &mut db)
+            .expect_err("explicit grid geographic CRS must be rejected");
+        assert!(
+            matches!(err, GeoTerrainError::InvalidCrs(_)),
+            "explicit {geo_crs}: expected InvalidCrs, got {err:?}"
+        );
+    }
+
+    // 3. Non-metric projected CRS (feet) and geocentric CRS must also fail closed.
+    for non_metric_crs in [
+        "+proj=utm +zone=10 +datum=WGS84 +units=ft +no_defs",
+        "EPSG:4978",
+    ] {
+        let mut spec = GeoTerrainSpec::procedural_alpine("non_metric", 4, 4);
+        spec.crs = non_metric_crs.to_owned();
+        let err = run_geo_terrain_bridge(&spec, &out_dir, &mut db)
+            .expect_err("non-metric/non-planar CRS must be rejected");
+        assert!(
+            matches!(err, GeoTerrainError::InvalidCrs(_)),
+            "{non_metric_crs}: expected InvalidCrs, got {err:?}"
+        );
+    }
+
+    assert!(
+        !out_dir.exists(),
+        "rejected CRS runs must not create out_dir"
+    );
+    assert_eq!(
+        db.asset_count(),
+        0,
+        "rejected CRS runs must not touch AssetDb"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn rejects_symlinked_out_dir_parents_and_artifact_targets_without_external_writes() {
+    use std::os::unix::fs::symlink;
+
+    let tmp = TempDir::new("symlink_escape");
+    let root = tmp.path();
+    let outside_dir = root.join("outside_sandbox");
+    fs::create_dir_all(&outside_dir).expect("create outside dir");
+
+    let spec = GeoTerrainSpec::procedural_alpine("symlink_guard", 5, 5);
+    let mut db = AssetDb::new();
+
+    // 1. `out_dir` itself is a symlink to an existing outside directory.
+    let linked_out_dir = root.join("linked_out");
+    symlink(&outside_dir, &linked_out_dir).expect("create out_dir symlink");
+    let err = run_geo_terrain_bridge(&spec, &linked_out_dir, &mut db)
+        .expect_err("symlinked out_dir must be rejected");
+    assert!(
+        matches!(err, GeoTerrainError::InvalidOutputDir(_)),
+        "expected InvalidOutputDir for symlinked out_dir, got {err:?}"
+    );
+    assert_eq!(
+        fs::read_dir(&outside_dir).unwrap().count(),
+        0,
+        "symlinked out_dir must not write anything into outside_dir"
+    );
+
+    // 2. `out_dir` is a dangling symlink pointing outside.
+    let dangling_target = outside_dir.join("dangling_dir");
+    let dangling_out_dir = root.join("dangling_out");
+    symlink(&dangling_target, &dangling_out_dir).expect("create dangling out_dir symlink");
+    let err = run_geo_terrain_bridge(&spec, &dangling_out_dir, &mut db)
+        .expect_err("dangling symlink out_dir must be rejected");
+    assert!(
+        matches!(err, GeoTerrainError::InvalidOutputDir(_)),
+        "expected InvalidOutputDir for dangling out_dir, got {err:?}"
+    );
+    assert!(!dangling_target.exists());
+
+    // 3. An existing parent component of `out_dir` is a symlink.
+    let nested_under_link = linked_out_dir.join("nested").join("artifacts");
+    let err = run_geo_terrain_bridge(&spec, &nested_under_link, &mut db)
+        .expect_err("symlinked parent component of out_dir must be rejected");
+    assert!(
+        matches!(err, GeoTerrainError::InvalidOutputDir(_)),
+        "expected InvalidOutputDir for symlinked parent component, got {err:?}"
+    );
+    assert!(!outside_dir.join("nested").exists());
+
+    // 4. `out_dir` is a real directory, but target artifact paths (including the 4th artifact
+    // `metadata.json` and a dangling `relief.png`) are symlinks pointing outside `out_dir`.
+    let real_out_dir = root.join("real_out");
+    fs::create_dir_all(&real_out_dir).expect("create real out_dir");
+
+    let sentinel_path = outside_dir.join("sentinel.txt");
+    let sentinel_bytes = b"DO_NOT_OVERWRITE_EXTERNAL_FILE";
+    fs::write(&sentinel_path, sentinel_bytes).expect("write outside sentinel");
+
+    for artifact_name in ["symlink_guard_terrain.obj", "symlink_guard_metadata.json"] {
+        let link_path = real_out_dir.join(artifact_name);
+        symlink(&sentinel_path, &link_path).expect("create artifact symlink");
+
+        let err = run_geo_terrain_bridge(&spec, &real_out_dir, &mut db)
+            .expect_err("symlinked artifact target must be rejected");
+        assert!(
+            matches!(err, GeoTerrainError::Io(_)),
+            "{artifact_name}: expected Io error, got {err:?}"
+        );
+        assert_eq!(
+            fs::read(&sentinel_path).expect("read sentinel"),
+            sentinel_bytes,
+            "{artifact_name}: external symlink target must remain unmodified"
+        );
+        // No sibling artifacts should have been partially written either.
+        let entries: Vec<_> = fs::read_dir(&real_out_dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(
+            entries.len(),
+            1,
+            "{artifact_name}: failed run must not leave partial sibling artifacts: {entries:?}"
+        );
+        fs::remove_file(&link_path).expect("cleanup artifact symlink");
+    }
+
+    // 5. Dangling symlink at an artifact target must not create a file outside `out_dir`.
+    let dangling_external_png = outside_dir.join("must_not_be_created.png");
+    let dangling_png_link = real_out_dir.join("symlink_guard_relief.png");
+    symlink(&dangling_external_png, &dangling_png_link).expect("create dangling png symlink");
+    let err = run_geo_terrain_bridge(&spec, &real_out_dir, &mut db)
+        .expect_err("dangling artifact symlink must be rejected");
+    assert!(
+        matches!(err, GeoTerrainError::Io(_)),
+        "dangling png symlink: expected Io error, got {err:?}"
+    );
+    assert!(
+        !dangling_external_png.exists(),
+        "dangling artifact symlink must not create target outside out_dir"
+    );
+    assert_eq!(
+        db.asset_count(),
+        0,
+        "symlink-rejected runs must not populate AssetDb"
+    );
+}

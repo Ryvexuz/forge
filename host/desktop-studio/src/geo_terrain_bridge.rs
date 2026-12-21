@@ -19,13 +19,14 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::{self, Write as _};
 use std::fs;
+use std::io;
 use std::path::{Component, Path, PathBuf};
 
 use asset_db::{AssetDb, AssetId, AssetKind, sha256_hex};
 use foundation::json::{JsonValue, to_json_pretty};
 use gis_core::{
-    DemGrid, GeoBounds, GeoFeature, GeoGeometry, GeoRaster, HillshadeParams, LineOfSightResult,
-    compute_hillshade, line_of_sight,
+    CrsInfo, DemGrid, GeoBounds, GeoFeature, GeoGeometry, GeoRaster, HillshadeParams,
+    LineOfSightResult, compute_hillshade, line_of_sight,
 };
 use mediaio::export_rgba_png_bytes;
 use mesh_kernel::halfedge::Mesh;
@@ -384,6 +385,17 @@ pub fn run_geo_terrain_bridge(
 ) -> Result<GeoTerrainReport, GeoTerrainError> {
     validate_asset_name("asset_name", &spec.asset_name)?;
     validate_output_dir(out_dir)?;
+    let mesh_file = format!("{}_terrain.obj", spec.asset_name);
+    let png_file = format!("{}_relief.png", spec.asset_name);
+    let csv_file = format!("{}_profile.csv", spec.asset_name);
+    let metadata_file = format!("{}_metadata.json", spec.asset_name);
+    let mesh_path = out_dir.join(&mesh_file);
+    let png_path = out_dir.join(&png_file);
+    let csv_path = out_dir.join(&csv_file);
+    let metadata_path = out_dir.join(&metadata_file);
+    for target in [&mesh_path, &png_path, &csv_path, &metadata_path] {
+        validate_artifact_target_path(target)?;
+    }
     validate_preview_dims(spec.preview_width, spec.preview_height)?;
     validate_vertical_exaggeration(spec.vertical_exaggeration)?;
     validate_hillshade(&spec.hillshade)?;
@@ -442,11 +454,6 @@ pub fn run_geo_terrain_bridge(
     let csv_uri = format!("{prefix}/profile.csv");
     let metadata_uri = format!("{prefix}/metadata.json");
 
-    let mesh_file = format!("{}_terrain.obj", spec.asset_name);
-    let png_file = format!("{}_relief.png", spec.asset_name);
-    let csv_file = format!("{}_profile.csv", spec.asset_name);
-    let metadata_file = format!("{}_metadata.json", spec.asset_name);
-
     let dem_sha256 = sha256_hex(dem_ascii.as_bytes());
     let mesh_sha256 = sha256_hex(obj_text.as_bytes());
     let png_sha256 = sha256_hex(&png_bytes);
@@ -478,17 +485,10 @@ pub fn run_geo_terrain_bridge(
     let metadata_sha256 = sha256_hex(metadata_json.as_bytes());
 
     // All validation and computation succeeded; commit artifacts to disk and AssetDb.
-    fs::create_dir_all(out_dir).map_err(|e| {
-        GeoTerrainError::Io(format!(
-            "failed to create output directory {}: {e}",
-            out_dir.display()
-        ))
-    })?;
-
-    let mesh_path = out_dir.join(&mesh_file);
-    let png_path = out_dir.join(&png_file);
-    let csv_path = out_dir.join(&csv_file);
-    let metadata_path = out_dir.join(&metadata_file);
+    ensure_safe_output_dir(out_dir)?;
+    for target in [&mesh_path, &png_path, &csv_path, &metadata_path] {
+        validate_artifact_target_path(target)?;
+    }
 
     write_file_checked(&mesh_path, obj_text.as_bytes())?;
     write_file_checked(&png_path, &png_bytes)?;
@@ -662,13 +662,113 @@ fn validate_path_safety(path: &Path, label: &str) -> Result<(), String> {
 
 fn validate_output_dir(out_dir: &Path) -> Result<(), GeoTerrainError> {
     validate_path_safety(out_dir, "out_dir").map_err(GeoTerrainError::InvalidOutputDir)?;
-    if out_dir.exists() && !out_dir.is_dir() {
-        return Err(GeoTerrainError::InvalidOutputDir(format!(
-            "out_dir {} exists and is not a directory",
-            out_dir.display()
-        )));
+    let mut prefix = PathBuf::new();
+    for comp in out_dir.components() {
+        prefix.push(comp);
+        match comp {
+            Component::Prefix(_) | Component::RootDir | Component::CurDir => continue,
+            Component::ParentDir | Component::Normal(_) => {}
+        }
+        match fs::symlink_metadata(&prefix) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(GeoTerrainError::InvalidOutputDir(format!(
+                    "out_dir component {} is a symlink (refusing symlink escape)",
+                    prefix.display()
+                )));
+            }
+            Ok(meta) if !meta.file_type().is_dir() => {
+                return Err(GeoTerrainError::InvalidOutputDir(format!(
+                    "out_dir {} exists and is not a directory",
+                    prefix.display()
+                )));
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => break,
+            Err(e) => {
+                return Err(GeoTerrainError::InvalidOutputDir(format!(
+                    "failed to inspect out_dir component {}: {e}",
+                    prefix.display()
+                )));
+            }
+        }
     }
     Ok(())
+}
+
+fn ensure_safe_output_dir(out_dir: &Path) -> Result<(), GeoTerrainError> {
+    validate_path_safety(out_dir, "out_dir").map_err(GeoTerrainError::InvalidOutputDir)?;
+    let mut prefix = PathBuf::new();
+    for comp in out_dir.components() {
+        prefix.push(comp);
+        match comp {
+            Component::Prefix(_) | Component::RootDir | Component::CurDir => continue,
+            Component::ParentDir | Component::Normal(_) => {}
+        }
+        match fs::symlink_metadata(&prefix) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(GeoTerrainError::InvalidOutputDir(format!(
+                    "out_dir component {} is a symlink (refusing symlink escape)",
+                    prefix.display()
+                )));
+            }
+            Ok(meta) if !meta.file_type().is_dir() => {
+                return Err(GeoTerrainError::InvalidOutputDir(format!(
+                    "out_dir {} exists and is not a directory",
+                    prefix.display()
+                )));
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                if let Err(create_err) = fs::create_dir(&prefix) {
+                    if create_err.kind() == io::ErrorKind::AlreadyExists {
+                        let meta = fs::symlink_metadata(&prefix).map_err(|me| {
+                            GeoTerrainError::Io(format!(
+                                "failed to inspect output directory {}: {me}",
+                                prefix.display()
+                            ))
+                        })?;
+                        if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                            return Err(GeoTerrainError::InvalidOutputDir(format!(
+                                "out_dir component {} is not a safe directory",
+                                prefix.display()
+                            )));
+                        }
+                    } else {
+                        return Err(GeoTerrainError::Io(format!(
+                            "failed to create output directory {}: {create_err}",
+                            prefix.display()
+                        )));
+                    }
+                }
+            }
+            Err(e) => {
+                return Err(GeoTerrainError::Io(format!(
+                    "failed to inspect output directory {}: {e}",
+                    prefix.display()
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_artifact_target_path(path: &Path) -> Result<(), GeoTerrainError> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => Err(GeoTerrainError::Io(format!(
+            "refusing to write artifact through symlink {}",
+            path.display()
+        ))),
+        Ok(meta) if !meta.file_type().is_file() => Err(GeoTerrainError::Io(format!(
+            "refusing to write artifact to non-regular path {}",
+            path.display()
+        ))),
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(GeoTerrainError::Io(format!(
+            "failed to inspect artifact target {}: {e}",
+            path.display()
+        ))),
+    }
 }
 
 fn validate_preview_dims(width: u32, height: u32) -> Result<(), GeoTerrainError> {
@@ -717,6 +817,212 @@ fn validate_crs_string(crs: &str) -> Result<(), GeoTerrainError> {
         )));
     }
     Ok(())
+}
+
+fn validate_projected_metric_crs_str(crs: &str) -> Result<(), GeoTerrainError> {
+    validate_crs_string(crs)?;
+    let info = CrsInfo::from_definition(crs.trim())
+        .map_err(|e| GeoTerrainError::InvalidCrs(e.to_string()))?;
+    validate_projected_metric_crs(&info)
+}
+
+fn validate_projected_metric_crs(crs: &CrsInfo) -> Result<(), GeoTerrainError> {
+    let label = crs.definition();
+    if crs.is_geographic {
+        return Err(GeoTerrainError::InvalidCrs(format!(
+            "geographic (angular/degree) CRS '{label}' is not supported; reproject the DEM to a projected metric CRS (e.g. UTM / EPSG:32610) before building terrain geometry"
+        )));
+    }
+    validate_wkt_projected_metric(crs.wkt.trim(), label)
+}
+
+fn validate_wkt_projected_metric(wkt: &str, label: &str) -> Result<(), GeoTerrainError> {
+    let Some((keyword, body)) = wkt_root_node(wkt) else {
+        return Err(GeoTerrainError::InvalidCrs(format!(
+            "CRS '{label}' has missing or malformed WKT; a projected metric CRS or explicit planar metric coordinate system is required"
+        )));
+    };
+    let upper = keyword.to_ascii_uppercase();
+    match upper.as_str() {
+        "GEOGCS" | "GEOGCRS" | "GEOGRAPHICCRS" => Err(GeoTerrainError::InvalidCrs(format!(
+            "geographic (angular/degree) CRS '{label}' is not supported; reproject the DEM to a projected metric CRS (e.g. UTM / EPSG:32610) before building terrain geometry"
+        ))),
+        "COMPD_CS" | "COMPOUNDCRS" => {
+            for elem in wkt_top_level_elements(body) {
+                if let Some((child_kw, _)) = wkt_root_node(elem) {
+                    let child_upper = child_kw.to_ascii_uppercase();
+                    if matches!(
+                        child_upper.as_str(),
+                        "GEOGCS"
+                            | "GEOGCRS"
+                            | "GEOGRAPHICCRS"
+                            | "PROJCS"
+                            | "PROJCRS"
+                            | "LOCAL_CS"
+                            | "ENGCRS"
+                            | "ENGINEERINGCRS"
+                            | "GEOCCS"
+                            | "GEODCRS"
+                            | "GEODETICCRS"
+                    ) {
+                        return validate_wkt_projected_metric(elem, label);
+                    }
+                }
+            }
+            Err(GeoTerrainError::InvalidCrs(format!(
+                "compound CRS '{label}' has no recognizable horizontal projected metric CRS"
+            )))
+        }
+        "PROJCS" | "PROJCRS" | "LOCAL_CS" | "ENGCRS" | "ENGINEERINGCRS" => {
+            let Some((unit_name, to_meters)) = wkt_parse_linear_unit(body) else {
+                return Err(GeoTerrainError::InvalidCrs(format!(
+                    "CRS '{label}' does not declare linear metre units; require a projected metric CRS or explicit planar metric coordinates"
+                )));
+            };
+            if !to_meters.is_finite() || (to_meters - 1.0).abs() > 1e-6 {
+                return Err(GeoTerrainError::InvalidCrs(format!(
+                    "CRS '{label}' uses non-metric linear unit '{unit_name}' ({to_meters} m/unit); require a projected metric CRS in metres"
+                )));
+            }
+            Ok(())
+        }
+        _ => Err(GeoTerrainError::InvalidCrs(format!(
+            "CRS '{label}' ({upper}) is not a projected or planar metric CRS; require a projected metric CRS (e.g. UTM / EPSG:32610)"
+        ))),
+    }
+}
+
+fn wkt_root_node(wkt: &str) -> Option<(&str, &str)> {
+    let trimmed = wkt.trim();
+    let bytes = trimmed.as_bytes();
+    let mut in_quotes = false;
+    let mut open_idx = None;
+    for (idx, &b) in bytes.iter().enumerate() {
+        if b == b'"' {
+            in_quotes = !in_quotes;
+        } else if !in_quotes && b == b'[' {
+            open_idx = Some(idx);
+            break;
+        }
+    }
+    let open = open_idx?;
+    let keyword = trimmed[..open].trim();
+    if keyword.is_empty() {
+        return None;
+    }
+
+    let mut depth = 0usize;
+    let mut quote = false;
+    let mut i = open;
+    let mut close_idx = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'"' {
+            if quote && i + 1 < bytes.len() && bytes[i + 1] == b'"' {
+                i += 2;
+                continue;
+            }
+            quote = !quote;
+        } else if !quote {
+            if b == b'[' {
+                depth += 1;
+            } else if b == b']' {
+                depth -= 1;
+                if depth == 0 {
+                    close_idx = Some(i);
+                    break;
+                }
+            }
+        }
+        i += 1;
+    }
+    let close = close_idx?;
+    Some((keyword, &trimmed[open + 1..close]))
+}
+
+fn wkt_top_level_elements(body: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let bytes = body.as_bytes();
+    let mut depth = 0usize;
+    let mut quote = false;
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'"' {
+            if quote && i + 1 < bytes.len() && bytes[i + 1] == b'"' {
+                i += 2;
+                continue;
+            }
+            quote = !quote;
+        } else if !quote {
+            match b {
+                b'[' => depth += 1,
+                b']' => depth = depth.saturating_sub(1),
+                b',' if depth == 0 => {
+                    out.push(body[start..i].trim());
+                    start = i + 1;
+                }
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    if start <= body.len() {
+        let tail = body[start..].trim();
+        if !tail.is_empty() {
+            out.push(tail);
+        }
+    }
+    out
+}
+
+fn wkt_parse_linear_unit(body: &str) -> Option<(String, f64)> {
+    let parse_unit_node = |elem: &str| -> Option<(String, f64)> {
+        let (kw, inner) = wkt_root_node(elem)?;
+        if !kw.eq_ignore_ascii_case("UNIT") && !kw.eq_ignore_ascii_case("LENGTHUNIT") {
+            return None;
+        }
+        let parts = wkt_top_level_elements(inner);
+        if parts.len() < 2 {
+            return None;
+        }
+        let name = parts[0]
+            .trim()
+            .trim_start_matches('"')
+            .trim_end_matches('"')
+            .to_owned();
+        let factor = parts[1].trim().parse::<f64>().ok()?;
+        Some((name, factor))
+    };
+
+    for elem in wkt_top_level_elements(body) {
+        if let Some(unit) = parse_unit_node(elem) {
+            return Some(unit);
+        }
+    }
+    // WKT2 fallback: LENGTHUNIT nested inside CS[...]/AXIS[...].
+    for elem in wkt_top_level_elements(body) {
+        if let Some((kw, cs_body)) = wkt_root_node(elem)
+            && kw.eq_ignore_ascii_case("CS")
+        {
+            for cs_elem in wkt_top_level_elements(cs_body) {
+                if let Some(unit) = parse_unit_node(cs_elem) {
+                    return Some(unit);
+                }
+                if let Some((ax_kw, ax_body)) = wkt_root_node(cs_elem)
+                    && ax_kw.eq_ignore_ascii_case("AXIS")
+                {
+                    for ax_elem in wkt_top_level_elements(ax_body) {
+                        if let Some(unit) = parse_unit_node(ax_elem) {
+                            return Some(unit);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
 }
 
 fn validate_grid_geometry(
@@ -785,7 +1091,7 @@ fn build_or_ingest_raster(spec: &GeoTerrainSpec) -> Result<(GeoRaster, DemGrid),
             cellsize_m,
             elevations_m,
         } => {
-            validate_crs_string(&spec.crs)?;
+            validate_projected_metric_crs_str(&spec.crs)?;
             let expected =
                 validate_grid_geometry(*ncols, *nrows, *xllcorner, *yllcorner, *cellsize_m)?;
             if elevations_m.len() != expected {
@@ -806,6 +1112,7 @@ fn build_or_ingest_raster(spec: &GeoTerrainSpec) -> Result<(GeoRaster, DemGrid),
             };
             let raster = GeoRaster::from_dem_grid(&dem, spec.crs.trim())
                 .map_err(|e| GeoTerrainError::InvalidCrs(e.to_string()))?;
+            validate_projected_metric_crs(raster.crs())?;
             Ok((raster, dem))
         }
         TerrainDemSource::Procedural {
@@ -816,7 +1123,7 @@ fn build_or_ingest_raster(spec: &GeoTerrainSpec) -> Result<(GeoRaster, DemGrid),
             cellsize_m,
             profile,
         } => {
-            validate_crs_string(&spec.crs)?;
+            validate_projected_metric_crs_str(&spec.crs)?;
             let expected =
                 validate_grid_geometry(*ncols, *nrows, *xllcorner, *yllcorner, *cellsize_m)?;
             let data = generate_procedural_elevations(
@@ -840,6 +1147,7 @@ fn build_or_ingest_raster(spec: &GeoTerrainSpec) -> Result<(GeoRaster, DemGrid),
             };
             let raster = GeoRaster::from_dem_grid(&dem, spec.crs.trim())
                 .map_err(|e| GeoTerrainError::InvalidCrs(e.to_string()))?;
+            validate_projected_metric_crs(raster.crs())?;
             Ok((raster, dem))
         }
         TerrainDemSource::GeoTiffPath(path) => {
@@ -851,6 +1159,7 @@ fn build_or_ingest_raster(spec: &GeoTerrainSpec) -> Result<(GeoRaster, DemGrid),
                 )));
             }
             let raster = GeoRaster::open(path).map_err(|e| GeoTerrainError::Gis(e.to_string()))?;
+            validate_projected_metric_crs(raster.crs())?;
             let (ncols, nrows) = raster.dims();
             let dem = raster
                 .to_dem_grid()
@@ -2154,7 +2463,90 @@ fn build_metadata_json(input: MetadataJsonInput<'_>) -> Result<String, GeoTerrai
     Ok(json)
 }
 
+#[cfg(unix)]
+fn configure_nofollow(opts: &mut fs::OpenOptions) {
+    use std::os::unix::fs::OpenOptionsExt as _;
+
+    #[cfg(all(
+        target_os = "linux",
+        any(
+            target_arch = "x86_64",
+            target_arch = "x86",
+            target_arch = "riscv64",
+            target_arch = "s390x",
+            target_arch = "loongarch64"
+        )
+    ))]
+    const O_NOFOLLOW: i32 = 0o400_000;
+
+    #[cfg(all(
+        target_os = "linux",
+        any(
+            target_arch = "aarch64",
+            target_arch = "arm",
+            target_arch = "powerpc",
+            target_arch = "powerpc64"
+        )
+    ))]
+    const O_NOFOLLOW: i32 = 0o100_000;
+
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))]
+    const O_NOFOLLOW: i32 = 0x0100;
+
+    #[cfg(not(any(
+        all(
+            target_os = "linux",
+            any(
+                target_arch = "x86_64",
+                target_arch = "x86",
+                target_arch = "riscv64",
+                target_arch = "s390x",
+                target_arch = "loongarch64",
+                target_arch = "aarch64",
+                target_arch = "arm",
+                target_arch = "powerpc",
+                target_arch = "powerpc64"
+            )
+        ),
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    )))]
+    const O_NOFOLLOW: i32 = 0;
+
+    opts.custom_flags(O_NOFOLLOW);
+}
+
+#[cfg(not(unix))]
+fn configure_nofollow(_opts: &mut fs::OpenOptions) {}
+
 fn write_file_checked(path: &Path, bytes: &[u8]) -> Result<(), GeoTerrainError> {
-    fs::write(path, bytes)
+    validate_artifact_target_path(path)?;
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    configure_nofollow(&mut opts);
+    let mut file = opts
+        .open(path)
+        .map_err(|e| GeoTerrainError::Io(format!("failed to open {}: {e}", path.display())))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| GeoTerrainError::Io(format!("failed to stat {}: {e}", path.display())))?;
+    if !meta.file_type().is_file() {
+        return Err(GeoTerrainError::Io(format!(
+            "refusing to write artifact to non-regular file {}",
+            path.display()
+        )));
+    }
+    io::Write::write_all(&mut file, bytes)
         .map_err(|e| GeoTerrainError::Io(format!("failed to write {}: {e}", path.display())))
 }
