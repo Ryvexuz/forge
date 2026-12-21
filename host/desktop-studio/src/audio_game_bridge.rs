@@ -866,7 +866,92 @@ fn cue_sheet_json(input: &CueSheetInput<'_>) -> String {
     j
 }
 
+/// Rejects `path` if it is a symlink or exists as anything other than a directory.
+/// A missing path is accepted (it will be created).
+fn check_dir_target(path: &Path) -> Result<(), AudioGameBridgeError> {
+    match fs::symlink_metadata(path) {
+        Ok(m) if m.file_type().is_symlink() => Err(AudioGameBridgeError::Io(format!(
+            "refusing symlinked directory {}",
+            path.display()
+        ))),
+        Ok(m) if !m.is_dir() => Err(AudioGameBridgeError::Io(format!(
+            "{} exists and is not a directory",
+            path.display()
+        ))),
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(AudioGameBridgeError::Io(format!(
+            "stat {}: {e}",
+            path.display()
+        ))),
+    }
+}
+
+/// Rejects `path` if it is a symlink or exists as anything other than a regular file.
+/// A missing path is accepted (it will be created).
+fn check_file_target(path: &Path) -> Result<(), AudioGameBridgeError> {
+    match fs::symlink_metadata(path) {
+        Ok(m) if m.file_type().is_symlink() => Err(AudioGameBridgeError::Io(format!(
+            "refusing symlinked output file {}",
+            path.display()
+        ))),
+        Ok(m) if !m.is_file() => Err(AudioGameBridgeError::Io(format!(
+            "{} exists and is not a regular file",
+            path.display()
+        ))),
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(AudioGameBridgeError::Io(format!(
+            "stat {}: {e}",
+            path.display()
+        ))),
+    }
+}
+
+/// Validates the whole output tree (`out_dir`, `<out_dir>/<name>`, `stems/` and every
+/// artifact file) before anything is created or written.
+fn check_output_tree(dirs: &[&Path], files: &[&Path]) -> Result<(), AudioGameBridgeError> {
+    for d in dirs {
+        check_dir_target(d)?;
+    }
+    for f in files {
+        check_file_target(f)?;
+    }
+    Ok(())
+}
+
+/// Fails if adding the bridge's dependency edges (each `(dependent, depends_on)` URI
+/// pair) would close a cycle through edges already in `db`. Read-only, so it runs
+/// before any upsert and `add_dependency` cannot fail after partial registration.
+///
+/// New edges only point down the rank order cue > master > stems, so a cycle needs an
+/// existing path from a lower-ranked target back up to a higher-ranked one; that is
+/// exactly an existing dependent relation checked here for every new pair.
+fn check_no_reverse_dependencies(
+    db: &AssetDb,
+    edges: &[(&str, &str)],
+) -> Result<(), AudioGameBridgeError> {
+    for &(from, to) in edges {
+        if from == to {
+            return Err(AudioGameBridgeError::AssetDb(format!(
+                "self dependency on {from}"
+            )));
+        }
+        let (Some(from_rec), Some(to_rec)) = (db.get_by_uri(from), db.get_by_uri(to)) else {
+            // A URI not yet in the db has no edges, so it cannot close a cycle.
+            continue;
+        };
+        if db.transitive_dependents(from_rec.id).contains(&to_rec.id) {
+            return Err(AudioGameBridgeError::AssetDb(format!(
+                "existing dependency {to} -> {from} would form a cycle with {from} -> {to}"
+            )));
+        }
+    }
+    Ok(())
+}
+
 fn write_and_verify(path: &Path, bytes: &[u8]) -> Result<(), AudioGameBridgeError> {
+    check_file_target(path)?;
     fs::write(path, bytes)
         .map_err(|e| AudioGameBridgeError::Io(format!("write {}: {e}", path.display())))?;
     let back = fs::read(path)
@@ -1015,24 +1100,58 @@ pub fn run_audio_game_bridge(
         stems: &stem_rows,
     });
 
-    // 5. Write artifacts.
+    // 5. Pre-check AssetDb dependency edges so registration cannot fail half-way.
+    let prefix = bridge_uri_prefix(&spec.name);
+    let master_uri = format!("{prefix}/master.wav");
+    let cue_uri = format!("{prefix}/cue_sheet.json");
+    let stem_uris: Vec<String> = spec
+        .stems
+        .iter()
+        .map(|s| format!("{prefix}/stems/{}.wav", s.name))
+        .collect();
+    let mut planned_edges: Vec<(&str, &str)> = Vec::with_capacity(2 * stem_uris.len() + 1);
+    for u in &stem_uris {
+        planned_edges.push((&master_uri, u));
+        planned_edges.push((&cue_uri, u));
+    }
+    planned_edges.push((&cue_uri, &master_uri));
+    check_no_reverse_dependencies(db, &planned_edges)?;
+
+    // 6. Validate the output tree (no symlinks, no non-regular targets), then write.
     let root = bridge_dir(out_dir, &spec.name);
     let stems_dir = root.join("stems");
-    fs::create_dir_all(&stems_dir)
-        .map_err(|e| AudioGameBridgeError::Io(format!("create {}: {e}", stems_dir.display())))?;
     let master_path = root.join("master.wav");
-    write_and_verify(&master_path, &master_wav.bytes)?;
-    let mut stem_paths = Vec::with_capacity(stem_wavs.len());
-    for (stem, wav) in spec.stems.iter().zip(&stem_wavs) {
-        let p = stems_dir.join(format!("{}.wav", stem.name));
-        write_and_verify(&p, &wav.bytes)?;
-        stem_paths.push(p);
-    }
     let cue_path = root.join("cue_sheet.json");
+    let stem_paths: Vec<PathBuf> = spec
+        .stems
+        .iter()
+        .map(|s| stems_dir.join(format!("{}.wav", s.name)))
+        .collect();
+    let dirs = [out_dir, root.as_path(), stems_dir.as_path()];
+    let mut files: Vec<&Path> = vec![master_path.as_path(), cue_path.as_path()];
+    files.extend(stem_paths.iter().map(PathBuf::as_path));
+    check_output_tree(&dirs, &files)?;
+    for (i, d) in dirs.iter().enumerate() {
+        if fs::symlink_metadata(d).is_err() {
+            // `out_dir` may need missing ancestors; the run's own subdirectories are
+            // created one level at a time so nothing outside the checked tree appears.
+            let made = if i == 0 {
+                fs::create_dir_all(d)
+            } else {
+                fs::create_dir(d)
+            };
+            made.map_err(|e| AudioGameBridgeError::Io(format!("create {}: {e}", d.display())))?;
+        }
+    }
+    // Re-check after creation so a directory swapped for a symlink in between is caught.
+    check_output_tree(&dirs, &files)?;
+    write_and_verify(&master_path, &master_wav.bytes)?;
+    for (p, wav) in stem_paths.iter().zip(&stem_wavs) {
+        write_and_verify(p, &wav.bytes)?;
+    }
     write_and_verify(&cue_path, cue_json.as_bytes())?;
 
-    // 6. Register in AssetDb with dependency edges.
-    let prefix = bridge_uri_prefix(&spec.name);
+    // 7. Register in AssetDb with dependency edges.
     let base_meta = |format: &str, sha: &str| {
         let mut m = BTreeMap::new();
         m.insert("format".to_string(), format.to_string());
@@ -1054,7 +1173,7 @@ pub fn run_audio_game_bridge(
     for (i, stem) in spec.stems.iter().enumerate() {
         let (sha, byte_len, loudness, event) = stem_rows[i].clone();
         let relative_path = format!("stems/{}.wav", stem.name);
-        let uri = format!("{prefix}/{relative_path}");
+        let uri = stem_uris[i].clone();
         let mut meta = wav_meta(&sha, &loudness);
         meta.insert("role".to_string(), "stem".to_string());
         meta.insert("stem".to_string(), stem.name.clone());
@@ -1089,7 +1208,6 @@ pub fn run_audio_game_bridge(
         });
     }
 
-    let master_uri = format!("{prefix}/master.wav");
     let mut master_meta = wav_meta(&master_sha, &master_wav.loudness);
     master_meta.insert("role".to_string(), "master".to_string());
     master_meta.insert("applied_gain_db".to_string(), jnum(applied_gain_db, 4));
@@ -1102,7 +1220,6 @@ pub fn run_audio_game_bridge(
     );
 
     let cue_sha = sha256_hex(cue_json.as_bytes());
-    let cue_uri = format!("{prefix}/cue_sheet.json");
     let mut cue_meta = base_meta("json", &cue_sha);
     cue_meta.insert("schema".to_string(), CUE_SHEET_SCHEMA.to_string());
     cue_meta.insert("cue_count".to_string(), spec.stems.len().to_string());

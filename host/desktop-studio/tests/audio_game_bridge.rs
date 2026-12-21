@@ -647,3 +647,184 @@ fn edge_of_range_specs_are_accepted() {
     assert_eq!(r.frames, 11_025);
     assert!((r.master.loudness.integrated_lufs + 36.0).abs() <= LUFS_TOLERANCE_LU);
 }
+
+/// Every file under `dir` (recursive, not following symlinks).
+fn files_under(dir: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        for e in std::fs::read_dir(&d).expect("read dir") {
+            let p = e.expect("dir entry").path();
+            let ft = std::fs::symlink_metadata(&p).expect("stat").file_type();
+            if ft.is_dir() {
+                stack.push(p);
+            } else {
+                out.push(p);
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+#[cfg(unix)]
+#[test]
+fn symlinked_output_dirs_and_files_are_rejected_without_escaping() {
+    use std::os::unix::fs::symlink;
+
+    let spec = AudioGameBridgeSpec::demo("linked");
+    let outside = scratch_dir("symlink-outside");
+    let expect_io = |err: AudioGameBridgeError, why: &str| {
+        assert!(
+            matches!(err, AudioGameBridgeError::Io(ref m) if m.contains("symlink")),
+            "{why}: unexpected error {err:?}"
+        );
+    };
+
+    // 1. `out_dir` itself is a symlink.
+    let base = scratch_dir("symlink-outdir");
+    let link = base.join("out");
+    symlink(&outside, &link).expect("symlink out_dir");
+    let mut db = AssetDb::new();
+    let err = run_audio_game_bridge(&spec, &link, &mut db).expect_err("symlinked out_dir");
+    expect_io(err, "out_dir");
+    assert_eq!(db.asset_count(), 0);
+
+    // 2. `<out_dir>/<name>` is a symlink.
+    let out = scratch_dir("symlink-root");
+    symlink(&outside, bridge_dir(&out, "linked")).expect("symlink root");
+    let err = run_audio_game_bridge(&spec, &out, &mut db).expect_err("symlinked root");
+    expect_io(err, "root");
+    assert_eq!(db.asset_count(), 0);
+
+    // 3. `<out_dir>/<name>/stems` is a symlink.
+    let out = scratch_dir("symlink-stems");
+    std::fs::create_dir(bridge_dir(&out, "linked")).expect("root");
+    symlink(&outside, bridge_dir(&out, "linked").join("stems")).expect("symlink stems");
+    let err = run_audio_game_bridge(&spec, &out, &mut db).expect_err("symlinked stems");
+    expect_io(err, "stems");
+    assert_eq!(db.asset_count(), 0);
+
+    // 4. A target file (a stem WAV, written after master.wav) is a symlink.
+    let out = scratch_dir("symlink-file");
+    let root = bridge_dir(&out, "linked");
+    std::fs::create_dir_all(root.join("stems")).expect("stems dir");
+    let victim = outside.join("victim.wav");
+    std::fs::write(&victim, b"keep me").expect("victim");
+    let stem_path = root
+        .join("stems")
+        .join(format!("{}.wav", spec.stems[0].name));
+    symlink(&victim, &stem_path).expect("symlink stem file");
+    let err = run_audio_game_bridge(&spec, &out, &mut db).expect_err("symlinked file");
+    expect_io(err, "file");
+    assert_eq!(db.asset_count(), 0);
+    assert_eq!(std::fs::read(&victim).expect("victim"), b"keep me");
+    // Rejected before any write: only the planted symlink is in the tree.
+    assert_eq!(files_under(&out), vec![stem_path]);
+
+    // Nothing ever escaped into the symlink target.
+    assert_eq!(files_under(&outside), vec![victim]);
+}
+
+#[test]
+fn directory_at_file_target_is_rejected_before_writing() {
+    let spec = AudioGameBridgeSpec::demo("dirfile");
+    let out = scratch_dir("dir-at-file");
+    let root = bridge_dir(&out, "dirfile");
+    std::fs::create_dir_all(root.join("cue_sheet.json")).expect("dir at file path");
+    let mut db = AssetDb::new();
+    let err = run_audio_game_bridge(&spec, &out, &mut db).expect_err("dir at file target");
+    assert!(
+        matches!(err, AudioGameBridgeError::Io(ref m) if m.contains("not a regular file")),
+        "unexpected error {err:?}"
+    );
+    assert_eq!(db.asset_count(), 0);
+    assert!(files_under(&out).is_empty(), "nothing written");
+    assert!(!root.join("master.wav").exists());
+}
+
+#[test]
+fn reverse_dependency_in_db_fails_closed_without_partial_upserts() {
+    let spec = AudioGameBridgeSpec::demo("cyclic");
+    let prefix = bridge_uri_prefix("cyclic");
+    let mut db = AssetDb::new();
+    let master_uri = format!("{prefix}/master.wav");
+    let cue_uri = format!("{prefix}/cue_sheet.json");
+    let master = db.upsert(
+        master_uri.clone(),
+        AssetKind::Audio,
+        b"old master".to_vec(),
+        Default::default(),
+    );
+    let cue = db.upsert(
+        cue_uri.clone(),
+        AssetKind::Generic,
+        b"old cue".to_vec(),
+        Default::default(),
+    );
+    // Existing master -> cue edge conflicts with the bridge's cue -> master edge.
+    db.add_dependency(master, cue).expect("seed reverse edge");
+    let snapshot = |db: &AssetDb| {
+        let mut v: Vec<_> = db
+            .records()
+            .map(|r| {
+                (
+                    r.uri.clone(),
+                    r.version,
+                    r.payload.to_vec(),
+                    r.metadata.clone(),
+                )
+            })
+            .collect();
+        v.sort();
+        v
+    };
+    let before = snapshot(&db);
+
+    let out = scratch_dir("cyclic");
+    let err = run_audio_game_bridge(&spec, &out, &mut db).expect_err("cycle");
+    assert!(
+        matches!(err, AudioGameBridgeError::AssetDb(ref m) if m.contains("cycle")),
+        "unexpected error {err:?}"
+    );
+    assert_eq!(snapshot(&db), before, "db mutated on failure");
+    assert_eq!(db.asset_count(), 2);
+    assert_eq!(db.dependencies(master), vec![cue]);
+    assert!(db.dependencies(cue).is_empty());
+    for s in &spec.stems {
+        assert!(
+            db.get_by_uri(&format!("{prefix}/stems/{}.wav", s.name))
+                .is_none()
+        );
+    }
+    assert!(files_under(&out).is_empty(), "nothing written");
+
+    // A transitive reverse path (stem -> ... -> master) is caught too.
+    let mut db = AssetDb::new();
+    let stem_uri = format!("{prefix}/stems/{}.wav", spec.stems[0].name);
+    let stem = db.upsert(
+        stem_uri,
+        AssetKind::Audio,
+        b"s".to_vec(),
+        Default::default(),
+    );
+    let mid = db.upsert(
+        "other://mid",
+        AssetKind::Generic,
+        b"m".to_vec(),
+        Default::default(),
+    );
+    let master = db.upsert(
+        master_uri,
+        AssetKind::Audio,
+        b"m".to_vec(),
+        Default::default(),
+    );
+    db.add_dependency(stem, mid).expect("stem -> mid");
+    db.add_dependency(mid, master).expect("mid -> master");
+    let before = snapshot(&db);
+    let err = run_audio_game_bridge(&spec, &out, &mut db).expect_err("transitive cycle");
+    assert!(matches!(err, AudioGameBridgeError::AssetDb(_)), "{err:?}");
+    assert_eq!(snapshot(&db), before, "db mutated on transitive cycle");
+    assert!(files_under(&out).is_empty(), "nothing written");
+}
