@@ -1,7 +1,6 @@
 //! Integration tests for IW6-G: Sim Control Systems <-> Engineering Telemetry Bridge.
 
-#[path = "../src/control_sim_bridge.rs"]
-mod control_sim_bridge;
+use desktop_studio::control_sim_bridge;
 
 use std::collections::BTreeSet;
 use std::fs;

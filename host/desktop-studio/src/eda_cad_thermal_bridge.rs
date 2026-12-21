@@ -31,7 +31,7 @@
 //! same spec always produces byte-identical artifacts.
 //!
 //! This module only uses public workspace APIs so it can be compiled
-//! standalone through `#[path]` from its integration test.
+//! standalone (zero `crate::` imports).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::f64::consts::TAU;

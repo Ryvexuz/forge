@@ -2,8 +2,7 @@
 //! normalization, PCM16 WAV bounce with round-trip verification, game spatial cue
 //! sheet and AssetDb registration.
 
-#[path = "../src/audio_game_bridge.rs"]
-mod audio_game_bridge;
+use desktop_studio::audio_game_bridge;
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};

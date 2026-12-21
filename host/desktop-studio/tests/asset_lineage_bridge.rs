@@ -1,8 +1,7 @@
 //! Standalone integration tests for the Cross-Studio `AssetDb` Lineage, Integrity &
 //! Portable Bundle Bridge (`IW6-H`).
 
-#[path = "../src/asset_lineage_bridge.rs"]
-mod asset_lineage_bridge;
+use desktop_studio::asset_lineage_bridge;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;

@@ -4,8 +4,7 @@
 //! generates the PCB + enclosure keepout OBJ, solves the board heat balance,
 //! renders the heatmap and publishes everything into `AssetDb`.
 
-#[path = "../src/eda_cad_thermal_bridge.rs"]
-mod eda_cad_thermal_bridge;
+use desktop_studio::eda_cad_thermal_bridge;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};

@@ -1,8 +1,7 @@
 //! Comprehensive integration tests for the CAD Assembly <-> BOM, Interference & Tolerance Bridge
 //! (`IW6-F`).
 
-#[path = "../src/cad_assembly_bom_bridge.rs"]
-mod cad_assembly_bom_bridge;
+use desktop_studio::cad_assembly_bom_bridge;
 
 use std::f64::consts::PI;
 use std::fs;

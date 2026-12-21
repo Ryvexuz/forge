@@ -1,7 +1,6 @@
 //! Standalone integration tests for `game_bundle_bridge.rs` (IW6-D).
 
-#[path = "../src/game_bundle_bridge.rs"]
-mod game_bundle_bridge;
+use desktop_studio::game_bundle_bridge;
 
 use std::collections::BTreeSet;
 use std::f64::consts::FRAC_PI_2;

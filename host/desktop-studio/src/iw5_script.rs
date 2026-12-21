@@ -42,7 +42,7 @@ pub(crate) const IW5_BRIDGE_VERBS: &[&str] = &[
     "media_mograph",
 ];
 
-/// Verb that runs a workflow manifest. It may not appear inside a workflow.
+/// Verb that runs a workflow manifest. No `workflow_*` verb may appear inside a workflow.
 pub(crate) const WORKFLOW_RUN_VERB: &str = "workflow_run";
 
 /// Per-frame budget the dev-intel snapshot checks recorded bridge runs against.
@@ -401,10 +401,13 @@ impl DesktopStudioApp {
                 order.len()
             ));
         }
-        if let Some(step) = order.iter().find(|s| s.verb == WORKFLOW_RUN_VERB) {
+        if let Some(step) = order
+            .iter()
+            .find(|s| crate::iw6_script::is_workflow_verb(&s.verb))
+        {
             return Err(format!(
-                "workflow: step '{}' may not nest {WORKFLOW_RUN_VERB}",
-                step.id
+                "workflow: step '{}' may not nest {}",
+                step.id, step.verb
             ));
         }
         let mut produced = 0usize;

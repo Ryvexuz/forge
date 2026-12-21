@@ -1,7 +1,6 @@
 //! IW6-E: Image/Texture <-> Lookdev PBR baker and ORM channel-packer bridge.
 
-#[path = "../src/pbr_texture_bridge.rs"]
-mod pbr_texture_bridge;
+use desktop_studio::pbr_texture_bridge;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;

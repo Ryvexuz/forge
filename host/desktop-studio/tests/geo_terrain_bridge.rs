@@ -1,10 +1,8 @@
 //! IW6-B integration tests for the Geo Studio <-> CAD/Sim/Game Terrain Bridge.
 //!
-//! Loaded standalone via `#[path = "../src/geo_terrain_bridge.rs"]` so this
-//! test target compiles and passes independently prior to `IW6-wire`.
+//! Imports the bridge through the `desktop_studio` crate.
 
-#[path = "../src/geo_terrain_bridge.rs"]
-mod geo_terrain_bridge;
+use desktop_studio::geo_terrain_bridge;
 
 use std::collections::BTreeSet;
 use std::fs;

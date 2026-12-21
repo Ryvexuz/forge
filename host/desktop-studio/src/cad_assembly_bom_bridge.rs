@@ -20,8 +20,8 @@
 //!    registers all three in [`AssetDb`] with acyclic dependency edges.
 //!
 //! This module only uses public workspace crate APIs (`assemblies_drawings`, `asset_db`,
-//! `foundation`, `std`) so it compiles both standalone (via `#[path]` in integration tests) and
-//! when registered as `pub mod cad_assembly_bom_bridge;` in `desktop-studio`.
+//! `foundation`, `std`) and is registered as `pub mod cad_assembly_bom_bridge;` in
+//! `desktop-studio`.
 
 use std::collections::BTreeMap;
 use std::f64::consts::PI;

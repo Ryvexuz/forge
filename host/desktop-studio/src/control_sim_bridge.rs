@@ -9,8 +9,7 @@
 //! deterministic time-series CSV and JSON telemetry report, and registers all
 //! three artifacts with dependency edges in `asset_db::AssetDb`.
 //!
-//! This module is intentionally self-contained (zero `crate::` imports) so it
-//! can be compiled both standalone in integration tests and registered as a
+//! This module is self-contained (zero `crate::` imports) and registered as a
 //! module in `desktop-studio`.
 
 use std::collections::BTreeMap;
