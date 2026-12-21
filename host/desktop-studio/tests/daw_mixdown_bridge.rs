@@ -1,13 +1,10 @@
 //! IW8-H: DAW + Audio-DSP <-> NLE / MediaIO / AssetDb Multi-Stem Mixdown Bridge tests.
 
-#[path = "../src/daw_mixdown_bridge.rs"]
-mod daw_mixdown_bridge;
-
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use asset_db::{AssetDb, AssetKind, sha256_hex};
-use daw_mixdown_bridge::{
+use desktop_studio::daw_mixdown_bridge::{
     CROSS_METER_TOLERANCE, CompressorSpec, DawMixdownError, DawMixdownReport, DawMixdownSpec,
     EqBandKind, EqBandSpec, LUFS_TOLERANCE_LU, MANIFEST_SCHEMA, MAX_NAME_LEN, MAX_STEMS,
     MasterLimiterSpec, MidiNoteSpec, REPORT_SCHEMA, StemSource, StemSpec, TRUE_PEAK_TOLERANCE_DB,

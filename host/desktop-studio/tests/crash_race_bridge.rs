@@ -5,18 +5,12 @@
 //! byte-exact repeatability, the published JSON / PNG / manifest artifacts and their `AssetDb`
 //! records, and the fail-closed refusals (invalid specs, NaN, traversal, symlinks, rollback).
 
-// The IW8-wire step registers this module in the library; until then it is compiled straight
-// into this test crate, where not every public helper is exercised.
-#[allow(dead_code)]
-#[path = "../src/crash_race_bridge.rs"]
-mod crash_race_bridge;
-
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use asset_db::{AssetDb, AssetKind, sha256_hex};
 use crash_race::race_points::PointsTable;
-use crash_race_bridge::{
+use desktop_studio::crash_race_bridge::{
     CarSpec, CrashRaceBridgeError, CrashRaceBridgeReport, CrashRaceBridgeSpec, IncidentSpec,
     MANIFEST_FILE, MANIFEST_SCHEMA, SUMMARY_FILE, TELEMETRY_FILE, TELEMETRY_SCHEMA,
     bridge_uri_prefix, run_crash_race_bridge, stadium_track_text,

@@ -1,8 +1,5 @@
 //! Integration tests for `sculpt_path_tracer_bridge` (`IW8-F`).
 
-#[path = "../src/sculpt_path_tracer_bridge.rs"]
-mod sculpt_path_tracer_bridge;
-
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -11,7 +8,7 @@ use asset_db::{AssetDb, AssetKind, sha256_hex};
 use foundation::json::{JsonValue, parse_json};
 use mediaio::limits::DecodeLimits;
 use mediaio::png::decode_png;
-use sculpt_path_tracer_bridge::{
+use desktop_studio::sculpt_path_tracer_bridge::{
     BridgeToneMap, COORD_ABS_MAX, MAX_BOUNCES, MAX_CONTRAST, MAX_DAB_RADIUS, MAX_DAB_STRENGTH,
     MAX_DISTANCE_SCALE, MAX_ELEVATION_DEG, MAX_EXPOSURE, MAX_FOV_DEG, MAX_FRAME_DIM, MAX_GUTTER_PX,
     MAX_HAIR_STRANDS, MAX_NAME_LEN, MAX_SCULPT_DABS, MAX_SMOOTH_ITERATIONS, MAX_SPP,

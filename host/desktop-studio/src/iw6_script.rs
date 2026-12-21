@@ -17,6 +17,7 @@
 //! | `dev_asset_bundle_import <bundle_id>` | [`asset_lineage_bridge::verify_and_import_bundle`] |
 //! | `workflow_run_cached <manifest.json> <journal.json>` | `agent_api::workflow_runner` |
 //! | `workflow_diff <before.json> <after.json>` | `agent_api::workflow_runner::diff_workflow_runs` |
+//! | `workflow_diff <name> <before.json> <after.json>` | graded diff file, see [`crate::iw8_script`] |
 //! | `workflow_inspect <manifest.json>` | `agent_model::workflow_mcp` |
 //!
 //! Every verb name sits in its studio's namespace under the strict
@@ -750,7 +751,7 @@ impl DesktopStudioApp {
                 ))
             }
             [WORKFLOW_DIFF_VERB, ..] => {
-                Err("usage: workflow_diff <before.json> <after.json>".into())
+                Err("usage: workflow_diff [name] <before.json> <after.json>".into())
             }
             [WORKFLOW_INSPECT_VERB, manifest] => {
                 let root = self.iw6_workflow_root();

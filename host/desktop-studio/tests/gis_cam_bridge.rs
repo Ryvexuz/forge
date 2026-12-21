@@ -5,15 +5,12 @@
 //! publishes G-code, elevation/toolpath summaries and a SHA-256 manifest
 //! into `AssetDb`.
 
-#[path = "../src/gis_cam_bridge.rs"]
-mod gis_cam_bridge;
-
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use asset_db::{AssetDb, AssetKind, sha256_hex};
 use cam::{SurfaceStrategy, ToolMove, parse_gcode_rs274};
-use gis_cam_bridge::{
+use desktop_studio::gis_cam_bridge::{
     BOUNDS_TOL_MM, GOUGE_TOL_MM, GisCamBridgeError, GisCamBridgeReport, GisCamBridgeSpec, HillSpec,
     MANIFEST_SCHEMA, MAX_GRID_DIM, MAX_HILLS, MAX_NAME_LEN, ROLES, SAFE_CLEARANCE_MM,
     TerrainSource, URI_PREFIX, artifact_file_names, bridge_uri_prefix, run_gis_cam_bridge,

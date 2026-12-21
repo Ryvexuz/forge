@@ -5,16 +5,12 @@
 //! simulates the debris in `rigid_body`, renders a preview PNG, writes a
 //! checksummed report + manifest and publishes everything into `AssetDb`.
 
-#[allow(dead_code)]
-#[path = "../src/destruction_fracture_bridge.rs"]
-mod destruction_fracture_bridge;
-
 use std::collections::{BTreeMap, BTreeSet};
 use std::f64::consts::PI;
 use std::path::{Path, PathBuf};
 
 use asset_db::{AssetDb, AssetKind, sha256_hex};
-use destruction_fracture_bridge::{
+use desktop_studio::destruction_fracture_bridge::{
     DestructionFractureError, DestructionFractureReport, DestructionFractureSpec, IMPACT_MARKER,
     MANIFEST_SCHEMA, MAX_FRAGMENTS, MAX_NAME_LEN, MAX_PREVIEW, MAX_STEPS, PREVIEW_BACKGROUND,
     PREVIEW_SEPARATOR, REPORT_SCHEMA, ROLES, URI_PREFIX, artifact_file_names, bridge_uri_prefix,

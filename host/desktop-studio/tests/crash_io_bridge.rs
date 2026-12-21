@@ -1,18 +1,15 @@
 //! IW8-E: Integration tests for the Crash-Sim IO <-> Crash-Sim-Core / AssetDb bridge.
 
-#[path = "../src/crash_io_bridge.rs"]
-mod crash_io_bridge;
-
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use asset_db::{AssetDb, AssetKind, sha256_hex};
-use crash_io_bridge::{
+use crash_sim_io::{format, gltf_export, replay, trajectory};
+use desktop_studio::crash_io_bridge::{
     BRIDGE_TOOL_NAME, CrashBodySource, CrashIoBridgeError, CrashIoBridgeReport, CrashIoBridgeSpec,
     LatticeBodySpec, MANIFEST_SCHEMA, MAX_NAME_LEN, ROLES, URI_PREFIX, VERIFICATION_SCHEMA,
     artifact_file_names, bridge_uri_prefix, run_crash_io_bridge, validate_name,
 };
-use crash_sim_io::{format, gltf_export, replay, trajectory};
 use foundation::json::{JsonValue, parse_json};
 
 fn scratch_dir(tag: &str) -> PathBuf {

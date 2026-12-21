@@ -2,16 +2,12 @@
 //!
 //! Loads `src/adaptive_render_bridge.rs` directly without modifying `lib.rs`.
 
-#[allow(dead_code)]
-#[path = "../src/adaptive_render_bridge.rs"]
-mod adaptive_render_bridge;
-
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use adaptive_render::bounding_sphere::V3;
 use adaptive_render::hilbert_curve::{hilbert2_encode, hilbert3_decode, hilbert3_encode};
-use adaptive_render_bridge::{
+use desktop_studio::adaptive_render_bridge::{
     AdaptiveRenderBridgeError, AdaptiveRenderBridgeReport, AdaptiveRenderBridgeSpec,
     LodLevelSpec, MANIFEST_SCHEMA, MAX_HILBERT_ORDER_3D, MAX_NAME_LEN, ROLES, TELEMETRY_SCHEMA,
     URI_PREFIX, artifact_file_names, bridge_uri_prefix, run_adaptive_render_bridge,

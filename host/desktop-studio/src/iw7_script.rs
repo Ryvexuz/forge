@@ -79,7 +79,7 @@ const DIAGNOSTIC_EXTENSIONS: &[&str] = &["rs", "py", "pyi", "json", "ll", "toml"
 
 /// `path` relative to `root` with `/` separators, or the full path when it is
 /// not below `root`. Both sides are compared as given and canonicalized.
-fn rel_path(root: &Path, path: &Path) -> String {
+pub(crate) fn rel_path(root: &Path, path: &Path) -> String {
     let canon_root = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
     let canon_path = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     let stripped = canon_path
@@ -99,7 +99,7 @@ fn rel_path(root: &Path, path: &Path) -> String {
 }
 
 /// Reads a regular, non-symlink UTF-8 file of at most `limit` bytes.
-fn read_bounded(path: &Path, limit: usize, what: &str) -> Result<String, String> {
+pub(crate) fn read_bounded(path: &Path, limit: usize, what: &str) -> Result<String, String> {
     let shown = path.display();
     let meta = fs::symlink_metadata(path).map_err(|e| format!("{what} {shown}: {e}"))?;
     if meta.file_type().is_symlink() || !meta.is_file() {

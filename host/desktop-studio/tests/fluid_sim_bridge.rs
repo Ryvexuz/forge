@@ -9,15 +9,12 @@
 //! fail-closed rejection of invalid specs, non-finite inputs, out-of-bounds
 //! grids, path traversal, and symlinks.
 
-#[path = "../src/fluid_sim_bridge.rs"]
-mod fluid_sim_bridge;
-
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use asset_db::{AssetDb, AssetKind, sha256_hex};
-use fluid_sim_bridge::{
+use desktop_studio::fluid_sim_bridge::{
     FLUID_SIM_SCHEMA, FluidPhysicalProps, FluidSimBridgeError, FluidSimBridgeReport,
     FluidSimBridgeSpec, FluidSimMode, MAX_CFD_STEPS, MAX_GRID_DIM, MAX_NAME_LEN, MAX_PREVIEW_DIM,
     MAX_STEPS, MIN_GRID_DIM, MIN_PREVIEW_DIM, ModeSummary, ROLES, URI_PREFIX, VolumePreviewSpec,
