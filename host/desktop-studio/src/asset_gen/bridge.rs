@@ -20,10 +20,23 @@ use agent_api::asset_gen::{AssetGenArtifactKind, sha256_hex};
 use desktop_studio::asset_gen::{AssetImportRecord, MAX_SAVED_ARTIFACT_BYTES, StudioImportTarget};
 use foundation::json::{JsonValue, parse_json};
 use mediaio::limits::DecodeLimits;
-use mediaio::png::{PngError, decode_png_raw};
+use mediaio::png::{DecodedPng, PngColorType, PngError, decode_png_raw};
 
 /// Largest texture edge, in pixels, accepted for a material slot.
 pub const MAX_TEXTURE_DIMENSION: u32 = 8192;
+
+/// Hard ceiling, in bytes, on each full-frame texture buffer: the native decoded PNG payload
+/// and the RGBA8 output. Applies whatever [`BridgeLimits::max_texture_dimension`] is set to,
+/// so peak decode memory stays under two frames plus [`PNG_METADATA_HEADROOM`].
+pub const MAX_DECODED_TEXTURE_BYTES: usize = 256 * 1024 * 1024;
+
+/// Extra decoder budget for non-pixel PNG allocations (`PLTE`, `tRNS`, `sBIT`, decompressed
+/// `iCCP`, `tEXt`/`zTXt`/`iTXt` metadata and scanline buffers), which `png` charges against
+/// the same byte limit as the frame.
+pub const PNG_METADATA_HEADROOM: usize = 16 * 1024 * 1024;
+
+/// Native payload bytes converted per strip, bounding the transient 16-bit staging buffer.
+const PNG_STRIP_BYTES: usize = 1024 * 1024;
 
 const PNG_SIGNATURE: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
 const GLB_MAGIC: &[u8; 4] = b"glTF";
@@ -85,6 +98,9 @@ pub enum BridgeError {
     UnsupportedVersion { format: &'static str, version: u32 },
     /// The texture is empty or larger than the configured edge limit.
     DimensionsOutOfBounds { width: u32, height: u32, max: u32 },
+    /// Decoding the texture would need a buffer above [`MAX_DECODED_TEXTURE_BYTES`] (or the
+    /// size computation overflows).
+    DecodedTooLarge { width: u32, height: u32, max: usize },
     /// The bytes are structurally invalid for the format.
     Malformed {
         format: &'static str,
@@ -136,6 +152,10 @@ impl fmt::Display for BridgeError {
             Self::DimensionsOutOfBounds { width, height, max } => write!(
                 f,
                 "texture is {width}x{height}; each edge must be between 1 and {max}"
+            ),
+            Self::DecodedTooLarge { width, height, max } => write!(
+                f,
+                "decoding a {width}x{height} texture needs a buffer above the {max}-byte limit"
             ),
             Self::Malformed { format, reason } => write!(f, "malformed {format}: {reason}"),
             Self::InvalidTransform { reason } => {
@@ -374,12 +394,13 @@ pub fn plan_material_texture(
     }
     verify_bytes(record, bytes, limits)?;
 
-    let (width, height) = png_structure(bytes)?;
+    let header = png_structure(bytes)?;
+    let (width, height) = (header.width, header.height);
     let max = limits.max_texture_dimension;
     if width == 0 || height == 0 || width > max || height > max {
         return Err(BridgeError::DimensionsOutOfBounds { width, height, max });
     }
-    let rgba8 = decode_png_rgba8(bytes, width, height)?;
+    let rgba8 = decode_png_rgba8(bytes, &header)?;
     Ok(MaterialTexturePlan {
         artifact_id: record.artifact_id.clone(),
         asset_uri: record.asset_uri.clone(),
@@ -392,9 +413,19 @@ pub fn plan_material_texture(
     })
 }
 
+/// IHDR fields needed to size the decode before the decoder allocates.
+#[derive(Debug, Clone, Copy)]
+struct PngHeader {
+    width: u32,
+    height: u32,
+    bit_depth: u8,
+    /// Samples per pixel implied by the IHDR colour type (indexed counts as one).
+    samples: u8,
+}
+
 /// Walks the PNG chunk list (signature, IHDR first, IEND last, every chunk in bounds) and
-/// returns the IHDR dimensions. Catches truncation before the decoder allocates.
-fn png_structure(bytes: &[u8]) -> Result<(u32, u32), BridgeError> {
+/// returns the IHDR header. Catches truncation before the decoder allocates.
+fn png_structure(bytes: &[u8]) -> Result<PngHeader, BridgeError> {
     const FORMAT: &str = "PNG";
     let truncated = |reason: String| BridgeError::Truncated {
         format: FORMAT,
@@ -432,11 +463,29 @@ fn png_structure(bytes: &[u8]) -> Result<(u32, u32), BridgeError> {
                     reason: "first chunk must be a 13-byte IHDR".to_owned(),
                 });
             }
-            let data = &bytes[offset + 8..offset + 16];
-            dims = Some((
-                u32::from_be_bytes([data[0], data[1], data[2], data[3]]),
-                u32::from_be_bytes([data[4], data[5], data[6], data[7]]),
-            ));
+            let data = &bytes[offset + 8..offset + 21];
+            let (bit_depth, color_type) = (data[8], data[9]);
+            let samples = match (color_type, bit_depth) {
+                (0, 1 | 2 | 4 | 8 | 16) => 1,
+                (3, 1 | 2 | 4 | 8) => 1,
+                (4, 8 | 16) => 2,
+                (2, 8 | 16) => 3,
+                (6, 8 | 16) => 4,
+                _ => {
+                    return Err(BridgeError::Malformed {
+                        format: FORMAT,
+                        reason: format!(
+                            "IHDR colour type {color_type} with bit depth {bit_depth} is invalid"
+                        ),
+                    });
+                }
+            };
+            dims = Some(PngHeader {
+                width: u32::from_be_bytes([data[0], data[1], data[2], data[3]]),
+                height: u32::from_be_bytes([data[4], data[5], data[6], data[7]]),
+                bit_depth,
+                samples,
+            });
         }
         offset = end;
         if &kind == b"IEND" {
@@ -452,39 +501,128 @@ fn png_structure(bytes: &[u8]) -> Result<(u32, u32), BridgeError> {
     dims.ok_or_else(|| truncated("missing IHDR".to_owned()))
 }
 
-fn decode_png_rgba8(bytes: &[u8], width: u32, height: u32) -> Result<Vec<u8>, BridgeError> {
+/// Byte sizes of the full-frame buffers a decode needs, all checked against
+/// [`MAX_DECODED_TEXTURE_BYTES`].
+struct PngDecodeBudget {
+    /// Packed native scanline bytes per row.
+    row_bytes: usize,
+    /// Upper bound `mediaio` checks the native frame against (one byte per sub-byte sample).
+    native_bound: usize,
+    /// Size of the RGBA8 output.
+    rgba8_len: usize,
+}
+
+fn png_decode_budget(header: &PngHeader) -> Result<PngDecodeBudget, BridgeError> {
+    let too_large = || BridgeError::DecodedTooLarge {
+        width: header.width,
+        height: header.height,
+        max: MAX_DECODED_TEXTURE_BYTES,
+    };
+    let fits = |v: u64| {
+        usize::try_from(v)
+            .ok()
+            .filter(|&v| v <= MAX_DECODED_TEXTURE_BYTES)
+            .ok_or_else(too_large)
+    };
+    let width = u64::from(header.width);
+    let pixels = width
+        .checked_mul(u64::from(header.height))
+        .ok_or_else(too_large)?;
+    let samples = u64::from(header.samples);
+    let sample_bytes = if header.bit_depth == 16 { 2 } else { 1 };
+    let row_bits = width
+        .checked_mul(samples * u64::from(header.bit_depth))
+        .ok_or_else(too_large)?;
+    Ok(PngDecodeBudget {
+        row_bytes: fits(row_bits.div_ceil(8))?,
+        native_bound: fits(
+            pixels
+                .checked_mul(samples * sample_bytes)
+                .ok_or_else(too_large)?,
+        )?,
+        rgba8_len: fits(pixels.checked_mul(4).ok_or_else(too_large)?)?,
+    })
+}
+
+fn decode_png_rgba8(bytes: &[u8], header: &PngHeader) -> Result<Vec<u8>, BridgeError> {
+    let (width, height) = (header.width, header.height);
     let malformed = |err: PngError| BridgeError::Malformed {
         format: "PNG",
         reason: err.to_string(),
     };
-    // Room for the widest native layout (16-bit RGBA, 8 bytes per pixel) of this exact size.
-    let max_bytes = (u64::from(width) * u64::from(height))
-        .checked_mul(8)
-        .and_then(|v| usize::try_from(v).ok())
-        .unwrap_or(usize::MAX);
+    let budget = png_decode_budget(header)?;
+    // `png` charges metadata chunks and scanline buffers against the same budget as the
+    // frame, so allow bounded headroom on top of the exact native frame bound.
     let decode_limits = DecodeLimits {
         max_width: width,
         max_height: height,
         max_pixels: u64::from(width) * u64::from(height),
-        max_bytes,
+        max_bytes: budget.native_bound + PNG_METADATA_HEADROOM,
         ..DecodeLimits::standard_4k()
     };
     let decoded = decode_png_raw(bytes, &decode_limits).map_err(malformed)?;
-    if decoded.width != width || decoded.height != height {
+    if decoded.width != width || decoded.height != height || decoded.bit_depth != header.bit_depth {
         return Err(BridgeError::Malformed {
             format: "PNG",
             reason: format!(
-                "decoded {}x{} differs from IHDR {width}x{height}",
-                decoded.width, decoded.height
+                "decoded {}x{} @ {} bit differs from IHDR {width}x{height} @ {} bit",
+                decoded.width, decoded.height, decoded.bit_depth, header.bit_depth
             ),
         });
     }
-    let rgba16 = decoded.to_rgba16().map_err(malformed)?;
-    // Round to nearest; exact for 8-bit sources, whose samples widen as `v * 257`.
-    Ok(rgba16
-        .into_iter()
-        .map(|v| ((u32::from(v) * 255 + 32_767) / 65_535) as u8)
-        .collect())
+    let native_len = budget
+        .row_bytes
+        .checked_mul(height as usize)
+        .filter(|&len| len == decoded.data.len())
+        .ok_or_else(|| BridgeError::Malformed {
+            format: "PNG",
+            reason: format!(
+                "decoded payload is {} bytes; IHDR implies {} rows of {} bytes",
+                decoded.data.len(),
+                height,
+                budget.row_bytes
+            ),
+        })?;
+    // 8-bit RGBA is already the output layout: hand the decoder's buffer over without a copy.
+    if decoded.bit_depth == 8 && decoded.color_type == PngColorType::Rgba {
+        return Ok(decoded.data);
+    }
+
+    // Convert in strips so only the native frame, the RGBA8 output and one strip of 16-bit
+    // staging are live at once.
+    let rows_per_strip = (PNG_STRIP_BYTES / budget.row_bytes).max(1);
+    let mut strip = DecodedPng {
+        width,
+        height: 0,
+        bit_depth: decoded.bit_depth,
+        color_type: decoded.color_type.clone(),
+        data: Vec::with_capacity(rows_per_strip * budget.row_bytes),
+    };
+    let mut rgba8 = Vec::with_capacity(budget.rgba8_len);
+    for rows in decoded.data[..native_len].chunks(rows_per_strip * budget.row_bytes) {
+        strip.height = (rows.len() / budget.row_bytes) as u32;
+        strip.data.clear();
+        strip.data.extend_from_slice(rows);
+        let rgba16 = strip.to_rgba16().map_err(malformed)?;
+        // Round to nearest; exact for 8-bit sources, whose samples widen as `v * 257`.
+        rgba8.extend(
+            rgba16
+                .into_iter()
+                .map(|v| ((u32::from(v) * 255 + 32_767) / 65_535) as u8),
+        );
+    }
+    drop(decoded);
+    if rgba8.len() != budget.rgba8_len {
+        return Err(BridgeError::Malformed {
+            format: "PNG",
+            reason: format!(
+                "converted {} RGBA8 bytes, expected {}",
+                rgba8.len(),
+                budget.rgba8_len
+            ),
+        });
+    }
+    Ok(rgba8)
 }
 
 // ---------------------------------------------------------------------------

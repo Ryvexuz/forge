@@ -15,9 +15,10 @@ use std::path::{Path, PathBuf};
 
 use agent_api::asset_gen::{AssetGenArtifact, AssetGenArtifactKind, AssetGenJobId};
 use asset_gen_bridge_under_test::{
-    BridgeError, BridgeLimits, MAX_TEXTURE_DIMENSION, MaterialTextureSlot, SceneMeshFormat,
-    SceneMeshSummary, ScenePlacementTransform, TextureColorSpace, plan_material_texture,
-    plan_scene_object, read_staged_bytes, verify_digest,
+    BridgeError, BridgeLimits, MAX_DECODED_TEXTURE_BYTES, MAX_TEXTURE_DIMENSION,
+    MaterialTextureSlot, PNG_METADATA_HEADROOM, SceneMeshFormat, SceneMeshSummary,
+    ScenePlacementTransform, TextureColorSpace, plan_material_texture, plan_scene_object,
+    read_staged_bytes, verify_digest,
 };
 use desktop_studio::asset_gen::{
     ArtifactImporter, AssetImportRecord, MAX_SAVED_ARTIFACT_BYTES, StudioImportTarget,
@@ -700,18 +701,6 @@ fn staged_reads_and_transforms_fail_closed() {
         }
     );
 
-    let scratch = ScratchDir::new("iw4-d-link");
-    let real = scratch.path().join("real.png");
-    fs::write(&real, &png).unwrap();
-    let link = scratch.path().join("link.png");
-    std::os::unix::fs::symlink(&real, &link).unwrap();
-    let linked = AssetImportRecord {
-        saved_path: Some(link),
-        ..unstaged.clone()
-    };
-    let err = read_staged_bytes(&linked, &limits()).unwrap_err();
-    assert!(matches!(err, BridgeError::StagedIo { .. }), "{err}");
-
     for (translation, rotation, scale) in [
         ([f32::NAN, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0], [1.0; 3]),
         ([0.0; 3], [0.0; 4], [1.0; 3]),
@@ -737,6 +726,235 @@ fn staged_reads_and_transforms_fail_closed() {
     };
     let err = plan_scene_object(&record, OBJ.as_bytes(), Some(degenerate), &limits()).unwrap_err();
     assert!(matches!(err, BridgeError::InvalidTransform { .. }), "{err}");
+}
+
+// `std::os::unix` does not exist on Windows CI, so the symlink refusal is Unix-only.
+#[cfg(unix)]
+#[test]
+fn staged_symlink_is_refused() {
+    let (png, _) = rgba_png(2, 2);
+    let unstaged = import(
+        AssetGenArtifactKind::ImagePng,
+        "u.png",
+        &png,
+        StudioImportTarget::MaterialTexture,
+        None,
+    );
+    let scratch = ScratchDir::new("iw4-d-link");
+    let real = scratch.path().join("real.png");
+    fs::write(&real, &png).unwrap();
+    let link = scratch.path().join("link.png");
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    let linked = AssetImportRecord {
+        saved_path: Some(link),
+        ..unstaged.clone()
+    };
+    let err = read_staged_bytes(&linked, &limits()).unwrap_err();
+    assert!(matches!(err, BridgeError::StagedIo { .. }), "{err}");
+
+    // The real file behind the link still reads.
+    let direct = AssetImportRecord {
+        saved_path: Some(real),
+        ..unstaged
+    };
+    assert_eq!(read_staged_bytes(&direct, &limits()).unwrap(), png);
+}
+
+fn crc32(bytes: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFF_u32;
+    for &b in bytes {
+        crc ^= u32::from(b);
+        for _ in 0..8 {
+            crc = if crc & 1 == 1 {
+                (crc >> 1) ^ 0xEDB8_8320
+            } else {
+                crc >> 1
+            };
+        }
+    }
+    !crc
+}
+
+fn png_chunk(kind: &[u8; 4], data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(12 + data.len());
+    out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+    out.extend_from_slice(kind);
+    out.extend_from_slice(data);
+    let mut crc_input = kind.to_vec();
+    crc_input.extend_from_slice(data);
+    out.extend_from_slice(&crc32(&crc_input).to_be_bytes());
+    out
+}
+
+/// Inserts ancillary chunks right after the 25-byte IHDR chunk of an encoded PNG.
+fn with_chunks_after_ihdr(png: &[u8], chunks: &[Vec<u8>]) -> Vec<u8> {
+    let split = 8 + 25;
+    assert_eq!(&png[12..16], b"IHDR");
+    let mut out = png[..split].to_vec();
+    for chunk in chunks {
+        out.extend_from_slice(chunk);
+    }
+    out.extend_from_slice(&png[split..]);
+    out
+}
+
+/// A structurally valid PNG whose IHDR declares `width`x`height` but whose IDAT is a stub:
+/// the decoder must never be reached.
+fn header_only_png(width: u32, height: u32, bit_depth: u8, color_type: u8) -> Vec<u8> {
+    let mut ihdr = Vec::with_capacity(13);
+    ihdr.extend_from_slice(&width.to_be_bytes());
+    ihdr.extend_from_slice(&height.to_be_bytes());
+    ihdr.extend_from_slice(&[bit_depth, color_type, 0, 0, 0]);
+    let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
+    out.extend_from_slice(&png_chunk(b"IHDR", &ihdr));
+    out.extend_from_slice(&png_chunk(b"IDAT", &[0x78, 0x9C, 0x03, 0x00]));
+    out.extend_from_slice(&png_chunk(b"IEND", &[]));
+    out
+}
+
+fn texture_plan(png: &[u8], limits: &BridgeLimits) -> Result<Vec<u8>, BridgeError> {
+    let record = import(
+        AssetGenArtifactKind::ImagePng,
+        "t.png",
+        png,
+        StudioImportTarget::MaterialTexture,
+        None,
+    );
+    plan_material_texture(&record, png, MaterialTextureSlot::Albedo, limits).map(|p| p.rgba8)
+}
+
+#[test]
+fn indexed_png_with_full_palette_decodes() {
+    // A 256-entry PLTE (768 B) plus tRNS dwarfs a 4x4 frame (16 B); the decoder budget must
+    // leave room for them.
+    let palette_rgb: Vec<u8> = (0..=255_u8).flat_map(|i| [i, 255 - i, i ^ 0xA5]).collect();
+    let trns: Vec<u8> = (0..=255_u8).map(|i| i.wrapping_mul(3)).collect();
+    let indices: Vec<u8> = (0..16_u8).map(|i| i.wrapping_mul(17)).collect();
+    let png = encode_png_raw(
+        4,
+        4,
+        8,
+        &PngColorType::Indexed {
+            palette_rgb: palette_rgb.clone(),
+            trns_alpha: Some(trns.clone()),
+        },
+        &indices,
+    )
+    .unwrap();
+    let expected: Vec<u8> = indices
+        .iter()
+        .flat_map(|&i| {
+            let i = usize::from(i);
+            [
+                palette_rgb[i * 3],
+                palette_rgb[i * 3 + 1],
+                palette_rgb[i * 3 + 2],
+                trns[i],
+            ]
+        })
+        .collect();
+    assert_eq!(texture_plan(&png, &limits()).unwrap(), expected);
+
+    // Packed 2-bit indices with a padded final byte per row (3 px = 6 bits).
+    let palette_rgb = vec![0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255];
+    let packed = [0b0001_1000, 0b1110_0100];
+    let png = encode_png_raw(
+        3,
+        2,
+        2,
+        &PngColorType::Indexed {
+            palette_rgb,
+            trns_alpha: None,
+        },
+        &packed,
+    )
+    .unwrap();
+    assert_eq!(
+        texture_plan(&png, &limits()).unwrap(),
+        vec![
+            0, 0, 0, 255, 255, 0, 0, 255, 0, 255, 0, 255, //
+            0, 0, 255, 255, 0, 255, 0, 255, 255, 0, 0, 255,
+        ]
+    );
+}
+
+#[test]
+fn png_metadata_chunks_do_not_exhaust_decode_budget() {
+    // Diffusion tools embed large workflow JSON in tEXt; 256 KiB far exceeds a 2x2 frame.
+    let (png, pixels) = rgba_png(2, 2);
+    let mut text = b"workflow\0".to_vec();
+    text.extend(std::iter::repeat_n(b'x', 256 * 1024));
+    let tagged = with_chunks_after_ihdr(&png, &[png_chunk(b"tEXt", &text)]);
+    assert_eq!(texture_plan(&tagged, &limits()).unwrap(), pixels);
+
+    // 1x1 16-bit RGBA with sBIT and tEXt chunks.
+    let data = [0x80, 0x80, 0x00, 0xFF, 0xFF, 0xFF, 0x00, 0x00];
+    let deep = encode_png_raw(1, 1, 16, &PngColorType::Rgba, &data).unwrap();
+    let deep = with_chunks_after_ihdr(
+        &deep,
+        &[
+            png_chunk(b"sBIT", &[16, 16, 16, 16]),
+            png_chunk(b"tEXt", b"prompt\0a red brick wall, tileable"),
+        ],
+    );
+    assert_eq!(
+        texture_plan(&deep, &limits()).unwrap(),
+        vec![128, 1, 255, 0]
+    );
+
+    // Metadata beyond the bounded headroom still fails closed rather than growing the budget.
+    let mut huge = b"workflow\0".to_vec();
+    huge.extend(std::iter::repeat_n(b'x', PNG_METADATA_HEADROOM + 1));
+    let flooded = with_chunks_after_ihdr(&png, &[png_chunk(b"tEXt", &huge)]);
+    let err = texture_plan(&flooded, &limits()).unwrap_err();
+    assert!(matches!(err, BridgeError::Malformed { .. }), "{err}");
+}
+
+#[test]
+fn decoded_buffer_ceiling_and_overflow_fail_closed() {
+    let too_large = |width, height| BridgeError::DecodedTooLarge {
+        width,
+        height,
+        max: MAX_DECODED_TEXTURE_BYTES,
+    };
+
+    // Default limits: an 8192x8192 16-bit RGBA frame (512 MiB native) is over the ceiling and
+    // refused from the IHDR alone.
+    let png = header_only_png(8192, 8192, 16, 6);
+    assert_eq!(
+        texture_plan(&png, &limits()).unwrap_err(),
+        too_large(8192, 8192)
+    );
+
+    // Raising the edge limit cannot lift the byte ceiling.
+    let unbounded = BridgeLimits {
+        max_texture_dimension: u32::MAX,
+        ..limits()
+    };
+    let png = header_only_png(65_536, 65_536, 8, 6);
+    assert_eq!(
+        texture_plan(&png, &unbounded).unwrap_err(),
+        too_large(65_536, 65_536)
+    );
+
+    // Size arithmetic that overflows u64 fails closed instead of disabling the cap.
+    let png = header_only_png(u32::MAX, u32::MAX, 16, 6);
+    assert_eq!(
+        texture_plan(&png, &unbounded).unwrap_err(),
+        too_large(u32::MAX, u32::MAX)
+    );
+
+    // A single over-wide row is refused too.
+    let png = header_only_png(u32::MAX, 1, 16, 6);
+    assert_eq!(
+        texture_plan(&png, &unbounded).unwrap_err(),
+        too_large(u32::MAX, 1)
+    );
+
+    // Invalid IHDR colour type / depth pairs are malformed before any sizing.
+    let png = header_only_png(4, 4, 16, 3);
+    let err = texture_plan(&png, &limits()).unwrap_err();
+    assert!(matches!(err, BridgeError::Malformed { .. }), "{err}");
 }
 
 #[test]
@@ -789,6 +1007,11 @@ fn slot_names_round_trip_and_errors_stay_distinct() {
         BridgeError::Malformed {
             format: "OBJ",
             reason: "r".into(),
+        },
+        BridgeError::DecodedTooLarge {
+            width: 1,
+            height: 1,
+            max: 1,
         },
         BridgeError::InvalidTransform { reason: "r".into() },
         BridgeError::MissingStagedPath {
