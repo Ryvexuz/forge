@@ -7,7 +7,7 @@
 #[path = "../src/eda_cad_thermal_bridge.rs"]
 mod eda_cad_thermal_bridge;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use asset_db::{AssetDb, AssetKind, sha256_hex};
@@ -16,7 +16,7 @@ use eda_cad_thermal_bridge::{
     EdaThermalBridgeSpec, EnclosureFindingKind, EnclosureSpec, GRID_RANGE, HEATMAP_MAX_PX,
     HOLE_SEGMENTS, KeepoutSpec, MAX_NAME_LEN, MountingHoleSpec, NetSpec, PadSpec, ThermalSpec,
     TraceSpec, URI_PREFIX, bridge_uri_prefix, drc_kind_id, heatmap_size, inferno,
-    run_eda_cad_thermal_bridge, validate_bridge_name,
+    run_eda_cad_thermal_bridge, trace_cell_fractions, validate_bridge_name,
 };
 use eda_pcb::{DrcViolationKind, Layer};
 use mediaio::limits::DecodeLimits;
@@ -1091,4 +1091,328 @@ fn helpers_are_stable() {
     let spec = reference_spec("helpers");
     assert!((spec.standoff_radius_mm(&spec.mounting_holes[0]) - 4.1).abs() < 1e-12);
     assert!(spec.validate().is_ok());
+}
+
+// ------------------------------------------------- IW6-C-F1 regression tests
+
+/// Every entry of `dir` (file name -> bytes; directories map to `None`).
+fn snapshot_dir(dir: &Path) -> BTreeMap<String, Option<Vec<u8>>> {
+    std::fs::read_dir(dir)
+        .expect("read dir")
+        .map(|e| {
+            let e = e.expect("dir entry");
+            let meta = std::fs::symlink_metadata(e.path()).expect("lstat");
+            let bytes = meta
+                .is_file()
+                .then(|| std::fs::read(e.path()).expect("read"));
+            (e.file_name().to_string_lossy().into_owned(), bytes)
+        })
+        .collect()
+}
+
+fn expect_io(err: EdaThermalBridgeError, path_suffix: &str) {
+    match &err {
+        EdaThermalBridgeError::Io { path, .. } => {
+            assert!(path.ends_with(path_suffix), "{path} vs {path_suffix}")
+        }
+        other => panic!("expected Io at {path_suffix}, got {other:?}"),
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn symlinked_out_dir_job_dir_and_artifacts_are_refused() {
+    use std::os::unix::fs::symlink;
+    let dir = scratch("symlink");
+    let victim = dir.join("victim");
+    std::fs::create_dir(&victim).unwrap();
+    std::fs::write(victim.join("keep.txt"), b"precious").unwrap();
+    let before = snapshot_dir(&victim);
+
+    // out_dir itself is a symlink.
+    let out_link = dir.join("out_link");
+    symlink(&victim, &out_link).unwrap();
+    let mut db = AssetDb::new();
+    let err = run_eda_cad_thermal_bridge(&reference_spec("sl"), &out_link, &mut db).unwrap_err();
+    expect_io(err, "out_link");
+    assert_eq!(snapshot_dir(&victim), before);
+    assert_eq!(db.asset_count(), 0);
+
+    // A missing out_dir below a symlinked component created by the caller is
+    // fine, but the job directory may not be a symlink.
+    let out = dir.join("out");
+    std::fs::create_dir(&out).unwrap();
+    symlink(&victim, out.join("sl")).unwrap();
+    let err = run_eda_cad_thermal_bridge(&reference_spec("sl"), &out, &mut db).unwrap_err();
+    expect_io(err, "sl");
+    assert_eq!(snapshot_dir(&victim), before);
+    assert_eq!(db.asset_count(), 0);
+    // No staging leftovers next to the job directory.
+    assert_eq!(
+        snapshot_dir(&out).keys().cloned().collect::<Vec<_>>(),
+        vec!["sl".to_string()]
+    );
+
+    // An artifact target inside a real job directory is a symlink: refused
+    // before anything is written, and the link target is untouched.
+    let out2 = dir.join("out2");
+    let job = out2.join("sl");
+    std::fs::create_dir_all(&job).unwrap();
+    symlink(victim.join("keep.txt"), job.join("drc_report.json")).unwrap();
+    let err = run_eda_cad_thermal_bridge(&reference_spec("sl"), &out2, &mut db).unwrap_err();
+    expect_io(err, "drc_report.json");
+    assert_eq!(snapshot_dir(&victim), before);
+    assert_eq!(
+        snapshot_dir(&job).keys().cloned().collect::<Vec<_>>(),
+        vec!["drc_report.json".to_string()]
+    );
+    assert_eq!(snapshot_dir(&out2).len(), 1);
+    assert_eq!(db.asset_count(), 0);
+
+    // A fresh nested out_dir is created as real directories and works.
+    let nested = dir.join("a").join("b").join("c");
+    let report = run_eda_cad_thermal_bridge(&reference_spec("sl"), &nested, &mut db).unwrap();
+    assert!(report.out_dir.starts_with(&nested));
+    for d in [
+        dir.join("a"),
+        dir.join("a/b"),
+        nested.clone(),
+        report.out_dir.clone(),
+    ] {
+        assert!(
+            std::fs::symlink_metadata(&d).unwrap().is_dir(),
+            "{}",
+            d.display()
+        );
+    }
+    assert_eq!(db.asset_count(), ROLES.len());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn failed_write_leaves_previous_job_dir_and_db_untouched() {
+    let dir = scratch("atomic");
+    let mut db = AssetDb::new();
+    let first = run_eda_cad_thermal_bridge(&reference_spec("atom"), &dir, &mut db).unwrap();
+    let job = first.out_dir.clone();
+    let db_before: Vec<_> = {
+        let mut v: Vec<_> = db.records().cloned().collect();
+        v.sort_by(|a, b| a.uri.cmp(&b.uri));
+        v
+    };
+
+    // Changed inputs so a successful run would rewrite every file, and a
+    // directory squatting on the third artifact so the run must fail.
+    let mut spec = reference_spec("atom");
+    spec.components[1].power_w = 0.4;
+    std::fs::remove_file(job.join("drc_report.json")).unwrap();
+    std::fs::create_dir(job.join("drc_report.json")).unwrap();
+    let before = snapshot_dir(&job);
+    let err = run_eda_cad_thermal_bridge(&spec, &dir, &mut db).unwrap_err();
+    expect_io(err, "drc_report.json");
+    assert_eq!(
+        snapshot_dir(&job),
+        before,
+        "job dir was partially rewritten"
+    );
+    assert_eq!(
+        snapshot_dir(&dir).keys().cloned().collect::<Vec<_>>(),
+        vec!["atom".to_string()],
+        "staging directory leaked"
+    );
+    let mut db_after: Vec<_> = db.records().cloned().collect();
+    db_after.sort_by(|a, b| a.uri.cmp(&b.uri));
+    assert_eq!(db_after, db_before);
+
+    // Once the obstruction is gone the rerun replaces every file in place.
+    std::fs::remove_dir(job.join("drc_report.json")).unwrap();
+    let second = run_eda_cad_thermal_bridge(&spec, &dir, &mut db).unwrap();
+    for a in &second.artifacts {
+        assert_eq!(sha256_hex(&std::fs::read(&a.path).unwrap()), a.sha256);
+    }
+    assert_ne!(
+        artifact(&second, "board").sha256,
+        artifact(&first, "board").sha256
+    );
+    assert_eq!(snapshot_dir(&dir).len(), 1);
+    assert_eq!(snapshot_dir(&job).len(), ROLES.len());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn asset_db_cycle_leaves_db_and_disk_untouched() {
+    let dir = scratch("cycle");
+    let mut db = AssetDb::new();
+    let prefix = bridge_uri_prefix("cyc");
+    let board = db.upsert(
+        format!("{prefix}/board.json"),
+        AssetKind::Generic,
+        b"old board".to_vec(),
+        BTreeMap::new(),
+    );
+    let manifest = db.upsert(
+        format!("{prefix}/manifest.json"),
+        AssetKind::Generic,
+        b"old manifest".to_vec(),
+        BTreeMap::new(),
+    );
+    // The bridge adds manifest -> board, which closes this cycle.
+    db.add_dependency(board, manifest).unwrap();
+    let records_before: Vec<_> = db.records().cloned().collect();
+
+    let err = run_eda_cad_thermal_bridge(&reference_spec("cyc"), &dir, &mut db).unwrap_err();
+    match &err {
+        EdaThermalBridgeError::AssetDb(m) => assert!(m.contains("cycle"), "{m}"),
+        other => panic!("expected AssetDb cycle error, got {other:?}"),
+    }
+    assert_eq!(db.asset_count(), 2);
+    assert_eq!(db.records().cloned().collect::<Vec<_>>(), records_before);
+    assert_eq!(db.dependencies(board), vec![manifest]);
+    assert!(db.dependencies(manifest).is_empty());
+    assert!(db.dependents(board).is_empty());
+    assert!(
+        snapshot_dir(&dir).is_empty(),
+        "files written on publish failure"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn trace_cell_traversal_is_exact_and_linear_on_high_aspect_grids() {
+    let (w, h, nx, ny) = (1000.0, 5.0, 4usize, 160usize);
+    let (dx, dy) = (w / nx as f64, h / ny as f64);
+
+    // Full diagonal: each row holds exactly 1/ny of the length, split at the
+    // column lines x = 250, 500, 750.
+    let cells = trace_cell_fractions([0.0, 0.0], [w, h], nx, ny, dx, dy);
+    assert!(cells.len() <= nx + ny + 1, "{}", cells.len());
+    let mut per_row = vec![0.0; ny];
+    for &(k, f) in &cells {
+        per_row[k / nx] += f;
+        // The cell holds the midpoint of its own sub-segment.
+        assert!(f > 0.0);
+    }
+    for (j, r) in per_row.iter().enumerate() {
+        assert!((r - 1.0 / ny as f64).abs() < 1e-12, "row {j}: {r}");
+    }
+    let total: f64 = cells.iter().map(|c| c.1).sum();
+    assert!((total - 1.0).abs() < 1e-12);
+    // Columns 0..4 each own 1/4 of the diagonal.
+    let mut per_col = [0.0; 4];
+    for &(k, f) in &cells {
+        per_col[k % nx] += f;
+    }
+    for c in per_col {
+        assert!((c - 0.25).abs() < 1e-12, "{per_col:?}");
+    }
+    // Reversed direction visits the same cells with the same fractions.
+    let mut rev = trace_cell_fractions([w, h], [0.0, 0.0], nx, ny, dx, dy);
+    rev.reverse();
+    assert_eq!(rev.len(), cells.len());
+    for (a, b) in rev.iter().zip(&cells) {
+        assert_eq!(a.0, b.0);
+        assert!((a.1 - b.1).abs() < 1e-12);
+    }
+    // Axis-aligned segment on a grid line stays in one row/column band.
+    let along = trace_cell_fractions([0.0, 2.5], [w, 2.5], nx, ny, dx, dy);
+    assert_eq!(along.len(), nx);
+    assert!(along.iter().all(|&(_, f)| (f - 0.25).abs() < 1e-12));
+
+    // Worst-case input volume: 1024 traces x 64 points zig-zagging across the
+    // full board length. Uniform sub-stepping needed ~8e9 samples here.
+    let start = std::time::Instant::now();
+    let mut segments = 0usize;
+    for t in 0..1024usize {
+        let pts: Vec<[f64; 2]> = (0..64usize)
+            .map(|p| {
+                let x = if (p + t) % 2 == 0 { 0.0 } else { w };
+                let y = ((t * 7 + p * 13) % 997) as f64 / 997.0 * h;
+                [x, y]
+            })
+            .collect();
+        for s in pts.windows(2) {
+            let cells = trace_cell_fractions(s[0], s[1], nx, ny, dx, dy);
+            assert!(cells.len() <= nx + ny + 1);
+            assert!(cells.iter().all(|&(k, f)| k < nx * ny && f > 0.0));
+            let sum: f64 = cells.iter().map(|c| c.1).sum();
+            assert!((sum - 1.0).abs() < 1e-12, "{sum}");
+            segments += 1;
+        }
+    }
+    assert_eq!(segments, 1024 * 63);
+    let took = start.elapsed();
+    assert!(took.as_secs_f64() < 5.0, "traversal took {took:?}");
+}
+
+#[test]
+fn high_aspect_board_runs_end_to_end_and_conserves_trace_heat() {
+    let dir = scratch("aspect");
+    let mut spec = uniform_spec("aspect", 0.0);
+    spec.board_width_mm = 1000.0;
+    spec.board_height_mm = 5.0;
+    spec.components = vec![
+        component(
+            "A1",
+            2.0,
+            2.5,
+            (2.0, 2.0),
+            1.0,
+            0.1,
+            vec![pad("1", 0.0, 0.0)],
+        ),
+        component(
+            "B1",
+            998.0,
+            2.5,
+            (2.0, 2.0),
+            1.0,
+            0.1,
+            vec![pad("1", 0.0, 0.0)],
+        ),
+    ];
+    spec.nets = vec![net("N", &[("A1", "1"), ("B1", "1")], 2.0)];
+    spec.traces = vec![trace("N", &[[2.0, 2.5], [500.0, 0.5], [998.0, 2.5]], 0.3)];
+    spec.enclosure.wall_clearance_mm = 1.0;
+    spec.thermal.grid_nx = 4;
+    spec.thermal.grid_ny = 160;
+    let start = std::time::Instant::now();
+    let (report, _db) = run(&spec, &dir);
+    assert!(start.elapsed().as_secs_f64() < 30.0);
+    let t = &report.thermal;
+    let joule: f64 = report.trace_ampacity.iter().map(|a| a.joule_w).sum();
+    assert!(joule > 0.0);
+    assert!((t.trace_joule_w - joule).abs() <= 1e-12 * joule);
+    assert!((t.total_power_w - (t.component_power_w + t.trace_joule_w)).abs() < 1e-15);
+    assert!((t.heat_out_w - t.total_power_w).abs() <= 1e-6 * t.total_power_w);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn component_overhanging_board_edge_by_snap_keeps_all_its_power() {
+    let dir = scratch("overhang");
+    let mut spec = uniform_spec("overhang", 0.0);
+    // A 10 um body overhanging the left edge by 0.5 nm (within the 1 nm
+    // snap): 5e-8 of its area is off the board, so dividing by the body area
+    // would silently drop 5e-8 W of its 1 W.
+    spec.components[1] = component(
+        "H2",
+        0.005 - 0.5e-9,
+        20.0,
+        (0.01, 0.01),
+        1.0,
+        1.0,
+        vec![pad("1", 5.0, 5.0)],
+    );
+    let (report, _db) = run(&spec, &dir);
+    let t = &report.thermal;
+    assert!((t.component_power_w - 1.0).abs() < 1e-15);
+    assert!((t.total_power_w - (t.component_power_w + t.trace_joule_w)).abs() < 1e-15);
+    assert!(
+        (t.heat_out_w - t.total_power_w).abs() <= 1e-9 * t.total_power_w,
+        "heat out {} vs injected {}",
+        t.heat_out_w,
+        t.total_power_w
+    );
+    assert!(t.energy_balance_rel_error <= 1e-9);
+    let _ = std::fs::remove_dir_all(&dir);
 }

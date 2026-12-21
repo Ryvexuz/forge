@@ -1720,6 +1720,81 @@ fn cell_overlaps(r: [f64; 4], nx: usize, ny: usize, dx: f64, dy: f64) -> Vec<(us
     out
 }
 
+/// Exact grid traversal of the segment `start -> end` on an `nx x ny` grid of
+/// `dx x dy` cells anchored at the origin: returns each cell the segment
+/// crosses with the fraction of the segment length inside it. Visits at most
+/// `nx + ny + 1` cells and the fractions sum to 1 (up to rounding).
+pub fn trace_cell_fractions(
+    start: [f64; 2],
+    end: [f64; 2],
+    nx: usize,
+    ny: usize,
+    dx: f64,
+    dy: f64,
+) -> Vec<(usize, f64)> {
+    let cell_of = |p: [f64; 2]| -> usize {
+        let i = ((p[0] / dx).max(0.0) as usize).min(nx - 1);
+        let j = ((p[1] / dy).max(0.0) as usize).min(ny - 1);
+        j * nx + i
+    };
+    // Parameters in (0, 1) where the segment crosses an interior grid line,
+    // each list ascending in t.
+    let crossings = |a: f64, b: f64, h: f64, n: usize| -> Vec<f64> {
+        let d = b - a;
+        if d == 0.0 {
+            return Vec::new();
+        }
+        let (lo, hi) = (a.min(b), a.max(b));
+        let first = ((lo / h).floor() as i64 + 1).max(1);
+        let last = ((hi / h).ceil() as i64 - 1).min(n as i64 - 1);
+        let mut ts: Vec<f64> = (first..=last)
+            .map(|k| (k as f64 * h - a) / d)
+            .filter(|t| *t > 0.0 && *t < 1.0)
+            .collect();
+        if d < 0.0 {
+            ts.reverse();
+        }
+        ts
+    };
+    let tx = crossings(start[0], end[0], dx, nx);
+    let ty = crossings(start[1], end[1], dy, ny);
+    let mut out = Vec::with_capacity(tx.len() + ty.len() + 1);
+    let (mut ix, mut iy, mut t0) = (0, 0, 0.0_f64);
+    loop {
+        let t1 = match (tx.get(ix), ty.get(iy)) {
+            (Some(&a), Some(&b)) if a <= b => {
+                ix += 1;
+                a
+            }
+            (Some(_), Some(&b)) | (None, Some(&b)) => {
+                iy += 1;
+                b
+            }
+            (Some(&a), None) => {
+                ix += 1;
+                a
+            }
+            (None, None) => 1.0,
+        };
+        if t1 > t0 {
+            let u = 0.5 * (t0 + t1);
+            let p = [
+                start[0] + (end[0] - start[0]) * u,
+                start[1] + (end[1] - start[1]) * u,
+            ];
+            let idx = cell_of(p);
+            match out.last_mut() {
+                Some((last, frac)) if *last == idx => *frac += t1 - t0,
+                _ => out.push((idx, t1 - t0)),
+            }
+            t0 = t1;
+        }
+        if t1 >= 1.0 {
+            return out;
+        }
+    }
+}
+
 fn solve_thermal(
     spec: &EdaThermalBridgeSpec,
     board: &PcbBoard,
@@ -1743,28 +1818,29 @@ fn solve_thermal(
     let mut overlaps = Vec::with_capacity(spec.components.len());
     for c in &spec.components {
         let r = c.body_rect_mm();
-        let area = (r[2] - r[0]) * (r[3] - r[1]);
         let cells = cell_overlaps(r, nx, ny, dx, dy);
+        // Normalise by the on-board overlap, not the body area: a body that
+        // overhangs the board edge (by up to SNAP_MM) must still deposit
+        // all of its power.
+        let on_board: f64 = cells.iter().map(|&(_, a)| a).sum();
+        if !(on_board > 0.0 && on_board.is_finite()) {
+            return Err(EdaThermalBridgeError::Thermal(format!(
+                "component {} body does not overlap the board grid",
+                c.refdes
+            )));
+        }
         for &(idx, a) in &cells {
-            power[idx] += c.power_w * a / area;
+            power[idx] += c.power_w * a / on_board;
         }
         component_power_w += c.power_w;
         overlaps.push(cells);
     }
-    // Trace copper coverage and Joule heat, sampled along each segment.
-    let step_mm = dx.min(dy) / 4.0;
+    // Trace copper coverage and Joule heat, split exactly at the grid lines
+    // each segment crosses (at most nx + ny cells per segment).
     let mut trace_joule_w = 0.0;
     for (seg, amp) in board.traces.iter().zip(amps) {
         let len = dist(seg.start, seg.end);
-        let steps = ((len / step_mm).ceil() as usize).clamp(1, 1_000_000);
-        let frac = 1.0 / steps as f64;
-        for s in 0..steps {
-            let u = (s as f64 + 0.5) * frac;
-            let p = [
-                seg.start[0] + (seg.end[0] - seg.start[0]) * u,
-                seg.start[1] + (seg.end[1] - seg.start[1]) * u,
-            ];
-            let idx = cell_of(p);
+        for (idx, frac) in trace_cell_fractions(seg.start, seg.end, nx, ny, dx, dy) {
             coverage[seg.layer.index()][idx] += seg.width_mm * len * frac;
             power[idx] += amp.joule_w * frac;
         }
@@ -1846,7 +1922,9 @@ fn solve_thermal(
     };
     let (rise, cg_iterations) = conjugate_gradient(&apply, &diag, &power)?;
 
-    let total_power_w: f64 = power.iter().sum();
+    // Balance against the injected sources, not the deposited grid power, so
+    // any power dropped while depositing onto the grid fails the check.
+    let total_power_w = component_power_w + trace_joule_w;
     let heat_out_w: f64 = sink.iter().zip(&rise).map(|(g, t)| g * t).sum();
     let energy_balance_rel_error = if total_power_w > 0.0 {
         (heat_out_w - total_power_w).abs() / total_power_w
@@ -2508,14 +2586,222 @@ fn manifest_json(name: &str, entries: &[(&'static str, String, AssetKind, Vec<u8
     o
 }
 
+// ------------------------------------------------------------ artifact I/O
+
+fn io_err(path: &Path, e: std::io::Error) -> EdaThermalBridgeError {
+    EdaThermalBridgeError::Io {
+        path: path.display().to_string(),
+        message: e.to_string(),
+    }
+}
+
+fn io_msg(path: &Path, message: &str) -> EdaThermalBridgeError {
+    EdaThermalBridgeError::Io {
+        path: path.display().to_string(),
+        message: message.to_string(),
+    }
+}
+
+/// `symlink_metadata` of `path` without following links, `None` if absent.
+fn lstat(path: &Path) -> BridgeResult<Option<std::fs::Metadata>> {
+    match std::fs::symlink_metadata(path) {
+        Ok(m) => Ok(Some(m)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(io_err(path, e)),
+    }
+}
+
+/// Fails unless `path` is a real directory (not a symlink to one).
+fn require_real_dir(path: &Path, meta: &std::fs::Metadata) -> BridgeResult<()> {
+    if meta.file_type().is_symlink() {
+        return Err(io_msg(
+            path,
+            "refusing to use a symbolic link as a directory",
+        ));
+    }
+    if !meta.is_dir() {
+        return Err(io_msg(path, "exists and is not a directory"));
+    }
+    Ok(())
+}
+
+/// Creates `dir` and any missing parents one level at a time. `dir` itself
+/// and every component created here must end up a real directory, never a
+/// symlink; pre-existing ancestors above `dir` are the caller's choice.
+fn create_real_dir_all(dir: &Path) -> BridgeResult<()> {
+    let mut missing: Vec<&Path> = Vec::new();
+    let mut cur = dir;
+    loop {
+        match lstat(cur)? {
+            Some(meta) => {
+                if missing.is_empty() {
+                    require_real_dir(cur, &meta)?;
+                }
+                break;
+            }
+            None => {
+                missing.push(cur);
+                match cur.parent() {
+                    Some(p) if !p.as_os_str().is_empty() => cur = p,
+                    _ => break,
+                }
+            }
+        }
+    }
+    for d in missing.into_iter().rev() {
+        match std::fs::create_dir(d) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(io_err(d, e)),
+        }
+        match lstat(d)? {
+            Some(meta) => require_real_dir(d, &meta)?,
+            None => return Err(io_msg(d, "vanished after creation")),
+        }
+    }
+    Ok(())
+}
+
+/// Creates a fresh, uniquely named staging directory inside `out_dir`.
+fn create_staging_dir(out_dir: &Path, name: &str) -> BridgeResult<PathBuf> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let pid = std::process::id();
+    for _ in 0..64 {
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let dir = out_dir.join(format!(".{name}.staging-{pid}-{n}"));
+        match std::fs::create_dir(&dir) {
+            Ok(()) => return Ok(dir),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(io_err(&dir, e)),
+        }
+    }
+    Err(io_msg(
+        out_dir,
+        "could not create a unique staging directory",
+    ))
+}
+
+fn write_new_file(path: &Path, bytes: &[u8]) -> BridgeResult<()> {
+    use std::io::Write as _;
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .map_err(|e| io_err(path, e))?;
+    f.write_all(bytes).map_err(|e| io_err(path, e))?;
+    f.sync_all().map_err(|e| io_err(path, e))
+}
+
+/// Writes `files` into `out_dir/<name>/` all-or-nothing.
+///
+/// Symlinks are refused on `out_dir`, the job directory, every directory
+/// created under `out_dir` and every artifact target. All files are first
+/// written into a private staging directory; a fresh job directory is then
+/// renamed into place in one step, while an existing one has each target
+/// swapped in by rename with the previous file kept as a backup, so any
+/// failure restores the job directory exactly as it was.
+fn write_artifacts_atomically(
+    out_dir: &Path,
+    job_dir: &Path,
+    name: &str,
+    files: &[(&str, &[u8])],
+) -> BridgeResult<()> {
+    create_real_dir_all(out_dir)?;
+    let job_exists = match lstat(job_dir)? {
+        Some(meta) => {
+            require_real_dir(job_dir, &meta)?;
+            true
+        }
+        None => false,
+    };
+    if job_exists {
+        for (file, _) in files {
+            let target = job_dir.join(file);
+            if let Some(meta) = lstat(&target)? {
+                if meta.file_type().is_symlink() {
+                    return Err(io_msg(&target, "refusing to overwrite a symbolic link"));
+                }
+                if !meta.is_file() {
+                    return Err(io_msg(&target, "exists and is not a regular file"));
+                }
+            }
+        }
+    }
+
+    let staging = create_staging_dir(out_dir, name)?;
+    let result = stage_and_commit(&staging, job_dir, job_exists, files);
+    // On success of a fresh commit the staging dir became the job dir.
+    if lstat(&staging).ok().flatten().is_some() {
+        let _ = std::fs::remove_dir_all(&staging);
+    }
+    result
+}
+
+fn stage_and_commit(
+    staging: &Path,
+    job_dir: &Path,
+    job_exists: bool,
+    files: &[(&str, &[u8])],
+) -> BridgeResult<()> {
+    for (file, bytes) in files {
+        write_new_file(&staging.join(file), bytes)?;
+    }
+    if !job_exists {
+        return std::fs::rename(staging, job_dir).map_err(|e| io_err(job_dir, e));
+    }
+    let backup = staging.join(".previous");
+    std::fs::create_dir(&backup).map_err(|e| io_err(&backup, e))?;
+    // (file, had_previous, committed)
+    let mut done: Vec<(&str, bool, bool)> = Vec::with_capacity(files.len());
+    let mut failure = None;
+    for (file, _) in files {
+        let target = job_dir.join(file);
+        let had_previous = match lstat(&target) {
+            Ok(m) => m.is_some(),
+            Err(e) => {
+                failure = Some(e);
+                break;
+            }
+        };
+        if had_previous && let Err(e) = std::fs::rename(&target, backup.join(file)) {
+            failure = Some(io_err(&target, e));
+            break;
+        }
+        done.push((file, had_previous, false));
+        if let Err(e) = std::fs::rename(staging.join(file), &target) {
+            failure = Some(io_err(&target, e));
+            break;
+        }
+        if let Some(last) = done.last_mut() {
+            last.2 = true;
+        }
+    }
+    let Some(err) = failure else {
+        return Ok(());
+    };
+    for &(file, had_previous, committed) in done.iter().rev() {
+        let target = job_dir.join(file);
+        if committed {
+            let _ = std::fs::remove_file(&target);
+        }
+        if had_previous {
+            let _ = std::fs::rename(backup.join(file), &target);
+        }
+    }
+    Err(err)
+}
+
 // -------------------------------------------------------------- entry point
 
 /// Runs the full EDA -> DRC/ampacity -> enclosure mesh -> thermal pipeline,
 /// writes the artifacts to `out_dir/<name>/` and publishes them into `db`.
 ///
 /// Fails closed: every input is validated and every artifact is computed
-/// and self-checked before anything is written, and nothing is published
-/// into `db` unless every file was written.
+/// and self-checked before anything is written. Publishing is staged on a
+/// copy of `db` (so a dependency cycle leaves `db` untouched), the files are
+/// written all-or-nothing without following symlinks, and `db` is only
+/// replaced once every file is in place.
 pub fn run_eda_cad_thermal_bridge(
     spec: &EdaThermalBridgeSpec,
     out_dir: &Path,
@@ -2591,26 +2877,19 @@ pub fn run_eda_cad_thermal_bridge(
     ));
 
     let job_dir = out_dir.join(&spec.name);
-    let io_err = |path: &Path, e: std::io::Error| EdaThermalBridgeError::Io {
-        path: path.display().to_string(),
-        message: e.to_string(),
-    };
-    std::fs::create_dir_all(&job_dir).map_err(|e| io_err(&job_dir, e))?;
-    for (_, file, _, bytes) in &entries {
-        let path = job_dir.join(file);
-        std::fs::write(&path, bytes).map_err(|e| io_err(&path, e))?;
-    }
-
     let prefix = bridge_uri_prefix(&spec.name);
     let passed = drc.passed
         && ampacity_violations.is_empty()
         && trace_ampacity.iter().all(|a| a.within_rating)
         && enclosure_findings.is_empty()
         && thermal.summary.components.iter().all(|c| !c.over_limit);
+
+    // Publish into a staged copy of `db` first: a dependency cycle (or any
+    // other publish failure) leaves the caller's database untouched.
+    let mut staged = db.clone();
     let mut artifacts = Vec::with_capacity(entries.len());
-    for (role, file, kind, bytes) in entries {
-        let sha256 = sha256_hex(&bytes);
-        let byte_len = bytes.len();
+    for &(role, ref file, kind, ref bytes) in &entries {
+        let sha256 = sha256_hex(bytes);
         let uri = format!("{prefix}/{file}");
         let metadata = BTreeMap::from([
             (
@@ -2622,15 +2901,15 @@ pub fn run_eda_cad_thermal_bridge(
             ("sha256".to_string(), sha256.clone()),
             ("source".to_string(), "eda_pcb".to_string()),
         ]);
-        let asset_id = db.upsert(uri.clone(), kind, bytes, metadata);
+        let asset_id = staged.upsert(uri.clone(), kind, bytes.clone(), metadata);
         artifacts.push(BridgeArtifact {
             role,
             uri,
-            path: job_dir.join(&file),
+            path: job_dir.join(file),
             asset_id,
             kind,
             sha256,
-            byte_len,
+            byte_len: bytes.len(),
         });
     }
     let id = |role: &str| {
@@ -2657,11 +2936,12 @@ pub fn run_eda_cad_thermal_bridge(
             .map(|a| (manifest_id, a.asset_id)),
     );
     for (dependent, depends_on) in edges {
-        db.add_dependency(dependent, depends_on)
+        staged
+            .add_dependency(dependent, depends_on)
             .map_err(|e| EdaThermalBridgeError::AssetDb(e.to_string()))?;
     }
     for a in &artifacts {
-        let ok = db
+        let ok = staged
             .get_by_uri(&a.uri)
             .is_some_and(|rec| rec.id == a.asset_id && sha256_hex(&rec.payload) == a.sha256);
         if !ok {
@@ -2671,6 +2951,14 @@ pub fn run_eda_cad_thermal_bridge(
             )));
         }
     }
+
+    // Then write every file atomically, and only then commit the database.
+    let files: Vec<(&str, &[u8])> = entries
+        .iter()
+        .map(|(_, file, _, bytes)| (file.as_str(), bytes.as_slice()))
+        .collect();
+    write_artifacts_atomically(out_dir, &job_dir, &spec.name, &files)?;
+    *db = staged;
 
     Ok(EdaThermalBridgeReport {
         name: spec.name.clone(),
