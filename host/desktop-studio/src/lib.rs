@@ -6178,6 +6178,82 @@ fn recovery_after_event(
     Ok(())
 }
 
+impl DesktopStudioApp {
+    /// Show a contained failure in the status line and on stderr. A failure
+    /// that repeats on every event is printed once.
+    pub(crate) fn show_ui_error(&mut self, what: &str, message: &str) {
+        let status = format!("{what}: {message}");
+        if self.mode_status != status {
+            eprintln!("broadsword_studio: {status}");
+            self.mode_status = status;
+        }
+    }
+
+    /// The latency trace is a diagnostic. Losing it must not close the window.
+    fn log_latency(
+        &mut self,
+        logger: &mut Option<LatencyCsvLogger>,
+        write: impl FnOnce(&mut LatencyCsvLogger, u64) -> Result<(), String>,
+    ) {
+        if let Some(log) = logger
+            && let Err(message) = write(log, self.input_latency_samples)
+        {
+            *logger = None;
+            self.show_ui_error("Latency log stopped", &message);
+        }
+    }
+
+    /// The window is about to exit on a render or present failure. Write a
+    /// recovery copy first and return `error` with the outcome appended.
+    /// An untitled project, or one whose folder cannot be written, is copied
+    /// to the scratch folder, then to the system temp folder. A failing or
+    /// panicking copy never hides `error`.
+    pub fn recover_before_fatal(
+        &self,
+        recovery: Option<&mut session::recovery::Recovery>,
+        error: String,
+    ) -> String {
+        const UNTITLED: &str = "studio-untitled.bssession";
+        use session::recovery::Recovery;
+        let checkpoint = |r: &mut Recovery| -> Result<PathBuf, String> {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                r.checkpoint(self)?;
+                r.path()
+                    .map(Path::to_path_buf)
+                    .ok_or_else(|| "missing recovery copy".to_string())
+            }))
+            .unwrap_or_else(|_| Err("the recovery writer panicked".into()))
+        };
+        let mut failures = Vec::new();
+        let mut result = None;
+        if let Some(r) = recovery {
+            match checkpoint(r) {
+                Ok(path) => result = Some(path),
+                Err(message) => failures.push(message),
+            }
+        }
+        for project in [
+            resolve_scratch_file(UNTITLED),
+            std::env::temp_dir().join(UNTITLED),
+        ] {
+            if result.is_some() {
+                break;
+            }
+            match checkpoint(&mut Recovery::new(&project)) {
+                Ok(path) => result = Some(path),
+                Err(message) => failures.push(message),
+            }
+        }
+        match result {
+            Some(copy) => format!(
+                "{error}. Open the recovery copy with --session \"{}\"",
+                copy.display()
+            ),
+            None => format!("{error}. Recovery also failed: {}", failures.join("; ")),
+        }
+    }
+}
+
 /// Project inputs named on the command line. Headless modes load them before
 /// they run, exactly as the interactive window does.
 #[derive(Clone, Copy, Debug, Default)]
@@ -6473,14 +6549,16 @@ fn run_window(options: WindowOptions<'_>) -> Result<(), String> {
         let input = !events.is_empty();
         handled_inputs += events.len() as u64;
         for ev in events {
-            let (keep_running, dab) = app.handle_timed_event(ev, window.clock())?;
+            let (keep_running, dab) = app.handle_window_event(ev, window.clock());
             if ev == HostEvent::Close && keep_running {
                 window.cancel_close();
             }
             if let Some(dab) = dab {
                 painted.push(dab);
             }
-            recovery_after_event(&mut app, &mut recovery, keep_running)?;
+            if let Err(message) = recovery_after_event(&mut app, &mut recovery, keep_running) {
+                app.show_ui_error("Recovery failed", &message);
+            }
             if !keep_running {
                 eprintln!(
                     "broadsword_studio: closed window={} presenter_mode={} adapter=\"{}\" frames={} skipped_frames={} input_events={}",
@@ -6502,7 +6580,9 @@ fn run_window(options: WindowOptions<'_>) -> Result<(), String> {
             app.mode_status = format!("Recovery failed  /  {message}");
         }
         app.monitor_trail(&window, &mut trail_stream);
-        let _ = app.step_and_render()?;
+        if let Err(error) = app.step_and_render() {
+            return Err(app.recover_before_fatal(recovery.as_mut(), error));
+        }
         if let Some(kind) = app.pie_audio_trigger.take()
             && let Some(ref mut ao) = audio_out
         {
@@ -6525,20 +6605,26 @@ fn run_window(options: WindowOptions<'_>) -> Result<(), String> {
         } else {
             last_audio_step = None;
         }
-        window.present(app.framebuffer())?;
+        if let Err(error) = window.present(app.framebuffer()) {
+            return Err(app.recover_before_fatal(recovery.as_mut(), error));
+        }
         presented_frames += 1;
         let present_us = window.clock().now_us();
         for dab in painted {
-            app.record_input_latency_ms((present_us - dab.sample.t0_us) as f32 / 1000.0);
-            if let Some(ref mut logger) = latency_logger {
-                logger.log_painted(app.input_latency_samples, dab, present_us)?;
+            // A device timestamp ahead of the window clock has no latency to report.
+            if dab.sample.t0_us > dab.painted_us || dab.painted_us > present_us {
+                continue;
             }
+            app.record_input_latency_ms((present_us - dab.sample.t0_us) as f32 / 1000.0);
+            app.log_latency(&mut latency_logger, |logger, index| {
+                logger.log_painted(index, dab, present_us)
+            });
         }
         if let Some(ms) = window.take_last_present_latency_ms() {
             app.record_input_latency_ms(ms);
-            if let Some(ref mut logger) = latency_logger {
-                logger.log_sample(app.input_latency_samples, ms, 1.0, false)?;
-            }
+            app.log_latency(&mut latency_logger, |logger, index| {
+                logger.log_sample(index, ms, 1.0, false)
+            });
         }
         std::thread::sleep(Duration::from_millis(16));
     }

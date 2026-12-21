@@ -178,6 +178,41 @@ impl DesktopStudioApp {
         Ok((keep_running, painted))
     }
 
+    /// The interactive window's entry point. A failed action or a bad input
+    /// sample becomes status text and the window stays open with every draft.
+    /// Scripts, replay and smoke runs use the fallible entry points instead.
+    pub fn handle_window_event(
+        &mut self,
+        ev: HostEvent,
+        clock: &impl Clock,
+    ) -> (bool, Option<PaintedSample>) {
+        match self.handle_timed_event(ev, clock) {
+            Ok(handled) => handled,
+            Err(message) => {
+                // Drop the failed gesture so its remaining motion is ignored.
+                if matches!(
+                    ev,
+                    HostEvent::Pen(_)
+                        | HostEvent::ViewportPointerDown { .. }
+                        | HostEvent::ViewportPointerDrag { .. }
+                ) {
+                    self.release_pointer();
+                }
+                let what = match ev {
+                    HostEvent::Pen(_) => "Pen input failed",
+                    HostEvent::RunPreset => "Preset failed",
+                    HostEvent::SaveLevel => "Save failed",
+                    HostEvent::PackagePortableGame | HostEvent::ExportAndPlayLevel => {
+                        "Export failed"
+                    }
+                    _ => "Action failed",
+                };
+                self.show_ui_error(what, &message);
+                (true, None)
+            }
+        }
+    }
+
     pub fn handle_event(&mut self, ev: HostEvent) -> Result<bool, String> {
         self.route_pointer(ev).map(|(keep_running, _)| keep_running)
     }
