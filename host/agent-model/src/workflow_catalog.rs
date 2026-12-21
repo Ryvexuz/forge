@@ -736,9 +736,11 @@ pub enum ValidationIssueKind {
     DuplicateDependency,
     DependencyCycle,
     UnknownInputSlot,
+    MissingInputBinding,
     UnknownOutputSlot,
     InvalidBindingUri,
     UnsatisfiedInput,
+    ExternalOutputConflict,
     SelfInputDependency,
     MissingInputDependency,
     DuplicateOutputUri,
@@ -766,9 +768,11 @@ impl ValidationIssueKind {
             Self::DuplicateDependency => "duplicate_dependency",
             Self::DependencyCycle => "dependency_cycle",
             Self::UnknownInputSlot => "unknown_input_slot",
+            Self::MissingInputBinding => "missing_input_binding",
             Self::UnknownOutputSlot => "unknown_output_slot",
             Self::InvalidBindingUri => "invalid_binding_uri",
             Self::UnsatisfiedInput => "unsatisfied_input",
+            Self::ExternalOutputConflict => "external_output_conflict",
             Self::SelfInputDependency => "self_input_dependency",
             Self::MissingInputDependency => "missing_input_dependency",
             Self::DuplicateOutputUri => "duplicate_output_uri",
@@ -1778,8 +1782,14 @@ pub fn builtin_studio_catalog() -> WorkflowCatalog {
                         "forge://inputs/plate_sketch.json".to_owned(),
                     )]),
                     output_bindings: BTreeMap::from([
-                        ("cam_toolpath".to_owned(), "forge://artifacts/bracket/cam.gcode".to_owned()),
-                        ("part_mesh".to_owned(), "forge://artifacts/bracket/part.mesh".to_owned()),
+                        (
+                            "cam_toolpath".to_owned(),
+                            "cad://sketch_cam/bracket/gcode".to_owned(),
+                        ),
+                        (
+                            "part_mesh".to_owned(),
+                            "cad://sketch_cam/bracket/step".to_owned(),
+                        ),
                     ]),
                 },
                 RecipeStep {
@@ -1789,11 +1799,17 @@ pub fn builtin_studio_catalog() -> WorkflowCatalog {
                     depends_on: vec!["plate_cam".to_owned()],
                     input_bindings: BTreeMap::from([(
                         "part_mesh".to_owned(),
-                        "forge://artifacts/bracket/part.mesh".to_owned(),
+                        "cad://sketch_cam/bracket/step".to_owned(),
                     )]),
                     output_bindings: BTreeMap::from([
-                        ("assembly_bom".to_owned(), "forge://artifacts/bracket/bom.json".to_owned()),
-                        ("assembly_model".to_owned(), "forge://artifacts/bracket/assy.cad".to_owned()),
+                        (
+                            "assembly_bom".to_owned(),
+                            "cad://assembly_bom/bracket_assy/bom.csv".to_owned(),
+                        ),
+                        (
+                            "assembly_model".to_owned(),
+                            "cad://assembly_bom/bracket_assy/drawing.dxf".to_owned(),
+                        ),
                     ]),
                 },
                 RecipeStep {
@@ -1803,11 +1819,12 @@ pub fn builtin_studio_catalog() -> WorkflowCatalog {
                     depends_on: vec!["assembly_bom".to_owned()],
                     input_bindings: BTreeMap::from([(
                         "assembly_model".to_owned(),
-                        "forge://artifacts/bracket/assy.cad".to_owned(),
+                        "cad://assembly_bom/bracket_assy/drawing.dxf".to_owned(),
                     )]),
                     output_bindings: BTreeMap::from([(
                         "fem_report".to_owned(),
-                        "forge://artifacts/bracket/fem.json".to_owned(),
+                        "cad://fem_bridge/bracket_fem/bracket_fem.structural_report.json"
+                            .to_owned(),
                     )]),
                 },
                 RecipeStep {
@@ -1817,11 +1834,12 @@ pub fn builtin_studio_catalog() -> WorkflowCatalog {
                     depends_on: vec!["fem_study".to_owned()],
                     input_bindings: BTreeMap::from([(
                         "fem_report".to_owned(),
-                        "forge://artifacts/bracket/fem.json".to_owned(),
+                        "cad://fem_bridge/bracket_fem/bracket_fem.structural_report.json"
+                            .to_owned(),
                     )]),
                     output_bindings: BTreeMap::from([(
                         "sweep_report".to_owned(),
-                        "forge://artifacts/bracket/sweep.json".to_owned(),
+                        "sim://matrix_sweep/bracket_sweep/report.json".to_owned(),
                     )]),
                 },
             ],
@@ -1847,9 +1865,10 @@ pub fn builtin_studio_catalog() -> WorkflowCatalog {
                         "sketch_spec".to_owned(),
                         "forge://inputs/enclosure_plate.json".to_owned(),
                     )]),
-                    output_bindings: BTreeMap::from([
-                        ("part_mesh".to_owned(), "forge://artifacts/enc/plate.mesh".to_owned()),
-                    ]),
+                    output_bindings: BTreeMap::from([(
+                        "part_mesh".to_owned(),
+                        "cad://sketch_cam/enc_plate/step".to_owned(),
+                    )]),
                 },
                 RecipeStep {
                     id: "enclosure_assy".to_owned(),
@@ -1858,11 +1877,11 @@ pub fn builtin_studio_catalog() -> WorkflowCatalog {
                     depends_on: vec!["enclosure_plate".to_owned()],
                     input_bindings: BTreeMap::from([(
                         "part_mesh".to_owned(),
-                        "forge://artifacts/enc/plate.mesh".to_owned(),
+                        "cad://sketch_cam/enc_plate/step".to_owned(),
                     )]),
                     output_bindings: BTreeMap::from([(
                         "assembly_model".to_owned(),
-                        "forge://artifacts/enc/assy.cad".to_owned(),
+                        "cad://assembly_bom/enc_assy/drawing.dxf".to_owned(),
                     )]),
                 },
                 RecipeStep {
@@ -1872,11 +1891,14 @@ pub fn builtin_studio_catalog() -> WorkflowCatalog {
                     depends_on: vec!["enclosure_assy".to_owned()],
                     input_bindings: BTreeMap::from([
                         ("pcb_spec".to_owned(), "forge://inputs/controller_pcb.json".to_owned()),
-                        ("assembly_model".to_owned(), "forge://artifacts/enc/assy.cad".to_owned()),
+                        (
+                            "assembly_model".to_owned(),
+                            "cad://assembly_bom/enc_assy/drawing.dxf".to_owned(),
+                        ),
                     ]),
                     output_bindings: BTreeMap::from([(
                         "thermal_layout".to_owned(),
-                        "forge://artifacts/enc/thermal_layout.json".to_owned(),
+                        "eda://thermal_bridge/ctrl_board/manifest.json".to_owned(),
                     )]),
                 },
                 RecipeStep {
@@ -1886,11 +1908,11 @@ pub fn builtin_studio_catalog() -> WorkflowCatalog {
                     depends_on: vec!["pcb_thermal".to_owned()],
                     input_bindings: BTreeMap::from([(
                         "thermal_layout".to_owned(),
-                        "forge://artifacts/enc/thermal_layout.json".to_owned(),
+                        "eda://thermal_bridge/ctrl_board/manifest.json".to_owned(),
                     )]),
                     output_bindings: BTreeMap::from([(
                         "field_report".to_owned(),
-                        "forge://artifacts/enc/field_report.json".to_owned(),
+                        "sim://field_study/ctrl_thermal/report.json".to_owned(),
                     )]),
                 },
             ],
@@ -1918,7 +1940,7 @@ pub fn builtin_studio_catalog() -> WorkflowCatalog {
                     )]),
                     output_bindings: BTreeMap::from([(
                         "source_mesh".to_owned(),
-                        "forge://artifacts/valley/terrain.mesh".to_owned(),
+                        "geo://terrain/valley/terrain.obj".to_owned(),
                     )]),
                 },
                 RecipeStep {
@@ -1928,11 +1950,11 @@ pub fn builtin_studio_catalog() -> WorkflowCatalog {
                     depends_on: vec!["terrain".to_owned()],
                     input_bindings: BTreeMap::from([(
                         "source_mesh".to_owned(),
-                        "forge://artifacts/valley/terrain.mesh".to_owned(),
+                        "geo://terrain/valley/terrain.obj".to_owned(),
                     )]),
                     output_bindings: BTreeMap::from([(
                         "mesh_lods".to_owned(),
-                        "forge://artifacts/valley/lods.mesh".to_owned(),
+                        "dcc://lod_bridge/valley_lod/lod_manifest.json".to_owned(),
                     )]),
                 },
                 RecipeStep {
@@ -1942,11 +1964,11 @@ pub fn builtin_studio_catalog() -> WorkflowCatalog {
                     depends_on: vec!["lods".to_owned()],
                     input_bindings: BTreeMap::from([(
                         "mesh_lods".to_owned(),
-                        "forge://artifacts/valley/lods.mesh".to_owned(),
+                        "dcc://lod_bridge/valley_lod/lod_manifest.json".to_owned(),
                     )]),
                     output_bindings: BTreeMap::from([(
                         "material_set".to_owned(),
-                        "forge://artifacts/valley/pbr.json".to_owned(),
+                        "texture://lookdev_pbr/valley_pbr/material_set.json".to_owned(),
                     )]),
                 },
                 RecipeStep {
@@ -1955,12 +1977,18 @@ pub fn builtin_studio_catalog() -> WorkflowCatalog {
                     args: vec!["valley_tt".to_owned(), "8".to_owned()],
                     depends_on: vec!["lods".to_owned(), "pbr_bake".to_owned()],
                     input_bindings: BTreeMap::from([
-                        ("mesh_lods".to_owned(), "forge://artifacts/valley/lods.mesh".to_owned()),
-                        ("material_set".to_owned(), "forge://artifacts/valley/pbr.json".to_owned()),
+                        (
+                            "mesh_lods".to_owned(),
+                            "dcc://lod_bridge/valley_lod/lod_manifest.json".to_owned(),
+                        ),
+                        (
+                            "material_set".to_owned(),
+                            "texture://lookdev_pbr/valley_pbr/material_set.json".to_owned(),
+                        ),
                     ]),
                     output_bindings: BTreeMap::from([(
                         "turntable_sheet".to_owned(),
-                        "forge://artifacts/valley/turntable.png".to_owned(),
+                        "render://lookdev/valley_tt/contact_sheet.png".to_owned(),
                     )]),
                 },
                 RecipeStep {
@@ -1970,11 +1998,11 @@ pub fn builtin_studio_catalog() -> WorkflowCatalog {
                     depends_on: vec!["turntable".to_owned()],
                     input_bindings: BTreeMap::from([(
                         "turntable_sheet".to_owned(),
-                        "forge://artifacts/valley/turntable.png".to_owned(),
+                        "render://lookdev/valley_tt/contact_sheet.png".to_owned(),
                     )]),
                     output_bindings: BTreeMap::from([(
                         "color_sheet".to_owned(),
-                        "forge://artifacts/valley/color_sheet.png".to_owned(),
+                        "color_sheet://proof/valley_color/proof_sheet.png".to_owned(),
                     )]),
                 },
                 RecipeStep {
@@ -1984,11 +2012,11 @@ pub fn builtin_studio_catalog() -> WorkflowCatalog {
                     depends_on: vec!["color_sheet".to_owned()],
                     input_bindings: BTreeMap::from([(
                         "color_sheet".to_owned(),
-                        "forge://artifacts/valley/color_sheet.png".to_owned(),
+                        "color_sheet://proof/valley_color/proof_sheet.png".to_owned(),
                     )]),
                     output_bindings: BTreeMap::from([(
                         "video_sequence".to_owned(),
-                        "forge://artifacts/valley/intro.mp4".to_owned(),
+                        "media://mograph/valley_intro/manifest.json".to_owned(),
                     )]),
                 },
                 RecipeStep {
@@ -2002,7 +2030,7 @@ pub fn builtin_studio_catalog() -> WorkflowCatalog {
                     )]),
                     output_bindings: BTreeMap::from([(
                         "audio_bank".to_owned(),
-                        "forge://artifacts/valley/cues.bank".to_owned(),
+                        "audio://game_bridge/valley_cues/cue_sheet.json".to_owned(),
                     )]),
                 },
                 RecipeStep {
@@ -2012,11 +2040,11 @@ pub fn builtin_studio_catalog() -> WorkflowCatalog {
                     depends_on: vec!["audio_cues".to_owned()],
                     input_bindings: BTreeMap::from([(
                         "audio_bank".to_owned(),
-                        "forge://artifacts/valley/cues.bank".to_owned(),
+                        "audio://game_bridge/valley_cues/cue_sheet.json".to_owned(),
                     )]),
                     output_bindings: BTreeMap::from([(
                         "audio_master".to_owned(),
-                        "forge://artifacts/valley/master.wav".to_owned(),
+                        "audio://spectral_bridge/valley_master/mastered.wav".to_owned(),
                     )]),
                 },
                 RecipeStep {
@@ -2025,12 +2053,18 @@ pub fn builtin_studio_catalog() -> WorkflowCatalog {
                     args: vec!["valley_pkg".to_owned(), "-14".to_owned()],
                     depends_on: vec!["mograph".to_owned(), "audio_master".to_owned()],
                     input_bindings: BTreeMap::from([
-                        ("video_sequence".to_owned(), "forge://artifacts/valley/intro.mp4".to_owned()),
-                        ("audio_master".to_owned(), "forge://artifacts/valley/master.wav".to_owned()),
+                        (
+                            "video_sequence".to_owned(),
+                            "media://mograph/valley_intro/manifest.json".to_owned(),
+                        ),
+                        (
+                            "audio_master".to_owned(),
+                            "audio://spectral_bridge/valley_master/mastered.wav".to_owned(),
+                        ),
                     ]),
                     output_bindings: BTreeMap::from([(
                         "delivery_package".to_owned(),
-                        "forge://artifacts/valley/delivery.json".to_owned(),
+                        "media://nle_delivery/valley_pkg/valley_pkg_delivery.json".to_owned(),
                     )]),
                 },
             ],
@@ -2058,7 +2092,7 @@ pub fn builtin_studio_catalog() -> WorkflowCatalog {
                     )]),
                     output_bindings: BTreeMap::from([(
                         "character_bundle".to_owned(),
-                        "forge://artifacts/hero/character.bundle".to_owned(),
+                        "dcc://character/hero/rig.json".to_owned(),
                     )]),
                 },
                 RecipeStep {
@@ -2072,7 +2106,7 @@ pub fn builtin_studio_catalog() -> WorkflowCatalog {
                     )]),
                     output_bindings: BTreeMap::from([(
                         "mesh_lods".to_owned(),
-                        "forge://artifacts/hero/lods.mesh".to_owned(),
+                        "dcc://lod_bridge/hero_lod/lod_manifest.json".to_owned(),
                     )]),
                 },
                 RecipeStep {
@@ -2082,11 +2116,11 @@ pub fn builtin_studio_catalog() -> WorkflowCatalog {
                     depends_on: vec!["hero_lods".to_owned()],
                     input_bindings: BTreeMap::from([(
                         "mesh_lods".to_owned(),
-                        "forge://artifacts/hero/lods.mesh".to_owned(),
+                        "dcc://lod_bridge/hero_lod/lod_manifest.json".to_owned(),
                     )]),
                     output_bindings: BTreeMap::from([(
                         "material_set".to_owned(),
-                        "forge://artifacts/hero/pbr.json".to_owned(),
+                        "texture://lookdev_pbr/hero_pbr/material_set.json".to_owned(),
                     )]),
                 },
                 RecipeStep {
@@ -2095,12 +2129,18 @@ pub fn builtin_studio_catalog() -> WorkflowCatalog {
                     args: vec!["hero_game".to_owned(), "60".to_owned()],
                     depends_on: vec!["char_bundle".to_owned(), "hero_pbr".to_owned()],
                     input_bindings: BTreeMap::from([
-                        ("character_bundle".to_owned(), "forge://artifacts/hero/character.bundle".to_owned()),
-                        ("material_set".to_owned(), "forge://artifacts/hero/pbr.json".to_owned()),
+                        (
+                            "character_bundle".to_owned(),
+                            "dcc://character/hero/rig.json".to_owned(),
+                        ),
+                        (
+                            "material_set".to_owned(),
+                            "texture://lookdev_pbr/hero_pbr/material_set.json".to_owned(),
+                        ),
                     ]),
                     output_bindings: BTreeMap::from([(
                         "game_bundle".to_owned(),
-                        "forge://artifacts/hero/game.bundle".to_owned(),
+                        "game://bundles/hero_game/bundle_manifest.json".to_owned(),
                     )]),
                 },
                 RecipeStep {
@@ -2110,12 +2150,11 @@ pub fn builtin_studio_catalog() -> WorkflowCatalog {
                     depends_on: vec!["game_bundle".to_owned()],
                     input_bindings: BTreeMap::from([(
                         "game_bundle".to_owned(),
-                        "forge://artifacts/hero/game.bundle".to_owned(),
+                        "game://bundles/hero_game/bundle_manifest.json".to_owned(),
                     )]),
-                    output_bindings: BTreeMap::from([(
-                        "lineage_report".to_owned(),
-                        "forge://artifacts/hero/lineage.json".to_owned(),
-                    )]),
+                    // `dev_asset_lineage` writes `.lineage.json`/`.lineage.dot` to disk and
+                    // publishes no AssetDb URI, so compiled `produces` must stay empty.
+                    output_bindings: BTreeMap::new(),
                 },
             ],
         },
@@ -2315,6 +2354,18 @@ fn validate_single_recipe(
                 ));
                 continue;
             }
+            if external_inputs.contains(uri.as_str()) {
+                issues.push(ValidationIssue::error(
+                    ValidationIssueKind::ExternalOutputConflict,
+                    rid,
+                    sid,
+                    Some(uri),
+                    format!(
+                        "output URI '{uri}' produced by step '{}' is also declared as an external input",
+                        step.id
+                    ),
+                ));
+            }
             if let Some(first_step) = producers.insert(uri.as_str(), step.id.as_str()) {
                 issues.push(ValidationIssue::error(
                     ValidationIssueKind::DuplicateOutputUri,
@@ -2336,6 +2387,23 @@ fn validate_single_recipe(
         let sid = Some(step.id.as_str());
         let cap = cap_map.get(step.capability_id.as_str()).copied();
         let ancestors = collect_ancestors(step.id.as_str(), &adjacency);
+
+        if let Some(c) = cap {
+            for declared in &c.inputs {
+                if !step.input_bindings.contains_key(declared) {
+                    issues.push(ValidationIssue::error(
+                        ValidationIssueKind::MissingInputBinding,
+                        rid,
+                        sid,
+                        Some(declared),
+                        format!(
+                            "step '{}' is missing binding for declared input slot '{declared}' on capability '{}'",
+                            step.id, c.id
+                        ),
+                    ));
+                }
+            }
+        }
 
         for (slot, uri) in &step.input_bindings {
             if let Some(c) = cap
@@ -2364,7 +2432,11 @@ fn validate_single_recipe(
             }
             if external_inputs.contains(uri.as_str()) {
                 consumed_externals.insert(uri.as_str());
-                continue;
+                // Only treat as purely external when no step claims to produce the same URI,
+                // so producer/dependency checks still catch self-input and missing-dependency bypasses.
+                if !producers.contains_key(uri.as_str()) {
+                    continue;
+                }
             }
             let Some(producer_id) = producers.get(uri.as_str()).copied() else {
                 issues.push(ValidationIssue::error(
