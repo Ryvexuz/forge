@@ -1,0 +1,774 @@
+//! H.264 movie sink for streamed NLE renders, encoded by the staged LGPL ffmpeg.
+//!
+//! [`MovieSink`] implements [`nle::FrameAudioSink`]. Frames go straight to the
+//! stdin of an `ffmpeg` child (`libopenh264`), so no more than one picture is
+//! held at a time however long the render is. The aligned stereo audio of every
+//! frame is converted to PCM16 and spooled to disk. [`MovieSink::finish`] muxes
+//! the encoded video with the audio (AAC in MP4, or PCM16 in QuickTime MOV)
+//! without re-encoding the picture.
+//!
+//! Every intermediate file is a hidden sibling of the deliverable ending in
+//! [`MOVIE_STAGING_SUFFIX`], reserved with `create_new` so concurrent sinks
+//! never share one. The deliverable appears only through one atomic rename at
+//! the end of [`MovieSink::finish`]. [`MovieSink::abort`], dropping an
+//! unfinished sink or any error closes ffmpeg's stdin, kills and reaps the
+//! child, and removes every staging file. A file already at the output path is
+//! never opened, truncated or removed unless a finished movie replaces it.
+
+use nle::{FrameAudioSink, RenderedFrame, StereoF32};
+use std::{
+    fmt,
+    fs::{self, File, OpenOptions},
+    io::{BufWriter, ErrorKind, Read, Write},
+    path::{Component, Path, PathBuf},
+    process::{Child, ChildStderr, ChildStdin, Command, Stdio},
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    thread::JoinHandle,
+};
+
+/// Suffix of every staging file a [`MovieSink`] creates next to its output.
+pub const MOVIE_STAGING_SUFFIX: &str = ".tmp";
+
+const MAX_FPS: u32 = 240;
+const MIN_SAMPLE_RATE: u32 = 8_000;
+const MAX_SAMPLE_RATE: u32 = 192_000;
+/// OpenH264 level 5.2 tops out at 4096x2304.
+const MAX_WIDTH: u32 = 4096;
+const MAX_HEIGHT: u32 = 2304;
+const STAGING_ATTEMPTS: u64 = 64;
+/// Bytes of ffmpeg diagnostics kept for error messages.
+const STDERR_TAIL: usize = 8 * 1024;
+
+static NEXT_STAGING: AtomicU64 = AtomicU64::new(0);
+
+/// Audio track encoding of a [`MovieSink`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MovieAudioCodec {
+    /// FFmpeg's native LGPL AAC encoder in an MP4 container.
+    Aac { bitrate_kbps: u32 },
+    /// Lossless little-endian PCM16 in a QuickTime MOV container.
+    Pcm16,
+}
+
+impl MovieAudioCodec {
+    /// Container format passed to ffmpeg's `-f`.
+    #[must_use]
+    pub fn container(self) -> &'static str {
+        match self {
+            Self::Aac { .. } => "mp4",
+            Self::Pcm16 => "mov",
+        }
+    }
+}
+
+/// Settings of a [`MovieSink`]. Pictures are straight sRGB8 RGBA from
+/// [`RenderedFrame::rgba`]; they are encoded as limited-range BT.709 4:2:0.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MovieSinkConfig {
+    pub width: u32,
+    pub height: u32,
+    /// Must equal the timeline rate: [`RenderedFrame`] carries no clock.
+    pub fps: u32,
+    pub video_bitrate_kbps: u32,
+    /// Stereo rate of the frames' audio. `None` writes a video-only movie and
+    /// rejects frames that carry audio.
+    pub audio_sample_rate: Option<u32>,
+    pub audio_codec: MovieAudioCodec,
+}
+
+impl MovieSinkConfig {
+    /// UHD 3840x2160 H.264 at 40 Mbit/s with 256 kbit/s AAC.
+    #[must_use]
+    pub const fn uhd_4k(fps: u32, audio_sample_rate: Option<u32>) -> Self {
+        Self {
+            width: 3840,
+            height: 2160,
+            fps,
+            video_bitrate_kbps: 40_000,
+            audio_sample_rate,
+            audio_codec: MovieAudioCodec::Aac { bitrate_kbps: 256 },
+        }
+    }
+
+    #[must_use]
+    pub const fn with_audio_codec(mut self, codec: MovieAudioCodec) -> Self {
+        self.audio_codec = codec;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_video_bitrate_kbps(mut self, kbps: u32) -> Self {
+        self.video_bitrate_kbps = kbps;
+        self
+    }
+
+    /// Bytes of one RGBA input picture.
+    #[must_use]
+    pub fn frame_bytes(&self) -> usize {
+        self.width as usize * self.height as usize * 4
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        if !(16..=MAX_WIDTH).contains(&self.width)
+            || !(16..=MAX_HEIGHT).contains(&self.height)
+            || !self.width.is_multiple_of(2)
+            || !self.height.is_multiple_of(2)
+        {
+            return Err(format!(
+                "movie size {}x{} must be even and within 16x16..={MAX_WIDTH}x{MAX_HEIGHT}",
+                self.width, self.height
+            ));
+        }
+        if !(1..=MAX_FPS).contains(&self.fps) {
+            return Err(format!(
+                "movie frame rate {} outside 1..={MAX_FPS}",
+                self.fps
+            ));
+        }
+        if !(100..=400_000).contains(&self.video_bitrate_kbps) {
+            return Err("video bitrate outside 100..=400000 kbit/s".into());
+        }
+        if let Some(rate) = self.audio_sample_rate
+            && !(MIN_SAMPLE_RATE..=MAX_SAMPLE_RATE).contains(&rate)
+        {
+            return Err(format!(
+                "audio sample rate {rate} outside {MIN_SAMPLE_RATE}..={MAX_SAMPLE_RATE}"
+            ));
+        }
+        if let MovieAudioCodec::Aac { bitrate_kbps } = self.audio_codec
+            && !(32..=512).contains(&bitrate_kbps)
+        {
+            return Err("AAC bitrate outside 32..=512 kbit/s".into());
+        }
+        Ok(())
+    }
+
+    /// Stereo samples that cover frames `0..frames`: `floor(frames * rate / fps)`.
+    #[must_use]
+    pub fn audio_samples_for(&self, frames: u64) -> u64 {
+        self.audio_samples_bounds(frames).0
+    }
+
+    /// Accepted stereo sample counts for `frames` consecutive frames starting at
+    /// any timeline frame: `floor(frames * rate / fps)..=ceil(frames * rate / fps)`.
+    ///
+    /// A render of timeline frames `s..s + frames` carries
+    /// `floor((s + frames) * rate / fps) - floor(s * rate / fps)` samples, which
+    /// always lies in these bounds, so ranged renders that do not start at frame
+    /// zero are accepted while any other rate is still refused.
+    #[must_use]
+    pub fn audio_samples_bounds(&self, frames: u64) -> (u64, u64) {
+        self.audio_sample_rate.map_or((0, 0), |rate| {
+            let num = u128::from(frames) * u128::from(rate);
+            let fps = u128::from(self.fps.max(1));
+            let clamp = |n: u128| u64::try_from(n).unwrap_or(u64::MAX);
+            (clamp(num / fps), clamp(num.div_ceil(fps)))
+        })
+    }
+}
+
+/// Result of a published movie.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MovieSinkReport {
+    pub path: PathBuf,
+    pub bytes: u64,
+    pub frames: u64,
+    pub audio_samples: u64,
+    pub container: &'static str,
+}
+
+/// Why a movie could not be staged or published.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MovieSinkError {
+    /// No staged LGPL ffmpeg could be resolved.
+    FfmpegUnavailable(String),
+    Config(String),
+    Io(String),
+    /// ffmpeg exited with an error; carries the tail of its diagnostics.
+    Encoder(String),
+    /// Frames or audio arrived out of order or with the wrong shape.
+    Stream(String),
+}
+
+impl fmt::Display for MovieSinkError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::FfmpegUnavailable(e) => write!(f, "staged ffmpeg unavailable: {e}"),
+            Self::Config(e) => write!(f, "movie sink config: {e}"),
+            Self::Io(e) => write!(f, "movie sink I/O: {e}"),
+            Self::Encoder(e) => write!(f, "movie encoder: {e}"),
+            Self::Stream(e) => write!(f, "movie stream: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for MovieSinkError {}
+
+impl From<MovieSinkError> for String {
+    fn from(e: MovieSinkError) -> Self {
+        e.to_string()
+    }
+}
+
+/// Streams rendered frames into an H.264 movie published atomically at `output`.
+pub struct MovieSink {
+    config: MovieSinkConfig,
+    ffmpeg: PathBuf,
+    output: PathBuf,
+    /// Encoded video of the first pass. The final staged file when video-only.
+    video_stage: PathBuf,
+    /// PCM16 spool, when the movie has audio.
+    audio_stage: Option<PathBuf>,
+    /// Muxed movie, when the movie has audio.
+    mux_stage: Option<PathBuf>,
+    child: Option<Child>,
+    stdin: Option<ChildStdin>,
+    stderr: Option<JoinHandle<String>>,
+    audio: Option<BufWriter<File>>,
+    pcm: Vec<u8>,
+    audio_bytes: u64,
+    frames: u64,
+    audio_samples: u64,
+    bytes: Arc<AtomicU64>,
+    published: bool,
+}
+
+impl fmt::Debug for MovieSink {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MovieSink")
+            .field("output", &self.output)
+            .field("frames", &self.frames)
+            .field("audio_samples", &self.audio_samples)
+            .field("published", &self.published)
+            .finish_non_exhaustive()
+    }
+}
+
+impl MovieSink {
+    /// Stage a movie with the Studio's validated LGPL ffmpeg
+    /// (`desktop_studio::resolve_studio_ffmpeg`).
+    pub fn create(output: &Path, config: MovieSinkConfig) -> Result<Self, MovieSinkError> {
+        let ffmpeg =
+            desktop_studio::resolve_studio_ffmpeg().map_err(MovieSinkError::FfmpegUnavailable)?;
+        Self::create_with_ffmpeg(&ffmpeg, output, config)
+    }
+
+    /// Stage a movie with an explicit, already validated ffmpeg executable.
+    pub fn create_with_ffmpeg(
+        ffmpeg: &Path,
+        output: &Path,
+        config: MovieSinkConfig,
+    ) -> Result<Self, MovieSinkError> {
+        config.validate().map_err(MovieSinkError::Config)?;
+        if !ffmpeg.is_file() {
+            return Err(MovieSinkError::FfmpegUnavailable(format!(
+                "{} is not a file",
+                ffmpeg.display()
+            )));
+        }
+        let output = validate_output(output)?;
+        let name = output
+            .file_name()
+            .ok_or_else(|| MovieSinkError::Config("output path has no file name".into()))?
+            .to_string_lossy()
+            .into_owned();
+        let parent = output
+            .parent()
+            .ok_or_else(|| MovieSinkError::Config("output path has no parent".into()))?
+            .to_path_buf();
+        let has_audio = config.audio_sample_rate.is_some();
+        let mut sink = Self {
+            config,
+            ffmpeg: ffmpeg.to_path_buf(),
+            output: output.clone(),
+            video_stage: PathBuf::new(),
+            audio_stage: None,
+            mux_stage: None,
+            child: None,
+            stdin: None,
+            stderr: None,
+            audio: None,
+            pcm: Vec::new(),
+            audio_bytes: 0,
+            frames: 0,
+            audio_samples: 0,
+            bytes: Arc::new(AtomicU64::new(0)),
+            published: false,
+        };
+        // From here on `Drop` removes whatever was reserved.
+        let (path, _) = reserve(&parent, &name, "video")?;
+        sink.video_stage = path;
+        if has_audio {
+            let (path, file) = reserve(&parent, &name, "audio")?;
+            sink.audio_stage = Some(path);
+            sink.audio = Some(BufWriter::with_capacity(1 << 16, file));
+            sink.mux_stage = Some(reserve(&parent, &name, "movie")?.0);
+        }
+        sink.spawn_encoder()?;
+        Ok(sink)
+    }
+
+    fn spawn_encoder(&mut self) -> Result<(), MovieSinkError> {
+        let c = self.config;
+        // Video-only movies are published straight from the first pass.
+        let format = if self.config.audio_sample_rate.is_some() {
+            "mp4"
+        } else {
+            c.audio_codec.container()
+        };
+        let mut child = Command::new(&self.ffmpeg)
+            .args(["-hide_banner", "-nostats", "-v", "error", "-y"])
+            .args(["-f", "rawvideo", "-pix_fmt", "rgba"])
+            .args(["-s", &format!("{}x{}", c.width, c.height)])
+            .args(["-framerate", &c.fps.to_string(), "-i", "pipe:0", "-an"])
+            .args(["-c:v", "libopenh264", "-rc_mode", "bitrate"])
+            .args(["-b:v", &format!("{}k", c.video_bitrate_kbps)])
+            .args(["-pix_fmt", "yuv420p"])
+            // Same transfer handling as the Studio MP4 export: sRGB pictures,
+            // limited-range BT.709 matrix, declared in the container and SPS.
+            .args(["-vf", "scale=out_color_matrix=bt709:out_range=tv"])
+            .args(["-colorspace", "bt709", "-color_primaries", "bt709"])
+            .args(["-color_trc", "iec61966-2-1", "-color_range", "tv"])
+            .args([
+                "-bsf:v",
+                "h264_metadata=colour_primaries=1:transfer_characteristics=13:matrix_coefficients=1:video_full_range_flag=0",
+            ])
+            .args(["-f", format])
+            .arg(&self.video_stage)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| {
+                MovieSinkError::Encoder(format!("spawn {}: {e}", self.ffmpeg.display()))
+            })?;
+        self.stdin = child.stdin.take();
+        self.stderr = child.stderr.take().map(spawn_stderr_tail);
+        self.child = Some(child);
+        Ok(())
+    }
+
+    #[must_use]
+    pub fn config(&self) -> &MovieSinkConfig {
+        &self.config
+    }
+
+    #[must_use]
+    pub fn output(&self) -> &Path {
+        &self.output
+    }
+
+    /// Staging files currently reserved next to the output.
+    #[must_use]
+    pub fn staging_paths(&self) -> Vec<PathBuf> {
+        let mut paths = vec![self.video_stage.clone()];
+        paths.extend(self.audio_stage.clone());
+        paths.extend(self.mux_stage.clone());
+        paths
+    }
+
+    #[must_use]
+    pub fn frames_written(&self) -> u64 {
+        self.frames
+    }
+
+    #[must_use]
+    pub fn audio_samples_written(&self) -> u64 {
+        self.audio_samples
+    }
+
+    /// Bytes staged on disk so far: encoded video plus spooled PCM, then the
+    /// published movie size after [`MovieSink::finish`]. Shared so a render
+    /// job can report it without owning the sink.
+    #[must_use]
+    pub fn byte_meter(&self) -> Arc<AtomicU64> {
+        self.bytes.clone()
+    }
+
+    /// Stop the encoder and remove every staging file. The output path is untouched.
+    pub fn abort(self) {
+        drop(self);
+    }
+
+    fn update_meter(&self) {
+        let video = fs::metadata(&self.video_stage).map_or(0, |m| m.len());
+        self.bytes
+            .store(video + self.audio_bytes, Ordering::Relaxed);
+    }
+
+    /// Close the encoder's stdin and wait for it. Returns its diagnostics on failure.
+    fn close_encoder(&mut self) -> Result<(), MovieSinkError> {
+        drop(self.stdin.take());
+        let status = match self.child.take() {
+            Some(mut child) => child.wait(),
+            None => return Err(MovieSinkError::Encoder("encoder already closed".into())),
+        };
+        let diag = self.join_stderr();
+        let status =
+            status.map_err(|e| MovieSinkError::Encoder(format!("wait for ffmpeg: {e}")))?;
+        if status.success() {
+            Ok(())
+        } else {
+            Err(MovieSinkError::Encoder(format!(
+                "ffmpeg exited with {status}: {diag}"
+            )))
+        }
+    }
+
+    fn join_stderr(&mut self) -> String {
+        self.stderr
+            .take()
+            .and_then(|h| h.join().ok())
+            .unwrap_or_default()
+    }
+
+    /// Diagnostics after a failed pipe write: the encoder most likely died.
+    fn encoder_failure(&mut self, what: &str, e: &std::io::Error) -> MovieSinkError {
+        drop(self.stdin.take());
+        let status = self.child.as_mut().and_then(|c| c.wait().ok());
+        self.child = None;
+        let diag = self.join_stderr();
+        MovieSinkError::Encoder(match status {
+            Some(s) => format!("{what}: {e}; ffmpeg exited with {s}: {diag}"),
+            None => format!("{what}: {e}; {diag}"),
+        })
+    }
+
+    fn write_audio(&mut self, first: u64, audio: &[StereoF32]) -> Result<(), MovieSinkError> {
+        let Some(spool) = self.audio.as_mut() else {
+            if audio.is_empty() {
+                return Ok(());
+            }
+            return Err(MovieSinkError::Stream(
+                "frame carries audio but the movie is video-only".into(),
+            ));
+        };
+        if first != self.audio_samples {
+            return Err(MovieSinkError::Stream(format!(
+                "audio block starts at sample {first}, expected {}",
+                self.audio_samples
+            )));
+        }
+        // Bounds rather than exact counts: a ranged render's frame `i` is timeline
+        // frame `start + i`, whose block length depends on the unknown `start`.
+        let (min_len, max_len) = self.config.audio_samples_bounds(1);
+        let (min_total, max_total) = self.config.audio_samples_bounds(self.frames + 1);
+        let total = self.audio_samples.checked_add(audio.len() as u64);
+        if !(min_len..=max_len).contains(&(audio.len() as u64))
+            || !total.is_some_and(|t| (min_total..=max_total).contains(&t))
+        {
+            return Err(MovieSinkError::Stream(format!(
+                "frame {} carries {} audio samples ({} so far), expected {min_len}..={max_len} \
+                 per frame and {min_total}..={max_total} in total: render audio rate must \
+                 match the movie's",
+                self.frames,
+                audio.len(),
+                self.audio_samples
+            )));
+        }
+        self.pcm.clear();
+        for &[l, r] in audio {
+            for s in [l, r] {
+                if !s.is_finite() {
+                    return Err(MovieSinkError::Stream("non-finite audio sample".into()));
+                }
+                let v = (s.clamp(-1.0, 1.0) * 32767.0).round() as i16;
+                self.pcm.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        spool
+            .write_all(&self.pcm)
+            .map_err(|e| MovieSinkError::Io(format!("spool audio: {e}")))?;
+        self.audio_bytes += self.pcm.len() as u64;
+        self.audio_samples += audio.len() as u64;
+        Ok(())
+    }
+
+    /// Feed one frame. Errors leave the sink unfinished; drop or abort it.
+    pub fn push_frame(&mut self, frame: &RenderedFrame<'_>) -> Result<(), MovieSinkError> {
+        if self.published {
+            return Err(MovieSinkError::Stream("movie already published".into()));
+        }
+        let c = self.config;
+        if (frame.width, frame.height) != (c.width, c.height) || frame.rgba.len() != c.frame_bytes()
+        {
+            return Err(MovieSinkError::Stream(format!(
+                "frame {}x{} ({} bytes) does not match the {}x{} movie",
+                frame.width,
+                frame.height,
+                frame.rgba.len(),
+                c.width,
+                c.height
+            )));
+        }
+        if frame.index != self.frames {
+            return Err(MovieSinkError::Stream(format!(
+                "frame {} arrived, expected {}",
+                frame.index, self.frames
+            )));
+        }
+        self.write_audio(frame.audio_first_sample, frame.audio)?;
+        let Some(stdin) = self.stdin.as_mut() else {
+            return Err(MovieSinkError::Encoder("encoder is closed".into()));
+        };
+        if let Err(e) = stdin.write_all(frame.rgba) {
+            return Err(self.encoder_failure("write frame to ffmpeg", &e));
+        }
+        self.frames += 1;
+        self.update_meter();
+        Ok(())
+    }
+
+    /// Finish encoding, mux the audio and publish the movie with one atomic
+    /// rename. On error every staging file is removed and the output is untouched.
+    pub fn finish(mut self) -> Result<MovieSinkReport, MovieSinkError> {
+        if self.frames == 0 {
+            return Err(MovieSinkError::Stream("no frames were written".into()));
+        }
+        if let Some(mut spool) = self.audio.take() {
+            spool
+                .flush()
+                .and_then(|()| spool.get_ref().sync_all())
+                .map_err(|e| MovieSinkError::Io(format!("flush audio spool: {e}")))?;
+        }
+        let (min_total, max_total) = self.config.audio_samples_bounds(self.frames);
+        if !(min_total..=max_total).contains(&self.audio_samples) {
+            return Err(MovieSinkError::Stream(format!(
+                "{} audio samples for {} frames, expected {min_total}..={max_total}",
+                self.audio_samples, self.frames
+            )));
+        }
+        self.close_encoder()?;
+        let staged = match (
+            &self.audio_stage,
+            &self.mux_stage,
+            self.config.audio_sample_rate,
+        ) {
+            (Some(pcm), Some(mux), Some(rate)) => {
+                self.mux(pcm, mux, rate)?;
+                mux.clone()
+            }
+            _ => self.video_stage.clone(),
+        };
+        let file = File::open(&staged)
+            .map_err(|e| MovieSinkError::Io(format!("open staged movie: {e}")))?;
+        file.sync_all()
+            .map_err(|e| MovieSinkError::Io(format!("sync staged movie: {e}")))?;
+        let bytes = file
+            .metadata()
+            .map_err(|e| MovieSinkError::Io(format!("stat staged movie: {e}")))?
+            .len();
+        drop(file);
+        fs::rename(&staged, &self.output).map_err(|e| {
+            MovieSinkError::Io(format!("publish movie {}: {e}", self.output.display()))
+        })?;
+        self.published = true;
+        self.bytes.store(bytes, Ordering::Relaxed);
+        for path in self.staging_paths() {
+            if path != staged {
+                let _ = fs::remove_file(path);
+            }
+        }
+        Ok(MovieSinkReport {
+            path: self.output.clone(),
+            bytes,
+            frames: self.frames,
+            audio_samples: self.audio_samples,
+            container: self.config.audio_codec.container(),
+        })
+    }
+
+    /// Copy the encoded H.264 stream and encode the spooled PCM into `mux`.
+    fn mux(&self, pcm: &Path, mux: &Path, rate: u32) -> Result<(), MovieSinkError> {
+        let codec = self.config.audio_codec;
+        let mut cmd = Command::new(&self.ffmpeg);
+        cmd.args(["-hide_banner", "-nostdin", "-nostats", "-v", "error", "-y"])
+            .arg("-i")
+            .arg(&self.video_stage)
+            .args(["-f", "s16le", "-ar", &rate.to_string(), "-ac", "2", "-i"])
+            .arg(pcm)
+            .args(["-map", "0:v:0", "-map", "1:a:0", "-c:v", "copy"]);
+        match codec {
+            MovieAudioCodec::Aac { bitrate_kbps } => {
+                cmd.args(["-c:a", "aac", "-b:a", &format!("{bitrate_kbps}k")])
+            }
+            MovieAudioCodec::Pcm16 => cmd.args(["-c:a", "pcm_s16le"]),
+        };
+        let mut child = cmd
+            .args(["-movflags", "+faststart", "-f", codec.container()])
+            .arg(mux)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| MovieSinkError::Encoder(format!("spawn ffmpeg mux: {e}")))?;
+        let stderr = child.stderr.take().map(spawn_stderr_tail);
+        let status = child.wait();
+        let diag = stderr.and_then(|h| h.join().ok()).unwrap_or_default();
+        let status =
+            status.map_err(|e| MovieSinkError::Encoder(format!("wait for ffmpeg mux: {e}")))?;
+        if status.success() {
+            Ok(())
+        } else {
+            Err(MovieSinkError::Encoder(format!(
+                "ffmpeg mux exited with {status}: {diag}"
+            )))
+        }
+    }
+}
+
+impl FrameAudioSink for MovieSink {
+    fn write_frame(&mut self, frame: &RenderedFrame<'_>) -> Result<(), String> {
+        self.push_frame(frame).map_err(String::from)
+    }
+}
+
+impl Drop for MovieSink {
+    fn drop(&mut self) {
+        if self.published {
+            return;
+        }
+        // EOF first so a healthy encoder can stop, then make sure it does.
+        drop(self.stdin.take());
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        let _ = self.join_stderr();
+        drop(self.audio.take());
+        for path in self.staging_paths() {
+            if !path.as_os_str().is_empty() {
+                let _ = fs::remove_file(path);
+            }
+        }
+    }
+}
+
+/// Read a child's stderr to EOF on a thread, keeping only the last
+/// [`STDERR_TAIL`] bytes. The tail is cut on raw bytes and decoded lossily, so
+/// a multi-byte character split at the cut cannot panic.
+fn spawn_stderr_tail(mut err: ChildStderr) -> JoinHandle<String> {
+    std::thread::spawn(move || {
+        let mut tail = Vec::new();
+        let mut buf = [0u8; 4096];
+        while let Ok(n) = err.read(&mut buf) {
+            if n == 0 {
+                break;
+            }
+            tail.extend_from_slice(&buf[..n]);
+            if tail.len() > STDERR_TAIL {
+                tail.drain(..tail.len() - STDERR_TAIL);
+            }
+        }
+        String::from_utf8_lossy(&tail).trim().to_string()
+    })
+}
+
+/// Absolute output path whose parent is an existing real directory.
+///
+/// Refuses `..` components, a missing file name, a directory at the output
+/// path, and a parent that is, or has an ancestor that is, a symbolic link
+/// (or Windows reparse point), so staging files and the published movie can
+/// only land in the directory the caller named. A symlink at the output path
+/// itself is replaced by the final rename, never followed.
+fn validate_output(output: &Path) -> Result<PathBuf, MovieSinkError> {
+    let unsafe_path = |detail: String| {
+        MovieSinkError::Config(format!("unsafe output {}: {detail}", output.display()))
+    };
+    if output.as_os_str().is_empty() {
+        return Err(unsafe_path("path is empty".into()));
+    }
+    if output.components().any(|c| c == Component::ParentDir) {
+        return Err(unsafe_path("path contains a `..` component".into()));
+    }
+    if output.file_name().is_none() {
+        return Err(unsafe_path("path has no file name".into()));
+    }
+    let abs = std::path::absolute(output)
+        .map_err(|e| MovieSinkError::Io(format!("resolve output {}: {e}", output.display())))?;
+    let parent = abs
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .ok_or_else(|| unsafe_path("path has no parent directory".into()))?;
+    for ancestor in parent.ancestors() {
+        if ancestor.parent().is_none() {
+            break;
+        }
+        let meta = match fs::symlink_metadata(ancestor) {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                return Err(MovieSinkError::Config(format!(
+                    "output directory {} does not exist",
+                    parent.display()
+                )));
+            }
+            Err(e) => {
+                return Err(MovieSinkError::Io(format!(
+                    "inspect {}: {e}",
+                    ancestor.display()
+                )));
+            }
+        };
+        if is_link(&meta) {
+            return Err(unsafe_path(format!(
+                "{} is a symbolic link or reparse point",
+                ancestor.display()
+            )));
+        }
+        if !meta.is_dir() {
+            return Err(unsafe_path(format!(
+                "{} is not a directory",
+                ancestor.display()
+            )));
+        }
+    }
+    match fs::symlink_metadata(&abs) {
+        Ok(meta) if meta.is_dir() => Err(MovieSinkError::Config(format!(
+            "output {} is a directory",
+            output.display()
+        ))),
+        Ok(_) => Ok(abs),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(abs),
+        Err(e) => Err(MovieSinkError::Io(format!(
+            "inspect {}: {e}",
+            abs.display()
+        ))),
+    }
+}
+
+#[cfg(windows)]
+fn is_link(meta: &fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+    meta.file_type().is_symlink() || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+}
+
+#[cfg(not(windows))]
+fn is_link(meta: &fs::Metadata) -> bool {
+    meta.file_type().is_symlink()
+}
+
+/// Reserve a fresh hidden sibling `.<name>.<pid>-<n>.<role>.tmp` with `create_new`.
+fn reserve(parent: &Path, name: &str, role: &str) -> Result<(PathBuf, File), MovieSinkError> {
+    for _ in 0..STAGING_ATTEMPTS {
+        let n = NEXT_STAGING.fetch_add(1, Ordering::Relaxed);
+        let path = parent.join(format!(
+            ".{name}.{}-{n}.{role}{MOVIE_STAGING_SUFFIX}",
+            std::process::id()
+        ));
+        match OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(file) => return Ok((path, file)),
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
+            Err(e) => {
+                return Err(MovieSinkError::Io(format!(
+                    "reserve staging file {}: {e}",
+                    path.display()
+                )));
+            }
+        }
+    }
+    Err(MovieSinkError::Io("no free staging file name".into()))
+}
