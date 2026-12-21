@@ -1,348 +1,468 @@
-//! Studio `.bs` script dispatch: the per-line verb routing in
-//! [`DesktopStudioApp::run_script_text`] and the headless script file runners.
+//! Studio `.bs` script dispatch: [`DesktopStudioApp::run_script_text`] looks up
+//! each line's verb in the [`verb_registry`], tokenizes the line and routes it to
+//! the handler of the verb's area. The headless script file runners live here too.
+//!
+//! Lines are tokenized by [`script_lexer`], except where the text after the verb
+//! has always been taken as written:
+//!
+//! - Verbs that end in free text (`create_asset`, `build_level`, `media_mograph`,
+//!   `asset_gen_generate`) keep quotes and `#` as part of that text.
+//! - Study, EDA and model verbs that end in a path take the rest of the line as
+//!   that path, spaces included, unless it starts with a quote.
 
+use std::borrow::Cow;
 use std::path::Path;
 
 use live_link::level::LevelBiome;
 
 use crate::app::package::StudioCliInputs;
-use crate::studio_shell::{self, StudioId};
+use crate::script_lexer::{self, LexError};
+use crate::studio_shell::{self, ScriptOutput, StudioId};
+use crate::verb_registry::{self, VerbArea, VerbSpec};
 use crate::{DesktopStudioApp, iw5_script, iw6_script, iw7_script, iw8_script, session};
 
+/// Areas that report their own unregistered verbs, by verb prefix. Any other
+/// unregistered verb is reported by the workspace shell.
+const VERB_FAMILIES: &[(&str, VerbArea)] = &[
+    ("study_", VerbArea::Study),
+    ("eda_", VerbArea::Eda),
+    ("model_", VerbArea::Model),
+    ("daw_", VerbArea::Daw),
+    ("asset_gen_", VerbArea::AssetGen),
+    ("math_graph_", VerbArea::MathGraph),
+    ("graph_", VerbArea::MaterialGraph),
+];
+
+/// `query <subject>` lines answered outside the workspace shell.
+const QUERY_SUBJECTS: &[(&str, VerbArea)] = &[
+    ("study", VerbArea::Study),
+    ("eda", VerbArea::Eda),
+    ("eda_doc", VerbArea::Eda),
+    ("model", VerbArea::Model),
+    ("daw", VerbArea::Daw),
+    ("asset_gen", VerbArea::AssetGen),
+    ("asset_gen_panel", VerbArea::AssetGen),
+    ("math_graph", VerbArea::MathGraph),
+    ("graph", VerbArea::MaterialGraph),
+    ("project", VerbArea::Project),
+    ("project_docs", VerbArea::Project),
+    ("biome", VerbArea::Level),
+    ("nodegraph", VerbArea::Level),
+];
+
+// Dispatch sends a bridge verb to the handler of its registered area, so a verb
+// a bridge handles but the registry lacks or misfiles fails the build.
+const _: () = {
+    assert!(all_registered(
+        iw5_script::IW5_BRIDGE_VERBS,
+        VerbArea::Iw5Bridge
+    ));
+    assert!(all_registered(
+        iw6_script::IW6_BRIDGE_VERBS,
+        VerbArea::Iw6Bridge
+    ));
+    assert!(all_registered(
+        iw7_script::IW7_BRIDGE_VERBS,
+        VerbArea::Iw7Bridge
+    ));
+};
+
+const fn all_registered(names: &[&str], area: VerbArea) -> bool {
+    let mut n = 0;
+    while n < names.len() {
+        let mut v = 0;
+        loop {
+            if v == verb_registry::VERBS.len() {
+                return false;
+            }
+            let spec = &verb_registry::VERBS[v];
+            if spec.area as u8 == area as u8 && same_text(spec.name, names[n]) {
+                break;
+            }
+            v += 1;
+        }
+        n += 1;
+    }
+    true
+}
+
+const fn same_text(a: &str, b: &str) -> bool {
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// The area whose handler runs `tokens`.
+fn area_of(spec: Option<&VerbSpec>, tokens: &[&str]) -> VerbArea {
+    if let ["query", subject] = tokens {
+        return QUERY_SUBJECTS
+            .iter()
+            .find(|(name, _)| name == subject)
+            .map_or(VerbArea::Shell, |&(_, area)| area);
+    }
+    spec.map_or_else(|| family_of(tokens[0]), |spec| spec.area)
+}
+
+fn family_of(verb: &str) -> VerbArea {
+    VERB_FAMILIES
+        .iter()
+        .find(|(prefix, _)| verb.starts_with(prefix))
+        .map_or(VerbArea::Shell, |&(_, area)| area)
+}
+
+/// The verb's last argument is free text, such as `<payload...>`.
+fn ends_in_free_text(spec: &VerbSpec) -> bool {
+    spec.usage.ends_with("...>")
+}
+
+/// The verb's handler takes the rest of the line as one path.
+fn ends_in_line_path(spec: &VerbSpec) -> bool {
+    matches!(spec.area, VerbArea::Study | VerbArea::Eda | VerbArea::Model)
+        && ["<path>", "[path]", "<dir>", "[dir]"]
+            .iter()
+            .any(|arg| spec.usage.ends_with(arg))
+}
+
+/// Splits a non-blank line into the verb and its arguments.
+fn tokenize<'a>(raw: &'a str, spec: Option<&VerbSpec>) -> Result<Vec<Cow<'a, str>>, LexError> {
+    let mut words = raw.split_whitespace();
+    let as_written = match spec {
+        // The handler reports an unregistered verb, whatever follows it.
+        None => true,
+        Some(spec) if ends_in_free_text(spec) => true,
+        Some(spec) if ends_in_line_path(spec) => !words
+            .nth(1)
+            .is_some_and(|path| path.starts_with(['"', '\''])),
+        Some(_) => false,
+    };
+    if as_written {
+        return Ok(raw.split_whitespace().map(Cow::Borrowed).collect());
+    }
+    let tokens = script_lexer::tokenize(raw)?;
+    Ok(tokens.into_iter().map(Cow::Owned).collect())
+}
+
+/// The line for a handler that splits its own arguments. Fails when an unquoted
+/// argument would not survive that split.
+fn handler_line<'a>(
+    line: &'a str,
+    tokens: &[&str],
+    spec: Option<&VerbSpec>,
+) -> Result<Cow<'a, str>, String> {
+    if line.split_whitespace().eq(tokens.iter().copied()) {
+        return Ok(Cow::Borrowed(line));
+    }
+    let verb = tokens[0];
+    if let Some(spec) = spec.filter(|spec| ends_in_line_path(spec)) {
+        return match tokens {
+            [_, path] if !path.is_empty() && path.trim() == *path => {
+                Ok(Cow::Owned(format!("{verb} {path}")))
+            }
+            _ => Err(format!("usage: {}", spec.usage)),
+        };
+    }
+    match tokens
+        .iter()
+        .find(|token| token.is_empty() || token.contains(char::is_whitespace))
+    {
+        Some(token) => Err(format!(
+            "{verb} does not accept the empty or spaced argument '{token}'"
+        )),
+        None => Ok(Cow::Owned(tokens.join(" "))),
+    }
+}
+
+/// One tokenized script line.
+struct ScriptLine<'a> {
+    number: usize,
+    /// The trimmed source text.
+    text: &'a str,
+    /// The verb and its arguments, never empty.
+    tokens: &'a [&'a str],
+    spec: Option<&'static VerbSpec>,
+}
+
+impl ScriptLine<'_> {
+    fn error(&self, error: impl std::fmt::Display) -> String {
+        format!("script line {}: {error}", self.number)
+    }
+
+    fn is_query(&self) -> bool {
+        self.tokens[0] == "query"
+    }
+
+    /// The query subject, or the verb itself.
+    fn reply_key(&self) -> String {
+        self.tokens[usize::from(self.is_query())].into()
+    }
+
+    fn handler_line(&self) -> Result<Cow<'_, str>, String> {
+        handler_line(self.text, self.tokens, self.spec).map_err(|e| self.error(e))
+    }
+}
+
 impl DesktopStudioApp {
-    pub fn run_script_text(&mut self, script: &str) -> Result<studio_shell::ScriptOutput, String> {
-        let mut out = studio_shell::ScriptOutput::default();
+    pub fn run_script_text(&mut self, script: &str) -> Result<ScriptOutput, String> {
+        let mut out = ScriptOutput::default();
         for (idx, raw_line) in script.lines().enumerate() {
-            let line_no = idx + 1;
-            let line = raw_line.trim();
-            if line.is_empty() || line.starts_with('#') {
+            let number = idx + 1;
+            let text = raw_line.trim();
+            if text.starts_with('#') {
                 continue;
             }
-            let tokens: Vec<&str> = line.split_whitespace().collect();
-            if self.showing_habit() && !matches!(tokens[0], "query" | "switch_mode") {
-                return Err(format!("script line {line_no}: leave Level Editor first"));
-            }
-            if tokens[0].starts_with("study_") || tokens == ["query", "study"] {
-                let reply = self
-                    .study_command(line)
-                    .map_err(|e| format!("script line {line_no}: {e}"))?;
-                if tokens[0] == "query" {
-                    out.queries.push(("study".into(), reply));
-                }
-                out.executed_commands += 1;
+            let Some(verb) = text.split_whitespace().next() else {
                 continue;
-            }
-            if self.showing_study() && !matches!(tokens[0], "query" | "switch_mode") {
-                return Err(format!(
-                    "script line {line_no}: use study_hide to return to CAD first"
-                ));
-            }
-            if iw8_script::bridge_verb(tokens[0]).is_some() {
-                let reply = self
-                    .iw8_bridge_command(&tokens)
-                    .map_err(|e| format!("script line {line_no}: {e}"))?;
-                out.queries.push((tokens[0].into(), reply));
-                out.executed_commands += 1;
-                continue;
-            }
-            if iw8_script::is_iw8_workflow_command(&tokens) {
-                let reply = self
-                    .iw8_workflow_command(&tokens)
-                    .map_err(|e| format!("script line {line_no}: {e}"))?;
-                out.queries.push((tokens[0].into(), reply));
-                out.executed_commands += 1;
-                continue;
-            }
-            if iw6_script::IW6_BRIDGE_VERBS.contains(&tokens[0]) {
-                let reply = self
-                    .iw6_bridge_command(&tokens)
-                    .map_err(|e| format!("script line {line_no}: {e}"))?;
-                out.queries.push((tokens[0].into(), reply));
-                out.executed_commands += 1;
-                continue;
-            }
-            if iw6_script::IW6_WORKFLOW_VERBS.contains(&tokens[0]) {
-                let reply = self
-                    .iw6_workflow_command(&tokens, &mut out)
-                    .map_err(|e| format!("script line {line_no}: {e}"))?;
-                out.queries.push((tokens[0].into(), reply));
-                out.executed_commands += 1;
-                continue;
-            }
-            if iw7_script::IW7_BRIDGE_VERBS.contains(&tokens[0]) {
-                let reply = self
-                    .iw7_bridge_command(&tokens)
-                    .map_err(|e| format!("script line {line_no}: {e}"))?;
-                out.queries.push((tokens[0].into(), reply));
-                out.executed_commands += 1;
-                continue;
-            }
-            if iw7_script::IW7_WORKFLOW_VERBS.contains(&tokens[0]) {
-                let reply = self
-                    .iw7_workflow_command(&tokens, &mut out)
-                    .map_err(|e| format!("script line {line_no}: {e}"))?;
-                out.queries.push((tokens[0].into(), reply));
-                out.executed_commands += 1;
-                continue;
-            }
-            if tokens[0].starts_with("eda_")
-                || tokens == ["query", "eda"]
-                || tokens == ["query", "eda_doc"]
-            {
-                let reply = self
-                    .eda_command(line)
-                    .map_err(|e| format!("script line {line_no}: {e}"))?;
-                if tokens[0] == "query" {
-                    let key = if tokens.get(1) == Some(&"eda_doc") {
-                        "eda_doc"
-                    } else {
-                        "eda"
-                    };
-                    out.queries.push((key.into(), reply));
-                }
-                out.executed_commands += 1;
-                continue;
-            }
-            if tokens.len() == 2
-                && tokens[0] == "run_studio"
-                && tokens[1].eq_ignore_ascii_case("eda")
-            {
-                self.select_studio(StudioId::Eda);
-                self.run_active_preset()
-                    .map_err(|e| format!("script line {line_no}: {e}"))?;
-                out.executed_commands += 1;
-                continue;
-            }
-            if tokens[0].starts_with("model_") || tokens == ["query", "model"] {
-                let reply = self
-                    .model_command(line)
-                    .map_err(|e| format!("script line {line_no}: {e}"))?;
-                if tokens[0] == "query" {
-                    out.queries.push(("model".into(), reply));
-                }
-                out.executed_commands += 1;
-                continue;
-            }
-            if tokens[0].starts_with("daw_") || tokens == ["query", "daw"] {
-                let reply = self
-                    .daw_command(line)
-                    .map_err(|e| format!("script line {line_no}: {e}"))?;
-                if tokens[0] == "query" {
-                    out.queries.push(("daw".into(), reply));
-                }
-                out.executed_commands += 1;
-                continue;
-            }
-            if tokens[0].starts_with("asset_gen_")
-                || tokens == ["query", "asset_gen"]
-                || tokens == ["query", "asset_gen_panel"]
-            {
-                let reply = self
-                    .asset_gen_command(&tokens)
-                    .map_err(|e| format!("script line {line_no}: {e}"))?;
-                let key = if tokens[0] == "query" {
-                    tokens[1]
-                } else {
-                    tokens[0]
-                };
-                out.queries.push((key.into(), reply));
-                out.executed_commands += 1;
-                continue;
-            }
-            if tokens[0].starts_with("math_graph_") || tokens == ["query", "math_graph"] {
-                if let Some(reply) = self
-                    .math_graph_script(&tokens)
-                    .map_err(|e| format!("script line {line_no}: {e}"))?
-                {
-                    let key = if tokens[0] == "query" {
-                        "math_graph"
-                    } else {
-                        tokens[0]
-                    };
-                    out.queries.push((key.into(), reply));
-                }
-                out.executed_commands += 1;
-                continue;
-            }
-            if iw5_script::IW5_BRIDGE_VERBS.contains(&tokens[0]) {
-                let reply = self
-                    .iw5_bridge_command(&tokens)
-                    .map_err(|e| format!("script line {line_no}: {e}"))?;
-                out.queries.push((tokens[0].into(), reply));
-                out.executed_commands += 1;
-                continue;
-            }
-            if tokens[0] == iw5_script::WORKFLOW_RUN_VERB {
-                let reply = self
-                    .workflow_run_command(&tokens, &mut out)
-                    .map_err(|e| format!("script line {line_no}: {e}"))?;
-                out.queries.push((tokens[0].into(), reply));
-                out.executed_commands += 1;
-                continue;
-            }
-            if tokens == ["query", "project_docs"] {
-                let reply = self
-                    .project_docs_query()
-                    .map_err(|e| format!("script line {line_no}: {e}"))?;
-                out.queries.push(("project_docs".into(), reply));
-                out.executed_commands += 1;
-                continue;
-            }
-            if tokens[0] == "media_deliver" {
-                let reply = self
-                    .media_deliver_command(&tokens)
-                    .map_err(|e| format!("script line {line_no}: {e}"))?;
-                out.queries.push(("media_deliver".into(), reply));
-                out.executed_commands += 1;
-                continue;
-            }
-            if tokens[0].starts_with("graph_") || tokens == ["query", "graph"] {
-                if let Some(result) = self
-                    .graph_script(&tokens)
-                    .map_err(|e| format!("script line {line_no}: {e}"))?
-                {
-                    out.queries.push((
-                        if tokens[0] == "query" {
-                            "graph"
-                        } else {
-                            tokens[0]
-                        }
-                        .into(),
-                        result,
-                    ));
-                }
-                out.executed_commands += 1;
-                continue;
-            }
-            match tokens[0] {
-                "load_session" if tokens.len() == 2 => {
-                    self.load_session_from_path(Path::new(tokens[1]))?;
-                    out.executed_commands += 1;
-                }
-                "project_new" | "project_open" | "project_save" | "project_save_as"
-                | "save_workspace" => {
-                    let reply = self
-                        .project_command(&tokens)
-                        .map_err(|e| format!("script line {line_no}: {e}"))?;
-                    out.queries.push(("project".into(), reply));
-                    out.executed_commands += 1;
-                }
-                "query" if tokens == ["query", "project"] => {
-                    let reply = self.project_command(&tokens)?;
-                    out.queries.push(("project".into(), reply));
-                    out.executed_commands += 1;
-                }
-                "checkpoint_session" if tokens.len() == 2 => {
-                    let mut recovery = session::recovery::Recovery::new(Path::new(tokens[1]));
-                    recovery.checkpoint(self)?;
-                    let copy = recovery.path().ok_or("missing recovery copy")?;
-                    out.queries
-                        .push(("checkpoint".into(), copy.display().to_string()));
-                    out.executed_commands += 1;
-                }
-                "set_biome" => {
-                    if tokens.len() != 2 {
-                        return Err(format!(
-                            "script line {line_no}: usage: set_biome <alpine|forest|volcanic>"
-                        ));
-                    }
-                    let biome = LevelBiome::parse(tokens[1])
-                        .map_err(|e| format!("script line {line_no}: {e}"))?;
-                    self.active_biome = biome;
-                    self.apply_biome_palette();
-                    out.executed_commands += 1;
-                }
-                "set_nodegraph" => {
-                    if tokens.len() != 3 {
-                        return Err(format!(
-                            "script line {line_no}: usage: set_nodegraph <blend> <solid>"
-                        ));
-                    }
-                    let blend: f64 = tokens[1]
-                        .parse()
-                        .map_err(|_| format!("script line {line_no}: bad blend '{}'", tokens[1]))?;
-                    let solid: f64 = tokens[2]
-                        .parse()
-                        .map_err(|_| format!("script line {line_no}: bad solid '{}'", tokens[2]))?;
-                    self.check_graph_edit()?;
-                    if !blend.is_finite() || !solid.is_finite() {
-                        return Err(format!("script line {line_no}: nonfinite graph parameters"));
-                    }
-                    if self.proc_graph.authored {
-                        let graph = &mut self.proc_graph;
-                        if !(0.0..=1.0).contains(&blend) || !(0.0..=1.0).contains(&solid) {
-                            return Err(format!(
-                                "script line {line_no}: graph parameters outside [0,1]"
-                            ));
-                        }
-                        graph
-                            .document
-                            .edit(|e| {
-                                e.set_param(
-                                    graph.blend_node,
-                                    "factor",
-                                    nodegraph::value::Value::F64(blend),
-                                )?;
-                                e.set_param(
-                                    graph.solid_node,
-                                    "value",
-                                    nodegraph::value::Value::F64(solid),
-                                )
-                            })
-                            .map_err(|e| format!("script line {line_no}: {e}"))?;
-                    } else {
-                        self.proc_graph.set_blend_factor(blend)?;
-                        self.proc_graph.set_solid_luma(solid)?;
-                    }
-                    self.refresh_canvas_from_proc_graph(&format!(
-                        "nodegraph B={:.2} S={:.2}",
-                        self.proc_graph.blend_factor(),
-                        self.proc_graph.solid_luma()
-                    ))?;
-                    self.sync_active_studio_from_workspace_mode();
-                    out.executed_commands += 1;
-                }
-                "save_session" => {
-                    if tokens.len() != 2 {
-                        return Err(format!("script line {line_no}: usage: save_session <path>"));
-                    }
-                    self.save_session_to_path(Path::new(tokens[1]))?;
-                    out.executed_commands += 1;
-                }
-                "package_game" => {
-                    if tokens.len() != 2 {
-                        return Err(format!("script line {line_no}: usage: package_game <dir>"));
-                    }
-                    let _ = self.export_portable_game_package(Path::new(tokens[1]), None)?;
-                    out.executed_commands += 1;
-                }
-                "query" if tokens.len() == 2 && tokens[1] == "biome" => {
-                    out.queries
-                        .push(("biome".to_string(), self.active_biome.as_str().to_string()));
-                    out.executed_commands += 1;
-                }
-                "query" if tokens.len() == 2 && tokens[1] == "nodegraph" => {
-                    let summary = format!(
-                        "blend={:.2};solid={:.2};evals={}",
-                        self.proc_graph.blend_factor(),
-                        self.proc_graph.solid_luma(),
-                        self.proc_graph.eval_calls()
-                    );
-                    out.queries.push(("nodegraph".to_string(), summary));
-                    out.executed_commands += 1;
-                }
-                _ => {
-                    let sub = studio_shell::exec_script(&mut self.workspace, line)
-                        .map_err(|e| format!("script line {line_no}: {e}"))?;
-                    self.sync_active_studio_from_workspace_mode();
-                    out.executed_commands += sub.executed_commands;
-                    out.queries.extend(sub.queries);
-                }
-            }
+            };
+            let spec = verb_registry::find(verb);
+            self.check_script_verb_allowed(verb, spec)
+                .map_err(|e| format!("script line {number}: {e}"))?;
+            let tokens =
+                tokenize(raw_line, spec).map_err(|e| format!("script line {number}: {e}"))?;
+            let tokens: Vec<&str> = tokens.iter().map(AsRef::as_ref).collect();
+            let line = ScriptLine {
+                number,
+                text,
+                tokens: &tokens,
+                spec,
+            };
+            self.run_script_line(&line, &mut out)?;
+            out.executed_commands += 1;
         }
         self.sync_active_studio_from_workspace_mode();
         self.verify_invariants()?;
         Ok(out)
+    }
+
+    /// The level editor and the study panel hold the script until it leaves them.
+    fn check_script_verb_allowed(
+        &self,
+        verb: &str,
+        spec: Option<&VerbSpec>,
+    ) -> Result<(), &'static str> {
+        if matches!(verb, "query" | "switch_mode") {
+            return Ok(());
+        }
+        if self.showing_habit() {
+            return Err("leave Level Editor first");
+        }
+        let area = spec.map_or_else(|| family_of(verb), |spec| spec.area);
+        if area != VerbArea::Study && self.showing_study() {
+            return Err("use study_hide to return to CAD first");
+        }
+        Ok(())
+    }
+
+    fn run_script_line(
+        &mut self,
+        line: &ScriptLine<'_>,
+        out: &mut ScriptOutput,
+    ) -> Result<(), String> {
+        let tokens = line.tokens;
+        let at = |e: String| line.error(e);
+        // Editors with their own status line answer only queries in the output.
+        let reply = match area_of(line.spec, tokens) {
+            VerbArea::Study => {
+                let reply = self.study_command(&line.handler_line()?).map_err(at)?;
+                line.is_query().then_some(reply)
+            }
+            VerbArea::Eda => {
+                let reply = self.eda_command(&line.handler_line()?).map_err(at)?;
+                line.is_query().then_some(reply)
+            }
+            VerbArea::Model => {
+                let reply = self.model_command(&line.handler_line()?).map_err(at)?;
+                line.is_query().then_some(reply)
+            }
+            VerbArea::Daw => {
+                let reply = self.daw_command(&line.handler_line()?).map_err(at)?;
+                line.is_query().then_some(reply)
+            }
+            VerbArea::AssetGen => Some(self.asset_gen_command(tokens).map_err(at)?),
+            VerbArea::MathGraph => self.math_graph_script(tokens).map_err(at)?,
+            VerbArea::MaterialGraph => self.graph_script(tokens).map_err(at)?,
+            VerbArea::Media => Some(self.media_deliver_command(tokens).map_err(at)?),
+            VerbArea::Iw5Bridge => Some(self.iw5_bridge_command(tokens).map_err(at)?),
+            VerbArea::Iw6Bridge => Some(self.iw6_bridge_command(tokens).map_err(at)?),
+            VerbArea::Iw7Bridge => Some(self.iw7_bridge_command(tokens).map_err(at)?),
+            VerbArea::Iw8Bridge => Some(self.iw8_bridge_command(tokens).map_err(at)?),
+            VerbArea::Workflow => Some(self.run_workflow_verb(tokens, out).map_err(at)?),
+            VerbArea::Project => {
+                let reply = match tokens {
+                    ["query", "project_docs"] => self.project_docs_query().map_err(at)?,
+                    ["query", _] => self.project_command(tokens)?,
+                    _ => self.project_command(tokens).map_err(at)?,
+                };
+                let key = match tokens {
+                    ["query", "project_docs"] => "project_docs",
+                    _ => "project",
+                };
+                out.queries.push((key.into(), reply));
+                None
+            }
+            VerbArea::Session => return self.run_session_verb(line, out),
+            VerbArea::Level => return self.run_level_verb(line, out),
+            VerbArea::Shell => return self.run_shell_verb(line, out),
+        };
+        if let Some(reply) = reply {
+            out.queries.push((line.reply_key(), reply));
+        }
+        Ok(())
+    }
+
+    fn run_workflow_verb(
+        &mut self,
+        tokens: &[&str],
+        out: &mut ScriptOutput,
+    ) -> Result<String, String> {
+        // `workflow_diff` with a name is the IW8 graded diff.
+        if iw8_script::is_iw8_workflow_command(tokens) {
+            self.iw8_workflow_command(tokens)
+        } else if iw7_script::IW7_WORKFLOW_VERBS.contains(&tokens[0]) {
+            self.iw7_workflow_command(tokens, out)
+        } else if iw6_script::IW6_WORKFLOW_VERBS.contains(&tokens[0]) {
+            self.iw6_workflow_command(tokens, out)
+        } else if tokens[0] == iw5_script::WORKFLOW_RUN_VERB {
+            self.workflow_run_command(tokens, out)
+        } else {
+            Err(format!("no handler for workflow verb '{}'", tokens[0]))
+        }
+    }
+
+    fn run_shell_verb(
+        &mut self,
+        line: &ScriptLine<'_>,
+        out: &mut ScriptOutput,
+    ) -> Result<(), String> {
+        if let ["run_studio", studio] = line.tokens
+            && studio.eq_ignore_ascii_case("eda")
+        {
+            self.select_studio(StudioId::Eda);
+            return self
+                .run_active_preset()
+                .map(drop)
+                .map_err(|e| line.error(e));
+        }
+        let sub = studio_shell::exec_script(&mut self.workspace, &line.handler_line()?)
+            .map_err(|e| line.error(e))?;
+        self.sync_active_studio_from_workspace_mode();
+        out.queries.extend(sub.queries);
+        Ok(())
+    }
+
+    fn run_session_verb(
+        &mut self,
+        line: &ScriptLine<'_>,
+        out: &mut ScriptOutput,
+    ) -> Result<(), String> {
+        match line.tokens {
+            ["load_session", path] => self.load_session_from_path(Path::new(path)).map(drop),
+            ["checkpoint_session", path] => {
+                let mut recovery = session::recovery::Recovery::new(Path::new(path));
+                recovery.checkpoint(self)?;
+                let copy = recovery.path().ok_or("missing recovery copy")?;
+                out.queries
+                    .push(("checkpoint".into(), copy.display().to_string()));
+                Ok(())
+            }
+            ["save_session", path] => self.save_session_to_path(Path::new(path)),
+            ["save_session", ..] => Err(line.error("usage: save_session <path>")),
+            // Scripts have always seen the other two reported as unknown commands.
+            [verb, ..] => Err(line.error(format!("script line 1: unknown command '{verb}'"))),
+            [] => Ok(()),
+        }
+    }
+
+    fn run_level_verb(
+        &mut self,
+        line: &ScriptLine<'_>,
+        out: &mut ScriptOutput,
+    ) -> Result<(), String> {
+        match line.tokens {
+            ["query", "biome"] => {
+                out.queries
+                    .push(("biome".into(), self.active_biome.as_str().to_string()));
+            }
+            ["query", "nodegraph"] => {
+                let summary = format!(
+                    "blend={:.2};solid={:.2};evals={}",
+                    self.proc_graph.blend_factor(),
+                    self.proc_graph.solid_luma(),
+                    self.proc_graph.eval_calls()
+                );
+                out.queries.push(("nodegraph".into(), summary));
+            }
+            ["set_biome", biome] => {
+                self.active_biome = LevelBiome::parse(biome).map_err(|e| line.error(e))?;
+                self.apply_biome_palette();
+            }
+            ["set_nodegraph", blend, solid] => self.set_nodegraph(line, blend, solid)?,
+            ["package_game", dir] => {
+                self.export_portable_game_package(Path::new(dir), None)?;
+            }
+            _ => {
+                let usage = line.spec.map_or("", |spec| spec.usage);
+                return Err(line.error(format!("usage: {usage}")));
+            }
+        }
+        Ok(())
+    }
+
+    fn set_nodegraph(
+        &mut self,
+        line: &ScriptLine<'_>,
+        blend: &str,
+        solid: &str,
+    ) -> Result<(), String> {
+        let number = |what: &str, text: &str| -> Result<f64, String> {
+            text.parse()
+                .map_err(|_| line.error(format!("bad {what} '{text}'")))
+        };
+        let blend = number("blend", blend)?;
+        let solid = number("solid", solid)?;
+        self.check_graph_edit()?;
+        if !blend.is_finite() || !solid.is_finite() {
+            return Err(line.error("nonfinite graph parameters"));
+        }
+        if self.proc_graph.authored {
+            let graph = &mut self.proc_graph;
+            if !(0.0..=1.0).contains(&blend) || !(0.0..=1.0).contains(&solid) {
+                return Err(line.error("graph parameters outside [0,1]"));
+            }
+            graph
+                .document
+                .edit(|e| {
+                    e.set_param(
+                        graph.blend_node,
+                        "factor",
+                        nodegraph::value::Value::F64(blend),
+                    )?;
+                    e.set_param(
+                        graph.solid_node,
+                        "value",
+                        nodegraph::value::Value::F64(solid),
+                    )
+                })
+                .map_err(|e| line.error(e))?;
+        } else {
+            self.proc_graph.set_blend_factor(blend)?;
+            self.proc_graph.set_solid_luma(solid)?;
+        }
+        self.refresh_canvas_from_proc_graph(&format!(
+            "nodegraph B={:.2} S={:.2}",
+            self.proc_graph.blend_factor(),
+            self.proc_graph.solid_luma()
+        ))?;
+        self.sync_active_studio_from_workspace_mode();
+        Ok(())
     }
 }
 
