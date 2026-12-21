@@ -1,6 +1,10 @@
-//! Scene crate skeleton: foundational data, scene composition, and file formats.
+//! Core scene graph, character exchange, serialization, and interchange formats.
 //!
-//! The public modules are documentation-only placeholders for later work.
+//! - Foundations (`foundation`-backed math and transforms): [`math`], [`transform`], [`hierarchy`].
+//! - Scene composition and exchange: [`scene`], [`instance`], [`layer`], [`character`] (`BSCHAR01`).
+//! - Serialization and subsets: [`mod@format`], [`json`], [`gltf`], [`gltf_write`], [`usd`], [`usd_write`].
+//! - Feature-gated OpenUSD (`openusd`, enabled by default): `openusd_bridge`, `usd_backend`,
+//!   and `usd_skel_eval`.
 
 pub mod character;
 pub mod format;
