@@ -41,6 +41,7 @@ pub mod threemf;
 pub mod tx;
 pub mod usd;
 pub mod uv;
+pub mod workflow_export;
 pub mod workflow_mcp;
 
 pub use contacts::{ContactKind, ContactOptions};
