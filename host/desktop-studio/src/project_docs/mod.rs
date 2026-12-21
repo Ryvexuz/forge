@@ -9,17 +9,20 @@
 //! - `install` / `reset`: infallibly installs validated state (or resets to
 //!   defaults when the document key is absent from the loaded project).
 
+pub mod audio_daw;
 pub mod cad_part;
 pub mod dcc_stage;
 pub mod dev_workspace;
 pub mod eda_board;
+pub mod geo_scene;
 pub mod image_doc;
 pub mod media_ws;
 pub mod sim_analysis;
 
 use crate::{DesktopStudioApp, session::StudioSessionData};
 
-/// Canonical `StudioSessionData::studio_docs` keys owned by IW1-B studio modules.
+/// Canonical `StudioSessionData::studio_docs` keys owned by the managed studio
+/// document modules (IW1-B plus the IW5 Audio and Geo documents).
 pub const MANAGED_DOC_KEYS: &[&str] = &[
     image_doc::DOC_KEY,
     cad_part::DOC_KEY,
@@ -28,6 +31,8 @@ pub const MANAGED_DOC_KEYS: &[&str] = &[
     sim_analysis::DOC_KEY,
     dev_workspace::DOC_KEY,
     eda_board::DOC_KEY,
+    audio_daw::DOC_KEY,
+    geo_scene::DOC_KEY,
 ];
 
 /// Fully validated studio documents ready for infallible installation into
@@ -40,6 +45,8 @@ pub struct PreparedProjectDocs {
     pub sim_analysis: Option<sim_analysis::PreparedSimAnalysis>,
     pub dev_workspace: Option<dev_workspace::PreparedDevWorkspace>,
     pub eda_board: Option<eda_board::PreparedEdaBoard>,
+    pub audio_daw: Option<audio_daw::PreparedAudioDaw>,
+    pub geo_scene: Option<geo_scene::PreparedGeoScene>,
 }
 
 impl PreparedProjectDocs {
@@ -53,10 +60,12 @@ impl PreparedProjectDocs {
             || self.sim_analysis.is_some()
             || self.dev_workspace.is_some()
             || self.eda_board.is_some()
+            || self.audio_daw.is_some()
+            || self.geo_scene.is_some()
     }
 }
 
-/// Captures all 7 managed studio documents from `app` into `data.studio_docs`,
+/// Captures all 9 managed studio documents from `app` into `data.studio_docs`,
 /// preserving any unmanaged entries (e.g. `daw`, `study`, `motor`) and enforcing
 /// `StudioSessionData::set_studio_doc` count and byte limits.
 ///
@@ -71,6 +80,8 @@ pub fn capture_all(app: &DesktopStudioApp, data: &mut StudioSessionData) -> Resu
     update_doc(data, sim_analysis::DOC_KEY, sim_analysis::capture(app)?)?;
     update_doc(data, dev_workspace::DOC_KEY, dev_workspace::capture(app)?)?;
     update_doc(data, eda_board::DOC_KEY, eda_board::capture(app)?)?;
+    update_doc(data, audio_daw::DOC_KEY, audio_daw::capture(app)?)?;
+    update_doc(data, geo_scene::DOC_KEY, geo_scene::capture(app)?)?;
     Ok(())
 }
 
@@ -126,6 +137,16 @@ pub fn prepare_all(data: &StudioSessionData) -> Result<PreparedProjectDocs, Stri
         .map(eda_board::prepare)
         .transpose()
         .map_err(|e| format!("project document '{}' invalid: {e}", eda_board::DOC_KEY))?;
+    let audio_daw = data
+        .studio_doc(audio_daw::DOC_KEY)
+        .map(audio_daw::prepare)
+        .transpose()
+        .map_err(|e| format!("project document '{}' invalid: {e}", audio_daw::DOC_KEY))?;
+    let geo_scene = data
+        .studio_doc(geo_scene::DOC_KEY)
+        .map(geo_scene::prepare)
+        .transpose()
+        .map_err(|e| format!("project document '{}' invalid: {e}", geo_scene::DOC_KEY))?;
     Ok(PreparedProjectDocs {
         image_doc,
         cad_part,
@@ -134,6 +155,8 @@ pub fn prepare_all(data: &StudioSessionData) -> Result<PreparedProjectDocs, Stri
         sim_analysis,
         dev_workspace,
         eda_board,
+        audio_daw,
+        geo_scene,
     })
 }
 
@@ -168,6 +191,55 @@ pub fn install_all(app: &mut DesktopStudioApp, prepared: PreparedProjectDocs) {
         Some(board) => eda_board::install(app, board),
         None => eda_board::reset(app),
     }
+    match prepared.audio_daw {
+        Some(audio) => audio_daw::install(app, audio),
+        None => reset_audio_keeping_session_fields(app),
+    }
+    match prepared.geo_scene {
+        Some(geo) => geo_scene::install(app, geo),
+        None => reset_geo_keeping_session_fields(app),
+    }
+}
+
+/// Without an `audio_daw` document the step pattern fields already applied
+/// from the `BSSESSION` header (tempo, stereo flag, steps, mutes, gains and
+/// master FX) are the project's pattern, so only the rest of the Audio
+/// Studio state (selected track, playback, DAW v2 workspace) is reset.
+fn reset_audio_keeping_session_fields(app: &mut DesktopStudioApp) {
+    let session = &app.workspace.interactive.audio;
+    let (bpm, stereo_export, steps, track_muted, track_gain, master_fx) = (
+        session.bpm,
+        session.stereo_export,
+        session.steps,
+        session.track_muted,
+        session.track_gain,
+        session.master_fx,
+    );
+    audio_daw::reset(app);
+    let audio = &mut app.workspace.interactive.audio;
+    audio.bpm = bpm;
+    audio.stereo_export = stereo_export;
+    audio.steps = steps;
+    audio.track_muted = track_muted;
+    audio.track_gain = track_gain;
+    audio.master_fx = master_fx;
+}
+
+/// Without a `geo_scene` document the preset and elevation scale applied from
+/// the `BSSESSION` header are kept; the seed, last-import telemetry and layer
+/// metadata return to their defaults.
+fn reset_geo_keeping_session_fields(app: &mut DesktopStudioApp) {
+    let session = &app.workspace.interactive.geo;
+    let (preset_idx, elevation_scale, loaded_dem_name) = (
+        session.preset_idx,
+        session.elevation_scale,
+        session.loaded_dem_name.clone(),
+    );
+    geo_scene::reset(app);
+    let geo = &mut app.workspace.interactive.geo;
+    geo.preset_idx = preset_idx;
+    geo.elevation_scale = elevation_scale;
+    geo.loaded_dem_name = loaded_dem_name;
 }
 
 #[cfg(test)]

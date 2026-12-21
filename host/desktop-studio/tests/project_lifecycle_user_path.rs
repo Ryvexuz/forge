@@ -465,7 +465,8 @@ fn close_guard_lists_every_unsaved_studio_document() {
     a.step_and_render().unwrap();
     assert!(a.handle_event(E::TextEnter).unwrap(), "keep editing");
 
-    // Saving the project clears what it stores, and only that.
+    // Saving the project clears what it stores, and only that. The DAW v2
+    // workspace is stored in the `audio_daw` project document.
     a.save_project_as(&d.join("docs")).unwrap();
     let unsaved = a.unsaved_documents();
     for label in [
@@ -474,15 +475,18 @@ fn close_guard_lists_every_unsaved_studio_document() {
         "DCC stage",
         "Image layers",
         "Project settings",
+        "DAW workspace",
     ] {
         assert!(
             !unsaved.contains(&label),
             "{label} stayed dirty after project save: {unsaved:?}"
         );
     }
+    run(&mut a, "daw_add_midi");
     assert!(
-        unsaved.contains(&"DAW workspace"),
-        "DAW workspace lost from {unsaved:?}"
+        a.unsaved_documents().contains(&"DAW workspace"),
+        "DAW v2 edit after the save not listed: {:?}",
+        a.unsaved_documents()
     );
     // A subsequent DCC stage edit marks DCC dirty again, and saving standalone stage JSON clears it.
     a.dcc_stage_toggle_foot_ik().unwrap();
@@ -594,8 +598,12 @@ fn ctrl_s_in_the_daw_v2_workspace_saves_the_project() {
     let mut b = App::new_cpu_preview();
     b.load_session_from_path(&path).unwrap();
     assert!(graph(&mut b).contains("value=0.61"), "{}", graph(&mut b));
-    // The DAW edits are not in the project, so they stay listed.
-    assert!(a.unsaved_documents().contains(&"DAW workspace"));
+    // The DAW v2 edits are saved in the project's `audio_daw` document.
+    assert!(!a.unsaved_documents().contains(&"DAW workspace"));
+    let restored = b.daw_workspace().expect("DAW v2 workspace reopened");
+    let saved = a.daw_workspace().expect("DAW v2 workspace still open");
+    assert_eq!(restored.midi_track_count(), saved.midi_track_count());
+    assert!(restored.midi_track_count() > 0);
 }
 
 #[test]

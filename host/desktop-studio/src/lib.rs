@@ -6,6 +6,7 @@ pub mod asset_gen;
 pub mod asset_live_sync;
 pub mod background_jobs;
 mod background_render;
+pub mod cad_sketch_cam;
 pub mod cad_workspace;
 pub mod capability_pipeline;
 pub mod compositing;
@@ -13,10 +14,12 @@ pub mod crash_agent;
 pub mod crash_cad;
 pub mod crash_race_host;
 pub mod daw_workspace;
+pub mod dcc_character_bridge;
 pub mod dcc_lookdev;
 pub mod dcc_stage;
 pub mod debug_panel;
 pub mod dev_editor;
+pub mod dev_intel_bridge;
 pub mod dev_jobs;
 mod dev_session;
 mod audio_mix;
@@ -27,13 +30,16 @@ pub mod game_preview;
 pub mod geo_real_import;
 pub mod graph_kinds_host;
 pub mod habit_editor;
+mod iw5_script;
 pub mod live_viewport;
+pub mod lookdev_turntable;
 mod material_graph;
 pub mod material_graph_session;
 mod material_panel;
 mod media_export;
 mod media_cut;
 pub mod media_delivery;
+pub mod media_mograph_bridge;
 pub mod media_workspace;
 pub mod orchard;
 pub mod model_agent;
@@ -48,9 +54,11 @@ mod exit_prompt;
 pub mod project_docs;
 mod project_lifecycle;
 pub mod pen_input;
+pub mod physics_sandbox_bridge;
 pub mod reflect_inspector;
 pub mod sculpt;
 pub mod session;
+pub mod sim_field_bridge;
 pub mod shell_context;
 pub mod studio_audio;
 pub mod studio_shell;
@@ -265,6 +273,9 @@ pub struct DesktopStudioApp {
     material_panel: material_panel::Panel,
     /// Asset-generation panel controller and the provider profiles saved with the project.
     asset_gen: asset_gen::studio::AssetGenHost,
+    /// Timings of the IW5 bridge verbs run this session, profiled by
+    /// `dev_intel_snapshot`.
+    iw5_bridge_spans: Vec<dev_intel_bridge::SpanSampleInput>,
     /// Changes on a full material restore even if the saved ID and version repeat.
     pub material_generation: u64,
     pub timeline_view: TimelineView,
@@ -466,6 +477,7 @@ impl DesktopStudioApp {
             linked_baseline: None,
             material_panel: Default::default(),
             asset_gen: Default::default(),
+            iw5_bridge_spans: Vec::new(),
             material_generation: 0,
             timeline_view: TimelineView::new(
                 build_studio_timeline(),
@@ -1855,6 +1867,30 @@ impl DesktopStudioApp {
                     };
                     out.queries.push((key.into(), reply));
                 }
+                out.executed_commands += 1;
+                continue;
+            }
+            if iw5_script::IW5_BRIDGE_VERBS.contains(&tokens[0]) {
+                let reply = self
+                    .iw5_bridge_command(&tokens)
+                    .map_err(|e| format!("script line {line_no}: {e}"))?;
+                out.queries.push((tokens[0].into(), reply));
+                out.executed_commands += 1;
+                continue;
+            }
+            if tokens[0] == iw5_script::WORKFLOW_RUN_VERB {
+                let reply = self
+                    .workflow_run_command(&tokens, &mut out)
+                    .map_err(|e| format!("script line {line_no}: {e}"))?;
+                out.queries.push((tokens[0].into(), reply));
+                out.executed_commands += 1;
+                continue;
+            }
+            if tokens == ["query", "project_docs"] {
+                let reply = self
+                    .project_docs_query()
+                    .map_err(|e| format!("script line {line_no}: {e}"))?;
+                out.queries.push(("project_docs".into(), reply));
                 out.executed_commands += 1;
                 continue;
             }

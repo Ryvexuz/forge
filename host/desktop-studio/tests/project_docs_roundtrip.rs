@@ -1,6 +1,7 @@
 //! IW1-B / IW2 acceptance tests: headless save -> drop -> reopen roundtrip for
-//! all 7 persisted Studio project documents (`image_doc`, `cad`, `dcc_stage`,
-//! `media`, `sim_analysis`, `dev_workspace`, `eda_board`),
+//! all 9 persisted Studio project documents (`image_doc`, `cad`, `dcc_stage`,
+//! `media`, `sim_analysis`, `dev_workspace`, `eda_board`, `audio_daw`,
+//! `geo_scene`),
 //! dirty-tracking baselines, absent-doc reset, and fail-closed corruption with
 //! zero partial mutation of an existing valid project.
 
@@ -341,6 +342,22 @@ fn author_iw2_docs(app: &mut DesktopStudioApp, forge_root: &std::path::Path) {
     app.set_eda_board_doc(Some(
         EdaBoardDocument::reference_regulator_sensor_board().expect("reference board"),
     ));
+}
+
+/// Authors the IW5 Audio Studio step pattern and Geo Studio scene.
+fn author_audio_and_geo(app: &mut DesktopStudioApp) {
+    let audio = &mut app.workspace.interactive.audio;
+    audio.bpm = 97.5;
+    audio.toggle_step(0, 1);
+    audio.toggle_track_mute(2);
+    audio.select_next_track();
+    audio.cycle_master_fx();
+    let geo = &mut app.workspace.interactive.geo;
+    geo.cycle_preset();
+    geo.adjust_elevation(13.375);
+    geo.seed = 98_765_432;
+    geo.last_dem_dims = (65, 65);
+    geo.last_svg_bytes = 48_192;
 }
 
 fn author_rich_media(app: &mut DesktopStudioApp, variant: u8) {
@@ -726,6 +743,9 @@ fn all_managed_docs_roundtrip_dirty_tracking_and_absent_doc_reset() {
     author_rich_dcc_stage(&mut app, 0);
     author_rich_media(&mut app, 0);
     author_iw2_docs(&mut app, &forge_root);
+    author_audio_and_geo(&mut app);
+    let expected_audio = app.workspace.interactive.audio.clone();
+    let expected_geo = app.workspace.interactive.geo.clone();
 
     let dirty = app.dirty_documents();
     for expected in [
@@ -736,6 +756,8 @@ fn all_managed_docs_roundtrip_dirty_tracking_and_absent_doc_reset() {
         StudioDoc::SimAnalysis,
         StudioDoc::DevWorkspace,
         StudioDoc::Eda,
+        StudioDoc::Daw,
+        StudioDoc::Geo,
     ] {
         assert!(
             dirty.contains(&expected),
@@ -751,7 +773,8 @@ fn all_managed_docs_roundtrip_dirty_tracking_and_absent_doc_reset() {
     );
     assert!(!app.project_is_dirty());
 
-    // Verify the saved file contains all 7 canonical keys.
+    // Verify the saved file contains all 9 canonical keys.
+    assert_eq!(project_docs::MANAGED_DOC_KEYS.len(), 9);
     let saved_data = StudioSessionData::load_from_path(&full_path).expect("load saved data");
     for key in project_docs::MANAGED_DOC_KEYS {
         assert!(
@@ -796,8 +819,34 @@ fn all_managed_docs_roundtrip_dirty_tracking_and_absent_doc_reset() {
             .any(|c| c == "core/smoke-crate")
     );
     assert!(reopened.eda_board_doc().is_some());
+    let audio = &reopened.workspace.interactive.audio;
+    assert_eq!(audio.bpm.to_bits(), expected_audio.bpm.to_bits());
+    assert_eq!(audio.steps, expected_audio.steps);
+    assert_eq!(audio.track_muted, expected_audio.track_muted);
+    assert_eq!(audio.selected_track, expected_audio.selected_track);
+    assert_eq!(audio.master_fx, expected_audio.master_fx);
+    let geo = &reopened.workspace.interactive.geo;
+    assert_eq!(geo.preset_idx, expected_geo.preset_idx);
+    assert_eq!(
+        geo.elevation_scale.to_bits(),
+        expected_geo.elevation_scale.to_bits()
+    );
+    assert_eq!(geo.seed, expected_geo.seed);
+    assert_eq!(geo.loaded_dem_name, expected_geo.loaded_dem_name);
+    assert_eq!(geo.last_dem_dims, expected_geo.last_dem_dims);
+    assert_eq!(geo.last_svg_bytes, expected_geo.last_svg_bytes);
 
-    // Opening a project with NO studio doc keys resets all 7 studios cleanly.
+    // Re-editing Audio or Geo after the reopen marks only that document dirty.
+    reopened.workspace.interactive.geo.seed += 1;
+    assert_eq!(reopened.dirty_documents(), [StudioDoc::Geo]);
+    reopened.workspace.interactive.geo.seed -= 1;
+    assert!(!reopened.project_is_dirty());
+    reopened.workspace.interactive.audio.select_next_track();
+    assert_eq!(reopened.dirty_documents(), [StudioDoc::Daw]);
+    reopened.workspace.interactive.audio.selected_track = expected_audio.selected_track;
+    assert!(!reopened.project_is_dirty());
+
+    // Opening a project with NO studio doc keys resets all 9 studios cleanly.
     let clean_app = DesktopStudioApp::new_cpu_preview();
     clean_app
         .save_session_to_path(&empty_path)
@@ -819,6 +868,8 @@ fn all_managed_docs_roundtrip_dirty_tracking_and_absent_doc_reset() {
         Ok(None)
     );
     assert_eq!(project_docs::eda_board::dirty_digest(&reopened), Ok(None));
+    assert_eq!(project_docs::audio_daw::dirty_digest(&reopened), Ok(None));
+    assert_eq!(project_docs::geo_scene::dirty_digest(&reopened), Ok(None));
 }
 
 /// Every project document is saved. The DevSelfHost buffer still holds a

@@ -55,6 +55,8 @@ pub enum StudioDoc {
     SimAnalysis,
     /// DevSelfHost crate browser, editor buffer and drafts.
     DevWorkspace,
+    /// Geo Studio scene and DEM/vector layer metadata.
+    Geo,
     /// Default-view terrain sculpt and placed entities.
     Terrain,
 }
@@ -74,6 +76,7 @@ impl StudioDoc {
             Self::Motor => "Motor diagram",
             Self::SimAnalysis => "Sim analysis",
             Self::DevWorkspace => "Dev workspace",
+            Self::Geo => "Geo scene",
             Self::Terrain => "Terrain level",
         }
     }
@@ -93,6 +96,7 @@ impl StudioDoc {
             Self::Motor => "motor",
             Self::SimAnalysis => project_docs::sim_analysis::DOC_KEY,
             Self::DevWorkspace => project_docs::dev_workspace::DOC_KEY,
+            Self::Geo => project_docs::geo_scene::DOC_KEY,
             Self::Terrain => "terrain",
         }
     }
@@ -132,6 +136,10 @@ pub(crate) struct ProjectState {
     sim: Cell<Option<Option<Digest>>>,
     dev: Cell<Option<Option<Digest>>>,
     eda: Cell<Option<Option<Digest>>>,
+    /// Audio Studio pattern + DAW v2 and Geo Studio project documents as last
+    /// loaded or saved (hex digests; `Some(None)` when untouched).
+    audio: RefCell<Option<Option<String>>>,
+    geo: RefCell<Option<Option<String>>>,
     /// Studio documents read from the project. Resaving keeps them, and
     /// later tracks replace entries here before saving.
     docs: RefCell<BTreeMap<String, String>>,
@@ -334,8 +342,17 @@ impl DesktopStudioApp {
                 }
             }
         }
-        if self.daw_ws.as_ref().is_some_and(|daw| daw.dirty()) {
-            dirty.push(StudioDoc::Daw);
+        // The `audio_daw` project document holds the step pattern and the
+        // whole DAW v2 project, so a project save also saves DAW v2 edits.
+        let saved_audio = state.audio.borrow().clone().unwrap_or(None);
+        match project_docs::audio_daw::dirty_digest(self) {
+            Ok(current) if current == saved_audio => {}
+            _ => dirty.push(StudioDoc::Daw),
+        }
+        let saved_geo = state.geo.borrow().clone().unwrap_or(None);
+        match project_docs::geo_scene::dirty_digest(self) {
+            Ok(current) if current == saved_geo => {}
+            _ => dirty.push(StudioDoc::Geo),
         }
         let saved_scrub_step = state.dcc_scrub_step.get().unwrap_or(0.25_f64.to_bits());
         let dcc_step_dirty = interactive.dcc.scrub_step_sec.to_bits() != saved_scrub_step;
@@ -423,6 +440,7 @@ impl DesktopStudioApp {
             Motor,
             SimAnalysis,
             DevWorkspace,
+            Geo,
             Terrain,
         ]
         .into_iter()
@@ -521,6 +539,8 @@ impl DesktopStudioApp {
         state
             .eda
             .set(project_docs::eda_board::dirty_digest(self).ok());
+        *state.audio.borrow_mut() = project_docs::audio_daw::dirty_digest(self).ok();
+        *state.geo.borrow_mut() = project_docs::geo_scene::dirty_digest(self).ok();
         *state.saved_docs.borrow_mut() = docs_digest(&data.studio_docs);
     }
 

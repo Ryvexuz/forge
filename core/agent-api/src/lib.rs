@@ -12,6 +12,7 @@ pub mod level_brief;
 pub mod mcp;
 pub mod percent_codec;
 pub mod protocol;
+pub mod workflow_manifest;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
