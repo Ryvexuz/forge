@@ -83,6 +83,15 @@ pub mod image_color_sheet_bridge;
 pub mod audio_spectral_bridge;
 pub mod dev_diagnostics_bridge;
 pub mod iw7_script;
+pub mod destruction_fracture_bridge;
+pub mod fluid_sim_bridge;
+pub mod adaptive_render_bridge;
+pub mod crash_race_bridge;
+pub mod crash_io_bridge;
+pub mod sculpt_path_tracer_bridge;
+pub mod gis_cam_bridge;
+pub mod daw_mixdown_bridge;
+pub mod iw8_script;
 
 #[cfg(test)]
 #[path = "../tests/scratch/mod.rs"]
@@ -1815,6 +1824,22 @@ impl DesktopStudioApp {
             }
             if self.showing_study() && !matches!(tokens[0], "query" | "switch_mode") {
                 return Err(format!("script line {line_no}: use study_hide to return to CAD first"));
+            }
+            if iw8_script::bridge_verb(tokens[0]).is_some() {
+                let reply = self
+                    .iw8_bridge_command(&tokens)
+                    .map_err(|e| format!("script line {line_no}: {e}"))?;
+                out.queries.push((tokens[0].into(), reply));
+                out.executed_commands += 1;
+                continue;
+            }
+            if iw8_script::is_iw8_workflow_command(&tokens) {
+                let reply = self
+                    .iw8_workflow_command(&tokens)
+                    .map_err(|e| format!("script line {line_no}: {e}"))?;
+                out.queries.push((tokens[0].into(), reply));
+                out.executed_commands += 1;
+                continue;
             }
             if iw6_script::IW6_BRIDGE_VERBS.contains(&tokens[0]) {
                 let reply = self
