@@ -135,7 +135,7 @@ pub struct GeoVectorLayerMeta {
 /// Optional validated DEM and vector-layer metadata associated with a Geo Studio scene.
 #[derive(Debug, Clone, PartialEq)]
 pub struct GeoLayerMetadata {
-    /// CRS EPSG code (e.g. `"EPSG:32610"`) or single-line WKT label (no control chars).
+    /// CRS EPSG code (e.g. `"EPSG:32610"`) or single-line ASCII WKT label (no control chars).
     pub crs_label: String,
     /// Optional axis-aligned spatial bounds in CRS coordinates (`min_x < max_x`, `min_y < max_y`).
     pub bounds: Option<GeoSceneBounds>,
@@ -497,8 +497,11 @@ fn validate_crs_label(crs: &str) -> Result<(), String> {
     if crs.trim() != crs {
         return Err("geo_scene `crs_label` must not have leading or trailing whitespace".into());
     }
-    if crs.len() >= 5 && crs[..5].eq_ignore_ascii_case("EPSG:") {
-        let code_str = &crs[5..];
+    if let Some(code_str) = crs
+        .get(..5)
+        .filter(|prefix| prefix.eq_ignore_ascii_case("EPSG:"))
+        .and_then(|_| crs.get(5..))
+    {
         if code_str.is_empty() || !code_str.bytes().all(|b| b.is_ascii_digit()) {
             return Err(format!("geo_scene `crs_label` has invalid EPSG code `{crs}`"));
         }
@@ -508,6 +511,11 @@ fn validate_crs_label(crs: &str) -> Result<(), String> {
         if code == 0 {
             return Err("geo_scene `crs_label` EPSG code must be > 0".into());
         }
+    }
+    if !crs.is_ascii() {
+        return Err(format!(
+            "geo_scene `crs_label` must contain only ASCII characters: `{crs}`"
+        ));
     }
     Ok(())
 }

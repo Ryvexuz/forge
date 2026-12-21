@@ -584,6 +584,27 @@ fn prepare_fails_closed_on_malformed_unknown_version_float_and_control_char_payl
         ),
     );
     must_reject(
+        "crs_non_ascii_byte5_boundary",
+        valid.replace(
+            "\"crs_label\":\"EPSG:32610\"",
+            "\"crs_label\":\"ABCDé\"",
+        ),
+    );
+    must_reject(
+        "crs_non_ascii_epsg_suffix",
+        valid.replace(
+            "\"crs_label\":\"EPSG:32610\"",
+            "\"crs_label\":\"EPSG:4326é\"",
+        ),
+    );
+    must_reject(
+        "crs_non_ascii_multibyte",
+        valid.replace(
+            "\"crs_label\":\"EPSG:32610\"",
+            "\"crs_label\":\"ééé\"",
+        ),
+    );
+    must_reject(
         "vector_layer_bad_kind",
         valid.replace("\"kind\":\"road\"", "\"kind\":\"unknown_kind\""),
     );
@@ -642,6 +663,24 @@ fn capture_and_dirty_digest_fail_closed_on_invalid_in_memory_state() {
         BTreeMap::new(),
     );
     assert!(layer_metadata(&app).is_err());
+    assert!(capture(&app).is_err());
+    assert!(dirty_digest(&app).is_err());
+
+    // Non-ASCII CRS label splitting byte 5 must fail closed (no UTF-8 slice panic)
+    // via set_layer_metadata and via corrupted stored AssetDb metadata.
+    let mut bad_crs_meta = sample_layer_metadata();
+    bad_crs_meta.crs_label = "ABCDé".to_owned();
+    assert!(set_layer_metadata(&mut app, Some(&bad_crs_meta)).is_err());
+
+    let corrupted_crs_json = r#"{"bounds":null,"contour_interval_m":null,"crs_label":"ABCDé","terrain_export":{"export_game_terrain":false,"export_png":false,"export_svg":true,"include_contours":true,"include_vector_overlays":false},"vector_layers":[]}"#;
+    app.workspace.context.doc.db.upsert(
+        LAYER_METADATA_URI,
+        AssetKind::Generic,
+        corrupted_crs_json.as_bytes().to_vec(),
+        BTreeMap::new(),
+    );
+    let err = layer_metadata(&app).expect_err("non-ASCII stored crs_label must fail");
+    assert!(err.contains("crs_label"), "unexpected error: {err}");
     assert!(capture(&app).is_err());
     assert!(dirty_digest(&app).is_err());
 }
