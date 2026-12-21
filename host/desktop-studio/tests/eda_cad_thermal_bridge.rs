@@ -1189,6 +1189,39 @@ fn symlinked_out_dir_job_dir_and_artifacts_are_refused() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// IW6-C-F2: POSIX `lstat("link/")` and `lstat("link/.")` follow the link,
+/// so a trailing slash or dot must not slip a symlinked `out_dir` past the
+/// guard.
+#[cfg(unix)]
+#[test]
+fn symlinked_out_dir_with_trailing_slash_or_dot_is_refused() {
+    use std::ffi::OsString;
+    use std::os::unix::fs::symlink;
+    let dir = scratch("symlink_trailing");
+    let victim = dir.join("victim");
+    std::fs::create_dir(&victim).unwrap();
+    std::fs::write(victim.join("keep.txt"), b"precious").unwrap();
+    let before = snapshot_dir(&victim);
+    let out_link = dir.join("out_link");
+    symlink(&victim, &out_link).unwrap();
+
+    for suffix in ["/", "/.", "/./", "//"] {
+        let mut raw = OsString::from(out_link.as_os_str());
+        raw.push(suffix);
+        let out_dir = PathBuf::from(raw);
+        // Precondition: the raw path really does resolve through the link.
+        let followed = std::fs::symlink_metadata(&out_dir).unwrap();
+        assert!(!followed.file_type().is_symlink() && followed.is_dir());
+
+        let mut db = AssetDb::new();
+        let err = run_eda_cad_thermal_bridge(&reference_spec("sl"), &out_dir, &mut db).unwrap_err();
+        expect_io(err, "out_link");
+        assert_eq!(snapshot_dir(&victim), before, "suffix {suffix:?}");
+        assert_eq!(db.asset_count(), 0);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn failed_write_leaves_previous_job_dir_and_db_untouched() {
     let dir = scratch("atomic");

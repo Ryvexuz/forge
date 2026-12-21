@@ -2602,12 +2602,26 @@ fn io_msg(path: &Path, message: &str) -> EdaThermalBridgeError {
     }
 }
 
+/// Rebuilds `path` from its components, dropping trailing `/` and `/.`.
+///
+/// POSIX resolves a trailing `/` or `/.` through a final symlink, so
+/// `lstat("link/")` reports the target directory; every path checked for
+/// symlinks must go through here first. An empty result is refused.
+fn normalize_path(path: &Path) -> BridgeResult<PathBuf> {
+    let normalized: PathBuf = path.components().collect();
+    if normalized.as_os_str().is_empty() {
+        return Err(io_msg(path, "empty path"));
+    }
+    Ok(normalized)
+}
+
 /// `symlink_metadata` of `path` without following links, `None` if absent.
 fn lstat(path: &Path) -> BridgeResult<Option<std::fs::Metadata>> {
-    match std::fs::symlink_metadata(path) {
+    let path = normalize_path(path)?;
+    match std::fs::symlink_metadata(&path) {
         Ok(m) => Ok(Some(m)),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(io_err(path, e)),
+        Err(e) => Err(io_err(&path, e)),
     }
 }
 
@@ -2629,8 +2643,9 @@ fn require_real_dir(path: &Path, meta: &std::fs::Metadata) -> BridgeResult<()> {
 /// and every component created here must end up a real directory, never a
 /// symlink; pre-existing ancestors above `dir` are the caller's choice.
 fn create_real_dir_all(dir: &Path) -> BridgeResult<()> {
+    let dir = normalize_path(dir)?;
     let mut missing: Vec<&Path> = Vec::new();
-    let mut cur = dir;
+    let mut cur = dir.as_path();
     loop {
         match lstat(cur)? {
             Some(meta) => {
@@ -2707,6 +2722,8 @@ fn write_artifacts_atomically(
     name: &str,
     files: &[(&str, &[u8])],
 ) -> BridgeResult<()> {
+    let out_dir = normalize_path(out_dir)?;
+    let out_dir = out_dir.as_path();
     create_real_dir_all(out_dir)?;
     let job_exists = match lstat(job_dir)? {
         Some(meta) => {
@@ -2808,6 +2825,9 @@ pub fn run_eda_cad_thermal_bridge(
     db: &mut AssetDb,
 ) -> Result<EdaThermalBridgeReport, EdaThermalBridgeError> {
     spec.validate()?;
+    // Strip trailing `/` and `/.` so the symlink guard sees `out_dir` itself.
+    let out_dir = normalize_path(out_dir)?;
+    let out_dir = out_dir.as_path();
     let board = build_board(spec)?;
     let drc = run_board_drc(spec, &board)?;
     let (trace_ampacity, ampacity_violations) = evaluate_ampacity(spec, &board)?;
