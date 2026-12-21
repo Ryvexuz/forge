@@ -660,6 +660,252 @@ fn builtin_compiled_manifests_match_bridge_published_uris() {
 }
 
 #[test]
+fn builtin_recipe_step_args_satisfy_bridge_limits() {
+    let catalog = builtin_studio_catalog();
+    let parse_f64 = |raw: &str, ctx: &str| -> f64 {
+        let v = raw
+            .parse::<f64>()
+            .unwrap_or_else(|e| panic!("{ctx}: invalid float '{raw}': {e}"));
+        assert!(v.is_finite(), "{ctx}: value must be finite (got {raw})");
+        v
+    };
+    let parse_usize = |raw: &str, ctx: &str| -> usize {
+        raw.parse::<usize>()
+            .unwrap_or_else(|e| panic!("{ctx}: invalid usize '{raw}': {e}"))
+    };
+    let parse_u32 = |raw: &str, ctx: &str| -> u32 {
+        raw.parse::<u32>()
+            .unwrap_or_else(|e| panic!("{ctx}: invalid u32 '{raw}': {e}"))
+    };
+
+    let mut checked_lod_steps = 0usize;
+    let mut checked_steps = 0usize;
+
+    for recipe in &catalog.recipes {
+        let manifest = catalog.compile_recipe_manifest(&recipe.id).unwrap();
+        for step in &manifest.steps {
+            let ctx = format!("recipe '{}' step '{}' ({})", recipe.id, step.id, step.verb);
+            let args = &step.args;
+            assert!(!args.is_empty(), "{ctx}: missing asset name arg[0]");
+            let name = &args[0];
+            let max_name_len = if step.verb == "media_nle_delivery" {
+                48
+            } else {
+                64
+            };
+            assert!(
+                !name.is_empty()
+                    && name.len() <= max_name_len
+                    && name
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-'),
+                "{ctx}: invalid bridge name '{name}'"
+            );
+
+            // Bounds mirror the validators in `host/desktop-studio/src/*_bridge.rs`.
+            match step.verb.as_str() {
+                "cad_sketch_cam" => {
+                    assert_eq!(args.len(), 4, "{ctx}: expected <name> <w> <h> <t>");
+                    let w = parse_f64(&args[1], &ctx);
+                    let h = parse_f64(&args[2], &ctx);
+                    let t = parse_f64(&args[3], &ctx);
+                    assert!(w > 0.0 && w <= 2_000.0, "{ctx}: width_mm={w}");
+                    assert!(h > 0.0 && h <= 2_000.0, "{ctx}: height_mm={h}");
+                    assert!(t > 0.0 && t <= 200.0, "{ctx}: thickness_mm={t}");
+                }
+                "cad_assembly_bom" => {
+                    assert!(
+                        (1..=2).contains(&args.len()),
+                        "{ctx}: expected <name> [shaft_length_mm]"
+                    );
+                    if let Some(raw) = args.get(1) {
+                        let len = parse_f64(raw, &ctx);
+                        assert!(len > 0.0 && len <= 5_000.0, "{ctx}: shaft_length_mm={len}");
+                    }
+                }
+                "cad_fem_study" => {
+                    assert!(
+                        (1..=2).contains(&args.len()),
+                        "{ctx}: expected <name> [tip_force_n]"
+                    );
+                    if let Some(raw) = args.get(1) {
+                        let force = parse_f64(raw, &ctx);
+                        assert!(force.abs() <= 1.0e9, "{ctx}: tip_force_n={force}");
+                    }
+                }
+                "sim_matrix_sweep" => {
+                    assert!(
+                        (1..=2).contains(&args.len()),
+                        "{ctx}: expected <name> [steps]"
+                    );
+                    if let Some(raw) = args.get(1) {
+                        let steps = parse_usize(raw, &ctx);
+                        assert!((2..=512).contains(&steps), "{ctx}: steps={steps}");
+                    }
+                }
+                "eda_thermal" => {
+                    assert!(
+                        (1..=2).contains(&args.len()),
+                        "{ctx}: expected <name> [u1_power_w]"
+                    );
+                    if let Some(raw) = args.get(1) {
+                        let power = parse_f64(raw, &ctx);
+                        assert!(
+                            (0.0..=1_000.0).contains(&power),
+                            "{ctx}: u1_power_w={power}"
+                        );
+                    }
+                }
+                "sim_field_study" => {
+                    assert_eq!(args.len(), 2, "{ctx}: expected <name> <cfd|thermal>");
+                    assert!(
+                        matches!(args[1].as_str(), "cfd" | "thermal"),
+                        "{ctx}: unsupported field study kind '{}'",
+                        args[1]
+                    );
+                }
+                "geo_terrain" => {
+                    assert!(
+                        (1..=2).contains(&args.len()),
+                        "{ctx}: expected <name> [cells]"
+                    );
+                    if let Some(raw) = args.get(1) {
+                        let cells = parse_usize(raw, &ctx);
+                        assert!((2..=256).contains(&cells), "{ctx}: cells={cells}");
+                    }
+                }
+                "dcc_lod_chain" => {
+                    assert!(
+                        (1..=2).contains(&args.len()),
+                        "{ctx}: expected <name> [subdivision_level]"
+                    );
+                    let level = args.get(1).map_or(3, |raw| parse_u32(raw, &ctx));
+                    assert!(
+                        (3..=5).contains(&level),
+                        "{ctx}: subdivision_level={level} outside valid default range 3..=5"
+                    );
+                    // Cross-check default DccLodBridgeSpec triangle budget and LOD target floor.
+                    let lod0 = 12usize * 4usize.pow(level);
+                    assert!(
+                        lod0 <= 20_000,
+                        "{ctx}: lod0={lod0} exceeds max_triangles 20000"
+                    );
+                    for (i, ratio) in [0.5_f64, 0.25, 0.125].iter().enumerate() {
+                        let target = (ratio * lod0 as f64).floor() as usize;
+                        assert!(
+                            target >= 32,
+                            "{ctx}: LOD{} target {target} (level {level}) below min_triangles 32",
+                            i + 1
+                        );
+                    }
+                    checked_lod_steps += 1;
+                }
+                "texture_pbr_bake" => {
+                    assert!(
+                        (1..=2).contains(&args.len()),
+                        "{ctx}: expected <name> [size]"
+                    );
+                    if let Some(raw) = args.get(1) {
+                        let size = parse_usize(raw, &ctx);
+                        assert!((4..=2_048).contains(&size), "{ctx}: size={size}");
+                    }
+                }
+                "lookdev_turntable" => {
+                    assert!(
+                        (1..=2).contains(&args.len()),
+                        "{ctx}: expected <name> [angles]"
+                    );
+                    if let Some(raw) = args.get(1) {
+                        let angles = parse_usize(raw, &ctx);
+                        assert!((2..=16).contains(&angles), "{ctx}: angles={angles}");
+                    }
+                }
+                "image_color_sheet" => {
+                    assert!(
+                        (1..=2).contains(&args.len()),
+                        "{ctx}: expected <name> [exposure_stops]"
+                    );
+                    if let Some(raw) = args.get(1) {
+                        let stops = parse_f64(raw, &ctx);
+                        assert!(
+                            (-8.0..=8.0).contains(&stops),
+                            "{ctx}: exposure_stops={stops}"
+                        );
+                    }
+                }
+                "media_mograph" => {
+                    assert!(
+                        args.len() >= 2 && !args[1].is_empty(),
+                        "{ctx}: missing title"
+                    );
+                }
+                "audio_game_cues" => {
+                    assert!(
+                        (1..=2).contains(&args.len()),
+                        "{ctx}: expected <name> [target_lufs]"
+                    );
+                    if let Some(raw) = args.get(1) {
+                        let lufs = parse_f64(raw, &ctx);
+                        assert!((-36.0..=-6.0).contains(&lufs), "{ctx}: target_lufs={lufs}");
+                    }
+                }
+                "audio_spectral" => {
+                    assert!(
+                        (1..=2).contains(&args.len()),
+                        "{ctx}: expected <name> [pre_gain_db]"
+                    );
+                    if let Some(raw) = args.get(1) {
+                        let gain = parse_f64(raw, &ctx);
+                        assert!((-60.0..=24.0).contains(&gain), "{ctx}: pre_gain_db={gain}");
+                    }
+                }
+                "media_nle_delivery" => {
+                    assert!(
+                        (1..=2).contains(&args.len()),
+                        "{ctx}: expected <name> [target_lufs]"
+                    );
+                    if let Some(raw) = args.get(1) {
+                        let lufs = parse_f64(raw, &ctx);
+                        assert!((-31.0..=-10.0).contains(&lufs), "{ctx}: target_lufs={lufs}");
+                    }
+                }
+                "dcc_character_bundle" => {
+                    assert!(
+                        (1..=2).contains(&args.len()),
+                        "{ctx}: expected <name> [frames]"
+                    );
+                    if let Some(raw) = args.get(1) {
+                        let frames = parse_usize(raw, &ctx);
+                        assert!((2..=600).contains(&frames), "{ctx}: frames={frames}");
+                    }
+                }
+                "dcc_game_bundle" => {
+                    assert!(
+                        (1..=2).contains(&args.len()),
+                        "{ctx}: expected <name> [ticks]"
+                    );
+                    if let Some(raw) = args.get(1) {
+                        let ticks = parse_usize(raw, &ctx);
+                        assert!((1..=600).contains(&ticks), "{ctx}: ticks={ticks}");
+                    }
+                }
+                "dev_asset_lineage" => {
+                    assert_eq!(args.len(), 1, "{ctx}: expected <name>");
+                }
+                other => panic!("unexpected verb '{other}' in built-in recipe"),
+            }
+            checked_steps += 1;
+        }
+    }
+
+    assert_eq!(
+        checked_lod_steps, 2,
+        "expected two dcc_lod_chain built-in steps"
+    );
+    assert!(checked_steps >= 20);
+}
+
+#[test]
 fn validation_rejects_missing_declared_input_bindings() {
     let builtin = builtin_studio_catalog();
     let missing_fem_input = WorkflowRecipe {

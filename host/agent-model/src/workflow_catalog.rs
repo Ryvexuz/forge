@@ -1946,7 +1946,7 @@ pub fn builtin_studio_catalog() -> WorkflowCatalog {
                 RecipeStep {
                     id: "lods".to_owned(),
                     capability_id: "dcc.lod_chain".to_owned(),
-                    args: vec!["valley_lod".to_owned(), "2".to_owned()],
+                    args: vec!["valley_lod".to_owned(), "3".to_owned()],
                     depends_on: vec!["terrain".to_owned()],
                     input_bindings: BTreeMap::from([(
                         "source_mesh".to_owned(),
@@ -2098,7 +2098,7 @@ pub fn builtin_studio_catalog() -> WorkflowCatalog {
                 RecipeStep {
                     id: "hero_lods".to_owned(),
                     capability_id: "dcc.lod_chain".to_owned(),
-                    args: vec!["hero_lod".to_owned(), "1".to_owned()],
+                    args: vec!["hero_lod".to_owned(), "3".to_owned()],
                     depends_on: Vec::new(),
                     input_bindings: BTreeMap::from([(
                         "source_mesh".to_owned(),
