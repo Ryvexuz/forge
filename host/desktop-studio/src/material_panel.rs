@@ -575,4 +575,75 @@ impl DesktopStudioApp {
         }
         Ok("Choose OUT, then an input. Select a node header to adjust its value.".into())
     }
+
+    /// Saves a reusable linked group to numbered slot `material-{slot:02}.bsg`
+    /// (`slot` in `1..=99`) in the active material library directory.
+    /// When `nodes` is empty, all nodes in the active draft (or live graph) are saved.
+    pub fn save_linked_material_slot(
+        &self,
+        slot: u8,
+        nodes: &[NodeId],
+    ) -> Result<String, String> {
+        let dir = self.material_library_dir();
+        set_active_library_dir(Some(dir.clone()));
+        let doc = self
+            .graph_draft
+            .as_ref()
+            .unwrap_or(&self.proc_graph.document);
+        let all_nodes: Vec<NodeId>;
+        let selection = if nodes.is_empty() {
+            all_nodes = doc.graph().nodes().map(|(id, _)| id).collect();
+            &all_nodes
+        } else {
+            nodes
+        };
+        groups::save_linked_slot(doc, selection, slot, &dir)
+    }
+
+    /// Inserts numbered slot `material-{slot:02}.bsg` (`slot` in `1..=99`) as a
+    /// linked `asset/material-{slot:02}.bsg` instance node into the active draft.
+    /// Leaves the legacy expanding slot insert (`material-{slot:02}.bsgraph`) intact.
+    pub fn insert_linked_material_slot(
+        &mut self,
+        slot: u8,
+        pos: Option<Position>,
+    ) -> Result<NodeId, String> {
+        let dir = self.material_library_dir();
+        set_active_library_dir(Some(dir.clone()));
+        let draft = self
+            .graph_draft
+            .as_mut()
+            .ok_or("start a draft before inserting a linked slot group")?;
+        let first = draft.graph().node_count();
+        let position = match pos {
+            Some(p) => p,
+            None => free_positions(draft.graph())
+                .next()
+                .ok_or("Graph limit is 64 nodes")?,
+        };
+        let added = groups::insert_linked_slot(draft, slot, &dir, position)?;
+        let panel = &mut self.material_panel;
+        panel.named_group = groups::slot_group_name(slot).ok();
+        panel.selected = Some(added);
+        panel.page = first / PAGE;
+        Ok(added)
+    }
+
+    /// Unlinks ("make unique") a linked group instance node in the active draft,
+    /// replacing it with an independent inline copy preserving params and wires.
+    pub fn graph_group_unlink(&mut self, node: NodeId) -> Result<Vec<NodeId>, String> {
+        let dir = self.material_library_dir();
+        set_active_library_dir(Some(dir.clone()));
+        let draft = self
+            .graph_draft
+            .as_mut()
+            .ok_or("start a draft before unlinking a group")?;
+        let created = groups::graph_group_unlink(draft, node, &dir)?;
+        let g = draft.graph();
+        let panel = &mut self.material_panel;
+        panel.marked = created.clone();
+        panel.selected = created.first().copied();
+        panel.page = panel.page.min(g.node_count().saturating_sub(1) / PAGE);
+        Ok(created)
+    }
 }
