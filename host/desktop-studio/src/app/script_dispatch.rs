@@ -347,10 +347,12 @@ impl DesktopStudioApp {
         line: &ScriptLine<'_>,
         out: &mut ScriptOutput,
     ) -> Result<(), String> {
-        if let ["run_studio", studio] = line.tokens
-            && studio.eq_ignore_ascii_case("eda")
+        // EDA and Sim publish through the same provider as the UI, not the
+        // shell's preset.
+        if let ["run_studio", name] = line.tokens
+            && let Some(studio) = provider_studio(name)
         {
-            self.select_studio(StudioId::Eda);
+            self.select_studio(studio);
             return self
                 .run_active_preset()
                 .map(drop)
@@ -468,6 +470,14 @@ impl DesktopStudioApp {
         ))?;
         self.sync_active_studio_from_workspace_mode();
         Ok(())
+    }
+}
+
+fn provider_studio(name: &str) -> Option<StudioId> {
+    match name.to_ascii_lowercase().as_str() {
+        "eda" => Some(StudioId::Eda),
+        "sim" | "sim_analysis" => Some(StudioId::SimAnalysis),
+        _ => None,
     }
 }
 
