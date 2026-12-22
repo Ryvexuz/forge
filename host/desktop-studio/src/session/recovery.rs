@@ -93,7 +93,11 @@ impl Recovery {
         input: bool,
     ) -> Result<(), String> {
         self.pending |= input;
-        if !self.pending || self.next.is_some_and(|next| now < next) || app.confirming_close() {
+        if !self.pending
+            || self.next.is_some_and(|next| now < next)
+            || app.confirming_close()
+            || app.workspace.interactive.paint.has_pending_commit()
+        {
             return Ok(());
         }
         self.next = Some(now + Duration::from_secs(2));

@@ -46,6 +46,7 @@ fn game_button_displays_painted_runner_while_image_tools_remain_active() {
     let crystal = pixels(&app, 785, 280, 40, 96);
     app.execute_mode_ui_action(ImagePaintStart { u: 0.5, v: 0.5 })
         .unwrap();
+    app.handle_event(HostEvent::ViewportPointerUp).unwrap();
     app.step_and_render().unwrap();
     let b = pixels(&app, 485, 200, 640, 360);
     let player = differences(&first, &pixels(&app, 773, 380, 64, 42));
@@ -219,6 +220,7 @@ fn submitted_frames_source_and_glb_agree_through_edits_and_reload() {
     let graph = submitted(&mut app, &dir, "graph");
     app.execute_mode_ui_action(ImagePaintStart { u: 0.5, v: 0.5 })
         .unwrap();
+    app.handle_event(HostEvent::ViewportPointerUp).unwrap();
     let painted = submitted(&mut app, &dir, "paint");
     let delta = differences(&graph.dcc, &painted.dcc);
     println!(
@@ -242,6 +244,7 @@ fn submitted_frames_source_and_glb_agree_through_edits_and_reload() {
     app.execute_mode_ui_action(ImageCycleColor).unwrap();
     app.execute_mode_ui_action(ImagePaintStart { u: 0.5, v: 0.5 })
         .unwrap();
+    app.handle_event(HostEvent::ViewportPointerUp).unwrap();
     let later = submitted(&mut app, &dir, "later");
     assert_ne!(differences(&later.dcc, &painted.dcc), 0);
     assert_ne!(differences(&later.game, &painted.game), 0);
@@ -269,6 +272,7 @@ fn submitted_frames_source_and_glb_agree_through_edits_and_reload() {
     app.execute_mode_ui_action(ImageCycleColor).unwrap();
     app.execute_mode_ui_action(ImagePaintStart { u: 0.5, v: 0.5 })
         .unwrap();
+    app.handle_event(HostEvent::ViewportPointerUp).unwrap();
     later.compare(&submitted(&mut app, &dir, "second"));
     app.execute_mode_ui_action(ImageUndo).unwrap();
     painted.compare(&submitted(&mut app, &dir, "second_undo"));

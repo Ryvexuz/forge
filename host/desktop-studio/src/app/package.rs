@@ -358,6 +358,7 @@ impl DesktopStudioApp {
         if self.model_visible {
             return Err("editable models need model_save, game packaging is unsupported".into());
         }
+        self.flush_pending_paint()?;
         let assets_dir = out_dir.join("assets");
         std::fs::create_dir_all(&assets_dir).map_err(|e| {
             format!(

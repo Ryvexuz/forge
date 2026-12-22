@@ -97,6 +97,8 @@ pub fn author(app: &mut App, dir: &Path) -> (Vec<u8>, Vec<u8>) {
     app.execute_mode_ui_action(ImageCycleColor).unwrap();
     app.execute_mode_ui_action(ImagePaintStart { u: 0.5, v: 0.5 })
         .unwrap();
+    app.handle_event(desktop_studio::win32_host::HostEvent::ViewportPointerUp)
+        .unwrap();
     let painted = canvas(app).to_vec();
     assert_ne!(graph, painted);
     app.save_session_to_path(&dir.join("painted.bssession"))

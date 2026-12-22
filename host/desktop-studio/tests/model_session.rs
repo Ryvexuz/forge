@@ -102,6 +102,7 @@ fn embedded_model_and_paint_survive_together_and_reject_damage() {
     app.execute_mode_ui_action(Action::ImageCycleColor).unwrap();
     app.execute_mode_ui_action(Action::ImagePaintStart { u: 0.5, v: 0.5 })
         .unwrap();
+    app.handle_event(HostEvent::ViewportPointerUp).unwrap();
     let pixels = app.workspace.interactive.paint.pixels.clone();
     let previous = app.capture_project().unwrap().to_text();
     assert!(previous.starts_with("BSSESSION 2\n"));
