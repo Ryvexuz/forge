@@ -5,7 +5,7 @@
 //!
 //! 1. **Fail-closed validation**: validates sample rate, frame rate, program length,
 //!    BPM, aux delay bus settings, loudness / true-peak targets, limiter settings,
-//!    per-stem sources (synthetic tone or MIDI pattern), EQ bands, compressor
+//!    per-stem sources (synthetic tone, MIDI pattern or PCM audio), EQ bands, compressor
 //!    parameters, path-safe names, finite floats, and output directory safety.
 //! 2. **DAW synthesis & per-stem DSP**: synthesizes each stem inside a
 //!    [`daw::DawSession`] (with automation gain, equal-power pan, optional MIDI
@@ -128,6 +128,8 @@ const MAX_MASTER_GAIN_DB: f64 = 48.0;
 const MIN_MASTER_GAIN_DB: f64 = -60.0;
 const DAW_SESSION_HEADROOM: f64 = 4.0;
 const DSP_BLOCK_FRAMES: usize = 1024;
+/// Rounding slack for a PCM stem at exactly full scale.
+const PCM_PEAK_TOLERANCE: f64 = 1e-6;
 const STEM_ASSET_BASE: u32 = 2_000;
 
 const WINDOWS_RESERVED: [&str; 22] = [
@@ -196,6 +198,34 @@ pub struct MidiNoteSpec {
     pub duration_ticks: u64,
 }
 
+/// Decoded stereo PCM audio behind a [`StemSource::Pcm`] stem.
+#[derive(Clone, PartialEq)]
+pub struct PcmAudio {
+    /// Sample rate of `frames` in Hz; must equal the mixdown's `sample_rate`.
+    pub sample_rate: u32,
+    /// Stereo frames with full scale at `1.0`, starting at the stem's first frame.
+    pub frames: Arc<[StereoF32]>,
+}
+
+impl PcmAudio {
+    /// Wraps decoded PCM16 stereo frames (`-32768` maps to `-1.0`).
+    pub fn from_pcm16(sample_rate: u32, frames: &[[i16; 2]]) -> Self {
+        Self {
+            sample_rate,
+            frames: pcm16_to_f32(frames).into(),
+        }
+    }
+}
+
+impl fmt::Debug for PcmAudio {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PcmAudio")
+            .field("sample_rate", &self.sample_rate)
+            .field("frames", &self.frames.len())
+            .finish()
+    }
+}
+
 /// Deterministic audio source for a stem.
 #[derive(Debug, Clone, PartialEq)]
 pub enum StemSource {
@@ -215,6 +245,10 @@ pub enum StemSource {
         /// Notes in the pattern (`1..=MAX_MIDI_NOTES_PER_STEM`).
         notes: Vec<MidiNoteSpec>,
     },
+    /// Real PCM audio. Audio shorter than the stem is followed by silence;
+    /// longer audio is refused, as is a level above full scale after gain,
+    /// pan and aux send.
+    Pcm(PcmAudio),
 }
 
 /// Filter shape for a stem EQ band (mapped to [`audio_dsp::filters::RbjKind`]).
@@ -638,6 +672,9 @@ impl DawMixdownSpec {
                         }
                     }
                 }
+                StemSource::Pcm(pcm) => {
+                    validate_pcm(&what, pcm, self.sample_rate, stem.duration_frames, spf)?;
+                }
             }
 
             if stem.eq_bands.len() > MAX_EQ_BANDS_PER_STEM {
@@ -757,6 +794,40 @@ fn in_range(what: &str, v: f64, lo: f64, hi: f64) -> BridgeResult<()> {
     finite(what, v)?;
     if !(lo..=hi).contains(&v) {
         return Err(invalid(format!("{what} {v} outside {lo}..={hi}")));
+    }
+    Ok(())
+}
+
+fn validate_pcm(
+    what: &str,
+    pcm: &PcmAudio,
+    sample_rate: u32,
+    duration_frames: u64,
+    spf: u64,
+) -> BridgeResult<()> {
+    if pcm.sample_rate != sample_rate {
+        return Err(invalid(format!(
+            "{what}: PCM sample rate {} does not match the mixdown's {sample_rate}",
+            pcm.sample_rate
+        )));
+    }
+    if pcm.frames.is_empty() {
+        return Err(invalid(format!("{what}: PCM audio is empty")));
+    }
+    if pcm.frames.len() as u64 > duration_frames.saturating_mul(spf) {
+        return Err(invalid(format!(
+            "{what}: {} PCM frames do not fit in {duration_frames} video frames of {spf} samples",
+            pcm.frames.len()
+        )));
+    }
+    if let Some(at) = pcm
+        .frames
+        .iter()
+        .position(|f| f.iter().any(|s| !s.is_finite()))
+    {
+        return Err(invalid(format!(
+            "{what}: PCM frame {at} holds a non-finite sample"
+        )));
     }
     Ok(())
 }
@@ -1098,6 +1169,9 @@ fn render_stem(
                 }
                 tr.midi_clip = Some(clip);
             }
+            StemSource::Pcm(pcm) => {
+                tr.audio_clip = pcm.frames.iter().map(|f| f.map(f64::from)).collect();
+            }
         }
     }
 
@@ -1117,6 +1191,21 @@ fn render_stem(
     let (daw_buf, _stats) = session
         .mixdown_stereo(stem_frames, spec.bpm)
         .map_err(|e| DawMixdownError::DawSession(e.to_string()))?;
+
+    // Real audio must keep its level: refuse what the session or WAV would clip.
+    if matches!(stem.source, StemSource::Pcm(_)) {
+        let peak = daw_buf
+            .iter()
+            .flatten()
+            .fold(0.0_f64, |m, s| m.max(s.abs()));
+        if peak > 1.0 + PCM_PEAK_TOLERANCE {
+            return Err(DawMixdownError::DawSession(format!(
+                "stem {:?} peaks at {:.2} dBFS after gain and pan; lower its level",
+                stem.name,
+                20.0 * peak.log10()
+            )));
+        }
+    }
 
     // 2. Convert to interleaved f32 and apply equal-power clip fades via `daw::clip_fades`.
     let mut interleaved = Vec::with_capacity(stem_frames * 2);
