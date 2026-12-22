@@ -14,6 +14,7 @@ pub mod solid_modal;
 pub mod solver;
 pub mod stress_analysis;
 pub mod thermal;
+pub mod voxel_mesh;
 
 pub use config::{ConfigError, FemConfig};
 pub use elasticity::{
@@ -47,3 +48,6 @@ pub use stress_analysis::{
     hydrostatic_stress, principal_stresses, stress_triaxiality, tresca_stress,
 };
 pub use thermal::solve_tet3d_thermal;
+pub use voxel_mesh::{
+    VoxelMeshError, VoxelMeshReport, VoxelResolution, VoxelTetMesh, voxel_tet_mesh,
+};
