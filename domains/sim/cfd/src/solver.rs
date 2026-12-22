@@ -1,6 +1,10 @@
 //! Staggered 2D MAC grid Navier-Stokes projection solver + k-epsilon turbulence.
 
 use std::fmt;
+use std::ops::Range;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Barrier, mpsc};
+use std::thread;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CfdError {
@@ -132,6 +136,155 @@ impl MacCavity {
     /// divergence after projection. The caller checks its convergence tolerance.
     /// Re uses lid speed and cavity width as reference scales.
     pub fn step(&mut self, dt: f64, sor_iters: usize, sor_omega: f64) -> Result<f64, CfdError> {
+        self.step_with(dt, sor_iters, sor_omega, None)
+    }
+
+    /// Opt-in variant of [`Self::step`] that solves the pressure equation with
+    /// [`Self::solve_pressure_red_black`] on up to `workers` threads.
+    ///
+    /// The result is bit-identical for every nonzero `workers`. It differs from
+    /// `step` only by the iteration error left in the two pressure solves, as
+    /// both sweeps converge to the same discrete solution. An error leaves the
+    /// state unchanged.
+    pub fn step_red_black(
+        &mut self,
+        dt: f64,
+        sor_iters: usize,
+        sor_omega: f64,
+        workers: usize,
+    ) -> Result<f64, CfdError> {
+        self.step_with(dt, sor_iters, sor_omega, Some(workers))
+    }
+
+    /// Solve `-laplacian(p) = rhs` at the cell centres with homogeneous Neumann
+    /// walls by red-black SOR, warm-started from `self.p` and gauge-pinned to
+    /// `p[0] == 0`.
+    ///
+    /// Cells with even `i + j` are relaxed first, then the odd ones. A cell reads
+    /// only neighbours of the other colour, so the update order within a colour,
+    /// and hence the number of threads, cannot affect any bit of the result.
+    /// `workers` counts the calling thread and is capped at `ny`. Threads are
+    /// started once per call, so small grids are usually faster with one worker.
+    ///
+    /// The Neumann problem is solvable only when `rhs` sums to zero, which holds
+    /// up to rounding for the projection step. The sum is not checked here.
+    pub fn solve_pressure_red_black(
+        &self,
+        rhs: &[f64],
+        sor_iters: usize,
+        sor_omega: f64,
+        workers: usize,
+    ) -> Result<Vec<f64>, CfdError> {
+        let (_, _, cells) = dimensions(self.nx, self.ny)?;
+        if self.p.len() != cells || rhs.len() != cells {
+            return Err(CfdError::InvalidGrid);
+        }
+        if sor_iters == 0 || !(0.0 < sor_omega && sor_omega < 2.0) || workers == 0 {
+            return Err(CfdError::InvalidPhysics(
+                "invalid pressure projection settings",
+            ));
+        }
+        if self.p.iter().chain(rhs).any(|x| !x.is_finite()) {
+            return Err(CfdError::InvalidPhysics("non-finite pressure input"));
+        }
+
+        let (nx, ny) = (self.nx, self.ny);
+        let inv_dx = 1.0 / self.dx;
+        let inv_dy = 1.0 / self.dy;
+        let inv_dx2 = inv_dx * inv_dx;
+        let inv_dy2 = inv_dy * inv_dy;
+        // Relaxed atomics let the bands share one field in safe code. The
+        // barrier after each colour orders every cross-band read.
+        let field: Vec<AtomicU64> = self.p.iter().map(|p| AtomicU64::new(p.to_bits())).collect();
+        let load = |idx: usize| f64::from_bits(field[idx].load(Ordering::Relaxed));
+
+        let relax_rows = |rows: Range<usize>, barrier: &Barrier| {
+            for _ in 0..sor_iters {
+                for colour in 0..2 {
+                    for j in rows.clone() {
+                        for i in ((j + colour) % 2..nx).step_by(2) {
+                            let idx = j * nx + i;
+                            let mut sum_nb = 0.0;
+                            let mut coeff = 0.0;
+                            if i > 0 {
+                                sum_nb += load(idx - 1) * inv_dx2;
+                                coeff += inv_dx2;
+                            }
+                            if i + 1 < nx {
+                                sum_nb += load(idx + 1) * inv_dx2;
+                                coeff += inv_dx2;
+                            }
+                            if j > 0 {
+                                sum_nb += load(idx - nx) * inv_dy2;
+                                coeff += inv_dy2;
+                            }
+                            if j + 1 < ny {
+                                sum_nb += load(idx + nx) * inv_dy2;
+                                coeff += inv_dy2;
+                            }
+                            let p_gs = (sum_nb + rhs[idx]) / coeff;
+                            let old = load(idx);
+                            let new = old + sor_omega * (p_gs - old);
+                            field[idx].store(new.to_bits(), Ordering::Relaxed);
+                        }
+                    }
+                    barrier.wait();
+                }
+            }
+        };
+
+        thread::scope(|scope| {
+            // Bands are handed out only once the team size is known. If the OS
+            // refuses a thread, a smaller team computes the same result.
+            let relax_rows = &relax_rows;
+            let mut team = Vec::new();
+            for _ in 1..workers.min(ny) {
+                let (sender, receiver) = mpsc::channel::<(Range<usize>, Arc<Barrier>)>();
+                let spawned = thread::Builder::new().spawn_scoped(scope, move || {
+                    if let Ok((rows, barrier)) = receiver.recv() {
+                        relax_rows(rows, &barrier);
+                    }
+                });
+                if spawned.is_err() {
+                    break;
+                }
+                team.push(sender);
+            }
+            let size = team.len() + 1;
+            let barrier = Arc::new(Barrier::new(size));
+            // Spread the remainder over the first bands.
+            let start = |k: usize| k * (ny / size) + k.min(ny % size);
+            for (k, sender) in (1..size).zip(&team) {
+                sender
+                    .send((start(k)..start(k + 1), Arc::clone(&barrier)))
+                    .expect("a pressure worker waits for its band");
+            }
+            relax_rows(0..start(1), &barrier);
+        });
+
+        let mut pressure: Vec<f64> = field
+            .into_iter()
+            .map(|p| f64::from_bits(p.into_inner()))
+            .collect();
+        let p0 = pressure[0];
+        for pv in &mut pressure {
+            *pv -= p0;
+            if !pv.is_finite() {
+                return Err(CfdError::InvalidPhysics("non-finite pressure"));
+            }
+        }
+        Ok(pressure)
+    }
+
+    /// Shared projection step. `red_black_workers` selects the pressure solver:
+    /// `None` runs the default lexicographic SOR sweep.
+    fn step_with(
+        &mut self,
+        dt: f64,
+        sor_iters: usize,
+        sor_omega: f64,
+        red_black_workers: Option<usize>,
+    ) -> Result<f64, CfdError> {
         let dims = dimensions(self.nx, self.ny)?;
         if dims != (self.u.len(), self.v.len(), self.p.len())
             || self.dx != self.lx / self.nx as f64
@@ -242,34 +395,39 @@ impl MacCavity {
             }
         }
 
-        let mut pressure = self.p.clone();
-        for _ in 0..sor_iters {
-            for j in 0..self.ny {
-                for i in 0..self.nx {
-                    let mut sum_nb = 0.0;
-                    let mut coeff = 0.0;
-                    if i > 0 {
-                        sum_nb += pressure[j * self.nx + i - 1] * inv_dx2;
-                        coeff += inv_dx2;
+        let mut pressure = if let Some(workers) = red_black_workers {
+            self.solve_pressure_red_black(&rhs, sor_iters, sor_omega, workers)?
+        } else {
+            let mut pressure = self.p.clone();
+            for _ in 0..sor_iters {
+                for j in 0..self.ny {
+                    for i in 0..self.nx {
+                        let mut sum_nb = 0.0;
+                        let mut coeff = 0.0;
+                        if i > 0 {
+                            sum_nb += pressure[j * self.nx + i - 1] * inv_dx2;
+                            coeff += inv_dx2;
+                        }
+                        if i + 1 < self.nx {
+                            sum_nb += pressure[j * self.nx + i + 1] * inv_dx2;
+                            coeff += inv_dx2;
+                        }
+                        if j > 0 {
+                            sum_nb += pressure[(j - 1) * self.nx + i] * inv_dy2;
+                            coeff += inv_dy2;
+                        }
+                        if j + 1 < self.ny {
+                            sum_nb += pressure[(j + 1) * self.nx + i] * inv_dy2;
+                            coeff += inv_dy2;
+                        }
+                        let p_gs = (sum_nb + rhs[j * self.nx + i]) / coeff;
+                        let idx = j * self.nx + i;
+                        pressure[idx] = pressure[idx] + sor_omega * (p_gs - pressure[idx]);
                     }
-                    if i + 1 < self.nx {
-                        sum_nb += pressure[j * self.nx + i + 1] * inv_dx2;
-                        coeff += inv_dx2;
-                    }
-                    if j > 0 {
-                        sum_nb += pressure[(j - 1) * self.nx + i] * inv_dy2;
-                        coeff += inv_dy2;
-                    }
-                    if j + 1 < self.ny {
-                        sum_nb += pressure[(j + 1) * self.nx + i] * inv_dy2;
-                        coeff += inv_dy2;
-                    }
-                    let p_gs = (sum_nb + rhs[j * self.nx + i]) / coeff;
-                    let idx = j * self.nx + i;
-                    pressure[idx] = pressure[idx] + sor_omega * (p_gs - pressure[idx]);
                 }
             }
-        }
+            pressure
+        };
         // Gauge pin to avoid mean pressure drift
         let p0 = pressure[0];
         for pv in &mut pressure {
