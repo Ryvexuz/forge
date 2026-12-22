@@ -44,7 +44,9 @@ use std::collections::BTreeMap;
 
 use crate::error::CamError;
 use crate::gcode::parse_gcode_rs274;
-use crate::toolpath::{CuttingParams, StockSpec, ToolMove, ToolProfile, ToolSpec};
+use crate::toolpath::{
+    CuttingParams, Operation, StockSpec, ToolMove, ToolProfile, ToolSpec, Toolpath,
+};
 
 /// Maximum vertex count accepted for a [`SurfaceMesh`].
 pub const MAX_SURFACE_VERTICES: usize = 1_048_576;
@@ -374,6 +376,40 @@ impl SurfaceIndex {
             ToolProfile::BallNose => self.ball_center_z(r, x, y).map(|c| c - r),
             ToolProfile::FlatEndMill => self.flat_tip_z(r, x, y),
         }
+    }
+
+    /// Samples [`SurfaceIndex::drop_cutter_tip_z`] over a row-major grid of `ys.len()`
+    /// rows by `xs.len()` columns, parallelized across rows using
+    /// [`default_surfacing_workers`].
+    ///
+    /// Element `j * xs.len() + i` holds the drop-cutter tip Z at `(xs[i], ys[j])`.
+    /// Returns an empty vector when either `xs` or `ys` is empty.
+    pub fn sample_drop_cutter_grid(
+        &self,
+        tool: &ToolSpec,
+        xs: &[f64],
+        ys: &[f64],
+    ) -> Vec<Option<f64>> {
+        self.sample_drop_cutter_grid_with_workers(tool, xs, ys, default_surfacing_workers())
+    }
+
+    /// Samples [`SurfaceIndex::drop_cutter_tip_z`] over a row-major grid of `ys.len()`
+    /// rows by `xs.len()` columns using at most `workers.max(1)` worker threads via
+    /// `std::thread::scope`.
+    ///
+    /// Element `j * xs.len() + i` holds the drop-cutter tip Z at `(xs[i], ys[j])`.
+    /// Output is bit-for-bit identical for any `workers` value (`0` is treated as `1`).
+    /// Returns an empty vector when either `xs` or `ys` is empty.
+    pub fn sample_drop_cutter_grid_with_workers(
+        &self,
+        tool: &ToolSpec,
+        xs: &[f64],
+        ys: &[f64],
+        workers: usize,
+    ) -> Vec<Option<f64>> {
+        sample_grid_by_rows(xs.len(), ys.len(), workers, |i, j| {
+            self.drop_cutter_tip_z(tool, xs[i], ys[j])
+        })
     }
 
     /// Shortest Euclidean distance from `p` to the mesh, if it is `<= max_dist`.
@@ -815,6 +851,75 @@ fn norm(a: [f64; 3]) -> f64 {
 }
 
 // ---------------------------------------------------------------------------
+// Parallel row-sampling helpers
+// ---------------------------------------------------------------------------
+
+/// Default worker thread count used for parallel drop-cutter grid sampling.
+pub fn default_surfacing_workers() -> usize {
+    std::thread::available_parallelism()
+        .map(std::num::NonZeroUsize::get)
+        .unwrap_or(1)
+        .clamp(1, 16)
+}
+
+fn fill_grid_chunk<T, F>(nx: usize, y_start: usize, chunk: &mut [T], eval: &F)
+where
+    F: Fn(usize, usize) -> T,
+{
+    for (dy, row) in chunk.chunks_exact_mut(nx).enumerate() {
+        let j = y_start + dy;
+        for (i, cell) in row.iter_mut().enumerate() {
+            *cell = eval(i, j);
+        }
+    }
+}
+
+/// Samples an `nx x ny` row-major grid (`index = j * nx + i`) by row bands using
+/// `std::thread::scope` with at most `workers.max(1)` threads.
+///
+/// Output is bit-for-bit identical regardless of `workers` (`0` is treated as `1`).
+fn sample_grid_by_rows<T, F>(nx: usize, ny: usize, workers: usize, eval: F) -> Vec<T>
+where
+    T: Copy + Default + Send,
+    F: Fn(usize, usize) -> T + Sync,
+{
+    if nx == 0 || ny == 0 {
+        return Vec::new();
+    }
+    let total = nx
+        .checked_mul(ny)
+        .expect("drop-cutter grid cell count overflow");
+    let mut grid = vec![T::default(); total];
+    let effective_workers = workers.max(1).min(ny);
+    if effective_workers <= 1 {
+        fill_grid_chunk(nx, 0, &mut grid, &eval);
+        return grid;
+    }
+
+    let rows_per_chunk = ny.div_ceil(effective_workers);
+    let eval_ref = &eval;
+    std::thread::scope(|scope| {
+        let mut chunks = grid.chunks_mut(rows_per_chunk * nx).enumerate();
+        let first = chunks.next();
+        for (chunk_idx, chunk) in chunks {
+            let y_start = chunk_idx * rows_per_chunk;
+            scope.spawn(move || fill_grid_chunk(nx, y_start, chunk, eval_ref));
+        }
+        if let Some((chunk_idx, chunk)) = first {
+            let y_start = chunk_idx * rows_per_chunk;
+            fill_grid_chunk(nx, y_start, chunk, eval_ref);
+        }
+    });
+    grid
+}
+
+fn fill_raster_pass_chunk(index: &SurfaceIndex, r: f64, xs: &[f64], chunk: &mut [Pass]) {
+    for (y, row) in chunk.iter_mut() {
+        *row = xs.iter().map(|&x| index.ball_center_z(r, x, *y)).collect();
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Toolpath generation
 // ---------------------------------------------------------------------------
 
@@ -828,6 +933,8 @@ struct SurfacePlan<'a> {
     min_step: f64,
     /// Largest cusp-to-surface distance accepted between adjacent raster passes.
     cusp_target: f64,
+    /// Maximum number of worker threads for row-parallel drop-cutter sampling.
+    workers: usize,
     /// Toolpath points that generation may still create. Every point pushed by
     /// `polyline`/`refine`/`refine_contour` is charged before it is stored, and contour
     /// extraction checks its segment count against it, so the whole operation stores at
@@ -1038,16 +1145,35 @@ fn raster_runs_within(
     let profile =
         |y: f64| -> Vec<Option<f64>> { xs.iter().map(|&x| plan.center_z(x, y)).collect() };
 
-    let passes: Vec<Pass> = (0..=n0)
+    let mut passes: Vec<Pass> = (0..=n0)
         .map(|k| {
             let y = if k == n0 {
                 y1
             } else {
                 y0 + span * k as f64 / n0 as f64
             };
-            (y, profile(y))
+            (y, Vec::new())
         })
         .collect();
+    let index = plan.index;
+    let r = plan.r;
+    let xs_ref = &xs;
+    let effective_workers = plan.workers.max(1).min(passes.len());
+    if effective_workers <= 1 {
+        fill_raster_pass_chunk(index, r, xs_ref, &mut passes);
+    } else {
+        let rows_per_chunk = passes.len().div_ceil(effective_workers);
+        std::thread::scope(|scope| {
+            let mut chunks = passes.chunks_mut(rows_per_chunk);
+            let first = chunks.next();
+            for chunk in chunks {
+                scope.spawn(move || fill_raster_pass_chunk(index, r, xs_ref, chunk));
+            }
+            if let Some(chunk) = first {
+                fill_raster_pass_chunk(index, r, xs_ref, chunk);
+            }
+        });
+    }
 
     // Scallop-driven refinement for slopes and concave regions.
     let mut refined: Vec<(f64, Vec<Option<f64>>)> = Vec::with_capacity(passes.len());
@@ -1204,18 +1330,18 @@ fn waterline_runs(
     let gx = (x1 - x0) / (nx - 1) as f64;
     let gy = (y1 - y0) / (ny - 1) as f64;
     let node = |i: usize, j: usize| [x0 + gx * i as f64, y0 + gy * j as f64];
-    let mut grid = Vec::with_capacity(nx * ny);
+    let index = plan.index;
+    let r = plan.r;
+    let grid = sample_grid_by_rows(nx, ny, plan.workers, |i, j| {
+        let [x, y] = node(i, j);
+        index.ball_center_z(r, x, y).map(|c| c - r)
+    });
     let mut zmin = f64::INFINITY;
     let mut zmax = f64::NEG_INFINITY;
-    for j in 0..ny {
-        for i in 0..nx {
-            let [x, y] = node(i, j);
-            let z = plan.sample(x, y).z;
-            if let Some(z) = z {
-                zmin = zmin.min(z);
-                zmax = zmax.max(z);
-            }
-            grid.push(z);
+    for &z in &grid {
+        if let Some(z) = z {
+            zmin = zmin.min(z);
+            zmax = zmax.max(z);
         }
     }
     if !zmax.is_finite() {
@@ -1439,6 +1565,59 @@ fn contour_level(
     Ok(chains)
 }
 
+/// Generates a 3-axis surface finishing [`Toolpath`] using an explicit worker
+/// thread count (`workers.max(1)`) for row-parallel drop-cutter grid sampling.
+///
+/// Output is bit-for-bit identical to [`crate::generate_toolpath`] for a single
+/// [`Operation::Surface3Axis`] operation regardless of `workers` (`0` is treated as `1`).
+#[allow(clippy::too_many_arguments)]
+pub fn generate_surface_toolpath_with_workers(
+    stock: &StockSpec,
+    tool: &ToolSpec,
+    params: &CuttingParams,
+    mesh: &SurfaceMesh,
+    strategy: SurfaceStrategy,
+    scallop_height_mm: f64,
+    tolerance_mm: f64,
+    workers: usize,
+) -> Result<Toolpath, CamError> {
+    params.validate(tool, stock)?;
+    let mut moves = Vec::new();
+    moves.push(ToolMove::SpindleOn {
+        rpm: params.spindle_rpm,
+    });
+    moves.push(ToolMove::Rapid {
+        x: 0.0,
+        y: 0.0,
+        z: params.safe_z_mm,
+    });
+    emit_surface_operation_with_workers(
+        &mut moves,
+        stock,
+        tool,
+        params,
+        mesh,
+        strategy,
+        scallop_height_mm,
+        tolerance_mm,
+        workers,
+    )?;
+    moves.push(ToolMove::SpindleOff);
+    moves.push(ToolMove::ProgramEnd);
+    Ok(Toolpath {
+        tool: tool.clone(),
+        stock: stock.clone(),
+        safe_z_mm: params.safe_z_mm,
+        operations: vec![Operation::Surface3Axis {
+            mesh: mesh.clone(),
+            strategy,
+            scallop_height_mm,
+            tolerance_mm,
+        }],
+        moves,
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn emit_surface_operation(
     moves: &mut Vec<ToolMove>,
@@ -1449,6 +1628,31 @@ pub(crate) fn emit_surface_operation(
     strategy: SurfaceStrategy,
     scallop_height_mm: f64,
     tolerance_mm: f64,
+) -> Result<(), CamError> {
+    emit_surface_operation_with_workers(
+        moves,
+        stock,
+        tool,
+        params,
+        mesh,
+        strategy,
+        scallop_height_mm,
+        tolerance_mm,
+        default_surfacing_workers(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_surface_operation_with_workers(
+    moves: &mut Vec<ToolMove>,
+    stock: &StockSpec,
+    tool: &ToolSpec,
+    params: &CuttingParams,
+    mesh: &SurfaceMesh,
+    strategy: SurfaceStrategy,
+    scallop_height_mm: f64,
+    tolerance_mm: f64,
+    workers: usize,
 ) -> Result<(), CamError> {
     const CTX: &str = "Operation::Surface3Axis";
     if tool.profile != ToolProfile::BallNose {
@@ -1507,6 +1711,7 @@ pub(crate) fn emit_surface_operation(
         l_max: (8.0 * r * tolerance_mm).sqrt(),
         min_step: 0.25 * tolerance_mm,
         cusp_target: scallop_height_mm - tolerance_mm,
+        workers: workers.max(1),
         budget: Cell::new(MAX_SURFACE_MOVES.saturating_sub(moves.len() + 2)),
     };
     let runs = match strategy {
@@ -2017,6 +2222,7 @@ mod tests {
             l_max: (8.0 * r * tol).sqrt(),
             min_step: 0.25 * tol,
             cusp_target: tol,
+            workers: default_surfacing_workers(),
             budget: Cell::new(budget),
         }
     }

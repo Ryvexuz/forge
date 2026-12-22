@@ -4,6 +4,11 @@
 //! grids); Earth curvature and atmospheric refraction are ignored.
 
 use crate::raster::DemGrid;
+use foundation::jobs::ThreadPool;
+
+/// DEMs with fewer cells than this are shaded inline by [`compute_hillshade`], where starting
+/// worker threads would cost more than it saves.
+const PARALLEL_MIN_CELLS: usize = 16_384;
 
 /// Illumination parameters for [`compute_hillshade`].
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -83,9 +88,29 @@ fn validate_dem(dem: &DemGrid) -> Result<(), String> {
 ///
 /// Border cells use clamped (edge-replicated) neighbour indices. A cell is `None` when its
 /// center or any cell of its (clamped) 3x3 neighbourhood is NODATA or non-finite.
+///
+/// Large DEMs are shaded in parallel by rows on all available cores; the result is bit-identical
+/// to a single-threaded run.
 pub fn compute_hillshade(
     dem: &DemGrid,
     params: HillshadeParams,
+) -> Result<Vec<Option<f64>>, String> {
+    let workers = if dem.data.len() < PARALLEL_MIN_CELLS {
+        1
+    } else {
+        std::thread::available_parallelism().map_or(1, |n| n.get())
+    };
+    compute_hillshade_with_workers(dem, params, workers)
+}
+
+/// [`compute_hillshade`] with an explicit worker-thread count.
+///
+/// At most one worker per DEM row is started. A count of `0` or `1` runs on the calling thread.
+/// The output is bit-identical for every worker count.
+pub fn compute_hillshade_with_workers(
+    dem: &DemGrid,
+    params: HillshadeParams,
+    workers: usize,
 ) -> Result<Vec<Option<f64>>, String> {
     params.validate()?;
     validate_dem(dem)?;
@@ -101,8 +126,8 @@ pub fn compute_hillshade(
     let last_col = dem.ncols - 1;
     let last_row = dem.nrows - 1;
 
-    let mut out = Vec::with_capacity(dem.data.len());
-    for row in 0..dem.nrows {
+    // Each output row reads only the immutable DEM, so rows may be shaded in any order.
+    let shade_row = |row: usize, out: &mut Vec<Option<f64>>| {
         let rn = row.saturating_sub(1);
         let rs = (row + 1).min(last_row);
         for col in 0..dem.ncols {
@@ -130,8 +155,32 @@ pub fn compute_hillshade(
             };
             out.push(cell());
         }
+    };
+
+    let mut out = Vec::with_capacity(dem.data.len());
+    let workers = workers.min(dem.nrows);
+    if workers <= 1 {
+        for row in 0..dem.nrows {
+            shade_row(row, &mut out);
+        }
+        return Ok(out);
     }
-    Ok(out)
+    // `parallel_reduce` concatenates the rows in index order, whichever worker finished first.
+    ThreadPool::new(workers)
+        .parallel_reduce(
+            dem.nrows,
+            out,
+            |row| {
+                let mut values = Vec::with_capacity(dem.ncols);
+                shade_row(row, &mut values);
+                values
+            },
+            |mut acc, mut values| {
+                acc.append(&mut values);
+                acc
+            },
+        )
+        .map_err(|row| format!("hillshade worker panicked on row {row}"))
 }
 
 /// Result of a [`line_of_sight`] query.
