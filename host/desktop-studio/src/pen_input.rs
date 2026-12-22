@@ -230,8 +230,32 @@ impl DesktopStudioApp {
         doc.record_painted_lag(painted, present_us).map(Some)
     }
 
+    pub(crate) fn flush_pending_paint(&mut self) -> Result<Option<u64>, String> {
+        if !self.workspace.interactive.paint.has_pending_commit() {
+            return Ok(None);
+        }
+        if self.proc_graph.authored {
+            self.workspace
+                .interactive
+                .paint
+                .check_source_for_stroke_drag(&self.workspace.context.doc.db)?;
+        }
+        let ver = self
+            .workspace
+            .interactive
+            .paint
+            .flush_if_dirty(&mut self.workspace.context.doc.db)?;
+        if ver.is_some() {
+            self.refresh_active_hero();
+        }
+        Ok(ver)
+    }
+
     pub(crate) fn cancel_contact(&mut self) {
-        if self.pointer.painting || self.pointer.pen.is_some() {
+        if self.pointer.painting
+            || self.pointer.pen.is_some()
+            || self.workspace.interactive.paint.has_pending_commit()
+        {
             self.release_pointer();
         }
     }
@@ -244,6 +268,15 @@ impl DesktopStudioApp {
             && doc.has_active_stroke()
         {
             let _ = doc.finish_interactive_stroke();
+        }
+        match self.flush_pending_paint() {
+            Ok(Some(ver)) => {
+                self.mode_status = format!("paint stroke -> v{ver}");
+            }
+            Ok(None) => {}
+            Err(err) => {
+                self.mode_status = format!("paint commit failed: {err}");
+            }
         }
         self.end_sculpt_stroke();
         self.drag_entity_undo_pushed = false;

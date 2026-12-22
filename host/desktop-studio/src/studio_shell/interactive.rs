@@ -444,6 +444,7 @@ pub struct TexturePaintCanvas {
     preview: Option<DccPreview>,
     layer: Option<PaintLayer>,
     dcc_mesh_descriptor: Option<Vec<u8>>,
+    pending_commit: bool,
 }
 
 fn checker_pixel(x: usize, y: usize) -> [u8; 4] {
@@ -480,6 +481,7 @@ impl Default for TexturePaintCanvas {
             preview: None,
             layer: None,
             dcc_mesh_descriptor: None,
+            pending_commit: false,
         }
     }
 }
@@ -528,6 +530,38 @@ impl TexturePaintCanvas {
             return Err("hero source changed outside the graph, reload before editing".into());
         }
         Ok(())
+    }
+
+    pub(crate) fn check_source_for_stroke_drag(&self, db: &AssetDb) -> Result<(), String> {
+        validate_rgba(self.width, self.height, self.pixels.as_flattened().len())?;
+        let expected = self.layer.as_ref().and_then(|layer| layer.source.as_ref());
+        if expected.is_none() && self.preview.is_none() && db.get_by_uri(SOURCE).is_none() {
+            return Ok(());
+        }
+        let pin = source_pin(db, self.preview.as_ref().and_then(|p| p.source))?;
+        if pin.version >= u64::MAX - 1 || self.stroke_count >= u64::MAX - 1 {
+            return Err("hero asset version or stroke count exhausted".into());
+        }
+        if expected.is_some_and(|prior| *prior != pin) {
+            return Err("hero source changed outside the graph, reload before editing".into());
+        }
+        Ok(())
+    }
+
+    pub fn has_pending_commit(&self) -> bool {
+        self.pending_commit
+    }
+
+    pub(crate) fn mark_pending_commit(&mut self) {
+        self.pending_commit = true;
+    }
+
+    /// Commits deferred paint stroke edits to `AssetDb` if dirty.
+    pub fn flush_if_dirty(&mut self, db: &mut AssetDb) -> Result<Option<u64>, String> {
+        if !self.pending_commit {
+            return Ok(None);
+        }
+        self.commit_to_asset_db(db).map(Some)
     }
 
     pub(crate) fn mark_override(&mut self, index: usize) {
@@ -752,6 +786,7 @@ impl TexturePaintCanvas {
         if let Some(layer) = &mut self.layer {
             layer.source = Some(db.source_revision(id).map_err(|e| e.to_string())?);
         }
+        self.pending_commit = false;
         // The source is committed even when a consumer is stale. Report that
         // separately through dcc_preview_error and the host's frame status.
         let _ = self.sync_dcc_preview(db);

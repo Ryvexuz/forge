@@ -1048,6 +1048,7 @@ fn habit_64x64_pixels_survive_multilayer_toggle_on_off_and_sync_is_undoable() {
         v: second_ty as f32 / 63.0,
     })
     .unwrap();
+    app.handle_event(HostEvent::ViewportPointerUp).unwrap();
     assert_eq!(app.workspace.interactive.paint.pixels[second_idx], color1);
 
     let habit_painted = app.workspace.interactive.paint.pixels.clone();
@@ -1273,6 +1274,7 @@ fn proc_graph_multilayer_compat_and_override_bookkeeping_stay_consistent() {
         .expect(
             "default 64x64 ImagePaintStart must succeed after multi-layer exit/sync/commit/apply",
         );
+    app.handle_event(HostEvent::ViewportPointerUp).unwrap();
 
     let pixels_before_graph_edit = app.workspace.interactive.paint.pixels.clone();
     // Pick an untouched corner texel far from all strokes (bottom-right (63, 63)).
@@ -1390,6 +1392,7 @@ fn image_export_png_in_doc_mode_succeeds_when_hero_source_already_exists() {
         app.workspace.interactive.paint.brush_radius = 1.0;
         app.execute_mode_ui_action(ModeUiAction::ImagePaintStart { u: 0.1, v: 0.1 })
             .unwrap();
+        app.handle_event(HostEvent::ViewportPointerUp).unwrap();
         assert!(
             app.workspace
                 .context

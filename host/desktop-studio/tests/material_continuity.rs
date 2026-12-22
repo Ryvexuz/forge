@@ -113,6 +113,8 @@ fn invalid_projects_leave_live_state_intact_and_legacy_import_preserves_artwork(
     let saved = fs::read_to_string(dir.join("painted.bssession")).unwrap();
     app.execute_mode_ui_action(ImagePaintStart { u: 0.22, v: 0.42 })
         .unwrap();
+    app.handle_event(desktop_studio::win32_host::HostEvent::ViewportPointerUp)
+        .unwrap();
     let draft = app.capture_project().unwrap();
     assert_ne!(fixture::canvas(&app), painted);
     let (body, _) = saved.rsplit_once("session_sha256=").unwrap();

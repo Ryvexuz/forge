@@ -335,6 +335,7 @@ graph_connect 3 0 b";
     a.workspace.interactive.paint.brush_color = color;
     a.execute_mode_ui_action(ImagePaintStart { u: 0.5, v: 0.5 })
         .unwrap();
+    a.handle_event(HostEvent::ViewportPointerUp).unwrap();
     compare(&original, canvas(&a)).unwrap();
     let dir = fixture::scratch();
     let saved = dir.join("same.bssession");
@@ -396,6 +397,7 @@ fn failed_promotion_does_not_discard_authored_state_or_replace_the_file() {
     run(&mut a, WIRE);
     a.execute_mode_ui_action(ImagePaintStart { u: 0.9, v: 0.1 })
         .unwrap();
+    a.handle_event(HostEvent::ViewportPointerUp).unwrap();
     let active = a.capture_project().unwrap();
     assert!(a.save_session_to_path(&path).is_err());
     assert_eq!(fs::read(&path).unwrap(), good);

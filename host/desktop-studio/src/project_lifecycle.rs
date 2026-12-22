@@ -499,6 +499,7 @@ impl DesktopStudioApp {
         check_parent_folder(path, create_missing_parents)?;
         check_writable_target(path)?;
         if allow_overwrite {
+            self.flush_pending_paint()?;
             let data = self.capture_project_with_optional_draft()?;
             self.session_files.save_replacing(path, &data)?;
             self.project_model_digest
@@ -978,6 +979,7 @@ impl DesktopStudioApp {
         let path = self
             .project_path()
             .ok_or("Untitled project. Use Save As (Ctrl+Shift+S) or project_save_as <path>")?;
+        self.flush_pending_paint()?;
         self.save_project_to(&path)?;
         self.mode_status = self.saved_status(&path);
         Ok(path)
@@ -988,6 +990,7 @@ impl DesktopStudioApp {
     /// opened or saved earlier.
     pub fn save_project_as(&mut self, path: &Path) -> Result<PathBuf, String> {
         let path = project_file(&path.to_string_lossy())?;
+        self.flush_pending_paint()?;
         self.save_project_to(&path)?;
         self.mode_status = self.saved_status(&path);
         Ok(path)
@@ -995,6 +998,7 @@ impl DesktopStudioApp {
 
     /// Open a project file in a fresh Studio state. Unsaved work is refused.
     pub fn open_project(&mut self, path: &Path) -> Result<PathBuf, String> {
+        self.flush_pending_paint()?;
         self.refuse_unsaved("open another project")?;
         self.open_project_discarding(path)?;
         Ok(path.to_owned())
@@ -1002,6 +1006,7 @@ impl DesktopStudioApp {
 
     /// Start an untitled project. Unsaved work is refused.
     pub fn new_project(&mut self) -> Result<(), String> {
+        self.flush_pending_paint()?;
         self.refuse_unsaved("start a new project")?;
         self.reset_project();
         Ok(())
@@ -1061,13 +1066,15 @@ impl DesktopStudioApp {
             Some(_) => self.save_project(),
             None => {
                 let path = resolve_scratch_file(QUICKSAVE);
-                self.capture_project().and_then(|data| {
-                    self.session_files.save_replacing(&path, &data)?;
-                    self.project_model_digest
-                        .set(data.model.as_ref().map(|(_, text)| sha256(text.as_bytes())));
-                    self.adopt_project(&path, &data);
-                    Ok(path)
-                })
+                self.flush_pending_paint()
+                    .and_then(|_| self.capture_project())
+                    .and_then(|data| {
+                        self.session_files.save_replacing(&path, &data)?;
+                        self.project_model_digest
+                            .set(data.model.as_ref().map(|(_, text)| sha256(text.as_bytes())));
+                        self.adopt_project(&path, &data);
+                        Ok(path)
+                    })
             }
         };
         self.mode_status = match result {

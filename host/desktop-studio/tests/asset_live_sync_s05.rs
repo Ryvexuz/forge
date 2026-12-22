@@ -211,6 +211,8 @@ fn s05_hero_png_live_sync_reaches_dcc_and_game_preview() {
     app.execute_mode_ui_action(ImageCycleColor).unwrap();
     app.execute_mode_ui_action(ImagePaintStart { u: 0.5, v: 0.5 })
         .unwrap();
+    app.handle_event(desktop_studio::win32_host::HostEvent::ViewportPointerUp)
+        .unwrap();
     assert!(
         app.workspace
             .context

@@ -504,6 +504,7 @@ fn linked_group_edits_propagate_deterministically_on_reload_and_fresh_load() {
         .unwrap();
     dep.execute_mode_ui_action(ModeUiAction::ImagePaintStart { u: 0.0, v: 0.0 })
         .unwrap();
+    dep.handle_event(E::ViewportPointerUp).unwrap();
     let painted_corner = dep.workspace.interactive.paint.pixels[0];
     let rev_before = {
         let db = &dep.workspace.context.doc.db;

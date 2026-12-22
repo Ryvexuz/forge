@@ -306,6 +306,9 @@ impl DesktopStudioApp {
 
     /// Executes a mode-specific interactive UI action cleanly with `core_copies == 0`.
     pub fn execute_mode_ui_action(&mut self, action: ModeUiAction) -> Result<(), String> {
+        if !matches!(action, ModeUiAction::ImagePaintDrag { .. }) {
+            self.flush_pending_paint()?;
+        }
         if let Some(result) = self.shell_ui_action(action) {
             return result;
         }
@@ -387,10 +390,19 @@ impl DesktopStudioApp {
                 _ => false,
             };
             if needs_source_guard {
-                self.workspace
-                    .interactive
-                    .paint
-                    .check_source(&self.workspace.context.doc.db)?;
+                if matches!(action, ModeUiAction::ImagePaintDrag { .. })
+                    && self.workspace.interactive.paint.has_pending_commit()
+                {
+                    self.workspace
+                        .interactive
+                        .paint
+                        .check_source_for_stroke_drag(&self.workspace.context.doc.db)?;
+                } else {
+                    self.workspace
+                        .interactive
+                        .paint
+                        .check_source(&self.workspace.context.doc.db)?;
+                }
             }
         }
         match action {
@@ -483,15 +495,14 @@ impl DesktopStudioApp {
                         v,
                         self.pen_pressure,
                     );
-                    let ver = self
-                        .workspace
-                        .interactive
-                        .paint
-                        .commit_to_asset_db(&mut self.workspace.context.doc.db)?;
+                    self.workspace.interactive.paint.mark_pending_commit();
                     self.workspace.context.selected_uri =
                         Some("textures://hero/painted_albedo.png".to_string());
                     self.refresh_active_hero();
-                    self.mode_status = format!("paint stroke -> v{ver}");
+                    self.mode_status = format!(
+                        "paint stroke #{} (pending)",
+                        self.workspace.interactive.paint.stroke_count
+                    );
                 }
             }
             ModeUiAction::ImagePaintDrag { u, v } => {
@@ -504,13 +515,12 @@ impl DesktopStudioApp {
                         v,
                         self.pen_pressure,
                     );
-                    let ver = self
-                        .workspace
-                        .interactive
-                        .paint
-                        .commit_to_asset_db(&mut self.workspace.context.doc.db)?;
+                    self.workspace.interactive.paint.mark_pending_commit();
                     self.refresh_active_hero();
-                    self.mode_status = format!("paint dab -> v{ver}");
+                    self.mode_status = format!(
+                        "paint dab #{} (pending)",
+                        self.workspace.interactive.paint.stroke_count
+                    );
                 }
             }
             ModeUiAction::ImageCycleColor => {

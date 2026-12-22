@@ -1451,6 +1451,7 @@ fn wave_g_pen_pressure_latency_stereo_audio_dev_clippy_and_biome_handoff() {
     let pre_pixels = app.workspace.interactive.paint.pixels.clone();
     app.execute_mode_ui_action(ModeUiAction::ImagePaintStart { u: 0.5, v: 0.5 })
         .unwrap();
+    app.handle_event(HostEvent::ViewportPointerUp).unwrap();
     let changed_light = app
         .workspace
         .interactive
@@ -1471,6 +1472,7 @@ fn wave_g_pen_pressure_latency_stereo_audio_dev_clippy_and_biome_handoff() {
     .unwrap();
     app.execute_mode_ui_action(ModeUiAction::ImagePaintStart { u: 0.5, v: 0.5 })
         .unwrap();
+    app.handle_event(HostEvent::ViewportPointerUp).unwrap();
     let changed_heavy = app
         .workspace
         .interactive
