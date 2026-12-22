@@ -234,11 +234,15 @@ impl DesktopStudioApp {
         if !self.workspace.interactive.paint.has_pending_commit() {
             return Ok(None);
         }
-        if self.proc_graph.authored {
-            self.workspace
+        if self.proc_graph.authored
+            && let Err(err) = self
+                .workspace
                 .interactive
                 .paint
-                .check_source_for_stroke_drag(&self.workspace.context.doc.db)?;
+                .check_source_for_stroke_drag(&self.workspace.context.doc.db)
+        {
+            self.workspace.interactive.paint.clear_pending_commit();
+            return Err(err);
         }
         let ver = self
             .workspace

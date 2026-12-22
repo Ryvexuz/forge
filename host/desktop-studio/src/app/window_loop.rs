@@ -645,6 +645,7 @@ fn run_window(options: WindowOptions<'_>) -> Result<(), String> {
         }
         app.monitor_trail(&window, &mut trail_stream);
         if let Err(error) = app.step_and_render() {
+            let _ = app.flush_pending_paint();
             return Err(app.recover_before_fatal(recovery.as_mut(), error));
         }
         if let Some(kind) = app.pie_audio_trigger.take()
@@ -670,6 +671,7 @@ fn run_window(options: WindowOptions<'_>) -> Result<(), String> {
             last_audio_step = None;
         }
         if let Err(error) = window.present(app.framebuffer()) {
+            let _ = app.flush_pending_paint();
             return Err(app.recover_before_fatal(recovery.as_mut(), error));
         }
         presented_frames += 1;

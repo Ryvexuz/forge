@@ -1,8 +1,11 @@
-use std::path::PathBuf;
+use std::ops::Deref;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Instant;
 
 use desktop_studio::DesktopStudioApp;
 use desktop_studio::modes_ui::{IMG_CANVAS_RECT, ModeUiAction};
+use desktop_studio::session::recovery::Recovery;
 use desktop_studio::studio_shell::StudioId;
 use desktop_studio::win32_host::HostEvent;
 use window_input::pen::{PenPhase, PenSample, PenTimeSource};
@@ -11,14 +14,30 @@ const SOURCE_URI: &str = "textures://hero/painted_albedo.png";
 
 static NEXT_DIR_ID: AtomicU64 = AtomicU64::new(0);
 
-fn scratch_dir(label: &str) -> PathBuf {
+struct ScratchDir(PathBuf);
+
+impl Deref for ScratchDir {
+    type Target = Path;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl Drop for ScratchDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn scratch_dir(label: &str) -> ScratchDir {
     let id = NEXT_DIR_ID.fetch_add(1, Ordering::Relaxed);
     let pid = std::process::id();
     let dir = foundation::native::resolve_scratch_dir(None)
         .join(format!("paint-commit-{label}-{pid}-{id}"));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("create scratch dir");
-    dir
+    ScratchDir(dir)
 }
 
 fn image_studio_app() -> DesktopStudioApp {
@@ -419,4 +438,149 @@ fn authored_graph_stroke_defers_commit_and_still_rejects_external_tamper() {
         app.workspace.context.doc.db.get_by_uri(SOURCE_URI),
         Some(&tampered)
     );
+
+    // ViewportPointerUp flushes, reports the tamper error in mode_status, clears
+    // pending_commit without overwriting the external record, and keeps canvas pixels.
+    let pixels_before_up = app.workspace.interactive.paint.pixels.clone();
+    assert_ne!(pixels_before_up, painted);
+    assert!(app.handle_event(HostEvent::ViewportPointerUp).unwrap());
+    assert!(
+        app.mode_status
+            .contains("hero source changed outside the graph")
+    );
+    assert!(!app.workspace.interactive.paint.has_pending_commit());
+    assert_eq!(app.workspace.interactive.paint.pixels, pixels_before_up);
+    assert_eq!(
+        app.workspace.context.doc.db.get_by_uri(SOURCE_URI),
+        Some(&tampered)
+    );
+
+    // An unrelated action is no longer permanently blocked by the failed flush.
+    app.execute_mode_ui_action(ModeUiAction::CadCycleSolid)
+        .unwrap();
+}
+
+#[test]
+fn failed_flush_on_unrelated_action_clears_pending_commit() {
+    let mut app = authored_graph_app();
+    app.execute_mode_ui_action(ModeUiAction::ImagePaintStart { u: 0.7, v: 0.7 })
+        .unwrap();
+    let pixels_before = app.workspace.interactive.paint.pixels.clone();
+    let tampered = {
+        let db = &mut app.workspace.context.doc.db;
+        let rec = db.get_by_uri(SOURCE_URI).unwrap().clone();
+        let mut payload = rec.payload.to_vec();
+        payload[0] ^= 0x01;
+        db.upsert(SOURCE_URI, rec.kind, payload, rec.metadata.clone());
+        db.get_by_uri(SOURCE_URI).unwrap().clone()
+    };
+
+    let err = app
+        .execute_mode_ui_action(ModeUiAction::CadCycleSolid)
+        .unwrap_err();
+    assert!(err.contains("hero source changed outside the graph"));
+    assert!(!app.workspace.interactive.paint.has_pending_commit());
+    assert_eq!(app.workspace.interactive.paint.pixels, pixels_before);
+    assert_eq!(
+        app.workspace.context.doc.db.get_by_uri(SOURCE_URI),
+        Some(&tampered)
+    );
+
+    app.execute_mode_ui_action(ModeUiAction::CadCycleSolid)
+        .unwrap();
+}
+
+#[test]
+fn recovery_update_skips_while_paint_pending_and_flushes_on_fatal_path() {
+    let dir = scratch_dir("recovery-pending");
+    let project = dir.join("work.bssession");
+    let mut app = image_studio_app();
+    let mut recovery = Recovery::new(&project);
+    let now = Instant::now();
+
+    app.execute_mode_ui_action(ModeUiAction::ImagePaintStart { u: 0.2, v: 0.2 })
+        .unwrap();
+    app.execute_mode_ui_action(ModeUiAction::ImagePaintDrag { u: 0.3, v: 0.3 })
+        .unwrap();
+    assert!(app.workspace.interactive.paint.has_pending_commit());
+
+    // Mid-stroke update must skip without failing or dropping pending state.
+    recovery.update(&app, now, true).unwrap();
+    assert!(recovery.path().is_none());
+    assert!(recovery.checkpoint(&app).is_err());
+
+    // Once flushed, update with input=false still writes the deferred checkpoint.
+    app.handle_event(HostEvent::ViewportPointerUp).unwrap();
+    assert!(!app.workspace.interactive.paint.has_pending_commit());
+    let expected = app.workspace.interactive.paint.pixels.clone();
+    recovery.update(&app, now, false).unwrap();
+    let recovery_path = recovery.path().expect("deferred recovery copy written");
+    let mut reopened = DesktopStudioApp::new_cpu_preview();
+    reopened.load_session_from_path(recovery_path).unwrap();
+    assert_eq!(reopened.workspace.interactive.paint.pixels, expected);
+
+    // Flushing before recover_before_fatal lets the fatal copy succeed.
+    app.execute_mode_ui_action(ModeUiAction::ImagePaintStart { u: 0.6, v: 0.6 })
+        .unwrap();
+    assert!(app.workspace.interactive.paint.has_pending_commit());
+    assert!(recovery.checkpoint(&app).is_err());
+    app.handle_event(HostEvent::ViewportPointerUp).unwrap();
+    let expected_fatal = app.workspace.interactive.paint.pixels.clone();
+    let msg = app.recover_before_fatal(Some(&mut recovery), "render failed".into());
+    assert!(
+        msg.contains("Open the recovery copy with --session"),
+        "{msg}"
+    );
+    let fatal_path = recovery.path().expect("fatal recovery copy written");
+    let mut reopened_fatal = DesktopStudioApp::new_cpu_preview();
+    reopened_fatal.load_session_from_path(fatal_path).unwrap();
+    assert_eq!(
+        reopened_fatal.workspace.interactive.paint.pixels,
+        expected_fatal
+    );
+}
+
+#[test]
+fn package_export_flushes_pending_paint() {
+    let dir = scratch_dir("package-export");
+    let pkg_dir = dir.join("pkg");
+    let mut app = image_studio_app();
+    app.execute_mode_ui_action(ModeUiAction::ImagePaintStart { u: 0.25, v: 0.25 })
+        .unwrap();
+    app.execute_mode_ui_action(ModeUiAction::ImagePaintDrag { u: 0.45, v: 0.45 })
+        .unwrap();
+    assert!(app.workspace.interactive.paint.has_pending_commit());
+    let expected = app.workspace.interactive.paint.pixels.clone();
+
+    let summary = app.export_portable_game_package(&pkg_dir, None).unwrap();
+    assert!(!summary.is_empty());
+    assert!(!app.workspace.interactive.paint.has_pending_commit());
+    assert_eq!(source_version(&app), Some(1));
+    assert!(source_payload_matches_canvas(&app));
+
+    let png_bytes = std::fs::read(pkg_dir.join("assets").join("hero_albedo.png")).unwrap();
+    let decoded =
+        mediaio::png::decode_png_raw(&png_bytes, &mediaio::limits::DecodeLimits::standard_4k())
+            .unwrap();
+    assert_eq!(decoded.data.as_slice(), expected.as_flattened());
+}
+
+#[test]
+fn run_script_text_flushes_pending_paint_before_graph_assign() {
+    let mut app = image_studio_app();
+    app.execute_mode_ui_action(ModeUiAction::ImagePaintStart { u: 0.3, v: 0.3 })
+        .unwrap();
+    app.execute_mode_ui_action(ModeUiAction::ImagePaintDrag { u: 0.4, v: 0.4 })
+        .unwrap();
+    assert!(app.workspace.interactive.paint.has_pending_commit());
+    assert_eq!(source_version(&app), None);
+
+    app.run_script_text(
+        "graph_new\ngraph_add image.gradient 0 0\ngraph_add image.solid 0 40 0.2\ngraph_add image.blend 80 20 0.5\ngraph_connect 0 2 a\ngraph_connect 1 2 b\ngraph_assign 2 1",
+    )
+    .unwrap();
+    assert!(!app.workspace.interactive.paint.has_pending_commit());
+    assert_eq!(app.proc_graph.node_count(), 3);
+    assert!(source_version(&app).is_some());
+    assert!(source_payload_matches_canvas(&app));
 }

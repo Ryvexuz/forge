@@ -556,6 +556,10 @@ impl TexturePaintCanvas {
         self.pending_commit = true;
     }
 
+    pub(crate) fn clear_pending_commit(&mut self) {
+        self.pending_commit = false;
+    }
+
     /// Commits deferred paint stroke edits to `AssetDb` if dirty.
     pub fn flush_if_dirty(&mut self, db: &mut AssetDb) -> Result<Option<u64>, String> {
         if !self.pending_commit {
