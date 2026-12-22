@@ -5,12 +5,16 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Barrier};
+use std::thread;
 
 use desktop_studio::path_requests::{
     PathRequestKind, PathRequestOptions, PathRequestOutcome, PathRequestPhase, PathRequestState,
+    write_bytes_atomic,
 };
 use desktop_studio::win32_host::HostEvent;
 use desktop_studio::{DesktopStudioApp, VisBufferSceneSource};
+use raster::layer::BlendMode;
 
 static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -696,4 +700,161 @@ fn readonly_parent_directory_fails_cleanly_on_unix() {
     );
     assert!(!target.exists());
     assert_eq!(app.path_requests.phase(), Some(&PathRequestPhase::Editing));
+}
+
+#[test]
+fn export_image_png_path_request_syncs_active_image_doc_edits() {
+    let tmp = TempTestDir::new("image_doc_png_sync");
+    let mut app = DesktopStudioApp::new_cpu_preview();
+
+    // Commit an initial Habit hero source so check_source + commit_to_asset_db are exercised.
+    app.workspace
+        .interactive
+        .paint
+        .commit_to_asset_db(&mut app.workspace.context.doc.db)
+        .expect("commit initial Habit canvas");
+    let stale_pixels = app.workspace.interactive.paint.pixels.clone();
+
+    // Enter multi-layer image_doc mode and author a distinct solid layer without syncing.
+    let edited_rgba = [220_u8, 40, 180, 255];
+    let doc = app
+        .workspace
+        .interactive
+        .ensure_image_doc(64, 64)
+        .expect("enable multi-layer image_doc");
+    doc.add_solid_layer_srgb(
+        "Unsynced Overlay",
+        BlendMode::Normal,
+        1.0,
+        edited_rgba,
+        0.5,
+        0.0,
+    )
+    .expect("add unsynced solid layer");
+    assert!(app.workspace.interactive.image_doc_active());
+    assert_eq!(
+        app.workspace.interactive.paint.pixels, stale_pixels,
+        "Habit paint canvas should still be stale prior to export"
+    );
+
+    let out_png = tmp.path().join("layered export.png");
+    app.open_path_request(
+        PathRequestKind::ExportImagePng,
+        out_png.display().to_string(),
+    );
+    let outcome = app
+        .submit_path_request()
+        .expect("chosen-path PNG export with active image_doc");
+    assert_eq!(
+        outcome,
+        PathRequestOutcome::Completed {
+            kind: PathRequestKind::ExportImagePng,
+            path: out_png.clone(),
+            overwrote_existing: false,
+        }
+    );
+    assert!(app.workspace.interactive.image_doc_active());
+
+    let png_bytes = fs::read(&out_png).expect("read exported PNG");
+    let decoded =
+        mediaio::png::decode_png_raw(&png_bytes, &mediaio::limits::DecodeLimits::standard_4k())
+            .expect("decode exported PNG");
+    assert_eq!((decoded.width, decoded.height), (64, 64));
+    assert_ne!(
+        decoded.data.as_slice(),
+        stale_pixels.as_flattened(),
+        "exported PNG must not contain stale pre-edit paint pixels"
+    );
+    assert_eq!(
+        decoded.data.as_slice(),
+        app.workspace.interactive.paint.pixels.as_flattened(),
+        "exported PNG must match synced Habit canvas bit-for-bit"
+    );
+    let (pixels, remainder) = decoded.data.as_chunks::<4>();
+    assert!(remainder.is_empty());
+    assert!(
+        pixels.iter().all(|px| *px == edited_rgba),
+        "exported PNG must reflect the unsynced multi-layer edit"
+    );
+}
+
+#[test]
+fn write_bytes_atomic_no_overwrite_refuses_concurrent_existing_file() {
+    let tmp = TempTestDir::new("atomic_no_overwrite");
+
+    // 1. Direct refusal when the target already exists and allow_overwrite is false.
+    let existing = tmp.path().join("existing.bin");
+    let original = b"EXISTING_CONCURRENT_FILE_BYTES";
+    fs::write(&existing, original).unwrap();
+
+    let err = write_bytes_atomic(&existing, b"UNCONFIRMED_REPLACEMENT", false, false)
+        .expect_err("allow_overwrite = false must refuse to overwrite an existing file");
+    assert!(
+        err.contains("refusing to overwrite") || err.contains("Target exists"),
+        "unexpected error: {err}"
+    );
+    assert_eq!(fs::read(&existing).unwrap(), original);
+
+    // 2. Writing to a fresh path succeeds with allow_overwrite = false.
+    let fresh = tmp.path().join("fresh.bin");
+    write_bytes_atomic(&fresh, b"FRESH_PAYLOAD", false, false).expect("write fresh file");
+    assert_eq!(fs::read(&fresh).unwrap(), b"FRESH_PAYLOAD");
+
+    // 3. Explicit allow_overwrite = true replaces cleanly.
+    write_bytes_atomic(&existing, b"CONFIRMED_REPLACEMENT", false, true)
+        .expect("confirmed overwrite");
+    assert_eq!(fs::read(&existing).unwrap(), b"CONFIRMED_REPLACEMENT");
+
+    // 4. Concurrent race: two threads race to publish the same new path with allow_overwrite = false.
+    //    Exactly one writer must win and the other must fail cleanly without overwriting the winner.
+    for round in 0..16 {
+        let target = tmp.path().join(format!("race_{round}.bin"));
+        let barrier = Arc::new(Barrier::new(2));
+        let target_a = target.clone();
+        let barrier_a = Arc::clone(&barrier);
+        let payload_a = b"CONCURRENT_WRITER_A_PAYLOAD".to_vec();
+        let payload_b = b"CONCURRENT_WRITER_B_PAYLOAD".to_vec();
+
+        let handle = thread::spawn(move || {
+            barrier_a.wait();
+            write_bytes_atomic(&target_a, &payload_a, false, false)
+        });
+
+        barrier.wait();
+        let res_b = write_bytes_atomic(&target, &payload_b, false, false);
+        let res_a = handle.join().expect("join concurrent writer");
+
+        match (res_a, res_b) {
+            (Ok(()), Err(err)) => {
+                assert!(
+                    err.contains("refusing to overwrite") || err.contains("Target exists"),
+                    "round {round}: unexpected loser error: {err}"
+                );
+                assert_eq!(fs::read(&target).unwrap(), b"CONCURRENT_WRITER_A_PAYLOAD");
+            }
+            (Err(err), Ok(())) => {
+                assert!(
+                    err.contains("refusing to overwrite") || err.contains("Target exists"),
+                    "round {round}: unexpected loser error: {err}"
+                );
+                assert_eq!(fs::read(&target).unwrap(), b"CONCURRENT_WRITER_B_PAYLOAD");
+            }
+            (other_a, other_b) => {
+                panic!(
+                    "round {round}: expected exactly one winner and one AlreadyExists refusal, got A={other_a:?}, B={other_b:?}"
+                );
+            }
+        }
+    }
+
+    // Verify no leftover staging temp files remain after refusals or races.
+    let leftover_tmps: Vec<_> = fs::read_dir(tmp.path())
+        .unwrap()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with(".tmp."))
+        .collect();
+    assert!(
+        leftover_tmps.is_empty(),
+        "leftover staging files: {leftover_tmps:?}"
+    );
 }

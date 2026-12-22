@@ -12,7 +12,7 @@ use mediaio::export_rgba_png_bytes;
 use crate::app::frame::build_dcc_hero_mesh;
 use crate::app::package::StudioCliInputs;
 use crate::modes_ui::resolve_scratch_file;
-use crate::path_requests::{check_writable_target, write_bytes_atomic};
+use crate::path_requests::{check_parent_folder, check_writable_target, write_bytes_atomic};
 use crate::sculpt::{TERRAIN_HEIGHT_SCALE, TERRAIN_WORLD_SIZE, sample_terrain_height};
 use crate::studio_shell::{self, StudioId, StudioMode};
 use crate::{DesktopStudioApp, cad_workspace, capability_pipeline, geo_real_import};
@@ -23,9 +23,19 @@ impl DesktopStudioApp {
         &mut self,
         out_path: &Path,
     ) -> Result<(PathBuf, String), String> {
+        self.export_cad_step_to_path_with_options(out_path, true, true)
+    }
+
+    pub(crate) fn export_cad_step_to_path_with_options(
+        &mut self,
+        out_path: &Path,
+        create_missing_parents: bool,
+        allow_overwrite: bool,
+    ) -> Result<(PathBuf, String), String> {
         if self.showing_study() {
             return Err("Use Study CAM for this project or return to the CAD preset".into());
         }
+        check_parent_folder(out_path, create_missing_parents)?;
         check_writable_target(out_path)?;
         self.workspace.switch_mode(StudioMode::Cad);
         let res = capability_pipeline::execute_real_cad_solid(
@@ -34,7 +44,12 @@ impl DesktopStudioApp {
             live_link::MaterialSpec::aluminum_6061(),
         )?;
         let uri = format!("cad://exports/{}.step", res.part_id);
-        write_bytes_atomic(out_path, res.step_text.as_bytes(), true)?;
+        write_bytes_atomic(
+            out_path,
+            res.step_text.as_bytes(),
+            create_missing_parents,
+            allow_overwrite,
+        )?;
         let out_path = out_path.to_path_buf();
         self.workspace.context.selected_uri = Some(uri.clone());
         self.last_step_export_path = Some(out_path.clone());
@@ -74,9 +89,19 @@ impl DesktopStudioApp {
 
     /// Exports the active CAD parametric solid to a binary `.stl` file at a chosen path and `AssetDb`.
     pub fn export_cad_stl_to_path(&mut self, out_path: &Path) -> Result<(PathBuf, usize), String> {
+        self.export_cad_stl_to_path_with_options(out_path, true, true)
+    }
+
+    pub(crate) fn export_cad_stl_to_path_with_options(
+        &mut self,
+        out_path: &Path,
+        create_missing_parents: bool,
+        allow_overwrite: bool,
+    ) -> Result<(PathBuf, usize), String> {
         if self.showing_study() {
             return Err("Use Study CAM for this project or return to the CAD preset".into());
         }
+        check_parent_folder(out_path, create_missing_parents)?;
         check_writable_target(out_path)?;
         let cad = &mut self.workspace.interactive.cad;
         let kind = match cad.solid_kind_idx % 3 {
@@ -88,7 +113,7 @@ impl DesktopStudioApp {
         let tri_count = mesh.indices.len();
         let solid_name = cad.solid_name();
         let stl = export_binary_stl_bytes(solid_name, &mesh.positions, &mesh.indices)?;
-        write_bytes_atomic(out_path, &stl, true)?;
+        write_bytes_atomic(out_path, &stl, create_missing_parents, allow_overwrite)?;
         let byte_len = stl.len();
         cad.last_stl_bytes = byte_len;
         cad.last_tri_count = tri_count;
@@ -120,15 +145,30 @@ impl DesktopStudioApp {
         &mut self,
         out_path: &Path,
     ) -> Result<(PathBuf, String), String> {
+        self.export_cad_gcode_to_path_with_options(out_path, true, true)
+    }
+
+    pub(crate) fn export_cad_gcode_to_path_with_options(
+        &mut self,
+        out_path: &Path,
+        create_missing_parents: bool,
+        allow_overwrite: bool,
+    ) -> Result<(PathBuf, String), String> {
         if self.showing_study() {
             return Err("Use Study CAM for this project or return to the CAD preset".into());
         }
+        check_parent_folder(out_path, create_missing_parents)?;
         check_writable_target(out_path)?;
         let (uri, gcode, backplot) = capability_pipeline::execute_real_cad_gcode(
             &mut self.workspace.interactive.cad,
             &mut self.workspace.context.doc,
         )?;
-        write_bytes_atomic(out_path, gcode.as_bytes(), true)?;
+        write_bytes_atomic(
+            out_path,
+            gcode.as_bytes(),
+            create_missing_parents,
+            allow_overwrite,
+        )?;
         self.workspace.context.selected_uri = Some(uri.clone());
         self.mode_status = format!(
             "GCODE {} ({}B, {} cuts, gouges={})",
@@ -368,12 +408,27 @@ impl DesktopStudioApp {
 
     /// Exports the active Geo DEM preset as a print-ready contour `.svg` sheet to a chosen path.
     pub fn export_geo_svg_to_path(&mut self, out_path: &Path) -> Result<(PathBuf, String), String> {
+        self.export_geo_svg_to_path_with_options(out_path, true, true)
+    }
+
+    pub(crate) fn export_geo_svg_to_path_with_options(
+        &mut self,
+        out_path: &Path,
+        create_missing_parents: bool,
+        allow_overwrite: bool,
+    ) -> Result<(PathBuf, String), String> {
+        check_parent_folder(out_path, create_missing_parents)?;
         check_writable_target(out_path)?;
         let geo_res = capability_pipeline::execute_real_geo_deliverable(
             &mut self.workspace.interactive.geo,
             &mut self.workspace.context.doc,
         )?;
-        write_bytes_atomic(out_path, geo_res.svg_text.as_bytes(), true)?;
+        write_bytes_atomic(
+            out_path,
+            geo_res.svg_text.as_bytes(),
+            create_missing_parents,
+            allow_overwrite,
+        )?;
         self.workspace.context.selected_uri = Some(geo_res.svg_uri.clone());
         self.mode_status = format!(
             "SVG {} ({}B, UTM Z{})",
@@ -436,14 +491,42 @@ impl DesktopStudioApp {
         &mut self,
         out_path: &Path,
     ) -> Result<(PathBuf, usize), String> {
+        self.export_image_png_to_path_with_options(out_path, true, true)
+    }
+
+    pub(crate) fn export_image_png_to_path_with_options(
+        &mut self,
+        out_path: &Path,
+        create_missing_parents: bool,
+        allow_overwrite: bool,
+    ) -> Result<(PathBuf, usize), String> {
+        check_parent_folder(out_path, create_missing_parents)?;
         check_writable_target(out_path)?;
+        if self.workspace.interactive.image_doc_active() {
+            self.workspace
+                .interactive
+                .paint
+                .check_source(&self.workspace.context.doc.db)?;
+            let synced = self
+                .workspace
+                .interactive
+                .sync_image_doc_to_habit_canvas_returning_changed()?;
+            if synced {
+                let _ = self
+                    .workspace
+                    .interactive
+                    .paint
+                    .commit_to_asset_db(&mut self.workspace.context.doc.db)?;
+                self.refresh_active_hero();
+            }
+        }
         self.activate_paint_tools();
         let png = self
             .workspace
             .interactive
             .paint
             .export_png_and_publish(&mut self.workspace.context.doc.db)?;
-        write_bytes_atomic(out_path, &png, true)?;
+        write_bytes_atomic(out_path, &png, create_missing_parents, allow_overwrite)?;
         let byte_len = png.len();
         self.workspace.context.selected_uri =
             Some("textures://hero/painted_albedo.png".to_string());
@@ -463,6 +546,16 @@ impl DesktopStudioApp {
     /// Exports a procedural stylized hero character rig assembly as binary glTF 2.0 (`.glb`),
     /// embedding the live painted `TexturePaintCanvas` albedo PNG texture.
     pub fn export_dcc_hero_glb(&mut self, out_path: &Path) -> Result<usize, String> {
+        self.export_dcc_hero_glb_with_options(out_path, true, true)
+    }
+
+    pub(crate) fn export_dcc_hero_glb_with_options(
+        &mut self,
+        out_path: &Path,
+        create_missing_parents: bool,
+        allow_overwrite: bool,
+    ) -> Result<usize, String> {
+        check_parent_folder(out_path, create_missing_parents)?;
         check_writable_target(out_path)?;
         let paint = &mut self.workspace.interactive.paint;
         let mut meta = paint.export_binding(&mut self.workspace.context.doc.db)?;
@@ -483,7 +576,7 @@ impl DesktopStudioApp {
             Some(&png),
         )?;
         let len = glb.len();
-        write_bytes_atomic(out_path, &glb, true)?;
+        write_bytes_atomic(out_path, &glb, create_missing_parents, allow_overwrite)?;
         meta.insert("format".into(), "glb_2_0_textured".into());
         meta.insert("tris".into(), tri_count.to_string());
         self.workspace.context.doc.db.upsert(
@@ -517,13 +610,28 @@ impl DesktopStudioApp {
     }
 
     pub fn export_level_to_path(&self, path: &Path) -> Result<PlayableLevel, String> {
+        self.export_level_to_path_with_options(path, true, true)
+    }
+
+    pub(crate) fn export_level_to_path_with_options(
+        &self,
+        path: &Path,
+        create_missing_parents: bool,
+        allow_overwrite: bool,
+    ) -> Result<PlayableLevel, String> {
         if self.showing_habit() {
             return Err("Use Save Copy for Habit levels".into());
         }
+        check_parent_folder(path, create_missing_parents)?;
         check_writable_target(path)?;
         let level = self.export_playable_level("studio_authored");
         let text = level.to_text().map_err(|e| e.to_string())?;
-        write_bytes_atomic(path, text.as_bytes(), true)?;
+        write_bytes_atomic(
+            path,
+            text.as_bytes(),
+            create_missing_parents,
+            allow_overwrite,
+        )?;
         self.mark_level_saved();
         Ok(level)
     }

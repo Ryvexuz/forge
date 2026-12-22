@@ -2,9 +2,11 @@
 //! scripts, the in-app typed path prompt, and the per-document dirty tracking
 //! behind the close guard.
 //!
-//! Saving goes through `session::storage::Projects`, so Save As replaces no
-//! existing file other than the open project, and Save refuses a file that
-//! changed on disk since it was opened or last saved.
+//! Saving goes through `session::storage::Projects`: scripted `save_project_as`
+//! replaces no existing file other than the open project, the in-app typed Save
+//! As prompt requires explicit overwrite confirmation before replacing an
+//! existing file, and Save refuses a file that changed on disk since it was
+//! opened or last saved.
 use crate::{
     DesktopStudioApp,
     dcc_stage::DccStageState,
@@ -529,24 +531,56 @@ impl DesktopStudioApp {
                 PathRequestKind::ProjectSaveAs => {
                     self.save_project_via_prompt(path, allow_overwrite, create_missing_parents)
                 }
-                PathRequestKind::ExportCadStep => {
-                    self.export_cad_step_to_path(path).map(|(p, _)| p)
-                }
-                PathRequestKind::ExportCadStl => self.export_cad_stl_to_path(path).map(|(p, _)| p),
-                PathRequestKind::ExportCadGcode => {
-                    self.export_cad_gcode_to_path(path).map(|(p, _)| p)
-                }
-                PathRequestKind::ExportGeoSvg => self.export_geo_svg_to_path(path).map(|(p, _)| p),
-                PathRequestKind::ExportImagePng => {
-                    self.export_image_png_to_path(path).map(|(p, _)| p)
-                }
+                PathRequestKind::ExportCadStep => self
+                    .export_cad_step_to_path_with_options(
+                        path,
+                        create_missing_parents,
+                        allow_overwrite,
+                    )
+                    .map(|(p, _)| p),
+                PathRequestKind::ExportCadStl => self
+                    .export_cad_stl_to_path_with_options(
+                        path,
+                        create_missing_parents,
+                        allow_overwrite,
+                    )
+                    .map(|(p, _)| p),
+                PathRequestKind::ExportCadGcode => self
+                    .export_cad_gcode_to_path_with_options(
+                        path,
+                        create_missing_parents,
+                        allow_overwrite,
+                    )
+                    .map(|(p, _)| p),
+                PathRequestKind::ExportGeoSvg => self
+                    .export_geo_svg_to_path_with_options(
+                        path,
+                        create_missing_parents,
+                        allow_overwrite,
+                    )
+                    .map(|(p, _)| p),
+                PathRequestKind::ExportImagePng => self
+                    .export_image_png_to_path_with_options(
+                        path,
+                        create_missing_parents,
+                        allow_overwrite,
+                    )
+                    .map(|(p, _)| p),
                 PathRequestKind::ExportDccHeroGlb => {
-                    self.export_dcc_hero_glb(path)?;
+                    self.export_dcc_hero_glb_with_options(
+                        path,
+                        create_missing_parents,
+                        allow_overwrite,
+                    )?;
                     self.mode_status = format!("Exported GLB {}", file_label(path));
                     Ok(path.to_path_buf())
                 }
                 PathRequestKind::ExportPlayableLevel => {
-                    let _ = self.export_level_to_path(path)?;
+                    let _ = self.export_level_to_path_with_options(
+                        path,
+                        create_missing_parents,
+                        allow_overwrite,
+                    )?;
                     self.mode_status = format!("Exported level {}", file_label(path));
                     Ok(path.to_path_buf())
                 }

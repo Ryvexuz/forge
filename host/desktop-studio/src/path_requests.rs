@@ -541,7 +541,11 @@ pub fn check_writable_target(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Atomically writes `bytes` to `path` via a unique sibling temp file and rename.
+/// Atomically writes `bytes` to `path` via a unique sibling temp file.
+///
+/// When `allow_overwrite` is `true`, publishes by renaming the staging file
+/// over `path`. When `allow_overwrite` is `false`, publishes with a no-replace
+/// hard link so a file created concurrently is never silently overwritten.
 ///
 /// Refuses directory targets and read-only files up front, respects
 /// `create_missing_parents`, and cleans up any staging file on error so an
@@ -550,6 +554,7 @@ pub fn write_bytes_atomic(
     path: &Path,
     bytes: &[u8],
     create_missing_parents: bool,
+    allow_overwrite: bool,
 ) -> Result<(), String> {
     static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -581,9 +586,30 @@ pub fn write_bytes_atomic(
         return Err(format!("Failed to write {}: {err}", path.display()));
     }
 
-    if let Err(err) = fs::rename(&temp_path, path) {
-        let _ = fs::remove_file(&temp_path);
-        return Err(format!("Failed to write {}: {err}", path.display()));
+    if allow_overwrite {
+        if let Err(err) = fs::rename(&temp_path, path) {
+            let _ = fs::remove_file(&temp_path);
+            return Err(format!("Failed to write {}: {err}", path.display()));
+        }
+    } else {
+        // Publish a complete file without a check-then-overwrite race.
+        let link_res = fs::hard_link(&temp_path, path);
+        let cleanup_res = fs::remove_file(&temp_path);
+        if let Err(err) = link_res {
+            if err.kind() == std::io::ErrorKind::AlreadyExists {
+                return Err(format!(
+                    "Target exists — refusing to overwrite {}",
+                    path.display()
+                ));
+            }
+            return Err(format!("Failed to write {}: {err}", path.display()));
+        }
+        if let Err(err) = cleanup_res {
+            return Err(format!(
+                "Failed to clean up staging file {}: {err}",
+                temp_path.display()
+            ));
+        }
     }
 
     Ok(())
