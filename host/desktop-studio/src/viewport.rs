@@ -4,8 +4,10 @@
 mod fem_view;
 pub(crate) use fem_view::stress_color;
 
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
+use crate::shell_appearance::SharedAppearanceTheme;
 use crate::studio_shell::{
     StudioId, StudioInteractiveState, StudioMode, StudioPreset, StudioTheme, WorkflowOutcome,
 };
@@ -496,10 +498,21 @@ pub struct StudioFramebuffer {
     depth: Vec<f32>,
     ui: StudioUiCompositor,
     palette: ChromePalette,
+    linked_theme: Option<Arc<Mutex<SharedAppearanceTheme>>>,
+    linked_theme_revision: u64,
 }
 
 impl StudioFramebuffer {
     pub fn new(width: usize, height: usize) -> Self {
+        let linked_theme = if width == VIEWPORT_WIDTH && height == VIEWPORT_HEIGHT {
+            crate::shell_appearance::take_armed_theme_link()
+        } else {
+            None
+        };
+        let linked_theme_revision = linked_theme
+            .as_ref()
+            .map(|shared| shared.lock().unwrap_or_else(|e| e.into_inner()).revision)
+            .unwrap_or(0);
         Self {
             width,
             height,
@@ -507,10 +520,36 @@ impl StudioFramebuffer {
             depth: vec![0.0; width * height],
             ui: StudioUiCompositor::new(width, height),
             palette: ChromePalette::dark_forge(),
+            linked_theme,
+            linked_theme_revision,
+        }
+    }
+
+    pub(crate) fn sync_linked_theme(&mut self) {
+        let Some(linked) = &self.linked_theme else {
+            return;
+        };
+        let guard = linked.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.revision != self.linked_theme_revision {
+            self.palette = guard.palette;
+            self.ui.layout.theme = guard.editor_theme.clone();
+            self.linked_theme_revision = guard.revision;
+        }
+    }
+
+    fn acknowledge_linked_theme_revision(&mut self) {
+        if let Some(linked) = &self.linked_theme {
+            self.linked_theme_revision = linked.lock().unwrap_or_else(|e| e.into_inner()).revision;
         }
     }
 
     pub fn palette(&self) -> ChromePalette {
+        if let Some(linked) = &self.linked_theme {
+            let guard = linked.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.revision != self.linked_theme_revision {
+                return guard.palette;
+            }
+        }
         self.palette
     }
 
@@ -521,16 +560,19 @@ impl StudioFramebuffer {
     pub fn set_studio_theme(&mut self, theme: StudioTheme) {
         self.palette = ChromePalette::for_studio_theme(theme);
         self.ui.layout.theme = editor_theme_for_studio_theme(theme);
+        self.acknowledge_linked_theme_revision();
     }
 
     pub fn set_editor_theme(&mut self, theme: EditorTheme) {
         self.palette = ChromePalette::from_editor_theme(&theme);
         self.ui.layout.theme = theme;
+        self.acknowledge_linked_theme_revision();
     }
 
     pub fn set_chrome_palette(&mut self, palette: ChromePalette, theme: EditorTheme) {
         self.palette = palette;
         self.ui.layout.theme = theme;
+        self.acknowledge_linked_theme_revision();
     }
 
     pub fn layout(&self) -> &StudioDockLayout {
@@ -905,6 +947,7 @@ impl ViewportRenderState<'_> {
 }
 
 pub fn render_studio_frame(fb: &mut StudioFramebuffer, state: &ViewportRenderState<'_>) {
+    fb.sync_linked_theme();
     let p = fb.palette();
     let accent = p.resolve_accent(state.active_studio);
     let bg_rgb = if p.is_default_dark {

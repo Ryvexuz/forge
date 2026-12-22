@@ -489,3 +489,213 @@ fn conflicting_and_invalid_bindings_are_refused_without_side_effects() {
     app.handle_event(HostEvent::FunctionKey(5)).unwrap();
     assert_eq!(app.workspace.active_mode, StudioMode::Model);
 }
+
+fn sample_custom_theme() -> editor_shell::theme::Theme {
+    let mut theme = editor_theme_for_studio_theme(StudioTheme::DarkForge);
+    theme.name = "ember_custom".to_string();
+    theme.bg = 0x2a1a10ff;
+    theme.panel_bg = 0x3c2516ff;
+    theme.header_bg = 0x4a2e1bff;
+    theme.header_active_bg = 0x613c24ff;
+    theme.border = 0xd99b52ff;
+    theme.text = 0xfff4e0ff;
+    theme.accent = 0xff9d2eff;
+    theme
+}
+
+#[test]
+fn script_set_theme_overrides_custom_theme_even_for_same_preset() {
+    let mut app = new_paused_app();
+    let dark_hash = render_at_frame_one(&mut app);
+    let dark_pixels = app.framebuffer().pixels().to_vec();
+
+    // Workspace preset starts as DarkForge; load a custom theme on top of it.
+    app.set_custom_theme(sample_custom_theme());
+    assert!(matches!(app.active_theme(), ActiveTheme::Custom(_)));
+    let custom_hash = render_at_frame_one(&mut app);
+    assert_ne!(custom_hash, dark_hash);
+    assert_eq!(pixel_at(app.framebuffer(), 4, 60), rgb(0x2a, 0x1a, 0x10));
+
+    // Unrelated script commands must preserve the active custom theme.
+    app.run_script_text("query mode").unwrap();
+    assert!(matches!(app.active_theme(), ActiveTheme::Custom(_)));
+    assert_eq!(render_at_frame_one(&mut app), custom_hash);
+
+    // Script `set_theme dark` (same preset that was active before the custom theme) must
+    // clear the custom theme and restore pixel-identical DarkForge rendering.
+    app.run_script_text("set_theme dark").unwrap();
+    assert_eq!(
+        app.active_theme(),
+        &ActiveTheme::Preset(StudioTheme::DarkForge)
+    );
+    assert_eq!(render_at_frame_one(&mut app), dark_hash);
+    assert_eq!(app.framebuffer().pixels(), dark_pixels.as_slice());
+
+    // Repeat with DaylightCad as the pre-existing workspace preset.
+    app.set_theme(StudioTheme::DaylightCad);
+    let daylight_hash = render_at_frame_one(&mut app);
+    assert_ne!(daylight_hash, dark_hash);
+
+    app.set_custom_theme(sample_custom_theme());
+    assert_eq!(render_at_frame_one(&mut app), custom_hash);
+
+    // Mode-switching scripts must not clobber the active custom theme either.
+    app.run_script_text("switch_mode paint\nswitch_mode model")
+        .unwrap();
+    assert!(matches!(app.active_theme(), ActiveTheme::Custom(_)));
+    let _ = render_at_frame_one(&mut app);
+    assert_eq!(pixel_at(app.framebuffer(), 4, 60), rgb(0x2a, 0x1a, 0x10));
+    assert_eq!(app.framebuffer().theme().name, "ember_custom");
+
+    app.run_script_text("set_theme daylight").unwrap();
+    assert_eq!(
+        app.active_theme(),
+        &ActiveTheme::Preset(StudioTheme::DaylightCad)
+    );
+    let _ = render_at_frame_one(&mut app);
+    assert_eq!(app.framebuffer().palette(), ChromePalette::daylight_cad());
+    assert_eq!(app.framebuffer().theme().name, "daylight_cad");
+    assert_eq!(
+        pixel_at(app.framebuffer(), 4, 60),
+        ChromePalette::daylight_cad().canvas_bg
+    );
+}
+
+#[test]
+fn workspace_rebind_key_canonicalizes_and_rejects_unparsable_chords() {
+    let mut app = new_paused_app();
+
+    // Script `rebind_key ctrl+z toggle_pause` must overwrite canonical `Ctrl+Z` rather than
+    // storing a duplicate `ctrl+z` entry beside `Ctrl+Z`.
+    app.run_script_text("rebind_key ctrl+z toggle_pause")
+        .unwrap();
+    assert!(!app.workspace.keymap.bindings.contains_key("ctrl+z"));
+    assert_eq!(
+        app.workspace
+            .keymap
+            .bindings
+            .get("Ctrl+Z")
+            .map(String::as_str),
+        Some("toggle_pause")
+    );
+    assert!(app.workspace.keymap.to_editor_keymap().is_ok());
+    assert!(app.shell_appearance.keymap().to_editor_keymap().is_ok());
+    assert_eq!(
+        app.resolve_shortcut("Ctrl+Z").unwrap().as_deref(),
+        Some("toggle_pause")
+    );
+    assert_eq!(
+        app.resolve_shortcut("ctrl+z").unwrap().as_deref(),
+        Some("toggle_pause")
+    );
+    assert!(app.paused);
+    assert!(app.dispatch_shortcut("ctrl+z").unwrap());
+    assert!(!app.paused);
+
+    // Modifier-order and case aliases also overwrite their canonical entry cleanly.
+    app.run_script_text("rebind_key shift+control+s custom_save\nrebind_key f1 switch_edit")
+        .unwrap();
+    assert!(
+        !app.workspace
+            .keymap
+            .bindings
+            .contains_key("shift+control+s")
+    );
+    assert!(!app.workspace.keymap.bindings.contains_key("f1"));
+    assert_eq!(
+        app.workspace
+            .keymap
+            .bindings
+            .get("Ctrl+Shift+S")
+            .map(String::as_str),
+        Some("custom_save")
+    );
+    assert_eq!(
+        app.workspace.keymap.bindings.get("F1").map(String::as_str),
+        Some("switch_edit")
+    );
+    assert!(app.workspace.keymap.to_editor_keymap().is_ok());
+
+    // Subsequent strict bindings must still succeed (keymap was not poisoned).
+    assert_eq!(app.bind_shortcut("F6", "redo").unwrap(), "F6");
+
+    // Unparsable chords and blank actions must be rejected cleanly without poisoning later binds.
+    let before = app.workspace.keymap.bindings.clone();
+    app.workspace.rebind_key("Hyper+K", "foo");
+    app.workspace.rebind_key("Ctrl+", "foo");
+    app.workspace.rebind_key("", "foo");
+    app.workspace.rebind_key("A+B", "foo");
+    app.workspace.rebind_key("F7", "   ");
+    app.run_script_text("rebind_key Hyper+K foo").unwrap();
+    assert_eq!(app.workspace.keymap.bindings, before);
+    assert!(app.workspace.keymap.to_editor_keymap().is_ok());
+    assert_eq!(app.bind_shortcut("F7", "toggle_sculpt").unwrap(), "F7");
+
+    // Named key `"Space"` preserves title-case lookup compatibility while still preventing duplicates.
+    app.workspace.rebind_key("Space", "play_in_editor");
+    assert_eq!(
+        app.workspace
+            .keymap
+            .bindings
+            .get("Space")
+            .map(String::as_str),
+        Some("play_in_editor")
+    );
+    assert!(app.workspace.keymap.to_editor_keymap().is_ok());
+    app.workspace.rebind_key("space", "toggle_pause");
+    assert!(!app.workspace.keymap.bindings.contains_key("Space"));
+    assert_eq!(
+        app.workspace
+            .keymap
+            .bindings
+            .get("SPACE")
+            .map(String::as_str),
+        Some("toggle_pause")
+    );
+    assert!(app.workspace.keymap.to_editor_keymap().is_ok());
+}
+
+#[test]
+fn direct_shell_appearance_set_theme_renders_without_separate_sync() {
+    let mut baseline = new_paused_app();
+    let baseline_hash = render_at_frame_one(&mut baseline);
+    let baseline_pixels = baseline.framebuffer().pixels().to_vec();
+
+    let mut ref_daylight = new_paused_app();
+    ref_daylight.set_theme(StudioTheme::DaylightCad);
+    let expected_daylight_hash = render_at_frame_one(&mut ref_daylight);
+    assert_ne!(expected_daylight_hash, baseline_hash);
+
+    // Two apps alive on the same thread must keep independent appearance links.
+    let mut app = new_paused_app();
+    let mut untouched = new_paused_app();
+
+    // Direct mutation on `app.shell_appearance` must render immediately without a sync call.
+    app.shell_appearance.set_theme(StudioTheme::DaylightCad);
+    let direct_daylight_hash = render_at_frame_one(&mut app);
+    assert_eq!(direct_daylight_hash, expected_daylight_hash);
+    assert_eq!(app.framebuffer().palette(), ChromePalette::daylight_cad());
+    assert_eq!(app.framebuffer().theme().name, "daylight_cad");
+
+    // The sibling app must remain pixel-identical to the default DarkForge baseline.
+    assert_eq!(render_at_frame_one(&mut untouched), baseline_hash);
+    assert_eq!(untouched.framebuffer().pixels(), baseline_pixels.as_slice());
+
+    // Direct custom theme mutation on `app.shell_appearance` also renders immediately.
+    app.shell_appearance.set_custom_theme(sample_custom_theme());
+    let custom_hash = render_at_frame_one(&mut app);
+    assert_ne!(custom_hash, baseline_hash);
+    assert_ne!(custom_hash, expected_daylight_hash);
+    assert_eq!(pixel_at(app.framebuffer(), 4, 60), rgb(0x2a, 0x1a, 0x10));
+
+    // Direct reset returns to pixel-identical default DarkForge rendering.
+    app.shell_appearance.reset_theme();
+    assert_eq!(render_at_frame_one(&mut app), baseline_hash);
+    assert_eq!(app.framebuffer().pixels(), baseline_pixels.as_slice());
+
+    // Mutating a cloned `ShellAppearanceState` must not leak into `app`'s rendered pixels.
+    let mut cloned = app.shell_appearance.clone();
+    cloned.set_theme(StudioTheme::HighContrast);
+    assert_eq!(render_at_frame_one(&mut app), baseline_hash);
+    assert_eq!(app.framebuffer().pixels(), baseline_pixels.as_slice());
+}

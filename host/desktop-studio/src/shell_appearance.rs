@@ -1,6 +1,8 @@
 //! Shell appearance settings state: live themes and conflict-checked shortcut bindings (Wave 11).
 
+use std::cell::RefCell;
 use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex, Weak};
 
 use editor_shell::hotkey::{Chord, Keymap as EditorKeymap};
 use editor_shell::theme::{self, Theme as EditorTheme, ThemeError};
@@ -9,6 +11,62 @@ use crate::DesktopStudioApp;
 pub use crate::studio_shell::shell::KeymapError;
 use crate::studio_shell::{Keymap, StudioTheme};
 pub use crate::viewport::{ChromePalette, editor_theme_for_studio_theme};
+
+#[derive(Debug, Clone)]
+pub(crate) struct SharedAppearanceTheme {
+    pub(crate) palette: ChromePalette,
+    pub(crate) editor_theme: EditorTheme,
+    pub(crate) revision: u64,
+}
+
+impl Default for SharedAppearanceTheme {
+    fn default() -> Self {
+        Self {
+            palette: ChromePalette::dark_forge(),
+            editor_theme: editor_theme_for_studio_theme(StudioTheme::DarkForge),
+            revision: 0,
+        }
+    }
+}
+
+enum PendingThemeLink {
+    Empty,
+    Created(Weak<Mutex<SharedAppearanceTheme>>),
+    Armed(Weak<Mutex<SharedAppearanceTheme>>),
+}
+
+thread_local! {
+    static PENDING_THEME_LINK: RefCell<PendingThemeLink> = const { RefCell::new(PendingThemeLink::Empty) };
+}
+
+fn register_pending_theme_link(shared: &Arc<Mutex<SharedAppearanceTheme>>) {
+    PENDING_THEME_LINK.with(|slot| {
+        *slot.borrow_mut() = PendingThemeLink::Created(Arc::downgrade(shared));
+    });
+}
+
+pub(crate) fn arm_pending_theme_link() {
+    PENDING_THEME_LINK.with(|slot| {
+        let mut guard = slot.borrow_mut();
+        let next = match std::mem::replace(&mut *guard, PendingThemeLink::Empty) {
+            PendingThemeLink::Created(weak) if weak.strong_count() > 0 => {
+                PendingThemeLink::Armed(weak)
+            }
+            _ => PendingThemeLink::Empty,
+        };
+        *guard = next;
+    });
+}
+
+pub(crate) fn take_armed_theme_link() -> Option<Arc<Mutex<SharedAppearanceTheme>>> {
+    PENDING_THEME_LINK.with(|slot| {
+        let prev = std::mem::replace(&mut *slot.borrow_mut(), PendingThemeLink::Empty);
+        match prev {
+            PendingThemeLink::Armed(weak) => weak.upgrade(),
+            _ => None,
+        }
+    })
+}
 
 /// The active shell theme selection: either a built-in [`StudioTheme`] preset or a
 /// custom `editor_shell::theme::Theme`.
@@ -61,14 +119,36 @@ fn build_editor_keymap_lossy(bindings: &BTreeMap<String, String>) -> EditorKeyma
 
 /// Shell appearance settings held on [`DesktopStudioApp`]: active theme selection and
 /// canonical, conflict-checked shortcut bindings.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct ShellAppearanceState {
     active_theme: ActiveTheme,
     synced_workspace_theme: StudioTheme,
+    synced_workspace_theme_gen: u64,
     keymap: Keymap,
     editor_keymap: EditorKeymap,
     synced_workspace_bindings: BTreeMap<String, String>,
     last_error: Option<String>,
+    linked_theme: Arc<Mutex<SharedAppearanceTheme>>,
+}
+
+impl Clone for ShellAppearanceState {
+    fn clone(&self) -> Self {
+        let shared = Arc::new(Mutex::new(SharedAppearanceTheme {
+            palette: self.active_theme.chrome_palette(),
+            editor_theme: self.active_theme.editor_theme(),
+            revision: 0,
+        }));
+        Self {
+            active_theme: self.active_theme.clone(),
+            synced_workspace_theme: self.synced_workspace_theme,
+            synced_workspace_theme_gen: self.synced_workspace_theme_gen,
+            keymap: self.keymap.clone(),
+            editor_keymap: self.editor_keymap.clone(),
+            synced_workspace_bindings: self.synced_workspace_bindings.clone(),
+            last_error: self.last_error.clone(),
+            linked_theme: shared,
+        }
+    }
 }
 
 impl Default for ShellAppearanceState {
@@ -78,13 +158,17 @@ impl Default for ShellAppearanceState {
             .to_editor_keymap()
             .unwrap_or_else(|_| build_editor_keymap_lossy(&keymap.bindings));
         let synced_workspace_bindings = keymap.bindings.clone();
+        let linked_theme = Arc::new(Mutex::new(SharedAppearanceTheme::default()));
+        register_pending_theme_link(&linked_theme);
         Self {
             active_theme: ActiveTheme::default(),
             synced_workspace_theme: StudioTheme::DarkForge,
+            synced_workspace_theme_gen: 0,
             keymap,
             editor_keymap,
             synced_workspace_bindings,
             last_error: None,
+            linked_theme,
         }
     }
 }
@@ -110,14 +194,23 @@ impl ShellAppearanceState {
         self.active_theme.is_default_dark()
     }
 
+    fn publish_theme_to_link(&self) {
+        let mut guard = self.linked_theme.lock().unwrap_or_else(|e| e.into_inner());
+        guard.palette = self.active_theme.chrome_palette();
+        guard.editor_theme = self.active_theme.editor_theme();
+        guard.revision = guard.revision.wrapping_add(1);
+    }
+
     pub fn set_theme(&mut self, theme: StudioTheme) {
         self.active_theme = ActiveTheme::Preset(theme);
         self.last_error = None;
+        self.publish_theme_to_link();
     }
 
     pub fn set_custom_theme(&mut self, theme: EditorTheme) {
         self.active_theme = ActiveTheme::Custom(theme);
         self.last_error = None;
+        self.publish_theme_to_link();
     }
 
     pub fn load_theme_text(&mut self, text: &str) -> Result<(), ThemeError> {
@@ -125,6 +218,7 @@ impl ShellAppearanceState {
             Ok(parsed) => {
                 self.active_theme = ActiveTheme::Custom(parsed);
                 self.last_error = None;
+                self.publish_theme_to_link();
                 Ok(())
             }
             Err(err) => {
@@ -141,6 +235,7 @@ impl ShellAppearanceState {
     pub fn reset_theme(&mut self) {
         self.active_theme = ActiveTheme::Preset(StudioTheme::DarkForge);
         self.last_error = None;
+        self.publish_theme_to_link();
     }
 
     pub fn keymap(&self) -> &Keymap {
@@ -274,32 +369,51 @@ impl ShellAppearanceState {
         self.last_error = None;
     }
 
+    pub(crate) fn sync_theme_from_workspace(&mut self, ws_theme: StudioTheme, ws_theme_gen: u64) {
+        if ws_theme != self.synced_workspace_theme
+            || ws_theme_gen != self.synced_workspace_theme_gen
+        {
+            self.active_theme = ActiveTheme::Preset(ws_theme);
+            self.synced_workspace_theme = ws_theme;
+            self.synced_workspace_theme_gen = ws_theme_gen;
+            self.publish_theme_to_link();
+        }
+    }
+
+    pub(crate) fn sync_bindings_from_workspace(&mut self, ws_bindings: &BTreeMap<String, String>) {
+        if ws_bindings != &self.synced_workspace_bindings {
+            self.keymap.bindings = ws_bindings.clone();
+            self.editor_keymap = self
+                .keymap
+                .to_editor_keymap()
+                .unwrap_or_else(|_| build_editor_keymap_lossy(&self.keymap.bindings));
+            self.synced_workspace_bindings = ws_bindings.clone();
+        }
+    }
+
     pub(crate) fn sync_from_workspace(
         &mut self,
         ws_theme: StudioTheme,
+        ws_theme_gen: u64,
         ws_bindings: &BTreeMap<String, String>,
     ) {
-        if ws_theme != self.synced_workspace_theme {
-            self.active_theme = ActiveTheme::Preset(ws_theme);
-            self.synced_workspace_theme = ws_theme;
-        }
-        if ws_bindings != &self.synced_workspace_bindings {
-            self.keymap.bindings = ws_bindings.clone();
-            self.editor_keymap = build_editor_keymap_lossy(&self.keymap.bindings);
-            self.synced_workspace_bindings = ws_bindings.clone();
-        }
+        self.sync_theme_from_workspace(ws_theme, ws_theme_gen);
+        self.sync_bindings_from_workspace(ws_bindings);
     }
 
     pub(crate) fn has_local_keymap_changes(&self) -> bool {
         self.keymap.bindings != self.synced_workspace_bindings
     }
 
-    pub(crate) fn mark_workspace_synced(
+    pub(crate) fn mark_workspace_theme_synced(&mut self, ws_theme: StudioTheme, ws_theme_gen: u64) {
+        self.synced_workspace_theme = ws_theme;
+        self.synced_workspace_theme_gen = ws_theme_gen;
+    }
+
+    pub(crate) fn mark_workspace_bindings_synced(
         &mut self,
-        ws_theme: StudioTheme,
         ws_bindings: &BTreeMap<String, String>,
     ) {
-        self.synced_workspace_theme = ws_theme;
         self.synced_workspace_bindings = ws_bindings.clone();
     }
 }
@@ -314,19 +428,23 @@ impl DesktopStudioApp {
         self.workspace.set_theme(theme);
         self.shell_appearance.set_theme(theme);
         self.shell_appearance
-            .mark_workspace_synced(theme, &self.workspace.keymap.bindings);
+            .mark_workspace_theme_synced(theme, self.workspace.theme_generation);
         self.apply_shell_theme_to_framebuffer();
     }
 
     /// Applies a custom `editor_shell::theme::Theme` directly to shell rendering.
     pub fn set_custom_theme(&mut self, theme: EditorTheme) {
         self.shell_appearance.set_custom_theme(theme);
+        self.shell_appearance
+            .mark_workspace_theme_synced(self.workspace.theme, self.workspace.theme_generation);
         self.apply_shell_theme_to_framebuffer();
     }
 
     /// Parses and applies an `editor_shell::theme` v1 document (`schema=1`).
     pub fn load_theme_text(&mut self, text: &str) -> Result<(), ThemeError> {
         self.shell_appearance.load_theme_text(text)?;
+        self.shell_appearance
+            .mark_workspace_theme_synced(self.workspace.theme, self.workspace.theme_generation);
         self.apply_shell_theme_to_framebuffer();
         Ok(())
     }
@@ -347,7 +465,7 @@ impl DesktopStudioApp {
         let canonical = self.shell_appearance.bind_shortcut(chord, action)?;
         self.workspace.keymap = self.shell_appearance.keymap().clone();
         self.shell_appearance
-            .mark_workspace_synced(self.workspace.theme, &self.workspace.keymap.bindings);
+            .mark_workspace_bindings_synced(&self.workspace.keymap.bindings);
         Ok(canonical)
     }
 
@@ -362,7 +480,7 @@ impl DesktopStudioApp {
         let canonical = self.shell_appearance.rebind_action(action, new_chord)?;
         self.workspace.keymap = self.shell_appearance.keymap().clone();
         self.shell_appearance
-            .mark_workspace_synced(self.workspace.theme, &self.workspace.keymap.bindings);
+            .mark_workspace_bindings_synced(&self.workspace.keymap.bindings);
         Ok(canonical)
     }
 
@@ -377,7 +495,7 @@ impl DesktopStudioApp {
         let canonical = self.shell_appearance.rebind_key(old_chord, new_chord)?;
         self.workspace.keymap = self.shell_appearance.keymap().clone();
         self.shell_appearance
-            .mark_workspace_synced(self.workspace.theme, &self.workspace.keymap.bindings);
+            .mark_workspace_bindings_synced(&self.workspace.keymap.bindings);
         Ok(canonical)
     }
 
@@ -387,7 +505,7 @@ impl DesktopStudioApp {
         let removed = self.shell_appearance.unbind_shortcut(chord)?;
         self.workspace.keymap = self.shell_appearance.keymap().clone();
         self.shell_appearance
-            .mark_workspace_synced(self.workspace.theme, &self.workspace.keymap.bindings);
+            .mark_workspace_bindings_synced(&self.workspace.keymap.bindings);
         Ok(removed)
     }
 
@@ -396,7 +514,7 @@ impl DesktopStudioApp {
         self.shell_appearance.reset_shortcuts();
         self.workspace.keymap = self.shell_appearance.keymap().clone();
         self.shell_appearance
-            .mark_workspace_synced(self.workspace.theme, &self.workspace.keymap.bindings);
+            .mark_workspace_bindings_synced(&self.workspace.keymap.bindings);
     }
 
     /// Resolves `chord` against the active shortcut keymap.
@@ -416,34 +534,40 @@ impl DesktopStudioApp {
     pub fn sync_shell_appearance(&mut self) {
         // 1. Reconcile theme: workspace wins only if externally changed since last sync;
         //    otherwise direct mutations on `self.shell_appearance` propagate outward.
-        if self.workspace.theme != self.shell_appearance.synced_workspace_theme {
+        if self.workspace.theme != self.shell_appearance.synced_workspace_theme
+            || self.workspace.theme_generation != self.shell_appearance.synced_workspace_theme_gen
+        {
             self.shell_appearance
-                .sync_from_workspace(self.workspace.theme, &self.workspace.keymap.bindings);
+                .sync_theme_from_workspace(self.workspace.theme, self.workspace.theme_generation);
         } else if let Some(preset) = self.shell_appearance.preset_theme()
             && preset != self.workspace.theme
         {
             self.workspace.set_theme(preset);
-            self.shell_appearance.synced_workspace_theme = preset;
+            self.shell_appearance
+                .mark_workspace_theme_synced(preset, self.workspace.theme_generation);
         }
 
         // 2. Reconcile keymap: local edits on `self.shell_appearance` push into workspace;
         //    external edits on `self.workspace.keymap` (e.g. script `rebind_key`) pull in.
         if self.shell_appearance.has_local_keymap_changes() {
             self.workspace.keymap = self.shell_appearance.keymap().clone();
-            self.shell_appearance.synced_workspace_bindings =
-                self.workspace.keymap.bindings.clone();
+            self.shell_appearance
+                .mark_workspace_bindings_synced(&self.workspace.keymap.bindings);
         } else if self.workspace.keymap.bindings != self.shell_appearance.synced_workspace_bindings
         {
             self.shell_appearance
-                .sync_from_workspace(self.workspace.theme, &self.workspace.keymap.bindings);
+                .sync_bindings_from_workspace(&self.workspace.keymap.bindings);
         }
 
         self.apply_shell_theme_to_framebuffer();
     }
 
     pub(crate) fn sync_shell_appearance_from_workspace(&mut self) {
-        self.shell_appearance
-            .sync_from_workspace(self.workspace.theme, &self.workspace.keymap.bindings);
+        self.shell_appearance.sync_from_workspace(
+            self.workspace.theme,
+            self.workspace.theme_generation,
+            &self.workspace.keymap.bindings,
+        );
         self.apply_shell_theme_to_framebuffer();
     }
 

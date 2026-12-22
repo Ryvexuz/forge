@@ -108,6 +108,26 @@ fn validate_action(action: &str) -> Result<String, KeymapError> {
     Ok(trimmed.to_string())
 }
 
+fn is_title_case_named_key(raw: &str) -> bool {
+    let mut chars = raw.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    let rest = chars.as_str();
+    !rest.is_empty() && first.is_ascii_uppercase() && rest.chars().all(|c| c.is_ascii_lowercase())
+}
+
+fn format_storage_chord(parsed: &Chord, raw: &str) -> String {
+    let trimmed = raw.trim();
+    if parsed.mods.is_empty()
+        && trimmed.eq_ignore_ascii_case(&parsed.key)
+        && is_title_case_named_key(trimmed)
+    {
+        return trimmed.to_string();
+    }
+    parsed.to_string()
+}
+
 impl Keymap {
     pub fn canonicalize_chord(chord: &str) -> Result<String, KeymapError> {
         Ok(parse_chord(chord)?.to_string())
@@ -154,6 +174,18 @@ impl Keymap {
         }
         self.bindings.insert(canonical.clone(), action);
         Ok(canonical)
+    }
+
+    /// Canonicalises `chord` and binds it to `action`, overwriting any existing binding
+    /// for the same chord while rejecting unparsable chords or invalid action names.
+    pub fn bind_overwrite(&mut self, chord: &str, action: &str) -> Result<String, KeymapError> {
+        let action = validate_action(action)?;
+        let parsed = parse_chord(chord)?;
+        let storage_key = format_storage_chord(&parsed, chord);
+        self.bindings
+            .retain(|k, _| Chord::parse(k).ok().as_ref() != Some(&parsed));
+        self.bindings.insert(storage_key.clone(), action);
+        Ok(storage_key)
     }
 
     /// Rebinds `action` onto `new_chord`, clearing `action`'s prior chord(s).
@@ -307,6 +339,7 @@ impl Default for SharedCoreContext {
 pub struct StudioWorkspace {
     pub active_mode: StudioMode,
     pub theme: StudioTheme,
+    pub(crate) theme_generation: u64,
     pub keymap: Keymap,
     pub context: SharedCoreContext,
     pub panels: BTreeMap<StudioMode, PanelLifecycle>,
@@ -322,6 +355,7 @@ impl Default for StudioWorkspace {
 
 impl StudioWorkspace {
     pub fn new(initial: StudioMode) -> Self {
+        crate::shell_appearance::arm_pending_theme_link();
         let mut panels = BTreeMap::new();
         panels.insert(
             initial,
@@ -334,6 +368,7 @@ impl StudioWorkspace {
         Self {
             active_mode: initial,
             theme: StudioTheme::DarkForge,
+            theme_generation: 0,
             keymap: Keymap::default(),
             context: SharedCoreContext::default(),
             panels,
@@ -368,7 +403,9 @@ impl StudioWorkspace {
     }
 
     pub fn rebind_key(&mut self, key: impl Into<String>, action: impl Into<String>) {
-        self.keymap.bindings.insert(key.into(), action.into());
+        let key = key.into();
+        let action = action.into();
+        let _ = self.keymap.bind_overwrite(&key, &action);
     }
 
     pub fn try_bind_key(&mut self, chord: &str, action: &str) -> Result<String, KeymapError> {
@@ -401,6 +438,7 @@ impl StudioWorkspace {
 
     pub fn set_theme(&mut self, theme: StudioTheme) {
         self.theme = theme;
+        self.theme_generation = self.theme_generation.wrapping_add(1);
     }
 
     pub fn mounted_modes(&self) -> Vec<StudioMode> {
