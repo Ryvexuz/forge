@@ -1,17 +1,95 @@
 //! Window host events: keyboard, pointer, pen and tab input routed to the active
 //! studio.
 
+use std::collections::{BTreeMap, BTreeSet};
+
+use editor_shell::hotkey::Chord;
 use editor_shell::viewport_state::ViewportQualityMode;
 use live_link::level::LevelEntityKind;
 
-use crate::modes_ui::{ModeUiAction, hit_test_mode_ui_in, resolve_scratch_file};
-use crate::studio_shell::StudioId;
+use crate::jobs_panel::JobsPanelTab;
+use crate::modes_ui::{JobsPanelAction, ModeUiAction, hit_test_mode_ui_in, resolve_scratch_file};
+use crate::studio_shell::{Keymap, StudioId};
 use crate::viewport::{VIEWPORT_RECT, hit_test_tab, point_in_viewport};
-use crate::win32_host::HostEvent;
+use crate::win32_host::{HostEvent, HostKey};
 use crate::{
     DesktopStudioApp, PlacementTool, VisBufferSceneSource, ZOOM_MAX, ZOOM_MIN, modes_ui,
-    motor_panel, shell_context,
+    motor_panel, shell_context, verb_registry,
 };
+
+/// Shortcut actions for the shell overlays. The rest are named by
+/// `DesktopStudioApp::dispatch_shortcut_action` and the verb registry.
+const PALETTE_ACTION: &str = "command_palette";
+const JOBS_ACTION: &str = "jobs_panel";
+const RUN_ON_DOCUMENT_ACTION: &str = "run_on_document";
+
+/// What a key press means under the current keymap.
+enum KeyRoute {
+    /// Its built-in meaning.
+    Event(HostEvent),
+    /// A shortcut action the user bound to it.
+    Action(String),
+    /// Nothing, either because it never did anything or because its action
+    /// was moved to another key.
+    Unbound,
+}
+
+impl KeyRoute {
+    fn toggles_overlay(&self) -> bool {
+        match self {
+            Self::Event(ev) => matches!(
+                ev,
+                HostEvent::ToggleCommandPalette | HostEvent::ToggleJobsPanel
+            ),
+            Self::Action(action) => matches!(action.as_str(), PALETTE_ACTION | JOBS_ACTION),
+            Self::Unbound => false,
+        }
+    }
+}
+
+/// The shortcut actions that do the same as a built-in key.
+fn shortcut_actions(ev: HostEvent) -> &'static [&'static str] {
+    match ev {
+        HostEvent::Undo => &["undo"],
+        HostEvent::Redo => &["redo"],
+        // Text entry reports Ctrl+S as a Dev save.
+        HostEvent::SaveProject | HostEvent::DevSaveFile => &["save_workspace", "project_save"],
+        HostEvent::SaveProjectAs => &["project_save_as"],
+        HostEvent::OpenProject => &["project_open"],
+        HostEvent::NewProject => &["project_new"],
+        HostEvent::SaveLevel => &["save_level"],
+        HostEvent::LoadLevel => &["load_level"],
+        HostEvent::TogglePause => &["toggle_pause"],
+        HostEvent::RunPreset => &["run_preset"],
+        HostEvent::ToggleSculptMode => &["toggle_sculpt"],
+        HostEvent::ToggleAdaptive => &["toggle_adaptive"],
+        HostEvent::CycleAdaptiveViz => &["cycle_adaptive_viz"],
+        HostEvent::CyclePlacementTool => &["cycle_placement_tool"],
+        HostEvent::TogglePlaytest => &["toggle_playtest", "play_in_editor"],
+        HostEvent::DeleteSelected => &["delete_selected"],
+        HostEvent::CycleSunAngle => &["cycle_sun_angle"],
+        HostEvent::CycleBiome => &["cycle_biome"],
+        HostEvent::ResetViewportCamera => &["reset_camera"],
+        HostEvent::ToggleCommandPalette => &[PALETTE_ACTION],
+        HostEvent::ToggleJobsPanel => &[JOBS_ACTION],
+        _ => &[],
+    }
+}
+
+fn bound_action<'a>(bindings: &'a BTreeMap<String, String>, chords: &[Chord]) -> Option<&'a str> {
+    bindings
+        .iter()
+        .find(|(text, _)| Chord::parse(text).is_ok_and(|chord| chords.contains(&chord)))
+        .map(|(_, action)| action.as_str())
+}
+
+fn chords_of(bindings: &BTreeMap<String, String>, actions: &[&str]) -> BTreeSet<Chord> {
+    bindings
+        .iter()
+        .filter(|(_, action)| actions.contains(&action.as_str()))
+        .filter_map(|(text, _)| Chord::parse(text).ok())
+        .collect()
+}
 
 impl DesktopStudioApp {
     pub fn record_input_latency_ms(&mut self, ms: f32) {
@@ -22,7 +100,261 @@ impl DesktopStudioApp {
         }
     }
 
+    /// The shortcut bindings in force, whichever side was edited last.
+    pub(crate) fn active_bindings(&self) -> &BTreeMap<String, String> {
+        if self.shell_appearance.has_local_keymap_changes() {
+            self.shell_appearance.bindings()
+        } else {
+            &self.workspace.keymap.bindings
+        }
+    }
+
+    /// Looks `key` up in the keymap. A chord whose binding is unchanged keeps
+    /// its built-in meaning. A changed chord runs its action, and moving an
+    /// action to another chord frees the built-in key that had it.
+    fn route_key(&self, key: HostKey) -> KeyRoute {
+        let defaults = Keymap::default().bindings;
+        let bindings = self.active_bindings();
+        let chords = key.chords();
+        if key.captured && !key.ctrl && !key.alt && chords.iter().any(|c| c.key == "TAB") {
+            // Tab is text to the editor that captured the keyboard.
+            return KeyRoute::Unbound;
+        }
+        let bound = bound_action(bindings, &chords);
+        if let Some(action) = bound
+            && bound_action(&defaults, &chords) != bound
+        {
+            return KeyRoute::Action(action.to_string());
+        }
+        let Some(ev) = key.default_event() else {
+            return KeyRoute::Unbound;
+        };
+        let actions = shortcut_actions(ev);
+        if bound.is_none() && chords_of(bindings, actions) != chords_of(&defaults, actions) {
+            return KeyRoute::Unbound;
+        }
+        KeyRoute::Event(ev)
+    }
+
+    /// The action bound to a plain function key, unless it switches the view.
+    fn function_key_action(&self, n: u8) -> Option<String> {
+        let chord = Chord::parse(&format!("F{n}")).ok()?;
+        bound_action(self.active_bindings(), &[chord])
+            .filter(|action| shell_context::mode_for_shortcut_action(action).is_none())
+            .map(str::to_string)
+    }
+
+    fn key_event(&mut self, key: HostKey) -> Result<bool, String> {
+        if self.project_prompt_active() {
+            // The prompt edits text and never sees a shortcut.
+            if let Some(ev) = key.default_event() {
+                let _ = self.project_event(ev)?;
+            }
+            return Ok(true);
+        }
+        let route = self.route_key(key);
+        if route.toggles_overlay() && key.repeat {
+            return Ok(true);
+        }
+        if self.command_palette.is_open() && !route.toggles_overlay() {
+            let chord = key.chords().into_iter().next();
+            if let Some(chord) = chord.filter(|chord| !(key.repeat && chord.key == "ENTER")) {
+                self.palette_chord(&chord);
+            }
+            return Ok(true);
+        }
+        if self.jobs_panel.is_open() && !route.toggles_overlay() {
+            if !key.ctrl && !key.alt {
+                self.jobs_panel_key(key);
+            }
+            return Ok(true);
+        }
+        match route {
+            KeyRoute::Event(ev) => match self.dispatch_host_event(ev) {
+                Err(message) => {
+                    // Named here because the window only knows a key failed.
+                    let what = match ev {
+                        HostEvent::RunPreset => "Preset failed",
+                        HostEvent::SaveLevel => "Save failed",
+                        HostEvent::PackagePortableGame | HostEvent::ExportAndPlayLevel => {
+                            "Export failed"
+                        }
+                        _ => "Action failed",
+                    };
+                    self.show_ui_error(what, &message);
+                    Ok(true)
+                }
+                handled => handled,
+            },
+            KeyRoute::Action(action) => {
+                // Holding a key repeats undo and redo, and nothing else.
+                if !key.repeat || matches!(action.as_str(), "undo" | "redo") {
+                    self.run_shortcut_action(&action);
+                }
+                Ok(true)
+            }
+            KeyRoute::Unbound => Ok(true),
+        }
+    }
+
+    /// Runs a bound shortcut action or script line. Failures become status text.
+    fn run_shortcut_action(&mut self, action: &str) {
+        let ui_action = match action {
+            PALETTE_ACTION => Some(ModeUiAction::ToggleCommandPalette),
+            JOBS_ACTION => Some(ModeUiAction::JobsPanel(JobsPanelAction::Toggle)),
+            RUN_ON_DOCUMENT_ACTION => Some(ModeUiAction::RunOnDocument),
+            _ => None,
+        };
+        let result = if let Some(ui_action) = ui_action {
+            self.dispatch_ui_action(ui_action)
+        } else {
+            match self.dispatch_shortcut_action(action) {
+                Ok(false) => {
+                    let verb = action.split_whitespace().next().unwrap_or_default();
+                    if verb_registry::find(verb).is_some() {
+                        self.run_command_line(action)
+                    } else {
+                        Err(format!("unknown shortcut action '{action}'"))
+                    }
+                }
+                result => result.map(drop),
+            }
+        };
+        if let Err(message) = result {
+            self.show_ui_error("Shortcut failed", &message);
+        }
+    }
+
+    fn jobs_panel_key(&mut self, key: HostKey) {
+        let Some(chord) = key.chords().into_iter().next() else {
+            return;
+        };
+        match chord.key.as_str() {
+            "TAB" => self.jobs_panel_input('\t'),
+            "UP" => self.jobs_panel_do(JobsPanelAction::SelectPrevious),
+            "DOWN" => self.jobs_panel_do(JobsPanelAction::SelectNext),
+            name if !key.repeat && name.len() == 1 => {
+                name.chars().for_each(|ch| self.jobs_panel_input(ch));
+            }
+            _ => {}
+        }
+    }
+
+    fn jobs_panel_do(&mut self, action: JobsPanelAction) {
+        self.contained_ui_action(ModeUiAction::JobsPanel(action));
+    }
+
+    fn contained_ui_action(&mut self, action: ModeUiAction) {
+        if let Err(message) = self.dispatch_ui_action(action) {
+            self.show_ui_error("Action failed", &message);
+        }
+    }
+
+    fn jobs_panel_input(&mut self, ch: char) {
+        match ch.to_ascii_lowercase() {
+            '\t' => {
+                let next = match self.jobs_panel.active_tab() {
+                    JobsPanelTab::Jobs => JobsPanelAction::ShowArtifacts,
+                    JobsPanelTab::Artifacts => JobsPanelAction::ShowJobs,
+                };
+                self.jobs_panel_do(next);
+            }
+            'r' => self.jobs_panel_do(JobsPanelAction::Refresh),
+            'v' => self.jobs_panel_do(JobsPanelAction::Verify),
+            'c' => self.jobs_panel_do(JobsPanelAction::Cancel),
+            'd' => self.contained_ui_action(ModeUiAction::RunOnDocument),
+            _ => {}
+        }
+    }
+
+    /// Opens, closes and feeds the shell overlays. An open overlay takes every
+    /// event, so nothing reaches the studio behind it.
+    fn overlay_event(&mut self, ev: HostEvent) -> bool {
+        match ev {
+            HostEvent::Close => return false,
+            HostEvent::ToggleCommandPalette => {
+                self.contained_ui_action(ModeUiAction::ToggleCommandPalette);
+            }
+            HostEvent::ToggleJobsPanel => self.jobs_panel_do(JobsPanelAction::Toggle),
+            HostEvent::FunctionKey(n) if self.overlay_open() => {
+                // The key that opened an overlay also closes it.
+                if let Some(action) = self
+                    .function_key_action(n)
+                    .filter(|action| matches!(action.as_str(), PALETTE_ACTION | JOBS_ACTION))
+                {
+                    self.run_shortcut_action(&action);
+                }
+            }
+            _ if self.command_palette.is_open() => self.palette_event(ev),
+            _ if self.jobs_panel.is_open() => self.jobs_panel_event(ev),
+            _ => return false,
+        }
+        true
+    }
+
+    fn palette_event(&mut self, ev: HostEvent) {
+        match ev {
+            HostEvent::TextChar(ch) => {
+                self.command_palette.type_text(ch.encode_utf8(&mut [0; 4]));
+            }
+            HostEvent::TextEnter => self.palette_key("Enter"),
+            HostEvent::TextEscape => self.palette_key("Escape"),
+            HostEvent::TextBackspace => self.palette_key("Backspace"),
+            HostEvent::TextCursorMove(delta) => self.palette_key(match delta {
+                ..=-10 => "PageUp",
+                -9..=0 => "Up",
+                1..=9 => "Down",
+                10.. => "PageDown",
+            }),
+            HostEvent::ViewportPointerDown {
+                x,
+                y,
+                right_button: false,
+                ..
+            } => {
+                if let Some(row) = modes_ui::hit_test_palette_row(&self.command_palette, x, y) {
+                    self.select_palette_row(row);
+                    self.palette_key("Enter");
+                } else if !modes_ui::overlay_contains(x, y) {
+                    self.command_palette.close();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn jobs_panel_event(&mut self, ev: HostEvent) {
+        match ev {
+            HostEvent::TextEscape => self.jobs_panel.close(),
+            HostEvent::TextChar(ch) => self.jobs_panel_input(ch),
+            HostEvent::TextCursorMove(delta) => self.jobs_panel_do(if delta < 0 {
+                JobsPanelAction::SelectPrevious
+            } else {
+                JobsPanelAction::SelectNext
+            }),
+            HostEvent::ViewportPointerDown {
+                x,
+                y,
+                right_button: false,
+                ..
+            } => {
+                if let Some(action) =
+                    modes_ui::hit_test_jobs_panel(&self.jobs_panel, self.active_studio, x, y)
+                {
+                    self.contained_ui_action(action);
+                } else if !modes_ui::overlay_contains(x, y) {
+                    self.jobs_panel.close();
+                }
+            }
+            _ => {}
+        }
+    }
+
     pub fn handle_click(&mut self, x: i32, y: i32) -> Option<StudioId> {
+        // A pen tap arrives here before the open prompt or overlay sees it.
+        if self.overlay_open() || self.project_prompt_active() {
+            return None;
+        }
         if (self.showing_cut()
             || self.showing_notebook()
             || self.showing_habit()
@@ -44,8 +376,14 @@ impl DesktopStudioApp {
 
     /// Processes a single window host event. Returns `Ok(false)` when close is requested.
     pub(crate) fn dispatch_host_event(&mut self, ev: HostEvent) -> Result<bool, String> {
+        if let HostEvent::Key(key) = ev {
+            return self.key_event(key);
+        }
         if let Some(keep_running) = self.project_event(ev)? {
             return Ok(keep_running);
+        }
+        if self.overlay_event(ev) {
+            return Ok(true);
         }
         if self.showing_material() && self.material_event(ev) {
             return Ok(true);
@@ -149,6 +487,9 @@ impl DesktopStudioApp {
         }
         match ev {
             HostEvent::Pen(_) | HostEvent::PointerCancel => unreachable!("routed by pen_input"),
+            HostEvent::Key(_) | HostEvent::ToggleCommandPalette | HostEvent::ToggleJobsPanel => {
+                unreachable!("routed above")
+            }
             HostEvent::Close => return Ok(false),
             HostEvent::ViewportPointerDrag { .. }
             | HostEvent::ViewportPointerDown {
@@ -189,7 +530,10 @@ impl DesktopStudioApp {
             {
                 return Ok(true);
             }
-            HostEvent::FunctionKey(n) => self.function_key(n),
+            HostEvent::FunctionKey(n) => match self.function_key_action(n) {
+                Some(action) => self.run_shortcut_action(&action),
+                None => self.function_key(n),
+            },
             HostEvent::SelectStudio(studio) => {
                 self.select_studio(studio);
             }
@@ -203,6 +547,16 @@ impl DesktopStudioApp {
                 shift,
             } => {
                 self.drag_entity_undo_pushed = false;
+                // Shift+click on a file button asks for the path.
+                if shift
+                    && !right_button
+                    && let Some(kind) =
+                        hit_test_mode_ui_in(self.mode_ui_frame(), self.active_studio, x, y, false)
+                            .and_then(modes_ui::path_request_for)
+                {
+                    self.dispatch_ui_action(ModeUiAction::RequestPath(kind))?;
+                    return Ok(true);
+                }
                 if !right_button && self.click_mode_ui(x, y)? {
                     self.pointer.painting = self.active_studio == StudioId::ImageTexture
                         && self

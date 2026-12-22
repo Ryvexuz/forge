@@ -15,6 +15,11 @@
 //! `model.inspect` and `model.tx` `status` need `read_only`; `model.eval`, mutating `model.tx`
 //! ops and `model.export` need `scene_mutate` and cost one command. Model files are written only
 //! under `--out/agent-model/`.
+//!
+//! `studio.open_project`, `studio.save_project`, `studio.run_verb` and `studio.run_workflow`
+//! ([`crate::agent_studio_tools`]) drive one studio session. Their scopes come from the script
+//! verb registry, a verb that is not registered is denied, and a workflow is authorized step
+//! by step before the first step runs. Verbs that are not read-only cost one command each.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, Read, Write};
@@ -30,8 +35,10 @@ use agent_api::{
 };
 
 use crate::agent_model_bridge::{self, AgentModelBridge};
+use crate::agent_studio_tools::{self, StudioCall, StudioError, StudioTools};
 use crate::capability_pipeline::CapabilityPipeline;
 use crate::habit_editor::brief;
+use crate::verb_registry::VerbSpec;
 
 /// JSON-RPC server error: the call was refused by scope or deny-list policy.
 pub const POLICY_DENIED: i64 = -32001;
@@ -68,7 +75,7 @@ impl Default for AgentGrant {
     }
 }
 
-pub const USAGE: &str = "Usage: broadsword-studio --agent [--mcp] [--grant <scope>[,<scope>...]] [--out <dir>] [--max-commands <n>] [--max-entities <n>] [--deny <tool-or-capability>]... [--model-tools]\nScopes: read_only (default), scene_mutate, compute, destructive. Reads JSON-RPC 2.0 lines on stdin and answers on stdout. No network listener. --model-tools adds model.eval, model.inspect, model.tx and model.export (agent modeling surface).";
+pub const USAGE: &str = "Usage: broadsword-studio --agent [--mcp] [--grant <scope>[,<scope>...]] [--out <dir>] [--max-commands <n>] [--max-entities <n>] [--deny <tool-or-capability>]... [--model-tools]\nScopes: read_only (default), scene_mutate, compute, destructive. Reads JSON-RPC 2.0 lines on stdin and answers on stdout. No network listener. --model-tools adds model.eval, model.inspect, model.tx and model.export (agent modeling surface). studio.run_verb takes its scope from the script verb registry: view, edit and file verbs need scene_mutate and --out; verbs that reach networks, devices or plugins need destructive.";
 
 /// Parses the flags that follow `--agent`. Returns the grant and whether MCP framing is on.
 pub fn parse_agent_args(args: &[String]) -> Result<(AgentGrant, bool), String> {
@@ -137,6 +144,16 @@ fn denied(message: impl Into<String>) -> Refusal {
 
 fn invalid(message: impl Into<String>) -> Refusal {
     Refusal::Rpc(INVALID_PARAMS, message.into(), "invalid_params")
+}
+
+impl From<StudioError> for Refusal {
+    fn from(error: StudioError) -> Self {
+        match error {
+            StudioError::Invalid(message) => invalid(message),
+            StudioError::Denied(message) => denied(message),
+            StudioError::Failed(message) => Self::Tool(message),
+        }
+    }
 }
 
 fn tool_specs() -> Vec<(&'static str, &'static str, JsonValue)> {
@@ -238,6 +255,7 @@ pub struct AgentStdioServer {
     pipeline: CapabilityPipeline,
     session: AgentSession,
     model: Option<AgentModelBridge>,
+    studio: StudioTools,
 }
 
 /// Skips input up to and including the next `\n` (or EOF) without buffering it: memory
@@ -267,6 +285,7 @@ impl AgentStdioServer {
         let model = grant
             .model_tools
             .then(|| AgentModelBridge::new(grant.scopes.clone(), grant.out_dir.as_deref()));
+        let studio = StudioTools::new(grant.out_dir.as_deref());
         Self {
             grant,
             mcp,
@@ -275,6 +294,7 @@ impl AgentStdioServer {
             pipeline: CapabilityPipeline::new(),
             session,
             model,
+            studio,
         }
     }
 
@@ -470,6 +490,7 @@ impl AgentStdioServer {
     fn tools_list(&self) -> JsonValue {
         let mut tools: Vec<JsonValue> = tool_specs()
             .into_iter()
+            .chain(agent_studio_tools::tool_specs())
             .map(|(name, description, schema)| {
                 json_obj(vec![
                     ("name", JsonValue::String(name.into())),
@@ -698,6 +719,9 @@ impl AgentStdioServer {
                 self.commands_used += 1;
                 Ok(value)
             }
+            studio if agent_studio_tools::is_studio_tool(studio) => {
+                self.call_studio_tool(studio, args)
+            }
             model if self.model.is_some() && agent_model_bridge::is_model_tool(model) => {
                 self.call_model_tool(model, args)
             }
@@ -707,6 +731,27 @@ impl AgentStdioServer {
                 "method_not_found",
             )),
         }
+    }
+
+    /// The scope and deny-list check for one registered verb.
+    fn authorize_verb(&self, tool: &str, spec: &VerbSpec, cost: usize) -> Result<(), Refusal> {
+        let mut names = vec![tool];
+        names.extend(agent_studio_tools::policy_names(spec));
+        self.authorize(&names, agent_studio_tools::required_scope(spec), cost)
+    }
+
+    /// `studio.*` project and script tools. The verb is authorized before its arguments touch
+    /// the disk, and every step of a workflow before the first one runs.
+    fn call_studio_tool(&mut self, name: &str, args: &JsonValue) -> Result<JsonValue, Refusal> {
+        let call = StudioCall::parse(name, args)?;
+        self.authorize_verb(name, call.spec(), agent_studio_tools::cost(call.spec()))?;
+        let plan = self.studio.plan(call)?;
+        for spec in plan.specs() {
+            self.authorize_verb(name, spec, plan.cost())?;
+        }
+        let (charged, result) = self.studio.run(&plan);
+        self.commands_used += charged;
+        Ok(result?)
     }
 
     /// `model.*`: the shared policy gate, then the agent modeling session. Read-only calls are
@@ -950,7 +995,11 @@ mod tests {
                 TOOL_CAPABILITIES,
                 TOOL_BUILD_LEVEL,
                 TOOL_PLAYTEST,
-                TOOL_INVOKE
+                TOOL_INVOKE,
+                agent_studio_tools::TOOL_OPEN_PROJECT,
+                agent_studio_tools::TOOL_SAVE_PROJECT,
+                agent_studio_tools::TOOL_RUN_VERB,
+                agent_studio_tools::TOOL_RUN_WORKFLOW,
             ]
         );
         assert_eq!(
@@ -1116,6 +1165,10 @@ mod tests {
                 TOOL_BUILD_LEVEL,
                 TOOL_PLAYTEST,
                 TOOL_INVOKE,
+                agent_studio_tools::TOOL_OPEN_PROJECT,
+                agent_studio_tools::TOOL_SAVE_PROJECT,
+                agent_studio_tools::TOOL_RUN_VERB,
+                agent_studio_tools::TOOL_RUN_WORKFLOW,
                 "model.eval",
                 "model.inspect",
                 "model.tx",

@@ -3,6 +3,9 @@
 
 use std::path::{Path, PathBuf};
 
+use crate::command_palette::CommandPaletteState;
+use crate::jobs_panel::{JobStatus, JobsPanelState, JobsPanelTab};
+use crate::path_requests::PathRequestKind;
 use crate::studio_shell::{AudioPatternState, StudioId, StudioInteractiveState};
 use timeline::time::TICKS_PER_SECOND;
 use timeline::view::TimelineView;
@@ -29,6 +32,13 @@ impl UiRect {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum ModeUiAction {
+    // Shell, available over every studio
+    ToggleCommandPalette,
+    JobsPanel(JobsPanelAction),
+    /// Open the typed path prompt with a suggested path.
+    RequestPath(PathRequestKind),
+    /// Run the live verb of the open document.
+    RunOnDocument,
     ModelCommand(&'static str),
     DccStageScrubNext,
     DccStageToggleFootIk,
@@ -52,8 +62,14 @@ pub enum ModeUiAction {
     GeoPackageGame,
     GeoImportRealDem,
     // Image
-    ImagePaintStart { u: f32, v: f32 },
-    ImagePaintDrag { u: f32, v: f32 },
+    ImagePaintStart {
+        u: f32,
+        v: f32,
+    },
+    ImagePaintDrag {
+        u: f32,
+        v: f32,
+    },
     ImageCycleColor,
     ImageUndo,
     ImageRedo,
@@ -112,7 +128,10 @@ pub enum ModeUiAction {
     AudioAdjustSelectedGain(f32),
     AudioCycleMasterFx,
     AudioToggleStereo,
-    AudioToggleStep { track: usize, step: usize },
+    AudioToggleStep {
+        track: usize,
+        step: usize,
+    },
     AudioPublishWav,
     // Media
     MediaOpenCut,
@@ -134,7 +153,10 @@ pub enum ModeUiAction {
     // Eda
     EdaProject(&'static str),
     EdaToggleLayer,
-    EdaToggleCell { gx: usize, gy: usize },
+    EdaToggleCell {
+        gx: usize,
+        gy: usize,
+    },
     EdaRunDrc,
     EdaClearTraces,
     EdaExportGerber,
@@ -149,6 +171,24 @@ pub enum ModeUiAction {
     SimAdjustLoad(f32),
     SimAdjustStiffness(f32),
     SimSolveAndPublish,
+}
+
+/// Controls of the jobs and artifacts panel.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum JobsPanelAction {
+    Toggle,
+    ShowJobs,
+    ShowArtifacts,
+    /// Read the job list and the artifact files again.
+    Refresh,
+    /// Hash every artifact file and compare it with the project's index.
+    Verify,
+    /// Ask the selected job to stop.
+    Cancel,
+    SelectPrevious,
+    SelectNext,
+    /// Select a row by its index in the active tab.
+    SelectRow(usize),
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -181,7 +221,11 @@ pub const MODE_PANEL_RECT: UiRect = UiRect::new(24, 136, 294, 208);
 
 const MODEL_CONTROLS: [(UiRect, &str, &str); 8] = [
     (UiRect::new(32, 148, 134, 24), "NEW BUILDING", "model_new"),
-    (UiRect::new(176, 148, 134, 24), "SUBDIVIDE", "model_subdivide 1"),
+    (
+        UiRect::new(176, 148, 134, 24),
+        "SUBDIVIDE",
+        "model_subdivide 1",
+    ),
     (UiRect::new(32, 180, 134, 24), "UNDO", "model_undo"),
     (UiRect::new(176, 180, 134, 24), "REDO", "model_redo"),
     (UiRect::new(32, 212, 134, 24), "SHOW MODEL", "model_show"),
@@ -286,7 +330,12 @@ pub const AUDIO_PAD_PITCH_X: i32 = 16;
 pub const AUDIO_PAD_PITCH_Y: i32 = 18;
 
 pub const fn audio_track_mute_rect(track: usize) -> UiRect {
-    UiRect::new(28, AUDIO_GRID_Y0 + track as i32 * AUDIO_PAD_PITCH_Y, 15, AUDIO_PAD_H)
+    UiRect::new(
+        28,
+        AUDIO_GRID_Y0 + track as i32 * AUDIO_PAD_PITCH_Y,
+        15,
+        AUDIO_PAD_H,
+    )
 }
 
 // Media rects
@@ -303,13 +352,29 @@ pub const MEDIA_GAIN_INC_BTN: UiRect = UiRect::new(284, 170, 26, 20);
 pub const MEDIA_TIMELINE_RECT: UiRect = UiRect::new(32, 198, 278, 78);
 
 // Eda rects
-const EDA_CONTROLS: [(UiRect, &str, &str);6] = [
-    (UiRect::new(32,352,134,24),"QUICK SAVE","eda_save"),
-    (UiRect::new(176,352,134,24),"QUICK OPEN","eda_open"),
-    (UiRect::new(32,396,134,24),"VCC TOP","eda_route vcc top"),
-    (UiRect::new(176,396,134,24),"VCC BOTTOM","eda_route vcc bottom"),
-    (UiRect::new(32,426,134,24),"GND TOP","eda_route gnd top"),
-    (UiRect::new(176,426,134,24),"GND BOTTOM","eda_route gnd bottom"),
+const EDA_CONTROLS: [(UiRect, &str, &str); 6] = [
+    (UiRect::new(32, 352, 134, 24), "QUICK SAVE", "eda_save"),
+    (UiRect::new(176, 352, 134, 24), "QUICK OPEN", "eda_open"),
+    (
+        UiRect::new(32, 396, 134, 24),
+        "VCC TOP",
+        "eda_route vcc top",
+    ),
+    (
+        UiRect::new(176, 396, 134, 24),
+        "VCC BOTTOM",
+        "eda_route vcc bottom",
+    ),
+    (
+        UiRect::new(32, 426, 134, 24),
+        "GND TOP",
+        "eda_route gnd top",
+    ),
+    (
+        UiRect::new(176, 426, 134, 24),
+        "GND BOTTOM",
+        "eda_route gnd bottom",
+    ),
 ];
 pub const EDA_LAYER_BTN: UiRect = UiRect::new(32, 142, 74, 20);
 pub const EDA_DRC_BTN: UiRect = UiRect::new(112, 142, 52, 20);
@@ -534,12 +599,7 @@ pub const fn has_interactive_panel(studio: StudioId) -> bool {
     )
 }
 
-pub fn hit_test_mode_ui(
-    studio: StudioId,
-    x: i32,
-    y: i32,
-    is_drag: bool,
-) -> Option<ModeUiAction> {
+pub fn hit_test_mode_ui(studio: StudioId, x: i32, y: i32, is_drag: bool) -> Option<ModeUiAction> {
     hit_test_mode_ui_in(ModeUiFrame::REFERENCE, studio, x, y, is_drag)
 }
 
@@ -554,7 +614,11 @@ pub fn hit_test_mode_ui_in(
     match studio {
         StudioId::Dcc if !is_drag => MODEL_CONTROLS
             .iter()
-            .find_map(|(rect, _, cmd)| f.rect(*rect).contains(x, y).then_some(ModeUiAction::ModelCommand(cmd)))
+            .find_map(|(rect, _, cmd)| {
+                f.rect(*rect)
+                    .contains(x, y)
+                    .then_some(ModeUiAction::ModelCommand(cmd))
+            })
             .or_else(|| {
                 if f.rect(DCC_STAGE_SCRUB_BTN).contains(x, y) {
                     Some(ModeUiAction::DccStageScrubNext)
@@ -758,7 +822,10 @@ pub fn hit_test_mode_ui_in(
             }
         }
         StudioId::Eda if !is_drag => {
-            if let Some((_,_,cmd)) = EDA_CONTROLS.iter().find(|(r, _, _)| f.rect(*r).contains(x, y)) {
+            if let Some((_, _, cmd)) = EDA_CONTROLS
+                .iter()
+                .find(|(r, _, _)| f.rect(*r).contains(x, y))
+            {
                 Some(ModeUiAction::EdaProject(cmd))
             } else if f.rect(EDA_LAYER_BTN).contains(x, y) {
                 Some(ModeUiAction::EdaToggleLayer)
@@ -810,7 +877,9 @@ pub fn hit_test_mode_ui_in(
             if f.rect(AUDIO_OPEN_MIX).contains(x, y) {
                 Some(ModeUiAction::AudioOpenMix)
             } else if f.rect(AUDIO_DAW_V2_BTN).contains(x, y) {
-                Some(ModeUiAction::AudioDaw(crate::daw_workspace::DawAction::Open))
+                Some(ModeUiAction::AudioDaw(
+                    crate::daw_workspace::DawAction::Open,
+                ))
             } else if f.rect(AUDIO_PLAY_BTN).contains(x, y) {
                 Some(ModeUiAction::AudioTogglePlay)
             } else if f.rect(AUDIO_BPM_DEC_BTN).contains(x, y) {
@@ -847,11 +916,7 @@ pub fn hit_test_mode_ui_in(
     }
 }
 
-pub fn render_mode_panel(
-    fb: &mut StudioFramebuffer,
-    view: &ModePanelView<'_>,
-    accent: u32,
-) {
+pub fn render_mode_panel(fb: &mut StudioFramebuffer, view: &ModePanelView<'_>, accent: u32) {
     let px = 12;
     let cy = 124;
 
@@ -903,7 +968,13 @@ pub fn render_mode_panel(
                 ik_on,
             );
             draw_button(fb, DCC_STAGE_USD_BTN, "USD INSP", rgb(118, 204, 244), true);
-            draw_button(fb, DCC_STAGE_LOOKDEV_BTN, "LOOKDEV", rgb(232, 186, 86), true);
+            draw_button(
+                fb,
+                DCC_STAGE_LOOKDEV_BTN,
+                "LOOKDEV",
+                rgb(232, 186, 86),
+                true,
+            );
             fb.draw_text(
                 32,
                 300,
@@ -1062,7 +1133,10 @@ fn render_geo_panel(fb: &mut StudioFramebuffer, view: &ModePanelView<'_>, accent
         32,
         300,
         1,
-        &format!("SCULPT STAMPS: {} | SEED: {}", view.sculpt_stamp_count, geo.seed),
+        &format!(
+            "SCULPT STAMPS: {} | SEED: {}",
+            view.sculpt_stamp_count, geo.seed
+        ),
         rgb(186, 200, 222),
     );
     fb.draw_text(
@@ -1152,7 +1226,13 @@ fn render_image_panel(fb: &mut StudioFramebuffer, view: &ModePanelView<'_>, acce
     if view.game_visible {
         draw_button(fb, crate::habit_editor::ENTRY, "LEVEL EDITOR", accent, true);
     } else {
-        draw_button(fb, crate::material_panel::ENTRY, "MATERIAL GRAPH", accent, true);
+        draw_button(
+            fb,
+            crate::material_panel::ENTRY,
+            "MATERIAL GRAPH",
+            accent,
+            true,
+        );
         fb.draw_text(
             145,
             278,
@@ -1161,7 +1241,13 @@ fn render_image_panel(fb: &mut StudioFramebuffer, view: &ModePanelView<'_>, acce
             rgb(220, 228, 244),
         );
     }
-    draw_button(fb, IMG_GAME_PREVIEW_BTN, "GAME VIEW", rgb(108, 224, 192), view.game_visible);
+    draw_button(
+        fb,
+        IMG_GAME_PREVIEW_BTN,
+        "GAME VIEW",
+        rgb(108, 224, 192),
+        view.game_visible,
+    );
     draw_button(
         fb,
         IMG_NODE_SOLID_BTN,
@@ -1246,7 +1332,13 @@ fn render_dev_panel(fb: &mut StudioFramebuffer, view: &ModePanelView<'_>, accent
         rgb(200, 216, 238),
     );
     draw_button(fb, DEV_SYM_NEXT_BTN, "SYM", rgb(156, 210, 250), true);
-    draw_button(fb, DEV_JMP_ERR_BTN, "JMP", rgb(242, 140, 108), !dev.last_output_lines.is_empty());
+    draw_button(
+        fb,
+        DEV_JMP_ERR_BTN,
+        "JMP",
+        rgb(242, 140, 108),
+        !dev.last_output_lines.is_empty(),
+    );
     draw_button(fb, DEV_FILE_PREV_BTN, "<", accent, false);
     draw_button(fb, DEV_FILE_NEXT_BTN, ">", accent, false);
 
@@ -1289,7 +1381,13 @@ fn render_dev_panel(fb: &mut StudioFramebuffer, view: &ModePanelView<'_>, accent
     fb.stroke_rounded_rect(32, 214, 278, 104, 4, box_border);
     if dev.show_output {
         if dev.last_output_lines.is_empty() {
-            fb.draw_text(40, 224, 1, "Run [CHK] or [TEST] to view output", rgb(156, 170, 194));
+            fb.draw_text(
+                40,
+                224,
+                1,
+                "Run [CHK] or [TEST] to view output",
+                rgb(156, 170, 194),
+            );
         } else {
             fb.draw_text(
                 36,
@@ -1310,7 +1408,13 @@ fn render_dev_panel(fb: &mut StudioFramebuffer, view: &ModePanelView<'_>, accent
             }
         }
     } else if dev.preview_lines.is_empty() {
-        fb.draw_text(40, 224, 1, "Press [SCAN] to browse forge", rgb(156, 170, 194));
+        fb.draw_text(
+            40,
+            224,
+            1,
+            "Press [SCAN] to browse forge",
+            rgb(156, 170, 194),
+        );
     } else {
         // Line-number gutter divider inside code view
         fb.fill_rect(57, 215, 1, 102, rgb(42, 52, 70));
@@ -1328,7 +1432,12 @@ fn render_dev_panel(fb: &mut StudioFramebuffer, view: &ModePanelView<'_>, accent
                 while split > 0 && !line.is_char_boundary(split) {
                     split -= 1;
                 }
-                format!("{prefix}{:>2} {}|{}", abs_line + 1, &line[..split], &line[split..])
+                format!(
+                    "{prefix}{:>2} {}|{}",
+                    abs_line + 1,
+                    &line[..split],
+                    &line[split..]
+                )
             } else {
                 format!("{prefix}{:>2} {line}", abs_line + 1)
             };
@@ -1362,7 +1471,13 @@ fn render_dev_panel(fb: &mut StudioFramebuffer, view: &ModePanelView<'_>, accent
         return;
     }
     if !dev.can_edit() && !dev.preview_lines.is_empty() && !dev.show_output {
-        fb.draw_text(32, 326, 1, "READ ONLY - incomplete source", rgb(245, 196, 92));
+        fb.draw_text(
+            32,
+            326,
+            1,
+            "READ ONLY - incomplete source",
+            rgb(245, 196, 92),
+        );
         return;
     }
     let check_lbl = match dev.last_exit_code {
@@ -1370,7 +1485,11 @@ fn render_dev_panel(fb: &mut StudioFramebuffer, view: &ModePanelView<'_>, accent
         Some(c) => format!("EXIT {c} | {}:{}", dev.cursor_line + 1, dev.cursor_col + 1),
         None => format!(
             "{} | {}:{}",
-            if dev.editing { "EDIT (CTRL+S/F)" } else { "IDLE" },
+            if dev.editing {
+                "EDIT (CTRL+S/F)"
+            } else {
+                "IDLE"
+            },
             dev.cursor_line + 1,
             dev.cursor_col + 1
         ),
@@ -1415,14 +1534,22 @@ fn render_audio_panel(fb: &mut StudioFramebuffer, view: &ModePanelView<'_>, acce
             mute_rect.w,
             mute_rect.h,
             2,
-            if muted { rgb(172, 56, 56) } else { rgb(42, 52, 70) },
+            if muted {
+                rgb(172, 56, 56)
+            } else {
+                rgb(42, 52, 70)
+            },
         );
         fb.draw_text(
             32,
             py + 4,
             1,
             if muted { "M" } else { lbl },
-            if muted { rgb(252, 180, 180) } else { rgb(184, 198, 222) },
+            if muted {
+                rgb(252, 180, 180)
+            } else {
+                rgb(184, 198, 222)
+            },
         );
         for step in 0..16 {
             let px = AUDIO_GRID_X0 + step as i32 * AUDIO_PAD_PITCH_X;
@@ -1471,7 +1598,11 @@ fn render_audio_panel(fb: &mut StudioFramebuffer, view: &ModePanelView<'_>, acce
     draw_button(
         fb,
         AUDIO_STEREO_BTN,
-        if audio.stereo_export { "STEREO" } else { "MONO" },
+        if audio.stereo_export {
+            "STEREO"
+        } else {
+            "MONO"
+        },
         rgb(96, 224, 168),
         audio.stereo_export,
     );
@@ -1530,7 +1661,10 @@ fn render_media_panel(fb: &mut StudioFramebuffer, view: &ModePanelView<'_>, acce
     draw_button(fb, MEDIA_MP4_BTN, "MP4", rgb(245, 168, 72), true);
 
     let sel = media.clips.get(media.selected_clip_idx);
-    let len_lbl = sel.map_or_else(|| "LEN:--".to_string(), |c| format!("LEN:{:.1}S", c.duration_sec));
+    let len_lbl = sel.map_or_else(
+        || "LEN:--".to_string(),
+        |c| format!("LEN:{:.1}S", c.duration_sec),
+    );
     let db_lbl = sel.map_or_else(|| "DB:--".to_string(), |c| format!("DB:{:+.0}", c.gain_db));
     fb.draw_text(32, 176, 1, &len_lbl, rgb(228, 236, 248));
     draw_button(fb, MEDIA_TRIM_DEC_BTN, "-", accent, false);
@@ -1578,7 +1712,8 @@ fn render_media_panel(fb: &mut StudioFramebuffer, view: &ModePanelView<'_>, acce
             let cx = clip_x0 + ((start_s / total_t) * clip_w_total as f32).round() as i32;
             let cw = (((dur_s / total_t) * clip_w_total as f32).round() as i32)
                 .clamp(8, (clip_x0 + clip_w_total - cx).max(8));
-            let is_sel = t_idx == 2 && c_idx == (media.selected_clip_idx % track.clips.len().max(1));
+            let is_sel =
+                t_idx == 2 && c_idx == (media.selected_clip_idx % track.clips.len().max(1));
             fb.fill_rounded_rect(cx, track_y, cw.saturating_sub(2).max(6), 20, 3, base_col);
             if is_sel {
                 fb.stroke_rounded_rect(
@@ -1590,7 +1725,13 @@ fn render_media_panel(fb: &mut StudioFramebuffer, view: &ModePanelView<'_>, acce
                     rgb(248, 240, 168),
                 );
             }
-            fb.draw_text(cx + 4, track_y + 6, 1, &truncate(&clip.name, 7), rgb(16, 20, 28));
+            fb.draw_text(
+                cx + 4,
+                track_y + 6,
+                1,
+                &truncate(&clip.name, 7),
+                rgb(16, 20, 28),
+            );
         }
         for chan in &track.channels {
             for key in &chan.keys {
@@ -1611,7 +1752,13 @@ fn render_media_panel(fb: &mut StudioFramebuffer, view: &ModePanelView<'_>, acce
         + ((ph_secs / total_t) * clip_w_total as f32)
             .round()
             .clamp(0.0, (clip_w_total - 2) as f32) as i32;
-    fb.fill_rect(ph_x, MEDIA_TIMELINE_RECT.y + 2, 2, MEDIA_TIMELINE_RECT.h - 4, rgb(252, 244, 164));
+    fb.fill_rect(
+        ph_x,
+        MEDIA_TIMELINE_RECT.y + 2,
+        2,
+        MEDIA_TIMELINE_RECT.h - 4,
+        rgb(252, 244, 164),
+    );
 
     let sel_name = sel.map_or("<none>", |c| c.name.as_str());
     fb.draw_text(
@@ -1660,20 +1807,24 @@ fn render_media_panel(fb: &mut StudioFramebuffer, view: &ModePanelView<'_>, acce
 fn render_eda_panel(fb: &mut StudioFramebuffer, view: &ModePanelView<'_>, accent: u32) {
     let eda = &view.interactive.eda;
     if crate::eda_project::validate(eda).is_err() {
-        fb.draw_text(32,148,1,"Invalid continuity board",accent);
+        fb.draw_text(32, 148, 1, "Invalid continuity board", accent);
         return;
     }
-    for (rect,label,_) in EDA_CONTROLS {
-        draw_button(fb,rect,label,accent,false);
+    for (rect, label, _) in EDA_CONTROLS {
+        draw_button(fb, rect, label, accent, false);
     }
-    fb.draw_text(32,382,1,"REPLACE DIRECT ROUTE",accent);
-    fb.draw_text(32,470,1,"Editor grid   +Y down",accent);
-    fb.draw_text(32,490,1,"VCC row 2    GND row 7",accent);
-    fb.draw_text(32,510,1,"Review only / fabrication pending",accent);
+    fb.draw_text(32, 382, 1, "REPLACE DIRECT ROUTE", accent);
+    fb.draw_text(32, 470, 1, "Editor grid   +Y down", accent);
+    fb.draw_text(32, 490, 1, "VCC row 2    GND row 7", accent);
+    fb.draw_text(32, 510, 1, "Review only / fabrication pending", accent);
     draw_button(
         fb,
         EDA_LAYER_BTN,
-        if eda.active_layer == 0 { "LYR:TOP" } else { "LYR:BOT" },
+        if eda.active_layer == 0 {
+            "LYR:TOP"
+        } else {
+            "LYR:BOT"
+        },
         accent,
         eda.active_layer == 0,
     );
@@ -1734,7 +1885,11 @@ fn render_eda_panel(fb: &mut StudioFramebuffer, view: &ModePanelView<'_>, accent
         32,
         324,
         1,
-        &format!("GBR+DRL: {} B | {}", eda.last_gerber_bytes, truncate(view.mode_status, 22)),
+        &format!(
+            "GBR+DRL: {} B | {}",
+            eda.last_gerber_bytes,
+            truncate(view.mode_status, 22)
+        ),
         rgb(186, 212, 232),
     );
 }
@@ -1763,7 +1918,11 @@ fn render_sim_panel(fb: &mut StudioFramebuffer, view: &ModePanelView<'_>, accent
         rgb(208, 220, 240),
     );
     if sim.preset_idx == 1 {
-        let label = if sim.supported_strip { "L/4 STRIP" } else { "LINE" };
+        let label = if sim.supported_strip {
+            "L/4 STRIP"
+        } else {
+            "LINE"
+        };
         draw_button(fb, SIM_FOOTPRINT_BTN, label, accent, sim.supported_strip);
     }
     draw_button(fb, SIM_LOAD_DEC_BTN, "-", accent, false);
@@ -1793,22 +1952,33 @@ fn render_sim_panel(fb: &mut StudioFramebuffer, view: &ModePanelView<'_>, accent
     fb.fill_rounded_rect(32, 252, 278, 52, 4, rgb(18, 22, 30));
     fb.stroke_rounded_rect(32, 252, 278, 52, 4, rgb(48, 60, 80));
     if sim.relative_stress.is_some() {
-        fb.draw_text(40, 254, 1, "HEIGHT Y DISP   COLOR RELATIVE STRESS", rgb(174, 196, 224));
+        fb.draw_text(
+            40,
+            254,
+            1,
+            "HEIGHT Y DISP   COLOR RELATIVE STRESS",
+            rgb(174, 196, 224),
+        );
     }
     fb.fill_rect(40, 265, 262, 1, rgb(64, 76, 98));
     for (i, &u) in sim.profile_y.iter().enumerate() {
         let px = 42 + (i as i32 * 256) / 15;
         let disp = (u.clamp(0.0, 1.0) * 34.0).round() as i32;
         let py = 265 + disp;
-        let col = sim.relative_stress.as_ref().map_or(rgb(132, 164, 208), |v| {
-            crate::viewport::stress_color(v[i])
-        });
+        let col = sim
+            .relative_stress
+            .as_ref()
+            .map_or(rgb(132, 164, 208), |v| crate::viewport::stress_color(v[i]));
         fb.fill_rect(px - 2, 265, 6, disp.max(3), col);
         fb.fill_rect(px - 3, py - 2, 8, 5, col);
     }
 
-    let sf = sim.safety_factor.map_or_else(|| "N/A".into(), |v| format!("{v:.2}"));
-    let hz = sim.natural_freq_hz.map_or_else(|| "N/A".into(), |v| format!("{v:.2}Hz"));
+    let sf = sim
+        .safety_factor
+        .map_or_else(|| "N/A".into(), |v| format!("{v:.2}"));
+    let hz = sim
+        .natural_freq_hz
+        .map_or_else(|| "N/A".into(), |v| format!("{v:.2}Hz"));
     fb.draw_text(
         32,
         312,
@@ -1847,11 +2017,7 @@ pub(crate) fn draw_button(
     } else {
         rgb(32, 39, 54)
     };
-    let border = if highlighted {
-        accent
-    } else {
-        rgb(64, 76, 98)
-    };
+    let border = if highlighted { accent } else { rgb(64, 76, 98) };
     fb.fill_rounded_rect(rect.x, rect.y, rect.w, rect.h, 4, bg);
     fb.stroke_rounded_rect(rect.x, rect.y, rect.w, rect.h, 4, border);
     let text_w = fb.measure_text_w(label, 1);
@@ -2131,7 +2297,12 @@ pub fn resolve_forge_and_repo_roots() -> Option<(PathBuf, PathBuf)> {
                 let repo_root = cur
                     .parent()
                     .and_then(|p| p.parent())
-                    .filter(|p| p.join("projects").join("forge").join("Cargo.toml").is_file())
+                    .filter(|p| {
+                        p.join("projects")
+                            .join("forge")
+                            .join("Cargo.toml")
+                            .is_file()
+                    })
                     .map(Path::to_path_buf)
                     .unwrap_or_else(|| cur.to_path_buf());
                 return Some((cur.to_path_buf(), repo_root));
@@ -2143,4 +2314,391 @@ pub fn resolve_forge_and_repo_roots() -> Option<(PathBuf, PathBuf)> {
         }
     }
     None
+}
+
+// Overlays drawn over any studio at the 1280x720 reference layout.
+const OVERLAY_RECT: UiRect = UiRect::new(300, 104, 680, 512);
+const OVERLAY_INK: u32 = rgb(237, 242, 250);
+const OVERLAY_MUTED: u32 = rgb(173, 195, 221);
+const OVERLAY_ACCENT: u32 = rgb(255, 188, 63);
+const OVERLAY_ERROR: u32 = rgb(255, 135, 114);
+
+/// Verb rows shown at once in the command palette.
+pub const PALETTE_ROWS: usize = 14;
+/// Rows shown at once in the jobs and artifacts panel.
+pub const JOBS_PANEL_ROWS: usize = 10;
+
+pub const JOBS_TAB_BTN: UiRect = UiRect::new(324, 162, 100, 24);
+pub const ARTIFACTS_TAB_BTN: UiRect = UiRect::new(430, 162, 120, 24);
+pub const JOBS_REFRESH_BTN: UiRect = UiRect::new(570, 162, 110, 24);
+pub const JOBS_VERIFY_BTN: UiRect = UiRect::new(686, 162, 100, 24);
+pub const JOBS_CANCEL_BTN: UiRect = UiRect::new(792, 162, 100, 24);
+pub const JOBS_CLOSE_BTN: UiRect = UiRect::new(898, 162, 58, 24);
+pub const RUN_ON_DOCUMENT_BTN: UiRect = UiRect::new(324, 440, 632, 26);
+
+/// Whether an overlay covers `(x, y)`.
+pub const fn overlay_contains(x: i32, y: i32) -> bool {
+    OVERLAY_RECT.contains(x, y)
+}
+
+pub const fn palette_row_rect(row: usize) -> UiRect {
+    UiRect::new(320, 196 + row as i32 * 24, 640, 22)
+}
+
+pub const fn jobs_panel_row_rect(row: usize) -> UiRect {
+    UiRect::new(320, 196 + row as i32 * 22, 640, 20)
+}
+
+/// Button of the `index`-th entry of [`document_path_requests`].
+pub const fn path_request_btn(index: usize) -> UiRect {
+    UiRect::new(
+        324 + (index % 3) as i32 * 214,
+        488 + (index / 3) as i32 * 30,
+        204,
+        24,
+    )
+}
+
+/// First visible row that keeps `selected` in view.
+fn first_visible(selected: usize, total: usize, rows: usize) -> usize {
+    selected
+        .saturating_sub(rows / 2)
+        .min(total.saturating_sub(rows))
+}
+
+/// Files the open document can be written to or read from, then the project.
+pub const fn document_path_requests(studio: StudioId) -> &'static [PathRequestKind] {
+    use PathRequestKind as P;
+    match studio {
+        StudioId::Cad => &[
+            P::ExportCadStep,
+            P::ExportCadStl,
+            P::ExportCadGcode,
+            P::ProjectSaveAs,
+            P::ProjectOpen,
+        ],
+        StudioId::Geo => &[
+            P::ExportGeoSvg,
+            P::ExportPlayableLevel,
+            P::ImportDem,
+            P::ProjectSaveAs,
+            P::ProjectOpen,
+        ],
+        StudioId::ImageTexture => &[
+            P::ExportImagePng,
+            P::ExportDccHeroGlb,
+            P::ExportPlayableLevel,
+            P::ProjectSaveAs,
+            P::ProjectOpen,
+        ],
+        StudioId::Dcc => &[
+            P::ExportDccHeroGlb,
+            P::ExportPlayableLevel,
+            P::ImportObj,
+            P::ImportGlb,
+            P::ProjectSaveAs,
+            P::ProjectOpen,
+        ],
+        _ => &[P::ProjectSaveAs, P::ProjectOpen],
+    }
+}
+
+/// The path prompt Shift+click opens on a button that otherwise uses the
+/// scratch folder or the bundled sample.
+pub const fn path_request_for(action: ModeUiAction) -> Option<PathRequestKind> {
+    Some(match action {
+        ModeUiAction::CadExportStep => PathRequestKind::ExportCadStep,
+        ModeUiAction::CadExportStl => PathRequestKind::ExportCadStl,
+        ModeUiAction::CadExportGcode => PathRequestKind::ExportCadGcode,
+        ModeUiAction::GeoExportSvg => PathRequestKind::ExportGeoSvg,
+        ModeUiAction::GeoImportRealDem => PathRequestKind::ImportDem,
+        ModeUiAction::ImageExportPng => PathRequestKind::ExportImagePng,
+        _ => return None,
+    })
+}
+
+/// Index into the palette's results of the row at `(x, y)`.
+pub fn hit_test_palette_row(palette: &CommandPaletteState, x: i32, y: i32) -> Option<usize> {
+    if palette.argument_entry().is_some() {
+        return None;
+    }
+    let total = palette.results().len();
+    let first = first_visible(palette.selected(), total, PALETTE_ROWS);
+    (0..PALETTE_ROWS)
+        .find(|&row| palette_row_rect(row).contains(x, y))
+        .map(|row| first + row)
+        .filter(|&index| index < total)
+}
+
+/// Rows in the active tab and the index of the selected one.
+pub(crate) fn jobs_panel_rows(panel: &JobsPanelState) -> (usize, Option<usize>) {
+    match panel.active_tab() {
+        JobsPanelTab::Jobs => (
+            panel.jobs().len(),
+            panel
+                .selected_job_id()
+                .and_then(|id| panel.jobs().iter().position(|row| row.job_id == id)),
+        ),
+        JobsPanelTab::Artifacts => (
+            panel.artifacts().len(),
+            panel
+                .selected_artifact_uri()
+                .and_then(|uri| panel.artifacts().iter().position(|row| row.uri == uri)),
+        ),
+    }
+}
+
+/// The jobs panel control at `(x, y)`.
+pub fn hit_test_jobs_panel(
+    panel: &JobsPanelState,
+    studio: StudioId,
+    x: i32,
+    y: i32,
+) -> Option<ModeUiAction> {
+    let buttons = [
+        (JOBS_TAB_BTN, JobsPanelAction::ShowJobs),
+        (ARTIFACTS_TAB_BTN, JobsPanelAction::ShowArtifacts),
+        (JOBS_REFRESH_BTN, JobsPanelAction::Refresh),
+        (JOBS_VERIFY_BTN, JobsPanelAction::Verify),
+        (JOBS_CANCEL_BTN, JobsPanelAction::Cancel),
+        (JOBS_CLOSE_BTN, JobsPanelAction::Toggle),
+    ];
+    if let Some((_, action)) = buttons.iter().find(|(rect, _)| rect.contains(x, y)) {
+        return Some(ModeUiAction::JobsPanel(*action));
+    }
+    if RUN_ON_DOCUMENT_BTN.contains(x, y) {
+        return Some(ModeUiAction::RunOnDocument);
+    }
+    if let Some((_, kind)) = document_path_requests(studio)
+        .iter()
+        .enumerate()
+        .find(|(index, _)| path_request_btn(*index).contains(x, y))
+    {
+        return Some(ModeUiAction::RequestPath(*kind));
+    }
+    let (total, selected) = jobs_panel_rows(panel);
+    let first = first_visible(selected.unwrap_or(0), total, JOBS_PANEL_ROWS);
+    (0..JOBS_PANEL_ROWS)
+        .find(|&row| jobs_panel_row_rect(row).contains(x, y))
+        .map(|row| first + row)
+        .filter(|&index| index < total)
+        .map(|index| ModeUiAction::JobsPanel(JobsPanelAction::SelectRow(index)))
+}
+
+fn overlay_frame(fb: &mut StudioFramebuffer, header: &str, title: &str) {
+    let r = OVERLAY_RECT;
+    fb.fill_rounded_rect(r.x, r.y, r.w, r.h, 12, rgb(25, 34, 49));
+    fb.stroke_rounded_rect(r.x, r.y, r.w, r.h, 12, rgb(42, 50, 68));
+    fb.draw_text(324, 122, 1, header, OVERLAY_ACCENT);
+    fb.draw_text(324, 138, 2, title, OVERLAY_INK);
+}
+
+/// The end of `text`, which is where typing happens.
+fn tail(text: &str, max_chars: usize) -> String {
+    let skip = text.chars().count().saturating_sub(max_chars);
+    if skip == 0 {
+        text.to_string()
+    } else {
+        format!("...{}", text.chars().skip(skip + 3).collect::<String>())
+    }
+}
+
+/// Draws the command palette over the current frame.
+pub fn render_command_palette(
+    fb: &mut StudioFramebuffer,
+    palette: &CommandPaletteState,
+    status: &str,
+) {
+    overlay_frame(
+        fb,
+        "B R O A D S W O R D    /    C O M M A N D S",
+        "Command palette",
+    );
+    fb.fill_rect(324, 164, 632, 26, rgb(13, 19, 30));
+    let typed = match palette.argument_entry() {
+        Some((verb, args)) => format!("{verb} {}_", tail(args, 60)),
+        None => format!("> {}_", tail(palette.query(), 80)),
+    };
+    fb.draw_text(334, 173, 1, &typed, OVERLAY_INK);
+
+    if palette.argument_entry().is_none() {
+        let results = palette.results();
+        if results.is_empty() {
+            fb.draw_text(334, 204, 1, "No matching command", OVERLAY_MUTED);
+        }
+        let first = first_visible(palette.selected(), results.len(), PALETTE_ROWS);
+        for (row, (index, item)) in results
+            .iter()
+            .enumerate()
+            .skip(first)
+            .take(PALETTE_ROWS)
+            .enumerate()
+        {
+            let r = palette_row_rect(row);
+            let selected = index == palette.selected();
+            if selected {
+                fb.fill_rounded_rect(r.x, r.y, r.w, r.h, 4, rgb(42, 58, 84));
+            }
+            let name_color = if selected || item.recent {
+                OVERLAY_ACCENT
+            } else {
+                OVERLAY_INK
+            };
+            fb.draw_text(r.x + 10, r.y + 7, 1, &truncate(item.name, 30), name_color);
+            let mut summary_chars = 54;
+            if let Some(hotkey) = &item.hotkey {
+                let w = fb.measure_text_w(hotkey, 1);
+                fb.draw_text(r.x + r.w - 10 - w, r.y + 7, 1, hotkey, OVERLAY_ACCENT);
+                summary_chars = 40;
+            }
+            fb.draw_text(
+                r.x + 230,
+                r.y + 7,
+                1,
+                &truncate(item.summary, summary_chars),
+                OVERLAY_MUTED,
+            );
+        }
+    }
+    if let Some(hint) = palette.usage_hint() {
+        fb.draw_text(324, 544, 1, &truncate(&hint, 88), OVERLAY_INK);
+    }
+    fb.draw_text(
+        324,
+        564,
+        1,
+        &truncate(&palette.key_hint(), 88),
+        OVERLAY_MUTED,
+    );
+    render_overlay_status(fb, status);
+}
+
+/// The full status line. The studio panels cut it at 44 characters.
+fn render_overlay_status(fb: &mut StudioFramebuffer, status: &str) {
+    let color = if status.contains("failed: ") {
+        OVERLAY_ERROR
+    } else {
+        rgb(142, 222, 168)
+    };
+    let chars: Vec<char> = status
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    for (line, part) in chars.chunks(88).take(2).enumerate() {
+        let part: String = part.iter().collect();
+        fb.draw_text(324, 584 + line as i32 * 14, 1, &part, color);
+    }
+}
+
+/// Draws the jobs, artifacts, files and document run panel over the current
+/// frame. `live_verb` is what "run on this document" runs, if anything.
+pub fn render_jobs_panel(
+    fb: &mut StudioFramebuffer,
+    panel: &JobsPanelState,
+    studio: StudioId,
+    live_verb: Option<&str>,
+    status: &str,
+) {
+    overlay_frame(
+        fb,
+        "B R O A D S W O R D    /    D O C U M E N T",
+        "Jobs and artifacts",
+    );
+    let on_jobs = panel.active_tab() == JobsPanelTab::Jobs;
+    let jobs = panel.jobs_summary();
+    let accent = OVERLAY_ACCENT;
+    draw_button(
+        fb,
+        JOBS_TAB_BTN,
+        &format!("JOBS {}", jobs.total),
+        accent,
+        on_jobs,
+    );
+    draw_button(
+        fb,
+        ARTIFACTS_TAB_BTN,
+        &format!("ARTIFACTS {}", panel.artifacts().len()),
+        accent,
+        !on_jobs,
+    );
+    draw_button(fb, JOBS_REFRESH_BTN, "REFRESH [R]", accent, false);
+    draw_button(fb, JOBS_VERIFY_BTN, "VERIFY [V]", accent, false);
+    let can_cancel = on_jobs && panel.selected_job().is_some_and(|row| row.is_cancellable());
+    draw_button(fb, JOBS_CANCEL_BTN, "CANCEL [C]", accent, can_cancel);
+    draw_button(fb, JOBS_CLOSE_BTN, "CLOSE", accent, false);
+
+    let (total, selected) = jobs_panel_rows(panel);
+    if total == 0 {
+        let text = if on_jobs {
+            "No background jobs"
+        } else {
+            "No artifacts recorded in this project"
+        };
+        fb.draw_text(334, 204, 1, text, OVERLAY_MUTED);
+    }
+    let first = first_visible(selected.unwrap_or(0), total, JOBS_PANEL_ROWS);
+    for row in 0..JOBS_PANEL_ROWS.min(total) {
+        let index = first + row;
+        let r = jobs_panel_row_rect(row);
+        if selected == Some(index) {
+            fb.fill_rounded_rect(r.x, r.y, r.w, r.h, 4, rgb(42, 58, 84));
+        }
+        let (name, state, detail, bad) = if on_jobs {
+            let job = &panel.jobs()[index];
+            let state = if job.cancel_requested && job.status.is_running() {
+                "Cancelling".to_string()
+            } else if job.status.is_running() {
+                format!("{}%", job.progress_percent())
+            } else {
+                job.status.as_str().to_string()
+            };
+            (
+                format!("#{} {}", job.job_id, job.label),
+                state,
+                job.stage.clone(),
+                matches!(job.status, JobStatus::Failed(_)),
+            )
+        } else {
+            let artifact = &panel.artifacts()[index];
+            let checked = if artifact.verified_hash {
+                ", hash checked"
+            } else {
+                ""
+            };
+            (
+                artifact.path.clone(),
+                artifact.status.as_str().to_string(),
+                format!("{} B{checked}", artifact.display_bytes()),
+                !artifact.is_present(),
+            )
+        };
+        let state_color = if bad { OVERLAY_ERROR } else { accent };
+        fb.draw_text(r.x + 10, r.y + 6, 1, &truncate(&name, 44), OVERLAY_INK);
+        fb.draw_text(r.x + 330, r.y + 6, 1, &state, state_color);
+        fb.draw_text(r.x + 420, r.y + 6, 1, &truncate(&detail, 28), OVERLAY_MUTED);
+    }
+
+    fb.draw_text(324, 424, 1, "RUN ON THIS DOCUMENT", accent);
+    draw_button(
+        fb,
+        RUN_ON_DOCUMENT_BTN,
+        &live_verb.map_or_else(
+            || "Nothing to run in this studio".to_string(),
+            |verb| format!("RUN {verb} [D]"),
+        ),
+        accent,
+        live_verb.is_some(),
+    );
+    fb.draw_text(324, 474, 1, "FILES", accent);
+    for (index, kind) in document_path_requests(studio).iter().enumerate() {
+        draw_button(fb, path_request_btn(index), kind.title(), accent, false);
+    }
+    fb.draw_text(
+        324,
+        564,
+        1,
+        "Tab jobs or artifacts | Up/Down select | Esc close | F9 toggle",
+        OVERLAY_MUTED,
+    );
+    render_overlay_status(fb, status);
 }

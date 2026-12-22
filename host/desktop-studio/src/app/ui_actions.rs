@@ -1,10 +1,18 @@
 //! Studio UI action dispatch: every [`ModeUiAction`] verb, panel hit testing and
 //! the image-document dab the paint actions share.
 
+use std::path::Path;
+
+use editor_shell::hotkey::Chord;
+
 use crate::app::exports::write_scratch_text;
+use crate::command_palette::PaletteOutcome;
+use crate::jobs_panel::JobsPanelTab;
 use crate::modes_ui::{
-    ModeUiAction, hit_test_mode_ui_in, resolve_forge_and_repo_roots, resolve_scratch_file,
+    JobsPanelAction, ModeUiAction, hit_test_mode_ui_in, jobs_panel_rows,
+    resolve_forge_and_repo_roots, resolve_scratch_file,
 };
+use crate::path_requests::PathRequestKind;
 use crate::studio_shell::{self, StudioAction, StudioId, StudioMode, apply_studio_action};
 use crate::{
     DesktopStudioApp, audio_mix, capability_pipeline, daw_workspace, dev_jobs, eda_project,
@@ -24,8 +32,283 @@ impl DesktopStudioApp {
         Ok(())
     }
 
+    /// Whether the command palette or the jobs panel has the keyboard.
+    pub(crate) fn overlay_open(&self) -> bool {
+        self.command_palette.is_open() || self.jobs_panel.is_open()
+    }
+
+    pub(crate) fn toggle_command_palette(&mut self) {
+        if self.command_palette.is_open() {
+            self.command_palette.close();
+            return;
+        }
+        self.cancel_contact();
+        self.jobs_panel.close();
+        let bindings = self.active_bindings().clone();
+        self.command_palette.set_hotkeys(&bindings);
+        self.command_palette.toggle();
+    }
+
+    /// Opens the palette at the arguments of `verb`, with `args` typed in.
+    fn ask_for_arguments(&mut self, verb: &str, args: &str) -> Result<(), String> {
+        self.command_palette.close();
+        self.toggle_command_palette();
+        self.command_palette.type_text(verb);
+        let row = self
+            .command_palette
+            .results()
+            .iter()
+            .position(|item| item.name == verb)
+            .ok_or_else(|| format!("no command '{verb}'"))?;
+        self.select_palette_row(row);
+        self.palette_key("Tab");
+        self.command_palette.type_text(args);
+        Ok(())
+    }
+
+    pub(crate) fn select_palette_row(&mut self, row: usize) {
+        while self.command_palette.selected() != row {
+            let before = self.command_palette.selected();
+            self.palette_key(if before < row { "Down" } else { "Up" });
+            if self.command_palette.selected() == before {
+                return;
+            }
+        }
+    }
+
+    pub(crate) fn palette_key(&mut self, chord: &str) {
+        if let Ok(chord) = Chord::parse(chord) {
+            self.palette_chord(&chord);
+        }
+    }
+
+    /// Feeds one chord to the palette and runs the command it accepts. A
+    /// failure brings the palette back, which shows the whole message.
+    pub(crate) fn palette_chord(&mut self, chord: &Chord) {
+        if let PaletteOutcome::Run(line) = self.command_palette.handle_chord(chord)
+            && let Err(message) = self.run_command_line(&line)
+        {
+            self.show_ui_error("Command failed", &message);
+            if !self.overlay_open() && !self.project_prompt_active() {
+                self.toggle_command_palette();
+            }
+        }
+    }
+
+    /// Runs one script line for the UI and reports its result in the status.
+    pub(crate) fn run_command_line(&mut self, line: &str) -> Result<(), String> {
+        // Opening a project replaces the app. The command history stays.
+        let palette = std::mem::take(&mut self.command_palette);
+        self.mode_status.clear();
+        let result = self.run_script_text(line);
+        self.command_palette = palette;
+        let out = result.map_err(|e| {
+            e.strip_prefix("script line 1: ")
+                .map_or(e.clone(), str::to_string)
+        })?;
+        if self.mode_status.is_empty() {
+            let replies: Vec<String> = out
+                .queries
+                .into_iter()
+                .map(|(key, value)| format!("{key}: {value}"))
+                .collect();
+            self.mode_status = if replies.is_empty() {
+                format!("Ran {line}")
+            } else {
+                replies.join(", ")
+            };
+        }
+        Ok(())
+    }
+
+    /// The live verb for the open document and the arguments Studio can fill in.
+    /// `true` means the verb still needs input only the user has.
+    pub(crate) fn live_document_verb(&self) -> Option<(&'static str, &'static str, bool)> {
+        Some(match self.active_studio {
+            StudioId::Dcc if self.model_visible => ("dcc_live_lod", "model", false),
+            StudioId::Dcc => ("dcc_live_bundle", "level", false),
+            StudioId::ImageTexture if self.showing_game() => ("dcc_live_bundle", "level", false),
+            StudioId::ImageTexture => ("image_live_pbr", "paint", false),
+            StudioId::Audio => ("daw_live_mixdown", "song", false),
+            StudioId::Media => ("media_live_delivery", "timeline", false),
+            StudioId::Geo => ("geo_live_terrain", "terrain ", true),
+            StudioId::Eda => ("eda_live_thermal", "board ", true),
+            StudioId::Cad => ("cad_live_fem", "part ", true),
+            StudioId::SimAnalysis | StudioId::DevSelfHost => return None,
+        })
+    }
+
+    fn run_on_document(&mut self) -> Result<(), String> {
+        let (verb, args, needs_input) = self
+            .live_document_verb()
+            .ok_or("This studio has no document to run on")?;
+        if needs_input {
+            return self.ask_for_arguments(verb, args);
+        }
+        self.run_command_line(&format!("{verb} {args}"))?;
+        if self.jobs_panel.is_open() {
+            self.refresh_jobs_panel()?;
+        }
+        Ok(())
+    }
+
+    fn refresh_jobs_panel(&mut self) -> Result<(), String> {
+        let mut panel = std::mem::take(&mut self.jobs_panel);
+        let result = panel.refresh_from_app(self);
+        self.jobs_panel = panel;
+        result
+    }
+
+    fn jobs_panel_action(&mut self, action: JobsPanelAction) -> Result<(), String> {
+        match action {
+            JobsPanelAction::Toggle => {
+                if !self.jobs_panel.toggle() {
+                    return Ok(());
+                }
+                self.cancel_contact();
+                self.command_palette.close();
+                self.refresh_jobs_panel()?;
+                if self.jobs_panel.selected().is_none() {
+                    self.select_jobs_row(0);
+                }
+            }
+            JobsPanelAction::ShowJobs => self.jobs_panel.set_active_tab(JobsPanelTab::Jobs),
+            JobsPanelAction::ShowArtifacts => {
+                self.jobs_panel.set_active_tab(JobsPanelTab::Artifacts);
+            }
+            JobsPanelAction::Refresh => {
+                self.refresh_jobs_panel()?;
+                self.show_jobs_panel_status();
+            }
+            JobsPanelAction::Verify => {
+                let project = self
+                    .project_path()
+                    .ok_or("save the project before checking its artifacts")?;
+                let index = self.artifact_index()?;
+                let folder = project
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .unwrap_or(Path::new("."));
+                self.jobs_panel.set_active_tab(JobsPanelTab::Artifacts);
+                self.jobs_panel.verify_artifacts(&index, folder)?;
+                self.show_jobs_panel_status();
+            }
+            JobsPanelAction::Cancel => {
+                self.jobs_panel.cancel_selected_in_pool(&self.bg_pool);
+                self.show_jobs_panel_status();
+            }
+            JobsPanelAction::SelectPrevious => self.move_jobs_selection(-1),
+            JobsPanelAction::SelectNext => self.move_jobs_selection(1),
+            JobsPanelAction::SelectRow(row) => self.select_jobs_row(row),
+        }
+        Ok(())
+    }
+
+    fn show_jobs_panel_status(&mut self) {
+        if let Some(status) = self.jobs_panel.last_status() {
+            self.mode_status = status.to_string();
+        }
+    }
+
+    fn move_jobs_selection(&mut self, delta: isize) {
+        let (total, selected) = jobs_panel_rows(&self.jobs_panel);
+        if total == 0 {
+            return;
+        }
+        let row = selected.map_or(0, |row| row.saturating_add_signed(delta).min(total - 1));
+        self.select_jobs_row(row);
+    }
+
+    fn select_jobs_row(&mut self, row: usize) {
+        match self.jobs_panel.active_tab() {
+            JobsPanelTab::Jobs => {
+                if let Some(id) = self.jobs_panel.jobs().get(row).map(|job| job.job_id) {
+                    self.jobs_panel.select_job(id);
+                }
+            }
+            JobsPanelTab::Artifacts => {
+                let uri = self.jobs_panel.artifacts().get(row).map(|a| a.uri.clone());
+                if let Some(uri) = uri {
+                    self.jobs_panel.select_artifact(&uri);
+                }
+            }
+        }
+    }
+
+    /// Opens the typed path prompt with a suggestion in the project's folder,
+    /// or in the scratch folder while the project is untitled.
+    fn request_path(&mut self, kind: PathRequestKind) -> Result<(), String> {
+        if self.showing_habit() {
+            return Err("leave Level Editor before choosing files".into());
+        }
+        if kind == PathRequestKind::ProjectOpen && self.graph_draft.is_some() {
+            return Err("assign or discard the graph draft first".into());
+        }
+        let folder = match self.project_path() {
+            Some(project) => project.parent().map(Path::to_path_buf).unwrap_or_default(),
+            None => {
+                let scratch = resolve_scratch_file("");
+                std::fs::create_dir_all(&scratch)
+                    .map_err(|e| format!("{}: {e}", scratch.display()))?;
+                scratch
+            }
+        };
+        let solid = self.workspace.interactive.cad.solid_name();
+        let name = match kind {
+            PathRequestKind::ProjectSaveAs => {
+                self.project_path().map_or_else(String::new, |project| {
+                    project
+                        .file_name()
+                        .map(|name| name.to_string_lossy().into_owned())
+                        .unwrap_or_default()
+                })
+            }
+            PathRequestKind::ExportCadStep => format!("{solid}.step"),
+            PathRequestKind::ExportCadStl => format!("{solid}.stl"),
+            PathRequestKind::ExportCadGcode => format!("{solid}.nc"),
+            PathRequestKind::ExportGeoSvg => {
+                format!("{}_map.svg", self.workspace.interactive.geo.preset_name())
+            }
+            PathRequestKind::ExportImagePng => "hero_albedo.png".into(),
+            PathRequestKind::ExportDccHeroGlb => "hero.glb".into(),
+            PathRequestKind::ExportPlayableLevel => "studio-level.bslevel".into(),
+            PathRequestKind::ProjectOpen
+            | PathRequestKind::ImportDem
+            | PathRequestKind::ImportObj
+            | PathRequestKind::ImportGlb => String::new(),
+        };
+        self.jobs_panel.close();
+        self.command_palette.close();
+        // Joining an empty name leaves a trailing separator to type after.
+        let suggestion = if folder.as_os_str().is_empty() {
+            name
+        } else {
+            folder.join(name).display().to_string()
+        };
+        self.open_path_request(kind, suggestion);
+        Ok(())
+    }
+
+    /// Runs `action` if it belongs to the shell. These work over every studio
+    /// and editor, so the editors' own guards do not apply.
+    fn shell_ui_action(&mut self, action: ModeUiAction) -> Option<Result<(), String>> {
+        Some(match action {
+            ModeUiAction::ToggleCommandPalette => {
+                self.toggle_command_palette();
+                Ok(())
+            }
+            ModeUiAction::JobsPanel(action) => self.jobs_panel_action(action),
+            ModeUiAction::RequestPath(kind) => self.request_path(kind),
+            ModeUiAction::RunOnDocument => self.run_on_document(),
+            _ => return None,
+        })
+    }
+
     /// Executes a mode-specific interactive UI action cleanly with `core_copies == 0`.
     pub fn execute_mode_ui_action(&mut self, action: ModeUiAction) -> Result<(), String> {
+        if let Some(result) = self.shell_ui_action(action) {
+            return result;
+        }
         if self.showing_habit() && !matches!(action, ModeUiAction::Habit(_)) {
             return Err("Return to Preview or switch Studio first".into());
         }
@@ -111,6 +394,10 @@ impl DesktopStudioApp {
             }
         }
         match action {
+            ModeUiAction::ToggleCommandPalette
+            | ModeUiAction::JobsPanel(_)
+            | ModeUiAction::RequestPath(_)
+            | ModeUiAction::RunOnDocument => unreachable!("handled by shell_ui_action"),
             ModeUiAction::Habit(action) => self.habit_action_tracked(action)?,
             ModeUiAction::StudyCommand(command) => {
                 self.study_command(command)?;
@@ -896,6 +1183,17 @@ impl DesktopStudioApp {
     // A failed save must not unwind the window loop and strand other drafts.
     // Keep the programmatic action fallible for scripts and callers.
     pub(crate) fn dispatch_ui_action(&mut self, action: ModeUiAction) -> Result<(), String> {
+        if let Some(result) = self.shell_ui_action(action) {
+            if let Err(message) = result {
+                let what = match action {
+                    ModeUiAction::RunOnDocument => "Document run failed",
+                    ModeUiAction::RequestPath(_) => "File request failed",
+                    _ => "Jobs panel failed",
+                };
+                self.show_ui_error(what, &message);
+            }
+            return Ok(());
+        }
         match self.execute_mode_ui_action(action) {
             Err(message)
                 if self.graph_draft.is_some()

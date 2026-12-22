@@ -1,7 +1,10 @@
 //! Desktop window host backed by `window_input::desktop::DesktopWindow`, `gpu::SurfacePresenter`
 //! (with `DesktopWindow::present_bgra` GDI fallback), and `window_input` pen/QPC latency telemetry.
 
+use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, Ordering};
+
+use editor_shell::hotkey::{Chord, Modifiers};
 
 use crate::studio_shell::StudioId;
 #[cfg(not(windows))]
@@ -104,6 +107,13 @@ fn pack_rgba8_from_argb32(pixels: &[u32], out: &mut Vec<u8>) {
 pub enum HostEvent {
     SelectStudio(StudioId),
     FunctionKey(u8),
+    /// A key press the app resolves through the shortcut keymap. An unchanged
+    /// key acts as [`HostKey::default_event`].
+    Key(HostKey),
+    /// Ctrl+Shift+P.
+    ToggleCommandPalette,
+    /// F9: background jobs, artifacts, files and document runs.
+    ToggleJobsPanel,
     OrbitDelta {
         dyaw: f32,
         dpitch: f32,
@@ -202,11 +212,14 @@ pub enum HostEvent {
 }
 
 const VK_BACK: usize = 0x08;
+const VK_TAB: usize = 0x09;
 const VK_RETURN: usize = 0x0D;
 const VK_ESCAPE: usize = 0x1B;
 const VK_MENU: i32 = 0x12;
 const VK_F1: usize = 0x70;
 const VK_F4: usize = 0x73;
+const VK_F9: usize = 0x78;
+const VK_F24: usize = 0x87;
 const VK_SPACE: usize = 0x20;
 const VK_PRIOR: usize = 0x21;
 const VK_NEXT: usize = 0x22;
@@ -246,6 +259,139 @@ pub struct Win32Window {
     input_events: Vec<InputEvent>,
 }
 
+/// One key press from the window, before the shortcut keymap is applied.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HostKey {
+    /// Windows virtual-key code. The Linux backend reports the same codes.
+    pub vk: usize,
+    pub ctrl: bool,
+    pub shift: bool,
+    pub alt: bool,
+    /// The OS repeated a held key.
+    pub repeat: bool,
+    /// Text input was captured when the key went down.
+    pub captured: bool,
+}
+
+impl HostKey {
+    /// The chord as the keymap may spell it, the common name first. Empty for
+    /// keys that have no name, such as a modifier on its own.
+    #[must_use]
+    pub fn chords(self) -> Vec<Chord> {
+        key_names(self.vk)
+            .into_iter()
+            .map(|key| Chord {
+                mods: Modifiers {
+                    ctrl: self.ctrl,
+                    shift: self.shift,
+                    alt: self.alt,
+                    meta: false,
+                },
+                key,
+            })
+            .collect()
+    }
+
+    /// What the key does when the keymap leaves it alone.
+    #[must_use]
+    pub fn default_event(self) -> Option<HostEvent> {
+        if self.vk == 0x50 && self.ctrl && self.shift && !self.alt {
+            return Some(HostEvent::ToggleCommandPalette);
+        }
+        if self.vk == VK_F9 && !self.ctrl && !self.shift && !self.alt {
+            return Some(HostEvent::ToggleJobsPanel);
+        }
+        if self.captured {
+            text_capture_key(self.vk, self.ctrl, self.shift)
+        } else {
+            studio_key(self.vk, self.ctrl, self.shift)
+        }
+    }
+
+    /// The key cannot be typed text, so it stays a shortcut during text entry.
+    fn is_command(self) -> bool {
+        self.ctrl || self.alt || self.vk == VK_TAB || (VK_F1..=VK_F24).contains(&self.vk)
+    }
+}
+
+/// Names of a key in `editor_shell::hotkey` chords. That parser does not unify
+/// spellings, so every accepted one is listed.
+fn key_names(vk: usize) -> Vec<String> {
+    let names: &[&str] = match vk {
+        0x30..=0x39 | 0x41..=0x5A => return vec![char::from(vk as u8).to_string()],
+        VK_F1..=VK_F24 => return vec![format!("F{}", vk - VK_F1 + 1)],
+        0x60..=0x69 => {
+            let digit = vk - 0x60;
+            return vec![format!("NUMPAD{digit}"), format!("NUM{digit}")];
+        }
+        VK_BACK => &["BACKSPACE", "BS"],
+        VK_TAB => &["TAB"],
+        VK_RETURN => &["ENTER", "RETURN"],
+        VK_ESCAPE => &["ESCAPE", "ESC"],
+        VK_SPACE => &["SPACE"],
+        VK_PRIOR => &["PAGEUP", "PGUP"],
+        VK_NEXT => &["PAGEDOWN", "PGDN"],
+        VK_END => &["END"],
+        VK_HOME => &["HOME"],
+        VK_LEFT => &["LEFT", "ARROWLEFT"],
+        VK_UP => &["UP", "ARROWUP"],
+        VK_RIGHT => &["RIGHT", "ARROWRIGHT"],
+        VK_DOWN => &["DOWN", "ARROWDOWN"],
+        0x2D => &["INSERT", "INS"],
+        0x2E => &["DELETE", "DEL"],
+        VK_ADD => &["PLUS"],
+        VK_SUBTRACT => &["MINUS", "-"],
+        0xBA => &["SEMICOLON", ";"],
+        VK_OEM_PLUS => &["EQUAL", "EQUALS", "=", "PLUS"],
+        0xBC => &["COMMA", ","],
+        VK_OEM_MINUS => &["MINUS", "-"],
+        0xBE => &["PERIOD", "."],
+        0xBF => &["SLASH", "/"],
+        0xC0 => &["BACKTICK", "GRAVE", "`"],
+        VK_OEM_4 => &["BRACKETLEFT", "["],
+        0xDC => &["BACKSLASH", "\\"],
+        VK_OEM_6 => &["BRACKETRIGHT", "]"],
+        0xDE => &["QUOTE", "APOSTROPHE", "'"],
+        _ => &[],
+    };
+    names.iter().map(|name| (*name).to_string()).collect()
+}
+
+/// Translates a key press into the event the window sends to the app.
+///
+/// Escape and plain typing keys are fixed. Every other named key is sent as
+/// [`HostEvent::Key`], because only the app knows the current keymap.
+#[must_use]
+pub fn translate_key_down(key: HostKey) -> Option<HostEvent> {
+    if (VK_F1..=VK_F4).contains(&key.vk) && !key.repeat && !key.ctrl && !key.shift && !key.alt {
+        return Some(HostEvent::FunctionKey((key.vk - VK_F1 + 1) as u8));
+    }
+    if key.captured {
+        // Holding Enter must not submit a path and then confirm the overwrite.
+        if key.vk == VK_RETURN && key.repeat {
+            return None;
+        }
+        if !key.is_command() || matches!(key.vk, VK_RETURN | VK_ESCAPE) {
+            return text_capture_key(key.vk, key.ctrl, key.shift);
+        }
+    } else if key.vk == VK_ESCAPE {
+        return Some(HostEvent::Close);
+    }
+    (!key_names(key.vk).is_empty()).then_some(HostEvent::Key(key))
+}
+
+thread_local! {
+    /// Set by the app while the command palette or jobs panel is open.
+    static OVERLAY_TEXT_CAPTURE: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Asks the window on this thread to capture text for a Studio overlay. The
+/// app and its window share the event loop thread, and the next
+/// [`Win32Window::set_text_capture`] applies the request.
+pub(crate) fn request_overlay_text_capture(enabled: bool) {
+    OVERLAY_TEXT_CAPTURE.set(enabled);
+}
+
 /// Keys while text input is captured (Dev editor, notebook, typed prompts).
 /// Printable keys arrive as text; project and quick save shortcuts stay
 /// available so Ctrl+Shift+S, Ctrl+O, Ctrl+N, F6 and F7 behave the same as
@@ -273,6 +419,99 @@ fn text_capture_key(vk: usize, ctrl: bool, shift: bool) -> Option<HostEvent> {
         0x5A if ctrl => HostEvent::Undo,
         0x75 => HostEvent::QuickSaveSession,
         0x76 => HostEvent::QuickLoadSession,
+        _ => return None,
+    })
+}
+
+/// Keys outside text entry, before the keymap. Escape is not listed: it always
+/// asks to close.
+fn studio_key(vk: usize, ctrl: bool, shift: bool) -> Option<HostEvent> {
+    Some(match vk {
+        0x31..=0x39 => HostEvent::SelectStudio(studio_by_index(vk - 0x31)?),
+        0x41 => HostEvent::PlaytestMove {
+            forward: 0.0,
+            right: -1.0,
+        },
+        0x42 => HostEvent::CyclePlacementTool,
+        0x43 if !ctrl => HostEvent::CycleViewportAov,
+        0x44 => HostEvent::PlaytestMove {
+            forward: 0.0,
+            right: 1.0,
+        },
+        0x45 if !ctrl => {
+            let delta = if shift { -0.25 } else { 0.25 };
+            HostEvent::AdjustExposureEv(delta)
+        }
+        0x46 if ctrl => HostEvent::DevFindNext,
+        0x46 if !ctrl => HostEvent::ResetViewportCamera,
+        0x47 => HostEvent::ToggleAdaptive,
+        0x4A if ctrl => HostEvent::DevJumpError,
+        0x4C if ctrl && shift => HostEvent::LoadLevel,
+        0x4C if ctrl => HostEvent::SaveLevel,
+        0x4C => HostEvent::CycleSunAngle,
+        0x4D if !ctrl => HostEvent::CycleBiome,
+        0x4E if ctrl => HostEvent::NewProject,
+        0x4E => HostEvent::ToggleHeroAnim,
+        0x4F if ctrl => HostEvent::OpenProject,
+        0x50 => HostEvent::TogglePlaytest,
+        0x51 if !ctrl => HostEvent::CycleGizmoMode,
+        0x52 => HostEvent::RunPreset,
+        0x53 if ctrl && shift => HostEvent::SaveProjectAs,
+        0x53 if ctrl => HostEvent::SaveProject,
+        0x53 => HostEvent::ToggleSculptMode,
+        0x54 if !ctrl => HostEvent::TogglePathTraced,
+        0x55 => HostEvent::ToggleGpuVisBuffer,
+        0x56 => HostEvent::CycleAdaptiveViz,
+        0x57 => HostEvent::PlaytestMove {
+            forward: 1.0,
+            right: 0.0,
+        },
+        0x58 => HostEvent::PlaytestMove {
+            forward: -1.0,
+            right: 0.0,
+        },
+        0x59 if ctrl => HostEvent::Redo,
+        0x5A if ctrl => HostEvent::Undo,
+        0x2E | 0x08 => HostEvent::DeleteSelected,
+        0x74 => HostEvent::ExportAndPlayLevel,
+        0x75 => HostEvent::QuickSaveSession,
+        0x76 => HostEvent::QuickLoadSession,
+        0x77 => HostEvent::PackagePortableGame,
+        VK_ADD | VK_OEM_PLUS => HostEvent::ZoomFactor(0.82),
+        VK_SUBTRACT | VK_OEM_MINUS => HostEvent::ZoomFactor(1.22),
+        VK_OEM_4 => {
+            if shift {
+                HostEvent::AdjustBrushStrength(-0.25)
+            } else {
+                HostEvent::AdjustBrushRadius(-0.75)
+            }
+        }
+        VK_OEM_6 => {
+            if shift {
+                HostEvent::AdjustBrushStrength(0.25)
+            } else {
+                HostEvent::AdjustBrushRadius(0.75)
+            }
+        }
+        VK_SPACE => HostEvent::TogglePause,
+        VK_LEFT => HostEvent::OrbitDelta {
+            dyaw: -0.10,
+            dpitch: 0.0,
+        },
+        VK_RIGHT => HostEvent::OrbitDelta {
+            dyaw: 0.10,
+            dpitch: 0.0,
+        },
+        VK_UP => HostEvent::OrbitDelta {
+            dyaw: 0.0,
+            dpitch: -0.08,
+        },
+        VK_DOWN => HostEvent::OrbitDelta {
+            dyaw: 0.0,
+            dpitch: 0.08,
+        },
+        VK_PRIOR => HostEvent::TextCursorMove(-10),
+        VK_NEXT => HostEvent::TextCursorMove(10),
         _ => return None,
     })
 }
@@ -532,7 +771,9 @@ impl Win32Window {
         std::mem::take(&mut self.input_events)
     }
 
+    /// Captures text for a prompt or editor, or for an open Studio overlay.
     pub fn set_text_capture(&self, enabled: bool) {
+        let enabled = enabled || OVERLAY_TEXT_CAPTURE.get();
         self.text_capture.store(enabled, Ordering::Relaxed);
         if let Some(ref inner) = self.inner {
             inner.set_text_input(enabled);
@@ -604,118 +845,21 @@ impl Win32Window {
                             down: true,
                         },
                     );
-                    if (VK_F1..=VK_F4).contains(&vk)
-                        && !is_repeat
-                        && !ctrl
-                        && !shift
-                        && !self
+                    let event = translate_key_down(HostKey {
+                        vk,
+                        ctrl,
+                        shift,
+                        alt: self
                             .inner
                             .as_ref()
-                            .is_some_and(|w| w.is_foreground_key_down(VK_MENU))
-                    {
-                        out.push(HostEvent::FunctionKey((vk - VK_F1 + 1) as u8));
-                        continue;
+                            .is_some_and(|w| w.is_foreground_key_down(VK_MENU)),
+                        repeat: is_repeat,
+                        captured: self.text_capture.load(Ordering::Relaxed),
+                    });
+                    if event == Some(HostEvent::Close) {
+                        self.closed = true;
                     }
-                    if self.text_capture.load(Ordering::Relaxed) {
-                        out.extend(text_capture_key(vk, ctrl, shift));
-                        continue;
-                    }
-                    match vk {
-                        VK_ESCAPE => {
-                            self.closed = true;
-                            out.push(HostEvent::Close);
-                        }
-                        0x31..=0x39 => {
-                            if let Some(studio) = studio_by_index(vk - 0x31) {
-                                out.push(HostEvent::SelectStudio(studio));
-                            }
-                        }
-                        0x41 => out.push(HostEvent::PlaytestMove {
-                            forward: 0.0,
-                            right: -1.0,
-                        }),
-                        0x42 => out.push(HostEvent::CyclePlacementTool),
-                        0x43 if !ctrl => out.push(HostEvent::CycleViewportAov),
-                        0x44 => out.push(HostEvent::PlaytestMove {
-                            forward: 0.0,
-                            right: 1.0,
-                        }),
-                        0x45 if !ctrl => {
-                            let delta = if shift { -0.25 } else { 0.25 };
-                            out.push(HostEvent::AdjustExposureEv(delta));
-                        }
-                        0x46 if ctrl => out.push(HostEvent::DevFindNext),
-                        0x46 if !ctrl => out.push(HostEvent::ResetViewportCamera),
-                        0x47 => out.push(HostEvent::ToggleAdaptive),
-                        0x4A if ctrl => out.push(HostEvent::DevJumpError),
-                        0x4C if ctrl && shift => out.push(HostEvent::LoadLevel),
-                        0x4C if ctrl => out.push(HostEvent::SaveLevel),
-                        0x4C => out.push(HostEvent::CycleSunAngle),
-                        0x4D if !ctrl => out.push(HostEvent::CycleBiome),
-                        0x4E if ctrl => out.push(HostEvent::NewProject),
-                        0x4E => out.push(HostEvent::ToggleHeroAnim),
-                        0x4F if ctrl => out.push(HostEvent::OpenProject),
-                        0x50 => out.push(HostEvent::TogglePlaytest),
-                        0x51 if !ctrl => out.push(HostEvent::CycleGizmoMode),
-                        0x52 => out.push(HostEvent::RunPreset),
-                        0x53 if ctrl && shift => out.push(HostEvent::SaveProjectAs),
-                        0x53 if ctrl => out.push(HostEvent::SaveProject),
-                        0x53 => out.push(HostEvent::ToggleSculptMode),
-                        0x54 if !ctrl => out.push(HostEvent::TogglePathTraced),
-                        0x55 => out.push(HostEvent::ToggleGpuVisBuffer),
-                        0x56 => out.push(HostEvent::CycleAdaptiveViz),
-                        0x57 => out.push(HostEvent::PlaytestMove {
-                            forward: 1.0,
-                            right: 0.0,
-                        }),
-                        0x58 => out.push(HostEvent::PlaytestMove {
-                            forward: -1.0,
-                            right: 0.0,
-                        }),
-                        0x59 if ctrl => out.push(HostEvent::Redo),
-                        0x5A if ctrl => out.push(HostEvent::Undo),
-                        0x2E | 0x08 => out.push(HostEvent::DeleteSelected),
-                        0x74 => out.push(HostEvent::ExportAndPlayLevel),
-                        0x75 => out.push(HostEvent::QuickSaveSession),
-                        0x76 => out.push(HostEvent::QuickLoadSession),
-                        0x77 => out.push(HostEvent::PackagePortableGame),
-                        VK_ADD | VK_OEM_PLUS => out.push(HostEvent::ZoomFactor(0.82)),
-                        VK_SUBTRACT | VK_OEM_MINUS => out.push(HostEvent::ZoomFactor(1.22)),
-                        VK_OEM_4 => {
-                            if shift {
-                                out.push(HostEvent::AdjustBrushStrength(-0.25));
-                            } else {
-                                out.push(HostEvent::AdjustBrushRadius(-0.75));
-                            }
-                        }
-                        VK_OEM_6 => {
-                            if shift {
-                                out.push(HostEvent::AdjustBrushStrength(0.25));
-                            } else {
-                                out.push(HostEvent::AdjustBrushRadius(0.75));
-                            }
-                        }
-                        VK_SPACE => out.push(HostEvent::TogglePause),
-                        VK_LEFT => out.push(HostEvent::OrbitDelta {
-                            dyaw: -0.10,
-                            dpitch: 0.0,
-                        }),
-                        VK_RIGHT => out.push(HostEvent::OrbitDelta {
-                            dyaw: 0.10,
-                            dpitch: 0.0,
-                        }),
-                        VK_UP => out.push(HostEvent::OrbitDelta {
-                            dyaw: 0.0,
-                            dpitch: -0.08,
-                        }),
-                        VK_DOWN => out.push(HostEvent::OrbitDelta {
-                            dyaw: 0.0,
-                            dpitch: 0.08,
-                        }),
-                        VK_PRIOR => out.push(HostEvent::TextCursorMove(-10)),
-                        VK_NEXT => out.push(HostEvent::TextCursorMove(10)),
-                        _ => {}
-                    }
+                    out.extend(event);
                 }
                 DesktopEvent::Char(ch) => {
                     if self.text_capture.load(Ordering::Relaxed) {
@@ -1103,7 +1247,64 @@ impl Drop for Win32Window {
 
 #[cfg(test)]
 mod tests {
-    use super::{HostEvent, text_capture_key};
+    use super::{HostEvent, HostKey, text_capture_key, translate_key_down};
+
+    fn key(vk: usize) -> HostKey {
+        HostKey {
+            vk,
+            ..HostKey::default()
+        }
+    }
+
+    #[test]
+    fn held_enter_is_one_enter_during_text_entry() {
+        let enter = HostKey {
+            captured: true,
+            ..key(0x0D)
+        };
+        assert_eq!(translate_key_down(enter), Some(HostEvent::TextEnter));
+        let held = HostKey {
+            repeat: true,
+            ..enter
+        };
+        assert_eq!(translate_key_down(held), None);
+        // Other editing keys still repeat.
+        let backspace = HostKey { vk: 0x08, ..held };
+        assert_eq!(
+            translate_key_down(backspace),
+            Some(HostEvent::TextBackspace)
+        );
+    }
+
+    #[test]
+    fn text_entry_sends_shortcuts_but_not_typing() {
+        let typed = HostKey {
+            captured: true,
+            ..key(0x4B)
+        };
+        assert_eq!(translate_key_down(typed), None);
+        let chord = HostKey {
+            ctrl: true,
+            ..typed
+        };
+        assert_eq!(translate_key_down(chord), Some(HostEvent::Key(chord)));
+        // A modifier on its own is not a key press.
+        assert_eq!(translate_key_down(key(0x11)), None);
+    }
+
+    #[test]
+    fn escape_and_view_keys_are_fixed() {
+        assert_eq!(translate_key_down(key(0x1B)), Some(HostEvent::Close));
+        let captured = HostKey {
+            captured: true,
+            ..key(0x1B)
+        };
+        assert_eq!(translate_key_down(captured), Some(HostEvent::TextEscape));
+        assert_eq!(
+            translate_key_down(key(0x70)),
+            Some(HostEvent::FunctionKey(1))
+        );
+    }
 
     #[test]
     fn text_capture_keeps_project_shortcuts() {
