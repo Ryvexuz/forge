@@ -1377,6 +1377,41 @@ pub const VERBS: &[VerbSpec] = &[
         VerbArea::Live,
         WriteOutput,
     ),
+    verb(
+        "daw_live_mixdown",
+        "daw_live_mixdown <name> [target_lufs]",
+        "Mix down the open DAW song",
+        VerbArea::Live,
+        WriteOutput,
+    ),
+    verb(
+        "image_live_pbr",
+        "image_live_pbr <name> [layer=channel]...",
+        "Bake the painted layers to PBR maps",
+        VerbArea::Live,
+        WriteOutput,
+    ),
+    verb(
+        "media_live_delivery",
+        "media_live_delivery <name> [target_lufs]",
+        "Deliver the media timeline",
+        VerbArea::Live,
+        WriteOutput,
+    ),
+    verb(
+        "dcc_live_lod",
+        "dcc_live_lod <name> [ratio]...",
+        "Build an LOD chain from the open model",
+        VerbArea::Live,
+        WriteOutput,
+    ),
+    verb(
+        "cad_live_fem",
+        "cad_live_fem <name> <material> <fix=side|side=fx:fy:fz|cells=n>...",
+        "Run a FEM study on the open CAD part",
+        VerbArea::Live,
+        WriteOutput,
+    ),
 ];
 
 /// The verb that `name` refers to, by canonical name or alias.
