@@ -27,6 +27,10 @@
 //! [`AssetKind::Texture`]) with dependency edges `mix -> edl`,
 //! `poster -> edl` and `manifest -> {edl, mix, poster}`. The database is only
 //! updated once every file is in place.
+//!
+//! [`run_live_nle_delivery`] produces the same package from an existing edit:
+//! the caller supplies the timeline, its audio mixer and a callback returning
+//! real rendered program frames, instead of a synthetic [`NleDeliverySpec`].
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -1006,8 +1010,21 @@ fn render_mix(
         );
         gains.insert(id, clip.gain_db as f32);
     }
-    let mut mixer = AudioMixer::from_timeline(&asm.timeline, sr, &sources, &fades, &gains)
+    let mixer = AudioMixer::from_timeline(&asm.timeline, sr, &sources, &fades, &gains)
         .map_err(NleDeliveryError::Audio)?;
+    master_mix(spec, mixer, program_frames)
+}
+
+/// Mixes `program_frames` of `mixer`, normalizes to the spec's loudness target
+/// under its true-peak ceiling, encodes the WAV and re-measures the result.
+/// Only the spec's format and loudness fields are used, not its clips.
+fn master_mix(
+    spec: &NleDeliverySpec,
+    mut mixer: AudioMixer,
+    program_frames: u64,
+) -> DeliveryResult<MixOutcome> {
+    let sr = spec.sample_rate;
+    let spf = u64::from(sr / spec.fps);
     let total = program_frames * spf;
     if mixer.duration_frames() > total {
         return Err(NleDeliveryError::Audio(
@@ -1215,11 +1232,42 @@ fn render_poster(
     asm: &Assembled,
     program_frames: u64,
 ) -> DeliveryResult<((u32, u32), Vec<u8>)> {
-    let state = asm.timeline.state();
-    let ft = state
+    let ft = asm
+        .timeline
+        .state()
         .frame_ticks()
         .ok_or_else(|| NleDeliveryError::Render("invalid frame clock".into()))?;
     let full = (spec.width as usize, spec.height as usize);
+    let mut resolved: Option<(u64, Option<VideoMix>)> = None;
+    compose_poster(spec, &asm.timeline, program_frames, |frame, x, y| {
+        if resolved.as_ref().is_none_or(|(f, _)| *f != frame) {
+            let mix =
+                asm.timeline
+                    .resolve_mix_at_tick(frame * ft, ResolutionTier::Full4K, full, full);
+            resolved = Some((frame, mix));
+        }
+        match &resolved {
+            Some((_, Some(mix))) => mix_pixel(spec, mix, x, y).map(Some),
+            _ => Ok(None),
+        }
+    })
+}
+
+/// Lays out the contact sheet for the video clips of `timeline`.
+///
+/// `pixel(frame, x, y)` returns the program picture at full-resolution
+/// coordinates, or `None` where the program has no picture. All pixels of one
+/// frame are requested consecutively.
+fn compose_poster(
+    spec: &NleDeliverySpec,
+    timeline: &NleTimeline,
+    program_frames: u64,
+    mut pixel: impl FnMut(u64, u64, u64) -> DeliveryResult<Option<[u8; 3]>>,
+) -> DeliveryResult<((u32, u32), Vec<u8>)> {
+    let state = timeline.state();
+    let ft = state
+        .frame_ticks()
+        .ok_or_else(|| NleDeliveryError::Render("invalid frame clock".into()))?;
     let mut video: Vec<_> = state
         .clips
         .values()
@@ -1247,10 +1295,6 @@ fn render_poster(
     let h = u64::from(spec.height);
     for (k, clip) in video.iter().enumerate() {
         let mid_frame = clip.start_tick / ft + clip.duration_ticks / ft / 2;
-        let mix = asm
-            .timeline
-            .resolve_mix_at_tick(mid_frame * ft, ResolutionTier::Full4K, full, full)
-            .ok_or_else(|| NleDeliveryError::Render(format!("no picture at frame {mid_frame}")))?;
         let col = (k % SHEET_COLUMNS) as u32;
         let row = (k / SHEET_COLUMNS) as u32;
         let ox = SHEET_GUTTER + col * (tw + SHEET_GUTTER);
@@ -1259,7 +1303,9 @@ fn render_poster(
             for tx in 0..tw {
                 let x = u64::from(tx) * w / u64::from(tw);
                 let y = u64::from(ty) * h / u64::from(th);
-                let px = mix_pixel(spec, &mix, x, y)?;
+                let px = pixel(mid_frame, x, y)?.ok_or_else(|| {
+                    NleDeliveryError::Render(format!("no picture at frame {mid_frame}"))
+                })?;
                 put(&mut rgba, ox + tx, oy + ty, px);
             }
         }
@@ -1272,14 +1318,7 @@ fn render_poster(
     for sx in 0..strip_w {
         let frame = sx * program_frames / strip_w;
         let tick = frame * ft;
-        let picture =
-            match asm
-                .timeline
-                .resolve_mix_at_tick(tick, ResolutionTier::Full4K, full, full)
-            {
-                Some(mix) => mix_pixel(spec, &mix, w / 2, h / 2)?,
-                None => [0, 0, 0],
-            };
+        let picture = pixel(frame, w / 2, h / 2)?.unwrap_or([0, 0, 0]);
         let audible = state.clips.values().any(|c| {
             state.track_kind(c.track_id) == Some(TrackKind::Audio)
                 && tick >= c.start_tick
@@ -1674,8 +1713,47 @@ pub fn run_nle_delivery_bridge(
     let (edl, edl_text) = export_edl(spec, &asm)?;
     let events = delivery_events(&asm, &edl)?;
     let mix = render_mix(spec, &asm, program_frames)?;
+    let poster = render_poster(spec, &asm, program_frames)?;
+    let package = DeliveryPackage {
+        program_frames,
+        edl,
+        edl_text,
+        events,
+        mix,
+        poster,
+    };
+    publish_package(spec, &asm, package, &out_dir, db)
+}
+
+/// Everything computed for one delivery, before encoding and publication.
+struct DeliveryPackage {
+    program_frames: u64,
+    edl: EdlDocument,
+    edl_text: String,
+    events: Vec<DeliveryEvent>,
+    mix: MixOutcome,
+    /// Contact-sheet size and RGBA8 pixels.
+    poster: ((u32, u32), Vec<u8>),
+}
+
+/// Encodes the poster and manifest, writes the artifacts all-or-nothing to
+/// the validated `out_dir` and registers them in `db`.
+fn publish_package(
+    spec: &NleDeliverySpec,
+    asm: &Assembled,
+    package: DeliveryPackage,
+    out_dir: &Path,
+    db: &mut AssetDb,
+) -> DeliveryResult<NleDeliveryReport> {
+    let DeliveryPackage {
+        program_frames,
+        edl,
+        edl_text,
+        events,
+        mix,
+        poster: (poster_size, poster_rgba),
+    } = package;
     let wav_frames = mix.pcm.len() as u64;
-    let (poster_size, poster_rgba) = render_poster(spec, &asm, program_frames)?;
     let png = mediaio::export_rgba_png_bytes(poster_size.0, poster_size.1, &poster_rgba)
         .map_err(NleDeliveryError::Render)?;
     let duration_tc = Timecode::from_frame_index(program_frames, asm.rate)
@@ -1782,7 +1860,7 @@ pub fn run_nle_delivery_bridge(
         .iter()
         .map(|(_, file, _, bytes)| (file.as_str(), bytes.as_slice()))
         .collect();
-    write_artifacts_atomically(&out_dir, &job_dir, &spec.name, &files)?;
+    write_artifacts_atomically(out_dir, &job_dir, &spec.name, &files)?;
     *db = staged;
 
     Ok(NleDeliveryReport {
@@ -1802,4 +1880,291 @@ pub fn run_nle_delivery_bridge(
         manifest_json: manifest,
         artifacts,
     })
+}
+
+// ---------------------------------------------------------------- live edits
+
+/// One rendered program frame, straight 8-bit RGBA, row-major.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RenderedFrame {
+    /// Program frame index the picture was rendered for.
+    pub index: u64,
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<[u8; 4]>,
+}
+
+/// An existing edit to deliver with [`run_live_nle_delivery`].
+///
+/// The timeline must run at one tick per audio sample. Every clip needs an
+/// entry in `clip_names` and every used asset one in `reels`.
+#[derive(Debug, Clone)]
+pub struct LiveDeliveryInput {
+    /// Delivery name; used for the output directory, file names and EDL title.
+    pub name: String,
+    /// Size of the rendered program frames in pixels (even).
+    pub width: u32,
+    pub height: u32,
+    /// Integrated-loudness target in LUFS.
+    pub target_lufs: f64,
+    /// True-peak ceiling in dBTP.
+    pub max_true_peak_dbtp: f64,
+    pub timeline: NleTimeline,
+    /// Mixer built from `timeline`. Its master gain is replaced by the
+    /// loudness normalization.
+    pub mixer: AudioMixer,
+    /// Unique clip name per timeline clip.
+    pub clip_names: BTreeMap<ClipId, String>,
+    /// CMX 3600 reel name per asset; two assets may not share a reel.
+    pub reels: BTreeMap<u32, String>,
+}
+
+/// Validates `input` and returns the format-only spec, the timeline with its
+/// lookup tables, and the program length in frames.
+fn prepare_live(input: LiveDeliveryInput) -> DeliveryResult<(NleDeliverySpec, Assembled, u64)> {
+    validate_delivery_name(&input.name)?;
+    let state = input.timeline.state();
+    let fps = u32::try_from(state.fps)
+        .ok()
+        .filter(|f| SUPPORTED_FPS.contains(f))
+        .ok_or_else(|| {
+            invalid(format!(
+                "fps {} unsupported (expected one of {SUPPORTED_FPS:?})",
+                state.fps
+            ))
+        })?;
+    let sample_rate = input.mixer.sample_rate();
+    if !SUPPORTED_SAMPLE_RATES.contains(&sample_rate) {
+        return Err(invalid(format!(
+            "sample rate {sample_rate} unsupported (expected one of {SUPPORTED_SAMPLE_RATES:?})"
+        )));
+    }
+    if state.ticks_per_sec != u64::from(sample_rate) {
+        return Err(invalid(format!(
+            "timeline runs at {} ticks per second, expected one per sample at {sample_rate} Hz",
+            state.ticks_per_sec
+        )));
+    }
+    if !(MIN_DIMENSION..=MAX_WIDTH).contains(&input.width)
+        || !(MIN_DIMENSION..=MAX_HEIGHT).contains(&input.height)
+        || !input.width.is_multiple_of(2)
+        || !input.height.is_multiple_of(2)
+    {
+        return Err(invalid(format!(
+            "resolution {}x{} must be even and within {MIN_DIMENSION}..={MAX_WIDTH} x {MIN_DIMENSION}..={MAX_HEIGHT}",
+            input.width, input.height
+        )));
+    }
+    in_range(
+        "target_lufs",
+        input.target_lufs,
+        MIN_TARGET_LUFS,
+        MAX_TARGET_LUFS,
+    )?;
+    in_range(
+        "max_true_peak_dbtp",
+        input.max_true_peak_dbtp,
+        MIN_TRUE_PEAK_CEILING_DBTP,
+        MAX_TRUE_PEAK_CEILING_DBTP,
+    )?;
+
+    let integrity = input.timeline.check_integrity();
+    if !integrity.is_clean() {
+        return Err(NleDeliveryError::Timeline(format!(
+            "integrity check failed: {:?}",
+            integrity.issues
+        )));
+    }
+    let rate = TimecodeRate::from_integer_fps(fps)
+        .ok_or_else(|| invalid(format!("fps {fps} has no timecode rate")))?;
+    let ft = state
+        .frame_ticks()
+        .ok_or_else(|| NleDeliveryError::Timeline("invalid frame clock".into()))?;
+
+    let mut names = BTreeSet::new();
+    let mut reel_assets: BTreeMap<&str, u32> = BTreeMap::new();
+    let mut tracks: [BTreeSet<TrackId>; 2] = Default::default();
+    let mut counts = [0_usize; 2];
+    let mut timeline_audio = Vec::new();
+    for clip in state.clips.values() {
+        let name = input
+            .clip_names
+            .get(&clip.id)
+            .ok_or_else(|| invalid(format!("clip {} has no name", clip.id)))?;
+        validate_ident("clip name", name)?;
+        if !names.insert(name.as_str()) {
+            return Err(invalid(format!("duplicate clip name {name:?}")));
+        }
+        let reel = input.reels.get(&clip.asset_id).ok_or_else(|| {
+            invalid(format!(
+                "clip {name:?}: asset {} has no reel",
+                clip.asset_id
+            ))
+        })?;
+        validate_reel(reel)?;
+        if *reel_assets.entry(reel).or_insert(clip.asset_id) != clip.asset_id {
+            return Err(invalid(format!("reel {reel:?} names more than one asset")));
+        }
+        for (what, ticks) in [
+            ("record start", clip.start_tick),
+            ("duration", clip.duration_ticks),
+            ("source in-point", clip.source_in_tick),
+        ] {
+            if !ticks.is_multiple_of(ft) {
+                return Err(NleDeliveryError::Timeline(format!(
+                    "clip {name:?}: {what} at tick {ticks} is not on a frame boundary"
+                )));
+            }
+        }
+        let audio = state.track_kind(clip.track_id) == Some(TrackKind::Audio);
+        tracks[usize::from(audio)].insert(clip.track_id);
+        counts[usize::from(audio)] += 1;
+        if audio {
+            timeline_audio.push((clip.start_tick, clip.source_in_tick, clip.duration_ticks));
+        }
+    }
+    for (what, count, cap) in [
+        ("video", counts[0], MAX_VIDEO_CLIPS),
+        ("audio", counts[1], MAX_AUDIO_CLIPS),
+    ] {
+        if count == 0 || count > cap {
+            return Err(invalid(format!(
+                "{what} clip count {count} outside 1..={cap}"
+            )));
+        }
+    }
+    let mut mixer_audio: Vec<_> = input
+        .mixer
+        .clips()
+        .iter()
+        .map(|c| (c.start, c.source_in, c.frames))
+        .collect();
+    timeline_audio.sort_unstable();
+    mixer_audio.sort_unstable();
+    if timeline_audio != mixer_audio {
+        return Err(NleDeliveryError::Audio(
+            "mixer clips do not match the timeline's audio clips".into(),
+        ));
+    }
+
+    let program = input.timeline.total_duration_ticks() / ft;
+    let fps64 = u64::from(fps);
+    if !(MIN_PROGRAM_SECS * fps64..=MAX_PROGRAM_SECS * fps64).contains(&program) {
+        return Err(invalid(format!(
+            "program length {program} frames outside {MIN_PROGRAM_SECS}..={MAX_PROGRAM_SECS} s at {fps} fps"
+        )));
+    }
+
+    let spec = NleDeliverySpec {
+        name: input.name,
+        fps,
+        width: input.width,
+        height: input.height,
+        sample_rate,
+        target_lufs: input.target_lufs,
+        max_true_peak_dbtp: input.max_true_peak_dbtp,
+        video_clips: Vec::new(),
+        audio_clips: Vec::new(),
+    };
+    let asm = Assembled {
+        timeline: input.timeline,
+        rate,
+        clip_names: input.clip_names,
+        reels: input.reels,
+        video_tracks: tracks[0].len(),
+        audio_tracks: tracks[1].len(),
+        audio_clip_ids: Vec::new(),
+    };
+    Ok((spec, asm, program))
+}
+
+/// Refuses edits a CMX 3600 EDL cannot express: it has a single video channel
+/// and `A1..A9`, so events sharing a channel must not overlap in record time.
+fn check_edl_channels(asm: &Assembled, doc: &EdlDocument) -> DeliveryResult<()> {
+    let state = asm.timeline.state();
+    let mut clips: Vec<_> = state.clips.values().collect();
+    clips.sort_by_key(|c| (c.start_tick, c.track_id, c.id));
+    // Latest-ending clip so far per channel; clips arrive in start order.
+    let mut last = Vec::new();
+    for (clip, event) in clips.into_iter().zip(&doc.events) {
+        match last.iter_mut().find(|(track, _)| *track == event.track) {
+            None => last.push((event.track, clip)),
+            Some((track, prev)) => {
+                if clip.start_tick < prev.end_tick() {
+                    let name = |id| asm.clip_names.get(&id).map_or("?", String::as_str);
+                    return Err(NleDeliveryError::Edl(format!(
+                        "clips {:?} and {:?} overlap on EDL channel {track:?}; flatten the layers before delivery",
+                        name(prev.id),
+                        name(clip.id)
+                    )));
+                }
+                *prev = clip;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Delivers an existing edit: same artifacts, checks and publication rules as
+/// [`run_nle_delivery_bridge`], with the poster sampled from frames returned by
+/// `render_frame` and the mix taken from `input.mixer`.
+///
+/// `render_frame(index)` must return program frame `index` at the input size.
+/// It is only called once everything else has been validated and mixed, and
+/// only for frames the poster shows. Nothing is written or registered on error.
+pub fn run_live_nle_delivery(
+    mut input: LiveDeliveryInput,
+    mut render_frame: impl FnMut(u64) -> Result<RenderedFrame, String>,
+    out_dir: &Path,
+    db: &mut AssetDb,
+) -> Result<NleDeliveryReport, NleDeliveryError> {
+    let out_dir = validate_out_dir(out_dir)?;
+    // Normalization sets the master gain, so measure the mix at unity.
+    input
+        .mixer
+        .set_master_gain_db(0.0)
+        .map_err(NleDeliveryError::Audio)?;
+    let mixer = input.mixer.clone();
+    let (spec, asm, program_frames) = prepare_live(input)?;
+    let (edl, edl_text) = export_edl(&spec, &asm)?;
+    check_edl_channels(&asm, &edl)?;
+    let events = delivery_events(&asm, &edl)?;
+    let mix = master_mix(&spec, mixer, program_frames)?;
+
+    let width = spec.width as usize;
+    let mut current: Option<RenderedFrame> = None;
+    let poster = compose_poster(&spec, &asm.timeline, program_frames, |index, x, y| {
+        if current.as_ref().is_none_or(|f| f.index != index) {
+            let frame = render_frame(index)
+                .map_err(|e| NleDeliveryError::Render(format!("frame {index}: {e}")))?;
+            if frame.index != index
+                || (frame.width, frame.height) != (spec.width, spec.height)
+                || frame.rgba.len() != width * spec.height as usize
+            {
+                return Err(NleDeliveryError::Render(format!(
+                    "asked for frame {index} at {}x{}, got frame {} at {}x{} with {} pixels",
+                    spec.width,
+                    spec.height,
+                    frame.index,
+                    frame.width,
+                    frame.height,
+                    frame.rgba.len()
+                )));
+            }
+            current = Some(frame);
+        }
+        Ok(current
+            .as_ref()
+            .and_then(|f| f.rgba.get(y as usize * width + x as usize))
+            .map(|p| [p[0], p[1], p[2]]))
+    })?;
+    let package = DeliveryPackage {
+        program_frames,
+        edl,
+        edl_text,
+        events,
+        mix,
+        poster,
+    };
+    publish_package(&spec, &asm, package, &out_dir, db)
 }
