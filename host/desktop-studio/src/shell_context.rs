@@ -4,7 +4,8 @@ use crate::{
     DesktopStudioApp,
     game_preview::GamePreview,
     modes_ui::{ModeUiFrame, UiRect},
-    studio_shell::{MediaStudioState, StudioId, StudioMode},
+    studio_shell::{MediaStudioState, StudioId, StudioMode, StudioTheme},
+    win32_host::HostEvent,
 };
 use timeline::{
     edit::Edit,
@@ -74,17 +75,147 @@ pub fn view_at(
 /// The view a function key selects under `keymap` (F1–F4 by default), resolved through the same
 /// action names as the footer buttons.
 pub fn view_for_function_key(keymap: &crate::studio_shell::Keymap, n: u8) -> Option<StudioMode> {
-    let binding = keymap.bindings.get(&format!("F{n}"))?;
+    let binding = keymap.resolve(&format!("F{n}")).ok()??;
     VIEWS
         .iter()
         .find(|(_, _, action, _)| *action == binding)
         .map(|&(mode, ..)| mode)
 }
 
+/// Maps a shortcut action identifier (e.g. `"switch_edit"`) to its target [`StudioMode`].
+pub fn mode_for_shortcut_action(action: &str) -> Option<StudioMode> {
+    match action {
+        "switch_model" => Some(StudioMode::Model),
+        "switch_paint" => Some(StudioMode::Paint),
+        "switch_engine" => Some(StudioMode::Engine),
+        "switch_edit" => Some(StudioMode::Edit),
+        "switch_cad" => Some(StudioMode::Cad),
+        "switch_media" => Some(StudioMode::Media),
+        "switch_audio" => Some(StudioMode::Audio),
+        "switch_sim" => Some(StudioMode::Sim),
+        "switch_dev" => Some(StudioMode::Dev),
+        "switch_eda" => Some(StudioMode::Eda),
+        "switch_geo" => Some(StudioMode::Geo),
+        _ => None,
+    }
+}
+
 impl DesktopStudioApp {
-    pub(crate) fn function_key(&mut self, n: u8) {
-        if let Some(mode) = view_for_function_key(&self.workspace.keymap, n) {
+    /// Resolves `chord` through the active keymap and dispatches the bound studio action.
+    ///
+    /// Returns `Ok(true)` if `chord` resolved to a known action and executed it,
+    /// `Ok(false)` if `chord` is unbound or maps to an unrecognised action, and `Err(...)`
+    /// if `chord` cannot be parsed or the dispatched action fails.
+    pub fn dispatch_shortcut(&mut self, chord: &str) -> Result<bool, String> {
+        self.sync_shell_appearance();
+        let Some(action) = self.resolve_shortcut(chord).map_err(|e| e.to_string())? else {
+            return Ok(false);
+        };
+        self.dispatch_shortcut_action(&action)
+    }
+
+    /// Dispatches a named shortcut action directly against live studio state.
+    pub fn dispatch_shortcut_action(&mut self, action: &str) -> Result<bool, String> {
+        if let Some(mode) = mode_for_shortcut_action(action) {
             self.select_view(mode);
+            return Ok(true);
+        }
+        match action {
+            "undo" => {
+                self.handle_event(HostEvent::Undo)?;
+                Ok(true)
+            }
+            "redo" => {
+                self.handle_event(HostEvent::Redo)?;
+                Ok(true)
+            }
+            "save_workspace" | "project_save" => {
+                self.handle_event(HostEvent::SaveProject)?;
+                Ok(true)
+            }
+            "project_save_as" => {
+                self.handle_event(HostEvent::SaveProjectAs)?;
+                Ok(true)
+            }
+            "project_open" => {
+                self.handle_event(HostEvent::OpenProject)?;
+                Ok(true)
+            }
+            "project_new" => {
+                self.handle_event(HostEvent::NewProject)?;
+                Ok(true)
+            }
+            "save_level" => {
+                self.handle_event(HostEvent::SaveLevel)?;
+                Ok(true)
+            }
+            "load_level" => {
+                self.handle_event(HostEvent::LoadLevel)?;
+                Ok(true)
+            }
+            "toggle_pause" => {
+                self.handle_event(HostEvent::TogglePause)?;
+                Ok(true)
+            }
+            "run_preset" => {
+                self.handle_event(HostEvent::RunPreset)?;
+                Ok(true)
+            }
+            "toggle_sculpt" => {
+                self.handle_event(HostEvent::ToggleSculptMode)?;
+                Ok(true)
+            }
+            "toggle_adaptive" => {
+                self.handle_event(HostEvent::ToggleAdaptive)?;
+                Ok(true)
+            }
+            "cycle_adaptive_viz" => {
+                self.handle_event(HostEvent::CycleAdaptiveViz)?;
+                Ok(true)
+            }
+            "cycle_placement_tool" => {
+                self.handle_event(HostEvent::CyclePlacementTool)?;
+                Ok(true)
+            }
+            "toggle_playtest" | "play_in_editor" => {
+                self.handle_event(HostEvent::TogglePlaytest)?;
+                Ok(true)
+            }
+            "delete_selected" => {
+                self.handle_event(HostEvent::DeleteSelected)?;
+                Ok(true)
+            }
+            "cycle_sun_angle" => {
+                self.handle_event(HostEvent::CycleSunAngle)?;
+                Ok(true)
+            }
+            "cycle_biome" => {
+                self.handle_event(HostEvent::CycleBiome)?;
+                Ok(true)
+            }
+            "reset_camera" => {
+                self.handle_event(HostEvent::ResetViewportCamera)?;
+                Ok(true)
+            }
+            "theme_dark" => {
+                self.set_theme(StudioTheme::DarkForge);
+                Ok(true)
+            }
+            "theme_daylight" => {
+                self.set_theme(StudioTheme::DaylightCad);
+                Ok(true)
+            }
+            "theme_high_contrast" => {
+                self.set_theme(StudioTheme::HighContrast);
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+
+    pub(crate) fn function_key(&mut self, n: u8) {
+        if let Err(err) = self.dispatch_shortcut(&format!("F{n}")) {
+            self.mode_status = err;
         }
     }
 
@@ -99,6 +230,7 @@ impl DesktopStudioApp {
     }
 
     pub(crate) fn sync_active_studio_from_workspace_mode(&mut self) {
+        self.sync_shell_appearance_from_workspace();
         let mode = self.workspace.active_mode;
         if self.provider_mode(self.active_studio) != mode {
             self.cancel_contact();

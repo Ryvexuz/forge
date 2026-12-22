@@ -1,8 +1,10 @@
 //! Zero-copy Studio UI shell workspace, lazy panel lifecycle, keymaps, and themes (Node 5.4).
 
 use std::collections::BTreeMap;
+use std::fmt;
 
 use agent_api::{AgentSession, BuiltLevel, PolicyBudget};
+use editor_shell::hotkey::{Chord, HotkeyError, Keymap as EditorKeymap};
 use live_link::LiveDocument;
 
 use super::interactive::StudioInteractiveState;
@@ -22,8 +24,9 @@ pub enum StudioMode {
     Geo,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub enum StudioTheme {
+    #[default]
     DarkForge,
     DaylightCad,
     HighContrast,
@@ -36,9 +39,234 @@ pub struct PanelLifecycle {
     pub deactivations: usize,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KeymapError {
+    InvalidChord {
+        chord: String,
+        reason: String,
+    },
+    InvalidAction {
+        action: String,
+        reason: String,
+    },
+    Conflict {
+        chord: String,
+        existing_action: String,
+        requested_action: String,
+    },
+    NotBound {
+        chord: String,
+    },
+}
+
+impl fmt::Display for KeymapError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidChord { chord, reason } => {
+                write!(f, "invalid shortcut chord '{chord}': {reason}")
+            }
+            Self::InvalidAction { action, reason } => {
+                write!(f, "invalid shortcut action '{action}': {reason}")
+            }
+            Self::Conflict {
+                chord,
+                existing_action,
+                requested_action,
+            } => write!(
+                f,
+                "shortcut conflict: '{chord}' is already bound to '{existing_action}' (cannot bind '{requested_action}')"
+            ),
+            Self::NotBound { chord } => {
+                write!(f, "shortcut '{chord}' is not currently bound")
+            }
+        }
+    }
+}
+
+impl std::error::Error for KeymapError {}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Keymap {
     pub bindings: BTreeMap<String, String>,
+}
+
+fn parse_chord(chord: &str) -> Result<Chord, KeymapError> {
+    Chord::parse(chord).map_err(|err| KeymapError::InvalidChord {
+        chord: chord.to_string(),
+        reason: err.to_string(),
+    })
+}
+
+fn validate_action(action: &str) -> Result<String, KeymapError> {
+    let trimmed = action.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+        return Err(KeymapError::InvalidAction {
+            action: action.to_string(),
+            reason: "action must be non-empty and contain no control characters".to_string(),
+        });
+    }
+    Ok(trimmed.to_string())
+}
+
+impl Keymap {
+    pub fn canonicalize_chord(chord: &str) -> Result<String, KeymapError> {
+        Ok(parse_chord(chord)?.to_string())
+    }
+
+    fn find_chord_entry(&self, target: &Chord) -> Option<(&str, &str)> {
+        let canonical = target.to_string();
+        if let Some((k, v)) = self.bindings.get_key_value(&canonical) {
+            return Some((k.as_str(), v.as_str()));
+        }
+        self.bindings.iter().find_map(|(k, v)| {
+            Chord::parse(k)
+                .ok()
+                .filter(|parsed| parsed == target)
+                .map(|_| (k.as_str(), v.as_str()))
+        })
+    }
+
+    /// Resolves `chord` (case- and modifier-order-insensitively) to its bound action.
+    pub fn resolve(&self, chord: &str) -> Result<Option<&str>, KeymapError> {
+        let parsed = parse_chord(chord)?;
+        Ok(self.find_chord_entry(&parsed).map(|(_, action)| action))
+    }
+
+    /// Returns the first bound chord string for `action`, if any.
+    pub fn chord_for_action(&self, action: &str) -> Option<&str> {
+        self.bindings
+            .iter()
+            .find(|(_, bound)| bound.as_str() == action)
+            .map(|(key, _)| key.as_str())
+    }
+
+    /// Binds `chord` to `action`, refusing if `chord` is already bound (without mutating).
+    pub fn try_bind(&mut self, chord: &str, action: &str) -> Result<String, KeymapError> {
+        let action = validate_action(action)?;
+        let parsed = parse_chord(chord)?;
+        let canonical = parsed.to_string();
+        if let Some((_, existing)) = self.find_chord_entry(&parsed) {
+            return Err(KeymapError::Conflict {
+                chord: canonical,
+                existing_action: existing.to_string(),
+                requested_action: action,
+            });
+        }
+        self.bindings.insert(canonical.clone(), action);
+        Ok(canonical)
+    }
+
+    /// Rebinds `action` onto `new_chord`, clearing `action`'s prior chord(s).
+    ///
+    /// Refuses with [`KeymapError::Conflict`] without mutating existing bindings if
+    /// `new_chord` is already assigned to a different action.
+    pub fn try_rebind_action(
+        &mut self,
+        action: &str,
+        new_chord: &str,
+    ) -> Result<String, KeymapError> {
+        let action = validate_action(action)?;
+        let parsed = parse_chord(new_chord)?;
+        let canonical = parsed.to_string();
+        if let Some((existing_key, existing_action)) = self
+            .find_chord_entry(&parsed)
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+        {
+            if existing_action != action {
+                return Err(KeymapError::Conflict {
+                    chord: canonical,
+                    existing_action,
+                    requested_action: action,
+                });
+            }
+            if existing_key != canonical {
+                self.bindings.remove(&existing_key);
+                self.bindings.insert(canonical.clone(), action);
+            }
+            return Ok(canonical);
+        }
+        self.bindings.retain(|_, bound| bound != &action);
+        self.bindings.insert(canonical.clone(), action);
+        Ok(canonical)
+    }
+
+    /// Moves the action currently bound to `old_chord` onto `new_chord`.
+    ///
+    /// Refuses without side effects if `old_chord` is unbound or `new_chord` is already
+    /// assigned to a different action.
+    pub fn try_rebind_key(
+        &mut self,
+        old_chord: &str,
+        new_chord: &str,
+    ) -> Result<String, KeymapError> {
+        let old_parsed = parse_chord(old_chord)?;
+        let new_parsed = parse_chord(new_chord)?;
+        let Some((old_key, action)) = self
+            .find_chord_entry(&old_parsed)
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+        else {
+            return Err(KeymapError::NotBound {
+                chord: old_parsed.to_string(),
+            });
+        };
+        let new_canonical = new_parsed.to_string();
+        if old_parsed == new_parsed {
+            if old_key != new_canonical {
+                self.bindings.remove(&old_key);
+                self.bindings.insert(new_canonical.clone(), action);
+            }
+            return Ok(new_canonical);
+        }
+        if let Some((_, existing_action)) = self.find_chord_entry(&new_parsed) {
+            return Err(KeymapError::Conflict {
+                chord: new_canonical,
+                existing_action: existing_action.to_string(),
+                requested_action: action,
+            });
+        }
+        self.bindings.remove(&old_key);
+        self.bindings.insert(new_canonical.clone(), action);
+        Ok(new_canonical)
+    }
+
+    /// Removes the binding for `chord` (if present) and returns the unbound action.
+    pub fn unbind(&mut self, chord: &str) -> Result<Option<String>, KeymapError> {
+        let parsed = parse_chord(chord)?;
+        let Some(existing_key) = self.find_chord_entry(&parsed).map(|(k, _)| k.to_string()) else {
+            return Ok(None);
+        };
+        Ok(self.bindings.remove(&existing_key))
+    }
+
+    /// Exports all global bindings into `editor_shell::hotkey::Keymap`, rejecting conflicts.
+    pub fn to_editor_keymap(&self) -> Result<EditorKeymap, KeymapError> {
+        let mut out = EditorKeymap::new();
+        for (chord, action) in &self.bindings {
+            out.bind(None, chord, action).map_err(|err| match err {
+                HotkeyError::Duplicate { chord, .. } => {
+                    let existing = Chord::parse(&chord)
+                        .ok()
+                        .and_then(|c| out.resolve(None, &c))
+                        .unwrap_or("")
+                        .to_string();
+                    KeymapError::Conflict {
+                        chord,
+                        existing_action: existing,
+                        requested_action: action.clone(),
+                    }
+                }
+                HotkeyError::BadCommand => KeymapError::InvalidAction {
+                    action: action.clone(),
+                    reason: err.to_string(),
+                },
+                other => KeymapError::InvalidChord {
+                    chord: chord.clone(),
+                    reason: other.to_string(),
+                },
+            })?;
+        }
+        Ok(out)
+    }
 }
 
 impl Default for Keymap {
@@ -143,6 +371,34 @@ impl StudioWorkspace {
         self.keymap.bindings.insert(key.into(), action.into());
     }
 
+    pub fn try_bind_key(&mut self, chord: &str, action: &str) -> Result<String, KeymapError> {
+        self.keymap.try_bind(chord, action)
+    }
+
+    pub fn try_rebind_action(
+        &mut self,
+        action: &str,
+        new_chord: &str,
+    ) -> Result<String, KeymapError> {
+        self.keymap.try_rebind_action(action, new_chord)
+    }
+
+    pub fn try_rebind_key(
+        &mut self,
+        old_chord: &str,
+        new_chord: &str,
+    ) -> Result<String, KeymapError> {
+        self.keymap.try_rebind_key(old_chord, new_chord)
+    }
+
+    pub fn unbind_key(&mut self, chord: &str) -> Result<Option<String>, KeymapError> {
+        self.keymap.unbind(chord)
+    }
+
+    pub fn resolve_key(&self, chord: &str) -> Result<Option<&str>, KeymapError> {
+        self.keymap.resolve(chord)
+    }
+
     pub fn set_theme(&mut self, theme: StudioTheme) {
         self.theme = theme;
     }
@@ -156,6 +412,7 @@ impl StudioWorkspace {
 
     pub fn build_level_with_agent(&self, brief: &str) -> Result<BuiltLevel, String> {
         let mut sess = AgentSession::new(PolicyBudget::default());
-        sess.build_level_from_brief(brief).map_err(|e| e.to_string())
+        sess.build_level_from_brief(brief)
+            .map_err(|e| e.to_string())
     }
 }
