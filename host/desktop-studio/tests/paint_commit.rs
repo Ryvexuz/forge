@@ -545,6 +545,11 @@ fn package_export_flushes_pending_paint() {
     let dir = scratch_dir("package-export");
     let pkg_dir = dir.join("pkg");
     let mut app = image_studio_app();
+    app.execute_mode_ui_action(ModeUiAction::ImagePaintStart { u: 0.8, v: 0.8 })
+        .unwrap();
+    app.handle_event(HostEvent::ViewportPointerUp).unwrap();
+    assert_eq!(source_version(&app), Some(1));
+
     app.execute_mode_ui_action(ModeUiAction::ImagePaintStart { u: 0.25, v: 0.25 })
         .unwrap();
     app.execute_mode_ui_action(ModeUiAction::ImagePaintDrag { u: 0.45, v: 0.45 })
@@ -555,7 +560,7 @@ fn package_export_flushes_pending_paint() {
     let summary = app.export_portable_game_package(&pkg_dir, None).unwrap();
     assert!(!summary.is_empty());
     assert!(!app.workspace.interactive.paint.has_pending_commit());
-    assert_eq!(source_version(&app), Some(1));
+    assert_eq!(source_version(&app), Some(2));
     assert!(source_payload_matches_canvas(&app));
 
     let png_bytes = std::fs::read(pkg_dir.join("assets").join("hero_albedo.png")).unwrap();
@@ -568,12 +573,17 @@ fn package_export_flushes_pending_paint() {
 #[test]
 fn run_script_text_flushes_pending_paint_before_graph_assign() {
     let mut app = image_studio_app();
+    app.execute_mode_ui_action(ModeUiAction::ImagePaintStart { u: 0.8, v: 0.8 })
+        .unwrap();
+    app.handle_event(HostEvent::ViewportPointerUp).unwrap();
+    assert_eq!(source_version(&app), Some(1));
+
     app.execute_mode_ui_action(ModeUiAction::ImagePaintStart { u: 0.3, v: 0.3 })
         .unwrap();
     app.execute_mode_ui_action(ModeUiAction::ImagePaintDrag { u: 0.4, v: 0.4 })
         .unwrap();
     assert!(app.workspace.interactive.paint.has_pending_commit());
-    assert_eq!(source_version(&app), None);
+    assert_eq!(source_version(&app), Some(1));
 
     app.run_script_text(
         "graph_new\ngraph_add image.gradient 0 0\ngraph_add image.solid 0 40 0.2\ngraph_add image.blend 80 20 0.5\ngraph_connect 0 2 a\ngraph_connect 1 2 b\ngraph_assign 2 1",
