@@ -187,6 +187,14 @@ const EXPECTED: &[&str] = &[
     "workflow_schedule",
     "workflow_report",
     "workflow_catalog",
+    "eda_live_thermal",
+    "geo_live_terrain",
+    "dcc_live_bundle",
+    "daw_live_mixdown",
+    "image_live_pbr",
+    "media_live_delivery",
+    "dcc_live_lod",
+    "cad_live_fem",
 ];
 
 fn registered() -> Vec<&'static str> {

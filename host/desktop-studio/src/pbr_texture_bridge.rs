@@ -32,6 +32,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use asset_db::{AssetDb, AssetId, AssetKind, sha256_hex};
 use foundation::json::{JsonValue, to_json_canonical};
+use raster::layer::{BlendMode as RasterBlendMode, composite_pixel};
 use texture_author::mipmap::{
     MipChain, MipConfig, MipFilter, MipInput, WrapMode, generate_mipmaps, mip_level_count,
 };
@@ -1217,6 +1218,841 @@ pub fn run_pbr_texture_bridge(
         height,
         material_dir,
         layer_names: stack.layers.iter().map(|l| l.name.clone()).collect(),
+        maps,
+        stats,
+        manifest_json,
+        manifest_sha256,
+        manifest_path,
+        manifest_uri,
+        manifest_asset_id,
+    })
+}
+
+/// Largest number of painted layers accepted by [`run_pbr_texture_bridge_from_layers`].
+pub const MAX_PAINTED_LAYERS: usize = 64;
+
+/// Which PBR map channel(s) a painted layer writes into.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PbrLayerChannel {
+    /// Full material layer: painted RGBA composites into albedo, and pixel coverage
+    /// weights optional roughness/metallic overrides (leaves normal and occlusion untouched).
+    Material,
+    /// Base color (albedo) only; leaves normal, roughness, metallic, and occlusion untouched.
+    Albedo,
+    /// Tangent-space normal map (+Y up, encoded in linear `[0, 1]` RGB where `0.5` is `0.0`);
+    /// leaves albedo and ORM untouched.
+    Normal,
+    /// Scalar roughness in `[0, 1]` (ORM green channel); leaves albedo, normal, metallic,
+    /// and occlusion untouched.
+    Roughness,
+    /// Scalar metallic in `[0, 1]` (ORM blue channel); leaves albedo, normal, roughness,
+    /// and occlusion untouched.
+    Metallic,
+    /// Height field in `[0, 1]` converted to tangent-space normals via wrapped central
+    /// differences; leaves albedo and ORM untouched.
+    Height,
+    /// Ambient occlusion in `[0, 1]` (ORM red channel); leaves albedo, normal, roughness,
+    /// and metallic untouched.
+    Occlusion,
+}
+
+impl PbrLayerChannel {
+    /// Stable lowercase identifier recorded in manifests.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Material => "material",
+            Self::Albedo => "albedo",
+            Self::Normal => "normal",
+            Self::Roughness => "roughness",
+            Self::Metallic => "metallic",
+            Self::Height => "height",
+            Self::Occlusion => "occlusion",
+        }
+    }
+}
+
+/// One painted layer supplied to [`run_pbr_texture_bridge_from_layers`].
+///
+/// All pixel, mask, and optional channel buffers are row-major with length `width * height`
+/// and store finite values in `[0.0, 1.0]`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PaintedPbrLayer {
+    /// Display name recorded in the manifest and report.
+    pub name: String,
+    /// Hidden layers (`false`) are recorded in the manifest but contribute nothing to any map.
+    pub visible: bool,
+    /// Layer opacity in `[0.0, 1.0]`.
+    pub opacity: f32,
+    /// W3C blend mode used when compositing this layer.
+    pub blend_mode: RasterBlendMode,
+    /// Target PBR channel(s) driven by this layer.
+    pub channel: PbrLayerChannel,
+    /// Row-major `width * height` straight linear RGBA pixels (`[r, g, b, a]` in `[0, 1]`).
+    ///
+    /// * `Material` / `Albedo`: linear base color RGB + straight alpha coverage.
+    /// * `Normal`: tangent-space normal encoded in `[0, 1]` RGB (`0.5` = `0.0`, +Y up) + alpha.
+    /// * `Roughness` / `Metallic` / `Height` / `Occlusion`: scalar value from RGB luminance
+    ///   (exact for grayscale `r == g == b`) + alpha coverage.
+    pub pixels: Vec<[f32; 4]>,
+    /// Optional row-major `width * height` mask in `[0.0, 1.0]` (`None` = uniform `1.0`).
+    pub mask: Option<Vec<f32>>,
+    /// Optional scalar roughness override in `[0.0, 1.0]` for `PbrLayerChannel::Material`.
+    pub roughness: Option<f32>,
+    /// Optional scalar metallic override in `[0.0, 1.0]` for `PbrLayerChannel::Material`.
+    pub metallic: Option<f32>,
+    /// Optional per-pixel roughness map (`width * height`, `[0, 1]`) for
+    /// `PbrLayerChannel::Material` (takes precedence over `roughness`).
+    pub roughness_map: Option<Vec<f32>>,
+    /// Optional per-pixel metallic map (`width * height`, `[0, 1]`) for
+    /// `PbrLayerChannel::Material` (takes precedence over `metallic`).
+    pub metallic_map: Option<Vec<f32>>,
+}
+
+impl PaintedPbrLayer {
+    /// Creates an empty transparent layer sized for `width * height`.
+    #[must_use]
+    pub fn transparent(
+        name: impl Into<String>,
+        channel: PbrLayerChannel,
+        width: usize,
+        height: usize,
+    ) -> Self {
+        Self {
+            name: name.into(),
+            visible: true,
+            opacity: 1.0,
+            blend_mode: RasterBlendMode::Normal,
+            channel,
+            pixels: vec![[0.0; 4]; width.saturating_mul(height)],
+            mask: None,
+            roughness: None,
+            metallic: None,
+            roughness_map: None,
+            metallic_map: None,
+        }
+    }
+}
+
+/// Inputs of one PBR bake driven by painted image layers.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PbrLayersBridgeSpec {
+    /// Material name: 1..=64 bytes of `[A-Za-z0-9_.-]`, not starting with `.`.
+    pub material_name: String,
+    /// Texture width in pixels: a power of two in `MIN_TEXTURE_DIM..=MAX_TEXTURE_DIM`.
+    pub width: usize,
+    /// Texture height in pixels: a power of two in `MIN_TEXTURE_DIM..=MAX_TEXTURE_DIM`.
+    pub height: usize,
+    /// Painted layers in bottom-to-top compositing order (`1..=MAX_PAINTED_LAYERS`).
+    pub layers: Vec<PaintedPbrLayer>,
+    /// Optional opaque linear fallback albedo behind transparent layers (`None` = transparent).
+    pub default_albedo: Option<[f32; 3]>,
+    /// Fallback roughness in `[0.0, 1.0]` before any layer writes roughness.
+    pub default_roughness: f32,
+    /// Fallback metallic in `[0.0, 1.0]` before any layer writes metallic.
+    pub default_metallic: f32,
+    /// Fallback occlusion in `[0.0, 1.0]` before any layer writes occlusion.
+    pub default_occlusion: f32,
+    /// Height scale for tangent-space normals derived from `Height` layers, `(0, MAX_NORMAL_STRENGTH]`.
+    pub normal_strength: f32,
+    /// How strongly occlusion darkens the ORM red channel, `[0.0, 1.0]`.
+    pub ao_strength: f32,
+}
+
+fn check_pixel_buffer_unit(
+    field: &'static str,
+    layer_idx: usize,
+    layer_name: &str,
+    expected: usize,
+    values: &[f32],
+) -> Result<(), PbrTextureBridgeError> {
+    if values.len() != expected {
+        return Err(PbrTextureBridgeError::InvalidParameter {
+            field,
+            reason: format!(
+                "layer {layer_idx} ({layer_name:?}) length {} does not match expected {expected}",
+                values.len()
+            ),
+        });
+    }
+    for (i, &v) in values.iter().enumerate() {
+        if !v.is_finite() || !(0.0..=1.0).contains(&v) {
+            return Err(PbrTextureBridgeError::InvalidParameter {
+                field,
+                reason: format!(
+                    "layer {layer_idx} ({layer_name:?}) index {i} value {v} must be finite and in [0, 1]"
+                ),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Fail-closed validation of a [`PbrLayersBridgeSpec`].
+pub fn validate_layers_spec(spec: &PbrLayersBridgeSpec) -> Result<(), PbrTextureBridgeError> {
+    validate_material_name(&spec.material_name)?;
+    if !valid_dim(spec.width) || !valid_dim(spec.height) {
+        return Err(PbrTextureBridgeError::InvalidDimensions {
+            width: spec.width,
+            height: spec.height,
+        });
+    }
+    if spec.layers.is_empty() {
+        return Err(PbrTextureBridgeError::InvalidParameter {
+            field: "layers",
+            reason: "at least one painted layer is required".to_owned(),
+        });
+    }
+    if spec.layers.len() > MAX_PAINTED_LAYERS {
+        return Err(PbrTextureBridgeError::InvalidParameter {
+            field: "layers",
+            reason: format!(
+                "{} layers exceeds maximum {MAX_PAINTED_LAYERS}",
+                spec.layers.len()
+            ),
+        });
+    }
+    if let Some(rgb) = spec.default_albedo {
+        check_rgb("default_albedo", rgb)?;
+    }
+    check_unit("default_roughness", spec.default_roughness)?;
+    check_unit("default_metallic", spec.default_metallic)?;
+    check_unit("default_occlusion", spec.default_occlusion)?;
+    check_range(
+        "normal_strength",
+        spec.normal_strength,
+        true,
+        MAX_NORMAL_STRENGTH,
+    )?;
+    check_unit("ao_strength", spec.ao_strength)?;
+
+    let expected = spec.width * spec.height;
+    for (idx, layer) in spec.layers.iter().enumerate() {
+        if !layer.opacity.is_finite() || !(0.0..=1.0).contains(&layer.opacity) {
+            return Err(PbrTextureBridgeError::InvalidParameter {
+                field: "layers.opacity",
+                reason: format!(
+                    "layer {idx} ({:?}) opacity {} must be finite and in [0, 1]",
+                    layer.name, layer.opacity
+                ),
+            });
+        }
+        if layer.pixels.len() != expected {
+            return Err(PbrTextureBridgeError::InvalidParameter {
+                field: "layers.pixels",
+                reason: format!(
+                    "layer {idx} ({:?}) pixel count {} does not match {}x{} ({expected})",
+                    layer.name,
+                    layer.pixels.len(),
+                    spec.width,
+                    spec.height
+                ),
+            });
+        }
+        for (px_idx, px) in layer.pixels.iter().enumerate() {
+            for (ch, &v) in px.iter().enumerate() {
+                if !v.is_finite() || !(0.0..=1.0).contains(&v) {
+                    return Err(PbrTextureBridgeError::InvalidParameter {
+                        field: "layers.pixels",
+                        reason: format!(
+                            "layer {idx} ({:?}) pixel {px_idx} channel {ch} = {v} must be finite and in [0, 1]",
+                            layer.name
+                        ),
+                    });
+                }
+            }
+            if layer.channel == PbrLayerChannel::Normal && px[3] > 0.0 {
+                let nx = px[0] * 2.0 - 1.0;
+                let ny = px[1] * 2.0 - 1.0;
+                let nz = px[2] * 2.0 - 1.0;
+                if nx * nx + ny * ny + nz * nz < 1e-8 {
+                    return Err(PbrTextureBridgeError::InvalidParameter {
+                        field: "layers.normal",
+                        reason: format!(
+                            "layer {idx} ({:?}) pixel {px_idx} encodes a degenerate zero-length normal",
+                            layer.name
+                        ),
+                    });
+                }
+            }
+        }
+        if let Some(mask) = layer.mask.as_deref() {
+            check_pixel_buffer_unit("layers.mask", idx, &layer.name, expected, mask)?;
+        }
+        if let Some(r) = layer.roughness
+            && (!r.is_finite() || !(0.0..=1.0).contains(&r))
+        {
+            return Err(PbrTextureBridgeError::InvalidParameter {
+                field: "layers.roughness",
+                reason: format!(
+                    "layer {idx} ({:?}) roughness {r} must be finite and in [0, 1]",
+                    layer.name
+                ),
+            });
+        }
+        if let Some(m) = layer.metallic
+            && (!m.is_finite() || !(0.0..=1.0).contains(&m))
+        {
+            return Err(PbrTextureBridgeError::InvalidParameter {
+                field: "layers.metallic",
+                reason: format!(
+                    "layer {idx} ({:?}) metallic {m} must be finite and in [0, 1]",
+                    layer.name
+                ),
+            });
+        }
+        if let Some(rm) = layer.roughness_map.as_deref() {
+            check_pixel_buffer_unit("layers.roughness_map", idx, &layer.name, expected, rm)?;
+        }
+        if let Some(mm) = layer.metallic_map.as_deref() {
+            check_pixel_buffer_unit("layers.metallic_map", idx, &layer.name, expected, mm)?;
+        }
+    }
+    Ok(())
+}
+
+fn scalar_from_rgba(px: [f32; 4]) -> f32 {
+    if px[0] == px[1] && px[1] == px[2] {
+        px[0].clamp(0.0, 1.0)
+    } else {
+        (0.2126 * px[0] + 0.7152 * px[1] + 0.0722 * px[2]).clamp(0.0, 1.0)
+    }
+}
+
+fn composite_scalar_channel(dst: f32, src: f32, mode: RasterBlendMode, weight: f32) -> f32 {
+    if weight <= 0.0 {
+        return dst;
+    }
+    let blended = mode.channel()(dst.clamp(0.0, 1.0), src.clamp(0.0, 1.0)).clamp(0.0, 1.0);
+    (dst * (1.0 - weight) + blended * weight).clamp(0.0, 1.0)
+}
+
+fn height_to_tangent_normals(
+    width: usize,
+    height: usize,
+    h: &[f32],
+    strength: f32,
+) -> Vec<[f32; 3]> {
+    let at = |x: usize, y: usize| h[y * width + x];
+    let mut out = Vec::with_capacity(width * height);
+    for y in 0..height {
+        let (yu, yd) = ((y + height - 1) % height, (y + 1) % height);
+        for x in 0..width {
+            let (xl, xr) = ((x + width - 1) % width, (x + 1) % width);
+            let dx = (at(xr, y) - at(xl, y)) * 0.5 * strength;
+            // Image rows grow downward; +Y in tangent space points up the texture.
+            let dy = (at(x, yu) - at(x, yd)) * 0.5 * strength;
+            let (nx, ny, nz) = (-dx, -dy, 1.0_f32);
+            let len = (nx * nx + ny * ny + nz * nz).sqrt();
+            out.push([nx / len, ny / len, nz / len]);
+        }
+    }
+    out
+}
+
+fn normalize_tangent_normal(v: [f32; 3], fallback: [f32; 3]) -> [f32; 3] {
+    let len = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+    if len <= 1e-6 || !len.is_finite() {
+        fallback
+    } else {
+        [v[0] / len, v[1] / len, v[2] / len]
+    }
+}
+
+fn composite_tangent_normal(
+    dst: [f32; 3],
+    src_encoded: [f32; 4],
+    mode: RasterBlendMode,
+    weight: f32,
+) -> [f32; 3] {
+    if weight <= 0.0 {
+        return dst;
+    }
+    let sn = normalize_tangent_normal(
+        [
+            src_encoded[0] * 2.0 - 1.0,
+            src_encoded[1] * 2.0 - 1.0,
+            src_encoded[2] * 2.0 - 1.0,
+        ],
+        [0.0, 0.0, 1.0],
+    );
+    if mode == RasterBlendMode::Normal {
+        let mixed = [
+            dst[0] * (1.0 - weight) + sn[0] * weight,
+            dst[1] * (1.0 - weight) + sn[1] * weight,
+            dst[2] * (1.0 - weight) + sn[2] * weight,
+        ];
+        return normalize_tangent_normal(mixed, sn);
+    }
+    let mut blended_vec = [0.0_f32; 3];
+    for c in 0..3 {
+        let d01 = (dst[c] * 0.5 + 0.5).clamp(0.0, 1.0);
+        let s01 = (sn[c] * 0.5 + 0.5).clamp(0.0, 1.0);
+        let b01 = mode.channel()(d01, s01).clamp(0.0, 1.0);
+        let out01 = (d01 * (1.0 - weight) + b01 * weight).clamp(0.0, 1.0);
+        blended_vec[c] = out01 * 2.0 - 1.0;
+    }
+    normalize_tangent_normal(blended_vec, sn)
+}
+
+fn encode_tangent_normals(normals: &[[f32; 3]]) -> Vec<[u8; 4]> {
+    normals
+        .iter()
+        .map(|&[nx, ny, nz]| {
+            let enc = |c: f32| unit_u8(c * 0.5 + 0.5);
+            [enc(nx), enc(ny), enc(nz), 255]
+        })
+        .collect()
+}
+
+fn raster_blend_mode_str(mode: RasterBlendMode) -> &'static str {
+    match mode {
+        RasterBlendMode::Normal => "normal",
+        RasterBlendMode::Multiply => "multiply",
+        RasterBlendMode::Screen => "screen",
+        RasterBlendMode::Overlay => "overlay",
+        RasterBlendMode::Darken => "darken",
+        RasterBlendMode::Lighten => "lighten",
+        RasterBlendMode::ColorDodge => "color_dodge",
+        RasterBlendMode::ColorBurn => "color_burn",
+        RasterBlendMode::HardLight => "hard_light",
+        RasterBlendMode::SoftLight => "soft_light",
+        RasterBlendMode::Difference => "difference",
+        RasterBlendMode::Exclusion => "exclusion",
+    }
+}
+
+fn build_layers_manifest(
+    spec: &PbrLayersBridgeSpec,
+    baked: &[BakedMap],
+    stats: &PbrChannelStats,
+    prefix: &str,
+) -> Result<String, PbrTextureBridgeError> {
+    let maps = baked
+        .iter()
+        .map(|m| {
+            let v = obj(vec![
+                ("file", jstr(m.kind.file_name())),
+                ("uri", jstr(&map_uri(prefix, m.kind))),
+                (
+                    "color_space",
+                    jstr(if m.kind.is_srgb() { "srgb" } else { "linear" }),
+                ),
+                ("channels", jstr(m.kind.channel_layout())),
+                ("png_bytes", jint(m.png.len())),
+                ("png_sha256", jstr(&m.png_sha256)),
+                ("pixel_sha256", jstr(&m.pixel_sha256)),
+                (
+                    "mips",
+                    obj(vec![
+                        ("levels", jint(m.mip.level_count)),
+                        ("total_bytes", jint(m.mip.total_bytes)),
+                        ("chain_sha256", jstr(&m.mip.chain_sha256)),
+                        ("filter", jstr("box")),
+                        ("wrap", jstr("repeat")),
+                        (
+                            "tail_rgba",
+                            JsonValue::Array(
+                                m.mip
+                                    .tail_rgba
+                                    .iter()
+                                    .map(|&c| jint(usize::from(c)))
+                                    .collect(),
+                            ),
+                        ),
+                    ]),
+                ),
+            ]);
+            (m.kind.as_str().to_owned(), v)
+        })
+        .collect::<BTreeMap<_, _>>();
+
+    let layers = spec
+        .layers
+        .iter()
+        .map(|l| {
+            obj(vec![
+                ("name", jstr(&l.name)),
+                ("visible", JsonValue::Bool(l.visible)),
+                ("opacity", jf(f64::from(l.opacity))),
+                ("blend", jstr(raster_blend_mode_str(l.blend_mode))),
+                ("channel", jstr(l.channel.as_str())),
+            ])
+        })
+        .collect();
+
+    let visible_layers = spec.layers.iter().filter(|l| l.visible).count();
+    let mut authoring = vec![
+        ("source", jstr("painted_layers")),
+        ("layer_count", jint(spec.layers.len())),
+        ("visible_layer_count", jint(visible_layers)),
+        ("default_roughness", jf(f64::from(spec.default_roughness))),
+        ("default_metallic", jf(f64::from(spec.default_metallic))),
+        ("default_occlusion", jf(f64::from(spec.default_occlusion))),
+        ("normal_strength", jf(f64::from(spec.normal_strength))),
+        ("ao_strength", jf(f64::from(spec.ao_strength))),
+    ];
+    if let Some(rgb) = spec.default_albedo {
+        authoring.push(("default_albedo", jrgb(rgb)));
+    }
+
+    let doc = obj(vec![
+        ("schema", jstr(MANIFEST_SCHEMA)),
+        ("material_name", jstr(&spec.material_name)),
+        ("width", jint(spec.width)),
+        ("height", jint(spec.height)),
+        ("maps", JsonValue::Object(maps)),
+        (
+            "lookdev_material",
+            obj(vec![
+                ("model", jstr("metallic_roughness")),
+                (
+                    "base_color_texture",
+                    jstr(&map_uri(prefix, PbrMapKind::Albedo)),
+                ),
+                ("normal_texture", jstr(&map_uri(prefix, PbrMapKind::Normal))),
+                ("occlusion_texture", jstr(&map_uri(prefix, PbrMapKind::Orm))),
+                ("occlusion_channel", jstr("r")),
+                (
+                    "metallic_roughness_texture",
+                    jstr(&map_uri(prefix, PbrMapKind::Orm)),
+                ),
+                ("roughness_channel", jstr("g")),
+                ("metallic_channel", jstr("b")),
+                ("normal_convention", jstr("opengl_+y")),
+            ]),
+        ),
+        ("layers", JsonValue::Array(layers)),
+        ("authoring", obj(authoring)),
+        (
+            "stats",
+            obj(vec![
+                (
+                    "mean_albedo",
+                    JsonValue::Array(stats.mean_albedo.iter().map(|&c| jf(c)).collect()),
+                ),
+                ("mean_roughness", jf(stats.mean_roughness)),
+                ("min_roughness", jf(stats.min_roughness)),
+                ("max_roughness", jf(stats.max_roughness)),
+                ("mean_metallic", jf(stats.mean_metallic)),
+                ("max_metallic", jf(stats.max_metallic)),
+                ("mean_occlusion", jf(stats.mean_occlusion)),
+                ("min_occlusion", jf(stats.min_occlusion)),
+                ("wear_coverage", jf(stats.wear_coverage)),
+            ]),
+        ),
+    ]);
+    to_json_canonical(&doc).map_err(|e| PbrTextureBridgeError::Manifest(format!("{e:?}")))
+}
+
+/// Composites painted image layers and PBR channels in bottom-to-top order, then bakes,
+/// channel-packs, writes, and registers a Lookdev PBR material set.
+///
+/// This is the additive live-document entry point corresponding to [`run_pbr_texture_bridge`].
+/// Visible layers are composited strictly in `spec.layers` order (index 0 at bottom), respecting
+/// layer visibility, opacity, per-pixel masks, W3C blend modes, and channel assignment so painted
+/// edits land exclusively in the map(s) targeted by each layer.
+pub fn run_pbr_texture_bridge_from_layers(
+    spec: &PbrLayersBridgeSpec,
+    out_dir: &Path,
+    db: &mut AssetDb,
+) -> Result<PbrTextureBridgeReport, PbrTextureBridgeError> {
+    validate_layers_spec(spec)?;
+    let (width, height) = (spec.width, spec.height);
+    let n = width * height;
+    let prefix = material_uri_prefix(&spec.material_name);
+    check_graph(db, &prefix)?;
+
+    // Composite visible layers in bottom-to-top order into each PBR channel.
+    let initial_albedo = match spec.default_albedo {
+        Some([r, g, b]) => [r, g, b, 1.0],
+        None => [0.0; 4],
+    };
+    let mut albedo_premul = vec![initial_albedo; n];
+    let mut roughness = vec![spec.default_roughness; n];
+    let mut metallic = vec![spec.default_metallic; n];
+    let mut ao = vec![spec.default_occlusion; n];
+    let mut height_field = vec![0.0_f32; n];
+    let mut has_height = false;
+
+    for layer in &spec.layers {
+        if !layer.visible || layer.opacity <= 0.0 {
+            continue;
+        }
+        let mask_slice = layer.mask.as_deref();
+        match layer.channel {
+            PbrLayerChannel::Material => {
+                let rough_map = layer.roughness_map.as_deref();
+                let metal_map = layer.metallic_map.as_deref();
+                for i in 0..n {
+                    let mask_cov = mask_slice.map_or(1.0, |m| m[i]);
+                    let coverage = (layer.opacity * mask_cov).clamp(0.0, 1.0);
+                    if coverage <= 0.0 {
+                        continue;
+                    }
+                    let px = layer.pixels[i];
+                    let src_premul = [px[0] * px[3], px[1] * px[3], px[2] * px[3], px[3]];
+                    albedo_premul[i] =
+                        composite_pixel(albedo_premul[i], src_premul, layer.blend_mode, coverage);
+                    let weight = (coverage * px[3]).clamp(0.0, 1.0);
+                    if weight > 0.0 {
+                        if let Some(r) = rough_map.map(|m| m[i]).or(layer.roughness) {
+                            roughness[i] = composite_scalar_channel(
+                                roughness[i],
+                                r,
+                                RasterBlendMode::Normal,
+                                weight,
+                            );
+                        }
+                        if let Some(m) = metal_map.map(|m| m[i]).or(layer.metallic) {
+                            metallic[i] = composite_scalar_channel(
+                                metallic[i],
+                                m,
+                                RasterBlendMode::Normal,
+                                weight,
+                            );
+                        }
+                    }
+                }
+            }
+            PbrLayerChannel::Albedo => {
+                for i in 0..n {
+                    let mask_cov = mask_slice.map_or(1.0, |m| m[i]);
+                    let coverage = (layer.opacity * mask_cov).clamp(0.0, 1.0);
+                    if coverage <= 0.0 {
+                        continue;
+                    }
+                    let px = layer.pixels[i];
+                    let src_premul = [px[0] * px[3], px[1] * px[3], px[2] * px[3], px[3]];
+                    albedo_premul[i] =
+                        composite_pixel(albedo_premul[i], src_premul, layer.blend_mode, coverage);
+                }
+            }
+            PbrLayerChannel::Roughness => {
+                for i in 0..n {
+                    let mask_cov = mask_slice.map_or(1.0, |m| m[i]);
+                    let px = layer.pixels[i];
+                    let weight = (layer.opacity * mask_cov * px[3]).clamp(0.0, 1.0);
+                    if weight > 0.0 {
+                        roughness[i] = composite_scalar_channel(
+                            roughness[i],
+                            scalar_from_rgba(px),
+                            layer.blend_mode,
+                            weight,
+                        );
+                    }
+                }
+            }
+            PbrLayerChannel::Metallic => {
+                for i in 0..n {
+                    let mask_cov = mask_slice.map_or(1.0, |m| m[i]);
+                    let px = layer.pixels[i];
+                    let weight = (layer.opacity * mask_cov * px[3]).clamp(0.0, 1.0);
+                    if weight > 0.0 {
+                        metallic[i] = composite_scalar_channel(
+                            metallic[i],
+                            scalar_from_rgba(px),
+                            layer.blend_mode,
+                            weight,
+                        );
+                    }
+                }
+            }
+            PbrLayerChannel::Occlusion => {
+                for i in 0..n {
+                    let mask_cov = mask_slice.map_or(1.0, |m| m[i]);
+                    let px = layer.pixels[i];
+                    let weight = (layer.opacity * mask_cov * px[3]).clamp(0.0, 1.0);
+                    if weight > 0.0 {
+                        ao[i] = composite_scalar_channel(
+                            ao[i],
+                            scalar_from_rgba(px),
+                            layer.blend_mode,
+                            weight,
+                        );
+                    }
+                }
+            }
+            PbrLayerChannel::Height => {
+                has_height = true;
+                for i in 0..n {
+                    let mask_cov = mask_slice.map_or(1.0, |m| m[i]);
+                    let px = layer.pixels[i];
+                    let weight = (layer.opacity * mask_cov * px[3]).clamp(0.0, 1.0);
+                    if weight > 0.0 {
+                        height_field[i] = composite_scalar_channel(
+                            height_field[i],
+                            scalar_from_rgba(px),
+                            layer.blend_mode,
+                            weight,
+                        );
+                    }
+                }
+            }
+            PbrLayerChannel::Normal => {
+                // Composited after height-derived normals are built below.
+            }
+        }
+    }
+
+    let mut normals = if has_height {
+        height_to_tangent_normals(width, height, &height_field, spec.normal_strength)
+    } else {
+        vec![[0.0_f32, 0.0, 1.0]; n]
+    };
+
+    for layer in &spec.layers {
+        if !layer.visible || layer.opacity <= 0.0 || layer.channel != PbrLayerChannel::Normal {
+            continue;
+        }
+        let mask_slice = layer.mask.as_deref();
+        for i in 0..n {
+            let mask_cov = mask_slice.map_or(1.0, |m| m[i]);
+            let px = layer.pixels[i];
+            let weight = (layer.opacity * mask_cov * px[3]).clamp(0.0, 1.0);
+            if weight > 0.0 {
+                normals[i] = composite_tangent_normal(normals[i], px, layer.blend_mode, weight);
+            }
+        }
+    }
+
+    let albedo_straight: Vec<[f32; 4]> = albedo_premul
+        .into_iter()
+        .map(|px| {
+            let a = px[3].clamp(0.0, 1.0);
+            if a <= 1e-7 {
+                [0.0, 0.0, 0.0, 0.0]
+            } else {
+                [
+                    (px[0] / a).clamp(0.0, 1.0),
+                    (px[1] / a).clamp(0.0, 1.0),
+                    (px[2] / a).clamp(0.0, 1.0),
+                    a,
+                ]
+            }
+        })
+        .collect();
+
+    let flat = FlattenedPbrMap {
+        width,
+        height,
+        albedo: albedo_straight,
+        roughness,
+        metallic,
+    };
+    if flat
+        .albedo
+        .iter()
+        .flatten()
+        .chain(&flat.roughness)
+        .chain(&flat.metallic)
+        .chain(&ao)
+        .chain(normals.iter().flatten())
+        .any(|v| !v.is_finite())
+    {
+        return Err(PbrTextureBridgeError::Stack(
+            "composited PBR map has a non-finite channel".to_owned(),
+        ));
+    }
+
+    let stats = channel_stats(&flat, &ao, spec.ao_strength, &[]);
+
+    // Bake and channel-pack in memory.
+    let baked = [
+        bake_map(PbrMapKind::Albedo, width, height, &albedo_pixels(&flat))?,
+        bake_map(
+            PbrMapKind::Normal,
+            width,
+            height,
+            &encode_tangent_normals(&normals),
+        )?,
+        bake_map(
+            PbrMapKind::Orm,
+            width,
+            height,
+            &orm_pixels(&flat, &ao, spec.ao_strength),
+        )?,
+    ];
+    let manifest_json = build_layers_manifest(spec, &baked, &stats, &prefix)?;
+    let manifest_sha256 = sha256_hex(manifest_json.as_bytes());
+
+    // Write files atomically (manifest last).
+    let material_dir = out_dir.join(&spec.material_name);
+    prepare_material_dir(out_dir, &material_dir)?;
+    let manifest_path = material_dir.join(MANIFEST_FILE_NAME);
+    let mut files: Vec<(PathBuf, &[u8])> = baked
+        .iter()
+        .map(|map| (material_dir.join(map.kind.file_name()), map.png.as_slice()))
+        .collect();
+    files.push((manifest_path.clone(), manifest_json.as_bytes()));
+    write_files_atomically(&files)?;
+
+    // Register in the asset database.
+    let mut maps = Vec::with_capacity(baked.len());
+    for map in baked {
+        let uri = map_uri(&prefix, map.kind);
+        let meta: BTreeMap<String, String> = [
+            ("channels", map.kind.channel_layout().to_owned()),
+            (
+                "color_space",
+                if map.kind.is_srgb() { "srgb" } else { "linear" }.to_owned(),
+            ),
+            ("format", "png".to_owned()),
+            ("height", height.to_string()),
+            ("map", map.kind.as_str().to_owned()),
+            ("material_name", spec.material_name.clone()),
+            ("mip_chain_sha256", map.mip.chain_sha256.clone()),
+            ("mip_levels", map.mip.level_count.to_string()),
+            ("sha256", map.png_sha256.clone()),
+            ("width", width.to_string()),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_owned(), v))
+        .collect();
+        let asset_id = db.upsert(uri.clone(), AssetKind::Texture, map.png.clone(), meta);
+        maps.push(PbrMapArtifact {
+            kind: map.kind,
+            file_name: map.kind.file_name().to_owned(),
+            path: material_dir.join(map.kind.file_name()),
+            uri,
+            asset_id,
+            width,
+            height,
+            png: map.png,
+            png_sha256: map.png_sha256,
+            pixel_sha256: map.pixel_sha256,
+            mip: map.mip,
+        });
+    }
+    let manifest_uri = format!("{prefix}/{MANIFEST_FILE_NAME}");
+    let manifest_meta: BTreeMap<String, String> = [
+        ("format", "json".to_owned()),
+        ("material_name", spec.material_name.clone()),
+        ("schema", MANIFEST_SCHEMA.to_owned()),
+        ("sha256", manifest_sha256.clone()),
+    ]
+    .into_iter()
+    .map(|(k, v)| (k.to_owned(), v))
+    .collect();
+    let manifest_asset_id = db.upsert(
+        manifest_uri.clone(),
+        AssetKind::Material,
+        manifest_json.as_bytes().to_vec(),
+        manifest_meta,
+    );
+    for map in &maps {
+        db.add_dependency(manifest_asset_id, map.asset_id)
+            .map_err(|e| {
+                PbrTextureBridgeError::AssetDb(format!("{} -> {}: {e}", manifest_uri, map.uri))
+            })?;
+    }
+
+    Ok(PbrTextureBridgeReport {
+        material_name: spec.material_name.clone(),
+        width,
+        height,
+        material_dir,
+        layer_names: spec.layers.iter().map(|l| l.name.clone()).collect(),
         maps,
         stats,
         manifest_json,

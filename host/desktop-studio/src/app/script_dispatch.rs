@@ -19,7 +19,9 @@ use crate::app::package::StudioCliInputs;
 use crate::script_lexer::{self, LexError};
 use crate::studio_shell::{self, ScriptOutput, StudioId};
 use crate::verb_registry::{self, VerbArea, VerbSpec};
-use crate::{DesktopStudioApp, iw5_script, iw6_script, iw7_script, iw8_script, session};
+use crate::{
+    DesktopStudioApp, iw5_script, iw6_script, iw7_script, iw8_script, live_script, session,
+};
 
 /// Areas that report their own unregistered verbs, by verb prefix. Any other
 /// unregistered verb is reported by the workspace shell.
@@ -46,6 +48,7 @@ const QUERY_SUBJECTS: &[(&str, VerbArea)] = &[
     ("graph", VerbArea::MaterialGraph),
     ("project", VerbArea::Project),
     ("project_docs", VerbArea::Project),
+    ("artifacts", VerbArea::Live),
     ("biome", VerbArea::Level),
     ("nodegraph", VerbArea::Level),
 ];
@@ -65,6 +68,7 @@ const _: () = {
         iw7_script::IW7_BRIDGE_VERBS,
         VerbArea::Iw7Bridge
     ));
+    assert!(all_registered(live_script::LIVE_VERBS, VerbArea::Live));
 };
 
 const fn all_registered(names: &[&str], area: VerbArea) -> bool {
@@ -294,6 +298,7 @@ impl DesktopStudioApp {
             VerbArea::Iw6Bridge => Some(self.iw6_bridge_command(tokens).map_err(at)?),
             VerbArea::Iw7Bridge => Some(self.iw7_bridge_command(tokens).map_err(at)?),
             VerbArea::Iw8Bridge => Some(self.iw8_bridge_command(tokens).map_err(at)?),
+            VerbArea::Live => Some(self.live_command(tokens).map_err(at)?),
             VerbArea::Workflow => Some(self.run_workflow_verb(tokens, out).map_err(at)?),
             VerbArea::Project => {
                 let reply = match tokens {
@@ -342,10 +347,12 @@ impl DesktopStudioApp {
         line: &ScriptLine<'_>,
         out: &mut ScriptOutput,
     ) -> Result<(), String> {
-        if let ["run_studio", studio] = line.tokens
-            && studio.eq_ignore_ascii_case("eda")
+        // EDA and Sim publish through the same provider as the UI, not the
+        // shell's preset.
+        if let ["run_studio", name] = line.tokens
+            && let Some(studio) = provider_studio(name)
         {
-            self.select_studio(StudioId::Eda);
+            self.select_studio(studio);
             return self
                 .run_active_preset()
                 .map(drop)
@@ -463,6 +470,14 @@ impl DesktopStudioApp {
         ))?;
         self.sync_active_studio_from_workspace_mode();
         Ok(())
+    }
+}
+
+fn provider_studio(name: &str) -> Option<StudioId> {
+    match name.to_ascii_lowercase().as_str() {
+        "eda" => Some(StudioId::Eda),
+        "sim" | "sim_analysis" => Some(StudioId::SimAnalysis),
+        _ => None,
     }
 }
 

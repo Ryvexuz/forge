@@ -8,7 +8,11 @@
 //!   mutating [`DesktopStudioApp`].
 //! - `install` / `reset`: infallibly installs validated state (or resets to
 //!   defaults when the document key is absent from the loaded project).
+//!
+//! The tenth document, `artifact_index`, follows the same contract but lists
+//! the project's files instead of holding a studio's state.
 
+pub mod artifact_index;
 pub mod audio_daw;
 pub mod cad_part;
 pub mod dcc_stage;
@@ -35,6 +39,21 @@ pub const MANAGED_DOC_KEYS: &[&str] = &[
     geo_scene::DOC_KEY,
 ];
 
+/// Every document this module saves in a project: the studio documents in
+/// [`MANAGED_DOC_KEYS`] plus the project-wide artifact index.
+pub const PROJECT_DOC_KEYS: &[&str] = &[
+    image_doc::DOC_KEY,
+    cad_part::DOC_KEY,
+    dcc_stage::DOC_KEY,
+    media_ws::DOC_KEY,
+    sim_analysis::DOC_KEY,
+    dev_workspace::DOC_KEY,
+    eda_board::DOC_KEY,
+    audio_daw::DOC_KEY,
+    geo_scene::DOC_KEY,
+    artifact_index::DOC_KEY,
+];
+
 /// Fully validated studio documents ready for infallible installation into
 /// [`DesktopStudioApp`] after all session checks succeed.
 pub struct PreparedProjectDocs {
@@ -47,10 +66,11 @@ pub struct PreparedProjectDocs {
     pub eda_board: Option<eda_board::PreparedEdaBoard>,
     pub audio_daw: Option<audio_daw::PreparedAudioDaw>,
     pub geo_scene: Option<geo_scene::PreparedGeoScene>,
+    pub artifact_index: Option<artifact_index::PreparedArtifactIndex>,
 }
 
 impl PreparedProjectDocs {
-    /// Returns `true` when at least one managed studio document is present.
+    /// Returns `true` when at least one project document is present.
     #[must_use]
     pub fn any_present(&self) -> bool {
         self.image_doc.is_some()
@@ -62,10 +82,12 @@ impl PreparedProjectDocs {
             || self.eda_board.is_some()
             || self.audio_daw.is_some()
             || self.geo_scene.is_some()
+            || self.artifact_index.is_some()
     }
 }
 
-/// Captures all 9 managed studio documents from `app` into `data.studio_docs`,
+/// Captures all 9 managed studio documents and the artifact index from `app`
+/// into `data.studio_docs`,
 /// preserving any unmanaged entries (e.g. `daw`, `study`, `motor`) and enforcing
 /// `StudioSessionData::set_studio_doc` count and byte limits.
 ///
@@ -82,6 +104,7 @@ pub fn capture_all(app: &DesktopStudioApp, data: &mut StudioSessionData) -> Resu
     update_doc(data, eda_board::DOC_KEY, eda_board::capture(app)?)?;
     update_doc(data, audio_daw::DOC_KEY, audio_daw::capture(app)?)?;
     update_doc(data, geo_scene::DOC_KEY, geo_scene::capture(app)?)?;
+    update_doc(data, artifact_index::DOC_KEY, artifact_index::capture(app)?)?;
     Ok(())
 }
 
@@ -147,6 +170,16 @@ pub fn prepare_all(data: &StudioSessionData) -> Result<PreparedProjectDocs, Stri
         .map(geo_scene::prepare)
         .transpose()
         .map_err(|e| format!("project document '{}' invalid: {e}", geo_scene::DOC_KEY))?;
+    let artifact_index = data
+        .studio_doc(artifact_index::DOC_KEY)
+        .map(artifact_index::prepare)
+        .transpose()
+        .map_err(|e| {
+            format!(
+                "project document '{}' invalid: {e}",
+                artifact_index::DOC_KEY
+            )
+        })?;
     Ok(PreparedProjectDocs {
         image_doc,
         cad_part,
@@ -157,6 +190,7 @@ pub fn prepare_all(data: &StudioSessionData) -> Result<PreparedProjectDocs, Stri
         eda_board,
         audio_daw,
         geo_scene,
+        artifact_index,
     })
 }
 
@@ -198,6 +232,13 @@ pub fn install_all(app: &mut DesktopStudioApp, prepared: PreparedProjectDocs) {
     match prepared.geo_scene {
         Some(geo) => geo_scene::install(app, geo),
         None => reset_geo_keeping_session_fields(app),
+    }
+    match prepared.artifact_index {
+        // This can only fail when the previous project's documents leave no
+        // room. A load replaces that whole table with the new project's right
+        // after this, index included, so the failure has no effect.
+        Some(index) => drop(artifact_index::install(app, index)),
+        None => artifact_index::reset(app),
     }
 }
 
@@ -251,7 +292,7 @@ mod tests {
     fn default_app_captures_no_managed_docs() {
         let app = DesktopStudioApp::new_cpu_preview();
         let data = app.capture_project().expect("capture default project");
-        for key in MANAGED_DOC_KEYS {
+        for key in PROJECT_DOC_KEYS {
             assert_eq!(
                 data.studio_doc(key),
                 None,
@@ -261,12 +302,19 @@ mod tests {
     }
 
     #[test]
+    fn project_docs_are_the_managed_docs_plus_the_artifact_index() {
+        let (last, studios) = PROJECT_DOC_KEYS.split_last().unwrap();
+        assert_eq!(studios, MANAGED_DOC_KEYS);
+        assert_eq!(*last, artifact_index::DOC_KEY);
+    }
+
+    #[test]
     fn unmanaged_docs_are_preserved_across_capture_all() {
         let mut app = DesktopStudioApp::new_cpu_preview();
         app.set_project_doc("daw", "tracks=4".into()).unwrap();
         let data = app.capture_project().expect("capture project");
         assert_eq!(data.studio_doc("daw"), Some("tracks=4"));
-        for key in MANAGED_DOC_KEYS {
+        for key in PROJECT_DOC_KEYS {
             assert_eq!(data.studio_doc(key), None);
         }
     }

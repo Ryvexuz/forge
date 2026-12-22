@@ -1063,10 +1063,19 @@ struct Decimator {
     stamp: Vec<u32>,
     heap: BinaryHeap<HeapEntry>,
     alive_tris: usize,
+    preserve_components: bool,
 }
 
 impl Decimator {
     fn new(mesh: &TriMesh) -> Self {
+        Self::with_options(mesh, false)
+    }
+
+    fn new_preserving_components(mesh: &TriMesh) -> Self {
+        Self::with_options(mesh, true)
+    }
+
+    fn with_options(mesh: &TriMesh, preserve_components: bool) -> Self {
         let n = mesh.positions.len();
         let mut vert_tris = vec![Vec::new(); n];
         let mut quadric = vec![[0.0; 10]; n];
@@ -1096,6 +1105,7 @@ impl Decimator {
             stamp: vec![0; n],
             heap: BinaryHeap::new(),
             alive_tris: mesh.triangles.len(),
+            preserve_components,
         };
         d.rebuild_heap();
         d
@@ -1189,6 +1199,16 @@ impl Decimator {
         let common: BTreeSet<u32> = na.intersection(&nb).copied().collect();
         if common != opposite || common.len() != 2 {
             return false;
+        }
+        if self.preserve_components {
+            if na.len() + nb.len() < 7 {
+                return false;
+            }
+            for &w in &opposite {
+                if self.neighbors(w).len() < 4 {
+                    return false;
+                }
+            }
         }
         for &v in &[a, b] {
             for &t in &self.vert_tris[v as usize] {
@@ -2204,6 +2224,565 @@ pub fn run_dcc_lod_bridge(
     }
 
     // Write every file atomically, then commit the database.
+    let files: Vec<(&str, &[u8])> = entries
+        .iter()
+        .map(|(_, file, _, bytes)| (file.as_str(), bytes.as_slice()))
+        .collect();
+    write_artifacts_atomically(&out_dir, &job_dir, &spec.name, &files)?;
+    *db = staged;
+
+    Ok(DccLodBridgeReport {
+        schema: DCC_LOD_SCHEMA.to_owned(),
+        name: spec.name.clone(),
+        out_dir: job_dir,
+        base: base_metrics,
+        sculpt,
+        lods: levels,
+        preview_width: spec.preview_width,
+        preview_height: spec.preview_height,
+        artifacts,
+    })
+}
+
+// -------------------------------------------------- real-mesh LOD pipeline
+
+/// Spec for building a published LOD chain from an explicit real triangle mesh.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DccMeshLodSpec {
+    /// Path-safe bridge name; artifacts go to `out_dir/<name>/`.
+    pub name: String,
+    /// Target triangle ratios of LOD1..LODk relative to LOD0, strictly decreasing in `(0, 1)`.
+    pub lod_ratios: Vec<f64>,
+    /// Triangle budget of LOD0.
+    pub max_triangles: usize,
+    /// Triangle floor of every LOD.
+    pub min_triangles: usize,
+    /// Preview width in pixels (one panel per LOD).
+    pub preview_width: u32,
+    /// Preview height in pixels (shaded row over wireframe row).
+    pub preview_height: u32,
+}
+
+impl DccMeshLodSpec {
+    /// Default spec for an explicit real mesh with LODs at 50%, 25%, and 12.5%.
+    pub fn new(name: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            lod_ratios: vec![0.5, 0.25, 0.125],
+            max_triangles: 20_000,
+            min_triangles: MIN_TRIANGLE_FLOOR,
+            preview_width: 512,
+            preview_height: 256,
+        }
+    }
+
+    /// Copies the mesh-agnostic LOD, budget, and preview settings from a [`DccLodBridgeSpec`].
+    pub fn from_bridge_spec(spec: &DccLodBridgeSpec) -> Self {
+        Self {
+            name: spec.name.clone(),
+            lod_ratios: spec.lod_ratios.clone(),
+            max_triangles: spec.max_triangles,
+            min_triangles: spec.min_triangles,
+            preview_width: spec.preview_width,
+            preview_height: spec.preview_height,
+        }
+    }
+
+    /// Fail-closed validation of all spec fields.
+    pub fn validate(&self) -> BridgeResult<()> {
+        validate_bridge_name(&self.name)?;
+        if self.lod_ratios.is_empty() || self.lod_ratios.len() > MAX_LOD_LEVELS {
+            return Err(invalid(format!(
+                "lod_ratios must have 1..={MAX_LOD_LEVELS} entries (got {})",
+                self.lod_ratios.len()
+            )));
+        }
+        let mut prev = 1.0_f64;
+        for (i, &r) in self.lod_ratios.iter().enumerate() {
+            if !r.is_finite() || r <= 0.0 || r >= 1.0 {
+                return Err(invalid(format!("LOD{} ratio {r} outside (0, 1)", i + 1)));
+            }
+            if r >= prev {
+                return Err(invalid(format!(
+                    "LOD{} ratio {r} must be strictly below the previous ratio {prev}",
+                    i + 1
+                )));
+            }
+            prev = r;
+        }
+        if !(MIN_TRIANGLE_FLOOR..=MAX_TRIANGLE_BUDGET).contains(&self.max_triangles) {
+            return Err(invalid(format!(
+                "max_triangles {} outside {MIN_TRIANGLE_FLOOR}..={MAX_TRIANGLE_BUDGET}",
+                self.max_triangles
+            )));
+        }
+        if self.min_triangles < MIN_TRIANGLE_FLOOR || self.min_triangles > self.max_triangles {
+            return Err(invalid(format!(
+                "min_triangles {} outside {MIN_TRIANGLE_FLOOR}..=max_triangles ({})",
+                self.min_triangles, self.max_triangles
+            )));
+        }
+        for (what, v) in [
+            ("preview_width", self.preview_width),
+            ("preview_height", self.preview_height),
+        ] {
+            if !(MIN_PREVIEW_DIM..=MAX_PREVIEW_DIM).contains(&v) {
+                return Err(invalid(format!(
+                    "{what} {v} outside {MIN_PREVIEW_DIM}..={MAX_PREVIEW_DIM}"
+                )));
+            }
+        }
+        let panels = self.lod_ratios.len() as u32 + 1;
+        if self.preview_width / panels < MIN_PANEL_WIDTH {
+            return Err(invalid(format!(
+                "preview_width {} leaves less than {MIN_PANEL_WIDTH} px for each of {panels} LOD panels",
+                self.preview_width
+            )));
+        }
+        Ok(())
+    }
+
+    /// Monotonic non-increasing target triangle counts for an explicit LOD0 of `lod0` triangles.
+    pub fn lod_targets(&self, lod0: usize) -> BridgeResult<Vec<usize>> {
+        if lod0 > self.max_triangles {
+            return Err(DccLodBridgeError::TriangleBudget {
+                requested: lod0,
+                budget: self.max_triangles,
+            });
+        }
+        if lod0 < self.min_triangles {
+            return Err(DccLodBridgeError::Geometry(format!(
+                "input mesh has {lod0} triangles, below min_triangles {}",
+                self.min_triangles
+            )));
+        }
+        let mut targets = vec![lod0];
+        for (i, &ratio) in self.lod_ratios.iter().enumerate() {
+            let lod = i + 1;
+            let raw = (ratio * lod0 as f64).floor();
+            if !raw.is_finite() || raw < 0.0 {
+                return Err(invalid(format!("LOD{lod} target is not finite")));
+            }
+            let prev = targets[targets.len() - 1];
+            let target = (raw as usize).max(self.min_triangles).min(prev);
+            targets.push(target);
+        }
+        Ok(targets)
+    }
+}
+
+fn validate_explicit_mesh(
+    positions: &[[f64; 3]],
+    triangles: &[[u32; 3]],
+    spec: &DccMeshLodSpec,
+) -> BridgeResult<(TriMesh, MeshQualityMetrics)> {
+    if positions.is_empty() {
+        return Err(DccLodBridgeError::Geometry(
+            "input mesh has no vertices".into(),
+        ));
+    }
+    if triangles.is_empty() {
+        return Err(DccLodBridgeError::Geometry(
+            "input mesh has no triangles".into(),
+        ));
+    }
+    if u32::try_from(positions.len()).is_err() {
+        return Err(DccLodBridgeError::Geometry(
+            "input mesh vertex count exceeds u32".into(),
+        ));
+    }
+    if triangles.len() > spec.max_triangles {
+        return Err(DccLodBridgeError::TriangleBudget {
+            requested: triangles.len(),
+            budget: spec.max_triangles,
+        });
+    }
+    if triangles.len() < spec.min_triangles {
+        return Err(DccLodBridgeError::Geometry(format!(
+            "input mesh has {} triangles, below min_triangles {}",
+            triangles.len(),
+            spec.min_triangles
+        )));
+    }
+    for (vi, p) in positions.iter().enumerate() {
+        if p.iter().any(|c| !c.is_finite()) {
+            return Err(DccLodBridgeError::Geometry(format!(
+                "input mesh vertex {vi} has non-finite coordinate"
+            )));
+        }
+    }
+
+    let mut referenced = vec![false; positions.len()];
+    let mut directed: BTreeMap<(u32, u32), u32> = BTreeMap::new();
+    let mut undirected: BTreeMap<(u32, u32), u32> = BTreeMap::new();
+    for (ti, &t) in triangles.iter().enumerate() {
+        for &idx in &t {
+            if idx as usize >= positions.len() {
+                return Err(DccLodBridgeError::Geometry(format!(
+                    "triangle {ti} references out-of-range vertex index {idx} (vertex count {})",
+                    positions.len()
+                )));
+            }
+            referenced[idx as usize] = true;
+        }
+        if t[0] == t[1] || t[1] == t[2] || t[0] == t[2] {
+            return Err(DccLodBridgeError::Geometry(format!(
+                "triangle {ti} has duplicate vertex indices {t:?}"
+            )));
+        }
+        for k in 0..3 {
+            let (a, b) = (t[k], t[(k + 1) % 3]);
+            *directed.entry((a, b)).or_insert(0) += 1;
+            *undirected.entry((a.min(b), a.max(b))).or_insert(0) += 1;
+        }
+    }
+
+    let unreferenced = referenced.iter().filter(|&&used| !used).count();
+    if unreferenced > 0 {
+        return Err(DccLodBridgeError::Geometry(format!(
+            "input mesh has {unreferenced} unreferenced vertex/vertices"
+        )));
+    }
+    if let Some((&(u, v), &count)) = undirected.iter().find(|&(_, &c)| c > 2) {
+        return Err(DccLodBridgeError::Geometry(format!(
+            "input mesh has non-manifold edge ({u}, {v}) shared by {count} triangles"
+        )));
+    }
+    if let Some((&(u, v), &count)) = directed.iter().find(|&(_, &c)| c > 1) {
+        return Err(DccLodBridgeError::Geometry(format!(
+            "input mesh has non-manifold directed edge ({u}, {v}) used {count} times"
+        )));
+    }
+    let boundary = undirected.values().filter(|&&c| c == 1).count();
+    if boundary > 0 {
+        return Err(DccLodBridgeError::Geometry(format!(
+            "input mesh is not a closed manifold ({boundary} open boundary edge(s))"
+        )));
+    }
+
+    let mesh = TriMesh {
+        positions: positions.to_vec(),
+        triangles: triangles.to_vec(),
+    };
+    let metrics = compute_metrics(&mesh)?;
+    require_closed("input mesh", &metrics)?;
+    Ok((mesh, metrics))
+}
+
+fn build_lod_chain_for_real_mesh(
+    spec: &DccMeshLodSpec,
+    lod0: TriMesh,
+    lod0_metrics: MeshQualityMetrics,
+) -> BridgeResult<Vec<DccLodLevel>> {
+    let n0 = lod0.triangles.len();
+    let targets = spec.lod_targets(n0)?;
+    let mut decimator = Decimator::new_preserving_components(&lod0);
+    let volume0 = lod0_metrics.volume;
+    let mut levels = vec![DccLodLevel {
+        lod: 0,
+        target_ratio: 1.0,
+        target_triangles: n0,
+        achieved_ratio: 1.0,
+        collapses: 0,
+        volume_ratio: 1.0,
+        metrics: lod0_metrics,
+        positions: lod0.positions,
+        triangles: lod0.triangles,
+    }];
+    for (i, (&ratio, &target)) in spec.lod_ratios.iter().zip(&targets[1..]).enumerate() {
+        let lod = i + 1;
+        let collapses = decimator.reduce_to(target, spec.min_triangles);
+        let mesh = decimator.snapshot();
+        let reached = mesh.triangles.len();
+        let prev = levels[levels.len() - 1].metrics.triangle_count;
+        if reached > prev || reached < spec.min_triangles {
+            return Err(DccLodBridgeError::LodTarget {
+                lod,
+                target,
+                reached,
+            });
+        }
+        let metrics = compute_metrics(&mesh)?;
+        require_closed(&format!("LOD{lod}"), &metrics)?;
+        levels.push(DccLodLevel {
+            lod,
+            target_ratio: ratio,
+            target_triangles: target,
+            achieved_ratio: reached as f64 / n0 as f64,
+            collapses,
+            volume_ratio: metrics.volume / volume0,
+            metrics,
+            positions: mesh.positions,
+            triangles: mesh.triangles,
+        });
+    }
+    Ok(levels)
+}
+
+fn manifest_json_for_mesh(
+    spec: &DccMeshLodSpec,
+    base: &MeshQualityMetrics,
+    sculpt: &SculptStats,
+    levels: &[DccLodLevel],
+    entries: &[Entry],
+) -> BridgeResult<String> {
+    let prefix = bridge_uri_prefix(&spec.name);
+    let base_shape = jobj(vec![
+        ("kind", js("explicit_mesh")),
+        ("vertices", ju(base.vertex_count)),
+        ("triangles", ju(base.triangle_count)),
+    ]);
+    let sha_of = |role: &str| {
+        entries
+            .iter()
+            .find(|e| e.0 == role)
+            .map(|e| (e.1.clone(), sha256_hex(&e.3), e.3.len()))
+    };
+    let lods = levels
+        .iter()
+        .map(|l| {
+            let role = format!("lod{}", l.lod);
+            let (file, sha, bytes) = sha_of(&role).unwrap_or_default();
+            jobj(vec![
+                ("lod", ju(l.lod)),
+                ("file", js(&file)),
+                ("uri", js(&format!("{prefix}/{file}"))),
+                ("sha256", js(&sha)),
+                ("bytes", ju(bytes)),
+                ("target_ratio", jf(l.target_ratio)),
+                ("target_triangles", ju(l.target_triangles)),
+                ("achieved_ratio", jf(l.achieved_ratio)),
+                ("collapses", ju(l.collapses)),
+                ("volume_ratio", jf(l.volume_ratio)),
+                ("metrics", metrics_json(&l.metrics)),
+            ])
+        })
+        .collect();
+    let artifacts = entries
+        .iter()
+        .map(|(role, file, kind, bytes)| {
+            (
+                role.clone(),
+                jobj(vec![
+                    ("file", js(file)),
+                    ("uri", js(&format!("{prefix}/{file}"))),
+                    ("kind", js(&kind.to_string())),
+                    ("sha256", js(&sha256_hex(bytes))),
+                    ("bytes", ju(bytes.len())),
+                ]),
+            )
+        })
+        .collect();
+    let root = jobj(vec![
+        ("schema", js(DCC_LOD_SCHEMA)),
+        ("name", js(&spec.name)),
+        ("uri_prefix", js(&prefix)),
+        ("base_shape", base_shape),
+        ("subdivision_level", ju(0)),
+        (
+            "sculpt",
+            jobj(vec![
+                ("amplitude", jf(0.0)),
+                ("frequency", jf(0.0)),
+                ("seed", js("0")),
+                ("displaced_vertices", ju(sculpt.displaced_vertices)),
+                ("max_displacement", jf(sculpt.max_displacement)),
+            ]),
+        ),
+        (
+            "smoothing",
+            jobj(vec![
+                ("iterations", ju(sculpt.smoothing_iterations as usize)),
+                ("lambda", jf(0.0)),
+                ("mu", jf(0.0)),
+                ("max_shift", jf(sculpt.smoothing_max_shift)),
+            ]),
+        ),
+        (
+            "weld",
+            jobj(vec![
+                ("epsilon", jf(0.0)),
+                ("merged_vertices", ju(sculpt.welded_vertices)),
+                ("removed_triangles", ju(sculpt.weld_removed_triangles)),
+            ]),
+        ),
+        (
+            "budget",
+            jobj(vec![
+                ("max_triangles", ju(spec.max_triangles)),
+                ("min_triangles", ju(spec.min_triangles)),
+            ]),
+        ),
+        ("base_metrics", metrics_json(base)),
+        ("lods", JsonValue::Array(lods)),
+        (
+            "preview",
+            jobj(vec![
+                ("width", ju(spec.preview_width as usize)),
+                ("height", ju(spec.preview_height as usize)),
+                ("panels", ju(levels.len())),
+            ]),
+        ),
+        ("artifacts", JsonValue::Object(artifacts)),
+    ]);
+    let mut out = to_json_pretty(&root).map_err(|e| DccLodBridgeError::AssetDb(e.to_string()))?;
+    out.push('\n');
+    Ok(out)
+}
+
+/// Validates an explicit closed manifold triangle mesh and builds a deterministic,
+/// monotonic LOD chain in memory without writing files or modifying `AssetDb`.
+pub fn build_lod_chain_from_mesh(
+    spec: &DccMeshLodSpec,
+    positions: &[[f64; 3]],
+    triangles: &[[u32; 3]],
+) -> Result<Vec<DccLodLevel>, DccLodBridgeError> {
+    spec.validate()?;
+    let (lod0, lod0_metrics) = validate_explicit_mesh(positions, triangles, spec)?;
+    build_lod_chain_for_real_mesh(spec, lod0, lod0_metrics)
+}
+
+/// Runs the real-mesh -> LOD -> quality pipeline on explicit vertex positions and
+/// outward-wound triangle indices, writes the artifacts to `out_dir/<name>/`,
+/// and publishes them into `db`.
+///
+/// Fails closed: `spec`, `out_dir`, and the input mesh topology and geometry are
+/// validated and every artifact is computed and self-checked before anything is
+/// written or published, leaving both `db` and the output directory unchanged on
+/// any error.
+pub fn run_dcc_lod_bridge_from_mesh(
+    spec: &DccMeshLodSpec,
+    positions: &[[f64; 3]],
+    triangles: &[[u32; 3]],
+    out_dir: &Path,
+    db: &mut AssetDb,
+) -> Result<DccLodBridgeReport, DccLodBridgeError> {
+    spec.validate()?;
+    let out_dir = validate_out_dir(out_dir)?;
+    let job_dir = out_dir.join(&spec.name);
+
+    let (base, base_metrics) = validate_explicit_mesh(positions, triangles, spec)?;
+    let sculpt = SculptStats {
+        displaced_vertices: 0,
+        max_displacement: 0.0,
+        smoothing_iterations: 0,
+        smoothing_max_shift: 0.0,
+        welded_vertices: 0,
+        weld_removed_triangles: 0,
+    };
+    let levels = build_lod_chain_for_real_mesh(spec, base.clone(), base_metrics.clone())?;
+
+    let mut entries: Vec<Entry> = vec![(
+        "base_mesh".into(),
+        "base.obj".into(),
+        AssetKind::Mesh,
+        format_obj(&spec.name, "base", &base.positions, &base.triangles).into_bytes(),
+    )];
+    for l in &levels {
+        let role = format!("lod{}", l.lod);
+        entries.push((
+            role.clone(),
+            format!("{role}.obj"),
+            AssetKind::Mesh,
+            format_obj(&spec.name, &role, &l.positions, &l.triangles).into_bytes(),
+        ));
+    }
+    entries.push((
+        "metrics_csv".into(),
+        "lod_metrics.csv".into(),
+        AssetKind::Generic,
+        format_metrics_csv(&levels).into_bytes(),
+    ));
+    let rgba = render_preview(&levels, spec.preview_width, spec.preview_height)?;
+    let png = mediaio::export_rgba_png_bytes(spec.preview_width, spec.preview_height, &rgba)
+        .map_err(DccLodBridgeError::Render)?;
+    entries.push((
+        "preview_png".into(),
+        "lod_preview.png".into(),
+        AssetKind::Texture,
+        png,
+    ));
+    let manifest = manifest_json_for_mesh(spec, &base_metrics, &sculpt, &levels, &entries)?;
+    entries.push((
+        "manifest".into(),
+        "lod_manifest.json".into(),
+        AssetKind::Generic,
+        manifest.into_bytes(),
+    ));
+
+    let prefix = bridge_uri_prefix(&spec.name);
+    let mut staged = db.clone();
+    let mut artifacts = Vec::with_capacity(entries.len());
+    for (role, file, kind, bytes) in &entries {
+        let sha256 = sha256_hex(bytes);
+        let uri = format!("{prefix}/{file}");
+        let metadata = BTreeMap::from([
+            ("bridge".to_owned(), "dcc_lod_bridge".to_owned()),
+            ("schema".to_owned(), DCC_LOD_SCHEMA.to_owned()),
+            ("name".to_owned(), spec.name.clone()),
+            ("role".to_owned(), role.clone()),
+            (
+                "format".to_owned(),
+                file.rsplit('.').next().unwrap_or("").to_owned(),
+            ),
+            ("sha256".to_owned(), sha256.clone()),
+            ("source".to_owned(), "explicit_mesh".to_owned()),
+        ]);
+        let asset_id = staged.upsert(uri.clone(), *kind, bytes.clone(), metadata);
+        artifacts.push(DccLodArtifact {
+            role: role.clone(),
+            file: file.clone(),
+            uri,
+            path: job_dir.join(file),
+            asset_id,
+            kind: *kind,
+            sha256,
+            byte_len: bytes.len(),
+        });
+    }
+    let id = |role: &str| {
+        artifacts
+            .iter()
+            .find(|a| a.role == role)
+            .map(|a| a.asset_id)
+            .ok_or_else(|| DccLodBridgeError::AssetDb(format!("{role} not published")))
+    };
+    let mut edges = vec![(id("lod0")?, id("base_mesh")?)];
+    for l in levels.iter().skip(1) {
+        edges.push((
+            id(&format!("lod{}", l.lod))?,
+            id(&format!("lod{}", l.lod - 1))?,
+        ));
+    }
+    for l in &levels {
+        let lod_id = id(&format!("lod{}", l.lod))?;
+        edges.push((id("metrics_csv")?, lod_id));
+        edges.push((id("preview_png")?, lod_id));
+    }
+    let manifest_id = id("manifest")?;
+    edges.extend(
+        artifacts
+            .iter()
+            .filter(|a| a.role != "manifest")
+            .map(|a| (manifest_id, a.asset_id)),
+    );
+    for (dependent, depends_on) in edges {
+        staged
+            .add_dependency(dependent, depends_on)
+            .map_err(|e| DccLodBridgeError::AssetDb(e.to_string()))?;
+    }
+    for a in &artifacts {
+        let ok = staged
+            .get_by_uri(&a.uri)
+            .is_some_and(|rec| rec.id == a.asset_id && sha256_hex(&rec.payload) == a.sha256);
+        if !ok {
+            return Err(DccLodBridgeError::AssetDb(format!(
+                "{} does not match its digest after publish",
+                a.uri
+            )));
+        }
+    }
+
     let files: Vec<(&str, &[u8])> = entries
         .iter()
         .map(|(_, file, _, bytes)| (file.as_str(), bytes.as_slice()))
