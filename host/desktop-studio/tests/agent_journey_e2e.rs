@@ -355,10 +355,59 @@ fn is_sha256_hex(text: &str) -> bool {
     text.len() == 64 && text.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
+#[derive(Debug, PartialEq, Eq)]
+struct EdaDocFields {
+    name: String,
+    traces: usize,
+    vias: usize,
+    sha256: String,
+}
+
+fn parse_eda_doc_summary(summary: &str) -> EdaDocFields {
+    assert!(
+        !summary.contains("BSPCB2 none"),
+        "expected loaded EDA doc, got: {summary}"
+    );
+    assert!(
+        summary.starts_with("BSPCB2 "),
+        "unexpected eda_doc summary prefix: {summary}"
+    );
+    let field = |key: &str| {
+        let prefix = format!("{key}=");
+        summary
+            .split_whitespace()
+            .find_map(|tok| tok.strip_prefix(&prefix))
+            .unwrap_or_else(|| panic!("missing {key}= in eda_doc summary: {summary}"))
+    };
+    let name = field("name").to_owned();
+    assert!(
+        !name.is_empty(),
+        "empty name= in eda_doc summary: {summary}"
+    );
+    let traces: usize = field("traces")
+        .parse()
+        .unwrap_or_else(|e| panic!("invalid traces= in eda_doc summary ({summary}): {e}"));
+    let vias: usize = field("vias")
+        .parse()
+        .unwrap_or_else(|e| panic!("invalid vias= in eda_doc summary ({summary}): {e}"));
+    let sha256 = field("sha256").to_owned();
+    assert!(
+        !sha256.is_empty() && sha256 != "invalid",
+        "invalid sha256= in eda_doc summary: {summary}"
+    );
+    EdaDocFields {
+        name,
+        traces,
+        vias,
+        sha256,
+    }
+}
+
 #[test]
 fn agent_stdio_full_journey_over_mcp() {
     let scratch = Scratch::new("mcp");
     let out_arg = scratch.out.display().to_string();
+    let pre_save_eda;
 
     // 1. Default-denied (fail-closed) session: no --grant flags => read_only only.
     {
@@ -548,7 +597,11 @@ fn agent_stdio_full_journey_over_mcp() {
         client.run_verb_ok("eda_doc_export", &["fab"]);
         client.run_verb_ok("eda_doc_verify", &["fab"]);
         let eda_summary = client.query(&["eda_doc"]);
-        assert!(eda_summary.contains("BSPCB2"), "{eda_summary}");
+        pre_save_eda = parse_eda_doc_summary(&eda_summary);
+        assert!(
+            pre_save_eda.traces > 0,
+            "expected non-zero traces= before save: {eda_summary}"
+        );
 
         client.run_verb_ok("workflow_catalog", &["caps"]);
         assert_eq!(client.query(&["artifacts"]), "records=7;intact=7;bad=0");
@@ -594,7 +647,11 @@ fn agent_stdio_full_journey_over_mcp() {
 
         client.run_verb_ok("switch_mode", &["eda"]);
         let reopened_eda = client.query(&["eda_doc"]);
-        assert!(reopened_eda.contains("BSPCB2"), "{reopened_eda}");
+        let reopened_fields = parse_eda_doc_summary(&reopened_eda);
+        assert_eq!(
+            reopened_fields, pre_save_eda,
+            "reopened eda_doc mismatch: {reopened_eda}"
+        );
         client.run_verb_ok("eda_doc_verify", &["fab"]);
 
         client.close();
