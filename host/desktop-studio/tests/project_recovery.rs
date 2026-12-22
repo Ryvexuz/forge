@@ -55,6 +55,7 @@ fn edit(app: &mut App) {
     ] {
         app.execute_mode_ui_action(action).unwrap();
     }
+    app.handle_event(HostEvent::ViewportPointerUp).unwrap();
 }
 
 #[test]

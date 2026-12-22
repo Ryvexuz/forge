@@ -18,6 +18,40 @@ use crate::viewport::{
 use crate::win32_host::{HostEvent, Placement, Win32Window};
 use crate::{DesktopStudioApp, ZOOM_MAX, session, win32_host};
 
+/// Target spacing between interactive frames.
+const FRAME_INTERVAL_US: u64 = 16_000;
+
+/// Paces frames against absolute deadlines, so frame work and late wake-ups
+/// come out of the next sleep instead of accumulating as drift.
+struct FramePacer {
+    interval_us: u64,
+    deadline_us: u64,
+}
+
+impl FramePacer {
+    /// The first frame is due one interval from now.
+    fn new(clock: &impl Clock, interval_us: u64) -> Self {
+        Self {
+            interval_us,
+            deadline_us: clock.now_us().saturating_add(interval_us),
+        }
+    }
+
+    /// Call once per finished frame. Returns how long to sleep until the
+    /// frame's deadline and schedules the next one. A frame that overran drops
+    /// the missed deadlines and restarts the schedule from now, so no burst of
+    /// unpaced catch-up frames follows.
+    fn finish_frame(&mut self, clock: &impl Clock) -> Duration {
+        let now_us = clock.now_us();
+        let (sleep_us, base_us) = match self.deadline_us.checked_sub(now_us) {
+            Some(remaining_us) => (remaining_us, self.deadline_us),
+            None => (0, now_us),
+        };
+        self.deadline_us = base_us.saturating_add(self.interval_us);
+        Duration::from_micros(sleep_us)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SmokeReport {
     pub frames: usize,
@@ -603,6 +637,7 @@ fn run_window(options: WindowOptions<'_>) -> Result<(), String> {
     let mut last_audio_step: Option<usize> = None;
     let mut presented_frames: u64 = 0;
     let mut handled_inputs: u64 = 0;
+    let mut pacer = FramePacer::new(window.clock(), FRAME_INTERVAL_US);
 
     // Always dispatch close requests, including those arriving during present.
     loop {
@@ -645,6 +680,7 @@ fn run_window(options: WindowOptions<'_>) -> Result<(), String> {
         }
         app.monitor_trail(&window, &mut trail_stream);
         if let Err(error) = app.step_and_render() {
+            let _ = app.flush_pending_paint();
             return Err(app.recover_before_fatal(recovery.as_mut(), error));
         }
         if let Some(kind) = app.pie_audio_trigger.take()
@@ -670,6 +706,7 @@ fn run_window(options: WindowOptions<'_>) -> Result<(), String> {
             last_audio_step = None;
         }
         if let Err(error) = window.present(app.framebuffer()) {
+            let _ = app.flush_pending_paint();
             return Err(app.recover_before_fatal(recovery.as_mut(), error));
         }
         presented_frames += 1;
@@ -690,7 +727,7 @@ fn run_window(options: WindowOptions<'_>) -> Result<(), String> {
                 logger.log_sample(index, ms, 1.0, false)
             });
         }
-        std::thread::sleep(Duration::from_millis(16));
+        std::thread::sleep(pacer.finish_frame(window.clock()));
     }
 }
 
@@ -740,4 +777,68 @@ pub fn synthesize_pie_chime_pcm16(kind: u8, sample_rate: u32) -> Vec<i16> {
         out.push((s * i16::MAX as f32).round() as i16);
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use window_input::latency::FakeClock;
+
+    use super::*;
+
+    const INTERVAL_US: u64 = 16_000;
+
+    fn pacer_at(start_us: u64) -> (FakeClock, FramePacer) {
+        let clock = FakeClock::new(start_us);
+        let pacer = FramePacer::new(&clock, INTERVAL_US);
+        (clock, pacer)
+    }
+
+    #[test]
+    fn fast_frame_sleeps_until_the_deadline() {
+        let (clock, mut pacer) = pacer_at(1_000);
+        clock.advance(5_000);
+        assert_eq!(pacer.finish_frame(&clock), Duration::from_micros(11_000));
+        assert_eq!(pacer.deadline_us, 1_000 + 2 * INTERVAL_US);
+    }
+
+    #[test]
+    fn exact_deadline_frame_does_not_sleep() {
+        let (clock, mut pacer) = pacer_at(1_000);
+        clock.advance(INTERVAL_US);
+        assert_eq!(pacer.finish_frame(&clock), Duration::ZERO);
+        assert_eq!(pacer.deadline_us, 1_000 + 2 * INTERVAL_US);
+    }
+
+    #[test]
+    fn overruns_restart_the_schedule_without_debt() {
+        // Barely late, one frame late and many frames late.
+        for work_us in [INTERVAL_US + 1, 2 * INTERVAL_US, 10 * INTERVAL_US + 123] {
+            let (clock, mut pacer) = pacer_at(1_000);
+            clock.advance(work_us);
+            assert_eq!(pacer.finish_frame(&clock), Duration::ZERO);
+            assert_eq!(pacer.deadline_us, 1_000 + work_us + INTERVAL_US);
+
+            // The next fast frame is paced again instead of catching up.
+            clock.advance(4_000);
+            assert_eq!(pacer.finish_frame(&clock), Duration::from_micros(12_000));
+        }
+    }
+
+    #[test]
+    fn nominal_frames_stay_phase_locked() {
+        let start_us = 1_000;
+        let late_wake_us = 250;
+        let (clock, mut pacer) = pacer_at(start_us);
+        for frame in 1..=1_000_u64 {
+            // Uneven frame work, then a wake-up that is always slightly late.
+            clock.advance(2_000 + frame % 7 * 900);
+            let sleep = pacer.finish_frame(&clock);
+            clock.advance(sleep.as_micros() as u64 + late_wake_us);
+            // Lateness never adds up: frame N still wakes against N intervals.
+            assert_eq!(
+                clock.now_us(),
+                start_us + frame * INTERVAL_US + late_wake_us
+            );
+        }
+    }
 }

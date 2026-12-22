@@ -502,6 +502,7 @@ impl DesktopStudioApp {
     ) -> Result<(PathBuf, usize), String> {
         check_parent_folder(out_path, create_missing_parents)?;
         check_writable_target(out_path)?;
+        self.flush_pending_paint()?;
         if self.workspace.interactive.image_doc_active() {
             self.workspace
                 .interactive
@@ -557,6 +558,7 @@ impl DesktopStudioApp {
     ) -> Result<usize, String> {
         check_parent_folder(out_path, create_missing_parents)?;
         check_writable_target(out_path)?;
+        self.flush_pending_paint()?;
         let paint = &mut self.workspace.interactive.paint;
         let mut meta = paint.export_binding(&mut self.workspace.context.doc.db)?;
         let (mesh, uvs) = build_dcc_hero_mesh(paint, self.hero_anim_phase, None);

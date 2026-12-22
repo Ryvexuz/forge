@@ -166,6 +166,8 @@ fn bound_preview_and_frame_follow_paint_undo_redo_graph_and_reload() {
     app.execute_mode_ui_action(ImageCycleColor).unwrap();
     app.execute_mode_ui_action(ImagePaintStart { u: 0.5, v: 0.5 })
         .unwrap();
+    app.handle_event(desktop_studio::win32_host::HostEvent::ViewportPointerUp)
+        .unwrap();
     let saved = app.capture_project().unwrap();
     let b = draw(&mut app);
     let source_b = asset(&app.workspace, SOURCE).clone();

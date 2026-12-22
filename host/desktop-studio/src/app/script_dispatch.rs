@@ -216,6 +216,7 @@ impl ScriptLine<'_> {
 
 impl DesktopStudioApp {
     pub fn run_script_text(&mut self, script: &str) -> Result<ScriptOutput, String> {
+        self.flush_pending_paint()?;
         let mut out = ScriptOutput::default();
         for (idx, raw_line) in script.lines().enumerate() {
             let number = idx + 1;

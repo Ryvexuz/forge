@@ -1,6 +1,8 @@
 //! Frame rendering: camera, scene uploads to the VisBuffer, the live viewport
 //! controls and the studio frame compositor.
 
+use std::cell::RefCell;
+
 use adaptive_geom::{
     CameraView, ClusterDag, DagScene, ParametricSolidKind, SourceMesh, VoxelBrickLod, VoxelGiGrid,
 };
@@ -197,13 +199,27 @@ impl DesktopStudioApp {
         let paint = &mut self.workspace.interactive.paint;
         paint.sync_dcc_preview(&mut self.workspace.context.doc.db)?;
         let preview = paint.preview_pixels(&self.workspace.context.doc.db)?;
-        let (mesh, _) = build_dcc_hero_mesh(paint, self.hero_anim_phase, preview);
-        let tri_count = mesh.indices.len();
-        let dag = ClusterDag::build(&mesh);
+        let dag = hero_pose_dag(paint, self.hero_anim_phase, preview);
+        let tri_count = dag.source_tri_count;
         self.activate_imported_dag(dag, true, format!("hero -> 3D ({tri_count} tris)"));
         self.sync_paint_albedo_to_gpu()?;
         self.workspace.interactive.paint.mark_preview_uploaded();
         Ok(tri_count)
+    }
+
+    /// Counters for this thread's hero pose cache.
+    pub fn hero_pose_cache_stats(&self) -> HeroPoseCacheStats {
+        HERO_POSES.with_borrow(|cache| HeroPoseCacheStats {
+            builds: cache.builds,
+            hits: cache.hits,
+            len: cache.poses.len(),
+            capacity: HERO_POSE_CAPACITY,
+        })
+    }
+
+    /// Drops every cached hero pose, so the next hero frame builds its DAG from scratch.
+    pub fn clear_hero_pose_cache(&mut self) {
+        HERO_POSES.with_borrow_mut(|cache| cache.poses.clear());
     }
 
     /// Tessellates the active CAD parametric solid and uploads its `ClusterDag` into the GPU VisBuffer.
@@ -651,11 +667,17 @@ impl DesktopStudioApp {
                 .dcc_preview_error()
                 .is_none()
         {
-            self.hero_anim_phase += 0.14;
+            // A playing Media timeline sets the phase every frame. Snapping would jitter it.
+            let timeline_driven =
+                self.active_studio == StudioId::Media && self.workspace.interactive.media.playing;
+            self.hero_anim_phase = if timeline_driven {
+                self.hero_anim_phase + HERO_ANIM_STEP
+            } else {
+                next_hero_phase(self.hero_anim_phase)
+            };
             let paint = &self.workspace.interactive.paint;
             let preview = paint.preview_pixels(&self.workspace.context.doc.db)?;
-            let (mesh, _) = build_dcc_hero_mesh(paint, self.hero_anim_phase, preview);
-            let dag = ClusterDag::build(&mesh);
+            let dag = hero_pose_dag(paint, self.hero_anim_phase, preview);
             if let Some(ref mut vis) = self.gpu_vis {
                 vis.upload_scene(&dag, Some(&self.gi_grid));
             }
@@ -1109,6 +1131,107 @@ pub(crate) fn viewport_ray_dir(view: &CameraView, norm_x: f32, norm_y: f32) -> [
         f[1] + right[1] * (ndc_x * tan_half_h) + up[1] * (ndc_y * tan_half_v),
         f[2] + right[2] * (ndc_x * tan_half_h) + up[2] * (ndc_y * tan_half_v),
     ])
+}
+
+/// Frames in one hero walk cycle. Playback steps through exactly these phases, so
+/// every loop after the first finds its poses in the cache.
+const HERO_CYCLE_FRAMES: u32 = 45;
+const HERO_ANIM_STEP: f32 = std::f32::consts::TAU / HERO_CYCLE_FRAMES as f32;
+
+/// Holds a whole walk cycle plus some scrubbed poses (roughly 100 KB each).
+const HERO_POSE_CAPACITY: usize = 64;
+const _: () = assert!(HERO_POSE_CAPACITY >= HERO_CYCLE_FRAMES as usize);
+
+/// Returns the walk-cycle phase after `phase`, snapping an off-cycle phase to the nearest frame.
+fn next_hero_phase(phase: f32) -> f32 {
+    let frame = (phase / HERO_ANIM_STEP)
+        .round()
+        .rem_euclid(HERO_CYCLE_FRAMES as f32) as u32;
+    ((frame + 1) % HERO_CYCLE_FRAMES) as f32 * HERO_ANIM_STEP
+}
+
+/// Counters reported by `DesktopStudioApp::hero_pose_cache_stats`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HeroPoseCacheStats {
+    /// Full `ClusterDag` builds of the hero.
+    pub builds: u64,
+    pub hits: u64,
+    pub len: usize,
+    pub capacity: usize,
+}
+
+/// Paint image baked into the hero's vertex colors.
+struct HeroPaint {
+    width: usize,
+    height: usize,
+    pixels: Vec<[u8; 4]>,
+}
+
+/// Built hero DAGs for one paint image, least recently used first.
+///
+/// The hero mesh depends only on the phase and the paint pixels. Both are compared
+/// exactly, so a hit returns the DAG a fresh build of the same inputs produced.
+struct HeroPoseCache {
+    /// `None` for the unpainted hero.
+    paint: Option<HeroPaint>,
+    poses: Vec<(u32, ClusterDag)>,
+    builds: u64,
+    hits: u64,
+}
+
+thread_local! {
+    static HERO_POSES: RefCell<HeroPoseCache> = const {
+        RefCell::new(HeroPoseCache {
+            paint: None,
+            poses: Vec::new(),
+            builds: 0,
+            hits: 0,
+        })
+    };
+}
+
+/// Returns the hero's `ClusterDag` at `phase`, building it only when it is not cached.
+fn hero_pose_dag(
+    paint: &studio_shell::interactive::TexturePaintCanvas,
+    phase: f32,
+    preview: Option<&[[u8; 4]]>,
+) -> ClusterDag {
+    let source = match preview {
+        Some(pixels) => Some((64, 64, pixels)),
+        None if paint.stroke_count > 0 => {
+            Some((paint.width, paint.height, paint.pixels.as_slice()))
+        }
+        None => None,
+    };
+    let key = phase.to_bits();
+    HERO_POSES.with_borrow_mut(|cache| {
+        let cached_paint = cache
+            .paint
+            .as_ref()
+            .map(|p| (p.width, p.height, p.pixels.as_slice()));
+        if cached_paint != source {
+            cache.poses.clear();
+            cache.paint = source.map(|(width, height, pixels)| HeroPaint {
+                width,
+                height,
+                pixels: pixels.to_vec(),
+            });
+        }
+        if let Some(i) = cache.poses.iter().position(|(phase, _)| *phase == key) {
+            cache.hits += 1;
+            cache.poses[i..].rotate_left(1);
+        } else {
+            let (mesh, _) = build_dcc_hero_mesh(paint, phase, preview);
+            let dag = ClusterDag::build(&mesh);
+            cache.builds += 1;
+            if cache.poses.len() == HERO_POSE_CAPACITY {
+                cache.poses.remove(0);
+            }
+            cache.poses.push((key, dag));
+        }
+        let (_, dag) = cache.poses.last().expect("pose was just cached");
+        dag.clone()
+    })
 }
 
 /// Builds the articulated procedural hero mesh + UVs, sampling painted strokes onto torso & armor.
