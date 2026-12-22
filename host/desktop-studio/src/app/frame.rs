@@ -9,6 +9,7 @@ use gpu::visbuffer::VisDebugMode;
 use live_link::level::LevelBiome;
 
 use crate::live_viewport::LiveViewportEngine;
+use crate::modes_ui::{render_command_palette, render_jobs_panel};
 use crate::sculpt::normalize3;
 use crate::studio_shell::{self, StudioId};
 use crate::viewport::{
@@ -17,7 +18,7 @@ use crate::viewport::{
 };
 use crate::{
     CachedOcctCadVisMesh, DesktopStudioApp, PlacementTool, VisBufferSceneSource, ZOOM_MAX,
-    ZOOM_MIN, cad_workspace, session, sim_suite_panel,
+    ZOOM_MIN, cad_workspace, session, sim_suite_panel, win32_host,
 };
 
 impl DesktopStudioApp {
@@ -522,10 +523,39 @@ impl DesktopStudioApp {
 
     pub fn step_and_render(&mut self) -> Result<u64, String> {
         let hash = self.step_and_render_frame()?;
-        if self.project_prompt_active() && !self.confirming_close() {
+        win32_host::request_overlay_text_capture(self.overlay_open());
+        if self.confirming_close() {
+            return Ok(hash);
+        }
+        if self.project_prompt_active() {
             return Ok(self.draw_project_prompt());
         }
+        if self.overlay_open() {
+            return Ok(self.draw_overlay());
+        }
         Ok(hash)
+    }
+
+    /// Draws the open palette or panel over the finished frame.
+    fn draw_overlay(&mut self) -> u64 {
+        if self.command_palette.is_open() {
+            render_command_palette(
+                &mut self.framebuffer,
+                &self.command_palette,
+                &self.mode_status,
+            );
+        } else {
+            self.jobs_panel.refresh_jobs(&self.bg_pool);
+            let live_verb = self.live_document_verb().map(|(verb, ..)| verb);
+            render_jobs_panel(
+                &mut self.framebuffer,
+                &self.jobs_panel,
+                self.active_studio,
+                live_verb,
+                &self.mode_status,
+            );
+        }
+        self.framebuffer.fnv1a_hash()
     }
 
     fn step_and_render_frame(&mut self) -> Result<u64, String> {
