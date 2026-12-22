@@ -8,7 +8,13 @@
 use crate::{
     DesktopStudioApp,
     dcc_stage::DccStageState,
+    material_graph_session,
     modes_ui::{UiRect, draw_button, resolve_scratch_file},
+    path_requests::{
+        PathRequestKind, PathRequestOptions, PathRequestOutcome, PathRequestPhase,
+        check_parent_folder, check_writable_target, display_file_label, normalize_request_path,
+        target_exists, validate_read_target,
+    },
     project_docs,
     session::StudioSessionData,
     viewport::rgb,
@@ -25,8 +31,6 @@ use std::{
 type Digest = [u8; 32];
 
 const QUICKSAVE: &str = "studio_quicksave.bssession";
-const MAX_PATH_CHARS: usize = 1024;
-const EXTENSION: &str = "bssession";
 
 /// A studio document category the close guard reports when it has unsaved edits.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -104,9 +108,6 @@ impl StudioDoc {
 
 #[derive(Clone, Debug, PartialEq)]
 enum PromptKind {
-    SaveAs,
-    Open,
-    ConfirmOpen(PathBuf),
     ConfirmNew,
 }
 
@@ -252,25 +253,11 @@ fn current_image_doc_digest(app: &DesktopStudioApp) -> Option<Digest> {
 
 /// Studio adds `.bssession` when the typed name has no extension.
 fn project_file(raw: &str) -> Result<PathBuf, String> {
-    let raw = raw.trim();
-    if raw.is_empty() {
-        return Err("Type a project path".into());
-    }
-    let mut path = PathBuf::from(raw);
-    if path.file_name().is_none() || raw.ends_with('/') || raw.ends_with('\\') {
-        return Err("Type a file name, not a folder".into());
-    }
-    if path.extension().is_none() {
-        path.set_extension(EXTENSION);
-    }
-    Ok(path)
+    normalize_request_path(PathRequestKind::ProjectSaveAs, raw)
 }
 
 fn file_label(path: &Path) -> String {
-    path.file_name().map_or_else(
-        || path.display().to_string(),
-        |n| n.to_string_lossy().into(),
-    )
+    display_file_label(path)
 }
 
 impl DesktopStudioApp {
@@ -279,19 +266,324 @@ impl DesktopStudioApp {
         self.project.path.borrow().clone()
     }
 
-    /// Title, typed text and error of the open project prompt.
+    /// Title, typed text and error of the open project or typed path prompt.
     pub fn project_prompt(&self) -> Option<(&'static str, &str, Option<&str>)> {
-        let prompt = self.project.prompt.as_ref()?;
-        let title = match prompt.kind {
-            PromptKind::SaveAs => "Save project as",
-            PromptKind::Open => "Open project",
-            PromptKind::ConfirmOpen(_) | PromptKind::ConfirmNew => "Discard unsaved changes",
-        };
-        Some((title, prompt.text.as_str(), prompt.error.as_deref()))
+        if let Some(prompt) = self.project.prompt.as_ref() {
+            let title = match prompt.kind {
+                PromptKind::ConfirmNew => "Discard unsaved changes",
+            };
+            return Some((title, prompt.text.as_str(), prompt.error.as_deref()));
+        }
+        self.path_requests.prompt_snapshot()
     }
 
     pub(crate) fn project_prompt_active(&self) -> bool {
-        self.project.prompt.is_some()
+        self.project.prompt.is_some() || self.path_requests.is_active()
+    }
+
+    /// Opens the in-app typed path prompt for a project, export, or import request.
+    pub fn open_path_request(&mut self, kind: PathRequestKind, initial_text: impl Into<String>) {
+        self.open_path_request_with_options(kind, initial_text, PathRequestOptions::default());
+    }
+
+    /// Opens the in-app typed path prompt with explicit path validation options.
+    pub fn open_path_request_with_options(
+        &mut self,
+        kind: PathRequestKind,
+        initial_text: impl Into<String>,
+        options: PathRequestOptions,
+    ) {
+        self.cancel_contact();
+        self.project.prompt = None;
+        self.path_requests
+            .open_with_options(kind, initial_text, options);
+    }
+
+    /// Cancels any active typed path request without modifying files on disk.
+    pub fn cancel_path_request(&mut self) -> bool {
+        if self.path_requests.cancel() {
+            self.mode_status = "Cancelled".into();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Submits the active typed path request.
+    ///
+    /// For write requests targeting an existing file, the first submission
+    /// transitions into `ConfirmOverwrite` without modifying the file.
+    /// Submitting again confirms the overwrite.
+    pub fn submit_path_request(&mut self) -> Result<PathRequestOutcome, String> {
+        let Some(req) = self.path_requests.active().cloned() else {
+            return Err("No active path request".into());
+        };
+        match req.phase {
+            PathRequestPhase::Editing => {
+                let path = match normalize_request_path(req.kind, &req.text) {
+                    Ok(path) => path,
+                    Err(err) => {
+                        self.path_requests.fail_to_editing(err.clone());
+                        self.mode_status = err.clone();
+                        return Err(err);
+                    }
+                };
+                if req.kind.is_write() {
+                    if let Err(err) = check_parent_folder(&path, req.options.create_missing_parents)
+                    {
+                        self.path_requests.fail_to_editing(err.clone());
+                        self.mode_status = err.clone();
+                        return Err(err);
+                    }
+                    if target_exists(&path) {
+                        if path.is_dir() {
+                            let err = format!("Target path is a directory: {}", path.display());
+                            self.path_requests.fail_to_editing(err.clone());
+                            self.mode_status = err.clone();
+                            return Err(err);
+                        }
+                        self.path_requests
+                            .enter_overwrite_confirmation(path.clone());
+                        self.mode_status = format!("Confirm overwrite of {}", file_label(&path));
+                        return Ok(PathRequestOutcome::NeedsOverwriteConfirmation {
+                            kind: req.kind,
+                            path,
+                        });
+                    }
+                    match self.execute_path_request(
+                        req.kind,
+                        &path,
+                        false,
+                        req.options.create_missing_parents,
+                    ) {
+                        Ok(written) => {
+                            self.path_requests
+                                .finish_completed(req.kind, written.clone(), false);
+                            Ok(PathRequestOutcome::Completed {
+                                kind: req.kind,
+                                path: written,
+                                overwrote_existing: false,
+                            })
+                        }
+                        Err(err) => {
+                            self.path_requests.fail_to_editing(err.clone());
+                            self.mode_status = err.clone();
+                            Err(err)
+                        }
+                    }
+                } else {
+                    if let Err(err) = validate_read_target(req.kind, &path) {
+                        self.path_requests.fail_to_editing(err.clone());
+                        self.mode_status = err.clone();
+                        return Err(err);
+                    }
+                    if req.kind == PathRequestKind::ProjectOpen && self.project_is_dirty() {
+                        let unsaved = self.unsaved_documents().join(", ");
+                        self.path_requests
+                            .enter_discard_confirmation(path.clone(), unsaved.clone());
+                        return Ok(PathRequestOutcome::NeedsDiscardConfirmation { path, unsaved });
+                    }
+                    match self.execute_path_request(req.kind, &path, false, false) {
+                        Ok(opened) => {
+                            self.path_requests
+                                .finish_completed(req.kind, opened.clone(), false);
+                            Ok(PathRequestOutcome::Completed {
+                                kind: req.kind,
+                                path: opened,
+                                overwrote_existing: false,
+                            })
+                        }
+                        Err(err) => {
+                            self.path_requests.fail_to_editing(err.clone());
+                            self.mode_status = err.clone();
+                            Err(err)
+                        }
+                    }
+                }
+            }
+            PathRequestPhase::ConfirmOverwrite { target } => {
+                match self.execute_path_request(
+                    req.kind,
+                    &target,
+                    true,
+                    req.options.create_missing_parents,
+                ) {
+                    Ok(written) => {
+                        self.path_requests
+                            .finish_completed(req.kind, written.clone(), true);
+                        Ok(PathRequestOutcome::Completed {
+                            kind: req.kind,
+                            path: written,
+                            overwrote_existing: true,
+                        })
+                    }
+                    Err(err) => {
+                        self.path_requests.fail_to_editing(err.clone());
+                        self.mode_status = err.clone();
+                        Err(err)
+                    }
+                }
+            }
+            PathRequestPhase::ConfirmDiscardUnsaved { target, .. } => {
+                match self.open_project_discarding(&target) {
+                    Ok(()) => {
+                        self.path_requests.finish_completed(
+                            PathRequestKind::ProjectOpen,
+                            target.clone(),
+                            false,
+                        );
+                        Ok(PathRequestOutcome::Completed {
+                            kind: PathRequestKind::ProjectOpen,
+                            path: target,
+                            overwrote_existing: false,
+                        })
+                    }
+                    Err(err) => {
+                        self.path_requests.fail_to_editing(err.clone());
+                        self.mode_status = err.clone();
+                        Err(err)
+                    }
+                }
+            }
+        }
+    }
+
+    /// Explicitly confirms a pending overwrite and writes the target file.
+    pub fn confirm_path_overwrite(&mut self) -> Result<PathBuf, String> {
+        if !self.path_requests.is_confirming_overwrite() {
+            return Err("No pending overwrite to confirm".into());
+        }
+        match self.submit_path_request()? {
+            PathRequestOutcome::Completed { path, .. } => Ok(path),
+            _ => Err("Overwrite confirmation did not complete".into()),
+        }
+    }
+
+    fn capture_project_with_optional_draft(&self) -> Result<StudioSessionData, String> {
+        let Some(draft) = &self.graph_draft else {
+            return self.capture_project();
+        };
+        let dir = self.material_library_dir();
+        let mut base = self.capture_session();
+        if self.proc_graph.authored {
+            self.workspace
+                .interactive
+                .paint
+                .check_source(&self.workspace.context.doc.db)?;
+        }
+        base.attach_material(
+            &self.proc_graph,
+            &self.workspace.interactive.paint,
+            &self.workspace.context.doc.db,
+            &dir,
+        )?;
+        base.model = self
+            .model
+            .as_ref()
+            .map(|m| (self.model_visible, m.serialize()));
+        project_docs::capture_all(self, &mut base)?;
+        let envelope = material_graph_session::capture_with_draft(&base, draft, &dir)?;
+        let data = StudioSessionData::from_text_in(&envelope, &dir)?;
+        self.note_material_capture(&data);
+        Ok(data)
+    }
+
+    fn save_project_via_prompt(
+        &mut self,
+        path: &Path,
+        allow_overwrite: bool,
+        create_missing_parents: bool,
+    ) -> Result<PathBuf, String> {
+        check_parent_folder(path, create_missing_parents)?;
+        check_writable_target(path)?;
+        if allow_overwrite {
+            let data = self.capture_project_with_optional_draft()?;
+            self.session_files.save_replacing(path, &data)?;
+            self.project_model_digest
+                .set(data.model.as_ref().map(|(_, text)| sha256(text.as_bytes())));
+            self.adopt_project(path, &data);
+            self.mode_status = self.saved_status(path);
+            Ok(path.to_owned())
+        } else {
+            self.save_project_as(path)
+        }
+    }
+
+    fn execute_path_request(
+        &mut self,
+        kind: PathRequestKind,
+        path: &Path,
+        allow_overwrite: bool,
+        create_missing_parents: bool,
+    ) -> Result<PathBuf, String> {
+        if kind.is_write() {
+            check_parent_folder(path, create_missing_parents)?;
+            check_writable_target(path)?;
+            if !allow_overwrite && target_exists(path) {
+                return Err(format!(
+                    "Target exists — refusing to overwrite {}",
+                    path.display()
+                ));
+            }
+            match kind {
+                PathRequestKind::ProjectSaveAs => {
+                    self.save_project_via_prompt(path, allow_overwrite, create_missing_parents)
+                }
+                PathRequestKind::ExportCadStep => {
+                    self.export_cad_step_to_path(path).map(|(p, _)| p)
+                }
+                PathRequestKind::ExportCadStl => self.export_cad_stl_to_path(path).map(|(p, _)| p),
+                PathRequestKind::ExportCadGcode => {
+                    self.export_cad_gcode_to_path(path).map(|(p, _)| p)
+                }
+                PathRequestKind::ExportGeoSvg => self.export_geo_svg_to_path(path).map(|(p, _)| p),
+                PathRequestKind::ExportImagePng => {
+                    self.export_image_png_to_path(path).map(|(p, _)| p)
+                }
+                PathRequestKind::ExportDccHeroGlb => {
+                    self.export_dcc_hero_glb(path)?;
+                    self.mode_status = format!("Exported GLB {}", file_label(path));
+                    Ok(path.to_path_buf())
+                }
+                PathRequestKind::ExportPlayableLevel => {
+                    let _ = self.export_level_to_path(path)?;
+                    self.mode_status = format!("Exported level {}", file_label(path));
+                    Ok(path.to_path_buf())
+                }
+                PathRequestKind::ProjectOpen
+                | PathRequestKind::ImportDem
+                | PathRequestKind::ImportObj
+                | PathRequestKind::ImportGlb => unreachable!("write branch"),
+            }
+        } else {
+            validate_read_target(kind, path)?;
+            match kind {
+                PathRequestKind::ProjectOpen => {
+                    self.open_project_discarding(path)?;
+                    Ok(path.to_path_buf())
+                }
+                PathRequestKind::ImportDem => {
+                    let _ = self.import_dem_from_path(path)?;
+                    Ok(path.to_path_buf())
+                }
+                PathRequestKind::ImportObj => {
+                    self.load_obj_from_path(path)?;
+                    Ok(path.to_path_buf())
+                }
+                PathRequestKind::ImportGlb => {
+                    let _ = self.load_glb_from_path(path)?;
+                    Ok(path.to_path_buf())
+                }
+                PathRequestKind::ProjectSaveAs
+                | PathRequestKind::ExportCadStep
+                | PathRequestKind::ExportCadStl
+                | PathRequestKind::ExportCadGcode
+                | PathRequestKind::ExportGeoSvg
+                | PathRequestKind::ExportImagePng
+                | PathRequestKind::ExportDccHeroGlb
+                | PathRequestKind::ExportPlayableLevel => unreachable!("read branch"),
+            }
+        }
     }
 
     /// Document categories with edits that are not in the saved project.
@@ -830,6 +1122,10 @@ impl DesktopStudioApp {
             self.prompt_event(ev);
             return Ok(Some(true));
         }
+        if self.path_requests.is_active() {
+            self.path_request_event(ev);
+            return Ok(Some(true));
+        }
         if !matches!(
             ev,
             HostEvent::SaveProject
@@ -854,8 +1150,8 @@ impl DesktopStudioApp {
                 }
             }
             HostEvent::SaveProject | HostEvent::SaveProjectAs => {
-                self.open_prompt(
-                    PromptKind::SaveAs,
+                self.open_path_request(
+                    PathRequestKind::ProjectSaveAs,
                     current.map(|p| p.display().to_string()).unwrap_or_default(),
                 );
             }
@@ -869,127 +1165,128 @@ impl DesktopStudioApp {
                     .filter(|p| !p.as_os_str().is_empty())
                     .map(|p| format!("{}/", p.display()))
                     .unwrap_or_default();
-                self.open_prompt(PromptKind::Open, folder);
+                self.open_path_request(PathRequestKind::ProjectOpen, folder);
             }
-            _ if self.project_is_dirty() => self.open_prompt(PromptKind::ConfirmNew, String::new()),
+            _ if self.project_is_dirty() => self.open_confirm_new(),
             _ => self.reset_project(),
         }
         Ok(Some(true))
     }
 
-    fn open_prompt(&mut self, kind: PromptKind, text: String) {
+    fn open_confirm_new(&mut self) {
         self.cancel_contact();
-        let unsaved = match kind {
-            PromptKind::ConfirmNew | PromptKind::ConfirmOpen(_) => {
-                self.unsaved_documents().join(", ")
-            }
-            PromptKind::SaveAs | PromptKind::Open => String::new(),
-        };
+        self.path_requests.cancel();
+        let unsaved = self.unsaved_documents().join(", ");
         self.project.prompt = Some(Prompt {
-            kind,
-            text,
+            kind: PromptKind::ConfirmNew,
+            text: String::new(),
             error: None,
             unsaved,
         });
     }
 
     fn prompt_event(&mut self, ev: HostEvent) {
-        let Some(prompt) = self.project.prompt.as_mut() else {
+        if self.project.prompt.is_none() {
             return;
-        };
-        let typing = matches!(prompt.kind, PromptKind::SaveAs | PromptKind::Open);
+        }
         match ev {
-            HostEvent::TextChar(ch)
-                if typing && !ch.is_control() && prompt.text.chars().count() < MAX_PATH_CHARS =>
-            {
-                prompt.text.push(ch);
-                prompt.error = None;
-            }
-            HostEvent::TextBackspace if typing => {
-                prompt.text.pop();
-                prompt.error = None;
-            }
             HostEvent::TextEscape => {
                 self.project.prompt = None;
                 self.mode_status = "Cancelled".into();
             }
-            HostEvent::TextEnter => self.submit_prompt(),
+            HostEvent::TextEnter => {
+                self.project.prompt = None;
+                self.reset_project();
+            }
             _ => {}
         }
     }
 
-    fn submit_prompt(&mut self) {
-        let Some(prompt) = self.project.prompt.clone() else {
-            return;
-        };
-        let result = match &prompt.kind {
-            PromptKind::SaveAs => {
-                project_file(&prompt.text).and_then(|path| self.save_project_as(&path).map(|_| ()))
+    fn path_request_event(&mut self, ev: HostEvent) {
+        match ev {
+            HostEvent::TextChar(ch) => self.path_requests.push_char(ch),
+            HostEvent::TextBackspace => self.path_requests.pop_char(),
+            HostEvent::TextEscape => {
+                let _ = self.cancel_path_request();
             }
-            PromptKind::Open => match project_file(&prompt.text) {
-                Ok(path) if !path.is_file() => {
-                    Err(format!("No project file at {}", path.display()))
-                }
-                Ok(path) if self.project_is_dirty() => {
-                    self.open_prompt(PromptKind::ConfirmOpen(path), prompt.text.clone());
-                    return;
-                }
-                Ok(path) => self.open_project_discarding(&path),
-                Err(error) => Err(error),
-            },
-            PromptKind::ConfirmOpen(path) => {
-                let path = path.clone();
-                self.open_project_discarding(&path).inspect_err(|_| {
-                    // Return to the path field so the name can be fixed.
-                    self.project.prompt = Some(Prompt {
-                        kind: PromptKind::Open,
-                        text: prompt.text.clone(),
-                        error: None,
-                        unsaved: String::new(),
-                    });
-                })
+            HostEvent::TextEnter => {
+                let _ = self.submit_path_request();
             }
-            PromptKind::ConfirmNew => {
-                self.reset_project();
-                Ok(())
-            }
-        };
-        match result {
-            Ok(()) => self.project.prompt = None,
-            Err(error) => {
-                if let Some(open) = self.project.prompt.as_mut() {
-                    open.error = Some(error);
-                }
-            }
+            _ => {}
         }
     }
 
     /// Draw the prompt over the current frame and return the frame hash.
     pub(crate) fn draw_project_prompt(&mut self) -> u64 {
-        let Some(prompt) = self.project.prompt.clone() else {
+        if let Some(prompt) = self.project.prompt.clone() {
+            let names = &prompt.unsaved;
+            let (title, _, _) = self.project_prompt().expect("prompt present");
+            let fb = &mut self.framebuffer;
+            let ink = rgb(237, 242, 250);
+            let muted = rgb(173, 195, 221);
+            let accent = rgb(255, 188, 63);
+            fb.fill_rounded_rect(300, 230, 680, 230, 12, rgb(25, 34, 49));
+            fb.stroke_rounded_rect(300, 230, 680, 230, 12, rgb(42, 50, 68));
+            fb.draw_text(
+                330,
+                254,
+                1,
+                "B R O A D S W O R D    /    P R O J E C T",
+                accent,
+            );
+            fb.draw_text(330, 282, 2, title, ink);
+            match prompt.kind {
+                PromptKind::ConfirmNew => {
+                    fb.draw_text(330, 322, 1, &format!("Unsaved: {names}"), muted);
+                    fb.draw_text(
+                        330,
+                        342,
+                        1,
+                        "Start a new untitled project and discard them?",
+                        ink,
+                    );
+                }
+            }
+            if let Some(error) = &prompt.error {
+                let error: String = error.chars().take(96).collect();
+                fb.draw_text(330, 370, 1, &error, rgb(255, 135, 114));
+            }
+            draw_button(
+                fb,
+                UiRect::new(330, 400, 260, 40),
+                "CONFIRM  [ENTER]",
+                accent,
+                true,
+            );
+            draw_button(
+                fb,
+                UiRect::new(610, 400, 200, 40),
+                "CANCEL  [ESC]",
+                muted,
+                false,
+            );
+            return fb.fnv1a_hash();
+        }
+
+        let Some(req) = self.path_requests.active().cloned() else {
             return self.framebuffer.fnv1a_hash();
         };
-        let names = &prompt.unsaved;
-        let (title, _, _) = self.project_prompt().expect("prompt present");
+        let title = self.path_requests.title().unwrap_or(req.kind.title());
+        let header = req.kind.category_header();
         let fb = &mut self.framebuffer;
         let ink = rgb(237, 242, 250);
         let muted = rgb(173, 195, 221);
         let accent = rgb(255, 188, 63);
         fb.fill_rounded_rect(300, 230, 680, 230, 12, rgb(25, 34, 49));
         fb.stroke_rounded_rect(300, 230, 680, 230, 12, rgb(42, 50, 68));
-        fb.draw_text(
-            330,
-            254,
-            1,
-            "B R O A D S W O R D    /    P R O J E C T",
-            accent,
-        );
+        fb.draw_text(330, 254, 1, header, accent);
         fb.draw_text(330, 282, 2, title, ink);
-        match &prompt.kind {
-            PromptKind::SaveAs | PromptKind::Open => {
+        let mut confirm_label = "CONFIRM  [ENTER]";
+        match &req.phase {
+            PathRequestPhase::Editing => {
                 fb.fill_rect(330, 322, 620, 34, rgb(13, 19, 30));
                 let shown: String = {
-                    let chars: Vec<char> = prompt.text.chars().collect();
+                    let chars: Vec<char> = req.text.chars().collect();
                     let tail = chars.len().saturating_sub(84);
                     let mut s: String = chars[tail..].iter().collect();
                     if tail > 0 {
@@ -1000,35 +1297,42 @@ impl DesktopStudioApp {
                 };
                 fb.draw_text(342, 334, 1, &shown, ink);
             }
-            PromptKind::ConfirmOpen(path) => {
-                fb.draw_text(330, 322, 1, &format!("Unsaved: {names}"), muted);
+            PathRequestPhase::ConfirmOverwrite { target } => {
+                confirm_label = "OVERWRITE  [ENTER]";
+                fb.draw_text(
+                    330,
+                    322,
+                    1,
+                    &format!("Existing file: {}", file_label(target)),
+                    muted,
+                );
                 fb.draw_text(
                     330,
                     342,
                     1,
-                    &format!("Open {} and discard them?", file_label(path)),
+                    "Overwrite this file? Enter confirms, Esc cancels.",
                     ink,
                 );
             }
-            PromptKind::ConfirmNew => {
-                fb.draw_text(330, 322, 1, &format!("Unsaved: {names}"), muted);
+            PathRequestPhase::ConfirmDiscardUnsaved { target, unsaved } => {
+                fb.draw_text(330, 322, 1, &format!("Unsaved: {unsaved}"), muted);
                 fb.draw_text(
                     330,
                     342,
                     1,
-                    "Start a new untitled project and discard them?",
+                    &format!("Open {} and discard them?", file_label(target)),
                     ink,
                 );
             }
         }
-        if let Some(error) = &prompt.error {
+        if let Some(error) = &req.error {
             let error: String = error.chars().take(96).collect();
             fb.draw_text(330, 370, 1, &error, rgb(255, 135, 114));
         }
         draw_button(
             fb,
             UiRect::new(330, 400, 260, 40),
-            "CONFIRM  [ENTER]",
+            confirm_label,
             accent,
             true,
         );
