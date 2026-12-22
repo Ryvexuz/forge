@@ -19,7 +19,9 @@ use crate::app::package::StudioCliInputs;
 use crate::script_lexer::{self, LexError};
 use crate::studio_shell::{self, ScriptOutput, StudioId};
 use crate::verb_registry::{self, VerbArea, VerbSpec};
-use crate::{DesktopStudioApp, iw5_script, iw6_script, iw7_script, iw8_script, session};
+use crate::{
+    DesktopStudioApp, iw5_script, iw6_script, iw7_script, iw8_script, live_script, session,
+};
 
 /// Areas that report their own unregistered verbs, by verb prefix. Any other
 /// unregistered verb is reported by the workspace shell.
@@ -46,6 +48,7 @@ const QUERY_SUBJECTS: &[(&str, VerbArea)] = &[
     ("graph", VerbArea::MaterialGraph),
     ("project", VerbArea::Project),
     ("project_docs", VerbArea::Project),
+    ("artifacts", VerbArea::Live),
     ("biome", VerbArea::Level),
     ("nodegraph", VerbArea::Level),
 ];
@@ -65,6 +68,7 @@ const _: () = {
         iw7_script::IW7_BRIDGE_VERBS,
         VerbArea::Iw7Bridge
     ));
+    assert!(all_registered(live_script::LIVE_VERBS, VerbArea::Live));
 };
 
 const fn all_registered(names: &[&str], area: VerbArea) -> bool {
@@ -294,6 +298,7 @@ impl DesktopStudioApp {
             VerbArea::Iw6Bridge => Some(self.iw6_bridge_command(tokens).map_err(at)?),
             VerbArea::Iw7Bridge => Some(self.iw7_bridge_command(tokens).map_err(at)?),
             VerbArea::Iw8Bridge => Some(self.iw8_bridge_command(tokens).map_err(at)?),
+            VerbArea::Live => Some(self.live_command(tokens).map_err(at)?),
             VerbArea::Workflow => Some(self.run_workflow_verb(tokens, out).map_err(at)?),
             VerbArea::Project => {
                 let reply = match tokens {

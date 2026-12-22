@@ -45,6 +45,8 @@ pub enum VerbArea {
     Iw8Bridge,
     /// `workflow_*` verbs of IW5 to IW8.
     Workflow,
+    /// Bridges run on the open live documents.
+    Live,
 }
 
 impl VerbArea {
@@ -66,6 +68,7 @@ impl VerbArea {
         Self::Iw7Bridge,
         Self::Iw8Bridge,
         Self::Workflow,
+        Self::Live,
     ];
 }
 
@@ -1351,6 +1354,27 @@ pub const VERBS: &[VerbSpec] = &[
         "workflow_catalog <name> [recipe_id]",
         "Export the capability catalog and optionally a recipe",
         VerbArea::Workflow,
+        WriteOutput,
+    ),
+    verb(
+        "eda_live_thermal",
+        "eda_live_thermal <name> <refdes=watts:height_mm|@net=amps>...",
+        "Run the thermal study on the open board",
+        VerbArea::Live,
+        WriteOutput,
+    ),
+    verb(
+        "geo_live_terrain",
+        "geo_live_terrain <name> <dem.tif>",
+        "Build game terrain from a GeoTIFF",
+        VerbArea::Live,
+        WriteOutput,
+    ),
+    verb(
+        "dcc_live_bundle",
+        "dcc_live_bundle <name> [ticks]",
+        "Build a game bundle from the open level",
+        VerbArea::Live,
         WriteOutput,
     ),
 ];
