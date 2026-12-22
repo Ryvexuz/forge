@@ -53,34 +53,7 @@ impl Drop for TempDir {
 }
 
 fn to_game_bundle_spec(adapted: &AdaptedGameBundle) -> GameBundleSpec {
-    GameBundleSpec {
-        bundle_name: adapted.bundle_name.clone(),
-        biome: adapted.biome,
-        entities: adapted
-            .entities
-            .iter()
-            .map(|e| GameBundleEntitySpec {
-                name: e.name.clone(),
-                kind: e.kind,
-                parent_index: e.parent_index,
-                local_pos: e.local_pos,
-                rot_euler: e.rot_euler,
-                scale: e.scale,
-                mass_kg: e.mass_kg,
-                restitution: e.restitution,
-                speed: e.speed,
-            })
-            .collect(),
-        sculpt_stamps: adapted.sculpt_stamps.clone(),
-        nav_cols: adapted.nav_cols,
-        nav_rows: adapted.nav_rows,
-        nav_cell_m: adapted.nav_cell_m,
-        blocked_cells: adapted.blocked_cells.clone(),
-        nav_goal_xz: adapted.nav_goal_xz,
-        sim_ticks: adapted.sim_ticks,
-        dt: adapted.dt,
-        input_frames: adapted.input_frames.clone(),
-    }
+    level_bundle::game_bundle_spec!(adapted, GameBundleSpec, GameBundleEntitySpec)
 }
 
 fn sample_level_and_metadata() -> (PlayableLevel, BTreeMap<u64, EntityMetadataOverride>) {
@@ -101,13 +74,8 @@ fn sample_level_and_metadata() -> (PlayableLevel, BTreeMap<u64, EntityMetadataOv
             delta_y: -0.75,
         },
     ];
-    level.heightfield = Some(TerrainHeightfield {
-        ncols: 4,
-        nrows: 4,
-        heights: vec![
-            0.0, 0.2, 0.4, 0.1, 0.3, 0.5, 0.6, 0.2, 0.1, 0.4, 0.7, 0.3, 0.0, 0.1, 0.2, 0.0,
-        ],
-    });
+    // Heightfield is omitted because GameBundleSpec / game_bundle_bridge has no heightfield field.
+    level.heightfield = None;
     level.entities = vec![
         LevelEntity {
             id: 10,
@@ -297,6 +265,7 @@ fn entity_round_trip_preserves_identity_kind_transform_and_hierarchy() {
     let loaded_level =
         PlayableLevel::load_from_path(&report.level_path).expect("reload level.bslevel");
     assert_eq!(loaded_level.biome, level.biome);
+    assert_eq!(loaded_level.heightfield, level.heightfield);
     assert_eq!(loaded_level.sculpt_stamps, level.sculpt_stamps);
     assert_eq!(loaded_level.entities.len(), level.entities.len());
 
@@ -465,9 +434,7 @@ fn deterministic_ordering_produces_byte_identical_bundles() {
 
 #[test]
 fn exact_replay_matches_double_run_and_source_level_simulation() {
-    let (mut level, metadata) = sample_level_and_metadata();
-    // Omit heightfield so BSLEVEL 1 text round-trip matches source PlayableLevel simulation exactly.
-    level.heightfield = None;
+    let (level, metadata) = sample_level_and_metadata();
 
     let inputs = deterministic_inputs(48);
     let opts = LevelBundleOptions::new("replay_bundle")
@@ -612,20 +579,103 @@ fn terrain_blocking_marks_ridge_cells_and_leaves_flat_cells_open() {
         "flat opposite corner must stay walkable"
     );
 
-    // Through adapt_level_to_bundle with terrain_blocking enabled.
+    // adapt_level_to_bundle rejects heightfield levels because game_bundle_bridge does not
+    // carry heightfields in GameBundleSpec (BSLEVEL 1 itself supports them, but the bridge drops
+    // them during export).
     let (mut level, metadata) = sample_level_and_metadata();
     level.heightfield = Some(hf);
     let opts = LevelBundleOptions::new("ridge_bundle")
         .with_entity_metadata(metadata.clone())
         .with_terrain_blocking(TerrainBlockingConfig::default());
-    let adapted = adapt_level_to_bundle(&level, &opts).expect("adapt ridge");
-    assert!(adapted.blocked_cells.contains(&(16, 16)));
-    assert!(!adapted.blocked_cells.contains(&(2, 2)));
+    let err = adapt_level_to_bundle(&level, &opts)
+        .expect_err("must reject heightfield unsupported by game_bundle_bridge");
+    assert!(
+        matches!(err, LevelBundleError::Terrain(ref msg) if msg.contains("heightfield")),
+        "unexpected error: {err}"
+    );
 
-    // Missing heightfield fails closed when terrain_blocking is requested.
+    // Missing heightfield also fails closed when terrain_blocking is requested.
     level.heightfield = None;
     let err = adapt_level_to_bundle(&level, &opts).expect_err("must reject missing heightfield");
     assert!(matches!(err, LevelBundleError::Terrain(_)));
+}
+
+#[test]
+fn rejects_heightfield_and_lossy_drone_speeds() {
+    let (base_level, base_meta) = sample_level_and_metadata();
+    let base_opts = LevelBundleOptions::new("reject_bundle").with_entity_metadata(base_meta);
+
+    // Heightfield without terrain_blocking must also fail closed.
+    let mut with_hf = base_level.clone();
+    with_hf.heightfield = Some(TerrainHeightfield {
+        ncols: 2,
+        nrows: 2,
+        heights: vec![0.0, 0.5, 0.5, 1.0],
+    });
+    let err = adapt_level_to_bundle(&with_hf, &base_opts)
+        .expect_err("heightfield must be rejected even without terrain_blocking");
+    assert!(
+        matches!(err, LevelBundleError::Terrain(ref msg) if msg.contains("heightfield")),
+        "unexpected error: {err}"
+    );
+
+    // PatrolDrone with speed == 0.0 (or -0.0) must fail closed.
+    for zero_speed in [0.0_f32, -0.0_f32] {
+        let mut zero_drone = base_level.clone();
+        zero_drone.entities[3].speed = zero_speed;
+        let err = adapt_level_to_bundle(&zero_drone, &base_opts)
+            .expect_err("zero PatrolDrone speed must be rejected");
+        assert!(
+            matches!(err, LevelBundleError::Entity(ref msg) if msg.contains("PatrolDrone")),
+            "unexpected error for {zero_speed}: {err}"
+        );
+    }
+
+    // Speeds that change when rounded to 3 decimals by game_bundle_bridge must fail closed.
+    for bad_speed in [4.12345_f32, 0.0001_f32, 4.1234_f32] {
+        let mut rounded_drone = base_level.clone();
+        rounded_drone.entities[3].speed = bad_speed;
+        let err = adapt_level_to_bundle(&rounded_drone, &base_opts)
+            .expect_err("speed requiring >3 decimals must be rejected");
+        assert!(
+            matches!(err, LevelBundleError::Entity(ref msg) if msg.contains("3 decimals")),
+            "unexpected error for {bad_speed}: {err}"
+        );
+    }
+
+    // Non-drone entity with lossy speed must also fail closed.
+    let mut rounded_prop = base_level.clone();
+    rounded_prop.entities[0].speed = 1.2345_f32;
+    let err = adapt_level_to_bundle(&rounded_prop, &base_opts)
+        .expect_err("non-drone speed requiring >3 decimals must be rejected");
+    assert!(
+        matches!(err, LevelBundleError::Entity(ref msg) if msg.contains("3 decimals")),
+        "unexpected error: {err}"
+    );
+
+    // Exact 3-decimal PatrolDrone speed is accepted and survives bridge round-trip identically.
+    let mut exact_drone = base_level.clone();
+    exact_drone.entities[3].speed = 4.123_f32;
+    let adapted = adapt_level_to_bundle(&exact_drone, &base_opts)
+        .expect("exact 3-decimal PatrolDrone speed should be accepted");
+    let spec = to_game_bundle_spec(&adapted);
+    let tmp = TempDir::new("exact_speed");
+    let mut db = AssetDb::new();
+    let report = run_game_bundle_bridge(&spec, tmp.path(), &mut db)
+        .expect("bridge should accept exact 3-decimal speed");
+    let rep_drone = report
+        .entities
+        .iter()
+        .find(|e| e.name == "patrol_drone_1")
+        .expect("drone in report");
+    assert_eq!(rep_drone.speed, 4.123_f32);
+    let loaded = PlayableLevel::load_from_path(&report.level_path).expect("reload level");
+    let disk_drone = loaded
+        .entities
+        .iter()
+        .find(|e| e.name == "patrol_drone_1")
+        .expect("drone on disk");
+    assert_eq!(disk_drone.speed, 4.123_f32);
 }
 
 #[test]

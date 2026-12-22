@@ -146,7 +146,8 @@ pub struct LevelBundleOptions {
     /// Defaults to `false` so caller-supplied `blocked_cells` pass through unmodified.
     pub include_prop_cells: bool,
     /// When `Some`, derives additional blocked cells from `level.heightfield` using height and
-    /// surface-normal thresholds. Fails closed if the level has no heightfield.
+    /// surface-normal thresholds. Currently fails closed in [`adapt_level_to_bundle`] because
+    /// `game_bundle_bridge` does not preserve heightfields (see [`terrain_blocked_cells`]).
     pub terrain_blocking: Option<TerrainBlockingConfig>,
     pub nav_goal_xz: Option<[f64; 2]>,
     pub sim_ticks: usize,
@@ -298,6 +299,12 @@ pub fn adapt_level_to_bundle(
     validate_sim_config(options)?;
     validate_nav_config(options)?;
     let sculpt_stamps = validate_and_canonicalize_stamps(&level.sculpt_stamps)?;
+    if level.heightfield.is_some() {
+        return Err(LevelBundleError::Terrain(
+            "level heightfield terrain cannot be preserved by game_bundle_bridge (GameBundleSpec has no heightfield field)"
+                .into(),
+        ));
+    }
 
     if !(MIN_ENTITIES..=MAX_ENTITIES).contains(&level.entities.len()) {
         return Err(LevelBundleError::Entity(format!(
@@ -342,6 +349,21 @@ pub fn adapt_level_to_bundle(
                 "entity '{}' (id={}) speed {} must be finite and in [0, {MAX_SPEED_MPS}]",
                 ent.name, ent.id, ent.speed
             )));
+        }
+        if ent.kind == LevelEntityKind::PatrolDrone && ent.speed == 0.0 {
+            return Err(LevelBundleError::Entity(format!(
+                "entity '{}' (id={}) PatrolDrone speed must be > 0 (game_bundle_bridge drops 0.0 and export defaults to 4.2, while play.rs runs 3.5)",
+                ent.name, ent.id
+            )));
+        }
+        if ent.speed > 0.0 {
+            let formatted = format!("{:.3}", ent.speed);
+            if formatted.parse::<f32>().ok() != Some(ent.speed) {
+                return Err(LevelBundleError::Entity(format!(
+                    "entity '{}' (id={}) speed {} changes when rounded to 3 decimals by game_bundle_bridge ('{formatted}')",
+                    ent.name, ent.id, ent.speed
+                )));
+            }
         }
         if ent.kind == LevelEntityKind::PlayerSpawn {
             if let Some(prev) = spawn_entity {
@@ -649,12 +671,6 @@ pub fn adapt_level_to_bundle(
         None
     };
 
-    let heightfield = level.heightfield.as_ref().map(|hf| TerrainHeightfield {
-        ncols: hf.ncols,
-        nrows: hf.nrows,
-        heights: hf.heights.iter().map(|&h| canonicalize_f32(h)).collect(),
-    });
-
     Ok(AdaptedGameBundle {
         bundle_name: options.bundle_name.clone(),
         biome: level.biome,
@@ -665,7 +681,7 @@ pub fn adapt_level_to_bundle(
             canonicalize_f32(level.player_spawn[1]),
             canonicalize_f32(level.player_spawn[2]),
         ],
-        heightfield,
+        heightfield: None,
         sculpt_stamps,
         entities,
         nav_cols: options.nav_cols,
@@ -1091,3 +1107,46 @@ fn canonicalize_vec3(v: [f64; 3]) -> [f64; 3] {
         canonicalize_f64(v[2]),
     ]
 }
+
+/// Converts an [`AdaptedGameBundle`] into a `GameBundleSpec` using caller-supplied paths for
+/// `GameBundleSpec` and `GameBundleEntitySpec`, avoiding `crate::` or `super::` imports inside
+/// this standalone adapter module.
+#[allow(unused_macros)]
+macro_rules! game_bundle_spec {
+    ($adapted:expr, $spec_ty:path, $entity_ty:path) => {{
+        type Spec = $spec_ty;
+        type Entity = $entity_ty;
+        let adapted = &$adapted;
+        Spec {
+            bundle_name: adapted.bundle_name.clone(),
+            biome: adapted.biome,
+            entities: adapted
+                .entities
+                .iter()
+                .map(|e| Entity {
+                    name: e.name.clone(),
+                    kind: e.kind,
+                    parent_index: e.parent_index,
+                    local_pos: e.local_pos,
+                    rot_euler: e.rot_euler,
+                    scale: e.scale,
+                    mass_kg: e.mass_kg,
+                    restitution: e.restitution,
+                    speed: e.speed,
+                })
+                .collect(),
+            sculpt_stamps: adapted.sculpt_stamps.clone(),
+            nav_cols: adapted.nav_cols,
+            nav_rows: adapted.nav_rows,
+            nav_cell_m: adapted.nav_cell_m,
+            blocked_cells: adapted.blocked_cells.clone(),
+            nav_goal_xz: adapted.nav_goal_xz,
+            sim_ticks: adapted.sim_ticks,
+            dt: adapted.dt,
+            input_frames: adapted.input_frames.clone(),
+        }
+    }};
+}
+
+#[allow(unused_imports)]
+pub(crate) use game_bundle_spec;
