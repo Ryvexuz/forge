@@ -4,15 +4,24 @@
 mod fem_view;
 pub(crate) use fem_view::stress_color;
 
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
+use crate::shell_appearance::SharedAppearanceTheme;
+use crate::studio_shell::{
+    StudioId, StudioInteractiveState, StudioMode, StudioPreset, StudioTheme, WorkflowOutcome,
+};
 use adaptive_geom::{CameraView, ClusterDag, CutSelection, VoxelBrickLod, VoxelGiGrid};
-use editor_shell::viewport_state::{TransformGizmoMode, ViewportInspectorState, ViewportQualityMode};
+use editor_shell::theme::Theme as EditorTheme;
+use editor_shell::viewport_state::{
+    TransformGizmoMode, ViewportInspectorState, ViewportQualityMode,
+};
 use gpu::visbuffer::GpuDagCutStats;
 use live_link::level::{LevelEntity, LevelEntityKind};
-use crate::studio_shell::{StudioId, StudioInteractiveState, StudioMode, StudioPreset, WorkflowOutcome};
 
-use crate::modes_ui::{ModePanelView, TimelineDriverSample, has_interactive_panel, render_mode_panel};
+use crate::modes_ui::{
+    ModePanelView, TimelineDriverSample, has_interactive_panel, render_mode_panel,
+};
 use crate::sculpt::SculptBrush;
 use crate::ui_compositor::{StudioDockLayout, StudioUiCompositor};
 use timeline::view::TimelineView;
@@ -22,7 +31,8 @@ pub const VIEWPORT_HEIGHT: usize = 720;
 pub const VIEWPORT_3D_W: u32 = 922;
 pub const VIEWPORT_3D_H: u32 = 568;
 /// Central 3D viewport client rectangle `(x0, y0, width, height)`.
-pub const VIEWPORT_RECT: (i32, i32, i32, i32) = (344, 96, VIEWPORT_3D_W as i32, VIEWPORT_3D_H as i32);
+pub const VIEWPORT_RECT: (i32, i32, i32, i32) =
+    (344, 96, VIEWPORT_3D_W as i32, VIEWPORT_3D_H as i32);
 
 #[must_use]
 pub const fn point_in_viewport(x: i32, y: i32) -> bool {
@@ -91,6 +101,342 @@ pub const fn rgb(r: u8, g: u8, b: u8) -> u32 {
     rgba(r, g, b, 255)
 }
 
+/// Converts an `editor_shell::theme::Theme` `#rrggbbaa` color into framebuffer `0xAARRGGBB`.
+#[inline]
+pub const fn rgba_hex_to_bgra(rgba_hex: u32) -> u32 {
+    (rgba_hex >> 8) | 0xFF00_0000
+}
+
+fn shift_color(color: u32, delta: i16) -> u32 {
+    let r = (((color >> 16) & 0xFF) as i16 + delta).clamp(0, 255) as u8;
+    let g = (((color >> 8) & 0xFF) as i16 + delta).clamp(0, 255) as u8;
+    let b = ((color & 0xFF) as i16 + delta).clamp(0, 255) as u8;
+    rgb(r, g, b)
+}
+
+fn blend_color(a: u32, b: u32, t_num: u32, t_den: u32) -> u32 {
+    let inv = t_den.saturating_sub(t_num);
+    let r = ((((a >> 16) & 0xFF) * inv + ((b >> 16) & 0xFF) * t_num) / t_den) as u8;
+    let g = ((((a >> 8) & 0xFF) * inv + ((b >> 8) & 0xFF) * t_num) / t_den) as u8;
+    let bl = (((a & 0xFF) * inv + (b & 0xFF) * t_num) / t_den) as u8;
+    rgb(r, g, bl)
+}
+
+/// Builds the canonical `editor_shell::theme::Theme` for a built-in [`StudioTheme`].
+pub fn editor_theme_for_studio_theme(theme: StudioTheme) -> EditorTheme {
+    match theme {
+        StudioTheme::DarkForge => EditorTheme {
+            bg: 0x0f1218ff,
+            panel_bg: 0x161b25ff,
+            header_bg: 0x161a24ff,
+            border: 0x2c3446ff,
+            text: 0xeef2faff,
+            text_muted: 0x9eb0c8ff,
+            ..EditorTheme::default()
+        },
+        StudioTheme::DaylightCad => EditorTheme {
+            name: "daylight_cad".to_string(),
+            bg: 0xe8edf5ff,
+            panel_bg: 0xf4f7fbff,
+            header_bg: 0xdce3eeff,
+            header_active_bg: 0xffffffff,
+            border: 0xb6c2d4ff,
+            text: 0x18202cff,
+            text_muted: 0x4f5f76ff,
+            accent: 0x1f6febff,
+            error_bg: 0xfadbd8ff,
+            dormant_bg: 0xe2e7f0ff,
+            ..EditorTheme::default()
+        },
+        StudioTheme::HighContrast => EditorTheme {
+            name: "high_contrast".to_string(),
+            bg: 0x000000ff,
+            panel_bg: 0x08080cff,
+            header_bg: 0x06060aff,
+            header_active_bg: 0x181c26ff,
+            border: 0xf0f4ffff,
+            text: 0xffffffff,
+            text_muted: 0xdce6ffff,
+            accent: 0xffe600ff,
+            error_bg: 0x990000ff,
+            dormant_bg: 0x101014ff,
+            ..EditorTheme::default()
+        },
+    }
+}
+
+/// Resolved BGRA (`0xAARRGGBB`) palette driving shell chrome and viewport framing.
+///
+/// [`ChromePalette::dark_forge`] preserves the exact historical default colors so the
+/// default theme renders pixel-identically (preserving all existing frame hashes).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ChromePalette {
+    pub is_default_dark: bool,
+    pub accent_override: Option<u32>,
+    pub darken_studio_accent: bool,
+    pub boost_studio_accent: bool,
+    pub canvas_bg: u32,
+    pub bar_bg: u32,
+    pub bar_border: u32,
+    pub brand_bg: u32,
+    pub brand_text: u32,
+    pub tab_active_bg: u32,
+    pub tab_inactive_bg: u32,
+    pub tab_inactive_border: u32,
+    pub tab_active_text: u32,
+    pub tab_inactive_text: u32,
+    pub panel_bg: u32,
+    pub panel_border: u32,
+    pub header_bg: u32,
+    pub header_title_text: u32,
+    pub header_sub_text: u32,
+    pub card_bg: u32,
+    pub card_alt_bg: u32,
+    pub panel_item_bg: u32,
+    pub card_border: u32,
+    pub text_primary: u32,
+    pub text_secondary: u32,
+    pub text_muted: u32,
+    pub text_subtle: u32,
+    pub legend_text: u32,
+    pub viewport_bg: u32,
+    pub viewport_header_bg: u32,
+    pub viewport_header_border: u32,
+    pub grid_line: u32,
+    pub adaptive_grid_line: u32,
+    pub hud_bg: u32,
+    pub hud_text: u32,
+}
+
+impl Default for ChromePalette {
+    fn default() -> Self {
+        Self::dark_forge()
+    }
+}
+
+impl ChromePalette {
+    pub const fn dark_forge() -> Self {
+        Self {
+            is_default_dark: true,
+            accent_override: None,
+            darken_studio_accent: false,
+            boost_studio_accent: false,
+            canvas_bg: rgb(15, 18, 24),
+            bar_bg: rgb(22, 26, 36),
+            bar_border: rgb(42, 50, 68),
+            brand_bg: rgb(32, 38, 52),
+            brand_text: rgb(238, 242, 250),
+            tab_active_bg: rgb(38, 46, 64),
+            tab_inactive_bg: rgb(26, 31, 42),
+            tab_inactive_border: rgb(46, 54, 72),
+            tab_active_text: rgb(248, 250, 255),
+            tab_inactive_text: rgb(172, 182, 204),
+            panel_bg: rgb(22, 27, 37),
+            panel_border: rgb(44, 52, 70),
+            header_bg: rgb(30, 36, 50),
+            header_title_text: rgb(245, 248, 255),
+            header_sub_text: rgb(164, 178, 204),
+            card_bg: rgb(28, 33, 45),
+            card_alt_bg: rgb(26, 32, 44),
+            panel_item_bg: rgb(29, 35, 48),
+            card_border: rgb(45, 54, 72),
+            text_primary: rgb(220, 228, 242),
+            text_secondary: rgb(196, 210, 232),
+            text_muted: rgb(174, 186, 210),
+            text_subtle: rgb(138, 152, 178),
+            legend_text: rgb(192, 204, 224),
+            viewport_bg: rgb(13, 16, 22),
+            viewport_header_bg: rgb(20, 25, 34),
+            viewport_header_border: rgb(36, 44, 60),
+            grid_line: rgb(28, 35, 48),
+            adaptive_grid_line: rgb(24, 30, 42),
+            hud_bg: rgb(18, 22, 32),
+            hud_text: rgb(228, 236, 248),
+        }
+    }
+
+    pub const fn daylight_cad() -> Self {
+        Self {
+            is_default_dark: false,
+            accent_override: None,
+            darken_studio_accent: true,
+            boost_studio_accent: false,
+            canvas_bg: rgb(232, 237, 245),
+            bar_bg: rgb(220, 227, 238),
+            bar_border: rgb(176, 189, 208),
+            brand_bg: rgb(255, 255, 255),
+            brand_text: rgb(24, 32, 44),
+            tab_active_bg: rgb(255, 255, 255),
+            tab_inactive_bg: rgb(234, 239, 247),
+            tab_inactive_border: rgb(186, 198, 216),
+            tab_active_text: rgb(18, 24, 36),
+            tab_inactive_text: rgb(68, 80, 100),
+            panel_bg: rgb(244, 247, 251),
+            panel_border: rgb(182, 194, 212),
+            header_bg: rgb(230, 236, 245),
+            header_title_text: rgb(18, 24, 36),
+            header_sub_text: rgb(72, 86, 108),
+            card_bg: rgb(236, 241, 248),
+            card_alt_bg: rgb(232, 238, 246),
+            panel_item_bg: rgb(234, 240, 248),
+            card_border: rgb(184, 196, 214),
+            text_primary: rgb(24, 32, 44),
+            text_secondary: rgb(42, 54, 72),
+            text_muted: rgb(79, 95, 118),
+            text_subtle: rgb(96, 112, 134),
+            legend_text: rgb(32, 42, 58),
+            viewport_bg: rgb(238, 243, 250),
+            viewport_header_bg: rgb(224, 231, 242),
+            viewport_header_border: rgb(178, 191, 210),
+            grid_line: rgb(196, 207, 224),
+            adaptive_grid_line: rgb(190, 202, 220),
+            hud_bg: rgb(246, 249, 253),
+            hud_text: rgb(20, 28, 40),
+        }
+    }
+
+    pub const fn high_contrast() -> Self {
+        Self {
+            is_default_dark: false,
+            accent_override: None,
+            darken_studio_accent: false,
+            boost_studio_accent: true,
+            canvas_bg: rgb(0, 0, 0),
+            bar_bg: rgb(6, 6, 10),
+            bar_border: rgb(240, 244, 255),
+            brand_bg: rgb(0, 0, 0),
+            brand_text: rgb(255, 255, 255),
+            tab_active_bg: rgb(24, 28, 38),
+            tab_inactive_bg: rgb(0, 0, 0),
+            tab_inactive_border: rgb(208, 218, 236),
+            tab_active_text: rgb(255, 255, 255),
+            tab_inactive_text: rgb(232, 238, 255),
+            panel_bg: rgb(8, 8, 12),
+            panel_border: rgb(240, 244, 255),
+            header_bg: rgb(14, 16, 22),
+            header_title_text: rgb(255, 255, 255),
+            header_sub_text: rgb(230, 238, 255),
+            card_bg: rgb(10, 10, 14),
+            card_alt_bg: rgb(10, 10, 14),
+            panel_item_bg: rgb(14, 16, 22),
+            card_border: rgb(224, 232, 248),
+            text_primary: rgb(255, 255, 255),
+            text_secondary: rgb(242, 246, 255),
+            text_muted: rgb(220, 230, 255),
+            text_subtle: rgb(206, 218, 245),
+            legend_text: rgb(255, 255, 255),
+            viewport_bg: rgb(0, 0, 0),
+            viewport_header_bg: rgb(10, 12, 18),
+            viewport_header_border: rgb(240, 244, 255),
+            grid_line: rgb(84, 96, 120),
+            adaptive_grid_line: rgb(84, 96, 120),
+            hud_bg: rgb(0, 0, 0),
+            hud_text: rgb(255, 255, 255),
+        }
+    }
+
+    pub const fn for_studio_theme(theme: StudioTheme) -> Self {
+        match theme {
+            StudioTheme::DarkForge => Self::dark_forge(),
+            StudioTheme::DaylightCad => Self::daylight_cad(),
+            StudioTheme::HighContrast => Self::high_contrast(),
+        }
+    }
+
+    pub fn from_editor_theme(theme: &EditorTheme) -> Self {
+        if *theme == editor_theme_for_studio_theme(StudioTheme::DarkForge) {
+            return Self::dark_forge();
+        }
+        if *theme == editor_theme_for_studio_theme(StudioTheme::DaylightCad) {
+            return Self::daylight_cad();
+        }
+        if *theme == editor_theme_for_studio_theme(StudioTheme::HighContrast) {
+            return Self::high_contrast();
+        }
+        let canvas_bg = rgba_hex_to_bgra(theme.bg);
+        let panel_bg = rgba_hex_to_bgra(theme.panel_bg);
+        let header_bg = rgba_hex_to_bgra(theme.header_bg);
+        let header_active_bg = rgba_hex_to_bgra(theme.header_active_bg);
+        let border = rgba_hex_to_bgra(theme.border);
+        let text = rgba_hex_to_bgra(theme.text);
+        let text_muted = rgba_hex_to_bgra(theme.text_muted);
+        let accent = rgba_hex_to_bgra(theme.accent);
+        let dormant_bg = rgba_hex_to_bgra(theme.dormant_bg);
+        let card_bg = blend_color(panel_bg, header_bg, 1, 2);
+        let is_light =
+            (((canvas_bg >> 16) & 0xFF) + ((canvas_bg >> 8) & 0xFF) + (canvas_bg & 0xFF)) > 384;
+        let viewport_bg = if is_light {
+            shift_color(canvas_bg, 6)
+        } else {
+            shift_color(canvas_bg, -4)
+        };
+        let grid_line = blend_color(viewport_bg, border, 1, 2);
+        Self {
+            is_default_dark: false,
+            accent_override: Some(accent),
+            darken_studio_accent: false,
+            boost_studio_accent: false,
+            canvas_bg,
+            bar_bg: header_bg,
+            bar_border: border,
+            brand_bg: header_active_bg,
+            brand_text: text,
+            tab_active_bg: header_active_bg,
+            tab_inactive_bg: dormant_bg,
+            tab_inactive_border: border,
+            tab_active_text: text,
+            tab_inactive_text: text_muted,
+            panel_bg,
+            panel_border: border,
+            header_bg: header_active_bg,
+            header_title_text: text,
+            header_sub_text: text_muted,
+            card_bg,
+            card_alt_bg: panel_bg,
+            panel_item_bg: card_bg,
+            card_border: border,
+            text_primary: text,
+            text_secondary: blend_color(text, text_muted, 1, 3),
+            text_muted,
+            text_subtle: text_muted,
+            legend_text: text,
+            viewport_bg,
+            viewport_header_bg: header_bg,
+            viewport_header_border: border,
+            grid_line,
+            adaptive_grid_line: grid_line,
+            hud_bg: header_bg,
+            hud_text: text,
+        }
+    }
+
+    #[inline]
+    pub const fn text_or(&self, default_dark: u32, themed: u32) -> u32 {
+        if self.is_default_dark {
+            default_dark
+        } else {
+            themed
+        }
+    }
+
+    pub fn resolve_accent(&self, studio: StudioId) -> u32 {
+        if self.is_default_dark {
+            return studio_accent_color(studio);
+        }
+        if let Some(accent) = self.accent_override {
+            return accent;
+        }
+        let base = studio_accent_color(studio);
+        if self.darken_studio_accent {
+            scale_color(base, 0.78)
+        } else if self.boost_studio_accent {
+            blend_color(base, rgb(255, 255, 255), 1, 5)
+        } else {
+            base
+        }
+    }
+}
+
 pub fn studio_short_label(studio: StudioId) -> &'static str {
     match studio {
         StudioId::Dcc => "DCC",
@@ -120,10 +466,7 @@ pub fn studio_accent_color(studio: StudioId) -> u32 {
 }
 
 pub fn studio_index(studio: StudioId) -> usize {
-    STUDIO_ORDER
-        .iter()
-        .position(|&s| s == studio)
-        .unwrap_or(0)
+    STUDIO_ORDER.iter().position(|&s| s == studio).unwrap_or(0)
 }
 
 pub fn studio_by_index(index: usize) -> Option<StudioId> {
@@ -154,17 +497,82 @@ pub struct StudioFramebuffer {
     pixels: Vec<u32>,
     depth: Vec<f32>,
     ui: StudioUiCompositor,
+    palette: ChromePalette,
+    linked_theme: Option<Arc<Mutex<SharedAppearanceTheme>>>,
+    linked_theme_revision: u64,
 }
 
 impl StudioFramebuffer {
     pub fn new(width: usize, height: usize) -> Self {
+        let linked_theme = if width == VIEWPORT_WIDTH && height == VIEWPORT_HEIGHT {
+            crate::shell_appearance::take_armed_theme_link()
+        } else {
+            None
+        };
+        let linked_theme_revision = linked_theme
+            .as_ref()
+            .map(|shared| shared.lock().unwrap_or_else(|e| e.into_inner()).revision)
+            .unwrap_or(0);
         Self {
             width,
             height,
             pixels: vec![rgb(17, 20, 27); width * height],
             depth: vec![0.0; width * height],
             ui: StudioUiCompositor::new(width, height),
+            palette: ChromePalette::dark_forge(),
+            linked_theme,
+            linked_theme_revision,
         }
+    }
+
+    pub(crate) fn sync_linked_theme(&mut self) {
+        let Some(linked) = &self.linked_theme else {
+            return;
+        };
+        let guard = linked.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.revision != self.linked_theme_revision {
+            self.palette = guard.palette;
+            self.ui.layout.theme = guard.editor_theme.clone();
+            self.linked_theme_revision = guard.revision;
+        }
+    }
+
+    fn acknowledge_linked_theme_revision(&mut self) {
+        if let Some(linked) = &self.linked_theme {
+            self.linked_theme_revision = linked.lock().unwrap_or_else(|e| e.into_inner()).revision;
+        }
+    }
+
+    pub fn palette(&self) -> ChromePalette {
+        if let Some(linked) = &self.linked_theme {
+            let guard = linked.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.revision != self.linked_theme_revision {
+                return guard.palette;
+            }
+        }
+        self.palette
+    }
+
+    pub fn theme(&self) -> &EditorTheme {
+        &self.ui.layout.theme
+    }
+
+    pub fn set_studio_theme(&mut self, theme: StudioTheme) {
+        self.palette = ChromePalette::for_studio_theme(theme);
+        self.ui.layout.theme = editor_theme_for_studio_theme(theme);
+        self.acknowledge_linked_theme_revision();
+    }
+
+    pub fn set_editor_theme(&mut self, theme: EditorTheme) {
+        self.palette = ChromePalette::from_editor_theme(&theme);
+        self.ui.layout.theme = theme;
+        self.acknowledge_linked_theme_revision();
+    }
+
+    pub fn set_chrome_palette(&mut self, palette: ChromePalette, theme: EditorTheme) {
+        self.palette = palette;
+        self.ui.layout.theme = theme;
+        self.acknowledge_linked_theme_revision();
     }
 
     pub fn layout(&self) -> &StudioDockLayout {
@@ -208,14 +616,7 @@ impl StudioFramebuffer {
     }
 
     #[inline]
-    pub fn test_and_set_pixel_z(
-        &mut self,
-        x: i32,
-        y: i32,
-        inv_z: f32,
-        color: u32,
-        clip: ClipRect,
-    ) {
+    pub fn test_and_set_pixel_z(&mut self, x: i32, y: i32, inv_z: f32, color: u32, clip: ClipRect) {
         if x >= clip.x0 && x < clip.x1 && y >= clip.y0 && y < clip.y1 {
             let idx = y as usize * self.width + x as usize;
             if inv_z > self.depth[idx] {
@@ -265,12 +666,12 @@ impl StudioFramebuffer {
                     let idx = row + px as usize;
                     if inv_z > self.depth[idx] {
                         self.depth[idx] = inv_z;
-                        let r = ((b0 * c0[0] + b1 * c1[0] + b2 * c2[0]).clamp(0.0, 1.0) * 255.0)
-                            as u8;
-                        let g = ((b0 * c0[1] + b1 * c1[1] + b2 * c2[1]).clamp(0.0, 1.0) * 255.0)
-                            as u8;
-                        let b = ((b0 * c0[2] + b1 * c1[2] + b2 * c2[2]).clamp(0.0, 1.0) * 255.0)
-                            as u8;
+                        let r =
+                            ((b0 * c0[0] + b1 * c1[0] + b2 * c2[0]).clamp(0.0, 1.0) * 255.0) as u8;
+                        let g =
+                            ((b0 * c0[1] + b1 * c1[1] + b2 * c2[1]).clamp(0.0, 1.0) * 255.0) as u8;
+                        let b =
+                            ((b0 * c0[2] + b1 * c1[2] + b2 * c2[2]).clamp(0.0, 1.0) * 255.0) as u8;
                         self.pixels[idx] = rgb(r, g, b);
                     }
                 }
@@ -303,9 +704,17 @@ impl StudioFramebuffer {
 
     pub fn fill_rect(&mut self, x: i32, y: i32, w: i32, h: i32, color: u32) {
         let clip = self.full_clip();
-        self.ui
-            .vector
-            .fill_rect(&mut self.pixels, self.width, self.height, x, y, w, h, color, clip);
+        self.ui.vector.fill_rect(
+            &mut self.pixels,
+            self.width,
+            self.height,
+            x,
+            y,
+            w,
+            h,
+            color,
+            clip,
+        );
     }
 
     pub fn fill_rounded_rect(&mut self, x: i32, y: i32, w: i32, h: i32, radius: i32, color: u32) {
@@ -340,7 +749,15 @@ impl StudioFramebuffer {
         );
     }
 
-    pub fn draw_line_clipped(&mut self, x0: i32, y0: i32, x1: i32, y1: i32, color: u32, clip: ClipRect) {
+    pub fn draw_line_clipped(
+        &mut self,
+        x0: i32,
+        y0: i32,
+        x1: i32,
+        y1: i32,
+        color: u32,
+        clip: ClipRect,
+    ) {
         self.ui.vector.draw_line_clipped(
             &mut self.pixels,
             self.width,
@@ -530,8 +947,14 @@ impl ViewportRenderState<'_> {
 }
 
 pub fn render_studio_frame(fb: &mut StudioFramebuffer, state: &ViewportRenderState<'_>) {
-    let accent = studio_accent_color(state.active_studio);
-    let bg_rgb = (fb.ui.layout.theme.bg >> 8) | 0xFF00_0000;
+    fb.sync_linked_theme();
+    let p = fb.palette();
+    let accent = p.resolve_accent(state.active_studio);
+    let bg_rgb = if p.is_default_dark {
+        (fb.ui.layout.theme.bg >> 8) | 0xFF00_0000
+    } else {
+        p.canvas_bg
+    };
     fb.clear(bg_rgb);
 
     let ui_t0 = Instant::now();
@@ -540,7 +963,8 @@ pub fn render_studio_frame(fb: &mut StudioFramebuffer, state: &ViewportRenderSta
     render_bottom_legend(fb, state, accent);
     let ui_chrome_elapsed = ui_t0.elapsed();
 
-    let vp_3d_elapsed = if state.active_studio == StudioId::Eda && state.playtest_overlay.is_none() {
+    let vp_3d_elapsed = if state.active_studio == StudioId::Eda && state.playtest_overlay.is_none()
+    {
         let start = Instant::now();
         crate::eda_project::present(fb, &state.interactive.eda, state.mode_status);
         start.elapsed()
@@ -564,54 +988,77 @@ pub fn render_studio_frame(fb: &mut StudioFramebuffer, state: &ViewportRenderSta
 }
 
 fn render_top_bar(fb: &mut StudioFramebuffer, active_studio: StudioId, accent: u32) {
+    let p = fb.palette();
     let top_rect = fb.layout().top_bar;
-    fb.fill_rect(top_rect.x, top_rect.y, top_rect.w, top_rect.h, rgb(22, 26, 36));
-    fb.fill_rect(top_rect.x, top_rect.y + top_rect.h - 1, top_rect.w, 1, rgb(42, 50, 68));
+    fb.fill_rect(top_rect.x, top_rect.y, top_rect.w, top_rect.h, p.bar_bg);
+    fb.fill_rect(
+        top_rect.x,
+        top_rect.y + top_rect.h - 1,
+        top_rect.w,
+        1,
+        p.bar_border,
+    );
 
     // Brand badge
-    fb.fill_rounded_rect(BRAND_LEFT, 8, BRAND_WIDTH, 36, 6, rgb(32, 38, 52));
+    fb.fill_rounded_rect(BRAND_LEFT, 8, BRAND_WIDTH, 36, 6, p.brand_bg);
     fb.stroke_rounded_rect(BRAND_LEFT, 8, BRAND_WIDTH, 36, 6, accent);
-    fb.draw_text(BRAND_LEFT + 14, 19, 2, "BROADSWORD", rgb(238, 242, 250));
+    fb.draw_text(BRAND_LEFT + 14, 19, 2, "BROADSWORD", p.brand_text);
 
     // 9 studio tabs
     for (idx, &studio) in STUDIO_ORDER.iter().enumerate() {
         let (tx, ty, tw, th) = tab_rect(idx);
         let is_active = studio == active_studio;
-        let tab_accent = studio_accent_color(studio);
-        let bg = if is_active { rgb(38, 46, 64) } else { rgb(26, 31, 42) };
-        let border = if is_active { tab_accent } else { rgb(46, 54, 72) };
+        let tab_accent = p.resolve_accent(studio);
+        let bg = if is_active {
+            p.tab_active_bg
+        } else {
+            p.tab_inactive_bg
+        };
+        let border = if is_active {
+            tab_accent
+        } else {
+            p.tab_inactive_border
+        };
         fb.fill_rounded_rect(tx, ty, tw, th, 6, bg);
         fb.stroke_rounded_rect(tx, ty, tw, th, 6, border);
         if is_active {
             fb.fill_rect(tx + 8, ty + th - 4, tw - 16, 3, tab_accent);
         }
         let label = format!("{}:{}", idx + 1, studio_short_label(studio));
-        let text_col = if is_active { rgb(248, 250, 255) } else { rgb(172, 182, 204) };
+        let text_col = if is_active {
+            p.tab_active_text
+        } else {
+            p.tab_inactive_text
+        };
         fb.draw_text(tx + 12, ty + 11, 2, &label, text_col);
     }
 }
 
 fn render_left_inspector(fb: &mut StudioFramebuffer, state: &ViewportRenderState<'_>, accent: u32) {
+    let p = fb.palette();
     let insp = fb.layout().inspector;
     let px = insp.x + 12;
     let py = insp.y + 12;
     let pw = insp.w - 18;
     let ph = insp.h - 18;
-    fb.fill_rounded_rect(px, py, pw, ph, 8, rgb(22, 27, 37));
-    fb.stroke_rounded_rect(px, py, pw, ph, 8, rgb(44, 52, 70));
+    fb.fill_rounded_rect(px, py, pw, ph, 8, p.panel_bg);
+    fb.stroke_rounded_rect(px, py, pw, ph, 8, p.panel_border);
 
     // Header strip
-    fb.fill_rounded_rect(px + 10, py + 8, pw - 20, 44, 6, rgb(30, 36, 50));
+    fb.fill_rounded_rect(px + 10, py + 8, pw - 20, 44, 6, p.header_bg);
     fb.fill_rect(px + 10, py + 8, 4, 44, accent);
-    fb.draw_text(px + 22, py + 14, 2, state.preset.title, rgb(245, 248, 255));
+    fb.draw_text(px + 22, py + 14, 2, state.preset.title, p.header_title_text);
     let sub = if state.study.is_some() {
         "CAD / RAIL STUDY".into()
     } else if state.showing_motor() {
         "Node 3.22 | Sampled motor".into()
     } else {
-        format!("Node {} | Mode {:?}", state.preset.roadmap_node, state.active_mode)
+        format!(
+            "Node {} | Mode {:?}",
+            state.preset.roadmap_node, state.active_mode
+        )
     };
-    fb.draw_text(px + 22, py + 36, 1, &sub, rgb(164, 178, 204));
+    fb.draw_text(px + 22, py + 36, 1, &sub, p.header_sub_text);
 
     if let Some(study) = state.study {
         return study.inspector(fb, state.mode_status, accent);
@@ -640,15 +1087,20 @@ fn render_left_inspector(fb: &mut StudioFramebuffer, state: &ViewportRenderState
             return;
         }
         if state.showing_motor() {
-            return crate::motor_panel::inspector(fb, &state.interactive.motor, state.mode_status, accent);
+            return crate::motor_panel::inspector(
+                fb,
+                &state.interactive.motor,
+                state.mode_status,
+                accent,
+            );
         }
 
         // Compact shared core context card below the interactive panel
         cy = 352;
         fb.draw_text(px + 14, cy, 1, "SHARED CORE CONTEXT", accent);
         cy += 12;
-        fb.fill_rounded_rect(px + 12, cy, pw - 24, 56, 6, rgb(28, 33, 45));
-        fb.stroke_rounded_rect(px + 12, cy, pw - 24, 56, 6, rgb(45, 54, 72));
+        fb.fill_rounded_rect(px + 12, cy, pw - 24, 56, 6, p.card_bg);
+        fb.stroke_rounded_rect(px + 12, cy, pw - 24, 56, 6, p.card_border);
         let copies_col = if state.core_copies == 0 {
             rgb(96, 224, 138)
         } else {
@@ -668,21 +1120,38 @@ fn render_left_inspector(fb: &mut StudioFramebuffer, state: &ViewportRenderState
         );
         if let Some(preview) = state.game_preview {
             let mint = rgb(108, 224, 192);
-            let text = rgb(198, 209, 230);
+            let text = p.text_or(rgb(198, 209, 230), p.text_secondary);
             fb.draw_text(px + 22, cy + 22, 1, "Hero / Base color", text);
             fb.draw_text(px + 22, cy + 38, 1, crate::session::SOURCE, text);
             cy += 68;
             fb.draw_text(px + 14, cy, 1, "GAME VIEW", accent);
             cy += 14;
-            fb.fill_rounded_rect(px + 12, cy, pw - 24, 166, 6, rgb(26, 32, 44));
+            fb.fill_rounded_rect(px + 12, cy, pw - 24, 166, 6, p.card_alt_bg);
             let x = px + 22;
             fb.draw_text(x, cy + 12, 1, "Runner    CPU raster    640 x 360", mint);
-            fb.draw_text(x, cy + 31, 1, &format!("Time   {:.2} s", preview.elapsed_secs()), text);
+            fb.draw_text(
+                x,
+                cy + 31,
+                1,
+                &format!("Time   {:.2} s", preview.elapsed_secs()),
+                text,
+            );
             if let Some(token) = preview.material() {
                 let pin = token.revision();
-                let info = format!("Document {}   Source {}   v{}", token.generation(), pin.id.0, pin.version);
+                let info = format!(
+                    "Document {}   Source {}   v{}",
+                    token.generation(),
+                    pin.id.0,
+                    pin.version
+                );
                 fb.draw_text(x, cy + 50, 1, &info, text);
-                fb.draw_text(x, cy + 69, 1, &format!("SHA-256   {}", &pin.payload_sha256[..16]), text);
+                fb.draw_text(
+                    x,
+                    cy + 69,
+                    1,
+                    &format!("SHA-256   {}", &pin.payload_sha256[..16]),
+                    text,
+                );
             } else {
                 fb.draw_text(x, cy + 50, 1, "Material unavailable", rgb(255, 173, 100));
             }
@@ -697,29 +1166,39 @@ fn render_left_inspector(fb: &mut StudioFramebuffer, state: &ViewportRenderState
             1,
             &format!(
                 "yaw={:.2} pitch={:.2} zoom={:.2}x",
-                state.orbit_yaw, state.orbit_pitch,
+                state.orbit_yaw,
+                state.orbit_pitch,
                 if state.showing_fem() {
                     1.0 / state.camera_zoom
                 } else {
                     state.camera_zoom
                 }
             ),
-            rgb(174, 186, 210),
+            p.text_muted,
         );
         let art_line = if let Some(out) = state.last_outcome {
-            truncate_str(&format!("art: {} (v{})", out.artifact_uri, out.asset_version), 42)
+            truncate_str(
+                &format!("art: {} (v{})", out.artifact_uri, out.asset_version),
+                42,
+            )
         } else {
             "Press [R] to run preset".to_string()
         };
-        fb.draw_text(px + 22, cy + 38, 1, &art_line, rgb(196, 210, 232));
+        fb.draw_text(px + 22, cy + 38, 1, &art_line, p.text_secondary);
         cy = 426;
     } else {
         fb.draw_text(px + 14, cy, 1, "ACTIVE STUDIO PANELS", accent);
         cy += 14;
         for panel in state.preset.panels {
-            fb.fill_rounded_rect(px + 12, cy, pw - 24, 20, 4, rgb(29, 35, 48));
+            fb.fill_rounded_rect(px + 12, cy, pw - 24, 20, 4, p.panel_item_bg);
             fb.fill_rect(px + 18, cy + 6, 6, 8, accent);
-            fb.draw_text(px + 32, cy + 6, 1, panel, rgb(224, 232, 245));
+            fb.draw_text(
+                px + 32,
+                cy + 6,
+                1,
+                panel,
+                p.text_or(rgb(224, 232, 245), p.text_primary),
+            );
             cy += 23;
         }
 
@@ -727,8 +1206,8 @@ fn render_left_inspector(fb: &mut StudioFramebuffer, state: &ViewportRenderState
         cy += 6;
         fb.draw_text(px + 14, cy, 1, "SHARED CORE CONTEXT", accent);
         cy += 13;
-        fb.fill_rounded_rect(px + 12, cy, pw - 24, 78, 6, rgb(28, 33, 45));
-        fb.stroke_rounded_rect(px + 12, cy, pw - 24, 78, 6, rgb(45, 54, 72));
+        fb.fill_rounded_rect(px + 12, cy, pw - 24, 78, 6, p.card_bg);
+        fb.stroke_rounded_rect(px + 12, cy, pw - 24, 78, 6, p.card_border);
 
         let copies_col = if state.core_copies == 0 {
             rgb(96, 224, 138)
@@ -751,7 +1230,7 @@ fn render_left_inspector(fb: &mut StudioFramebuffer, state: &ViewportRenderState
                 state.asset_count,
                 state.mounted_modes.len()
             ),
-            rgb(218, 226, 240),
+            p.text_or(rgb(218, 226, 240), p.text_primary),
         );
         fb.draw_text(
             px + 22,
@@ -761,7 +1240,7 @@ fn render_left_inspector(fb: &mut StudioFramebuffer, state: &ViewportRenderState
                 "orbit yaw={:.2} pitch={:.2}",
                 state.orbit_yaw, state.orbit_pitch
             ),
-            rgb(174, 186, 210),
+            p.text_muted,
         );
         fb.draw_text(
             px + 22,
@@ -782,32 +1261,41 @@ fn render_left_inspector(fb: &mut StudioFramebuffer, state: &ViewportRenderState
             px + 22,
             cy + 63,
             1,
-            &format!("zoom = {:.2}x | dist = {:.1}", state.camera_zoom, state.camera_dist),
-            rgb(174, 186, 210),
+            &format!(
+                "zoom = {:.2}x | dist = {:.1}",
+                state.camera_zoom, state.camera_dist
+            ),
+            p.text_muted,
         );
 
         // Last workflow outcome card
         cy += 85;
         fb.draw_text(px + 14, cy, 1, "LAST WORKFLOW ARTIFACT", accent);
         cy += 13;
-        fb.fill_rounded_rect(px + 12, cy, pw - 24, 70, 6, rgb(28, 33, 45));
-        fb.stroke_rounded_rect(px + 12, cy, pw - 24, 70, 6, rgb(45, 54, 72));
+        fb.fill_rounded_rect(px + 12, cy, pw - 24, 70, 6, p.card_bg);
+        fb.stroke_rounded_rect(px + 12, cy, pw - 24, 70, 6, p.card_border);
         if let Some(out) = state.last_outcome {
             let uri_line = truncate_str(&out.artifact_uri, 42);
-            fb.draw_text(px + 22, cy + 8, 1, &uri_line, rgb(236, 242, 252));
+            fb.draw_text(
+                px + 22,
+                cy + 8,
+                1,
+                &uri_line,
+                p.text_or(rgb(236, 242, 252), p.text_primary),
+            );
             fb.draw_text(
                 px + 22,
                 cy + 23,
                 1,
                 &format!("studio = {:?} (Node {})", out.studio, out.node),
-                rgb(176, 188, 214),
+                p.text_or(rgb(176, 188, 214), p.text_muted),
             );
             fb.draw_text(
                 px + 22,
                 cy + 38,
                 1,
                 &format!("asset_version = v{}", out.asset_version),
-                rgb(176, 188, 214),
+                p.text_or(rgb(176, 188, 214), p.text_muted),
             );
             fb.draw_text(
                 px + 22,
@@ -817,8 +1305,20 @@ fn render_left_inspector(fb: &mut StudioFramebuffer, state: &ViewportRenderState
                 accent,
             );
         } else {
-            fb.draw_text(px + 22, cy + 14, 1, "No preset run yet.", rgb(160, 170, 190));
-            fb.draw_text(px + 22, cy + 34, 1, "Press [R] to execute.", rgb(200, 210, 230));
+            fb.draw_text(
+                px + 22,
+                cy + 14,
+                1,
+                "No preset run yet.",
+                p.text_or(rgb(160, 170, 190), p.text_muted),
+            );
+            fb.draw_text(
+                px + 22,
+                cy + 34,
+                1,
+                "Press [R] to execute.",
+                p.text_or(rgb(200, 210, 230), p.text_secondary),
+            );
         }
         cy += 78;
     }
@@ -831,15 +1331,15 @@ fn render_left_inspector(fb: &mut StudioFramebuffer, state: &ViewportRenderState
     if state.active_studio == StudioId::ImageTexture && state.interactive.image_doc.is_some() {
         crate::modes_ui::render_image_layer_pbr_card(fb, state.interactive, accent);
         let done_line1 = truncate_str(state.preset.done_when, 44);
-        fb.draw_text(px + 16, py + ph - 18, 1, &done_line1, rgb(138, 152, 178));
+        fb.draw_text(px + 16, py + ph - 18, 1, &done_line1, p.text_subtle);
         return;
     }
 
     // Adaptive Geometry & GPU VisBuffer telemetry card
     fb.draw_text(px + 14, cy, 1, "ADAPTIVE GEOMETRY + GPU VISBUFFER", accent);
     cy += 13;
-    fb.fill_rounded_rect(px + 12, cy, pw - 24, 192, 6, rgb(26, 32, 44));
-    fb.stroke_rounded_rect(px + 12, cy, pw - 24, 192, 6, rgb(45, 54, 72));
+    fb.fill_rounded_rect(px + 12, cy, pw - 24, 192, 6, p.card_alt_bg);
+    fb.stroke_rounded_rect(px + 12, cy, pw - 24, 192, 6, p.card_border);
 
     let render_label = if state.use_gpu_visbuffer {
         format!("RENDER: GPU {}", state.gpu_backend_label)
@@ -861,7 +1361,7 @@ fn render_left_inspector(fb: &mut StudioFramebuffer, state: &ViewportRenderState
     let sculpt_col = if state.sculpt_mode {
         rgb(248, 166, 72)
     } else {
-        rgb(174, 186, 210)
+        p.text_muted
     };
     fb.draw_text(px + 22, cy + 23, 1, sculpt_label, sculpt_col);
     fb.draw_text(
@@ -872,7 +1372,7 @@ fn render_left_inspector(fb: &mut StudioFramebuffer, state: &ViewportRenderState
             "DIRTY REFITS: {} | REFIT US: {:.0}",
             state.sculpt_refit_count, state.last_refit_us
         ),
-        rgb(220, 228, 242),
+        p.text_primary,
     );
 
     let adap_label = if state.adaptive_enabled { "ON" } else { "OFF" };
@@ -880,8 +1380,12 @@ fn render_left_inspector(fb: &mut StudioFramebuffer, state: &ViewportRenderState
         px + 22,
         cy + 53,
         1,
-        &format!("ADAPTIVE: {} | VIZ: {}", adap_label, state.adaptive_viz.label()),
-        rgb(112, 212, 245),
+        &format!(
+            "ADAPTIVE: {} | VIZ: {}",
+            adap_label,
+            state.adaptive_viz.label()
+        ),
+        p.text_or(rgb(112, 212, 245), accent),
     );
     fb.draw_text(
         px + 22,
@@ -892,14 +1396,14 @@ fn render_left_inspector(fb: &mut StudioFramebuffer, state: &ViewportRenderState
             state.dag.source_tri_count,
             state.dag.levels.len()
         ),
-        rgb(220, 228, 242),
+        p.text_primary,
     );
     fb.draw_text(
         px + 22,
         cy + 83,
         1,
         &format!("ACTIVE CUT TRIS: {}", state.cut.active_tris),
-        rgb(238, 244, 255),
+        p.text_or(rgb(238, 244, 255), p.text_primary),
     );
     fb.draw_text(
         px + 22,
@@ -910,12 +1414,12 @@ fn render_left_inspector(fb: &mut StudioFramebuffer, state: &ViewportRenderState
             state.cut.hw_clusters.len(),
             state.cut.sw_clusters.len()
         ),
-        rgb(210, 220, 236),
+        p.text_or(rgb(210, 220, 236), p.text_secondary),
     );
     let vox_col = if !state.cut.voxel_bricks.is_empty() {
         rgb(122, 232, 132)
     } else {
-        rgb(174, 186, 210)
+        p.text_muted
     };
     fb.draw_text(
         px + 22,
@@ -932,7 +1436,7 @@ fn render_left_inspector(fb: &mut StudioFramebuffer, state: &ViewportRenderState
             "CULLED (F/B/S): {}/{}/{}",
             state.cut.culled_frustum, state.cut.culled_backface, state.cut.culled_subpixel
         ),
-        rgb(174, 186, 210),
+        p.text_muted,
     );
     fb.draw_text(
         px + 22,
@@ -942,7 +1446,7 @@ fn render_left_inspector(fb: &mut StudioFramebuffer, state: &ViewportRenderState
             "GI GRID: {}x{}x{} BOUNCE: 2",
             state.gi_grid.nx, state.gi_grid.ny, state.gi_grid.nz
         ),
-        rgb(142, 198, 168),
+        p.text_or(rgb(142, 198, 168), p.text_secondary),
     );
     fb.draw_text(
         px + 22,
@@ -956,7 +1460,7 @@ fn render_left_inspector(fb: &mut StudioFramebuffer, state: &ViewportRenderState
             state.active_biome_label,
             state.last_input_latency_ms
         ),
-        rgb(220, 204, 152),
+        p.text_or(rgb(220, 204, 152), p.text_secondary),
     );
     let cut_line = if let Some(stats) = state.last_gpu_cut_stats {
         format!(
@@ -968,21 +1472,28 @@ fn render_left_inspector(fb: &mut StudioFramebuffer, state: &ViewportRenderState
     } else {
         "AG7/8 2-PASS: OFF".to_string()
     };
-    fb.draw_text(px + 22, cy + 173, 1, &cut_line, rgb(124, 218, 245));
+    fb.draw_text(
+        px + 22,
+        cy + 173,
+        1,
+        &cut_line,
+        p.text_or(rgb(124, 218, 245), accent),
+    );
 
     // Done-when footer note
     let done_line1 = truncate_str(state.preset.done_when, 44);
-    fb.draw_text(px + 16, py + ph - 18, 1, &done_line1, rgb(138, 152, 178));
+    fb.draw_text(px + 16, py + ph - 18, 1, &done_line1, p.text_subtle);
 }
 
 fn render_bottom_legend(fb: &mut StudioFramebuffer, state: &ViewportRenderState<'_>, accent: u32) {
+    let p = fb.palette();
     let leg = fb.layout().bottom_legend;
     let lx = leg.x + 12;
     let ly = leg.y + 2;
     let lw = leg.w - 24;
     let lh = leg.h - 12;
-    fb.fill_rounded_rect(lx, ly, lw, lh, 6, rgb(22, 26, 36));
-    fb.stroke_rounded_rect(lx, ly, lw, lh, 6, rgb(42, 50, 68));
+    fb.fill_rounded_rect(lx, ly, lw, lh, 6, p.bar_bg);
+    fb.stroke_rounded_rect(lx, ly, lw, lh, 6, p.bar_border);
     fb.draw_text(
         lx + 14,
         ly + 14,
@@ -1002,7 +1513,7 @@ fn render_bottom_legend(fb: &mut StudioFramebuffer, state: &ViewportRenderState<
         } else {
             "[1-9] Studio  [Drag] Orbit  S:SCULPT  M:BIOME  L:SUN  N:ANIM  P:PIE  Ctrl+Z/Y:Undo  Ctrl+S/O/N:Project  Ctrl+L:Lvl  [Esc] Exit"
         },
-        rgb(192, 204, 224),
+        p.legend_text,
     );
     for (mode, label, _, rect) in crate::shell_context::view_hitboxes(fb.layout()) {
         crate::modes_ui::draw_button(fb, rect, label, accent, state.active_mode == mode);
@@ -1053,16 +1564,22 @@ fn render_3d_viewport(
     accent: u32,
 ) -> std::time::Duration {
     let t_chrome = Instant::now();
+    let p = fb.palette();
     let vp_rect = fb.layout().viewport;
     let vx = vp_rect.x + 6;
     let vy = vp_rect.y + 12;
     let vw = vp_rect.w - 18;
     let vh = vp_rect.h - 18;
 
-    fb.fill_rounded_rect(vx, vy, vw, vh, 8, rgb(13, 16, 22));
-    fb.stroke_rounded_rect(vx, vy, vw, vh, 8, rgb(44, 52, 70));
+    fb.fill_rounded_rect(vx, vy, vw, vh, 8, p.viewport_bg);
+    fb.stroke_rounded_rect(vx, vy, vw, vh, 8, p.panel_border);
     if state.showing_motor() {
-        crate::motor_panel::plot(fb, &state.interactive.motor, crate::modes_ui::UiRect::new(vx, vy, vw, vh), accent);
+        crate::motor_panel::plot(
+            fb,
+            &state.interactive.motor,
+            crate::modes_ui::UiRect::new(vx, vy, vw, vh),
+            accent,
+        );
         return t_chrome.elapsed();
     }
 
@@ -1074,8 +1591,8 @@ fn render_3d_viewport(
     };
 
     // Header bar inside viewport
-    fb.fill_rect(vx + 2, vy + 2, vw - 4, 28, rgb(20, 25, 34));
-    fb.fill_rect(vx + 2, vy + 30, vw - 4, 1, rgb(36, 44, 60));
+    fb.fill_rect(vx + 2, vy + 2, vw - 4, 28, p.viewport_header_bg);
+    fb.fill_rect(vx + 2, vy + 30, vw - 4, 1, p.viewport_header_border);
     fb.draw_text(
         vx + 14,
         vy + 12,
@@ -1085,7 +1602,10 @@ fn render_3d_viewport(
     );
     let show_fem = state.showing_fem();
     let hdr_right = if show_fem {
-        format!("FEM PREVIEW  |  ORTHOGRAPHIC  |  {:.2}x", 1.0 / state.camera_zoom)
+        format!(
+            "FEM PREVIEW  |  ORTHOGRAPHIC  |  {:.2}x",
+            1.0 / state.camera_zoom
+        )
     } else if let Some(insp) = state.viewport_inspector
         && insp.quality_mode == ViewportQualityMode::PathTraced
     {
@@ -1123,7 +1643,7 @@ fn render_3d_viewport(
         vy + 12,
         1,
         &hdr_right,
-        rgb(174, 186, 210),
+        p.text_muted,
     );
     let mut ui_elapsed = t_chrome.elapsed();
 
@@ -1152,7 +1672,7 @@ fn render_3d_viewport(
     };
 
     // Floor perspective grid at y = -1.25
-    let grid_col = rgb(28, 35, 48);
+    let grid_col = p.grid_line;
     let axis_col = scale_color(accent, 0.55);
     for i in -5..=5 {
         let f = i as f32 * 0.45;
@@ -1160,12 +1680,26 @@ fn render_3d_viewport(
         let a = transform(Vec3::new(f, -1.25, -2.25));
         let b = transform(Vec3::new(f, -1.25, 2.25));
         if let (Some(pa), Some(pb)) = (project(a), project(b)) {
-            fb.draw_line_clipped(pa.0 as i32, pa.1 as i32, pb.0 as i32, pb.1 as i32, col, clip);
+            fb.draw_line_clipped(
+                pa.0 as i32,
+                pa.1 as i32,
+                pb.0 as i32,
+                pb.1 as i32,
+                col,
+                clip,
+            );
         }
         let c = transform(Vec3::new(-2.25, -1.25, f));
         let d = transform(Vec3::new(2.25, -1.25, f));
         if let (Some(pc), Some(pd)) = (project(c), project(d)) {
-            fb.draw_line_clipped(pc.0 as i32, pc.1 as i32, pd.0 as i32, pd.1 as i32, col, clip);
+            fb.draw_line_clipped(
+                pc.0 as i32,
+                pc.1 as i32,
+                pd.0 as i32,
+                pd.1 as i32,
+                col,
+                clip,
+            );
         }
     }
 
@@ -1321,7 +1855,9 @@ fn norm3(v: [f32; 3], fallback: [f32; 3]) -> [f32; 3] {
 }
 
 fn cluster_palette_color(id: usize, is_sw: bool, is_foliage: bool) -> [f32; 3] {
-    let mut x = (id as u64).wrapping_add(1).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    let mut x = (id as u64)
+        .wrapping_add(1)
+        .wrapping_mul(0x9E37_79B9_7F4A_7C15);
     x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
     x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
     x ^= x >> 31;
@@ -1499,11 +2035,12 @@ fn render_adaptive_viewport(
             state.dag.source_tri_count
         )
     };
+    let p = fb.palette();
     let hud_text_w = fb.measure_text_w(&hud_text, 1);
     let hud_w = (hud_text_w + 18).min(clip.x1 - clip.x0 - 20);
-    fb.fill_rounded_rect(hud_x, hud_y, hud_w, 20, 4, rgb(18, 22, 32));
+    fb.fill_rounded_rect(hud_x, hud_y, hud_w, 20, 4, p.hud_bg);
     fb.stroke_rounded_rect(hud_x, hud_y, hud_w, 20, 4, accent);
-    fb.draw_text(hud_x + 9, hud_y + 6, 1, &hud_text, rgb(228, 236, 248));
+    fb.draw_text(hud_x + 9, hud_y + 6, 1, &hud_text, p.hud_text);
     t_ui.elapsed()
 }
 
@@ -1540,7 +2077,12 @@ fn render_entity_overlays(
         let fcx = cx as f32 + 0.5;
         let fcy = cy as f32 + 0.5;
         fb.stroke_polygon_clipped(
-            &[(fcx, fcy - r), (fcx + r, fcy), (fcx, fcy + r), (fcx - r, fcy)],
+            &[
+                (fcx, fcy - r),
+                (fcx + r, fcy),
+                (fcx, fcy + r),
+                (fcx - r, fcy),
+            ],
             true,
             1.4,
             col,
@@ -1614,13 +2156,32 @@ fn render_transform_gizmo_overlay(
     };
     let axis_len = 0.65_f32;
     let axes = [
-        ([origin[0] + axis_len, origin[1], origin[2]], rgb(245, 76, 76), "X"),
-        ([origin[0], origin[1] + axis_len, origin[2]], rgb(88, 232, 118), "Y"),
-        ([origin[0], origin[1], origin[2] + axis_len], rgb(82, 168, 250), "Z"),
+        (
+            [origin[0] + axis_len, origin[1], origin[2]],
+            rgb(245, 76, 76),
+            "X",
+        ),
+        (
+            [origin[0], origin[1] + axis_len, origin[2]],
+            rgb(88, 232, 118),
+            "Y",
+        ),
+        (
+            [origin[0], origin[1], origin[2] + axis_len],
+            rgb(82, 168, 250),
+            "Z",
+        ),
     ];
     for (tip, col, lbl) in axes {
         if let Some(p1) = cam.project(tip) {
-            fb.draw_line_clipped(p0.0 as i32, p0.1 as i32, p1.0 as i32, p1.1 as i32, col, clip);
+            fb.draw_line_clipped(
+                p0.0 as i32,
+                p0.1 as i32,
+                p1.0 as i32,
+                p1.1 as i32,
+                col,
+                clip,
+            );
             let tx = (p1.0 as i32 + 4).clamp(clip.x0, clip.x1 - 16);
             let ty = (p1.1 as i32 - 5).clamp(clip.y0, clip.y1 - 12);
             fb.draw_text(tx, ty, 1, lbl, col);
@@ -1649,16 +2210,32 @@ fn render_adaptive_cpu_fallback(
     fb.clear_depth_rect(clip);
 
     // Subtle atmospheric horizon / reference floor grid at y = -0.5.
-    let grid_col = rgb(24, 30, 42);
+    let grid_col = fb.palette().adaptive_grid_line;
     let axis_col = scale_color(accent, 0.45);
     for i in -4..=4 {
         let f = i as f32 * 12.0;
         let col = if i == 0 { axis_col } else { grid_col };
-        if let (Some(pa), Some(pb)) = (cam.project([f, -0.5, -48.0]), cam.project([f, -0.5, 48.0])) {
-            fb.draw_line_clipped(pa.0 as i32, pa.1 as i32, pb.0 as i32, pb.1 as i32, col, clip);
+        if let (Some(pa), Some(pb)) = (cam.project([f, -0.5, -48.0]), cam.project([f, -0.5, 48.0]))
+        {
+            fb.draw_line_clipped(
+                pa.0 as i32,
+                pa.1 as i32,
+                pb.0 as i32,
+                pb.1 as i32,
+                col,
+                clip,
+            );
         }
-        if let (Some(pc), Some(pd)) = (cam.project([-48.0, -0.5, f]), cam.project([48.0, -0.5, f])) {
-            fb.draw_line_clipped(pc.0 as i32, pc.1 as i32, pd.0 as i32, pd.1 as i32, col, clip);
+        if let (Some(pc), Some(pd)) = (cam.project([-48.0, -0.5, f]), cam.project([48.0, -0.5, f]))
+        {
+            fb.draw_line_clipped(
+                pc.0 as i32,
+                pc.1 as i32,
+                pd.0 as i32,
+                pd.1 as i32,
+                col,
+                clip,
+            );
         }
     }
 
@@ -1692,10 +2269,19 @@ fn render_adaptive_cpu_fallback(
             }
             for &[ia, ib, ic] in &c.tris {
                 let (a, b, d) = (ia as usize, ib as usize, ic as usize);
-                let (Some(p0), Some(p1), Some(p2)) = (proj_verts[a], proj_verts[b], proj_verts[d]) else {
+                let (Some(p0), Some(p1), Some(p2)) = (proj_verts[a], proj_verts[b], proj_verts[d])
+                else {
                     continue;
                 };
-                fb.fill_triangle_z_clipped(p0, p1, p2, vert_cols[a], vert_cols[b], vert_cols[d], clip);
+                fb.fill_triangle_z_clipped(
+                    p0,
+                    p1,
+                    p2,
+                    vert_cols[a],
+                    vert_cols[b],
+                    vert_cols[d],
+                    clip,
+                );
             }
         }
     };
@@ -1771,7 +2357,12 @@ fn rasterize_voxel_brick(
     clip: ClipRect,
     wire_only: bool,
 ) {
-    let r = brick.half_extent * if viz == AdaptiveVizMode::VoxelFarField { 0.92 } else { 0.98 };
+    let r = brick.half_extent
+        * if viz == AdaptiveVizMode::VoxelFarField {
+            0.92
+        } else {
+            0.98
+        };
     if r <= 1e-4 {
         return;
     }
@@ -1859,7 +2450,9 @@ fn rasterize_voxel_brick(
             for e in 0..4 {
                 let a = pts[e];
                 let b = pts[(e + 1) % 4];
-                fb.draw_line_clipped(a.0 as i32, a.1 as i32, b.0 as i32, b.1 as i32, wire_col, clip);
+                fb.draw_line_clipped(
+                    a.0 as i32, a.1 as i32, b.0 as i32, b.1 as i32, wire_col, clip,
+                );
             }
         }
     }
@@ -2026,10 +2619,26 @@ fn push_prism(
     for i in 0..sides {
         let a0 = (i as f32 / sides as f32) * std::f32::consts::TAU;
         let a1 = ((i + 1) as f32 / sides as f32) * std::f32::consts::TAU;
-        let t0 = Vec3::new(center.x + radius * a0.cos(), center.y + half_h, center.z + radius * a0.sin());
-        let t1 = Vec3::new(center.x + radius * a1.cos(), center.y + half_h, center.z + radius * a1.sin());
-        let b0 = Vec3::new(center.x + radius * a0.cos(), center.y - half_h, center.z + radius * a0.sin());
-        let b1 = Vec3::new(center.x + radius * a1.cos(), center.y - half_h, center.z + radius * a1.sin());
+        let t0 = Vec3::new(
+            center.x + radius * a0.cos(),
+            center.y + half_h,
+            center.z + radius * a0.sin(),
+        );
+        let t1 = Vec3::new(
+            center.x + radius * a1.cos(),
+            center.y + half_h,
+            center.z + radius * a1.sin(),
+        );
+        let b0 = Vec3::new(
+            center.x + radius * a0.cos(),
+            center.y - half_h,
+            center.z + radius * a0.sin(),
+        );
+        let b1 = Vec3::new(
+            center.x + radius * a1.cos(),
+            center.y - half_h,
+            center.z + radius * a1.sin(),
+        );
         push_quad(tris, b0, b1, t1, t0, base, edge);
         tris.push(Tri3D {
             v: [top_c, t1, t0],
@@ -2049,64 +2658,240 @@ fn build_studio_scene(studio: StudioId, accent: u32, tris: &mut Vec<Tri3D>) {
     match studio {
         StudioId::Dcc => {
             // Character rig mannequin + turntable pedestal
-            push_prism(tris, Vec3::new(0.0, -1.05, 0.0), 1.05, 0.14, 12, rgb(74, 82, 98), wire);
-            push_box(tris, Vec3::new(0.0, -0.15, 0.0), Vec3::new(0.42, 0.52, 0.24), accent, rgb(255, 220, 190));
-            push_octahedron(tris, Vec3::new(0.0, 0.85, 0.0), 0.36, rgb(245, 180, 120), wire);
-            push_box(tris, Vec3::new(-0.68, 0.02, 0.0), Vec3::new(0.14, 0.44, 0.14), rgb(210, 110, 56), wire);
-            push_box(tris, Vec3::new(0.68, 0.02, 0.0), Vec3::new(0.14, 0.44, 0.14), rgb(210, 110, 56), wire);
-            push_box(tris, Vec3::new(-0.22, -0.78, 0.0), Vec3::new(0.14, 0.24, 0.16), rgb(168, 92, 52), wire);
-            push_box(tris, Vec3::new(0.22, -0.78, 0.0), Vec3::new(0.14, 0.24, 0.16), rgb(168, 92, 52), wire);
+            push_prism(
+                tris,
+                Vec3::new(0.0, -1.05, 0.0),
+                1.05,
+                0.14,
+                12,
+                rgb(74, 82, 98),
+                wire,
+            );
+            push_box(
+                tris,
+                Vec3::new(0.0, -0.15, 0.0),
+                Vec3::new(0.42, 0.52, 0.24),
+                accent,
+                rgb(255, 220, 190),
+            );
+            push_octahedron(
+                tris,
+                Vec3::new(0.0, 0.85, 0.0),
+                0.36,
+                rgb(245, 180, 120),
+                wire,
+            );
+            push_box(
+                tris,
+                Vec3::new(-0.68, 0.02, 0.0),
+                Vec3::new(0.14, 0.44, 0.14),
+                rgb(210, 110, 56),
+                wire,
+            );
+            push_box(
+                tris,
+                Vec3::new(0.68, 0.02, 0.0),
+                Vec3::new(0.14, 0.44, 0.14),
+                rgb(210, 110, 56),
+                wire,
+            );
+            push_box(
+                tris,
+                Vec3::new(-0.22, -0.78, 0.0),
+                Vec3::new(0.14, 0.24, 0.16),
+                rgb(168, 92, 52),
+                wire,
+            );
+            push_box(
+                tris,
+                Vec3::new(0.22, -0.78, 0.0),
+                Vec3::new(0.14, 0.24, 0.16),
+                rgb(168, 92, 52),
+                wire,
+            );
         }
         StudioId::ImageTexture => {
             // PBR material shader ball + swatch cards
-            push_octahedron(tris, Vec3::new(0.0, 0.15, 0.0), 0.92, accent, rgb(255, 210, 232));
-            push_prism(tris, Vec3::new(0.0, -0.95, 0.0), 0.72, 0.12, 10, rgb(92, 74, 112), wire);
-            push_box(tris, Vec3::new(-1.25, -0.2, 0.35), Vec3::new(0.24, 0.55, 0.05), rgb(240, 175, 88), wire);
-            push_box(tris, Vec3::new(1.25, -0.2, -0.35), Vec3::new(0.24, 0.55, 0.05), rgb(88, 196, 240), wire);
+            push_octahedron(
+                tris,
+                Vec3::new(0.0, 0.15, 0.0),
+                0.92,
+                accent,
+                rgb(255, 210, 232),
+            );
+            push_prism(
+                tris,
+                Vec3::new(0.0, -0.95, 0.0),
+                0.72,
+                0.12,
+                10,
+                rgb(92, 74, 112),
+                wire,
+            );
+            push_box(
+                tris,
+                Vec3::new(-1.25, -0.2, 0.35),
+                Vec3::new(0.24, 0.55, 0.05),
+                rgb(240, 175, 88),
+                wire,
+            );
+            push_box(
+                tris,
+                Vec3::new(1.25, -0.2, -0.35),
+                Vec3::new(0.24, 0.55, 0.05),
+                rgb(88, 196, 240),
+                wire,
+            );
         }
         StudioId::Cad => {
             // Parametric machined motor-mount bracket
-            push_box(tris, Vec3::new(0.0, -0.75, 0.0), Vec3::new(1.25, 0.16, 0.85), rgb(118, 152, 192), wire);
-            push_box(tris, Vec3::new(-0.62, 0.05, 0.0), Vec3::new(0.22, 0.68, 0.65), accent, rgb(210, 238, 255));
-            push_prism(tris, Vec3::new(0.45, -0.20, 0.0), 0.45, 0.42, 10, rgb(92, 134, 178), wire);
-            push_box(tris, Vec3::new(0.0, -0.30, -0.45), Vec3::new(0.55, 0.32, 0.10), rgb(78, 116, 158), wire);
+            push_box(
+                tris,
+                Vec3::new(0.0, -0.75, 0.0),
+                Vec3::new(1.25, 0.16, 0.85),
+                rgb(118, 152, 192),
+                wire,
+            );
+            push_box(
+                tris,
+                Vec3::new(-0.62, 0.05, 0.0),
+                Vec3::new(0.22, 0.68, 0.65),
+                accent,
+                rgb(210, 238, 255),
+            );
+            push_prism(
+                tris,
+                Vec3::new(0.45, -0.20, 0.0),
+                0.45,
+                0.42,
+                10,
+                rgb(92, 134, 178),
+                wire,
+            );
+            push_box(
+                tris,
+                Vec3::new(0.0, -0.30, -0.45),
+                Vec3::new(0.55, 0.32, 0.10),
+                rgb(78, 116, 158),
+                wire,
+            );
         }
         StudioId::Media => {
             // Cinema frame + NLE timeline bars
-            push_box(tris, Vec3::new(0.0, 0.30, 0.0), Vec3::new(1.20, 0.68, 0.10), accent, rgb(242, 224, 255));
-            push_box(tris, Vec3::new(-0.55, -0.62, 0.30), Vec3::new(0.55, 0.12, 0.14), rgb(230, 108, 142), wire);
-            push_box(tris, Vec3::new(0.25, -0.62, 0.30), Vec3::new(0.75, 0.12, 0.14), rgb(96, 188, 240), wire);
-            push_box(tris, Vec3::new(0.0, -0.92, 0.30), Vec3::new(1.15, 0.10, 0.14), rgb(110, 214, 158), wire);
+            push_box(
+                tris,
+                Vec3::new(0.0, 0.30, 0.0),
+                Vec3::new(1.20, 0.68, 0.10),
+                accent,
+                rgb(242, 224, 255),
+            );
+            push_box(
+                tris,
+                Vec3::new(-0.55, -0.62, 0.30),
+                Vec3::new(0.55, 0.12, 0.14),
+                rgb(230, 108, 142),
+                wire,
+            );
+            push_box(
+                tris,
+                Vec3::new(0.25, -0.62, 0.30),
+                Vec3::new(0.75, 0.12, 0.14),
+                rgb(96, 188, 240),
+                wire,
+            );
+            push_box(
+                tris,
+                Vec3::new(0.0, -0.92, 0.30),
+                Vec3::new(1.15, 0.10, 0.14),
+                rgb(110, 214, 158),
+                wire,
+            );
         }
         StudioId::Audio => {
             // 7-band 3D spectrum analyzer + studio monitor
             let heights = [0.35, 0.65, 0.95, 0.78, 1.05, 0.58, 0.42];
             for (i, &h) in heights.iter().enumerate() {
                 let x = (i as f32 - 3.0) * 0.38;
-                let col = if i % 2 == 0 { accent } else { rgb(98, 224, 238) };
-                push_box(tris, Vec3::new(x, -0.95 + h, 0.0), Vec3::new(0.13, h, 0.18), col, rgb(225, 255, 245));
+                let col = if i % 2 == 0 {
+                    accent
+                } else {
+                    rgb(98, 224, 238)
+                };
+                push_box(
+                    tris,
+                    Vec3::new(x, -0.95 + h, 0.0),
+                    Vec3::new(0.13, h, 0.18),
+                    col,
+                    rgb(225, 255, 245),
+                );
             }
-            push_box(tris, Vec3::new(0.0, -1.06, 0.0), Vec3::new(1.45, 0.10, 0.45), rgb(54, 68, 82), wire);
+            push_box(
+                tris,
+                Vec3::new(0.0, -1.06, 0.0),
+                Vec3::new(1.45, 0.10, 0.45),
+                rgb(54, 68, 82),
+                wire,
+            );
         }
         // The FEM viewport draws the solved surface directly.
         StudioId::SimAnalysis => {}
         StudioId::DevSelfHost => {
             // Core hub + orbiting group module nodes
-            push_octahedron(tris, Vec3::new(0.0, 0.0, 0.0), 0.52, accent, rgb(220, 255, 224));
+            push_octahedron(
+                tris,
+                Vec3::new(0.0, 0.0, 0.0),
+                0.52,
+                accent,
+                rgb(220, 255, 224),
+            );
             for i in 0..6 {
                 let a = (i as f32 / 6.0) * std::f32::consts::TAU;
                 let x = a.cos() * 1.15;
                 let z = a.sin() * 1.15;
                 let y = ((i % 2) as f32 - 0.5) * 0.55;
-                push_box(tris, Vec3::new(x, y, z), Vec3::new(0.20, 0.20, 0.20), rgb(78, 168, 224), wire);
+                push_box(
+                    tris,
+                    Vec3::new(x, y, z),
+                    Vec3::new(0.20, 0.20, 0.20),
+                    rgb(78, 168, 224),
+                    wire,
+                );
             }
         }
         StudioId::Eda => {
             // 4-layer PCB board with QFP IC, header pins, and capacitors
-            push_box(tris, Vec3::new(0.0, -0.35, 0.0), Vec3::new(1.35, 0.08, 0.92), rgb(24, 108, 78), wire);
-            push_box(tris, Vec3::new(0.0, -0.16, 0.0), Vec3::new(0.42, 0.11, 0.42), rgb(38, 44, 54), accent);
-            push_prism(tris, Vec3::new(-0.82, -0.05, -0.38), 0.16, 0.22, 8, accent, rgb(210, 252, 255));
-            push_prism(tris, Vec3::new(-0.82, -0.05, 0.38), 0.16, 0.22, 8, accent, rgb(210, 252, 255));
+            push_box(
+                tris,
+                Vec3::new(0.0, -0.35, 0.0),
+                Vec3::new(1.35, 0.08, 0.92),
+                rgb(24, 108, 78),
+                wire,
+            );
+            push_box(
+                tris,
+                Vec3::new(0.0, -0.16, 0.0),
+                Vec3::new(0.42, 0.11, 0.42),
+                rgb(38, 44, 54),
+                accent,
+            );
+            push_prism(
+                tris,
+                Vec3::new(-0.82, -0.05, -0.38),
+                0.16,
+                0.22,
+                8,
+                accent,
+                rgb(210, 252, 255),
+            );
+            push_prism(
+                tris,
+                Vec3::new(-0.82, -0.05, 0.38),
+                0.16,
+                0.22,
+                8,
+                accent,
+                rgb(210, 252, 255),
+            );
             for i in 0..4 {
                 push_box(
                     tris,
