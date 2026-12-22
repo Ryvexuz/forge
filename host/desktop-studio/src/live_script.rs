@@ -5,6 +5,11 @@
 //! | `eda_live_thermal <name> <refdes=watts:height_mm\|@net=amps>...` | open `.bspcb2` board | [`eda_cad_thermal_bridge`] |
 //! | `geo_live_terrain <name> <dem.tif>` | GeoTIFF elevation model | [`geo_terrain_bridge`] |
 //! | `dcc_live_bundle <name> [ticks]` | open level | [`game_bundle_bridge`] |
+//! | `daw_live_mixdown <name> [target_lufs]` | open DAW song | [`daw_mixdown_bridge`] |
+//! | `image_live_pbr <name> [layer=channel]...` | painted image layers | [`pbr_texture_bridge`] |
+//! | `media_live_delivery <name> [target_lufs]` | media timeline | [`nle_delivery_bridge`] |
+//! | `dcc_live_lod <name> [ratio]...` | open model | [`dcc_lod_bridge`] |
+//! | `cad_live_fem <name> <material> <fix=side\|side=fx:fy:fz\|cells=n>...` | open CAD part | `live_adapters::cad_solid` |
 //!
 //! The names keep each studio's prefix, so a workflow manifest can use them.
 //!
@@ -31,16 +36,27 @@ use asset_db::AssetDb;
 use crate::DesktopStudioApp;
 use crate::bridge_jobs::BridgeJob;
 use crate::bridge_support::is_windows_reserved_name;
+use crate::cad_fem_bridge::StructuralMaterialSpec;
+use crate::cad_workspace::CadWorkspace;
+use crate::daw_mixdown_bridge::{self, DawMixdownSpec};
+use crate::dcc_lod_bridge::{self, DccMeshLodSpec};
 use crate::eda_cad_thermal_bridge::{self, EdaThermalBridgeSpec};
 use crate::game_bundle_bridge::{self, GameBundleEntitySpec, GameBundleSpec};
 use crate::geo_terrain_bridge::{self, GeoTerrainSpec};
 use crate::iw6_script::{clean, parse_count, parse_f64, safe_name};
+use crate::media_workspace::{MediaWorkspace, MediaWorkspaceConfig, workspace_from_studio};
+use crate::nle_delivery_bridge;
+use crate::pbr_texture_bridge::{self, PbrLayerChannel, PbrLayersBridgeSpec};
 use crate::project_docs::artifact_index::{ArtifactIndex, normalize_path};
 use crate::verb_registry;
 
 // `live_adapters` keeps its modules private, so the ones used here are included
 // by path, as their integration tests do. Making those modules `pub(crate)` lets
 // these become `use` items without the `duplicate_mod` exceptions.
+// `cad_solid` is included inside `prepare_cad_fem`, for the reason given there.
+#[allow(clippy::duplicate_mod)]
+#[path = "live_adapters/daw_mixdown.rs"]
+mod daw_mixdown;
 #[allow(clippy::duplicate_mod)]
 #[path = "live_adapters/eda_thermal.rs"]
 mod eda_thermal;
@@ -50,12 +66,34 @@ mod geo_terrain;
 #[allow(clippy::duplicate_mod)]
 #[path = "live_adapters/level_bundle.rs"]
 mod level_bundle;
+#[allow(clippy::duplicate_mod)]
+#[path = "live_adapters/media_delivery.rs"]
+mod media_delivery;
+#[allow(clippy::duplicate_mod)]
+#[path = "live_adapters/model_lod.rs"]
+mod model_lod;
+#[allow(clippy::duplicate_mod)]
+#[path = "live_adapters/pbr_layers.rs"]
+mod pbr_layers;
 
+use daw_mixdown::{LiveMixdownOptions, live_mixdown_spec};
 use eda_thermal::{ComponentThermalInput, EdaThermalAdapterConfig, eda_thermal_spec_from_document};
 use level_bundle::{LevelBundleOptions, adapt_level_to_bundle};
+use media_delivery::{MediaDeliveryOptions, deliver_media_workspace};
+use model_lod::{LiveModelMesh, extract_from_model_scene};
+use pbr_layers::{PbrLayerExtractConfig, extract_pbr_layers_spec_from_interactive};
 
 /// Script verbs handled by [`DesktopStudioApp::live_command`].
-pub(crate) const LIVE_VERBS: &[&str] = &["eda_live_thermal", "geo_live_terrain", "dcc_live_bundle"];
+pub(crate) const LIVE_VERBS: &[&str] = &[
+    "eda_live_thermal",
+    "geo_live_terrain",
+    "dcc_live_bundle",
+    "daw_live_mixdown",
+    "image_live_pbr",
+    "media_live_delivery",
+    "dcc_live_lod",
+    "cad_live_fem",
+];
 
 /// Attempts at an unused staging folder name.
 const MAX_STAGING_ATTEMPTS: usize = 64;
@@ -276,6 +314,410 @@ fn run_level_bundle(
     })
 }
 
+fn prepare_daw_mixdown(
+    app: &DesktopStudioApp,
+    name: &str,
+    target_lufs: Option<&&str>,
+) -> Result<LiveRun, String> {
+    let name = run_name(name)?;
+    let song = app
+        .daw_workspace()
+        .ok_or("no DAW song is open (use daw_open or daw_load)")?;
+    let mut options = LiveMixdownOptions::new(&name);
+    if let Some(target) = target_lufs {
+        options.target_lufs = parse_f64(target, "target_lufs")?;
+    }
+    let live = live_mixdown_spec(song, &options).map_err(|e| e.to_string())?;
+    Ok(LiveRun {
+        area: "daw",
+        name,
+        bridge: Box::new(move |dir, db| run_daw_mixdown(&live.spec, dir, db)),
+    })
+}
+
+fn run_daw_mixdown(
+    spec: &DawMixdownSpec,
+    dir: &Path,
+    db: &mut AssetDb,
+) -> Result<LiveOutput, String> {
+    let out =
+        daw_mixdown_bridge::run_daw_mixdown_bridge(spec, dir, db).map_err(|e| e.to_string())?;
+    let uri = |role: &str| out.artifact(role).map_or("", |a| a.uri.as_str());
+    let loudness = &out.master_loudness;
+    Ok(LiveOutput {
+        reply: format!(
+            "manifest={};master={};stems={};seconds={:.3};lufs={:.2};true_peak_dbtp={:.2}",
+            uri("manifest"),
+            uri("master_wav"),
+            out.stems.len(),
+            out.program_duration_secs,
+            loudness.integrated_lufs,
+            loudness.true_peak_dbtp
+        ),
+        status: format!(
+            "Live mixdown {}: {} stems, {:.1} LUFS",
+            out.name,
+            out.stems.len(),
+            loudness.integrated_lufs
+        ),
+        files: out
+            .artifacts
+            .into_iter()
+            .map(|artifact| (artifact.uri, artifact.path))
+            .collect(),
+    })
+}
+
+/// Uses the layered image, or the paint canvas when no layered image is open.
+fn prepare_pbr_layers(
+    app: &DesktopStudioApp,
+    name: &str,
+    channels: &[&str],
+) -> Result<LiveRun, String> {
+    let name = run_name(name)?;
+    let mut config = PbrLayerExtractConfig::new(name.as_str());
+    for assignment in channels {
+        let (layer, channel) = parse_layer_channel(assignment)?;
+        if config.channel_overrides.insert(layer, channel).is_some() {
+            return Err(format!("layer {layer} is given twice"));
+        }
+    }
+    let spec = extract_pbr_layers_spec_from_interactive(&app.workspace.interactive, &config)
+        .map_err(|e| e.to_string())?;
+    Ok(LiveRun {
+        area: "image",
+        name,
+        bridge: Box::new(move |dir, db| run_pbr_layers(&spec, dir, db)),
+    })
+}
+
+/// Reads `layer=channel`, where layer 0 is the bottom one.
+fn parse_layer_channel(assignment: &str) -> Result<(usize, PbrLayerChannel), String> {
+    const CHANNELS: [PbrLayerChannel; 7] = [
+        PbrLayerChannel::Material,
+        PbrLayerChannel::Albedo,
+        PbrLayerChannel::Normal,
+        PbrLayerChannel::Roughness,
+        PbrLayerChannel::Metallic,
+        PbrLayerChannel::Height,
+        PbrLayerChannel::Occlusion,
+    ];
+    assignment
+        .split_once('=')
+        .and_then(|(layer, channel)| {
+            let channel = CHANNELS.into_iter().find(|c| c.as_str() == channel)?;
+            Some((layer.parse().ok()?, channel))
+        })
+        .ok_or_else(|| {
+            format!(
+                "bad layer channel '{assignment}' (expected layer=channel with one of {})",
+                CHANNELS.map(PbrLayerChannel::as_str).join("|")
+            )
+        })
+}
+
+fn run_pbr_layers(
+    spec: &PbrLayersBridgeSpec,
+    dir: &Path,
+    db: &mut AssetDb,
+) -> Result<LiveOutput, String> {
+    let out = pbr_texture_bridge::run_pbr_texture_bridge_from_layers(spec, dir, db)
+        .map_err(|e| e.to_string())?;
+    let mut files: Vec<_> = out
+        .maps
+        .into_iter()
+        .map(|map| (map.uri, map.path))
+        .collect();
+    let reply = format!(
+        "manifest={};size={}x{};layers={};maps={}",
+        out.manifest_uri,
+        out.width,
+        out.height,
+        out.layer_names.len(),
+        files.len()
+    );
+    files.push((out.manifest_uri, out.manifest_path));
+    Ok(LiveOutput {
+        files,
+        reply,
+        status: format!(
+            "Live PBR material {}: {}x{}, {} layers",
+            out.material_name,
+            out.width,
+            out.height,
+            out.layer_names.len()
+        ),
+    })
+}
+
+fn prepare_media_delivery(
+    app: &DesktopStudioApp,
+    name: &str,
+    target_lufs: Option<&&str>,
+) -> Result<LiveRun, String> {
+    let name = run_name(name)?;
+    nle_delivery_bridge::validate_delivery_name(&name).map_err(|e| e.to_string())?;
+    let mut options = MediaDeliveryOptions::ebu_r128(&name);
+    if let Some(target) = target_lufs {
+        options.target_lufs = parse_f64(target, "target_lufs")?;
+    }
+    let mut workspace = media_timeline_copy(app)?;
+    Ok(LiveRun {
+        area: "media",
+        name,
+        bridge: Box::new(move |dir, db| run_media_delivery(&mut workspace, &options, dir, db)),
+    })
+}
+
+/// A copy of the media timeline that a worker can render. It is built from the
+/// Media Studio clip list, as opening the project does. An open media workspace
+/// adds its format, grade, display transform and title.
+fn media_timeline_copy(app: &DesktopStudioApp) -> Result<MediaWorkspace, String> {
+    let clips = &app.workspace.interactive.media;
+    let Some(open) = app.media_workspace() else {
+        return workspace_from_studio(clips, MediaWorkspaceConfig::LIVE);
+    };
+    let mut copy = workspace_from_studio(clips, open.config())?;
+    copy.set_grade(open.grade())?;
+    copy.set_display(open.display().clone())?;
+    if let (Some(title), Some(start_sec)) = (open.title_comp(), open.title_start_sec()) {
+        copy.set_title(title.clone(), start_sec)?;
+    }
+    Ok(copy)
+}
+
+fn run_media_delivery(
+    workspace: &mut MediaWorkspace,
+    options: &MediaDeliveryOptions,
+    dir: &Path,
+    db: &mut AssetDb,
+) -> Result<LiveOutput, String> {
+    let out = deliver_media_workspace(workspace, options, dir, db).map_err(|e| e.to_string())?;
+    let uri = |role: &str| out.artifact(role).map_or("", |a| a.uri.as_str());
+    Ok(LiveOutput {
+        reply: format!(
+            "manifest={};edl={};events={};frames={};lufs={:.2}",
+            uri("manifest"),
+            uri("edl"),
+            out.events.len(),
+            out.program_frames,
+            out.loudness.integrated_lufs
+        ),
+        status: format!(
+            "Live delivery {}: {} events, {} frames",
+            out.name,
+            out.events.len(),
+            out.program_frames
+        ),
+        files: out
+            .artifacts
+            .into_iter()
+            .map(|artifact| (artifact.uri, artifact.path))
+            .collect(),
+    })
+}
+
+fn prepare_model_lod(
+    app: &DesktopStudioApp,
+    name: &str,
+    ratios: &[&str],
+) -> Result<LiveRun, String> {
+    let name = run_name(name)?;
+    let mut spec = DccMeshLodSpec::new(name.as_str());
+    if !ratios.is_empty() {
+        spec.lod_ratios = ratios
+            .iter()
+            .map(|ratio| parse_f64(ratio, "ratio"))
+            .collect::<Result<_, _>>()?;
+    }
+    spec.validate().map_err(|e| e.to_string())?;
+    let model = app
+        .model
+        .as_ref()
+        .ok_or("no model is open (use model_new or model_open)")?;
+    let mesh = extract_from_model_scene(model).map_err(|e| e.to_string())?;
+    Ok(LiveRun {
+        area: "dcc",
+        name,
+        bridge: Box::new(move |dir, db| run_model_lod(&spec, &mesh, dir, db)),
+    })
+}
+
+fn run_model_lod(
+    spec: &DccMeshLodSpec,
+    mesh: &LiveModelMesh,
+    dir: &Path,
+    db: &mut AssetDb,
+) -> Result<LiveOutput, String> {
+    let out = dcc_lod_bridge::run_dcc_lod_bridge_from_mesh(
+        spec,
+        &mesh.positions,
+        &mesh.triangles,
+        dir,
+        db,
+    )
+    .map_err(|e| e.to_string())?;
+    let triangles: Vec<_> = out
+        .lods
+        .iter()
+        .map(|lod| lod.triangles.len().to_string())
+        .collect();
+    Ok(LiveOutput {
+        reply: format!(
+            "manifest={};lods={};triangles={}",
+            out.artifact("manifest").map_or("", |a| a.uri.as_str()),
+            out.lods.len(),
+            triangles.join("/")
+        ),
+        status: format!(
+            "Live LOD chain {}: {} triangles",
+            out.name,
+            triangles.join("/")
+        ),
+        files: out
+            .artifacts
+            .into_iter()
+            .map(|artifact| (artifact.uri, artifact.path))
+            .collect(),
+    })
+}
+
+/// Tessellates the open part and studies it under the given supports and loads:
+/// `fix=side` holds a side of the bounding box, `side=fx:fy:fz` spreads a force
+/// in newtons over one, and `cells=n` sets the mesh cells along the longest axis.
+fn prepare_cad_fem(
+    app: &DesktopStudioApp,
+    name: &str,
+    material: &str,
+    args: &[&str],
+) -> Result<LiveRun, String> {
+    // Unlike the other adapters, this file has a unit test, and that test uses a
+    // folder named after the process. Tests in a module inside a function are
+    // not collected, so the test does not run twice at once in that folder.
+    #[allow(clippy::duplicate_mod, unnameable_test_items)]
+    #[path = "live_adapters/cad_solid.rs"]
+    mod cad_solid;
+    use cad_solid::{
+        BoxSide, CadSolidFemSpec, Load, OpenCadPart, Region, Support, run_cad_surface_fem,
+        tessellate_open_part,
+    };
+    use fem::voxel_mesh::VoxelResolution;
+
+    const DEFAULT_CELLS: usize = 16;
+
+    fn side(name: &str) -> Result<Region, String> {
+        Ok(Region::Side(match name {
+            "x_min" => BoxSide::XMin,
+            "x_max" => BoxSide::XMax,
+            "y_min" => BoxSide::YMin,
+            "y_max" => BoxSide::YMax,
+            "z_min" => BoxSide::ZMin,
+            "z_max" => BoxSide::ZMax,
+            _ => {
+                return Err(format!(
+                    "bad side '{name}' (expected x_min|x_max|y_min|y_max|z_min|z_max)"
+                ));
+            }
+        }))
+    }
+
+    let name = run_name(name)?;
+    let material = match material {
+        "steel" => StructuralMaterialSpec::steel_1018(),
+        "aluminum" => StructuralMaterialSpec::aluminum_6061(),
+        "titanium" => StructuralMaterialSpec::titanium_ti6al4v(),
+        _ => {
+            return Err(format!(
+                "bad material '{material}' (expected steel|aluminum|titanium)"
+            ));
+        }
+    };
+    let mut spec = CadSolidFemSpec {
+        name: name.clone(),
+        resolution: VoxelResolution::CellsAlongLongestAxis(DEFAULT_CELLS),
+        material_name: material.name,
+        youngs_pa: material.youngs_pa,
+        poisson: material.poisson,
+        supports: Vec::new(),
+        loads: Vec::new(),
+    };
+    let mut cells = None;
+    for arg in args {
+        let (key, value) = arg.split_once('=').ok_or_else(|| {
+            format!("bad argument '{arg}' (expected fix=side, side=fx:fy:fz or cells=n)")
+        })?;
+        match key {
+            "fix" => spec
+                .supports
+                .push(Support::clamp(format!("fix_{value}"), side(value)?)),
+            "cells" => {
+                let count = parse_count(Some(&value), "cells", DEFAULT_CELLS)?;
+                if cells.replace(count).is_some() {
+                    return Err("'cells' is given twice".to_owned());
+                }
+                spec.resolution = VoxelResolution::CellsAlongLongestAxis(count);
+            }
+            _ => {
+                let region = side(key)?;
+                let force = value
+                    .split(':')
+                    .map(|axis| parse_f64(axis, "force"))
+                    .collect::<Result<Vec<_>, _>>()?;
+                let force_n = force
+                    .try_into()
+                    .map_err(|_| format!("bad force '{value}' (expected fx:fy:fz in newtons)"))?;
+                spec.loads.push(Load {
+                    name: format!("load_{key}"),
+                    region,
+                    force_n,
+                });
+            }
+        }
+    }
+    spec.validate().map_err(|e| e.to_string())?;
+
+    let part = app.active_cad_part().ok_or("no CAD part is open")?;
+    let surface = tessellate_open_part(&OpenCadPart {
+        part_id: part.part_id(),
+        session: part.as_live().map(CadWorkspace::occt_session),
+        lin_deflection_mm: part.tess_lin_deflection_mm(),
+        ang_deflection_rad: part.tess_ang_deflection_rad(),
+    })
+    .map_err(|e| e.to_string())?;
+
+    let bridge = move |dir: &Path, db: &mut AssetDb| {
+        let out = run_cad_surface_fem(&surface, &spec, dir, db).map_err(|e| e.to_string())?;
+        let solution = &out.solution;
+        Ok(LiveOutput {
+            // The peak stress of a voxel mesh is approximate, so the key says so.
+            reply: format!(
+                "report={};mesh={};tets={};max_displacement_mm={:.6};approx_peak_mpa={:.3};volume_error={:.4}",
+                out.report.uri,
+                out.result_mesh.uri,
+                solution.mesh.tets.len(),
+                solution.max_displacement_m * 1e3,
+                solution.peak_von_mises_pa / 1e6,
+                solution.voxel.relative_volume_error
+            ),
+            status: format!(
+                "Live CAD FEM {}: {} tets, {:.4} mm",
+                spec.name,
+                solution.mesh.tets.len(),
+                solution.max_displacement_m * 1e3
+            ),
+            files: vec![
+                (out.report.uri, out.report.path),
+                (out.result_mesh.uri, out.result_mesh.path),
+            ],
+        })
+    };
+    Ok(LiveRun {
+        area: "cad",
+        name,
+        bridge: Box::new(bridge),
+    })
+}
+
 /// Where a run's files go.
 struct Destination {
     /// The project's folder. Index paths are relative to it.
@@ -469,6 +911,17 @@ impl DesktopStudioApp {
             ["geo_live_terrain", name, dem] => prepare_geo_terrain(name, dem),
             ["dcc_live_bundle", name, rest @ ..] if rest.len() <= 1 => {
                 prepare_level_bundle(self, name, rest.first())
+            }
+            ["daw_live_mixdown", name, rest @ ..] if rest.len() <= 1 => {
+                prepare_daw_mixdown(self, name, rest.first())
+            }
+            ["image_live_pbr", name, channels @ ..] => prepare_pbr_layers(self, name, channels),
+            ["media_live_delivery", name, rest @ ..] if rest.len() <= 1 => {
+                prepare_media_delivery(self, name, rest.first())
+            }
+            ["dcc_live_lod", name, ratios @ ..] => prepare_model_lod(self, name, ratios),
+            ["cad_live_fem", name, material, args @ ..] if !args.is_empty() => {
+                prepare_cad_fem(self, name, material, args)
             }
             _ => {
                 let verb = tokens.first().copied().unwrap_or_default();
