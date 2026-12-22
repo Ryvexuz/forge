@@ -473,7 +473,8 @@ impl JobsPanelState {
     /// Rebuilds job rows from raw [`BackgroundJobInfo`] snapshots.
     ///
     /// Preserves selection when the selected job is still present and releases
-    /// cancel tokens for jobs that have reached a terminal status.
+    /// cancel tokens for jobs that have reached a terminal status or are no
+    /// longer present in `infos`.
     pub fn refresh_jobs_from_infos(&mut self, infos: &[BackgroundJobInfo]) {
         let mut live_ids = BTreeSet::new();
         self.jobs = infos
@@ -496,8 +497,8 @@ impl JobsPanelState {
             })
             .collect();
 
-        self.cancel_requested_ids
-            .retain(|id| live_ids.contains(id) || self.cancel_tokens.contains_key(id));
+        self.cancel_tokens.retain(|id, _| live_ids.contains(id));
+        self.cancel_requested_ids.retain(|id| live_ids.contains(id));
 
         if let Some(PanelSelection::Job(selected_id)) = self.selected
             && !live_ids.contains(&selected_id)
@@ -540,12 +541,21 @@ impl JobsPanelState {
 
     /// Performs full SHA-256 verification of `index` against `project_root` and
     /// updates every artifact row with the verified status.
+    ///
+    /// Clears stale artifact rows (and any artifact selection) if verification fails.
     pub fn verify_artifacts(
         &mut self,
         index: &ArtifactIndex,
         project_root: &Path,
     ) -> Result<ArtifactReport, String> {
-        let report = index.verify(project_root)?;
+        let report = match index.verify(project_root) {
+            Ok(report) => report,
+            Err(error) => {
+                self.install_artifact_rows(Vec::new());
+                self.last_status = Some(format!("artifact verification failed: {error}"));
+                return Err(error);
+            }
+        };
         let issues: BTreeMap<&str, &ArtifactProblem> = report
             .issues
             .iter()
@@ -594,23 +604,23 @@ impl JobsPanelState {
     ) {
         self.refresh_jobs(pool);
         self.refresh_artifacts(index, project_root);
-        let jobs = self.jobs_summary();
-        let artifacts = self.artifacts_summary();
-        self.last_status = Some(format!(
-            "{} jobs ({} running), {} artifacts ({} missing)",
-            jobs.total, jobs.running, artifacts.total, artifacts.missing
-        ));
+        self.set_combined_status();
     }
 
     /// Refreshes both jobs and artifacts directly from `app`.
+    ///
+    /// Jobs are refreshed before loading the artifact index so an invalid
+    /// artifact index does not skip job refresh.
     pub fn refresh_from_app(&mut self, app: &DesktopStudioApp) -> Result<(), String> {
+        self.refresh_jobs(&app.bg_pool);
         let index = app.artifact_index()?;
         let root: Option<PathBuf> = app.project_path().map(|p| {
             p.parent()
                 .filter(|parent| !parent.as_os_str().is_empty())
                 .map_or_else(|| PathBuf::from("."), Path::to_path_buf)
         });
-        self.refresh(&app.bg_pool, &index, root.as_deref());
+        self.refresh_artifacts(&index, root.as_deref());
+        self.set_combined_status();
         Ok(())
     }
 
@@ -708,7 +718,20 @@ impl JobsPanelState {
         }
     }
 
+    fn set_combined_status(&mut self) {
+        let jobs = self.jobs_summary();
+        let artifacts = self.artifacts_summary();
+        self.last_status = Some(format!(
+            "{} jobs ({} running), {} artifacts ({} missing)",
+            jobs.total, jobs.running, artifacts.total, artifacts.missing
+        ));
+    }
+
     fn cancel_job_inner(&mut self, job_id: u64, pool: Option<&BackgroundComputePool>) -> bool {
+        if let Some(p) = pool {
+            self.refresh_jobs(p);
+        }
+
         if let Some(row) = self.jobs.iter().find(|r| r.job_id == job_id)
             && row.status.is_terminal()
         {
@@ -734,16 +757,29 @@ impl JobsPanelState {
             return false;
         }
 
+        let pool_cancelled = if let Some(p) = pool {
+            if !p.request_cancel(job_id) {
+                self.refresh_jobs(p);
+                self.last_status = match self.job(job_id) {
+                    Some(row) if row.status.is_terminal() => {
+                        Some(format!("job #{job_id} already {}", row.status.as_str()))
+                    }
+                    Some(_) => Some(format!("job #{job_id} cannot be cancelled")),
+                    None => Some(format!("job #{job_id} not found")),
+                };
+                return false;
+            }
+            true
+        } else {
+            false
+        };
+
         let token_cancelled = self
             .cancel_tokens
             .get(&job_id)
             .is_some_and(JobCancelToken::cancel);
-        let pool_cancelled = pool.is_some_and(|p| p.request_cancel(job_id));
 
         if !token_cancelled && !pool_cancelled {
-            if let Some(p) = pool {
-                self.refresh_jobs(p);
-            }
             self.last_status = if self.job(job_id).is_some() {
                 Some(format!("job #{job_id} cannot be cancelled"))
             } else {
@@ -792,16 +828,25 @@ fn classify_job_status(info: &BackgroundJobInfo) -> JobStatus {
 }
 
 fn is_cancelled_summary(summary: &str) -> bool {
-    let trimmed = summary.trim();
-    let stripped = trimmed
-        .strip_prefix("error: ")
-        .or_else(|| trimmed.strip_prefix("ERROR: "))
-        .unwrap_or(trimmed);
-    let lower = stripped.to_ascii_lowercase();
-    lower == "cancelled"
-        || lower == "canceled"
-        || lower.starts_with("cancelled:")
-        || lower.starts_with("canceled:")
+    let trimmed = summary.trim().to_ascii_lowercase();
+    let stripped = trimmed.strip_prefix("error: ").unwrap_or(&trimmed);
+    const EXACT_FORMS: &[&str] = &[
+        "cancelled",
+        "canceled",
+        "export cancelled",
+        "export canceled",
+        "job cancelled",
+        "job canceled",
+        "bridge job cancelled before commit",
+        "model command cancelled",
+    ];
+    EXACT_FORMS.contains(&stripped)
+        || stripped.starts_with("cancelled:")
+        || stripped.starts_with("canceled:")
+        || stripped.starts_with("export cancelled:")
+        || stripped.starts_with("export canceled:")
+        || stripped.starts_with("job cancelled:")
+        || stripped.starts_with("job canceled:")
 }
 
 fn artifact_kind(path: &str) -> String {

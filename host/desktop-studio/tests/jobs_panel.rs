@@ -16,7 +16,7 @@ use desktop_studio::jobs_panel::{
     ArtifactDiskStatus, JobCancelToken, JobRow, JobStatus, JobsPanelState, JobsPanelTab,
     PanelSelection,
 };
-use desktop_studio::project_docs::artifact_index::{ArtifactIndex, ArtifactRecord};
+use desktop_studio::project_docs::artifact_index::{self, ArtifactIndex, ArtifactRecord};
 use editor_shell::viewport_state::BackgroundJobInfo;
 use foundation::sha256::sha256_hex;
 
@@ -534,4 +534,189 @@ fn refresh_from_app_reads_bg_pool_and_saved_artifact_index() {
     assert_eq!(panel.artifacts_summary().present, 1);
     assert_eq!(panel.artifacts_summary().missing, 1);
     assert!(panel.last_status().unwrap().contains("1 missing"));
+}
+
+#[test]
+fn classifies_cancellation_variants_without_false_positives() {
+    let cancelled_summaries = [
+        "cancelled",
+        "canceled",
+        "error: cancelled",
+        "error: canceled",
+        "ERROR: cancelled",
+        "cancelled: pool dropped",
+        "canceled: shutdown",
+        "export cancelled",
+        "export canceled",
+        "error: export cancelled",
+        "error: export canceled",
+        "ERROR: Export Cancelled",
+        "export cancelled: user abort",
+        "export canceled: stage 2",
+        "job cancelled",
+        "job canceled",
+        "job cancelled: timeout",
+        "job canceled: timeout",
+        "bridge job cancelled before commit",
+        "model command cancelled",
+    ];
+    let failed_summaries = [
+        "error: failed to cancel export",
+        "cannot cancel job",
+        "error: disk full while cancelling",
+        "cancellation token poisoned",
+        "export failed: user tried to cancel",
+        "error: export cancelled_flag unexpected",
+    ];
+
+    let mut infos = Vec::new();
+    let mut next_id = 1_u64;
+    for summary in cancelled_summaries {
+        infos.push(make_info(next_id, "cancel-case", 1.0, true, false, summary));
+        next_id += 1;
+    }
+    let first_failed_id = next_id;
+    for summary in failed_summaries {
+        infos.push(make_info(next_id, "fail-case", 1.0, true, false, summary));
+        next_id += 1;
+    }
+
+    let mut panel = JobsPanelState::new();
+    panel.refresh_jobs_from_infos(&infos);
+
+    for (idx, summary) in cancelled_summaries.iter().enumerate() {
+        let id = idx as u64 + 1;
+        assert_eq!(
+            panel.job(id).unwrap().status,
+            JobStatus::Cancelled,
+            "expected Cancelled for summary {summary:?}"
+        );
+    }
+    for (idx, summary) in failed_summaries.iter().enumerate() {
+        let id = first_failed_id + idx as u64;
+        assert_eq!(
+            panel.job(id).unwrap().status,
+            JobStatus::Failed((*summary).to_string()),
+            "expected Failed for summary {summary:?}"
+        );
+    }
+}
+
+#[test]
+fn cancel_job_in_pool_rejects_job_that_finished_after_last_refresh() {
+    let mut pool = BackgroundComputePool::with_max_concurrent(1);
+    let started = Arc::new(Barrier::new(2));
+    let started_worker = Arc::clone(&started);
+    let release = Arc::new(AtomicBool::new(false));
+    let release_worker = Arc::clone(&release);
+
+    let job_id = pool
+        .spawn_job("finishes-before-cancel", move |_ctx| {
+            started_worker.wait();
+            while !release_worker.load(Ordering::SeqCst) {
+                thread::sleep(Duration::from_millis(2));
+            }
+            Ok("done".to_string())
+        })
+        .expect("spawn job");
+
+    started.wait();
+
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_cb = Arc::clone(&hits);
+    let token = JobCancelToken::new(move || {
+        hits_cb.fetch_add(1, Ordering::SeqCst);
+    });
+
+    let mut panel = JobsPanelState::new();
+    panel.register_cancel_token(job_id, token.clone());
+    panel.refresh_jobs(&pool);
+    assert_eq!(panel.job(job_id).unwrap().status, JobStatus::Running);
+
+    // Let the job finish without refreshing the panel first.
+    release.store(true, Ordering::SeqCst);
+    wait_until("job completed", || pool.active_count() == 0);
+
+    assert!(!panel.cancel_job_in_pool(job_id, &pool));
+    assert_eq!(hits.load(Ordering::SeqCst), 0);
+    assert!(!token.is_cancelled());
+    let row = panel.job(job_id).expect("refreshed job row");
+    assert_eq!(row.status, JobStatus::Completed);
+    assert!(!row.cancel_requested);
+    assert_eq!(
+        panel.last_status(),
+        Some(format!("job #{job_id} already Completed").as_str())
+    );
+    assert!(panel.unregister_cancel_token(job_id).is_none());
+}
+
+#[test]
+fn refresh_jobs_prunes_orphaned_cancel_tokens() {
+    let mut panel = JobsPanelState::new();
+    let live_token = JobCancelToken::new(|| {});
+    let orphan_active_token = JobCancelToken::new(|| {});
+    let orphan_cancelled_token = JobCancelToken::new(|| {});
+    assert!(orphan_cancelled_token.cancel());
+
+    panel.register_cancel_token(1, live_token);
+    panel.register_cancel_token(2, orphan_active_token);
+    panel.register_cancel_token(3, orphan_cancelled_token);
+
+    // Refresh contains only job 1; tokens for jobs 2 and 3 must be pruned.
+    panel.refresh_jobs_from_infos(&[make_info(1, "live", 0.5, false, false, "running")]);
+    assert!(panel.unregister_cancel_token(2).is_none());
+    assert!(panel.unregister_cancel_token(3).is_none());
+    assert!(panel.unregister_cancel_token(1).is_some());
+
+    // If job 3's ID later reappears, stale cancel_requested state must not linger.
+    panel.refresh_jobs_from_infos(&[make_info(3, "reused", 0.1, false, false, "starting")]);
+    assert!(!panel.job(3).unwrap().cancel_requested);
+}
+
+#[test]
+fn verify_artifacts_clears_stale_rows_on_error() {
+    let dir = test_dir("jobs-panel-verify-error");
+    let file = dir.join("exports/mesh.glb");
+    fs::create_dir_all(file.parent().unwrap()).unwrap();
+    fs::write(&file, b"mesh-data").unwrap();
+
+    let mut index = ArtifactIndex::new();
+    index
+        .insert_file(&dir, "asset://mesh", "exports/mesh.glb")
+        .unwrap();
+
+    let mut panel = JobsPanelState::new();
+    panel.refresh_artifacts(&index, Some(&dir));
+    assert_eq!(
+        panel.artifact("asset://mesh").unwrap().status,
+        ArtifactDiskStatus::Present
+    );
+    assert!(panel.select_artifact("asset://mesh"));
+
+    let missing_root = dir.join("project-gone");
+    assert!(panel.verify_artifacts(&index, &missing_root).is_err());
+    assert!(panel.artifacts().is_empty());
+    assert!(panel.selected().is_none());
+    assert!(
+        panel
+            .last_status()
+            .is_some_and(|s| s.contains("artifact verification failed"))
+    );
+}
+
+#[test]
+fn refresh_from_app_refreshes_jobs_even_when_artifact_index_is_invalid() {
+    let mut app = DesktopStudioApp::new_cpu_preview();
+    app.set_project_doc(artifact_index::DOC_KEY, "{not-valid-json".to_string())
+        .unwrap();
+
+    let job_id = app
+        .bg_pool
+        .spawn_job("survives-bad-index", |_ctx| Ok("ok".to_string()))
+        .unwrap();
+    wait_until("app job done", || app.bg_pool.active_count() == 0);
+
+    let mut panel = JobsPanelState::new();
+    assert!(panel.refresh_from_app(&app).is_err());
+    assert_eq!(panel.job(job_id).unwrap().status, JobStatus::Completed);
 }
