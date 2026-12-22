@@ -2,6 +2,7 @@
 
 pub mod agent_model_bridge;
 pub mod agent_stdio;
+pub mod agent_studio_tools;
 pub mod asset_gen;
 pub mod asset_lineage_bridge;
 pub mod asset_live_sync;
@@ -12,6 +13,7 @@ pub mod cad_assembly_bom_bridge;
 pub mod cad_sketch_cam;
 pub mod cad_workspace;
 pub mod capability_pipeline;
+pub mod command_palette;
 pub mod compositing;
 pub mod control_sim_bridge;
 pub mod crash_agent;
@@ -39,6 +41,7 @@ pub mod graph_kinds_host;
 pub mod habit_editor;
 mod iw5_script;
 mod iw6_script;
+pub mod jobs_panel;
 pub mod live_viewport;
 pub mod lookdev_turntable;
 mod material_graph;
@@ -54,6 +57,7 @@ pub mod model_agent;
 mod model_editor;
 pub mod modes_ui;
 pub mod motor_panel;
+pub mod path_requests;
 pub mod pbr_texture_bridge;
 pub mod sim_notebook;
 pub mod sim_suite_panel;
@@ -68,6 +72,7 @@ pub mod reflect_inspector;
 pub mod sculpt;
 pub mod session;
 pub mod sim_field_bridge;
+pub mod shell_appearance;
 pub mod shell_context;
 pub mod studio_audio;
 pub mod studio_shell;
@@ -363,6 +368,10 @@ pub struct DesktopStudioApp {
     gpu_rgba_scratch: Vec<u8>,
     framebuffer: StudioFramebuffer,
     corrupt_mode: bool,
+    pub command_palette: command_palette::CommandPaletteState,
+    pub jobs_panel: jobs_panel::JobsPanelState,
+    pub path_requests: path_requests::PathRequestState,
+    pub shell_appearance: shell_appearance::ShellAppearanceState,
 }
 
 impl Default for DesktopStudioApp {
@@ -447,6 +456,10 @@ impl DesktopStudioApp {
         };
 
         let mut app = Self {
+            command_palette: Default::default(),
+            jobs_panel: Default::default(),
+            path_requests: Default::default(),
+            shell_appearance: Default::default(),
             debug: None,
             workspace: StudioWorkspace::new(initial_mode),
             active_studio: initial,
