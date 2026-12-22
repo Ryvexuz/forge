@@ -10,8 +10,10 @@ use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::io::{Read as _, Write as _};
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use asset_db::{AssetDb, AssetKind};
 use audio_device::backend::{Inventory, enumerate_devices};
@@ -22,6 +24,8 @@ use audio_dsp::sink::NullSink;
 use daw::MidiClip;
 use daw::project::{Bounce, Event, Format, Note, Project, Strip};
 use daw::transport::Transport;
+use mediaio::audio::{AudioBuffer, AudioSampleFormat};
+use mediaio::limits::DecodeLimits;
 use timeline::time::Time;
 
 use crate::{
@@ -37,6 +41,18 @@ pub const DAW_SAMPLE_RATE: u32 = 48_000;
 pub const DEFAULT_BLOCK_FRAMES: usize = 512;
 /// Maximum `.daw` v2 file size accepted from disk (matching `daw::project::storage`).
 const MAX_DAW_V2_BYTES: u64 = 160 * 1024 * 1024;
+/// Longest take a v2 song can hold (10 minutes, matching `daw::project`).
+const MAX_TAKE_FRAMES: usize = 600 * DAW_SAMPLE_RATE as usize;
+/// Largest WAV file read from disk: a full-length 32-bit stereo take plus metadata.
+const MAX_WAV_BYTES: u64 = MAX_TAKE_FRAMES as u64 * 8 + 1024 * 1024;
+/// Frames handed to the audio device per write during song playback (~43 ms).
+const SONG_CHUNK_FRAMES: usize = 2_048;
+/// How often the playback thread refills the device and checks for a stop request.
+const SONG_POLL: Duration = Duration::from_millis(5);
+/// Playback fails when the device accepts no audio for this long.
+const SONG_STALL_TIMEOUT: Duration = Duration::from_secs(5);
+/// Bound on draining the last queued audio after the song end.
+const SONG_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 #[cfg(target_os = "linux")]
 const MAX_DISCOVERY_DEPTH: usize = 8;
 
@@ -77,6 +93,51 @@ pub struct LivePlayReport {
     pub driver: String,
     pub ring_underflows: u64,
     pub clean_continuity: bool,
+}
+
+/// What a WAV import placed on the timeline.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WavImportReport {
+    pub track: String,
+    pub frames: usize,
+    pub source_channels: u16,
+    pub source_format: AudioSampleFormat,
+    /// True when the song was lengthened so the whole take fits.
+    pub extended_song: bool,
+}
+
+/// State of non-blocking song playback.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum SongState {
+    #[default]
+    Idle,
+    /// Rendering the song or opening the audio device on the playback thread.
+    Starting,
+    Playing,
+    /// Reached the song end.
+    Finished,
+    Stopped,
+    /// Rendering or audio output failed, for example without an audio device.
+    Failed(String),
+}
+
+impl SongState {
+    /// True from the start request until the song ends, stops or fails.
+    #[must_use]
+    pub fn is_active(&self) -> bool {
+        matches!(self, Self::Starting | Self::Playing)
+    }
+
+    fn label(&self) -> &'static str {
+        match self {
+            Self::Idle => "idle",
+            Self::Starting => "starting",
+            Self::Playing => "playing",
+            Self::Finished => "finished",
+            Self::Stopped => "stopped",
+            Self::Failed(_) => "failed",
+        }
+    }
 }
 
 /// Summary of WAV stems, master WAV, and optional `.daw` v2 project written to disk.
@@ -149,13 +210,15 @@ pub(super) fn hit(x: i32, y: i32) -> Option<DawAction> {
 
 /// Interactive Audio Studio Live DAW v2 Workspace backed by `daw::Project` (`Format::V2`).
 pub struct DawWorkspace {
-    project: Project,
+    /// Shared with the playback thread only while it renders the song.
+    project: Arc<Project>,
     catalog: BTreeMap<String, DiscoveredClapPlugin>,
     duplicate_plugin_ids: Vec<(String, PathBuf)>,
-    last_bounce: Option<Bounce>,
+    last_bounce: Option<Arc<Bounce>>,
     transport: Option<Transport>,
     transport_block_frames: usize,
     last_live_report: Option<LivePlayReport>,
+    playback: Option<SongPlayback>,
     selected_track: usize,
     master_gain: f64,
     master_mute: bool,
@@ -175,13 +238,14 @@ impl DawWorkspace {
     pub fn with_duration(duration: Time) -> Result<Self, String> {
         let project = Project::new_v2(duration)?;
         Ok(Self {
-            project,
+            project: Arc::new(project),
             catalog: BTreeMap::new(),
             duplicate_plugin_ids: Vec::new(),
             last_bounce: None,
             transport: None,
             transport_block_frames: DEFAULT_BLOCK_FRAMES,
             last_live_report: None,
+            playback: None,
             selected_track: 0,
             master_gain: 1.0,
             master_mute: false,
@@ -243,7 +307,7 @@ impl DawWorkspace {
 
     #[must_use]
     pub fn last_bounce(&self) -> Option<&Bounce> {
-        self.last_bounce.as_ref()
+        self.last_bounce.as_deref()
     }
 
     #[must_use]
@@ -272,20 +336,31 @@ impl DawWorkspace {
             .collect()
     }
 
+    /// Mutable project access. A render still running on the playback thread
+    /// keeps its own snapshot, so an edit never waits for it.
+    fn project_mut(&mut self) -> Result<&mut Project, String> {
+        if Arc::get_mut(&mut self.project).is_none() {
+            self.project = Arc::new(Project::load(&self.project.save()?)?);
+        }
+        Arc::get_mut(&mut self.project).ok_or_else(|| "DAW project is busy".into())
+    }
+
+    /// Drops everything rendered from the old song, including live playback of it.
     fn invalidate_render(&mut self) {
+        self.playback = None;
         self.last_bounce = None;
         self.transport = None;
         self.dirty = true;
     }
 
     pub fn set_duration(&mut self, duration: Time) -> Result<(), String> {
-        self.project.set_duration(duration)?;
+        self.project_mut()?.set_duration(duration)?;
         self.invalidate_render();
         Ok(())
     }
 
     pub fn set_master(&mut self, gain: f64, mute: bool) -> Result<(), String> {
-        self.project.set_master(gain, mute)?;
+        self.project_mut()?.set_master(gain, mute)?;
         self.master_gain = gain;
         self.master_mute = mute;
         self.invalidate_render();
@@ -293,7 +368,7 @@ impl DawWorkspace {
     }
 
     pub fn set_strip(&mut self, name: &str, strip: Strip) -> Result<(), String> {
-        self.project.set_strip(name, strip)?;
+        self.project_mut()?.set_strip(name, strip)?;
         self.invalidate_render();
         Ok(())
     }
@@ -305,16 +380,69 @@ impl DawWorkspace {
         start: Time,
         frames: &[[i16; 2]],
     ) -> Result<(), String> {
-        self.project.record(name, start, frames)?;
+        self.project_mut()?.record(name, start, frames)?;
         self.invalidate_render();
         Ok(())
     }
 
-    /// Imports a 48 kHz stereo PCM16 WAV as an audio take.
-    pub fn import_wav_take(&mut self, name: &str, start: Time, wav: &[u8]) -> Result<(), String> {
-        self.project.import(name, start, wav)?;
+    /// Imports a 48 kHz mono or stereo WAV (8/16/24/32-bit PCM or 32-bit float)
+    /// as an audio take. Mono plays on both channels, and samples are stored as
+    /// PCM16, with float peaks past full scale clipped. The song is lengthened
+    /// when the take runs past its end. A failed import changes nothing.
+    pub fn import_wav_take(
+        &mut self,
+        name: &str,
+        start: Time,
+        wav: &[u8],
+    ) -> Result<WavImportReport, String> {
+        let decoded = mediaio::wav::decode_wav(wav, &DecodeLimits::standard_4k())
+            .map_err(|e| e.to_string())?;
+        let frames = wav_take_frames(&decoded)?;
+        if self.project.strips().any(|(track, _)| track == name) {
+            return Err(format!("a track named '{name}' already exists"));
+        }
+        let end = start
+            .to_samples(i64::from(DAW_SAMPLE_RATE))
+            .ok()
+            .and_then(|at| at.checked_add(frames.len() as i64))
+            .ok_or("invalid take start time")?;
+        let end = samples_to_time(end)?;
+        let old_duration = self.project.duration();
+        let extended_song = end.0 > old_duration.0;
+        let pcm16 =
+            mediaio::wav::encode_pcm16_stereo_wav_bytes(DAW_SAMPLE_RATE, frames.as_flattened());
+        let project = self.project_mut()?;
+        if extended_song {
+            project
+                .set_duration(end)
+                .map_err(|e| format!("take does not fit in the song: {e}"))?;
+        }
+        if let Err(e) = project.import(name, start, &pcm16) {
+            if extended_song {
+                project.set_duration(old_duration)?;
+            }
+            return Err(e);
+        }
         self.invalidate_render();
-        Ok(())
+        Ok(WavImportReport {
+            track: name.to_string(),
+            frames: frames.len(),
+            source_channels: decoded.channels,
+            source_format: decoded.format,
+            extended_song,
+        })
+    }
+
+    /// Imports the WAV file at `path`. See [`Self::import_wav_take`].
+    pub fn import_wav_file(
+        &mut self,
+        name: &str,
+        start: Time,
+        path: &Path,
+    ) -> Result<WavImportReport, String> {
+        let bytes = read_wav_file(path)?;
+        self.import_wav_take(name, start, &bytes)
+            .map_err(|e| format!("cannot import WAV {}: {e}", path.display()))
     }
 
     /// Places and trims an existing audio take on the timeline.
@@ -325,14 +453,14 @@ impl DawWorkspace {
         source_in: Time,
         length: Time,
     ) -> Result<(), String> {
-        self.project.place(name, start, source_in, length)?;
+        self.project_mut()?.place(name, start, source_in, length)?;
         self.invalidate_render();
         Ok(())
     }
 
     /// Punches stereo PCM16 frames into an existing audio take.
     pub fn punch_take(&mut self, name: &str, at: Time, frames: &[[i16; 2]]) -> Result<(), String> {
-        self.project.punch(name, at, frames)?;
+        self.project_mut()?.punch(name, at, frames)?;
         self.invalidate_render();
         Ok(())
     }
@@ -347,7 +475,7 @@ impl DawWorkspace {
     ) -> Result<usize, String> {
         let notes = midi_clip_to_project_notes(clip, bpm)?;
         let count = notes.len();
-        self.project.add_midi(track_name, notes)?;
+        self.project_mut()?.add_midi(track_name, notes)?;
         self.invalidate_render();
         Ok(count)
     }
@@ -361,21 +489,21 @@ impl DawWorkspace {
     ) -> Result<usize, String> {
         let notes = midi_clip_to_project_notes(clip, bpm)?;
         let count = notes.len();
-        self.project.set_notes(track_name, notes)?;
+        self.project_mut()?.set_notes(track_name, notes)?;
         self.invalidate_render();
         Ok(count)
     }
 
     /// Adds a MIDI track with sample-exact [`daw::project::Note`] events.
     pub fn add_midi_notes(&mut self, track_name: &str, notes: Vec<Note>) -> Result<(), String> {
-        self.project.add_midi(track_name, notes)?;
+        self.project_mut()?.add_midi(track_name, notes)?;
         self.invalidate_render();
         Ok(())
     }
 
     /// Replaces a MIDI track's sample-exact [`daw::project::Note`] events.
     pub fn set_midi_notes(&mut self, track_name: &str, notes: Vec<Note>) -> Result<(), String> {
-        self.project.set_notes(track_name, notes)?;
+        self.project_mut()?.set_notes(track_name, notes)?;
         self.invalidate_render();
         Ok(())
     }
@@ -400,9 +528,10 @@ impl DawWorkspace {
         &mut self,
         search_dirs: &[PathBuf],
     ) -> Vec<DiscoveredClapPlugin> {
-        let mut candidates = discover_clap_plugins_in(search_dirs);
+        let candidates = discover_clap_plugins_in(search_dirs);
         #[cfg(target_os = "linux")]
-        {
+        let candidates = {
+            let mut candidates = candidates;
             let mut seen_canon: HashSet<PathBuf> = candidates
                 .iter()
                 .filter_map(|p| fs::canonicalize(p).ok())
@@ -418,7 +547,8 @@ impl DawWorkspace {
                 );
             }
             candidates.sort();
-        }
+            candidates
+        };
         self.probe_and_register_candidates(&candidates)
     }
 
@@ -504,35 +634,47 @@ impl DawWorkspace {
                 .set_param_value(param_id, value)
                 .map_err(|e| e.to_string())?;
         }
-        self.project.push_insert(track_name, instance, events)?;
+        self.project_mut()?
+            .push_insert(track_name, instance, events)?;
         self.invalidate_render();
         Ok(())
     }
 
     /// Detaches all CLAP inserts from the project.
     pub fn detach_inserts(&mut self) {
-        self.project.detach();
-        self.invalidate_render();
+        self.playback = None;
+        // Snapshotting a valid in-memory project only fails past the save size
+        // limit. The inserts then stay attached rather than being half removed.
+        if let Ok(project) = self.project_mut() {
+            project.detach();
+            self.invalidate_render();
+        }
     }
 
     /// Instantiates fresh CLAP instances in `Project::inserts()` order and bounces
     /// all stems + master WAV.
     pub fn bounce(&mut self) -> Result<&Bounce, String> {
-        let mut instances = Vec::new();
-        for (_track, plugin_id) in self.project.inserts() {
-            let entry = self.catalog.get(plugin_id).ok_or_else(|| {
-                format!(
-                    "missing discovered CLAP plugin '{plugin_id}' required to bounce this project"
-                )
-            })?;
-            let inst = ClapPluginInstance::load(&entry.path).map_err(|e| e.to_string())?;
-            instances.push(inst);
-        }
-        let bounce = self.project.bounce_chain(instances)?;
+        let bounce = render_song(&self.project, &self.insert_paths()?)?;
         let transport = Transport::from_bounce(&bounce, self.transport_block_frames)?;
-        self.last_bounce = Some(bounce);
         self.transport = Some(transport);
-        Ok(self.last_bounce.as_ref().expect("bounce stored"))
+        Ok(self.last_bounce.insert(Arc::new(bounce)))
+    }
+
+    /// Plugin binaries for every insert, in `Project::inserts()` order.
+    fn insert_paths(&self) -> Result<Vec<PathBuf>, String> {
+        self.project
+            .inserts()
+            .map(|(_track, plugin_id)| {
+                self.catalog
+                    .get(plugin_id)
+                    .map(|entry| entry.path.clone())
+                    .ok_or_else(|| {
+                        format!(
+                            "missing discovered CLAP plugin '{plugin_id}' required to bounce this project"
+                        )
+                    })
+            })
+            .collect()
     }
 
     /// Publishes the latest bounced master WAV (bouncing first if needed) into `AssetDb`.
@@ -604,6 +746,7 @@ impl DawWorkspace {
         if block_frames == 0 {
             return Err("block_frames must be > 0".into());
         }
+        self.poll_playback();
         if self.last_bounce.is_none() {
             let _ = self.bounce()?;
         }
@@ -620,16 +763,93 @@ impl DawWorkspace {
         Ok(self.transport.as_mut().expect("transport initialized"))
     }
 
-    /// Moves the transport playhead to `at`.
+    /// Moves the transport playhead to `at`. A playing song continues from there.
     pub fn seek(&mut self, at: Time) -> Result<(), String> {
         let block = self.transport_block_frames;
-        let transport = self.ensure_transport(block)?;
-        transport.seek(at)
+        self.ensure_transport(block)?.seek(at)?;
+        if self.is_song_playing() {
+            self.play_song()?;
+        }
+        Ok(())
     }
 
-    /// Current playhead position (zero before first bounce/seek).
+    /// Starts playing the song from the playhead to its end and returns at once.
+    ///
+    /// A playback thread renders the song if needed, opens the default output
+    /// (SDL on Linux, [`crate::studio_audio::StudioAudioOut`] elsewhere) and
+    /// streams to it. Later failures, such as a missing audio device, are
+    /// reported by [`Self::song_state`]. Playing again restarts the song, and
+    /// any edit to the song stops it.
+    pub fn play_song(&mut self) -> Result<(), String> {
+        self.stop_song();
+        if self.project.strips().next().is_none() {
+            return Err("nothing to play: add an audio take or MIDI clip first".into());
+        }
+        let source = match &self.last_bounce {
+            Some(bounce) => SongSource::Bounced(Arc::clone(bounce)),
+            None => SongSource::Render(Arc::clone(&self.project), self.insert_paths()?),
+        };
+        let start = self.transport.as_ref().map_or(Time(0), Transport::position);
+        let start = if start.0 >= self.project.duration().0 {
+            Time(0)
+        } else {
+            start
+        };
+        let start_frame = start
+            .to_samples(i64::from(DAW_SAMPLE_RATE))
+            .ok()
+            .and_then(|n| usize::try_from(n).ok())
+            .ok_or("invalid playhead position")?;
+        self.playback = Some(SongPlayback::spawn(source, start_frame)?);
+        Ok(())
+    }
+
+    /// Stops song playback and releases the audio device. Returns whether the
+    /// song was playing. The playhead returns to where playback started.
+    pub fn stop_song(&mut self) -> bool {
+        let stopped = self.playback.as_mut().is_some_and(SongPlayback::stop);
+        self.poll_playback();
+        stopped
+    }
+
+    /// State of the current or most recent song playback.
+    #[must_use]
+    pub fn song_state(&self) -> SongState {
+        self.playback
+            .as_ref()
+            .map_or(SongState::Idle, SongPlayback::state)
+    }
+
+    /// True while the song is starting or playing.
+    #[must_use]
+    pub fn is_song_playing(&self) -> bool {
+        self.song_state().is_active()
+    }
+
+    /// Collects the render and the report produced by the playback thread.
+    fn poll_playback(&mut self) {
+        let Some(playback) = &self.playback else {
+            return;
+        };
+        let mut progress = playback.shared.progress();
+        if let Some(bounce) = progress.bounce.take() {
+            self.last_bounce = Some(bounce);
+        }
+        if let Some(report) = progress.report.take() {
+            self.last_live_report = Some(report);
+        }
+    }
+
+    /// Current playhead position: live while the song plays, otherwise the
+    /// transport position (zero before first bounce/seek).
     #[must_use]
     pub fn playhead_position(&self) -> Time {
+        if let Some(playback) = &self.playback
+            && playback.state() == SongState::Playing
+            && let Ok(at) = samples_to_time(playback.shared.progress().frame as i64)
+        {
+            return at;
+        }
         self.transport.as_ref().map_or(Time(0), Transport::position)
     }
 
@@ -663,6 +883,7 @@ impl DawWorkspace {
         block_frames: usize,
     ) -> Result<LivePlayReport, String> {
         use audio_dsp::sink::DeviceSink;
+        self.stop_song();
         let transport = self.ensure_transport(block_frames)?;
         let mut sink = DeviceSink::open_default(DAW_SAMPLE_RATE, 2, block_frames)
             .map_err(|e| e.to_string())?;
@@ -704,6 +925,7 @@ impl DawWorkspace {
         use audio_device::backend::Capture;
         use audio_dsp::sink::DeviceSink;
 
+        self.stop_song();
         let transport = self.ensure_transport(block_frames)?;
         transport.seek(at)?;
         let mut sink = DeviceSink::open_default(DAW_SAMPLE_RATE, 2, block_frames)
@@ -715,7 +937,7 @@ impl DawWorkspace {
         let (report, pcm) = transport.record(&mut sink, &mut capture, frames, timeout)?;
         let cap_ev = capture.finish()?;
         let play_ev = sink.finish().map_err(|e| e.to_string())?;
-        self.project.record(take_name, at, &pcm)?;
+        self.project_mut()?.record(take_name, at, &pcm)?;
         self.invalidate_render();
         let summary = LivePlayReport {
             blocks: report.blocks,
@@ -752,7 +974,8 @@ impl DawWorkspace {
     pub fn load_daw_bytes(&mut self, bytes: &[u8]) -> Result<Format, String> {
         let project = Project::load(bytes)?;
         let fmt = project.format();
-        self.project = project;
+        self.playback = None;
+        self.project = Arc::new(project);
         self.last_bounce = None;
         self.transport = None;
         self.selected_track = 0;
@@ -873,7 +1096,13 @@ impl DawWorkspace {
         draw_button(fb, BTN_SCAN_CLAP, "SCAN CLAP", gold, false);
         draw_button(fb, BTN_NEXT_TRK, "NEXT TRACK", mint, false);
         draw_button(fb, BTN_BOUNCE, "BOUNCE WAV", mint, true);
-        draw_button(fb, BTN_PLAY_LIVE, "PLAY LIVE", cyan, true);
+        let song = self.song_state();
+        let play_label = if song.is_active() {
+            "STOP"
+        } else {
+            "PLAY LIVE"
+        };
+        draw_button(fb, BTN_PLAY_LIVE, play_label, cyan, true);
         draw_button(fb, BTN_PLAY_NULL, "PLAY OFFLINE", muted, false);
         draw_button(
             fb,
@@ -888,7 +1117,35 @@ impl DawWorkspace {
         );
         draw_button(fb, BTN_CLOSE, "BACK TO PATTERN", ink, false);
 
-        if let Some(ref rep) = self.last_live_report {
+        // The playback thread's newest report waits in `shared` until the next poll.
+        let newest = self
+            .playback
+            .as_ref()
+            .and_then(|p| p.shared.progress().report.clone());
+        if song == SongState::Starting {
+            fb.draw_text(32, 422, 1, "Transport: starting song", cyan);
+        } else if song == SongState::Playing {
+            let at_s = self.playhead_position().0 as f64 / timeline::time::TICKS_PER_SECOND as f64;
+            fb.draw_text(
+                32,
+                422,
+                1,
+                &format!("Transport: playing {at_s:.1} / {dur_s:.1} s"),
+                cyan,
+            );
+        } else if let SongState::Failed(error) = &song {
+            fb.draw_text(32, 422, 1, "Transport: playback failed", gold);
+            fb.draw_text(
+                354,
+                634,
+                1,
+                &format!("Playback failed: {error}")
+                    .chars()
+                    .take(136)
+                    .collect::<String>(),
+                gold,
+            );
+        } else if let Some(rep) = newest.as_ref().or(self.last_live_report.as_ref()) {
             fb.draw_text(
                 32,
                 422,
@@ -1002,6 +1259,433 @@ impl DawWorkspace {
             },
         );
     }
+}
+
+/// Loads fresh plugin instances and renders every stem plus the master.
+fn render_song(project: &Project, insert_paths: &[PathBuf]) -> Result<Bounce, String> {
+    let instances = insert_paths
+        .iter()
+        .map(|path| ClapPluginInstance::load(path).map_err(|e| e.to_string()))
+        .collect::<Result<Vec<_>, _>>()?;
+    project.bounce_chain(instances)
+}
+
+/// Reads a regular file of bounded size.
+fn read_wav_file(path: &Path) -> Result<Vec<u8>, String> {
+    let fail = |e: std::io::Error| format!("cannot read WAV {}: {e}", path.display());
+    let too_large = || {
+        format!(
+            "WAV {} exceeds the {} MiB import limit",
+            path.display(),
+            MAX_WAV_BYTES / (1024 * 1024)
+        )
+    };
+    let meta = fs::metadata(path).map_err(fail)?;
+    if !meta.is_file() {
+        return Err(format!("WAV path {} is not a file", path.display()));
+    }
+    if meta.len() > MAX_WAV_BYTES {
+        return Err(too_large());
+    }
+    let mut bytes = Vec::new();
+    fs::File::open(path)
+        .and_then(|file| file.take(MAX_WAV_BYTES + 1).read_to_end(&mut bytes))
+        .map_err(fail)?;
+    if bytes.len() as u64 > MAX_WAV_BYTES {
+        return Err(too_large());
+    }
+    Ok(bytes)
+}
+
+/// Converts decoded WAV audio to the project's stereo PCM16 frames.
+fn wav_take_frames(wav: &AudioBuffer) -> Result<Vec<[i16; 2]>, String> {
+    if wav.sample_rate != DAW_SAMPLE_RATE {
+        return Err(format!(
+            "unsupported sample rate {} Hz (convert the file to {DAW_SAMPLE_RATE} Hz)",
+            wav.sample_rate
+        ));
+    }
+    let channels = usize::from(wav.channels);
+    if !(1..=2).contains(&channels) {
+        return Err(format!(
+            "unsupported channel count {channels} (expected mono or stereo)"
+        ));
+    }
+    let width = wav.format.bytes_per_sample();
+    let count = wav.data.len() / (width * channels);
+    if count == 0 {
+        return Err("the file contains no audio".into());
+    }
+    if count > MAX_TAKE_FRAMES {
+        return Err("the audio is longer than the 10 minute song limit".into());
+    }
+    wav.data
+        .chunks_exact(width * channels)
+        .map(|frame| {
+            let left = sample_to_pcm16(wav.format, &frame[..width])?;
+            let right = if channels == 2 {
+                sample_to_pcm16(wav.format, &frame[width..])?
+            } else {
+                left
+            };
+            Ok([left, right])
+        })
+        .collect()
+}
+
+/// Converts one little-endian sample to PCM16, rounding to nearest.
+fn sample_to_pcm16(format: AudioSampleFormat, bytes: &[u8]) -> Result<i16, String> {
+    let narrow = |v: i64, shift: u32| ((v + (1 << (shift - 1))) >> shift).min(32_767) as i16;
+    Ok(match (format, bytes) {
+        (AudioSampleFormat::U8, &[a]) => (i16::from(a) - 128) << 8,
+        (AudioSampleFormat::I16, &[a, b]) => i16::from_le_bytes([a, b]),
+        (AudioSampleFormat::I24, &[a, b, c]) => {
+            narrow(i64::from(i32::from_le_bytes([0, a, b, c]) >> 8), 8)
+        }
+        (AudioSampleFormat::I32, &[a, b, c, d]) => {
+            narrow(i64::from(i32::from_le_bytes([a, b, c, d])), 16)
+        }
+        (AudioSampleFormat::F32, &[a, b, c, d]) => {
+            let v = f32::from_le_bytes([a, b, c, d]);
+            if !v.is_finite() {
+                return Err("the file contains non-finite float samples".into());
+            }
+            (f64::from(v) * 32_768.0).round().clamp(-32_768.0, 32_767.0) as i16
+        }
+        _ => return Err("sample size does not match the WAV format".into()),
+    })
+}
+
+/// Default output for song playback. Opened, fed and dropped on one thread.
+#[cfg(target_os = "linux")]
+struct SongOutput {
+    inner: audio_device::backend::Playback,
+    scratch: Vec<f32>,
+}
+
+#[cfg(target_os = "linux")]
+impl SongOutput {
+    /// Four chunks, ~171 ms.
+    const RING_FRAMES: usize = 4 * SONG_CHUNK_FRAMES;
+
+    fn open() -> Result<Self, String> {
+        let mut cfg = audio_device::config::default_profile().map_err(|e| e.to_string())?;
+        cfg.sample_rate = DAW_SAMPLE_RATE;
+        cfg.channels = 2;
+        cfg.ring_capacity_frames = Self::RING_FRAMES;
+        Ok(Self {
+            inner: audio_device::backend::Playback::open(&cfg)?,
+            scratch: Vec::new(),
+        })
+    }
+
+    /// Queues `frames`, or returns `false` while the device queue is full.
+    fn try_write(&mut self, frames: &[[i16; 2]]) -> Result<bool, String> {
+        if self.inner.is_device_lost() {
+            return Err("the audio device was lost".into());
+        }
+        if self.inner.writable_frames() < frames.len() {
+            return Ok(false);
+        }
+        self.scratch.clear();
+        self.scratch.extend(
+            frames
+                .as_flattened()
+                .iter()
+                .map(|&v| f32::from(v) / 32_768.0),
+        );
+        self.inner.write_paused(&self.scratch)?;
+        Ok(true)
+    }
+
+    /// Starts the device once the first chunks are queued.
+    fn start(&mut self) -> Result<(), String> {
+        self.inner.start()
+    }
+
+    fn played_frames(&self) -> u64 {
+        self.inner.frames_written()
+    }
+
+    fn driver(&self) -> String {
+        "sdl3".into()
+    }
+
+    fn underflows(&self) -> u64 {
+        self.inner.underflows()
+    }
+
+    /// Plays out the queue, then returns the driver name and underflow count.
+    fn finish(self) -> Result<(String, u64), String> {
+        let evidence = self.inner.finish(SONG_DRAIN_TIMEOUT)?;
+        Ok((evidence.driver, evidence.ring_underflows))
+    }
+}
+
+/// Default output for song playback. Opened, fed and dropped on one thread.
+#[cfg(not(target_os = "linux"))]
+struct SongOutput {
+    inner: crate::studio_audio::StudioAudioOut,
+    started: Option<Instant>,
+}
+
+#[cfg(not(target_os = "linux"))]
+impl SongOutput {
+    /// `StudioAudioOut` queues up to four writes and refuses more until one finishes.
+    const QUEUED_WRITES: usize = 4;
+
+    fn open() -> Result<Self, String> {
+        let inner = crate::studio_audio::StudioAudioOut::try_open(DAW_SAMPLE_RATE, 2)?;
+        if !inner.is_active() {
+            return Err("this platform has no audio output backend".into());
+        }
+        Ok(Self {
+            inner,
+            started: None,
+        })
+    }
+
+    /// Queues `frames`, or returns `false` while the device queue is full.
+    fn try_write(&mut self, frames: &[[i16; 2]]) -> Result<bool, String> {
+        let queued = self.inner.write_pcm16(frames.as_flattened());
+        if queued {
+            self.started.get_or_insert_with(Instant::now);
+        }
+        Ok(queued)
+    }
+
+    /// The first write already started the device.
+    fn start(&mut self) -> Result<(), String> {
+        Ok(())
+    }
+
+    /// Wall-clock estimate, bounded by what the device queue can still hold.
+    fn played_frames(&self) -> u64 {
+        let submitted = self.inner.frames_submitted();
+        let queue = (Self::QUEUED_WRITES * SONG_CHUNK_FRAMES) as u64;
+        let elapsed = self.started.map_or(0.0, |at| at.elapsed().as_secs_f64());
+        ((elapsed * f64::from(DAW_SAMPLE_RATE)) as u64)
+            .clamp(submitted.saturating_sub(queue), submitted)
+    }
+
+    fn driver(&self) -> String {
+        "winmm".into()
+    }
+
+    /// `StudioAudioOut` does not report underflows.
+    fn underflows(&self) -> u64 {
+        0
+    }
+
+    /// Plays out the queue. Once a full queue of silence has been accepted,
+    /// every song chunk ahead of it has left the device.
+    fn finish(mut self) -> Result<(String, u64), String> {
+        let silence = [[0_i16; 2]; SONG_CHUNK_FRAMES];
+        let begun = Instant::now();
+        for _ in 0..Self::QUEUED_WRITES {
+            while !self.try_write(&silence)? {
+                if begun.elapsed() >= SONG_DRAIN_TIMEOUT {
+                    return Err("the audio device did not finish playing".into());
+                }
+                std::thread::sleep(SONG_POLL);
+            }
+        }
+        Ok((self.driver(), self.underflows()))
+    }
+}
+
+/// What the playback thread plays.
+enum SongSource {
+    Bounced(Arc<Bounce>),
+    Render(Arc<Project>, Vec<PathBuf>),
+}
+
+#[derive(Default)]
+struct SongProgress {
+    state: SongState,
+    /// The thread is in an uninterruptible offline render, with no device open.
+    rendering: bool,
+    /// Song frame being played.
+    frame: usize,
+    /// A render made for this playback, for the workspace to keep.
+    bounce: Option<Arc<Bounce>>,
+    report: Option<LivePlayReport>,
+}
+
+#[derive(Default)]
+struct SongShared {
+    stop: AtomicBool,
+    progress: Mutex<SongProgress>,
+}
+
+impl SongShared {
+    fn progress(&self) -> MutexGuard<'_, SongProgress> {
+        self.progress.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn stop_requested(&self) -> bool {
+        self.stop.load(Ordering::Acquire)
+    }
+}
+
+/// Handle to one playback thread. Dropping it stops playback.
+struct SongPlayback {
+    shared: Arc<SongShared>,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl SongPlayback {
+    fn spawn(source: SongSource, start_frame: usize) -> Result<Self, String> {
+        let shared = Arc::new(SongShared::default());
+        *shared.progress() = SongProgress {
+            state: SongState::Starting,
+            rendering: matches!(source, SongSource::Render(..)),
+            frame: start_frame,
+            ..SongProgress::default()
+        };
+        let thread_shared = Arc::clone(&shared);
+        let worker = std::thread::Builder::new()
+            .name("daw-song".into())
+            .spawn(move || {
+                let end = play_song_source(&thread_shared, source, start_frame);
+                let mut progress = thread_shared.progress();
+                progress.state = match end {
+                    Ok(state) => state,
+                    Err(error) => SongState::Failed(error),
+                };
+            })
+            .map_err(|e| format!("cannot start the playback thread: {e}"))?;
+        Ok(Self {
+            shared,
+            worker: Some(worker),
+        })
+    }
+
+    fn state(&self) -> SongState {
+        // Read the thread status first: a finished thread has stored its state.
+        let ended = self.worker.as_ref().is_none_or(JoinHandle::is_finished);
+        let state = self.shared.progress().state.clone();
+        if ended && state.is_active() {
+            return SongState::Failed("the playback thread ended unexpectedly".into());
+        }
+        state
+    }
+
+    /// Returns whether playback was active. The device is closed on return.
+    fn stop(&mut self) -> bool {
+        let active = self.state().is_active();
+        self.shared.stop.store(true, Ordering::Release);
+        // A render cannot be interrupted. Leave it to end by itself: it sees the
+        // stop request before it could open a device.
+        let rendering = {
+            let mut progress = self.shared.progress();
+            if active && progress.rendering {
+                progress.state = SongState::Stopped;
+            }
+            progress.rendering
+        };
+        if let Some(worker) = self.worker.take()
+            && !rendering
+            && worker.join().is_err()
+        {
+            self.shared.progress().state =
+                SongState::Failed("the playback thread ended unexpectedly".into());
+        }
+        active
+    }
+}
+
+impl Drop for SongPlayback {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+fn play_song_source(
+    shared: &SongShared,
+    source: SongSource,
+    start_frame: usize,
+) -> Result<SongState, String> {
+    let bounce = match source {
+        SongSource::Bounced(bounce) => bounce,
+        SongSource::Render(project, insert_paths) => {
+            let rendered = render_song(&project, &insert_paths);
+            drop(project);
+            let mut progress = shared.progress();
+            // `stop` sets its request before taking this lock, so either it is
+            // seen here or `stop` sees `rendering == false` and joins.
+            if shared.stop_requested() {
+                return Ok(SongState::Stopped);
+            }
+            progress.rendering = false;
+            let bounce = Arc::new(rendered?);
+            progress.bounce = Some(Arc::clone(&bounce));
+            bounce
+        }
+    };
+    let (_, pcm) = daw::decode_pcm16_wav(&bounce.master).map_err(|e| e.to_string())?;
+    drop(bounce);
+    let song = pcm
+        .get(start_frame..)
+        .filter(|song| !song.is_empty())
+        .ok_or("the playhead is past the song end")?;
+    if shared.stop_requested() {
+        return Ok(SongState::Stopped);
+    }
+    let output =
+        SongOutput::open().map_err(|e| format!("no audio output device is available: {e}"))?;
+    stream_song(shared, output, song, start_frame)
+}
+
+fn stream_song(
+    shared: &SongShared,
+    mut output: SongOutput,
+    song: &[[i16; 2]],
+    start_frame: usize,
+) -> Result<SongState, String> {
+    let report = |blocks, frames, driver, underflows| LivePlayReport {
+        blocks,
+        frames,
+        xruns: underflows,
+        driver,
+        ring_underflows: underflows,
+        clean_continuity: underflows == 0,
+    };
+    let mut chunks = song.chunks(SONG_CHUNK_FRAMES).peekable();
+    let mut blocks = 0;
+    let mut last_progress = Instant::now();
+    while let Some(&chunk) = chunks.peek() {
+        if shared.stop_requested() {
+            let played = output.played_frames();
+            shared.progress().report =
+                Some(report(blocks, played, output.driver(), output.underflows()));
+            return Ok(SongState::Stopped);
+        }
+        if output.try_write(chunk)? {
+            chunks.next();
+            blocks += 1;
+            last_progress = Instant::now();
+            continue;
+        }
+        // The queue is full, so the device has a cushion to start with.
+        output.start()?;
+        {
+            let mut progress = shared.progress();
+            progress.state = SongState::Playing;
+            progress.frame = start_frame + output.played_frames() as usize;
+        }
+        if last_progress.elapsed() >= SONG_STALL_TIMEOUT {
+            return Err("the audio device stopped accepting audio".into());
+        }
+        std::thread::sleep(SONG_POLL);
+    }
+    output.start()?;
+    shared.progress().state = SongState::Playing;
+    let (driver, underflows) = output.finish()?;
+    let mut progress = shared.progress();
+    progress.frame = start_frame + song.len();
+    progress.report = Some(report(blocks, song.len() as u64, driver, underflows));
+    Ok(SongState::Finished)
 }
 
 fn midi_clip_to_project_notes(clip: &MidiClip, bpm: f64) -> Result<Vec<Note>, String> {
@@ -1161,6 +1845,28 @@ fn write_bytes_atomic_safe(path: &Path, bytes: &[u8], label: &str) -> Result<(),
     Ok(())
 }
 
+/// A valid, unused track name from the file stem (`daw::project` allows 64 bytes).
+fn take_name_for(path: &Path, used: &[String]) -> String {
+    let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+    let mut base = String::new();
+    for c in stem.trim().chars().filter(|c| !c.is_control()) {
+        if base.len() + c.len_utf8() > 56 {
+            break;
+        }
+        base.push(c);
+    }
+    if base.trim().is_empty() {
+        base = "Take".into();
+    }
+    let mut name = base.clone();
+    let mut n = 2;
+    while used.contains(&name) {
+        name = format!("{base}_{n}");
+        n += 1;
+    }
+    name
+}
+
 fn demo_drum_frames(seconds: usize) -> Vec<[i16; 2]> {
     let rate = DAW_SAMPLE_RATE as usize;
     (0..seconds * rate)
@@ -1202,8 +1908,11 @@ impl DesktopStudioApp {
     }
 
     pub(super) fn sync_daw_ui_summary(&mut self) {
-        self.workspace.interactive.daw_ui = match &self.daw_ws {
-            Some(ws) => ws.ui_summary(),
+        self.workspace.interactive.daw_ui = match &mut self.daw_ws {
+            Some(ws) => {
+                ws.poll_playback();
+                ws.ui_summary()
+            }
             None => DawUiSummary::default(),
         };
     }
@@ -1236,6 +1945,30 @@ impl DesktopStudioApp {
         self.sync_daw_ui_summary();
         self.mode_status = "Returned to Audio pattern".into();
         Ok(())
+    }
+
+    /// Imports a WAV file at the song start of the open DAW v2 workspace, on a
+    /// track named after the file. Returns the status message.
+    pub fn import_daw_wav(&mut self, path: &Path) -> Result<String, String> {
+        self.require_audio_for_daw()?;
+        let ws = self
+            .daw_ws
+            .as_deref_mut()
+            .ok_or("Open DAW v2 Workspace first")?;
+        let name = take_name_for(path, &ws.track_names());
+        let report = ws.import_wav_file(&name, Time(0), path)?;
+        self.sync_daw_ui_summary();
+        self.mode_status = format!(
+            "Imported '{}' ({:.1} s{})",
+            report.track,
+            report.frames as f64 / f64::from(DAW_SAMPLE_RATE),
+            if report.extended_song {
+                ", song extended"
+            } else {
+                ""
+            }
+        );
+        Ok(self.mode_status.clone())
     }
 
     pub(super) fn daw_action(&mut self, action: DawAction) -> Result<(), String> {
@@ -1310,11 +2043,13 @@ impl DesktopStudioApp {
                 )
             }
             DawAction::PlayLive => {
-                let rep = ws.play_live_device(DAW_SAMPLE_RATE as usize, DEFAULT_BLOCK_FRAMES)?;
-                format!(
-                    "Live play ({}): {} blocks, {} frames, {} xruns",
-                    rep.driver, rep.blocks, rep.frames, rep.xruns
-                )
+                if ws.stop_song() {
+                    "Song stopped".into()
+                } else {
+                    ws.play_song()?;
+                    let seconds = ws.duration().0 as f64 / timeline::time::TICKS_PER_SECOND as f64;
+                    format!("Playing song ({seconds:.1} s)")
+                }
             }
         };
         self.sync_daw_ui_summary();
@@ -1326,15 +2061,25 @@ impl DesktopStudioApp {
         let tokens: Vec<&str> = line.split_whitespace().collect();
         match tokens.as_slice() {
             ["query", "daw"] => {
+                self.sync_daw_ui_summary();
+                let song = self
+                    .daw_ws
+                    .as_ref()
+                    .map_or(SongState::Idle, |ws| ws.song_state());
+                let error = match &song {
+                    SongState::Failed(error) => format!(" playback_error={error:?}"),
+                    _ => String::new(),
+                };
                 let summary = &self.workspace.interactive.daw_ui;
                 Ok(format!(
-                    "active={} tracks={} midi={} inserts={} plugins={} master_bytes={}",
+                    "active={} tracks={} midi={} inserts={} plugins={} master_bytes={} playback={}{error}",
                     summary.active,
                     summary.track_count,
                     summary.midi_track_count,
                     summary.insert_count,
                     summary.discovered_plugins,
-                    summary.last_master_bytes
+                    summary.last_master_bytes,
+                    song.label()
                 ))
             }
             ["daw_open"] => {
