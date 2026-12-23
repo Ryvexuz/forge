@@ -22,7 +22,7 @@ use audio_dsp::plugin::{
 };
 use audio_dsp::sink::NullSink;
 use daw::MidiClip;
-use daw::project::{Bounce, Event, Format, Note, Project, Strip};
+use daw::project::{Bounce, Event, Format, Note, Point, Project, Strip};
 use daw::transport::Transport;
 use mediaio::audio::{AudioBuffer, AudioSampleFormat};
 use mediaio::limits::DecodeLimits;
@@ -30,6 +30,11 @@ use timeline::time::Time;
 
 use crate::{
     DesktopStudioApp,
+    background_jobs::BackgroundComputePool,
+    daw_io::{
+        self, BounceJob, BounceSource, BounceState, CapturedTake, ExportTarget, RecordReport,
+        RecordState, Recorder, ResampledImportReport,
+    },
     modes_ui::{UiRect, draw_button},
     studio_shell::{StudioId, StudioMode},
     viewport::{StudioFramebuffer, rgb},
@@ -43,6 +48,14 @@ pub const DEFAULT_BLOCK_FRAMES: usize = 512;
 const MAX_DAW_V2_BYTES: u64 = 160 * 1024 * 1024;
 /// Longest take a v2 song can hold (10 minutes, matching `daw::project`).
 const MAX_TAKE_FRAMES: usize = 600 * DAW_SAMPLE_RATE as usize;
+/// Song frames times tracks a v2 song can hold (matching `daw::project`).
+const MAX_SONG_TRACK_FRAMES: usize = 32_000_000;
+/// Highest strip gain a song can hold (matching `daw::project`), about +12 dB.
+const MAX_STRIP_GAIN: f64 = 4.0;
+/// Strip gain change per button press.
+const GAIN_STEP_DB: f64 = 3.0;
+/// The gain buttons treat anything quieter as silence.
+const MIN_GAIN_DB: f64 = -60.0;
 /// Largest WAV file read from disk: a full-length 32-bit stereo take plus metadata.
 const MAX_WAV_BYTES: u64 = MAX_TAKE_FRAMES as u64 * 8 + 1024 * 1024;
 /// Frames handed to the audio device per write during song playback (~43 ms).
@@ -177,6 +190,13 @@ pub enum DawAction {
     PlayOffline,
     SelectNextTrack,
     ToggleMasterMute,
+    /// Starts recording at the playhead, or stops and keeps the take.
+    ToggleRecord,
+    /// Writes the master and stem WAVs in the background.
+    ExportWavs,
+    ToggleTrackMute,
+    TrackGainDown,
+    TrackGainUp,
 }
 
 const BTN_ADD_TAKE: UiRect = UiRect::new(32, 224, 134, 26);
@@ -188,6 +208,11 @@ const BTN_PLAY_LIVE: UiRect = UiRect::new(174, 292, 134, 28);
 const BTN_PLAY_NULL: UiRect = UiRect::new(32, 328, 134, 26);
 const BTN_MASTER_MUTE: UiRect = UiRect::new(174, 328, 134, 26);
 const BTN_CLOSE: UiRect = UiRect::new(32, 372, 276, 30);
+const BTN_RECORD: UiRect = UiRect::new(32, 492, 134, 26);
+const BTN_EXPORT: UiRect = UiRect::new(174, 492, 134, 26);
+const BTN_TRACK_MUTE: UiRect = UiRect::new(32, 526, 134, 26);
+const BTN_GAIN_DOWN: UiRect = UiRect::new(174, 526, 63, 26);
+const BTN_GAIN_UP: UiRect = UiRect::new(245, 526, 63, 26);
 
 pub(super) fn hit(x: i32, y: i32) -> Option<DawAction> {
     for (rect, action) in [
@@ -200,6 +225,11 @@ pub(super) fn hit(x: i32, y: i32) -> Option<DawAction> {
         (BTN_PLAY_NULL, DawAction::PlayOffline),
         (BTN_MASTER_MUTE, DawAction::ToggleMasterMute),
         (BTN_CLOSE, DawAction::Close),
+        (BTN_RECORD, DawAction::ToggleRecord),
+        (BTN_EXPORT, DawAction::ExportWavs),
+        (BTN_TRACK_MUTE, DawAction::ToggleTrackMute),
+        (BTN_GAIN_DOWN, DawAction::TrackGainDown),
+        (BTN_GAIN_UP, DawAction::TrackGainUp),
     ] {
         if rect.contains(x, y) {
             return Some(action);
@@ -210,11 +240,17 @@ pub(super) fn hit(x: i32, y: i32) -> Option<DawAction> {
 
 /// Interactive Audio Studio Live DAW v2 Workspace backed by `daw::Project` (`Format::V2`).
 pub struct DawWorkspace {
-    /// Shared with the playback thread only while it renders the song.
+    /// Shared with playback and bounce threads only while they render the song.
     project: Arc<Project>,
     catalog: BTreeMap<String, DiscoveredClapPlugin>,
     duplicate_plugin_ids: Vec<(String, PathBuf)>,
     last_bounce: Option<Arc<Bounce>>,
+    bounce_job: Option<BounceJob>,
+    bounce_error: Option<String>,
+    last_export: Option<BounceExportSummary>,
+    recorder: Option<Recorder>,
+    /// A finished recording that could not be placed in the song yet.
+    unplaced_take: Option<CapturedTake>,
     transport: Option<Transport>,
     transport_block_frames: usize,
     last_live_report: Option<LivePlayReport>,
@@ -242,6 +278,11 @@ impl DawWorkspace {
             catalog: BTreeMap::new(),
             duplicate_plugin_ids: Vec::new(),
             last_bounce: None,
+            bounce_job: None,
+            bounce_error: None,
+            last_export: None,
+            recorder: None,
+            unplaced_take: None,
             transport: None,
             transport_block_frames: DEFAULT_BLOCK_FRAMES,
             last_live_report: None,
@@ -336,7 +377,7 @@ impl DawWorkspace {
             .collect()
     }
 
-    /// Mutable project access. A render still running on the playback thread
+    /// Mutable project access. A render still running on another thread
     /// keeps its own snapshot, so an edit never waits for it.
     fn project_mut(&mut self) -> Result<&mut Project, String> {
         if Arc::get_mut(&mut self.project).is_none() {
@@ -347,10 +388,26 @@ impl DawWorkspace {
 
     /// Drops everything rendered from the old song, including live playback of it.
     fn invalidate_render(&mut self) {
+        self.drop_renders();
+        self.dirty = true;
+    }
+
+    fn drop_renders(&mut self) {
+        // Keep an export that already finished before its song goes stale.
+        self.poll_bounce();
         self.playback = None;
         self.last_bounce = None;
+        self.bounce_error = None;
         self.transport = None;
-        self.dirty = true;
+        // A running export still writes the song it was started for.
+        self.bounce_job = self
+            .bounce_job
+            .take()
+            .filter(|job| job.exporting)
+            .map(|mut job| {
+                job.stale = true;
+                job
+            });
     }
 
     pub fn set_duration(&mut self, duration: Time) -> Result<(), String> {
@@ -371,6 +428,79 @@ impl DawWorkspace {
         self.project_mut()?.set_strip(name, strip)?;
         self.invalidate_render();
         Ok(())
+    }
+
+    fn strip(&self, name: &str) -> Result<&Strip, String> {
+        self.project
+            .strips()
+            .find(|(track, _)| *track == name)
+            .map(|(_, strip)| strip)
+            .ok_or_else(|| format!("no track named '{name}'"))
+    }
+
+    /// Constant linear gain of a track, or `None` while its gain is automated.
+    pub fn strip_gain(&self, name: &str) -> Result<Option<f64>, String> {
+        Ok(constant_gain(self.strip(name)?))
+    }
+
+    /// Sets a track's constant linear gain, from 0 to 4 (about +12 dB). Refused
+    /// while the gain is automated, so automation is never lost.
+    pub fn set_strip_gain(&mut self, name: &str, gain: f64) -> Result<(), String> {
+        if !(0.0..=MAX_STRIP_GAIN).contains(&gain) {
+            return Err(format!(
+                "track gain must be between 0 and {MAX_STRIP_GAIN}, got {gain}"
+            ));
+        }
+        let mut strip = self.strip(name)?.clone();
+        if constant_gain(&strip).is_none() {
+            return Err(format!("the gain of track '{name}' is automated"));
+        }
+        // An empty lane is unity gain, as on a new track.
+        strip.gain = if gain == 1.0 {
+            Vec::new()
+        } else {
+            vec![Point {
+                tick: 0,
+                value: gain,
+            }]
+        };
+        self.set_strip(name, strip)
+    }
+
+    pub fn strip_mute(&self, name: &str) -> Result<bool, String> {
+        Ok(self.strip(name)?.mute)
+    }
+
+    /// Mutes or unmutes a track in its stem and in the master.
+    pub fn set_strip_mute(&mut self, name: &str, mute: bool) -> Result<(), String> {
+        let mut strip = self.strip(name)?.clone();
+        strip.mute = mute;
+        self.set_strip(name, strip)
+    }
+
+    fn selected_track_name(&self) -> Result<String, String> {
+        let names = self.track_names();
+        names
+            .get(self.selected_track % names.len().max(1))
+            .cloned()
+            .ok_or_else(|| "No tracks in v2 song yet".into())
+    }
+
+    /// Changes a constant track gain by `db` and returns the new linear gain.
+    fn nudge_strip_gain(&mut self, name: &str, db: f64) -> Result<f64, String> {
+        let gain = self
+            .strip_gain(name)?
+            .ok_or_else(|| format!("the gain of track '{name}' is automated"))?;
+        let target = (20.0 * gain.log10()).max(MIN_GAIN_DB - GAIN_STEP_DB) + db;
+        let gain = if target < MIN_GAIN_DB - 1e-9 {
+            0.0
+        } else if target.abs() < 1e-9 {
+            1.0
+        } else {
+            10_f64.powf(target / 20.0).min(MAX_STRIP_GAIN)
+        };
+        self.set_strip_gain(name, gain)?;
+        Ok(gain)
     }
 
     /// Records stereo 48 kHz PCM16 frames as an audio take on the v2 project.
@@ -395,9 +525,56 @@ impl DawWorkspace {
         start: Time,
         wav: &[u8],
     ) -> Result<WavImportReport, String> {
-        let decoded = mediaio::wav::decode_wav(wav, &DecodeLimits::standard_4k())
-            .map_err(|e| e.to_string())?;
+        let decoded = decode_take_wav(wav)?;
         let frames = wav_take_frames(&decoded)?;
+        self.place_import(name, start, &decoded, &frames)
+    }
+
+    /// Imports a WAV like [`Self::import_wav_take`], at any sample rate up to
+    /// 384 kHz. Other rates are converted to 48 kHz, keeping pitch and length.
+    pub fn import_wav_take_resampled(
+        &mut self,
+        name: &str,
+        start: Time,
+        wav: &[u8],
+    ) -> Result<ResampledImportReport, String> {
+        let decoded = decode_take_wav(wav)?;
+        let source_rate = decoded.sample_rate;
+        let frames = if source_rate == DAW_SAMPLE_RATE {
+            wav_take_frames(&decoded)?
+        } else {
+            let source = stereo_frames(&decoded, sample_to_f64)?;
+            daw_io::resample_to_project_rate(&source, source_rate)
+        };
+        let take = self.place_import(name, start, &decoded, &frames)?;
+        Ok(ResampledImportReport { take, source_rate })
+    }
+
+    fn place_import(
+        &mut self,
+        name: &str,
+        start: Time,
+        source: &AudioBuffer,
+        frames: &[[i16; 2]],
+    ) -> Result<WavImportReport, String> {
+        let extended_song = self.place_new_take(name, start, frames)?;
+        Ok(WavImportReport {
+            track: name.to_string(),
+            frames: frames.len(),
+            source_channels: source.channels,
+            source_format: source.format,
+            extended_song,
+        })
+    }
+
+    /// Adds a take, lengthening the song when it runs past the end. Returns
+    /// whether it did. A failure changes nothing.
+    fn place_new_take(
+        &mut self,
+        name: &str,
+        start: Time,
+        frames: &[[i16; 2]],
+    ) -> Result<bool, String> {
         if self.project.strips().any(|(track, _)| track == name) {
             return Err(format!("a track named '{name}' already exists"));
         }
@@ -424,13 +601,7 @@ impl DawWorkspace {
             return Err(e);
         }
         self.invalidate_render();
-        Ok(WavImportReport {
-            track: name.to_string(),
-            frames: frames.len(),
-            source_channels: decoded.channels,
-            source_format: decoded.format,
-            extended_song,
-        })
+        Ok(extended_song)
     }
 
     /// Imports the WAV file at `path`. See [`Self::import_wav_take`].
@@ -443,6 +614,91 @@ impl DawWorkspace {
         let bytes = read_wav_file(path)?;
         self.import_wav_take(name, start, &bytes)
             .map_err(|e| format!("cannot import WAV {}: {e}", path.display()))
+    }
+
+    /// Imports the WAV file at `path`. See [`Self::import_wav_take_resampled`].
+    pub fn import_wav_file_resampled(
+        &mut self,
+        name: &str,
+        start: Time,
+        path: &Path,
+    ) -> Result<ResampledImportReport, String> {
+        let bytes = read_wav_file(path)?;
+        self.import_wav_take_resampled(name, start, &bytes)
+            .map_err(|e| format!("cannot import WAV {}: {e}", path.display()))
+    }
+
+    /// Starts recording the default input (Linux) for the timeline position
+    /// `at` and returns at once. Playback stops first.
+    ///
+    /// A missing input device is reported by [`Self::recording_state`] and
+    /// [`Self::finish_recording`]. An earlier recording that was not placed in
+    /// the song is discarded.
+    pub fn start_recording(&mut self, at: Time) -> Result<(), String> {
+        if matches!(
+            self.recording_state(),
+            RecordState::Starting | RecordState::Recording { .. }
+        ) {
+            return Err("a recording is already running".into());
+        }
+        let start = at
+            .to_samples(i64::from(DAW_SAMPLE_RATE))
+            .ok()
+            .filter(|&n| samples_to_time(n) == Ok(at))
+            .and_then(|n| usize::try_from(n).ok())
+            .ok_or("invalid recording start time")?;
+        // Stop at the longest take the song can still hold.
+        let lanes = self.project.strips().count() + self.project.aux_buses().len() + 1;
+        let max_frames = MAX_TAKE_FRAMES
+            .min(MAX_SONG_TRACK_FRAMES / lanes)
+            .saturating_sub(start);
+        if max_frames == 0 {
+            return Err("the song has no room for a recording at this position".into());
+        }
+        self.stop_song();
+        self.discard_recording();
+        self.recorder = Some(Recorder::spawn(at, max_frames)?);
+        Ok(())
+    }
+
+    #[must_use]
+    pub fn recording_state(&self) -> RecordState {
+        match (&self.recorder, &self.unplaced_take) {
+            (Some(recorder), _) => recorder.state(),
+            (None, Some(take)) => RecordState::Stopped {
+                frames: take.frames.len(),
+            },
+            (None, None) => RecordState::Idle,
+        }
+    }
+
+    /// Stops recording and adds the audio as the new track `name`. If the song
+    /// refuses the take, for example because the name is in use, the audio is
+    /// kept and this can be called again.
+    pub fn finish_recording(&mut self, name: &str) -> Result<RecordReport, String> {
+        if let Some(recorder) = self.recorder.take() {
+            self.unplaced_take = Some(recorder.finish()?);
+        }
+        let take = self.unplaced_take.take().ok_or("no recording is running")?;
+        match self.place_new_take(name, take.start, &take.frames) {
+            Ok(extended_song) => Ok(RecordReport {
+                track: name.to_string(),
+                frames: take.frames.len(),
+                dropped_frames: take.dropped_frames,
+                extended_song,
+                device_error: take.device_error,
+            }),
+            Err(e) => {
+                self.unplaced_take = Some(take);
+                Err(format!("the recording is kept but not in the song: {e}"))
+            }
+        }
+    }
+
+    /// Stops recording and drops the audio.
+    pub fn discard_recording(&mut self) {
+        self.recorder = None;
+        self.unplaced_take = None;
     }
 
     /// Places and trims an existing audio take on the timeline.
@@ -653,11 +909,116 @@ impl DawWorkspace {
 
     /// Instantiates fresh CLAP instances in `Project::inserts()` order and bounces
     /// all stems + master WAV.
+    ///
+    /// Blocks until the render is done. See [`Self::start_bounce`].
     pub fn bounce(&mut self) -> Result<&Bounce, String> {
         let bounce = render_song(&self.project, &self.insert_paths()?)?;
         let transport = Transport::from_bounce(&bounce, self.transport_block_frames)?;
         self.transport = Some(transport);
+        self.bounce_error = None;
+        // This render replaces a background one of the same song.
+        self.bounce_job = self.bounce_job.take().filter(|job| job.exporting);
         Ok(self.last_bounce.insert(Arc::new(bounce)))
+    }
+
+    /// Starts bouncing the song on `pool` and returns the job id at once.
+    ///
+    /// [`Self::bounce_state`] reports progress. [`Self::poll_bounce`] makes the
+    /// result available through [`Self::last_bounce`]. Editing the song
+    /// abandons the bounce.
+    pub fn start_bounce(&mut self, pool: &mut BackgroundComputePool) -> Result<u64, String> {
+        self.require_no_bounce_job()?;
+        let source = BounceSource::Render(Arc::clone(&self.project), self.insert_paths()?);
+        self.spawn_bounce(pool, source, None)
+    }
+
+    /// Starts writing the files of [`Self::export_bounce_wavs`] on `pool`,
+    /// rendering first if needed, and returns the job id at once.
+    ///
+    /// The files hold the song as it is now, even if it is edited meanwhile.
+    /// [`Self::last_export`] lists them once [`Self::poll_bounce`] has seen the
+    /// job finish.
+    pub fn start_export(
+        &mut self,
+        pool: &mut BackgroundComputePool,
+        dir: &Path,
+        include_daw_file: bool,
+    ) -> Result<u64, String> {
+        self.require_no_bounce_job()?;
+        let source = match &self.last_bounce {
+            Some(bounce) => BounceSource::Bounced(Arc::clone(bounce)),
+            None => BounceSource::Render(Arc::clone(&self.project), self.insert_paths()?),
+        };
+        let target = ExportTarget {
+            dir: dir.to_path_buf(),
+            song: include_daw_file.then(|| self.project.save()).transpose()?,
+        };
+        self.last_export = None;
+        self.spawn_bounce(pool, source, Some(target))
+    }
+
+    fn require_no_bounce_job(&mut self) -> Result<(), String> {
+        self.poll_bounce();
+        if self.bounce_job.is_some() {
+            return Err("a bounce or export is already running".into());
+        }
+        if self.project.strips().next().is_none() {
+            return Err("nothing to bounce: add an audio take or MIDI clip first".into());
+        }
+        Ok(())
+    }
+
+    fn spawn_bounce(
+        &mut self,
+        pool: &mut BackgroundComputePool,
+        source: BounceSource,
+        export: Option<ExportTarget>,
+    ) -> Result<u64, String> {
+        let (job, id) = BounceJob::spawn(pool, source, export)?;
+        self.bounce_job = Some(job);
+        self.bounce_error = None;
+        Ok(id)
+    }
+
+    /// State of the background bounce or export, or of the last bounce.
+    #[must_use]
+    pub fn bounce_state(&self) -> BounceState {
+        if let Some(job) = &self.bounce_job {
+            return job.state();
+        }
+        match (&self.bounce_error, &self.last_bounce) {
+            (Some(error), _) => BounceState::Failed(error.clone()),
+            (None, Some(_)) => BounceState::Finished,
+            (None, None) => BounceState::Idle,
+        }
+    }
+
+    /// Collects a finished background bounce or export. Never waits.
+    pub fn poll_bounce(&mut self) -> BounceState {
+        if let Some(job) = &self.bounce_job
+            && let Some(result) = job.take()
+        {
+            let stale = job.stale;
+            self.bounce_job = None;
+            match result {
+                Ok(output) => {
+                    if !stale {
+                        self.last_bounce = Some(output.bounce);
+                    }
+                    if output.export.is_some() {
+                        self.last_export = output.export;
+                    }
+                }
+                Err(error) => self.bounce_error = Some(error),
+            }
+        }
+        self.bounce_state()
+    }
+
+    /// Files written by the last finished background export.
+    #[must_use]
+    pub fn last_export(&self) -> Option<&BounceExportSummary> {
+        self.last_export.as_ref()
     }
 
     /// Plugin binaries for every insert, in `Project::inserts()` order.
@@ -679,7 +1040,11 @@ impl DawWorkspace {
 
     /// Publishes the latest bounced master WAV (bouncing first if needed) into `AssetDb`.
     pub fn publish_master_to_asset_db(&mut self, db: &mut AssetDb) -> Result<String, String> {
-        let master = self.bounce()?.master.clone();
+        self.poll_bounce();
+        let master = match &self.last_bounce {
+            Some(bounce) => bounce.master.clone(),
+            None => self.bounce()?.master.clone(),
+        };
         let uri = "audio://daw/v2_master.wav".to_string();
         let mut meta = BTreeMap::new();
         meta.insert("format".into(), "wav_pcm16_stereo".into());
@@ -698,43 +1063,13 @@ impl DawWorkspace {
         include_daw_file: bool,
     ) -> Result<BounceExportSummary, String> {
         ensure_safe_dir(dir, "DAW bounce output")?;
+        self.poll_bounce();
         if self.last_bounce.is_none() {
             let _ = self.bounce()?;
         }
         let bounce = self.last_bounce.as_ref().ok_or("missing bounced audio")?;
-        let master_path = dir.join("master.wav");
-        write_bytes_atomic_safe(&master_path, &bounce.master, "master WAV")?;
-
-        let mut stem_paths = Vec::with_capacity(bounce.stems.len());
-        let mut used_names = HashSet::new();
-        for (idx, (track_name, wav)) in bounce.stems.iter().enumerate() {
-            let safe = sanitize_stem_filename(track_name, idx);
-            let filename = if used_names.insert(safe.clone()) {
-                format!("stem-{safe}.wav")
-            } else {
-                format!("stem-{safe}-{idx}.wav")
-            };
-            let stem_path = dir.join(filename);
-            write_bytes_atomic_safe(&stem_path, wav, "stem WAV")?;
-            stem_paths.push((track_name.clone(), stem_path));
-        }
-
-        let daw_path = if include_daw_file {
-            let p = dir.join("song.daw");
-            let bytes = self.project.save()?;
-            write_bytes_atomic_safe(&p, &bytes, "DAW v2 project")?;
-            Some(p)
-        } else {
-            None
-        };
-
-        Ok(BounceExportSummary {
-            dir: dir.to_path_buf(),
-            master_path,
-            stem_paths,
-            daw_path,
-            master_bytes: bounce.master.len(),
-        })
+        let song = include_daw_file.then(|| self.project.save()).transpose()?;
+        write_bounce_wavs(bounce, song.as_deref(), dir)
     }
 
     /// Enumerates host audio devices via `audio_device::backend::enumerate_devices`.
@@ -747,6 +1082,7 @@ impl DawWorkspace {
             return Err("block_frames must be > 0".into());
         }
         self.poll_playback();
+        self.poll_bounce();
         if self.last_bounce.is_none() {
             let _ = self.bounce()?;
         }
@@ -782,6 +1118,7 @@ impl DawWorkspace {
     /// any edit to the song stops it.
     pub fn play_song(&mut self) -> Result<(), String> {
         self.stop_song();
+        self.poll_bounce();
         if self.project.strips().next().is_none() {
             return Err("nothing to play: add an audio take or MIDI clip first".into());
         }
@@ -922,18 +1259,15 @@ impl DawWorkspace {
         block_frames: usize,
         timeout: Duration,
     ) -> Result<LivePlayReport, String> {
-        use audio_device::backend::Capture;
         use audio_dsp::sink::DeviceSink;
 
         self.stop_song();
+        // Opened first, so a missing input is reported before anything plays.
+        let mut capture = daw_io::open_input()?;
         let transport = self.ensure_transport(block_frames)?;
         transport.seek(at)?;
         let mut sink = DeviceSink::open_default(DAW_SAMPLE_RATE, 2, block_frames)
             .map_err(|e| e.to_string())?;
-        let mut cfg = audio_device::config::default_profile().map_err(|e| e.to_string())?;
-        cfg.sample_rate = DAW_SAMPLE_RATE;
-        cfg.channels = 2;
-        let mut capture = Capture::open(&cfg)?;
         let (report, pcm) = transport.record(&mut sink, &mut capture, frames, timeout)?;
         let cap_ev = capture.finish()?;
         let play_ev = sink.finish().map_err(|e| e.to_string())?;
@@ -974,10 +1308,9 @@ impl DawWorkspace {
     pub fn load_daw_bytes(&mut self, bytes: &[u8]) -> Result<Format, String> {
         let project = Project::load(bytes)?;
         let fmt = project.format();
-        self.playback = None;
+        self.drop_renders();
+        self.discard_recording();
         self.project = Arc::new(project);
-        self.last_bounce = None;
-        self.transport = None;
         self.selected_track = 0;
         self.dirty = false;
         Ok(fmt)
@@ -1117,6 +1450,71 @@ impl DawWorkspace {
         );
         draw_button(fb, BTN_CLOSE, "BACK TO PATTERN", ink, false);
 
+        let recording = self.recording_state();
+        let capturing = matches!(
+            recording,
+            RecordState::Starting | RecordState::Recording { .. }
+        );
+        let record_label = match recording {
+            RecordState::Idle | RecordState::Failed(_) => "RECORD",
+            RecordState::Starting | RecordState::Recording { .. } => "STOP REC",
+            RecordState::Stopped { .. } => "KEEP TAKE",
+        };
+        draw_button(fb, BTN_RECORD, record_label, gold, capturing);
+        draw_button(fb, BTN_EXPORT, "EXPORT WAVS", mint, true);
+        let track_muted = self
+            .selected_track_name()
+            .and_then(|name| self.strip_mute(&name))
+            .unwrap_or(false);
+        draw_button(
+            fb,
+            BTN_TRACK_MUTE,
+            if track_muted {
+                "UNMUTE TRK"
+            } else {
+                "MUTE TRK"
+            },
+            gold,
+            track_muted,
+        );
+        draw_button(fb, BTN_GAIN_DOWN, "-3 DB", cyan, false);
+        draw_button(fb, BTN_GAIN_UP, "+3 DB", cyan, false);
+        let seconds = |frames: usize| frames as f64 / f64::from(DAW_SAMPLE_RATE);
+        let (record_text, record_ink) = match &recording {
+            RecordState::Idle => ("Record: idle".to_string(), muted),
+            RecordState::Starting => ("Record: opening input".into(), cyan),
+            RecordState::Recording { frames } => {
+                (format!("Record: {:.1} s", seconds(*frames)), gold)
+            }
+            RecordState::Stopped { frames } => (
+                format!("Record: {:.1} s not in song yet", seconds(*frames)),
+                gold,
+            ),
+            RecordState::Failed(_) => ("Record: failed".into(), gold),
+        };
+        fb.draw_text(32, 566, 1, &record_text, record_ink);
+        if let RecordState::Failed(error) = &recording {
+            fb.draw_text(
+                354,
+                590,
+                1,
+                &format!("Recording failed: {error}")
+                    .chars()
+                    .take(136)
+                    .collect::<String>(),
+                gold,
+            );
+        }
+        if let Some(export) = &self.last_export {
+            fb.draw_text(
+                32,
+                588,
+                1,
+                &format!("Exported {} WAV files", export.stem_paths.len() + 1),
+                mint,
+            );
+        }
+
         // The playback thread's newest report waits in `shared` until the next poll.
         let newest = self
             .playback
@@ -1159,7 +1557,22 @@ impl DawWorkspace {
         } else {
             fb.draw_text(32, 422, 1, "Transport: idle (bounce to stream)", muted);
         }
-        if let Some(ref b) = self.last_bounce {
+        let bounce = self.bounce_state();
+        if bounce == BounceState::Running {
+            fb.draw_text(32, 444, 1, "Bounce: working in background", cyan);
+        } else if let BounceState::Failed(error) = &bounce {
+            fb.draw_text(32, 444, 1, "Bounce: failed", gold);
+            fb.draw_text(
+                354,
+                656,
+                1,
+                &format!("Bounce failed: {error}")
+                    .chars()
+                    .take(136)
+                    .collect::<String>(),
+                gold,
+            );
+        } else if let Some(ref b) = self.last_bounce {
             fb.draw_text(
                 32,
                 444,
@@ -1171,6 +1584,8 @@ impl DawWorkspace {
                 ),
                 mint,
             );
+        } else if bounce == BounceState::Finished {
+            fb.draw_text(32, 444, 1, "Bounce: ready", mint);
         }
         fb.draw_text(
             32,
@@ -1231,7 +1646,9 @@ impl DawWorkspace {
                     y + 18,
                     1,
                     &format!(
-                        "[{kind_tag}] Pan {:+.2}  Inserts: {}",
+                        "[{kind_tag}] Gain {}{}  Pan {:+.2}  Inserts: {}",
+                        gain_label(constant_gain(strip)),
+                        if strip.mute { " MUTED" } else { "" },
                         strip.pan,
                         if chain.is_empty() {
                             "none".to_string()
@@ -1261,8 +1678,69 @@ impl DawWorkspace {
     }
 }
 
+/// Writes `master.wav`, one `stem-<track>.wav` per stem and, with the saved
+/// `song`, `song.daw` into `dir`.
+pub(crate) fn write_bounce_wavs(
+    bounce: &Bounce,
+    song: Option<&[u8]>,
+    dir: &Path,
+) -> Result<BounceExportSummary, String> {
+    ensure_safe_dir(dir, "DAW bounce output")?;
+    let master_path = dir.join("master.wav");
+    write_bytes_atomic_safe(&master_path, &bounce.master, "master WAV")?;
+
+    let mut stem_paths = Vec::with_capacity(bounce.stems.len());
+    let mut used_names = HashSet::new();
+    for (idx, (track_name, wav)) in bounce.stems.iter().enumerate() {
+        let safe = sanitize_stem_filename(track_name, idx);
+        let filename = if used_names.insert(safe.clone()) {
+            format!("stem-{safe}.wav")
+        } else {
+            format!("stem-{safe}-{idx}.wav")
+        };
+        let stem_path = dir.join(filename);
+        write_bytes_atomic_safe(&stem_path, wav, "stem WAV")?;
+        stem_paths.push((track_name.clone(), stem_path));
+    }
+
+    let daw_path = match song {
+        Some(bytes) => {
+            let p = dir.join("song.daw");
+            write_bytes_atomic_safe(&p, bytes, "DAW v2 project")?;
+            Some(p)
+        }
+        None => None,
+    };
+
+    Ok(BounceExportSummary {
+        dir: dir.to_path_buf(),
+        master_path,
+        stem_paths,
+        daw_path,
+        master_bytes: bounce.master.len(),
+    })
+}
+
+/// The gain of a strip without gain automation.
+fn constant_gain(strip: &Strip) -> Option<f64> {
+    match strip.gain.as_slice() {
+        [] => Some(1.0),
+        [point] => Some(point.value),
+        _ => None,
+    }
+}
+
+fn gain_label(gain: Option<f64>) -> String {
+    match gain {
+        None => "auto".into(),
+        Some(0.0) => "-inf dB".into(),
+        // Adding zero turns -0.0 into 0.0.
+        Some(gain) => format!("{:+.1} dB", 20.0 * gain.log10() + 0.0),
+    }
+}
+
 /// Loads fresh plugin instances and renders every stem plus the master.
-fn render_song(project: &Project, insert_paths: &[PathBuf]) -> Result<Bounce, String> {
+pub(crate) fn render_song(project: &Project, insert_paths: &[PathBuf]) -> Result<Bounce, String> {
     let instances = insert_paths
         .iter()
         .map(|path| ClapPluginInstance::load(path).map_err(|e| e.to_string()))
@@ -1297,7 +1775,11 @@ fn read_wav_file(path: &Path) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
-/// Converts decoded WAV audio to the project's stereo PCM16 frames.
+fn decode_take_wav(wav: &[u8]) -> Result<AudioBuffer, String> {
+    mediaio::wav::decode_wav(wav, &DecodeLimits::standard_4k()).map_err(|e| e.to_string())
+}
+
+/// Converts decoded 48 kHz WAV audio to the project's stereo PCM16 frames.
 fn wav_take_frames(wav: &AudioBuffer) -> Result<Vec<[i16; 2]>, String> {
     if wav.sample_rate != DAW_SAMPLE_RATE {
         return Err(format!(
@@ -1305,6 +1787,14 @@ fn wav_take_frames(wav: &AudioBuffer) -> Result<Vec<[i16; 2]>, String> {
             wav.sample_rate
         ));
     }
+    stereo_frames(wav, sample_to_pcm16)
+}
+
+/// Splits mono or stereo audio into stereo frames, converting each sample.
+fn stereo_frames<T: Copy>(
+    wav: &AudioBuffer,
+    convert: fn(AudioSampleFormat, &[u8]) -> Result<T, String>,
+) -> Result<Vec<[T; 2]>, String> {
     let channels = usize::from(wav.channels);
     if !(1..=2).contains(&channels) {
         return Err(format!(
@@ -1316,21 +1806,46 @@ fn wav_take_frames(wav: &AudioBuffer) -> Result<Vec<[i16; 2]>, String> {
     if count == 0 {
         return Err("the file contains no audio".into());
     }
-    if count > MAX_TAKE_FRAMES {
+    if count as u64 * u64::from(DAW_SAMPLE_RATE)
+        > MAX_TAKE_FRAMES as u64 * u64::from(wav.sample_rate)
+    {
         return Err("the audio is longer than the 10 minute song limit".into());
     }
     wav.data
         .chunks_exact(width * channels)
         .map(|frame| {
-            let left = sample_to_pcm16(wav.format, &frame[..width])?;
+            let left = convert(wav.format, &frame[..width])?;
             let right = if channels == 2 {
-                sample_to_pcm16(wav.format, &frame[width..])?
+                convert(wav.format, &frame[width..])?
             } else {
                 left
             };
             Ok([left, right])
         })
         .collect()
+}
+
+/// Converts one little-endian sample to full scale ±1 without rounding.
+fn sample_to_f64(format: AudioSampleFormat, bytes: &[u8]) -> Result<f64, String> {
+    Ok(match (format, bytes) {
+        (AudioSampleFormat::U8, &[a]) => (f64::from(a) - 128.0) / 128.0,
+        (AudioSampleFormat::I16, &[a, b]) => f64::from(i16::from_le_bytes([a, b])) / 32_768.0,
+        // The three bytes fill the top of an `i32`, so both share its scale.
+        (AudioSampleFormat::I24, &[a, b, c]) => {
+            f64::from(i32::from_le_bytes([0, a, b, c])) / 2_147_483_648.0
+        }
+        (AudioSampleFormat::I32, &[a, b, c, d]) => {
+            f64::from(i32::from_le_bytes([a, b, c, d])) / 2_147_483_648.0
+        }
+        (AudioSampleFormat::F32, &[a, b, c, d]) => {
+            let v = f32::from_le_bytes([a, b, c, d]);
+            if !v.is_finite() {
+                return Err("the file contains non-finite float samples".into());
+            }
+            f64::from(v)
+        }
+        _ => return Err("sample size does not match the WAV format".into()),
+    })
 }
 
 /// Converts one little-endian sample to PCM16, rounding to nearest.
@@ -1907,10 +2422,35 @@ impl DesktopStudioApp {
         self.daw_ws.is_some() && !self.showing_mix() && self.require_audio_for_daw().is_ok()
     }
 
+    /// Publishes the master of a background bounce once it has finished.
+    fn publish_finished_bounce(&mut self) {
+        if !self.daw_io.publish_master {
+            return;
+        }
+        let Some(ws) = &mut self.daw_ws else {
+            self.daw_io.publish_master = false;
+            return;
+        };
+        match ws.poll_bounce() {
+            BounceState::Running => {}
+            BounceState::Finished => {
+                self.daw_io.publish_master = false;
+                // The bounce exists, so this only copies it.
+                if let Ok(uri) = ws.publish_master_to_asset_db(&mut self.workspace.context.doc.db) {
+                    self.workspace.context.selected_uri = Some(uri);
+                }
+            }
+            // Edited since, or failed. `bounce_state` keeps the reason.
+            BounceState::Idle | BounceState::Failed(_) => self.daw_io.publish_master = false,
+        }
+    }
+
     pub(super) fn sync_daw_ui_summary(&mut self) {
+        self.publish_finished_bounce();
         self.workspace.interactive.daw_ui = match &mut self.daw_ws {
             Some(ws) => {
                 ws.poll_playback();
+                ws.poll_bounce();
                 ws.ui_summary()
             }
             None => DawUiSummary::default(),
@@ -1941,6 +2481,7 @@ impl DesktopStudioApp {
 
     pub fn close_daw_workspace(&mut self) -> Result<(), String> {
         self.require_audio_for_daw()?;
+        self.publish_finished_bounce();
         self.daw_ws = None;
         self.sync_daw_ui_summary();
         self.mode_status = "Returned to Audio pattern".into();
@@ -1948,7 +2489,8 @@ impl DesktopStudioApp {
     }
 
     /// Imports a WAV file at the song start of the open DAW v2 workspace, on a
-    /// track named after the file. Returns the status message.
+    /// track named after the file, converting it to 48 kHz if needed. Returns the
+    /// status message.
     pub fn import_daw_wav(&mut self, path: &Path) -> Result<String, String> {
         self.require_audio_for_daw()?;
         let ws = self
@@ -1956,12 +2498,20 @@ impl DesktopStudioApp {
             .as_deref_mut()
             .ok_or("Open DAW v2 Workspace first")?;
         let name = take_name_for(path, &ws.track_names());
-        let report = ws.import_wav_file(&name, Time(0), path)?;
+        let ResampledImportReport {
+            take: report,
+            source_rate,
+        } = ws.import_wav_file_resampled(&name, Time(0), path)?;
         self.sync_daw_ui_summary();
         self.mode_status = format!(
-            "Imported '{}' ({:.1} s{})",
+            "Imported '{}' ({:.1} s{}{})",
             report.track,
             report.frames as f64 / f64::from(DAW_SAMPLE_RATE),
+            if source_rate == DAW_SAMPLE_RATE {
+                String::new()
+            } else {
+                format!(", converted from {source_rate} Hz")
+            },
             if report.extended_song {
                 ", song extended"
             } else {
@@ -1969,6 +2519,42 @@ impl DesktopStudioApp {
             }
         );
         Ok(self.mode_status.clone())
+    }
+
+    /// Starts exporting the open song's master and stem WAVs plus `song.daw`
+    /// into `dir` on the background pool. Returns the job id.
+    pub fn start_daw_export(&mut self, dir: &Path) -> Result<u64, String> {
+        self.require_audio_for_daw()?;
+        let ws = self
+            .daw_ws
+            .as_deref_mut()
+            .ok_or("Open DAW v2 Workspace first")?;
+        let id = ws.start_export(&mut self.bg_pool, dir, true)?;
+        self.sync_daw_ui_summary();
+        self.mode_status = format!("Exporting WAVs to {}", dir.display());
+        Ok(id)
+    }
+
+    /// Stops recording and adds the take under an unused name.
+    fn finish_daw_recording(&mut self) -> Result<String, String> {
+        let ws = self
+            .daw_ws
+            .as_deref_mut()
+            .ok_or("Open DAW v2 Workspace first")?;
+        let name = take_name_for(Path::new("Recording"), &ws.track_names());
+        let report = ws.finish_recording(&name)?;
+        let mut status = format!(
+            "Recorded '{}' ({:.1} s)",
+            report.track,
+            report.frames as f64 / f64::from(DAW_SAMPLE_RATE)
+        );
+        if report.dropped_frames > 0 {
+            status.push_str(&format!(", {} frames lost", report.dropped_frames));
+        }
+        if let Some(error) = report.device_error {
+            status.push_str(&format!(", ended early: {error}"));
+        }
+        Ok(status)
     }
 
     pub(super) fn daw_action(&mut self, action: DawAction) -> Result<(), String> {
@@ -2027,13 +2613,40 @@ impl DesktopStudioApp {
                 }
             }
             DawAction::Bounce => {
-                let (master_len, stem_count) = {
-                    let b = ws.bounce()?;
-                    (b.master.len(), b.stems.len())
+                ws.start_bounce(&mut self.bg_pool)?;
+                self.daw_io.publish_master = true;
+                "Bouncing song in the background".into()
+            }
+            DawAction::ExportWavs => {
+                let dir = foundation::native::resolve_scratch_dir(None).join("daw-export");
+                self.start_daw_export(&dir)?;
+                return Ok(());
+            }
+            DawAction::ToggleRecord => match ws.recording_state() {
+                RecordState::Idle | RecordState::Failed(_) => {
+                    let at = ws.playhead_position();
+                    ws.start_recording(at)?;
+                    "Recording from the default input".into()
+                }
+                RecordState::Starting
+                | RecordState::Recording { .. }
+                | RecordState::Stopped { .. } => self.finish_daw_recording()?,
+            },
+            DawAction::ToggleTrackMute => {
+                let name = ws.selected_track_name()?;
+                let mute = !ws.strip_mute(&name)?;
+                ws.set_strip_mute(&name, mute)?;
+                format!("{} '{name}'", if mute { "Muted" } else { "Unmuted" })
+            }
+            DawAction::TrackGainDown | DawAction::TrackGainUp => {
+                let name = ws.selected_track_name()?;
+                let step = if action == DawAction::TrackGainUp {
+                    GAIN_STEP_DB
+                } else {
+                    -GAIN_STEP_DB
                 };
-                let uri = ws.publish_master_to_asset_db(&mut self.workspace.context.doc.db)?;
-                self.workspace.context.selected_uri = Some(uri);
-                format!("Bounced v2 master ({master_len} B, {stem_count} stems)")
+                let gain = ws.nudge_strip_gain(&name, step)?;
+                format!("'{name}' gain {}", gain_label(Some(gain)))
             }
             DawAction::PlayOffline => {
                 let rep = ws.play_offline(DAW_SAMPLE_RATE as usize, DEFAULT_BLOCK_FRAMES)?;
@@ -2059,6 +2672,11 @@ impl DesktopStudioApp {
 
     pub(super) fn daw_command(&mut self, line: &str) -> Result<String, String> {
         let tokens: Vec<&str> = line.split_whitespace().collect();
+        // Paths and track names may contain spaces.
+        let rest = line
+            .trim()
+            .split_once(char::is_whitespace)
+            .map_or("", |(_, rest)| rest.trim());
         match tokens.as_slice() {
             ["query", "daw"] => {
                 self.sync_daw_ui_summary();
@@ -2070,16 +2688,31 @@ impl DesktopStudioApp {
                     SongState::Failed(error) => format!(" playback_error={error:?}"),
                     _ => String::new(),
                 };
+                let (bounce, record) = self
+                    .daw_ws
+                    .as_ref()
+                    .map(|ws| (ws.bounce_state(), ws.recording_state()))
+                    .unwrap_or_default();
+                let bounce_error = match &bounce {
+                    BounceState::Failed(error) => format!(" bounce_error={error:?}"),
+                    _ => String::new(),
+                };
+                let record_error = match &record {
+                    RecordState::Failed(error) => format!(" record_error={error:?}"),
+                    _ => String::new(),
+                };
                 let summary = &self.workspace.interactive.daw_ui;
                 Ok(format!(
-                    "active={} tracks={} midi={} inserts={} plugins={} master_bytes={} playback={}{error}",
+                    "active={} tracks={} midi={} inserts={} plugins={} master_bytes={} playback={}{error} bounce={}{bounce_error} record={}{record_error}",
                     summary.active,
                     summary.track_count,
                     summary.midi_track_count,
                     summary.insert_count,
                     summary.discovered_plugins,
                     summary.last_master_bytes,
-                    song.label()
+                    song.label(),
+                    bounce.label(),
+                    record.label()
                 ))
             }
             ["daw_open"] => {
@@ -2103,8 +2736,64 @@ impl DesktopStudioApp {
                 self.daw_action(DawAction::ScanPlugins)?;
                 Ok(self.mode_status.clone())
             }
+            // Later script lines use the result, so scripts wait for it.
             ["daw_bounce"] => {
-                self.daw_action(DawAction::Bounce)?;
+                self.require_audio_for_daw()?;
+                let ws = self
+                    .daw_ws
+                    .as_deref_mut()
+                    .ok_or("Open DAW v2 Workspace first")?;
+                let bounce = ws.bounce()?;
+                self.mode_status = format!(
+                    "Bounced v2 master ({} B, {} stems)",
+                    bounce.master.len(),
+                    bounce.stems.len()
+                );
+                self.daw_io.publish_master = true;
+                self.sync_daw_ui_summary();
+                Ok(self.mode_status.clone())
+            }
+            ["daw_import", _, ..] => self.import_daw_wav(Path::new(rest)),
+            ["daw_export", _, ..] => {
+                self.require_audio_for_daw()?;
+                let ws = self
+                    .daw_ws
+                    .as_deref_mut()
+                    .ok_or("Open DAW v2 Workspace first")?;
+                let export = ws.export_bounce_wavs(Path::new(rest), true)?;
+                self.sync_daw_ui_summary();
+                self.mode_status = format!(
+                    "Exported {} WAV files to {}",
+                    export.stem_paths.len() + 1,
+                    export.dir.display()
+                );
+                Ok(self.mode_status.clone())
+            }
+            ["daw_track_gain", _, .., value] => {
+                let gain: f64 = value
+                    .parse()
+                    .map_err(|_| format!("invalid track gain '{value}'"))?;
+                let name = rest[..rest.len() - value.len()].trim_end();
+                let ws = self
+                    .daw_ws
+                    .as_deref_mut()
+                    .ok_or("Open DAW v2 Workspace first")?;
+                ws.set_strip_gain(name, gain)?;
+                self.sync_daw_ui_summary();
+                Ok(format!("'{name}' gain {}", gain_label(Some(gain))))
+            }
+            ["daw_track_mute", _, .., value @ ("on" | "off")] => {
+                let name = rest[..rest.len() - value.len()].trim_end();
+                let ws = self
+                    .daw_ws
+                    .as_deref_mut()
+                    .ok_or("Open DAW v2 Workspace first")?;
+                ws.set_strip_mute(name, *value == "on")?;
+                self.sync_daw_ui_summary();
+                Ok(format!("'{name}' mute {value}"))
+            }
+            ["daw_record"] => {
+                self.daw_action(DawAction::ToggleRecord)?;
                 Ok(self.mode_status.clone())
             }
             ["daw_play_offline"] => {

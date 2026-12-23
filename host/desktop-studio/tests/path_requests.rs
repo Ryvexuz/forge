@@ -3,15 +3,22 @@
 //! confirmation.
 
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Barrier};
 use std::thread;
 
+use desktop_studio::cad_workspace::{OcctBrepPreset, is_occt_available};
+use desktop_studio::daw_workspace::{DAW_SAMPLE_RATE, DawWorkspace};
+use desktop_studio::document_undo::{DocumentKind, SimEdit};
+use desktop_studio::eda_board_doc::{EdaBoardDocument, verify_fab_bundle};
 use desktop_studio::path_requests::{
-    PathRequestKind, PathRequestOptions, PathRequestOutcome, PathRequestPhase, PathRequestState,
-    write_bytes_atomic,
+    AuthoringPathKind, PathKind, PathRequestKind, PathRequestOptions, PathRequestOutcome,
+    PathRequestPhase, PathRequestState, normalize_request_path, write_bytes_atomic,
+    write_new_bytes_with_link,
 };
+use desktop_studio::studio_shell::StudioId;
 use desktop_studio::win32_host::HostEvent;
 use desktop_studio::{DesktopStudioApp, VisBufferSceneSource};
 use raster::layer::BlendMode;
@@ -294,7 +301,7 @@ fn dem_obj_and_glb_import_path_requests_including_spaces() {
         app.path_requests
             .last_completed()
             .map(|c| (c.kind, c.path.as_path())),
-        Some((PathRequestKind::ImportObj, obj_path.as_path()))
+        Some((PathRequestKind::ImportObj.into(), obj_path.as_path()))
     );
 
     // 2. GLB import via typed path prompt (wrapped in single quotes).
@@ -313,7 +320,7 @@ fn dem_obj_and_glb_import_path_requests_including_spaces() {
             .path_requests
             .last_completed()
             .map(|c| (c.kind, c.path.as_path())),
-        Some((PathRequestKind::ImportGlb, glb_path.as_path()))
+        Some((PathRequestKind::ImportGlb.into(), glb_path.as_path()))
     );
 
     // 3. DEM import via typed path prompt.
@@ -337,7 +344,7 @@ fn dem_obj_and_glb_import_path_requests_including_spaces() {
             .path_requests
             .last_completed()
             .map(|c| (c.kind, c.path.as_path())),
-        Some((PathRequestKind::ImportDem, dem_path.as_path()))
+        Some((PathRequestKind::ImportDem.into(), dem_path.as_path()))
     );
 }
 
@@ -378,7 +385,7 @@ fn missing_parent_folders_and_invalid_inputs_report_clear_errors() {
     assert_eq!(
         outcome,
         PathRequestOutcome::Completed {
-            kind: PathRequestKind::ExportImagePng,
+            kind: PathRequestKind::ExportImagePng.into(),
             path: missing_png.clone(),
             overwrote_existing: false,
         }
@@ -509,7 +516,7 @@ fn explicit_overwrite_confirmation_never_silently_overwrites() {
     assert_eq!(
         outcome,
         PathRequestOutcome::NeedsOverwriteConfirmation {
-            kind: PathRequestKind::ExportImagePng,
+            kind: PathRequestKind::ExportImagePng.into(),
             path: png_target.clone(),
         }
     );
@@ -527,7 +534,7 @@ fn explicit_overwrite_confirmation_never_silently_overwrites() {
     assert_eq!(
         app.submit_path_request().unwrap(),
         PathRequestOutcome::NeedsOverwriteConfirmation {
-            kind: PathRequestKind::ExportImagePng,
+            kind: PathRequestKind::ExportImagePng.into(),
             path: png_target.clone(),
         }
     );
@@ -599,7 +606,7 @@ fn readonly_target_files_fail_cleanly_without_corrupt_overwrite() {
     assert_eq!(
         app.submit_path_request().unwrap(),
         PathRequestOutcome::NeedsOverwriteConfirmation {
-            kind: PathRequestKind::ExportImagePng,
+            kind: PathRequestKind::ExportImagePng.into(),
             path: locked_png.clone(),
         }
     );
@@ -748,7 +755,7 @@ fn export_image_png_path_request_syncs_active_image_doc_edits() {
     assert_eq!(
         outcome,
         PathRequestOutcome::Completed {
-            kind: PathRequestKind::ExportImagePng,
+            kind: PathRequestKind::ExportImagePng.into(),
             path: out_png.clone(),
             overwrote_existing: false,
         }
@@ -856,5 +863,630 @@ fn write_bytes_atomic_no_overwrite_refuses_concurrent_existing_file() {
     assert!(
         leftover_tmps.is_empty(),
         "leftover staging files: {leftover_tmps:?}"
+    );
+}
+
+/// Submits `path` for `kind` in one step, closing the prompt again on failure.
+fn request(
+    app: &mut DesktopStudioApp,
+    kind: impl Into<PathKind>,
+    path: &Path,
+) -> Result<PathRequestOutcome, String> {
+    app.open_path_request(kind, path.display().to_string());
+    let result = app.submit_path_request();
+    if result.is_err() {
+        assert_eq!(app.path_requests.phase(), Some(&PathRequestPhase::Editing));
+        app.cancel_path_request();
+    }
+    result
+}
+
+fn completed(kind: impl Into<PathKind>, path: &Path) -> PathRequestOutcome {
+    PathRequestOutcome::Completed {
+        kind: kind.into(),
+        path: path.to_path_buf(),
+        overwrote_existing: false,
+    }
+}
+
+/// Exports to a fresh `path`, then checks that an existing file at that path
+/// survives until the overwrite is confirmed. Returns the exported bytes.
+fn export_new_then_overwrite(
+    app: &mut DesktopStudioApp,
+    kind: AuthoringPathKind,
+    path: &Path,
+) -> Vec<u8> {
+    assert_eq!(request(app, kind, path).unwrap(), completed(kind, path));
+    let exported = fs::read(path).unwrap();
+    fs::write(path, b"SOMEONE ELSE'S FILE").unwrap();
+    assert_eq!(
+        request(app, kind, path).unwrap(),
+        PathRequestOutcome::NeedsOverwriteConfirmation {
+            kind: kind.into(),
+            path: path.to_path_buf(),
+        }
+    );
+    assert_eq!(fs::read(path).unwrap(), b"SOMEONE ELSE'S FILE");
+    assert_eq!(app.confirm_path_overwrite().unwrap(), path);
+    assert_ne!(fs::read(path).unwrap(), b"SOMEONE ELSE'S FILE");
+    exported
+}
+
+/// A folder export fills a new or empty folder and leaves any other alone.
+fn export_to_folders(app: &mut DesktopStudioApp, kind: AuthoringPathKind, parent: &Path) {
+    let new = parent.join("new v1.2");
+    // A trailing separator is fine for a folder.
+    let typed = PathBuf::from(format!("{}/", new.display()));
+    assert_eq!(request(app, kind, &typed).unwrap(), completed(kind, &new));
+
+    let empty = parent.join("empty");
+    fs::create_dir(&empty).unwrap();
+    assert_eq!(request(app, kind, &empty).unwrap(), completed(kind, &empty));
+
+    let full = parent.join("full");
+    fs::create_dir(&full).unwrap();
+    fs::write(full.join("notes.txt"), b"mine").unwrap();
+    let error = request(app, kind, &full).unwrap_err();
+    assert!(error.contains("refusing to overwrite"), "{error}");
+    assert_eq!(names(&full), ["notes.txt"]);
+
+    let file = parent.join("file");
+    fs::write(&file, b"mine").unwrap();
+    let error = request(app, kind, &file).unwrap_err();
+    assert!(error.contains("not a folder"), "{error}");
+    assert_eq!(fs::read(&file).unwrap(), b"mine");
+    assert_eq!(names(parent), ["empty", "file", "full", "new v1.2"]);
+}
+
+/// Sorted names in `dir`, including hidden staging leftovers.
+fn names(dir: &Path) -> Vec<String> {
+    let mut names: Vec<_> = fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    names
+}
+
+fn wav_bytes(frames: usize) -> Vec<u8> {
+    let samples: Vec<i16> = (0..frames * 2).map(|i| (i % 200) as i16 * 50).collect();
+    mediaio::wav::encode_pcm16_stereo_wav_bytes(DAW_SAMPLE_RATE, &samples)
+}
+
+#[test]
+fn dots_in_a_name_are_not_taken_for_the_extension() {
+    use AuthoringPathKind as A;
+    use PathRequestKind as P;
+    let cases: &[(PathKind, &str)] = &[
+        (P::ProjectSaveAs.into(), "bssession"),
+        (P::ProjectOpen.into(), "bssession"),
+        (P::ExportCadStep.into(), "step"),
+        (P::ExportCadStl.into(), "stl"),
+        (P::ExportCadGcode.into(), "nc"),
+        (P::ExportGeoSvg.into(), "svg"),
+        (P::ExportImagePng.into(), "png"),
+        (P::ExportDccHeroGlb.into(), "glb"),
+        (P::ExportPlayableLevel.into(), "bslevel"),
+        (A::ExportDawWav.into(), "wav"),
+        (A::OpenDawSong.into(), "daw"),
+        (A::SaveDawSong.into(), "daw"),
+        (A::ExportMediaMp4.into(), "mp4"),
+        (A::ExportMediaEdl.into(), "edl"),
+        (A::OpenEdaBoard.into(), "bspcb2"),
+        (A::SaveEdaBoard.into(), "bspcb2"),
+        (A::ExportCadPartStep.into(), "step"),
+        (A::ExportCadPartDxf.into(), "dxf"),
+        (A::OpenModel.into(), "model"),
+        (A::SaveModel.into(), "model"),
+    ];
+    for &(kind, ext) in cases {
+        for stem in ["part v1.2", "part", "a.b.c", "/no such dir.d/part v1.2"] {
+            let want = PathBuf::from(format!("{stem}.{ext}"));
+            assert_eq!(normalize_request_path(kind, stem).unwrap(), want);
+            // A name that already has the extension stays as typed.
+            let typed = format!("{stem}.{ext}");
+            assert_eq!(normalize_request_path(kind, &typed).unwrap(), want);
+            let upper = format!("{stem}.{}", ext.to_uppercase());
+            assert_eq!(
+                normalize_request_path(kind, &upper).unwrap(),
+                PathBuf::from(&upper)
+            );
+        }
+        // One dot only after a trailing dot.
+        assert_eq!(
+            normalize_request_path(kind, "part.").unwrap(),
+            PathBuf::from(format!("part.{ext}"))
+        );
+    }
+    for kind in [
+        PathKind::from(P::ExportCadStep),
+        A::ExportCadPartStep.into(),
+    ] {
+        assert_eq!(
+            normalize_request_path(kind, "part.stp").unwrap(),
+            PathBuf::from("part.stp")
+        );
+    }
+
+    // Imports and folders are used exactly as typed.
+    for kind in [
+        A::ImportDawWav,
+        A::ImportFootage,
+        A::ImportPicture,
+        A::ExportDawStems,
+        A::ExportEdaGerber,
+        A::ExportGamePackage,
+    ] {
+        assert_eq!(
+            normalize_request_path(kind, "take v1.2").unwrap(),
+            PathBuf::from("take v1.2")
+        );
+    }
+    assert!(normalize_request_path(A::ExportGamePackage, "/").is_err());
+}
+
+#[test]
+fn dotted_names_save_export_and_reopen() {
+    let tmp = TempTestDir::new("dotted_names");
+    let mut app = DesktopStudioApp::new_cpu_preview();
+
+    let typed = tmp.path().join("part v1.2");
+    let stl = tmp.path().join("part v1.2.stl");
+    assert_eq!(
+        request(&mut app, PathRequestKind::ExportCadStl, &typed).unwrap(),
+        completed(PathRequestKind::ExportCadStl, &stl)
+    );
+
+    let project = tmp.path().join("part v1.2.bssession");
+    request(&mut app, PathRequestKind::ProjectSaveAs, &typed).unwrap();
+    assert_eq!(app.project_path(), Some(project.clone()));
+    request(&mut app, PathRequestKind::ProjectOpen, &typed).unwrap();
+    assert_eq!(app.project_path(), Some(project.clone()));
+
+    // A copy under another extension opens by its exact name.
+    let backup = tmp.path().join("part v1.2.bssession.bak");
+    fs::copy(&project, &backup).unwrap();
+    request(&mut app, PathRequestKind::ProjectOpen, &backup).unwrap();
+    assert_eq!(app.project_path(), Some(backup));
+}
+
+#[test]
+fn project_names_keep_a_typed_extension() {
+    use PathRequestKind as P;
+    for kind in [P::ProjectSaveAs, P::ProjectOpen] {
+        for name in ["it's a project.bs", "scene v1.2.bs", "scene.BS", "a.json"] {
+            assert_eq!(
+                normalize_request_path(kind, name).unwrap(),
+                PathBuf::from(name)
+            );
+        }
+        for name in ["scene v1.2", "scene v1.2b", "a.b.c", "Dr. Who scene"] {
+            assert_eq!(
+                normalize_request_path(kind, name).unwrap(),
+                PathBuf::from(format!("{name}.bssession"))
+            );
+        }
+    }
+    // Exports still end in their own format.
+    assert_eq!(
+        normalize_request_path(P::ExportCadStl, "part.bs").unwrap(),
+        PathBuf::from("part.bs.stl")
+    );
+
+    let tmp = TempTestDir::new("project_bs");
+    let mut app = DesktopStudioApp::new_cpu_preview();
+    let project = tmp.path().join("it's a project.bs");
+    request(&mut app, P::ProjectSaveAs, &project).unwrap();
+    assert_eq!(names(tmp.path()), ["it's a project.bs"]);
+    assert_eq!(app.project_path(), Some(project.clone()));
+
+    // The exact name wins over a longer one beside it.
+    fs::write(tmp.path().join("it's a project.bs.bssession"), b"other").unwrap();
+    let mut reopened = DesktopStudioApp::new_cpu_preview();
+    request(&mut reopened, P::ProjectOpen, &project).unwrap();
+    assert_eq!(reopened.project_path(), Some(project));
+}
+
+#[test]
+fn drives_without_hard_links_still_never_overwrite() {
+    let tmp = TempTestDir::new("no_hard_links");
+    let errors = [
+        io::ErrorKind::Unsupported,
+        io::ErrorKind::PermissionDenied,
+        io::ErrorKind::CrossesDevices,
+        io::ErrorKind::TooManyLinks,
+        io::ErrorKind::Other,
+    ];
+    let mut expected = Vec::new();
+    for (i, kind) in errors.into_iter().enumerate() {
+        let no_links = |_: &Path, _: &Path| Err(io::Error::from(kind));
+        let path = tmp.path().join(format!("new {i}.bin"));
+        write_new_bytes_with_link(&path, b"payload", false, no_links).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"payload");
+
+        let error = write_new_bytes_with_link(&path, b"other", false, no_links).unwrap_err();
+        assert!(error.contains("refusing to overwrite"), "{error}");
+        assert_eq!(fs::read(&path).unwrap(), b"payload");
+
+        // Another program creates the file after every earlier check.
+        let raced = tmp.path().join(format!("raced {i}.bin"));
+        let error = write_new_bytes_with_link(&raced, b"ours", false, |_, to| {
+            fs::write(to, b"theirs")?;
+            Err(io::Error::from(kind))
+        })
+        .unwrap_err();
+        assert!(error.contains("refusing to overwrite"), "{error}");
+        assert_eq!(fs::read(&raced).unwrap(), b"theirs");
+        expected.extend([format!("new {i}.bin"), format!("raced {i}.bin")]);
+    }
+
+    // Exactly one of several writers of the same name wins, with its whole file.
+    let target = tmp.path().join("contested.bin");
+    let barrier = Barrier::new(4);
+    let winners: Vec<u8> = thread::scope(|scope| {
+        let writers: Vec<_> = (0..4_u8)
+            .map(|id| {
+                let (target, barrier) = (&target, &barrier);
+                scope.spawn(move || {
+                    barrier.wait();
+                    write_new_bytes_with_link(target, &vec![id; 100_000], false, |_, _| {
+                        Err(io::ErrorKind::Unsupported.into())
+                    })
+                    .is_ok()
+                    .then_some(id)
+                })
+            })
+            .collect();
+        writers
+            .into_iter()
+            .filter_map(|writer| writer.join().unwrap())
+            .collect()
+    });
+    assert_eq!(winners.len(), 1);
+    assert_eq!(fs::read(&target).unwrap(), vec![winners[0]; 100_000]);
+    expected.push("contested.bin".into());
+    expected.sort();
+    assert_eq!(names(tmp.path()), expected, "no staging files left");
+}
+
+#[test]
+fn authoring_kinds_describe_themselves_and_drive_the_prompt() {
+    let mut state = PathRequestState::default();
+    for kind in AuthoringPathKind::ALL {
+        state.open(kind, "x");
+        assert_eq!(state.path_kind(), Some(kind.into()));
+        assert_eq!(state.kind(), None, "not a Studio panel request");
+        assert_eq!(state.title(), Some(kind.title()));
+        assert!(!kind.noun().is_empty());
+        assert!(!kind.is_folder() || kind.is_write());
+    }
+    let mut titles: Vec<_> = AuthoringPathKind::ALL.map(AuthoringPathKind::title).into();
+    titles.sort_unstable();
+    titles.dedup();
+    assert_eq!(titles.len(), AuthoringPathKind::ALL.len());
+
+    // Every kind reports a missing folder or file and touches nothing.
+    let tmp = TempTestDir::new("authoring_missing");
+    let mut app = DesktopStudioApp::new_cpu_preview();
+    for kind in AuthoringPathKind::ALL {
+        let error = request(&mut app, kind, &tmp.path().join("absent/file")).unwrap_err();
+        assert!(error.contains("Parent folder does not exist"), "{error}");
+        if !kind.is_write() {
+            let error = request(&mut app, kind, &tmp.path().join("missing")).unwrap_err();
+            let want = format!("No {} file at", kind.noun());
+            assert!(error.contains(&want), "{error}");
+        }
+    }
+    assert!(names(tmp.path()).is_empty());
+}
+
+#[test]
+fn daw_wav_stems_and_song_use_chosen_paths() {
+    use AuthoringPathKind as A;
+    let tmp = TempTestDir::new("daw");
+    let take = tmp.path().join("take v1.2.wav");
+    fs::write(&take, wav_bytes(DAW_SAMPLE_RATE as usize / 4)).unwrap();
+
+    let mut app = DesktopStudioApp::new_cpu_preview();
+    let wav = tmp.path().join("mix.wav");
+    let error = request(&mut app, A::ExportDawWav, &wav).unwrap_err();
+    assert!(error.contains("Open DAW v2 Workspace first"), "{error}");
+    app.select_studio(StudioId::Audio);
+    app.open_daw_workspace().unwrap();
+    let error = request(&mut app, A::ExportDawWav, &wav).unwrap_err();
+    assert!(error.contains("nothing to export"), "{error}");
+    assert!(!wav.exists());
+
+    request(&mut app, A::ImportDawWav, &take).unwrap();
+    assert_eq!(app.daw_workspace().unwrap().track_names(), ["take v1.2"]);
+
+    let exported = export_new_then_overwrite(&mut app, A::ExportDawWav, &wav);
+    let bounce = app.daw_workspace().unwrap().last_bounce().unwrap();
+    assert_eq!(exported, bounce.master);
+    assert_eq!(fs::read(&wav).unwrap(), bounce.master);
+
+    let folders = tmp.path().join("stems");
+    fs::create_dir(&folders).unwrap();
+    export_to_folders(&mut app, A::ExportDawStems, &folders);
+    let files = names(&folders.join("new v1.2"));
+    assert_eq!(files.len(), 3, "{files:?}");
+    assert!(files.contains(&"master.wav".to_owned()));
+    assert!(files.contains(&"song.daw".to_owned()));
+
+    // Saving makes the song clean, so another may be opened.
+    let song = tmp.path().join("song.daw");
+    assert!(app.daw_workspace().unwrap().dirty());
+    let error = request(&mut app, A::OpenDawSong, &folders.join("new v1.2/song.daw")).unwrap_err();
+    assert!(error.contains("Save the song"), "{error}");
+    export_new_then_overwrite(&mut app, A::SaveDawSong, &song);
+    let ws = app.daw_workspace().unwrap();
+    assert!(!ws.dirty());
+    assert_eq!(ws.path(), Some(song.as_path()));
+    let mut saved = DawWorkspace::new(1.0).unwrap();
+    saved.load_daw_file(&song).unwrap();
+    assert_eq!(saved.track_names(), ["take v1.2"]);
+
+    // Opening works from a closed workspace, and a bad file leaves it closed.
+    let mut other = DesktopStudioApp::new_cpu_preview();
+    other.select_studio(StudioId::Audio);
+    let corrupt = tmp.path().join("corrupt.daw");
+    fs::write(&corrupt, b"not a song").unwrap();
+    assert!(request(&mut other, A::OpenDawSong, &corrupt).is_err());
+    assert!(other.daw_workspace().is_none());
+    request(&mut other, A::OpenDawSong, &tmp.path().join("song")).unwrap();
+    assert_eq!(other.daw_workspace().unwrap().track_names(), ["take v1.2"]);
+}
+
+#[test]
+fn media_footage_edl_and_mp4_use_chosen_paths() {
+    use AuthoringPathKind as A;
+    let tmp = TempTestDir::new("media");
+    let mut app = DesktopStudioApp::new_cpu_preview();
+    app.select_studio(StudioId::Media);
+
+    let edl = export_new_then_overwrite(&mut app, A::ExportMediaEdl, &tmp.path().join("cut.edl"));
+    assert!(String::from_utf8(edl).unwrap().contains("INTRO_SHOT"));
+
+    // The selected clip gets the file. Clip 3 is on an audio track.
+    let sound = tmp.path().join("bed.wav");
+    fs::write(&sound, wav_bytes(DAW_SAMPLE_RATE as usize)).unwrap();
+    app.workspace.interactive.media.selected_clip_idx = 2;
+    match request(&mut app, A::ImportFootage, &sound) {
+        Ok(_) => {
+            let footage = app.media_footage();
+            assert_eq!(footage.len(), 1);
+            assert_eq!(footage[0].clip_id, 3);
+            assert_eq!(footage[0].footage.path, sound);
+        }
+        Err(error) => {
+            assert!(error.contains("FFmpeg is unavailable"), "{error}");
+            assert!(app.media_footage().is_empty());
+        }
+    }
+    app.workspace.interactive.media.clips.clear();
+    let error = request(&mut app, A::ImportFootage, &sound).unwrap_err();
+    assert!(error.contains("Select a Media clip"), "{error}");
+
+    let mut app = DesktopStudioApp::new_cpu_preview();
+    app.select_studio(StudioId::Media);
+    let movie = tmp.path().join("reel v1.2.mp4");
+    if desktop_studio::resolve_studio_ffmpeg().is_ok() {
+        let bytes = export_new_then_overwrite(&mut app, A::ExportMediaMp4, &movie);
+        assert_eq!(&bytes[4..8], b"ftyp");
+        assert_eq!(names(tmp.path()), ["bed.wav", "cut.edl", "reel v1.2.mp4"]);
+    } else {
+        let error = request(&mut app, A::ExportMediaMp4, &movie).unwrap_err();
+        assert!(error.contains("ffmpeg"), "{error}");
+        assert_eq!(names(tmp.path()), ["bed.wav", "cut.edl"]);
+    }
+}
+
+#[test]
+fn pictures_import_as_layers() {
+    let tmp = TempTestDir::new("picture");
+    let mut app = DesktopStudioApp::new_cpu_preview();
+    app.select_studio(StudioId::ImageTexture);
+    let picture = tmp.path().join("photo.png");
+    let png = mediaio::export_rgba_png_bytes(8, 4, &[200; 8 * 4 * 4]).unwrap();
+    fs::write(&picture, png).unwrap();
+    request(&mut app, AuthoringPathKind::ImportPicture, &picture).unwrap();
+    let doc = app.workspace.interactive.image_doc.as_ref().unwrap();
+    assert!(doc.layers().iter().any(|layer| layer.name == "photo.png"));
+
+    let layers = doc.layer_count();
+    fs::write(&picture, b"not a picture").unwrap();
+    assert!(request(&mut app, AuthoringPathKind::ImportPicture, &picture).is_err());
+    let doc = app.workspace.interactive.image_doc.as_ref().unwrap();
+    assert_eq!(doc.layer_count(), layers);
+}
+
+#[test]
+fn boards_and_gerber_use_chosen_paths() {
+    use AuthoringPathKind as A;
+    let tmp = TempTestDir::new("eda");
+    let mut app = DesktopStudioApp::new_cpu_preview();
+    app.select_studio(StudioId::Eda);
+    let file = tmp.path().join("board.bspcb2");
+    let error = request(&mut app, A::SaveEdaBoard, &file).unwrap_err();
+    assert!(error.contains("No active .bspcb2"), "{error}");
+
+    // Without a board document the grid board is exported.
+    let grid = tmp.path().join("grid");
+    request(&mut app, A::ExportEdaGerber, &grid).unwrap();
+    assert!(names(&grid).contains(&"top.gbr".to_owned()));
+
+    let mut board = EdaBoardDocument::reference_regulator_sensor_board().unwrap();
+    board.route().unwrap();
+    let revision = board.revision_sha256().unwrap();
+    app.set_eda_board_doc(Some(board));
+    let folders = tmp.path().join("gerber");
+    fs::create_dir(&folders).unwrap();
+    export_to_folders(&mut app, A::ExportEdaGerber, &folders);
+    verify_fab_bundle(&folders.join("new v1.2")).unwrap();
+    verify_fab_bundle(&folders.join("empty")).unwrap();
+
+    // An unsaved board is kept. Once saved, another may be opened.
+    let small = tmp.path().join("small v1.2.bspcb2");
+    let blank = EdaBoardDocument::new("small", 20.0, 10.0).unwrap();
+    blank.save_new(&small).unwrap();
+    let error = request(&mut app, A::OpenEdaBoard, &small).unwrap_err();
+    assert!(error.contains("Save the board"), "{error}");
+    let kept = app.eda_board_doc().unwrap().revision_sha256().unwrap();
+    assert_eq!(kept, revision);
+    export_new_then_overwrite(&mut app, A::SaveEdaBoard, &file);
+    let saved = EdaBoardDocument::open(&file).unwrap();
+    assert_eq!(saved.revision_sha256().unwrap(), revision);
+
+    request(&mut app, A::OpenEdaBoard, &tmp.path().join("small v1.2")).unwrap();
+    assert_eq!(app.eda_board_doc().unwrap().name, "small");
+    assert!(!app.can_undo_document(DocumentKind::Eda));
+}
+
+#[test]
+fn the_open_cad_part_exports_step_and_dxf() {
+    use AuthoringPathKind as A;
+    let tmp = TempTestDir::new("cad_part");
+    let mut app = DesktopStudioApp::new_cpu_preview();
+    let step = tmp.path().join("part v1.2.step");
+    let dxf = tmp.path().join("part v1.2.dxf");
+    for (kind, path) in [(A::ExportCadPartStep, &step), (A::ExportCadPartDxf, &dxf)] {
+        let error = request(&mut app, kind, path).unwrap_err();
+        assert!(error.contains("no CAD part is open"), "{error}");
+    }
+    if !is_occt_available() {
+        let error = app
+            .create_cad_part(OcctBrepPreset::ChamferedBlock)
+            .unwrap_err();
+        assert!(error.contains("requires the native OCCT library"));
+        return;
+    }
+    app.create_cad_part(OcctBrepPreset::ChamferedBlock).unwrap();
+    let id = app.active_cad_part().unwrap().part_id().to_owned();
+    let bytes = export_new_then_overwrite(&mut app, A::ExportCadPartStep, &step);
+    let text = String::from_utf8(bytes).unwrap();
+    assert!(text.contains("ISO-10303-21") && text.contains(&id));
+    let bytes = export_new_then_overwrite(&mut app, A::ExportCadPartDxf, &dxf);
+    assert!(String::from_utf8(bytes).unwrap().contains("ENTITIES"));
+}
+
+#[test]
+fn models_save_and_open_at_chosen_paths() {
+    use AuthoringPathKind as A;
+    let tmp = TempTestDir::new("model");
+    let file = tmp.path().join("tower v1.2.model");
+    let mut app = DesktopStudioApp::new_cpu_preview();
+    app.select_studio(StudioId::Dcc);
+    assert!(request(&mut app, A::SaveModel, &file).is_err());
+    app.run_script_text("model_new\nmodel_set floors 4")
+        .unwrap();
+    let triangles = app.dag().source_tri_count;
+    let error = request(&mut app, A::OpenModel, &file).unwrap_err();
+    assert!(error.contains("No model file at"), "{error}");
+    let bytes = export_new_then_overwrite(&mut app, A::SaveModel, &file);
+    assert_eq!(fs::read(&file).unwrap(), bytes);
+
+    // The saved model may be replaced, and later plain saves go on working.
+    app.run_script_text("model_new").unwrap();
+    assert_ne!(app.dag().source_tri_count, triangles);
+    let error = request(&mut app, A::OpenModel, &file).unwrap_err();
+    assert!(error.contains("Save your model"), "{error}");
+    request(&mut app, A::SaveModel, &tmp.path().join("second")).unwrap();
+    request(&mut app, A::OpenModel, &tmp.path().join("tower v1.2")).unwrap();
+    assert_eq!(app.dag().source_tri_count, triangles);
+}
+
+#[test]
+fn game_packages_fill_a_chosen_folder() {
+    let tmp = TempTestDir::new("game");
+    let mut app = DesktopStudioApp::new_cpu_preview();
+    let kind = AuthoringPathKind::ExportGamePackage;
+    if desktop_studio::resolve_broadsword_game_exe(None).is_err() {
+        let error = request(&mut app, kind, &tmp.path().join("game")).unwrap_err();
+        assert!(error.contains("broadsword-game"), "{error}");
+        assert!(names(tmp.path()).is_empty(), "no partial package is left");
+        return;
+    }
+    export_to_folders(&mut app, kind, tmp.path());
+    desktop_studio::verify_portable_game_package(&tmp.path().join("new v1.2")).unwrap();
+    desktop_studio::verify_portable_game_package(&tmp.path().join("empty")).unwrap();
+}
+
+#[test]
+fn loading_a_project_clears_undo_history_and_saving_keeps_it() {
+    let tmp = TempTestDir::new("undo_history");
+    let first = tmp.path().join("first.bssession");
+    let second = tmp.path().join("second.bssession");
+    let mut app = DesktopStudioApp::new_cpu_preview();
+    let kind = DocumentKind::Sim;
+    let default_load = app.workspace.interactive.sim.load_kn;
+    app.save_project_as(&first).unwrap();
+    app.save_project_as(&second).unwrap();
+
+    // Back at the default, the live document matches both projects, so only
+    // clearing the history can drop the redo entry.
+    let leave_redo = |app: &mut DesktopStudioApp| {
+        app.sim_apply_undoable_edit(SimEdit::SetLoad(default_load + 5.0))
+            .unwrap();
+        assert!(app.undo_document(kind).unwrap());
+        assert!(app.can_redo_document(kind));
+    };
+    leave_redo(&mut app);
+    app.handle_event(HostEvent::QuickLoadSession).unwrap();
+    // A project with nothing but defaults reports its settings.
+    assert!(
+        app.mode_status.contains("settings only imported"),
+        "{}",
+        app.mode_status
+    );
+    assert!(!app.can_redo_document(kind), "F7 reload");
+    assert!(!app.any_document_is_dirty());
+
+    leave_redo(&mut app);
+    app.open_project(&first).unwrap();
+    assert!(!app.can_redo_document(kind), "open");
+    assert!(!app.any_document_is_dirty());
+
+    leave_redo(&mut app);
+    request(&mut app, PathRequestKind::ProjectOpen, &second).unwrap();
+    assert!(!app.can_redo_document(kind), "open through the prompt");
+    assert_eq!(app.workspace.interactive.sim.load_kn, default_load);
+
+    // A failed open keeps the project and its history.
+    leave_redo(&mut app);
+    let corrupt = tmp.path().join("corrupt.bssession");
+    fs::write(&corrupt, b"not a project").unwrap();
+    assert!(request(&mut app, PathRequestKind::ProjectOpen, &corrupt).is_err());
+    assert!(app.can_redo_document(kind));
+
+    // Each way of saving marks the documents clean and keeps their undo steps.
+    let overwritten = tmp.path().join("overwritten.bssession");
+    fs::write(&overwritten, b"old").unwrap();
+    for (step, save) in [
+        (|app| app.save_project().map(drop)) as fn(&mut DesktopStudioApp) -> Result<(), String>,
+        |app| app.handle_event(HostEvent::QuickSaveSession).map(drop),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        app.sim_apply_undoable_edit(SimEdit::SetLoad(default_load + 10.0 + step as f32))
+            .unwrap();
+        assert!(app.document_is_dirty(kind));
+        save(&mut app).unwrap();
+        assert!(!app.document_is_dirty(kind), "save {step}");
+        assert!(app.can_undo_document(kind), "save {step}");
+    }
+    app.sim_apply_undoable_edit(SimEdit::SetLoad(default_load + 20.0))
+        .unwrap();
+    app.open_path_request(
+        PathRequestKind::ProjectSaveAs,
+        overwritten.display().to_string(),
+    );
+    app.submit_path_request().unwrap();
+    app.confirm_path_overwrite().unwrap();
+    assert!(!app.document_is_dirty(kind));
+    assert!(app.undo_document(kind).unwrap());
+    assert!(
+        app.document_is_dirty(kind),
+        "the save point moved with the save"
     );
 }

@@ -8,6 +8,7 @@
 //!
 //! The workspace is decoder agnostic: any [`FrameSource`] can feed it. The live
 //! Studio uses [`GeneratedSource`] reels derived from the legacy Media clip list.
+//! Clips bound to a file decode it instead (see [`crate::media_import`]).
 //! The Glass Orchard cut editor (`media_cut.rs`) and its MOV delivery are a
 //! separate document and are unchanged.
 
@@ -15,6 +16,7 @@ use crate::{
     DesktopStudioApp,
     audio_mix::local,
     background_jobs::BackgroundComputePool,
+    media_import::{Footage, FootageError, FootageVideo, load_audio},
     studio_shell::{MediaStudioState, StudioId, StudioMode},
     viewport::{StudioFramebuffer, VIEWPORT_RECT, rgb},
 };
@@ -88,10 +90,12 @@ pub struct GeneratedReel {
     pub bottom: [u8; 3],
 }
 
-/// Decoder-free [`FrameSource`] of [`GeneratedReel`]s.
+/// [`FrameSource`] of [`GeneratedReel`]s, plus the decoded files of clips that
+/// are bound to footage.
 #[derive(Debug, Clone, Default)]
 pub struct GeneratedSource {
     reels: BTreeMap<u32, GeneratedReel>,
+    footage: BTreeMap<u32, FootageVideo>,
 }
 
 impl GeneratedSource {
@@ -102,10 +106,27 @@ impl GeneratedSource {
 
 impl FrameSource for GeneratedSource {
     fn frame_count(&self, asset_id: u32) -> Option<u64> {
-        self.reels.get(&asset_id).map(|r| r.frames)
+        match self.footage.get(&asset_id) {
+            Some(video) => Some(video.frames),
+            None => self.reels.get(&asset_id).map(|r| r.frames),
+        }
     }
 
     fn decode(&mut self, asset_id: u32, frame: u64, w: u32, h: u32) -> Result<Vec<u8>, String> {
+        if self.footage.contains_key(&asset_id) {
+            // One open decoder at a time: each can hold a lot of video memory.
+            for (&id, video) in &mut self.footage {
+                if id != asset_id {
+                    video.close();
+                }
+            }
+        }
+        if let Some(video) = self.footage.get_mut(&asset_id) {
+            if frame >= video.frames {
+                return Err("footage frame out of range".into());
+            }
+            return video.decode(frame, w, h).map_err(err);
+        }
         let reel = self.reels.get(&asset_id).ok_or("unbound generated reel")?;
         if frame >= reel.frames {
             return Err("generated frame out of range".into());
@@ -162,6 +183,9 @@ struct Audio {
     sources: BTreeMap<u32, Arc<[StereoF32]>>,
     fades: BTreeMap<ClipId, (Fade, Fade)>,
     gains_db: BTreeMap<ClipId, f32>,
+    /// Files of bound clips that could not be decoded. Mixing is refused while
+    /// there are any, so a missing file never turns into silence.
+    offline: Vec<FootageError>,
 }
 
 /// NLE sequence + compositor grade + display transform + motion title + audio mix.
@@ -224,6 +248,7 @@ impl<S: FrameSource + Clone + Send + 'static> MediaWorkspace<S> {
                 sources: BTreeMap::new(),
                 fades: BTreeMap::new(),
                 gains_db: BTreeMap::new(),
+                offline: Vec::new(),
             },
             srgb_lut: (0..=255u8)
                 .map(|v| srgb_to_linear_f32(f32::from(v) / 255.0))
@@ -340,6 +365,7 @@ impl<S: FrameSource + Clone + Send + 'static> MediaWorkspace<S> {
             sources,
             fades,
             gains_db,
+            offline: Vec::new(),
         };
         Self::build_mixer(&self.edit, self.config.sample_rate, &audio)?;
         self.audio = audio;
@@ -361,6 +387,9 @@ impl<S: FrameSource + Clone + Send + 'static> MediaWorkspace<S> {
     }
 
     pub fn mixer(&self) -> Result<AudioMixer, String> {
+        if let Some(e) = self.audio.offline.first() {
+            return Err(e.to_string());
+        }
         Self::build_mixer(&self.edit, self.config.sample_rate, &self.audio)
     }
 
@@ -430,6 +459,7 @@ impl<S: FrameSource + Clone + Send + 'static> MediaWorkspace<S> {
             sources: self.audio.sources.clone(),
             fades: self.audio.fades.clone(),
             gains_db: self.audio.gains_db.clone(),
+            offline: self.audio.offline.clone(),
         };
         Ok(copy)
     }
@@ -739,6 +769,17 @@ fn tint(name: &str) -> ([u8; 3], [u8; 3]) {
     ([c(0), c(7), c(14)], [c(21) / 3, c(3) / 3, c(10) / 3])
 }
 
+/// The generated sound of an unbound audio clip.
+fn tone(clip_id: u32, samples: u64, sample_rate: u32) -> Arc<[StereoF32]> {
+    let hz = 110.0 * f32::from(1 + (clip_id % 5) as u8);
+    (0..samples)
+        .map(|i| {
+            let v = (std::f32::consts::TAU * hz * i as f32 / sample_rate as f32).sin() * 0.25;
+            [v, v]
+        })
+        .collect()
+}
+
 /// A track and the frame ranges already placed on it.
 type Lane = (nle::TrackId, Vec<(u64, u64)>);
 
@@ -750,6 +791,17 @@ pub fn workspace_from_studio(
     media: &MediaStudioState,
     config: MediaWorkspaceConfig,
 ) -> Result<MediaWorkspace, String> {
+    workspace_with_footage(media, config, &BTreeMap::new())
+}
+
+/// As [`workspace_from_studio`], with the clips in `bound` playing their files.
+/// A file that cannot be decoded does not fail the build: its picture fails
+/// when it is rendered, and its sound when it is mixed.
+pub(crate) fn workspace_with_footage(
+    media: &MediaStudioState,
+    config: MediaWorkspaceConfig,
+    bound: &BTreeMap<u32, Footage>,
+) -> Result<MediaWorkspace, String> {
     config.validate()?;
     let fps = config.fps;
     let step = config.ticks_per_sec() / u64::from(fps);
@@ -759,6 +811,7 @@ pub fn workspace_from_studio(
     let mut sources = BTreeMap::new();
     let mut fades = BTreeMap::new();
     let mut gains = BTreeMap::new();
+    let mut offline = Vec::new();
     let per_frame = u64::from(config.sample_rate / fps);
     for clip in &media.clips {
         let start = frames_of(clip.start_sec, fps);
@@ -787,24 +840,31 @@ pub fn workspace_from_studio(
         let id = edit
             .add_clip(*track, asset, start * step, len * step, 0, len * step)
             .map_err(err)?;
+        let footage = bound.get(&clip.id).map(|f| {
+            let first = (f.source_in_sec * f64::from(fps)).round() as u64;
+            (&f.path, first)
+        });
         if audio {
             let samples = len * per_frame;
-            let hz = 110.0 * f32::from(1 + (clip.id % 5) as u8);
-            let tone: Vec<StereoF32> = (0..samples)
-                .map(|i| {
-                    let v = (std::f32::consts::TAU * hz * i as f32 / config.sample_rate as f32)
-                        .sin()
-                        * 0.25;
-                    [v, v]
-                })
-                .collect();
-            sources.insert(asset, Arc::from(tone));
+            let sound = match footage {
+                Some((path, first)) => load_audio(path, first, fps, samples, config.sample_rate)
+                    .unwrap_or_else(|e| {
+                        offline.push(e);
+                        Arc::from(vec![[0.0; 2]; samples as usize])
+                    }),
+                None => tone(clip.id, samples, config.sample_rate),
+            };
+            sources.insert(asset, sound);
             let edge = Fade::new(
                 (u64::from(config.sample_rate) / 100).min(samples / 2),
                 FadeCurve::Linear,
             );
             fades.insert(id, (edge, edge));
             gains.insert(id, clip.gain_db.clamp(-96.0, 24.0));
+        } else if let Some((path, first)) = footage {
+            source
+                .footage
+                .insert(asset, FootageVideo::new(path.clone(), first, len, fps));
         } else {
             let (top, bottom) = tint(&clip.name);
             source.insert(
@@ -819,6 +879,7 @@ pub fn workspace_from_studio(
     }
     let mut ws = MediaWorkspace::new(config, edit, source)?;
     ws.set_audio(sources, fades, gains)?;
+    ws.audio.offline = offline;
     Ok(ws)
 }
 
@@ -855,8 +916,9 @@ impl LiveMedia {
     pub(crate) fn restore(
         media: &MediaStudioState,
         snapshot: LiveMediaSnapshot,
+        bound: &BTreeMap<u32, Footage>,
     ) -> Result<Self, String> {
-        let mut ws = workspace_from_studio(media, snapshot.config)?;
+        let mut ws = workspace_with_footage(media, snapshot.config, bound)?;
         ws.set_grade(snapshot.grade)?;
         ws.set_display(snapshot.display)?;
         if let Some((comp, start_sec)) = snapshot.title {
@@ -907,14 +969,19 @@ impl DesktopStudioApp {
             return Err("Wait for the media export to finish".into());
         }
         let media = &self.workspace.interactive.media;
-        let ws = workspace_from_studio(media, config)?;
+        self.media_import.sync(&media.clips);
+        let bound = self.media_import.bindings(&media.clips);
+        let ws = workspace_with_footage(media, config, &bound)?;
         self.media_workspace = Some(Box::new(LiveMedia {
             ws,
             clips: media.clips.clone(),
             shown: None,
             export: None,
         }));
-        self.mode_status = "Media workspace open".into();
+        self.mode_status = match self.footage_problem() {
+            Some(problem) => format!("{problem}. Media workspace open"),
+            None => "Media workspace open".into(),
+        };
         Ok(())
     }
 
@@ -946,25 +1013,54 @@ impl DesktopStudioApp {
         })
     }
 
+    /// First bound file that cannot be used, if any.
+    fn footage_problem(&self) -> Option<FootageError> {
+        self.media_footage().into_iter().find_map(|f| f.problem)
+    }
+
+    /// Rebuild the open workspace from the clip list and its bindings, keeping
+    /// the format, grade, display transform and title.
+    pub(crate) fn rebuild_media_workspace(&mut self) -> Result<(), String> {
+        let media = &self.workspace.interactive.media;
+        self.media_import.sync(&media.clips);
+        let Some(live) = self.media_workspace.as_mut() else {
+            return Ok(());
+        };
+        let bound = self.media_import.bindings(&media.clips);
+        let mut ws = workspace_with_footage(media, live.ws.config(), &bound)?;
+        ws.set_grade(live.ws.grade)?;
+        ws.set_display(live.ws.display.clone())?;
+        if let Some(title) = live.ws.title.take() {
+            ws.set_title(title.comp, title.start_sec)?;
+        }
+        live.ws = ws;
+        live.clips = media.clips.clone();
+        live.shown = None;
+        Ok(())
+    }
+
     /// Composite the frame at the Media playhead, rebuilding the sequence if
     /// the clip list changed. Unchanged frames are served from the last result.
     pub fn media_workspace_frame(&mut self) -> Result<&MediaFrame, String> {
+        let live = self
+            .media_workspace
+            .as_ref()
+            .ok_or("No media workspace open")?;
+        // Sound that was missing is loaded once its file is back.
+        let returned = live
+            .ws
+            .audio
+            .offline
+            .iter()
+            .any(|e| matches!(e, FootageError::Missing(path) if path.is_file()));
+        if returned || live.clips != self.workspace.interactive.media.clips {
+            self.rebuild_media_workspace()?;
+        }
         let media = &self.workspace.interactive.media;
         let live = self
             .media_workspace
             .as_mut()
             .ok_or("No media workspace open")?;
-        if live.clips != media.clips {
-            let mut ws = workspace_from_studio(media, live.ws.config())?;
-            ws.set_grade(live.ws.grade)?;
-            ws.set_display(live.ws.display.clone())?;
-            if let Some(title) = live.ws.title.take() {
-                ws.set_title(title.comp, title.start_sec)?;
-            }
-            live.ws = ws;
-            live.clips = media.clips.clone();
-            live.shown = None;
-        }
         let count = live.ws.frame_count();
         if count == 0 {
             return Err("Media timeline is empty".into());
@@ -978,6 +1074,11 @@ impl DesktopStudioApp {
 
     /// Start exporting the live workspace on the background pool. Returns the job id.
     pub fn start_media_workspace_export(&mut self, dest: &Path) -> Result<u64, String> {
+        if self.media_workspace.is_some()
+            && let Some(problem) = self.footage_problem()
+        {
+            return Err(problem.to_string());
+        }
         let live = self
             .media_workspace
             .as_mut()
@@ -1003,6 +1104,9 @@ impl DesktopStudioApp {
 
     /// Collect a finished export, if any. Called every Studio tick.
     pub fn poll_media_workspace_export(&mut self) -> Option<Result<MediaExportReport, String>> {
+        // Give the right half of a new split its file before the next edit.
+        self.media_import
+            .sync(&self.workspace.interactive.media.clips);
         let live = self.media_workspace.as_mut()?;
         let job = live.export.as_ref()?;
         let job_id = job.job_id;

@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use editor_shell::viewport_state::ViewportInspectorState;
 use raster::brush_engine::lag::{LagError, LagRecorder, LagSample, LagStats};
@@ -36,6 +37,25 @@ use crate::studio_shell::TexturePaintCanvas;
 
 const DEFAULT_MAX_UNDO: usize = 64;
 const DEFAULT_PBR_MAX_DIM: usize = 4096;
+
+static NEXT_IMAGE_DOC_ID: AtomicU64 = AtomicU64::new(1);
+
+fn next_image_doc_id() -> u64 {
+    NEXT_IMAGE_DOC_ID.fetch_add(1, Ordering::Relaxed)
+}
+
+fn remap_revisions_after_remove(revisions: &mut VecDeque<TileRevision>, removed_index: usize) {
+    revisions.retain_mut(|rev| {
+        if rev.layer == removed_index {
+            false
+        } else {
+            if rev.layer > removed_index {
+                rev.layer -= 1;
+            }
+            true
+        }
+    });
+}
 
 /// Default studio showcase object IDs (`StudioFloor`, `SkinBust`, `ClothBanner`)
 /// used when syncing an authored PBR material into [`LiveViewportEngine`].
@@ -291,6 +311,9 @@ struct ActiveStroke {
 /// `brush-engine` dirty-tile tracking & lag telemetry, and `texture-author` PBR export.
 #[derive(Clone, Debug)]
 pub struct ImageDocument {
+    doc_id: u64,
+    next_layer_id: u64,
+    layer_ids: Vec<u64>,
     width: u32,
     height: u32,
     layers: Vec<ImageLayer>,
@@ -312,6 +335,9 @@ impl ImageDocument {
         let dirty_tiles = DirtyTiles::new(width as usize, height as usize, DEFAULT_TILE_SIZE)?;
         let base = ImageLayer::new("Base", BlendMode::Normal, 1.0)?;
         Ok(Self {
+            doc_id: next_image_doc_id(),
+            next_layer_id: 2,
+            layer_ids: vec![1],
             width,
             height,
             layers: vec![base],
@@ -367,7 +393,12 @@ impl ImageDocument {
         let mut dirty_tiles = DirtyTiles::new(width as usize, height as usize, DEFAULT_TILE_SIZE)?;
         let full = TileRect::new(0, 0, width as usize, height as usize);
         let _ = dirty_tiles.mark_rect(full)?;
+        let layer_ids: Vec<u64> = (1..=layers.len() as u64).collect();
+        let next_layer_id = (layers.len() as u64).saturating_add(1);
         Ok(Self {
+            doc_id: next_image_doc_id(),
+            next_layer_id,
+            layer_ids,
             width,
             height,
             layers,
@@ -379,6 +410,24 @@ impl ImageDocument {
             active_stroke: None,
             stroke_count,
         })
+    }
+
+    /// Unique runtime identity assigned when this document instance is created or restored.
+    #[must_use]
+    pub fn doc_id(&self) -> u64 {
+        self.doc_id
+    }
+
+    /// Unique per-document identity of the layer at `index`, if present.
+    #[must_use]
+    pub fn layer_id(&self, index: usize) -> Option<u64> {
+        self.layer_ids.get(index).copied()
+    }
+
+    fn alloc_layer_id(&mut self) -> u64 {
+        let id = self.next_layer_id;
+        self.next_layer_id = self.next_layer_id.saturating_add(1);
+        id
     }
 
     #[must_use]
@@ -440,6 +489,24 @@ impl ImageDocument {
         self.redo_stack.len()
     }
 
+    /// Appends a pre-built layer on top of the stack without clearing paint undo/redo history.
+    pub fn push_layer(&mut self, layer: ImageLayer) -> Result<usize, ImageDocError> {
+        if !layer.opacity.is_finite() || !(0.0..=1.0).contains(&layer.opacity) {
+            return Err(ImageDocError::InvalidOpacity(layer.opacity));
+        }
+        if !layer.default_roughness.is_finite() || !(0.0..=1.0).contains(&layer.default_roughness) {
+            return Err(ImageDocError::InvalidPbrParameter("roughness"));
+        }
+        if !layer.default_metallic.is_finite() || !(0.0..=1.0).contains(&layer.default_metallic) {
+            return Err(ImageDocError::InvalidPbrParameter("metallic"));
+        }
+        let id = self.alloc_layer_id();
+        self.layers.push(layer);
+        self.layer_ids.push(id);
+        self.mark_all_dirty()?;
+        Ok(self.layers.len() - 1)
+    }
+
     /// Appends a new empty layer on top of the stack and returns its index.
     pub fn add_layer(
         &mut self,
@@ -448,9 +515,7 @@ impl ImageDocument {
         opacity: f32,
     ) -> Result<usize, ImageDocError> {
         let layer = ImageLayer::new(name, blend_mode, opacity)?;
-        self.layers.push(layer);
-        self.mark_all_dirty()?;
-        Ok(self.layers.len() - 1)
+        self.push_layer(layer)
     }
 
     /// Appends a new solid-filled layer with explicit PBR roughness/metallic defaults.
@@ -478,9 +543,46 @@ impl ImageDocument {
             return Err(ImageDocError::LastLayerProtected);
         }
         let removed = self.layers.remove(index);
+        self.layer_ids.remove(index);
         self.undo_stack.clear();
         self.redo_stack.clear();
         self.active_stroke = None;
+        self.mark_all_dirty()?;
+        Ok(removed)
+    }
+
+    /// Removes a layer by index (protecting the last remaining layer) while preserving
+    /// paint undo/redo revisions for all surviving layers (re-indexing layers above `index`).
+    pub fn remove_layer_preserving_history(
+        &mut self,
+        index: usize,
+    ) -> Result<ImageLayer, ImageDocError> {
+        if index >= self.layers.len() {
+            return Err(ImageDocError::MissingLayer(index));
+        }
+        if self.layers.len() <= 1 {
+            return Err(ImageDocError::LastLayerProtected);
+        }
+        let removed = self.layers.remove(index);
+        self.layer_ids.remove(index);
+        remap_revisions_after_remove(&mut self.undo_stack, index);
+        self.redo_stack.retain_mut(|rev| {
+            if rev.layer == index {
+                false
+            } else {
+                if rev.layer > index {
+                    rev.layer -= 1;
+                }
+                true
+            }
+        });
+        if let Some(active) = &mut self.active_stroke {
+            if active.layer == index {
+                self.active_stroke = None;
+            } else if active.layer > index {
+                active.layer -= 1;
+            }
+        }
         self.mark_all_dirty()?;
         Ok(removed)
     }

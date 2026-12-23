@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use crate::command_palette::CommandPaletteState;
 use crate::jobs_panel::{JobStatus, JobsPanelState, JobsPanelTab};
-use crate::path_requests::PathRequestKind;
+use crate::path_requests::{AuthoringPathKind, PathKind, PathRequestKind};
 use crate::studio_shell::{AudioPatternState, StudioId, StudioInteractiveState};
 use timeline::time::TICKS_PER_SECOND;
 use timeline::view::TimelineView;
@@ -37,6 +37,11 @@ pub enum ModeUiAction {
     JobsPanel(JobsPanelAction),
     /// Open the typed path prompt with a suggested path.
     RequestPath(PathRequestKind),
+    /// The same prompt for the document edited in an authoring studio.
+    RequestAuthoringPath(AuthoringPathKind),
+    /// Undo or redo the open CAD, EDA, Sim or Audio pattern document.
+    DocumentUndo,
+    DocumentRedo,
     /// Run the live verb of the open document.
     RunOnDocument,
     ModelCommand(&'static str),
@@ -46,6 +51,7 @@ pub enum ModeUiAction {
     DccStageRenderLookdev,
     StudyCommand(&'static str),
     // CAD
+    CadPart(CadPartAction),
     CadCycleSolid,
     CadAdjustFillet(f32),
     CadExportStep,
@@ -151,6 +157,7 @@ pub enum ModeUiAction {
     MediaExportEdl,
     MediaExportMp4,
     // Eda
+    EdaBoard(EdaBoardAction),
     EdaProject(&'static str),
     EdaToggleLayer,
     EdaToggleCell {
@@ -171,6 +178,33 @@ pub enum ModeUiAction {
     SimAdjustLoad(f32),
     SimAdjustStiffness(f32),
     SimSolveAndPublish,
+}
+
+/// Controls of the open CAD part.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CadPartAction {
+    /// Ask for the preset of a new part.
+    New,
+    /// Ask for a dimension and its new value.
+    EditDimension,
+    /// Close the part. Unsaved edits take a second click.
+    Close,
+}
+
+/// Controls of the `.bspcb2` board document. All but [`Self::Route`] and
+/// [`Self::Drc`] open the command palette with values that fit the board.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EdaBoardAction {
+    New,
+    AddComponent,
+    Place,
+    AddNet,
+    Move,
+    Rotate,
+    Keepout,
+    MountingHole,
+    Route,
+    Drc,
 }
 
 /// Controls of the jobs and artifacts panel.
@@ -250,6 +284,225 @@ pub const CAD_EXPORT_GCODE_BTN: UiRect = UiRect::new(220, 202, 90, 26);
 pub const CAD_IMPORT_VIS_BTN: UiRect = UiRect::new(32, 234, 278, 26);
 pub const CAD_RETURN_TERRAIN_BTN: UiRect = UiRect::new(32, 266, 192, 24);
 pub const CAD_STUDY_BTN: UiRect = UiRect::new(232, 266, 78, 24);
+
+/// A button that imports, saves or edits the document of a studio.
+#[derive(Clone, Copy, Debug)]
+pub struct DocumentButton {
+    pub rect: UiRect,
+    pub label: &'static str,
+    pub action: ModeUiAction,
+}
+
+const fn document_button(
+    (x, y, w, h): (i32, i32, i32, i32),
+    label: &'static str,
+    action: ModeUiAction,
+) -> DocumentButton {
+    DocumentButton {
+        rect: UiRect::new(x, y, w, h),
+        label,
+        action,
+    }
+}
+
+const fn authoring_button(
+    rect: (i32, i32, i32, i32),
+    label: &'static str,
+    kind: AuthoringPathKind,
+) -> DocumentButton {
+    document_button(rect, label, ModeUiAction::RequestAuthoringPath(kind))
+}
+
+const fn files_button(rect: (i32, i32, i32, i32)) -> DocumentButton {
+    document_button(
+        rect,
+        "FILES",
+        ModeUiAction::JobsPanel(JobsPanelAction::Toggle),
+    )
+}
+
+// Slots on the right of the studio header, two by two.
+const HEAD_A: (i32, i32, i32, i32) = (194, 75, 58, 17);
+const HEAD_B: (i32, i32, i32, i32) = (256, 75, 58, 17);
+const HEAD_C: (i32, i32, i32, i32) = (194, 96, 58, 17);
+const HEAD_D: (i32, i32, i32, i32) = (256, 96, 58, 17);
+
+/// Cell of the board document buttons, below the grid board's own controls.
+const fn board_cell(column: i32, row: i32) -> (i32, i32, i32, i32) {
+    (32 + column * 94, 528 + row * 24, 90, 20)
+}
+
+const CAD_DOCUMENT: &[DocumentButton] = &[
+    document_button(
+        HEAD_A,
+        "NEW PART",
+        ModeUiAction::CadPart(CadPartAction::New),
+    ),
+    document_button(HEAD_B, "CLOSE", ModeUiAction::CadPart(CadPartAction::Close)),
+    document_button(HEAD_C, "UNDO", ModeUiAction::DocumentUndo),
+    document_button(HEAD_D, "REDO", ModeUiAction::DocumentRedo),
+    document_button(
+        (194, 117, 58, 16),
+        "EDIT DIM",
+        ModeUiAction::CadPart(CadPartAction::EditDimension),
+    ),
+    files_button((256, 117, 58, 16)),
+    authoring_button(
+        (32, 326, 136, 16),
+        "SAVE PART AS STEP",
+        AuthoringPathKind::ExportCadPartStep,
+    ),
+    authoring_button(
+        (174, 326, 136, 16),
+        "SAVE PART AS DXF",
+        AuthoringPathKind::ExportCadPartDxf,
+    ),
+];
+
+const EDA_DOCUMENT: &[DocumentButton] = &[
+    files_button(HEAD_D),
+    document_button(
+        board_cell(0, 0),
+        "NEW BOARD",
+        ModeUiAction::EdaBoard(EdaBoardAction::New),
+    ),
+    authoring_button(
+        board_cell(1, 0),
+        "OPEN BOARD",
+        AuthoringPathKind::OpenEdaBoard,
+    ),
+    authoring_button(board_cell(2, 0), "SAVE AS", AuthoringPathKind::SaveEdaBoard),
+    document_button(
+        board_cell(0, 1),
+        "ADD PART",
+        ModeUiAction::EdaBoard(EdaBoardAction::AddComponent),
+    ),
+    document_button(
+        board_cell(1, 1),
+        "PLACE",
+        ModeUiAction::EdaBoard(EdaBoardAction::Place),
+    ),
+    document_button(
+        board_cell(2, 1),
+        "ADD NET",
+        ModeUiAction::EdaBoard(EdaBoardAction::AddNet),
+    ),
+    document_button(
+        board_cell(0, 2),
+        "MOVE",
+        ModeUiAction::EdaBoard(EdaBoardAction::Move),
+    ),
+    document_button(
+        board_cell(1, 2),
+        "ROTATE",
+        ModeUiAction::EdaBoard(EdaBoardAction::Rotate),
+    ),
+    document_button(
+        board_cell(2, 2),
+        "KEEPOUT",
+        ModeUiAction::EdaBoard(EdaBoardAction::Keepout),
+    ),
+    document_button(
+        board_cell(0, 3),
+        "HOLE",
+        ModeUiAction::EdaBoard(EdaBoardAction::MountingHole),
+    ),
+    document_button(
+        board_cell(1, 3),
+        "ROUTE",
+        ModeUiAction::EdaBoard(EdaBoardAction::Route),
+    ),
+    document_button(
+        board_cell(2, 3),
+        "BOARD DRC",
+        ModeUiAction::EdaBoard(EdaBoardAction::Drc),
+    ),
+    authoring_button(
+        board_cell(0, 4),
+        "GERBER",
+        AuthoringPathKind::ExportEdaGerber,
+    ),
+    document_button(board_cell(1, 4), "UNDO", ModeUiAction::DocumentUndo),
+    document_button(board_cell(2, 4), "REDO", ModeUiAction::DocumentRedo),
+];
+
+/// The document buttons a studio's panel shows. FILES opens the list of every
+/// file the studio can import, open, save or export, which also works over the
+/// DAW workspace.
+pub const fn document_buttons(studio: StudioId) -> &'static [DocumentButton] {
+    use AuthoringPathKind as A;
+    match studio {
+        StudioId::Cad => CAD_DOCUMENT,
+        StudioId::Eda => EDA_DOCUMENT,
+        StudioId::Audio => {
+            const {
+                &[
+                    files_button((186, 84, 44, 20)),
+                    authoring_button((186, 117, 72, 16), "IMPORT WAV", A::ImportDawWav),
+                    authoring_button((262, 117, 52, 16), "OPEN", A::OpenDawSong),
+                ]
+            }
+        }
+        StudioId::Media => {
+            const {
+                &[
+                    authoring_button(HEAD_A, "IMPORT", A::ImportFootage),
+                    files_button(HEAD_B),
+                    authoring_button(HEAD_C, "MP4 AS", A::ExportMediaMp4),
+                    authoring_button(HEAD_D, "EDL AS", A::ExportMediaEdl),
+                ]
+            }
+        }
+        StudioId::ImageTexture => {
+            const {
+                &[
+                    authoring_button(HEAD_C, "IMPORT", A::ImportPicture),
+                    files_button(HEAD_D),
+                ]
+            }
+        }
+        StudioId::Dcc => {
+            const {
+                &[
+                    authoring_button(HEAD_A, "OPEN", A::OpenModel),
+                    authoring_button(HEAD_B, "SAVE AS", A::SaveModel),
+                    document_button(
+                        HEAD_C,
+                        "IMPORT",
+                        ModeUiAction::RequestPath(PathRequestKind::ImportGlb),
+                    ),
+                    files_button(HEAD_D),
+                ]
+            }
+        }
+        StudioId::Geo => {
+            const {
+                &[
+                    document_button(
+                        HEAD_C,
+                        "IMPORT",
+                        ModeUiAction::RequestPath(PathRequestKind::ImportDem),
+                    ),
+                    files_button(HEAD_D),
+                ]
+            }
+        }
+        StudioId::SimAnalysis | StudioId::DevSelfHost => const { &[files_button(HEAD_D)] },
+    }
+}
+
+/// The document button at `(x, y)`.
+pub fn hit_test_document_button(
+    f: ModeUiFrame,
+    studio: StudioId,
+    x: i32,
+    y: i32,
+) -> Option<ModeUiAction> {
+    document_buttons(studio)
+        .iter()
+        .find(|button| f.rect(button.rect).contains(x, y))
+        .map(|button| button.action)
+}
 
 // Geo rects
 pub const GEO_CYCLE_BTN: UiRect = UiRect::new(232, 144, 78, 22);
@@ -445,6 +698,12 @@ fn audio_pad_rect(track: usize, step: usize) -> UiRect {
 /// Every reference click target `hit_test_mode_ui` resolves for `studio` (the Image canvas, the
 /// Media timeline and the EDA grid count as one target each).
 pub fn mode_ui_hitboxes(studio: StudioId) -> Vec<UiRect> {
+    let mut hitboxes = panel_hitboxes(studio);
+    hitboxes.extend(document_buttons(studio).iter().map(|button| button.rect));
+    hitboxes
+}
+
+fn panel_hitboxes(studio: StudioId) -> Vec<UiRect> {
     match studio {
         StudioId::Dcc => {
             let mut v: Vec<UiRect> = MODEL_CONTROLS.iter().map(|c| c.0).collect();
@@ -611,6 +870,9 @@ pub fn hit_test_mode_ui_in(
     y: i32,
     is_drag: bool,
 ) -> Option<ModeUiAction> {
+    if !is_drag && let Some(action) = hit_test_document_button(f, studio, x, y) {
+        return Some(action);
+    }
     match studio {
         StudioId::Dcc if !is_drag => MODEL_CONTROLS
             .iter()
@@ -922,7 +1184,7 @@ pub fn render_mode_panel(fb: &mut StudioFramebuffer, view: &ModePanelView<'_>, a
 
     let title = match view.active_studio {
         StudioId::Dcc => "MODEL / GENERATOR AND SCULPT",
-        StudioId::Cad => "CAD PARAMETRIC + STEP AP214",
+        StudioId::Cad => "CAD SOLID AND PART",
         StudioId::Geo => "GEO DEM + BSLEVEL BRIDGE",
         StudioId::ImageTexture if view.interactive.image_doc.is_some() => {
             "IMAGE MULTI-LAYER PBR STUDIO"
@@ -999,6 +1261,9 @@ pub fn render_mode_panel(fb: &mut StudioFramebuffer, view: &ModePanelView<'_>, a
         StudioId::Media => render_media_panel(fb, view, accent),
         StudioId::Eda => render_eda_panel(fb, view, accent),
         StudioId::SimAnalysis => render_sim_panel(fb, view, accent),
+    }
+    for button in document_buttons(view.active_studio) {
+        draw_button(fb, button.rect, button.label, accent, false);
     }
 }
 
@@ -2349,14 +2614,30 @@ pub const fn jobs_panel_row_rect(row: usize) -> UiRect {
     UiRect::new(320, 196 + row as i32 * 22, 640, 20)
 }
 
-/// Button of the `index`-th entry of [`document_path_requests`].
+/// Button of the `index`-th entry of [`document_path_requests`]. The entries of
+/// [`document_authoring_requests`] follow on.
 pub const fn path_request_btn(index: usize) -> UiRect {
     UiRect::new(
         324 + (index % 3) as i32 * 214,
-        488 + (index / 3) as i32 * 30,
+        486 + (index / 3) as i32 * 25,
         204,
-        24,
+        22,
     )
+}
+
+/// Button of `kind` in the file list of `studio`, if it is listed there.
+pub fn authoring_path_btn(studio: StudioId, kind: AuthoringPathKind) -> Option<UiRect> {
+    file_requests(studio)
+        .position(|listed| listed == kind)
+        .map(path_request_btn)
+}
+
+fn file_requests(studio: StudioId) -> impl Iterator<Item = PathKind> {
+    let project = document_path_requests(studio).iter().copied();
+    let authoring = document_authoring_requests(studio).iter().copied();
+    project
+        .map(PathKind::Studio)
+        .chain(authoring.map(PathKind::Authoring))
 }
 
 /// First visible row that keeps `selected` in view.
@@ -2401,6 +2682,39 @@ pub const fn document_path_requests(studio: StudioId) -> &'static [PathRequestKi
         ],
         _ => &[P::ProjectSaveAs, P::ProjectOpen],
     }
+}
+
+/// Files of the document edited in an authoring studio.
+pub const fn document_authoring_requests(studio: StudioId) -> &'static [AuthoringPathKind] {
+    use AuthoringPathKind as A;
+    match studio {
+        StudioId::Cad => &[A::ExportCadPartStep, A::ExportCadPartDxf],
+        StudioId::Audio => &[
+            A::ImportDawWav,
+            A::OpenDawSong,
+            A::SaveDawSong,
+            A::ExportDawWav,
+            A::ExportDawStems,
+        ],
+        StudioId::Media => &[A::ImportFootage, A::ExportMediaMp4, A::ExportMediaEdl],
+        StudioId::ImageTexture => &[A::ImportPicture],
+        StudioId::Eda => &[A::OpenEdaBoard, A::SaveEdaBoard, A::ExportEdaGerber],
+        StudioId::Dcc => &[A::OpenModel, A::SaveModel, A::ExportGamePackage],
+        StudioId::Geo => &[A::ExportGamePackage],
+        StudioId::SimAnalysis | StudioId::DevSelfHost => &[],
+    }
+}
+
+/// As [`path_request_for`], for the buttons of the authoring studios.
+pub const fn authoring_path_for(action: ModeUiAction) -> Option<AuthoringPathKind> {
+    use crate::daw_workspace::DawAction;
+    Some(match action {
+        ModeUiAction::MediaExportMp4 => AuthoringPathKind::ExportMediaMp4,
+        ModeUiAction::MediaExportEdl => AuthoringPathKind::ExportMediaEdl,
+        ModeUiAction::AudioDaw(DawAction::Bounce) => AuthoringPathKind::ExportDawWav,
+        ModeUiAction::AudioDaw(DawAction::ExportWavs) => AuthoringPathKind::ExportDawStems,
+        _ => return None,
+    })
 }
 
 /// The path prompt Shift+click opens on a button that otherwise uses the
@@ -2469,12 +2783,14 @@ pub fn hit_test_jobs_panel(
     if RUN_ON_DOCUMENT_BTN.contains(x, y) {
         return Some(ModeUiAction::RunOnDocument);
     }
-    if let Some((_, kind)) = document_path_requests(studio)
-        .iter()
+    if let Some((_, kind)) = file_requests(studio)
         .enumerate()
         .find(|(index, _)| path_request_btn(*index).contains(x, y))
     {
-        return Some(ModeUiAction::RequestPath(*kind));
+        return Some(match kind {
+            PathKind::Studio(kind) => ModeUiAction::RequestPath(kind),
+            PathKind::Authoring(kind) => ModeUiAction::RequestAuthoringPath(kind),
+        });
     }
     let (total, selected) = jobs_panel_rows(panel);
     let first = first_visible(selected.unwrap_or(0), total, JOBS_PANEL_ROWS);
@@ -2690,12 +3006,12 @@ pub fn render_jobs_panel(
         live_verb.is_some(),
     );
     fb.draw_text(324, 474, 1, "FILES", accent);
-    for (index, kind) in document_path_requests(studio).iter().enumerate() {
+    for (index, kind) in file_requests(studio).enumerate() {
         draw_button(fb, path_request_btn(index), kind.title(), accent, false);
     }
     fb.draw_text(
         324,
-        564,
+        567,
         1,
         "Tab jobs or artifacts | Up/Down select | Esc close | F9 toggle",
         OVERLAY_MUTED,
