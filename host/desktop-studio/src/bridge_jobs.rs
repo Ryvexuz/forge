@@ -467,6 +467,7 @@ impl<T, E> fmt::Debug for BridgeJob<T, E> {
             .field("label", &self.label)
             .field("cancelled", &self.is_cancelled())
             .field("finished", &self.is_finished())
+            .field("phase", &self.observer.phase())
             .field("consumed", &self.consumed)
             .finish()
     }
