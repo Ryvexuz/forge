@@ -15,13 +15,16 @@ use agent_api::{
     BackendExecutionReport, CandidateComparisonMetrics, CapabilityRegistry, ComparisonReport,
     EnhancementMetrics, FidelityMode, JsonValue, ProviderRegistry, RenderMetrics, ResponsePayload,
 };
-use asset_db::{AssetId, AssetKind, sha256_hex};
+use asset_db::{AssetDb, AssetId, AssetKind, AssetRecord, sha256_hex};
+use foundation::sha256::Sha256Hasher;
 use live_link::{LiveDocument, MaterialSpec, SpatialFrame};
 use mediaio::denoise::{AovBuffer, DenoiseInput, ImageDenoiser, JointATrousDenoiser};
 use mediaio::export_rgba_png_bytes;
 use mediaio::upscale::{UpscaleAlgorithm, upscale_rgba32f};
 use mediaio::visual_eval::{CropRegion, EvalImage, evaluate, extract_crop};
 use path_tracer::integrator::{RenderParams, render_candidate};
+use path_tracer::math::Vec3 as PtVec3;
+use path_tracer::scene::Scene as PtScene;
 use crate::studio_shell::{CadStudioState, SimStudioState, StudioSchema, studio_parameter_schemas};
 
 pub use agent_api::{MAX_WASM_FUEL_CEILING, MAX_WASM_MEMORY_BYTES, MAX_WASM_PAYLOAD_BYTES};
@@ -236,6 +239,187 @@ fn write_cad_pair(out: &Path, part: &str, step: &[u8], json: &[u8]) -> Result<()
         eprintln!("retained {}: {e}", dir.display());
     }
     write.map_err(|e| e.to_string())
+}
+
+const RENDER_ENGINE: &str = "path-tracer::render_candidate";
+const PLANE_ENGINE: &str = "path-tracer::aov";
+const ENHANCE_ENGINE: &str = "mediaio::upscale+denoise";
+// EvalImage::from_linear_rgba32f uses the clamped sRGB transfer for display metrics.
+const DISPLAY_TRANSFORM: &str = "linear-srgb-to-srgb";
+
+/// Fingerprint the actual inputs of render_candidate. Session state alone can include
+/// hidden entities or exclude geometry, lights and camera defaults chosen by the provider.
+fn scene_identity(scene: &PtScene) -> (String, String) {
+    fn vector(h: &mut Sha256Hasher, v: PtVec3) {
+        for x in [v.x, v.y, v.z] {
+            h.update(&x.to_le_bytes());
+        }
+    }
+    let mut camera = Sha256Hasher::new();
+    vector(&mut camera, scene.camera.eye);
+    vector(&mut camera, scene.camera.look_at);
+    vector(&mut camera, scene.camera.up);
+    camera.update(&scene.camera.fov_y_deg.to_le_bytes());
+
+    let mut h = Sha256Hasher::new();
+    let triangles = scene.bvh.triangles();
+    h.update(&(triangles.len() as u64).to_le_bytes());
+    for tri in triangles {
+        for v in tri.v.into_iter().chain(tri.n) {
+            vector(&mut h, v);
+        }
+        h.update(&tri.material_id.to_le_bytes());
+    }
+    h.update(&(scene.materials.len() as u64).to_le_bytes());
+    for material in &scene.materials {
+        vector(&mut h, material.base_color);
+        h.update(&material.metallic.to_le_bytes());
+        h.update(&material.roughness.to_le_bytes());
+        h.update(&material.specular_weight.to_le_bytes());
+        vector(&mut h, material.emission);
+    }
+    h.update(&(scene.lights.len() as u64).to_le_bytes());
+    for light in &scene.lights {
+        for index in light.tri_indices {
+            h.update(&(index as u64).to_le_bytes());
+        }
+        h.update(&light.total_area.to_le_bytes());
+        vector(&mut h, light.emission);
+    }
+    h.update(&[u8::from(scene.sun.is_some())]);
+    if let Some(sun) = scene.sun {
+        vector(&mut h, sun.to_light);
+        vector(&mut h, sun.radiance);
+    }
+    vector(&mut h, scene.env_radiance);
+    (h.finalize_hex(), camera.finalize_hex())
+}
+
+fn field<'a>(record: &'a AssetRecord, name: &str) -> Option<&'a str> {
+    record.metadata.get(name).map(String::as_str)
+}
+
+fn frame_valid(record: &AssetRecord) -> bool {
+    record.kind == AssetKind::Texture
+        && field(record, "frame_uri") == Some(record.uri.as_str())
+        && field(record, "frame_version").and_then(|v| v.parse::<u64>().ok())
+            == Some(record.version)
+        && field(record, "output_sha256")
+            .is_some_and(|digest| digest == sha256_hex(&record.payload))
+}
+
+/// On the private candidate DB, replace just the edges owned by the previous
+/// publication. An unrelated dependency must still participate in cycle checks.
+fn publish_frame(
+    db: &mut AssetDb,
+    uri: &str,
+    bytes: Vec<u8>,
+    digest: &str,
+    mut meta: BTreeMap<String, String>,
+    sources: &[AssetId],
+) -> Result<AssetId, AgentError> {
+    let previous = db.get_by_uri(uri);
+    let version = previous
+        .map_or(0, |r| r.version)
+        .checked_add(1)
+        .ok_or_else(|| AgentError::ValidationFailed(format!("frame version overflow for {uri}")))?;
+    let owned: Vec<_> = previous
+        .filter(|r| {
+            matches!(field(r, "engine"), Some(PLANE_ENGINE | ENHANCE_ENGINE)) && frame_valid(r)
+        })
+        .and_then(|r| field(r, "frame_edges"))
+        .into_iter()
+        .flat_map(|edges| edges.split(','))
+        .filter_map(|id| id.parse().ok().map(AssetId))
+        .collect();
+    let existing = previous.map(|r| db.dependencies(r.id)).unwrap_or_default();
+    // Force an invocation-specific revision even when the beauty bytes repeat.
+    meta.insert("frame_uri".into(), uri.to_owned());
+    meta.insert("frame_version".into(), version.to_string());
+    meta.insert("output_sha256".into(), digest.to_owned());
+    let edges = sources
+        .iter()
+        .filter(|id| !existing.contains(id) || owned.contains(id))
+        .map(|id| id.0.to_string())
+        .collect::<Vec<_>>()
+        .join(",");
+    meta.insert("frame_edges".into(), edges);
+    let id = db.upsert(uri, AssetKind::Texture, bytes, meta);
+    if db.get(id).map(|r| r.version) != Some(version) {
+        return Err(AgentError::ValidationFailed(format!(
+            "could not establish a new frame revision for {uri}"
+        )));
+    }
+    for old in owned {
+        if !sources.contains(&old) {
+            db.remove_dependency(id, old);
+        }
+    }
+    for &source in sources {
+        db.add_dependency(id, source).map_err(|e| {
+            AgentError::ValidationFailed(format!("cannot publish {uri} dependency: {e}"))
+        })?;
+    }
+    Ok(id)
+}
+
+fn image_evidence(record: &AssetRecord, width: u32, height: u32) -> bool {
+    let known_algorithm = match field(record, "engine") {
+        Some(RENDER_ENGINE) => field(record, "algorithm") == Some(RENDER_ENGINE),
+        Some(ENHANCE_ENGINE) => {
+            field(record, "algorithm").is_some_and(|a| enhancement_algorithm(a).is_some())
+        }
+        _ => false,
+    };
+    known_algorithm
+        && frame_valid(record)
+        && field(record, "width").and_then(|v| v.parse::<u32>().ok()) == Some(width)
+        && field(record, "height").and_then(|v| v.parse::<u32>().ok()) == Some(height)
+        && field(record, "seed")
+            .and_then(|v| v.parse::<u64>().ok())
+            .is_some()
+        && field(record, "camera_id").is_some_and(|s| !s.is_empty())
+        && field(record, "scene_sha256").is_some_and(|s| !s.is_empty())
+        && field(record, "display_transform") == Some(DISPLAY_TRANSFORM)
+}
+
+fn enhancement_algorithm(algorithm: &str) -> Option<UpscaleAlgorithm> {
+    match algorithm.to_ascii_lowercase().as_str() {
+        "lanczos3" => Some(UpscaleAlgorithm::Lanczos3),
+        "mitchell" | "mitchell_netravali" => Some(UpscaleAlgorithm::MitchellNetravali),
+        "edge" | "edge_directed" => Some(UpscaleAlgorithm::EdgeDirected),
+        _ => None,
+    }
+}
+
+/// A same-sized sibling may belong to an earlier render, even if the beauty
+/// pixels are identical. Require both ends of the current publication to agree.
+fn current_plane(
+    db: &AssetDb,
+    frame: &AssetRecord,
+    role: &str,
+    width: u32,
+    height: u32,
+) -> Option<(AssetId, Vec<f32>)> {
+    if field(frame, "engine") != Some(RENDER_ENGINE)
+        || !field(frame, "aovs")?.split(',').any(|aov| aov == role)
+    {
+        return None;
+    }
+    let plane = db.get_by_uri(&format!("{}.aov.{role}", frame.uri))?;
+    if field(plane, "engine") != Some(PLANE_ENGINE)
+        || field(plane, "plane") != Some(role)
+        || field(plane, "render_uri") != Some(frame.uri.as_str())
+        || field(plane, "render_id")?.parse::<u64>().ok()? != frame.id.0
+        || field(plane, "render_version")?.parse::<u64>().ok()? != frame.version
+        || field(plane, "render_sha256")? != field(frame, "output_sha256")?
+        || !db.dependencies(plane.id).contains(&frame.id)
+        || !frame_valid(plane)
+    {
+        return None;
+    }
+    let (w, h, values) = decode_hdr_frame(&plane.payload).ok()?;
+    (w == width && h == height).then_some((plane.id, values))
 }
 
 /// Typed Layer-3 host capability pipeline dispatching `AgentRequest` compute operations through
@@ -676,41 +860,54 @@ impl CapabilityPipeline {
         let output_sha256 = sha256_hex(&encoded);
         let byte_len = encoded.len();
 
-        if !dry_run {
-            // Resolve the whole bundle before the first write. A new AOV in the
-            // protocol must not be silently filled with beauty pixels here.
-            let mut planes = Vec::new();
-            for aov in &aovs {
-                let plane = match aov.as_str() {
-                    "albedo" => &out.albedo,
-                    "normal" => &out.normal,
-                    "beauty" | "radiance" => &out.radiance,
-                    _ => return Err(AgentError::UnsupportedCapability(format!("unsupported aov '{aov}'"))),
-                };
-                planes.push((aov, plane));
-            }
+        // Exercise the same publication and dependency checks in dry runs.
+        // One failed plane must leave all previous records and events intact.
+        let mut db = session.doc.db.clone();
+        let (scene_sha256, camera_id) = scene_identity(&scene);
+        let mut meta = BTreeMap::new();
+        meta.insert("engine".into(), RENDER_ENGINE.into());
+        meta.insert("algorithm".into(), RENDER_ENGINE.into());
+        meta.insert("width".into(), width.to_string());
+        meta.insert("height".into(), height.to_string());
+        meta.insert("spp".into(), samples_per_pixel.to_string());
+        meta.insert("seed".into(), seed.to_string());
+        meta.insert("scene_sha256".into(), scene_sha256);
+        meta.insert("camera_id".into(), camera_id);
+        meta.insert("display_transform".into(), DISPLAY_TRANSFORM.into());
+        meta.insert("aovs".into(), aovs.join(","));
+        let render_id = publish_frame(&mut db, &output_uri, encoded, &output_sha256, meta, &[])?;
+        let version = db.get(render_id).expect("published beauty").version;
+        for aov in &aovs {
+            let plane = match aov.as_str() {
+                "albedo" => &out.albedo,
+                "normal" => &out.normal,
+                "beauty" | "radiance" => &out.radiance,
+                _ => {
+                    return Err(AgentError::UnsupportedCapability(format!(
+                        "unsupported aov '{aov}'"
+                    )));
+                }
+            };
+            let bytes = encode_hdr_frame(width, height, &pack_vec3_rgba32f(plane));
+            let digest = sha256_hex(&bytes);
             let mut meta = BTreeMap::new();
-            meta.insert("engine".into(), "path-tracer::render_candidate".into());
-            meta.insert("width".into(), width.to_string());
-            meta.insert("height".into(), height.to_string());
-            meta.insert("spp".into(), samples_per_pixel.to_string());
-            meta.insert("seed".into(), seed.to_string());
-            let render_id = session.doc.db.upsert(
-                output_uri.clone(),
-                AssetKind::Texture,
-                encoded,
+            meta.insert("engine".into(), PLANE_ENGINE.into());
+            meta.insert("plane".into(), aov.clone());
+            meta.insert("render_id".into(), render_id.0.to_string());
+            meta.insert("render_uri".into(), output_uri.clone());
+            meta.insert("render_version".into(), version.to_string());
+            meta.insert("render_sha256".into(), output_sha256.clone());
+            publish_frame(
+                &mut db,
+                &format!("{output_uri}.aov.{aov}"),
+                bytes,
+                &digest,
                 meta,
-            );
-            for (aov, aov_vec) in planes {
-                let aov_bytes = encode_hdr_frame(width, height, &pack_vec3_rgba32f(aov_vec));
-                let aov_id = session.doc.db.upsert(
-                    format!("{output_uri}.aov.{aov}"),
-                    AssetKind::Texture,
-                    aov_bytes,
-                    BTreeMap::new(),
-                );
-                let _ = session.doc.db.add_dependency(aov_id, render_id);
-            }
+                &[render_id],
+            )?;
+        }
+        if !dry_run {
+            session.doc.db = db;
         }
 
         Ok(ResponsePayload::RenderCompleted(RenderMetrics {
@@ -739,14 +936,16 @@ impl CapabilityPipeline {
         algorithm: String,
         denoise: bool,
     ) -> Result<ResponsePayload, AgentError> {
-        let algo = match algorithm.to_ascii_lowercase().as_str() {
-            "lanczos3" => UpscaleAlgorithm::Lanczos3,
-            "mitchell" | "mitchell_netravali" => UpscaleAlgorithm::MitchellNetravali,
-            "edge" | "edge_directed" => UpscaleAlgorithm::EdgeDirected,
-            _ => return Err(AgentError::UnsupportedCapability(format!(
+        let algo = enhancement_algorithm(&algorithm).ok_or_else(|| {
+            AgentError::UnsupportedCapability(format!(
                 "enhancement algorithm '{algorithm}' is not installed"
-            ))),
-        };
+            ))
+        })?;
+        if input_uri == output_uri {
+            return Err(AgentError::ValidationFailed(
+                "enhancement output must differ from its input".into(),
+            ));
+        }
         let input_rec = session
             .doc
             .db
@@ -772,21 +971,19 @@ impl CapabilityPipeline {
             )));
         }
 
+        let verified = image_evidence(input_rec, in_w, in_h);
+        let mut sources = vec![input_id];
         if denoise {
-            let alb = session
-                .doc
-                .db
-                .get_by_uri(&format!("{input_uri}.aov.albedo"))
-                .and_then(|r| decode_hdr_frame(&r.payload).ok())
-                .filter(|(w, h, _)| *w == in_w && *h == in_h)
-                .map(|(_, _, d)| d);
-            let nrm = session
-                .doc
-                .db
-                .get_by_uri(&format!("{input_uri}.aov.normal"))
-                .and_then(|r| decode_hdr_frame(&r.payload).ok())
-                .filter(|(w, h, _)| *w == in_w && *h == in_h)
-                .map(|(_, _, d)| d);
+            let mut guide = |role: &str| {
+                if !verified {
+                    return None;
+                }
+                let (id, values) = current_plane(&session.doc.db, input_rec, role, in_w, in_h)?;
+                sources.push(id);
+                Some(values)
+            };
+            let alb = guide("albedo");
+            let nrm = guide("normal");
             let denoiser = JointATrousDenoiser::default();
             let denoised = denoiser
                 .denoise(&DenoiseInput {
@@ -810,18 +1007,36 @@ impl CapabilityPipeline {
         let encoded = encode_hdr_frame(out_w, out_h, &buf);
         let output_sha256 = sha256_hex(&encoded);
 
-        if !dry_run {
-            let mut meta = BTreeMap::new();
-            meta.insert("engine".into(), "mediaio::upscale+denoise".into());
-            meta.insert("algorithm".into(), algorithm.clone());
-            meta.insert("fidelity_mode".into(), fidelity_mode.as_str().to_string());
-            let out_id = session.doc.db.upsert(
-                output_uri.clone(),
-                AssetKind::Texture,
-                encoded,
-                meta,
+        let mut meta = BTreeMap::new();
+        meta.insert("engine".into(), ENHANCE_ENGINE.into());
+        meta.insert("algorithm".into(), algorithm.clone());
+        meta.insert("fidelity_mode".into(), fidelity_mode.as_str().to_string());
+        meta.insert("denoised".into(), denoise.to_string());
+        meta.insert("scale_factor".into(), scale_factor.to_string());
+        meta.insert("width".into(), out_w.to_string());
+        meta.insert("height".into(), out_h.to_string());
+        meta.insert("source_uri".into(), input_uri.clone());
+        meta.insert("source_version".into(), input_rec.version.to_string());
+        if verified {
+            meta.insert(
+                "source_sha256".into(),
+                input_rec.metadata["output_sha256"].clone(),
             );
-            let _ = session.doc.db.add_dependency(out_id, input_id);
+            for key in ["seed", "camera_id", "scene_sha256", "display_transform"] {
+                meta.insert(key.into(), input_rec.metadata[key].clone());
+            }
+        }
+        let mut db = session.doc.db.clone();
+        publish_frame(
+            &mut db,
+            &output_uri,
+            encoded,
+            &output_sha256,
+            meta,
+            &sources,
+        )?;
+        if !dry_run {
+            session.doc.db = db;
         }
 
         Ok(ResponsePayload::EnhancementCompleted(EnhancementMetrics {
@@ -863,6 +1078,7 @@ impl CapabilityPipeline {
             None => ref_full,
         };
 
+        let reference_verified = image_evidence(ref_rec, ref_w, ref_h);
         let mut candidates = Vec::with_capacity(spec.candidate_uris.len());
         let mut all_passed = true;
 
@@ -918,7 +1134,48 @@ impl CapabilityPipeline {
                 }
             }
 
+            // Preserve measured values on a lock failure. The v1 report's
+            // locked_seed is the requested constraint, never proof of a match.
             let mut failed_checks = Vec::new();
+            if !reference_verified || !image_evidence(cand_rec, cand_w, cand_h) {
+                failed_checks.push("unverified render provenance or algorithm".into());
+            }
+            let pair = [ref_rec, cand_rec];
+            if pair.iter().any(|r| {
+                field(r, "seed").and_then(|v| v.parse::<u64>().ok()) != Some(spec.locked_seed)
+            }) {
+                failed_checks.push(format!("unverified seed lock {}", spec.locked_seed));
+            }
+            let camera = field(ref_rec, "camera_id");
+            if camera.is_none()
+                || camera != field(cand_rec, "camera_id")
+                || spec
+                    .locked_camera_id
+                    .as_deref()
+                    .is_some_and(|expected| Some(expected) != camera)
+            {
+                failed_checks.push("unverified camera lock".into());
+            }
+            if field(ref_rec, "scene_sha256").is_none()
+                || field(ref_rec, "scene_sha256") != field(cand_rec, "scene_sha256")
+            {
+                failed_checks.push("unverified scene or object transform".into());
+            }
+            if pair
+                .iter()
+                .any(|r| field(r, "display_transform") != Some(DISPLAY_TRANSFORM))
+            {
+                failed_checks.push("unverified display transform".into());
+            }
+            if (ref_w, ref_h) != (cand_w, cand_h) {
+                failed_checks.push("unverified crop alignment across different frame sizes".into());
+            }
+            if pair.iter().any(|r| {
+                field(r, "engine") == Some(ENHANCE_ENGINE)
+                    && field(r, "fidelity_mode") != Some(spec.fidelity_mode.as_str())
+            }) {
+                failed_checks.push("unverified enhancement fidelity mode".into());
+            }
             for (metric_name, &threshold) in &spec.pass_thresholds {
                 let Some(&val) = computed.get(metric_name) else {
                     failed_checks.push(format!("missing metric {metric_name}"));
