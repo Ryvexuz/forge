@@ -8,8 +8,8 @@ use crate::bridge_support::is_windows_reserved_name;
 use crate::path_requests::{PathRequestKind, normalize_request_path};
 
 use super::{
-    ArgumentRole, Step, StudioError, StudioTools, TOOL_SAVE_PROJECT, VerbArea, VerbScope, denied,
-    invalid,
+    Step, StudioError, StudioTools, TOOL_SAVE_PROJECT, VerbScope, denied, invalid,
+    uses_material_library, writes_beside_project,
 };
 
 /// Material library used until a project under `--out` brings its own folder.
@@ -210,10 +210,11 @@ impl StudioTools {
     /// step, because an earlier step can change the project.
     pub(super) fn prepare(&mut self, step: &Step) -> Result<(), StudioError> {
         let read_only = step.spec.permission_scope == VerbScope::ReadOnly;
-        let library_query = matches!(
-            step.spec.name,
-            "graph_list" | "graph_group_list" | "graph_linked_stale"
-        );
+        if read_only && step.spec.name == "help" && step.paths.is_empty() {
+            // Already authorized and answered from registration metadata only.
+            return Ok(());
+        }
+        let library_query = uses_material_library(step.spec);
         if read_only && step.paths.is_empty() && self.out.is_none() {
             if library_query {
                 // The interactive thread's scratch/library selection is never
@@ -227,7 +228,6 @@ impl StudioTools {
             sandbox.check(path).map_err(denied)?;
         }
         let writes = step.spec.permission_scope == VerbScope::WriteOutput;
-        let named = step.spec.roles.contains(&ArgumentRole::Destination);
         let app = self.app();
         app.session_files.policy = Some(sandbox.clone());
         let media = sandbox.clone();
@@ -257,7 +257,7 @@ impl StudioTools {
         sandbox.refuse_links_within(&library.join("asset_gen"))?;
         match app.project_path() {
             Some(project) => sandbox.check_project(&project).map_err(denied)?,
-            None if writes && !named && step.spec.area != VerbArea::MaterialGraph => {
+            None if writes_beside_project(step.spec) => {
                 return Err(StudioError::Failed(format!(
                     "{} writes beside the project; save the project first with {TOOL_SAVE_PROJECT}",
                     step.spec.name

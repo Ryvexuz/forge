@@ -15,7 +15,7 @@ use std::{
     fs,
     path::{Path, PathBuf},
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst},
     },
     thread,
@@ -204,7 +204,7 @@ fn video_checks_a_cold_clone_cache_and_worker_snapshot_and_all_can_retry() {
     let doc = document(1, &movie, true);
     let owner = thread::current().id();
     let worker_allowed = Arc::new(AtomicBool::new(false));
-    let remaining = Arc::new(AtomicUsize::new(usize::MAX));
+    let remaining = Arc::new(Mutex::new(usize::MAX));
     let budget = remaining.clone();
     let worker = worker_allowed.clone();
     let prepared = media_ws::prepare_with_check(&doc, &root.0, move |path| {
@@ -212,21 +212,20 @@ fn video_checks_a_cold_clone_cache_and_worker_snapshot_and_all_can_retry() {
         if thread::current().id() != owner && !worker.load(SeqCst) {
             return Err("worker refused".into());
         }
-        budget
-            .fetch_update(SeqCst, SeqCst, |n| n.checked_sub(1))
-            .map(drop)
-            .map_err(|_| "frame refused".into())
+        let mut permits = budget.lock().unwrap();
+        *permits = permits.checked_sub(1).ok_or("frame refused")?;
+        Ok(())
     })
     .unwrap();
     let mut a = app();
     media_ws::install(&mut a, prepared);
     let mut cold = a.media_workspace().unwrap().source().clone();
     for permit in [0, 1] {
-        remaining.store(permit, SeqCst);
+        *remaining.lock().unwrap() = permit;
         let err = cold.decode(1, 0, 128, 72).unwrap_err();
         assert!(err.contains("frame refused"), "{err}");
     }
-    remaining.store(usize::MAX, SeqCst);
+    *remaining.lock().unwrap() = usize::MAX;
     let bytes = cold.decode(1, 0, 128, 72).unwrap();
     for (got, expected) in bytes[..3].iter().zip([35, 180, 52]) {
         assert!(got.abs_diff(expected) <= 3);
@@ -236,7 +235,7 @@ fn video_checks_a_cold_clone_cache_and_worker_snapshot_and_all_can_retry() {
     for (got, expected) in frame.rgba[0][..3].iter().zip([35, 180, 52]) {
         assert!(got.abs_diff(expected) <= 3);
     }
-    remaining.store(0, SeqCst);
+    *remaining.lock().unwrap() = 0;
     assert!(
         a.media_workspace_frame()
             .unwrap_err()
@@ -249,7 +248,7 @@ fn video_checks_a_cold_clone_cache_and_worker_snapshot_and_all_can_retry() {
             .unwrap_err()
             .contains("frame refused")
     );
-    remaining.store(usize::MAX, SeqCst);
+    *remaining.lock().unwrap() = usize::MAX;
     assert_eq!(*a.media_workspace_frame().unwrap(), frame);
 
     let dest = root.0.join("delivery");

@@ -129,7 +129,11 @@ pub(crate) fn policy_names(spec: &VerbSpec) -> Vec<&'static str> {
 
 /// The `help [area|verb]` reply, limited to the verbs `usable` accepts. It reads like
 /// [`verb_registry::help`]; a hidden verb or area reads like one that does not exist.
-fn help(topic: Option<&str>, usable: &dyn Fn(&VerbSpec) -> bool) -> Result<String, String> {
+fn help(
+    topic: Option<&str>,
+    usable: &dyn Fn(&VerbSpec) -> bool,
+    studio: &StudioTools,
+) -> Result<String, String> {
     let visible = |area| verb_registry::in_area(area).filter(|spec| usable(spec));
     let Some(topic) = topic else {
         let areas: Vec<_> = VerbArea::ALL
@@ -153,6 +157,7 @@ fn help(topic: Option<&str>, usable: &dyn Fn(&VerbSpec) -> bool) -> Result<Strin
         if spec.permission_scope == VerbScope::RunWorkflow {
             text.push_str(&format!("; run it with {TOOL_RUN_WORKFLOW}"));
         }
+        studio.describe_verb(spec, &mut text);
         return Ok(text);
     }
     Err(format!(
@@ -299,6 +304,21 @@ pub(crate) fn cost(spec: &VerbSpec) -> usize {
     usize::from(spec.permission_scope != VerbScope::ReadOnly)
 }
 
+/// Shared with the final access checks so a policy grant is not mistaken for
+/// an assigned project folder or an authorized material library.
+fn writes_beside_project(spec: &VerbSpec) -> bool {
+    spec.permission_scope == VerbScope::WriteOutput
+        && !spec.roles.contains(&ArgumentRole::Destination)
+        && spec.area != VerbArea::MaterialGraph
+}
+
+fn uses_material_library(spec: &VerbSpec) -> bool {
+    matches!(
+        spec.name,
+        "graph_list" | "graph_group_list" | "graph_linked_stale"
+    )
+}
+
 /// One argument in a registry usage line, such as `<path>`, `[steps]` or `<title...>`.
 #[derive(Debug, PartialEq, Eq)]
 struct Placeholder {
@@ -378,6 +398,9 @@ fn bind<'a>(
 pub(crate) struct StudioTools {
     out: Option<PathBuf>,
     app: Option<Box<DesktopStudioApp>>,
+    // A dirty check can resolve linked groups on disk. Discovery reuses the
+    // last actual call's report instead of capturing the project again.
+    last_unsaved: bool,
 }
 
 impl StudioTools {
@@ -385,6 +408,107 @@ impl StudioTools {
         Self {
             out: out.map(Path::to_path_buf),
             app: None,
+            last_unsaved: false,
+        }
+    }
+
+    /// Read cached session identity only. Discovery never starts a CPU preview,
+    /// replays a deferred CAD document or probes a native bridge.
+    fn document(&self) -> &'static str {
+        match self.app.as_deref() {
+            None => "not_initialized",
+            Some(app) if app.project_path().is_some() => "open",
+            Some(_) => "untitled",
+        }
+    }
+
+    pub(crate) fn readiness(&self) -> JsonValue {
+        json_obj(vec![
+            ("session", JsonValue::String("studio".into())),
+            ("backend", JsonValue::String("cpu_preview".into())),
+            ("document", JsonValue::String(self.document().into())),
+            ("unsaved_at_last_call", JsonValue::Bool(self.last_unsaved)),
+        ])
+    }
+
+    fn describe_verb(&self, spec: &VerbSpec, text: &mut String) {
+        text.push_str(&format!(
+            ". Studio tool session (CPU preview), grant {}.",
+            required_scope(spec).as_str()
+        ));
+        if spec.permission_scope == VerbScope::External {
+            text.push_str(" Device, network and plugin availability is unchecked.");
+        }
+        if spec.name == "workflow_inspect" || writes_beside_project(spec) {
+            if self.document() != "open" {
+                text.push_str(" This needs a saved project.");
+            } else {
+                text.push_str(" Uses the open project's folder.");
+            }
+        }
+        if self.out.is_none() && uses_material_library(spec) {
+            text.push_str(" Library access requires --out.");
+        }
+        let app = self.app.as_deref();
+        if matches!(spec.name, "cad_new" | "cad_part_export_step")
+            && app.is_some_and(DesktopStudioApp::showing_study)
+        {
+            text.push_str(" Return from Study to the CAD preset first.");
+        }
+        match spec.name {
+            "cad_new" => {
+                if app.and_then(DesktopStudioApp::active_cad_part).is_some() {
+                    text.push_str(" A CAD part is already open.");
+                } else {
+                    text.push_str(" OCCT availability unknown until used.");
+                }
+            }
+            "cad_dimensions"
+            | "cad_edit"
+            | "cad_undo"
+            | "cad_redo"
+            | "cad_close"
+            | "cad_part_export_step"
+            | "cad_live_fem" => {
+                let part = app.and_then(DesktopStudioApp::active_cad_part);
+                text.push_str(match part {
+                    None => " There is no open CAD part.",
+                    Some(p) if p.is_live() => " Uses the open live CAD part.",
+                    Some(_) => " The open CAD part is deferred.",
+                });
+                if !matches!(spec.name, "cad_dimensions" | "cad_close")
+                    && !part.is_some_and(|p| p.is_live())
+                {
+                    text.push_str(" OCCT availability unknown until used.");
+                }
+            }
+            "run_studio" | "eda_doc_new_reference" => {
+                text.push_str(" Uses an example or preset in this session.");
+            }
+            "dev_diagnostics" => text.push_str(" Reads sources in the project folder."),
+            "dev_intel_snapshot" => text.push_str(" Uses this session's profiling samples."),
+            "dev_asset_lineage" | "dev_asset_bundle_export" | "dev_asset_bundle_import" => {
+                text.push_str(" Uses the Studio project's asset database.");
+            }
+            _ if matches!(
+                spec.area,
+                VerbArea::Iw5Bridge
+                    | VerbArea::Iw6Bridge
+                    | VerbArea::Iw7Bridge
+                    | VerbArea::Iw8Bridge
+            ) =>
+            {
+                text.push_str(
+                    " Generates an example from parameters and writes project artifacts.",
+                );
+            }
+            _ if spec.area == VerbArea::Live => {
+                text.push_str(" Uses this session's document inputs.")
+            }
+            _ if spec.area == VerbArea::Model => {
+                text.push_str(" Uses the Studio modeling document.")
+            }
+            _ => {}
         }
     }
 
@@ -449,18 +573,21 @@ impl StudioTools {
     }
 
     /// Runs an authorized plan. Returns the commands to charge, also when it fails: a verb
-    /// that failed may have done part of its work. `usable` says which verbs `help` may show.
+    /// that failed may have done part of its work. `usable` filters help using
+    /// the cost incurred so far within this call.
     pub(crate) fn run(
         &mut self,
         plan: &StudioPlan,
-        usable: &dyn Fn(&VerbSpec) -> bool,
+        usable: &dyn Fn(&VerbSpec, usize) -> bool,
     ) -> (usize, Result<JsonValue, StudioError>) {
         match &plan.0 {
             Work::Verb(step) => match self.prepare(step) {
                 Ok(()) => {
-                    let result = self
-                        .run_line(step, usable)
-                        .map(|out| self.verb_report(step.spec, &out));
+                    let result = self.run_line(step, &|spec| usable(spec, 0));
+                    if step.spec.name != "help" {
+                        self.record_unsaved();
+                    }
+                    let result = result.map(|out| self.verb_report(step.spec, &out));
                     (cost(step.spec), result)
                 }
                 Err(e) => (0, Err(e)),
@@ -481,8 +608,8 @@ impl StudioTools {
     ) -> Result<ScriptOutput, StudioError> {
         // The script handler lists the whole registry, so it is not used here.
         if step.spec.name == "help" {
-            let text =
-                help(step.args.first().map(String::as_str), usable).map_err(StudioError::Failed)?;
+            let text = help(step.args.first().map(String::as_str), usable, self)
+                .map_err(StudioError::Failed)?;
             return Ok(ScriptOutput {
                 queries: vec![("help".into(), text)],
                 executed_commands: 1,
@@ -512,7 +639,7 @@ impl StudioTools {
         })
     }
 
-    fn verb_report(&mut self, spec: &VerbSpec, out: &ScriptOutput) -> JsonValue {
+    fn verb_report(&self, spec: &VerbSpec, out: &ScriptOutput) -> JsonValue {
         let replies = out
             .queries
             .iter()
@@ -526,16 +653,23 @@ impl StudioTools {
         json_obj(report)
     }
 
-    fn project_report(&mut self) -> Vec<(&'static str, JsonValue)> {
-        let app = self.app();
+    fn record_unsaved(&mut self) {
+        self.last_unsaved = self
+            .app
+            .as_deref()
+            .is_some_and(DesktopStudioApp::project_is_dirty);
+    }
+
+    fn project_report(&self) -> Vec<(&'static str, JsonValue)> {
+        let project = self.app.as_deref().and_then(DesktopStudioApp::project_path);
         vec![
             (
                 "project",
-                app.project_path().map_or(JsonValue::Null, |path| {
+                project.map_or(JsonValue::Null, |path| {
                     JsonValue::String(path.display().to_string())
                 }),
             ),
-            ("unsaved", JsonValue::Bool(app.project_is_dirty())),
+            ("unsaved", JsonValue::Bool(self.last_unsaved)),
         ]
     }
 }
