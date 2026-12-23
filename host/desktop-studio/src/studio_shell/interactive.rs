@@ -1833,7 +1833,6 @@ impl StudioInteractiveState {
 #[cfg(test)]
 mod tests {
     use super::DevWorkspaceState;
-    use std::fs;
     use std::path::Path;
 
     #[test]
@@ -1861,6 +1860,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn dev_workspace_runs_linux_broadsword_harness_binary_without_exe_suffix() {
+        use std::fs;
         use std::os::unix::fs::PermissionsExt;
 
         let dir = crate::scratch::create_dir(

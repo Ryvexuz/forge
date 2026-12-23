@@ -63,6 +63,7 @@ fn names(browser: &FileBrowser) -> Vec<&str> {
         .collect()
 }
 
+#[cfg(unix)]
 fn select_label(browser: &mut FileBrowser, label: &str) {
     let index = browser.rows().iter().position(|r| r.label == label);
     browser.select(index.expect("row is listed"));
