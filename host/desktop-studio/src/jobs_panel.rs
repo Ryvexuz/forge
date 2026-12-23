@@ -170,6 +170,23 @@ impl JobRow {
         }
     }
 
+    fn apply_publication(&mut self, publication: &JobStatus) {
+        self.stage = match publication {
+            JobStatus::Running if self.status == JobStatus::Completed => {
+                if self.cancel_requested {
+                    "Cancellation requested".into()
+                } else {
+                    "Awaiting publication".into()
+                }
+            }
+            JobStatus::Running => return,
+            JobStatus::Completed => "Published".into(),
+            JobStatus::Failed(message) => message.clone(),
+            JobStatus::Cancelled => "Cancelled".into(),
+        };
+        self.status = publication.clone();
+    }
+
     /// Returns progress rounded to an integer percentage in `0..=100`.
     #[must_use]
     pub fn progress_percent(&self) -> u8 {
@@ -300,6 +317,9 @@ pub struct JobsPanelState {
     artifacts: Vec<ArtifactRow>,
     selected: Option<PanelSelection>,
     cancel_tokens: BTreeMap<u64, JobCancelToken>,
+    /// Only for jobs that require an owner-thread publication after compute.
+    /// Running means the owner has yet to report a terminal result.
+    publications: BTreeMap<u64, JobStatus>,
     cancel_requested_ids: BTreeSet<u64>,
     last_status: Option<String>,
 }
@@ -465,8 +485,34 @@ impl JobsPanelState {
         self.register_cancel_token(job_id, JobCancelToken::new(cancel_fn));
     }
 
+    /// Until the owner publishes, a successful worker can still be cancelled.
+    pub(crate) fn register_publish_cancel_fn(
+        &mut self,
+        job_id: u64,
+        cancel_fn: impl Fn() + Send + Sync + 'static,
+    ) {
+        self.register_cancel_fn(job_id, cancel_fn);
+        self.publications.insert(job_id, JobStatus::Running);
+    }
+
+    /// Preserve the owner's outcome across worker refreshes, until pruning.
+    pub(crate) fn finish_publication(
+        &mut self,
+        job_id: u64,
+        status: JobStatus,
+        pool: &BackgroundComputePool,
+    ) {
+        self.cancel_tokens.remove(&job_id);
+        self.publications.insert(job_id, status);
+        // Respect the pool's retention even when the panel stays closed.
+        self.refresh_jobs(pool);
+    }
+
     /// Removes and returns any registered cancel token for `job_id`.
     pub fn unregister_cancel_token(&mut self, job_id: u64) -> Option<JobCancelToken> {
+        if self.publications.get(&job_id) == Some(&JobStatus::Running) {
+            self.publications.remove(&job_id);
+        }
         self.cancel_tokens.remove(&job_id)
     }
 
@@ -489,7 +535,10 @@ impl JobsPanelState {
                     self.cancel_requested_ids.insert(info.job_id);
                 }
                 let cancel_requested = self.cancel_requested_ids.contains(&info.job_id);
-                let row = JobRow::from_info(info, cancel_requested);
+                let mut row = JobRow::from_info(info, cancel_requested);
+                if let Some(status) = self.publications.get(&info.job_id) {
+                    row.apply_publication(status);
+                }
                 if row.status.is_terminal() {
                     self.cancel_tokens.remove(&info.job_id);
                 }
@@ -497,6 +546,7 @@ impl JobsPanelState {
             })
             .collect();
 
+        self.publications.retain(|id, _| live_ids.contains(id));
         self.cancel_tokens.retain(|id, _| live_ids.contains(id));
         self.cancel_requested_ids.retain(|id| live_ids.contains(id));
 
@@ -758,8 +808,16 @@ impl JobsPanelState {
         }
 
         let pool_cancelled = if let Some(p) = pool {
-            if !p.request_cancel(job_id) {
+            let accepted = p.request_cancel(job_id);
+            if !accepted {
                 self.refresh_jobs(p);
+            }
+            // A finished worker cannot acknowledge a pool request. Its
+            // pending publication has a separate, still-effective token.
+            if !accepted
+                && !(self.publications.get(&job_id) == Some(&JobStatus::Running)
+                    && self.job(job_id).is_some_and(JobRow::is_cancellable))
+            {
                 self.last_status = match self.job(job_id) {
                     Some(row) if row.status.is_terminal() => {
                         Some(format!("job #{job_id} already {}", row.status.as_str()))
@@ -769,7 +827,7 @@ impl JobsPanelState {
                 };
                 return false;
             }
-            true
+            accepted
         } else {
             false
         };
