@@ -163,12 +163,18 @@ impl AssetGenStudioController {
         Self::with_registry(AssetGenRegistry::with_offline_default())
     }
 
-    /// Creates a controller wrapping an existing [`AssetGenRegistry`] and caches initial health.
+    /// Wraps a trusted, programmatically supplied registry and probes its initial health.
     pub fn with_registry(registry: AssetGenRegistry) -> Self {
-        let health_cache = registry.probe_all_health();
+        let mut controller = Self::from_profiles(registry);
+        controller.health_cache = controller.registry.probe_all_health();
+        controller
+    }
+
+    /// A portable profile describes a provider. Reading it does not authorize a probe.
+    pub(super) fn from_profiles(registry: AssetGenRegistry) -> Self {
         Self {
             registry,
-            health_cache,
+            health_cache: Vec::new(),
             importer: ArtifactImporter::new(),
             staging_dir: None,
             active_tab: AssetGenPanelTab::default(),
@@ -195,22 +201,23 @@ impl AssetGenStudioController {
         previous
     }
 
-    /// Replaces the whole provider registry (dropping providers it no longer lists), clears the
-    /// last error, and refreshes the cached health snapshot. Jobs already in the queue keep
-    /// their rows; polling them reports an error if their provider is gone.
+    /// Installs profiles without contacting providers. Preserve the current editor form
+    /// during a configuration change, but never rebind old jobs or staged imports to a
+    /// different registry, even if it has providers with the same IDs.
     pub fn replace_registry(&mut self, registry: AssetGenRegistry) {
-        self.registry = registry;
-        self.last_error = None;
-        self.refresh_health();
+        *self = Self {
+            active_tab: self.active_tab,
+            draft: std::mem::take(&mut self.draft),
+            ..Self::from_profiles(registry)
+        };
     }
 
-    /// Selects the active provider by ID and refreshes the cached health snapshot.
+    /// Selects the active provider by ID. Probing is a separate, explicit action.
     pub fn select_provider(&mut self, id: impl Into<String>) -> Result<(), AssetGenError> {
         let result = self.registry.set_active(id);
         match result {
             Ok(()) => {
                 self.last_error = None;
-                self.refresh_health();
                 Ok(())
             }
             Err(err) => {
@@ -287,45 +294,30 @@ impl AssetGenStudioController {
         self.last_error = msg;
     }
 
-    /// Returns a non-blocking banner message when the active provider is offline
-    /// or no non-offline provider is currently reachable.
+    /// Reports an offline selection or a known failed probe. A missing cache entry
+    /// means the provider has not been checked, not that it is unreachable.
     pub fn offline_notice(&self) -> Option<String> {
-        let active_id = self.registry.active_provider_id();
-        let active_health = active_id
-            .and_then(|id| self.health_cache.iter().find(|h| h.provider_id == id))
-            .cloned()
-            .unwrap_or_else(|| self.registry.health_check(active_id));
-
-        let any_external_reachable = self.health_cache.iter().any(|h| {
-            h.provider_id != OFFLINE_PROVIDER_ID && h.state != AssetGenHealthState::Offline
-        });
-
-        if active_health.state != AssetGenHealthState::Offline && any_external_reachable {
-            return None;
-        }
-
-        let message = match active_id {
-            None => {
-                "Offline mode: no asset-generation provider is selected. \
+        let message = match self.registry.active_provider_id() {
+            None => "Offline mode: no asset-generation provider is selected. \
                  You can continue editing locally; register and select any compatible \
                  AssetGenProvider backend when you want to generate assets."
-                    .to_string()
-            }
+                .to_string(),
             Some(OFFLINE_PROVIDER_ID) => {
                 "Offline mode: no external asset-generation provider is active. \
                  You can continue editing locally; connect any compatible external \
                  AssetGenProvider backend and select it in the registry to enable generation."
                     .to_string()
             }
-            Some(id) if active_health.state == AssetGenHealthState::Offline => format!(
-                "Provider '{id}' is offline or unreachable ({}). \
-                 Check its configuration or select another compatible AssetGenProvider backend.",
-                active_health.message
-            ),
-            Some(_) => {
-                "No external asset-generation provider is reachable. \
-                 Register and select any compatible AssetGenProvider backend to enable generation."
-                    .to_string()
+            Some(id) => {
+                let health = self.health_cache.iter().find(|h| h.provider_id == id)?;
+                if health.state != AssetGenHealthState::Offline {
+                    return None;
+                }
+                format!(
+                    "Provider '{id}' is offline or unreachable ({}). \
+                     Check its configuration or select another compatible AssetGenProvider backend.",
+                    health.message
+                )
             }
         };
 
@@ -521,8 +513,7 @@ impl AssetGenStudioController {
                     updated.push(job.job_id.clone());
                 }
                 Err(err) => {
-                    let changed =
-                        job.error.as_ref() != Some(&err) || job.message != err.message;
+                    let changed = job.error.as_ref() != Some(&err) || job.message != err.message;
                     job.message = err.message.clone();
                     self.last_error = Some(err.message.clone());
                     job.error = Some(err);
@@ -536,7 +527,10 @@ impl AssetGenStudioController {
     }
 
     /// Requests cancellation of `job_id` through the registry and updates the tracked entry.
-    pub fn cancel_job(&mut self, job_id: &AssetGenJobId) -> Result<AssetGenJobStatus, AssetGenError> {
+    pub fn cancel_job(
+        &mut self,
+        job_id: &AssetGenJobId,
+    ) -> Result<AssetGenJobStatus, AssetGenError> {
         match self.registry.cancel_job(job_id) {
             Ok(status) => {
                 if let Some(job) = self.jobs.iter_mut().find(|j| &j.job_id == job_id) {
@@ -585,12 +579,10 @@ impl AssetGenStudioController {
             return Err(msg);
         };
 
-        match self.importer.import_artifact(
-            job_id,
-            artifact,
-            target,
-            self.staging_dir.as_deref(),
-        ) {
+        match self
+            .importer
+            .import_artifact(job_id, artifact, target, self.staging_dir.as_deref())
+        {
             Ok(record) => {
                 job.imported_target = Some(record.clone());
                 self.record_import(&record);
@@ -668,9 +660,9 @@ impl AssetGenStudioController {
                 } else {
                     Some(resp.warnings.join("; "))
                 };
-                let message = warnings_joined
-                    .clone()
-                    .unwrap_or_else(|| format!("{} {}", resp.operation.as_str(), resp.state.as_str()));
+                let message = warnings_joined.clone().unwrap_or_else(|| {
+                    format!("{} {}", resp.operation.as_str(), resp.state.as_str())
+                });
 
                 self.last_error = None;
                 if let Some(warnings) = warnings_joined {
@@ -699,7 +691,8 @@ impl AssetGenStudioController {
                 } else {
                     "failed"
                 };
-                let job_id = AssetGenJobId::from(format!("{prefix}-{}", self.next_synthetic_job_seq));
+                let job_id =
+                    AssetGenJobId::from(format!("{prefix}-{}", self.next_synthetic_job_seq));
                 let provider_id = err
                     .provider_id
                     .clone()
