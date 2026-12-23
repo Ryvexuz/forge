@@ -1,0 +1,811 @@
+use std::fs;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use desktop_studio::DesktopStudioApp;
+use desktop_studio::image_import::{
+    ExifOrientation, ImageImportError, ImportHistory, PictureFormat, decode_picture_bytes,
+    decode_picture_file, default_decode_limits, import_picture_bytes_as_layer,
+    import_picture_file_as_layer, parse_exif_orientation, undo_imported_layer,
+};
+use desktop_studio::studio_shell::ImageDocument;
+use desktop_studio::studio_shell::image_doc::premul_linear_to_rgba8_srgb;
+use mediaio::exr::{
+    ExrBounds, ExrChannel, ExrCompression, ExrImage, ExrLayer, ExrLayout, ExrSamples, encode_exr,
+};
+use mediaio::image::{ColorTag, Image, SampleFormat};
+use mediaio::jpeg::{ChromaSubsampling, JpegEncodeOptions, encode_jpeg};
+use mediaio::limits::DecodeLimits;
+use mediaio::png::{PngColorType, encode_png, encode_png_raw};
+
+static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+struct TempDirGuard {
+    path: PathBuf,
+}
+
+impl TempDirGuard {
+    fn new(label: &str) -> Self {
+        let id = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "broadsword_w16d_{label}_{}_{}",
+            std::process::id(),
+            id
+        ));
+        fs::create_dir_all(&path).expect("create temp dir");
+        Self { path }
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+fn build_tiff_exif(orientation: u16, little_endian: bool) -> Vec<u8> {
+    let mut tiff = Vec::with_capacity(26);
+    if little_endian {
+        tiff.extend_from_slice(b"II");
+        tiff.extend_from_slice(&42_u16.to_le_bytes());
+        tiff.extend_from_slice(&8_u32.to_le_bytes());
+        tiff.extend_from_slice(&1_u16.to_le_bytes());
+        tiff.extend_from_slice(&0x0112_u16.to_le_bytes());
+        tiff.extend_from_slice(&3_u16.to_le_bytes()); // SHORT
+        tiff.extend_from_slice(&1_u32.to_le_bytes());
+        tiff.extend_from_slice(&orientation.to_le_bytes());
+        tiff.extend_from_slice(&0_u16.to_le_bytes());
+        tiff.extend_from_slice(&0_u32.to_le_bytes()); // next IFD = 0
+    } else {
+        tiff.extend_from_slice(b"MM");
+        tiff.extend_from_slice(&42_u16.to_be_bytes());
+        tiff.extend_from_slice(&8_u32.to_be_bytes());
+        tiff.extend_from_slice(&1_u16.to_be_bytes());
+        tiff.extend_from_slice(&0x0112_u16.to_be_bytes());
+        tiff.extend_from_slice(&3_u16.to_be_bytes()); // SHORT
+        tiff.extend_from_slice(&1_u32.to_be_bytes());
+        tiff.extend_from_slice(&orientation.to_be_bytes());
+        tiff.extend_from_slice(&0_u16.to_be_bytes());
+        tiff.extend_from_slice(&0_u32.to_be_bytes()); // next IFD = 0
+    }
+    tiff
+}
+
+fn inject_jpeg_exif(jpeg: &[u8], orientation: u16, little_endian: bool) -> Vec<u8> {
+    assert!(jpeg.starts_with(&[0xFF, 0xD8]));
+    let tiff = build_tiff_exif(orientation, little_endian);
+    let mut payload = b"Exif\0\0".to_vec();
+    payload.extend_from_slice(&tiff);
+    let seg_len = u16::try_from(payload.len() + 2).expect("APP1 fits u16");
+
+    let mut out = Vec::with_capacity(jpeg.len() + payload.len() + 4);
+    out.extend_from_slice(&jpeg[..2]);
+    out.extend_from_slice(&[0xFF, 0xE1]);
+    out.extend_from_slice(&seg_len.to_be_bytes());
+    out.extend_from_slice(&payload);
+    out.extend_from_slice(&jpeg[2..]);
+    out
+}
+
+fn crc32_ieee(chunk_type: &[u8; 4], data: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFF_u32;
+    for &byte in chunk_type.iter().chain(data.iter()) {
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+            if crc & 1 != 0 {
+                crc = (crc >> 1) ^ 0xEDB8_8320;
+            } else {
+                crc >>= 1;
+            }
+        }
+    }
+    !crc
+}
+
+fn inject_png_exif(png: &[u8], orientation: u16, little_endian: bool) -> Vec<u8> {
+    // Insert eXIf right after IHDR (8-byte sig + 4 len + 4 type + 13 data + 4 crc = 33 bytes).
+    let insert_at = 33;
+    let tiff = build_tiff_exif(orientation, little_endian);
+    let len = u32::try_from(tiff.len()).expect("tiff fits u32");
+    let crc = crc32_ieee(b"eXIf", &tiff);
+
+    let mut out = Vec::with_capacity(png.len() + tiff.len() + 12);
+    out.extend_from_slice(&png[..insert_at]);
+    out.extend_from_slice(&len.to_be_bytes());
+    out.extend_from_slice(b"eXIf");
+    out.extend_from_slice(&tiff);
+    out.extend_from_slice(&crc.to_be_bytes());
+    out.extend_from_slice(&png[insert_at..]);
+    out
+}
+
+fn make_rgba_png(width: u32, height: u32, rgba: Vec<u8>) -> Vec<u8> {
+    let img = Image::new(width, height, 4, SampleFormat::U8, ColorTag::Srgb, rgba)
+        .expect("valid RGBA image");
+    encode_png(&img).expect("encode PNG")
+}
+
+fn make_rgb_jpeg(width: u32, height: u32, rgb: Vec<u8>) -> Vec<u8> {
+    let img = Image::new(width, height, 3, SampleFormat::U8, ColorTag::Srgb, rgb)
+        .expect("valid RGB image");
+    encode_jpeg(
+        &img,
+        JpegEncodeOptions {
+            quality: 98,
+            subsampling: ChromaSubsampling::Yuv444,
+        },
+    )
+    .expect("encode JPEG")
+}
+
+fn make_f32_exr(
+    width: u32,
+    height: u32,
+    r: &[f32],
+    g: &[f32],
+    b: &[f32],
+    a: Option<&[f32]>,
+) -> Vec<u8> {
+    let to_bits =
+        |vals: &[f32]| ExrSamples::F32Bits(vals.iter().copied().map(f32::to_bits).collect());
+    let mut channels = vec![
+        ExrChannel {
+            name: "R".into(),
+            samples: to_bits(r),
+        },
+        ExrChannel {
+            name: "G".into(),
+            samples: to_bits(g),
+        },
+        ExrChannel {
+            name: "B".into(),
+            samples: to_bits(b),
+        },
+    ];
+    if let Some(alpha) = a {
+        channels.push(ExrChannel {
+            name: "A".into(),
+            samples: to_bits(alpha),
+        });
+    }
+    encode_exr(&ExrImage {
+        display_window: ExrBounds {
+            min_x: 0,
+            min_y: 0,
+            width,
+            height,
+        },
+        layers: vec![ExrLayer {
+            name: None,
+            data_position: (0, 0),
+            width,
+            height,
+            compression: ExrCompression::Zip1,
+            layout: ExrLayout::Scanlines,
+            channels,
+        }],
+    })
+    .expect("encode EXR")
+}
+
+fn f32_to_f16_bits(val: f32) -> u16 {
+    let bits = val.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exp = ((bits >> 23) & 0xFF) as i32 - 127;
+    let frac = bits & 0x007F_FFFF;
+    if exp > 15 {
+        return sign | 0x7C00;
+    }
+    if exp < -14 {
+        return sign;
+    }
+    let h_exp = ((exp + 15) as u16) << 10;
+    let h_frac = (frac >> 13) as u16;
+    sign | h_exp | h_frac
+}
+
+fn assert_approx(actual: [f32; 4], expected: [f32; 4], eps: f32, label: &str) {
+    for c in 0..4 {
+        assert!(
+            (actual[c] - expected[c]).abs() <= eps,
+            "{label} channel {c}: actual={} expected={} (diff={})",
+            actual[c],
+            expected[c],
+            (actual[c] - expected[c]).abs()
+        );
+    }
+}
+
+#[test]
+fn png_imports_as_new_layer_preserving_alpha_and_orientation() {
+    // 2x2 RGBA8:
+    // top-left: opaque red, top-right: semi-transparent green (alpha=128)
+    // bottom-left: fully transparent blue, bottom-right: opaque white
+    let rgba = vec![
+        255, 0, 0, 255, 0, 255, 0, 128, // row 0 (top)
+        0, 0, 255, 0, 255, 255, 255, 255, // row 1 (bottom)
+    ];
+    let png = make_rgba_png(2, 2, rgba);
+
+    let bg = [20, 40, 200, 255];
+    let mut doc = ImageDocument::with_background_srgb(2, 2, bg).unwrap();
+    let baseline = doc.composite_rgba8_pixels().unwrap();
+    let mut history = ImportHistory::default();
+
+    let imported = import_picture_bytes_as_layer(
+        &mut doc,
+        &mut history,
+        "overlay.png",
+        &png,
+        &default_decode_limits(),
+    )
+    .expect("import PNG");
+
+    assert_eq!(imported.format, PictureFormat::Png);
+    assert_eq!(imported.layer_index, 1);
+    assert_eq!(imported.layer_name, "overlay.png");
+    assert_eq!((imported.width, imported.height), (2, 2));
+    assert!(imported.has_alpha);
+    assert_eq!(imported.orientation, ExifOrientation::Normal);
+    assert_eq!(doc.layer_count(), 2);
+
+    // Check raw imported layer pixels directly (top-to-bottom + premultiplied alpha).
+    let layer_tiles = &doc.layer(1).unwrap().tiles;
+    let tile = layer_tiles.tile_at(0, 0).expect("tile (0,0)");
+    let px = |x: usize, y: usize| tile.pixels()[y * 256 + x];
+    assert_approx(px(0, 0), [1.0, 0.0, 0.0, 1.0], 1e-4, "top-left red");
+    let a_half = 128.0 / 255.0;
+    assert_approx(
+        px(1, 0),
+        [0.0, a_half, 0.0, a_half],
+        1e-4,
+        "top-right green@half",
+    );
+    assert_approx(
+        px(0, 1),
+        [0.0, 0.0, 0.0, 0.0],
+        1e-6,
+        "bottom-left transparent",
+    );
+    assert_approx(px(1, 1), [1.0, 1.0, 1.0, 1.0], 1e-4, "bottom-right white");
+
+    // Composited bottom-left pixel preserves base background identically.
+    let composited = doc.composite_rgba8_pixels().unwrap();
+    assert_eq!(composited[0], [255, 0, 0, 255]);
+    assert_eq!(composited[2], bg);
+    assert_eq!(composited[3], [255, 255, 255, 255]);
+    assert!(composited[1][1] > bg[1] && composited[1][2] < bg[2]);
+
+    // Undo removes the imported layer cleanly and restores baseline composite.
+    let removed = undo_imported_layer(&mut doc, &mut history).expect("undo PNG import");
+    assert_eq!(removed.name, "overlay.png");
+    assert_eq!(doc.layer_count(), 1);
+    assert!(history.is_empty());
+    assert_eq!(doc.composite_rgba8_pixels().unwrap(), baseline);
+    assert_eq!(
+        undo_imported_layer(&mut doc, &mut history).unwrap_err(),
+        ImageImportError::UndoEmpty
+    );
+}
+
+#[test]
+fn png_indexed_trns_and_16bit_preserve_alpha() {
+    // 2x1 indexed PNG with palette: idx 0 = red (alpha 0), idx 1 = blue (alpha 128)
+    let palette = vec![255, 0, 0, 0, 0, 255];
+    let trns = vec![0, 128];
+    let indexed_png = encode_png_raw(
+        2,
+        1,
+        8,
+        &PngColorType::Indexed {
+            palette_rgb: palette,
+            trns_alpha: Some(trns),
+        },
+        &[0, 1],
+    )
+    .expect("encode indexed PNG");
+
+    let pic = decode_picture_bytes(&indexed_png, &default_decode_limits()).expect("decode indexed");
+    assert!(pic.has_alpha);
+    assert_approx(
+        pic.pixel(0, 0).unwrap(),
+        [0.0, 0.0, 0.0, 0.0],
+        1e-6,
+        "indexed transparent",
+    );
+    let half = 128.0 / 255.0;
+    assert_approx(
+        pic.pixel(1, 0).unwrap(),
+        [0.0, 0.0, half, half],
+        1e-4,
+        "indexed translucent",
+    );
+
+    // 1x1 16-bit RGBA PNG (big-endian on wire).
+    let mut raw16 = Vec::new();
+    for v in [65535_u16, 0, 32768, 32768] {
+        raw16.extend_from_slice(&v.to_be_bytes());
+    }
+    let png16 = encode_png_raw(1, 1, 16, &PngColorType::Rgba, &raw16).expect("encode 16-bit PNG");
+    let pic16 = decode_picture_bytes(&png16, &default_decode_limits()).expect("decode 16-bit");
+    assert!(pic16.has_alpha);
+    let p = pic16.pixel(0, 0).unwrap();
+    let expected_a = 32768.0 / 65535.0;
+    assert!((p[3] - expected_a).abs() < 1e-5);
+    assert!((p[0] - expected_a).abs() < 1e-5);
+    assert!(p[1].abs() < 1e-5);
+}
+
+#[test]
+fn jpeg_imports_as_new_layer_and_preserves_orientation() {
+    // 16x16 JPEG with 4 colored 8x8 quadrants (aligned to MCU blocks so JPEG preserves colors cleanly).
+    let mut rgb = Vec::with_capacity(16 * 16 * 3);
+    for y in 0..16 {
+        for x in 0..16 {
+            let color = match (x < 8, y < 8) {
+                (true, true) => [240, 20, 20],    // top-left: red
+                (false, true) => [20, 240, 20],   // top-right: green
+                (true, false) => [20, 20, 240],   // bottom-left: blue
+                (false, false) => [240, 240, 20], // bottom-right: yellow
+            };
+            rgb.extend_from_slice(&color);
+        }
+    }
+    let jpeg = make_rgb_jpeg(16, 16, rgb);
+
+    let mut doc = ImageDocument::with_background_srgb(16, 16, [0, 0, 0, 255]).unwrap();
+    let mut history = ImportHistory::default();
+    let imported = import_picture_bytes_as_layer(
+        &mut doc,
+        &mut history,
+        "photo.jpg",
+        &jpeg,
+        &default_decode_limits(),
+    )
+    .expect("import JPEG");
+
+    assert_eq!(imported.format, PictureFormat::Jpeg);
+    assert!(!imported.has_alpha);
+    assert_eq!(imported.orientation, ExifOrientation::Normal);
+    assert_eq!(doc.layer_count(), 2);
+
+    let comp = doc.composite_rgba8_pixels().unwrap();
+    let px = |x: usize, y: usize| comp[y * 16 + x];
+    assert!(
+        px(2, 2)[0] > 200 && px(2, 2)[1] < 60 && px(2, 2)[3] == 255,
+        "TL red"
+    );
+    assert!(
+        px(13, 2)[1] > 200 && px(13, 2)[0] < 60 && px(13, 2)[3] == 255,
+        "TR green"
+    );
+    assert!(
+        px(2, 13)[2] > 200 && px(2, 13)[0] < 60 && px(2, 13)[3] == 255,
+        "BL blue"
+    );
+    assert!(
+        px(13, 13)[0] > 200 && px(13, 13)[1] > 200 && px(13, 13)[2] < 60,
+        "BR yellow"
+    );
+}
+
+#[test]
+fn exif_orientation_transforms_match_spec_for_jpeg_and_png() {
+    // Distinct 2x3 PNG (width=2, height=3):
+    // A=(0,0) Red,    B=(1,0) Green
+    // C=(0,1) Blue,   D=(1,1) Yellow
+    // E=(0,2) Cyan,   F=(1,2) Magenta
+    let a = [255, 0, 0, 255];
+    let b = [0, 255, 0, 255];
+    let c = [0, 0, 255, 255];
+    let d = [255, 255, 0, 255];
+    let e = [0, 255, 255, 255];
+    let f = [255, 0, 255, 255];
+    let rgba: Vec<u8> = [a, b, c, d, e, f].into_iter().flatten().collect();
+    let base_png = make_rgba_png(2, 3, rgba);
+
+    let limits = default_decode_limits();
+
+    // Test both endiannesses on all 8 EXIF orientations via PNG eXIf.
+    struct OrientCase {
+        orient: u16,
+        out_w: u32,
+        out_h: u32,
+        corners: [[u8; 4]; 4], // [TL, TR, BL, BR]
+    }
+    let cases = [
+        OrientCase {
+            orient: 1,
+            out_w: 2,
+            out_h: 3,
+            corners: [a, b, e, f],
+        },
+        OrientCase {
+            orient: 2,
+            out_w: 2,
+            out_h: 3,
+            corners: [b, a, f, e],
+        },
+        OrientCase {
+            orient: 3,
+            out_w: 2,
+            out_h: 3,
+            corners: [f, e, b, a],
+        },
+        OrientCase {
+            orient: 4,
+            out_w: 2,
+            out_h: 3,
+            corners: [e, f, a, b],
+        },
+        OrientCase {
+            orient: 5,
+            out_w: 3,
+            out_h: 2,
+            corners: [a, e, b, f],
+        },
+        OrientCase {
+            orient: 6,
+            out_w: 3,
+            out_h: 2,
+            corners: [e, a, f, b],
+        },
+        OrientCase {
+            orient: 7,
+            out_w: 3,
+            out_h: 2,
+            corners: [f, b, e, a],
+        },
+        OrientCase {
+            orient: 8,
+            out_w: 3,
+            out_h: 2,
+            corners: [b, f, a, e],
+        },
+    ];
+
+    for case in &cases {
+        let (orient, ew, eh) = (case.orient, case.out_w, case.out_h);
+        let [tl, tr, bl, br] = case.corners;
+        for &le in &[true, false] {
+            let png = inject_png_exif(&base_png, orient, le);
+            assert_eq!(
+                parse_exif_orientation(&png, PictureFormat::Png).as_u16(),
+                orient
+            );
+            let pic = decode_picture_bytes(&png, &limits).expect("decode oriented PNG");
+            assert_eq!((pic.width, pic.height), (ew, eh), "orient={orient} le={le}");
+            assert_eq!(pic.orientation.as_u16(), orient);
+
+            let got = |x, y| premul_linear_to_rgba8_srgb(pic.pixel(x, y).unwrap());
+            assert_eq!(got(0, 0), tl, "orient={orient} le={le} TL");
+            assert_eq!(got(ew - 1, 0), tr, "orient={orient} le={le} TR");
+            assert_eq!(got(0, eh - 1), bl, "orient={orient} le={le} BL");
+            assert_eq!(got(ew - 1, eh - 1), br, "orient={orient} le={le} BR");
+        }
+    }
+
+    // Verify JPEG APP1 EXIF orientation (90° CW: 8x16 -> 16x8, red top-left rotates to top-right).
+    let mut rgb = Vec::with_capacity(8 * 16 * 3);
+    for y in 0..16 {
+        for _x in 0..8 {
+            if y < 8 {
+                rgb.extend_from_slice(&[240, 20, 20]); // top half red
+            } else {
+                rgb.extend_from_slice(&[20, 20, 240]); // bottom half blue
+            }
+        }
+    }
+    let base_jpeg = make_rgb_jpeg(8, 16, rgb);
+    let rot_jpeg = inject_jpeg_exif(&base_jpeg, 6, true);
+    assert_eq!(
+        parse_exif_orientation(&rot_jpeg, PictureFormat::Jpeg),
+        ExifOrientation::Rotate90Cw
+    );
+    let pic = decode_picture_bytes(&rot_jpeg, &limits).expect("decode rotated JPEG");
+    assert_eq!((pic.width, pic.height), (16, 8));
+    let left_px = premul_linear_to_rgba8_srgb(pic.pixel(2, 4).unwrap());
+    let right_px = premul_linear_to_rgba8_srgb(pic.pixel(13, 4).unwrap());
+    assert!(
+        left_px[2] > 200 && left_px[0] < 60,
+        "rotated left should be blue, got {left_px:?}"
+    );
+    assert!(
+        right_px[0] > 200 && right_px[2] < 60,
+        "rotated right should be red, got {right_px:?}"
+    );
+}
+
+#[test]
+fn exr_imports_linear_rgba_f32_and_f16_preserving_alpha_and_clamping_extremes() {
+    // 2x2 f32 EXR:
+    // (0,0): premul (0.4, 0.2, 0.0, 0.5)
+    // (1,0): opaque (0.8, 0.1, 0.2, 1.0)
+    // (0,1): transparent (0.0, 0.0, 0.0, 0.0)
+    // (1,1): extreme HDR / NaN / neg values safely clamped to [0, alpha]
+    let exr = make_f32_exr(
+        2,
+        2,
+        &[0.4, 0.8, 0.0, 5.0],
+        &[0.2, 0.1, 0.0, f32::NAN],
+        &[0.0, 0.2, 0.0, -2.0],
+        Some(&[0.5, 1.0, 0.0, 0.75]),
+    );
+
+    let mut doc = ImageDocument::with_background_srgb(2, 2, [0, 0, 255, 255]).unwrap();
+    let mut history = ImportHistory::default();
+    let imported = import_picture_bytes_as_layer(
+        &mut doc,
+        &mut history,
+        "plate.exr",
+        &exr,
+        &default_decode_limits(),
+    )
+    .expect("import EXR");
+
+    assert_eq!(imported.format, PictureFormat::Exr);
+    assert!(imported.has_alpha);
+    assert_eq!((imported.width, imported.height), (2, 2));
+    assert_eq!(doc.layer_count(), 2);
+
+    let tile = doc.layer(1).unwrap().tiles.tile_at(0, 0).unwrap();
+    let px = |x: usize, y: usize| tile.pixels()[y * 256 + x];
+    assert_approx(px(0, 0), [0.4, 0.2, 0.0, 0.5], 1e-6, "EXR premul");
+    assert_approx(px(1, 0), [0.8, 0.1, 0.2, 1.0], 1e-6, "EXR opaque");
+    assert_approx(px(0, 1), [0.0, 0.0, 0.0, 0.0], 1e-6, "EXR transparent");
+    assert_approx(px(1, 1), [0.75, 0.0, 0.0, 0.75], 1e-6, "EXR clamped");
+
+    // Verify bottom-left transparent pixel leaves blue base untouched.
+    let comp = doc.composite_rgba8_pixels().unwrap();
+    assert_eq!(comp[2], [0, 0, 255, 255]);
+
+    // f16 Y + A EXR.
+    let exr_f16 = encode_exr(&ExrImage {
+        display_window: ExrBounds {
+            min_x: 0,
+            min_y: 0,
+            width: 2,
+            height: 1,
+        },
+        layers: vec![ExrLayer {
+            name: None,
+            data_position: (0, 0),
+            width: 2,
+            height: 1,
+            compression: ExrCompression::Rle,
+            layout: ExrLayout::Scanlines,
+            channels: vec![
+                ExrChannel {
+                    name: "Y".into(),
+                    samples: ExrSamples::F16Bits(vec![f32_to_f16_bits(0.25), f32_to_f16_bits(0.5)]),
+                },
+                ExrChannel {
+                    name: "A".into(),
+                    samples: ExrSamples::F16Bits(vec![f32_to_f16_bits(0.5), f32_to_f16_bits(1.0)]),
+                },
+            ],
+        }],
+    })
+    .expect("encode f16 YA EXR");
+    let pic = decode_picture_bytes(&exr_f16, &default_decode_limits()).expect("decode f16 YA EXR");
+    assert!(pic.has_alpha);
+    assert_approx(
+        pic.pixel(0, 0).unwrap(),
+        [0.25, 0.25, 0.25, 0.5],
+        1e-3,
+        "EXR f16 YA 0",
+    );
+    assert_approx(
+        pic.pixel(1, 0).unwrap(),
+        [0.5, 0.5, 0.5, 1.0],
+        1e-3,
+        "EXR f16 YA 1",
+    );
+}
+
+#[test]
+fn oversized_files_and_dimensions_are_refused_cleanly() {
+    let dir = TempDirGuard::new("limits");
+    let tight = DecodeLimits {
+        max_width: 16,
+        max_height: 16,
+        max_pixels: 200,
+        max_bytes: 512,
+        ..default_decode_limits()
+    };
+
+    // 1. Oversized file on disk rejected before reading whole buffer.
+    let big_path = dir.path.join("huge.png");
+    let mut big = Vec::from(*b"\x89PNG\r\n\x1a\n");
+    big.resize(1024, 0);
+    fs::write(&big_path, &big).unwrap();
+    assert!(matches!(
+        decode_picture_file(&big_path, &tight),
+        Err(ImageImportError::LimitsExceeded(_))
+    ));
+    assert!(matches!(
+        decode_picture_bytes(&big, &tight),
+        Err(ImageImportError::LimitsExceeded(_))
+    ));
+
+    // 2. Small encoded PNG exceeding max_width/max_height.
+    let wide_png = make_rgba_png(32, 4, vec![128; 32 * 4 * 4]);
+    assert!(wide_png.len() <= tight.max_bytes);
+    assert!(matches!(
+        decode_picture_bytes(&wide_png, &tight),
+        Err(ImageImportError::LimitsExceeded(_))
+    ));
+
+    // 3. Small encoded PNG within max_width/max_height but exceeding max_pixels (15x15=225 > 200).
+    let px_png = make_rgba_png(15, 15, vec![128; 15 * 15 * 4]);
+    assert!(matches!(
+        decode_picture_bytes(&px_png, &tight),
+        Err(ImageImportError::LimitsExceeded(_))
+    ));
+
+    // 4. JPEG exceeding limits.
+    let wide_jpeg = make_rgb_jpeg(32, 4, vec![100; 32 * 4 * 3]);
+    assert!(matches!(
+        decode_picture_bytes(&wide_jpeg, &tight),
+        Err(ImageImportError::LimitsExceeded(_))
+    ));
+
+    // 5. EXR exceeding limits.
+    let wide_exr = make_f32_exr(32, 2, &[0.5; 64], &[0.5; 64], &[0.5; 64], Some(&[1.0; 64]));
+    assert!(matches!(
+        decode_picture_bytes(&wide_exr, &tight),
+        Err(ImageImportError::LimitsExceeded(_))
+    ));
+
+    // 6. Oriented dimensions exceeding asymmetric max_width / max_height.
+    let asym = DecodeLimits {
+        max_width: 4,
+        max_height: 8,
+        max_pixels: 64,
+        max_bytes: 4096,
+        ..default_decode_limits()
+    };
+    let tall_png = make_rgba_png(4, 6, vec![200; 4 * 6 * 4]);
+    let rotated_png = inject_png_exif(&tall_png, 6, true); // becomes 6x4 > max_width=4
+    assert!(matches!(
+        decode_picture_bytes(&rotated_png, &asym),
+        Err(ImageImportError::LimitsExceeded(_))
+    ));
+
+    // 7. Unsupported magic bytes & malformed EXIF never panic.
+    assert_eq!(
+        decode_picture_bytes(b"NOT_AN_IMAGE", &default_decode_limits()).unwrap_err(),
+        ImageImportError::UnsupportedFormat
+    );
+    assert_eq!(
+        parse_exif_orientation(
+            &[0xFF, 0xD8, 0xFF, 0xE1, 0x00, 0x04, 0x45],
+            PictureFormat::Jpeg
+        ),
+        ExifOrientation::Normal
+    );
+}
+
+#[test]
+fn desktop_studio_app_file_import_and_lifo_undo() {
+    let dir = TempDirGuard::new("app_undo");
+    let png_path = dir.path.join("layer_a.png");
+    let jpg_path = dir.path.join("layer_b.jpg");
+    let exr_path = dir.path.join("layer_c.exr");
+
+    fs::write(&png_path, make_rgba_png(4, 4, [255, 0, 0, 255].repeat(16))).unwrap();
+    fs::write(&jpg_path, make_rgb_jpeg(4, 4, [0, 255, 0].repeat(16))).unwrap();
+    fs::write(
+        &exr_path,
+        make_f32_exr(4, 4, &[0.0; 16], &[0.0; 16], &[1.0; 16], Some(&[1.0; 16])),
+    )
+    .unwrap();
+
+    let mut app = DesktopStudioApp::new_cpu_preview();
+    let limits = default_decode_limits();
+
+    let a = app
+        .import_image_file(&png_path, &limits)
+        .expect("import PNG file");
+    assert_eq!(a.layer_index, 1);
+    assert_eq!(a.layer_name, "layer_a.png");
+    assert_eq!(app.workspace.interactive.active_image_layer_index(), 1);
+    assert_eq!(
+        app.workspace
+            .interactive
+            .image_doc
+            .as_ref()
+            .unwrap()
+            .layer_count(),
+        2
+    );
+
+    let b = app
+        .import_image_file(&jpg_path, &limits)
+        .expect("import JPEG file");
+    assert_eq!(b.layer_index, 2);
+    assert_eq!(b.layer_name, "layer_b.jpg");
+    assert_eq!(app.workspace.interactive.active_image_layer_index(), 2);
+
+    let c = app
+        .import_image_file(&exr_path, &limits)
+        .expect("import EXR file");
+    assert_eq!(c.layer_index, 3);
+    assert_eq!(c.layer_name, "layer_c.exr");
+    assert_eq!(
+        app.workspace
+            .interactive
+            .image_doc
+            .as_ref()
+            .unwrap()
+            .layer_count(),
+        4
+    );
+
+    // Undo LIFO removes C, then B, then A, restoring active layer index each step.
+    assert_eq!(app.undo_image_import().unwrap().name, "layer_c.exr");
+    assert_eq!(app.workspace.interactive.active_image_layer_index(), 2);
+    assert_eq!(app.undo_image_import().unwrap().name, "layer_b.jpg");
+    assert_eq!(app.workspace.interactive.active_image_layer_index(), 1);
+    assert_eq!(app.undo_image_import().unwrap().name, "layer_a.png");
+    assert_eq!(app.workspace.interactive.active_image_layer_index(), 0);
+    assert_eq!(
+        app.workspace
+            .interactive
+            .image_doc
+            .as_ref()
+            .unwrap()
+            .layer_count(),
+        1
+    );
+    assert_eq!(
+        app.undo_image_import().unwrap_err(),
+        ImageImportError::UndoEmpty
+    );
+
+    // Direct helper file import onto standalone ImageDocument.
+    let mut doc = ImageDocument::new(4, 4).unwrap();
+    let mut history = ImportHistory::default();
+    let r = import_picture_file_as_layer(&mut doc, &mut history, &png_path, &limits).unwrap();
+    assert_eq!(r.layer_index, 1);
+    assert_eq!(doc.layer_count(), 2);
+    let _ = undo_imported_layer(&mut doc, &mut history).unwrap();
+    assert_eq!(doc.layer_count(), 1);
+}
+
+#[test]
+fn multi_tile_image_preserves_pixels_across_tile_boundaries() {
+    let w = 260_u32;
+    let h = 258_u32;
+    let mut rgba = vec![0_u8; (w * h * 4) as usize];
+    let set = |buf: &mut [u8], x: u32, y: u32, px: [u8; 4]| {
+        let i = ((y * w + x) * 4) as usize;
+        buf[i..i + 4].copy_from_slice(&px);
+    };
+    set(&mut rgba, 0, 0, [10, 20, 30, 255]);
+    set(&mut rgba, 255, 255, [40, 50, 60, 255]);
+    set(&mut rgba, 256, 0, [70, 80, 90, 200]);
+    set(&mut rgba, 259, 257, [200, 150, 100, 180]);
+
+    let png = make_rgba_png(w, h, rgba);
+    let pic = decode_picture_bytes(&png, &default_decode_limits()).expect("decode multi-tile PNG");
+    assert_eq!((pic.width, pic.height), (w, h));
+    assert_eq!(
+        premul_linear_to_rgba8_srgb(pic.pixel(0, 0).unwrap()),
+        [10, 20, 30, 255]
+    );
+    assert_eq!(
+        premul_linear_to_rgba8_srgb(pic.pixel(255, 255).unwrap()),
+        [40, 50, 60, 255]
+    );
+    assert_eq!(
+        premul_linear_to_rgba8_srgb(pic.pixel(256, 0).unwrap()),
+        [70, 80, 90, 200]
+    );
+    assert_eq!(
+        premul_linear_to_rgba8_srgb(pic.pixel(259, 257).unwrap()),
+        [200, 150, 100, 180]
+    );
+    // Verify sparse interior pixel in tile (0,1) stays transparent.
+    assert_eq!(pic.pixel(10, 257).unwrap(), [0.0; 4]);
+}
