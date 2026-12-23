@@ -255,9 +255,7 @@ impl DesktopStudioApp {
         data: &StudioSessionData,
         library_dir: &Path,
     ) -> Result<(), String> {
-        if self.graph_draft.is_some() {
-            return Err("assign or abort the graph draft before loading".into());
-        }
+        self.check_graph_replacement()?;
         // Phase 1: Pure validation & reconstruction. Do NOT mutate `self` until
         // every project section (draft, model, studio docs, material, graph) passes.
         let draft = data
@@ -285,6 +283,11 @@ impl DesktopStudioApp {
         let math_graph = material_graph::prepare_math_graph(data)?;
         let loading_material = data.material.is_some();
         let restored_material = data.restored_material(library_dir)?;
+        let linked_baseline = self.prepare_graph_baseline(
+            restored_material.as_ref().map(|m| &m.graph),
+            draft.as_ref(),
+            library_dir,
+        )?;
         let next_generation = if restored_material.is_some() {
             Some(
                 self.material_generation
@@ -396,6 +399,10 @@ impl DesktopStudioApp {
         project_docs::install_all(self, prepared_docs);
         self.install_asset_gen_profiles(asset_gen_profiles);
         self.math_graph = math_graph;
+        if linked_baseline.is_some() {
+            self.bind_graph_library(library_dir);
+        }
+        self.linked_baseline = linked_baseline;
         self.apply_project_docs(data);
         Ok(())
     }

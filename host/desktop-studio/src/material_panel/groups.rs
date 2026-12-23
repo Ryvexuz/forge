@@ -3,9 +3,10 @@
 //! numbered slots (`material-XX.bsg`), unlink ("make unique"), and named
 //! graphs (`.bsgraph`) delegate to `material_graph`'s fail-closed library API.
 use crate::material_graph::{
-    MAX_BYTES, MAX_NODES, expanded_node_count, insert_linked_group, list_named_graphs,
-    list_named_groups, load_named_graph_as_draft, load_named_group_as_draft, open_graph_in_dir,
-    parse_image, save_named_graph as save_library_graph, save_named_group, validate_library_name,
+    GroupVersions, MAX_BYTES, MAX_NODES, expanded_node_count, insert_linked_group,
+    list_named_graphs, list_named_groups, load_named_graph_as_draft, load_named_group_as_draft,
+    open_graph_in_dir, parse_image, save_named_graph as save_library_graph, save_named_group,
+    validate_library_name,
 };
 use nodegraph::{
     document::GraphDocument,
@@ -120,11 +121,15 @@ pub(super) fn insert_linked(
     name: &str,
     dir: &Path,
     position: Position,
+    versions: &mut GroupVersions,
 ) -> Result<NodeId, String> {
-    insert_linked_group(doc, name, dir, position)
+    insert_linked_group(doc, name, dir, position, versions)
 }
 
-pub(super) fn load_named_group(name: &str, dir: &Path) -> Result<GraphDocument, String> {
+pub(super) fn load_named_group(
+    name: &str,
+    dir: &Path,
+) -> Result<(GraphDocument, GroupVersions), String> {
     load_named_group_as_draft(name, dir)
 }
 
@@ -132,7 +137,10 @@ pub(super) fn save_named_graph(doc: &GraphDocument, name: &str, dir: &Path) -> R
     save_library_graph(doc, name, dir)
 }
 
-pub(super) fn load_named_graph(name: &str, dir: &Path) -> Result<GraphDocument, String> {
+pub(super) fn load_named_graph(
+    name: &str,
+    dir: &Path,
+) -> Result<(GraphDocument, GroupVersions), String> {
     load_named_graph_as_draft(name, dir)
 }
 
@@ -159,9 +167,10 @@ pub(super) fn insert_linked_slot(
     slot: u8,
     dir: &Path,
     position: Position,
+    versions: &mut GroupVersions,
 ) -> Result<NodeId, String> {
     let name = slot_group_name(slot)?;
-    match insert_linked_group(doc, &name, dir, position) {
+    match insert_linked_group(doc, &name, dir, position, versions) {
         Ok(id) => Ok(id),
         Err(err) => {
             let bsg = dir.join(format!("{name}.bsg"));

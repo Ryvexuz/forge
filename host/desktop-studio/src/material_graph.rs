@@ -12,7 +12,7 @@ use nodegraph::{
     graph::{Graph, NodeId, Position},
     kind::KindRegistry,
     kinds::image,
-    linked::LinkedInstanceIndex,
+    linked::{LinkedInstanceIndex, asset_version},
     subgraph::{ASSET_PREFIX, AssetSource, SubgraphError},
     value::Value,
 };
@@ -67,6 +67,12 @@ impl AssetSource for LibraryAssetSource<'_> {
         if validate_library_name(stem).is_err() {
             return Err(SubgraphError::BadPath { path: path.into() });
         }
+        if !self.dir.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+            return Err(SubgraphError::Io {
+                path: path.into(),
+                message: "material library must be a regular directory".into(),
+            });
+        }
         let file_path = self.dir.join(path);
         match file_path.symlink_metadata() {
             Ok(meta) if meta.is_file() => {}
@@ -102,6 +108,80 @@ impl AssetSource for LibraryAssetSource<'_> {
         if !text.starts_with("schema=1\nkind=subgraph\nnodes\n") {
             return Err(SubgraphError::NotAsset { path: path.into() });
         }
+        Ok(text)
+    }
+}
+
+/// Loaded graph documents keep their registered asset implementations across
+/// edits and undo. A fresh inspection must never bless different on-disk bytes
+/// as the implementations already in use.
+pub(crate) type GroupVersions = BTreeMap<String, String>;
+
+#[derive(Default)]
+pub(crate) struct LinkedBaseline {
+    live: GroupVersions,
+    pub(crate) draft: GroupVersions,
+    scan: Option<LinkedScan>,
+}
+
+struct LinkedScan {
+    revision: ScanRevision,
+    index: LinkedInstanceIndex,
+}
+
+#[derive(PartialEq)]
+struct ScanRevision {
+    project: Option<PathBuf>,
+    library: PathBuf,
+    generation: u64,
+    draft: bool,
+    version: u64,
+    text: String,
+}
+
+/// Use the same bytes for preflight, kind registration and version capture.
+/// Each snapshot lives for one operation. Only digests survive adoption.
+struct LibrarySnapshot<'a> {
+    source: LibraryAssetSource<'a>,
+    expected: Option<&'a GroupVersions>,
+    texts: RefCell<BTreeMap<String, String>>,
+}
+
+impl<'a> LibrarySnapshot<'a> {
+    fn new(dir: &'a Path, expected: Option<&'a GroupVersions>) -> Self {
+        Self {
+            source: LibraryAssetSource { dir },
+            expected,
+            texts: RefCell::default(),
+        }
+    }
+
+    fn into_versions(self) -> GroupVersions {
+        self.texts
+            .into_inner()
+            .into_iter()
+            .map(|(path, text)| (path, asset_version(&text)))
+            .collect()
+    }
+}
+
+impl AssetSource for LibrarySnapshot<'_> {
+    fn read(&self, path: &str) -> Result<String, SubgraphError> {
+        if let Some(text) = self.texts.borrow().get(path) {
+            return Ok(text.clone());
+        }
+        let text = self.source.read(path)?;
+        if let Some(version) = self.expected.and_then(|known| known.get(path))
+            && *version != asset_version(&text)
+        {
+            return Err(SubgraphError::Io {
+                path: path.into(),
+                message: "linked group changed. Use graph_reload to accept the new version".into(),
+            });
+        }
+        self.texts
+            .borrow_mut()
+            .insert(path.to_owned(), text.clone());
         Ok(text)
     }
 }
@@ -642,6 +722,10 @@ fn open_standalone_graph(text: &str) -> Result<GraphDocument, String> {
 /// Opens a bounded image graph document, resolving any linked `.bsg` assets
 /// strictly from `dir` without reading or mutating `ACTIVE_LIBRARY_DIR`.
 pub fn open_graph_in_dir(text: &str, dir: &Path) -> Result<GraphDocument, String> {
+    open_graph_from_source(text, &LibrarySnapshot::new(dir, None))
+}
+
+fn open_graph_from_source(text: &str, source: &dyn AssetSource) -> Result<GraphDocument, String> {
     if text.len() > MAX_BYTES
         || !text.starts_with("schema=1\nkind=graph\nnodes\n")
         || text.lines().count() > 4 + 3 * MAX_NODES
@@ -651,11 +735,10 @@ pub fn open_graph_in_dir(text: &str, dir: &Path) -> Result<GraphDocument, String
     if !has_asset_refs(text) {
         return open_standalone_graph(text);
     }
-    let source = LibraryAssetSource { dir };
-    preflight_graph_text(text, &source)?;
-    let doc = GraphDocument::open(text, &source, &image::register)
+    preflight_graph_text(text, source)?;
+    let doc = GraphDocument::open(text, source, &image::register)
         .map_err(|e| format!("graph open: {e}"))?;
-    validate_graph_tree(doc.graph(), &source)?;
+    validate_graph_tree(doc.graph(), source)?;
     Ok(doc)
 }
 
@@ -712,6 +795,7 @@ pub(crate) fn insert_linked_group(
     name: &str,
     dir: &Path,
     position: Position,
+    versions: &mut GroupVersions,
 ) -> Result<NodeId, String> {
     validate_library_name(name)?;
     if !position.x.is_finite() || !position.y.is_finite() {
@@ -721,7 +805,7 @@ pub(crate) fn insert_linked_group(
         return Err(format!("hero graph limit is {MAX_NODES} nodes"));
     }
     let asset_path = format!("{name}.bsg");
-    let source = LibraryAssetSource { dir };
+    let source = LibrarySnapshot::new(dir, Some(versions));
     let mut preflight_visiting = BTreeSet::new();
     let mut preflight_memo = BTreeMap::new();
     let asset_preflight = preflight_asset(
@@ -769,20 +853,28 @@ pub(crate) fn insert_linked_group(
         Err(SubgraphError::Kind(nodegraph::kind::NodeError::DuplicateType(_))) => {}
         Err(e) => return Err(format!("cannot register linked group '{name}': {e}")),
     }
-    doc.edit(|e| {
-        let added = e.add_instance(&asset_path, position)?;
-        if added.0 >= MAX_NODES as u64 {
-            return Err(nodegraph::graph::GraphError::IdsExhausted.into());
-        }
-        Ok(added)
-    })
-    .map_err(|e| e.to_string())
+    let added = doc
+        .edit(|e| {
+            let added = e.add_instance(&asset_path, position)?;
+            if added.0 >= MAX_NODES as u64 {
+                return Err(nodegraph::graph::GraphError::IdsExhausted.into());
+            }
+            Ok(added)
+        })
+        .map_err(|e| e.to_string())?;
+    let resolved = source.into_versions();
+    // Undo can restore registrations that no longer have a visible node.
+    versions.extend(resolved);
+    Ok(added)
 }
 
-pub(crate) fn load_named_group_as_draft(name: &str, dir: &Path) -> Result<GraphDocument, String> {
+pub(crate) fn load_named_group_as_draft(
+    name: &str,
+    dir: &Path,
+) -> Result<(GraphDocument, GroupVersions), String> {
     validate_library_name(name)?;
     let asset_path = format!("{name}.bsg");
-    let source = LibraryAssetSource { dir };
+    let source = LibrarySnapshot::new(dir, None);
     let text = source
         .read(&asset_path)
         .map_err(|e| format!("cannot load group '{name}': {e}"))?;
@@ -798,7 +890,11 @@ pub(crate) fn load_named_group_as_draft(name: &str, dir: &Path) -> Result<GraphD
         .strip_prefix("schema=1\nkind=subgraph\n")
         .ok_or_else(|| format!("group '{name}' has invalid header"))?;
     let graph_text = format!("schema=1\nkind=graph\n{body}\n");
-    open_graph_in_dir(&graph_text, dir)
+    let draft = open_graph_from_source(&graph_text, &source)?;
+    let mut versions = source.into_versions();
+    // The opened group itself was expanded into editable nodes.
+    versions.remove(&asset_path);
+    Ok((draft, versions))
 }
 
 fn list_library_entries(
@@ -850,13 +946,18 @@ pub(crate) fn save_named_graph(doc: &GraphDocument, name: &str, dir: &Path) -> R
     write_regular_atomic(&dir.join(format!("{name}.bsgraph")), &text)
 }
 
-pub(crate) fn load_named_graph_as_draft(name: &str, dir: &Path) -> Result<GraphDocument, String> {
+pub(crate) fn load_named_graph_as_draft(
+    name: &str,
+    dir: &Path,
+) -> Result<(GraphDocument, GroupVersions), String> {
     validate_graph_name(name)?;
     let text = read_regular_bounded(
         &dir.join(format!("{name}.bsgraph")),
         &format!("graph '{name}'"),
     )?;
-    open_graph_in_dir(&text, dir)
+    let source = LibrarySnapshot::new(dir, None);
+    let draft = open_graph_from_source(&text, &source)?;
+    Ok((draft, source.into_versions()))
 }
 
 pub(crate) fn list_named_graphs(dir: &Path) -> Result<Vec<String>, String> {
@@ -906,7 +1007,21 @@ impl ProceduralTextureGraph {
         solid_node: NodeId,
         dir: &Path,
     ) -> Result<Self, String> {
-        let document = open_graph_in_dir(text, dir)?;
+        Self::authored_from_source(
+            text,
+            blend_node,
+            solid_node,
+            &LibrarySnapshot::new(dir, None),
+        )
+    }
+
+    fn authored_from_source(
+        text: &str,
+        blend_node: NodeId,
+        solid_node: NodeId,
+        source: &dyn AssetSource,
+    ) -> Result<Self, String> {
+        let document = open_graph_from_source(text, source)?;
         validate_roles(document.graph(), blend_node, solid_node)?;
         Ok(Self {
             document,
@@ -983,8 +1098,123 @@ fn resolve_output_port(
 
 impl DesktopStudioApp {
     pub fn set_material_library_dir(&mut self, dir: &Path) {
+        if let Err(error) = self.change_material_library(dir) {
+            self.mode_status = format!("Cannot change material library: {error}");
+        }
+    }
+
+    fn change_material_library(&mut self, dir: &Path) -> Result<(), String> {
+        self.check_material_library_at(dir)?;
+        if self.material_library_dir() != dir {
+            self.clear_graph_scan();
+        }
         self.material_panel.set_folder(dir.to_path_buf());
         set_active_library_dir(Some(dir.to_path_buf()));
+        Ok(())
+    }
+
+    fn clear_graph_scan(&mut self) {
+        if let Some(baseline) = &mut self.linked_baseline {
+            baseline.scan = None;
+        }
+    }
+
+    fn active_group_versions(&self) -> Option<&GroupVersions> {
+        self.linked_baseline.as_ref().map(|b| {
+            if self.graph_draft.is_some() {
+                &b.draft
+            } else {
+                &b.live
+            }
+        })
+    }
+
+    fn graph_revision(&self, dir: &Path) -> Result<ScanRevision, String> {
+        let doc = self
+            .graph_draft
+            .as_ref()
+            .unwrap_or(&self.proc_graph.document);
+        Ok(ScanRevision {
+            project: self.project_path(),
+            library: dir.to_owned(),
+            generation: self.material_generation,
+            draft: self.graph_draft.is_some(),
+            version: doc.graph().version(),
+            text: doc.write().map_err(|e| e.to_string())?,
+        })
+    }
+
+    /// Stage both sets of dependencies before the project load commits. A
+    /// settings-only import keeps the current material and its asset versions.
+    pub(crate) fn prepare_graph_baseline(
+        &self,
+        restored: Option<&ProceduralTextureGraph>,
+        draft: Option<&GraphDocument>,
+        dir: &Path,
+    ) -> Result<Option<LinkedBaseline>, String> {
+        let live = restored.unwrap_or(&self.proc_graph);
+        let mut baseline = LinkedBaseline::default();
+        if live.authored {
+            let known = if restored.is_none() {
+                self.linked_baseline.as_ref().map(|b| &b.live)
+            } else {
+                None
+            };
+            let source = LibrarySnapshot::new(dir, known);
+            preflight_graph(live.document.graph(), &source)?;
+            baseline.live = source.into_versions();
+        }
+        if let Some(draft) = draft {
+            let source = LibrarySnapshot::new(dir, None);
+            preflight_graph(draft.graph(), &source)?;
+            baseline.draft = source.into_versions();
+        }
+        Ok((!baseline.live.is_empty() || !baseline.draft.is_empty()).then_some(baseline))
+    }
+
+    /// An untitled app may inherit the thread's current library. Once a group
+    /// is resolved, another app changing that default must not redirect it.
+    pub(crate) fn bind_graph_library(&mut self, dir: &Path) {
+        if self.material_panel.folder().is_none() {
+            self.material_panel.set_folder(dir.to_owned());
+        }
+    }
+
+    pub(crate) fn adopt_material_draft(
+        &mut self,
+        (draft, versions): (GraphDocument, GroupVersions),
+    ) {
+        if !versions.is_empty() {
+            self.bind_graph_library(&self.material_library_dir());
+        }
+        let baseline = self.linked_baseline.get_or_insert_default();
+        baseline.draft = versions;
+        baseline.scan = None;
+        self.graph_draft = Some(draft);
+    }
+
+    pub(crate) fn copy_material_draft(&mut self) -> Result<(), String> {
+        let dir = self.material_library_dir();
+        let text = self
+            .proc_graph
+            .document
+            .write()
+            .map_err(|e| e.to_string())?;
+        let source = LibrarySnapshot::new(&dir, self.active_group_versions());
+        let draft = open_graph_from_source(&text, &source)?;
+        let versions = source.into_versions();
+        self.adopt_material_draft((draft, versions));
+        Ok(())
+    }
+
+    pub(crate) fn check_active_groups(&self, dir: &Path) -> Result<(), String> {
+        let doc = self
+            .graph_draft
+            .as_ref()
+            .unwrap_or(&self.proc_graph.document);
+        let source = LibrarySnapshot::new(dir, self.active_group_versions());
+        preflight_graph(doc.graph(), &source)?;
+        Ok(())
     }
 
     pub fn material_library_dir(&self) -> PathBuf {
@@ -1015,27 +1245,32 @@ impl DesktopStudioApp {
     /// Reuse the bounded recursive traversal, including nested group references.
     pub(crate) fn check_material_library_at(&self, destination: &Path) -> Result<(), String> {
         let current = self.material_library_dir();
-        if current == destination {
-            return Ok(());
-        }
-        let source = LibraryAssetSource { dir: &current };
         let target = LibraryAssetSource { dir: destination };
-        let mut groups = BTreeMap::new();
-        let mut visiting = BTreeSet::new();
-        for doc in self.project_material_graphs() {
-            preflight_graph_with_memo(doc.graph(), &source, &mut visiting, &mut groups)?;
-        }
-        for path in groups.keys() {
-            let read = |library: &LibraryAssetSource<'_>| {
-                library
-                    .read(path)
-                    .map_err(|e| format!("linked group {}: {e}", library.dir.join(path).display()))
-            };
-            if read(&source)? != read(&target)? {
-                return Err(format!(
-                    "Linked group {path} differs in {}. Choose a folder with the same library.",
-                    destination.display()
-                ));
+        let baseline = self.linked_baseline.as_ref();
+        let live = self
+            .proc_graph
+            .authored
+            .then_some(&self.proc_graph.document);
+        for (doc, known) in [
+            (live, baseline.map(|b| &b.live)),
+            (self.graph_draft.as_ref(), baseline.map(|b| &b.draft)),
+        ] {
+            let Some(doc) = doc else { continue };
+            let source = LibrarySnapshot::new(&current, known);
+            preflight_graph(doc.graph(), &source)?;
+            if current == destination {
+                continue;
+            }
+            for (path, text) in source.texts.into_inner() {
+                let other = target.read(&path).map_err(|e| {
+                    format!("linked group {}: {e}", destination.join(&path).display())
+                })?;
+                if other != text {
+                    return Err(format!(
+                        "Linked group {path} differs in {}. Choose a folder with the same library.",
+                        destination.display()
+                    ));
+                }
             }
         }
         Ok(())
@@ -1070,6 +1305,7 @@ impl DesktopStudioApp {
         } else {
             nodes
         };
+        self.check_active_groups(&dir)?;
         save_named_group(doc, selection, name, &dir)
     }
 
@@ -1079,7 +1315,7 @@ impl DesktopStudioApp {
         }
         let dir = self.sync_library_dir();
         let draft = load_named_group_as_draft(name, &dir)?;
-        self.graph_draft = Some(draft);
+        self.adopt_material_draft(draft);
         Ok(())
     }
 
@@ -1097,15 +1333,19 @@ impl DesktopStudioApp {
             Some(p) => p,
             None => next_free_position(draft.graph())?,
         };
-        insert_linked_group(draft, name, &dir, position)
+        let versions = &mut self.linked_baseline.get_or_insert_default().draft;
+        let node = insert_linked_group(draft, name, &dir, position, versions)?;
+        self.bind_graph_library(&dir);
+        Ok(node)
     }
 
     pub fn reload_linked_material_groups(&mut self) -> Result<(), String> {
         let dir = self.sync_library_dir();
         if let Some(draft) = self.graph_draft.as_ref() {
             let source = draft.write().map_err(|e| e.to_string())?;
-            let reloaded = open_graph_in_dir(&source, &dir)?;
-            self.graph_draft = Some(reloaded);
+            let snapshot = LibrarySnapshot::new(&dir, None);
+            let reloaded = open_graph_from_source(&source, &snapshot)?;
+            self.adopt_material_draft((reloaded, snapshot.into_versions()));
             return Ok(());
         }
         if !self.proc_graph.authored {
@@ -1116,14 +1356,23 @@ impl DesktopStudioApp {
         let blend_node = self.proc_graph.blend_node;
         let solid_node = self.proc_graph.solid_node;
         let applied_tint = self.proc_graph.applied_tint;
-        let mut reloaded =
-            ProceduralTextureGraph::authored_in_dir(&source, blend_node, solid_node, &dir)?;
+        let snapshot = LibrarySnapshot::new(&dir, None);
+        let mut reloaded = ProceduralTextureGraph::authored_from_source(
+            &source, blend_node, solid_node, &snapshot,
+        )?;
         reloaded.applied_tint = applied_tint;
         if let Some(tint) = applied_tint {
             reloaded.evaluate_rgba(tint)?;
         }
-        self.proc_graph = reloaded;
-        self.refresh_canvas_from_proc_graph("graph_reload")?;
+        let prior = std::mem::replace(&mut self.proc_graph, reloaded);
+        if let Err(error) = self.refresh_canvas_from_proc_graph("graph_reload") {
+            self.proc_graph = prior;
+            return Err(error);
+        }
+        self.linked_baseline = Some(LinkedBaseline {
+            live: snapshot.into_versions(),
+            ..Default::default()
+        });
         Ok(())
     }
 
@@ -1133,6 +1382,7 @@ impl DesktopStudioApp {
             .graph_draft
             .as_ref()
             .unwrap_or(&self.proc_graph.document);
+        self.check_active_groups(&dir)?;
         save_named_graph(doc, name, &dir)
     }
 
@@ -1142,7 +1392,7 @@ impl DesktopStudioApp {
         }
         let dir = self.sync_library_dir();
         let draft = load_named_graph_as_draft(name, &dir)?;
-        self.graph_draft = Some(draft);
+        self.adopt_material_draft(draft);
         Ok(())
     }
 
@@ -1155,7 +1405,10 @@ impl DesktopStudioApp {
         let source = draft.write().map_err(|e| e.to_string())?;
         // Assignment starts a new undo boundary. Replaying draft commands
         // backwards must never expose a half-wired graph to the live renderer.
-        let mut next = ProceduralTextureGraph::authored_in_dir(&source, output, solid, &dir)?;
+        let snapshot = LibrarySnapshot::new(&dir, self.active_group_versions());
+        let mut next =
+            ProceduralTextureGraph::authored_from_source(&source, output, solid, &snapshot)?;
+        let versions = snapshot.into_versions();
         let paint = &mut self.workspace.interactive.paint;
         let db = &mut self.workspace.context.doc.db;
         paint.check_source(db)?;
@@ -1178,6 +1431,10 @@ impl DesktopStudioApp {
         paint.commit_to_asset_db(db)?;
         self.proc_graph = next;
         self.graph_draft = None;
+        self.linked_baseline = Some(LinkedBaseline {
+            live: versions,
+            ..Default::default()
+        });
         self.workspace.context.selected_uri = Some(SOURCE.into());
         self.show_authored_hero();
         Ok(())
@@ -1211,10 +1468,13 @@ impl DesktopStudioApp {
     pub(crate) fn graph_script(&mut self, tokens: &[&str]) -> Result<Option<String>, String> {
         match tokens {
             ["graph_library_dir", dir] => {
-                self.set_material_library_dir(Path::new(dir));
+                self.change_material_library(Path::new(dir))?;
             }
             ["graph_new", "kind=math"] => {
-                self.math_graph = Some(MathGraph::new().map_err(|e| e.to_string())?);
+                return self.math_graph_script(&["math_graph_new"]);
+            }
+            ["graph_abort", "kind=math"] => {
+                self.math_graph.take().ok_or("no math graph open")?;
             }
             ["graph_kinds"] => {
                 let rows: Vec<String> = registry_listing()
@@ -1232,15 +1492,18 @@ impl DesktopStudioApp {
                     .graph_draft
                     .as_ref()
                     .unwrap_or(&self.proc_graph.document);
+                let revision = self.graph_revision(&dir)?;
+                let source = LibrarySnapshot::new(&dir, self.active_group_versions());
+                preflight_graph(doc.graph(), &source)?;
                 let index =
-                    LinkedInstanceIndex::scan(doc.graph(), &LibraryAssetSource { dir: &dir })
-                        .map_err(|e| e.to_string())?;
+                    LinkedInstanceIndex::scan(doc.graph(), &source).map_err(|e| e.to_string())?;
                 let reply = format!(
                     "instances={};assets={}",
                     index.instance_count(),
                     index.asset_count()
                 );
-                self.linked_baseline = Some(index);
+                self.linked_baseline.get_or_insert_default().scan =
+                    Some(LinkedScan { revision, index });
                 return Ok(Some(reply));
             }
             ["graph_linked_stale"] => {
@@ -1248,9 +1511,20 @@ impl DesktopStudioApp {
                 let baseline = self
                     .linked_baseline
                     .as_ref()
+                    .and_then(|baseline| baseline.scan.as_ref())
                     .ok_or("graph_linked_scan required first")?;
+                if baseline.revision != self.graph_revision(&dir)? {
+                    return Err("graph or project changed. Run graph_linked_scan again".into());
+                }
+                let doc = self
+                    .graph_draft
+                    .as_ref()
+                    .unwrap_or(&self.proc_graph.document);
+                let source = LibrarySnapshot::new(&dir, None);
+                preflight_graph(doc.graph(), &source)?;
                 let report = baseline
-                    .detect_staleness(&LibraryAssetSource { dir: &dir })
+                    .index
+                    .detect_staleness(&source)
                     .map_err(|e| e.to_string())?;
                 if !report.is_stale() {
                     return Ok(Some("stale=none".into()));
@@ -1293,10 +1567,14 @@ impl DesktopStudioApp {
                 if self.graph_draft.is_some() {
                     return Err("assign or abort the existing draft".into());
                 }
-                self.graph_draft = Some(open_standalone_graph(EMPTY)?);
+                self.adopt_material_draft((open_standalone_graph(EMPTY)?, GroupVersions::new()));
             }
             ["graph_abort"] => {
                 self.graph_draft.take().ok_or("no graph draft")?;
+                if let Some(baseline) = &mut self.linked_baseline {
+                    baseline.scan = None;
+                    baseline.draft.clear();
+                }
             }
             ["graph_assign", out, solid] => self.assign_material(id(out)?, id(solid)?)?,
             ["graph_reload"] => self.reload_linked_material_groups()?,
@@ -1500,10 +1778,12 @@ impl DesktopStudioApp {
         };
         match tokens {
             ["math_graph_new"] => {
+                self.check_math_replacement()?;
                 self.math_graph = Some(MathGraph::new().map_err(err)?);
                 return Ok(None);
             }
             ["math_graph_open"] => {
+                self.check_math_replacement()?;
                 let text = self
                     .project_doc(MATH_GRAPH_DOC)
                     .ok_or("the project has no saved math graph")?;
@@ -1511,6 +1791,7 @@ impl DesktopStudioApp {
                 return Ok(None);
             }
             ["math_graph_close"] => {
+                self.check_math_replacement()?;
                 self.math_graph.take().ok_or("no math graph open")?;
                 return Ok(None);
             }

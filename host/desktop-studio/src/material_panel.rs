@@ -1,7 +1,7 @@
 //! Paint's material editor uses the same document transactions as graph scripts.
 use crate::{
     DesktopStudioApp,
-    material_graph::{open_graph_in_dir, set_active_library_dir},
+    material_graph::set_active_library_dir,
     modes_ui::{UiRect, resolve_scratch_file},
     studio_shell::StudioMode,
     win32_host::HostEvent,
@@ -275,9 +275,7 @@ impl DesktopStudioApp {
                 if self.graph_draft.is_some() {
                     return Err("Finish the existing draft first".into());
                 }
-                let text = doc.write().map_err(|e| e.to_string())?;
-                let dir = self.material_library_dir();
-                self.graph_draft = Some(open_graph_in_dir(&text, &dir)?);
+                self.copy_material_draft()?;
                 let panel = &mut self.material_panel;
                 panel.reset();
                 panel.blend = Some(self.proc_graph.blend_node);
@@ -474,6 +472,7 @@ impl DesktopStudioApp {
                 if selection.is_empty() {
                     return Err("Mark nodes with + or add nodes first".into());
                 }
+                self.check_active_groups(&dir)?;
                 groups::save_named(doc, &selection, &name, &dir)?;
                 self.material_panel.named_group = Some(name.clone());
                 return Ok(format!(
@@ -497,7 +496,9 @@ impl DesktopStudioApp {
                 let pos = free_positions(draft.graph())
                     .next()
                     .ok_or("Graph limit is 64 nodes")?;
-                let added = groups::insert_linked(draft, &name, &dir, pos)?;
+                let versions = &mut self.linked_baseline.get_or_insert_default().draft;
+                let added = groups::insert_linked(draft, &name, &dir, pos, versions)?;
+                self.bind_graph_library(&dir);
                 let panel = &mut self.material_panel;
                 panel.named_group = Some(name.clone());
                 panel.selected = Some(added);
@@ -519,7 +520,7 @@ impl DesktopStudioApp {
                     .ok_or("No named group saved in library")?
                     .to_owned();
                 let draft = groups::load_named_group(&name, &dir)?;
-                self.graph_draft = Some(draft);
+                self.adopt_material_draft(draft);
                 let panel = &mut self.material_panel;
                 panel.reset();
                 panel.named_group = Some(name.clone());
@@ -549,6 +550,7 @@ impl DesktopStudioApp {
                     .clone()
                     .or_else(|| list.first().cloned())
                     .unwrap_or_else(|| format!("graph_{:02}", self.material_panel.slot + 1));
+                self.check_active_groups(&dir)?;
                 groups::save_named_graph(doc, &name, &dir)?;
                 self.material_panel.named_graph = Some(name.clone());
                 return Ok(format!("Saved named graph '{name}'"));
@@ -565,7 +567,7 @@ impl DesktopStudioApp {
                     .ok_or("No named graph saved in library")?
                     .to_owned();
                 let draft = groups::load_named_graph(&name, &dir)?;
-                self.graph_draft = Some(draft);
+                self.adopt_material_draft(draft);
                 let panel = &mut self.material_panel;
                 panel.reset();
                 panel.named_graph = Some(name.clone());
@@ -597,6 +599,7 @@ impl DesktopStudioApp {
         } else {
             nodes
         };
+        self.check_active_groups(&dir)?;
         groups::save_linked_slot(doc, selection, slot, &dir)
     }
 
@@ -621,7 +624,9 @@ impl DesktopStudioApp {
                 .next()
                 .ok_or("Graph limit is 64 nodes")?,
         };
-        let added = groups::insert_linked_slot(draft, slot, &dir, position)?;
+        let versions = &mut self.linked_baseline.get_or_insert_default().draft;
+        let added = groups::insert_linked_slot(draft, slot, &dir, position, versions)?;
+        self.bind_graph_library(&dir);
         let panel = &mut self.material_panel;
         panel.named_group = groups::slot_group_name(slot).ok();
         panel.selected = Some(added);
@@ -634,6 +639,7 @@ impl DesktopStudioApp {
     pub fn graph_group_unlink(&mut self, node: NodeId) -> Result<Vec<NodeId>, String> {
         let dir = self.material_library_dir();
         set_active_library_dir(Some(dir.clone()));
+        self.check_active_groups(&dir)?;
         let draft = self
             .graph_draft
             .as_mut()
