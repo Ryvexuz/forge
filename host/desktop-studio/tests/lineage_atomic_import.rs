@@ -313,3 +313,48 @@ fn duplicate_uri_in_a_rechecksummed_manifest_is_rejected_before_copy() {
     assert_eq!(db.asset_count(), 0);
     assert!(!fx.dest.exists());
 }
+
+#[test]
+fn reverse_id_diamond_imports_parents_first_and_reuses_matching_edges() {
+    let fx = Fixture::new();
+    let mut source = AssetDb::new();
+    let output = put(&mut source, "asset://output", b"final");
+    let left = put(&mut source, "asset://left", b"left");
+    let right = put(&mut source, "asset://right", b"right");
+    let input = put(&mut source, "asset://input", b"base");
+    for edge in [
+        (output, left),
+        (output, right),
+        (left, input),
+        (right, input),
+    ] {
+        source.add_dependency(edge.0, edge.1).unwrap();
+    }
+    fx.export(&source);
+    let mut destination = AssetDb::new();
+    let unrelated = put(&mut destination, "asset://notes", b"keep");
+    let existing = put(&mut destination, "asset://input", b"base");
+    let report = verify_and_import_bundle(&fx.bundle, &fx.dest, &mut destination).unwrap();
+    assert_eq!(report.imported_edge_count, 4);
+    assert_eq!(report.imported_asset_count, 4);
+    assert_eq!(report.id_map[&input], existing);
+    let local = |id| report.id_map[&id];
+    assert_eq!(destination.dependencies(local(left)), vec![existing]);
+    assert_eq!(destination.dependencies(local(right)), vec![existing]);
+    let mut both = vec![local(left), local(right)];
+    both.sort_unstable();
+    assert_eq!(destination.dependencies(local(output)), both);
+    assert_eq!(
+        destination.get(unrelated).unwrap().payload.as_slice(),
+        b"keep"
+    );
+    assert_eq!(
+        destination.get(local(output)).unwrap().payload.as_slice(),
+        b"final"
+    );
+    let events = destination.subscribe("unchanged", None);
+    let retry = verify_and_import_bundle(&fx.bundle, &fx.dest, &mut destination).unwrap();
+    assert_eq!(retry.id_map, report.id_map);
+    assert_eq!(retry.bytes_copied, 0);
+    assert!(destination.drain_events(events).is_empty());
+}

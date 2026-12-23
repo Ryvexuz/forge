@@ -1611,8 +1611,14 @@ fn stage_bundle_assets(
             .get(&id)
             .into_iter()
             .flatten()
-            .map(|parent| id_map[parent])
-            .collect();
+            .map(|parent| {
+                id_map.get(parent).copied().ok_or_else(|| {
+                    AssetLineageError::ManifestCorrupt(format!(
+                        "dependency {parent:?} not imported before {id:?}"
+                    ))
+                })
+            })
+            .collect::<Result<_, _>>()?;
         parents.sort_unstable();
         let local = if let Some(record) = staged.get_by_uri(&entry.uri) {
             // A bundle cannot confer ownership of an existing source or its
@@ -2022,6 +2028,23 @@ impl ImportGuard {
         Ok(owner)
     }
 
+    fn remove_staging_files(&mut self) -> Result<(), AssetLineageError> {
+        let mut failure = None;
+        self.created.retain(|item| {
+            if !item.temporary {
+                return true;
+            }
+            // Forget the entry only after deletion. On failure rollback must
+            // still be able to retry it and name anything left behind.
+            if let Err(error) = item.remove_owned() {
+                failure.get_or_insert(error);
+                return true;
+            }
+            false
+        });
+        failure.map_or(Ok(()), Err)
+    }
+
     fn rollback(&mut self) -> Vec<String> {
         self.created
             .drain(..)
@@ -2091,9 +2114,7 @@ fn publish_import(
             };
             file.owner = Some(installed);
         }
-        for item in guard.created.extract_if(.., |item| item.temporary) {
-            item.remove_owned()?;
-        }
+        guard.remove_staging_files()?;
         for file in &files {
             verify_import_file(
                 &file.target,
@@ -3130,5 +3151,75 @@ mod import_tests {
         assert_eq!(fs::read(fx.dest.join("a")).unwrap(), b"first");
         assert_eq!(fs::read(fx.dest.join("b")).unwrap(), b"second");
         assert_eq!(fs::read_dir(&fx.dest).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn changed_staging_path_remains_accounted_for_during_rollback() {
+        let fx = Fixture::new();
+        let mut db = AssetDb::new();
+        let events = db.subscribe("import", None);
+        let mut occupied = None;
+        let error = import_with_link(&fx.bundle, &fx.dest, &mut db, |stage, target| {
+            fs::hard_link(stage, target)?;
+            if target.ends_with("a") {
+                fs::rename(stage, fx.root.join("held"))?;
+                fs::create_dir(stage)?;
+                fs::write(stage.join("notes"), b"mine")?;
+                occupied = Some(stage.to_owned());
+            }
+            Ok(())
+        })
+        .unwrap_err();
+        let occupied = occupied.unwrap();
+        let message = error.to_string();
+        let (_, retained) = message
+            .split_once("Rollback retained ")
+            .expect("failed cleanup must be reported by rollback");
+        assert!(
+            retained.contains(&occupied.display().to_string()),
+            "{message}"
+        );
+        assert_eq!(fs::read(occupied.join("notes")).unwrap(), b"mine");
+        assert_eq!(fs::read(fx.root.join("held")).unwrap(), b"first");
+        assert_eq!(fs::read_dir(&fx.dest).unwrap().count(), 1);
+        assert_eq!(db.asset_count(), 0);
+        assert!(db.drain_events(events).is_empty());
+        let retry = verify_and_import_bundle(&fx.bundle, &fx.dest, &mut db).unwrap();
+        assert_eq!(retry.bytes_copied, 11);
+        assert_eq!(fs::read(occupied.join("notes")).unwrap(), b"mine");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failed_temp_unlink_is_retried_and_disclosed_in_the_rollback_inventory() {
+        use std::os::unix::fs::PermissionsExt;
+        let fx = Fixture::new();
+        let original = fs::metadata(&fx.dest).unwrap().permissions();
+        let mut db = AssetDb::new();
+        let mut temporary = Vec::new();
+        let result = import_with_link(&fx.bundle, &fx.dest, &mut db, |stage, target| {
+            fs::hard_link(stage, target)?;
+            temporary.push(stage.to_owned());
+            if temporary.len() == 2 {
+                fs::set_permissions(&fx.dest, fs::Permissions::from_mode(0o555))?;
+            }
+            Ok(())
+        });
+        fs::set_permissions(&fx.dest, original).unwrap();
+        let message = result.unwrap_err().to_string();
+        let (_, inventory) = message
+            .split_once("Rollback retained ")
+            .expect("blocked rollback");
+        assert_eq!(temporary.len(), 2);
+        for path in temporary {
+            assert!(path.is_file());
+            assert!(inventory.contains(&path.display().to_string()), "{message}");
+        }
+        assert_eq!(db.asset_count(), 0);
+        assert_eq!(fs::read(fx.dest.join("a")).unwrap(), b"first");
+        assert_eq!(fs::read(fx.dest.join("b")).unwrap(), b"second");
+        let retry = verify_and_import_bundle(&fx.bundle, &fx.dest, &mut db).unwrap();
+        assert_eq!(retry.bytes_copied, 0);
+        assert_eq!(db.asset_count(), 1);
     }
 }
