@@ -95,31 +95,39 @@ impl PreparedProjectDocs {
 /// entry under its key is removed so previously saved docs do not resurrect
 /// after being cleared/disabled.
 pub fn capture_all(app: &DesktopStudioApp, data: &mut StudioSessionData) -> Result<(), String> {
-    update_doc(data, image_doc::DOC_KEY, image_doc::capture(app)?)?;
-    update_doc(data, cad_part::DOC_KEY, cad_part::capture(app)?)?;
-    update_doc(data, dcc_stage::DOC_KEY, dcc_stage::capture(app)?)?;
-    update_doc(data, media_ws::DOC_KEY, media_ws::capture(app)?)?;
-    update_doc(data, sim_analysis::DOC_KEY, sim_analysis::capture(app)?)?;
-    update_doc(data, dev_workspace::DOC_KEY, dev_workspace::capture(app)?)?;
-    update_doc(data, eda_board::DOC_KEY, eda_board::capture(app)?)?;
-    update_doc(data, audio_daw::DOC_KEY, audio_daw::capture(app)?)?;
-    update_doc(data, geo_scene::DOC_KEY, geo_scene::capture(app)?)?;
-    update_doc(data, artifact_index::DOC_KEY, artifact_index::capture(app)?)?;
-    Ok(())
-}
-
-fn update_doc(
-    data: &mut StudioSessionData,
-    key: &str,
-    payload: Option<String>,
-) -> Result<(), String> {
-    match payload {
-        Some(text) => data.set_studio_doc(key, text),
-        None => {
+    // Capture everything before editing the caller's snapshot. A replacement
+    // can free a slot or space needed by a different document captured earlier.
+    let changes = [
+        (image_doc::DOC_KEY, image_doc::capture(app)?),
+        (cad_part::DOC_KEY, cad_part::capture(app)?),
+        (dcc_stage::DOC_KEY, dcc_stage::capture(app)?),
+        (media_ws::DOC_KEY, media_ws::capture(app)?),
+        (sim_analysis::DOC_KEY, sim_analysis::capture(app)?),
+        (dev_workspace::DOC_KEY, dev_workspace::capture(app)?),
+        (eda_board::DOC_KEY, eda_board::capture(app)?),
+        (audio_daw::DOC_KEY, audio_daw::capture(app)?),
+        (geo_scene::DOC_KEY, geo_scene::capture(app)?),
+        (artifact_index::DOC_KEY, artifact_index::capture(app)?),
+    ];
+    let kept = data
+        .studio_docs()
+        .filter(|(key, _)| !PROJECT_DOC_KEYS.contains(key))
+        .map(|(_, text)| text.len());
+    let incoming = changes
+        .iter()
+        .filter_map(|(_, value)| value.as_ref().map(String::len));
+    let (count, bytes) = kept
+        .chain(incoming)
+        .fold((0, 0), |(count, bytes), len| (count + 1, bytes + len));
+    crate::session::check_studio_doc_budget(count, bytes)?;
+    for (key, value) in changes {
+        if let Some(text) = value {
+            data.studio_docs.insert(key.to_owned(), text);
+        } else {
             data.remove_studio_doc(key);
-            Ok(())
         }
     }
+    Ok(())
 }
 
 /// Check the embedded documents of a prospective recovery copy. Validate the
@@ -322,6 +330,13 @@ mod tests {
         let (last, studios) = PROJECT_DOC_KEYS.split_last().unwrap();
         assert_eq!(studios, MANAGED_DOC_KEYS);
         assert_eq!(*last, artifact_index::DOC_KEY);
+        assert!(
+            PROJECT_DOC_KEYS
+                .iter()
+                .all(|key| crate::session::valid_doc_name(key))
+        );
+        let unique: std::collections::BTreeSet<_> = PROJECT_DOC_KEYS.iter().collect();
+        assert_eq!(unique.len(), PROJECT_DOC_KEYS.len());
     }
 
     #[test]

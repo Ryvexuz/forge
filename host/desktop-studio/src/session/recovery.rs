@@ -122,9 +122,10 @@ impl Recovery {
         crate::audio_mix::local(&self.project)?;
         // Use the same live document capture as Save, including pending
         // drafts, without adopting the result as a saved project or model.
-        let data = app.capture_project_for_save()?;
+        let capture = app.capture_project_for_save()?;
+        let data = capture.data;
         // The rest of the project is still worth a recovery copy.
-        let omitted = app.omitted_mesh_notice(&data);
+        let omitted = capture.omitted_mesh;
         if omitted != self.omitted_mesh {
             if let Some(notice) = &omitted {
                 eprintln!("broadsword_studio: recovery copy: {notice}");
