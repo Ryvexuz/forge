@@ -3,7 +3,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use agent_api::mcp::{INTERNAL_ERROR, json_obj};
+use agent_api::mcp::{INTERNAL_ERROR, INVALID_PARAMS, json_obj};
 use agent_api::{JsonValue, PermissionScope, parse_json, to_json_canonical};
 use desktop_studio::StudioSessionData;
 use desktop_studio::agent_stdio::{AgentGrant, AgentStdioServer, POLICY_DENIED};
@@ -19,6 +19,16 @@ enum Route {
     Workflow,
 }
 const ROUTES: [Route; 3] = [Route::Tool, Route::Verb, Route::Workflow];
+
+impl Route {
+    fn numeric_name(self) -> &'static str {
+        match self {
+            Self::Tool | Self::Verb => "part v1.2",
+            // Workflow v1 forbids whitespace in arguments, even within quotes.
+            Self::Workflow => "part-v1.2",
+        }
+    }
+}
 
 fn text(value: &str) -> JsonValue {
     JsonValue::String(value.into())
@@ -134,14 +144,25 @@ fn saved_bytes_and_report_use_the_same_project_name() {
         agent
             .call(TOOL_RUN_VERB, args("set_biome", "forest"))
             .unwrap();
-        for (typed, name) in [
-            ("part v1.2", "part v1.2.bssession"),
-            ("painted part.bs", "painted part.bs"),
-            ("another.v2", "another.v2"),
-            ("'my draft.1'", "my draft.1.bssession"),
-            ("\"driver's edit 2.v2\"", "driver's edit 2.v2"),
-            ("'a folder/draft 2.bs'", "a folder/draft 2.bs"),
-        ] {
+        let names = match route {
+            Route::Tool | Route::Verb => [
+                ("part v1.2", "part v1.2.bssession"),
+                ("painted part.bs", "painted part.bs"),
+                ("another.v2", "another.v2"),
+                ("'my draft.1'", "my draft.1.bssession"),
+                ("\"driver's edit 2.v2\"", "driver's edit 2.v2"),
+                ("'a folder/draft 2.bs'", "a folder/draft 2.bs"),
+            ],
+            Route::Workflow => [
+                ("part-v1.2", "part-v1.2.bssession"),
+                ("painted-part.bs", "painted-part.bs"),
+                ("another.v2", "another.v2"),
+                ("'my-draft.1'", "my-draft.1.bssession"),
+                ("\"driver's-edit-2.v2\"", "driver's-edit-2.v2"),
+                ("'a-folder/draft-2.bs'", "a-folder/draft-2.bs"),
+            ],
+        };
+        for (typed, name) in names {
             let saved = agent
                 .save(route, typed)
                 .unwrap_or_else(|e| panic!("{route:?} {typed}: {e:?}"));
@@ -166,16 +187,36 @@ fn saved_bytes_and_report_use_the_same_project_name() {
 }
 
 #[test]
+fn workflow_v1_rejects_spaced_arguments_before_any_step_runs() {
+    let mut agent = Session::new(true);
+    for name in [
+        "part v1.2",
+        "'part v1.2'",
+        "\"part v1.2\"",
+        "'../outside v1.2'",
+    ] {
+        let error = agent.save(Route::Workflow, name).unwrap_err();
+        assert_eq!(error.0, INVALID_PARAMS, "{error:?}");
+        assert!(error.1.contains("whitespace"), "{error:?}");
+        assert_eq!(agent.server.commands_used(), 0);
+    }
+    assert_eq!(fs::read_dir(agent.out()).unwrap().count(), 1);
+    assert!(agent.out().join("save.json").is_file());
+    assert!(!agent.root.join("outside v1.2.bssession").exists());
+}
+
+#[test]
 fn an_existing_normalized_destination_is_never_replaced() {
     for route in ROUTES {
         let mut agent = Session::new(true);
-        let final_path = agent.out().join("part v1.2.bssession");
+        let name = route.numeric_name();
+        let final_path = agent.out().join(format!("{name}.bssession"));
         fs::write(&final_path, b"prior content").unwrap();
-        let error = agent.save(route, "'part v1.2'").unwrap_err();
+        let error = agent.save(route, &format!("'{name}'")).unwrap_err();
         assert_eq!(error.0, INTERNAL_ERROR, "{route:?}: {error:?}");
         assert_eq!(fs::read(&final_path).unwrap(), b"prior content");
-        assert!(!agent.out().join("part v1.2").exists());
-        assert!(!agent.out().join("'part v1.2'.bssession").exists());
+        assert!(!agent.out().join(name).exists());
+        assert!(!agent.out().join(format!("'{name}'.bssession")).exists());
         let query = agent.call(TOOL_RUN_VERB, args("query", "project")).unwrap();
         assert_eq!(query.get("project"), Some(&JsonValue::Null));
     }
@@ -193,17 +234,21 @@ fn grants_and_path_restrictions_still_apply_to_quoted_names() {
         assert!(!reader.out().join("part v1.2.bssession").exists());
 
         let mut writer = Session::new(true);
+        let outside = match route {
+            Route::Tool | Route::Verb => "outside v1.2",
+            Route::Workflow => "outside-v1.2",
+        };
         for denied in [
-            "'../outside v1.2'",
             "\"NUL\"",
             "dots...",
-            "outside/../part v1.2",
+            &format!("'../{outside}'"),
+            &format!("outside/../{}", route.numeric_name()),
         ] {
             let error = writer.save(route, denied).unwrap_err();
             assert_eq!(error.0, POLICY_DENIED, "{route:?} {denied}: {error:?}");
             assert_eq!(writer.server.commands_used(), 0);
         }
-        assert!(!writer.root.join("outside v1.2.bssession").exists());
+        assert!(!writer.root.join(format!("{outside}.bssession")).exists());
     }
 }
 
@@ -215,21 +260,26 @@ fn a_link_at_the_final_numeric_name_is_refused_during_planning() {
         let mut agent = Session::new(true);
         let outside = agent.root.join("outside");
         fs::write(&outside, b"untouched").unwrap();
-        let final_path = agent.out().join("part v1.2.bssession");
+        let name = route.numeric_name();
+        let final_name = format!("{name}.bssession");
+        let final_path = agent.out().join(&final_name);
         symlink(&outside, &final_path).unwrap();
-        let error = agent.save(route, "part v1.2").unwrap_err();
-        assert_eq!(error.0, POLICY_DENIED, "{route:?}: {error:?}");
-        assert!(error.1.contains("part v1.2.bssession"), "{error:?}");
-        assert_eq!(agent.server.commands_used(), 0, "{route:?}");
+        for input in [name.to_owned(), format!("\"{name}\"")] {
+            let error = agent.save(route, &input).unwrap_err();
+            assert_eq!(error.0, POLICY_DENIED, "{route:?}: {error:?}");
+            assert!(error.1.contains(&final_name), "{error:?}");
+            assert_eq!(agent.server.commands_used(), 0, "{route:?}");
+        }
         assert_eq!(fs::read_link(&final_path).unwrap(), outside);
         assert_eq!(fs::read(&outside).unwrap(), b"untouched");
-        assert!(!agent.out().join("part v1.2").exists());
+        assert!(!agent.out().join(name).exists());
 
         // A link occupying only the spelling before normalization is unrelated.
-        let unrelated = agent.out().join("next v1.2");
+        let next = format!("next-{name}");
+        let unrelated = agent.out().join(&next);
         symlink(&outside, &unrelated).unwrap();
-        let saved = agent.save(route, "next v1.2").unwrap();
-        let target = agent.out().join("next v1.2.bssession");
+        let saved = agent.save(route, &next).unwrap();
+        let target = agent.out().join(format!("{next}.bssession"));
         assert_eq!(saved.get("project").unwrap().as_str(), target.to_str());
         StudioSessionData::load_from_path(&target).unwrap();
         assert_eq!(fs::read_link(unrelated).unwrap(), outside);
