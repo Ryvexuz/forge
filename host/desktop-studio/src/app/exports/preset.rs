@@ -1,15 +1,50 @@
 use std::path::{Path, PathBuf};
 
 use adaptive_geom::{ParametricSolidKind, SourceMesh};
-use live_link::export_binary_stl_bytes;
+use live_link::{LiveDocument, export_binary_stl_bytes};
 
-use super::{write_scratch_bytes, write_scratch_text};
+use crate::bridge_support::{PublishFailure, publish_staged_dir_with_commit};
 use crate::modes_ui::resolve_scratch_file;
 use crate::path_requests::{check_parent_folder, check_writable_target, write_bytes_atomic};
-use crate::studio_shell::StudioMode;
+use crate::studio_shell::{CadStudioState, StudioMode};
 use crate::{DesktopStudioApp, cad_workspace, capability_pipeline};
 
+fn write_preset_scratch(name: &str, bytes: &[u8]) -> Result<PathBuf, String> {
+    let path = resolve_scratch_file(name);
+    write_bytes_atomic(&path, bytes, true, true)?;
+    Ok(path)
+}
+
+fn bundle_error(failure: PublishFailure) -> String {
+    match failure {
+        PublishFailure::Rejected(error) | PublishFailure::Restored(error) => error.to_string(),
+        PublishFailure::Retained { error, backups } => {
+            let files = backups
+                .iter()
+                .map(|p| p.display().to_string())
+                .collect::<Vec<_>>();
+            format!("{error}. Recovery backups at {}", files.join(", "))
+        }
+    }
+}
+
 impl DesktopStudioApp {
+    /// Some producers update physical parts and metrics while solving. Keep
+    /// those updates private until the file operation in the closure succeeds.
+    fn stage_cad_export<T>(
+        &mut self,
+        produce: impl FnOnce(&mut CadStudioState, &mut LiveDocument) -> Result<T, String>,
+    ) -> Result<T, String> {
+        let mut cad = self.workspace.interactive.cad.clone();
+        let result = self
+            .workspace
+            .context
+            .doc
+            .stage_update(|doc| produce(&mut cad, doc))?;
+        self.workspace.interactive.cad = cad;
+        Ok(result)
+    }
+
     /// Exports the active CAD solid to STEP AP214 at a chosen path and publishes to `LiveDocument`.
     pub fn export_cad_step_to_path(
         &mut self,
@@ -29,19 +64,22 @@ impl DesktopStudioApp {
         }
         check_parent_folder(out_path, create_missing_parents)?;
         check_writable_target(out_path)?;
+        let res = self.stage_cad_export(|cad, doc| {
+            let res = capability_pipeline::execute_real_cad_solid(
+                cad,
+                doc,
+                live_link::MaterialSpec::aluminum_6061(),
+            )?;
+            write_bytes_atomic(
+                out_path,
+                res.step_text.as_bytes(),
+                create_missing_parents,
+                allow_overwrite,
+            )?;
+            Ok(res)
+        })?;
         self.workspace.switch_mode(StudioMode::Cad);
-        let res = capability_pipeline::execute_real_cad_solid(
-            &mut self.workspace.interactive.cad,
-            &mut self.workspace.context.doc,
-            live_link::MaterialSpec::aluminum_6061(),
-        )?;
         let uri = format!("cad://exports/{}.step", res.part_id);
-        write_bytes_atomic(
-            out_path,
-            res.step_text.as_bytes(),
-            create_missing_parents,
-            allow_overwrite,
-        )?;
         let out_path = out_path.to_path_buf();
         self.workspace.context.selected_uri = Some(uri.clone());
         self.last_step_export_path = Some(out_path.clone());
@@ -57,26 +95,8 @@ impl DesktopStudioApp {
     /// Exports the active CAD solid to STEP AP214 via real `brep-kernel`, converts physical bounds
     /// through `SpatialFrame::cad_brep()` -> `SpatialFrame::rigid_body()`, writes to scratch, and publishes to `LiveDocument`.
     pub fn export_cad_step_to_scratch(&mut self) -> Result<(PathBuf, String), String> {
-        if self.showing_study() {
-            return Err("Use Study CAM for this project or return to the CAD preset".into());
-        }
-        self.workspace.switch_mode(StudioMode::Cad);
-        let res = capability_pipeline::execute_real_cad_solid(
-            &mut self.workspace.interactive.cad,
-            &mut self.workspace.context.doc,
-            live_link::MaterialSpec::aluminum_6061(),
-        )?;
-        let uri = format!("cad://exports/{}.step", res.part_id);
-        self.workspace.context.selected_uri = Some(uri.clone());
-        let out_path = write_scratch_text(&format!("{}.step", res.part_id), &res.step_text)?;
-        self.last_step_export_path = Some(out_path.clone());
-        self.mode_status = format!(
-            "STEP {} ({}B, {} faces)",
-            uri,
-            res.step_text.len(),
-            res.face_count
-        );
-        Ok((out_path, res.step_text))
+        let name = self.workspace.interactive.cad.solid_name();
+        self.export_cad_step_to_path(&resolve_scratch_file(&format!("{name}.step")))
     }
 
     /// Exports the active CAD parametric solid to a binary `.stl` file at a chosen path and `AssetDb`.
@@ -151,16 +171,16 @@ impl DesktopStudioApp {
         }
         check_parent_folder(out_path, create_missing_parents)?;
         check_writable_target(out_path)?;
-        let (uri, gcode, backplot) = capability_pipeline::execute_real_cad_gcode(
-            &mut self.workspace.interactive.cad,
-            &mut self.workspace.context.doc,
-        )?;
-        write_bytes_atomic(
-            out_path,
-            gcode.as_bytes(),
-            create_missing_parents,
-            allow_overwrite,
-        )?;
+        let (uri, gcode, backplot) = self.stage_cad_export(|cad, doc| {
+            let result = capability_pipeline::execute_real_cad_gcode(cad, doc)?;
+            write_bytes_atomic(
+                out_path,
+                result.1.as_bytes(),
+                create_missing_parents,
+                allow_overwrite,
+            )?;
+            Ok(result)
+        })?;
         self.workspace.context.selected_uri = Some(uri.clone());
         self.mode_status = format!(
             "GCODE {} ({}B, {} cuts, gouges={})",
@@ -193,17 +213,18 @@ impl DesktopStudioApp {
         if self.showing_study() {
             return Err("Use Study CAM for this project or return to the CAD preset".into());
         }
-        let res = capability_pipeline::execute_occt_brep_cad_solid(
-            preset,
-            &mut self.workspace.interactive.cad,
-            &mut self.workspace.context.doc,
-            live_link::MaterialSpec::aluminum_6061(),
-        )?;
-        let ws = cad_workspace::CadWorkspace::from_occt_brep_preset(
-            preset,
-            &self.workspace.interactive.cad,
-        )?;
-        let out_path = write_scratch_text(&format!("{}.step", res.part_id), &res.step_text)?;
+        let (res, ws, out_path) = self.stage_cad_export(|cad, doc| {
+            let res = capability_pipeline::execute_occt_brep_cad_solid(
+                preset,
+                cad,
+                doc,
+                live_link::MaterialSpec::aluminum_6061(),
+            )?;
+            let ws = cad_workspace::CadWorkspace::from_occt_brep_preset(preset, cad)?;
+            let path =
+                write_preset_scratch(&format!("{}.step", res.part_id), res.step_text.as_bytes())?;
+            Ok((res, ws, path))
+        })?;
         self.set_cad_workspace(ws);
         self.workspace.switch_mode(StudioMode::Cad);
         let uri = format!("cad://exports/{}.step", res.part_id);
@@ -238,6 +259,7 @@ impl DesktopStudioApp {
         let solid_name = stl_art.part_id;
         let stl = stl_art.stl_bytes;
         let byte_len = stl.len();
+        let out_path = write_preset_scratch(&format!("{solid_name}.stl"), &stl)?;
         cad.last_stl_bytes = byte_len;
         cad.last_tri_count = tri_count;
         cad.last_vert_count = stl_art.vertex_count;
@@ -258,9 +280,8 @@ impl DesktopStudioApp {
             .context
             .doc
             .db
-            .upsert(&uri, asset_db::AssetKind::Generic, stl.clone(), meta);
+            .upsert(&uri, asset_db::AssetKind::Generic, stl, meta);
         self.workspace.context.selected_uri = Some(uri.clone());
-        let out_path = write_scratch_bytes(&format!("{solid_name}.stl"), &stl)?;
         self.mode_status = format!("OCCT STL {} ({byte_len}B)", uri);
         Ok((out_path, byte_len))
     }
@@ -289,6 +310,8 @@ impl DesktopStudioApp {
             &assemblies_drawings::OcctProjectionOptions::default(),
         )?;
         let solid_name = dxf_art.part_id;
+        let out_path =
+            write_preset_scratch(&format!("{solid_name}.dxf"), dxf_art.dxf_text.as_bytes())?;
         let uri = format!("cad://drawings/{solid_name}.dxf");
         let mut meta = std::collections::BTreeMap::new();
         meta.insert("format".into(), "DXF-R12".into());
@@ -302,7 +325,6 @@ impl DesktopStudioApp {
             meta,
         );
         self.workspace.context.selected_uri = Some(uri.clone());
-        let out_path = write_scratch_text(&format!("{solid_name}.dxf"), &dxf_art.dxf_text)?;
         self.mode_status = format!("OCCT DXF {} ({}B)", uri, dxf_art.dxf_text.len());
         Ok((out_path, dxf_art.dxf_text))
     }
@@ -319,14 +341,12 @@ impl DesktopStudioApp {
         if self.showing_study() {
             return Err("Use Study CAM for this project or return to the CAD preset".into());
         }
-        let (uri, gcode, backplot) = capability_pipeline::execute_occt_brep_cad_gcode(
-            preset,
-            &mut self.workspace.interactive.cad,
-            &mut self.workspace.context.doc,
-            cam_mode,
-        )?;
-        let part_name = preset.name();
-        let out_path = write_scratch_text(&format!("{part_name}.nc"), &gcode)?;
+        let (uri, gcode, backplot, out_path) = self.stage_cad_export(|cad, doc| {
+            let (uri, gcode, backplot) =
+                capability_pipeline::execute_occt_brep_cad_gcode(preset, cad, doc, cam_mode)?;
+            let path = write_preset_scratch(&format!("{}.nc", preset.name()), gcode.as_bytes())?;
+            Ok((uri, gcode, backplot, path))
+        })?;
         self.workspace.context.selected_uri = Some(uri.clone());
         self.mode_status = format!(
             "OCCT GCODE {} ({}B, {} cuts, gouges={})",
@@ -351,7 +371,7 @@ impl DesktopStudioApp {
         if self.showing_study() {
             return Err("Use Study CAM for this project or return to the CAD preset".into());
         }
-        let cad = &mut self.workspace.interactive.cad;
+        let cad = &self.workspace.interactive.cad;
         let cad_ws = cad_workspace::CadWorkspace::from_occt_brep_preset(preset, cad)?;
         let cam_opts = cad_ws.recommended_cam_options()?;
         let deliverables = cad_ws.generate_all_deliverables_with_options(
@@ -365,28 +385,46 @@ impl DesktopStudioApp {
             stl_opts,
             cam_mode,
         )?;
-        cad_ws.publish_deliverables(
-            &deliverables,
-            &mut self.workspace.context.doc,
-            live_link::MaterialSpec::aluminum_6061(),
-        )?;
-        cad.apply_real_brep_metrics(
-            deliverables.counts.faces as usize,
-            deliverables.stl.vertex_count,
-            deliverables.stl.triangle_count,
-            deliverables.step.step_text.len(),
-        );
-        cad.last_stl_bytes = deliverables.stl.stl_bytes.len();
-        cad.last_gcode_bytes = deliverables.cam.plan.gcode.len();
-        self.workspace.switch_mode(StudioMode::Cad);
-
         let part_id = &deliverables.part_id;
-        let step_path =
-            write_scratch_text(&format!("{part_id}.step"), &deliverables.step.step_text)?;
-        let _ = write_scratch_bytes(&format!("{part_id}.stl"), &deliverables.stl.stl_bytes)?;
-        let _ = write_scratch_text(&format!("{part_id}.dxf"), &deliverables.dxf.dxf_text)?;
-        let _ = write_scratch_text(&format!("{part_id}.nc"), &deliverables.cam.plan.gcode)?;
-        self.last_step_export_path = Some(step_path);
+        let files = [
+            (
+                format!("{part_id}.step"),
+                deliverables.step.step_text.as_bytes(),
+            ),
+            (
+                format!("{part_id}.stl"),
+                deliverables.stl.stl_bytes.as_slice(),
+            ),
+            (
+                format!("{part_id}.dxf"),
+                deliverables.dxf.dxf_text.as_bytes(),
+            ),
+            (
+                format!("{part_id}.nc"),
+                deliverables.cam.plan.gcode.as_bytes(),
+            ),
+        ];
+        let scratch = resolve_scratch_file("");
+        let published = self.stage_cad_export(|cad, doc| {
+            cad_ws.publish_deliverables(
+                &deliverables,
+                doc,
+                live_link::MaterialSpec::aluminum_6061(),
+            )?;
+            publish_staged_dir_with_commit(&scratch, &files, |_| {
+                cad.apply_real_brep_metrics(
+                    deliverables.counts.faces as usize,
+                    deliverables.stl.vertex_count,
+                    deliverables.stl.triangle_count,
+                    deliverables.step.step_text.len(),
+                );
+                cad.last_stl_bytes = deliverables.stl.stl_bytes.len();
+                cad.last_gcode_bytes = deliverables.cam.plan.gcode.len();
+            })
+            .map_err(bundle_error)
+        })?;
+        self.workspace.switch_mode(StudioMode::Cad);
+        self.last_step_export_path = Some(published.target.join(&files[0].0));
         let uri = format!("cad://exports/{part_id}.step");
         self.workspace.context.selected_uri = Some(uri.clone());
         self.mode_status = format!(
@@ -395,6 +433,10 @@ impl DesktopStudioApp {
             deliverables.stl.triangle_count,
             deliverables.cam.backplot.gouge_count
         );
+        if let Some(warning) = published.cleanup_warning {
+            self.mode_status
+                .push_str(&format!(" (cleanup warning: {warning})"));
+        }
         Ok(deliverables)
     }
 }
