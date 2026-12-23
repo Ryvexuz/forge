@@ -92,11 +92,20 @@ fn failed_reroute_keeps_existing_copper_and_reports() {
     let mut doc = EdaBoardDocument::reference_regulator_sensor_board().unwrap();
     doc.route().unwrap();
     assert!(!doc.board.traces.is_empty());
+    // Existing traces count as fixed routes. Rip up the obstructed
+    // connector and an unobstructed part, leaving other copper in place.
+    let mut ripup = doc.affected_net_ids_for_component("J1");
+    ripup.extend(doc.affected_net_ids_for_component("R1"));
+    doc.clear_routing_for_nets(&ripup);
+    assert!(!doc.board.traces.is_empty());
     doc.add_keepout(barrier()).unwrap();
     doc.router_options.max_ripup_passes = 0;
     assert!(!doc.run_drc().unwrap().passed);
     let before = doc.clone();
-    assert!(doc.route().unwrap_err().contains("routing failed"));
+    let mut diagnostic = doc.board.clone();
+    let err = route_board(&mut diagnostic, &doc.router_options).unwrap_err();
+    assert_ne!(diagnostic.traces, doc.board.traces);
+    assert_eq!(doc.route().unwrap_err(), err.to_string());
     assert_eq!(doc, before);
 }
 
