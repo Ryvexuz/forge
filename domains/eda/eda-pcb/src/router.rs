@@ -171,6 +171,14 @@ impl GridSpec {
         [ix as f64 * self.pitch, iy as f64 * self.pitch]
     }
 
+    /// Widest spacing rule any clearance check applies.
+    fn max_rule_mm(&self, options: &RouterOptions) -> f64 {
+        options
+            .clearance_mm
+            .max(self.drill_to_copper_mm)
+            .max(self.drill_to_drill_mm)
+    }
+
     #[inline]
     fn layer_size(&self) -> usize {
         self.nx * self.ny
@@ -318,8 +326,63 @@ impl SpatialBuckets {
     }
 }
 
+/// Pads bucketed by the cells their copper or drill can reach, so a clearance check only visits
+/// pads that could fail it.
+struct PadIndex {
+    cell_mm: f64,
+    bx: usize,
+    by: usize,
+    buckets: Vec<Vec<usize>>,
+}
+
+impl PadIndex {
+    fn new(grid: &GridSpec, options: &RouterOptions, pads: &[PadInfo]) -> Self {
+        // Cells no finer than the grid keep the index within the routing node limit.
+        let cell_mm = grid.pitch.max(2.0);
+        let cells = |length: f64| (length / cell_mm).floor() as usize + 1;
+        let (bx, by) = (cells(grid.width_mm), cells(grid.height_mm));
+        let mut index = Self {
+            cell_mm,
+            bx,
+            by,
+            buckets: vec![Vec::new(); bx * by],
+        };
+        let reach = grid.max_rule_mm(options) + 1e-3;
+        for (idx, pad) in pads.iter().enumerate() {
+            let (mut min, mut max) = pad.geom.aabb();
+            let drill_r = pad.drill_r.unwrap_or(0.0);
+            for axis in 0..2 {
+                min[axis] = min[axis].min(pad.center[axis] - drill_r) - reach;
+                max[axis] = max[axis].max(pad.center[axis] + drill_r) + reach;
+            }
+            for cell in index.cells(min, max) {
+                index.buckets[cell].push(idx);
+            }
+        }
+        index
+    }
+
+    fn cells(&self, min: [f64; 2], max: [f64; 2]) -> impl Iterator<Item = usize> + use<> {
+        let cell = |v: f64, n: usize| {
+            ((v / self.cell_mm).floor() as isize).clamp(0, n as isize - 1) as usize
+        };
+        let bx = self.bx;
+        let (x0, x1) = (cell(min[0], bx), cell(max[0], bx));
+        (cell(min[1], self.by)..=cell(max[1], self.by))
+            .flat_map(move |cy| (x0..=x1).map(move |cx| cy * bx + cx))
+    }
+
+    /// Every pad within rule distance of `copper`; a pad spanning several cells can repeat.
+    fn near(&self, copper: Geom2D) -> impl Iterator<Item = usize> + '_ {
+        let (min, max) = copper.aabb();
+        self.cells(min, max)
+            .flat_map(|cell| self.buckets[cell].iter().copied())
+    }
+}
+
 struct RouteEnv<'a> {
     pads: &'a [PadInfo],
+    pad_index: &'a PadIndex,
     board: &'a PcbBoard,
     grid: &'a GridSpec,
     options: &'a RouterOptions,
@@ -367,6 +430,7 @@ pub fn route_board(
 
     let resolved_pads = board.resolved_pads()?;
     let pads: Vec<PadInfo> = resolved_pads.iter().map(pad_to_info).collect();
+    let pad_index = PadIndex::new(&grid, options, &pads);
 
     let mut missing_nets = Vec::new();
     let mut nets_to_route = Vec::new();
@@ -469,7 +533,16 @@ pub fn route_board(
         if routed_set.contains(&nw.net_id) {
             continue;
         }
-        if route_single_net(nw, &pads, board, &grid, options, &mut traces, &mut vias)? {
+        if route_single_net(
+            nw,
+            &pads,
+            &pad_index,
+            board,
+            &grid,
+            options,
+            &mut traces,
+            &mut vias,
+        )? {
             routed_set.insert(nw.net_id);
         } else {
             unrouted.push(idx);
@@ -482,7 +555,9 @@ pub fn route_board(
         let target_idx = unrouted[0];
         let target_net = &nets_to_route[target_idx];
 
-        let blockers = find_blocking_nets(target_net, &pads, board, &grid, options, &traces, &vias);
+        let blockers = find_blocking_nets(
+            target_net, &pads, &pad_index, board, &grid, options, &traces, &vias,
+        );
 
         let mut ripped_indices = Vec::new();
         if !blockers.is_empty() {
@@ -520,7 +595,16 @@ pub fn route_board(
             if routed_set.contains(&nw.net_id) {
                 continue;
             }
-            if route_single_net(nw, &pads, board, &grid, options, &mut traces, &mut vias)? {
+            if route_single_net(
+                nw,
+                &pads,
+                &pad_index,
+                board,
+                &grid,
+                options,
+                &mut traces,
+                &mut vias,
+            )? {
                 routed_set.insert(nw.net_id);
             } else {
                 next_unrouted.push(idx);
@@ -694,7 +778,7 @@ fn segment_static_clear(
         }
     }
 
-    for pad in env.pads {
+    for pad in env.pad_index.near(seg).map(|idx| &env.pads[idx]) {
         if pad.net_id == Some(net_id) {
             continue;
         }
@@ -788,8 +872,16 @@ fn segment_clear_for_net(
     true
 }
 
-fn via_allowed_for_net(pos: [f64; 2], net_id: NetId, env: &RouteEnv<'_>) -> (bool, bool) {
-    for via in env.vias {
+fn via_allowed_for_net(
+    pos: [f64; 2],
+    net_id: NetId,
+    env: &RouteEnv<'_>,
+    q: &mut QueryScratch,
+) -> (bool, bool) {
+    let query_margin = env.options.via_pad_mm * 0.5 + env.grid.max_rule_mm(env.options) + 1e-3;
+    env.buckets.query_region(pos, pos, query_margin, q);
+
+    for via in q.tmp_vias.iter().map(|&vi| &env.vias[vi]) {
         if via.net_id == net_id && dist_point_point(pos, via.center) <= 1e-6 {
             return (true, true);
         }
@@ -822,7 +914,7 @@ fn via_allowed_for_net(pos: [f64; 2], net_id: NetId, env: &RouteEnv<'_>) -> (boo
         }
     }
 
-    for pad in env.pads {
+    for pad in env.pad_index.near(via_pad_geom).map(|idx| &env.pads[idx]) {
         if let Some(drill_r) = pad.drill_r
             && dist_point_point(pos, pad.center) - via_drill_r - drill_r
                 < env.grid.drill_to_drill_mm + MARGIN_EPS
@@ -857,7 +949,7 @@ fn via_allowed_for_net(pos: [f64; 2], net_id: NetId, env: &RouteEnv<'_>) -> (boo
         }
     }
 
-    for tr in env.traces {
+    for tr in q.tmp_traces.iter().map(|&ti| &env.traces[ti]) {
         if tr.net_id == net_id {
             continue;
         }
@@ -869,7 +961,7 @@ fn via_allowed_for_net(pos: [f64; 2], net_id: NetId, env: &RouteEnv<'_>) -> (boo
         }
     }
 
-    for via in env.vias {
+    for via in q.tmp_vias.iter().map(|&vi| &env.vias[vi]) {
         if dist_point_point(pos, via.center) - via_drill_r - via.drill_r
             < env.grid.drill_to_drill_mm + MARGIN_EPS
         {
@@ -950,9 +1042,11 @@ fn find_snap_anchors_for_pad(
     anchors
 }
 
+#[allow(clippy::too_many_arguments)]
 fn route_single_net(
     net: &NetWork,
     pads: &[PadInfo],
+    pad_index: &PadIndex,
     board: &PcbBoard,
     grid: &GridSpec,
     options: &RouterOptions,
@@ -975,6 +1069,7 @@ fn route_single_net(
         let mut q = QueryScratch::new(traces.len(), vias.len());
         let env = RouteEnv {
             pads,
+            pad_index,
             board,
             grid,
             options,
@@ -1176,7 +1271,7 @@ fn astar_route(
         let other_layer_idx = 1 - layer_idx;
         let via_node = env.grid.node_id(other_layer_idx, ix, iy);
         if !closed[via_node] {
-            let (allowed, exists) = via_allowed_for_net(cur_p, net_id, env);
+            let (allowed, exists) = via_allowed_for_net(cur_p, net_id, env, q);
             if allowed {
                 let v_cost = if exists { 0.0 } else { env.options.via_cost };
                 let next_g = cur.g_cost + v_cost;
@@ -1325,9 +1420,11 @@ fn are_collinear_same_dir(a: [f64; 2], b: [f64; 2], c: [f64; 2]) -> bool {
     cross.abs() <= 1e-9 && dot > 0.999999
 }
 
+#[allow(clippy::too_many_arguments)]
 fn find_blocking_nets(
     net: &NetWork,
     pads: &[PadInfo],
+    pad_index: &PadIndex,
     board: &PcbBoard,
     grid: &GridSpec,
     options: &RouterOptions,
@@ -1344,6 +1441,7 @@ fn find_blocking_nets(
     let mut q = QueryScratch::new(traces.len(), vias.len());
     let env = RouteEnv {
         pads,
+        pad_index,
         board,
         grid,
         options,
@@ -1558,4 +1656,89 @@ fn find_blocking_nets(
     }
 
     blockers
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The index may only skip pads that are too far away to fail any clearance check.
+    #[test]
+    fn pad_index_never_skips_a_pad_within_rule_distance() {
+        let grid = GridSpec {
+            nx: 121,
+            ny: 81,
+            pitch: 0.25,
+            width_mm: 30.0,
+            height_mm: 20.0,
+            edge_clearance_mm: 0.3,
+            drill_to_copper_mm: 0.25,
+            drill_to_drill_mm: 0.25,
+        };
+        // Large and small pads, drills wider than their copper, and pads hanging off the board.
+        let pads: Vec<PadInfo> = (0..60)
+            .map(|i| {
+                let center = [
+                    (i * 37 % 65) as f64 * 0.5 - 1.0,
+                    (i * 23 % 45) as f64 * 0.5 - 1.0,
+                ];
+                let half = 0.2 + (i % 7) as f64 * 0.45;
+                let geom = if i % 2 == 0 {
+                    Geom2D::Disk {
+                        center,
+                        radius: half,
+                    }
+                } else {
+                    Geom2D::Rect {
+                        min: [center[0] - half, center[1] - 0.3],
+                        max: [center[0] + half, center[1] + 0.3],
+                    }
+                };
+                PadInfo {
+                    net_id: None,
+                    layers: PadLayers::ThroughHole,
+                    center,
+                    geom,
+                    drill_r: (i % 3 == 0).then_some(0.5),
+                    max_radius: half,
+                }
+            })
+            .collect();
+
+        let mut hits = 0;
+        for clearance_mm in [0.0, 0.2, 2.5] {
+            let options = RouterOptions {
+                clearance_mm,
+                ..RouterOptions::default()
+            };
+            let rule = grid.max_rule_mm(&options) + MARGIN_EPS;
+            let index = PadIndex::new(&grid, &options, &pads);
+            for iy in (0..grid.ny).step_by(2) {
+                for ix in (0..grid.nx).step_by(2) {
+                    let a = grid.xy(ix, iy);
+                    for (dx, dy) in [(0.0, 0.0), (0.25, 0.25), (-3.0, 1.0)] {
+                        let query = Geom2D::Capsule {
+                            a,
+                            b: [a[0] + dx, a[1] + dy],
+                            radius: 0.3,
+                        };
+                        let near: BTreeSet<usize> = index.near(query).collect();
+                        for (idx, pad) in pads.iter().enumerate() {
+                            let drill = Geom2D::Disk {
+                                center: pad.center,
+                                radius: pad.drill_r.unwrap_or(0.0),
+                            };
+                            if geom_distance(query, pad.geom) < rule
+                                || geom_distance(query, drill) < rule
+                            {
+                                hits += 1;
+                                assert!(near.contains(&idx), "pad {idx} missed near {a:?}");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(hits > 1000, "only {hits} close pads exercised");
+    }
 }
