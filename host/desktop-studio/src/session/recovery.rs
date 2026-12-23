@@ -190,12 +190,10 @@ impl Recovery {
 /// Validate only the saved data, without installing a project, contacting
 /// providers or opening the user's referenced footage, rigs or stages.
 fn validate_candidate(path: &Path) -> Result<(), String> {
-    let text = storage::read(path)?;
-    let folder = path.parent().unwrap_or(Path::new("."));
-    let data = StudioSessionData::from_text_in(&text, folder)?;
+    let (data, _, digest) = storage::Projects::open(path)?;
     // The legacy settings reader also accepts incomplete sets of fields.
     // Our own writer always emits all settings, even for an empty project.
-    if data.to_text() != text {
+    if sha256(data.to_text().as_bytes()) != digest {
         return Err("incomplete recovery copy".into());
     }
     if let Some(body) = data.studio_doc(super::IMPORTED_MESH_DOC)
