@@ -13,8 +13,8 @@ use crate::studio_shell::{Keymap, StudioId};
 use crate::viewport::{VIEWPORT_RECT, hit_test_tab, point_in_viewport};
 use crate::win32_host::{HostEvent, HostKey};
 use crate::{
-    DesktopStudioApp, PlacementTool, VisBufferSceneSource, ZOOM_MAX, ZOOM_MIN, modes_ui,
-    motor_panel, shell_context, verb_registry,
+    DesktopStudioApp, PlacementTool, VisBufferSceneSource, ZOOM_MAX, ZOOM_MIN, daw_workspace,
+    modes_ui, motor_panel, shell_context, verb_registry,
 };
 
 /// Shortcut actions for the shell overlays. The rest are named by
@@ -128,6 +128,11 @@ impl DesktopStudioApp {
         }
         let Some(ev) = key.default_event() else {
             return KeyRoute::Unbound;
+        };
+        // The host reports every Ctrl+Z as Undo, with or without Shift.
+        let ev = match ev {
+            HostEvent::Undo if key.shift => HostEvent::Redo,
+            ev => ev,
         };
         let actions = shortcut_actions(ev);
         if bound.is_none() && chords_of(bindings, actions) != chords_of(&defaults, actions) {
@@ -404,9 +409,19 @@ impl DesktopStudioApp {
                     x,
                     y,
                     right_button: false,
-                    ..
+                    shift,
                 } => {
-                    self.click_mode_ui(x, y)?;
+                    // Shift+click on BOUNCE or EXPORT asks for the path.
+                    if shift
+                        && self.showing_daw_workspace()
+                        && let Some(kind) = daw_workspace::hit(x, y)
+                            .map(ModeUiAction::AudioDaw)
+                            .and_then(modes_ui::authoring_path_for)
+                    {
+                        self.dispatch_ui_action(ModeUiAction::RequestAuthoringPath(kind))?;
+                    } else {
+                        self.click_mode_ui(x, y)?;
+                    }
                     return Ok(true);
                 }
                 HostEvent::Undo | HostEvent::Redo if self.showing_cut() => {
@@ -415,6 +430,10 @@ impl DesktopStudioApp {
                     } else {
                         ModeUiAction::MediaCutRedo
                     })?;
+                    return Ok(true);
+                }
+                HostEvent::Undo | HostEvent::Redo => {
+                    self.step_document_history(ev == HostEvent::Redo);
                     return Ok(true);
                 }
                 // The DAW v2 workspace has no mix to render here.
@@ -447,6 +466,8 @@ impl DesktopStudioApp {
                 HostEvent::SaveLevel => Some(ModeUiAction::EdaProject("eda_save")),
                 HostEvent::LoadLevel => Some(ModeUiAction::EdaProject("eda_open")),
                 HostEvent::RunPreset => Some(ModeUiAction::EdaRunDrc),
+                HostEvent::Undo => Some(ModeUiAction::DocumentUndo),
+                HostEvent::Redo => Some(ModeUiAction::DocumentRedo),
                 _ => return Ok(true),
             };
             if let Some(action) = action {
@@ -474,6 +495,10 @@ impl DesktopStudioApp {
                 HostEvent::LoadLevel => Some("study_open"),
                 HostEvent::TogglePause | HostEvent::TogglePlaytest => Some("study_play"),
                 HostEvent::RunPreset => Some("study_step 1"),
+                HostEvent::Undo | HostEvent::Redo => {
+                    self.step_document_history(ev == HostEvent::Redo);
+                    return Ok(true);
+                }
                 HostEvent::PackagePortableGame | HostEvent::ExportAndPlayLevel => {
                     self.mode_status = "Use Quick Save for a study project".into();
                     return Ok(true);
@@ -550,11 +575,16 @@ impl DesktopStudioApp {
                 // Shift+click on a file button asks for the path.
                 if shift
                     && !right_button
-                    && let Some(kind) =
+                    && let Some(button) =
                         hit_test_mode_ui_in(self.mode_ui_frame(), self.active_studio, x, y, false)
-                            .and_then(modes_ui::path_request_for)
+                    && let Some(request) = modes_ui::path_request_for(button)
+                        .map(ModeUiAction::RequestPath)
+                        .or_else(|| {
+                            modes_ui::authoring_path_for(button)
+                                .map(ModeUiAction::RequestAuthoringPath)
+                        })
                 {
-                    self.dispatch_ui_action(ModeUiAction::RequestPath(kind))?;
+                    self.dispatch_ui_action(request)?;
                     return Ok(true);
                 }
                 if !right_button && self.click_mode_ui(x, y)? {
@@ -639,8 +669,11 @@ impl DesktopStudioApp {
                             format!("timeline undo ({})", self.media_history.depth());
                     }
                 }
+                // CAD, EDA, Sim and Audio undo their own document, never the terrain.
                 _ => {
-                    let _ = self.undo();
+                    if !self.step_document_history(false) {
+                        let _ = self.undo();
+                    }
                 }
             },
             HostEvent::Redo => match self.active_studio {
@@ -660,7 +693,9 @@ impl DesktopStudioApp {
                     }
                 }
                 _ => {
-                    let _ = self.redo();
+                    if !self.step_document_history(true) {
+                        let _ = self.redo();
+                    }
                 }
             },
             HostEvent::DeleteSelected => {

@@ -6,14 +6,23 @@ use std::path::Path;
 use editor_shell::hotkey::Chord;
 
 use crate::app::exports::write_scratch_text;
+use crate::cad_workspace::OcctBrepPreset;
 use crate::command_palette::PaletteOutcome;
+use crate::daw_workspace::DawAction;
+use crate::document_undo::{
+    AudioPatternEdit, CadPanelEdit, DocumentKind, EdaEdit, SimEdit, UndoDispatchOutcome,
+};
+use crate::eda_board_doc::EdaBoardDocument;
 use crate::jobs_panel::JobsPanelTab;
 use crate::modes_ui::{
-    JobsPanelAction, ModeUiAction, hit_test_mode_ui_in, jobs_panel_rows,
-    resolve_forge_and_repo_roots, resolve_scratch_file,
+    CadPartAction, EdaBoardAction, JobsPanelAction, ModeUiAction, hit_test_document_button,
+    hit_test_mode_ui_in, jobs_panel_rows, resolve_forge_and_repo_roots, resolve_scratch_file,
 };
-use crate::path_requests::PathRequestKind;
-use crate::studio_shell::{self, StudioAction, StudioId, StudioMode, apply_studio_action};
+use crate::path_requests::{AuthoringPathKind, PathKind, PathRequestKind};
+use crate::project_lifecycle::StudioDoc;
+use crate::studio_shell::{
+    self, EdaStudioState, StudioAction, StudioId, StudioMode, apply_studio_action,
+};
 use crate::{
     DesktopStudioApp, audio_mix, capability_pipeline, daw_workspace, dev_jobs, eda_project,
     geo_real_import, habit_editor, media_cut, modes_ui, motor_panel, pen_input, sim_notebook,
@@ -21,15 +30,247 @@ use crate::{
 };
 
 impl DesktopStudioApp {
-    fn edit_simulation(
-        &mut self,
-        edit: impl FnOnce(&mut studio_shell::SimStudioState),
-    ) -> Result<(), String> {
+    /// Applies one undoable Sim edit and solves the edited beam. If it cannot be
+    /// solved, neither the beam nor its history changes.
+    fn edit_simulation(&mut self, edit: SimEdit) -> Result<(), String> {
+        self.sim_begin_undo_group("Sim edit")?;
+        let edited = self
+            .sim_apply_undoable_edit(edit)
+            .and_then(|_| self.solve_simulation());
+        if let Err(error) = edited {
+            self.sim_abort_undo_group()?;
+            return Err(error);
+        }
+        self.sim_commit_undo_group()
+    }
+
+    fn solve_simulation(&mut self) -> Result<(), String> {
         let mut next = self.workspace.interactive.sim.clone();
-        edit(&mut next);
         capability_pipeline::execute_real_fem_solve(&mut next, &mut self.workspace.context.doc)?;
         self.workspace.interactive.sim = next;
         Ok(())
+    }
+
+    /// Undoes or redoes the open CAD, EDA, Sim or Audio pattern document and
+    /// says what happened in the status. Returns `false` for a studio that has
+    /// none of them, whose own history then applies.
+    pub(crate) fn step_document_history(&mut self, redo: bool) -> bool {
+        let (outcome, what) = if redo {
+            (self.dispatch_document_redo(), "Redo failed")
+        } else {
+            (self.dispatch_document_undo(), "Undo failed")
+        };
+        match outcome {
+            Ok(UndoDispatchOutcome::NotOwned) => return false,
+            Ok(UndoDispatchOutcome::Applied { document }) => {
+                // The history keeps the inputs. The stress result must match them.
+                if document == DocumentKind::Sim
+                    && let Err(message) = self.solve_simulation()
+                {
+                    self.show_ui_error("Solve failed", &message);
+                }
+            }
+            Ok(UndoDispatchOutcome::NothingToApply { document }) => {
+                let verb = if redo { "redo" } else { "undo" };
+                self.mode_status = if self.active_undo_document().is_some() {
+                    format!("Nothing to {verb} in {}", document.label())
+                } else {
+                    format!("This view has no {verb}")
+                };
+            }
+            Err(message) => self.show_ui_error(what, &message),
+        }
+        true
+    }
+
+    /// Runs `run`, a command that edits the EDA documents directly, and makes
+    /// what it changed one undoable step.
+    fn with_eda_history<T>(
+        &mut self,
+        run: impl FnOnce(&mut Self) -> Result<T, String>,
+    ) -> Result<T, String> {
+        let grid = self.workspace.interactive.eda.clone();
+        let board = self.eda_board_doc.clone();
+        let reply = run(self)?;
+        let status = self.mode_status.clone();
+
+        let revision = |doc: &Option<EdaBoardDocument>| {
+            doc.as_ref()
+                .map(EdaBoardDocument::revision_sha256)
+                .transpose()
+        };
+        // A check of the board stores its report but edits nothing.
+        if revision(&board)? != revision(&self.eda_board_doc)? {
+            let edited = std::mem::replace(&mut self.eda_board_doc, board);
+            self.eda_apply_undoable_edit(EdaEdit::replace_board(edited))?;
+        }
+        let edited = &self.workspace.interactive.eda;
+        if (
+            edited.active_layer,
+            &edited.top_copper,
+            &edited.bottom_copper,
+        ) != (grid.active_layer, &grid.top_copper, &grid.bottom_copper)
+        {
+            let edited = std::mem::replace(&mut self.workspace.interactive.eda, grid);
+            self.eda_begin_undo_group("EDA route")?;
+            if let Err(error) = self.replay_grid_edits(&edited) {
+                self.eda_abort_undo_group()?;
+                return Err(error);
+            }
+            self.eda_commit_undo_group()?;
+        }
+        self.mode_status = status;
+        Ok(reply)
+    }
+
+    /// Turns the grid board into `target` with undoable edits.
+    fn replay_grid_edits(&mut self, target: &EdaStudioState) -> Result<(), String> {
+        let first = self.workspace.interactive.eda.active_layer;
+        for layer in [first, u8::from(first == 0)] {
+            let eda = &self.workspace.interactive.eda;
+            let (now, wanted) = if layer == 0 {
+                (&eda.top_copper, &target.top_copper)
+            } else {
+                (&eda.bottom_copper, &target.bottom_copper)
+            };
+            let width = eda.width;
+            let cells: Vec<usize> = (0..now.len()).filter(|&i| now[i] != wanted[i]).collect();
+            if cells.is_empty() {
+                continue;
+            }
+            self.show_grid_layer(layer)?;
+            for cell in cells {
+                self.eda_apply_undoable_edit(EdaEdit::ToggleTrace {
+                    gx: cell % width,
+                    gy: cell / width,
+                })?;
+            }
+        }
+        self.show_grid_layer(target.active_layer)
+    }
+
+    fn show_grid_layer(&mut self, layer: u8) -> Result<(), String> {
+        if self.workspace.interactive.eda.active_layer != layer {
+            self.eda_apply_undoable_edit(EdaEdit::ToggleLayer)?;
+        }
+        Ok(())
+    }
+
+    fn cad_part_action(&mut self, action: CadPartAction) -> Result<(), String> {
+        const UNSAVED: &str = "Unsaved part. CLOSE again drops its edits";
+        const NO_PART: &str = "No CAD part is open. Use NEW PART first";
+        match action {
+            CadPartAction::New => {
+                if let Some(open) = self.active_cad_part() {
+                    return Err(format!("Close part {} first", open.part_id()));
+                }
+                let solid = format!("occt_{}", self.workspace.interactive.cad.solid_name());
+                let preset = OcctBrepPreset::from_name(&solid)
+                    .unwrap_or_else(|_| OcctBrepPreset::from_index(0));
+                self.mode_status = "Choose a preset, then press Enter".into();
+                self.ask_for_arguments("cad_new", preset.name())
+            }
+            CadPartAction::EditDimension => {
+                self.active_cad_part().ok_or(NO_PART)?;
+                let dimensions = self.cad_part_dimensions()?;
+                let first = dimensions
+                    .first()
+                    .ok_or("This part has no named dimensions")?;
+                let args = format!("{} {}", first.key, first.value_mm);
+                let list: Vec<String> = dimensions
+                    .iter()
+                    .map(|d| format!("{}={}", d.key, d.value_mm))
+                    .collect();
+                self.mode_status = format!("Dimensions in mm: {}", list.join(", "));
+                self.ask_for_arguments("cad_edit", &args)
+            }
+            CadPartAction::Close => {
+                self.active_cad_part().ok_or(NO_PART)?;
+                if self.dirty_documents().contains(&StudioDoc::Cad) && self.mode_status != UNSAVED {
+                    self.mode_status = UNSAVED.into();
+                    return Ok(());
+                }
+                self.close_cad_part()
+            }
+        }
+    }
+
+    fn eda_board_action(&mut self, action: EdaBoardAction) -> Result<(), String> {
+        const NO_BOARD: &str = "No board is open. Use NEW BOARD or OPEN BOARD first";
+        if !self.showing_eda() {
+            return Err("Switch to EDA before editing the board".into());
+        }
+        if action == EdaBoardAction::New {
+            return self.ask_for_arguments("eda_doc_new", "board 60 40");
+        }
+        let board = self.eda_board_doc().ok_or(NO_BOARD)?;
+        let last_placed = || {
+            board
+                .board
+                .placements
+                .last()
+                .map(|placed| placed.refdes.clone())
+                .ok_or("No part is placed yet. Use PLACE first")
+        };
+        let (verb, args) = match action {
+            EdaBoardAction::New => unreachable!("handled above"),
+            EdaBoardAction::Route => return self.run_command_line("eda_doc_route"),
+            EdaBoardAction::Drc => return self.run_command_line("eda_doc_drc"),
+            EdaBoardAction::AddComponent => {
+                let name = unused_name("R", |name| board.component(name).is_some());
+                ("eda_doc_add_comp", format!("{name} 0805 10k 1 2"))
+            }
+            EdaBoardAction::Place => {
+                let components = &board.schematic.components;
+                let part = components
+                    .iter()
+                    .find(|part| board.placement(&part.refdes).is_none())
+                    .ok_or(if components.is_empty() {
+                        "The board has no parts. Use ADD PART first"
+                    } else {
+                        "Every part is placed. Use MOVE instead"
+                    })?;
+                // Columns 10 mm apart across the board, then the next row.
+                let columns = ((board.width_mm / 10.0) as usize).saturating_sub(1).max(1);
+                let index = board.board.placements.len();
+                let x = 10 * (index % columns + 1);
+                let y = 10 * (index / columns + 1);
+                ("eda_doc_place", format!("{} {x} {y} 0 top", part.refdes))
+            }
+            EdaBoardAction::AddNet => {
+                let nets = &board.schematic.nets;
+                let is_free = |refdes: &str, pin: &str| {
+                    !nets
+                        .iter()
+                        .flat_map(|net| &net.pins)
+                        .any(|used| used.refdes == refdes && used.pin == pin)
+                };
+                // One free pin each of two parts.
+                let pins: Vec<String> = board
+                    .schematic
+                    .components
+                    .iter()
+                    .filter_map(|part| {
+                        let pin = part.pins.iter().find(|p| is_free(&part.refdes, &p.name))?;
+                        Some(format!("{}.{}", part.refdes, pin.name))
+                    })
+                    .take(2)
+                    .collect();
+                if pins.len() < 2 {
+                    return Err("A net needs free pins on two parts. Use ADD PART first".into());
+                }
+                let name = unused_name("NET", |name| board.net(name).is_some());
+                ("eda_doc_add_net", format!("{name} {}", pins.join(" ")))
+            }
+            EdaBoardAction::Move => ("eda_doc_translate", format!("{} 5 0", last_placed()?)),
+            EdaBoardAction::Rotate => ("eda_doc_rotate_by", format!("{} 90", last_placed()?)),
+            EdaBoardAction::Keepout => ("eda_doc_keepout", "1 1 5 5 all".into()),
+            EdaBoardAction::MountingHole => {
+                let (x, y) = (board.width_mm - 5.0, board.height_mm - 5.0);
+                ("eda_doc_mounting_hole", format!("{x} {y} 3.2"))
+            }
+        };
+        self.ask_for_arguments(verb, &args)
     }
 
     /// Whether the command palette or the jobs panel has the keyboard.
@@ -101,7 +342,12 @@ impl DesktopStudioApp {
         // Opening a project replaces the app. The command history stays.
         let palette = std::mem::take(&mut self.command_palette);
         self.mode_status.clear();
-        let result = self.with_background_live_runs(line, |app| app.run_script_text(line));
+        let verb = line.split_whitespace().next().unwrap_or_default();
+        let result = if verb.starts_with("eda_doc_") || verb == "eda_route" || verb == "eda_layer" {
+            self.with_eda_history(|app| app.run_script_text(line))
+        } else {
+            self.with_background_live_runs(line, |app| app.run_script_text(line))
+        };
         self.command_palette = palette;
         let out = result.map_err(|e| {
             e.strip_prefix("script line 1: ")
@@ -228,6 +474,66 @@ impl DesktopStudioApp {
         if kind == PathRequestKind::ProjectOpen && self.graph_draft.is_some() {
             return Err("assign or discard the graph draft first".into());
         }
+        let name = self.studio_file_name(kind);
+        self.suggest_path(kind, name)
+    }
+
+    /// Opens the path prompt for the document of an authoring studio. Says at
+    /// once when there is no document to write.
+    fn request_authoring_path(&mut self, kind: AuthoringPathKind) -> Result<(), String> {
+        use AuthoringPathKind as A;
+        const NO_PART: &str = "No CAD part is open. Use NEW PART first";
+        const NO_BOARD: &str = "No board is open. Use NEW BOARD or OPEN BOARD first";
+        const NO_SONG: &str = "No song is open. Use DAW V2 or OPEN first";
+        if self.showing_habit() {
+            return Err("leave Level Editor before choosing files".into());
+        }
+        let part_id = self
+            .active_cad_part()
+            .map(|part| part.part_id().to_owned())
+            .ok_or(NO_PART);
+        let board = self
+            .eda_board_doc()
+            .map(|board| board.name.replace(['/', '\\'], "_"));
+        let name = match kind {
+            A::ExportCadPartStep => format!("{}.step", part_id?),
+            A::ExportCadPartDxf => format!("{}.dxf", part_id?),
+            A::SaveEdaBoard => format!("{}.bspcb2", board.ok_or(NO_BOARD)?),
+            // Without a board document the grid board is exported.
+            A::ExportEdaGerber => format!("{}-gerber", board.as_deref().unwrap_or("grid-board")),
+            A::SaveDawSong | A::ExportDawWav | A::ExportDawStems => {
+                if !self.showing_daw_workspace() {
+                    return Err(NO_SONG.into());
+                }
+                let song = self.daw_workspace().and_then(|ws| ws.path());
+                match kind {
+                    A::SaveDawSong => song
+                        .and_then(Path::file_name)
+                        .map_or("song.daw".into(), |name| name.to_string_lossy().into()),
+                    A::ExportDawWav => "master.wav".into(),
+                    _ => "stems".into(),
+                }
+            }
+            A::ExportMediaMp4 => "reel_master.mp4".into(),
+            A::ExportMediaEdl => "media-master.edl".into(),
+            A::SaveModel => {
+                if self.model.is_none() {
+                    return Err("No model is open. Use NEW BUILDING or OPEN first".into());
+                }
+                "building.model".into()
+            }
+            A::ExportGamePackage => "game-package".into(),
+            A::ImportDawWav | A::OpenDawSong => {
+                // The song they fill belongs to the DAW workspace.
+                self.open_daw_workspace()?;
+                String::new()
+            }
+            A::ImportFootage | A::ImportPicture | A::OpenEdaBoard | A::OpenModel => String::new(),
+        };
+        self.suggest_path(kind, name)
+    }
+
+    fn suggest_path(&mut self, kind: impl Into<PathKind>, name: String) -> Result<(), String> {
         let folder = match self.project_path() {
             Some(project) => project.parent().map(Path::to_path_buf).unwrap_or_default(),
             None => {
@@ -237,8 +543,21 @@ impl DesktopStudioApp {
                 scratch
             }
         };
+        self.jobs_panel.close();
+        self.command_palette.close();
+        // Joining an empty name leaves a trailing separator to type after.
+        let suggestion = if folder.as_os_str().is_empty() {
+            name
+        } else {
+            folder.join(name).display().to_string()
+        };
+        self.open_path_request(kind, suggestion);
+        Ok(())
+    }
+
+    fn studio_file_name(&self, kind: PathRequestKind) -> String {
         let solid = self.workspace.interactive.cad.solid_name();
-        let name = match kind {
+        match kind {
             PathRequestKind::ProjectSaveAs => {
                 self.project_path().map_or_else(String::new, |project| {
                     project
@@ -260,17 +579,7 @@ impl DesktopStudioApp {
             | PathRequestKind::ImportDem
             | PathRequestKind::ImportObj
             | PathRequestKind::ImportGlb => String::new(),
-        };
-        self.jobs_panel.close();
-        self.command_palette.close();
-        // Joining an empty name leaves a trailing separator to type after.
-        let suggestion = if folder.as_os_str().is_empty() {
-            name
-        } else {
-            folder.join(name).display().to_string()
-        };
-        self.open_path_request(kind, suggestion);
-        Ok(())
+        }
     }
 
     /// Runs `action` if it belongs to the shell. These work over every studio
@@ -283,6 +592,7 @@ impl DesktopStudioApp {
             }
             ModeUiAction::JobsPanel(action) => self.jobs_panel_action(action),
             ModeUiAction::RequestPath(kind) => self.request_path(kind),
+            ModeUiAction::RequestAuthoringPath(kind) => self.request_authoring_path(kind),
             ModeUiAction::RunOnDocument => self.run_on_document(),
             _ => return None,
         })
@@ -393,6 +703,7 @@ impl DesktopStudioApp {
             ModeUiAction::ToggleCommandPalette
             | ModeUiAction::JobsPanel(_)
             | ModeUiAction::RequestPath(_)
+            | ModeUiAction::RequestAuthoringPath(_)
             | ModeUiAction::RunOnDocument => unreachable!("handled by shell_ui_action"),
             ModeUiAction::Habit(action) => self.habit_action_tracked(action)?,
             ModeUiAction::StudyCommand(command) => {
@@ -413,12 +724,18 @@ impl DesktopStudioApp {
             ModeUiAction::DccStageRenderLookdev => {
                 let _ = self.dcc_stage_render_lookdev_to_scratch()?;
             }
+            ModeUiAction::DocumentUndo | ModeUiAction::DocumentRedo => {
+                self.step_document_history(action == ModeUiAction::DocumentRedo);
+            }
+            ModeUiAction::CadPart(action) => self.cad_part_action(action)?,
             ModeUiAction::CadCycleSolid => {
-                let name = apply_studio_action(&mut self.workspace, StudioAction::CadCycleSolid)?;
-                self.mode_status = format!("solid: {name}");
+                self.workspace.switch_mode(StudioMode::Cad);
+                self.cad_apply_panel_edit(CadPanelEdit::CycleSolid)?;
+                self.mode_status =
+                    format!("solid: {}", self.workspace.interactive.cad.solid_name());
             }
             ModeUiAction::CadAdjustFillet(delta) => {
-                self.workspace.interactive.cad.adjust_fillet(delta);
+                self.cad_apply_panel_edit(CadPanelEdit::AdjustFillet(delta))?;
                 let mm = self.workspace.interactive.cad.fillet_r_m * 1000.0;
                 self.mode_status = format!("fillet: {mm:.1}mm");
             }
@@ -887,7 +1204,14 @@ impl DesktopStudioApp {
             ModeUiAction::AudioOpenMix
             | ModeUiAction::AudioRenderMix
             | ModeUiAction::AudioCloseMix => return self.mix_action(action),
-            ModeUiAction::AudioDaw(sub) => return self.daw_action(sub),
+            ModeUiAction::AudioDaw(sub) => {
+                self.daw_action(sub)?;
+                if sub == DawAction::Open {
+                    // The workspace has no file buttons of its own.
+                    self.mode_status =
+                        "DAW v2 Workspace ready. Press F9 to import, open, save or export".into();
+                }
+            }
             ModeUiAction::AudioTogglePlay => {
                 self.workspace.interactive.audio.toggle_play();
                 self.mode_status = if self.workspace.interactive.audio.playing {
@@ -897,12 +1221,13 @@ impl DesktopStudioApp {
                 };
             }
             ModeUiAction::AudioAdjustBpm(delta) => {
-                let audio = &mut self.workspace.interactive.audio;
-                audio.bpm = (audio.bpm + delta).clamp(40.0, 240.0);
-                self.mode_status = format!("bpm {:.0}", audio.bpm);
+                self.audio_pattern_apply_undoable_edit(AudioPatternEdit::AdjustBpm(delta))?;
+                self.mode_status = format!("bpm {:.0}", self.workspace.interactive.audio.bpm);
             }
             ModeUiAction::AudioToggleMute(track) => {
-                self.workspace.interactive.audio.toggle_track_mute(track);
+                self.audio_pattern_apply_undoable_edit(AudioPatternEdit::ToggleTrackMute {
+                    track,
+                })?;
                 let muted = self
                     .workspace
                     .interactive
@@ -918,7 +1243,7 @@ impl DesktopStudioApp {
                 };
             }
             ModeUiAction::AudioSelectNextTrack => {
-                self.workspace.interactive.audio.select_next_track();
+                self.audio_pattern_apply_undoable_edit(AudioPatternEdit::SelectNextTrack)?;
                 let t = self.workspace.interactive.audio.selected_track;
                 self.mode_status = format!(
                     "audio track: {} ({:.0}%)",
@@ -928,7 +1253,10 @@ impl DesktopStudioApp {
             }
             ModeUiAction::AudioAdjustSelectedGain(delta) => {
                 let t = self.workspace.interactive.audio.selected_track;
-                self.workspace.interactive.audio.adjust_track_gain(t, delta);
+                self.audio_pattern_apply_undoable_edit(AudioPatternEdit::AdjustTrackGain {
+                    track: t,
+                    delta,
+                })?;
                 self.mode_status = format!(
                     "{} gain {:.0}%",
                     studio_shell::AudioPatternState::track_name(t),
@@ -936,11 +1264,12 @@ impl DesktopStudioApp {
                 );
             }
             ModeUiAction::AudioCycleMasterFx => {
-                let fx = self.workspace.interactive.audio.cycle_master_fx();
+                self.audio_pattern_apply_undoable_edit(AudioPatternEdit::CycleMasterFx)?;
+                let fx = self.workspace.interactive.audio.master_fx;
                 self.mode_status = format!("audio fx: {}", fx.as_str());
             }
             ModeUiAction::AudioToggleStereo => {
-                self.workspace.interactive.audio.toggle_stereo_export();
+                self.audio_pattern_apply_undoable_edit(AudioPatternEdit::ToggleStereoExport)?;
                 self.mode_status = if self.workspace.interactive.audio.stereo_export {
                     "audio: STEREO".to_string()
                 } else {
@@ -948,10 +1277,11 @@ impl DesktopStudioApp {
                 };
             }
             ModeUiAction::AudioToggleStep { track, step } => {
-                let _ = apply_studio_action(
-                    &mut self.workspace,
-                    StudioAction::AudioToggleStep { track, step },
-                )?;
+                self.workspace.switch_mode(StudioMode::Audio);
+                self.audio_pattern_apply_undoable_edit(AudioPatternEdit::ToggleStep {
+                    track,
+                    step,
+                })?;
                 self.mode_status = format!("pad T{track}:S{step}");
             }
             ModeUiAction::AudioPublishWav => {
@@ -1062,11 +1392,16 @@ impl DesktopStudioApp {
                 let bytes = self.export_media_mp4(&mp4_path, 30)?;
                 self.mode_status = format!("MP4 exported ({bytes}B)");
             }
+            ModeUiAction::EdaBoard(action) => self.eda_board_action(action)?,
+            // A board opened from a file starts a new history.
+            ModeUiAction::EdaProject(command) if command.starts_with("eda_route") => {
+                self.with_eda_history(|app| app.eda_command(command))?;
+            }
             ModeUiAction::EdaProject(command) => {
                 self.eda_command(command)?;
             }
             ModeUiAction::EdaToggleLayer => {
-                self.workspace.interactive.eda.toggle_layer();
+                self.eda_apply_undoable_edit(EdaEdit::ToggleLayer)?;
                 self.mode_status = if self.workspace.interactive.eda.active_layer == 0 {
                     "EDA layer: TOP".to_string()
                 } else {
@@ -1074,15 +1409,8 @@ impl DesktopStudioApp {
                 };
             }
             ModeUiAction::EdaToggleCell { gx, gy } => {
-                if self.workspace.interactive.eda.toggle_trace(gx, gy) {
-                    let _ = capability_pipeline::execute_real_eda_drc(
-                        &mut self.workspace.interactive.eda,
-                    )?;
-                    self.workspace.interactive.eda.last_gerber_bytes = 0;
-                    self.mode_status = format!("trace ({gx},{gy})");
-                } else {
-                    return Err("Expected an editable board cell".into());
-                }
+                self.eda_apply_undoable_edit(EdaEdit::ToggleTrace { gx, gy })?;
+                self.mode_status = format!("trace ({gx},{gy})");
             }
             ModeUiAction::EdaRunDrc => {
                 let v =
@@ -1090,10 +1418,7 @@ impl DesktopStudioApp {
                 self.mode_status = format!("DRC: {v} violations (eda-pcb)");
             }
             ModeUiAction::EdaClearTraces => {
-                self.workspace.interactive.eda.clear_traces();
-                let _ =
-                    capability_pipeline::execute_real_eda_drc(&mut self.workspace.interactive.eda)?;
-                self.workspace.interactive.eda.last_gerber_bytes = 0;
+                self.eda_apply_undoable_edit(EdaEdit::ClearTraces)?;
                 self.mode_status = "EDA traces cleared".to_string();
             }
             ModeUiAction::EdaExportGerber => {
@@ -1122,12 +1447,12 @@ impl DesktopStudioApp {
                 self.mode_status = status;
             }
             ModeUiAction::SimCyclePreset => {
-                self.edit_simulation(|sim| sim.cycle_preset())?;
+                self.edit_simulation(SimEdit::CyclePreset)?;
                 self.mode_status = format!("sim: {}", self.workspace.interactive.sim.preset_name());
             }
             ModeUiAction::SimToggleFootprint => {
                 if self.workspace.interactive.sim.preset_idx == 1 {
-                    self.edit_simulation(|sim| sim.supported_strip = !sim.supported_strip)?;
+                    self.edit_simulation(SimEdit::ToggleSupportedStrip)?;
                     self.mode_status = if self.workspace.interactive.sim.supported_strip {
                         "Uniform load over middle quarter".into()
                     } else {
@@ -1149,12 +1474,12 @@ impl DesktopStudioApp {
                 };
             }
             ModeUiAction::SimAdjustLoad(delta) => {
-                self.edit_simulation(|sim| sim.adjust_load(delta))?;
+                self.edit_simulation(SimEdit::AdjustLoad(delta))?;
                 self.mode_status =
                     format!("load: {:.0} kN", self.workspace.interactive.sim.load_kn);
             }
             ModeUiAction::SimAdjustStiffness(delta) => {
-                self.edit_simulation(|sim| sim.adjust_stiffness(delta))?;
+                self.edit_simulation(SimEdit::AdjustStiffness(delta))?;
                 self.mode_status =
                     format!("E: {:.0} GPa", self.workspace.interactive.sim.stiffness_gpa);
             }
@@ -1181,7 +1506,9 @@ impl DesktopStudioApp {
             if let Err(message) = result {
                 let what = match action {
                     ModeUiAction::RunOnDocument => "Document run failed",
-                    ModeUiAction::RequestPath(_) => "File request failed",
+                    ModeUiAction::RequestPath(_) | ModeUiAction::RequestAuthoringPath(_) => {
+                        "File request failed"
+                    }
                     _ => "Jobs panel failed",
                 };
                 self.show_ui_error(what, &message);
@@ -1224,6 +1551,10 @@ impl DesktopStudioApp {
             }
             Err(message) if self.showing_eda() => {
                 self.mode_status = format!("Board error: {message}");
+                Ok(())
+            }
+            Err(message) if matches!(action, ModeUiAction::CadPart(_)) => {
+                self.mode_status = format!("Part error: {message}");
                 Ok(())
             }
             Err(message) if matches!(action, ModeUiAction::Motor(_)) => {
@@ -1341,7 +1672,10 @@ impl DesktopStudioApp {
         } else if self.showing_sim_suite() {
             sim_suite_panel::hit(x, y).map(ModeUiAction::SimSuite)
         } else if self.showing_motor() {
-            motor_panel::hit(x, y).map(ModeUiAction::Motor)
+            // The FILES button above the diagram stays in reach.
+            motor_panel::hit(x, y).map(ModeUiAction::Motor).or_else(|| {
+                hit_test_document_button(self.mode_ui_frame(), self.active_studio, x, y)
+            })
         } else {
             hit_test_mode_ui_in(self.mode_ui_frame(), self.active_studio, x, y, false).filter(
                 |act| {
@@ -1365,4 +1699,12 @@ impl DesktopStudioApp {
             Ok(false)
         }
     }
+}
+
+/// `prefix1`, `prefix2` and so on, whichever is not taken yet.
+fn unused_name(prefix: &str, taken: impl Fn(&str) -> bool) -> String {
+    (1..)
+        .map(|n| format!("{prefix}{n}"))
+        .find(|name| !taken(name))
+        .expect("names never run out")
 }
