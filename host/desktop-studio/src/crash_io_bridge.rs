@@ -1822,6 +1822,10 @@ fn stage_and_commit(
     files: &[(&str, &[u8])],
     cleanup: &mut StageCleanup,
 ) -> BridgeResult<()> {
+    #[cfg(test)]
+    if let Some((last, _)) = files.last() {
+        rollback_tests::before_writes(staging, last);
+    }
     for (file, bytes) in files {
         write_new_file(&staging.join(file), bytes, cleanup)?;
     }
@@ -2296,6 +2300,52 @@ mod rollback_tests {
     type Change = fn(&Path, &Path);
     thread_local! {
         static CHANGE: Cell<Option<Change>> = const { Cell::new(None) };
+    }
+
+    thread_local! {
+        static BLOCK_WRITE: Cell<bool> = const { Cell::new(false) };
+    }
+    pub(super) fn before_writes(stage: &Path, last: &str) {
+        if BLOCK_WRITE.replace(false) {
+            fs::write(stage.join(last), "independent").unwrap();
+        }
+    }
+
+    #[test]
+    fn occupied_final_staged_write_preserves_all_outputs_and_the_foreign_file() {
+        let root = Scratch(crate::scratch::create_dir(std::env::temp_dir(), "crash-io"));
+        let mut spec = CrashIoBridgeSpec::demo("sled");
+        let mut db = AssetDb::new();
+        let first = run_crash_io_bridge(&spec, &root.0, &mut db).unwrap();
+        let old = db.clone();
+        spec.steps += 1;
+        BLOCK_WRITE.set(true);
+        let failed = run_crash_io_bridge(&spec, &root.0, &mut db);
+        let error = failed
+            .err()
+            .expect("last staged write should fail")
+            .to_string();
+        assert!(!BLOCK_WRITE.get());
+        assert!(db.records().eq(old.records()));
+        for art in &first.artifacts {
+            assert!(
+                fs::read(&art.path).unwrap().as_slice()
+                    == old.get_by_uri(&art.uri).unwrap().payload.as_slice()
+            );
+        }
+        let final_name = &first.artifact("manifest").unwrap().file;
+        let other = fs::read_dir(&root.0)
+            .unwrap()
+            .map(Result::unwrap)
+            .map(|entry| entry.path())
+            .find(|path| path != &first.out_dir)
+            .expect("lost a file we did not create")
+            .join(final_name);
+        assert_eq!(fs::read(&other).unwrap(), b"independent");
+        assert!(error.contains(&other.display().to_string()), "{error}");
+        let retry = run_crash_io_bridge(&spec, &root.0, &mut db).unwrap();
+        assert_ne!(first.replay_text, retry.replay_text);
+        assert_eq!(fs::read(other).unwrap(), b"independent");
     }
 
     pub(super) fn before_last_install(stage: &Path, target: &Path) {
