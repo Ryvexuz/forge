@@ -36,9 +36,9 @@ use std::fmt;
 use std::fmt::Write as _;
 use std::fs::{self, File};
 use std::io::Write as _;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
-use crate::bridge_support::{BridgeSupportError, PlotCanvas, escape_json_str, validate_output_dir};
+use crate::bridge_support::{BridgeSupportError, PlotCanvas, escape_json_str};
 
 use asset_db::{AssetDb, AssetId, AssetKind, AssetRecord, sha256_hex};
 use audio_dsp::block::{Block, XorShift64};
@@ -844,12 +844,43 @@ fn validate_path_name(field: &str, name: &str) -> Result<(), AudioSpectralError>
 /// characters, parent-directory traversal (`..`), and any symlinked component
 /// along existing prefixes.
 fn validate_and_normalize_out_dir(out_dir: &Path) -> Result<PathBuf, AudioSpectralError> {
-    validate_output_dir(out_dir).map_err(|err| match err {
-        BridgeSupportError::InvalidPath(msg)
-        | BridgeSupportError::InvalidName(msg)
-        | BridgeSupportError::InvalidArgument(msg) => path_unsafe(msg),
-        BridgeSupportError::Io(msg) => AudioSpectralError::Io(msg),
-    })
+    let raw = out_dir.to_string_lossy();
+    if raw.is_empty() {
+        return Err(path_unsafe("out_dir must not be empty"));
+    }
+    if raw.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err(path_unsafe("out_dir contains control characters"));
+    }
+    let mut normalized = PathBuf::new();
+    for comp in out_dir.components() {
+        match comp {
+            Component::ParentDir => {
+                return Err(path_unsafe(format!(
+                    "out_dir {} must not contain '..'",
+                    out_dir.display()
+                )));
+            }
+            Component::CurDir => {
+                if normalized.as_os_str().is_empty() {
+                    normalized.push(comp);
+                }
+            }
+            other => normalized.push(other),
+        }
+    }
+    if normalized.as_os_str().is_empty() {
+        return Err(path_unsafe("out_dir resolved to an empty path"));
+    }
+    // Check every existing prefix with symlink_metadata (without trailing slashes).
+    let mut prefix = PathBuf::new();
+    for comp in normalized.components() {
+        prefix.push(comp);
+        if matches!(comp, Component::RootDir | Component::Prefix(_)) {
+            continue;
+        }
+        check_dir_not_symlink(&prefix)?;
+    }
+    Ok(normalized)
 }
 
 fn check_dir_not_symlink(path: &Path) -> Result<(), AudioSpectralError> {
