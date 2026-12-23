@@ -10,7 +10,9 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
+pub mod user_scene;
 mod wear_material;
+use user_scene::{MAX_USER_TRIANGLES, UserScene};
 pub use wear_material::add_wear_material;
 
 use asset_db::{
@@ -273,6 +275,24 @@ pub fn load_or_bake_aces_lut3d(
     Ok((lut, false))
 }
 
+/// Everything that differs between the built-in showcase and a project scene.
+struct SceneState {
+    rt_scene: RtScene,
+    scene_objects: Vec<LiveSceneObject>,
+    material_names: Vec<String>,
+    base_emissions: Vec<[f32; 3]>,
+    albedo_tex_id: u32,
+}
+
+/// The project scene on display, with the showcase kept for when it is closed.
+struct UserSceneSlot {
+    label: String,
+    focus: ([f32; 3], f32),
+    /// Where the project places each object, before viewport edits.
+    placed: Vec<[f32; 3]>,
+    showcase: SceneState,
+}
+
 /// Interactive Wave 3 GPU Path-Tracer + Hardware Ray-Query Picker + OCIO ACES 2.0 Engine.
 pub struct LiveViewportEngine {
     pub path_tracer: GpuPathTracer,
@@ -294,6 +314,8 @@ pub struct LiveViewportEngine {
     pub accum_h: u32,
     last_aov: ViewportAovMode,
     last_aces_enabled: bool,
+    user: Option<UserSceneSlot>,
+    user_stale: bool,
 }
 
 impl LiveViewportEngine {
@@ -303,48 +325,24 @@ impl LiveViewportEngine {
             gpu::shared_context().map_err(|e| format!("shared GpuContext init failed: {e}"))?;
         let mut path_tracer = GpuPathTracer::with_context(gpu_ctx.clone(), RayTracingBackend::Auto)
             .map_err(|e| format!("GpuPathTracer init failed: {e}"))?;
-        let mut ray_query = RayQueryService::with_context(gpu_ctx, RayTracingBackend::Auto)
+        let ray_query = RayQueryService::with_context(gpu_ctx, RayTracingBackend::Auto)
             .map_err(|e| format!("RayQueryService init failed: {e}"))?;
         let (aces_lut, aces_lut_cache_hit) = load_or_bake_aces_lut3d(derived_cache)?;
         let hdri = GpuHdriEnvMap::studio_softbox_dome(64, 32);
-
-        let ShowcaseSceneInit {
-            mut rt_scene,
-            objects: scene_objects,
-            material_names,
-            base_emissions,
-            albedo_tex_id,
-        } = build_studio_showcase_scene()?;
-
-        let meshes: Vec<Vec<GpuRtTriangle>> =
-            scene_objects.iter().map(|o| o.local_tris.clone()).collect();
-        let instances: Vec<RayQueryInstance> = scene_objects
-            .iter()
-            .enumerate()
-            .map(|(idx, obj)| RayQueryInstance {
-                mesh_id: obj.mesh_id,
-                transform: obj.transform.to_row_major_3x4(),
-                custom_index: idx as u32,
-                mask: 0xFF,
-            })
-            .collect();
-
-        ray_query
-            .upload_meshes_and_instances(&meshes, &instances)
-            .map_err(|e| format!("RayQueryService upload failed: {e}"))?;
-
-        rebuild_world_triangles(&scene_objects, &mut rt_scene)?;
         path_tracer
             .set_lut3d(Some(&aces_lut))
             .map_err(|e| format!("set_lut3d failed: {e}"))?;
         path_tracer
             .set_hdri_env(Some(&hdri))
             .map_err(|e| format!("set_hdri_env failed: {e}"))?;
-        path_tracer
-            .upload_scene(&mut rt_scene)
-            .map_err(|e| format!("GpuPathTracer upload_scene failed: {e}"))?;
 
-        let last_cold_build_ms = t_cold0.elapsed().as_secs_f64() * 1e3;
+        let SceneState {
+            rt_scene,
+            scene_objects,
+            material_names,
+            base_emissions,
+            albedo_tex_id,
+        } = build_studio_showcase_scene()?;
 
         let env = RtEnvironment {
             enabled: false,
@@ -355,7 +353,7 @@ impl LiveViewportEngine {
             ..RtEnvironment::default()
         };
 
-        Ok(Self {
+        let mut engine = Self {
             path_tracer,
             ray_query,
             rt_scene,
@@ -366,7 +364,7 @@ impl LiveViewportEngine {
             hdri,
             aces_lut,
             aces_lut_cache_hit,
-            last_cold_build_ms,
+            last_cold_build_ms: 0.0,
             last_tlas_refit_ms: 0.0,
             last_material_upload_ms: 0.0,
             albedo_tex_id,
@@ -375,7 +373,137 @@ impl LiveViewportEngine {
             accum_h: 0,
             last_aov: ViewportAovMode::Beauty,
             last_aces_enabled: true,
-        })
+            user: None,
+            user_stale: false,
+        };
+        engine.upload_active_scene()?;
+        engine.last_cold_build_ms = t_cold0.elapsed().as_secs_f64() * 1e3;
+        Ok(engine)
+    }
+
+    /// Uploads `scene_objects` as new meshes to the picker and the path tracer.
+    fn upload_active_scene(&mut self) -> Result<(), String> {
+        let meshes: Vec<Vec<GpuRtTriangle>> = self
+            .scene_objects
+            .iter()
+            .map(|o| o.local_tris.clone())
+            .collect();
+        self.ray_query
+            .upload_meshes_and_instances(&meshes, &query_instances(&self.scene_objects))
+            .map_err(|e| format!("RayQueryService upload failed: {e}"))?;
+        rebuild_world_triangles(&self.scene_objects, &mut self.rt_scene)?;
+        self.path_tracer
+            .upload_scene(&mut self.rt_scene)
+            .map_err(|e| format!("GpuPathTracer upload_scene failed: {e}"))
+    }
+
+    fn swap_scene(&mut self, other: &mut SceneState) {
+        std::mem::swap(&mut self.rt_scene, &mut other.rt_scene);
+        std::mem::swap(&mut self.scene_objects, &mut other.scene_objects);
+        std::mem::swap(&mut self.material_names, &mut other.material_names);
+        std::mem::swap(&mut self.base_emissions, &mut other.base_emissions);
+        std::mem::swap(&mut self.albedo_tex_id, &mut other.albedo_tex_id);
+    }
+
+    /// Swaps `next` in and uploads it, leaving the replaced scene in `next`.
+    /// When the upload fails, the previous scene stays active.
+    fn replace_scene(&mut self, next: &mut SceneState) -> Result<(), String> {
+        self.swap_scene(next);
+        let uploaded = self.upload_active_scene();
+        if uploaded.is_err() {
+            self.swap_scene(next);
+            let _ = self.upload_active_scene();
+        }
+        uploaded
+    }
+
+    /// Most triangles a project scene may have on this GPU.
+    #[must_use]
+    pub fn max_user_triangles(&self) -> usize {
+        let limits = &self.path_tracer.context().limits;
+        let bytes = u64::from(limits.max_storage_buffer_binding_size).min(limits.max_buffer_size);
+        let fit = bytes / std::mem::size_of::<GpuRtTriangle>() as u64;
+        usize::try_from(fit)
+            .unwrap_or(usize::MAX)
+            .min(MAX_USER_TRIANGLES)
+    }
+
+    /// Label of the project scene on display, or `None` for the showcase.
+    #[must_use]
+    pub fn user_scene_label(&self) -> Option<&str> {
+        self.user.as_ref().map(|user| user.label.as_str())
+    }
+
+    /// Center and radius of the project scene on display.
+    #[must_use]
+    pub fn user_scene_focus(&self) -> Option<([f32; 3], f32)> {
+        self.user.as_ref().map(|user| user.focus)
+    }
+
+    /// The project geometry changed, so the next frame must convert it again.
+    pub fn mark_user_scene_stale(&mut self) {
+        self.user_stale = true;
+    }
+
+    #[must_use]
+    pub fn needs_user_scene(&self) -> bool {
+        self.user.is_none() || self.user_stale
+    }
+
+    /// Displays `scene`. `keep_edits` carries the viewport's transform and material
+    /// edits over from the previous version of the same objects.
+    pub fn show_user_scene(&mut self, scene: UserScene, keep_edits: bool) -> Result<(), String> {
+        let (label, focus) = (scene.label.clone(), scene.focus());
+        let mut next = scene.into_state()?;
+        let placed: Vec<_> = next
+            .scene_objects
+            .iter()
+            .map(|o| o.transform.translation)
+            .collect();
+        if keep_edits && let Some(user) = &self.user {
+            for (index, object) in next.scene_objects.iter_mut().enumerate() {
+                let (Some(old), Some(was)) =
+                    (self.scene_objects.get(index), user.placed.get(index))
+                else {
+                    continue;
+                };
+                for (k, was) in was.iter().enumerate() {
+                    object.transform.translation[k] += old.transform.translation[k] - was;
+                }
+                object.transform.rotation_euler = old.transform.rotation_euler;
+                object.transform.scale = old.transform.scale;
+                // A material assigned from another document lives in the replaced atlas.
+                if old.transform.material_id as usize == index
+                    && let Some(&edited) = self.rt_scene.materials.get(index)
+                {
+                    next.rt_scene.materials[index] = edited.with_albedo_tex(next.albedo_tex_id);
+                    next.base_emissions[index] = self.base_emissions[index];
+                }
+            }
+        }
+        self.replace_scene(&mut next)?;
+        let showcase = self.user.take().map_or(next, |user| user.showcase);
+        self.user = Some(UserSceneSlot {
+            label,
+            focus,
+            placed,
+            showcase,
+        });
+        self.user_stale = false;
+        Ok(())
+    }
+
+    /// Returns to the showcase with its earlier edits. `false` when it was already shown.
+    pub fn show_showcase(&mut self) -> Result<bool, String> {
+        let Some(mut user) = self.user.take() else {
+            return Ok(false);
+        };
+        if let Err(e) = self.replace_scene(&mut user.showcase) {
+            self.user = Some(user);
+            return Err(e);
+        }
+        self.user_stale = false;
+        Ok(true)
     }
 
     #[must_use]
@@ -410,6 +538,13 @@ impl LiveViewportEngine {
         self.scene_objects
             .iter_mut()
             .find(|o| o.transform.object_id == object_id)
+    }
+
+    /// The object selected when nothing else is: the project's first, or GoldSphere.
+    #[must_use]
+    pub fn default_object_id(&self) -> Option<u64> {
+        let index = usize::from(self.user.is_none());
+        self.scene_objects.get(index).map(|o| o.transform.object_id)
     }
 
     /// Ray-picks an object in the viewport using shared `RayQueryService::batch_closest_hit`.
@@ -450,18 +585,7 @@ impl LiveViewportEngine {
     /// Incrementally updates `RayQueryService` TLAS instances (zero BLAS rebuild) and syncs
     /// transformed triangles to `GpuPathTracer` without regenerating source meshes.
     pub fn sync_object_transforms(&mut self) -> Result<(f64, f64), String> {
-        let instances: Vec<RayQueryInstance> = self
-            .scene_objects
-            .iter()
-            .enumerate()
-            .map(|(idx, obj)| RayQueryInstance {
-                mesh_id: obj.mesh_id,
-                transform: obj.transform.to_row_major_3x4(),
-                custom_index: idx as u32,
-                mask: 0xFF,
-            })
-            .collect();
-
+        let instances = query_instances(&self.scene_objects);
         let tlas_ms = self
             .ray_query
             .update_tlas_instances(&instances)
@@ -490,7 +614,8 @@ impl LiveViewportEngine {
         Ok(ms)
     }
 
-    /// Replaces the albedo texture in `rt_scene.texture_atlas` and re-uploads to GPU.
+    /// Replaces the showcase floor's albedo texture and re-uploads to GPU. While a project
+    /// scene is displayed, the texture waits with the showcase: that scene has its own colors.
     pub fn reload_albedo_texture_rgba8(
         &mut self,
         width: u32,
@@ -512,6 +637,14 @@ impl LiveViewportEngine {
                 rgba,
             )
             .map_err(|e| format!("reload_albedo_texture_rgba8 failed: {e}"))?;
+        if let Some(user) = &mut self.user {
+            user.showcase.rt_scene.texture_atlas = atlas;
+            user.showcase.albedo_tex_id = tex_id;
+            if let Some(floor_mat) = user.showcase.rt_scene.materials.get_mut(0) {
+                floor_mat.albedo_tex = tex_id;
+            }
+            return Ok(());
+        }
         self.rt_scene.texture_atlas = atlas;
         self.albedo_tex_id = tex_id;
         if let Some(floor_mat) = self.rt_scene.materials.get_mut(0) {
@@ -868,15 +1001,20 @@ fn linear_to_srgb_ch(c: f32) -> f32 {
     }
 }
 
-struct ShowcaseSceneInit {
-    rt_scene: RtScene,
-    objects: Vec<LiveSceneObject>,
-    material_names: Vec<String>,
-    base_emissions: Vec<[f32; 3]>,
-    albedo_tex_id: u32,
+fn query_instances(objects: &[LiveSceneObject]) -> Vec<RayQueryInstance> {
+    objects
+        .iter()
+        .enumerate()
+        .map(|(idx, obj)| RayQueryInstance {
+            mesh_id: obj.mesh_id,
+            transform: obj.transform.to_row_major_3x4(),
+            custom_index: idx as u32,
+            mask: 0xFF,
+        })
+        .collect()
 }
 
-fn build_studio_showcase_scene() -> Result<ShowcaseSceneInit, String> {
+fn build_studio_showcase_scene() -> Result<SceneState, String> {
     let mut scene = RtScene::new();
 
     // Procedural checker albedo texture (128x128 RGBA8 sRGB)
@@ -939,7 +1077,7 @@ fn build_studio_showcase_scene() -> Result<ShowcaseSceneInit, String> {
     ];
     let base_emissions: Vec<[f32; 3]> = scene.materials.iter().map(|m| m.emission).collect();
 
-    let objects = vec![
+    let scene_objects = vec![
         make_quad_object(
             1,
             "StudioFloor",
@@ -1001,9 +1139,9 @@ fn build_studio_showcase_scene() -> Result<ShowcaseSceneInit, String> {
         ),
     ];
 
-    Ok(ShowcaseSceneInit {
+    Ok(SceneState {
         rt_scene: scene,
-        objects,
+        scene_objects,
         material_names,
         base_emissions,
         albedo_tex_id: checker_tex,
@@ -1077,8 +1215,7 @@ fn build_live_object(
     let mut bmin = [f32::INFINITY; 3];
     let mut bmax = [f32::NEG_INFINITY; 3];
     for t in &local_tris {
-        let pts = [t.p0, add3(t.p0, t.e1), add3(t.p0, t.e2)];
-        for p in pts {
+        for p in user_scene::triangle_corners(t) {
             for k in 0..3 {
                 bmin[k] = bmin[k].min(p[k]);
                 bmax[k] = bmax[k].max(p[k]);
@@ -1242,9 +1379,9 @@ fn rebuilding_an_expanded_scene_replaces_only_the_direct_geometry() {
 #[test]
 fn background_snapshot_applies_pending_transform_and_light_without_touching_editor() {
     let mut live = build_studio_showcase_scene().unwrap();
-    rebuild_world_triangles(&live.objects, &mut live.rt_scene).unwrap();
+    rebuild_world_triangles(&live.scene_objects, &mut live.rt_scene).unwrap();
     let count = live.rt_scene.triangles.len();
-    let floor = live.objects[0].transform.material_id;
+    let floor = live.scene_objects[0].transform.material_id;
     let floor_min = |s: &RtScene| {
         s.triangles
             .iter()
@@ -1254,8 +1391,8 @@ fn background_snapshot_applies_pending_transform_and_light_without_touching_edit
             .unwrap()
     };
     let before = floor_min(&live.rt_scene);
-    live.objects[0].transform.translation[0] += 2.25;
-    live.objects.last_mut().unwrap().transform.translation[1] += 1.25;
+    live.scene_objects[0].transform.translation[0] += 2.25;
+    live.scene_objects.last_mut().unwrap().transform.translation[1] += 1.25;
     live.rt_scene.materials[1].roughness = 0.27;
     let mut inspector = ViewportInspectorState::default();
     inspector.mark_scene_transform_changed();
@@ -1263,7 +1400,7 @@ fn background_snapshot_applies_pending_transform_and_light_without_touching_edit
     inspector.lighting.light_intensity = 0.5;
     let scene = freeze_scene(
         &live.rt_scene,
-        &live.objects,
+        &live.scene_objects,
         &live.base_emissions,
         &inspector,
     )
