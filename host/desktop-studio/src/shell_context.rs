@@ -288,6 +288,9 @@ impl DesktopStudioApp {
     }
 
     pub(crate) fn provider_mode(&self, studio: StudioId) -> StudioMode {
+        // Startup reaches this before the first frame, and it is the only
+        // step there that does, so the saved theme and shortcuts load here.
+        self.queue_user_settings_attach();
         match studio {
             StudioId::ImageTexture if self.game_preview().is_some_and(GamePreview::enabled) => {
                 StudioMode::Engine
