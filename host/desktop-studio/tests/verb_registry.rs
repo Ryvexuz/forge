@@ -3,11 +3,12 @@ mod verb_registry;
 
 use std::collections::BTreeSet;
 
-use verb_registry::{PermissionScope, VERBS, VerbArea, find, in_area, validate_unique};
+use verb_registry::{PermissionScope, VERBS, VerbArea, find, help, in_area, validate_unique};
 
 /// Every name `run_script_text` dispatches, aliases included.
 const EXPECTED: &[&str] = &[
     "query",
+    "help",
     "switch_mode",
     "set_theme",
     "rebind_key",
@@ -53,6 +54,12 @@ const EXPECTED: &[&str] = &[
     "study_link_reload",
     "study_link_query",
     "study_link_close",
+    "cad_new",
+    "cad_dimensions",
+    "cad_edit",
+    "cad_undo",
+    "cad_redo",
+    "cad_close",
     "eda_route",
     "eda_layer",
     "eda_toggle",
@@ -63,6 +70,17 @@ const EXPECTED: &[&str] = &[
     "eda_export",
     "eda_verify",
     "eda_doc_new_reference",
+    "eda_doc_new",
+    "eda_doc_add_comp",
+    "eda_doc_add_net",
+    "eda_doc_connect_pin",
+    "eda_doc_place",
+    "eda_doc_move",
+    "eda_doc_translate",
+    "eda_doc_rotate",
+    "eda_doc_rotate_by",
+    "eda_doc_keepout",
+    "eda_doc_mounting_hole",
     "eda_doc_erc",
     "eda_doc_route",
     "eda_doc_drc",
@@ -85,8 +103,13 @@ const EXPECTED: &[&str] = &[
     "daw_close",
     "daw_add_take",
     "daw_add_midi",
+    "daw_import",
+    "daw_record",
+    "daw_track_gain",
+    "daw_track_mute",
     "daw_scan_plugins",
     "daw_bounce",
+    "daw_export",
     "daw_play_offline",
     "daw_play_live",
     "daw_save",
@@ -138,6 +161,11 @@ const EXPECTED: &[&str] = &[
     "math_graph_export",
     "math_graph_eval",
     "math_graph_save",
+    "image_import",
+    "image_import_undo",
+    "media_footage",
+    "media_bind",
+    "media_unbind",
     "media_deliver",
     "cad_sketch_cam",
     "dcc_character_bundle",
@@ -264,6 +292,66 @@ fn covers_the_iw_dispatch_tables() {
     }
 }
 
+/// The board commands `eda_authoring.rs` handles are all registered.
+#[test]
+fn covers_the_board_authoring_commands() {
+    let source = include_str!("../src/eda_authoring.rs");
+    let (_, body) = source
+        .split_once("fn try_handle_eda_doc_command(")
+        .expect("dispatcher");
+    let (body, _) = body.split_once("_ => None").expect("last arm");
+    let commands: Vec<_> = body
+        .split('"')
+        .skip(1)
+        .step_by(2)
+        .filter(|text| text.starts_with("eda_doc_"))
+        .collect();
+    assert_eq!(commands.len(), 11, "{commands:?}");
+    for command in commands {
+        assert_eq!(find(command).map(|s| s.area), Some(VerbArea::Eda));
+    }
+}
+
+#[test]
+fn help_lists_every_area_and_verb_and_describes_each() {
+    let areas = help(None).unwrap();
+    let mut names = BTreeSet::new();
+    for &area in VerbArea::ALL {
+        assert!(names.insert(area.name()), "{} is used twice", area.name());
+        assert_eq!(find(area.name()), None, "{} is also a verb", area.name());
+        let count = in_area(area).count();
+        assert!(
+            areas.contains(&format!("{} ({count})", area.name())),
+            "{areas}"
+        );
+        let verbs: Vec<_> = in_area(area).map(|s| s.name).collect();
+        assert_eq!(
+            help(Some(area.name())).unwrap(),
+            format!("{} verbs: {}", area.name(), verbs.join(", "))
+        );
+    }
+    for spec in VERBS {
+        let text = help(Some(spec.name)).unwrap();
+        assert!(!text.contains('\n'), "{text}");
+        for part in [
+            spec.usage,
+            spec.summary,
+            spec.area.name(),
+            spec.permission_scope.name(),
+        ] {
+            assert!(text.contains(part), "{text}");
+        }
+        for alias in spec.aliases {
+            assert_eq!(help(Some(alias)).unwrap(), text);
+            assert!(text.contains(alias), "{text}");
+        }
+    }
+    for topic in ["", "nope", "CAD", "query mode"] {
+        let error = help(Some(topic)).unwrap_err();
+        assert!(error.contains(&format!("'{topic}'")), "{error}");
+    }
+}
+
 #[test]
 fn entries_are_complete() {
     for spec in VERBS {
@@ -306,6 +394,16 @@ fn permission_scopes() {
         ("media_deliver", PermissionScope::WriteOutput),
         ("asset_gen_generate", PermissionScope::External),
         ("workflow_run", PermissionScope::RunWorkflow),
+        ("help", PermissionScope::ReadOnly),
+        ("cad_dimensions", PermissionScope::ReadOnly),
+        ("cad_edit", PermissionScope::MutateDocument),
+        ("eda_doc_place", PermissionScope::MutateDocument),
+        ("daw_import", PermissionScope::MutateDocument),
+        ("daw_export", PermissionScope::WriteOutput),
+        ("daw_record", PermissionScope::External),
+        ("image_import", PermissionScope::MutateDocument),
+        ("media_footage", PermissionScope::ReadOnly),
+        ("media_bind", PermissionScope::MutateDocument),
     ] {
         assert_eq!(
             find(name).map(|s| s.permission_scope),
