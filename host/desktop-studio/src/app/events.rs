@@ -530,7 +530,6 @@ impl DesktopStudioApp {
                 self.mode_status = "Hide model before packaging the level".into();
             }
             HostEvent::ToggleAdaptive
-            | HostEvent::TogglePathTraced
             | HostEvent::ToggleSculptMode
             | HostEvent::DeleteSelected
             | HostEvent::CyclePlacementTool
@@ -811,8 +810,10 @@ impl DesktopStudioApp {
                 }
             }
             HostEvent::TogglePathTraced => {
-                let next = self.viewport_inspector.quality_mode.next();
-                self.set_viewport_quality_mode(next)?;
+                let tracing = self.viewport_inspector.quality_mode.is_path_traced();
+                if let Err(message) = self.set_path_tracing(!tracing) {
+                    self.show_ui_error("Path tracing failed", &message);
+                }
             }
             HostEvent::CycleViewportAov => {
                 let next = self.viewport_inspector.aov_mode.next();
@@ -975,9 +976,7 @@ impl DesktopStudioApp {
             | HostEvent::OpenProject
             | HostEvent::NewProject => {}
             HostEvent::PackagePortableGame => {
-                let summary = self
-                    .export_portable_game_package(&resolve_scratch_file("studio_game_pkg"), None)?;
-                self.mode_status = summary;
+                self.package_game_from_ui()?;
             }
             HostEvent::PenPressure {
                 pressure,

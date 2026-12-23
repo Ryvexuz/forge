@@ -53,6 +53,8 @@ pub enum VerbArea {
     Workflow,
     /// Bridges run on the open live documents.
     Live,
+    /// The 3D viewport: its mesh, path tracing, lighting and materials.
+    Viewport,
 }
 
 impl VerbArea {
@@ -77,6 +79,7 @@ impl VerbArea {
         Self::Iw8Bridge,
         Self::Workflow,
         Self::Live,
+        Self::Viewport,
     ];
 
     /// The name `help` lists and accepts. No verb has the same name.
@@ -102,6 +105,7 @@ impl VerbArea {
             Self::Iw8Bridge => "iw8",
             Self::Workflow => "workflow",
             Self::Live => "live",
+            Self::Viewport => "viewport",
         }
     }
 }
@@ -259,6 +263,20 @@ pub const VERBS: &[VerbSpec] = &[
         "Build a level from a text brief",
         VerbArea::Shell,
         MutateDocument,
+    ),
+    verb(
+        "background_jobs",
+        "background_jobs <on|off>",
+        "Run mesh imports, MP4 exports, game packages and beam solves in the background",
+        VerbArea::Shell,
+        ViewState,
+    ),
+    verb(
+        "background_cancel",
+        "background_cancel <mesh|mp4|package|fem>",
+        "Cancel a background import, export or solve",
+        VerbArea::Shell,
+        ViewState,
     ),
     verb(
         "project_new",
@@ -922,6 +940,20 @@ pub const VERBS: &[VerbSpec] = &[
         "daw_load",
         "daw_load <path>",
         "Load a DAW song file",
+        VerbArea::Daw,
+        MutateDocument,
+    ),
+    verb(
+        "daw_undo",
+        "daw_undo",
+        "Undo the last take, clip or strip edit of the song",
+        VerbArea::Daw,
+        MutateDocument,
+    ),
+    verb(
+        "daw_redo",
+        "daw_redo",
+        "Redo the last undone edit of the song",
         VerbArea::Daw,
         MutateDocument,
     ),
@@ -1609,8 +1641,8 @@ pub const VERBS: &[VerbSpec] = &[
     ),
     verb(
         "geo_live_terrain",
-        "geo_live_terrain <name> <dem.tif>",
-        "Build game terrain from a GeoTIFF",
+        "geo_live_terrain <name> [dem.tif]",
+        "Build game terrain from the imported terrain or a GeoTIFF",
         VerbArea::Live,
         WriteOutput,
     ),
@@ -1655,6 +1687,55 @@ pub const VERBS: &[VerbSpec] = &[
         "Run a FEM study on the open CAD part",
         VerbArea::Live,
         WriteOutput,
+    ),
+    verb(
+        "sim_live_case",
+        "sim_live_case <name> [check_mesh]",
+        "Solve the open Sim beam, optionally on a finer mesh too",
+        VerbArea::Live,
+        WriteOutput,
+    ),
+    verb(
+        "sim_live_msh",
+        "sim_live_msh <name> <mesh.msh> <steel|aluminum|titanium> <unit=m|unit=mm|fix=side|side=fx:fy:fz>...",
+        "Run an elastic study on a Gmsh tetrahedral mesh",
+        VerbArea::Live,
+        WriteOutput,
+    ),
+    verb(
+        "viewport_mesh",
+        "viewport_mesh <mesh.obj|mesh.glb>",
+        "Import a mesh and show it in the 3D viewport",
+        VerbArea::Viewport,
+        MutateDocument,
+    ),
+    verb(
+        "viewport_path_trace",
+        "viewport_path_trace <on|off>",
+        "Path trace the project's mesh, hero or model, or return to the preview",
+        VerbArea::Viewport,
+        ViewState,
+    ),
+    verb(
+        "viewport_env",
+        "viewport_env <sky.exr>",
+        "Light the path traced viewport with a captured panorama",
+        VerbArea::Viewport,
+        ViewState,
+    ),
+    verb(
+        "viewport_env_clear",
+        "viewport_env_clear",
+        "Return to the default studio lighting",
+        VerbArea::Viewport,
+        ViewState,
+    ),
+    verb(
+        "viewport_material",
+        "viewport_material <image|lookdev|default>",
+        "Path trace the scene with the painted layers or the stage's lookdev material",
+        VerbArea::Viewport,
+        ViewState,
     ),
 ];
 
