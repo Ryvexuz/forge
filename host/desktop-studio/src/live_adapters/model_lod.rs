@@ -14,7 +14,6 @@ use crate::dcc_lod_bridge::{
 };
 
 /// Real triangle mesh extracted from a live model document in world space.
-#[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq)]
 pub struct LiveModelMesh {
     /// World-space vertex positions.
@@ -62,7 +61,6 @@ fn transform_point_f64(m: &[[f32; 4]; 4], p: [f32; 3]) -> Option<[f64; 3]> {
 }
 
 /// Extracts world-space positions and outward-wound triangles from a live [`ModelScene`].
-#[allow(dead_code)]
 pub fn extract_from_model_scene(model: &ModelScene) -> Result<LiveModelMesh, DccLodBridgeError> {
     extract_from_scene(&model.file().scene)
 }
@@ -70,7 +68,6 @@ pub fn extract_from_model_scene(model: &ModelScene) -> Result<LiveModelMesh, Dcc
 /// Extracts world-space positions and outward-wound triangles from all mesh-bearing nodes
 /// in a [`Scene`], preserving deterministic node order and flipping triangle winding for
 /// negative-determinant transforms.
-#[allow(dead_code)]
 pub fn extract_from_scene(scene: &Scene) -> Result<LiveModelMesh, DccLodBridgeError> {
     let world_matrices = scene.hierarchy.world_matrices().map_err(|e| {
         DccLodBridgeError::Geometry(format!("model hierarchy transform failure: {e:?}"))

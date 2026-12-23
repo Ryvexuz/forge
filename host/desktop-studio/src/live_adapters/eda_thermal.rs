@@ -1,4 +1,3 @@
-#![allow(dead_code)]
 //! Adapts the open EDA board document ([`EdaBoardDocument`]) to the
 //! thermal and enclosure bridge specification ([`EdaThermalBridgeSpec`]).
 //!
@@ -143,6 +142,7 @@ impl EdaThermalAdapterConfig {
     }
 
     /// Inserts or replaces the thermal input for `refdes`.
+    #[allow(dead_code)]
     pub fn with_component_load(
         mut self,
         refdes: impl Into<String>,
@@ -153,6 +153,7 @@ impl EdaThermalAdapterConfig {
     }
 
     /// Inserts or replaces the DC current (amperes) for `net_name`.
+    #[allow(dead_code)]
     pub fn with_net_current(mut self, net_name: impl Into<String>, current_a: f64) -> Self {
         self.net_currents_a.insert(net_name.into(), current_a);
         self
@@ -255,6 +256,7 @@ pub fn eda_thermal_spec_from_document(
 /// Convenience helper that maps `doc` to [`EdaThermalBridgeSpec`] and runs
 /// [`run_eda_cad_thermal_bridge`], writing artifacts to `out_dir/<name>/` and
 /// publishing them into `db`.
+#[allow(dead_code)]
 pub fn run_eda_thermal_on_document(
     doc: &EdaBoardDocument,
     config: &EdaThermalAdapterConfig,

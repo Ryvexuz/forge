@@ -19,7 +19,6 @@ use crate::studio_shell::{
 };
 
 /// Errors produced when adapting a live image document into the PBR texture bridge.
-#[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq)]
 pub enum PbrLayersAdapterError {
     /// The live document could not be extracted into a valid PBR layer stack.
@@ -62,7 +61,6 @@ impl From<PbrTextureBridgeError> for PbrLayersAdapterError {
 
 /// Configuration controlling how live [`ImageDocument`] layers are extracted into a
 /// [`PbrLayersBridgeSpec`].
-#[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq)]
 pub struct PbrLayerExtractConfig {
     /// Material name used for output paths and `AssetDb` URIs.
@@ -104,7 +102,6 @@ impl Default for PbrLayerExtractConfig {
     }
 }
 
-#[allow(dead_code)]
 impl PbrLayerExtractConfig {
     /// Creates an extraction config for `material_name` with standard defaults.
     #[must_use]
@@ -116,6 +113,7 @@ impl PbrLayerExtractConfig {
     }
 
     /// Assigns an explicit PBR channel to layer `index` (bottom = `0`).
+    #[allow(dead_code)]
     #[must_use]
     pub fn with_layer_channel(mut self, index: usize, channel: PbrLayerChannel) -> Self {
         self.channel_overrides.insert(index, channel);
@@ -134,7 +132,6 @@ fn matches_channel_token(lower: &str, token: &str) -> bool {
 ///
 /// Unrecognized layer names (such as `"Base"`, `"Paint"`, or `"Highlights"`) map to
 /// [`PbrLayerChannel::Material`].
-#[allow(dead_code)]
 #[must_use]
 pub fn infer_layer_channel(name: &str) -> PbrLayerChannel {
     let lower = name.trim().to_ascii_lowercase();
@@ -271,7 +268,6 @@ fn extract_layer_mask(mask: &Mask, width: usize, height: usize) -> Vec<f32> {
 
 /// Extracts all layers, masks, blend modes, visibility, opacity, and PBR channel assignments
 /// from a live [`ImageDocument`] into a validated [`PbrLayersBridgeSpec`].
-#[allow(dead_code)]
 pub fn extract_pbr_layers_spec(
     doc: &ImageDocument,
     config: &PbrLayerExtractConfig,
@@ -366,7 +362,6 @@ pub fn run_pbr_layers_from_document(
 }
 
 /// Adapts a 64x64 Habit [`TexturePaintCanvas`] into a validated [`PbrLayersBridgeSpec`].
-#[allow(dead_code)]
 pub fn extract_pbr_layers_spec_from_canvas(
     canvas: &TexturePaintCanvas,
     config: &PbrLayerExtractConfig,
@@ -377,7 +372,6 @@ pub fn extract_pbr_layers_spec_from_canvas(
 
 /// Extracts layers from the active Image Studio state: uses the multi-layer [`ImageDocument`]
 /// when active, or falls back to the 64x64 [`TexturePaintCanvas`].
-#[allow(dead_code)]
 pub fn extract_pbr_layers_spec_from_interactive(
     state: &StudioInteractiveState,
     config: &PbrLayerExtractConfig,

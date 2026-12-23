@@ -19,62 +19,37 @@ use live_link::level::{
     LevelBiome, LevelEntity, LevelEntityKind, PlayableLevel, SculptStamp, TerrainHeightfield,
 };
 
-#[allow(dead_code)]
 pub const WORLD_SIZE_M: f32 = 96.0;
-#[allow(dead_code)]
 pub const WORLD_HALF_COORD: f64 = 46.0;
-#[allow(dead_code)]
 pub const MIN_WORLD_Y: f64 = -20.0;
-#[allow(dead_code)]
 pub const MAX_WORLD_Y: f64 = 40.0;
 
-#[allow(dead_code)]
 pub const DEFAULT_NAV_COLS: usize = 32;
-#[allow(dead_code)]
 pub const DEFAULT_NAV_ROWS: usize = 32;
-#[allow(dead_code)]
 pub const DEFAULT_NAV_CELL_M: f64 = 3.0;
-#[allow(dead_code)]
 pub const DEFAULT_SIM_TICKS: usize = 60;
 
-#[allow(dead_code)]
 pub const MAX_BUNDLE_NAME_LEN: usize = 64;
-#[allow(dead_code)]
 pub const MAX_ENTITY_NAME_LEN: usize = 64;
-#[allow(dead_code)]
 pub const MIN_ENTITIES: usize = 2;
-#[allow(dead_code)]
 pub const MAX_ENTITIES: usize = 128;
-#[allow(dead_code)]
 pub const MIN_SIM_TICKS: usize = 1;
-#[allow(dead_code)]
 pub const MAX_SIM_TICKS: usize = 600;
-#[allow(dead_code)]
 pub const MIN_FIXED_DT: f32 = 1.0 / 240.0;
-#[allow(dead_code)]
 pub const MAX_FIXED_DT: f32 = 0.1;
-#[allow(dead_code)]
 pub const MIN_NAV_DIM: usize = 4;
-#[allow(dead_code)]
 pub const MAX_NAV_DIM: usize = 64;
-#[allow(dead_code)]
 pub const MIN_NAV_CELL_M: f64 = 0.5;
-#[allow(dead_code)]
 pub const MAX_NAV_CELL_M: f64 = 24.0;
-#[allow(dead_code)]
 pub const MAX_SCULPT_STAMPS: usize = 64;
-#[allow(dead_code)]
 pub const MAX_MASS_KG: f64 = 1.0e7;
-#[allow(dead_code)]
 pub const MAX_SPEED_MPS: f32 = 100.0;
-#[allow(dead_code)]
 pub const MAX_SCALE_ABS: f64 = 64.0;
 
 const SPAWN_POS_EPS: f32 = 1.0e-4;
 const TRS_ROUNDTRIP_EPS: f64 = 1.0e-6;
 
 /// Errors returned when adapting a [`PlayableLevel`] into an [`AdaptedGameBundle`].
-#[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LevelBundleError {
     BundleName(String),
@@ -105,7 +80,6 @@ impl fmt::Display for LevelBundleError {
 impl std::error::Error for LevelBundleError {}
 
 /// Optional per-entity hierarchy and physical metadata supplementing [`LevelEntity`].
-#[allow(dead_code)]
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct EntityMetadataOverride {
     pub parent_id: Option<u64>,
@@ -116,7 +90,6 @@ pub struct EntityMetadataOverride {
 }
 
 /// Optional height/slope thresholds for deriving blocked nav cells from a level heightfield.
-#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct TerrainBlockingConfig {
     pub max_walkable_height: f32,
@@ -133,7 +106,6 @@ impl Default for TerrainBlockingConfig {
 }
 
 /// Configuration for adapting a [`PlayableLevel`] into an [`AdaptedGameBundle`].
-#[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq)]
 pub struct LevelBundleOptions {
     pub bundle_name: String,
@@ -157,7 +129,6 @@ pub struct LevelBundleOptions {
     pub entity_metadata: BTreeMap<u64, EntityMetadataOverride>,
 }
 
-#[allow(dead_code)]
 impl LevelBundleOptions {
     pub fn new(bundle_name: impl Into<String>) -> Self {
         Self {
@@ -176,6 +147,7 @@ impl LevelBundleOptions {
         }
     }
 
+    #[allow(dead_code)]
     pub fn with_nav_grid(mut self, cols: usize, rows: usize, cell_m: f64) -> Self {
         self.nav_cols = cols;
         self.nav_rows = rows;
@@ -183,37 +155,44 @@ impl LevelBundleOptions {
         self
     }
 
+    #[allow(dead_code)]
     pub fn with_blocked_cells(mut self, cells: Vec<(usize, usize)>) -> Self {
         self.blocked_cells = cells;
         self
     }
 
+    #[allow(dead_code)]
     pub fn with_prop_cells(mut self, include: bool) -> Self {
         self.include_prop_cells = include;
         self
     }
 
+    #[allow(dead_code)]
     pub fn with_terrain_blocking(mut self, cfg: TerrainBlockingConfig) -> Self {
         self.terrain_blocking = Some(cfg);
         self
     }
 
+    #[allow(dead_code)]
     pub fn with_nav_goal(mut self, goal_xz: [f64; 2]) -> Self {
         self.nav_goal_xz = Some(goal_xz);
         self
     }
 
+    #[allow(dead_code)]
     pub fn with_sim(mut self, sim_ticks: usize, dt: f32) -> Self {
         self.sim_ticks = sim_ticks;
         self.dt = dt;
         self
     }
 
+    #[allow(dead_code)]
     pub fn with_input_frames(mut self, frames: Vec<InputState>) -> Self {
         self.input_frames = frames;
         self
     }
 
+    #[allow(dead_code)]
     pub fn with_parent_map(mut self, parents: BTreeMap<u64, Option<u64>>) -> Self {
         for (id, parent_id) in parents {
             self.entity_metadata.entry(id).or_default().parent_id = parent_id;
@@ -221,6 +200,7 @@ impl LevelBundleOptions {
         self
     }
 
+    #[allow(dead_code)]
     pub fn with_entity_metadata(mut self, metadata: BTreeMap<u64, EntityMetadataOverride>) -> Self {
         self.entity_metadata = metadata;
         self
@@ -228,7 +208,6 @@ impl LevelBundleOptions {
 }
 
 /// Deterministically ordered entity ready to map into `game_bundle_bridge::GameBundleEntitySpec`.
-#[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq)]
 pub struct AdaptedBundleEntity {
     pub source_id: u64,
@@ -251,7 +230,6 @@ pub struct AdaptedBundleEntity {
 }
 
 /// Standalone bundle specification adapted from a [`PlayableLevel`].
-#[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq)]
 pub struct AdaptedGameBundle {
     pub bundle_name: String,
@@ -285,7 +263,6 @@ impl AdaptedGameBundle {
 }
 
 /// Adapts a [`PlayableLevel`] into a validated, deterministically ordered [`AdaptedGameBundle`].
-#[allow(dead_code)]
 pub fn adapt_level_to_bundle(
     level: &PlayableLevel,
     options: &LevelBundleOptions,
@@ -740,7 +717,6 @@ pub fn adapt_level_and_editor(
 }
 
 /// Validates, deduplicates, and lexicographically sorts `(col, row)` blocked nav cells.
-#[allow(dead_code)]
 pub fn canonical_blocked_cells(
     blocked_cells: &[(usize, usize)],
     nav_cols: usize,
@@ -776,7 +752,6 @@ pub fn canonical_blocked_cells(
 
 /// Computes blocked nav cells from a [`TerrainHeightfield`] based on max walkable height and
 /// minimum walkable surface normal Y component.
-#[allow(dead_code)]
 pub fn terrain_blocked_cells(
     heightfield: &TerrainHeightfield,
     world_size: f32,
@@ -1111,7 +1086,6 @@ fn canonicalize_vec3(v: [f64; 3]) -> [f64; 3] {
 /// Converts an [`AdaptedGameBundle`] into a `GameBundleSpec` using caller-supplied paths for
 /// `GameBundleSpec` and `GameBundleEntitySpec`, avoiding `crate::` or `super::` imports inside
 /// this standalone adapter module.
-#[allow(unused_macros)]
 macro_rules! game_bundle_spec {
     ($adapted:expr, $spec_ty:path, $entity_ty:path) => {{
         type Spec = $spec_ty;
@@ -1148,5 +1122,4 @@ macro_rules! game_bundle_spec {
     }};
 }
 
-#[allow(unused_imports)]
 pub(crate) use game_bundle_spec;

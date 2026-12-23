@@ -20,7 +20,6 @@ use crate::nle_delivery_bridge::{
 };
 
 /// Delivery settings the workspace itself does not hold.
-#[allow(dead_code)] // Called once the delivery verb is wired.
 #[derive(Debug, Clone, PartialEq)]
 pub struct MediaDeliveryOptions {
     /// Delivery name; used for the output directory, file names and EDL title.
@@ -31,7 +30,6 @@ pub struct MediaDeliveryOptions {
     pub max_true_peak_dbtp: f64,
 }
 
-#[allow(dead_code)] // Called once the delivery verb is wired.
 impl MediaDeliveryOptions {
     /// EBU R 128 programme loudness: -23 LUFS under a -1 dBTP ceiling.
     pub fn ebu_r128(name: &str) -> Self {
@@ -44,14 +42,12 @@ impl MediaDeliveryOptions {
 }
 
 /// CMX 3600 reel name of a workspace asset.
-#[allow(dead_code)] // Called once the delivery verb is wired.
 pub fn reel_name(asset_id: u32) -> String {
     format!("{asset_id:08X}")
 }
 
 /// Delivers the workspace's current edit into `<out_dir>/<name>/` and `db`.
 /// The edit is unchanged; nothing is written or registered on error.
-#[allow(dead_code)] // Called once the delivery verb is wired.
 pub fn deliver_media_workspace<S: FrameSource + Clone + Send + 'static>(
     workspace: &mut MediaWorkspace<S>,
     options: &MediaDeliveryOptions,

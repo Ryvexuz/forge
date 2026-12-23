@@ -1,4 +1,3 @@
-#![allow(dead_code)]
 //! Runs bridges as background jobs against an isolated worker [`AssetDb`] and
 //! merges their records, dependencies and provenance on the main thread.
 //!
@@ -47,6 +46,7 @@ pub struct BridgeJobCommit<T> {
 impl<T> BridgeJobCommit<T> {
     /// Translates a worker-local [`AssetId`] to the corresponding committed
     /// [`AssetId`] in the target [`AssetDb`].
+    #[allow(dead_code)]
     #[must_use]
     pub fn remap_id(&self, worker_id: AssetId) -> Option<AssetId> {
         self.id_map.get(&worker_id).copied()
@@ -391,6 +391,7 @@ where
     E: fmt::Display + Send + 'static,
 {
     /// Spawns a bridge closure on `pool` against a fresh private [`AssetDb`].
+    #[allow(dead_code)]
     pub fn spawn<F>(
         pool: &mut BackgroundComputePool,
         label: impl Into<String>,
@@ -499,12 +500,14 @@ where
 
 impl<T, E> BridgeJob<T, E> {
     /// Returns the job identifier assigned by [`BackgroundComputePool`].
+    #[cfg_attr(test, allow(dead_code))]
     #[must_use]
     pub fn job_id(&self) -> u64 {
         self.job_id
     }
 
     /// Returns the human-readable job label.
+    #[allow(dead_code)]
     #[must_use]
     pub fn label(&self) -> &str {
         &self.label
@@ -525,6 +528,7 @@ impl<T, E> BridgeJob<T, E> {
     }
 
     /// Returns `true` after a commit or terminal poll has consumed this job.
+    #[allow(dead_code)]
     #[must_use]
     pub fn is_consumed(&self) -> bool {
         self.consumed
@@ -546,6 +550,7 @@ impl<T, E> BridgeJob<T, E> {
     /// for a worker slot.
     ///
     /// Returns `true` if the job was still active in `pool`.
+    #[allow(dead_code)]
     pub fn cancel_in_pool(&self, pool: &BackgroundComputePool) -> bool {
         self.cancel();
         pool.request_cancel(self.job_id)
@@ -555,6 +560,7 @@ impl<T, E> BridgeJob<T, E> {
     /// succeeded, failed, panicked or was cancelled. The hook runs on the thread
     /// that finished the job, before the pool reports the job as completed. It
     /// runs at once if the job has already finished.
+    #[cfg_attr(test, allow(dead_code))]
     pub fn on_finished(&self, hook: impl FnOnce() + Send + 'static) {
         if !self.consumed {
             let mut inner = self.shared.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -574,6 +580,7 @@ impl<T, E> BridgeJob<T, E> {
     ///   was not cancelled before commit.
     /// - Calling again after returning `Some(_)` fails closed with
     ///   `Some(Err(BridgeJobError::AlreadyConsumed))`.
+    #[allow(dead_code)]
     pub fn poll_commit(
         &mut self,
         target: &mut AssetDb,
@@ -619,6 +626,7 @@ impl<T, E> BridgeJob<T, E> {
     /// Blocks for at most `timeout` waiting for the worker to terminate, then
     /// commits on the main thread if finished or returns `None` if still
     /// running.
+    #[allow(dead_code)]
     pub fn wait_and_commit_timeout(
         &mut self,
         target: &mut AssetDb,
