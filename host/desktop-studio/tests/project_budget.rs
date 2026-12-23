@@ -245,6 +245,12 @@ fn quicksave_and_confirmed_overwrite_keep_the_same_graph_draft_as_explicit_save(
     let confirmed = root.join("confirmed.bssession");
     fs::write(&confirmed, b"foreign").unwrap();
     app.handle_event(HostEvent::SaveProjectAs).unwrap();
+    // The named-project prompt starts with the current path, including after F6.
+    assert_eq!(app.project_prompt().unwrap().1, quick.to_str().unwrap());
+    for _ in quick.to_str().unwrap().chars() {
+        app.handle_event(HostEvent::TextBackspace).unwrap();
+    }
+    assert_eq!(app.project_prompt().unwrap().1, "");
     for c in confirmed.to_str().unwrap().chars() {
         app.handle_event(HostEvent::TextChar(c)).unwrap();
     }
