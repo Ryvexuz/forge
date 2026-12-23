@@ -21,7 +21,7 @@ use crate::sculpt::{TERRAIN_WORLD_SIZE, sample_terrain_height};
 use crate::session::{
     ProceduralTextureGraph, StudioSessionData, fnv1a64, json_escape, verify_portable_game_package,
 };
-use crate::studio_shell::interactive::{AudioPatternState, TexturePaintCanvas};
+use crate::studio_shell::interactive::{AudioPatternState, EXPORTED_PNG, TexturePaintCanvas};
 use crate::viewport::STUDIO_ORDER;
 use crate::{
     DesktopStudioApp, VisBufferSceneSource, asset_gen, capability_pipeline, material_graph,
@@ -522,6 +522,7 @@ impl DesktopStudioApp {
     /// `export_manifest.json`. Falls back to the 8-entity demo course only when no authored scene
     /// geometry, entities, imported mesh, or CLI inputs are present, and records the fallback
     /// explicitly in `export_manifest.json`.
+    /// An active imported GLB is copied verbatim, including embedded extras and unseen nodes.
     pub fn export_portable_game_package(
         &mut self,
         out_dir: &Path,
@@ -531,7 +532,7 @@ impl DesktopStudioApp {
         let summary = inputs.build(out_dir, exe_override, &|_, _| Ok(()))?;
         self.record_package(&inputs);
         self.verify_invariants()?;
-        Ok(summary)
+        Ok(inputs.publication_status(summary))
     }
 
     /// Starts [`Self::export_portable_game_package`] in the background and
@@ -597,9 +598,37 @@ impl DesktopStudioApp {
             Ok(Box::new(move |app: &mut Self| {
                 let status = publish(&folder, summary)?;
                 app.record_package(&inputs);
-                Ok(status)
+                Ok(inputs.publication_status(status))
             }))
         })
+    }
+
+    /// Studio can reopen the packaged session to reproduce the scene and its
+    /// scalar sound and material controls. The player uses the rendered WAV,
+    /// PNG and mesh. Start with v1 defaults so CAD, Geo, playhead and pattern
+    /// editor state stay private, as do all project documents and graph sources.
+    fn capture_game_session(&self) -> Result<StudioSessionData, String> {
+        let mut settings =
+            StudioSessionData::from_text_in(session::SESSION_HEADER, Path::new("."))?;
+        settings.active_studio_idx = STUDIO_ORDER
+            .iter()
+            .position(|&s| s == self.active_studio)
+            .unwrap_or(0);
+        settings.biome = self.active_biome;
+        settings.sun_angle_idx = self.sun_angle_idx;
+        settings.audio_bpm = self.workspace.interactive.audio.bpm;
+        settings.audio_fx = self.workspace.interactive.audio.master_fx;
+        settings.nodegraph_blend = self.proc_graph.blend_factor();
+        settings.nodegraph_solid = self.proc_graph.solid_luma();
+        // Keep the existing validation of linked groups and unapplied edits.
+        // The editable material it produces must never enter PackageInputs.
+        settings.clone().attach_material(
+            &self.proc_graph,
+            &self.workspace.interactive.paint,
+            &self.workspace.context.doc.db,
+            &self.material_library_dir(),
+        )?;
+        Ok(settings)
     }
 
     /// Copies what a package contains. Fails if this project cannot be packaged.
@@ -616,23 +645,21 @@ impl DesktopStudioApp {
             return Err("editable models need model_save, game packaging is unsupported".into());
         }
         self.flush_pending_paint()?;
-        // Commits a canvas that was never committed, so that the session, the
-        // picture and the hero name the same source.
+        self.check_graph_edit()?;
+        // Commit a new canvas so the picture and the painted hero agree.
         self.workspace
             .interactive
             .paint
             .export_binding(&mut self.workspace.context.doc.db)?;
 
+        let hero = HeroSource::capture(self);
         let has_authored_scene = !self.placed_entities.is_empty()
             || !self.sculpt_stamps.is_empty()
             || self.loaded_heightfield.is_some()
             || self.authored_level_name.is_some()
-            || self.imported_glb_bytes.is_some()
-            || self.imported_mesh_source.is_some()
+            || !matches!(hero, HeroSource::Rig { .. })
             || self.imported_dag.is_some()
             || self.cli_level_input.is_some()
-            || self.cli_obj_input.is_some()
-            || self.cli_glb_input.is_some()
             || self.cli_session_input.is_some();
         let is_demo_fallback = !has_authored_scene;
         let level_name = self
@@ -654,31 +681,16 @@ impl DesktopStudioApp {
                 level.player_spawn = spawn.pos;
             }
         }
-        let hero = if let Some(glb) = &self.imported_glb_bytes {
-            HeroSource::Glb(glb.clone())
-        } else if let Some((name, mesh)) = &self.imported_mesh_source {
-            HeroSource::Mesh(name.clone(), mesh.clone())
-        } else {
-            HeroSource::Rig {
-                anim_phase: self.hero_anim_phase,
-            }
-        };
         let db = self.workspace.context.doc.db.clone();
         Ok(PackageInputs {
             has_authored_scene,
             is_demo_fallback,
             level,
             hero,
-            // A hidden editor may still contain unrelated, private source geometry.
-            session: self.capture_material_project()?,
+            session: self.capture_game_session()?,
             paint: self.workspace.interactive.paint.clone(),
             audio: self.workspace.interactive.audio.clone(),
-            has_imported_mesh: self.imported_glb_bytes.is_some()
-                || self.imported_mesh_source.is_some()
-                || self.imported_dag.is_some(),
             cli_level: self.cli_level_input.clone(),
-            cli_obj: self.cli_obj_input.clone(),
-            cli_glb: self.cli_glb_input.clone(),
             cli_session: self.cli_session_input.clone(),
             core_copies: self.workspace.context.core_copies,
             original_db: db.clone(),
@@ -756,12 +768,34 @@ const OLD_PACKAGE: &str = "old";
 
 /// The mesh of the package's hero.
 enum HeroSource {
-    /// An imported GLB, packaged as it is.
-    Glb(Vec<u8>),
+    /// An imported GLB and its name, packaged as it is.
+    Glb(String, Vec<u8>),
     /// An imported OBJ and its name.
     Mesh(String, SourceMesh),
     /// The built-in character with the painted picture.
     Rig { anim_phase: f32 },
+}
+
+impl HeroSource {
+    fn capture(app: &DesktopStudioApp) -> Self {
+        // Project files retain the last import even after switching back to
+        // terrain. Only a selected import belongs in either game manifest.
+        if app.imported_mesh_shown()
+            && let Some(info) = &app.imported_mesh
+        {
+            // Mesh names can come from a project saved on another platform.
+            let name = info.name.rsplit(['/', '\\']).next().unwrap_or_default();
+            if let Some(glb) = &app.imported_glb_bytes {
+                return Self::Glb(name.to_owned(), glb.clone());
+            }
+            if let Some((_, mesh)) = &app.imported_mesh_source {
+                return Self::Mesh(name.to_owned(), mesh.clone());
+            }
+        }
+        Self::Rig {
+            anim_phase: app.hero_anim_phase,
+        }
+    }
 }
 
 /// A copy of everything a game package contains, independent of the app.
@@ -773,19 +807,23 @@ struct PackageInputs {
     session: StudioSessionData,
     paint: TexturePaintCanvas,
     audio: AudioPatternState,
-    has_imported_mesh: bool,
     cli_level: Option<String>,
-    cli_obj: Option<String>,
-    cli_glb: Option<String>,
     cli_session: Option<String>,
     core_copies: usize,
     /// The project's assets when the package was started.
     original_db: AssetDb,
-    /// The same with the assets of the package, which the manifest lists.
+    /// Updated copy used to publish changes back to the editor after success.
     db: AssetDb,
 }
 
 impl PackageInputs {
+    fn publication_status(&self, mut status: String) -> String {
+        if matches!(self.hero, HeroSource::Glb(..)) {
+            status.push_str(" (original GLB copied with all embedded extras and unseen nodes)");
+        }
+        status
+    }
+
     /// Writes and verifies the package in `out_dir`. Returns its summary.
     fn build(
         &mut self,
@@ -937,7 +975,7 @@ impl PackageInputs {
     fn hero_glb(&mut self) -> Result<Vec<u8>, String> {
         let mut meta = std::collections::BTreeMap::new();
         let glb = match &self.hero {
-            HeroSource::Glb(glb) => {
+            HeroSource::Glb(_, glb) => {
                 meta.insert("format".into(), "glb_2_0_imported".into());
                 glb.clone()
             }
@@ -1055,21 +1093,38 @@ impl PackageInputs {
             "    \"has_heightfield\": {},",
             level.heightfield.is_some()
         );
-        let _ = writeln!(out, "    \"imported_mesh\": {},", self.has_imported_mesh);
+        let (obj, glb) = match &self.hero {
+            HeroSource::Glb(name, _) => (None, Some(name)),
+            HeroSource::Mesh(name, _) => (Some(name), None),
+            HeroSource::Rig { .. } => (None, None),
+        };
+        let _ = writeln!(
+            out,
+            "    \"imported_mesh\": {},",
+            obj.is_some() || glb.is_some()
+        );
         let _ = writeln!(
             out,
             "    \"paint_stroke_count\": {},",
             self.paint.stroke_count
         );
         out.push_str("    \"cli_inputs\": {\n");
-        let opt_json = |v: &Option<String>| match v {
+        let opt_json = |v: Option<&String>| match v {
             Some(s) => json_escape(s),
             None => "null".to_string(),
         };
-        let _ = writeln!(out, "      \"level\": {},", opt_json(&self.cli_level));
-        let _ = writeln!(out, "      \"obj\": {},", opt_json(&self.cli_obj));
-        let _ = writeln!(out, "      \"glb\": {},", opt_json(&self.cli_glb));
-        let _ = writeln!(out, "      \"session\": {}", opt_json(&self.cli_session));
+        let _ = writeln!(
+            out,
+            "      \"level\": {},",
+            opt_json(self.cli_level.as_ref())
+        );
+        let _ = writeln!(out, "      \"obj\": {},", opt_json(obj));
+        let _ = writeln!(out, "      \"glb\": {},", opt_json(glb));
+        let _ = writeln!(
+            out,
+            "      \"session\": {}",
+            opt_json(self.cli_session.as_ref())
+        );
         out.push_str("    },\n");
 
         out.push_str("    \"entities\": [\n");
@@ -1116,8 +1171,24 @@ impl PackageInputs {
         }
         out.push_str("  ],\n");
 
-        let mut db_records: Vec<_> = self.db.records().collect();
-        db_records.sort_by(|a, b| a.uri.cmp(&b.uri));
+        // Only these three outputs have package-owned database records.
+        // Even a private asset with identical bytes must keep its URI private.
+        let db_records: Vec<_> = [
+            ("audio://studio/pattern_stereo.wav", "assets/soundtrack.wav"),
+            ("dcc://hero/character_rig.glb", "assets/hero_character.glb"),
+            (EXPORTED_PNG, "assets/hero_albedo.png"),
+        ]
+        .into_iter()
+        .filter_map(|(uri, path)| {
+            let record = self.db.get_by_uri(uri)?;
+            manifest_entries
+                .iter()
+                .any(|(rel, _, bytes)| {
+                    *rel == path && record.payload.as_slice() == bytes.as_slice()
+                })
+                .then_some(record)
+        })
+        .collect();
         out.push_str("  \"asset_db_inventory\": [\n");
         for (idx, rec) in db_records.iter().enumerate() {
             let comma = if idx + 1 < db_records.len() { "," } else { "" };
