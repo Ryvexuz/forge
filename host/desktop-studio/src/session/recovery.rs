@@ -61,7 +61,7 @@ impl Recovery {
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or(Path::new("."));
         let prefix = format!("{}.recovery-", self.project.file_name()?.to_str()?);
-        let mut latest = None;
+        let mut candidates = Vec::new();
         for entry in fs::read_dir(parent).ok()? {
             let Ok(entry) = entry else { continue };
             let name = entry.file_name();
@@ -81,10 +81,17 @@ impl Recovery {
             if meta.is_file()
                 && let Ok(modified) = meta.modified()
             {
-                latest = latest.max(Some((modified, entry.path())));
+                candidates.push((modified, entry.path()));
             }
         }
-        latest.map(|(_, p)| p)
+        // Prefer the latest usable checkpoint. A torn write or a corrupt
+        // document in another slot must not hide the last good copy.
+        candidates.sort_unstable();
+        candidates
+            .into_iter()
+            .rev()
+            .map(|(_, path)| path)
+            .find(|path| validate_candidate(path).is_ok())
     }
 
     /// Input marks work pending. Coalesce a burst of edits but also flush
@@ -113,7 +120,9 @@ impl Recovery {
     /// mark the original, a model or a working graph as saved or assigned.
     pub fn checkpoint(&mut self, app: &DesktopStudioApp) -> Result<(), String> {
         crate::audio_mix::local(&self.project)?;
-        let data = snapshot(app)?;
+        // Use the same live document capture as Save, including pending
+        // drafts, without adopting the result as a saved project or model.
+        let data = app.capture_project_for_save()?;
         // The rest of the project is still worth a recovery copy.
         let omitted = app.omitted_mesh_notice(&data);
         if omitted != self.omitted_mesh {
@@ -178,35 +187,77 @@ impl Recovery {
     }
 }
 
-fn snapshot(app: &DesktopStudioApp) -> Result<StudioSessionData, String> {
-    let Some(draft) = &app.graph_draft else {
-        return app.capture_project();
-    };
-    let mut data = app.capture_session();
-    data.attach_material(
-        &app.proc_graph,
-        &app.workspace.interactive.paint,
-        &app.workspace.context.doc.db,
-        &app.material_library_dir(),
-    )?;
-    data.model = app
-        .model
-        .as_ref()
-        .map(|m| (app.model_visible, m.serialize()));
-    data.graph_draft = Some(
-        draft
-            .write()
-            .map_err(|e| format!("Recovery graph draft: {e}"))?,
-    );
-    // `capture_session` already carries the project's other studio documents.
-    app.attach_imported_mesh(&mut data);
-    Ok(data)
+/// Validate only the saved data, without installing a project, contacting
+/// providers or opening the user's referenced footage, rigs or stages.
+fn validate_candidate(path: &Path) -> Result<(), String> {
+    let text = storage::read(path)?;
+    let folder = path.parent().unwrap_or(Path::new("."));
+    let data = StudioSessionData::from_text_in(&text, folder)?;
+    // The legacy settings reader also accepts incomplete sets of fields.
+    // Our own writer always emits all settings, even for an empty project.
+    if data.to_text() != text {
+        return Err("incomplete recovery copy".into());
+    }
+    if let Some(body) = data.studio_doc(super::IMPORTED_MESH_DOC)
+        && let super::StoredMesh::Glb(bytes) = super::parse_imported_mesh(body)?.mesh
+    {
+        live_link::import_glb_mesh_bytes(&bytes)?;
+    }
+    crate::material_graph::prepare_math_graph(&data)?;
+    crate::asset_gen::studio::prepare_profiles(&data)?;
+    crate::project_docs::validate_embedded(data)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::studio_shell::StudioId;
+
+    #[test]
+    fn previous_chooses_the_newest_intact_copy_without_altering_other_slots() {
+        use std::time::SystemTime;
+        let dir = crate::scratch::create_dir(std::env::temp_dir(), "recovery-candidates");
+        let project = dir.join("edits.bssession");
+        let app = DesktopStudioApp::new_cpu_preview();
+        let recovery = Recovery::new(&project);
+        let older = recovery.slot(3);
+        let newer = recovery.slot(1);
+        let good = app.capture_project().unwrap();
+        good.save_to_path(&older).unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&older)
+            .unwrap()
+            .set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(1_600_000_000))
+            .unwrap();
+        good.save_to_path(&newer).unwrap();
+        assert_eq!(recovery.previous(), Some(newer.clone()));
+        let original = fs::read(&older).unwrap();
+        for bad in [b"invalid".as_slice(), &original[..original.len() / 2]] {
+            fs::write(&newer, bad).unwrap();
+            assert_eq!(recovery.previous(), Some(older.clone()));
+            assert_eq!(fs::read(&newer).unwrap(), bad);
+        }
+        // A correct outer digest does not guarantee a usable embedded document.
+        for key in [
+            crate::project_docs::eda_board::DOC_KEY,
+            crate::project_docs::cad_part::DOC_KEY,
+            crate::project_docs::media_ws::DOC_KEY,
+            crate::project_docs::dcc_stage::DOC_KEY,
+            crate::project_docs::artifact_index::DOC_KEY,
+            crate::asset_gen::PROFILES_STUDIO_DOC_KEY,
+            crate::session::IMPORTED_MESH_DOC,
+        ] {
+            let mut bad = good.clone();
+            bad.set_studio_doc(key, "corrupted".into()).unwrap();
+            bad.save_to_path(&newer).unwrap();
+            assert_eq!(recovery.previous(), Some(older.clone()), "{key}");
+        }
+        assert_eq!(fs::read(&older).unwrap(), original);
+        fs::write(&older, b"truncated").unwrap();
+        assert!(recovery.previous().is_none());
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn opening_an_untouched_paint_project_never_inserts_the_demo_stroke() {

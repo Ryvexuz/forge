@@ -200,6 +200,32 @@ pub fn dirty_digest(app: &DesktopStudioApp) -> Result<Option<[u8; 32]>, String> 
 /// Pure, fail-closed parse and full reconstruction of a `BSMEDIA 1` document.
 /// Does not mutate any application state.
 pub fn prepare(payload: &str) -> Result<PreparedMediaWs, String> {
+    let parsed = parse_document(payload)?;
+    let live_workspace = parsed
+        .snapshot
+        .map(|snapshot| LiveMedia::restore(&parsed.media, snapshot, &parsed.bound).map(Box::new))
+        .transpose()?;
+    Ok(PreparedMediaWs {
+        footage: media_import::State::restored(&parsed.media.clips, parsed.bound),
+        media: parsed.media,
+        timeline: parsed.timeline,
+        timeline_zoom: parsed.timeline_zoom,
+        timeline_scroll: parsed.timeline_scroll,
+        live_workspace,
+    })
+}
+
+/// Parsing a recovery candidate must not start the decoder or read bound files.
+pub(super) struct ParsedMediaWs {
+    media: MediaStudioState,
+    timeline: Timeline,
+    timeline_zoom: u64,
+    timeline_scroll: Time,
+    bound: BTreeMap<u32, Footage>,
+    snapshot: Option<LiveMediaSnapshot>,
+}
+
+pub(super) fn parse_document(payload: &str) -> Result<ParsedMediaWs, String> {
     if payload.len() > MAX_PAYLOAD_BYTES {
         return Err(format!(
             "media document exceeds {} byte limit",
@@ -279,11 +305,10 @@ pub fn prepare(payload: &str) -> Result<PreparedMediaWs, String> {
 
     let bound = parse_footage(&mut cursor, &seen_ids)?;
     let has_live = parse_bool_flag(take_kv(&mut cursor, "live_workspace=")?, "live_workspace")?;
-    let live_workspace = if has_live {
+    let snapshot = if has_live {
         let snapshot = parse_live_workspace(&mut cursor)?;
         validate_live_audio_budget(&media, snapshot.config)?;
-        let live = LiveMedia::restore(&media, snapshot, &bound)?;
-        Some(Box::new(live))
+        Some(snapshot)
     } else {
         None
     };
@@ -296,13 +321,13 @@ pub fn prepare(payload: &str) -> Result<PreparedMediaWs, String> {
         return Err("trailing data after media document end marker".into());
     }
 
-    Ok(PreparedMediaWs {
-        footage: media_import::State::restored(&media.clips, bound),
+    Ok(ParsedMediaWs {
         media,
         timeline,
         timeline_zoom,
         timeline_scroll,
-        live_workspace,
+        bound,
+        snapshot,
     })
 }
 

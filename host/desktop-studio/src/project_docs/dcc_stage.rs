@@ -123,6 +123,16 @@ pub fn capture(app: &crate::DesktopStudioApp) -> Result<Option<String>, String> 
 /// Rejects empty, oversized, malformed, truncated, duplicate-key, unknown-field, unknown-version,
 /// non-finite, out-of-bounds, or invariant-violating payloads with `Err(String)`.
 pub fn prepare(payload: &str) -> Result<PreparedDccStage, String> {
+    let (state, scrub_step_sec) = parse_state(payload)?;
+    let session = DccStageSession::from_state(state).map_err(|e| e.to_string())?;
+    Ok(PreparedDccStage {
+        session,
+        scrub_step_sec,
+    })
+}
+
+/// Validate the embedded stage without loading any of its external assets.
+pub(super) fn parse_state(payload: &str) -> Result<(DccStageState, f64), String> {
     if payload.is_empty() {
         return Err("DCC stage payload is empty".into());
     }
@@ -158,12 +168,7 @@ pub fn prepare(payload: &str) -> Result<PreparedDccStage, String> {
 
     let state =
         DccStageState::from_json_value(&JsonValue::Object(obj)).map_err(|e| e.to_string())?;
-    let session = DccStageSession::from_state(state).map_err(|e| e.to_string())?;
-
-    Ok(PreparedDccStage {
-        session,
-        scrub_step_sec,
-    })
+    Ok((state, scrub_step_sec))
 }
 
 /// Infallibly installs a validated [`PreparedDccStage`] into `app.workspace.interactive.dcc`.

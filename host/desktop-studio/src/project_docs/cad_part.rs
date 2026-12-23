@@ -891,7 +891,10 @@ fn encode_cad_part(
     Ok(encoded)
 }
 
-fn prepare_with_occt(payload: &str, allow_live_occt: bool) -> Result<PreparedCadPart, String> {
+pub(super) fn prepare_with_occt(
+    payload: &str,
+    allow_live_occt: bool,
+) -> Result<PreparedCadPart, String> {
     if payload.is_empty() {
         return Err("CAD project document payload is empty".into());
     }

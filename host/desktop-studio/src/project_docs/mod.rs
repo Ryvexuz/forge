@@ -122,6 +122,22 @@ fn update_doc(
     }
 }
 
+/// Check the embedded documents of a prospective recovery copy. Validate the
+/// three documents with external dependencies separately so merely listing
+/// recovery options never opens a linked file or starts the native CAD kernel.
+pub(crate) fn validate_embedded(mut data: StudioSessionData) -> Result<(), String> {
+    if let Some(payload) = data.remove_studio_doc(cad_part::DOC_KEY) {
+        cad_part::prepare_with_occt(&payload, false)?;
+    }
+    if let Some(payload) = data.remove_studio_doc(dcc_stage::DOC_KEY) {
+        dcc_stage::parse_state(&payload)?;
+    }
+    if let Some(payload) = data.remove_studio_doc(media_ws::DOC_KEY) {
+        media_ws::parse_document(&payload)?;
+    }
+    prepare_all(&data).map(drop)
+}
+
 /// Pure, fail-closed parse and validation of every managed studio document
 /// present in `data`. Performs zero mutation of [`DesktopStudioApp`].
 pub fn prepare_all(data: &StudioSessionData) -> Result<PreparedProjectDocs, String> {
