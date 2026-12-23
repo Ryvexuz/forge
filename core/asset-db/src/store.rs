@@ -180,7 +180,7 @@ pub(crate) fn load_db_from_dir(dir: &Path) -> Result<(AssetDb, String), AssetDbE
     let store = StoreDirs::open(dir, false)?;
     let manifest_path = dir.join(MANIFEST_FILE);
     let mut manifest_text = String::new();
-    open_regular(&manifest_path)?
+    open_store_file(&manifest_path, checked_metadata(&manifest_path)?, true)?
         .read_to_string(&mut manifest_text)
         .map_err(|e| io_err(&manifest_path, e))?;
 
@@ -654,16 +654,26 @@ fn check_unchanged(path: &Path, expected: Option<&Metadata>) -> Result<(), Asset
 }
 
 fn open_regular(path: &Path) -> Result<File, AssetDbError> {
-    let expected = checked_metadata(path)?;
+    open_store_file(path, checked_metadata(path)?, false)
+}
+
+fn open_store_file(path: &Path, expected: Metadata, manifest: bool) -> Result<File, AssetDbError> {
     if !expected.is_file() {
         return Err(io_err(path, io::Error::other("expected a regular file")));
     }
     let file = File::open(path).map_err(|e| io_err(path, e))?;
     let actual = file.metadata().map_err(|e| io_err(path, e))?;
-    if !actual.is_file() || !same_object(&expected, &actual) {
+    if !actual.is_file() {
         return Err(changed(path));
     }
-    Ok(file)
+    // An ordinary writer can atomically replace the manifest between the
+    // reader's stat and open. Accept the new handle only if the current entry
+    // still names that regular file. Blob names, in contrast, are immutable.
+    if same_object(&expected, &actual) || (manifest && same_object(&checked_metadata(path)?, &actual)) {
+        Ok(file)
+    } else {
+        Err(changed(path))
+    }
 }
 
 struct StoreDirs<'a> {
@@ -869,6 +879,22 @@ mod tests {
             .collect();
         names.sort();
         names
+    }
+
+    #[test]
+    fn reader_can_open_the_manifest_committed_after_its_initial_stat() {
+        let dir = TempStoreDir::new("concurrent_open");
+        let mut db = AssetDb::new();
+        db.save_to_dir(dir.path()).unwrap();
+        let path = dir.path().join(MANIFEST_FILE);
+        let previous = checked_metadata(&path).unwrap();
+        db.upsert("asset://new", crate::AssetKind::Generic, b"current".to_vec(), Default::default());
+        db.save_to_dir(dir.path()).unwrap();
+        let mut actual = Vec::new();
+        open_store_file(&path, previous, true).unwrap().read_to_end(&mut actual).unwrap();
+        assert_eq!(actual, fs::read(&path).unwrap());
+        let reopened = AssetDb::load_from_dir(dir.path()).unwrap();
+        assert_eq!(reopened.get_by_uri("asset://new").unwrap().payload.as_slice(), b"current");
     }
 
     #[test]
