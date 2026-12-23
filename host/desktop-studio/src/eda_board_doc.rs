@@ -8,10 +8,10 @@ use asset_db::sha256_hex;
 use eda_pcb::{
     ComponentMetadata, DesignRules, DrcReport, FabPackage, FabPackageOptions,
     FabPackageVerificationReport, FootprintPlacement, KeepoutZone, Layer, MountingHole, NetId,
-    Netlist, PadDef, PadLayers, PadShape, PcbBoard, PinDirection, PinRef, RouteSummary,
-    RouterOptions, Schematic, SchematicComponent, SchematicNet, SchematicPin, TraceSegment, Via,
-    compile_netlist, export_fab_package, parse_excellon, parse_gerber_rs274x, route_board, run_drc,
-    run_erc, verify_fab_package,
+    Netlist, NetlistEntry, PadDef, PadLayers, PadShape, PcbBoard, PinDirection, PinRef,
+    RouteSummary, RouterOptions, Schematic, SchematicComponent, SchematicNet, SchematicPin,
+    TraceSegment, Via, compile_netlist, export_fab_package, parse_excellon, parse_gerber_rs274x,
+    route_board, run_drc, run_erc, verify_fab_package,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -57,6 +57,20 @@ pub struct FabBundleVerification {
     pub fab_report: FabPackageVerificationReport,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ClearedRouting {
+    pub affected_nets: Vec<String>,
+    pub affected_net_ids: Vec<NetId>,
+    pub removed_traces: usize,
+    pub removed_vias: usize,
+}
+
+impl ClearedRouting {
+    pub fn had_cleared_copper(&self) -> bool {
+        self.removed_traces > 0 || self.removed_vias > 0
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct EdaBoardDocument {
     pub name: String,
@@ -78,6 +92,11 @@ impl EdaBoardDocument {
         if name.trim().is_empty() {
             return Err("board name cannot be empty".into());
         }
+        if name.contains('\0') {
+            return Err("board name cannot contain NUL bytes".into());
+        }
+        let width_mm = normalize_zero(width_mm);
+        let height_mm = normalize_zero(height_mm);
         let empty_netlist = Netlist {
             nets: Vec::new(),
             pin_to_net: BTreeMap::new(),
@@ -96,6 +115,266 @@ impl EdaBoardDocument {
             last_route_summary: None,
             last_drc_report: None,
         })
+    }
+
+    pub fn component(&self, refdes: &str) -> Option<&SchematicComponent> {
+        self.schematic
+            .components
+            .iter()
+            .find(|c| c.refdes == refdes)
+    }
+
+    pub fn net(&self, name: &str) -> Option<&SchematicNet> {
+        self.schematic.nets.iter().find(|n| n.name == name)
+    }
+
+    pub fn placement(&self, refdes: &str) -> Option<&FootprintPlacement> {
+        self.board.placements.iter().find(|p| p.refdes == refdes)
+    }
+
+    /// Returns all `NetId`s connected to any pin of `refdes`.
+    pub fn affected_net_ids_for_component(&self, refdes: &str) -> BTreeSet<NetId> {
+        let mut net_ids = BTreeSet::new();
+        for (pin_ref, &net_id) in &self.board.netlist.pin_to_net {
+            if pin_ref.refdes == refdes {
+                net_ids.insert(net_id);
+            }
+        }
+        for net in &self.board.netlist.nets {
+            if net.pins.iter().any(|p| p.refdes == refdes) {
+                net_ids.insert(net.id);
+            }
+        }
+        if self.board.netlist.nets.is_empty() {
+            for (idx, net) in self.schematic.nets.iter().enumerate() {
+                if net.pins.iter().any(|p| p.refdes == refdes)
+                    && let Ok(id) = u32::try_from(idx)
+                {
+                    net_ids.insert(NetId(id));
+                }
+            }
+        }
+        net_ids
+    }
+
+    /// Removes all trace segments and vias belonging to any net in `net_ids`,
+    /// preserving routing on all unaffected nets.
+    pub fn clear_routing_for_nets(&mut self, net_ids: &BTreeSet<NetId>) -> ClearedRouting {
+        if net_ids.is_empty() {
+            return ClearedRouting::default();
+        }
+        let affected_net_ids: Vec<NetId> = net_ids.iter().copied().collect();
+        let mut affected_nets = Vec::with_capacity(affected_net_ids.len());
+        for &id in &affected_net_ids {
+            if let Some(entry) = self.board.netlist.nets.iter().find(|n| n.id == id) {
+                affected_nets.push(entry.name.clone());
+            } else if let Some(net) = self.schematic.nets.get(id.0 as usize) {
+                affected_nets.push(net.name.clone());
+            }
+        }
+
+        let traces_before = self.board.traces.len();
+        self.board.traces.retain(|t| !net_ids.contains(&t.net_id));
+        let removed_traces = traces_before - self.board.traces.len();
+
+        let vias_before = self.board.vias.len();
+        self.board.vias.retain(|v| !net_ids.contains(&v.net_id));
+        let removed_vias = vias_before - self.board.vias.len();
+
+        if removed_traces > 0 || removed_vias > 0 {
+            self.last_route_summary = None;
+            self.last_drc_report = None;
+        }
+
+        ClearedRouting {
+            affected_nets,
+            affected_net_ids,
+            removed_traces,
+            removed_vias,
+        }
+    }
+
+    /// Validates that a placement's origin, orthogonal rotation, pad geometry,
+    /// and all resolved pad bounding boxes lie within `[0, width_mm] x [0, height_mm]`.
+    pub fn validate_placement_in_bounds(
+        &self,
+        placement: &FootprintPlacement,
+    ) -> Result<(), String> {
+        const BOUNDS_EPS: f64 = 1e-9;
+        if !placement.x_mm.is_finite() || !placement.y_mm.is_finite() {
+            return Err(format!(
+                "placement `{}` coordinates must be finite",
+                placement.refdes
+            ));
+        }
+        if placement.x_mm < -BOUNDS_EPS
+            || placement.x_mm > self.width_mm + BOUNDS_EPS
+            || placement.y_mm < -BOUNDS_EPS
+            || placement.y_mm > self.height_mm + BOUNDS_EPS
+        {
+            return Err(format!(
+                "placement `{}` origin ({:.3}, {:.3}) is outside board bounds (0..={:.3}, 0..={:.3})",
+                placement.refdes, placement.x_mm, placement.y_mm, self.width_mm, self.height_mm
+            ));
+        }
+        let quarter_turns = canonical_quarter_turns(placement.rotation_deg)?;
+        for pad in &placement.pads {
+            if !pad.rel_x_mm.is_finite() || !pad.rel_y_mm.is_finite() {
+                return Err(format!(
+                    "pad `{}.{}` offset must be finite",
+                    placement.refdes, pad.pin
+                ));
+            }
+            let (hx, hy) = pad_half_extents(pad.shape, quarter_turns).map_err(|e| {
+                format!("pad `{}.{}` invalid shape: {e}", placement.refdes, pad.pin)
+            })?;
+            if let Some(drill) = pad.drill_mm
+                && (!drill.is_finite() || drill <= 0.0)
+            {
+                return Err(format!(
+                    "pad `{}.{}` drill must be finite and > 0",
+                    placement.refdes, pad.pin
+                ));
+            }
+            let (dx, dy) = rotate_pad_offset(pad.rel_x_mm, pad.rel_y_mm, quarter_turns);
+            let cx = placement.x_mm + dx;
+            let cy = placement.y_mm + dy;
+            if !cx.is_finite() || !cy.is_finite() {
+                return Err(format!(
+                    "pad `{}.{}` resolved position is non-finite",
+                    placement.refdes, pad.pin
+                ));
+            }
+            if cx - hx < -BOUNDS_EPS
+                || cy - hy < -BOUNDS_EPS
+                || cx + hx > self.width_mm + BOUNDS_EPS
+                || cy + hy > self.height_mm + BOUNDS_EPS
+            {
+                return Err(format!(
+                    "pad `{}.{}` at ({:.3}, {:.3}) extends outside board bounds {:.3}x{:.3} mm",
+                    placement.refdes, pad.pin, cx, cy, self.width_mm, self.height_mm
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Validates that a keepout zone has finite ordered bounds inside the board outline.
+    pub fn validate_keepout_in_bounds(&self, keepout: &KeepoutZone) -> Result<(), String> {
+        if !keepout.min_x_mm.is_finite()
+            || !keepout.min_y_mm.is_finite()
+            || !keepout.max_x_mm.is_finite()
+            || !keepout.max_y_mm.is_finite()
+        {
+            return Err("keepout coordinates must be finite".into());
+        }
+        if keepout.min_x_mm >= keepout.max_x_mm || keepout.min_y_mm >= keepout.max_y_mm {
+            return Err("keepout zone must satisfy min_x < max_x and min_y < max_y".into());
+        }
+        if keepout.min_x_mm < 0.0
+            || keepout.min_y_mm < 0.0
+            || keepout.max_x_mm > self.width_mm
+            || keepout.max_y_mm > self.height_mm
+        {
+            return Err(format!(
+                "keepout ({:.3}, {:.3})..({:.3}, {:.3}) extends outside board bounds {:.3}x{:.3} mm",
+                keepout.min_x_mm,
+                keepout.min_y_mm,
+                keepout.max_x_mm,
+                keepout.max_y_mm,
+                self.width_mm,
+                self.height_mm
+            ));
+        }
+        Ok(())
+    }
+
+    /// Moves an existing placement to `(x_mm, y_mm)` atomically.
+    /// When the placement moves, stale routing (traces and vias) on all nets
+    /// connected to `refdes` is cleared while unaffected nets remain intact.
+    pub fn move_placement(
+        &mut self,
+        refdes: &str,
+        x_mm: f64,
+        y_mm: f64,
+    ) -> Result<ClearedRouting, String> {
+        let Some(idx) = self
+            .board
+            .placements
+            .iter()
+            .position(|p| p.refdes == refdes)
+        else {
+            return Err(format!("unknown placement `{refdes}`"));
+        };
+        let x_mm = normalize_zero(x_mm);
+        let y_mm = normalize_zero(y_mm);
+        let mut candidate = self.board.placements[idx].clone();
+        let moved = (candidate.x_mm - x_mm).abs() > 1e-12 || (candidate.y_mm - y_mm).abs() > 1e-12;
+        candidate.x_mm = x_mm;
+        candidate.y_mm = y_mm;
+        self.validate_placement_in_bounds(&candidate)?;
+
+        self.board.placements[idx] = candidate;
+        if moved {
+            let affected = self.affected_net_ids_for_component(refdes);
+            let cleared = self.clear_routing_for_nets(&affected);
+            self.last_route_summary = None;
+            self.last_drc_report = None;
+            Ok(cleared)
+        } else {
+            Ok(ClearedRouting::default())
+        }
+    }
+
+    /// Sets an existing placement's orthogonal rotation (`0`, `90`, `180`, or `270` deg)
+    /// atomically. When the rotation changes, stale routing on all nets connected to
+    /// `refdes` is cleared while unaffected nets remain intact.
+    pub fn rotate_placement(
+        &mut self,
+        refdes: &str,
+        rotation_deg: f64,
+    ) -> Result<ClearedRouting, String> {
+        let Some(idx) = self
+            .board
+            .placements
+            .iter()
+            .position(|p| p.refdes == refdes)
+        else {
+            return Err(format!("unknown placement `{refdes}`"));
+        };
+        let new_q = canonical_quarter_turns(rotation_deg)?;
+        let old_q = canonical_quarter_turns(self.board.placements[idx].rotation_deg)?;
+        let canonical_deg = quarter_turns_to_deg(new_q);
+        let mut candidate = self.board.placements[idx].clone();
+        candidate.rotation_deg = canonical_deg;
+        self.validate_placement_in_bounds(&candidate)?;
+
+        self.board.placements[idx] = candidate;
+        if old_q != new_q {
+            let affected = self.affected_net_ids_for_component(refdes);
+            let cleared = self.clear_routing_for_nets(&affected);
+            self.last_route_summary = None;
+            self.last_drc_report = None;
+            Ok(cleared)
+        } else {
+            Ok(ClearedRouting::default())
+        }
+    }
+
+    /// Rotates an existing placement by `delta_deg` (must be a finite multiple of 90 deg),
+    /// normalizing into `{0, 90, 180, 270}` and clearing stale routing on affected nets.
+    pub fn rotate_placement_by(
+        &mut self,
+        refdes: &str,
+        delta_deg: f64,
+    ) -> Result<ClearedRouting, String> {
+        let Some(pl) = self.placement(refdes) else {
+            return Err(format!("unknown placement `{refdes}`"));
+        };
+        let old_q = canonical_quarter_turns(pl.rotation_deg)?;
+        let delta_q = canonical_delta_quarter_turns(delta_deg)?;
+        let new_q = (i64::from(old_q) + delta_q).rem_euclid(4) as u8;
+        self.rotate_placement(refdes, quarter_turns_to_deg(new_q))
     }
 
     pub fn add_component(&mut self, comp: SchematicComponent) -> Result<(), String> {
@@ -122,6 +401,7 @@ impl EdaBoardDocument {
             }
             Err(e) => {
                 self.last_erc_passed = Some(false);
+                self.last_drc_report = None;
                 Err(e.to_string())
             }
         }
@@ -130,12 +410,44 @@ impl EdaBoardDocument {
     pub fn compile_netlist(&mut self) -> Result<Netlist, String> {
         let netlist = compile_netlist(&self.schematic).map_err(|e| {
             self.last_erc_passed = Some(false);
+            self.last_drc_report = None;
             e.to_string()
         })?;
         self.last_erc_passed = Some(true);
         self.board.netlist = netlist.clone();
         self.board.attach_schematic_metadata(&self.schematic);
         Ok(netlist)
+    }
+
+    /// Synchronizes `self.board.netlist` from `self.schematic` using one consistent rule
+    /// across both authoring edits and `.bspcb2` decoding:
+    /// - Empty schematic nets => empty board netlist, `last_erc_passed = None`.
+    /// - ERC-passing schematic => compiled netlist, `last_erc_passed = Some(true)`.
+    /// - ERC-failing schematic => structural netlist built with the exact same `NetId(idx)`
+    ///   indexing as `compile_netlist` so existing copper net IDs stay valid across edits
+    ///   and save/reopen, with `last_erc_passed = Some(false)`.
+    pub(crate) fn sync_netlist_from_schematic(&mut self) -> Result<(), String> {
+        if self.schematic.nets.is_empty() {
+            self.board.netlist = Netlist {
+                nets: Vec::new(),
+                pin_to_net: BTreeMap::new(),
+            };
+            self.last_erc_passed = None;
+            return Ok(());
+        }
+
+        match compile_netlist(&self.schematic) {
+            Ok(netlist) => {
+                self.board.netlist = netlist;
+                self.last_erc_passed = Some(true);
+                Ok(())
+            }
+            Err(_) => {
+                self.board.netlist = build_structural_netlist(&self.schematic)?;
+                self.last_erc_passed = Some(false);
+                Ok(())
+            }
+        }
     }
 
     pub fn add_placement(&mut self, placement: FootprintPlacement) -> Result<(), String> {
@@ -172,6 +484,17 @@ impl EdaBoardDocument {
     }
 
     pub fn run_drc(&mut self) -> Result<DrcReport, String> {
+        if self.schematic.components.is_empty() && self.schematic.nets.is_empty() {
+            self.board.netlist = Netlist {
+                nets: Vec::new(),
+                pin_to_net: BTreeMap::new(),
+            };
+        } else if let Err(erc_err) = self.compile_netlist() {
+            let _ = self.sync_netlist_from_schematic();
+            self.last_erc_passed = Some(false);
+            self.last_drc_report = None;
+            return Err(format!("DRC blocked: schematic ERC failed: {erc_err}"));
+        }
         let report = run_drc(&self.board, &self.rules).map_err(err_str)?;
         self.last_drc_report = Some(report.clone());
         Ok(report)
@@ -745,14 +1068,7 @@ impl EdaBoardDocument {
                 doc.schematic.add_net(net).map_err(err_str)?;
             }
         }
-        if !doc.schematic.components.is_empty() && !doc.schematic.nets.is_empty() {
-            if let Ok(netlist) = compile_netlist(&doc.schematic) {
-                doc.board.netlist = netlist;
-                doc.last_erc_passed = Some(true);
-            } else {
-                doc.last_erc_passed = Some(false);
-            }
-        }
+        doc.sync_netlist_from_schematic()?;
         doc.board.component_metadata = cmeta;
         for refdes in place_order {
             if let Some(pl) = placements.remove(&refdes) {
@@ -767,6 +1083,7 @@ impl EdaBoardDocument {
         }
         doc.board.traces = traces;
         doc.board.vias = vias;
+        doc.board.resolved_pads().map_err(err_str)?;
 
         if doc.encode_bspcb2()? != text {
             return Err("Board .bspcb2 canonical encoding mismatch".into());
@@ -1319,6 +1636,52 @@ pub fn verify_fab_bundle(dir: &Path) -> Result<FabBundleVerification, String> {
     })
 }
 
+fn build_structural_netlist(schematic: &Schematic) -> Result<Netlist, String> {
+    let mut nets = Vec::with_capacity(schematic.nets.len());
+    let mut pin_to_net = BTreeMap::new();
+    let mut seen_names = BTreeSet::new();
+
+    for (idx, net) in schematic.nets.iter().enumerate() {
+        if net.name.trim().is_empty() {
+            return Err("net has empty name".into());
+        }
+        if !seen_names.insert(net.name.as_str()) {
+            return Err(format!("duplicate net `{}`", net.name));
+        }
+        let id = u32::try_from(idx)
+            .map(NetId)
+            .map_err(|_| "net count exceeds u32 NetId capacity".to_string())?;
+        // PcbBoard::validate_net_ownership requires >= 2 pins per netlist entry;
+        // preserve NetId(idx) for all valid >= 2-pin nets while skipping incomplete
+        // single-pin draft nets.
+        if net.pins.len() < 2 {
+            continue;
+        }
+        let mut seen_in_net = BTreeSet::new();
+        for pr in &net.pins {
+            if !seen_in_net.insert(pr) {
+                return Err(format!(
+                    "net `{}` lists pin `{}.{}` more than once",
+                    net.name, pr.refdes, pr.pin
+                ));
+            }
+            if pin_to_net.insert(pr.clone(), id).is_some() {
+                return Err(format!(
+                    "pin `{}.{}` belongs to multiple nets",
+                    pr.refdes, pr.pin
+                ));
+            }
+        }
+        nets.push(NetlistEntry {
+            id,
+            name: net.name.clone(),
+            pins: net.pins.clone(),
+        });
+    }
+
+    Ok(Netlist { nets, pin_to_net })
+}
+
 fn th_pad(pin: &str, rel_x_mm: f64, rel_y_mm: f64, diam_mm: f64, drill_mm: f64) -> PadDef {
     PadDef {
         pin: pin.to_string(),
@@ -1383,6 +1746,94 @@ fn read_regular_file(path: &Path, max_bytes: u64) -> Result<String, String> {
         .read_to_string(&mut text)
         .map_err(err_str)?;
     Ok(text)
+}
+
+fn normalize_zero(v: f64) -> f64 {
+    if v == 0.0 { 0.0 } else { v }
+}
+
+pub(crate) fn canonical_quarter_turns(rotation_deg: f64) -> Result<u8, String> {
+    if !rotation_deg.is_finite() {
+        return Err("placement rotation_deg must be finite".into());
+    }
+    const TOL: f64 = 1e-9;
+    if (rotation_deg - 0.0).abs() <= TOL {
+        Ok(0)
+    } else if (rotation_deg - 90.0).abs() <= TOL {
+        Ok(1)
+    } else if (rotation_deg - 180.0).abs() <= TOL {
+        Ok(2)
+    } else if (rotation_deg - 270.0).abs() <= TOL {
+        Ok(3)
+    } else {
+        Err(format!(
+            "rotation_deg must be one of {{0, 90, 180, 270}}, got {rotation_deg}"
+        ))
+    }
+}
+
+pub(crate) fn canonical_delta_quarter_turns(delta_deg: f64) -> Result<i64, String> {
+    if !delta_deg.is_finite() {
+        return Err("rotation delta_deg must be finite".into());
+    }
+    let scaled = delta_deg / 90.0;
+    let rounded = scaled.round();
+    if rounded.abs() > 1e9 || (delta_deg - rounded * 90.0).abs() > 1e-9 {
+        return Err(format!(
+            "rotation delta_deg must be a multiple of 90 degrees, got {delta_deg}"
+        ));
+    }
+    Ok(rounded as i64)
+}
+
+pub(crate) fn quarter_turns_to_deg(quarter_turns: u8) -> f64 {
+    match quarter_turns % 4 {
+        0 => 0.0,
+        1 => 90.0,
+        2 => 180.0,
+        _ => 270.0,
+    }
+}
+
+fn rotate_pad_offset(rx: f64, ry: f64, quarter_turns: u8) -> (f64, f64) {
+    match quarter_turns % 4 {
+        0 => (rx, ry),
+        1 => (-ry, rx),
+        2 => (-rx, -ry),
+        _ => (ry, -rx),
+    }
+}
+
+fn pad_half_extents(shape: PadShape, quarter_turns: u8) -> Result<(f64, f64), String> {
+    match shape {
+        PadShape::Circle { diameter_mm } => {
+            if !diameter_mm.is_finite() || diameter_mm <= 0.0 {
+                return Err(format!("diameter_mm must be > 0, got {diameter_mm}"));
+            }
+            let r = diameter_mm * 0.5;
+            Ok((r, r))
+        }
+        PadShape::Rect {
+            width_mm,
+            height_mm,
+        }
+        | PadShape::Oblong {
+            width_mm,
+            height_mm,
+        } => {
+            if !width_mm.is_finite() || width_mm <= 0.0 {
+                return Err(format!("width_mm must be > 0, got {width_mm}"));
+            }
+            if !height_mm.is_finite() || height_mm <= 0.0 {
+                return Err(format!("height_mm must be > 0, got {height_mm}"));
+            }
+            if quarter_turns % 2 == 1 {
+                Ok((height_mm * 0.5, width_mm * 0.5))
+            } else {
+                Ok((width_mm * 0.5, height_mm * 0.5))
+            }
+        }
+    }
 }
 
 fn fmt_f64(v: f64) -> Result<String, String> {
