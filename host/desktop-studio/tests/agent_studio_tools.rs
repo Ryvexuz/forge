@@ -669,6 +669,184 @@ fn a_server_process_writes_only_under_out() {
     }
 }
 
+fn help(c: &mut Client, topic: &[&str]) -> String {
+    reply_text(&c.verb("help", topic).unwrap())
+}
+
+/// Every verb `help` shows, gathered area by area, plus the area overview it came from.
+fn shown(c: &mut Client) -> BTreeSet<String> {
+    let overview = help(c, &[]);
+    let areas = overview
+        .strip_prefix("areas: ")
+        .and_then(|rest| rest.split_once(';'))
+        .unwrap()
+        .0;
+    let mut found = BTreeSet::new();
+    for area in areas.split(", ") {
+        let (name, count) = area.split_once(" (").unwrap();
+        let listed = help(c, &[name]);
+        let verbs: Vec<&str> = listed
+            .split_once(" verbs: ")
+            .unwrap()
+            .1
+            .split(", ")
+            .collect();
+        assert_eq!(format!("{})", verbs.len()), count, "{name}");
+        found.extend(verbs.into_iter().map(str::to_owned));
+    }
+    found
+}
+
+/// The registry's verbs in these scopes. Of the verbs that run other verbs, agents reach
+/// only `workflow_run`.
+fn registry_verbs(scopes: &[VerbScope]) -> BTreeSet<String> {
+    VERBS
+        .iter()
+        .filter(|spec| scopes.contains(&spec.permission_scope))
+        .filter(|spec| {
+            spec.permission_scope != VerbScope::RunWorkflow || spec.name == "workflow_run"
+        })
+        .map(|spec| spec.name.to_owned())
+        .collect()
+}
+
+const EDITS: [VerbScope; 5] = [
+    VerbScope::ReadOnly,
+    VerbScope::ViewState,
+    VerbScope::MutateDocument,
+    VerbScope::WriteOutput,
+    VerbScope::RunWorkflow,
+];
+
+#[test]
+fn help_shows_only_what_the_session_may_run() {
+    let dir = Scratch::new("help");
+    let read = [VerbScope::ReadOnly];
+    let external = [VerbScope::ReadOnly, VerbScope::External];
+    let all: Vec<VerbScope> = EDITS.into_iter().chain([VerbScope::External]).collect();
+    let both = [PermissionScope::SceneMutate, PermissionScope::Destructive];
+    let cases: [(Option<PathBuf>, &[PermissionScope], &[VerbScope]); 6] = [
+        (None, &[], &read),
+        (Some(dir.out()), &[PermissionScope::Compute], &read),
+        (Some(dir.out()), MUTATE, &EDITS),
+        (Some(dir.out()), &[PermissionScope::Destructive], &external),
+        (Some(dir.out()), &both, &all),
+        // Without --out only read-only verbs run, whatever is granted.
+        (None, &both, &read),
+    ];
+    for (out, scopes, covered) in cases {
+        let mut c = Client::new(out, scopes);
+        let expected = registry_verbs(covered);
+        assert_eq!(shown(&mut c), expected, "{scopes:?}");
+        for spec in VERBS {
+            for name in std::iter::once(&spec.name).chain(spec.aliases) {
+                let reply = c.verb("help", &[name]);
+                // An area of the same name is answered first.
+                if let Ok(reply) = &reply
+                    && reply_text(reply).starts_with(&format!("{name} verbs: "))
+                {
+                    continue;
+                }
+                if expected.contains(spec.name) {
+                    let text = reply_text(&reply.unwrap());
+                    assert!(text.starts_with(spec.usage), "{name}: {text}");
+                } else {
+                    assert_eq!(code(reply), INTERNAL_ERROR, "{name}");
+                }
+            }
+        }
+        assert_eq!(c.0.commands_used(), 0, "help is free");
+    }
+    assert!(dir.listing().is_empty());
+}
+
+#[test]
+fn help_does_not_tell_a_hidden_verb_from_a_missing_one() {
+    let mut c = Client::new(None, &[]);
+    let refusal = |c: &mut Client, topic: &str| {
+        let (code, message) = c.verb("help", &[topic]).unwrap_err();
+        assert_eq!(code, INTERNAL_ERROR);
+        message.replace(topic, "_")
+    };
+    let missing = refusal(&mut c, "no_such_verb");
+    assert_eq!(refusal(&mut c, "set_biome"), missing);
+    assert_eq!(refusal(&mut c, "daw_scan_plugins"), missing);
+    assert_eq!(code(c.verb("help", &["a", "b"])), INVALID_PARAMS);
+}
+
+#[test]
+fn help_leaves_out_denied_verbs() {
+    let dir = Scratch::new("help-deny");
+    let mut c = Client::with(Some(dir.out()), MUTATE, |grant| {
+        let denied = &mut grant.budget.denied_commands;
+        denied.insert("sim_fluid".into());
+        denied.insert(TOOL_SAVE_PROJECT.into());
+        denied.insert(TOOL_RUN_WORKFLOW.into());
+    });
+    let visible = shown(&mut c);
+    for hidden in [
+        "fluid_sim_bridge",
+        "project_save",
+        "project_save_as",
+        "save_session",
+        "workflow_run",
+    ] {
+        assert!(!visible.contains(hidden), "{hidden}");
+        assert_eq!(code(c.verb("help", &[hidden])), INTERNAL_ERROR, "{hidden}");
+    }
+    assert!(visible.contains("project_open"));
+}
+
+#[test]
+fn help_in_a_workflow_is_filtered_too() {
+    let dir = Scratch::new("help-workflow");
+    write_workflow(
+        &dir.out().join("w.json"),
+        vec![
+            step("all", "help", &[], &[], &[]),
+            step("live", "help", &["daw"], &["all"], &[]),
+        ],
+    );
+    write_workflow(
+        &dir.out().join("hidden.json"),
+        vec![step("a", "help", &["daw_scan_plugins"], &[], &[])],
+    );
+    let mut c = Client::new(Some(dir.out()), MUTATE);
+    let report = c.workflow("w.json").unwrap();
+    let replies: Vec<&str> = report
+        .get("steps")
+        .unwrap()
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|step| step.get("reply").unwrap().as_str().unwrap())
+        .collect();
+    assert_eq!(replies, [help(&mut c, &[]), help(&mut c, &["daw"])]);
+    assert!(!replies[1].contains("daw_scan_plugins"), "{}", replies[1]);
+    assert_eq!(code(c.workflow("hidden.json")), INTERNAL_ERROR);
+}
+
+#[test]
+fn the_capability_report_points_at_help() {
+    let report = |c: &mut Client| {
+        let report = c.call("studio.capabilities", json_obj(vec![])).unwrap();
+        report.get("verb_help").unwrap().clone()
+    };
+    let mut c = Client::new(None, &[]);
+    let hint = report(&mut c);
+    let hint = hint.as_str().unwrap();
+    assert!(
+        hint.contains(TOOL_RUN_VERB) && hint.contains("help"),
+        "{hint}"
+    );
+    for denied in ["help", TOOL_RUN_VERB] {
+        let mut c = Client::with(None, &[], |grant| {
+            grant.budget.denied_commands.insert(denied.into());
+        });
+        assert_eq!(report(&mut c), JsonValue::Null, "{denied}");
+    }
+}
+
 #[test]
 fn tools_list_stays_small() {
     for model_tools in [false, true] {
