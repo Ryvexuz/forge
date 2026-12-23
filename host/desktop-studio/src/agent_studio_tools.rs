@@ -901,6 +901,9 @@ mod tests {
                 "workflow_schedule",
                 "workflow_report",
                 "geo_live_terrain",
+                "sim_live_msh",
+                "viewport_mesh",
+                "viewport_env",
             ]
         );
     }

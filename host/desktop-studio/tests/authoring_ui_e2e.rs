@@ -609,9 +609,12 @@ fn a_song_is_imported_mixed_bounced_saved_and_opened() {
     window.click(DAW_TRACK_MUTE);
     window.click(DAW_ADD_TAKE);
 
-    // Undo here must not reach the pattern or the terrain behind.
+    // Undo here goes to the DAW song (W17-H), not to the pattern or the terrain behind.
     window.ctrl_z();
-    window.status("This view has no undo");
+    window.status("DAW undo");
+    // The undo removes the take just added, and redo brings it back for the rest of the journey.
+    assert_eq!(song(&window).len(), 1);
+    window.ctrl_shift_z();
     assert_eq!(song(&window).len(), 2);
 
     // The bounce runs in the background while frames keep coming.
