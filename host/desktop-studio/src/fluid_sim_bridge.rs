@@ -2275,6 +2275,7 @@ fn create_real_dir_all(dir: &Path) -> BridgeResult<()> {
         match lstat(cur)? {
             Some(meta) => {
                 require_real_dir(cur, &meta)?;
+                require_real_ancestors(cur)?;
                 break;
             }
             None => {
@@ -2319,15 +2320,125 @@ fn create_staging_dir(out_dir: &Path, name: &str) -> BridgeResult<PathBuf> {
     ))
 }
 
-fn write_new_file(path: &Path, bytes: &[u8]) -> BridgeResult<()> {
+fn require_real_ancestors(dir: &Path) -> BridgeResult<()> {
+    let mut prefix = PathBuf::new();
+    for component in dir.components() {
+        prefix.push(component);
+        if matches!(component, Component::Prefix(_)) {
+            continue;
+        }
+        let meta = lstat(&prefix)?.ok_or_else(|| io_msg(&prefix, "directory disappeared"))?;
+        require_real_dir(&prefix, &meta)?;
+    }
+    Ok(())
+}
+
+/// The stage can also contain an un-restored original, or a file deposited
+/// independently during publication. Clean up only entries we still own.
+#[derive(Default)]
+struct StageCleanup {
+    files: BTreeMap<PathBuf, std::fs::Metadata>,
+    previous: bool,
+    retain: bool,
+}
+
+impl StageCleanup {
+    fn check_file(&self, path: &Path) -> BridgeResult<&std::fs::Metadata> {
+        let changed = || io_msg(path, "staging file missing or changed");
+        let ours = self.files.get(path).ok_or_else(changed)?;
+        let current = lstat(path)?.ok_or_else(changed)?;
+        if !Self::same_file(ours, &current) {
+            return Err(changed());
+        }
+        Ok(ours)
+    }
+
+    fn same_object(ours: &std::fs::Metadata, current: &std::fs::Metadata) -> bool {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            ours.dev() == current.dev() && ours.ino() == current.ino()
+        }
+        #[cfg(not(unix))]
+        {
+            ours.created().ok() == current.created().ok()
+        }
+    }
+
+    fn same_file(ours: &std::fs::Metadata, current: &std::fs::Metadata) -> bool {
+        current.is_file()
+            && Self::same_object(ours, current)
+            && ours.len() == current.len()
+            && ours.modified().ok() == current.modified().ok()
+    }
+
+    fn rename_tracked(
+        source: &Path,
+        target: &Path,
+        expected: &std::fs::Metadata,
+    ) -> std::io::Result<std::fs::Metadata> {
+        // NTFS can give a renamed file the creation time of a recent
+        // occupant. Capture the new identity from the same open object,
+        // not from a path which could already have changed hands.
+        #[cfg(windows)]
+        let handle = {
+            use std::os::windows::fs::OpenOptionsExt;
+            let file = std::fs::OpenOptions::new().access_mode(0).open(source)?;
+            if !Self::same_file(expected, &file.metadata()?) {
+                return Err(std::io::Error::other("file changed before rename"));
+            }
+            file
+        };
+        std::fs::rename(source, target)?;
+        // Never turn a completed move into an unrecorded failure. If the
+        // refresh fails, retain the pre-move snapshot for strict checks.
+        #[cfg(windows)]
+        if let Ok(after) = handle.metadata() {
+            return Ok(after);
+        }
+        Ok(expected.clone())
+    }
+
+    fn finish(&self, staging: &Path) -> BridgeResult<()> {
+        if self.retain {
+            return Ok(());
+        }
+        require_real_ancestors(staging)?;
+        let backup = staging.join(".previous");
+        if self.previous {
+            require_real_ancestors(&backup)?;
+        }
+        for file in self.files.keys() {
+            if lstat(file)?.is_some() {
+                self.check_file(file)?;
+                std::fs::remove_file(file).map_err(|e| io_msg(file, e))?;
+            }
+        }
+        if self.previous {
+            std::fs::remove_dir(&backup).map_err(|e| io_msg(&backup, e))?;
+        }
+        std::fs::remove_dir(staging).map_err(|e| io_msg(staging, e))
+    }
+}
+
+fn write_new_file(path: &Path, bytes: &[u8], cleanup: &mut StageCleanup) -> BridgeResult<()> {
     use std::io::Write as _;
     let mut f = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(path)
         .map_err(|e| io_msg(path, e))?;
-    f.write_all(bytes).map_err(|e| io_msg(path, e))?;
-    f.sync_all().map_err(|e| io_msg(path, e))
+    let written = f.write_all(bytes).and_then(|()| f.sync_all());
+    // A path lookup after close alone might adopt another writer's file.
+    // Compare against the open handle, then track the final timestamp.
+    let owned = f.metadata().map_err(|e| io_msg(path, e))?;
+    drop(f);
+    let meta = lstat(path)?.ok_or_else(|| io_msg(path, "staged file disappeared"))?;
+    if !meta.is_file() || !StageCleanup::same_object(&owned, &meta) || owned.len() != meta.len() {
+        return Err(io_msg(path, "staged file changed during write"));
+    }
+    cleanup.files.insert(path.to_owned(), meta);
+    written.map_err(|e| io_msg(path, e))
 }
 
 /// Writes `files` into `job_dir` atomically (temp staging dir + rename) with
@@ -2360,9 +2471,24 @@ fn write_artifacts_atomically(
         }
     }
     let staging = create_staging_dir(out_dir, name)?;
-    let result = stage_and_commit(&staging, job_dir, job_exists, files);
-    if lstat(&staging).ok().flatten().is_some() {
-        let _ = std::fs::remove_dir_all(&staging);
+    let mut cleanup = StageCleanup::default();
+    let mut result = stage_and_commit(&staging, job_dir, job_exists, files, &mut cleanup);
+    // A successful fresh rename has already consumed the stage. Do not touch
+    // that name again, even if another writer immediately reuses it.
+    if (job_exists || result.is_err())
+        && let Err(error) = cleanup.finish(&staging)
+    {
+        if let Err(FluidSimBridgeError::Io { message, .. }) = &mut result {
+            message.push_str(&format!(" (cleanup failed: {error})"));
+        } else {
+            // The files are committed. A warning must not prevent DB adoption,
+            // even if the diagnostic stream itself is unavailable.
+            use std::io::Write as _;
+            let _ = writeln!(
+                std::io::stderr().lock(),
+                "Fluid Sim published, cleanup failed: {error}"
+            );
+        }
     }
     result
 }
@@ -2372,49 +2498,138 @@ fn stage_and_commit(
     job_dir: &Path,
     job_exists: bool,
     files: &[(&str, &[u8])],
+    cleanup: &mut StageCleanup,
 ) -> BridgeResult<()> {
     for (file, bytes) in files {
-        write_new_file(&staging.join(file), bytes)?;
+        #[cfg(test)]
+        if files.last().is_some_and(|(last, _)| last == file) {
+            rollback_tests::before_last_write(&staging.join(file));
+        }
+        require_real_ancestors(staging)?;
+        write_new_file(&staging.join(file), bytes, cleanup)?;
     }
     if !job_exists {
+        require_real_ancestors(staging)?;
+        let entries = std::fs::read_dir(staging).map_err(|e| io_msg(staging, e))?;
+        for item in entries {
+            let path = item.map_err(|e| io_msg(staging, e))?.path();
+            if !cleanup.files.contains_key(&path) {
+                return Err(io_msg(&path, "unexpected entry in staging directory"));
+            }
+        }
+        for path in cleanup.files.keys() {
+            cleanup.check_file(path)?;
+        }
+        if lstat(job_dir)?.is_some() {
+            return Err(io_msg(job_dir, "target appeared during publication"));
+        }
         return std::fs::rename(staging, job_dir).map_err(|e| io_msg(job_dir, e));
     }
     let backup = staging.join(".previous");
     std::fs::create_dir(&backup).map_err(|e| io_msg(&backup, e))?;
-    let mut done: Vec<(&str, bool, bool)> = Vec::with_capacity(files.len());
+    cleanup.previous = true;
+    let mut done = Vec::with_capacity(files.len());
     let mut failure = None;
-    for (file, _) in files {
+    for &(file, bytes) in files {
         let target = job_dir.join(file);
-        let had_previous = match lstat(&target) {
-            Ok(m) => m.is_some(),
-            Err(e) => {
-                failure = Some(e);
-                break;
+        let previous = backup.join(file);
+        let staged = staging.join(file);
+        let mut install = || {
+            require_real_ancestors(job_dir)?;
+            require_real_ancestors(&backup)?;
+            let old = lstat(&target)?;
+            let had_previous = old.is_some();
+            if let Some(meta) = old {
+                if meta.file_type().is_symlink() {
+                    return Err(io_msg(&target, "refusing to overwrite a symbolic link"));
+                }
+                if !meta.is_file() {
+                    return Err(io_msg(&target, "exists and is not a regular file"));
+                }
+                if lstat(&previous)?.is_some() {
+                    return Err(io_msg(&previous, "backup path occupied"));
+                }
+                let meta = StageCleanup::rename_tracked(&target, &previous, &meta)
+                    .map_err(|e| io_msg(&target, e))?;
+                cleanup.files.insert(previous.clone(), meta);
             }
+            done.push((file, had_previous, None));
+            #[cfg(test)]
+            if done.len() == files.len() {
+                rollback_tests::before_last_install(staging, &target);
+            }
+            require_real_ancestors(job_dir)?;
+            if lstat(&target)?.is_some() {
+                return Err(io_msg(&target, "target appeared during publication"));
+            }
+            require_real_ancestors(staging)?;
+            let staged_meta = cleanup.check_file(&staged)?;
+            let meta = StageCleanup::rename_tracked(&staged, &target, staged_meta)
+                .map_err(|e| io_msg(&target, e))?;
+            cleanup.files.remove(&staged);
+            done.last_mut().unwrap().2 = Some((bytes, meta));
+            Ok(())
         };
-        if had_previous && let Err(e) = std::fs::rename(&target, backup.join(file)) {
-            failure = Some(io_msg(&target, e));
+        if let Err(error) = install() {
+            failure = Some(error);
             break;
-        }
-        done.push((file, had_previous, false));
-        if let Err(e) = std::fs::rename(staging.join(file), &target) {
-            failure = Some(io_msg(&target, e));
-            break;
-        }
-        if let Some(last) = done.last_mut() {
-            last.2 = true;
         }
     }
-    let Some(err) = failure else {
+    let Some(mut err) = failure else {
         return Ok(());
     };
-    for &(file, had_previous, committed) in done.iter().rev() {
-        let target = job_dir.join(file);
-        if committed {
-            let _ = std::fs::remove_file(&target);
+    for (file, had_previous, installed) in done.into_iter().rev() {
+        if !had_previous && installed.is_none() {
+            continue;
         }
-        if had_previous {
-            let _ = std::fs::rename(backup.join(file), &target);
+        let target = job_dir.join(file);
+        let previous = backup.join(file);
+        let mut restore = || {
+            require_real_ancestors(job_dir)?;
+            let current = lstat(&target)?;
+            if let Some(meta) = &current {
+                let changed = || io_msg(&target, "target occupied or edited");
+                let (expected, owned) = installed.as_ref().ok_or_else(changed)?;
+                if !StageCleanup::same_file(owned, meta) || meta.len() != expected.len() as u64 {
+                    return Err(changed());
+                }
+                use std::io::Read as _;
+                let mut input = std::fs::File::open(&target).map_err(|e| io_msg(&target, e))?;
+                let mut buf = [0; 8192];
+                for part in expected.chunks(buf.len()) {
+                    input
+                        .read_exact(&mut buf[..part.len()])
+                        .map_err(|e| io_msg(&target, e))?;
+                    if &buf[..part.len()] != part {
+                        return Err(changed());
+                    }
+                }
+            }
+            if had_previous {
+                require_real_ancestors(&backup)?;
+                cleanup.check_file(&previous)?;
+                // A failed rename leaves the prior file recoverable. Never
+                // delete an incumbent first to make a restore succeed.
+                std::fs::rename(&previous, &target).map_err(|e| io_msg(&target, e))?;
+                cleanup.files.remove(&previous);
+            } else if current.is_some() {
+                std::fs::remove_file(&target).map_err(|e| io_msg(&target, e))?;
+            }
+            Ok(())
+        };
+        if let Err(problem) = restore() {
+            let detail = if had_previous {
+                cleanup.retain = true;
+                format!(
+                    "restore failed: {problem}. Recovery backup: {}",
+                    previous.display()
+                )
+            } else {
+                format!("rollback failed: {problem}")
+            };
+            if let FluidSimBridgeError::Io { message, .. } = &mut err {
+                message.push_str(&format!(" ({detail})"));
+            }
         }
     }
     Err(err)
@@ -2564,4 +2779,363 @@ pub fn run_fluid_sim_bridge(
         manifest_json,
         artifacts,
     })
+}
+
+#[cfg(test)]
+mod rollback_tests {
+    use super::*;
+    use std::cell::Cell;
+    use std::fs;
+
+    // Synchronize a real filesystem change between backup and install. The
+    // bridge still performs every I/O operation and decides its own outcome.
+    type Change = fn(&Path, &Path);
+    thread_local! {
+        static CHANGE: Cell<Option<Change>> = const { Cell::new(None) };
+        static OCCUPY_WRITE: Cell<bool> = const { Cell::new(false) };
+    }
+
+    pub(super) fn before_last_install(stage: &Path, target: &Path) {
+        if let Some(change) = CHANGE.take() {
+            change(stage, target);
+        }
+    }
+
+    pub(super) fn before_last_write(path: &Path) {
+        if OCCUPY_WRITE.take() {
+            fs::write(path, "not ours").unwrap();
+        }
+    }
+
+    struct Scratch(PathBuf);
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn rerun(change: Change, blocked: Option<&str>) {
+        let root = Scratch(crate::scratch::create_dir(
+            std::env::temp_dir(),
+            "fluid_rollback",
+        ));
+        let mut spec = FluidSimBridgeSpec::smoke_plume("plume");
+        let mut db = AssetDb::new();
+        let first = run_fluid_sim_bridge(&spec, &root.0, &mut db).unwrap();
+        let old = db.clone();
+        let job = &first.out_dir;
+        fs::write(job.join("notes"), "unchanged").unwrap();
+        spec.steps += 1;
+        CHANGE.set(Some(change));
+        let error = run_fluid_sim_bridge(&spec, &root.0, &mut db)
+            .err()
+            .expect("publication overwrote a late occupant");
+        assert!(CHANGE.take().is_none(), "did not reach last install");
+        assert!(matches!(error, FluidSimBridgeError::Io { .. }));
+        assert!(db.records().eq(old.records()));
+        for record in old.records() {
+            assert_eq!(db.dependencies(record.id), old.dependencies(record.id));
+            assert_eq!(db.dependents(record.id), old.dependents(record.id));
+            assert_eq!(db.provenance(record.id), old.provenance(record.id));
+        }
+        assert_eq!(fs::read(job.join("notes")).unwrap(), b"unchanged");
+
+        let mut retained = None;
+        for art in &first.artifacts {
+            let original = &old.get_by_uri(&art.uri).unwrap().payload;
+            if Some(art.role) == blocked {
+                let occupant = if art.path.is_dir() {
+                    art.path.join("mine")
+                } else {
+                    art.path.clone()
+                };
+                assert_eq!(fs::read(occupant).unwrap(), b"foreign");
+                let recovery = fs::read_dir(&root.0)
+                    .unwrap()
+                    .map(Result::unwrap)
+                    .map(|entry| {
+                        entry
+                            .path()
+                            .join(".previous")
+                            .join(art.path.file_name().unwrap())
+                    })
+                    .find(|path| path.is_file())
+                    .unwrap_or_else(|| panic!("lost previous {} after {error}", art.file));
+                assert!(fs::read(&recovery).unwrap().as_slice() == original.as_slice());
+                assert!(
+                    error.to_string().contains(&recovery.display().to_string()),
+                    "{error}"
+                );
+                fs::rename(&art.path, root.0.join("moved")).unwrap();
+                retained = Some(recovery);
+            } else {
+                assert!(
+                    fs::read(&art.path).unwrap().as_slice() == original.as_slice(),
+                    "{}",
+                    art.file
+                );
+            }
+        }
+        if blocked.is_none() {
+            assert_eq!(fs::read_dir(&root.0).unwrap().count(), 1);
+        }
+        let retry = run_fluid_sim_bridge(&spec, &root.0, &mut db).unwrap();
+        assert_ne!(retry.metrics_json, first.metrics_json);
+        assert_eq!(retry.steps_executed, spec.steps);
+        for art in &retry.artifacts {
+            assert!(
+                db.get_by_uri(&art.uri).unwrap().payload.as_slice() == fs::read(&art.path).unwrap()
+            );
+        }
+        if let Some(recovery) = retained {
+            let art = first.artifact(blocked.unwrap()).unwrap();
+            assert!(
+                fs::read(recovery).unwrap().as_slice()
+                    == old.get_by_uri(&art.uri).unwrap().payload.as_slice()
+            );
+        }
+    }
+
+    #[test]
+    fn interrupted_manifest_restore_retains_and_reports_the_backup() {
+        rerun(
+            |_, target| {
+                fs::create_dir(target).unwrap();
+                fs::write(target.join("mine"), "foreign").unwrap();
+            },
+            Some("manifest"),
+        );
+    }
+
+    #[test]
+    fn regular_file_arriving_after_backup_is_preserved() {
+        rerun(
+            |_, target| {
+                fs::write(target, "foreign").unwrap();
+            },
+            Some("manifest"),
+        );
+    }
+
+    #[test]
+    fn changed_metrics_json_survives_rollback_of_a_failed_manifest_install() {
+        rerun(
+            |stage, target| {
+                fs::write(
+                    target.parent().unwrap().join("fluid_metrics.json"),
+                    "foreign",
+                )
+                .unwrap();
+                fs::remove_file(stage.join(target.file_name().unwrap())).unwrap();
+            },
+            Some("metrics_json"),
+        );
+    }
+
+    #[test]
+    fn missing_last_staged_member_restores_every_original() {
+        rerun(
+            |stage, target| {
+                fs::remove_file(stage.join(target.file_name().unwrap())).unwrap();
+            },
+            None,
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn denied_final_install_and_restore_report_all_originals() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = Scratch(crate::scratch::create_dir(
+            std::env::temp_dir(),
+            "fluid_rollback",
+        ));
+        let mut spec = FluidSimBridgeSpec::smoke_plume("plume");
+        let mut db = AssetDb::new();
+        let first = run_fluid_sim_bridge(&spec, &root.0, &mut db).unwrap();
+        let old = db.clone();
+        let permissions = first.out_dir.metadata().unwrap().permissions();
+        spec.steps += 1;
+        CHANGE.set(Some(|_, target| {
+            fs::set_permissions(target.parent().unwrap(), fs::Permissions::from_mode(0o555))
+                .unwrap();
+        }));
+        let failed = run_fluid_sim_bridge(&spec, &root.0, &mut db);
+        fs::set_permissions(&first.out_dir, permissions).unwrap();
+        let error = failed
+            .err()
+            .expect("final install succeeded under a read-only directory")
+            .to_string();
+        assert!(CHANGE.take().is_none());
+        assert!(db.records().eq(old.records()));
+        for record in old.records() {
+            assert_eq!(db.dependencies(record.id), old.dependencies(record.id));
+            assert_eq!(db.dependents(record.id), old.dependents(record.id));
+            assert_eq!(db.provenance(record.id), old.provenance(record.id));
+        }
+        let previous = fs::read_dir(&root.0)
+            .unwrap()
+            .map(Result::unwrap)
+            .map(|entry| entry.path().join(".previous"))
+            .find(|path| path.is_dir())
+            .expect("failed restorations lost their backups");
+        let retry = run_fluid_sim_bridge(&spec, &root.0, &mut db).unwrap();
+        assert_ne!(first.metrics_json, retry.metrics_json);
+        for art in &first.artifacts {
+            let backup = previous.join(art.path.file_name().unwrap());
+            assert!(error.contains(&backup.display().to_string()), "{error}");
+            assert!(
+                fs::read(backup).unwrap().as_slice()
+                    == old.get_by_uri(&art.uri).unwrap().payload.as_slice()
+            );
+            assert!(
+                fs::read(&art.path).unwrap().as_slice()
+                    == db.get_by_uri(&art.uri).unwrap().payload.as_slice()
+            );
+        }
+    }
+
+    #[test]
+    fn foreign_entry_in_previous_survives_cleanup_and_retry() {
+        let root = Scratch(crate::scratch::create_dir(
+            std::env::temp_dir(),
+            "fluid_rollback",
+        ));
+        let mut spec = FluidSimBridgeSpec::smoke_plume("plume");
+        let mut db = AssetDb::new();
+        run_fluid_sim_bridge(&spec, &root.0, &mut db).unwrap();
+        spec.steps += 1;
+        CHANGE.set(Some(|stage, _| {
+            fs::write(stage.join(".previous/other"), "independent").unwrap();
+        }));
+        let second = run_fluid_sim_bridge(&spec, &root.0, &mut db).unwrap();
+        assert!(CHANGE.take().is_none());
+        let other = fs::read_dir(&root.0)
+            .unwrap()
+            .map(Result::unwrap)
+            .map(|entry| entry.path().join(".previous/other"))
+            .find(|path| path.is_file())
+            .expect("cleanup removed an unrelated file");
+        assert_eq!(fs::read(&other).unwrap(), b"independent");
+        let changed = second.artifact("metrics_json").unwrap();
+        assert_eq!(
+            fs::read_to_string(&changed.path).unwrap(),
+            second.metrics_json
+        );
+        assert_eq!(
+            db.get(changed.asset_id).unwrap().payload.as_slice(),
+            second.metrics_json.as_bytes()
+        );
+        let retry = run_fluid_sim_bridge(&spec, &root.0, &mut db).unwrap();
+        assert_eq!(second.manifest_json, retry.manifest_json);
+        assert_eq!(fs::read(&other).unwrap(), b"independent");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cleanup_failure_after_publication_reports_the_stage_and_adopts_assets() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::process::Command;
+
+        const CHILD: &str = "FORGE_TEST_FLUID_ROLLBACK_CLEANUP_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let child = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    &format!(
+                        "{}::cleanup_failure_after_publication_reports_the_stage_and_adopts_assets",
+                        module_path!().split_once("::").unwrap().1
+                    ),
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            let stderr = String::from_utf8_lossy(&child.stderr);
+            assert!(child.status.success(), "{stderr}");
+            assert!(
+                stderr.contains("cleanup") && stderr.contains(".plume.fluid-staging-"),
+                "{stderr}"
+            );
+            return;
+        }
+
+        let root = Scratch(crate::scratch::create_dir(
+            std::env::temp_dir(),
+            "fluid_rollback",
+        ));
+        let mut spec = FluidSimBridgeSpec::smoke_plume("plume");
+        let mut db = AssetDb::new();
+        let first = run_fluid_sim_bridge(&spec, &root.0, &mut db).unwrap();
+        spec.steps += 1;
+        let permissions = root.0.metadata().unwrap().permissions();
+        CHANGE.set(Some(|stage, _| {
+            fs::set_permissions(stage.parent().unwrap(), fs::Permissions::from_mode(0o555))
+                .unwrap();
+        }));
+        let result = run_fluid_sim_bridge(&spec, &root.0, &mut db);
+        fs::set_permissions(&root.0, permissions).unwrap();
+        let second = result.unwrap();
+        assert!(CHANGE.take().is_none());
+        assert_eq!(
+            fs::read_dir(&root.0).unwrap().count(),
+            2,
+            "staging removal must really fail"
+        );
+        assert_ne!(first.metrics_json, second.metrics_json);
+        for art in &second.artifacts {
+            assert!(
+                db.get_by_uri(&art.uri).unwrap().payload.as_slice() == fs::read(&art.path).unwrap()
+            );
+        }
+        let retry = run_fluid_sim_bridge(&spec, &root.0, &mut db).unwrap();
+        assert_eq!(second.metrics_json, retry.metrics_json);
+    }
+
+    #[test]
+    fn occupied_final_staged_write_preserves_all_outputs_and_foreign_bytes() {
+        let root = Scratch(crate::scratch::create_dir(
+            std::env::temp_dir(),
+            "fluid_rollback",
+        ));
+        let mut spec = FluidSimBridgeSpec::smoke_plume("plume");
+        let mut db = AssetDb::new();
+        let first = run_fluid_sim_bridge(&spec, &root.0, &mut db).unwrap();
+        let old = db.clone();
+        spec.steps += 1;
+        OCCUPY_WRITE.set(true);
+        let error = run_fluid_sim_bridge(&spec, &root.0, &mut db).unwrap_err();
+        assert!(!OCCUPY_WRITE.take());
+        assert!(db.records().eq(old.records()));
+        for art in &first.artifacts {
+            assert!(
+                fs::read(&art.path).unwrap().as_slice()
+                    == old.get(art.asset_id).unwrap().payload.as_slice(),
+                "{}",
+                art.file
+            );
+        }
+        let name = first
+            .artifact("manifest")
+            .unwrap()
+            .path
+            .file_name()
+            .unwrap();
+        let other = fs::read_dir(&root.0)
+            .unwrap()
+            .map(Result::unwrap)
+            .map(|entry| entry.path())
+            .find(|entry| *entry != first.out_dir)
+            .expect("removed another writer's file")
+            .join(name);
+        assert_eq!(fs::read(&other).unwrap(), b"not ours");
+        assert!(
+            error.to_string().contains(&other.display().to_string()),
+            "{error}"
+        );
+        let retry = run_fluid_sim_bridge(&spec, &root.0, &mut db).unwrap();
+        assert_ne!(first.metrics_json, retry.metrics_json);
+        assert_eq!(fs::read(&other).unwrap(), b"not ours");
+    }
 }
