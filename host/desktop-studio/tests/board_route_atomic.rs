@@ -9,18 +9,21 @@ use desktop_studio::{
 };
 use eda_pcb::{EdaError, KeepoutZone, route_board};
 
-fn board_with_barrier() -> EdaBoardDocument {
-    let mut doc = EdaBoardDocument::reference_regulator_sensor_board().unwrap();
+fn barrier() -> KeepoutZone {
     // Separate J1 from the regulator on both layers. The short LED nets
     // on the other side can still route normally.
-    doc.add_keepout(KeepoutZone {
+    KeepoutZone {
         min_x_mm: 12.0,
         min_y_mm: 0.1,
         max_x_mm: 14.0,
         max_y_mm: 39.9,
         layer: None,
-    })
-    .unwrap();
+    }
+}
+
+fn board_with_barrier() -> EdaBoardDocument {
+    let mut doc = EdaBoardDocument::reference_regulator_sensor_board().unwrap();
+    doc.add_keepout(barrier()).unwrap();
     doc.router_options.max_ripup_passes = 0;
     let report = doc.run_drc().unwrap();
     assert!(!report.passed);
@@ -89,8 +92,7 @@ fn failed_reroute_keeps_existing_copper_and_reports() {
     let mut doc = EdaBoardDocument::reference_regulator_sensor_board().unwrap();
     doc.route().unwrap();
     assert!(!doc.board.traces.is_empty());
-    doc.add_keepout(board_with_barrier().board.keepouts[0].clone())
-        .unwrap();
+    doc.add_keepout(barrier()).unwrap();
     doc.router_options.max_ripup_passes = 0;
     assert!(!doc.run_drc().unwrap().passed);
     let before = doc.clone();
