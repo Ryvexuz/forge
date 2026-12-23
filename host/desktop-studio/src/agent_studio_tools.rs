@@ -343,7 +343,7 @@ fn placeholders(spec: &VerbSpec) -> Vec<Placeholder> {
     found
 }
 
-fn has_path_argument(spec: &VerbSpec) -> bool {
+pub(crate) fn has_path_argument(spec: &VerbSpec) -> bool {
     placeholders(spec).iter().any(Placeholder::is_path)
 }
 

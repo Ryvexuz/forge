@@ -710,6 +710,14 @@ fn registry_verbs(scopes: &[VerbScope]) -> BTreeSet<String> {
         .collect()
 }
 
+/// The read-only verbs that take a file or folder, so they need --out as well.
+const READ_ONLY_PATH_VERBS: [&str; 4] = [
+    "study_cam_verify",
+    "eda_verify",
+    "eda_doc_verify",
+    "workflow_inspect",
+];
+
 const EDITS: [VerbScope; 5] = [
     VerbScope::ReadOnly,
     VerbScope::ViewState,
@@ -731,12 +739,16 @@ fn help_shows_only_what_the_session_may_run() {
         (Some(dir.out()), MUTATE, &EDITS),
         (Some(dir.out()), &[PermissionScope::Destructive], &external),
         (Some(dir.out()), &both, &all),
-        // Without --out only read-only verbs run, whatever is granted.
+        // Without --out only read-only verbs that take no path run, whatever is granted.
         (None, &both, &read),
     ];
     for (out, scopes, covered) in cases {
+        let has_out = out.is_some();
         let mut c = Client::new(out, scopes);
-        let expected = registry_verbs(covered);
+        let mut expected = registry_verbs(covered);
+        if !has_out {
+            expected.retain(|name| !READ_ONLY_PATH_VERBS.contains(&name.as_str()));
+        }
         assert_eq!(shown(&mut c), expected, "{scopes:?}");
         for spec in VERBS {
             for name in std::iter::once(&spec.name).chain(spec.aliases) {
@@ -758,6 +770,28 @@ fn help_shows_only_what_the_session_may_run() {
         assert_eq!(c.0.commands_used(), 0, "help is free");
     }
     assert!(dir.listing().is_empty());
+}
+
+#[test]
+fn without_out_every_listed_verb_is_runnable() {
+    const NO_OUT: &str = "no output directory granted";
+    let mut c = Client::new(None, &[]);
+    let listed = shown(&mut c);
+    for name in READ_ONLY_PATH_VERBS {
+        assert!(!listed.contains(name), "{name}");
+        let (code, message) = c.verb(name, &["x"]).unwrap_err();
+        assert_eq!(code, POLICY_DENIED, "{name}: {message}");
+        assert!(message.contains(NO_OUT), "{name}: {message}");
+    }
+    // Verbs may fail on these arguments, but never for want of --out. Several counts, so
+    // that each verb gets past its usage check.
+    for name in &listed {
+        for count in 0..=4 {
+            if let Err((_, message)) = c.verb(name, &["x"; 4][..count]) {
+                assert!(!message.contains(NO_OUT), "{name}: {message}");
+            }
+        }
+    }
 }
 
 #[test]

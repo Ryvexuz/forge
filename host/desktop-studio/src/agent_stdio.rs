@@ -162,7 +162,10 @@ impl AgentGrant {
     /// is not counted, since it changes as the session runs.
     fn may_run(&self, spec: &VerbSpec) -> bool {
         let reachable = match spec.permission_scope {
-            VerbScope::ReadOnly => true,
+            // A path argument is confined to --out, whatever the verb's scope.
+            VerbScope::ReadOnly => {
+                self.out_dir.is_some() || !agent_studio_tools::has_path_argument(spec)
+            }
             // Without --out every other verb is refused. Of the verbs that run other verbs,
             // a tool reaches only `workflow_run`.
             VerbScope::RunWorkflow => self.out_dir.is_some() && spec.name == "workflow_run",
