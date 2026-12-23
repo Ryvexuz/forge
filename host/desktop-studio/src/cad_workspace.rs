@@ -50,8 +50,9 @@ use parametric_cad::codec::{decode_document, encode_document};
 use parametric_cad::history::{Command, CommandHistory};
 use parametric_cad::model::{
     ChamferSpec, CircleSketchSpec, DimensionAxis, EdgeSelector, ExtrudeCutSpec, ExtrudeSpec,
-    FeatureId, FeatureKind, FeatureNode, FilletSetSpec, HoleSpec, PartDocument, SemanticRef,
-    SketchConstraint, SketchPlane, SketchPoint, SketchSegment, SketchSpec,
+    FeatureId, FeatureKind, FeatureNode, FilletSetSpec, GeometricConstraint, HoleSpec,
+    PartDocument, SemanticRef, SketchConstraint, SketchPlane, SketchPoint, SketchSegment,
+    SketchSpec,
 };
 use parametric_cad::occt::{FlangedBracketParams, OcctPartSession, build_flanged_bracket_commands};
 use parametric_cad::settings::ParametricConfig;
@@ -312,6 +313,79 @@ impl CamPlanMode {
             Self::FixedContourPocket | Self::Auto => "cam::generate_toolpath+backplot",
         }
     }
+}
+
+/// A driving dimension of the open part that can be edited by name.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CadDimension {
+    /// Unique within the part: the dimension's name, or `name@feature` when two features share it.
+    pub key: String,
+    pub feature: FeatureId,
+    pub name: String,
+    pub value_mm: f64,
+}
+
+/// Lists the named dimensions that drive `document`, in feature order.
+///
+/// Depths of through-all cuts and holes are left out, because changing them does not change the
+/// part.
+pub fn named_dimensions(document: &PartDocument) -> Vec<CadDimension> {
+    let mut found: Vec<(FeatureId, &String, f64)> = Vec::new();
+    for node in &document.features {
+        let id = node.id;
+        match &node.kind {
+            FeatureKind::Sketch(sketch) => {
+                found.extend(sketch.constraints.iter().filter_map(|c| match c {
+                    SketchConstraint::NamedDimension { name, value_mm, .. } => {
+                        Some((id, name, *value_mm))
+                    }
+                    _ => None,
+                }));
+            }
+            FeatureKind::ConstrainedSketch(sketch) => {
+                found.extend(sketch.constraints.iter().filter_map(|c| match c {
+                    GeometricConstraint::Distance {
+                        value_mm,
+                        dim_name: Some(name),
+                        ..
+                    } => Some((id, name, *value_mm)),
+                    _ => None,
+                }));
+            }
+            FeatureKind::Extrude(e) => {
+                found.extend(e.height_dim_name.iter().map(|n| (id, n, e.height_mm)));
+            }
+            FeatureKind::CircleSketch(c) => {
+                found.extend(c.radius_dim_name.iter().map(|n| (id, n, c.radius_mm)));
+            }
+            FeatureKind::ExtrudeCut(c) if !c.through_all => {
+                found.extend(c.depth_dim_name.iter().map(|n| (id, n, c.depth_mm)));
+            }
+            FeatureKind::Hole(h) => {
+                found.extend(h.radius_dim_name.iter().map(|n| (id, n, h.radius_mm)));
+                if !h.through_all {
+                    found.extend(h.depth_dim_name.iter().map(|n| (id, n, h.depth_mm)));
+                }
+            }
+            FeatureKind::FilletSet(f) => {
+                found.extend(f.radius_dim_name.iter().map(|n| (id, n, f.radius_mm)));
+            }
+            _ => {}
+        }
+    }
+    found
+        .iter()
+        .map(|&(feature, name, value_mm)| CadDimension {
+            key: if found.iter().filter(|(_, n, _)| *n == name).count() > 1 {
+                format!("{name}@{}", feature.0)
+            } else {
+                name.clone()
+            },
+            feature,
+            name: name.clone(),
+            value_mm,
+        })
+        .collect()
 }
 
 /// STEP AP214 artifact generated directly from the live OCCT solid.
@@ -596,6 +670,89 @@ impl CadWorkspace {
             .edit_dimension(feature, name, value_mm)
             .map_err(|e| format!("parametric edit_dimension({feature:?}, {name}) failed: {e}"))?;
         Ok(())
+    }
+
+    /// The named dimensions [`Self::edit_named_dimension`] accepts.
+    pub fn named_dimensions(&self) -> Vec<CadDimension> {
+        named_dimensions(self.session.document())
+    }
+
+    /// Edits the dimension called `key` (see [`CadDimension::key`]) and returns it as it was.
+    ///
+    /// A refused edit leaves the part and its undo history unchanged.
+    pub fn edit_named_dimension(
+        &mut self,
+        key: &str,
+        value_mm: f64,
+    ) -> Result<CadDimension, String> {
+        let dimensions = self.named_dimensions();
+        let Some(dimension) = dimensions.iter().find(|d| d.key == key) else {
+            let keys: Vec<&str> = dimensions.iter().map(|d| d.key.as_str()).collect();
+            return Err(format!(
+                "CAD part `{}` has no dimension `{key}` (expected one of: {})",
+                self.part_id,
+                keys.join(", ")
+            ));
+        };
+        // An edit that changes nothing must not discard the redo steps.
+        if dimension.value_mm != value_mm {
+            let solids = self.counts()?.solids;
+            let before = self.save_pcad_string()?;
+            self.edit_dimension(dimension.feature, &dimension.name, value_mm)?;
+            // OCCT accepts a cut that severs the part, but the result is no longer one part.
+            let pieces = self.counts()?.solids;
+            if pieces > solids {
+                let config = self.session.config().clone();
+                *self.session = OcctPartSession::load_from_str(&before, config)
+                    .map_err(|e| format!("CAD part `{}`: restore failed: {e}", self.part_id))?;
+                return Err(format!(
+                    "setting `{key}` to {value_mm} mm would cut CAD part `{}` into {pieces} pieces",
+                    self.part_id
+                ));
+            }
+        }
+        Ok(dimension.clone())
+    }
+
+    /// Number of leading history entries that built the part. Undo stops there: going further
+    /// would take the part apart instead of reverting an edit.
+    fn construction_steps(&self) -> usize {
+        self.session
+            .history()
+            .entries()
+            .iter()
+            .take_while(|command| matches!(command, Command::AddFeature(_)))
+            .count()
+    }
+
+    /// Returns `true` if there is an edit to undo.
+    pub fn can_undo(&self) -> bool {
+        self.session.history().cursor() > self.construction_steps()
+    }
+
+    /// Returns `true` if there is an undone edit to redo.
+    pub fn can_redo(&self) -> bool {
+        self.session.history().can_redo()
+    }
+
+    /// Reverts the latest edit and regenerates the live `OcctShape`.
+    pub fn undo(&mut self) -> Result<(), String> {
+        if !self.can_undo() {
+            return Err(format!("CAD part `{}`: nothing to undo", self.part_id));
+        }
+        self.session
+            .undo()
+            .map_err(|e| format!("CAD part `{}`: undo failed: {e}", self.part_id))
+    }
+
+    /// Applies the latest undone edit again and regenerates the live `OcctShape`.
+    pub fn redo(&mut self) -> Result<(), String> {
+        if !self.can_redo() {
+            return Err(format!("CAD part `{}`: nothing to redo", self.part_id));
+        }
+        self.session
+            .redo()
+            .map_err(|e| format!("CAD part `{}`: redo failed: {e}", self.part_id))
     }
 
     /// Returns the single live regenerated `OcctShape`.
@@ -1213,6 +1370,10 @@ impl ActiveCadPart {
             Self::Live(ws) => ws.occt_session().document(),
             Self::Deferred(part) => part.document(),
         }
+    }
+
+    pub fn named_dimensions(&self) -> Vec<CadDimension> {
+        named_dimensions(self.document())
     }
 
     pub fn history(&self) -> &CommandHistory {
@@ -1896,6 +2057,8 @@ fn build_occt_filleted_bracket_session(
                     end: 0,
                 },
             ],
+            // Only the four named dimensions size the profile. A distance derived from them, such
+            // as `w - tx`, would contradict every later edit of `w` or `tx`.
             constraints: vec![
                 SketchConstraint::FixedPoint {
                     point: 0,
@@ -1919,17 +2082,7 @@ fn build_occt_filleted_bracket_session(
                     value_mm: tz,
                 },
                 SketchConstraint::Horizontal { p1: 3, p2: 2 },
-                SketchConstraint::DistanceX {
-                    p1: 3,
-                    p2: 2,
-                    value_mm: w - tx,
-                },
                 SketchConstraint::Vertical { p1: 3, p2: 4 },
-                SketchConstraint::DistanceY {
-                    p1: 3,
-                    p2: 4,
-                    value_mm: h - tz,
-                },
                 SketchConstraint::Horizontal { p1: 5, p2: 4 },
                 SketchConstraint::NamedDimension {
                     name: "tx".into(),
