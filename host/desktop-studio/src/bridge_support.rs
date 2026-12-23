@@ -1,12 +1,16 @@
 #![allow(dead_code)]
 //! Shared bridge helpers: name and output-directory validation, atomic writes,
-//! JSON strings via `foundation::json`, and a small RGBA plot canvas.
+//! staged all-or-nothing directory publishing with rollback, JSON strings via
+//! `foundation::json`, and a small RGBA plot canvas.
 
+use std::cell::Cell;
+use std::collections::BTreeSet;
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use foundation::json::{self, JsonValue};
 
@@ -18,6 +22,12 @@ const MAX_PATH_SEGMENT_LEN: usize = 255;
 
 /// Upper bound on temp-name collision retries during atomic write creation.
 const MAX_TEMP_ATTEMPTS: usize = 32;
+
+/// Upper bound on staging-directory collision retries during staged publishing.
+const MAX_STAGING_DIR_ATTEMPTS: usize = 64;
+
+/// Upper bound on staging-directory cleanup retries on transient I/O errors.
+const MAX_STAGING_CLEANUP_ATTEMPTS: usize = 3;
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -309,13 +319,9 @@ pub fn ensure_output_dir(out_dir: &Path) -> BridgeSupportResult<PathBuf> {
     Ok(normalized)
 }
 
-/// Resolves a relative child path strictly inside a validated `base_dir`.
-///
-/// Rejects absolute paths, `..` traversal, empty/`.`-only relative paths,
-/// unsafe segment names (including Windows reserved names and backslashes),
-/// and any existing symlink along the resolved prefix.
-pub fn resolve_child_path(base_dir: &Path, relative_child: &Path) -> BridgeSupportResult<PathBuf> {
-    let norm_base = validate_output_dir(base_dir)?;
+/// Validates a relative child path into normalized path segments without
+/// touching the filesystem.
+fn validate_relative_child_segments(relative_child: &Path) -> BridgeSupportResult<Vec<&str>> {
     let raw_child = relative_child.to_string_lossy();
     if raw_child.is_empty() {
         return Err(BridgeSupportError::InvalidPath(
@@ -370,11 +376,21 @@ pub fn resolve_child_path(base_dir: &Path, relative_child: &Path) -> BridgeSuppo
     }
     if segments.is_empty() {
         return Err(BridgeSupportError::InvalidPath(format!(
-            "child path {} must refer to a path strictly inside {}",
-            relative_child.display(),
-            norm_base.display()
+            "child path {} must refer to a non-empty relative path",
+            relative_child.display()
         )));
     }
+    Ok(segments)
+}
+
+/// Resolves a relative child path strictly inside a validated `base_dir`.
+///
+/// Rejects absolute paths, `..` traversal, empty/`.`-only relative paths,
+/// unsafe segment names (including Windows reserved names and backslashes),
+/// and any existing symlink along the resolved prefix.
+pub fn resolve_child_path(base_dir: &Path, relative_child: &Path) -> BridgeSupportResult<PathBuf> {
+    let norm_base = validate_output_dir(base_dir)?;
+    let segments = validate_relative_child_segments(relative_child)?;
 
     let mut resolved = norm_base.clone();
     let last_index = segments.len() - 1;
@@ -547,6 +563,829 @@ where
     })?;
     guard.disarm();
     Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// 3b. Staged all-or-nothing directory publish with rollback
+// ---------------------------------------------------------------------------
+
+trait PublishHook {
+    fn on_create_parent_dir(&mut self, _path: &Path) -> BridgeSupportResult<()> {
+        Ok(())
+    }
+    fn on_create_staging_dir(&mut self, _path: &Path) -> BridgeSupportResult<()> {
+        Ok(())
+    }
+    fn on_write_staged_file(&mut self, _index: usize, _rel_path: &Path) -> BridgeSupportResult<()> {
+        Ok(())
+    }
+    fn on_sync_staged_file(&mut self, _index: usize, _rel_path: &Path) -> BridgeSupportResult<()> {
+        Ok(())
+    }
+    fn on_rename_fresh_target(&mut self, _target: &Path) -> BridgeSupportResult<()> {
+        Ok(())
+    }
+    fn on_create_backup_dir(&mut self, _backup_dir: &Path) -> BridgeSupportResult<()> {
+        Ok(())
+    }
+    fn on_create_target_subdir(&mut self, _subdir: &Path) -> BridgeSupportResult<()> {
+        Ok(())
+    }
+    fn on_backup_target(&mut self, _index: usize, _rel_path: &Path) -> BridgeSupportResult<()> {
+        Ok(())
+    }
+    fn on_swap_target(&mut self, _index: usize, _rel_path: &Path) -> BridgeSupportResult<()> {
+        Ok(())
+    }
+}
+
+struct NoopPublishHook;
+impl PublishHook for NoopPublishHook {}
+
+struct StagingDirGuard {
+    path: PathBuf,
+    active: Cell<bool>,
+}
+
+impl StagingDirGuard {
+    fn new(path: PathBuf) -> Self {
+        Self {
+            path,
+            active: Cell::new(true),
+        }
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+
+    fn disarm(&self) {
+        self.active.set(false);
+    }
+
+    fn cleanup_now(&self) -> Result<(), io::Error> {
+        if !self.active.replace(false) {
+            return Ok(());
+        }
+        let mut last_err = None;
+        for attempt in 0..MAX_STAGING_CLEANUP_ATTEMPTS {
+            match fs::remove_dir_all(&self.path) {
+                Ok(()) => return Ok(()),
+                Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+                Err(err) => {
+                    last_err = Some(err);
+                    if attempt + 1 < MAX_STAGING_CLEANUP_ATTEMPTS {
+                        std::thread::sleep(Duration::from_millis(5 * (attempt as u64 + 1)));
+                    }
+                }
+            }
+        }
+        Err(last_err.expect("cleanup loop ran at least once"))
+    }
+}
+
+impl Drop for StagingDirGuard {
+    fn drop(&mut self) {
+        let _ = self.cleanup_now();
+    }
+}
+
+struct CreatedDirsGuard {
+    dirs: Vec<PathBuf>,
+    active: bool,
+}
+
+impl CreatedDirsGuard {
+    fn new() -> Self {
+        Self {
+            dirs: Vec::new(),
+            active: true,
+        }
+    }
+
+    fn push(&mut self, dir: PathBuf) {
+        self.dirs.push(dir);
+    }
+
+    fn disarm(&mut self) {
+        self.active = false;
+    }
+
+    fn rollback_now(&mut self) -> Vec<String> {
+        let mut errors = Vec::new();
+        if self.active {
+            for dir in self.dirs.iter().rev() {
+                if let Err(err) = fs::remove_dir(dir)
+                    && err.kind() != io::ErrorKind::NotFound
+                {
+                    errors.push(format!("remove created dir {}: {err}", dir.display()));
+                }
+            }
+            self.active = false;
+        }
+        errors
+    }
+}
+
+impl Drop for CreatedDirsGuard {
+    fn drop(&mut self) {
+        let _ = self.rollback_now();
+    }
+}
+
+struct SwappedFile {
+    target_path: PathBuf,
+    backup_path: PathBuf,
+    had_previous: bool,
+    installed: bool,
+}
+
+struct RollbackOutcome {
+    errors: Vec<String>,
+    preserved_backups: Vec<PathBuf>,
+}
+
+struct SwapRollbackGuard<'a> {
+    entries: Vec<SwappedFile>,
+    staging_guard: &'a StagingDirGuard,
+    active: bool,
+}
+
+impl<'a> SwapRollbackGuard<'a> {
+    fn new(capacity: usize, staging_guard: &'a StagingDirGuard) -> Self {
+        Self {
+            entries: Vec::with_capacity(capacity),
+            staging_guard,
+            active: true,
+        }
+    }
+
+    fn push(&mut self, entry: SwappedFile) {
+        self.entries.push(entry);
+    }
+
+    fn mark_last_installed(&mut self) {
+        if let Some(last) = self.entries.last_mut() {
+            last.installed = true;
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.active = false;
+    }
+
+    fn rollback_now(&mut self) -> RollbackOutcome {
+        let mut outcome = RollbackOutcome {
+            errors: Vec::new(),
+            preserved_backups: Vec::new(),
+        };
+        if !self.active {
+            return outcome;
+        }
+        for entry in self.entries.iter().rev() {
+            if entry.had_previous {
+                if let Err(rename_err) = fs::rename(&entry.backup_path, &entry.target_path) {
+                    let restore_err = if entry.installed {
+                        match fs::remove_file(&entry.target_path) {
+                            Ok(()) => fs::rename(&entry.backup_path, &entry.target_path)
+                                .err()
+                                .map(|retry_err| format!("{rename_err}; retry: {retry_err}")),
+                            Err(rm_err) => {
+                                Some(format!("{rename_err}; remove installed target: {rm_err}"))
+                            }
+                        }
+                    } else {
+                        Some(rename_err.to_string())
+                    };
+                    if let Some(detail) = restore_err {
+                        // Keep the staging folder intact on both explicit rollback and drop/unwind
+                        // paths so the original file contents survive at `entry.backup_path`.
+                        self.staging_guard.disarm();
+                        outcome.preserved_backups.push(entry.backup_path.clone());
+                        outcome.errors.push(format!(
+                            "restore {} from {} (backup preserved): {detail}",
+                            entry.target_path.display(),
+                            entry.backup_path.display()
+                        ));
+                    }
+                }
+            } else if entry.installed
+                && let Err(err) = fs::remove_file(&entry.target_path)
+                && err.kind() != io::ErrorKind::NotFound
+            {
+                outcome.errors.push(format!(
+                    "remove newly installed {}: {err}",
+                    entry.target_path.display()
+                ));
+            }
+        }
+        self.active = false;
+        outcome
+    }
+}
+
+impl Drop for SwapRollbackGuard<'_> {
+    fn drop(&mut self) {
+        let _ = self.rollback_now();
+    }
+}
+
+struct NormalizedPublishEntry<'a> {
+    rel_path: PathBuf,
+    bytes: &'a [u8],
+}
+
+fn normalize_publish_entries<'a, P, B>(
+    files: &'a [(P, B)],
+) -> BridgeSupportResult<Vec<NormalizedPublishEntry<'a>>>
+where
+    P: AsRef<Path>,
+    B: AsRef<[u8]>,
+{
+    let mut entries = Vec::with_capacity(files.len());
+    let mut file_paths = BTreeSet::new();
+    let mut dir_prefixes = BTreeSet::new();
+
+    for (raw_path, bytes) in files {
+        let segments = validate_relative_child_segments(raw_path.as_ref())?;
+        let mut rel_path = PathBuf::new();
+        let last_idx = segments.len() - 1;
+        for (idx, seg) in segments.iter().enumerate() {
+            rel_path.push(seg);
+            if idx < last_idx {
+                if file_paths.contains(&rel_path) {
+                    return Err(BridgeSupportError::InvalidPath(format!(
+                        "publish path conflict: {} is both a file and a directory prefix",
+                        rel_path.display()
+                    )));
+                }
+                dir_prefixes.insert(rel_path.clone());
+            }
+        }
+        if !file_paths.insert(rel_path.clone()) {
+            return Err(BridgeSupportError::InvalidArgument(format!(
+                "duplicate publish path {}",
+                rel_path.display()
+            )));
+        }
+        if dir_prefixes.contains(&rel_path) {
+            return Err(BridgeSupportError::InvalidPath(format!(
+                "publish path conflict: {} is both a file and a directory prefix",
+                rel_path.display()
+            )));
+        }
+        entries.push(NormalizedPublishEntry {
+            rel_path,
+            bytes: bytes.as_ref(),
+        });
+    }
+
+    Ok(entries)
+}
+
+fn validate_existing_target_entries(
+    norm_target: &Path,
+    entries: &[NormalizedPublishEntry<'_>],
+) -> BridgeSupportResult<()> {
+    for entry in entries {
+        let mut cur = norm_target.to_path_buf();
+        let components: Vec<_> = entry.rel_path.components().collect();
+        let last_idx = components.len() - 1;
+        for (idx, comp) in components.into_iter().enumerate() {
+            cur.push(comp);
+            if let Some(meta) = symlink_metadata_checked(&cur)? {
+                if idx < last_idx {
+                    if !meta.is_dir() {
+                        return Err(BridgeSupportError::InvalidPath(format!(
+                            "intermediate path {} exists and is not a directory",
+                            cur.display()
+                        )));
+                    }
+                } else if !meta.is_file() {
+                    return Err(BridgeSupportError::InvalidPath(format!(
+                        "target {} exists and is not a regular file",
+                        cur.display()
+                    )));
+                }
+            } else {
+                break;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn ensure_dir_tracking_created<H: PublishHook>(
+    dir: &Path,
+    created: &mut CreatedDirsGuard,
+    hook: &mut H,
+    is_parent: bool,
+) -> BridgeSupportResult<()> {
+    let mut prefix = PathBuf::new();
+    for comp in dir.components() {
+        prefix.push(comp);
+        if matches!(comp, Component::RootDir | Component::Prefix(_)) {
+            continue;
+        }
+        match symlink_metadata_checked(&prefix)? {
+            Some(meta) if meta.is_dir() => continue,
+            Some(_) => {
+                return Err(BridgeSupportError::InvalidPath(format!(
+                    "{} exists and is not a directory",
+                    prefix.display()
+                )));
+            }
+            None => {
+                if is_parent {
+                    hook.on_create_parent_dir(&prefix)?;
+                } else {
+                    hook.on_create_target_subdir(&prefix)?;
+                }
+                match fs::create_dir(&prefix) {
+                    Ok(()) => created.push(prefix.clone()),
+                    Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+                    Err(err) => {
+                        return Err(BridgeSupportError::Io(format!(
+                            "create directory {}: {err}",
+                            prefix.display()
+                        )));
+                    }
+                }
+                match symlink_metadata_checked(&prefix)? {
+                    Some(meta) if meta.is_dir() => {}
+                    Some(_) => {
+                        return Err(BridgeSupportError::InvalidPath(format!(
+                            "{} exists and is not a directory",
+                            prefix.display()
+                        )));
+                    }
+                    None => {
+                        return Err(BridgeSupportError::Io(format!(
+                            "directory {} disappeared after creation",
+                            prefix.display()
+                        )));
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn create_unique_staging_dir<H: PublishHook>(
+    parent: &Path,
+    label: &str,
+    hook: &mut H,
+) -> BridgeSupportResult<PathBuf> {
+    let clean_label: String = label.trim_start_matches('.').chars().take(32).collect();
+    let stem = if clean_label.is_empty() {
+        "bridge"
+    } else {
+        clean_label.as_str()
+    };
+    let pid = std::process::id();
+
+    for _ in 0..MAX_STAGING_DIR_ATTEMPTS {
+        let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let candidate = parent.join(format!(".{stem}.publish-{pid}-{seq}.tmp"));
+        hook.on_create_staging_dir(&candidate)?;
+        match fs::create_dir(&candidate) {
+            Ok(()) => return Ok(candidate),
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(err) => {
+                return Err(BridgeSupportError::Io(format!(
+                    "create staging directory {}: {err}",
+                    candidate.display()
+                )));
+            }
+        }
+    }
+
+    Err(BridgeSupportError::Io(format!(
+        "failed to create unique staging directory in {} after {MAX_STAGING_DIR_ATTEMPTS} attempts",
+        parent.display()
+    )))
+}
+
+fn stage_entries<H: PublishHook>(
+    stage_root: &Path,
+    entries: &[NormalizedPublishEntry<'_>],
+    hook: &mut H,
+) -> BridgeSupportResult<()> {
+    for (index, entry) in entries.iter().enumerate() {
+        let staged_path = stage_root.join(&entry.rel_path);
+        if let Some(parent) = staged_path.parent()
+            && parent != stage_root
+        {
+            fs::create_dir_all(parent).map_err(|err| {
+                BridgeSupportError::Io(format!(
+                    "create staged subdirectory {}: {err}",
+                    parent.display()
+                ))
+            })?;
+        }
+        hook.on_write_staged_file(index, &entry.rel_path)?;
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&staged_path)
+            .map_err(|err| {
+                BridgeSupportError::Io(format!(
+                    "create staged file {}: {err}",
+                    staged_path.display()
+                ))
+            })?;
+        file.write_all(entry.bytes).map_err(|err| {
+            BridgeSupportError::Io(format!(
+                "write staged file {}: {err}",
+                staged_path.display()
+            ))
+        })?;
+        hook.on_sync_staged_file(index, &entry.rel_path)?;
+        file.sync_all().map_err(|err| {
+            BridgeSupportError::Io(format!("sync staged file {}: {err}", staged_path.display()))
+        })?;
+    }
+    Ok(())
+}
+
+fn attach_rollback_errors(
+    err: BridgeSupportError,
+    rollback_errors: &[String],
+) -> BridgeSupportError {
+    if rollback_errors.is_empty() {
+        return err;
+    }
+    let joined = rollback_errors.join("; ");
+    match err {
+        BridgeSupportError::Io(msg) => {
+            BridgeSupportError::Io(format!("{msg} (rollback errors: {joined})"))
+        }
+        other => BridgeSupportError::Io(format!("{other} (rollback errors: {joined})")),
+    }
+}
+
+fn publish_staged_dir_impl<P, B, H>(
+    target_dir: &Path,
+    files: &[(P, B)],
+    hook: &mut H,
+) -> BridgeSupportResult<PathBuf>
+where
+    P: AsRef<Path>,
+    B: AsRef<[u8]>,
+    H: PublishHook,
+{
+    let norm_target = validate_output_dir(target_dir)?;
+    let entries = normalize_publish_entries(files)?;
+
+    let target_exists = match symlink_metadata_checked(&norm_target)? {
+        Some(meta) => {
+            if !meta.is_dir() {
+                return Err(BridgeSupportError::InvalidPath(format!(
+                    "{} exists and is not a directory",
+                    norm_target.display()
+                )));
+            }
+            validate_existing_target_entries(&norm_target, &entries)?;
+            true
+        }
+        None => false,
+    };
+
+    if !target_exists {
+        let leaf_name = norm_target
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_else(|| {
+                BridgeSupportError::InvalidPath(format!(
+                    "target directory {} must have a valid UTF-8 leaf name",
+                    norm_target.display()
+                ))
+            })?;
+        let parent = match norm_target.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p,
+            _ => Path::new("."),
+        };
+
+        let mut created_parents = CreatedDirsGuard::new();
+        ensure_dir_tracking_created(parent, &mut created_parents, hook, true)?;
+
+        let staging = create_unique_staging_dir(parent, leaf_name, hook)?;
+        let staging_guard = StagingDirGuard::new(staging);
+
+        stage_entries(staging_guard.path(), &entries, hook)?;
+
+        hook.on_rename_fresh_target(&norm_target)?;
+        // Best-effort check against a target appearing during staging. This
+        // check and `fs::rename` below are separate operations (and POSIX
+        // `rename` can replace an empty directory); concurrent writers to
+        // `target_dir` are not supported.
+        if symlink_metadata_checked(&norm_target)?.is_some() {
+            return Err(BridgeSupportError::Io(format!(
+                "target directory {} appeared concurrently during staging",
+                norm_target.display()
+            )));
+        }
+
+        fs::rename(staging_guard.path(), &norm_target).map_err(|err| {
+            BridgeSupportError::Io(format!(
+                "rename staged directory {} -> {}: {err}",
+                staging_guard.path().display(),
+                norm_target.display()
+            ))
+        })?;
+        staging_guard.disarm();
+        created_parents.disarm();
+        return Ok(norm_target);
+    }
+
+    if entries.is_empty() {
+        return Ok(norm_target);
+    }
+
+    // Existing target: stage inside `norm_target` so renames are guaranteed
+    // same-filesystem and work even when `norm_target`'s parent is read-only.
+    // Drop order guarantees rollback runs in reverse: swaps -> created subdirs -> staging dir.
+    // `swap_guard` holds a shared reference to `staging_guard` so any failed
+    // backup restore disarms `staging_guard` on both explicit rollback and
+    // drop/unwind paths, keeping `<staging>/backup` intact.
+    let staging = create_unique_staging_dir(&norm_target, "bridge", hook)?;
+    let staging_guard = StagingDirGuard::new(staging);
+
+    let payload_dir = staging_guard.path().join("payload");
+    fs::create_dir(&payload_dir).map_err(|err| {
+        BridgeSupportError::Io(format!(
+            "create staging payload directory {}: {err}",
+            payload_dir.display()
+        ))
+    })?;
+    stage_entries(&payload_dir, &entries, hook)?;
+
+    let backup_dir = staging_guard.path().join("backup");
+    hook.on_create_backup_dir(&backup_dir)?;
+    fs::create_dir(&backup_dir).map_err(|err| {
+        BridgeSupportError::Io(format!(
+            "create staging backup directory {}: {err}",
+            backup_dir.display()
+        ))
+    })?;
+
+    let mut created_subdirs = CreatedDirsGuard::new();
+    for entry in &entries {
+        if let Some(rel_parent) = entry.rel_path.parent()
+            && !rel_parent.as_os_str().is_empty()
+        {
+            let target_subdir = norm_target.join(rel_parent);
+            ensure_dir_tracking_created(&target_subdir, &mut created_subdirs, hook, false)?;
+        }
+    }
+
+    let mut swap_guard = SwapRollbackGuard::new(entries.len(), &staging_guard);
+    let mut failure: Option<BridgeSupportError> = None;
+
+    // Concurrent writers to `norm_target` are not supported: metadata/symlink
+    // checks and the backup/install `fs::rename` calls below are separate
+    // steps, so an external writer mutating `norm_target` concurrently can
+    // race with individual file swaps.
+    for (index, entry) in entries.iter().enumerate() {
+        let target_path = norm_target.join(&entry.rel_path);
+        let staged_path = payload_dir.join(&entry.rel_path);
+        let backup_path = backup_dir.join(&entry.rel_path);
+
+        if let Err(err) = hook.on_backup_target(index, &entry.rel_path) {
+            failure = Some(err);
+            break;
+        }
+
+        if let Err(err) =
+            validate_existing_target_entries(&norm_target, std::slice::from_ref(entry))
+        {
+            failure = Some(err);
+            break;
+        }
+
+        let had_previous = match symlink_metadata_checked(&target_path) {
+            Ok(Some(meta)) if !meta.is_file() => {
+                failure = Some(BridgeSupportError::InvalidPath(format!(
+                    "target {} exists and is not a regular file",
+                    target_path.display()
+                )));
+                break;
+            }
+            Ok(Some(_)) => true,
+            Ok(None) => false,
+            Err(err) => {
+                failure = Some(err);
+                break;
+            }
+        };
+
+        if had_previous {
+            if let Some(backup_parent) = backup_path.parent()
+                && backup_parent != backup_dir
+                && let Err(err) = fs::create_dir_all(backup_parent)
+            {
+                failure = Some(BridgeSupportError::Io(format!(
+                    "create backup subdirectory {}: {err}",
+                    backup_parent.display()
+                )));
+                break;
+            }
+            if let Err(err) = fs::rename(&target_path, &backup_path) {
+                failure = Some(BridgeSupportError::Io(format!(
+                    "backup existing target {} -> {}: {err}",
+                    target_path.display(),
+                    backup_path.display()
+                )));
+                break;
+            }
+        }
+
+        swap_guard.push(SwappedFile {
+            target_path: target_path.clone(),
+            backup_path,
+            had_previous,
+            installed: false,
+        });
+
+        if let Err(err) = hook.on_swap_target(index, &entry.rel_path) {
+            failure = Some(err);
+            break;
+        }
+
+        if let Err(err) = fs::rename(&staged_path, &target_path) {
+            failure = Some(BridgeSupportError::Io(format!(
+                "install staged file {} -> {}: {err}",
+                staged_path.display(),
+                target_path.display()
+            )));
+            break;
+        }
+        swap_guard.mark_last_installed();
+    }
+
+    if let Some(err) = failure {
+        let rollback = swap_guard.rollback_now();
+        let mut rollback_errors = rollback.errors;
+        rollback_errors.extend(created_subdirs.rollback_now());
+        if rollback.preserved_backups.is_empty() {
+            if let Err(cleanup_err) = staging_guard.cleanup_now() {
+                rollback_errors.push(format!(
+                    "remove staging directory {}: {cleanup_err}",
+                    staging_guard.path().display()
+                ));
+            }
+        } else {
+            // `swap_guard.rollback_now()` already disarmed `staging_guard` so
+            // the un-restored backups survive on disk.
+            rollback_errors.push(format!(
+                "staging directory {} preserved to protect un-restored backups",
+                staging_guard.path().display()
+            ));
+        }
+        return Err(attach_rollback_errors(err, &rollback_errors));
+    }
+
+    swap_guard.disarm();
+    created_subdirs.disarm();
+    if let Err(err) = staging_guard.cleanup_now() {
+        return Err(BridgeSupportError::Io(format!(
+            "published files to {}, but failed to remove staging directory {}: {err}",
+            norm_target.display(),
+            staging_guard.path().display()
+        )));
+    }
+    Ok(norm_target)
+}
+
+/// Publishes `files` into `target_dir` using a private staging directory and
+/// rollback on failure.
+///
+/// Every `(relative_path, bytes)` entry is validated strictly inside
+/// `target_dir`, rejecting empty or absolute paths, `..`, backslashes, control
+/// characters, unsafe or Windows-reserved segment names, duplicate paths, and
+/// file/directory prefix collisions. Symlinks on `target_dir` or any existing
+/// prefix/target, as well as existing non-directory prefixes or non-regular
+/// target files, are refused before mutating the target folder.
+///
+/// - When `target_dir` does not yet exist, missing parent directories are
+///   created safely (and removed on rollback), all files are written and synced
+///   into a unique sibling staging directory, and the staging directory is
+///   renamed into `target_dir` in one step.
+/// - When `target_dir` already exists, all files are written and synced into a
+///   unique staging directory inside `target_dir`, each existing target file is
+///   moved to a private backup directory, and each staged file is swapped in by
+///   rename. On failure (or unwind), rollback attempts to restore every
+///   previously swapped file from backup, remove newly installed files and
+///   newly created subdirectories, and delete the staging directory.
+///
+/// # Limitations and failure semantics
+///
+/// - **Failed rollback restore**: if restoring any backed-up file fails,
+///   rollback still attempts the remaining restores, keeps the staging
+///   directory intact (on both error-return and drop/unwind paths) so original
+///   bytes are not lost, and reports the preserved backup and staging paths in
+///   the returned error.
+/// - **Abrupt termination mid-swap**: on an existing `target_dir`, the
+///   per-file backup-and-swap loop is not crash-atomic across multiple files.
+///   If the process is killed or power is lost mid-swap, `target_dir` may hold
+///   a mix of old and new files while backups of replaced files remain inside
+///   `.bridge.publish-*.tmp/backup` for manual recovery.
+/// - **Concurrent writers are not supported**: pre-rename metadata/symlink
+///   checks and `std::fs::rename` are separate filesystem operations (POSIX
+///   `rename` can also replace an empty directory on fresh publish or a file
+///   appearing between backup and swap). Callers must serialize publishes to
+///   the same `target_dir` and avoid concurrent mutations to it.
+/// - **Staging cleanup failure after swap**: once all files are swapped into an
+///   existing `target_dir`, removing the staging directory is retried briefly;
+///   if removal still fails, a [`BridgeSupportError::Io`] naming the leftover
+///   staging directory is returned while the published files remain in place.
+///
+/// Returns the lexically normalized `target_dir` path on success.
+pub fn publish_staged_dir<P, B>(target_dir: &Path, files: &[(P, B)]) -> BridgeSupportResult<PathBuf>
+where
+    P: AsRef<Path>,
+    B: AsRef<[u8]>,
+{
+    publish_staged_dir_impl(target_dir, files, &mut NoopPublishHook)
+}
+
+#[cfg(test)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum PublishStep {
+    CreateParentDir(PathBuf),
+    CreateStagingDir(PathBuf),
+    WriteStagedFile { index: usize, rel_path: PathBuf },
+    SyncStagedFile { index: usize, rel_path: PathBuf },
+    RenameFreshTarget(PathBuf),
+    CreateBackupDir(PathBuf),
+    CreateTargetSubdir(PathBuf),
+    BackupTarget { index: usize, rel_path: PathBuf },
+    SwapTarget { index: usize, rel_path: PathBuf },
+}
+
+#[cfg(test)]
+struct FnPublishHook<F>(F);
+
+#[cfg(test)]
+impl<F> PublishHook for FnPublishHook<F>
+where
+    F: FnMut(PublishStep) -> BridgeSupportResult<()>,
+{
+    fn on_create_parent_dir(&mut self, path: &Path) -> BridgeSupportResult<()> {
+        (self.0)(PublishStep::CreateParentDir(path.to_path_buf()))
+    }
+    fn on_create_staging_dir(&mut self, path: &Path) -> BridgeSupportResult<()> {
+        (self.0)(PublishStep::CreateStagingDir(path.to_path_buf()))
+    }
+    fn on_write_staged_file(&mut self, index: usize, rel_path: &Path) -> BridgeSupportResult<()> {
+        (self.0)(PublishStep::WriteStagedFile {
+            index,
+            rel_path: rel_path.to_path_buf(),
+        })
+    }
+    fn on_sync_staged_file(&mut self, index: usize, rel_path: &Path) -> BridgeSupportResult<()> {
+        (self.0)(PublishStep::SyncStagedFile {
+            index,
+            rel_path: rel_path.to_path_buf(),
+        })
+    }
+    fn on_rename_fresh_target(&mut self, target: &Path) -> BridgeSupportResult<()> {
+        (self.0)(PublishStep::RenameFreshTarget(target.to_path_buf()))
+    }
+    fn on_create_backup_dir(&mut self, backup_dir: &Path) -> BridgeSupportResult<()> {
+        (self.0)(PublishStep::CreateBackupDir(backup_dir.to_path_buf()))
+    }
+    fn on_create_target_subdir(&mut self, subdir: &Path) -> BridgeSupportResult<()> {
+        (self.0)(PublishStep::CreateTargetSubdir(subdir.to_path_buf()))
+    }
+    fn on_backup_target(&mut self, index: usize, rel_path: &Path) -> BridgeSupportResult<()> {
+        (self.0)(PublishStep::BackupTarget {
+            index,
+            rel_path: rel_path.to_path_buf(),
+        })
+    }
+    fn on_swap_target(&mut self, index: usize, rel_path: &Path) -> BridgeSupportResult<()> {
+        (self.0)(PublishStep::SwapTarget {
+            index,
+            rel_path: rel_path.to_path_buf(),
+        })
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn publish_staged_dir_with_hook<P, B, F>(
+    target_dir: &Path,
+    files: &[(P, B)],
+    on_step: F,
+) -> BridgeSupportResult<PathBuf>
+where
+    P: AsRef<Path>,
+    B: AsRef<[u8]>,
+    F: FnMut(PublishStep) -> BridgeSupportResult<()>,
+{
+    let mut hook = FnPublishHook(on_step);
+    publish_staged_dir_impl(target_dir, files, &mut hook)
 }
 
 // ---------------------------------------------------------------------------
