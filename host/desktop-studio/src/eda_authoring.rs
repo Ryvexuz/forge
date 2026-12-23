@@ -16,7 +16,7 @@ use std::collections::BTreeSet;
 
 use eda_pcb::{
     FootprintPlacement, KeepoutZone, Layer, MountingHole, NetId, PadDef, PadLayers, PadShape,
-    PinDirection, PinRef, SchematicComponent, SchematicNet, SchematicPin, compile_netlist,
+    PinDirection, PinRef, SchematicComponent, SchematicNet, SchematicPin,
 };
 
 use crate::DesktopStudioApp;
@@ -27,30 +27,18 @@ use crate::eda_board_doc::{EdaBoardDocument, canonical_quarter_turns, quarter_tu
 #[derive(Debug, Default)]
 pub(crate) struct State {
     edit_count: u64,
-    last_edit_summary: Option<String>,
     last_cleared_routing: Option<ClearedRouting>,
-    selected_refdes: Option<String>,
 }
 
 impl State {
     pub(crate) fn reset_session(&mut self) {
         self.last_cleared_routing = None;
-        self.selected_refdes = None;
     }
 
-    fn record_commit(
-        &mut self,
-        summary: String,
-        cleared: Option<ClearedRouting>,
-        selected: Option<String>,
-    ) {
+    fn record_commit(&mut self, cleared: Option<ClearedRouting>) {
         self.edit_count = self.edit_count.saturating_add(1);
-        self.last_edit_summary = Some(summary);
         if let Some(c) = cleared {
             self.last_cleared_routing = Some(c);
-        }
-        if let Some(refdes) = selected {
-            self.selected_refdes = Some(refdes);
         }
     }
 }
@@ -98,6 +86,28 @@ pub struct EditOutcome {
     pub cleared_routing: ClearedRouting,
 }
 
+fn verify_bspcb2_round_trip(doc: &EdaBoardDocument) -> Result<(), String> {
+    let encoded = doc.encode_bspcb2()?;
+    let decoded = EdaBoardDocument::decode_bspcb2(&encoded)?;
+    if decoded.name != doc.name
+        || decoded.width_mm != doc.width_mm
+        || decoded.height_mm != doc.height_mm
+        || decoded.schematic != doc.schematic
+        || decoded.board.placements != doc.board.placements
+        || decoded.board.keepouts != doc.board.keepouts
+        || decoded.board.mounting_holes != doc.board.mounting_holes
+        || decoded.board.traces != doc.board.traces
+        || decoded.board.vias != doc.board.vias
+        || decoded.board.component_metadata != doc.board.component_metadata
+        || decoded.rules != doc.rules
+        || decoded.router_options != doc.router_options
+        || decoded.fab_options != doc.fab_options
+    {
+        return Err("canonical .bspcb2 round-trip verification mismatch".into());
+    }
+    Ok(())
+}
+
 /// Creates a new, validated empty `.bspcb2` board document.
 pub fn new_board(
     name: impl Into<String>,
@@ -105,19 +115,20 @@ pub fn new_board(
     height_mm: f64,
 ) -> Result<EdaBoardDocument, String> {
     let doc = EdaBoardDocument::new(name, width_mm, height_mm)?;
-    // Verify canonical .bspcb2 encoding succeeds immediately.
-    let _ = doc.encode_bspcb2()?;
+    // Verify canonical .bspcb2 encode/decode round-trip immediately.
+    verify_bspcb2_round_trip(&doc)?;
     Ok(doc)
 }
 
 /// Applies a single [`BoardEdit`] atomically to `doc`.
 ///
 /// The edit is executed on a staged clone and verified for canonical `.bspcb2`
-/// encodability before committing. On error, `doc` is guaranteed untouched.
+/// encode/decode round-trip fidelity before committing. On error, `doc` is
+/// guaranteed untouched.
 pub fn apply_edit(doc: &mut EdaBoardDocument, edit: BoardEdit) -> Result<EditOutcome, String> {
     let mut staged = doc.clone();
     let outcome = apply_edit_inner(&mut staged, edit)?;
-    let _ = staged.encode_bspcb2()?;
+    verify_bspcb2_round_trip(&staged)?;
     *doc = staged;
     Ok(outcome)
 }
@@ -140,7 +151,7 @@ pub fn apply_edits(
             .map_err(|e| format!("edit #{}: {e}", idx + 1))?;
         outcomes.push(outcome);
     }
-    let _ = staged.encode_bspcb2()?;
+    verify_bspcb2_round_trip(&staged)?;
     *doc = staged;
     Ok(outcomes)
 }
@@ -614,6 +625,7 @@ fn apply_add_component(doc: &mut EdaBoardDocument, comp: SchematicComponent) -> 
         ));
     }
     doc.add_component(comp)?;
+    doc.sync_netlist_from_schematic()?;
     doc.last_drc_report = None;
     Ok(())
 }
@@ -700,7 +712,8 @@ fn apply_add_net(doc: &mut EdaBoardDocument, net: SchematicNet) -> Result<(), St
         ));
     }
     doc.add_net(net)?;
-    refresh_netlist_if_valid(doc);
+    doc.sync_netlist_from_schematic()?;
+    doc.board.attach_schematic_metadata(&doc.schematic);
     doc.last_route_summary = None;
     doc.last_drc_report = None;
     Ok(())
@@ -742,20 +755,11 @@ fn apply_connect_pin_to_net(
     let cleared = doc.clear_routing_for_nets(&affected);
 
     doc.schematic.nets[net_idx].pins.push(pin);
-    refresh_netlist_if_valid(doc);
+    doc.sync_netlist_from_schematic()?;
+    doc.board.attach_schematic_metadata(&doc.schematic);
     doc.last_route_summary = None;
     doc.last_drc_report = None;
     Ok(cleared)
-}
-
-fn refresh_netlist_if_valid(doc: &mut EdaBoardDocument) {
-    if let Ok(netlist) = compile_netlist(&doc.schematic) {
-        doc.board.netlist = netlist;
-        doc.board.attach_schematic_metadata(&doc.schematic);
-        doc.last_erc_passed = Some(true);
-    } else {
-        doc.last_erc_passed = None;
-    }
 }
 
 impl DesktopStudioApp {
@@ -771,15 +775,13 @@ impl DesktopStudioApp {
         let summary = doc.summary_line();
         self.eda_board_doc = Some(doc);
         self.eda_authoring.reset_session();
-        self.eda_authoring
-            .record_commit(summary.clone(), None, None);
+        self.eda_authoring.record_commit(None);
         self.mode_status = summary.clone();
         Ok(summary)
     }
 
     /// Applies one atomic [`BoardEdit`] to the active `.bspcb2` board document.
     pub fn eda_apply_edit(&mut self, edit: BoardEdit) -> Result<EditOutcome, String> {
-        let selected = edit_target_refdes(&edit);
         let doc = self
             .eda_board_doc
             .as_mut()
@@ -789,8 +791,7 @@ impl DesktopStudioApp {
             .cleared_routing
             .had_cleared_copper()
             .then(|| outcome.cleared_routing.clone());
-        self.eda_authoring
-            .record_commit(outcome.summary.clone(), cleared, selected);
+        self.eda_authoring.record_commit(cleared);
         self.mode_status = outcome.summary.clone();
         Ok(outcome)
     }
@@ -808,8 +809,7 @@ impl DesktopStudioApp {
                 .rev()
                 .find(|o| o.cleared_routing.had_cleared_copper())
                 .map(|o| o.cleared_routing.clone());
-            self.eda_authoring
-                .record_commit(last.summary.clone(), last_cleared, None);
+            self.eda_authoring.record_commit(last_cleared);
             self.mode_status = last.summary.clone();
         }
         Ok(outcomes)
@@ -916,22 +916,6 @@ impl DesktopStudioApp {
     /// Routing invalidated by the most recent placement/net edit that cleared copper.
     pub fn eda_last_cleared_routing(&self) -> Option<&ClearedRouting> {
         self.eda_authoring.last_cleared_routing.as_ref()
-    }
-}
-
-fn edit_target_refdes(edit: &BoardEdit) -> Option<String> {
-    match edit {
-        BoardEdit::AddComponent(c) => Some(c.refdes.clone()),
-        BoardEdit::AddPlacement(p) => Some(p.refdes.clone()),
-        BoardEdit::AddComponentWithPlacement { component, .. } => Some(component.refdes.clone()),
-        BoardEdit::MovePlacement { refdes, .. }
-        | BoardEdit::TranslatePlacement { refdes, .. }
-        | BoardEdit::RotatePlacement { refdes, .. }
-        | BoardEdit::RotatePlacementBy { refdes, .. } => Some(refdes.clone()),
-        BoardEdit::AddNet(_)
-        | BoardEdit::ConnectPinToNet { .. }
-        | BoardEdit::AddKeepout(_)
-        | BoardEdit::AddMountingHole(_) => None,
     }
 }
 

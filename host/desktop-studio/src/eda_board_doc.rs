@@ -8,10 +8,10 @@ use asset_db::sha256_hex;
 use eda_pcb::{
     ComponentMetadata, DesignRules, DrcReport, FabPackage, FabPackageOptions,
     FabPackageVerificationReport, FootprintPlacement, KeepoutZone, Layer, MountingHole, NetId,
-    Netlist, PadDef, PadLayers, PadShape, PcbBoard, PinDirection, PinRef, RouteSummary,
-    RouterOptions, Schematic, SchematicComponent, SchematicNet, SchematicPin, TraceSegment, Via,
-    compile_netlist, export_fab_package, parse_excellon, parse_gerber_rs274x, route_board, run_drc,
-    run_erc, verify_fab_package,
+    Netlist, NetlistEntry, PadDef, PadLayers, PadShape, PcbBoard, PinDirection, PinRef,
+    RouteSummary, RouterOptions, Schematic, SchematicComponent, SchematicNet, SchematicPin,
+    TraceSegment, Via, compile_netlist, export_fab_package, parse_excellon, parse_gerber_rs274x,
+    route_board, run_drc, run_erc, verify_fab_package,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -401,6 +401,7 @@ impl EdaBoardDocument {
             }
             Err(e) => {
                 self.last_erc_passed = Some(false);
+                self.last_drc_report = None;
                 Err(e.to_string())
             }
         }
@@ -409,12 +410,44 @@ impl EdaBoardDocument {
     pub fn compile_netlist(&mut self) -> Result<Netlist, String> {
         let netlist = compile_netlist(&self.schematic).map_err(|e| {
             self.last_erc_passed = Some(false);
+            self.last_drc_report = None;
             e.to_string()
         })?;
         self.last_erc_passed = Some(true);
         self.board.netlist = netlist.clone();
         self.board.attach_schematic_metadata(&self.schematic);
         Ok(netlist)
+    }
+
+    /// Synchronizes `self.board.netlist` from `self.schematic` using one consistent rule
+    /// across both authoring edits and `.bspcb2` decoding:
+    /// - Empty schematic nets => empty board netlist, `last_erc_passed = None`.
+    /// - ERC-passing schematic => compiled netlist, `last_erc_passed = Some(true)`.
+    /// - ERC-failing schematic => structural netlist built with the exact same `NetId(idx)`
+    ///   indexing as `compile_netlist` so existing copper net IDs stay valid across edits
+    ///   and save/reopen, with `last_erc_passed = Some(false)`.
+    pub(crate) fn sync_netlist_from_schematic(&mut self) -> Result<(), String> {
+        if self.schematic.nets.is_empty() {
+            self.board.netlist = Netlist {
+                nets: Vec::new(),
+                pin_to_net: BTreeMap::new(),
+            };
+            self.last_erc_passed = None;
+            return Ok(());
+        }
+
+        match compile_netlist(&self.schematic) {
+            Ok(netlist) => {
+                self.board.netlist = netlist;
+                self.last_erc_passed = Some(true);
+                Ok(())
+            }
+            Err(_) => {
+                self.board.netlist = build_structural_netlist(&self.schematic)?;
+                self.last_erc_passed = Some(false);
+                Ok(())
+            }
+        }
     }
 
     pub fn add_placement(&mut self, placement: FootprintPlacement) -> Result<(), String> {
@@ -451,6 +484,17 @@ impl EdaBoardDocument {
     }
 
     pub fn run_drc(&mut self) -> Result<DrcReport, String> {
+        if self.schematic.components.is_empty() && self.schematic.nets.is_empty() {
+            self.board.netlist = Netlist {
+                nets: Vec::new(),
+                pin_to_net: BTreeMap::new(),
+            };
+        } else if let Err(erc_err) = self.compile_netlist() {
+            let _ = self.sync_netlist_from_schematic();
+            self.last_erc_passed = Some(false);
+            self.last_drc_report = None;
+            return Err(format!("DRC blocked: schematic ERC failed: {erc_err}"));
+        }
         let report = run_drc(&self.board, &self.rules).map_err(err_str)?;
         self.last_drc_report = Some(report.clone());
         Ok(report)
@@ -1024,14 +1068,7 @@ impl EdaBoardDocument {
                 doc.schematic.add_net(net).map_err(err_str)?;
             }
         }
-        if !doc.schematic.components.is_empty() && !doc.schematic.nets.is_empty() {
-            if let Ok(netlist) = compile_netlist(&doc.schematic) {
-                doc.board.netlist = netlist;
-                doc.last_erc_passed = Some(true);
-            } else {
-                doc.last_erc_passed = Some(false);
-            }
-        }
+        doc.sync_netlist_from_schematic()?;
         doc.board.component_metadata = cmeta;
         for refdes in place_order {
             if let Some(pl) = placements.remove(&refdes) {
@@ -1046,6 +1083,7 @@ impl EdaBoardDocument {
         }
         doc.board.traces = traces;
         doc.board.vias = vias;
+        doc.board.resolved_pads().map_err(err_str)?;
 
         if doc.encode_bspcb2()? != text {
             return Err("Board .bspcb2 canonical encoding mismatch".into());
@@ -1596,6 +1634,52 @@ pub fn verify_fab_bundle(dir: &Path) -> Result<FabBundleVerification, String> {
         drc_violations: drc.violations.len(),
         fab_report,
     })
+}
+
+fn build_structural_netlist(schematic: &Schematic) -> Result<Netlist, String> {
+    let mut nets = Vec::with_capacity(schematic.nets.len());
+    let mut pin_to_net = BTreeMap::new();
+    let mut seen_names = BTreeSet::new();
+
+    for (idx, net) in schematic.nets.iter().enumerate() {
+        if net.name.trim().is_empty() {
+            return Err("net has empty name".into());
+        }
+        if !seen_names.insert(net.name.as_str()) {
+            return Err(format!("duplicate net `{}`", net.name));
+        }
+        let id = u32::try_from(idx)
+            .map(NetId)
+            .map_err(|_| "net count exceeds u32 NetId capacity".to_string())?;
+        // PcbBoard::validate_net_ownership requires >= 2 pins per netlist entry;
+        // preserve NetId(idx) for all valid >= 2-pin nets while skipping incomplete
+        // single-pin draft nets.
+        if net.pins.len() < 2 {
+            continue;
+        }
+        let mut seen_in_net = BTreeSet::new();
+        for pr in &net.pins {
+            if !seen_in_net.insert(pr) {
+                return Err(format!(
+                    "net `{}` lists pin `{}.{}` more than once",
+                    net.name, pr.refdes, pr.pin
+                ));
+            }
+            if pin_to_net.insert(pr.clone(), id).is_some() {
+                return Err(format!(
+                    "pin `{}.{}` belongs to multiple nets",
+                    pr.refdes, pr.pin
+                ));
+            }
+        }
+        nets.push(NetlistEntry {
+            id,
+            name: net.name.clone(),
+            pins: net.pins.clone(),
+        });
+    }
+
+    Ok(Netlist { nets, pin_to_net })
 }
 
 fn th_pad(pin: &str, rel_x_mm: f64, rel_y_mm: f64, diam_mm: f64, drill_mm: f64) -> PadDef {

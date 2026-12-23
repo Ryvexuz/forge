@@ -226,6 +226,7 @@ impl DesktopStudioApp {
 
     pub fn set_eda_board_doc(&mut self, doc: Option<EdaBoardDocument>) {
         self.eda_board_doc = doc;
+        self.eda_authoring.reset_session();
     }
 
     pub(crate) fn showing_eda(&self) -> bool {

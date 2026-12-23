@@ -1146,3 +1146,229 @@ fn studio_script_authoring_workflow_and_guards() {
     assert!(app.run_script_text("eda_doc_new blocked 30 20").is_err());
     assert!(app.run_script_text("eda_doc_move R1 20 20").is_err());
 }
+
+#[test]
+fn erc_failing_edit_blocks_drc_and_roundtrips_with_valid_copper_nets() {
+    let root = scratch_dir("erc-failing-roundtrip");
+
+    // Start from a clean, routed, DRC-passing board (3 nets: VCC_5V, LED_NODE, GND).
+    let mut doc = build_authored_led_board();
+    doc.run_erc().expect("initial ERC passes");
+    let route = doc.route().expect("initial route succeeds");
+    assert_eq!(route.routed_nets, 3);
+    assert!(doc.run_drc().expect("initial DRC").passed);
+    assert!(!doc.board.traces.is_empty());
+
+    let traces_before = doc.board.traces.clone();
+    let vias_before = doc.board.vias.clone();
+
+    // Add U3 (PowerIn) and R2 (Passive) and connect them on a new net with no PowerOut.
+    let u3 = make_two_pin_comp(
+        "U3",
+        "0805",
+        "SENSOR_IC",
+        ("VDD", PinDirection::PowerIn),
+        ("NC", PinDirection::Passive),
+    );
+    let r2 = make_two_pin_comp(
+        "R2",
+        "0805",
+        "10k",
+        ("1", PinDirection::Passive),
+        ("2", PinDirection::Passive),
+    );
+    let u3_pads = default_pads_for_component(&u3, Layer::TopCopper).unwrap();
+    let r2_pads = default_pads_for_component(&r2, Layer::TopCopper).unwrap();
+
+    eda_authoring::add_component_with_placement(
+        &mut doc,
+        u3,
+        FootprintPlacement {
+            refdes: "U3".into(),
+            x_mm: 10.0,
+            y_mm: 29.0,
+            rotation_deg: 0.0,
+            side: Layer::TopCopper,
+            pads: u3_pads,
+        },
+    )
+    .unwrap();
+    eda_authoring::add_component_with_placement(
+        &mut doc,
+        r2,
+        FootprintPlacement {
+            refdes: "R2".into(),
+            x_mm: 24.0,
+            y_mm: 29.0,
+            rotation_deg: 0.0,
+            side: Layer::TopCopper,
+            pads: r2_pads,
+        },
+    )
+    .unwrap();
+    eda_authoring::add_net(
+        &mut doc,
+        SchematicNet {
+            name: "UNPOWERED_VDD".into(),
+            pins: vec![PinRef::new("U3", "VDD"), PinRef::new("R2", "1")],
+        },
+    )
+    .unwrap();
+
+    // Netlist stays structurally in sync with schematic (4 nets, not stale 3-net list),
+    // ERC is marked failed, and existing copper net IDs remain valid.
+    assert_eq!(doc.last_erc_passed, Some(false));
+    assert!(doc.last_drc_report.is_none());
+    assert_eq!(doc.board.netlist.nets.len(), 4);
+    assert_eq!(doc.board.netlist.nets[3].name, "UNPOWERED_VDD");
+    assert_eq!(
+        doc.board
+            .netlist
+            .pin_to_net
+            .get(&PinRef::new("U3", "VDD"))
+            .copied(),
+        Some(NetId(3))
+    );
+    assert_eq!(doc.board.traces, traces_before);
+    assert_eq!(doc.board.vias, vias_before);
+    assert!(
+        doc.board.resolved_pads().is_ok(),
+        "existing copper net IDs must remain valid"
+    );
+
+    // DRC MUST NOT pass while ERC fails / schematic cannot compile cleanly.
+    let drc_err = doc
+        .run_drc()
+        .expect_err("DRC must fail when schematic fails ERC");
+    assert!(
+        drc_err.contains("ERC") || drc_err.contains("PowerIn"),
+        "unexpected DRC error: {drc_err}"
+    );
+    assert!(doc.last_drc_report.is_none());
+    assert!(doc.validate_for_fab().is_err());
+    assert!(doc.route().is_err());
+
+    // Save and reopen in the ERC-failing state: round-trip preserves schematic,
+    // structural netlist, existing copper, and ERC-failing status identically.
+    let erc_fail_path = root.join("erc_failing.bspcb2");
+    doc.save_new(&erc_fail_path).unwrap();
+    let mut reopened = EdaBoardDocument::open(&erc_fail_path).unwrap();
+    assert_eq!(reopened.schematic, doc.schematic);
+    assert_eq!(reopened.board, doc.board);
+    assert_eq!(reopened.last_erc_passed, Some(false));
+    assert_eq!(
+        reopened.encode_bspcb2().unwrap(),
+        doc.encode_bspcb2().unwrap()
+    );
+    assert!(
+        reopened.board.resolved_pads().is_ok(),
+        "reopened ERC-failing board must keep valid net IDs for existing copper"
+    );
+    assert!(
+        reopened.run_drc().is_err(),
+        "reopened ERC-failing board must still reject DRC"
+    );
+
+    // Moving a routed component on the reopened ERC-failing board clears only its
+    // affected nets while keeping unaffected copper intact.
+    let gnd_id = reopened
+        .board
+        .netlist
+        .nets
+        .iter()
+        .find(|n| n.name == "GND")
+        .unwrap()
+        .id;
+    let gnd_traces_before: Vec<_> = reopened
+        .board
+        .traces
+        .iter()
+        .filter(|t| t.net_id == gnd_id)
+        .cloned()
+        .collect();
+    let moved = eda_authoring::move_placement(&mut reopened, "R1", 26.0, 24.0).unwrap();
+    assert!(moved.cleared_routing.removed_traces > 0);
+    assert_eq!(
+        reopened
+            .board
+            .traces
+            .iter()
+            .filter(|t| t.net_id == gnd_id)
+            .cloned()
+            .collect::<Vec<_>>(),
+        gnd_traces_before
+    );
+
+    // Connecting a PowerOut source to UNPOWERED_VDD resolves ERC, allows DRC to report
+    // the unrouted nets honestly, and then route + DRC passes cleanly.
+    let u4 = make_two_pin_comp(
+        "U4",
+        "0805",
+        "LDO_AUX",
+        ("VOUT", PinDirection::PowerOut),
+        ("NC", PinDirection::Passive),
+    );
+    let u4_pads = default_pads_for_component(&u4, Layer::TopCopper).unwrap();
+    eda_authoring::add_component_with_placement(
+        &mut reopened,
+        u4,
+        FootprintPlacement {
+            refdes: "U4".into(),
+            x_mm: 36.0,
+            y_mm: 29.0,
+            rotation_deg: 0.0,
+            side: Layer::TopCopper,
+            pads: u4_pads,
+        },
+    )
+    .unwrap();
+    eda_authoring::connect_pin_to_net(&mut reopened, "UNPOWERED_VDD", PinRef::new("U4", "VOUT"))
+        .unwrap();
+    assert_eq!(reopened.last_erc_passed, Some(true));
+
+    let unrouted_drc = reopened.run_drc().expect("DRC runs once ERC is fixed");
+    assert!(
+        !unrouted_drc.passed
+            && unrouted_drc
+                .violations
+                .iter()
+                .any(|v| v.kind == DrcViolationKind::UnroutedNet),
+        "expected UnroutedNet violation before re-routing, got {:?}",
+        unrouted_drc.violations
+    );
+
+    let rerouted = reopened.route().expect("route after fixing ERC");
+    assert_eq!(rerouted.routed_nets, 4);
+    let final_drc = reopened.run_drc().expect("final DRC");
+    assert!(
+        final_drc.passed && final_drc.violations.is_empty(),
+        "expected clean DRC after fixing ERC and routing, got {:?}",
+        final_drc.violations
+    );
+}
+
+#[test]
+fn set_eda_board_doc_resets_last_cleared_routing_session_state() {
+    let mut app = DesktopStudioApp::new_cpu_preview();
+    let mut doc = build_authored_led_board();
+    doc.route().unwrap();
+    app.set_eda_board_doc(Some(doc));
+    assert!(app.eda_last_cleared_routing().is_none());
+
+    let out = app.eda_move_placement("R1", 26.0, 24.0).unwrap();
+    assert!(out.cleared_routing.had_cleared_copper());
+    assert_eq!(app.eda_last_cleared_routing(), Some(&out.cleared_routing));
+
+    // Switching to another board via set_eda_board_doc must clear stale session state.
+    let mut other = build_authored_led_board();
+    other.route().unwrap();
+    app.set_eda_board_doc(Some(other));
+    assert!(app.eda_last_cleared_routing().is_none());
+
+    // Clearing the active board document via set_eda_board_doc(None) also resets it.
+    let out2 = app.eda_move_placement("R1", 26.0, 24.0).unwrap();
+    assert!(out2.cleared_routing.had_cleared_copper());
+    assert!(app.eda_last_cleared_routing().is_some());
+    app.set_eda_board_doc(None);
+    assert!(app.eda_last_cleared_routing().is_none());
+}
