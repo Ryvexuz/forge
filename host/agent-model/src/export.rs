@@ -260,8 +260,8 @@ pub(crate) fn validate_stem(stem: &str) -> Result<(), ModelError> {
             | b"PRN"
             | b"AUX"
             | b"NUL"
-            | [b'C', b'O', b'M', b'1'..=b'9']
-            | [b'L', b'P', b'T', b'1'..=b'9']
+            | [b'C', b'O', b'M', b'0'..=b'9']
+            | [b'L', b'P', b'T', b'0'..=b'9']
     ) {
         return Err(rejected(format!(
             "export name `{stem}` is a reserved device name"

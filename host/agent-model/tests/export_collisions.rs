@@ -274,7 +274,9 @@ fn unsafe_components_and_device_names_are_rejected_on_portable_paths() {
     let out = scratch("devices");
     let mut c = Client::ready(BrepBackend::Faceted, Some(out.clone()));
     assert!(!c.eval(PAIR).1);
-    for name in ["CoN", "PRN", "AUX", "nul", "COM1", "com9", "Lpt1", "lPt9"] {
+    for name in [
+        "CoN", "PRN", "AUX", "nul", "com0", "COM1", "com9", "LPT0", "Lpt1", "lPt9",
+    ] {
         refused(c.tool("export", target("p", "stl", Some(name))));
         assert_eq!(
             export::write_sandboxed(&out, name, "stl", b"x")
