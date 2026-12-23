@@ -203,11 +203,61 @@ struct UploadedScene {
     bounds_max: [f32; 3],
     gpu_tri_cap: usize,
     gpu_voxel_cap: usize,
+    /// `(first cluster, cluster count, first voxel brick)` per mesh.
+    mesh_ranges: Vec<(u32, u32, u32)>,
+    instances: Vec<GpuInstance>,
     instance_count: usize,
     first_inst_cluster_count: usize,
     max_clusters_per_mesh: usize,
     cluster_meta: Vec<ClusterMeta>,
     voxel_meta: Vec<VoxelMeta>,
+}
+
+impl UploadedScene {
+    fn has_meshes_of(&self, scene: &DagScene) -> bool {
+        let mut clusters = self.cluster_meta.iter();
+        let mut voxels = self.voxel_meta.iter();
+        for slot in &scene.meshes {
+            for c in &slot.dag.clusters {
+                let same = clusters.next().is_some_and(|m| {
+                    m.vert_count as usize == c.verts_q.len()
+                        && m.tri_count as usize == c.tris.len()
+                        && m.sphere_center == c.sphere_center
+                        && m.sphere_radius == c.sphere_radius
+                });
+                if !same {
+                    return false;
+                }
+            }
+            for b in &slot.dag.voxels {
+                let same = voxels
+                    .next()
+                    .is_some_and(|m| m.center == b.center && m.half_extent == b.half_extent);
+                if !same {
+                    return false;
+                }
+            }
+        }
+        clusters.next().is_none() && voxels.next().is_none()
+    }
+}
+
+struct UploadedGi {
+    irradiance_buf: wgpu::Buffer,
+    origin: [f32; 3],
+    inv_cell: f32,
+    dims: [u32; 4],
+}
+
+struct PackedInstances {
+    mesh_ranges: Vec<(u32, u32, u32)>,
+    /// One entry per instance, or a single zeroed entry for an empty scene.
+    instances: Vec<GpuInstance>,
+    bounds_min: [f32; 3],
+    bounds_max: [f32; 3],
+    gpu_tri_cap: usize,
+    gpu_voxel_cap: usize,
+    occluded_cap: usize,
 }
 
 struct DynamicFrameState {
@@ -319,7 +369,11 @@ impl Drop for GpuVisBufferRenderer {
     }
 }
 
-fn bgl_entry(binding: u32, ty: wgpu::BufferBindingType, min_size: u64) -> wgpu::BindGroupLayoutEntry {
+fn bgl_entry(
+    binding: u32,
+    ty: wgpu::BufferBindingType,
+    min_size: u64,
+) -> wgpu::BindGroupLayoutEntry {
     wgpu::BindGroupLayoutEntry {
         binding,
         visibility: wgpu::ShaderStages::COMPUTE,
@@ -415,7 +469,11 @@ impl GpuVisBufferRenderer {
             label: Some("vis-bgl-large"),
             entries: &[
                 bgl_entry(0, wgpu::BufferBindingType::Storage { read_only: false }, 4),
-                bgl_entry(1, wgpu::BufferBindingType::Storage { read_only: false }, 128),
+                bgl_entry(
+                    1,
+                    wgpu::BufferBindingType::Storage { read_only: false },
+                    128,
+                ),
             ],
         });
 
@@ -676,7 +734,11 @@ impl GpuVisBufferRenderer {
                 bgl_entry(3, wgpu::BufferBindingType::Storage { read_only: true }, 4),
                 bgl_entry(4, wgpu::BufferBindingType::Storage { read_only: false }, 8),
                 bgl_entry(5, wgpu::BufferBindingType::Storage { read_only: false }, 8),
-                bgl_entry(6, wgpu::BufferBindingType::Storage { read_only: false }, 128),
+                bgl_entry(
+                    6,
+                    wgpu::BufferBindingType::Storage { read_only: false },
+                    128,
+                ),
                 bgl_entry(7, wgpu::BufferBindingType::Storage { read_only: false }, 36),
                 bgl_entry(
                     8,
@@ -830,7 +892,8 @@ impl GpuVisBufferRenderer {
                 },
             ],
         });
-        let (albedo_tex, albedo_tex_view) = create_rgba8_albedo_texture(&device, &queue, 1, 1, &[255, 255, 255, 255]);
+        let (albedo_tex, albedo_tex_view) =
+            create_rgba8_albedo_texture(&device, &queue, 1, 1, &[255, 255, 255, 255]);
         let bg_output = make_output_bg(
             &device,
             &bgl_output,
@@ -999,7 +1062,8 @@ impl GpuVisBufferRenderer {
             .as_mut()
             .ok_or_else(|| GpuError::InvalidInput("visbuffer renderer dropped".into()))?;
         if (width, height) != st.albedo_tex_size {
-            let (tex, view) = create_rgba8_albedo_texture(&st.device, &st.queue, width, height, rgba);
+            let (tex, view) =
+                create_rgba8_albedo_texture(&st.device, &st.queue, width, height, rgba);
             st.albedo_tex = tex;
             st.albedo_tex_view = view;
             st.albedo_tex_size = (width, height);
@@ -1189,6 +1253,8 @@ impl GpuVisBufferRenderer {
             bounds_max,
             gpu_tri_cap,
             gpu_voxel_cap,
+            mesh_ranges: vec![(0, dag.clusters.len() as u32, 0)],
+            instances: gpu_instances.to_vec(),
             instance_count: 1,
             first_inst_cluster_count: dag.clusters.len(),
             max_clusters_per_mesh: dag.clusters.len(),
@@ -1203,6 +1269,18 @@ impl GpuVisBufferRenderer {
     /// Uploads a multi-mesh instanced `DagScene` without duplicating vertex, cluster, or voxel
     /// buffers across instances (`AG-8`).
     pub fn upload_instanced_scene(&mut self, scene: &DagScene, gi: Option<&VoxelGiGrid>) {
+        let st = self.state.as_ref().expect("visbuffer state alive");
+        let (data, origin, inv_cell, dims) = pack_gi_data(gi);
+        let gi = UploadedGi {
+            irradiance_buf: create_storage_init(&st.device, "vis-gi-irradiance", &data),
+            origin,
+            inv_cell,
+            dims,
+        };
+        self.upload_instanced_scene_with_gi(scene, gi);
+    }
+
+    fn upload_instanced_scene_with_gi(&mut self, scene: &DagScene, gi: UploadedGi) {
         let total_unique_clusters: usize = scene.meshes.iter().map(|m| m.dag.clusters.len()).sum();
         let total_unique_voxels: usize = scene.meshes.iter().map(|m| m.dag.voxels.len()).sum();
 
@@ -1213,16 +1291,12 @@ impl GpuVisBufferRenderer {
         let mut gpu_bricks = Vec::with_capacity(total_unique_voxels.max(1));
         let mut voxel_meta = Vec::with_capacity(total_unique_voxels);
 
-        let mut mesh_ranges: Vec<(u32, u32, u32)> = Vec::with_capacity(scene.meshes.len());
         let mut max_clusters_per_mesh = 0usize;
 
         for slot in &scene.meshes {
             let dag = &slot.dag;
-            let cluster_offset = gpu_clusters.len() as u32;
-            let cluster_count = dag.clusters.len() as u32;
             let voxel_offset = gpu_bricks.len() as u32;
             max_clusters_per_mesh = max_clusters_per_mesh.max(dag.clusters.len());
-            mesh_ranges.push((cluster_offset, cluster_count, voxel_offset));
 
             for c in &dag.clusters {
                 let vert_offset = geom_data.len() as u32;
@@ -1264,90 +1338,85 @@ impl GpuVisBufferRenderer {
             gpu_bricks.push(GpuVoxelBrick::zeroed());
         }
 
-        let mut gpu_instances = Vec::with_capacity(scene.instances.len().max(1));
-        let mut bounds_min = [f32::INFINITY; 3];
-        let mut bounds_max = [f32::NEG_INFINITY; 3];
-        let mut total_instanced_clusters = 0usize;
-
-        for inst in &scene.instances {
-            let (cluster_offset, cluster_count, voxel_offset) = mesh_ranges
-                .get(inst.mesh_id)
-                .copied()
-                .unwrap_or((0, 0, 0));
-            total_instanced_clusters += cluster_count as usize;
-            for k in 0..3 {
-                bounds_min[k] = bounds_min[k].min(inst.world_bounds_center[k] - inst.world_bounds_radius);
-                bounds_max[k] = bounds_max[k].max(inst.world_bounds_center[k] + inst.world_bounds_radius);
-            }
-            gpu_instances.push(GpuInstance {
-                model: inst.model_matrix,
-                inv_model: inst.inv_model_matrix,
-                sphere_center_scale: [
-                    inst.world_bounds_center[0],
-                    inst.world_bounds_center[1],
-                    inst.world_bounds_center[2],
-                    inst.uniform_scale,
-                ],
-                mesh_range: [cluster_offset, cluster_count, voxel_offset, inst.flags],
-                tint_and_radius: [
-                    inst.color_tint[0],
-                    inst.color_tint[1],
-                    inst.color_tint[2],
-                    inst.world_bounds_radius,
-                ],
-            });
-        }
-        if gpu_instances.is_empty() {
-            gpu_instances.push(GpuInstance::zeroed());
-        }
-        if !bounds_min[0].is_finite() {
-            bounds_min = [0.0; 3];
-            bounds_max = [0.0; 3];
-        }
-
-        let total_instanced_tris = scene.total_instanced_tri_count();
-        let gpu_tri_cap = total_instanced_tris.clamp(65_536, 4_194_304);
-        let gpu_voxel_cap = total_instanced_clusters.clamp(4_096, 524_288);
-        let occluded_cap = total_instanced_clusters.clamp(16_384, 524_288);
-
-        let (gi_data, gi_origin, gi_inv_cell, gi_dims) = pack_gi_data(gi);
+        let packed = pack_instances(scene);
 
         let st = self.state.as_mut().expect("visbuffer state alive");
         let clusters_buf = create_storage_init(&st.device, "vis-clusters", &gpu_clusters);
         let dag_meta_buf = create_storage_init(&st.device, "vis-dag-meta", &gpu_dag_meta);
         let geom_data_buf = create_storage_init(&st.device, "vis-geom-data", &geom_data);
         let voxel_bricks_buf = create_storage_init(&st.device, "vis-voxel-bricks", &gpu_bricks);
-        let gi_irradiance_buf = create_storage_init(&st.device, "vis-gi-irradiance", &gi_data);
-        let instances_buf = create_storage_init(&st.device, "vis-instances", &gpu_instances);
+        let instances_buf = create_storage_init(&st.device, "vis-instances", &packed.instances);
 
-        let first_inst_cluster_count = if scene.instances.is_empty() {
-            0
-        } else {
-            gpu_instances[0].mesh_range[1] as usize
-        };
         let uploaded = UploadedScene {
             clusters_buf,
             dag_meta_buf,
             geom_data_buf,
             voxel_bricks_buf,
-            gi_irradiance_buf,
+            gi_irradiance_buf: gi.irradiance_buf,
             instances_buf,
-            gi_origin,
-            gi_inv_cell,
-            gi_dims,
-            bounds_min,
-            bounds_max,
-            gpu_tri_cap,
-            gpu_voxel_cap,
+            gi_origin: gi.origin,
+            gi_inv_cell: gi.inv_cell,
+            gi_dims: gi.dims,
+            bounds_min: packed.bounds_min,
+            bounds_max: packed.bounds_max,
+            gpu_tri_cap: packed.gpu_tri_cap,
+            gpu_voxel_cap: packed.gpu_voxel_cap,
+            first_inst_cluster_count: packed.instances[0].mesh_range[1] as usize,
+            mesh_ranges: packed.mesh_ranges,
+            instances: packed.instances,
             instance_count: scene.instances.len(),
-            first_inst_cluster_count,
             max_clusters_per_mesh,
             cluster_meta,
             voxel_meta,
         };
 
-        install_uploaded_scene(st, uploaded, occluded_cap);
+        install_uploaded_scene(st, uploaded, packed.occluded_cap);
         self.last_dag_cut_stats = None;
+    }
+
+    /// Brings the uploaded scene in line with `scene`, writing only the instance buffer when
+    /// the meshes are unchanged. The uploaded GI grid is kept either way.
+    fn sync_instanced_scene(&mut self, scene: &DagScene) -> Result<(), GpuError> {
+        let st = self.state.as_mut().expect("visbuffer state alive");
+        let uploaded = st.scene.as_mut().ok_or_else(|| {
+            GpuError::InvalidInput(
+                "GpuVisBufferRenderer::render_instanced_two_pass called before upload_instanced_scene"
+                    .to_owned(),
+            )
+        })?;
+        let packed = pack_instances(scene);
+        if uploaded.mesh_ranges == packed.mesh_ranges && uploaded.has_meshes_of(scene) {
+            let bytes: &[u8] = bytemuck::cast_slice(&packed.instances);
+            if uploaded.instance_count == scene.instances.len()
+                && bytes == bytemuck::cast_slice::<_, u8>(&uploaded.instances)
+            {
+                return Ok(());
+            }
+            let fs = st.frame_state.get_mut().unwrap_or_else(|e| e.into_inner());
+            if bytes.len() as u64 <= uploaded.instances_buf.size()
+                && packed.gpu_tri_cap + packed.gpu_voxel_cap <= fs.active_items_capacity
+                && packed.occluded_cap <= fs.occluded_cluster_capacity
+            {
+                st.queue.write_buffer(&uploaded.instances_buf, 0, bytes);
+                uploaded.bounds_min = packed.bounds_min;
+                uploaded.bounds_max = packed.bounds_max;
+                uploaded.gpu_tri_cap = packed.gpu_tri_cap;
+                uploaded.gpu_voxel_cap = packed.gpu_voxel_cap;
+                uploaded.instance_count = scene.instances.len();
+                uploaded.first_inst_cluster_count = packed.instances[0].mesh_range[1] as usize;
+                uploaded.instances = packed.instances;
+                fs.hiz_valid = false;
+                return Ok(());
+            }
+        }
+        let gi = UploadedGi {
+            irradiance_buf: uploaded.gi_irradiance_buf.clone(),
+            origin: uploaded.gi_origin,
+            inv_cell: uploaded.gi_inv_cell,
+            dims: uploaded.gi_dims,
+        };
+        self.upload_instanced_scene_with_gi(scene, gi);
+        Ok(())
     }
 
     /// Partially updates vertex buffers, cluster metadata, DAG cut metadata (`dag_meta_buf`),
@@ -1421,19 +1490,20 @@ impl GpuVisBufferRenderer {
             }
 
             if let Some(bi) = c.voxel_brick_idx
-                && let (Some(brick), Some(vmeta)) = (dag.voxels.get(bi), scene.voxel_meta.get_mut(bi))
-                {
-                    let gpu_brick = pack_gpu_voxel_brick(brick);
-                    let brick_bytes = bytemuck::bytes_of(&gpu_brick);
-                    st.queue.write_buffer(
-                        &scene.voxel_bricks_buf,
-                        (bi as u64) * (std::mem::size_of::<GpuVoxelBrick>() as u64),
-                        brick_bytes,
-                    );
-                    bytes_written += brick_bytes.len();
-                    vmeta.center = brick.center;
-                    vmeta.half_extent = brick.half_extent;
-                }
+                && let (Some(brick), Some(vmeta)) =
+                    (dag.voxels.get(bi), scene.voxel_meta.get_mut(bi))
+            {
+                let gpu_brick = pack_gpu_voxel_brick(brick);
+                let brick_bytes = bytemuck::bytes_of(&gpu_brick);
+                st.queue.write_buffer(
+                    &scene.voxel_bricks_buf,
+                    (bi as u64) * (std::mem::size_of::<GpuVoxelBrick>() as u64),
+                    brick_bytes,
+                );
+                bytes_written += brick_bytes.len();
+                vmeta.center = brick.center;
+                vmeta.half_extent = brick.half_extent;
+            }
 
             if let Some(gid) = c.parent_group {
                 cur_groups.push(gid);
@@ -1526,7 +1596,12 @@ impl GpuVisBufferRenderer {
         Ok((pixels, stats))
     }
 
-    /// Zero-readback GPU-driven `AG-7` + `AG-8` two-pass render for an uploaded instanced `DagScene`.
+    /// Zero-readback GPU-driven `AG-7` + `AG-8` two-pass render of an instanced `DagScene`.
+    ///
+    /// Needs an earlier upload, which supplies the GI grid. Instances and meshes that were
+    /// changed, added or removed since then are uploaded first. A mesh counts as changed when
+    /// a cluster's vertex count, triangle count or bounding sphere, or a voxel brick's bounds,
+    /// differ; after any other mesh edit call [`Self::upload_instanced_scene`].
     pub fn render_instanced_two_pass(
         &mut self,
         scene: &DagScene,
@@ -1536,20 +1611,7 @@ impl GpuVisBufferRenderer {
         width: u32,
         height: u32,
     ) -> Result<(Vec<u8>, GpuDagCutStats), GpuError> {
-        let st = self.state.as_ref().expect("visbuffer state alive");
-        let uploaded = st.scene.as_ref().ok_or_else(|| {
-            GpuError::InvalidInput(
-                "GpuVisBufferRenderer::render_instanced_two_pass called before upload_instanced_scene"
-                    .to_owned(),
-            )
-        })?;
-        if uploaded.instance_count != scene.instances.len() {
-            return Err(GpuError::InvalidInput(format!(
-                "uploaded instance count ({}) does not match DagScene ({}); call upload_instanced_scene first",
-                uploaded.instance_count,
-                scene.instances.len()
-            )));
-        }
+        self.sync_instanced_scene(scene)?;
         let (pixels, stats) = self.render_two_pass_internal(view, cfg, mode, width, height)?;
         self.last_dag_cut_stats = Some(stats);
         Ok((pixels, stats))
@@ -1658,8 +1720,15 @@ impl GpuVisBufferRenderer {
 
         let (forward, right, up, tan_half_v, tan_half_h, view_proj) =
             build_camera_matrices(view, width, height);
-        let frustum_planes =
-            build_cpu_compatible_frustum_planes(view.eye, view.fov_y_rad, width, height, forward, right, up);
+        let frustum_planes = build_cpu_compatible_frustum_planes(
+            view.eye,
+            view.fov_y_rad,
+            width,
+            height,
+            forward,
+            right,
+            up,
+        );
         let proj_scale = (height as f32) / (2.0 * tan_half_v.max(1e-4));
 
         let flags = u32::from(view.enable_frustum)
@@ -1781,7 +1850,10 @@ impl GpuVisBufferRenderer {
 
         let bg_scene = fs.bg_scene.as_ref().expect("bg_scene initialized");
         let bg_cull = fs.bg_cull.as_ref().expect("bg_cull initialized");
-        let bg_dag_compact = fs.bg_dag_compact.as_ref().expect("bg_dag_compact initialized");
+        let bg_dag_compact = fs
+            .bg_dag_compact
+            .as_ref()
+            .expect("bg_dag_compact initialized");
 
         let mut encoder = st
             .device
@@ -1811,7 +1883,10 @@ impl GpuVisBufferRenderer {
                 let (wx, wy) = if instance_count <= 1 {
                     dispatch_1d_grid((first_inst_cluster_count as u32).div_ceil(64))
                 } else {
-                    ((max_clusters_per_mesh as u32).div_ceil(64).max(1), instance_count as u32)
+                    (
+                        (max_clusters_per_mesh as u32).div_ceil(64).max(1),
+                        instance_count as u32,
+                    )
                 };
                 if wx > 0 && wy > 0 {
                     let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
@@ -2095,7 +2170,9 @@ impl GpuVisBufferRenderer {
         }
         let st = self.state.as_ref().expect("visbuffer state alive");
         let scene = st.scene.as_ref().ok_or_else(|| {
-            GpuError::InvalidInput("GpuVisBufferRenderer::render called before upload_scene".to_owned())
+            GpuError::InvalidInput(
+                "GpuVisBufferRenderer::render called before upload_scene".to_owned(),
+            )
         })?;
 
         let mut fs = st.frame_state.lock().unwrap_or_else(|e| e.into_inner());
@@ -2445,11 +2522,7 @@ fn install_uploaded_scene(st: &mut VisState, scene: UploadedScene, occluded_cap:
     st.scene = Some(scene);
 }
 
-fn rebuild_cull_and_compact_bgs(
-    st: &VisState,
-    scene: &UploadedScene,
-    fs: &mut DynamicFrameState,
-) {
+fn rebuild_cull_and_compact_bgs(st: &VisState, scene: &UploadedScene, fs: &mut DynamicFrameState) {
     fs.bg_cull = Some(make_cull_bg(
         &st.device,
         &st.bgl_cull,
@@ -2495,6 +2568,58 @@ fn pack_gi_data(gi: Option<&VoxelGiGrid>) -> (Vec<[f32; 4]>, [f32; 3], f32, [u32
             )
         }
         _ => (vec![[0.0_f32; 4]], [0.0; 3], 1.0, [1u32, 1u32, 1u32, 0u32]),
+    }
+}
+
+fn pack_instances(scene: &DagScene) -> PackedInstances {
+    let mut mesh_ranges = Vec::with_capacity(scene.meshes.len());
+    let (mut cluster_offset, mut voxel_offset) = (0u32, 0u32);
+    for slot in &scene.meshes {
+        let cluster_count = slot.dag.clusters.len() as u32;
+        mesh_ranges.push((cluster_offset, cluster_count, voxel_offset));
+        cluster_offset += cluster_count;
+        voxel_offset += slot.dag.voxels.len() as u32;
+    }
+
+    let mut instances = Vec::with_capacity(scene.instances.len().max(1));
+    let mut bounds_min = [f32::INFINITY; 3];
+    let mut bounds_max = [f32::NEG_INFINITY; 3];
+    let mut total_instanced_clusters = 0usize;
+    for inst in &scene.instances {
+        let (cluster_offset, cluster_count, voxel_offset) =
+            mesh_ranges.get(inst.mesh_id).copied().unwrap_or((0, 0, 0));
+        total_instanced_clusters += cluster_count as usize;
+        let center = inst.world_bounds_center;
+        let radius = inst.world_bounds_radius;
+        for k in 0..3 {
+            bounds_min[k] = bounds_min[k].min(center[k] - radius);
+            bounds_max[k] = bounds_max[k].max(center[k] + radius);
+        }
+        let tint = inst.color_tint;
+        instances.push(GpuInstance {
+            model: inst.model_matrix,
+            inv_model: inst.inv_model_matrix,
+            sphere_center_scale: [center[0], center[1], center[2], inst.uniform_scale],
+            mesh_range: [cluster_offset, cluster_count, voxel_offset, inst.flags],
+            tint_and_radius: [tint[0], tint[1], tint[2], radius],
+        });
+    }
+    if instances.is_empty() {
+        instances.push(GpuInstance::zeroed());
+    }
+    if !bounds_min[0].is_finite() {
+        bounds_min = [0.0; 3];
+        bounds_max = [0.0; 3];
+    }
+
+    PackedInstances {
+        mesh_ranges,
+        instances,
+        bounds_min,
+        bounds_max,
+        gpu_tri_cap: scene.total_instanced_tri_count().clamp(65_536, 4_194_304),
+        gpu_voxel_cap: total_instanced_clusters.clamp(4_096, 524_288),
+        occluded_cap: total_instanced_clusters.clamp(16_384, 524_288),
     }
 }
 
