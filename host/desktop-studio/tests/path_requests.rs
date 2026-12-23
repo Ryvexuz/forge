@@ -1051,6 +1051,43 @@ fn dotted_names_save_export_and_reopen() {
 }
 
 #[test]
+fn project_names_keep_a_typed_extension() {
+    use PathRequestKind as P;
+    for kind in [P::ProjectSaveAs, P::ProjectOpen] {
+        for name in ["it's a project.bs", "scene v1.2.bs", "scene.BS", "a.json"] {
+            assert_eq!(
+                normalize_request_path(kind, name).unwrap(),
+                PathBuf::from(name)
+            );
+        }
+        for name in ["scene v1.2", "scene v1.2b", "a.b.c", "Dr. Who scene"] {
+            assert_eq!(
+                normalize_request_path(kind, name).unwrap(),
+                PathBuf::from(format!("{name}.bssession"))
+            );
+        }
+    }
+    // Exports still end in their own format.
+    assert_eq!(
+        normalize_request_path(P::ExportCadStl, "part.bs").unwrap(),
+        PathBuf::from("part.bs.stl")
+    );
+
+    let tmp = TempTestDir::new("project_bs");
+    let mut app = DesktopStudioApp::new_cpu_preview();
+    let project = tmp.path().join("it's a project.bs");
+    request(&mut app, P::ProjectSaveAs, &project).unwrap();
+    assert_eq!(names(tmp.path()), ["it's a project.bs"]);
+    assert_eq!(app.project_path(), Some(project.clone()));
+
+    // The exact name wins over a longer one beside it.
+    fs::write(tmp.path().join("it's a project.bs.bssession"), b"other").unwrap();
+    let mut reopened = DesktopStudioApp::new_cpu_preview();
+    request(&mut reopened, P::ProjectOpen, &project).unwrap();
+    assert_eq!(reopened.project_path(), Some(project));
+}
+
+#[test]
 fn drives_without_hard_links_still_never_overwrite() {
     let tmp = TempTestDir::new("no_hard_links");
     let errors = [

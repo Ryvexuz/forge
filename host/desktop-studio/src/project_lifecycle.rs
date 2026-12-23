@@ -257,7 +257,7 @@ fn current_image_doc_digest(app: &DesktopStudioApp) -> Option<Digest> {
     Some(sha256(&bytes))
 }
 
-/// Studio adds `.bssession` when the typed name does not end in it.
+/// Studio adds `.bssession` when the typed name has no extension.
 fn project_file(raw: &str) -> Result<PathBuf, String> {
     normalize_request_path(PathRequestKind::ProjectSaveAs, raw)
 }
