@@ -18,6 +18,8 @@ use crate::viewport::{
 use crate::win32_host::{HostEvent, Placement, Win32Window};
 use crate::{DesktopStudioApp, ZOOM_MAX, session, win32_host};
 
+mod ingress;
+
 /// Target spacing between interactive frames.
 const FRAME_INTERVAL_US: u64 = 16_000;
 
@@ -641,40 +643,24 @@ fn run_window(options: WindowOptions<'_>) -> Result<(), String> {
 
     // Always dispatch close requests, including those arriving during present.
     loop {
-        let dialog = app.confirming_close() || app.project_prompt_active();
-        window.set_text_capture(dialog || app.is_dev_text_editing() || app.showing_notebook());
-        let mut painted = Vec::new();
-        let events = app.trail_events(&mut window);
-        let input = !events.is_empty();
-        handled_inputs += events.len() as u64;
-        for ev in events {
-            let (keep_running, dab) = app.handle_window_event(ev, window.clock());
-            if ev == HostEvent::Close && keep_running {
-                window.cancel_close();
-            }
-            if let Some(dab) = dab {
-                painted.push(dab);
-            }
-            if let Err(message) = recovery_after_event(&mut app, &mut recovery, keep_running) {
-                app.show_ui_error("Recovery failed", &message);
-            }
-            if !keep_running {
-                eprintln!(
-                    "broadsword_studio: closed window={} presenter_mode={} adapter=\"{}\" frames={} skipped_frames={} input_events={}",
-                    window.backend_name(),
-                    window.presenter_mode().as_str(),
-                    window
-                        .presenter_adapter_name()
-                        .unwrap_or(window.presenter_mode().as_str()),
-                    presented_frames,
-                    window.presenter_skipped_frames(),
-                    handled_inputs,
-                );
-                return Ok(());
-            }
+        let input = ingress::pump(&mut app, &mut window, &mut recovery);
+        handled_inputs += input.received;
+        if !input.keep_running {
+            eprintln!(
+                "broadsword_studio: closed window={} presenter_mode={} adapter=\"{}\" frames={} skipped_frames={} input_events={}",
+                window.backend_name(),
+                window.presenter_mode().as_str(),
+                window
+                    .presenter_adapter_name()
+                    .unwrap_or(window.presenter_mode().as_str()),
+                presented_frames,
+                window.presenter_skipped_frames(),
+                handled_inputs,
+            );
+            return Ok(());
         }
         if let Some(r) = &mut recovery
-            && let Err(message) = r.update(&app, std::time::Instant::now(), input)
+            && let Err(message) = r.update(&app, std::time::Instant::now(), input.received != 0)
         {
             app.mode_status = format!("Recovery failed  /  {message}");
         }
@@ -711,7 +697,7 @@ fn run_window(options: WindowOptions<'_>) -> Result<(), String> {
         }
         presented_frames += 1;
         let present_us = window.clock().now_us();
-        for dab in painted {
+        for dab in input.painted {
             // A device timestamp ahead of the window clock has no latency to report.
             if dab.sample.t0_us > dab.painted_us || dab.painted_us > present_us {
                 continue;
