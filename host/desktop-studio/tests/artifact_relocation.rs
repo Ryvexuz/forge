@@ -119,6 +119,10 @@ fn draft_only_nested_group_must_have_the_same_identity_and_success_rebinds_the_l
         .unwrap();
     app.save_project_as(&a.file(PROJECT)).unwrap();
     let original = fs::read(a.file(PROJECT)).unwrap();
+    let absent = b.file("missing/library");
+    assert!(app.save_project_as(&absent.join(PROJECT)).is_err());
+    assert!(!b.file("missing").exists());
+    assert_eq!(app.project_path(), Some(a.file(PROJECT)));
     fs::copy(a.file("nested.bsg"), b.file("nested.bsg")).unwrap();
     material(&b.file("tint.bsg"), "0.75");
     let error = app.save_project_as(&b.file(PROJECT)).unwrap_err();

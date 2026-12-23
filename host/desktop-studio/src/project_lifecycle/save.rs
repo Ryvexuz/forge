@@ -33,7 +33,7 @@ impl DesktopStudioApp {
     }
 
     pub(crate) fn project_destination(&self, path: &Path) -> Result<ProjectPath, String> {
-        let project = ProjectPath::for_save(path)?;
+        let project = ProjectPath::for_save(path, self.needs_material_library())?;
         self.check_material_library_at(project.key().parent().ok_or("Missing project folder")?)?;
         Ok(project)
     }
@@ -98,6 +98,11 @@ impl DesktopStudioApp {
         };
         match result {
             Ok(_) => self.mode_status.push_str(" (F6)"),
+            Err(error) if self.project_path().is_none() && self.needs_material_library() => {
+                self.mode_status = format!(
+                    "Project save failed: {error}. Use Save As beside the linked material groups."
+                );
+            }
             Err(error) => self.mode_status = format!("Project save failed: {error}"),
         }
     }
@@ -122,7 +127,9 @@ impl DesktopStudioApp {
             )?;
         }
         self.note_project_model(&capture.data);
-        if self.material_panel.folder() != key.parent() {
+        if self.project_path().as_deref() != Some(path)
+            && self.material_panel.folder() != key.parent()
+        {
             self.material_panel.beside(&key);
         }
         self.adopt_project(path, &capture.data);
