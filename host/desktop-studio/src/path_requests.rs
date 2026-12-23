@@ -1,17 +1,23 @@
 //! Pending file and folder path request state (Wave 11).
 //!
 //! Backs the in-app typed path prompt for project save/open, deliverable
-//! exports, and DEM/OBJ/GLB imports, including path normalization, parent
-//! folder checks, read-only target protection, atomic writes, and explicit
-//! overwrite confirmation.
+//! exports, and imports, including path normalization, parent folder checks,
+//! read-only target protection, atomic writes, and explicit overwrite
+//! confirmation.
+//!
+//! [`PathRequestKind`] holds the prompts the Studio panels list. The documents
+//! edited in the DAW, Media, Image, EDA, CAD and Model editors use
+//! [`AuthoringPathKind`]. [`PathKind`] is either of them, and every function
+//! here takes both.
 
-use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 pub(crate) const MAX_PATH_CHARS: usize = 1024;
 const PROJECT_EXTENSION: &str = "bssession";
+const STEP_EXTENSIONS: &[&str] = &["step", "stp"];
 
 /// Kind of file path requested through the typed path prompt.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -65,22 +71,30 @@ impl PathRequestKind {
         !self.is_write()
     }
 
-    /// Default extension appended when the typed path has no extension.
+    /// Default extension, appended unless the typed name already ends in one
+    /// of [`Self::extensions`].
     ///
     /// Imports preserve the exact typed path so missing extensions are not
     /// silently rewritten.
     #[must_use]
     pub const fn default_extension(self) -> Option<&'static str> {
+        self.extensions().first().copied()
+    }
+
+    /// Extensions a typed name may end in, the default one first. Empty when
+    /// the typed name is always used as it is.
+    #[must_use]
+    pub const fn extensions(self) -> &'static [&'static str] {
         match self {
-            Self::ProjectSaveAs | Self::ProjectOpen => Some(PROJECT_EXTENSION),
-            Self::ExportCadStep => Some("step"),
-            Self::ExportCadStl => Some("stl"),
-            Self::ExportCadGcode => Some("nc"),
-            Self::ExportGeoSvg => Some("svg"),
-            Self::ExportImagePng => Some("png"),
-            Self::ExportDccHeroGlb => Some("glb"),
-            Self::ExportPlayableLevel => Some("bslevel"),
-            Self::ImportDem | Self::ImportObj | Self::ImportGlb => None,
+            Self::ProjectSaveAs | Self::ProjectOpen => &[PROJECT_EXTENSION],
+            Self::ExportCadStep => STEP_EXTENSIONS,
+            Self::ExportCadStl => &["stl"],
+            Self::ExportCadGcode => &["nc", "gcode", "ngc", "cnc", "tap"],
+            Self::ExportGeoSvg => &["svg"],
+            Self::ExportImagePng => &["png"],
+            Self::ExportDccHeroGlb => &["glb"],
+            Self::ExportPlayableLevel => &["bslevel"],
+            Self::ImportDem | Self::ImportObj | Self::ImportGlb => &[],
         }
     }
 
@@ -134,6 +148,261 @@ impl PathRequestKind {
     }
 }
 
+/// Path requested for a document edited in one of the authoring studios.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AuthoringPathKind {
+    /// Import a WAV file as a take in the open DAW song.
+    ImportDawWav,
+    /// Export the master of the open DAW song (`.wav`).
+    ExportDawWav,
+    /// Export master, stems and song of the open DAW song into a new folder.
+    ExportDawStems,
+    /// Open a DAW song (`.daw`).
+    OpenDawSong,
+    /// Save the open DAW song (`.daw`).
+    SaveDawSong,
+    /// Bind the selected Media clip to a video or audio file.
+    ImportFootage,
+    /// Import a PNG, JPEG or OpenEXR picture as an Image layer.
+    ImportPicture,
+    /// Export the Media reel as H.264/AAC (`.mp4`).
+    ExportMediaMp4,
+    /// Export the Media timeline as a CMX 3600 edit list (`.edl`).
+    ExportMediaEdl,
+    /// Export the board's Gerber and drill files into a new folder.
+    ExportEdaGerber,
+    /// Open a board document (`.bspcb2`).
+    OpenEdaBoard,
+    /// Save the open board document (`.bspcb2`).
+    SaveEdaBoard,
+    /// Export the open CAD part as STEP AP214 (`.step`).
+    ExportCadPartStep,
+    /// Export a drawing of the open CAD part as DXF R12 (`.dxf`).
+    ExportCadPartDxf,
+    /// Open an editable model (`.model`).
+    OpenModel,
+    /// Save the editable model (`.model`).
+    SaveModel,
+    /// Export a playable game package into a new folder.
+    ExportGamePackage,
+}
+
+impl AuthoringPathKind {
+    /// Every kind, for menus and tests.
+    pub const ALL: [Self; 17] = [
+        Self::ImportDawWav,
+        Self::ExportDawWav,
+        Self::ExportDawStems,
+        Self::OpenDawSong,
+        Self::SaveDawSong,
+        Self::ImportFootage,
+        Self::ImportPicture,
+        Self::ExportMediaMp4,
+        Self::ExportMediaEdl,
+        Self::ExportEdaGerber,
+        Self::OpenEdaBoard,
+        Self::SaveEdaBoard,
+        Self::ExportCadPartStep,
+        Self::ExportCadPartDxf,
+        Self::OpenModel,
+        Self::SaveModel,
+        Self::ExportGamePackage,
+    ];
+
+    /// Returns `true` when this request writes to disk.
+    #[must_use]
+    pub const fn is_write(self) -> bool {
+        !matches!(
+            self,
+            Self::ImportDawWav
+                | Self::OpenDawSong
+                | Self::ImportFootage
+                | Self::ImportPicture
+                | Self::OpenEdaBoard
+                | Self::OpenModel
+        )
+    }
+
+    /// Returns `true` when the path names a folder of files. Folder exports
+    /// only create a folder or fill an empty one. They never replace files.
+    #[must_use]
+    pub const fn is_folder(self) -> bool {
+        matches!(
+            self,
+            Self::ExportDawStems | Self::ExportEdaGerber | Self::ExportGamePackage
+        )
+    }
+
+    /// See [`PathRequestKind::extensions`].
+    #[must_use]
+    pub const fn extensions(self) -> &'static [&'static str] {
+        match self {
+            Self::ExportDawWav => &["wav"],
+            Self::OpenDawSong | Self::SaveDawSong => &["daw"],
+            Self::ExportMediaMp4 => &["mp4"],
+            Self::ExportMediaEdl => &["edl"],
+            Self::OpenEdaBoard | Self::SaveEdaBoard => &["bspcb2"],
+            Self::ExportCadPartStep => STEP_EXTENSIONS,
+            Self::ExportCadPartDxf => &["dxf"],
+            Self::OpenModel | Self::SaveModel => &["model"],
+            Self::ImportDawWav
+            | Self::ImportFootage
+            | Self::ImportPicture
+            | Self::ExportDawStems
+            | Self::ExportEdaGerber
+            | Self::ExportGamePackage => &[],
+        }
+    }
+
+    /// Modal title shown while editing the path.
+    #[must_use]
+    pub const fn title(self) -> &'static str {
+        match self {
+            Self::ImportDawWav => "Import WAV",
+            Self::ExportDawWav => "Export master WAV",
+            Self::ExportDawStems => "Export stems to folder",
+            Self::OpenDawSong => "Open song",
+            Self::SaveDawSong => "Save song as",
+            Self::ImportFootage => "Import footage",
+            Self::ImportPicture => "Import picture",
+            Self::ExportMediaMp4 => "Export MP4",
+            Self::ExportMediaEdl => "Export EDL",
+            Self::ExportEdaGerber => "Export Gerber to folder",
+            Self::OpenEdaBoard => "Open board",
+            Self::SaveEdaBoard => "Save board as",
+            Self::ExportCadPartStep => "Export part STEP",
+            Self::ExportCadPartDxf => "Export part DXF",
+            Self::OpenModel => "Open model",
+            Self::SaveModel => "Save model as",
+            Self::ExportGamePackage => "Export game to folder",
+        }
+    }
+
+    /// Short human-readable noun for error messages.
+    #[must_use]
+    pub const fn noun(self) -> &'static str {
+        match self {
+            Self::ImportDawWav | Self::ExportDawWav => "WAV",
+            Self::ExportDawStems => "stems",
+            Self::OpenDawSong | Self::SaveDawSong => "song",
+            Self::ImportFootage => "footage",
+            Self::ImportPicture => "picture",
+            Self::ExportMediaMp4 => "MP4",
+            Self::ExportMediaEdl => "EDL",
+            Self::ExportEdaGerber => "Gerber",
+            Self::OpenEdaBoard | Self::SaveEdaBoard => "board",
+            Self::ExportCadPartStep => "STEP",
+            Self::ExportCadPartDxf => "DXF",
+            Self::OpenModel | Self::SaveModel => "model",
+            Self::ExportGamePackage => "game package",
+        }
+    }
+
+    /// Banner header shown above the modal title.
+    #[must_use]
+    pub const fn category_header(self) -> &'static str {
+        match self {
+            Self::ImportDawWav | Self::ImportFootage | Self::ImportPicture => {
+                "B R O A D S W O R D    /    I M P O R T"
+            }
+            Self::OpenDawSong
+            | Self::SaveDawSong
+            | Self::OpenEdaBoard
+            | Self::SaveEdaBoard
+            | Self::OpenModel
+            | Self::SaveModel => "B R O A D S W O R D    /    D O C U M E N T",
+            _ => "B R O A D S W O R D    /    E X P O R T",
+        }
+    }
+}
+
+/// Any path request: a Studio one or one for an authored document.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PathKind {
+    Studio(PathRequestKind),
+    Authoring(AuthoringPathKind),
+}
+
+impl From<PathRequestKind> for PathKind {
+    fn from(kind: PathRequestKind) -> Self {
+        Self::Studio(kind)
+    }
+}
+
+impl From<AuthoringPathKind> for PathKind {
+    fn from(kind: AuthoringPathKind) -> Self {
+        Self::Authoring(kind)
+    }
+}
+
+impl PartialEq<PathRequestKind> for PathKind {
+    fn eq(&self, other: &PathRequestKind) -> bool {
+        matches!(self, Self::Studio(kind) if kind == other)
+    }
+}
+
+impl PartialEq<AuthoringPathKind> for PathKind {
+    fn eq(&self, other: &AuthoringPathKind) -> bool {
+        matches!(self, Self::Authoring(kind) if kind == other)
+    }
+}
+
+impl PathKind {
+    /// Returns `true` when this request writes to disk.
+    #[must_use]
+    pub const fn is_write(self) -> bool {
+        match self {
+            Self::Studio(kind) => kind.is_write(),
+            Self::Authoring(kind) => kind.is_write(),
+        }
+    }
+
+    /// See [`AuthoringPathKind::is_folder`].
+    #[must_use]
+    pub const fn is_folder(self) -> bool {
+        match self {
+            Self::Studio(_) => false,
+            Self::Authoring(kind) => kind.is_folder(),
+        }
+    }
+
+    /// See [`PathRequestKind::extensions`].
+    #[must_use]
+    pub const fn extensions(self) -> &'static [&'static str] {
+        match self {
+            Self::Studio(kind) => kind.extensions(),
+            Self::Authoring(kind) => kind.extensions(),
+        }
+    }
+
+    /// Modal title shown while editing the path.
+    #[must_use]
+    pub const fn title(self) -> &'static str {
+        match self {
+            Self::Studio(kind) => kind.title(),
+            Self::Authoring(kind) => kind.title(),
+        }
+    }
+
+    /// Banner header shown above the modal title.
+    #[must_use]
+    pub const fn category_header(self) -> &'static str {
+        match self {
+            Self::Studio(kind) => kind.category_header(),
+            Self::Authoring(kind) => kind.category_header(),
+        }
+    }
+
+    /// Short human-readable noun for error messages.
+    #[must_use]
+    pub const fn noun(self) -> &'static str {
+        match self {
+            Self::Studio(kind) => kind.noun(),
+            Self::Authoring(kind) => kind.noun(),
+        }
+    }
+}
+
 /// Options controlling path request validation and folder handling.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PathRequestOptions {
@@ -158,7 +427,7 @@ pub enum PathRequestPhase {
 /// State of the currently open path request modal.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ActivePathRequest {
-    pub kind: PathRequestKind,
+    pub kind: PathKind,
     pub text: String,
     pub phase: PathRequestPhase,
     pub error: Option<String>,
@@ -168,7 +437,7 @@ pub struct ActivePathRequest {
 /// Record of the most recently completed path request.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CompletedPathRequest {
-    pub kind: PathRequestKind,
+    pub kind: PathKind,
     pub path: PathBuf,
     pub overwrote_existing: bool,
 }
@@ -178,15 +447,12 @@ pub struct CompletedPathRequest {
 pub enum PathRequestOutcome {
     /// The request completed against `path`.
     Completed {
-        kind: PathRequestKind,
+        kind: PathKind,
         path: PathBuf,
         overwrote_existing: bool,
     },
     /// Target exists; the prompt is now awaiting explicit overwrite confirmation.
-    NeedsOverwriteConfirmation {
-        kind: PathRequestKind,
-        path: PathBuf,
-    },
+    NeedsOverwriteConfirmation { kind: PathKind, path: PathBuf },
     /// Opening a project with unsaved changes; awaiting discard confirmation.
     NeedsDiscardConfirmation { path: PathBuf, unsaved: String },
 }
@@ -211,9 +477,19 @@ impl PathRequestState {
         self.active.as_ref()
     }
 
-    /// Returns the active request kind, if any.
+    /// Returns the active Studio request kind. `None` when no request is open
+    /// or it is an [`AuthoringPathKind`], see [`Self::path_kind`].
     #[must_use]
     pub fn kind(&self) -> Option<PathRequestKind> {
+        match self.path_kind()? {
+            PathKind::Studio(kind) => Some(kind),
+            PathKind::Authoring(_) => None,
+        }
+    }
+
+    /// Returns the active request kind, if any.
+    #[must_use]
+    pub fn path_kind(&self) -> Option<PathKind> {
         self.active.as_ref().map(|req| req.kind)
     }
 
@@ -279,19 +555,19 @@ impl PathRequestState {
     }
 
     /// Opens a new path request with default options.
-    pub fn open(&mut self, kind: PathRequestKind, initial_text: impl Into<String>) {
+    pub fn open(&mut self, kind: impl Into<PathKind>, initial_text: impl Into<String>) {
         self.open_with_options(kind, initial_text, PathRequestOptions::default());
     }
 
     /// Opens a new path request with explicit options.
     pub fn open_with_options(
         &mut self,
-        kind: PathRequestKind,
+        kind: impl Into<PathKind>,
         initial_text: impl Into<String>,
         options: PathRequestOptions,
     ) {
         self.active = Some(ActivePathRequest {
-            kind,
+            kind: kind.into(),
             text: initial_text.into(),
             phase: PathRequestPhase::Editing,
             error: None,
@@ -381,7 +657,7 @@ impl PathRequestState {
 
     pub(crate) fn finish_completed(
         &mut self,
-        kind: PathRequestKind,
+        kind: PathKind,
         path: PathBuf,
         overwrote_existing: bool,
     ) {
@@ -405,9 +681,13 @@ pub(crate) fn display_file_label(path: &Path) -> String {
 /// Normalizes a user-typed path string for `kind`.
 ///
 /// Preserves spaces inside folder and file names, strips matching outer
-/// single or double quotes, rejects empty/directory/NUL inputs, and appends
-/// `kind.default_extension()` when no extension is present.
-pub fn normalize_request_path(kind: PathRequestKind, raw: &str) -> Result<PathBuf, String> {
+/// single or double quotes, rejects empty/directory/NUL inputs, and appends the
+/// default extension unless the name ends in one of [`PathKind::extensions`].
+/// Other dots belong to the name: `part v1.2` becomes `part v1.2.step`.
+///
+/// A path to open is kept as typed when only that exact file exists.
+pub fn normalize_request_path(kind: impl Into<PathKind>, raw: &str) -> Result<PathBuf, String> {
+    let kind = kind.into();
     let trimmed = raw.trim();
     let unquoted = if trimmed.len() >= 2
         && ((trimmed.starts_with('"') && trimmed.ends_with('"'))
@@ -419,11 +699,10 @@ pub fn normalize_request_path(kind: PathRequestKind, raw: &str) -> Result<PathBu
     };
     if unquoted.trim().is_empty() {
         return Err(
-            if matches!(
-                kind,
-                PathRequestKind::ProjectSaveAs | PathRequestKind::ProjectOpen
-            ) {
+            if kind == PathRequestKind::ProjectSaveAs || kind == PathRequestKind::ProjectOpen {
                 "Type a project path".into()
+            } else if kind.is_folder() {
+                "Type a folder path".into()
             } else {
                 "Type a file path".into()
             },
@@ -432,23 +711,39 @@ pub fn normalize_request_path(kind: PathRequestKind, raw: &str) -> Result<PathBu
     if unquoted.contains('\0') {
         return Err("Path contains an invalid NUL character".into());
     }
+    if kind.is_folder() {
+        let folder = PathBuf::from(unquoted.trim_end_matches(std::path::is_separator));
+        if folder.file_name().is_none() {
+            return Err("Type a name for the new folder".into());
+        }
+        return Ok(folder);
+    }
     if unquoted.ends_with('/') || unquoted.ends_with('\\') {
         return Err("Type a file name, not a folder".into());
     }
-    let mut path = PathBuf::from(unquoted);
+    let path = PathBuf::from(unquoted);
     if path.file_name().is_none() {
         return Err("Type a file name, not a folder".into());
     }
-    if let Some(ext) = kind.default_extension()
-        && path.extension().is_none()
-    {
-        path.set_extension(ext);
+    let has_extension = path.extension().is_some_and(|typed| {
+        kind.extensions()
+            .iter()
+            .any(|ext| typed.eq_ignore_ascii_case(ext))
+    });
+    let Some(default) = kind.extensions().first().filter(|_| !has_extension) else {
+        return Ok(path);
+    };
+    let dot = if unquoted.ends_with('.') { "" } else { "." };
+    let with_extension = PathBuf::from(format!("{unquoted}{dot}{default}"));
+    if !kind.is_write() && path.is_file() && !with_extension.is_file() {
+        return Ok(path);
     }
-    Ok(path)
+    Ok(with_extension)
 }
 
 /// Validates that a read/import path refers to an existing regular file.
-pub fn validate_read_target(kind: PathRequestKind, path: &Path) -> Result<(), String> {
+pub fn validate_read_target(kind: impl Into<PathKind>, path: &Path) -> Result<(), String> {
+    let kind = kind.into();
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         if !parent.exists() {
             if kind == PathRequestKind::ProjectOpen {
@@ -541,11 +836,50 @@ pub fn check_writable_target(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Accepts a folder export target that does not exist yet or is an empty folder.
+pub fn check_new_folder_target(path: &Path) -> Result<(), String> {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return Ok(());
+    };
+    if !meta.is_dir() {
+        return Err(format!("Target path is not a folder: {}", path.display()));
+    }
+    let mut entries =
+        fs::read_dir(path).map_err(|e| format!("Failed to read folder {}: {e}", path.display()))?;
+    if entries.next().is_some() {
+        return Err(format!(
+            "Folder is not empty — refusing to overwrite {}. Choose a new or empty folder",
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
+fn create_parent_folder(path: &Path) -> Result<(), String> {
+    match path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        Some(parent) => fs::create_dir_all(parent)
+            .map_err(|e| format!("Failed to create parent folder {}: {e}", parent.display())),
+        None => Ok(()),
+    }
+}
+
+/// An unused hidden name beside `path`, so publishing stays on one filesystem.
+fn staging_path(path: &Path) -> PathBuf {
+    static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+    loop {
+        let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let staged = path.with_file_name(format!(".tmp.forge_path.{}.{seq}", std::process::id()));
+        if !target_exists(&staged) {
+            return staged;
+        }
+    }
+}
+
 /// Atomically writes `bytes` to `path` via a unique sibling temp file.
 ///
 /// When `allow_overwrite` is `true`, publishes by renaming the staging file
-/// over `path`. When `allow_overwrite` is `false`, publishes with a no-replace
-/// hard link so a file created concurrently is never silently overwritten.
+/// over `path`. When `allow_overwrite` is `false`, a file that exists or is
+/// created concurrently is never overwritten, see [`write_new_bytes_with_link`].
 ///
 /// Refuses directory targets and read-only files up front, respects
 /// `create_missing_parents`, and cleans up any staging file on error so an
@@ -556,61 +890,134 @@ pub fn write_bytes_atomic(
     create_missing_parents: bool,
     allow_overwrite: bool,
 ) -> Result<(), String> {
-    static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+    write_file_staged(path, create_missing_parents, allow_overwrite, |staged| {
+        write_staged_bytes(staged, bytes)
+            .map_err(|e| format!("Failed to write {}: {e}", path.display()))
+    })
+}
 
+/// Writes `bytes` to the new file `path`, publishing it with `link` (normally
+/// [`std::fs::hard_link`]).
+///
+/// A hard link publishes the complete file and fails if `path` exists. FAT,
+/// exFAT and some network drives have no hard links. There `path` is created
+/// exclusively and filled from the staging file, which also refuses an existing
+/// file. The new file is removed again if filling it fails.
+pub fn write_new_bytes_with_link(
+    path: &Path,
+    bytes: &[u8],
+    create_missing_parents: bool,
+    link: impl FnOnce(&Path, &Path) -> io::Result<()>,
+) -> Result<(), String> {
     check_parent_folder(path, create_missing_parents)?;
     check_writable_target(path)?;
+    create_parent_folder(path)?;
+    let staged = staging_path(path);
+    let result = write_staged_bytes(&staged, bytes)
+        .map_err(|e| format!("Failed to write {}: {e}", path.display()))
+        .and_then(|()| publish_new_file(&staged, path, link));
+    finish_staging(&staged, result)
+}
 
-    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty())
-        && !parent.exists()
-    {
-        fs::create_dir_all(parent)
-            .map_err(|e| format!("Failed to create parent folder {}: {e}", parent.display()))?;
+/// Lets `build` write a staging file beside `path`, then publishes it.
+pub(crate) fn write_file_staged<T>(
+    path: &Path,
+    create_missing_parents: bool,
+    allow_overwrite: bool,
+    build: impl FnOnce(&Path) -> Result<T, String>,
+) -> Result<T, String> {
+    check_parent_folder(path, create_missing_parents)?;
+    check_writable_target(path)?;
+    create_parent_folder(path)?;
+    let staged = staging_path(path);
+    let result = build(&staged).and_then(|value| {
+        if allow_overwrite {
+            fs::rename(&staged, path)
+                .map_err(|e| format!("Failed to write {}: {e}", path.display()))?;
+        } else {
+            publish_new_file(&staged, path, |from, to| fs::hard_link(from, to))?;
+        }
+        Ok(value)
+    });
+    finish_staging(&staged, result)
+}
+
+/// Lets `build` create and fill a staging folder beside `path`, then renames
+/// it into place. `path` must be missing or an empty folder, also at the end.
+pub(crate) fn write_folder_staged<T>(
+    path: &Path,
+    create_missing_parents: bool,
+    build: impl FnOnce(&Path) -> Result<T, String>,
+) -> Result<T, String> {
+    check_parent_folder(path, create_missing_parents)?;
+    check_new_folder_target(path)?;
+    create_parent_folder(path)?;
+    let staged = staging_path(path);
+    let result = build(&staged).and_then(|value| {
+        // Renaming a folder replaces an empty folder on Unix and nothing on
+        // Windows. Neither replaces a file or a folder with content.
+        if cfg!(windows) && path.is_dir() {
+            fs::remove_dir(path)
+                .map_err(|e| format!("Failed to replace folder {}: {e}", path.display()))?;
+        }
+        fs::rename(&staged, path)
+            .map_err(|e| format!("Failed to write folder {}: {e}", path.display()))?;
+        Ok(value)
+    });
+    if result.is_err() {
+        let _ = fs::remove_dir_all(&staged);
     }
+    result
+}
 
-    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let temp_name = format!(".tmp.forge_path.{}.{seq}", std::process::id());
-    let temp_path = path.with_file_name(temp_name);
-
+fn write_staged_bytes(staged: &Path, bytes: &[u8]) -> io::Result<()> {
     let mut file = OpenOptions::new()
         .write(true)
         .create_new(true)
-        .open(&temp_path)
-        .map_err(|e| format!("Failed to write {}: {e}", path.display()))?;
+        .open(staged)?;
+    file.write_all(bytes)?;
+    file.sync_all()
+}
 
-    let write_res = file.write_all(bytes).and_then(|()| file.sync_all());
-    drop(file);
+fn publish_new_file(
+    staged: &Path,
+    path: &Path,
+    link: impl FnOnce(&Path, &Path) -> io::Result<()>,
+) -> Result<(), String> {
+    let published = match link(staged, path) {
+        // Drives report missing hard link support in different ways. If the
+        // folder itself is unusable, creating the file reports that.
+        Err(e) if e.kind() != io::ErrorKind::AlreadyExists => copy_to_new_file(staged, path),
+        done => done,
+    };
+    published.map_err(|e| {
+        if e.kind() == io::ErrorKind::AlreadyExists {
+            format!("Target exists — refusing to overwrite {}", path.display())
+        } else {
+            format!("Failed to write {}: {e}", path.display())
+        }
+    })
+}
 
-    if let Err(err) = write_res {
-        let _ = fs::remove_file(&temp_path);
-        return Err(format!("Failed to write {}: {err}", path.display()));
+fn copy_to_new_file(staged: &Path, path: &Path) -> io::Result<()> {
+    let mut from = File::open(staged)?;
+    let mut to = OpenOptions::new().write(true).create_new(true).open(path)?;
+    let copied = io::copy(&mut from, &mut to).and_then(|_| to.sync_all());
+    drop(to);
+    if copied.is_err() {
+        // This call created the file, so it holds nothing but the partial copy.
+        let _ = fs::remove_file(path);
     }
+    copied
+}
 
-    if allow_overwrite {
-        if let Err(err) = fs::rename(&temp_path, path) {
-            let _ = fs::remove_file(&temp_path);
-            return Err(format!("Failed to write {}: {err}", path.display()));
-        }
-    } else {
-        // Publish a complete file without a check-then-overwrite race.
-        let link_res = fs::hard_link(&temp_path, path);
-        let cleanup_res = fs::remove_file(&temp_path);
-        if let Err(err) = link_res {
-            if err.kind() == std::io::ErrorKind::AlreadyExists {
-                return Err(format!(
-                    "Target exists — refusing to overwrite {}",
-                    path.display()
-                ));
-            }
-            return Err(format!("Failed to write {}: {err}", path.display()));
-        }
-        if let Err(err) = cleanup_res {
-            return Err(format!(
-                "Failed to clean up staging file {}: {err}",
-                temp_path.display()
-            ));
-        }
+/// Removes what is left of a staging file.
+fn finish_staging<T>(staged: &Path, result: Result<T, String>) -> Result<T, String> {
+    match fs::remove_file(staged) {
+        Err(e) if result.is_ok() && e.kind() != io::ErrorKind::NotFound => Err(format!(
+            "Failed to clean up staging file {}: {e}",
+            staged.display()
+        )),
+        _ => result,
     }
-
-    Ok(())
 }

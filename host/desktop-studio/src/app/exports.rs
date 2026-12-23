@@ -11,11 +11,281 @@ use mediaio::export_rgba_png_bytes;
 
 use crate::app::frame::build_dcc_hero_mesh;
 use crate::app::package::StudioCliInputs;
+use crate::daw_io::BounceState;
+use crate::daw_workspace::DawWorkspace;
 use crate::modes_ui::resolve_scratch_file;
-use crate::path_requests::{check_parent_folder, check_writable_target, write_bytes_atomic};
+use crate::path_requests::{
+    check_parent_folder, check_writable_target, write_bytes_atomic, write_file_staged,
+    write_folder_staged,
+};
 use crate::sculpt::{TERRAIN_HEIGHT_SCALE, TERRAIN_WORLD_SIZE, sample_terrain_height};
 use crate::studio_shell::{self, StudioId, StudioMode};
 use crate::{DesktopStudioApp, cad_workspace, capability_pipeline, geo_real_import};
+
+/// Length of an MP4 export, the same reel as the Media panel's MP4 button.
+const MEDIA_MP4_FRAMES: usize = 30;
+
+/// Exports of the authored documents to a path chosen in the path prompt.
+/// File exports replace an existing file only with `allow_overwrite`. Folder
+/// exports never replace anything.
+impl DesktopStudioApp {
+    /// The open CAD part, evaluated first if its project was opened without OCCT.
+    fn open_cad_part_for_export(&mut self) -> Result<&cad_workspace::CadWorkspace, String> {
+        const NO_PART: &str = "no CAD part is open";
+        if self.showing_study() {
+            return Err("Use Study CAM for this project or return to the CAD preset".into());
+        }
+        let deferred = self.active_cad_part().ok_or(NO_PART)?.as_deferred();
+        if let Some(live) = deferred.map(|part| part.upgrade_to_live()).transpose()? {
+            self.set_cad_workspace(live);
+        }
+        self.cad_workspace().ok_or_else(|| NO_PART.to_owned())
+    }
+
+    /// Exports the open CAD part, not the panel's preset solid, as STEP AP214.
+    pub(crate) fn export_cad_part_step_to_path(
+        &mut self,
+        out_path: &Path,
+        create_missing_parents: bool,
+        allow_overwrite: bool,
+    ) -> Result<(), String> {
+        let step = self.open_cad_part_for_export()?.export_step_ap214()?;
+        write_bytes_atomic(
+            out_path,
+            &step.step_bytes,
+            create_missing_parents,
+            allow_overwrite,
+        )?;
+        self.last_step_export_path = Some(out_path.to_path_buf());
+        self.mode_status = format!(
+            "STEP {} ({}B, {} faces)",
+            step.part_id,
+            step.step_bytes.len(),
+            step.counts.faces
+        );
+        Ok(())
+    }
+
+    /// Exports top, front and right views of the open CAD part as DXF R12.
+    pub(crate) fn export_cad_part_dxf_to_path(
+        &mut self,
+        out_path: &Path,
+        create_missing_parents: bool,
+        allow_overwrite: bool,
+    ) -> Result<(), String> {
+        let dxf = self.open_cad_part_for_export()?.export_dxf_r12(
+            &[
+                assemblies_drawings::ViewKind::Top,
+                assemblies_drawings::ViewKind::Front,
+                assemblies_drawings::ViewKind::Right,
+            ],
+            &assemblies_drawings::OcctProjectionOptions::default(),
+        )?;
+        write_bytes_atomic(
+            out_path,
+            dxf.dxf_text.as_bytes(),
+            create_missing_parents,
+            allow_overwrite,
+        )?;
+        self.mode_status = format!("DXF {} ({}B)", dxf.part_id, dxf.dxf_text.len());
+        Ok(())
+    }
+
+    /// The open DAW song with an up-to-date bounce, rendering it now if needed.
+    fn bounced_daw_workspace(&mut self) -> Result<&mut DawWorkspace, String> {
+        let ws = self.shown_daw_workspace()?;
+        if ws.track_names().is_empty() {
+            return Err("nothing to export: add an audio take or MIDI clip first".into());
+        }
+        let state = ws.poll_bounce();
+        if ws.last_bounce().is_none() {
+            if state == BounceState::Running {
+                return Err("a bounce is running. Export again once it has finished".into());
+            }
+            ws.bounce()?;
+        }
+        Ok(ws)
+    }
+
+    pub(crate) fn shown_daw_workspace(&mut self) -> Result<&mut DawWorkspace, String> {
+        if !self.showing_daw_workspace() {
+            return Err("Open DAW v2 Workspace first".into());
+        }
+        self.daw_workspace_mut()
+            .ok_or_else(|| "Open DAW v2 Workspace first".to_owned())
+    }
+
+    /// Exports the master of the open DAW song as one WAV file.
+    pub(crate) fn export_daw_wav_to_path(
+        &mut self,
+        out_path: &Path,
+        create_missing_parents: bool,
+        allow_overwrite: bool,
+    ) -> Result<(), String> {
+        let ws = self.bounced_daw_workspace()?;
+        let master = &ws.last_bounce().ok_or("missing bounced audio")?.master;
+        write_bytes_atomic(out_path, master, create_missing_parents, allow_overwrite)?;
+        let len = master.len();
+        self.sync_daw_ui_summary();
+        self.mode_status = format!("Exported master WAV ({len}B)");
+        Ok(())
+    }
+
+    /// Exports master, stems and `song.daw` of the open DAW song to a new folder.
+    pub(crate) fn export_daw_stems_to_folder(
+        &mut self,
+        dir: &Path,
+        create_missing_parents: bool,
+    ) -> Result<(), String> {
+        let ws = self.bounced_daw_workspace()?;
+        let export = write_folder_staged(dir, create_missing_parents, |staged| {
+            ws.export_bounce_wavs(staged, true)
+        })?;
+        self.sync_daw_ui_summary();
+        self.mode_status = format!(
+            "Exported {} WAV files to {}",
+            export.stem_paths.len() + 1,
+            dir.display()
+        );
+        Ok(())
+    }
+
+    /// Saves the open DAW song, which then belongs to `path`.
+    pub(crate) fn save_daw_song_to_path(
+        &mut self,
+        path: &Path,
+        create_missing_parents: bool,
+        allow_overwrite: bool,
+    ) -> Result<(), String> {
+        let ws = self.shown_daw_workspace()?;
+        let bytes = ws.save_daw_bytes()?;
+        write_bytes_atomic(path, &bytes, create_missing_parents, allow_overwrite)?;
+        // The name is ours now. Writing the same song again records the file
+        // in the workspace and clears its unsaved mark.
+        let len = ws.save_daw_file(path)?;
+        self.sync_daw_ui_summary();
+        self.mode_status = format!("Saved song ({len}B)");
+        Ok(())
+    }
+
+    /// Records the Media reel as an MP4.
+    pub(crate) fn export_media_mp4_to_path(
+        &mut self,
+        out_path: &Path,
+        create_missing_parents: bool,
+        allow_overwrite: bool,
+    ) -> Result<(), String> {
+        let len = write_file_staged(
+            out_path,
+            create_missing_parents,
+            allow_overwrite,
+            |staged| self.export_media_mp4(staged, MEDIA_MP4_FRAMES),
+        )?;
+        self.mode_status = format!("MP4 exported ({len}B)");
+        Ok(())
+    }
+
+    /// Exports the Media timeline as a CMX 3600 edit list.
+    pub(crate) fn export_media_edl_to_path(
+        &mut self,
+        out_path: &Path,
+        create_missing_parents: bool,
+        allow_overwrite: bool,
+    ) -> Result<(), String> {
+        check_parent_folder(out_path, create_missing_parents)?;
+        check_writable_target(out_path)?;
+        let (uri, edl) = self
+            .workspace
+            .interactive
+            .media
+            .export_edl_and_publish(&mut self.workspace.context.doc)?;
+        write_bytes_atomic(
+            out_path,
+            edl.as_bytes(),
+            create_missing_parents,
+            allow_overwrite,
+        )?;
+        self.workspace.context.selected_uri = Some(uri);
+        self.mode_status = format!("EDL exported ({}B)", edl.len());
+        Ok(())
+    }
+
+    /// Exports the verified fabrication bundle of the open `.bspcb2` board, or
+    /// the review bundle of the grid board when no board document is open.
+    pub(crate) fn export_eda_gerber_to_folder(
+        &mut self,
+        dir: &Path,
+        create_missing_parents: bool,
+    ) -> Result<(), String> {
+        let command = if self.eda_board_doc().is_some() {
+            "eda_doc_export"
+        } else {
+            "eda_export"
+        };
+        write_folder_staged(dir, create_missing_parents, |staged| {
+            self.eda_command(&format!("{command} {}", staged.display()))
+        })?;
+        self.mode_status = format!("Exported Gerber files to {}", dir.display());
+        Ok(())
+    }
+
+    /// Saves the open board document as `.bspcb2`.
+    pub(crate) fn save_eda_board_to_path(
+        &mut self,
+        path: &Path,
+        create_missing_parents: bool,
+        allow_overwrite: bool,
+    ) -> Result<(), String> {
+        let board = self
+            .eda_board_doc()
+            .ok_or("No active .bspcb2 board document")?;
+        let name = board.name.clone();
+        let text = board.encode_bspcb2()?;
+        write_bytes_atomic(
+            path,
+            text.as_bytes(),
+            create_missing_parents,
+            allow_overwrite,
+        )?;
+        self.mark_eda_doc_saved();
+        self.mode_status = format!("Saved board {name}");
+        Ok(())
+    }
+
+    /// Saves the shown editable model, which then belongs to `path`.
+    pub(crate) fn save_model_to_path(
+        &mut self,
+        path: &Path,
+        create_missing_parents: bool,
+        allow_overwrite: bool,
+    ) -> Result<(), String> {
+        // Reports why there is no model to save, for example a hidden one.
+        self.model_command("query model")?;
+        let text = self.model.as_ref().ok_or("no editable model")?.serialize();
+        write_bytes_atomic(
+            path,
+            text.as_bytes(),
+            create_missing_parents,
+            allow_overwrite,
+        )?;
+        self.model_saved = Some((path.to_path_buf(), text));
+        self.mode_status = format!("Saved {}", path.display());
+        Ok(())
+    }
+
+    /// Exports a verified portable game package to a new folder.
+    pub(crate) fn export_game_package_to_folder(
+        &mut self,
+        dir: &Path,
+        create_missing_parents: bool,
+    ) -> Result<(), String> {
+        write_folder_staged(dir, create_missing_parents, |staged| {
+            self.export_portable_game_package(staged, None)
+        })?;
+        self.mode_status = format!("Exported game to {}", dir.display());
+        Ok(())
+    }
+}
 
 impl DesktopStudioApp {
     /// Exports the active CAD solid to STEP AP214 at a chosen path and publishes to `LiveDocument`.
