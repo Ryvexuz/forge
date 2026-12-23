@@ -9,7 +9,7 @@
 
 use std::collections::BTreeMap;
 
-use asset_db::{AssetId, AssetKind, sha256_hex};
+use asset_db::{AssetDb, AssetId, AssetKind, sha256_hex};
 
 use crate::capabilities::CAPABILITY_SCHEMA_VERSION;
 use crate::protocol::{
@@ -45,6 +45,83 @@ pub struct CapabilityPolicy {
     pub denied_capabilities: Vec<String>,
 }
 
+/// Renderers write texture records. Refuse an output that would replace a
+/// scene input, including an AOV alias or a provider's default destination.
+pub fn check_render_target(session: &AgentSession, uri: &str) -> Result<(), AgentError> {
+    if uri.trim().is_empty() || uri.contains('\0') {
+        return Err(AgentError::ValidationFailed(
+            "output_uri must be nonblank and contain no NUL".to_string(),
+        ));
+    }
+    if session
+        .doc
+        .db
+        .get_by_uri(uri)
+        .is_some_and(|r| r.kind != AssetKind::Texture)
+        || session
+            .materials
+            .values()
+            .any(|m| m.albedo_texture_uri.as_deref() == Some(uri))
+        || session
+            .lights
+            .values()
+            .any(|l| l.environment_hdri_uri.as_deref() == Some(uri))
+    {
+        return Err(AgentError::ValidationFailed(format!(
+            "render output would overwrite a scene input or non-texture asset: {uri}"
+        )));
+    }
+    Ok(())
+}
+
+fn require_texture(db: &AssetDb, uri: &str, role: &str) -> Result<AssetId, AgentError> {
+    let record = db.get_by_uri(uri).ok_or_else(|| {
+        AgentError::ValidationFailed(format!("referenced {role} not found: {uri}"))
+    })?;
+    if record.kind != AssetKind::Texture {
+        return Err(AgentError::ValidationFailed(format!(
+            "referenced {role} must be a texture: {uri}"
+        )));
+    }
+    Ok(record.id)
+}
+
+/// Stage a record and just its managed texture edge on the caller's candidate
+/// database. Replacing a binding must not keep the old texture as a dependency.
+fn stage_binding(
+    db: &mut AssetDb,
+    uri: String,
+    kind: AssetKind,
+    payload: Vec<u8>,
+    mut metadata: BTreeMap<String, String>,
+    key: &str,
+    texture: Option<&str>,
+) -> Result<AssetId, AgentError> {
+    let previous = db.get_by_uri(&uri);
+    if previous.is_some_and(|record| record.kind != kind) {
+        return Err(AgentError::ValidationFailed(format!(
+            "configuration target has a different asset kind: {uri}"
+        )));
+    }
+    let old_texture = previous
+        .and_then(|record| record.metadata.get(key))
+        .and_then(|path| db.get_by_uri(path))
+        .map(|record| record.id);
+    if let Some(path) = texture {
+        metadata.insert(key.into(), path.to_string());
+    }
+    let id = db.upsert(uri, kind, payload, metadata);
+    if let Some(old) = old_texture {
+        db.remove_dependency(id, old);
+    }
+    if let Some(path) = texture {
+        let target = require_texture(db, path, key)?;
+        db.add_dependency(id, target)
+            .map_err(|e| AgentError::ValidationFailed(e.to_string()))?;
+    }
+    Ok(id)
+}
+
 /// Validates schema version, capability policy, resource budgets, and parameter bounds
 /// for any `v1` [`AgentRequest`] without mutating session state or running compute backends.
 pub fn preflight_request(session: &AgentSession, req: &AgentRequest) -> Result<(), AgentError> {
@@ -78,6 +155,16 @@ pub fn preflight_request(session: &AgentSession, req: &AgentRequest) -> Result<(
             if entity_id.trim().is_empty() {
                 return Err(AgentError::ValidationFailed(
                     "entity_id must not be empty".to_string(),
+                ));
+            }
+            if session
+                .doc
+                .db
+                .get_by_uri(&format!("scene://entities/{entity_id}"))
+                .is_some_and(|asset| asset.kind != AssetKind::Scene)
+            {
+                return Err(AgentError::ValidationFailed(
+                    "scene target has a different asset kind".into(),
                 ));
             }
             if !session.entities.contains_key(entity_id)
@@ -119,25 +206,26 @@ pub fn preflight_request(session: &AgentSession, req: &AgentRequest) -> Result<(
                     "metallic must be in [0.0, 1.0]".to_string(),
                 ));
             }
-            if let Some(tex_uri) = albedo_texture_uri
-                && session.doc.db.get_by_uri(tex_uri).is_none()
-            {
-                return Err(AgentError::ValidationFailed(format!(
-                    "referenced albedo texture not found: {tex_uri}"
-                )));
+            if let Some(uri) = albedo_texture_uri {
+                require_texture(&session.doc.db, uri, "albedo texture")?;
             }
             Ok(())
         }
         AgentOperation::ConfigureLighting {
             light_id,
+            light_type,
             direction_or_pos,
             color_rgb,
             intensity,
             environment_hdri_uri,
-            ..
         } => {
             check_cap_allowed(session, "lighting.configure")?;
             validate_vec3_finite(direction_or_pos, "direction_or_pos")?;
+            if *light_type == LightKind::Directional && *direction_or_pos == [0.0; 3] {
+                return Err(AgentError::ValidationFailed(
+                    "directional light requires a nonzero direction".into(),
+                ));
+            }
             for &c in color_rgb {
                 if !c.is_finite() || c < 0.0 {
                     return Err(AgentError::ValidationFailed(
@@ -155,12 +243,8 @@ pub fn preflight_request(session: &AgentSession, req: &AgentRequest) -> Result<(
                     "light_id must not be empty".to_string(),
                 ));
             }
-            if let Some(hdri_uri) = environment_hdri_uri
-                && session.doc.db.get_by_uri(hdri_uri).is_none()
-            {
-                return Err(AgentError::ValidationFailed(format!(
-                    "referenced environment HDRI not found: {hdri_uri}"
-                )));
+            if let Some(uri) = environment_hdri_uri {
+                require_texture(&session.doc.db, uri, "environment HDRI")?;
             }
             Ok(())
         }
@@ -173,12 +257,9 @@ pub fn preflight_request(session: &AgentSession, req: &AgentRequest) -> Result<(
             ..
         } => {
             check_cap_allowed(session, "rendering.invoke_headless")?;
-            if output_uri.trim().is_empty() || output_uri.contains('\0') {
-                return Err(AgentError::ValidationFailed(
-                    "output_uri must be nonblank and contain no NUL".to_string(),
-                ));
-            }
+            check_render_target(session, output_uri)?;
             for (i, name) in aovs.iter().enumerate() {
+                check_render_target(session, &format!("{output_uri}.aov.{name}"))?;
                 if !matches!(name.as_str(), "albedo" | "normal" | "beauty" | "radiance")
                     || aovs[..i].contains(name)
                 {
@@ -357,6 +438,15 @@ fn dispatch_layer0_operation(
             let mut meta = BTreeMap::new();
             meta.insert("role".into(), role.clone());
             meta.insert("visible".into(), visible.to_string());
+            // Keep the legacy human-readable payload and store a lossless XYZ
+            // rotation alongside it. Sub-centidegree edits need their own revision.
+            for (key, [x, y, z]) in [
+                ("position", position),
+                ("scale", scale),
+                ("rotation_deg", rotation_deg),
+            ] {
+                meta.insert(key.into(), format!("{x},{y},{z}"));
+            }
             meta.insert("unit".into(), "m".into());
             meta.insert("up_axis".into(), "Y".into());
             let payload = format!(
@@ -407,14 +497,6 @@ fn dispatch_layer0_operation(
             metallic,
             albedo_texture_uri,
         } => {
-            if dry_run {
-                return Ok(ResponsePayload::MaterialConfigured {
-                    entity_id,
-                    material_name,
-                    asset_id: 0,
-                });
-            }
-
             let mat_uri = format!("materials://{entity_id}/{material_name}");
             let payload = format!(
                 "mat={material_name};rgba={:.4},{:.4},{:.4},{:.4};rough={roughness:.4};metal={metallic:.4}",
@@ -423,24 +505,39 @@ fn dispatch_layer0_operation(
             .into_bytes();
             let mut meta = BTreeMap::new();
             meta.insert("entity_id".into(), entity_id.clone());
-            let mat_id = session
-                .doc
-                .db
-                .upsert(mat_uri, AssetKind::Material, payload, meta);
-
-            if let Some(tex_uri) = &albedo_texture_uri
-                && let Some(tex_id) = session.doc.db.get_by_uri(tex_uri).map(|r| r.id)
+            let mut db = session.doc.db.clone();
+            let mat_id = stage_binding(
+                &mut db,
+                mat_uri,
+                AssetKind::Material,
+                payload,
+                meta,
+                "albedo_texture_uri",
+                albedo_texture_uri.as_deref(),
+            )?;
+            let entity = session
+                .entities
+                .get_mut(&entity_id)
+                .ok_or_else(|| AgentError::UnknownEntity(entity_id.clone()))?;
+            if let Some(previous) = session.materials.get(&entity_id)
+                && let Some(old) = db
+                    .get_by_uri(&format!("materials://{entity_id}/{}", previous.material_name))
+                    .map(|r| r.id)
+                && old != mat_id
             {
-                session
-                    .doc
-                    .db
-                    .add_dependency(mat_id, tex_id)
-                    .map_err(|e| AgentError::ValidationFailed(e.to_string()))?;
+                db.remove_dependency(entity.asset_id, old);
             }
-            if let Some(ent) = session.entities.get_mut(&entity_id) {
-                ent.material = material_name.clone();
-                let _ = session.doc.db.add_dependency(ent.asset_id, mat_id);
+            db.add_dependency(entity.asset_id, mat_id)
+                .map_err(|e| AgentError::ValidationFailed(e.to_string()))?;
+            if dry_run {
+                return Ok(ResponsePayload::MaterialConfigured {
+                    entity_id,
+                    material_name,
+                    asset_id: 0,
+                });
             }
+            session.doc.db = db;
+            entity.material = material_name.clone();
             session.materials.insert(
                 entity_id.clone(),
                 ConfiguredMaterial {
@@ -466,14 +563,6 @@ fn dispatch_layer0_operation(
             intensity,
             environment_hdri_uri,
         } => {
-            if dry_run {
-                return Ok(ResponsePayload::LightingConfigured {
-                    light_id,
-                    light_type,
-                    asset_id: 0,
-                });
-            }
-
             let light_uri = format!("lighting://{light_id}");
             let payload = format!(
                 "light={light_id};type={};vec={:.4},{:.4},{:.4};rgb={:.4},{:.4},{:.4};int={intensity:.4}",
@@ -486,20 +575,24 @@ fn dispatch_layer0_operation(
                 color_rgb[2],
             )
             .into_bytes();
-            let light_asset_id =
-                session
-                    .doc
-                    .db
-                    .upsert(light_uri, AssetKind::Scene, payload, BTreeMap::new());
-            if let Some(hdri_uri) = &environment_hdri_uri
-                && let Some(hdri_id) = session.doc.db.get_by_uri(hdri_uri).map(|r| r.id)
-            {
-                session
-                    .doc
-                    .db
-                    .add_dependency(light_asset_id, hdri_id)
-                    .map_err(|e| AgentError::ValidationFailed(e.to_string()))?;
+            let mut db = session.doc.db.clone();
+            let light_asset_id = stage_binding(
+                &mut db,
+                light_uri,
+                AssetKind::Scene,
+                payload,
+                BTreeMap::new(),
+                "environment_hdri_uri",
+                environment_hdri_uri.as_deref(),
+            )?;
+            if dry_run {
+                return Ok(ResponsePayload::LightingConfigured {
+                    light_id,
+                    light_type,
+                    asset_id: 0,
+                });
             }
+            session.doc.db = db;
             session.lights.insert(
                 light_id.clone(),
                 ConfiguredLight {
