@@ -64,13 +64,22 @@ fn read_text(file: &File) -> io::Result<String> {
 }
 
 /// Keep the approved folder and incumbent fixed across validation and publication.
-struct ProjectPath {
+pub(crate) struct ProjectPath {
     path: PathBuf,
     directory: Metadata,
     incumbent: Option<Metadata>,
 }
 
 impl ProjectPath {
+    /// Keep the checked folder and incumbent across library preflight and save.
+    pub(crate) fn for_save(input: &Path) -> Result<Self, String> {
+        Self::resolve(input, true)
+    }
+
+    pub(crate) fn key(&self) -> &Path {
+        &self.path
+    }
+
     fn resolve(input: &Path, create_parents: bool) -> Result<Self, String> {
         crate::audio_mix::local(input)?;
         let name = input.file_name().ok_or("Missing project name")?;
@@ -311,8 +320,12 @@ impl Projects {
         Ok(())
     }
 
-    pub(crate) fn save(&self, path: &Path, data: &StudioSessionData) -> Result<(), String> {
-        self.save_observed(ProjectPath::resolve(path, true)?, data, true)
+    pub(crate) fn save(
+        &self,
+        project: ProjectPath,
+        data: &StudioSessionData,
+    ) -> Result<(), String> {
+        self.save_observed(project, data, true)
     }
 
     /// Save the named project. Only the open project (`current`) may be
@@ -320,11 +333,10 @@ impl Projects {
     /// even one this session opened or saved earlier.
     pub(crate) fn save_project(
         &self,
-        path: &Path,
+        project: ProjectPath,
         current: Option<&Path>,
         data: &StudioSessionData,
     ) -> Result<(), String> {
-        let project = ProjectPath::resolve(path, true)?;
         let is_current = current
             .and_then(|current| ProjectPath::resolve(current, false).ok())
             .is_some_and(|current| current.path == project.path);
@@ -334,10 +346,9 @@ impl Projects {
     /// Replace a Studio-owned slot or a regular file the user selected for overwrite.
     pub(crate) fn save_replacing(
         &self,
-        path: &Path,
+        project: ProjectPath,
         data: &StudioSessionData,
     ) -> Result<(), String> {
-        let project = ProjectPath::resolve(path, true)?;
         let digest = project.publish(data, Target::Replace)?;
         self.remember(project.path, digest);
         Ok(())

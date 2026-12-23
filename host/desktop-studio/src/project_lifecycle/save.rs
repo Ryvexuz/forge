@@ -7,7 +7,7 @@ use crate::{
     path_requests::{
         PathRequestKind, check_parent_folder, check_writable_target, normalize_request_path,
     },
-    session::{IMPORTED_MESH_DOC, StudioSessionData},
+    session::{IMPORTED_MESH_DOC, StudioSessionData, storage::ProjectPath},
 };
 use std::path::{Path, PathBuf};
 
@@ -32,15 +32,15 @@ impl DesktopStudioApp {
         }
     }
 
+    pub(crate) fn project_destination(&self, path: &Path) -> Result<ProjectPath, String> {
+        let project = ProjectPath::for_save(path)?;
+        self.check_material_library_at(project.key().parent().ok_or("Missing project folder")?)?;
+        Ok(project)
+    }
+
     /// Only a confirmed overwrite or the Studio-owned untitled quicksave slot.
     fn save_replacing_project(&mut self, path: &Path) -> Result<PathBuf, String> {
-        self.flush_pending_paint()?;
-        let capture = self.capture_project_for_save()?;
-        self.session_files.save_replacing(path, &capture.data)?;
-        self.note_project_model(&capture.data);
-        self.adopt_project(path, &capture.data);
-        self.mode_status = self.saved_status(path, capture.omitted_mesh.as_deref());
-        Ok(path.to_owned())
+        self.commit_project(path, true)
     }
 
     /// Record a project file as the current one after a save. Undo history is
@@ -104,10 +104,30 @@ impl DesktopStudioApp {
 
     /// Save to an observed project or create a new file exclusively.
     fn save_project_to(&mut self, path: &Path) -> Result<PathBuf, String> {
+        self.commit_project(path, false)
+    }
+
+    fn commit_project(&mut self, path: &Path, replace: bool) -> Result<PathBuf, String> {
         self.flush_pending_paint()?;
-        let capture = self.write_project(path)?;
+        let capture = self.capture_project_for_save()?;
+        let project = self.project_destination(path)?;
+        let key = project.key().to_owned();
+        if replace {
+            self.session_files.save_replacing(project, &capture.data)?;
+        } else {
+            self.session_files.save_project(
+                project,
+                self.project_path().as_deref(),
+                &capture.data,
+            )?;
+        }
+        self.note_project_model(&capture.data);
+        if self.material_panel.folder() != key.parent() {
+            self.material_panel.beside(&key);
+        }
         self.adopt_project(path, &capture.data);
         self.mode_status = self.saved_status(path, capture.omitted_mesh.as_deref());
+        let _ = self.report_project_dependencies();
         Ok(path.to_owned())
     }
 }

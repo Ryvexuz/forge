@@ -391,7 +391,7 @@ impl DesktopStudioApp {
         }
         if let Some(draft) = draft {
             self.graph_draft = Some(draft);
-            self.mode_status = "Recovered graph draft. Assign or abort it before saving.".into();
+            self.mode_status = "Recovered graph draft. Assign or abort it to finish editing.".into();
         }
         project_docs::install_all(self, prepared_docs);
         self.install_asset_gen_profiles(asset_gen_profiles);
@@ -445,18 +445,10 @@ impl DesktopStudioApp {
         if let Some(notice) = omitted_mesh {
             return Err(notice);
         }
-        self.session_files.save(path, &data)?;
+        self.session_files
+            .save(self.project_destination(path)?, &data)?;
         self.note_project_model(&data);
         Ok(())
-    }
-
-    /// Save or Save As: only the open project may be replaced.
-    pub(crate) fn write_project(&self, path: &Path) -> Result<ProjectCapture, String> {
-        let capture = self.capture_project_for_save()?;
-        self.session_files
-            .save_project(path, self.project_path().as_deref(), &capture.data)?;
-        self.note_project_model(&capture.data);
-        Ok(capture)
     }
 
     pub(crate) fn note_project_model(&self, data: &StudioSessionData) {
@@ -468,6 +460,12 @@ impl DesktopStudioApp {
     }
 
     pub fn load_session_from_path(&mut self, path: &Path) -> Result<StudioSessionData, String> {
+        let data = self.read_project_file(path)?;
+        let _ = self.report_project_dependencies();
+        Ok(data)
+    }
+
+    pub(crate) fn read_project_file(&mut self, path: &Path) -> Result<StudioSessionData, String> {
         let (data, key, digest) = session::storage::Projects::open(path)?;
         let folder = key.parent().ok_or("Missing project folder")?;
         self.apply_session_in(&data, folder)?;
