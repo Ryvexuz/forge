@@ -23,6 +23,10 @@ use parametric_cad::history::{Command as CadKernelCommand, CommandHistory};
 use parametric_cad::settings::ParametricConfig;
 
 use crate::cad_workspace::{ActiveCadPart, OcctBrepPreset};
+use crate::daw_workspace::{
+    DEFAULT_DAW_UNDO_CAPACITY, DEFAULT_DAW_UNDO_MEMORY_BUDGET_BYTES, DawUndoMemoryStats,
+    DawWorkspace,
+};
 use crate::eda_authoring::{self, BoardEdit};
 use crate::eda_board_doc::EdaBoardDocument;
 use crate::studio_shell::{
@@ -54,17 +58,27 @@ const CAD_SOLID_COUNT: usize = 3;
 const MIN_CAD_DIM_M: f32 = 0.02;
 const MAX_CAD_DIM_M: f32 = 10.0;
 
-/// One of the four studio document domains managed by `document_undo`.
+/// Studio document domains managed by `document_undo`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum DocumentKind {
     Cad,
     Eda,
     Sim,
     AudioPattern,
+    Daw,
 }
 
 impl DocumentKind {
+    /// The four always-present per-studio document histories (CAD, EDA, Sim, Audio pattern).
     pub const ALL: [Self; 4] = [Self::Cad, Self::Eda, Self::Sim, Self::AudioPattern];
+    /// All studio document domains managed by `document_undo`, including the Audio DAW v2 workspace.
+    pub const ALL_WITH_DAW: [Self; 5] = [
+        Self::Cad,
+        Self::Eda,
+        Self::Sim,
+        Self::AudioPattern,
+        Self::Daw,
+    ];
 
     pub const fn label(self) -> &'static str {
         match self {
@@ -72,6 +86,7 @@ impl DocumentKind {
             Self::Eda => "EDA",
             Self::Sim => "Sim",
             Self::AudioPattern => "Audio pattern",
+            Self::Daw => "DAW",
         }
     }
 
@@ -80,7 +95,7 @@ impl DocumentKind {
             Self::Cad => StudioId::Cad,
             Self::Eda => StudioId::Eda,
             Self::Sim => StudioId::SimAnalysis,
-            Self::AudioPattern => StudioId::Audio,
+            Self::AudioPattern | Self::Daw => StudioId::Audio,
         }
     }
 
@@ -1784,6 +1799,18 @@ pub(crate) struct State {
     eda: SyncedHistory<EdaDocumentState>,
     sim: SyncedHistory<SimStudioState>,
     audio_pattern: SyncedHistory<AudioPatternState>,
+    daw_capacity: usize,
+    daw_memory_budget_bytes: usize,
+}
+
+impl State {
+    pub(crate) fn daw_capacity(&self) -> usize {
+        self.daw_capacity
+    }
+
+    pub(crate) fn daw_memory_budget_bytes(&self) -> usize {
+        self.daw_memory_budget_bytes
+    }
 }
 
 impl Default for State {
@@ -1796,6 +1823,8 @@ impl Default for State {
             audio_pattern: SyncedHistory::new(audio_pattern_authored_digest(
                 &AudioPatternState::default(),
             )),
+            daw_capacity: DEFAULT_DAW_UNDO_CAPACITY,
+            daw_memory_budget_bytes: DEFAULT_DAW_UNDO_MEMORY_BUDGET_BYTES,
         }
     }
 }
@@ -1808,14 +1837,18 @@ impl DesktopStudioApp {
     /// Returns the [`DocumentKind`] owned by the currently active studio, if any.
     ///
     /// Returns `Some` even while a sub-editor (such as Study, Notebook, Motor, Sim Suite,
-    /// Mix, or DAW v2) is covering the studio so callers know not to fall through to terrain undo.
+    /// or Mix) is covering the studio so callers know not to fall through to terrain undo.
+    /// When the Audio Studio DAW v2 workspace is active, returns `Some(DocumentKind::Daw)`.
     pub fn studio_owns_document_undo(&self) -> Option<DocumentKind> {
+        if self.active_studio == StudioId::Audio && self.showing_daw_workspace() {
+            return Some(DocumentKind::Daw);
+        }
         DocumentKind::from_studio(self.active_studio)
     }
 
     /// Returns the [`DocumentKind`] whose document is currently active and directly
     /// editable in the active studio, or `None` when another studio, playtest, or a
-    /// sub-editor overlay (Study, Notebook, Motor, Sim Suite, Mix, DAW v2) is active.
+    /// non-document sub-editor overlay (Study, Notebook, Motor, Sim Suite, Mix) is active.
     pub fn active_undo_document(&self) -> Option<DocumentKind> {
         if self.playtest.is_some() {
             return None;
@@ -1830,9 +1863,8 @@ impl DesktopStudioApp {
             {
                 Some(DocumentKind::Sim)
             }
-            StudioId::Audio if !self.showing_mix() && !self.showing_daw_workspace() => {
-                Some(DocumentKind::AudioPattern)
-            }
+            StudioId::Audio if self.showing_daw_workspace() => Some(DocumentKind::Daw),
+            StudioId::Audio if !self.showing_mix() => Some(DocumentKind::AudioPattern),
             _ => None,
         }
     }
@@ -1843,8 +1875,8 @@ impl DesktopStudioApp {
     /// - Returns [`UndoDispatchOutcome::NotOwned`] only for studios outside
     ///   CAD, EDA, Sim, and Audio.
     /// - Returns [`UndoDispatchOutcome::NothingToApply`] when the active studio is
-    ///   one of the four owned studios and there is nothing to undo (or a sub-editor
-    ///   is covering it), signaling `W16-wire3` NOT to fall through to terrain undo.
+    ///   one of the owned studios and there is nothing to undo (or a sub-editor
+    ///   is covering it), signaling callers NOT to fall through to terrain undo.
     pub fn dispatch_document_undo(&mut self) -> Result<UndoDispatchOutcome, String> {
         let Some(owned) = self.studio_owns_document_undo() else {
             return Ok(UndoDispatchOutcome::NotOwned);
@@ -1886,6 +1918,7 @@ impl DesktopStudioApp {
             DocumentKind::Eda => self.undo_eda_document(),
             DocumentKind::Sim => self.undo_sim_document(),
             DocumentKind::AudioPattern => self.undo_audio_pattern_document(),
+            DocumentKind::Daw => self.undo_daw_document(),
         }
     }
 
@@ -1897,6 +1930,7 @@ impl DesktopStudioApp {
             DocumentKind::Eda => self.redo_eda_document(),
             DocumentKind::Sim => self.redo_sim_document(),
             DocumentKind::AudioPattern => self.redo_audio_pattern_document(),
+            DocumentKind::Daw => self.redo_daw_document(),
         }
     }
 
@@ -1953,6 +1987,7 @@ impl DesktopStudioApp {
                 .document_undo
                 .audio_pattern
                 .can_undo(self.audio_pattern_digest()),
+            DocumentKind::Daw => self.daw_ws.as_deref().is_some_and(DawWorkspace::can_undo),
         }
     }
 
@@ -1973,6 +2008,7 @@ impl DesktopStudioApp {
                 .document_undo
                 .audio_pattern
                 .can_redo(self.audio_pattern_digest()),
+            DocumentKind::Daw => self.daw_ws.as_deref().is_some_and(DawWorkspace::can_redo),
         }
     }
 
@@ -2001,11 +2037,12 @@ impl DesktopStudioApp {
                 .document_undo
                 .audio_pattern
                 .is_dirty(self.audio_pattern_digest()),
+            DocumentKind::Daw => self.daw_ws.as_deref().is_some_and(DawWorkspace::dirty),
         }
     }
 
     pub fn any_document_is_dirty(&self) -> bool {
-        DocumentKind::ALL
+        DocumentKind::ALL_WITH_DAW
             .into_iter()
             .any(|kind| self.document_is_dirty(kind))
     }
@@ -2046,6 +2083,28 @@ impl DesktopStudioApp {
                 .document_undo
                 .audio_pattern
                 .status(DocumentKind::AudioPattern, self.audio_pattern_digest()),
+            DocumentKind::Daw => match self.daw_ws.as_deref() {
+                Some(ws) => DocumentUndoStatus {
+                    document: DocumentKind::Daw,
+                    can_undo: ws.can_undo(),
+                    can_redo: ws.can_redo(),
+                    undo_len: ws.undo_len(),
+                    redo_len: ws.redo_len(),
+                    capacity: ws.undo_capacity(),
+                    dropped: ws.undo_dropped(),
+                    dirty: ws.dirty(),
+                },
+                None => DocumentUndoStatus {
+                    document: DocumentKind::Daw,
+                    can_undo: false,
+                    can_redo: false,
+                    undo_len: 0,
+                    redo_len: 0,
+                    capacity: self.document_undo.daw_capacity,
+                    dropped: 0,
+                    dirty: false,
+                },
+            },
         }
     }
 
@@ -2080,10 +2139,15 @@ impl DesktopStudioApp {
                 let digest = self.audio_pattern_digest();
                 self.document_undo.audio_pattern.mark_saved(digest);
             }
+            DocumentKind::Daw => {
+                if let Some(ws) = self.daw_ws.as_deref_mut() {
+                    ws.mark_saved();
+                }
+            }
         }
     }
 
-    /// Marks all four document histories clean at their current states after a full
+    /// Marks all studio document histories clean at their current states after a full
     /// project **save** (preserving valid undo/redo history while dropping any stale
     /// history whose live document diverged externally).
     ///
@@ -2092,7 +2156,7 @@ impl DesktopStudioApp {
     /// (or [`Self::clear_document_history`] for one document) so the previous
     /// document's undo/redo entries are cleared rather than retained.
     pub fn mark_all_documents_saved(&mut self) {
-        for kind in DocumentKind::ALL {
+        for kind in DocumentKind::ALL_WITH_DAW {
             self.mark_document_saved(kind);
         }
     }
@@ -2121,13 +2185,18 @@ impl DesktopStudioApp {
                 let digest = self.audio_pattern_digest();
                 self.document_undo.audio_pattern.clear(digest, clean);
             }
+            DocumentKind::Daw => {
+                if let Some(ws) = self.daw_ws.as_deref_mut() {
+                    ws.clear_undo_history(clean);
+                }
+            }
         }
     }
 
-    /// Clears all four document histories and synchronizes them to their current live
+    /// Clears all studio document histories and synchronizes them to their current live
     /// states (for example with `clean = true` immediately after loading a project).
     pub fn clear_all_document_histories(&mut self, clean: bool) {
-        for kind in DocumentKind::ALL {
+        for kind in DocumentKind::ALL_WITH_DAW {
             self.clear_document_history(kind, clean);
         }
     }
@@ -2182,10 +2251,17 @@ impl DesktopStudioApp {
                     .set_capacity(capacity)
                     .map_err(|e| e.to_string())
             }
+            DocumentKind::Daw => {
+                if let Some(ws) = self.daw_ws.as_deref_mut() {
+                    ws.set_undo_capacity(capacity)?;
+                }
+                self.document_undo.daw_capacity = capacity;
+                Ok(())
+            }
         }
     }
 
-    /// Sets the bounded undo history capacity for all four document domains (must be `>= 1`).
+    /// Sets the bounded undo history capacity for all studio document domains (must be `>= 1`).
     ///
     /// Fails atomically without modifying any document's capacity if any domain has
     /// an active undo group.
@@ -2201,13 +2277,98 @@ impl DesktopStudioApp {
             || self.document_undo.eda.tracked.is_group_active()
             || self.document_undo.sim.tracked.is_group_active()
             || self.document_undo.audio_pattern.tracked.is_group_active()
+            || self
+                .daw_ws
+                .as_deref()
+                .is_some_and(DawWorkspace::is_undo_group_active)
         {
             return Err(UndoError::GroupActive.to_string());
         }
-        for kind in DocumentKind::ALL {
+        for kind in DocumentKind::ALL_WITH_DAW {
             self.set_document_undo_capacity(kind, capacity)?;
         }
         Ok(())
+    }
+
+    /// Configures the hard memory budget in bytes for DAW undo/redo history (must be `>= 1`).
+    /// Applies immediately to an open [`DawWorkspace`] and becomes the default for newly
+    /// opened workspaces.
+    pub fn set_daw_undo_memory_budget(&mut self, budget_bytes: usize) -> Result<(), String> {
+        if budget_bytes == 0 {
+            return Err("DAW undo memory budget must be at least 1 byte".into());
+        }
+        if let Some(ws) = self.daw_ws.as_deref_mut() {
+            ws.set_undo_memory_budget_bytes(budget_bytes)?;
+        }
+        self.document_undo.daw_memory_budget_bytes = budget_bytes;
+        Ok(())
+    }
+
+    /// Returns memory usage and eviction statistics for DAW undo/redo history.
+    pub fn daw_undo_memory_stats(&self) -> DawUndoMemoryStats {
+        match self.daw_ws.as_deref() {
+            Some(ws) => ws.undo_memory_stats(),
+            None => DawUndoMemoryStats {
+                total_bytes: 0,
+                audio_bytes: 0,
+                metadata_bytes: 0,
+                shared_buffer_count: 0,
+                budget_bytes: self.document_undo.daw_memory_budget_bytes,
+                dropped_entries: 0,
+                memory_evictions: 0,
+            },
+        }
+    }
+
+    pub fn daw_begin_undo_group(&mut self, label: impl Into<String>) -> Result<(), String> {
+        self.daw_ws
+            .as_deref_mut()
+            .ok_or_else(|| "Open DAW v2 Workspace first".to_string())?
+            .begin_undo_group(label)
+    }
+
+    pub fn daw_commit_undo_group(&mut self) -> Result<(), String> {
+        self.daw_ws
+            .as_deref_mut()
+            .ok_or_else(|| "Open DAW v2 Workspace first".to_string())?
+            .commit_undo_group()
+    }
+
+    pub fn daw_abort_undo_group(&mut self) -> Result<(), String> {
+        self.daw_ws
+            .as_deref_mut()
+            .ok_or_else(|| "Open DAW v2 Workspace first".to_string())?
+            .abort_undo_group()?;
+        self.sync_daw_ui_summary();
+        Ok(())
+    }
+
+    fn undo_daw_document(&mut self) -> Result<bool, String> {
+        let Some(ws) = self.daw_ws.as_deref_mut() else {
+            return Ok(false);
+        };
+        let changed = ws.undo()?;
+        if changed {
+            let undo_len = ws.undo_len();
+            let redo_len = ws.redo_len();
+            self.sync_daw_ui_summary();
+            self.mode_status = format!("DAW undo (undo={undo_len} redo={redo_len})");
+        }
+        Ok(changed)
+    }
+
+    fn redo_daw_document(&mut self) -> Result<bool, String> {
+        let Some(ws) = self.daw_ws.as_deref_mut() else {
+            return Ok(false);
+        };
+        let changed = ws.redo()?;
+        if changed {
+            let undo_len = ws.undo_len();
+            let redo_len = ws.redo_len();
+            self.sync_daw_ui_summary();
+            self.mode_status = format!("DAW redo (undo={undo_len} redo={redo_len})");
+        }
+        Ok(changed)
     }
 
     // -----------------------------------------------------------------------

@@ -6,7 +6,7 @@
 //! `.daw` v2 persistence) into Audio Studio UI and script/CLI workflows while
 //! leaving legacy `audio_mix.rs` 100% untouched.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::fs;
 use std::io::{Read as _, Write as _};
 use std::path::{Component, Path, PathBuf};
@@ -22,8 +22,9 @@ use audio_dsp::plugin::{
 };
 use audio_dsp::sink::NullSink;
 use daw::MidiClip;
-use daw::project::{Bounce, Event, Format, Note, Point, Project, Strip};
+use daw::project::{Bounce, Bus, Event, Format, Note, Point, Project, Strip, TrackSend};
 use daw::transport::Transport;
+use foundation::undo::UndoError;
 use mediaio::audio::{AudioBuffer, AudioSampleFormat};
 use mediaio::limits::DecodeLimits;
 use timeline::time::Time;
@@ -44,6 +45,10 @@ use crate::{
 pub const DAW_SAMPLE_RATE: u32 = 48_000;
 /// Default streaming block size in stereo frames for live/offline transport.
 pub const DEFAULT_BLOCK_FRAMES: usize = 512;
+/// Default maximum undo steps retained by DAW edit history.
+pub const DEFAULT_DAW_UNDO_CAPACITY: usize = 128;
+/// Default hard memory budget retained by DAW undo/redo history (64 MiB).
+pub const DEFAULT_DAW_UNDO_MEMORY_BUDGET_BYTES: usize = 64 * 1024 * 1024;
 /// Maximum `.daw` v2 file size accepted from disk (matching `daw::project::storage`).
 const MAX_DAW_V2_BYTES: u64 = 160 * 1024 * 1024;
 /// Longest take a v2 song can hold (10 minutes, matching `daw::project`).
@@ -70,6 +75,104 @@ const SONG_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_DISCOVERY_DEPTH: usize = 8;
 
 static SAFE_WRITE_SEQ: AtomicU64 = AtomicU64::new(0);
+static AUDIO_BUFFER_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Immutable, reference-counted 48 kHz stereo PCM16 sample buffer shared across
+/// the live DAW arrangement and undo/redo history without deep-copying audio
+/// samples on every edit step.
+#[derive(Debug, Clone)]
+pub struct AudioSampleBuffer {
+    id: u64,
+    frames: Arc<[[i16; 2]]>,
+}
+
+impl AudioSampleBuffer {
+    /// Wraps an owned vector of stereo PCM16 frames in an immutable shared handle.
+    #[must_use]
+    pub fn from_frames(frames: Vec<[i16; 2]>) -> Self {
+        let id = AUDIO_BUFFER_SEQ.fetch_add(1, Ordering::Relaxed);
+        Self {
+            id,
+            frames: Arc::from(frames),
+        }
+    }
+
+    /// Copies a slice once into a new immutable shared buffer handle.
+    #[must_use]
+    pub fn from_slice(frames: &[[i16; 2]]) -> Self {
+        Self::from_frames(frames.to_vec())
+    }
+
+    /// Monotonically unique handle identifier for deduplicating shared buffers.
+    #[must_use]
+    pub const fn id(&self) -> u64 {
+        self.id
+    }
+
+    /// Borrowed stereo 48 kHz PCM16 frames.
+    #[must_use]
+    pub fn frames(&self) -> &[[i16; 2]] {
+        &self.frames
+    }
+
+    /// Number of stereo frames in this buffer.
+    #[must_use]
+    pub fn frame_count(&self) -> usize {
+        self.frames.len()
+    }
+
+    /// Payload size in bytes (`frame_count() * 4`).
+    #[must_use]
+    pub fn byte_len(&self) -> usize {
+        self.frames.len() * std::mem::size_of::<[i16; 2]>()
+    }
+
+    /// Current `Arc` strong reference count for the underlying sample allocation.
+    #[must_use]
+    pub fn strong_count(&self) -> usize {
+        Arc::strong_count(&self.frames)
+    }
+
+    /// Raw pointer to the underlying sample slice (for zero-copy sharing checks).
+    #[must_use]
+    pub fn as_ptr(&self) -> *const [i16; 2] {
+        self.frames.as_ptr()
+    }
+
+    /// Returns `true` when both handles point to the exact same `Arc` allocation.
+    #[must_use]
+    pub fn ptr_eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.frames, &other.frames)
+    }
+}
+
+/// Timeline placement and trim metadata for one audio take.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TakePlacement {
+    pub start: Time,
+    pub source_in: Time,
+    pub length: Time,
+    pub frames: usize,
+}
+
+/// Memory accounting snapshot for bounded DAW undo/redo history.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DawUndoMemoryStats {
+    /// Total accounted history bytes (`audio_bytes + metadata_bytes`).
+    pub total_bytes: usize,
+    /// Deduplicated bytes of unique [`AudioSampleBuffer`]s referenced by history.
+    pub audio_bytes: usize,
+    /// Metadata bytes (channel strips, MIDI notes, clip placements, insert state, overhead).
+    pub metadata_bytes: usize,
+    /// Number of distinct [`AudioSampleBuffer`] allocations referenced by history.
+    pub shared_buffer_count: usize,
+    /// Configured hard memory budget in bytes.
+    pub budget_bytes: usize,
+    /// Total undo entries evicted due to step capacity or memory budget limits.
+    pub dropped_entries: u64,
+    /// Entries evicted specifically to satisfy `budget_bytes`.
+    pub memory_evictions: u64,
+}
 
 /// Converts a sample count at 48 kHz into a timeline [`Time`].
 pub fn samples_to_time(frames: i64) -> Result<Time, String> {
@@ -197,6 +300,8 @@ pub enum DawAction {
     ToggleTrackMute,
     TrackGainDown,
     TrackGainUp,
+    Undo,
+    Redo,
 }
 
 const BTN_ADD_TAKE: UiRect = UiRect::new(32, 224, 134, 26);
@@ -238,10 +343,625 @@ pub(super) fn hit(x: i32, y: i32) -> Option<DawAction> {
     None
 }
 
+/// Non-destructive audio storage for a take: an immutable shared base buffer
+/// plus any punch overlays `(offset_frames, slice)`. Neither the base buffer nor
+/// any overlay slice is ever mutated or deep-copied across edit steps.
+#[derive(Debug, Clone)]
+struct LayeredTakeAudio {
+    base: AudioSampleBuffer,
+    punches: Vec<(usize, AudioSampleBuffer)>,
+}
+
+impl LayeredTakeAudio {
+    fn new(base: AudioSampleBuffer) -> Self {
+        Self {
+            base,
+            punches: Vec::new(),
+        }
+    }
+
+    fn frame_count(&self) -> usize {
+        self.base.frame_count()
+    }
+
+    fn read_slice(&self, offset: usize, len: usize) -> Vec<[i16; 2]> {
+        let mut out = self.base.frames()[offset..offset + len].to_vec();
+        let end = offset + len;
+        for (p_off, p_buf) in &self.punches {
+            let p_end = *p_off + p_buf.frame_count();
+            let lo = offset.max(*p_off);
+            let hi = end.min(p_end);
+            if lo < hi {
+                out[lo - offset..hi - offset]
+                    .copy_from_slice(&p_buf.frames()[lo - *p_off..hi - *p_off]);
+            }
+        }
+        out
+    }
+
+    fn write_le_bytes(&self, out: &mut Vec<u8>) {
+        if self.punches.is_empty() {
+            for frame in self.base.frames() {
+                out.extend_from_slice(&frame[0].to_le_bytes());
+                out.extend_from_slice(&frame[1].to_le_bytes());
+            }
+            return;
+        }
+        let mut frames = self.base.frames().to_vec();
+        for (p_off, p_buf) in &self.punches {
+            let p_end = (*p_off + p_buf.frame_count()).min(frames.len());
+            if *p_off < p_end {
+                let len = p_end - *p_off;
+                frames[*p_off..p_end].copy_from_slice(&p_buf.frames()[..len]);
+            }
+        }
+        for frame in &frames {
+            out.extend_from_slice(&frame[0].to_le_bytes());
+            out.extend_from_slice(&frame[1].to_le_bytes());
+        }
+    }
+
+    fn collect_buffers(&self, map: &mut BTreeMap<u64, usize>) {
+        map.entry(self.base.id())
+            .or_insert_with(|| self.base.byte_len());
+        for (_, buf) in &self.punches {
+            map.entry(buf.id()).or_insert_with(|| buf.byte_len());
+        }
+    }
+
+    fn metadata_bytes(&self) -> usize {
+        std::mem::size_of::<Self>()
+            + self.punches.len() * std::mem::size_of::<(usize, AudioSampleBuffer)>()
+    }
+}
+
+#[derive(Debug, Clone)]
+struct DawTakeRecord {
+    name: String,
+    start: Time,
+    source_in: Time,
+    length: Time,
+    strip: Strip,
+    audio: LayeredTakeAudio,
+}
+
+impl DawTakeRecord {
+    fn placement(&self) -> TakePlacement {
+        TakePlacement {
+            start: self.start,
+            source_in: self.source_in,
+            length: self.length,
+            frames: self.audio.frame_count(),
+        }
+    }
+
+    fn metadata_bytes(&self) -> usize {
+        std::mem::size_of::<Self>()
+            + self.name.len()
+            + strip_heap_bytes(&self.strip)
+            + self.audio.metadata_bytes()
+    }
+}
+
+#[derive(Debug, Clone)]
+struct DawMidiRecord {
+    name: String,
+    strip: Strip,
+    notes: Vec<Note>,
+}
+
+impl DawMidiRecord {
+    fn metadata_bytes(&self) -> usize {
+        std::mem::size_of::<Self>()
+            + self.name.len()
+            + strip_heap_bytes(&self.strip)
+            + self.notes.len() * std::mem::size_of::<Note>()
+    }
+}
+
+#[derive(Debug, Clone)]
+struct DawInsertRecord {
+    track: String,
+    id: String,
+    version: String,
+    events: Vec<Event>,
+    state: Arc<[u8]>,
+}
+
+impl DawInsertRecord {
+    fn metadata_bytes(&self) -> usize {
+        std::mem::size_of::<Self>()
+            + self.track.len()
+            + self.id.len()
+            + self.version.len()
+            + self.events.len() * std::mem::size_of::<Event>()
+            + self.state.len()
+    }
+}
+
+#[derive(Debug, Clone)]
+struct DawArrangement {
+    format: Format,
+    duration: Time,
+    master_gain: f64,
+    master_mute: bool,
+    takes: Vec<DawTakeRecord>,
+    midi_tracks: Vec<DawMidiRecord>,
+    inserts: Vec<DawInsertRecord>,
+    aux_buses: Vec<Bus>,
+    track_sends: Vec<TrackSend>,
+}
+
+impl DawArrangement {
+    fn new_v2(duration: Time) -> Self {
+        Self {
+            format: Format::V2,
+            duration,
+            master_gain: 1.0,
+            master_mute: false,
+            takes: Vec::new(),
+            midi_tracks: Vec::new(),
+            inserts: Vec::new(),
+            aux_buses: Vec::new(),
+            track_sends: Vec::new(),
+        }
+    }
+
+    fn take_index(&self, name: &str) -> Option<usize> {
+        self.takes.iter().position(|t| t.name == name)
+    }
+
+    fn midi_index(&self, name: &str) -> Option<usize> {
+        self.midi_tracks.iter().position(|m| m.name == name)
+    }
+
+    fn set_strip(&mut self, name: &str, strip: Strip) -> Result<(), String> {
+        if let Some(i) = self.take_index(name) {
+            self.takes[i].strip = strip;
+            return Ok(());
+        }
+        if let Some(i) = self.midi_index(name) {
+            self.midi_tracks[i].strip = strip;
+            return Ok(());
+        }
+        Err(format!("no track named '{name}'"))
+    }
+}
+
+#[derive(Debug, Clone)]
+enum DawEditStep {
+    AddTake {
+        index: usize,
+        take: DawTakeRecord,
+        old_duration: Time,
+        new_duration: Time,
+    },
+    RemoveTake {
+        index: usize,
+        take: DawTakeRecord,
+        removed_inserts: Vec<(usize, DawInsertRecord)>,
+        removed_sends: Vec<(usize, TrackSend)>,
+    },
+    PlaceTake {
+        name: String,
+        before: TakePlacement,
+        after: TakePlacement,
+    },
+    PunchTake {
+        name: String,
+        at: Time,
+        offset_frames: usize,
+        before_slice: AudioSampleBuffer,
+        after_slice: AudioSampleBuffer,
+    },
+    AddMidiTrack {
+        index: usize,
+        track: DawMidiRecord,
+    },
+    SetMidiNotes {
+        name: String,
+        before: Vec<Note>,
+        after: Vec<Note>,
+    },
+    RemoveMidiTrack {
+        index: usize,
+        track: DawMidiRecord,
+        removed_inserts: Vec<(usize, DawInsertRecord)>,
+        removed_sends: Vec<(usize, TrackSend)>,
+    },
+    SetStrip {
+        name: String,
+        before: Strip,
+        after: Strip,
+    },
+    SetMaster {
+        before_gain: f64,
+        before_mute: bool,
+        after_gain: f64,
+        after_mute: bool,
+    },
+    SetDuration {
+        before: Time,
+        after: Time,
+    },
+    PushInsert {
+        index: usize,
+        insert: DawInsertRecord,
+    },
+    DetachInserts {
+        removed: Vec<DawInsertRecord>,
+    },
+    Group {
+        label: String,
+        steps: Vec<DawEditStep>,
+    },
+}
+
+impl DawEditStep {
+    fn collect_memory(&self, buffers: &mut BTreeMap<u64, usize>, metadata: &mut usize) {
+        *metadata = metadata.saturating_add(std::mem::size_of::<Self>());
+        match self {
+            Self::AddTake { take, .. } => {
+                take.audio.collect_buffers(buffers);
+                *metadata = metadata.saturating_add(take.metadata_bytes());
+            }
+            Self::RemoveTake {
+                take,
+                removed_inserts,
+                removed_sends,
+                ..
+            } => {
+                take.audio.collect_buffers(buffers);
+                *metadata = metadata.saturating_add(take.metadata_bytes());
+                for (_, ins) in removed_inserts {
+                    *metadata = metadata.saturating_add(ins.metadata_bytes());
+                }
+                for (_, send) in removed_sends {
+                    *metadata = metadata.saturating_add(track_send_bytes(send));
+                }
+            }
+            Self::PlaceTake { name, .. } => {
+                *metadata = metadata.saturating_add(name.len());
+            }
+            Self::PunchTake {
+                name,
+                before_slice,
+                after_slice,
+                ..
+            } => {
+                *metadata = metadata.saturating_add(name.len());
+                buffers
+                    .entry(before_slice.id())
+                    .or_insert_with(|| before_slice.byte_len());
+                buffers
+                    .entry(after_slice.id())
+                    .or_insert_with(|| after_slice.byte_len());
+            }
+            Self::AddMidiTrack { track, .. } => {
+                *metadata = metadata.saturating_add(track.metadata_bytes());
+            }
+            Self::SetMidiNotes {
+                name,
+                before,
+                after,
+            } => {
+                *metadata = metadata.saturating_add(
+                    name.len() + (before.len() + after.len()) * std::mem::size_of::<Note>(),
+                );
+            }
+            Self::RemoveMidiTrack {
+                track,
+                removed_inserts,
+                removed_sends,
+                ..
+            } => {
+                *metadata = metadata.saturating_add(track.metadata_bytes());
+                for (_, ins) in removed_inserts {
+                    *metadata = metadata.saturating_add(ins.metadata_bytes());
+                }
+                for (_, send) in removed_sends {
+                    *metadata = metadata.saturating_add(track_send_bytes(send));
+                }
+            }
+            Self::SetStrip {
+                name,
+                before,
+                after,
+            } => {
+                *metadata = metadata.saturating_add(
+                    name.len() + strip_heap_bytes(before) + strip_heap_bytes(after),
+                );
+            }
+            Self::SetMaster { .. } | Self::SetDuration { .. } => {}
+            Self::PushInsert { insert, .. } => {
+                *metadata = metadata.saturating_add(insert.metadata_bytes());
+            }
+            Self::DetachInserts { removed } => {
+                for ins in removed {
+                    *metadata = metadata.saturating_add(ins.metadata_bytes());
+                }
+            }
+            Self::Group { label, steps } => {
+                *metadata = metadata.saturating_add(label.len());
+                for step in steps {
+                    step.collect_memory(buffers, metadata);
+                }
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DawSavePoint {
+    None,
+    AtPos(u64),
+    InOpenGroup { base_pos: u64, group_edits: usize },
+}
+
+#[derive(Debug)]
+struct ActiveDawGroup {
+    label: String,
+    steps: Vec<DawEditStep>,
+}
+
+#[derive(Debug)]
+struct DawUndoHistory {
+    capacity: usize,
+    memory_budget_bytes: usize,
+    undo_stack: VecDeque<DawEditStep>,
+    redo_stack: Vec<DawEditStep>,
+    dropped: u64,
+    memory_evictions: u64,
+    save_point: DawSavePoint,
+    active_group: Option<ActiveDawGroup>,
+}
+
+impl Default for DawUndoHistory {
+    fn default() -> Self {
+        Self::new(
+            DEFAULT_DAW_UNDO_CAPACITY,
+            DEFAULT_DAW_UNDO_MEMORY_BUDGET_BYTES,
+        )
+        .expect("default DAW undo limits must be valid")
+    }
+}
+
+impl DawUndoHistory {
+    fn new(capacity: usize, memory_budget_bytes: usize) -> Result<Self, String> {
+        if capacity == 0 {
+            return Err(UndoError::InvalidCapacity.to_string());
+        }
+        if memory_budget_bytes == 0 {
+            return Err("DAW undo memory budget must be at least 1 byte".into());
+        }
+        Ok(Self {
+            capacity,
+            memory_budget_bytes,
+            undo_stack: VecDeque::with_capacity(capacity.min(256)),
+            redo_stack: Vec::new(),
+            dropped: 0,
+            memory_evictions: 0,
+            save_point: DawSavePoint::AtPos(0),
+            active_group: None,
+        })
+    }
+
+    fn logical_pos(&self) -> u64 {
+        self.dropped + self.undo_stack.len() as u64
+    }
+
+    fn is_group_active(&self) -> bool {
+        self.active_group.is_some()
+    }
+
+    fn can_undo(&self) -> bool {
+        self.active_group.is_none() && !self.undo_stack.is_empty()
+    }
+
+    fn can_redo(&self) -> bool {
+        self.active_group.is_none() && !self.redo_stack.is_empty()
+    }
+
+    fn undo_len(&self) -> usize {
+        self.undo_stack.len()
+    }
+
+    fn redo_len(&self) -> usize {
+        self.redo_stack.len()
+    }
+
+    fn is_dirty(&self) -> bool {
+        match (self.save_point, self.active_group.as_ref()) {
+            (DawSavePoint::AtPos(saved), None) => saved != self.logical_pos(),
+            (DawSavePoint::AtPos(saved), Some(grp)) if grp.steps.is_empty() => {
+                saved != self.logical_pos()
+            }
+            (DawSavePoint::AtPos(_), Some(_)) => true,
+            (
+                DawSavePoint::InOpenGroup {
+                    base_pos,
+                    group_edits,
+                },
+                Some(grp),
+            ) => base_pos != self.logical_pos() || group_edits != grp.steps.len(),
+            (DawSavePoint::InOpenGroup { .. }, None) | (DawSavePoint::None, _) => true,
+        }
+    }
+
+    fn mark_saved(&mut self) {
+        self.save_point = match self.active_group.as_ref() {
+            Some(grp) if !grp.steps.is_empty() => DawSavePoint::InOpenGroup {
+                base_pos: self.logical_pos(),
+                group_edits: grp.steps.len(),
+            },
+            _ => DawSavePoint::AtPos(self.logical_pos()),
+        };
+    }
+
+    fn clear(&mut self, clean: bool) {
+        self.undo_stack.clear();
+        self.redo_stack.clear();
+        self.active_group = None;
+        self.dropped = 0;
+        self.memory_evictions = 0;
+        self.save_point = if clean {
+            DawSavePoint::AtPos(0)
+        } else {
+            DawSavePoint::None
+        };
+    }
+
+    fn memory_stats(&self) -> DawUndoMemoryStats {
+        let mut buffers = BTreeMap::new();
+        let mut metadata_bytes = 0usize;
+        for step in &self.undo_stack {
+            step.collect_memory(&mut buffers, &mut metadata_bytes);
+        }
+        for step in &self.redo_stack {
+            step.collect_memory(&mut buffers, &mut metadata_bytes);
+        }
+        if let Some(grp) = &self.active_group {
+            metadata_bytes = metadata_bytes.saturating_add(grp.label.len());
+            for step in &grp.steps {
+                step.collect_memory(&mut buffers, &mut metadata_bytes);
+            }
+        }
+        let audio_bytes: usize = buffers.values().copied().sum();
+        DawUndoMemoryStats {
+            total_bytes: audio_bytes.saturating_add(metadata_bytes),
+            audio_bytes,
+            metadata_bytes,
+            shared_buffer_count: buffers.len(),
+            budget_bytes: self.memory_budget_bytes,
+            dropped_entries: self.dropped,
+            memory_evictions: self.memory_evictions,
+        }
+    }
+
+    fn record_step(&mut self, step: DawEditStep) {
+        let before_pos = self.logical_pos();
+        self.redo_stack.clear();
+        if matches!(self.save_point, DawSavePoint::AtPos(saved) if before_pos < saved) {
+            self.save_point = DawSavePoint::None;
+        }
+        if let Some(grp) = &mut self.active_group {
+            grp.steps.push(step);
+            return;
+        }
+        self.undo_stack.push_back(step);
+        self.enforce_bounds();
+    }
+
+    fn begin_group(&mut self, label: impl Into<String>) -> Result<(), String> {
+        if self.active_group.is_some() {
+            return Err(UndoError::GroupAlreadyActive.to_string());
+        }
+        self.active_group = Some(ActiveDawGroup {
+            label: label.into(),
+            steps: Vec::new(),
+        });
+        Ok(())
+    }
+
+    fn commit_group(&mut self) -> Result<(), String> {
+        let Some(grp) = self.active_group.take() else {
+            return Err(UndoError::NoActiveGroup.to_string());
+        };
+        let committed_edits = grp.steps.len();
+        if committed_edits > 0 {
+            self.redo_stack.clear();
+            self.undo_stack.push_back(DawEditStep::Group {
+                label: grp.label,
+                steps: grp.steps,
+            });
+            if let DawSavePoint::InOpenGroup {
+                base_pos,
+                group_edits,
+            } = self.save_point
+            {
+                if group_edits == committed_edits && base_pos + 1 == self.logical_pos() {
+                    self.save_point = DawSavePoint::AtPos(self.logical_pos());
+                } else {
+                    self.save_point = DawSavePoint::None;
+                }
+            }
+            self.enforce_bounds();
+        }
+        Ok(())
+    }
+
+    fn take_group_for_abort(&mut self) -> Result<Vec<DawEditStep>, String> {
+        let Some(grp) = self.active_group.take() else {
+            return Err(UndoError::NoActiveGroup.to_string());
+        };
+        if matches!(self.save_point, DawSavePoint::InOpenGroup { .. }) {
+            self.save_point = DawSavePoint::None;
+        }
+        Ok(grp.steps)
+    }
+
+    fn set_capacity(&mut self, capacity: usize) -> Result<(), String> {
+        if capacity == 0 {
+            return Err(UndoError::InvalidCapacity.to_string());
+        }
+        if self.is_group_active() {
+            return Err(UndoError::GroupActive.to_string());
+        }
+        self.capacity = capacity;
+        self.enforce_bounds();
+        Ok(())
+    }
+
+    fn set_memory_budget_bytes(&mut self, budget_bytes: usize) -> Result<(), String> {
+        if budget_bytes == 0 {
+            return Err("DAW undo memory budget must be at least 1 byte".into());
+        }
+        if self.is_group_active() {
+            return Err(UndoError::GroupActive.to_string());
+        }
+        self.memory_budget_bytes = budget_bytes;
+        self.enforce_bounds();
+        Ok(())
+    }
+
+    fn enforce_bounds(&mut self) {
+        while self.undo_stack.len() > self.capacity {
+            self.undo_stack.pop_front();
+            self.dropped = self.dropped.saturating_add(1);
+        }
+        while self.memory_stats().total_bytes > self.memory_budget_bytes {
+            if self.undo_stack.pop_front().is_some() {
+                self.dropped = self.dropped.saturating_add(1);
+                self.memory_evictions = self.memory_evictions.saturating_add(1);
+            } else if !self.redo_stack.is_empty() {
+                // Evict the furthest redo step first so nearer redo steps stay valid.
+                self.redo_stack.remove(0);
+                self.memory_evictions = self.memory_evictions.saturating_add(1);
+            } else {
+                break;
+            }
+        }
+        self.prune_evicted_save_point();
+    }
+
+    fn prune_evicted_save_point(&mut self) {
+        if let DawSavePoint::AtPos(saved) = self.save_point {
+            let max_reachable = self.logical_pos() + self.redo_stack.len() as u64;
+            if saved < self.dropped || saved > max_reachable {
+                self.save_point = DawSavePoint::None;
+            }
+        }
+    }
+}
+
 /// Interactive Audio Studio Live DAW v2 Workspace backed by `daw::Project` (`Format::V2`).
 pub struct DawWorkspace {
     /// Shared with playback and bounce threads only while they render the song.
     project: Arc<Project>,
+    /// Shared-buffer mirror of the live song used by bounded undo/redo.
+    arrangement: DawArrangement,
+    /// Bounded, memory-budgeted edit history with save-point tracking.
+    history: DawUndoHistory,
     catalog: BTreeMap<String, DiscoveredClapPlugin>,
     duplicate_plugin_ids: Vec<(String, PathBuf)>,
     last_bounce: Option<Arc<Bounce>>,
@@ -259,7 +979,6 @@ pub struct DawWorkspace {
     master_gain: f64,
     master_mute: bool,
     bpm: f64,
-    dirty: bool,
     path: Option<PathBuf>,
 }
 
@@ -275,6 +994,8 @@ impl DawWorkspace {
         let project = Project::new_v2(duration)?;
         Ok(Self {
             project: Arc::new(project),
+            arrangement: DawArrangement::new_v2(duration),
+            history: DawUndoHistory::default(),
             catalog: BTreeMap::new(),
             duplicate_plugin_ids: Vec::new(),
             last_bounce: None,
@@ -291,7 +1012,6 @@ impl DawWorkspace {
             master_gain: 1.0,
             master_mute: false,
             bpm: 120.0,
-            dirty: false,
             path: None,
         })
     }
@@ -312,6 +1032,16 @@ impl DawWorkspace {
     }
 
     #[must_use]
+    pub fn master_gain(&self) -> f64 {
+        self.master_gain
+    }
+
+    #[must_use]
+    pub fn master_mute(&self) -> bool {
+        self.master_mute
+    }
+
+    #[must_use]
     pub fn bpm(&self) -> f64 {
         self.bpm
     }
@@ -326,7 +1056,453 @@ impl DawWorkspace {
 
     #[must_use]
     pub fn dirty(&self) -> bool {
-        self.dirty
+        self.history.is_dirty()
+    }
+
+    /// Marks the current song state as the clean save point while keeping undo/redo history.
+    pub fn mark_saved(&mut self) {
+        self.history.mark_saved();
+    }
+
+    /// Clears undo/redo history and sets the dirty state (`clean = true` marks the current state saved).
+    pub fn clear_undo_history(&mut self, clean: bool) {
+        self.history.clear(clean);
+    }
+
+    #[must_use]
+    pub fn can_undo(&self) -> bool {
+        self.history.can_undo()
+    }
+
+    #[must_use]
+    pub fn can_redo(&self) -> bool {
+        self.history.can_redo()
+    }
+
+    #[must_use]
+    pub fn undo_len(&self) -> usize {
+        self.history.undo_len()
+    }
+
+    #[must_use]
+    pub fn redo_len(&self) -> usize {
+        self.history.redo_len()
+    }
+
+    #[must_use]
+    pub fn undo_capacity(&self) -> usize {
+        self.history.capacity
+    }
+
+    #[must_use]
+    pub fn undo_dropped(&self) -> u64 {
+        self.history.dropped
+    }
+
+    #[must_use]
+    pub fn is_undo_group_active(&self) -> bool {
+        self.history.is_group_active()
+    }
+
+    #[must_use]
+    pub fn undo_memory_budget_bytes(&self) -> usize {
+        self.history.memory_budget_bytes
+    }
+
+    #[must_use]
+    pub fn undo_memory_stats(&self) -> DawUndoMemoryStats {
+        self.history.memory_stats()
+    }
+
+    /// Configures the maximum number of undo steps retained (must be `>= 1`).
+    /// Refused while an undo group is open.
+    pub fn set_undo_capacity(&mut self, capacity: usize) -> Result<(), String> {
+        self.history.set_capacity(capacity)
+    }
+
+    /// Configures the hard memory budget in bytes retained by undo/redo history (must be `>= 1`).
+    /// Evicts oldest undo entries (and furthest redo entries if needed) so accounted memory
+    /// stays strictly within `budget_bytes`. Refused while an undo group is open.
+    pub fn set_undo_memory_budget_bytes(&mut self, budget_bytes: usize) -> Result<(), String> {
+        self.history.set_memory_budget_bytes(budget_bytes)
+    }
+
+    /// Opens an undo group so subsequent edits commit as one atomic undo/redo entry.
+    pub fn begin_undo_group(&mut self, label: impl Into<String>) -> Result<(), String> {
+        self.history.begin_group(label)
+    }
+
+    /// Commits the active undo group into a single bounded undo entry.
+    pub fn commit_undo_group(&mut self) -> Result<(), String> {
+        self.history.commit_group()
+    }
+
+    /// Aborts the active undo group, reverting all edits applied since [`Self::begin_undo_group`].
+    pub fn abort_undo_group(&mut self) -> Result<(), String> {
+        let steps = self.history.take_group_for_abort()?;
+        if steps.is_empty() {
+            return Ok(());
+        }
+        let mut needs_rebuild = false;
+        for step in steps.into_iter().rev() {
+            needs_rebuild |= self.apply_step_reverse(&step)?;
+        }
+        if needs_rebuild {
+            self.rebuild_project_from_arrangement()?;
+        }
+        self.drop_renders();
+        Ok(())
+    }
+
+    /// Undoes one DAW edit step. Returns `Ok(true)` if an edit was undone, or `Ok(false)` when empty.
+    pub fn undo(&mut self) -> Result<bool, String> {
+        if self.history.is_group_active() {
+            return Err(UndoError::GroupActive.to_string());
+        }
+        let Some(step) = self.history.undo_stack.pop_back() else {
+            return Ok(false);
+        };
+        match self.apply_step_reverse(&step) {
+            Ok(needs_rebuild) => {
+                if needs_rebuild && let Err(e) = self.rebuild_project_from_arrangement() {
+                    let _ = self.apply_step_forward(&step);
+                    self.history.undo_stack.push_back(step);
+                    return Err(e);
+                }
+                self.history.redo_stack.push(step);
+                self.drop_renders();
+                Ok(true)
+            }
+            Err(e) => {
+                self.history.undo_stack.push_back(step);
+                Err(e)
+            }
+        }
+    }
+
+    /// Redoes one DAW edit step. Returns `Ok(true)` if an edit was redone, or `Ok(false)` when empty.
+    pub fn redo(&mut self) -> Result<bool, String> {
+        if self.history.is_group_active() {
+            return Err(UndoError::GroupActive.to_string());
+        }
+        let Some(step) = self.history.redo_stack.pop() else {
+            return Ok(false);
+        };
+        match self.apply_step_forward(&step) {
+            Ok(needs_rebuild) => {
+                if needs_rebuild && let Err(e) = self.rebuild_project_from_arrangement() {
+                    let _ = self.apply_step_reverse(&step);
+                    self.history.redo_stack.push(step);
+                    return Err(e);
+                }
+                self.history.undo_stack.push_back(step);
+                self.history.enforce_bounds();
+                self.drop_renders();
+                Ok(true)
+            }
+            Err(e) => {
+                self.history.redo_stack.push(step);
+                Err(e)
+            }
+        }
+    }
+
+    /// Returns the timeline placement and trim of audio take `name`.
+    #[must_use]
+    pub fn take_placement(&self, name: &str) -> Option<TakePlacement> {
+        self.arrangement
+            .take_index(name)
+            .map(|i| self.arrangement.takes[i].placement())
+    }
+
+    /// Returns the immutable shared base [`AudioSampleBuffer`] backing audio take `name`.
+    #[must_use]
+    pub fn take_buffer_handle(&self, name: &str) -> Option<&AudioSampleBuffer> {
+        self.arrangement
+            .take_index(name)
+            .map(|i| &self.arrangement.takes[i].audio.base)
+    }
+
+    fn rebuild_project_from_arrangement(&mut self) -> Result<(), String> {
+        let bytes = daw_wire::encode(&self.arrangement)?;
+        let project = Project::load(&bytes)?;
+        self.project = Arc::new(project);
+        self.master_gain = self.arrangement.master_gain;
+        self.master_mute = self.arrangement.master_mute;
+        Ok(())
+    }
+
+    /// Applies `step` in reverse (undo). Returns `Ok(true)` when `self.project`
+    /// must be rebuilt from `self.arrangement`, or `Ok(false)` when updated in place.
+    fn apply_step_reverse(&mut self, step: &DawEditStep) -> Result<bool, String> {
+        match step {
+            DawEditStep::AddTake {
+                index,
+                old_duration,
+                ..
+            } => {
+                if *index >= self.arrangement.takes.len() {
+                    return Err("DAW undo take index out of range".into());
+                }
+                self.arrangement.takes.remove(*index);
+                self.arrangement.duration = *old_duration;
+                Ok(true)
+            }
+            DawEditStep::RemoveTake {
+                index,
+                take,
+                removed_inserts,
+                removed_sends,
+            } => {
+                let idx = (*index).min(self.arrangement.takes.len());
+                self.arrangement.takes.insert(idx, take.clone());
+                for (ins_idx, ins) in removed_inserts {
+                    let pos = (*ins_idx).min(self.arrangement.inserts.len());
+                    self.arrangement.inserts.insert(pos, ins.clone());
+                }
+                for (send_idx, send) in removed_sends {
+                    let pos = (*send_idx).min(self.arrangement.track_sends.len());
+                    self.arrangement.track_sends.insert(pos, send.clone());
+                }
+                Ok(true)
+            }
+            DawEditStep::PlaceTake { name, before, .. } => {
+                self.project_mut()?
+                    .place(name, before.start, before.source_in, before.length)?;
+                if let Some(i) = self.arrangement.take_index(name) {
+                    let take = &mut self.arrangement.takes[i];
+                    take.start = before.start;
+                    take.source_in = before.source_in;
+                    take.length = before.length;
+                }
+                Ok(false)
+            }
+            DawEditStep::PunchTake {
+                name,
+                at,
+                offset_frames,
+                before_slice,
+                after_slice,
+            } => {
+                self.project_mut()?
+                    .punch(name, *at, before_slice.frames())?;
+                if let Some(i) = self.arrangement.take_index(name) {
+                    let punches = &mut self.arrangement.takes[i].audio.punches;
+                    if punches.last().is_some_and(|(off, buf)| {
+                        *off == *offset_frames && buf.id() == after_slice.id()
+                    }) {
+                        punches.pop();
+                    } else {
+                        punches.push((*offset_frames, before_slice.clone()));
+                    }
+                }
+                Ok(false)
+            }
+            DawEditStep::AddMidiTrack { index, .. } => {
+                if *index >= self.arrangement.midi_tracks.len() {
+                    return Err("DAW undo MIDI track index out of range".into());
+                }
+                self.arrangement.midi_tracks.remove(*index);
+                Ok(true)
+            }
+            DawEditStep::SetMidiNotes { name, before, .. } => {
+                self.project_mut()?.set_notes(name, before.clone())?;
+                if let Some(i) = self.arrangement.midi_index(name) {
+                    self.arrangement.midi_tracks[i].notes = before.clone();
+                }
+                Ok(false)
+            }
+            DawEditStep::RemoveMidiTrack {
+                index,
+                track,
+                removed_inserts,
+                removed_sends,
+            } => {
+                let idx = (*index).min(self.arrangement.midi_tracks.len());
+                self.arrangement.midi_tracks.insert(idx, track.clone());
+                for (ins_idx, ins) in removed_inserts {
+                    let pos = (*ins_idx).min(self.arrangement.inserts.len());
+                    self.arrangement.inserts.insert(pos, ins.clone());
+                }
+                for (send_idx, send) in removed_sends {
+                    let pos = (*send_idx).min(self.arrangement.track_sends.len());
+                    self.arrangement.track_sends.insert(pos, send.clone());
+                }
+                Ok(true)
+            }
+            DawEditStep::SetStrip { name, before, .. } => {
+                self.project_mut()?.set_strip(name, before.clone())?;
+                self.arrangement.set_strip(name, before.clone())?;
+                Ok(false)
+            }
+            DawEditStep::SetMaster {
+                before_gain,
+                before_mute,
+                ..
+            } => {
+                self.project_mut()?.set_master(*before_gain, *before_mute)?;
+                self.arrangement.master_gain = *before_gain;
+                self.arrangement.master_mute = *before_mute;
+                self.master_gain = *before_gain;
+                self.master_mute = *before_mute;
+                Ok(false)
+            }
+            DawEditStep::SetDuration { before, .. } => {
+                self.project_mut()?.set_duration(*before)?;
+                self.arrangement.duration = *before;
+                Ok(false)
+            }
+            DawEditStep::PushInsert { index, .. } => {
+                if *index >= self.arrangement.inserts.len() {
+                    return Err("DAW undo insert index out of range".into());
+                }
+                self.arrangement.inserts.remove(*index);
+                Ok(true)
+            }
+            DawEditStep::DetachInserts { removed } => {
+                self.arrangement.inserts = removed.clone();
+                Ok(true)
+            }
+            DawEditStep::Group { steps, .. } => {
+                let mut needs_rebuild = false;
+                for sub in steps.iter().rev() {
+                    if needs_rebuild {
+                        // Materialize before any subsequent in-place step so `self.project`
+                        // matches `self.arrangement`.
+                        self.rebuild_project_from_arrangement()?;
+                        needs_rebuild = false;
+                    }
+                    needs_rebuild |= self.apply_step_reverse(sub)?;
+                }
+                Ok(needs_rebuild)
+            }
+        }
+    }
+
+    /// Applies `step` forward (redo). Returns `Ok(true)` when `self.project`
+    /// must be rebuilt from `self.arrangement`, or `Ok(false)` when updated in place.
+    fn apply_step_forward(&mut self, step: &DawEditStep) -> Result<bool, String> {
+        match step {
+            DawEditStep::AddTake {
+                index,
+                take,
+                new_duration,
+                ..
+            } => {
+                self.arrangement.duration = *new_duration;
+                let idx = (*index).min(self.arrangement.takes.len());
+                self.arrangement.takes.insert(idx, take.clone());
+                Ok(true)
+            }
+            DawEditStep::RemoveTake { index, take, .. } => {
+                if *index >= self.arrangement.takes.len() {
+                    return Err("DAW redo take index out of range".into());
+                }
+                self.arrangement.takes.remove(*index);
+                self.arrangement
+                    .inserts
+                    .retain(|ins| ins.track != take.name);
+                self.arrangement
+                    .track_sends
+                    .retain(|send| send.track != take.name);
+                Ok(true)
+            }
+            DawEditStep::PlaceTake { name, after, .. } => {
+                self.project_mut()?
+                    .place(name, after.start, after.source_in, after.length)?;
+                if let Some(i) = self.arrangement.take_index(name) {
+                    let take = &mut self.arrangement.takes[i];
+                    take.start = after.start;
+                    take.source_in = after.source_in;
+                    take.length = after.length;
+                }
+                Ok(false)
+            }
+            DawEditStep::PunchTake {
+                name,
+                at,
+                offset_frames,
+                after_slice,
+                ..
+            } => {
+                self.project_mut()?.punch(name, *at, after_slice.frames())?;
+                if let Some(i) = self.arrangement.take_index(name) {
+                    self.arrangement.takes[i]
+                        .audio
+                        .punches
+                        .push((*offset_frames, after_slice.clone()));
+                }
+                Ok(false)
+            }
+            DawEditStep::AddMidiTrack { index, track } => {
+                let idx = (*index).min(self.arrangement.midi_tracks.len());
+                self.arrangement.midi_tracks.insert(idx, track.clone());
+                Ok(true)
+            }
+            DawEditStep::SetMidiNotes { name, after, .. } => {
+                self.project_mut()?.set_notes(name, after.clone())?;
+                if let Some(i) = self.arrangement.midi_index(name) {
+                    self.arrangement.midi_tracks[i].notes = after.clone();
+                }
+                Ok(false)
+            }
+            DawEditStep::RemoveMidiTrack { index, track, .. } => {
+                if *index >= self.arrangement.midi_tracks.len() {
+                    return Err("DAW redo MIDI track index out of range".into());
+                }
+                self.arrangement.midi_tracks.remove(*index);
+                self.arrangement
+                    .inserts
+                    .retain(|ins| ins.track != track.name);
+                self.arrangement
+                    .track_sends
+                    .retain(|send| send.track != track.name);
+                Ok(true)
+            }
+            DawEditStep::SetStrip { name, after, .. } => {
+                self.project_mut()?.set_strip(name, after.clone())?;
+                self.arrangement.set_strip(name, after.clone())?;
+                Ok(false)
+            }
+            DawEditStep::SetMaster {
+                after_gain,
+                after_mute,
+                ..
+            } => {
+                self.project_mut()?.set_master(*after_gain, *after_mute)?;
+                self.arrangement.master_gain = *after_gain;
+                self.arrangement.master_mute = *after_mute;
+                self.master_gain = *after_gain;
+                self.master_mute = *after_mute;
+                Ok(false)
+            }
+            DawEditStep::SetDuration { after, .. } => {
+                self.project_mut()?.set_duration(*after)?;
+                self.arrangement.duration = *after;
+                Ok(false)
+            }
+            DawEditStep::PushInsert { index, insert } => {
+                let idx = (*index).min(self.arrangement.inserts.len());
+                self.arrangement.inserts.insert(idx, insert.clone());
+                Ok(true)
+            }
+            DawEditStep::DetachInserts { .. } => {
+                self.arrangement.inserts.clear();
+                self.project_mut()?.detach();
+                Ok(false)
+            }
+            DawEditStep::Group { steps, .. } => {
+                let mut needs_rebuild = false;
+                for sub in steps {
+                    if needs_rebuild {
+                        self.rebuild_project_from_arrangement()?;
+                        needs_rebuild = false;
+                    }
+                    needs_rebuild |= self.apply_step_forward(sub)?;
+                }
+                Ok(needs_rebuild)
+            }
+        }
     }
 
     #[must_use]
@@ -389,7 +1565,6 @@ impl DawWorkspace {
     /// Drops everything rendered from the old song, including live playback of it.
     fn invalidate_render(&mut self) {
         self.drop_renders();
-        self.dirty = true;
     }
 
     fn drop_renders(&mut self) {
@@ -411,21 +1586,53 @@ impl DawWorkspace {
     }
 
     pub fn set_duration(&mut self, duration: Time) -> Result<(), String> {
+        let before = self.arrangement.duration;
         self.project_mut()?.set_duration(duration)?;
+        if before == duration {
+            return Ok(());
+        }
+        self.arrangement.duration = duration;
+        self.history.record_step(DawEditStep::SetDuration {
+            before,
+            after: duration,
+        });
         self.invalidate_render();
         Ok(())
     }
 
     pub fn set_master(&mut self, gain: f64, mute: bool) -> Result<(), String> {
+        let before_gain = self.arrangement.master_gain;
+        let before_mute = self.arrangement.master_mute;
         self.project_mut()?.set_master(gain, mute)?;
+        if before_gain.to_bits() == gain.to_bits() && before_mute == mute {
+            return Ok(());
+        }
+        self.arrangement.master_gain = gain;
+        self.arrangement.master_mute = mute;
         self.master_gain = gain;
         self.master_mute = mute;
+        self.history.record_step(DawEditStep::SetMaster {
+            before_gain,
+            before_mute,
+            after_gain: gain,
+            after_mute: mute,
+        });
         self.invalidate_render();
         Ok(())
     }
 
     pub fn set_strip(&mut self, name: &str, strip: Strip) -> Result<(), String> {
-        self.project_mut()?.set_strip(name, strip)?;
+        let before = self.strip(name)?.clone();
+        self.project_mut()?.set_strip(name, strip.clone())?;
+        if strip_eq_exact(&before, &strip) {
+            return Ok(());
+        }
+        self.arrangement.set_strip(name, strip.clone())?;
+        self.history.record_step(DawEditStep::SetStrip {
+            name: name.to_string(),
+            before,
+            after: strip,
+        });
         self.invalidate_render();
         Ok(())
     }
@@ -511,7 +1718,112 @@ impl DawWorkspace {
         frames: &[[i16; 2]],
     ) -> Result<(), String> {
         self.project_mut()?.record(name, start, frames)?;
+        let buffer = AudioSampleBuffer::from_slice(frames);
+        self.record_added_take(
+            name,
+            start,
+            buffer,
+            self.arrangement.duration,
+            self.arrangement.duration,
+        )?;
         self.invalidate_render();
+        Ok(())
+    }
+
+    /// Records a pre-allocated shared [`AudioSampleBuffer`] as an audio take without copying its buffer.
+    pub fn record_audio_take_shared(
+        &mut self,
+        name: &str,
+        start: Time,
+        buffer: AudioSampleBuffer,
+    ) -> Result<(), String> {
+        self.project_mut()?.record(name, start, buffer.frames())?;
+        self.record_added_take(
+            name,
+            start,
+            buffer,
+            self.arrangement.duration,
+            self.arrangement.duration,
+        )?;
+        self.invalidate_render();
+        Ok(())
+    }
+
+    /// Removes an existing audio take (and any inserts or aux sends targeting it).
+    pub fn remove_take(&mut self, name: &str) -> Result<(), String> {
+        let Some(index) = self.arrangement.take_index(name) else {
+            return Err(format!("no audio take named '{name}'"));
+        };
+        let take = self.arrangement.takes.remove(index);
+        let mut removed_inserts = Vec::new();
+        let mut remaining_inserts = Vec::with_capacity(self.arrangement.inserts.len());
+        for (i, ins) in self.arrangement.inserts.drain(..).enumerate() {
+            if ins.track == name {
+                removed_inserts.push((i, ins));
+            } else {
+                remaining_inserts.push(ins);
+            }
+        }
+        self.arrangement.inserts = remaining_inserts;
+
+        let mut removed_sends = Vec::new();
+        let mut remaining_sends = Vec::with_capacity(self.arrangement.track_sends.len());
+        for (i, send) in self.arrangement.track_sends.drain(..).enumerate() {
+            if send.track == name {
+                removed_sends.push((i, send));
+            } else {
+                remaining_sends.push(send);
+            }
+        }
+        self.arrangement.track_sends = remaining_sends;
+
+        if let Err(e) = self.rebuild_project_from_arrangement() {
+            self.arrangement.takes.insert(index, take);
+            for (i, ins) in removed_inserts {
+                self.arrangement.inserts.insert(i, ins);
+            }
+            for (i, send) in removed_sends {
+                self.arrangement.track_sends.insert(i, send);
+            }
+            return Err(e);
+        }
+
+        self.history.record_step(DawEditStep::RemoveTake {
+            index,
+            take,
+            removed_inserts,
+            removed_sends,
+        });
+        self.invalidate_render();
+        Ok(())
+    }
+
+    fn record_added_take(
+        &mut self,
+        name: &str,
+        start: Time,
+        buffer: AudioSampleBuffer,
+        old_duration: Time,
+        new_duration: Time,
+    ) -> Result<(), String> {
+        let length = samples_to_time(buffer.frame_count() as i64)?;
+        let take = DawTakeRecord {
+            name: name.to_string(),
+            start,
+            source_in: Time(0),
+            length,
+            strip: Strip::default(),
+            audio: LayeredTakeAudio::new(buffer),
+        };
+        let index = self.arrangement.takes.len();
+        self.arrangement.duration = new_duration;
+        self.arrangement.takes.push(take.clone());
+        self.history.record_step(DawEditStep::AddTake {
+            index,
+            take,
+            old_duration,
+            new_duration,
+        });
         Ok(())
     }
 
@@ -527,7 +1839,7 @@ impl DawWorkspace {
     ) -> Result<WavImportReport, String> {
         let decoded = decode_take_wav(wav)?;
         let frames = wav_take_frames(&decoded)?;
-        self.place_import(name, start, &decoded, &frames)
+        self.place_import(name, start, &decoded, frames)
     }
 
     /// Imports a WAV like [`Self::import_wav_take`], at any sample rate up to
@@ -546,7 +1858,7 @@ impl DawWorkspace {
             let source = stereo_frames(&decoded, sample_to_f64)?;
             daw_io::resample_to_project_rate(&source, source_rate)
         };
-        let take = self.place_import(name, start, &decoded, &frames)?;
+        let take = self.place_import(name, start, &decoded, frames)?;
         Ok(ResampledImportReport { take, source_rate })
     }
 
@@ -555,16 +1867,32 @@ impl DawWorkspace {
         name: &str,
         start: Time,
         source: &AudioBuffer,
-        frames: &[[i16; 2]],
+        frames: Vec<[i16; 2]>,
     ) -> Result<WavImportReport, String> {
-        let extended_song = self.place_new_take(name, start, frames)?;
+        let frame_count = frames.len();
+        let extended_song = self.place_new_take_owned(name, start, frames)?;
         Ok(WavImportReport {
             track: name.to_string(),
-            frames: frames.len(),
+            frames: frame_count,
             source_channels: source.channels,
             source_format: source.format,
             extended_song,
         })
+    }
+
+    /// Adds a take from an owned buffer, lengthening the song when it runs past the end.
+    fn place_new_take_owned(
+        &mut self,
+        name: &str,
+        start: Time,
+        frames: Vec<[i16; 2]>,
+    ) -> Result<bool, String> {
+        let (extended_song, old_duration, new_duration) =
+            self.place_new_take_in_project(name, start, &frames)?;
+        let buffer = AudioSampleBuffer::from_frames(frames);
+        self.record_added_take(name, start, buffer, old_duration, new_duration)?;
+        self.invalidate_render();
+        Ok(extended_song)
     }
 
     /// Adds a take, lengthening the song when it runs past the end. Returns
@@ -575,6 +1903,20 @@ impl DawWorkspace {
         start: Time,
         frames: &[[i16; 2]],
     ) -> Result<bool, String> {
+        let (extended_song, old_duration, new_duration) =
+            self.place_new_take_in_project(name, start, frames)?;
+        let buffer = AudioSampleBuffer::from_slice(frames);
+        self.record_added_take(name, start, buffer, old_duration, new_duration)?;
+        self.invalidate_render();
+        Ok(extended_song)
+    }
+
+    fn place_new_take_in_project(
+        &mut self,
+        name: &str,
+        start: Time,
+        frames: &[[i16; 2]],
+    ) -> Result<(bool, Time, Time), String> {
         if self.project.strips().any(|(track, _)| track == name) {
             return Err(format!("a track named '{name}' already exists"));
         }
@@ -586,6 +1928,7 @@ impl DawWorkspace {
         let end = samples_to_time(end)?;
         let old_duration = self.project.duration();
         let extended_song = end.0 > old_duration.0;
+        let new_duration = if extended_song { end } else { old_duration };
         let pcm16 =
             mediaio::wav::encode_pcm16_stereo_wav_bytes(DAW_SAMPLE_RATE, frames.as_flattened());
         let project = self.project_mut()?;
@@ -600,8 +1943,7 @@ impl DawWorkspace {
             }
             return Err(e);
         }
-        self.invalidate_render();
-        Ok(extended_song)
+        Ok((extended_song, old_duration, new_duration))
     }
 
     /// Imports the WAV file at `path`. See [`Self::import_wav_take`].
@@ -709,7 +2051,29 @@ impl DawWorkspace {
         source_in: Time,
         length: Time,
     ) -> Result<(), String> {
+        let before = self.take_placement(name);
         self.project_mut()?.place(name, start, source_in, length)?;
+        if let Some(i) = self.arrangement.take_index(name) {
+            let before = before.unwrap_or_else(|| self.arrangement.takes[i].placement());
+            let after = TakePlacement {
+                start,
+                source_in,
+                length,
+                frames: before.frames,
+            };
+            if before == after {
+                return Ok(());
+            }
+            let take = &mut self.arrangement.takes[i];
+            take.start = start;
+            take.source_in = source_in;
+            take.length = length;
+            self.history.record_step(DawEditStep::PlaceTake {
+                name: name.to_string(),
+                before,
+                after,
+            });
+        }
         self.invalidate_render();
         Ok(())
     }
@@ -717,6 +2081,37 @@ impl DawWorkspace {
     /// Punches stereo PCM16 frames into an existing audio take.
     pub fn punch_take(&mut self, name: &str, at: Time, frames: &[[i16; 2]]) -> Result<(), String> {
         self.project_mut()?.punch(name, at, frames)?;
+        if let Some(i) = self.arrangement.take_index(name) {
+            let take = &mut self.arrangement.takes[i];
+            let at_sample = at
+                .to_samples(i64::from(DAW_SAMPLE_RATE))
+                .map_err(|_| "invalid punch time")? as usize;
+            let start_sample = take
+                .start
+                .to_samples(i64::from(DAW_SAMPLE_RATE))
+                .map_err(|_| "invalid take start")? as usize;
+            let source_in_sample = take
+                .source_in
+                .to_samples(i64::from(DAW_SAMPLE_RATE))
+                .map_err(|_| "invalid take source_in")? as usize;
+            let offset_frames = source_in_sample + (at_sample - start_sample);
+            let before_frames = take.audio.read_slice(offset_frames, frames.len());
+            if before_frames.as_slice() == frames {
+                return Ok(());
+            }
+            let before_slice = AudioSampleBuffer::from_frames(before_frames);
+            let after_slice = AudioSampleBuffer::from_slice(frames);
+            take.audio
+                .punches
+                .push((offset_frames, after_slice.clone()));
+            self.history.record_step(DawEditStep::PunchTake {
+                name: name.to_string(),
+                at,
+                offset_frames,
+                before_slice,
+                after_slice,
+            });
+        }
         self.invalidate_render();
         Ok(())
     }
@@ -731,8 +2126,7 @@ impl DawWorkspace {
     ) -> Result<usize, String> {
         let notes = midi_clip_to_project_notes(clip, bpm)?;
         let count = notes.len();
-        self.project_mut()?.add_midi(track_name, notes)?;
-        self.invalidate_render();
+        self.add_midi_notes(track_name, notes)?;
         Ok(count)
     }
 
@@ -745,21 +2139,94 @@ impl DawWorkspace {
     ) -> Result<usize, String> {
         let notes = midi_clip_to_project_notes(clip, bpm)?;
         let count = notes.len();
-        self.project_mut()?.set_notes(track_name, notes)?;
-        self.invalidate_render();
+        self.set_midi_notes(track_name, notes)?;
         Ok(count)
     }
 
     /// Adds a MIDI track with sample-exact [`daw::project::Note`] events.
     pub fn add_midi_notes(&mut self, track_name: &str, notes: Vec<Note>) -> Result<(), String> {
-        self.project_mut()?.add_midi(track_name, notes)?;
+        self.project_mut()?.add_midi(track_name, notes.clone())?;
+        let track = DawMidiRecord {
+            name: track_name.to_string(),
+            strip: Strip::default(),
+            notes,
+        };
+        let index = self.arrangement.midi_tracks.len();
+        self.arrangement.midi_tracks.push(track.clone());
+        self.history
+            .record_step(DawEditStep::AddMidiTrack { index, track });
         self.invalidate_render();
         Ok(())
     }
 
     /// Replaces a MIDI track's sample-exact [`daw::project::Note`] events.
     pub fn set_midi_notes(&mut self, track_name: &str, notes: Vec<Note>) -> Result<(), String> {
-        self.project_mut()?.set_notes(track_name, notes)?;
+        let before = self
+            .arrangement
+            .midi_index(track_name)
+            .map(|i| self.arrangement.midi_tracks[i].notes.clone());
+        self.project_mut()?.set_notes(track_name, notes.clone())?;
+        if let Some(i) = self.arrangement.midi_index(track_name) {
+            let before = before.unwrap_or_default();
+            if notes_eq_exact(&before, &notes) {
+                return Ok(());
+            }
+            self.arrangement.midi_tracks[i].notes = notes.clone();
+            self.history.record_step(DawEditStep::SetMidiNotes {
+                name: track_name.to_string(),
+                before,
+                after: notes,
+            });
+        }
+        self.invalidate_render();
+        Ok(())
+    }
+
+    /// Removes an existing MIDI track (and any inserts or aux sends targeting it).
+    pub fn remove_midi_track(&mut self, name: &str) -> Result<(), String> {
+        let Some(index) = self.arrangement.midi_index(name) else {
+            return Err(format!("no MIDI track named '{name}'"));
+        };
+        let track = self.arrangement.midi_tracks.remove(index);
+        let mut removed_inserts = Vec::new();
+        let mut remaining_inserts = Vec::with_capacity(self.arrangement.inserts.len());
+        for (i, ins) in self.arrangement.inserts.drain(..).enumerate() {
+            if ins.track == name {
+                removed_inserts.push((i, ins));
+            } else {
+                remaining_inserts.push(ins);
+            }
+        }
+        self.arrangement.inserts = remaining_inserts;
+
+        let mut removed_sends = Vec::new();
+        let mut remaining_sends = Vec::with_capacity(self.arrangement.track_sends.len());
+        for (i, send) in self.arrangement.track_sends.drain(..).enumerate() {
+            if send.track == name {
+                removed_sends.push((i, send));
+            } else {
+                remaining_sends.push(send);
+            }
+        }
+        self.arrangement.track_sends = remaining_sends;
+
+        if let Err(e) = self.rebuild_project_from_arrangement() {
+            self.arrangement.midi_tracks.insert(index, track);
+            for (i, ins) in removed_inserts {
+                self.arrangement.inserts.insert(i, ins);
+            }
+            for (i, send) in removed_sends {
+                self.arrangement.track_sends.insert(i, send);
+            }
+            return Err(e);
+        }
+
+        self.history.record_step(DawEditStep::RemoveMidiTrack {
+            index,
+            track,
+            removed_inserts,
+            removed_sends,
+        });
         self.invalidate_render();
         Ok(())
     }
@@ -890,8 +2357,23 @@ impl DawWorkspace {
                 .set_param_value(param_id, value)
                 .map_err(|e| e.to_string())?;
         }
+        instance.flush_params().map_err(|e| e.to_string())?;
+        let state = Arc::<[u8]>::from(instance.save_state().map_err(|e| e.to_string())?);
+        let id = instance.identity().id.clone();
+        let version = instance.identity().version.clone();
         self.project_mut()?
-            .push_insert(track_name, instance, events)?;
+            .push_insert(track_name, instance, events.clone())?;
+        let insert = DawInsertRecord {
+            track: track_name.to_string(),
+            id,
+            version,
+            events,
+            state,
+        };
+        let index = self.arrangement.inserts.len();
+        self.arrangement.inserts.push(insert.clone());
+        self.history
+            .record_step(DawEditStep::PushInsert { index, insert });
         self.invalidate_render();
         Ok(())
     }
@@ -903,6 +2385,11 @@ impl DawWorkspace {
         // limit. The inserts then stay attached rather than being half removed.
         if let Ok(project) = self.project_mut() {
             project.detach();
+            if !self.arrangement.inserts.is_empty() {
+                let removed = std::mem::take(&mut self.arrangement.inserts);
+                self.history
+                    .record_step(DawEditStep::DetachInserts { removed });
+            }
             self.invalidate_render();
         }
     }
@@ -1272,6 +2759,14 @@ impl DawWorkspace {
         let cap_ev = capture.finish()?;
         let play_ev = sink.finish().map_err(|e| e.to_string())?;
         self.project_mut()?.record(take_name, at, &pcm)?;
+        let buffer = AudioSampleBuffer::from_frames(pcm);
+        self.record_added_take(
+            take_name,
+            at,
+            buffer,
+            self.arrangement.duration,
+            self.arrangement.duration,
+        )?;
         self.invalidate_render();
         let summary = LivePlayReport {
             blocks: report.blocks,
@@ -1307,12 +2802,16 @@ impl DawWorkspace {
     /// Loads a `.daw` (`BSDAW1LE` or `BSDAW2LE`) byte buffer while preserving the plugin catalog.
     pub fn load_daw_bytes(&mut self, bytes: &[u8]) -> Result<Format, String> {
         let project = Project::load(bytes)?;
+        let arrangement = daw_wire::decode(bytes)?;
         let fmt = project.format();
         self.drop_renders();
         self.discard_recording();
+        self.master_gain = arrangement.master_gain;
+        self.master_mute = arrangement.master_mute;
         self.project = Arc::new(project);
+        self.arrangement = arrangement;
+        self.history.clear(true);
         self.selected_track = 0;
-        self.dirty = false;
         Ok(fmt)
     }
 
@@ -1324,7 +2823,7 @@ impl DawWorkspace {
         }
         write_bytes_atomic_safe(path, &bytes, "DAW v2 project")?;
         self.path = Some(path.to_path_buf());
-        self.dirty = false;
+        self.history.mark_saved();
         Ok(bytes.len())
     }
 
@@ -1591,12 +3090,12 @@ impl DawWorkspace {
             32,
             468,
             1,
-            if self.dirty {
+            if self.dirty() {
                 "Unsaved v2 edits"
             } else {
                 "v2 synced"
             },
-            if self.dirty { gold } else { mint },
+            if self.dirty() { gold } else { mint },
         );
 
         // Right-hand track / MIDI / insert chain lane overview
@@ -2464,7 +3963,10 @@ impl DesktopStudioApp {
             return Err("Close Offline Mix before opening DAW v2 Workspace".into());
         }
         if self.daw_ws.is_none() {
-            self.daw_ws = Some(Box::new(DawWorkspace::new(8.0)?));
+            let mut ws = DawWorkspace::new(8.0)?;
+            let _ = ws.set_undo_capacity(self.document_undo.daw_capacity());
+            let _ = ws.set_undo_memory_budget_bytes(self.document_undo.daw_memory_budget_bytes());
+            self.daw_ws = Some(Box::new(ws));
         }
         self.sync_daw_ui_summary();
         self.mode_status = "DAW v2 Workspace ready (48 kHz stereo)".into();
@@ -2664,6 +4166,20 @@ impl DesktopStudioApp {
                     format!("Playing song ({seconds:.1} s)")
                 }
             }
+            DawAction::Undo => {
+                if ws.undo()? {
+                    format!("DAW undo (undo={} redo={})", ws.undo_len(), ws.redo_len())
+                } else {
+                    "Nothing to undo in DAW".into()
+                }
+            }
+            DawAction::Redo => {
+                if ws.redo()? {
+                    format!("DAW redo (undo={} redo={})", ws.undo_len(), ws.redo_len())
+                } else {
+                    "Nothing to redo in DAW".into()
+                }
+            }
         };
         self.sync_daw_ui_summary();
         self.mode_status = status;
@@ -2804,6 +4320,14 @@ impl DesktopStudioApp {
                 self.daw_action(DawAction::PlayLive)?;
                 Ok(self.mode_status.clone())
             }
+            ["daw_undo"] => {
+                self.daw_action(DawAction::Undo)?;
+                Ok(self.mode_status.clone())
+            }
+            ["daw_redo"] => {
+                self.daw_action(DawAction::Redo)?;
+                Ok(self.mode_status.clone())
+            }
             ["daw_save", path] => {
                 let ws = self
                     .daw_ws
@@ -2822,5 +4346,365 @@ impl DesktopStudioApp {
             }
             _ => Err(format!("unknown DAW command: {line}")),
         }
+    }
+}
+
+fn strip_heap_bytes(strip: &Strip) -> usize {
+    (strip.gain.len() + strip.send.len()) * std::mem::size_of::<Point>()
+}
+
+fn track_send_bytes(send: &TrackSend) -> usize {
+    std::mem::size_of::<TrackSend>()
+        + send.track.len()
+        + send.bus.len()
+        + send.automation.len() * std::mem::size_of::<Point>()
+}
+
+fn point_eq_exact(a: &Point, b: &Point) -> bool {
+    a.tick == b.tick && a.value.to_bits() == b.value.to_bits()
+}
+
+fn strip_eq_exact(a: &Strip, b: &Strip) -> bool {
+    a.pan.to_bits() == b.pan.to_bits()
+        && a.mute == b.mute
+        && a.delay_samples == b.delay_samples
+        && a.feedback.to_bits() == b.feedback.to_bits()
+        && a.gain.len() == b.gain.len()
+        && a.gain
+            .iter()
+            .zip(&b.gain)
+            .all(|(x, y)| point_eq_exact(x, y))
+        && a.send.len() == b.send.len()
+        && a.send
+            .iter()
+            .zip(&b.send)
+            .all(|(x, y)| point_eq_exact(x, y))
+}
+
+fn notes_eq_exact(a: &[Note], b: &[Note]) -> bool {
+    a.len() == b.len()
+        && a.iter().zip(b).all(|(x, y)| {
+            x.tick == y.tick
+                && x.length == y.length
+                && x.pitch == y.pitch
+                && x.velocity == y.velocity
+        })
+}
+
+/// Canonical `BSDAW1LE` / `BSDAW2LE` wire codec mirroring `daw::project::storage`
+/// so `DawWorkspace` can decode loaded `.daw` files into shared `AudioSampleBuffer`s
+/// and materialize exact `daw::Project` instances when undoing/redoing structural
+/// track additions or removals.
+mod daw_wire {
+    use std::sync::Arc;
+
+    use daw::project::{Bus, Event, Format, Note, Strip, TrackSend};
+    use foundation::sha256::sha256;
+    use reflect::{
+        desc::Reflect,
+        limits::Limits,
+        macros::Field,
+        text::{load_text, save_text},
+    };
+    use timeline::time::Time;
+
+    use super::{
+        AudioSampleBuffer, DawArrangement, DawInsertRecord, DawMidiRecord, DawTakeRecord,
+        LayeredTakeAudio,
+    };
+
+    const MAGIC_V1: &[u8; 8] = b"BSDAW1LE";
+    const MAGIC_V2: &[u8; 8] = b"BSDAW2LE";
+    const MAGIC_AUX: &[u8; 8] = b"BSDAWAUX";
+    const LIMITS_V1: Limits = Limits {
+        max_text_file_bytes: 1024 * 1024,
+        max_list_length: 256,
+        max_nesting_depth: 8,
+        max_path_length: 128,
+    };
+    const LIMITS_V2: Limits = Limits {
+        max_text_file_bytes: 8 * 1024 * 1024,
+        max_list_length: 256,
+        max_nesting_depth: 8,
+        max_path_length: 128,
+    };
+
+    reflect::reflect! {
+        #[reflect(version = 1)]
+        struct Take {
+            name: String,
+            start: i64,
+            source_in: i64,
+            length: i64,
+            frames: u64,
+            strip: Strip,
+        }
+    }
+    reflect::reflect! {
+        #[reflect(version = 1)]
+        struct Insert {
+            track: String,
+            id: String,
+            version: String,
+            events: Vec<Event>,
+            state_bytes: u64,
+        }
+    }
+    reflect::reflect! {
+        #[reflect(version = 1)]
+        struct Arrangement {
+            duration: i64,
+            master_gain: f64,
+            master_mute: bool,
+            takes: Vec<Take>,
+            insert: Option<Insert>,
+        }
+    }
+    reflect::reflect! {
+        #[reflect(version = 1)]
+        struct MidiTrack {
+            name: String,
+            strip: Strip,
+            notes: Vec<Note>,
+        }
+    }
+    reflect::reflect! {
+        #[reflect(version = 2)]
+        struct Song {
+            duration: i64,
+            master_gain: f64,
+            master_mute: bool,
+            takes: Vec<Take>,
+            inserts: Vec<Insert>,
+            midi: Vec<MidiTrack>,
+        }
+    }
+    reflect::reflect! {
+        #[reflect(version = 1)]
+        struct Routing {
+            buses: Vec<Bus>,
+            sends: Vec<TrackSend>,
+        }
+    }
+
+    pub(super) fn decode(bytes: &[u8]) -> Result<DawArrangement, String> {
+        let format = if bytes.starts_with(MAGIC_V1) {
+            Format::V1
+        } else if bytes.starts_with(MAGIC_V2) {
+            Format::V2
+        } else {
+            return Err("invalid project header or size".into());
+        };
+        if bytes.len() < 44 {
+            return Err("invalid project header or size".into());
+        }
+        let (payload, digest) = bytes.split_at(bytes.len() - 32);
+        if sha256(payload) != digest {
+            return Err("project checksum mismatch".into());
+        }
+        let size = u32::from_le_bytes(payload[8..12].try_into().unwrap()) as usize;
+        let (meta, mut rest) = payload[12..]
+            .split_at_checked(size)
+            .ok_or("missing metadata")?;
+        let text = std::str::from_utf8(meta).map_err(|_| "invalid metadata encoding")?;
+        let song = match format {
+            Format::V1 => {
+                let doc =
+                    load_text(&Arrangement::desc(), text, &LIMITS_V1).map_err(|e| e.to_string())?;
+                let arr = Arrangement::from_value(doc.value).ok_or("invalid arrangement")?;
+                Song {
+                    duration: arr.duration,
+                    master_gain: arr.master_gain,
+                    master_mute: arr.master_mute,
+                    takes: arr.takes,
+                    inserts: arr.insert.into_iter().collect(),
+                    midi: Vec::new(),
+                }
+            }
+            Format::V2 => {
+                let doc = load_text(&Song::desc(), text, &LIMITS_V2).map_err(|e| e.to_string())?;
+                Song::from_value(doc.value).ok_or("invalid song")?
+            }
+        };
+
+        let mut inserts = Vec::with_capacity(song.inserts.len());
+        for fx in song.inserts {
+            let len = fx.state_bytes as usize;
+            let state_slice = rest.split_off(..len).ok_or("missing insert state")?;
+            inserts.push(DawInsertRecord {
+                track: fx.track,
+                id: fx.id,
+                version: fx.version,
+                events: fx.events,
+                state: Arc::<[u8]>::from(state_slice),
+            });
+        }
+
+        let mut takes = Vec::with_capacity(song.takes.len());
+        for t in song.takes {
+            let pcm_bytes = rest
+                .split_off(..t.frames as usize * 4)
+                .ok_or("truncated take")?;
+            let frames: Vec<[i16; 2]> = pcm_bytes
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|&[a, b, c, d]| [i16::from_le_bytes([a, b]), i16::from_le_bytes([c, d])])
+                .collect();
+            takes.push(DawTakeRecord {
+                name: t.name,
+                start: Time(t.start),
+                source_in: Time(t.source_in),
+                length: Time(t.length),
+                strip: t.strip,
+                audio: LayeredTakeAudio::new(AudioSampleBuffer::from_frames(frames)),
+            });
+        }
+
+        let midi_tracks = song
+            .midi
+            .into_iter()
+            .map(|m| DawMidiRecord {
+                name: m.name,
+                strip: m.strip,
+                notes: m.notes,
+            })
+            .collect();
+
+        let (aux_buses, track_sends) = if rest.is_empty() {
+            (Vec::new(), Vec::new())
+        } else if format == Format::V2 {
+            let body = rest
+                .strip_prefix(MAGIC_AUX)
+                .ok_or("unexpected audio payload")?;
+            let (aux_size, aux_text) = body.split_at_checked(4).ok_or("truncated aux section")?;
+            let aux_size = u32::from_le_bytes(aux_size.try_into().unwrap()) as usize;
+            if aux_text.len() != aux_size {
+                return Err("invalid aux section size".into());
+            }
+            let aux_str =
+                std::str::from_utf8(aux_text).map_err(|_| "invalid aux metadata encoding")?;
+            let doc =
+                load_text(&Routing::desc(), aux_str, &LIMITS_V2).map_err(|e| e.to_string())?;
+            let routing = Routing::from_value(doc.value).ok_or("invalid aux routing")?;
+            (routing.buses, routing.sends)
+        } else {
+            return Err("unexpected audio payload".into());
+        };
+
+        Ok(DawArrangement {
+            format,
+            duration: Time(song.duration),
+            master_gain: song.master_gain,
+            master_mute: song.master_mute,
+            takes,
+            midi_tracks,
+            inserts,
+            aux_buses,
+            track_sends,
+        })
+    }
+
+    pub(super) fn encode(arr: &DawArrangement) -> Result<Vec<u8>, String> {
+        let takes: Vec<Take> = arr
+            .takes
+            .iter()
+            .map(|t| Take {
+                name: t.name.clone(),
+                start: t.start.0,
+                source_in: t.source_in.0,
+                length: t.length.0,
+                frames: t.audio.frame_count() as u64,
+                strip: t.strip.clone(),
+            })
+            .collect();
+        let inserts: Vec<Insert> = arr
+            .inserts
+            .iter()
+            .map(|fx| Insert {
+                track: fx.track.clone(),
+                id: fx.id.clone(),
+                version: fx.version.clone(),
+                events: fx.events.clone(),
+                state_bytes: fx.state.len() as u64,
+            })
+            .collect();
+        let midi: Vec<MidiTrack> = arr
+            .midi_tracks
+            .iter()
+            .map(|m| MidiTrack {
+                name: m.name.clone(),
+                strip: m.strip.clone(),
+                notes: m.notes.clone(),
+            })
+            .collect();
+
+        let (header, text, aux) = match arr.format {
+            Format::V1 => {
+                if inserts.len() > 1 || !midi.is_empty() {
+                    return Err("a v1 document holds one insert and no MIDI tracks".into());
+                }
+                if !arr.aux_buses.is_empty() || !arr.track_sends.is_empty() {
+                    return Err("aux buses need a v2 project".into());
+                }
+                let wire = Arrangement {
+                    duration: arr.duration.0,
+                    master_gain: arr.master_gain,
+                    master_mute: arr.master_mute,
+                    takes,
+                    insert: inserts.into_iter().next(),
+                };
+                let text = save_text(&Arrangement::desc(), &wire.to_value(), &LIMITS_V1)
+                    .map_err(|e| e.to_string())?;
+                (MAGIC_V1, text, None)
+            }
+            Format::V2 => {
+                let song = Song {
+                    duration: arr.duration.0,
+                    master_gain: arr.master_gain,
+                    master_mute: arr.master_mute,
+                    takes,
+                    inserts,
+                    midi,
+                };
+                let text = save_text(&Song::desc(), &song.to_value(), &LIMITS_V2)
+                    .map_err(|e| e.to_string())?;
+                let aux = if arr.aux_buses.is_empty() && arr.track_sends.is_empty() {
+                    None
+                } else {
+                    let routing = Routing {
+                        buses: arr.aux_buses.clone(),
+                        sends: arr.track_sends.clone(),
+                    };
+                    Some(
+                        save_text(&Routing::desc(), &routing.to_value(), &LIMITS_V2)
+                            .map_err(|e| e.to_string())?,
+                    )
+                };
+                (MAGIC_V2, text, aux)
+            }
+        };
+
+        let audio_bytes: usize = arr.takes.iter().map(|t| t.audio.frame_count() * 4).sum();
+        let state_bytes: usize = arr.inserts.iter().map(|fx| fx.state.len()).sum();
+        let aux_bytes = aux.as_ref().map_or(0, |a| 12 + a.len());
+        let mut out =
+            Vec::with_capacity(12 + text.len() + state_bytes + audio_bytes + aux_bytes + 32);
+        out.extend_from_slice(header);
+        out.extend_from_slice(&(text.len() as u32).to_le_bytes());
+        out.extend_from_slice(text.as_bytes());
+        for fx in &arr.inserts {
+            out.extend_from_slice(&fx.state);
+        }
+        for take in &arr.takes {
+            take.audio.write_le_bytes(&mut out);
+        }
+        if let Some(aux) = aux {
+            out.extend_from_slice(MAGIC_AUX);
+            out.extend_from_slice(&(aux.len() as u32).to_le_bytes());
+            out.extend_from_slice(aux.as_bytes());
+        }
+        out.extend_from_slice(&sha256(&out));
+        Ok(out)
     }
 }
