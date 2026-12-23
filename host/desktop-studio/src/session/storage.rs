@@ -5,24 +5,52 @@ use foundation::sha256::sha256;
 use std::{
     cell::RefCell,
     collections::BTreeMap,
-    fs::{self, File},
+    fs::{self, File, Metadata},
     io::{self, Read, Write},
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
 };
 
 type Digest = [u8; 32];
 
-#[derive(Default)]
-pub(crate) struct Projects(RefCell<BTreeMap<PathBuf, Digest>>);
+const CONFLICT: &str = "refusing to overwrite a file that is not the open project. Open it first or choose another name";
+const CHANGED: &str = "project changed since open or save. Save a copy instead";
 
-fn key(path: &Path) -> Result<PathBuf, String> {
-    let name = path.file_name().ok_or("Missing project name")?;
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    Ok(parent.canonicalize().map_err(|e| e.to_string())?.join(name))
+#[derive(Default)]
+pub(crate) struct Projects(RefCell<BTreeMap<PathBuf, (Digest, Metadata)>>);
+
+fn is_link(meta: &Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if meta.file_attributes() & 0x400 != 0 {
+            return true; // FILE_ATTRIBUTE_REPARSE_POINT, including junctions.
+        }
+    }
+    meta.is_symlink()
+}
+
+fn same_object(left: &Metadata, right: &Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        left.dev() == right.dev() && left.ino() == right.ino()
+    }
+    #[cfg(not(unix))]
+    {
+        left.created().ok() == right.created().ok()
+    }
+}
+
+fn regular_file(path: &Path) -> io::Result<Option<Metadata>> {
+    match path.symlink_metadata() {
+        Ok(meta) if meta.is_file() && !is_link(&meta) => Ok(Some(meta)),
+        Ok(_) => Err(io::Error::other(
+            "project must be a regular file, links refused",
+        )),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
 }
 
 fn read_text(file: &File) -> io::Result<String> {
@@ -35,39 +63,260 @@ fn read_text(file: &File) -> io::Result<String> {
     Ok(value)
 }
 
+/// Keep the approved folder and incumbent fixed across validation and publication.
+struct ProjectPath {
+    path: PathBuf,
+    directory: Metadata,
+    incumbent: Option<Metadata>,
+}
+
+impl ProjectPath {
+    fn resolve(input: &Path, create_parents: bool) -> Result<Self, String> {
+        crate::audio_mix::local(input)?;
+        let name = input.file_name().ok_or("Missing project name")?;
+        let resolve = || -> io::Result<Self> {
+            let absolute = std::path::absolute(input)?;
+            let mut folder = PathBuf::new();
+            // Walk from the root. create_dir_all through an unchecked ancestor
+            // could create directories outside the requested project folder.
+            let parent = absolute
+                .parent()
+                .ok_or_else(|| io::Error::other("Missing project folder"))?;
+            for component in parent.components() {
+                folder.push(component);
+                if !matches!(component, Component::Normal(_)) {
+                    continue;
+                }
+                let meta = match folder.symlink_metadata() {
+                    Err(e) if create_parents && e.kind() == io::ErrorKind::NotFound => {
+                        if let Err(e) = fs::create_dir(&folder)
+                            && e.kind() != io::ErrorKind::AlreadyExists
+                        {
+                            return Err(e);
+                        }
+                        folder.symlink_metadata()?
+                    }
+                    result => result?,
+                };
+                if !meta.is_dir() || is_link(&meta) {
+                    return Err(io::Error::other(format!(
+                        "project folder must be a directory, links refused: {}",
+                        folder.display()
+                    )));
+                }
+            }
+            let directory = folder.symlink_metadata()?;
+            if !directory.is_dir() || is_link(&directory) {
+                return Err(io::Error::other("project folder changed or became a link"));
+            }
+            let folder = folder.canonicalize()?;
+            crate::audio_mix::local(&folder).map_err(io::Error::other)?;
+            if !same_object(&directory, &folder.symlink_metadata()?) {
+                return Err(io::Error::other("project folder changed"));
+            }
+            let path = folder.join(name);
+            Ok(Self {
+                directory,
+                incumbent: regular_file(&path)?,
+                path,
+            })
+        };
+        resolve().map_err(|e| format!("invalid session path {}: {e}", input.display()))
+    }
+
+    fn folder(&self) -> io::Result<&Path> {
+        let parent = self
+            .path
+            .parent()
+            .ok_or_else(|| io::Error::other("Missing project folder"))?;
+        let meta = parent.symlink_metadata()?;
+        if !meta.is_dir()
+            || is_link(&meta)
+            || !same_object(&self.directory, &meta)
+            || parent.canonicalize()? != parent
+        {
+            return Err(io::Error::other("project folder changed or became a link"));
+        }
+        Ok(parent)
+    }
+
+    fn check_current(&self) -> io::Result<()> {
+        self.folder()?;
+        match (&self.incumbent, regular_file(&self.path)?) {
+            (None, None) => Ok(()),
+            (None, Some(_)) => Err(io::Error::new(io::ErrorKind::AlreadyExists, CONFLICT)),
+            (Some(old), Some(now))
+                if same_object(old, &now)
+                    && old.len() == now.len()
+                    && old.modified().ok() == now.modified().ok() =>
+            {
+                Ok(())
+            }
+            _ => Err(io::Error::other(CHANGED)),
+        }
+    }
+
+    fn open(&self) -> io::Result<File> {
+        let previous = self.incumbent.as_ref().ok_or(io::ErrorKind::NotFound)?;
+        self.check_current()?;
+        let source = File::open(&self.path)?;
+        let opened = source.metadata()?;
+        if !opened.is_file() || !same_object(previous, &opened) {
+            return Err(io::Error::other(CHANGED));
+        }
+        Ok(source)
+    }
+
+    fn read(&self) -> Result<String, String> {
+        self.open()
+            .and_then(|source| read_text(&source))
+            .and_then(|text| self.check_current().map(|()| text))
+            .map_err(|e| format!("failed to read session {}: {e}", self.path.display()))
+    }
+
+    /// Both graph drafts and assigned materials can load groups during parsing.
+    fn parse(&self, text: &str) -> Result<StudioSessionData, String> {
+        let folder = self.folder().map_err(|e| e.to_string())?;
+        StudioSessionData::from_text_in(text, folder)
+    }
+
+    fn publish(&self, data: &StudioSessionData, guard: Target) -> Result<Digest, String> {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        match (&guard, &self.incumbent) {
+            (Target::Create, Some(_)) => return Err(CONFLICT.into()),
+            (Target::Matching(_), None) => return Err(CHANGED.into()),
+            _ => {}
+        }
+        let text = data.to_text();
+        self.parse(&text)?;
+        self.check_current().map_err(|e| e.to_string())?;
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let temp = self
+            .path
+            .with_file_name(format!(".tmp.session.{}.{seq}", std::process::id()));
+        let mut staged = File::create_new(&temp).map_err(|e| format!("stage session: {e}"))?;
+        let exclusive = matches!(guard, Target::Create);
+        let result = self.commit(&temp, &mut staged, text.as_bytes(), guard);
+        // A successful hard link has already committed the complete project.
+        // Never clean up a different file substituted at the staging path.
+        if (result.is_err() || exclusive)
+            && self.folder().is_ok()
+            && still_staged(&temp, &staged).unwrap_or(false)
+        {
+            drop(staged);
+            if let Err(e) = fs::remove_file(&temp) {
+                eprintln!(
+                    "failed to clean up session staging file {}: {e}",
+                    temp.display()
+                );
+            }
+        }
+        result.map_err(|e| format!("failed to save session {}: {e}", self.path.display()))?;
+        Ok(sha256(text.as_bytes()))
+    }
+
+    fn commit(
+        &self,
+        temp: &Path,
+        staged: &mut File,
+        bytes: &[u8],
+        guard: Target,
+    ) -> io::Result<()> {
+        staged.write_all(bytes)?;
+        staged.sync_all()?;
+        let _locked = if let Target::Matching(previous) = guard {
+            let source = self.open()?;
+            source
+                .try_lock()
+                .map_err(|e| io::Error::other(format!("project busy: {e}")))?;
+            if sha256(read_text(&source)?.as_bytes()) != previous {
+                return Err(io::Error::other(CHANGED));
+            }
+            Some(source)
+        } else {
+            None
+        };
+        // The pathname may now refer to a new file even if the locked handle
+        // still has exactly the contents we opened. Keep the lock through rename.
+        if !still_staged(temp, staged)? {
+            return Err(io::Error::other("session staging file changed"));
+        }
+        self.check_current()?;
+        // Explicit replacement (including first use of Studio's quicksave
+        // slot) is supported on volumes without hard links. Only create-only
+        // requests require a no-clobber operation after the final check.
+        if !matches!(guard, Target::Create) {
+            return fs::rename(temp, &self.path);
+        }
+        // Do not fall back to a truncating copy or expose a partially filled
+        // project when the destination filesystem cannot publish exclusively.
+        fs::hard_link(temp, &self.path).map_err(|e| {
+            if e.kind() == io::ErrorKind::AlreadyExists {
+                io::Error::new(e.kind(), CONFLICT)
+            } else {
+                io::Error::new(e.kind(), format!(
+                    "cannot create project exclusively (hard link failed: {e}). Choose a folder that supports hard links"
+                ))
+            }
+        })
+    }
+}
+
+fn still_staged(temp: &Path, staged: &File) -> io::Result<bool> {
+    let opened = staged.metadata()?;
+    Ok(regular_file(temp)?.is_some_and(|meta| same_object(&opened, &meta)))
+}
+
 pub(super) fn read(path: &Path) -> Result<String, String> {
-    File::open(path)
-        .and_then(|f| read_text(&f))
-        .map_err(|e| format!("failed to read session {}: {e}", path.display()))
+    ProjectPath::resolve(path, false)?.read()
 }
 
 impl Projects {
     pub(crate) fn remember(&self, path: PathBuf, digest: Digest) {
-        self.0.borrow_mut().insert(path, digest);
+        let mut observed = self.0.borrow_mut();
+        if let Ok(Some(meta)) = regular_file(&path) {
+            observed.insert(path, (digest, meta));
+        } else {
+            observed.remove(&path);
+        }
     }
 
     /// Opens a project. Linked material groups resolve from the project's
     /// own folder, so a cold open needs no prior library selection.
     pub(crate) fn open(path: &Path) -> Result<(StudioSessionData, PathBuf, Digest), String> {
-        let path = key(path)?;
-        let text = read(&path)?;
-        let folder = path.parent().ok_or("Missing project folder")?;
-        let data = StudioSessionData::from_text_in(&text, folder)?;
-        Ok((data, path, sha256(text.as_bytes())))
+        let project = ProjectPath::resolve(path, false)?;
+        let text = project.read()?;
+        let data = project.parse(&text)?;
+        project.check_current().map_err(|e| e.to_string())?;
+        Ok((data, project.path, sha256(text.as_bytes())))
+    }
+
+    fn save_observed(
+        &self,
+        project: ProjectPath,
+        data: &StudioSessionData,
+        may_replace: bool,
+    ) -> Result<(), String> {
+        let expected = match self.0.borrow().get(&project.path) {
+            Some((digest, previous)) if may_replace => {
+                if !project
+                    .incumbent
+                    .as_ref()
+                    .is_some_and(|now| same_object(previous, now))
+                {
+                    return Err(CHANGED.into());
+                }
+                Target::Matching(*digest)
+            }
+            _ => Target::Create,
+        };
+        let digest = project.publish(data, expected)?;
+        self.remember(project.path, digest);
+        Ok(())
     }
 
     pub(crate) fn save(&self, path: &Path, data: &StudioSessionData) -> Result<(), String> {
-        prepare(path)?;
-        let path = key(path)?;
-        let expected = self
-            .0
-            .borrow()
-            .get(&path)
-            .copied()
-            .map_or(Target::Create, Target::Matching);
-        let digest = publish(&path, data, expected)?;
-        self.remember(path, digest);
-        Ok(())
+        self.save_observed(ProjectPath::resolve(path, true)?, data, true)
     }
 
     /// Save the named project. Only the open project (`current`) may be
@@ -79,39 +328,28 @@ impl Projects {
         current: Option<&Path>,
         data: &StudioSessionData,
     ) -> Result<(), String> {
-        prepare(path)?;
-        let path = key(path)?;
+        let project = ProjectPath::resolve(path, true)?;
         let is_current = current
-            .and_then(|current| key(current).ok())
-            .is_some_and(|current| current == path);
-        let expected = match self.0.borrow().get(&path) {
-            Some(digest) if is_current => Target::Matching(*digest),
-            _ => Target::Create,
-        };
-        let digest = publish(&path, data, expected)?;
-        self.remember(path, digest);
-        Ok(())
+            .and_then(|current| ProjectPath::resolve(current, false).ok())
+            .is_some_and(|current| current.path == project.path);
+        self.save_observed(project, data, is_current)
     }
 
-    /// Replace a Studio-owned slot (the F6 quicksave) whatever it holds.
+    /// Replace a Studio-owned slot or a regular file the user selected for overwrite.
     pub(crate) fn save_replacing(
         &self,
         path: &Path,
         data: &StudioSessionData,
     ) -> Result<(), String> {
-        prepare(path)?;
-        let path = key(path)?;
-        let digest = publish(&path, data, Target::Replace)?;
-        self.remember(path, digest);
+        let project = ProjectPath::resolve(path, true)?;
+        let digest = project.publish(data, Target::Replace)?;
+        self.remember(project.path, digest);
         Ok(())
     }
 }
 
 pub(super) fn prepare(path: &Path) -> Result<(), String> {
-    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        fs::create_dir_all(parent).map_err(|e| format!("failed to create session dir: {e}"))?;
-    }
-    Ok(())
+    ProjectPath::resolve(path, true).map(|_| ())
 }
 
 pub(super) enum Target {
@@ -125,56 +363,154 @@ pub(super) fn publish(
     data: &StudioSessionData,
     guard: Target,
 ) -> Result<Digest, String> {
-    static SEQ: AtomicU64 = AtomicU64::new(0);
-    let text = data.to_text();
-    StudioSessionData::from_text(&text)?;
-    let digest = sha256(text.as_bytes());
-    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-    let temp = path.with_file_name(format!(".tmp.session.{}.{seq}", std::process::id()));
-    let mut file = File::create_new(&temp).map_err(|e| format!("stage session: {e}"))?;
-    let write = file
-        .write_all(text.as_bytes())
-        .and_then(|()| file.sync_all());
-    drop(file);
-    let commit = || -> io::Result<()> {
-        write?;
-        match guard {
-            // Explicit data-only exports retain their existing replace semantics.
-            Target::Replace => fs::rename(&temp, path),
-            Target::Create => {
-                // Publish a complete file without a check-then-overwrite race.
-                fs::hard_link(&temp, path).map_err(|e| {
-                    if e.kind() == io::ErrorKind::AlreadyExists {
-                        io::Error::new(
-                            e.kind(),
-                            "refusing to overwrite a file that is not the open project. Open it first or choose another name",
-                        )
-                    } else {
-                        e
-                    }
-                })?;
-                fs::remove_file(&temp)
-            }
-            Target::Matching(previous) => {
-                if !path.symlink_metadata()?.is_file() {
-                    return Err(io::Error::other("project changed type"));
-                }
-                let source = File::open(path)?;
-                source
-                    .try_lock()
-                    .map_err(|e| io::Error::other(format!("project busy: {e}")))?;
-                if sha256(read_text(&source)?.as_bytes()) != previous {
-                    return Err(io::Error::other(
-                        "project changed since open or save. Save a copy instead",
-                    ));
-                }
-                fs::rename(&temp, path)
-            }
+    ProjectPath::resolve(path, false)?.publish(data, guard)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scratch() -> PathBuf {
+        crate::scratch::create_dir(
+            foundation::native::resolve_scratch_dir(None),
+            "session-commit",
+        )
+        .canonicalize()
+        .unwrap()
+    }
+
+    #[test]
+    fn explicit_replace_renames_its_stage_even_for_a_new_slot() {
+        let folder = scratch();
+        let path = folder.join("slot");
+        let stage = folder.join("stage");
+        for payload in [b"first", b"again"] {
+            let project = ProjectPath::resolve(&path, false).unwrap();
+            let mut file = File::create_new(&stage).unwrap();
+            project
+                .commit(&stage, &mut file, payload, Target::Replace)
+                .unwrap();
+            assert!(!stage.exists());
+            assert_eq!(fs::read(&path).unwrap(), payload);
         }
-    };
-    commit().map_err(|e| {
-        let _ = fs::remove_file(&temp);
-        format!("failed to save session {}: {e}", path.display())
-    })?;
-    Ok(digest)
+        let vacant = folder.join("other");
+        let project = ProjectPath::resolve(&vacant, false).unwrap();
+        let mut file = File::create_new(&stage).unwrap();
+        fs::write(&vacant, b"unexpected incumbent").unwrap();
+        assert!(
+            project
+                .commit(&stage, &mut file, b"ours", Target::Replace)
+                .is_err()
+        );
+        assert_eq!(fs::read(vacant).unwrap(), b"unexpected incumbent");
+        drop(file);
+        fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn late_create_and_staging_substitution_leave_other_files_untouched() {
+        let folder = scratch();
+        let path = folder.join("target");
+        let stage = folder.join("stage");
+        let project = ProjectPath::resolve(&path, false).unwrap();
+        let mut file = File::create_new(&stage).unwrap();
+        fs::write(&path, "other writer").unwrap();
+        let error = project
+            .commit(&stage, &mut file, b"ours", Target::Create)
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&path).unwrap(), b"other writer");
+
+        let project = ProjectPath::resolve(&path, false).unwrap();
+        fs::rename(&stage, folder.join("moved")).unwrap();
+        fs::write(&stage, "unrelated").unwrap();
+        let error = project
+            .commit(&stage, &mut file, b"new", Target::Replace)
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("staging file changed"),
+            "{error}"
+        );
+        assert!(!still_staged(&stage, &file).unwrap());
+        assert_eq!(fs::read(&stage).unwrap(), b"unrelated");
+        assert_eq!(fs::read(&path).unwrap(), b"other writer");
+        drop(file);
+        fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_redirected_folder_is_rejected_before_parsing() {
+        let root = scratch();
+        let folder = root.join("approved");
+        let outside = root.join("outside");
+        fs::create_dir(&folder).unwrap();
+        fs::create_dir(&outside).unwrap();
+        let project = ProjectPath::resolve(&folder.join("target"), false).unwrap();
+        fs::rename(&folder, root.join("moved")).unwrap();
+        std::os::unix::fs::symlink(&outside, &folder).unwrap();
+        let error = project.parse("malformed session").unwrap_err();
+        assert!(error.contains("folder changed"), "{error}");
+        assert_eq!(fs::read_dir(&outside).unwrap().count(), 0);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_full_volume_does_not_publish_or_truncate() {
+        let folder = scratch();
+        let path = folder.join("target");
+        let full = Path::new("/dev/full");
+        let mut sink = File::options().write(true).open(full).unwrap();
+        let project = ProjectPath::resolve(&path, false).unwrap();
+        let error = project
+            .commit(full, &mut sink, b"new", Target::Create)
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::StorageFull);
+        assert!(!path.exists());
+        fs::write(&path, "saved project").unwrap();
+        let project = ProjectPath::resolve(&path, false).unwrap();
+        let error = project
+            .commit(full, &mut sink, b"new", Target::Replace)
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::StorageFull);
+        assert_eq!(fs::read(&path).unwrap(), b"saved project");
+        fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_unavailable_hard_link_fails_explicitly_without_a_partial_project() {
+        use std::os::unix::fs::MetadataExt;
+        let folder = scratch();
+        let path = folder.join("target");
+        let project = ProjectPath::resolve(&path, false).unwrap();
+        // A real cross-device link exercises the failure path without requiring
+        // a dedicated FAT volume or replacing the filesystem operation.
+        let other = [Path::new("/dev/shm"), Path::new("/tmp")]
+            .into_iter()
+            .find(|dir| {
+                dir.metadata()
+                    .is_ok_and(|m| m.dev() != project.directory.dev())
+            })
+            .expect("a separate temporary filesystem");
+        let staging = crate::scratch::create_dir(other, "session-stage");
+        let temp = staging.join("file");
+        let mut file = File::create_new(&temp).unwrap();
+        let error = project
+            .commit(&temp, &mut file, b"complete", Target::Create)
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::CrossesDevices);
+        assert!(
+            error
+                .to_string()
+                .contains("cannot create project exclusively"),
+            "{error}"
+        );
+        assert!(!path.exists());
+        assert_eq!(fs::read(&temp).unwrap(), b"complete");
+        drop(file);
+        fs::remove_dir_all(staging).unwrap();
+        fs::remove_dir_all(folder).unwrap();
+    }
 }

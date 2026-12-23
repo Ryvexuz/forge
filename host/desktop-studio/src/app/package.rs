@@ -1,475 +1,31 @@
-//! Project capture, save, load and CLI inputs, plus the portable game package.
+//! Studio CLI inputs and portable game packaging.
 //!
 //! A game package is built from [`PackageInputs`], a copy of everything it
 //! contains. [`DesktopStudioApp::export_portable_game_package`] builds it at once
 //! in the target folder. The `start_game_package` methods build it on a worker in
 //! a private folder and move the finished package into place on the main thread.
 
-use std::cell::OnceCell;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+mod executable;
+mod session_io;
 
-use adaptive_geom::{ClusterDag, SourceMesh};
+pub use executable::resolve_broadsword_game_exe;
+pub(crate) use session_io::ImportedMeshInfo;
+
+use std::path::Path;
+
+use adaptive_geom::SourceMesh;
 use asset_db::{AssetDb, AssetRecord};
+use live_link::export_glb_textured_bytes;
 use live_link::level::{LevelEntity, LevelEntityKind, PlayableLevel};
-use live_link::{export_glb_textured_bytes, import_glb_mesh_bytes};
 
 use crate::app::frame::build_dcc_hero_mesh;
 use crate::background_actions::{BackgroundAction, StagingDir, Step};
 use crate::path_requests::{check_new_folder_target, check_parent_folder, write_folder_staged};
 use crate::sculpt::{TERRAIN_WORLD_SIZE, sample_terrain_height};
-use crate::session::{
-    ProceduralTextureGraph, StudioSessionData, fnv1a64, json_escape, verify_portable_game_package,
-};
-use crate::studio_shell::interactive::{AudioPatternState, TexturePaintCanvas};
+use crate::session::{StudioSessionData, fnv1a64, json_escape, verify_portable_game_package};
+use crate::studio_shell::interactive::{AudioPatternState, EXPORTED_PNG, TexturePaintCanvas};
 use crate::viewport::STUDIO_ORDER;
-use crate::{
-    DesktopStudioApp, VisBufferSceneSource, asset_gen, capability_pipeline, material_graph,
-    material_graph_session, project_docs, session,
-};
-
-/// The imported mesh as a project document.
-pub(crate) struct ImportedMeshInfo {
-    name: String,
-    /// Differs for every import, also when a file is imported again.
-    pub(crate) revision: u64,
-    /// Bounds and triangle count of its scene, `None` if it was never shown.
-    scene: Option<MeshScene>,
-    /// Encoded on the first save. `None` inside if it can never fit.
-    body: OnceCell<Option<String>>,
-}
-
-type MeshScene = (([f32; 3], f32), usize);
-
-/// A decoded and checked mesh document.
-struct PreparedMesh {
-    doc: session::ImportedMeshDoc,
-    /// Only for a mesh that was shown.
-    dag: Option<ClusterDag>,
-}
-
-/// Decodes the imported mesh of a project, if it has one.
-fn prepare_imported_mesh(data: &StudioSessionData) -> Result<Option<PreparedMesh>, String> {
-    let Some(text) = data.studio_doc(session::IMPORTED_MESH_DOC) else {
-        return Ok(None);
-    };
-    let prepare = || {
-        let doc = session::parse_imported_mesh(text)?;
-        let dag = match &doc.mesh {
-            session::StoredMesh::Obj(mesh) => doc.shown.then(|| ClusterDag::build(mesh)),
-            session::StoredMesh::Glb(bytes) => {
-                let decoded = import_glb_mesh_bytes(bytes)?;
-                doc.shown.then(|| {
-                    ClusterDag::build(&SourceMesh {
-                        positions: decoded.positions,
-                        normals: decoded.normals,
-                        colors: decoded.colors,
-                        indices: decoded.indices,
-                        is_foliage: false,
-                    })
-                })
-            }
-        };
-        Ok(PreparedMesh { doc, dag })
-    };
-    prepare().map(Some).map_err(|e: String| {
-        format!(
-            "project document '{}' invalid: {e}",
-            session::IMPORTED_MESH_DOC
-        )
-    })
-}
-
-impl DesktopStudioApp {
-    /// Call after the imported mesh was replaced, and shown if `shown`.
-    pub(crate) fn note_imported_mesh(&mut self, name: String, shown: bool) {
-        static NEXT: AtomicU64 = AtomicU64::new(1);
-        self.imported_mesh = Some(ImportedMeshInfo {
-            name,
-            revision: NEXT.fetch_add(1, Ordering::Relaxed),
-            scene: shown.then(|| self.mesh_scene()).flatten(),
-            body: OnceCell::new(),
-        });
-    }
-
-    fn mesh_scene(&self) -> Option<MeshScene> {
-        self.imported_focus
-            .zip(self.imported_dag.as_ref().map(|dag| dag.source_tri_count))
-    }
-
-    /// Whether the viewport shows the imported mesh. The hero, models and CAD
-    /// solids use the same scene slot.
-    fn imported_mesh_shown(&self) -> bool {
-        self.vis_scene_source == VisBufferSceneSource::ImportedMesh
-            && !self.hero_mesh_active
-            && !self.model_visible
-            && self
-                .imported_mesh
-                .as_ref()
-                .is_some_and(|info| info.scene.is_some() && info.scene == self.mesh_scene())
-    }
-
-    /// Stores the imported mesh in `data`, after every other document. A mesh
-    /// that does not fit is left out, see [`Self::omitted_mesh_notice`].
-    pub(crate) fn attach_imported_mesh(&self, data: &mut StudioSessionData) {
-        data.remove_studio_doc(session::IMPORTED_MESH_DOC);
-        let Some(info) = &self.imported_mesh else {
-            return;
-        };
-        let body = info.body.get_or_init(|| {
-            if let Some(glb) = &self.imported_glb_bytes {
-                session::imported_glb_body(&info.name, glb)
-            } else {
-                let (name, mesh) = self.imported_mesh_source.as_ref()?;
-                session::imported_obj_body(name, mesh)
-            }
-        });
-        if let Some(body) = body {
-            let text = session::imported_mesh_text(self.imported_mesh_shown(), body);
-            // Refused only for its size, which the caller reports.
-            let _ = data.set_studio_doc(session::IMPORTED_MESH_DOC, text);
-        }
-    }
-
-    /// Why `data`, captured from this app, lacks the imported mesh.
-    pub(crate) fn omitted_mesh_notice(&self, data: &StudioSessionData) -> Option<String> {
-        let info = self.imported_mesh.as_ref()?;
-        data.studio_doc(session::IMPORTED_MESH_DOC)
-            .is_none()
-            .then(|| info.too_large_notice())
-    }
-
-    fn install_imported_mesh(&mut self, mesh: PreparedMesh) {
-        let PreparedMesh { doc, dag } = mesh;
-        let name = doc.name;
-        match doc.mesh {
-            session::StoredMesh::Obj(source) => {
-                self.imported_mesh_source = Some((name.clone(), source));
-                self.cli_obj_input = Some(name.clone());
-            }
-            session::StoredMesh::Glb(bytes) => {
-                self.imported_glb_bytes = Some(bytes);
-                self.cli_glb_input = Some(name.clone());
-            }
-        }
-        let shown = dag.is_some();
-        if let Some(dag) = dag {
-            let status = self.mode_status.clone();
-            self.activate_imported_dag(dag, false, status);
-        }
-        self.note_imported_mesh(name, shown);
-    }
-
-    /// Forgets the imported mesh of the project that is being replaced.
-    fn clear_imported_mesh(&mut self) {
-        if self.imported_mesh_shown() {
-            self.restore_terrain_to_visbuffer();
-        }
-        if self.imported_mesh.take().is_some() {
-            self.imported_glb_bytes = None;
-            self.imported_mesh_source = None;
-            self.cli_obj_input = None;
-            self.cli_glb_input = None;
-        }
-    }
-}
-
-impl ImportedMeshInfo {
-    pub(crate) fn too_large_notice(&self) -> String {
-        format!(
-            "Imported mesh {} was not saved: it does not fit in the project's {} MiB for studio documents. Keep its file and import it again",
-            self.name,
-            session::MAX_IMPORTED_MESH_BYTES >> 20
-        )
-    }
-}
-
-impl DesktopStudioApp {
-    /// Capture settings for legacy imports. Use `capture_project` to include authored artwork.
-    pub fn capture_session(&self) -> StudioSessionData {
-        let active_studio_idx = STUDIO_ORDER
-            .iter()
-            .position(|&s| s == self.active_studio)
-            .unwrap_or(0);
-        StudioSessionData {
-            active_studio_idx,
-            biome: self.active_biome,
-            sun_angle_idx: self.sun_angle_idx,
-            cad_solid_idx: self.workspace.interactive.cad.solid_kind_idx,
-            cad_fillet_r_m: self.workspace.interactive.cad.fillet_r_m,
-            geo_preset_idx: self.workspace.interactive.geo.preset_idx,
-            geo_elev_scale: self.workspace.interactive.geo.elevation_scale,
-            audio_bpm: self.workspace.interactive.audio.bpm,
-            audio_stereo: self.workspace.interactive.audio.stereo_export,
-            audio_steps: self.workspace.interactive.audio.steps,
-            audio_muted: self.workspace.interactive.audio.track_muted,
-            audio_gain: self.workspace.interactive.audio.track_gain,
-            audio_fx: self.workspace.interactive.audio.master_fx,
-            media_playhead_sec: self.workspace.interactive.media.playhead_sec,
-            nodegraph_blend: self.proc_graph.blend_factor(),
-            nodegraph_solid: self.proc_graph.solid_luma(),
-            material: None,
-            model: None,
-            graph_draft: None,
-            studio_docs: self.project_docs(),
-        }
-    }
-
-    pub fn capture_project(&self) -> Result<StudioSessionData, String> {
-        let mut data = self.capture_material_project()?;
-        data.model = self
-            .model
-            .as_ref()
-            .map(|m| (self.model_visible, m.serialize()));
-        project_docs::capture_all(self, &mut data)?;
-        self.attach_imported_mesh(&mut data);
-        Ok(data)
-    }
-
-    pub(crate) fn capture_material_project(&self) -> Result<StudioSessionData, String> {
-        self.check_graph_edit()?;
-        let mut data = self.capture_session();
-        data.attach_material(
-            &self.proc_graph,
-            &self.workspace.interactive.paint,
-            &self.workspace.context.doc.db,
-            &self.material_library_dir(),
-        )?;
-        self.note_material_capture(&data);
-        Ok(data)
-    }
-
-    /// Applies a project, resolving linked material groups from the current
-    /// material library folder.
-    pub fn apply_session(&mut self, data: &StudioSessionData) -> Result<(), String> {
-        let library_dir = self.material_library_dir();
-        self.apply_session_in(data, &library_dir)
-    }
-
-    /// Applies a project, resolving linked `.bsg` material groups strictly
-    /// from `library_dir` (normally the project's folder).
-    fn apply_session_in(
-        &mut self,
-        data: &StudioSessionData,
-        library_dir: &Path,
-    ) -> Result<(), String> {
-        if self.graph_draft.is_some() {
-            return Err("assign or abort the graph draft before loading".into());
-        }
-        // Phase 1: Pure validation & reconstruction. Do NOT mutate `self` until
-        // every project section (draft, model, studio docs, material, graph) passes.
-        let draft = data
-            .graph_draft
-            .as_deref()
-            .map(|text| material_graph::open_graph_in_dir(text, library_dir))
-            .transpose()?;
-        let model = self.prepare_project_model(data.model.as_ref())?;
-        let prepared_docs = project_docs::prepare_all(data)?;
-        let imported_mesh = prepare_imported_mesh(data)?;
-        let asset_gen_profiles = asset_gen::studio::prepare_profiles(data)?;
-        let math_graph = material_graph::prepare_math_graph(data)?;
-        let loading_material = data.material.is_some();
-        let restored_material = data.restored_material(library_dir)?;
-        let next_generation = if restored_material.is_some() {
-            Some(
-                self.material_generation
-                    .checked_add(1)
-                    .ok_or("generation exhausted")?,
-            )
-        } else {
-            None
-        };
-        let fallback_graph = if restored_material.is_none()
-            && self
-                .workspace
-                .context
-                .doc
-                .db
-                .get_by_uri(session::SOURCE)
-                .is_none()
-        {
-            // A settings-only import has no artwork to replace an active graph or canvas.
-            let mut graph = ProceduralTextureGraph::new();
-            graph.set_blend_factor(data.nodegraph_blend)?;
-            graph.set_solid_luma(data.nodegraph_solid)?;
-            Some(graph)
-        } else {
-            None
-        };
-        if let Some(material) = &restored_material {
-            self.workspace
-                .context
-                .doc
-                .db
-                .restore_source(&material.pin, material.paint.pixels.as_flattened().to_vec())
-                .map_err(|e| e.to_string())?;
-        }
-
-        // Phase 2: Infallible installation into `self`.
-        if let (Some(material), Some(generation)) = (restored_material, next_generation) {
-            self.proc_graph = material.graph;
-            let mut paint = material.paint;
-            paint.resume_preview(
-                &mut self.workspace.interactive.paint,
-                generation,
-                &mut self.workspace.context.doc.db,
-            );
-            self.workspace.interactive.paint = paint;
-            self.workspace.context.selected_uri = Some(material.pin.uri);
-            self.install_material_generation(generation);
-            if !self.proc_graph.authored {
-                self.refresh_active_hero();
-            }
-        } else if let Some(graph) = fallback_graph {
-            self.proc_graph = graph;
-        }
-        if let Some(studio) = STUDIO_ORDER.get(data.active_studio_idx).copied() {
-            self.select_studio(studio);
-        }
-        let rebuild = data.is_settings_only() || self.active_biome != data.biome;
-        if rebuild {
-            self.active_biome = data.biome;
-            self.apply_biome_palette();
-        }
-        if rebuild || self.sun_angle_idx != data.sun_angle_idx {
-            self.apply_sun_preset(data.sun_angle_idx, !data.is_settings_only());
-        }
-        self.workspace.interactive.cad.solid_kind_idx = data.cad_solid_idx;
-        self.workspace.interactive.cad.fillet_r_m = data.cad_fillet_r_m.clamp(0.0, 0.03);
-        self.workspace.interactive.geo.preset_idx = data.geo_preset_idx % 3;
-        self.workspace.interactive.geo.elevation_scale = data.geo_elev_scale.clamp(1.0, 80.0);
-        self.workspace.interactive.geo.loaded_dem_name =
-            self.workspace.interactive.geo.preset_name().to_string();
-        let audio = &mut self.workspace.interactive.audio;
-        audio.bpm = data.audio_bpm.clamp(40.0, 240.0);
-        audio.stereo_export = data.audio_stereo;
-        audio.steps = data.audio_steps;
-        audio.track_muted = data.audio_muted;
-        audio.track_gain = data.audio_gain;
-        audio.master_fx = data.audio_fx;
-        self.workspace
-            .interactive
-            .media
-            .scrub_to(data.media_playhead_sec);
-        self.sync_timeline_playhead_from_media();
-        if self.model_visible {
-            self.restore_terrain_to_visbuffer();
-        }
-        self.clear_imported_mesh();
-        self.mode_status = format!(
-            "{} ({})",
-            if data.is_settings_only() {
-                "settings only imported"
-            } else {
-                "session loaded"
-            },
-            self.active_biome.as_str().to_ascii_uppercase()
-        );
-        if loading_material && self.proc_graph.authored && !matches!(data.model, Some((true, _))) {
-            self.show_authored_hero();
-        }
-        if let Some(mesh) = imported_mesh {
-            self.install_imported_mesh(mesh);
-        }
-        if let Some(model) = model {
-            self.install_project_model(model);
-        }
-        if let Some(draft) = draft {
-            self.graph_draft = Some(draft);
-            self.mode_status = "Recovered graph draft. Assign or abort it before saving.".into();
-        }
-        project_docs::install_all(self, prepared_docs);
-        self.install_asset_gen_profiles(asset_gen_profiles);
-        self.math_graph = math_graph;
-        self.apply_project_docs(data);
-        Ok(())
-    }
-
-    /// Capture for an explicit save. Unlike [`Self::capture_project`], an open
-    /// unassigned graph draft is kept: it is written in the `BSSESSION 5 draft=`
-    /// envelope beside the live material and reopens as the same draft.
-    fn capture_project_for_save(&self) -> Result<StudioSessionData, String> {
-        let Some(draft) = &self.graph_draft else {
-            return self.capture_project();
-        };
-        let dir = self.material_library_dir();
-        let mut base = self.capture_session();
-        if self.proc_graph.authored {
-            self.workspace
-                .interactive
-                .paint
-                .check_source(&self.workspace.context.doc.db)?;
-        }
-        base.attach_material(
-            &self.proc_graph,
-            &self.workspace.interactive.paint,
-            &self.workspace.context.doc.db,
-            &dir,
-        )?;
-        base.model = self
-            .model
-            .as_ref()
-            .map(|m| (self.model_visible, m.serialize()));
-        project_docs::capture_all(self, &mut base)?;
-        let envelope = material_graph_session::capture_with_draft(&base, draft, &dir)?;
-        let mut data = StudioSessionData::from_text_in(&envelope, &dir)?;
-        self.attach_imported_mesh(&mut data);
-        self.note_material_capture(&data);
-        Ok(data)
-    }
-
-    /// Write the project to `path` without changing the current project.
-    /// Refuses to replace a file this session did not open, or one that
-    /// changed on disk since it was opened or saved, and to write a project
-    /// without its imported mesh.
-    pub fn save_session_to_path(&self, path: &Path) -> Result<(), String> {
-        let data = self.capture_project_for_save()?;
-        if let Some(notice) = self.omitted_mesh_notice(&data) {
-            return Err(notice);
-        }
-        self.session_files.save(path, &data)?;
-        self.note_project_model(&data);
-        Ok(())
-    }
-
-    /// Save or Save As: only the open project may be replaced.
-    pub(crate) fn write_project(&self, path: &Path) -> Result<StudioSessionData, String> {
-        let data = self.capture_project_for_save()?;
-        self.session_files
-            .save_project(path, self.project_path().as_deref(), &data)?;
-        self.note_project_model(&data);
-        Ok(data)
-    }
-
-    fn note_project_model(&self, data: &StudioSessionData) {
-        self.project_model_digest.set(
-            data.model
-                .as_ref()
-                .map(|(_, text)| foundation::sha256::sha256(text.as_bytes())),
-        );
-    }
-
-    pub fn load_session_from_path(&mut self, path: &Path) -> Result<StudioSessionData, String> {
-        let (data, key, digest) = session::storage::Projects::open(path)?;
-        let folder = key.parent().ok_or("Missing project folder")?;
-        self.apply_session_in(&data, folder)?;
-        self.material_panel.beside(&key);
-        self.session_files.remember(key, digest);
-        if let Some((_, text)) = &data.model {
-            self.project_model_digest
-                .set(Some(foundation::sha256::sha256(text.as_bytes())));
-        }
-        self.cli_session_input = Some(
-            path.file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or("session.bssession")
-                .to_string(),
-        );
-        self.set_project_target(path);
-        self.mark_project_saved();
-        Ok(data)
-    }
-}
+use crate::{DesktopStudioApp, capability_pipeline, session};
 
 /// Project inputs named on the command line. Headless modes load them before
 /// they run, exactly as the interactive window does.
@@ -522,6 +78,7 @@ impl DesktopStudioApp {
     /// `export_manifest.json`. Falls back to the 8-entity demo course only when no authored scene
     /// geometry, entities, imported mesh, or CLI inputs are present, and records the fallback
     /// explicitly in `export_manifest.json`.
+    /// An active imported GLB is copied verbatim, including embedded extras and unseen nodes.
     pub fn export_portable_game_package(
         &mut self,
         out_dir: &Path,
@@ -531,7 +88,7 @@ impl DesktopStudioApp {
         let summary = inputs.build(out_dir, exe_override, &|_, _| Ok(()))?;
         self.record_package(&inputs);
         self.verify_invariants()?;
-        Ok(summary)
+        Ok(inputs.publication_status(summary))
     }
 
     /// Starts [`Self::export_portable_game_package`] in the background and
@@ -597,9 +154,37 @@ impl DesktopStudioApp {
             Ok(Box::new(move |app: &mut Self| {
                 let status = publish(&folder, summary)?;
                 app.record_package(&inputs);
-                Ok(status)
+                Ok(inputs.publication_status(status))
             }))
         })
+    }
+
+    /// Studio can reopen the packaged session to reproduce the scene and its
+    /// scalar sound and material controls. The player uses the rendered WAV,
+    /// PNG and mesh. Start with v1 defaults so CAD, Geo, playhead and pattern
+    /// editor state stay private, as do all project documents and graph sources.
+    fn capture_game_session(&self) -> Result<StudioSessionData, String> {
+        let mut settings =
+            StudioSessionData::from_text_in(session::SESSION_HEADER, Path::new("."))?;
+        settings.active_studio_idx = STUDIO_ORDER
+            .iter()
+            .position(|&s| s == self.active_studio)
+            .unwrap_or(0);
+        settings.biome = self.active_biome;
+        settings.sun_angle_idx = self.sun_angle_idx;
+        settings.audio_bpm = self.workspace.interactive.audio.bpm;
+        settings.audio_fx = self.workspace.interactive.audio.master_fx;
+        settings.nodegraph_blend = self.proc_graph.blend_factor();
+        settings.nodegraph_solid = self.proc_graph.solid_luma();
+        // Keep the existing validation of linked groups and unapplied edits.
+        // The editable material it produces must never enter PackageInputs.
+        settings.clone().attach_material(
+            &self.proc_graph,
+            &self.workspace.interactive.paint,
+            &self.workspace.context.doc.db,
+            &self.material_library_dir(),
+        )?;
+        Ok(settings)
     }
 
     /// Copies what a package contains. Fails if this project cannot be packaged.
@@ -616,23 +201,21 @@ impl DesktopStudioApp {
             return Err("editable models need model_save, game packaging is unsupported".into());
         }
         self.flush_pending_paint()?;
-        // Commits a canvas that was never committed, so that the session, the
-        // picture and the hero name the same source.
+        self.check_graph_edit()?;
+        // Commit a new canvas so the picture and the painted hero agree.
         self.workspace
             .interactive
             .paint
             .export_binding(&mut self.workspace.context.doc.db)?;
 
+        let hero = HeroSource::capture(self);
         let has_authored_scene = !self.placed_entities.is_empty()
             || !self.sculpt_stamps.is_empty()
             || self.loaded_heightfield.is_some()
             || self.authored_level_name.is_some()
-            || self.imported_glb_bytes.is_some()
-            || self.imported_mesh_source.is_some()
+            || !matches!(hero, HeroSource::Rig { .. })
             || self.imported_dag.is_some()
             || self.cli_level_input.is_some()
-            || self.cli_obj_input.is_some()
-            || self.cli_glb_input.is_some()
             || self.cli_session_input.is_some();
         let is_demo_fallback = !has_authored_scene;
         let level_name = self
@@ -654,31 +237,16 @@ impl DesktopStudioApp {
                 level.player_spawn = spawn.pos;
             }
         }
-        let hero = if let Some(glb) = &self.imported_glb_bytes {
-            HeroSource::Glb(glb.clone())
-        } else if let Some((name, mesh)) = &self.imported_mesh_source {
-            HeroSource::Mesh(name.clone(), mesh.clone())
-        } else {
-            HeroSource::Rig {
-                anim_phase: self.hero_anim_phase,
-            }
-        };
         let db = self.workspace.context.doc.db.clone();
         Ok(PackageInputs {
             has_authored_scene,
             is_demo_fallback,
             level,
             hero,
-            // A hidden editor may still contain unrelated, private source geometry.
-            session: self.capture_material_project()?,
+            session: self.capture_game_session()?,
             paint: self.workspace.interactive.paint.clone(),
             audio: self.workspace.interactive.audio.clone(),
-            has_imported_mesh: self.imported_glb_bytes.is_some()
-                || self.imported_mesh_source.is_some()
-                || self.imported_dag.is_some(),
             cli_level: self.cli_level_input.clone(),
-            cli_obj: self.cli_obj_input.clone(),
-            cli_glb: self.cli_glb_input.clone(),
             cli_session: self.cli_session_input.clone(),
             core_copies: self.workspace.context.core_copies,
             original_db: db.clone(),
@@ -756,12 +324,34 @@ const OLD_PACKAGE: &str = "old";
 
 /// The mesh of the package's hero.
 enum HeroSource {
-    /// An imported GLB, packaged as it is.
-    Glb(Vec<u8>),
+    /// An imported GLB and its name, packaged as it is.
+    Glb(String, Vec<u8>),
     /// An imported OBJ and its name.
     Mesh(String, SourceMesh),
     /// The built-in character with the painted picture.
     Rig { anim_phase: f32 },
+}
+
+impl HeroSource {
+    fn capture(app: &DesktopStudioApp) -> Self {
+        // Project files retain the last import even after switching back to
+        // terrain. Only a selected import belongs in either game manifest.
+        if app.imported_mesh_shown()
+            && let Some(info) = &app.imported_mesh
+        {
+            // Mesh names can come from a project saved on another platform.
+            let name = info.name.rsplit(['/', '\\']).next().unwrap_or_default();
+            if let Some(glb) = &app.imported_glb_bytes {
+                return Self::Glb(name.to_owned(), glb.clone());
+            }
+            if let Some((_, mesh)) = &app.imported_mesh_source {
+                return Self::Mesh(name.to_owned(), mesh.clone());
+            }
+        }
+        Self::Rig {
+            anim_phase: app.hero_anim_phase,
+        }
+    }
 }
 
 /// A copy of everything a game package contains, independent of the app.
@@ -773,19 +363,23 @@ struct PackageInputs {
     session: StudioSessionData,
     paint: TexturePaintCanvas,
     audio: AudioPatternState,
-    has_imported_mesh: bool,
     cli_level: Option<String>,
-    cli_obj: Option<String>,
-    cli_glb: Option<String>,
     cli_session: Option<String>,
     core_copies: usize,
     /// The project's assets when the package was started.
     original_db: AssetDb,
-    /// The same with the assets of the package, which the manifest lists.
+    /// Updated copy used to publish changes back to the editor after success.
     db: AssetDb,
 }
 
 impl PackageInputs {
+    fn publication_status(&self, mut status: String) -> String {
+        if matches!(self.hero, HeroSource::Glb(..)) {
+            status.push_str(" (original GLB copied with all embedded extras and unseen nodes)");
+        }
+        status
+    }
+
     /// Writes and verifies the package in `out_dir`. Returns its summary.
     fn build(
         &mut self,
@@ -937,7 +531,7 @@ impl PackageInputs {
     fn hero_glb(&mut self) -> Result<Vec<u8>, String> {
         let mut meta = std::collections::BTreeMap::new();
         let glb = match &self.hero {
-            HeroSource::Glb(glb) => {
+            HeroSource::Glb(_, glb) => {
                 meta.insert("format".into(), "glb_2_0_imported".into());
                 glb.clone()
             }
@@ -1055,21 +649,38 @@ impl PackageInputs {
             "    \"has_heightfield\": {},",
             level.heightfield.is_some()
         );
-        let _ = writeln!(out, "    \"imported_mesh\": {},", self.has_imported_mesh);
+        let (obj, glb) = match &self.hero {
+            HeroSource::Glb(name, _) => (None, Some(name)),
+            HeroSource::Mesh(name, _) => (Some(name), None),
+            HeroSource::Rig { .. } => (None, None),
+        };
+        let _ = writeln!(
+            out,
+            "    \"imported_mesh\": {},",
+            obj.is_some() || glb.is_some()
+        );
         let _ = writeln!(
             out,
             "    \"paint_stroke_count\": {},",
             self.paint.stroke_count
         );
         out.push_str("    \"cli_inputs\": {\n");
-        let opt_json = |v: &Option<String>| match v {
+        let opt_json = |v: Option<&String>| match v {
             Some(s) => json_escape(s),
             None => "null".to_string(),
         };
-        let _ = writeln!(out, "      \"level\": {},", opt_json(&self.cli_level));
-        let _ = writeln!(out, "      \"obj\": {},", opt_json(&self.cli_obj));
-        let _ = writeln!(out, "      \"glb\": {},", opt_json(&self.cli_glb));
-        let _ = writeln!(out, "      \"session\": {}", opt_json(&self.cli_session));
+        let _ = writeln!(
+            out,
+            "      \"level\": {},",
+            opt_json(self.cli_level.as_ref())
+        );
+        let _ = writeln!(out, "      \"obj\": {},", opt_json(obj));
+        let _ = writeln!(out, "      \"glb\": {},", opt_json(glb));
+        let _ = writeln!(
+            out,
+            "      \"session\": {}",
+            opt_json(self.cli_session.as_ref())
+        );
         out.push_str("    },\n");
 
         out.push_str("    \"entities\": [\n");
@@ -1116,8 +727,24 @@ impl PackageInputs {
         }
         out.push_str("  ],\n");
 
-        let mut db_records: Vec<_> = self.db.records().collect();
-        db_records.sort_by(|a, b| a.uri.cmp(&b.uri));
+        // Only these three outputs have package-owned database records.
+        // Even a private asset with identical bytes must keep its URI private.
+        let db_records: Vec<_> = [
+            ("audio://studio/pattern_stereo.wav", "assets/soundtrack.wav"),
+            ("dcc://hero/character_rig.glb", "assets/hero_character.glb"),
+            (EXPORTED_PNG, "assets/hero_albedo.png"),
+        ]
+        .into_iter()
+        .filter_map(|(uri, path)| {
+            let record = self.db.get_by_uri(uri)?;
+            manifest_entries
+                .iter()
+                .any(|(rel, _, bytes)| {
+                    *rel == path && record.payload.as_slice() == bytes.as_slice()
+                })
+                .then_some(record)
+        })
+        .collect();
         out.push_str("  \"asset_db_inventory\": [\n");
         for (idx, rec) in db_records.iter().enumerate() {
             let comma = if idx + 1 < db_records.len() { "," } else { "" };
@@ -1210,72 +837,6 @@ pub fn export_portable_game_package_with_cli(
     app.export_portable_game_package(out_dir, exe_override)
 }
 
-pub fn resolve_broadsword_game_exe(exe_override: Option<&Path>) -> Result<PathBuf, String> {
-    if let Some(p) = exe_override {
-        if p.is_file() {
-            return Ok(p.to_path_buf());
-        }
-        return Err(format!(
-            "explicit game executable not found at {}",
-            p.display()
-        ));
-    }
-    let names = [session::GAME_EXE_PACKAGE_NAME];
-    let mut search_dirs: Vec<PathBuf> = Vec::new();
-    let cur_exe = std::env::current_exe().ok();
-    let is_release = cur_exe
-        .as_ref()
-        .map(|p| {
-            p.components()
-                .any(|c| c.as_os_str().eq_ignore_ascii_case("release"))
-        })
-        .unwrap_or(false);
-    let (primary_profile, secondary_profile) = if is_release {
-        ("release", "debug")
-    } else {
-        ("debug", "release")
-    };
-    if let Some(cur) = cur_exe {
-        // Cargo 1.100 places test binaries at `<target>/<profile>/build/<pkg>/<hash>/out/<exe>`.
-        for anc in cur.ancestors().skip(1).take(6) {
-            search_dirs.push(anc.to_path_buf());
-            search_dirs.push(anc.join(primary_profile));
-            search_dirs.push(anc.join(secondary_profile));
-        }
-    }
-    if let Ok(target_dir) = std::env::var("CARGO_TARGET_DIR") {
-        let td = PathBuf::from(target_dir);
-        search_dirs.push(td.join(primary_profile));
-        search_dirs.push(td.join(secondary_profile));
-    }
-    for base in [
-        std::env::var_os("CARGO_MANIFEST_DIR").map(PathBuf::from),
-        std::env::current_dir().ok(),
-    ]
-    .into_iter()
-    .flatten()
-    {
-        for anc in base.ancestors().take(4) {
-            let build_root = anc.join("build");
-            search_dirs.push(build_root.join(primary_profile));
-            search_dirs.push(build_root.join(secondary_profile));
-        }
-    }
-    for dir in &search_dirs {
-        for name in names {
-            let cand = dir.join(name);
-            if cand.is_file() {
-                return Ok(cand);
-            }
-        }
-    }
-    Err(format!(
-        "standalone {} not found (refusing to package {} or ship executable.present=false)",
-        session::GAME_EXE_PACKAGE_NAME,
-        session::STUDIO_EXE_NAME
-    ))
-}
-
 /// Bundles a self-contained, relocatable game package (`assets/` + optional executable + `%~dp0`
 /// launcher + `BSGAMEPKG 1` checksum manifest + `export_manifest.json`) and verifies every entry cleanly.
 pub fn export_portable_game_package(
@@ -1288,6 +849,7 @@ pub fn export_portable_game_package(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
 
     fn scratch(name: &str) -> PathBuf {
         crate::scratch::create_dir(foundation::native::resolve_scratch_dir(None), name)

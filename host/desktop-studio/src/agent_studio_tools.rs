@@ -30,6 +30,7 @@ use agent_api::{JsonValue, PermissionScope};
 
 use crate::DesktopStudioApp;
 use crate::bridge_support::is_windows_reserved_name;
+use crate::path_requests::{PathRequestKind, normalize_request_path};
 use crate::studio_shell::ScriptOutput;
 use crate::verb_registry::{self, PermissionScope as VerbScope, VerbArea, VerbSpec};
 
@@ -385,12 +386,26 @@ struct Sandbox(PathBuf);
 impl Sandbox {
     /// `raw` as an absolute path below `--out`. Accepts a relative path, or an absolute one
     /// that already starts with `--out`.
-    fn resolve(&self, raw: &str) -> Result<PathBuf, StudioError> {
+    fn resolve(&self, raw: &str, project_save_as: bool) -> Result<PathBuf, StudioError> {
         let shown = raw.escape_debug();
         if raw.is_empty() || raw.len() > MAX_PATH_BYTES {
             return Err(invalid(format!("path must be 1-{MAX_PATH_BYTES} bytes")));
         }
-        let given = Path::new(raw);
+        let normalized;
+        let given = if project_save_as {
+            // Preserve the agent's rejection of Windows aliases even when
+            // appending an extension would hide a trailing dot or space.
+            if raw.ends_with(['.', ' ']) {
+                return Err(denied(format!("path '{shown}' has an unsafe name")));
+            }
+            // Plan, check links and dispatch the same name as save_project_as.
+            // For example, "part v1.2" is saved as "part v1.2.bssession".
+            normalized =
+                normalize_request_path(PathRequestKind::ProjectSaveAs, raw).map_err(invalid)?;
+            normalized.as_path()
+        } else {
+            Path::new(raw)
+        };
         let relative = given.strip_prefix(&self.0).unwrap_or(given);
         let mut path = self.0.clone();
         for part in relative.components() {
@@ -547,12 +562,9 @@ impl StudioTools {
         let mut paths = Vec::new();
         for (i, (arg, slot)) in args.iter_mut().zip(&bound).enumerate() {
             if slot.is_path() {
-                let mut path = self.sandbox()?.resolve(arg)?;
-                // Save As adds the extension itself; check the file it will write.
-                if spec.name == "project_save_as" && path.extension().is_none() {
-                    path.set_extension("bssession");
-                    self.sandbox()?.refuse_links(&path)?;
-                }
+                let path = self
+                    .sandbox()?
+                    .resolve(arg, spec.name == "project_save_as")?;
                 *arg = path
                     .to_str()
                     .ok_or_else(|| invalid("--out is not valid UTF-8"))?

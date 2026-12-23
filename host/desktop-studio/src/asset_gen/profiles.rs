@@ -1170,7 +1170,8 @@ fn profile_from_provider_info(info: &AssetGenProviderInfo) -> Option<ProviderPro
     let is_http_endpoint = info
         .endpoint
         .as_deref()
-        .is_some_and(|ep| ep.len() >= 7 && ep[..7].eq_ignore_ascii_case("http://"));
+        .and_then(|ep| ep.get(.."http://".len()))
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("http://"));
 
     match info.kind.as_str() {
         "offline" if info.id == OFFLINE_PROVIDER_ID => Some(ProviderProfile {

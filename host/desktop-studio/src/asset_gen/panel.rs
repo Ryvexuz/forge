@@ -5,8 +5,8 @@ use std::collections::BTreeMap;
 use crate::asset_gen::import::{AssetImportRecord, StudioImportTarget};
 use crate::asset_gen::state::{AssetGenPanelTab, AssetGenStudioController, TrackedAssetGenJob};
 use agent_api::asset_gen::{
-    AssetGenCapabilities, AssetGenHealth, AssetGenHealthState, AssetGenJobId, AssetGenJobState,
-    AssetGenOperation, FallbackPolicy, OFFLINE_PROVIDER_ID,
+    AssetGenCapabilities, AssetGenHealthState, AssetGenJobId, AssetGenJobState, AssetGenOperation,
+    FallbackPolicy, OFFLINE_PROVIDER_ID,
 };
 use foundation::json::JsonValue;
 
@@ -285,19 +285,15 @@ pub enum AssetGenPanelEvent {
     Error(String),
 }
 
-fn synthesized_offline_badge(health: AssetGenHealth) -> ProviderBadge {
-    let is_offline_id = health.provider_id == OFFLINE_PROVIDER_ID;
-    let display_name = if is_offline_id {
-        "Offline Fallback".to_owned()
-    } else {
-        health.provider_id.clone()
-    };
+const OFFLINE_BADGE_MESSAGE: &str = "Built-in offline fallback.";
+
+fn synthesized_offline_badge() -> ProviderBadge {
     ProviderBadge {
-        id: health.provider_id,
-        display_name,
+        id: OFFLINE_PROVIDER_ID.to_owned(),
+        display_name: "Offline Fallback".to_owned(),
         kind: "offline".to_owned(),
         health_state: AssetGenHealthState::Offline,
-        health_message: health.message,
+        health_message: OFFLINE_BADGE_MESSAGE.to_owned(),
         is_active: true,
         capabilities: AssetGenCapabilities::default(),
     }
@@ -334,18 +330,29 @@ impl AssetGenStudioController {
             .list_providers()
             .into_iter()
             .map(|info| {
-                let health = health_cache
+                let cached = health_cache
                     .iter()
-                    .find(|entry| entry.provider_id == info.id)
-                    .cloned()
-                    .unwrap_or_else(|| registry.health_check(Some(&info.id)));
+                    .find(|entry| entry.provider_id == info.id);
+                // The existing wire format has no unknown state. Report an unchecked
+                // external provider as degraded with an explicit reason, never as ready.
+                let (health_state, health_message) = match cached {
+                    Some(health) => (health.state, health.message.clone()),
+                    None if info.kind == "offline" => (
+                        AssetGenHealthState::Offline,
+                        OFFLINE_BADGE_MESSAGE.to_owned(),
+                    ),
+                    None => (
+                        AssetGenHealthState::Degraded,
+                        "Health not checked. Refresh health to contact the provider.".to_owned(),
+                    ),
+                };
                 let is_active = active_id == Some(info.id.as_str());
                 ProviderBadge {
                     id: info.id,
                     display_name: info.display_name,
                     kind: info.kind,
-                    health_state: health.state,
-                    health_message: health.message,
+                    health_state,
+                    health_message,
                     is_active,
                     capabilities: info.capabilities,
                 }
@@ -356,7 +363,7 @@ impl AssetGenStudioController {
             .iter()
             .find(|badge| badge.is_active)
             .cloned()
-            .unwrap_or_else(|| synthesized_offline_badge(registry.health_check(active_id)));
+            .unwrap_or_else(synthesized_offline_badge);
 
         let submit_disabled_reason = self.submit_disabled_reason();
         let can_submit = submit_disabled_reason.is_none();

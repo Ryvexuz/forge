@@ -354,6 +354,7 @@ impl MaterialScalars {
 struct UserSceneSlot {
     label: String,
     focus: ([f32; 3], f32),
+    source_instances: Vec<(u64, usize)>,
     /// Where the project places each object, before viewport edits.
     placed: Vec<[f32; 3]>,
     materials: UserMaterialState,
@@ -525,14 +526,36 @@ impl LiveViewportEngine {
 
     /// Displays `scene`. `keep_edits` carries the viewport's transform, live-applied
     /// material maps, and inspector scalar edits over from the previous version of the
-    /// same objects.
+    /// same objects. An explicit default drops material edits but keeps the transform.
     pub fn show_user_scene(
         &mut self,
         mut scene: UserScene,
         keep_edits: bool,
     ) -> Result<(), String> {
-        if keep_edits && let Some(user) = &self.user {
-            for (index, slot) in scene.object_materials.iter_mut().enumerate() {
+        let previous = self
+            .user
+            .as_ref()
+            .filter(|user| keep_edits && user.label == scene.label);
+        let mut retained = Vec::new();
+        if let Some(user) = previous {
+            for (index, (object, slot)) in scene
+                .objects
+                .iter()
+                .zip(&mut scene.object_materials)
+                .enumerate()
+            {
+                let Some(old) = self.scene_objects.get(index) else {
+                    continue;
+                };
+                if old.transform.object_id != object.transform.object_id
+                    || old.transform.name != object.transform.name
+                    || old.mesh_id != object.mesh_id
+                    || user.source_instances.get(index) != scene.source_instances.get(index)
+                {
+                    continue;
+                }
+                let reset_material = slot.as_ref().is_some_and(UserMaterial::is_default);
+                retained.push((index, reset_material));
                 if slot.is_none()
                     && let Some(Some(prev_mat)) = user.materials.object_materials.get(index)
                 {
@@ -541,6 +564,7 @@ impl LiveViewportEngine {
             }
         }
         let (label, focus) = (scene.label.clone(), scene.focus());
+        let source_instances = std::mem::take(&mut scene.source_instances);
         let (mut next, materials) = scene.into_state()?;
         self.check_tables_gpu_budget(&next.rt_scene.texture_atlas, &self.hdri)?;
         let compiled_scalars: Vec<MaterialScalars> = next
@@ -554,11 +578,11 @@ impl LiveViewportEngine {
             .iter()
             .map(|o| o.transform.translation)
             .collect();
-        if keep_edits && let Some(user) = &self.user {
-            for (index, object) in next.scene_objects.iter_mut().enumerate() {
-                let (Some(old), Some(was)) =
-                    (self.scene_objects.get(index), user.placed.get(index))
-                else {
+        if let Some(user) = previous {
+            for (index, reset_material) in retained {
+                let object = &mut next.scene_objects[index];
+                let old = &self.scene_objects[index];
+                let Some(was) = user.placed.get(index) else {
                     continue;
                 };
                 for (k, was) in was.iter().enumerate() {
@@ -568,7 +592,8 @@ impl LiveViewportEngine {
                 object.transform.scale = old.transform.scale;
                 // Keep only scalar fields the user actually edited in the inspector so new
                 // material values and texture multipliers are not overwritten.
-                if old.transform.material_id as usize == index
+                if !reset_material
+                    && old.transform.material_id as usize == index
                     && let (Some(edited), Some(&baseline)) = (
                         self.rt_scene.materials.get(index),
                         user.compiled_scalars.get(index),
@@ -593,6 +618,7 @@ impl LiveViewportEngine {
         self.user = Some(UserSceneSlot {
             label,
             focus,
+            source_instances,
             placed,
             materials,
             compiled_scalars,
@@ -668,14 +694,14 @@ impl LiveViewportEngine {
     ) -> Result<(), String> {
         material.validate()?;
         let stored = (!material.is_default()).then_some(material);
-        self.apply_user_material_change(object_id, stored, true)?;
+        self.apply_user_material_change(object_id, stored)?;
         Ok(())
     }
 
     /// Restores the default W17-C vertex-color material on the targeted user object(s).
-    /// Returns `false` when no custom material was set on the target(s).
+    /// Returns `false` when neither a custom material nor inspector edits were present.
     pub fn clear_user_material(&mut self, object_id: Option<u64>) -> Result<bool, String> {
-        self.apply_user_material_change(object_id, None, false)
+        self.apply_user_material_change(object_id, None)
     }
 
     /// Returns the active [`UserMaterial`] attached to user object `object_id`, if any.
@@ -696,7 +722,6 @@ impl LiveViewportEngine {
         &mut self,
         object_id: Option<u64>,
         material: Option<UserMaterial>,
-        reset_target_edits: bool,
     ) -> Result<bool, String> {
         if self.user.is_none() {
             return Err("No project scene is active in the live viewport".into());
@@ -731,17 +756,16 @@ impl LiveViewportEngine {
                         false
                     }
                 });
-            let edits_to_reset = reset_target_edits
-                && user.compiled_scalars.get(idx).is_some_and(|&baseline| {
-                    self.rt_scene.materials.get(idx).is_some_and(|cur| {
-                        let base_em = self
-                            .base_emissions
-                            .get(idx)
-                            .copied()
-                            .unwrap_or(cur.emission);
-                        baseline.differs_from(cur, base_em)
-                    })
-                });
+            let edits_to_reset = user.compiled_scalars.get(idx).is_some_and(|&baseline| {
+                self.rt_scene.materials.get(idx).is_some_and(|cur| {
+                    let base_em = self
+                        .base_emissions
+                        .get(idx)
+                        .copied()
+                        .unwrap_or(cur.emission);
+                    baseline.differs_from(cur, base_em)
+                })
+            });
             if slot_changed || edits_to_reset {
                 changed = true;
             }
