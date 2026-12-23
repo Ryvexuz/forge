@@ -4051,7 +4051,7 @@
               "require_finite": false,
               "spec": {
                 "allowed_values": [],
-                "description": "Light the scene with the default sky gradient and sun (off keeps the unlit legacy scene)",
+                "description": "Add the sky gradient and, if unconfigured, a default sun (off keeps an unconfigured scene unlit)",
                 "max_value": null,
                 "min_value": null,
                 "name": "sky_lighting",
@@ -4290,7 +4290,7 @@
               "require_finite": false,
               "spec": {
                 "allowed_values": [],
-                "description": "Light the scene with the default sky gradient and sun (off keeps the unlit legacy scene)",
+                "description": "Add the sky gradient and, if unconfigured, a default sun (off keeps an unconfigured scene unlit)",
                 "max_value": null,
                 "min_value": null,
                 "name": "sky_lighting",
