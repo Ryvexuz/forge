@@ -2850,15 +2850,106 @@ fn create_staging_dir(out_dir: &Path, name: &str) -> BridgeResult<PathBuf> {
     ))
 }
 
-fn write_new_file(path: &Path, bytes: &[u8]) -> BridgeResult<()> {
+/// Record files actually acquired by this attempt. A recovery directory can
+/// also hold un-restored originals and entries deposited by other writers.
+#[derive(Default)]
+struct StageCleanup {
+    files: BTreeMap<PathBuf, std::fs::Metadata>,
+    previous: bool,
+    retain: bool,
+}
+
+fn check_publication_dir(path: &Path) -> BridgeResult<()> {
+    let meta = lstat(path)?.ok_or_else(|| io_msg(path, "directory vanished during publication"))?;
+    require_real_dir(path, &meta)
+}
+
+fn same_file(a: &std::fs::Metadata, b: &std::fs::Metadata) -> bool {
+    #[cfg(unix)]
+    let same = {
+        use std::os::unix::fs::MetadataExt;
+        a.dev() == b.dev() && a.ino() == b.ino()
+    };
+    #[cfg(not(unix))]
+    let same = a.created().ok() == b.created().ok();
+    same && a.is_file() && b.is_file()
+}
+
+fn unchanged_file(a: &std::fs::Metadata, b: &std::fs::Metadata) -> bool {
+    same_file(a, b)
+        && a.len() == b.len()
+        && a.modified().ok() == b.modified().ok()
+        && a.permissions() == b.permissions()
+}
+
+// NTFS can reuse a prior creation time when a name is reoccupied. Capture
+// the metadata at the new name, keeping the pre-move owner tracked until
+// this succeeds. Unix still requires the very same device and inode.
+fn capture_renamed(path: &Path, owner: &mut std::fs::Metadata) -> std::io::Result<()> {
+    let current = std::fs::symlink_metadata(path)?;
+    #[cfg(unix)]
+    let valid = unchanged_file(&current, owner);
+    #[cfg(not(unix))]
+    let valid = current.is_file()
+        && owner.is_file()
+        && current.len() == owner.len()
+        && current.permissions() == owner.permissions()
+        && current.modified().ok() == owner.modified().ok();
+    if !valid {
+        return Err(std::io::Error::other("artifact changed during rename"));
+    }
+    *owner = current;
+    Ok(())
+}
+
+impl StageCleanup {
+    fn check_file(&self, path: &Path) -> BridgeResult<()> {
+        let changed = || io_msg(path, "staging file missing or changed");
+        let expected = self.files.get(path).ok_or_else(changed)?;
+        if !lstat(path)?.is_some_and(|current| unchanged_file(expected, &current)) {
+            return Err(changed());
+        }
+        Ok(())
+    }
+
+    fn finish(&self, staging: &Path) -> BridgeResult<()> {
+        if self.retain {
+            return Ok(());
+        }
+        check_publication_dir(staging)?;
+        let backup = staging.join(".previous");
+        if self.previous {
+            check_publication_dir(&backup)?;
+        }
+        for file in self.files.keys() {
+            if lstat(file)?.is_some() {
+                self.check_file(file)?;
+                std::fs::remove_file(file).map_err(|e| io_err(file, e))?;
+            }
+        }
+        if self.previous {
+            std::fs::remove_dir(&backup).map_err(|e| io_err(&backup, e))?;
+        }
+        std::fs::remove_dir(staging).map_err(|e| io_err(staging, e))
+    }
+}
+
+fn write_new_file(path: &Path, bytes: &[u8], cleanup: &mut StageCleanup) -> BridgeResult<()> {
     use std::io::Write as _;
     let mut f = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(path)
         .map_err(|e| io_err(path, e))?;
-    f.write_all(bytes).map_err(|e| io_err(path, e))?;
-    f.sync_all().map_err(|e| io_err(path, e))
+    let written = f.write_all(bytes).and_then(|()| f.sync_all());
+    let identity = f.metadata().map_err(|e| io_err(path, e))?;
+    drop(f);
+    let current = lstat(path)?.ok_or_else(|| io_msg(path, "staging file disappeared"))?;
+    if !same_file(&identity, &current) {
+        return Err(io_msg(path, "staging file replaced"));
+    }
+    cleanup.files.insert(path.to_owned(), current);
+    written.map_err(|e| io_err(path, e))
 }
 
 /// Writes `files` into `out_dir/<name>/` all-or-nothing.
@@ -2868,7 +2959,7 @@ fn write_new_file(path: &Path, bytes: &[u8]) -> BridgeResult<()> {
 /// written into a private staging directory; a fresh job directory is then
 /// renamed into place in one step, while an existing one has each target
 /// swapped in by rename with the previous file kept as a backup, so any
-/// failure restores the job directory exactly as it was.
+/// failed restore leaves its backup in place and reports the recovery path.
 fn write_artifacts_atomically(
     out_dir: &Path,
     job_dir: &Path,
@@ -2900,11 +2991,27 @@ fn write_artifacts_atomically(
     }
 
     let staging = create_staging_dir(out_dir, name)?;
-    let result = stage_and_commit(&staging, job_dir, job_exists, files);
-    // On success of a fresh commit the staging dir became the job dir.
-    if lstat(&staging).ok().flatten().is_some() {
-        let _ = std::fs::remove_dir_all(&staging);
+    #[cfg(test)]
+    tests::before_writes(&staging);
+    let mut cleanup = StageCleanup::default();
+    let mut result = stage_and_commit(&staging, job_dir, job_exists, files, &mut cleanup);
+    // A successful fresh rename consumes the stage. Never clean a reused path.
+    if (job_exists || result.is_err())
+        && let Err(error) = cleanup.finish(&staging)
+    {
+        if let Err(EdaThermalBridgeError::Io { message, .. }) = &mut result {
+            message.push_str(&format!(" (cleanup failed: {error})"));
+        } else {
+            // The new files are committed. Keep DB adoption possible even if
+            // cleanup or the diagnostic stream itself is unavailable.
+            use std::io::Write as _;
+            let _ = writeln!(
+                std::io::stderr().lock(),
+                "PCB thermal published, cleanup failed: {error}"
+            );
+        }
     }
+
     result
 }
 
@@ -2913,54 +3020,145 @@ fn stage_and_commit(
     job_dir: &Path,
     job_exists: bool,
     files: &[(&str, &[u8])],
+    cleanup: &mut StageCleanup,
 ) -> BridgeResult<()> {
-    for (file, bytes) in files {
-        write_new_file(&staging.join(file), bytes)?;
+    check_publication_dir(staging)?;
+    for &(file, bytes) in files {
+        write_new_file(&staging.join(file), bytes, cleanup)?;
     }
     if !job_exists {
+        if lstat(job_dir)?.is_some() {
+            return Err(io_msg(job_dir, "target appeared during publication"));
+        }
+        for &(file, _) in files {
+            cleanup.check_file(&staging.join(file))?;
+        }
+        if std::fs::read_dir(staging)
+            .map_err(|e| io_err(staging, e))?
+            .count()
+            != files.len()
+        {
+            return Err(io_msg(staging, "unexpected files in staging directory"));
+        }
         return std::fs::rename(staging, job_dir).map_err(|e| io_err(job_dir, e));
     }
     let backup = staging.join(".previous");
     std::fs::create_dir(&backup).map_err(|e| io_err(&backup, e))?;
-    // (file, had_previous, committed)
-    let mut done: Vec<(&str, bool, bool)> = Vec::with_capacity(files.len());
+    cleanup.previous = true;
+    let mut done = Vec::with_capacity(files.len());
     let mut failure = None;
-    for (file, _) in files {
+    for &(file, bytes) in files {
         let target = job_dir.join(file);
-        let had_previous = match lstat(&target) {
-            Ok(m) => m.is_some(),
-            Err(e) => {
-                failure = Some(e);
-                break;
+        let previous = backup.join(file);
+        let staged = staging.join(file);
+        let mut install = || {
+            check_publication_dir(job_dir)?;
+            check_publication_dir(&backup)?;
+            let old = lstat(&target)?;
+            let had_previous = old.is_some();
+            if let Some(meta) = &old {
+                if meta.file_type().is_symlink() {
+                    return Err(io_msg(&target, "refusing to overwrite a symbolic link"));
+                }
+                if !meta.is_file() {
+                    return Err(io_msg(&target, "exists and is not a regular file"));
+                }
+                if lstat(&previous)?.is_some() {
+                    return Err(io_msg(&previous, "backup path occupied"));
+                }
+                std::fs::rename(&target, &previous).map_err(|e| io_err(&target, e))?;
             }
+            // Track even the final member between backup and installation.
+            done.push((file, had_previous, None));
+            if let Some(meta) = old {
+                let owner = cleanup.files.entry(previous.clone()).or_insert(meta);
+                capture_renamed(&previous, owner).map_err(|e| io_err(&previous, e))?;
+            }
+            #[cfg(test)]
+            if done.len() == files.len() {
+                tests::before_last_install(staging, &target);
+            }
+            check_publication_dir(job_dir)?;
+            if lstat(&target)?.is_some() {
+                return Err(io_msg(&target, "target appeared during publication"));
+            }
+            check_publication_dir(staging)?;
+            cleanup.check_file(&staged)?;
+            std::fs::rename(&staged, &target).map_err(|e| io_err(&target, e))?;
+            let installed = cleanup.files.remove(&staged).expect("checked staged file");
+            let (_, owner) = done
+                .last_mut()
+                .expect("tracked install")
+                .2
+                .insert((bytes, installed));
+            capture_renamed(&target, owner).map_err(|e| io_err(&target, e))?;
+            Ok(())
         };
-        if had_previous && let Err(e) = std::fs::rename(&target, backup.join(file)) {
-            failure = Some(io_err(&target, e));
+        if let Err(error) = install() {
+            failure = Some(error);
             break;
-        }
-        done.push((file, had_previous, false));
-        if let Err(e) = std::fs::rename(staging.join(file), &target) {
-            failure = Some(io_err(&target, e));
-            break;
-        }
-        if let Some(last) = done.last_mut() {
-            last.2 = true;
         }
     }
-    let Some(err) = failure else {
+    let Some(mut err) = failure else {
         return Ok(());
     };
-    for &(file, had_previous, committed) in done.iter().rev() {
-        let target = job_dir.join(file);
-        if committed {
-            let _ = std::fs::remove_file(&target);
+    for (file, had_previous, installed) in done.into_iter().rev() {
+        if !had_previous && installed.is_none() {
+            continue;
         }
-        if had_previous {
-            let _ = std::fs::rename(backup.join(file), &target);
+        let target = job_dir.join(file);
+        let previous = backup.join(file);
+        let mut restore = || {
+            check_publication_dir(job_dir)?;
+            let current = lstat(&target)?;
+            if let Some(meta) = &current {
+                let changed = || io_msg(&target, "target occupied or edited");
+                let (expected, installed) = installed.as_ref().ok_or_else(changed)?;
+                if !unchanged_file(meta, installed) {
+                    return Err(changed());
+                }
+                use std::io::Read as _;
+                let mut input = std::fs::File::open(&target).map_err(|e| io_err(&target, e))?;
+                let mut buf = [0; 8192];
+                for part in expected.chunks(buf.len()) {
+                    input
+                        .read_exact(&mut buf[..part.len()])
+                        .map_err(|e| io_err(&target, e))?;
+                    if &buf[..part.len()] != part {
+                        return Err(changed());
+                    }
+                }
+            }
+            if had_previous {
+                check_publication_dir(&backup)?;
+                cleanup.check_file(&previous)?;
+                // Never unlink the current file to force a replacement.
+                std::fs::rename(&previous, &target).map_err(|e| io_err(&target, e))?;
+                cleanup.files.remove(&previous);
+            } else if current.is_some() {
+                std::fs::remove_file(&target).map_err(|e| io_err(&target, e))?;
+            }
+            Ok(())
+        };
+        if let Err(problem) = restore() {
+            let detail = if had_previous {
+                cleanup.retain = true;
+                format!(
+                    "restore of {} failed: {problem}. Recovery backup: {}",
+                    target.display(),
+                    previous.display()
+                )
+            } else {
+                format!("rollback of {} failed: {problem}", target.display())
+            };
+            if let EdaThermalBridgeError::Io { message, .. } = &mut err {
+                message.push_str(&format!(" ({detail})"));
+            }
         }
     }
     Err(err)
 }
+
 
 // -------------------------------------------------------------- entry point
 
@@ -3398,5 +3596,206 @@ mod tests {
                 "{label}: {err:?}"
             );
         }
+    }
+
+    // Synchronize a real filesystem change with a precise publication phase.
+    // No operation or result in the bridge is stubbed.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Obstruction {
+        LastWrite,
+        MissingStage,
+        Directory,
+        RegularFile,
+        EditedEarlier,
+        Cleanup,
+    }
+    thread_local! { static CHANGE: std::cell::Cell<Option<Obstruction>> = const { std::cell::Cell::new(None) }; }
+    const LAST: &str = "manifest.json";
+    const EARLIER: &str = "board.json";
+    const PREVIOUS: &str = ".previous";
+    pub(super) fn before_writes(stage: &Path) {
+        if CHANGE.get() == Some(Obstruction::LastWrite) {
+            CHANGE.take();
+            std::fs::write(stage.join(LAST), b"another writer").unwrap();
+        }
+    }
+    pub(super) fn before_last_install(stage: &Path, target: &Path) {
+        use std::fs;
+        if let Some(change) = CHANGE.take() {
+            assert_eq!(target.file_name().unwrap(), LAST);
+            match change {
+                Obstruction::Directory => {
+                    fs::create_dir(target).unwrap();
+                    fs::write(target.join("notes"), b"another writer").unwrap();
+                }
+                Obstruction::RegularFile => fs::write(target, b"another writer").unwrap(),
+                Obstruction::EditedEarlier | Obstruction::MissingStage => {
+                    if change == Obstruction::EditedEarlier {
+                        fs::write(target.with_file_name(EARLIER), b"another writer").unwrap();
+                    }
+                    fs::rename(stage.join(LAST), stage.parent().unwrap().join("held")).unwrap();
+                }
+                Obstruction::Cleanup => {
+                    fs::write(stage.join(PREVIOUS).join("notes"), b"another writer").unwrap()
+                }
+                Obstruction::LastWrite => unreachable!(),
+            }
+        }
+    }
+    struct RollbackScratch(PathBuf);
+    impl Drop for RollbackScratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    fn exercise_rollback(change: Obstruction) {
+        use std::fs;
+        let root = RollbackScratch(crate::scratch::create_dir(
+            std::env::temp_dir(),
+            "pcb-rollback",
+        ));
+        let mut spec = two_layer_via_spec("thermal");
+        let mut db = AssetDb::new();
+        let first = run_eda_cad_thermal_bridge(&spec, &root.0, &mut db).unwrap();
+        let notes = first.out_dir.join("unrelated");
+        fs::write(&notes, b"user notes").unwrap();
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::FileTimesExt;
+            // Give the old file a distinct creation time so NTFS tunneling can
+            // make it observably different from the fresh staged file.
+            fs::OpenOptions::new()
+                .write(true)
+                .open(&first.artifact("board").unwrap().path)
+                .unwrap()
+                .set_times(fs::FileTimes::new().set_created(
+                    std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000),
+                ))
+                .unwrap();
+        }
+        let old = db.clone();
+        let modes: Vec<_> = first
+            .artifacts
+            .iter()
+            .map(|a| fs::metadata(&a.path).unwrap().permissions())
+            .collect();
+        spec.components[0].power_w += 0.3;
+        spec.nets[0].current_a += 0.1;
+        CHANGE.set(Some(change));
+        let result = run_eda_cad_thermal_bridge(&spec, &root.0, &mut db);
+        assert_eq!(CHANGE.take(), None, "did not reach the requested phase");
+        let stages: Vec<_> = fs::read_dir(&root.0)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| p.file_name().unwrap().to_string_lossy().starts_with("."))
+            .collect();
+        let mut retained = None;
+        if change == Obstruction::Cleanup {
+            let published = result.unwrap();
+            assert_eq!(stages.len(), 1);
+            let foreign = stages[0].join(PREVIOUS).join("notes");
+            assert_eq!(fs::read(&foreign).unwrap(), b"another writer");
+            for art in &published.artifacts {
+                assert!(
+                    fs::read(&art.path).unwrap()
+                        == db.get(art.asset_id).unwrap().payload.as_slice()
+                );
+            }
+            retained = Some((foreign, b"another writer".to_vec()));
+        } else {
+            let error = result.err().expect("publication should have failed");
+            assert!(matches!(error, EdaThermalBridgeError::Io { .. }));
+            assert!(db.records().eq(old.records()));
+            for record in old.records() {
+                assert_eq!(db.dependencies(record.id), old.dependencies(record.id));
+            }
+            let blocked = match change {
+                Obstruction::Directory | Obstruction::RegularFile => Some(LAST),
+                Obstruction::EditedEarlier => Some(EARLIER),
+                _ => None,
+            };
+            for (art, mode) in first.artifacts.iter().zip(modes) {
+                let old_data = old.get(art.asset_id).unwrap().payload.as_slice();
+                let file = art.path.file_name().unwrap();
+                let original = if Some(file) == blocked.map(std::ffi::OsStr::new) {
+                    let occupied = if art.path.is_dir() {
+                        art.path.join("notes")
+                    } else {
+                        art.path.clone()
+                    };
+                    assert_eq!(fs::read(&occupied).unwrap(), b"another writer");
+                    assert_eq!(stages.len(), 1, "lost original: {error}");
+                    let backup = stages[0].join(PREVIOUS).join(file);
+                    assert!(
+                        error.to_string().contains(&backup.display().to_string()),
+                        "{error}"
+                    );
+                    assert!(
+                        error.to_string().contains(&art.path.display().to_string()),
+                        "{error}"
+                    );
+                    fs::rename(&art.path, root.0.join("moved")).unwrap();
+                    retained = Some((backup.clone(), old_data.to_vec()));
+                    backup
+                } else {
+                    art.path.clone()
+                };
+                assert!(
+                    fs::read(&original).unwrap() == old_data,
+                    "{}",
+                    art.path.display()
+                );
+                assert_eq!(fs::metadata(&original).unwrap().permissions(), mode);
+            }
+            if change == Obstruction::LastWrite {
+                assert_eq!(stages.len(), 1, "removed another writer’s file");
+                let path = stages[0].join(LAST);
+                assert_eq!(fs::read(&path).unwrap(), b"another writer");
+                assert!(
+                    error.to_string().contains(&path.display().to_string()),
+                    "{error}"
+                );
+                retained = Some((path, b"another writer".to_vec()));
+            } else if change == Obstruction::MissingStage {
+                assert!(stages.is_empty());
+            }
+        }
+        assert_eq!(fs::read(&notes).unwrap(), b"user notes");
+        let retry = run_eda_cad_thermal_bridge(&spec, &root.0, &mut db).unwrap();
+        assert_ne!(first.thermal.total_power_w, retry.thermal.total_power_w);
+        for art in &retry.artifacts {
+            let bytes = fs::read(&art.path).unwrap();
+            assert_eq!(sha256_hex(&bytes), art.sha256);
+            assert!(bytes == db.get_by_uri(&art.uri).unwrap().payload.as_slice());
+        }
+        if let Some((path, bytes)) = retained {
+            assert!(fs::read(path).unwrap() == bytes);
+        }
+        assert_eq!(fs::read(&notes).unwrap(), b"user notes");
+    }
+
+    #[test]
+    fn pcb_rollback_last_write_keeps_unrelated_stage_file() {
+        exercise_rollback(Obstruction::LastWrite);
+    }
+    #[test]
+    fn pcb_rollback_missing_final_install_restores_all_members() {
+        exercise_rollback(Obstruction::MissingStage);
+    }
+    #[test]
+    fn pcb_rollback_blocked_restore_retains_old_report() {
+        exercise_rollback(Obstruction::Directory);
+    }
+    #[test]
+    fn pcb_rollback_late_file_survives_install() {
+        exercise_rollback(Obstruction::RegularFile);
+    }
+    #[test]
+    fn pcb_rollback_earlier_edit_and_backup_survive_rollback() {
+        exercise_rollback(Obstruction::EditedEarlier);
+    }
+    #[test]
+    fn pcb_rollback_cleanup_retains_notes_after_success() {
+        exercise_rollback(Obstruction::Cleanup);
     }
 }
