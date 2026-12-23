@@ -165,6 +165,10 @@ fn author(root: &Path) {
     song.record_audio_take("vocal", timeline::time::Time(0), &[[120, -376]; 4800])
         .unwrap();
     fs::write(root.join("authored.daw"), song.save_daw_bytes().unwrap()).unwrap();
+    // The full-screen DAW captures keyboard input. Return to the project
+    // shortcuts with the song still open, as in the DAW reload workflow.
+    app.select_studio(StudioId::Dcc);
+    assert!(app.daw_workspace().is_some());
     let mut index = ArtifactIndex::new();
     index
         .insert_file(root, "asset://audio/master", "authored.daw")
