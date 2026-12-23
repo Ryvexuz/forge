@@ -9,6 +9,7 @@
 //! opened or last saved.
 use crate::{
     DesktopStudioApp,
+    background_actions::MeshFormat,
     daw_io::RecordState,
     dcc_stage::DccStageState,
     document_undo::DocumentKind,
@@ -733,11 +734,11 @@ impl DesktopStudioApp {
                     Ok(path.to_path_buf())
                 }
                 PathRequestKind::ImportObj => {
-                    self.load_obj_from_path(path)?;
+                    self.import_mesh_from_prompt(MeshFormat::Obj, path)?;
                     Ok(path.to_path_buf())
                 }
                 PathRequestKind::ImportGlb => {
-                    let _ = self.load_glb_from_path(path)?;
+                    self.import_mesh_from_prompt(MeshFormat::Glb, path)?;
                     Ok(path.to_path_buf())
                 }
                 PathRequestKind::ProjectSaveAs
@@ -1011,8 +1012,10 @@ impl DesktopStudioApp {
         self.mark_all_documents_saved();
     }
 
-    /// A loaded project brings its studio documents with it.
+    /// A loaded project brings its studio documents with it. A mesh import that
+    /// is still running belongs to the scene before the load.
     pub(crate) fn apply_project_docs(&self, data: &StudioSessionData) {
+        self.background_actions.cancel_import();
         *self.project.docs.borrow_mut() = data.studio_docs.clone();
     }
 
@@ -1166,6 +1169,7 @@ impl DesktopStudioApp {
         next.camera_zoom = self.camera_zoom;
         next.frame_index = self.frame_index;
         next.asset_sync = self.asset_sync.take();
+        next.background_actions = self.background_actions.for_next_project();
         next
     }
 
