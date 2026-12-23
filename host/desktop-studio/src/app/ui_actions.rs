@@ -6,7 +6,6 @@ use std::path::Path;
 use editor_shell::hotkey::Chord;
 use editor_shell::viewport_state::ViewportQualityMode;
 
-use crate::app::exports::write_scratch_text;
 use crate::app::script_dispatch::MSH_STUDY_VERB;
 use crate::background_actions::BackgroundAction;
 use crate::cad_workspace::OcctBrepPreset;
@@ -1576,16 +1575,7 @@ impl DesktopStudioApp {
                     self.workspace.interactive.media.playhead_sec
                 );
             }
-            ModeUiAction::MediaExportEdl => {
-                let (uri, edl) = self
-                    .workspace
-                    .interactive
-                    .media
-                    .export_edl_and_publish(&mut self.workspace.context.doc)?;
-                self.workspace.context.selected_uri = Some(uri.clone());
-                let _ = write_scratch_text("media-master.edl", &edl)?;
-                self.mode_status = format!("EDL {} ({}B)", uri, edl.len());
-            }
+            ModeUiAction::MediaExportEdl => self.export_media_edl_to_scratch()?,
             ModeUiAction::MediaExportMp4 => self.export_mp4_from_ui()?,
             ModeUiAction::EdaBoard(action) => self.eda_board_action(action)?,
             // A board opened from a file starts a new history.
