@@ -565,53 +565,61 @@ fn script_set_theme_overrides_custom_theme_even_for_same_preset() {
 fn workspace_rebind_key_canonicalizes_and_rejects_unparsable_chords() {
     let mut app = new_paused_app();
 
-    // Script `rebind_key ctrl+z toggle_pause` must overwrite canonical `Ctrl+Z` rather than
-    // storing a duplicate `ctrl+z` entry beside `Ctrl+Z`.
-    app.run_script_text("rebind_key ctrl+z toggle_pause")
+    // A script rebind of a bound chord is refused under any spelling, without storing a
+    // duplicate `ctrl+z` entry beside `Ctrl+Z`.
+    let defaults = app.workspace.keymap.bindings.clone();
+    assert!(
+        app.run_script_text("rebind_key ctrl+z toggle_pause")
+            .is_err()
+    );
+    assert_eq!(app.workspace.keymap.bindings, defaults);
+
+    // A free chord is stored canonically and drives the shortcut dispatcher.
+    app.run_script_text("rebind_key ctrl+p toggle_pause")
         .unwrap();
-    assert!(!app.workspace.keymap.bindings.contains_key("ctrl+z"));
+    assert!(!app.workspace.keymap.bindings.contains_key("ctrl+p"));
     assert_eq!(
         app.workspace
             .keymap
             .bindings
-            .get("Ctrl+Z")
+            .get("Ctrl+P")
             .map(String::as_str),
         Some("toggle_pause")
     );
     assert!(app.workspace.keymap.to_editor_keymap().is_ok());
     assert!(app.shell_appearance.keymap().to_editor_keymap().is_ok());
     assert_eq!(
-        app.resolve_shortcut("Ctrl+Z").unwrap().as_deref(),
+        app.resolve_shortcut("Ctrl+P").unwrap().as_deref(),
         Some("toggle_pause")
     );
     assert_eq!(
-        app.resolve_shortcut("ctrl+z").unwrap().as_deref(),
+        app.resolve_shortcut("ctrl+p").unwrap().as_deref(),
         Some("toggle_pause")
     );
     assert!(app.paused);
-    assert!(app.dispatch_shortcut("ctrl+z").unwrap());
+    assert!(app.dispatch_shortcut("ctrl+p").unwrap());
     assert!(!app.paused);
 
-    // Modifier-order and case aliases also overwrite their canonical entry cleanly.
-    app.run_script_text("rebind_key shift+control+s custom_save\nrebind_key f1 switch_edit")
+    // Modifier-order and case aliases are stored under their canonical entry.
+    app.run_script_text("rebind_key shift+control+e custom_save\nrebind_key f8 switch_edit")
         .unwrap();
     assert!(
         !app.workspace
             .keymap
             .bindings
-            .contains_key("shift+control+s")
+            .contains_key("shift+control+e")
     );
-    assert!(!app.workspace.keymap.bindings.contains_key("f1"));
+    assert!(!app.workspace.keymap.bindings.contains_key("f8"));
     assert_eq!(
         app.workspace
             .keymap
             .bindings
-            .get("Ctrl+Shift+S")
+            .get("Ctrl+Shift+E")
             .map(String::as_str),
         Some("custom_save")
     );
     assert_eq!(
-        app.workspace.keymap.bindings.get("F1").map(String::as_str),
+        app.workspace.keymap.bindings.get("F8").map(String::as_str),
         Some("switch_edit")
     );
     assert!(app.workspace.keymap.to_editor_keymap().is_ok());
@@ -621,18 +629,25 @@ fn workspace_rebind_key_canonicalizes_and_rejects_unparsable_chords() {
 
     // Unparsable chords and blank actions must be rejected cleanly without poisoning later binds.
     let before = app.workspace.keymap.bindings.clone();
-    app.workspace.rebind_key("Hyper+K", "foo");
-    app.workspace.rebind_key("Ctrl+", "foo");
-    app.workspace.rebind_key("", "foo");
-    app.workspace.rebind_key("A+B", "foo");
-    app.workspace.rebind_key("F7", "   ");
-    app.run_script_text("rebind_key Hyper+K foo").unwrap();
+    for (chord, action) in [
+        ("Hyper+K", "foo"),
+        ("Ctrl+", "foo"),
+        ("", "foo"),
+        ("A+B", "foo"),
+        ("F7", "   "),
+    ] {
+        assert!(
+            app.workspace.rebind_key(chord, action).is_some(),
+            "{chord:?} {action:?}"
+        );
+    }
+    assert!(app.run_script_text("rebind_key Hyper+K foo").is_err());
     assert_eq!(app.workspace.keymap.bindings, before);
     assert!(app.workspace.keymap.to_editor_keymap().is_ok());
     assert_eq!(app.bind_shortcut("F7", "toggle_sculpt").unwrap(), "F7");
 
     // Named key `"Space"` preserves title-case lookup compatibility while still preventing duplicates.
-    app.workspace.rebind_key("Space", "play_in_editor");
+    assert_eq!(app.workspace.rebind_key("Space", "play_in_editor"), None);
     assert_eq!(
         app.workspace
             .keymap
@@ -642,7 +657,9 @@ fn workspace_rebind_key_canonicalizes_and_rejects_unparsable_chords() {
         Some("play_in_editor")
     );
     assert!(app.workspace.keymap.to_editor_keymap().is_ok());
-    app.workspace.rebind_key("space", "toggle_pause");
+    assert!(app.workspace.rebind_key("space", "toggle_pause").is_some());
+    assert_eq!(app.workspace.keymap.bindings["Space"], "play_in_editor");
+    assert_eq!(app.workspace.rebind_key("space", "play_in_editor"), None);
     assert!(!app.workspace.keymap.bindings.contains_key("Space"));
     assert_eq!(
         app.workspace
@@ -650,7 +667,7 @@ fn workspace_rebind_key_canonicalizes_and_rejects_unparsable_chords() {
             .bindings
             .get("SPACE")
             .map(String::as_str),
-        Some("toggle_pause")
+        Some("play_in_editor")
     );
     assert!(app.workspace.keymap.to_editor_keymap().is_ok());
 }
