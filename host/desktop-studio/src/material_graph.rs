@@ -56,6 +56,11 @@ impl AssetSource for NoAssets {
     }
 }
 
+pub(crate) fn regular_library_dir(dir: &Path) -> bool {
+    dir.symlink_metadata()
+        .is_ok_and(|meta| meta.is_dir() && !is_link(&meta))
+}
+
 struct LibraryAssetSource<'a> {
     dir: &'a Path,
 }
@@ -68,7 +73,7 @@ impl AssetSource for LibraryAssetSource<'_> {
         if validate_library_name(stem).is_err() {
             return Err(SubgraphError::BadPath { path: path.into() });
         }
-        if !self.dir.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+        if !regular_library_dir(self.dir) {
             return Err(SubgraphError::Io {
                 path: path.into(),
                 message: "material library must be a regular directory".into(),
@@ -164,6 +169,11 @@ impl<'a> LibrarySnapshot<'a> {
             .map(|(path, text)| (path, asset_version(&text)))
             .collect()
     }
+}
+
+/// Use the same checked reader for expansion, nested registration and unlink.
+pub(crate) fn library_snapshot(dir: &Path) -> impl AssetSource + '_ {
+    LibrarySnapshot::new(dir, None)
 }
 
 impl AssetSource for LibrarySnapshot<'_> {

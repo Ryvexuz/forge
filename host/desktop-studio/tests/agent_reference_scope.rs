@@ -615,3 +615,39 @@ fn writable_project_cannot_grant_automatic_provider_contact() {
         std::io::ErrorKind::WouldBlock
     );
 }
+
+#[cfg(any(unix, windows))]
+#[test]
+fn linked_slot_diagnostics_do_not_probe_an_ungranted_legacy_target() {
+    let dir = Folder::new();
+    let out = dir.0.join("out");
+    let mut agent = Agent::new(Some(out.clone()));
+    agent.verb("project_save_as", &["active"]).unwrap();
+    agent.verb("graph_new", &[]).unwrap();
+    let missing = agent.verb("graph_slot_insert_linked", &["3"]).unwrap_err();
+    assert!(!missing.contains("legacy"), "{missing}");
+
+    let legacy = out.join("material-03.bsgraph");
+    let external = dir.0.join("ungranted-legacy");
+    fs::create_dir(&external).unwrap();
+    redirect_directory(&external, &legacy);
+    let redirected = agent.verb("graph_slot_insert_linked", &["3"]).unwrap_err();
+    assert_eq!(redirected, missing);
+    fs::rename(&legacy, dir.0.join("retired-link")).unwrap();
+    fs::write(&legacy, "schema=1\nkind=subgraph\nnodes\nedges\nexports\n").unwrap();
+    let regular = agent.verb("graph_slot_insert_linked", &["3"]).unwrap_err();
+    assert!(regular.contains("legacy expanding"), "{regular}");
+
+    #[cfg(unix)]
+    {
+        // A dangling link is distinct from a missing file. Do not inspect
+        // the external target to decide whether to offer the legacy slot.
+        std::os::unix::fs::symlink(
+            dir.0.join("ungranted-linked-group.bsg"),
+            out.join("material-03.bsg"),
+        )
+        .unwrap();
+        let error = agent.verb("graph_slot_insert_linked", &["3"]).unwrap_err();
+        assert!(error.contains("regular file"), "{error}");
+    }
+}

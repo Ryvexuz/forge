@@ -2,11 +2,12 @@
 //! editable nodes in one transaction. Named library groups (`.bsg`), linked
 //! numbered slots (`material-XX.bsg`), unlink ("make unique"), and named
 //! graphs (`.bsgraph`) delegate to `material_graph`'s fail-closed library API.
+use crate::agent_studio_tools::access::is_link;
 use crate::material_graph::{
     GroupVersions, MAX_BYTES, MAX_NODES, expanded_node_count, insert_linked_group,
-    list_named_graphs, list_named_groups, load_named_graph_as_draft, load_named_group_as_draft,
-    open_graph_in_dir, parse_image, save_named_graph as save_library_graph, save_named_group,
-    validate_library_name,
+    library_snapshot, list_named_graphs, list_named_groups, load_named_graph_as_draft,
+    load_named_group_as_draft, open_graph_in_dir, parse_image, regular_library_dir,
+    save_named_graph as save_library_graph, save_named_group, validate_library_name,
 };
 use nodegraph::{
     document::GraphDocument,
@@ -51,7 +52,10 @@ pub(super) fn insert(
     path: &Path,
     library_dir: &Path,
 ) -> Result<Vec<NodeId>, String> {
-    if !path.symlink_metadata().is_ok_and(|m| m.is_file()) {
+    if !path
+        .symlink_metadata()
+        .is_ok_and(|m| m.is_file() && !is_link(&m))
+    {
         return Err("Choose a slot containing a regular group file".into());
     }
     let mut text = String::new();
@@ -175,64 +179,21 @@ pub(super) fn insert_linked_slot(
         Err(err) => {
             let bsg = dir.join(format!("{name}.bsg"));
             let legacy = dir.join(format!("{name}.bsgraph"));
-            if !bsg.exists() && legacy.exists() {
+            // Never follow a rejected link merely to choose an error message.
+            if regular_library_dir(dir)
+                && bsg
+                    .symlink_metadata()
+                    .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+                && legacy
+                    .symlink_metadata()
+                    .is_ok_and(|m| m.is_file() && !is_link(&m))
+            {
                 return Err(format!(
                     "linked slot '{name}.bsg' not found (only legacy expanding '{name}.bsgraph' exists); save as a linked slot first"
                 ));
             }
             Err(err)
         }
-    }
-}
-
-struct DirGroupSource<'a> {
-    dir: &'a Path,
-}
-
-impl AssetSource for DirGroupSource<'_> {
-    fn read(&self, path: &str) -> Result<String, SubgraphError> {
-        let stem = path
-            .strip_suffix(".bsg")
-            .ok_or_else(|| SubgraphError::BadPath { path: path.into() })?;
-        if validate_library_name(stem).is_err() {
-            return Err(SubgraphError::BadPath { path: path.into() });
-        }
-        let file_path = self.dir.join(path);
-        match file_path.symlink_metadata() {
-            Ok(meta) if meta.is_file() => {}
-            Ok(_) => {
-                return Err(SubgraphError::Io {
-                    path: path.into(),
-                    message: "linked group must be a regular file".into(),
-                });
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                return Err(SubgraphError::MissingAsset { path: path.into() });
-            }
-            Err(error) => {
-                return Err(SubgraphError::Io {
-                    path: path.into(),
-                    message: error.to_string(),
-                });
-            }
-        }
-        let mut text = String::new();
-        File::open(&file_path)
-            .and_then(|file| file.take(MAX_BYTES as u64 + 1).read_to_string(&mut text))
-            .map_err(|error| SubgraphError::Io {
-                path: path.into(),
-                message: error.to_string(),
-            })?;
-        if text.len() > MAX_BYTES {
-            return Err(SubgraphError::Io {
-                path: path.into(),
-                message: "linked group exceeds 16 KiB limit".into(),
-            });
-        }
-        if !text.starts_with("schema=1\nkind=subgraph\nnodes\n") {
-            return Err(SubgraphError::NotAsset { path: path.into() });
-        }
-        Ok(text)
     }
 }
 
@@ -271,7 +232,7 @@ struct UnlinkPlan<'a> {
     outgoing: &'a [(String, NodeId, String)],
     nested_paths: &'a [String],
     positions: &'a [Position],
-    source: &'a DirGroupSource<'a>,
+    source: &'a dyn AssetSource,
 }
 
 fn apply_unlink(doc: &mut GraphDocument, plan: &UnlinkPlan<'_>) -> Result<Vec<NodeId>, String> {
@@ -354,7 +315,7 @@ pub(super) fn graph_group_unlink(
         .ok_or_else(|| format!("invalid linked group reference {}", instance_node.type_name))?;
     validate_library_name(stem)?;
 
-    let source = DirGroupSource { dir };
+    let source = library_snapshot(dir);
     let text = source
         .read(&rel_path)
         .map_err(|e| format!("linked group {rel_path}: {e}"))?;
