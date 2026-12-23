@@ -22,8 +22,11 @@ use raster::layer::BlendMode;
 use raster::tile::{TILE_PIXEL_COUNT, TILE_SIZE, Tile, TileStore};
 
 use crate::DesktopStudioApp;
+use crate::project_docs;
 use crate::studio_shell::image_doc::srgb_u8_to_linear;
-use crate::studio_shell::{ImageDocError, ImageDocument, ImageLayer, TexturePaintCanvas};
+use crate::studio_shell::{
+    ImageDocError, ImageDocument, ImageLayer, ImagePreviewChannel, TexturePaintCanvas,
+};
 
 const PNG_SIG: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
 const JPEG_SOI: &[u8; 2] = &[0xFF, 0xD8];
@@ -833,13 +836,27 @@ fn push_decoded_layer(
     let orientation = picture.orientation;
     let layer = picture.into_layer(layer_name.clone(), BlendMode::Normal, 1.0)?;
 
-    let doc_id = doc.doc_id();
-    let doc_width = doc.width();
-    let doc_height = doc.height();
-    let layer_index = doc.push_layer(layer)?;
-    let layer_id = doc
+    // Validate the candidate document against the real BSIMG 1 encoder (including
+    // the 8 MiB encoded cap) before mutating the live document or history.
+    let mut candidate_doc = doc.clone();
+    let layer_index = candidate_doc.push_layer(layer)?;
+    let layer_id = candidate_doc
         .layer_id(layer_index)
         .ok_or(ImageDocError::MissingLayer(layer_index))?;
+    project_docs::image_doc::validate_encoded_size(
+        &candidate_doc,
+        layer_index,
+        ImagePreviewChannel::default(),
+        false,
+    )
+    .map_err(|err| {
+        ImageImportError::LimitsExceeded(format!("image import exceeds project-save limit: {err}"))
+    })?;
+
+    let doc_id = candidate_doc.doc_id();
+    let doc_width = candidate_doc.width();
+    let doc_height = candidate_doc.height();
+    *doc = candidate_doc;
 
     if history.entries.last().is_some_and(|e| {
         e.doc_id != doc_id || e.doc_width != doc_width || e.doc_height != doc_height
@@ -874,7 +891,13 @@ impl DesktopStudioApp {
         picture: DecodedPicture,
     ) -> Result<ImportedLayer, ImageImportError> {
         let previous_active = self.workspace.interactive.active_image_layer_index();
-        let imported = if let Some(doc) = self.workspace.interactive.image_doc.as_mut() {
+        let format = picture.format;
+        let width = picture.width;
+        let height = picture.height;
+        let has_alpha = picture.has_alpha;
+        let orientation = picture.orientation;
+
+        let mut candidate_doc = if let Some(doc) = self.workspace.interactive.image_doc.as_ref() {
             let existing_tiles = count_doc_non_empty_tiles(doc);
             validate_saveable_import(
                 doc.width(),
@@ -884,16 +907,11 @@ impl DesktopStudioApp {
                 &name,
                 &picture,
             )?;
-            if doc.has_active_stroke() {
-                let _ = doc.finish_interactive_stroke();
+            let mut candidate = doc.clone();
+            if candidate.has_active_stroke() {
+                candidate.finish_interactive_stroke()?;
             }
-            push_decoded_layer(
-                doc,
-                &mut self.image_import.history,
-                name,
-                picture,
-                previous_active,
-            )?
+            candidate
         } else {
             let base_tiles = count_scaled_habit_non_empty_tiles(
                 &self.workspace.interactive.paint,
@@ -908,24 +926,64 @@ impl DesktopStudioApp {
                 &name,
                 &picture,
             )?;
-            let mut new_doc = ImageDocument::from_habit_canvas_scaled(
+            ImageDocument::from_habit_canvas_scaled(
                 &self.workspace.interactive.paint,
                 picture.width,
                 picture.height,
-            )?;
-            let imported = push_decoded_layer(
-                &mut new_doc,
-                &mut self.image_import.history,
-                name,
-                picture,
-                previous_active,
-            )?;
-            self.workspace.interactive.image_doc = Some(new_doc);
-            imported
+            )?
         };
-        self.workspace.interactive.image_active_layer = imported.layer_index;
+
+        let layer = picture.into_layer(name.clone(), BlendMode::Normal, 1.0)?;
+        let layer_index = candidate_doc.push_layer(layer)?;
+        let layer_id = candidate_doc
+            .layer_id(layer_index)
+            .ok_or(ImageDocError::MissingLayer(layer_index))?;
+        let doc_id = candidate_doc.doc_id();
+        let doc_width = candidate_doc.width();
+        let doc_height = candidate_doc.height();
+
+        // Validate against project_docs::capture_all so both the 8 MiB image_doc
+        // cap and the 8 MiB combined studio_docs cap are enforced with the real
+        // encoder. Restore the original document and active layer untouched on failure.
+        let prev_doc = self.workspace.interactive.image_doc.take();
+        let prev_raw_active = self.workspace.interactive.image_active_layer;
+        self.workspace.interactive.image_doc = Some(candidate_doc);
+        self.workspace.interactive.image_active_layer = layer_index;
+
+        let mut session = self.capture_session();
+        if let Err(err) = project_docs::capture_all(self, &mut session) {
+            self.workspace.interactive.image_doc = prev_doc;
+            self.workspace.interactive.image_active_layer = prev_raw_active;
+            return Err(ImageImportError::LimitsExceeded(format!(
+                "image import exceeds project-save limit: {err}"
+            )));
+        }
+
+        if self.image_import.history.entries.last().is_some_and(|e| {
+            e.doc_id != doc_id || e.doc_width != doc_width || e.doc_height != doc_height
+        }) {
+            self.image_import.history.clear();
+        }
+        self.image_import.history.entries.push(ImportUndoEntry {
+            doc_id,
+            doc_width,
+            doc_height,
+            layer_id,
+            layer_name: name.clone(),
+            layer_index,
+            previous_active_layer: previous_active,
+        });
         self.workspace.interactive.image_preview_cache.invalidate();
-        Ok(imported)
+
+        Ok(ImportedLayer {
+            layer_index,
+            layer_name: name,
+            format,
+            width,
+            height,
+            has_alpha,
+            orientation,
+        })
     }
 
     /// Imports PNG, JPEG, or OpenEXR bytes as a new layer in the active Image Studio document.

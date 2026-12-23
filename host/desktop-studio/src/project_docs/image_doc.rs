@@ -94,6 +94,17 @@ pub fn capture(app: &DesktopStudioApp) -> Result<Option<String>, String> {
     Ok(Some(encoded))
 }
 
+/// Validates that `doc` encodes into a `BSIMG 1` payload within the 8 MiB
+/// project-save limit using the real encoder, returning the encoded byte length.
+pub(crate) fn validate_encoded_size(
+    doc: &ImageDocument,
+    active_layer: usize,
+    preview_channel: ImagePreviewChannel,
+    stabilize: bool,
+) -> Result<usize, String> {
+    encode_document(doc, active_layer, preview_channel, stabilize).map(|encoded| encoded.len())
+}
+
 /// Parses and fully validates a serialized `BSIMG 1` document payload without
 /// mutating any application state.
 pub fn prepare(payload: &str) -> Result<PreparedImageDoc, String> {
@@ -401,6 +412,11 @@ fn encode_document(
         for ((tx, ty), tile) in pixel_tiles {
             let compressed = encode_rle_rgba_tile(tile.pixels());
             let b64 = encode_base64(&compressed);
+            if out.len().saturating_add(b64.len()) > MAX_PAYLOAD_BYTES {
+                return Err(format!(
+                    "serialized image_doc exceeds maximum size ({MAX_PAYLOAD_BYTES} bytes)"
+                ));
+            }
             let _ = writeln!(out, "tile={tx},{ty} {b64}");
         }
 
@@ -426,6 +442,11 @@ fn encode_document(
             for ((tx, ty), values) in mask_tiles {
                 let compressed = encode_rle_mask_tile(values);
                 let b64 = encode_base64(&compressed);
+                if out.len().saturating_add(b64.len()) > MAX_PAYLOAD_BYTES {
+                    return Err(format!(
+                        "serialized image_doc exceeds maximum size ({MAX_PAYLOAD_BYTES} bytes)"
+                    ));
+                }
                 let _ = writeln!(out, "mtile={tx},{ty} {b64}");
             }
         } else {

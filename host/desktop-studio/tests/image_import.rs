@@ -1273,3 +1273,167 @@ fn png_greyscale_and_rgb_trns_preserve_transparency() {
     assert_eq!(comp[1], [255, 0, 0, 255]);
     assert_eq!(comp[2], [10, 20, 31, 255]);
 }
+
+fn make_noisy_rgba_bytes(width: u32, height: u32) -> Vec<u8> {
+    let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+    let mut next_u8 = || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        (state >> 24) as u8
+    };
+    let mut rgba = Vec::with_capacity((width * height * 4) as usize);
+    for _ in 0..(width * height) {
+        rgba.push(next_u8());
+        rgba.push(next_u8());
+        rgba.push(next_u8());
+        rgba.push(255);
+    }
+    rgba
+}
+
+#[test]
+fn encoded_8mib_save_cap_refuses_noisy_import_without_mutating_state() {
+    let limits = default_decode_limits();
+
+    // 1024x768 noisy image passes dimension (<=4096), layer (<=64), and tile (12<=256)
+    // checks, yet encodes to ~16 MiB as RLE f32 RGBA + base64 (> 8 MiB save cap).
+    let noisy_png = make_rgba_png(1024, 768, make_noisy_rgba_bytes(1024, 768));
+
+    // 1. Fresh DesktopStudioApp stays with image_doc = None and empty import history.
+    let mut fresh_app = DesktopStudioApp::new_cpu_preview();
+    let err = fresh_app
+        .import_image_bytes("noisy_1024x768.png", &noisy_png, &limits)
+        .unwrap_err();
+    assert!(
+        matches!(err, ImageImportError::LimitsExceeded(_)),
+        "expected LimitsExceeded for noisy 1024x768 import, got {err:?}"
+    );
+    assert!(fresh_app.workspace.interactive.image_doc.is_none());
+    assert_eq!(
+        fresh_app.undo_image_import().unwrap_err(),
+        ImageImportError::UndoEmpty
+    );
+
+    // 2. Existing DesktopStudioApp with a valid 1024x768 layer, active stroke, and history is untouched.
+    let mut app = DesktopStudioApp::new_cpu_preview();
+    let solid_valid_png = make_rgba_png(1024, 768, [40, 180, 90, 255].repeat(1024 * 768));
+    let ok = app
+        .import_image_bytes("valid_first.png", &solid_valid_png, &limits)
+        .expect("valid saveable import should succeed");
+    assert_eq!(ok.layer_index, 1);
+
+    let mut valid_session = app.capture_session();
+    project_docs::capture_all(&app, &mut valid_session)
+        .expect("capture_all succeeds after valid import");
+
+    {
+        let doc = app.workspace.interactive.image_doc.as_mut().unwrap();
+        let opts = BrushOptions {
+            size_scale: 1.0,
+            hardness: 1.0,
+            opacity_scale: 1.0,
+            stabilize: true,
+        };
+        doc.begin_interactive_stroke(0, [255, 0, 0, 255], opts)
+            .unwrap();
+        doc.push_interactive_dab(StylusDab {
+            center: [2.0, 2.0],
+            pressure: 1.0,
+            tilt_x: 0.0,
+            tilt_y: 0.0,
+            rotation: 0.0,
+        })
+        .unwrap();
+    }
+
+    let doc_before = app.workspace.interactive.image_doc.as_ref().unwrap();
+    let layers_before = doc_before.layer_count();
+    let active_before = app.workspace.interactive.active_image_layer_index();
+    let strokes_before = doc_before.stroke_count();
+    let undo_before = doc_before.undo_len();
+    let redo_before = doc_before.redo_len();
+    let has_active_stroke_before = doc_before.has_active_stroke();
+    let composite_before = doc_before.composite_rgba8_pixels().unwrap();
+
+    let err = app
+        .import_image_bytes("noisy_1024x768.png", &noisy_png, &limits)
+        .unwrap_err();
+    assert!(
+        matches!(err, ImageImportError::LimitsExceeded(_)),
+        "expected LimitsExceeded for noisy 1024x768 import on existing doc, got {err:?}"
+    );
+
+    let doc_after = app.workspace.interactive.image_doc.as_ref().unwrap();
+    assert_eq!(doc_after.layer_count(), layers_before);
+    assert_eq!(
+        app.workspace.interactive.active_image_layer_index(),
+        active_before
+    );
+    assert_eq!(doc_after.stroke_count(), strokes_before);
+    assert_eq!(doc_after.undo_len(), undo_before);
+    assert_eq!(doc_after.redo_len(), redo_before);
+    assert_eq!(doc_after.has_active_stroke(), has_active_stroke_before);
+    assert_eq!(
+        doc_after.composite_rgba8_pixels().unwrap(),
+        composite_before
+    );
+
+    // Import history still points only at the earlier valid layer and capture_all still succeeds.
+    let mut after_session = app.capture_session();
+    project_docs::capture_all(&app, &mut after_session)
+        .expect("capture_all still succeeds after refused import");
+    assert_eq!(app.undo_image_import().unwrap().name, "valid_first.png");
+    assert_eq!(
+        app.undo_image_import().unwrap_err(),
+        ImageImportError::UndoEmpty
+    );
+
+    // 3. Standalone ImageDocument import also refuses noisy 1024x768 without mutating doc/history.
+    let mut doc = ImageDocument::new(1024, 768).unwrap();
+    let mut history = ImportHistory::default();
+    let err = import_picture_bytes_as_layer(
+        &mut doc,
+        &mut history,
+        "noisy_standalone.png",
+        &noisy_png,
+        &limits,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err, ImageImportError::LimitsExceeded(_)),
+        "expected LimitsExceeded for standalone noisy import, got {err:?}"
+    );
+    assert_eq!(doc.layer_count(), 1);
+    assert!(history.is_empty());
+
+    // 4. Combined 8 MiB cap across existing studio_docs is enforced before committing import.
+    // A single 256x256 noisy tile encodes to ~1.4 MiB (well under 8 MiB alone),
+    // but exceeds 8 MiB when paired with an existing 7.5 MiB studio document.
+    let mut budgeted_app = DesktopStudioApp::new_cpu_preview();
+    budgeted_app
+        .set_project_doc("daw", "d".repeat(7_500_000))
+        .expect("install large existing studio doc");
+    let tile_noisy_png = make_rgba_png(256, 256, make_noisy_rgba_bytes(256, 256));
+    let err = budgeted_app
+        .import_image_bytes("tile_noisy.png", &tile_noisy_png, &limits)
+        .unwrap_err();
+    assert!(
+        matches!(err, ImageImportError::LimitsExceeded(_)),
+        "expected LimitsExceeded when combined studio_docs exceed 8 MiB, got {err:?}"
+    );
+    assert!(budgeted_app.workspace.interactive.image_doc.is_none());
+    assert_eq!(
+        budgeted_app.undo_image_import().unwrap_err(),
+        ImageImportError::UndoEmpty
+    );
+
+    // A small solid import still fits inside the remaining ~0.9 MiB budget and saves cleanly.
+    let small_ok_png = make_rgba_png(16, 16, [12, 34, 56, 255].repeat(256));
+    budgeted_app
+        .import_image_bytes("small_ok.png", &small_ok_png, &limits)
+        .expect("small import fits remaining studio_docs budget");
+    let mut budgeted_session = budgeted_app.capture_session();
+    project_docs::capture_all(&budgeted_app, &mut budgeted_session)
+        .expect("capture_all succeeds when combined studio_docs fit within 8 MiB");
+}
