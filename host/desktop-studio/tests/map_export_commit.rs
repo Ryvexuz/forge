@@ -230,7 +230,7 @@ fn active_preset_map_and_remembered_import_survive_distinct_or_shared_level_name
             nodata: -9999.0,
             data: (0..63).map(|i| 130.0 + f64::from(i) * 1.5).collect(),
         };
-        GeoRaster::from_dem_grid(grid, "EPSG:32610")
+        GeoRaster::from_dem_grid(&grid, "EPSG:32610")
             .unwrap()
             .write_geotiff(&dem)
             .unwrap();
