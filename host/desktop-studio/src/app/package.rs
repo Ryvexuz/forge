@@ -385,10 +385,10 @@ impl DesktopStudioApp {
         Ok(())
     }
 
-    /// Capture for an explicit save. Unlike [`Self::capture_project`], an open
+    /// Capture for an explicit save or a recovery checkpoint. Unlike [`Self::capture_project`], an open
     /// unassigned graph draft is kept: it is written in the `BSSESSION 5 draft=`
     /// envelope beside the live material and reopens as the same draft.
-    fn capture_project_for_save(&self) -> Result<StudioSessionData, String> {
+    pub(crate) fn capture_project_for_save(&self) -> Result<StudioSessionData, String> {
         let Some(draft) = &self.graph_draft else {
             return self.capture_project();
         };
