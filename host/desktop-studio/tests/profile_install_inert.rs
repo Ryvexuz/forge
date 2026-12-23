@@ -283,6 +283,50 @@ fn trusted_registration_probes_only_the_supplied_provider() {
 }
 
 #[test]
+fn saving_unicode_worker_paths_preserves_transport_and_arguments() {
+    let tmp = Scratch::new();
+    let mut app = DesktopStudioApp::new_cpu_preview();
+    // Byte seven (the length of "http://") falls inside both first non-ASCII
+    // characters. These are worker paths, not HTTP endpoints.
+    let profiles = AssetGenProfileStore {
+        providers: vec![
+            ProviderProfile::onnx_trt_cli(
+                "cli",
+                "Inference",
+                "tools/模型",
+                vec!["--cpu".into()],
+                Some(tmp.0.clone()),
+            ),
+            ProviderProfile::diffusers_subprocess(
+                "image",
+                "Image",
+                "tools/画像",
+                vec!["--local".into()],
+            ),
+            ProviderProfile::offline(),
+        ],
+        ..AssetGenProfileStore::offline_default()
+    };
+    app.apply_asset_gen_profiles(profiles.clone()).unwrap();
+    let sidecar = tmp.0.join("unicode.json");
+    app.run_script_text(&format!(
+        "asset_gen_profiles_save \"{}\"",
+        sidecar.display()
+    ))
+    .unwrap();
+    assert_eq!(
+        AssetGenProfileStore::load_from_path(&sidecar).unwrap(),
+        profiles
+    );
+    assert_eq!(app.asset_gen_profiles(), &profiles);
+    assert_eq!(
+        app.project_doc(PROFILES_STUDIO_DOC_KEY).unwrap(),
+        profiles.to_json_canonical().unwrap()
+    );
+    assert!(app.asset_gen().health_cache().is_empty());
+}
+
+#[test]
 fn implicit_offline_selection_survives_reload_without_probing_unselected_providers() {
     let service = Loopback::start();
     let mut app = DesktopStudioApp::new_cpu_preview();
