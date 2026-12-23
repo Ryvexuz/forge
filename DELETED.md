@@ -48,3 +48,45 @@ These two blocks use the FNV-1a constants, but they hash whole `u64` words rathe
 
 - `domains/physics/crash-sim-core/src/solver.rs`: the topology key in `prepare_accel`.
 - `domains/render/path-tracer/src/usd_rt.rs`: `mesh_geom_fingerprint`.
+
+## Wave 13: duplicated bridge helpers moved to `host/desktop-studio/src/bridge_support.rs`
+
+Approved by Lazlo 2026-12-22.
+
+No whole files were deleted and the public API is unchanged. Public helpers that now delegate keep their signatures and error text. All paths below are under `host/desktop-studio/src/`.
+
+| File | Symbol / block | Lines removed (approx.) | Replacement in `bridge_support` | Approval |
+| --- | --- | --- | --- | --- |
+| `eda_cad_thermal_bridge.rs` | private `fn json_str` | 19 | `json_quoted` | Approved by Lazlo 2026-12-22 |
+| `audio_spectral_bridge.rs` | private `fn json_escape` | 17 | `escape_json_str` | Approved by Lazlo 2026-12-22 |
+| `audio_spectral_bridge.rs` | private `fn set_px` and `fn draw_line`; inline RGBA buffer fill and PNG export in `render_spectrogram_png` | 36 | `PlotCanvas` (`new`, `set_pixel`, `draw_line`, `to_png_bytes`) | Approved by Lazlo 2026-12-22 |
+| `crash_telemetry_bridge.rs` | private `fn is_windows_reserved_name` (`pub fn validate_name` now calls the shared one) | 15 | `is_windows_reserved_name` | Approved by Lazlo 2026-12-22 |
+| `crash_telemetry_bridge.rs` | private `fn json_str` | 19 | `json_quoted` | Approved by Lazlo 2026-12-22 |
+| `crash_race_bridge.rs` | private `fn is_windows_reserved_name` (`pub fn validate_name` now calls the shared one) | 15 | `is_windows_reserved_name` | Approved by Lazlo 2026-12-22 |
+| `crash_race_bridge.rs` | private `fn json_str` | 19 | `json_quoted` | Approved by Lazlo 2026-12-22 |
+| `gis_cam_bridge.rs` | private `fn json_str` | 19 | `json_quoted` | Approved by Lazlo 2026-12-22 |
+| `daw_mixdown_bridge.rs` | private `fn json_str` | 19 | `json_quoted` | Approved by Lazlo 2026-12-22 |
+| `media_mograph_bridge.rs` | private `fn json_escape` | 17 | `escape_json_str` | Approved by Lazlo 2026-12-22 |
+| `sim_matrix_sweep_bridge.rs` | private `fn json_escape` | 17 | `escape_json_str` | Approved by Lazlo 2026-12-22 |
+| `control_sim_bridge.rs` | `Canvas` buffer fields and the bodies of `new`, `set_pixel`, `fill_rect`, `draw_line`; direct PNG export in `render_summary_png` | 60 | `PlotCanvas` (`Canvas` now wraps it; thin methods kept) | Approved by Lazlo 2026-12-22 |
+
+### Output changes
+
+The shared JSON escapes write U+0008 and U+000C as `\b` and `\f`, where the removed copies wrote `\u0008` and `\u000c`. The removed copies in `media_mograph_bridge.rs` and `sim_matrix_sweep_bridge.rs` also escaped DEL and U+0080 to U+009F, which the shared escape writes unescaped. The track reviews found that the strings passed at these call sites are validated or generated and cannot contain these characters.
+
+### Not consolidated (kept on purpose)
+
+These look like duplicates but differ from the shared helper in behavior, accepted inputs, return values or error text.
+
+- `eda_cad_thermal_bridge.rs`: `validate_bridge_name`, `jnum`, `normalize_path`, `lstat`, `require_real_dir`, `create_real_dir_all`, `create_staging_dir`, `write_new_file`, `write_artifacts_atomically`, `stage_and_commit`, `render_heatmap`.
+- `audio_spectral_bridge.rs`: `WINDOWS_RESERVED`, `validate_path_name`, `jnum`, `validate_and_normalize_out_dir` (the shared `validate_output_dir` rejects different control characters and reports different errors), `check_dir_not_symlink`, `check_file_not_symlink`, `ensure_dirs_tracked`, `atomic_write_verified`.
+- `crash_telemetry_bridge.rs`: `jnum`, `validate_out_dir`, `lstat`, `require_real_dir`, `require_real_ancestors`, `create_real_dir_all`, `create_staging_dir`, `write_new_file`, `write_artifacts_atomically`, `stage_and_commit`, `draw_line`, `render_pulse_plot`.
+- `crash_race_bridge.rs`: `fx`, `validate_out_dir`, `lstat`, `require_real_dir`, `require_real_ancestors`, `create_real_dir_all`, `create_staging_dir`, `write_new_file`, `write_artifacts_atomically`, `stage_and_commit`, `Canvas`.
+- `gis_cam_bridge.rs`: `WINDOWS_RESERVED`, `validate_name`, `validate_out_dir`, `fixed`, `normalize_path`, `lstat`, `require_real_dir`, `create_real_dir_all`, `create_staging_dir`, `write_new_file`, `write_artifacts_atomically`, `stage_and_commit`.
+- `daw_mixdown_bridge.rs`: `WINDOWS_RESERVED`, `validate_safe_name`, `validate_out_dir`, `fixed`, `normalize_path`, `lstat`, `require_real_dir`, `create_real_dir_all`, `create_staging_dir`, `write_new_file`, `write_artifacts_atomically`, `stage_and_commit`.
+- `nle_delivery_bridge.rs` (unchanged): `json_str` (track names are not validated, so the shared escape could change manifest bytes), `WINDOWS_RESERVED`, `validate_delivery_name`, `validate_ident`, `validate_out_dir`, `fixed`, `normalize_path`, `lstat`, `require_real_dir`, `create_real_dir_all`, `create_staging_dir`, `write_new_file`, `write_artifacts_atomically`, `stage_and_commit`.
+- `media_mograph_bridge.rs`: the inline name and text checks in the spec validation.
+- `sim_matrix_sweep_bridge.rs`: `validate_study_name`, `validate_identifier`, `validate_out_dir`, `safe_artifact_path`, `fmt_json_f64`, `fmt_json_opt_f64`, `WriteRollbackGuard`, `write_artifacts_atomic`.
+- `control_sim_bridge.rs`: `validate_study_name`, `validate_out_dir`, `safe_artifact_path`, `fmt_json_f64`, `json_escape`, `write_files_with_rollback`, and the drawing helpers `stroke_rect`, `draw_hline_dashed`, `draw_polyline`, `fill_circle`, `draw_text`, `glyph_5x7`.
+- `destruction_fracture_bridge.rs` (unchanged): `validate_name`, `validate_out_dir`, `fixed`, `sci`, `json_str`, `normalize_path`, `lstat`, `require_real_dir`, `create_real_dir_all`, `create_staging_dir`, `write_new_file`, `write_artifacts_atomically`, `stage_and_commit`, `Canvas`.
+- `dev_diagnostics_bridge.rs` (unchanged): `validate_project_name`, `validate_safe_rel_path`, `validate_out_dir_path`, `ensure_safe_out_dir`, `ensure_target_not_symlink_or_dir`, `commit_files_atomic`, `json_escape`.
