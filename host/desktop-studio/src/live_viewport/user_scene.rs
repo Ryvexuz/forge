@@ -666,6 +666,11 @@ pub struct UserScene {
     pub(super) palette_uvs: Vec<Vec<[f32; 2]>>,
     pub(super) object_tints: Vec<[f32; 3]>,
     pub(super) object_avg_colors: Vec<[f32; 3]>,
+    /// Empty for a single DAG. Viewport IDs are positional, so also retain the
+    /// source instance and mesh IDs to recognize a replacement in the same slot.
+    pub(super) source_instances: Vec<(u64, usize)>,
+    /// None leaves the live material unspecified. Some(default) explicitly
+    /// restores the palette. Any other material supplies a new override.
     pub(super) object_materials: Vec<Option<UserMaterial>>,
 }
 
@@ -749,7 +754,7 @@ impl UserScene {
                 }
             })
             .collect::<Result<Vec<_>, _>>()?;
-        let placed = scene
+        let (placed, source_instances) = scene
             .instances
             .iter()
             .enumerate()
@@ -760,23 +765,26 @@ impl UserScene {
                 transform.translation = [m[3][0], m[3][1], m[3][2]];
                 transform.rotation_euler[1] = m[2][0].atan2(m[0][0]);
                 transform.scale = [inst.uniform_scale; 3];
-                (transform, inst.color_tint, inst.mesh_id)
+                (
+                    (transform, inst.color_tint, inst.mesh_id),
+                    (inst.id, inst.mesh_id),
+                )
             })
-            .collect();
-        Self::assemble(label, placed, &meshes, palette)
+            .unzip();
+        let mut scene = Self::assemble(label, placed, &meshes, palette)?;
+        scene.source_instances = source_instances;
+        Ok(scene)
     }
 
     /// Applies one [`UserMaterial`] to every object in the scene.
     pub fn with_material(mut self, material: UserMaterial) -> Result<Self, String> {
         material.validate()?;
-        let stored = (!material.is_default()).then_some(material);
-        for slot in &mut self.object_materials {
-            *slot = stored.clone();
-        }
+        self.object_materials.fill(Some(material));
         Ok(self)
     }
 
-    /// Sets or clears the [`UserMaterial`] for one object by index.
+    /// Sets or clears the [`UserMaterial`] for one object by index. Both `None`
+    /// and the default material request a reset even when keeping viewport edits.
     pub fn set_object_material(
         &mut self,
         index: usize,
@@ -788,21 +796,19 @@ impl UserScene {
                 self.object_materials.len()
             ));
         }
-        let stored = match material {
-            Some(mat) => {
-                mat.validate()?;
-                (!mat.is_default()).then_some(mat)
-            }
-            None => None,
-        };
-        self.object_materials[index] = stored;
+        let material = material.unwrap_or_default();
+        material.validate()?;
+        self.object_materials[index] = Some(material);
         Ok(())
     }
 
     /// Returns the attached [`UserMaterial`] for object `index`, if any.
     #[must_use]
     pub fn object_material(&self, index: usize) -> Option<&UserMaterial> {
-        self.object_materials.get(index).and_then(Option::as_ref)
+        self.object_materials
+            .get(index)?
+            .as_ref()
+            .filter(|mat| !mat.is_default())
     }
 
     fn assemble(
@@ -823,6 +829,7 @@ impl UserScene {
             palette_uvs: Vec::with_capacity(count),
             object_tints: Vec::with_capacity(count),
             object_avg_colors: Vec::with_capacity(count),
+            source_instances: Vec::new(),
             object_materials: vec![None; count],
         };
         for (index, (mut transform, tint, mesh)) in placed.into_iter().enumerate() {
@@ -896,7 +903,11 @@ impl UserScene {
             palette_uvs: self.palette_uvs,
             object_tints: self.object_tints,
             object_avg_colors: self.object_avg_colors,
-            object_materials: self.object_materials,
+            object_materials: self
+                .object_materials
+                .into_iter()
+                .map(|slot| slot.filter(|mat| !mat.is_default()))
+                .collect(),
             surface_uv_active: vec![false; self.objects.len()],
         };
         let (atlas, palette_id, materials, _) =
