@@ -39,7 +39,7 @@ mod media;
 
 use std::collections::BTreeSet;
 use std::fs;
-use std::io::ErrorKind;
+use std::io::{self, ErrorKind, Read};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
@@ -48,6 +48,7 @@ use asset_db::AssetDb;
 use foundation::sha256::sha256_reader;
 
 use crate::DesktopStudioApp;
+use crate::bridge_jobs::BridgeJobContext;
 use crate::bridge_support::is_windows_reserved_name;
 use crate::dcc_lod_bridge::{self, DccMeshLodSpec};
 use crate::game_bundle_bridge::{self, GameBundleEntitySpec, GameBundleSpec};
@@ -80,8 +81,25 @@ pub(crate) const LIVE_VERBS: &[&str] = &[
 /// Attempts at an unused staging folder name.
 const MAX_STAGING_ATTEMPTS: usize = 64;
 
-pub(crate) type BridgeCall =
-    Box<dyn FnOnce(&Path, &mut AssetDb) -> Result<LiveOutput, String> + Send>;
+pub(crate) type BridgeCall = Box<
+    dyn FnOnce(&BridgeJobContext<'_>, &Path, &mut AssetDb) -> Result<LiveOutput, String> + Send,
+>;
+
+impl BridgeJobContext<'_> {
+    /// Check cancellation before starting each phase. Native bridge calls
+    /// without a progress callback can only be interrupted at their boundaries.
+    pub(crate) fn live_step(
+        &self,
+        progress: f32,
+        summary: impl Into<String>,
+    ) -> Result<(), String> {
+        if self.is_cancelled() {
+            return Err("cancelled".into());
+        }
+        self.set_progress(progress, summary);
+        Ok(())
+    }
+}
 
 /// A bridge run on validated input that no longer borrows the live document.
 pub(crate) struct LiveRun {
@@ -128,17 +146,20 @@ fn prepare_level_bundle(
     Ok(LiveRun {
         area: "game",
         name,
-        bridge: Box::new(move |dir, db| run_level_bundle(&spec, dir, db)),
+        bridge: Box::new(move |ctx, dir, db| run_level_bundle(ctx, &spec, dir, db)),
     })
 }
 
 fn run_level_bundle(
+    ctx: &BridgeJobContext<'_>,
     spec: &GameBundleSpec,
     dir: &Path,
     db: &mut AssetDb,
 ) -> Result<LiveOutput, String> {
+    ctx.live_step(0.1, "building and replaying the level")?;
     let out =
         game_bundle_bridge::run_game_bundle_bridge(spec, dir, db).map_err(|e| e.to_string())?;
+    ctx.live_step(0.8, "collecting replay artifacts")?;
     Ok(LiveOutput {
         reply: format!(
             "manifest={};level={};entities={};ticks={};bit_exact={};checksum={:016x}",
@@ -184,7 +205,7 @@ fn prepare_pbr_layers(
     Ok(LiveRun {
         area: "image",
         name,
-        bridge: Box::new(move |dir, db| run_pbr_layers(&spec, dir, db)),
+        bridge: Box::new(move |ctx, dir, db| run_pbr_layers(ctx, &spec, dir, db)),
     })
 }
 
@@ -214,12 +235,15 @@ fn parse_layer_channel(assignment: &str) -> Result<(usize, PbrLayerChannel), Str
 }
 
 fn run_pbr_layers(
+    ctx: &BridgeJobContext<'_>,
     spec: &PbrLayersBridgeSpec,
     dir: &Path,
     db: &mut AssetDb,
 ) -> Result<LiveOutput, String> {
+    ctx.live_step(0.1, "rendering PBR maps")?;
     let out = pbr_texture_bridge::run_pbr_texture_bridge_from_layers(spec, dir, db)
         .map_err(|e| e.to_string())?;
+    ctx.live_step(0.8, "collecting texture maps")?;
     let mut files: Vec<_> = out
         .maps
         .into_iter()
@@ -269,16 +293,18 @@ fn prepare_model_lod(
     Ok(LiveRun {
         area: "dcc",
         name,
-        bridge: Box::new(move |dir, db| run_model_lod(&spec, &mesh, dir, db)),
+        bridge: Box::new(move |ctx, dir, db| run_model_lod(ctx, &spec, &mesh, dir, db)),
     })
 }
 
 fn run_model_lod(
+    ctx: &BridgeJobContext<'_>,
     spec: &DccMeshLodSpec,
     mesh: &LiveModelMesh,
     dir: &Path,
     db: &mut AssetDb,
 ) -> Result<LiveOutput, String> {
+    ctx.live_step(0.1, "building mesh LODs")?;
     let out = dcc_lod_bridge::run_dcc_lod_bridge_from_mesh(
         spec,
         &mesh.positions,
@@ -287,6 +313,7 @@ fn run_model_lod(
         db,
     )
     .map_err(|e| e.to_string())?;
+    ctx.live_step(0.8, "collecting mesh artifacts")?;
     let triangles: Vec<_> = out
         .lods
         .iter()
@@ -444,9 +471,25 @@ fn regular_file(path: &Path) -> Result<bool, String> {
     }
 }
 
-fn file_digest(path: &Path) -> Result<(u64, String), String> {
+/// The shared SHA-256 reader pulls bounded chunks. Check cancellation on
+/// each read while staging, but always finish a rollback ownership check.
+struct DigestInput<'job, 'ctx> {
+    file: fs::File,
+    job: Option<&'job BridgeJobContext<'ctx>>,
+}
+
+impl Read for DigestInput<'_, '_> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        if self.job.is_some_and(BridgeJobContext::is_cancelled) {
+            return Err(io::Error::other("cancelled"));
+        }
+        self.file.read(buffer)
+    }
+}
+
+fn file_digest(path: &Path, job: Option<&BridgeJobContext<'_>>) -> Result<(u64, String), String> {
     fs::File::open(path)
-        .and_then(|mut file| sha256_reader(&mut file))
+        .and_then(|file| sha256_reader(&mut DigestInput { file, job }))
         .map_err(|e| io_error(path, &e))
 }
 
@@ -480,7 +523,7 @@ impl FileChange {
             };
             // Hash only during rollback. Even a regular file may now contain
             // someone else's edits, which must not be removed or overwritten.
-            let (bytes, digest) = file_digest(&self.target)?;
+            let (bytes, digest) = file_digest(&self.target, None)?;
             if bytes != record.bytes() || digest != record.sha256() {
                 return Err("installed file has changed".into());
             }
@@ -556,7 +599,12 @@ impl StagedOutput {
 
     /// Hashes a staged file and adds it to the ones to publish. Meant for the
     /// worker, because the files can be large.
-    pub(crate) fn add_file(&mut self, uri: &str, staged: PathBuf) -> Result<(), String> {
+    pub(crate) fn add_file(
+        &mut self,
+        uri: &str,
+        staged: PathBuf,
+        job: Option<&BridgeJobContext<'_>>,
+    ) -> Result<(), String> {
         let file_name = staged
             .file_name()
             .and_then(|name| name.to_str())
@@ -564,7 +612,7 @@ impl StagedOutput {
         if !regular_file(&staged)? {
             return Err(format!("missing artifact {}", staged.display()));
         }
-        let (bytes, sha256) = file_digest(&staged)?;
+        let (bytes, sha256) = file_digest(&staged, job)?;
         let path = format!("{}/{file_name}", self.destination.dir);
         let record = ArtifactRecord::new(uri, &path, &sha256, bytes)?;
         if record.path() != path {
@@ -806,7 +854,9 @@ mod restore_tests {
             for name in ["first", "second", "third"] {
                 let staged = output.bridge_dir().join(name);
                 fs::write(&staged, format!("new {name}")).unwrap();
-                output.add_file(&format!("game://{name}"), staged).unwrap();
+                output
+                    .add_file(&format!("game://{name}"), staged, None)
+                    .unwrap();
             }
             output
         }
@@ -963,6 +1013,165 @@ mod restore_tests {
                 fs::read_to_string(foreign.join(name)).unwrap(),
                 format!("new {name}")
             );
+        }
+    }
+}
+
+#[cfg(test)]
+mod job_tests {
+    use super::*;
+    use crate::background_jobs::BackgroundComputePool;
+    use crate::bridge_jobs::{BridgeJob, BridgeJobError};
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    const TIMEOUT: Duration = Duration::from_secs(30);
+
+    struct Folder(PathBuf);
+
+    impl Folder {
+        fn new() -> Self {
+            Self(crate::scratch::create_dir(std::env::temp_dir(), "live-job"))
+        }
+
+        fn terrain(&self) -> (BridgeCall, StagedOutput) {
+            let app = DesktopStudioApp::new_cpu_preview();
+            let run = app.prepare_live(&["geo_live_terrain", "ridge"]).unwrap();
+            let project = self.0.join("site.bssession");
+            let dest = Destination::new(&project, run.area, &run.name).unwrap();
+            (run.bridge, StagedOutput::create(dest).unwrap())
+        }
+    }
+
+    impl Drop for Folder {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn a_cancelled_context_stops_the_prepared_bridge_before_it_writes() {
+        let folder = Folder::new();
+        let (bridge, output) = folder.terrain();
+        let staging = output.staging().to_owned();
+        let mut pool = BackgroundComputePool::new();
+        let (started, ready) = mpsc::channel();
+        let (resume, wait) = mpsc::channel();
+        let (observed, evidence) = mpsc::channel();
+        let job = BridgeJob::spawn_with_context(&mut pool, "terrain", move |ctx, db| {
+            started.send(()).unwrap();
+            wait.recv_timeout(TIMEOUT).unwrap();
+            let result = bridge(ctx, &output.bridge_dir(), db);
+            let files = fs::read_dir(output.bridge_dir()).unwrap().count();
+            observed
+                .send((result.as_ref().err().cloned(), files, db.asset_count()))
+                .unwrap();
+            result.map(|_| ())
+        })
+        .unwrap();
+        ready.recv_timeout(TIMEOUT).unwrap();
+        job.cancel();
+        resume.send(()).unwrap();
+        assert_eq!(
+            evidence.recv_timeout(TIMEOUT).unwrap(),
+            (Some("cancelled".into()), 0, 0)
+        );
+        let mut db = AssetDb::new();
+        assert_eq!(job.wait_and_commit(&mut db), Err(BridgeJobError::Cancelled));
+        pool.join_all();
+        assert_eq!(db.asset_count(), 0);
+        assert!(!staging.exists());
+    }
+
+    #[test]
+    fn terrain_reports_completed_work_and_stops_hashing_on_cancellation() {
+        let folder = Folder::new();
+        let (bridge, mut output) = folder.terrain();
+        let staging = output.staging().to_owned();
+        let mut pool = BackgroundComputePool::new();
+        let (started, ready) = mpsc::channel();
+        let (resume, wait) = mpsc::channel();
+        let (observed, evidence) = mpsc::channel();
+        let job = BridgeJob::spawn_with_context(&mut pool, "terrain", move |ctx, db| {
+            let live = bridge(ctx, &output.bridge_dir(), db)?;
+            let (uri, path) = &live.files[0];
+            let mut input = DigestInput {
+                file: fs::File::open(path).unwrap(),
+                job: Some(ctx),
+            };
+            let mut buffer = [0; 32];
+            input.read_exact(&mut buffer).unwrap();
+            started.send((live.files.len(), db.asset_count())).unwrap();
+            wait.recv_timeout(TIMEOUT).unwrap();
+            let interrupted = input.read(&mut buffer).unwrap_err();
+            let result = output.add_file(uri, path.clone(), Some(ctx));
+            observed
+                .send((interrupted.to_string(), result.clone(), output.files.len()))
+                .unwrap();
+            result
+        })
+        .unwrap();
+        assert_eq!(ready.recv_timeout(TIMEOUT).unwrap(), (4, 5));
+        let progress = pool.job_info(job.job_id()).unwrap();
+        assert!(!progress.completed);
+        assert_eq!(progress.summary, "collecting terrain artifacts");
+        assert!(progress.progress > 0.0 && progress.progress < 1.0);
+        job.cancel();
+        resume.send(()).unwrap();
+        let (interrupted, result, staged) = evidence.recv_timeout(TIMEOUT).unwrap();
+        assert_eq!(interrupted, "cancelled");
+        assert!(result.unwrap_err().contains("cancelled"));
+        assert_eq!(staged, 0);
+        let mut db = AssetDb::new();
+        assert_eq!(job.wait_and_commit(&mut db), Err(BridgeJobError::Cancelled));
+        pool.join_all();
+        assert_eq!(db.asset_count(), 0);
+        assert!(!staging.exists());
+    }
+
+    #[test]
+    fn scripted_and_background_terrain_publish_the_same_files_and_hashes() {
+        fn publish(background: bool) -> Vec<(ArtifactRecord, Vec<u8>)> {
+            let folder = Folder::new();
+            let mut app = DesktopStudioApp::new_cpu_preview();
+            app.save_project_as(&folder.0.join("site.bssession"))
+                .unwrap();
+            const LINE: &str = "geo_live_terrain ridge";
+            if background {
+                let reply = app
+                    .with_background_live_runs(LINE, |app| {
+                        app.live_command(&["geo_live_terrain", "ridge"])
+                    })
+                    .unwrap();
+                let id = reply.strip_prefix("job=").unwrap().parse::<u64>().unwrap();
+                assert!(app.artifact_index().unwrap().is_empty());
+                let jobs = app.bg_pool.join_all();
+                assert!(
+                    jobs.iter().any(|job| job.job_id == id && job.succeeded),
+                    "{jobs:?}"
+                );
+                app.drain_completions();
+            } else {
+                let out = app.run_script_text(LINE).unwrap();
+                assert!(out.queries[0].1.contains("source=preset"));
+            }
+            let index = app.artifact_index().unwrap();
+            assert_eq!(index.len(), 4);
+            assert!(app.check_project_artifacts().unwrap().is_clean());
+            index
+                .records()
+                .map(|record| {
+                    let contents = fs::read(folder.0.join(record.path())).unwrap();
+                    assert_eq!(foundation::sha256::sha256_hex(&contents), record.sha256());
+                    (record.clone(), contents)
+                })
+                .collect()
+        }
+        let scripted = publish(false);
+        let background = publish(true);
+        for ((record, bytes), (other, observed)) in scripted.iter().zip(background.iter()) {
+            assert_eq!(record, other);
+            assert!(bytes == observed, "different bytes for {}", record.path());
         }
     }
 }

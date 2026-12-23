@@ -6,6 +6,7 @@ use asset_db::AssetDb;
 
 use super::{LiveOutput, LiveRun, run_name};
 use crate::DesktopStudioApp;
+use crate::bridge_jobs::BridgeJobContext;
 use crate::cad_authoring::approximate_fem_status;
 use crate::cad_fem_bridge::StructuralMaterialSpec;
 use crate::cad_workspace::CadWorkspace;
@@ -38,7 +39,7 @@ pub(super) fn prepare_eda_thermal(
     Ok(LiveRun {
         area: "eda",
         name,
-        bridge: Box::new(move |dir, db| run_eda_thermal(&spec, dir, db)),
+        bridge: Box::new(move |ctx, dir, db| run_eda_thermal(ctx, &spec, dir, db)),
     })
 }
 
@@ -78,12 +79,15 @@ fn add_board_load(config: &mut EdaThermalAdapterConfig, load: &str) -> Result<()
 }
 
 fn run_eda_thermal(
+    ctx: &BridgeJobContext<'_>,
     spec: &EdaThermalBridgeSpec,
     dir: &Path,
     db: &mut AssetDb,
 ) -> Result<LiveOutput, String> {
+    ctx.live_step(0.1, "solving board temperatures")?;
     let out = eda_cad_thermal_bridge::run_eda_cad_thermal_bridge(spec, dir, db)
         .map_err(|e| e.to_string())?;
+    ctx.live_step(0.8, "collecting thermal results")?;
     let uri = |role: &str| out.artifact(role).map_or("", |a| a.uri.as_str());
     Ok(LiveOutput {
         reply: format!(
@@ -128,16 +132,19 @@ pub(super) fn prepare_sim_case(
     Ok(LiveRun {
         area: "sim",
         name,
-        bridge: Box::new(move |dir, db| run_sim_case_live(&spec, dir, db)),
+        bridge: Box::new(move |ctx, dir, db| run_sim_case_live(ctx, &spec, dir, db)),
     })
 }
 
 fn run_sim_case_live(
+    ctx: &BridgeJobContext<'_>,
     spec: &SimCaseSpec,
     dir: &Path,
     db: &mut AssetDb,
 ) -> Result<LiveOutput, String> {
+    ctx.live_step(0.1, "solving the open Sim case")?;
     let out = sim_case::run_sim_case(spec, dir, db).map_err(|e| e.to_string())?;
+    ctx.live_step(0.8, "collecting beam results")?;
     Ok(LiveOutput {
         reply: format!(
             "manifest={};solution={};profile={};case={};tets={};dofs={};max_deflection_mm={:.6};max_stress_mpa={:.3};check_mesh={};converged={}",
@@ -261,8 +268,10 @@ pub(super) fn prepare_cad_fem(
     })
     .map_err(|e| e.to_string())?;
 
-    let bridge = move |dir: &Path, db: &mut AssetDb| {
+    let bridge = move |ctx: &BridgeJobContext<'_>, dir: &Path, db: &mut AssetDb| {
+        ctx.live_step(0.1, "meshing and solving the CAD part")?;
         let out = run_cad_surface_fem(&surface, &spec, dir, db).map_err(|e| e.to_string())?;
+        ctx.live_step(0.8, "collecting CAD FEM results")?;
         let solution = &out.solution;
         Ok(LiveOutput {
             // The peak stress of a voxel mesh is approximate, so the key says so.

@@ -7,6 +7,7 @@ use asset_db::AssetDb;
 
 use super::{LiveOutput, LiveRun, run_name};
 use crate::DesktopStudioApp;
+use crate::bridge_jobs::BridgeJobContext;
 use crate::iw6_script::{clean, parse_f64};
 use crate::live_adapters::media_delivery::{MediaDeliveryOptions, deliver_media_workspace};
 use crate::media_delivery::audio_mixdown::MixdownSpec;
@@ -32,7 +33,9 @@ pub(super) fn prepare_media_delivery(
     Ok(LiveRun {
         area: "media",
         name,
-        bridge: Box::new(move |dir, db| run_media_delivery(&mut workspace, &options, dir, db)),
+        bridge: Box::new(move |ctx, dir, db| {
+            run_media_delivery(ctx, &mut workspace, &options, dir, db)
+        }),
     })
 }
 
@@ -68,12 +71,15 @@ fn footage_timeline(
 }
 
 fn run_media_delivery(
+    ctx: &BridgeJobContext<'_>,
     workspace: &mut MediaWorkspace,
     options: &MediaDeliveryOptions,
     dir: &Path,
     db: &mut AssetDb,
 ) -> Result<LiveOutput, String> {
+    ctx.live_step(0.1, "rendering the timeline and mix")?;
     let out = deliver_media_workspace(workspace, options, dir, db).map_err(|e| e.to_string())?;
+    ctx.live_step(0.8, "collecting delivery artifacts")?;
     let uri = |role: &str| out.artifact(role).map_or("", |a| a.uri.as_str());
     Ok(LiveOutput {
         reply: format!(

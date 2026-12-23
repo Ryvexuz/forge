@@ -6,6 +6,7 @@ use asset_db::AssetDb;
 
 use super::{LiveOutput, LiveRun, run_name};
 use crate::DesktopStudioApp;
+use crate::bridge_jobs::BridgeJobContext;
 use crate::daw_mixdown_bridge::{self, DawMixdownSpec};
 use crate::iw6_script::parse_f64;
 use crate::live_adapters::daw_mixdown::{LiveMixdownOptions, live_mixdown_spec};
@@ -27,17 +28,20 @@ pub(super) fn prepare_daw_mixdown(
     Ok(LiveRun {
         area: "daw",
         name,
-        bridge: Box::new(move |dir, db| run_daw_mixdown(&live.spec, dir, db)),
+        bridge: Box::new(move |ctx, dir, db| run_daw_mixdown(ctx, &live.spec, dir, db)),
     })
 }
 
 fn run_daw_mixdown(
+    ctx: &BridgeJobContext<'_>,
     spec: &DawMixdownSpec,
     dir: &Path,
     db: &mut AssetDb,
 ) -> Result<LiveOutput, String> {
+    ctx.live_step(0.1, "mixing stems and master audio")?;
     let out =
         daw_mixdown_bridge::run_daw_mixdown_bridge(spec, dir, db).map_err(|e| e.to_string())?;
+    ctx.live_step(0.8, "collecting mixdown files")?;
     let uri = |role: &str| out.artifact(role).map_or("", |a| a.uri.as_str());
     let loudness = &out.master_loudness;
     Ok(LiveOutput {

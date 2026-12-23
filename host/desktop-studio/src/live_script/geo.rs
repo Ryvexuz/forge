@@ -6,6 +6,7 @@ use asset_db::AssetDb;
 
 use super::{LiveOutput, LiveRun, run_name};
 use crate::DesktopStudioApp;
+use crate::bridge_jobs::BridgeJobContext;
 use crate::geo_real_import::{self, GEO_IMPORTED_TERRAIN_DOC_KEY, RememberedGeoTerrain};
 use crate::geo_terrain_bridge::{self, GeoTerrainSpec};
 use crate::iw6_script::clean;
@@ -59,18 +60,21 @@ pub(super) fn prepare_geo_terrain(
     Ok(LiveRun {
         area: "geo",
         name,
-        bridge: Box::new(move |dir, db| run_geo_terrain(&spec, &source, dir, db)),
+        bridge: Box::new(move |ctx, dir, db| run_geo_terrain(ctx, &spec, &source, dir, db)),
     })
 }
 
 fn run_geo_terrain(
+    ctx: &BridgeJobContext<'_>,
     spec: &GeoTerrainSpec,
     source: &GeoRunSource,
     dir: &Path,
     db: &mut AssetDb,
 ) -> Result<LiveOutput, String> {
+    ctx.live_step(0.1, "building terrain mesh and maps")?;
     let out =
         geo_terrain_bridge::run_geo_terrain_bridge(spec, dir, db).map_err(|e| e.to_string())?;
+    ctx.live_step(0.8, "collecting terrain artifacts")?;
     let files = out.artifacts;
     let base_reply = format!(
         "mesh={};metadata={};cells={}x{};triangles={};relief_m={:.3}",

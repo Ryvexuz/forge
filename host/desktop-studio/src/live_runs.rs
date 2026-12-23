@@ -108,20 +108,21 @@ fn run_bridge(
     bridge: BridgeCall,
     mut output: StagedOutput,
 ) -> Result<FinishedRun, String> {
-    // The bridges report no progress of their own.
-    ctx.set_progress(0.1, "running the bridge");
     let LiveOutput {
         files,
         reply,
         status,
-    } = bridge(&output.bridge_dir(), db)?;
-    ctx.set_progress(0.9, "checking the files");
-    for (uri, staged) in files {
-        if ctx.is_cancelled() {
-            return Err("cancelled".into());
-        }
-        output.add_file(&uri, staged)?;
+    } = bridge(ctx, &output.bridge_dir(), db)?;
+    let count = files.len();
+    for (index, (uri, staged)) in files.into_iter().enumerate() {
+        let checked = index as f32 / count as f32;
+        ctx.live_step(
+            0.8 + 0.19 * checked,
+            format!("checking artifact {} of {count}", index + 1),
+        )?;
+        output.add_file(&uri, staged, Some(ctx))?;
     }
+    ctx.live_step(0.99, format!("checked {count} artifacts"))?;
     Ok(FinishedRun {
         output,
         reply,
