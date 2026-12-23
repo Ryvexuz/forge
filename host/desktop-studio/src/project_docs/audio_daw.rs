@@ -23,6 +23,7 @@ use std::fmt;
 
 use crate::DesktopStudioApp;
 use crate::daw_workspace::{DAW_SAMPLE_RATE, DawUiSummary, DawWorkspace};
+use crate::document_undo::DocumentKind;
 use crate::studio_shell::{AudioMasterFx, AudioPatternState, StudioId, StudioMode};
 use daw::project::Format;
 use foundation::json::{JsonOptions, JsonValue, parse_json_with_options, to_json_canonical};
@@ -286,12 +287,24 @@ pub fn install(app: &mut DesktopStudioApp, doc: PreparedAudioDaw) {
         Some(daw) => install_daw(app, daw.workspace),
         None => close_daw(app),
     }
+    reset_audio_history(app);
 }
 
 /// Resets the Audio Studio pattern to defaults and closes the DAW v2 workspace.
 pub fn reset(app: &mut DesktopStudioApp) {
     app.workspace.interactive.audio = AudioPatternState::default();
     close_daw(app);
+    reset_audio_history(app);
+}
+
+fn reset_audio_history(app: &mut DesktopStudioApp) {
+    // Equal pattern bytes can still belong to a different project. Forget the
+    // previous edits without declaring an unknown save point clean on direct load.
+    let pattern_clean = !app.document_is_dirty(DocumentKind::AudioPattern);
+    app.clear_document_history(DocumentKind::AudioPattern, pattern_clean);
+    // The prepared song replaces the workspace that received Studio's limits
+    // at open. Apply them to the installed workspace, including in-place loads.
+    app.clear_document_history(DocumentKind::Daw, true);
 }
 
 /// Deterministic SHA-256 hex digest of the persisted Audio Studio state, or
