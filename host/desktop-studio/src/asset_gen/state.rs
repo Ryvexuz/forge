@@ -191,13 +191,22 @@ impl AssetGenStudioController {
         &self.registry
     }
 
-    /// Registers a provider in the registry and refreshes the cached health snapshot.
+    /// Registers a trusted provider and probes its initial health. Other providers
+    /// may come from an untrusted project and keep their current cached state.
     pub fn register_provider(
         &mut self,
         provider: Box<dyn AssetGenProvider>,
     ) -> Option<Box<dyn AssetGenProvider>> {
+        let health = provider.health_check();
         let previous = self.registry.register(provider);
-        self.refresh_health();
+        // Keep the same provider ID order as an explicit full refresh.
+        match self
+            .health_cache
+            .binary_search_by(|cached| cached.provider_id.cmp(&health.provider_id))
+        {
+            Ok(index) => self.health_cache[index] = health,
+            Err(index) => self.health_cache.insert(index, health),
+        }
         previous
     }
 

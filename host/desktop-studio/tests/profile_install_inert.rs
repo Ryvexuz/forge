@@ -13,7 +13,9 @@ use std::time::Duration;
 
 use agent_api::asset_gen::{AssetGenHealthState, AssetGenJobState, FallbackPolicy};
 use desktop_studio::DesktopStudioApp;
-use desktop_studio::asset_gen::{AssetGenProfileStore, PROFILES_STUDIO_DOC_KEY, ProviderProfile};
+use desktop_studio::asset_gen::{
+    AssetGenProfileStore, AssetGenStudioController, PROFILES_STUDIO_DOC_KEY, ProviderProfile,
+};
 use desktop_studio::document_undo::{DocumentKind, SimEdit};
 
 struct Scratch(PathBuf);
@@ -208,6 +210,120 @@ fn install_open_select_query_undo_and_reload_do_not_probe_any_provider() {
     );
     assert_eq!(service.calls(), ["GET /health"]);
     assert_eq!(fs::read_to_string(marker).unwrap().lines().count(), 1);
+}
+
+#[test]
+fn trusted_registration_probes_only_the_supplied_provider() {
+    let tmp = Scratch::new();
+    let portable = Loopback::start();
+    let trusted = Loopback::start();
+    let profiles = AssetGenProfileStore {
+        providers: vec![process_profile(&tmp.0), portable.profile()],
+        active: Some("web".to_owned()),
+        ..AssetGenProfileStore::offline_default()
+    };
+    let mut controller = AssetGenStudioController::new();
+    profiles.apply_to_controller(&mut controller).unwrap();
+    let mut host = trusted.profile();
+    host.id = "host".to_owned();
+    assert!(
+        controller
+            .register_provider(host.build_provider().unwrap())
+            .is_none()
+    );
+    assert_eq!(trusted.calls(), ["GET /health"]);
+    assert!(portable.calls().is_empty());
+    let marker = tmp.0.join("calls.txt");
+    assert!(!marker.exists());
+    assert_eq!(controller.health_cache().len(), 1);
+    assert_eq!(controller.health_cache()[0].provider_id, "host");
+    assert_eq!(
+        controller.health_cache()[0].state,
+        AssetGenHealthState::Healthy
+    );
+
+    // Adding another provider keeps cached entries. Re-registering the same ID
+    // updates one entry instead of adding a duplicate or refreshing its peers.
+    let local = ProviderProfile::mock("builtin", "Local");
+    assert!(
+        controller
+            .register_provider(local.build_provider().unwrap())
+            .is_none()
+    );
+    assert!(trusted.calls().is_empty());
+    assert!(
+        controller
+            .register_provider(host.build_provider().unwrap())
+            .is_some()
+    );
+    assert_eq!(trusted.calls(), ["GET /health"]);
+    assert_eq!(
+        controller
+            .health_cache()
+            .iter()
+            .map(|h| h.provider_id.as_str())
+            .collect::<Vec<_>>(),
+        ["builtin", "host"]
+    );
+    assert!(portable.calls().is_empty());
+    assert!(!marker.exists());
+
+    // The trusted constructor explicitly authorizes the entire supplied registry.
+    let trusted_registry = profiles.build_controller_registry().unwrap();
+    let controller = AssetGenStudioController::with_registry(trusted_registry);
+    assert_eq!(controller.health_cache().len(), 2);
+    assert!(
+        controller
+            .health_cache()
+            .iter()
+            .all(|h| h.state == AssetGenHealthState::Healthy)
+    );
+    assert_eq!(portable.calls(), ["GET /health"]);
+    assert_eq!(fs::read_to_string(marker).unwrap().lines().count(), 1);
+}
+
+#[test]
+fn saving_unicode_worker_paths_preserves_transport_and_arguments() {
+    let tmp = Scratch::new();
+    let mut app = DesktopStudioApp::new_cpu_preview();
+    // Byte seven (the length of "http://") falls inside both first non-ASCII
+    // characters. These are worker paths, not HTTP endpoints.
+    let profiles = AssetGenProfileStore {
+        providers: vec![
+            ProviderProfile::onnx_trt_cli(
+                "cli",
+                "Inference",
+                "tools/模型",
+                vec!["--cpu".into()],
+                Some(tmp.0.clone()),
+            ),
+            ProviderProfile::diffusers_subprocess(
+                "image",
+                "Image",
+                "tools/画像",
+                vec!["--local".into()],
+            ),
+            ProviderProfile::offline(),
+        ],
+        ..AssetGenProfileStore::offline_default()
+    };
+    app.apply_asset_gen_profiles(profiles.clone()).unwrap();
+    let sidecar = tmp.0.join("unicode.json");
+    app.run_script_text(&format!(
+        "asset_gen_profiles_save \"{}\"",
+        sidecar.display()
+    ))
+    .unwrap();
+    assert_eq!(
+        AssetGenProfileStore::load_from_path(&sidecar).unwrap(),
+        profiles
+    );
+    assert_eq!(app.asset_gen_profiles(), &profiles);
+    assert_eq!(
+        app.project_doc(PROFILES_STUDIO_DOC_KEY).unwrap(),
+        profiles.to_json_canonical().unwrap()
+    );
+    assert!(app.asset_gen().health_cache().is_empty());
 }
 
 #[test]
