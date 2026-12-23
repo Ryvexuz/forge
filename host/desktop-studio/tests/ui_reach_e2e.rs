@@ -500,6 +500,18 @@ fn run_on_document_runs_the_live_verb_and_contains_failure() {
         "{}",
         host.app.mode_status
     );
+    // UI live runs finish in the background (W15-A); draw frames until the
+    // result is published. Every assertion below is unchanged.
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while host.app.artifact_index().unwrap().is_empty() {
+        assert!(
+            Instant::now() < deadline,
+            "document run did not publish: {}",
+            host.app.mode_status
+        );
+        host.render();
+        std::thread::sleep(Duration::from_millis(5));
+    }
     assert!(!host.app.artifact_index().unwrap().is_empty());
     assert_eq!(
         host.app.jobs_panel.artifacts().len(),
