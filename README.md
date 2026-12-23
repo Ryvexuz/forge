@@ -29,9 +29,9 @@ Through Broadsword (from the Broadsword root; injects `FORGE_NATIVE_ROOT` and th
 Workspace CI is defined in the workflow files under `.github/workflows/` rather than duplicated here:
 - [`.github/workflows/ci.yml`](.github/workflows/ci.yml) (push and pull request to `main`):
   - `build-test` (Windows): provisions native SDKs and C-ABI bridges, builds the workspace, runs [`scripts/test_check_native_suites.py`](scripts/test_check_native_suites.py), workspace lib/unit tests, and a curated integration test subset.
-  - `check-linux` (Linux): checks the workspace (excluding Win32-only `desktop-studio` test targets; `desktop-studio` lib and bins are checked separately), tests `audio-device` against SDL3, and runs workspace lib/unit tests (skipping the FFmpeg-SDK-dependent tests noted in the workflow) plus the same curated integration test subset.
+  - `check-linux` (Linux): checks the workspace except `desktop-studio`, then checks only `desktop-studio`'s `--lib --bins` (so all `desktop-studio` test and example targets are excluded from that check step, not just Win32 tests), tests `audio-device` against SDL3, and runs workspace lib/unit tests (skipping the FFmpeg-SDK-dependent tests noted in the workflow) plus the same curated integration test subset (which still compiles the named `desktop-studio` tests).
   - `clippy-ratchet` (Windows): runs workspace Clippy against per-crate legacy warning caps, requiring zero warnings on all unlisted crates.
-- [`.github/workflows/nightly-full-suite.yml`](.github/workflows/nightly-full-suite.yml) (daily schedule and `workflow_dispatch`): full Windows build, [`scripts/test_check_native_suites.py`](scripts/test_check_native_suites.py), and native integration suite verification via [`scripts/check_native_suites.py`](scripts/check_native_suites.py) with zero skips.
+- [`.github/workflows/nightly-full-suite.yml`](.github/workflows/nightly-full-suite.yml) (daily schedule and `workflow_dispatch`): full Windows build, [`scripts/test_check_native_suites.py`](scripts/test_check_native_suites.py), and the full workspace test suite (`cargo test --locked --workspace` via [`scripts/check_native_suites.py`](scripts/check_native_suites.py)), with zero skips enforced for the required native suites.
 
 For the exact commands, flags, test lists, skip lists, and warning caps, refer directly to those workflow files.
 
