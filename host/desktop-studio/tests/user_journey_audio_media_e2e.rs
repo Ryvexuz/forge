@@ -64,6 +64,14 @@ const DAW_GAIN_UP: UiRect = UiRect::new(245, 526, 63, 26);
 const COLOR_A: [u8; 3] = [200, 40, 160];
 const COLOR_B: [u8; 3] = [40, 190, 210];
 
+/// Stereo frequencies unique to the imported WAV fixture (440 Hz on left,
+/// 554.37 Hz on right). Both the Media placeholder tone (mono 440 Hz on clip 3)
+/// and the DAW demo drum take (mono 60 Hz) have identical left/right channels.
+const TONE_LEFT_HZ: f64 = 440.0;
+const TONE_RIGHT_HZ: f64 = 554.37;
+const DAW_SAMPLE_RATE: u32 = 48_000;
+const DEFAULT_MEDIA_AUDIO_GAIN_DB: f32 = -4.0;
+
 /// Temporary folder removed on drop.
 struct Dir(PathBuf);
 
@@ -93,8 +101,8 @@ fn write_wav_44k1(path: &Path, seconds: usize, amplitude: i16) {
     let amp = f64::from(amplitude);
     for i in 0..total_frames {
         let t = i as f64 / rate as f64;
-        let l = (amp * (std::f64::consts::TAU * 440.0 * t).sin()).round() as i16;
-        let r = (amp * (std::f64::consts::TAU * 554.37 * t).sin()).round() as i16;
+        let l = (amp * (std::f64::consts::TAU * TONE_LEFT_HZ * t).sin()).round() as i16;
+        let r = (amp * (std::f64::consts::TAU * TONE_RIGHT_HZ * t).sin()).round() as i16;
         samples.push(l);
         samples.push(r);
     }
@@ -195,6 +203,142 @@ fn assert_pcm16_audible(pcm_bytes: &[u8], label: &str) {
         .max()
         .unwrap_or(0);
     assert!(peak > 500, "{label}: audio is near silent (peak={peak})");
+}
+
+/// Decodes little-endian stereo PCM16 bytes (`s16le`, 2 ch) into frames.
+#[track_caller]
+fn pcm16_bytes_to_stereo(pcm_bytes: &[u8], label: &str) -> Vec<[i16; 2]> {
+    assert!(!pcm_bytes.is_empty(), "{label}: empty decoded audio");
+    assert_eq!(
+        pcm_bytes.len() % 4,
+        0,
+        "{label}: invalid stereo s16le byte count ({})",
+        pcm_bytes.len()
+    );
+    pcm_bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|f| {
+            [
+                i16::from_le_bytes([f[0], f[1]]),
+                i16::from_le_bytes([f[2], f[3]]),
+            ]
+        })
+        .collect()
+}
+
+/// Estimates the peak amplitude (in PCM16 units) of `freq_hz` on `channel`
+/// (`0` = left, `1` = right) using a Hann-windowed single-frequency DFT.
+fn tone_amplitude_hann(frames: &[[i16; 2]], channel: usize, freq_hz: f64, sample_rate: u32) -> f64 {
+    assert!(frames.len() >= 256, "need >= 256 frames for tone analysis");
+    let n = frames.len();
+    let denom = (n - 1) as f64;
+    let omega = std::f64::consts::TAU * freq_hz / f64::from(sample_rate);
+    let mut cos_sum = 0.0_f64;
+    let mut sin_sum = 0.0_f64;
+    let mut win_sum = 0.0_f64;
+    for (i, frame) in frames.iter().enumerate() {
+        let w = 0.5 * (1.0 - (std::f64::consts::TAU * i as f64 / denom).cos());
+        let x = f64::from(frame[channel]) * w;
+        let phase = omega * i as f64;
+        cos_sum += x * phase.cos();
+        sin_sum += x * phase.sin();
+        win_sum += w;
+    }
+    2.0 * cos_sum.hypot(sin_sum) / win_sum
+}
+
+/// Proves `frames` carry the stereo tones unique to our imported WAV fixture
+/// (`440 Hz` on left, `554.37 Hz` on right) rather than a mono placeholder tone
+/// (clip 3 plays 440 Hz on both channels) or the mono 60 Hz DAW demo drum take.
+///
+/// When `expected_amp` is `Some((lo, hi))`, both tone amplitudes must also lie
+/// inside `[lo, hi]`, proving gain edits reached the rendered output.
+#[track_caller]
+fn assert_stereo_bound_tones(
+    frames: &[[i16; 2]],
+    sample_rate: u32,
+    min_amp: f64,
+    expected_amp: Option<(f64, f64)>,
+    label: &str,
+) {
+    let l_440 = tone_amplitude_hann(frames, 0, TONE_LEFT_HZ, sample_rate);
+    let l_554 = tone_amplitude_hann(frames, 0, TONE_RIGHT_HZ, sample_rate);
+    let r_440 = tone_amplitude_hann(frames, 1, TONE_LEFT_HZ, sample_rate);
+    let r_554 = tone_amplitude_hann(frames, 1, TONE_RIGHT_HZ, sample_rate);
+
+    assert!(
+        l_440 >= min_amp && r_554 >= min_amp,
+        "{label}: missing bound stereo tones (L440={l_440:.1}, R554={r_554:.1}, min={min_amp:.1})"
+    );
+    if let Some((lo, hi)) = expected_amp {
+        assert!(
+            (lo..=hi).contains(&l_440) && (lo..=hi).contains(&r_554),
+            "{label}: bound stereo tone levels outside [{lo:.1}, {hi:.1}] (L440={l_440:.1}, R554={r_554:.1})"
+        );
+    }
+    assert!(
+        l_440 > l_554 * 10.0
+            && r_554 > r_440 * 10.0
+            && l_440 > r_440 * 10.0
+            && r_554 > l_554 * 10.0,
+        "{label}: stereo separation failed (L440={l_440:.1}, L554={l_554:.1}, R440={r_440:.1}, R554={r_554:.1})"
+    );
+}
+
+/// Proves decoded PCM16 stereo samples match a slice of the bound WAV file
+/// scaled by `gain_linear` (within PCM16/float conversion tolerance).
+#[track_caller]
+fn assert_matches_scaled_reference(
+    actual: &[[i16; 2]],
+    reference: &[[i16; 2]],
+    gain_linear: f64,
+    max_abs_err: i32,
+    label: &str,
+) {
+    assert_eq!(
+        actual.len(),
+        reference.len(),
+        "{label}: sample count mismatch ({} vs {})",
+        actual.len(),
+        reference.len()
+    );
+    let mut worst_err = 0_i32;
+    let mut worst_idx = 0_usize;
+    for (idx, (got, src)) in actual.iter().zip(reference).enumerate() {
+        for ch in 0..2 {
+            let expected = (f64::from(src[ch]) * gain_linear)
+                .round()
+                .clamp(f64::from(i16::MIN), f64::from(i16::MAX)) as i32;
+            let err = (i32::from(got[ch]) - expected).abs();
+            if err > worst_err {
+                worst_err = err;
+                worst_idx = idx;
+            }
+        }
+    }
+    assert!(
+        worst_err <= max_abs_err,
+        "{label}: sample mismatch against bound WAV (max_err={worst_err} > {max_abs_err} at frame {worst_idx}, got={:?}, ref={:?}, gain={gain_linear:.6})",
+        actual[worst_idx],
+        reference[worst_idx]
+    );
+}
+
+fn db_to_linear_f64(db: f32) -> f64 {
+    10.0_f64.powf(f64::from(db) / 20.0)
+}
+
+/// Returns the `.wav` deliverable inside `dir`.
+#[track_caller]
+fn find_wav_in_dir(dir: &Path, label: &str) -> PathBuf {
+    fs::read_dir(dir)
+        .unwrap_or_else(|e| panic!("{label}: read {}: {e}", dir.display()))
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .find(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("wav")))
+        .unwrap_or_else(|| panic!("{label}: no .wav file in {}", dir.display()))
 }
 
 /// Counts pixels in an encoded PNG matching `want` within tolerance.
@@ -656,9 +800,9 @@ fn audio_and_media_ui_journey_import_edit_deliver_save_and_reopen() {
     let master_bytes = fs::read(&daw_master).expect("read exported DAW master WAV");
     assert!(master_bytes.starts_with(b"RIFF"), "master is RIFF/WAVE");
     let (master_rate, master_pcm) = daw::decode_pcm16_wav(&master_bytes).expect("decode master");
-    assert_eq!(master_rate, 48_000, "DAW bounced at 48 kHz");
+    assert_eq!(master_rate, DAW_SAMPLE_RATE, "DAW bounced at 48 kHz");
     assert!(
-        master_pcm.len() >= 48_000 * 3,
+        master_pcm.len() >= DAW_SAMPLE_RATE as usize * 3,
         "master holds 3s resampled take ({} frames)",
         master_pcm.len()
     );
@@ -671,22 +815,73 @@ fn audio_and_media_ui_journey_import_edit_deliver_save_and_reopen() {
         master_peak > 4_000,
         "bounced master is audible (peak={master_peak})"
     );
+    // Expected amplitude of vocal_take (6_000) after +3 dB strip gain (~8_475),
+    // well above unity (6_000). Checking 2.1 s..2.9 s excludes the 2-second demo
+    // drum take and proves vocal_take + its +3 dB gain reached the master bounce.
+    let expected_vocal_amp = 6_000.0 * db_to_linear_f64(3.0);
+    let vocal_amp_band = Some((expected_vocal_amp * 0.94, expected_vocal_amp * 1.06));
+    let tail_start = DAW_SAMPLE_RATE as usize * 2 + 4_800; // 2.1 s
+    let tail_end = DAW_SAMPLE_RATE as usize * 3 - 4_800; // 2.9 s
+    assert_stereo_bound_tones(
+        &master_pcm[tail_start..tail_end],
+        master_rate,
+        7_500.0,
+        vocal_amp_band,
+        "DAW master 2.1s..2.9s (after 2s demo take)",
+    );
 
     user.shift_click(DAW_EXPORT);
     user.submit_path(AuthoringPathKind::ExportDawStems, &daw_stems);
-    assert!(daw_stems.join("master.wav").is_file());
-    assert!(daw_stems.join("stem-vocal_take.wav").is_file());
+    let stems_master_path = daw_stems.join("master.wav");
+    let vocal_stem_path = daw_stems.join("stem-vocal_take.wav");
+    assert!(stems_master_path.is_file());
+    assert!(vocal_stem_path.is_file());
+    let (stems_master_rate, stems_master_pcm) =
+        daw::decode_pcm16_wav(&fs::read(&stems_master_path).expect("read stems/master.wav"))
+            .expect("decode stems/master.wav");
+    assert_eq!(stems_master_rate, DAW_SAMPLE_RATE);
+    assert_eq!(
+        stems_master_pcm, master_pcm,
+        "stems/master.wav matches bounced score_master.wav"
+    );
+    let (stem_rate, stem_pcm) =
+        daw::decode_pcm16_wav(&fs::read(&vocal_stem_path).expect("read stem-vocal_take.wav"))
+            .expect("decode stem-vocal_take.wav");
+    assert_eq!(stem_rate, DAW_SAMPLE_RATE);
+    assert!(
+        stem_pcm.len() >= DAW_SAMPLE_RATE as usize * 3,
+        "vocal stem holds 3s take ({} frames)",
+        stem_pcm.len()
+    );
+    assert_stereo_bound_tones(
+        &stem_pcm[9_600..DAW_SAMPLE_RATE as usize * 3 - 9_600],
+        stem_rate,
+        7_500.0,
+        vocal_amp_band,
+        "DAW stem-vocal_take.wav (+3 dB gain)",
+    );
 
     // Live DAW mixdown via F9 "Run on document" -> indexed verified artifacts.
     user.key(VK_F9);
     user.click(RUN_ON_DOCUMENT_BTN);
     user.wait_for_job("live-daw-song");
     let daw_artifacts = user.verify_artifacts();
-    assert!(
-        daw_artifacts
-            .iter()
-            .any(|(_, p)| p.contains("live/daw/song") && p.ends_with(".wav")),
-        "expected DAW live mixdown WAV in {daw_artifacts:?}"
+    let daw_live_wav_rel = daw_artifacts
+        .iter()
+        .find(|(_, p)| p.contains("live/daw/song") && p.ends_with(".wav"))
+        .map(|(_, p)| p.clone())
+        .unwrap_or_else(|| panic!("expected DAW live mixdown WAV in {daw_artifacts:?}"));
+    let (daw_live_rate, daw_live_pcm) =
+        daw::decode_pcm16_wav(&fs::read(dir.file(&daw_live_wav_rel)).expect("read live DAW WAV"))
+            .expect("decode live DAW WAV");
+    assert_eq!(daw_live_rate, DAW_SAMPLE_RATE);
+    assert!(daw_live_pcm.len() >= tail_end);
+    assert_stereo_bound_tones(
+        &daw_live_pcm[tail_start..tail_end],
+        daw_live_rate,
+        1_000.0,
+        None,
+        "live DAW mixdown WAV 2.1s..2.9s",
     );
 
     // Save standalone `.daw` song via F9 file list.
@@ -838,6 +1033,12 @@ fn audio_and_media_ui_journey_import_edit_deliver_save_and_reopen() {
     );
 
     // Deliver 2: Background MP4 export via F9 "BACKGROUND ON" + "MP4 AS" button.
+    // Note (current product limitation): `media_export::stage_movie` records the
+    // Media viewport with the built-in Audio Studio pattern (`workspace.interactive.audio`)
+    // as its soundtrack and `copy_media_scene` omits `media_import` / `media_workspace`.
+    // Therefore this MP4 does not carry the bound DAW master or Media timeline audio
+    // clips; bound DAW audio delivery is verified below in Live Media delivery and
+    // `media_deliver` 4K MOV.
     user.f9_button("BACKGROUND ON");
     assert!(user.app.background_ui_actions());
     user.key(VK_F9);
@@ -858,7 +1059,10 @@ fn audio_and_media_ui_journey_import_edit_deliver_save_and_reopen() {
     let mp4_bytes = fs::read(&mp4_out).expect("read exported MP4");
     assert_eq!(&mp4_bytes[4..8], b"ftyp", "MP4 has ISO BMFF ftyp box");
     let mp4_audio = decode_ffmpeg(&mp4_out, &["-f", "s16le", "-ac", "2"]);
-    assert!(!mp4_audio.is_empty(), "MP4 contains decodable audio");
+    assert!(
+        !mp4_audio.is_empty(),
+        "MP4 contains decodable viewport-recording soundtrack"
+    );
 
     // Deliver 3: Live Media delivery via F9 "Run on document" -> verified artifacts.
     user.key(VK_F9);
@@ -887,15 +1091,28 @@ fn audio_and_media_ui_journey_import_edit_deliver_save_and_reopen() {
         "live delivery poster must render bound video footage (A={color_a_hits}, B={color_b_hits})"
     );
     let mix_bytes = fs::read(dir.file(&mix_rel)).expect("read live delivery WAV");
-    let (_, mix_pcm) = daw::decode_pcm16_wav(&mix_bytes).expect("decode live delivery WAV");
+    let (mix_rate, mix_pcm) = daw::decode_pcm16_wav(&mix_bytes).expect("decode live delivery WAV");
+    assert_eq!(mix_rate, DAW_SAMPLE_RATE);
     assert!(
         mix_pcm
             .iter()
             .any(|f| f[0].unsigned_abs() > 200 || f[1].unsigned_abs() > 200),
         "live delivery WAV is audible"
     );
+    assert!(mix_pcm.len() >= tail_end);
+    assert_stereo_bound_tones(
+        &mix_pcm[tail_start..tail_end],
+        mix_rate,
+        500.0,
+        None,
+        "live media delivery WAV 2.1s..2.9s (bound DAW master, not placeholder tone)",
+    );
 
     // Deliver 4: 4K MOV delivery of frames 0..2 via Command Palette (`media_deliver`).
+    let media_gain_linear = db_to_linear_f64(gain_after);
+    let expected_mov_amp = expected_vocal_amp * media_gain_linear;
+    let mov_amp_band = Some((expected_mov_amp * 0.90, expected_mov_amp * 1.10));
+
     user.palette_run("media_deliver", &format!("'{}' 0 2", mov_part_a.display()));
     assert!(mov_part_a.is_file(), "delivered MOV exists");
     let manifest_a = parse_json(
@@ -920,6 +1137,23 @@ fn audio_and_media_ui_journey_import_edit_deliver_save_and_reopen() {
     assert_rgb_matches(&part_a_rgb, COLOR_A, "pre-save MOV frames 0..2");
     let part_a_audio = decode_ffmpeg(&mov_part_a, &["-f", "s16le", "-ac", "2"]);
     assert_pcm16_audible(&part_a_audio, "pre-save MOV audio");
+    let part_a_pcm = pcm16_bytes_to_stereo(&part_a_audio, "pre-save MOV audio");
+    assert_eq!(part_a_pcm.len(), 4_000, "2 frames at 24 fps / 48 kHz");
+    // Skip the 10 ms (480-sample) linear fade-in at timeline 0.0 s.
+    assert_stereo_bound_tones(
+        &part_a_pcm[480..],
+        DAW_SAMPLE_RATE,
+        2_000.0,
+        mov_amp_band,
+        "pre-save MOV frames 0..2 stereo tones",
+    );
+    assert_matches_scaled_reference(
+        &part_a_pcm[480..],
+        &master_pcm[480..4_000],
+        media_gain_linear,
+        8,
+        "pre-save MOV frames 0..2 vs score_master.wav",
+    );
 
     // Snapshot Media state before save so we can check exact persistence.
     let saved_clips = user.app.workspace.interactive.media.clips.clone();
@@ -995,6 +1229,23 @@ fn audio_and_media_ui_journey_import_edit_deliver_save_and_reopen() {
     );
     let part_b_audio = decode_ffmpeg(&mov_part_b, &["-f", "s16le", "-ac", "2"]);
     assert_pcm16_audible(&part_b_audio, "reopened MOV audio");
+    let part_b_pcm = pcm16_bytes_to_stereo(&part_b_audio, "reopened MOV audio");
+    assert_eq!(part_b_pcm.len(), 4_000, "2 frames at 24 fps / 48 kHz");
+    assert_stereo_bound_tones(
+        &part_b_pcm,
+        DAW_SAMPLE_RATE,
+        2_000.0,
+        mov_amp_band,
+        "reopened MOV frames 48..50 stereo tones (after 2s demo take)",
+    );
+    let offset_2s = DAW_SAMPLE_RATE as usize * 2;
+    assert_matches_scaled_reference(
+        &part_b_pcm,
+        &master_pcm[offset_2s..offset_2s + 4_000],
+        media_gain_linear,
+        8,
+        "reopened MOV frames 48..50 vs score_master.wav @ 2.0s",
+    );
 
     // Verify Audio DAW tracks, gain, and live bounce survived inside the project.
     reopened.tab(StudioId::Audio);
@@ -1130,7 +1381,7 @@ fn audio_and_media_agent_mcp_journey_end_to_end() {
     let out = dir.file("workspace");
     fs::create_dir_all(&out).expect("create MCP out dir");
 
-    write_wav_44k1(&out.join("lead.wav"), 2, 7_000);
+    write_wav_44k1(&out.join("lead.wav"), 3, 7_000);
     write_two_part_footage(&out.join("clip_a.mkv"));
 
     // Session 1: import WAV, edit & undo/redo DAW, bounce & export, mixdown,
@@ -1138,14 +1389,75 @@ fn audio_and_media_agent_mcp_journey_end_to_end() {
     let mut agent = McpClient::new(out.clone());
     agent.save_project(Some("mcp_journey.bssession"));
 
+    // Note: `script_dispatch::run_script_line` suppresses non-query `VerbArea::Daw`
+    // replies (`line.is_query().then_some(reply)`), so MCP `studio.run_verb` returns
+    // empty `replies` for DAW mutators. We therefore verify every edit and undo/redo
+    // via `query daw`, canonical `audio_daw` document digests (`query project_docs`),
+    // and the decoded exported stem/master waveforms below.
     agent.verb("daw_open", &[]);
     agent.verb("daw_import", &["lead.wav"]);
+    assert!(
+        agent.verb("query", &["daw"]).contains("tracks=1"),
+        "daw_import added lead track"
+    );
+
     agent.verb("daw_add_take", &[]);
-    agent.verb("daw_track_gain", &["lead", "0.75"]);
-    agent.verb("daw_track_mute", &["lead", "on"]);
+    assert!(
+        agent.verb("query", &["daw"]).contains("tracks=2"),
+        "daw_add_take added second track"
+    );
+    // Verify structural undo/redo via track count so a no-op undo cannot slip by.
     agent.verb("daw_undo", &[]);
+    assert!(
+        agent.verb("query", &["daw"]).contains("tracks=1"),
+        "daw_undo reverted daw_add_take"
+    );
     agent.verb("daw_redo", &[]);
+    assert!(
+        agent.verb("query", &["daw"]).contains("tracks=2"),
+        "daw_redo restored daw_add_take"
+    );
+
+    let daw_digest = |client: &mut McpClient| -> String {
+        field(&client.verb("query", &["project_docs"]), "audio_daw").to_owned()
+    };
+    let digest_before_gain = daw_digest(&mut agent);
+    assert_ne!(digest_before_gain, "none");
+
+    agent.verb("daw_track_gain", &["lead", "0.75"]);
+    let digest_after_gain = daw_digest(&mut agent);
+    assert_ne!(
+        digest_after_gain, digest_before_gain,
+        "daw_track_gain changed audio_daw document"
+    );
+
+    agent.verb("daw_track_mute", &["lead", "on"]);
+    let digest_after_mute = daw_digest(&mut agent);
+    assert_ne!(
+        digest_after_mute, digest_after_gain,
+        "daw_track_mute on changed audio_daw document"
+    );
+
+    agent.verb("daw_undo", &[]);
+    assert_eq!(
+        daw_digest(&mut agent),
+        digest_after_gain,
+        "daw_undo reverted daw_track_mute on"
+    );
+
+    agent.verb("daw_redo", &[]);
+    assert_eq!(
+        daw_digest(&mut agent),
+        digest_after_mute,
+        "daw_redo reapplied daw_track_mute on"
+    );
+
     agent.verb("daw_track_mute", &["lead", "off"]);
+    assert_eq!(
+        daw_digest(&mut agent),
+        digest_after_gain,
+        "daw_track_mute off restored unmuted 0.75-gain state"
+    );
 
     let daw_state = agent.verb("query", &["daw"]);
     assert!(daw_state.contains("active=true"), "{daw_state}");
@@ -1156,11 +1468,63 @@ fn audio_and_media_agent_mcp_journey_end_to_end() {
     assert!(after_bounce.contains("bounce=finished"), "{after_bounce}");
 
     agent.verb("daw_export", &["daw_out"]);
-    assert!(out.join("daw_out/master.wav").is_file());
-    assert!(out.join("daw_out/stem-lead.wav").is_file());
+    let mcp_master_path = out.join("daw_out/master.wav");
+    let mcp_stem_path = out.join("daw_out/stem-lead.wav");
+    assert!(mcp_master_path.is_file());
+    assert!(mcp_stem_path.is_file());
+
+    // Verify exported DAW stem and master carry our resampled stereo lead at 0.75 gain
+    // (~5_250, strictly below unity 7_000 and well above silence) and past the 2s demo take.
+    let expected_lead_amp = 7_000.0 * 0.75;
+    let lead_amp_band = Some((expected_lead_amp * 0.94, expected_lead_amp * 1.06));
+    let tail_start = DAW_SAMPLE_RATE as usize * 2 + 4_800; // 2.1 s
+    let tail_end = DAW_SAMPLE_RATE as usize * 3 - 4_800; // 2.9 s
+
+    let (mcp_stem_rate, mcp_stem_pcm) =
+        daw::decode_pcm16_wav(&fs::read(&mcp_stem_path).expect("read daw_out/stem-lead.wav"))
+            .expect("decode daw_out/stem-lead.wav");
+    assert_eq!(mcp_stem_rate, DAW_SAMPLE_RATE);
+    assert!(mcp_stem_pcm.len() >= DAW_SAMPLE_RATE as usize * 3);
+    assert_stereo_bound_tones(
+        &mcp_stem_pcm[9_600..DAW_SAMPLE_RATE as usize * 3 - 9_600],
+        mcp_stem_rate,
+        4_500.0,
+        lead_amp_band,
+        "MCP daw_out/stem-lead.wav (0.75 gain)",
+    );
+
+    let (mcp_master_rate, mcp_master_pcm) =
+        daw::decode_pcm16_wav(&fs::read(&mcp_master_path).expect("read daw_out/master.wav"))
+            .expect("decode daw_out/master.wav");
+    assert_eq!(mcp_master_rate, DAW_SAMPLE_RATE);
+    assert!(mcp_master_pcm.len() >= DAW_SAMPLE_RATE as usize * 3);
+    assert_stereo_bound_tones(
+        &mcp_master_pcm[tail_start..tail_end],
+        mcp_master_rate,
+        4_500.0,
+        lead_amp_band,
+        "MCP daw_out/master.wav 2.1s..2.9s (after 2s demo take)",
+    );
 
     let mixdown = agent.verb("daw_live_mixdown", &["score", "-16"]);
     assert!(mixdown.contains("master="), "{mixdown}");
+    let mcp_daw_live_wav = find_wav_in_dir(
+        &out.join("mcp_journey_artifacts/live/daw/score"),
+        "MCP live DAW mixdown",
+    );
+    let (mcp_daw_live_rate, mcp_daw_live_pcm) =
+        daw::decode_pcm16_wav(&fs::read(&mcp_daw_live_wav).expect("read MCP live DAW WAV"))
+            .expect("decode MCP live DAW WAV");
+    assert_eq!(mcp_daw_live_rate, DAW_SAMPLE_RATE);
+    assert!(mcp_daw_live_pcm.len() >= tail_end);
+    assert_stereo_bound_tones(
+        &mcp_daw_live_pcm[tail_start..tail_end],
+        mcp_daw_live_rate,
+        1_000.0,
+        None,
+        "MCP live DAW mixdown WAV 2.1s..2.9s",
+    );
+
     agent.verb("daw_save", &["score.daw"]);
     assert!(out.join("score.daw").is_file());
 
@@ -1177,13 +1541,57 @@ fn audio_and_media_agent_mcp_journey_end_to_end() {
 
     let live_deliv = agent.verb("media_live_delivery", &["reel"]);
     assert!(live_deliv.contains("manifest="), "{live_deliv}");
+    let mcp_media_live_wav = find_wav_in_dir(
+        &out.join("mcp_journey_artifacts/live/media/reel"),
+        "MCP live Media delivery",
+    );
+    let (mcp_media_live_rate, mcp_media_live_pcm) =
+        daw::decode_pcm16_wav(&fs::read(&mcp_media_live_wav).expect("read MCP live Media WAV"))
+            .expect("decode MCP live Media WAV");
+    assert_eq!(mcp_media_live_rate, DAW_SAMPLE_RATE);
+    assert!(mcp_media_live_pcm.len() >= tail_end);
+    assert_stereo_bound_tones(
+        &mcp_media_live_pcm[tail_start..tail_end],
+        mcp_media_live_rate,
+        500.0,
+        None,
+        "MCP live Media delivery WAV 2.1s..2.9s (bound DAW master)",
+    );
+
+    let mcp_media_gain = db_to_linear_f64(DEFAULT_MEDIA_AUDIO_GAIN_DB);
+    let mcp_mov_amp = expected_lead_amp * mcp_media_gain;
+    let mcp_mov_band = Some((mcp_mov_amp * 0.90, mcp_mov_amp * 1.10));
 
     let delivered = agent.verb("media_deliver", &["cut_v1.mov", "0", "2"]);
     assert_eq!(field(&delivered, "frames"), "2");
     assert_eq!(field(&delivered, "size"), "3840x2160");
     assert_eq!(field(&delivered, "av_equal"), "true");
-    assert!(out.join("cut_v1.mov").is_file());
-    assert!(manifest_path_for(&out.join("cut_v1.mov")).is_file());
+    let v1_path = out.join("cut_v1.mov");
+    assert!(v1_path.is_file());
+    assert!(manifest_path_for(&v1_path).is_file());
+    let v1_rgb = decode_ffmpeg(
+        &v1_path,
+        &["-vf", "scale=16:16", "-f", "rawvideo", "-pix_fmt", "rgb24"],
+    );
+    assert_rgb_matches(&v1_rgb, COLOR_A, "MCP pre-save cut_v1.mov video");
+    let v1_audio = decode_ffmpeg(&v1_path, &["-f", "s16le", "-ac", "2"]);
+    assert_pcm16_audible(&v1_audio, "MCP pre-save cut_v1.mov audio");
+    let v1_pcm = pcm16_bytes_to_stereo(&v1_audio, "MCP pre-save cut_v1.mov audio");
+    assert_eq!(v1_pcm.len(), 4_000, "2 frames at 24 fps / 48 kHz");
+    assert_stereo_bound_tones(
+        &v1_pcm[480..],
+        DAW_SAMPLE_RATE,
+        1_500.0,
+        mcp_mov_band,
+        "MCP pre-save cut_v1.mov stereo tones",
+    );
+    assert_matches_scaled_reference(
+        &v1_pcm[480..],
+        &mcp_master_pcm[480..4_000],
+        mcp_media_gain,
+        8,
+        "MCP pre-save cut_v1.mov vs daw_out/master.wav",
+    );
 
     let docs_before = agent.verb("query", &["project_docs"]);
     let audio_digest = field(&docs_before, "audio_daw");
@@ -1225,6 +1633,22 @@ fn audio_and_media_agent_mcp_journey_end_to_end() {
     assert_rgb_matches(&v2_rgb, COLOR_A, "MCP reopened cut_v2.mov video");
     let v2_audio = decode_ffmpeg(&v2_path, &["-f", "s16le", "-ac", "2"]);
     assert_pcm16_audible(&v2_audio, "MCP reopened cut_v2.mov audio");
+    let v2_pcm = pcm16_bytes_to_stereo(&v2_audio, "MCP reopened cut_v2.mov audio");
+    assert_eq!(v2_pcm.len(), 4_000, "2 frames at 24 fps / 48 kHz");
+    assert_stereo_bound_tones(
+        &v2_pcm[480..],
+        DAW_SAMPLE_RATE,
+        1_500.0,
+        mcp_mov_band,
+        "MCP reopened cut_v2.mov stereo tones",
+    );
+    assert_matches_scaled_reference(
+        &v2_pcm[480..],
+        &mcp_master_pcm[480..4_000],
+        mcp_media_gain,
+        8,
+        "MCP reopened cut_v2.mov vs daw_out/master.wav",
+    );
 }
 
 #[test]
