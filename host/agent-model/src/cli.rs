@@ -7,7 +7,10 @@ use std::str::FromStr;
 
 use agent_api::{JsonValue, PermissionScope};
 
-use crate::export::{ExportFormat, ExportOptions, export_to, export_to_with, parse_step_schema};
+use crate::export::{
+    ExportFormat, ExportOptions, export_to, export_to_with, parse_step_schema,
+    validate_destinations,
+};
 use crate::inspect::{InspectRequest, inspect};
 use crate::kernel::{BrepBackend, KernelTag};
 use crate::mcp::{McpServer, ServerConfig};
@@ -279,16 +282,30 @@ fn cmd_eval(opts: &Opts, config: SessionConfig) -> i32 {
     if let Some(root) = &opts.out {
         let schema =
             parse_step_schema(None).unwrap_or(brep_kernel::occt_native::StepWriteSchema::Ap214Is);
+        let targets: Vec<_> = session
+            .part_names()
+            .into_iter()
+            .filter_map(|name| {
+                let format = match session.part(&name)?.body.kernel() {
+                    KernelTag::Brep => ExportFormat::Step,
+                    KernelTag::Mesh => ExportFormat::Stl,
+                };
+                Some((name, format))
+            })
+            .collect();
+        if let Err(e) = validate_destinations(
+            &session,
+            targets
+                .iter()
+                .map(|(part, format)| (part.as_str(), *format, None)),
+            opts.render.then_some(&diff),
+        ) {
+            print_json(&e.to_json(true));
+            return 1;
+        }
         let mut records = Vec::new();
         let mut failed = false;
-        for name in session.part_names() {
-            let Some(part) = session.part(&name) else {
-                continue;
-            };
-            let format = match part.body.kernel() {
-                KernelTag::Brep => ExportFormat::Step,
-                KernelTag::Mesh => ExportFormat::Stl,
-            };
+        for (name, format) in targets {
             match export_to(&session, root, &name, format, None, schema) {
                 Ok(r) => records.push(r.to_json()),
                 Err(e) => {
@@ -426,6 +443,16 @@ fn cmd_export(opts: &Opts, config: SessionConfig) -> i32 {
     };
     if opts.name.is_some() && parts.len() > 1 {
         return usage("--name needs --part when the script has several parts");
+    }
+    if let Err(e) = validate_destinations(
+        &session,
+        parts
+            .iter()
+            .map(|part| (part.as_str(), format, opts.name.as_deref())),
+        None,
+    ) {
+        print_json(&e.to_json(false));
+        return 1;
     }
     let mut records = Vec::new();
     let mut failed = false;
