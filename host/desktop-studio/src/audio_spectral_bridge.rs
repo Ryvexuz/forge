@@ -36,7 +36,9 @@ use std::fmt;
 use std::fmt::Write as _;
 use std::fs::{self, File};
 use std::io::Write as _;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
+
+use crate::bridge_support::{BridgeSupportError, PlotCanvas, escape_json_str, validate_output_dir};
 
 use asset_db::{AssetDb, AssetId, AssetKind, AssetRecord, sha256_hex};
 use audio_dsp::block::{Block, XorShift64};
@@ -527,7 +529,12 @@ impl AudioSpectralSpec {
                 )));
             }
             if comp.use_rms_detector {
-                check_finite_range("compressor.rms_window_ms", comp.rms_window_ms, 0.01, MAX_TIME_MS)?;
+                check_finite_range(
+                    "compressor.rms_window_ms",
+                    comp.rms_window_ms,
+                    0.01,
+                    MAX_TIME_MS,
+                )?;
             }
         }
 
@@ -802,24 +809,6 @@ fn jnum(v: f64, decimals: usize) -> String {
     }
 }
 
-fn json_escape(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for ch in s.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => {
-                let _ = write!(out, "\\u{:04x}", c as u32);
-            }
-            c => out.push(c),
-        }
-    }
-    out
-}
-
 /// Validates a single ASCII filename segment, rejecting traversal, separators,
 /// control characters, trailing dots/spaces, and Windows reserved device names.
 fn validate_path_name(field: &str, name: &str) -> Result<(), AudioSpectralError> {
@@ -855,43 +844,12 @@ fn validate_path_name(field: &str, name: &str) -> Result<(), AudioSpectralError>
 /// characters, parent-directory traversal (`..`), and any symlinked component
 /// along existing prefixes.
 fn validate_and_normalize_out_dir(out_dir: &Path) -> Result<PathBuf, AudioSpectralError> {
-    let raw = out_dir.to_string_lossy();
-    if raw.is_empty() {
-        return Err(path_unsafe("out_dir must not be empty"));
-    }
-    if raw.bytes().any(|b| b < 0x20 || b == 0x7f) {
-        return Err(path_unsafe("out_dir contains control characters"));
-    }
-    let mut normalized = PathBuf::new();
-    for comp in out_dir.components() {
-        match comp {
-            Component::ParentDir => {
-                return Err(path_unsafe(format!(
-                    "out_dir {} must not contain '..'",
-                    out_dir.display()
-                )));
-            }
-            Component::CurDir => {
-                if normalized.as_os_str().is_empty() {
-                    normalized.push(comp);
-                }
-            }
-            other => normalized.push(other),
-        }
-    }
-    if normalized.as_os_str().is_empty() {
-        return Err(path_unsafe("out_dir resolved to an empty path"));
-    }
-    // Check every existing prefix with symlink_metadata (without trailing slashes).
-    let mut prefix = PathBuf::new();
-    for comp in normalized.components() {
-        prefix.push(comp);
-        if matches!(comp, Component::RootDir | Component::Prefix(_)) {
-            continue;
-        }
-        check_dir_not_symlink(&prefix)?;
-    }
-    Ok(normalized)
+    validate_output_dir(out_dir).map_err(|err| match err {
+        BridgeSupportError::InvalidPath(msg)
+        | BridgeSupportError::InvalidName(msg)
+        | BridgeSupportError::InvalidArgument(msg) => path_unsafe(msg),
+        BridgeSupportError::Io(msg) => AudioSpectralError::Io(msg),
+    })
 }
 
 fn check_dir_not_symlink(path: &Path) -> Result<(), AudioSpectralError> {
@@ -986,7 +944,10 @@ fn block_to_stereo_f64(block: &Block) -> Result<Vec<[f64; 2]>, AudioSpectralErro
 }
 
 fn stereo_f64_to_mono_f32(stereo: &[[f64; 2]]) -> Vec<f32> {
-    stereo.iter().map(|s| ((s[0] + s[1]) * 0.5) as f32).collect()
+    stereo
+        .iter()
+        .map(|s| ((s[0] + s[1]) * 0.5) as f32)
+        .collect()
 }
 
 fn run_dsp_chain(
@@ -1341,7 +1302,16 @@ fn analyze_bands(
             }
         }
         total_post_energy += post_energy;
-        raw.push((band, lo, hi, bin_count, pre_energy, post_energy, peak_bin, peak_mag));
+        raw.push((
+            band,
+            lo,
+            hi,
+            bin_count,
+            pre_energy,
+            post_energy,
+            peak_bin,
+            peak_mag,
+        ));
     }
 
     raw.into_iter()
@@ -1408,10 +1378,7 @@ fn evaluate_compliance(metrics: &SignalMetrics, policy: &CompliancePolicy) -> Co
         ));
     }
     if !policy.allow_clipped_samples && metrics.clipped_samples > 0 {
-        violations.push(format!(
-            "clipped_samples {} > 0",
-            metrics.clipped_samples
-        ));
+        violations.push(format!("clipped_samples {} > 0", metrics.clipped_samples));
     }
     ComplianceReport {
         passed: violations.is_empty(),
@@ -1445,40 +1412,6 @@ fn heat_color(t: f64) -> [u8; 4] {
     [255, 248, 224, 255]
 }
 
-fn set_px(rgba: &mut [u8], width: u32, height: u32, x: u32, y: u32, c: [u8; 4]) {
-    if x < width && y < height {
-        let idx = ((y as usize) * (width as usize) + (x as usize)) * 4;
-        rgba[idx..idx + 4].copy_from_slice(&c);
-    }
-}
-
-fn draw_line(rgba: &mut [u8], w: u32, h: u32, p0: (i32, i32), p1: (i32, i32), c: [u8; 4]) {
-    let (mut x, mut y) = p0;
-    let (x1, y1) = p1;
-    let dx = (x1 - x).abs();
-    let dy = -(y1 - y).abs();
-    let sx = if x < x1 { 1 } else { -1 };
-    let sy = if y < y1 { 1 } else { -1 };
-    let mut err = dx + dy;
-    loop {
-        if x >= 0 && y >= 0 {
-            set_px(rgba, w, h, x as u32, y as u32, c);
-        }
-        if x == x1 && y == y1 {
-            break;
-        }
-        let e2 = 2 * err;
-        if e2 >= dy {
-            err += dy;
-            x += sx;
-        }
-        if e2 <= dx {
-            err += dx;
-            y += sy;
-        }
-    }
-}
-
 fn render_spectrogram_png(
     pre: &StftData,
     post: &StftData,
@@ -1487,10 +1420,8 @@ fn render_spectrogram_png(
 ) -> Result<Vec<u8>, AudioSpectralError> {
     let w = PLOT_WIDTH;
     let h = PLOT_HEIGHT;
-    let mut rgba = vec![0u8; (w as usize) * (h as usize) * 4];
-    for px in rgba.as_chunks_mut::<4>().0 {
-        *px = [14, 16, 24, 255];
-    }
+    let mut canvas = PlotCanvas::new(w, h, [14, 16, 24, 255])
+        .map_err(|e| AudioSpectralError::PngEncode(e.to_string()))?;
 
     let plot_x0 = PLOT_MARGIN_X;
     let plot_x1 = w - PLOT_MARGIN_RIGHT;
@@ -1533,7 +1464,11 @@ fn render_spectrogram_png(
             let col_idx = ci.min(col_count - 1);
             let db = f64::from(post.spectrogram_cols[col_idx][bin]);
             let norm = (db - SPECTROGRAM_MIN_DB) / (SPECTROGRAM_MAX_DB - SPECTROGRAM_MIN_DB);
-            set_px(&mut rgba, w, h, plot_x0 + dx, spec_y0 + dy, heat_color(norm));
+            canvas.set_pixel(
+                (plot_x0 + dx) as i32,
+                (spec_y0 + dy) as i32,
+                heat_color(norm),
+            );
         }
     }
 
@@ -1545,7 +1480,7 @@ fn render_spectrogram_png(
             let y = spec_y0 + ((1.0 - fy) * (spec_h.saturating_sub(1)) as f64).round() as u32;
             for x in plot_x0..plot_x1 {
                 if x % 4 < 2 {
-                    set_px(&mut rgba, w, h, x, y, guide);
+                    canvas.set_pixel(x as i32, y as i32, guide);
                 }
             }
         }
@@ -1556,7 +1491,7 @@ fn render_spectrogram_png(
         let t = 1.0 - (dy as f64 / (spec_h.saturating_sub(1)).max(1) as f64);
         let c = heat_color(t);
         for x in 14..26 {
-            set_px(&mut rgba, w, h, x, spec_y0 + dy, c);
+            canvas.set_pixel(x, (spec_y0 + dy) as i32, c);
         }
     }
 
@@ -1567,7 +1502,7 @@ fn render_spectrogram_png(
 
     for y in curve_y0..curve_y1 {
         for x in plot_x0..plot_x1 {
-            set_px(&mut rgba, w, h, x, y, [18, 22, 34, 255]);
+            canvas.set_pixel(x as i32, y as i32, [18, 22, 34, 255]);
         }
     }
 
@@ -1576,7 +1511,7 @@ fn render_spectrogram_png(
         let t = (db_tick - SPECTROGRAM_MIN_DB) / (SPECTROGRAM_MAX_DB - SPECTROGRAM_MIN_DB);
         let y = curve_y0 + ((1.0 - t) * (curve_h.saturating_sub(1)) as f64).round() as u32;
         for x in plot_x0..plot_x1 {
-            set_px(&mut rgba, w, h, x, y, [38, 44, 62, 255]);
+            canvas.set_pixel(x as i32, y as i32, [38, 44, 62, 255]);
         }
     }
 
@@ -1586,14 +1521,15 @@ fn render_spectrogram_png(
             let x = freq_to_x(bf);
             for y in curve_y0..curve_y1 {
                 if y % 3 == 0 {
-                    set_px(&mut rgba, w, h, x, y, [72, 82, 108, 255]);
+                    canvas.set_pixel(x as i32, y as i32, [72, 82, 108, 255]);
                 }
             }
         }
     }
 
     let db_to_y = |db: f64| -> u32 {
-        let t = ((db - SPECTROGRAM_MIN_DB) / (SPECTROGRAM_MAX_DB - SPECTROGRAM_MIN_DB)).clamp(0.0, 1.0);
+        let t =
+            ((db - SPECTROGRAM_MIN_DB) / (SPECTROGRAM_MAX_DB - SPECTROGRAM_MIN_DB)).clamp(0.0, 1.0);
         curve_y0 + ((1.0 - t) * (curve_h.saturating_sub(1)) as f64).round() as u32
     };
 
@@ -1612,26 +1548,24 @@ fn render_spectrogram_png(
             let r = (36.0 + fill_t * 68.0) as u8;
             let g = (30.0 + fill_t * 48.0) as u8;
             let b = (22.0 + fill_t * 16.0) as u8;
-            set_px(&mut rgba, w, h, x, y, [r, g, b, 255]);
+            canvas.set_pixel(x as i32, y as i32, [r, g, b, 255]);
         }
 
         if let Some(py) = prev_pre_y {
-            draw_line(
-                &mut rgba,
-                w,
-                h,
-                ((x - 1) as i32, py as i32),
-                (x as i32, pre_y as i32),
+            canvas.draw_line(
+                (x - 1) as i32,
+                py as i32,
+                x as i32,
+                pre_y as i32,
                 [64, 196, 224, 255],
             );
         }
         if let Some(py) = prev_post_y {
-            draw_line(
-                &mut rgba,
-                w,
-                h,
-                ((x - 1) as i32, py as i32),
-                (x as i32, post_y as i32),
+            canvas.draw_line(
+                (x - 1) as i32,
+                py as i32,
+                x as i32,
+                post_y as i32,
                 [252, 192, 64, 255],
             );
         }
@@ -1641,17 +1575,68 @@ fn render_spectrogram_png(
 
     // Panel borders.
     let border = [110, 122, 148, 255];
-    draw_line(&mut rgba, w, h, (plot_x0 as i32, spec_y0 as i32), ((plot_x1 - 1) as i32, spec_y0 as i32), border);
-    draw_line(&mut rgba, w, h, (plot_x0 as i32, (spec_y1 - 1) as i32), ((plot_x1 - 1) as i32, (spec_y1 - 1) as i32), border);
-    draw_line(&mut rgba, w, h, (plot_x0 as i32, spec_y0 as i32), (plot_x0 as i32, (spec_y1 - 1) as i32), border);
-    draw_line(&mut rgba, w, h, ((plot_x1 - 1) as i32, spec_y0 as i32), ((plot_x1 - 1) as i32, (spec_y1 - 1) as i32), border);
+    canvas.draw_line(
+        plot_x0 as i32,
+        spec_y0 as i32,
+        (plot_x1 - 1) as i32,
+        spec_y0 as i32,
+        border,
+    );
+    canvas.draw_line(
+        plot_x0 as i32,
+        (spec_y1 - 1) as i32,
+        (plot_x1 - 1) as i32,
+        (spec_y1 - 1) as i32,
+        border,
+    );
+    canvas.draw_line(
+        plot_x0 as i32,
+        spec_y0 as i32,
+        plot_x0 as i32,
+        (spec_y1 - 1) as i32,
+        border,
+    );
+    canvas.draw_line(
+        (plot_x1 - 1) as i32,
+        spec_y0 as i32,
+        (plot_x1 - 1) as i32,
+        (spec_y1 - 1) as i32,
+        border,
+    );
 
-    draw_line(&mut rgba, w, h, (plot_x0 as i32, curve_y0 as i32), ((plot_x1 - 1) as i32, curve_y0 as i32), border);
-    draw_line(&mut rgba, w, h, (plot_x0 as i32, (curve_y1 - 1) as i32), ((plot_x1 - 1) as i32, (curve_y1 - 1) as i32), border);
-    draw_line(&mut rgba, w, h, (plot_x0 as i32, curve_y0 as i32), (plot_x0 as i32, (curve_y1 - 1) as i32), border);
-    draw_line(&mut rgba, w, h, ((plot_x1 - 1) as i32, curve_y0 as i32), ((plot_x1 - 1) as i32, (curve_y1 - 1) as i32), border);
+    canvas.draw_line(
+        plot_x0 as i32,
+        curve_y0 as i32,
+        (plot_x1 - 1) as i32,
+        curve_y0 as i32,
+        border,
+    );
+    canvas.draw_line(
+        plot_x0 as i32,
+        (curve_y1 - 1) as i32,
+        (plot_x1 - 1) as i32,
+        (curve_y1 - 1) as i32,
+        border,
+    );
+    canvas.draw_line(
+        plot_x0 as i32,
+        curve_y0 as i32,
+        plot_x0 as i32,
+        (curve_y1 - 1) as i32,
+        border,
+    );
+    canvas.draw_line(
+        (plot_x1 - 1) as i32,
+        curve_y0 as i32,
+        (plot_x1 - 1) as i32,
+        (curve_y1 - 1) as i32,
+        border,
+    );
 
-    mediaio::export_rgba_png_bytes(w, h, &rgba).map_err(AudioSpectralError::PngEncode)
+    canvas.to_png_bytes().map_err(|err| match err {
+        BridgeSupportError::Io(msg) => AudioSpectralError::PngEncode(msg),
+        other => AudioSpectralError::PngEncode(other.to_string()),
+    })
 }
 
 fn format_bands_csv(bands: &[SpectralBandReport]) -> String {
@@ -1743,7 +1728,7 @@ fn format_diagnostics_json(input: &DiagnosticsJsonInput<'_>) -> String {
         if i > 0 {
             j.push_str(", ");
         }
-        let _ = write!(j, "\"{}\"", json_escape(v));
+        let _ = write!(j, "\"{}\"", escape_json_str(v));
     }
     let _ = writeln!(j, "]");
     let _ = writeln!(j, "  }},");
@@ -1781,16 +1766,24 @@ fn format_diagnostics_json(input: &DiagnosticsJsonInput<'_>) -> String {
         jnum(input.spec.limiter.release_ms, 3),
         jnum(input.limiter_trim_db, 4),
     );
-    let _ = writeln!(j, "    \"pre_gain_db\": {}", jnum(input.spec.pre_gain_db, 3));
+    let _ = writeln!(
+        j,
+        "    \"pre_gain_db\": {}",
+        jnum(input.spec.pre_gain_db, 3)
+    );
     let _ = writeln!(j, "  }},");
-    let _ = writeln!(j, "  \"duration_secs\": {},", jnum(input.spec.duration_secs, 6));
+    let _ = writeln!(
+        j,
+        "  \"duration_secs\": {},",
+        jnum(input.spec.duration_secs, 6)
+    );
     let _ = writeln!(j, "  \"frames\": {},", input.frames);
     let _ = writeln!(j, "  \"metrics\": {{");
     let _ = writeln!(j, "    \"post\": {},", metrics_json(input.post));
     let _ = writeln!(j, "    \"pre\": {},", metrics_json(input.pre));
     let _ = writeln!(j, "    \"wav\": {}", metrics_json(input.wav));
     let _ = writeln!(j, "  }},");
-    let _ = writeln!(j, "  \"name\": \"{}\",", json_escape(&input.spec.name));
+    let _ = writeln!(j, "  \"name\": \"{}\",", escape_json_str(&input.spec.name));
     let _ = writeln!(j, "  \"sample_rate\": {},", input.spec.sample_rate);
     let _ = writeln!(j, "  \"schema\": \"{DIAGNOSTICS_SCHEMA}\",");
     let _ = writeln!(j, "  \"spectral\": {{");
@@ -1824,7 +1817,11 @@ fn format_diagnostics_json(input: &DiagnosticsJsonInput<'_>) -> String {
         "    \"bin_resolution_hz\": {},",
         jnum(input.spectral.bin_resolution_hz, 4)
     );
-    let _ = writeln!(j, "    \"centroid_hz\": {},", jnum(input.spectral.centroid_hz, 3));
+    let _ = writeln!(
+        j,
+        "    \"centroid_hz\": {},",
+        jnum(input.spectral.centroid_hz, 3)
+    );
     let _ = writeln!(j, "    \"fft_size\": {},", input.spectral.fft_size);
     let _ = writeln!(j, "    \"flatness\": {},", jnum(input.spectral.flatness, 6));
     let _ = writeln!(j, "    \"frame_count\": {},", input.spectral.frame_count);
@@ -2051,8 +2048,8 @@ pub fn run_audio_spectral_bridge(
     let pre_metrics = SignalMetrics::from_loudness(pre_loud);
 
     let (post_stereo, limiter_trim_db) = run_dsp_chain(spec, &pre_block)?;
-    let post_loud =
-        measure_stereo(&post_stereo, sr).map_err(|e| AudioSpectralError::Metering(e.to_string()))?;
+    let post_loud = measure_stereo(&post_stereo, sr)
+        .map_err(|e| AudioSpectralError::Metering(e.to_string()))?;
     let post_metrics = SignalMetrics::from_loudness(post_loud);
 
     // Encode PCM16 WAV and verify exact round-trip decode + re-measurement.
@@ -2236,8 +2233,9 @@ pub fn run_audio_spectral_bridge(
             (json_id, csv_id),
             (json_id, png_id),
         ] {
-            db.add_dependency(from, to)
-                .map_err(|e| AudioSpectralError::AssetDb(format!("link {from:?} -> {to:?}: {e}")))?;
+            db.add_dependency(from, to).map_err(|e| {
+                AudioSpectralError::AssetDb(format!("link {from:?} -> {to:?}: {e}"))
+            })?;
         }
         Ok(())
     })();
@@ -2304,10 +2302,16 @@ mod tests {
             "", "..", "a/b", "a\\b", ".hidden", "trail.", "a..b", "CON", "nul.wav", "lpt9", "café",
             "bad name", "x\0y", "x\ny",
         ] {
-            assert!(validate_path_name("name", bad).is_err(), "{bad:?} should fail");
+            assert!(
+                validate_path_name("name", bad).is_err(),
+                "{bad:?} should fail"
+            );
         }
         for good in ["master_v1", "test-run.01", "console", "A0"] {
-            assert!(validate_path_name("name", good).is_ok(), "{good:?} should pass");
+            assert!(
+                validate_path_name("name", good).is_ok(),
+                "{good:?} should pass"
+            );
         }
         assert!(validate_path_name("name", &"a".repeat(MAX_NAME_LEN + 1)).is_err());
     }
@@ -2345,7 +2349,7 @@ mod tests {
         assert_eq!(jnum(-0.0001, 3), "0.000");
         assert_eq!(jnum(f64::NAN, 3), "null");
         assert_eq!(jnum(f64::NEG_INFINITY, 3), "null");
-        assert_eq!(json_escape("a\"b\\c\n"), "a\\\"b\\\\c\\n");
+        assert_eq!(escape_json_str("a\"b\\c\n"), "a\\\"b\\\\c\\n");
     }
 
     #[test]

@@ -31,14 +31,14 @@
 //! is in place; any failure leaves both the database and the output directory
 //! untouched.
 //!
-//! This module only uses public workspace APIs so it can be compiled
-//! standalone through `#[path]` from the integration test until it is
-//! registered in the crate.
+//! Uses `crate::bridge_support` for shared JSON string quoting.
 
 use std::collections::BTreeMap;
 use std::fmt;
 use std::fmt::Write as _;
 use std::path::{Component, Path, PathBuf};
+
+use crate::bridge_support::json_quoted;
 
 use asset_db::{AssetDb, AssetId, AssetKind, sha256_hex};
 use brep_kernel::brep::{SketchPlaneFrame, Solid};
@@ -1244,26 +1244,6 @@ fn fixed(v: f64) -> String {
     }
 }
 
-fn json_str(s: &str) -> String {
-    let mut o = String::with_capacity(s.len() + 2);
-    o.push('"');
-    for ch in s.chars() {
-        match ch {
-            '"' => o.push_str("\\\""),
-            '\\' => o.push_str("\\\\"),
-            '\n' => o.push_str("\\n"),
-            '\r' => o.push_str("\\r"),
-            '\t' => o.push_str("\\t"),
-            c if (c as u32) < 0x20 => {
-                let _ = write!(o, "\\u{:04x}", c as u32);
-            }
-            c => o.push(c),
-        }
-    }
-    o.push('"');
-    o
-}
-
 fn vec_json(v: &[f64]) -> String {
     let parts: Vec<String> = v.iter().map(|&x| fixed(x)).collect();
     format!("[{}]", parts.join(", "))
@@ -1303,9 +1283,9 @@ fn elevation_json(
         TerrainSource::Explicit { .. } => "{\"kind\": \"explicit\"}".to_string(),
     };
     let mut o = String::from("{\n");
-    let _ = writeln!(o, "  \"schema\": {},", json_str(MANIFEST_SCHEMA));
+    let _ = writeln!(o, "  \"schema\": {},", json_quoted(MANIFEST_SCHEMA));
     let _ = writeln!(o, "  \"kind\": \"elevation_summary\",");
-    let _ = writeln!(o, "  \"name\": {},", json_str(&spec.name));
+    let _ = writeln!(o, "  \"name\": {},", json_quoted(&spec.name));
     let _ = writeln!(o, "  \"source\": {source},");
     let _ = writeln!(
         o,
@@ -1315,7 +1295,7 @@ fn elevation_json(
         fixed(e.cellsize_m),
         fixed(e.xllcorner_m),
         fixed(e.yllcorner_m),
-        json_str(&e.dem_ascii_sha256)
+        json_quoted(&e.dem_ascii_sha256)
     );
     let _ = writeln!(
         o,
@@ -1377,9 +1357,9 @@ fn toolpath_json(
     gcode_sha: &str,
 ) -> String {
     let mut o = String::from("{\n");
-    let _ = writeln!(o, "  \"schema\": {},", json_str(MANIFEST_SCHEMA));
+    let _ = writeln!(o, "  \"schema\": {},", json_quoted(MANIFEST_SCHEMA));
     let _ = writeln!(o, "  \"kind\": \"toolpath_summary\",");
-    let _ = writeln!(o, "  \"name\": {},", json_str(&spec.name));
+    let _ = writeln!(o, "  \"name\": {},", json_quoted(&spec.name));
     let _ = writeln!(
         o,
         "  \"tool\": {{\"profile\": \"ball_nose\", \"diameter_mm\": {}, \"spindle_rpm\": {}, \"feed_mm_min\": {}}},",
@@ -1390,7 +1370,7 @@ fn toolpath_json(
     let _ = writeln!(
         o,
         "  \"operation\": {{\"type\": \"surface_3axis\", \"strategy\": {}, \"scallop_height_mm\": {}, \"tolerance_mm\": {}, \"safe_z_mm\": {}}},",
-        json_str(strategy_str(spec.strategy)),
+        json_quoted(strategy_str(spec.strategy)),
         fixed(spec.scallop_height_mm),
         fixed(spec.tolerance_mm),
         fixed(t.safe_z_mm)
@@ -1398,8 +1378,8 @@ fn toolpath_json(
     let _ = writeln!(
         o,
         "  \"gcode\": {{\"file\": {}, \"sha256\": {}, \"lines\": {}}},",
-        json_str(gcode_file),
-        json_str(gcode_sha),
+        json_quoted(gcode_file),
+        json_quoted(gcode_sha),
         t.gcode_lines
     );
     let _ = writeln!(
@@ -1437,22 +1417,22 @@ fn manifest_json(
         .map(|(role, file, kind, bytes)| {
             format!(
                 "{{\"role\": {}, \"file\": {}, \"kind\": {}, \"bytes\": {}, \"sha256\": {}}}",
-                json_str(role),
-                json_str(file),
-                json_str(kind.as_str()),
+                json_quoted(role),
+                json_quoted(file),
+                json_quoted(kind.as_str()),
                 bytes.len(),
-                json_str(&sha256_hex(bytes))
+                json_quoted(&sha256_hex(bytes))
             )
         })
         .collect();
     let mut o = String::from("{\n");
-    let _ = writeln!(o, "  \"schema\": {},", json_str(MANIFEST_SCHEMA));
+    let _ = writeln!(o, "  \"schema\": {},", json_quoted(MANIFEST_SCHEMA));
     let _ = writeln!(o, "  \"kind\": \"manifest\",");
-    let _ = writeln!(o, "  \"name\": {},", json_str(&spec.name));
+    let _ = writeln!(o, "  \"name\": {},", json_quoted(&spec.name));
     let _ = writeln!(
         o,
         "  \"uri_prefix\": {},",
-        json_str(&bridge_uri_prefix(&spec.name))
+        json_quoted(&bridge_uri_prefix(&spec.name))
     );
     let _ = writeln!(o, "  \"artifacts\": [\n    {}\n  ]", rows.join(",\n    "));
     o.push_str("}\n");
