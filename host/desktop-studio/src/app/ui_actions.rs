@@ -6,6 +6,7 @@ use std::path::Path;
 use editor_shell::hotkey::Chord;
 
 use crate::app::exports::write_scratch_text;
+use crate::background_actions::BackgroundAction;
 use crate::cad_workspace::OcctBrepPreset;
 use crate::command_palette::PaletteOutcome;
 use crate::daw_workspace::DawAction;
@@ -774,11 +775,7 @@ impl DesktopStudioApp {
             ModeUiAction::GeoCycleBiome => {
                 let _ = self.cycle_biome();
             }
-            ModeUiAction::GeoPackageGame => {
-                let summary = self
-                    .export_portable_game_package(&resolve_scratch_file("studio_game_pkg"), None)?;
-                self.mode_status = summary;
-            }
+            ModeUiAction::GeoPackageGame => self.package_game_from_ui()?,
             ModeUiAction::GeoImportRealDem => {
                 let cfg = geo_real_import::default_fixture_config_auto().ok_or_else(|| {
                     "no real GeoTIFF fixture found in domains/geo/gis-core/test_data".to_string()
@@ -1387,11 +1384,7 @@ impl DesktopStudioApp {
                 let _ = write_scratch_text("media-master.edl", &edl)?;
                 self.mode_status = format!("EDL {} ({}B)", uri, edl.len());
             }
-            ModeUiAction::MediaExportMp4 => {
-                let mp4_path = resolve_scratch_file("reel_master.mp4");
-                let bytes = self.export_media_mp4(&mp4_path, 30)?;
-                self.mode_status = format!("MP4 exported ({bytes}B)");
-            }
+            ModeUiAction::MediaExportMp4 => self.export_mp4_from_ui()?,
             ModeUiAction::EdaBoard(action) => self.eda_board_action(action)?,
             // A board opened from a file starts a new history.
             ModeUiAction::EdaProject(command) if command.starts_with("eda_route") => {
@@ -1460,19 +1453,7 @@ impl DesktopStudioApp {
                     };
                 }
             }
-            ModeUiAction::SimCheckMesh => {
-                self.workspace.switch_mode(StudioMode::Sim);
-                let res = capability_pipeline::check_fem_mesh(
-                    &mut self.workspace.interactive.sim,
-                    &mut self.workspace.context.doc,
-                )?;
-                self.workspace.context.selected_uri = Some(res.asset_uri);
-                let check = res.refinement.ok_or("missing mesh comparison")?;
-                self.mode_status = match (check.peak_change_pct, check.rms_change_pct) {
-                    (Some(p), Some(r)) => format!("2X MESH PEAK {p:+.1}% RMS {r:+.1}%"),
-                    _ => "2X MESH ZERO LOAD".into(),
-                };
-            }
+            ModeUiAction::SimCheckMesh => self.solve_beam_from_ui(true)?,
             ModeUiAction::SimAdjustLoad(delta) => {
                 self.edit_simulation(SimEdit::AdjustLoad(delta))?;
                 self.mode_status =
@@ -1483,18 +1464,7 @@ impl DesktopStudioApp {
                 self.mode_status =
                     format!("E: {:.0} GPa", self.workspace.interactive.sim.stiffness_gpa);
             }
-            ModeUiAction::SimSolveAndPublish => {
-                self.workspace.switch_mode(StudioMode::Sim);
-                let res = capability_pipeline::execute_real_fem_solve(
-                    &mut self.workspace.interactive.sim,
-                    &mut self.workspace.context.doc,
-                )?;
-                self.workspace.context.selected_uri = Some(res.asset_uri.clone());
-                self.mode_status = format!(
-                    "FEM 3D {} (d={:.2}mm, {} tets)",
-                    res.asset_uri, self.workspace.interactive.sim.max_deflection_mm, res.tet_count
-                );
-            }
+            ModeUiAction::SimSolveAndPublish => self.solve_beam_from_ui(false)?,
         }
         Ok(())
     }
@@ -1573,6 +1543,11 @@ impl DesktopStudioApp {
                 ) =>
             {
                 self.mode_status = message;
+                Ok(())
+            }
+            // The same words as when the background job fails.
+            Err(message) if let Some(background) = background_action_for(action) => {
+                self.show_ui_error(&format!("{} failed", background.label()), &message);
                 Ok(())
             }
             Err(message) if action == ModeUiAction::DevSaveFile => {
@@ -1699,6 +1674,16 @@ impl DesktopStudioApp {
             Ok(false)
         }
     }
+}
+
+/// The background job that a button starts.
+const fn background_action_for(action: ModeUiAction) -> Option<BackgroundAction> {
+    Some(match action {
+        ModeUiAction::MediaExportMp4 => BackgroundAction::ExportMp4,
+        ModeUiAction::GeoPackageGame => BackgroundAction::PackageGame,
+        ModeUiAction::SimSolveAndPublish | ModeUiAction::SimCheckMesh => BackgroundAction::SolveFem,
+        _ => return None,
+    })
 }
 
 /// `prefix1`, `prefix2` and so on, whichever is not taken yet.
