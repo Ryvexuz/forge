@@ -7,7 +7,9 @@
 
 use std::path::Path;
 
-use crate::{ProceduralTextureGraph, StudioSessionData};
+use crate::{
+    DesktopStudioApp, ProceduralTextureGraph, StudioSessionData, material_graph::MATH_GRAPH_DOC,
+};
 use asset_db::sha256_hex;
 use nodegraph::document::GraphDocument;
 
@@ -25,6 +27,57 @@ const MAX_PROJECT_BYTES: usize = MAX_SAVED_BYTES + MAX_DRAFT_BYTES + 128;
 const MAX_DOCS: usize = 64;
 const MAX_DOCS_BYTES: usize = 8 << 20;
 const MAX_FILE_BYTES: usize = MAX_PROJECT_BYTES + MAX_DOCS_BYTES + MAX_DOCS * 96 + 256;
+
+impl DesktopStudioApp {
+    /// A Math graph is staged only by math_graph_save. Comparing canonical text
+    /// also makes editing a value back to its staged value clean again.
+    pub(crate) fn has_pending_math_graph(&self) -> bool {
+        self.math_graph.as_ref().is_some_and(|graph| {
+            graph.node_count() != 0
+                && !graph
+                    .to_text()
+                    .is_ok_and(|text| self.project_doc(MATH_GRAPH_DOC).as_ref() == Some(&text))
+        })
+    }
+
+    pub(crate) fn check_math_replacement(&self) -> Result<(), String> {
+        if self.has_pending_math_graph() {
+            return Err(
+                "Unsaved Math graph. Use math_graph_save or graph_abort kind=math first.".into(),
+            );
+        }
+        Ok(())
+    }
+
+    /// Preserve a valid unstaged Math graph in a recovery copy without changing
+    /// the project document or marking the working graph as saved.
+    pub(crate) fn capture_graph_recovery(
+        &self,
+        data: &mut StudioSessionData,
+        project: &Path,
+    ) -> Result<(), String> {
+        if self.needs_material_library() {
+            self.check_material_library_at(project.parent().ok_or("Missing recovery folder")?)?;
+        }
+        if let Some(graph) = &self.math_graph
+            && self.has_pending_math_graph()
+        {
+            graph
+                .validate()
+                .map_err(|e| format!("Cannot recover incomplete Math graph: {e}"))?;
+            let text = graph.to_text().map_err(|e| e.to_string())?;
+            data.set_studio_doc(MATH_GRAPH_DOC, text)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn check_graph_replacement(&self) -> Result<(), String> {
+        if self.graph_draft.is_some() {
+            return Err("assign or abort the graph draft before loading".into());
+        }
+        self.check_math_replacement()
+    }
+}
 
 /// Validates a serialized material-graph draft against the host bounds and
 /// linked `.bsg` library rules in `library_dir`. Fails closed on any error.

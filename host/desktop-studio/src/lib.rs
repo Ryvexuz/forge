@@ -329,9 +329,8 @@ pub struct DesktopStudioApp {
     /// Scalar `math.*` graph edited with the `math_graph_*` verbs (saved as the
     /// `math_graph` project document).
     math_graph: Option<graph_kinds_host::MathGraph>,
-    /// Linked-group versions recorded by `graph_linked_scan`, compared by
-    /// `graph_linked_stale`.
-    linked_baseline: Option<nodegraph::linked::LinkedInstanceIndex>,
+    /// Resolved linked groups and the revision inspected by `graph_linked_scan`.
+    linked_baseline: Option<material_graph::LinkedBaseline>,
     material_panel: material_panel::Panel,
     /// Asset-generation panel controller and the provider profiles saved with the project.
     asset_gen: asset_gen::studio::AssetGenHost,

@@ -123,7 +123,8 @@ impl Recovery {
         // Use the same live document capture as Save, including pending
         // drafts, without adopting the result as a saved project or model.
         let capture = app.capture_project_for_save()?;
-        let data = capture.data;
+        let mut data = capture.data;
+        app.capture_graph_recovery(&mut data, &self.project)?;
         // The rest of the project is still worth a recovery copy.
         let omitted = capture.omitted_mesh;
         if omitted != self.omitted_mesh {

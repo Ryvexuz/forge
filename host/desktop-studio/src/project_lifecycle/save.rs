@@ -33,6 +33,7 @@ impl DesktopStudioApp {
     }
 
     pub(crate) fn project_destination(&self, path: &Path) -> Result<ProjectPath, String> {
+        self.check_math_replacement()?;
         let project = ProjectPath::for_save(path, self.needs_material_library())?;
         self.check_material_library_at(project.key().parent().ok_or("Missing project folder")?)?;
         Ok(project)

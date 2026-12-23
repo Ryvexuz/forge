@@ -1280,9 +1280,9 @@ pub const VERBS: &[VerbSpec] = &[
     ),
     verb(
         "graph_abort",
-        "graph_abort",
-        &[],
-        "Discard the graph draft",
+        "graph_abort [kind=math]",
+        &[Value],
+        "Discard the Image draft, or only the open Math graph with kind=math",
         VerbArea::MaterialGraph,
         MutateDocument,
     ),
