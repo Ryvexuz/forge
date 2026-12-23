@@ -20,6 +20,7 @@
 //! ([`crate::agent_studio_tools`]) drive one studio session. Their scopes come from the script
 //! verb registry, a verb that is not registered is denied, and a workflow is authorized step
 //! by step before the first step runs. Verbs that are not read-only cost one command each.
+//! The `help` verb lists only the verbs this session's grant, `--deny` and `--out` let it run.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, Read, Write};
@@ -38,7 +39,7 @@ use crate::agent_model_bridge::{self, AgentModelBridge};
 use crate::agent_studio_tools::{self, StudioCall, StudioError, StudioTools};
 use crate::capability_pipeline::CapabilityPipeline;
 use crate::habit_editor::brief;
-use crate::verb_registry::VerbSpec;
+use crate::verb_registry::{PermissionScope as VerbScope, VerbSpec};
 
 /// JSON-RPC server error: the call was refused by scope or deny-list policy.
 pub const POLICY_DENIED: i64 = -32001;
@@ -136,6 +137,46 @@ enum Refusal {
     Tool(String),
     /// A bridged tool failed with a structured error payload.
     ToolJson(JsonValue),
+}
+
+impl AgentGrant {
+    /// The deny-list and scope check behind every tool.
+    fn permit(&self, names: &[&str], scope: PermissionScope) -> Result<(), Refusal> {
+        if let Some(name) = names
+            .iter()
+            .find(|n| self.budget.denied_commands.contains(**n))
+        {
+            return Err(denied(format!("'{name}' is denied by policy")));
+        }
+        if !self.scopes.contains(&scope) {
+            return Err(denied(format!(
+                "scope '{}' is not granted (start with --grant {})",
+                scope.as_str(),
+                scope.as_str()
+            )));
+        }
+        Ok(())
+    }
+
+    /// Whether a session with this grant could run `spec`: what `help` may show. The budget
+    /// is not counted, since it changes as the session runs.
+    fn may_run(&self, spec: &VerbSpec) -> bool {
+        let reachable = match spec.permission_scope {
+            // A path argument is confined to --out, whatever the verb's scope.
+            VerbScope::ReadOnly => {
+                self.out_dir.is_some() || !agent_studio_tools::has_path_argument(spec)
+            }
+            // Without --out every other verb is refused. Of the verbs that run other verbs,
+            // a tool reaches only `workflow_run`.
+            VerbScope::RunWorkflow => self.out_dir.is_some() && spec.name == "workflow_run",
+            _ => self.out_dir.is_some(),
+        };
+        let names = agent_studio_tools::policy_names(spec);
+        reachable
+            && self
+                .permit(&names, agent_studio_tools::required_scope(spec))
+                .is_ok()
+    }
 }
 
 fn denied(message: impl Into<String>) -> Refusal {
@@ -527,19 +568,7 @@ impl AgentStdioServer {
         scope: PermissionScope,
         cost: usize,
     ) -> Result<(), Refusal> {
-        if let Some(name) = names
-            .iter()
-            .find(|n| self.grant.budget.denied_commands.contains(**n))
-        {
-            return Err(denied(format!("'{name}' is denied by policy")));
-        }
-        if !self.grant.scopes.contains(&scope) {
-            return Err(denied(format!(
-                "scope '{}' is not granted (start with --grant {})",
-                scope.as_str(),
-                scope.as_str()
-            )));
-        }
+        self.grant.permit(names, scope)?;
         if cost > self.remaining() {
             return Err(Refusal::Rpc(
                 BUDGET_EXCEEDED,
@@ -749,7 +778,8 @@ impl AgentStdioServer {
         for spec in plan.specs() {
             self.authorize_verb(name, spec, plan.cost())?;
         }
-        let (charged, result) = self.studio.run(&plan);
+        let grant = &self.grant;
+        let (charged, result) = self.studio.run(&plan, &|spec| grant.may_run(spec));
         self.commands_used += charged;
         Ok(result?)
     }
@@ -797,6 +827,20 @@ impl AgentStdioServer {
         })
     }
 
+    /// How to find script verbs, or null when `--deny` blocks the way.
+    fn verb_help(&self) -> JsonValue {
+        let tool = agent_studio_tools::TOOL_RUN_VERB;
+        match self
+            .grant
+            .permit(&[tool, "help"], PermissionScope::ReadOnly)
+        {
+            Ok(()) => JsonValue::String(format!(
+                "{tool} verb=help lists the verbs this session may run; args=[area|verb] narrows it"
+            )),
+            Err(_) => JsonValue::Null,
+        }
+    }
+
     fn capabilities_report(&self) -> JsonValue {
         let registry = self.pipeline.provider_registry();
         let capabilities = self
@@ -824,6 +868,7 @@ impl AgentStdioServer {
             .collect::<BTreeMap<_, _>>();
         json_obj(vec![
             ("capabilities", JsonValue::Object(capabilities)),
+            ("verb_help", self.verb_help()),
             (
                 "granted_scopes",
                 JsonValue::Array(
