@@ -9,9 +9,6 @@
 //! `mediaio::export_rgba_png_bytes`) artifacts using atomic writes with
 //! rollback on failure, and registers all artifacts with dependency edges in
 //! `asset_db::AssetDb`.
-//!
-//! This module is self-contained (zero `crate::` imports) so it compiles both
-//! standalone and when registered in `desktop-studio/src/lib.rs`.
 
 use std::collections::BTreeMap;
 use std::fmt::{self, Write as _};
@@ -19,6 +16,8 @@ use std::fs::{self, OpenOptions};
 use std::io::Write as _;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+
+use crate::bridge_support::escape_json_str;
 
 use asset_db::{AssetDb, AssetId, AssetKind, sha256_hex};
 use matrix_lang::{MAX_ELEMENTS, MAX_INPUT_NAME_BYTES, Matrix, Notebook, eval, render_svg_line_plot};
@@ -1164,24 +1163,6 @@ fn fmt_json_opt_f64(v: Option<f64>) -> String {
     }
 }
 
-fn json_escape(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    for ch in input.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if c.is_control() => {
-                let _ = write!(out, "\\u{:04x}", c as u32);
-            }
-            c => out.push(c),
-        }
-    }
-    out
-}
-
 fn build_csv(spec: &SimMatrixSweepSpec, steps: &[SweepStepResult]) -> String {
     let mut csv = String::from(
         "step_index,param_name,param_value,output_summary,output_rows,output_cols,output_min,output_max,output_mean,output_norm,residual\n",
@@ -1222,21 +1203,21 @@ fn build_report_json(
     let _ = writeln!(
         o,
         "  \"study_name\": \"{}\",",
-        json_escape(&spec.study_name)
+        escape_json_str(&spec.study_name)
     );
     let _ = writeln!(
         o,
         "  \"param_name\": \"{}\",",
-        json_escape(&spec.param_name)
+        escape_json_str(&spec.param_name)
     );
     let _ = writeln!(
         o,
         "  \"output_var\": \"{}\",",
-        json_escape(&spec.output_var)
+        escape_json_str(&spec.output_var)
     );
     match &spec.residual_var {
         Some(rv) => {
-            let _ = writeln!(o, "  \"residual_var\": \"{}\",", json_escape(rv));
+            let _ = writeln!(o, "  \"residual_var\": \"{}\",", escape_json_str(rv));
         }
         None => {
             let _ = writeln!(o, "  \"residual_var\": null,");
@@ -1297,7 +1278,7 @@ fn build_report_json(
     }
     match &convergence.gci_error {
         Some(err) => {
-            let _ = writeln!(o, "    \"gci_error\": \"{}\",", json_escape(err));
+            let _ = writeln!(o, "    \"gci_error\": \"{}\",", escape_json_str(err));
         }
         None => {
             let _ = writeln!(o, "    \"gci_error\": null,");
@@ -1313,11 +1294,11 @@ fn build_report_json(
         let _ = writeln!(
             o,
             "      {{\"name\": \"{}\", \"passed\": {}, \"actual\": {}, \"limit\": {}, \"detail\": \"{}\"}}{comma}",
-            json_escape(&chk.name),
+            escape_json_str(&chk.name),
             chk.passed,
             fmt_json_opt_f64(chk.actual),
             fmt_json_opt_f64(chk.limit),
-            json_escape(&chk.detail)
+            escape_json_str(&chk.detail)
         );
     }
     let _ = writeln!(o, "    ]");

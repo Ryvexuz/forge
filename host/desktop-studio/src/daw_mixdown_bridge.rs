@@ -40,6 +40,8 @@ use std::fmt::Write as _;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
+use crate::bridge_support::json_quoted;
+
 use asset_db::{AssetDb, AssetId, AssetKind, sha256_hex};
 use audio_dsp::block::Block;
 use audio_dsp::dynamics::{Compressor, Detector, DynamicsParams, Limiter};
@@ -1612,26 +1614,6 @@ fn opt_fixed(v: Option<f64>) -> String {
     v.map_or_else(|| "null".to_string(), fixed)
 }
 
-fn json_str(s: &str) -> String {
-    let mut o = String::with_capacity(s.len() + 2);
-    o.push('"');
-    for ch in s.chars() {
-        match ch {
-            '"' => o.push_str("\\\""),
-            '\\' => o.push_str("\\\\"),
-            '\n' => o.push_str("\\n"),
-            '\r' => o.push_str("\\r"),
-            '\t' => o.push_str("\\t"),
-            c if (c as u32) < 0x20 => {
-                let _ = write!(o, "\\u{:04x}", c as u32);
-            }
-            c => o.push(c),
-        }
-    }
-    o.push('"');
-    o
-}
-
 #[allow(clippy::too_many_arguments)]
 fn format_delivery_report_json(
     spec: &DawMixdownSpec,
@@ -1648,23 +1630,23 @@ fn format_delivery_report_json(
     stems: &[StemMixdownSummary],
 ) -> String {
     let mut o = String::from("{\n");
-    let _ = writeln!(o, "  \"schema\": {},", json_str(REPORT_SCHEMA));
-    let _ = writeln!(o, "  \"name\": {},", json_str(&spec.name));
+    let _ = writeln!(o, "  \"schema\": {},", json_quoted(REPORT_SCHEMA));
+    let _ = writeln!(o, "  \"name\": {},", json_quoted(&spec.name));
     let _ = writeln!(
         o,
         "  \"timeline\": {{\"fps\": {}, \"timecode\": {}, \"drop_frame\": {}, \"program_frames\": {}, \"duration_tc\": {}, \"duration_secs\": {}, \"audio_tracks\": {nle_audio_tracks}, \"clip_count\": {nle_clip_count}, \"integrity_clean\": true}},",
         spec.fps,
-        json_str(&format!("{}fps", rate.nominal_fps())),
+        json_quoted(&format!("{}fps", rate.nominal_fps())),
         rate.is_drop_frame(),
         spec.program_frames,
-        json_str(duration_tc),
+        json_quoted(duration_tc),
         fixed(duration_secs),
     );
     let _ = writeln!(
         o,
         "  \"master\": {{\"file\": {}, \"sha256\": {}, \"bytes\": {master_wav_bytes}, \"sample_rate\": {}, \"channels\": 2, \"bits\": 16, \"frames\": {total_audio_frames}, \"bpm\": {}, \"target_lufs\": {}, \"max_true_peak_dbtp\": {}, \"source_integrated_lufs\": {}, \"source_true_peak_dbtp\": {}, \"applied_gain_db\": {}, \"limiter_max_gr_db\": {}, \"peak_limited\": {}, \"integrated_lufs\": {}, \"true_peak_dbtp\": {}, \"sample_peak_dbfs\": {}, \"rms_dbfs\": {}, \"crest_factor_db\": {}, \"loudness_range_lu\": {}, \"daw_integrated_lufs\": {}, \"daw_true_peak_dbtp\": {}, \"clipped_samples\": {}}},",
-        json_str(master_wav_file),
-        json_str(master_wav_sha256),
+        json_quoted(master_wav_file),
+        json_quoted(master_wav_sha256),
         spec.sample_rate,
         fixed(spec.bpm),
         fixed(spec.target_lufs),
@@ -1689,13 +1671,13 @@ fn format_delivery_report_json(
         .map(|s| {
             format!(
                 "{{\"name\": {}, \"track\": {}, \"clip_id\": {}, \"start_frame\": {}, \"duration_frames\": {}, \"start_tc\": {}, \"end_tc\": {}, \"sample_frames\": {}, \"mute\": {}, \"pan\": {}, \"gain_db\": {}, \"eq_band_count\": {}, \"compressed\": {}, \"aux_send_gain\": {}, \"integrated_lufs\": {}, \"true_peak_dbtp\": {}, \"sample_peak_dbfs\": {}, \"wav_file\": {}, \"wav_sha256\": {}, \"wav_bytes\": {}}}",
-                json_str(&s.name),
-                json_str(&s.track),
+                json_quoted(&s.name),
+                json_quoted(&s.track),
                 s.clip_id,
                 s.start_frame,
                 s.duration_frames,
-                json_str(&s.start_tc),
-                json_str(&s.end_tc),
+                json_quoted(&s.start_tc),
+                json_quoted(&s.end_tc),
                 s.sample_frames,
                 s.mute,
                 fixed(s.pan),
@@ -1706,8 +1688,8 @@ fn format_delivery_report_json(
                 opt_fixed(s.integrated_lufs),
                 opt_fixed(s.true_peak_dbtp),
                 opt_fixed(s.sample_peak_dbfs),
-                json_str(&s.wav_file),
-                json_str(&s.wav_sha256),
+                json_quoted(&s.wav_file),
+                json_quoted(&s.wav_sha256),
                 s.wav_bytes,
             )
         })
@@ -1727,22 +1709,22 @@ struct PendingArtifact {
 
 fn format_manifest_json(name: &str, prefix: &str, entries: &[PendingArtifact]) -> String {
     let mut o = String::from("{\n");
-    let _ = writeln!(o, "  \"schema\": {},", json_str(MANIFEST_SCHEMA));
-    let _ = writeln!(o, "  \"name\": {},", json_str(name));
-    let _ = writeln!(o, "  \"uri_prefix\": {},", json_str(prefix));
+    let _ = writeln!(o, "  \"schema\": {},", json_quoted(MANIFEST_SCHEMA));
+    let _ = writeln!(o, "  \"name\": {},", json_quoted(name));
+    let _ = writeln!(o, "  \"uri_prefix\": {},", json_quoted(prefix));
     let rows: Vec<String> = entries
         .iter()
         .map(|e| {
-            let deps: Vec<String> = e.dependencies.iter().map(|d| json_str(d)).collect();
+            let deps: Vec<String> = e.dependencies.iter().map(|d| json_quoted(d)).collect();
             let uri = format!("{prefix}/{}", e.file);
             format!(
                 "{{\"role\": {}, \"file\": {}, \"uri\": {}, \"kind\": {}, \"bytes\": {}, \"sha256\": {}, \"dependencies\": [{}]}}",
-                json_str(&e.role),
-                json_str(&e.file),
-                json_str(&uri),
-                json_str(e.kind.as_str()),
+                json_quoted(&e.role),
+                json_quoted(&e.file),
+                json_quoted(&uri),
+                json_quoted(e.kind.as_str()),
                 e.bytes.len(),
-                json_str(&sha256_hex(&e.bytes)),
+                json_quoted(&sha256_hex(&e.bytes)),
                 deps.join(", "),
             )
         })
