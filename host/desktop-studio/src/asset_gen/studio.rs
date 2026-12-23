@@ -27,7 +27,9 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use agent_api::asset_gen::config::AssetGenConfig;
-use agent_api::asset_gen::{AssetGenArtifactKind, AssetGenJobId, AssetGenRegistry};
+use agent_api::asset_gen::{
+    AssetGenArtifactKind, AssetGenJobId, AssetGenRegistry, OFFLINE_PROVIDER_ID,
+};
 use asset_db::AssetKind;
 use foundation::json::{JsonValue, parse_json, to_json_compact};
 use foundation::sha256::sha256_hex;
@@ -141,10 +143,12 @@ impl DesktopStudioApp {
 
     /// Phase 2 of a project load: install validated profiles. Infallible.
     pub(crate) fn install_asset_gen_profiles(&mut self, prepared: PreparedAssetGenProfiles) {
-        self.asset_gen
-            .controller
-            .replace_registry(prepared.registry);
-        self.asset_gen.profiles = prepared.profiles;
+        // Even an in-place reload of the same path starts a new project session.
+        // Discard the old prompt and source images as well as its jobs and imports.
+        self.asset_gen = AssetGenHost {
+            controller: AssetGenStudioController::from_profiles(prepared.registry),
+            profiles: prepared.profiles,
+        };
     }
 
     /// Applies `profiles` to the panel and stages them as the project's provider document.
@@ -152,14 +156,54 @@ impl DesktopStudioApp {
         &mut self,
         profiles: AssetGenProfileStore,
     ) -> Result<(), String> {
-        let (key, payload) = profiles.to_studio_doc();
         let registry = profiles
             .build_controller_registry()
             .map_err(|e| e.to_string())?;
-        self.set_project_doc(&key, payload)?;
-        self.asset_gen.controller.replace_registry(registry);
+        self.update_asset_gen_profiles(profiles, |controller, _| {
+            controller.replace_registry(registry);
+            Ok(())
+        })
+    }
+
+    /// Stage the document before changing the live selection or publishing a sidecar.
+    /// Only the controller is available to the operation, so the prior document is
+    /// guaranteed to fit if we need to put it back.
+    fn update_asset_gen_profiles(
+        &mut self,
+        profiles: AssetGenProfileStore,
+        apply: impl FnOnce(&mut AssetGenStudioController, &AssetGenProfileStore) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let key = PROFILES_STUDIO_DOC_KEY;
+        let payload = profiles.to_json_canonical().map_err(|e| e.to_string())?;
+        let previous = self.project_doc(key);
+        self.set_project_doc(key, payload)?;
+        if let Err(error) = apply(&mut self.asset_gen.controller, &profiles) {
+            if let Some(previous) = previous {
+                self.set_project_doc(key, previous)?;
+            } else {
+                let _ = self.remove_project_doc(key);
+            }
+            return Err(error);
+        }
         self.asset_gen.profiles = profiles;
         Ok(())
+    }
+
+    fn select_asset_gen_provider(&mut self, id: &str) -> Result<(), String> {
+        let select = |controller: &mut AssetGenStudioController| {
+            expect_updated(controller.dispatch(AssetGenPanelAction::SelectProvider(id.to_owned())))
+        };
+        let mut profiles = self.asset_gen.profiles.clone();
+        if profiles.providers.iter().any(|p| p.id == id) {
+            profiles.active = Some(id.to_owned());
+        } else if id == OFFLINE_PROVIDER_ID {
+            // The built-in offline fallback can be selected without a profile entry.
+            profiles.active = None;
+        } else {
+            // An explicitly registered provider can be local to this controller.
+            return select(&mut self.asset_gen.controller);
+        }
+        self.update_asset_gen_profiles(profiles, |controller, _| select(controller))
     }
 
     fn asset_gen_project_dir(&self) -> PathBuf {
@@ -396,23 +440,15 @@ impl DesktopStudioApp {
                     &self.asset_gen.controller,
                     Some(&self.asset_gen.profiles),
                 );
-                profiles.save_to_path(&path).map_err(|e| e.to_string())?;
-                self.apply_asset_gen_profiles(profiles)?;
+                // Capture is a snapshot of this registry. Replacing it would drop
+                // the provider instances and their live poll/cancellation routes.
+                self.update_asset_gen_profiles(profiles, |_, profiles| {
+                    profiles.save_to_path(&path).map_err(|e| e.to_string())
+                })?;
                 Ok(path.display().to_string())
             }
             ["asset_gen_provider", id] => {
-                expect_updated(
-                    self.asset_gen
-                        .controller
-                        .dispatch(AssetGenPanelAction::SelectProvider((*id).to_string())),
-                )?;
-                let mut profiles = self.asset_gen.profiles.clone();
-                profiles.active = Some((*id).to_string());
-                if profiles.validate().is_ok() {
-                    let (key, payload) = profiles.to_studio_doc();
-                    self.set_project_doc(&key, payload)?;
-                    self.asset_gen.profiles = profiles;
-                }
+                self.select_asset_gen_provider(id)?;
                 Ok(self.asset_gen_summary())
             }
             ["asset_gen_generate", width, height, seed, prompt @ ..] if !prompt.is_empty() => {
