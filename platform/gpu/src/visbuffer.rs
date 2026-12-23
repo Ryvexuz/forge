@@ -319,7 +319,11 @@ impl Drop for GpuVisBufferRenderer {
     }
 }
 
-fn bgl_entry(binding: u32, ty: wgpu::BufferBindingType, min_size: u64) -> wgpu::BindGroupLayoutEntry {
+fn bgl_entry(
+    binding: u32,
+    ty: wgpu::BufferBindingType,
+    min_size: u64,
+) -> wgpu::BindGroupLayoutEntry {
     wgpu::BindGroupLayoutEntry {
         binding,
         visibility: wgpu::ShaderStages::COMPUTE,
@@ -415,7 +419,11 @@ impl GpuVisBufferRenderer {
             label: Some("vis-bgl-large"),
             entries: &[
                 bgl_entry(0, wgpu::BufferBindingType::Storage { read_only: false }, 4),
-                bgl_entry(1, wgpu::BufferBindingType::Storage { read_only: false }, 128),
+                bgl_entry(
+                    1,
+                    wgpu::BufferBindingType::Storage { read_only: false },
+                    128,
+                ),
             ],
         });
 
@@ -676,7 +684,11 @@ impl GpuVisBufferRenderer {
                 bgl_entry(3, wgpu::BufferBindingType::Storage { read_only: true }, 4),
                 bgl_entry(4, wgpu::BufferBindingType::Storage { read_only: false }, 8),
                 bgl_entry(5, wgpu::BufferBindingType::Storage { read_only: false }, 8),
-                bgl_entry(6, wgpu::BufferBindingType::Storage { read_only: false }, 128),
+                bgl_entry(
+                    6,
+                    wgpu::BufferBindingType::Storage { read_only: false },
+                    128,
+                ),
                 bgl_entry(7, wgpu::BufferBindingType::Storage { read_only: false }, 36),
                 bgl_entry(
                     8,
@@ -830,7 +842,8 @@ impl GpuVisBufferRenderer {
                 },
             ],
         });
-        let (albedo_tex, albedo_tex_view) = create_rgba8_albedo_texture(&device, &queue, 1, 1, &[255, 255, 255, 255]);
+        let (albedo_tex, albedo_tex_view) =
+            create_rgba8_albedo_texture(&device, &queue, 1, 1, &[255, 255, 255, 255]);
         let bg_output = make_output_bg(
             &device,
             &bgl_output,
@@ -999,7 +1012,8 @@ impl GpuVisBufferRenderer {
             .as_mut()
             .ok_or_else(|| GpuError::InvalidInput("visbuffer renderer dropped".into()))?;
         if (width, height) != st.albedo_tex_size {
-            let (tex, view) = create_rgba8_albedo_texture(&st.device, &st.queue, width, height, rgba);
+            let (tex, view) =
+                create_rgba8_albedo_texture(&st.device, &st.queue, width, height, rgba);
             st.albedo_tex = tex;
             st.albedo_tex_view = view;
             st.albedo_tex_size = (width, height);
@@ -1270,14 +1284,14 @@ impl GpuVisBufferRenderer {
         let mut total_instanced_clusters = 0usize;
 
         for inst in &scene.instances {
-            let (cluster_offset, cluster_count, voxel_offset) = mesh_ranges
-                .get(inst.mesh_id)
-                .copied()
-                .unwrap_or((0, 0, 0));
+            let (cluster_offset, cluster_count, voxel_offset) =
+                mesh_ranges.get(inst.mesh_id).copied().unwrap_or((0, 0, 0));
             total_instanced_clusters += cluster_count as usize;
             for k in 0..3 {
-                bounds_min[k] = bounds_min[k].min(inst.world_bounds_center[k] - inst.world_bounds_radius);
-                bounds_max[k] = bounds_max[k].max(inst.world_bounds_center[k] + inst.world_bounds_radius);
+                bounds_min[k] =
+                    bounds_min[k].min(inst.world_bounds_center[k] - inst.world_bounds_radius);
+                bounds_max[k] =
+                    bounds_max[k].max(inst.world_bounds_center[k] + inst.world_bounds_radius);
             }
             gpu_instances.push(GpuInstance {
                 model: inst.model_matrix,
@@ -1421,19 +1435,20 @@ impl GpuVisBufferRenderer {
             }
 
             if let Some(bi) = c.voxel_brick_idx
-                && let (Some(brick), Some(vmeta)) = (dag.voxels.get(bi), scene.voxel_meta.get_mut(bi))
-                {
-                    let gpu_brick = pack_gpu_voxel_brick(brick);
-                    let brick_bytes = bytemuck::bytes_of(&gpu_brick);
-                    st.queue.write_buffer(
-                        &scene.voxel_bricks_buf,
-                        (bi as u64) * (std::mem::size_of::<GpuVoxelBrick>() as u64),
-                        brick_bytes,
-                    );
-                    bytes_written += brick_bytes.len();
-                    vmeta.center = brick.center;
-                    vmeta.half_extent = brick.half_extent;
-                }
+                && let (Some(brick), Some(vmeta)) =
+                    (dag.voxels.get(bi), scene.voxel_meta.get_mut(bi))
+            {
+                let gpu_brick = pack_gpu_voxel_brick(brick);
+                let brick_bytes = bytemuck::bytes_of(&gpu_brick);
+                st.queue.write_buffer(
+                    &scene.voxel_bricks_buf,
+                    (bi as u64) * (std::mem::size_of::<GpuVoxelBrick>() as u64),
+                    brick_bytes,
+                );
+                bytes_written += brick_bytes.len();
+                vmeta.center = brick.center;
+                vmeta.half_extent = brick.half_extent;
+            }
 
             if let Some(gid) = c.parent_group {
                 cur_groups.push(gid);
@@ -1658,8 +1673,15 @@ impl GpuVisBufferRenderer {
 
         let (forward, right, up, tan_half_v, tan_half_h, view_proj) =
             build_camera_matrices(view, width, height);
-        let frustum_planes =
-            build_cpu_compatible_frustum_planes(view.eye, view.fov_y_rad, width, height, forward, right, up);
+        let frustum_planes = build_cpu_compatible_frustum_planes(
+            view.eye,
+            view.fov_y_rad,
+            width,
+            height,
+            forward,
+            right,
+            up,
+        );
         let proj_scale = (height as f32) / (2.0 * tan_half_v.max(1e-4));
 
         let flags = u32::from(view.enable_frustum)
@@ -1781,7 +1803,10 @@ impl GpuVisBufferRenderer {
 
         let bg_scene = fs.bg_scene.as_ref().expect("bg_scene initialized");
         let bg_cull = fs.bg_cull.as_ref().expect("bg_cull initialized");
-        let bg_dag_compact = fs.bg_dag_compact.as_ref().expect("bg_dag_compact initialized");
+        let bg_dag_compact = fs
+            .bg_dag_compact
+            .as_ref()
+            .expect("bg_dag_compact initialized");
 
         let mut encoder = st
             .device
@@ -1811,7 +1836,10 @@ impl GpuVisBufferRenderer {
                 let (wx, wy) = if instance_count <= 1 {
                     dispatch_1d_grid((first_inst_cluster_count as u32).div_ceil(64))
                 } else {
-                    ((max_clusters_per_mesh as u32).div_ceil(64).max(1), instance_count as u32)
+                    (
+                        (max_clusters_per_mesh as u32).div_ceil(64).max(1),
+                        instance_count as u32,
+                    )
                 };
                 if wx > 0 && wy > 0 {
                     let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
@@ -2095,7 +2123,9 @@ impl GpuVisBufferRenderer {
         }
         let st = self.state.as_ref().expect("visbuffer state alive");
         let scene = st.scene.as_ref().ok_or_else(|| {
-            GpuError::InvalidInput("GpuVisBufferRenderer::render called before upload_scene".to_owned())
+            GpuError::InvalidInput(
+                "GpuVisBufferRenderer::render called before upload_scene".to_owned(),
+            )
         })?;
 
         let mut fs = st.frame_state.lock().unwrap_or_else(|e| e.into_inner());
@@ -2445,11 +2475,7 @@ fn install_uploaded_scene(st: &mut VisState, scene: UploadedScene, occluded_cap:
     st.scene = Some(scene);
 }
 
-fn rebuild_cull_and_compact_bgs(
-    st: &VisState,
-    scene: &UploadedScene,
-    fs: &mut DynamicFrameState,
-) {
+fn rebuild_cull_and_compact_bgs(st: &VisState, scene: &UploadedScene, fs: &mut DynamicFrameState) {
     fs.bg_cull = Some(make_cull_bg(
         &st.device,
         &st.bgl_cull,
