@@ -44,6 +44,11 @@ pub enum ModeUiAction {
     DocumentRedo,
     /// Run the live verb of the open document.
     RunOnDocument,
+    /// The path traced 3D viewport.
+    Viewport(ViewportAction),
+    /// Run mesh imports, MP4 exports, game packages and beam solves in the
+    /// background, or wait for them.
+    BackgroundJobs(bool),
     ModelCommand(&'static str),
     DccStageScrubNext,
     DccStageToggleFootIk,
@@ -205,6 +210,41 @@ pub enum EdaBoardAction {
     MountingHole,
     Route,
     Drc,
+}
+
+/// Controls of the path traced 3D viewport.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ViewportAction {
+    /// Switch between the preview and path tracing.
+    TogglePathTrace,
+    /// Return from a loaded EXR environment to the studio lighting.
+    ClearEnvironment,
+    Material(ViewportMaterial),
+}
+
+/// Where the path tracer takes the scene's material from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ViewportMaterial {
+    /// The normal, roughness, metallic and coat layers of the Image document.
+    Image,
+    /// The material of the DCC stage.
+    Lookdev,
+    /// The mesh's own vertex colors.
+    Default,
+}
+
+impl ViewportMaterial {
+    /// The name `viewport_material` accepts.
+    pub fn parse(text: &str) -> Result<Self, String> {
+        match text {
+            "image" => Ok(Self::Image),
+            "lookdev" => Ok(Self::Lookdev),
+            "default" => Ok(Self::Default),
+            _ => Err(format!(
+                "bad material '{text}' (expected image|lookdev|default)"
+            )),
+        }
+    }
 }
 
 /// Controls of the jobs and artifacts panel.
@@ -487,7 +527,15 @@ pub const fn document_buttons(studio: StudioId) -> &'static [DocumentButton] {
                 ]
             }
         }
-        StudioId::SimAnalysis | StudioId::DevSelfHost => const { &[files_button(HEAD_D)] },
+        StudioId::SimAnalysis => {
+            const {
+                &[
+                    authoring_button(HEAD_C, "MSH", A::ImportMshMesh),
+                    files_button(HEAD_D),
+                ]
+            }
+        }
+        StudioId::DevSelfHost => const { &[files_button(HEAD_D)] },
     }
 }
 
@@ -2601,6 +2649,71 @@ pub const JOBS_CANCEL_BTN: UiRect = UiRect::new(792, 162, 100, 24);
 pub const JOBS_CLOSE_BTN: UiRect = UiRect::new(898, 162, 58, 24);
 pub const RUN_ON_DOCUMENT_BTN: UiRect = UiRect::new(324, 440, 632, 26);
 
+// Beside the "RUN ON THIS DOCUMENT" and "FILES" headings of the jobs panel.
+const BACKGROUND_BUTTONS: &[DocumentButton] = &[
+    document_button(
+        (500, 419, 116, 17),
+        "BACKGROUND ON",
+        ModeUiAction::BackgroundJobs(true),
+    ),
+    document_button(
+        (622, 419, 116, 17),
+        "BACKGROUND OFF",
+        ModeUiAction::BackgroundJobs(false),
+    ),
+];
+const SONG_BUTTONS: &[DocumentButton] = &[
+    document_button((798, 419, 76, 17), "UNDO", ModeUiAction::DocumentUndo),
+    document_button((880, 419, 76, 17), "REDO", ModeUiAction::DocumentRedo),
+];
+const VIEWPORT_BUTTONS: &[DocumentButton] = &[
+    document_button(
+        (380, 468, 88, 16),
+        "PATH TRACE",
+        ModeUiAction::Viewport(ViewportAction::TogglePathTrace),
+    ),
+    authoring_button(
+        (474, 468, 84, 16),
+        "EXR LIGHT",
+        AuthoringPathKind::ImportEnvironment,
+    ),
+    document_button(
+        (564, 468, 104, 16),
+        "DEFAULT LIGHT",
+        ModeUiAction::Viewport(ViewportAction::ClearEnvironment),
+    ),
+    document_button(
+        (674, 468, 90, 16),
+        "IMAGE MAT",
+        ModeUiAction::Viewport(ViewportAction::Material(ViewportMaterial::Image)),
+    ),
+    document_button(
+        (770, 468, 92, 16),
+        "LOOKDEV MAT",
+        ModeUiAction::Viewport(ViewportAction::Material(ViewportMaterial::Lookdev)),
+    ),
+    document_button(
+        (868, 468, 88, 16),
+        "DEFAULT MAT",
+        ModeUiAction::Viewport(ViewportAction::Material(ViewportMaterial::Default)),
+    ),
+];
+
+/// Buttons the jobs panel shows over `studio` besides its files: background
+/// work, the song's history over Audio and the DAW workspace, and the path
+/// traced viewport where a studio shows a mesh.
+pub fn jobs_panel_buttons(studio: StudioId) -> impl Iterator<Item = &'static DocumentButton> {
+    let own = match studio {
+        StudioId::Audio => SONG_BUTTONS,
+        StudioId::Cad | StudioId::Geo | StudioId::ImageTexture | StudioId::Dcc => VIEWPORT_BUTTONS,
+        _ => &[],
+    };
+    BACKGROUND_BUTTONS.iter().chain(own)
+}
+
+/// Opens the file list of the typed path prompt.
+pub const PATH_BROWSE_BTN: UiRect = UiRect::new(830, 400, 120, 40);
+
 /// Whether an overlay covers `(x, y)`.
 pub const fn overlay_contains(x: i32, y: i32) -> bool {
     OVERLAY_RECT.contains(x, y)
@@ -2701,7 +2814,8 @@ pub const fn document_authoring_requests(studio: StudioId) -> &'static [Authorin
         StudioId::Eda => &[A::OpenEdaBoard, A::SaveEdaBoard, A::ExportEdaGerber],
         StudioId::Dcc => &[A::OpenModel, A::SaveModel, A::ExportGamePackage],
         StudioId::Geo => &[A::ExportGamePackage],
-        StudioId::SimAnalysis | StudioId::DevSelfHost => &[],
+        StudioId::SimAnalysis => &[A::ImportMshMesh],
+        StudioId::DevSelfHost => &[],
     }
 }
 
@@ -2782,6 +2896,9 @@ pub fn hit_test_jobs_panel(
     }
     if RUN_ON_DOCUMENT_BTN.contains(x, y) {
         return Some(ModeUiAction::RunOnDocument);
+    }
+    if let Some(button) = jobs_panel_buttons(studio).find(|button| button.rect.contains(x, y)) {
+        return Some(button.action);
     }
     if let Some((_, kind)) = file_requests(studio)
         .enumerate()
@@ -3006,6 +3123,9 @@ pub fn render_jobs_panel(
         live_verb.is_some(),
     );
     fb.draw_text(324, 474, 1, "FILES", accent);
+    for button in jobs_panel_buttons(studio) {
+        draw_button(fb, button.rect, button.label, accent, false);
+    }
     for (index, kind) in file_requests(studio).enumerate() {
         draw_button(fb, path_request_btn(index), kind.title(), accent, false);
     }

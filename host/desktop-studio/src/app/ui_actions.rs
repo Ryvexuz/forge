@@ -4,29 +4,39 @@
 use std::path::Path;
 
 use editor_shell::hotkey::Chord;
+use editor_shell::viewport_state::ViewportQualityMode;
 
 use crate::app::exports::write_scratch_text;
+use crate::app::script_dispatch::MSH_STUDY_VERB;
+use crate::background_actions::BackgroundAction;
 use crate::cad_workspace::OcctBrepPreset;
 use crate::command_palette::PaletteOutcome;
 use crate::daw_workspace::DawAction;
+use crate::dcc_lookdev::LookdevMeshInput;
 use crate::document_undo::{
     AudioPatternEdit, CadPanelEdit, DocumentKind, EdaEdit, SimEdit, UndoDispatchOutcome,
 };
 use crate::eda_board_doc::EdaBoardDocument;
 use crate::jobs_panel::JobsPanelTab;
+use crate::live_viewport::LiveViewportEngine;
+use crate::live_viewport::captured_env::CapturedEnvironment;
+use crate::live_viewport::user_scene::UserMaterial;
 use crate::modes_ui::{
-    CadPartAction, EdaBoardAction, JobsPanelAction, ModeUiAction, hit_test_document_button,
-    hit_test_mode_ui_in, jobs_panel_rows, resolve_forge_and_repo_roots, resolve_scratch_file,
+    CadPartAction, EdaBoardAction, JobsPanelAction, ModeUiAction, ViewportAction, ViewportMaterial,
+    hit_test_document_button, hit_test_mode_ui_in, jobs_panel_rows, resolve_forge_and_repo_roots,
+    resolve_scratch_file,
 };
+use crate::msh_study;
 use crate::path_requests::{AuthoringPathKind, PathKind, PathRequestKind};
 use crate::project_lifecycle::StudioDoc;
 use crate::studio_shell::{
     self, EdaStudioState, StudioAction, StudioId, StudioMode, apply_studio_action,
 };
 use crate::{
-    DesktopStudioApp, audio_mix, capability_pipeline, daw_workspace, dev_jobs, eda_project,
-    geo_real_import, habit_editor, media_cut, modes_ui, motor_panel, pen_input, sim_notebook,
-    sim_suite_panel, study_panel,
+    DesktopStudioApp, VisBufferSceneSource, audio_mix, bridge_support::is_windows_reserved_name,
+    capability_pipeline, daw_workspace, dev_jobs, eda_project, geo_real_import, habit_editor,
+    media_cut, modes_ui, motor_panel, pen_input, script_lexer, sim_notebook, sim_suite_panel,
+    study_panel,
 };
 
 impl DesktopStudioApp {
@@ -346,7 +356,14 @@ impl DesktopStudioApp {
         let result = if verb.starts_with("eda_doc_") || verb == "eda_route" || verb == "eda_layer" {
             self.with_eda_history(|app| app.run_script_text(line))
         } else {
-            self.with_background_live_runs(line, |app| app.run_script_text(line))
+            // Only the live verbs named in `live_runs` run in the background,
+            // so a mesh study goes by the name of the other Sim study.
+            let live = if verb == MSH_STUDY_VERB {
+                "sim_live_case"
+            } else {
+                line
+            };
+            self.with_background_live_runs(live, |app| app.run_script_text(line))
         };
         self.command_palette = palette;
         let out = result.map_err(|e| {
@@ -468,6 +485,9 @@ impl DesktopStudioApp {
     /// Opens the typed path prompt with a suggestion in the project's folder,
     /// or in the scratch folder while the project is untitled.
     fn request_path(&mut self, kind: PathRequestKind) -> Result<(), String> {
+        if let PathRequestKind::Authoring(kind) = kind {
+            return self.request_authoring_path(kind);
+        }
         if self.showing_habit() {
             return Err("leave Level Editor before choosing files".into());
         }
@@ -528,9 +548,177 @@ impl DesktopStudioApp {
                 self.open_daw_workspace()?;
                 String::new()
             }
-            A::ImportFootage | A::ImportPicture | A::OpenEdaBoard | A::OpenModel => String::new(),
+            A::ImportFootage
+            | A::ImportPicture
+            | A::OpenEdaBoard
+            | A::OpenModel
+            | A::ImportEnvironment
+            | A::ImportMshMesh => String::new(),
         };
         self.suggest_path(kind, name)
+    }
+
+    /// Checks the mesh at `path`, then asks in the palette how it is held and
+    /// loaded. The study runs from there.
+    pub(crate) fn set_up_msh_study(&mut self, path: &Path) -> Result<(), String> {
+        let text = path
+            .to_str()
+            .ok_or("this mesh path is not valid Unicode and cannot be used in a command")?;
+        let mesh = msh_study::load_msh_file(path, true).map_err(|e| e.to_string())?;
+        let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+        let mut name: String = stem
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+            .take(msh_study::MAX_NAME_LEN)
+            .collect();
+        if is_windows_reserved_name(&name) {
+            name.insert_str(0, "mesh_");
+        }
+        let path = quote_argument(text)
+            .ok_or("this mesh path mixes both kinds of quotes; rename the file to study it")?;
+        let args = format!("{name} {path} steel unit=mm fix=x_min x_max=0:0:-1000");
+        self.ask_for_arguments(MSH_STUDY_VERB, &args)?;
+        self.mode_status = format!(
+            "{} tets. Check the unit, supports and loads, then Enter",
+            mesh.tets.len()
+        );
+        Ok(())
+    }
+
+    pub(crate) fn set_background_jobs(&mut self, on: bool) {
+        self.set_background_mesh_imports(on);
+        self.set_background_ui_actions(on);
+        self.mode_status = if on {
+            "Background jobs on: F9 lists them"
+        } else {
+            "Background jobs off"
+        }
+        .into();
+    }
+
+    fn viewport_action(&mut self, action: ViewportAction) -> Result<(), String> {
+        match action {
+            ViewportAction::TogglePathTrace => {
+                self.set_path_tracing(!self.viewport_inspector.quality_mode.is_path_traced())
+            }
+            ViewportAction::ClearEnvironment => self.clear_viewport_environment(),
+            ViewportAction::Material(source) => self.set_viewport_material(source),
+        }
+    }
+
+    /// Path traces the project's mesh, hero or model, or the built-in showcase
+    /// without one. Turning it on again picks up a changed scene.
+    pub(crate) fn set_path_tracing(&mut self, on: bool) -> Result<(), String> {
+        self.set_viewport_quality_mode(if on {
+            ViewportQualityMode::PathTraced
+        } else {
+            ViewportQualityMode::Preview
+        })
+    }
+
+    /// Lights the path traced viewport with the panorama at `path`. A file that
+    /// cannot be used keeps the lighting as it is.
+    pub(crate) fn load_viewport_environment(&mut self, path: &Path) -> Result<(), String> {
+        let captured = CapturedEnvironment::from_exr_file(path)?;
+        let loaded = format!(
+            "EXR light {}x{} {}",
+            captured.width, captured.height, captured.label
+        );
+        self.ensure_live_viewport()?.set_captured_env(captured)?;
+        self.viewport_inspector.mark_material_or_lighting_changed();
+        self.mode_status = if self.viewport_inspector.quality_mode.is_path_traced() {
+            loaded
+        } else {
+            format!("{loaded}. Path trace (T) to see it")
+        };
+        Ok(())
+    }
+
+    pub(crate) fn clear_viewport_environment(&mut self) -> Result<(), String> {
+        let cleared = match &mut self.live_viewport {
+            Some(engine) => engine.clear_captured_env()?,
+            None => false,
+        };
+        if cleared {
+            self.viewport_inspector.mark_material_or_lighting_changed();
+        }
+        self.mode_status = if cleared {
+            "Default studio lighting"
+        } else {
+            "No EXR light is loaded"
+        }
+        .into();
+        Ok(())
+    }
+
+    /// Path traces every object of the project's scene with one material.
+    pub(crate) fn set_viewport_material(&mut self, source: ViewportMaterial) -> Result<(), String> {
+        if self.vis_scene_source != VisBufferSceneSource::ImportedMesh {
+            return Err("Import a mesh or show the hero or model first".into());
+        }
+        let (material, name) = match source {
+            ViewportMaterial::Default => (None, "default".to_string()),
+            ViewportMaterial::Image => {
+                let doc = self
+                    .workspace
+                    .interactive
+                    .image_doc
+                    .as_ref()
+                    .ok_or("Open a layered image in the Image studio first")?;
+                (
+                    Some(UserMaterial::from_image_document(doc)?),
+                    "image layers".to_string(),
+                )
+            }
+            ViewportMaterial::Lookdev => {
+                let stage = self.workspace.interactive.dcc.ensure_session()?;
+                let geometry = stage.active_lookdev_geometry().map_err(|e| e.to_string())?;
+                let subject = LookdevMeshInput::from_stage_geometry(&geometry);
+                // One material covers the scene, so take the largest part's.
+                let part = subject
+                    .submeshes
+                    .iter()
+                    .max_by_key(|part| part.indices.len())
+                    .ok_or("The DCC stage has no mesh")?;
+                (
+                    Some(UserMaterial::from_lookdev_material(&part.material)?),
+                    format!("lookdev {}", part.material.name),
+                )
+            }
+        };
+        // Also brings a changed scene up to date, so the material lands on it.
+        self.set_path_tracing(true)?;
+        let engine = self.ensure_live_viewport()?;
+        match material {
+            Some(material) => engine.set_user_material(None, material)?,
+            None => {
+                engine.clear_user_material(None)?;
+            }
+        }
+        self.viewport_inspector.mark_material_or_lighting_changed();
+        self.mode_status = format!("Viewport material: {name}");
+        Ok(())
+    }
+
+    /// What `query viewport` answers.
+    pub(crate) fn viewport_report(&self) -> String {
+        let engine = self.live_viewport.as_ref();
+        let material = engine.is_some_and(|engine| {
+            engine
+                .default_object_id()
+                .is_some_and(|id| engine.user_material(id).is_some())
+        });
+        format!(
+            "path_traced={};scene={};environment={};material={}",
+            self.viewport_inspector.quality_mode.is_path_traced(),
+            engine
+                .and_then(LiveViewportEngine::user_scene_label)
+                .unwrap_or("none"),
+            engine
+                .and_then(LiveViewportEngine::captured_env)
+                .map_or("default", |env| env.label.as_str()),
+            if material { "project" } else { "default" }
+        )
     }
 
     fn suggest_path(&mut self, kind: impl Into<PathKind>, name: String) -> Result<(), String> {
@@ -578,7 +766,8 @@ impl DesktopStudioApp {
             PathRequestKind::ProjectOpen
             | PathRequestKind::ImportDem
             | PathRequestKind::ImportObj
-            | PathRequestKind::ImportGlb => String::new(),
+            | PathRequestKind::ImportGlb
+            | PathRequestKind::Authoring(_) => String::new(),
         }
     }
 
@@ -594,6 +783,18 @@ impl DesktopStudioApp {
             ModeUiAction::RequestPath(kind) => self.request_path(kind),
             ModeUiAction::RequestAuthoringPath(kind) => self.request_authoring_path(kind),
             ModeUiAction::RunOnDocument => self.run_on_document(),
+            ModeUiAction::Viewport(action) => self.viewport_action(action),
+            ModeUiAction::BackgroundJobs(on) => {
+                self.set_background_jobs(on);
+                Ok(())
+            }
+            // As Ctrl+Z and Ctrl+Y do there. Other studios have their own guards.
+            ModeUiAction::DocumentUndo | ModeUiAction::DocumentRedo
+                if self.showing_daw_workspace() || self.showing_mix() =>
+            {
+                self.step_document_history(action == ModeUiAction::DocumentRedo);
+                Ok(())
+            }
             _ => return None,
         })
     }
@@ -704,7 +905,9 @@ impl DesktopStudioApp {
             | ModeUiAction::JobsPanel(_)
             | ModeUiAction::RequestPath(_)
             | ModeUiAction::RequestAuthoringPath(_)
-            | ModeUiAction::RunOnDocument => unreachable!("handled by shell_ui_action"),
+            | ModeUiAction::RunOnDocument
+            | ModeUiAction::Viewport(_)
+            | ModeUiAction::BackgroundJobs(_) => unreachable!("handled by shell_ui_action"),
             ModeUiAction::Habit(action) => self.habit_action_tracked(action)?,
             ModeUiAction::StudyCommand(command) => {
                 self.study_command(command)?;
@@ -774,11 +977,7 @@ impl DesktopStudioApp {
             ModeUiAction::GeoCycleBiome => {
                 let _ = self.cycle_biome();
             }
-            ModeUiAction::GeoPackageGame => {
-                let summary = self
-                    .export_portable_game_package(&resolve_scratch_file("studio_game_pkg"), None)?;
-                self.mode_status = summary;
-            }
+            ModeUiAction::GeoPackageGame => self.package_game_from_ui()?,
             ModeUiAction::GeoImportRealDem => {
                 let cfg = geo_real_import::default_fixture_config_auto().ok_or_else(|| {
                     "no real GeoTIFF fixture found in domains/geo/gis-core/test_data".to_string()
@@ -1387,11 +1586,7 @@ impl DesktopStudioApp {
                 let _ = write_scratch_text("media-master.edl", &edl)?;
                 self.mode_status = format!("EDL {} ({}B)", uri, edl.len());
             }
-            ModeUiAction::MediaExportMp4 => {
-                let mp4_path = resolve_scratch_file("reel_master.mp4");
-                let bytes = self.export_media_mp4(&mp4_path, 30)?;
-                self.mode_status = format!("MP4 exported ({bytes}B)");
-            }
+            ModeUiAction::MediaExportMp4 => self.export_mp4_from_ui()?,
             ModeUiAction::EdaBoard(action) => self.eda_board_action(action)?,
             // A board opened from a file starts a new history.
             ModeUiAction::EdaProject(command) if command.starts_with("eda_route") => {
@@ -1460,19 +1655,7 @@ impl DesktopStudioApp {
                     };
                 }
             }
-            ModeUiAction::SimCheckMesh => {
-                self.workspace.switch_mode(StudioMode::Sim);
-                let res = capability_pipeline::check_fem_mesh(
-                    &mut self.workspace.interactive.sim,
-                    &mut self.workspace.context.doc,
-                )?;
-                self.workspace.context.selected_uri = Some(res.asset_uri);
-                let check = res.refinement.ok_or("missing mesh comparison")?;
-                self.mode_status = match (check.peak_change_pct, check.rms_change_pct) {
-                    (Some(p), Some(r)) => format!("2X MESH PEAK {p:+.1}% RMS {r:+.1}%"),
-                    _ => "2X MESH ZERO LOAD".into(),
-                };
-            }
+            ModeUiAction::SimCheckMesh => self.solve_beam_from_ui(true)?,
             ModeUiAction::SimAdjustLoad(delta) => {
                 self.edit_simulation(SimEdit::AdjustLoad(delta))?;
                 self.mode_status =
@@ -1483,18 +1666,7 @@ impl DesktopStudioApp {
                 self.mode_status =
                     format!("E: {:.0} GPa", self.workspace.interactive.sim.stiffness_gpa);
             }
-            ModeUiAction::SimSolveAndPublish => {
-                self.workspace.switch_mode(StudioMode::Sim);
-                let res = capability_pipeline::execute_real_fem_solve(
-                    &mut self.workspace.interactive.sim,
-                    &mut self.workspace.context.doc,
-                )?;
-                self.workspace.context.selected_uri = Some(res.asset_uri.clone());
-                self.mode_status = format!(
-                    "FEM 3D {} (d={:.2}mm, {} tets)",
-                    res.asset_uri, self.workspace.interactive.sim.max_deflection_mm, res.tet_count
-                );
-            }
+            ModeUiAction::SimSolveAndPublish => self.solve_beam_from_ui(false)?,
         }
         Ok(())
     }
@@ -1509,6 +1681,7 @@ impl DesktopStudioApp {
                     ModeUiAction::RequestPath(_) | ModeUiAction::RequestAuthoringPath(_) => {
                         "File request failed"
                     }
+                    ModeUiAction::Viewport(_) => "Viewport failed",
                     _ => "Jobs panel failed",
                 };
                 self.show_ui_error(what, &message);
@@ -1573,6 +1746,11 @@ impl DesktopStudioApp {
                 ) =>
             {
                 self.mode_status = message;
+                Ok(())
+            }
+            // The same words as when the background job fails.
+            Err(message) if let Some(background) = background_action_for(action) => {
+                self.show_ui_error(&format!("{} failed", background.label()), &message);
                 Ok(())
             }
             Err(message) if action == ModeUiAction::DevSaveFile => {
@@ -1699,6 +1877,26 @@ impl DesktopStudioApp {
             Ok(false)
         }
     }
+}
+
+/// The background job that a button starts.
+const fn background_action_for(action: ModeUiAction) -> Option<BackgroundAction> {
+    Some(match action {
+        ModeUiAction::MediaExportMp4 => BackgroundAction::ExportMp4,
+        ModeUiAction::GeoPackageGame => BackgroundAction::PackageGame,
+        ModeUiAction::SimSolveAndPublish | ModeUiAction::SimCheckMesh => BackgroundAction::SolveFem,
+        _ => return None,
+    })
+}
+
+/// `text` as one quoted script argument. `None` if no quoting reads back as
+/// `text`.
+fn quote_argument(text: &str) -> Option<String> {
+    ['\'', '"'].into_iter().find_map(|quote| {
+        let line = format!("{quote}{text}{quote}");
+        let read = script_lexer::tokenize(&line).ok()?;
+        (read == [text]).then_some(line)
+    })
 }
 
 /// `prefix1`, `prefix2` and so on, whichever is not taken yet.

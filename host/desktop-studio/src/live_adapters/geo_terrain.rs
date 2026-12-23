@@ -40,6 +40,24 @@ pub const MAX_CRS_LEN: usize = 128;
 
 /// Largest drift of the north edge tolerated from non-square pixels, in metres.
 const MAX_EDGE_DRIFT_M: f64 = 1e-6;
+/// Default grid edge used for Geo Studio procedural presets when no DEM was imported.
+#[allow(dead_code)]
+pub const DEFAULT_PRESET_GRID_DIM: usize = 33;
+/// Default Geo Studio `elevation_scale` value (1x relief from `generate_synthetic_dem_ascii`).
+#[allow(dead_code)]
+pub const DEFAULT_PRESET_ELEVATION_SCALE: f64 = 14.0;
+/// Default projected CRS for Geo Studio synthetic presets (matches `geo_terrain_bridge::DEFAULT_CRS`).
+#[allow(dead_code)]
+const PRESET_CRS: &str = "EPSG:32610";
+#[allow(dead_code)]
+const PRESET_XLLCORNER_M: f64 = 595_600.0;
+#[allow(dead_code)]
+const PRESET_YLLCORNER_M: f64 = 5_181_050.0;
+#[allow(dead_code)]
+const PRESET_CELLSIZE_M: f64 = 30.0;
+/// Binary magic header for serialized [`ImportedTerrain`] grids.
+#[allow(dead_code)]
+const GRID_MAGIC: &[u8; 8] = b"BSGEOG01";
 
 /// Why imported terrain could not be adapted.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -244,4 +262,249 @@ fn validate_asset_name(name: &str) -> Result<(), GeoTerrainAdapterError> {
             "'{name}' must be 1..={MAX_ASSET_NAME_LEN} bytes of [A-Za-z0-9_-], not start with '-' and not be a reserved device name"
         )))
     }
+}
+
+/// Validated Geo Studio preset parameters used by `geo_live_terrain` when no
+/// real terrain has been imported yet.
+#[allow(dead_code)]
+#[derive(Debug, Clone, PartialEq)]
+pub struct PresetTerrain {
+    pub asset_name: String,
+    pub preset_name: String,
+    pub elevation_scale: f64,
+    pub seed: u64,
+    pub ncols: usize,
+    pub nrows: usize,
+}
+
+/// Validates Geo Studio preset inputs before generating a synthetic DEM grid.
+#[allow(dead_code)]
+pub fn validate_preset_terrain(preset: &PresetTerrain) -> Result<(), GeoTerrainAdapterError> {
+    validate_asset_name(&preset.asset_name)?;
+    let preset_norm = preset.preset_name.trim().to_ascii_lowercase();
+    if !matches!(
+        preset_norm.as_str(),
+        "alpine_ridge" | "volcanic_caldera" | "river_canyon"
+    ) {
+        return Err(GeoTerrainAdapterError::Raster(format!(
+            "unknown Geo Studio terrain preset '{}'",
+            preset.preset_name
+        )));
+    }
+    let range = MIN_GRID_DIM..=MAX_GRID_DIM;
+    if !range.contains(&preset.ncols) || !range.contains(&preset.nrows) {
+        return Err(GeoTerrainAdapterError::Raster(format!(
+            "preset grid {}x{} is outside {MIN_GRID_DIM}..={MAX_GRID_DIM} per axis",
+            preset.ncols, preset.nrows
+        )));
+    }
+    if preset.ncols != preset.nrows {
+        return Err(GeoTerrainAdapterError::Raster(format!(
+            "preset grid {}x{} must be square",
+            preset.ncols, preset.nrows
+        )));
+    }
+    if !preset.elevation_scale.is_finite() || preset.elevation_scale <= 0.0 {
+        return Err(GeoTerrainAdapterError::Raster(format!(
+            "preset elevation_scale {} must be finite and positive",
+            preset.elevation_scale
+        )));
+    }
+    Ok(())
+}
+
+/// Builds a validated [`ImportedTerrain`] from Geo Studio's synthetic DEM
+/// generator (`live_link::generate_synthetic_dem_ascii`) so every preset
+/// (`alpine_ridge`, `volcanic_caldera`, `river_canyon`) feeds its actual Studio
+/// terrain shape through `TerrainDemSource::ExplicitGrid`.
+#[allow(dead_code)]
+pub fn terrain_from_preset(
+    preset: &PresetTerrain,
+) -> Result<ImportedTerrain, GeoTerrainAdapterError> {
+    use GeoTerrainAdapterError::Raster;
+
+    validate_preset_terrain(preset)?;
+    let ascii =
+        live_link::generate_synthetic_dem_ascii(&preset.preset_name, preset.ncols, preset.seed)
+            .map_err(Raster)?;
+    let dem = gis_core::DemGrid::from_ascii_grid(&ascii).map_err(Raster)?;
+    if dem.ncols != preset.ncols || dem.nrows != preset.nrows {
+        return Err(Raster(format!(
+            "generated preset grid {}x{} did not match requested {}x{}",
+            dem.ncols, dem.nrows, preset.ncols, preset.nrows
+        )));
+    }
+
+    let mut min_z = f64::INFINITY;
+    for &z in &dem.data {
+        if !z.is_finite() || (z - dem.nodata).abs() < 1e-9 {
+            return Err(Raster(
+                "generated preset contains NODATA or non-finite cell".to_owned(),
+            ));
+        }
+        min_z = min_z.min(z);
+    }
+
+    let scale = preset.elevation_scale / DEFAULT_PRESET_ELEVATION_SCALE;
+    let elevations_m: Vec<f64> = if (scale - 1.0).abs() <= f64::EPSILON {
+        dem.data
+    } else {
+        dem.data
+            .into_iter()
+            .map(|z| min_z + (z - min_z) * scale)
+            .collect()
+    };
+
+    for &z in &elevations_m {
+        if !z.is_finite() || z.abs() > MAX_ABS_ELEVATION_M {
+            return Err(Raster(format!(
+                "preset elevation {z} m exceeds +/-{MAX_ABS_ELEVATION_M} m"
+            )));
+        }
+    }
+
+    Ok(ImportedTerrain {
+        asset_name: preset.asset_name.clone(),
+        crs: PRESET_CRS.to_owned(),
+        ncols: dem.ncols,
+        nrows: dem.nrows,
+        xllcorner: PRESET_XLLCORNER_M,
+        yllcorner: PRESET_YLLCORNER_M,
+        cellsize_m: PRESET_CELLSIZE_M,
+        elevations_m,
+    })
+}
+
+/// Encodes an [`ImportedTerrain`] bit-exact into little-endian bytes for
+/// in-session caching inside `AssetDb`.
+#[allow(dead_code)]
+pub fn encode_imported_terrain_grid(terrain: &ImportedTerrain) -> Vec<u8> {
+    let name_bytes = terrain.asset_name.as_bytes();
+    let crs_bytes = terrain.crs.as_bytes();
+    let cap = GRID_MAGIC.len()
+        + 4
+        + name_bytes.len()
+        + 4
+        + crs_bytes.len()
+        + 4
+        + 4
+        + 8 * 3
+        + terrain.elevations_m.len() * 8;
+    let mut out = Vec::with_capacity(cap);
+    out.extend_from_slice(GRID_MAGIC);
+    out.extend_from_slice(&(name_bytes.len() as u32).to_le_bytes());
+    out.extend_from_slice(name_bytes);
+    out.extend_from_slice(&(crs_bytes.len() as u32).to_le_bytes());
+    out.extend_from_slice(crs_bytes);
+    out.extend_from_slice(&(terrain.ncols as u32).to_le_bytes());
+    out.extend_from_slice(&(terrain.nrows as u32).to_le_bytes());
+    out.extend_from_slice(&terrain.xllcorner.to_le_bytes());
+    out.extend_from_slice(&terrain.yllcorner.to_le_bytes());
+    out.extend_from_slice(&terrain.cellsize_m.to_le_bytes());
+    for &z in &terrain.elevations_m {
+        out.extend_from_slice(&z.to_le_bytes());
+    }
+    out
+}
+
+/// Decodes and fail-closed validates an [`ImportedTerrain`] previously written
+/// by [`encode_imported_terrain_grid`].
+#[allow(dead_code)]
+pub fn decode_imported_terrain_grid(
+    bytes: &[u8],
+) -> Result<ImportedTerrain, GeoTerrainAdapterError> {
+    use GeoTerrainAdapterError::{Format, Raster};
+
+    let mut rest = bytes
+        .strip_prefix(GRID_MAGIC.as_slice())
+        .ok_or_else(|| Format("cached imported terrain has bad header".to_owned()))?;
+
+    let take_u32 = |buf: &mut &[u8]| -> Result<u32, GeoTerrainAdapterError> {
+        let (head, tail) = buf
+            .split_at_checked(4)
+            .ok_or_else(|| Format("cached imported terrain is truncated".to_owned()))?;
+        *buf = tail;
+        Ok(u32::from_le_bytes(head.try_into().unwrap()))
+    };
+    let take_f64 = |buf: &mut &[u8]| -> Result<f64, GeoTerrainAdapterError> {
+        let (head, tail) = buf
+            .split_at_checked(8)
+            .ok_or_else(|| Format("cached imported terrain is truncated".to_owned()))?;
+        *buf = tail;
+        Ok(f64::from_le_bytes(head.try_into().unwrap()))
+    };
+    let take_str = |buf: &mut &[u8], max_len: usize| -> Result<String, GeoTerrainAdapterError> {
+        let len = take_u32(buf)? as usize;
+        if len > max_len {
+            return Err(Format(
+                "cached imported terrain string exceeds limit".to_owned(),
+            ));
+        }
+        let (head, tail) = buf
+            .split_at_checked(len)
+            .ok_or_else(|| Format("cached imported terrain is truncated".to_owned()))?;
+        *buf = tail;
+        std::str::from_utf8(head)
+            .map(str::to_owned)
+            .map_err(|e| Format(format!("cached imported terrain is not UTF-8: {e}")))
+    };
+
+    let asset_name = take_str(&mut rest, MAX_ASSET_NAME_LEN)?;
+    validate_asset_name(&asset_name)?;
+    let crs = take_str(&mut rest, MAX_CRS_LEN)?;
+    if crs.trim().is_empty() || crs.chars().any(|c| c.is_control()) {
+        return Err(Raster(format!(
+            "CRS definition must be 1..={MAX_CRS_LEN} printable bytes"
+        )));
+    }
+
+    let ncols = take_u32(&mut rest)? as usize;
+    let nrows = take_u32(&mut rest)? as usize;
+    let range = MIN_GRID_DIM..=MAX_GRID_DIM;
+    if !range.contains(&ncols) || !range.contains(&nrows) {
+        return Err(Raster(format!(
+            "grid {ncols}x{nrows} is outside {MIN_GRID_DIM}..={MAX_GRID_DIM} per axis"
+        )));
+    }
+    let xllcorner = take_f64(&mut rest)?;
+    let yllcorner = take_f64(&mut rest)?;
+    let cellsize_m = take_f64(&mut rest)?;
+    if !(MIN_CELL_SIZE_M..=MAX_CELL_SIZE_M).contains(&cellsize_m)
+        || !xllcorner.is_finite()
+        || !yllcorner.is_finite()
+    {
+        return Err(Raster(format!(
+            "origin ({xllcorner}, {yllcorner}) or cell size {cellsize_m} is out of range"
+        )));
+    }
+
+    let count = ncols
+        .checked_mul(nrows)
+        .ok_or_else(|| Raster("grid cell count overflow".to_owned()))?;
+    if rest.len() != count.saturating_mul(8) {
+        return Err(Format(
+            "cached imported terrain sample count does not match dimensions".to_owned(),
+        ));
+    }
+    let mut elevations_m = Vec::with_capacity(count);
+    for _ in 0..count {
+        let z = take_f64(&mut rest)?;
+        if !z.is_finite() || z.abs() > MAX_ABS_ELEVATION_M {
+            return Err(Raster(format!(
+                "elevation {z} m is non-finite or exceeds +/-{MAX_ABS_ELEVATION_M} m"
+            )));
+        }
+        elevations_m.push(z);
+    }
+
+    Ok(ImportedTerrain {
+        asset_name,
+        crs,
+        ncols,
+        nrows,
+        xllcorner,
+        yllcorner,
+        cellsize_m,
+        elevations_m,
+    })
 }

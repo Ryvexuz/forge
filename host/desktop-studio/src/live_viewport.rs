@@ -10,12 +10,18 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
+pub mod captured_env;
+pub mod user_scene;
 mod wear_material;
+use captured_env::CapturedEnvironment;
+use user_scene::{
+    MAX_USER_TRIANGLES, UserMaterial, UserMaterialState, UserScene, build_user_atlas_and_materials,
+};
 pub use wear_material::add_wear_material;
 
 use asset_db::{
-    AssetDb, AssetKind, AssetWatcher, DerivedCache, DerivedKey, ProvenanceRecord,
-    WatchChangeKind, sha256_hex,
+    AssetDb, AssetKind, AssetWatcher, DerivedCache, DerivedKey, ProvenanceRecord, WatchChangeKind,
+    sha256_hex,
 };
 use color::ocio::WorkingSpace;
 use color::ocio_lut::{LutDomain, SharedAcesDisplayContext};
@@ -28,9 +34,8 @@ use gpu::compute_rt::GpuPathTracer;
 use gpu::ray_query::{RayQueryInput, RayQueryInstance, RayQueryService};
 use gpu::rt_types::{
     GpuAddressMode, GpuHdriEnvMap, GpuLut3D, GpuRtMaterial, GpuRtTriangle, GpuTextureAtlas,
-    GpuTextureDesc, GpuTextureFilter, GpuTextureFormat, MAT_EMISSIVE,
-    RayTracingBackend, RtCamera, RtEnvironment, RtLutDomain, RtRenderOptions, RtRenderParams,
-    RtScene, RtToneMapMode,
+    GpuTextureDesc, GpuTextureFilter, GpuTextureFormat, MAT_EMISSIVE, RayTracingBackend, RtCamera,
+    RtEnvironment, RtLutDomain, RtRenderOptions, RtRenderParams, RtScene, RtToneMapMode,
 };
 
 const ACES_LUT_SOURCE_TAG: &[u8] = b"OCIO_BUILTIN_V5_ACES20_SDR_REC709_V1";
@@ -122,7 +127,10 @@ impl StudioAssetSync {
         let mut reloaded = Vec::new();
         let mut mirror = Vec::new();
         for ch in &change_set.changes {
-            if matches!(ch.change, WatchChangeKind::Created | WatchChangeKind::Modified) {
+            if matches!(
+                ch.change,
+                WatchChangeKind::Created | WatchChangeKind::Modified
+            ) {
                 let mut pmap = BTreeMap::new();
                 pmap.insert("uri".to_string(), ch.uri.clone());
                 let prov = ProvenanceRecord::new(
@@ -271,6 +279,89 @@ pub fn load_or_bake_aces_lut3d(
     Ok((lut, false))
 }
 
+/// Everything that differs between the built-in showcase and a project scene.
+struct SceneState {
+    rt_scene: RtScene,
+    scene_objects: Vec<LiveSceneObject>,
+    material_names: Vec<String>,
+    base_emissions: Vec<[f32; 3]>,
+    albedo_tex_id: u32,
+}
+
+/// Inspector-editable scalar fields captured at material compile time so resyncs
+/// (`keep_edits = true`) and per-object material updates carry over only the fields
+/// the user actually modified in the inspector.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct MaterialScalars {
+    base_color: [f32; 3],
+    roughness: f32,
+    metallic: f32,
+    emission: [f32; 3],
+    ior: f32,
+}
+
+impl MaterialScalars {
+    fn from_rt_material(mat: &GpuRtMaterial) -> Self {
+        Self {
+            base_color: mat.base_color,
+            roughness: mat.roughness,
+            metallic: mat.metallic,
+            emission: mat.emission,
+            ior: mat.ior,
+        }
+    }
+
+    fn apply_edits(
+        self,
+        current: &GpuRtMaterial,
+        current_base_emission: [f32; 3],
+        dst: &mut GpuRtMaterial,
+        dst_base_emission: &mut [f32; 3],
+    ) {
+        if current.base_color != self.base_color {
+            dst.base_color = current.base_color;
+        }
+        if current.roughness != self.roughness {
+            dst.roughness = current.roughness;
+        }
+        if current.metallic != self.metallic {
+            dst.metallic = current.metallic;
+        }
+        if current.emission != self.emission || current_base_emission != self.emission {
+            dst.emission = current.emission;
+            *dst_base_emission = if current_base_emission != self.emission {
+                current_base_emission
+            } else {
+                current.emission
+            };
+        }
+        if current.ior != self.ior {
+            dst.ior = current.ior;
+        }
+    }
+
+    fn differs_from(self, current: &GpuRtMaterial, current_base_emission: [f32; 3]) -> bool {
+        current.base_color != self.base_color
+            || current.roughness != self.roughness
+            || current.metallic != self.metallic
+            || current.emission != self.emission
+            || current_base_emission != self.emission
+            || current.ior != self.ior
+    }
+}
+
+/// The project scene on display, with the showcase kept for when it is closed.
+struct UserSceneSlot {
+    label: String,
+    focus: ([f32; 3], f32),
+    /// Where the project places each object, before viewport edits.
+    placed: Vec<[f32; 3]>,
+    materials: UserMaterialState,
+    /// Compiled inspector-editable scalars for each object before viewport inspector edits.
+    compiled_scalars: Vec<MaterialScalars>,
+    showcase: SceneState,
+}
+
 /// Interactive Wave 3 GPU Path-Tracer + Hardware Ray-Query Picker + OCIO ACES 2.0 Engine.
 pub struct LiveViewportEngine {
     pub path_tracer: GpuPathTracer,
@@ -290,8 +381,12 @@ pub struct LiveViewportEngine {
     pub accum_rgba8: Vec<u8>,
     pub accum_w: u32,
     pub accum_h: u32,
+    default_hdri: GpuHdriEnvMap,
+    captured_env: Option<CapturedEnvironment>,
     last_aov: ViewportAovMode,
     last_aces_enabled: bool,
+    user: Option<UserSceneSlot>,
+    user_stale: bool,
 }
 
 impl LiveViewportEngine {
@@ -299,51 +394,26 @@ impl LiveViewportEngine {
         let t_cold0 = Instant::now();
         let gpu_ctx =
             gpu::shared_context().map_err(|e| format!("shared GpuContext init failed: {e}"))?;
-        let mut path_tracer =
-            GpuPathTracer::with_context(gpu_ctx.clone(), RayTracingBackend::Auto)
-                .map_err(|e| format!("GpuPathTracer init failed: {e}"))?;
-        let mut ray_query = RayQueryService::with_context(gpu_ctx, RayTracingBackend::Auto)
+        let mut path_tracer = GpuPathTracer::with_context(gpu_ctx.clone(), RayTracingBackend::Auto)
+            .map_err(|e| format!("GpuPathTracer init failed: {e}"))?;
+        let ray_query = RayQueryService::with_context(gpu_ctx, RayTracingBackend::Auto)
             .map_err(|e| format!("RayQueryService init failed: {e}"))?;
         let (aces_lut, aces_lut_cache_hit) = load_or_bake_aces_lut3d(derived_cache)?;
         let hdri = GpuHdriEnvMap::studio_softbox_dome(64, 32);
-
-        let ShowcaseSceneInit {
-            mut rt_scene,
-            objects: scene_objects,
-            material_names,
-            base_emissions,
-            albedo_tex_id,
-        } = build_studio_showcase_scene()?;
-
-        let meshes: Vec<Vec<GpuRtTriangle>> =
-            scene_objects.iter().map(|o| o.local_tris.clone()).collect();
-        let instances: Vec<RayQueryInstance> = scene_objects
-            .iter()
-            .enumerate()
-            .map(|(idx, obj)| RayQueryInstance {
-                mesh_id: obj.mesh_id,
-                transform: obj.transform.to_row_major_3x4(),
-                custom_index: idx as u32,
-                mask: 0xFF,
-            })
-            .collect();
-
-        ray_query
-            .upload_meshes_and_instances(&meshes, &instances)
-            .map_err(|e| format!("RayQueryService upload failed: {e}"))?;
-
-        rebuild_world_triangles(&scene_objects, &mut rt_scene)?;
         path_tracer
             .set_lut3d(Some(&aces_lut))
             .map_err(|e| format!("set_lut3d failed: {e}"))?;
         path_tracer
             .set_hdri_env(Some(&hdri))
             .map_err(|e| format!("set_hdri_env failed: {e}"))?;
-        path_tracer
-            .upload_scene(&mut rt_scene)
-            .map_err(|e| format!("GpuPathTracer upload_scene failed: {e}"))?;
 
-        let last_cold_build_ms = t_cold0.elapsed().as_secs_f64() * 1e3;
+        let SceneState {
+            rt_scene,
+            scene_objects,
+            material_names,
+            base_emissions,
+            albedo_tex_id,
+        } = build_studio_showcase_scene()?;
 
         let env = RtEnvironment {
             enabled: false,
@@ -354,7 +424,7 @@ impl LiveViewportEngine {
             ..RtEnvironment::default()
         };
 
-        Ok(Self {
+        let mut engine = Self {
             path_tracer,
             ray_query,
             rt_scene,
@@ -362,10 +432,12 @@ impl LiveViewportEngine {
             material_names,
             base_emissions,
             env,
+            default_hdri: hdri.clone(),
+            captured_env: None,
             hdri,
             aces_lut,
             aces_lut_cache_hit,
-            last_cold_build_ms,
+            last_cold_build_ms: 0.0,
             last_tlas_refit_ms: 0.0,
             last_material_upload_ms: 0.0,
             albedo_tex_id,
@@ -374,7 +446,431 @@ impl LiveViewportEngine {
             accum_h: 0,
             last_aov: ViewportAovMode::Beauty,
             last_aces_enabled: true,
-        })
+            user: None,
+            user_stale: false,
+        };
+        engine.upload_active_scene()?;
+        engine.last_cold_build_ms = t_cold0.elapsed().as_secs_f64() * 1e3;
+        Ok(engine)
+    }
+
+    /// Uploads `scene_objects` as new meshes to the picker and the path tracer.
+    fn upload_active_scene(&mut self) -> Result<(), String> {
+        let meshes: Vec<Vec<GpuRtTriangle>> = self
+            .scene_objects
+            .iter()
+            .map(|o| o.local_tris.clone())
+            .collect();
+        self.ray_query
+            .upload_meshes_and_instances(&meshes, &query_instances(&self.scene_objects))
+            .map_err(|e| format!("RayQueryService upload failed: {e}"))?;
+        rebuild_world_triangles(&self.scene_objects, &mut self.rt_scene)?;
+        self.path_tracer
+            .upload_scene(&mut self.rt_scene)
+            .map_err(|e| format!("GpuPathTracer upload_scene failed: {e}"))
+    }
+
+    fn swap_scene(&mut self, other: &mut SceneState) {
+        std::mem::swap(&mut self.rt_scene, &mut other.rt_scene);
+        std::mem::swap(&mut self.scene_objects, &mut other.scene_objects);
+        std::mem::swap(&mut self.material_names, &mut other.material_names);
+        std::mem::swap(&mut self.base_emissions, &mut other.base_emissions);
+        std::mem::swap(&mut self.albedo_tex_id, &mut other.albedo_tex_id);
+    }
+
+    /// Swaps `next` in and uploads it, leaving the replaced scene in `next`.
+    /// When the upload fails, the previous scene stays active.
+    fn replace_scene(&mut self, next: &mut SceneState) -> Result<(), String> {
+        self.swap_scene(next);
+        let uploaded = self.upload_active_scene();
+        if uploaded.is_err() {
+            self.swap_scene(next);
+            let _ = self.upload_active_scene();
+        }
+        uploaded
+    }
+
+    /// Most triangles a project scene may have on this GPU.
+    #[must_use]
+    pub fn max_user_triangles(&self) -> usize {
+        let limits = &self.path_tracer.context().limits;
+        let bytes = u64::from(limits.max_storage_buffer_binding_size).min(limits.max_buffer_size);
+        let fit = bytes / std::mem::size_of::<GpuRtTriangle>() as u64;
+        usize::try_from(fit)
+            .unwrap_or(usize::MAX)
+            .min(MAX_USER_TRIANGLES)
+    }
+
+    /// Label of the project scene on display, or `None` for the showcase.
+    #[must_use]
+    pub fn user_scene_label(&self) -> Option<&str> {
+        self.user.as_ref().map(|user| user.label.as_str())
+    }
+
+    /// Center and radius of the project scene on display.
+    #[must_use]
+    pub fn user_scene_focus(&self) -> Option<([f32; 3], f32)> {
+        self.user.as_ref().map(|user| user.focus)
+    }
+
+    /// The project geometry changed, so the next frame must convert it again.
+    pub fn mark_user_scene_stale(&mut self) {
+        self.user_stale = true;
+    }
+
+    #[must_use]
+    pub fn needs_user_scene(&self) -> bool {
+        self.user.is_none() || self.user_stale
+    }
+
+    /// Displays `scene`. `keep_edits` carries the viewport's transform, live-applied
+    /// material maps, and inspector scalar edits over from the previous version of the
+    /// same objects.
+    pub fn show_user_scene(
+        &mut self,
+        mut scene: UserScene,
+        keep_edits: bool,
+    ) -> Result<(), String> {
+        if keep_edits && let Some(user) = &self.user {
+            for (index, slot) in scene.object_materials.iter_mut().enumerate() {
+                if slot.is_none()
+                    && let Some(Some(prev_mat)) = user.materials.object_materials.get(index)
+                {
+                    *slot = Some(prev_mat.clone());
+                }
+            }
+        }
+        let (label, focus) = (scene.label.clone(), scene.focus());
+        let (mut next, materials) = scene.into_state()?;
+        self.check_tables_gpu_budget(&next.rt_scene.texture_atlas, &self.hdri)?;
+        let compiled_scalars: Vec<MaterialScalars> = next
+            .rt_scene
+            .materials
+            .iter()
+            .map(MaterialScalars::from_rt_material)
+            .collect();
+        let placed: Vec<_> = next
+            .scene_objects
+            .iter()
+            .map(|o| o.transform.translation)
+            .collect();
+        if keep_edits && let Some(user) = &self.user {
+            for (index, object) in next.scene_objects.iter_mut().enumerate() {
+                let (Some(old), Some(was)) =
+                    (self.scene_objects.get(index), user.placed.get(index))
+                else {
+                    continue;
+                };
+                for (k, was) in was.iter().enumerate() {
+                    object.transform.translation[k] += old.transform.translation[k] - was;
+                }
+                object.transform.rotation_euler = old.transform.rotation_euler;
+                object.transform.scale = old.transform.scale;
+                // Keep only scalar fields the user actually edited in the inspector so new
+                // material values and texture multipliers are not overwritten.
+                if old.transform.material_id as usize == index
+                    && let (Some(edited), Some(&baseline)) = (
+                        self.rt_scene.materials.get(index),
+                        user.compiled_scalars.get(index),
+                    )
+                {
+                    let old_base_em = self
+                        .base_emissions
+                        .get(index)
+                        .copied()
+                        .unwrap_or(edited.emission);
+                    baseline.apply_edits(
+                        edited,
+                        old_base_em,
+                        &mut next.rt_scene.materials[index],
+                        &mut next.base_emissions[index],
+                    );
+                }
+            }
+        }
+        self.replace_scene(&mut next)?;
+        let showcase = self.user.take().map_or(next, |user| user.showcase);
+        self.user = Some(UserSceneSlot {
+            label,
+            focus,
+            placed,
+            materials,
+            compiled_scalars,
+            showcase,
+        });
+        self.user_stale = false;
+        Ok(())
+    }
+
+    /// Returns the active captured EXR environment, if one is loaded.
+    #[must_use]
+    pub fn captured_env(&self) -> Option<&CapturedEnvironment> {
+        self.captured_env.as_ref()
+    }
+
+    /// Returns `true` when a captured EXR environment overrides the default studio dome.
+    #[must_use]
+    pub fn has_captured_env(&self) -> bool {
+        self.captured_env.is_some()
+    }
+
+    /// Installs a decoded [`CapturedEnvironment`] on the live path tracer.
+    ///
+    /// Checks the GPU storage buffer budget before uploading; on error the previous
+    /// environment stays active.
+    pub fn set_captured_env(&mut self, captured: CapturedEnvironment) -> Result<(), String> {
+        self.check_tables_gpu_budget(&self.rt_scene.texture_atlas, &captured.hdri)?;
+        self.path_tracer
+            .set_hdri_env(Some(&captured.hdri))
+            .map_err(|e| format!("set_captured_env failed: {e}"))?;
+        self.hdri = captured.hdri.clone();
+        self.captured_env = Some(captured);
+        Ok(())
+    }
+
+    /// Decodes an OpenEXR environment from bytes and installs it on the live path tracer.
+    pub fn load_captured_env_from_bytes(
+        &mut self,
+        label: impl Into<String>,
+        bytes: &[u8],
+    ) -> Result<(), String> {
+        let captured = CapturedEnvironment::from_exr_bytes(label, bytes)?;
+        self.set_captured_env(captured)
+    }
+
+    /// Reads and decodes an OpenEXR environment from `path` and installs it on the live path tracer.
+    pub fn load_captured_env_from_path(&mut self, path: &Path) -> Result<(), String> {
+        let captured = CapturedEnvironment::from_exr_file(path)?;
+        self.set_captured_env(captured)
+    }
+
+    /// Clears any captured EXR environment and restores the default studio softbox dome.
+    /// Returns `false` when the default environment was already active.
+    pub fn clear_captured_env(&mut self) -> Result<bool, String> {
+        if self.captured_env.is_none() {
+            return Ok(false);
+        }
+        self.path_tracer
+            .set_hdri_env(Some(&self.default_hdri))
+            .map_err(|e| format!("clear_captured_env failed: {e}"))?;
+        self.hdri = self.default_hdri.clone();
+        self.captured_env = None;
+        Ok(true)
+    }
+
+    /// Applies `material` (normal, roughness, metallic, coat, and/or albedo maps) to the
+    /// active project scene. Pass `object_id = None` to apply to every user object, or
+    /// `Some(id)` to target one object.
+    pub fn set_user_material(
+        &mut self,
+        object_id: Option<u64>,
+        material: UserMaterial,
+    ) -> Result<(), String> {
+        material.validate()?;
+        let stored = (!material.is_default()).then_some(material);
+        self.apply_user_material_change(object_id, stored, true)?;
+        Ok(())
+    }
+
+    /// Restores the default W17-C vertex-color material on the targeted user object(s).
+    /// Returns `false` when no custom material was set on the target(s).
+    pub fn clear_user_material(&mut self, object_id: Option<u64>) -> Result<bool, String> {
+        self.apply_user_material_change(object_id, None, false)
+    }
+
+    /// Returns the active [`UserMaterial`] attached to user object `object_id`, if any.
+    #[must_use]
+    pub fn user_material(&self, object_id: u64) -> Option<&UserMaterial> {
+        let user = self.user.as_ref()?;
+        let index = self
+            .scene_objects
+            .iter()
+            .position(|o| o.transform.object_id == object_id)?;
+        user.materials
+            .object_materials
+            .get(index)
+            .and_then(Option::as_ref)
+    }
+
+    fn apply_user_material_change(
+        &mut self,
+        object_id: Option<u64>,
+        material: Option<UserMaterial>,
+        reset_target_edits: bool,
+    ) -> Result<bool, String> {
+        if self.user.is_none() {
+            return Err("No project scene is active in the live viewport".into());
+        }
+        let target_indices: Vec<usize> = match object_id {
+            Some(id) => {
+                let idx = self
+                    .scene_objects
+                    .iter()
+                    .position(|o| o.transform.object_id == id)
+                    .ok_or_else(|| format!("User scene object #{id} not found"))?;
+                vec![idx]
+            }
+            None => (0..self.scene_objects.len()).collect(),
+        };
+
+        let mut user = self.user.take().expect("checked above");
+        let prev_materials = user.materials.object_materials.clone();
+        let prev_surface_flags = user.materials.surface_uv_active.clone();
+
+        let mut changed = false;
+        for &idx in &target_indices {
+            let slot_changed = user
+                .materials
+                .object_materials
+                .get_mut(idx)
+                .is_some_and(|slot| {
+                    if *slot != material {
+                        *slot = material.clone();
+                        true
+                    } else {
+                        false
+                    }
+                });
+            let edits_to_reset = reset_target_edits
+                && user.compiled_scalars.get(idx).is_some_and(|&baseline| {
+                    self.rt_scene.materials.get(idx).is_some_and(|cur| {
+                        let base_em = self
+                            .base_emissions
+                            .get(idx)
+                            .copied()
+                            .unwrap_or(cur.emission);
+                        baseline.differs_from(cur, base_em)
+                    })
+                });
+            if slot_changed || edits_to_reset {
+                changed = true;
+            }
+        }
+        if !changed {
+            self.user = Some(user);
+            return Ok(false);
+        }
+
+        let mut staged_objects = self.scene_objects.clone();
+        let built = build_user_atlas_and_materials(&mut staged_objects, &mut user.materials);
+        let (new_atlas, new_palette_id, mut new_materials, uvs_changed) = match built {
+            Ok(res) => res,
+            Err(err) => {
+                user.materials.object_materials = prev_materials;
+                user.materials.surface_uv_active = prev_surface_flags;
+                self.user = Some(user);
+                return Err(err);
+            }
+        };
+
+        if let Err(err) = self.check_tables_gpu_budget(&new_atlas, &self.hdri) {
+            user.materials.object_materials = prev_materials;
+            user.materials.surface_uv_active = prev_surface_flags;
+            self.user = Some(user);
+            return Err(err);
+        }
+
+        let new_compiled_scalars: Vec<MaterialScalars> = new_materials
+            .iter()
+            .map(MaterialScalars::from_rt_material)
+            .collect();
+        let mut new_base_emissions: Vec<[f32; 3]> =
+            new_materials.iter().map(|m| m.emission).collect();
+
+        // Preserve inspector scalar edits on objects that were not targeted by this change.
+        for idx in 0..new_materials.len() {
+            if target_indices.contains(&idx) {
+                continue;
+            }
+            if let (Some(cur), Some(&baseline)) = (
+                self.rt_scene.materials.get(idx),
+                user.compiled_scalars.get(idx),
+            ) {
+                let cur_base_em = self
+                    .base_emissions
+                    .get(idx)
+                    .copied()
+                    .unwrap_or(cur.emission);
+                baseline.apply_edits(
+                    cur,
+                    cur_base_em,
+                    &mut new_materials[idx],
+                    &mut new_base_emissions[idx],
+                );
+            }
+        }
+
+        let prev_objects = std::mem::replace(&mut self.scene_objects, staged_objects);
+        let prev_atlas = std::mem::replace(&mut self.rt_scene.texture_atlas, new_atlas);
+        let prev_rt_materials = std::mem::replace(&mut self.rt_scene.materials, new_materials);
+        let prev_albedo_id = std::mem::replace(&mut self.albedo_tex_id, new_palette_id);
+        let prev_emissions = std::mem::replace(&mut self.base_emissions, new_base_emissions);
+        let prev_compiled_scalars =
+            std::mem::replace(&mut user.compiled_scalars, new_compiled_scalars);
+
+        let upload_res = (|| -> Result<(), String> {
+            if uvs_changed {
+                rebuild_world_triangles(&self.scene_objects, &mut self.rt_scene)?;
+            }
+            self.path_tracer
+                .upload_scene(&mut self.rt_scene)
+                .map_err(|e| format!("upload_scene after material map update failed: {e}"))
+        })();
+
+        if let Err(err) = upload_res {
+            self.scene_objects = prev_objects;
+            self.rt_scene.texture_atlas = prev_atlas;
+            self.rt_scene.materials = prev_rt_materials;
+            self.albedo_tex_id = prev_albedo_id;
+            self.base_emissions = prev_emissions;
+            user.materials.object_materials = prev_materials;
+            user.materials.surface_uv_active = prev_surface_flags;
+            user.compiled_scalars = prev_compiled_scalars;
+            if uvs_changed {
+                let _ = rebuild_world_triangles(&self.scene_objects, &mut self.rt_scene);
+            }
+            let _ = self.path_tracer.upload_scene(&mut self.rt_scene);
+            self.user = Some(user);
+            return Err(err);
+        }
+
+        self.user = Some(user);
+        Ok(true)
+    }
+
+    fn check_tables_gpu_budget(
+        &self,
+        atlas: &GpuTextureAtlas,
+        hdri: &GpuHdriEnvMap,
+    ) -> Result<(), String> {
+        let limits = &self.path_tracer.context().limits;
+        let max_bytes =
+            u64::from(limits.max_storage_buffer_binding_size).min(limits.max_buffer_size);
+        let lut_bytes = (self.aces_lut.entries.len() as u64).saturating_mul(16);
+        let atlas_bytes = atlas_gpu_bytes(atlas);
+        let hdri_bytes = hdri_gpu_bytes(hdri);
+        let total = lut_bytes
+            .saturating_add(atlas_bytes)
+            .saturating_add(hdri_bytes);
+        if total > max_bytes {
+            return Err(format!(
+                "Environment and material maps require {total} bytes, exceeding GPU storage buffer limit {max_bytes} bytes"
+            ));
+        }
+        Ok(())
+    }
+
+    /// Returns to the showcase with its earlier edits. `false` when it was already shown.
+    pub fn show_showcase(&mut self) -> Result<bool, String> {
+        let Some(mut user) = self.user.take() else {
+            return Ok(false);
+        };
+        if let Err(e) = self.replace_scene(&mut user.showcase) {
+            self.user = Some(user);
+            return Err(e);
+        }
+        self.user_stale = false;
+        Ok(true)
     }
 
     #[must_use]
@@ -409,6 +905,13 @@ impl LiveViewportEngine {
         self.scene_objects
             .iter_mut()
             .find(|o| o.transform.object_id == object_id)
+    }
+
+    /// The object selected when nothing else is: the project's first, or GoldSphere.
+    #[must_use]
+    pub fn default_object_id(&self) -> Option<u64> {
+        let index = usize::from(self.user.is_none());
+        self.scene_objects.get(index).map(|o| o.transform.object_id)
     }
 
     /// Ray-picks an object in the viewport using shared `RayQueryService::batch_closest_hit`.
@@ -449,18 +952,7 @@ impl LiveViewportEngine {
     /// Incrementally updates `RayQueryService` TLAS instances (zero BLAS rebuild) and syncs
     /// transformed triangles to `GpuPathTracer` without regenerating source meshes.
     pub fn sync_object_transforms(&mut self) -> Result<(f64, f64), String> {
-        let instances: Vec<RayQueryInstance> = self
-            .scene_objects
-            .iter()
-            .enumerate()
-            .map(|(idx, obj)| RayQueryInstance {
-                mesh_id: obj.mesh_id,
-                transform: obj.transform.to_row_major_3x4(),
-                custom_index: idx as u32,
-                mask: 0xFF,
-            })
-            .collect();
-
+        let instances = query_instances(&self.scene_objects);
         let tlas_ms = self
             .ray_query
             .update_tlas_instances(&instances)
@@ -489,7 +981,8 @@ impl LiveViewportEngine {
         Ok(ms)
     }
 
-    /// Replaces the albedo texture in `rt_scene.texture_atlas` and re-uploads to GPU.
+    /// Replaces the showcase floor's albedo texture and re-uploads to GPU. While a project
+    /// scene is displayed, the texture waits with the showcase: that scene has its own colors.
     pub fn reload_albedo_texture_rgba8(
         &mut self,
         width: u32,
@@ -511,6 +1004,14 @@ impl LiveViewportEngine {
                 rgba,
             )
             .map_err(|e| format!("reload_albedo_texture_rgba8 failed: {e}"))?;
+        if let Some(user) = &mut self.user {
+            user.showcase.rt_scene.texture_atlas = atlas;
+            user.showcase.albedo_tex_id = tex_id;
+            if let Some(floor_mat) = user.showcase.rt_scene.materials.get_mut(0) {
+                floor_mat.albedo_tex = tex_id;
+            }
+            return Ok(());
+        }
         self.rt_scene.texture_atlas = atlas;
         self.albedo_tex_id = tex_id;
         if let Some(floor_mat) = self.rt_scene.materials.get_mut(0) {
@@ -589,8 +1090,8 @@ impl LiveViewportEngine {
             self.last_aces_enabled = inspector.lighting.aces_ocio_enabled;
         }
 
-        let low_res_nav = inspector.accum.is_navigating
-            || inspector.quality_mode == ViewportQualityMode::Preview;
+        let low_res_nav =
+            inspector.accum.is_navigating || inspector.quality_mode == ViewportQualityMode::Preview;
         let div = if low_res_nav {
             inspector.accum.interactive_scale_div.max(1)
         } else {
@@ -670,8 +1171,7 @@ impl LiveViewportEngine {
 
         inspector.accum_dirty = false;
         inspector.accum.accumulated_spp = out.total_samples;
-        inspector.accum.converged =
-            !low_res_nav && out.total_samples >= inspector.accum.target_spp;
+        inspector.accum.converged = !low_res_nav && out.total_samples >= inspector.accum.target_spp;
         inspector.accum.is_navigating = false;
         inspector.accum.last_render_width = render_w;
         inspector.accum.last_render_height = render_h;
@@ -818,12 +1318,16 @@ pub fn decode_ppm_rgba8(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
             out.extend_from_slice(&[scale(r.into())?, scale(g.into())?, scale(b.into())?, 255]);
         }
     } else if magic == "P3" {
-        let mut samples = std::str::from_utf8(&bytes[i..]).map_err(|e| e.to_string())?
+        let mut samples = std::str::from_utf8(&bytes[i..])
+            .map_err(|e| e.to_string())?
             .lines()
             .flat_map(|line| line.split('#').next().unwrap().split_ascii_whitespace());
         let mut next = || {
-            let value = samples.next().ok_or("P3 PPM pixel payload truncated")?
-                .parse::<u32>().map_err(|_| "invalid P3 PPM sample")?;
+            let value = samples
+                .next()
+                .ok_or("P3 PPM pixel payload truncated")?
+                .parse::<u32>()
+                .map_err(|_| "invalid P3 PPM sample")?;
             scale(value)
         };
         for _ in 0..len / 4 {
@@ -864,15 +1368,50 @@ fn linear_to_srgb_ch(c: f32) -> f32 {
     }
 }
 
-struct ShowcaseSceneInit {
-    rt_scene: RtScene,
-    objects: Vec<LiveSceneObject>,
-    material_names: Vec<String>,
-    base_emissions: Vec<[f32; 3]>,
-    albedo_tex_id: u32,
+fn atlas_gpu_bytes(atlas: &GpuTextureAtlas) -> u64 {
+    let mut vec4s = 0_u64;
+    for id in 0..atlas.len() as u32 {
+        vec4s = vec4s.saturating_add(6);
+        if let Some(desc) = atlas.desc(id) {
+            let mut w = u64::from(desc.width);
+            let mut h = u64::from(desc.height);
+            vec4s = vec4s.saturating_add(w.saturating_mul(h));
+            if desc.generate_mipmaps {
+                let mut mips = 1_u32;
+                while (w > 1 || h > 1) && mips < 16 {
+                    w = (w / 2).max(1);
+                    h = (h / 2).max(1);
+                    vec4s = vec4s.saturating_add(w.saturating_mul(h));
+                    mips += 1;
+                }
+            }
+        }
+    }
+    vec4s.saturating_mul(16)
 }
 
-fn build_studio_showcase_scene() -> Result<ShowcaseSceneInit, String> {
+fn hdri_gpu_bytes(hdri: &GpuHdriEnvMap) -> u64 {
+    let pixels = hdri.pixels.len() as u64;
+    let marginal = (hdri.marginal_cdf.len() as u64).div_ceil(4);
+    let conditional = (hdri.conditional_cdf.len() as u64).div_ceil(4);
+    let meta = 6_u64;
+    (pixels + marginal + conditional + meta).saturating_mul(16)
+}
+
+fn query_instances(objects: &[LiveSceneObject]) -> Vec<RayQueryInstance> {
+    objects
+        .iter()
+        .enumerate()
+        .map(|(idx, obj)| RayQueryInstance {
+            mesh_id: obj.mesh_id,
+            transform: obj.transform.to_row_major_3x4(),
+            custom_index: idx as u32,
+            mask: 0xFF,
+        })
+        .collect()
+}
+
+fn build_studio_showcase_scene() -> Result<SceneState, String> {
     let mut scene = RtScene::new();
 
     // Procedural checker albedo texture (128x128 RGBA8 sRGB)
@@ -911,7 +1450,8 @@ fn build_studio_showcase_scene() -> Result<ShowcaseSceneInit, String> {
     let gold_mat = GpuRtMaterial::metallic_roughness([0.96, 0.77, 0.35], 1.0, 0.16);
     let glass_mat = GpuRtMaterial::dielectric([0.96, 0.99, 1.0], 1.5);
     let skin_mat = GpuRtMaterial::skin([0.82, 0.61, 0.50], 0.38, 0.55, [1.0, 0.38, 0.22]);
-    let cloth_mat = GpuRtMaterial::cloth([0.22, 0.38, 0.68], 0.62, [0.85, 0.90, 1.0], 0.32, 0.25, 0.0);
+    let cloth_mat =
+        GpuRtMaterial::cloth([0.22, 0.38, 0.68], 0.62, [0.85, 0.90, 1.0], 0.32, 0.25, 0.0);
     let pedestal_mat = GpuRtMaterial::metallic_roughness([0.26, 0.29, 0.34], 0.12, 0.42);
     let light_mat = GpuRtMaterial::emissive([18.0, 16.5, 14.2]);
 
@@ -934,7 +1474,7 @@ fn build_studio_showcase_scene() -> Result<ShowcaseSceneInit, String> {
     ];
     let base_emissions: Vec<[f32; 3]> = scene.materials.iter().map(|m| m.emission).collect();
 
-    let objects = vec![
+    let scene_objects = vec![
         make_quad_object(
             1,
             "StudioFloor",
@@ -965,15 +1505,7 @@ fn build_studio_showcase_scene() -> Result<ShowcaseSceneInit, String> {
             0.50,
             (16, 24),
         ),
-        make_sphere_object(
-            4,
-            "SkinBust",
-            3,
-            m_skin,
-            [0.0, 1.05, -0.55],
-            0.45,
-            (16, 24),
-        ),
+        make_sphere_object(4, "SkinBust", 3, m_skin, [0.0, 1.05, -0.55], 0.45, (16, 24)),
         make_box_object(
             5,
             "ClothBanner",
@@ -1004,9 +1536,9 @@ fn build_studio_showcase_scene() -> Result<ShowcaseSceneInit, String> {
         ),
     ];
 
-    Ok(ShowcaseSceneInit {
+    Ok(SceneState {
         rt_scene: scene,
-        objects,
+        scene_objects,
         material_names,
         base_emissions,
         albedo_tex_id: checker_tex,
@@ -1022,7 +1554,14 @@ fn make_quad_object(
 ) -> LiveSceneObject {
     let mut tmp = RtScene::new();
     tmp.add_quad(quad[0], quad[1], quad[2], quad[3], material_id);
-    build_live_object(id, name, mesh_id, material_id, [0.0, 0.0, 0.0], tmp.triangles)
+    build_live_object(
+        id,
+        name,
+        mesh_id,
+        material_id,
+        [0.0, 0.0, 0.0],
+        tmp.triangles,
+    )
 }
 
 fn make_box_object(
@@ -1052,7 +1591,13 @@ fn make_sphere_object(
     stacks_slices: (u32, u32),
 ) -> LiveSceneObject {
     let mut tmp = RtScene::new();
-    tmp.add_uv_sphere([0.0, 0.0, 0.0], radius, stacks_slices.0, stacks_slices.1, material_id);
+    tmp.add_uv_sphere(
+        [0.0, 0.0, 0.0],
+        radius,
+        stacks_slices.0,
+        stacks_slices.1,
+        material_id,
+    );
     build_live_object(id, name, mesh_id, material_id, center, tmp.triangles)
 }
 
@@ -1067,8 +1612,7 @@ fn build_live_object(
     let mut bmin = [f32::INFINITY; 3];
     let mut bmax = [f32::NEG_INFINITY; 3];
     for t in &local_tris {
-        let pts = [t.p0, add3(t.p0, t.e1), add3(t.p0, t.e2)];
-        for p in pts {
+        for p in user_scene::triangle_corners(t) {
             for k in 0..3 {
                 bmin[k] = bmin[k].min(p[k]);
                 bmax[k] = bmax[k].max(p[k]);
@@ -1120,7 +1664,11 @@ pub(super) fn freeze_scene(
         rebuild_world_triangles(objects, &mut frozen)?;
     }
     if inspector.material_dirty {
-        apply_light_scale(&mut frozen, base_emissions, inspector.lighting.light_intensity);
+        apply_light_scale(
+            &mut frozen,
+            base_emissions,
+            inspector.lighting.light_intensity,
+        );
     }
     Ok(frozen)
 }
@@ -1145,8 +1693,21 @@ fn rebuild_world_triangles(
             let t2 = xform_vec_norm(m, tri.t2);
             // The builder also invalidates area-light geometry and triangle IDs on a refit.
             rt_scene.add_triangle_full(
-                p0, p1, p2, n0, n1, n2, t0, t1, t2, tri.tangent_sign,
-                tri.uv0, tri.uv1, tri.uv2, tri.flags, mat_id,
+                p0,
+                p1,
+                p2,
+                n0,
+                n1,
+                n2,
+                t0,
+                t1,
+                t2,
+                tri.tangent_sign,
+                tri.uv0,
+                tri.uv1,
+                tri.uv2,
+                tri.flags,
+                mat_id,
             );
         }
     }
@@ -1215,9 +1776,9 @@ fn rebuilding_an_expanded_scene_replaces_only_the_direct_geometry() {
 #[test]
 fn background_snapshot_applies_pending_transform_and_light_without_touching_editor() {
     let mut live = build_studio_showcase_scene().unwrap();
-    rebuild_world_triangles(&live.objects, &mut live.rt_scene).unwrap();
+    rebuild_world_triangles(&live.scene_objects, &mut live.rt_scene).unwrap();
     let count = live.rt_scene.triangles.len();
-    let floor = live.objects[0].transform.material_id;
+    let floor = live.scene_objects[0].transform.material_id;
     let floor_min = |s: &RtScene| {
         s.triangles
             .iter()
@@ -1227,8 +1788,8 @@ fn background_snapshot_applies_pending_transform_and_light_without_touching_edit
             .unwrap()
     };
     let before = floor_min(&live.rt_scene);
-    live.objects[0].transform.translation[0] += 2.25;
-    live.objects.last_mut().unwrap().transform.translation[1] += 1.25;
+    live.scene_objects[0].transform.translation[0] += 2.25;
+    live.scene_objects.last_mut().unwrap().transform.translation[1] += 1.25;
     live.rt_scene.materials[1].roughness = 0.27;
     let mut inspector = ViewportInspectorState::default();
     inspector.mark_scene_transform_changed();
@@ -1236,7 +1797,7 @@ fn background_snapshot_applies_pending_transform_and_light_without_touching_edit
     inspector.lighting.light_intensity = 0.5;
     let scene = freeze_scene(
         &live.rt_scene,
-        &live.objects,
+        &live.scene_objects,
         &live.base_emissions,
         &inspector,
     )

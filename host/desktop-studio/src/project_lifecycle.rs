@@ -9,12 +9,13 @@
 //! opened or last saved.
 use crate::{
     DesktopStudioApp,
+    background_actions::MeshFormat,
     daw_io::RecordState,
     dcc_stage::DccStageState,
     document_undo::DocumentKind,
     eda_board_doc::EdaBoardDocument,
     image_import, material_graph_session,
-    modes_ui::{UiRect, draw_button, resolve_scratch_file},
+    modes_ui::{PATH_BROWSE_BTN, UiRect, draw_button, resolve_scratch_file},
     path_requests::{
         AuthoringPathKind, PathKind, PathRequestKind, PathRequestOptions, PathRequestOutcome,
         PathRequestPhase, check_new_folder_target, check_parent_folder, check_writable_target,
@@ -36,6 +37,10 @@ use std::{
 type Digest = [u8; 32];
 
 const QUICKSAVE: &str = "studio_quicksave.bssession";
+
+/// Frames of a reel exported in the background from the path prompt, the same
+/// as when the prompt waits for it.
+const PROMPT_MP4_FRAMES: usize = 30;
 
 /// A studio document category the close guard reports when it has unsaved edits.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -304,12 +309,14 @@ impl DesktopStudioApp {
     ) {
         self.cancel_contact();
         self.project.prompt = None;
+        self.close_file_browser();
         self.path_requests
             .open_with_options(kind, initial_text, options);
     }
 
     /// Cancels any active typed path request without modifying files on disk.
     pub fn cancel_path_request(&mut self) -> bool {
+        self.close_file_browser();
         if self.path_requests.cancel() {
             self.mode_status = "Cancelled".into();
             true
@@ -328,9 +335,10 @@ impl DesktopStudioApp {
         let Some(req) = self.path_requests.active().cloned() else {
             return Err("No active path request".into());
         };
+        let kind = PathKind::from(req.kind);
         match req.phase {
             PathRequestPhase::Editing => {
-                let path = match normalize_request_path(req.kind, &req.text) {
+                let path = match normalize_request_path(kind, &req.text) {
                     Ok(path) => path,
                     Err(err) => {
                         self.path_requests.fail_to_editing(err.clone());
@@ -338,14 +346,14 @@ impl DesktopStudioApp {
                         return Err(err);
                     }
                 };
-                if req.kind.is_write() {
+                if kind.is_write() {
                     if let Err(err) = check_parent_folder(&path, req.options.create_missing_parents)
                     {
                         self.path_requests.fail_to_editing(err.clone());
                         self.mode_status = err.clone();
                         return Err(err);
                     }
-                    if !req.kind.is_folder() && target_exists(&path) {
+                    if !kind.is_folder() && target_exists(&path) {
                         if path.is_dir() {
                             let err = format!("Target path is a directory: {}", path.display());
                             self.path_requests.fail_to_editing(err.clone());
@@ -355,22 +363,19 @@ impl DesktopStudioApp {
                         self.path_requests
                             .enter_overwrite_confirmation(path.clone());
                         self.mode_status = format!("Confirm overwrite of {}", file_label(&path));
-                        return Ok(PathRequestOutcome::NeedsOverwriteConfirmation {
-                            kind: req.kind,
-                            path,
-                        });
+                        return Ok(PathRequestOutcome::NeedsOverwriteConfirmation { kind, path });
                     }
                     match self.execute_path_request(
-                        req.kind,
+                        kind,
                         &path,
                         false,
                         req.options.create_missing_parents,
                     ) {
                         Ok(written) => {
                             self.path_requests
-                                .finish_completed(req.kind, written.clone(), false);
+                                .finish_completed(kind, written.clone(), false);
                             Ok(PathRequestOutcome::Completed {
-                                kind: req.kind,
+                                kind,
                                 path: written,
                                 overwrote_existing: false,
                             })
@@ -382,23 +387,23 @@ impl DesktopStudioApp {
                         }
                     }
                 } else {
-                    if let Err(err) = validate_read_target(req.kind, &path) {
+                    if let Err(err) = validate_read_target(kind, &path) {
                         self.path_requests.fail_to_editing(err.clone());
                         self.mode_status = err.clone();
                         return Err(err);
                     }
-                    if req.kind == PathRequestKind::ProjectOpen && self.project_is_dirty() {
+                    if kind == PathRequestKind::ProjectOpen && self.project_is_dirty() {
                         let unsaved = self.unsaved_documents().join(", ");
                         self.path_requests
                             .enter_discard_confirmation(path.clone(), unsaved.clone());
                         return Ok(PathRequestOutcome::NeedsDiscardConfirmation { path, unsaved });
                     }
-                    match self.execute_path_request(req.kind, &path, false, false) {
+                    match self.execute_path_request(kind, &path, false, false) {
                         Ok(opened) => {
                             self.path_requests
-                                .finish_completed(req.kind, opened.clone(), false);
+                                .finish_completed(kind, opened.clone(), false);
                             Ok(PathRequestOutcome::Completed {
-                                kind: req.kind,
+                                kind,
                                 path: opened,
                                 overwrote_existing: false,
                             })
@@ -413,16 +418,16 @@ impl DesktopStudioApp {
             }
             PathRequestPhase::ConfirmOverwrite { target } => {
                 match self.execute_path_request(
-                    req.kind,
+                    kind,
                     &target,
                     true,
                     req.options.create_missing_parents,
                 ) {
                     Ok(written) => {
                         self.path_requests
-                            .finish_completed(req.kind, written.clone(), true);
+                            .finish_completed(kind, written.clone(), true);
                         Ok(PathRequestOutcome::Completed {
-                            kind: req.kind,
+                            kind,
                             path: written,
                             overwrote_existing: true,
                         })
@@ -565,6 +570,12 @@ impl DesktopStudioApp {
             A::SaveDawSong => self.save_daw_song_to_path(path, parents, overwrite),
             A::ImportFootage => self.import_footage(path),
             A::ImportPicture => self.import_picture(path),
+            A::ExportMediaMp4
+                if self.background_ui_actions() && self.can_export_mp4_in_background() =>
+            {
+                self.start_mp4_export_with_options(path, PROMPT_MP4_FRAMES, parents, overwrite)
+                    .map(drop)
+            }
             A::ExportMediaMp4 => self.export_media_mp4_to_path(path, parents, overwrite),
             A::ExportMediaEdl => self.export_media_edl_to_path(path, parents, overwrite),
             A::ExportEdaGerber => self.export_eda_gerber_to_folder(path, parents),
@@ -576,7 +587,12 @@ impl DesktopStudioApp {
                 .model_command(&format!("model_open {}", path.display()))
                 .map(drop),
             A::SaveModel => self.save_model_to_path(path, parents, overwrite),
+            A::ExportGamePackage if self.background_ui_actions() => self
+                .start_game_package_to_folder(path, parents, None)
+                .map(drop),
             A::ExportGamePackage => self.export_game_package_to_folder(path, parents),
+            A::ImportEnvironment => self.load_viewport_environment(path),
+            A::ImportMshMesh => self.set_up_msh_study(path),
         }
     }
 
@@ -650,6 +666,11 @@ impl DesktopStudioApp {
         allow_overwrite: bool,
         create_missing_parents: bool,
     ) -> Result<PathBuf, String> {
+        if let PathRequestKind::Authoring(kind) = kind {
+            return self
+                .execute_authoring_path(kind, path, allow_overwrite, create_missing_parents)
+                .map(|()| path.to_path_buf());
+        }
         if kind.is_write() {
             check_parent_folder(path, create_missing_parents)?;
             check_writable_target(path)?;
@@ -719,7 +740,8 @@ impl DesktopStudioApp {
                 PathRequestKind::ProjectOpen
                 | PathRequestKind::ImportDem
                 | PathRequestKind::ImportObj
-                | PathRequestKind::ImportGlb => unreachable!("write branch"),
+                | PathRequestKind::ImportGlb
+                | PathRequestKind::Authoring(_) => unreachable!("write branch"),
             }
         } else {
             validate_read_target(kind, path)?;
@@ -733,11 +755,11 @@ impl DesktopStudioApp {
                     Ok(path.to_path_buf())
                 }
                 PathRequestKind::ImportObj => {
-                    self.load_obj_from_path(path)?;
+                    self.import_mesh_from_prompt(MeshFormat::Obj, path)?;
                     Ok(path.to_path_buf())
                 }
                 PathRequestKind::ImportGlb => {
-                    let _ = self.load_glb_from_path(path)?;
+                    self.import_mesh_from_prompt(MeshFormat::Glb, path)?;
                     Ok(path.to_path_buf())
                 }
                 PathRequestKind::ProjectSaveAs
@@ -747,7 +769,8 @@ impl DesktopStudioApp {
                 | PathRequestKind::ExportGeoSvg
                 | PathRequestKind::ExportImagePng
                 | PathRequestKind::ExportDccHeroGlb
-                | PathRequestKind::ExportPlayableLevel => unreachable!("read branch"),
+                | PathRequestKind::ExportPlayableLevel
+                | PathRequestKind::Authoring(_) => unreachable!("read branch"),
             }
         }
     }
@@ -1011,8 +1034,10 @@ impl DesktopStudioApp {
         self.mark_all_documents_saved();
     }
 
-    /// A loaded project brings its studio documents with it.
+    /// A loaded project brings its studio documents with it. A mesh import that
+    /// is still running belongs to the scene before the load.
     pub(crate) fn apply_project_docs(&self, data: &StudioSessionData) {
+        self.background_actions.cancel_import();
         *self.project.docs.borrow_mut() = data.studio_docs.clone();
     }
 
@@ -1166,6 +1191,7 @@ impl DesktopStudioApp {
         next.camera_zoom = self.camera_zoom;
         next.frame_index = self.frame_index;
         next.asset_sync = self.asset_sync.take();
+        next.background_actions = self.background_actions.for_next_project();
         next
     }
 
@@ -1354,6 +1380,7 @@ impl DesktopStudioApp {
 
     fn open_confirm_new(&mut self) {
         self.cancel_contact();
+        self.close_file_browser();
         self.path_requests.cancel();
         let unsaved = self.unsaved_documents().join(", ");
         self.project.prompt = Some(Prompt {
@@ -1382,7 +1409,20 @@ impl DesktopStudioApp {
     }
 
     fn path_request_event(&mut self, ev: HostEvent) {
+        // The file list is modal over the prompt. Down opens it.
+        if self.file_browser_event(ev) {
+            return;
+        }
         match ev {
+            HostEvent::ViewportPointerDown {
+                x,
+                y,
+                right_button: false,
+                ..
+            } if PATH_BROWSE_BTN.contains(x, y) => {
+                // Refused while a confirmation is pending, which shows no button.
+                self.open_file_browser();
+            }
             HostEvent::TextChar(ch) => self.path_requests.push_char(ch),
             HostEvent::TextBackspace => self.path_requests.pop_char(),
             HostEvent::TextEscape => {
@@ -1507,6 +1547,11 @@ impl DesktopStudioApp {
         if let Some(error) = &req.error {
             let error: String = error.chars().take(96).collect();
             fb.draw_text(330, 370, 1, &error, rgb(255, 135, 114));
+        } else if req.phase == PathRequestPhase::Editing {
+            fb.draw_text(330, 370, 1, "Type a path, or press Down to browse", muted);
+        }
+        if req.phase == PathRequestPhase::Editing {
+            draw_button(fb, PATH_BROWSE_BTN, "BROWSE  [DOWN]", muted, false);
         }
         draw_button(
             fb,
@@ -1522,7 +1567,7 @@ impl DesktopStudioApp {
             muted,
             false,
         );
-        fb.fnv1a_hash()
+        self.draw_file_browser()
     }
 }
 

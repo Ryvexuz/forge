@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use asset_db::AssetKind;
+use foundation::json::{JsonOptions, JsonValue, parse_json_with_options, to_json_canonical};
 use game_runtime::play::PlayableGame;
 use gis_core::LonLat;
 use gis_core::facade::{
@@ -28,6 +29,34 @@ use vector2d::path::{FillRule, Path as VecPath};
 use vector2d::render::render as render_vector_scene;
 use vector2d::scene::{ClipDef, DrawCmd, PaintRef, Scene};
 use vector2d::stroke::{LineCap, LineJoin, StrokeStyle};
+
+use crate::live_adapters::geo_terrain::{
+    ImportedTerrain, decode_imported_terrain_grid, encode_imported_terrain_grid,
+    terrain_from_geotiff_path, terrain_from_raster,
+};
+
+/// `AssetDb` URI storing metadata for the most recently imported real GeoTIFF terrain.
+pub const LAST_IMPORTED_TERRAIN_URI: &str = "geo://terrain/last_imported.json";
+/// `AssetDb` URI storing the validated exact elevation grid for the most recently
+/// imported real terrain when it can be carried unchanged by `geo_terrain_bridge`.
+pub const LAST_IMPORTED_TERRAIN_GRID_URI: &str = "geo://terrain/last_imported_grid.bin";
+/// Project-document key storing the remembered imported terrain reference in `.bssession`.
+pub const GEO_IMPORTED_TERRAIN_DOC_KEY: &str = "geo_imported_terrain";
+
+const REMEMBERED_TERRAIN_FORMAT: &str = "broadsword.geo_imported_terrain";
+const REMEMBERED_TERRAIN_VERSION: u64 = 1;
+const MAX_REMEMBERED_TERRAIN_BYTES: usize = 64 * 1024;
+const MAX_REMEMBERED_TERRAIN_DEPTH: usize = 6;
+const REMEMBERED_TERRAIN_KEYS: &[&str] = &[
+    "adapter_error",
+    "crs",
+    "dem_path",
+    "dims",
+    "format",
+    "name",
+    "target_crs",
+    "version",
+];
 
 /// Matches `game_runtime::play::TERRAIN_GRID_N` (64 cells -> 65x65 vertices).
 pub const GAME_TERRAIN_GRID_N: usize = 64;
@@ -2675,6 +2704,7 @@ pub fn run_geo_real_pipeline(
     let handoff = build_game_terrain_handoff(&dataset, doc)?;
     let session = create_game_runtime_session(&handoff);
     let accuracy = verify_terrain_elevation_accuracy(&dataset, &handoff, &session, 17, 0.1)?;
+    record_last_imported_terrain(config, &dataset, doc)?;
 
     let summary = GeoRealImportSummary {
         name: dataset.name.clone(),
@@ -2697,4 +2727,327 @@ pub fn run_geo_real_pipeline(
     };
 
     Ok((dataset, map, handoff, summary))
+}
+
+/// Metadata describing the most recently imported real GeoTIFF terrain so
+/// `geo_live_terrain` can run on it by default instead of a preset.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RememberedGeoTerrain {
+    pub name: String,
+    pub dem_path: PathBuf,
+    pub target_crs: Option<String>,
+    pub crs: String,
+    pub dims: (usize, usize),
+    /// Exact adapter refusal when the imported raster cannot be passed unchanged
+    /// to `geo_terrain_bridge` (e.g. geographic CRS, NODATA holes, > 256x256).
+    pub adapter_error: Option<String>,
+}
+
+fn record_last_imported_terrain(
+    config: &GeoImportConfig,
+    dataset: &GeoRealDataset,
+    doc: &mut LiveDocument,
+) -> Result<(), String> {
+    let dem_path =
+        std::fs::canonicalize(&config.dem_path).unwrap_or_else(|_| config.dem_path.clone());
+    let adapter_error = match terrain_from_raster(&dataset.name, &dataset.raster) {
+        Ok(terrain) => {
+            let bytes = encode_imported_terrain_grid(&terrain);
+            let mut grid_meta = BTreeMap::new();
+            grid_meta.insert("format".into(), "broadsword.geo_imported_grid.v1".into());
+            grid_meta.insert("name".into(), terrain.asset_name.clone());
+            grid_meta.insert("crs".into(), terrain.crs.clone());
+            grid_meta.insert(
+                "dims".into(),
+                format!("{}x{}", terrain.ncols, terrain.nrows),
+            );
+            doc.db.upsert(
+                LAST_IMPORTED_TERRAIN_GRID_URI,
+                AssetKind::Generic,
+                bytes,
+                grid_meta,
+            );
+            None
+        }
+        Err(err) => {
+            let _ = doc.db.remove_by_uri(LAST_IMPORTED_TERRAIN_GRID_URI);
+            Some(err.to_string())
+        }
+    };
+
+    let info = RememberedGeoTerrain {
+        name: dataset.name.clone(),
+        dem_path,
+        target_crs: config.target_crs.clone(),
+        crs: dataset.raster.crs_definition().to_owned(),
+        dims: (dataset.raster.width(), dataset.raster.height()),
+        adapter_error,
+    };
+    let encoded = encode_remembered_terrain(&info)?;
+    let mut meta = BTreeMap::new();
+    meta.insert("format".into(), REMEMBERED_TERRAIN_FORMAT.into());
+    meta.insert("name".into(), info.name.clone());
+    meta.insert("crs".into(), info.crs.clone());
+    doc.db.upsert(
+        LAST_IMPORTED_TERRAIN_URI,
+        AssetKind::Generic,
+        encoded.into_bytes(),
+        meta,
+    );
+    Ok(())
+}
+
+/// Encodes a [`RememberedGeoTerrain`] into deterministic canonical JSON.
+pub fn encode_remembered_terrain(info: &RememberedGeoTerrain) -> Result<String, String> {
+    validate_remembered_terrain(info)?;
+    let dem_path = info.dem_path.to_str().ok_or_else(|| {
+        format!(
+            "imported DEM path is not valid UTF-8: {}",
+            info.dem_path.display()
+        )
+    })?;
+    let mut root = BTreeMap::new();
+    root.insert(
+        "format".to_owned(),
+        JsonValue::String(REMEMBERED_TERRAIN_FORMAT.to_owned()),
+    );
+    root.insert(
+        "version".to_owned(),
+        JsonValue::Int(REMEMBERED_TERRAIN_VERSION as i64),
+    );
+    root.insert("name".to_owned(), JsonValue::String(info.name.clone()));
+    root.insert(
+        "dem_path".to_owned(),
+        JsonValue::String(dem_path.to_owned()),
+    );
+    root.insert(
+        "target_crs".to_owned(),
+        info.target_crs
+            .as_ref()
+            .map_or(JsonValue::Null, |crs| JsonValue::String(crs.clone())),
+    );
+    root.insert("crs".to_owned(), JsonValue::String(info.crs.clone()));
+    root.insert(
+        "dims".to_owned(),
+        JsonValue::Array(vec![
+            JsonValue::Int(i64::try_from(info.dims.0).map_err(|_| "DEM width overflow")?),
+            JsonValue::Int(i64::try_from(info.dims.1).map_err(|_| "DEM height overflow")?),
+        ]),
+    );
+    root.insert(
+        "adapter_error".to_owned(),
+        info.adapter_error
+            .as_ref()
+            .map_or(JsonValue::Null, |err| JsonValue::String(err.clone())),
+    );
+    let encoded = to_json_canonical(&JsonValue::Object(root))
+        .map_err(|e| format!("failed to encode remembered terrain: {e}"))?;
+    if encoded.len() > MAX_REMEMBERED_TERRAIN_BYTES {
+        return Err(format!(
+            "remembered terrain payload ({} bytes) exceeds limit ({MAX_REMEMBERED_TERRAIN_BYTES})",
+            encoded.len()
+        ));
+    }
+    Ok(encoded)
+}
+
+/// Parses and fail-closed validates a [`RememberedGeoTerrain`] JSON payload.
+pub fn decode_remembered_terrain(payload: &str) -> Result<RememberedGeoTerrain, String> {
+    if payload.is_empty() || payload.len() > MAX_REMEMBERED_TERRAIN_BYTES {
+        return Err(format!(
+            "remembered terrain payload size ({} bytes) out of bounds",
+            payload.len()
+        ));
+    }
+    let root = parse_json_with_options(
+        payload,
+        JsonOptions::strict(MAX_REMEMBERED_TERRAIN_BYTES, MAX_REMEMBERED_TERRAIN_DEPTH),
+    )
+    .map_err(|e| format!("malformed remembered terrain JSON: {e}"))?;
+    let map = root
+        .as_object()
+        .ok_or("remembered terrain JSON must be an object")?;
+    for key in REMEMBERED_TERRAIN_KEYS {
+        if !map.contains_key(*key) {
+            return Err(format!("remembered terrain missing required field `{key}`"));
+        }
+    }
+    if let Some(unknown) = map
+        .keys()
+        .find(|k| !REMEMBERED_TERRAIN_KEYS.contains(&k.as_str()))
+    {
+        return Err(format!("remembered terrain has unknown field `{unknown}`"));
+    }
+
+    let format = map
+        .get("format")
+        .and_then(JsonValue::as_str)
+        .ok_or("remembered terrain `format` must be a string")?;
+    if format != REMEMBERED_TERRAIN_FORMAT {
+        return Err(format!(
+            "unsupported remembered terrain format `{format}` (expected `{REMEMBERED_TERRAIN_FORMAT}`)"
+        ));
+    }
+    let version = map
+        .get("version")
+        .and_then(JsonValue::as_u64)
+        .ok_or("remembered terrain `version` must be an integer")?;
+    if version != REMEMBERED_TERRAIN_VERSION {
+        return Err(format!(
+            "unsupported remembered terrain version {version} (expected {REMEMBERED_TERRAIN_VERSION})"
+        ));
+    }
+    let name = map
+        .get("name")
+        .and_then(JsonValue::as_str)
+        .ok_or("remembered terrain `name` must be a string")?
+        .to_owned();
+    let dem_path = PathBuf::from(
+        map.get("dem_path")
+            .and_then(JsonValue::as_str)
+            .ok_or("remembered terrain `dem_path` must be a string")?,
+    );
+    let target_crs = match map.get("target_crs") {
+        Some(JsonValue::Null) => None,
+        Some(JsonValue::String(s)) => Some(s.clone()),
+        _ => return Err("remembered terrain `target_crs` must be a string or null".into()),
+    };
+    let crs = map
+        .get("crs")
+        .and_then(JsonValue::as_str)
+        .ok_or("remembered terrain `crs` must be a string")?
+        .to_owned();
+    let dims_arr = map
+        .get("dims")
+        .and_then(JsonValue::as_array)
+        .ok_or("remembered terrain `dims` must be a 2-element array")?;
+    if dims_arr.len() != 2 {
+        return Err("remembered terrain `dims` must have 2 elements".into());
+    }
+    let w = dims_arr[0]
+        .as_u64()
+        .and_then(|v| usize::try_from(v).ok())
+        .ok_or("remembered terrain `dims[0]` must be a non-negative integer")?;
+    let h = dims_arr[1]
+        .as_u64()
+        .and_then(|v| usize::try_from(v).ok())
+        .ok_or("remembered terrain `dims[1]` must be a non-negative integer")?;
+    let adapter_error = match map.get("adapter_error") {
+        Some(JsonValue::Null) => None,
+        Some(JsonValue::String(s)) => Some(s.clone()),
+        _ => return Err("remembered terrain `adapter_error` must be a string or null".into()),
+    };
+
+    let info = RememberedGeoTerrain {
+        name,
+        dem_path,
+        target_crs,
+        crs,
+        dims: (w, h),
+        adapter_error,
+    };
+    validate_remembered_terrain(&info)?;
+    Ok(info)
+}
+
+fn validate_remembered_terrain(info: &RememberedGeoTerrain) -> Result<(), String> {
+    if info.name.trim().is_empty() || info.name.chars().any(char::is_control) {
+        return Err("remembered terrain `name` must be non-empty printable text".into());
+    }
+    let dem_str = info
+        .dem_path
+        .to_str()
+        .ok_or("remembered terrain `dem_path` must be UTF-8")?;
+    if dem_str.trim().is_empty() || dem_str.chars().any(char::is_control) {
+        return Err("remembered terrain `dem_path` must be non-empty printable text".into());
+    }
+    if info.crs.trim().is_empty() || info.crs.chars().any(char::is_control) {
+        return Err("remembered terrain `crs` must be non-empty printable text".into());
+    }
+    if let Some(target) = &info.target_crs
+        && (target.trim().is_empty() || target.chars().any(char::is_control))
+    {
+        return Err("remembered terrain `target_crs` must be non-empty printable text".into());
+    }
+    if info.dims.0 < 2 || info.dims.1 < 2 {
+        return Err(format!(
+            "remembered terrain dimensions {}x{} must be at least 2x2",
+            info.dims.0, info.dims.1
+        ));
+    }
+    Ok(())
+}
+
+/// Returns metadata for the most recently imported real terrain stored in `doc.db`, if any.
+pub fn last_imported_terrain(doc: &LiveDocument) -> Result<Option<RememberedGeoTerrain>, String> {
+    let Some(record) = doc.db.get_by_uri(LAST_IMPORTED_TERRAIN_URI) else {
+        return Ok(None);
+    };
+    let text = std::str::from_utf8(&record.payload)
+        .map_err(|e| format!("stored remembered terrain is not UTF-8: {e}"))?;
+    decode_remembered_terrain(text).map(Some)
+}
+
+/// Returns the cached validated [`ImportedTerrain`] grid stored in `doc.db`, if present.
+pub(crate) fn last_imported_terrain_grid(
+    doc: &LiveDocument,
+) -> Result<Option<ImportedTerrain>, String> {
+    let Some(record) = doc.db.get_by_uri(LAST_IMPORTED_TERRAIN_GRID_URI) else {
+        return Ok(None);
+    };
+    decode_imported_terrain_grid(&record.payload)
+        .map(Some)
+        .map_err(|e| e.to_string())
+}
+
+/// Resolves a [`RememberedGeoTerrain`] into an [`ImportedTerrain`] for `geo_terrain_bridge`.
+///
+/// Uses `cached_grid` when available (preserving in-session warps without re-reading disk),
+/// fails closed when the imported raster was recorded as unusable by the bridge, and
+/// otherwise reloads `info.dem_path` (re-applying `info.target_crs` if set).
+pub(crate) fn load_terrain_from_remembered(
+    info: &RememberedGeoTerrain,
+    cached_grid: Option<ImportedTerrain>,
+) -> Result<ImportedTerrain, String> {
+    if let Some(grid) = cached_grid
+        && grid.asset_name == info.name
+    {
+        return Ok(grid);
+    }
+    if let Some(err) = &info.adapter_error {
+        return Err(format!(
+            "imported terrain '{}' ({}) cannot be used by geo_live_terrain: {err}",
+            info.name,
+            info.dem_path.display()
+        ));
+    }
+    if let Some(target_crs) = &info.target_crs {
+        let mut cfg = GeoImportConfig::new(&info.dem_path, Vec::new());
+        cfg.name.clone_from(&info.name);
+        cfg.target_crs = Some(target_crs.clone());
+        let dataset = import_geo_dataset(&cfg).map_err(|e| {
+            format!(
+                "cannot reload imported terrain '{}' from {}: {e}",
+                info.name,
+                info.dem_path.display()
+            )
+        })?;
+        terrain_from_raster(&dataset.name, &dataset.raster).map_err(|e| {
+            format!(
+                "imported terrain '{}' ({}) cannot be used by geo_live_terrain: {e}",
+                info.name,
+                info.dem_path.display()
+            )
+        })
+    } else {
+        let mut terrain = terrain_from_geotiff_path(&info.dem_path).map_err(|e| {
+            format!(
+                "cannot reload imported terrain '{}' from {}: {e}",
+                info.name,
+                info.dem_path.display()
+            )
+        })?;
+        terrain.asset_name.clone_from(&info.name);
+        Ok(terrain)
+    }
 }

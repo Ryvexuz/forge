@@ -6,6 +6,7 @@ pub mod bench;
 pub mod bvh;
 pub mod dynlib;
 pub mod f16;
+pub mod flat_toml;
 pub mod hash;
 pub mod intersect;
 pub mod jobs;

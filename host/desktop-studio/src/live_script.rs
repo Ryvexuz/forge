@@ -3,13 +3,14 @@
 //! | verb | live document | bridge |
 //! |---|---|---|
 //! | `eda_live_thermal <name> <refdes=watts:height_mm\|@net=amps>...` | open `.bspcb2` board | [`eda_cad_thermal_bridge`] |
-//! | `geo_live_terrain <name> <dem.tif>` | GeoTIFF elevation model | [`geo_terrain_bridge`] |
+//! | `geo_live_terrain <name> [dem.tif]` | imported GeoTIFF (or active Geo preset) | [`geo_terrain_bridge`] |
 //! | `dcc_live_bundle <name> [ticks]` | open level | [`game_bundle_bridge`] |
 //! | `daw_live_mixdown <name> [target_lufs]` | open DAW song | [`daw_mixdown_bridge`] |
 //! | `image_live_pbr <name> [layer=channel]...` | painted image layers | [`pbr_texture_bridge`] |
 //! | `media_live_delivery <name> [target_lufs]` | media timeline | [`nle_delivery_bridge`] |
 //! | `dcc_live_lod <name> [ratio]...` | open model | [`dcc_lod_bridge`] |
 //! | `cad_live_fem <name> <material> <fix=side\|side=fx:fy:fz\|cells=n>...` | open CAD part | `live_adapters::cad_solid` |
+//! | `sim_live_case <name> [check_mesh]` | open Sim case/document | `live_adapters::sim_case` |
 //!
 //! The names keep each studio's prefix, so a workflow manifest can use them.
 //!
@@ -50,6 +51,7 @@ use crate::daw_mixdown_bridge::{self, DawMixdownSpec};
 use crate::dcc_lod_bridge::{self, DccMeshLodSpec};
 use crate::eda_cad_thermal_bridge::{self, EdaThermalBridgeSpec};
 use crate::game_bundle_bridge::{self, GameBundleEntitySpec, GameBundleSpec};
+use crate::geo_real_import::{self, GEO_IMPORTED_TERRAIN_DOC_KEY, RememberedGeoTerrain};
 use crate::geo_terrain_bridge::{self, GeoTerrainSpec};
 use crate::iw6_script::{clean, parse_count, parse_f64, safe_name};
 use crate::media_delivery::audio_mixdown::MixdownSpec;
@@ -70,13 +72,14 @@ use crate::live_adapters::daw_mixdown::{LiveMixdownOptions, live_mixdown_spec};
 use crate::live_adapters::eda_thermal::{
     ComponentThermalInput, EdaThermalAdapterConfig, eda_thermal_spec_from_document,
 };
-use crate::live_adapters::geo_terrain;
+use crate::live_adapters::geo_terrain::{self, DEFAULT_PRESET_GRID_DIM, PresetTerrain};
 use crate::live_adapters::level_bundle::{self, LevelBundleOptions, adapt_level_to_bundle};
 use crate::live_adapters::media_delivery::{MediaDeliveryOptions, deliver_media_workspace};
 use crate::live_adapters::model_lod::{LiveModelMesh, extract_from_model_scene};
 use crate::live_adapters::pbr_layers::{
     PbrLayerExtractConfig, extract_pbr_layers_spec_from_interactive,
 };
+use crate::live_adapters::sim_case::{self, SimCaseSpec};
 
 /// Script verbs handled by [`DesktopStudioApp::live_command`].
 pub(crate) const LIVE_VERBS: &[&str] = &[
@@ -214,46 +217,170 @@ fn run_eda_thermal(
     })
 }
 
-fn prepare_geo_terrain(name: &str, dem: &str) -> Result<LiveRun, String> {
+enum GeoRunSource {
+    File,
+    Imported(String),
+    Preset(String),
+}
+
+fn prepare_geo_terrain(
+    app: &DesktopStudioApp,
+    name: &str,
+    dem: Option<&&str>,
+) -> Result<LiveRun, String> {
     let name = run_name(name)?;
-    let mut terrain =
-        geo_terrain::terrain_from_geotiff_path(Path::new(dem)).map_err(|e| e.to_string())?;
-    terrain.asset_name.clone_from(&name);
-    let spec = geo_terrain::geo_terrain_spec!(geo_terrain_bridge, terrain);
+    let (spec, source) = if let Some(dem) = dem {
+        let mut terrain =
+            geo_terrain::terrain_from_geotiff_path(Path::new(dem)).map_err(|e| e.to_string())?;
+        terrain.asset_name.clone_from(&name);
+        (
+            geo_terrain::geo_terrain_spec!(geo_terrain_bridge, terrain),
+            GeoRunSource::File,
+        )
+    } else if let Some(remembered) = app.remembered_geo_terrain()? {
+        let cached_grid = geo_real_import::last_imported_terrain_grid(&app.workspace.context.doc)?;
+        let mut terrain = geo_real_import::load_terrain_from_remembered(&remembered, cached_grid)?;
+        terrain.asset_name.clone_from(&name);
+        (
+            geo_terrain::geo_terrain_spec!(geo_terrain_bridge, terrain),
+            GeoRunSource::Imported(remembered.name),
+        )
+    } else {
+        let geo = &app.workspace.interactive.geo;
+        let preset_name = geo.preset_name().to_owned();
+        let preset = PresetTerrain {
+            asset_name: name.clone(),
+            preset_name: preset_name.clone(),
+            elevation_scale: f64::from(geo.elevation_scale),
+            seed: geo.seed,
+            ncols: DEFAULT_PRESET_GRID_DIM,
+            nrows: DEFAULT_PRESET_GRID_DIM,
+        };
+        let terrain = geo_terrain::terrain_from_preset(&preset).map_err(|e| e.to_string())?;
+        (
+            geo_terrain::geo_terrain_spec!(geo_terrain_bridge, terrain),
+            GeoRunSource::Preset(preset_name),
+        )
+    };
     Ok(LiveRun {
         area: "geo",
         name,
-        bridge: Box::new(move |dir, db| run_geo_terrain(&spec, dir, db)),
+        bridge: Box::new(move |dir, db| run_geo_terrain(&spec, &source, dir, db)),
     })
 }
 
 fn run_geo_terrain(
     spec: &GeoTerrainSpec,
+    source: &GeoRunSource,
     dir: &Path,
     db: &mut AssetDb,
 ) -> Result<LiveOutput, String> {
     let out =
         geo_terrain_bridge::run_geo_terrain_bridge(spec, dir, db).map_err(|e| e.to_string())?;
     let files = out.artifacts;
+    let base_reply = format!(
+        "mesh={};metadata={};cells={}x{};triangles={};relief_m={:.3}",
+        files.mesh_uri,
+        files.metadata_uri,
+        out.ncols,
+        out.nrows,
+        out.mesh.triangle_count,
+        out.elevation_stats.relief_m
+    );
+    let (reply, status) = match source {
+        GeoRunSource::File => (
+            base_reply,
+            format!(
+                "Live terrain {}: {}x{} cells, {:.1} m relief",
+                out.asset_name, out.ncols, out.nrows, out.elevation_stats.relief_m
+            ),
+        ),
+        GeoRunSource::Imported(imported_name) => (
+            format!(
+                "{base_reply};source=imported;imported={}",
+                clean(imported_name)
+            ),
+            format!(
+                "Live terrain {} (imported {}): {}x{} cells, {:.1} m relief",
+                out.asset_name, imported_name, out.ncols, out.nrows, out.elevation_stats.relief_m
+            ),
+        ),
+        GeoRunSource::Preset(preset_name) => (
+            format!("{base_reply};source=preset;preset={}", clean(preset_name)),
+            format!(
+                "Live terrain {} (preset {}; no imported terrain): {}x{} cells, {:.1} m relief",
+                out.asset_name, preset_name, out.ncols, out.nrows, out.elevation_stats.relief_m
+            ),
+        ),
+    };
     Ok(LiveOutput {
-        reply: format!(
-            "mesh={};metadata={};cells={}x{};triangles={};relief_m={:.3}",
-            files.mesh_uri,
-            files.metadata_uri,
-            out.ncols,
-            out.nrows,
-            out.mesh.triangle_count,
-            out.elevation_stats.relief_m
-        ),
-        status: format!(
-            "Live terrain {}: {}x{} cells, {:.1} m relief",
-            out.asset_name, out.ncols, out.nrows, out.elevation_stats.relief_m
-        ),
+        reply,
+        status,
         files: vec![
             (files.mesh_uri, files.mesh_path),
             (files.png_uri, files.png_path),
             (files.csv_uri, files.csv_path),
             (files.metadata_uri, files.metadata_path),
+        ],
+    })
+}
+
+fn prepare_sim_case(
+    app: &DesktopStudioApp,
+    name: &str,
+    option: Option<&&str>,
+) -> Result<LiveRun, String> {
+    let name = run_name(name)?;
+    let check_mesh = match option {
+        None => false,
+        Some(&"check_mesh") => true,
+        Some(other) => {
+            return Err(format!(
+                "bad sim_live_case option '{other}' (expected check_mesh)"
+            ));
+        }
+    };
+    let spec = sim_case::extract_sim_case_spec(&name, &app.workspace.interactive.sim, check_mesh)
+        .map_err(|e| e.to_string())?;
+    Ok(LiveRun {
+        area: "sim",
+        name,
+        bridge: Box::new(move |dir, db| run_sim_case_live(&spec, dir, db)),
+    })
+}
+
+fn run_sim_case_live(
+    spec: &SimCaseSpec,
+    dir: &Path,
+    db: &mut AssetDb,
+) -> Result<LiveOutput, String> {
+    let out = sim_case::run_sim_case(spec, dir, db).map_err(|e| e.to_string())?;
+    Ok(LiveOutput {
+        reply: format!(
+            "manifest={};solution={};profile={};case={};tets={};dofs={};max_deflection_mm={:.6};max_stress_mpa={:.3};check_mesh={};converged={}",
+            out.manifest.uri,
+            out.beam_solution.uri,
+            out.profile_csv.uri,
+            out.case_name,
+            out.solution.tet_count,
+            out.solution.dof_count,
+            out.max_deflection_mm,
+            out.max_stress_mpa,
+            out.check_mesh,
+            out.solution.mesh_convergence_verified,
+        ),
+        status: format!(
+            "Live Sim {}: {} ({} tets, d={:.2}mm, stress={:.1}MPa)",
+            out.name,
+            out.case_name,
+            out.solution.tet_count,
+            out.max_deflection_mm,
+            out.max_stress_mpa,
+        ),
+        files: vec![
+            (out.beam_solution.uri, out.beam_solution.path),
+            (out.profile_csv.uri, out.profile_csv.path),
+            (out.manifest.uri, out.manifest.path),
         ],
     })
 }
@@ -985,7 +1112,12 @@ impl DesktopStudioApp {
             ["eda_live_thermal", name, loads @ ..] if !loads.is_empty() => {
                 prepare_eda_thermal(self, name, loads)
             }
-            ["geo_live_terrain", name, dem] => prepare_geo_terrain(name, dem),
+            ["geo_live_terrain", name, rest @ ..] if rest.len() <= 1 => {
+                prepare_geo_terrain(self, name, rest.first())
+            }
+            ["sim_live_case", name, rest @ ..] if rest.len() <= 1 => {
+                prepare_sim_case(self, name, rest.first())
+            }
             ["dcc_live_bundle", name, rest @ ..] if rest.len() <= 1 => {
                 prepare_level_bundle(self, name, rest.first())
             }
@@ -1113,6 +1245,64 @@ impl DesktopStudioApp {
             ));
         }
         reply
+    }
+
+    /// Returns metadata for the last imported real GeoTIFF terrain, checking
+    /// the current session's `AssetDb` first and then the saved project
+    /// document (`geo_imported_terrain`) when reopened from disk.
+    pub fn remembered_geo_terrain(&self) -> Result<Option<RememberedGeoTerrain>, String> {
+        if let Some(info) = geo_real_import::last_imported_terrain(&self.workspace.context.doc)? {
+            return Ok(Some(info));
+        }
+        match self.project_doc(GEO_IMPORTED_TERRAIN_DOC_KEY) {
+            Some(payload) => geo_real_import::decode_remembered_terrain(&payload).map(Some),
+            None => Ok(None),
+        }
+    }
+
+    /// Returns `true` when a real terrain has been imported in this session or
+    /// remembered in the open project.
+    #[must_use]
+    pub fn has_imported_geo_terrain(&self) -> bool {
+        self.remembered_geo_terrain().ok().flatten().is_some()
+    }
+
+    /// Stages the last imported terrain metadata into the open project's
+    /// studio documents so it survives project save and reopen.
+    pub fn sync_remembered_geo_terrain_doc(&mut self) -> Result<bool, String> {
+        let Some(info) = geo_real_import::last_imported_terrain(&self.workspace.context.doc)?
+        else {
+            return Ok(false);
+        };
+        let encoded = geo_real_import::encode_remembered_terrain(&info)?;
+        self.set_project_doc(GEO_IMPORTED_TERRAIN_DOC_KEY, encoded)?;
+        Ok(true)
+    }
+
+    /// Runs `geo_live_terrain` on an explicit GeoTIFF path, the last imported
+    /// terrain by default, or Geo Studio's active preset when none was imported.
+    pub fn run_geo_live_terrain(
+        &mut self,
+        name: &str,
+        dem: Option<&Path>,
+    ) -> Result<String, String> {
+        let dem_str = dem
+            .map(|p| {
+                p.to_str()
+                    .ok_or_else(|| format!("DEM path is not valid UTF-8: {}", p.display()))
+            })
+            .transpose()?;
+        let run = prepare_geo_terrain(self, name, dem_str.as_ref())?;
+        self.run_live(run)
+    }
+
+    /// Runs `sim_live_case` on the open Sim Analysis case/document, matching
+    /// the Sim Studio UI solve (`check_mesh = false`) or 2x mesh check
+    /// (`check_mesh = true`).
+    pub fn run_sim_live_case(&mut self, name: &str, check_mesh: bool) -> Result<String, String> {
+        let option = check_mesh.then_some("check_mesh");
+        let run = prepare_sim_case(self, name, option.as_ref())?;
+        self.run_live(run)
     }
 
     /// Checks the project's indexed files against the disk.

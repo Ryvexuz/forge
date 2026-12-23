@@ -8,7 +8,8 @@
 //! [`PathRequestKind`] holds the prompts the Studio panels list. The documents
 //! edited in the DAW, Media, Image, EDA, CAD and Model editors use
 //! [`AuthoringPathKind`]. [`PathKind`] is either of them, and every function
-//! here takes both.
+//! here takes both. An open request holds a [`PathRequestKind`], whose
+//! [`PathRequestKind::Authoring`] carries the kinds of the authoring studios.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
@@ -46,23 +47,27 @@ pub enum PathRequestKind {
     ImportObj,
     /// Import a binary glTF 2.0 (`.glb`) mesh into the Studio VisBuffer.
     ImportGlb,
+    /// The document of an authoring studio. As a [`PathKind`] this is
+    /// [`PathKind::Authoring`].
+    Authoring(AuthoringPathKind),
 }
 
 impl PathRequestKind {
     /// Returns `true` when this request writes a file to disk.
     #[must_use]
     pub const fn is_write(self) -> bool {
-        matches!(
-            self,
+        match self {
             Self::ProjectSaveAs
-                | Self::ExportCadStep
-                | Self::ExportCadStl
-                | Self::ExportCadGcode
-                | Self::ExportGeoSvg
-                | Self::ExportImagePng
-                | Self::ExportDccHeroGlb
-                | Self::ExportPlayableLevel
-        )
+            | Self::ExportCadStep
+            | Self::ExportCadStl
+            | Self::ExportCadGcode
+            | Self::ExportGeoSvg
+            | Self::ExportImagePng
+            | Self::ExportDccHeroGlb
+            | Self::ExportPlayableLevel => true,
+            Self::ProjectOpen | Self::ImportDem | Self::ImportObj | Self::ImportGlb => false,
+            Self::Authoring(kind) => kind.is_write(),
+        }
     }
 
     /// Returns `true` when this request reads an existing file from disk.
@@ -95,6 +100,7 @@ impl PathRequestKind {
             Self::ExportDccHeroGlb => &["glb"],
             Self::ExportPlayableLevel => &["bslevel"],
             Self::ImportDem | Self::ImportObj | Self::ImportGlb => &[],
+            Self::Authoring(kind) => kind.extensions(),
         }
     }
 
@@ -114,6 +120,7 @@ impl PathRequestKind {
             Self::ImportDem => "Import GeoTIFF DEM",
             Self::ImportObj => "Import OBJ Mesh",
             Self::ImportGlb => "Import GLB Mesh",
+            Self::Authoring(kind) => kind.title(),
         }
     }
 
@@ -125,6 +132,7 @@ impl PathRequestKind {
             Self::ImportDem | Self::ImportObj | Self::ImportGlb => {
                 "B R O A D S W O R D    /    I M P O R T"
             }
+            Self::Authoring(kind) => kind.category_header(),
             _ => "B R O A D S W O R D    /    E X P O R T",
         }
     }
@@ -144,6 +152,7 @@ impl PathRequestKind {
             Self::ImportDem => "DEM",
             Self::ImportObj => "OBJ",
             Self::ImportGlb => "GLB",
+            Self::Authoring(kind) => kind.noun(),
         }
     }
 }
@@ -185,11 +194,15 @@ pub enum AuthoringPathKind {
     SaveModel,
     /// Export a playable game package into a new folder.
     ExportGamePackage,
+    /// Light the path traced viewport with an OpenEXR panorama (`.exr`).
+    ImportEnvironment,
+    /// Set up an elastic study of a Gmsh tetrahedral mesh (`.msh`).
+    ImportMshMesh,
 }
 
 impl AuthoringPathKind {
     /// Every kind, for menus and tests.
-    pub const ALL: [Self; 17] = [
+    pub const ALL: [Self; 19] = [
         Self::ImportDawWav,
         Self::ExportDawWav,
         Self::ExportDawStems,
@@ -207,6 +220,8 @@ impl AuthoringPathKind {
         Self::OpenModel,
         Self::SaveModel,
         Self::ExportGamePackage,
+        Self::ImportEnvironment,
+        Self::ImportMshMesh,
     ];
 
     /// Returns `true` when this request writes to disk.
@@ -220,6 +235,8 @@ impl AuthoringPathKind {
                 | Self::ImportPicture
                 | Self::OpenEdaBoard
                 | Self::OpenModel
+                | Self::ImportEnvironment
+                | Self::ImportMshMesh
         )
     }
 
@@ -250,7 +267,9 @@ impl AuthoringPathKind {
             | Self::ImportPicture
             | Self::ExportDawStems
             | Self::ExportEdaGerber
-            | Self::ExportGamePackage => &[],
+            | Self::ExportGamePackage
+            | Self::ImportEnvironment
+            | Self::ImportMshMesh => &[],
         }
     }
 
@@ -275,6 +294,8 @@ impl AuthoringPathKind {
             Self::OpenModel => "Open model",
             Self::SaveModel => "Save model as",
             Self::ExportGamePackage => "Export game to folder",
+            Self::ImportEnvironment => "Load EXR environment",
+            Self::ImportMshMesh => "Study MSH mesh",
         }
     }
 
@@ -295,6 +316,8 @@ impl AuthoringPathKind {
             Self::ExportCadPartDxf => "DXF",
             Self::OpenModel | Self::SaveModel => "model",
             Self::ExportGamePackage => "game package",
+            Self::ImportEnvironment => "EXR",
+            Self::ImportMshMesh => "MSH",
         }
     }
 
@@ -302,9 +325,11 @@ impl AuthoringPathKind {
     #[must_use]
     pub const fn category_header(self) -> &'static str {
         match self {
-            Self::ImportDawWav | Self::ImportFootage | Self::ImportPicture => {
-                "B R O A D S W O R D    /    I M P O R T"
-            }
+            Self::ImportDawWav
+            | Self::ImportFootage
+            | Self::ImportPicture
+            | Self::ImportEnvironment
+            | Self::ImportMshMesh => "B R O A D S W O R D    /    I M P O R T",
             Self::OpenDawSong
             | Self::SaveDawSong
             | Self::OpenEdaBoard
@@ -325,7 +350,19 @@ pub enum PathKind {
 
 impl From<PathRequestKind> for PathKind {
     fn from(kind: PathRequestKind) -> Self {
-        Self::Studio(kind)
+        match kind {
+            PathRequestKind::Authoring(kind) => Self::Authoring(kind),
+            kind => Self::Studio(kind),
+        }
+    }
+}
+
+impl From<PathKind> for PathRequestKind {
+    fn from(kind: PathKind) -> Self {
+        match kind {
+            PathKind::Studio(kind) => kind,
+            PathKind::Authoring(kind) => Self::Authoring(kind),
+        }
     }
 }
 
@@ -361,8 +398,10 @@ impl PathKind {
     #[must_use]
     pub const fn is_folder(self) -> bool {
         match self {
+            Self::Studio(PathRequestKind::Authoring(kind)) | Self::Authoring(kind) => {
+                kind.is_folder()
+            }
             Self::Studio(_) => false,
-            Self::Authoring(kind) => kind.is_folder(),
         }
     }
 
@@ -427,7 +466,7 @@ pub enum PathRequestPhase {
 /// State of the currently open path request modal.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ActivePathRequest {
-    pub kind: PathKind,
+    pub kind: PathRequestKind,
     pub text: String,
     pub phase: PathRequestPhase,
     pub error: Option<String>,
@@ -490,7 +529,7 @@ impl PathRequestState {
     /// Returns the active request kind, if any.
     #[must_use]
     pub fn path_kind(&self) -> Option<PathKind> {
-        self.active.as_ref().map(|req| req.kind)
+        self.active.as_ref().map(|req| req.kind.into())
     }
 
     /// Returns the current typed path text, if any.
@@ -567,7 +606,7 @@ impl PathRequestState {
         options: PathRequestOptions,
     ) {
         self.active = Some(ActivePathRequest {
-            kind: kind.into(),
+            kind: kind.into().into(),
             text: initial_text.into(),
             phase: PathRequestPhase::Editing,
             error: None,
