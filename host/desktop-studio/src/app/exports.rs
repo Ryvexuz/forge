@@ -14,41 +14,45 @@ pub use portfolio::{export_deliverables_bundle, export_deliverables_bundle_with_
 
 use std::path::{Path, PathBuf};
 
+use crate::DesktopStudioApp;
 use crate::modes_ui::resolve_scratch_file;
-use crate::path_requests::write_bytes_atomic;
-use crate::{DesktopStudioApp, cad_workspace};
+use crate::path_requests::{
+    check_parent_folder, check_writable_target, target_exists, write_bytes_atomic,
+};
 
 /// Exports of the authored documents to a path chosen in the path prompt.
 /// File exports replace an existing file only with `allow_overwrite`. Folder
 /// exports never replace anything.
 impl DesktopStudioApp {
-    /// The open CAD part, evaluated first if its project was opened without OCCT.
-    fn open_cad_part_for_export(&mut self) -> Result<&cad_workspace::CadWorkspace, String> {
-        const NO_PART: &str = "no CAD part is open";
-        if self.showing_study() {
-            return Err("Use Study CAM for this project or return to the CAD preset".into());
-        }
-        let deferred = self.active_cad_part().ok_or(NO_PART)?.as_deferred();
-        if let Some(live) = deferred.map(|part| part.upgrade_to_live()).transpose()? {
-            self.set_cad_workspace(live);
-        }
-        self.cad_workspace().ok_or_else(|| NO_PART.to_owned())
-    }
-
-    /// Exports the open CAD part, not the panel's preset solid, as STEP AP214.
+    /// Copies the open part to STEP AP214 at exactly the requested path.
+    /// A bound script output uses an existing parent and forbids overwrites.
+    /// The path prompt may separately confirm folder creation or replacement.
     pub(crate) fn export_cad_part_step_to_path(
         &mut self,
         out_path: &Path,
         create_missing_parents: bool,
         allow_overwrite: bool,
     ) -> Result<(), String> {
-        let step = self.open_cad_part_for_export()?.export_step_ap214()?;
-        write_bytes_atomic(
-            out_path,
-            &step.step_bytes,
-            create_missing_parents,
-            allow_overwrite,
-        )?;
+        // Refuse a bad destination before asking OCCT to evaluate a deferred
+        // part. Publication below still checks for a competing creator.
+        check_parent_folder(out_path, create_missing_parents)?;
+        if !allow_overwrite && target_exists(out_path) {
+            return Err(format!(
+                "Target exists — refusing to overwrite {}",
+                out_path.display()
+            ));
+        }
+        check_writable_target(out_path)?;
+        let step = self.with_cad_part_for_export(|part| {
+            let step = part.export_step_ap214()?;
+            write_bytes_atomic(
+                out_path,
+                &step.step_bytes,
+                create_missing_parents,
+                allow_overwrite,
+            )?;
+            Ok(step)
+        })?;
         self.last_step_export_path = Some(out_path.to_path_buf());
         self.mode_status = format!(
             "STEP {} ({}B, {} faces)",
@@ -66,20 +70,23 @@ impl DesktopStudioApp {
         create_missing_parents: bool,
         allow_overwrite: bool,
     ) -> Result<(), String> {
-        let dxf = self.open_cad_part_for_export()?.export_dxf_r12(
-            &[
-                assemblies_drawings::ViewKind::Top,
-                assemblies_drawings::ViewKind::Front,
-                assemblies_drawings::ViewKind::Right,
-            ],
-            &assemblies_drawings::OcctProjectionOptions::default(),
-        )?;
-        write_bytes_atomic(
-            out_path,
-            dxf.dxf_text.as_bytes(),
-            create_missing_parents,
-            allow_overwrite,
-        )?;
+        let dxf = self.with_cad_part_for_export(|part| {
+            let dxf = part.export_dxf_r12(
+                &[
+                    assemblies_drawings::ViewKind::Top,
+                    assemblies_drawings::ViewKind::Front,
+                    assemblies_drawings::ViewKind::Right,
+                ],
+                &assemblies_drawings::OcctProjectionOptions::default(),
+            )?;
+            write_bytes_atomic(
+                out_path,
+                dxf.dxf_text.as_bytes(),
+                create_missing_parents,
+                allow_overwrite,
+            )?;
+            Ok(dxf)
+        })?;
         self.mode_status = format!("DXF {} ({}B)", dxf.part_id, dxf.dxf_text.len());
         Ok(())
     }
