@@ -2186,8 +2186,12 @@ impl DesktopStudioApp {
                 self.document_undo.audio_pattern.clear(digest, clean);
             }
             DocumentKind::Daw => {
+                let capacity = self.document_undo.daw_capacity;
+                let budget = self.document_undo.daw_memory_budget_bytes;
                 if let Some(ws) = self.daw_ws.as_deref_mut() {
                     ws.clear_undo_history(clean);
+                    let _ = ws.set_undo_capacity(capacity);
+                    let _ = ws.set_undo_memory_budget_bytes(budget);
                 }
             }
         }

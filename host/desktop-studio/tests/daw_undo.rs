@@ -880,6 +880,504 @@ fn invalid_and_noop_daw_edits_fail_closed_and_preserve_redo() {
     assert_eq!(ws.strip_gain("Bass").unwrap(), Some(0.6));
 }
 
+// ---------------------------------------------------------------------------
+// 6. Review finding regressions: group abort, punch eviction, reload limits, inserts
+// ---------------------------------------------------------------------------
+
+#[test]
+fn abort_undo_group_rebuilds_before_reversing_in_place_edits_after_remove_take() {
+    let mut ws = DawWorkspace::new(2.0).unwrap();
+    ws.record_audio_take("A", Time(0), &sine_frames(220.0, RATE, 0.30))
+        .unwrap();
+    ws.record_audio_take("B", Time(0), &sine_frames(330.0, RATE, 0.20))
+        .unwrap();
+    ws.mark_saved();
+    let baseline_bounce = capture_bounce(&mut ws);
+    let baseline_undo_len = ws.undo_len();
+
+    // Exact repro: edit strip on "A", then remove "A", then abort group.
+    ws.begin_undo_group("edit_and_remove_take").unwrap();
+    ws.set_strip_gain("A", 0.5).unwrap();
+    ws.remove_take("A").unwrap();
+    assert_eq!(ws.track_names(), vec!["B"]);
+
+    ws.abort_undo_group().unwrap();
+    assert!(!ws.is_undo_group_active());
+    assert_eq!(ws.track_names(), vec!["A", "B"]);
+    assert_eq!(ws.strip_gain("A").unwrap(), Some(1.0));
+    assert_eq!(ws.undo_len(), baseline_undo_len);
+    assert!(!ws.dirty());
+    assert_eq!(capture_bounce(&mut ws), baseline_bounce);
+}
+
+#[test]
+fn abort_undo_group_reverts_place_punch_and_midi_edits_followed_by_remove() {
+    let mut ws = DawWorkspace::new(2.0).unwrap();
+    ws.record_audio_take("A", Time(0), &sine_frames(260.0, RATE, 0.25))
+        .unwrap();
+    ws.add_midi_clip("M", &make_midi_clip(&[60, 64, 67]), 120.0)
+        .unwrap();
+    ws.mark_saved();
+    let baseline_bounce = capture_bounce(&mut ws);
+    let baseline_placement = ws.take_placement("A").unwrap();
+
+    // Case 1: place_take + punch_take followed by remove_take, then abort.
+    ws.begin_undo_group("place_punch_remove").unwrap();
+    ws.place_take(
+        "A",
+        samples_to_time(2_400).unwrap(),
+        samples_to_time(1_200).unwrap(),
+        samples_to_time(RATE as i64 - 3_600).unwrap(),
+    )
+    .unwrap();
+    ws.punch_take(
+        "A",
+        samples_to_time(4_800).unwrap(),
+        &sine_frames(880.0, 2_400, 0.35),
+    )
+    .unwrap();
+    ws.remove_take("A").unwrap();
+    assert_eq!(ws.track_names(), vec!["M"]);
+
+    ws.abort_undo_group().unwrap();
+    assert_eq!(ws.track_names(), vec!["A", "M"]);
+    assert_eq!(ws.take_placement("A"), Some(baseline_placement));
+    assert_eq!(ws.take_punch_overlay_count("A"), Some(0));
+    assert!(!ws.dirty());
+    assert_eq!(capture_bounce(&mut ws), baseline_bounce);
+
+    // Case 2: MIDI note + strip edits followed by remove_midi_track, then abort.
+    ws.begin_undo_group("midi_edit_remove").unwrap();
+    ws.set_midi_clip("M", &make_midi_clip(&[62, 65, 69, 74]), 120.0)
+        .unwrap();
+    ws.set_strip_gain("M", 0.4).unwrap();
+    ws.remove_midi_track("M").unwrap();
+    assert_eq!(ws.track_names(), vec!["A"]);
+
+    ws.abort_undo_group().unwrap();
+    assert_eq!(ws.track_names(), vec!["A", "M"]);
+    assert_eq!(ws.strip_gain("M").unwrap(), Some(1.0));
+    assert!(!ws.dirty());
+    assert_eq!(capture_bounce(&mut ws), baseline_bounce);
+
+    // Case 3: add take, edit strip, remove take inside one group, then abort.
+    ws.begin_undo_group("add_edit_remove").unwrap();
+    ws.record_audio_take("Temp", Time(0), &sine_frames(500.0, 4_800, 0.2))
+        .unwrap();
+    ws.set_strip_gain("Temp", 0.3).unwrap();
+    ws.remove_take("Temp").unwrap();
+
+    ws.abort_undo_group().unwrap();
+    assert_eq!(ws.track_names(), vec!["A", "M"]);
+    assert!(!ws.dirty());
+    assert_eq!(capture_bounce(&mut ws), baseline_bounce);
+}
+
+#[test]
+fn evicted_and_cleared_punch_overlays_are_flattened_and_stay_within_budget() {
+    let base_frames = sine_frames(220.0, RATE, 0.30);
+    let mut ws = DawWorkspace::new(2.0).unwrap();
+    let mut reference = DawWorkspace::new(2.0).unwrap();
+
+    // Tight 48 KiB budget: each 2,000-frame punch retains 8,000 B before + 8,000 B after
+    // (= 16,000 B + metadata), so at most 2 punches can fit in history at once.
+    let budget = 48 * 1024;
+    ws.set_undo_memory_budget_bytes(budget).unwrap();
+
+    ws.record_audio_take("Lead", Time(0), &base_frames).unwrap();
+    reference
+        .record_audio_take("Lead", Time(0), &base_frames)
+        .unwrap();
+
+    let punch_len = 2_000;
+    let punch_bytes = punch_len * std::mem::size_of::<[i16; 2]>();
+    let num_punches = 16usize;
+    for i in 0..num_punches {
+        // Mix overlapping and distinct offsets across the take.
+        let offset_samples = ((i % 6) * 1_500) as i64;
+        let at = samples_to_time(offset_samples).unwrap();
+        let patch = sine_frames(400.0 + i as f64 * 45.0, punch_len, 0.25);
+        ws.punch_take("Lead", at, &patch).unwrap();
+        reference.punch_take("Lead", at, &patch).unwrap();
+
+        let stats = ws.undo_memory_stats();
+        assert!(
+            stats.total_bytes <= budget,
+            "punch {i}: total_bytes {} exceeded budget {budget}",
+            stats.total_bytes
+        );
+        let overlay_count = ws.take_punch_overlay_count("Lead").unwrap();
+        let overlay_bytes = ws.take_punch_overlay_bytes("Lead").unwrap();
+        assert_eq!(
+            overlay_count,
+            ws.undo_len(),
+            "punch {i}: live take must not retain overlays evicted from history"
+        );
+        assert_eq!(overlay_bytes, overlay_count * punch_bytes);
+        assert!(
+            overlay_bytes <= stats.audio_bytes,
+            "punch {i}: live overlay bytes {overlay_bytes} escaped accounted audio bytes {}",
+            stats.audio_bytes
+        );
+    }
+
+    let stats = ws.undo_memory_stats();
+    assert!(stats.memory_evictions >= 12);
+    let retained_steps = ws.undo_len();
+    assert!((1..=3).contains(&retained_steps));
+    assert_eq!(ws.take_punch_overlay_count("Lead"), Some(retained_steps));
+    assert_eq!(
+        capture_bounce(&mut ws),
+        capture_bounce(&mut reference),
+        "flattening evicted punch overlays must preserve bit-exact bounce output"
+    );
+
+    // Undoing all retained punches matches the reference workspace step-for-step!
+    for step in 0..retained_steps {
+        assert!(ws.undo().unwrap(), "undo surviving punch {step}");
+        assert!(reference.undo().unwrap());
+        assert_eq!(
+            capture_bounce(&mut ws),
+            capture_bounce(&mut reference),
+            "bounce mismatch after undoing surviving punch {step}"
+        );
+    }
+    assert!(!ws.can_undo());
+    assert_eq!(ws.take_punch_overlay_count("Lead"), Some(0));
+
+    // Redoing all retained punches matches the reference workspace step-for-step!
+    for step in 0..retained_steps {
+        assert!(ws.redo().unwrap(), "redo surviving punch {step}");
+        assert!(reference.redo().unwrap());
+        assert_eq!(
+            capture_bounce(&mut ws),
+            capture_bounce(&mut reference),
+            "bounce mismatch after redoing surviving punch {step}"
+        );
+    }
+    assert_eq!(ws.take_punch_overlay_count("Lead"), Some(retained_steps));
+
+    // Clearing history flattens every remaining overlay immediately while preserving bounce.
+    ws.clear_undo_history(true);
+    assert_eq!(ws.take_punch_overlay_count("Lead"), Some(0));
+    assert_eq!(ws.take_punch_overlay_bytes("Lead"), Some(0));
+    assert_eq!(ws.undo_memory_stats().audio_bytes, 0);
+    assert_eq!(capture_bounce(&mut ws), capture_bounce(&mut reference));
+
+    // An oversized single punch (> budget) is evicted and flattened immediately.
+    let huge_patch = sine_frames(750.0, 16_000, 0.20); // 64,000 B > 48 KiB budget
+    let huge_at = samples_to_time(12_000).unwrap();
+    ws.punch_take("Lead", huge_at, &huge_patch).unwrap();
+    reference.punch_take("Lead", huge_at, &huge_patch).unwrap();
+    assert!(!ws.can_undo());
+    assert_eq!(ws.take_punch_overlay_count("Lead"), Some(0));
+    assert_eq!(ws.take_punch_overlay_bytes("Lead"), Some(0));
+    assert!(ws.undo_memory_stats().total_bytes <= budget);
+    assert_eq!(capture_bounce(&mut ws), capture_bounce(&mut reference));
+}
+
+#[test]
+fn daw_undo_limits_survive_project_reload_and_history_clear() {
+    use desktop_studio::project_docs::audio_daw;
+    use desktop_studio::win32_host::HostEvent;
+
+    let dir = TempTestDir::new("reload-limits");
+    let project_path = dir.path().join("daw_limits.bssession");
+
+    let mut app = DesktopStudioApp::new_cpu_preview();
+    app.select_studio(StudioId::Audio);
+
+    let custom_capacity = 4usize;
+    let custom_budget = 96 * 1024usize;
+    app.set_document_undo_capacity(DocumentKind::Daw, custom_capacity)
+        .unwrap();
+    app.set_daw_undo_memory_budget(custom_budget).unwrap();
+
+    {
+        let ws = app.open_daw_workspace().unwrap();
+        assert_eq!(ws.undo_capacity(), custom_capacity);
+        assert_eq!(ws.undo_memory_budget_bytes(), custom_budget);
+        ws.record_audio_take("Kick", Time(0), &sine_frames(75.0, RATE / 4, 0.3))
+            .unwrap();
+    }
+    app.save_project_as(&project_path).unwrap();
+
+    // Reloading via QuickLoadSession (from a non-overlay studio, where F7 routes to
+    // `quick_load`) replaces `daw_ws` via `audio_daw::install` and then calls
+    // `clear_all_document_histories(true)`, which must restore both DAW limits.
+    app.select_studio(StudioId::Dcc);
+    app.handle_event(HostEvent::QuickLoadSession).unwrap();
+    assert!(
+        !app.mode_status.starts_with("Reload failed")
+            && !app.mode_status.starts_with("Saved project"),
+        "expected reload to run, got mode_status: {}",
+        app.mode_status
+    );
+    app.select_studio(StudioId::Audio);
+    {
+        let ws = app.daw_workspace().expect("DAW workspace restored");
+        assert_eq!(ws.track_names(), vec!["Kick"]);
+        assert_eq!(ws.undo_len(), 0);
+        assert_eq!(ws.undo_capacity(), custom_capacity);
+        assert_eq!(ws.undo_memory_budget_bytes(), custom_budget);
+        assert!(!ws.dirty());
+    }
+    assert_eq!(
+        app.document_undo_status(DocumentKind::Daw).capacity,
+        custom_capacity
+    );
+    assert_eq!(app.daw_undo_memory_stats().budget_bytes, custom_budget);
+
+    // Verify the restored step capacity is actively enforced after reload.
+    {
+        let ws = app.daw_workspace_mut().unwrap();
+        for i in 1..=6 {
+            ws.set_strip_gain("Kick", 0.25 * i as f64).unwrap();
+        }
+        assert_eq!(ws.undo_len(), custom_capacity);
+        assert_eq!(ws.undo_dropped(), 2);
+    }
+
+    // Direct `audio_daw::install` followed by `clear_document_history(DocumentKind::Daw, true)`
+    // must also reapply both limits.
+    let payload = audio_daw::capture(&app)
+        .unwrap()
+        .expect("captured audio_daw payload");
+    let prepared = audio_daw::prepare(&payload).unwrap();
+    audio_daw::install(&mut app, prepared);
+    app.clear_document_history(DocumentKind::Daw, true);
+    let ws = app.daw_workspace().unwrap();
+    assert_eq!(ws.undo_capacity(), custom_capacity);
+    assert_eq!(ws.undo_memory_budget_bytes(), custom_budget);
+    assert_eq!(app.daw_undo_memory_stats().budget_bytes, custom_budget);
+}
+
+#[cfg(target_os = "linux")]
+mod linux_insert_undo {
+    use super::*;
+    use audio_dsp::plugin::resolve_clap_include_dir;
+    use daw::project::Event;
+    use std::path::Path;
+    use std::process::Command;
+
+    const GAIN_PARAM: u32 = 1;
+    const POLE_PARAM: u32 = 2;
+
+    fn compile_clap_fixture(out_dir: &Path, define: Option<&str>, filename: &str) -> PathBuf {
+        let include =
+            resolve_clap_include_dir().expect("staged CLAP SDK headers (FORGE_NATIVE_ROOT)");
+        let source = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../domains/audio/daw/tests/fixtures/daw_inserts.c");
+        let out = out_dir.join(filename);
+        let cc = std::env::var("CC")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .unwrap_or_else(|| "cc".into());
+        let mut cmd = Command::new(cc);
+        cmd.args([
+            "-fPIC", "-shared", "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-I",
+        ])
+        .arg(&include)
+        .arg("-o")
+        .arg(&out)
+        .arg(&source);
+        if let Some(d) = define {
+            cmd.arg(format!("-D{d}"));
+        }
+        let res = cmd
+            .output()
+            .expect("invoke C compiler for CLAP test fixture");
+        assert!(
+            res.status.success(),
+            "cc failed: {}",
+            String::from_utf8_lossy(&res.stderr)
+        );
+        out
+    }
+
+    #[test]
+    fn undo_redo_covers_push_insert_detach_inserts_and_removing_tracks_with_inserts() {
+        let dir = TempTestDir::new("clap-inserts");
+        let plugin_dir = dir.path().join("plugins");
+        fs::create_dir_all(&plugin_dir).unwrap();
+        let _gain_so = compile_clap_fixture(&plugin_dir, None, "daw_gain.so");
+        let _pole_so = compile_clap_fixture(&plugin_dir, Some("DAW_ONE_POLE"), "daw_one_pole.so");
+
+        let mut ws = DawWorkspace::new(2.0).unwrap();
+        let discovered = ws.discover_plugins_in_dirs(&[plugin_dir]);
+        assert_eq!(discovered.len(), 2);
+
+        ws.record_audio_take("Drums", Time(0), &sine_frames(150.0, RATE, 0.30))
+            .unwrap();
+        ws.add_midi_clip("Keys", &make_midi_clip(&[60, 64, 67, 72]), 120.0)
+            .unwrap();
+        ws.mark_saved();
+        let snap_dry = capture_bounce(&mut ws);
+
+        // 1. Push three inserts interleaved across audio take "Drums" and MIDI track "Keys".
+        ws.push_insert(
+            "Drums",
+            "broadsword.test.daw-gain",
+            &[(GAIN_PARAM, 0.5)],
+            vec![Event {
+                tick: samples_to_time(RATE as i64 / 2).unwrap().0,
+                param: u64::from(GAIN_PARAM),
+                value: 1.25,
+            }],
+        )
+        .unwrap();
+        let snap_ins1 = capture_bounce(&mut ws);
+        assert_ne!(snap_ins1.master_pcm, snap_dry.master_pcm);
+
+        ws.push_insert(
+            "Keys",
+            "broadsword.test.daw-gain",
+            &[(GAIN_PARAM, 0.6)],
+            vec![],
+        )
+        .unwrap();
+        let snap_ins2 = capture_bounce(&mut ws);
+        assert_ne!(snap_ins2.master_pcm, snap_ins1.master_pcm);
+
+        ws.push_insert(
+            "Drums",
+            "broadsword.test.daw-one-pole",
+            &[(POLE_PARAM, 0.35)],
+            vec![],
+        )
+        .unwrap();
+        let snap_ins3 = capture_bounce(&mut ws);
+        assert_ne!(snap_ins3.master_pcm, snap_ins2.master_pcm);
+
+        let full_inserts = vec![
+            ("Drums".to_string(), "broadsword.test.daw-gain".to_string()),
+            ("Keys".to_string(), "broadsword.test.daw-gain".to_string()),
+            (
+                "Drums".to_string(),
+                "broadsword.test.daw-one-pole".to_string(),
+            ),
+        ];
+        assert_eq!(ws.insert_list(), full_inserts);
+
+        // Undo all 3 PushInsert steps bit-exactly.
+        assert!(ws.undo().unwrap());
+        assert_eq!(ws.insert_list(), full_inserts[..2]);
+        assert_eq!(capture_bounce(&mut ws), snap_ins2);
+
+        assert!(ws.undo().unwrap());
+        assert_eq!(ws.insert_list(), full_inserts[..1]);
+        assert_eq!(capture_bounce(&mut ws), snap_ins1);
+
+        assert!(ws.undo().unwrap());
+        assert!(ws.insert_list().is_empty());
+        assert!(!ws.dirty());
+        assert_eq!(capture_bounce(&mut ws), snap_dry);
+
+        // Redo all 3 PushInsert steps bit-exactly.
+        assert!(ws.redo().unwrap());
+        assert_eq!(ws.insert_list(), full_inserts[..1]);
+        assert_eq!(capture_bounce(&mut ws), snap_ins1);
+
+        assert!(ws.redo().unwrap());
+        assert_eq!(ws.insert_list(), full_inserts[..2]);
+        assert_eq!(capture_bounce(&mut ws), snap_ins2);
+
+        assert!(ws.redo().unwrap());
+        assert_eq!(ws.insert_list(), full_inserts);
+        assert_eq!(capture_bounce(&mut ws), snap_ins3);
+
+        // 2. DetachInserts undo/redo (and no-op when already detached).
+        ws.detach_inserts();
+        assert!(ws.insert_list().is_empty());
+        assert_eq!(capture_bounce(&mut ws), snap_dry);
+        let undo_len_after_detach = ws.undo_len();
+        ws.detach_inserts(); // no-op
+        assert_eq!(ws.undo_len(), undo_len_after_detach);
+
+        assert!(ws.undo().unwrap());
+        assert_eq!(ws.insert_list(), full_inserts);
+        assert_eq!(capture_bounce(&mut ws), snap_ins3);
+
+        assert!(ws.redo().unwrap());
+        assert!(ws.insert_list().is_empty());
+        assert_eq!(capture_bounce(&mut ws), snap_dry);
+
+        // Restore inserts for track-removal tests.
+        assert!(ws.undo().unwrap());
+        assert_eq!(ws.insert_list(), full_inserts);
+        assert_eq!(capture_bounce(&mut ws), snap_ins3);
+
+        // 3. Remove audio take "Drums" which owns inserts at indices 0 and 2.
+        ws.remove_take("Drums").unwrap();
+        assert_eq!(ws.track_names(), vec!["Keys"]);
+        assert_eq!(
+            ws.insert_list(),
+            vec![("Keys".to_string(), "broadsword.test.daw-gain".to_string())]
+        );
+        let snap_without_drums = capture_bounce(&mut ws);
+
+        assert!(ws.undo().unwrap());
+        assert_eq!(ws.track_names(), vec!["Drums", "Keys"]);
+        assert_eq!(ws.insert_list(), full_inserts);
+        assert_eq!(capture_bounce(&mut ws), snap_ins3);
+
+        assert!(ws.redo().unwrap());
+        assert_eq!(ws.track_names(), vec!["Keys"]);
+        assert_eq!(
+            ws.insert_list(),
+            vec![("Keys".to_string(), "broadsword.test.daw-gain".to_string())]
+        );
+        assert_eq!(capture_bounce(&mut ws), snap_without_drums);
+
+        assert!(ws.undo().unwrap());
+        assert_eq!(capture_bounce(&mut ws), snap_ins3);
+
+        // 4. Remove MIDI track "Keys" which owns insert at index 1.
+        ws.remove_midi_track("Keys").unwrap();
+        assert_eq!(ws.track_names(), vec!["Drums"]);
+        assert_eq!(
+            ws.insert_list(),
+            vec![
+                ("Drums".to_string(), "broadsword.test.daw-gain".to_string()),
+                (
+                    "Drums".to_string(),
+                    "broadsword.test.daw-one-pole".to_string()
+                ),
+            ]
+        );
+        let snap_without_keys = capture_bounce(&mut ws);
+
+        assert!(ws.undo().unwrap());
+        assert_eq!(ws.track_names(), vec!["Drums", "Keys"]);
+        assert_eq!(ws.insert_list(), full_inserts);
+        assert_eq!(capture_bounce(&mut ws), snap_ins3);
+
+        assert!(ws.redo().unwrap());
+        assert_eq!(ws.track_names(), vec!["Drums"]);
+        assert_eq!(capture_bounce(&mut ws), snap_without_keys);
+
+        assert!(ws.undo().unwrap());
+        assert_eq!(capture_bounce(&mut ws), snap_ins3);
+
+        // 5. Group abort combining insert push, strip edit, and removing a track with inserts.
+        ws.begin_undo_group("insert_edit_remove_abort").unwrap();
+        ws.push_insert(
+            "Keys",
+            "broadsword.test.daw-one-pole",
+            &[(POLE_PARAM, 0.5)],
+            vec![],
+        )
+        .unwrap();
+        ws.set_strip_gain("Drums", 0.5).unwrap();
+        ws.remove_take("Drums").unwrap();
+        ws.abort_undo_group().unwrap();
+        assert_eq!(ws.track_names(), vec!["Drums", "Keys"]);
+        assert_eq!(ws.strip_gain("Drums").unwrap(), Some(1.0));
+        assert_eq!(ws.insert_list(), full_inserts);
+        assert_eq!(capture_bounce(&mut ws), snap_ins3);
+    }
+}
+
 trait TestQueryExt {
     fn sync_daw_ui_summary_for_test_via_query(&mut self);
 }

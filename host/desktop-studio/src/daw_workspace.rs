@@ -144,6 +144,34 @@ impl AudioSampleBuffer {
     pub fn ptr_eq(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.frames, &other.frames)
     }
+
+    /// Applies `(offset_frames, slice)` overlays, mutating in place when uniquely
+    /// owned or copy-on-write when shared with history or external callers.
+    fn apply_overlays(&mut self, overlays: &[(usize, AudioSampleBuffer)]) {
+        if overlays.is_empty() {
+            return;
+        }
+        if let Some(frames) = Arc::get_mut(&mut self.frames) {
+            for (p_off, p_buf) in overlays {
+                let p_end = (*p_off + p_buf.frame_count()).min(frames.len());
+                if *p_off < p_end {
+                    let len = p_end - *p_off;
+                    frames[*p_off..p_end].copy_from_slice(&p_buf.frames()[..len]);
+                }
+            }
+            self.id = AUDIO_BUFFER_SEQ.fetch_add(1, Ordering::Relaxed);
+        } else {
+            let mut frames = self.frames.to_vec();
+            for (p_off, p_buf) in overlays {
+                let p_end = (*p_off + p_buf.frame_count()).min(frames.len());
+                if *p_off < p_end {
+                    let len = p_end - *p_off;
+                    frames[*p_off..p_end].copy_from_slice(&p_buf.frames()[..len]);
+                }
+            }
+            *self = Self::from_frames(frames);
+        }
+    }
 }
 
 /// Timeline placement and trim metadata for one audio take.
@@ -412,6 +440,19 @@ impl LayeredTakeAudio {
     fn metadata_bytes(&self) -> usize {
         std::mem::size_of::<Self>()
             + self.punches.len() * std::mem::size_of::<(usize, AudioSampleBuffer)>()
+    }
+
+    fn punch_overlay_bytes(&self) -> usize {
+        self.punches.iter().map(|(_, buf)| buf.byte_len()).sum()
+    }
+
+    fn flatten_prefix(&mut self, count: usize) {
+        if count == 0 {
+            return;
+        }
+        let count = count.min(self.punches.len());
+        self.base.apply_overlays(&self.punches[..count]);
+        self.punches.drain(..count);
     }
 }
 
@@ -811,6 +852,23 @@ impl DawUndoHistory {
         };
     }
 
+    fn referenced_buffer_ids(&self) -> BTreeMap<u64, usize> {
+        let mut buffers = BTreeMap::new();
+        let mut metadata_bytes = 0usize;
+        for step in &self.undo_stack {
+            step.collect_memory(&mut buffers, &mut metadata_bytes);
+        }
+        for step in &self.redo_stack {
+            step.collect_memory(&mut buffers, &mut metadata_bytes);
+        }
+        if let Some(grp) = &self.active_group {
+            for step in &grp.steps {
+                step.collect_memory(&mut buffers, &mut metadata_bytes);
+            }
+        }
+        buffers
+    }
+
     fn memory_stats(&self) -> DawUndoMemoryStats {
         let mut buffers = BTreeMap::new();
         let mut metadata_bytes = 0usize;
@@ -890,14 +948,20 @@ impl DawUndoHistory {
         Ok(())
     }
 
-    fn take_group_for_abort(&mut self) -> Result<Vec<DawEditStep>, String> {
+    fn take_group_for_abort(&mut self) -> Result<(ActiveDawGroup, DawSavePoint), String> {
         let Some(grp) = self.active_group.take() else {
             return Err(UndoError::NoActiveGroup.to_string());
         };
+        let prev_save_point = self.save_point;
         if matches!(self.save_point, DawSavePoint::InOpenGroup { .. }) {
             self.save_point = DawSavePoint::None;
         }
-        Ok(grp.steps)
+        Ok((grp, prev_save_point))
+    }
+
+    fn restore_aborted_group(&mut self, grp: ActiveDawGroup, save_point: DawSavePoint) {
+        self.active_group = Some(grp);
+        self.save_point = save_point;
     }
 
     fn set_capacity(&mut self, capacity: usize) -> Result<(), String> {
@@ -1067,6 +1131,7 @@ impl DawWorkspace {
     /// Clears undo/redo history and sets the dirty state (`clean = true` marks the current state saved).
     pub fn clear_undo_history(&mut self, clean: bool) {
         self.history.clear(clean);
+        self.compact_unreferenced_punches();
     }
 
     #[must_use]
@@ -1117,14 +1182,18 @@ impl DawWorkspace {
     /// Configures the maximum number of undo steps retained (must be `>= 1`).
     /// Refused while an undo group is open.
     pub fn set_undo_capacity(&mut self, capacity: usize) -> Result<(), String> {
-        self.history.set_capacity(capacity)
+        self.history.set_capacity(capacity)?;
+        self.compact_unreferenced_punches();
+        Ok(())
     }
 
     /// Configures the hard memory budget in bytes retained by undo/redo history (must be `>= 1`).
     /// Evicts oldest undo entries (and furthest redo entries if needed) so accounted memory
     /// stays strictly within `budget_bytes`. Refused while an undo group is open.
     pub fn set_undo_memory_budget_bytes(&mut self, budget_bytes: usize) -> Result<(), String> {
-        self.history.set_memory_budget_bytes(budget_bytes)
+        self.history.set_memory_budget_bytes(budget_bytes)?;
+        self.compact_unreferenced_punches();
+        Ok(())
     }
 
     /// Opens an undo group so subsequent edits commit as one atomic undo/redo entry.
@@ -1134,24 +1203,33 @@ impl DawWorkspace {
 
     /// Commits the active undo group into a single bounded undo entry.
     pub fn commit_undo_group(&mut self) -> Result<(), String> {
-        self.history.commit_group()
+        self.history.commit_group()?;
+        self.compact_unreferenced_punches();
+        Ok(())
     }
 
     /// Aborts the active undo group, reverting all edits applied since [`Self::begin_undo_group`].
     pub fn abort_undo_group(&mut self) -> Result<(), String> {
-        let steps = self.history.take_group_for_abort()?;
-        if steps.is_empty() {
+        let (grp, prev_save_point) = self.history.take_group_for_abort()?;
+        if grp.steps.is_empty() {
             return Ok(());
         }
-        let mut needs_rebuild = false;
-        for step in steps.into_iter().rev() {
-            needs_rebuild |= self.apply_step_reverse(&step)?;
+        match self.apply_steps_reverse(&grp.steps) {
+            Ok(needs_rebuild) => {
+                if needs_rebuild && let Err(e) = self.rebuild_project_from_arrangement() {
+                    self.rollback_reversed_steps(&grp.steps, grp.steps.len(), true);
+                    self.history.restore_aborted_group(grp, prev_save_point);
+                    return Err(e);
+                }
+                self.compact_unreferenced_punches();
+                self.drop_renders();
+                Ok(())
+            }
+            Err(e) => {
+                self.history.restore_aborted_group(grp, prev_save_point);
+                Err(e)
+            }
         }
-        if needs_rebuild {
-            self.rebuild_project_from_arrangement()?;
-        }
-        self.drop_renders();
-        Ok(())
     }
 
     /// Undoes one DAW edit step. Returns `Ok(true)` if an edit was undone, or `Ok(false)` when empty.
@@ -1165,7 +1243,9 @@ impl DawWorkspace {
         match self.apply_step_reverse(&step) {
             Ok(needs_rebuild) => {
                 if needs_rebuild && let Err(e) = self.rebuild_project_from_arrangement() {
-                    let _ = self.apply_step_forward(&step);
+                    if let Ok(true) = self.apply_step_forward(&step) {
+                        let _ = self.rebuild_project_from_arrangement();
+                    }
                     self.history.undo_stack.push_back(step);
                     return Err(e);
                 }
@@ -1191,12 +1271,15 @@ impl DawWorkspace {
         match self.apply_step_forward(&step) {
             Ok(needs_rebuild) => {
                 if needs_rebuild && let Err(e) = self.rebuild_project_from_arrangement() {
-                    let _ = self.apply_step_reverse(&step);
+                    if let Ok(true) = self.apply_step_reverse(&step) {
+                        let _ = self.rebuild_project_from_arrangement();
+                    }
                     self.history.redo_stack.push(step);
                     return Err(e);
                 }
                 self.history.undo_stack.push_back(step);
                 self.history.enforce_bounds();
+                self.compact_unreferenced_punches();
                 self.drop_renders();
                 Ok(true)
             }
@@ -1221,6 +1304,158 @@ impl DawWorkspace {
         self.arrangement
             .take_index(name)
             .map(|i| &self.arrangement.takes[i].audio.base)
+    }
+
+    /// Number of active punch overlays still layered on audio take `name`.
+    #[must_use]
+    pub fn take_punch_overlay_count(&self, name: &str) -> Option<usize> {
+        self.arrangement
+            .take_index(name)
+            .map(|i| self.arrangement.takes[i].audio.punches.len())
+    }
+
+    /// Total payload bytes of punch overlays currently layered on audio take `name`.
+    #[must_use]
+    pub fn take_punch_overlay_bytes(&self, name: &str) -> Option<usize> {
+        self.arrangement
+            .take_index(name)
+            .map(|i| self.arrangement.takes[i].audio.punch_overlay_bytes())
+    }
+
+    fn record_edit_step(&mut self, step: DawEditStep) {
+        self.history.record_step(step);
+        self.compact_unreferenced_punches();
+    }
+
+    /// Flattens leading punch overlays that are no longer referenced by undo/redo
+    /// history into each live take's base buffer so evicted punches cannot grow
+    /// memory without bound outside the history budget.
+    fn compact_unreferenced_punches(&mut self) {
+        if !self
+            .arrangement
+            .takes
+            .iter()
+            .any(|t| !t.audio.punches.is_empty())
+        {
+            return;
+        }
+        let referenced = self.history.referenced_buffer_ids();
+        for take in &mut self.arrangement.takes {
+            let flatten_count = take
+                .audio
+                .punches
+                .iter()
+                .take_while(|(_, buf)| !referenced.contains_key(&buf.id()))
+                .count();
+            if flatten_count > 0 {
+                take.audio.flatten_prefix(flatten_count);
+            }
+            debug_assert!(
+                take.audio
+                    .punches
+                    .iter()
+                    .all(|(_, buf)| referenced.contains_key(&buf.id())),
+                "all remaining punch overlays must still be accounted for in history"
+            );
+        }
+    }
+
+    fn apply_steps_reverse(&mut self, steps: &[DawEditStep]) -> Result<bool, String> {
+        let mut needs_rebuild = false;
+        let mut applied = 0usize;
+        for sub in steps.iter().rev() {
+            if needs_rebuild {
+                // Materialize before any subsequent in-place step so `self.project`
+                // matches `self.arrangement`.
+                if let Err(e) = self.rebuild_project_from_arrangement() {
+                    self.rollback_reversed_steps(steps, applied, true);
+                    return Err(e);
+                }
+                needs_rebuild = false;
+            }
+            match self.apply_step_reverse(sub) {
+                Ok(rebuild) => {
+                    needs_rebuild |= rebuild;
+                    applied += 1;
+                }
+                Err(e) => {
+                    self.rollback_reversed_steps(steps, applied, needs_rebuild);
+                    return Err(e);
+                }
+            }
+        }
+        Ok(needs_rebuild)
+    }
+
+    fn rollback_reversed_steps(
+        &mut self,
+        steps: &[DawEditStep],
+        applied: usize,
+        mut needs_rebuild: bool,
+    ) {
+        if applied == 0 {
+            return;
+        }
+        for sub in &steps[steps.len() - applied..] {
+            if needs_rebuild {
+                let _ = self.rebuild_project_from_arrangement();
+                needs_rebuild = false;
+            }
+            if let Ok(rebuild) = self.apply_step_forward(sub) {
+                needs_rebuild |= rebuild;
+            }
+        }
+        if needs_rebuild {
+            let _ = self.rebuild_project_from_arrangement();
+        }
+    }
+
+    fn apply_steps_forward(&mut self, steps: &[DawEditStep]) -> Result<bool, String> {
+        let mut needs_rebuild = false;
+        let mut applied = 0usize;
+        for sub in steps {
+            if needs_rebuild {
+                if let Err(e) = self.rebuild_project_from_arrangement() {
+                    self.rollback_forwarded_steps(steps, applied, true);
+                    return Err(e);
+                }
+                needs_rebuild = false;
+            }
+            match self.apply_step_forward(sub) {
+                Ok(rebuild) => {
+                    needs_rebuild |= rebuild;
+                    applied += 1;
+                }
+                Err(e) => {
+                    self.rollback_forwarded_steps(steps, applied, needs_rebuild);
+                    return Err(e);
+                }
+            }
+        }
+        Ok(needs_rebuild)
+    }
+
+    fn rollback_forwarded_steps(
+        &mut self,
+        steps: &[DawEditStep],
+        applied: usize,
+        mut needs_rebuild: bool,
+    ) {
+        if applied == 0 {
+            return;
+        }
+        for sub in steps[..applied].iter().rev() {
+            if needs_rebuild {
+                let _ = self.rebuild_project_from_arrangement();
+                needs_rebuild = false;
+            }
+            if let Ok(rebuild) = self.apply_step_reverse(sub) {
+                needs_rebuild |= rebuild;
+            }
+        }
+        if needs_rebuild {
+            let _ = self.rebuild_project_from_arrangement();
+        }
     }
 
     fn rebuild_project_from_arrangement(&mut self) -> Result<(), String> {
@@ -1363,19 +1598,7 @@ impl DawWorkspace {
                 self.arrangement.inserts = removed.clone();
                 Ok(true)
             }
-            DawEditStep::Group { steps, .. } => {
-                let mut needs_rebuild = false;
-                for sub in steps.iter().rev() {
-                    if needs_rebuild {
-                        // Materialize before any subsequent in-place step so `self.project`
-                        // matches `self.arrangement`.
-                        self.rebuild_project_from_arrangement()?;
-                        needs_rebuild = false;
-                    }
-                    needs_rebuild |= self.apply_step_reverse(sub)?;
-                }
-                Ok(needs_rebuild)
-            }
+            DawEditStep::Group { steps, .. } => self.apply_steps_reverse(steps),
         }
     }
 
@@ -1491,17 +1714,7 @@ impl DawWorkspace {
                 self.project_mut()?.detach();
                 Ok(false)
             }
-            DawEditStep::Group { steps, .. } => {
-                let mut needs_rebuild = false;
-                for sub in steps {
-                    if needs_rebuild {
-                        self.rebuild_project_from_arrangement()?;
-                        needs_rebuild = false;
-                    }
-                    needs_rebuild |= self.apply_step_forward(sub)?;
-                }
-                Ok(needs_rebuild)
-            }
+            DawEditStep::Group { steps, .. } => self.apply_steps_forward(steps),
         }
     }
 
@@ -1592,7 +1805,7 @@ impl DawWorkspace {
             return Ok(());
         }
         self.arrangement.duration = duration;
-        self.history.record_step(DawEditStep::SetDuration {
+        self.record_edit_step(DawEditStep::SetDuration {
             before,
             after: duration,
         });
@@ -1611,7 +1824,7 @@ impl DawWorkspace {
         self.arrangement.master_mute = mute;
         self.master_gain = gain;
         self.master_mute = mute;
-        self.history.record_step(DawEditStep::SetMaster {
+        self.record_edit_step(DawEditStep::SetMaster {
             before_gain,
             before_mute,
             after_gain: gain,
@@ -1628,7 +1841,7 @@ impl DawWorkspace {
             return Ok(());
         }
         self.arrangement.set_strip(name, strip.clone())?;
-        self.history.record_step(DawEditStep::SetStrip {
+        self.record_edit_step(DawEditStep::SetStrip {
             name: name.to_string(),
             before,
             after: strip,
@@ -1788,7 +2001,7 @@ impl DawWorkspace {
             return Err(e);
         }
 
-        self.history.record_step(DawEditStep::RemoveTake {
+        self.record_edit_step(DawEditStep::RemoveTake {
             index,
             take,
             removed_inserts,
@@ -1818,7 +2031,7 @@ impl DawWorkspace {
         let index = self.arrangement.takes.len();
         self.arrangement.duration = new_duration;
         self.arrangement.takes.push(take.clone());
-        self.history.record_step(DawEditStep::AddTake {
+        self.record_edit_step(DawEditStep::AddTake {
             index,
             take,
             old_duration,
@@ -2068,7 +2281,7 @@ impl DawWorkspace {
             take.start = start;
             take.source_in = source_in;
             take.length = length;
-            self.history.record_step(DawEditStep::PlaceTake {
+            self.record_edit_step(DawEditStep::PlaceTake {
                 name: name.to_string(),
                 before,
                 after,
@@ -2104,7 +2317,7 @@ impl DawWorkspace {
             take.audio
                 .punches
                 .push((offset_frames, after_slice.clone()));
-            self.history.record_step(DawEditStep::PunchTake {
+            self.record_edit_step(DawEditStep::PunchTake {
                 name: name.to_string(),
                 at,
                 offset_frames,
@@ -2153,8 +2366,7 @@ impl DawWorkspace {
         };
         let index = self.arrangement.midi_tracks.len();
         self.arrangement.midi_tracks.push(track.clone());
-        self.history
-            .record_step(DawEditStep::AddMidiTrack { index, track });
+        self.record_edit_step(DawEditStep::AddMidiTrack { index, track });
         self.invalidate_render();
         Ok(())
     }
@@ -2172,7 +2384,7 @@ impl DawWorkspace {
                 return Ok(());
             }
             self.arrangement.midi_tracks[i].notes = notes.clone();
-            self.history.record_step(DawEditStep::SetMidiNotes {
+            self.record_edit_step(DawEditStep::SetMidiNotes {
                 name: track_name.to_string(),
                 before,
                 after: notes,
@@ -2221,7 +2433,7 @@ impl DawWorkspace {
             return Err(e);
         }
 
-        self.history.record_step(DawEditStep::RemoveMidiTrack {
+        self.record_edit_step(DawEditStep::RemoveMidiTrack {
             index,
             track,
             removed_inserts,
@@ -2372,8 +2584,7 @@ impl DawWorkspace {
         };
         let index = self.arrangement.inserts.len();
         self.arrangement.inserts.push(insert.clone());
-        self.history
-            .record_step(DawEditStep::PushInsert { index, insert });
+        self.record_edit_step(DawEditStep::PushInsert { index, insert });
         self.invalidate_render();
         Ok(())
     }
@@ -2387,8 +2598,7 @@ impl DawWorkspace {
             project.detach();
             if !self.arrangement.inserts.is_empty() {
                 let removed = std::mem::take(&mut self.arrangement.inserts);
-                self.history
-                    .record_step(DawEditStep::DetachInserts { removed });
+                self.record_edit_step(DawEditStep::DetachInserts { removed });
             }
             self.invalidate_render();
         }
