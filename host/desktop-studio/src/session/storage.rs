@@ -195,10 +195,11 @@ impl ProjectPath {
             .path
             .with_file_name(format!(".tmp.session.{}.{seq}", std::process::id()));
         let mut staged = File::create_new(&temp).map_err(|e| format!("stage session: {e}"))?;
+        let exclusive = matches!(guard, Target::Create);
         let result = self.commit(&temp, &mut staged, text.as_bytes(), guard);
         // A successful hard link has already committed the complete project.
         // Never clean up a different file substituted at the staging path.
-        if (result.is_err() || self.incumbent.is_none())
+        if (result.is_err() || exclusive)
             && self.folder().is_ok()
             && still_staged(&temp, &staged).unwrap_or(false)
         {
@@ -241,7 +242,10 @@ impl ProjectPath {
             return Err(io::Error::other("session staging file changed"));
         }
         self.check_current()?;
-        if self.incumbent.is_some() && !matches!(guard, Target::Create) {
+        // Explicit replacement (including first use of Studio's quicksave
+        // slot) is supported on volumes without hard links. Only create-only
+        // requests require a no-clobber operation after the final check.
+        if !matches!(guard, Target::Create) {
             return fs::rename(temp, &self.path);
         }
         // Do not fall back to a truncating copy or expose a partially filled
@@ -373,6 +377,34 @@ mod tests {
         )
         .canonicalize()
         .unwrap()
+    }
+
+    #[test]
+    fn explicit_replace_renames_its_stage_even_for_a_new_slot() {
+        let folder = scratch();
+        let path = folder.join("slot");
+        let stage = folder.join("stage");
+        for payload in [b"first", b"again"] {
+            let project = ProjectPath::resolve(&path, false).unwrap();
+            let mut file = File::create_new(&stage).unwrap();
+            project
+                .commit(&stage, &mut file, payload, Target::Replace)
+                .unwrap();
+            assert!(!stage.exists());
+            assert_eq!(fs::read(&path).unwrap(), payload);
+        }
+        let vacant = folder.join("other");
+        let project = ProjectPath::resolve(&vacant, false).unwrap();
+        let mut file = File::create_new(&stage).unwrap();
+        fs::write(&vacant, b"unexpected incumbent").unwrap();
+        assert!(
+            project
+                .commit(&stage, &mut file, b"ours", Target::Replace)
+                .is_err()
+        );
+        assert_eq!(fs::read(vacant).unwrap(), b"unexpected incumbent");
+        drop(file);
+        fs::remove_dir_all(folder).unwrap();
     }
 
     #[test]
