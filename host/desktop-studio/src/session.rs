@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 
 use crate::material_graph::{active_library_dir, open_graph, open_graph_in_dir};
 use crate::studio_shell::AudioMasterFx;
+use adaptive_geom::SourceMesh;
 use live_link::level::LevelBiome;
 use nodegraph::document::GraphDocument;
 use nodegraph::graph::{Graph, NodeId, Position};
@@ -515,6 +516,147 @@ pub struct StudioSessionData {
     /// Studio documents saved inside the project file, keyed by a stable name
     /// such as `daw` or `dcc_stage`. Unknown entries are preserved on resave.
     pub(crate) studio_docs: BTreeMap<String, String>,
+}
+
+/// `StudioSessionData::studio_docs` key of the imported OBJ or GLB mesh.
+pub(crate) const IMPORTED_MESH_DOC: &str = "imported_mesh";
+const IMPORTED_MESH_HEADER: &str = "BSIMPORTEDMESH 1\n";
+/// Room for an imported mesh in a project that has no other studio document.
+pub(crate) const MAX_IMPORTED_MESH_BYTES: usize = MAX_DOCS_BYTES;
+
+/// An imported mesh as stored in a project: a GLB as its original bytes, an OBJ
+/// as its vertices and faces. The OBJ importer derives everything else from them.
+pub(crate) enum StoredMesh {
+    Obj(SourceMesh),
+    Glb(Vec<u8>),
+}
+
+pub(crate) struct ImportedMeshDoc {
+    pub name: String,
+    /// Whether the viewport showed the mesh when the project was saved.
+    pub shown: bool,
+    pub mesh: StoredMesh,
+}
+
+/// The part of the document that does not depend on the view. `None` if it can
+/// never fit in a project, found without encoding a huge mesh in full.
+pub(crate) fn imported_obj_body(name: &str, mesh: &SourceMesh) -> Option<String> {
+    use std::fmt::Write as _;
+    let mut body = mesh_body_header("obj", name);
+    for [x, y, z] in &mesh.positions {
+        // `{:?}` is the shortest text that reads back as the same f32.
+        let _ = writeln!(body, "v {x:?} {y:?} {z:?}");
+        if body.len() > MAX_IMPORTED_MESH_BYTES {
+            return None;
+        }
+    }
+    for tri in &mesh.indices {
+        let [a, b, c] = tri.map(|i| u64::from(i) + 1);
+        let _ = writeln!(body, "f {a} {b} {c}");
+        if body.len() > MAX_IMPORTED_MESH_BYTES {
+            return None;
+        }
+    }
+    Some(body)
+}
+
+/// As [`imported_obj_body`], for the bytes of a GLB file.
+pub(crate) fn imported_glb_body(name: &str, glb: &[u8]) -> Option<String> {
+    if glb.len().div_ceil(3) * 4 > MAX_IMPORTED_MESH_BYTES {
+        return None;
+    }
+    let mut body = mesh_body_header("glb", name);
+    encode_base64(glb, &mut body);
+    Some(body)
+}
+
+fn mesh_body_header(format: &str, name: &str) -> String {
+    // The name takes one line.
+    let name: String = name
+        .chars()
+        .map(|c| if c.is_control() { '_' } else { c })
+        .collect();
+    format!("format={format}\nname={name}\n")
+}
+
+pub(crate) fn imported_mesh_text(shown: bool, body: &str) -> String {
+    format!("{IMPORTED_MESH_HEADER}shown={}\n{body}", u8::from(shown))
+}
+
+pub(crate) fn parse_imported_mesh(text: &str) -> Result<ImportedMeshDoc, String> {
+    let rest = text
+        .strip_prefix(IMPORTED_MESH_HEADER)
+        .ok_or("unsupported imported mesh format")?;
+    let mut fields = rest.splitn(4, '\n');
+    let mut field = |key: &str| {
+        fields
+            .next()
+            .and_then(|line| line.strip_prefix(key))
+            .ok_or_else(|| format!("imported mesh is missing '{key}'"))
+    };
+    let shown = match field("shown=")? {
+        "0" => false,
+        "1" => true,
+        other => return Err(format!("invalid imported mesh view '{other}'")),
+    };
+    let format = field("format=")?;
+    let name = field("name=")?.to_owned();
+    let payload = field("")?;
+    let mesh = match format {
+        "obj" => StoredMesh::Obj(SourceMesh::from_obj_str(payload)?),
+        "glb" => StoredMesh::Glb(decode_base64(payload)?),
+        other => return Err(format!("unknown imported mesh format '{other}'")),
+    };
+    Ok(ImportedMeshDoc { name, shown, mesh })
+}
+
+const BASE64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+fn encode_base64(input: &[u8], out: &mut String) {
+    out.reserve(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let mut group = [0; 3];
+        group[..chunk.len()].copy_from_slice(chunk);
+        let bits = u32::from_be_bytes([0, group[0], group[1], group[2]]);
+        for i in 0..4 {
+            out.push(if i <= chunk.len() {
+                BASE64[(bits >> (18 - 6 * i)) as usize & 63] as char
+            } else {
+                '='
+            });
+        }
+    }
+}
+
+fn decode_base64(input: &str) -> Result<Vec<u8>, String> {
+    const INVALID: &str = "invalid base64 in imported mesh";
+    let digits = input.trim_end_matches('=');
+    if !input.len().is_multiple_of(4) || input.len() - digits.len() > 2 {
+        return Err(INVALID.into());
+    }
+    let mut out = Vec::with_capacity(input.len() / 4 * 3);
+    for chunk in digits.as_bytes().chunks(4) {
+        let mut bits = 0_u32;
+        for &c in chunk {
+            let value = match c {
+                b'A'..=b'Z' => c - b'A',
+                b'a'..=b'z' => c - b'a' + 26,
+                b'0'..=b'9' => c - b'0' + 52,
+                b'+' => 62,
+                b'/' => 63,
+                _ => return Err(INVALID.into()),
+            };
+            bits = bits << 6 | u32::from(value);
+        }
+        bits <<= 6 * (4 - chunk.len());
+        let bytes = &bits.to_be_bytes()[1..];
+        let (kept, spare) = bytes.split_at(chunk.len() - 1);
+        if spare.iter().any(|b| *b != 0) {
+            return Err(INVALID.into());
+        }
+        out.extend_from_slice(kept);
+    }
+    Ok(out)
 }
 
 pub(crate) fn valid_doc_name(name: &str) -> bool {
