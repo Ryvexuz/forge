@@ -496,6 +496,31 @@ fn non_manifold_and_invalid_mesh_inputs_are_rejected_fail_closed() {
 }
 
 #[test]
+fn overflowing_nan_or_infinite_volume_is_rejected_fail_closed() {
+    let spec = DccMeshLodSpec::new("huge_mesh");
+    let (base_pos, base_tris) = icosphere_mesh(1, 1.0);
+
+    // Every coordinate and edge length stays finite, but the signed volume overflows:
+    // at 4.5e102 each term is finite and their sum is +inf, while at 1e105 single terms
+    // overflow to both signs and give NaN. Both pass a bare `volume <= 0.0` check.
+    for (scale, expected) in [
+        (4.5e102, "non-finite volume inf"),
+        (1e105, "non-finite volume NaN"),
+    ] {
+        let pos: Vec<[f64; 3]> = base_pos
+            .iter()
+            .map(|p| [p[0] * scale, p[1] * scale, p[2] * scale])
+            .collect();
+        assert!(pos.iter().flatten().all(|c| c.is_finite()));
+        let err = assert_rejected_no_side_effects(&pos, &base_tris, &spec, expected);
+        assert!(
+            matches!(err, DccLodBridgeError::Geometry(ref m) if m.contains(expected)),
+            "expected {expected} error, got {err:?}"
+        );
+    }
+}
+
+#[test]
 fn scene_adapter_rejects_missing_mesh_bad_indices_and_singular_transform() {
     let spec = DccMeshLodSpec::new("bad_scene");
     let tmp = TempDir::new("bad-scene");

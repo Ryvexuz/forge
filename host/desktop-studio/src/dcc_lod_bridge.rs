@@ -1007,6 +1007,13 @@ fn require_closed(what: &str, m: &MeshQualityMetrics) -> BridgeResult<()> {
             m.watertight, m.manifold, m.boundary_edges, m.degenerate_triangles
         )));
     }
+    // NaN fails every ordered comparison, so test for it before the sign check.
+    if !m.volume.is_finite() {
+        return Err(DccLodBridgeError::Geometry(format!(
+            "{what} has non-finite volume {} (coordinates too large)",
+            m.volume
+        )));
+    }
     if m.volume <= 0.0 {
         return Err(DccLodBridgeError::Geometry(format!(
             "{what} has non-positive volume {} (inverted winding)",

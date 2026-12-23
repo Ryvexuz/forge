@@ -450,3 +450,18 @@ fn empty_degenerate_inverted_and_nan_meshes_fail_deterministically() {
         );
     }
 }
+
+#[test]
+fn huge_worker_counts_do_not_overflow_chunk_sizing() {
+    let mesh = TetMesh::structured_box(1.0, 0.3, 0.3, 8, 4, 4);
+    assert!(mesh.tets.len() > PARALLEL_ELEMENT_THRESHOLD);
+    let max_dofs = config().max_dofs;
+    let seq = assemble_tet3d_stiffness_with_workers(&mesh, 70e9, 0.3, max_dofs, 1).unwrap();
+
+    // `workers * 2` overflows for both of these.
+    for workers in [usize::MAX / 2 + 1, usize::MAX] {
+        let par =
+            assemble_tet3d_stiffness_with_workers(&mesh, 70e9, 0.3, max_dofs, workers).unwrap();
+        assert_csr_bit_eq(&seq, &par, &format!("huge_workers_{workers}"));
+    }
+}
