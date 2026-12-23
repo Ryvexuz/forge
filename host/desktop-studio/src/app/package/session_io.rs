@@ -7,12 +7,23 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use adaptive_geom::{ClusterDag, SourceMesh};
 use live_link::import_glb_mesh_bytes;
 
+use crate::daw_io::RecordState;
+use crate::document_undo::DocumentKind;
 use crate::session::{ProceduralTextureGraph, StudioSessionData};
 use crate::viewport::STUDIO_ORDER;
 use crate::{
     DesktopStudioApp, VisBufferSceneSource, asset_gen, material_graph, material_graph_session,
     project_docs, session,
 };
+
+// Stopped can mean either a finished capture worker or an earlier recording
+// that failed placement. Neither is part of the saved song yet.
+fn pending_recording(state: RecordState) -> bool {
+    match state {
+        RecordState::Starting | RecordState::Recording { .. } | RecordState::Stopped { .. } => true,
+        RecordState::Idle | RecordState::Failed(_) => false,
+    }
+}
 
 /// The imported mesh as a project document.
 pub(crate) struct ImportedMeshInfo {
@@ -245,21 +256,34 @@ impl DesktopStudioApp {
         Ok(data)
     }
 
+    pub(crate) fn has_pending_recording(&self) -> bool {
+        self.daw_workspace()
+            .is_some_and(|ws| pending_recording(ws.recording_state()))
+    }
+
+    fn check_session_replacement(&self) -> Result<(), String> {
+        self.check_graph_replacement()?;
+        if self.has_pending_recording() {
+            return Err("Finish or discard the DAW recording before loading a session".into());
+        }
+        Ok(())
+    }
+
     /// Applies a project, resolving linked material groups from the current
     /// material library folder.
     pub fn apply_session(&mut self, data: &StudioSessionData) -> Result<(), String> {
+        self.check_session_replacement()?;
         let library_dir = self.material_library_dir();
         self.apply_session_in(data, &library_dir)
     }
 
-    /// Applies a project, resolving linked `.bsg` material groups strictly
-    /// from `library_dir` (normally the project's folder).
+    /// Both entry points check pending edits before resolving files. Prepare
+    /// linked groups strictly from `library_dir` (normally the project folder).
     fn apply_session_in(
         &mut self,
         data: &StudioSessionData,
         library_dir: &Path,
     ) -> Result<(), String> {
-        self.check_graph_replacement()?;
         let policy = self.session_files.policy.as_ref();
         if let Some(policy) = policy {
             policy.check_folder(library_dir)?;
@@ -405,7 +429,8 @@ impl DesktopStudioApp {
         }
         if let Some(draft) = draft {
             self.graph_draft = Some(draft);
-            self.mode_status = "Recovered graph draft. Assign or abort it to finish editing.".into();
+            self.mode_status =
+                "Recovered graph draft. Assign or abort it to finish editing.".into();
         }
         project_docs::install_all(self, prepared_docs);
         self.install_asset_gen_profiles(asset_gen_profiles);
@@ -415,6 +440,15 @@ impl DesktopStudioApp {
         }
         self.linked_baseline = linked_baseline;
         self.apply_project_docs(data);
+
+        // Equal documents also replace the old owner's undo and redo stacks.
+        // Direct installs keep unknown save points. F7 and fresh Open explicitly
+        // establish a clean baseline. The DAW installer resets the song itself.
+        for kind in DocumentKind::ALL {
+            let clean = !self.document_is_dirty(kind);
+            self.clear_document_history(kind, clean);
+        }
+        self.session_identity = Default::default();
         Ok(())
     }
 
@@ -487,6 +521,7 @@ impl DesktopStudioApp {
     }
 
     pub(crate) fn read_project_file(&mut self, path: &Path) -> Result<StudioSessionData, String> {
+        self.check_session_replacement()?;
         let (data, key, digest) =
             session::storage::Projects::open_with_policy(path, self.session_files.policy.as_ref())?;
         let folder = key.parent().ok_or("Missing project folder")?;
@@ -506,5 +541,126 @@ impl DesktopStudioApp {
         self.set_project_target(path);
         self.mark_project_saved();
         Ok(data)
+    }
+}
+
+#[cfg(test)]
+mod session_generation {
+    use crate::DesktopStudioApp as App;
+    use crate::document_undo::{DocumentKind, SimEdit};
+    use crate::project_docs::audio_daw;
+    use crate::studio_shell::StudioId;
+    use crate::win32_host::HostEvent;
+    use std::path::PathBuf;
+
+    struct Folder(PathBuf);
+    impl Folder {
+        fn new() -> Self {
+            Self(crate::scratch::create_dir(
+                foundation::native::resolve_scratch_dir(None),
+                "session-identity",
+            ))
+        }
+    }
+    impl Drop for Folder {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn opening_active_and_stopped_recordings_all_need_adoption() {
+        use super::{RecordState, pending_recording};
+        assert!(pending_recording(RecordState::Starting));
+        assert!(pending_recording(RecordState::Recording { frames: 0 }));
+        assert!(pending_recording(RecordState::Recording { frames: 1024 }));
+        assert!(pending_recording(RecordState::Stopped { frames: 1024 }));
+        assert!(!pending_recording(RecordState::Idle));
+        assert!(!pending_recording(RecordState::Failed("no input".into())));
+    }
+
+    #[test]
+    fn identical_reload_and_returning_to_a_previous_path_each_retire_their_session() {
+        let folder = Folder::new();
+        let mut app = App::new_cpu_preview();
+        let first = app.session_identity.clone();
+        let a = app.save_project_as(&folder.0.join("a.bssession")).unwrap();
+        let mut other = App::new_cpu_preview();
+        other
+            .sim_apply_undoable_edit(SimEdit::SetLoad(37.5))
+            .unwrap();
+        let b = other
+            .save_project_as(&folder.0.join("b.bssession"))
+            .unwrap();
+        app.save_project().unwrap();
+        assert_eq!(first, app.session_identity);
+
+        let mut retired = vec![first];
+        let mut expect_new = |app: &App| {
+            assert!(!retired.contains(&app.session_identity));
+            retired.push(app.session_identity.clone());
+        };
+        app.load_session_from_path(&a).unwrap();
+        expect_new(&app);
+        app.run_script_text(&format!("load_session \"{}\"", b.display()))
+            .unwrap();
+        assert_eq!(app.workspace.interactive.sim.load_kn, 37.5);
+        expect_new(&app);
+        app.run_script_text(&format!("load_session \"{}\"", a.display()))
+            .unwrap();
+        assert_eq!(app.project_path().as_ref(), Some(&a));
+        expect_new(&app);
+        let returned = app.session_identity.clone();
+        std::fs::write(&b, "damaged").unwrap();
+        assert!(app.load_session_from_path(&b).is_err());
+        assert_eq!(returned, app.session_identity);
+        assert_eq!(app.project_path().as_ref(), Some(&a));
+        app.select_studio(StudioId::Dcc);
+        app.handle_event(HostEvent::QuickLoadSession).unwrap();
+        expect_new(&app);
+        let project = app.capture_project().unwrap();
+        app.apply_session(&project).unwrap();
+        expect_new(&app);
+        let settings = App::new_cpu_preview().capture_session();
+        assert!(settings.is_settings_only());
+        app.apply_session(&settings).unwrap();
+        expect_new(&app);
+    }
+
+    #[test]
+    fn failed_in_place_and_prepared_fresh_installs_preserve_owner_and_history() {
+        let folder = Folder::new();
+        let mut app = App::new_cpu_preview();
+        app.sim_apply_undoable_edit(SimEdit::SetLoad(61.5)).unwrap();
+        let a = app.save_project_as(&folder.0.join("a.bssession")).unwrap();
+        let b = folder.0.join("damaged.bssession");
+        // A real session envelope which fails document preparation, after parsing.
+        let mut broken = app.capture_session();
+        broken
+            .set_studio_doc(audio_daw::DOC_KEY, "{}".into())
+            .unwrap();
+        broken.save_to_path(&b).unwrap();
+        let before = app.session_identity.clone();
+        let history = app.document_undo_status(DocumentKind::Sim);
+        assert!(history.can_undo);
+        for error in [
+            app.apply_session(&broken).unwrap_err(),
+            app.load_session_from_path(&b).unwrap_err(),
+            app.open_project(&b).unwrap_err(),
+        ] {
+            assert!(error.contains(audio_daw::DOC_KEY), "{error}");
+        }
+        assert_eq!(before, app.session_identity);
+        assert_eq!(app.project_path().as_ref(), Some(&a));
+        assert_eq!(history, app.document_undo_status(DocumentKind::Sim));
+        assert_eq!(app.workspace.interactive.sim.load_kn, 61.5);
+        app.open_project(&a).unwrap();
+        let fresh = app.session_identity.clone();
+        assert_ne!(before, fresh);
+        assert!(!app.can_undo_document(DocumentKind::Sim));
+        app.new_project().unwrap();
+        assert_ne!(before, app.session_identity);
+        assert_ne!(fresh, app.session_identity);
+        assert!(app.project_path().is_none());
     }
 }
