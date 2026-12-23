@@ -8,8 +8,10 @@
 //!
 //! [`run_sim_case`] runs the exact same 3D quadratic Tet10 solver as the Sim
 //! Studio UI (`capability_pipeline::execute_real_fem_solve` or
-//! `check_fem_mesh`), so numerical outputs and the emitted `beam_solution.json`
-//! report match the UI solve byte-for-byte for the same case.
+//! `check_fem_mesh`), so all physical results (deflection, stress, profile,
+//! safety factor, natural frequency, and mesh-refinement metrics) are identical
+//! to the UI solve for the same case; session-local revision and source-asset
+//! metadata fields in `beam_solution.json` reflect the isolated solve context.
 //!
 //! All inputs and the output directory are validated fail-closed before any
 //! solver runs, file is written, or `AssetDb` record is published.
@@ -182,9 +184,10 @@ pub struct SimCaseReport {
     pub relative_stress: Option<[f32; 16]>,
     /// Solver label (equal to UI `SimStudioState::solver_label`).
     pub solver_label: String,
-    /// Exact canonical JSON emitted by the UI FEM solver (`sim://fem/beam_solution.json`).
+    /// Canonical JSON emitted by the FEM solver (`sim://fem/beam_solution.json`),
+    /// matching the UI solve on all physical and numerical result fields.
     pub beam_solution_json: String,
-    /// Artifact for `beam_solution.json` (byte-identical to UI solve payload).
+    /// Artifact for `beam_solution.json` (same solver report schema and physical results as the UI solve).
     pub beam_solution: SimCaseArtifact,
     /// Artifact for `profile.csv` (16-station deflection and relative stress table).
     pub profile_csv: SimCaseArtifact,

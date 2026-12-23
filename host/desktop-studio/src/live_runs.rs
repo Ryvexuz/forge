@@ -23,6 +23,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use crate::DesktopStudioApp;
 use crate::bridge_jobs::{BridgeJob, BridgeJobContext};
+use crate::geo_real_import::GEO_IMPORTED_TERRAIN_DOC_KEY;
 use crate::iw6_script::clean;
 pub use crate::live_adapters::sim_case;
 use crate::live_script::{BridgeCall, Destination, LIVE_VERBS, LiveOutput, LiveRun, StagedOutput};
@@ -280,11 +281,32 @@ impl DesktopStudioApp {
             .output;
 
         let mut index = self.artifact_index()?;
-        let files = output.publish(&mut index)?;
-        self.set_artifact_index(index)?;
-        if run.area == "geo" {
+        let prev_geo_doc = if run.area == "geo" {
+            let prev = self.project_doc(GEO_IMPORTED_TERRAIN_DOC_KEY);
             let _ = self.sync_remembered_geo_terrain_doc()?;
-        }
+            Some(prev)
+        } else {
+            None
+        };
+        let publish_result = output
+            .publish(&mut index)
+            .and_then(|files| self.set_artifact_index(index).map(|()| files));
+        let files = match publish_result {
+            Ok(files) => files,
+            Err(err) => {
+                if let Some(prev) = prev_geo_doc {
+                    match prev {
+                        Some(text) => {
+                            let _ = self.set_project_doc(GEO_IMPORTED_TERRAIN_DOC_KEY, text);
+                        }
+                        None => {
+                            let _ = self.remove_project_doc(GEO_IMPORTED_TERRAIN_DOC_KEY);
+                        }
+                    }
+                }
+                return Err(err);
+            }
+        };
         output.keep();
         self.workspace.context.doc.db = db;
         self.mode_status = status;

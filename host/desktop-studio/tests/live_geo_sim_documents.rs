@@ -15,7 +15,9 @@ use std::time::{Duration, Instant};
 
 use asset_db::AssetDb;
 use desktop_studio::DesktopStudioApp;
-use desktop_studio::geo_real_import::{GeoImportConfig, LAST_IMPORTED_TERRAIN_URI};
+use desktop_studio::geo_real_import::{
+    GEO_IMPORTED_TERRAIN_DOC_KEY, GeoImportConfig, LAST_IMPORTED_TERRAIN_URI,
+};
 use desktop_studio::live_runs::sim_case::{
     SimCaseAdapterError, SimCaseSpec, extract_sim_case_spec, run_sim_case,
     sim_case_spec_from_project_doc,
@@ -26,6 +28,7 @@ use desktop_studio::studio_shell::StudioId;
 use foundation::json::{JsonValue, parse_json};
 use gis_core::DemGrid;
 use gis_core::facade::GeoRaster;
+use live_link::generate_synthetic_dem_ascii;
 
 const UI_FEM_URI: &str = "sim://fem/beam_solution.json";
 const TIMEOUT: Duration = Duration::from_secs(60);
@@ -790,4 +793,292 @@ fn sim_case_adapter_fails_closed_on_invalid_inputs_and_unsaved_project() {
         .run_sim_live_case("beam", false)
         .expect_err("unsaved project must fail");
     assert!(err.contains("save the project first"), "{err}");
+}
+
+#[test]
+fn geo_import_save_reopen_run_remembers_terrain_without_prior_live_run() {
+    let dir = Scratch::new("geo_import_save_reopen");
+    let project = dir.project("geo_import_only");
+    let dem_a = dir.path("ridge_a.tif");
+    write_dem(&dem_a, &make_dem(6, 5, 100.0, 40.0), "EPSG:32610");
+
+    let mut app = DesktopStudioApp::new_cpu_preview();
+    app.save_project_as(&project).expect("save project");
+    app.import_dem_from_path(&dem_a).expect("import DEM A");
+    assert!(
+        app.project_doc(GEO_IMPORTED_TERRAIN_DOC_KEY).is_some(),
+        "import must stage remembered terrain project doc immediately"
+    );
+    app.save_project().expect("save without live run");
+
+    let mut reopened = DesktopStudioApp::new_cpu_preview();
+    let report = reopened.open_project_checked(&project).expect("reopen");
+    assert!(report.is_clean(), "{report}");
+    assert!(reopened.has_imported_geo_terrain());
+    assert_eq!(
+        reopened
+            .remembered_geo_terrain()
+            .expect("remembered")
+            .map(|r| r.name),
+        Some("ridge_a".to_owned())
+    );
+
+    let reply = script_reply(
+        &mut reopened,
+        "geo_live_terrain after_reopen",
+        "geo_live_terrain",
+    );
+    assert!(reply.contains("cells=6x5"), "{reply}");
+    assert!(reply.contains("relief_m=50.000"), "{reply}");
+    assert!(
+        reply.contains("source=imported;imported=ridge_a"),
+        "{reply}"
+    );
+    assert!(
+        reopened.mode_status.contains("imported ridge_a")
+            && !reopened.mode_status.contains("no imported terrain"),
+        "{}",
+        reopened.mode_status
+    );
+    assert!(
+        reopened
+            .check_project_artifacts()
+            .expect("check")
+            .is_clean()
+    );
+}
+
+#[test]
+fn geo_import_a_run_import_b_save_reopen_runs_b_not_stale_a() {
+    let dir = Scratch::new("geo_import_b_reopen");
+    let project = dir.project("geo_ab");
+    let dem_a = dir.path("ridge_a.tif");
+    let dem_b = dir.path("basin_b.tif");
+    write_dem(&dem_a, &make_dem(6, 5, 100.0, 40.0), "EPSG:32610");
+    write_dem(&dem_b, &make_dem(9, 7, 450.0, 180.0), "EPSG:32610");
+
+    let mut app = DesktopStudioApp::new_cpu_preview();
+    app.save_project_as(&project).expect("save project");
+    app.import_dem_from_path(&dem_a).expect("import DEM A");
+    let run_a = script_reply(&mut app, "geo_live_terrain run_a", "geo_live_terrain");
+    assert!(
+        run_a.contains("source=imported;imported=ridge_a"),
+        "{run_a}"
+    );
+
+    // Import DEM B and save WITHOUT running geo_live_terrain on B first.
+    app.import_dem_from_path(&dem_b).expect("import DEM B");
+    app.save_project()
+        .expect("save project after importing DEM B");
+
+    let mut reopened = DesktopStudioApp::new_cpu_preview();
+    let report = reopened.open_project_checked(&project).expect("reopen");
+    assert!(report.is_clean(), "{report}");
+    assert_eq!(
+        reopened
+            .remembered_geo_terrain()
+            .expect("remembered after reopen")
+            .map(|r| r.name),
+        Some("basin_b".to_owned())
+    );
+
+    let run_b = script_reply(&mut reopened, "geo_live_terrain run_b", "geo_live_terrain");
+    assert!(run_b.contains("cells=9x7"), "{run_b}");
+    assert!(run_b.contains("relief_m=225.000"), "{run_b}");
+    assert!(
+        run_b.contains("source=imported;imported=basin_b"),
+        "{run_b}"
+    );
+    assert!(
+        reopened.mode_status.contains("imported basin_b"),
+        "{}",
+        reopened.mode_status
+    );
+    assert!(
+        reopened
+            .check_project_artifacts()
+            .expect("check")
+            .is_clean()
+    );
+}
+
+#[test]
+fn geo_failed_sync_in_publish_live_rolls_back_files_and_keeps_index_clean() {
+    let dir = Scratch::new("geo_sync_atomic");
+    let project = dir.project("geo_atomic");
+    let dem = dir.path("ridge_a.tif");
+    write_dem(&dem, &make_dem(6, 5, 100.0, 40.0), "EPSG:32610");
+
+    let mut app = DesktopStudioApp::new_cpu_preview();
+    app.save_project_as(&project).expect("save project");
+    app.import_dem_from_path(&dem).expect("import DEM");
+    let _ = script_reply(&mut app, "geo_live_terrain baseline", "geo_live_terrain");
+    let baseline_records = app.artifact_index().expect("baseline index").len();
+    assert_eq!(baseline_records, 4);
+
+    // Drop the staged geo_imported_terrain doc and fill every remaining studio-doc
+    // slot so `sync_remembered_geo_terrain_doc` fails during `publish_live`.
+    let _ = app.remove_project_doc(GEO_IMPORTED_TERRAIN_DOC_KEY);
+    let mut padded = 0usize;
+    while app
+        .set_project_doc(&format!("pad_{padded}"), "x".to_owned())
+        .is_ok()
+    {
+        padded += 1;
+        assert!(padded < 128, "studio doc count limit should be bounded");
+    }
+    assert!(padded > 0);
+
+    let err = app
+        .run_script_text("geo_live_terrain rolled_back")
+        .expect_err("publish_live must fail when terrain doc sync hits project limit");
+    assert!(err.contains("limit"), "{err}");
+
+    // Neither the artifact index nor disk may retain any entry from the failed publish.
+    assert_eq!(
+        app.artifact_index().expect("index after failure").len(),
+        baseline_records
+    );
+    let failed_dir = project
+        .parent()
+        .unwrap()
+        .join("geo_atomic_artifacts/live/geo/rolled_back");
+    assert!(
+        !failed_dir.exists(),
+        "failed publish must not leave {} on disk",
+        failed_dir.display()
+    );
+    assert!(app.check_project_artifacts().expect("check").is_clean());
+}
+
+#[test]
+fn geo_river_canyon_and_all_presets_match_studio_synthetic_dem() {
+    let dir = Scratch::new("geo_presets_shape");
+    let project = dir.project("geo_presets");
+
+    let mut app = DesktopStudioApp::new_cpu_preview();
+    app.select_studio(StudioId::Geo);
+    app.save_project_as(&project).expect("save project");
+    let seed = app.workspace.interactive.geo.seed;
+
+    let mut reliefs = Vec::new();
+    for expected_preset in ["alpine_ridge", "volcanic_caldera", "river_canyon"] {
+        assert_eq!(app.workspace.interactive.geo.preset_name(), expected_preset);
+        let run_name = format!("preset_{expected_preset}");
+        let reply = script_reply(
+            &mut app,
+            &format!("geo_live_terrain {run_name}"),
+            "geo_live_terrain",
+        );
+        assert!(reply.contains("cells=33x33"), "{reply}");
+        assert!(
+            reply.contains(&format!("source=preset;preset={expected_preset}")),
+            "{reply}"
+        );
+        assert!(
+            app.mode_status
+                .contains(&format!("preset {expected_preset}"))
+                && app.mode_status.contains("no imported terrain"),
+            "{}",
+            app.mode_status
+        );
+
+        let expected_asc =
+            generate_synthetic_dem_ascii(expected_preset, 33, seed).expect("synthetic DEM");
+        let expected_dem = DemGrid::from_ascii_grid(&expected_asc).expect("parse synthetic DEM");
+        let expected_min = expected_dem
+            .data
+            .iter()
+            .copied()
+            .fold(f64::INFINITY, f64::min);
+        let expected_max = expected_dem
+            .data
+            .iter()
+            .copied()
+            .fold(f64::NEG_INFINITY, f64::max);
+        let expected_relief = expected_max - expected_min;
+
+        let meta_uri = format!("geo://terrain/{run_name}/metadata.json");
+        let meta_rec = app
+            .workspace
+            .context
+            .doc
+            .db
+            .get_by_uri(&meta_uri)
+            .expect("published metadata.json");
+        let meta_json = parse_json(std::str::from_utf8(&meta_rec.payload).expect("UTF-8"))
+            .expect("valid metadata JSON");
+        let stats = meta_json
+            .as_object()
+            .and_then(|o| o.get("elevation_stats"))
+            .and_then(JsonValue::as_object)
+            .expect("elevation_stats object");
+        let got_min = stats.get("min_m").and_then(JsonValue::as_f64).unwrap();
+        let got_max = stats.get("max_m").and_then(JsonValue::as_f64).unwrap();
+        let got_relief = stats.get("relief_m").and_then(JsonValue::as_f64).unwrap();
+
+        assert!(
+            (got_min - expected_min).abs() < 1e-3,
+            "{expected_preset}: min {got_min} vs {expected_min}"
+        );
+        assert!(
+            (got_max - expected_max).abs() < 1e-3,
+            "{expected_preset}: max {got_max} vs {expected_max}"
+        );
+        assert!(
+            (got_relief - expected_relief).abs() < 1e-3,
+            "{expected_preset}: relief {got_relief} vs {expected_relief}"
+        );
+
+        // Verify exact OBJ vertex elevations match the synthetic DEM grid.
+        let obj_uri = format!("geo://terrain/{run_name}/terrain.obj");
+        let obj_rec = app
+            .workspace
+            .context
+            .doc
+            .db
+            .get_by_uri(&obj_uri)
+            .expect("published terrain.obj");
+        let obj_text = std::str::from_utf8(&obj_rec.payload).expect("UTF-8 OBJ");
+        let z_vals: Vec<f64> = obj_text
+            .lines()
+            .filter_map(|line| line.strip_prefix("v "))
+            .map(|coords| {
+                coords
+                    .split_whitespace()
+                    .nth(2)
+                    .expect("z coord")
+                    .parse::<f64>()
+                    .expect("finite z")
+            })
+            .collect();
+        assert_eq!(z_vals.len(), expected_dem.data.len());
+        for (idx, (&got_z, &exp_z)) in z_vals.iter().zip(&expected_dem.data).enumerate() {
+            assert!(
+                (got_z - exp_z).abs() < 1e-3,
+                "{expected_preset}: cell {idx} z={got_z} != {exp_z}"
+            );
+        }
+
+        if expected_preset == "river_canyon" {
+            // Across the middle row, the river cuts a deep canyon trough well below
+            // both the western and eastern plateau rims.
+            let mid_row = &z_vals[16 * 33..17 * 33];
+            let west_rim = mid_row[0];
+            let east_rim = mid_row[32];
+            let trough_min = mid_row.iter().copied().fold(f64::INFINITY, f64::min);
+            assert!(
+                west_rim - trough_min > 350.0 && east_rim - trough_min > 350.0,
+                "river_canyon must cut a real canyon: west={west_rim:.1}m, trough={trough_min:.1}m, east={east_rim:.1}m"
+            );
+        }
+
+        reliefs.push(got_relief);
+        app.workspace.interactive.geo.cycle_preset();
+    }
+
+    assert!((reliefs[0] - reliefs[1]).abs() > 1.0, "{reliefs:?}");
+    assert!((reliefs[0] - reliefs[2]).abs() > 1.0, "{reliefs:?}");
+    assert!((reliefs[1] - reliefs[2]).abs() > 1.0, "{reliefs:?}");
+    assert!(app.check_project_artifacts().expect("check").is_clean());
 }

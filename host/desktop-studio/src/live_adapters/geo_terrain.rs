@@ -43,6 +43,18 @@ const MAX_EDGE_DRIFT_M: f64 = 1e-6;
 /// Default grid edge used for Geo Studio procedural presets when no DEM was imported.
 #[allow(dead_code)]
 pub const DEFAULT_PRESET_GRID_DIM: usize = 33;
+/// Default Geo Studio `elevation_scale` value (1x relief from `generate_synthetic_dem_ascii`).
+#[allow(dead_code)]
+pub const DEFAULT_PRESET_ELEVATION_SCALE: f64 = 14.0;
+/// Default projected CRS for Geo Studio synthetic presets (matches `geo_terrain_bridge::DEFAULT_CRS`).
+#[allow(dead_code)]
+const PRESET_CRS: &str = "EPSG:32610";
+#[allow(dead_code)]
+const PRESET_XLLCORNER_M: f64 = 595_600.0;
+#[allow(dead_code)]
+const PRESET_YLLCORNER_M: f64 = 5_181_050.0;
+#[allow(dead_code)]
+const PRESET_CELLSIZE_M: f64 = 30.0;
 /// Binary magic header for serialized [`ImportedTerrain`] grids.
 #[allow(dead_code)]
 const GRID_MAGIC: &[u8; 8] = b"BSGEOG01";
@@ -265,14 +277,30 @@ pub struct PresetTerrain {
     pub nrows: usize,
 }
 
-/// Validates Geo Studio preset inputs before building a procedural bridge spec.
+/// Validates Geo Studio preset inputs before generating a synthetic DEM grid.
 #[allow(dead_code)]
 pub fn validate_preset_terrain(preset: &PresetTerrain) -> Result<(), GeoTerrainAdapterError> {
     validate_asset_name(&preset.asset_name)?;
+    let preset_norm = preset.preset_name.trim().to_ascii_lowercase();
+    if !matches!(
+        preset_norm.as_str(),
+        "alpine_ridge" | "volcanic_caldera" | "river_canyon"
+    ) {
+        return Err(GeoTerrainAdapterError::Raster(format!(
+            "unknown Geo Studio terrain preset '{}'",
+            preset.preset_name
+        )));
+    }
     let range = MIN_GRID_DIM..=MAX_GRID_DIM;
     if !range.contains(&preset.ncols) || !range.contains(&preset.nrows) {
         return Err(GeoTerrainAdapterError::Raster(format!(
             "preset grid {}x{} is outside {MIN_GRID_DIM}..={MAX_GRID_DIM} per axis",
+            preset.ncols, preset.nrows
+        )));
+    }
+    if preset.ncols != preset.nrows {
+        return Err(GeoTerrainAdapterError::Raster(format!(
+            "preset grid {}x{} must be square",
             preset.ncols, preset.nrows
         )));
     }
@@ -285,52 +313,67 @@ pub fn validate_preset_terrain(preset: &PresetTerrain) -> Result<(), GeoTerrainA
     Ok(())
 }
 
-/// Builds a `GeoTerrainSpec` from Geo Studio's active preset when no real
-/// terrain has been imported.
-#[allow(unused_macros)]
-macro_rules! preset_terrain_spec {
-    ($($bridge:ident)::+, $preset:expr) => {{
-        let preset = $preset;
-        let relief_m = (preset.elevation_scale * 46.0).clamp(20.0, 4_000.0);
-        let profile = match preset.preset_name.as_str() {
-            "volcanic_caldera" => $($bridge)::+::TerrainProfile::VolcanicCaldera {
-                base_elevation_m: 1_200.0,
-                peak_height_m: relief_m,
-                crater_depth_m: relief_m * 0.35,
-            },
-            "river_canyon" => $($bridge)::+::TerrainProfile::AlpineRidge {
-                base_elevation_m: 800.0,
-                relief_m,
-                seed: preset.seed.wrapping_add(0x9e37_79b9),
-            },
-            _ => $($bridge)::+::TerrainProfile::AlpineRidge {
-                base_elevation_m: 1_200.0,
-                relief_m,
-                seed: preset.seed,
-            },
-        };
-        $($bridge)::+::GeoTerrainSpec {
-            asset_name: preset.asset_name,
-            crs: $($bridge)::+::DEFAULT_CRS.to_owned(),
-            source: $($bridge)::+::TerrainDemSource::Procedural {
-                ncols: preset.ncols,
-                nrows: preset.nrows,
-                xllcorner: 595_600.0,
-                yllcorner: 5_181_050.0,
-                cellsize_m: 30.0,
-                profile,
-            },
-            vertical_exaggeration: 1.0,
-            hillshade: ::gis_core::HillshadeParams::default(),
-            transect: None,
-            preview_width: $($bridge)::+::DEFAULT_PREVIEW_SIZE,
-            preview_height: $($bridge)::+::DEFAULT_PREVIEW_SIZE,
-            draw_transect_overlay: true,
+/// Builds a validated [`ImportedTerrain`] from Geo Studio's synthetic DEM
+/// generator (`live_link::generate_synthetic_dem_ascii`) so every preset
+/// (`alpine_ridge`, `volcanic_caldera`, `river_canyon`) feeds its actual Studio
+/// terrain shape through `TerrainDemSource::ExplicitGrid`.
+#[allow(dead_code)]
+pub fn terrain_from_preset(
+    preset: &PresetTerrain,
+) -> Result<ImportedTerrain, GeoTerrainAdapterError> {
+    use GeoTerrainAdapterError::Raster;
+
+    validate_preset_terrain(preset)?;
+    let ascii =
+        live_link::generate_synthetic_dem_ascii(&preset.preset_name, preset.ncols, preset.seed)
+            .map_err(Raster)?;
+    let dem = gis_core::DemGrid::from_ascii_grid(&ascii).map_err(Raster)?;
+    if dem.ncols != preset.ncols || dem.nrows != preset.nrows {
+        return Err(Raster(format!(
+            "generated preset grid {}x{} did not match requested {}x{}",
+            dem.ncols, dem.nrows, preset.ncols, preset.nrows
+        )));
+    }
+
+    let mut min_z = f64::INFINITY;
+    for &z in &dem.data {
+        if !z.is_finite() || (z - dem.nodata).abs() < 1e-9 {
+            return Err(Raster(
+                "generated preset contains NODATA or non-finite cell".to_owned(),
+            ));
         }
-    }};
+        min_z = min_z.min(z);
+    }
+
+    let scale = preset.elevation_scale / DEFAULT_PRESET_ELEVATION_SCALE;
+    let elevations_m: Vec<f64> = if (scale - 1.0).abs() <= f64::EPSILON {
+        dem.data
+    } else {
+        dem.data
+            .into_iter()
+            .map(|z| min_z + (z - min_z) * scale)
+            .collect()
+    };
+
+    for &z in &elevations_m {
+        if !z.is_finite() || z.abs() > MAX_ABS_ELEVATION_M {
+            return Err(Raster(format!(
+                "preset elevation {z} m exceeds +/-{MAX_ABS_ELEVATION_M} m"
+            )));
+        }
+    }
+
+    Ok(ImportedTerrain {
+        asset_name: preset.asset_name.clone(),
+        crs: PRESET_CRS.to_owned(),
+        ncols: dem.ncols,
+        nrows: dem.nrows,
+        xllcorner: PRESET_XLLCORNER_M,
+        yllcorner: PRESET_YLLCORNER_M,
+        cellsize_m: PRESET_CELLSIZE_M,
+        elevations_m,
+    })
 }
-#[allow(unused_imports)]
-pub(crate) use preset_terrain_spec;
 
 /// Encodes an [`ImportedTerrain`] bit-exact into little-endian bytes for
 /// in-session caching inside `AssetDb`.

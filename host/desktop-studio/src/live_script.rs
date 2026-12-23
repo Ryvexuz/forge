@@ -256,9 +256,9 @@ fn prepare_geo_terrain(
             ncols: DEFAULT_PRESET_GRID_DIM,
             nrows: DEFAULT_PRESET_GRID_DIM,
         };
-        geo_terrain::validate_preset_terrain(&preset).map_err(|e| e.to_string())?;
+        let terrain = geo_terrain::terrain_from_preset(&preset).map_err(|e| e.to_string())?;
         (
-            geo_terrain::preset_terrain_spec!(geo_terrain_bridge, preset),
+            geo_terrain::geo_terrain_spec!(geo_terrain_bridge, terrain),
             GeoRunSource::Preset(preset_name),
         )
     };
