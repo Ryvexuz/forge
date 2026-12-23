@@ -160,9 +160,8 @@ impl DesktopStudioApp {
         let undo_depth = self.media_history.depth();
         let recorded = self.recorded_reel_version();
         let out_path = out_path.to_owned();
-        let staging = StagingDir::path_beside(&out_path, "export");
-        let folder = staging.clone();
-        self.start_action(BackgroundAction::ExportMp4, Some(staging), move |step| {
+        let folder = StagingDir::path_beside(&out_path, "export");
+        self.start_action(BackgroundAction::ExportMp4, move |step| {
             let ffmpeg = resolve_studio_ffmpeg()?;
             step(0.02, "copying the scene")?;
             let mut scene = Self::new_cpu_preview();

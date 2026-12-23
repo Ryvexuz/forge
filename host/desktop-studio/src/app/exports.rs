@@ -279,10 +279,7 @@ impl DesktopStudioApp {
         dir: &Path,
         create_missing_parents: bool,
     ) -> Result<(), String> {
-        write_folder_staged(dir, create_missing_parents, |staged| {
-            self.export_portable_game_package(staged, None)
-        })?;
-        self.mode_status = format!("Exported game to {}", dir.display());
+        self.mode_status = self.export_game_package_to_new_folder(dir, create_missing_parents)?;
         Ok(())
     }
 }

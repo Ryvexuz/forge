@@ -1,0 +1,386 @@
+//! Game publication keeps the previous package and the editor's export records
+//! together, even if a later build or its final move fails.
+
+mod scratch;
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
+
+use asset_db::AssetRecord;
+use desktop_studio::{
+    DesktopStudioApp, GAME_EXE_PACKAGE_NAME, resolve_broadsword_game_exe,
+    verify_portable_game_package,
+};
+
+struct Scratch(PathBuf);
+
+impl Scratch {
+    fn new() -> Self {
+        Self(scratch::create_dir(
+            env!("CARGO_TARGET_TMPDIR"),
+            "game-transaction",
+        ))
+    }
+
+    fn stage(&self) -> Option<PathBuf> {
+        fs::read_dir(&self.0)
+            .unwrap()
+            .map(Result::unwrap)
+            .find(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with(".studio-package-")
+            })
+            .map(|e| e.path())
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+// Use the real player on fresh targets too, as in the portable smoke suite.
+fn player() -> &'static Path {
+    static GAME: OnceLock<PathBuf> = OnceLock::new();
+    GAME.get_or_init(|| {
+        if let Ok(game) = resolve_broadsword_game_exe(None) {
+            return game;
+        }
+        let profile = Path::new(env!("CARGO_BIN_EXE_broadsword-studio"))
+            .parent()
+            .unwrap();
+        let mut build = Command::new(env!("CARGO"));
+        build
+            .current_dir(env!("CARGO_MANIFEST_DIR"))
+            .args([
+                "build",
+                "--offline",
+                "--locked",
+                "-p",
+                "game-runtime",
+                "--bin",
+                "broadsword-game",
+            ])
+            .env("CARGO_TARGET_DIR", profile.parent().unwrap());
+        if profile.ends_with("release") {
+            build.arg("--release");
+        }
+        assert!(build.status().unwrap().success());
+        profile.join(GAME_EXE_PACKAGE_NAME)
+    })
+}
+
+fn assets(app: &DesktopStudioApp) -> BTreeMap<String, AssetRecord> {
+    app.workspace
+        .context
+        .doc
+        .db
+        .records()
+        .map(|record| (record.uri.clone(), record.clone()))
+        .collect()
+}
+
+fn files(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+    let mut files = BTreeMap::new();
+    let mut pending = vec![root.to_owned()];
+    while let Some(folder) = pending.pop() {
+        for entry in fs::read_dir(folder).unwrap().map(Result::unwrap) {
+            let path = entry.path();
+            if entry.file_type().unwrap().is_dir() {
+                pending.push(path);
+            } else {
+                files.insert(
+                    path.strip_prefix(root).unwrap().to_owned(),
+                    fs::read(path).unwrap(),
+                );
+            }
+        }
+    }
+    files
+}
+
+fn wait(app: &DesktopStudioApp, job: u64) {
+    let start = Instant::now();
+    while !app.bg_pool.job_info(job).unwrap().completed {
+        assert!(
+            start.elapsed() < Duration::from_secs(240),
+            "job {job} stalled"
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+#[test]
+fn late_executable_failure_preserves_old_and_absent_outputs_then_retry_commits() {
+    let dir = Scratch::new();
+    let out = dir.0.join("portable");
+    DesktopStudioApp::new_cpu_preview()
+        .export_portable_game_package(&out, Some(player()))
+        .unwrap();
+    fs::write(out.join("notes.txt"), "keep").unwrap();
+    fs::write(out.join("assets/source.txt"), "also keep").unwrap();
+    let old = files(&out);
+
+    let mut app = DesktopStudioApp::new_cpu_preview();
+    app.cycle_biome();
+    let before = assets(&app);
+    let status = app.mode_status.clone();
+    let missing = dir.0.join("missing-player");
+    for destination in [&out, &dir.0.join("fresh")] {
+        let error = app
+            .export_portable_game_package(destination, Some(&missing))
+            .unwrap_err();
+        assert!(error.contains("missing-player"), "{error}");
+        assert!(files(&out) == old, "a failed build changed the old game");
+        assert!(!dir.0.join("fresh").exists());
+        assert!(assets(&app) == before, "failed export changed the asset DB");
+        assert_eq!(app.mode_status, status);
+        assert!(dir.stage().is_none());
+    }
+    app.export_portable_game_package(&out, Some(player()))
+        .unwrap();
+    verify_portable_game_package(&out).unwrap();
+    let new = files(&out);
+    assert_ne!(
+        new[Path::new("assets/level.bslevel")],
+        old[Path::new("assets/level.bslevel")]
+    );
+    assert_eq!(new[Path::new("notes.txt")], b"keep");
+    assert_eq!(new[Path::new("assets/source.txt")], b"also keep");
+    assert!(assets(&app).contains_key("dcc://hero/character_rig.glb"));
+    assert!(dir.stage().is_none());
+}
+
+#[test]
+fn cli_and_script_do_not_partially_publish_over_a_directory_member() {
+    let dir = Scratch::new();
+    let out = dir.0.join("portable");
+    fs::create_dir_all(out.join("export_manifest.json")).unwrap();
+    fs::write(out.join("export_manifest.json/my-work"), "keep").unwrap();
+    let original = files(&out);
+    assert!(player().is_file());
+    let run = Command::new(env!("CARGO_BIN_EXE_broadsword-studio"))
+        .arg("--package-game")
+        .arg(&out)
+        .output()
+        .unwrap();
+    assert!(!run.status.success());
+    let stderr = String::from_utf8_lossy(&run.stderr);
+    assert!(stderr.contains("package-game failed"), "{stderr}");
+    assert!(files(&out) == original, "CLI left partial output");
+
+    let mut app = DesktopStudioApp::new_cpu_preview();
+    let before = assets(&app);
+    let error = app
+        .run_script_text(&format!("package_game \"{}\"", out.display()))
+        .unwrap_err();
+    assert!(error.contains("export_manifest.json"), "{error}");
+    assert!(files(&out) == original, "script left partial output");
+    assert!(assets(&app) == before);
+    assert!(dir.stage().is_none());
+}
+
+#[test]
+fn member_directory_created_after_worker_completion_survives_and_prevents_adoption() {
+    let dir = Scratch::new();
+    let out = dir.0.join("portable");
+    let mut app = DesktopStudioApp::new_cpu_preview();
+    let before = assets(&app);
+    let job = app.start_game_package(&out, Some(player())).unwrap();
+    wait(&app, job);
+    let conflict = out.join("assets/hero_character.glb");
+    fs::create_dir_all(&conflict).unwrap();
+    fs::write(conflict.join("do-not-delete"), "independent").unwrap();
+    let original = files(&out);
+    app.step_and_render().unwrap();
+    let status = &app.mode_status;
+    assert!(
+        status.starts_with("Game package failed: ") && status.contains("hero_character.glb"),
+        "{status}"
+    );
+    assert!(files(&out) == original);
+    assert!(assets(&app) == before);
+    assert!(dir.stage().is_none());
+
+    fs::rename(conflict, out.join("assets/personal")).unwrap();
+    let job = app.start_game_package(&out, Some(player())).unwrap();
+    wait(&app, job);
+    app.step_and_render().unwrap();
+    assert!(
+        app.mode_status.starts_with("game_pkg_ok"),
+        "{}",
+        app.mode_status
+    );
+    assert_eq!(
+        fs::read(out.join("assets/personal/do-not-delete")).unwrap(),
+        b"independent"
+    );
+    verify_portable_game_package(&out).unwrap();
+    assert!(assets(&app).contains_key("dcc://hero/character_rig.glb"));
+}
+
+#[test]
+fn staging_changes_between_worker_and_frame_do_not_become_live() {
+    let dir = Scratch::new();
+    let out = dir.0.join("portable");
+    let mut app = DesktopStudioApp::new_cpu_preview();
+    let before = assets(&app);
+    for prompt in [false, true] {
+        let job = if prompt {
+            app.start_game_package_to_folder(&out, false, Some(player()))
+                .unwrap()
+        } else {
+            app.start_game_package(&out, Some(player())).unwrap()
+        };
+        wait(&app, job);
+        let new = dir
+            .stage()
+            .expect("verified package waiting for publication")
+            .join("new");
+        if prompt {
+            fs::write(new.join("assets/level.bslevel"), "bad level").unwrap();
+        } else {
+            fs::rename(
+                new.join("assets/hero_albedo.png"),
+                new.join("assets/foreign.png"),
+            )
+            .unwrap();
+        }
+        app.step_and_render().unwrap();
+        assert!(
+            app.mode_status.starts_with("Game package failed: "),
+            "{}",
+            app.mode_status
+        );
+        assert!(!out.exists());
+        assert!(assets(&app) == before);
+        assert!(dir.stage().is_none());
+    }
+}
+
+#[test]
+fn stale_or_unowned_member_names_cannot_authorize_replacement() {
+    let dir = Scratch::new();
+    let out = dir.0.join("portable");
+    fs::create_dir_all(out.join("assets")).unwrap();
+    let level = out.join("assets/level.bslevel");
+    fs::write(&level, "personal draft").unwrap();
+    let mut app = DesktopStudioApp::new_cpu_preview();
+    let before = assets(&app);
+    for original in [false, true] {
+        if original {
+            fs::rename(&level, out.join("draft")).unwrap();
+            DesktopStudioApp::new_cpu_preview()
+                .export_portable_game_package(&out, Some(player()))
+                .unwrap();
+            fs::write(&level, "modified after export").unwrap();
+        }
+        let old = files(&out);
+        assert!(
+            app.export_portable_game_package(&out, Some(player()))
+                .is_err()
+        );
+        assert!(files(&out) == old);
+        assert!(assets(&app) == before);
+        assert!(dir.stage().is_none());
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn output_links_cannot_redirect_package_writes() {
+    use std::os::unix::fs::symlink;
+    let dir = Scratch::new();
+    let outside = dir.0.join("unrelated");
+    fs::create_dir(&outside).unwrap();
+    let target = outside.join("draft");
+    fs::write(&target, "untouched").unwrap();
+    let mut app = DesktopStudioApp::new_cpu_preview();
+    let before = assets(&app);
+    for (name, child, destination) in [
+        ("root", "", &outside),
+        ("nested", "assets", &outside),
+        ("leaf", "assets/hero_albedo.png", &target),
+    ] {
+        let out = dir.0.join(name);
+        let link = if child.is_empty() {
+            out.clone()
+        } else {
+            out.join(child)
+        };
+        fs::create_dir_all(link.parent().unwrap()).unwrap();
+        symlink(destination, &link).unwrap();
+        assert!(
+            app.export_portable_game_package(&out, Some(player()))
+                .is_err()
+        );
+        assert_eq!(fs::read_link(link).unwrap(), *destination);
+        assert_eq!(fs::read(&target).unwrap(), b"untouched");
+        assert_eq!(fs::read_dir(&outside).unwrap().count(), 1);
+        assert!(assets(&app) == before);
+        assert!(dir.stage().is_none());
+    }
+}
+
+#[test]
+fn folder_prompt_rechecks_emptiness_before_adopting_and_discloses_the_glb_on_retry() {
+    use desktop_studio::path_requests::AuthoringPathKind;
+    let dir = Scratch::new();
+    let out = dir.0.join("user destination");
+    let source = dir.0.join("selected.glb");
+    let glb = live_link::export_glb_bytes(
+        "triangle",
+        &[[0., 0., 0.], [1., 0., 0.], [0., 1., 0.]],
+        &[[0., 0., 1.]; 3],
+        &[[0.5, 0.4, 0.3]; 3],
+        &[[0, 1, 2]],
+    )
+    .unwrap();
+    fs::write(&source, &glb).unwrap();
+    let mut app = DesktopStudioApp::new_cpu_preview();
+    app.load_glb_from_path(&source).unwrap();
+    let before = assets(&app);
+    let job = app
+        .start_game_package_to_folder(&out, false, Some(player()))
+        .unwrap();
+    wait(&app, job);
+    fs::create_dir(&out).unwrap();
+    let note = out.join("my notes");
+    fs::write(&note, "foreign").unwrap();
+    app.step_and_render().unwrap();
+    assert!(app.mode_status.contains("not empty"), "{}", app.mode_status);
+    assert_eq!(fs::read(&note).unwrap(), b"foreign");
+    assert_eq!(fs::read_dir(&out).unwrap().count(), 1);
+    assert!(assets(&app) == before);
+    assert!(dir.stage().is_none());
+
+    fs::rename(&note, dir.0.join("moved notes")).unwrap();
+    app.open_path_request(
+        AuthoringPathKind::ExportGamePackage,
+        out.display().to_string(),
+    );
+    app.submit_path_request().unwrap();
+    assert!(
+        app.mode_status.starts_with("Exported game to "),
+        "{}",
+        app.mode_status
+    );
+    assert!(
+        app.mode_status.contains("embedded extras"),
+        "{}",
+        app.mode_status
+    );
+    assert_eq!(
+        fs::read(out.join("assets/hero_character.glb")).unwrap(),
+        glb
+    );
+    assert!(assets(&app).contains_key("dcc://hero/character_rig.glb"));
+    verify_portable_game_package(&out).unwrap();
+    assert!(dir.stage().is_none());
+}

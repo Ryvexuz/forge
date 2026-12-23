@@ -1,9 +1,8 @@
 //! Studio CLI inputs and portable game packaging.
 //!
 //! A game package is built from [`PackageInputs`], a copy of everything it
-//! contains. [`DesktopStudioApp::export_portable_game_package`] builds it at once
-//! in the target folder. The `start_game_package` methods build it on a worker in
-//! a private folder and move the finished package into place on the main thread.
+//! contains. Both blocking and background exports build and verify a sibling
+//! folder first. Only the main thread publishes and adopts the exported assets.
 
 mod executable;
 mod session_io;
@@ -11,7 +10,10 @@ mod session_io;
 pub use executable::resolve_broadsword_game_exe;
 pub(crate) use session_io::ImportedMeshInfo;
 
-use std::path::Path;
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
 
 use adaptive_geom::SourceMesh;
 use asset_db::{AssetDb, AssetRecord};
@@ -20,7 +22,7 @@ use live_link::level::{LevelEntity, LevelEntityKind, PlayableLevel};
 
 use crate::app::frame::build_dcc_hero_mesh;
 use crate::background_actions::{BackgroundAction, StagingDir, Step};
-use crate::path_requests::{check_new_folder_target, check_parent_folder, write_folder_staged};
+use crate::path_requests::{check_new_folder_target, check_parent_folder};
 use crate::sculpt::{TERRAIN_WORLD_SIZE, sample_terrain_height};
 use crate::session::{StudioSessionData, fnv1a64, json_escape, verify_portable_game_package};
 use crate::studio_shell::interactive::{AudioPatternState, EXPORTED_PNG, TexturePaintCanvas};
@@ -84,11 +86,41 @@ impl DesktopStudioApp {
         out_dir: &Path,
         exe_override: Option<&Path>,
     ) -> Result<String, String> {
+        self.build_game_package(PackageTarget::update(out_dir)?, exe_override)
+    }
+
+    /// The synchronous prompt has the same new-or-empty folder contract as the
+    /// background prompt. Adopt records only after the final destination wins.
+    pub(super) fn export_game_package_to_new_folder(
+        &mut self,
+        dir: &Path,
+        create_missing_parents: bool,
+    ) -> Result<String, String> {
+        self.build_game_package(
+            PackageTarget::new_folder(dir, create_missing_parents)?,
+            None,
+        )
+    }
+
+    fn build_game_package(
+        &mut self,
+        target: PackageTarget,
+        exe_override: Option<&Path>,
+    ) -> Result<String, String> {
         let mut inputs = self.package_inputs()?;
-        let summary = inputs.build(out_dir, exe_override, &|_, _| Ok(()))?;
-        self.record_package(&inputs);
+        let package = target.stage(&mut inputs, exe_override, &|_, _| Ok(()))?;
+        self.publish_package(package, &inputs)
+    }
+
+    fn publish_package(
+        &mut self,
+        package: StagedPackage,
+        inputs: &PackageInputs,
+    ) -> Result<String, String> {
         self.verify_invariants()?;
-        Ok(inputs.publication_status(summary))
+        let status = package.publish()?;
+        self.record_package(inputs);
+        Ok(inputs.publication_status(status))
     }
 
     /// Starts [`Self::export_portable_game_package`] in the background and
@@ -100,19 +132,7 @@ impl DesktopStudioApp {
         out_dir: &Path,
         exe_override: Option<&Path>,
     ) -> Result<u64, String> {
-        if std::fs::metadata(out_dir).is_ok_and(|meta| !meta.is_dir()) {
-            return Err(format!(
-                "Target path is not a folder: {}",
-                out_dir.display()
-            ));
-        }
-        // The files are moved in, so a linked folder is staged where it really is.
-        let out_dir = std::fs::canonicalize(out_dir).unwrap_or_else(|_| out_dir.to_owned());
-        let target = out_dir.clone();
-        self.start_package_job(&target, exe_override, move |folder, summary| {
-            replace_package(folder, &out_dir)?;
-            Ok(summary)
-        })
+        self.start_package_job(PackageTarget::update(out_dir)?, exe_override)
     }
 
     /// As [`Self::start_game_package`], for a new or empty folder chosen in the
@@ -123,38 +143,24 @@ impl DesktopStudioApp {
         create_missing_parents: bool,
         exe_override: Option<&Path>,
     ) -> Result<u64, String> {
-        check_parent_folder(dir, create_missing_parents)?;
-        check_new_folder_target(dir)?;
-        let out_dir = dir.to_owned();
-        self.start_package_job(dir, exe_override, move |folder, _| {
-            write_folder_staged(&out_dir, create_missing_parents, |staged| {
-                std::fs::rename(folder.file(NEW_PACKAGE), staged)
-                    .map_err(|e| format!("failed to move the game package: {e}"))
-            })?;
-            Ok(format!("Exported game to {}", out_dir.display()))
-        })
+        self.start_package_job(
+            PackageTarget::new_folder(dir, create_missing_parents)?,
+            exe_override,
+        )
     }
 
-    /// Builds a package beside `target`. `publish` moves it there on the main
-    /// thread and returns the status text.
     fn start_package_job(
         &mut self,
-        target: &Path,
+        target: PackageTarget,
         exe_override: Option<&Path>,
-        publish: impl FnOnce(&StagingDir, String) -> Result<String, String> + Send + 'static,
     ) -> Result<u64, String> {
         self.check_action_free(BackgroundAction::PackageGame)?;
         let mut inputs = self.package_inputs()?;
         let exe = exe_override.map(Path::to_owned);
-        let staging = StagingDir::path_beside(target, "package");
-        let folder = staging.clone();
-        self.start_action(BackgroundAction::PackageGame, Some(staging), move |step| {
-            let folder = StagingDir::create(folder)?;
-            let summary = inputs.build(&folder.file(NEW_PACKAGE), exe.as_deref(), step)?;
+        self.start_action(BackgroundAction::PackageGame, move |step| {
+            let package = target.stage(&mut inputs, exe.as_deref(), step)?;
             Ok(Box::new(move |app: &mut Self| {
-                let status = publish(&folder, summary)?;
-                app.record_package(&inputs);
-                Ok(inputs.publication_status(status))
+                app.publish_package(package, &inputs)
             }))
         })
     }
@@ -202,11 +208,12 @@ impl DesktopStudioApp {
         }
         self.flush_pending_paint()?;
         self.check_graph_edit()?;
-        // Commit a new canvas so the picture and the painted hero agree.
-        self.workspace
-            .interactive
-            .paint
-            .export_binding(&mut self.workspace.context.doc.db)?;
+        // Preserve the user's pending paint commit. A source needed only for
+        // export belongs to the candidate DB until the package is published.
+        let original_db = self.workspace.context.doc.db.clone();
+        let mut db = original_db.clone();
+        let mut paint = self.workspace.interactive.paint.clone();
+        paint.export_binding(&mut db)?;
 
         let hero = HeroSource::capture(self);
         let has_authored_scene = !self.placed_entities.is_empty()
@@ -237,19 +244,18 @@ impl DesktopStudioApp {
                 level.player_spawn = spawn.pos;
             }
         }
-        let db = self.workspace.context.doc.db.clone();
         Ok(PackageInputs {
             has_authored_scene,
             is_demo_fallback,
             level,
             hero,
             session: self.capture_game_session()?,
-            paint: self.workspace.interactive.paint.clone(),
+            paint,
             audio: self.workspace.interactive.audio.clone(),
             cli_level: self.cli_level_input.clone(),
             cli_session: self.cli_session_input.clone(),
             core_copies: self.workspace.context.core_copies,
-            original_db: db.clone(),
+            original_db,
             db,
         })
     }
@@ -317,7 +323,7 @@ impl DesktopStudioApp {
     }
 }
 
-/// Where a background package is built and where replaced files wait, inside its
+/// Where a package is built and where replaced files wait, inside its
 /// staging folder.
 const NEW_PACKAGE: &str = "new";
 const OLD_PACKAGE: &str = "old";
@@ -386,9 +392,10 @@ impl PackageInputs {
         out_dir: &Path,
         exe_override: Option<&Path>,
         step: Step<'_>,
-    ) -> Result<String, String> {
+    ) -> Result<(String, Files), String> {
         let assets_dir = out_dir.join("assets");
-        std::fs::create_dir_all(&assets_dir).map_err(|e| {
+        fs::create_dir(out_dir).map_err(|e| io_error(out_dir, e))?;
+        fs::create_dir(&assets_dir).map_err(|e| {
             format!(
                 "failed to create game package dir {}: {e}",
                 assets_dir.display()
@@ -431,8 +438,8 @@ impl PackageInputs {
 
         step(0.35, "copying the game")?;
         let src_exe = resolve_broadsword_game_exe(exe_override)?;
-        let exe_bytes = std::fs::read(&src_exe)
-            .map_err(|e| format!("failed to read game exe {}: {e}", src_exe.display()))?;
+        let dest_exe = out_dir.join(session::GAME_EXE_PACKAGE_NAME);
+        let exe_bytes = copy_game_executable(&src_exe, &dest_exe, step)?;
         let exe_sha = asset_db::sha256_hex(&exe_bytes);
         let exe_size = exe_bytes.len();
         let exe_name = src_exe
@@ -440,13 +447,6 @@ impl PackageInputs {
             .and_then(|s| s.to_str())
             .unwrap_or(session::GAME_EXE_PACKAGE_NAME)
             .to_string();
-        let dest_exe = out_dir.join(session::GAME_EXE_PACKAGE_NAME);
-        std::fs::write(&dest_exe, &exe_bytes).map_err(|e| {
-            format!(
-                "failed to copy {} into package: {e}",
-                session::GAME_EXE_PACKAGE_NAME
-            )
-        })?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -520,10 +520,14 @@ impl PackageInputs {
             .map_err(|e| e.to_string())?;
 
         step(0.85, "checking the package")?;
-        let verified = verify_portable_game_package(out_dir)?;
-        Ok(format!(
-            "game_pkg_ok files={verified} authored={} core_copies={}",
-            self.has_authored_scene, self.core_copies
+        let files = inspect_stage(out_dir)?;
+        let verified = verify_owned_package(out_dir)?;
+        Ok((
+            format!(
+                "game_pkg_ok files={verified} authored={} core_copies={}",
+                self.has_authored_scene, self.core_copies
+            ),
+            files,
         ))
     }
 
@@ -766,49 +770,510 @@ impl PackageInputs {
     }
 }
 
-/// Moves the package built in `folder` over the one in `out_dir`. Other files
-/// there stay. If a file cannot be moved, the old package is put back.
-fn replace_package(folder: &StagingDir, out_dir: &Path) -> Result<(), String> {
-    let (new, old) = (folder.file(NEW_PACKAGE), folder.file(OLD_PACKAGE));
-    let failed = |e: std::io::Error| {
+/// Keep the exact player bytes for both manifests. Check cancellation after
+/// each chunk, while the only copy being modified is in the private stage.
+fn copy_game_executable(src: &Path, dest: &Path, step: Step<'_>) -> Result<Vec<u8>, String> {
+    let failed = |e| {
         format!(
-            "failed to replace the game package in {}: {e}",
-            out_dir.display()
+            "failed to copy {} to {}: {e}",
+            src.display(),
+            dest.display()
         )
     };
-    let mut files = Vec::new();
-    for sub in ["", "assets"] {
-        for entry in std::fs::read_dir(new.join(sub)).map_err(failed)? {
-            let entry = entry.map_err(failed)?;
-            if entry.file_type().map_err(failed)?.is_file() {
-                files.push(Path::new(sub).join(entry.file_name()));
+    let mut input = fs::File::open(src).map_err(failed)?;
+    let mut output = fs::File::create_new(dest).map_err(failed)?;
+    let size = input.metadata().map_err(failed)?.len().max(1) as f32;
+    let mut bytes = Vec::new();
+    loop {
+        let start = bytes.len();
+        if (&mut input)
+            .take(1024 * 1024)
+            .read_to_end(&mut bytes)
+            .map_err(failed)?
+            == 0
+        {
+            break;
+        }
+        output.write_all(&bytes[start..]).map_err(failed)?;
+        let progress = (bytes.len() as f32 / size).min(1.0);
+        step(0.35 + 0.2 * progress, "copying the game")?;
+    }
+    Ok(bytes)
+}
+
+// The two inventories go last. No other name in the output tree belongs to
+// the exporter, even when the containing folder was created by Studio.
+const PAYLOADS: [&str; 7] = [
+    "assets/hero_albedo.png",
+    "assets/hero_character.glb",
+    "assets/soundtrack.wav",
+    "assets/level.bslevel",
+    "assets/session.bssession",
+    session::GAME_EXE_PACKAGE_NAME,
+    session::LAUNCHER_SCRIPT_NAME,
+];
+const INVENTORIES: [&str; 2] = ["PACKAGE_MANIFEST.txt", "export_manifest.json"];
+
+fn members() -> impl Iterator<Item = &'static str> {
+    PAYLOADS.into_iter().chain(INVENTORIES)
+}
+
+type Files = BTreeMap<&'static str, FileStamp>;
+
+/// Keep expensive inventory and payload verification on the worker. Recheck
+/// identity, size, mode and modification time on the frame that publishes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct FileStamp {
+    size: u64,
+    modified: Option<std::time::SystemTime>,
+    permissions: fs::Permissions,
+    #[cfg(unix)]
+    identity: (u64, u64),
+    #[cfg(not(unix))]
+    created: Option<std::time::SystemTime>,
+}
+
+fn io_error(path: &Path, error: io::Error) -> String {
+    format!("{}: {error}", path.display())
+}
+
+/// Never follow a symlink or Windows junction, even at an intermediate folder.
+fn entry(path: &Path) -> Result<Option<fs::Metadata>, String> {
+    match path.symlink_metadata() {
+        Ok(meta) => {
+            #[cfg(windows)]
+            let linked = {
+                use std::os::windows::fs::MetadataExt;
+                meta.file_attributes() & 0x400 != 0 // FILE_ATTRIBUTE_REPARSE_POINT
+            };
+            #[cfg(not(windows))]
+            let linked = meta.is_symlink();
+            if linked {
+                return Err(format!("refusing linked package path {}", path.display()));
+            }
+            Ok(Some(meta))
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(io_error(path, e)),
+    }
+}
+
+fn check_folders(dir: &Path) -> Result<(), String> {
+    let mut current = PathBuf::new();
+    for part in dir.components() {
+        current.push(part);
+        if matches!(part, std::path::Component::Normal(_))
+            && entry(&current)?.is_some_and(|meta| !meta.is_dir())
+        {
+            return Err(format!(
+                "Target path is not a folder: {}",
+                current.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn file_stamp(file: &Path) -> Result<Option<FileStamp>, String> {
+    let Some(meta) = entry(file)? else {
+        return Ok(None);
+    };
+    if !meta.is_file() {
+        return Err(format!("{} is not a regular package file", file.display()));
+    }
+    Ok(Some(FileStamp {
+        size: meta.len(),
+        modified: meta.modified().ok(),
+        permissions: meta.permissions(),
+        #[cfg(unix)]
+        identity: {
+            use std::os::unix::fs::MetadataExt;
+            (meta.dev(), meta.ino())
+        },
+        #[cfg(not(unix))]
+        created: meta.created().ok(),
+    }))
+}
+
+fn inspect_members(dir: &Path) -> Result<Files, String> {
+    check_folders(&dir.join("assets"))?;
+    let mut files = Files::new();
+    for name in members() {
+        if let Some(stamp) = file_stamp(&dir.join(name))? {
+            files.insert(name, stamp);
+        }
+    }
+    Ok(files)
+}
+
+fn inspect_stage(dir: &Path) -> Result<Files, String> {
+    let files = inspect_members(dir)?;
+    if files.len() != PAYLOADS.len() + INVENTORIES.len() {
+        return Err(format!("incomplete staged package in {}", dir.display()));
+    }
+    // A new destination is published by renaming the whole folder, so also
+    // reject undeclared files in the stage. Foreign destination files stay.
+    for path in [dir.to_owned(), dir.join("assets")] {
+        for item in fs::read_dir(&path).map_err(|e| io_error(&path, e))? {
+            let item = item.map_err(|e| io_error(&path, e))?.path();
+            if item != dir.join("assets") && !members().any(|name| item == dir.join(name)) {
+                return Err(format!(
+                    "unexpected staged package member {}",
+                    item.display()
+                ));
             }
         }
-        std::fs::create_dir_all(old.join(sub)).map_err(failed)?;
-        std::fs::create_dir_all(out_dir.join(sub)).map_err(failed)?;
     }
-    let mut set_aside = Vec::new();
-    let mut moved = Vec::new();
-    let result = files.iter().try_for_each(|file| {
-        let target = out_dir.join(file);
-        if std::fs::symlink_metadata(&target).is_ok() {
-            std::fs::rename(&target, old.join(file))?;
-            set_aside.push(file);
-        }
-        std::fs::rename(new.join(file), &target)?;
-        moved.push(file);
-        Ok(())
-    });
-    let Err(error) = result else {
-        return Ok(());
+    Ok(files)
+}
+
+/// A familiar filename is not permission to replace it. Before following
+/// either inventory, require the exact payload names once in each. The
+/// existing verifier then checks the actual bytes against both inventories.
+fn verify_owned_package(dir: &Path) -> Result<usize, String> {
+    use foundation::json::{JsonValue, parse_json};
+    let read = |name: &str| {
+        let path = dir.join(name);
+        fs::read_to_string(&path).map_err(|e| io_error(&path, e))
     };
-    for file in moved {
-        let _ = std::fs::rename(out_dir.join(file), new.join(file));
+    let text = read(INVENTORIES[0])?;
+    let listed: Vec<_> = text
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .skip(1)
+        .map(|line| line.split('|').next().unwrap_or_default())
+        .collect();
+    let json = parse_json(&read(INVENTORIES[1])?)
+        .map_err(|e| format!("invalid export_manifest.json: {e}"))?;
+    let assets = json
+        .get("assets")
+        .and_then(JsonValue::as_array)
+        .ok_or("missing game assets")?;
+    if listed.len() != PAYLOADS.len()
+        || assets.len() != PAYLOADS.len()
+        || !PAYLOADS.iter().all(|path| {
+            listed.contains(path)
+                && assets
+                    .iter()
+                    .any(|asset| asset.get("path").and_then(JsonValue::as_str) == Some(*path))
+        })
+    {
+        return Err(format!(
+            "package inventories do not identify all files in {}",
+            dir.display()
+        ));
     }
-    for file in set_aside {
-        let _ = std::fs::rename(old.join(file), out_dir.join(file));
+    verify_portable_game_package(dir)
+}
+
+struct PackageTarget {
+    dir: PathBuf,
+    previous: Files,
+    prompt_status: Option<String>,
+}
+
+impl PackageTarget {
+    fn update(path: &Path) -> Result<Self, String> {
+        let dir = std::path::absolute(path).map_err(|e| io_error(path, e))?;
+        let previous = inspect_members(&dir)?;
+        if !previous.is_empty() && previous.len() != PAYLOADS.len() + INVENTORIES.len() {
+            return Err(format!(
+                "refusing to overwrite unverified game files in {}",
+                path.display()
+            ));
+        }
+        Ok(Self {
+            dir,
+            previous,
+            prompt_status: None,
+        })
     }
-    Err(failed(error))
+
+    fn new_folder(path: &Path, create_missing_parents: bool) -> Result<Self, String> {
+        check_folders(path)?;
+        check_parent_folder(path, create_missing_parents)?;
+        check_new_folder_target(path)?;
+        let mut target = Self::update(path)?;
+        target.prompt_status = Some(format!("Exported game to {}", path.display()));
+        Ok(target)
+    }
+
+    fn check(&self) -> Result<(), String> {
+        if inspect_members(&self.dir)? != self.previous {
+            return Err(format!(
+                "game package changed before publication in {}",
+                self.dir.display()
+            ));
+        }
+        if self.prompt_status.is_some() {
+            check_new_folder_target(&self.dir)?;
+        }
+        // The existing verifier refuses packages containing Studio. A foreign
+        // Studio binary beside the game must survive a rejected update.
+        for name in ["broadsword-studio", "broadsword-studio.exe"] {
+            if entry(&self.dir.join(name))?.is_some() {
+                return Err(format!("portable game package must not bundle {name}"));
+            }
+        }
+        Ok(())
+    }
+
+    fn stage(
+        self,
+        inputs: &mut PackageInputs,
+        exe: Option<&Path>,
+        step: Step<'_>,
+    ) -> Result<StagedPackage, String> {
+        self.check()?;
+        if !self.previous.is_empty() {
+            step(0.01, "checking the previous package")?;
+            verify_owned_package(&self.dir).map_err(|e| {
+                format!(
+                    "refusing to overwrite unverified game package in {}: {e}",
+                    self.dir.display()
+                )
+            })?;
+        }
+        step(0.04, "preparing the package")?;
+        let folder = StagingDir::create(StagingDir::path_beside(&self.dir, "package"))?;
+        let new = folder.file(NEW_PACKAGE);
+        let (summary, files) = inputs.build(&new, exe, step)?;
+        step(0.99, "ready to publish the package")?;
+        Ok(StagedPackage {
+            target: self,
+            folder,
+            files,
+            summary,
+        })
+    }
+}
+
+struct StagedPackage {
+    target: PackageTarget,
+    folder: StagingDir,
+    files: Files,
+    summary: String,
+}
+
+impl StagedPackage {
+    fn publish(self) -> Result<String, String> {
+        let new = self.folder.file(NEW_PACKAGE);
+        if inspect_stage(&new)? != self.files {
+            return Err("staged game package changed before publication".into());
+        }
+        self.target.check()?;
+        let dir = &self.target.dir;
+        if entry(dir)?.is_none() || (cfg!(unix) && self.target.prompt_status.is_some()) {
+            fs::rename(&new, dir).map_err(|e| {
+                format!("failed to move the game package to {}: {e}", dir.display())
+            })?;
+        } else {
+            replace_package(&self.folder, dir, &self.target.previous, &self.files)?;
+        }
+        let mut status = self.target.prompt_status.unwrap_or(self.summary);
+        if let Err(warning) = self.folder.cleanup() {
+            status.push_str(&format!(" (package published, cleanup failed: {warning})"));
+        }
+        Ok(status)
+    }
+}
+
+/// Move the verified files into an existing directory, preserving unrelated
+/// contents. Check the entire set and then each move. As with other staged
+/// exports, external writers can still race a filesystem check and rename.
+fn replace_package(
+    folder: &StagingDir,
+    dir: &Path,
+    previous: &Files,
+    staged: &Files,
+) -> Result<(), String> {
+    let mut change = Replacement::begin(folder, dir, previous, staged)?;
+    for name in members() {
+        let Some(new) = staged.get(name) else {
+            continue;
+        };
+        if let Err(error) = change
+            .backup(name, previous.get(name))
+            .and_then(|file| file.install(new))
+        {
+            return Err(change.rollback_error(error));
+        }
+    }
+    change.commit();
+    Ok(())
+}
+
+/// Track the backup separately from the install. A conflict between them
+/// belongs to someone else and must never be removed to make rollback succeed.
+struct MemberChange {
+    target: PathBuf,
+    backup: PathBuf,
+    staged: PathBuf,
+    previous: Option<FileStamp>,
+    installed: Option<FileStamp>,
+}
+
+impl MemberChange {
+    fn install(&mut self, new: &FileStamp) -> Result<(), String> {
+        check_folders(self.target.parent().unwrap())?;
+        check_folders(self.staged.parent().unwrap())?;
+        if file_stamp(&self.staged)?.as_ref() != Some(new) {
+            return Err(format!("staged member changed: {}", self.staged.display()));
+        }
+        if entry(&self.target)?.is_some() {
+            return Err(format!(
+                "{} appeared during publication",
+                self.target.display()
+            ));
+        }
+        fs::rename(&self.staged, &self.target).map_err(|e| io_error(&self.target, e))?;
+        self.installed = Some(new.clone());
+        Ok(())
+    }
+
+    fn restore(&self) -> Result<(), String> {
+        if self.installed.is_none() && self.previous.is_none() {
+            return Ok(());
+        }
+        check_folders(self.target.parent().unwrap())?;
+        if let Some(old) = &self.previous {
+            check_folders(self.backup.parent().unwrap())?;
+            if file_stamp(&self.backup)?.as_ref() != Some(old) {
+                return Err(format!("backup changed: {}", self.backup.display()));
+            }
+        }
+        if let Some(current) = file_stamp(&self.target)? {
+            if self.installed.as_ref() != Some(&current) {
+                return Err("destination occupied or changed".into());
+            }
+            check_folders(self.staged.parent().unwrap())?;
+            if entry(&self.staged)?.is_some() {
+                return Err(format!("staging path occupied: {}", self.staged.display()));
+            }
+            fs::rename(&self.target, &self.staged).map_err(|e| io_error(&self.target, e))?;
+        }
+        if self.previous.is_some() {
+            if entry(&self.target)?.is_some() {
+                return Err("destination occupied during restore".into());
+            }
+            fs::rename(&self.backup, &self.target).map_err(|e| io_error(&self.backup, e))?;
+        }
+        Ok(())
+    }
+}
+
+struct Replacement<'a> {
+    folder: &'a StagingDir,
+    dir: &'a Path,
+    changes: Vec<MemberChange>,
+    created_assets: bool,
+}
+
+impl<'a> Replacement<'a> {
+    fn begin(
+        folder: &'a StagingDir,
+        dir: &'a Path,
+        previous: &Files,
+        staged: &Files,
+    ) -> Result<Self, String> {
+        if inspect_members(dir)? != *previous
+            || inspect_members(&folder.file(NEW_PACKAGE))? != *staged
+        {
+            return Err("game package changed before replacement".into());
+        }
+        let old = folder.file(OLD_PACKAGE);
+        if !inspect_members(&old)?.is_empty() {
+            return Err(format!("backup folder occupied: {}", old.display()));
+        }
+        fs::create_dir_all(old.join("assets")).map_err(|e| io_error(&old, e))?;
+        let assets = dir.join("assets");
+        let created_assets = entry(&assets)?.is_none();
+        if created_assets {
+            fs::create_dir(&assets).map_err(|e| io_error(&assets, e))?;
+        }
+        Ok(Self {
+            folder,
+            dir,
+            changes: Vec::with_capacity(staged.len()),
+            created_assets,
+        })
+    }
+
+    fn backup(
+        &mut self,
+        name: &str,
+        previous: Option<&FileStamp>,
+    ) -> Result<&mut MemberChange, String> {
+        let change = MemberChange {
+            target: self.dir.join(name),
+            staged: self.folder.file(NEW_PACKAGE).join(name),
+            backup: self.folder.file(OLD_PACKAGE).join(name),
+            previous: previous.cloned(),
+            installed: None,
+        };
+        check_folders(change.target.parent().unwrap())?;
+        if file_stamp(&change.target)?.as_ref() != previous {
+            return Err(format!(
+                "{} changed during publication",
+                change.target.display()
+            ));
+        }
+        if previous.is_some() {
+            check_folders(change.backup.parent().unwrap())?;
+            if entry(&change.backup)?.is_some() {
+                return Err(format!("backup path occupied: {}", change.backup.display()));
+            }
+            fs::rename(&change.target, &change.backup).map_err(|e| io_error(&change.target, e))?;
+        }
+        self.changes.push(change);
+        Ok(self.changes.last_mut().expect("just recorded"))
+    }
+
+    fn rollback(&mut self) -> Vec<String> {
+        let mut errors = Vec::new();
+        for change in self.changes.drain(..).rev() {
+            if let Err(error) = change.restore() {
+                self.folder.preserve();
+                let mut message = format!("failed to restore {}: {error}", change.target.display());
+                if change.previous.is_some() {
+                    message.push_str(&format!("; recovery backup: {}", change.backup.display()));
+                }
+                errors.push(message);
+            }
+        }
+        if std::mem::take(&mut self.created_assets) {
+            // Remove only the empty directory we created. A late occupant stays.
+            let _ = fs::remove_dir(self.dir.join("assets"));
+        }
+        errors
+    }
+
+    fn rollback_error(mut self, cause: String) -> String {
+        let mut error = format!(
+            "failed to replace the game package in {}: {cause}",
+            self.dir.display()
+        );
+        for detail in self.rollback() {
+            error.push_str("; ");
+            error.push_str(&detail);
+        }
+        error
+    }
+
+    fn commit(mut self) {
+        self.changes.clear();
+        self.created_assets = false;
+    }
+}
+
+impl Drop for Replacement<'_> {
+    fn drop(&mut self) {
+        // Handle unwinding as well as returned I/O errors.
+        for detail in self.rollback() {
+            let _ = writeln!(io::stderr(), "game package rollback: {detail}");
+        }
+    }
 }
 
 /// Bundles a self-contained, relocatable game package from explicit CLI asset/scene inputs
@@ -849,7 +1314,6 @@ pub fn export_portable_game_package(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::PathBuf;
 
     fn scratch(name: &str) -> PathBuf {
         crate::scratch::create_dir(foundation::native::resolve_scratch_dir(None), name)
@@ -871,6 +1335,142 @@ mod tests {
         );
     }
 
+    #[test]
+    fn cancelling_while_copying_the_player_removes_only_the_private_stage() {
+        use std::cell::Cell;
+        let dir = scratch("package-interrupt-copy");
+        let out = dir.join("package");
+        fs::create_dir(&out).unwrap();
+        fs::write(out.join("notes"), "keep").unwrap();
+        let mut app = DesktopStudioApp::new_cpu_preview();
+        let mut inputs = app.package_inputs().unwrap();
+        // Interrupt an actual executable copy after a chunk, before either
+        // manifest is created. The worker sees the same Step failure on cancel.
+        let source = std::env::current_exe().unwrap();
+        let interrupted = Cell::new(false);
+        let target = PackageTarget::update(&out).unwrap();
+        let result = target.stage(&mut inputs, Some(&source), &|fraction, label| {
+            if label == "copying the game" && fraction > 0.35 {
+                let path = fs::read_dir(&dir)
+                    .unwrap()
+                    .map(Result::unwrap)
+                    .find(|entry| entry.path() != out)
+                    .unwrap()
+                    .path()
+                    .join(NEW_PACKAGE)
+                    .join(session::GAME_EXE_PACKAGE_NAME);
+                let bytes = path.metadata().unwrap().len();
+                assert!(bytes > 0 && bytes < source.metadata().unwrap().len());
+                interrupted.set(true);
+                return Err("cancelled".into());
+            }
+            Ok(())
+        });
+        assert!(interrupted.get());
+        assert_eq!(result.err().unwrap(), "cancelled");
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        assert_eq!(fs::read_dir(&out).unwrap().count(), 1);
+        assert_eq!(fs::read(out.join("notes")).unwrap(), b"keep");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn interrupted_install_at_every_member_rolls_back_the_entire_set() {
+        let dir = scratch("package-each-move");
+        let out = dir.join("game");
+        let folder = StagingDir::create(dir.join("stage")).unwrap();
+        let new = folder.file(NEW_PACKAGE);
+        for (root, label) in [(&out, "old"), (&new, "new")] {
+            fs::create_dir_all(root.join("assets")).unwrap();
+            for name in members() {
+                fs::write(root.join(name), format!("{label} {name}")).unwrap();
+            }
+        }
+        let previous = inspect_members(&out).unwrap();
+        let staged = inspect_stage(&new).unwrap();
+        for interrupt in members() {
+            let mut change = Replacement::begin(&folder, &out, &previous, &staged).unwrap();
+            for name in members() {
+                let file = change.backup(name, previous.get(name)).unwrap();
+                if name == interrupt {
+                    // An I/O failure between the backup and install moves.
+                    let held = dir.join("not available");
+                    fs::rename(&file.staged, &held).unwrap();
+                    let error = file.install(&staged[name]).unwrap_err();
+                    fs::rename(&held, &file.staged).unwrap();
+                    let message = change.rollback_error(error);
+                    assert!(message.contains(name), "{message}");
+                    break;
+                }
+                file.install(&staged[name]).unwrap();
+            }
+            for name in members() {
+                assert_eq!(
+                    fs::read_to_string(out.join(name)).unwrap(),
+                    format!("old {name}")
+                );
+                assert_eq!(
+                    fs::read_to_string(new.join(name)).unwrap(),
+                    format!("new {name}")
+                );
+            }
+        }
+        replace_package(&folder, &out, &previous, &staged).unwrap();
+        for name in members() {
+            assert_eq!(
+                fs::read_to_string(out.join(name)).unwrap(),
+                format!("new {name}")
+            );
+        }
+        drop(folder);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn blocked_restore_preserves_the_backup_and_restores_other_files_even_on_unwind() {
+        let first = "assets/level.bslevel";
+        let last = "export_manifest.json";
+        for unwind in [false, true] {
+            let dir = scratch("package-recovery");
+            let out = dir.join("game");
+            let folder = StagingDir::create(dir.join("stage")).unwrap();
+            let new = folder.file(NEW_PACKAGE);
+            for (root, content) in [(&out, "old"), (&new, "new")] {
+                fs::create_dir_all(root.join("assets")).unwrap();
+                fs::write(root.join(first), content).unwrap();
+                fs::write(root.join(last), content).unwrap();
+            }
+            let backup = folder.file(OLD_PACKAGE).join(last);
+            let previous = inspect_members(&out).unwrap();
+            let staged = inspect_members(&new).unwrap();
+            let mut change = Replacement::begin(&folder, &out, &previous, &staged).unwrap();
+            change
+                .backup(first, previous.get(first))
+                .unwrap()
+                .install(&staged[first])
+                .unwrap();
+            let file = change.backup(last, previous.get(last)).unwrap();
+            fs::write(out.join(last), "late occupant").unwrap();
+            let error = file.install(&staged[last]).unwrap_err();
+            if unwind {
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                    let _pending = change;
+                    panic!("interrupted before rollback");
+                }));
+                assert!(result.is_err());
+            } else {
+                let message = change.rollback_error(error);
+                assert!(message.contains("failed to restore"), "{message}");
+                assert!(message.contains(&backup.display().to_string()), "{message}");
+            }
+            drop(folder);
+            assert_eq!(fs::read(out.join(first)).unwrap(), b"old");
+            assert_eq!(fs::read(out.join(last)).unwrap(), b"late occupant");
+            assert_eq!(fs::read(&backup).unwrap(), b"old");
+            fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn a_package_that_cannot_be_replaced_is_put_back() {
@@ -890,14 +1490,16 @@ mod tests {
         };
         let read = |file: &str| std::fs::read_to_string(out.join(file)).unwrap();
 
+        let previous = inspect_members(&out).unwrap();
+        let staged = inspect_members(&new).unwrap();
         allow(0o555);
-        let error = replace_package(&folder, &out);
+        let error = replace_package(&folder, &out, &previous, &staged);
         allow(0o755);
         assert!(error.unwrap_err().contains("failed to replace"));
         assert_eq!(read("PACKAGE_MANIFEST.txt"), "old");
         assert_eq!(read("assets/level.bslevel"), "old");
 
-        replace_package(&folder, &out).unwrap();
+        replace_package(&folder, &out, &previous, &staged).unwrap();
         assert_eq!(read("PACKAGE_MANIFEST.txt"), "new");
         assert_eq!(read("assets/level.bslevel"), "new");
     }

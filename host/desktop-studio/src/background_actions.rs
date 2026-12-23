@@ -24,7 +24,8 @@
 //! solve replaces the running one, and a solve whose beam was edited meanwhile is
 //! discarded. Loading or closing a project cancels all of them.
 
-use std::fs::File;
+use std::cell::Cell;
+use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -115,24 +116,36 @@ type Publish = Box<dyn FnOnce(&mut DesktopStudioApp) -> Result<String, String> +
 #[derive(Debug)]
 struct ActiveAction {
     action: BackgroundAction,
-    /// The folder its worker writes into.
-    staging: Option<PathBuf>,
     job: BridgeJob<Publish, String>,
 }
 
 /// A private folder for files that are not finished. Removed on drop.
 #[derive(Debug)]
-pub(crate) struct StagingDir(PathBuf);
+pub(crate) struct StagingDir {
+    path: PathBuf,
+    identity: fs::Metadata,
+    keep: Cell<bool>,
+}
 
 impl StagingDir {
     /// An unused name beside `target`, so that finished files can be moved there.
     pub(crate) fn path_beside(target: &Path, purpose: &str) -> PathBuf {
         static NEXT: AtomicU64 = AtomicU64::new(0);
-        let name = format!(
-            ".studio-{purpose}-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        );
+        let name = loop {
+            let name = format!(
+                ".studio-{purpose}-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            );
+            // A user can choose any output name, including our next temporary
+            // name. A staging guard may never own the destination itself.
+            if !target
+                .file_name()
+                .is_some_and(|leaf| leaf.to_string_lossy().eq_ignore_ascii_case(&name))
+            {
+                break name;
+            }
+        };
         match target.parent().filter(|p| !p.as_os_str().is_empty()) {
             Some(parent) => parent.join(name),
             None => Path::new(".").join(name),
@@ -147,17 +160,66 @@ impl StagingDir {
         }
         std::fs::create_dir(&path)
             .map_err(|e| format!("create staging folder {}: {e}", path.display()))?;
-        Ok(Self(path))
+        let identity = path
+            .symlink_metadata()
+            .map_err(|e| format!("inspect staging folder {}: {e}", path.display()))?;
+        Ok(Self {
+            path,
+            identity,
+            keep: Cell::new(false),
+        })
     }
 
     pub(crate) fn file(&self, name: &str) -> PathBuf {
-        self.0.join(name)
+        self.path.join(name)
+    }
+
+    /// A failed rollback may leave the only copy of a user's file in here.
+    pub(crate) fn preserve(&self) {
+        self.keep.set(true);
+    }
+
+    pub(crate) fn cleanup(&self) -> Result<(), String> {
+        if self.keep.replace(true) {
+            return Ok(());
+        }
+        let path = &self.path;
+        let failed = |e| format!("remove staging folder {}: {e}", path.display());
+        let current = match path.symlink_metadata() {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(failed(e)),
+        };
+        #[cfg(unix)]
+        let ours = {
+            use std::os::unix::fs::MetadataExt;
+            self.identity.dev() == current.dev() && self.identity.ino() == current.ino()
+        };
+        #[cfg(not(unix))]
+        let ours = self
+            .identity
+            .created()
+            .is_ok_and(|time| current.created().ok() == Some(time));
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            if current.file_attributes() & 0x400 != 0 {
+                return Err(format!(
+                    "staging folder {} became a reparse point",
+                    path.display()
+                ));
+            }
+        }
+        if !ours || !current.is_dir() || current.is_symlink() {
+            return Err(format!("staging folder {} was replaced", path.display()));
+        }
+        fs::remove_dir_all(path).map_err(failed)
     }
 }
 
 impl Drop for StagingDir {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+        let _ = self.cleanup();
     }
 }
 
@@ -173,13 +235,11 @@ pub(crate) struct State {
 }
 
 impl Drop for State {
-    /// The app may exit before the workers notice, so their folders go now.
+    /// Only the worker or its completed publication owns the staging guard.
+    /// Cancelling must neither race a write nor remove a name we never acquired.
     fn drop(&mut self) {
-        for active in self.actions.drain(..) {
+        for active in &self.actions {
             active.job.cancel();
-            if let Some(staging) = active.staging {
-                let _ = std::fs::remove_dir_all(staging);
-            }
         }
     }
 }
@@ -491,7 +551,7 @@ impl DesktopStudioApp {
             db.get_by_uri(BEAM_RESULT_URI).cloned()
         };
         let previous = live_result(self);
-        self.start_action(BackgroundAction::SolveFem, None, move |step| {
+        self.start_action(BackgroundAction::SolveFem, move |step| {
             step(0.1, "solving")?;
             let mut sim = input.clone();
             let mut solved = LiveDocument::new();
@@ -577,7 +637,6 @@ impl DesktopStudioApp {
     pub(crate) fn start_action(
         &mut self,
         action: BackgroundAction,
-        staging: Option<PathBuf>,
         work: impl FnOnce(Step<'_>) -> Result<Publish, String> + Send + 'static,
     ) -> Result<u64, String> {
         let job =
@@ -609,11 +668,9 @@ impl DesktopStudioApp {
         let completions = self.live_runs.completions();
         job.on_finished(move || completions.push(move |app| app.finish_action(job_id)));
         self.mode_status = format!("Started {} (job #{job_id})", action.label());
-        self.background_actions.actions.push(ActiveAction {
-            action,
-            staging,
-            job,
-        });
+        self.background_actions
+            .actions
+            .push(ActiveAction { action, job });
         Ok(job_id)
     }
 
@@ -626,7 +683,7 @@ impl DesktopStudioApp {
         else {
             return;
         };
-        let ActiveAction { action, job, .. } = actions.remove(at);
+        let ActiveAction { action, job } = actions.remove(at);
         self.jobs_panel.unregister_cancel_token(job_id);
         // The worker's `AssetDb` stays empty. `Publish` records the assets.
         let published = match job.wait_and_commit(&mut AssetDb::new()) {
@@ -815,6 +872,58 @@ mod tests {
         assert!(app.imported_mesh_source.is_none());
         assert!(app.imported_glb_bytes.is_some());
         assert_eq!(app.imported_glb_bytes, sync.imported_glb_bytes);
+    }
+
+    #[test]
+    fn dropping_project_state_cancels_but_does_not_delete_a_workers_live_folder() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+        let mut app = DesktopStudioApp::new_cpu_preview();
+        let root = scratch("staging-lifetime");
+        let path = root.join("stage");
+        let worker_path = path.clone();
+        let (ready, waiting) = mpsc::channel();
+        let (release, resume) = mpsc::channel();
+        let (reported, observed) = mpsc::channel();
+        let job = app
+            .start_action(BackgroundAction::PackageGame, move |step| {
+                let guard = StagingDir::create(worker_path)?;
+                fs::write(guard.file("writing"), "in progress").unwrap();
+                ready.send(()).unwrap();
+                resume.recv().unwrap();
+                let result = step(0.8, "still writing");
+                reported.send(result.clone()).unwrap();
+                result?;
+                Ok(Box::new(|_| Ok("published".into())))
+            })
+            .unwrap();
+        waiting.recv_timeout(Duration::from_secs(30)).unwrap();
+        drop(std::mem::take(&mut app.background_actions));
+        assert_eq!(fs::read(path.join("writing")).unwrap(), b"in progress");
+        release.send(()).unwrap();
+        app.bg_pool.take_job(job).unwrap().wait();
+        assert_eq!(observed.recv().unwrap(), Err("cancelled".into()));
+        assert!(!path.exists());
+        fs::remove_dir(root).unwrap();
+    }
+
+    #[test]
+    fn cleanup_never_removes_an_unacquired_or_replaced_staging_directory() {
+        let root = scratch("staging-ownership");
+        let path = root.join("occupied");
+        fs::create_dir(&path).unwrap();
+        let sentinel = path.join("mine");
+        fs::write(&sentinel, "owned").unwrap();
+        assert!(StagingDir::create(path.clone()).is_err());
+        assert_eq!(fs::read(&sentinel).unwrap(), b"owned");
+        let stage = root.join("stage");
+        let guard = StagingDir::create(stage.clone()).unwrap();
+        fs::rename(&stage, root.join("moved")).unwrap();
+        fs::rename(&path, &stage).unwrap();
+        assert!(guard.cleanup().is_err());
+        drop(guard);
+        assert_eq!(fs::read(stage.join("mine")).unwrap(), b"owned");
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
