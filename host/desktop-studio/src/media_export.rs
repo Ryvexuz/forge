@@ -8,7 +8,9 @@ use super::{
     DesktopStudioApp, JsonValue, VIEWPORT_HEIGHT, VIEWPORT_WIDTH, VisBufferSceneSource,
     capability_pipeline, parse_json, resolve_studio_ffmpeg,
 };
-use crate::background_actions::{BackgroundAction, StagingDir, Step};
+use crate::background_actions::{
+    BackgroundAction, FileRevision, Publication, StagingDir, Step, asset_state, output_revision,
+};
 use crate::path_requests::{
     check_parent_folder, check_writable_target, target_exists, write_file_staged,
 };
@@ -85,7 +87,40 @@ struct StagedMovie {
     bytes: Vec<u8>,
     clock: ExportClock,
     /// Removes the folder once the movie has been moved out or dropped.
-    _folder: StagingDir,
+    folder: StagingDir,
+    revision: FileRevision,
+}
+
+impl StagedMovie {
+    /// Check the exact bytes verified by the worker before publishing the
+    /// file or recording its bytes as the current reel.
+    fn check_contents(&self) -> Result<(), String> {
+        use std::io::Read;
+        self.folder.check_owner()?;
+        let changed = "staged MP4 changed before publication";
+        if output_revision(&self.path)?.as_ref() != Some(&self.revision) {
+            return Err(changed.into());
+        }
+        let mut file = fs::File::open(&self.path).map_err(|e| format!("inspect MP4: {e}"))?;
+        let mut buf = [0u8; 64 * 1024];
+        for expected in self.bytes.chunks(buf.len()) {
+            let chunk = &mut buf[..expected.len()];
+            file.read_exact(chunk)
+                .map_err(|e| format!("check MP4: {e}"))?;
+            if chunk != expected {
+                return Err(changed.into());
+            }
+        }
+        if file
+            .read(&mut [0u8; 1])
+            .map_err(|e| format!("check MP4: {e}"))?
+            != 0
+            || output_revision(&self.path)?.as_ref() != Some(&self.revision)
+        {
+            return Err(changed.into());
+        }
+        Ok(())
+    }
 }
 
 /// Copies fields of the app into a closure that sets them on another app.
@@ -183,8 +218,10 @@ impl DesktopStudioApp {
         self.verify_invariants()?;
         let show_scene = self.copy_media_scene()?;
         let undo_depth = self.media_history.depth();
-        let recorded = self.recorded_reel_version();
-        let out_path = out_path.to_owned();
+        let recorded = asset_state(&self.workspace.context.doc.db, REEL_URI);
+        let previous_bytes = self.workspace.interactive.media.last_mp4_bytes;
+        let out_path = std::path::absolute(out_path).map_err(|e| format!("MP4 path: {e}"))?;
+        let destination = output_revision(&out_path)?;
         let folder = StagingDir::path_beside(&out_path, "export");
         self.start_action(BackgroundAction::ExportMp4, move |step| {
             let ffmpeg = resolve_studio_ffmpeg()?;
@@ -197,18 +234,27 @@ impl DesktopStudioApp {
                 write_file_staged(
                     &out_path,
                     create_missing_parents,
-                    allow_overwrite,
+                    allow_overwrite && destination.is_some(),
                     |staged| {
+                        movie.check_contents()?;
+                        if allow_overwrite && output_revision(&out_path)? != destination {
+                            return Err(format!(
+                                "MP4 target changed before publication: {}",
+                                out_path.display()
+                            ));
+                        }
                         fs::rename(&movie.path, staged)
                             .map_err(|e| format!("publish MP4 {}: {e}", out_path.display()))
                     },
                 )?;
                 let len = movie.bytes.len();
                 // A reel recorded since the start is newer than this one.
-                if app.recorded_reel_version() == recorded {
+                if asset_state(&app.workspace.context.doc.db, REEL_URI) == recorded
+                    && app.workspace.interactive.media.last_mp4_bytes == previous_bytes
+                {
                     app.record_movie(movie);
                 }
-                Ok(format!("MP4 exported ({len}B)"))
+                Ok(Publication::Published(format!("MP4 exported ({len}B)")))
             }))
         })
     }
@@ -217,11 +263,6 @@ impl DesktopStudioApp {
     /// previews that cannot be copied.
     pub(crate) fn can_export_mp4_in_background(&self) -> bool {
         self.active_studio == StudioId::Media
-    }
-
-    fn recorded_reel_version(&self) -> Option<u64> {
-        let reel = self.workspace.context.doc.db.get_by_uri(REEL_URI)?;
-        Some(reel.version)
     }
 
     /// Copies everything `compose_current_frame` and the timeline drivers read in
@@ -381,14 +422,20 @@ impl DesktopStudioApp {
             ])
             .arg(&movie))?;
         step(0.9, "checking the movie")?;
+        folder.check_owner()?;
+        let revision = output_revision(&movie)?.ok_or("missing encoded MP4")?;
         verify_movie(ffmpeg, &movie, clock, &audio.wav_bytes)?;
 
         let bytes = fs::read(&movie).map_err(|e| format!("read verified MP4: {e}"))?;
+        if output_revision(&movie)?.as_ref() != Some(&revision) {
+            return Err("staged MP4 changed during verification".into());
+        }
         Ok(StagedMovie {
             path: movie,
             bytes,
             clock,
-            _folder: folder,
+            folder,
+            revision,
         })
     }
 

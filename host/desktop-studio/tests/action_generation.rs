@@ -1,0 +1,353 @@
+//! Final owner-thread checks for queued imports, FEM, movies, and game packages.
+mod scratch;
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::{OnceLock, mpsc};
+use std::time::Duration;
+
+use asset_db::AssetKind;
+use desktop_studio::background_actions::{BackgroundAction, MAX_GLB_BYTES, MeshFormat};
+use desktop_studio::studio_shell::StudioId;
+use desktop_studio::{
+    DesktopStudioApp, GAME_EXE_PACKAGE_NAME, resolve_broadsword_game_exe,
+    verify_portable_game_package,
+};
+
+const TRI: &str = "v 0 0 0\nv 3 0 0\nv 0 3 0\nf 1 2 3\n";
+const TETRA: &str = "v 0 0 0\nv 1 0 0\nv 0 1 0\nv 0 0 1\nf 1 3 2\nf 1 2 4\nf 1 4 3\nf 2 3 4\n";
+const REEL: &str = "media://deliverables/reel_master.mp4";
+const WAV: &str = "audio://studio/pattern_stereo.wav";
+
+struct Scratch(PathBuf);
+
+impl Scratch {
+    fn new() -> Self {
+        Self(scratch::create_dir(
+            env!("CARGO_TARGET_TMPDIR"),
+            "action-generation",
+        ))
+    }
+    fn file(&self, name: &str, data: impl AsRef<[u8]>) -> PathBuf {
+        let path = self.0.join(name);
+        fs::write(&path, data).unwrap();
+        path
+    }
+    fn no_staging(&self) {
+        for entry in fs::read_dir(&self.0).unwrap() {
+            let path = entry.unwrap().path();
+            assert!(
+                !path
+                    .file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .starts_with(".studio-"),
+                "{}",
+                path.display()
+            );
+        }
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+// Use the real player on fresh targets too, as in the portable smoke suite.
+fn player() -> &'static Path {
+    static GAME: OnceLock<PathBuf> = OnceLock::new();
+    GAME.get_or_init(|| {
+        if let Ok(game) = resolve_broadsword_game_exe(None) {
+            return game;
+        }
+        let profile = Path::new(env!("CARGO_BIN_EXE_broadsword-studio"))
+            .parent()
+            .unwrap();
+        let mut build = Command::new(env!("CARGO"));
+        build
+            .current_dir(env!("CARGO_MANIFEST_DIR"))
+            .args([
+                "build",
+                "--offline",
+                "--locked",
+                "-p",
+                "game-runtime",
+                "--bin",
+                "broadsword-game",
+            ])
+            .env("CARGO_TARGET_DIR", profile.parent().unwrap());
+        if profile.ends_with("release") {
+            build.arg("--release");
+        }
+        assert!(build.status().unwrap().success());
+        profile.join(GAME_EXE_PACKAGE_NAME)
+    })
+}
+
+fn ready(app: &mut DesktopStudioApp, job: u64) {
+    let info = app.bg_pool.take_job(job).unwrap().wait();
+    assert!(info.completed && info.succeeded, "{info:?}");
+}
+
+fn scene(app: &DesktopStudioApp) -> String {
+    format!("{:?} {:?}", app.vis_scene_source, app.imported_dag)
+}
+
+#[test]
+fn direct_glb_enforces_the_background_limit_without_disturbing_the_current_scene() {
+    let tmp = Scratch::new();
+    let mut app = DesktopStudioApp::new_cpu_preview();
+    app.load_obj_from_path(&tmp.file("keep.obj", TRI)).unwrap();
+    let before = scene(&app);
+    let big = tmp.file("large.glb", "glTF");
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&big)
+        .unwrap()
+        .set_len(MAX_GLB_BYTES + 1)
+        .unwrap();
+    let queued = app.start_mesh_import(MeshFormat::Glb, &big).unwrap_err();
+    assert!(queued.contains("128 MiB"), "{queued}");
+    assert_eq!(app.load_glb_from_path(&big).unwrap_err(), queued);
+    assert_eq!(scene(&app), before);
+    assert_eq!(app.bg_pool.total_count(), 0);
+}
+
+#[test]
+fn a_ready_import_cannot_replace_a_newer_direct_mesh_or_its_status() {
+    let tmp = Scratch::new();
+    let mut app = DesktopStudioApp::new_cpu_preview();
+    let job = app
+        .start_mesh_import(MeshFormat::Obj, &tmp.file("first.obj", TRI))
+        .unwrap();
+    ready(&mut app, job);
+    app.load_obj_from_path(&tmp.file("last.obj", TETRA))
+        .unwrap();
+    let newer = scene(&app);
+    let status = app.mode_status.clone();
+    app.step_and_render().unwrap();
+    assert_eq!(scene(&app), newer);
+    assert_eq!(app.mode_status, status);
+    assert_eq!(app.mesh_import_job(), None);
+}
+
+#[test]
+fn replacing_the_selected_file_after_decode_discards_the_stale_mesh() {
+    let tmp = Scratch::new();
+    let mut app = DesktopStudioApp::new_cpu_preview();
+    let path = tmp.file("same.obj", TRI);
+    let job = app.start_mesh_import(MeshFormat::Obj, &path).unwrap();
+    ready(&mut app, job);
+    let previous = scene(&app);
+    fs::rename(&path, tmp.0.join("old.obj")).unwrap();
+    tmp.file("same.obj", TRI.replace('3', "6"));
+    app.step_and_render().unwrap();
+    assert_eq!(scene(&app), previous);
+    assert!(app.mode_status.contains("changed"), "{}", app.mode_status);
+    let retry = app.start_mesh_import(MeshFormat::Obj, &path).unwrap();
+    ready(&mut app, retry);
+    app.step_and_render().unwrap();
+    assert_ne!(scene(&app), previous);
+}
+
+#[test]
+fn queued_source_replacement_is_detected_before_import() {
+    let tmp = Scratch::new();
+    let path = tmp.file("same.obj", TRI);
+    let mut app = DesktopStudioApp::new_cpu_preview();
+    let previous = scene(&app);
+    let (release, hold) = mpsc::channel();
+    app.bg_pool.set_max_concurrent(1);
+    app.bg_pool
+        .spawn_job("hold slot", move |_| {
+            hold.recv_timeout(Duration::from_secs(30)).unwrap();
+            Ok("released".into())
+        })
+        .unwrap();
+    let pending = app.start_mesh_import(MeshFormat::Obj, &path).unwrap();
+    assert_eq!(app.bg_pool.queued_count(), 1);
+    fs::write(path, TETRA).unwrap();
+    release.send(()).unwrap();
+    let info = app.bg_pool.take_job(pending).unwrap().wait();
+    assert!(
+        !info.succeeded && info.summary.contains("changed"),
+        "{info:?}"
+    );
+    app.step_and_render().unwrap();
+    assert_eq!(scene(&app), previous);
+}
+
+#[test]
+fn a_reloaded_session_keeps_newer_status_and_discards_a_ready_solver() {
+    let tmp = Scratch::new();
+    let mut app = DesktopStudioApp::new_cpu_preview();
+    app.select_studio(StudioId::SimAnalysis);
+    let session = tmp.0.join("a.bssession");
+    app.save_project_as(&session).unwrap();
+    let pending = app.start_fem_solve().unwrap();
+    ready(&mut app, pending);
+    app.load_session_from_path(&session).unwrap();
+    app.mode_status = "new session notice".into();
+    let sim = format!("{:?}", app.workspace.interactive.sim);
+    let count = app.workspace.context.doc.db.asset_count();
+    app.step_and_render().unwrap();
+    assert_eq!(app.mode_status, "new session notice");
+    assert_eq!(format!("{:?}", app.workspace.interactive.sim), sim);
+    assert_eq!(app.workspace.context.doc.db.asset_count(), count);
+    assert_eq!(app.background_action_job(BackgroundAction::SolveFem), None);
+}
+
+#[test]
+fn an_unchanged_load_does_not_authorize_overwriting_newer_diagnostics_or_selection() {
+    let mut app = DesktopStudioApp::new_cpu_preview();
+    app.select_studio(StudioId::SimAnalysis);
+    let pending = app.start_fem_solve().unwrap();
+    ready(&mut app, pending);
+    app.workspace.interactive.sim.solve_fem();
+    app.workspace.context.selected_uri = Some("newer://selection".into());
+    app.mode_status = "new analytical solution".into();
+    let sim = format!("{:?}", app.workspace.interactive.sim);
+    let count = app.workspace.context.doc.db.asset_count();
+    app.step_and_render().unwrap();
+    assert_eq!(format!("{:?}", app.workspace.interactive.sim), sim);
+    assert_eq!(
+        app.workspace.context.selected_uri.as_deref(),
+        Some("newer://selection")
+    );
+    assert_eq!(app.workspace.context.doc.db.asset_count(), count);
+    assert_eq!(app.mode_status, "new analytical solution");
+}
+
+fn movie_app() -> DesktopStudioApp {
+    let mut app = DesktopStudioApp::new_cpu_preview();
+    app.select_studio(StudioId::Media);
+    app
+}
+
+#[test]
+fn allowing_mp4_replacement_does_not_authorize_a_newer_incumbent() {
+    let tmp = Scratch::new();
+    let mut app = movie_app();
+    let dest = tmp.file("reel.mp4", b"old");
+    let job = app.start_mp4_export(&dest, 1).unwrap();
+    ready(&mut app, job);
+    fs::write(&dest, b"new owner's movie").unwrap();
+    app.step_and_render().unwrap();
+    assert_eq!(fs::read(&dest).unwrap(), b"new owner's movie");
+    assert!(app.workspace.context.doc.db.get_by_uri(REEL).is_none());
+    assert!(app.mode_status.contains("changed"), "{}", app.mode_status);
+    tmp.no_staging();
+}
+
+#[test]
+fn mp4_recreated_database_record_with_the_same_version_wins_but_the_file_still_exports() {
+    let tmp = Scratch::new();
+    let mut app = movie_app();
+    let dest = tmp.0.join("reel.mp4");
+    let old = app.workspace.context.doc.db.upsert(
+        REEL,
+        AssetKind::Generic,
+        b"old".to_vec(),
+        BTreeMap::new(),
+    );
+    let job = app.start_mp4_export(&dest, 1).unwrap();
+    ready(&mut app, job);
+    let db = &mut app.workspace.context.doc.db;
+    let dropped = db.remove_by_uri(REEL).unwrap();
+    let id = db.upsert(REEL, AssetKind::Generic, b"new".to_vec(), BTreeMap::new());
+    assert_ne!(id, old);
+    let new = db.get(id).unwrap().clone();
+    assert_eq!(new.version, dropped.version);
+    app.workspace.interactive.media.last_mp4_bytes = 3;
+    app.mode_status = "newer movie selected".into();
+    app.step_and_render().unwrap();
+    assert_eq!(&fs::read(dest).unwrap()[4..8], b"ftyp");
+    assert_eq!(app.workspace.context.doc.db.get(id).unwrap(), &new);
+    assert_eq!(app.workspace.interactive.media.last_mp4_bytes, 3);
+    assert_eq!(app.mode_status, "newer movie selected");
+    tmp.no_staging();
+}
+
+#[test]
+fn a_changed_staged_movie_cannot_publish_unchecked_bytes() {
+    let tmp = Scratch::new();
+    let mut app = movie_app();
+    let dest = tmp.0.join("reel.mp4");
+    let job = app.start_mp4_export(&dest, 1).unwrap();
+    ready(&mut app, job);
+    let stage = fs::read_dir(&tmp.0)
+        .unwrap()
+        .map(|e| e.unwrap().path().join("reel.mp4"))
+        .find(|p| p.is_file())
+        .unwrap();
+    fs::write(stage, b"changed").unwrap();
+    app.step_and_render().unwrap();
+    assert!(!dest.exists());
+    assert!(app.workspace.context.doc.db.get_by_uri(REEL).is_none());
+    tmp.no_staging();
+}
+
+#[test]
+fn a_verified_game_snapshot_does_not_replace_later_asset_diagnostics() {
+    let tmp = Scratch::new();
+    let mut app = DesktopStudioApp::new_cpu_preview();
+    app.select_studio(StudioId::Dcc);
+    let dest = tmp.0.join("game");
+    let job = app.start_game_package(&dest, Some(player())).unwrap();
+    ready(&mut app, job);
+    let db = &mut app.workspace.context.doc.db;
+    db.upsert(WAV, AssetKind::Audio, b"new".to_vec(), BTreeMap::new());
+    let audio = &mut app.workspace.interactive.audio;
+    audio.last_wav_bytes = 3;
+    audio.last_peak = 0.42;
+    audio.spectrum_bands = [0.37; 8];
+    app.workspace.interactive.paint.last_png_bytes = 987;
+    app.mode_status = "new recording".into();
+    app.step_and_render().unwrap();
+    assert!(verify_portable_game_package(&dest).unwrap() >= 7);
+    let db = &app.workspace.context.doc.db;
+    assert_eq!(db.get_by_uri(WAV).unwrap().payload.as_slice(), b"new");
+    assert!(db.get_by_uri("dcc://hero/character_rig.glb").is_some());
+    assert_eq!(app.workspace.interactive.paint.last_png_bytes, 987);
+    let audio = &app.workspace.interactive.audio;
+    assert_eq!(
+        (audio.last_wav_bytes, audio.last_peak, audio.spectrum_bands),
+        (3, 0.42, [0.37; 8])
+    );
+    assert_eq!(app.mode_status, "new recording");
+    tmp.no_staging();
+}
+
+#[test]
+fn jobs_panel_can_cancel_after_a_finished_worker_is_refreshed() {
+    use desktop_studio::jobs_panel::JobStatus;
+    let tmp = Scratch::new();
+    let mut app = DesktopStudioApp::new_cpu_preview();
+    let before = scene(&app);
+    let job = app
+        .start_mesh_import(MeshFormat::Obj, &tmp.file("ready.obj", TRI))
+        .unwrap();
+    let start = std::time::Instant::now();
+    while !app.bg_pool.job_info(job).unwrap().completed {
+        assert!(start.elapsed() < Duration::from_secs(30));
+        std::thread::yield_now();
+    }
+    assert!(app.bg_pool.job_info(job).unwrap().succeeded);
+    app.jobs_panel.refresh_jobs(&app.bg_pool);
+    let row = app.jobs_panel.job(job).unwrap();
+    assert_eq!(row.status, JobStatus::Running);
+    assert_eq!(row.stage, "Awaiting publication");
+    assert!(app.jobs_panel.cancel_job_in_pool(job, &app.bg_pool));
+    app.step_and_render().unwrap();
+    assert_eq!(scene(&app), before);
+    app.jobs_panel.refresh_jobs(&app.bg_pool);
+    assert_eq!(
+        app.jobs_panel.job(job).unwrap().status,
+        JobStatus::Cancelled
+    );
+    assert_eq!(app.mesh_import_job(), None);
+}

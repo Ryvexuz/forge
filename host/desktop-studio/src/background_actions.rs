@@ -24,23 +24,24 @@
 //! solve replaces the running one, and a solve whose beam was edited meanwhile is
 //! discarded. Loading or closing a project cancels all of them.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use adaptive_geom::{ClusterDag, SourceMesh};
-use asset_db::AssetDb;
+use asset_db::{AssetDb, AssetId, AssetRecord, ProvenanceRecord};
 use foundation::json::{JsonValue, parse_json, to_json_canonical};
 use live_link::{LiveDocument, import_glb_mesh_bytes};
 
-use crate::DesktopStudioApp;
 use crate::bridge_jobs::{BridgeJob, BridgeJobContext, BridgeJobError};
 use crate::capability_pipeline::{self, FemPipelineResult};
+use crate::jobs_panel::JobStatus;
 use crate::modes_ui::resolve_scratch_file;
 use crate::studio_shell::StudioMode;
 use crate::studio_shell::interactive::SimStudioState;
+use crate::{DesktopStudioApp, SessionIdentity, VisBufferSceneSource};
 
 /// Largest GLB file Studio imports, the same as for a glTF `.bin` sidecar. OBJ
 /// files have their own limit in [`SourceMesh::from_obj_path`].
@@ -72,8 +73,91 @@ struct ImportedMesh {
     status: String,
 }
 
+/// Keep the dispatching session alive without retaining the app. The status
+/// line is shared with other actions. A load may replace our pending notice
+/// once, but a second load must not revive an even older cancellation.
+#[derive(Debug)]
+struct ActionOwner {
+    session: SessionIdentity,
+    notice: RefCell<Option<String>>,
+    retired: Cell<bool>,
+}
+
+impl ActionOwner {
+    fn new(app: &DesktopStudioApp) -> Self {
+        Self {
+            session: app.session_identity.clone(),
+            notice: RefCell::new(Some(app.mode_status.clone())),
+            retired: Cell::new(false),
+        }
+    }
+
+    fn retire(&self, notice: &str) {
+        let already_retired = self.retired.replace(true);
+        self.notice
+            .replace((!already_retired).then(|| notice.to_owned()));
+    }
+
+    fn owns_status(&self, app: &DesktopStudioApp) -> bool {
+        self.notice.borrow().as_ref() == Some(&app.mode_status)
+    }
+
+    fn current(&self, app: &DesktopStudioApp) -> bool {
+        !self.retired.get() && self.session == app.session_identity
+    }
+}
+
+/// Only record the assets the action may replace. Reusing an old version
+/// number, or changing just an edge, is still a different incumbent.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct AssetState {
+    record: AssetRecord,
+    dependencies: Vec<AssetId>,
+    provenance: Option<ProvenanceRecord>,
+}
+
+pub(crate) fn asset_state(db: &AssetDb, uri: &str) -> Option<AssetState> {
+    let record = db.get_by_uri(uri)?;
+    Some(AssetState {
+        record: record.clone(),
+        dependencies: db.dependencies(record.id),
+        provenance: db.provenance(record.id).cloned(),
+    })
+}
+
+#[derive(Debug, PartialEq)]
+struct MeshSelection {
+    source: VisBufferSceneSource,
+    revision: Option<u64>,
+    hero: bool,
+    model: bool,
+    instanced: bool,
+    entity: Option<u64>,
+    bounds: Option<([f32; 3], f32)>,
+    triangles: Option<usize>,
+}
+
+impl MeshSelection {
+    fn capture(app: &DesktopStudioApp) -> Self {
+        Self {
+            source: app.vis_scene_source,
+            revision: app.imported_mesh.as_ref().map(|m| m.revision),
+            hero: app.hero_mesh_active,
+            model: app.model_visible,
+            instanced: app.active_instanced_scene.is_some(),
+            entity: app.selected_entity_id,
+            bounds: app.imported_focus,
+            triangles: app.imported_dag.as_ref().map(|dag| dag.source_tri_count),
+        }
+    }
+}
+
 #[derive(Debug)]
 struct ActiveImport {
+    owner: ActionOwner,
+    selection: MeshSelection,
+    path: PathBuf,
+    source: FileRevision,
     file_name: String,
     job: BridgeJob<ImportedMesh, String>,
 }
@@ -110,11 +194,18 @@ impl BackgroundAction {
 /// cancelled, which ends the work.
 pub(crate) type Step<'a> = &'a dyn Fn(f32, &str) -> Result<(), String>;
 
-/// Publishes a finished action on the main thread and returns the status text.
-type Publish = Box<dyn FnOnce(&mut DesktopStudioApp) -> Result<String, String> + Send>;
+/// The pool knows whether computation succeeded. Only the owner can tell
+/// whether the result still belongs to this project at publication time.
+pub(crate) enum Publication {
+    Published(String),
+    Discarded(String),
+}
+
+type Publish = Box<dyn FnOnce(&mut DesktopStudioApp) -> Result<Publication, String> + Send>;
 
 #[derive(Debug)]
 struct ActiveAction {
+    owner: ActionOwner,
     action: BackgroundAction,
     job: BridgeJob<Publish, String>,
 }
@@ -190,6 +281,20 @@ impl StagingDir {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
             Err(e) => return Err(failed(e)),
         };
+        self.check_identity(&current)?;
+        fs::remove_dir_all(path).map_err(failed)
+    }
+
+    pub(crate) fn check_owner(&self) -> Result<(), String> {
+        let current = self
+            .path
+            .symlink_metadata()
+            .map_err(|e| format!("inspect staging folder {}: {e}", self.path.display()))?;
+        self.check_identity(&current)
+    }
+
+    fn check_identity(&self, current: &fs::Metadata) -> Result<(), String> {
+        let path = &self.path;
         #[cfg(unix)]
         let ours = {
             use std::os::unix::fs::MetadataExt;
@@ -213,7 +318,7 @@ impl StagingDir {
         if !ours || !current.is_dir() || current.is_symlink() {
             return Err(format!("staging folder {} was replaced", path.display()));
         }
-        fs::remove_dir_all(path).map_err(failed)
+        Ok(())
     }
 }
 
@@ -257,27 +362,74 @@ impl State {
 
     /// Stops the running import and every other action, because the project they
     /// belong to is being replaced. The frame loop reports them as cancelled.
-    pub(crate) fn cancel_import(&self) {
+    pub(crate) fn cancel_import(&self, notice: &str) {
         if let Some(import) = &self.import {
+            import.owner.retire(notice);
             import.job.cancel();
         }
         for active in &self.actions {
+            active.owner.retire(notice);
             active.job.cancel();
         }
     }
 }
 
+/// A cheap dispatch and publication check. Follow user-selected import paths
+/// but never follow an output leaf that was replaced by a symlink.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct FileRevision {
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+    permissions: fs::Permissions,
+    #[cfg(unix)]
+    identity: (u64, u64, i64, i64),
+    #[cfg(not(unix))]
+    created: Option<std::time::SystemTime>,
+}
+
+impl FileRevision {
+    fn capture(meta: &fs::Metadata) -> Self {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+        Self {
+            len: meta.len(),
+            modified: meta.modified().ok(),
+            permissions: meta.permissions(),
+            #[cfg(unix)]
+            identity: (meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec()),
+            #[cfg(not(unix))]
+            created: meta.created().ok(),
+        }
+    }
+
+    fn unchanged(&self, path: &Path) -> bool {
+        fs::metadata(path).is_ok_and(|meta| meta.is_file() && *self == Self::capture(&meta))
+    }
+}
+
+pub(crate) fn output_revision(path: &Path) -> Result<Option<FileRevision>, String> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_file() => Ok(Some(FileRevision::capture(&meta))),
+        Ok(_) => Err(format!(
+            "output changed or is not a file: {}",
+            path.display()
+        )),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("inspect output {}: {e}", path.display())),
+    }
+}
+
 /// Refuses a file that cannot be imported, without reading it.
-fn check_mesh_file(format: MeshFormat, path: &Path) -> Result<(), String> {
+fn check_mesh_file(format: MeshFormat, path: &Path) -> Result<FileRevision, String> {
     let meta =
         std::fs::metadata(path).map_err(|e| format!("cannot open {}: {e}", path.display()))?;
     if !meta.is_file() {
         return Err(format!("{} is not a file", path.display()));
     }
-    match format {
-        MeshFormat::Obj => Ok(()),
-        MeshFormat::Glb => check_glb_size(path, meta.len(), MAX_GLB_BYTES),
+    if format == MeshFormat::Glb {
+        check_glb_size(path, meta.len(), MAX_GLB_BYTES)?;
     }
+    Ok(FileRevision::capture(&meta))
 }
 
 fn check_glb_size(path: &Path, bytes: u64, max_bytes: u64) -> Result<(), String> {
@@ -291,30 +443,73 @@ fn check_glb_size(path: &Path, bytes: u64, max_bytes: u64) -> Result<(), String>
     Ok(())
 }
 
-/// Reads a GLB of at most `max_bytes`, even if the file grows meanwhile.
-fn read_glb(
+/// Read exactly the observed length. Only one extra byte is ever probed,
+/// even when a writer appends faster than our reader can consume the file.
+fn read_mesh_bytes(
+    path: &Path,
+    format: MeshFormat,
+    max_bytes: u64,
+    is_cancelled: impl Fn() -> bool,
+) -> Result<Vec<u8>, String> {
+    let label = match format {
+        MeshFormat::Glb => "GLB",
+        MeshFormat::Obj => "OBJ",
+    };
+    let failed = |e: std::io::Error| format!("failed to read {label} {}: {e}", path.display());
+    let source = check_mesh_file(format, path)?;
+    let check_size = |len| match format {
+        MeshFormat::Glb => check_glb_size(path, len, max_bytes),
+        MeshFormat::Obj if len > max_bytes => Err(format!(
+            "OBJ file {} ({len} bytes) exceeds 64 MiB limit",
+            path.display()
+        )),
+        MeshFormat::Obj => Ok(()),
+    };
+    check_size(source.len)?;
+    let mut file = File::open(path).map_err(failed)?;
+    let changed = || format!("{label} source changed while reading {}", path.display());
+    if source != FileRevision::capture(&file.metadata().map_err(failed)?) {
+        return Err(changed());
+    }
+    let mut bytes = Vec::new();
+    bytes
+        .try_reserve_exact(source.len as usize)
+        .map_err(|e| format!("read {label}: {e}"))?;
+    bytes.resize(source.len as usize, 0);
+    for chunk in bytes.chunks_mut(READ_CHUNK_BYTES as usize) {
+        if is_cancelled() {
+            return Err("cancelled".into());
+        }
+        file.read_exact(chunk).map_err(failed)?;
+    }
+    if is_cancelled() {
+        return Err("cancelled".into());
+    }
+    let grew = file.read(&mut [0u8; 1]).map_err(failed)? != 0;
+    let after = FileRevision::capture(&file.metadata().map_err(failed)?);
+    if grew {
+        check_size(after.len.max(source.len + 1))?;
+    }
+    if grew || source != after || !source.unchanged(path) {
+        return Err(changed());
+    }
+    Ok(bytes)
+}
+
+pub(crate) fn read_glb(
     path: &Path,
     max_bytes: u64,
     is_cancelled: impl Fn() -> bool,
 ) -> Result<Vec<u8>, String> {
-    let failed = |e: std::io::Error| format!("failed to read GLB {}: {e}", path.display());
-    let mut file = File::open(path).map_err(failed)?;
-    let expected = file.metadata().map_err(failed)?.len();
-    check_glb_size(path, expected, max_bytes)?;
-    let mut bytes = Vec::with_capacity(expected as usize);
-    loop {
-        if is_cancelled() {
-            return Err("cancelled".into());
-        }
-        let read = (&mut file)
-            .take(READ_CHUNK_BYTES)
-            .read_to_end(&mut bytes)
-            .map_err(failed)?;
-        check_glb_size(path, bytes.len() as u64, max_bytes)?;
-        if read == 0 {
-            return Ok(bytes);
-        }
-    }
+    read_mesh_bytes(path, MeshFormat::Glb, max_bytes, is_cancelled)
+}
+
+pub(crate) fn read_obj(path: &Path, is_cancelled: impl Fn() -> bool) -> Result<SourceMesh, String> {
+    // Same limit and parser as SourceMesh::from_obj_path.
+    let bytes = read_mesh_bytes(path, MeshFormat::Obj, 64 * 1024 * 1024, is_cancelled)?;
+    let text = std::str::from_utf8(&bytes)
+        .map_err(|e| format!("failed to read OBJ {}: invalid UTF-8: {e}", path.display()))?;
+    SourceMesh::from_obj_str(text)
 }
 
 /// The worker's part of an import. It gives the same mesh and status text as
@@ -327,7 +522,11 @@ fn read_mesh(
 ) -> Result<ImportedMesh, String> {
     ctx.set_progress(0.05, "reading the file");
     let (mesh, name, glb) = match format {
-        MeshFormat::Obj => (SourceMesh::from_obj_path(path)?, file_name.clone(), None),
+        MeshFormat::Obj => (
+            read_obj(path, || ctx.is_cancelled())?,
+            file_name.clone(),
+            None,
+        ),
         MeshFormat::Glb => {
             let bytes = read_glb(path, MAX_GLB_BYTES, || ctx.is_cancelled())?;
             ctx.set_progress(0.3, "decoding the mesh");
@@ -365,6 +564,20 @@ const BUTTON_MP4_FRAMES: usize = 30;
 
 /// The solver result of the Sim panel's beam.
 const BEAM_RESULT_URI: &str = "sim://fem/beam_solution.json";
+
+/// A newer solution of the very same inputs is still a newer result.
+fn same_solution(a: &SimStudioState, b: &SimStudioState) -> bool {
+    a.solve_count == b.solve_count
+        && a.max_deflection_mm == b.max_deflection_mm
+        && a.max_stress_mpa == b.max_stress_mpa
+        && a.safety_factor == b.safety_factor
+        && a.natural_freq_hz == b.natural_freq_hz
+        && a.solver_label == b.solver_label
+        && a.relative_stress == b.relative_stress
+        && a.profile_y == b.profile_y
+        && a.surface.as_ref().map(std::sync::Arc::as_ptr)
+            == b.surface.as_ref().map(std::sync::Arc::as_ptr)
+}
 
 /// Whether `a` and `b` describe the same beam and load.
 fn same_beam(a: &SimStudioState, b: &SimStudioState) -> bool {
@@ -528,7 +741,9 @@ impl DesktopStudioApp {
             return false;
         };
         active.job.cancel_in_pool(&self.bg_pool);
-        self.mode_status = format!("Cancelling {}", action.label());
+        let notice = format!("Cancelling {}", action.label());
+        active.owner.notice.replace(Some(notice.clone()));
+        self.mode_status = notice;
         true
     }
 
@@ -546,9 +761,18 @@ impl DesktopStudioApp {
     fn start_beam_job(&mut self, check_mesh: bool) -> Result<u64, String> {
         self.workspace.switch_mode(StudioMode::Sim);
         let input = self.workspace.interactive.sim.clone();
+        let selection = self.workspace.context.selected_uri.clone();
         let live_result = |app: &Self| {
-            let db = &app.workspace.context.doc.db;
-            db.get_by_uri(BEAM_RESULT_URI).cloned()
+            let doc = &app.workspace.context.doc;
+            (
+                doc.get_part("sim_cantilever").cloned(),
+                [
+                    BEAM_RESULT_URI,
+                    "live://cad/sim_cantilever",
+                    "live://fem/sim_cantilever",
+                ]
+                .map(|uri| asset_state(&doc.db, uri)),
+            )
         };
         let previous = live_result(self);
         self.start_action(BackgroundAction::SolveFem, move |step| {
@@ -559,17 +783,29 @@ impl DesktopStudioApp {
             let status = beam_status(&sim, &result, check_mesh)?;
             Ok(Box::new(move |app: &mut Self| {
                 // Editing the beam solves it again, and that result is newer.
-                if !same_beam(&app.workspace.interactive.sim, &input)
+                let current = &app.workspace.interactive.sim;
+                if !same_beam(current, &input)
+                    || !same_solution(current, &input)
                     || live_result(app) != previous
                 {
-                    return Ok("FEM result discarded: the beam was changed meanwhile".into());
+                    let status = "FEM result discarded: the beam was changed meanwhile";
+                    // An edit from the Sim load control expects this specific
+                    // feedback. Never replace an unrelated, later notice.
+                    if current.load_kn != input.load_kn
+                        && app.mode_status == format!("load: {:.0} kN", current.load_kn)
+                    {
+                        app.mode_status = status.into();
+                    }
+                    return Ok(Publication::Discarded(status.into()));
                 }
                 let context = &mut app.workspace.context;
                 publish_beam(&mut context.doc, &solved, &result.asset_uri)?;
-                context.selected_uri = Some(result.asset_uri);
+                if context.selected_uri == selection {
+                    context.selected_uri = Some(result.asset_uri);
+                }
                 sim.solve_count = app.workspace.interactive.sim.solve_count + 1;
                 app.workspace.interactive.sim = sim;
-                Ok(status)
+                Ok(Publication::Published(status))
             }))
         })
     }
@@ -656,21 +892,25 @@ impl DesktopStudioApp {
         let actions = &mut self.background_actions.actions;
         if let Some(at) = actions.iter().position(|active| active.action == action) {
             let previous = actions.remove(at);
-            self.jobs_panel
-                .unregister_cancel_token(previous.job.job_id());
             previous.job.cancel_in_pool(&self.bg_pool);
+            self.jobs_panel.finish_publication(
+                previous.job.job_id(),
+                JobStatus::Cancelled,
+                &self.bg_pool,
+            );
         }
         // As for imports, the token also stops a job that is finished but not
         // published.
         let token = job.cancel_token();
         self.jobs_panel
-            .register_cancel_fn(job_id, move || token.cancel());
+            .register_publish_cancel_fn(job_id, move || token.cancel());
         let completions = self.live_runs.completions();
         job.on_finished(move || completions.push(move |app| app.finish_action(job_id)));
         self.mode_status = format!("Started {} (job #{job_id})", action.label());
+        let owner = ActionOwner::new(self);
         self.background_actions
             .actions
-            .push(ActiveAction { action, job });
+            .push(ActiveAction { owner, action, job });
         Ok(job_id)
     }
 
@@ -683,19 +923,48 @@ impl DesktopStudioApp {
         else {
             return;
         };
-        let ActiveAction { action, job } = actions.remove(at);
-        self.jobs_panel.unregister_cancel_token(job_id);
-        // The worker's `AssetDb` stays empty. `Publish` records the assets.
-        let published = match job.wait_and_commit(&mut AssetDb::new()) {
-            Ok(done) => (done.output)(self),
-            Err(BridgeJobError::Cancelled) => Ok(format!("Cancelled {}", action.label())),
-            Err(BridgeJobError::Bridge(message)) => Err(message),
-            Err(other) => Err(other.to_string()),
+        let ActiveAction { owner, action, job } = actions.remove(at);
+        let report = owner.owns_status(self);
+        // The worker's AssetDb stays empty. Only a current owner may execute
+        // the closure that publishes files or changes the live project.
+        let published = if owner.current(self) {
+            match job.wait_and_commit(&mut AssetDb::new()) {
+                Ok(done) => Some((done.output)(self)),
+                Err(BridgeJobError::Cancelled) => None,
+                Err(BridgeJobError::Bridge(message)) => Some(Err(message)),
+                Err(other) => Some(Err(other.to_string())),
+            }
+        } else {
+            None
         };
-        match published {
-            Ok(status) => self.mode_status = status,
-            Err(message) => self.show_ui_error(&format!("{} failed", action.label()), &message),
-        }
+        let outcome = match published {
+            None => {
+                if report {
+                    self.mode_status = format!("Cancelled {}", action.label());
+                }
+                JobStatus::Cancelled
+            }
+            Some(Ok(Publication::Published(status))) => {
+                if report {
+                    self.mode_status = status;
+                }
+                JobStatus::Completed
+            }
+            Some(Ok(Publication::Discarded(status))) => {
+                if report {
+                    self.mode_status.clone_from(&status);
+                }
+                JobStatus::Failed(status)
+            }
+            Some(Err(message)) => {
+                if report {
+                    self.show_ui_error(&format!("{} failed", action.label()), &message);
+                }
+                JobStatus::Failed(message)
+            }
+        };
+        self.jobs_panel
+            .finish_publication(job_id, outcome, &self.bg_pool);
         if self.jobs_panel.is_open()
             && let Err(message) = self.refresh_jobs_panel()
         {
@@ -724,7 +993,7 @@ impl DesktopStudioApp {
     /// A missing file or an oversized GLB is refused here, and an import that is
     /// already running then goes on. Later failures are shown in the status line.
     pub fn start_mesh_import(&mut self, format: MeshFormat, path: &Path) -> Result<u64, String> {
-        check_mesh_file(format, path)?;
+        let source = check_mesh_file(format, path)?;
         let file_name = path
             .file_name()
             .and_then(|s| s.to_str())
@@ -733,29 +1002,50 @@ impl DesktopStudioApp {
                 MeshFormat::Glb => "asset.glb",
             })
             .to_string();
-        let (worker_path, worker_name) = (path.to_owned(), file_name.clone());
+        let path = std::path::absolute(path).map_err(|e| format!("import path: {e}"))?;
+        let worker_source = source.clone();
+        let (worker_path, worker_name) = (path.clone(), file_name.clone());
         let job = BridgeJob::spawn_with_context(
             &mut self.bg_pool,
             format!("import-{file_name}"),
-            move |ctx, _db| read_mesh(ctx, format, &worker_path, worker_name),
+            move |ctx, _db| {
+                if !worker_source.unchanged(&worker_path) {
+                    return Err(format!("import source changed: {}", worker_path.display()));
+                }
+                let mesh = read_mesh(ctx, format, &worker_path, worker_name)?;
+                if !worker_source.unchanged(&worker_path) {
+                    return Err(format!("import source changed: {}", worker_path.display()));
+                }
+                Ok(mesh)
+            },
         )
         .map_err(|e| e.to_string())?;
         let job_id = job.job_id();
 
         if let Some(previous) = self.background_actions.import.take() {
-            self.jobs_panel
-                .unregister_cancel_token(previous.job.job_id());
             previous.job.cancel_in_pool(&self.bg_pool);
+            self.jobs_panel.finish_publication(
+                previous.job.job_id(),
+                JobStatus::Cancelled,
+                &self.bg_pool,
+            );
         }
         // Unlike the pool's flag, the token also stops a finished import that has
         // not been installed.
         let token = job.cancel_token();
         self.jobs_panel
-            .register_cancel_fn(job_id, move || token.cancel());
+            .register_publish_cancel_fn(job_id, move || token.cancel());
         let completions = self.live_runs.completions();
         job.on_finished(move || completions.push(move |app| app.finish_mesh_import(job_id)));
         self.mode_status = format!("Importing {file_name} (job #{job_id})");
-        self.background_actions.import = Some(ActiveImport { file_name, job });
+        self.background_actions.import = Some(ActiveImport {
+            owner: ActionOwner::new(self),
+            selection: MeshSelection::capture(self),
+            path,
+            source,
+            file_name,
+            job,
+        });
         Ok(job_id)
     }
 
@@ -767,6 +1057,7 @@ impl DesktopStudioApp {
         };
         import.job.cancel_in_pool(&self.bg_pool);
         self.mode_status = format!("Cancelling import of {}", import.file_name);
+        import.owner.notice.replace(Some(self.mode_status.clone()));
         true
     }
 
@@ -789,26 +1080,64 @@ impl DesktopStudioApp {
     fn finish_mesh_import(&mut self, job_id: u64) {
         let import = &mut self.background_actions.import;
         // A newer import may have replaced this one.
-        let Some(ActiveImport { file_name, job }) =
-            import.take_if(|import| import.job.job_id() == job_id)
+        let Some(ActiveImport {
+            owner,
+            selection,
+            path,
+            source,
+            file_name,
+            job,
+        }) = import.take_if(|import| import.job.job_id() == job_id)
         else {
             return;
         };
-        self.jobs_panel.unregister_cancel_token(job_id);
-        // An import has no asset records, so there is nothing to merge.
-        match job.wait_and_commit(&mut AssetDb::new()) {
-            Ok(done) => self.install_mesh(done.output),
+        let report = owner.owns_status(self);
+        let result = if !owner.current(self) {
+            Err(BridgeJobError::Cancelled)
+        } else {
+            // Import has no asset records, so there is nothing to merge.
+            job.wait_and_commit(&mut AssetDb::new()).and_then(|done| {
+                if selection != MeshSelection::capture(self) {
+                    return Err(BridgeJobError::Bridge("scene selection changed".into()));
+                }
+                if !source.unchanged(&path) {
+                    return Err(BridgeJobError::Bridge(format!(
+                        "import source changed: {}",
+                        path.display()
+                    )));
+                }
+                Ok(done.output)
+            })
+        };
+        let outcome = match result {
+            Ok(mut mesh) => {
+                // Saving while an import runs keeps the normal import success
+                // notice. Later errors or another action's notice take priority.
+                if !report && !self.mode_status.starts_with("Saved project ") {
+                    mesh.status.clone_from(&self.mode_status);
+                }
+                self.install_mesh(mesh);
+                JobStatus::Completed
+            }
             Err(BridgeJobError::Cancelled) => {
-                self.mode_status = format!("Cancelled import of {file_name}");
+                if report {
+                    self.mode_status = format!("Cancelled import of {file_name}");
+                }
+                JobStatus::Cancelled
             }
             Err(error) => {
                 let message = match error {
                     BridgeJobError::Bridge(message) => message,
                     other => other.to_string(),
                 };
-                self.show_ui_error(&format!("Import of {file_name} failed"), &message);
+                if report {
+                    self.show_ui_error(&format!("Import of {file_name} failed"), &message);
+                }
+                JobStatus::Failed(message)
             }
-        }
+        };
+        self.jobs_panel
+            .finish_publication(job_id, outcome, &self.bg_pool);
     }
 
     fn install_mesh(&mut self, mesh: ImportedMesh) {
@@ -833,7 +1162,7 @@ impl DesktopStudioApp {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::cell::Cell;
+    use std::cell::{Cell, RefCell};
 
     fn scratch(name: &str) -> std::path::PathBuf {
         crate::scratch::create_dir(foundation::native::resolve_scratch_dir(None), name)
@@ -894,7 +1223,7 @@ mod tests {
                 let result = step(0.8, "still writing");
                 reported.send(result.clone()).unwrap();
                 result?;
-                Ok(Box::new(|_| Ok("published".into())))
+                Ok(Box::new(|_| Ok(Publication::Published("published".into()))))
             })
             .unwrap();
         waiting.recv_timeout(Duration::from_secs(30)).unwrap();

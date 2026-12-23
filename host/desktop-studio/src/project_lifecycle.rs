@@ -176,7 +176,7 @@ impl DesktopStudioApp {
     /// A loaded project brings its studio documents with it. A mesh import that
     /// is still running belongs to the scene before the load.
     pub(crate) fn apply_project_docs(&self, data: &StudioSessionData) {
-        self.background_actions.cancel_import();
+        self.background_actions.cancel_import(&self.mode_status);
         *self.project.docs.borrow_mut() = kept_docs(data);
     }
 
