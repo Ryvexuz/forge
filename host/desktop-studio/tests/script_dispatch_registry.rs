@@ -397,3 +397,66 @@ fn spaced_arguments_are_refused_where_the_handler_would_split_them() {
         );
     }
 }
+
+#[test]
+fn switch_mode_help_names_the_modes_that_the_shell_accepts() {
+    let mut app = DesktopStudioApp::new_cpu_preview();
+    let help = run(&mut app, "help switch_mode\nhelp run_studio\nhelp query");
+    let modes = &help.queries[0].1;
+    assert!(!modes.contains("sim_analysis"));
+    assert!(help.queries[1].1.contains("sim_analysis"));
+    assert!(help.queries[2].1.contains("query mode"));
+    for name in [
+        "model", "paint", "engine", "edit", "cad", "media", "audio", "sim", "dev", "eda", "geo",
+    ] {
+        assert!(
+            modes
+                .split(|c: char| !c.is_ascii_alphanumeric())
+                .any(|word| word == name),
+            "{modes}"
+        );
+        run(&mut app, &format!("switch_mode {name}"));
+        assert_eq!(query(&mut app, "mode"), name);
+    }
+    assert!(fail(&mut app, "switch_mode sim_analysis").contains("unknown mode 'sim_analysis'"));
+    assert!(fail(&mut app, "switch_mode").contains("usage: switch_mode <mode>"));
+}
+
+#[test]
+fn scripted_step_is_the_edited_part_at_the_exact_quoted_destination() {
+    use brep_kernel::occt_native::OcctShape;
+    let dir = Scratch::new();
+    let path = dir.path("it's the edited part.step");
+    let line = format!("cad_part_export_step {}", quoted(&path));
+    let mut app = DesktopStudioApp::new_cpu_preview();
+    assert!(!fail(&mut app, &line).is_empty());
+    assert!(!path.exists());
+    app.workspace.interactive.cad.dims_m = [0.125, 0.03125, 0.0625];
+    app.workspace.interactive.cad.fillet_r_m = 0.00390625;
+    run(&mut app, "cad_new occt_chamfered_block\ncad_edit h 52.875");
+    let reply = run(&mut app, &line);
+    assert_eq!(reply.executed_commands, 1);
+    assert_eq!(reply.queries[0].0, "cad_part_export_step");
+    assert!(reply.queries[0].1.contains("STEP"));
+    let result = OcctShape::from_step_file(&path, true).unwrap();
+    assert_eq!(result.file_unit, "millimetre");
+    let props = result.shape.mass_properties().unwrap();
+    let expected = (125.0 * 62.5 - 2.0 * 3.90625_f64.powi(2)) * 52.875;
+    assert!((props.volume_mm3 - expected).abs() < 1e-4);
+    assert!((props.bbox_max[2] - props.bbox_min[2] - 52.875).abs() < 1e-4);
+    let bytes = fs::read(&path).unwrap();
+    run(&mut app, "cad_undo");
+    assert!(fail(&mut app, &line).contains("refusing to overwrite"));
+    assert_eq!(fs::read(&path).unwrap(), bytes);
+    let missing = dir.path("missing/part.step");
+    assert!(
+        !fail(
+            &mut app,
+            &format!("cad_part_export_step {}", quoted(&missing))
+        )
+        .is_empty()
+    );
+    assert!(!dir.path("missing").exists());
+    assert_eq!(app.last_step_export_path.as_ref(), Some(&path));
+    assert!(app.cad_workspace().unwrap().can_redo());
+}

@@ -912,3 +912,48 @@ fn tools_list_stays_small() {
         }
     }
 }
+
+#[test]
+fn open_part_step_obeys_discovery_grants_and_the_existing_verb_tool() {
+    use brep_kernel::occt_native::OcctShape;
+    let dir = Scratch::new("agent-step");
+    let name = "cad_part_export_step";
+    let filename = "project's new part.step";
+    let destination = dir.out().join(filename);
+    let denied = Client::with(Some(dir.out()), MUTATE, |grant| {
+        grant.budget.denied_commands.insert(name.into());
+    });
+    let mut denied_tool = Client::with(Some(dir.out()), MUTATE, |grant| {
+        grant.budget.denied_commands.insert(TOOL_RUN_VERB.into());
+    });
+    assert_eq!(code(denied_tool.verb(name, &[filename])), POLICY_DENIED);
+    for mut client in [
+        Client::new(None, MUTATE),
+        Client::new(Some(dir.out()), &[]),
+        denied,
+    ] {
+        assert_eq!(code(client.verb(name, &[filename])), POLICY_DENIED);
+        assert_eq!(code(client.verb("help", &[name])), INTERNAL_ERROR);
+        assert_eq!(client.0.commands_used(), 0);
+    }
+    assert!(dir.listing().is_empty());
+    let mut c = Client::new(Some(dir.out()), MUTATE);
+    assert!(help(&mut c, &["cad"]).contains(name));
+    assert!(help(&mut c, &[name]).contains("write_output"));
+    assert_eq!(code(c.verb(name, &[])), INVALID_PARAMS);
+    assert_eq!(code(c.verb(name, &["../escape.step"])), POLICY_DENIED);
+    assert_eq!(c.0.commands_used(), 0);
+    c.verb("cad_new", &["occt_chamfered_block"]).unwrap();
+    c.verb("cad_edit", &["h", "52.875"]).unwrap();
+    let exported = c.verb(name, &[filename]).unwrap();
+    assert!(reply_text(&exported).contains("STEP"));
+    assert_eq!(c.0.commands_used(), 3);
+    let file = OcctShape::from_step_file(&destination, true).unwrap();
+    assert_eq!(file.file_unit, "millimetre");
+    let props = file.shape.mass_properties().unwrap();
+    assert!((props.bbox_max[2] - props.bbox_min[2] - 52.875).abs() < 1e-4);
+    let before = dir.listing();
+    assert_eq!(code(c.verb(name, &[filename])), INTERNAL_ERROR);
+    assert_eq!(c.0.commands_used(), 4);
+    assert_eq!(dir.listing(), before);
+}

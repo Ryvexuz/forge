@@ -86,22 +86,39 @@ const _: () = {
         iw7_script::IW7_BRIDGE_VERBS,
         VerbArea::Iw7Bridge
     ));
+    let mut i = 0;
+    while i < iw8_script::IW8_BRIDGE_VERBS.len() {
+        let (name, alias) = iw8_script::IW8_BRIDGE_VERBS[i];
+        let Some(spec) = registered_in(name, VerbArea::Iw8Bridge) else {
+            panic!("missing IW8 bridge verb");
+        };
+        assert!(spec.aliases.len() == 1 && same_text(spec.aliases[0], alias));
+        i += 1;
+    }
     assert!(all_registered(live_script::LIVE_VERBS, VerbArea::Live));
+    assert!(all_registered(
+        &["sim_live_case", MSH_STUDY_VERB],
+        VerbArea::Live
+    ));
 };
+
+const fn registered_in(name: &str, area: VerbArea) -> Option<&'static VerbSpec> {
+    let mut v = 0;
+    while v < verb_registry::VERBS.len() {
+        let spec = &verb_registry::VERBS[v];
+        if spec.area as u8 == area as u8 && same_text(spec.name, name) {
+            return Some(spec);
+        }
+        v += 1;
+    }
+    None
+}
 
 const fn all_registered(names: &[&str], area: VerbArea) -> bool {
     let mut n = 0;
     while n < names.len() {
-        let mut v = 0;
-        loop {
-            if v == verb_registry::VERBS.len() {
-                return false;
-            }
-            let spec = &verb_registry::VERBS[v];
-            if spec.area as u8 == area as u8 && same_text(spec.name, names[n]) {
-                break;
-            }
-            v += 1;
+        if registered_in(names[n], area).is_none() {
+            return false;
         }
         n += 1;
     }
@@ -386,6 +403,9 @@ impl DesktopStudioApp {
             }
             ["cad_undo"] => self.undo_cad_part()?,
             ["cad_redo"] => self.redo_cad_part()?,
+            ["cad_part_export_step", path] => {
+                self.export_cad_part_step_to_path(Path::new(path), false, false)?;
+            }
             ["cad_close"] => self.close_cad_part()?,
             _ => return Err(line.usage()),
         }
