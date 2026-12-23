@@ -1093,11 +1093,7 @@ impl StudioSessionData {
     }
 
     pub fn load_from_path(path: &Path) -> Result<Self, String> {
-        let folder = path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or(Path::new("."));
-        Self::from_text_in(&storage::read(path)?, folder)
+        storage::Projects::open(path).map(|(data, _, _)| data)
     }
 }
 
