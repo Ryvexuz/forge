@@ -30,7 +30,16 @@ impl Folder {
 
     fn saved_terrain(&self) -> App {
         let mut app = self.project("site.bssession");
-        app.run_script_text(RUN).unwrap();
+        let first = app.run_script_text(RUN).unwrap().queries.remove(0).1;
+        assert!(
+            first.contains("Save the project") && first.contains("unowned"),
+            "{first}"
+        );
+        assert!(
+            app.mode_status.contains("Save the project"),
+            "{}",
+            app.mode_status
+        );
         app.save_project().unwrap();
         assert_eq!(app.check_project_artifacts().unwrap().intact, 4);
         app
