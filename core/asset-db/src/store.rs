@@ -1,9 +1,9 @@
 //! On-disk content-addressed blob storage and deterministic manifest persistence.
 
 use std::collections::{BTreeMap, HashMap};
-use std::fs::{self, OpenOptions};
-use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::fs::{self, File, Metadata, OpenOptions};
+use std::io::{self, Read, Write};
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -56,18 +56,46 @@ pub(crate) fn source_digest(rec: &AssetRecord) -> Result<String, AssetDbError> {
 }
 
 pub(crate) fn save_db_to_dir(db: &AssetDb, dir: &Path) -> Result<String, AssetDbError> {
-    validate_store_dir_path(dir)?;
-    let blobs_dir = dir.join(BLOBS_DIR);
-    fs::create_dir_all(&blobs_dir).map_err(|e| io_err(&blobs_dir, e))?;
-    let _lock = AdvisoryFileLock::acquire(
-        dir.join(STORE_LOCK_FILE),
-        "asset-db-save",
-        LockPolicy::default(),
-    )?;
+    let mut store = StoreDirs::open(dir, true)?;
+    let manifest_path = dir.join(MANIFEST_FILE);
+    existing(&manifest_path)?;
+    let lock_path = dir.join(STORE_LOCK_FILE);
+    // The marker is read for stale-lock recovery. The permanent guard is
+    // opened with create enabled, which would follow even a dangling link.
+    for path in [&lock_path, &dir.join(format!("{STORE_LOCK_FILE}.guard"))] {
+        if existing(path)?.is_some_and(|meta| !meta.is_file()) {
+            return Err(AssetDbError::CorruptStore(format!(
+                "store lock path is not a regular file: {}",
+                path.display()
+            )));
+        }
+    }
+    let _lock = AdvisoryFileLock::acquire(lock_path, "asset-db-save", LockPolicy::default())?;
+
+    // A competing writer may have committed while we waited. Validate the
+    // actual incumbent under the existing writer/collector lock.
+    if store.blobs_meta.is_none() {
+        store.blobs_meta = directory(&store.blobs, false)?;
+    }
+    store.check()?;
+    let incumbent = existing(&manifest_path)?;
+    if let Some(meta) = &incumbent {
+        if meta.is_file() {
+            verify_previous(&store)?;
+        } else if !meta.is_dir() {
+            return Err(AssetDbError::CorruptStore("manifest is not a regular file".into()));
+        }
+        // A blocking directory is left intact: the final rename reports the
+        // filesystem's directory conflict after staging, as on earlier saves.
+    }
+
+    if store.blobs_meta.is_none() {
+        store.blobs_meta = directory(&store.blobs, true)?;
+    }
 
     // Write every unique content blob before updating the manifest so the manifest
     // never references a missing or partially written blob.
-    let mut written_blobs: HashMap<String, usize> = HashMap::new();
+    let mut written_blobs: HashMap<String, Metadata> = HashMap::new();
     let mut manifest_body = String::new();
     manifest_body.push_str(&format!("schema={STORE_SCHEMA}\n"));
     manifest_body.push_str(&format!("next_id={}\n", db.next_id));
@@ -88,9 +116,8 @@ pub(crate) fn save_db_to_dir(db: &AssetDb, dir: &Path) -> Result<String, AssetDb
         }
         let digest_hex = sha256_hex(&rec.payload);
         if !written_blobs.contains_key(&digest_hex) {
-            let blob_path = blobs_dir.join(&digest_hex);
-            ensure_blob_on_disk(&blob_path, &digest_hex, &rec.payload)?;
-            written_blobs.insert(digest_hex.clone(), rec.payload.len());
+            let meta = ensure_blob_on_disk(&store, &digest_hex, &rec.payload)?;
+            written_blobs.insert(digest_hex.clone(), meta);
         }
 
         append_record(&mut manifest_body, rec, &digest_hex);
@@ -136,18 +163,26 @@ pub(crate) fn save_db_to_dir(db: &AssetDb, dir: &Path) -> Result<String, AssetDb
     let manifest_digest = sha256_hex(manifest_body.as_bytes());
     manifest_body.push_str(&format!("manifest_sha256={manifest_digest}\n"));
 
-    let manifest_path = dir.join(MANIFEST_FILE);
     // This rename is the commit point. Return the digest of those exact bytes
     // without reopening a path that another writer could already have replaced.
-    atomic_write_file(&manifest_path, manifest_body.as_bytes())?;
+    store.check()?;
+    write_staged_file(&manifest_path, manifest_body.as_bytes(), || {
+        store.check()?;
+        for (digest, meta) in &written_blobs {
+            check_unchanged(&store.blobs.join(digest), Some(meta))?;
+        }
+        check_unchanged(&manifest_path, incumbent.as_ref())
+    })?;
     Ok(manifest_digest)
 }
 
 pub(crate) fn load_db_from_dir(dir: &Path) -> Result<(AssetDb, String), AssetDbError> {
-    validate_store_dir_path(dir)?;
+    let store = StoreDirs::open(dir, false)?;
     let manifest_path = dir.join(MANIFEST_FILE);
-    ensure_not_symlink(&manifest_path)?;
-    let manifest_text = fs::read_to_string(&manifest_path).map_err(|e| io_err(&manifest_path, e))?;
+    let mut manifest_text = String::new();
+    open_regular(&manifest_path)?
+        .read_to_string(&mut manifest_text)
+        .map_err(|e| io_err(&manifest_path, e))?;
 
     let (body, expected_manifest_sha) = split_and_verify_manifest_trailer(&manifest_text)?;
     let actual_manifest_sha = sha256_hex(body.as_bytes());
@@ -184,7 +219,6 @@ pub(crate) fn load_db_from_dir(dir: &Path) -> Result<(AssetDb, String), AssetDbE
         return Err(AssetDbError::CorruptStore("next_id must be >= 1".to_string()));
     }
 
-    let blobs_dir = dir.join(BLOBS_DIR);
     let mut db = AssetDb {
         next_id,
         ..AssetDb::default()
@@ -194,7 +228,7 @@ pub(crate) fn load_db_from_dir(dir: &Path) -> Result<(AssetDb, String), AssetDbE
 
     for raw_line in lines {
         if let Some(rest) = raw_line.strip_prefix("record ") {
-            let rec = parse_and_load_record(rest, next_id, &blobs_dir, &mut blob_cache)?;
+            let rec = parse_and_load_record(rest, next_id, &store, &mut blob_cache)?;
             db.insert_loaded_record(rec)?;
         } else if let Some(rest) = raw_line.strip_prefix("meta ") {
             let (id, key, val) = parse_meta_line(rest)?;
@@ -229,6 +263,7 @@ pub(crate) fn load_db_from_dir(dir: &Path) -> Result<(AssetDb, String), AssetDbE
     }
 
     db.add_dependencies_batch_kahn(&pending_deps)?;
+    store.check()?;
 
     Ok((db, actual_manifest_sha))
 }
@@ -250,7 +285,7 @@ fn split_and_verify_manifest_trailer(text: &str) -> Result<(&str, &str), AssetDb
 fn parse_and_load_record(
     line: &str,
     next_id: u64,
-    blobs_dir: &Path,
+    store: &StoreDirs<'_>,
     blob_cache: &mut HashMap<String, Arc<Vec<u8>>>,
 ) -> Result<AssetRecord, AssetDbError> {
     let fields = parse_kv_tokens(line)?;
@@ -299,9 +334,12 @@ fn parse_and_load_record(
         }
         Arc::clone(cached)
     } else {
-        let blob_path = blobs_dir.join(expected_sha);
-        ensure_not_symlink(&blob_path)?;
-        let bytes = fs::read(&blob_path).map_err(|e| io_err(&blob_path, e))?;
+        store.check()?;
+        let blob_path = store.blobs.join(expected_sha);
+        let mut bytes = Vec::new();
+        open_regular(&blob_path)?
+            .read_to_end(&mut bytes)
+            .map_err(|e| io_err(&blob_path, e))?;
         let actual_sha = sha256_hex(&bytes);
         if actual_sha != expected_sha {
             return Err(AssetDbError::HashMismatch {
@@ -423,29 +461,76 @@ pub(crate) fn validate_sha256_hex(hex: &str, context: &str) -> Result<(), AssetD
     Ok(())
 }
 
-pub(crate) fn ensure_blob_on_disk(blob_path: &Path, expected_sha: &str, payload: &[u8]) -> Result<(), AssetDbError> {
-    if let Ok(meta) = fs::symlink_metadata(blob_path) {
-        if meta.file_type().is_symlink() {
-            return Err(AssetDbError::CorruptStore(format!(
-                "refusing symlink blob path {}",
-                blob_path.display()
-            )));
-        }
-        if meta.is_file()
-            && meta.len() == payload.len() as u64
-            && let Ok(existing) = fs::read(blob_path)
-            && sha256_hex(&existing) == expected_sha
-        {
-            return Ok(());
+/// Check the prior pin before replacing its only manifest. Unreferenced blobs
+/// and interrupted staging files are allowed by the store contract.
+fn verify_previous(store: &StoreDirs<'_>) -> Result<(), AssetDbError> {
+    #[cfg(windows)]
+    if store.blobs_meta.is_some() {
+        // The audit skips ordinary symlinks. Other reparse tags can still
+        // appear to be regular files, so reject them before opening any blob.
+        for entry in fs::read_dir(&store.blobs).map_err(|e| io_err(&store.blobs, e))? {
+            let entry = entry.map_err(|e| io_err(&store.blobs, e))?;
+            if entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| validate_sha256_hex(name, "blob").is_ok())
+            {
+                ensure_not_symlink(&entry.path())?;
+            }
         }
     }
-    atomic_write_file(blob_path, payload)
+    let audit = crate::store_audit::verify_store_dir(store.root)?;
+    if !audit.manifest_valid || !audit.missing_blobs.is_empty() || !audit.corrupt_blobs.is_empty() {
+        return Err(AssetDbError::CorruptStore(format!(
+            "refusing to replace damaged store {}: {}",
+            store.root.display(),
+            audit.issues.join("; ")
+        )));
+    }
+    Ok(())
+}
+
+fn ensure_blob_on_disk(store: &StoreDirs<'_>, expected_sha: &str, payload: &[u8]) -> Result<Metadata, AssetDbError> {
+    store.check()?;
+    let path = store.blobs.join(expected_sha);
+    let meta = match existing(&path)? {
+        Some(meta) => meta,
+        None => {
+            let staged = write_staged_file(&path, payload, || {
+                store.check()?;
+                check_unchanged(&path, None)
+            })?;
+            store.check()?;
+            check_unchanged(&path, Some(&staged))?;
+            staged
+        }
+    };
+    // A digest name is immutable. Verify both newly staged and reused bytes
+    // before the manifest can make them reachable.
+    let mut file = open_regular(&path)?;
+    let (len, actual) = crate::sha256_reader(&mut file).map_err(|e| io_err(&path, e))?;
+    if len != payload.len() as u64 || actual != expected_sha {
+        return Err(AssetDbError::HashMismatch {
+            uri: path.display().to_string(),
+            expected: expected_sha.to_owned(),
+            actual,
+        });
+    }
+    Ok(meta)
 }
 
 pub(crate) fn atomic_write_file(path: &Path, bytes: &[u8]) -> Result<(), AssetDbError> {
-    let parent = path.parent().ok_or_else(|| {
-        AssetDbError::CorruptStore(format!("path '{}' has no parent", path.display()))
-    })?;
+    write_staged_file(path, bytes, || Ok(())).map(|_| ())
+}
+
+fn write_staged_file(
+    path: &Path,
+    bytes: &[u8],
+    before_commit: impl FnOnce() -> Result<(), AssetDbError>,
+) -> Result<Metadata, AssetDbError> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| AssetDbError::CorruptStore(format!("path '{}' has no parent", path.display())))?;
     let file_name = path
         .file_name()
         .and_then(|n| n.to_str())
@@ -454,23 +539,44 @@ pub(crate) fn atomic_write_file(path: &Path, bytes: &[u8]) -> Result<(), AssetDb
     let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp_path = parent.join(format!(".tmp.{file_name}.{}.{seq}", std::process::id()));
 
-    let write_res = (|| -> std::io::Result<()> {
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp_path)?;
-        file.write_all(bytes)?;
-        file.sync_all()?;
+    // Cleanup is allowed only after exclusive creation succeeded, and only
+    // while the staged pathname still denotes the file we opened.
+    let folder = if parent.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        parent
+    };
+    let directory = folder.symlink_metadata().map_err(|e| io_err(path, e))?;
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp_path)
+        .map_err(|e| io_err(path, e))?;
+    let owned = file.metadata().map_err(|e| io_err(path, e))?;
+    let still_ours = || {
+        folder
+            .symlink_metadata()
+            .is_ok_and(|meta| same_object(&meta, &directory))
+            && checked_metadata(&tmp_path).is_ok_and(|meta| meta.is_file() && same_object(&meta, &owned))
+    };
+    let result = (|| {
+        file.write_all(bytes)
+            .and_then(|()| file.sync_all())
+            .map_err(|e| io_err(path, e))?;
         drop(file);
-        rename_for_commit(&tmp_path, path)?;
-        Ok(())
+        before_commit()?;
+        let staged = checked_metadata(&tmp_path)?;
+        if !staged.is_file() || !same_object(&owned, &staged) || staged.len() != bytes.len() as u64 {
+            return Err(changed(&tmp_path));
+        }
+        rename_for_commit(&tmp_path, path).map_err(|e| io_err(path, e))?;
+        Ok(staged)
     })();
 
-    if let Err(err) = write_res {
+    if result.is_err() && still_ours() {
         let _ = fs::remove_file(&tmp_path);
-        return Err(io_err(path, err));
     }
-    Ok(())
+    result
 }
 
 #[cfg(not(test))]
@@ -483,27 +589,147 @@ fn rename_for_commit(tmp_path: &Path, path: &Path) -> std::io::Result<()> {
     tests::rename_or_inject(tmp_path, path)
 }
 
+fn changed(path: &Path) -> AssetDbError {
+    AssetDbError::CorruptStore(format!("store path changed: {}", path.display()))
+}
+
+fn same_object(a: &Metadata, b: &Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        a.dev() == b.dev() && a.ino() == b.ino()
+    }
+    #[cfg(not(unix))]
+    {
+        a.created().ok() == b.created().ok()
+    }
+}
+
+fn reject_link(path: &Path, meta: Metadata) -> Result<Metadata, AssetDbError> {
+    #[cfg(windows)]
+    let reparse = {
+        use std::os::windows::fs::MetadataExt;
+        meta.file_attributes() & 0x400 != 0
+    };
+    #[cfg(not(windows))]
+    let reparse = false;
+    if meta.file_type().is_symlink() || reparse {
+        return Err(AssetDbError::CorruptStore(format!(
+            "refusing symlink or reparse point at {}",
+            path.display()
+        )));
+    }
+    Ok(meta)
+}
+
+fn checked_metadata(path: &Path) -> Result<Metadata, AssetDbError> {
+    reject_link(path, path.symlink_metadata().map_err(|e| io_err(path, e))?)
+}
+
 pub(crate) fn ensure_not_symlink(path: &Path) -> Result<(), AssetDbError> {
-    match fs::symlink_metadata(path) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() {
-                return Err(AssetDbError::CorruptStore(format!(
-                    "refusing symlink path {}",
-                    path.display()
-                )));
-            }
-            Ok(())
-        }
+    checked_metadata(path).map(|_| ())
+}
+
+fn existing(path: &Path) -> Result<Option<Metadata>, AssetDbError> {
+    match path.symlink_metadata() {
+        Ok(meta) => reject_link(path, meta).map(Some),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(io_err(path, e)),
     }
 }
 
-fn validate_store_dir_path(dir: &Path) -> Result<(), AssetDbError> {
-    let raw = dir.to_string_lossy();
-    if raw.is_empty() || raw.contains('\0') {
-        return Err(AssetDbError::CorruptStore("invalid store directory path".to_string()));
+fn check_unchanged(path: &Path, expected: Option<&Metadata>) -> Result<(), AssetDbError> {
+    match (expected, existing(path)?) {
+        (None, None) => Ok(()),
+        (Some(old), Some(now))
+            if same_object(old, &now)
+                && old.file_type() == now.file_type()
+                && old.len() == now.len()
+                && old.modified().ok() == now.modified().ok() =>
+        {
+            Ok(())
+        }
+        _ => Err(changed(path)),
     }
-    Ok(())
+}
+
+fn open_regular(path: &Path) -> Result<File, AssetDbError> {
+    let expected = checked_metadata(path)?;
+    if !expected.is_file() {
+        return Err(io_err(path, io::Error::other("expected a regular file")));
+    }
+    let file = File::open(path).map_err(|e| io_err(path, e))?;
+    let actual = file.metadata().map_err(|e| io_err(path, e))?;
+    if !actual.is_file() || !same_object(&expected, &actual) {
+        return Err(changed(path));
+    }
+    Ok(file)
+}
+
+struct StoreDirs<'a> {
+    root: &'a Path,
+    root_meta: Metadata,
+    blobs: PathBuf,
+    blobs_meta: Option<Metadata>,
+}
+
+impl<'a> StoreDirs<'a> {
+    fn open(root: &'a Path, create: bool) -> Result<Self, AssetDbError> {
+        let raw = root.to_string_lossy();
+        if raw.is_empty() || raw.contains('\0') {
+            return Err(AssetDbError::CorruptStore("invalid store directory path".to_string()));
+        }
+
+        // Inspect from the root before creating descendants. A check of the
+        // manifest or digest file alone cannot detect an ancestor redirection.
+        let mut current = PathBuf::new();
+        for component in root.components() {
+            current.push(component);
+            if matches!(component, Component::Normal(_)) {
+                directory(&current, create)?;
+            }
+        }
+        let root_meta = checked_metadata(root)?;
+        let blobs = root.join(BLOBS_DIR);
+        let blobs_meta = directory(&blobs, false)?;
+        Ok(Self {
+            root,
+            root_meta,
+            blobs,
+            blobs_meta,
+        })
+    }
+
+    fn check(&self) -> Result<(), AssetDbError> {
+        let root = checked_metadata(self.root)?;
+        if !root.is_dir() || !same_object(&self.root_meta, &root) {
+            return Err(changed(self.root));
+        }
+        match (&self.blobs_meta, existing(&self.blobs)?) {
+            (None, None) => Ok(()),
+            (Some(old), Some(now)) if now.is_dir() && same_object(old, &now) => Ok(()),
+            _ => Err(changed(&self.blobs)),
+        }
+    }
+}
+
+fn directory(path: &Path, create: bool) -> Result<Option<Metadata>, AssetDbError> {
+    let mut meta = existing(path)?;
+    if create && meta.is_none() {
+        if let Err(e) = fs::create_dir(path)
+            && e.kind() != io::ErrorKind::AlreadyExists
+        {
+            return Err(io_err(path, e));
+        }
+        meta = Some(checked_metadata(path)?);
+    }
+    if meta.as_ref().is_some_and(|m| !m.is_dir()) {
+        return Err(AssetDbError::CorruptStore(format!(
+            "store path {} is not a directory",
+            path.display()
+        )));
+    }
+    Ok(meta)
 }
 
 pub(crate) fn io_err(path: &Path, err: std::io::Error) -> AssetDbError {
@@ -746,5 +972,74 @@ mod tests {
         let loaded = AssetDb::load_revision(dir.path(), &new).unwrap();
         assert_eq!(loaded.get(id).unwrap().version, 2);
         assert_eq!(loaded.get(id).unwrap().payload.as_slice(), [2]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn redirect_after_blob_rename_never_publishes_the_manifest() {
+        let store = TempStoreDir::new("redirect_after_blob");
+        let outside = TempStoreDir::new("outside");
+        let external = outside.path().join("sentinel");
+        fs::write(&external, "unrelated").unwrap();
+        let mut db = AssetDb::new();
+        let id = db.upsert("src", AssetKind::Texture, vec![1], BTreeMap::new());
+        let original = db.save_revision(store.path(), id).unwrap();
+        let manifest = store.path().join(MANIFEST_FILE);
+        let before = fs::read(&manifest).unwrap();
+        let blobs = store.path().join(BLOBS_DIR);
+        let moved = store.path().join("saved");
+        db.upsert("src", AssetKind::Texture, vec![2], BTreeMap::new());
+        {
+            let dir = blobs.clone();
+            let backup = moved.clone();
+            let redirect = outside.path().to_owned();
+            let next = blobs.join(sha256_hex(&[2]));
+            let _hook = RenameHookGuard::install(move |tmp, target| {
+                fs::rename(tmp, target)?;
+                if target == next {
+                    fs::rename(&dir, &backup)?;
+                    std::os::unix::fs::symlink(&redirect, &dir)?;
+                }
+                Ok(())
+            });
+            assert!(db.save_revision(store.path(), id).is_err());
+        }
+        assert_eq!(fs::read(&manifest).unwrap(), before);
+        assert_eq!(fs::read(&external).unwrap(), b"unrelated");
+        assert_eq!(sorted_entry_names(outside.path()), ["sentinel"]);
+        assert_eq!(fs::read_link(&blobs).unwrap(), outside.path());
+        fs::remove_file(&blobs).unwrap();
+        fs::rename(&moved, &blobs).unwrap();
+        let active = AssetDb::load_revision(store.path(), &original).unwrap();
+        assert_eq!(active.get(id).unwrap().payload.as_slice(), [1]);
+        let next = db.save_revision(store.path(), id).unwrap();
+        let active = AssetDb::load_revision(store.path(), &next).unwrap();
+        assert_eq!(active.get(id).unwrap().payload.as_slice(), [2]);
+    }
+
+    #[test]
+    fn substitution_after_blob_rename_cannot_become_a_new_pin() {
+        let store = TempStoreDir::new("substituted_blob");
+        let mut db = AssetDb::new();
+        let id = db.upsert("src", AssetKind::Texture, vec![1], BTreeMap::new());
+        let original = db.save_revision(store.path(), id).unwrap();
+        let expected = store.path().join(BLOBS_DIR).join(sha256_hex(&[2]));
+        db.upsert("src", AssetKind::Texture, vec![2], BTreeMap::new());
+        {
+            let next = expected.clone();
+            let moved = store.path().join("saved");
+            let _hook = RenameHookGuard::install(move |tmp, target| {
+                fs::rename(tmp, target)?;
+                if target == next {
+                    fs::rename(target, &moved)?;
+                    fs::write(target, [9])?;
+                }
+                Ok(())
+            });
+            assert!(db.save_revision(store.path(), id).is_err());
+        }
+        assert_eq!(fs::read(&expected).unwrap(), [9]);
+        let active = AssetDb::load_revision(store.path(), &original).unwrap();
+        assert_eq!(active.get(id).unwrap().payload.as_slice(), [1]);
     }
 }
