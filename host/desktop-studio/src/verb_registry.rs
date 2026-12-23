@@ -141,6 +141,25 @@ impl PermissionScope {
     }
 }
 
+/// One role per placeholder in the usage string, including optional groups.
+/// The usage describes syntax only. It cannot grant permission to open a path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ArgumentRole {
+    Value,
+    Source,
+    /// The handler can run without a file and will not open an implicit path.
+    OptionalSource,
+    Destination,
+    /// A journal or library both read from and written to by the application.
+    ReadWrite,
+}
+
+impl ArgumentRole {
+    pub(crate) const fn is_path(self) -> bool {
+        !matches!(self, Self::Value)
+    }
+}
+
 /// One script verb.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct VerbSpec {
@@ -150,6 +169,7 @@ pub struct VerbSpec {
     pub aliases: &'static [&'static str],
     /// The canonical name followed by its arguments.
     pub usage: &'static str,
+    pub(crate) roles: &'static [ArgumentRole],
     pub summary: &'static str,
     pub area: VerbArea,
     pub permission_scope: PermissionScope,
@@ -158,6 +178,7 @@ pub struct VerbSpec {
 const fn verb(
     name: &'static str,
     usage: &'static str,
+    roles: &'static [ArgumentRole],
     summary: &'static str,
     area: VerbArea,
     permission_scope: PermissionScope,
@@ -166,6 +187,7 @@ const fn verb(
         name,
         aliases: &[],
         usage,
+        roles,
         summary,
         area,
         permission_scope,
@@ -176,6 +198,10 @@ const fn aliased(spec: VerbSpec, aliases: &'static [&'static str]) -> VerbSpec {
     VerbSpec { aliases, ..spec }
 }
 
+#[path = "verb_registry/delivery.rs"]
+mod delivery;
+
+use ArgumentRole::{Destination, OptionalSource, ReadWrite, Source, Value};
 use PermissionScope::{External, MutateDocument, ReadOnly, RunWorkflow, ViewState, WriteOutput};
 
 /// Every script verb, grouped by area.
@@ -183,6 +209,7 @@ pub const VERBS: &[VerbSpec] = &[
     verb(
         "query",
         "query <subject> [arg]",
+        &[Value, Value],
         "Report a value from the shell or an editor",
         VerbArea::Shell,
         ReadOnly,
@@ -190,6 +217,7 @@ pub const VERBS: &[VerbSpec] = &[
     verb(
         "help",
         "help [area|verb]",
+        &[Value],
         "List the areas, the verbs of one area, or describe one verb",
         VerbArea::Shell,
         ReadOnly,
@@ -197,6 +225,7 @@ pub const VERBS: &[VerbSpec] = &[
     verb(
         "switch_mode",
         "switch_mode <mode>",
+        &[Value],
         "Switch the workspace mode",
         VerbArea::Shell,
         ViewState,
@@ -204,6 +233,7 @@ pub const VERBS: &[VerbSpec] = &[
     verb(
         "set_theme",
         "set_theme <theme>",
+        &[Value],
         "Change the interface theme",
         VerbArea::Shell,
         ViewState,
@@ -211,6 +241,7 @@ pub const VERBS: &[VerbSpec] = &[
     verb(
         "rebind_key",
         "rebind_key <key> <action>",
+        &[Value, Value],
         "Bind a key to an action",
         VerbArea::Shell,
         ViewState,
@@ -218,6 +249,7 @@ pub const VERBS: &[VerbSpec] = &[
     verb(
         "focus_asset",
         "focus_asset <uri> <x> <y> <z>",
+        &[Value, Value, Value, Value],
         "Select an asset and point the camera at it",
         VerbArea::Shell,
         ViewState,
@@ -225,6 +257,7 @@ pub const VERBS: &[VerbSpec] = &[
     verb(
         "create_asset",
         "create_asset <uri> <kind> <payload...>",
+        &[Value, Value, Value],
         "Create or replace an asset",
         VerbArea::Shell,
         MutateDocument,
@@ -232,6 +265,7 @@ pub const VERBS: &[VerbSpec] = &[
     verb(
         "publish_cad",
         "publish_cad <part_id> <lx> <ly> <lz> <steel|aluminum>",
+        &[Value, Value, Value, Value, Value],
         "Publish a box part to the live document",
         VerbArea::Shell,
         MutateDocument,
@@ -239,6 +273,7 @@ pub const VERBS: &[VerbSpec] = &[
     verb(
         "attach_fem",
         "attach_fem <part_id> <von_mises_pa> <sf> <disp_m> <freq_hz>",
+        &[Value, Value, Value, Value, Value],
         "Attach a FEM result to a part",
         VerbArea::Shell,
         MutateDocument,
@@ -246,6 +281,7 @@ pub const VERBS: &[VerbSpec] = &[
     verb(
         "run_studio",
         "run_studio <studio>",
+        &[Value],
         "Run a studio's preset action",
         VerbArea::Shell,
         MutateDocument,
@@ -253,6 +289,7 @@ pub const VERBS: &[VerbSpec] = &[
     verb(
         "set_audio_fx",
         "set_audio_fx <clean|warm|lowpass>",
+        &[Value],
         "Choose the master audio effect",
         VerbArea::Shell,
         MutateDocument,
@@ -260,6 +297,7 @@ pub const VERBS: &[VerbSpec] = &[
     verb(
         "build_level",
         "build_level <brief...>",
+        &[Value],
         "Build a level from a text brief",
         VerbArea::Shell,
         MutateDocument,
@@ -267,6 +305,7 @@ pub const VERBS: &[VerbSpec] = &[
     verb(
         "background_jobs",
         "background_jobs <on|off>",
+        &[Value],
         "Run mesh imports, MP4 exports, game packages and beam solves in the background",
         VerbArea::Shell,
         ViewState,
@@ -274,6 +313,7 @@ pub const VERBS: &[VerbSpec] = &[
     verb(
         "background_cancel",
         "background_cancel <mesh|mp4|package|fem>",
+        &[Value],
         "Cancel a background import, export or solve",
         VerbArea::Shell,
         ViewState,
@@ -281,6 +321,7 @@ pub const VERBS: &[VerbSpec] = &[
     verb(
         "project_new",
         "project_new",
+        &[],
         "Start an untitled project",
         VerbArea::Project,
         MutateDocument,
@@ -288,6 +329,7 @@ pub const VERBS: &[VerbSpec] = &[
     verb(
         "project_open",
         "project_open <path>",
+        &[Source],
         "Open a project file",
         VerbArea::Project,
         MutateDocument,
@@ -295,6 +337,7 @@ pub const VERBS: &[VerbSpec] = &[
     verb(
         "project_save",
         "project_save",
+        &[],
         "Save the current project",
         VerbArea::Project,
         WriteOutput,
@@ -302,6 +345,7 @@ pub const VERBS: &[VerbSpec] = &[
     verb(
         "project_save_as",
         "project_save_as <path>",
+        &[Destination],
         "Save the project under a new path",
         VerbArea::Project,
         WriteOutput,
@@ -309,6 +353,7 @@ pub const VERBS: &[VerbSpec] = &[
     verb(
         "save_workspace",
         "save_workspace",
+        &[],
         "Save the current project (Ctrl+S action)",
         VerbArea::Project,
         WriteOutput,
@@ -316,6 +361,7 @@ pub const VERBS: &[VerbSpec] = &[
     verb(
         "load_session",
         "load_session <path>",
+        &[Source],
         "Load a saved studio session",
         VerbArea::Session,
         MutateDocument,
@@ -323,6 +369,7 @@ pub const VERBS: &[VerbSpec] = &[
     verb(
         "save_session",
         "save_session <path>",
+        &[Destination],
         "Save the studio session",
         VerbArea::Session,
         WriteOutput,
@@ -330,6 +377,7 @@ pub const VERBS: &[VerbSpec] = &[
     verb(
         "checkpoint_session",
         "checkpoint_session <path>",
+        &[Destination],
         "Write a recovery copy of the session",
         VerbArea::Session,
         WriteOutput,
@@ -337,6 +385,7 @@ pub const VERBS: &[VerbSpec] = &[
     verb(
         "set_biome",
         "set_biome <alpine|forest|volcanic>",
+        &[Value],
         "Set the level biome",
         VerbArea::Level,
         MutateDocument,
@@ -344,6 +393,7 @@ pub const VERBS: &[VerbSpec] = &[
     verb(
         "set_nodegraph",
         "set_nodegraph <blend> <solid>",
+        &[Value, Value],
         "Set the procedural material parameters",
         VerbArea::Level,
         MutateDocument,
@@ -351,6 +401,7 @@ pub const VERBS: &[VerbSpec] = &[
     verb(
         "package_game",
         "package_game <dir>",
+        &[Destination],
         "Export a portable game package",
         VerbArea::Level,
         WriteOutput,
@@ -358,6 +409,7 @@ pub const VERBS: &[VerbSpec] = &[
     verb(
         "study_show",
         "study_show",
+        &[],
         "Show the CAD study panel",
         VerbArea::Study,
         ViewState,
@@ -365,6 +417,7 @@ pub const VERBS: &[VerbSpec] = &[
     verb(
         "study_hide",
         "study_hide",
+        &[],
         "Return to the CAD tools",
         VerbArea::Study,
         ViewState,
@@ -372,6 +425,7 @@ pub const VERBS: &[VerbSpec] = &[
     verb(
         "study_new",
         "study_new",
+        &[],
         "Start a new rail study",
         VerbArea::Study,
         MutateDocument,
@@ -379,6 +433,7 @@ pub const VERBS: &[VerbSpec] = &[
     verb(
         "study_open",
         "study_open [path]",
+        &[Source],
         "Open a study file",
         VerbArea::Study,
         MutateDocument,
@@ -386,6 +441,7 @@ pub const VERBS: &[VerbSpec] = &[
     verb(
         "study_save",
         "study_save [path]",
+        &[Destination],
         "Save the study to a new file",
         VerbArea::Study,
         WriteOutput,
@@ -393,6 +449,7 @@ pub const VERBS: &[VerbSpec] = &[
     verb(
         "study_edit",
         "study_edit <x_mm> <y_mm> <z_mm> <load_kn> <cantilever|pin-roller> <aluminum|steel>",
+        &[Value, Value, Value, Value, Value, Value],
         "Replace the study's dimensions, load, support and material",
         VerbArea::Study,
         MutateDocument,
@@ -400,6 +457,7 @@ pub const VERBS: &[VerbSpec] = &[
     verb(
         "study_length",
         "study_length <delta_mm>",
+        &[Value],
         "Change the rail length",
         VerbArea::Study,
         MutateDocument,
@@ -407,6 +465,7 @@ pub const VERBS: &[VerbSpec] = &[
     verb(
         "study_depth",
         "study_depth <delta_mm>",
+        &[Value],
         "Change the rail depth",
         VerbArea::Study,
         MutateDocument,
@@ -414,6 +473,7 @@ pub const VERBS: &[VerbSpec] = &[
     verb(
         "study_height",
         "study_height <delta_mm>",
+        &[Value],
         "Change the rail height",
         VerbArea::Study,
         MutateDocument,
@@ -421,6 +481,7 @@ pub const VERBS: &[VerbSpec] = &[
     verb(
         "study_load",
         "study_load <delta_kn>",
+        &[Value],
         "Change the applied load",
         VerbArea::Study,
         MutateDocument,
@@ -428,6 +489,7 @@ pub const VERBS: &[VerbSpec] = &[
     verb(
         "study_support",
         "study_support",
+        &[],
         "Toggle cantilever or pin-roller support",
         VerbArea::Study,
         MutateDocument,
@@ -435,6 +497,7 @@ pub const VERBS: &[VerbSpec] = &[
     verb(
         "study_material",
         "study_material",
+        &[],
         "Toggle steel or aluminum",
         VerbArea::Study,
         MutateDocument,
@@ -442,6 +505,7 @@ pub const VERBS: &[VerbSpec] = &[
     verb(
         "study_play",
         "study_play",
+        &[],
         "Play or pause the study level",
         VerbArea::Study,
         ViewState,
@@ -449,6 +513,7 @@ pub const VERBS: &[VerbSpec] = &[
     verb(
         "study_step",
         "study_step <ticks>",
+        &[Value],
         "Advance the study level",
         VerbArea::Study,
         ViewState,
@@ -456,6 +521,7 @@ pub const VERBS: &[VerbSpec] = &[
     verb(
         "study_walk",
         "study_walk <ticks>",
+        &[Value],
         "Advance the study level while walking forward",
         VerbArea::Study,
         ViewState,
@@ -463,6 +529,7 @@ pub const VERBS: &[VerbSpec] = &[
     verb(
         "study_reset",
         "study_reset",
+        &[],
         "Reset the study level",
         VerbArea::Study,
         ViewState,
@@ -470,6 +537,7 @@ pub const VERBS: &[VerbSpec] = &[
     verb(
         "study_cam",
         "study_cam [x_mm y_mm]",
+        &[Value],
         "Simulate machining the study part",
         VerbArea::Study,
         ViewState,
@@ -477,6 +545,7 @@ pub const VERBS: &[VerbSpec] = &[
     verb(
         "study_cam_hide",
         "study_cam_hide",
+        &[],
         "Return from CAM to the playable level",
         VerbArea::Study,
         ViewState,
@@ -484,6 +553,7 @@ pub const VERBS: &[VerbSpec] = &[
     verb(
         "study_cam_export",
         "study_cam_export [dir]",
+        &[Destination],
         "Export the CAM simulation files",
         VerbArea::Study,
         WriteOutput,
@@ -491,6 +561,7 @@ pub const VERBS: &[VerbSpec] = &[
     verb(
         "study_cam_verify",
         "study_cam_verify <dir>",
+        &[Source],
         "Check exported CAM files against the study",
         VerbArea::Study,
         ReadOnly,
@@ -498,6 +569,7 @@ pub const VERBS: &[VerbSpec] = &[
     verb(
         "study_link",
         "study_link <path>",
+        &[Source],
         "Open a live-linked profile",
         VerbArea::Study,
         MutateDocument,
@@ -505,6 +577,7 @@ pub const VERBS: &[VerbSpec] = &[
     verb(
         "study_link_reload",
         "study_link_reload",
+        &[],
         "Reload the linked profile",
         VerbArea::Study,
         MutateDocument,
@@ -512,6 +585,7 @@ pub const VERBS: &[VerbSpec] = &[
     verb(
         "study_link_query",
         "study_link_query",
+        &[],
         "Report the live link state",
         VerbArea::Study,
         ReadOnly,
@@ -519,6 +593,7 @@ pub const VERBS: &[VerbSpec] = &[
     verb(
         "study_link_close",
         "study_link_close",
+        &[],
         "Close the live link",
         VerbArea::Study,
         ViewState,
@@ -526,6 +601,7 @@ pub const VERBS: &[VerbSpec] = &[
     verb(
         "cad_new",
         "cad_new <flanged_bracket_brep|boss_flanged_plate|occt_filleted_bracket|occt_flanged_plate|occt_chamfered_block>",
+        &[Value],
         "Open a new CAD part sized by the CAD panel",
         VerbArea::Cad,
         MutateDocument,
@@ -533,6 +609,7 @@ pub const VERBS: &[VerbSpec] = &[
     verb(
         "cad_dimensions",
         "cad_dimensions",
+        &[],
         "List the named dimensions of the open part in millimetres",
         VerbArea::Cad,
         ReadOnly,
@@ -540,6 +617,7 @@ pub const VERBS: &[VerbSpec] = &[
     verb(
         "cad_edit",
         "cad_edit <dimension> <value_mm>",
+        &[Value, Value],
         "Set a named dimension of the open part",
         VerbArea::Cad,
         MutateDocument,
@@ -547,6 +625,7 @@ pub const VERBS: &[VerbSpec] = &[
     verb(
         "cad_undo",
         "cad_undo",
+        &[],
         "Undo the last edit of the open part",
         VerbArea::Cad,
         MutateDocument,
@@ -554,6 +633,7 @@ pub const VERBS: &[VerbSpec] = &[
     verb(
         "cad_redo",
         "cad_redo",
+        &[],
         "Redo the last undone edit of the open part",
         VerbArea::Cad,
         MutateDocument,
@@ -561,6 +641,7 @@ pub const VERBS: &[VerbSpec] = &[
     verb(
         "cad_close",
         "cad_close",
+        &[],
         "Close the open part, dropping unsaved edits",
         VerbArea::Cad,
         MutateDocument,
@@ -568,6 +649,7 @@ pub const VERBS: &[VerbSpec] = &[
     verb(
         "eda_route",
         "eda_route <vcc|gnd> <top|bottom>",
+        &[Value, Value],
         "Route a net on one copper layer",
         VerbArea::Eda,
         MutateDocument,
@@ -575,6 +657,7 @@ pub const VERBS: &[VerbSpec] = &[
     verb(
         "eda_layer",
         "eda_layer <top|bottom>",
+        &[Value],
         "Choose the editing layer",
         VerbArea::Eda,
         ViewState,
@@ -582,6 +665,7 @@ pub const VERBS: &[VerbSpec] = &[
     verb(
         "eda_toggle",
         "eda_toggle <x> <y>",
+        &[Value, Value],
         "Toggle one copper cell",
         VerbArea::Eda,
         MutateDocument,
@@ -589,6 +673,7 @@ pub const VERBS: &[VerbSpec] = &[
     verb(
         "eda_clear",
         "eda_clear",
+        &[],
         "Clear all copper traces",
         VerbArea::Eda,
         MutateDocument,
@@ -596,6 +681,7 @@ pub const VERBS: &[VerbSpec] = &[
     verb(
         "eda_drc",
         "eda_drc",
+        &[],
         "Run the board design-rule check",
         VerbArea::Eda,
         MutateDocument,
@@ -603,6 +689,7 @@ pub const VERBS: &[VerbSpec] = &[
     verb(
         "eda_save",
         "eda_save [path]",
+        &[Destination],
         "Save the board to a new file",
         VerbArea::Eda,
         WriteOutput,
@@ -610,6 +697,7 @@ pub const VERBS: &[VerbSpec] = &[
     verb(
         "eda_open",
         "eda_open [path]",
+        &[Source],
         "Open a board file",
         VerbArea::Eda,
         MutateDocument,
@@ -617,6 +705,7 @@ pub const VERBS: &[VerbSpec] = &[
     verb(
         "eda_export",
         "eda_export [dir]",
+        &[Destination],
         "Export the board review bundle",
         VerbArea::Eda,
         WriteOutput,
@@ -624,6 +713,7 @@ pub const VERBS: &[VerbSpec] = &[
     verb(
         "eda_verify",
         "eda_verify <dir>",
+        &[Source],
         "Check a review bundle against the board",
         VerbArea::Eda,
         ReadOnly,
@@ -631,6 +721,7 @@ pub const VERBS: &[VerbSpec] = &[
     verb(
         "eda_doc_new_reference",
         "eda_doc_new_reference",
+        &[],
         "Create the reference board document",
         VerbArea::Eda,
         MutateDocument,
@@ -638,6 +729,7 @@ pub const VERBS: &[VerbSpec] = &[
     verb(
         "eda_doc_new",
         "eda_doc_new <name> <width_mm> <height_mm>",
+        &[Value, Value, Value],
         "Create an empty board document",
         VerbArea::Eda,
         MutateDocument,
@@ -645,6 +737,7 @@ pub const VERBS: &[VerbSpec] = &[
     verb(
         "eda_doc_add_comp",
         "eda_doc_add_comp <refdes> <footprint> <value> <pin[:direction]>...",
+        &[Value, Value, Value, Value],
         "Add a component; directions are in, out, bidir, pwr_in, pwr_out and passive",
         VerbArea::Eda,
         MutateDocument,
@@ -652,6 +745,7 @@ pub const VERBS: &[VerbSpec] = &[
     verb(
         "eda_doc_add_net",
         "eda_doc_add_net <net> <pin_ref> <pin_ref>...",
+        &[Value, Value, Value],
         "Add a net joining pins written as refdes.pin",
         VerbArea::Eda,
         MutateDocument,
@@ -659,6 +753,7 @@ pub const VERBS: &[VerbSpec] = &[
     verb(
         "eda_doc_connect_pin",
         "eda_doc_connect_pin <net> <pin_ref>",
+        &[Value, Value],
         "Join one more pin, written as refdes.pin, to a net",
         VerbArea::Eda,
         MutateDocument,
@@ -666,6 +761,7 @@ pub const VERBS: &[VerbSpec] = &[
     verb(
         "eda_doc_place",
         "eda_doc_place <refdes> <x_mm> <y_mm> <rotation_deg> <top|bottom>",
+        &[Value, Value, Value, Value, Value],
         "Place a component on the board",
         VerbArea::Eda,
         MutateDocument,
@@ -673,6 +769,7 @@ pub const VERBS: &[VerbSpec] = &[
     verb(
         "eda_doc_move",
         "eda_doc_move <refdes> <x_mm> <y_mm>",
+        &[Value, Value, Value],
         "Move a placed component to a position",
         VerbArea::Eda,
         MutateDocument,
@@ -680,6 +777,7 @@ pub const VERBS: &[VerbSpec] = &[
     verb(
         "eda_doc_translate",
         "eda_doc_translate <refdes> <dx_mm> <dy_mm>",
+        &[Value, Value, Value],
         "Move a placed component by an offset",
         VerbArea::Eda,
         MutateDocument,
@@ -687,6 +785,7 @@ pub const VERBS: &[VerbSpec] = &[
     verb(
         "eda_doc_rotate",
         "eda_doc_rotate <refdes> <rotation_deg>",
+        &[Value, Value],
         "Turn a placed component to an angle",
         VerbArea::Eda,
         MutateDocument,
@@ -694,6 +793,7 @@ pub const VERBS: &[VerbSpec] = &[
     verb(
         "eda_doc_rotate_by",
         "eda_doc_rotate_by <refdes> <delta_deg>",
+        &[Value, Value],
         "Turn a placed component by an angle",
         VerbArea::Eda,
         MutateDocument,
@@ -701,6 +801,7 @@ pub const VERBS: &[VerbSpec] = &[
     verb(
         "eda_doc_keepout",
         "eda_doc_keepout <min_x> <min_y> <max_x> <max_y> [top|bottom|all]",
+        &[Value, Value, Value, Value, Value],
         "Add a keepout rectangle in millimetres",
         VerbArea::Eda,
         MutateDocument,
@@ -708,6 +809,7 @@ pub const VERBS: &[VerbSpec] = &[
     verb(
         "eda_doc_mounting_hole",
         "eda_doc_mounting_hole <x_mm> <y_mm> <drill_mm>",
+        &[Value, Value, Value],
         "Add a mounting hole",
         VerbArea::Eda,
         MutateDocument,
@@ -715,6 +817,7 @@ pub const VERBS: &[VerbSpec] = &[
     verb(
         "eda_doc_erc",
         "eda_doc_erc",
+        &[],
         "Run the electrical-rule check",
         VerbArea::Eda,
         MutateDocument,
@@ -722,6 +825,7 @@ pub const VERBS: &[VerbSpec] = &[
     verb(
         "eda_doc_route",
         "eda_doc_route",
+        &[],
         "Autoroute the board document",
         VerbArea::Eda,
         MutateDocument,
@@ -729,6 +833,7 @@ pub const VERBS: &[VerbSpec] = &[
     verb(
         "eda_doc_drc",
         "eda_doc_drc",
+        &[],
         "Run the design-rule check on the board document",
         VerbArea::Eda,
         MutateDocument,
@@ -736,6 +841,7 @@ pub const VERBS: &[VerbSpec] = &[
     verb(
         "eda_doc_clear",
         "eda_doc_clear",
+        &[],
         "Clear the board document's routing",
         VerbArea::Eda,
         MutateDocument,
@@ -743,6 +849,7 @@ pub const VERBS: &[VerbSpec] = &[
     verb(
         "eda_doc_save",
         "eda_doc_save <path>",
+        &[Destination],
         "Save the board document to a new file",
         VerbArea::Eda,
         WriteOutput,
@@ -750,6 +857,7 @@ pub const VERBS: &[VerbSpec] = &[
     verb(
         "eda_doc_open",
         "eda_doc_open <path>",
+        &[Source],
         "Open a board document",
         VerbArea::Eda,
         MutateDocument,
@@ -757,6 +865,7 @@ pub const VERBS: &[VerbSpec] = &[
     verb(
         "eda_doc_export",
         "eda_doc_export <dir>",
+        &[Destination],
         "Export the fabrication bundle",
         VerbArea::Eda,
         WriteOutput,
@@ -764,6 +873,7 @@ pub const VERBS: &[VerbSpec] = &[
     verb(
         "eda_doc_verify",
         "eda_doc_verify <dir>",
+        &[Source],
         "Verify a fabrication bundle",
         VerbArea::Eda,
         ReadOnly,
@@ -771,6 +881,7 @@ pub const VERBS: &[VerbSpec] = &[
     verb(
         "model_new",
         "model_new",
+        &[],
         "Create a building model",
         VerbArea::Model,
         MutateDocument,
@@ -778,6 +889,7 @@ pub const VERBS: &[VerbSpec] = &[
     verb(
         "model_open",
         "model_open [path]",
+        &[Source],
         "Open a model file",
         VerbArea::Model,
         MutateDocument,
@@ -785,6 +897,7 @@ pub const VERBS: &[VerbSpec] = &[
     verb(
         "model_save",
         "model_save [path]",
+        &[Destination],
         "Save the model",
         VerbArea::Model,
         WriteOutput,
@@ -792,6 +905,7 @@ pub const VERBS: &[VerbSpec] = &[
     verb(
         "model_show",
         "model_show",
+        &[],
         "Show the current model",
         VerbArea::Model,
         ViewState,
@@ -799,6 +913,7 @@ pub const VERBS: &[VerbSpec] = &[
     verb(
         "model_hide",
         "model_hide",
+        &[],
         "Hide the model and restore the terrain",
         VerbArea::Model,
         ViewState,
@@ -806,6 +921,7 @@ pub const VERBS: &[VerbSpec] = &[
     verb(
         "model_set",
         "model_set <width|floors> <value>",
+        &[Value, Value],
         "Set a building parameter",
         VerbArea::Model,
         MutateDocument,
@@ -813,6 +929,7 @@ pub const VERBS: &[VerbSpec] = &[
     verb(
         "model_subdivide",
         "model_subdivide <levels>",
+        &[Value],
         "Subdivide the model mesh",
         VerbArea::Model,
         MutateDocument,
@@ -820,6 +937,7 @@ pub const VERBS: &[VerbSpec] = &[
     verb(
         "model_dab",
         "model_dab <x> <y> <z> <radius> <strength> <pressure>",
+        &[Value, Value, Value, Value, Value, Value],
         "Apply one sculpt dab",
         VerbArea::Model,
         MutateDocument,
@@ -827,6 +945,7 @@ pub const VERBS: &[VerbSpec] = &[
     verb(
         "model_undo",
         "model_undo",
+        &[],
         "Undo the last model edit",
         VerbArea::Model,
         MutateDocument,
@@ -834,6 +953,7 @@ pub const VERBS: &[VerbSpec] = &[
     verb(
         "model_redo",
         "model_redo",
+        &[],
         "Redo the last undone model edit",
         VerbArea::Model,
         MutateDocument,
@@ -841,6 +961,7 @@ pub const VERBS: &[VerbSpec] = &[
     verb(
         "daw_open",
         "daw_open",
+        &[],
         "Open the DAW workspace",
         VerbArea::Daw,
         ViewState,
@@ -848,6 +969,7 @@ pub const VERBS: &[VerbSpec] = &[
     verb(
         "daw_close",
         "daw_close",
+        &[],
         "Close the DAW workspace",
         VerbArea::Daw,
         ViewState,
@@ -855,6 +977,7 @@ pub const VERBS: &[VerbSpec] = &[
     verb(
         "daw_add_take",
         "daw_add_take",
+        &[],
         "Add a demo audio take",
         VerbArea::Daw,
         MutateDocument,
@@ -862,6 +985,7 @@ pub const VERBS: &[VerbSpec] = &[
     verb(
         "daw_add_midi",
         "daw_add_midi",
+        &[],
         "Add a MIDI clip",
         VerbArea::Daw,
         MutateDocument,
@@ -869,6 +993,7 @@ pub const VERBS: &[VerbSpec] = &[
     verb(
         "daw_import",
         "daw_import <path>",
+        &[Source],
         "Import a WAV file at the song start, converted to 48 kHz",
         VerbArea::Daw,
         MutateDocument,
@@ -876,6 +1001,7 @@ pub const VERBS: &[VerbSpec] = &[
     verb(
         "daw_record",
         "daw_record",
+        &[],
         "Start recording from the default input, or stop and keep the take",
         VerbArea::Daw,
         External,
@@ -883,6 +1009,7 @@ pub const VERBS: &[VerbSpec] = &[
     verb(
         "daw_track_gain",
         "daw_track_gain <track> <gain>",
+        &[Value, Value],
         "Set a track's linear gain",
         VerbArea::Daw,
         MutateDocument,
@@ -890,6 +1017,7 @@ pub const VERBS: &[VerbSpec] = &[
     verb(
         "daw_track_mute",
         "daw_track_mute <track> <on|off>",
+        &[Value, Value],
         "Mute or unmute a track",
         VerbArea::Daw,
         MutateDocument,
@@ -897,6 +1025,7 @@ pub const VERBS: &[VerbSpec] = &[
     verb(
         "daw_scan_plugins",
         "daw_scan_plugins",
+        &[],
         "Discover installed CLAP plugins",
         VerbArea::Daw,
         External,
@@ -904,6 +1033,7 @@ pub const VERBS: &[VerbSpec] = &[
     verb(
         "daw_bounce",
         "daw_bounce",
+        &[],
         "Bounce the song and publish the master asset",
         VerbArea::Daw,
         MutateDocument,
@@ -911,6 +1041,7 @@ pub const VERBS: &[VerbSpec] = &[
     verb(
         "daw_export",
         "daw_export <dir>",
+        &[Destination],
         "Bounce the song and write its master and stem WAVs",
         VerbArea::Daw,
         WriteOutput,
@@ -918,6 +1049,7 @@ pub const VERBS: &[VerbSpec] = &[
     verb(
         "daw_play_offline",
         "daw_play_offline",
+        &[],
         "Render playback without an audio device",
         VerbArea::Daw,
         ViewState,
@@ -925,6 +1057,7 @@ pub const VERBS: &[VerbSpec] = &[
     verb(
         "daw_play_live",
         "daw_play_live",
+        &[],
         "Play through the audio device",
         VerbArea::Daw,
         External,
@@ -932,6 +1065,7 @@ pub const VERBS: &[VerbSpec] = &[
     verb(
         "daw_save",
         "daw_save <path>",
+        &[Destination],
         "Save the DAW song file",
         VerbArea::Daw,
         WriteOutput,
@@ -939,6 +1073,7 @@ pub const VERBS: &[VerbSpec] = &[
     verb(
         "daw_load",
         "daw_load <path>",
+        &[Source],
         "Load a DAW song file",
         VerbArea::Daw,
         MutateDocument,
@@ -946,6 +1081,7 @@ pub const VERBS: &[VerbSpec] = &[
     verb(
         "daw_undo",
         "daw_undo",
+        &[],
         "Undo the last take, clip or strip edit of the song",
         VerbArea::Daw,
         MutateDocument,
@@ -953,6 +1089,7 @@ pub const VERBS: &[VerbSpec] = &[
     verb(
         "daw_redo",
         "daw_redo",
+        &[],
         "Redo the last undone edit of the song",
         VerbArea::Daw,
         MutateDocument,
@@ -960,6 +1097,7 @@ pub const VERBS: &[VerbSpec] = &[
     verb(
         "asset_gen_config",
         "asset_gen_config <path>",
+        &[Source],
         "Load generation providers from a config file",
         VerbArea::AssetGen,
         MutateDocument,
@@ -967,6 +1105,7 @@ pub const VERBS: &[VerbSpec] = &[
     verb(
         "asset_gen_profiles_load",
         "asset_gen_profiles_load [path]",
+        &[Source],
         "Load provider profiles",
         VerbArea::AssetGen,
         MutateDocument,
@@ -974,6 +1113,7 @@ pub const VERBS: &[VerbSpec] = &[
     verb(
         "asset_gen_profiles_save",
         "asset_gen_profiles_save [path]",
+        &[Destination],
         "Save provider profiles",
         VerbArea::AssetGen,
         WriteOutput,
@@ -981,6 +1121,7 @@ pub const VERBS: &[VerbSpec] = &[
     verb(
         "asset_gen_provider",
         "asset_gen_provider <id>",
+        &[Value],
         "Select the active provider",
         VerbArea::AssetGen,
         MutateDocument,
@@ -988,6 +1129,7 @@ pub const VERBS: &[VerbSpec] = &[
     verb(
         "asset_gen_generate",
         "asset_gen_generate <width> <height> <seed> <prompt...>",
+        &[Value, Value, Value, Value],
         "Submit an image generation job",
         VerbArea::AssetGen,
         External,
@@ -995,6 +1137,7 @@ pub const VERBS: &[VerbSpec] = &[
     verb(
         "asset_gen_to_3d",
         "asset_gen_to_3d <job> [glb|obj]",
+        &[Value, Value],
         "Submit an image-to-3D job",
         VerbArea::AssetGen,
         External,
@@ -1002,6 +1145,7 @@ pub const VERBS: &[VerbSpec] = &[
     verb(
         "asset_gen_poll",
         "asset_gen_poll",
+        &[],
         "Poll generation jobs",
         VerbArea::AssetGen,
         External,
@@ -1009,6 +1153,7 @@ pub const VERBS: &[VerbSpec] = &[
     verb(
         "asset_gen_import",
         "asset_gen_import <job> <index> <target>",
+        &[Value, Value, Value],
         "Import a generated artifact",
         VerbArea::AssetGen,
         MutateDocument,
@@ -1016,6 +1161,7 @@ pub const VERBS: &[VerbSpec] = &[
     verb(
         "asset_gen_import_saved",
         "asset_gen_import_saved <root> <result> <index> <target>",
+        &[Source, Source, Value, Value],
         "Import an artifact from a saved result",
         VerbArea::AssetGen,
         MutateDocument,
@@ -1023,6 +1169,7 @@ pub const VERBS: &[VerbSpec] = &[
     verb(
         "asset_gen_apply_material",
         "asset_gen_apply_material <uri> [slot]",
+        &[Value, Value],
         "Apply a generated texture to the material",
         VerbArea::AssetGen,
         MutateDocument,
@@ -1030,6 +1177,7 @@ pub const VERBS: &[VerbSpec] = &[
     verb(
         "asset_gen_apply_scene",
         "asset_gen_apply_scene <uri>",
+        &[Value],
         "Place a generated mesh in the scene",
         VerbArea::AssetGen,
         MutateDocument,
@@ -1037,6 +1185,7 @@ pub const VERBS: &[VerbSpec] = &[
     verb(
         "graph_library_dir",
         "graph_library_dir <dir>",
+        &[ReadWrite],
         "Set the material library folder",
         VerbArea::MaterialGraph,
         ViewState,
@@ -1044,6 +1193,7 @@ pub const VERBS: &[VerbSpec] = &[
     verb(
         "graph_new",
         "graph_new [kind=math]",
+        &[Value],
         "Start a material graph draft, or a math graph",
         VerbArea::MaterialGraph,
         MutateDocument,
@@ -1051,6 +1201,7 @@ pub const VERBS: &[VerbSpec] = &[
     verb(
         "graph_kinds",
         "graph_kinds",
+        &[],
         "List the registered graph kinds",
         VerbArea::MaterialGraph,
         ReadOnly,
@@ -1058,6 +1209,7 @@ pub const VERBS: &[VerbSpec] = &[
     verb(
         "graph_add",
         "graph_add <type> <x> <y> [params...]",
+        &[Value, Value, Value, Value],
         "Add a node to the draft",
         VerbArea::MaterialGraph,
         MutateDocument,
@@ -1065,6 +1217,7 @@ pub const VERBS: &[VerbSpec] = &[
     verb(
         "graph_remove",
         "graph_remove <node>",
+        &[Value],
         "Remove a node from the draft",
         VerbArea::MaterialGraph,
         MutateDocument,
@@ -1072,6 +1225,7 @@ pub const VERBS: &[VerbSpec] = &[
     verb(
         "graph_connect",
         "graph_connect <from> [from_port] <to> <to_port>",
+        &[Value, Value, Value, Value],
         "Connect two nodes",
         VerbArea::MaterialGraph,
         MutateDocument,
@@ -1079,6 +1233,7 @@ pub const VERBS: &[VerbSpec] = &[
     verb(
         "graph_rewire",
         "graph_rewire <from> [from_port] <to> <to_port>",
+        &[Value, Value, Value, Value],
         "Replace the connection into a port",
         VerbArea::MaterialGraph,
         MutateDocument,
@@ -1086,6 +1241,7 @@ pub const VERBS: &[VerbSpec] = &[
     verb(
         "graph_disconnect",
         "graph_disconnect <to> <port>",
+        &[Value, Value],
         "Disconnect a draft input port",
         VerbArea::MaterialGraph,
         MutateDocument,
@@ -1093,6 +1249,7 @@ pub const VERBS: &[VerbSpec] = &[
     verb(
         "graph_set",
         "graph_set <node> <value|factor|level> <number>",
+        &[Value, Value, Value],
         "Set a node parameter",
         VerbArea::MaterialGraph,
         MutateDocument,
@@ -1100,6 +1257,7 @@ pub const VERBS: &[VerbSpec] = &[
     verb(
         "graph_ports",
         "graph_ports <node>",
+        &[Value],
         "List a node's ports",
         VerbArea::MaterialGraph,
         ReadOnly,
@@ -1107,6 +1265,7 @@ pub const VERBS: &[VerbSpec] = &[
     verb(
         "graph_assign",
         "graph_assign <output_node> <solid_node>",
+        &[Value, Value],
         "Assign the draft as the live material",
         VerbArea::MaterialGraph,
         MutateDocument,
@@ -1114,6 +1273,7 @@ pub const VERBS: &[VerbSpec] = &[
     verb(
         "graph_abort",
         "graph_abort",
+        &[],
         "Discard the graph draft",
         VerbArea::MaterialGraph,
         MutateDocument,
@@ -1121,6 +1281,7 @@ pub const VERBS: &[VerbSpec] = &[
     verb(
         "graph_undo",
         "graph_undo",
+        &[],
         "Undo the last graph edit",
         VerbArea::MaterialGraph,
         MutateDocument,
@@ -1128,6 +1289,7 @@ pub const VERBS: &[VerbSpec] = &[
     verb(
         "graph_redo",
         "graph_redo",
+        &[],
         "Redo the last undone graph edit",
         VerbArea::MaterialGraph,
         MutateDocument,
@@ -1135,6 +1297,7 @@ pub const VERBS: &[VerbSpec] = &[
     verb(
         "graph_list",
         "graph_list",
+        &[],
         "List saved material graphs",
         VerbArea::MaterialGraph,
         ReadOnly,
@@ -1142,6 +1305,7 @@ pub const VERBS: &[VerbSpec] = &[
     verb(
         "graph_load",
         "graph_load <name>",
+        &[Value],
         "Load a saved graph as the draft",
         VerbArea::MaterialGraph,
         MutateDocument,
@@ -1149,6 +1313,7 @@ pub const VERBS: &[VerbSpec] = &[
     verb(
         "graph_save",
         "graph_save <name>",
+        &[Value],
         "Save the graph to the library",
         VerbArea::MaterialGraph,
         WriteOutput,
@@ -1156,6 +1321,7 @@ pub const VERBS: &[VerbSpec] = &[
     verb(
         "graph_reload",
         "graph_reload",
+        &[],
         "Reload linked material groups",
         VerbArea::MaterialGraph,
         MutateDocument,
@@ -1163,6 +1329,7 @@ pub const VERBS: &[VerbSpec] = &[
     verb(
         "graph_group_list",
         "graph_group_list",
+        &[],
         "List saved node groups",
         VerbArea::MaterialGraph,
         ReadOnly,
@@ -1170,6 +1337,7 @@ pub const VERBS: &[VerbSpec] = &[
     verb(
         "graph_group_load",
         "graph_group_load <name>",
+        &[Value],
         "Load a node group as the draft",
         VerbArea::MaterialGraph,
         MutateDocument,
@@ -1177,6 +1345,7 @@ pub const VERBS: &[VerbSpec] = &[
     verb(
         "graph_group_save",
         "graph_group_save <name> [node...]",
+        &[Value, Value],
         "Save nodes as a group",
         VerbArea::MaterialGraph,
         WriteOutput,
@@ -1184,6 +1353,7 @@ pub const VERBS: &[VerbSpec] = &[
     verb(
         "graph_group_insert",
         "graph_group_insert <name> [x y]",
+        &[Value, Value],
         "Insert a linked group",
         VerbArea::MaterialGraph,
         MutateDocument,
@@ -1191,6 +1361,7 @@ pub const VERBS: &[VerbSpec] = &[
     verb(
         "graph_group_unlink",
         "graph_group_unlink <node>",
+        &[Value],
         "Replace a linked group with its nodes",
         VerbArea::MaterialGraph,
         MutateDocument,
@@ -1198,6 +1369,7 @@ pub const VERBS: &[VerbSpec] = &[
     verb(
         "graph_slot_save_linked",
         "graph_slot_save_linked <slot> [node...]",
+        &[Value, Value],
         "Save nodes to a linked material slot",
         VerbArea::MaterialGraph,
         WriteOutput,
@@ -1205,6 +1377,7 @@ pub const VERBS: &[VerbSpec] = &[
     verb(
         "graph_slot_insert_linked",
         "graph_slot_insert_linked <slot> [x y]",
+        &[Value, Value],
         "Insert a linked material slot",
         VerbArea::MaterialGraph,
         MutateDocument,
@@ -1212,6 +1385,7 @@ pub const VERBS: &[VerbSpec] = &[
     verb(
         "graph_linked_scan",
         "graph_linked_scan",
+        &[],
         "Record the linked instances",
         VerbArea::MaterialGraph,
         ViewState,
@@ -1219,6 +1393,7 @@ pub const VERBS: &[VerbSpec] = &[
     verb(
         "graph_linked_stale",
         "graph_linked_stale",
+        &[],
         "Report stale linked instances",
         VerbArea::MaterialGraph,
         ReadOnly,
@@ -1226,6 +1401,7 @@ pub const VERBS: &[VerbSpec] = &[
     verb(
         "math_graph_new",
         "math_graph_new",
+        &[],
         "Start a math graph",
         VerbArea::MathGraph,
         MutateDocument,
@@ -1233,6 +1409,7 @@ pub const VERBS: &[VerbSpec] = &[
     verb(
         "math_graph_open",
         "math_graph_open",
+        &[],
         "Open the project's math graph",
         VerbArea::MathGraph,
         MutateDocument,
@@ -1240,6 +1417,7 @@ pub const VERBS: &[VerbSpec] = &[
     verb(
         "math_graph_close",
         "math_graph_close",
+        &[],
         "Close the math graph",
         VerbArea::MathGraph,
         ViewState,
@@ -1247,6 +1425,7 @@ pub const VERBS: &[VerbSpec] = &[
     verb(
         "math_graph_add",
         "math_graph_add <kind> [number...]",
+        &[Value, Value],
         "Add a math node",
         VerbArea::MathGraph,
         MutateDocument,
@@ -1254,6 +1433,7 @@ pub const VERBS: &[VerbSpec] = &[
     verb(
         "math_graph_connect",
         "math_graph_connect <from> <to> <port>",
+        &[Value, Value, Value],
         "Connect two math nodes",
         VerbArea::MathGraph,
         MutateDocument,
@@ -1261,6 +1441,7 @@ pub const VERBS: &[VerbSpec] = &[
     verb(
         "math_graph_set",
         "math_graph_set <node> <param> <number>",
+        &[Value, Value, Value],
         "Set a math node parameter",
         VerbArea::MathGraph,
         MutateDocument,
@@ -1268,6 +1449,7 @@ pub const VERBS: &[VerbSpec] = &[
     verb(
         "math_graph_export",
         "math_graph_export <name> <node>",
+        &[Value, Value],
         "Name a node as a graph output",
         VerbArea::MathGraph,
         MutateDocument,
@@ -1275,6 +1457,7 @@ pub const VERBS: &[VerbSpec] = &[
     verb(
         "math_graph_eval",
         "math_graph_eval",
+        &[],
         "Evaluate the math graph",
         VerbArea::MathGraph,
         ReadOnly,
@@ -1282,6 +1465,7 @@ pub const VERBS: &[VerbSpec] = &[
     verb(
         "math_graph_save",
         "math_graph_save",
+        &[],
         "Store the math graph in the project",
         VerbArea::MathGraph,
         MutateDocument,
@@ -1289,6 +1473,7 @@ pub const VERBS: &[VerbSpec] = &[
     verb(
         "image_import",
         "image_import <path>",
+        &[Source],
         "Import a PNG, JPEG or OpenEXR picture as a new layer",
         VerbArea::Image,
         MutateDocument,
@@ -1296,6 +1481,7 @@ pub const VERBS: &[VerbSpec] = &[
     verb(
         "image_import_undo",
         "image_import_undo",
+        &[],
         "Remove the last imported picture",
         VerbArea::Image,
         MutateDocument,
@@ -1303,6 +1489,7 @@ pub const VERBS: &[VerbSpec] = &[
     verb(
         "media_footage",
         "media_footage",
+        &[],
         "List the media clips and the files they play",
         VerbArea::Media,
         ReadOnly,
@@ -1310,6 +1497,7 @@ pub const VERBS: &[VerbSpec] = &[
     verb(
         "media_bind",
         "media_bind <clip_id> <path>",
+        &[Value, Source],
         "Play a video or audio file in a media clip",
         VerbArea::Media,
         MutateDocument,
@@ -1317,20 +1505,16 @@ pub const VERBS: &[VerbSpec] = &[
     verb(
         "media_unbind",
         "media_unbind <clip_id>",
+        &[Value],
         "Return a media clip to its generated content",
         VerbArea::Media,
         MutateDocument,
     ),
-    verb(
-        "media_deliver",
-        "media_deliver <out.mp4|out.mov> [start_frame end_frame]",
-        "Render the media timeline to a delivery file",
-        VerbArea::Media,
-        WriteOutput,
-    ),
+    delivery::MEDIA_DELIVER,
     verb(
         "cad_sketch_cam",
         "cad_sketch_cam <name> <w_mm> <h_mm> <t_mm>",
+        &[Value, Value, Value, Value],
         "Run the sketch-to-CAM pipeline",
         VerbArea::Iw5Bridge,
         MutateDocument,
@@ -1338,6 +1522,7 @@ pub const VERBS: &[VerbSpec] = &[
     verb(
         "dcc_character_bundle",
         "dcc_character_bundle <name> [frames]",
+        &[Value, Value],
         "Build a rigged character bundle",
         VerbArea::Iw5Bridge,
         MutateDocument,
@@ -1345,6 +1530,7 @@ pub const VERBS: &[VerbSpec] = &[
     verb(
         "sim_field_study",
         "sim_field_study <name> <cfd|thermal>",
+        &[Value, Value],
         "Run a field simulation study",
         VerbArea::Iw5Bridge,
         MutateDocument,
@@ -1352,6 +1538,7 @@ pub const VERBS: &[VerbSpec] = &[
     verb(
         "physics_sandbox",
         "physics_sandbox <name> [steps]",
+        &[Value, Value],
         "Run a coupled physics sandbox",
         VerbArea::Iw5Bridge,
         MutateDocument,
@@ -1359,6 +1546,7 @@ pub const VERBS: &[VerbSpec] = &[
     verb(
         "lookdev_turntable",
         "lookdev_turntable <name> [angles]",
+        &[Value, Value],
         "Render a lookdev turntable",
         VerbArea::Iw5Bridge,
         MutateDocument,
@@ -1366,6 +1554,7 @@ pub const VERBS: &[VerbSpec] = &[
     verb(
         "dev_intel_snapshot",
         "dev_intel_snapshot <name> [symbol...]",
+        &[Value, Value],
         "Snapshot project code and bridge timings",
         VerbArea::Iw5Bridge,
         MutateDocument,
@@ -1373,6 +1562,7 @@ pub const VERBS: &[VerbSpec] = &[
     verb(
         "media_mograph",
         "media_mograph <name> <title...>",
+        &[Value, Value],
         "Render a motion-graphics title sequence",
         VerbArea::Iw5Bridge,
         MutateDocument,
@@ -1380,6 +1570,7 @@ pub const VERBS: &[VerbSpec] = &[
     verb(
         "audio_game_cues",
         "audio_game_cues <name> [target_lufs]",
+        &[Value, Value],
         "Build game audio cues",
         VerbArea::Iw6Bridge,
         WriteOutput,
@@ -1387,6 +1578,7 @@ pub const VERBS: &[VerbSpec] = &[
     verb(
         "geo_terrain",
         "geo_terrain <name> [cells]",
+        &[Value, Value],
         "Build game terrain from geo data",
         VerbArea::Iw6Bridge,
         WriteOutput,
@@ -1394,6 +1586,7 @@ pub const VERBS: &[VerbSpec] = &[
     verb(
         "eda_thermal",
         "eda_thermal <name> [u1_power_w]",
+        &[Value, Value],
         "Run the board-to-CAD thermal study",
         VerbArea::Iw6Bridge,
         WriteOutput,
@@ -1401,6 +1594,7 @@ pub const VERBS: &[VerbSpec] = &[
     verb(
         "dcc_game_bundle",
         "dcc_game_bundle <name> [ticks]",
+        &[Value, Value],
         "Build a game bundle from a character",
         VerbArea::Iw6Bridge,
         WriteOutput,
@@ -1408,6 +1602,7 @@ pub const VERBS: &[VerbSpec] = &[
     verb(
         "texture_pbr_bake",
         "texture_pbr_bake <name> [size]",
+        &[Value, Value],
         "Bake a PBR texture set",
         VerbArea::Iw6Bridge,
         WriteOutput,
@@ -1415,6 +1610,7 @@ pub const VERBS: &[VerbSpec] = &[
     verb(
         "cad_assembly_bom",
         "cad_assembly_bom <name> [shaft_length_mm]",
+        &[Value, Value],
         "Build a CAD assembly and its bill of materials",
         VerbArea::Iw6Bridge,
         WriteOutput,
@@ -1422,6 +1618,7 @@ pub const VERBS: &[VerbSpec] = &[
     verb(
         "sim_control_study",
         "sim_control_study <name> <kp> <ki> <kd>",
+        &[Value, Value, Value, Value],
         "Run a PID control study",
         VerbArea::Iw6Bridge,
         WriteOutput,
@@ -1429,6 +1626,7 @@ pub const VERBS: &[VerbSpec] = &[
     verb(
         "dev_asset_lineage",
         "dev_asset_lineage <name>",
+        &[Value],
         "Report asset lineage",
         VerbArea::Iw6Bridge,
         WriteOutput,
@@ -1436,6 +1634,7 @@ pub const VERBS: &[VerbSpec] = &[
     verb(
         "dev_asset_bundle_export",
         "dev_asset_bundle_export <bundle_id> [artifact...]",
+        &[Value, Value],
         "Export a portable asset bundle",
         VerbArea::Iw6Bridge,
         WriteOutput,
@@ -1443,6 +1642,7 @@ pub const VERBS: &[VerbSpec] = &[
     verb(
         "dev_asset_bundle_import",
         "dev_asset_bundle_import <bundle_id>",
+        &[Value],
         "Verify and import an asset bundle",
         VerbArea::Iw6Bridge,
         WriteOutput,
@@ -1450,6 +1650,7 @@ pub const VERBS: &[VerbSpec] = &[
     verb(
         "media_nle_delivery",
         "media_nle_delivery <name> [target_lufs]",
+        &[Value, Value],
         "Produce an edited media delivery",
         VerbArea::Iw7Bridge,
         WriteOutput,
@@ -1457,6 +1658,7 @@ pub const VERBS: &[VerbSpec] = &[
     verb(
         "cad_fem_study",
         "cad_fem_study <name> [tip_force_n]",
+        &[Value, Value],
         "Run a CAD-to-FEM study",
         VerbArea::Iw7Bridge,
         WriteOutput,
@@ -1464,6 +1666,7 @@ pub const VERBS: &[VerbSpec] = &[
     verb(
         "dcc_lod_chain",
         "dcc_lod_chain <name> [subdivision_level]",
+        &[Value, Value],
         "Build a level-of-detail chain",
         VerbArea::Iw7Bridge,
         WriteOutput,
@@ -1471,6 +1674,7 @@ pub const VERBS: &[VerbSpec] = &[
     verb(
         "sim_matrix_sweep",
         "sim_matrix_sweep <name> [steps]",
+        &[Value, Value],
         "Run a convergence parameter sweep",
         VerbArea::Iw7Bridge,
         WriteOutput,
@@ -1478,6 +1682,7 @@ pub const VERBS: &[VerbSpec] = &[
     verb(
         "sim_crash_telemetry",
         "sim_crash_telemetry <name> [speed_mps]",
+        &[Value, Value],
         "Simulate a crash and record telemetry",
         VerbArea::Iw7Bridge,
         WriteOutput,
@@ -1485,6 +1690,7 @@ pub const VERBS: &[VerbSpec] = &[
     verb(
         "image_color_sheet",
         "image_color_sheet <name> [exposure_stops]",
+        &[Value, Value],
         "Render a color reference sheet",
         VerbArea::Iw7Bridge,
         WriteOutput,
@@ -1492,6 +1698,7 @@ pub const VERBS: &[VerbSpec] = &[
     verb(
         "audio_spectral",
         "audio_spectral <name> [pre_gain_db]",
+        &[Value, Value],
         "Analyze an audio spectrum",
         VerbArea::Iw7Bridge,
         WriteOutput,
@@ -1499,6 +1706,7 @@ pub const VERBS: &[VerbSpec] = &[
     verb(
         "dev_diagnostics",
         "dev_diagnostics <name>",
+        &[Value],
         "Run diagnostics on project sources",
         VerbArea::Iw7Bridge,
         WriteOutput,
@@ -1507,6 +1715,7 @@ pub const VERBS: &[VerbSpec] = &[
         verb(
             "destruction_fracture_bridge",
             "destruction_fracture_bridge <name> [impactor_speed_mps]",
+            &[Value, Value],
             "Simulate fracture from an impact",
             VerbArea::Iw8Bridge,
             WriteOutput,
@@ -1517,6 +1726,7 @@ pub const VERBS: &[VerbSpec] = &[
         verb(
             "fluid_sim_bridge",
             "fluid_sim_bridge <name> [smoke|fire|flip|sph]",
+            &[Value, Value],
             "Run a fluid simulation",
             VerbArea::Iw8Bridge,
             WriteOutput,
@@ -1527,6 +1737,7 @@ pub const VERBS: &[VerbSpec] = &[
         verb(
             "adaptive_render_bridge",
             "adaptive_render_bridge <name> [triangle_budget]",
+            &[Value, Value],
             "Render with an adaptive triangle budget",
             VerbArea::Iw8Bridge,
             WriteOutput,
@@ -1537,6 +1748,7 @@ pub const VERBS: &[VerbSpec] = &[
         verb(
             "crash_race_bridge",
             "crash_race_bridge <name> [laps]",
+            &[Value, Value],
             "Run a race with crash damage",
             VerbArea::Iw8Bridge,
             WriteOutput,
@@ -1547,6 +1759,7 @@ pub const VERBS: &[VerbSpec] = &[
         verb(
             "crash_io_bridge",
             "crash_io_bridge <name> [steps]",
+            &[Value, Value],
             "Round-trip a crash simulation through its file formats",
             VerbArea::Iw8Bridge,
             WriteOutput,
@@ -1557,6 +1770,7 @@ pub const VERBS: &[VerbSpec] = &[
         verb(
             "sculpt_path_tracer_bridge",
             "sculpt_path_tracer_bridge <name> [angles]",
+            &[Value, Value],
             "Path-trace a sculpt turntable",
             VerbArea::Iw8Bridge,
             WriteOutput,
@@ -1567,6 +1781,7 @@ pub const VERBS: &[VerbSpec] = &[
         verb(
             "gis_cam_bridge",
             "gis_cam_bridge <name> [vertical_exaggeration]",
+            &[Value, Value],
             "Machine a terrain relief",
             VerbArea::Iw8Bridge,
             WriteOutput,
@@ -1577,6 +1792,7 @@ pub const VERBS: &[VerbSpec] = &[
         verb(
             "daw_mixdown_bridge",
             "daw_mixdown_bridge <name> [target_lufs]",
+            &[Value, Value],
             "Mix down and master stems",
             VerbArea::Iw8Bridge,
             WriteOutput,
@@ -1586,6 +1802,7 @@ pub const VERBS: &[VerbSpec] = &[
     verb(
         "workflow_run",
         "workflow_run <manifest.json>",
+        &[Source],
         "Run a workflow manifest",
         VerbArea::Workflow,
         RunWorkflow,
@@ -1593,6 +1810,7 @@ pub const VERBS: &[VerbSpec] = &[
     verb(
         "workflow_run_cached",
         "workflow_run_cached <manifest.json> <journal.json>",
+        &[Source, ReadWrite],
         "Run a workflow with a resumable step cache",
         VerbArea::Workflow,
         RunWorkflow,
@@ -1600,6 +1818,7 @@ pub const VERBS: &[VerbSpec] = &[
     verb(
         "workflow_diff",
         "workflow_diff [name] <before.json> <after.json>",
+        &[Value, Source, Source],
         "Compare two workflow runs; with a name, write a graded diff",
         VerbArea::Workflow,
         WriteOutput,
@@ -1607,6 +1826,7 @@ pub const VERBS: &[VerbSpec] = &[
     verb(
         "workflow_inspect",
         "workflow_inspect <manifest.json>",
+        &[Source],
         "Validate a manifest and show its plan",
         VerbArea::Workflow,
         ReadOnly,
@@ -1614,6 +1834,7 @@ pub const VERBS: &[VerbSpec] = &[
     verb(
         "workflow_schedule",
         "workflow_schedule <schedule.json>",
+        &[Source],
         "Run a parameter-matrix schedule",
         VerbArea::Workflow,
         RunWorkflow,
@@ -1621,6 +1842,7 @@ pub const VERBS: &[VerbSpec] = &[
     verb(
         "workflow_report",
         "workflow_report <name> <manifest.json> [journal.json]",
+        &[Value, Source, OptionalSource],
         "Export a workflow execution report",
         VerbArea::Workflow,
         WriteOutput,
@@ -1628,6 +1850,7 @@ pub const VERBS: &[VerbSpec] = &[
     verb(
         "workflow_catalog",
         "workflow_catalog <name> [recipe_id]",
+        &[Value, Value],
         "Export the capability catalog and optionally a recipe",
         VerbArea::Workflow,
         WriteOutput,
@@ -1635,6 +1858,7 @@ pub const VERBS: &[VerbSpec] = &[
     verb(
         "eda_live_thermal",
         "eda_live_thermal <name> <refdes=watts:height_mm|@net=amps>...",
+        &[Value, Value],
         "Run the thermal study on the open board",
         VerbArea::Live,
         WriteOutput,
@@ -1642,6 +1866,7 @@ pub const VERBS: &[VerbSpec] = &[
     verb(
         "geo_live_terrain",
         "geo_live_terrain <name> [dem.tif]",
+        &[Value, OptionalSource],
         "Build game terrain from the imported terrain or a GeoTIFF",
         VerbArea::Live,
         WriteOutput,
@@ -1649,6 +1874,7 @@ pub const VERBS: &[VerbSpec] = &[
     verb(
         "dcc_live_bundle",
         "dcc_live_bundle <name> [ticks]",
+        &[Value, Value],
         "Build a game bundle from the open level",
         VerbArea::Live,
         WriteOutput,
@@ -1656,6 +1882,7 @@ pub const VERBS: &[VerbSpec] = &[
     verb(
         "daw_live_mixdown",
         "daw_live_mixdown <name> [target_lufs]",
+        &[Value, Value],
         "Mix down the open DAW song",
         VerbArea::Live,
         WriteOutput,
@@ -1663,6 +1890,7 @@ pub const VERBS: &[VerbSpec] = &[
     verb(
         "image_live_pbr",
         "image_live_pbr <name> [layer=channel]...",
+        &[Value, Value],
         "Bake the painted layers to PBR maps",
         VerbArea::Live,
         WriteOutput,
@@ -1670,6 +1898,7 @@ pub const VERBS: &[VerbSpec] = &[
     verb(
         "media_live_delivery",
         "media_live_delivery <name> [target_lufs]",
+        &[Value, Value],
         "Deliver the media timeline",
         VerbArea::Live,
         WriteOutput,
@@ -1677,6 +1906,7 @@ pub const VERBS: &[VerbSpec] = &[
     verb(
         "dcc_live_lod",
         "dcc_live_lod <name> [ratio]...",
+        &[Value, Value],
         "Build an LOD chain from the open model",
         VerbArea::Live,
         WriteOutput,
@@ -1684,6 +1914,7 @@ pub const VERBS: &[VerbSpec] = &[
     verb(
         "cad_live_fem",
         "cad_live_fem <name> <material> <fix=side|side=fx:fy:fz|cells=n>...",
+        &[Value, Value, Value],
         "Run a FEM study on the open CAD part",
         VerbArea::Live,
         WriteOutput,
@@ -1691,6 +1922,7 @@ pub const VERBS: &[VerbSpec] = &[
     verb(
         "sim_live_case",
         "sim_live_case <name> [check_mesh]",
+        &[Value, Value],
         "Solve the open Sim beam, optionally on a finer mesh too",
         VerbArea::Live,
         WriteOutput,
@@ -1698,6 +1930,7 @@ pub const VERBS: &[VerbSpec] = &[
     verb(
         "sim_live_msh",
         "sim_live_msh <name> <mesh.msh> <steel|aluminum|titanium> <unit=m|unit=mm|fix=side|side=fx:fy:fz>...",
+        &[Value, Source, Value, Value],
         "Run an elastic study on a Gmsh tetrahedral mesh",
         VerbArea::Live,
         WriteOutput,
@@ -1705,6 +1938,7 @@ pub const VERBS: &[VerbSpec] = &[
     verb(
         "viewport_mesh",
         "viewport_mesh <mesh.obj|mesh.glb>",
+        &[Source],
         "Import a mesh and show it in the 3D viewport",
         VerbArea::Viewport,
         MutateDocument,
@@ -1712,6 +1946,7 @@ pub const VERBS: &[VerbSpec] = &[
     verb(
         "viewport_path_trace",
         "viewport_path_trace <on|off>",
+        &[Value],
         "Path trace the project's mesh, hero or model, or return to the preview",
         VerbArea::Viewport,
         ViewState,
@@ -1719,6 +1954,7 @@ pub const VERBS: &[VerbSpec] = &[
     verb(
         "viewport_env",
         "viewport_env <sky.exr>",
+        &[Source],
         "Light the path traced viewport with a captured panorama",
         VerbArea::Viewport,
         ViewState,
@@ -1726,6 +1962,7 @@ pub const VERBS: &[VerbSpec] = &[
     verb(
         "viewport_env_clear",
         "viewport_env_clear",
+        &[],
         "Return to the default studio lighting",
         VerbArea::Viewport,
         ViewState,
@@ -1733,6 +1970,7 @@ pub const VERBS: &[VerbSpec] = &[
     verb(
         "viewport_material",
         "viewport_material <image|lookdev|default>",
+        &[Value],
         "Path trace the scene with the painted layers or the stage's lookdev material",
         VerbArea::Viewport,
         ViewState,
