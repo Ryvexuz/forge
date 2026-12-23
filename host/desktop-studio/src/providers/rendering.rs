@@ -4,24 +4,27 @@ use std::collections::BTreeMap;
 
 use agent_api::{
     AgentError, AgentSession, CapabilityContract, CapabilityOutcome, CapabilityProvider,
-    ContractParameter, OutputFieldSpec, OutputShapeSpec, PolicyBudget, ProviderRegistry,
-    ValidatedParams,
+    ConfiguredMaterial, ContractParameter, LightKind, OutputFieldSpec, OutputShapeSpec,
+    PolicyBudget, ProviderRegistry, ValidatedParams, headless::check_render_target,
 };
 use asset_db::{AssetKind, sha256_hex};
-use gpu::compute_rt::{
-    GpuRtMaterial, GpuRtTriangle, INVALID_ID, MAT_DIFFUSE, RtCamera, RtEnvironment,
-    RtRenderOptions, RtRenderParams, RtScene,
+use foundation::quat::DQuat;
+use gpu::rt_types::{
+    GpuAddressMode, GpuRtMaterial, GpuTextureDesc, GpuTextureFilter, GpuTextureFormat, INVALID_ID,
+    MAT_DIFFUSE, MAT_METALLIC_ROUGHNESS, RtCamera, RtEnvironment, RtRenderOptions, RtRenderParams,
+    RtScene,
 };
 use mediaio::denoise::{
     AovBuffer, DenoiseInput, DenoiserBackendKind, DenoiserSelector, DenoiserWorkload,
     ImageDenoiser, JointATrousDenoiser, OidnConfig, OidnDenoiser, OidnDevicePreference,
 };
+use mediaio::{limits::DecodeLimits, png::decode_png_raw, visual_eval::srgb_to_linear};
 use path_tracer::bvh::{Bvh, Triangle};
 use path_tracer::cpu_rt::cpu_trace_with_accel;
 use path_tracer::embree_rt::{CpuRtBackend, build_cpu_rt_accel};
 use path_tracer::integrator::{RenderParams, render_candidate};
 use path_tracer::material::PbrMaterial;
-use path_tracer::math::Vec3 as PtVec3;
+use path_tracer::math::{Vec3 as PtVec3, Vec3Ext};
 use path_tracer::scene::{Camera, DirectionalLight, Scene as PtScene};
 
 use super::contract_from_registry;
@@ -83,7 +86,7 @@ fn cpu_rt_params() -> Vec<ContractParameter> {
     ));
     params.push(ContractParameter::bool_opt(
         "sky_lighting",
-        "Light the scene with the default sky gradient and sun (off keeps the unlit legacy scene)",
+        "Add the sky gradient and, if unconfigured, a default sun (off keeps an unconfigured scene unlit)",
         false,
     ));
     params
@@ -240,6 +243,7 @@ impl CapabilityProvider for CpuRtProvider {
         let spp = params.req_usize("samples_per_pixel")? as u32;
         let seed = params.req_u64("seed")? as u32;
         let out_uri = params.req_str("output_uri")?;
+        check_render_target(session, out_uri)?;
         let denoise_mode = params.req_str("denoise_mode")?.to_ascii_lowercase();
 
         let requested = if self.backend_id == "embree4" {
@@ -247,7 +251,8 @@ impl CapabilityProvider for CpuRtProvider {
         } else {
             CpuRtBackend::BuiltinBvh
         };
-        let (rt_scene, cam, mut env) = build_agent_rt_scene(session);
+        let (rt_scene, cam, mut env) =
+            build_agent_rt_scene(session).map_err(AgentError::ValidationFailed)?;
         if params.req_bool("sky_lighting")? {
             env.enabled = true;
             env.sun_enabled = true;
@@ -379,6 +384,7 @@ impl CapabilityProvider for BvhReferenceProvider {
         let spp = params.req_usize("samples_per_pixel")? as u32;
         let seed = params.req_u64("seed")?;
         let out_uri = params.req_str("output_uri")?;
+        check_render_target(session, out_uri)?;
 
         let scene = build_agent_pt_scene(session).map_err(AgentError::ValidationFailed)?;
         let rendered = render_candidate(
@@ -414,63 +420,245 @@ impl CapabilityProvider for BvhReferenceProvider {
     }
 }
 
-pub(crate) fn push_rt_box(
-    tris: &mut Vec<GpuRtTriangle>,
-    center: [f32; 3],
-    half_ext: [f32; 3],
-    material_id: u32,
-) {
-    let [cx, cy, cz] = center;
-    let [hx, hy, hz] = half_ext;
-    let c = [
-        [cx - hx, cy - hy, cz - hz],
-        [cx + hx, cy - hy, cz - hz],
-        [cx + hx, cy + hy, cz - hz],
-        [cx - hx, cy + hy, cz - hz],
-        [cx - hx, cy - hy, cz + hz],
-        [cx + hx, cy - hy, cz + hz],
-        [cx + hx, cy + hy, cz + hz],
-        [cx - hx, cy + hy, cz + hz],
-    ];
-    let quads = [
-        ([4, 5, 6, 7], [0.0, 0.0, 1.0]),
-        ([1, 0, 3, 2], [0.0, 0.0, -1.0]),
-        ([0, 4, 7, 3], [-1.0, 0.0, 0.0]),
-        ([5, 1, 2, 6], [1.0, 0.0, 0.0]),
-        ([7, 6, 2, 3], [0.0, 1.0, 0.0]),
-        ([0, 1, 5, 4], [0.0, -1.0, 0.0]),
-    ];
-    for ([a, b, c_i, d], n) in quads {
-        for (p0, p1, p2) in [(c[a], c[b], c[c_i]), (c[a], c[c_i], c[d])] {
-            tris.push(GpuRtTriangle {
-                p0,
-                material_id,
-                e1: [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]],
-                light_id: INVALID_ID,
-                e2: [p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]],
-                flags: 0,
-                n0: n,
-                tangent_sign: 1.0,
-                n1: n,
-                _pad1: 0,
-                n2: n,
-                _pad2: 0,
-                t0: [1.0, 0.0, 0.0],
-                _pad3: 0,
-                t1: [1.0, 0.0, 0.0],
-                _pad4: 0,
-                t2: [1.0, 0.0, 0.0],
-                _pad5: 0,
-                uv0: [0.0, 0.0],
-                uv1: [1.0, 0.0],
-                uv2: [0.0, 1.0],
-                _pad6: [0, 0],
-            });
-        }
-    }
+const MAX_PT_TRIANGLES: usize = 65_536;
+const MAX_COORD: f64 = 1.0e5;
+type Faces = [[PtVec3; 4]; 6];
+
+struct SceneBox<'a> {
+    center: [f64; 3],
+    faces: Faces,
+    material: Option<&'a ConfiguredMaterial>,
 }
 
-pub(crate) fn build_agent_rt_scene(session: &AgentSession) -> (RtScene, RtCamera, RtEnvironment) {
+fn box_faces(center: [f64; 3], half: [f64; 3], rotation: DQuat) -> Faces {
+    let [x, y, z] = half;
+    let corners = [
+        [-x, -y, -z],
+        [x, -y, -z],
+        [x, y, -z],
+        [-x, y, -z],
+        [-x, -y, z],
+        [x, -y, z],
+        [x, y, z],
+        [-x, y, z],
+    ]
+    .map(|v| PtVec3::from_array(center) + rotation.rotate_vec(PtVec3::from_array(v)));
+    // Each outward-facing quad runs bottom left, bottom right, top right, top left.
+    [
+        [4, 5, 6, 7],
+        [1, 0, 3, 2],
+        [0, 4, 7, 3],
+        [5, 1, 2, 6],
+        [7, 6, 2, 3],
+        [0, 1, 5, 4],
+    ]
+    .map(|face| face.map(|i| corners[i]))
+}
+
+fn visible_boxes(session: &AgentSession) -> Result<Vec<SceneBox<'_>>, String> {
+    let mut boxes = Vec::new();
+    for (id, entity) in session.entities() {
+        let record = session
+            .doc
+            .db
+            .get(entity.asset_id)
+            .ok_or_else(|| format!("missing scene asset for '{id}'"))?;
+        // Level-builder CAD and marker entities predate ConfigureScene. They
+        // have no Euler or visibility fields and retain their original pose.
+        let rotation = if record.uri == format!("scene://entities/{id}") {
+            if record.kind != AssetKind::Scene {
+                return Err(format!("invalid scene asset for '{id}'"));
+            }
+            match record.metadata.get("visible").map(String::as_str) {
+                Some("false") => continue,
+                Some("true") => {}
+                _ => return Err(format!("invalid visibility for '{id}'")),
+            }
+            // Old v1 records kept the rotation only in the final payload fields.
+            let angles = record
+                .metadata
+                .get("rotation_deg")
+                .map(String::as_str)
+                .or_else(|| {
+                    let text = std::str::from_utf8(&record.payload).ok()?;
+                    text.rsplit_once(";rot=")?
+                        .1
+                        .split_once(";visible=")
+                        .map(|(xyz, _)| xyz)
+                })
+                .ok_or_else(|| format!("missing rotation_deg for '{id}'"))?;
+            let mut fields = angles.split(',');
+            let mut xyz = [0.; 3];
+            for value in &mut xyz {
+                let degrees = fields
+                    .next()
+                    .and_then(|v| v.parse::<f64>().ok())
+                    .filter(|angle| angle.is_finite())
+                    .ok_or_else(|| format!("invalid rotation_deg for '{id}'"))?;
+                *value = (degrees % 360.0).to_radians();
+            }
+            if fields.next().is_some() {
+                return Err(format!("invalid rotation_deg for '{id}'"));
+            }
+            DQuat::from_euler_xyz(xyz[0], xyz[1], xyz[2])
+        } else {
+            DQuat::IDENTITY
+        };
+        let material = session.materials().get(id);
+        if material.is_some_and(|m| m.base_color[3] != 1.0) {
+            return Err(format!(
+                "headless boxes require opaque base_color alpha for '{id}'"
+            ));
+        }
+        let faces = box_faces(entity.pos, entity.scale.map(|s| s * 0.5), rotation);
+        if faces.iter().flatten().any(|point| {
+            point
+                .to_array()
+                .iter()
+                .any(|x| !x.is_finite() || x.abs() > MAX_COORD)
+        }) {
+            return Err(format!(
+                "scene coordinates for '{id}' exceed renderer bounds"
+            ));
+        }
+        boxes.push(SceneBox {
+            center: entity.pos,
+            faces,
+            material,
+        });
+    }
+    Ok(boxes)
+}
+
+fn configured_sun(session: &AgentSession) -> Result<Option<DirectionalLight>, String> {
+    let Some(light) = session.lights().values().next() else {
+        return Ok(None);
+    };
+    if session.lights().len() != 1 {
+        return Err(format!(
+            "headless renderer supports one directional light, received {} lights",
+            session.lights().len()
+        ));
+    }
+    if light.light_type != LightKind::Directional || light.environment_hdri_uri.is_some() {
+        return Err(format!(
+            "headless renderer supports one directional light without an HDRI, received '{}' ({})",
+            light.light_id,
+            light.light_type.as_str()
+        ));
+    }
+    let to_light = (-PtVec3::from_array(light.direction_or_pos))
+        .normalize_checked()
+        .ok_or("directional light has no usable direction")?;
+    let radiance = PtVec3::from_array(light.color_rgb.map(|value| value * light.intensity * 2.0));
+    if radiance.to_array().iter().any(|&x| !(x as f32).is_finite()) {
+        return Err("directional light radiance exceeds the HDR frame range".into());
+    }
+    Ok(Some(DirectionalLight { to_light, radiance }))
+}
+
+struct Albedo {
+    width: u32,
+    height: u32,
+    pixels: Vec<[f32; 4]>,
+}
+
+/// Decode the current texture revision from the session. Both renderers use
+/// straight, opaque, linear albedo and a top-left image origin.
+fn read_albedo(session: &AgentSession, uri: &str, max_texels: usize) -> Result<Albedo, String> {
+    let record = session
+        .doc
+        .db
+        .get_by_uri(uri)
+        .ok_or_else(|| format!("missing albedo texture '{uri}'"))?;
+    if record.kind != AssetKind::Texture {
+        return Err(format!("albedo '{uri}' is not a texture"));
+    }
+    let mut limits = DecodeLimits::standard_4k();
+    limits.max_pixels = limits
+        .max_pixels
+        .min(max_texels as u64)
+        .min((limits.max_bytes / size_of::<[f32; 4]>()) as u64);
+    let data = record.payload.as_slice();
+    let (width, height, pixels) = if data.starts_with(b"\x89PNG\r\n\x1a\n") {
+        let image =
+            decode_png_raw(data, &limits).map_err(|e| format!("albedo PNG '{uri}': {e}"))?;
+        let rgba = image
+            .to_rgba16()
+            .map_err(|e| format!("albedo PNG '{uri}': {e}"))?;
+        let linear = |v: u16| srgb_to_linear(f32::from(v) / 65535.);
+        let pixels = rgba
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&[r, g, b, a]| [linear(r), linear(g), linear(b), f32::from(a) / 65535.])
+            .collect::<Vec<_>>();
+        (image.width, image.height, pixels)
+    } else if data.starts_with(HDR_FRAME_MAGIC) && data.len() >= 16 {
+        let width = u32::from_le_bytes(data[8..12].try_into().unwrap());
+        let height = u32::from_le_bytes(data[12..16].try_into().unwrap());
+        limits
+            .check_dimensions(width, height, 16)
+            .map_err(|e| format!("albedo '{uri}': {e}"))?;
+        let (_, _, rgba) = decode_hdr_frame(data).map_err(|e| format!("albedo '{uri}': {e}"))?;
+        (width, height, rgba.as_chunks::<4>().0.to_vec())
+    } else {
+        return Err(format!(
+            "unsupported albedo texture '{uri}', expected PNG or BSHDRF32"
+        ));
+    };
+    if pixels
+        .iter()
+        .any(|p| p[3] != 1.0 || p[..3].iter().any(|v| !(0.0..=1.0).contains(v)))
+    {
+        return Err(format!(
+            "albedo '{uri}' requires opaque pixels and finite RGB in [0, 1]"
+        ));
+    }
+    Ok(Albedo {
+        width,
+        height,
+        pixels,
+    })
+}
+
+fn push_rt_faces(scene: &mut RtScene, faces: Faces, material_id: u32) -> Result<(), String> {
+    for quad in faces {
+        let [a, b, c, d] = quad.map(|v| v.to_array().map(|x| x as f32));
+        let [p, q, r, s] = [a, b, c, d].map(foundation::vec::Vec3::from_array);
+        if (q - p).cross(r - p).length_sq() == 0. || (r - p).cross(s - p).length_sq() == 0. {
+            return Err("box face collapses at CPU RT precision".into());
+        }
+        scene.add_quad_with_uvs(
+            a,
+            b,
+            c,
+            d,
+            [0., 1.],
+            [1., 1.],
+            [1., 0.],
+            [0., 0.],
+            material_id,
+        );
+    }
+    Ok(())
+}
+
+pub(crate) fn build_agent_rt_scene(
+    session: &AgentSession,
+) -> Result<(RtScene, RtCamera, RtEnvironment), String> {
+    let mut env = RtEnvironment::default();
+    if let Some(sun) = configured_sun(session)? {
+        env.sun_enabled = true;
+        env.sun_dir = sun.to_light.to_array().map(|v| v as f32);
+        // The CPU tracer integrates a finite sun disk. Convert directional
+        // irradiance to disk radiance so changing the aperture preserves energy.
+        let omega = std::f32::consts::TAU * (1. - env.sun_half_angle_rad.cos());
+        env.sun_radiance = sun.radiance.to_array().map(|v| v as f32 / omega);
+        if env.sun_radiance.iter().any(|v| !v.is_finite()) {
+            return Err("directional light exceeds CPU RT radiance range".into());
+        }
+    }
     let mut rt_scene = RtScene::default();
     rt_scene.materials.push(GpuRtMaterial {
         base_color: [0.35, 0.38, 0.42],
@@ -478,22 +666,55 @@ pub(crate) fn build_agent_rt_scene(session: &AgentSession) -> (RtScene, RtCamera
         material_type: MAT_DIFFUSE,
         ..GpuRtMaterial::default()
     });
-    push_rt_box(&mut rt_scene.triangles, [0.0, -0.05, 0.0], [12.0, 0.05, 12.0], 0);
-
-    let mut look_target = [0.0_f32, 0.8, 0.0];
-    let mut first = true;
-    for (ent_id, ent) in session.entities() {
-        let m = session.materials().get(ent_id);
-        let mat = if let Some(mat) = m {
+    push_rt_faces(
+        &mut rt_scene,
+        box_faces([0., -0.05, 0.], [12., 0.05, 12.], DQuat::IDENTITY),
+        0,
+    )?;
+    let boxes = visible_boxes(session)?;
+    let look_target = boxes
+        .first()
+        .map_or([0.0_f32, 0.8, 0.0], |b| b.center.map(|v| v as f32));
+    let mut textures = BTreeMap::new();
+    let mut remaining_texels = DecodeLimits::standard_4k().max_bytes / size_of::<[f32; 4]>();
+    for object in boxes {
+        let mat = if let Some(m) = object.material {
+            let albedo_tex = if let Some(uri) = m.albedo_texture_uri.as_deref() {
+                if let Some(&id) = textures.get(uri) {
+                    id
+                } else {
+                    let image = read_albedo(session, uri, remaining_texels)?;
+                    remaining_texels -= image.pixels.len();
+                    let id = rt_scene
+                        .add_texture_rgba32f(
+                            GpuTextureDesc {
+                                width: image.width,
+                                height: image.height,
+                                format: GpuTextureFormat::Rgba32Float,
+                                filter: GpuTextureFilter::Nearest,
+                                address_u: GpuAddressMode::Clamp,
+                                address_v: GpuAddressMode::Clamp,
+                                generate_mipmaps: false,
+                            },
+                            &image.pixels,
+                        )
+                        .map_err(|e| format!("albedo '{uri}': {e}"))?;
+                    textures.insert(uri, id);
+                    id
+                }
+            } else {
+                INVALID_ID
+            };
             GpuRtMaterial {
                 base_color: [
-                    mat.base_color[0] as f32,
-                    mat.base_color[1] as f32,
-                    mat.base_color[2] as f32,
+                    m.base_color[0] as f32,
+                    m.base_color[1] as f32,
+                    m.base_color[2] as f32,
                 ],
-                roughness: (mat.roughness as f32).max(0.05),
-                metallic: mat.metallic as f32,
-                material_type: MAT_DIFFUSE,
+                roughness: m.roughness as f32,
+                metallic: m.metallic as f32,
+                material_type: MAT_METALLIC_ROUGHNESS,
+                albedo_tex,
                 ..GpuRtMaterial::default()
             }
         } else {
@@ -504,24 +725,9 @@ pub(crate) fn build_agent_rt_scene(session: &AgentSession) -> (RtScene, RtCamera
                 ..GpuRtMaterial::default()
             }
         };
-        let mat_idx = rt_scene.materials.len() as u32;
-        rt_scene.materials.push(mat);
-        push_rt_box(
-            &mut rt_scene.triangles,
-            [ent.pos[0] as f32, ent.pos[1] as f32, ent.pos[2] as f32],
-            [
-                (ent.scale[0] * 0.5) as f32,
-                (ent.scale[1] * 0.5) as f32,
-                (ent.scale[2] * 0.5) as f32,
-            ],
-            mat_idx,
-        );
-        if first {
-            look_target = [ent.pos[0] as f32, ent.pos[1] as f32, ent.pos[2] as f32];
-            first = false;
-        }
+        let mat_idx = rt_scene.add_material(mat);
+        push_rt_faces(&mut rt_scene, object.faces, mat_idx)?;
     }
-
     let cam = RtCamera::look_at(
         [look_target[0], look_target[1] + 1.8, look_target[2] + 4.8],
         look_target,
@@ -530,8 +736,21 @@ pub(crate) fn build_agent_rt_scene(session: &AgentSession) -> (RtScene, RtCamera
         0.0,
         5.0,
     );
-    let env = RtEnvironment::default();
-    (rt_scene, cam, env)
+    Ok((rt_scene, cam, env))
+}
+
+fn push_pt_quad(
+    tris: &mut Vec<Triangle>,
+    [a, b, c, d]: [PtVec3; 4],
+    material_id: u32,
+) -> Result<(), String> {
+    for [p, q, r] in [[a, b, c], [a, c, d]] {
+        tris.push(
+            Triangle::from_vertices_flat(p, q, r, material_id, MAX_COORD)
+                .map_err(|e| e.to_string())?,
+        );
+    }
+    Ok(())
 }
 
 pub(crate) fn push_pt_box(
@@ -540,35 +759,8 @@ pub(crate) fn push_pt_box(
     half_ext: [f64; 3],
     material_id: u32,
 ) -> Result<(), String> {
-    let [cx, cy, cz] = center;
-    let [hx, hy, hz] = half_ext;
-    let c = [
-        PtVec3::new(cx - hx, cy - hy, cz - hz),
-        PtVec3::new(cx + hx, cy - hy, cz - hz),
-        PtVec3::new(cx + hx, cy + hy, cz - hz),
-        PtVec3::new(cx - hx, cy + hy, cz - hz),
-        PtVec3::new(cx - hx, cy - hy, cz + hz),
-        PtVec3::new(cx + hx, cy - hy, cz + hz),
-        PtVec3::new(cx + hx, cy + hy, cz + hz),
-        PtVec3::new(cx - hx, cy + hy, cz + hz),
-    ];
-    let quads = [
-        [4, 5, 6, 7],
-        [1, 0, 3, 2],
-        [0, 4, 7, 3],
-        [5, 1, 2, 6],
-        [7, 6, 2, 3],
-        [0, 1, 5, 4],
-    ];
-    for [a, b, c_i, d] in quads {
-        tris.push(
-            Triangle::from_vertices_flat(c[a], c[b], c[c_i], material_id, 1.0e5)
-                .map_err(|e| format!("{e:?}"))?,
-        );
-        tris.push(
-            Triangle::from_vertices_flat(c[a], c[c_i], c[d], material_id, 1.0e5)
-                .map_err(|e| format!("{e:?}"))?,
-        );
+    for quad in box_faces(center, half_ext, DQuat::IDENTITY) {
+        push_pt_quad(tris, quad, material_id)?;
     }
     Ok(())
 }
@@ -616,67 +808,86 @@ pub(crate) fn build_box_pt_scene(
     })
 }
 
+/// The reference BVH stores a constant material per triangle. Split each
+/// planar face along texel boundaries to implement the same nearest sampling
+/// as the CPU atlas. Keep the original box surface, winding and normals. The
+/// existing BVH triangle budget is checked before decoding or allocating.
+fn push_textured_box(
+    session: &AgentSession,
+    uri: &str,
+    faces: Faces,
+    base: PbrMaterial,
+    materials: &mut Vec<PbrMaterial>,
+    tris: &mut Vec<Triangle>,
+) -> Result<(), String> {
+    let remaining = MAX_PT_TRIANGLES.saturating_sub(tris.len()) / 12;
+    let image = read_albedo(session, uri, remaining)
+        .map_err(|err| format!("reference renderer ({MAX_PT_TRIANGLES} triangles): {err}"))?;
+    for (index, pixel) in image.pixels.iter().enumerate() {
+        let material = materials.len() as u32;
+        let color = PtVec3::new(pixel[0] as f64, pixel[1] as f64, pixel[2] as f64);
+        materials.push(PbrMaterial {
+            base_color: base.base_color * color,
+            ..base
+        });
+        let x = index as u32 % image.width;
+        let y = index as u32 / image.width;
+        let u0 = f64::from(x) / f64::from(image.width);
+        let u1 = f64::from(x + 1) / f64::from(image.width);
+        let v0 = 1.0 - f64::from(y + 1) / f64::from(image.height);
+        let v1 = 1.0 - f64::from(y) / f64::from(image.height);
+        for &[a, b, _, d] in &faces {
+            let at = |u: f64, v: f64| a + (b - a) * u + (d - a) * v;
+            push_pt_quad(
+                tris,
+                [at(u0, v0), at(u1, v0), at(u1, v1), at(u0, v1)],
+                material,
+            )?;
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn build_agent_pt_scene(session: &AgentSession) -> Result<PtScene, String> {
-    let ground_mat =
-        PbrMaterial::new(PtVec3::new(0.35, 0.38, 0.42), 0.0, 0.85, 0.5, PtVec3::ZERO)
-            .map_err(|e| format!("{e:?}"))?;
+    let sun = configured_sun(session)?.or(Some(DirectionalLight {
+        to_light: PtVec3::new(0.4, 0.8, 0.3),
+        radiance: PtVec3::new(2.0, 1.9, 1.8),
+    }));
+    let ground_mat = PbrMaterial::new(PtVec3::new(0.35, 0.38, 0.42), 0.0, 0.85, 0.5, PtVec3::ZERO)
+        .map_err(|e| format!("{e:?}"))?;
     let mut materials = vec![ground_mat];
     let mut tris = Vec::new();
     push_pt_box(&mut tris, [0.0, -0.05, 0.0], [12.0, 0.05, 12.0], 0)?;
 
-    let mut look_target = [0.0_f64, 0.8, 0.0];
-    let mut first = true;
-    for (ent_id, ent) in session.entities() {
-        let mat = session.materials().get(ent_id);
-        let pbr = if let Some(m) = mat {
+    let boxes = visible_boxes(session)?;
+    let look_target = boxes.first().map_or([0.0, 0.8, 0.0], |b| b.center);
+    for object in boxes {
+        let pbr = if let Some(m) = object.material {
             PbrMaterial::new(
                 PtVec3::new(m.base_color[0], m.base_color[1], m.base_color[2]),
                 m.metallic,
-                m.roughness.max(0.05),
+                m.roughness,
                 1.0,
                 PtVec3::ZERO,
             )
-            .map_err(|e| format!("{e:?}"))?
         } else {
             PbrMaterial::new(PtVec3::new(0.7, 0.72, 0.76), 0.0, 0.5, 1.0, PtVec3::ZERO)
-                .map_err(|e| format!("{e:?}"))?
-        };
-        let mat_idx = materials.len() as u32;
-        materials.push(pbr);
-        push_pt_box(
-            &mut tris,
-            ent.pos,
-            [ent.scale[0] * 0.5, ent.scale[1] * 0.5, ent.scale[2] * 0.5],
-            mat_idx,
-        )?;
-        if first {
-            look_target = ent.pos;
-            first = false;
+        }
+        .map_err(|e| e.to_string())?;
+        if let Some(uri) = object
+            .material
+            .and_then(|m| m.albedo_texture_uri.as_deref())
+        {
+            push_textured_box(session, uri, object.faces, pbr, &mut materials, &mut tris)?;
+        } else {
+            let mat_idx = materials.len() as u32;
+            materials.push(pbr);
+            for quad in object.faces {
+                push_pt_quad(&mut tris, quad, mat_idx)?;
+            }
         }
     }
-
-    let sun = session
-        .lights()
-        .values()
-        .next()
-        .map(|l| DirectionalLight {
-            to_light: PtVec3::new(
-                -l.direction_or_pos[0],
-                -l.direction_or_pos[1],
-                -l.direction_or_pos[2],
-            ),
-            radiance: PtVec3::new(
-                l.color_rgb[0] * l.intensity * 2.0,
-                l.color_rgb[1] * l.intensity * 2.0,
-                l.color_rgb[2] * l.intensity * 2.0,
-            ),
-        })
-        .or(Some(DirectionalLight {
-            to_light: PtVec3::new(0.4, 0.8, 0.3),
-            radiance: PtVec3::new(2.0, 1.9, 1.8),
-        }));
-
-    let bvh = Bvh::build(tris, 65_536, 1.0e5).map_err(|e| format!("{e:?}"))?;
+    let bvh = Bvh::build(tris, MAX_PT_TRIANGLES, MAX_COORD).map_err(|e| format!("{e:?}"))?;
     Ok(PtScene {
         camera: Camera {
             eye: PtVec3::new(look_target[0], look_target[1] + 1.8, look_target[2] + 4.8),
@@ -770,7 +981,7 @@ mod denoise_mode_tests {
         spp: u32,
         seed: u32,
     ) -> Vec<u8> {
-        let (rt_scene, cam, env) = build_agent_rt_scene(session);
+        let (rt_scene, cam, env) = build_agent_rt_scene(session).expect("legacy scene");
         let accel = build_cpu_rt_accel(&rt_scene, CpuRtBackend::BuiltinBvh).expect("StudioBvh");
         let opts = RtRenderOptions {
             params: RtRenderParams {
