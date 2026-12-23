@@ -99,7 +99,70 @@ fn fail_after_encoding(app: &mut App, folder: &Folder) {
 
 fn verify_file(app: &App, path: &Path, preset: &str) {
     let svg = fs::read_to_string(path).unwrap();
-    let scene = vector2d::svg::parse_svg(&svg).expect("parse exported contour SVG");
+    // The geometry reader deliberately rejects SVG text. Decode the sheet's
+    // label elements separately and require both portions to be complete.
+    let mut geometry = String::new();
+    let mut labels = Vec::new();
+    for line in svg.lines() {
+        if let Some(tag) = line.strip_prefix("<text ") {
+            let (attributes, content) = tag.split_once('>').expect("label start");
+            let label = content.strip_suffix("</text>").expect("label end");
+            assert!(!label.is_empty() && !label.contains(['<', '>', '&']));
+            let mut fields = std::collections::BTreeMap::new();
+            for pair in attributes.split_whitespace() {
+                let (name, raw) = pair.split_once('=').expect("label attribute");
+                let value = raw.strip_prefix('"').unwrap().strip_suffix('"').unwrap();
+                assert!(fields.insert(name, value).is_none());
+            }
+            assert!((0..800).contains(&fields["x"].parse::<i32>().unwrap()));
+            assert!((0..600).contains(&fields["y"].parse::<i32>().unwrap()));
+            assert_eq!(fields["font-family"], "monospace");
+            assert!(fields["font-size"].parse::<u32>().unwrap() > 0);
+            let color = fields["fill"].strip_prefix('#').unwrap();
+            assert_eq!(color.len(), 6);
+            u32::from_str_radix(color, 16).unwrap();
+            if fields.len() == 6 {
+                assert_eq!(fields["font-weight"], "bold");
+            } else {
+                assert_eq!(fields.len(), 5);
+            }
+            labels.push(label);
+        } else {
+            geometry.push_str(line);
+            geometry.push('\n');
+        }
+    }
+    let headings = [
+        "BROADSWORD GIS TOPO: ",
+        "N",
+        "GRID: ",
+        "MIN: ",
+        "MAX: ",
+        "SLOPE: ",
+        "UTM: ",
+        "E:",
+        "N:",
+        "WGS84: ",
+        "ENGINE: gis-core",
+        "SCALE 0 ",
+    ];
+    assert_eq!(labels.len(), headings.len());
+    for (label, prefix) in labels.iter().zip(headings) {
+        assert!(label.starts_with(prefix), "{label}");
+    }
+    let elevation = |text: &str| {
+        text.split_once(": ")
+            .unwrap()
+            .1
+            .strip_suffix(" m")
+            .unwrap()
+            .parse::<f64>()
+            .unwrap()
+    };
+    assert!(elevation(labels[3]) < elevation(labels[4]));
+    assert_eq!(geometry.matches("fill=\"rgb(").count(), 32 * 32);
+    assert!(geometry.matches("<line ").count() > 1);
+    let scene = vector2d::svg::parse_svg(&geometry).expect("parse exported contour geometry");
     assert_eq!((scene.width, scene.height), (800, 600));
     assert!(!scene.commands.is_empty());
     assert!(svg.contains(&format!("BROADSWORD GIS TOPO: {preset} [")));
