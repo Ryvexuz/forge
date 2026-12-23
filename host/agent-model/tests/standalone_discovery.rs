@@ -48,7 +48,7 @@ fn standalone_discovery_and_effects_are_distinct_from_the_studio_bridge() {
         !err && get(&diff, &["ok"]) == &JsonValue::Bool(true),
         "{diff:?}"
     );
-    assert_eq!(get(&diff, &["part", "volume_mm3"]).as_f64(), Some(6.0));
+    assert_eq!(get(&diff, &["panel", "volume_mm3"]).as_f64(), Some(6.0));
     assert_eq!(edit.server.session().rev(), 1);
     assert!(edit.server.session().part("panel").is_some());
     assert!(read.server.session().part("panel").is_none());
