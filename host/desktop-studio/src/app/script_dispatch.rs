@@ -7,8 +7,12 @@
 //!
 //! - Verbs that end in free text (`create_asset`, `build_level`, `media_mograph`,
 //!   `asset_gen_generate`) keep quotes and `#` as part of that text.
-//! - Study, EDA and model verbs that end in a path take the rest of the line as
-//!   that path, spaces included, unless it starts with a quote.
+//! - Study, EDA and model verbs that end in a path, `daw_import` and `daw_export`
+//!   take the rest of the line as that path, spaces included, unless it starts
+//!   with a quote.
+//!
+//! `help` and `query` answer even while the level editor or study panel holds
+//! the script.
 
 use std::borrow::Cow;
 use std::path::Path;
@@ -16,6 +20,8 @@ use std::path::Path;
 use live_link::level::LevelBiome;
 
 use crate::app::package::StudioCliInputs;
+use crate::cad_workspace::OcctBrepPreset;
+use crate::image_import::default_decode_limits;
 use crate::script_lexer::{self, LexError};
 use crate::studio_shell::{self, ScriptOutput, StudioId};
 use crate::verb_registry::{self, VerbArea, VerbSpec};
@@ -130,10 +136,18 @@ fn ends_in_free_text(spec: &VerbSpec) -> bool {
 
 /// The verb's handler takes the rest of the line as one path.
 fn ends_in_line_path(spec: &VerbSpec) -> bool {
-    matches!(spec.area, VerbArea::Study | VerbArea::Eda | VerbArea::Model)
+    let takes_line = matches!(spec.area, VerbArea::Study | VerbArea::Eda | VerbArea::Model)
+        || matches!(spec.name, "daw_import" | "daw_export");
+    takes_line
         && ["<path>", "[path]", "<dir>", "[dir]"]
             .iter()
             .any(|arg| spec.usage.ends_with(arg))
+}
+
+/// The verb's handler reads a name with spaces between the verb and its last
+/// argument.
+fn takes_spaced_name(spec: &VerbSpec) -> bool {
+    matches!(spec.name, "daw_track_gain" | "daw_track_mute")
 }
 
 /// Splits a non-blank line into the verb and its arguments.
@@ -174,6 +188,15 @@ fn handler_line<'a>(
             _ => Err(format!("usage: {}", spec.usage)),
         };
     }
+    if let [_, name, value] = tokens
+        && spec.is_some_and(takes_spaced_name)
+        && !name.is_empty()
+        && name.trim() == *name
+        && !value.is_empty()
+        && !value.contains(char::is_whitespace)
+    {
+        return Ok(Cow::Owned(format!("{verb} {name} {value}")));
+    }
     match tokens
         .iter()
         .find(|token| token.is_empty() || token.contains(char::is_whitespace))
@@ -198,6 +221,10 @@ struct ScriptLine<'a> {
 impl ScriptLine<'_> {
     fn error(&self, error: impl std::fmt::Display) -> String {
         format!("script line {}: {error}", self.number)
+    }
+
+    fn usage(&self) -> String {
+        format!("usage: {}", self.spec.map_or("", |spec| spec.usage))
     }
 
     fn is_query(&self) -> bool {
@@ -253,7 +280,7 @@ impl DesktopStudioApp {
         verb: &str,
         spec: Option<&VerbSpec>,
     ) -> Result<(), &'static str> {
-        if matches!(verb, "query" | "switch_mode") {
+        if matches!(verb, "query" | "switch_mode" | "help") {
             return Ok(());
         }
         if self.showing_habit() {
@@ -294,7 +321,9 @@ impl DesktopStudioApp {
             VerbArea::AssetGen => Some(self.asset_gen_command(tokens).map_err(at)?),
             VerbArea::MathGraph => self.math_graph_script(tokens).map_err(at)?,
             VerbArea::MaterialGraph => self.graph_script(tokens).map_err(at)?,
-            VerbArea::Media => Some(self.media_deliver_command(tokens).map_err(at)?),
+            VerbArea::Cad => Some(self.cad_part_verb(line).map_err(at)?),
+            VerbArea::Image => Some(self.image_import_verb(line).map_err(at)?),
+            VerbArea::Media => Some(self.media_verb(line).map_err(at)?),
             VerbArea::Iw5Bridge => Some(self.iw5_bridge_command(tokens).map_err(at)?),
             VerbArea::Iw6Bridge => Some(self.iw6_bridge_command(tokens).map_err(at)?),
             VerbArea::Iw7Bridge => Some(self.iw7_bridge_command(tokens).map_err(at)?),
@@ -324,6 +353,85 @@ impl DesktopStudioApp {
         Ok(())
     }
 
+    fn cad_part_verb(&mut self, line: &ScriptLine<'_>) -> Result<String, String> {
+        match line.tokens {
+            ["cad_new", preset] => self.create_cad_part(OcctBrepPreset::from_name(preset)?)?,
+            ["cad_dimensions"] => {
+                let dimensions: Vec<_> = self
+                    .cad_part_dimensions()?
+                    .iter()
+                    .map(|d| format!("{}={}", d.key, d.value_mm))
+                    .collect();
+                return Ok(dimensions.join(";"));
+            }
+            ["cad_edit", dimension, value] => {
+                let value_mm = value
+                    .parse()
+                    .map_err(|_| format!("bad dimension value '{value}'"))?;
+                self.edit_cad_part_dimension(dimension, value_mm)?;
+            }
+            ["cad_undo"] => self.undo_cad_part()?,
+            ["cad_redo"] => self.redo_cad_part()?,
+            ["cad_close"] => self.close_cad_part()?,
+            _ => return Err(line.usage()),
+        }
+        Ok(self.mode_status.clone())
+    }
+
+    fn image_import_verb(&mut self, line: &ScriptLine<'_>) -> Result<String, String> {
+        self.mode_status = match line.tokens {
+            ["image_import", path] => {
+                let layer = self
+                    .import_image_file(Path::new(path), &default_decode_limits())
+                    .map_err(|e| e.to_string())?;
+                format!(
+                    "Imported {} '{}' as layer {} ({}x{})",
+                    layer.format.label(),
+                    layer.layer_name,
+                    layer.layer_index,
+                    layer.width,
+                    layer.height
+                )
+            }
+            ["image_import_undo"] => {
+                let layer = self.undo_image_import().map_err(|e| e.to_string())?;
+                format!("Removed imported layer '{}'", layer.name)
+            }
+            _ => return Err(line.usage()),
+        };
+        Ok(self.mode_status.clone())
+    }
+
+    fn media_verb(&mut self, line: &ScriptLine<'_>) -> Result<String, String> {
+        let clip_id = |text: &str| {
+            text.parse::<u32>()
+                .map_err(|_| format!("bad clip id '{text}'"))
+        };
+        match line.tokens {
+            ["media_deliver", ..] => self.deliver_media_movie(line.tokens),
+            ["media_footage"] => Ok(self.media_footage_report()),
+            ["media_bind", id, path] => {
+                let info = self.bind_media_clip(clip_id(id)?, Path::new(path))?;
+                let mut reply = format!("clip={id};codec={}", info.codec);
+                if let Some((width, height)) = info.size {
+                    reply.push_str(&format!(";size={width}x{height}"));
+                }
+                if let Some(rate) = info.sample_rate {
+                    reply.push_str(&format!(";sample_rate={rate}"));
+                }
+                if let Some(seconds) = info.duration_sec {
+                    reply.push_str(&format!(";seconds={seconds:.3}"));
+                }
+                Ok(reply)
+            }
+            ["media_unbind", id] => {
+                let was_bound = self.unbind_media_clip(clip_id(id)?)?;
+                Ok(format!("clip={id};was_bound={was_bound}"))
+            }
+            _ => Err(line.usage()),
+        }
+    }
+
     fn run_workflow_verb(
         &mut self,
         tokens: &[&str],
@@ -348,6 +456,16 @@ impl DesktopStudioApp {
         line: &ScriptLine<'_>,
         out: &mut ScriptOutput,
     ) -> Result<(), String> {
+        if line.tokens[0] == "help" {
+            let text = match line.tokens {
+                [_] => verb_registry::help(None),
+                [_, topic] => verb_registry::help(Some(topic)),
+                _ => Err(line.usage()),
+            };
+            out.queries
+                .push(("help".into(), text.map_err(|e| line.error(e))?));
+            return Ok(());
+        }
         // EDA and Sim publish through the same provider as the UI, not the
         // shell's preset.
         if let ["run_studio", name] = line.tokens
@@ -417,8 +535,7 @@ impl DesktopStudioApp {
                 self.export_portable_game_package(Path::new(dir), None)?;
             }
             _ => {
-                let usage = line.spec.map_or("", |spec| spec.usage);
-                return Err(line.error(format!("usage: {usage}")));
+                return Err(line.error(line.usage()));
             }
         }
         Ok(())

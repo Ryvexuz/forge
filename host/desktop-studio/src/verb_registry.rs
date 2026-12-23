@@ -2,6 +2,8 @@
 //! scope. It covers every verb `DesktopStudioApp::run_script_text` dispatches,
 //! including those it forwards to `studio_shell::exec_script` and the editors.
 //! `query` is one verb; its subjects are arguments.
+//!
+//! [`help`] answers the `help [area|verb]` verb from this table alone.
 
 // `lib.rs` declares this module but does not call it yet; remove once it does.
 #![allow(dead_code)]
@@ -21,6 +23,8 @@ pub enum VerbArea {
     Level,
     /// CAD study panel.
     Study,
+    /// The open CAD part.
+    Cad,
     /// PCB editor and board documents.
     Eda,
     /// Editable building model.
@@ -33,7 +37,9 @@ pub enum VerbArea {
     MaterialGraph,
     /// Scalar math graph.
     MathGraph,
-    /// Media delivery.
+    /// Pictures imported into the layered image.
+    Image,
+    /// Media footage and delivery.
     Media,
     /// IW5 studio bridges.
     Iw5Bridge,
@@ -56,12 +62,14 @@ impl VerbArea {
         Self::Session,
         Self::Level,
         Self::Study,
+        Self::Cad,
         Self::Eda,
         Self::Model,
         Self::Daw,
         Self::AssetGen,
         Self::MaterialGraph,
         Self::MathGraph,
+        Self::Image,
         Self::Media,
         Self::Iw5Bridge,
         Self::Iw6Bridge,
@@ -70,6 +78,32 @@ impl VerbArea {
         Self::Workflow,
         Self::Live,
     ];
+
+    /// The name `help` lists and accepts. No verb has the same name.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Shell => "shell",
+            Self::Project => "project",
+            Self::Session => "session",
+            Self::Level => "level",
+            Self::Study => "study",
+            Self::Cad => "cad",
+            Self::Eda => "eda",
+            Self::Model => "model",
+            Self::Daw => "daw",
+            Self::AssetGen => "asset_gen",
+            Self::MaterialGraph => "material_graph",
+            Self::MathGraph => "math_graph",
+            Self::Image => "image",
+            Self::Media => "media",
+            Self::Iw5Bridge => "iw5",
+            Self::Iw6Bridge => "iw6",
+            Self::Iw7Bridge => "iw7",
+            Self::Iw8Bridge => "iw8",
+            Self::Workflow => "workflow",
+            Self::Live => "live",
+        }
+    }
 }
 
 /// The most consequential effect a verb can have.
@@ -87,6 +121,20 @@ pub enum PermissionScope {
     External,
     /// Runs other verbs from a manifest, so it can do anything they can.
     RunWorkflow,
+}
+
+impl PermissionScope {
+    /// The scope as `help` shows it.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::ReadOnly => "read_only",
+            Self::ViewState => "view_state",
+            Self::MutateDocument => "mutate_document",
+            Self::WriteOutput => "write_output",
+            Self::External => "external",
+            Self::RunWorkflow => "run_workflow",
+        }
+    }
 }
 
 /// One script verb.
@@ -132,6 +180,13 @@ pub const VERBS: &[VerbSpec] = &[
         "query",
         "query <subject> [arg]",
         "Report a value from the shell or an editor",
+        VerbArea::Shell,
+        ReadOnly,
+    ),
+    verb(
+        "help",
+        "help [area|verb]",
+        "List the areas, the verbs of one area, or describe one verb",
         VerbArea::Shell,
         ReadOnly,
     ),
@@ -451,6 +506,48 @@ pub const VERBS: &[VerbSpec] = &[
         ViewState,
     ),
     verb(
+        "cad_new",
+        "cad_new <flanged_bracket_brep|boss_flanged_plate|occt_filleted_bracket|occt_flanged_plate|occt_chamfered_block>",
+        "Open a new CAD part sized by the CAD panel",
+        VerbArea::Cad,
+        MutateDocument,
+    ),
+    verb(
+        "cad_dimensions",
+        "cad_dimensions",
+        "List the named dimensions of the open part in millimetres",
+        VerbArea::Cad,
+        ReadOnly,
+    ),
+    verb(
+        "cad_edit",
+        "cad_edit <dimension> <value_mm>",
+        "Set a named dimension of the open part",
+        VerbArea::Cad,
+        MutateDocument,
+    ),
+    verb(
+        "cad_undo",
+        "cad_undo",
+        "Undo the last edit of the open part",
+        VerbArea::Cad,
+        MutateDocument,
+    ),
+    verb(
+        "cad_redo",
+        "cad_redo",
+        "Redo the last undone edit of the open part",
+        VerbArea::Cad,
+        MutateDocument,
+    ),
+    verb(
+        "cad_close",
+        "cad_close",
+        "Close the open part, dropping unsaved edits",
+        VerbArea::Cad,
+        MutateDocument,
+    ),
+    verb(
         "eda_route",
         "eda_route <vcc|gnd> <top|bottom>",
         "Route a net on one copper layer",
@@ -517,6 +614,83 @@ pub const VERBS: &[VerbSpec] = &[
         "eda_doc_new_reference",
         "eda_doc_new_reference",
         "Create the reference board document",
+        VerbArea::Eda,
+        MutateDocument,
+    ),
+    verb(
+        "eda_doc_new",
+        "eda_doc_new <name> <width_mm> <height_mm>",
+        "Create an empty board document",
+        VerbArea::Eda,
+        MutateDocument,
+    ),
+    verb(
+        "eda_doc_add_comp",
+        "eda_doc_add_comp <refdes> <footprint> <value> <pin[:direction]>...",
+        "Add a component; directions are in, out, bidir, pwr_in, pwr_out and passive",
+        VerbArea::Eda,
+        MutateDocument,
+    ),
+    verb(
+        "eda_doc_add_net",
+        "eda_doc_add_net <net> <pin_ref> <pin_ref>...",
+        "Add a net joining pins written as refdes.pin",
+        VerbArea::Eda,
+        MutateDocument,
+    ),
+    verb(
+        "eda_doc_connect_pin",
+        "eda_doc_connect_pin <net> <pin_ref>",
+        "Join one more pin, written as refdes.pin, to a net",
+        VerbArea::Eda,
+        MutateDocument,
+    ),
+    verb(
+        "eda_doc_place",
+        "eda_doc_place <refdes> <x_mm> <y_mm> <rotation_deg> <top|bottom>",
+        "Place a component on the board",
+        VerbArea::Eda,
+        MutateDocument,
+    ),
+    verb(
+        "eda_doc_move",
+        "eda_doc_move <refdes> <x_mm> <y_mm>",
+        "Move a placed component to a position",
+        VerbArea::Eda,
+        MutateDocument,
+    ),
+    verb(
+        "eda_doc_translate",
+        "eda_doc_translate <refdes> <dx_mm> <dy_mm>",
+        "Move a placed component by an offset",
+        VerbArea::Eda,
+        MutateDocument,
+    ),
+    verb(
+        "eda_doc_rotate",
+        "eda_doc_rotate <refdes> <rotation_deg>",
+        "Turn a placed component to an angle",
+        VerbArea::Eda,
+        MutateDocument,
+    ),
+    verb(
+        "eda_doc_rotate_by",
+        "eda_doc_rotate_by <refdes> <delta_deg>",
+        "Turn a placed component by an angle",
+        VerbArea::Eda,
+        MutateDocument,
+    ),
+    verb(
+        "eda_doc_keepout",
+        "eda_doc_keepout <min_x> <min_y> <max_x> <max_y> [top|bottom|all]",
+        "Add a keepout rectangle in millimetres",
+        VerbArea::Eda,
+        MutateDocument,
+    ),
+    verb(
+        "eda_doc_mounting_hole",
+        "eda_doc_mounting_hole <x_mm> <y_mm> <drill_mm>",
+        "Add a mounting hole",
         VerbArea::Eda,
         MutateDocument,
     ),
@@ -675,6 +849,34 @@ pub const VERBS: &[VerbSpec] = &[
         MutateDocument,
     ),
     verb(
+        "daw_import",
+        "daw_import <path>",
+        "Import a WAV file at the song start, converted to 48 kHz",
+        VerbArea::Daw,
+        MutateDocument,
+    ),
+    verb(
+        "daw_record",
+        "daw_record",
+        "Start recording from the default input, or stop and keep the take",
+        VerbArea::Daw,
+        External,
+    ),
+    verb(
+        "daw_track_gain",
+        "daw_track_gain <track> <gain>",
+        "Set a track's linear gain",
+        VerbArea::Daw,
+        MutateDocument,
+    ),
+    verb(
+        "daw_track_mute",
+        "daw_track_mute <track> <on|off>",
+        "Mute or unmute a track",
+        VerbArea::Daw,
+        MutateDocument,
+    ),
+    verb(
         "daw_scan_plugins",
         "daw_scan_plugins",
         "Discover installed CLAP plugins",
@@ -687,6 +889,13 @@ pub const VERBS: &[VerbSpec] = &[
         "Bounce the song and publish the master asset",
         VerbArea::Daw,
         MutateDocument,
+    ),
+    verb(
+        "daw_export",
+        "daw_export <dir>",
+        "Bounce the song and write its master and stem WAVs",
+        VerbArea::Daw,
+        WriteOutput,
     ),
     verb(
         "daw_play_offline",
@@ -1043,6 +1252,41 @@ pub const VERBS: &[VerbSpec] = &[
         "math_graph_save",
         "Store the math graph in the project",
         VerbArea::MathGraph,
+        MutateDocument,
+    ),
+    verb(
+        "image_import",
+        "image_import <path>",
+        "Import a PNG, JPEG or OpenEXR picture as a new layer",
+        VerbArea::Image,
+        MutateDocument,
+    ),
+    verb(
+        "image_import_undo",
+        "image_import_undo",
+        "Remove the last imported picture",
+        VerbArea::Image,
+        MutateDocument,
+    ),
+    verb(
+        "media_footage",
+        "media_footage",
+        "List the media clips and the files they play",
+        VerbArea::Media,
+        ReadOnly,
+    ),
+    verb(
+        "media_bind",
+        "media_bind <clip_id> <path>",
+        "Play a video or audio file in a media clip",
+        VerbArea::Media,
+        MutateDocument,
+    ),
+    verb(
+        "media_unbind",
+        "media_unbind <clip_id>",
+        "Return a media clip to its generated content",
+        VerbArea::Media,
         MutateDocument,
     ),
     verb(
@@ -1424,6 +1668,37 @@ pub fn find(name: &str) -> Option<&'static VerbSpec> {
 /// The verbs of one area, in table order.
 pub fn in_area(area: VerbArea) -> impl Iterator<Item = &'static VerbSpec> {
     VERBS.iter().filter(move |spec| spec.area == area)
+}
+
+/// The one-line answer to `help [topic]`. A topic is an area, a verb or an alias.
+pub fn help(topic: Option<&str>) -> Result<String, String> {
+    let Some(topic) = topic else {
+        let areas: Vec<_> = VerbArea::ALL
+            .iter()
+            .map(|&area| format!("{} ({})", area.name(), in_area(area).count()))
+            .collect();
+        return Ok(format!(
+            "areas: {}; help <area> lists its verbs and help <verb> describes one",
+            areas.join(", ")
+        ));
+    };
+    if let Some(&area) = VerbArea::ALL.iter().find(|area| area.name() == topic) {
+        let verbs: Vec<_> = in_area(area).map(|spec| spec.name).collect();
+        return Ok(format!("{topic} verbs: {}", verbs.join(", ")));
+    }
+    let spec = find(topic)
+        .ok_or_else(|| format!("no area or verb is named '{topic}'; help lists the areas"))?;
+    let mut text = format!(
+        "{}: {}; area {}, scope {}",
+        spec.usage,
+        spec.summary,
+        spec.area.name(),
+        spec.permission_scope.name()
+    );
+    if !spec.aliases.is_empty() {
+        text.push_str(&format!("; also {}", spec.aliases.join(", ")));
+    }
+    Ok(text)
 }
 
 /// Fails on the first name or alias that appears twice.
