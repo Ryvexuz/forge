@@ -1,6 +1,6 @@
 //! Interrupted interactive sessions leave a numbered project next to the
 //! original. Starting another session never adopts an old recovery slot.
-use super::{StudioSessionData, storage};
+use super::storage;
 use crate::DesktopStudioApp;
 use foundation::sha256::sha256;
 use std::{
