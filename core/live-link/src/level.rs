@@ -1,6 +1,7 @@
 //! Shared portable level interchange format (`BSLEVEL 1`) bridging `desktop-studio`,
 //! `game-editor`, and `game-runtime` (`broadsword-game --level <path>`) under ADR 0004.
 
+use std::collections::BTreeSet;
 use std::fmt;
 use std::fs;
 use std::path::Path;
@@ -71,6 +72,7 @@ impl LevelEntityKind {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct LevelEntity {
+    /// Unique, nonzero identity with room for the editor's next ID.
     pub id: u64,
     pub name: String,
     pub kind: LevelEntityKind,
@@ -219,7 +221,20 @@ impl PlayableLevel {
                 return Err(LevelError::NonFinite(format!("stamp[{idx}].delta_y")));
             }
         }
+        let mut ids = BTreeSet::new();
         for (idx, e) in self.entities.iter().enumerate() {
+            if e.id == 0 || e.id == u64::MAX {
+                return Err(LevelError::OutOfRange(format!(
+                    "entity[{idx}] has unusable ID {}",
+                    e.id
+                )));
+            }
+            if !ids.insert(e.id) {
+                return Err(LevelError::Malformed(format!(
+                    "duplicate entity ID {}",
+                    e.id
+                )));
+            }
             validate_safe_name(&e.name)?;
             check_vec3("entity.pos", e.pos)?;
             if !e.yaw.is_finite() {
@@ -261,9 +276,9 @@ impl PlayableLevel {
         out.push_str(LEVEL_HEADER);
         out.push('\n');
         out.push_str(&format!(
-            "world,{},{:.6},{:.6},{:.6},{:.6},{:.6}\n",
+            "world,{},{},{:.6},{:.6},{:.6},{:.6}\n",
             self.name,
-            self.terrain_world_size,
+            positive_decimal(self.terrain_world_size),
             self.terrain_height_scale,
             self.player_spawn[0],
             self.player_spawn[1],
@@ -284,8 +299,12 @@ impl PlayableLevel {
         }
         for st in &self.sculpt_stamps {
             out.push_str(&format!(
-                "stamp,{:.6},{:.6},{:.6},{:.6},{:.6}\n",
-                st.center[0], st.center[1], st.center[2], st.radius, st.delta_y
+                "stamp,{:.6},{:.6},{:.6},{},{:.6}\n",
+                st.center[0],
+                st.center[1],
+                st.center[2],
+                positive_decimal(st.radius),
+                st.delta_y
             ));
         }
         for e in &self.entities {
@@ -702,6 +721,17 @@ fn build_level_from_dem_cells(
     level.heightfield = Some(hf);
     level.validate()?;
     Ok(level)
+}
+
+/// Preserve the six-decimal format except when a strictly positive dimension
+/// would be serialized as zero and rejected on the next load.
+fn positive_decimal(value: f32) -> String {
+    let fixed = format!("{value:.6}");
+    if fixed == "0.000000" {
+        value.to_string()
+    } else {
+        fixed
+    }
 }
 
 fn validate_safe_name(name: &str) -> Result<(), LevelError> {
