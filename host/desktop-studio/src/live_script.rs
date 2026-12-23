@@ -2,12 +2,12 @@
 //!
 //! | verb | live document | bridge |
 //! |---|---|---|
-//! | `eda_live_thermal <name> <refdes=watts:height_mm\|@net=amps>...` | open `.bspcb2` board | [`eda_cad_thermal_bridge`] |
-//! | `geo_live_terrain <name> [dem.tif]` | imported GeoTIFF (or active Geo preset) | [`geo_terrain_bridge`] |
+//! | `eda_live_thermal <name> <refdes=watts:height_mm\|@net=amps>...` | open `.bspcb2` board | [`crate::eda_cad_thermal_bridge`] |
+//! | `geo_live_terrain <name> [dem.tif]` | imported GeoTIFF (or active Geo preset) | [`crate::geo_terrain_bridge`] |
 //! | `dcc_live_bundle <name> [ticks]` | open level | [`game_bundle_bridge`] |
-//! | `daw_live_mixdown <name> [target_lufs]` | open DAW song | [`daw_mixdown_bridge`] |
+//! | `daw_live_mixdown <name> [target_lufs]` | open DAW song | [`crate::daw_mixdown_bridge`] |
 //! | `image_live_pbr <name> [layer=channel]...` | painted image layers | [`pbr_texture_bridge`] |
-//! | `media_live_delivery <name> [target_lufs]` | media timeline | [`nle_delivery_bridge`] |
+//! | `media_live_delivery <name> [target_lufs]` | media timeline | [`crate::nle_delivery_bridge`] |
 //! | `dcc_live_lod <name> [ratio]...` | open model | [`dcc_lod_bridge`] |
 //! | `cad_live_fem <name> <material> <fix=side\|side=fx:fy:fz\|cells=n>...` | open CAD part | `live_adapters::cad_solid` |
 //! | `sim_live_case <name> [check_mesh]` | open Sim case/document | `live_adapters::sim_case` |
@@ -32,10 +32,14 @@
 //! To add a verb, register it under `VerbArea::Live`, name it in [`LIVE_VERBS`]
 //! and give it a `prepare_*` function and an arm in `prepare_live`.
 
+mod audio;
+mod engineering;
+mod geo;
+mod media;
+
 use std::collections::BTreeSet;
 use std::fs;
 use std::io::ErrorKind;
-use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
@@ -45,42 +49,21 @@ use foundation::sha256::sha256_reader;
 
 use crate::DesktopStudioApp;
 use crate::bridge_support::is_windows_reserved_name;
-use crate::cad_authoring::approximate_fem_status;
-use crate::cad_fem_bridge::StructuralMaterialSpec;
-use crate::cad_workspace::CadWorkspace;
-use crate::daw_mixdown_bridge::{self, DawMixdownSpec};
 use crate::dcc_lod_bridge::{self, DccMeshLodSpec};
-use crate::eda_cad_thermal_bridge::{self, EdaThermalBridgeSpec};
 use crate::game_bundle_bridge::{self, GameBundleEntitySpec, GameBundleSpec};
-use crate::geo_real_import::{self, GEO_IMPORTED_TERRAIN_DOC_KEY, RememberedGeoTerrain};
-use crate::geo_terrain_bridge::{self, GeoTerrainSpec};
 use crate::iw6_script::{clean, parse_count, parse_f64, safe_name};
-use crate::media_delivery::audio_mixdown::MixdownSpec;
-use crate::media_delivery::deliver::{DeliveryConfig, DeliveryJob, DeliveryReport};
-use crate::media_delivery::manifest_path_for;
-use crate::media_delivery::movie_sink::MovieAudioCodec;
-use crate::media_workspace::{MediaWorkspace, MediaWorkspaceConfig, workspace_with_footage};
-use crate::nle_delivery_bridge;
-use crate::pbr_texture_bridge::{self, PbrLayerChannel, PbrLayersBridgeSpec};
-use crate::project_docs::artifact_index::{ArtifactIndex, ArtifactRecord, normalize_path};
-use crate::verb_registry;
-
-use crate::live_adapters::cad_solid::{
-    BoxSide, CadSolidFemSpec, Load, OpenCadPart, Region, Support, run_cad_surface_fem,
-    tessellate_open_part,
-};
-use crate::live_adapters::daw_mixdown::{LiveMixdownOptions, live_mixdown_spec};
-use crate::live_adapters::eda_thermal::{
-    ComponentThermalInput, EdaThermalAdapterConfig, eda_thermal_spec_from_document,
-};
-use crate::live_adapters::geo_terrain::{self, DEFAULT_PRESET_GRID_DIM, PresetTerrain};
 use crate::live_adapters::level_bundle::{self, LevelBundleOptions, adapt_level_to_bundle};
-use crate::live_adapters::media_delivery::{MediaDeliveryOptions, deliver_media_workspace};
 use crate::live_adapters::model_lod::{LiveModelMesh, extract_from_model_scene};
 use crate::live_adapters::pbr_layers::{
     PbrLayerExtractConfig, extract_pbr_layers_spec_from_interactive,
 };
-use crate::live_adapters::sim_case::{self, SimCaseSpec};
+use crate::pbr_texture_bridge::{self, PbrLayerChannel, PbrLayersBridgeSpec};
+use crate::project_docs::artifact_index::{ArtifactIndex, ArtifactRecord, normalize_path};
+use crate::verb_registry;
+use audio::prepare_daw_mixdown;
+use engineering::{prepare_cad_fem, prepare_eda_thermal, prepare_sim_case};
+use geo::prepare_geo_terrain;
+use media::prepare_media_delivery;
 
 /// Script verbs handled by [`DesktopStudioApp::live_command`].
 pub(crate) const LIVE_VERBS: &[&str] = &[
@@ -128,262 +111,6 @@ fn run_name(name: &str) -> Result<String, String> {
         ));
     }
     Ok(name.to_owned())
-}
-
-fn prepare_eda_thermal(
-    app: &DesktopStudioApp,
-    name: &str,
-    loads: &[&str],
-) -> Result<LiveRun, String> {
-    let name = run_name(name)?;
-    let board = app
-        .eda_board_doc()
-        .ok_or("no board document is open (use eda_doc_open or eda_doc_new_reference)")?;
-    let mut config = EdaThermalAdapterConfig::for_board_size(board.width_mm, board.height_mm);
-    config.name_override = Some(name.clone());
-    for load in loads {
-        add_board_load(&mut config, load)?;
-    }
-    let spec = eda_thermal_spec_from_document(board, &config).map_err(|e| e.to_string())?;
-    Ok(LiveRun {
-        area: "eda",
-        name,
-        bridge: Box::new(move |dir, db| run_eda_thermal(&spec, dir, db)),
-    })
-}
-
-/// Adds `refdes=watts:height_mm`, `refdes=watts:height_mm:width_mm:depth_mm` or
-/// `@net=amps`.
-fn add_board_load(config: &mut EdaThermalAdapterConfig, load: &str) -> Result<(), String> {
-    let bad = || {
-        format!(
-            "bad load '{load}' (expected refdes=watts:height_mm[:width_mm:depth_mm] or @net=amps)"
-        )
-    };
-    let (target, values) = load.rsplit_once('=').ok_or_else(bad)?;
-    let known = if let Some(net) = target.strip_prefix('@') {
-        let amps = parse_f64(values, "current")?;
-        config.net_currents_a.insert(net.to_owned(), amps).is_some()
-    } else {
-        let values = values
-            .split(':')
-            .map(|value| parse_f64(value, "component load"))
-            .collect::<Result<Vec<_>, _>>()?;
-        let input = match values[..] {
-            [watts, height] => ComponentThermalInput::new(watts, height),
-            [watts, height, width, depth] => {
-                ComponentThermalInput::with_body_size(watts, height, width, depth)
-            }
-            _ => return Err(bad()),
-        };
-        config
-            .component_loads
-            .insert(target.to_owned(), input)
-            .is_some()
-    };
-    if known {
-        return Err(format!("'{target}' is given twice"));
-    }
-    Ok(())
-}
-
-fn run_eda_thermal(
-    spec: &EdaThermalBridgeSpec,
-    dir: &Path,
-    db: &mut AssetDb,
-) -> Result<LiveOutput, String> {
-    let out = eda_cad_thermal_bridge::run_eda_cad_thermal_bridge(spec, dir, db)
-        .map_err(|e| e.to_string())?;
-    let uri = |role: &str| out.artifact(role).map_or("", |a| a.uri.as_str());
-    Ok(LiveOutput {
-        reply: format!(
-            "manifest={};heatmap={};passed={};max_c={:.3};power_w={:.3}",
-            uri("manifest"),
-            uri("heatmap"),
-            out.passed,
-            out.thermal.max_c,
-            out.thermal.total_power_w
-        ),
-        status: format!(
-            "Live EDA thermal {}: max {:.1} C, {}",
-            out.name,
-            out.thermal.max_c,
-            if out.passed { "pass" } else { "fail" }
-        ),
-        files: out
-            .artifacts
-            .into_iter()
-            .map(|artifact| (artifact.uri, artifact.path))
-            .collect(),
-    })
-}
-
-enum GeoRunSource {
-    File,
-    Imported(String),
-    Preset(String),
-}
-
-fn prepare_geo_terrain(
-    app: &DesktopStudioApp,
-    name: &str,
-    dem: Option<&&str>,
-) -> Result<LiveRun, String> {
-    let name = run_name(name)?;
-    let (spec, source) = if let Some(dem) = dem {
-        let mut terrain =
-            geo_terrain::terrain_from_geotiff_path(Path::new(dem)).map_err(|e| e.to_string())?;
-        terrain.asset_name.clone_from(&name);
-        (
-            geo_terrain::geo_terrain_spec!(geo_terrain_bridge, terrain),
-            GeoRunSource::File,
-        )
-    } else if let Some(remembered) = app.remembered_geo_terrain()? {
-        let cached_grid = geo_real_import::last_imported_terrain_grid(&app.workspace.context.doc)?;
-        let mut terrain = geo_real_import::load_terrain_from_remembered(&remembered, cached_grid)?;
-        terrain.asset_name.clone_from(&name);
-        (
-            geo_terrain::geo_terrain_spec!(geo_terrain_bridge, terrain),
-            GeoRunSource::Imported(remembered.name),
-        )
-    } else {
-        let geo = &app.workspace.interactive.geo;
-        let preset_name = geo.preset_name().to_owned();
-        let preset = PresetTerrain {
-            asset_name: name.clone(),
-            preset_name: preset_name.clone(),
-            elevation_scale: f64::from(geo.elevation_scale),
-            seed: geo.seed,
-            ncols: DEFAULT_PRESET_GRID_DIM,
-            nrows: DEFAULT_PRESET_GRID_DIM,
-        };
-        let terrain = geo_terrain::terrain_from_preset(&preset).map_err(|e| e.to_string())?;
-        (
-            geo_terrain::geo_terrain_spec!(geo_terrain_bridge, terrain),
-            GeoRunSource::Preset(preset_name),
-        )
-    };
-    Ok(LiveRun {
-        area: "geo",
-        name,
-        bridge: Box::new(move |dir, db| run_geo_terrain(&spec, &source, dir, db)),
-    })
-}
-
-fn run_geo_terrain(
-    spec: &GeoTerrainSpec,
-    source: &GeoRunSource,
-    dir: &Path,
-    db: &mut AssetDb,
-) -> Result<LiveOutput, String> {
-    let out =
-        geo_terrain_bridge::run_geo_terrain_bridge(spec, dir, db).map_err(|e| e.to_string())?;
-    let files = out.artifacts;
-    let base_reply = format!(
-        "mesh={};metadata={};cells={}x{};triangles={};relief_m={:.3}",
-        files.mesh_uri,
-        files.metadata_uri,
-        out.ncols,
-        out.nrows,
-        out.mesh.triangle_count,
-        out.elevation_stats.relief_m
-    );
-    let (reply, status) = match source {
-        GeoRunSource::File => (
-            base_reply,
-            format!(
-                "Live terrain {}: {}x{} cells, {:.1} m relief",
-                out.asset_name, out.ncols, out.nrows, out.elevation_stats.relief_m
-            ),
-        ),
-        GeoRunSource::Imported(imported_name) => (
-            format!(
-                "{base_reply};source=imported;imported={}",
-                clean(imported_name)
-            ),
-            format!(
-                "Live terrain {} (imported {}): {}x{} cells, {:.1} m relief",
-                out.asset_name, imported_name, out.ncols, out.nrows, out.elevation_stats.relief_m
-            ),
-        ),
-        GeoRunSource::Preset(preset_name) => (
-            format!("{base_reply};source=preset;preset={}", clean(preset_name)),
-            format!(
-                "Live terrain {} (preset {}; no imported terrain): {}x{} cells, {:.1} m relief",
-                out.asset_name, preset_name, out.ncols, out.nrows, out.elevation_stats.relief_m
-            ),
-        ),
-    };
-    Ok(LiveOutput {
-        reply,
-        status,
-        files: vec![
-            (files.mesh_uri, files.mesh_path),
-            (files.png_uri, files.png_path),
-            (files.csv_uri, files.csv_path),
-            (files.metadata_uri, files.metadata_path),
-        ],
-    })
-}
-
-fn prepare_sim_case(
-    app: &DesktopStudioApp,
-    name: &str,
-    option: Option<&&str>,
-) -> Result<LiveRun, String> {
-    let name = run_name(name)?;
-    let check_mesh = match option {
-        None => false,
-        Some(&"check_mesh") => true,
-        Some(other) => {
-            return Err(format!(
-                "bad sim_live_case option '{other}' (expected check_mesh)"
-            ));
-        }
-    };
-    let spec = sim_case::extract_sim_case_spec(&name, &app.workspace.interactive.sim, check_mesh)
-        .map_err(|e| e.to_string())?;
-    Ok(LiveRun {
-        area: "sim",
-        name,
-        bridge: Box::new(move |dir, db| run_sim_case_live(&spec, dir, db)),
-    })
-}
-
-fn run_sim_case_live(
-    spec: &SimCaseSpec,
-    dir: &Path,
-    db: &mut AssetDb,
-) -> Result<LiveOutput, String> {
-    let out = sim_case::run_sim_case(spec, dir, db).map_err(|e| e.to_string())?;
-    Ok(LiveOutput {
-        reply: format!(
-            "manifest={};solution={};profile={};case={};tets={};dofs={};max_deflection_mm={:.6};max_stress_mpa={:.3};check_mesh={};converged={}",
-            out.manifest.uri,
-            out.beam_solution.uri,
-            out.profile_csv.uri,
-            out.case_name,
-            out.solution.tet_count,
-            out.solution.dof_count,
-            out.max_deflection_mm,
-            out.max_stress_mpa,
-            out.check_mesh,
-            out.solution.mesh_convergence_verified,
-        ),
-        status: format!(
-            "Live Sim {}: {} ({} tets, d={:.2}mm, stress={:.1}MPa)",
-            out.name,
-            out.case_name,
-            out.solution.tet_count,
-            out.max_deflection_mm,
-            out.max_stress_mpa,
-        ),
-        files: vec![
-            (out.beam_solution.uri, out.beam_solution.path),
-            (out.profile_csv.uri, out.profile_csv.path),
-            (out.manifest.uri, out.manifest.path),
-        ],
-    })
 }
 
 fn prepare_level_bundle(
@@ -435,60 +162,6 @@ fn run_level_bundle(
             (out.replay_report_uri, out.replay_report_path),
             (out.manifest_uri, out.manifest_path),
         ],
-    })
-}
-
-fn prepare_daw_mixdown(
-    app: &DesktopStudioApp,
-    name: &str,
-    target_lufs: Option<&&str>,
-) -> Result<LiveRun, String> {
-    let name = run_name(name)?;
-    let song = app
-        .daw_workspace()
-        .ok_or("no DAW song is open (use daw_open or daw_load)")?;
-    let mut options = LiveMixdownOptions::new(&name);
-    if let Some(target) = target_lufs {
-        options.target_lufs = parse_f64(target, "target_lufs")?;
-    }
-    let live = live_mixdown_spec(song, &options).map_err(|e| e.to_string())?;
-    Ok(LiveRun {
-        area: "daw",
-        name,
-        bridge: Box::new(move |dir, db| run_daw_mixdown(&live.spec, dir, db)),
-    })
-}
-
-fn run_daw_mixdown(
-    spec: &DawMixdownSpec,
-    dir: &Path,
-    db: &mut AssetDb,
-) -> Result<LiveOutput, String> {
-    let out =
-        daw_mixdown_bridge::run_daw_mixdown_bridge(spec, dir, db).map_err(|e| e.to_string())?;
-    let uri = |role: &str| out.artifact(role).map_or("", |a| a.uri.as_str());
-    let loudness = &out.master_loudness;
-    Ok(LiveOutput {
-        reply: format!(
-            "manifest={};master={};stems={};seconds={:.3};lufs={:.2};true_peak_dbtp={:.2}",
-            uri("manifest"),
-            uri("master_wav"),
-            out.stems.len(),
-            out.program_duration_secs,
-            loudness.integrated_lufs,
-            loudness.true_peak_dbtp
-        ),
-        status: format!(
-            "Live mixdown {}: {} stems, {:.1} LUFS",
-            out.name,
-            out.stems.len(),
-            loudness.integrated_lufs
-        ),
-        files: out
-            .artifacts
-            .into_iter()
-            .map(|artifact| (artifact.uri, artifact.path))
-            .collect(),
     })
 }
 
@@ -574,87 +247,6 @@ fn run_pbr_layers(
     })
 }
 
-fn prepare_media_delivery(
-    app: &DesktopStudioApp,
-    name: &str,
-    target_lufs: Option<&&str>,
-) -> Result<LiveRun, String> {
-    let name = run_name(name)?;
-    nle_delivery_bridge::validate_delivery_name(&name).map_err(|e| e.to_string())?;
-    let mut options = MediaDeliveryOptions::ebu_r128(&name);
-    if let Some(target) = target_lufs {
-        options.target_lufs = parse_f64(target, "target_lufs")?;
-    }
-    let mut workspace = media_timeline_copy(app)?;
-    Ok(LiveRun {
-        area: "media",
-        name,
-        bridge: Box::new(move |dir, db| run_media_delivery(&mut workspace, &options, dir, db)),
-    })
-}
-
-/// A copy of the media timeline that a worker can render. It is built from the
-/// Media Studio clip list, as opening the project does. An open media workspace
-/// adds its format, grade, display transform and title. Clips bound to a file
-/// play it.
-fn media_timeline_copy(app: &DesktopStudioApp) -> Result<MediaWorkspace, String> {
-    let Some(open) = app.media_workspace() else {
-        return footage_timeline(app, MediaWorkspaceConfig::LIVE);
-    };
-    let mut copy = footage_timeline(app, open.config())?;
-    copy.set_grade(open.grade())?;
-    copy.set_display(open.display().clone())?;
-    if let (Some(title), Some(start_sec)) = (open.title_comp(), open.title_start_sec()) {
-        copy.set_title(title.clone(), start_sec)?;
-    }
-    Ok(copy)
-}
-
-/// The media clip list as a timeline that plays bound files. Fails when one of
-/// them is missing or cannot be decoded.
-fn footage_timeline(
-    app: &DesktopStudioApp,
-    config: MediaWorkspaceConfig,
-) -> Result<MediaWorkspace, String> {
-    if let Some(problem) = app.media_footage().into_iter().find_map(|f| f.problem) {
-        return Err(problem.to_string());
-    }
-    let media = &app.workspace.interactive.media;
-    let bound = app.media_import.bindings(&media.clips);
-    workspace_with_footage(media, config, &bound)
-}
-
-fn run_media_delivery(
-    workspace: &mut MediaWorkspace,
-    options: &MediaDeliveryOptions,
-    dir: &Path,
-    db: &mut AssetDb,
-) -> Result<LiveOutput, String> {
-    let out = deliver_media_workspace(workspace, options, dir, db).map_err(|e| e.to_string())?;
-    let uri = |role: &str| out.artifact(role).map_or("", |a| a.uri.as_str());
-    Ok(LiveOutput {
-        reply: format!(
-            "manifest={};edl={};events={};frames={};lufs={:.2}",
-            uri("manifest"),
-            uri("edl"),
-            out.events.len(),
-            out.program_frames,
-            out.loudness.integrated_lufs
-        ),
-        status: format!(
-            "Live delivery {}: {} events, {} frames",
-            out.name,
-            out.events.len(),
-            out.program_frames
-        ),
-        files: out
-            .artifacts
-            .into_iter()
-            .map(|artifact| (artifact.uri, artifact.path))
-            .collect(),
-    })
-}
-
 fn prepare_model_lod(
     app: &DesktopStudioApp,
     name: &str,
@@ -717,132 +309,6 @@ fn run_model_lod(
             .into_iter()
             .map(|artifact| (artifact.uri, artifact.path))
             .collect(),
-    })
-}
-
-/// Tessellates the open part and studies it under the given supports and loads:
-/// `fix=side` holds a side of the bounding box, `side=fx:fy:fz` spreads a force
-/// in newtons over one, and `cells=n` sets the mesh cells along the longest axis.
-fn prepare_cad_fem(
-    app: &DesktopStudioApp,
-    name: &str,
-    material: &str,
-    args: &[&str],
-) -> Result<LiveRun, String> {
-    use fem::voxel_mesh::VoxelResolution;
-
-    const DEFAULT_CELLS: usize = 16;
-
-    fn side(name: &str) -> Result<Region, String> {
-        Ok(Region::Side(match name {
-            "x_min" => BoxSide::XMin,
-            "x_max" => BoxSide::XMax,
-            "y_min" => BoxSide::YMin,
-            "y_max" => BoxSide::YMax,
-            "z_min" => BoxSide::ZMin,
-            "z_max" => BoxSide::ZMax,
-            _ => {
-                return Err(format!(
-                    "bad side '{name}' (expected x_min|x_max|y_min|y_max|z_min|z_max)"
-                ));
-            }
-        }))
-    }
-
-    let name = run_name(name)?;
-    let material = match material {
-        "steel" => StructuralMaterialSpec::steel_1018(),
-        "aluminum" => StructuralMaterialSpec::aluminum_6061(),
-        "titanium" => StructuralMaterialSpec::titanium_ti6al4v(),
-        _ => {
-            return Err(format!(
-                "bad material '{material}' (expected steel|aluminum|titanium)"
-            ));
-        }
-    };
-    let mut spec = CadSolidFemSpec {
-        name: name.clone(),
-        resolution: VoxelResolution::CellsAlongLongestAxis(DEFAULT_CELLS),
-        material_name: material.name,
-        youngs_pa: material.youngs_pa,
-        poisson: material.poisson,
-        supports: Vec::new(),
-        loads: Vec::new(),
-    };
-    let mut cells = None;
-    for arg in args {
-        let (key, value) = arg.split_once('=').ok_or_else(|| {
-            format!("bad argument '{arg}' (expected fix=side, side=fx:fy:fz or cells=n)")
-        })?;
-        match key {
-            "fix" => spec
-                .supports
-                .push(Support::clamp(format!("fix_{value}"), side(value)?)),
-            "cells" => {
-                let count = parse_count(Some(&value), "cells", DEFAULT_CELLS)?;
-                if cells.replace(count).is_some() {
-                    return Err("'cells' is given twice".to_owned());
-                }
-                spec.resolution = VoxelResolution::CellsAlongLongestAxis(count);
-            }
-            _ => {
-                let region = side(key)?;
-                let force = value
-                    .split(':')
-                    .map(|axis| parse_f64(axis, "force"))
-                    .collect::<Result<Vec<_>, _>>()?;
-                let force_n = force
-                    .try_into()
-                    .map_err(|_| format!("bad force '{value}' (expected fx:fy:fz in newtons)"))?;
-                spec.loads.push(Load {
-                    name: format!("load_{key}"),
-                    region,
-                    force_n,
-                });
-            }
-        }
-    }
-    spec.validate().map_err(|e| e.to_string())?;
-
-    let part = app.active_cad_part().ok_or("no CAD part is open")?;
-    let surface = tessellate_open_part(&OpenCadPart {
-        part_id: part.part_id(),
-        session: part.as_live().map(CadWorkspace::occt_session),
-        lin_deflection_mm: part.tess_lin_deflection_mm(),
-        ang_deflection_rad: part.tess_ang_deflection_rad(),
-    })
-    .map_err(|e| e.to_string())?;
-
-    let bridge = move |dir: &Path, db: &mut AssetDb| {
-        let out = run_cad_surface_fem(&surface, &spec, dir, db).map_err(|e| e.to_string())?;
-        let solution = &out.solution;
-        Ok(LiveOutput {
-            // The peak stress of a voxel mesh is approximate, so the key says so.
-            reply: format!(
-                "report={};mesh={};tets={};max_displacement_mm={:.6};approx_peak_mpa={:.3};volume_error={:.4}",
-                out.report.uri,
-                out.result_mesh.uri,
-                solution.mesh.tets.len(),
-                solution.max_displacement_m * 1e3,
-                solution.peak_von_mises_pa / 1e6,
-                solution.voxel.relative_volume_error
-            ),
-            status: approximate_fem_status(&format!(
-                "Live CAD FEM {}: {} tets, {:.4} mm",
-                spec.name,
-                solution.mesh.tets.len(),
-                solution.max_displacement_m * 1e3
-            )),
-            files: vec![
-                (out.report.uri, out.report.path),
-                (out.result_mesh.uri, out.result_mesh.path),
-            ],
-        })
-    };
-    Ok(LiveRun {
-        area: "cad",
-        name,
-        bridge: Box::new(bridge),
     })
 }
 
@@ -1292,169 +758,6 @@ impl DesktopStudioApp {
                 ))
             }
         }
-    }
-
-    /// `media_deliver <out> [start end]`, playing the files clips are bound to.
-    ///
-    /// [`Self::deliver_media_4k`] renders generated content only, so it handles
-    /// timelines without bound clips.
-    pub(crate) fn deliver_media_movie(&mut self, tokens: &[&str]) -> Result<String, String> {
-        if self.media_footage().is_empty() {
-            return self.media_deliver_command(tokens);
-        }
-        let frame = |what: &str, text: &str| {
-            text.parse::<u64>()
-                .map_err(|_| format!("invalid {what} frame '{text}'"))
-        };
-        let (out, range) = match tokens {
-            [_, out] => (*out, None),
-            [_, out, start, end] => (*out, Some(frame("start", start)?..frame("end", end)?)),
-            _ => {
-                let usage = verb_registry::find("media_deliver").map_or("", |spec| spec.usage);
-                return Err(format!("usage: {usage}"));
-            }
-        };
-        let report = self.deliver_footage_movie(Path::new(out), range)?;
-        let m = &report.manifest;
-        Ok(format!(
-            "frames={};size={}x{};video={};audio={};samples={};av_equal={};sha256={};manifest={}",
-            m.frame_count,
-            m.width,
-            m.height,
-            m.video_codec,
-            m.audio_codec,
-            m.audio_sample_count,
-            m.av_duration_equal,
-            m.sha256_hex,
-            report
-                .manifest_path
-                .as_deref()
-                .map_or_else(String::new, |p| p.display().to_string()),
-        ))
-    }
-
-    /// As [`Self::deliver_media_4k`], from a timeline that plays bound files.
-    fn deliver_footage_movie(
-        &mut self,
-        output: &Path,
-        range: Option<Range<u64>>,
-    ) -> Result<DeliveryReport, String> {
-        let config = MediaWorkspaceConfig::LIVE;
-        let timeline = footage_timeline(self, config)?;
-        if timeline.frame_count() == 0 {
-            return Err("Media timeline is empty".into());
-        }
-        let mixdown = MixdownSpec::from_media_workspace(&timeline)?;
-        let codec = match output.extension() {
-            Some(ext) if ext.eq_ignore_ascii_case("mov") => MovieAudioCodec::Pcm16,
-            _ => MovieAudioCodec::Aac { bitrate_kbps: 256 },
-        };
-        let mut delivery = DeliveryConfig::uhd_4k(output, config.fps)
-            .with_manifest_path(manifest_path_for(output))
-            .with_audio_codec(codec);
-        if let Some(range) = range {
-            delivery = delivery.with_range(range);
-        }
-        let report = DeliveryJob::new(delivery)
-            .and_then(|job| {
-                job.deliver(
-                    timeline.edit(),
-                    timeline.source().clone(),
-                    &mixdown,
-                    &mut |_| {},
-                )
-            })
-            .map_err(|e| e.to_string())?;
-        self.mode_status = format!(
-            "Delivered {} ({} frames)",
-            report.output_path.display(),
-            report.movie.frames
-        );
-        Ok(report)
-    }
-
-    /// Every media clip with the file it plays, for the `media_footage` verb.
-    pub(crate) fn media_footage_report(&self) -> String {
-        let footage = self.media_footage();
-        let clips = &self.workspace.interactive.media.clips;
-        let mut reply = format!("clips={};bound={}", clips.len(), footage.len());
-        for clip in clips {
-            let kind = if clip.track == 0 { "video" } else { "audio" };
-            let content = match footage.iter().find(|f| f.clip_id == clip.id) {
-                None => "generated".to_owned(),
-                Some(bound) => {
-                    let mut text = clean(&bound.footage.path.display().to_string());
-                    if let Some(problem) = &bound.problem {
-                        text.push_str(&format!(" ({})", clean(&problem.to_string())));
-                    }
-                    text
-                }
-            };
-            reply.push_str(&format!(
-                ";{}:{kind}:{}={content}",
-                clip.id,
-                clean(&clip.name)
-            ));
-        }
-        reply
-    }
-
-    /// Returns metadata for the last imported real GeoTIFF terrain, checking
-    /// the current session's `AssetDb` first and then the saved project
-    /// document (`geo_imported_terrain`) when reopened from disk.
-    pub fn remembered_geo_terrain(&self) -> Result<Option<RememberedGeoTerrain>, String> {
-        if let Some(info) = geo_real_import::last_imported_terrain(&self.workspace.context.doc)? {
-            return Ok(Some(info));
-        }
-        match self.project_doc(GEO_IMPORTED_TERRAIN_DOC_KEY) {
-            Some(payload) => geo_real_import::decode_remembered_terrain(&payload).map(Some),
-            None => Ok(None),
-        }
-    }
-
-    /// Returns `true` when a real terrain has been imported in this session or
-    /// remembered in the open project.
-    #[must_use]
-    pub fn has_imported_geo_terrain(&self) -> bool {
-        self.remembered_geo_terrain().ok().flatten().is_some()
-    }
-
-    /// Stages the last imported terrain metadata into the open project's
-    /// studio documents so it survives project save and reopen.
-    pub fn sync_remembered_geo_terrain_doc(&mut self) -> Result<bool, String> {
-        let Some(info) = geo_real_import::last_imported_terrain(&self.workspace.context.doc)?
-        else {
-            return Ok(false);
-        };
-        let encoded = geo_real_import::encode_remembered_terrain(&info)?;
-        self.set_project_doc(GEO_IMPORTED_TERRAIN_DOC_KEY, encoded)?;
-        Ok(true)
-    }
-
-    /// Runs `geo_live_terrain` on an explicit GeoTIFF path, the last imported
-    /// terrain by default, or Geo Studio's active preset when none was imported.
-    pub fn run_geo_live_terrain(
-        &mut self,
-        name: &str,
-        dem: Option<&Path>,
-    ) -> Result<String, String> {
-        let dem_str = dem
-            .map(|p| {
-                p.to_str()
-                    .ok_or_else(|| format!("DEM path is not valid UTF-8: {}", p.display()))
-            })
-            .transpose()?;
-        let run = prepare_geo_terrain(self, name, dem_str.as_ref())?;
-        self.run_live(run)
-    }
-
-    /// Runs `sim_live_case` on the open Sim Analysis case/document, matching
-    /// the Sim Studio UI solve (`check_mesh = false`) or 2x mesh check
-    /// (`check_mesh = true`).
-    pub fn run_sim_live_case(&mut self, name: &str, check_mesh: bool) -> Result<String, String> {
-        let option = check_mesh.then_some("check_mesh");
-        let run = prepare_sim_case(self, name, option.as_ref())?;
-        self.run_live(run)
     }
 
     /// Checks the project's indexed files against the disk.
