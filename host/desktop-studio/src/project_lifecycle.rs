@@ -9,13 +9,16 @@
 //! opened or last saved.
 use crate::{
     DesktopStudioApp,
+    daw_io::RecordState,
     dcc_stage::DccStageState,
-    material_graph_session,
+    document_undo::DocumentKind,
+    eda_board_doc::EdaBoardDocument,
+    image_import, material_graph_session,
     modes_ui::{UiRect, draw_button, resolve_scratch_file},
     path_requests::{
-        PathRequestKind, PathRequestOptions, PathRequestOutcome, PathRequestPhase,
-        check_parent_folder, check_writable_target, display_file_label, normalize_request_path,
-        target_exists, validate_read_target,
+        AuthoringPathKind, PathKind, PathRequestKind, PathRequestOptions, PathRequestOutcome,
+        PathRequestPhase, check_new_folder_target, check_parent_folder, check_writable_target,
+        display_file_label, normalize_request_path, target_exists, validate_read_target,
     },
     project_docs,
     session::StudioSessionData,
@@ -253,7 +256,7 @@ fn current_image_doc_digest(app: &DesktopStudioApp) -> Option<Digest> {
     Some(sha256(&bytes))
 }
 
-/// Studio adds `.bssession` when the typed name has no extension.
+/// Studio adds `.bssession` when the typed name does not end in it.
 fn project_file(raw: &str) -> Result<PathBuf, String> {
     normalize_request_path(PathRequestKind::ProjectSaveAs, raw)
 }
@@ -284,14 +287,18 @@ impl DesktopStudioApp {
     }
 
     /// Opens the in-app typed path prompt for a project, export, or import request.
-    pub fn open_path_request(&mut self, kind: PathRequestKind, initial_text: impl Into<String>) {
+    pub fn open_path_request(
+        &mut self,
+        kind: impl Into<PathKind>,
+        initial_text: impl Into<String>,
+    ) {
         self.open_path_request_with_options(kind, initial_text, PathRequestOptions::default());
     }
 
     /// Opens the in-app typed path prompt with explicit path validation options.
     pub fn open_path_request_with_options(
         &mut self,
-        kind: PathRequestKind,
+        kind: impl Into<PathKind>,
         initial_text: impl Into<String>,
         options: PathRequestOptions,
     ) {
@@ -315,7 +322,8 @@ impl DesktopStudioApp {
     ///
     /// For write requests targeting an existing file, the first submission
     /// transitions into `ConfirmOverwrite` without modifying the file.
-    /// Submitting again confirms the overwrite.
+    /// Submitting again confirms the overwrite. Folder requests refuse a
+    /// folder with content instead, so there is nothing to confirm.
     pub fn submit_path_request(&mut self) -> Result<PathRequestOutcome, String> {
         let Some(req) = self.path_requests.active().cloned() else {
             return Err("No active path request".into());
@@ -337,7 +345,7 @@ impl DesktopStudioApp {
                         self.mode_status = err.clone();
                         return Err(err);
                     }
-                    if target_exists(&path) {
+                    if !req.kind.is_folder() && target_exists(&path) {
                         if path.is_dir() {
                             let err = format!("Target path is a directory: {}", path.display());
                             self.path_requests.fail_to_editing(err.clone());
@@ -430,12 +438,12 @@ impl DesktopStudioApp {
                 match self.open_project_discarding(&target) {
                     Ok(()) => {
                         self.path_requests.finish_completed(
-                            PathRequestKind::ProjectOpen,
+                            PathRequestKind::ProjectOpen.into(),
                             target.clone(),
                             false,
                         );
                         Ok(PathRequestOutcome::Completed {
-                            kind: PathRequestKind::ProjectOpen,
+                            kind: PathRequestKind::ProjectOpen.into(),
                             path: target,
                             overwrote_existing: false,
                         })
@@ -513,6 +521,129 @@ impl DesktopStudioApp {
     }
 
     fn execute_path_request(
+        &mut self,
+        kind: PathKind,
+        path: &Path,
+        allow_overwrite: bool,
+        create_missing_parents: bool,
+    ) -> Result<PathBuf, String> {
+        match kind {
+            PathKind::Studio(kind) => {
+                self.execute_studio_path(kind, path, allow_overwrite, create_missing_parents)
+            }
+            PathKind::Authoring(kind) => self
+                .execute_authoring_path(kind, path, allow_overwrite, create_missing_parents)
+                .map(|()| path.to_path_buf()),
+        }
+    }
+
+    fn execute_authoring_path(
+        &mut self,
+        kind: AuthoringPathKind,
+        path: &Path,
+        allow_overwrite: bool,
+        create_missing_parents: bool,
+    ) -> Result<(), String> {
+        use AuthoringPathKind as A;
+        let (parents, overwrite) = (create_missing_parents, allow_overwrite);
+        // Refuse an unusable target before rendering anything for it.
+        if kind.is_write() {
+            check_parent_folder(path, parents)?;
+            if kind.is_folder() {
+                check_new_folder_target(path)?;
+            } else {
+                check_writable_target(path)?;
+            }
+        } else {
+            validate_read_target(kind, path)?;
+        }
+        match kind {
+            A::ImportDawWav => self.import_daw_wav(path).map(drop),
+            A::ExportDawWav => self.export_daw_wav_to_path(path, parents, overwrite),
+            A::ExportDawStems => self.export_daw_stems_to_folder(path, parents),
+            A::OpenDawSong => self.open_daw_song(path),
+            A::SaveDawSong => self.save_daw_song_to_path(path, parents, overwrite),
+            A::ImportFootage => self.import_footage(path),
+            A::ImportPicture => self.import_picture(path),
+            A::ExportMediaMp4 => self.export_media_mp4_to_path(path, parents, overwrite),
+            A::ExportMediaEdl => self.export_media_edl_to_path(path, parents, overwrite),
+            A::ExportEdaGerber => self.export_eda_gerber_to_folder(path, parents),
+            A::OpenEdaBoard => self.open_eda_board(path),
+            A::SaveEdaBoard => self.save_eda_board_to_path(path, parents, overwrite),
+            A::ExportCadPartStep => self.export_cad_part_step_to_path(path, parents, overwrite),
+            A::ExportCadPartDxf => self.export_cad_part_dxf_to_path(path, parents, overwrite),
+            A::OpenModel => self
+                .model_command(&format!("model_open {}", path.display()))
+                .map(drop),
+            A::SaveModel => self.save_model_to_path(path, parents, overwrite),
+            A::ExportGamePackage => self.export_game_package_to_folder(path, parents),
+        }
+    }
+
+    /// Opens a `.daw` song in the DAW workspace. Edits saved neither in the
+    /// song's file nor in the project are not replaced.
+    fn open_daw_song(&mut self, path: &Path) -> Result<(), String> {
+        let was_open = self.daw_workspace().is_some();
+        self.open_daw_workspace()?;
+        let ws = self.shown_daw_workspace()?;
+        if !matches!(
+            ws.recording_state(),
+            RecordState::Idle | RecordState::Failed(_)
+        ) {
+            return Err("Finish the recording before opening another song".into());
+        }
+        if ws.dirty() && self.dirty_documents().contains(&StudioDoc::Daw) {
+            return Err("Save the song before opening another".into());
+        }
+        if let Err(error) = self.shown_daw_workspace()?.load_daw_file(path) {
+            if !was_open {
+                self.close_daw_workspace()?;
+            }
+            return Err(error);
+        }
+        self.sync_daw_ui_summary();
+        self.mode_status = format!("Opened song {}", file_label(path));
+        Ok(())
+    }
+
+    /// Binds the selected Media clip to `path`.
+    fn import_footage(&mut self, path: &Path) -> Result<(), String> {
+        let media = &self.workspace.interactive.media;
+        let clip = media
+            .clips
+            .get(media.selected_clip_idx)
+            .ok_or("Select a Media clip first")?
+            .id;
+        self.bind_media_clip(clip, path).map(drop)
+    }
+
+    fn import_picture(&mut self, path: &Path) -> Result<(), String> {
+        let layer = self
+            .import_image_file(path, &image_import::default_decode_limits())
+            .map_err(|e| e.to_string())?;
+        self.mode_status = format!(
+            "Imported {} ({}x{})",
+            layer.layer_name, layer.width, layer.height
+        );
+        Ok(())
+    }
+
+    /// Opens a `.bspcb2` board. A board saved neither in its file nor in the
+    /// project is not replaced.
+    fn open_eda_board(&mut self, path: &Path) -> Result<(), String> {
+        if self.eda_doc_dirty() && self.eda_dirty() {
+            return Err("Save the board before opening another".into());
+        }
+        let board = EdaBoardDocument::open(path)?;
+        self.mode_status = format!("Opened board {}", board.name);
+        self.set_eda_board_doc(Some(board));
+        self.mark_eda_doc_saved();
+        // The grid board shares this history and may still be unsaved.
+        self.clear_document_history(DocumentKind::Eda, !self.eda_copper_dirty());
+        Ok(())
+    }
+
+    fn execute_studio_path(
         &mut self,
         kind: PathRequestKind,
         path: &Path,
@@ -871,11 +1002,13 @@ impl DesktopStudioApp {
         *state.saved_docs.borrow_mut() = docs_digest(&data.studio_docs);
     }
 
-    /// Record a project file as the current one after a load or save.
-    pub(crate) fn adopt_project(&self, path: &Path, data: &StudioSessionData) {
+    /// Record a project file as the current one after a save. Undo history is
+    /// kept, and undoing back to this point is clean again.
+    fn adopt_project(&mut self, path: &Path, data: &StudioSessionData) {
         *self.project.path.borrow_mut() = Some(path.to_owned());
         *self.project.docs.borrow_mut() = data.studio_docs.clone();
         self.project_saved_as(data);
+        self.mark_all_documents_saved();
     }
 
     /// A loaded project brings its studio documents with it.
@@ -1050,6 +1183,7 @@ impl DesktopStudioApp {
         match next.load_session_from_path(path) {
             Ok(_) => {
                 *self = next;
+                self.clear_all_document_histories(true);
                 self.mode_status = format!("Opened project {}", file_label(path));
                 Ok(())
             }
@@ -1093,17 +1227,21 @@ impl DesktopStudioApp {
             return Ok(());
         }
         match self.load_session_from_path(&path) {
-            Ok(loaded) if !loaded.is_settings_only() => {
-                self.mode_status = format!("Reloaded project {} (F7)", file_label(&path));
+            Ok(loaded) => {
+                // The reload happens in place. A document that looks the same
+                // in both projects would otherwise keep the old undo entries.
+                self.clear_all_document_histories(true);
+                if !loaded.is_settings_only() {
+                    self.mode_status = format!("Reloaded project {} (F7)", file_label(&path));
+                }
             }
-            Ok(_) => {}
             Err(error) => self.mode_status = format!("Reload failed: {error}"),
         }
         Ok(())
     }
 
     /// Save to `path` and make it the current project.
-    pub(crate) fn save_project_to(&self, path: &Path) -> Result<(), String> {
+    fn save_project_to(&mut self, path: &Path) -> Result<(), String> {
         let data = self.write_project(path)?;
         self.adopt_project(path, &data);
         Ok(())
