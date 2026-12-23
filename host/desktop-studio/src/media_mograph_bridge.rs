@@ -10,6 +10,8 @@
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
+use crate::bridge_support::escape_json_str;
+
 use asset_db::{AssetDb, AssetId, AssetKind, sha256_hex};
 use color::linear::{linear_to_srgb_u8, srgb_to_linear_f32};
 use compositor::{CompGraph, CompOp, ImageRgba};
@@ -555,24 +557,6 @@ fn build_bg_plate_linear(spec: &MographSequenceSpec) -> Result<ImageRgba, String
     ImageRgba::filled(w, h, MAX_DIMENSION as usize, bg).map_err(|e| e.to_string())
 }
 
-fn json_escape(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for ch in s.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if c.is_control() => {
-                let _ = write!(out, "\\u{:04x}", c as u32);
-            }
-            c => out.push(c),
-        }
-    }
-    out
-}
-
 fn build_manifest_json(
     spec: &MographSequenceSpec,
     sequence_hash: u64,
@@ -585,17 +569,17 @@ fn build_manifest_json(
     let _ = writeln!(
         out,
         "  \"sequence_name\": \"{}\",",
-        json_escape(&spec.sequence_name)
+        escape_json_str(&spec.sequence_name)
     );
     let _ = writeln!(
         out,
         "  \"title_text\": \"{}\",",
-        json_escape(&spec.title_text)
+        escape_json_str(&spec.title_text)
     );
     let _ = writeln!(
         out,
         "  \"subtitle_text\": \"{}\",",
-        json_escape(&spec.subtitle_text)
+        escape_json_str(&spec.subtitle_text)
     );
     let _ = writeln!(out, "  \"width\": {},", spec.width);
     let _ = writeln!(out, "  \"height\": {},", spec.height);
@@ -627,7 +611,7 @@ fn build_manifest_json(
             out,
             "    {{\"frame_index\": {}, \"uri\": \"{}\", \"frame_hash\": \"{:016x}\", \"png_sha256\": \"{}\", \"byte_len\": {}}}{}",
             kf.frame_index,
-            json_escape(&kf.uri),
+            escape_json_str(&kf.uri),
             kf.frame_hash,
             kf.png_sha256,
             kf.png_bytes.len(),
