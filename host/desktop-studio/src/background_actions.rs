@@ -755,6 +755,7 @@ impl DesktopStudioApp {
     }
 
     fn install_mesh(&mut self, mesh: ImportedMesh) {
+        let name = mesh.file_name.clone();
         match mesh.source {
             MeshSource::Obj(source) => {
                 self.imported_glb_bytes = None;
@@ -768,6 +769,7 @@ impl DesktopStudioApp {
             }
         }
         self.activate_imported_dag(mesh.dag, false, mesh.status);
+        self.note_imported_mesh(name, true);
     }
 }
 

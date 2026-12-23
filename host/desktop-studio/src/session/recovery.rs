@@ -14,6 +14,8 @@ pub struct Recovery {
     copy: Option<(PathBuf, [u8; 32])>,
     next: Option<Instant>,
     pending: bool,
+    /// The last mesh reported as too large for the recovery copy.
+    omitted_mesh: Option<String>,
 }
 
 impl DesktopStudioApp {
@@ -33,6 +35,7 @@ impl Recovery {
             copy: None,
             next: None,
             pending: false,
+            omitted_mesh: None,
         }
     }
 
@@ -111,6 +114,14 @@ impl Recovery {
     pub fn checkpoint(&mut self, app: &DesktopStudioApp) -> Result<(), String> {
         crate::audio_mix::local(&self.project)?;
         let data = snapshot(app)?;
+        // The rest of the project is still worth a recovery copy.
+        let omitted = app.omitted_mesh_notice(&data);
+        if omitted != self.omitted_mesh {
+            if let Some(notice) = &omitted {
+                eprintln!("broadsword_studio: recovery copy: {notice}");
+            }
+            self.omitted_mesh = omitted;
+        }
         let digest = sha256(data.to_text().as_bytes());
         let (path, target) = if let Some((file, previous)) = &self.copy {
             if *previous == digest
@@ -187,7 +198,8 @@ fn snapshot(app: &DesktopStudioApp) -> Result<StudioSessionData, String> {
             .write()
             .map_err(|e| format!("Recovery graph draft: {e}"))?,
     );
-    // `capture_session` already carries the project's studio documents.
+    // `capture_session` already carries the project's other studio documents.
+    app.attach_imported_mesh(&mut data);
     Ok(data)
 }
 
