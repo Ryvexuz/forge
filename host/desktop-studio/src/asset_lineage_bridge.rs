@@ -585,7 +585,10 @@ pub struct BundleExportSpec {
     pub artifact_meta_keys: Vec<String>,
     /// Additional explicit relative artifact paths under `source_root` to include in the bundle.
     pub extra_artifacts: Vec<String>,
-    /// Optional subset of asset IDs to export (`None` exports the entire `AssetDb`).
+    /// None requests a full database backup, including unrelated records
+    /// and any local source paths in their metadata. For distribution supply
+    /// explicit roots, a fresh bundle directory and only intended extra artifacts.
+    /// A subset limits membership without redacting the selected metadata.
     pub root_asset_ids: Option<Vec<AssetId>>,
     /// When `root_asset_ids` is `Some`, also include transitive upstream dependencies.
     pub include_transitive_dependencies: bool,
@@ -959,10 +962,11 @@ pub struct BundleImportReport {
     pub imported_asset_count: usize,
     pub imported_edge_count: usize,
     pub imported_artifact_count: usize,
+    /// Bytes newly copied. Matching files already in place count as imported only.
     pub bytes_copied: u64,
     /// Mapping from bundle `AssetId` to destination `AssetDb`'s assigned `AssetId`.
     pub id_map: BTreeMap<AssetId, AssetId>,
-    /// Verified relative artifact paths copied into `dest_root`.
+    /// Verified relative artifact paths present under the destination root.
     pub imported_artifacts: Vec<String>,
     /// Store audit summary when the bundle included an `asset-db` store snapshot.
     pub store_audit: Option<StoreAuditSummary>,
@@ -1421,168 +1425,71 @@ pub fn export_portable_bundle(
     Ok(manifest)
 }
 
-/// Verify a portable bundle strictly and import its assets, dependency edges, provenance,
-/// and referenced artifacts into `dest_root` and `db`.
+/// Verify and import a portable bundle without overwriting a live revision.
 ///
-/// Fail-closed contract: manifest checksum, schema, path safety, symlink checks, DAG
-/// acyclicity, every payload hash, every artifact hash, optional store audit, and all
-/// `AssetDb` mutations are verified on a staged clone *before* `db` is mutated.
+/// A matching resident URI or file is reused. Conflicting data, ownership or
+/// ancestry fails the entire import. New files are staged and verified before
+/// publication, then adopted together with the staged database. A failed
+/// publication rolls back only this attempt's files and empty directories.
+/// Concurrent edits are retained and reported. As with any multi-file copy,
+/// other processes may see intermediate files and abrupt termination can
+/// interrupt rollback. Serialize writers to the destination.
 pub fn verify_and_import_bundle(
     bundle_dir: &Path,
     dest_root: &Path,
     db: &mut AssetDb,
 ) -> Result<BundleImportReport, AssetLineageError> {
-    validate_existing_real_dir(bundle_dir, "bundle_dir")?;
-    validate_target_dir_not_symlink(dest_root, "dest_root")?;
+    import_with_link(bundle_dir, dest_root, db, |from, to| {
+        fs::hard_link(from, to)
+    })
+}
 
-    // 1. Read and strictly verify manifest checksum, schema, bounds, paths, and DAG.
-    let manifest_rel = validate_relative_path(BUNDLE_MANIFEST_FILE)?;
-    let manifest_path = ensure_no_symlink_under_root(bundle_dir, &manifest_rel, true)?;
+fn import_with_link(
+    bundle_dir: &Path,
+    dest_root: &Path,
+    db: &mut AssetDb,
+    link: impl FnMut(&Path, &Path) -> std::io::Result<()>,
+) -> Result<BundleImportReport, AssetLineageError> {
+    let bundle = import_root(bundle_dir, "bundle_dir")?;
+    validate_existing_real_dir(&bundle, "bundle_dir")?;
+    let destination = import_root(dest_root, "dest_root")?;
+    if bundle.starts_with(&destination) || destination.starts_with(&bundle) {
+        return Err(AssetLineageError::InvalidPath {
+            path: dest_root.display().to_string(),
+            reason: "bundle and destination directories overlap".into(),
+        });
+    }
+
+    let manifest_path =
+        ensure_no_symlink_under_root(&bundle, Path::new(BUNDLE_MANIFEST_FILE), true)?;
     let manifest_bytes = read_regular_file_bounded(&manifest_path, MAX_MANIFEST_BYTES as u64)?;
     let manifest_text = String::from_utf8(manifest_bytes).map_err(|_| {
         AssetLineageError::ManifestCorrupt("bundle manifest is not valid UTF-8".to_owned())
     })?;
     let manifest = PortableBundleManifest::parse_and_verify(&manifest_text)?;
+    drop(manifest_text);
 
-    // 2. Verify optional embedded asset-db store snapshot if present.
     let store_audit = if manifest.has_store_snapshot {
-        let store_rel = validate_relative_path(BUNDLE_STORE_DIR)?;
-        let store_dir = ensure_no_symlink_under_root(bundle_dir, &store_rel, false)?;
-        let audit = verify_store_dir(&store_dir)?;
+        let store = ensure_no_symlink_under_root(&bundle, Path::new(BUNDLE_STORE_DIR), false)?;
+        let audit = verify_store_dir(&store)?;
         if !audit.is_clean() {
             return Err(AssetLineageError::StoreAuditFailed(audit.issues.join("; ")));
         }
+        verify_snapshot_members(&store, &manifest, &audit)?;
         Some(StoreAuditSummary::from_audit(audit))
     } else {
         None
     };
 
-    // 3. Verify every payload file in bundle_dir and load verified bytes for staging.
-    let mut verified_payloads: BTreeMap<String, Vec<u8>> = BTreeMap::new();
-    for asset in &manifest.assets {
-        if verified_payloads.contains_key(&asset.sha256_hex) {
-            continue;
-        }
-        let payload_rel = validate_relative_path(&asset.payload_rel_path)?;
-        let payload_path = match ensure_no_symlink_under_root(bundle_dir, &payload_rel, true) {
-            Ok(p) => p,
-            Err(AssetLineageError::MissingArtifact { .. }) => {
-                return Err(AssetLineageError::MissingPayload {
-                    sha256: asset.sha256_hex.clone(),
-                });
-            }
-            Err(e) => return Err(e),
-        };
-        let bytes = read_regular_file_bounded(&payload_path, MAX_SINGLE_FILE_BYTES)?;
-        verify_bytes_against_expected(
-            &asset.payload_rel_path,
-            &bytes,
-            asset.payload_len,
-            &asset.sha256_hex,
-            &asset.fnv64_hex,
-        )?;
-        verified_payloads.insert(asset.sha256_hex.clone(), bytes);
-    }
-
-    // 4. Verify every artifact file in bundle_dir and check destination path safety.
-    let mut verified_art_plans: Vec<(&BundleArtifactEntry, PathBuf, FileDigest)> =
-        Vec::with_capacity(manifest.artifacts.len());
-    for art in &manifest.artifacts {
-        let bundle_rel = validate_relative_path(&art.bundle_rel_path)?;
-        let src_path = ensure_no_symlink_under_root(bundle_dir, &bundle_rel, true)?;
-        let expected_fnv = parse_fnv64_hex(&art.fnv64_hex, &art.relative_path)?;
-        let expected = FileDigest {
-            len: art.len,
-            fnv64: expected_fnv,
-            sha256_hex: art.sha256_hex.clone(),
-        };
-        let actual = hash_regular_file(&src_path, MAX_SINGLE_FILE_BYTES)?;
-        verify_digest_equal(&art.bundle_rel_path, &expected, &actual)?;
-
-        // Check destination does not already traverse or land on a symlink.
-        let dest_rel = validate_relative_path(&art.relative_path)?;
-        if dest_root.exists() {
-            check_existing_prefix_no_symlink(dest_root, &dest_rel)?;
-        }
-        verified_art_plans.push((art, dest_rel, expected));
-    }
-
-    // 5. Stage all AssetDb mutations on a clone so any error leaves caller's `db` untouched.
+    let files = plan_artifacts(&bundle, &destination, &manifest.artifacts)?;
     let mut staged_db = db.clone();
-    let asset_by_id: BTreeMap<AssetId, &BundleAssetEntry> =
-        manifest.assets.iter().map(|a| (a.id, a)).collect();
-    let all_ids: BTreeSet<AssetId> = asset_by_id.keys().copied().collect();
-    let mut adj: BTreeMap<AssetId, Vec<AssetId>> =
-        all_ids.iter().map(|&id| (id, Vec::new())).collect();
-    for edge in &manifest.dependencies {
-        adj.entry(edge.from_id).or_default().push(edge.to_id);
-    }
-    let topo = compute_kahn_topo(&all_ids, &adj);
-    if !topo.cycle_nodes.is_empty() {
-        return Err(AssetLineageError::CycleDetected {
-            nodes: topo.cycle_nodes,
-        });
-    }
-
-    let mut id_map = BTreeMap::new();
-    for bundle_id in topo.order {
-        let entry = asset_by_id
-            .get(&bundle_id)
-            .ok_or(AssetLineageError::MissingAsset(bundle_id))?;
-        let payload = verified_payloads
-            .get(&entry.sha256_hex)
-            .cloned()
-            .ok_or_else(|| AssetLineageError::MissingPayload {
-                sha256: entry.sha256_hex.clone(),
-            })?;
-        // Double-check payload length & hashes match this asset entry (guards against
-        // two assets claiming the same sha256 with conflicting len/fnv64).
-        verify_bytes_against_expected(
-            &entry.uri,
-            &payload,
-            entry.payload_len,
-            &entry.sha256_hex,
-            &entry.fnv64_hex,
-        )?;
-        let dst_id = staged_db.upsert(
-            entry.uri.clone(),
-            entry.kind,
-            payload,
-            entry.metadata.clone(),
-        );
-        if let Some(prov) = &entry.provenance {
-            staged_db.set_provenance(dst_id, prov.to_record())?;
-        }
-        id_map.insert(bundle_id, dst_id);
-    }
-
-    for edge in &manifest.dependencies {
-        let from_dst = *id_map
-            .get(&edge.from_id)
-            .ok_or(AssetLineageError::MissingAsset(edge.from_id))?;
-        let to_dst = *id_map
-            .get(&edge.to_id)
-            .ok_or(AssetLineageError::MissingAsset(edge.to_id))?;
-        staged_db.add_dependency(from_dst, to_dst)?;
-    }
-
-    // 6. Copy verified artifacts into dest_root atomically with inline re-verification.
-    let mut bytes_copied = 0u64;
-    let mut imported_artifacts = Vec::with_capacity(verified_art_plans.len());
-    if !verified_art_plans.is_empty() {
-        ensure_real_dir(dest_root)?;
-    }
-    for (art, dest_rel, expected) in verified_art_plans {
-        let bundle_rel = validate_relative_path(&art.bundle_rel_path)?;
-        let src_path = ensure_no_symlink_under_root(bundle_dir, &bundle_rel, true)?;
-        let dst_path = ensure_parent_dirs_no_symlink(dest_root, &dest_rel)?;
-        copy_file_verified_atomic(&src_path, &dst_path, &art.relative_path, &expected)?;
-        bytes_copied = bytes_copied.saturating_add(expected.len);
-        imported_artifacts.push(art.relative_path.clone());
-    }
-
-    // 7. Commit staged AssetDb only after every verification and copy succeeded.
-    *db = staged_db;
+    let id_map = stage_bundle_assets(&bundle, &manifest, &mut staged_db)?;
+    let imported_artifacts: Vec<_> = manifest
+        .artifacts
+        .iter()
+        .map(|a| a.relative_path.clone())
+        .collect();
+    let bytes_copied = publish_import(files, link, || *db = staged_db)?;
 
     Ok(BundleImportReport {
         bundle_id: manifest.bundle_id,
@@ -1596,6 +1503,145 @@ pub fn verify_and_import_bundle(
         imported_artifacts,
         store_audit,
     })
+}
+
+// The snapshot is an independently verifiable copy. The export remaps IDs
+// and starts fresh local versions, so compare records and edges by URI.
+fn verify_snapshot_members(
+    store: &Path,
+    manifest: &PortableBundleManifest,
+    audit: &StoreAuditReport,
+) -> Result<(), AssetLineageError> {
+    let mismatch = || {
+        AssetLineageError::StoreAuditFailed(
+            "store membership differs from the bundle manifest".into(),
+        )
+    };
+    let digests: BTreeSet<_> = manifest.assets.iter().map(|a| &a.sha256_hex).collect();
+    if audit.asset_count != manifest.assets.len() || audit.referenced_blobs != digests.len() {
+        return Err(mismatch());
+    }
+    // Check the audited blob set and declared lengths before loading any
+    // snapshot payloads. Release the snapshot before building the candidate.
+    for asset in &manifest.assets {
+        let path = store.join("blobs").join(&asset.sha256_hex);
+        let meta = fs::symlink_metadata(&path).map_err(|_| mismatch())?;
+        if is_link(&meta) || !meta.is_file() || meta.len() != asset.payload_len {
+            return Err(mismatch());
+        }
+    }
+    let snapshot = AssetDb::load_from_dir(store)?;
+    let mut ids = BTreeMap::new();
+    for asset in &manifest.assets {
+        let record = snapshot.get_by_uri(&asset.uri).ok_or_else(mismatch)?;
+        if !matches_member(&snapshot, record, asset)
+            || sha256_hex(&record.payload) != asset.sha256_hex
+        {
+            return Err(mismatch());
+        }
+        ids.insert(asset.id, record.id);
+    }
+    let edges: BTreeSet<_> = manifest
+        .dependencies
+        .iter()
+        .map(|e| (ids[&e.from_id], ids[&e.to_id]))
+        .collect();
+    let mut count = 0;
+    for record in snapshot.records() {
+        for parent in snapshot.dependencies(record.id) {
+            if !edges.contains(&(record.id, parent)) {
+                return Err(mismatch());
+            }
+            count += 1;
+        }
+    }
+    if count != edges.len() {
+        return Err(mismatch());
+    }
+    Ok(())
+}
+
+fn matches_member(db: &AssetDb, record: &AssetRecord, entry: &BundleAssetEntry) -> bool {
+    record.kind == entry.kind
+        && record.metadata == entry.metadata
+        && db.provenance(record.id).map(LineageProvenance::from_record) == entry.provenance
+}
+
+fn stage_bundle_assets(
+    bundle: &Path,
+    manifest: &PortableBundleManifest,
+    staged: &mut AssetDb,
+) -> Result<BTreeMap<AssetId, AssetId>, AssetLineageError> {
+    let assets: BTreeMap<_, _> = manifest.assets.iter().map(|a| (a.id, a)).collect();
+    let ids = assets.keys().copied().collect();
+    let mut deps = BTreeMap::<AssetId, Vec<AssetId>>::new();
+    for edge in &manifest.dependencies {
+        deps.entry(edge.from_id).or_default().push(edge.to_id);
+    }
+    let topo = compute_kahn_topo(&ids, &deps);
+    if !topo.cycle_nodes.is_empty() {
+        return Err(AssetLineageError::CycleDetected {
+            nodes: topo.cycle_nodes,
+        });
+    }
+
+    // Move each verified allocation straight into its record. Keeping a
+    // second map of payload buffers would double the aggregate resident data.
+    let mut id_map = BTreeMap::new();
+    for id in topo.order {
+        let entry = assets[&id];
+        let path =
+            match ensure_no_symlink_under_root(bundle, Path::new(&entry.payload_rel_path), true) {
+                Err(AssetLineageError::MissingArtifact { .. }) => {
+                    return Err(AssetLineageError::MissingPayload {
+                        sha256: entry.sha256_hex.clone(),
+                    });
+                }
+                other => other?,
+            };
+        let payload = read_regular_file_bounded(&path, entry.payload_len)?;
+        verify_bytes_against_expected(
+            &entry.payload_rel_path,
+            &payload,
+            entry.payload_len,
+            &entry.sha256_hex,
+            &entry.fnv64_hex,
+        )?;
+        let mut parents: Vec<_> = deps
+            .get(&id)
+            .into_iter()
+            .flatten()
+            .map(|parent| id_map[parent])
+            .collect();
+        parents.sort_unstable();
+        let local = if let Some(record) = staged.get_by_uri(&entry.uri) {
+            // A bundle cannot confer ownership of an existing source or its
+            // live consumers. Reusing an exact match must not touch its pin.
+            if !matches_member(staged, record, entry)
+                || record.payload.as_slice() != payload.as_slice()
+                || staged.dependencies(record.id) != parents
+            {
+                return Err(AssetDbError::RevisionMismatch(record.id).into());
+            }
+            record.id
+        } else {
+            let local = staged.upsert(
+                entry.uri.clone(),
+                entry.kind,
+                payload,
+                entry.metadata.clone(),
+            );
+            if let Some(prov) = &entry.provenance {
+                staged.set_provenance(local, prov.to_record())?;
+            }
+            for parent in parents {
+                staged.add_dependency(local, parent)?;
+            }
+            local
+        };
+        id_map.insert(id, local);
+    }
+    Ok(id_map)
 }
 
 // ---------------------------------------------------------------------------
@@ -1750,6 +1796,333 @@ struct FileDigest {
     sha256_hex: String,
 }
 
+// Check every existing component before canonicalizing. In particular, the
+// final directory can be absent underneath a symlink to another project.
+fn import_root(dir: &Path, label: &str) -> Result<PathBuf, AssetLineageError> {
+    validate_dir_arg(dir, label)?;
+    let absolute = std::path::absolute(dir).map_err(|e| io_err(dir, e))?;
+    let mut current = PathBuf::new();
+    for part in absolute.components() {
+        match part {
+            Component::ParentDir => {
+                validate_existing_real_dir(&current, label)?;
+                current.pop();
+            }
+            Component::CurDir => {}
+            _ => {
+                current.push(part.as_os_str());
+                if matches!(part, Component::Normal(_)) {
+                    validate_target_dir_not_symlink(&current, label)?;
+                }
+            }
+        }
+    }
+    for existing in current.ancestors() {
+        match fs::canonicalize(existing) {
+            Ok(mut root) => {
+                if current != existing {
+                    root.push(current.strip_prefix(existing).expect("ancestor"));
+                }
+                return Ok(root);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(io_err(existing, e)),
+        }
+    }
+    Err(AssetLineageError::InvalidPath {
+        path: dir.display().to_string(),
+        reason: format!("no existing parent for {label}"),
+    })
+}
+
+fn is_link(meta: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if meta.file_attributes() & 0x400 != 0 {
+            return true; // Also reject junctions and other reparse points.
+        }
+    }
+    meta.file_type().is_symlink()
+}
+
+fn same_object(a: &fs::Metadata, b: &fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        a.dev() == b.dev() && a.ino() == b.ino()
+    }
+    #[cfg(not(unix))]
+    {
+        matches!((a.created(), b.created()), (Ok(a), Ok(b)) if a == b)
+    }
+}
+
+fn changed_member(path: &Path) -> AssetLineageError {
+    AssetLineageError::InvalidPath {
+        path: path.display().to_string(),
+        reason: "import path changed during publication".into(),
+    }
+}
+
+struct ImportArtifact {
+    source: PathBuf,
+    target: PathBuf,
+    expected: FileDigest,
+    owner: Option<fs::Metadata>,
+    stage: Option<(PathBuf, fs::Metadata)>,
+}
+
+fn plan_artifacts(
+    bundle: &Path,
+    dest: &Path,
+    entries: &[BundleArtifactEntry],
+) -> Result<Vec<ImportArtifact>, AssetLineageError> {
+    let mut files = Vec::with_capacity(entries.len());
+    for art in entries {
+        let source = ensure_no_symlink_under_root(bundle, Path::new(&art.bundle_rel_path), true)?;
+        let expected = FileDigest {
+            len: art.len,
+            fnv64: parse_fnv64_hex(&art.fnv64_hex, &art.relative_path)?,
+            sha256_hex: art.sha256_hex.clone(),
+        };
+        let actual = hash_regular_file(&source, expected.len)?;
+        verify_digest_equal(&art.bundle_rel_path, &expected, &actual)?;
+
+        let rel = validate_relative_path(&art.relative_path)?;
+        check_existing_prefix_no_symlink(dest, &rel)?;
+        let target = dest.join(rel);
+        let owner = match fs::symlink_metadata(&target) {
+            Ok(meta) => {
+                // No ownership ledger accompanies this API. Identical files
+                // can stay in place, but never replace a different incumbent.
+                let actual = hash_regular_file(&target, expected.len)?;
+                verify_digest_equal(&art.relative_path, &expected, &actual)?;
+                Some(meta)
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(io_err(&target, e)),
+        };
+        files.push(ImportArtifact {
+            source,
+            target,
+            expected,
+            owner,
+            stage: None,
+        });
+    }
+    Ok(files)
+}
+
+struct CreatedPath {
+    path: PathBuf,
+    owner: fs::Metadata,
+    expected: Option<FileDigest>,
+    temporary: bool,
+}
+
+impl CreatedPath {
+    fn remove_owned(&self) -> Result<(), AssetLineageError> {
+        let path = &self.path;
+        import_root(path.parent().expect("import parent"), "import parent")?;
+        let now = match fs::symlink_metadata(path) {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(io_err(path, e)),
+        };
+        if is_link(&now) || !same_object(&now, &self.owner) {
+            return Err(changed_member(path));
+        }
+        if self.owner.is_dir() {
+            return fs::remove_dir(path).map_err(|e| io_err(path, e));
+        }
+        if let Some(expected) = &self.expected {
+            verify_import_file(path, &self.owner, expected)?;
+        }
+        fs::remove_file(path).map_err(|e| io_err(path, e))
+    }
+}
+
+fn verify_import_file(
+    path: &Path,
+    owner: &fs::Metadata,
+    expected: &FileDigest,
+) -> Result<(), AssetLineageError> {
+    import_root(path.parent().expect("import parent"), "import parent")?;
+    let actual = hash_regular_file(path, expected.len)?;
+    verify_digest_equal(&path.display().to_string(), expected, &actual)?;
+    let now = fs::symlink_metadata(path).map_err(|e| io_err(path, e))?;
+    if is_link(&now) || !now.is_file() || !same_object(owner, &now) {
+        return Err(changed_member(path));
+    }
+    Ok(())
+}
+
+#[derive(Default)]
+struct ImportGuard {
+    created: Vec<CreatedPath>,
+}
+
+impl ImportGuard {
+    fn prepare_parent(&mut self, parent: &Path) -> Result<(), AssetLineageError> {
+        import_root(parent, "destination parent")?;
+        let mut missing = Vec::new();
+        for path in parent.ancestors() {
+            if path.try_exists().map_err(|e| io_err(path, e))? {
+                break;
+            }
+            missing.push(path);
+        }
+        for path in missing.into_iter().rev() {
+            fs::create_dir(path).map_err(|e| io_err(path, e))?;
+            let owner = fs::symlink_metadata(path).map_err(|e| io_err(path, e))?;
+            if is_link(&owner) || !owner.is_dir() {
+                return Err(changed_member(path));
+            }
+            self.created.push(CreatedPath {
+                path: path.into(),
+                owner,
+                expected: None,
+                temporary: false,
+            });
+        }
+        Ok(())
+    }
+
+    fn copy_new(
+        &mut self,
+        source: &Path,
+        path: &Path,
+        expected: &FileDigest,
+        temporary: bool,
+    ) -> Result<fs::Metadata, AssetLineageError> {
+        import_root(source.parent().expect("source parent"), "source parent")?;
+        ensure_file_target_not_symlink(source)?;
+        let mut reader = File::open(source).map_err(|e| io_err(source, e))?;
+        import_root(path.parent().expect("import parent"), "import parent")?;
+        let mut file = File::create_new(path).map_err(|e| io_err(path, e))?;
+        let owner = file.metadata().map_err(|e| io_err(path, e))?;
+        self.created.push(CreatedPath {
+            path: path.into(),
+            owner: owner.clone(),
+            expected: None,
+            temporary,
+        });
+        copy_verified_bytes(
+            &mut reader,
+            source,
+            &mut file,
+            path,
+            &path.display().to_string(),
+            expected,
+        )?;
+        if !temporary {
+            self.created.last_mut().expect("new path").expected = Some(expected.clone());
+        }
+        Ok(owner)
+    }
+
+    fn rollback(&mut self) -> Vec<String> {
+        self.created
+            .drain(..)
+            .rev()
+            .filter_map(|file| {
+                file.remove_owned()
+                    .err()
+                    .map(|e| format!("{}: {e}", file.path.display()))
+            })
+            .collect()
+    }
+}
+
+impl Drop for ImportGuard {
+    fn drop(&mut self) {
+        for error in self.rollback() {
+            let _ = writeln!(std::io::stderr(), "bundle rollback retained {error}");
+        }
+    }
+}
+
+fn publish_import(
+    mut files: Vec<ImportArtifact>,
+    mut link: impl FnMut(&Path, &Path) -> std::io::Result<()>,
+    adopt: impl FnOnce(),
+) -> Result<u64, AssetLineageError> {
+    let mut guard = ImportGuard::default();
+    let result = (|| {
+        let mut copied = 0u64;
+        for file in &mut files {
+            if file.owner.is_some() {
+                continue;
+            }
+            let parent = file.target.parent().expect("artifact parent");
+            guard.prepare_parent(parent)?;
+            let seq = TEMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
+            let stage = parent.join(format!(".bundle-import.{}.{seq}.tmp", std::process::id()));
+            let owner = guard.copy_new(&file.source, &stage, &file.expected, true)?;
+            file.stage = Some((stage, owner));
+            copied = copied.checked_add(file.expected.len).ok_or_else(|| {
+                AssetLineageError::InvalidInput("artifact byte count overflow".into())
+            })?;
+        }
+
+        for file in &mut files {
+            let Some((stage, owner)) = &file.stage else {
+                continue;
+            };
+            verify_import_file(stage, owner, &file.expected)?;
+            // Publish without replacing a late arrival. Volumes without link
+            // support use an exclusive streaming copy, never a truncating open.
+            let target = &file.target;
+            let installed = match link(stage, target) {
+                Ok(()) => {
+                    guard.created.push(CreatedPath {
+                        path: target.clone(),
+                        owner: owner.clone(),
+                        expected: Some(file.expected.clone()),
+                        temporary: false,
+                    });
+                    owner.clone()
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    return Err(io_err(target, e));
+                }
+                Err(_) => guard.copy_new(stage, target, &file.expected, false)?,
+            };
+            file.owner = Some(installed);
+        }
+        for item in guard.created.extract_if(.., |item| item.temporary) {
+            item.remove_owned()?;
+        }
+        for file in &files {
+            verify_import_file(
+                &file.target,
+                file.owner.as_ref().expect("published"),
+                &file.expected,
+            )?;
+        }
+        Ok(copied)
+    })();
+    match result {
+        Ok(copied) => {
+            adopt();
+            guard.created.clear();
+            Ok(copied)
+        }
+        Err(error) => {
+            let retained = guard.rollback();
+            if retained.is_empty() {
+                Err(error)
+            } else {
+                Err(AssetLineageError::Io {
+                    path: files.first().expect("created files").target.clone(),
+                    message: format!("{error}. Rollback retained {}", retained.join(", ")),
+                })
+            }
+        }
+    }
+}
+
 fn io_err(path: &Path, err: std::io::Error) -> AssetLineageError {
     AssetLineageError::Io {
         path: path.to_path_buf(),
@@ -1771,7 +2144,7 @@ fn validate_dir_arg(dir: &Path, label: &str) -> Result<(), AssetLineageError> {
 fn validate_existing_real_dir(dir: &Path, label: &str) -> Result<(), AssetLineageError> {
     validate_dir_arg(dir, label)?;
     let meta = fs::symlink_metadata(dir).map_err(|e| io_err(dir, e))?;
-    if meta.file_type().is_symlink() {
+    if is_link(&meta) {
         return Err(AssetLineageError::SymlinkRejected {
             path: dir.to_path_buf(),
             reason: format!("{label} must not be a symlink"),
@@ -1789,7 +2162,7 @@ fn validate_existing_real_dir(dir: &Path, label: &str) -> Result<(), AssetLineag
 fn validate_target_dir_not_symlink(dir: &Path, label: &str) -> Result<(), AssetLineageError> {
     validate_dir_arg(dir, label)?;
     match fs::symlink_metadata(dir) {
-        Ok(meta) if meta.file_type().is_symlink() => Err(AssetLineageError::SymlinkRejected {
+        Ok(meta) if is_link(&meta) => Err(AssetLineageError::SymlinkRejected {
             path: dir.to_path_buf(),
             reason: format!("{label} must not be a symlink"),
         }),
@@ -1805,7 +2178,7 @@ fn validate_target_dir_not_symlink(dir: &Path, label: &str) -> Result<(), AssetL
 
 fn ensure_real_dir(dir: &Path) -> Result<(), AssetLineageError> {
     match fs::symlink_metadata(dir) {
-        Ok(meta) if meta.file_type().is_symlink() => Err(AssetLineageError::SymlinkRejected {
+        Ok(meta) if is_link(&meta) => Err(AssetLineageError::SymlinkRejected {
             path: dir.to_path_buf(),
             reason: "directory must not be a symlink".to_owned(),
         }),
@@ -1823,7 +2196,7 @@ fn ensure_real_dir(dir: &Path) -> Result<(), AssetLineageError> {
 
 fn ensure_existing_dir_no_symlink_tree(dir: &Path) -> Result<(), AssetLineageError> {
     let meta = fs::symlink_metadata(dir).map_err(|e| io_err(dir, e))?;
-    if meta.file_type().is_symlink() {
+    if is_link(&meta) {
         return Err(AssetLineageError::SymlinkRejected {
             path: dir.to_path_buf(),
             reason: "directory must not be a symlink".to_owned(),
@@ -1836,7 +2209,7 @@ fn ensure_existing_dir_no_symlink_tree(dir: &Path) -> Result<(), AssetLineageErr
         let entry = entry.map_err(|e| io_err(dir, e))?;
         let path = entry.path();
         let entry_meta = fs::symlink_metadata(&path).map_err(|e| io_err(&path, e))?;
-        if entry_meta.file_type().is_symlink() {
+        if is_link(&entry_meta) {
             return Err(AssetLineageError::SymlinkRejected {
                 path,
                 reason: "symlink inside store directory is forbidden".to_owned(),
@@ -1851,7 +2224,7 @@ fn ensure_existing_dir_no_symlink_tree(dir: &Path) -> Result<(), AssetLineageErr
 
 fn ensure_file_target_not_symlink(path: &Path) -> Result<(), AssetLineageError> {
     match fs::symlink_metadata(path) {
-        Ok(meta) if meta.file_type().is_symlink() => Err(AssetLineageError::SymlinkRejected {
+        Ok(meta) if is_link(&meta) => Err(AssetLineageError::SymlinkRejected {
             path: path.to_path_buf(),
             reason: "target file must not be a symlink".to_owned(),
         }),
@@ -1872,7 +2245,7 @@ fn ensure_no_symlink_under_root(
     must_be_file: bool,
 ) -> Result<PathBuf, AssetLineageError> {
     let root_meta = fs::symlink_metadata(root).map_err(|e| io_err(root, e))?;
-    if root_meta.file_type().is_symlink() {
+    if is_link(&root_meta) {
         return Err(AssetLineageError::SymlinkRejected {
             path: root.to_path_buf(),
             reason: "root directory must not be a symlink".to_owned(),
@@ -1896,7 +2269,7 @@ fn ensure_no_symlink_under_root(
             }
             Err(e) => return Err(io_err(&cur, e)),
         };
-        if meta.file_type().is_symlink() {
+        if is_link(&meta) {
             return Err(AssetLineageError::SymlinkRejected {
                 path: cur,
                 reason: "symlink component under root is forbidden".to_owned(),
@@ -1940,7 +2313,7 @@ fn check_existing_prefix_no_symlink(root: &Path, rel: &Path) -> Result<(), Asset
         cur.push(seg);
         let is_last = idx + 1 == components.len();
         match fs::symlink_metadata(&cur) {
-            Ok(meta) if meta.file_type().is_symlink() => {
+            Ok(meta) if is_link(&meta) => {
                 return Err(AssetLineageError::SymlinkRejected {
                     path: cur,
                     reason: "destination path contains a symlink".to_owned(),
@@ -1988,7 +2361,7 @@ fn ensure_parent_dirs_no_symlink(root: &Path, rel: &Path) -> Result<PathBuf, Ass
         let is_last = idx + 1 == components.len();
         if !is_last {
             match fs::symlink_metadata(&cur) {
-                Ok(meta) if meta.file_type().is_symlink() => {
+                Ok(meta) if is_link(&meta) => {
                     return Err(AssetLineageError::SymlinkRejected {
                         path: cur,
                         reason: "destination parent must not be a symlink".to_owned(),
@@ -2021,7 +2394,7 @@ fn ensure_parent_dirs_no_symlink(root: &Path, rel: &Path) -> Result<PathBuf, Ass
 
 fn hash_regular_file(path: &Path, max_bytes: u64) -> Result<FileDigest, AssetLineageError> {
     let meta = fs::symlink_metadata(path).map_err(|e| io_err(path, e))?;
-    if meta.file_type().is_symlink() {
+    if is_link(&meta) {
         return Err(AssetLineageError::SymlinkRejected {
             path: path.to_path_buf(),
             reason: "file must not be a symlink".to_owned(),
@@ -2071,7 +2444,7 @@ fn hash_regular_file(path: &Path, max_bytes: u64) -> Result<FileDigest, AssetLin
 
 fn read_regular_file_bounded(path: &Path, max_bytes: u64) -> Result<Vec<u8>, AssetLineageError> {
     let meta = fs::symlink_metadata(path).map_err(|e| io_err(path, e))?;
-    if meta.file_type().is_symlink() {
+    if is_link(&meta) {
         return Err(AssetLineageError::SymlinkRejected {
             path: path.to_path_buf(),
             reason: "file must not be a symlink".to_owned(),
@@ -2091,7 +2464,12 @@ fn read_regular_file_bounded(path: &Path, max_bytes: u64) -> Result<Vec<u8>, Ass
         });
     }
     let mut file = File::open(path).map_err(|e| io_err(path, e))?;
-    let mut out = Vec::with_capacity(meta.len().min(IO_CHUNK_BYTES as u64) as usize);
+    let mut out = Vec::new();
+    out.try_reserve_exact(meta.len() as usize)
+        .map_err(|e| AssetLineageError::Io {
+            path: path.to_path_buf(),
+            message: format!("cannot reserve verified file buffer: {e}"),
+        })?;
     let mut buf = vec![0u8; IO_CHUNK_BYTES];
     loop {
         let n = file.read(&mut buf).map_err(|e| io_err(path, e))?;
@@ -2125,12 +2503,12 @@ fn write_atomic_file(target: &Path, bytes: &[u8]) -> Result<(), AssetLineageErro
     let seq = TEMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp_path = parent.join(format!(".tmp.{file_name}.{}.{seq}", std::process::id()));
 
+    let mut tmp = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp_path)
+        .map_err(|e| io_err(&tmp_path, e))?;
     let res = (|| -> Result<(), AssetLineageError> {
-        let mut tmp = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp_path)
-            .map_err(|e| io_err(&tmp_path, e))?;
         tmp.write_all(bytes).map_err(|e| io_err(&tmp_path, e))?;
         tmp.sync_all().map_err(|e| io_err(&tmp_path, e))?;
         drop(tmp);
@@ -2142,6 +2520,45 @@ fn write_atomic_file(target: &Path, bytes: &[u8]) -> Result<(), AssetLineageErro
         let _ = fs::remove_file(&tmp_path);
     }
     res
+}
+
+fn copy_verified_bytes(
+    reader: &mut File,
+    src: &Path,
+    tmp: &mut File,
+    tmp_path: &Path,
+    subject: &str,
+    expected: &FileDigest,
+) -> Result<(), AssetLineageError> {
+    let mut hasher = Sha256Hasher::new();
+    let mut fnv = FNV1A64_OFFSET;
+    let mut total = 0u64;
+    let mut buf = vec![0u8; IO_CHUNK_BYTES];
+    loop {
+        let n = reader.read(&mut buf).map_err(|e| io_err(src, e))?;
+        if n == 0 {
+            break;
+        }
+        total = total.saturating_add(n as u64);
+        if total > expected.len {
+            return Err(AssetLineageError::LengthMismatch {
+                subject: subject.to_owned(),
+                expected: expected.len,
+                actual: total,
+            });
+        }
+        hasher.update(&buf[..n]);
+        fnv = fnv1a64_update(fnv, &buf[..n]);
+        tmp.write_all(&buf[..n]).map_err(|e| io_err(tmp_path, e))?;
+    }
+    let actual = FileDigest {
+        len: total,
+        fnv64: fnv,
+        sha256_hex: hasher.finalize_hex(),
+    };
+    verify_digest_equal(subject, expected, &actual)?;
+    tmp.sync_all().map_err(|e| io_err(tmp_path, e))?;
+    Ok(())
 }
 
 fn copy_file_verified_atomic(
@@ -2164,41 +2581,14 @@ fn copy_file_verified_atomic(
     let seq = TEMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp_path = parent.join(format!(".tmp.{file_name}.{}.{seq}", std::process::id()));
 
+    let mut reader = File::open(src).map_err(|e| io_err(src, e))?;
+    let mut tmp = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp_path)
+        .map_err(|e| io_err(&tmp_path, e))?;
     let res = (|| -> Result<(), AssetLineageError> {
-        let mut reader = File::open(src).map_err(|e| io_err(src, e))?;
-        let mut tmp = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp_path)
-            .map_err(|e| io_err(&tmp_path, e))?;
-        let mut hasher = Sha256Hasher::new();
-        let mut fnv = FNV1A64_OFFSET;
-        let mut total = 0u64;
-        let mut buf = vec![0u8; IO_CHUNK_BYTES];
-        loop {
-            let n = reader.read(&mut buf).map_err(|e| io_err(src, e))?;
-            if n == 0 {
-                break;
-            }
-            total = total.saturating_add(n as u64);
-            if total > expected.len {
-                return Err(AssetLineageError::LengthMismatch {
-                    subject: subject.to_owned(),
-                    expected: expected.len,
-                    actual: total,
-                });
-            }
-            hasher.update(&buf[..n]);
-            fnv = fnv1a64_update(fnv, &buf[..n]);
-            tmp.write_all(&buf[..n]).map_err(|e| io_err(&tmp_path, e))?;
-        }
-        let actual = FileDigest {
-            len: total,
-            fnv64: fnv,
-            sha256_hex: hasher.finalize_hex(),
-        };
-        verify_digest_equal(subject, expected, &actual)?;
-        tmp.sync_all().map_err(|e| io_err(&tmp_path, e))?;
+        copy_verified_bytes(&mut reader, src, &mut tmp, &tmp_path, subject, expected)?;
         drop(tmp);
         fs::rename(&tmp_path, dst).map_err(|e| io_err(dst, e))?;
         Ok(())
@@ -2609,4 +2999,136 @@ fn escape_dot_string(s: &str) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod import_tests {
+    use super::*;
+
+    struct Fixture {
+        root: PathBuf,
+        bundle: PathBuf,
+        dest: PathBuf,
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            let root = crate::scratch::create_dir(
+                foundation::native::resolve_scratch_dir(None),
+                "lineage-transaction",
+            )
+            .canonicalize()
+            .unwrap();
+            let bundle = root.join("bundle");
+            let dest = root.join("dest");
+            fs::create_dir(&dest).unwrap();
+            fs::write(root.join("a"), b"first").unwrap();
+            fs::write(root.join("b"), b"second").unwrap();
+            let mut db = AssetDb::new();
+            db.upsert(
+                "new",
+                AssetKind::Generic,
+                b"payload".to_vec(),
+                BTreeMap::new(),
+            );
+            export_portable_bundle(
+                &db,
+                &root,
+                &bundle,
+                &BundleExportSpec {
+                    extra_artifacts: vec!["a".into(), "b".into()],
+                    include_store_snapshot: false,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            Self { root, bundle, dest }
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.root);
+        }
+    }
+
+    #[test]
+    fn late_second_file_denial_rolls_back_both_publication_methods() {
+        for no_links in [false, true] {
+            let fx = Fixture::new();
+            let mut db = AssetDb::new();
+            let events = db.subscribe("studio", None);
+            let mut calls = 0;
+            let error = import_with_link(&fx.bundle, &fx.dest, &mut db, |from, to| {
+                calls += 1;
+                if calls == 2 {
+                    assert_eq!(fs::read(fx.dest.join("a")).unwrap(), b"first");
+                    fs::create_dir(to)?;
+                    fs::write(to.join("racer"), b"local")?;
+                }
+                if no_links {
+                    Err(std::io::ErrorKind::Unsupported.into())
+                } else {
+                    fs::hard_link(from, to)
+                }
+            })
+            .unwrap_err();
+            assert_eq!(calls, 2, "{error}");
+            assert!(!fx.dest.join("a").exists());
+            assert_eq!(fs::read(fx.dest.join("b/racer")).unwrap(), b"local");
+            assert_eq!(fs::read_dir(&fx.dest).unwrap().count(), 1);
+            assert_eq!(db.asset_count(), 0);
+            assert!(db.drain_events(events).is_empty());
+        }
+    }
+
+    #[test]
+    fn late_edit_of_matching_incumbent_rejects_the_whole_adoption() {
+        let fx = Fixture::new();
+        fs::write(fx.dest.join("b"), b"second").unwrap();
+        let mut db = AssetDb::new();
+        let result = import_with_link(&fx.bundle, &fx.dest, &mut db, |from, to| {
+            fs::write(fx.dest.join("b"), b"edited")?;
+            fs::hard_link(from, to)
+        });
+        assert!(result.is_err());
+        assert_eq!(db.asset_count(), 0);
+        assert!(!fx.dest.join("a").exists());
+        assert_eq!(fs::read(fx.dest.join("b")).unwrap(), b"edited");
+        assert_eq!(fs::read_dir(&fx.dest).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn rollback_retains_a_concurrent_edit_to_an_already_installed_file() {
+        let fx = Fixture::new();
+        let mut db = AssetDb::new();
+        let error = import_with_link(&fx.bundle, &fx.dest, &mut db, |from, to| {
+            if to.ends_with("b") {
+                fs::write(fx.dest.join("a"), b"edits")?;
+                fs::write(to, b"new occupant")?;
+            }
+            fs::hard_link(from, to)
+        })
+        .unwrap_err();
+        assert!(error.to_string().contains("Rollback retained"));
+        assert_eq!(db.asset_count(), 0);
+        assert_eq!(fs::read(fx.dest.join("a")).unwrap(), b"edits");
+        assert_eq!(fs::read(fx.dest.join("b")).unwrap(), b"new occupant");
+        assert_eq!(fs::read_dir(&fx.dest).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn fallback_copies_exclusively_without_leaking_staging_files() {
+        let fx = Fixture::new();
+        let mut db = AssetDb::new();
+        let report = import_with_link(&fx.bundle, &fx.dest, &mut db, |_, _| {
+            Err(std::io::ErrorKind::Unsupported.into())
+        })
+        .unwrap();
+        assert_eq!(db.get_by_uri("new").unwrap().payload.as_slice(), b"payload");
+        assert_eq!(report.bytes_copied, 11);
+        assert_eq!(fs::read(fx.dest.join("a")).unwrap(), b"first");
+        assert_eq!(fs::read(fx.dest.join("b")).unwrap(), b"second");
+        assert_eq!(fs::read_dir(&fx.dest).unwrap().count(), 2);
+    }
 }
