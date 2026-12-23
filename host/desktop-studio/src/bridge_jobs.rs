@@ -149,8 +149,12 @@ enum WorkerOutcome<T, E> {
     Panicked(String),
 }
 
+type FinishHook = Box<dyn FnOnce() + Send>;
+
 struct SharedInner<T, E> {
     outcome: Option<WorkerOutcome<T, E>>,
+    /// Called once, right after `outcome` is first set.
+    on_finished: Option<FinishHook>,
 }
 
 struct SharedState<T, E> {
@@ -163,8 +167,23 @@ impl<T, E> SharedState<T, E> {
     fn new() -> Self {
         Self {
             cancelled: Arc::new(AtomicBool::new(false)),
-            inner: Mutex::new(SharedInner { outcome: None }),
+            inner: Mutex::new(SharedInner {
+                outcome: None,
+                on_finished: None,
+            }),
             done_cv: Condvar::new(),
+        }
+    }
+
+    /// Wakes waiters and calls the finish hook, with no lock held.
+    fn announce_finished(&self) {
+        self.done_cv.notify_all();
+        let hook = {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            inner.on_finished.take()
+        };
+        if let Some(hook) = hook {
+            hook();
         }
     }
 
@@ -208,7 +227,7 @@ impl<T, E> SharedState<T, E> {
                 true
             }
         };
-        self.done_cv.notify_all();
+        self.announce_finished();
         drop(discarded);
         accepted
     }
@@ -227,7 +246,7 @@ impl<T, E> SharedState<T, E> {
                 false
             }
         };
-        self.done_cv.notify_all();
+        self.announce_finished();
         drop(discarded);
         cancelled
     }
@@ -240,7 +259,7 @@ impl<T, E> SharedState<T, E> {
                 inner.outcome = Some(WorkerOutcome::Cancelled);
             }
         }
-        self.done_cv.notify_all();
+        self.announce_finished();
     }
 
     fn finish_panicked(&self, message: String) -> bool {
@@ -254,7 +273,7 @@ impl<T, E> SharedState<T, E> {
                 false
             }
         };
-        self.done_cv.notify_all();
+        self.announce_finished();
         cancelled
     }
 }
@@ -530,6 +549,21 @@ impl<T, E> BridgeJob<T, E> {
     pub fn cancel_in_pool(&self, pool: &BackgroundComputePool) -> bool {
         self.cancel();
         pool.request_cancel(self.job_id)
+    }
+
+    /// Calls `hook` once when the job can be polled without blocking, whether it
+    /// succeeded, failed, panicked or was cancelled. The hook runs on the thread
+    /// that finished the job, before the pool reports the job as completed. It
+    /// runs at once if the job has already finished.
+    pub fn on_finished(&self, hook: impl FnOnce() + Send + 'static) {
+        if !self.consumed {
+            let mut inner = self.shared.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if inner.outcome.is_none() {
+                inner.on_finished = Some(Box::new(hook));
+                return;
+            }
+        }
+        hook();
     }
 
     /// Non-blocking main-thread poll and commit step.

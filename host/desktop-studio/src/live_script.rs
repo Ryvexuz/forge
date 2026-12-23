@@ -17,8 +17,9 @@
 //!
 //! 1. A `prepare_*` function adapts the live document into a [`LiveRun`]. It
 //!    only reads, so bad input is refused before anything exists on disk.
-//! 2. [`DesktopStudioApp::run_live`] runs the bridge as a [`BridgeJob`]
-//!    against a private `AssetDb` and a private staging folder.
+//! 2. [`DesktopStudioApp::run_live`] runs the bridge as a `BridgeJob` against a
+//!    private `AssetDb` and a private staging folder. Scripts and agents wait
+//!    for it. The UI does not (see [`live_runs`](crate::live_runs)).
 //! 3. The staged files move to `<project stem>_artifacts/live/<area>/<name>/`
 //!    and are recorded in the project's artifact index. The project's `AssetDb`
 //!    is replaced last. A failure anywhere puts the previous files back.
@@ -26,15 +27,17 @@
 //! To add a verb, register it under `VerbArea::Live`, name it in [`LIVE_VERBS`]
 //! and give it a `prepare_*` function and an arm in `prepare_live`.
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, MutexGuard};
 
 use asset_db::AssetDb;
+use foundation::sha256::sha256_reader;
 
 use crate::DesktopStudioApp;
-use crate::bridge_jobs::BridgeJob;
 use crate::bridge_support::is_windows_reserved_name;
 use crate::cad_fem_bridge::StructuralMaterialSpec;
 use crate::cad_workspace::CadWorkspace;
@@ -47,7 +50,7 @@ use crate::iw6_script::{clean, parse_count, parse_f64, safe_name};
 use crate::media_workspace::{MediaWorkspace, MediaWorkspaceConfig, workspace_from_studio};
 use crate::nle_delivery_bridge;
 use crate::pbr_texture_bridge::{self, PbrLayerChannel, PbrLayersBridgeSpec};
-use crate::project_docs::artifact_index::{ArtifactIndex, normalize_path};
+use crate::project_docs::artifact_index::{ArtifactIndex, ArtifactRecord, normalize_path};
 use crate::verb_registry;
 
 // `live_adapters` keeps its modules private, so the ones used here are included
@@ -98,25 +101,26 @@ pub(crate) const LIVE_VERBS: &[&str] = &[
 /// Attempts at an unused staging folder name.
 const MAX_STAGING_ATTEMPTS: usize = 64;
 
-type BridgeCall = Box<dyn FnOnce(&Path, &mut AssetDb) -> Result<LiveOutput, String> + Send>;
+pub(crate) type BridgeCall =
+    Box<dyn FnOnce(&Path, &mut AssetDb) -> Result<LiveOutput, String> + Send>;
 
 /// A bridge run on validated input that no longer borrows the live document.
-struct LiveRun {
+pub(crate) struct LiveRun {
     /// Folder under `<project stem>_artifacts/live/`, one per bridge.
-    area: &'static str,
+    pub(crate) area: &'static str,
     /// Checked by [`run_name`].
-    name: String,
+    pub(crate) name: String,
     /// Writes its files below the given folder and publishes into the database.
-    bridge: BridgeCall,
+    pub(crate) bridge: BridgeCall,
 }
 
 /// What a bridge produced.
-struct LiveOutput {
+pub(crate) struct LiveOutput {
     /// Asset URI and staged path of every file to keep.
-    files: Vec<(String, PathBuf)>,
+    pub(crate) files: Vec<(String, PathBuf)>,
     /// `key=value` pairs joined by `;` for the script output.
-    reply: String,
-    status: String,
+    pub(crate) reply: String,
+    pub(crate) status: String,
 }
 
 /// A name usable as a path segment on every platform and inside a URI.
@@ -719,7 +723,8 @@ fn prepare_cad_fem(
 }
 
 /// Where a run's files go.
-struct Destination {
+#[derive(Clone)]
+pub(crate) struct Destination {
     /// The project's folder. Index paths are relative to it.
     root: PathBuf,
     /// `<project stem>_artifacts/live/<area>/<name>`, with forward slashes.
@@ -727,7 +732,7 @@ struct Destination {
 }
 
 impl Destination {
-    fn new(project: &Path, area: &str, name: &str) -> Result<Self, String> {
+    pub(crate) fn new(project: &Path, area: &str, name: &str) -> Result<Self, String> {
         let stem = project
             .file_stem()
             .and_then(|stem| stem.to_str())
@@ -745,45 +750,118 @@ impl Destination {
             dir,
         })
     }
+
+    /// The output folder relative to the project's folder.
+    pub(crate) fn relative_dir(&self) -> &str {
+        &self.dir
+    }
+
+    /// The output folder.
+    pub(crate) fn path(&self) -> PathBuf {
+        self.root.join(&self.dir)
+    }
+
+    /// The output folder and the folders above it, up to the project's own.
+    fn folders(&self) -> Vec<PathBuf> {
+        self.path()
+            .ancestors()
+            .take_while(|dir| *dir != self.root)
+            .map(Path::to_path_buf)
+            .collect()
+    }
+
+    /// Creates the missing folders of `relative` below the project folder and
+    /// notes them in `created`. Refuses links, so output never leaves the
+    /// project.
+    fn create_dirs(
+        &self,
+        relative: &str,
+        created: &mut BTreeSet<PathBuf>,
+    ) -> Result<PathBuf, String> {
+        let mut dir = self.root.clone();
+        for segment in relative.split('/') {
+            dir.push(segment);
+            match fs::symlink_metadata(&dir) {
+                Ok(meta) if meta.is_dir() => {}
+                Ok(_) => return Err(format!("{} is not a real folder", dir.display())),
+                Err(e) if e.kind() == ErrorKind::NotFound => {
+                    fs::create_dir(&dir).map_err(|e| io_error(&dir, &e))?;
+                    created.insert(dir.clone());
+                }
+                Err(e) => return Err(io_error(&dir, &e)),
+            }
+        }
+        Ok(dir)
+    }
+
+    /// Clears `staging` for a run whose worker may still be going. The worker's
+    /// own [`StagedOutput`] clears whatever it writes after this. Doing it here
+    /// too covers Studio exiting before the worker gets that far.
+    pub(crate) fn clear_abandoned(&self, staging: &Path) {
+        let created = lock_created_dirs();
+        let _ = fs::remove_dir_all(staging);
+        for dir in self.folders().iter().filter(|dir| created.contains(*dir)) {
+            let _ = fs::remove_dir(dir);
+        }
+    }
+}
+
+/// Folders that live runs created and that hold no published output yet. The
+/// last run to give one up removes it, whichever run created it.
+///
+/// Held while a run changes folders under a project, because workers clean up
+/// on their own threads while other runs start and publish.
+fn lock_created_dirs() -> MutexGuard<'static, BTreeSet<PathBuf>> {
+    static CREATED: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
+    CREATED.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// A run's staging folder and every change it makes under the project folder.
 /// Dropping it undoes those changes unless [`Self::keep`] was called.
-struct StagedOutput {
+///
+/// The worker owns it while the bridge runs, so an abandoned run is cleared
+/// only once nothing writes to it any more.
+pub(crate) struct StagedOutput {
     destination: Destination,
     staging: PathBuf,
-    /// Folders this run created, outermost first.
-    created: Vec<PathBuf>,
+    /// Staged files and the index records they will have.
+    files: Vec<(ArtifactRecord, PathBuf)>,
     /// Published files and where the file each one replaced is held.
     published: Vec<(PathBuf, Option<PathBuf>)>,
     kept: bool,
 }
 
 impl StagedOutput {
-    fn create(destination: Destination) -> Result<Self, String> {
+    pub(crate) fn create(destination: Destination) -> Result<Self, String> {
         let mut output = Self {
             staging: PathBuf::new(),
             destination,
-            created: Vec::new(),
+            files: Vec::new(),
             published: Vec::new(),
             kept: false,
         };
+        // Declared after `output`, whose drop takes the same lock.
+        let mut created = lock_created_dirs();
         let (parent, name) = output
             .destination
             .dir
             .rsplit_once('/')
-            .map(|(parent, name)| (parent.to_owned(), name.to_owned()))
             .ok_or("bad output folder")?;
-        let parent = output.create_dirs(&parent)?;
-        output.staging = create_staging_dir(&parent, &name)?;
+        let parent = output.destination.create_dirs(parent, &mut created)?;
+        output.staging = create_staging_dir(&parent, name)?;
         for folder in [output.bridge_dir(), output.replaced_dir()] {
             fs::create_dir(&folder).map_err(|e| io_error(&folder, &e))?;
         }
+        drop(created);
         Ok(output)
     }
 
+    pub(crate) fn staging(&self) -> &Path {
+        &self.staging
+    }
+
     /// Folder the bridge writes into.
-    fn bridge_dir(&self) -> PathBuf {
+    pub(crate) fn bridge_dir(&self) -> PathBuf {
         self.staging.join("bridge")
     }
 
@@ -792,42 +870,41 @@ impl StagedOutput {
         self.staging.join("replaced")
     }
 
-    /// Creates the missing folders of `relative` below the project folder.
-    /// Refuses links, so output never leaves the project.
-    fn create_dirs(&mut self, relative: &str) -> Result<PathBuf, String> {
-        let mut dir = self.destination.root.clone();
-        for segment in relative.split('/') {
-            dir.push(segment);
-            match fs::symlink_metadata(&dir) {
-                Ok(meta) if meta.is_dir() => {}
-                Ok(_) => return Err(format!("{} is not a real folder", dir.display())),
-                Err(e) if e.kind() == ErrorKind::NotFound => {
-                    fs::create_dir(&dir).map_err(|e| io_error(&dir, &e))?;
-                    self.created.push(dir.clone());
-                }
-                Err(e) => return Err(io_error(&dir, &e)),
-            }
+    /// Hashes a staged file and adds it to the ones to publish. Meant for the
+    /// worker, because the files can be large.
+    pub(crate) fn add_file(&mut self, uri: &str, staged: PathBuf) -> Result<(), String> {
+        let file_name = staged
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or_else(|| format!("bad artifact path {}", staged.display()))?;
+        let meta = fs::symlink_metadata(&staged).map_err(|e| io_error(&staged, &e))?;
+        if !meta.is_file() {
+            return Err(format!("{} is not a regular file", staged.display()));
         }
-        Ok(dir)
+        let (bytes, sha256) = fs::File::open(&staged)
+            .and_then(|mut file| sha256_reader(&mut file))
+            .map_err(|e| io_error(&staged, &e))?;
+        let path = format!("{}/{file_name}", self.destination.dir);
+        let record = ArtifactRecord::new(uri, &path, &sha256, bytes)?;
+        self.files.push((record, staged));
+        Ok(())
     }
 
-    /// Moves the staged files into place and records them in `index`.
-    fn publish(
-        &mut self,
-        files: &[(String, PathBuf)],
-        index: &mut ArtifactIndex,
-    ) -> Result<(), String> {
-        let relative_dir = self.destination.dir.clone();
-        let dir = self.create_dirs(&relative_dir)?;
-        for (uri, staged) in files {
-            let file_name = staged
-                .file_name()
-                .and_then(|name| name.to_str())
-                .ok_or_else(|| format!("bad artifact path {}", staged.display()))?;
-            let target = dir.join(file_name);
+    /// Moves the staged files into place and records them in `index`. Returns
+    /// how many there are.
+    pub(crate) fn publish(&mut self, index: &mut ArtifactIndex) -> Result<usize, String> {
+        let mut created = lock_created_dirs();
+        let files = std::mem::take(&mut self.files);
+        let count = files.len();
+        self.destination
+            .create_dirs(&self.destination.dir, &mut created)?;
+        for (record, staged) in files {
+            let target = self.destination.root.join(record.path());
             let replaced = match fs::symlink_metadata(&target) {
                 Ok(meta) if meta.is_file() => {
-                    let held = self.replaced_dir().join(file_name);
+                    let held = self
+                        .replaced_dir()
+                        .join(staged.file_name().unwrap_or_default());
                     fs::rename(&target, &held).map_err(|e| io_error(&target, &e))?;
                     Some(held)
                 }
@@ -837,24 +914,21 @@ impl StagedOutput {
             };
             // Noted before the move, so that a failed move restores the old file.
             self.published.push((target.clone(), replaced));
-            fs::rename(staged, &target).map_err(|e| io_error(&target, &e))?;
-            index.insert_file(
-                &self.destination.root,
-                uri,
-                &format!("{relative_dir}/{file_name}"),
-            )?;
+            fs::rename(&staged, &target).map_err(|e| io_error(&target, &e))?;
+            index.insert(record)?;
         }
-        Ok(())
+        Ok(count)
     }
 
     /// Makes the published files permanent.
-    fn keep(mut self) {
+    pub(crate) fn keep(mut self) {
         self.kept = true;
     }
 }
 
 impl Drop for StagedOutput {
     fn drop(&mut self) {
+        let mut created = lock_created_dirs();
         if !self.kept {
             for (target, replaced) in self.published.drain(..).rev() {
                 let _ = fs::remove_file(&target);
@@ -866,10 +940,17 @@ impl Drop for StagedOutput {
         if !self.staging.as_os_str().is_empty() {
             let _ = fs::remove_dir_all(&self.staging);
         }
-        if !self.kept {
-            // Fails, as it should, on a folder that something else now uses.
-            for dir in self.created.iter().rev() {
-                let _ = fs::remove_dir(dir);
+        for dir in self.destination.folders() {
+            if self.kept {
+                created.remove(&dir);
+            } else if created.contains(&dir) {
+                // Fails, as it should, on a folder that something else now uses.
+                match fs::remove_dir(&dir) {
+                    Err(e) if e.kind() != ErrorKind::NotFound => {}
+                    _ => {
+                        created.remove(&dir);
+                    }
+                }
             }
         }
     }
@@ -931,42 +1012,6 @@ impl DesktopStudioApp {
                 ))
             }
         }
-    }
-
-    /// Runs a prepared bridge as a background job and waits for it, because the
-    /// next script line may use the result. The files, the artifact index and
-    /// the project's `AssetDb` change together or not at all.
-    fn run_live(&mut self, run: LiveRun) -> Result<String, String> {
-        let project = self
-            .project_path()
-            .ok_or("save the project first (project_save_as <path>)")?;
-        let destination = Destination::new(&project, run.area, &run.name)?;
-        let dir = destination.dir.clone();
-        let mut index = self.artifact_index()?;
-        let mut output = StagedOutput::create(destination)?;
-
-        let bridge = run.bridge;
-        let bridge_dir = output.bridge_dir();
-        let label = format!("live-{}-{}", run.area, run.name);
-        let job = BridgeJob::spawn(&mut self.bg_pool, label, move |db| bridge(&bridge_dir, db))
-            .map_err(|e| e.to_string())?;
-        let mut db = self.workspace.context.doc.db.clone();
-        let done = job
-            .wait_and_commit(&mut db)
-            .map_err(|e| e.to_string())?
-            .output;
-
-        output.publish(&done.files, &mut index)?;
-        self.set_artifact_index(index)?;
-        output.keep();
-        self.workspace.context.doc.db = db;
-        self.mode_status = done.status;
-        Ok(format!(
-            "{};files={};dir={}",
-            done.reply,
-            done.files.len(),
-            clean(&dir)
-        ))
     }
 
     /// Checks the project's indexed files against the disk.
