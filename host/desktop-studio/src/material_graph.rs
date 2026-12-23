@@ -1,6 +1,7 @@
 //! Host script adapter for bounded hero image documents, named graph/group
 //! libraries, and linked reusable subgraphs. A draft may be incomplete, but
 //! only a fully wired, validated graph can be assigned.
+use crate::agent_studio_tools::access::is_link;
 use crate::{
     DesktopStudioApp, ProceduralTextureGraph,
     graph_kinds_host::{MathGraph, registry_listing},
@@ -75,7 +76,7 @@ impl AssetSource for LibraryAssetSource<'_> {
         }
         let file_path = self.dir.join(path);
         match file_path.symlink_metadata() {
-            Ok(meta) if meta.is_file() => {}
+            Ok(meta) if meta.is_file() && !is_link(&meta) => {}
             Ok(_) => {
                 return Err(SubgraphError::Io {
                     path: path.into(),
@@ -343,7 +344,7 @@ fn read_regular_bounded(path: &Path, label: &str) -> Result<String, String> {
     let meta = path
         .symlink_metadata()
         .map_err(|e| format!("cannot read {label}: {e}"))?;
-    if !meta.is_file() {
+    if !meta.is_file() || is_link(&meta) {
         return Err(format!("{label} must be a regular file"));
     }
     let mut text = String::new();
@@ -362,7 +363,7 @@ fn write_regular_atomic(path: &Path, text: &str) -> Result<(), String> {
         return Err("material file exceeds 16 KiB limit".into());
     }
     match path.symlink_metadata() {
-        Ok(meta) if !meta.is_file() => {
+        Ok(meta) if !meta.is_file() || is_link(&meta) => {
             return Err("refusing to overwrite non-regular file or symlink".into());
         }
         Ok(_) => {}
@@ -903,7 +904,7 @@ fn list_library_entries(
     exclude_legacy_slots: bool,
 ) -> Result<Vec<String>, String> {
     match dir.symlink_metadata() {
-        Ok(meta) if meta.is_dir() => {}
+        Ok(meta) if meta.is_dir() && !is_link(&meta) => {}
         Ok(_) => return Err("library path is not a directory".into()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(e) => return Err(format!("cannot read library directory: {e}")),
@@ -913,7 +914,10 @@ fn list_library_entries(
     for entry in entries {
         let Ok(entry) = entry else { continue };
         let path = entry.path();
-        if !path.symlink_metadata().is_ok_and(|m| m.is_file()) {
+        if !path
+            .symlink_metadata()
+            .is_ok_and(|m| m.is_file() && !is_link(&m))
+        {
             continue;
         }
         let Some(file_name) = entry.file_name().to_str().map(str::to_owned) else {

@@ -1,6 +1,7 @@
 //! Shared by normal Studio saves and automatic recovery copies.
 //! An observed project is replaceable only at its observed revision.
 use super::{MAX_FILE_BYTES, StudioSessionData};
+use crate::agent_studio_tools::access::FilePolicy;
 use foundation::sha256::sha256;
 use std::{
     cell::RefCell,
@@ -17,7 +18,11 @@ const CONFLICT: &str = "refusing to overwrite a file that is not the open projec
 const CHANGED: &str = "project changed since open or save. Save a copy instead";
 
 #[derive(Default)]
-pub(crate) struct Projects(RefCell<BTreeMap<PathBuf, (Digest, Metadata)>>);
+pub(crate) struct Projects {
+    observed: RefCell<BTreeMap<PathBuf, (Digest, Metadata)>>,
+    /// Process-local authority belongs to the caller. Never deserialize it.
+    pub(crate) policy: Option<FilePolicy>,
+}
 
 fn is_link(meta: &Metadata) -> bool {
     #[cfg(windows)]
@@ -283,8 +288,13 @@ pub(super) fn read(path: &Path) -> Result<String, String> {
 
 impl Projects {
     pub(crate) fn remember(&self, path: PathBuf, digest: Digest) {
-        let mut observed = self.0.borrow_mut();
-        if let Ok(Some(meta)) = regular_file(&path) {
+        let mut observed = self.observed.borrow_mut();
+        if self
+            .policy
+            .as_ref()
+            .is_none_or(|policy| policy.check(&path).is_ok())
+            && let Ok(Some(meta)) = regular_file(&path)
+        {
             observed.insert(path, (digest, meta));
         } else {
             observed.remove(&path);
@@ -294,8 +304,25 @@ impl Projects {
     /// Opens a project. Linked material groups resolve from the project's
     /// own folder, so a cold open needs no prior library selection.
     pub(crate) fn open(path: &Path) -> Result<(StudioSessionData, PathBuf, Digest), String> {
+        Self::open_with_policy(path, None)
+    }
+
+    pub(crate) fn open_with_policy(
+        path: &Path,
+        policy: Option<&FilePolicy>,
+    ) -> Result<(StudioSessionData, PathBuf, Digest), String> {
+        if let Some(policy) = policy {
+            policy.check(path)?;
+        }
         let project = ProjectPath::resolve(path, false)?;
+        if let Some(policy) = policy {
+            policy.check_project(&project.path)?;
+        }
         let text = project.read()?;
+        // Parsing can already resolve a draft or assigned .bsg group.
+        if let Some(policy) = policy {
+            policy.check(&project.path)?;
+        }
         let data = project.parse(&text)?;
         project.check_current().map_err(|e| e.to_string())?;
         Ok((data, project.path, sha256(text.as_bytes())))
@@ -307,7 +334,10 @@ impl Projects {
         data: &StudioSessionData,
         may_replace: bool,
     ) -> Result<(), String> {
-        let expected = match self.0.borrow().get(&project.path) {
+        if let Some(policy) = &self.policy {
+            policy.check(&project.path)?;
+        }
+        let expected = match self.observed.borrow().get(&project.path) {
             Some((digest, previous)) if may_replace => {
                 if !project
                     .incumbent
@@ -354,6 +384,9 @@ impl Projects {
         project: ProjectPath,
         data: &StudioSessionData,
     ) -> Result<(), String> {
+        if let Some(policy) = &self.policy {
+            policy.check(&project.path)?;
+        }
         let digest = project.publish(data, Target::Replace)?;
         self.remember(project.path, digest);
         Ok(())

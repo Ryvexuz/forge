@@ -131,6 +131,38 @@ pub fn prepare(payload: &str) -> Result<PreparedDccStage, String> {
     })
 }
 
+/// Resolve references in the project's folder before any loader can probe
+/// them relative to the Studio process. Do not grant missing files a bypass.
+pub(super) fn prepare_with_policy(
+    payload: &str,
+    project_dir: &std::path::Path,
+    policy: &crate::agent_studio_tools::access::FilePolicy,
+) -> Result<PreparedDccStage, String> {
+    let (mut state, scrub_step_sec) = parse_state(payload)?;
+    for reference in [
+        &mut state.usd_stage_path,
+        &mut state.rig_asset_path,
+        &mut state.character_asset_path,
+        &mut state.last_lookdev_output_png,
+    ]
+    .into_iter()
+    .flatten()
+    {
+        let path = project_dir.join(&*reference);
+        policy.check(&path)?;
+        *reference = path
+            .into_os_string()
+            .into_string()
+            .map_err(|_| "Invalid UTF-8 in DCC asset path")?;
+    }
+    let session =
+        DccStageSession::from_state_with_policy(state, Some(policy)).map_err(|e| e.to_string())?;
+    Ok(PreparedDccStage {
+        session,
+        scrub_step_sec,
+    })
+}
+
 /// Validate the embedded stage without loading any of its external assets.
 pub(super) fn parse_state(payload: &str) -> Result<(DccStageState, f64), String> {
     if payload.is_empty() {

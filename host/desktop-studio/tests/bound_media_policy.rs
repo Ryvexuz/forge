@@ -38,7 +38,7 @@ impl Folder {
         let path = self.0.join("voice.wav");
         fs::write(
             &path,
-            mediaio::encode_pcm16_wav_bytes(48_000, &[12_000; 48_000]).unwrap(),
+            mediaio::encode_pcm16_wav_bytes(48_000, &[12_000; 48_000]),
         )
         .unwrap();
         path

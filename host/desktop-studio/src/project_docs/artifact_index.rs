@@ -27,6 +27,7 @@ use foundation::native::{resolve_under_root, validate_relative_path};
 use foundation::sha256::sha256_reader;
 
 use crate::DesktopStudioApp;
+use crate::agent_studio_tools::access::FilePolicy;
 
 /// Canonical key for the artifact index in `StudioSessionData::studio_docs`.
 pub const DOC_KEY: &str = "artifact_index";
@@ -240,7 +241,7 @@ impl ArtifactIndex {
     ) -> Result<Option<ArtifactRecord>, String> {
         let path = normalize_path(path)?;
         let root = real_root(project_root)?;
-        match read_file(&root, &path) {
+        match read_file(&root, &path, None) {
             FileState::Present { bytes, sha256 } => {
                 self.insert(ArtifactRecord::new(uri, &path, &sha256, bytes)?)
             }
@@ -266,13 +267,37 @@ impl ArtifactIndex {
     /// Hashes every indexed file under `project_root` and reports the ones
     /// that are missing, changed or unreadable. Reads only.
     pub fn verify(&self, project_root: &Path) -> Result<ArtifactReport, String> {
+        self.verify_with_policy(project_root, None)
+    }
+
+    /// Check every incoming path before adopting the project. Going through
+    /// a link is forbidden even when its target is below the project root.
+    pub(crate) fn check_paths(&self, folder: &Path, policy: &FilePolicy) -> Result<(), String> {
+        policy.check_folder(folder)?;
+        for record in self.records() {
+            policy.check(&folder.join(record.path()))?;
+        }
+        Ok(())
+    }
+
+    fn verify_with_policy(
+        &self,
+        project_root: &Path,
+        policy: Option<&FilePolicy>,
+    ) -> Result<ArtifactReport, String> {
         let mut report = ArtifactReport::default();
         if self.is_empty() {
             return Ok(report);
         }
+        if let Some(policy) = policy {
+            policy.check_folder(project_root)?;
+        }
         let root = real_root(project_root)?;
         for record in self.records() {
-            let problem = match read_file(&root, &record.path) {
+            if let Some(policy) = policy {
+                policy.check(&root.join(record.path()))?;
+            }
+            let problem = match read_file(&root, &record.path, policy) {
                 FileState::Present { bytes, sha256 }
                     if bytes == record.bytes && sha256 == record.sha256 =>
                 {
@@ -372,7 +397,7 @@ fn real_root(project_root: &Path) -> Result<PathBuf, String> {
         .map_err(|e| format!("project folder {}: {e}", project_root.display()))
 }
 
-fn read_file(root: &Path, path: &str) -> FileState {
+fn read_file(root: &Path, path: &str, policy: Option<&FilePolicy>) -> FileState {
     let io_state = |error: std::io::Error| match error.kind() {
         ErrorKind::NotFound | ErrorKind::NotADirectory => FileState::Missing,
         _ => FileState::Unreadable(error.to_string()),
@@ -381,6 +406,11 @@ fn read_file(root: &Path, path: &str) -> FileState {
         Ok(file_path) => file_path,
         Err(error) => return FileState::Unreadable(error.to_string()),
     };
+    if let Some(policy) = policy
+        && let Err(error) = policy.check(&file_path)
+    {
+        return FileState::Unreadable(error);
+    }
     // Checked before opening: opening a pipe would block.
     match fs::metadata(&file_path) {
         Ok(meta) if meta.is_file() => {}
@@ -588,7 +618,7 @@ impl DesktopStudioApp {
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or(Path::new("."));
-        index.verify(folder)
+        index.verify_with_policy(folder, self.session_files.policy.as_ref())
     }
 
     /// Opens a project as [`Self::open_project`] does, then reports indexed

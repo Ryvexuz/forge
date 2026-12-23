@@ -379,7 +379,13 @@ impl DesktopStudioApp {
             .and_then(JsonValue::as_array)
             .and_then(|a| a.get(index))
             .ok_or_else(|| format!("tool result has no artifact {index}"))?;
-        let saved = SavedArtifactRef::from_tool_json(entry).map_err(|e| e.to_string())?;
+        let mut saved = SavedArtifactRef::from_tool_json(entry).map_err(|e| e.to_string())?;
+        if let Some(policy) = &self.session_files.policy {
+            // As in load_saved_artifact, a relative path is relative to the
+            // producer's working directory. Pin the exact spelling we check.
+            saved.saved_path = std::path::absolute(&saved.saved_path).map_err(|e| e.to_string())?;
+            policy.check_source(out_root, &saved.saved_path)?;
+        }
         self.stage_asset_gen_imports();
         self.asset_gen.controller.import_saved_artifact(
             &AssetGenJobId::from(job.to_string()),

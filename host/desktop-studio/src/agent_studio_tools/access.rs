@@ -23,7 +23,7 @@ fn unsafe_name(name: &str) -> bool {
         || is_windows_reserved_name(name)
 }
 
-fn is_link(meta: &fs::Metadata) -> bool {
+pub(crate) fn is_link(meta: &fs::Metadata) -> bool {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
@@ -33,6 +33,20 @@ fn is_link(meta: &fs::Metadata) -> bool {
         }
     }
     meta.file_type().is_symlink()
+}
+
+// Windows canonicalization adds a verbatim prefix to local drive paths.
+// Match that spelling without canonicalizing an untrusted path to prove
+// membership. Other namespaces (UNC, device paths) remain distinct.
+fn local_disk(path: &Path) -> &Path {
+    #[cfg(windows)]
+    if let Some(Component::Prefix(prefix)) = path.components().next()
+        && matches!(prefix.kind(), std::path::Prefix::VerbatimDisk(_))
+        && let Some(disk) = path.to_str().and_then(|p| p.strip_prefix(r"\\?\"))
+    {
+        return Path::new(disk);
+    }
+    path
 }
 
 /// The folder every studio tool path must stay in.
@@ -87,16 +101,42 @@ impl FilePolicy {
     /// Recheck the absolute path the caller will actually open. A relative
     /// spelling could be reopened against a different working directory.
     pub(crate) fn check(&self, path: &Path) -> Result<(), String> {
-        if path == self.0 {
+        if local_disk(path) == local_disk(&self.0) {
             return Err("path names --out itself".into());
         }
+        self.check_folder(path)
+    }
+
+    /// The project folder itself may be the grant root.
+    pub(crate) fn check_folder(&self, path: &Path) -> Result<(), String> {
         self.refuse_links(path).map_err(super::message)
+    }
+
+    /// An artifact descriptor is untrusted, including its "saved_path".
+    /// Check both lexical boundaries before the importer stats that path.
+    pub(crate) fn check_source(&self, root: &Path, path: &Path) -> Result<(), String> {
+        if !local_disk(path).starts_with(local_disk(root)) {
+            return Err(format!(
+                "{} is outside source root {}",
+                path.display(),
+                root.display()
+            ));
+        }
+        self.check(path)
+    }
+
+    pub(crate) fn check_project(&self, path: &Path) -> Result<(), String> {
+        self.check(path)?;
+        let mut name = path.file_stem().ok_or("Missing project name")?.to_owned();
+        name.push("_artifacts");
+        self.refuse_links_within(&path.with_file_name(name))
+            .map_err(super::message)
     }
 
     /// Fails when `path` is not below `--out` or reaches it through a link.
     fn refuse_links(&self, path: &Path) -> Result<(), StudioError> {
-        let relative = path
-            .strip_prefix(&self.0)
+        let relative = local_disk(path)
+            .strip_prefix(local_disk(&self.0))
             .map_err(|_| denied(format!("{} is outside --out", path.display())))?;
         for part in relative.components() {
             if !matches!(part, Component::Normal(name) if name.to_str().is_some_and(|s| !unsafe_name(s)))
@@ -128,9 +168,9 @@ impl FilePolicy {
 
     /// Like [`Self::refuse_links`], and also refuses links anywhere inside `folder`.
     fn refuse_links_within(&self, folder: &Path) -> Result<(), StudioError> {
-        self.refuse_links(folder)?;
         let mut pending = vec![folder.to_path_buf()];
         while let Some(dir) = pending.pop() {
+            self.refuse_links(&dir)?;
             let entries = match fs::read_dir(&dir) {
                 Ok(entries) => entries,
                 Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
@@ -169,34 +209,54 @@ impl StudioTools {
     /// Last checks on the current session, then the output folder. Runs right before each
     /// step, because an earlier step can change the project.
     pub(super) fn prepare(&mut self, step: &Step) -> Result<(), StudioError> {
-        if step.spec.permission_scope == VerbScope::ReadOnly && step.paths.is_empty() {
+        let read_only = step.spec.permission_scope == VerbScope::ReadOnly;
+        let library_query = matches!(
+            step.spec.name,
+            "graph_list" | "graph_group_list" | "graph_linked_stale"
+        );
+        if read_only && step.paths.is_empty() && self.out.is_none() {
+            if library_query {
+                // The interactive thread's scratch/library selection is never
+                // authority for an agent, even for a directory listing.
+                return Err(denied("no material library granted to this session"));
+            }
             return Ok(());
         }
         let sandbox = self.sandbox()?;
         for path in &step.paths {
             sandbox.check(path).map_err(denied)?;
         }
-        if step.spec.permission_scope == VerbScope::ReadOnly {
-            return Ok(());
-        }
         let writes = step.spec.permission_scope == VerbScope::WriteOutput;
         let named = step.spec.roles.contains(&ArgumentRole::Destination);
         let app = self.app();
-        // Saved materials and imported assets go to the library folder, whatever the scope.
-        if sandbox.refuse_links(&app.material_library_dir()).is_err() {
-            app.set_material_library_dir(&sandbox.0.join(LIBRARY_DIR));
+        app.session_files.policy = Some(sandbox.clone());
+        let media = sandbox.clone();
+        app.media_import.access = crate::media_import::MediaAccess::new(move |p| media.check(p));
+        if app.material_panel.folder().is_none() {
+            let initial = sandbox.0.join(LIBRARY_DIR);
+            sandbox.refuse_links(&initial)?;
+            app.set_material_library_dir(&initial);
         }
-        // Imported assets are staged in subfolders of the library.
-        sandbox.refuse_links_within(&app.material_library_dir().join("asset_gen"))?;
-        match app.project_path() {
-            Some(project) => {
-                sandbox.refuse_links(&project)?;
-                if let (Some(folder), Some(stem)) = (project.parent(), project.file_stem()) {
-                    let mut name = stem.to_owned();
-                    name.push("_artifacts");
-                    sandbox.refuse_links_within(&folder.join(name))?;
-                }
+        if step.spec.name == "media_footage" {
+            let bindings = app
+                .media_import
+                .bindings(&app.workspace.interactive.media.clips);
+            for file in bindings.values() {
+                sandbox.check(&file.path).map_err(denied)?;
             }
+        }
+        if read_only && !library_query {
+            return Ok(());
+        }
+        // Never silently switch a selected library after it becomes a link.
+        let library = app.material_library_dir();
+        sandbox.refuse_links(&library)?;
+        if read_only {
+            return Ok(());
+        }
+        sandbox.refuse_links_within(&library.join("asset_gen"))?;
+        match app.project_path() {
+            Some(project) => sandbox.check_project(&project).map_err(denied)?,
             None if writes && !named && step.spec.area != VerbArea::MaterialGraph => {
                 return Err(StudioError::Failed(format!(
                     "{} writes beside the project; save the project first with {TOOL_SAVE_PROJECT}",

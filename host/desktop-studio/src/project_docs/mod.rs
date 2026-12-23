@@ -23,7 +23,8 @@ pub mod image_doc;
 pub mod media_ws;
 pub mod sim_analysis;
 
-use crate::{DesktopStudioApp, session::StudioSessionData};
+use crate::{DesktopStudioApp, agent_studio_tools::access::FilePolicy, session::StudioSessionData};
+use std::path::Path;
 
 /// Canonical `StudioSessionData::studio_docs` keys owned by the managed studio
 /// document modules (IW1-B plus the IW5 Audio and Geo documents).
@@ -149,6 +150,27 @@ pub(crate) fn validate_embedded(mut data: StudioSessionData) -> Result<(), Strin
 /// Pure, fail-closed parse and validation of every managed studio document
 /// present in `data`. Performs zero mutation of [`DesktopStudioApp`].
 pub fn prepare_all(data: &StudioSessionData) -> Result<PreparedProjectDocs, String> {
+    prepare_all_in(data, Path::new("."), None)
+}
+
+pub(crate) fn prepare_all_in(
+    data: &StudioSessionData,
+    project_dir: &Path,
+    policy: Option<&FilePolicy>,
+) -> Result<PreparedProjectDocs, String> {
+    let artifact_index = data
+        .studio_doc(artifact_index::DOC_KEY)
+        .map(artifact_index::prepare)
+        .transpose()
+        .map_err(|e| {
+            format!(
+                "project document '{}' invalid: {e}",
+                artifact_index::DOC_KEY
+            )
+        })?;
+    if let (Some(index), Some(policy)) = (&artifact_index, policy) {
+        index.index().check_paths(project_dir, policy)?;
+    }
     let image_doc = data
         .studio_doc(image_doc::DOC_KEY)
         .map(image_doc::prepare)
@@ -161,12 +183,20 @@ pub fn prepare_all(data: &StudioSessionData) -> Result<PreparedProjectDocs, Stri
         .map_err(|e| format!("project document '{}' invalid: {e}", cad_part::DOC_KEY))?;
     let dcc_stage = data
         .studio_doc(dcc_stage::DOC_KEY)
-        .map(dcc_stage::prepare)
+        .map(|payload| match policy {
+            Some(policy) => dcc_stage::prepare_with_policy(payload, project_dir, policy),
+            None => dcc_stage::prepare(payload),
+        })
         .transpose()
         .map_err(|e| format!("project document '{}' invalid: {e}", dcc_stage::DOC_KEY))?;
     let media_ws = data
         .studio_doc(media_ws::DOC_KEY)
-        .map(media_ws::prepare)
+        .map(|payload| match policy.cloned() {
+            Some(policy) => {
+                media_ws::prepare_with_check(payload, project_dir, move |path| policy.check(path))
+            }
+            None => media_ws::prepare(payload),
+        })
         .transpose()
         .map_err(|e| format!("project document '{}' invalid: {e}", media_ws::DOC_KEY))?;
     let sim_analysis = data
@@ -194,16 +224,6 @@ pub fn prepare_all(data: &StudioSessionData) -> Result<PreparedProjectDocs, Stri
         .map(geo_scene::prepare)
         .transpose()
         .map_err(|e| format!("project document '{}' invalid: {e}", geo_scene::DOC_KEY))?;
-    let artifact_index = data
-        .studio_doc(artifact_index::DOC_KEY)
-        .map(artifact_index::prepare)
-        .transpose()
-        .map_err(|e| {
-            format!(
-                "project document '{}' invalid: {e}",
-                artifact_index::DOC_KEY
-            )
-        })?;
     Ok(PreparedProjectDocs {
         image_doc,
         cad_part,
