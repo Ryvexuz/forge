@@ -248,6 +248,7 @@ impl DesktopStudioApp {
                 let doc = EdaBoardDocument::reference_regulator_sensor_board()?;
                 let summary = doc.summary_line();
                 self.eda_board_doc = Some(doc);
+                self.eda_authoring.reset_session();
                 summary
             }
             ["eda_doc_erc"] => {
@@ -316,6 +317,7 @@ impl DesktopStudioApp {
                 let doc = EdaBoardDocument::open(&path)?;
                 let name = doc.name.clone();
                 self.eda_board_doc = Some(doc);
+                self.eda_authoring.reset_session();
                 self.mark_eda_doc_saved();
                 format!("Opened {name} from {}", path.display())
             }
@@ -360,7 +362,10 @@ impl DesktopStudioApp {
                     res.fab_report.mask_bridge_violations
                 )
             }
-            _ => return Err(format!("Unknown EDA board document command `{cmd}`")),
+            _ => match crate::eda_authoring::try_handle_eda_doc_command(self, &words) {
+                Some(result) => result?,
+                None => return Err(format!("Unknown EDA board document command `{cmd}`")),
+            },
         };
         self.mode_status = answer.clone();
         Ok(answer)
