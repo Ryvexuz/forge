@@ -72,7 +72,7 @@ impl PathRequestKind {
     }
 
     /// Default extension, appended unless the typed name already ends in one
-    /// of [`Self::extensions`].
+    /// of [`Self::extensions`]. Project names may also keep another extension.
     ///
     /// Imports preserve the exact typed path so missing extensions are not
     /// silently rewritten.
@@ -678,6 +678,15 @@ pub(crate) fn display_file_label(path: &Path) -> String {
     )
 }
 
+/// Whether the text after a name's last dot reads as a file extension, such as
+/// `bs`, and not as part of the name, such as the `2` of `part v1.2`: two or
+/// more ASCII letters and digits, starting with a letter.
+fn is_file_extension(text: &str) -> bool {
+    text.len() >= 2
+        && text.starts_with(|c: char| c.is_ascii_alphabetic())
+        && text.chars().all(|c| c.is_ascii_alphanumeric())
+}
+
 /// Normalizes a user-typed path string for `kind`.
 ///
 /// Preserves spaces inside folder and file names, strips matching outer
@@ -685,9 +694,13 @@ pub(crate) fn display_file_label(path: &Path) -> String {
 /// default extension unless the name ends in one of [`PathKind::extensions`].
 /// Other dots belong to the name: `part v1.2` becomes `part v1.2.step`.
 ///
+/// A project may use another extension, so `scene.bs` also stays as typed: two
+/// or more letters and digits after the last dot, starting with a letter.
+///
 /// A path to open is kept as typed when only that exact file exists.
 pub fn normalize_request_path(kind: impl Into<PathKind>, raw: &str) -> Result<PathBuf, String> {
     let kind = kind.into();
+    let is_project = kind == PathRequestKind::ProjectSaveAs || kind == PathRequestKind::ProjectOpen;
     let trimmed = raw.trim();
     let unquoted = if trimmed.len() >= 2
         && ((trimmed.starts_with('"') && trimmed.ends_with('"'))
@@ -698,15 +711,13 @@ pub fn normalize_request_path(kind: impl Into<PathKind>, raw: &str) -> Result<Pa
         trimmed
     };
     if unquoted.trim().is_empty() {
-        return Err(
-            if kind == PathRequestKind::ProjectSaveAs || kind == PathRequestKind::ProjectOpen {
-                "Type a project path".into()
-            } else if kind.is_folder() {
-                "Type a folder path".into()
-            } else {
-                "Type a file path".into()
-            },
-        );
+        return Err(if is_project {
+            "Type a project path".into()
+        } else if kind.is_folder() {
+            "Type a folder path".into()
+        } else {
+            "Type a file path".into()
+        });
     }
     if unquoted.contains('\0') {
         return Err("Path contains an invalid NUL character".into());
@@ -729,6 +740,7 @@ pub fn normalize_request_path(kind: impl Into<PathKind>, raw: &str) -> Result<Pa
         kind.extensions()
             .iter()
             .any(|ext| typed.eq_ignore_ascii_case(ext))
+            || (is_project && typed.to_str().is_some_and(is_file_extension))
     });
     let Some(default) = kind.extensions().first().filter(|_| !has_extension) else {
         return Ok(path);
