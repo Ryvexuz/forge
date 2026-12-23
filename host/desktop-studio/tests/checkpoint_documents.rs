@@ -80,6 +80,7 @@ fn draft_recovers_unsaved_board_take_editor_model_and_artifacts_together() {
         .insert_file(root, "asset://audio/test", "sound.wav")
         .unwrap();
     app.set_artifact_index(index.clone()).unwrap();
+    app.select_studio(StudioId::Dcc);
     app.run_script_text("model_new\nmodel_set floors 3")
         .unwrap();
     app.run_script_text(DRAFT).unwrap();
@@ -181,6 +182,10 @@ fn rejected_material_and_over_budget_song_preserve_the_last_good_copy() {
     assert!(fs::read(&checkpoint).unwrap() == good);
     app.workspace.interactive.paint.pixels[0] = before;
     let frames = vec![[123, -456]; 12 * 48_000];
+    app.daw_workspace_mut()
+        .unwrap()
+        .set_duration(samples_to_time(frames.len() as i64).unwrap())
+        .unwrap();
     app.daw_workspace_mut()
         .unwrap()
         .record_audio_take("long", samples_to_time(0).unwrap(), &frames)
