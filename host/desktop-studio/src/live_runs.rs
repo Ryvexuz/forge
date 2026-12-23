@@ -282,6 +282,7 @@ impl DesktopStudioApp {
             .output;
 
         let mut index = self.artifact_index()?;
+        let old_count = index.len();
         let prev_geo_doc = if run.area == "geo" {
             let prev = self.project_doc(GEO_IMPORTED_TERRAIN_DOC_KEY);
             let _ = self.sync_remembered_geo_terrain_doc()?;
@@ -289,10 +290,12 @@ impl DesktopStudioApp {
         } else {
             None
         };
-        let publish_result = output
-            .publish(&mut index)
-            .and_then(|result| self.set_artifact_index(index).map(|()| result));
-        let (files, changed) = match publish_result {
+        let publish_result = output.publish(&mut index).and_then(|(files, changed)| {
+            let added = index.len() > old_count;
+            self.set_artifact_index(index)?;
+            Ok((files, changed, added))
+        });
+        let (files, changed, added) = match publish_result {
             Ok(result) => result,
             Err(err) => {
                 if let Some(prev) = prev_geo_doc {
@@ -315,12 +318,16 @@ impl DesktopStudioApp {
             "{reply};files={files};dir={}",
             clean(run.destination.relative_dir())
         );
-        if changed {
-            const WARNING: &str = "Older saves may refer to previous live artifacts. Save the project to update its index.";
+        if changed || added {
+            let warning = if changed {
+                "Older saves may refer to previous live artifacts. Save the project to update its index."
+            } else {
+                "Save the project to keep the new artifact records. Reopening without saving leaves these files unowned."
+            };
             self.mode_status.push_str(". ");
-            self.mode_status.push_str(WARNING);
+            self.mode_status.push_str(warning);
             response.push_str(";warning=");
-            response.push_str(WARNING);
+            response.push_str(warning);
         }
         Ok(response)
     }
