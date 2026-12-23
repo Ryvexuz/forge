@@ -342,6 +342,8 @@ pub struct DesktopStudioApp {
     authored_level_name: Option<String>,
     imported_glb_bytes: Option<Vec<u8>>,
     imported_mesh_source: Option<(String, SourceMesh)>,
+    /// Set together with either of the two above.
+    imported_mesh: Option<app::package::ImportedMeshInfo>,
     model: Option<sculpt_model::model_scene::ModelScene>,
     model_saved: Option<(PathBuf, String)>,
     // A project snapshot is a recovery point, never permission to replace a .model file.
@@ -591,6 +593,7 @@ impl DesktopStudioApp {
             authored_level_name: None,
             imported_glb_bytes: None,
             imported_mesh_source: None,
+            imported_mesh: None,
             model: None,
             model_saved: None,
             project_model_digest: Default::default(),
@@ -1193,6 +1196,7 @@ impl DesktopStudioApp {
         self.imported_mesh_source = Some((fname.to_string(), mesh));
         self.cli_obj_input = Some(fname.to_string());
         self.activate_imported_dag(dag, false, format!("obj {fname} ({tri_count} tris)"));
+        self.note_imported_mesh(fname.to_string(), true);
         Ok(())
     }
 
@@ -1217,12 +1221,13 @@ impl DesktopStudioApp {
             .to_string();
         self.imported_glb_bytes = Some(bytes);
         self.imported_mesh_source = None;
-        self.cli_glb_input = Some(fname);
+        self.cli_glb_input = Some(fname.clone());
         self.activate_imported_dag(
             dag,
             false,
             format!("glb {} ({tri_count} tris)", decoded.name),
         );
+        self.note_imported_mesh(fname, true);
         Ok(tri_count)
     }
 

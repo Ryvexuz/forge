@@ -22,7 +22,7 @@ use crate::{
         display_file_label, normalize_request_path, target_exists, validate_read_target,
     },
     project_docs,
-    session::StudioSessionData,
+    session::{IMPORTED_MESH_DOC, StudioSessionData},
     viewport::rgb,
     win32_host::HostEvent,
 };
@@ -73,6 +73,8 @@ pub enum StudioDoc {
     Geo,
     /// Default-view terrain sculpt and placed entities.
     Terrain,
+    /// Imported OBJ or GLB mesh.
+    ImportedMesh,
 }
 
 impl StudioDoc {
@@ -92,6 +94,7 @@ impl StudioDoc {
             Self::DevWorkspace => "Dev workspace",
             Self::Geo => "Geo scene",
             Self::Terrain => "Terrain level",
+            Self::ImportedMesh => "Imported mesh",
         }
     }
 
@@ -112,6 +115,7 @@ impl StudioDoc {
             Self::DevWorkspace => project_docs::dev_workspace::DOC_KEY,
             Self::Geo => project_docs::geo_scene::DOC_KEY,
             Self::Terrain => "terrain",
+            Self::ImportedMesh => IMPORTED_MESH_DOC,
         }
     }
 }
@@ -151,8 +155,11 @@ pub(crate) struct ProjectState {
     /// loaded or saved (hex digests; `Some(None)` when untouched).
     audio: RefCell<Option<Option<String>>>,
     geo: RefCell<Option<Option<String>>>,
+    /// Import revision of the mesh in the saved project.
+    imported_mesh: Cell<Option<u64>>,
     /// Studio documents read from the project. Resaving keeps them, and
-    /// later tracks replace entries here before saving.
+    /// later tracks replace entries here before saving. The imported mesh is
+    /// left out: the app holds it and adds it to each capture.
     docs: RefCell<BTreeMap<String, String>>,
     /// Digest of each studio document as last loaded or saved.
     saved_docs: RefCell<BTreeMap<String, Digest>>,
@@ -190,6 +197,14 @@ fn settings_digest(data: &StudioSessionData) -> Digest {
     data.graph_draft = None;
     data.studio_docs.clear();
     sha256(data.to_text().as_bytes())
+}
+
+/// The documents of `data` that [`ProjectState::docs`] keeps.
+fn kept_docs(data: &StudioSessionData) -> BTreeMap<String, String> {
+    data.studio_docs()
+        .filter(|(name, _)| *name != IMPORTED_MESH_DOC)
+        .map(|(name, text)| (name.to_owned(), text.to_owned()))
+        .collect()
 }
 
 fn docs_digest(docs: &BTreeMap<String, String>) -> BTreeMap<String, Digest> {
@@ -498,7 +513,8 @@ impl DesktopStudioApp {
             .map(|m| (self.model_visible, m.serialize()));
         project_docs::capture_all(self, &mut base)?;
         let envelope = material_graph_session::capture_with_draft(&base, draft, &dir)?;
-        let data = StudioSessionData::from_text_in(&envelope, &dir)?;
+        let mut data = StudioSessionData::from_text_in(&envelope, &dir)?;
+        self.attach_imported_mesh(&mut data);
         self.note_material_capture(&data);
         Ok(data)
     }
@@ -885,6 +901,9 @@ impl DesktopStudioApp {
         if self.sculpt_stamps != stamps || self.placed_entities != entities {
             dirty.push(StudioDoc::Terrain);
         }
+        if self.imported_mesh_dirty() {
+            dirty.push(StudioDoc::ImportedMesh);
+        }
         if docs_digest(&state.docs.borrow()) != *state.saved_docs.borrow() {
             // Documents from later studios report under their own category.
             for (name, text) in state.docs.borrow().iter() {
@@ -906,6 +925,14 @@ impl DesktopStudioApp {
         dirty
     }
 
+    fn imported_mesh_revision(&self) -> Option<u64> {
+        self.imported_mesh.as_ref().map(|mesh| mesh.revision)
+    }
+
+    fn imported_mesh_dirty(&self) -> bool {
+        self.imported_mesh_revision() != self.project.imported_mesh.get()
+    }
+
     fn doc_category(name: &str) -> StudioDoc {
         use StudioDoc::*;
         [
@@ -923,6 +950,7 @@ impl DesktopStudioApp {
             DevWorkspace,
             Geo,
             Terrain,
+            ImportedMesh,
         ]
         .into_iter()
         .find(|doc| doc.doc_name() == name)
@@ -997,6 +1025,9 @@ impl DesktopStudioApp {
         if let Ok(data) = self.capture_material_project() {
             self.project_saved_as(&data);
         }
+        self.project
+            .imported_mesh
+            .set(self.imported_mesh_revision());
     }
 
     fn project_saved_as(&self, data: &StudioSessionData) {
@@ -1022,15 +1053,20 @@ impl DesktopStudioApp {
             .set(project_docs::eda_board::dirty_digest(self).ok());
         *state.audio.borrow_mut() = project_docs::audio_daw::dirty_digest(self).ok();
         *state.geo.borrow_mut() = project_docs::geo_scene::dirty_digest(self).ok();
-        *state.saved_docs.borrow_mut() = docs_digest(&data.studio_docs);
+        *state.saved_docs.borrow_mut() = docs_digest(&kept_docs(data));
     }
 
     /// Record a project file as the current one after a save. Undo history is
     /// kept, and undoing back to this point is clean again.
     fn adopt_project(&mut self, path: &Path, data: &StudioSessionData) {
         *self.project.path.borrow_mut() = Some(path.to_owned());
-        *self.project.docs.borrow_mut() = data.studio_docs.clone();
+        *self.project.docs.borrow_mut() = kept_docs(data);
         self.project_saved_as(data);
+        // A mesh that was too large to store is still unsaved.
+        let stored = data.studio_doc(IMPORTED_MESH_DOC).is_some();
+        self.project
+            .imported_mesh
+            .set(self.imported_mesh_revision().filter(|_| stored));
         self.mark_all_documents_saved();
     }
 
@@ -1038,7 +1074,7 @@ impl DesktopStudioApp {
     /// is still running belongs to the scene before the load.
     pub(crate) fn apply_project_docs(&self, data: &StudioSessionData) {
         self.background_actions.cancel_import();
-        *self.project.docs.borrow_mut() = data.studio_docs.clone();
+        *self.project.docs.borrow_mut() = kept_docs(data);
     }
 
     /// Name a project that does not exist yet. Save creates it.
@@ -1128,6 +1164,11 @@ impl DesktopStudioApp {
                 ". Model edits are in the project; {} is unchanged until model_save",
                 file_label(file)
             ));
+        }
+        if let Some(mesh) = &self.imported_mesh
+            && self.imported_mesh_dirty()
+        {
+            status.push_str(&format!(". {}", mesh.too_large_notice()));
         }
         status
     }
