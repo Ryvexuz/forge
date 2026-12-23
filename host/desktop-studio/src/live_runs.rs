@@ -24,6 +24,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use crate::DesktopStudioApp;
 use crate::bridge_jobs::{BridgeJob, BridgeJobContext};
 use crate::iw6_script::clean;
+pub use crate::live_adapters::sim_case;
 use crate::live_script::{BridgeCall, Destination, LIVE_VERBS, LiveOutput, LiveRun, StagedOutput};
 use crate::studio_shell::StudioId;
 
@@ -63,6 +64,7 @@ struct FinishedRun {
 struct ActiveRun {
     /// The project that was open when the run started.
     project: PathBuf,
+    area: &'static str,
     destination: Destination,
     /// `<area>/<name>`, for messages.
     title: String,
@@ -137,9 +139,15 @@ impl DesktopStudioApp {
             StudioId::ImageTexture => ("image_live_pbr", "paint", false),
             StudioId::Audio => ("daw_live_mixdown", "song", false),
             StudioId::Media => ("media_live_delivery", "timeline", false),
+            StudioId::Geo if self.has_imported_geo_terrain() => {
+                ("geo_live_terrain", "terrain", false)
+            }
             StudioId::Geo => ("geo_live_terrain", "terrain ", true),
             StudioId::Eda => ("eda_live_thermal", "board ", true),
             StudioId::Cad => ("cad_live_fem", "part ", true),
+            StudioId::SimAnalysis if crate::verb_registry::find("sim_live_case").is_some() => {
+                ("sim_live_case", "sim", false)
+            }
             StudioId::SimAnalysis | StudioId::DevSelfHost => return None,
         })
     }
@@ -153,7 +161,7 @@ impl DesktopStudioApp {
         run: impl FnOnce(&mut Self) -> T,
     ) -> T {
         let verb = line.split_whitespace().next().unwrap_or_default();
-        self.live_runs.background = LIVE_VERBS.contains(&verb);
+        self.live_runs.background = LIVE_VERBS.contains(&verb) || verb == "sim_live_case";
         let result = run(self);
         self.live_runs.background = false;
         result
@@ -210,6 +218,7 @@ impl DesktopStudioApp {
         .map_err(|e| e.to_string())?;
         Ok(ActiveRun {
             project,
+            area: run.area,
             destination,
             title,
             staging,
@@ -273,6 +282,9 @@ impl DesktopStudioApp {
         let mut index = self.artifact_index()?;
         let files = output.publish(&mut index)?;
         self.set_artifact_index(index)?;
+        if run.area == "geo" {
+            let _ = self.sync_remembered_geo_terrain_doc()?;
+        }
         output.keep();
         self.workspace.context.doc.db = db;
         self.mode_status = status;
