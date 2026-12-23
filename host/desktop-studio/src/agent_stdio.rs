@@ -31,8 +31,8 @@ use agent_api::mcp::{
     negotiate_mcp_version, rpc_error, rpc_result,
 };
 use agent_api::{
-    AgentOperation, AgentRequest, AgentSession, JsonValue, PermissionScope, PolicyBudget,
-    parse_json,
+    AgentOperation, AgentRequest, AgentSession, CapabilityContract, JsonValue, PermissionScope,
+    PolicyBudget, parse_json,
 };
 
 use crate::agent_model_bridge::{self, AgentModelBridge};
@@ -140,12 +140,16 @@ enum Refusal {
 }
 
 impl AgentGrant {
+    fn denied_name<'a>(&self, names: &[&'a str]) -> Option<&'a str> {
+        names
+            .iter()
+            .copied()
+            .find(|name| self.budget.denied_commands.contains(*name))
+    }
+
     /// The deny-list and scope check behind every tool.
     fn permit(&self, names: &[&str], scope: PermissionScope) -> Result<(), Refusal> {
-        if let Some(name) = names
-            .iter()
-            .find(|n| self.budget.denied_commands.contains(**n))
-        {
+        if let Some(name) = self.denied_name(names) {
             return Err(denied(format!("'{name}' is denied by policy")));
         }
         if !self.scopes.contains(&scope) {
@@ -158,8 +162,8 @@ impl AgentGrant {
         Ok(())
     }
 
-    /// Whether a session with this grant could run `spec`: what `help` may show. The budget
-    /// is not counted, since it changes as the session runs.
+    /// Static grant and output checks. The caller also checks the current
+    /// command budget before listing a verb in help.
     fn may_run(&self, spec: &VerbSpec) -> bool {
         let reachable = match spec.permission_scope {
             // A path argument is confined to --out, whatever the verb's scope.
@@ -779,7 +783,10 @@ impl AgentStdioServer {
             self.authorize_verb(name, spec, plan.cost())?;
         }
         let grant = &self.grant;
-        let (charged, result) = self.studio.run(&plan, &|spec| grant.may_run(spec));
+        let remaining = self.remaining();
+        let (charged, result) = self.studio.run(&plan, &|spec, spent| {
+            agent_studio_tools::cost(spec) <= remaining.saturating_sub(spent) && grant.may_run(spec)
+        });
         self.commands_used += charged;
         Ok(result?)
     }
@@ -841,34 +848,109 @@ impl AgentStdioServer {
         }
     }
 
-    fn capabilities_report(&self) -> JsonValue {
+    /// Preserve the scope and provider inventory. Only a currently authorized
+    /// invocation gets action names or parameter schemas. In particular the
+    /// dispatch gate uses the capability descriptor even when one provider's
+    /// contract (for example bsdb_v1) would accept a narrower grant.
+    fn capability_info(&self, id: &str, scope: PermissionScope) -> JsonValue {
         let registry = self.pipeline.provider_registry();
+        let names = [TOOL_INVOKE, id];
+        let access = self.authorize(&names, scope, 1);
+        let state = match &access {
+            Err(_) if self.grant.denied_name(&names).is_some() => "denied",
+            _ if !registry.has_capability(id) => "no_provider",
+            Err(Refusal::Rpc(BUDGET_EXCEEDED, ..)) => "budget_exhausted",
+            Err(_) => "scope_required",
+            Ok(()) => "authorized",
+        };
+        let mut providers = Vec::new();
+        let mut details = BTreeMap::new();
+        for provider in registry.providers().filter(|p| p.capability_id() == id) {
+            providers.push(label(provider.backend_id()));
+            if access.is_ok() {
+                details.insert(
+                    provider.backend_id().into(),
+                    provider_info(provider.contract(), scope),
+                );
+            }
+        }
+        let default = match access {
+            Ok(()) => registry
+                .select(id, None)
+                .map_or(JsonValue::Null, |p| label(p.backend_id())),
+            Err(_) => JsonValue::Null,
+        };
+        json_obj(vec![
+            ("scope", label(scope.as_str())),
+            ("providers", JsonValue::Array(providers)),
+            ("state", label(state)),
+            ("default_provider", default),
+            ("provider_details", JsonValue::Object(details)),
+        ])
+    }
+
+    fn readiness(&self) -> JsonValue {
+        let allowed = |tool: &str, scope| {
+            self.authorize(
+                &[tool],
+                scope,
+                usize::from(scope != PermissionScope::ReadOnly),
+            )
+            .is_ok()
+        };
+        let output = self.grant.out_dir.is_some();
+        let mut habit = Vec::new();
+        for (name, scope) in [
+            (TOOL_PLAYTEST, PermissionScope::ReadOnly),
+            (TOOL_BUILD_LEVEL, PermissionScope::SceneMutate),
+        ] {
+            if allowed(name, scope) {
+                habit.push((
+                    name,
+                    label(if output { "authorized" } else { "needs_output" }),
+                ));
+            }
+        }
+        let capability = json_obj(vec![
+            ("session", label("capability")),
+            ("shares_project", JsonValue::Bool(false)),
+            (
+                "scene_entities",
+                JsonValue::Int(self.session.entities().len() as i64),
+            ),
+            ("output", label("session_asset_db")),
+            ("cost_including_dry_run", JsonValue::Int(1)),
+        ]);
+        json_obj(vec![
+            ("shares_gui", JsonValue::Bool(false)),
+            (
+                "output",
+                label(if output { "configured" } else { "not_granted" }),
+            ),
+            ("studio", self.studio.readiness()),
+            ("capability", capability),
+            ("habit", json_obj(habit)),
+            (
+                "model",
+                self.model
+                    .as_ref()
+                    .map_or(JsonValue::Null, |model| model.readiness(allowed)),
+            ),
+        ])
+    }
+
+    fn capabilities_report(&self) -> JsonValue {
         let capabilities = self
             .pipeline
             .capabilities()
             .capabilities
             .iter()
-            .map(|(id, desc)| {
-                let providers = registry
-                    .providers()
-                    .filter(|p| p.capability_id() == id)
-                    .map(|p| JsonValue::String(p.backend_id().into()))
-                    .collect();
-                (
-                    id.clone(),
-                    json_obj(vec![
-                        (
-                            "scope",
-                            JsonValue::String(desc.permission.scope.as_str().into()),
-                        ),
-                        ("providers", JsonValue::Array(providers)),
-                    ]),
-                )
-            })
+            .map(|(id, desc)| (id.clone(), self.capability_info(id, desc.permission.scope)))
             .collect::<BTreeMap<_, _>>();
         json_obj(vec![
             ("capabilities", JsonValue::Object(capabilities)),
             ("verb_help", self.verb_help()),
+            ("readiness", self.readiness()),
             (
                 "granted_scopes",
                 JsonValue::Array(
@@ -896,6 +978,72 @@ impl AgentStdioServer {
             ),
         ])
     }
+}
+
+fn label(s: &str) -> JsonValue {
+    JsonValue::String(s.into())
+}
+
+/// Contract metadata only. The provider registry is not evidence that a native
+/// library is present, or that a Studio project is the input to this backend.
+fn provider_info(contract: &CapabilityContract, scope: PermissionScope) -> JsonValue {
+    let backend = contract.backend_id.as_str();
+    let input = match (contract.capability_id.as_str(), backend) {
+        ("asset_db.query", "bsdb_v1") => "capability_assets",
+        ("rendering.invoke_headless", _) => "capability_scene",
+        ("code_intel.analyze" | "nodegraph.execute_wasm", _) => "parameters",
+        (
+            "cad.brep_solid_and_export"
+            | "dcc.physics_pathtrace_export"
+            | "eda.pcb_drc_and_fab"
+            | "geometry.mesh_ops"
+            | "numerics.compute"
+            | "physics.rigid_body"
+            | "physics.soft_body"
+            | "sim.fem_elasticity_solve"
+            | "simulation.fem",
+            _,
+        )
+        | ("asset_db.query", "rkyv_lz4") => "example",
+        _ => "unknown",
+    };
+    let mut sdk = Vec::new();
+    if backend == "embree4" {
+        sdk.push(("embree4", label("unknown")));
+    }
+    if contract
+        .parameters
+        .iter()
+        .any(|p| p.spec.name == "denoise_mode")
+    {
+        sdk.push(("oidn_cpu", label("unknown")));
+    }
+    json_obj(vec![
+        ("session", label("capability")),
+        ("input", label(input)),
+        (
+            "writes_session_asset",
+            JsonValue::Bool(contract.output_shape.produces_output_uri),
+        ),
+        ("contract_scope", label(contract.permission.scope.as_str())),
+        ("effective_scope", label(scope.as_str())),
+        ("maturity", label(contract.backend.maturity.as_str())),
+        ("sdk", json_obj(sdk)),
+        (
+            "actions",
+            JsonValue::Array(contract.actions.iter().map(|a| label(a)).collect()),
+        ),
+        (
+            "parameters",
+            JsonValue::Array(
+                contract
+                    .parameters
+                    .iter()
+                    .map(|p| p.to_json_value())
+                    .collect(),
+            ),
+        ),
+    ])
 }
 
 fn ticks_json(ticks: &[usize]) -> JsonValue {

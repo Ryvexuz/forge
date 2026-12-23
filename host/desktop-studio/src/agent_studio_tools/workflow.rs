@@ -60,12 +60,19 @@ impl Attempt {
         }
     }
 
-    fn observe(&mut self, db: &AssetDb, item: &WorkflowStep, before: &[Option<AssetRecord>]) {
+    fn observe(
+        &mut self,
+        db: Option<&AssetDb>,
+        item: &WorkflowStep,
+        before: &[Option<AssetRecord>],
+    ) {
         self.outputs = item
             .produces
             .iter()
             .zip(before)
-            .map(|(uri, prior)| Observation::between(prior.as_ref(), db.get_by_uri(uri)))
+            .map(|(uri, prior)| {
+                Observation::between(prior.as_ref(), db.and_then(|db| db.get_by_uri(uri)))
+            })
             .collect();
     }
 
@@ -145,7 +152,7 @@ impl StudioTools {
         &mut self,
         manifest: &WorkflowManifest,
         steps: &BTreeMap<String, Step>,
-        usable: &dyn Fn(&VerbSpec) -> bool,
+        usable: &dyn Fn(&VerbSpec, usize) -> bool,
     ) -> (usize, Result<JsonValue, StudioError>) {
         let mut attempts = Attempts::default();
         let journal = WorkflowRunner::new()
@@ -153,10 +160,23 @@ impl StudioTools {
             .execute_with(manifest, None, |item| {
                 let step = steps.get(&item.id).ok_or("step was not planned")?;
                 let mut attempt = Attempt::new(item, step);
-                let result = self.attempt_step(item, step, usable, &mut attempt);
+                let spent = if step.spec.name == "help" {
+                    attempts.charged()
+                } else {
+                    0
+                };
+                let result =
+                    self.attempt_step(item, step, &|spec| usable(spec, spent), &mut attempt);
                 attempts.0.push(attempt);
                 result
             });
+        if attempts
+            .0
+            .iter()
+            .any(|a| a.dispatched && a.canonical != "help")
+        {
+            self.record_unsaved();
+        }
         let charged = attempts.charged();
         let journal = match journal {
             Ok(journal) => journal,
@@ -214,13 +234,23 @@ impl StudioTools {
         let before: Vec<_> = item
             .produces
             .iter()
-            .map(|uri| self.app().workspace.context.doc.db.get_by_uri(uri).cloned())
+            .map(|uri| {
+                self.app
+                    .as_ref()?
+                    .workspace
+                    .context
+                    .doc
+                    .db
+                    .get_by_uri(uri)
+                    .cloned()
+            })
             .collect();
         attempt.dispatched = true;
         attempt.charged = cost(step.spec);
         let result = self.run_line(step, usable);
         if !item.produces.is_empty() {
-            attempt.observe(&self.app().workspace.context.doc.db, item, &before);
+            let db = self.app.as_ref().map(|app| &app.workspace.context.doc.db);
+            attempt.observe(db, item, &before);
         }
         let out = result.map_err(message)?;
         if let Some(uri) = attempt.first_absent(item) {

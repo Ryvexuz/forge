@@ -19,7 +19,8 @@ use std::path::Path;
 use agent_api::mcp::json_obj;
 use agent_api::{JsonValue, PermissionScope};
 use agent_model::{
-    KernelTag, McpServer, ModelError, ModelSession, ServerConfig, SessionConfig, ToolError,
+    BrepBackend, KernelTag, McpServer, ModelError, ModelSession, ServerConfig, SessionConfig,
+    ToolError, TxOp,
 };
 use mesh_kernel::halfedge::Mesh;
 
@@ -124,6 +125,85 @@ impl AgentModelBridge {
 
     pub fn rev(&self) -> u64 {
         self.session().rev()
+    }
+
+    /// Describe policy and existing model state only. Resolving the concrete
+    /// engine for a new part would probe OCCT and can load a native library.
+    pub(crate) fn readiness(&self, allowed: impl Fn(&str, PermissionScope) -> bool) -> JsonValue {
+        let permits = |name, args: &JsonValue| {
+            Self::required_scope(name, args).is_some_and(|scope| allowed(name, scope))
+        };
+        let mut calls = Vec::new();
+        let mut file_writes = false;
+        for tool in [TOOL_INSPECT, TOOL_EVAL, TOOL_EXPORT] {
+            if permits(tool, &json_obj(vec![])) {
+                let state = if tool == TOOL_EXPORT && self.server.config().out_root.is_none() {
+                    "needs_output"
+                } else {
+                    file_writes |= tool == TOOL_EXPORT;
+                    "authorized"
+                };
+                calls.push((tool, JsonValue::String(state.into())));
+            }
+        }
+        let operations: Vec<_> = [
+            TxOp::Status,
+            TxOp::Checkpoint,
+            TxOp::Rollback,
+            TxOp::Undo,
+            TxOp::Redo,
+            TxOp::Reset,
+        ]
+        .into_iter()
+        .filter(|op| {
+            permits(
+                TOOL_TX,
+                &json_obj(vec![("op", JsonValue::String(op.as_str().into()))]),
+            )
+        })
+        .map(|op| JsonValue::String(op.as_str().into()))
+        .collect();
+        if !operations.is_empty() {
+            calls.push((TOOL_TX, JsonValue::Array(operations)));
+        }
+        let mut info = vec![
+            ("session", JsonValue::String("model".into())),
+            ("shares_project", JsonValue::Bool(false)),
+            ("calls", json_obj(calls)),
+            ("file_writes", JsonValue::Bool(file_writes)),
+        ];
+        if permits(TOOL_INSPECT, &json_obj(vec![])) {
+            let policy = match self.session().config().brep_backend {
+                BrepBackend::Auto => "auto",
+                BrepBackend::Occt => "occt",
+                BrepBackend::Faceted => "faceted",
+            };
+            let state = self.session().state();
+            // Existing bodies already know their concrete engine. This is a
+            // tag lookup, independent of the policy for future parts.
+            let engines: BTreeSet<_> = state
+                .parts
+                .values()
+                .map(|part| part.body.engine().backend_name())
+                .collect();
+            info.extend([
+                ("revision", JsonValue::Int(self.rev() as i64)),
+                ("parts", JsonValue::Int(state.parts.len() as i64)),
+                ("kernel", JsonValue::String(state.kernel.as_str().into())),
+                (
+                    "existing_engines",
+                    JsonValue::Array(
+                        engines
+                            .into_iter()
+                            .map(|tag| JsonValue::String(tag.into()))
+                            .collect(),
+                    ),
+                ),
+                ("brep_policy", JsonValue::String(policy.into())),
+                ("occt", JsonValue::String("unknown".into())),
+            ]);
+        }
+        json_obj(info)
     }
 
     /// The scope the studio gate must check for a bridged call (`None`: unknown tool or op).
