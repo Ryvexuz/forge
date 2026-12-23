@@ -112,6 +112,10 @@ fn session_bundle_renders_the_pattern_grid_and_generated_hero_beside_custom_docu
     app.workspace.interactive.media.clips[0].name = "custom_clip".into();
     app.workspace.interactive.geo.preset_idx = 1;
     let geo = app.workspace.interactive.geo.preset_name().to_string();
+    let layers = app.workspace.interactive.ensure_image_doc(64, 64).unwrap();
+    layers.fill_layer_srgb(0, [42, 63, 147, 255]).unwrap();
+    let expected = layers.composite_rgba8().unwrap();
+    assert!(expected != app.workspace.interactive.paint.pixels.as_flattened());
     let path = root.0.join("authored.bssession");
     app.save_project_as(&path).unwrap();
     let saved = fs::read(&path).unwrap();
@@ -148,6 +152,13 @@ fn session_bundle_renders_the_pattern_grid_and_generated_hero_beside_custom_docu
     let png = fs::read(out.join("4.4-image/hero_albedo.png")).unwrap();
     assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
     assert!(glb.windows(png.len()).any(|s| s == png));
+    let decoded =
+        mediaio::png::decode_png_raw(&png, &mediaio::limits::DecodeLimits::standard_4k()).unwrap();
+    assert_eq!((decoded.width, decoded.height), (64, 64));
+    assert!(
+        decoded.data == expected,
+        "the saved active image layers must supply both outputs"
+    );
     let wav = fs::read(out.join("4.7-audio/track_01_master.wav")).unwrap();
     let (rate, pcm) = daw::decode_pcm16_wav(&wav).unwrap();
     assert_eq!(rate, 22050);
