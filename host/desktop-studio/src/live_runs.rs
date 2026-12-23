@@ -304,7 +304,7 @@ impl DesktopStudioApp {
                         }
                     }
                 }
-                return Err(err);
+                return Err(output.rollback_error(err));
             }
         };
         output.keep();
