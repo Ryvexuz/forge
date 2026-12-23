@@ -476,10 +476,15 @@ impl EdaBoardDocument {
     }
 
     pub fn route(&mut self) -> Result<RouteSummary, String> {
-        self.compile_netlist()?;
-        let summary = route_board(&mut self.board, &self.router_options).map_err(err_str)?;
-        self.last_route_summary = Some(summary.clone());
-        self.last_drc_report = None;
+        // The router deliberately leaves partial traces and vias for diagnostics
+        // on failure. Stage netlist compilation too: it updates ERC and metadata.
+        let mut candidate = self.clone();
+        candidate.compile_netlist()?;
+        let summary =
+            route_board(&mut candidate.board, &candidate.router_options).map_err(err_str)?;
+        candidate.last_route_summary = Some(summary.clone());
+        candidate.last_drc_report = None;
+        *self = candidate;
         Ok(summary)
     }
 
