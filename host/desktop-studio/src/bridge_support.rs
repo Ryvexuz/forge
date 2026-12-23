@@ -3,12 +3,14 @@
 //! staged all-or-nothing directory publishing with rollback, JSON strings via
 //! `foundation::json`, and a small RGBA plot canvas.
 
+use std::cell::Cell;
 use std::collections::BTreeSet;
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use foundation::json::{self, JsonValue};
 
@@ -23,6 +25,9 @@ const MAX_TEMP_ATTEMPTS: usize = 32;
 
 /// Upper bound on staging-directory collision retries during staged publishing.
 const MAX_STAGING_DIR_ATTEMPTS: usize = 64;
+
+/// Upper bound on staging-directory cleanup retries on transient I/O errors.
+const MAX_STAGING_CLEANUP_ATTEMPTS: usize = 3;
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -599,33 +604,49 @@ impl PublishHook for NoopPublishHook {}
 
 struct StagingDirGuard {
     path: PathBuf,
-    active: bool,
+    active: Cell<bool>,
 }
 
 impl StagingDirGuard {
     fn new(path: PathBuf) -> Self {
-        Self { path, active: true }
+        Self {
+            path,
+            active: Cell::new(true),
+        }
     }
 
     fn path(&self) -> &Path {
         &self.path
     }
 
-    fn disarm(&mut self) {
-        self.active = false;
+    fn disarm(&self) {
+        self.active.set(false);
     }
 
-    fn cleanup_now(&mut self) {
-        if self.active {
-            let _ = fs::remove_dir_all(&self.path);
-            self.active = false;
+    fn cleanup_now(&self) -> Result<(), io::Error> {
+        if !self.active.replace(false) {
+            return Ok(());
         }
+        let mut last_err = None;
+        for attempt in 0..MAX_STAGING_CLEANUP_ATTEMPTS {
+            match fs::remove_dir_all(&self.path) {
+                Ok(()) => return Ok(()),
+                Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+                Err(err) => {
+                    last_err = Some(err);
+                    if attempt + 1 < MAX_STAGING_CLEANUP_ATTEMPTS {
+                        std::thread::sleep(Duration::from_millis(5 * (attempt as u64 + 1)));
+                    }
+                }
+            }
+        }
+        Err(last_err.expect("cleanup loop ran at least once"))
     }
 }
 
 impl Drop for StagingDirGuard {
     fn drop(&mut self) {
-        self.cleanup_now();
+        let _ = self.cleanup_now();
     }
 }
 
@@ -679,15 +700,22 @@ struct SwappedFile {
     installed: bool,
 }
 
-struct SwapRollbackGuard {
+struct RollbackOutcome {
+    errors: Vec<String>,
+    preserved_backups: Vec<PathBuf>,
+}
+
+struct SwapRollbackGuard<'a> {
     entries: Vec<SwappedFile>,
+    staging_guard: &'a StagingDirGuard,
     active: bool,
 }
 
-impl SwapRollbackGuard {
-    fn new(capacity: usize) -> Self {
+impl<'a> SwapRollbackGuard<'a> {
+    fn new(capacity: usize, staging_guard: &'a StagingDirGuard) -> Self {
         Self {
             entries: Vec::with_capacity(capacity),
+            staging_guard,
             active: true,
         }
     }
@@ -706,20 +734,36 @@ impl SwapRollbackGuard {
         self.active = false;
     }
 
-    fn rollback_now(&mut self) -> Vec<String> {
-        let mut errors = Vec::new();
+    fn rollback_now(&mut self) -> RollbackOutcome {
+        let mut outcome = RollbackOutcome {
+            errors: Vec::new(),
+            preserved_backups: Vec::new(),
+        };
         if !self.active {
-            return errors;
+            return outcome;
         }
         for entry in self.entries.iter().rev() {
             if entry.had_previous {
                 if let Err(rename_err) = fs::rename(&entry.backup_path, &entry.target_path) {
-                    if entry.installed {
-                        let _ = fs::remove_file(&entry.target_path);
-                    }
-                    if let Err(retry_err) = fs::rename(&entry.backup_path, &entry.target_path) {
-                        errors.push(format!(
-                            "restore {} from {}: {rename_err}; retry: {retry_err}",
+                    let restore_err = if entry.installed {
+                        match fs::remove_file(&entry.target_path) {
+                            Ok(()) => fs::rename(&entry.backup_path, &entry.target_path)
+                                .err()
+                                .map(|retry_err| format!("{rename_err}; retry: {retry_err}")),
+                            Err(rm_err) => {
+                                Some(format!("{rename_err}; remove installed target: {rm_err}"))
+                            }
+                        }
+                    } else {
+                        Some(rename_err.to_string())
+                    };
+                    if let Some(detail) = restore_err {
+                        // Keep the staging folder intact on both explicit rollback and drop/unwind
+                        // paths so the original file contents survive at `entry.backup_path`.
+                        self.staging_guard.disarm();
+                        outcome.preserved_backups.push(entry.backup_path.clone());
+                        outcome.errors.push(format!(
+                            "restore {} from {} (backup preserved): {detail}",
                             entry.target_path.display(),
                             entry.backup_path.display()
                         ));
@@ -729,18 +773,18 @@ impl SwapRollbackGuard {
                 && let Err(err) = fs::remove_file(&entry.target_path)
                 && err.kind() != io::ErrorKind::NotFound
             {
-                errors.push(format!(
+                outcome.errors.push(format!(
                     "remove newly installed {}: {err}",
                     entry.target_path.display()
                 ));
             }
         }
         self.active = false;
-        errors
+        outcome
     }
 }
 
-impl Drop for SwapRollbackGuard {
+impl Drop for SwapRollbackGuard<'_> {
     fn drop(&mut self) {
         let _ = self.rollback_now();
     }
@@ -1027,11 +1071,15 @@ where
         ensure_dir_tracking_created(parent, &mut created_parents, hook, true)?;
 
         let staging = create_unique_staging_dir(parent, leaf_name, hook)?;
-        let mut staging_guard = StagingDirGuard::new(staging);
+        let staging_guard = StagingDirGuard::new(staging);
 
         stage_entries(staging_guard.path(), &entries, hook)?;
 
         hook.on_rename_fresh_target(&norm_target)?;
+        // Best-effort check against a target appearing during staging. This
+        // check and `fs::rename` below are separate operations (and POSIX
+        // `rename` can replace an empty directory); concurrent writers to
+        // `target_dir` are not supported.
         if symlink_metadata_checked(&norm_target)?.is_some() {
             return Err(BridgeSupportError::Io(format!(
                 "target directory {} appeared concurrently during staging",
@@ -1058,8 +1106,11 @@ where
     // Existing target: stage inside `norm_target` so renames are guaranteed
     // same-filesystem and work even when `norm_target`'s parent is read-only.
     // Drop order guarantees rollback runs in reverse: swaps -> created subdirs -> staging dir.
+    // `swap_guard` holds a shared reference to `staging_guard` so any failed
+    // backup restore disarms `staging_guard` on both explicit rollback and
+    // drop/unwind paths, keeping `<staging>/backup` intact.
     let staging = create_unique_staging_dir(&norm_target, "bridge", hook)?;
-    let mut staging_guard = StagingDirGuard::new(staging);
+    let staging_guard = StagingDirGuard::new(staging);
 
     let payload_dir = staging_guard.path().join("payload");
     fs::create_dir(&payload_dir).map_err(|err| {
@@ -1089,9 +1140,13 @@ where
         }
     }
 
-    let mut swap_guard = SwapRollbackGuard::new(entries.len());
+    let mut swap_guard = SwapRollbackGuard::new(entries.len(), &staging_guard);
     let mut failure: Option<BridgeSupportError> = None;
 
+    // Concurrent writers to `norm_target` are not supported: metadata/symlink
+    // checks and the backup/install `fs::rename` calls below are separate
+    // steps, so an external writer mutating `norm_target` concurrently can
+    // race with individual file swaps.
     for (index, entry) in entries.iter().enumerate() {
         let target_path = norm_target.join(&entry.rel_path);
         let staged_path = payload_dir.join(&entry.rel_path);
@@ -1170,20 +1225,41 @@ where
     }
 
     if let Some(err) = failure {
-        let mut rollback_errors = swap_guard.rollback_now();
+        let rollback = swap_guard.rollback_now();
+        let mut rollback_errors = rollback.errors;
         rollback_errors.extend(created_subdirs.rollback_now());
-        staging_guard.cleanup_now();
+        if rollback.preserved_backups.is_empty() {
+            if let Err(cleanup_err) = staging_guard.cleanup_now() {
+                rollback_errors.push(format!(
+                    "remove staging directory {}: {cleanup_err}",
+                    staging_guard.path().display()
+                ));
+            }
+        } else {
+            // `swap_guard.rollback_now()` already disarmed `staging_guard` so
+            // the un-restored backups survive on disk.
+            rollback_errors.push(format!(
+                "staging directory {} preserved to protect un-restored backups",
+                staging_guard.path().display()
+            ));
+        }
         return Err(attach_rollback_errors(err, &rollback_errors));
     }
 
     swap_guard.disarm();
     created_subdirs.disarm();
-    staging_guard.cleanup_now();
+    if let Err(err) = staging_guard.cleanup_now() {
+        return Err(BridgeSupportError::Io(format!(
+            "published files to {}, but failed to remove staging directory {}: {err}",
+            norm_target.display(),
+            staging_guard.path().display()
+        )));
+    }
     Ok(norm_target)
 }
 
-/// Publishes `files` into `target_dir` all-or-nothing using a private staging
-/// directory and complete rollback on failure.
+/// Publishes `files` into `target_dir` using a private staging directory and
+/// rollback on failure.
 ///
 /// Every `(relative_path, bytes)` entry is validated strictly inside
 /// `target_dir`, rejecting empty or absolute paths, `..`, backslashes, control
@@ -1199,9 +1275,31 @@ where
 /// - When `target_dir` already exists, all files are written and synced into a
 ///   unique staging directory inside `target_dir`, each existing target file is
 ///   moved to a private backup directory, and each staged file is swapped in by
-///   rename. Any failure restores every previously swapped file from backup,
-///   removes newly installed files and newly created subdirectories, and
-///   deletes the staging directory, leaving `target_dir` untouched.
+///   rename. On failure (or unwind), rollback attempts to restore every
+///   previously swapped file from backup, remove newly installed files and
+///   newly created subdirectories, and delete the staging directory.
+///
+/// # Limitations and failure semantics
+///
+/// - **Failed rollback restore**: if restoring any backed-up file fails,
+///   rollback still attempts the remaining restores, keeps the staging
+///   directory intact (on both error-return and drop/unwind paths) so original
+///   bytes are not lost, and reports the preserved backup and staging paths in
+///   the returned error.
+/// - **Abrupt termination mid-swap**: on an existing `target_dir`, the
+///   per-file backup-and-swap loop is not crash-atomic across multiple files.
+///   If the process is killed or power is lost mid-swap, `target_dir` may hold
+///   a mix of old and new files while backups of replaced files remain inside
+///   `.bridge.publish-*.tmp/backup` for manual recovery.
+/// - **Concurrent writers are not supported**: pre-rename metadata/symlink
+///   checks and `std::fs::rename` are separate filesystem operations (POSIX
+///   `rename` can also replace an empty directory on fresh publish or a file
+///   appearing between backup and swap). Callers must serialize publishes to
+///   the same `target_dir` and avoid concurrent mutations to it.
+/// - **Staging cleanup failure after swap**: once all files are swapped into an
+///   existing `target_dir`, removing the staging directory is retried briefly;
+///   if removal still fails, a [`BridgeSupportError::Io`] naming the leftover
+///   staging directory is returned while the published files remain in place.
 ///
 /// Returns the lexically normalized `target_dir` path on success.
 pub fn publish_staged_dir<P, B>(target_dir: &Path, files: &[(P, B)]) -> BridgeSupportResult<PathBuf>

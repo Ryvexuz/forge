@@ -881,3 +881,250 @@ fn unix_permission_errors_leave_target_untouched_and_rollback_mid_swap() {
     );
     assert_no_staging_entries(&mid_target);
 }
+
+#[test]
+fn failed_restore_preserves_staging_and_reports_backup_path() {
+    // Subcase 1: single file `a.json` moved to backup, then a directory appears
+    // at `target/a.json` at `SwapTarget { index: 0 }`; both install and restore
+    // fail, and the original bytes must survive at the reported backup path.
+    let tmp = TempDir::new("failed_restore_single");
+    let target = tmp.path().join("job");
+    fs::create_dir(&target).expect("create target");
+    fs::write(target.join("a.json"), b"v1-a-precious").expect("write original a.json");
+    fs::write(target.join("unrelated.txt"), b"keep-me").expect("write unrelated");
+
+    let target_clone = target.clone();
+    let mut staging_dir: Option<PathBuf> = None;
+    let mut backup_dir: Option<PathBuf> = None;
+    let err = publish_staged_dir_with_hook(
+        &target,
+        &[("a.json", b"v2-a-replacement".as_slice())],
+        |step| {
+            match step {
+                PublishStep::CreateStagingDir(path) => staging_dir = Some(path),
+                PublishStep::CreateBackupDir(path) => backup_dir = Some(path),
+                PublishStep::SwapTarget { index: 0, .. } => {
+                    fs::create_dir(target_clone.join("a.json"))
+                        .expect("block target/a.json with a directory");
+                }
+                _ => {}
+            }
+            Ok(())
+        },
+    )
+    .expect_err("install and restore over directory obstacle must fail");
+
+    let staging_dir = staging_dir.expect("staging dir captured");
+    let backup_file = backup_dir.expect("backup dir captured").join("a.json");
+    let err_msg = err.to_string();
+    assert!(
+        matches!(err, BridgeSupportError::Io(_)),
+        "expected Io error, got {err:?}"
+    );
+    assert!(
+        err_msg.contains(&backup_file.display().to_string()),
+        "error must report backup path {}: {err_msg}",
+        backup_file.display()
+    );
+    assert!(
+        err_msg.contains(&staging_dir.display().to_string()),
+        "error must report preserved staging dir {}: {err_msg}",
+        staging_dir.display()
+    );
+    assert!(
+        backup_file.is_file(),
+        "backup file {} was deleted despite failed restore",
+        backup_file.display()
+    );
+    assert_eq!(
+        fs::read(&backup_file).expect("read preserved backup"),
+        b"v1-a-precious"
+    );
+    assert!(target.join("a.json").is_dir());
+    assert_eq!(
+        fs::read(target.join("unrelated.txt")).expect("read unrelated"),
+        b"keep-me"
+    );
+
+    // Subcase 2: multi-file publish where file 0 already swapped and file 1's
+    // restore is blocked. File 0 must still be restored to its original bytes
+    // while file 1's original bytes survive at the reported backup path.
+    let tmp_multi = TempDir::new("failed_restore_multi");
+    let multi_target = tmp_multi.path().join("job");
+    fs::create_dir(&multi_target).expect("create multi target");
+    fs::write(multi_target.join("a.json"), b"v1-a").expect("write a.json");
+    fs::write(multi_target.join("b.json"), b"v1-b").expect("write b.json");
+
+    let multi_clone = multi_target.clone();
+    let mut multi_backup_dir: Option<PathBuf> = None;
+    let err = publish_staged_dir_with_hook(
+        &multi_target,
+        &[
+            ("a.json", b"v2-a".as_slice()),
+            ("new_sub/c.json", b"v2-c".as_slice()),
+            ("b.json", b"v2-b".as_slice()),
+        ],
+        |step| {
+            match step {
+                PublishStep::CreateBackupDir(path) => multi_backup_dir = Some(path),
+                PublishStep::SwapTarget { index: 2, .. } => {
+                    fs::create_dir(multi_clone.join("b.json"))
+                        .expect("block target/b.json with a directory");
+                }
+                _ => {}
+            }
+            Ok(())
+        },
+    )
+    .expect_err("multi-file install and restore over directory obstacle must fail");
+
+    let backup_b = multi_backup_dir
+        .expect("backup dir captured")
+        .join("b.json");
+    let err_msg = err.to_string();
+    assert!(
+        err_msg.contains(&backup_b.display().to_string()),
+        "error must report backup path {}: {err_msg}",
+        backup_b.display()
+    );
+    assert_eq!(
+        fs::read(multi_target.join("a.json")).expect("read restored a.json"),
+        b"v1-a"
+    );
+    assert!(
+        !multi_target.join("new_sub").exists(),
+        "newly created subdir must still be removed on partial rollback"
+    );
+    assert_eq!(
+        fs::read(&backup_b).expect("read preserved backup b.json"),
+        b"v1-b"
+    );
+}
+
+#[test]
+fn drop_unwind_preserves_staging_when_restore_fails_and_cleans_up_when_restore_succeeds() {
+    // Unwind with failed restore: `SwapRollbackGuard::drop` fails to restore
+    // `a.json`, disarms `StagingDirGuard`, and the backup survives on disk.
+    let tmp_fail = TempDir::new("unwind_failed_restore");
+    let target_fail = tmp_fail.path().join("job");
+    fs::create_dir(&target_fail).expect("create target");
+    fs::write(target_fail.join("a.json"), b"v1-a-unwind-precious").expect("write a.json");
+
+    let mut backup_dir: Option<PathBuf> = None;
+    let target_clone = target_fail.clone();
+    let unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ =
+            publish_staged_dir_with_hook(&target_fail, &[("a.json", b"v2-a".as_slice())], |step| {
+                match step {
+                    PublishStep::CreateBackupDir(path) => backup_dir = Some(path),
+                    PublishStep::SwapTarget { index: 0, .. } => {
+                        fs::create_dir(target_clone.join("a.json"))
+                            .expect("block target/a.json with a directory");
+                        panic!("simulated panic with blocked restore");
+                    }
+                    _ => {}
+                }
+                Ok(())
+            });
+    }));
+    assert!(unwind.is_err(), "expected simulated panic to unwind");
+
+    let backup_file = backup_dir.expect("backup dir captured").join("a.json");
+    assert!(
+        backup_file.is_file(),
+        "drop path must preserve staging backup at {}",
+        backup_file.display()
+    );
+    assert_eq!(
+        fs::read(&backup_file).expect("read backup after unwind"),
+        b"v1-a-unwind-precious"
+    );
+
+    // Unwind with successful restore: `SwapRollbackGuard::drop` restores
+    // `a.json` and `StagingDirGuard::drop` removes the staging directory.
+    let tmp_ok = TempDir::new("unwind_clean_restore");
+    let target_ok = tmp_ok.path().join("job");
+    fs::create_dir(&target_ok).expect("create target");
+    fs::write(target_ok.join("a.json"), b"v1-a-clean").expect("write a.json");
+    fs::write(target_ok.join("b.json"), b"v1-b-clean").expect("write b.json");
+    let before = snapshot_tree(&target_ok);
+
+    let unwind_ok = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = publish_staged_dir_with_hook(
+            &target_ok,
+            &[
+                ("a.json", b"v2-a".as_slice()),
+                ("b.json", b"v2-b".as_slice()),
+            ],
+            |step| {
+                if let PublishStep::SwapTarget { index: 1, .. } = step {
+                    panic!("simulated panic with clean restore");
+                }
+                Ok(())
+            },
+        );
+    }));
+    assert!(unwind_ok.is_err(), "expected simulated panic to unwind");
+    assert_eq!(snapshot_tree(&target_ok), before);
+    assert_no_staging_entries(tmp_ok.path());
+}
+
+#[cfg(unix)]
+#[test]
+fn unix_reports_staging_cleanup_failure_after_successful_swap() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = TempDir::new("cleanup_failure_on_success");
+    if !unix_enforces_dir_readonly(tmp.path()) {
+        return;
+    }
+
+    let target = tmp.path().join("job");
+    fs::create_dir(&target).expect("create target");
+    fs::write(target.join("a.json"), b"v1-old").expect("write v1");
+
+    let mut staging_dir: Option<PathBuf> = None;
+    let res = publish_staged_dir_with_hook(&target, &[("a.json", b"v2-new".as_slice())], |step| {
+        match step {
+            PublishStep::CreateStagingDir(path) => staging_dir = Some(path),
+            PublishStep::SwapTarget { index: 0, .. } => {
+                // Make the staging root read-only while `payload/` remains
+                // writable so the final rename succeeds, then removing the
+                // staging directory fails with PermissionDenied.
+                let staging = staging_dir.as_ref().expect("staging dir captured");
+                fs::set_permissions(staging, fs::Permissions::from_mode(0o555))
+                    .expect("chmod staging dir read-only");
+            }
+            _ => {}
+        }
+        Ok(())
+    });
+
+    let staging_dir = staging_dir.expect("staging dir captured");
+    // Restore write permission immediately so `TempDir::drop` can clean up.
+    let _ = fs::set_permissions(&staging_dir, fs::Permissions::from_mode(0o755));
+
+    let err = res.expect_err("persistent staging cleanup failure must be reported");
+    let err_msg = err.to_string();
+    assert!(
+        matches!(err, BridgeSupportError::Io(_)),
+        "expected Io error, got {err:?}"
+    );
+    assert!(
+        err_msg.contains(&staging_dir.display().to_string()),
+        "error must report leftover staging dir {}: {err_msg}",
+        staging_dir.display()
+    );
+    assert!(
+        err_msg.contains("published files"),
+        "error should indicate files were published before cleanup failed: {err_msg}"
+    );
+    assert_eq!(
+        fs::read(target.join("a.json")).expect("read published a.json"),
+        b"v2-new"
+    );
+    assert!(
+        staging_dir.exists(),
+        "staging dir should still exist when cleanup failed"
+    );
+}
