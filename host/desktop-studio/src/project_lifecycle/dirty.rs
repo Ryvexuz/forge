@@ -1,0 +1,405 @@
+//! Saved document baselines and comparisons with the current workspace.
+
+use super::{Digest, StudioDoc, kept_docs};
+use crate::{DesktopStudioApp, project_docs, session::StudioSessionData};
+use foundation::sha256::sha256;
+use std::collections::BTreeMap;
+
+fn material_digest(data: &StudioSessionData) -> Digest {
+    let text = format!(
+        "{:?}|{}|{}",
+        data.material, data.nodegraph_blend, data.nodegraph_solid
+    );
+    sha256(text.as_bytes())
+}
+
+/// Settings that matter to the saved project. View state (active tab, media
+/// playhead) and fields tracked by other categories are left out.
+fn settings_digest(data: &StudioSessionData) -> Digest {
+    let mut data = data.clone();
+    data.active_studio_idx = 0;
+    data.media_playhead_sec = 0.0;
+    data.cad_solid_idx = 0;
+    data.cad_fillet_r_m = 0.0;
+    data.nodegraph_blend = 0.0;
+    data.nodegraph_solid = 0.0;
+    data.material = None;
+    data.model = None;
+    data.graph_draft = None;
+    data.studio_docs.clear();
+    sha256(data.to_text().as_bytes())
+}
+
+fn docs_digest(docs: &BTreeMap<String, String>) -> BTreeMap<String, Digest> {
+    docs.iter()
+        .map(|(name, text)| (name.clone(), sha256(text.as_bytes())))
+        .collect()
+}
+
+/// Everything an Image document would save: layer order, properties,
+/// pixels and masks, whether or not a layer is visible.
+fn image_digest(doc: &crate::studio_shell::ImageDocument) -> Digest {
+    use raster::tile::TILE_SIZE;
+    let mut bytes = Vec::new();
+    bytes.extend_from_slice(&doc.width().to_le_bytes());
+    bytes.extend_from_slice(&doc.height().to_le_bytes());
+    let tiles_x = (doc.width() as usize).div_ceil(TILE_SIZE) as i32;
+    let tiles_y = (doc.height() as usize).div_ceil(TILE_SIZE) as i32;
+    for layer in doc.layers() {
+        bytes.extend_from_slice(
+            format!(
+                "{}|{}|{}|{:?}|{}|{}|{}\n",
+                layer.name,
+                layer.visible,
+                layer.opacity.to_bits(),
+                layer.blend_mode,
+                layer.default_roughness.to_bits(),
+                layer.default_metallic.to_bits(),
+                layer.mask.is_some(),
+            )
+            .as_bytes(),
+        );
+        let mut tiles: Vec<_> = layer.tiles.tiles().collect();
+        tiles.sort_by_key(|(coord, _)| **coord);
+        for ((x, y), tile) in tiles {
+            bytes.extend_from_slice(&x.to_le_bytes());
+            bytes.extend_from_slice(&y.to_le_bytes());
+            for px in tile.pixels() {
+                for v in px {
+                    bytes.extend_from_slice(&v.to_bits().to_le_bytes());
+                }
+            }
+        }
+        if let Some(mask) = &layer.mask {
+            for y in 0..tiles_y {
+                for x in 0..tiles_x {
+                    if let Some(values) = mask.tile_at(x, y) {
+                        bytes.extend_from_slice(&x.to_le_bytes());
+                        bytes.extend_from_slice(&y.to_le_bytes());
+                        for v in values {
+                            bytes.extend_from_slice(&v.to_bits().to_le_bytes());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    sha256(&bytes)
+}
+
+/// Digest of the active multilayer Image document plus persisted interactive view settings.
+fn current_image_doc_digest(app: &DesktopStudioApp) -> Option<Digest> {
+    let interactive = &app.workspace.interactive;
+    let doc = interactive.image_doc.as_ref()?;
+    let mut bytes = Vec::with_capacity(64);
+    bytes.extend_from_slice(&image_digest(doc));
+    bytes.extend_from_slice(&(interactive.active_image_layer_index() as u64).to_le_bytes());
+    bytes.extend_from_slice(interactive.image_preview_channel.as_key().as_bytes());
+    bytes.push(u8::from(interactive.image_stabilize));
+    Some(sha256(&bytes))
+}
+
+impl DesktopStudioApp {
+    /// Document categories with edits that are not in the saved project.
+    pub fn dirty_documents(&self) -> Vec<StudioDoc> {
+        let mut dirty = Vec::new();
+        let state = &self.project;
+        match self.capture_material_project() {
+            Ok(data) => {
+                if state.material.get() != Some(material_digest(&data)) {
+                    dirty.push(StudioDoc::Material);
+                }
+                if state.settings.get() != Some(settings_digest(&data)) {
+                    dirty.push(StudioDoc::Settings);
+                }
+            }
+            // A draft is reported by name. Anything else cannot be saved yet.
+            Err(_) if self.graph_draft.is_some() => {}
+            Err(_) => dirty.push(StudioDoc::Material),
+        }
+        let interactive = &self.workspace.interactive;
+        match state.image_doc.get() {
+            Some(saved) => {
+                let dirty_image = match interactive.image_doc.as_ref() {
+                    Some(doc) => {
+                        doc.has_active_stroke() || current_image_doc_digest(self) != Some(saved)
+                    }
+                    None => true,
+                };
+                if dirty_image {
+                    dirty.push(StudioDoc::ImageDoc);
+                }
+            }
+            None => {
+                if let Some(doc) = interactive.image_doc.as_ref() {
+                    // When no Image document was saved yet, a fresh Habit seed is clean;
+                    // any fill, stroke, mask, layer, or property edit marks it dirty.
+                    let seed = crate::studio_shell::ImageDocument::from_habit_canvas_scaled(
+                        &interactive.paint,
+                        doc.width(),
+                        doc.height(),
+                    );
+                    if doc.has_active_stroke()
+                        || doc.undo_len() > 0
+                        || !seed.is_ok_and(|seed| image_digest(&seed) == image_digest(doc))
+                    {
+                        dirty.push(StudioDoc::ImageDoc);
+                    }
+                }
+            }
+        }
+        // The `audio_daw` project document holds the step pattern and the
+        // whole DAW v2 project, so a project save also saves DAW v2 edits.
+        let saved_audio = state.audio.borrow().clone().unwrap_or(None);
+        match project_docs::audio_daw::dirty_digest(self) {
+            Ok(current) if current == saved_audio => {}
+            _ => dirty.push(StudioDoc::Daw),
+        }
+        let saved_geo = state.geo.borrow().clone().unwrap_or(None);
+        match project_docs::geo_scene::dirty_digest(self) {
+            Ok(current) if current == saved_geo => {}
+            _ => dirty.push(StudioDoc::Geo),
+        }
+        let saved_scrub_step = state.dcc_scrub_step.get().unwrap_or(0.25_f64.to_bits());
+        let dcc_step_dirty = interactive.dcc.scrub_step_sec.to_bits() != saved_scrub_step;
+        let dcc_session_dirty = if let Some(session) = interactive.dcc.session() {
+            let mut saved = state.dcc.borrow_mut();
+            if saved.is_none() {
+                // Nothing was saved or loaded: compare with a fresh stage.
+                *saved = crate::dcc_stage::DccStageSession::new()
+                    .ok()
+                    .map(|fresh| fresh.state);
+            }
+            saved.as_ref() != Some(&session.state)
+        } else {
+            state.dcc.borrow().is_some()
+        };
+        if dcc_session_dirty || dcc_step_dirty {
+            dirty.push(StudioDoc::DccStage);
+        }
+        match project_docs::cad_part::state_digest(self) {
+            Ok(digest) if state.cad.get() == Some(digest) => {}
+            _ => dirty.push(StudioDoc::Cad),
+        }
+        let saved_media = state.media.get().unwrap_or(None);
+        match project_docs::media_ws::dirty_digest(self) {
+            Ok(current) if current == saved_media => {}
+            _ => dirty.push(StudioDoc::Media),
+        }
+        if self.study.dirty() {
+            dirty.push(StudioDoc::Study);
+        }
+        if self.eda_dirty() {
+            dirty.push(StudioDoc::Eda);
+        }
+        if interactive.motor.dirty() {
+            dirty.push(StudioDoc::Motor);
+        }
+        let saved_sim = state.sim.get().unwrap_or(None);
+        match project_docs::sim_analysis::dirty_digest(self) {
+            Ok(current) if current == saved_sim => {}
+            _ => dirty.push(StudioDoc::SimAnalysis),
+        }
+        if self.dev_workspace_dirty() {
+            dirty.push(StudioDoc::DevWorkspace);
+        }
+        if self.level_dirty() {
+            dirty.push(StudioDoc::Terrain);
+        }
+        if self.imported_mesh_dirty() {
+            dirty.push(StudioDoc::ImportedMesh);
+        }
+        if docs_digest(&state.docs.borrow()) != *state.saved_docs.borrow() {
+            // Documents from later studios report under their own category.
+            for (name, text) in state.docs.borrow().iter() {
+                if state.saved_docs.borrow().get(name) != Some(&sha256(text.as_bytes())) {
+                    dirty.push(Self::doc_category(name));
+                }
+            }
+            if state
+                .saved_docs
+                .borrow()
+                .keys()
+                .any(|name| !state.docs.borrow().contains_key(name))
+            {
+                dirty.push(StudioDoc::Settings);
+            }
+        }
+        dirty.sort();
+        dirty.dedup();
+        dirty
+    }
+
+    pub(super) fn imported_mesh_revision(&self) -> Option<u64> {
+        self.imported_mesh.as_ref().map(|mesh| mesh.revision)
+    }
+
+    pub(super) fn imported_mesh_dirty(&self) -> bool {
+        self.imported_mesh_revision() != self.project.imported_mesh.get()
+    }
+
+    fn doc_category(name: &str) -> StudioDoc {
+        use StudioDoc::*;
+        [
+            Material,
+            Settings,
+            ImageDoc,
+            Daw,
+            DccStage,
+            Cad,
+            Media,
+            Study,
+            Eda,
+            Motor,
+            SimAnalysis,
+            DevWorkspace,
+            Geo,
+            Terrain,
+            ImportedMesh,
+        ]
+        .into_iter()
+        .find(|doc| doc.doc_name() == name)
+        .unwrap_or(Settings)
+    }
+
+    /// EDA state is saved when it matches the last project save or load (the
+    /// `eda_board` project document), or when the copper matches a board file
+    /// saved or opened since and the `.bspcb2` board document matches its file.
+    pub(super) fn eda_dirty(&self) -> bool {
+        let saved = self.project.eda.get().unwrap_or(None);
+        let in_project =
+            matches!(project_docs::eda_board::dirty_digest(self), Ok(current) if current == saved);
+        let in_files =
+            self.saved_copper.is_some() && !self.eda_copper_dirty() && !self.eda_doc_dirty();
+        !(in_project || in_files)
+    }
+
+    fn dev_workspace_dirty(&self) -> bool {
+        let saved = self.project.dev.get().unwrap_or(None);
+        !matches!(project_docs::dev_workspace::dirty_digest(self), Ok(current) if current == saved)
+    }
+
+    /// Scanning the Forge crates when DevSelfHost first opens is not an edit:
+    /// a clean workspace stays clean.
+    pub(crate) fn rebaseline_dev_workspace_if(&self, was_clean: bool) {
+        if was_clean {
+            self.project
+                .dev
+                .set(project_docs::dev_workspace::dirty_digest(self).ok());
+        }
+    }
+
+    pub(crate) fn dev_workspace_clean(&self) -> bool {
+        !self.dev_workspace_dirty()
+    }
+
+    pub(super) fn eda_doc_dirty(&self) -> bool {
+        self.eda_board_doc.as_ref().is_some_and(|doc| {
+            doc.revision_sha256().ok().as_ref() != self.project.eda_doc.borrow().as_ref()
+        })
+    }
+
+    /// The `.bspcb2` board document now matches a file on disk.
+    pub(crate) fn mark_eda_doc_saved(&self) {
+        *self.project.eda_doc.borrow_mut() = self
+            .eda_board_doc
+            .as_ref()
+            .and_then(|doc| doc.revision_sha256().ok());
+    }
+
+    /// Startup content (demo dab, demo course, CLI imports) is the clean
+    /// baseline for every category.
+    pub(crate) fn mark_startup_baseline(&self) {
+        self.mark_project_saved();
+        self.mark_level_saved();
+        self.mark_eda_doc_saved();
+    }
+
+    pub fn project_is_dirty(&self) -> bool {
+        !self.unsaved_documents().is_empty()
+    }
+
+    /// Record the current state as the saved project baseline.
+    pub(crate) fn mark_project_saved(&self) {
+        if let Ok(data) = self.capture_material_project() {
+            self.project_saved_as(&data);
+        }
+        self.project
+            .imported_mesh
+            .set(self.imported_mesh_revision());
+    }
+
+    pub(super) fn project_saved_as(&self, data: &StudioSessionData) {
+        let state = &self.project;
+        state.material.set(Some(material_digest(data)));
+        state.settings.set(Some(settings_digest(data)));
+        state.image_doc.set(current_image_doc_digest(self));
+        state
+            .cad
+            .set(project_docs::cad_part::state_digest(self).ok());
+        self.mark_dcc_stage_saved();
+        state
+            .media
+            .set(project_docs::media_ws::dirty_digest(self).ok());
+        state
+            .sim
+            .set(project_docs::sim_analysis::dirty_digest(self).ok());
+        state
+            .dev
+            .set(project_docs::dev_workspace::dirty_digest(self).ok());
+        state
+            .eda
+            .set(project_docs::eda_board::dirty_digest(self).ok());
+        *state.audio.borrow_mut() = project_docs::audio_daw::dirty_digest(self).ok();
+        *state.geo.borrow_mut() = project_docs::geo_scene::dirty_digest(self).ok();
+        *state.saved_docs.borrow_mut() = docs_digest(&kept_docs(data));
+    }
+
+    pub(crate) fn note_material_capture(&self, data: &StudioSessionData) {
+        if self.project.pinning.get() {
+            self.project.pinned.set(Some(material_digest(data)));
+        }
+    }
+
+    /// A Habit level save that creates the level's artwork writes the
+    /// captured paint and material into the level file, so that material is
+    /// saved. Play keeps its artwork in memory only.
+    pub(crate) fn habit_action_tracked(
+        &mut self,
+        action: crate::habit_editor::Action,
+    ) -> Result<(), String> {
+        let saving = action == crate::habit_editor::Action::Save;
+        self.project.pinning.set(saving);
+        self.project.pinned.set(None);
+        let result = self.habit_action(action);
+        self.project.pinning.set(false);
+        if let (Ok(()), Some(digest)) = (&result, self.project.pinned.take()) {
+            self.project.material.set(Some(digest));
+        }
+        result
+    }
+
+    /// The DCC stage now matches a stage file or project on disk.
+    pub(crate) fn mark_dcc_stage_saved(&self) {
+        *self.project.dcc.borrow_mut() = self
+            .workspace
+            .interactive
+            .dcc
+            .session()
+            .map(|session| session.state.clone());
+        self.project.dcc_scrub_step.set(Some(
+            self.workspace.interactive.dcc.scrub_step_sec.to_bits(),
+        ));
+    }
+
+    pub(crate) fn remember_close_names(&self) -> bool {
+        let names = self.unsaved_documents();
+        let any = !names.is_empty();
+        *self.project.close_names.borrow_mut() = names;
+        any
+    }
+
+    pub(crate) fn close_names(&self) -> Vec<&'static str> {
+        self.project.close_names.borrow().clone()
+    }
+}
