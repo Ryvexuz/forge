@@ -105,6 +105,17 @@ mod live_adapters;
 mod live_script;
 mod script_lexer;
 mod verb_registry;
+pub mod live_runs;
+pub mod document_undo;
+pub mod studio_settings;
+pub mod cad_authoring;
+pub mod daw_io;
+pub mod media_import;
+pub mod image_import;
+pub mod eda_authoring;
+pub mod background_actions;
+pub mod file_browser;
+pub mod msh_study;
 
 #[cfg(test)]
 #[path = "../tests/scratch/mod.rs"]
@@ -372,6 +383,29 @@ pub struct DesktopStudioApp {
     pub jobs_panel: jobs_panel::JobsPanelState,
     pub path_requests: path_requests::PathRequestState,
     pub shell_appearance: shell_appearance::ShellAppearanceState,
+    // Empty state for the Wave 15-17 modules, so their tracks need no edits here.
+    #[allow(dead_code)]
+    live_runs: live_runs::State,
+    #[allow(dead_code)]
+    document_undo: document_undo::State,
+    #[allow(dead_code)]
+    studio_settings: studio_settings::State,
+    #[allow(dead_code)]
+    cad_authoring: cad_authoring::State,
+    #[allow(dead_code)]
+    daw_io: daw_io::State,
+    #[allow(dead_code)]
+    media_import: media_import::State,
+    #[allow(dead_code)]
+    image_import: image_import::State,
+    #[allow(dead_code)]
+    eda_authoring: eda_authoring::State,
+    #[allow(dead_code)]
+    background_actions: background_actions::State,
+    #[allow(dead_code)]
+    file_browser: file_browser::State,
+    #[allow(dead_code)]
+    msh_study: msh_study::State,
 }
 
 impl Default for DesktopStudioApp {
@@ -460,6 +494,17 @@ impl DesktopStudioApp {
             jobs_panel: Default::default(),
             path_requests: Default::default(),
             shell_appearance: Default::default(),
+            live_runs: Default::default(),
+            document_undo: Default::default(),
+            studio_settings: Default::default(),
+            cad_authoring: Default::default(),
+            daw_io: Default::default(),
+            media_import: Default::default(),
+            image_import: Default::default(),
+            eda_authoring: Default::default(),
+            background_actions: Default::default(),
+            file_browser: Default::default(),
+            msh_study: Default::default(),
             debug: None,
             workspace: StudioWorkspace::new(initial_mode),
             active_studio: initial,
