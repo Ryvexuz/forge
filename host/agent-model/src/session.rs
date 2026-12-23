@@ -12,8 +12,11 @@ use agent_api::JsonValue;
 use agent_api::mcp::json_obj;
 
 use crate::diff::{self, DiffInput};
-use crate::dsl;
-use crate::error::{ErrorCode, ModelError};
+use crate::dsl::{
+    self,
+    ast::{Stmt, StmtKind},
+};
+use crate::error::{ErrorCode, ModelError, Pos};
 use crate::eval::{Evaluator, Value};
 use crate::kernel::{Body, BrepBackend, KernelTag, Summary};
 use crate::tx::{TxLog, TxOp};
@@ -87,7 +90,82 @@ pub const FEATURE_CACHE_SIZE: usize = 16;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LogEntry {
     pub rev: u64,
+    /// The complete request, as shown by inspect history.
     pub source: String,
+    committed_bytes: usize,
+    committed_statements: usize,
+    changed_variables: Rc<[String]>,
+}
+
+/// Each snapshot keeps its submitted source and an offset into that same
+/// buffer. A partial evaluation must never treat the skipped tail as executed.
+impl LogEntry {
+    /// The exact original text up to the first skipped statement. Whitespace,
+    /// comments and statement separators between successful statements survive.
+    pub fn committed_source(&self) -> &str {
+        self.source.get(..self.committed_bytes).unwrap_or_default()
+    }
+
+    /// Number of statements actually executed, including non-geometry edits.
+    pub fn committed_statements(&self) -> usize {
+        self.committed_statements
+    }
+
+    /// Variables added, changed or removed by this eval, in name order.
+    /// They stay separate from the part namespace of the spatial diff.
+    pub fn changed_variables(&self) -> &[String] {
+        &self.changed_variables
+    }
+}
+
+// The lexer counts Unicode scalar values, not UTF-8 bytes. Only the start
+// of the failed statement matters; an error may point much further inside it.
+fn statement_start(source: &str, pos: Pos) -> Option<usize> {
+    let mut chars = source.char_indices();
+    for _ in 1..pos.line {
+        chars.find(|(_, ch)| *ch == '\n')?;
+    }
+    chars.nth(pos.col.checked_sub(1)?).map(|(offset, _)| offset)
+}
+
+fn same_value(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::Num(x), Value::Num(y)) => x == y,
+        (Value::Str(x), Value::Str(y)) => x == y,
+        (Value::Bool(x), Value::Bool(y)) => x == y,
+        (Value::Profile(x), Value::Profile(y)) => x == y,
+        (Value::Tuple(x), Value::Tuple(y)) | (Value::List(x), Value::List(y)) => {
+            x.len() == y.len() && x.iter().zip(y).all(|(v, w)| same_value(v, w))
+        }
+        (Value::Shape(x), Value::Shape(y)) => {
+            same_body(&x.body, &y.body)
+                && x.history == y.history
+                && x.added == y.added
+                && x.prov == y.prov
+        }
+        (Value::Sel(x), Value::Sel(y)) => x == y,
+        _ => false,
+    }
+}
+
+// Compare only assigned values, once each. A variable converted to a solid
+// disappears from the value map, even if its part entry is later removed.
+fn changed_variables(pre: &State, post: &State, committed: &[Stmt]) -> Rc<[String]> {
+    let mut names = std::collections::BTreeSet::new();
+    for stmt in committed {
+        if let StmtKind::Assign { name, .. } = &stmt.kind {
+            names.insert(name);
+        }
+    }
+    names
+        .into_iter()
+        .filter(|name| match (pre.vars.get(*name), post.vars.get(*name)) {
+            (Some(a), Some(b)) => !same_value(a, b),
+            (None, None) => false,
+            _ => true,
+        })
+        .cloned()
+        .collect()
 }
 
 /// Everything a snapshot restores.
@@ -242,7 +320,9 @@ impl ModelSession {
         let stmts = dsl::parse(code)?;
         let mut candidate = self.state.clone();
         let mut warn = Vec::new();
-        let (touched, removed, added, origin) = {
+        let mut committed_bytes = code.len();
+        let mut committed_statements = stmts.len();
+        let (mut touched, removed, added, origin) = {
             let mut ev = Evaluator::new(&mut candidate, self.config.brep_backend);
             for (i, stmt) in stmts.iter().enumerate() {
                 if let Err(e) = ev.exec(i + 1, stmt) {
@@ -250,14 +330,26 @@ impl ModelSession {
                         return Err(e);
                     }
                     warn.push(format!("skipped from statement {}: {e}", i + 1));
+                    committed_statements = i;
+                    committed_bytes = if i == 0 {
+                        0
+                    } else {
+                        statement_start(code, stmt.pos).ok_or(e)?
+                    };
                     break;
                 }
             }
             (ev.touched, ev.removed, ev.added, ev.origin)
         };
-        // Invariant gate on every part changed by this request.
+        // Only assignments change geometry. A label-only edit must neither
+        // trigger another invariant check nor claim a new feature revision.
+        touched.retain(|name| {
+            origin.contains_key(name)
+                || self.state.parts.get(name).and_then(|p| p.label.as_ref())
+                    != candidate.parts.get(name).and_then(|p| p.label.as_ref())
+        });
         let mut first_fail: Option<ModelError> = None;
-        for name in &touched {
+        for name in touched.iter().filter(|name| origin.contains_key(*name)) {
             let Some(part) = candidate.parts.get(name) else {
                 continue;
             };
@@ -288,8 +380,8 @@ impl ModelSession {
         if let Some(e) = first_fail {
             return Err(e);
         }
-        if opts.check_interference && candidate.parts.len() > 1 {
-            let clashes = interference_findings(&candidate, &touched)?;
+        if opts.check_interference && candidate.parts.len() > 1 && !origin.is_empty() {
+            let clashes = interference_findings(&candidate, &origin)?;
             if !clashes.is_empty() {
                 if opts.strict {
                     let name = clashes[0].0.clone();
@@ -307,12 +399,17 @@ impl ModelSession {
                 warn.extend(clashes.into_iter().map(|(_, f)| f));
             }
         }
+        let changed_variables =
+            changed_variables(&self.state, &candidate, &stmts[..committed_statements]);
         // Commit.
         let pre = std::mem::replace(&mut self.state, candidate);
         self.rev += 1;
         self.state.log.push(LogEntry {
             rev: self.rev,
             source: code.to_string(),
+            committed_bytes,
+            committed_statements,
+            changed_variables,
         });
         if self.state.log.len() > MAX_LOG_ENTRIES {
             self.state.log.remove(0);
@@ -342,7 +439,12 @@ impl ModelSession {
         let mut changed = Vec::new();
         for (name, part) in &self.state.parts {
             match pre.parts.get(name) {
-                Some(old) if same_body(&old.body, &part.body) => {}
+                Some(old)
+                    if old.label == part.label
+                        && (old.uid == part.uid
+                            || (same_body(&old.body, &part.body)
+                                && old.features == part.features
+                                && old.prov == part.prov)) => {}
                 _ => changed.push(name.clone()),
             }
         }
@@ -458,7 +560,7 @@ impl ModelSession {
 /// `(changed part, finding)` for every interfering pair that involves a part in `touched`.
 fn interference_findings(
     state: &State,
-    touched: &[String],
+    touched: &BTreeMap<String, (usize, Pos)>,
 ) -> Result<Vec<(String, String)>, ModelError> {
     let pairs = crate::contacts::classify(
         &state.parts,
@@ -470,9 +572,9 @@ fn interference_findings(
         .into_iter()
         .filter(|p| p.kind == crate::contacts::ContactKind::Interfering)
         .filter_map(|p| {
-            let changed = if touched.contains(&p.a) {
+            let changed = if touched.contains_key(&p.a) {
                 p.a.clone()
-            } else if touched.contains(&p.b) {
+            } else if touched.contains_key(&p.b) {
                 p.b.clone()
             } else {
                 return None;
