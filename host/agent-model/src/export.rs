@@ -5,9 +5,11 @@
 //! absolute path can reach the filesystem. Writes go to an exclusive temp file that is renamed
 //! into place, so a pre-planted symlink at the destination is replaced, never followed.
 
+use std::collections::BTreeSet;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use agent_api::JsonValue;
 use agent_api::mcp::json_obj;
@@ -41,6 +43,8 @@ pub enum ExportFormat {
 pub const ALL_PARTS: &str = "*";
 /// Default file stem of an all-parts export.
 pub const ASSEMBLY_STEM: &str = "assembly";
+/// File stem of the `eval preview:true` and CLI `--render` sheet.
+pub const PREVIEW_STEM: &str = "preview";
 
 const FORMATS_HINT: &str = "supported formats: step, stl, dxf, png, 3mf, obj, usda, usdz";
 
@@ -153,10 +157,8 @@ pub fn export_bytes_named(
     opts: &ExportOptions,
     stem: &str,
 ) -> Result<Vec<u8>, ModelError> {
-    if format == ExportFormat::Usdz && !valid_label(stem) {
-        return Err(rejected(format!(
-            "export name `{stem}` is not a plain file stem"
-        )));
+    if format == ExportFormat::Usdz {
+        validate_stem(stem)?;
     }
     if format == ExportFormat::Usda && part == ALL_PARTS {
         return crate::usd::session_usda(session, part, &opts.uv);
@@ -245,12 +247,74 @@ fn rejected(msg: impl Into<String>) -> ModelError {
         .with_hint("`name` is a bare file stem of 1-64 characters from [A-Za-z0-9_-]; files land directly under --out")
 }
 
-/// Resolves `<root>/<stem>.<ext>` after validating the stem and the root.
-pub fn sandboxed_path(root: &Path, stem: &str, ext: &str) -> Result<PathBuf, ModelError> {
+/// Device names remain reserved on Windows even with an extension.
+pub(crate) fn validate_stem(stem: &str) -> Result<(), ModelError> {
     if !valid_label(stem) {
         return Err(rejected(format!(
             "export name `{stem}` is not a plain file stem"
         )));
+    }
+    if matches!(
+        stem.to_ascii_uppercase().as_bytes(),
+        b"CON"
+            | b"PRN"
+            | b"AUX"
+            | b"NUL"
+            | [b'C', b'O', b'M', b'0'..=b'9']
+            | [b'L', b'P', b'T', b'0'..=b'9']
+    ) {
+        return Err(rejected(format!(
+            "export name `{stem}` is a reserved device name"
+        )));
+    }
+    Ok(())
+}
+
+/// Check the *evaluated* labels together, before creating a directory or writing any files.
+/// Part lookup, encoding and I/O failures still belong to individual post-commit records.
+pub(crate) fn validate_destinations<'a>(
+    session: &ModelSession,
+    targets: impl IntoIterator<Item = (&'a str, ExportFormat, Option<&'a str>)>,
+    preview_diff: Option<&JsonValue>,
+) -> Result<(), ModelError> {
+    let mut names = BTreeSet::new();
+    if let Some(diff) = preview_diff {
+        for field in ["preview_path", "preview_sha256", "preview_error"] {
+            if diff.get(field).is_some() {
+                return Err(ModelError::new(
+                    ErrorCode::PathRejected,
+                    format!("part `{field}` conflicts with a preview result field"),
+                )
+                .with_hint("request the preview separately or rename the part"));
+            }
+        }
+        names.insert(format!("{PREVIEW_STEM}.png"));
+    }
+    for (part, format, name) in targets {
+        let stem = name.map_or_else(|| default_stem(session, part), str::to_owned);
+        validate_stem(&stem)?;
+        let filename = format!("{stem}.{}", format.extension());
+        // All valid stems are ASCII. Fold case even on case-sensitive filesystems.
+        if !names.insert(filename.to_ascii_lowercase()) {
+            return Err(ModelError::new(
+                ErrorCode::PathRejected,
+                format!("more than one output would write `{filename}`"),
+            )
+            .with_hint("use distinct file names, including preview.png when requested"));
+        }
+    }
+    Ok(())
+}
+
+/// Resolves `<root>/<stem>.<ext>` after validating the stem and the root.
+pub fn sandboxed_path(root: &Path, stem: &str, ext: &str) -> Result<PathBuf, ModelError> {
+    validate_stem(stem)?;
+    if ext.is_empty()
+        || !ext
+            .bytes()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, b'_' | b'-'))
+    {
+        return Err(rejected(format!("invalid file extension `{ext}`")));
     }
     let root = fs::canonicalize(root)
         .map_err(|e| rejected(format!("export root {} is unusable: {e}", root.display())))?;
@@ -283,22 +347,90 @@ pub fn write_sandboxed(
     let dir = path
         .parent()
         .ok_or_else(|| rejected("export path has no parent"))?;
-    let io =
-        |e: std::io::Error| ModelError::new(ErrorCode::ExportError, format!("write failed: {e}"));
-    let tmp = dir.join(format!(".{stem}.{ext}.{}.tmp", std::process::id()));
-    let _ = fs::remove_file(&tmp);
-    let mut f = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&tmp)
-        .map_err(io)?;
-    let written = f.write_all(bytes).and_then(|()| f.sync_all());
-    drop(f);
-    if let Err(e) = written.and_then(|()| fs::rename(&tmp, &path)) {
-        let _ = fs::remove_file(&tmp);
-        return Err(io(e));
-    }
+    static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
+    let (tmp, file) = loop {
+        let id = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
+        let tmp = dir.join(format!(".forge-model.{}.{id}.tmp", std::process::id()));
+        match OpenOptions::new().write(true).create_new(true).open(&tmp) {
+            Ok(file) => break (tmp, file),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(write_error(e)),
+        }
+    };
+    publish_staged(&path, &tmp, file, bytes)?;
     Ok(path)
+}
+
+fn write_error(e: std::io::Error) -> ModelError {
+    ModelError::new(ErrorCode::ExportError, format!("write failed: {e}"))
+}
+
+/// Keep the exclusive handle alive through publication and cleanup. A replaced directory
+/// entry belongs to somebody else, including when the original write or sync failed.
+fn publish_staged(
+    path: &Path,
+    tmp: &Path,
+    mut file: fs::File,
+    bytes: &[u8],
+) -> Result<(), ModelError> {
+    let verify = |file: &fs::File| -> std::io::Result<()> {
+        let opened = file.metadata()?;
+        let named = fs::symlink_metadata(tmp)?;
+        #[cfg(unix)]
+        let same = {
+            use std::os::unix::fs::MetadataExt;
+            opened.dev() == named.dev() && opened.ino() == named.ino()
+        };
+        #[cfg(not(unix))]
+        let same = named.is_file()
+            && opened.created()? == named.created()?
+            && opened.len() == named.len()
+            && staged_prefix_matches(tmp, bytes, opened.len())?;
+        if !named.is_file() || !same {
+            return Err(std::io::Error::other("staging file was replaced"));
+        }
+        Ok(())
+    };
+    let written = file
+        .write_all(bytes)
+        .and_then(|()| file.sync_all())
+        .and_then(|()| verify(&file))
+        .and_then(|()| fs::rename(tmp, path));
+    if let Err(e) = written {
+        if let Err(cleanup) = verify(&file).and_then(|()| fs::remove_file(tmp))
+            && cleanup.kind() != std::io::ErrorKind::NotFound
+        {
+            return Err(ModelError::new(
+                ErrorCode::ExportError,
+                format!(
+                    "write failed: {e}; cannot clean {}: {cleanup}",
+                    tmp.display()
+                ),
+            ));
+        }
+        return Err(write_error(e));
+    }
+    Ok(())
+}
+
+// A reused Windows path can inherit its old creation time. Check even a partial write
+// against the submitted bytes before removing a file, without allocating a second export.
+#[cfg(not(unix))]
+fn staged_prefix_matches(path: &Path, bytes: &[u8], len: u64) -> std::io::Result<bool> {
+    use std::io::Read;
+    if len > bytes.len() as u64 {
+        return Ok(false);
+    }
+    let mut input = fs::File::open(path)?;
+    let mut buf = [0; 8192];
+    for block in bytes[..len as usize].chunks(buf.len()) {
+        let actual = &mut buf[..block.len()];
+        input.read_exact(actual)?;
+        if actual != block {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// File stem used when an export names none: the part's label, then its name
@@ -341,11 +473,7 @@ pub fn export_with_root(
 ) -> Result<ExportRecord, ModelError> {
     let default_stem = default_stem(session, part);
     let stem = stem.unwrap_or(&default_stem);
-    if !valid_label(stem) {
-        return Err(rejected(format!(
-            "export name `{stem}` is not a plain file stem"
-        )));
-    }
+    validate_stem(stem)?;
     let bytes = export_bytes_named(session, part, format, opts, stem)?;
     write_record(&root()?, stem, format, &bytes)
 }
@@ -403,11 +531,54 @@ pub fn preview_with_root(
     opts: &PreviewOptions,
     root: impl FnOnce() -> Result<PathBuf, ModelError>,
 ) -> Result<ExportRecord, ModelError> {
-    if !valid_label(stem) {
-        return Err(rejected(format!(
-            "export name `{stem}` is not a plain file stem"
-        )));
-    }
+    validate_stem(stem)?;
     let bytes = preview::session_png(session, &[], opts)?;
     write_record(&root()?, stem, ExportFormat::Png, &bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cleanup_after_rename_error_removes_only_the_opened_stage() {
+        let base =
+            foundation::native::resolve_scratch_dir(Some(Path::new(env!("CARGO_MANIFEST_DIR"))));
+        fs::create_dir_all(&base).unwrap();
+        let root = base.join(format!("agent-model-stage-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let dest = root.join("out.stl");
+        let tmp = root.join("stage");
+        let moved = root.join("moved");
+        // The destination becomes a directory after sandbox validation.
+        fs::create_dir(&dest).unwrap();
+        let file = fs::File::create_new(&tmp).unwrap();
+        let err = publish_staged(&dest, &tmp, file, b"ours").unwrap_err();
+        assert_eq!(err.code, ErrorCode::ExportError);
+        assert!(!tmp.exists());
+        assert!(dest.is_dir());
+        // Simulate a replaced staging entry. The open handle still refers to our own file.
+        fs::remove_dir(&dest).unwrap();
+        let file = fs::File::create_new(&tmp).unwrap();
+        fs::rename(&tmp, &moved).unwrap();
+        fs::write(&tmp, b"else").unwrap();
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::FileTimesExt;
+            let created = file.metadata().unwrap().created().unwrap();
+            OpenOptions::new()
+                .write(true)
+                .open(&tmp)
+                .unwrap()
+                .set_times(fs::FileTimes::new().set_created(created))
+                .unwrap();
+        }
+        let err = publish_staged(&dest, &tmp, file, b"ours").unwrap_err();
+        assert_eq!(err.code, ErrorCode::ExportError);
+        assert!(err.message.contains("replaced"), "{err}");
+        assert!(!dest.exists());
+        assert_eq!(fs::read(&tmp).unwrap(), b"else");
+        assert_eq!(fs::read(&moved).unwrap(), b"ours");
+        fs::remove_dir_all(root).unwrap();
+    }
 }
