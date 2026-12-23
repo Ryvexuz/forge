@@ -1491,6 +1491,7 @@ mod tests {
         assert_eq!(change.rollback(), Vec::<String>::new());
         assert_eq!(fs::read(out.join(name)).unwrap(), b"old");
         assert_eq!(fs::read(new.join(name)).unwrap(), b"new");
+        drop(change);
         drop(folder);
         fs::remove_dir_all(dir).unwrap();
     }
