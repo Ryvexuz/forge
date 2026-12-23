@@ -19,7 +19,6 @@ use std::collections::BTreeMap;
 use asset_db::{AssetDb, AssetDbError, AssetId, AssetRecord};
 
 /// Source asset ID to the ID of the same asset in the target.
-#[allow(dead_code)]
 pub type AssetIdMap = BTreeMap<AssetId, AssetId>;
 
 /// Merges every record of `source` into `target` and returns the ID mapping.
@@ -30,7 +29,6 @@ pub type AssetIdMap = BTreeMap<AssetId, AssetId>;
 /// The merge is staged on a clone: on error `target` is left untouched. It fails
 /// if a source edge would close a cycle with the edges already in `target`; the
 /// IDs in that error are the ones the merge would have assigned.
-#[allow(dead_code)]
 pub fn merge_asset_db(target: &mut AssetDb, source: &AssetDb) -> Result<AssetIdMap, AssetDbError> {
     let mut records: Vec<&AssetRecord> = source.records().collect();
     records.sort_unstable_by_key(|record| record.id);

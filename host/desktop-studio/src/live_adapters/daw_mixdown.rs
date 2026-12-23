@@ -19,9 +19,6 @@
 //!
 //! The song itself is never modified.
 
-// The studio's script wiring that calls this adapter lands separately.
-#![allow(dead_code)]
-
 use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::Arc;
@@ -205,6 +202,7 @@ pub fn live_mixdown_spec(
 }
 
 /// Mixes the open song down through [`run_daw_mixdown_bridge`].
+#[allow(dead_code)]
 pub fn run_live_daw_mixdown(
     workspace: &DawWorkspace,
     options: &LiveMixdownOptions,

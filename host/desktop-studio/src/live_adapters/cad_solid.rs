@@ -19,8 +19,6 @@
 //! Without a live OCCT solid the adapter refuses: it never substitutes other geometry. This
 //! module only uses public workspace-crate APIs, so it can be compiled standalone.
 
-#![allow(dead_code)]
-
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::{self, Write as _};
 use std::fs;
@@ -179,7 +177,9 @@ pub enum BoxSide {
     XMin,
     XMax,
     YMin,
+    #[cfg_attr(test, allow(dead_code))]
     YMax,
+    #[cfg_attr(test, allow(dead_code))]
     ZMin,
     ZMax,
 }
@@ -191,6 +191,7 @@ pub enum Region {
     /// dimension changes.
     Side(BoxSide),
     /// The boundary inside an axis-aligned box, limits included. The box may be flat.
+    #[allow(dead_code)]
     Box { min_mm: [f64; 3], max_mm: [f64; 3] },
 }
 
@@ -727,6 +728,7 @@ pub struct CadSolidFemReport {
 }
 
 /// Tessellates, meshes and solves the open CAD part and publishes the artifacts.
+#[allow(dead_code)]
 pub fn run_open_cad_part_fem(
     part: &OpenCadPart<'_>,
     spec: &CadSolidFemSpec,

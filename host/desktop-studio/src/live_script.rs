@@ -53,38 +53,21 @@ use crate::pbr_texture_bridge::{self, PbrLayerChannel, PbrLayersBridgeSpec};
 use crate::project_docs::artifact_index::{ArtifactIndex, ArtifactRecord, normalize_path};
 use crate::verb_registry;
 
-// `live_adapters` keeps its modules private, so the ones used here are included
-// by path, as their integration tests do. Making those modules `pub(crate)` lets
-// these become `use` items without the `duplicate_mod` exceptions.
-// `cad_solid` is included inside `prepare_cad_fem`, for the reason given there.
-#[allow(clippy::duplicate_mod)]
-#[path = "live_adapters/daw_mixdown.rs"]
-mod daw_mixdown;
-#[allow(clippy::duplicate_mod)]
-#[path = "live_adapters/eda_thermal.rs"]
-mod eda_thermal;
-#[allow(clippy::duplicate_mod)]
-#[path = "live_adapters/geo_terrain.rs"]
-mod geo_terrain;
-#[allow(clippy::duplicate_mod)]
-#[path = "live_adapters/level_bundle.rs"]
-mod level_bundle;
-#[allow(clippy::duplicate_mod)]
-#[path = "live_adapters/media_delivery.rs"]
-mod media_delivery;
-#[allow(clippy::duplicate_mod)]
-#[path = "live_adapters/model_lod.rs"]
-mod model_lod;
-#[allow(clippy::duplicate_mod)]
-#[path = "live_adapters/pbr_layers.rs"]
-mod pbr_layers;
-
-use daw_mixdown::{LiveMixdownOptions, live_mixdown_spec};
-use eda_thermal::{ComponentThermalInput, EdaThermalAdapterConfig, eda_thermal_spec_from_document};
-use level_bundle::{LevelBundleOptions, adapt_level_to_bundle};
-use media_delivery::{MediaDeliveryOptions, deliver_media_workspace};
-use model_lod::{LiveModelMesh, extract_from_model_scene};
-use pbr_layers::{PbrLayerExtractConfig, extract_pbr_layers_spec_from_interactive};
+use crate::live_adapters::cad_solid::{
+    BoxSide, CadSolidFemSpec, Load, OpenCadPart, Region, Support, run_cad_surface_fem,
+    tessellate_open_part,
+};
+use crate::live_adapters::daw_mixdown::{LiveMixdownOptions, live_mixdown_spec};
+use crate::live_adapters::eda_thermal::{
+    ComponentThermalInput, EdaThermalAdapterConfig, eda_thermal_spec_from_document,
+};
+use crate::live_adapters::geo_terrain;
+use crate::live_adapters::level_bundle::{self, LevelBundleOptions, adapt_level_to_bundle};
+use crate::live_adapters::media_delivery::{MediaDeliveryOptions, deliver_media_workspace};
+use crate::live_adapters::model_lod::{LiveModelMesh, extract_from_model_scene};
+use crate::live_adapters::pbr_layers::{
+    PbrLayerExtractConfig, extract_pbr_layers_spec_from_interactive,
+};
 
 /// Script verbs handled by [`DesktopStudioApp::live_command`].
 pub(crate) const LIVE_VERBS: &[&str] = &[
@@ -595,16 +578,6 @@ fn prepare_cad_fem(
     material: &str,
     args: &[&str],
 ) -> Result<LiveRun, String> {
-    // Unlike the other adapters, this file has a unit test, and that test uses a
-    // folder named after the process. Tests in a module inside a function are
-    // not collected, so the test does not run twice at once in that folder.
-    #[allow(clippy::duplicate_mod, unnameable_test_items)]
-    #[path = "live_adapters/cad_solid.rs"]
-    mod cad_solid;
-    use cad_solid::{
-        BoxSide, CadSolidFemSpec, Load, OpenCadPart, Region, Support, run_cad_surface_fem,
-        tessellate_open_part,
-    };
     use fem::voxel_mesh::VoxelResolution;
 
     const DEFAULT_CELLS: usize = 16;
