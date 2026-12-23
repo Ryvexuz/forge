@@ -1479,6 +1479,16 @@ mod restore_tests {
 
     struct Project(PathBuf);
 
+    // Index paths contain forward slashes, but joining path components can
+    // introduce Windows separators into the same filesystem path.
+    fn assert_names_path(error: &str, path: &Path) {
+        let expected = path.to_string_lossy().replace('\\', "/");
+        assert!(
+            error.replace('\\', "/").contains(&expected),
+            "missing {expected} in {error}"
+        );
+    }
+
     impl Project {
         fn new() -> Self {
             Self(crate::scratch::create_dir(
@@ -1595,10 +1605,7 @@ mod restore_tests {
                 } else {
                     dest.join(name)
                 };
-                assert!(
-                    cause.contains(&failed_path.display().to_string()),
-                    "{cause}"
-                );
+                assert_names_path(&cause, &failed_path);
                 assert_eq!(output.rollback_error(cause.clone()), cause);
                 assert_eq!(fs::read(dest.join(name)).unwrap(), b"prior");
                 assert_eq!(fs::read_dir(&dest).unwrap().count(), 1);
@@ -1624,8 +1631,8 @@ mod restore_tests {
         let cause = change.install(&staged, record).unwrap_err();
         let error = output.rollback_error(cause.clone());
         assert!(error.starts_with(&cause), "{error}");
-        assert!(error.contains(&backup.display().to_string()), "{error}");
-        assert!(error.contains(&target.display().to_string()), "{error}");
+        assert_names_path(&error, &backup);
+        assert_names_path(&error, &target);
         dest.clear_abandoned(&staging);
         assert_eq!(fs::read(&target).unwrap(), b"new occupant");
         assert_eq!(fs::read(&backup).unwrap(), b"original");
@@ -1646,7 +1653,7 @@ mod restore_tests {
         fs::rename(&dest, &foreign).unwrap();
         std::os::unix::fs::symlink(&foreign, &dest).unwrap();
         let error = output.rollback_error("index failure".into());
-        assert!(error.contains(&backup.display().to_string()), "{error}");
+        assert_names_path(&error, &backup);
         assert_eq!(fs::read(backup).unwrap(), b"original");
         for name in ["first", "second", "third"] {
             assert_eq!(
