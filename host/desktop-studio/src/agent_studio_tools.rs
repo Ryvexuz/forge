@@ -11,6 +11,7 @@
 //! 3. [`StudioTools::plan`] resolves every path argument under `--out` and reads the
 //!    workflow manifest. It writes nothing. The gate then authorizes each planned step.
 //! 4. [`StudioTools::run`] runs the steps on one `DesktopStudioApp` kept for the session.
+//!    The `help` verb is answered here, from the verbs the gate would let this session run.
 //!
 //! Path arguments are found from the placeholders in the registry's usage text, so a new
 //! verb needs no entry here. Verbs that name no output file write beside the open project,
@@ -77,7 +78,7 @@ pub fn tool_specs() -> Vec<(&'static str, &'static str, JsonValue)> {
         ),
         (
             TOOL_RUN_VERB,
-            "Run one studio script verb. Paths are relative to --out. Scope: the verb's registered scope.",
+            "Run one studio script verb; `help [area|verb]` lists them. Paths are relative to --out. Scope: the verb's.",
             schema(
                 vec![
                     ("verb", string()),
@@ -129,6 +130,40 @@ pub(crate) fn policy_names(spec: &VerbSpec) -> Vec<&'static str> {
         _ => {}
     }
     names
+}
+
+/// The `help [area|verb]` reply, limited to the verbs `usable` accepts. It reads like
+/// [`verb_registry::help`]; a hidden verb or area reads like one that does not exist.
+fn help(topic: Option<&str>, usable: &dyn Fn(&VerbSpec) -> bool) -> Result<String, String> {
+    let visible = |area| verb_registry::in_area(area).filter(|spec| usable(spec));
+    let Some(topic) = topic else {
+        let areas: Vec<_> = VerbArea::ALL
+            .iter()
+            .map(|&area| (area.name(), visible(area).count()))
+            .filter(|&(_, count)| count > 0)
+            .map(|(name, count)| format!("{name} ({count})"))
+            .collect();
+        return Ok(format!(
+            "areas: {}; help <area> lists its verbs and help <verb> describes one",
+            areas.join(", ")
+        ));
+    };
+    if let Some(&area) = VerbArea::ALL.iter().find(|area| area.name() == topic) {
+        let verbs: Vec<_> = visible(area).map(|spec| spec.name).collect();
+        if !verbs.is_empty() {
+            return Ok(format!("{topic} verbs: {}", verbs.join(", ")));
+        }
+    } else if let Some(spec) = verb_registry::find(topic).filter(|spec| usable(spec)) {
+        let mut text = verb_registry::help(Some(topic))?;
+        if spec.permission_scope == VerbScope::RunWorkflow {
+            text.push_str(&format!("; run it with {TOOL_RUN_WORKFLOW}"));
+        }
+        return Ok(text);
+    }
+    Err(format!(
+        "this session has no area or verb named '{}'; help lists the areas",
+        topic.escape_debug()
+    ))
 }
 
 /// Why a call was refused or failed.
@@ -308,7 +343,7 @@ fn placeholders(spec: &VerbSpec) -> Vec<Placeholder> {
     found
 }
 
-fn has_path_argument(spec: &VerbSpec) -> bool {
+pub(crate) fn has_path_argument(spec: &VerbSpec) -> bool {
     placeholders(spec).iter().any(Placeholder::is_path)
 }
 
@@ -540,19 +575,23 @@ impl StudioTools {
     }
 
     /// Runs an authorized plan. Returns the commands to charge, also when it fails: a verb
-    /// that failed may have done part of its work.
-    pub(crate) fn run(&mut self, plan: &StudioPlan) -> (usize, Result<JsonValue, StudioError>) {
+    /// that failed may have done part of its work. `usable` says which verbs `help` may show.
+    pub(crate) fn run(
+        &mut self,
+        plan: &StudioPlan,
+        usable: &dyn Fn(&VerbSpec) -> bool,
+    ) -> (usize, Result<JsonValue, StudioError>) {
         match &plan.0 {
             Work::Verb(step) => match self.prepare(step) {
                 Ok(()) => {
                     let result = self
-                        .run_line(step)
+                        .run_line(step, usable)
                         .map(|out| self.verb_report(step.spec, &out));
                     (cost(step.spec), result)
                 }
                 Err(e) => (0, Err(e)),
             },
-            Work::Workflow { manifest, steps } => self.run_workflow(manifest, steps),
+            Work::Workflow { manifest, steps } => self.run_workflow(manifest, steps, usable),
         }
     }
 
@@ -560,6 +599,7 @@ impl StudioTools {
         &mut self,
         manifest: &WorkflowManifest,
         steps: &BTreeMap<String, Step>,
+        usable: &dyn Fn(&VerbSpec) -> bool,
     ) -> (usize, Result<JsonValue, StudioError>) {
         let mut charged = 0;
         let journal = WorkflowRunner::new()
@@ -568,7 +608,7 @@ impl StudioTools {
                 let step = steps.get(&item.id).ok_or("step was not planned")?;
                 self.prepare(step).map_err(message)?;
                 charged += cost(step.spec);
-                let out = self.run_line(step).map_err(message)?;
+                let out = self.run_line(step, usable).map_err(message)?;
                 let db = &self.app().workspace.context.doc.db;
                 if let Some(uri) = item.produces.iter().find(|u| db.get_by_uri(u).is_none()) {
                     return Err(format!("did not produce '{uri}'"));
@@ -668,7 +708,20 @@ impl StudioTools {
         Ok(())
     }
 
-    fn run_line(&mut self, step: &Step) -> Result<ScriptOutput, StudioError> {
+    fn run_line(
+        &mut self,
+        step: &Step,
+        usable: &dyn Fn(&VerbSpec) -> bool,
+    ) -> Result<ScriptOutput, StudioError> {
+        // The script handler lists the whole registry, so it is not used here.
+        if step.spec.name == "help" {
+            let text =
+                help(step.args.first().map(String::as_str), usable).map_err(StudioError::Failed)?;
+            return Ok(ScriptOutput {
+                queries: vec![("help".into(), text)],
+                executed_commands: 1,
+            });
+        }
         let mut args = step.args.clone();
         // This verb only takes a path relative to the project's folder.
         if step.spec.name == "workflow_inspect" {
