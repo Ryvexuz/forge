@@ -54,11 +54,7 @@ fn open_and_query(root: &Path) -> Vec<JsonValue> {
 }
 
 fn audio_project(root: &Path, wav: &Path, live: bool) {
-    fs::write(
-        wav,
-        mediaio::encode_pcm16_wav_bytes(48_000, &[411; 48_000]).unwrap(),
-    )
-    .unwrap();
+    fs::write(wav, mediaio::encode_pcm16_wav_bytes(48_000, &[411; 48_000])).unwrap();
     let mut app = App::new_cpu_preview();
     app.select_studio(StudioId::Media);
     app.bind_media_clip(3, wav).unwrap();
