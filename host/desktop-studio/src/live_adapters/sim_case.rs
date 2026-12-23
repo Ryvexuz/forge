@@ -19,17 +19,26 @@
 use std::collections::BTreeMap;
 use std::fmt::{self, Write as _};
 use std::fs;
-use std::path::{Component, Path, PathBuf};
+use std::io::{self, Write as _};
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 use asset_db::{AssetDb, AssetId, AssetKind};
 use foundation::json::{JsonValue, to_json_pretty};
 use foundation::sha256::sha256_hex;
 use live_link::LiveDocument;
 
-use crate::bridge_support::is_windows_reserved_name;
+use crate::bridge_support::{
+    BridgeSupportError, PublishFailure, is_windows_reserved_name, publish_staged_dir_with_commit,
+    validate_output_dir,
+};
 use crate::capability_pipeline::{FemPipelineResult, check_fem_mesh, execute_real_fem_solve};
 use crate::project_docs::sim_analysis;
 use crate::studio_shell::SimStudioState;
+
+const BEAM: &str = "beam_solution.json";
+const PROFILE: &str = "profile.csv";
+const MANIFEST: &str = "case_manifest.json";
 
 /// Canonical schema identifier of the live Sim case manifest JSON.
 pub const SIM_CASE_SCHEMA: &str = "forge.sim.live_case.v1";
@@ -238,14 +247,18 @@ pub fn sim_case_spec_from_project_doc(
 /// Solves `spec` using the exact same 3D Tet10 provider as the Sim Studio UI,
 /// writes deterministic artifacts into `out_dir`, and registers them in `db`.
 ///
-/// Nothing is written or registered on error.
+/// Nothing is written or registered on error. All dependencies are validated
+/// before staging, and only a successful file swap adopts the database.
+/// If external changes prevent restoring an earlier file, the I/O error
+/// identifies the retained backup for manual recovery. Other processes must
+/// not change the directory during publication.
 pub fn run_sim_case(
     spec: &SimCaseSpec,
     out_dir: &Path,
     db: &mut AssetDb,
 ) -> Result<SimCaseReport, SimCaseAdapterError> {
     spec.validate()?;
-    validate_output_dir(out_dir)?;
+    let [beam_path, profile_path, manifest_path] = validate_outputs(out_dir)?;
 
     let mut sim = spec.to_sim_state();
     let mut live_doc = LiveDocument::new();
@@ -271,9 +284,9 @@ pub fn run_sim_case(
     let profile_sha = sha256_hex(profile_bytes);
 
     let uri_prefix = format!("{SIM_CASE_URI_PREFIX}/{}", spec.name);
-    let beam_uri = format!("{uri_prefix}/beam_solution.json");
-    let profile_uri = format!("{uri_prefix}/profile.csv");
-    let manifest_uri = format!("{uri_prefix}/case_manifest.json");
+    let beam_uri = format!("{uri_prefix}/{BEAM}");
+    let profile_uri = format!("{uri_prefix}/{PROFILE}");
+    let manifest_uri = format!("{uri_prefix}/{MANIFEST}");
 
     let manifest_json = build_manifest_json(
         spec,
@@ -290,25 +303,15 @@ pub fn run_sim_case(
     let manifest_len = manifest_bytes.len() as u64;
     let manifest_sha = sha256_hex(manifest_bytes);
 
-    fs::create_dir_all(out_dir).map_err(|e| SimCaseAdapterError::Io {
-        path: out_dir.to_path_buf(),
-        message: e.to_string(),
-    })?;
-
-    let beam_path = out_dir.join("beam_solution.json");
-    let profile_path = out_dir.join("profile.csv");
-    let manifest_path = out_dir.join("case_manifest.json");
-
-    write_file_bytes(&beam_path, beam_bytes)?;
-    write_file_bytes(&profile_path, profile_bytes)?;
-    write_file_bytes(&manifest_path, manifest_bytes)?;
-
+    // Both existing records and queued subscriber events must survive a
+    // rejected edge, including a cycle on the last manifest dependency.
+    let mut candidate = db.clone();
     let mut beam_meta = BTreeMap::new();
     beam_meta.insert("format".into(), "fem_json".into());
     beam_meta.insert("case".into(), spec.case_name().into());
     beam_meta.insert("solver".into(), sim.solver_label.clone());
     beam_meta.insert("sha256".into(), beam_sha.clone());
-    let beam_id = db.upsert(
+    let beam_id = candidate.upsert(
         &beam_uri,
         AssetKind::Generic,
         beam_bytes.to_vec(),
@@ -319,7 +322,7 @@ pub fn run_sim_case(
     profile_meta.insert("format".into(), "csv".into());
     profile_meta.insert("case".into(), spec.case_name().into());
     profile_meta.insert("sha256".into(), profile_sha.clone());
-    let profile_id = db.upsert(
+    let profile_id = candidate.upsert(
         &profile_uri,
         AssetKind::Generic,
         profile_bytes.to_vec(),
@@ -331,16 +334,59 @@ pub fn run_sim_case(
     manifest_meta.insert("case".into(), spec.case_name().into());
     manifest_meta.insert("solver".into(), sim.solver_label.clone());
     manifest_meta.insert("sha256".into(), manifest_sha.clone());
-    let manifest_id = db.upsert(
+    let manifest_id = candidate.upsert(
         &manifest_uri,
         AssetKind::Generic,
         manifest_bytes.to_vec(),
         manifest_meta,
     );
-    db.add_dependency(manifest_id, beam_id)
+    candidate
+        .add_dependency(manifest_id, beam_id)
         .map_err(|e| SimCaseAdapterError::Publish(e.to_string()))?;
-    db.add_dependency(manifest_id, profile_id)
+    candidate
+        .add_dependency(manifest_id, profile_id)
         .map_err(|e| SimCaseAdapterError::Publish(e.to_string()))?;
+
+    let files = [
+        (BEAM, beam_bytes),
+        (PROFILE, profile_bytes),
+        (MANIFEST, manifest_bytes),
+    ];
+    let publication = {
+        // The shared staging helper requires serialized writers to the same
+        // directory. Keep the solver and all DB preparation outside this lock.
+        static PUBLISH: Mutex<()> = Mutex::new(());
+        let _writer = PUBLISH.lock().unwrap_or_else(|error| error.into_inner());
+        publish_staged_dir_with_commit(out_dir, &files, |_| *db = candidate)
+    };
+    let committed = publication.map_err(|failure| {
+        let (path, error) = match failure {
+            PublishFailure::Rejected(error) | PublishFailure::Restored(error) => {
+                (out_dir.to_owned(), error)
+            }
+            // The error describes every affected path. Also expose the first
+            // recoverable backup as a native path for programmatic callers.
+            PublishFailure::Retained { error, backups } => (
+                backups
+                    .into_iter()
+                    .next()
+                    .unwrap_or_else(|| out_dir.to_owned()),
+                error,
+            ),
+        };
+        SimCaseAdapterError::Io {
+            path,
+            message: error.to_string(),
+        }
+    })?;
+    if let Some(warning) = committed.cleanup_warning {
+        // The files and DB are authoritative. Returning Err here would invite
+        // callers to discard a successful publication or retry it blindly.
+        let _ = writeln!(
+            io::stderr(),
+            "Sim case committed with cleanup warning: {warning}"
+        );
+    }
 
     Ok(SimCaseReport {
         name: spec.name.clone(),
@@ -408,35 +454,30 @@ fn validate_f32_range(
     Ok(())
 }
 
-fn validate_output_dir(out_dir: &Path) -> Result<(), SimCaseAdapterError> {
-    if out_dir.as_os_str().is_empty() {
-        return Err(SimCaseAdapterError::InvalidSpec(
-            "output directory must not be empty".into(),
-        ));
+fn validate_outputs(out_dir: &Path) -> Result<[PathBuf; 3], SimCaseAdapterError> {
+    validate_output_dir(out_dir).map_err(|error| match error {
+        BridgeSupportError::Io(message) => SimCaseAdapterError::Io {
+            path: out_dir.to_owned(),
+            message,
+        },
+        other => SimCaseAdapterError::InvalidSpec(other.to_string()),
+    })?;
+    let paths = [BEAM, PROFILE, MANIFEST].map(|name| out_dir.join(name));
+    // Reject known conflicts before an expensive solve. The shared publisher
+    // checks again before staging and before each swap.
+    for path in &paths {
+        let message = match fs::symlink_metadata(path) {
+            Ok(meta) if meta.is_file() => continue,
+            Ok(_) => "expected a regular file or a vacant path".to_owned(),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => error.to_string(),
+        };
+        return Err(SimCaseAdapterError::Io {
+            path: path.clone(),
+            message,
+        });
     }
-    if out_dir
-        .components()
-        .any(|c| matches!(c, Component::ParentDir))
-    {
-        return Err(SimCaseAdapterError::InvalidSpec(format!(
-            "output directory '{}' must not contain '..'",
-            out_dir.display()
-        )));
-    }
-    if out_dir.exists() && !out_dir.is_dir() {
-        return Err(SimCaseAdapterError::InvalidSpec(format!(
-            "output path '{}' exists and is not a directory",
-            out_dir.display()
-        )));
-    }
-    Ok(())
-}
-
-fn write_file_bytes(path: &Path, bytes: &[u8]) -> Result<(), SimCaseAdapterError> {
-    fs::write(path, bytes).map_err(|e| SimCaseAdapterError::Io {
-        path: path.to_path_buf(),
-        message: e.to_string(),
-    })
+    Ok(paths)
 }
 
 fn build_profile_csv(profile_y: &[f32; 16], relative_stress: Option<&[f32; 16]>) -> String {
