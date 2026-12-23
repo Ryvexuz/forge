@@ -291,9 +291,9 @@ impl DesktopStudioApp {
         };
         let publish_result = output
             .publish(&mut index)
-            .and_then(|files| self.set_artifact_index(index).map(|()| files));
-        let files = match publish_result {
-            Ok(files) => files,
+            .and_then(|result| self.set_artifact_index(index).map(|()| result));
+        let (files, changed) = match publish_result {
+            Ok(result) => result,
             Err(err) => {
                 if let Some(prev) = prev_geo_doc {
                     match prev {
@@ -311,10 +311,18 @@ impl DesktopStudioApp {
         output.keep();
         self.workspace.context.doc.db = db;
         self.mode_status = status;
-        Ok(format!(
+        let mut response = format!(
             "{reply};files={files};dir={}",
             clean(run.destination.relative_dir())
-        ))
+        );
+        if changed {
+            const WARNING: &str = "Older saves may refer to previous live artifacts. Save the project to update its index.";
+            self.mode_status.push_str(". ");
+            self.mode_status.push_str(WARNING);
+            response.push_str(";warning=");
+            response.push_str(WARNING);
+        }
+        Ok(response)
     }
 
     /// Runs the completions that are waiting. One that a completion queues runs
