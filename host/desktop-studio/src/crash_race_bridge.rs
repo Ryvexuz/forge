@@ -38,6 +38,8 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt::{self, Write as _};
 use std::path::{Component, Path, PathBuf};
 
+use crate::bridge_support::{is_windows_reserved_name, json_quoted};
+
 use asset_db::{AssetDb, AssetId, AssetKind, sha256_hex};
 use crash_race::elo_rating::{RaceResult, RatingConfig, RatingTable};
 use crash_race::lap_timer::{CrossEvent, LapTimer, LapTimerConfig};
@@ -508,22 +510,6 @@ pub fn validate_name(name: &str) -> BridgeResult<()> {
         return Err(invalid(format!("name {name:?} is a reserved device name")));
     }
     Ok(())
-}
-
-fn is_windows_reserved_name(name: &str) -> bool {
-    let upper = name.to_ascii_uppercase();
-    if matches!(upper.as_str(), "CON" | "PRN" | "AUX" | "NUL") {
-        return true;
-    }
-    for prefix in ["COM", "LPT"] {
-        if let Some(rest) = upper.strip_prefix(prefix)
-            && rest.len() == 1
-            && rest.bytes().all(|b| b.is_ascii_digit())
-        {
-            return true;
-        }
-    }
-    false
 }
 
 fn in_range(what: &str, v: f64, (lo, hi): (f64, f64)) -> BridgeResult<()> {
@@ -1632,34 +1618,14 @@ fn opt_i64(v: Option<i64>) -> String {
     v.map_or_else(|| "null".to_string(), |v| v.to_string())
 }
 
-fn json_str(s: &str) -> String {
-    let mut o = String::with_capacity(s.len() + 2);
-    o.push('"');
-    for ch in s.chars() {
-        match ch {
-            '"' => o.push_str("\\\""),
-            '\\' => o.push_str("\\\\"),
-            '\n' => o.push_str("\\n"),
-            '\r' => o.push_str("\\r"),
-            '\t' => o.push_str("\\t"),
-            c if (c as u32) < 0x20 => {
-                let _ = write!(o, "\\u{:04x}", c as u32);
-            }
-            c => o.push(c),
-        }
-    }
-    o.push('"');
-    o
-}
-
 fn join<T>(items: &[T], f: impl Fn(&T) -> String) -> String {
     items.iter().map(f).collect::<Vec<_>>().join(", ")
 }
 
 fn telemetry_json(spec: &CrashRaceBridgeSpec, track: &TrackSummary, r: &RaceOutcome) -> String {
     let mut o = String::from("{\n");
-    let _ = writeln!(o, "  \"schema\": {},", json_str(TELEMETRY_SCHEMA));
-    let _ = writeln!(o, "  \"name\": {},", json_str(&spec.name));
+    let _ = writeln!(o, "  \"schema\": {},", json_quoted(TELEMETRY_SCHEMA));
+    let _ = writeln!(o, "  \"name\": {},", json_quoted(&spec.name));
     let _ = writeln!(
         o,
         "  \"race\": {{\"laps\": {}, \"tick_hz\": {}, \"frame_stride\": {}, \"ticks\": {}, \"frames\": {}, \"mu\": {}, \"a_accel\": {}, \"a_brake\": {}, \"v_max\": {}, \"dnf_crush_m\": {}, \"recovery_s\": {}, \"runtime_checksum\": \"{:016x}\"}},",
@@ -1746,7 +1712,7 @@ fn telemetry_json(spec: &CrashRaceBridgeSpec, track: &TrackSummary, r: &RaceOutc
                 "    {{\"car\": {}, \"grid\": {}, \"status\": {}, \"time_ms\": {}, \"start_line_ms\": {}, \"laps_ms\": [{}], \"sectors_ms\": [{}], \"best_lap_ms\": {}, \"theoretical_best_ms\": {}, \"distance_m\": {}}}",
                 c.car_id,
                 c.grid_position,
-                json_str(c.status),
+                json_quoted(c.status),
                 c.time_ms,
                 opt_u64(c.start_line_ms),
                 join(&c.laps_ms, u64::to_string),
@@ -1825,7 +1791,7 @@ fn telemetry_json(spec: &CrashRaceBridgeSpec, track: &TrackSummary, r: &RaceOutc
                     fx(c.speed, 4),
                     fx(c.x, 3),
                     fx(c.z, 3),
-                    json_str(c.status)
+                    json_quoted(c.status)
                 ))
             )
         })
@@ -1852,10 +1818,14 @@ fn manifest_json(
         .map_or_else(|| "null".to_string(), |s| s.car_id.to_string());
     let classified = r.standings.iter().filter(|s| s.classified).count();
     let mut o = String::from("{\n");
-    let _ = writeln!(o, "  \"schema\": {},", json_str(MANIFEST_SCHEMA));
-    let _ = writeln!(o, "  \"name\": {},", json_str(&spec.name));
-    let _ = writeln!(o, "  \"tool\": {},", json_str(BRIDGE_TOOL_NAME));
-    let _ = writeln!(o, "  \"tool_version\": {},", json_str(BRIDGE_TOOL_VERSION));
+    let _ = writeln!(o, "  \"schema\": {},", json_quoted(MANIFEST_SCHEMA));
+    let _ = writeln!(o, "  \"name\": {},", json_quoted(&spec.name));
+    let _ = writeln!(o, "  \"tool\": {},", json_quoted(BRIDGE_TOOL_NAME));
+    let _ = writeln!(
+        o,
+        "  \"tool_version\": {},",
+        json_quoted(BRIDGE_TOOL_VERSION)
+    );
     let _ = writeln!(
         o,
         "  \"race\": {{\"laps\": {}, \"cars\": {}, \"classified\": {classified}, \"retired\": {}, \"winner\": {winner}, \"incidents\": {}, \"runtime_checksum\": \"{:016x}\"}},",
@@ -1870,12 +1840,12 @@ fn manifest_json(
         .map(|&(role, file, kind, bytes)| {
             format!(
                 "    {{\"role\": {}, \"file\": {}, \"uri\": {}, \"kind\": {}, \"bytes\": {}, \"sha256\": {}}}",
-                json_str(role),
-                json_str(file),
-                json_str(&format!("{prefix}/{file}")),
-                json_str(&format!("{kind:?}")),
+                json_quoted(role),
+                json_quoted(file),
+                json_quoted(&format!("{prefix}/{file}")),
+                json_quoted(&format!("{kind:?}")),
                 bytes.len(),
-                json_str(&sha256_hex(bytes))
+                json_quoted(&sha256_hex(bytes))
             )
         })
         .collect();
