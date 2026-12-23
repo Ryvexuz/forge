@@ -10,6 +10,7 @@
 //! - Deterministic JSON stage state persistence & round-trip (`DccStageState` / `DccStageSession`),
 //! - Clean geometry handoff (`DccStageGeometry` / `DccStageMesh`) for `dcc_lookdev` (`studio-render`).
 
+use crate::agent_studio_tools::access::FilePolicy;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::fs;
@@ -956,9 +957,23 @@ pub fn load_rig_project_file(path: &Path) -> Result<(RigProject, RigRestMesh), D
 
 /// Loads a rigged glTF 2.0 character file (e.g. `rigged_biped.gltf`) via `animation_core::gltf_import`.
 pub fn load_rigged_gltf(path: &Path) -> Result<DccGltfRigAsset, DccStageError> {
+    load_rigged_gltf_in(path, None)
+}
+
+fn load_rigged_gltf_in(
+    path: &Path,
+    policy: Option<&FilePolicy>,
+) -> Result<DccGltfRigAsset, DccStageError> {
+    let bin_path = path.with_extension("bin");
+    if let Some(policy) = policy {
+        policy.check(&bin_path).map_err(DccStageError::Animation)?;
+        policy.check(path).map_err(DccStageError::Animation)?;
+    }
     let text = read_regular_string_capped(path, MAX_GLTF_JSON_BYTES, "glTF")
         .map_err(DccStageError::Animation)?;
-    let bin_path = path.with_extension("bin");
+    if let Some(policy) = policy {
+        policy.check(&bin_path).map_err(DccStageError::Animation)?;
+    }
     let external_bin = match fs::symlink_metadata(&bin_path) {
         Ok(meta) if meta.file_type().is_symlink() => {
             return Err(DccStageError::Animation(format!(
@@ -2742,24 +2757,41 @@ impl DccStageSession {
     /// re-hydrating referenced regular non-symlink USD, rig, and character files when present
     /// on disk and evaluating the DQS-skinned pose at `state.scrub_time_sec`.
     pub fn from_state(state: DccStageState) -> Result<Self, DccStageError> {
+        Self::from_state_with_policy(state, None)
+    }
+
+    pub(crate) fn from_state_with_policy(
+        state: DccStageState,
+        policy: Option<&FilePolicy>,
+    ) -> Result<Self, DccStageError> {
         state.validate()?;
         let mut session = Self::new()?;
         session.state = state.clone();
 
         if let Some(usd_path) = state.usd_stage_path.as_deref() {
             let p = Path::new(usd_path);
-            if check_referenced_asset_file(p, "USD stage")? {
+            if check_referenced_asset_file(p, "USD stage", policy)? {
+                // Both USD backends can follow composition arcs internally.
+                // Neither can apply the caller's grant to nested layers.
+                if policy.is_some() {
+                    return Err(DccStageError::Usd(
+                        "Cannot authorize referenced USD layers under --out".into(),
+                    ));
+                }
                 let _ =
                     session.open_usd_stage(p, state.usd_backend_preference, state.usd_time_code)?;
             }
         }
         if let Some(rig_path) = state.rig_asset_path.as_deref() {
             let p = Path::new(rig_path);
-            if check_referenced_asset_file(p, "rig asset")? {
+            if check_referenced_asset_file(p, "rig asset", policy)? {
                 if p.extension().and_then(|e| e.to_str()) == Some("gltf") {
-                    let asset = load_rigged_gltf(p)?;
+                    let asset = load_rigged_gltf_in(p, policy)?;
                     session.gltf_rig = Some(asset);
                 } else {
+                    if let Some(policy) = policy {
+                        policy.check(p).map_err(DccStageError::Rig)?;
+                    }
                     let (project, rest_mesh) = load_rig_project_file(p)?;
                     session.rig_project = project;
                     session.rig_rest_mesh = rest_mesh;
@@ -2768,7 +2800,10 @@ impl DccStageSession {
         }
         if let Some(char_path) = state.character_asset_path.as_deref() {
             let p = Path::new(char_path);
-            if check_referenced_asset_file(p, "character asset")? {
+            if check_referenced_asset_file(p, "character asset", policy)? {
+                if let Some(policy) = policy {
+                    policy.check(p).map_err(DccStageError::Character)?;
+                }
                 let (asset, summary) = load_open_character_asset(p)?;
                 session.open_character = Some(asset);
                 session.character_summary = Some(summary);
@@ -2959,7 +2994,14 @@ fn req_bool(obj: &BTreeMap<String, JsonValue>, key: &str) -> Result<bool, DccSta
         .ok_or_else(|| DccStageError::Persistence(format!("missing or invalid bool `{key}`")))
 }
 
-fn check_referenced_asset_file(path: &Path, label: &str) -> Result<bool, DccStageError> {
+fn check_referenced_asset_file(
+    path: &Path,
+    label: &str,
+    policy: Option<&FilePolicy>,
+) -> Result<bool, DccStageError> {
+    if let Some(policy) = policy {
+        policy.check(path).map_err(DccStageError::Persistence)?;
+    }
     match fs::symlink_metadata(path) {
         Ok(meta) if meta.file_type().is_symlink() => Err(DccStageError::Persistence(format!(
             "refusing symlinked {label} `{}`",

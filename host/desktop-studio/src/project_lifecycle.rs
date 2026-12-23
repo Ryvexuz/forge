@@ -248,6 +248,8 @@ impl DesktopStudioApp {
         // Overwrite permission never carries into another project: Save As
         // replaces only the project that is open (see `write_project`).
         let mut next = Self::init_preview(self.corrupt_mode, self.gpu_vis.is_some());
+        // The caller's grant still applies during preparation of the new project.
+        next.session_files.policy = self.session_files.policy.clone();
         next.paused = self.paused;
         next.hero_anim_playing = self.hero_anim_playing;
         next.use_gpu_two_pass = self.use_gpu_two_pass && next.gpu_vis.is_some();
@@ -269,6 +271,9 @@ impl DesktopStudioApp {
     }
 
     fn install_project(&mut self, path: &Path) -> Result<OpenedProject, String> {
+        if let Some(policy) = &self.session_files.policy {
+            policy.check(path)?;
+        }
         if !path.is_file() {
             return Err(format!("No project file at {}", path.display()));
         }

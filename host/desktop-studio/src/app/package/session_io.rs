@@ -224,12 +224,16 @@ impl DesktopStudioApp {
     /// Dirty checks do not need to clone any saved document bodies.
     pub(crate) fn capture_material_settings(&self) -> Result<StudioSessionData, String> {
         self.check_graph_edit()?;
+        let dir = self.material_library_dir();
+        if let Some(policy) = &self.session_files.policy {
+            policy.check_folder(&dir)?;
+        }
         let mut data = self.capture_settings();
         data.attach_material(
             &self.proc_graph,
             &self.workspace.interactive.paint,
             &self.workspace.context.doc.db,
-            &self.material_library_dir(),
+            &dir,
         )?;
         self.note_material_capture(&data);
         Ok(data)
@@ -255,6 +259,10 @@ impl DesktopStudioApp {
         data: &StudioSessionData,
         library_dir: &Path,
     ) -> Result<(), String> {
+        let policy = self.session_files.policy.as_ref();
+        if let Some(policy) = policy {
+            policy.check_folder(library_dir)?;
+        }
         if self.graph_draft.is_some() {
             return Err("assign or abort the graph draft before loading".into());
         }
@@ -266,7 +274,7 @@ impl DesktopStudioApp {
             .map(|text| material_graph::open_graph_in_dir(text, library_dir))
             .transpose()?;
         let model = self.prepare_project_model(data.model.as_ref())?;
-        let prepared_docs = project_docs::prepare_all(data)?;
+        let prepared_docs = project_docs::prepare_all_in(data, library_dir, policy)?;
         // The Offline Mix remains open even when another studio is visible.
         // Refuse before replacing any project state, including artwork and DB.
         if self.mix.is_some()
@@ -284,6 +292,9 @@ impl DesktopStudioApp {
         let asset_gen_profiles = asset_gen::studio::prepare_profiles(data)?;
         let math_graph = material_graph::prepare_math_graph(data)?;
         let loading_material = data.material.is_some();
+        if let Some(policy) = policy {
+            policy.check_folder(library_dir)?;
+        }
         let restored_material = data.restored_material(library_dir)?;
         let next_generation = if restored_material.is_some() {
             Some(
@@ -405,6 +416,9 @@ impl DesktopStudioApp {
     /// envelope beside the live material and reopens as the same draft.
     pub(crate) fn capture_project_for_save(&self) -> Result<ProjectCapture, String> {
         let dir = self.material_library_dir();
+        if let Some(policy) = &self.session_files.policy {
+            policy.check_folder(&dir)?;
+        }
         // Draft envelopes only wrap the project core. Add the final document
         // set afterwards, without serializing or validating stale payloads.
         let mut data = self.capture_settings();
@@ -466,7 +480,8 @@ impl DesktopStudioApp {
     }
 
     pub(crate) fn read_project_file(&mut self, path: &Path) -> Result<StudioSessionData, String> {
-        let (data, key, digest) = session::storage::Projects::open(path)?;
+        let (data, key, digest) =
+            session::storage::Projects::open_with_policy(path, self.session_files.policy.as_ref())?;
         let folder = key.parent().ok_or("Missing project folder")?;
         self.apply_session_in(&data, folder)?;
         self.material_panel.beside(&key);
