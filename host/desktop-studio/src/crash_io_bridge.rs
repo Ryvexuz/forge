@@ -1694,15 +1694,72 @@ fn create_staging_dir(out_dir: &Path, name: &str) -> BridgeResult<PathBuf> {
     ))
 }
 
-fn write_new_file(path: &Path, bytes: &[u8]) -> BridgeResult<()> {
+/// The stage can also contain an un-restored original, or a file deposited
+/// independently during publication. Clean up only entries we still own.
+#[derive(Default)]
+struct StageCleanup {
+    files: BTreeMap<PathBuf, std::fs::Metadata>,
+    previous: bool,
+    retain: bool,
+}
+
+impl StageCleanup {
+    fn check_file(&self, path: &Path) -> BridgeResult<()> {
+        let changed = || io_msg(path, "staging file missing or changed");
+        let ours = self.files.get(path).ok_or_else(changed)?;
+        let current = lstat(path)?.ok_or_else(changed)?;
+        #[cfg(unix)]
+        let same = {
+            use std::os::unix::fs::MetadataExt;
+            ours.dev() == current.dev() && ours.ino() == current.ino()
+        };
+        #[cfg(not(unix))]
+        let same = ours.created().ok() == current.created().ok();
+        if !same
+            || !current.is_file()
+            || ours.len() != current.len()
+            || ours.modified().ok() != current.modified().ok()
+        {
+            return Err(changed());
+        }
+        Ok(())
+    }
+
+    fn finish(&self, staging: &Path) -> BridgeResult<()> {
+        if self.retain {
+            return Ok(());
+        }
+        require_real_ancestors(staging)?;
+        let backup = staging.join(".previous");
+        if self.previous {
+            require_real_ancestors(&backup)?;
+        }
+        for file in self.files.keys() {
+            if lstat(file)?.is_some() {
+                self.check_file(file)?;
+                std::fs::remove_file(file).map_err(|e| io_err(file, e))?;
+            }
+        }
+        if self.previous {
+            std::fs::remove_dir(&backup).map_err(|e| io_err(&backup, e))?;
+        }
+        std::fs::remove_dir(staging).map_err(|e| io_err(staging, e))
+    }
+}
+
+fn write_new_file(path: &Path, bytes: &[u8], cleanup: &mut StageCleanup) -> BridgeResult<()> {
     use std::io::Write as _;
     let mut f = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(path)
         .map_err(|e| io_err(path, e))?;
-    f.write_all(bytes).map_err(|e| io_err(path, e))?;
-    f.sync_all().map_err(|e| io_err(path, e))
+    let written = f.write_all(bytes).and_then(|()| f.sync_all());
+    drop(f);
+    if let Some(meta) = lstat(path)? {
+        cleanup.files.insert(path.to_owned(), meta);
+    }
+    written.map_err(|e| io_err(path, e))
 }
 
 /// Writes `files` into `job_dir` (`out_dir/<name>`) all-or-nothing, refusing symlinks on
@@ -1736,9 +1793,24 @@ fn write_artifacts_atomically(
     }
 
     let staging = create_staging_dir(out_dir, name)?;
-    let result = stage_and_commit(&staging, job_dir, job_exists, files);
-    if lstat(&staging).ok().flatten().is_some() {
-        let _ = std::fs::remove_dir_all(&staging);
+    let mut cleanup = StageCleanup::default();
+    let mut result = stage_and_commit(&staging, job_dir, job_exists, files, &mut cleanup);
+    // A successful fresh rename has already consumed the stage. Do not touch
+    // that name again, even if another writer immediately reuses it.
+    if (job_exists || result.is_err())
+        && let Err(error) = cleanup.finish(&staging)
+    {
+        if let Err(CrashIoBridgeError::Io { message, .. }) = &mut result {
+            message.push_str(&format!(" (cleanup failed: {error})"));
+        } else {
+            // The files are committed. A warning must not prevent DB adoption,
+            // even if the diagnostic stream itself is unavailable.
+            use std::io::Write as _;
+            let _ = writeln!(
+                std::io::stderr().lock(),
+                "Crash IO published, cleanup failed: {error}"
+            );
+        }
     }
     result
 }
@@ -1748,59 +1820,120 @@ fn stage_and_commit(
     job_dir: &Path,
     job_exists: bool,
     files: &[(&str, &[u8])],
+    cleanup: &mut StageCleanup,
 ) -> BridgeResult<()> {
     for (file, bytes) in files {
-        write_new_file(&staging.join(file), bytes)?;
+        write_new_file(&staging.join(file), bytes, cleanup)?;
     }
     if !job_exists {
+        if lstat(job_dir)?.is_some() {
+            return Err(io_msg(job_dir, "target appeared during publication"));
+        }
         return std::fs::rename(staging, job_dir).map_err(|e| io_err(job_dir, e));
     }
     let backup = staging.join(".previous");
     std::fs::create_dir(&backup).map_err(|e| io_err(&backup, e))?;
-    let mut done: Vec<(&str, bool, bool)> = Vec::with_capacity(files.len());
+    cleanup.previous = true;
+    let mut done = Vec::with_capacity(files.len());
     let mut failure = None;
-    for (file, _) in files {
+    for &(file, bytes) in files {
         let target = job_dir.join(file);
-        let had_previous = match lstat(&target) {
-            Ok(None) => false,
-            Ok(Some(m)) if !m.file_type().is_symlink() && m.is_file() => true,
-            Ok(Some(m)) => {
-                let why = if m.file_type().is_symlink() {
-                    "refusing to overwrite a symbolic link"
-                } else {
-                    "exists and is not a regular file"
-                };
-                failure = Some(io_msg(&target, why));
-                break;
+        let previous = backup.join(file);
+        let staged = staging.join(file);
+        let mut install = || {
+            require_real_ancestors(job_dir)?;
+            require_real_ancestors(&backup)?;
+            let old = lstat(&target)?;
+            let had_previous = old.is_some();
+            if let Some(meta) = old {
+                if meta.file_type().is_symlink() {
+                    return Err(io_msg(&target, "refusing to overwrite a symbolic link"));
+                }
+                if !meta.is_file() {
+                    return Err(io_msg(&target, "exists and is not a regular file"));
+                }
+                if lstat(&previous)?.is_some() {
+                    return Err(io_msg(&previous, "backup path occupied"));
+                }
+                std::fs::rename(&target, &previous).map_err(|e| io_err(&target, e))?;
+                cleanup.files.insert(previous.clone(), meta);
             }
-            Err(e) => {
-                failure = Some(e);
-                break;
+            done.push((file, had_previous, None));
+            #[cfg(test)]
+            if done.len() == files.len() {
+                rollback_tests::before_last_install(staging, &target);
             }
+            require_real_ancestors(job_dir)?;
+            if lstat(&target)?.is_some() {
+                return Err(io_msg(&target, "target appeared during publication"));
+            }
+            require_real_ancestors(staging)?;
+            cleanup.check_file(&staged)?;
+            std::fs::rename(&staged, &target).map_err(|e| io_err(&target, e))?;
+            cleanup.files.remove(&staged);
+            done.last_mut().unwrap().2 = Some(bytes);
+            Ok(())
         };
-        if had_previous && let Err(e) = std::fs::rename(&target, backup.join(file)) {
-            failure = Some(io_err(&target, e));
+        if let Err(error) = install() {
+            failure = Some(error);
             break;
-        }
-        done.push((file, had_previous, false));
-        if let Err(e) = std::fs::rename(staging.join(file), &target) {
-            failure = Some(io_err(&target, e));
-            break;
-        }
-        if let Some(last) = done.last_mut() {
-            last.2 = true;
         }
     }
-    let Some(err) = failure else {
+    let Some(mut err) = failure else {
         return Ok(());
     };
-    for &(file, had_previous, committed) in done.iter().rev() {
-        let target = job_dir.join(file);
-        if committed {
-            let _ = std::fs::remove_file(&target);
+    for (file, had_previous, installed) in done.into_iter().rev() {
+        if !had_previous && installed.is_none() {
+            continue;
         }
-        if had_previous {
-            let _ = std::fs::rename(backup.join(file), &target);
+        let target = job_dir.join(file);
+        let previous = backup.join(file);
+        let mut restore = || {
+            require_real_ancestors(job_dir)?;
+            let current = lstat(&target)?;
+            if let Some(meta) = &current {
+                let changed = || io_msg(&target, "target occupied or edited");
+                let expected = installed.ok_or_else(changed)?;
+                if !meta.is_file() || meta.len() != expected.len() as u64 {
+                    return Err(changed());
+                }
+                use std::io::Read as _;
+                let mut input = std::fs::File::open(&target).map_err(|e| io_err(&target, e))?;
+                let mut buf = [0; 8192];
+                for part in expected.chunks(buf.len()) {
+                    input
+                        .read_exact(&mut buf[..part.len()])
+                        .map_err(|e| io_err(&target, e))?;
+                    if &buf[..part.len()] != part {
+                        return Err(changed());
+                    }
+                }
+            }
+            if had_previous {
+                require_real_ancestors(&backup)?;
+                cleanup.check_file(&previous)?;
+                // A failed rename leaves the prior file recoverable. Never
+                // delete an incumbent first to make a restore succeed.
+                std::fs::rename(&previous, &target).map_err(|e| io_err(&target, e))?;
+                cleanup.files.remove(&previous);
+            } else if current.is_some() {
+                std::fs::remove_file(&target).map_err(|e| io_err(&target, e))?;
+            }
+            Ok(())
+        };
+        if let Err(problem) = restore() {
+            let detail = if had_previous {
+                cleanup.retain = true;
+                format!(
+                    "restore failed: {problem}. Recovery backup: {}",
+                    previous.display()
+                )
+            } else {
+                format!("rollback failed: {problem}")
+            };
+            if let CrashIoBridgeError::Io { message, .. } = &mut err {
+                message.push_str(&format!(" ({detail})"));
+            }
         }
     }
     Err(err)
@@ -2150,4 +2283,279 @@ pub fn run_crash_io_bridge(
         manifest_json,
         artifacts,
     })
+}
+
+#[cfg(test)]
+mod rollback_tests {
+    use super::*;
+    use std::cell::Cell;
+    use std::fs;
+
+    // Synchronize a real filesystem change between backup and install. The
+    // bridge still performs every I/O operation and decides its own outcome.
+    type Change = fn(&Path, &Path);
+    thread_local! {
+        static CHANGE: Cell<Option<Change>> = const { Cell::new(None) };
+    }
+
+    pub(super) fn before_last_install(stage: &Path, target: &Path) {
+        if let Some(change) = CHANGE.take() {
+            change(stage, target);
+        }
+    }
+
+    struct Scratch(PathBuf);
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn rerun(change: Change, blocked: Option<&str>) {
+        let root = Scratch(crate::scratch::create_dir(std::env::temp_dir(), "crash-io"));
+        let mut spec = CrashIoBridgeSpec::demo("sled");
+        let mut db = AssetDb::new();
+        let first = run_crash_io_bridge(&spec, &root.0, &mut db).unwrap();
+        let old = db.clone();
+        let job = &first.out_dir;
+        fs::write(job.join("notes"), "unchanged").unwrap();
+        spec.steps += 1;
+        CHANGE.set(Some(change));
+        let error = run_crash_io_bridge(&spec, &root.0, &mut db)
+            .err()
+            .expect("publication overwrote a late occupant");
+        assert!(CHANGE.take().is_none(), "did not reach last install");
+        assert!(matches!(error, CrashIoBridgeError::Io { .. }));
+        assert!(db.records().eq(old.records()));
+        assert_eq!(fs::read(job.join("notes")).unwrap(), b"unchanged");
+
+        let mut retained = None;
+        for art in &first.artifacts {
+            let original = &old.get_by_uri(&art.uri).unwrap().payload;
+            if Some(art.role) == blocked {
+                let occupant = if art.path.is_dir() {
+                    art.path.join("mine")
+                } else {
+                    art.path.clone()
+                };
+                assert_eq!(fs::read(occupant).unwrap(), b"foreign");
+                let recovery = fs::read_dir(&root.0)
+                    .unwrap()
+                    .map(Result::unwrap)
+                    .map(|entry| entry.path().join(".previous").join(&art.file))
+                    .find(|path| path.is_file())
+                    .unwrap_or_else(|| panic!("lost previous {} after {error}", art.file));
+                assert!(fs::read(&recovery).unwrap().as_slice() == original.as_slice());
+                assert!(
+                    error.to_string().contains(&recovery.display().to_string()),
+                    "{error}"
+                );
+                fs::rename(&art.path, root.0.join("moved")).unwrap();
+                retained = Some(recovery);
+            } else {
+                assert!(
+                    fs::read(&art.path).unwrap().as_slice() == original.as_slice(),
+                    "{}",
+                    art.file
+                );
+            }
+        }
+        if blocked.is_none() {
+            assert_eq!(fs::read_dir(&root.0).unwrap().count(), 1);
+        }
+        let retry = run_crash_io_bridge(&spec, &root.0, &mut db).unwrap();
+        assert_ne!(retry.replay_text, first.replay_text);
+        assert_eq!(retry.sample_count, spec.steps + 1);
+        for art in &retry.artifacts {
+            assert!(
+                db.get_by_uri(&art.uri).unwrap().payload.as_slice() == fs::read(&art.path).unwrap()
+            );
+        }
+        if let Some(recovery) = retained {
+            let art = first.artifact(blocked.unwrap()).unwrap();
+            assert!(
+                fs::read(recovery).unwrap().as_slice()
+                    == old.get_by_uri(&art.uri).unwrap().payload.as_slice()
+            );
+        }
+    }
+
+    #[test]
+    fn interrupted_manifest_restore_retains_and_reports_the_backup() {
+        rerun(
+            |_, target| {
+                fs::create_dir(target).unwrap();
+                fs::write(target.join("mine"), "foreign").unwrap();
+            },
+            Some("manifest"),
+        );
+    }
+
+    #[test]
+    fn regular_file_arriving_after_backup_is_preserved() {
+        rerun(
+            |_, target| {
+                fs::write(target, "foreign").unwrap();
+            },
+            Some("manifest"),
+        );
+    }
+
+    #[test]
+    fn changed_replay_survives_rollback_of_a_failed_manifest_install() {
+        rerun(
+            |stage, target| {
+                fs::write(target.parent().unwrap().join("sled.rpl"), "foreign").unwrap();
+                fs::remove_file(stage.join(target.file_name().unwrap())).unwrap();
+            },
+            Some("replay_rpl"),
+        );
+    }
+
+    #[test]
+    fn missing_last_staged_member_restores_every_original() {
+        rerun(
+            |stage, target| {
+                fs::remove_file(stage.join(target.file_name().unwrap())).unwrap();
+            },
+            None,
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn denied_final_install_and_restore_report_all_originals() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = Scratch(crate::scratch::create_dir(std::env::temp_dir(), "crash-io"));
+        let mut spec = CrashIoBridgeSpec::demo("sled");
+        let mut db = AssetDb::new();
+        let first = run_crash_io_bridge(&spec, &root.0, &mut db).unwrap();
+        let old = db.clone();
+        let permissions = first.out_dir.metadata().unwrap().permissions();
+        spec.steps += 1;
+        CHANGE.set(Some(|_, target| {
+            fs::set_permissions(target.parent().unwrap(), fs::Permissions::from_mode(0o555))
+                .unwrap();
+        }));
+        let failed = run_crash_io_bridge(&spec, &root.0, &mut db);
+        fs::set_permissions(&first.out_dir, permissions).unwrap();
+        let error = failed
+            .err()
+            .expect("final install succeeded under a read-only directory")
+            .to_string();
+        assert!(CHANGE.take().is_none());
+        assert!(db.records().eq(old.records()));
+        let previous = fs::read_dir(&root.0)
+            .unwrap()
+            .map(Result::unwrap)
+            .map(|entry| entry.path().join(".previous"))
+            .find(|path| path.is_dir())
+            .expect("failed restorations lost their backups");
+        let retry = run_crash_io_bridge(&spec, &root.0, &mut db).unwrap();
+        assert_ne!(first.replay_text, retry.replay_text);
+        for art in &first.artifacts {
+            let backup = previous.join(&art.file);
+            assert!(error.contains(&backup.display().to_string()), "{error}");
+            assert!(
+                fs::read(backup).unwrap().as_slice()
+                    == old.get_by_uri(&art.uri).unwrap().payload.as_slice()
+            );
+            assert!(
+                fs::read(&art.path).unwrap().as_slice()
+                    == db.get_by_uri(&art.uri).unwrap().payload.as_slice()
+            );
+        }
+    }
+
+    #[test]
+    fn foreign_entry_in_previous_survives_cleanup_and_retry() {
+        let root = Scratch(crate::scratch::create_dir(std::env::temp_dir(), "crash-io"));
+        let mut spec = CrashIoBridgeSpec::demo("sled");
+        let mut db = AssetDb::new();
+        run_crash_io_bridge(&spec, &root.0, &mut db).unwrap();
+        spec.steps += 1;
+        CHANGE.set(Some(|stage, _| {
+            fs::write(stage.join(".previous/other"), "independent").unwrap();
+        }));
+        let second = run_crash_io_bridge(&spec, &root.0, &mut db).unwrap();
+        assert!(CHANGE.take().is_none());
+        let other = fs::read_dir(&root.0)
+            .unwrap()
+            .map(Result::unwrap)
+            .map(|entry| entry.path().join(".previous/other"))
+            .find(|path| path.is_file())
+            .expect("cleanup removed an unrelated file");
+        assert_eq!(fs::read(&other).unwrap(), b"independent");
+        let replay = second.artifact("replay_rpl").unwrap();
+        assert_eq!(
+            fs::read_to_string(&replay.path).unwrap(),
+            second.replay_text
+        );
+        assert_eq!(
+            db.get(replay.asset_id).unwrap().payload.as_slice(),
+            second.replay_text.as_bytes()
+        );
+        let retry = run_crash_io_bridge(&spec, &root.0, &mut db).unwrap();
+        assert_eq!(second.verification_json, retry.verification_json);
+        assert_eq!(fs::read(&other).unwrap(), b"independent");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cleanup_failure_after_publication_reports_the_stage_and_adopts_assets() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::process::Command;
+
+        const CHILD: &str = "FORGE_TEST_CRASH_IO_CLEANUP_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let child = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    &format!(
+                        "{}::cleanup_failure_after_publication_reports_the_stage_and_adopts_assets",
+                        module_path!().split_once("::").unwrap().1
+                    ),
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            let stderr = String::from_utf8_lossy(&child.stderr);
+            assert!(child.status.success(), "{stderr}");
+            assert!(
+                stderr.contains("cleanup") && stderr.contains(".sled.staging-"),
+                "{stderr}"
+            );
+            return;
+        }
+
+        let root = Scratch(crate::scratch::create_dir(std::env::temp_dir(), "crash-io"));
+        let mut spec = CrashIoBridgeSpec::demo("sled");
+        let mut db = AssetDb::new();
+        let first = run_crash_io_bridge(&spec, &root.0, &mut db).unwrap();
+        spec.steps += 1;
+        let permissions = root.0.metadata().unwrap().permissions();
+        CHANGE.set(Some(|stage, _| {
+            fs::set_permissions(stage.parent().unwrap(), fs::Permissions::from_mode(0o555))
+                .unwrap();
+        }));
+        let result = run_crash_io_bridge(&spec, &root.0, &mut db);
+        fs::set_permissions(&root.0, permissions).unwrap();
+        let second = result.unwrap();
+        assert!(CHANGE.take().is_none());
+        assert_eq!(
+            fs::read_dir(&root.0).unwrap().count(),
+            2,
+            "staging removal must really fail"
+        );
+        assert_ne!(first.replay_text, second.replay_text);
+        for art in &second.artifacts {
+            assert!(
+                db.get_by_uri(&art.uri).unwrap().payload.as_slice() == fs::read(&art.path).unwrap()
+            );
+        }
+        let retry = run_crash_io_bridge(&spec, &root.0, &mut db).unwrap();
+        assert_eq!(second.replay_text, retry.replay_text);
+    }
 }
