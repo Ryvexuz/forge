@@ -100,6 +100,15 @@ fn current_image_doc_digest(app: &DesktopStudioApp) -> Option<Digest> {
 }
 
 impl DesktopStudioApp {
+    /// Only the authored layer data is input to the live PBR bridge.
+    pub(crate) fn image_layer_digest(&self) -> Option<Digest> {
+        self.workspace
+            .interactive
+            .image_doc
+            .as_ref()
+            .map(|doc| image_digest(doc))
+    }
+
     /// The managed entries are recaptured from the live workspace separately.
     pub(crate) fn unmanaged_project_docs(&self) -> BTreeMap<String, String> {
         self.project

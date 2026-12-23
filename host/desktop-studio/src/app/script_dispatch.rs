@@ -356,7 +356,12 @@ impl DesktopStudioApp {
             VerbArea::Iw8Bridge => Some(self.iw8_bridge_command(tokens).map_err(at)?),
             VerbArea::Live if tokens[0] == MSH_STUDY_VERB => {
                 let run = prepare_msh_study(line).map_err(at)?;
-                Some(self.run_live(run).map_err(at)?)
+                // prepare_msh_study validated this exact path token, including
+                // quoted and relative paths. Keep it for the late source check.
+                Some(
+                    self.run_live_with_file(run, Some(Path::new(tokens[2])))
+                        .map_err(at)?,
+                )
             }
             VerbArea::Live => Some(self.live_command(tokens).map_err(at)?),
             VerbArea::Viewport => Some(self.viewport_verb(line).map_err(at)?),
