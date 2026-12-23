@@ -745,6 +745,13 @@ impl DesktopStudioApp {
         self.workspace.context.selected_uri = Some(summary.svg_uri.clone());
         let _ = write_scratch_text(&format!("{}_print.svg", summary.name), &map.svg_text);
         let _ = write_scratch_bytes(&format!("{}_print.png", summary.name), &map.png_bytes);
+        if let Err(err) = self.sync_remembered_geo_terrain_doc() {
+            self.mode_status = format!(
+                "REAL GEO {} imported, but could not stage terrain reference for save: {err}",
+                summary.name
+            );
+            return Err(err);
+        }
         self.mode_status = format!(
             "REAL GEO {} ({}x{}, {} ovl, err {:.3}m)",
             summary.name,

@@ -8,3 +8,4 @@ pub(crate) mod level_bundle;
 pub(crate) mod media_delivery;
 pub(crate) mod model_lod;
 pub(crate) mod pbr_layers;
+pub mod sim_case;
