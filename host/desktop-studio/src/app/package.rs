@@ -896,6 +896,27 @@ fn file_stamp(file: &Path) -> Result<Option<FileStamp>, String> {
     }))
 }
 
+/// NTFS can reuse a recently vacated name's creation time on rename. Read
+/// the new time from the same file handle, keeping all other checks intact.
+/// Once rename succeeds the caller must record the move even if querying
+/// the handle fails, so rollback can still account for it.
+fn move_member(from: &Path, to: &Path, expected: &FileStamp) -> io::Result<FileStamp> {
+    #[cfg(windows)]
+    let source = {
+        use std::os::windows::fs::OpenOptionsExt;
+        fs::OpenOptions::new().access_mode(0).open(from)?
+    };
+    fs::rename(from, to)?;
+    #[cfg(windows)]
+    if let Ok(created) = source.metadata().and_then(|m| m.created()) {
+        return Ok(FileStamp {
+            created: Some(created),
+            ..expected.clone()
+        });
+    }
+    Ok(expected.clone())
+}
+
 fn inspect_members(dir: &Path) -> Result<Files, String> {
     check_folders(&dir.join("assets"))?;
     let mut files = Files::new();
@@ -1137,8 +1158,9 @@ impl MemberChange {
                 self.target.display()
             ));
         }
-        fs::rename(&self.staged, &self.target).map_err(|e| io_error(&self.target, e))?;
-        self.installed = Some(new.clone());
+        self.installed = Some(
+            move_member(&self.staged, &self.target, new).map_err(|e| io_error(&self.target, e))?,
+        );
         Ok(())
     }
 
@@ -1215,11 +1237,11 @@ impl<'a> Replacement<'a> {
         name: &str,
         previous: Option<&FileStamp>,
     ) -> Result<&mut MemberChange, String> {
-        let change = MemberChange {
+        let mut change = MemberChange {
             target: self.dir.join(name),
             staged: self.folder.file(NEW_PACKAGE).join(name),
             backup: self.folder.file(OLD_PACKAGE).join(name),
-            previous: previous.cloned(),
+            previous: None,
             installed: None,
         };
         check_folders(change.target.parent().unwrap())?;
@@ -1229,12 +1251,15 @@ impl<'a> Replacement<'a> {
                 change.target.display()
             ));
         }
-        if previous.is_some() {
+        if let Some(old) = previous {
             check_folders(change.backup.parent().unwrap())?;
             if entry(&change.backup)?.is_some() {
                 return Err(format!("backup path occupied: {}", change.backup.display()));
             }
-            fs::rename(&change.target, &change.backup).map_err(|e| io_error(&change.target, e))?;
+            change.previous = Some(
+                move_member(&change.target, &change.backup, old)
+                    .map_err(|e| io_error(&change.target, e))?,
+            );
         }
         self.changes.push(change);
         Ok(self.changes.last_mut().expect("just recorded"))
@@ -1432,6 +1457,40 @@ mod tests {
                 format!("new {name}")
             );
         }
+        drop(folder);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn rollback_tracks_creation_times_at_reused_windows_names() {
+        use std::os::windows::fs::FileTimesExt;
+        use std::time::{Duration, UNIX_EPOCH};
+        let dir = scratch("package-windows-times");
+        let out = dir.join("game");
+        let folder = StagingDir::create(dir.join("stage")).unwrap();
+        let new = folder.file(NEW_PACKAGE);
+        let name = "assets/level.bslevel";
+        for (root, bytes, seconds) in [(&out, "old", 1_700_000_000), (&new, "new", 1_710_000_000)] {
+            fs::create_dir_all(root.join("assets")).unwrap();
+            let mut file = fs::File::create_new(root.join(name)).unwrap();
+            file.write_all(bytes.as_bytes()).unwrap();
+            file.set_times(
+                fs::FileTimes::new().set_created(UNIX_EPOCH + Duration::from_secs(seconds)),
+            )
+            .unwrap();
+        }
+        let previous = inspect_members(&out).unwrap();
+        let staged = inspect_members(&new).unwrap();
+        assert_ne!(previous[name].created, staged[name].created);
+        let mut change = Replacement::begin(&folder, &out, &previous, &staged).unwrap();
+        let member = change.backup(name, previous.get(name)).unwrap();
+        member.install(&staged[name]).unwrap();
+        assert_eq!(member.previous, file_stamp(&member.backup).unwrap());
+        assert_eq!(member.installed, file_stamp(&member.target).unwrap());
+        assert_eq!(change.rollback(), Vec::<String>::new());
+        assert_eq!(fs::read(out.join(name)).unwrap(), b"old");
+        assert_eq!(fs::read(new.join(name)).unwrap(), b"new");
         drop(folder);
         fs::remove_dir_all(dir).unwrap();
     }
