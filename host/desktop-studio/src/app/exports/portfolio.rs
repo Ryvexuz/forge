@@ -1,39 +1,37 @@
-use std::path::Path;
+use std::{fs, path::Path};
+
+use crate::background_actions::StagingDir;
+use crate::bridge_support::{self, PublishFailure};
 
 use crate::app::package::StudioCliInputs;
 use crate::studio_shell::StudioId;
 use crate::{DesktopStudioApp, capability_pipeline};
 
-/// Exports end-user studio deliverables across `4.5-cad`, `4.6-media`, `4.7-audio`, `4.10-eda`, and `4.11-geo`.
+/// Generates the twelve-file sample bundle using Studio defaults and demo paint.
 pub fn export_deliverables_bundle(out_dir: &Path) -> Result<String, String> {
     export_deliverables_bundle_with_session(out_dir, None)
 }
 
-/// Exports the deliverables of a saved project. Without a session the bundle
-/// uses the built-in demo canvas.
+/// Builds a sample bundle from the saved interactive controls when supplied.
+/// The generated hero, grid board and pattern have their own sources, independent
+/// of imported meshes, authored PCB documents and recorded DAW tracks.
 pub fn export_deliverables_bundle_with_session(
     out_dir: &Path,
     session: Option<&Path>,
 ) -> Result<String, String> {
+    let out_dir = bridge_support::validate_output_dir(out_dir).map_err(|e| e.to_string())?;
     let mut app = DesktopStudioApp::new();
     app.load_cli_inputs(StudioCliInputs {
         session,
         ..Default::default()
     })?;
 
-    let dcc_dir = out_dir.join("4.3-dcc");
-    let img_dir = out_dir.join("4.4-image");
-    let cad_dir = out_dir.join("4.5-cad");
-    let media_dir = out_dir.join("4.6-media");
-    let audio_dir = out_dir.join("4.7-audio");
-    let eda_dir = out_dir.join("4.10-eda");
-    let geo_dir = out_dir.join("4.11-geo");
-    for d in [
-        &dcc_dir, &img_dir, &cad_dir, &media_dir, &audio_dir, &eda_dir, &geo_dir,
-    ] {
-        std::fs::create_dir_all(d)
-            .map_err(|e| format!("failed to create deliverables dir {}: {e}", d.display()))?;
-    }
+    // Only the GLB and movie producers require paths. Keep those private
+    // until all twelve results have been generated and checked.
+    let scratch = StagingDir::create(StagingDir::path_beside(
+        &std::env::temp_dir().join("bundle"),
+        "deliverables",
+    ))?;
 
     // 4.4 Image/Texture: painted hero albedo PNG (authored first so 4.3 GLB embeds it).
     // A saved project exports its own canvas, never the demo strokes.
@@ -50,11 +48,12 @@ pub fn export_deliverables_bundle_with_session(
         .interactive
         .paint
         .export_png_and_publish(&mut app.workspace.context.doc.db)?;
-    std::fs::write(img_dir.join("hero_albedo.png"), &png_bytes).map_err(|e| e.to_string())?;
 
     // 4.3 DCC: stylized hero character rig binary glTF 2.0 with embedded painted albedo
     app.select_studio(StudioId::Dcc);
-    let glb_len = app.export_dcc_hero_glb(&dcc_dir.join("hero_character.glb"))?;
+    let glb_path = scratch.file("hero_character.glb");
+    let glb_len = app.export_dcc_hero_glb(&glb_path)?;
+    let glb = read_output(&glb_path, glb_len)?;
 
     // 4.5 CAD: real brep-kernel STEP AP214 + binary STL + cam RS-274 G-code (+ backplot verification)
     app.select_studio(StudioId::Cad);
@@ -67,12 +66,6 @@ pub fn export_deliverables_bundle_with_session(
     let step_txt = &cad_cam.cad.step_text;
     let stl_bytes = &cad_cam.stl_bytes;
     let nc_txt = &cad_cam.gcode_text;
-    let step_path = cad_dir.join(format!("{part_id}.step"));
-    let stl_path = cad_dir.join(format!("{part_id}.stl"));
-    let nc_path = cad_dir.join(format!("{part_id}.nc"));
-    std::fs::write(&step_path, step_txt.as_bytes()).map_err(|e| e.to_string())?;
-    std::fs::write(&stl_path, stl_bytes).map_err(|e| e.to_string())?;
-    std::fs::write(&nc_path, nc_txt.as_bytes()).map_err(|e| e.to_string())?;
 
     // 4.7 Audio: real audio-dsp multi-node MixerGraph stereo WAV soundtrack
     app.select_studio(StudioId::Audio);
@@ -81,8 +74,13 @@ pub fn export_deliverables_bundle_with_session(
         &mut app.workspace.context.doc.db,
     )?;
     let wav_bytes = &audio_res.wav_bytes;
-    let wav_path = audio_dir.join("track_01_master.wav");
-    std::fs::write(&wav_path, wav_bytes).map_err(|e| e.to_string())?;
+    let bpm = app
+        .workspace
+        .interactive
+        .audio
+        .bpm
+        .clamp(40.0, 240.0)
+        .round();
 
     // 4.6 Media: EDL + real muxed H.264/AAC MP4
     app.select_studio(StudioId::Media);
@@ -91,9 +89,9 @@ pub fn export_deliverables_bundle_with_session(
         .interactive
         .media
         .export_edl_and_publish(&mut app.workspace.context.doc)?;
-    std::fs::write(media_dir.join("master.edl"), edl_txt.as_bytes()).map_err(|e| e.to_string())?;
-    let mp4_path = media_dir.join("reel_master.mp4");
+    let mp4_path = scratch.file("reel_master.mp4");
     let mp4_len = app.export_media_mp4(&mp4_path, 30)?;
+    let mp4 = read_output(&mp4_path, mp4_len)?;
 
     // 4.10 EDA: real eda-pcb DRC + RS-274X Gerber + Excellon drill
     app.select_studio(StudioId::Eda);
@@ -101,10 +99,6 @@ pub fn export_deliverables_bundle_with_session(
         &mut app.workspace.interactive.eda,
         &mut app.workspace.context.doc,
     )?;
-    std::fs::write(eda_dir.join("ctrl_board.gbr"), gbr_txt.as_bytes())
-        .map_err(|e| e.to_string())?;
-    std::fs::write(eda_dir.join("ctrl_board.drl"), drl_txt.as_bytes())
-        .map_err(|e| e.to_string())?;
 
     // 4.11 Geo: real gis-core DemGrid + WGS84/UTM provenance + contour SVG + BSLEVEL heightfield
     app.select_studio(StudioId::Geo);
@@ -114,17 +108,41 @@ pub fn export_deliverables_bundle_with_session(
     )?;
     let level = &geo_res.level;
     let svg_txt = &geo_res.svg_text;
-    std::fs::write(
-        geo_dir.join(format!("{}_map.svg", level.name)),
-        svg_txt.as_bytes(),
-    )
-    .map_err(|e| e.to_string())?;
-    level
-        .save_to_path(&geo_dir.join("geo_terrain.bslevel"))
-        .map_err(|e| e.to_string())?;
-
+    let level_text = level.to_text().map_err(|e| e.to_string())?;
     app.verify_invariants()?;
-    Ok(format!(
+
+    let step = format!("4.5-cad/{part_id}.step");
+    let stl = format!("4.5-cad/{part_id}.stl");
+    let nc = format!("4.5-cad/{part_id}.nc");
+    let map = format!("4.11-geo/{}_map.svg", level.name);
+    let files = [
+        ("4.3-dcc/hero_character.glb", glb.as_slice()),
+        ("4.4-image/hero_albedo.png", png_bytes.as_slice()),
+        (&step, step_txt.as_bytes()),
+        (&stl, stl_bytes.as_slice()),
+        (&nc, nc_txt.as_bytes()),
+        ("4.6-media/master.edl", edl_txt.as_bytes()),
+        ("4.6-media/reel_master.mp4", mp4.as_slice()),
+        ("4.7-audio/track_01_master.wav", wav_bytes.as_slice()),
+        ("4.10-eda/ctrl_board.gbr", gbr_txt.as_bytes()),
+        ("4.10-eda/ctrl_board.drl", drl_txt.as_bytes()),
+        (&map, svg_txt.as_bytes()),
+        ("4.11-geo/geo_terrain.bslevel", level_text.as_bytes()),
+    ];
+    // This headless app is private to the export and has no external DB to
+    // adopt. Preserve the committed outcome if staging cleanup fails.
+    let publication = bridge_support::publish_staged_dir_with_commit(&out_dir, &files, |_| {})
+        .map_err(|failure| match failure {
+            PublishFailure::Rejected(error)
+            | PublishFailure::Restored(error)
+            | PublishFailure::Retained { error, .. } => error.to_string(),
+        })?;
+    let source = if session.is_some() {
+        "session controls"
+    } else {
+        "demo controls"
+    };
+    let mut report = format!(
         "deliverables: glb={}B png={}B step={}B stl={}B nc={}B cam_cuts={} cam_gouges={} wav={}B dsp_nodes={} edl={}B mp4={}B gbr={}B drl={}B svg={}B utm_zone={} core_copies={}",
         glb_len,
         png_bytes.len(),
@@ -142,5 +160,25 @@ pub fn export_deliverables_bundle_with_session(
         svg_txt.len(),
         geo_res.utm_zone,
         app.workspace.context.core_copies
-    ))
+    );
+    report.push_str(&format!(
+        "\n12-file sample bundle from {source}. PNG uses the paint canvas. GLB embeds it on a generated hero. \
+         STEP, STL and NC use CAD preset {part_id}. WAV uses the four-beat pattern at {bpm} BPM. \
+         EDL uses the clip list. MP4 records a 30-frame viewport preview with pattern audio. \
+         Gerber and drill use the grid board. SVG and BSLEVEL use Geo preset {}. \
+         Imported meshes, DAW takes and authored PCB documents remain separate.",
+        level.name
+    ));
+    if let Some(warning) = publication.cleanup_warning {
+        report.push_str(&format!("\nCleanup warning. {warning}"));
+    }
+    Ok(report)
+}
+
+fn read_output(path: &Path, expected: usize) -> Result<Vec<u8>, String> {
+    let bytes = fs::read(path).map_err(|error| format!("read {}: {error}", path.display()))?;
+    if bytes.is_empty() || bytes.len() != expected {
+        return Err(format!("incomplete sample output {}", path.display()));
+    }
+    Ok(bytes)
 }
