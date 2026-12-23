@@ -9,7 +9,7 @@ use crate::DesktopStudioApp;
 use crate::bridge_jobs::BridgeJobContext;
 use crate::daw_mixdown_bridge::{self, DawMixdownSpec};
 use crate::iw6_script::parse_f64;
-use crate::live_adapters::daw_mixdown::{LiveMixdownOptions, live_mixdown_spec};
+use crate::live_adapters::daw_mixdown::{LiveMixdownOptions, MixdownPlan};
 
 pub(super) fn prepare_daw_mixdown(
     app: &DesktopStudioApp,
@@ -24,11 +24,30 @@ pub(super) fn prepare_daw_mixdown(
     if let Some(target) = target_lufs {
         options.target_lufs = parse_f64(target, "target_lufs")?;
     }
-    let live = live_mixdown_spec(song, &options).map_err(|e| e.to_string())?;
+    let plan = MixdownPlan::capture(song, &options).map_err(|e| e.to_string())?;
+    let project = song.project_snapshot();
     Ok(LiveRun {
         area: "daw",
         name,
-        bridge: Box::new(move |ctx, dir, db| run_daw_mixdown(ctx, &live.spec, dir, db)),
+        bridge: Box::new(move |ctx, dir, db| {
+            ctx.live_step(0.01, "preparing DAW render")?;
+            // Check cancellation on every plugin block, but only lock and
+            // update the progress display when work advances.
+            let mut previous = None;
+            let live = plan
+                .render(&project, |progress, phase| {
+                    if previous != Some(progress) {
+                        ctx.live_step(progress, phase)?;
+                        previous = Some(progress);
+                    } else if ctx.is_cancelled() {
+                        return Err("cancelled".into());
+                    }
+                    Ok(())
+                })
+                .map_err(|e| e.to_string())?;
+            drop(project);
+            run_daw_mixdown(ctx, &live.spec, dir, db)
+        }),
     })
 }
 
@@ -38,9 +57,11 @@ fn run_daw_mixdown(
     dir: &Path,
     db: &mut AssetDb,
 ) -> Result<LiveOutput, String> {
-    ctx.live_step(0.1, "mixing stems and master audio")?;
-    let out =
-        daw_mixdown_bridge::run_daw_mixdown_bridge(spec, dir, db).map_err(|e| e.to_string())?;
+    let out = daw_mixdown_bridge::run_with_progress(spec, dir, db, |done, phase| {
+        ctx.live_step(0.4 + 0.39 * done, phase)
+            .map_err(daw_mixdown_bridge::DawMixdownError::DawSession)
+    })
+    .map_err(|e| e.to_string())?;
     ctx.live_step(0.8, "collecting mixdown files")?;
     let uri = |role: &str| out.artifact(role).map_or("", |a| a.uri.as_str());
     let loudness = &out.master_loudness;

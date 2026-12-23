@@ -2105,6 +2105,18 @@ pub fn run_daw_mixdown_bridge(
     out_dir: &Path,
     db: &mut AssetDb,
 ) -> Result<DawMixdownReport, DawMixdownError> {
+    run_with_progress(spec, out_dir, db, |_, _| Ok(()))
+}
+
+/// Same bridge with cooperative cancellation at safe boundaries. The final
+/// file transaction completes or rolls back as a unit once started.
+pub(crate) fn run_with_progress(
+    spec: &DawMixdownSpec,
+    out_dir: &Path,
+    db: &mut AssetDb,
+    mut progress: impl FnMut(f32, &'static str) -> BridgeResult<()>,
+) -> BridgeResult<DawMixdownReport> {
+    progress(0.0, "checking mixdown inputs")?;
     spec.validate()?;
     let out_dir = validate_out_dir(out_dir)?;
     let spf = spec
@@ -2114,14 +2126,21 @@ pub fn run_daw_mixdown_bridge(
     // 1. Synthesize and DSP-process each stem via `daw` + `audio_dsp`, bounce stem WAVs.
     let mut rendered = Vec::with_capacity(spec.stems.len());
     for (idx, stem) in spec.stems.iter().enumerate() {
+        progress(
+            0.5 * idx as f32 / spec.stems.len() as f32,
+            "encoding mixdown stems",
+        )?;
         rendered.push(render_stem(spec, idx, stem, spf)?);
     }
 
     // 2. Align all stems on an `nle::NleTimeline` and verify timeline integrity.
+    progress(0.5, "aligning mixdown stems")?;
     let aligned = assemble_nle_timeline(spec)?;
 
     // 3. Sum aligned stems through `nle::AudioMixer`, normalize/limit, bounce master WAV.
+    progress(0.55, "mixing and mastering audio")?;
     let master = mix_and_master(spec, &aligned, &rendered, spf)?;
+    progress(0.8, "checking master and stem outputs")?;
 
     let duration_tc = Timecode::from_frame_index(spec.program_frames, aligned.rate)
         .map_err(|e| DawMixdownError::Timeline(e.to_string()))?
@@ -2234,7 +2253,11 @@ pub fn run_daw_mixdown_bridge(
     let mut role_to_id: BTreeMap<String, AssetId> = BTreeMap::new();
     let mut artifacts = Vec::with_capacity(pending.len());
 
-    for entry in &pending {
+    for (i, entry) in pending.iter().enumerate() {
+        progress(
+            0.85 + 0.1 * i as f32 / pending.len() as f32,
+            "staging mixdown records",
+        )?;
         let sha256 = sha256_hex(&entry.bytes);
         let uri = format!("{prefix}/{}", entry.file);
         let format_ext = entry.file.rsplit('.').next().unwrap_or("").to_string();
@@ -2291,6 +2314,7 @@ pub fn run_daw_mixdown_bridge(
         .iter()
         .map(|e| (e.file.as_str(), e.bytes.as_slice()))
         .collect();
+    progress(0.98, "writing mixdown files")?;
     write_artifacts_atomically(&out_dir, &job_dir, &spec.name, &files)?;
     *db = staged;
 

@@ -61,6 +61,7 @@ impl Insert {
         state: &[u8],
         start: usize,
         src: &mut [[f64; 2]],
+        checkpoint: &mut dyn FnMut() -> Result<()>,
     ) -> Result<()> {
         self.check(&p)?;
         p.flush_params().map_err(|e| e.to_string())?;
@@ -70,6 +71,7 @@ impl Insert {
             .map_err(|e| e.to_string())?;
         let mut events = self.events.iter().peekable();
         for (index, frames) in src.chunks_mut(BLOCK).enumerate() {
+            checkpoint()?;
             let first = start + index * BLOCK;
             let mut changes = vec![];
             while let Some(ev) = events.peek() {
