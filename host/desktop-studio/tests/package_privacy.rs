@@ -486,3 +486,56 @@ fn background_package_omits_a_hidden_glb_but_keeps_it_in_the_project() {
             .is_some()
     );
 }
+
+#[test]
+fn first_painted_export_validates_its_staged_binding_and_only_publishes_on_success() {
+    let dir = Folder::new();
+    let out = dir.0.join("painted");
+    let mut app = DesktopStudioApp::new_cpu_preview();
+    let paint = &mut app.workspace.interactive.paint;
+    let original = paint.pixels.clone();
+    paint.begin_stroke();
+    paint.paint_dab(0.25, 0.75);
+    let expected = paint.pixels.clone();
+    assert_ne!(expected, original);
+    let source = "textures://hero/painted_albedo.png";
+    let db = &app.workspace.context.doc.db;
+    assert!(db.get_by_uri(source).is_none());
+    let before: Vec<_> = db.records().cloned().collect();
+    let missing = dir.0.join("missing-player");
+    let error = app
+        .export_portable_game_package(&out, Some(&missing))
+        .unwrap_err();
+    assert!(
+        error.contains("explicit game executable not found"),
+        "{error}"
+    );
+    assert!(!out.exists());
+    assert_eq!(
+        app.workspace
+            .context
+            .doc
+            .db
+            .records()
+            .cloned()
+            .collect::<Vec<_>>(),
+        before
+    );
+    assert_eq!(app.workspace.interactive.paint.pixels, expected);
+
+    app.export_portable_game_package(&out, Some(player()))
+        .unwrap();
+    verify_portable_game_package(&out).unwrap();
+    let saved = app.workspace.context.doc.db.get_by_uri(source).unwrap();
+    assert_eq!(saved.payload.as_slice(), expected.as_flattened());
+    let png = fs::read(out.join("assets/hero_albedo.png")).unwrap();
+    let image = vector2d::png::decode_png(&png, 4096).unwrap();
+    assert_eq!((image.width, image.height), (64, 64));
+    for (i, pixel) in expected.iter().enumerate() {
+        assert_eq!(image.pixel(i as u32 % 64, i as u32 / 64), *pixel);
+    }
+    let text = fs::read_to_string(out.join("assets/session.bssession")).unwrap();
+    let package = StudioSessionData::from_text(&text).unwrap();
+    assert!(package.is_settings_only());
+    assert_eq!(package.studio_docs().count(), 0);
+}

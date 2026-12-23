@@ -170,7 +170,11 @@ impl DesktopStudioApp {
     /// scalar sound and material controls. The player uses the rendered WAV,
     /// PNG and mesh. Start with v1 defaults so CAD, Geo, playhead and pattern
     /// editor state stay private, as do all project documents and graph sources.
-    fn capture_game_session(&self) -> Result<StudioSessionData, String> {
+    fn capture_game_session(
+        &self,
+        paint: &TexturePaintCanvas,
+        db: &AssetDb,
+    ) -> Result<StudioSessionData, String> {
         let mut settings =
             StudioSessionData::from_text_in(session::SESSION_HEADER, Path::new("."))?;
         settings.active_studio_idx = STUDIO_ORDER
@@ -183,12 +187,12 @@ impl DesktopStudioApp {
         settings.audio_fx = self.workspace.interactive.audio.master_fx;
         settings.nodegraph_blend = self.proc_graph.blend_factor();
         settings.nodegraph_solid = self.proc_graph.solid_luma();
-        // Keep the existing validation of linked groups and unapplied edits.
-        // The editable material it produces must never enter PackageInputs.
+        // A first export can bind the painted source in the candidate DB only.
+        // Validate that exact pair without packaging any editable material.
         settings.clone().attach_material(
             &self.proc_graph,
-            &self.workspace.interactive.paint,
-            &self.workspace.context.doc.db,
+            paint,
+            db,
             &self.material_library_dir(),
         )?;
         Ok(settings)
@@ -250,7 +254,7 @@ impl DesktopStudioApp {
             is_demo_fallback,
             level,
             hero,
-            session: self.capture_game_session()?,
+            session: self.capture_game_session(&paint, &db)?,
             paint,
             audio: self.workspace.interactive.audio.clone(),
             cli_level: self.cli_level_input.clone(),
