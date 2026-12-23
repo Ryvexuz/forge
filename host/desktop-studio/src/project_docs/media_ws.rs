@@ -5,6 +5,10 @@
 //!   (`workspace.interactive.media`), including `next_clip_id` continuity.
 //! - Multi-track driver timeline (`timeline_view.timeline`, zoom, and scroll)
 //!   via `timeline::format`.
+//! - Files that clips are bound to (`crate::media_import`). The block is written
+//!   only when there are any, so projects without footage are unchanged and
+//!   older projects open as before. A missing file does not stop a project
+//!   from opening.
 //! - Open streaming NLE [`crate::media_workspace::MediaWorkspace`] state
 //!   (output config, lift/gamma/gain grade, display transform / LUT, and
 //!   motion-graphics title overlay with embedded font faces).
@@ -13,7 +17,7 @@
 //! validation and zero mutation of [`crate::DesktopStudioApp`]; [`install`] is
 //! infallible.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
 use color::{
@@ -41,6 +45,7 @@ use vector2d::{
 
 use crate::{
     DesktopStudioApp,
+    media_import::{self, Footage, MAX_PATH_BYTES, MAX_SOURCE_IN_SEC},
     media_workspace::{LiveMedia, LiveMediaSnapshot, MediaWorkspace, MediaWorkspaceConfig},
     studio_shell::{MediaClip, MediaStudioState},
 };
@@ -88,6 +93,7 @@ pub struct PreparedMediaWs {
     timeline: Timeline,
     timeline_zoom: u64,
     timeline_scroll: Time,
+    footage: media_import::State,
     live_workspace: Option<Box<LiveMedia>>,
 }
 
@@ -106,6 +112,9 @@ pub fn is_authored(app: &DesktopStudioApp) -> bool {
         || media.selected_clip_idx != default.selected_clip_idx
         || media.timeline_len_sec.to_bits() != default.timeline_len_sec.to_bits()
     {
+        return true;
+    }
+    if !app.media_import.bindings(&media.clips).is_empty() {
         return true;
     }
     app.timeline_view.zoom() != DEFAULT_TIMELINE_ZOOM
@@ -169,6 +178,14 @@ pub fn dirty_digest(app: &DesktopStudioApp) -> Result<Option<[u8; 32]>, String> 
     hash_u64(&mut h, timeline_zoom);
     hash_i64(&mut h, timeline_scroll);
     hash_timeline(&mut h, &app.timeline_view.timeline);
+
+    let bound = app.media_import.bindings(&media.clips);
+    hash_u64(&mut h, bound.len() as u64);
+    for (id, footage) in &bound {
+        hash_u32(&mut h, *id);
+        hash_f64(&mut h, footage.source_in_sec);
+        hash_str(&mut h, media_import::storable_path(&footage.path)?);
+    }
 
     if let Some(ws) = app.media_workspace() {
         hash_u8(&mut h, 1);
@@ -260,11 +277,12 @@ pub fn prepare(payload: &str) -> Result<PreparedMediaWs, String> {
 
     let media = build_media_studio_state(clips, selected_clip_idx, playhead_sec, timeline_len_sec);
 
+    let bound = parse_footage(&mut cursor, &seen_ids)?;
     let has_live = parse_bool_flag(take_kv(&mut cursor, "live_workspace=")?, "live_workspace")?;
     let live_workspace = if has_live {
         let snapshot = parse_live_workspace(&mut cursor)?;
         validate_live_audio_budget(&media, snapshot.config)?;
-        let live = LiveMedia::restore(&media, snapshot)?;
+        let live = LiveMedia::restore(&media, snapshot, &bound)?;
         Some(Box::new(live))
     } else {
         None
@@ -279,6 +297,7 @@ pub fn prepare(payload: &str) -> Result<PreparedMediaWs, String> {
     }
 
     Ok(PreparedMediaWs {
+        footage: media_import::State::restored(&media.clips, bound),
         media,
         timeline,
         timeline_zoom,
@@ -290,6 +309,7 @@ pub fn prepare(payload: &str) -> Result<PreparedMediaWs, String> {
 /// Infallibly installs validated Media Workspace state into `app`.
 pub fn install(app: &mut DesktopStudioApp, prepared: PreparedMediaWs) {
     app.workspace.interactive.media = prepared.media;
+    app.media_import = prepared.footage;
     app.media_workspace = prepared.live_workspace;
     let size = app.timeline_view.size();
     app.timeline_view = TimelineView::new(
@@ -311,6 +331,7 @@ pub fn reset(app: &mut DesktopStudioApp) {
     let mut fresh = MediaStudioState::default();
     fresh.scrub_to(playhead);
     app.workspace.interactive.media = fresh;
+    app.media_import = Default::default();
     app.media_workspace = None;
     let size = app.timeline_view.size();
     app.timeline_view = TimelineView::new(
@@ -887,6 +908,19 @@ fn encode_app(app: &DesktopStudioApp, zero_playhead: bool) -> Result<String, Str
     out.push_str(&timeline_text);
     out.push('\n');
 
+    let bound = app.media_import.bindings(&media.clips);
+    if !bound.is_empty() {
+        let _ = writeln!(out, "footage_count={}", bound.len());
+        for (id, footage) in &bound {
+            let _ = writeln!(
+                out,
+                "footage={id} {} {}",
+                clean_f64(footage.source_in_sec),
+                encode_hex_str(media_import::storable_path(&footage.path)?),
+            );
+        }
+    }
+
     if let Some(live) = app.media_workspace.as_deref() {
         let snapshot = live.snapshot_state();
         validate_live_audio_budget(media, snapshot.config)?;
@@ -1147,6 +1181,46 @@ fn parse_clip(raw: &str) -> Result<MediaClip, String> {
     };
     validate_clip(&clip)?;
     Ok(clip)
+}
+
+/// The optional footage block. Paths are not opened here.
+fn parse_footage(
+    cursor: &mut &str,
+    clip_ids: &BTreeSet<u32>,
+) -> Result<BTreeMap<u32, Footage>, String> {
+    let mut bound = BTreeMap::new();
+    if !cursor.starts_with("footage_count=") {
+        return Ok(bound);
+    }
+    let count: usize = parse_kv_line(cursor, "footage_count=")?;
+    if count == 0 || count > clip_ids.len() {
+        return Err("media footage_count out of range".into());
+    }
+    for _ in 0..count {
+        let raw = take_kv(cursor, "footage=")?;
+        let parts: Vec<&str> = raw.split(' ').collect();
+        let [id, source_in, path] = parts[..] else {
+            return Err("malformed media footage record".into());
+        };
+        let id: u32 = id.parse().map_err(|_| "invalid media footage clip id")?;
+        if !clip_ids.contains(&id) {
+            return Err(format!("media footage names unknown clip {id}"));
+        }
+        let source_in_sec = parse_finite_f64(source_in, "footage source_in_sec")?;
+        if !(0.0..=MAX_SOURCE_IN_SEC).contains(&source_in_sec) {
+            return Err("media footage source_in_sec out of range".into());
+        }
+        let path = decode_hex_str(path, MAX_PATH_BYTES, "footage path")?;
+        media_import::storable_path(path.as_ref())?;
+        let footage = Footage {
+            path: path.into(),
+            source_in_sec,
+        };
+        if bound.insert(id, footage).is_some() {
+            return Err(format!("duplicate media footage for clip {id}"));
+        }
+    }
+    Ok(bound)
 }
 
 fn parse_live_workspace(cursor: &mut &str) -> Result<LiveMediaSnapshot, String> {
