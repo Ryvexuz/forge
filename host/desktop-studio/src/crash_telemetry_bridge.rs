@@ -25,6 +25,8 @@ use std::collections::BTreeMap;
 use std::fmt::{self, Write as _};
 use std::path::{Component, Path, PathBuf};
 
+use crate::bridge_support::{is_windows_reserved_name, json_quoted};
+
 use asset_db::{AssetDb, AssetId, AssetKind, sha256_hex};
 use crash_sim_core::injury::{self, HicResult};
 use crash_sim_core::model::{Body, BodyBeam, Group, Material, Node, Plane as BodyPlane, Velocity};
@@ -281,22 +283,6 @@ pub fn validate_name(name: &str) -> BridgeResult<()> {
         return Err(invalid(format!("name {name:?} is a reserved device name")));
     }
     Ok(())
-}
-
-fn is_windows_reserved_name(name: &str) -> bool {
-    let upper = name.to_ascii_uppercase();
-    if matches!(upper.as_str(), "CON" | "PRN" | "AUX" | "NUL") {
-        return true;
-    }
-    for prefix in ["COM", "LPT"] {
-        if let Some(rest) = upper.strip_prefix(prefix)
-            && rest.len() == 1
-            && rest.bytes().all(|b| b.is_ascii_digit())
-        {
-            return true;
-        }
-    }
-    false
 }
 
 fn in_range(what: &str, v: f64, (lo, hi): (f64, f64)) -> BridgeResult<()> {
@@ -1042,26 +1028,6 @@ fn jopt(v: Option<f64>) -> String {
     v.map_or_else(|| "null".to_string(), jnum)
 }
 
-fn json_str(s: &str) -> String {
-    let mut o = String::with_capacity(s.len() + 2);
-    o.push('"');
-    for ch in s.chars() {
-        match ch {
-            '"' => o.push_str("\\\""),
-            '\\' => o.push_str("\\\\"),
-            '\n' => o.push_str("\\n"),
-            '\r' => o.push_str("\\r"),
-            '\t' => o.push_str("\\t"),
-            c if (c as u32) < 0x20 => {
-                let _ = write!(o, "\\u{:04x}", c as u32);
-            }
-            c => o.push(c),
-        }
-    }
-    o.push('"');
-    o
-}
-
 struct ReportInputs<'a> {
     spec: &'a CrashTelemetrySpec,
     substeps: u32,
@@ -1082,10 +1048,14 @@ fn report_json(r: &ReportInputs<'_>) -> String {
     let i = r.injury;
     let e = r.energy;
     let mut o = String::from("{\n");
-    let _ = writeln!(o, "  \"schema\": {},", json_str(REPORT_SCHEMA));
-    let _ = writeln!(o, "  \"tool\": {},", json_str(BRIDGE_TOOL_NAME));
-    let _ = writeln!(o, "  \"tool_version\": {},", json_str(BRIDGE_TOOL_VERSION));
-    let _ = writeln!(o, "  \"name\": {},", json_str(&s.name));
+    let _ = writeln!(o, "  \"schema\": {},", json_quoted(REPORT_SCHEMA));
+    let _ = writeln!(o, "  \"tool\": {},", json_quoted(BRIDGE_TOOL_NAME));
+    let _ = writeln!(
+        o,
+        "  \"tool_version\": {},",
+        json_quoted(BRIDGE_TOOL_VERSION)
+    );
+    let _ = writeln!(o, "  \"name\": {},", json_quoted(&s.name));
     let _ = writeln!(
         o,
         "  \"spec\": {{\"vehicle_mass_kg\": {}, \"initial_speed_mps\": {}, \"barrier_angle_deg\": {}, \"barrier_gap_m\": {}, \"crush_stiffness_kn_per_m\": {}, \"crush_damping_ratio\": {}, \"dt_s\": {}, \"steps\": {}, \"duration_s\": {}}},",
@@ -1137,7 +1107,7 @@ fn report_json(r: &ReportInputs<'_>) -> String {
         jnum(i.hic36_window_s.1),
         jnum(i.clip_3ms_g),
         jnum(i.asi),
-        json_str(i.asi_class)
+        json_quoted(i.asi_class)
     );
     let _ = writeln!(
         o,
@@ -1165,12 +1135,12 @@ fn report_json(r: &ReportInputs<'_>) -> String {
     let _ = writeln!(
         o,
         "  \"artifacts\": [{{\"role\": \"telemetry\", \"file\": {}, \"bytes\": {}, \"sha256\": {}}}, {{\"role\": \"pulse_plot\", \"file\": {}, \"bytes\": {}, \"sha256\": {}}}]",
-        json_str(TELEMETRY_FILE),
+        json_quoted(TELEMETRY_FILE),
         r.telemetry.1,
-        json_str(r.telemetry.0),
-        json_str(PLOT_FILE),
+        json_quoted(r.telemetry.0),
+        json_quoted(PLOT_FILE),
         r.plot.1,
-        json_str(r.plot.0)
+        json_quoted(r.plot.0)
     );
     o.push_str("}\n");
     o

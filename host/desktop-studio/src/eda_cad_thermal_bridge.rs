@@ -30,13 +30,14 @@
 //! Nothing is written or published unless every stage succeeded, and the
 //! same spec always produces byte-identical artifacts.
 //!
-//! This module only uses public workspace APIs so it can be compiled
-//! standalone (zero `crate::` imports).
+//! Uses `crate::bridge_support` for shared JSON string quoting.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::f64::consts::TAU;
 use std::fmt::{self, Write as _};
 use std::path::{Path, PathBuf};
+
+use crate::bridge_support::json_quoted;
 
 use asset_db::{AssetDb, AssetId, AssetKind, sha256_hex};
 use eda_pcb::trace_ampacity::{self, Layer as AmpLayer, Trace as AmpTrace};
@@ -2202,26 +2203,6 @@ fn jnum(v: f64) -> String {
     }
 }
 
-fn json_str(s: &str) -> String {
-    let mut o = String::with_capacity(s.len() + 2);
-    o.push('"');
-    for ch in s.chars() {
-        match ch {
-            '"' => o.push_str("\\\""),
-            '\\' => o.push_str("\\\\"),
-            '\n' => o.push_str("\\n"),
-            '\r' => o.push_str("\\r"),
-            '\t' => o.push_str("\\t"),
-            c if (c as u32) < 0x20 => {
-                let _ = write!(o, "\\u{:04x}", c as u32);
-            }
-            c => o.push(c),
-        }
-    }
-    o.push('"');
-    o
-}
-
 fn layer_id(l: Layer) -> &'static str {
     match l {
         Layer::TopCopper => "top",
@@ -2248,7 +2229,7 @@ pub fn drc_kind_id(k: DrcViolationKind) -> &'static str {
 
 fn board_json(spec: &EdaThermalBridgeSpec, board: &PcbBoard) -> String {
     let mut o = String::from("{\n  \"schema\": \"forge.eda_thermal_board.v1\",\n");
-    let _ = writeln!(o, "  \"name\": {},", json_str(&spec.name));
+    let _ = writeln!(o, "  \"name\": {},", json_quoted(&spec.name));
     let _ = writeln!(
         o,
         "  \"outline_mm\": {{\"width\": {}, \"height\": {}, \"thickness\": {}}},",
@@ -2288,7 +2269,7 @@ fn board_json(spec: &EdaThermalBridgeSpec, board: &PcbBoard) -> String {
                 jnum(k.max_x_mm),
                 jnum(k.max_y_mm),
                 k.layer
-                    .map_or("\"both\"".to_string(), |l| json_str(layer_id(l)))
+                    .map_or("\"both\"".to_string(), |l| json_quoted(layer_id(l)))
             )
         })
         .collect();
@@ -2300,12 +2281,12 @@ fn board_json(spec: &EdaThermalBridgeSpec, board: &PcbBoard) -> String {
             let r = c.body_rect_mm();
             format!(
                 "{{\"refdes\": {}, \"footprint\": {}, \"x\": {}, \"y\": {}, \"rotation_deg\": {}, \"side\": {}, \"body\": [{}, {}, {}, {}], \"height\": {}, \"power_w\": {}, \"pads\": {}}}",
-                json_str(&c.refdes),
-                json_str(&footprint_name(c)),
+                json_quoted(&c.refdes),
+                json_quoted(&footprint_name(c)),
                 jnum(c.x_mm),
                 jnum(c.y_mm),
                 jnum(c.rotation_deg),
-                json_str(layer_id(c.side)),
+                json_quoted(layer_id(c.side)),
                 jnum(r[0]),
                 jnum(r[1]),
                 jnum(r[2]),
@@ -2324,11 +2305,11 @@ fn board_json(spec: &EdaThermalBridgeSpec, board: &PcbBoard) -> String {
             let pins: Vec<String> = n
                 .pins
                 .iter()
-                .map(|(r, p)| json_str(&format!("{r}.{p}")))
+                .map(|(r, p)| json_quoted(&format!("{r}.{p}")))
                 .collect();
             format!(
                 "{{\"name\": {}, \"current_a\": {}, \"pins\": [{}]}}",
-                json_str(&n.name),
+                json_quoted(&n.name),
                 jnum(n.current_a),
                 pins.join(", ")
             )
@@ -2342,7 +2323,7 @@ fn board_json(spec: &EdaThermalBridgeSpec, board: &PcbBoard) -> String {
             format!(
                 "{{\"net\": {}, \"layer\": {}, \"start\": [{}, {}], \"end\": [{}, {}], \"width\": {}}}",
                 t.net_id.0,
-                json_str(layer_id(t.layer)),
+                json_quoted(layer_id(t.layer)),
                 jnum(t.start[0]),
                 jnum(t.start[1]),
                 jnum(t.end[0]),
@@ -2365,7 +2346,7 @@ fn drc_json(
     mesh: &MeshSummary,
 ) -> String {
     let mut o = String::from("{\n  \"schema\": \"forge.eda_thermal_checks.v1\",\n");
-    let _ = writeln!(o, "  \"name\": {},", json_str(&spec.name));
+    let _ = writeln!(o, "  \"name\": {},", json_quoted(&spec.name));
     let _ = writeln!(
         o,
         "  \"rules\": {{\"min_clearance_mm\": {}, \"min_trace_width_mm\": {}, \"copper_oz\": {}, \"max_trace_rise_c\": {}}},",
@@ -2380,13 +2361,13 @@ fn drc_json(
         .map(|v| {
             format!(
                 "{{\"kind\": {}, \"layer\": {}, \"at\": [{}, {}], \"measured_mm\": {}, \"required_mm\": {}, \"detail\": {}}}",
-                json_str(drc_kind_id(v.kind)),
-                v.layer.map_or("null".to_string(), |l| json_str(layer_id(l))),
+                json_quoted(drc_kind_id(v.kind)),
+                v.layer.map_or("null".to_string(), |l| json_quoted(layer_id(l))),
                 jnum(v.location_mm[0]),
                 jnum(v.location_mm[1]),
                 jnum(v.measured_mm),
                 jnum(v.required_mm),
-                json_str(&v.detail)
+                json_quoted(&v.detail)
             )
         })
         .collect();
@@ -2404,8 +2385,8 @@ fn drc_json(
             format!(
                 "{{\"segment\": {}, \"net\": {}, \"layer\": {}, \"width_mm\": {}, \"length_mm\": {}, \"current_a\": {}, \"required_width_mm\": {}, \"max_current_a\": {}, \"resistance_ohm\": {}, \"voltage_drop_v\": {}, \"joule_w\": {}, \"within_rating\": {}}}",
                 a.segment_index,
-                json_str(&a.net),
-                json_str(layer_id(a.layer)),
+                json_quoted(&a.net),
+                json_quoted(layer_id(a.layer)),
                 jnum(a.width_mm),
                 jnum(a.length_mm),
                 jnum(a.current_a),
@@ -2425,7 +2406,7 @@ fn drc_json(
             format!(
                 "{{\"segment\": {}, \"net\": {}, \"width_mm\": {}, \"required_width_mm\": {}}}",
                 v.segment_index,
-                json_str(&v.net),
+                json_quoted(&v.net),
                 jnum(v.width_mm),
                 jnum(v.required_width_mm)
             )
@@ -2437,9 +2418,9 @@ fn drc_json(
         .map(|f| {
             format!(
                 "{{\"kind\": {}, \"subject\": {}, \"detail\": {}}}",
-                json_str(f.kind.id()),
-                json_str(&f.subject),
-                json_str(&f.detail)
+                json_quoted(f.kind.id()),
+                json_quoted(&f.subject),
+                json_quoted(&f.detail)
             )
         })
         .collect();
@@ -2450,7 +2431,7 @@ fn drc_json(
         .map(|b| {
             format!(
                 "{{\"name\": {}, \"vertices\": {}, \"triangles\": {}, \"watertight\": {}, \"euler\": {}, \"volume_mm3\": {}}}",
-                json_str(&b.name),
+                json_quoted(&b.name),
                 b.vertices,
                 b.triangles,
                 b.watertight,
@@ -2483,7 +2464,7 @@ fn hotspots_json(
     png: &[u8],
 ) -> String {
     let mut o = String::from("{\n  \"schema\": \"forge.eda_thermal_hotspots.v1\",\n");
-    let _ = writeln!(o, "  \"name\": {},", json_str(&spec.name));
+    let _ = writeln!(o, "  \"name\": {},", json_quoted(&spec.name));
     let th = &spec.thermal;
     let _ = writeln!(
         o,
@@ -2521,7 +2502,7 @@ fn hotspots_json(
         "  \"heatmap\": {{\"width\": {}, \"height\": {}, \"colormap\": \"inferno\", \"png_sha256\": {}}},",
         heatmap.0,
         heatmap.1,
-        json_str(&sha256_hex(png))
+        json_quoted(&sha256_hex(png))
     );
     let _ = writeln!(
         o,
@@ -2534,7 +2515,7 @@ fn hotspots_json(
         .map(|c| {
             format!(
                 "{{\"refdes\": {}, \"power_w\": {}, \"max_temp_c\": {}, \"mean_temp_c\": {}, \"rise_c\": {}, \"over_limit\": {}}}",
-                json_str(&c.refdes),
+                json_quoted(&c.refdes),
                 jnum(c.power_w),
                 jnum(c.max_temp_c),
                 jnum(c.mean_temp_c),
@@ -2567,17 +2548,17 @@ fn hotspots_csv(s: &ThermalSummary) -> String {
 
 fn manifest_json(name: &str, entries: &[(&'static str, String, AssetKind, Vec<u8>)]) -> String {
     let mut o = String::from("{\n  \"schema\": \"forge.eda_thermal_bridge.v1\",\n");
-    let _ = writeln!(o, "  \"name\": {},", json_str(name));
+    let _ = writeln!(o, "  \"name\": {},", json_quoted(name));
     let rows: Vec<String> = entries
         .iter()
         .map(|(role, file, kind, bytes)| {
             format!(
                 "{{\"role\": {}, \"file\": {}, \"kind\": {}, \"bytes\": {}, \"sha256\": {}}}",
-                json_str(role),
-                json_str(file),
-                json_str(kind.as_str()),
+                json_quoted(role),
+                json_quoted(file),
+                json_quoted(kind.as_str()),
                 bytes.len(),
-                json_str(&sha256_hex(bytes))
+                json_quoted(&sha256_hex(bytes))
             )
         })
         .collect();
