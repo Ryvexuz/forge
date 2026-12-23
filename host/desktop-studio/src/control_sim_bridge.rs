@@ -9,8 +9,8 @@
 //! deterministic time-series CSV and JSON telemetry report, and registers all
 //! three artifacts with dependency edges in `asset_db::AssetDb`.
 //!
-//! This module is self-contained (zero `crate::` imports) and registered as a
-//! module in `desktop-studio`.
+//! This module is registered as a module in `desktop-studio` and reuses
+//! `crate::bridge_support::PlotCanvas` for its raster buffer and PNG encoding.
 
 use std::collections::BTreeMap;
 use std::fmt::{self, Write as _};
@@ -27,6 +27,8 @@ use block_sim::metrics::{
     tracking_error_integrals,
 };
 use block_sim::pid_controller::{Pid, PidConfig, PidGains};
+
+use crate::bridge_support::{BridgeSupportError, PlotCanvas};
 
 /// Schema identifier embedded in emitted JSON telemetry reports.
 pub const CONTROL_SIM_SCHEMA: &str = "forge.control_sim_bridge.v1";
@@ -1061,52 +1063,25 @@ fn build_telemetry_json(
 // Deterministic pure-Rust RGBA8 canvas + minimal 5x7 bitmap font
 // ---------------------------------------------------------------------------
 
-struct Canvas {
-    width: usize,
-    height: usize,
-    rgba: Vec<u8>,
-}
+struct Canvas(PlotCanvas);
 
 impl Canvas {
-    fn new(width: u32, height: u32, bg: [u8; 4]) -> Self {
-        let w = width as usize;
-        let h = height as usize;
-        let mut rgba = Vec::with_capacity(w * h * 4);
-        for _ in 0..(w * h) {
-            rgba.extend_from_slice(&bg);
-        }
-        Self {
-            width: w,
-            height: h,
-            rgba,
-        }
+    fn new(width: u32, height: u32, bg: [u8; 4]) -> Result<Self, ControlSimBridgeError> {
+        PlotCanvas::new(width, height, bg)
+            .map(Self)
+            .map_err(|err| ControlSimBridgeError::PngEncode(err.to_string()))
     }
 
     fn set_pixel(&mut self, x: i32, y: i32, color: [u8; 4]) {
-        if x < 0 || y < 0 {
-            return;
-        }
-        let (ux, uy) = (x as usize, y as usize);
-        if ux >= self.width || uy >= self.height {
-            return;
-        }
-        let idx = (uy * self.width + ux) * 4;
-        self.rgba[idx..idx + 4].copy_from_slice(&color);
+        self.0.set_pixel(x, y, color);
     }
 
     fn fill_rect(&mut self, x: i32, y: i32, w: i32, h: i32, color: [u8; 4]) {
-        if w <= 0 || h <= 0 {
-            return;
-        }
-        let x0 = x.max(0);
-        let y0 = y.max(0);
-        let x1 = (x + w).min(self.width as i32);
-        let y1 = (y + h).min(self.height as i32);
-        for py in y0..y1 {
-            for px in x0..x1 {
-                self.set_pixel(px, py, color);
-            }
-        }
+        self.0.fill_rect(x, y, w, h, color);
+    }
+
+    fn draw_line(&mut self, x0: i32, y0: i32, x1: i32, y1: i32, color: [u8; 4]) {
+        self.0.draw_line(x0, y0, x1, y1, color);
     }
 
     fn stroke_rect(&mut self, x: i32, y: i32, w: i32, h: i32, color: [u8; 4]) {
@@ -1129,29 +1104,11 @@ impl Canvas {
         }
     }
 
-    fn draw_line(&mut self, x0: i32, y0: i32, x1: i32, y1: i32, color: [u8; 4]) {
-        let mut x = x0;
-        let mut y = y0;
-        let dx = (x1 - x0).abs();
-        let sx = if x0 < x1 { 1 } else { -1 };
-        let dy = -(y1 - y0).abs();
-        let sy = if y0 < y1 { 1 } else { -1 };
-        let mut err = dx + dy;
-        loop {
-            self.set_pixel(x, y, color);
-            if x == x1 && y == y1 {
-                break;
-            }
-            let e2 = 2 * err;
-            if e2 >= dy {
-                err += dy;
-                x += sx;
-            }
-            if e2 <= dx {
-                err += dx;
-                y += sy;
-            }
-        }
+    fn to_png_bytes(&self) -> Result<Vec<u8>, ControlSimBridgeError> {
+        self.0.to_png_bytes().map_err(|err| match err {
+            BridgeSupportError::Io(msg) => ControlSimBridgeError::PngEncode(msg),
+            other => ControlSimBridgeError::PngEncode(other.to_string()),
+        })
     }
 
     fn draw_polyline(&mut self, pts: &[(i32, i32)], color: [u8; 4], thick: bool) {
@@ -1288,7 +1245,7 @@ fn render_summary_png(
     let red = [248, 113, 113, 255];
     let band_col = [34, 90, 72, 255];
 
-    let mut cv = Canvas::new(PLOT_WIDTH, PLOT_HEIGHT, bg);
+    let mut cv = Canvas::new(PLOT_WIDTH, PLOT_HEIGHT, bg)?;
 
     // Header banner.
     cv.fill_rect(0, 0, PLOT_WIDTH as i32, 42, [22, 27, 38, 255]);
@@ -1554,8 +1511,7 @@ fn render_summary_png(
         1,
     );
 
-    mediaio::export_rgba_png_bytes(PLOT_WIDTH, PLOT_HEIGHT, &cv.rgba)
-        .map_err(ControlSimBridgeError::PngEncode)
+    cv.to_png_bytes()
 }
 
 fn write_files_with_rollback(files: &[(&Path, &[u8])]) -> Result<(), ControlSimBridgeError> {
