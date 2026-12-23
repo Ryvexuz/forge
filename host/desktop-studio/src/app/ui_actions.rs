@@ -96,11 +96,12 @@ impl DesktopStudioApp {
     }
 
     /// Runs one script line for the UI and reports its result in the status.
+    /// A live verb only starts here. Its result arrives in a later frame.
     pub(crate) fn run_command_line(&mut self, line: &str) -> Result<(), String> {
         // Opening a project replaces the app. The command history stays.
         let palette = std::mem::take(&mut self.command_palette);
         self.mode_status.clear();
-        let result = self.run_script_text(line);
+        let result = self.with_background_live_runs(line, |app| app.run_script_text(line));
         self.command_palette = palette;
         let out = result.map_err(|e| {
             e.strip_prefix("script line 1: ")
@@ -121,23 +122,6 @@ impl DesktopStudioApp {
         Ok(())
     }
 
-    /// The live verb for the open document and the arguments Studio can fill in.
-    /// `true` means the verb still needs input only the user has.
-    pub(crate) fn live_document_verb(&self) -> Option<(&'static str, &'static str, bool)> {
-        Some(match self.active_studio {
-            StudioId::Dcc if self.model_visible => ("dcc_live_lod", "model", false),
-            StudioId::Dcc => ("dcc_live_bundle", "level", false),
-            StudioId::ImageTexture if self.showing_game() => ("dcc_live_bundle", "level", false),
-            StudioId::ImageTexture => ("image_live_pbr", "paint", false),
-            StudioId::Audio => ("daw_live_mixdown", "song", false),
-            StudioId::Media => ("media_live_delivery", "timeline", false),
-            StudioId::Geo => ("geo_live_terrain", "terrain ", true),
-            StudioId::Eda => ("eda_live_thermal", "board ", true),
-            StudioId::Cad => ("cad_live_fem", "part ", true),
-            StudioId::SimAnalysis | StudioId::DevSelfHost => return None,
-        })
-    }
-
     fn run_on_document(&mut self) -> Result<(), String> {
         let (verb, args, needs_input) = self
             .live_document_verb()
@@ -152,7 +136,7 @@ impl DesktopStudioApp {
         Ok(())
     }
 
-    fn refresh_jobs_panel(&mut self) -> Result<(), String> {
+    pub(crate) fn refresh_jobs_panel(&mut self) -> Result<(), String> {
         let mut panel = std::mem::take(&mut self.jobs_panel);
         let result = panel.refresh_from_app(self);
         self.jobs_panel = panel;

@@ -562,6 +562,8 @@ impl DesktopStudioApp {
             );
         } else {
             self.jobs_panel.refresh_jobs(&self.bg_pool);
+            // After the job rows, so a job shown as completed has its results in.
+            self.drain_completions();
             let live_verb = self.live_document_verb().map(|(verb, ..)| verb);
             render_jobs_panel(
                 &mut self.framebuffer,
@@ -579,6 +581,7 @@ impl DesktopStudioApp {
             self.frame_index += 1;
             return Ok(self.draw_close_prompt());
         }
+        self.drain_completions();
         self.poll_debug_panel();
         self.poll_dev_cargo();
         self.poll_media_workspace_export();
