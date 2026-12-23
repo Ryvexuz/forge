@@ -16,7 +16,7 @@ use crate::{
     DesktopStudioApp,
     audio_mix::local,
     background_jobs::BackgroundComputePool,
-    media_import::{Footage, FootageError, FootageVideo, load_audio},
+    media_import::{Footage, FootageError, FootageVideo, MediaAccess, ReadError, load_audio},
     studio_shell::{MediaStudioState, StudioId, StudioMode},
     viewport::{StudioFramebuffer, VIEWPORT_RECT, rgb},
 };
@@ -188,12 +188,30 @@ struct Audio {
     offline: Vec<FootageError>,
 }
 
+/// Keep the original bindings with cached pictures and decoded audio. A
+/// cache hit or a worker snapshot must not silently bypass a revoked grant.
+#[derive(Clone, Default)]
+struct References {
+    access: MediaAccess,
+    files: Vec<PathBuf>,
+}
+
+impl References {
+    fn check(&self) -> Result<(), String> {
+        for path in &self.files {
+            self.access.check(path)?;
+        }
+        Ok(())
+    }
+}
+
 /// NLE sequence + compositor grade + display transform + motion title + audio mix.
 pub struct MediaWorkspace<S: FrameSource + Clone + Send + 'static = GeneratedSource> {
     config: MediaWorkspaceConfig,
     edit: NleTimeline,
     source: S,
     preview: StreamingPreview<S>,
+    references: References,
     grade: ColorWheelsGrade,
     display: ColorPipelineSpec,
     graph: CompGraph,
@@ -239,6 +257,7 @@ impl<S: FrameSource + Clone + Send + 'static> MediaWorkspace<S> {
             edit,
             source,
             preview,
+            references: References::default(),
             grade,
             display,
             graph,
@@ -387,6 +406,7 @@ impl<S: FrameSource + Clone + Send + 'static> MediaWorkspace<S> {
     }
 
     pub fn mixer(&self) -> Result<AudioMixer, String> {
+        self.references.check()?;
         if let Some(e) = self.audio.offline.first() {
             return Err(e.to_string());
         }
@@ -395,6 +415,7 @@ impl<S: FrameSource + Clone + Send + 'static> MediaWorkspace<S> {
 
     /// Composite output frame `index`: stream, grade, display transform, title.
     pub fn render_frame(&mut self, index: u64) -> Result<MediaFrame, String> {
+        self.references.check()?;
         if index >= self.frame_count() {
             return Err("frame past the end of the edit".into());
         }
@@ -455,6 +476,7 @@ impl<S: FrameSource + Clone + Send + 'static> MediaWorkspace<S> {
         if let Some(title) = &self.title {
             copy.set_title(title.comp.clone(), title.start_sec)?;
         }
+        copy.references = self.references.clone();
         copy.audio = Audio {
             sources: self.audio.sources.clone(),
             fades: self.audio.fades.clone(),
@@ -527,11 +549,13 @@ impl<S: FrameSource + Clone + Send + 'static> MediaWorkspace<S> {
         mixer: &AudioMixer,
         mut progress: impl FnMut(f32, String) -> Result<(), String>,
     ) -> Result<MediaExportReport, String> {
+        self.references.check()?;
         let staging = staging_dir(target)?;
         let result = self
             .export_into(&staging, frames, mixer, &mut progress)
             .and_then(|mut report| {
                 progress(1.0, "publishing".into())?;
+                self.references.check()?;
                 ensure_absent(target, "export destination appeared during export")?;
                 fs::rename(&staging, target).map_err(err)?;
                 report.dir = target.to_path_buf();
@@ -565,6 +589,7 @@ impl<S: FrameSource + Clone + Send + 'static> MediaWorkspace<S> {
             hashes.push(frame.hash);
         }
         let audio_frames = self.audio_frames(frames).ok_or("audio length overflow")?;
+        self.references.check()?;
         let (wav_bytes, stats) = write_wav_stream(
             &dir.join("mix.wav"),
             self.config.sample_rate,
@@ -791,7 +816,7 @@ pub fn workspace_from_studio(
     media: &MediaStudioState,
     config: MediaWorkspaceConfig,
 ) -> Result<MediaWorkspace, String> {
-    workspace_with_footage(media, config, &BTreeMap::new())
+    workspace_with_footage(media, config, &BTreeMap::new(), &MediaAccess::default())
 }
 
 /// As [`workspace_from_studio`], with the clips in `bound` playing their files.
@@ -801,8 +826,14 @@ pub(crate) fn workspace_with_footage(
     media: &MediaStudioState,
     config: MediaWorkspaceConfig,
     bound: &BTreeMap<u32, Footage>,
+    access: &MediaAccess,
 ) -> Result<MediaWorkspace, String> {
     config.validate()?;
+    let references = References {
+        access: access.clone(),
+        files: bound.values().map(|f| f.path.clone()).collect(),
+    };
+    references.check()?;
     let fps = config.fps;
     let step = config.ticks_per_sec() / u64::from(fps);
     let mut edit = NleTimeline::new(config.ticks_per_sec(), u64::from(fps), 16, 64);
@@ -847,11 +878,16 @@ pub(crate) fn workspace_with_footage(
         if audio {
             let samples = len * per_frame;
             let sound = match footage {
-                Some((path, first)) => load_audio(path, first, fps, samples, config.sample_rate)
-                    .unwrap_or_else(|e| {
-                        offline.push(e);
-                        Arc::from(vec![[0.0; 2]; samples as usize])
-                    }),
+                Some((path, first)) => {
+                    match load_audio(path, first, fps, samples, config.sample_rate, access) {
+                        Ok(sound) => sound,
+                        Err(ReadError::Denied(problem)) => return Err(problem.to_string()),
+                        Err(ReadError::Offline(problem)) => {
+                            offline.push(problem);
+                            Arc::from(vec![[0.0; 2]; samples as usize])
+                        }
+                    }
+                }
                 None => tone(clip.id, samples, config.sample_rate),
             };
             sources.insert(asset, sound);
@@ -862,9 +898,10 @@ pub(crate) fn workspace_with_footage(
             fades.insert(id, (edge, edge));
             gains.insert(id, clip.gain_db.clamp(-96.0, 24.0));
         } else if let Some((path, first)) = footage {
-            source
-                .footage
-                .insert(asset, FootageVideo::new(path.clone(), first, len, fps));
+            source.footage.insert(
+                asset,
+                FootageVideo::new(path.clone(), first, len, fps, access.clone()),
+            );
         } else {
             let (top, bottom) = tint(&clip.name);
             source.insert(
@@ -879,6 +916,7 @@ pub(crate) fn workspace_with_footage(
     }
     let mut ws = MediaWorkspace::new(config, edit, source)?;
     ws.set_audio(sources, fades, gains)?;
+    ws.references = references;
     ws.audio.offline = offline;
     Ok(ws)
 }
@@ -917,8 +955,9 @@ impl LiveMedia {
         media: &MediaStudioState,
         snapshot: LiveMediaSnapshot,
         bound: &BTreeMap<u32, Footage>,
+        access: &MediaAccess,
     ) -> Result<Self, String> {
-        let mut ws = workspace_with_footage(media, snapshot.config, bound)?;
+        let mut ws = workspace_with_footage(media, snapshot.config, bound, access)?;
         ws.set_grade(snapshot.grade)?;
         ws.set_display(snapshot.display)?;
         if let Some((comp, start_sec)) = snapshot.title {
@@ -971,7 +1010,7 @@ impl DesktopStudioApp {
         let media = &self.workspace.interactive.media;
         self.media_import.sync(&media.clips);
         let bound = self.media_import.bindings(&media.clips);
-        let ws = workspace_with_footage(media, config, &bound)?;
+        let ws = workspace_with_footage(media, config, &bound, &self.media_import.access)?;
         self.media_workspace = Some(Box::new(LiveMedia {
             ws,
             clips: media.clips.clone(),
@@ -1027,11 +1066,12 @@ impl DesktopStudioApp {
             return Ok(());
         };
         let bound = self.media_import.bindings(&media.clips);
-        let mut ws = workspace_with_footage(media, live.ws.config(), &bound)?;
+        let mut ws =
+            workspace_with_footage(media, live.ws.config(), &bound, &self.media_import.access)?;
         ws.set_grade(live.ws.grade)?;
         ws.set_display(live.ws.display.clone())?;
-        if let Some(title) = live.ws.title.take() {
-            ws.set_title(title.comp, title.start_sec)?;
+        if let Some(title) = &live.ws.title {
+            ws.set_title(title.comp.clone(), title.start_sec)?;
         }
         live.ws = ws;
         live.clips = media.clips.clone();
@@ -1046,13 +1086,19 @@ impl DesktopStudioApp {
             .media_workspace
             .as_ref()
             .ok_or("No media workspace open")?;
-        // Sound that was missing is loaded once its file is back.
-        let returned = live
-            .ws
-            .audio
-            .offline
-            .iter()
-            .any(|e| matches!(e, FootageError::Missing(path) if path.is_file()));
+        live.ws.references.check()?;
+        // Sound that was missing is loaded once its file is back. Even a
+        // presence check reads metadata, including on a cached frame.
+        let mut returned = false;
+        for error in &live.ws.audio.offline {
+            if let FootageError::Missing(path) = error {
+                self.media_import.access.check(path)?;
+                if path.is_file() {
+                    returned = true;
+                    break;
+                }
+            }
+        }
         if returned || live.clips != self.workspace.interactive.media.clips {
             self.rebuild_media_workspace()?;
         }

@@ -67,7 +67,7 @@ fn footage_timeline(
     }
     let media = &app.workspace.interactive.media;
     let bound = app.media_import.bindings(&media.clips);
-    workspace_with_footage(media, config, &bound)
+    workspace_with_footage(media, config, &bound, &app.media_import.access)
 }
 
 fn run_media_delivery(
