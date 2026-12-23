@@ -45,7 +45,7 @@ use vector2d::{
 
 use crate::{
     DesktopStudioApp,
-    media_import::{self, Footage, MAX_PATH_BYTES, MAX_SOURCE_IN_SEC},
+    media_import::{self, Footage, MAX_PATH_BYTES, MAX_SOURCE_IN_SEC, MediaAccess},
     media_workspace::{LiveMedia, LiveMediaSnapshot, MediaWorkspace, MediaWorkspaceConfig},
     studio_shell::{MediaClip, MediaStudioState},
 };
@@ -197,16 +197,45 @@ pub fn dirty_digest(app: &DesktopStudioApp) -> Result<Option<[u8; 32]>, String> 
     Ok(Some(h.finalize()))
 }
 
-/// Pure, fail-closed parse and full reconstruction of a `BSMEDIA 1` document.
-/// Does not mutate any application state.
+/// Reconstruct an interactive document. Missing media remains available
+/// for relinking. Callers with restricted file access use [`prepare_with_check`].
 pub fn prepare(payload: &str) -> Result<PreparedMediaWs, String> {
-    let parsed = parse_document(payload)?;
+    reconstruct(parse_document(payload)?, MediaAccess::default())
+}
+
+/// Reconstruct a document under the caller's file policy. Resolve relative
+/// references once, against the actual project folder. The check runs for
+/// the complete set before decoding and again at use, including on workers.
+/// A refusal aborts preparation instead of substituting an offline clip.
+pub fn prepare_with_check(
+    payload: &str,
+    project_dir: &std::path::Path,
+    check: impl Fn(&std::path::Path) -> Result<(), String> + Send + Sync + 'static,
+) -> Result<PreparedMediaWs, String> {
+    if !project_dir.is_absolute() {
+        return Err("An absolute project folder is required for bound footage".into());
+    }
+    let access = MediaAccess::new(check);
+    let mut parsed = parse_document(payload)?;
+    for file in parsed.bound.values_mut() {
+        if file.path.is_relative() {
+            file.path = project_dir.join(&file.path);
+            media_import::storable_path(&file.path)?;
+        }
+        access.check(&file.path)?;
+    }
+    reconstruct(parsed, access)
+}
+
+fn reconstruct(parsed: ParsedMediaWs, access: MediaAccess) -> Result<PreparedMediaWs, String> {
     let live_workspace = parsed
         .snapshot
-        .map(|snapshot| LiveMedia::restore(&parsed.media, snapshot, &parsed.bound).map(Box::new))
+        .map(|snapshot| {
+            LiveMedia::restore(&parsed.media, snapshot, &parsed.bound, &access).map(Box::new)
+        })
         .transpose()?;
     Ok(PreparedMediaWs {
-        footage: media_import::State::restored(&parsed.media.clips, parsed.bound),
+        footage: media_import::State::restored(&parsed.media.clips, parsed.bound, access),
         media: parsed.media,
         timeline: parsed.timeline,
         timeline_zoom: parsed.timeline_zoom,
