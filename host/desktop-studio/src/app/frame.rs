@@ -11,6 +11,7 @@ use gpu::visbuffer::VisDebugMode;
 use live_link::level::LevelBiome;
 
 use crate::live_viewport::LiveViewportEngine;
+use crate::live_viewport::user_scene::{UserScene, frame_camera, reframe_after_reset};
 use crate::modes_ui::{render_command_palette, render_jobs_panel};
 use crate::sculpt::normalize3;
 use crate::studio_shell::{self, StudioId};
@@ -126,6 +127,7 @@ impl DesktopStudioApp {
             vis.upload_scene(&dag, Some(&self.gi_grid));
         }
         self.imported_dag = Some(dag);
+        self.mark_live_scene_stale();
         let view = self.compute_camera_view();
         self.last_cut = self.dag().select_cut(&view, &self.cut_config);
         self.mode_status = status;
@@ -255,6 +257,7 @@ impl DesktopStudioApp {
             vis.upload_instanced_scene(&scene, Some(&self.gi_grid));
         }
         self.active_instanced_scene = Some(scene);
+        self.mark_live_scene_stale();
         self.imported_dag = None;
         self.imported_focus = Some(focus);
         self.vis_scene_source = VisBufferSceneSource::ImportedMesh;
@@ -353,22 +356,97 @@ impl DesktopStudioApp {
         Ok(self.live_viewport.as_mut().expect("initialized above"))
     }
 
+    fn mark_live_scene_stale(&mut self) {
+        if let Some(engine) = &mut self.live_viewport {
+            engine.mark_user_scene_stale();
+        }
+    }
+
+    /// Makes the path tracer show the project's visible mesh, hero, model or instanced
+    /// scene, or the built-in showcase when the project has none. A changed scene
+    /// restarts accumulation. An unchanged one costs nothing.
+    fn sync_live_scene(&mut self) -> Result<(), String> {
+        let has_mesh = self.vis_scene_source == VisBufferSceneSource::ImportedMesh
+            && (self.active_instanced_scene.is_some() || self.imported_dag.is_some());
+        if has_mesh && self.gpu_vis.is_none() {
+            return Err(
+                "Live path tracing of a mesh needs the GPU viewport. This session uses \
+                 the CPU Preview."
+                    .into(),
+            );
+        }
+        self.ensure_live_viewport()?;
+        let engine = self.live_viewport.as_mut().expect("initialized above");
+        let inspector = &mut self.viewport_inspector;
+        if !has_mesh {
+            if !engine.show_showcase()? {
+                return Ok(());
+            }
+            inspector.camera = Default::default();
+            // The light level may have changed while the showcase was hidden.
+            inspector.mark_material_or_lighting_changed();
+        } else if engine.needs_user_scene() {
+            let label = if self.hero_mesh_active {
+                "Hero"
+            } else if self.model_visible {
+                "Model"
+            } else if self.active_instanced_scene.is_some() {
+                "Scene"
+            } else {
+                "Mesh"
+            };
+            let limit = engine.max_user_triangles();
+            let scene = match (&self.active_instanced_scene, &self.imported_dag) {
+                (Some(scene), _) => UserScene::from_instances(label, scene, limit)?,
+                (None, Some(dag)) => UserScene::from_dag(label, dag, limit)?,
+                (None, None) => unreachable!("has_mesh checked both"),
+            };
+            // A new pose or paint stroke is still the same hero. Anything else is new geometry.
+            let same_hero = self.hero_mesh_active && engine.user_scene_label() == Some(label);
+            let focus = scene.focus();
+            engine.show_user_scene(scene, same_hero)?;
+            if !same_hero {
+                frame_camera(&mut inspector.camera, focus);
+            }
+            inspector.reset_accumulation();
+        } else {
+            if let Some(focus) = engine.user_scene_focus()
+                && reframe_after_reset(&mut inspector.camera, focus)
+            {
+                inspector.reset_accumulation();
+            }
+            return Ok(());
+        }
+        inspector.scene_tlas_dirty = false;
+        if inspector
+            .selected_object_id
+            .is_some_and(|id| engine.find_object(id).is_none())
+        {
+            inspector.selected_object_id = engine.default_object_id();
+        }
+        engine.refresh_inspector_selection(inspector);
+        Ok(())
+    }
+
     pub fn set_viewport_quality_mode(&mut self, mode: ViewportQualityMode) -> Result<(), String> {
         if mode == ViewportQualityMode::PathTraced {
-            if self.vis_scene_source == VisBufferSceneSource::ImportedMesh {
-                return Err(
-                    "Live path tracing cannot display this mesh. Use Preview for model renders."
-                        .into(),
-                );
-            }
-            let _ = self.ensure_live_viewport()?;
+            self.sync_live_scene()?;
             self.viewport_inspector.quality_mode = mode;
             self.viewport_inspector.reset_accumulation();
             if self.viewport_inspector.selected_object_id.is_none() {
-                self.select_viewport_object(Some(2)); // Default focus on GoldSphere
+                let id = self
+                    .live_viewport
+                    .as_ref()
+                    .and_then(LiveViewportEngine::default_object_id);
+                self.select_viewport_object(id);
             }
+            let source = self
+                .live_viewport
+                .as_ref()
+                .and_then(LiveViewportEngine::user_scene_label)
+                .map_or(String::new(), |label| format!(" {label}"));
             self.mode_status = format!(
-                "viewport: PATHTRACED ({})",
+                "viewport: PATHTRACED{source} ({})",
                 self.viewport_inspector.accum.active_rt_backend
             );
         } else {
@@ -420,7 +498,7 @@ impl DesktopStudioApp {
     ) -> Result<Option<u64>, String> {
         let cam = self.viewport_inspector.camera.clone();
         let aspect = (VIEWPORT_3D_W.max(1) as f32) / (VIEWPORT_3D_H.max(1) as f32);
-        let _ = self.ensure_live_viewport()?;
+        self.sync_live_scene()?;
         let (picked, pick_ms) = {
             let engine = self.live_viewport.as_mut().unwrap();
             engine.pick_object_at_norm(&cam, aspect, norm_x, norm_y)?
@@ -685,6 +763,7 @@ impl DesktopStudioApp {
                 vis.upload_scene(&dag, Some(&self.gi_grid));
             }
             self.imported_dag = Some(dag);
+            self.mark_live_scene_stale();
         }
         if self.active_studio == StudioId::ImageTexture
             && self.workspace.interactive.image_doc_active()
@@ -760,10 +839,26 @@ impl DesktopStudioApp {
             self.compose_current_frame(&camera_view);
             return Ok(self.framebuffer.fnv1a_hash());
         }
+        let game_visible = self.showing_game();
+        // A scene the path tracer cannot take must not stop the frame loop.
+        let camera_view = if !game_visible
+            && !self.showing_fem()
+            && self.viewport_inspector.quality_mode == ViewportQualityMode::PathTraced
+        {
+            if let Err(message) = self.sync_live_scene() {
+                if self.vis_scene_source != VisBufferSceneSource::ImportedMesh {
+                    return Err(message);
+                }
+                self.viewport_inspector.quality_mode = ViewportQualityMode::Preview;
+                self.mode_status = message;
+            }
+            self.compute_camera_view()
+        } else {
+            camera_view
+        };
         self.last_cut = self.dag().select_cut(&camera_view, &self.cut_config);
 
         self.gpu_rgba_scratch.clear();
-        let game_visible = self.showing_game();
         if game_visible {
             self.game_preview.as_mut().expect("enabled preview").frame(
                 &mut self.workspace.context.doc,
@@ -773,7 +868,6 @@ impl DesktopStudioApp {
         } else if !self.showing_fem()
             && self.viewport_inspector.quality_mode == ViewportQualityMode::PathTraced
         {
-            let _ = self.ensure_live_viewport()?;
             if let Some(ref mut engine) = self.live_viewport {
                 let (rw, rh, rgba) = engine.render_step(
                     &mut self.viewport_inspector,
