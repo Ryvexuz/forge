@@ -52,7 +52,8 @@ use crate::destruction_fracture_bridge::{self, DestructionFractureSpec};
 use crate::fluid_sim_bridge::{self, FluidSimBridgeSpec};
 use crate::gis_cam_bridge::{self, GisCamBridgeSpec};
 use crate::iw6_script::{
-    WORKFLOW_DIFF_VERB, clean, ensure_real_dir, parse_count, parse_f64, safe_name, write_atomic,
+    WORKFLOW_DIFF_VERB, clean, ensure_real_dir, parse_count, parse_f64, publish_workflow_files,
+    safe_name, write_atomic,
 };
 use crate::iw7_script::{read_bounded, rel_path};
 use crate::sculpt_path_tracer_bridge::{self, SculptPathTracerSpec};
@@ -522,27 +523,29 @@ impl DesktopStudioApp {
             })
             .transpose()?;
 
-        let (root, dir) = self.iw8_output_dir("catalog")?;
-        let catalog_file = dir.join(format!("{name}.catalog.json"));
-        write_atomic(&catalog_file, text.as_bytes())?;
-        let report_file = dir.join(format!("{name}.validation.json"));
-        write_atomic(&report_file, report.render_json().as_bytes())?;
+        let (_, dir) = self.iw8_output_dir("catalog")?;
+        let mut files = vec![
+            (format!("{name}.catalog.json"), text),
+            (format!("{name}.validation.json"), report.render_json()),
+        ];
         let (manifest, steps) = match compiled {
             Some((steps, json)) => {
-                let file = dir.join(format!("{name}.workflow.json"));
-                write_atomic(&file, json.as_bytes())?;
-                (rel_path(&root, &file), steps)
+                let file = format!("{name}.workflow.json");
+                let rel = format!("catalog/{file}");
+                files.push((file, json));
+                (rel, steps)
             }
             None => (String::new(), 0),
         };
+        let warning = publish_workflow_files(&dir, &files).map_err(|e| format!("catalog: {e}"))?;
         self.mode_status = format!(
             "Workflow catalog: {} capabilities, {} recipes",
             report.capability_count, report.recipe_count
         );
         Ok(format!(
-            "json={};validation={};manifest={manifest};name={};capabilities={};recipes={};warnings={};steps={steps};catalog_sha256={digest}",
-            rel_path(&root, &catalog_file),
-            rel_path(&root, &report_file),
+            "json=catalog/{};validation=catalog/{};manifest={manifest};name={};capabilities={};recipes={};warnings={};steps={steps};catalog_sha256={digest}{warning}",
+            files[0].0,
+            files[1].0,
             clean(&catalog.name),
             report.capability_count,
             report.recipe_count,

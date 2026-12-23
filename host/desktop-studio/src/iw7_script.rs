@@ -44,8 +44,8 @@ use crate::dcc_lod_bridge::{self, DccLodBridgeSpec};
 use crate::dev_diagnostics_bridge::{self, DevDiagnosticsSpec, DevSourceFile};
 use crate::image_color_sheet_bridge::{self, ImageColorSheetSpec, SheetArtifactKind};
 use crate::iw6_script::{
-    clean, ensure_real_dir, is_workflow_verb, parse_count, parse_f64, read_journal, safe_name,
-    write_atomic,
+    clean, ensure_real_dir, is_workflow_verb, parse_count, parse_f64, publish_workflow_files,
+    read_journal, safe_name, write_atomic,
 };
 use crate::nle_delivery_bridge::{self, NleDeliverySpec};
 use crate::sim_matrix_sweep_bridge::{self, ConvergenceSpec, SimMatrixSweepSpec, SweepRange};
@@ -635,19 +635,20 @@ impl DesktopStudioApp {
         let journal = journal_path.map(read_journal).transpose()?;
         let report = WorkflowExecutionReport::generate(&manifest, journal.as_ref())
             .map_err(|e| format!("report: {e}"))?;
-        let root = self.iw7_output_root()?;
-        let mut files = Vec::new();
-        for format in [
+        let (_, dir) = self.iw7_output_dir("reports")?;
+        let files = [
             ReportFormat::Json,
             ReportFormat::Markdown,
             ReportFormat::Dot,
-        ] {
-            let rel = format!("reports/{name}.report.{}", format.extension());
-            let record = report
-                .write_to_sandbox(&root, &rel, format)
-                .map_err(|e| format!("report: {e}"))?;
-            files.push((rel, record));
-        }
+        ]
+        .map(|format| {
+            (
+                format!("{name}.report.{}", format.extension()),
+                report.render(format),
+            )
+        });
+        let digest = foundation::sha256::sha256_hex(files[0].1.as_bytes());
+        let warning = publish_workflow_files(&dir, &files).map_err(|e| format!("report: {e}"))?;
         let studios = report
             .studio_counts
             .iter()
@@ -664,7 +665,7 @@ impl DesktopStudioApp {
             report.workflow_name, report.step_count, report.outcome
         );
         Ok(format!(
-            "json={};md={};dot={};name={};steps={};waves={};outcome={};journal={};critical_path={};studios={studios};json_sha256={};evidence={evidence};workflow_files_verified=0",
+            "json=reports/{};md=reports/{};dot=reports/{};name={};steps={};waves={};outcome={};journal={};critical_path={};studios={studios};json_sha256={digest};evidence={evidence};workflow_files_verified=0{warning}",
             files[0].0,
             files[1].0,
             files[2].0,
@@ -673,8 +674,7 @@ impl DesktopStudioApp {
             report.wave_count,
             clean(&report.outcome.to_string()),
             report.has_journal,
-            report.critical_path.join("|"),
-            files[0].1.sha256
+            report.critical_path.join("|")
         ))
     }
 }
