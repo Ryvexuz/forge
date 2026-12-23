@@ -595,11 +595,34 @@ impl DesktopStudioApp {
     /// files that are missing or changed. The project stays open either way,
     /// and the status line shows the counts when something is wrong.
     pub fn open_project_checked(&mut self, path: &Path) -> Result<ArtifactReport, String> {
-        self.open_project(path)?;
-        let report = self.check_project_artifacts()?;
-        if !report.is_clean() {
-            self.mode_status = format!("{}. {report}", self.mode_status);
+        self.open_project_with_report(path)?.artifacts
+    }
+
+    /// File checks are advisory. Keep a successful open or save distinct from
+    /// an unresolved dependency, and hash the index only once per operation.
+    pub(crate) fn report_project_dependencies(&mut self) -> Result<ArtifactReport, String> {
+        let report = self.check_project_artifacts();
+        match &report {
+            Ok(report) => {
+                if let Some(first) = report.issues.first() {
+                    self.mode_status.push_str(&format!(". {report}. {first}"));
+                }
+            }
+            Err(error) => self
+                .mode_status
+                .push_str(&format!(". Could not verify artifacts. {error}")),
         }
-        Ok(report)
+        // A restored clip path is a reference, not permission to open it.
+        // Leave availability and decoding to the explicit footage check.
+        let bound = self
+            .media_import
+            .bindings(&self.workspace.interactive.media.clips);
+        if !bound.is_empty() {
+            self.mode_status.push_str(&format!(
+                ". {} external media {} not copied or verified. Check for offline files before moving the project.",
+                bound.len(), if bound.len() == 1 { "link was" } else { "links were" }
+            ));
+        }
+        report
     }
 }
