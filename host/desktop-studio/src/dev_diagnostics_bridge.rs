@@ -1013,6 +1013,7 @@ pub fn run_dev_diagnostics_bridge(
 
     // 7. Register source and derived artifacts in AssetDb with dependency edges & provenance.
     //    If any AssetDb operation fails, roll back both AssetDb and disk artifacts.
+    let mut staged_db = db.clone();
     let asset_result = register_in_asset_db(
         spec,
         &sorted_sources,
@@ -1027,18 +1028,16 @@ pub fn run_dev_diagnostics_bridge(
         error_count,
         warning_count,
         note_count,
-        db,
+        &mut staged_db,
     );
 
     let (source_asset_ids, sarif_id, csv_id, summary_id) = match asset_result {
         Ok(ids) => {
+            *db = staged_db;
             rollback_guard.finalize();
             ids
         }
-        Err(err) => {
-            rollback_guard.rollback();
-            return Err(err);
-        }
+        Err(err) => return Err(rollback_guard.failed(err)),
     };
 
     let sarif_uri = format!("dev://diagnostics/{}/{SARIF_FILENAME}", spec.project_name);
@@ -1587,7 +1586,9 @@ fn ensure_safe_out_dir(out_dir: &Path) -> Result<Vec<PathBuf>, DevDiagnosticsErr
     Ok(created_dirs)
 }
 
-fn ensure_target_not_symlink_or_dir(target: &Path) -> Result<bool, DevDiagnosticsError> {
+fn ensure_target_not_symlink_or_dir(
+    target: &Path,
+) -> Result<Option<fs::Metadata>, DevDiagnosticsError> {
     match fs::symlink_metadata(target) {
         Ok(meta) => {
             if meta.file_type().is_symlink() {
@@ -1601,9 +1602,9 @@ fn ensure_target_not_symlink_or_dir(target: &Path) -> Result<bool, DevDiagnostic
                     reason: "target artifact path exists and is not a regular file".to_string(),
                 });
             }
-            Ok(true)
+            Ok(Some(meta))
         }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(DevDiagnosticsError::IoError {
             path: target.display().to_string(),
             message: e.to_string(),
@@ -1611,169 +1612,262 @@ fn ensure_target_not_symlink_or_dir(target: &Path) -> Result<bool, DevDiagnostic
     }
 }
 
-struct CommitRollbackGuard {
-    committed_entries: Vec<(PathBuf, Option<PathBuf>)>,
+// Keep the original inode until registration succeeds. The backup must also
+// be tracked when installation of its replacement has not yet succeeded.
+struct DiagnosticSwap<'a> {
+    target: PathBuf,
+    backup: Option<(PathBuf, fs::Metadata)>,
+    installed: Option<(&'a [u8], fs::Metadata)>,
+}
+
+fn same_file(a: &fs::Metadata, b: &fs::Metadata) -> bool {
+    #[cfg(unix)]
+    let identity = {
+        use std::os::unix::fs::MetadataExt;
+        a.dev() == b.dev() && a.ino() == b.ino()
+    };
+    #[cfg(not(unix))]
+    let identity = a.created().ok() == b.created().ok();
+    identity && a.is_file() && b.is_file()
+}
+
+fn same_artifact(a: &fs::Metadata, b: &fs::Metadata) -> bool {
+    same_file(a, b)
+        && a.len() == b.len()
+        && a.permissions() == b.permissions()
+        && a.modified().ok() == b.modified().ok()
+}
+
+// Exclusively reserve the recovery name before moving the old file. A collision
+// with an earlier recovery file must never overwrite that earlier version.
+fn save_original(target: &Path, bak: &Path) -> std::io::Result<()> {
+    let reserved = fs::File::create_new(bak)?.metadata()?;
+    if let Err(error) = fs::rename(target, bak) {
+        if fs::symlink_metadata(bak).is_ok_and(|meta| same_artifact(&meta, &reserved)) {
+            let _ = fs::remove_file(bak);
+        }
+        return Err(error);
+    }
+    Ok(())
+}
+
+impl DiagnosticSwap<'_> {
+    fn restore(&self) -> std::io::Result<()> {
+        let path = &self.target;
+        let present = match fs::symlink_metadata(path) {
+            Ok(meta) => {
+                let Some((bytes, installed)) = &self.installed else {
+                    return Err(std::io::Error::other("a new occupant appeared"));
+                };
+                if !same_artifact(&meta, installed) || fs::read(path)?.as_slice() != *bytes {
+                    return Err(std::io::Error::other("the installed artifact changed"));
+                }
+                true
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+            Err(err) => return Err(err),
+        };
+        if let Some((backup, original)) = &self.backup {
+            if !same_artifact(&fs::symlink_metadata(backup)?, original) {
+                return Err(std::io::Error::other("the backup changed"));
+            }
+            fs::rename(backup, path)?;
+        } else if present {
+            fs::remove_file(path)?;
+        }
+        Ok(())
+    }
+}
+
+struct CommitRollbackGuard<'a> {
+    committed_entries: Vec<DiagnosticSwap<'a>>,
     created_dirs: Vec<PathBuf>,
     finalized: bool,
 }
 
-impl CommitRollbackGuard {
+impl CommitRollbackGuard<'_> {
     fn finalize(mut self) {
-        for (_, backup) in self.committed_entries.drain(..) {
-            if let Some(bak) = backup {
-                let _ = fs::remove_file(bak);
+        self.finalized = true;
+        for entry in self.committed_entries.drain(..) {
+            if let Some((path, original)) = entry.backup {
+                let cleanup = fs::symlink_metadata(&path).and_then(|meta| {
+                    if !same_artifact(&meta, &original) {
+                        return Err(std::io::Error::other("backup changed"));
+                    }
+                    fs::remove_file(&path)
+                });
+                if let Err(e) = cleanup {
+                    let _ = writeln!(
+                        std::io::stderr(),
+                        "diagnostics published, backup cleanup failed at {}: {e}",
+                        path.display()
+                    );
+                }
             }
         }
-        self.finalized = true;
     }
 
-    fn rollback(mut self) {
-        for (target, backup) in self.committed_entries.drain(..).rev() {
-            if let Some(bak) = backup {
-                let _ = fs::rename(bak, target);
-            } else {
-                let _ = fs::remove_file(target);
+    fn rollback(&mut self) -> Vec<String> {
+        self.finalized = true;
+        let mut errors = Vec::new();
+        for entry in self.committed_entries.drain(..).rev() {
+            if let Err(err) = entry.restore() {
+                let mut detail = format!("could not restore {}: {err}", entry.target.display());
+                if let Some((backup, _)) = &entry.backup {
+                    detail.push_str(&format!(". Recover the original at {}", backup.display()));
+                }
+                errors.push(detail);
             }
         }
         for dir in self.created_dirs.drain(..).rev() {
-            let _ = fs::remove_dir(dir);
+            if let Err(err) = fs::remove_dir(&dir)
+                && err.kind() != std::io::ErrorKind::NotFound
+            {
+                errors.push(format!("could not remove {}: {err}", dir.display()));
+            }
         }
-        self.finalized = true;
+        errors
+    }
+
+    fn failed(mut self, mut error: DevDiagnosticsError) -> DevDiagnosticsError {
+        let failures = self.rollback();
+        if !failures.is_empty() {
+            let detail = format!(". Rollback incomplete. {}", failures.join(". "));
+            match &mut error {
+                DevDiagnosticsError::IoError { message, .. }
+                | DevDiagnosticsError::AssetDbError(message) => message.push_str(&detail),
+                DevDiagnosticsError::InvalidPath { reason, .. } => reason.push_str(&detail),
+                DevDiagnosticsError::SymlinkRejected { path } => {
+                    return DevDiagnosticsError::IoError {
+                        path: path.clone(),
+                        message: format!("symlink rejected{detail}"),
+                    };
+                }
+                _ => {
+                    let _ = writeln!(std::io::stderr(), "{error}{detail}");
+                }
+            }
+        }
+        error
     }
 }
 
-impl Drop for CommitRollbackGuard {
+impl Drop for CommitRollbackGuard<'_> {
     fn drop(&mut self) {
         if !self.finalized {
-            for (target, backup) in self.committed_entries.drain(..).rev() {
-                if let Some(bak) = backup {
-                    let _ = fs::rename(bak, target);
-                } else {
-                    let _ = fs::remove_file(target);
-                }
-            }
-            for dir in self.created_dirs.drain(..).rev() {
-                let _ = fs::remove_dir(dir);
+            for error in self.rollback() {
+                let _ = writeln!(std::io::stderr(), "diagnostics rollback: {error}");
             }
         }
     }
 }
 
-fn commit_files_atomic(
+fn commit_files_atomic<'a>(
     out_dir: &Path,
-    entries: &[(&Path, &[u8])],
-) -> Result<CommitRollbackGuard, DevDiagnosticsError> {
-    let created_dirs = ensure_safe_out_dir(out_dir)?;
-
-    // Reject symlinks or non-regular files at every destination before writing anything.
-    let mut exists_flags = Vec::with_capacity(entries.len());
-    for &(target, _) in entries {
-        match ensure_target_not_symlink_or_dir(target) {
-            Ok(exists) => exists_flags.push(exists),
-            Err(err) => {
-                for dir in created_dirs.into_iter().rev() {
-                    let _ = fs::remove_dir(dir);
-                }
-                return Err(err);
-            }
-        }
-    }
-
-    // Stage all payloads into unique temp files with sync_all().
-    let pid = std::process::id();
-    let mut staged: Vec<(PathBuf, PathBuf, bool)> = Vec::with_capacity(entries.len());
-    for (idx, &(target, bytes)) in entries.iter().enumerate() {
-        let name = target
-            .file_name()
-            .and_then(|n| n.to_str())
-            .ok_or_else(|| DevDiagnosticsError::InvalidPath {
-                path: target.display().to_string(),
-                reason: "invalid UTF-8 artifact filename".to_string(),
-            })?;
-        let seq = TEMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
-        let tmp_path = out_dir.join(format!(".tmp.{name}.{pid}.{seq}"));
-
-        let write_res = (|| -> Result<(), DevDiagnosticsError> {
-            let mut f = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&tmp_path)
-                .map_err(|e| DevDiagnosticsError::IoError {
-                    path: tmp_path.display().to_string(),
-                    message: e.to_string(),
-                })?;
-            f.write_all(bytes).map_err(|e| DevDiagnosticsError::IoError {
-                path: tmp_path.display().to_string(),
-                message: e.to_string(),
-            })?;
-            f.sync_all().map_err(|e| DevDiagnosticsError::IoError {
-                path: tmp_path.display().to_string(),
-                message: e.to_string(),
-            })?;
-            Ok(())
-        })();
-
-        if let Err(err) = write_res {
-            let _ = fs::remove_file(&tmp_path);
-            for (prev_tmp, _, _) in staged {
-                let _ = fs::remove_file(prev_tmp);
-            }
-            for dir in created_dirs.into_iter().rev() {
-                let _ = fs::remove_dir(dir);
-            }
-            return Err(err);
-        }
-
-        staged.push((tmp_path, target.to_path_buf(), exists_flags[idx]));
-    }
-
-    // Commit staged temp files into place, preserving backups for O(1) rollback.
+    entries: &[(&Path, &'a [u8])],
+) -> Result<CommitRollbackGuard<'a>, DevDiagnosticsError> {
     let mut guard = CommitRollbackGuard {
-        committed_entries: Vec::with_capacity(staged.len()),
-        created_dirs,
+        committed_entries: Vec::with_capacity(entries.len()),
+        created_dirs: ensure_safe_out_dir(out_dir)?,
         finalized: false,
     };
-
-    for (idx, (tmp_path, target, existed)) in staged.iter().enumerate() {
-        let backup_path = if *existed {
-            let name = target
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("artifact");
-            let seq = TEMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
-            let bak = out_dir.join(format!(".bak.{name}.{pid}.{seq}"));
-            if let Err(e) = fs::rename(target, &bak) {
-                for (rem_tmp, _, _) in &staged[idx..] {
-                    let _ = fs::remove_file(rem_tmp);
-                }
-                guard.rollback();
-                return Err(DevDiagnosticsError::IoError {
-                    path: target.display().to_string(),
-                    message: format!("failed to back up existing artifact: {e}"),
-                });
-            }
-            Some(bak)
-        } else {
-            None
-        };
-
-        if let Err(e) = fs::rename(tmp_path, target) {
-            if let Some(bak) = backup_path {
-                let _ = fs::rename(bak, target);
-            }
-            for (rem_tmp, _, _) in &staged[idx..] {
-                let _ = fs::remove_file(rem_tmp);
-            }
-            guard.rollback();
-            return Err(DevDiagnosticsError::IoError {
-                path: target.display().to_string(),
-                message: format!("failed to commit artifact: {e}"),
-            });
-        }
-
-        guard.committed_entries.push((target.clone(), backup_path));
+    let mut originals = Vec::with_capacity(entries.len());
+    for &(target, _) in entries {
+        originals.push(ensure_target_not_symlink_or_dir(target)?);
     }
 
+    // Record only names that this transaction successfully created.
+    let pid = std::process::id();
+    let mut staged = Vec::with_capacity(entries.len());
+    let mut placed = 0;
+    let result = (|| {
+        for &(target, bytes) in entries {
+            let name = target.file_name().and_then(|n| n.to_str()).ok_or_else(|| {
+                DevDiagnosticsError::InvalidPath {
+                    path: target.display().to_string(),
+                    reason: "invalid UTF-8 artifact filename".into(),
+                }
+            })?;
+            let seq = TEMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
+            let tmp = out_dir.join(format!(".tmp.{name}.{pid}.{seq}"));
+            let io_error = |e: std::io::Error| DevDiagnosticsError::IoError {
+                path: tmp.display().to_string(),
+                message: e.to_string(),
+            };
+            let mut file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp)
+                .map_err(io_error)?;
+            let written = file.write_all(bytes).and_then(|()| file.sync_all());
+            let identity = file.metadata().map_err(io_error)?;
+            drop(file);
+            let meta = fs::symlink_metadata(&tmp).map_err(io_error)?;
+            if !same_file(&meta, &identity) {
+                return Err(io_error(std::io::Error::other("staged artifact replaced")));
+            }
+            staged.push((tmp.clone(), name, meta));
+            written.map_err(io_error)?;
+        }
+        for ((&(target, bytes), original), (tmp, name, staged_meta)) in
+            entries.iter().zip(originals).zip(&staged)
+        {
+            let io_error = |message| DevDiagnosticsError::IoError {
+                path: target.display().to_string(),
+                message,
+            };
+            let backup = if let Some(old) = original {
+                let current = ensure_target_not_symlink_or_dir(target)?;
+                if !current.is_some_and(|meta| same_artifact(&meta, &old)) {
+                    return Err(io_error("existing artifact changed before backup".into()));
+                }
+                let seq = TEMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
+                let bak = out_dir.join(format!(".bak.{name}.{pid}.{seq}"));
+                save_original(target, &bak).map_err(|err| {
+                    io_error(format!(
+                        "failed to back up existing artifact to {}: {err}",
+                        bak.display()
+                    ))
+                })?;
+                Some((bak, old))
+            } else {
+                None
+            };
+            guard.committed_entries.push(DiagnosticSwap {
+                target: target.into(),
+                backup,
+                installed: None,
+            });
+            if ensure_target_not_symlink_or_dir(target)?.is_some() {
+                return Err(io_error("target appeared before commit".into()));
+            }
+            let current = fs::symlink_metadata(tmp)
+                .map_err(|e| io_error(format!("{}: {e}", tmp.display())))?;
+            if !same_artifact(&current, staged_meta) {
+                return Err(io_error(format!(
+                    "staged artifact changed: {}",
+                    tmp.display()
+                )));
+            }
+            fs::rename(tmp, target)
+                .map_err(|e| io_error(format!("failed to commit artifact: {e}")))?;
+            guard
+                .committed_entries
+                .last_mut()
+                .expect("tracked swap")
+                .installed = Some((bytes, staged_meta.clone()));
+            placed += 1;
+        }
+        Ok(())
+    })();
+    if let Err(error) = result {
+        for (tmp, _, meta) in &staged[placed..] {
+            if fs::symlink_metadata(tmp).is_ok_and(|now| same_artifact(&now, meta)) {
+                let _ = fs::remove_file(tmp);
+            }
+        }
+        return Err(guard.failed(error));
+    }
     Ok(guard)
 }
 
@@ -2299,5 +2393,87 @@ mod tests {
         assert_eq!(csv_escape("plain"), "plain");
         assert_eq!(csv_escape("a,\"b\"\nc"), "\"a,\"\"b\"\"\nc\"");
         assert_eq!(json_escape("a\"b\\c\n\t\u{01}"), "\"a\\\"b\\\\c\\n\\t\\u0001\"");
+    }
+}
+
+#[cfg(test)]
+mod publication_recovery_tests {
+    use super::*;
+
+    #[test]
+    fn rollback_retains_the_original_beside_a_late_occupant() {
+        let dir = std::env::temp_dir().join(format!(
+            "forge-diagnostic-restore-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir(&dir).unwrap();
+        let target = dir.join("conflict");
+        let sibling = dir.join("sibling");
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        options
+            .open(&target)
+            .unwrap()
+            .write_all(b"private old")
+            .unwrap();
+        options
+            .open(&sibling)
+            .unwrap()
+            .write_all(b"sibling old")
+            .unwrap();
+        let perms = fs::metadata(&target).unwrap().permissions();
+        let files = [
+            (target.as_path(), b"new".as_slice()),
+            (sibling.as_path(), b"next".as_slice()),
+        ];
+        let guard = commit_files_atomic(&dir, &files).unwrap();
+        fs::write(&target, b"late edit").unwrap();
+        let mut db = AssetDb::new();
+        let asset = db.upsert(
+            "test://self",
+            AssetKind::Generic,
+            vec![],
+            Default::default(),
+        );
+        let source = db.add_dependency(asset, asset).unwrap_err();
+        let error = guard.failed(DevDiagnosticsError::AssetDbError(source.to_string()));
+        assert!(matches!(error, DevDiagnosticsError::AssetDbError(_)));
+        assert!(error.to_string().contains(&target.display().to_string()));
+        assert!(error.to_string().contains(&source.to_string()));
+        assert_eq!(fs::read(&target).unwrap(), b"late edit");
+        assert_eq!(fs::read(&sibling).unwrap(), b"sibling old");
+        assert_eq!(fs::metadata(&sibling).unwrap().permissions(), perms);
+        let recovery = fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| fs::read(path).is_ok_and(|bytes| bytes == b"private old"))
+            .expect("previous bytes must remain recoverable");
+        assert_eq!(fs::metadata(&recovery).unwrap().permissions(), perms);
+        assert!(error.to_string().contains(&recovery.display().to_string()));
+
+        // A blocked post-commit cleanup must leave the published bytes in place.
+        let guard = commit_files_atomic(&dir, &files).unwrap();
+        let backup = &guard.committed_entries[0].backup.as_ref().unwrap().0;
+        let held = dir.join("held");
+        fs::rename(backup, &held).unwrap();
+        fs::create_dir(backup).unwrap();
+        let occupant = backup.join("unrelated");
+        fs::write(&occupant, b"keep").unwrap();
+        guard.finalize();
+        assert_eq!(fs::read(&occupant).unwrap(), b"keep");
+        assert_eq!(fs::read(&held).unwrap(), b"late edit");
+        assert_eq!(fs::read(&recovery).unwrap(), b"private old");
+        assert_eq!(fs::read(&target).unwrap(), b"new");
+        assert_eq!(fs::read(&sibling).unwrap(), b"next");
+        fs::remove_dir_all(&dir).unwrap();
     }
 }

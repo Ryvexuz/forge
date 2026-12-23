@@ -1953,13 +1953,18 @@ fn prepare_sheet_dir(out_dir: &Path, sheet_dir: &Path) -> Result<bool, ImageColo
 
 static STAGING_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-fn remove_staged(staged: &[PathBuf]) {
-    for tmp in staged {
-        let _ = fs::remove_file(tmp);
+fn remove_staged(staged: &[(PathBuf, fs::Metadata)]) {
+    for (tmp, original) in staged {
+        if fs::symlink_metadata(tmp).is_ok_and(|now| same_artifact(&now, original)) {
+            let _ = fs::remove_file(tmp);
+        }
     }
 }
 
-fn write_staging(dest: &Path, bytes: &[u8]) -> Result<PathBuf, ImageColorSheetError> {
+fn write_staging(
+    dest: &Path,
+    bytes: &[u8],
+) -> Result<(PathBuf, fs::Metadata), ImageColorSheetError> {
     let dir = dest.parent().unwrap_or_else(|| Path::new("."));
     let file_name = dest
         .file_name()
@@ -1973,96 +1978,252 @@ fn write_staging(dest: &Path, bytes: &[u8]) -> Result<PathBuf, ImageColorSheetEr
         .open(&tmp)
         .map_err(|e| io_err(&tmp, &e))?;
     let written = file.write_all(bytes).and_then(|()| file.sync_all());
+    let identity = file.metadata().map_err(|e| io_err(&tmp, &e))?;
     drop(file);
+    let current = fs::symlink_metadata(&tmp).map_err(|e| io_err(&tmp, &e))?;
+    if !same_file(&current, &identity) {
+        return Err(ImageColorSheetError::Io(format!(
+            "{}: staged artifact replaced",
+            tmp.display()
+        )));
+    }
     if let Err(e) = written {
         let _ = fs::remove_file(&tmp);
         return Err(io_err(&tmp, &e));
     }
-    Ok(tmp)
+    Ok((tmp, current))
 }
 
-/// Saved previous state of files overwritten during [`write_files_atomically`], enabling
-/// rollback if a later rename or `AssetDb` registration step fails.
-struct WriteRollback {
+// Keep the original inode until registration succeeds. The backup must also
+// be tracked when installation of its replacement has not yet succeeded.
+struct SheetSwap<'a> {
+    target: PathBuf,
+    backup: Option<(PathBuf, fs::Metadata)>,
+    installed: Option<(&'a [u8], fs::Metadata)>,
+}
+
+fn same_file(a: &fs::Metadata, b: &fs::Metadata) -> bool {
+    #[cfg(unix)]
+    let identity = {
+        use std::os::unix::fs::MetadataExt;
+        a.dev() == b.dev() && a.ino() == b.ino()
+    };
+    #[cfg(not(unix))]
+    let identity = a.created().ok() == b.created().ok();
+    identity && a.is_file() && b.is_file()
+}
+
+fn same_artifact(a: &fs::Metadata, b: &fs::Metadata) -> bool {
+    same_file(a, b)
+        && a.len() == b.len()
+        && a.permissions() == b.permissions()
+        && a.modified().ok() == b.modified().ok()
+}
+
+// Exclusively reserve the recovery name before moving the old file. A collision
+// with an earlier recovery file must never overwrite that earlier version.
+fn save_original(target: &Path, bak: &Path) -> std::io::Result<()> {
+    let reserved = fs::File::create_new(bak)?.metadata()?;
+    if let Err(error) = fs::rename(target, bak) {
+        if fs::symlink_metadata(bak).is_ok_and(|meta| same_artifact(&meta, &reserved)) {
+            let _ = fs::remove_file(bak);
+        }
+        return Err(error);
+    }
+    Ok(())
+}
+
+impl SheetSwap<'_> {
+    fn restore(&self) -> std::io::Result<()> {
+        let path = &self.target;
+        let present = match fs::symlink_metadata(path) {
+            Ok(meta) => {
+                let Some((bytes, installed)) = &self.installed else {
+                    return Err(std::io::Error::other("a new occupant appeared"));
+                };
+                if !same_artifact(&meta, installed) || fs::read(path)?.as_slice() != *bytes {
+                    return Err(std::io::Error::other("the installed artifact changed"));
+                }
+                true
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+            Err(err) => return Err(err),
+        };
+        if let Some((backup, original)) = &self.backup {
+            if !same_artifact(&fs::symlink_metadata(backup)?, original) {
+                return Err(std::io::Error::other("the backup changed"));
+            }
+            fs::rename(backup, path)?;
+        } else if present {
+            fs::remove_file(path)?;
+        }
+        Ok(())
+    }
+}
+
+struct WriteRollback<'a> {
+    placed: Vec<SheetSwap<'a>>,
     sheet_dir: PathBuf,
     created_sheet_dir: bool,
-    placed: Vec<(PathBuf, Option<Vec<u8>>)>,
+    finalized: bool,
 }
 
-impl WriteRollback {
-    fn rollback(&self) {
-        for (dest, prev) in self.placed.iter().rev() {
-            match prev {
-                Some(old_bytes) => {
-                    if let Ok(tmp) = write_staging(dest, old_bytes) {
-                        let _ = fs::rename(&tmp, dest);
+impl WriteRollback<'_> {
+    fn finalize(mut self) {
+        self.finalized = true;
+        for entry in self.placed.drain(..) {
+            if let Some((path, original)) = entry.backup {
+                let cleanup = fs::symlink_metadata(&path).and_then(|meta| {
+                    if !same_artifact(&meta, &original) {
+                        return Err(std::io::Error::other("backup changed"));
                     }
-                }
-                None => {
-                    let _ = fs::remove_file(dest);
+                    fs::remove_file(&path)
+                });
+                if let Err(e) = cleanup {
+                    let _ = writeln!(
+                        std::io::stderr(),
+                        "color sheet published, backup cleanup failed at {}: {e}",
+                        path.display()
+                    );
                 }
             }
         }
-        if self.created_sheet_dir {
-            let _ = fs::remove_dir(&self.sheet_dir);
+    }
+
+    fn rollback(&mut self) -> Vec<String> {
+        self.finalized = true;
+        let mut errors = Vec::new();
+        for entry in self.placed.drain(..).rev() {
+            if let Err(err) = entry.restore() {
+                let mut detail = format!("could not restore {}: {err}", entry.target.display());
+                if let Some((backup, _)) = &entry.backup {
+                    detail.push_str(&format!(". Recover the original at {}", backup.display()));
+                }
+                errors.push(detail);
+            }
+        }
+        if self.created_sheet_dir
+            && let Err(err) = fs::remove_dir(&self.sheet_dir)
+            && err.kind() != std::io::ErrorKind::NotFound
+        {
+            errors.push(format!(
+                "could not remove {}: {err}",
+                self.sheet_dir.display()
+            ));
+        }
+        errors
+    }
+
+    fn failed(mut self, mut error: ImageColorSheetError) -> ImageColorSheetError {
+        let failures = self.rollback();
+        if !failures.is_empty() {
+            let detail = format!(". Rollback incomplete. {}", failures.join(". "));
+            match &mut error {
+                ImageColorSheetError::Io(message) | ImageColorSheetError::AssetDb(message) => {
+                    message.push_str(&detail)
+                }
+                _ => {
+                    let _ = writeln!(std::io::stderr(), "{error}{detail}");
+                }
+            }
+        }
+        error
+    }
+}
+
+impl Drop for WriteRollback<'_> {
+    fn drop(&mut self) {
+        if !self.finalized {
+            for error in self.rollback() {
+                let _ = writeln!(std::io::stderr(), "color sheet rollback: {error}");
+            }
         }
     }
 }
 
-/// Writes every `(dest, bytes)` pair atomically via unique staging files + rename,
-/// returning a rollback handle that restores previous files or removes newly created files
-/// if a subsequent step fails.
-fn write_files_atomically(
+/// Keep the original files in the sheet directory until all four records and
+/// their edges are ready. Renaming the originals also preserves their modes.
+fn write_files_atomically<'a>(
     sheet_dir: &Path,
     created_sheet_dir: bool,
-    files: &[(PathBuf, &[u8])],
-) -> Result<WriteRollback, ImageColorSheetError> {
-    let mut backups: Vec<Option<Vec<u8>>> = Vec::with_capacity(files.len());
-    for (dest, _) in files {
-        match reject_symlink(dest)? {
-            Some(meta) if !meta.is_file() => {
-                if created_sheet_dir {
-                    let _ = fs::remove_dir(sheet_dir);
-                }
-                return Err(ImageColorSheetError::Io(format!(
-                    "{}: exists and is not a regular file",
-                    dest.display()
-                )));
-            }
-            Some(_) => {
-                let prev = fs::read(dest).map_err(|e| io_err(dest, &e))?;
-                backups.push(Some(prev));
-            }
-            None => backups.push(None),
-        }
-    }
-
-    let mut staged = Vec::with_capacity(files.len());
-    for (dest, bytes) in files {
-        match write_staging(dest, bytes) {
-            Ok(tmp) => staged.push(tmp),
-            Err(e) => {
-                remove_staged(&staged);
-                if created_sheet_dir {
-                    let _ = fs::remove_dir(sheet_dir);
-                }
-                return Err(e);
-            }
-        }
-    }
-
+    files: &[(PathBuf, &'a [u8])],
+) -> Result<WriteRollback<'a>, ImageColorSheetError> {
     let mut rollback = WriteRollback {
         sheet_dir: sheet_dir.to_path_buf(),
         created_sheet_dir,
         placed: Vec::with_capacity(files.len()),
+        finalized: false,
     };
-    for (i, (((dest, _), tmp), prev)) in files.iter().zip(&staged).zip(backups).enumerate() {
-        if let Err(e) = fs::rename(tmp, dest) {
-            remove_staged(&staged[i..]);
-            rollback.rollback();
-            return Err(io_err(dest, &e));
+    let mut originals = Vec::with_capacity(files.len());
+    for (dest, _) in files {
+        let old = reject_symlink(dest)?;
+        if old.as_ref().is_some_and(|meta| !meta.is_file()) {
+            return Err(ImageColorSheetError::Io(format!(
+                "{}: exists and is not a regular file",
+                dest.display()
+            )));
         }
-        rollback.placed.push((dest.clone(), prev));
+        originals.push(old);
+    }
+
+    let mut staged = Vec::with_capacity(files.len());
+    let mut placed = 0;
+    let result = (|| {
+        for (dest, bytes) in files {
+            staged.push(write_staging(dest, bytes)?);
+        }
+        for (((dest, bytes), (tmp, staged_meta)), original) in
+            files.iter().zip(&staged).zip(originals)
+        {
+            let backup = if let Some(old) = original {
+                if !reject_symlink(dest)?.is_some_and(|meta| same_artifact(&meta, &old)) {
+                    return Err(ImageColorSheetError::Io(format!(
+                        "{}: existing artifact changed before backup",
+                        dest.display()
+                    )));
+                }
+                let n = STAGING_COUNTER.fetch_add(1, Ordering::Relaxed);
+                let name = dest.file_name().unwrap_or_default().to_string_lossy();
+                let bak = sheet_dir.join(format!(".{name}.{}.{n}.backup", std::process::id()));
+                save_original(dest, &bak).map_err(|err| {
+                    ImageColorSheetError::Io(format!(
+                        "{}: failed to back up to {}: {err}",
+                        dest.display(),
+                        bak.display()
+                    ))
+                })?;
+                Some((bak, old))
+            } else {
+                None
+            };
+            rollback.placed.push(SheetSwap {
+                target: dest.clone(),
+                backup,
+                installed: None,
+            });
+            if reject_symlink(dest)?.is_some() {
+                return Err(ImageColorSheetError::Io(format!(
+                    "{}: target appeared before commit",
+                    dest.display()
+                )));
+            }
+            let meta = fs::symlink_metadata(tmp).map_err(|e| io_err(tmp, &e))?;
+            if !same_artifact(&meta, staged_meta) {
+                return Err(ImageColorSheetError::Io(format!(
+                    "{}: staged artifact changed",
+                    tmp.display()
+                )));
+            }
+            fs::rename(tmp, dest).map_err(|e| io_err(dest, &e))?;
+            rollback.placed.last_mut().expect("tracked swap").installed =
+                Some((*bytes, staged_meta.clone()));
+            placed += 1;
+        }
+        Ok(())
+    })();
+    if let Err(error) = result {
+        remove_staged(&staged[placed..]);
+        return Err(rollback.failed(error));
     }
     Ok(rollback)
 }
@@ -2125,6 +2286,16 @@ pub fn run_image_color_sheet_bridge(
     let layout = compute_grid_layout(spec)?;
     let prefix = sheet_uri_prefix(&spec.sheet_name);
     check_graph(db, &prefix)?;
+    publish_sheet(spec, out_dir, db, layout, prefix)
+}
+
+fn publish_sheet(
+    spec: &ImageColorSheetSpec,
+    out_dir: &Path,
+    db: &mut AssetDb,
+    layout: GridLayout,
+    prefix: String,
+) -> Result<ImageColorSheetReport, ImageColorSheetError> {
 
     // 1. Author, optionally adjust, and composite the linear raster swatch chart via `raster`.
     let mut managed_linear = build_raster_chart_linear(spec, &layout)?;
@@ -2230,8 +2401,9 @@ pub fn run_image_color_sheet_bridge(
     let write_rollback = write_files_atomically(&sheet_dir, created_sheet_dir, &files)?;
 
     // 8. Register all four artifacts and dependency edges in `AssetDb` with rollback on error.
-    let db_backup = db.clone();
+    let mut staged_db = db.clone();
     let register_result: Result<Vec<SheetArtifactRecord>, ImageColorSheetError> = (|| {
+        let db = &mut staged_db;
         let overlay_uri = artifact_uri(&prefix, SheetArtifactKind::OverlaySvg);
         let overlay_meta: BTreeMap<String, String> = [
             ("format", "svg".to_owned()),
@@ -2365,12 +2537,12 @@ pub fn run_image_color_sheet_bridge(
     })();
 
     let artifacts = match register_result {
-        Ok(arts) => arts,
-        Err(err) => {
-            *db = db_backup;
-            write_rollback.rollback();
-            return Err(err);
+        Ok(arts) => {
+            *db = staged_db;
+            write_rollback.finalize();
+            arts
         }
+        Err(err) => return Err(write_rollback.failed(err)),
     };
 
     Ok(ImageColorSheetReport {
@@ -2440,5 +2612,137 @@ mod unit_tests {
             .collect();
         assert_eq!(names.len(), SheetArtifactKind::ALL.len());
         assert_eq!(files.len(), SheetArtifactKind::ALL.len());
+    }
+}
+
+#[cfg(test)]
+mod publication_recovery_tests {
+    use super::*;
+
+    #[test]
+    fn rollback_retains_the_original_beside_a_late_occupant() {
+        let dir = std::env::temp_dir().join(format!(
+            "forge-sheet-restore-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir(&dir).unwrap();
+        let target = dir.join("conflict");
+        let sibling = dir.join("sibling");
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        options
+            .open(&target)
+            .unwrap()
+            .write_all(b"private old")
+            .unwrap();
+        options
+            .open(&sibling)
+            .unwrap()
+            .write_all(b"sibling old")
+            .unwrap();
+        let perms = fs::metadata(&target).unwrap().permissions();
+        let files = [
+            (target.clone(), b"new".as_slice()),
+            (sibling.clone(), b"next".as_slice()),
+        ];
+        let guard = write_files_atomically(&dir, false, &files).unwrap();
+        fs::write(&target, b"late edit").unwrap();
+        let mut db = AssetDb::new();
+        let asset = db.upsert(
+            "test://self",
+            AssetKind::Generic,
+            vec![],
+            Default::default(),
+        );
+        let source = db.add_dependency(asset, asset).unwrap_err();
+        let error = guard.failed(ImageColorSheetError::AssetDb(source.to_string()));
+        assert!(matches!(error, ImageColorSheetError::AssetDb(_)));
+        assert!(error.to_string().contains(&target.display().to_string()));
+        assert!(error.to_string().contains(&source.to_string()));
+        assert_eq!(fs::read(&target).unwrap(), b"late edit");
+        assert_eq!(fs::read(&sibling).unwrap(), b"sibling old");
+        assert_eq!(fs::metadata(&sibling).unwrap().permissions(), perms);
+        let recovery = fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| fs::read(path).is_ok_and(|bytes| bytes == b"private old"))
+            .expect("previous bytes must remain recoverable");
+        assert_eq!(fs::metadata(&recovery).unwrap().permissions(), perms);
+        assert!(error.to_string().contains(&recovery.display().to_string()));
+
+        // A blocked post-commit cleanup must leave the published bytes in place.
+        let guard = write_files_atomically(&dir, false, &files).unwrap();
+        let backup = &guard.placed[0].backup.as_ref().unwrap().0;
+        let held = dir.join("held");
+        fs::rename(backup, &held).unwrap();
+        fs::create_dir(backup).unwrap();
+        let occupant = backup.join("unrelated");
+        fs::write(&occupant, b"keep").unwrap();
+        guard.finalize();
+        assert_eq!(fs::read(&occupant).unwrap(), b"keep");
+        assert_eq!(fs::read(&held).unwrap(), b"late edit");
+        assert_eq!(fs::read(&recovery).unwrap(), b"private old");
+        assert_eq!(fs::read(&target).unwrap(), b"new");
+        assert_eq!(fs::read(&sibling).unwrap(), b"next");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+    #[test]
+    fn graph_changed_after_preflight_restores_the_original_sheet() {
+        let spec = ImageColorSheetSpec::default();
+        let prefix = sheet_uri_prefix(&spec.sheet_name);
+        let mut db = AssetDb::new();
+        let events = db.subscribe("proof", None);
+        let dir = std::env::temp_dir().join(format!(
+            "forge-sheet-cycle-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let sheet = dir.join(&spec.sheet_name);
+        fs::create_dir_all(&sheet).unwrap();
+        let target = sheet.join(OVERLAY_SVG_FILE_NAME);
+        fs::write(&target, b"old overlay").unwrap();
+        let layout = compute_grid_layout(&spec).unwrap();
+        check_graph(&db, &prefix).unwrap();
+        let overlay = db.upsert(
+            artifact_uri(&prefix, SheetArtifactKind::OverlaySvg),
+            AssetKind::Scene,
+            b"old overlay".to_vec(),
+            Default::default(),
+        );
+        let proof = db.upsert(
+            artifact_uri(&prefix, SheetArtifactKind::ProofPng),
+            AssetKind::Texture,
+            b"old proof".to_vec(),
+            Default::default(),
+        );
+        db.add_dependency(overlay, proof).unwrap();
+        db.drain_events(events);
+        let error = publish_sheet(&spec, &dir, &mut db, layout, prefix).unwrap_err();
+        assert!(matches!(error, ImageColorSheetError::AssetDb(_)));
+        assert_eq!(fs::read(&target).unwrap(), b"old overlay");
+        assert_eq!(fs::read_dir(&sheet).unwrap().count(), 1);
+        assert_eq!(db.asset_count(), 2);
+        assert_eq!(db.get(proof).unwrap().payload.as_slice(), b"old proof");
+        assert_eq!(db.get(overlay).unwrap().payload.as_slice(), b"old overlay");
+        assert_eq!(db.dependencies(overlay), vec![proof]);
+        assert!(db.drain_events(events).is_empty());
+        assert!(db.remove_dependency(overlay, proof));
+        let report = run_image_color_sheet_bridge(&spec, &dir, &mut db).unwrap();
+        assert_eq!(report.artifacts.len(), 4);
+        assert_eq!(fs::read(&target).unwrap(), report.overlay_svg.as_bytes());
+        assert_eq!(db.dependencies(proof), vec![overlay]);
+        fs::remove_dir_all(dir).unwrap();
     }
 }
