@@ -713,6 +713,15 @@ impl MediaExportJob {
     pub fn try_take(&self) -> Option<Result<MediaExportReport, String>> {
         self.slot.lock().unwrap_or_else(|e| e.into_inner()).take()
     }
+
+    /// Polls the export slot together with pool status so terminal jobs
+    /// without a published result are reported instead of stalling.
+    pub(crate) fn poll(
+        &self,
+        pool: &BackgroundComputePool,
+    ) -> crate::dev_jobs::JobPoll<Result<MediaExportReport, String>> {
+        crate::dev_jobs::poll_slot(pool, self.job_id, &self.slot)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -996,10 +1005,14 @@ impl DesktopStudioApp {
     pub fn poll_media_workspace_export(&mut self) -> Option<Result<MediaExportReport, String>> {
         let live = self.media_workspace.as_mut()?;
         let job = live.export.as_ref()?;
-        let outcome = job.try_take()?;
         let job_id = job.job_id;
+        let outcome = match job.poll(&self.bg_pool) {
+            crate::dev_jobs::JobPoll::Pending => return None,
+            crate::dev_jobs::JobPoll::Ready(outcome) => outcome,
+            crate::dev_jobs::JobPoll::TerminatedWithoutResult(reason) => Err(reason),
+        };
         live.export = None;
-        // The worker has published, so joining its thread returns promptly.
+        // The worker has finished or been cancelled, so joining its thread returns promptly.
         if let Some(handle) = self.bg_pool.take_job(job_id) {
             handle.wait();
         }

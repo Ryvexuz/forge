@@ -483,11 +483,15 @@ impl DesktopStudioApp {
         let Some(job) = self.dev_cargo.as_ref() else {
             return;
         };
-        let Some(result) = job.try_take() else {
-            return;
+        let (job_id, kind) = (job.job_id, job.kind);
+        let result = match job.poll(&self.bg_pool) {
+            crate::dev_jobs::JobPoll::Pending => return,
+            crate::dev_jobs::JobPoll::Ready(result) => result,
+            crate::dev_jobs::JobPoll::TerminatedWithoutResult(reason) => {
+                Err(format!("{} {reason}", kind.label()))
+            }
         };
-        let kind = job.kind;
-        if let Some(handle) = self.bg_pool.take_job(job.job_id) {
+        if let Some(handle) = self.bg_pool.take_job(job_id) {
             handle.wait();
         }
         self.dev_cargo = None;
