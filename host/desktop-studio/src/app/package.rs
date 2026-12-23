@@ -1,14 +1,25 @@
 //! Project capture, save, load and CLI inputs, plus the portable game package.
+//!
+//! A game package is built from [`PackageInputs`], a copy of everything it
+//! contains. [`DesktopStudioApp::export_portable_game_package`] builds it at once
+//! in the target folder. The `start_game_package` methods build it on a worker in
+//! a private folder and move the finished package into place on the main thread.
 
 use std::path::{Path, PathBuf};
 
+use adaptive_geom::SourceMesh;
+use asset_db::{AssetDb, AssetRecord};
 use live_link::export_glb_textured_bytes;
 use live_link::level::{LevelEntity, LevelEntityKind, PlayableLevel};
 
+use crate::app::frame::build_dcc_hero_mesh;
+use crate::background_actions::{BackgroundAction, StagingDir, Step};
+use crate::path_requests::{check_new_folder_target, check_parent_folder, write_folder_staged};
 use crate::sculpt::{TERRAIN_WORLD_SIZE, sample_terrain_height};
 use crate::session::{
     ProceduralTextureGraph, StudioSessionData, fnv1a64, json_escape, verify_portable_game_package,
 };
+use crate::studio_shell::interactive::{AudioPatternState, TexturePaintCanvas};
 use crate::viewport::STUDIO_ORDER;
 use crate::{
     DesktopStudioApp, asset_gen, capability_pipeline, material_graph, material_graph_session,
@@ -347,6 +358,83 @@ impl DesktopStudioApp {
         out_dir: &Path,
         exe_override: Option<&Path>,
     ) -> Result<String, String> {
+        let mut inputs = self.package_inputs()?;
+        let summary = inputs.build(out_dir, exe_override, &|_, _| Ok(()))?;
+        self.record_package(&inputs);
+        self.verify_invariants()?;
+        Ok(summary)
+    }
+
+    /// Starts [`Self::export_portable_game_package`] in the background and
+    /// returns the job number. The package holds the project as it is now,
+    /// whatever is edited meanwhile. A package that is already in `out_dir` stays
+    /// as it is until the new one is complete.
+    pub fn start_game_package(
+        &mut self,
+        out_dir: &Path,
+        exe_override: Option<&Path>,
+    ) -> Result<u64, String> {
+        if std::fs::metadata(out_dir).is_ok_and(|meta| !meta.is_dir()) {
+            return Err(format!(
+                "Target path is not a folder: {}",
+                out_dir.display()
+            ));
+        }
+        // The files are moved in, so a linked folder is staged where it really is.
+        let out_dir = std::fs::canonicalize(out_dir).unwrap_or_else(|_| out_dir.to_owned());
+        let target = out_dir.clone();
+        self.start_package_job(&target, exe_override, move |folder, summary| {
+            replace_package(folder, &out_dir)?;
+            Ok(summary)
+        })
+    }
+
+    /// As [`Self::start_game_package`], for a new or empty folder chosen in the
+    /// path prompt.
+    pub fn start_game_package_to_folder(
+        &mut self,
+        dir: &Path,
+        create_missing_parents: bool,
+        exe_override: Option<&Path>,
+    ) -> Result<u64, String> {
+        check_parent_folder(dir, create_missing_parents)?;
+        check_new_folder_target(dir)?;
+        let out_dir = dir.to_owned();
+        self.start_package_job(dir, exe_override, move |folder, _| {
+            write_folder_staged(&out_dir, create_missing_parents, |staged| {
+                std::fs::rename(folder.file(NEW_PACKAGE), staged)
+                    .map_err(|e| format!("failed to move the game package: {e}"))
+            })?;
+            Ok(format!("Exported game to {}", out_dir.display()))
+        })
+    }
+
+    /// Builds a package beside `target`. `publish` moves it there on the main
+    /// thread and returns the status text.
+    fn start_package_job(
+        &mut self,
+        target: &Path,
+        exe_override: Option<&Path>,
+        publish: impl FnOnce(&StagingDir, String) -> Result<String, String> + Send + 'static,
+    ) -> Result<u64, String> {
+        self.check_action_free(BackgroundAction::PackageGame)?;
+        let mut inputs = self.package_inputs()?;
+        let exe = exe_override.map(Path::to_owned);
+        let staging = StagingDir::path_beside(target, "package");
+        let folder = staging.clone();
+        self.start_action(BackgroundAction::PackageGame, Some(staging), move |step| {
+            let folder = StagingDir::create(folder)?;
+            let summary = inputs.build(&folder.file(NEW_PACKAGE), exe.as_deref(), step)?;
+            Ok(Box::new(move |app: &mut Self| {
+                let status = publish(&folder, summary)?;
+                app.record_package(&inputs);
+                Ok(status)
+            }))
+        })
+    }
+
+    /// Copies what a package contains. Fails if this project cannot be packaged.
+    fn package_inputs(&mut self) -> Result<PackageInputs, String> {
         if self.showing_habit() {
             return Err(
                 "Use Save Copy for Habit levels. Packaging requires the Habit player.".into(),
@@ -359,13 +447,12 @@ impl DesktopStudioApp {
             return Err("editable models need model_save, game packaging is unsupported".into());
         }
         self.flush_pending_paint()?;
-        let assets_dir = out_dir.join("assets");
-        std::fs::create_dir_all(&assets_dir).map_err(|e| {
-            format!(
-                "failed to create game package dir {}: {e}",
-                assets_dir.display()
-            )
-        })?;
+        // Commits a canvas that was never committed, so that the session, the
+        // picture and the hero name the same source.
+        self.workspace
+            .interactive
+            .paint
+            .export_binding(&mut self.workspace.context.doc.db)?;
 
         let has_authored_scene = !self.placed_entities.is_empty()
             || !self.sculpt_stamps.is_empty()
@@ -379,61 +466,6 @@ impl DesktopStudioApp {
             || self.cli_glb_input.is_some()
             || self.cli_session_input.is_some();
         let is_demo_fallback = !has_authored_scene;
-
-        let png_bytes = self
-            .workspace
-            .interactive
-            .paint
-            .export_png_and_publish(&mut self.workspace.context.doc.db)?;
-        std::fs::write(assets_dir.join("hero_albedo.png"), &png_bytes)
-            .map_err(|e| e.to_string())?;
-
-        let glb_out = assets_dir.join("hero_character.glb");
-        let glb_bytes = if let Some(ref imported_glb) = self.imported_glb_bytes {
-            std::fs::write(&glb_out, imported_glb).map_err(|e| e.to_string())?;
-            let mut meta = std::collections::BTreeMap::new();
-            meta.insert("format".into(), "glb_2_0_imported".into());
-            self.workspace.context.doc.db.upsert(
-                "dcc://hero/character_rig.glb",
-                asset_db::AssetKind::Mesh,
-                imported_glb.clone(),
-                meta,
-            );
-            imported_glb.clone()
-        } else if let Some((ref name, ref mesh)) = self.imported_mesh_source {
-            let uvs = vec![[0.0_f32, 0.0_f32]; mesh.positions.len()];
-            let encoded = export_glb_textured_bytes(
-                name,
-                &mesh.positions,
-                &mesh.normals,
-                &mesh.colors,
-                &uvs,
-                &mesh.indices,
-                None,
-            )?;
-            std::fs::write(&glb_out, &encoded).map_err(|e| e.to_string())?;
-            let mut meta = std::collections::BTreeMap::new();
-            meta.insert("format".into(), "glb_2_0_from_obj".into());
-            meta.insert("tris".into(), mesh.indices.len().to_string());
-            self.workspace.context.doc.db.upsert(
-                "dcc://hero/character_rig.glb",
-                asset_db::AssetKind::Mesh,
-                encoded.clone(),
-                meta,
-            );
-            encoded
-        } else {
-            let _ = self.export_dcc_hero_glb(&glb_out)?;
-            std::fs::read(&glb_out).map_err(|e| e.to_string())?
-        };
-
-        let wav_bytes = capability_pipeline::execute_real_audio_dsp_wav(
-            &mut self.workspace.interactive.audio,
-            &mut self.workspace.context.doc.db,
-        )?
-        .wav_bytes;
-        std::fs::write(assets_dir.join("soundtrack.wav"), &wav_bytes).map_err(|e| e.to_string())?;
-
         let level_name = self
             .authored_level_name
             .as_deref()
@@ -453,14 +485,175 @@ impl DesktopStudioApp {
                 level.player_spawn = spawn.pos;
             }
         }
-        level
+        let hero = if let Some(glb) = &self.imported_glb_bytes {
+            HeroSource::Glb(glb.clone())
+        } else if let Some((name, mesh)) = &self.imported_mesh_source {
+            HeroSource::Mesh(name.clone(), mesh.clone())
+        } else {
+            HeroSource::Rig {
+                anim_phase: self.hero_anim_phase,
+            }
+        };
+        let db = self.workspace.context.doc.db.clone();
+        Ok(PackageInputs {
+            has_authored_scene,
+            is_demo_fallback,
+            level,
+            hero,
+            // A hidden editor may still contain unrelated, private source geometry.
+            session: self.capture_material_project()?,
+            paint: self.workspace.interactive.paint.clone(),
+            audio: self.workspace.interactive.audio.clone(),
+            has_imported_mesh: self.imported_glb_bytes.is_some()
+                || self.imported_mesh_source.is_some()
+                || self.imported_dag.is_some(),
+            cli_level: self.cli_level_input.clone(),
+            cli_obj: self.cli_obj_input.clone(),
+            cli_glb: self.cli_glb_input.clone(),
+            cli_session: self.cli_session_input.clone(),
+            core_copies: self.workspace.context.core_copies,
+            original_db: db.clone(),
+            db,
+        })
+    }
+
+    /// Records the assets of a finished package in the project. An asset that was
+    /// changed after the package was started is newer and stays.
+    fn record_package(&mut self, built: &PackageInputs) {
+        let live = &mut self.workspace.context.doc.db;
+        let mut records: Vec<&AssetRecord> = built
+            .db
+            .records()
+            .filter(|record| built.original_db.get_by_uri(&record.uri) != Some(record))
+            .collect();
+        records.sort_unstable_by_key(|record| record.id);
+        for record in records {
+            if live.get_by_uri(&record.uri) == built.original_db.get_by_uri(&record.uri) {
+                live.upsert(
+                    record.uri.clone(),
+                    record.kind,
+                    record.payload.as_ref().clone(),
+                    record.metadata.clone(),
+                );
+            }
+        }
+        let interactive = &mut self.workspace.interactive;
+        interactive.paint.last_png_bytes = built.paint.last_png_bytes;
+        interactive.audio.last_wav_bytes = built.audio.last_wav_bytes;
+        interactive.audio.last_peak = built.audio.last_peak;
+        interactive.audio.spectrum_bands = built.audio.spectrum_bands;
+    }
+
+    fn build_demo_fallback_entities(&self) -> Vec<LevelEntity> {
+        let specs = [
+            (0.50_f32, 0.50_f32, LevelEntityKind::PlayerSpawn),
+            (0.36, 0.42, LevelEntityKind::Crystal),
+            (0.64, 0.40, LevelEntityKind::Crystal),
+            (0.62, 0.64, LevelEntityKind::Crystal),
+            (0.38, 0.66, LevelEntityKind::Crystal),
+            (0.50, 0.34, LevelEntityKind::PatrolDrone),
+            (0.50, 0.68, LevelEntityKind::PatrolDrone),
+            (0.74, 0.52, LevelEntityKind::Prop),
+        ];
+        specs
+            .into_iter()
+            .enumerate()
+            .map(|(idx, (nx, ny, kind))| {
+                let id = (idx + 1) as u64;
+                let hx = (nx - 0.5) * (TERRAIN_WORLD_SIZE * 0.45);
+                let hz = (ny - 0.5) * (TERRAIN_WORLD_SIZE * 0.45);
+                let hy = sample_terrain_height(&self.sculpt_positions, hx, hz);
+                let speed = match kind {
+                    LevelEntityKind::PatrolDrone => 5.5,
+                    _ => 0.0,
+                };
+                LevelEntity {
+                    id,
+                    name: format!("{}_{}", kind.as_str(), id),
+                    kind,
+                    pos: [hx, hy, hz],
+                    yaw: 0.0,
+                    speed,
+                }
+            })
+            .collect()
+    }
+}
+
+/// Where a background package is built and where replaced files wait, inside its
+/// staging folder.
+const NEW_PACKAGE: &str = "new";
+const OLD_PACKAGE: &str = "old";
+
+/// The mesh of the package's hero.
+enum HeroSource {
+    /// An imported GLB, packaged as it is.
+    Glb(Vec<u8>),
+    /// An imported OBJ and its name.
+    Mesh(String, SourceMesh),
+    /// The built-in character with the painted picture.
+    Rig { anim_phase: f32 },
+}
+
+/// A copy of everything a game package contains, independent of the app.
+struct PackageInputs {
+    has_authored_scene: bool,
+    is_demo_fallback: bool,
+    level: PlayableLevel,
+    hero: HeroSource,
+    session: StudioSessionData,
+    paint: TexturePaintCanvas,
+    audio: AudioPatternState,
+    has_imported_mesh: bool,
+    cli_level: Option<String>,
+    cli_obj: Option<String>,
+    cli_glb: Option<String>,
+    cli_session: Option<String>,
+    core_copies: usize,
+    /// The project's assets when the package was started.
+    original_db: AssetDb,
+    /// The same with the assets of the package, which the manifest lists.
+    db: AssetDb,
+}
+
+impl PackageInputs {
+    /// Writes and verifies the package in `out_dir`. Returns its summary.
+    fn build(
+        &mut self,
+        out_dir: &Path,
+        exe_override: Option<&Path>,
+        step: Step<'_>,
+    ) -> Result<String, String> {
+        let assets_dir = out_dir.join("assets");
+        std::fs::create_dir_all(&assets_dir).map_err(|e| {
+            format!(
+                "failed to create game package dir {}: {e}",
+                assets_dir.display()
+            )
+        })?;
+
+        step(0.05, "writing the picture and the mesh")?;
+        let png_bytes = self.paint.export_png_and_publish(&mut self.db)?;
+        std::fs::write(assets_dir.join("hero_albedo.png"), &png_bytes)
+            .map_err(|e| e.to_string())?;
+
+        let glb_bytes = self.hero_glb()?;
+        std::fs::write(assets_dir.join("hero_character.glb"), &glb_bytes)
+            .map_err(|e| e.to_string())?;
+
+        step(0.2, "writing the audio, level and session")?;
+        let wav_bytes =
+            capability_pipeline::execute_real_audio_dsp_wav(&mut self.audio, &mut self.db)?
+                .wav_bytes;
+        std::fs::write(assets_dir.join("soundtrack.wav"), &wav_bytes).map_err(|e| e.to_string())?;
+
+        self.level
             .save_to_path(&assets_dir.join("level.bslevel"))
             .map_err(|e| e.to_string())?;
         let level_bytes =
             std::fs::read(assets_dir.join("level.bslevel")).map_err(|e| e.to_string())?;
 
-        // A hidden editor may still contain unrelated, private source geometry.
-        self.capture_material_project()?
+        self.session
             .save_to_path(&assets_dir.join("session.bssession"))?;
         let sess_bytes =
             std::fs::read(assets_dir.join("session.bssession")).map_err(|e| e.to_string())?;
@@ -473,6 +666,7 @@ impl DesktopStudioApp {
             ("assets/session.bssession", "session", sess_bytes),
         ];
 
+        step(0.35, "copying the game")?;
         let src_exe = resolve_broadsword_game_exe(exe_override)?;
         let exe_bytes = std::fs::read(&src_exe)
             .map_err(|e| format!("failed to read game exe {}: {e}", src_exe.display()))?;
@@ -542,6 +736,7 @@ impl DesktopStudioApp {
         std::fs::write(out_dir.join("PACKAGE_MANIFEST.txt"), manifest.as_bytes())
             .map_err(|e| e.to_string())?;
 
+        step(0.6, "writing the manifest")?;
         let invoker_exe = std::env::current_exe().ok().and_then(|p| {
             let name = p
                 .file_name()
@@ -554,9 +749,6 @@ impl DesktopStudioApp {
         });
 
         let export_json = self.build_export_manifest_json(
-            has_authored_scene,
-            is_demo_fallback,
-            &level,
             &manifest_entries,
             bundled_exe_info.as_ref(),
             invoker_exe.as_ref(),
@@ -564,60 +756,75 @@ impl DesktopStudioApp {
         std::fs::write(out_dir.join("export_manifest.json"), export_json.as_bytes())
             .map_err(|e| e.to_string())?;
 
+        step(0.85, "checking the package")?;
         let verified = verify_portable_game_package(out_dir)?;
-        self.verify_invariants()?;
         Ok(format!(
-            "game_pkg_ok files={verified} authored={has_authored_scene} core_copies={}",
-            self.workspace.context.core_copies
+            "game_pkg_ok files={verified} authored={} core_copies={}",
+            self.has_authored_scene, self.core_copies
         ))
     }
 
-    fn build_demo_fallback_entities(&self) -> Vec<LevelEntity> {
-        let specs = [
-            (0.50_f32, 0.50_f32, LevelEntityKind::PlayerSpawn),
-            (0.36, 0.42, LevelEntityKind::Crystal),
-            (0.64, 0.40, LevelEntityKind::Crystal),
-            (0.62, 0.64, LevelEntityKind::Crystal),
-            (0.38, 0.66, LevelEntityKind::Crystal),
-            (0.50, 0.34, LevelEntityKind::PatrolDrone),
-            (0.50, 0.68, LevelEntityKind::PatrolDrone),
-            (0.74, 0.52, LevelEntityKind::Prop),
-        ];
-        specs
-            .into_iter()
-            .enumerate()
-            .map(|(idx, (nx, ny, kind))| {
-                let id = (idx + 1) as u64;
-                let hx = (nx - 0.5) * (TERRAIN_WORLD_SIZE * 0.45);
-                let hz = (ny - 0.5) * (TERRAIN_WORLD_SIZE * 0.45);
-                let hy = sample_terrain_height(&self.sculpt_positions, hx, hz);
-                let speed = match kind {
-                    LevelEntityKind::PatrolDrone => 5.5,
-                    _ => 0.0,
-                };
-                LevelEntity {
-                    id,
-                    name: format!("{}_{}", kind.as_str(), id),
-                    kind,
-                    pos: [hx, hy, hz],
-                    yaw: 0.0,
-                    speed,
-                }
-            })
-            .collect()
+    /// The hero as GLB, recorded like `export_dcc_hero_glb` does.
+    fn hero_glb(&mut self) -> Result<Vec<u8>, String> {
+        let mut meta = std::collections::BTreeMap::new();
+        let glb = match &self.hero {
+            HeroSource::Glb(glb) => {
+                meta.insert("format".into(), "glb_2_0_imported".into());
+                glb.clone()
+            }
+            HeroSource::Mesh(name, mesh) => {
+                let uvs = vec![[0.0_f32, 0.0_f32]; mesh.positions.len()];
+                meta.insert("format".into(), "glb_2_0_from_obj".into());
+                meta.insert("tris".into(), mesh.indices.len().to_string());
+                export_glb_textured_bytes(
+                    name,
+                    &mesh.positions,
+                    &mesh.normals,
+                    &mesh.colors,
+                    &uvs,
+                    &mesh.indices,
+                    None,
+                )?
+            }
+            HeroSource::Rig { anim_phase } => {
+                meta = self.paint.export_binding(&mut self.db)?;
+                let (mesh, uvs) = build_dcc_hero_mesh(&self.paint, *anim_phase, None);
+                let png = mediaio::export_rgba_png_bytes(
+                    self.paint.width as u32,
+                    self.paint.height as u32,
+                    self.paint.pixels.as_flattened(),
+                )?;
+                meta.insert("format".into(), "glb_2_0_textured".into());
+                meta.insert("tris".into(), mesh.indices.len().to_string());
+                export_glb_textured_bytes(
+                    "hero_character",
+                    &mesh.positions,
+                    &mesh.normals,
+                    &mesh.colors,
+                    &uvs,
+                    &mesh.indices,
+                    Some(&png),
+                )?
+            }
+        };
+        self.db.upsert(
+            "dcc://hero/character_rig.glb",
+            asset_db::AssetKind::Mesh,
+            glb.clone(),
+            meta,
+        );
+        Ok(glb)
     }
 
     fn build_export_manifest_json(
         &self,
-        is_authored_scene: bool,
-        is_demo_fallback: bool,
-        level: &PlayableLevel,
         manifest_entries: &[(&str, &str, Vec<u8>)],
         bundled_exe: Option<&(String, usize, String)>,
         invoker_exe: Option<&(String, usize, String)>,
     ) -> String {
         use std::fmt::Write as _;
 
+        let level = &self.level;
         let mut out = String::with_capacity(4096);
         out.push_str("{\n");
         let _ = writeln!(
@@ -630,8 +837,8 @@ impl DesktopStudioApp {
             "  \"package_format\": {},",
             json_escape(session::GAME_PKG_HEADER)
         );
-        let _ = writeln!(out, "  \"is_authored_scene\": {is_authored_scene},");
-        let _ = writeln!(out, "  \"is_demo_fallback\": {is_demo_fallback},");
+        let _ = writeln!(out, "  \"is_authored_scene\": {},", self.has_authored_scene);
+        let _ = writeln!(out, "  \"is_demo_fallback\": {},", self.is_demo_fallback);
 
         out.push_str("  \"executable\": {\n");
         if let Some((name, size, sha)) = bundled_exe {
@@ -679,31 +886,21 @@ impl DesktopStudioApp {
             "    \"has_heightfield\": {},",
             level.heightfield.is_some()
         );
-        let _ = writeln!(
-            out,
-            "    \"imported_mesh\": {},",
-            self.imported_glb_bytes.is_some()
-                || self.imported_mesh_source.is_some()
-                || self.imported_dag.is_some()
-        );
+        let _ = writeln!(out, "    \"imported_mesh\": {},", self.has_imported_mesh);
         let _ = writeln!(
             out,
             "    \"paint_stroke_count\": {},",
-            self.workspace.interactive.paint.stroke_count
+            self.paint.stroke_count
         );
         out.push_str("    \"cli_inputs\": {\n");
         let opt_json = |v: &Option<String>| match v {
             Some(s) => json_escape(s),
             None => "null".to_string(),
         };
-        let _ = writeln!(out, "      \"level\": {},", opt_json(&self.cli_level_input));
-        let _ = writeln!(out, "      \"obj\": {},", opt_json(&self.cli_obj_input));
-        let _ = writeln!(out, "      \"glb\": {},", opt_json(&self.cli_glb_input));
-        let _ = writeln!(
-            out,
-            "      \"session\": {}",
-            opt_json(&self.cli_session_input)
-        );
+        let _ = writeln!(out, "      \"level\": {},", opt_json(&self.cli_level));
+        let _ = writeln!(out, "      \"obj\": {},", opt_json(&self.cli_obj));
+        let _ = writeln!(out, "      \"glb\": {},", opt_json(&self.cli_glb));
+        let _ = writeln!(out, "      \"session\": {}", opt_json(&self.cli_session));
         out.push_str("    },\n");
 
         out.push_str("    \"entities\": [\n");
@@ -750,7 +947,7 @@ impl DesktopStudioApp {
         }
         out.push_str("  ],\n");
 
-        let mut db_records: Vec<_> = self.workspace.context.doc.db.records().collect();
+        let mut db_records: Vec<_> = self.db.records().collect();
         db_records.sort_by(|a, b| a.uri.cmp(&b.uri));
         out.push_str("  \"asset_db_inventory\": [\n");
         for (idx, rec) in db_records.iter().enumerate() {
@@ -771,6 +968,51 @@ impl DesktopStudioApp {
         out.push_str("}\n");
         out
     }
+}
+
+/// Moves the package built in `folder` over the one in `out_dir`. Other files
+/// there stay. If a file cannot be moved, the old package is put back.
+fn replace_package(folder: &StagingDir, out_dir: &Path) -> Result<(), String> {
+    let (new, old) = (folder.file(NEW_PACKAGE), folder.file(OLD_PACKAGE));
+    let failed = |e: std::io::Error| {
+        format!(
+            "failed to replace the game package in {}: {e}",
+            out_dir.display()
+        )
+    };
+    let mut files = Vec::new();
+    for sub in ["", "assets"] {
+        for entry in std::fs::read_dir(new.join(sub)).map_err(failed)? {
+            let entry = entry.map_err(failed)?;
+            if entry.file_type().map_err(failed)?.is_file() {
+                files.push(Path::new(sub).join(entry.file_name()));
+            }
+        }
+        std::fs::create_dir_all(old.join(sub)).map_err(failed)?;
+        std::fs::create_dir_all(out_dir.join(sub)).map_err(failed)?;
+    }
+    let mut set_aside = Vec::new();
+    let mut moved = Vec::new();
+    let result = files.iter().try_for_each(|file| {
+        let target = out_dir.join(file);
+        if std::fs::symlink_metadata(&target).is_ok() {
+            std::fs::rename(&target, old.join(file))?;
+            set_aside.push(file);
+        }
+        std::fs::rename(new.join(file), &target)?;
+        moved.push(file);
+        Ok(())
+    });
+    let Err(error) = result else {
+        return Ok(());
+    };
+    for file in moved {
+        let _ = std::fs::rename(out_dir.join(file), new.join(file));
+    }
+    for file in set_aside {
+        let _ = std::fs::rename(old.join(file), out_dir.join(file));
+    }
+    Err(failed(error))
 }
 
 /// Bundles a self-contained, relocatable game package from explicit CLI asset/scene inputs
@@ -872,4 +1114,60 @@ pub fn export_portable_game_package(
     exe_override: Option<&Path>,
 ) -> Result<String, String> {
     export_portable_game_package_with_cli(out_dir, exe_override, None, None, None, None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scratch(name: &str) -> PathBuf {
+        crate::scratch::create_dir(foundation::native::resolve_scratch_dir(None), name)
+    }
+
+    #[test]
+    fn the_packaged_hero_is_the_one_the_dcc_export_writes() {
+        let path = scratch("package-hero").join("hero.glb");
+        let mut app = DesktopStudioApp::new_cpu_preview();
+        app.hero_anim_phase = 0.8;
+        let mut inputs = app.package_inputs().unwrap();
+        let glb = inputs.hero_glb().unwrap();
+        app.export_dcc_hero_glb(&path).unwrap();
+        assert!(glb == std::fs::read(&path).unwrap());
+        let uri = "dcc://hero/character_rig.glb";
+        assert_eq!(
+            inputs.db.get_by_uri(uri),
+            app.workspace.context.doc.db.get_by_uri(uri)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_package_that_cannot_be_replaced_is_put_back() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = scratch("package-rollback");
+        let out = dir.join("game");
+        let folder = StagingDir::create(dir.join("staged")).unwrap();
+        let new = folder.file(NEW_PACKAGE);
+        for (root, text) in [(&out, "old"), (&new, "new")] {
+            std::fs::create_dir_all(root.join("assets")).unwrap();
+            std::fs::write(root.join("PACKAGE_MANIFEST.txt"), text).unwrap();
+            std::fs::write(root.join("assets/level.bslevel"), text).unwrap();
+        }
+        let allow = |mode| {
+            let mode = std::fs::Permissions::from_mode(mode);
+            std::fs::set_permissions(out.join("assets"), mode).unwrap();
+        };
+        let read = |file: &str| std::fs::read_to_string(out.join(file)).unwrap();
+
+        allow(0o555);
+        let error = replace_package(&folder, &out);
+        allow(0o755);
+        assert!(error.unwrap_err().contains("failed to replace"));
+        assert_eq!(read("PACKAGE_MANIFEST.txt"), "old");
+        assert_eq!(read("assets/level.bslevel"), "old");
+
+        replace_package(&folder, &out).unwrap();
+        assert_eq!(read("PACKAGE_MANIFEST.txt"), "new");
+        assert_eq!(read("assets/level.bslevel"), "new");
+    }
 }

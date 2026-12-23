@@ -1,19 +1,30 @@
 //! Offline Studio render. The frame index is the clock for both the timeline and the muxer.
+//!
+//! [`DesktopStudioApp::export_media_mp4`] waits for the movie.
+//! [`DesktopStudioApp::start_mp4_export`] copies what the Media view shows and
+//! runs the same render, encode and check on a worker. The movie is written to a
+//! private folder and moved to its place once it is complete.
 use super::{
-    DesktopStudioApp, JsonValue, VIEWPORT_HEIGHT, VIEWPORT_WIDTH, capability_pipeline, parse_json,
-    resolve_studio_ffmpeg,
+    DesktopStudioApp, JsonValue, VIEWPORT_HEIGHT, VIEWPORT_WIDTH, VisBufferSceneSource,
+    capability_pipeline, parse_json, resolve_studio_ffmpeg,
 };
+use crate::background_actions::{BackgroundAction, StagingDir, Step};
+use crate::path_requests::{
+    check_parent_folder, check_writable_target, target_exists, write_file_staged,
+};
+use crate::studio_shell::StudioId;
 use std::{
     fs,
     io::Write,
-    path::Path,
+    path::{Path, PathBuf},
     process::Command,
-    sync::atomic::{AtomicU64, Ordering},
 };
 use timeline::time::{Rate, TICKS_PER_SECOND, Time};
+use timeline::view::TimelineView;
 
 const DEFAULT_RATE: Rate = Rate { num: 15, den: 1 };
 const RATE: usize = 22_050;
+const REEL_URI: &str = "media://deliverables/reel_master.mp4";
 
 #[derive(Debug, Clone, Copy)]
 struct ExportClock {
@@ -68,6 +79,25 @@ impl ExportClock {
     }
 }
 
+/// A complete, verified movie that is still in its private folder.
+struct StagedMovie {
+    path: PathBuf,
+    bytes: Vec<u8>,
+    clock: ExportClock,
+    /// Removes the folder once the movie has been moved out or dropped.
+    _folder: StagingDir,
+}
+
+/// Copies fields of the app into a closure that sets them on another app.
+macro_rules! copy_fields {
+    ($app:expr, $($field:ident),+ $(,)?) => {{
+        $(let $field = $app.$field.clone();)+
+        move |app: &mut DesktopStudioApp| {
+            $(app.$field = $field;)+
+        }
+    }};
+}
+
 impl DesktopStudioApp {
     /// Render the current Studio viewport at 15 frames per second.
     pub fn export_media_mp4(&mut self, out_path: &Path, frames: usize) -> Result<usize, String> {
@@ -86,120 +116,296 @@ impl DesktopStudioApp {
         rate: Rate,
     ) -> Result<usize, String> {
         let clock = ExportClock::new(frames, rate)?;
-        let samples = clock.samples;
         let ffmpeg = resolve_studio_ffmpeg()?;
-        let parent = out_path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or(Path::new("."));
-        fs::create_dir_all(parent).map_err(|e| format!("create MP4 output directory: {e}"))?;
         // Only publish a complete, verified file. A private staging directory also
         // prevents simultaneous exports from sharing raw frames or audio.
-        static NEXT: AtomicU64 = AtomicU64::new(0);
-        let dir = parent.join(format!(
-            ".studio-export-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
-        fs::create_dir(&dir).map_err(|e| format!("stage MP4 export: {e}"))?;
-        let raw = dir.join("frames.bgra");
-        let wav = dir.join("pattern.wav");
-        let movie = dir.join("reel.mp4");
-        let result = (|| {
-            let audio = capability_pipeline::execute_real_audio_dsp_wav(
-                &mut self.workspace.interactive.audio.clone(),
-                &mut asset_db::AssetDb::new(),
-            )?;
-            fs::write(&wav, &audio.wav_bytes).map_err(|e| format!("write export audio: {e}"))?;
-            let file = fs::File::create(&raw).map_err(|e| format!("create raw video: {e}"))?;
-            self.write_media_frames(std::io::BufWriter::new(file), clock)?;
-
-            run(Command::new(&ffmpeg)
-                .args([
-                    "-v",
-                    "error",
-                    "-xerror",
-                    "-f",
-                    "rawvideo",
-                    "-pix_fmt",
-                    "bgra",
-                    "-s",
-                    &format!("{VIEWPORT_WIDTH}x{VIEWPORT_HEIGHT}"),
-                    "-framerate",
-                    &clock.fps(),
-                    "-i",
-                ])
-                .arg(&raw)
-                .arg("-i")
-                .arg(&wav)
-                .args([
-                    "-c:v",
-                    "libopenh264",
-                    "-rc_mode",
-                    "bitrate",
-                    // Keep small source-frame label changes legible at 720p.
-                    "-b:v",
-                    "4M",
-                    "-pix_fmt",
-                    "yuv420p",
-                    // Preserve the sRGB framebuffer transfer. Use limited-range
-                    // BT.709 for RGB→YUV and declare the same values on decode.
-                    "-vf",
-                    "scale=out_color_matrix=bt709:out_range=tv",
-                    "-colorspace",
-                    "bt709",
-                    "-color_primaries",
-                    "bt709",
-                    "-color_trc",
-                    "iec61966-2-1",
-                    "-color_range",
-                    "tv",
-                    // OpenH264 can drop the primaries and transfer from the SPS.
-                    "-bsf:v",
-                    "h264_metadata=colour_primaries=1:transfer_characteristics=13:matrix_coefficients=1:video_full_range_flag=0",
-                    "-af",
-                    &format!("apad,atrim=end_sample={samples}"),
-                    "-c:a",
-                    "aac",
-                    "-movie_timescale",
-                    &RATE.to_string(),
-                ])
-                .arg(&movie))?;
-            verify_movie(&ffmpeg, &movie, clock, &audio.wav_bytes)?;
-
-            let bytes = fs::read(&movie).map_err(|e| format!("read verified MP4: {e}"))?;
-            fs::rename(&movie, out_path)
-                .map_err(|e| format!("publish MP4 {}: {e}", out_path.display()))?;
-            let len = bytes.len();
-            self.workspace.interactive.media.last_mp4_bytes = len;
-            self.workspace.context.doc.db.upsert(
-                "media://deliverables/reel_master.mp4",
-                asset_db::AssetKind::Generic,
-                bytes,
-                [
-                    ("format".into(), "mp4_h264_aac".into()),
-                    ("frames".into(), frames.to_string()),
-                    ("fps".into(), clock.fps()),
-                    ("audio_samples".into(), samples.to_string()),
-                    ("bytes".into(), len.to_string()),
-                ]
-                .into(),
-            );
-            Ok(len)
-        })();
-        for file in [raw, wav, movie] {
-            let _ = fs::remove_file(file);
-        }
-        let _ = fs::remove_dir(dir);
-        result
+        let folder = StagingDir::create(StagingDir::path_beside(out_path, "export"))?;
+        let undo_depth = self.media_history.depth();
+        let movie = self.stage_movie(folder, &ffmpeg, clock, undo_depth, &|_, _| Ok(()))?;
+        fs::rename(&movie.path, out_path)
+            .map_err(|e| format!("publish MP4 {}: {e}", out_path.display()))?;
+        Ok(self.record_movie(movie))
     }
 
-    fn write_media_frames(
+    /// Starts [`Self::export_media_mp4`] in the background and returns the job
+    /// number. The movie shows the Media view as it is now, whatever is edited
+    /// meanwhile. An existing file is replaced only by a complete movie.
+    pub fn start_mp4_export(&mut self, out_path: &Path, frames: usize) -> Result<u64, String> {
+        self.start_mp4_export_with_options(out_path, frames, true, true)
+    }
+
+    /// As [`Self::start_mp4_export`], for a path chosen in the path prompt.
+    pub fn start_mp4_export_with_options(
+        &mut self,
+        out_path: &Path,
+        frames: usize,
+        create_missing_parents: bool,
+        allow_overwrite: bool,
+    ) -> Result<u64, String> {
+        self.check_action_free(BackgroundAction::ExportMp4)?;
+        if !self.can_export_mp4_in_background() {
+            return Err("Switch to Media to export an MP4 in the background".into());
+        }
+        let clock = ExportClock::new(frames, DEFAULT_RATE)?;
+        check_parent_folder(out_path, create_missing_parents)?;
+        check_writable_target(out_path)?;
+        if !allow_overwrite && target_exists(out_path) {
+            return Err(format!(
+                "Target exists — refusing to overwrite {}",
+                out_path.display()
+            ));
+        }
+        self.verify_invariants()?;
+        let show_scene = self.copy_media_scene()?;
+        let undo_depth = self.media_history.depth();
+        let recorded = self.recorded_reel_version();
+        let out_path = out_path.to_owned();
+        let staging = StagingDir::path_beside(&out_path, "export");
+        let folder = staging.clone();
+        self.start_action(BackgroundAction::ExportMp4, Some(staging), move |step| {
+            let ffmpeg = resolve_studio_ffmpeg()?;
+            step(0.02, "copying the scene")?;
+            let mut scene = Self::new_cpu_preview();
+            show_scene(&mut scene);
+            let folder = StagingDir::create(folder)?;
+            let movie = scene.stage_movie(folder, &ffmpeg, clock, undo_depth, step)?;
+            Ok(Box::new(move |app: &mut Self| {
+                write_file_staged(
+                    &out_path,
+                    create_missing_parents,
+                    allow_overwrite,
+                    |staged| {
+                        fs::rename(&movie.path, staged)
+                            .map_err(|e| format!("publish MP4 {}: {e}", out_path.display()))
+                    },
+                )?;
+                let len = movie.bytes.len();
+                // A reel recorded since the start is newer than this one.
+                if app.recorded_reel_version() == recorded {
+                    app.record_movie(movie);
+                }
+                Ok(format!("MP4 exported ({len}B)"))
+            }))
+        })
+    }
+
+    /// The worker copies what the Media view draws. The other views have live
+    /// previews that cannot be copied.
+    pub(crate) fn can_export_mp4_in_background(&self) -> bool {
+        self.active_studio == StudioId::Media
+    }
+
+    fn recorded_reel_version(&self) -> Option<u64> {
+        let reel = self.workspace.context.doc.db.get_by_uri(REEL_URI)?;
+        Some(reel.version)
+    }
+
+    /// Copies everything `compose_current_frame` and the timeline drivers read in
+    /// the Media view. The result sets it on the worker's own app.
+    fn copy_media_scene(&mut self) -> Result<impl FnOnce(&mut Self) + Send + 'static, String> {
+        // The theme may have been changed since the last frame was drawn.
+        self.sync_shell_appearance();
+        let fields = copy_fields!(
+            self,
+            shell_appearance,
+            active_studio,
+            last_outcome,
+            orbit_yaw,
+            orbit_pitch,
+            camera_zoom,
+            camera_pan_offset,
+            imported_focus,
+            paused,
+            frame_index,
+            adaptive_enabled,
+            adaptive_viz,
+            use_gpu_visbuffer,
+            use_gpu_two_pass,
+            gpu_backend_label,
+            gpu_rgba_scratch,
+            last_gpu_cut_stats,
+            vis_scene_source,
+            sculpt_mode,
+            brush,
+            sculpt_stamps,
+            sculpt_refit_count,
+            last_refit_us,
+            placement_tool,
+            placed_entities,
+            selected_entity_id,
+            playtest,
+            active_biome,
+            mode_status,
+            timeline_sample,
+            hero_anim_phase,
+            pen_pressure,
+            pen_active,
+            last_input_latency_ms,
+            viewport_inspector,
+            gi_grid,
+            cut_config,
+        );
+        let live = &self.timeline_view;
+        let mut timeline_view = TimelineView::new(
+            live.timeline.clone(),
+            live.zoom(),
+            live.scroll(),
+            live.size(),
+        )
+        .map_err(|e| format!("copy the timeline: {e:?}"))?;
+        timeline_view.playhead = live.playhead;
+        timeline_view.selection = live.selection;
+
+        let workspace = &self.workspace;
+        let (theme, theme_generation) = (workspace.theme, workspace.theme_generation);
+        let (active_mode, panels) = (workspace.active_mode, workspace.panels.clone());
+        let keymap = workspace.keymap.clone();
+        let interactive = workspace.interactive.clone();
+        let db = workspace.context.doc.db.clone();
+        let dag = self.dag().clone();
+        let imported = self.vis_scene_source == VisBufferSceneSource::ImportedMesh
+            && self.imported_dag.is_some();
+        Ok(move |app: &mut Self| {
+            fields(app);
+            app.timeline_view = timeline_view;
+            app.workspace.theme = theme;
+            app.workspace.theme_generation = theme_generation;
+            app.workspace.keymap = keymap;
+            app.workspace.active_mode = active_mode;
+            app.workspace.panels = panels;
+            app.workspace.interactive = interactive;
+            app.workspace.context.doc.db = db;
+            if imported {
+                app.imported_dag = Some(dag);
+            } else {
+                app.mutable_grid.dag = dag;
+            }
+        })
+    }
+
+    /// Renders, encodes and checks the movie in `folder`.
+    fn stage_movie(
+        &mut self,
+        folder: StagingDir,
+        ffmpeg: &Path,
+        clock: ExportClock,
+        undo_depth: usize,
+        step: Step<'_>,
+    ) -> Result<StagedMovie, String> {
+        let samples = clock.samples;
+        let raw = folder.file("frames.bgra");
+        let wav = folder.file("pattern.wav");
+        let movie = folder.file("reel.mp4");
+        let audio = capability_pipeline::execute_real_audio_dsp_wav(
+            &mut self.workspace.interactive.audio.clone(),
+            &mut asset_db::AssetDb::new(),
+        )?;
+        fs::write(&wav, &audio.wav_bytes).map_err(|e| format!("write export audio: {e}"))?;
+        let file = fs::File::create(&raw).map_err(|e| format!("create raw video: {e}"))?;
+        self.render_media_frames(std::io::BufWriter::new(file), clock, undo_depth, step)?;
+
+        step(0.75, "encoding")?;
+        run(Command::new(ffmpeg)
+            .args([
+                "-v",
+                "error",
+                "-xerror",
+                "-f",
+                "rawvideo",
+                "-pix_fmt",
+                "bgra",
+                "-s",
+                &format!("{VIEWPORT_WIDTH}x{VIEWPORT_HEIGHT}"),
+                "-framerate",
+                &clock.fps(),
+                "-i",
+            ])
+            .arg(&raw)
+            .arg("-i")
+            .arg(&wav)
+            .args([
+                "-c:v",
+                "libopenh264",
+                "-rc_mode",
+                "bitrate",
+                // Keep small source-frame label changes legible at 720p.
+                "-b:v",
+                "4M",
+                "-pix_fmt",
+                "yuv420p",
+                // Preserve the sRGB framebuffer transfer. Use limited-range
+                // BT.709 for RGB→YUV and declare the same values on decode.
+                "-vf",
+                "scale=out_color_matrix=bt709:out_range=tv",
+                "-colorspace",
+                "bt709",
+                "-color_primaries",
+                "bt709",
+                "-color_trc",
+                "iec61966-2-1",
+                "-color_range",
+                "tv",
+                // OpenH264 can drop the primaries and transfer from the SPS.
+                "-bsf:v",
+                "h264_metadata=colour_primaries=1:transfer_characteristics=13:matrix_coefficients=1:video_full_range_flag=0",
+                "-af",
+                &format!("apad,atrim=end_sample={samples}"),
+                "-c:a",
+                "aac",
+                "-movie_timescale",
+                &RATE.to_string(),
+            ])
+            .arg(&movie))?;
+        step(0.9, "checking the movie")?;
+        verify_movie(ffmpeg, &movie, clock, &audio.wav_bytes)?;
+
+        let bytes = fs::read(&movie).map_err(|e| format!("read verified MP4: {e}"))?;
+        Ok(StagedMovie {
+            path: movie,
+            bytes,
+            clock,
+            _folder: folder,
+        })
+    }
+
+    /// Makes a published movie the project's current reel. Returns its size.
+    fn record_movie(&mut self, movie: StagedMovie) -> usize {
+        let StagedMovie { bytes, clock, .. } = movie;
+        let len = bytes.len();
+        self.workspace.interactive.media.last_mp4_bytes = len;
+        self.workspace.context.doc.db.upsert(
+            REEL_URI,
+            asset_db::AssetKind::Generic,
+            bytes,
+            [
+                ("format".into(), "mp4_h264_aac".into()),
+                ("frames".into(), clock.frames.to_string()),
+                ("fps".into(), clock.fps()),
+                ("audio_samples".into(), clock.samples.to_string()),
+                ("bytes".into(), len.to_string()),
+            ]
+            .into(),
+        );
+        len
+    }
+
+    #[cfg(test)]
+    fn write_media_frames(&mut self, writer: impl Write, clock: ExportClock) -> Result<(), String> {
+        let undo_depth = self.media_history.depth();
+        self.render_media_frames(writer, clock, undo_depth, &|_, _| Ok(()))
+    }
+
+    /// Writes raw frames in the selected theme. `undo_depth` is the number the
+    /// Media panel shows, which a worker cannot take from its own empty history.
+    fn render_media_frames(
         &mut self,
         mut writer: impl Write,
         clock: ExportClock,
+        undo_depth: usize,
+        step: Step<'_>,
     ) -> Result<(), String> {
         self.verify_invariants()?;
+        self.sync_shell_appearance();
         let media = &self.workspace.interactive.media;
         let seconds = media.playhead_sec;
         let length_ticks = f64::from(media.timeline_len_sec) * TICKS_PER_SECOND as f64;
@@ -213,7 +419,8 @@ impl DesktopStudioApp {
         let length = Time(length_ticks.round() as i64);
         let camera = self.compute_camera_view();
         let cut = self.dag().select_cut(&camera, &self.cut_config);
-        let preview = super::StudioFramebuffer::new(VIEWPORT_WIDTH, VIEWPORT_HEIGHT);
+        let mut preview = super::StudioFramebuffer::new(VIEWPORT_WIDTH, VIEWPORT_HEIGHT);
+        preview.set_chrome_palette(self.framebuffer.palette(), self.framebuffer.theme().clone());
         let saved = (
             self.timeline_view.playhead,
             self.timeline_sample,
@@ -225,6 +432,10 @@ impl DesktopStudioApp {
         let result = (|| {
             let mut row = Vec::with_capacity(VIEWPORT_WIDTH * 4);
             for i in 0..clock.frames {
+                step(
+                    0.1 + 0.65 * i as f32 / clock.frames as f32,
+                    &format!("rendering frame {} of {}", i + 1, clock.frames),
+                )?;
                 let t = clock.position(start, length, i);
                 // Seconds are a display value only. Feeding them back into the
                 // drivers loses a source frame at e.g. 1 + 2/15 seconds.
@@ -232,6 +443,7 @@ impl DesktopStudioApp {
                     (t.0 as f64 / TICKS_PER_SECOND as f64) as f32;
                 self.timeline_view.scrub_to(t);
                 self.evaluate_live_timeline();
+                self.timeline_sample.undo_depth = undo_depth;
                 self.compose_current_frame(&camera);
                 for pixels in self.framebuffer().pixels().chunks(VIEWPORT_WIDTH) {
                     row.clear();
@@ -485,6 +697,74 @@ mod tests {
     }
 
     #[test]
+    fn frames_use_the_selected_theme() {
+        let mut app = DesktopStudioApp::new_cpu_preview();
+        app.select_studio(StudioId::Media);
+        let clock = ExportClock::new(1, DEFAULT_RATE).unwrap();
+        let mut dark = Vec::new();
+        app.write_media_frames(&mut dark, clock).unwrap();
+        // Changed on the workspace, as scripts do, and not drawn yet.
+        app.workspace
+            .set_theme(crate::studio_shell::StudioTheme::DaylightCad);
+        let mut daylight = Vec::new();
+        app.write_media_frames(&mut daylight, clock).unwrap();
+        assert!(daylight != dark);
+
+        app.sync_timeline_playhead_from_media();
+        app.evaluate_live_timeline();
+        let camera = app.compute_camera_view();
+        app.last_cut = app.dag().select_cut(&camera, &app.cut_config);
+        app.compose_current_frame(&camera);
+        let shown: Vec<u8> = app
+            .framebuffer()
+            .pixels()
+            .iter()
+            .flat_map(|px| px.to_le_bytes())
+            .collect();
+        assert!(daylight == shown, "the reel must look like the window");
+    }
+
+    /// The raw frames show what a lossy movie could hide.
+    #[test]
+    fn a_copied_scene_draws_the_same_frames() {
+        let mut app = DesktopStudioApp::new_cpu_preview();
+        app.select_studio(StudioId::Media);
+        app.set_theme(crate::studio_shell::StudioTheme::HighContrast);
+        app.workspace.interactive.media.scrub_to(3.5);
+        app.sync_timeline_playhead_from_media();
+        app.execute_mode_ui_action(crate::modes_ui::ModeUiAction::MediaSplitClip)
+            .unwrap();
+        assert!(app.media_history.depth() > 0);
+        app.orbit_yaw = 1.2;
+        app.camera_pan_offset = [3.0, 1.0, -2.0];
+        app.mode_status = "drawn in the frame".into();
+        app.step_and_render().unwrap();
+
+        let clock = ExportClock::new(2, DEFAULT_RATE).unwrap();
+        let mut expected = Vec::new();
+        app.write_media_frames(&mut expected, clock).unwrap();
+
+        let undo_depth = app.media_history.depth();
+        let show_scene = app.copy_media_scene().unwrap();
+        // Later edits stay out of the copy.
+        app.orbit_yaw = 0.0;
+        app.workspace.interactive.media.scrub_to(9.0);
+        app.set_theme(crate::studio_shell::StudioTheme::DaylightCad);
+        let copied = std::thread::spawn(move || {
+            let mut scene = DesktopStudioApp::new_cpu_preview();
+            show_scene(&mut scene);
+            let mut frames = Vec::new();
+            scene
+                .render_media_frames(&mut frames, clock, undo_depth, &|_, _| Ok(()))
+                .map(|()| frames)
+        })
+        .join()
+        .unwrap()
+        .unwrap();
+        assert!(copied == expected);
+    }
+
+    #[test]
     fn bar_end_and_reel_end_round_once() {
         let mut app = DesktopStudioApp::new();
         for (tempo, samples) in [(60., 88_200), (120., 44_100), (240., 22_050)] {
@@ -574,14 +854,18 @@ mod tests {
         let Some(JsonValue::Array(streams)) = root.get_mut("streams") else {
             panic!("missing streams")
         };
-        let video = streams.iter_mut().find(|s| {
-            s.get("codec_name").and_then(JsonValue::as_str) == Some("h264")
-        });
+        let video = streams
+            .iter_mut()
+            .find(|s| s.get("codec_name").and_then(JsonValue::as_str) == Some("h264"));
         let Some(JsonValue::Object(fields)) = video else {
             panic!("missing video stream")
         };
         assert!(fields.remove("color_transfer").is_some());
-        assert!(verify_timing(&untagged, clock).unwrap_err().contains("sRGB transfer"));
+        assert!(
+            verify_timing(&untagged, clock)
+                .unwrap_err()
+                .contains("sRGB transfer")
+        );
         for kind in ["video", "audio"] {
             let mut displaced = info.clone();
             let JsonValue::Object(root) = &mut displaced else {
