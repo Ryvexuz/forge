@@ -142,6 +142,12 @@ impl MediaStudioState {
     }
 
     pub fn export_edl_and_publish(&mut self, doc: &mut LiveDocument) -> Result<(String, String), String> {
+        let edl = self.encode_edl()?;
+        let uri = self.publish_edl(doc, &edl);
+        Ok((uri, edl))
+    }
+
+    pub(crate) fn encode_edl(&self) -> Result<String, String> {
         let specs: Vec<EdlClipSpec<'_>> = self
             .clips
             .iter()
@@ -153,7 +159,10 @@ impl MediaStudioState {
                 gain_db: c.gain_db,
             })
             .collect();
-        let edl = export_edl_text("BROADSWORD_MEDIA_TIMELINE", &specs)?;
+        export_edl_text("BROADSWORD_MEDIA_TIMELINE", &specs)
+    }
+
+    pub(crate) fn publish_edl(&mut self, doc: &mut LiveDocument, edl: &str) -> String {
         self.last_edl_bytes = edl.len();
 
         let uri = "media://timelines/master.edl".to_string();
@@ -162,6 +171,6 @@ impl MediaStudioState {
         meta.insert("clips".into(), self.clips.len().to_string());
         doc.db
             .upsert(&uri, AssetKind::Generic, edl.as_bytes().to_vec(), meta);
-        Ok((uri, edl))
+        uri
     }
 }
