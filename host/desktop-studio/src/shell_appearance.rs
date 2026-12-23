@@ -2,6 +2,7 @@
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, Weak};
 
 use editor_shell::hotkey::{Chord, Keymap as EditorKeymap};
@@ -122,6 +123,8 @@ fn build_editor_keymap_lossy(bindings: &BTreeMap<String, String>) -> EditorKeyma
 #[derive(Debug)]
 pub struct ShellAppearanceState {
     active_theme: ActiveTheme,
+    /// The file the custom theme came from.
+    custom_theme_path: Option<PathBuf>,
     synced_workspace_theme: StudioTheme,
     synced_workspace_theme_gen: u64,
     keymap: Keymap,
@@ -140,6 +143,7 @@ impl Clone for ShellAppearanceState {
         }));
         Self {
             active_theme: self.active_theme.clone(),
+            custom_theme_path: self.custom_theme_path.clone(),
             synced_workspace_theme: self.synced_workspace_theme,
             synced_workspace_theme_gen: self.synced_workspace_theme_gen,
             keymap: self.keymap.clone(),
@@ -162,6 +166,7 @@ impl Default for ShellAppearanceState {
         register_pending_theme_link(&linked_theme);
         Self {
             active_theme: ActiveTheme::default(),
+            custom_theme_path: None,
             synced_workspace_theme: StudioTheme::DarkForge,
             synced_workspace_theme_gen: 0,
             keymap,
@@ -176,6 +181,16 @@ impl Default for ShellAppearanceState {
 impl ShellAppearanceState {
     pub fn active_theme(&self) -> &ActiveTheme {
         &self.active_theme
+    }
+
+    /// The file the custom theme was loaded from, or the one the settings name
+    /// but that could not be loaded.
+    pub fn custom_theme_path(&self) -> Option<&Path> {
+        self.custom_theme_path.as_deref()
+    }
+
+    pub(crate) fn keep_custom_theme_path(&mut self, path: PathBuf) {
+        self.custom_theme_path = Some(path);
     }
 
     pub fn preset_theme(&self) -> Option<StudioTheme> {
@@ -203,12 +218,14 @@ impl ShellAppearanceState {
 
     pub fn set_theme(&mut self, theme: StudioTheme) {
         self.active_theme = ActiveTheme::Preset(theme);
+        self.custom_theme_path = None;
         self.last_error = None;
         self.publish_theme_to_link();
     }
 
     pub fn set_custom_theme(&mut self, theme: EditorTheme) {
         self.active_theme = ActiveTheme::Custom(theme);
+        self.custom_theme_path = None;
         self.last_error = None;
         self.publish_theme_to_link();
     }
@@ -217,6 +234,7 @@ impl ShellAppearanceState {
         match theme::load(text) {
             Ok(parsed) => {
                 self.active_theme = ActiveTheme::Custom(parsed);
+                self.custom_theme_path = None;
                 self.last_error = None;
                 self.publish_theme_to_link();
                 Ok(())
@@ -234,6 +252,7 @@ impl ShellAppearanceState {
 
     pub fn reset_theme(&mut self) {
         self.active_theme = ActiveTheme::Preset(StudioTheme::DarkForge);
+        self.custom_theme_path = None;
         self.last_error = None;
         self.publish_theme_to_link();
     }
@@ -374,6 +393,7 @@ impl ShellAppearanceState {
             || ws_theme_gen != self.synced_workspace_theme_gen
         {
             self.active_theme = ActiveTheme::Preset(ws_theme);
+            self.custom_theme_path = None;
             self.synced_workspace_theme = ws_theme;
             self.synced_workspace_theme_gen = ws_theme_gen;
             self.publish_theme_to_link();
@@ -425,27 +445,50 @@ impl DesktopStudioApp {
 
     /// Selects a built-in [`StudioTheme`] and updates workspace + rendered framebuffer palette.
     pub fn set_theme(&mut self, theme: StudioTheme) {
+        self.attach_pending_user_settings();
         self.workspace.set_theme(theme);
         self.shell_appearance.set_theme(theme);
         self.shell_appearance
             .mark_workspace_theme_synced(theme, self.workspace.theme_generation);
         self.apply_shell_theme_to_framebuffer();
+        self.persist_user_settings();
     }
 
     /// Applies a custom `editor_shell::theme::Theme` directly to shell rendering.
     pub fn set_custom_theme(&mut self, theme: EditorTheme) {
+        self.attach_pending_user_settings();
         self.shell_appearance.set_custom_theme(theme);
         self.shell_appearance
             .mark_workspace_theme_synced(self.workspace.theme, self.workspace.theme_generation);
         self.apply_shell_theme_to_framebuffer();
+        self.persist_user_settings();
     }
 
     /// Parses and applies an `editor_shell::theme` v1 document (`schema=1`).
     pub fn load_theme_text(&mut self, text: &str) -> Result<(), ThemeError> {
+        self.attach_pending_user_settings();
         self.shell_appearance.load_theme_text(text)?;
         self.shell_appearance
             .mark_workspace_theme_synced(self.workspace.theme, self.workspace.theme_generation);
         self.apply_shell_theme_to_framebuffer();
+        self.persist_user_settings();
+        Ok(())
+    }
+
+    /// Loads a custom theme file and remembers its path in the user settings.
+    pub fn load_theme_file(&mut self, path: &Path) -> Result<(), String> {
+        self.attach_pending_user_settings();
+        let fail = |why: String| format!("Theme file {} not loaded: {why}", path.display());
+        let absolute = std::path::absolute(path).map_err(|e| fail(e.to_string()))?;
+        let text = std::fs::read_to_string(&absolute).map_err(|e| fail(e.to_string()))?;
+        self.shell_appearance
+            .load_theme_text(&text)
+            .map_err(|e| fail(e.to_string()))?;
+        self.shell_appearance.keep_custom_theme_path(absolute);
+        self.shell_appearance
+            .mark_workspace_theme_synced(self.workspace.theme, self.workspace.theme_generation);
+        self.apply_shell_theme_to_framebuffer();
+        self.persist_user_settings();
         Ok(())
     }
 
@@ -466,6 +509,7 @@ impl DesktopStudioApp {
         self.workspace.keymap = self.shell_appearance.keymap().clone();
         self.shell_appearance
             .mark_workspace_bindings_synced(&self.workspace.keymap.bindings);
+        self.persist_user_settings();
         Ok(canonical)
     }
 
@@ -481,6 +525,7 @@ impl DesktopStudioApp {
         self.workspace.keymap = self.shell_appearance.keymap().clone();
         self.shell_appearance
             .mark_workspace_bindings_synced(&self.workspace.keymap.bindings);
+        self.persist_user_settings();
         Ok(canonical)
     }
 
@@ -496,6 +541,7 @@ impl DesktopStudioApp {
         self.workspace.keymap = self.shell_appearance.keymap().clone();
         self.shell_appearance
             .mark_workspace_bindings_synced(&self.workspace.keymap.bindings);
+        self.persist_user_settings();
         Ok(canonical)
     }
 
@@ -506,15 +552,29 @@ impl DesktopStudioApp {
         self.workspace.keymap = self.shell_appearance.keymap().clone();
         self.shell_appearance
             .mark_workspace_bindings_synced(&self.workspace.keymap.bindings);
+        self.persist_user_settings();
         Ok(removed)
     }
 
     /// Restores the default shortcut bindings across both appearance state and workspace.
     pub fn reset_shortcuts(&mut self) {
+        self.attach_pending_user_settings();
         self.shell_appearance.reset_shortcuts();
         self.workspace.keymap = self.shell_appearance.keymap().clone();
         self.shell_appearance
             .mark_workspace_bindings_synced(&self.workspace.keymap.bindings);
+        self.persist_user_settings();
+    }
+
+    /// Puts `keymap` in force on both sides.
+    pub(crate) fn adopt_keymap(&mut self, keymap: Keymap) {
+        self.shell_appearance.keymap = keymap.clone();
+        self.shell_appearance.editor_keymap = keymap
+            .to_editor_keymap()
+            .unwrap_or_else(|_| build_editor_keymap_lossy(&keymap.bindings));
+        self.shell_appearance
+            .mark_workspace_bindings_synced(&keymap.bindings);
+        self.workspace.keymap = keymap;
     }
 
     /// Resolves `chord` against the active shortcut keymap.
@@ -532,6 +592,7 @@ impl DesktopStudioApp {
 
     /// Reconciles `self.shell_appearance`, `self.workspace`, and `self.framebuffer`.
     pub fn sync_shell_appearance(&mut self) {
+        self.attach_pending_user_settings();
         // 1. Reconcile theme: workspace wins only if externally changed since last sync;
         //    otherwise direct mutations on `self.shell_appearance` propagate outward.
         if self.workspace.theme != self.shell_appearance.synced_workspace_theme
@@ -560,15 +621,18 @@ impl DesktopStudioApp {
         }
 
         self.apply_shell_theme_to_framebuffer();
+        self.persist_user_settings();
     }
 
     pub(crate) fn sync_shell_appearance_from_workspace(&mut self) {
+        self.attach_pending_user_settings();
         self.shell_appearance.sync_from_workspace(
             self.workspace.theme,
             self.workspace.theme_generation,
             &self.workspace.keymap.bindings,
         );
         self.apply_shell_theme_to_framebuffer();
+        self.persist_user_settings();
     }
 
     fn apply_shell_theme_to_framebuffer(&mut self) {

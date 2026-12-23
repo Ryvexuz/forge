@@ -2,6 +2,9 @@
 
 use std::path::PathBuf;
 
+use desktop_studio::studio_settings::{
+    default_user_settings_path, enable_user_settings_on_this_thread,
+};
 use desktop_studio::{
     StudioCliInputs, analyze_latency_csv_path, export_deliverables_bundle_with_session,
     export_portable_game_package_with_cli, run_interactive_with_assets,
@@ -23,10 +26,21 @@ fn refuse_with(mode: &str, conflicts: &[(&str, bool)]) {
     }
 }
 
+/// Only windowed runs keep the user's theme and shortcuts. Agent, script and
+/// headless runs never call this, so they never read or write that file.
+fn use_user_settings() {
+    if let Some(path) = default_user_settings_path(|key| std::env::var_os(key)) {
+        enable_user_settings_on_this_thread(path);
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.first().is_some_and(|arg| arg == "--agent") {
-        if args.get(1).is_some_and(|arg| arg == "--help" || arg == "-h") {
+        if args
+            .get(1)
+            .is_some_and(|arg| arg == "--help" || arg == "-h")
+        {
             println!("{}", desktop_studio::agent_stdio::USAGE);
             return;
         }
@@ -41,6 +55,7 @@ fn main() {
             eprintln!("Usage: broadsword-studio --trails <trusted-local-directory>");
             std::process::exit(1);
         }
+        use_user_settings();
         if let Err(err) = desktop_studio::run_trails(args[1].as_ref()) {
             eprintln!("broadsword_studio: {err}");
             std::process::exit(1);
@@ -52,6 +67,7 @@ fn main() {
             eprintln!("Usage: broadsword-studio --notebook <trusted-local.book>");
             std::process::exit(1);
         }
+        use_user_settings();
         if let Err(err) = desktop_studio::run_notebook(args[1].as_ref()) {
             eprintln!("broadsword_studio: {err}");
             std::process::exit(1);
@@ -89,6 +105,7 @@ fn main() {
             eprintln!("Usage: broadsword-studio --cut <trusted-local-directory>");
             std::process::exit(1);
         }
+        use_user_settings();
         if let Err(err) = desktop_studio::run_offline_cut(args[1].as_ref()) {
             eprintln!("broadsword_studio: {err}");
             std::process::exit(1);
@@ -100,6 +117,7 @@ fn main() {
             eprintln!("Usage: broadsword-studio --mix <local-project.daw>");
             std::process::exit(1);
         }
+        use_user_settings();
         if let Err(err) = desktop_studio::run_offline_mix(args[1].as_ref()) {
             eprintln!("broadsword_studio: {err}");
             std::process::exit(1);
@@ -111,6 +129,7 @@ fn main() {
             eprintln!("Usage: broadsword-studio --debug-rust <trusted-program> <source.rs>");
             std::process::exit(1);
         }
+        use_user_settings();
         if let Err(err) = desktop_studio::run_rust_debug(args[1].as_ref(), args[2].as_ref()) {
             eprintln!("broadsword_studio: {err}");
             std::process::exit(1);
@@ -118,6 +137,7 @@ fn main() {
         return;
     }
     if args.is_empty() {
+        use_user_settings();
         if let Err(err) = run_interactive_with_assets(None, None, None, None, None, false, None) {
             eprintln!("broadsword_studio: error: {err}");
             std::process::exit(1);
@@ -168,7 +188,9 @@ fn main() {
             "--session" => {
                 i += 1;
                 let Some(raw) = args.get(i) else {
-                    eprintln!("broadsword_studio: --session requires a .bssession path. Open a numbered .recovery-NNN.bssession file the same way.");
+                    eprintln!(
+                        "broadsword_studio: --session requires a .bssession path. Open a numbered .recovery-NNN.bssession file the same way."
+                    );
                     std::process::exit(1);
                 };
                 session_path = Some(PathBuf::from(raw));
@@ -192,7 +214,9 @@ fn main() {
             "--export-deliverables" => {
                 i += 1;
                 let Some(raw) = args.get(i) else {
-                    eprintln!("broadsword_studio: --export-deliverables requires an output directory");
+                    eprintln!(
+                        "broadsword_studio: --export-deliverables requires an output directory"
+                    );
                     std::process::exit(1);
                 };
                 deliverables_dir = Some(PathBuf::from(raw));
@@ -242,14 +266,26 @@ fn main() {
                 corrupt = true;
             }
             "--help" | "-h" => {
-                println!("broadsword-studio --trails <trusted-local-directory>\nCreate a Habit level or use Open Last in an existing project folder.");
-                println!("broadsword-studio --notebook <trusted-local.book>\nRun and edit a Matrix Lang notebook in Sim. Save Copy writes a new sibling.");
-                println!("broadsword-studio --cut <trusted-local-directory>\nEdit a Glass Orchard cut and export a new MOV.");
-                println!("broadsword-studio --mix <local-project.daw>\nOpen a four-strip recording for offline editing and export.");
-                println!("broadsword-studio --debug-rust <trusted-program> <source.rs>\nOpens a read-only preview. Select a line and click Break + Run to execute.");
-                println!("broadsword-studio --agent [--mcp] [--grant <scope>,...] [--out <dir>] [--max-commands <n>] [--deny <tool>]\nServe local JSON-RPC (MCP with --mcp) on stdin/stdout. Read-only unless granted. See --agent --help.");
                 println!(
-                    "Usage: broadsword-studio [--level <path.bslevel>] [--obj <path.obj>] [--glb <path.glb>] [--session <path.bssession>] [--log-latency <path.csv>] [--analyze-latency <path.csv>] [--script <path.bs>] [--play] [--export-deliverables <dir>] [--package-game <dir>] [--smoke-frames <n>] [--corrupt-studio] [--assets <dir>]\nInteractive --session keeps a numbered recovery copy beside the project during edits. After interruption open that copy with --session.\n--script loads --session/--level/--obj/--glb/--assets first; project_save writes back to --session.\n--export-deliverables --session <path> exports that saved project.\nIn the window: Ctrl+S Save, Ctrl+Shift+S Save As, Ctrl+O Open, Ctrl+N New, F6/F7 quick save/reload, Ctrl+L / Ctrl+Shift+L level save/load."
+                    "broadsword-studio --trails <trusted-local-directory>\nCreate a Habit level or use Open Last in an existing project folder."
+                );
+                println!(
+                    "broadsword-studio --notebook <trusted-local.book>\nRun and edit a Matrix Lang notebook in Sim. Save Copy writes a new sibling."
+                );
+                println!(
+                    "broadsword-studio --cut <trusted-local-directory>\nEdit a Glass Orchard cut and export a new MOV."
+                );
+                println!(
+                    "broadsword-studio --mix <local-project.daw>\nOpen a four-strip recording for offline editing and export."
+                );
+                println!(
+                    "broadsword-studio --debug-rust <trusted-program> <source.rs>\nOpens a read-only preview. Select a line and click Break + Run to execute."
+                );
+                println!(
+                    "broadsword-studio --agent [--mcp] [--grant <scope>,...] [--out <dir>] [--max-commands <n>] [--deny <tool>]\nServe local JSON-RPC (MCP with --mcp) on stdin/stdout. Read-only unless granted. See --agent --help."
+                );
+                println!(
+                    "Usage: broadsword-studio [--level <path.bslevel>] [--obj <path.obj>] [--glb <path.glb>] [--session <path.bssession>] [--log-latency <path.csv>] [--analyze-latency <path.csv>] [--script <path.bs>] [--play] [--export-deliverables <dir>] [--package-game <dir>] [--smoke-frames <n>] [--corrupt-studio] [--assets <dir>]\nInteractive --session keeps a numbered recovery copy beside the project during edits. After interruption open that copy with --session.\n--script loads --session/--level/--obj/--glb/--assets first; project_save writes back to --session.\n--export-deliverables --session <path> exports that saved project.\nIn the window: Ctrl+S Save, Ctrl+Shift+S Save As, Ctrl+O Open, Ctrl+N New, F6/F7 quick save/reload, Ctrl+L / Ctrl+Shift+L level save/load.\nThe window remembers theme and shortcuts per user; BROADSWORD_STUDIO_SETTINGS names another file, or turns this off when empty."
                 );
                 return;
             }
@@ -354,6 +390,7 @@ fn main() {
     }
 
     if smoke_frames.is_none() && !corrupt {
+        use_user_settings();
         if let Err(err) = run_interactive_with_assets(
             level_path.as_deref(),
             obj_path.as_deref(),
