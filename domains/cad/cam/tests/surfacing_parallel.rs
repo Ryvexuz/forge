@@ -1,6 +1,9 @@
 //! Parallel drop-cutter grid sampling parity and determinism tests.
 
-use cam::surfacing::{default_surfacing_workers, generate_surface_toolpath_with_workers};
+use cam::surfacing::{
+    MAX_SURFACING_WORKERS, default_surfacing_workers, effective_surfacing_workers,
+    generate_surface_toolpath_with_workers,
+};
 use cam::{
     CuttingParams, Operation, StockSpec, SurfaceBackplotConfig, SurfaceIndex, SurfaceMesh,
     SurfaceStrategy, ToolMove, ToolSpec, export_gcode_rs274, generate_toolpath,
@@ -167,6 +170,34 @@ fn test_params() -> CuttingParams {
 #[test]
 fn default_worker_count_is_at_least_one() {
     assert!(default_surfacing_workers() >= 1);
+}
+
+#[test]
+fn requested_worker_count_is_capped() {
+    assert!(default_surfacing_workers() <= MAX_SURFACING_WORKERS);
+    for requested in [MAX_SURFACING_WORKERS + 1, 10_000, usize::MAX] {
+        assert_eq!(
+            effective_surfacing_workers(requested, usize::MAX),
+            MAX_SURFACING_WORKERS
+        );
+    }
+    assert_eq!(effective_surfacing_workers(0, 100), 1);
+    assert_eq!(effective_surfacing_workers(4, 0), 1);
+    assert_eq!(effective_surfacing_workers(4, 100), 4);
+    assert_eq!(effective_surfacing_workers(usize::MAX, 3), 3);
+
+    // An absurd request over many rows stays bit-identical to a sequential run.
+    let mesh = heightfield(-6.0, 6.0, -6.0, 6.0, 12, 12, asymmetric_dome_z);
+    let index = SurfaceIndex::new(&mesh).unwrap();
+    let tool = test_ball();
+    let xs = linspace(-6.0, 6.0, 5);
+    let ys = linspace(-6.0, 6.0, 1000);
+    let grid = index.sample_drop_cutter_grid_with_workers(&tool, &xs, &ys, usize::MAX);
+    assert_grid_bit_exact(
+        &grid,
+        &sequential_grid(&index, &tool, &xs, &ys),
+        "w=usize::MAX",
+    );
 }
 
 #[test]

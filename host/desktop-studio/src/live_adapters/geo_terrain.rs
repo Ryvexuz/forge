@@ -15,8 +15,6 @@
 //! standalone (zero `crate::` imports), which is why the spec is built by a
 //! macro that takes the bridge module's path from its caller.
 
-#![allow(dead_code)]
-
 use std::fmt;
 use std::fs::File;
 use std::io::Read as _;
@@ -89,7 +87,6 @@ pub struct ImportedTerrain {
 /// The first argument is the path of the terrain bridge module at the call
 /// site. The spec uses no vertical exaggeration, default hillshade and preview
 /// size, and no transect; callers may change those fields afterwards.
-#[allow(unused_macros)]
 macro_rules! geo_terrain_spec {
     ($($bridge:ident)::+, $terrain:expr) => {{
         let terrain = $terrain;
@@ -113,7 +110,6 @@ macro_rules! geo_terrain_spec {
         }
     }};
 }
-#[allow(unused_imports)]
 pub(crate) use geo_terrain_spec;
 
 /// Adapts an already imported raster under the given asset name.

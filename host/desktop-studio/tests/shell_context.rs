@@ -305,6 +305,10 @@ fn mapped_function_keys_follow_rebindings_and_preserve_active_edits() {
             check(&mut a, mode, studio);
         }
     }
+    // Occupied function keys are refused until they are freed.
+    assert!(a.run_script_text("rebind_key F1 switch_edit").is_err());
+    a.unbind_shortcut("F1").unwrap();
+    a.unbind_shortcut("F2").unwrap();
     a.run_script_text("rebind_key F1 switch_edit\nrebind_key F2 other_command")
         .unwrap();
     a.handle_event(Event::FunctionKey(1)).unwrap();

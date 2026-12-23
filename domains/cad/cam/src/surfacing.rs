@@ -394,8 +394,8 @@ impl SurfaceIndex {
     }
 
     /// Samples [`SurfaceIndex::drop_cutter_tip_z`] over a row-major grid of `ys.len()`
-    /// rows by `xs.len()` columns using at most `workers.max(1)` worker threads via
-    /// `std::thread::scope`.
+    /// rows by `xs.len()` columns using at most `workers.max(1)` worker threads (never more
+    /// than [`MAX_SURFACING_WORKERS`]) via `std::thread::scope`.
     ///
     /// Element `j * xs.len() + i` holds the drop-cutter tip Z at `(xs[i], ys[j])`.
     /// Output is bit-for-bit identical for any `workers` value (`0` is treated as `1`).
@@ -854,12 +854,22 @@ fn norm(a: [f64; 3]) -> f64 {
 // Parallel row-sampling helpers
 // ---------------------------------------------------------------------------
 
+/// Upper bound on the threads that sample one drop-cutter grid or raster, whatever
+/// worker count the caller asks for.
+pub const MAX_SURFACING_WORKERS: usize = 16;
+
 /// Default worker thread count used for parallel drop-cutter grid sampling.
 pub fn default_surfacing_workers() -> usize {
     std::thread::available_parallelism()
         .map(std::num::NonZeroUsize::get)
         .unwrap_or(1)
-        .clamp(1, 16)
+        .clamp(1, MAX_SURFACING_WORKERS)
+}
+
+/// Threads actually used to sample `rows` rows when `requested` workers are asked for:
+/// at least one, and no more than `rows` or [`MAX_SURFACING_WORKERS`].
+pub fn effective_surfacing_workers(requested: usize, rows: usize) -> usize {
+    requested.min(MAX_SURFACING_WORKERS).min(rows).max(1)
 }
 
 fn fill_grid_chunk<T, F>(nx: usize, y_start: usize, chunk: &mut [T], eval: &F)
@@ -875,7 +885,7 @@ where
 }
 
 /// Samples an `nx x ny` row-major grid (`index = j * nx + i`) by row bands using
-/// `std::thread::scope` with at most `workers.max(1)` threads.
+/// `std::thread::scope` with [`effective_surfacing_workers`] threads.
 ///
 /// Output is bit-for-bit identical regardless of `workers` (`0` is treated as `1`).
 fn sample_grid_by_rows<T, F>(nx: usize, ny: usize, workers: usize, eval: F) -> Vec<T>
@@ -890,7 +900,7 @@ where
         .checked_mul(ny)
         .expect("drop-cutter grid cell count overflow");
     let mut grid = vec![T::default(); total];
-    let effective_workers = workers.max(1).min(ny);
+    let effective_workers = effective_surfacing_workers(workers, ny);
     if effective_workers <= 1 {
         fill_grid_chunk(nx, 0, &mut grid, &eval);
         return grid;
@@ -1158,7 +1168,7 @@ fn raster_runs_within(
     let index = plan.index;
     let r = plan.r;
     let xs_ref = &xs;
-    let effective_workers = plan.workers.max(1).min(passes.len());
+    let effective_workers = effective_surfacing_workers(plan.workers, passes.len());
     if effective_workers <= 1 {
         fill_raster_pass_chunk(index, r, xs_ref, &mut passes);
     } else {
@@ -2179,6 +2189,18 @@ impl MaterialMap {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn grid_sampling_never_spawns_more_than_the_thread_cap() {
+        let rows = MAX_SURFACING_WORKERS * 8;
+        let ids = std::sync::Mutex::new(std::collections::HashSet::new());
+        let grid = sample_grid_by_rows(1, rows, usize::MAX, |_, j| {
+            ids.lock().unwrap().insert(std::thread::current().id());
+            j
+        });
+        assert_eq!(grid, (0..rows).collect::<Vec<_>>());
+        assert_eq!(ids.into_inner().unwrap().len(), MAX_SURFACING_WORKERS);
+    }
 
     /// Mesh extruded from a 1D height profile `(u, z)`: `u` runs along X (or along Y
     /// when `along_y`), and the other axis spans `[w0, w1]`.

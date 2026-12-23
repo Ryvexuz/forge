@@ -27,6 +27,20 @@ fn default_pool() -> &'static ThreadPool {
 
 type ChunkSlot<T> = Mutex<Option<Result<Vec<T>, SolverError>>>;
 
+/// Splits `0..n_elems` into ordered chunks of at least 16 elements, aiming at two per
+/// worker. Saturates, so no `n_elems` or `workers` value can overflow.
+fn element_chunk_ranges(n_elems: usize, workers: usize) -> Vec<Range<usize>> {
+    let chunk_size = n_elems.div_ceil(workers.max(1).saturating_mul(2)).max(16);
+    let mut ranges = Vec::with_capacity(n_elems.div_ceil(chunk_size));
+    let mut start = 0;
+    while start < n_elems {
+        let end = start.saturating_add(chunk_size).min(n_elems);
+        ranges.push(start..end);
+        start = end;
+    }
+    ranges
+}
+
 fn compute_element_chunks<T, F>(
     n_elems: usize,
     workers: usize,
@@ -44,15 +58,7 @@ where
         return Ok(vec![compute_chunk(0..n_elems)?]);
     }
 
-    let chunk_size = n_elems.div_ceil(workers * 2).max(16);
-    let mut ranges = Vec::with_capacity(n_elems.div_ceil(chunk_size));
-    let mut start = 0;
-    while start < n_elems {
-        let end = (start + chunk_size).min(n_elems);
-        ranges.push(start..end);
-        start = end;
-    }
-
+    let ranges = element_chunk_ranges(n_elems, workers);
     let num_chunks = ranges.len();
     let effective_workers = workers.min(num_chunks);
     let slots: Vec<ChunkSlot<T>> = (0..num_chunks).map(|_| Mutex::new(None)).collect();
@@ -904,4 +910,34 @@ pub fn solve_tet3d_elasticity_general_with_workers(
         element_stress_pa,
         element_von_mises_pa,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::element_chunk_ranges;
+
+    fn assert_covers(n_elems: usize, workers: usize) {
+        let ranges = element_chunk_ranges(n_elems, workers);
+        let mut next = 0;
+        for r in &ranges {
+            assert_eq!(r.start, next, "n={n_elems} w={workers}");
+            assert!(r.end > r.start, "n={n_elems} w={workers}");
+            next = r.end;
+        }
+        assert_eq!(next, n_elems, "n={n_elems} w={workers}");
+    }
+
+    #[test]
+    fn element_chunks_cover_edge_and_huge_inputs_without_overflow() {
+        for workers in [0, 1, 3, usize::MAX / 2 + 1, usize::MAX] {
+            for n_elems in [0, 1, 16, 17, 256, 1000] {
+                assert_covers(n_elems, workers);
+            }
+        }
+        // Chunk ends near `usize::MAX`, where `start + chunk_size` would overflow.
+        for workers in [1, 2, 7] {
+            assert_covers(usize::MAX, workers);
+            assert_covers(usize::MAX - 1, workers);
+        }
+    }
 }

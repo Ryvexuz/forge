@@ -1,4 +1,3 @@
-#![allow(dead_code)]
 //! Adapts the open EDA board document ([`EdaBoardDocument`]) to the
 //! thermal and enclosure bridge specification ([`EdaThermalBridgeSpec`]).
 //!
@@ -13,15 +12,15 @@ use std::fmt;
 use std::path::Path;
 
 use asset_db::AssetDb;
-use eda_pcb::{NetId, Netlist, PadShape, compile_netlist};
+use eda_pcb::{Layer, NetId, Netlist, PadLayers, PadShape, compile_netlist};
 
 use crate::eda_board_doc::EdaBoardDocument;
 use crate::eda_cad_thermal_bridge::{
     ComponentSpec, EdaThermalBridgeError, EdaThermalBridgeReport, EdaThermalBridgeSpec,
     EnclosureSpec, GRID_RANGE, KeepoutSpec, MAX_BOARD_DIM_MM, MAX_COMPONENT_POWER_W,
     MAX_COMPONENTS, MAX_NET_CURRENT_A, MAX_PADS, MAX_RULE_MM, MAX_TRACE_POINTS, MIN_BOARD_DIM_MM,
-    MountingHoleSpec, NetSpec, PadSpec, ThermalSpec, TraceSpec, run_eda_cad_thermal_bridge,
-    validate_bridge_name,
+    MountingHoleSpec, NetSpec, PadSpec, ThermalSpec, TraceSpec, ViaSpec,
+    run_eda_cad_thermal_bridge, validate_bridge_name,
 };
 
 /// Geometric tolerance used for document consistency and trace chaining (mm).
@@ -143,6 +142,7 @@ impl EdaThermalAdapterConfig {
     }
 
     /// Inserts or replaces the thermal input for `refdes`.
+    #[allow(dead_code)]
     pub fn with_component_load(
         mut self,
         refdes: impl Into<String>,
@@ -153,6 +153,7 @@ impl EdaThermalAdapterConfig {
     }
 
     /// Inserts or replaces the DC current (amperes) for `net_name`.
+    #[allow(dead_code)]
     pub fn with_net_current(mut self, net_name: impl Into<String>, current_a: f64) -> Self {
         self.net_currents_a.insert(net_name.into(), current_a);
         self
@@ -226,6 +227,7 @@ pub fn eda_thermal_spec_from_document(
     let keepouts = map_keepouts(doc);
     let (nets, net_id_to_name) = map_nets(&netlist, &placed_pins, config)?;
     let traces = map_traces(doc, &net_id_to_name)?;
+    let vias = map_vias(doc, &net_id_to_name)?;
 
     let spec = EdaThermalBridgeSpec {
         name: name.to_string(),
@@ -235,11 +237,13 @@ pub fn eda_thermal_spec_from_document(
         copper_oz: config.copper_oz,
         clearance_mm: doc.rules.min_clearance_mm,
         min_trace_width_mm: doc.rules.min_trace_width_mm,
+        design_rules: Some(doc.rules.clone()),
         mounting_holes,
         keepouts,
         components,
         nets,
         traces,
+        vias,
         enclosure: config.enclosure.clone(),
         thermal: config.thermal.clone(),
     };
@@ -252,6 +256,7 @@ pub fn eda_thermal_spec_from_document(
 /// Convenience helper that maps `doc` to [`EdaThermalBridgeSpec`] and runs
 /// [`run_eda_cad_thermal_bridge`], writing artifacts to `out_dir/<name>/` and
 /// publishing them into `db`.
+#[allow(dead_code)]
 pub fn run_eda_thermal_on_document(
     doc: &EdaBoardDocument,
     config: &EdaThermalAdapterConfig,
@@ -295,6 +300,11 @@ fn validate_dimensions(doc: &EdaBoardDocument) -> Result<(), EdaThermalAdapterEr
 fn validate_design_rules(doc: &EdaBoardDocument) -> Result<(), EdaThermalAdapterError> {
     let cl = doc.rules.min_clearance_mm;
     let tw = doc.rules.min_trace_width_mm;
+    let dr = doc.rules.min_drill_mm;
+    let ar = doc.rules.min_annular_ring_mm;
+    let d2c = doc.rules.min_drill_to_copper_mm;
+    let d2d = doc.rules.min_drill_to_drill_mm;
+    let edge = doc.rules.min_edge_clearance_mm;
     if !cl.is_finite() || cl <= 0.0 || cl > MAX_RULE_MM {
         return Err(EdaThermalAdapterError::InvalidDocument(format!(
             "rules.min_clearance_mm ({cl}) must be finite and in (0, {MAX_RULE_MM}]"
@@ -304,6 +314,23 @@ fn validate_design_rules(doc: &EdaBoardDocument) -> Result<(), EdaThermalAdapter
         return Err(EdaThermalAdapterError::InvalidDocument(format!(
             "rules.min_trace_width_mm ({tw}) must be finite and in (0, {MAX_RULE_MM}]"
         )));
+    }
+    if !dr.is_finite() || dr <= 0.0 || dr > 20.0 {
+        return Err(EdaThermalAdapterError::InvalidDocument(format!(
+            "rules.min_drill_mm ({dr}) must be finite and in (0, 20.0]"
+        )));
+    }
+    for (field, val) in [
+        ("min_annular_ring_mm", ar),
+        ("min_drill_to_copper_mm", d2c),
+        ("min_drill_to_drill_mm", d2d),
+        ("min_edge_clearance_mm", edge),
+    ] {
+        if !val.is_finite() || !(0.0..=MAX_RULE_MM).contains(&val) {
+            return Err(EdaThermalAdapterError::InvalidDocument(format!(
+                "rules.{field} ({val}) must be finite and in 0.0..={MAX_RULE_MM}"
+            )));
+        }
     }
     Ok(())
 }
@@ -317,9 +344,9 @@ fn resolve_netlist(doc: &EdaBoardDocument) -> Result<Netlist, EdaThermalAdapterE
             ))
         })?;
         if doc.board.netlist.nets.is_empty() {
-            if !doc.board.traces.is_empty() {
+            if !doc.board.traces.is_empty() || !doc.board.vias.is_empty() {
                 return Err(EdaThermalAdapterError::InvalidDocument(
-                    "board has routed traces but an empty compiled netlist".into(),
+                    "board has routed traces or vias but an empty compiled netlist".into(),
                 ));
             }
             return Ok(compiled);
@@ -416,19 +443,24 @@ fn map_components(
             )));
         }
 
+        let default_layers = match pl.side {
+            Layer::TopCopper => PadLayers::TopOnly,
+            Layer::BottomCopper => PadLayers::BottomOnly,
+        };
         let mut pads = Vec::with_capacity(pl.pads.len());
         for pad in &pl.pads {
-            let (width_mm, height_mm) = match pad.shape {
-                PadShape::Circle { diameter_mm } => (diameter_mm, diameter_mm),
+            let (width_mm, height_mm, shape) = match pad.shape {
+                PadShape::Circle { diameter_mm } => (diameter_mm, diameter_mm, Some(pad.shape)),
                 PadShape::Rect {
                     width_mm,
                     height_mm,
-                }
-                | PadShape::Oblong {
+                } => (width_mm, height_mm, None),
+                PadShape::Oblong {
                     width_mm,
                     height_mm,
-                } => (width_mm, height_mm),
+                } => (width_mm, height_mm, Some(pad.shape)),
             };
+            let layers = (pad.layers != default_layers).then_some(pad.layers);
             placed_pins.insert((pl.refdes.clone(), pad.pin.clone()));
             pads.push(PadSpec {
                 pin: pad.pin.clone(),
@@ -436,6 +468,9 @@ fn map_components(
                 rel_y_mm: pad.rel_y_mm,
                 width_mm,
                 height_mm,
+                drill_mm: pad.drill_mm,
+                layers,
+                shape,
             });
         }
 
@@ -630,6 +665,46 @@ fn map_traces(
         }
     }
     Ok(traces)
+}
+
+fn map_vias(
+    doc: &EdaBoardDocument,
+    net_id_to_name: &BTreeMap<NetId, String>,
+) -> Result<Vec<ViaSpec>, EdaThermalAdapterError> {
+    let mut vias = Vec::with_capacity(doc.board.vias.len());
+    for (idx, via) in doc.board.vias.iter().enumerate() {
+        let Some(net_name) = net_id_to_name.get(&via.net_id) else {
+            return Err(EdaThermalAdapterError::InvalidDocument(format!(
+                "vias[{idx}] references unknown net_id {}",
+                via.net_id.0
+            )));
+        };
+        if !via.x_mm.is_finite() || !via.y_mm.is_finite() {
+            return Err(EdaThermalAdapterError::InvalidDocument(format!(
+                "vias[{idx}] on net `{net_name}` has non-finite coordinates"
+            )));
+        }
+        if !via.pad_diameter_mm.is_finite() || via.pad_diameter_mm <= 0.0 {
+            return Err(EdaThermalAdapterError::InvalidDocument(format!(
+                "vias[{idx}] on net `{net_name}` has invalid pad_diameter_mm {}",
+                via.pad_diameter_mm
+            )));
+        }
+        if !via.drill_mm.is_finite() || via.drill_mm <= 0.0 {
+            return Err(EdaThermalAdapterError::InvalidDocument(format!(
+                "vias[{idx}] on net `{net_name}` has invalid drill_mm {}",
+                via.drill_mm
+            )));
+        }
+        vias.push(ViaSpec {
+            net: net_name.clone(),
+            x_mm: via.x_mm,
+            y_mm: via.y_mm,
+            pad_diameter_mm: via.pad_diameter_mm,
+            drill_mm: via.drill_mm,
+        });
+    }
+    Ok(vias)
 }
 
 fn dist_2d(a: [f64; 2], b: [f64; 2]) -> f64 {

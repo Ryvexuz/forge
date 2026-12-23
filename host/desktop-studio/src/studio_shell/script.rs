@@ -157,7 +157,9 @@ pub fn exec_script(ws: &mut StudioWorkspace, script: &str) -> Result<ScriptOutpu
                 if tokens.len() != 3 {
                     return Err(err(line_no, "usage: rebind_key <key> <action>"));
                 }
-                ws.rebind_key(tokens[1], tokens[2]);
+                if let Some(refused) = ws.rebind_key(tokens[1], tokens[2]) {
+                    return Err(err(line_no, refused.to_string()));
+                }
             }
             "focus_asset" => {
                 if tokens.len() != 5 {
@@ -170,7 +172,10 @@ pub fn exec_script(ws: &mut StudioWorkspace, script: &str) -> Result<ScriptOutpu
             }
             "create_asset" => {
                 if tokens.len() < 4 {
-                    return Err(err(line_no, "usage: create_asset <uri> <kind> <payload...>"));
+                    return Err(err(
+                        line_no,
+                        "usage: create_asset <uri> <kind> <payload...>",
+                    ));
                 }
                 let kind = parse_kind(tokens[2], line_no)?;
                 let payload = tokens[3..].join(" ").into_bytes();
@@ -252,10 +257,12 @@ pub fn exec_script(ws: &mut StudioWorkspace, script: &str) -> Result<ScriptOutpu
                     built.asset_count
                 )
                 .into_bytes();
-                ws.context
-                    .doc
-                    .db
-                    .upsert("level://scripted/latest", AssetKind::Scene, payload, BTreeMap::new());
+                ws.context.doc.db.upsert(
+                    "level://scripted/latest",
+                    AssetKind::Scene,
+                    payload,
+                    BTreeMap::new(),
+                );
             }
             "query" => {
                 if tokens.len() < 2 {
@@ -298,10 +305,9 @@ fn eval_query(
             if args.len() != 2 {
                 return Err(err(line_no, "usage: query key <binding>"));
             }
-            ws.keymap
-                .bindings
-                .get(args[1])
-                .cloned()
+            ws.resolve_key(args[1])
+                .map_err(|e| err(line_no, e.to_string()))?
+                .map(str::to_string)
                 .ok_or_else(|| err(line_no, format!("unbound key '{}'", args[1])))?
         }
         "asset_version" => {
@@ -340,7 +346,8 @@ fn eval_query(
                 .fem
                 .as_ref()
                 .ok_or_else(|| err(line_no, format!("part '{}' has no FEM result", args[1])))?;
-            fem.safety_factor.map_or_else(|| "null".into(), |sf| format!("{sf:.4}"))
+            fem.safety_factor
+                .map_or_else(|| "null".into(), |sf| format!("{sf:.4}"))
         }
         other => return Err(err(line_no, format!("unknown query '{other}'"))),
     };

@@ -402,10 +402,30 @@ impl StudioWorkspace {
         self.context.camera_pos = camera_pos;
     }
 
-    pub fn rebind_key(&mut self, key: impl Into<String>, action: impl Into<String>) {
-        let key = key.into();
-        let action = action.into();
-        let _ = self.keymap.bind_overwrite(&key, &action);
+    /// Binds `key` to `action`. Returns `None` once applied, or the reason it was refused:
+    /// an invalid chord or action, or a chord already bound to a different action.
+    /// A refusal leaves every binding unchanged.
+    pub fn rebind_key(
+        &mut self,
+        key: impl Into<String>,
+        action: impl Into<String>,
+    ) -> Option<KeymapError> {
+        self.apply_rebind(&key.into(), &action.into()).err()
+    }
+
+    fn apply_rebind(&mut self, key: &str, action: &str) -> Result<(), KeymapError> {
+        let action = validate_action(action)?;
+        if let Some(existing) = self.keymap.resolve(key)?
+            && existing != action
+        {
+            return Err(KeymapError::Conflict {
+                chord: Keymap::canonicalize_chord(key)?,
+                existing_action: existing.to_string(),
+                requested_action: action,
+            });
+        }
+        self.keymap.bind_overwrite(key, &action)?;
+        Ok(())
     }
 
     pub fn try_bind_key(&mut self, chord: &str, action: &str) -> Result<String, KeymapError> {

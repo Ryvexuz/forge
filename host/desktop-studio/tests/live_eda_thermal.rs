@@ -15,11 +15,12 @@ use asset_db::AssetDb;
 use eda_board_doc::EdaBoardDocument;
 use eda_cad_thermal_bridge::{
     ComponentSpec, EdaThermalBridgeSpec, EnclosureSpec, KeepoutSpec, MountingHoleSpec, NetSpec,
-    PadSpec, ThermalSpec, TraceSpec,
+    PadSpec, ThermalSpec, TraceSpec, run_eda_cad_thermal_bridge,
 };
 use eda_pcb::{
-    FootprintPlacement, KeepoutZone, Layer, MountingHole, NetId, PadDef, PadLayers, PadShape,
-    PinDirection, PinRef, SchematicComponent, SchematicNet, SchematicPin, TraceSegment,
+    DesignRules, DrcViolationKind, FootprintPlacement, KeepoutZone, Layer, MountingHole, NetId,
+    PadDef, PadLayers, PadShape, PinDirection, PinRef, SchematicComponent, SchematicNet,
+    SchematicPin, TraceSegment, Via,
 };
 use eda_thermal::{
     ComponentThermalInput, EdaThermalAdapterConfig, EdaThermalAdapterError,
@@ -338,6 +339,9 @@ fn expected_reference_spec(name: &str) -> EdaThermalBridgeSpec {
         rel_y_mm,
         width_mm: 1.6,
         height_mm: 1.6,
+        drill_mm: None,
+        layers: None,
+        shape: None,
     };
     EdaThermalBridgeSpec {
         name: name.to_string(),
@@ -347,6 +351,7 @@ fn expected_reference_spec(name: &str) -> EdaThermalBridgeSpec {
         copper_oz: 1.0,
         clearance_mm: 0.2,
         min_trace_width_mm: 0.25,
+        design_rules: Some(DesignRules::fab_ready()),
         mounting_holes: [[5.0, 5.0], [75.0, 5.0], [5.0, 55.0], [75.0, 55.0]]
             .iter()
             .map(|p| MountingHoleSpec {
@@ -470,6 +475,7 @@ fn expected_reference_spec(name: &str) -> EdaThermalBridgeSpec {
                 width_mm: 1.0,
             },
         ],
+        vias: Vec::new(),
         enclosure: EnclosureSpec {
             wall_clearance_mm: 2.0,
             top_clearance_mm: 10.0,
@@ -491,12 +497,15 @@ fn expected_reference_spec(name: &str) -> EdaThermalBridgeSpec {
 
 #[test]
 fn reference_regulator_document_maps_faithfully_and_runs_deterministically() {
-    let doc = build_reference_regulator_document("power_board");
+    let mut doc = build_reference_regulator_document("power_board");
     let config = reference_adapter_config();
 
     let mapped = eda_thermal_spec_from_document(&doc, &config).expect("map reference board");
     let expected = expected_reference_spec("power_board");
     assert_eq!(mapped, expected);
+
+    let doc_drc = doc.run_drc().expect("document DRC");
+    assert!(doc_drc.passed);
 
     // Run twice into separate directories and confirm identical bridge outputs.
     let dir_a = ScratchDir::new("ref_a");
@@ -510,23 +519,83 @@ fn reference_regulator_document_maps_faithfully_and_runs_deterministically() {
         .expect("run bridge on mapped document (b)");
 
     assert!(report_a.passed, "reference board should pass all checks");
-    assert!(report_a.drc.passed);
-    assert_eq!((report_a.drc.routed_nets, report_a.drc.total_nets), (4, 4));
+    assert_eq!(report_a.drc.passed, doc_drc.passed);
+    assert_eq!(
+        (report_a.drc.routed_nets, report_a.drc.total_nets),
+        (doc_drc.routed_nets, doc_drc.total_nets)
+    );
+    assert_eq!(report_a.drc.violations.len(), doc_drc.violations.len());
     assert!(report_a.enclosure_findings.is_empty());
     assert_eq!(report_a.thermal.components[0].refdes, "U1");
     assert!((report_a.thermal.component_power_w - 0.675).abs() < 1e-12);
     assert!(report_a.thermal.energy_balance_rel_error <= 1e-6);
+    assert!(!report_a.thermal.via_heat_flow_modelled);
+
+    // Existing preset / demo output stays byte-identical across all 7 artifacts.
+    let expected_sha256: [(&str, &str); 7] = [
+        (
+            "board",
+            "c514375ca0b08f7f235ad093abaecf205c4a299bc386df38c2f91506ff22141f",
+        ),
+        (
+            "mesh",
+            "db9f9e55971349ee05beb7c7ce64c0acbfbb17ce972428edb8a91d3459875818",
+        ),
+        (
+            "drc",
+            "97bc05b939c4485596d902c99ba4aca351734f5312631f3bcd75156c158ddf3b",
+        ),
+        (
+            "heatmap",
+            "5bb206cca727c8867cbd14d7eb2dc7963d662dbfd345d01750143b6f0394bc59",
+        ),
+        (
+            "hotspots_json",
+            "95efe41203086d81a60e7c176fc31cc838a98d52d65bfee8ec757f32a18302a6",
+        ),
+        (
+            "hotspots_csv",
+            "da9ca63b917405dd6bf6d6ba1c9e3fa185421bc4b7d517a227a754228f4dfc7e",
+        ),
+        (
+            "manifest",
+            "b5d3dde643343457cf4b58d3dbe8076b78da292b4cf2566f3c2270f20743b37f",
+        ),
+    ];
 
     assert_eq!(report_a.thermal, report_b.thermal);
     assert_eq!(report_a.field, report_b.field);
     assert_eq!(report_a.artifacts.len(), report_b.artifacts.len());
-    for (a, b) in report_a.artifacts.iter().zip(&report_b.artifacts) {
+    for ((a, b), (exp_role, exp_hash)) in report_a
+        .artifacts
+        .iter()
+        .zip(&report_b.artifacts)
+        .zip(expected_sha256)
+    {
         assert_eq!(a.role, b.role);
+        assert_eq!(a.role, exp_role);
         assert_eq!(
             a.sha256, b.sha256,
             "artifact `{}` must be deterministic",
             a.role
         );
+        assert_eq!(
+            a.sha256, exp_hash,
+            "artifact `{}` must stay byte-identical to baseline preset",
+            a.role
+        );
+    }
+
+    // Legacy preset with `design_rules: None` produces the exact same bytes.
+    let mut legacy_preset = expected;
+    legacy_preset.design_rules = None;
+    let dir_c = ScratchDir::new("ref_legacy_preset");
+    let mut db_c = AssetDb::new();
+    let report_c = run_eda_cad_thermal_bridge(&legacy_preset, dir_c.path(), &mut db_c)
+        .expect("run legacy preset");
+    for (a, (exp_role, exp_hash)) in report_c.artifacts.iter().zip(expected_sha256) {
+        assert_eq!(a.role, exp_role);
+        assert_eq!(a.sha256, exp_hash);
     }
 }
 
@@ -559,6 +628,19 @@ fn builtin_reference_regulator_sensor_board_maps_and_solves_with_pad_derived_bod
     assert_eq!(spec.mounting_holes.len(), 4);
     assert!(!spec.traces.is_empty());
 
+    // Verify J1 through-hole pads preserved drill, ThroughHole layers, and circular shape.
+    let j1 = spec.components.iter().find(|c| c.refdes == "J1").unwrap();
+    for pad in &j1.pads {
+        assert_eq!(pad.drill_mm, Some(0.8));
+        assert_eq!(pad.layers, Some(PadLayers::ThroughHole));
+        assert_eq!(pad.shape, Some(PadShape::Circle { diameter_mm: 1.5 }));
+    }
+    assert!(
+        !doc.board.vias.is_empty(),
+        "auto-routed board must use vias"
+    );
+    assert_eq!(spec.vias.len(), doc.board.vias.len());
+
     // Verify bottom-side C1 and 90-degree rotated D1 preserved side/rotation and derived body sizes.
     let c1 = spec.components.iter().find(|c| c.refdes == "C1").unwrap();
     assert_eq!(c1.side, Layer::BottomCopper);
@@ -573,13 +655,343 @@ fn builtin_reference_regulator_sensor_board_maps_and_solves_with_pad_derived_bod
     assert_eq!(sda.current_a, 0.0);
 
     // Run full thermal bridge on the auto-routed 6-component board.
+    let doc_drc = doc.run_drc().expect("document DRC");
+    assert!(
+        doc_drc.passed && doc_drc.violations.is_empty(),
+        "document DRC should pass: {:?}",
+        doc_drc.violations
+    );
     let dir = ScratchDir::new("builtin_sensor_ldo");
     let mut db = AssetDb::new();
     let report = run_eda_thermal_on_document(&doc, &config, dir.path(), &mut db)
         .expect("run thermal bridge on builtin reference board");
+    assert_eq!(
+        report.drc.passed,
+        doc_drc.passed,
+        "bridge DRC ({:?}) must match EdaBoardDocument::run_drc ({:?}); board has {} vias",
+        report.drc.violations,
+        doc_drc.violations,
+        doc.board.vias.len()
+    );
+    assert_eq!(report.drc.violations.len(), doc_drc.violations.len());
+    assert_eq!(
+        (report.drc.routed_nets, report.drc.total_nets),
+        (doc_drc.routed_nets, doc_drc.total_nets)
+    );
+    assert!(
+        report.passed,
+        "routed builtin reference board should pass end to end"
+    );
+    assert_eq!(report.board.vias, doc.board.vias);
+    assert!(!report.thermal.via_heat_flow_modelled);
+
+    let board_json = fs::read_to_string(&report.artifact("board").unwrap().path).unwrap();
+    assert!(board_json.contains("\"vias\": ["));
+    let hotspots_json =
+        fs::read_to_string(&report.artifact("hotspots_json").unwrap().path).unwrap();
+    assert!(hotspots_json.contains(&format!("\"via_count\": {}", doc.board.vias.len())));
+    assert!(hotspots_json.contains("\"via_heat_flow_modelled\": false"));
+    assert!(hotspots_json.contains("\"via_heat_flow\": \"ignored\""));
+
     assert_eq!(report.thermal.components[0].refdes, "U1");
     assert!(report.thermal.energy_balance_rel_error <= 1e-6);
     assert!(report.thermal.max_c > report.thermal.ambient_c);
+}
+
+fn build_routed_two_layer_via_document(name: &str) -> EdaBoardDocument {
+    let mut doc = EdaBoardDocument::new(name, 50.0, 36.0).expect("new two-layer document");
+    doc.rules.min_clearance_mm = 0.2;
+    doc.rules.min_trace_width_mm = 0.25;
+
+    doc.add_component(SchematicComponent {
+        refdes: "J1".to_string(),
+        footprint: "HDR-1x2".to_string(),
+        value: "PWR".to_string(),
+        pins: vec![
+            SchematicPin {
+                name: "1".to_string(),
+                direction: PinDirection::Passive,
+            },
+            SchematicPin {
+                name: "2".to_string(),
+                direction: PinDirection::Passive,
+            },
+        ],
+    })
+    .expect("add J1");
+
+    doc.add_component(SchematicComponent {
+        refdes: "U1".to_string(),
+        footprint: "SOIC-2".to_string(),
+        value: "DRV".to_string(),
+        pins: vec![
+            SchematicPin {
+                name: "1".to_string(),
+                direction: PinDirection::Passive,
+            },
+            SchematicPin {
+                name: "2".to_string(),
+                direction: PinDirection::Passive,
+            },
+        ],
+    })
+    .expect("add U1");
+
+    doc.add_component(SchematicComponent {
+        refdes: "C1".to_string(),
+        footprint: "0805".to_string(),
+        value: "1uF".to_string(),
+        pins: vec![
+            SchematicPin {
+                name: "1".to_string(),
+                direction: PinDirection::Passive,
+            },
+            SchematicPin {
+                name: "2".to_string(),
+                direction: PinDirection::Passive,
+            },
+        ],
+    })
+    .expect("add C1");
+
+    doc.add_net(SchematicNet {
+        name: "VCC".to_string(),
+        pins: vec![
+            PinRef::new("J1", "1"),
+            PinRef::new("U1", "1"),
+            PinRef::new("C1", "1"),
+        ],
+    })
+    .expect("add VCC");
+    doc.add_net(SchematicNet {
+        name: "GND".to_string(),
+        pins: vec![
+            PinRef::new("J1", "2"),
+            PinRef::new("U1", "2"),
+            PinRef::new("C1", "2"),
+        ],
+    })
+    .expect("add GND");
+
+    doc.compile_netlist().expect("compile netlist");
+
+    // J1: plated through-hole circular pads on top side.
+    doc.add_placement(FootprintPlacement {
+        refdes: "J1".to_string(),
+        x_mm: 10.0,
+        y_mm: 18.0,
+        rotation_deg: 0.0,
+        side: Layer::TopCopper,
+        pads: vec![
+            PadDef {
+                pin: "1".to_string(),
+                rel_x_mm: 0.0,
+                rel_y_mm: -3.0,
+                shape: PadShape::Circle { diameter_mm: 1.6 },
+                drill_mm: Some(0.8),
+                layers: PadLayers::ThroughHole,
+            },
+            PadDef {
+                pin: "2".to_string(),
+                rel_x_mm: 0.0,
+                rel_y_mm: 3.0,
+                shape: PadShape::Circle { diameter_mm: 1.6 },
+                drill_mm: Some(0.8),
+                layers: PadLayers::ThroughHole,
+            },
+        ],
+    })
+    .expect("place J1");
+
+    // U1: top SMD pads.
+    doc.add_placement(FootprintPlacement {
+        refdes: "U1".to_string(),
+        x_mm: 36.0,
+        y_mm: 18.0,
+        rotation_deg: 0.0,
+        side: Layer::TopCopper,
+        pads: vec![
+            rect_pad("1", -2.0, -3.0, Layer::TopCopper),
+            rect_pad("2", -2.0, 3.0, Layer::TopCopper),
+        ],
+    })
+    .expect("place U1");
+
+    // C1: bottom SMD pads.
+    doc.add_placement(FootprintPlacement {
+        refdes: "C1".to_string(),
+        x_mm: 24.0,
+        y_mm: 18.0,
+        rotation_deg: 0.0,
+        side: Layer::BottomCopper,
+        pads: vec![
+            rect_pad("1", 0.0, -3.0, Layer::BottomCopper),
+            rect_pad("2", 0.0, 3.0, Layer::BottomCopper),
+        ],
+    })
+    .expect("place C1");
+
+    let vcc_id = doc
+        .board
+        .netlist
+        .nets
+        .iter()
+        .find(|n| n.name == "VCC")
+        .unwrap()
+        .id;
+    let gnd_id = doc
+        .board
+        .netlist
+        .nets
+        .iter()
+        .find(|n| n.name == "GND")
+        .unwrap()
+        .id;
+
+    // Route VCC: J1.1 (PTH) --Bottom--> C1.1 (Bottom SMD) --Bottom--> Via(29, 15) --Top--> U1.1 (Top SMD).
+    push_polyline(
+        &mut doc,
+        "VCC",
+        Layer::BottomCopper,
+        &[[10.0, 15.0], [24.0, 15.0], [29.0, 15.0]],
+        0.6,
+    );
+    push_polyline(
+        &mut doc,
+        "VCC",
+        Layer::TopCopper,
+        &[[29.0, 15.0], [34.0, 15.0]],
+        0.6,
+    );
+    doc.board.vias.push(Via {
+        net_id: vcc_id,
+        x_mm: 29.0,
+        y_mm: 15.0,
+        pad_diameter_mm: 0.8,
+        drill_mm: 0.4,
+    });
+
+    // Route GND: J1.2 (PTH) --Bottom--> C1.2 (Bottom SMD) --Bottom--> Via(29, 21) --Top--> U1.2 (Top SMD).
+    push_polyline(
+        &mut doc,
+        "GND",
+        Layer::BottomCopper,
+        &[[10.0, 21.0], [24.0, 21.0], [29.0, 21.0]],
+        0.6,
+    );
+    push_polyline(
+        &mut doc,
+        "GND",
+        Layer::TopCopper,
+        &[[29.0, 21.0], [34.0, 21.0]],
+        0.6,
+    );
+    doc.board.vias.push(Via {
+        net_id: gnd_id,
+        x_mm: 29.0,
+        y_mm: 21.0,
+        pad_diameter_mm: 0.8,
+        drill_mm: 0.4,
+    });
+
+    doc
+}
+
+#[test]
+fn routed_two_layer_board_drc_matches_document_for_clean_and_faulty_vias_and_pth() {
+    let config = EdaThermalAdapterConfig::for_board_size(50.0, 36.0)
+        .with_component_load(
+            "J1",
+            ComponentThermalInput::with_body_size(0.05, 6.0, 4.0, 9.0),
+        )
+        .with_component_load(
+            "U1",
+            ComponentThermalInput::with_body_size(0.30, 2.0, 6.0, 9.0),
+        )
+        .with_component_load(
+            "C1",
+            ComponentThermalInput::with_body_size(0.01, 1.2, 3.0, 8.0),
+        )
+        .with_net_current("VCC", 0.5)
+        .with_net_current("GND", 0.5);
+
+    // 1. Clean routed two-layer board with vias and plated through-hole pads.
+    let mut clean_doc = build_routed_two_layer_via_document("two_layer_clean");
+    let clean_doc_drc = clean_doc.run_drc().expect("clean document DRC");
+    assert!(
+        clean_doc_drc.passed && clean_doc_drc.violations.is_empty(),
+        "clean two-layer board must pass document DRC: {:?}",
+        clean_doc_drc.violations
+    );
+    let dir_clean = ScratchDir::new("two_layer_clean");
+    let mut db_clean = AssetDb::new();
+    let clean_report =
+        run_eda_thermal_on_document(&clean_doc, &config, dir_clean.path(), &mut db_clean)
+            .expect("clean bridge run");
+    assert!(clean_report.passed);
+    assert_eq!(clean_report.drc.passed, clean_doc_drc.passed);
+    assert_eq!(
+        (clean_report.drc.routed_nets, clean_report.drc.total_nets),
+        (clean_doc_drc.routed_nets, clean_doc_drc.total_nets)
+    );
+    assert_eq!(
+        clean_report.drc.violations.len(),
+        clean_doc_drc.violations.len()
+    );
+    assert!(!clean_report.thermal.via_heat_flow_modelled);
+
+    // Helper comparing bridge DRC against EdaBoardDocument::run_drc on a mutated board.
+    let assert_drc_matches = |label: &str,
+                              mut doc: EdaBoardDocument,
+                              expected_kind: DrcViolationKind| {
+        let doc_drc = doc.run_drc().expect("document DRC");
+        assert!(!doc_drc.passed, "{label}: expected document DRC to fail");
+        let dir = ScratchDir::new(label);
+        let mut db = AssetDb::new();
+        let report =
+            run_eda_thermal_on_document(&doc, &config, dir.path(), &mut db).expect("bridge run");
+        assert_eq!(report.drc.passed, doc_drc.passed, "{label}");
+        assert!(!report.passed, "{label}");
+        assert_eq!(
+            (report.drc.routed_nets, report.drc.total_nets),
+            (doc_drc.routed_nets, doc_drc.total_nets),
+            "{label}"
+        );
+        let doc_kinds: Vec<DrcViolationKind> = doc_drc.violations.iter().map(|v| v.kind).collect();
+        let bridge_kinds: Vec<DrcViolationKind> =
+            report.drc.violations.iter().map(|v| v.kind).collect();
+        assert_eq!(bridge_kinds, doc_kinds, "{label}");
+        assert!(
+            bridge_kinds.contains(&expected_kind),
+            "{label}: expected {expected_kind:?} in {bridge_kinds:?}"
+        );
+    };
+
+    // 2. Via annular ring violation.
+    let mut bad_ring = build_routed_two_layer_via_document("two_layer_bad_ring");
+    bad_ring.board.vias[0].pad_diameter_mm = 0.5; // drill 0.4 -> 0.05 mm ring < 0.15 mm
+    assert_drc_matches("bad_via_ring", bad_ring, DrcViolationKind::AnnularRing);
+
+    // 3. Via drill too small.
+    let mut bad_drill = build_routed_two_layer_via_document("two_layer_bad_drill");
+    bad_drill.board.vias[0].drill_mm = 0.15; // < 0.30 mm min_drill_mm
+    assert_drc_matches("bad_via_drill", bad_drill, DrcViolationKind::DrillSize);
+
+    // 4. ThroughHole pad missing drill_mm.
+    let mut pth_no_drill = build_routed_two_layer_via_document("two_layer_pth_no_drill");
+    pth_no_drill.board.placements[0].pads[0].drill_mm = None;
+    assert_drc_matches("pth_no_drill", pth_no_drill, DrcViolationKind::DrillSize);
+
+    // 5. Orphan trace stub caught identically because doc.rules.check_orphan_traces is preserved.
+    let mut orphan = build_routed_two_layer_via_document("two_layer_orphan");
+    push_polyline(
+        &mut orphan,
+        "VCC",
+        Layer::TopCopper,
+        &[[29.0, 15.0], [29.0, 10.0]],
+        0.5,
+    );
+    assert_drc_matches("orphan_stub", orphan, DrcViolationKind::OrphanTrace);
 }
 
 #[test]
@@ -885,5 +1297,43 @@ fn inconsistent_or_corrupt_documents_fail_closed() {
     let empty_doc = EdaBoardDocument::new("empty_board", 40.0, 30.0).expect("empty board");
     let err = eda_thermal_spec_from_document(&empty_doc, &EdaThermalAdapterConfig::default())
         .expect_err("empty board must fail");
+    assert!(matches!(err, EdaThermalAdapterError::InvalidDocument(_)));
+
+    // 7. Via referencing unknown NetId.
+    let mut doc_bad_via_net = build_reference_regulator_document("bad_via_net");
+    doc_bad_via_net.board.vias.push(Via {
+        net_id: NetId(999),
+        x_mm: 20.0,
+        y_mm: 20.0,
+        pad_diameter_mm: 0.8,
+        drill_mm: 0.4,
+    });
+    let err = eda_thermal_spec_from_document(&doc_bad_via_net, &config)
+        .expect_err("unknown via net_id must fail");
+    assert!(matches!(err, EdaThermalAdapterError::InvalidDocument(_)));
+
+    // 8. Via with invalid drill or non-finite coordinates.
+    let mut doc_bad_via_drill = build_reference_regulator_document("bad_via_drill");
+    doc_bad_via_drill.board.vias.push(Via {
+        net_id: NetId(0),
+        x_mm: 20.0,
+        y_mm: 20.0,
+        pad_diameter_mm: 0.8,
+        drill_mm: 0.0,
+    });
+    let err = eda_thermal_spec_from_document(&doc_bad_via_drill, &config)
+        .expect_err("zero via drill must fail");
+    assert!(matches!(err, EdaThermalAdapterError::InvalidDocument(_)));
+
+    let mut doc_nan_via = build_reference_regulator_document("nan_via");
+    doc_nan_via.board.vias.push(Via {
+        net_id: NetId(0),
+        x_mm: f64::NAN,
+        y_mm: 20.0,
+        pad_diameter_mm: 0.8,
+        drill_mm: 0.4,
+    });
+    let err = eda_thermal_spec_from_document(&doc_nan_via, &config)
+        .expect_err("NaN via coordinate must fail");
     assert!(matches!(err, EdaThermalAdapterError::InvalidDocument(_)));
 }
