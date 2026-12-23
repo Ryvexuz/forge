@@ -1420,6 +1420,10 @@ fn stage_and_commit(
     files: &[(&str, &[u8])],
     cleanup: &mut StageCleanup,
 ) -> BridgeResult<()> {
+    #[cfg(test)]
+    if let Some((last, _)) = files.last() {
+        rollback_tests::before_writes(staging, last);
+    }
     for (file, bytes) in files {
         write_new_file(&staging.join(file), bytes, cleanup)?;
     }
@@ -1796,6 +1800,7 @@ mod rollback_tests {
 
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum Change {
+        StagedWrite,
         Directory,
         File,
         EditedTelemetry,
@@ -1812,10 +1817,24 @@ mod rollback_tests {
 
     // Change real filesystem entries between the last backup and its install.
     // Every write, failure, undo and cleanup still goes through the bridge.
+
+    pub(super) fn before_writes(stage: &Path, last: &str) {
+        if CHANGE.get() == Some(Change::StagedWrite) {
+            CHANGE.take();
+            fs::write(stage.join(last), "independent").unwrap();
+        }
+    }
+
+    #[test]
+    fn occupied_final_staged_write_preserves_all_outputs_and_the_foreign_file() {
+        check(Change::StagedWrite);
+    }
+
     pub(super) fn before_last_install(stage: &Path, target: &Path) {
         let Some(change) = CHANGE.take() else { return };
         let job = target.parent().unwrap();
         match change {
+            Change::StagedWrite => unreachable!(),
             Change::Directory => {
                 fs::create_dir(target).unwrap();
                 fs::write(target.join("mine"), "foreign").unwrap();
@@ -1908,6 +1927,16 @@ mod rollback_tests {
             assert!(matches!(error, CrashTelemetryError::Io { .. }));
             assert!(db.records().eq(old.records()));
             let message = error.to_string();
+            if change == Change::StagedWrite {
+                let last = first.artifact("crash_report").unwrap();
+                let other = stage
+                    .as_ref()
+                    .expect("lost a file we did not create")
+                    .join(last.file);
+                assert_eq!(fs::read(&other).unwrap(), b"independent");
+                assert!(message.contains(&other.display().to_string()), "{message}");
+                retained.push((other, b"independent".to_vec()));
+            }
             for art in &first.artifacts {
                 let original = old.get_by_uri(&art.uri).unwrap().payload.as_slice();
                 let occupied = match change {
