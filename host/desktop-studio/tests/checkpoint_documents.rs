@@ -2,7 +2,7 @@
 mod scratch;
 
 use desktop_studio::{
-    DesktopStudioApp as App, StudioSessionData,
+    DesktopStudioApp as App,
     daw_workspace::samples_to_time,
     eda_board_doc::EdaBoardDocument,
     project_docs::{self, artifact_index::ArtifactIndex},
@@ -240,7 +240,7 @@ fn unwritable_folder_keeps_good_copy_until_retry() {
     assert_eq!(fs::read(&path).unwrap(), good);
     recovery.checkpoint(&app).unwrap();
     assert!(
-        StudioSessionData::load_from_path(&path)
+        desktop_studio::StudioSessionData::load_from_path(&path)
             .unwrap()
             .to_text()
             .contains("0.875")
