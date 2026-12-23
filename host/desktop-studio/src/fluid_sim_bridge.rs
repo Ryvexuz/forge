@@ -2343,14 +2343,14 @@ struct StageCleanup {
 }
 
 impl StageCleanup {
-    fn check_file(&self, path: &Path) -> BridgeResult<()> {
+    fn check_file(&self, path: &Path) -> BridgeResult<&std::fs::Metadata> {
         let changed = || io_msg(path, "staging file missing or changed");
         let ours = self.files.get(path).ok_or_else(changed)?;
         let current = lstat(path)?.ok_or_else(changed)?;
         if !Self::same_file(ours, &current) {
             return Err(changed());
         }
-        Ok(())
+        Ok(ours)
     }
 
     fn same_object(ours: &std::fs::Metadata, current: &std::fs::Metadata) -> bool {
@@ -2370,6 +2370,33 @@ impl StageCleanup {
             && Self::same_object(ours, current)
             && ours.len() == current.len()
             && ours.modified().ok() == current.modified().ok()
+    }
+
+    fn rename_tracked(
+        source: &Path,
+        target: &Path,
+        expected: &std::fs::Metadata,
+    ) -> std::io::Result<std::fs::Metadata> {
+        // NTFS can give a renamed file the creation time of a recent
+        // occupant. Capture the new identity from the same open object,
+        // not from a path which could already have changed hands.
+        #[cfg(windows)]
+        let handle = {
+            use std::os::windows::fs::OpenOptionsExt;
+            let file = std::fs::OpenOptions::new().access_mode(0).open(source)?;
+            if !Self::same_file(expected, &file.metadata()?) {
+                return Err(std::io::Error::other("file changed before rename"));
+            }
+            file
+        };
+        std::fs::rename(source, target)?;
+        // Never turn a completed move into an unrecorded failure. If the
+        // refresh fails, retain the pre-move snapshot for strict checks.
+        #[cfg(windows)]
+        if let Ok(after) = handle.metadata() {
+            return Ok(after);
+        }
+        Ok(expected.clone())
     }
 
     fn finish(&self, staging: &Path) -> BridgeResult<()> {
@@ -2522,7 +2549,8 @@ fn stage_and_commit(
                 if lstat(&previous)?.is_some() {
                     return Err(io_msg(&previous, "backup path occupied"));
                 }
-                std::fs::rename(&target, &previous).map_err(|e| io_msg(&target, e))?;
+                let meta = StageCleanup::rename_tracked(&target, &previous, &meta)
+                    .map_err(|e| io_msg(&target, e))?;
                 cleanup.files.insert(previous.clone(), meta);
             }
             done.push((file, had_previous, None));
@@ -2535,12 +2563,10 @@ fn stage_and_commit(
                 return Err(io_msg(&target, "target appeared during publication"));
             }
             require_real_ancestors(staging)?;
-            cleanup.check_file(&staged)?;
-            std::fs::rename(&staged, &target).map_err(|e| io_msg(&target, e))?;
-            let meta = cleanup
-                .files
-                .remove(&staged)
-                .expect("checked staged member");
+            let staged_meta = cleanup.check_file(&staged)?;
+            let meta = StageCleanup::rename_tracked(&staged, &target, staged_meta)
+                .map_err(|e| io_msg(&target, e))?;
+            cleanup.files.remove(&staged);
             done.last_mut().unwrap().2 = Some((bytes, meta));
             Ok(())
         };
