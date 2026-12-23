@@ -1638,6 +1638,26 @@ fn same_artifact(a: &fs::Metadata, b: &fs::Metadata) -> bool {
         && a.modified().ok() == b.modified().ok()
 }
 
+// NTFS can reuse a prior creation time when a name is reoccupied. Capture
+// the metadata at the new name, keeping the pre-move owner tracked until
+// this succeeds. Unix still requires the very same device and inode.
+fn capture_renamed(path: &Path, owner: &mut fs::Metadata) -> std::io::Result<()> {
+    let current = fs::symlink_metadata(path)?;
+    #[cfg(unix)]
+    let valid = same_artifact(&current, owner);
+    #[cfg(not(unix))]
+    let valid = current.is_file()
+        && owner.is_file()
+        && current.len() == owner.len()
+        && current.permissions() == owner.permissions()
+        && current.modified().ok() == owner.modified().ok();
+    if !valid {
+        return Err(std::io::Error::other("artifact changed during rename"));
+    }
+    *owner = current;
+    Ok(())
+}
+
 // Exclusively reserve the recovery name before moving the old file. A collision
 // with an earlier recovery file must never overwrite that earlier version.
 fn save_original(target: &Path, bak: &Path) -> std::io::Result<()> {
@@ -1838,6 +1858,11 @@ fn commit_files_atomic<'a>(
                 backup,
                 installed: None,
             });
+            let swap = guard.committed_entries.last_mut().expect("tracked swap");
+            if let Some((path, owner)) = &mut swap.backup {
+                capture_renamed(path, owner)
+                    .map_err(|e| io_error(format!("{}: {e}", path.display())))?;
+            }
             if ensure_target_not_symlink_or_dir(target)?.is_some() {
                 return Err(io_error("target appeared before commit".into()));
             }
@@ -1851,12 +1876,9 @@ fn commit_files_atomic<'a>(
             }
             fs::rename(tmp, target)
                 .map_err(|e| io_error(format!("failed to commit artifact: {e}")))?;
-            guard
-                .committed_entries
-                .last_mut()
-                .expect("tracked swap")
-                .installed = Some((bytes, staged_meta.clone()));
             placed += 1;
+            let (_, owner) = swap.installed.insert((bytes, staged_meta.clone()));
+            capture_renamed(target, owner).map_err(|e| io_error(e.to_string()))?;
         }
         Ok(())
     })();
@@ -2430,12 +2452,35 @@ mod publication_recovery_tests {
             .unwrap()
             .write_all(b"sibling old")
             .unwrap();
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::FileTimesExt;
+            // Give the old file a distinct creation time so NTFS tunneling can
+            // make it observably different from the fresh staged file.
+            fs::OpenOptions::new()
+                .write(true)
+                .open(&sibling)
+                .unwrap()
+                .set_times(fs::FileTimes::new().set_created(
+                    std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000),
+                ))
+                .unwrap();
+        }
         let perms = fs::metadata(&target).unwrap().permissions();
         let files = [
             (target.as_path(), b"new".as_slice()),
             (sibling.as_path(), b"next".as_slice()),
         ];
         let guard = commit_files_atomic(&dir, &files).unwrap();
+        for swap in &guard.committed_entries {
+            let (path, old) = swap.backup.as_ref().unwrap();
+            assert!(same_artifact(old, &fs::symlink_metadata(path).unwrap()));
+            let (_, new) = swap.installed.as_ref().unwrap();
+            assert!(same_artifact(
+                new,
+                &fs::symlink_metadata(&swap.target).unwrap()
+            ));
+        }
         fs::write(&target, b"late edit").unwrap();
         let mut db = AssetDb::new();
         let asset = db.upsert(
