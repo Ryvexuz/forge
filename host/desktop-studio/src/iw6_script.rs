@@ -203,6 +203,9 @@ fn pad(pin: &str, x: f64, y: f64) -> PadSpec {
         rel_y_mm: y,
         width_mm: 1.6,
         height_mm: 1.6,
+        drill_mm: None,
+        layers: None,
+        shape: None,
     }
 }
 
@@ -259,6 +262,7 @@ fn reference_power_board(name: &str, u1_power_w: f64) -> EdaThermalBridgeSpec {
         copper_oz: 1.0,
         clearance_mm: 0.2,
         min_trace_width_mm: 0.25,
+        design_rules: None,
         mounting_holes: [[5.0, 5.0], [75.0, 5.0], [5.0, 55.0], [75.0, 55.0]]
             .iter()
             .map(|p| MountingHoleSpec {
@@ -322,6 +326,7 @@ fn reference_power_board(name: &str, u1_power_w: f64) -> EdaThermalBridgeSpec {
                 ],
             ),
         ],
+        vias: Vec::new(),
         enclosure: EnclosureSpec {
             wall_clearance_mm: 2.0,
             top_clearance_mm: 10.0,

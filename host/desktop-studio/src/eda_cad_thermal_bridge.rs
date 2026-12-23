@@ -20,9 +20,10 @@
 //!    characteristic, analytic volume) and writes them as one OBJ;
 //! 6. solves a 2D steady-state heat balance on a cell grid over the board
 //!    (in-plane FR-4 + copper conduction, two-sided convection, conductance
-//!    to the enclosure through the mounting holes) with a Jacobi
-//!    preconditioned conjugate gradient, renders a heatmap PNG and writes a
-//!    hotspot JSON + CSV summary;
+//!    to the enclosure through the mounting holes; vertical heat flow through
+//!    vias is not modelled and is reported explicitly as ignored) with a
+//!    Jacobi preconditioned conjugate gradient, renders a heatmap PNG and
+//!    writes a hotspot JSON + CSV summary;
 //! 7. writes every artifact under `out_dir/<name>/` and publishes it into an
 //!    [`AssetDb`] under `eda://thermal_bridge/<name>/...` with dependency
 //!    edges back to the board description.
@@ -44,7 +45,7 @@ use eda_pcb::trace_ampacity::{self, Layer as AmpLayer, Trace as AmpTrace};
 use eda_pcb::{
     COPPER_THICKNESS_MM_PER_OZ, DesignRules, DrcViolationKind, FootprintPlacement, KeepoutZone,
     Layer, MountingHole, NetId, PadDef, PadLayers, PadShape, PcbBoard, PinDirection, PinRef,
-    Schematic, SchematicComponent, SchematicNet, SchematicPin, Stackup, TraceSegment,
+    Schematic, SchematicComponent, SchematicNet, SchematicPin, Stackup, TraceSegment, Via,
     check_trace_currents, compile_netlist, run_drc,
 };
 use mesh_kernel::halfedge::Mesh;
@@ -86,6 +87,8 @@ pub const MAX_NETS: usize = 256;
 pub const MAX_TRACES: usize = 1024;
 /// Most points accepted per trace polyline.
 pub const MAX_TRACE_POINTS: usize = 64;
+/// Most vias accepted per board.
+pub const MAX_VIAS: usize = 1024;
 /// Polygon segments used for drilled holes and standoff cylinders.
 pub const HOLE_SEGMENTS: usize = 16;
 /// Longest heatmap edge, in pixels.
@@ -121,8 +124,10 @@ pub struct KeepoutSpec {
     pub layer: Option<Layer>,
 }
 
-/// A rectangular SMD pad on the component's side, relative to its centre
-/// before rotation.
+/// A pad on a component, relative to its centre before rotation.
+///
+/// Leaving `drill_mm`, `layers` and `shape` as `None` describes a rectangular
+/// SMD pad (`width_mm x height_mm`) on the component's mounting side.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PadSpec {
     pub pin: String,
@@ -130,6 +135,14 @@ pub struct PadSpec {
     pub rel_y_mm: f64,
     pub width_mm: f64,
     pub height_mm: f64,
+    /// Optional finished drill diameter in millimetres (`None` for SMD pads).
+    pub drill_mm: Option<f64>,
+    /// Optional copper-layer span (`None` defaults to a single-sided pad on
+    /// the component's mounting side).
+    pub layers: Option<PadLayers>,
+    /// Optional explicit pad shape (`None` defaults to `PadShape::Rect` with
+    /// `width_mm` and `height_mm`).
+    pub shape: Option<PadShape>,
 }
 
 /// A placed component with a rectangular body and a thermal load.
@@ -169,6 +182,20 @@ pub struct TraceSpec {
     pub layer: Layer,
     pub points_mm: Vec<[f64; 2]>,
     pub width_mm: f64,
+}
+
+/// A plated through-hole via connecting top and bottom copper layers on a net.
+///
+/// Vias are included in the generated `eda_pcb::PcbBoard` and checked by DRC
+/// (connectivity, drill size, annular ring, clearances and keepouts); vertical
+/// heat flow through vias is ignored in the 2D thermal solver.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ViaSpec {
+    pub net: String,
+    pub x_mm: f64,
+    pub y_mm: f64,
+    pub pad_diameter_mm: f64,
+    pub drill_mm: f64,
 }
 
 /// Enclosure keepout volume around the board.
@@ -217,11 +244,17 @@ pub struct EdaThermalBridgeSpec {
     pub clearance_mm: f64,
     /// Minimum trace width enforced by DRC.
     pub min_trace_width_mm: f64,
+    /// Optional full `eda_pcb::DesignRules` override (drill, annular ring,
+    /// edge clearance, orphan-trace checking). When `None`, defaults to
+    /// `DesignRules::default()` with `min_clearance_mm` and
+    /// `min_trace_width_mm` populated from the fields above.
+    pub design_rules: Option<DesignRules>,
     pub mounting_holes: Vec<MountingHoleSpec>,
     pub keepouts: Vec<KeepoutSpec>,
     pub components: Vec<ComponentSpec>,
     pub nets: Vec<NetSpec>,
     pub traces: Vec<TraceSpec>,
+    pub vias: Vec<ViaSpec>,
     pub enclosure: EnclosureSpec,
     pub thermal: ThermalSpec,
 }
@@ -438,6 +471,11 @@ pub struct ThermalSummary {
     pub heat_out_w: f64,
     pub energy_balance_rel_error: f64,
     pub cg_iterations: usize,
+    /// Whether via heat flow (through-board conduction and via Joule heating)
+    /// is modelled in the 2D thermal solver. Currently `false` (vias are
+    /// preserved for PCB DRC and board reporting, while via heat flow is
+    /// ignored by the 2D in-plane solver).
+    pub via_heat_flow_modelled: bool,
     /// Components sorted by descending peak temperature, then refdes.
     pub components: Vec<ComponentThermal>,
 }
@@ -590,6 +628,7 @@ impl EdaThermalBridgeSpec {
         in_range("copper_oz", self.copper_oz, 0.5, 3.0)?;
         positive_up_to("clearance_mm", self.clearance_mm, MAX_RULE_MM)?;
         positive_up_to("min_trace_width_mm", self.min_trace_width_mm, MAX_RULE_MM)?;
+        self.validate_design_rules()?;
 
         let e = &self.enclosure;
         in_range(
@@ -648,6 +687,60 @@ impl EdaThermalBridgeSpec {
         self.validate_keepouts()?;
         let pins = self.validate_components()?;
         self.validate_nets_and_traces(&pins)
+    }
+
+    fn validate_design_rules(&self) -> BridgeResult<()> {
+        let Some(rules) = &self.design_rules else {
+            return Ok(());
+        };
+        positive_up_to(
+            "design_rules.min_trace_width_mm",
+            rules.min_trace_width_mm,
+            MAX_RULE_MM,
+        )?;
+        positive_up_to(
+            "design_rules.min_clearance_mm",
+            rules.min_clearance_mm,
+            MAX_RULE_MM,
+        )?;
+        if (rules.min_clearance_mm - self.clearance_mm).abs() > SNAP_MM {
+            return Err(invalid(format!(
+                "design_rules.min_clearance_mm {} does not match clearance_mm {}",
+                rules.min_clearance_mm, self.clearance_mm
+            )));
+        }
+        if (rules.min_trace_width_mm - self.min_trace_width_mm).abs() > SNAP_MM {
+            return Err(invalid(format!(
+                "design_rules.min_trace_width_mm {} does not match min_trace_width_mm {}",
+                rules.min_trace_width_mm, self.min_trace_width_mm
+            )));
+        }
+        positive_up_to("design_rules.min_drill_mm", rules.min_drill_mm, 20.0)?;
+        in_range(
+            "design_rules.min_annular_ring_mm",
+            rules.min_annular_ring_mm,
+            0.0,
+            MAX_RULE_MM,
+        )?;
+        in_range(
+            "design_rules.min_drill_to_copper_mm",
+            rules.min_drill_to_copper_mm,
+            0.0,
+            MAX_RULE_MM,
+        )?;
+        in_range(
+            "design_rules.min_drill_to_drill_mm",
+            rules.min_drill_to_drill_mm,
+            0.0,
+            MAX_RULE_MM,
+        )?;
+        in_range(
+            "design_rules.min_edge_clearance_mm",
+            rules.min_edge_clearance_mm,
+            0.0,
+            MAX_RULE_MM,
+        )?;
+        Ok(())
     }
 
     fn validate_holes(&self) -> BridgeResult<()> {
@@ -794,6 +887,27 @@ impl EdaThermalBridgeSpec {
                 in_range(&format!("{pw}.rel_y_mm"), pad.rel_y_mm, -100.0, 100.0)?;
                 positive_up_to(&format!("{pw}.width_mm"), pad.width_mm, 50.0)?;
                 positive_up_to(&format!("{pw}.height_mm"), pad.height_mm, 50.0)?;
+                if let Some(drill) = pad.drill_mm {
+                    positive_up_to(&format!("{pw}.drill_mm"), drill, 20.0)?;
+                }
+                if let Some(shape) = pad.shape {
+                    match shape {
+                        PadShape::Circle { diameter_mm } => {
+                            positive_up_to(&format!("{pw}.shape.diameter_mm"), diameter_mm, 50.0)?;
+                        }
+                        PadShape::Rect {
+                            width_mm,
+                            height_mm,
+                        }
+                        | PadShape::Oblong {
+                            width_mm,
+                            height_mm,
+                        } => {
+                            positive_up_to(&format!("{pw}.shape.width_mm"), width_mm, 50.0)?;
+                            positive_up_to(&format!("{pw}.shape.height_mm"), height_mm, 50.0)?;
+                        }
+                    }
+                }
             }
         }
         if total_power > MAX_TOTAL_POWER_W {
@@ -866,6 +980,22 @@ impl EdaThermalBridgeSpec {
                 return Err(invalid(format!("{what} has a zero-length segment")));
             }
         }
+        if self.vias.len() > MAX_VIAS {
+            return Err(invalid(format!("at most {MAX_VIAS} vias are accepted")));
+        }
+        for (n, v) in self.vias.iter().enumerate() {
+            let what = format!("vias[{n}]");
+            if !names.contains(v.net.as_str()) {
+                return Err(invalid(format!(
+                    "{what} references unknown net {:?}",
+                    v.net
+                )));
+            }
+            in_range(&format!("{what}.x_mm"), v.x_mm, 0.0, w)?;
+            in_range(&format!("{what}.y_mm"), v.y_mm, 0.0, h)?;
+            positive_up_to(&format!("{what}.pad_diameter_mm"), v.pad_diameter_mm, 50.0)?;
+            positive_up_to(&format!("{what}.drill_mm"), v.drill_mm, 20.0)?;
+        }
         Ok(())
     }
 }
@@ -914,7 +1044,7 @@ fn build_board(spec: &EdaThermalBridgeSpec) -> BridgeResult<PcbBoard> {
         .map_err(eda_err("board"))?;
     board.attach_schematic_metadata(&schematic);
     for c in &spec.components {
-        let layers = match c.side {
+        let default_layers = match c.side {
             Layer::TopCopper => PadLayers::TopOnly,
             Layer::BottomCopper => PadLayers::BottomOnly,
         };
@@ -932,12 +1062,12 @@ fn build_board(spec: &EdaThermalBridgeSpec) -> BridgeResult<PcbBoard> {
                         pin: p.pin.clone(),
                         rel_x_mm: p.rel_x_mm,
                         rel_y_mm: p.rel_y_mm,
-                        shape: PadShape::Rect {
+                        shape: p.shape.unwrap_or(PadShape::Rect {
                             width_mm: p.width_mm,
                             height_mm: p.height_mm,
-                        },
-                        drill_mm: None,
-                        layers,
+                        }),
+                        drill_mm: p.drill_mm,
+                        layers: p.layers.unwrap_or(default_layers),
                     })
                     .collect(),
             })
@@ -977,6 +1107,18 @@ fn build_board(spec: &EdaThermalBridgeSpec) -> BridgeResult<PcbBoard> {
             });
         }
     }
+    for v in &spec.vias {
+        let net_id = *net_ids
+            .get(v.net.as_str())
+            .ok_or_else(|| invalid(format!("via references unknown net {:?}", v.net)))?;
+        board.vias.push(Via {
+            net_id,
+            x_mm: v.x_mm,
+            y_mm: v.y_mm,
+            pad_diameter_mm: v.pad_diameter_mm,
+            drill_mm: v.drill_mm,
+        });
+    }
     // Validates net ownership and every pad end to end.
     board.resolved_pads().map_err(eda_err("pad resolution"))?;
     Ok(board)
@@ -992,11 +1134,11 @@ fn footprint_name(c: &ComponentSpec) -> String {
 }
 
 fn run_board_drc(spec: &EdaThermalBridgeSpec, board: &PcbBoard) -> BridgeResult<DrcSummary> {
-    let rules = DesignRules {
+    let rules = spec.design_rules.clone().unwrap_or_else(|| DesignRules {
         min_trace_width_mm: spec.min_trace_width_mm,
         min_clearance_mm: spec.clearance_mm,
         ..DesignRules::default()
-    };
+    });
     let report = run_drc(board, &rules).map_err(eda_err("DRC"))?;
     Ok(DrcSummary {
         passed: report.passed,
@@ -2003,6 +2145,7 @@ fn solve_thermal(
             heat_out_w,
             energy_balance_rel_error,
             cg_iterations,
+            via_heat_flow_modelled: false,
             components,
         },
         field,
@@ -2332,7 +2475,26 @@ fn board_json(spec: &EdaThermalBridgeSpec, board: &PcbBoard) -> String {
             )
         })
         .collect();
-    let _ = writeln!(o, "  \"trace_segments\": {}", list(traces));
+    if board.vias.is_empty() {
+        let _ = writeln!(o, "  \"trace_segments\": {}", list(traces));
+    } else {
+        let _ = writeln!(o, "  \"trace_segments\": {},", list(traces));
+        let vias = board
+            .vias
+            .iter()
+            .map(|v| {
+                format!(
+                    "{{\"net\": {}, \"x\": {}, \"y\": {}, \"pad_diameter\": {}, \"drill\": {}}}",
+                    v.net_id.0,
+                    jnum(v.x_mm),
+                    jnum(v.y_mm),
+                    jnum(v.pad_diameter_mm),
+                    jnum(v.drill_mm)
+                )
+            })
+            .collect();
+        let _ = writeln!(o, "  \"vias\": {}", list(vias));
+    }
     o.push_str("}\n");
     o
 }
@@ -2466,9 +2628,18 @@ fn hotspots_json(
     let mut o = String::from("{\n  \"schema\": \"forge.eda_thermal_hotspots.v1\",\n");
     let _ = writeln!(o, "  \"name\": {},", json_quoted(&spec.name));
     let th = &spec.thermal;
+    let via_suffix = if spec.vias.is_empty() {
+        String::new()
+    } else {
+        format!(
+            ", \"via_count\": {}, \"via_heat_flow_modelled\": {}, \"via_heat_flow\": \"ignored\"",
+            spec.vias.len(),
+            s.via_heat_flow_modelled
+        )
+    };
     let _ = writeln!(
         o,
-        "  \"model\": {{\"solver\": \"jacobi_pcg_2d_steady\", \"grid\": [{}, {}], \"cell_mm\": [{}, {}], \"ambient_c\": {}, \"convection_w_m2k\": {}, \"board_conductivity_w_mk\": {}, \"mount_conductance_w_k\": {}, \"cg_iterations\": {}}},",
+        "  \"model\": {{\"solver\": \"jacobi_pcg_2d_steady\", \"grid\": [{}, {}], \"cell_mm\": [{}, {}], \"ambient_c\": {}, \"convection_w_m2k\": {}, \"board_conductivity_w_mk\": {}, \"mount_conductance_w_k\": {}, \"cg_iterations\": {}{}}},",
         field.nx,
         field.ny,
         jnum(field.cell_width_mm),
@@ -2477,7 +2648,8 @@ fn hotspots_json(
         jnum(th.convection_w_m2k),
         jnum(th.board_conductivity_w_mk),
         jnum(th.mount_conductance_w_k),
-        s.cg_iterations
+        s.cg_iterations,
+        via_suffix
     );
     let _ = writeln!(
         o,
@@ -2977,4 +3149,254 @@ pub fn run_eda_cad_thermal_bridge(
         artifacts,
         passed,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn two_layer_via_spec(name: &str) -> EdaThermalBridgeSpec {
+        EdaThermalBridgeSpec {
+            name: name.to_string(),
+            board_width_mm: 40.0,
+            board_height_mm: 30.0,
+            board_thickness_mm: 1.6,
+            copper_oz: 1.0,
+            clearance_mm: 0.2,
+            min_trace_width_mm: 0.25,
+            design_rules: Some(DesignRules::fab_ready()),
+            mounting_holes: vec![],
+            keepouts: vec![],
+            components: vec![
+                ComponentSpec {
+                    refdes: "J1".to_string(),
+                    x_mm: 10.0,
+                    y_mm: 15.0,
+                    rotation_deg: 0.0,
+                    side: Layer::TopCopper,
+                    body_width_mm: 4.0,
+                    body_depth_mm: 8.0,
+                    height_mm: 5.0,
+                    power_w: 0.05,
+                    pads: vec![
+                        PadSpec {
+                            pin: "1".to_string(),
+                            rel_x_mm: 0.0,
+                            rel_y_mm: -2.0,
+                            width_mm: 1.5,
+                            height_mm: 1.5,
+                            drill_mm: Some(0.8),
+                            layers: Some(PadLayers::ThroughHole),
+                            shape: Some(PadShape::Circle { diameter_mm: 1.5 }),
+                        },
+                        PadSpec {
+                            pin: "2".to_string(),
+                            rel_x_mm: 0.0,
+                            rel_y_mm: 2.0,
+                            width_mm: 1.5,
+                            height_mm: 1.5,
+                            drill_mm: Some(0.8),
+                            layers: Some(PadLayers::ThroughHole),
+                            shape: Some(PadShape::Circle { diameter_mm: 1.5 }),
+                        },
+                    ],
+                },
+                ComponentSpec {
+                    refdes: "U1".to_string(),
+                    x_mm: 28.0,
+                    y_mm: 15.0,
+                    rotation_deg: 0.0,
+                    side: Layer::TopCopper,
+                    body_width_mm: 6.0,
+                    body_depth_mm: 8.0,
+                    height_mm: 2.0,
+                    power_w: 0.25,
+                    pads: vec![
+                        PadSpec {
+                            pin: "1".to_string(),
+                            rel_x_mm: -2.0,
+                            rel_y_mm: -2.0,
+                            width_mm: 1.2,
+                            height_mm: 1.2,
+                            drill_mm: None,
+                            layers: None,
+                            shape: None,
+                        },
+                        PadSpec {
+                            pin: "2".to_string(),
+                            rel_x_mm: -2.0,
+                            rel_y_mm: 2.0,
+                            width_mm: 1.2,
+                            height_mm: 1.2,
+                            drill_mm: None,
+                            layers: None,
+                            shape: None,
+                        },
+                    ],
+                },
+            ],
+            nets: vec![
+                NetSpec {
+                    name: "SIG".to_string(),
+                    pins: vec![
+                        ("J1".to_string(), "1".to_string()),
+                        ("U1".to_string(), "1".to_string()),
+                    ],
+                    current_a: 0.2,
+                },
+                NetSpec {
+                    name: "GND".to_string(),
+                    pins: vec![
+                        ("J1".to_string(), "2".to_string()),
+                        ("U1".to_string(), "2".to_string()),
+                    ],
+                    current_a: 0.2,
+                },
+            ],
+            traces: vec![
+                // SIG: BottomCopper from J1.1 (PTH) to via at (18, 13), then TopCopper to U1.1.
+                TraceSpec {
+                    net: "SIG".to_string(),
+                    layer: Layer::BottomCopper,
+                    points_mm: vec![[10.0, 13.0], [18.0, 13.0]],
+                    width_mm: 0.5,
+                },
+                TraceSpec {
+                    net: "SIG".to_string(),
+                    layer: Layer::TopCopper,
+                    points_mm: vec![[18.0, 13.0], [26.0, 13.0]],
+                    width_mm: 0.5,
+                },
+                // GND: TopCopper direct from J1.2 to U1.2.
+                TraceSpec {
+                    net: "GND".to_string(),
+                    layer: Layer::TopCopper,
+                    points_mm: vec![[10.0, 17.0], [26.0, 17.0]],
+                    width_mm: 0.5,
+                },
+            ],
+            vias: vec![ViaSpec {
+                net: "SIG".to_string(),
+                x_mm: 18.0,
+                y_mm: 13.0,
+                pad_diameter_mm: 0.8,
+                drill_mm: 0.4,
+            }],
+            enclosure: EnclosureSpec {
+                wall_clearance_mm: 2.0,
+                top_clearance_mm: 10.0,
+                bottom_clearance_mm: 5.0,
+                standoff_clearance_mm: 2.0,
+            },
+            thermal: ThermalSpec {
+                ambient_c: 25.0,
+                convection_w_m2k: 15.0,
+                board_conductivity_w_mk: 0.8,
+                mount_conductance_w_k: 0.0,
+                max_component_temp_c: 105.0,
+                max_trace_rise_c: 20.0,
+                grid_nx: 40,
+                grid_ny: 30,
+            },
+        }
+    }
+
+    #[test]
+    fn vias_and_pth_pads_pass_drc_and_report_unmodelled_via_heat_flow() {
+        let dir =
+            std::env::temp_dir().join(format!("forge_eda_bridge_unit_vias_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let spec = two_layer_via_spec("via_unit");
+        let mut db = AssetDb::new();
+        let report = run_eda_cad_thermal_bridge(&spec, &dir, &mut db).expect("bridge run");
+        assert!(report.passed, "report failed: {:#?}", report.drc.violations);
+        assert!(report.drc.passed);
+        assert_eq!((report.drc.routed_nets, report.drc.total_nets), (2, 2));
+        assert_eq!(report.board.vias.len(), 1);
+        assert!(!report.thermal.via_heat_flow_modelled);
+
+        let board_doc = std::fs::read_to_string(&report.artifact("board").unwrap().path).unwrap();
+        assert!(board_doc.contains("\"vias\": ["));
+        let hotspots_doc =
+            std::fs::read_to_string(&report.artifact("hotspots_json").unwrap().path).unwrap();
+        assert!(hotspots_doc.contains("\"via_count\": 1"));
+        assert!(hotspots_doc.contains("\"via_heat_flow_modelled\": false"));
+        assert!(hotspots_doc.contains("\"via_heat_flow\": \"ignored\""));
+
+        // Removing the via breaks SIG connectivity.
+        let mut broken = spec.clone();
+        broken.vias.clear();
+        let broken_report = run_eda_cad_thermal_bridge(&broken, &dir, &mut db).expect("broken run");
+        assert!(!broken_report.drc.passed);
+        assert!(!broken_report.passed);
+        assert_eq!(broken_report.drc.count(DrcViolationKind::UnroutedNet), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn via_pad_drill_and_design_rule_validation_fails_closed() {
+        let cases: Vec<(&str, Box<dyn Fn(&mut EdaThermalBridgeSpec)>)> = vec![
+            (
+                "unknown via net",
+                Box::new(|s| s.vias[0].net = "NOPE".to_string()),
+            ),
+            ("via out of board", Box::new(|s| s.vias[0].x_mm = 45.0)),
+            ("via nan y", Box::new(|s| s.vias[0].y_mm = f64::NAN)),
+            (
+                "via zero pad",
+                Box::new(|s| s.vias[0].pad_diameter_mm = 0.0),
+            ),
+            ("via zero drill", Box::new(|s| s.vias[0].drill_mm = 0.0)),
+            (
+                "too many vias",
+                Box::new(|s| {
+                    let v = s.vias[0].clone();
+                    s.vias = vec![v; MAX_VIAS + 1];
+                }),
+            ),
+            (
+                "pad zero drill",
+                Box::new(|s| s.components[0].pads[0].drill_mm = Some(0.0)),
+            ),
+            (
+                "pad nan drill",
+                Box::new(|s| s.components[0].pads[0].drill_mm = Some(f64::NAN)),
+            ),
+            (
+                "pad bad shape",
+                Box::new(|s| {
+                    s.components[0].pads[0].shape = Some(PadShape::Circle { diameter_mm: -1.0 });
+                }),
+            ),
+            (
+                "design_rules clearance mismatch",
+                Box::new(|s| {
+                    s.design_rules.as_mut().unwrap().min_clearance_mm = 0.5;
+                }),
+            ),
+            (
+                "design_rules width mismatch",
+                Box::new(|s| {
+                    s.design_rules.as_mut().unwrap().min_trace_width_mm = 0.5;
+                }),
+            ),
+            (
+                "design_rules negative annular ring",
+                Box::new(|s| {
+                    s.design_rules.as_mut().unwrap().min_annular_ring_mm = -0.1;
+                }),
+            ),
+        ];
+        for (label, mutate) in cases {
+            let mut spec = two_layer_via_spec("bad");
+            mutate(&mut spec);
+            let err = spec
+                .validate()
+                .expect_err(&format!("{label} must fail validation"));
+            assert!(
+                matches!(err, EdaThermalBridgeError::InvalidSpec(_)),
+                "{label}: {err:?}"
+            );
+        }
+    }
 }
