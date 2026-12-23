@@ -723,6 +723,10 @@ mod dispatch_tests {
             ("sim_live_case s wrong", "expected check_mesh"),
             (
                 r#"sim_live_msh s "mesh input.msh" steel fix=xmin xmax=0:1:0"#,
+                "bad side",
+            ),
+            (
+                r#"sim_live_msh s "mesh input.msh" steel fix=x_min x_max=0:1:0"#,
                 "add unit=m or unit=mm",
             ),
         ] {
