@@ -429,3 +429,103 @@ fn matching_crop_coordinates_on_different_frame_sizes_do_not_prove_alignment() {
     assert!(report.candidates[0].metrics["rmse"] > 0.0);
     unverified(&report, 0, "crop");
 }
+
+#[test]
+fn enhancement_protects_bound_scene_textures_and_non_textures_but_can_replace_a_result() {
+    let mut s = scene();
+    let png = mediaio::png::export_rgba_png_bytes(2, 1, &[255, 0, 0, 255, 0, 0, 255, 255]).unwrap();
+    s.doc
+        .db
+        .upsert("paint.png", AssetKind::Texture, png, BTreeMap::new());
+    execute(
+        &mut s,
+        AgentOperation::ConfigureMaterial {
+            entity_id: "object".into(),
+            material_name: "paint".into(),
+            base_color: [1.0; 4],
+            roughness: 0.6,
+            metallic: 0.0,
+            albedo_texture_uri: Some("paint.png".into()),
+        },
+    );
+    execute(&mut s, render("ref", 7, 1, &["albedo", "normal"]));
+    s.doc.db.upsert(
+        "notes",
+        AssetKind::Generic,
+        b"keep".to_vec(),
+        BTreeMap::new(),
+    );
+    let previous = s.doc.db.upsert(
+        "result",
+        AssetKind::Texture,
+        b"old".to_vec(),
+        BTreeMap::new(),
+    );
+    refused_without_mutation(&mut s, enhance("ref", "paint.png"));
+    refused_without_mutation(&mut s, enhance("ref", "notes"));
+    execute(&mut s, enhance("ref", "result"));
+    assert_eq!(asset(&s, "result").id, previous);
+    assert_eq!(asset(&s, "result").version, 2);
+    assert_eq!(
+        pixels(&s, "result"),
+        denoised(
+            &pixels(&s, "ref"),
+            Some(&pixels(&s, "ref.aov.albedo")),
+            Some(&pixels(&s, "ref.aov.normal"))
+        )
+    );
+    assert!(compare(&mut s, &["result"], 7, None).all_passed);
+}
+
+#[test]
+fn material_and_light_changes_invalidate_the_scene_lock_at_a_fixed_camera() {
+    let mut s = scene();
+    for (uri, color) in [("ref", [255, 0, 0, 255]), ("blue", [0, 0, 255, 255])] {
+        let png = mediaio::png::export_rgba_png_bytes(1, 1, &color).unwrap();
+        s.doc
+            .db
+            .upsert("paint.png", AssetKind::Texture, png, BTreeMap::new());
+        if uri == "ref" {
+            execute(
+                &mut s,
+                AgentOperation::ConfigureMaterial {
+                    entity_id: "object".into(),
+                    material_name: "paint".into(),
+                    base_color: [1.0; 4],
+                    roughness: 0.6,
+                    metallic: 0.0,
+                    albedo_texture_uri: Some("paint.png".into()),
+                },
+            );
+        }
+        execute(&mut s, render(uri, 11, 1, &[]));
+    }
+    execute(
+        &mut s,
+        AgentOperation::ConfigureLighting {
+            light_id: "key".into(),
+            light_type: agent_api::LightKind::Directional,
+            direction_or_pos: [-0.3, -0.7, -0.9],
+            color_rgb: [0.0, 1.0, 0.0],
+            intensity: 3.0,
+            environment_hdri_uri: None,
+        },
+    );
+    execute(&mut s, render("green", 11, 1, &[]));
+    let a = asset(&s, "ref");
+    let b = asset(&s, "blue");
+    let c = asset(&s, "green");
+    for (left, right) in [(a, b), (b, c)] {
+        assert_ne!(left.payload, right.payload);
+        assert_ne!(
+            left.metadata["scene_sha256"],
+            right.metadata["scene_sha256"]
+        );
+        assert_eq!(left.metadata["camera_id"], right.metadata["camera_id"]);
+    }
+    let report = compare(&mut s, &["blue", "green"], 11, None);
+    for i in 0..2 {
+        unverified(&report, i, "scene");
+        assert!(report.candidates[i].metrics["rmse"] > 0.0);
+    }
+}

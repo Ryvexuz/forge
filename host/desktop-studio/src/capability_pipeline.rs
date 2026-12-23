@@ -946,6 +946,7 @@ impl CapabilityPipeline {
                 "enhancement output must differ from its input".into(),
             ));
         }
+        agent_api::headless::check_render_target(session, &output_uri)?;
         let input_rec = session
             .doc
             .db
