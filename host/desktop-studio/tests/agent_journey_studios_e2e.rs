@@ -17,22 +17,16 @@
 
 use std::collections::BTreeSet;
 use std::fs;
-use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use agent_api::mcp::json_obj;
-use agent_api::{JsonValue, parse_json, to_json_canonical};
+use agent_api::{JsonValue, parse_json};
 use desktop_studio::agent_stdio::{
     NOT_INITIALIZED, POLICY_DENIED, TOOL_BUILD_LEVEL, TOOL_CAPABILITIES, TOOL_INVOKE, TOOL_PLAYTEST,
 };
 use desktop_studio::agent_studio_tools::{
     TOOL_OPEN_PROJECT, TOOL_RUN_VERB, TOOL_RUN_WORKFLOW, TOOL_SAVE_PROJECT,
 };
-
-const STUDIO_BIN: &str = env!("CARGO_BIN_EXE_broadsword-studio");
-const MCP_PROTOCOL_VERSION: &str = "2025-06-18";
 
 const EXPECTED_STUDY_DIRS: &[(&str, usize)] = &[
     ("part_study_artifacts/live/cad/arm_short", 2),
@@ -41,294 +35,9 @@ const EXPECTED_STUDY_DIRS: &[(&str, usize)] = &[
     ("part_study_artifacts/live/msh/bracket", 2),
 ];
 
-/// Isolated temp folder removed on drop, keeping `--out` and `FORGE_SCRATCH_DIR` contained.
-struct Scratch {
-    root: PathBuf,
-    cwd: PathBuf,
-    out: PathBuf,
-    shared_scratch: PathBuf,
-}
-
-impl Scratch {
-    fn new(label: &str) -> Self {
-        static NEXT: AtomicU64 = AtomicU64::new(0);
-        let root = std::env::temp_dir().join(format!(
-            "bs-w21c-agent-studios-{label}-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
-        let _ = fs::remove_dir_all(&root);
-        let cwd = root.join("cwd");
-        let out = root.join("out");
-        let shared_scratch = root.join("shared-scratch");
-        fs::create_dir_all(&cwd).expect("create cwd");
-        Self {
-            root,
-            cwd,
-            out,
-            shared_scratch,
-        }
-    }
-
-    fn entries(&self) -> Vec<PathBuf> {
-        let mut found = Vec::new();
-        let mut stack = vec![self.root.clone()];
-        while let Some(dir) = stack.pop() {
-            for entry in fs::read_dir(&dir).expect("read dir") {
-                let path = entry.expect("dir entry").path();
-                if path.is_dir() {
-                    stack.push(path.clone());
-                }
-                found.push(path);
-            }
-        }
-        found.sort();
-        found
-    }
-
-    fn assert_contained_in_out(&self) {
-        for path in self.entries() {
-            assert!(
-                path.starts_with(&self.out) || path == self.cwd,
-                "unexpected file outside --out: {}",
-                path.display()
-            );
-        }
-    }
-}
-
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.root);
-    }
-}
-
-fn s(text: &str) -> JsonValue {
-    JsonValue::String(text.into())
-}
-
-fn str_array(items: &[&str]) -> JsonValue {
-    JsonValue::Array(items.iter().map(|item| s(item)).collect())
-}
-
-fn json_request(id: Option<i64>, method: &str, params: JsonValue) -> String {
-    let mut fields = vec![
-        ("jsonrpc", s("2.0")),
-        ("method", s(method)),
-        ("params", params),
-    ];
-    if let Some(id) = id {
-        fields.push(("id", JsonValue::Int(id)));
-    }
-    to_json_canonical(&json_obj(fields)).expect("serialize JSON-RPC request")
-}
-
-/// Interactive JSON-RPC 2.0 client connected to a real `broadsword-studio --agent` process.
-struct AgentSessionClient {
-    child: Child,
-    stdin: ChildStdin,
-    stdout: BufReader<ChildStdout>,
-    next_id: i64,
-}
-
-impl AgentSessionClient {
-    fn spawn(scratch: &Scratch, args: &[&str]) -> Self {
-        let mut child = Command::new(STUDIO_BIN)
-            .args(args)
-            .current_dir(&scratch.cwd)
-            .env("FORGE_SCRATCH_DIR", &scratch.shared_scratch)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .expect("spawn broadsword-studio --agent");
-        let stdin = child.stdin.take().expect("piped stdin");
-        let stdout = BufReader::new(child.stdout.take().expect("piped stdout"));
-        Self {
-            child,
-            stdin,
-            stdout,
-            next_id: 1,
-        }
-    }
-
-    fn send_notification(&mut self, method: &str, params: JsonValue) {
-        let line = json_request(None, method, params);
-        writeln!(self.stdin, "{line}").expect("write notification");
-        self.stdin.flush().expect("flush notification");
-    }
-
-    fn request(&mut self, method: &str, params: JsonValue) -> JsonValue {
-        let id = self.next_id;
-        self.next_id += 1;
-        let line = json_request(Some(id), method, params);
-        writeln!(self.stdin, "{line}").expect("write request");
-        self.stdin.flush().expect("flush request");
-
-        let mut reply_line = String::new();
-        let bytes = self
-            .stdout
-            .read_line(&mut reply_line)
-            .expect("read response line");
-        assert!(bytes > 0, "unexpected EOF waiting for reply to id={id}");
-        let reply = parse_json(&reply_line).expect("parse JSON-RPC reply");
-        assert_eq!(
-            reply.get("jsonrpc").and_then(JsonValue::as_str),
-            Some("2.0"),
-            "missing jsonrpc 2.0: {reply:?}"
-        );
-        assert_eq!(
-            reply.get("id").and_then(JsonValue::as_i64),
-            Some(id),
-            "reply id mismatch: {reply:?}"
-        );
-        reply
-    }
-
-    fn initialize(&mut self) -> JsonValue {
-        let reply = self.request(
-            "initialize",
-            json_obj(vec![("protocolVersion", s(MCP_PROTOCOL_VERSION))]),
-        );
-        let result = reply
-            .get("result")
-            .unwrap_or_else(|| panic!("initialize failed: {reply:?}"))
-            .clone();
-        assert_eq!(
-            result.get("protocolVersion").and_then(JsonValue::as_str),
-            Some(MCP_PROTOCOL_VERSION)
-        );
-        assert_eq!(
-            result
-                .get("serverInfo")
-                .and_then(|info| info.get("name"))
-                .and_then(JsonValue::as_str),
-            Some("broadsword-studio")
-        );
-        self.send_notification("notifications/initialized", json_obj(vec![]));
-        result
-    }
-
-    fn tools_list(&mut self) -> Vec<JsonValue> {
-        let reply = self.request("tools/list", json_obj(vec![]));
-        reply
-            .get("result")
-            .and_then(|r| r.get("tools"))
-            .and_then(JsonValue::as_array)
-            .unwrap_or_else(|| panic!("tools/list failed: {reply:?}"))
-            .to_vec()
-    }
-
-    fn call_tool_raw(&mut self, name: &str, arguments: JsonValue) -> JsonValue {
-        self.request(
-            "tools/call",
-            json_obj(vec![("name", s(name)), ("arguments", arguments)]),
-        )
-    }
-
-    fn call_tool_ok(&mut self, name: &str, arguments: JsonValue) -> JsonValue {
-        let reply = self.call_tool_raw(name, arguments);
-        let result = reply
-            .get("result")
-            .unwrap_or_else(|| panic!("{name} returned error: {reply:?}"));
-        assert_eq!(
-            result.get("isError").and_then(JsonValue::as_bool),
-            Some(false),
-            "{name} reported tool error: {result:?}"
-        );
-        result
-            .get("structuredContent")
-            .unwrap_or_else(|| panic!("{name} missing structuredContent: {result:?}"))
-            .clone()
-    }
-
-    fn call_tool_failed(&mut self, name: &str, arguments: JsonValue) -> String {
-        let reply = self.call_tool_raw(name, arguments);
-        let result = reply.get("result").unwrap_or_else(|| {
-            panic!("{name} returned RPC error instead of tool error: {reply:?}")
-        });
-        assert_eq!(
-            result.get("isError").and_then(JsonValue::as_bool),
-            Some(true),
-            "{name} unexpectedly succeeded: {result:?}"
-        );
-        result
-            .get("content")
-            .and_then(JsonValue::as_array)
-            .and_then(|items| items.first())
-            .and_then(|item| item.get("text"))
-            .and_then(JsonValue::as_str)
-            .unwrap_or_else(|| panic!("{name} missing error text: {result:?}"))
-            .to_owned()
-    }
-
-    fn call_tool_rpc_error(&mut self, name: &str, arguments: JsonValue) -> (i64, String) {
-        let reply = self.call_tool_raw(name, arguments);
-        let error = reply
-            .get("error")
-            .unwrap_or_else(|| panic!("{name} unexpectedly succeeded: {reply:?}"));
-        (
-            error.get("code").and_then(JsonValue::as_i64).expect("code"),
-            error
-                .get("message")
-                .and_then(JsonValue::as_str)
-                .expect("message")
-                .to_owned(),
-        )
-    }
-
-    fn run_verb_ok(&mut self, verb: &str, args: &[&str]) -> JsonValue {
-        self.call_tool_ok(
-            TOOL_RUN_VERB,
-            json_obj(vec![("verb", s(verb)), ("args", str_array(args))]),
-        )
-    }
-
-    fn run_verb_reply(&mut self, verb: &str, args: &[&str]) -> String {
-        let result = self.run_verb_ok(verb, args);
-        result
-            .get("replies")
-            .and_then(JsonValue::as_array)
-            .and_then(|arr| arr.first())
-            .and_then(JsonValue::as_str)
-            .unwrap_or_else(|| panic!("{verb} {args:?} missing reply: {result:?}"))
-            .to_owned()
-    }
-
-    fn run_verb_failed(&mut self, verb: &str, args: &[&str]) -> String {
-        self.call_tool_failed(
-            TOOL_RUN_VERB,
-            json_obj(vec![("verb", s(verb)), ("args", str_array(args))]),
-        )
-    }
-
-    fn query(&mut self, args: &[&str]) -> String {
-        let mut verb_args = vec!["query"];
-        verb_args.extend(args);
-        self.run_verb_reply(verb_args[0], &verb_args[1..])
-    }
-
-    fn commands_used(&mut self) -> i64 {
-        let caps = self.call_tool_ok(TOOL_CAPABILITIES, json_obj(vec![]));
-        caps.get("commands_used")
-            .and_then(JsonValue::as_i64)
-            .expect("commands_used")
-    }
-
-    fn close(self) {
-        drop(self.stdin);
-        let output = self
-            .child
-            .wait_with_output()
-            .expect("wait for broadsword-studio");
-        assert!(
-            output.status.success(),
-            "broadsword-studio exited with {:?}, stderr={}",
-            output.status,
-            String::from_utf8_lossy(&output.stderr)
-        );
-    }
-}
+#[path = "agent_protocol/client.rs"]
+pub mod client;
+use client::{AgentSessionClient, Scratch, s, str_array};
 
 fn assert_tools_surface_well_formed(tools: &[JsonValue]) {
     let expected: BTreeSet<&str> = [
@@ -389,6 +98,92 @@ fn read_json_file(path: &Path) -> JsonValue {
         .unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()));
     assert!(!text.trim().is_empty(), "{} is empty", path.display());
     parse_json(&text).unwrap_or_else(|e| panic!("invalid JSON in {}: {e}", path.display()))
+}
+
+// Calculate changes from the two sets of physical quantities, independently of
+// the solver's status string. The base TET result is stored in mm and the
+// refined value in metres. The beam comparison value is a different measure.
+fn verify_refinement(folder: &Path) {
+    let base = read_json_file(&folder.join("beam_solution.json"));
+    let manifest = read_json_file(&folder.join("case_manifest.json"));
+    let fine = base
+        .get("refinement")
+        .expect("check_mesh should save both results");
+    let array = |v: &JsonValue, key: &str| -> [f64; 3] {
+        let values = v.get(key).and_then(JsonValue::as_array).expect(key);
+        assert_eq!(values.len(), 3, "{key}");
+        std::array::from_fn(|i| values[i].as_f64().unwrap())
+    };
+    let scalar = |v: &JsonValue, key: &str| v.get(key).and_then(JsonValue::as_f64).expect(key);
+    let grid = array(&base, "mesh_cells");
+    let refined = array(fine, "mesh_cells");
+    assert_eq!(refined, grid.map(|n| 2.0 * n));
+    assert!(grid.iter().all(|&n| n > 0.0));
+    let peak = array(&base, "peak_position_m");
+    let next = array(fine, "peak_position_m");
+    let dimensions = array(&base, "dims_m");
+    let stable = (0..3).all(|i| (next[i] - peak[i]).abs() <= dimensions[i] / (4.0 * refined[i]));
+    assert_eq!(
+        fine.get("peak_location_stable"),
+        Some(&JsonValue::Bool(stable))
+    );
+    let tolerance = scalar(&base, "mesh_convergence_tol_pct");
+    assert_eq!(tolerance, 1.0);
+    let mut converged = stable;
+    for (initial_key, refined_key, percent_key, scale) in [
+        (
+            "max_von_mises_pa",
+            "max_von_mises_pa",
+            "peak_change_pct",
+            1.0,
+        ),
+        (
+            "rms_von_mises_pa",
+            "rms_von_mises_pa",
+            "rms_change_pct",
+            1.0,
+        ),
+        (
+            "tet_max_deflection_mm",
+            "max_abs_y_m",
+            "max_y_change_pct",
+            0.001,
+        ),
+        (
+            "loaded_mean_deflection_m",
+            "loaded_mean_deflection_m",
+            "loaded_mean_change_pct",
+            1.0,
+        ),
+    ] {
+        let a = scalar(&base, initial_key) * scale;
+        let b = scalar(fine, refined_key);
+        assert!(a > 0.0 && b > 0.0);
+        let change = 100.0 * (b - a) / a;
+        let saved = scalar(fine, percent_key);
+        assert!(
+            (change - saved).abs() < 1e-8,
+            "{percent_key} from {a} to {b}: {change} vs {saved}"
+        );
+        converged &= change.abs() <= tolerance;
+    }
+    assert_eq!(fine.get("converged"), Some(&JsonValue::Bool(converged)));
+    for report in [&base, &manifest] {
+        assert_eq!(
+            report.get("mesh_convergence_verified"),
+            Some(&JsonValue::Bool(converged))
+        );
+    }
+    let status = if converged {
+        "converged"
+    } else {
+        "unconverged"
+    };
+    assert_eq!(
+        base.get("mesh_convergence_status")
+            .and_then(JsonValue::as_str),
+        Some(status)
+    );
 }
 
 #[test]
@@ -500,6 +295,7 @@ fn agent_discovers_verbs_builds_cad_part_runs_studies_and_hits_denied_call() {
             "cad_edit",
             "cad_undo",
             "cad_redo",
+            "cad_part_export_step",
             "cad_close",
         ] {
             assert!(cad_verbs.contains(v), "missing {v}: {cad_verbs}");
@@ -753,6 +549,7 @@ fn agent_discovers_verbs_builds_cad_part_runs_studies_and_hits_denied_call() {
         assert!(number(&sim_reply, "max_deflection_mm") > 0.0, "{sim_reply}");
         assert!(number(&sim_reply, "max_stress_mpa") > 0.0, "{sim_reply}");
         assert_eq!(field(&sim_reply, "check_mesh"), "true", "{sim_reply}");
+        verify_refinement(&scratch.out.join("part_study_artifacts/live/sim/beam_check"));
 
         // Stage a real Gmsh .msh fixture inside --out and run sim_live_msh through MCP.
         let staged_msh = scratch.out.join("l_bracket.msh");
