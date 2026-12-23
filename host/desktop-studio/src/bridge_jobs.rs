@@ -7,7 +7,9 @@
 //! thread, [`BridgeJob::poll_commit`], [`BridgeJob::wait_and_commit`] or
 //! [`BridgeJob::wait_and_commit_timeout`] merges the worker database into the
 //! target via [`crate::asset_merge::merge_asset_db`] **only** when the worker
-//! succeeded and cancellation was not requested prior to commit.
+//! succeeded and cancellation was not requested prior to commit. Jobs that
+//! supply complete output ancestry can opt into [`BridgeJob::spawn_derived`]
+//! to replace only their selected records against a dispatch snapshot.
 //!
 //! Cancellation works at every stage before commit:
 //! - while queued in the pool (closure is dropped without executing),
@@ -28,8 +30,64 @@ use std::time::{Duration, Instant};
 
 use asset_db::{AssetDb, AssetDbError, AssetId};
 
-use crate::asset_merge::{AssetIdMap, merge_asset_db};
-use crate::background_jobs::{BackgroundComputePool, BackgroundJobContext};
+use crate::asset_merge::{AssetIdMap, merge_asset_db, merge_worker_assets};
+use crate::background_jobs::{BackgroundComputePool, BackgroundJobContext, BackgroundJobObserver};
+
+/// The bridge's private result and its transfer to the supplied database.
+/// Merged does not mean a host action published files or installed a document.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BridgeJobPhase {
+    /// Use [`BridgeJobObserver::worker`] to distinguish queued from running.
+    Pending,
+    /// The worker supplied an output. It can still be cancelled.
+    Ready,
+    Merging,
+    Merged,
+    Cancelled,
+    Failed,
+    Panicked,
+    MergeFailed,
+}
+
+/// Only status is shared. Keeping an observer after drop or commit cannot
+/// retain a closure, staged output, input snapshot or worker database.
+#[derive(Clone)]
+pub struct BridgeJobObserver {
+    worker: BackgroundJobObserver,
+    phase: Arc<Mutex<BridgeJobPhase>>,
+    cancelled: Arc<AtomicBool>,
+}
+
+impl BridgeJobObserver {
+    #[must_use]
+    pub fn worker(&self) -> &BackgroundJobObserver {
+        &self.worker
+    }
+
+    #[must_use]
+    pub fn phase(&self) -> BridgeJobPhase {
+        let phase = self.phase.lock().unwrap_or_else(|e| e.into_inner());
+        // A pool request may land after readiness but before the worker returns
+        // from a completion hook. It still prevents a not-yet-claimed merge.
+        if *phase == BridgeJobPhase::Ready && self.worker.cancellation_requested() {
+            BridgeJobPhase::Cancelled
+        } else {
+            *phase
+        }
+    }
+
+    #[must_use]
+    pub fn cancellation_requested(&self) -> bool {
+        let phase = self.phase.lock().unwrap_or_else(|e| e.into_inner());
+        match *phase {
+            BridgeJobPhase::Cancelled => true,
+            BridgeJobPhase::Pending | BridgeJobPhase::Ready => {
+                self.cancelled.load(Ordering::SeqCst) || self.worker.cancellation_requested()
+            }
+            _ => false,
+        }
+    }
+}
 
 /// Outcome returned when a background bridge job succeeds and its worker
 /// [`AssetDb`] has been merged into the main-thread target [`AssetDb`].
@@ -117,7 +175,7 @@ impl BridgeJobContext<'_> {
 /// worker database already staged for commit.
 #[derive(Clone)]
 pub struct BridgeCancelToken {
-    cancelled: Arc<AtomicBool>,
+    observer: BridgeJobObserver,
     cancel_fn: Arc<dyn Fn() + Send + Sync>,
 }
 
@@ -130,7 +188,7 @@ impl BridgeCancelToken {
     /// Returns `true` if cancellation has been requested.
     #[must_use]
     pub fn is_cancelled(&self) -> bool {
-        self.cancelled.load(Ordering::SeqCst)
+        self.observer.cancellation_requested()
     }
 }
 
@@ -142,8 +200,17 @@ impl fmt::Debug for BridgeCancelToken {
     }
 }
 
+struct DerivedMerge {
+    base: AssetDb,
+    outputs: Vec<AssetId>,
+}
+
 enum WorkerOutcome<T, E> {
-    Ready { output: T, worker_db: AssetDb },
+    Ready {
+        output: T,
+        worker_db: AssetDb,
+        derived: Option<DerivedMerge>,
+    },
     Failed(E),
     Cancelled,
     Panicked(String),
@@ -153,11 +220,14 @@ type FinishHook = Box<dyn FnOnce() + Send>;
 
 struct SharedInner<T, E> {
     outcome: Option<WorkerOutcome<T, E>>,
+    /// The owner took the outcome. A concurrent token must not change it now.
+    claimed: bool,
     /// Called once, right after `outcome` is first set.
     on_finished: Option<FinishHook>,
 }
 
 struct SharedState<T, E> {
+    phase: Arc<Mutex<BridgeJobPhase>>,
     cancelled: Arc<AtomicBool>,
     inner: Mutex<SharedInner<T, E>>,
     done_cv: Condvar,
@@ -166,38 +236,41 @@ struct SharedState<T, E> {
 impl<T, E> SharedState<T, E> {
     fn new() -> Self {
         Self {
+            phase: Arc::new(Mutex::new(BridgeJobPhase::Pending)),
             cancelled: Arc::new(AtomicBool::new(false)),
             inner: Mutex::new(SharedInner {
                 outcome: None,
+                claimed: false,
                 on_finished: None,
             }),
             done_cv: Condvar::new(),
         }
     }
 
-    /// Wakes waiters and calls the finish hook, with no lock held.
-    fn announce_finished(&self) {
-        self.done_cv.notify_all();
-        let hook = {
-            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            inner.on_finished.take()
-        };
-        if let Some(hook) = hook {
-            hook();
-        }
+    fn set_phase(&self, phase: BridgeJobPhase) {
+        *self.phase.lock().unwrap_or_else(|e| e.into_inner()) = phase;
     }
 
     fn cancel(&self) {
-        self.cancelled.store(true, Ordering::SeqCst);
         let discarded = {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if inner.claimed
+                || matches!(
+                    inner.outcome,
+                    Some(WorkerOutcome::Failed(_) | WorkerOutcome::Panicked(_))
+                )
+            {
+                return;
+            }
+            self.cancelled.store(true, Ordering::SeqCst);
             if inner.outcome.is_some() {
+                self.set_phase(BridgeJobPhase::Cancelled);
                 inner.outcome.replace(WorkerOutcome::Cancelled)
             } else {
                 None
             }
         };
-        // Drop any uncommitted private AssetDb or bridge output outside the lock.
+        // User output (including staging guards) must drop without either lock.
         drop(discarded);
     }
 
@@ -213,68 +286,72 @@ impl<T, E> SharedState<T, E> {
             .is_some()
     }
 
-    fn finish_ready(&self, output: T, worker_db: AssetDb, pool_ctx: &BackgroundJobContext) -> bool {
+    /// Install a worker outcome and signal readiness once. A finish hook
+    /// unwinding before claim invalidates only a still-pending ready result.
+    fn finish(&self, outcome: WorkerOutcome<T, E>, pool_cancelled: bool) -> bool {
         let mut discarded = None;
-        let accepted = {
+        let (hook, cancelled) = {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            if self.cancelled.load(Ordering::SeqCst) || pool_ctx.is_cancelled() {
-                self.cancelled.store(true, Ordering::SeqCst);
-                inner.outcome = Some(WorkerOutcome::Cancelled);
-                discarded = Some((output, worker_db));
-                false
-            } else {
-                inner.outcome = Some(WorkerOutcome::Ready { output, worker_db });
-                true
+            if inner.claimed {
+                return self.is_cancelled();
             }
-        };
-        self.announce_finished();
-        drop(discarded);
-        accepted
-    }
-
-    fn finish_failed(&self, err: E, pool_ctx: &BackgroundJobContext) -> bool {
-        let mut discarded = None;
-        let cancelled = {
-            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            if self.cancelled.load(Ordering::SeqCst) || pool_ctx.is_cancelled() {
-                self.cancelled.store(true, Ordering::SeqCst);
-                inner.outcome = Some(WorkerOutcome::Cancelled);
-                discarded = Some(err);
-                true
-            } else {
-                inner.outcome = Some(WorkerOutcome::Failed(err));
-                false
+            if inner.outcome.is_some() {
+                if matches!(inner.outcome, Some(WorkerOutcome::Ready { .. }))
+                    && matches!(outcome, WorkerOutcome::Panicked(_))
+                {
+                    let rejected = inner.outcome.replace(outcome);
+                    self.set_phase(BridgeJobPhase::Panicked);
+                    drop(inner);
+                    drop(rejected);
+                }
+                return self.is_cancelled();
             }
+            let outcome = if pool_cancelled || self.is_cancelled() {
+                discarded = Some(outcome);
+                WorkerOutcome::Cancelled
+            } else {
+                outcome
+            };
+            let phase = match &outcome {
+                WorkerOutcome::Ready { .. } => BridgeJobPhase::Ready,
+                WorkerOutcome::Failed(_) => BridgeJobPhase::Failed,
+                WorkerOutcome::Panicked(_) => BridgeJobPhase::Panicked,
+                WorkerOutcome::Cancelled => {
+                    self.cancelled.store(true, Ordering::SeqCst);
+                    BridgeJobPhase::Cancelled
+                }
+            };
+            inner.outcome = Some(outcome);
+            self.set_phase(phase);
+            (inner.on_finished.take(), phase == BridgeJobPhase::Cancelled)
         };
-        self.announce_finished();
+        self.done_cv.notify_all();
+        if let Some(hook) = hook {
+            hook();
+        }
         drop(discarded);
         cancelled
     }
 
-    fn finish_cancelled(&self) {
-        self.cancelled.store(true, Ordering::SeqCst);
-        {
-            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            if inner.outcome.is_none() {
-                inner.outcome = Some(WorkerOutcome::Cancelled);
+    /// All poll and wait paths claim the outcome under the same lock as token
+    /// cancellation. The pool flag remains observable after its record is pruned.
+    fn claim(
+        &self,
+        inner: &mut SharedInner<T, E>,
+        worker: &BackgroundJobObserver,
+    ) -> Option<WorkerOutcome<T, E>> {
+        let outcome = inner.outcome.take()?;
+        inner.claimed = true;
+        if matches!(outcome, WorkerOutcome::Ready { .. }) {
+            let mut phase = self.phase.lock().unwrap_or_else(|e| e.into_inner());
+            if worker.cancellation_requested() || self.is_cancelled() {
+                self.cancelled.store(true, Ordering::SeqCst);
+                *phase = BridgeJobPhase::Cancelled;
+            } else {
+                *phase = BridgeJobPhase::Merging;
             }
         }
-        self.announce_finished();
-    }
-
-    fn finish_panicked(&self, message: String) -> bool {
-        let cancelled = {
-            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            if self.cancelled.load(Ordering::SeqCst) {
-                inner.outcome = Some(WorkerOutcome::Cancelled);
-                true
-            } else {
-                inner.outcome = Some(WorkerOutcome::Panicked(message));
-                false
-            }
-        };
-        self.announce_finished();
-        cancelled
+        Some(outcome)
     }
 }
 
@@ -305,11 +382,12 @@ impl<T, E> Drop for WorkerGuard<T, E> {
             return;
         }
         if std::thread::panicking() {
-            let _ = self
-                .shared
-                .finish_panicked("worker panicked unexpectedly".to_string());
+            self.shared.finish(
+                WorkerOutcome::Panicked("worker panicked unexpectedly".to_string()),
+                false,
+            );
         } else {
-            self.shared.finish_cancelled();
+            self.shared.finish(WorkerOutcome::Cancelled, false);
         }
     }
 }
@@ -335,16 +413,32 @@ fn commit_outcome<T, E>(
         return Err(BridgeJobError::Cancelled);
     }
     match outcome {
-        WorkerOutcome::Ready { output, worker_db } => {
-            let merge_result = merge_asset_db(target, &worker_db);
-            drop(worker_db);
+        WorkerOutcome::Ready {
+            output,
+            worker_db,
+            derived,
+        } => {
+            let merge_result = match &derived {
+                None => merge_asset_db(target, &worker_db),
+                Some(replacement) => merge_worker_assets(
+                    target,
+                    &worker_db,
+                    Some((&replacement.base, &replacement.outputs)),
+                ),
+            };
             match merge_result {
-                Ok(id_map) => Ok(BridgeJobCommit {
-                    job_id,
-                    output,
-                    id_map,
-                }),
-                Err(err) => Err(BridgeJobError::Merge(err)),
+                Ok(id_map) => {
+                    shared.set_phase(BridgeJobPhase::Merged);
+                    Ok(BridgeJobCommit {
+                        job_id,
+                        output,
+                        id_map,
+                    })
+                }
+                Err(err) => {
+                    shared.set_phase(BridgeJobPhase::MergeFailed);
+                    Err(BridgeJobError::Merge(err))
+                }
             }
         }
         WorkerOutcome::Failed(err) => Err(BridgeJobError::Bridge(err)),
@@ -361,6 +455,7 @@ fn commit_outcome<T, E>(
 pub struct BridgeJob<T, E> {
     job_id: u64,
     label: String,
+    observer: BridgeJobObserver,
     shared: Arc<SharedState<T, E>>,
     consumed: bool,
 }
@@ -414,20 +509,58 @@ where
     where
         F: FnOnce(&BridgeJobContext<'_>, &mut AssetDb) -> Result<T, E> + Send + 'static,
     {
+        Self::spawn_inner(pool, label, move |ctx, db| {
+            work(ctx, db).map(|out| (out, None))
+        })
+    }
+
+    /// Stage selected derived outputs with complete dependencies and provenance.
+    /// The closure receives the immutable dispatch snapshot and a fresh worker DB.
+    /// Return worker IDs to replace. Unselected inputs are checked by URI against
+    /// the current target, and unrelated worker records never reach the target.
+    #[allow(dead_code)]
+    pub fn spawn_derived<F>(
+        pool: &mut BackgroundComputePool,
+        label: impl Into<String>,
+        dispatch: &AssetDb,
+        work: F,
+    ) -> Result<Self, BridgeJobError<E>>
+    where
+        F: FnOnce(&BridgeJobContext<'_>, &AssetDb, &mut AssetDb) -> Result<(T, Vec<AssetId>), E>
+            + Send
+            + 'static,
+    {
+        let base = dispatch.clone();
+        Self::spawn_inner(pool, label, move |ctx, db| {
+            let (output, outputs) = work(ctx, &base, db)?;
+            Ok((output, Some(DerivedMerge { base, outputs })))
+        })
+    }
+
+    fn spawn_inner<F>(
+        pool: &mut BackgroundComputePool,
+        label: impl Into<String>,
+        work: F,
+    ) -> Result<Self, BridgeJobError<E>>
+    where
+        F: FnOnce(&BridgeJobContext<'_>, &mut AssetDb) -> Result<(T, Option<DerivedMerge>), E>
+            + Send
+            + 'static,
+    {
         let label = label.into();
         let shared = Arc::new(SharedState::<T, E>::new());
         let worker_shared = Arc::clone(&shared);
         let guard = WorkerGuard::new(Arc::clone(&shared));
 
-        let job_id = pool
-            .spawn_job(label.clone(), move |pool_ctx| {
+        let worker = pool
+            .spawn_observed_job(label.clone(), move |pool_ctx| {
                 // Capture `guard` by value inside the closure so dropping a
                 // queued closure without invoking it still transitions
                 // `SharedState` to `Cancelled` and wakes any waiter.
                 let mut guard = guard;
 
                 if worker_shared.is_cancelled() || pool_ctx.is_cancelled() {
-                    worker_shared.finish_cancelled();
+                    worker_shared.finish(WorkerOutcome::Cancelled, true);
                     guard.disarm();
                     return Err("cancelled".to_string());
                 }
@@ -445,10 +578,17 @@ where
                 }));
 
                 match exec {
-                    Ok((Ok(output), worker_db)) => {
-                        let accepted = worker_shared.finish_ready(output, worker_db, &pool_ctx);
+                    Ok((Ok((output, derived)), worker_db)) => {
+                        let cancelled = worker_shared.finish(
+                            WorkerOutcome::Ready {
+                                output,
+                                worker_db,
+                                derived,
+                            },
+                            pool_ctx.is_cancelled(),
+                        );
                         guard.disarm();
-                        if accepted {
+                        if !cancelled {
                             Ok("completed".to_string())
                         } else {
                             Err("cancelled".to_string())
@@ -457,7 +597,8 @@ where
                     Ok((Err(err), worker_db)) => {
                         drop(worker_db);
                         let err_summary = err.to_string();
-                        let cancelled = worker_shared.finish_failed(err, &pool_ctx);
+                        let cancelled = worker_shared
+                            .finish(WorkerOutcome::Failed(err), pool_ctx.is_cancelled());
                         guard.disarm();
                         if cancelled {
                             Err("cancelled".to_string())
@@ -467,7 +608,10 @@ where
                     }
                     Err(payload) => {
                         let msg = panic_payload_message(payload);
-                        let cancelled = worker_shared.finish_panicked(msg.clone());
+                        let cancelled = worker_shared.finish(
+                            WorkerOutcome::Panicked(msg.clone()),
+                            pool_ctx.is_cancelled(),
+                        );
                         guard.disarm();
                         if cancelled {
                             Err("cancelled".to_string())
@@ -480,8 +624,13 @@ where
             .map_err(BridgeJobError::Spawn)?;
 
         Ok(Self {
-            job_id,
+            job_id: worker.job_id(),
             label,
+            observer: BridgeJobObserver {
+                worker,
+                phase: Arc::clone(&shared.phase),
+                cancelled: Arc::clone(&shared.cancelled),
+            },
             shared,
             consumed: false,
         })
@@ -490,15 +639,25 @@ where
     /// Returns a cloneable, thread-safe cancellation token for this job.
     #[must_use]
     pub fn cancel_token(&self) -> BridgeCancelToken {
-        let shared = Arc::clone(&self.shared);
+        let shared = Arc::downgrade(&self.shared);
         BridgeCancelToken {
-            cancelled: Arc::clone(&self.shared.cancelled),
-            cancel_fn: Arc::new(move || shared.cancel()),
+            observer: self.observer(),
+            cancel_fn: Arc::new(move || {
+                if let Some(shared) = shared.upgrade() {
+                    shared.cancel();
+                }
+            }),
         }
     }
 }
 
 impl<T, E> BridgeJob<T, E> {
+    /// Observe the worker and the separate readiness and merge phases.
+    #[must_use]
+    pub fn observer(&self) -> BridgeJobObserver {
+        self.observer.clone()
+    }
+
     /// Returns the job identifier assigned by [`BackgroundComputePool`].
     #[cfg_attr(test, allow(dead_code))]
     #[must_use]
@@ -516,7 +675,7 @@ impl<T, E> BridgeJob<T, E> {
     /// Returns `true` if cancellation has been requested or observed.
     #[must_use]
     pub fn is_cancelled(&self) -> bool {
-        self.shared.is_cancelled()
+        self.observer.cancellation_requested()
     }
 
     /// Returns `true` once the worker has finished (or been dropped while
@@ -538,7 +697,7 @@ impl<T, E> BridgeJob<T, E> {
     /// worker [`AssetDb`].
     ///
     /// Safe to call whether the job is queued, running, or already finished on
-    /// the worker thread. If the job was already consumed, this is a no-op.
+    /// the worker thread. A recorded failure, panic or claimed merge is final.
     pub fn cancel(&self) {
         if !self.consumed {
             self.shared.cancel();
@@ -552,6 +711,9 @@ impl<T, E> BridgeJob<T, E> {
     /// Returns `true` if the job was still active in `pool`.
     #[allow(dead_code)]
     pub fn cancel_in_pool(&self, pool: &BackgroundComputePool) -> bool {
+        if self.consumed {
+            return false;
+        }
         self.cancel();
         pool.request_cancel(self.job_id)
     }
@@ -590,7 +752,7 @@ impl<T, E> BridgeJob<T, E> {
         }
         let outcome = {
             let mut inner = self.shared.inner.lock().unwrap_or_else(|e| e.into_inner());
-            inner.outcome.take()?
+            self.shared.claim(&mut inner, self.observer.worker())?
         };
         self.consumed = true;
         Some(commit_outcome(self.job_id, &self.shared, outcome, target))
@@ -614,9 +776,8 @@ impl<T, E> BridgeJob<T, E> {
                     .wait(inner)
                     .unwrap_or_else(|e| e.into_inner());
             }
-            inner
-                .outcome
-                .take()
+            self.shared
+                .claim(&mut inner, self.observer.worker())
                 .expect("outcome is populated before condvar wakeup")
         };
         self.consumed = true;
@@ -650,9 +811,8 @@ impl<T, E> BridgeJob<T, E> {
                     return None;
                 }
             }
-            inner
-                .outcome
-                .take()
+            self.shared
+                .claim(&mut inner, self.observer.worker())
                 .expect("outcome is populated before condvar wakeup")
         };
         self.consumed = true;
