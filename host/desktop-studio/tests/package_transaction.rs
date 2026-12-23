@@ -384,3 +384,77 @@ fn folder_prompt_rechecks_emptiness_before_adopting_and_discloses_the_glb_on_ret
     verify_portable_game_package(&out).unwrap();
     assert!(dir.stage().is_none());
 }
+
+#[cfg(unix)]
+#[test]
+fn writable_existing_package_needs_no_parent_write_access() {
+    use std::os::unix::fs::PermissionsExt;
+
+    struct RestoreParent<'a>(&'a Path, fs::Permissions);
+    impl Drop for RestoreParent<'_> {
+        fn drop(&mut self) {
+            fs::set_permissions(self.0, self.1.clone()).unwrap();
+        }
+    }
+
+    let dir = Scratch::new();
+    let out = dir.0.join("writable game");
+    fs::create_dir_all(out.join("assets")).unwrap();
+    fs::write(out.join("notes"), "keep").unwrap();
+    fs::write(out.join("assets/source"), "keep too").unwrap();
+    let _restore = RestoreParent(&dir.0, dir.0.metadata().unwrap().permissions());
+    fs::set_permissions(&dir.0, fs::Permissions::from_mode(0o555)).unwrap();
+
+    let check = || {
+        verify_portable_game_package(&out).unwrap();
+        assert_eq!(fs::read(out.join("notes")).unwrap(), b"keep");
+        assert_eq!(fs::read(out.join("assets/source")).unwrap(), b"keep too");
+        assert!(dir.stage().is_none());
+        assert!(
+            fs::read_dir(&out)
+                .unwrap()
+                .map(Result::unwrap)
+                .all(|entry| {
+                    !entry
+                        .file_name()
+                        .to_string_lossy()
+                        .starts_with(".studio-package-")
+                })
+        );
+    };
+    let mut app = DesktopStudioApp::new_cpu_preview();
+    app.export_portable_game_package(&out, Some(player()))
+        .unwrap();
+    check();
+    let level = out.join("assets/level.bslevel");
+    let initial = fs::read(&level).unwrap();
+    app.cycle_biome();
+    app.run_script_text(&format!("package_game \"{}\"", out.display()))
+        .unwrap();
+    check();
+    assert_ne!(fs::read(&level).unwrap(), initial);
+
+    let run = Command::new(env!("CARGO_BIN_EXE_broadsword-studio"))
+        .arg("--package-game")
+        .arg(&out)
+        .output()
+        .unwrap();
+    assert!(
+        run.status.success(),
+        "{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    check();
+    let previous = fs::read(&level).unwrap();
+    let job = app.start_game_package(&out, Some(player())).unwrap();
+    wait(&app, job);
+    assert_eq!(fs::read(&level).unwrap(), previous);
+    app.step_and_render().unwrap();
+    assert!(
+        app.mode_status.starts_with("game_pkg_ok"),
+        "{}",
+        app.mode_status
+    );
+    check();
+    assert_ne!(fs::read(&level).unwrap(), previous);
+}

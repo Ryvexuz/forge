@@ -1,8 +1,9 @@
 //! Studio CLI inputs and portable game packaging.
 //!
 //! A game package is built from [`PackageInputs`], a copy of everything it
-//! contains. Both blocking and background exports build and verify a sibling
-//! folder first. Only the main thread publishes and adopts the exported assets.
+//! contains. Both blocking and background exports stage and verify files
+//! beside the entries being replaced. Only the main thread publishes them
+//! and adopts the exported assets.
 
 mod executable;
 mod session_io;
@@ -1036,7 +1037,16 @@ impl PackageTarget {
             })?;
         }
         step(0.04, "preparing the package")?;
-        let folder = StagingDir::create(StagingDir::path_beside(&self.dir, "package"))?;
+        // Stage beside the entries we rename. An existing output may be a
+        // drive or mount root, or writable under a read-only parent. A new
+        // folder and the empty-folder prompt still need a sibling directory
+        // so the destination stays absent or empty until publication.
+        let beside = if self.prompt_status.is_none() && entry(&self.dir)?.is_some() {
+            self.dir.join(INVENTORIES[0])
+        } else {
+            self.dir.clone()
+        };
+        let folder = StagingDir::create(StagingDir::path_beside(&beside, "package"))?;
         let new = folder.file(NEW_PACKAGE);
         let (summary, files) = inputs.build(&new, exe, step)?;
         step(0.99, "ready to publish the package")?;
@@ -1351,10 +1361,10 @@ mod tests {
         let target = PackageTarget::update(&out).unwrap();
         let result = target.stage(&mut inputs, Some(&source), &|fraction, label| {
             if label == "copying the game" && fraction > 0.35 {
-                let path = fs::read_dir(&dir)
+                let path = fs::read_dir(&out)
                     .unwrap()
                     .map(Result::unwrap)
-                    .find(|entry| entry.path() != out)
+                    .find(|entry| entry.file_type().unwrap().is_dir())
                     .unwrap()
                     .path()
                     .join(NEW_PACKAGE)
