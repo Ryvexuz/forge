@@ -72,8 +72,9 @@ pub(crate) struct ProjectPath {
 
 impl ProjectPath {
     /// Keep the checked folder and incumbent across library preflight and save.
-    pub(crate) fn for_save(input: &Path) -> Result<Self, String> {
-        Self::resolve(input, true)
+    pub(crate) fn for_save(input: &Path, needs_library: bool) -> Result<Self, String> {
+        // A new directory cannot already contain the required material groups.
+        Self::resolve(input, !needs_library)
     }
 
     pub(crate) fn key(&self) -> &Path {
