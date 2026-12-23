@@ -342,7 +342,9 @@ impl AuthoringPathKind {
 }
 
 /// Any path request: a Studio one or one for an authored document.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// A document request compares equal whether supplied directly or wrapped
+/// in the active prompt's [`PathRequestKind::Authoring`] variant.
+#[derive(Clone, Copy, Debug, Eq)]
 pub enum PathKind {
     Studio(PathRequestKind),
     Authoring(AuthoringPathKind),
@@ -359,10 +361,13 @@ impl From<PathRequestKind> for PathKind {
 
 impl From<PathKind> for PathRequestKind {
     fn from(kind: PathKind) -> Self {
-        match kind {
-            PathKind::Studio(kind) => kind,
-            PathKind::Authoring(kind) => Self::Authoring(kind),
-        }
+        kind.request()
+    }
+}
+
+impl From<AuthoringPathKind> for PathRequestKind {
+    fn from(kind: AuthoringPathKind) -> Self {
+        Self::Authoring(kind)
     }
 }
 
@@ -372,73 +377,94 @@ impl From<AuthoringPathKind> for PathKind {
     }
 }
 
+impl PartialEq for PathKind {
+    fn eq(&self, other: &Self) -> bool {
+        self.request() == other.request()
+    }
+}
+
 impl PartialEq<PathRequestKind> for PathKind {
     fn eq(&self, other: &PathRequestKind) -> bool {
-        matches!(self, Self::Studio(kind) if kind == other)
+        self.request() == *other
+    }
+}
+
+impl PartialEq<PathKind> for PathRequestKind {
+    fn eq(&self, other: &PathKind) -> bool {
+        other == self
+    }
+}
+
+impl PartialEq<AuthoringPathKind> for PathRequestKind {
+    fn eq(&self, other: &AuthoringPathKind) -> bool {
+        *self == Self::Authoring(*other)
+    }
+}
+
+impl PartialEq<PathRequestKind> for AuthoringPathKind {
+    fn eq(&self, other: &PathRequestKind) -> bool {
+        other == self
     }
 }
 
 impl PartialEq<AuthoringPathKind> for PathKind {
     fn eq(&self, other: &AuthoringPathKind) -> bool {
-        matches!(self, Self::Authoring(kind) if kind == other)
+        self.request() == *other
+    }
+}
+
+impl PartialEq<PathKind> for AuthoringPathKind {
+    fn eq(&self, other: &PathKind) -> bool {
+        other == self
     }
 }
 
 impl PathKind {
+    /// Every spelling of a request has one representation in the prompt.
+    const fn request(self) -> PathRequestKind {
+        match self {
+            Self::Studio(kind) => kind,
+            Self::Authoring(kind) => PathRequestKind::Authoring(kind),
+        }
+    }
+
     /// Returns `true` when this request writes to disk.
     #[must_use]
     pub const fn is_write(self) -> bool {
-        match self {
-            Self::Studio(kind) => kind.is_write(),
-            Self::Authoring(kind) => kind.is_write(),
-        }
+        self.request().is_write()
     }
 
     /// See [`AuthoringPathKind::is_folder`].
     #[must_use]
     pub const fn is_folder(self) -> bool {
-        match self {
-            Self::Studio(PathRequestKind::Authoring(kind)) | Self::Authoring(kind) => {
-                kind.is_folder()
-            }
-            Self::Studio(_) => false,
+        match self.request() {
+            PathRequestKind::Authoring(kind) => kind.is_folder(),
+            _ => false,
         }
     }
 
     /// See [`PathRequestKind::extensions`].
     #[must_use]
     pub const fn extensions(self) -> &'static [&'static str] {
-        match self {
-            Self::Studio(kind) => kind.extensions(),
-            Self::Authoring(kind) => kind.extensions(),
-        }
+        self.request().extensions()
     }
 
     /// Modal title shown while editing the path.
     #[must_use]
     pub const fn title(self) -> &'static str {
-        match self {
-            Self::Studio(kind) => kind.title(),
-            Self::Authoring(kind) => kind.title(),
-        }
+        self.request().title()
     }
 
     /// Banner header shown above the modal title.
     #[must_use]
     pub const fn category_header(self) -> &'static str {
-        match self {
-            Self::Studio(kind) => kind.category_header(),
-            Self::Authoring(kind) => kind.category_header(),
-        }
+        self.request().category_header()
     }
 
     /// Short human-readable noun for error messages.
     #[must_use]
     pub const fn noun(self) -> &'static str {
-        match self {
-            Self::Studio(kind) => kind.noun(),
-            Self::Authoring(kind) => kind.noun(),
-        }
+        self.request().noun()
     }
 }
 
@@ -737,6 +763,8 @@ fn is_file_extension(text: &str) -> bool {
 /// or more letters and digits after the last dot, starting with a letter.
 ///
 /// A path to open is kept as typed when only that exact file exists.
+/// Normalization leaves device-name and other platform-specific restrictions
+/// to the caller. It does not authorize a target for writing.
 pub fn normalize_request_path(kind: impl Into<PathKind>, raw: &str) -> Result<PathBuf, String> {
     let kind = kind.into();
     let is_project = kind == PathRequestKind::ProjectSaveAs || kind == PathRequestKind::ProjectOpen;
