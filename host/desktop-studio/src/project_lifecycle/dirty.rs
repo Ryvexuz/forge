@@ -100,11 +100,22 @@ fn current_image_doc_digest(app: &DesktopStudioApp) -> Option<Digest> {
 }
 
 impl DesktopStudioApp {
+    /// The managed entries are recaptured from the live workspace separately.
+    pub(crate) fn unmanaged_project_docs(&self) -> BTreeMap<String, String> {
+        self.project
+            .docs
+            .borrow()
+            .iter()
+            .filter(|(name, _)| !project_docs::PROJECT_DOC_KEYS.contains(&name.as_str()))
+            .map(|(name, text)| (name.clone(), text.clone()))
+            .collect()
+    }
+
     /// Document categories with edits that are not in the saved project.
     pub fn dirty_documents(&self) -> Vec<StudioDoc> {
         let mut dirty = Vec::new();
         let state = &self.project;
-        match self.capture_material_project() {
+        match self.capture_material_settings() {
             Ok(data) => {
                 if state.material.get() != Some(material_digest(&data)) {
                     dirty.push(StudioDoc::Material);
@@ -209,21 +220,16 @@ impl DesktopStudioApp {
         if self.imported_mesh_dirty() {
             dirty.push(StudioDoc::ImportedMesh);
         }
-        if docs_digest(&state.docs.borrow()) != *state.saved_docs.borrow() {
-            // Documents from later studios report under their own category.
-            for (name, text) in state.docs.borrow().iter() {
-                if state.saved_docs.borrow().get(name) != Some(&sha256(text.as_bytes())) {
-                    dirty.push(Self::doc_category(name));
-                }
+        // Hash each entry once, including when earlier edits are already dirty.
+        let docs = state.docs.borrow();
+        let saved = state.saved_docs.borrow();
+        for (name, text) in docs.iter() {
+            if saved.get(name) != Some(&sha256(text.as_bytes())) {
+                dirty.push(Self::doc_category(name));
             }
-            if state
-                .saved_docs
-                .borrow()
-                .keys()
-                .any(|name| !state.docs.borrow().contains_key(name))
-            {
-                dirty.push(StudioDoc::Settings);
-            }
+        }
+        if saved.keys().any(|name| !docs.contains_key(name)) {
+            dirty.push(StudioDoc::Settings);
         }
         dirty.sort();
         dirty.dedup();

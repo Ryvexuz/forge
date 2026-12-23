@@ -170,9 +170,22 @@ impl ImportedMeshInfo {
     }
 }
 
+/// A successful capture may omit only a mesh that cannot be embedded.
+/// The caller chooses strict export, project save with warning, or recovery.
+pub(crate) struct ProjectCapture {
+    pub(crate) data: StudioSessionData,
+    pub(crate) omitted_mesh: Option<String>,
+}
+
 impl DesktopStudioApp {
     /// Capture settings for legacy imports. Use `capture_project` to include authored artwork.
     pub fn capture_session(&self) -> StudioSessionData {
+        let mut data = self.capture_settings();
+        data.studio_docs = self.project_docs();
+        data
+    }
+
+    fn capture_settings(&self) -> StudioSessionData {
         let active_studio_idx = STUDIO_ORDER
             .iter()
             .position(|&s| s == self.active_studio)
@@ -197,24 +210,21 @@ impl DesktopStudioApp {
             material: None,
             model: None,
             graph_draft: None,
-            studio_docs: self.project_docs(),
+            studio_docs: Default::default(),
         }
     }
 
     pub fn capture_project(&self) -> Result<StudioSessionData, String> {
-        let mut data = self.capture_material_project()?;
-        data.model = self
-            .model
-            .as_ref()
-            .map(|m| (self.model_visible, m.serialize()));
-        project_docs::capture_all(self, &mut data)?;
-        self.attach_imported_mesh(&mut data);
-        Ok(data)
+        if self.graph_draft.is_some() {
+            self.check_graph_edit()?;
+        }
+        Ok(self.capture_project_for_save()?.data)
     }
 
-    pub(crate) fn capture_material_project(&self) -> Result<StudioSessionData, String> {
+    /// Dirty checks do not need to clone any saved document bodies.
+    pub(crate) fn capture_material_settings(&self) -> Result<StudioSessionData, String> {
         self.check_graph_edit()?;
-        let mut data = self.capture_session();
+        let mut data = self.capture_settings();
         data.attach_material(
             &self.proc_graph,
             &self.workspace.interactive.paint,
@@ -222,6 +232,12 @@ impl DesktopStudioApp {
             &self.material_library_dir(),
         )?;
         self.note_material_capture(&data);
+        Ok(data)
+    }
+
+    pub(crate) fn capture_material_project(&self) -> Result<StudioSessionData, String> {
+        let mut data = self.capture_material_settings()?;
+        data.studio_docs = self.project_docs();
         Ok(data)
     }
 
@@ -251,6 +267,19 @@ impl DesktopStudioApp {
             .transpose()?;
         let model = self.prepare_project_model(data.model.as_ref())?;
         let prepared_docs = project_docs::prepare_all(data)?;
+        // The Offline Mix remains open even when another studio is visible.
+        // Refuse before replacing any project state, including artwork and DB.
+        if self.mix.is_some()
+            && prepared_docs
+                .audio_daw
+                .as_ref()
+                .and_then(|audio| audio.daw_v2())
+                .is_some()
+        {
+            return Err(
+                "Close Offline Mix before loading a project with a DAW v2 Workspace".into(),
+            );
+        }
         let imported_mesh = prepare_imported_mesh(data)?;
         let asset_gen_profiles = asset_gen::studio::prepare_profiles(data)?;
         let math_graph = material_graph::prepare_math_graph(data)?;
@@ -374,34 +403,37 @@ impl DesktopStudioApp {
     /// Capture for an explicit save or a recovery checkpoint. Unlike [`Self::capture_project`], an open
     /// unassigned graph draft is kept: it is written in the `BSSESSION 5 draft=`
     /// envelope beside the live material and reopens as the same draft.
-    pub(crate) fn capture_project_for_save(&self) -> Result<StudioSessionData, String> {
-        let Some(draft) = &self.graph_draft else {
-            return self.capture_project();
-        };
+    pub(crate) fn capture_project_for_save(&self) -> Result<ProjectCapture, String> {
         let dir = self.material_library_dir();
-        let mut base = self.capture_session();
+        // Draft envelopes only wrap the project core. Add the final document
+        // set afterwards, without serializing or validating stale payloads.
+        let mut data = self.capture_settings();
         if self.proc_graph.authored {
             self.workspace
                 .interactive
                 .paint
                 .check_source(&self.workspace.context.doc.db)?;
         }
-        base.attach_material(
+        data.attach_material(
             &self.proc_graph,
             &self.workspace.interactive.paint,
             &self.workspace.context.doc.db,
             &dir,
         )?;
-        base.model = self
+        data.model = self
             .model
             .as_ref()
             .map(|m| (self.model_visible, m.serialize()));
-        project_docs::capture_all(self, &mut base)?;
-        let envelope = material_graph_session::capture_with_draft(&base, draft, &dir)?;
-        let mut data = StudioSessionData::from_text_in(&envelope, &dir)?;
+        if let Some(draft) = &self.graph_draft {
+            let envelope = material_graph_session::capture_with_draft(&data, draft, &dir)?;
+            data = StudioSessionData::from_text_in(&envelope, &dir)?;
+        }
+        data.studio_docs = self.unmanaged_project_docs();
+        project_docs::capture_all(self, &mut data)?;
         self.attach_imported_mesh(&mut data);
         self.note_material_capture(&data);
-        Ok(data)
+        let omitted_mesh = self.omitted_mesh_notice(&data);
+        Ok(ProjectCapture { data, omitted_mesh })
     }
 
     /// Write the project to `path` without changing the current project.
@@ -409,8 +441,8 @@ impl DesktopStudioApp {
     /// changed on disk since it was opened or saved, and to write a project
     /// without its imported mesh.
     pub fn save_session_to_path(&self, path: &Path) -> Result<(), String> {
-        let data = self.capture_project_for_save()?;
-        if let Some(notice) = self.omitted_mesh_notice(&data) {
+        let ProjectCapture { data, omitted_mesh } = self.capture_project_for_save()?;
+        if let Some(notice) = omitted_mesh {
             return Err(notice);
         }
         self.session_files.save(path, &data)?;
@@ -419,15 +451,15 @@ impl DesktopStudioApp {
     }
 
     /// Save or Save As: only the open project may be replaced.
-    pub(crate) fn write_project(&self, path: &Path) -> Result<StudioSessionData, String> {
-        let data = self.capture_project_for_save()?;
+    pub(crate) fn write_project(&self, path: &Path) -> Result<ProjectCapture, String> {
+        let capture = self.capture_project_for_save()?;
         self.session_files
-            .save_project(path, self.project_path().as_deref(), &data)?;
-        self.note_project_model(&data);
-        Ok(data)
+            .save_project(path, self.project_path().as_deref(), &capture.data)?;
+        self.note_project_model(&capture.data);
+        Ok(capture)
     }
 
-    fn note_project_model(&self, data: &StudioSessionData) {
+    pub(crate) fn note_project_model(&self, data: &StudioSessionData) {
         self.project_model_digest.set(
             data.model
                 .as_ref()
