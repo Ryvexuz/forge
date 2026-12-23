@@ -198,7 +198,7 @@ fn bad(pos: Pos, msg: impl Into<String>, hint: impl Into<String>) -> ModelError 
 pub struct Evaluator<'a> {
     pub state: &'a mut State,
     pub backend: BrepBackend,
-    /// Parts assigned by this request, in first-assignment order.
+    /// Parts assigned or relabelled by this request, in first-touch order.
     pub touched: Vec<String>,
     /// Statement index (1-based) and position of the last assignment per part.
     pub origin: BTreeMap<String, (usize, Pos)>,
@@ -415,6 +415,8 @@ impl Evaluator<'_> {
                         if self.state.parts.remove(name).is_some() {
                             self.removed.insert(name.clone());
                             self.touched.retain(|n| n != name);
+                            self.origin.remove(name);
+                            self.added.remove(name);
                         }
                         self.state.vars.insert(name.clone(), other);
                     }
@@ -483,7 +485,13 @@ impl Evaluator<'_> {
         let Some(p) = self.state.parts.get_mut(part) else {
             return Err(self.unknown_name(part, target.pos));
         };
-        p.label = Some(text);
+        if p.label.as_deref() != Some(text.as_str()) {
+            p.label = Some(text);
+            // A label change keeps the current geometry revision.
+            if !self.touched.contains(part) {
+                self.touched.push(part.clone());
+            }
+        }
         Ok(())
     }
 

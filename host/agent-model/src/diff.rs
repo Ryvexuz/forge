@@ -146,6 +146,20 @@ pub fn build(d: &DiffInput<'_>) -> JsonValue {
     m.insert("rev".to_string(), JsonValue::Int(d.rev as i64));
     m.insert("ok".to_string(), JsonValue::Bool(true));
     m.insert("changed".to_string(), strings(d.changed));
+    // These are existing reserved DSL words. Legal part names cannot
+    // overwrite them, including on undo, redo and checkpoint restore.
+    if d.pre.units != d.post.units {
+        m.insert(
+            "units".into(),
+            JsonValue::String(d.post.units.as_str().into()),
+        );
+    }
+    if d.pre.kernel != d.post.kernel {
+        m.insert(
+            "kernel".into(),
+            JsonValue::String(d.post.kernel.as_str().into()),
+        );
+    }
     if !d.removed.is_empty() {
         m.insert("removed".to_string(), strings(d.removed));
     }
@@ -163,12 +177,17 @@ pub fn build(d: &DiffInput<'_>) -> JsonValue {
             truncated += 1;
             continue;
         }
-        let entry = part_entry(
-            part,
-            d.pre.parts.get(name),
-            d.added.get(name).map(Vec::as_slice),
-            d.full,
-        );
+        let previous = d.pre.parts.get(name);
+        let mut entry = part_entry(part, previous, d.added.get(name).map(Vec::as_slice), d.full);
+        if part.label.as_ref() != previous.and_then(|p| p.label.as_ref())
+            && let JsonValue::Object(fields) = &mut entry
+        {
+            let label = part
+                .label
+                .clone()
+                .map_or(JsonValue::Null, JsonValue::String);
+            fields.insert("label".into(), label);
+        }
         let cost = estimate_tokens(&to_text(&entry)) + estimate_tokens(name) + 2;
         if !d.full && used + cost > HARD_CAP_TOKENS {
             truncated = 1;
