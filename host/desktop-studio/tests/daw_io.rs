@@ -4,7 +4,7 @@
 mod scratch;
 
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
@@ -450,6 +450,7 @@ fn finishing_without_a_recording_is_an_error() {
 #[cfg(target_os = "linux")]
 mod sdl {
     use super::*;
+    use std::path::Path;
     use std::process::Command;
 
     const CASE: &str = "FORGE_DAW_IO_CASE";

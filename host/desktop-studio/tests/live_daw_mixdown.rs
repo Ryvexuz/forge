@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use asset_db::{AssetDb, sha256_hex};
+use asset_db::AssetDb;
 use daw::decode_pcm16_wav;
 use daw::project::{Bus, Note, Point, Project, Strip, TrackSend};
 use timeline::time::Time;
@@ -162,6 +162,7 @@ fn pcm_spec(audio: PcmAudio) -> DawMixdownSpec {
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[test]
 fn demo_output_is_byte_identical_to_before_pcm_stems() {
+    use asset_db::sha256_hex;
     const GOLDEN: [(&str, &str); 6] = [
         (
             "stem_bass.wav",
