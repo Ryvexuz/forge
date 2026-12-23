@@ -146,19 +146,36 @@ pub struct DocumentUndoStatus {
     pub dirty: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SavePoint {
+    /// No reachable save point (unknown, branched away, evicted, or mid-group save diverged).
+    None,
+    /// Saved outside any non-empty open group at `logical_pos == pos`.
+    AtPos(u64),
+    /// Saved while an undo group was open with `group_edits > 0` commands applied on top of
+    /// `base_pos`.
+    InOpenGroup { base_pos: u64, group_edits: usize },
+}
+
 /// Bounded [`foundation::undo::History`] with exact save-point and dirty tracking.
 ///
 /// The logical position in the linear history is `history.dropped() + history.undo_len() as u64`.
-/// - Marking saved breaks command merging and records `saved_pos = Some(logical_pos)`.
-/// - Undoing or redoing moves `logical_pos` away from or back to `saved_pos`.
+/// - Marking saved breaks command merging and records the current save point (including mid-group
+///   saves while an undo group is open).
+/// - Executing an edit inside an open undo group marks the document dirty immediately (before
+///   commit); aborting the group restores cleanliness if the save point was before the group.
+/// - Undoing or redoing moves `logical_pos` away from or back to the save point.
 /// - Executing a new edit while undone past the save point (`before_pos < saved_pos`) truncates
-///   the redo branch containing the save point, invalidating `saved_pos` (`None`) so the document
-///   stays dirty even if later edits reach the same numeric depth.
+///   the redo branch containing the save point, invalidating it so the document stays dirty even
+///   if later edits reach the same numeric depth.
 /// - Evicting entries past `saved_pos` (`saved_pos < history.dropped()`) also invalidates
-///   `saved_pos` so dirty state never falsely clears when the saved state is unreachable.
+///   the save point so dirty state never falsely clears when the saved state is unreachable.
+/// - Changing capacity while an undo group is open is refused with [`UndoError::GroupActive`] so
+///   open group steps are never discarded silently.
 pub struct TrackedHistory<D> {
     history: History<D>,
-    saved_pos: Option<u64>,
+    save_point: SavePoint,
+    open_group_edits: Option<usize>,
 }
 
 impl<D> fmt::Debug for TrackedHistory<D> {
@@ -168,7 +185,9 @@ impl<D> fmt::Debug for TrackedHistory<D> {
             .field("undo_len", &self.history.undo_len())
             .field("redo_len", &self.history.redo_len())
             .field("dropped", &self.history.dropped())
-            .field("saved_pos", &self.saved_pos)
+            .field("group_active", &self.is_group_active())
+            .field("open_group_edits", &self.open_group_edits)
+            .field("save_point", &self.save_point)
             .field("dirty", &self.is_dirty())
             .finish()
     }
@@ -185,7 +204,8 @@ impl<D> TrackedHistory<D> {
         let history = History::new(capacity)?;
         Ok(Self {
             history,
-            saved_pos: Some(0),
+            save_point: SavePoint::AtPos(0),
+            open_group_edits: None,
         })
     }
 
@@ -229,27 +249,57 @@ impl<D> TrackedHistory<D> {
     }
 
     #[inline]
+    pub fn is_group_active(&self) -> bool {
+        self.open_group_edits.is_some()
+    }
+
+    #[inline]
+    pub fn open_group_len(&self) -> usize {
+        self.open_group_edits.unwrap_or(0)
+    }
+
+    #[inline]
     pub fn logical_pos(&self) -> u64 {
         self.history.dropped() + self.history.undo_len() as u64
     }
 
     #[inline]
     pub fn saved_pos(&self) -> Option<u64> {
-        self.saved_pos
+        match self.save_point {
+            SavePoint::AtPos(pos) => Some(pos),
+            SavePoint::None | SavePoint::InOpenGroup { .. } => None,
+        }
     }
 
     #[inline]
     pub fn is_dirty(&self) -> bool {
-        self.saved_pos != Some(self.logical_pos())
+        match (self.save_point, self.open_group_edits) {
+            (SavePoint::AtPos(saved), None | Some(0)) => saved != self.logical_pos(),
+            (SavePoint::AtPos(_), Some(_)) => true,
+            (
+                SavePoint::InOpenGroup {
+                    base_pos,
+                    group_edits,
+                },
+                Some(open_edits),
+            ) => base_pos != self.logical_pos() || group_edits != open_edits,
+            (SavePoint::InOpenGroup { .. }, None) | (SavePoint::None, _) => true,
+        }
     }
 
     pub fn mark_saved(&mut self) {
         self.history.break_merge();
-        self.saved_pos = Some(self.logical_pos());
+        self.save_point = match self.open_group_edits {
+            Some(group_edits) if group_edits > 0 => SavePoint::InOpenGroup {
+                base_pos: self.logical_pos(),
+                group_edits,
+            },
+            None | Some(_) => SavePoint::AtPos(self.logical_pos()),
+        };
     }
 
     pub fn mark_dirty(&mut self) {
-        self.saved_pos = None;
+        self.save_point = SavePoint::None;
     }
 
     pub fn break_merge(&mut self) {
@@ -257,25 +307,47 @@ impl<D> TrackedHistory<D> {
     }
 
     pub fn clear(&mut self, clean: bool) {
-        self.history.clear();
-        self.saved_pos = clean.then(|| self.logical_pos());
+        let capacity = self.history.capacity();
+        self.history = History::new(capacity).expect("existing history capacity must be >= 1");
+        self.open_group_edits = None;
+        self.save_point = if clean {
+            SavePoint::AtPos(0)
+        } else {
+            SavePoint::None
+        };
     }
 
     /// Replaces the bounded history with a new capacity, clearing existing entries
     /// while preserving whether the current document state is clean or dirty.
+    ///
+    /// Refuses with [`UndoError::GroupActive`] while an undo group is open so open
+    /// group steps are never discarded silently.
     pub fn set_capacity(&mut self, capacity: usize) -> Result<(), UndoError> {
+        if capacity == 0 {
+            return Err(UndoError::InvalidCapacity);
+        }
+        if self.is_group_active() {
+            return Err(UndoError::GroupActive);
+        }
         let was_dirty = self.is_dirty();
         self.history = History::new(capacity)?;
-        self.saved_pos = if was_dirty { None } else { Some(0) };
+        self.save_point = if was_dirty {
+            SavePoint::None
+        } else {
+            SavePoint::AtPos(0)
+        };
         Ok(())
     }
 
     pub fn execute(&mut self, doc: &mut D, cmd: Box<dyn Command<D>>) -> Result<(), UndoError> {
         let before_pos = self.logical_pos();
         self.history.execute(doc, cmd)?;
-        if self.saved_pos.is_some_and(|saved| before_pos < saved) {
+        if let Some(count) = self.open_group_edits.as_mut() {
+            *count += 1;
+        }
+        if matches!(self.save_point, SavePoint::AtPos(saved) if before_pos < saved) {
             // The redo branch containing the save point was discarded.
-            self.saved_pos = None;
+            self.save_point = SavePoint::None;
         }
         self.prune_evicted_save_point();
         Ok(())
@@ -292,26 +364,51 @@ impl<D> TrackedHistory<D> {
     }
 
     pub fn begin_group(&mut self, label: impl Into<String>) -> Result<(), UndoError> {
-        self.history.begin_group(label)
+        self.history.begin_group(label)?;
+        self.open_group_edits = Some(0);
+        Ok(())
     }
 
     pub fn abort_group(&mut self, doc: &mut D) -> Result<(), UndoError> {
-        self.history.abort_group(doc)
+        if self.open_group_edits.is_none() {
+            return Err(UndoError::NoActiveGroup);
+        }
+        self.open_group_edits = None;
+        let result = self.history.abort_group(doc);
+        if result.is_err() || matches!(self.save_point, SavePoint::InOpenGroup { .. }) {
+            self.save_point = SavePoint::None;
+        }
+        result
     }
 
     fn prune_evicted_save_point(&mut self) {
-        if self
-            .saved_pos
-            .is_some_and(|saved| saved < self.history.dropped())
-        {
-            self.saved_pos = None;
+        if matches!(self.save_point, SavePoint::AtPos(saved) if saved < self.history.dropped()) {
+            self.save_point = SavePoint::None;
         }
     }
 }
 
 impl<D: 'static> TrackedHistory<D> {
     pub fn commit_group(&mut self) -> Result<(), UndoError> {
+        let Some(committed_edits) = self.open_group_edits else {
+            return Err(UndoError::NoActiveGroup);
+        };
         self.history.commit_group()?;
+        self.open_group_edits = None;
+        if let SavePoint::InOpenGroup {
+            base_pos,
+            group_edits,
+        } = self.save_point
+        {
+            if committed_edits > 0
+                && group_edits == committed_edits
+                && base_pos + 1 == self.logical_pos()
+            {
+                self.save_point = SavePoint::AtPos(self.logical_pos());
+            } else {
+                self.save_point = SavePoint::None;
+            }
+        }
         self.prune_evicted_save_point();
         Ok(())
     }
@@ -511,6 +608,56 @@ fn eda_doc_eq(a: &EdaDocumentState, b: &EdaDocumentState) -> bool {
     eda_state_eq(&a.interactive, &b.interactive) && a.board_doc == b.board_doc
 }
 
+fn eda_authored_digest(
+    interactive: &EdaStudioState,
+    board_doc: Option<&EdaBoardDocument>,
+) -> [u8; 32] {
+    let mut h = Sha256Hasher::new();
+    h.update(&(interactive.width as u64).to_le_bytes());
+    h.update(&(interactive.height as u64).to_le_bytes());
+    h.update(&[interactive.active_layer]);
+    h.update(&(interactive.pads.len() as u64).to_le_bytes());
+    for pad in &interactive.pads {
+        h.update(&(pad.x as u64).to_le_bytes());
+        h.update(&(pad.y as u64).to_le_bytes());
+        h.update(&[pad.net]);
+        h.update(&(pad.label.len() as u64).to_le_bytes());
+        h.update(pad.label.as_bytes());
+    }
+    h.update(&(interactive.top_copper.len() as u64).to_le_bytes());
+    for &cell in &interactive.top_copper {
+        h.update(&[u8::from(cell)]);
+    }
+    h.update(&(interactive.bottom_copper.len() as u64).to_le_bytes());
+    for &cell in &interactive.bottom_copper {
+        h.update(&[u8::from(cell)]);
+    }
+    match board_doc {
+        Some(board) => {
+            h.update(&[1]);
+            match board.encode_bspcb2() {
+                Ok(encoded) => {
+                    h.update(&[1]);
+                    h.update(&(encoded.len() as u64).to_le_bytes());
+                    h.update(encoded.as_bytes());
+                }
+                Err(_) => {
+                    h.update(&[0]);
+                    let fallback = format!("{board:?}");
+                    h.update(&(fallback.len() as u64).to_le_bytes());
+                    h.update(fallback.as_bytes());
+                }
+            }
+        }
+        None => h.update(&[0]),
+    }
+    h.finalize()
+}
+
+fn eda_doc_authored_digest(doc: &EdaDocumentState) -> [u8; 32] {
+    eda_authored_digest(&doc.interactive, doc.board_doc.as_ref())
+}
+
 // ---------------------------------------------------------------------------
 // Sim Document + Reversible Commands
 // ---------------------------------------------------------------------------
@@ -676,6 +823,16 @@ fn sim_authored_eq(a: &SimStudioState, b: &SimStudioState) -> bool {
         && a.load_kn.to_bits() == b.load_kn.to_bits()
         && a.stiffness_gpa.to_bits() == b.stiffness_gpa.to_bits()
         && a.length_m.to_bits() == b.length_m.to_bits()
+}
+
+fn sim_authored_digest(sim: &SimStudioState) -> [u8; 32] {
+    let mut h = Sha256Hasher::new();
+    h.update(&(sim.preset_idx as u64).to_le_bytes());
+    h.update(&[u8::from(sim.supported_strip)]);
+    h.update(&sim.load_kn.to_bits().to_le_bytes());
+    h.update(&sim.stiffness_gpa.to_bits().to_le_bytes());
+    h.update(&sim.length_m.to_bits().to_le_bytes());
+    h.finalize()
 }
 
 // ---------------------------------------------------------------------------
@@ -953,6 +1110,31 @@ fn stage_audio_pattern_edit(
     Ok(next)
 }
 
+fn audio_pattern_authored_digest(audio: &AudioPatternState) -> [u8; 32] {
+    let mut h = Sha256Hasher::new();
+    h.update(&audio.bpm.to_bits().to_le_bytes());
+    for track in &audio.steps {
+        for &step in track {
+            h.update(&[u8::from(step)]);
+        }
+    }
+    for &muted in &audio.track_muted {
+        h.update(&[u8::from(muted)]);
+    }
+    for &gain in &audio.track_gain {
+        h.update(&gain.to_bits().to_le_bytes());
+    }
+    h.update(&(audio.selected_track as u64).to_le_bytes());
+    h.update(&[u8::from(audio.stereo_export)]);
+    let fx_tag = match audio.master_fx {
+        AudioMasterFx::Clean => 0u8,
+        AudioMasterFx::WarmDrive => 1u8,
+        AudioMasterFx::LowPass => 2u8,
+    };
+    h.update(&[fx_tag]);
+    h.finalize()
+}
+
 // ---------------------------------------------------------------------------
 // CAD Kernel Undo/Redo + Bounded Cap + Save-Point Tracker
 // ---------------------------------------------------------------------------
@@ -976,6 +1158,7 @@ struct CadUndoTracker {
     capacity: usize,
     tracked_part: Option<CadPartIdentity>,
     last_seen_revision: u64,
+    last_seen_digest: [u8; 32],
     last_kernel_cursor: usize,
     last_kernel_len: usize,
     undo_floor: usize,
@@ -995,17 +1178,19 @@ impl CadUndoTracker {
         if capacity == 0 {
             return Err(UndoError::InvalidCapacity);
         }
+        let empty_digest = cad_doc_content_digest(None);
         Ok(Self {
             capacity,
             tracked_part: None,
             last_seen_revision: 0,
+            last_seen_digest: empty_digest,
             last_kernel_cursor: 0,
             last_kernel_len: 0,
             undo_floor: 0,
             dropped: 0,
             save_point: CadSavePoint {
                 part: None,
-                doc_content_digest: cad_doc_content_digest(None),
+                doc_content_digest: empty_digest,
                 saved_cursor: 0,
                 reachable: true,
             },
@@ -1069,6 +1254,7 @@ impl CadUndoTracker {
         let Some(p) = part else {
             self.tracked_part = None;
             self.last_seen_revision = 0;
+            self.last_seen_digest = cad_doc_content_digest(None);
             self.last_kernel_cursor = 0;
             self.last_kernel_len = 0;
             self.undo_floor = 0;
@@ -1078,16 +1264,17 @@ impl CadUndoTracker {
 
         let id = cad_identity(p);
         let revision = p.revision();
+        let digest = cad_doc_content_digest(Some(p));
         let history = p.history();
         let cursor = history.cursor();
         let len = history.entries().len();
 
-        let same_session =
-            self.tracked_part.as_ref() == Some(&id) && revision >= self.last_seen_revision;
+        let same_session = self.is_same_session(&id, revision, digest);
 
         if !same_session {
             self.tracked_part = Some(id);
             self.last_seen_revision = revision;
+            self.last_seen_digest = digest;
             self.last_kernel_cursor = cursor;
             self.last_kernel_len = len;
             self.undo_floor = 0;
@@ -1119,9 +1306,16 @@ impl CadUndoTracker {
         }
 
         self.last_seen_revision = revision;
+        self.last_seen_digest = digest;
         self.last_kernel_cursor = cursor;
         self.last_kernel_len = len;
         self.enforce_capacity(p);
+    }
+
+    fn is_same_session(&self, id: &CadPartIdentity, revision: u64, digest: [u8; 32]) -> bool {
+        self.tracked_part.as_ref() == Some(id)
+            && (revision > self.last_seen_revision
+                || (revision == self.last_seen_revision && digest == self.last_seen_digest))
     }
 
     fn note_edit_branched(&mut self, before_cursor: usize, part: Option<&ActiveCadPart>) {
@@ -1240,8 +1434,7 @@ impl CadUndoTracker {
             return self.dropped;
         };
         let id = cad_identity(p);
-        let same_session =
-            self.tracked_part.as_ref() == Some(&id) && p.revision() >= self.last_seen_revision;
+        let same_session = self.is_same_session(&id, p.revision(), cad_doc_content_digest(Some(p)));
         let (base_floor, base_dropped) = if same_session {
             (
                 cad_construction_steps(p.history()).max(self.undo_floor),
@@ -1261,7 +1454,7 @@ impl CadUndoTracker {
     fn effective_floor_readonly(&self, part: &ActiveCadPart) -> usize {
         let id = cad_identity(part);
         let same_session =
-            self.tracked_part.as_ref() == Some(&id) && part.revision() >= self.last_seen_revision;
+            self.is_same_session(&id, part.revision(), cad_doc_content_digest(Some(part)));
         let base_floor = if same_session {
             cad_construction_steps(part.history()).max(self.undo_floor)
         } else {
@@ -1482,18 +1675,129 @@ fn cad_panel_eq(a: &CadStudioState, b: &CadStudioState) -> bool {
         && a.fillet_r_m.to_bits() == b.fillet_r_m.to_bits()
 }
 
+fn cad_panel_authored_digest(cad: &CadStudioState) -> [u8; 32] {
+    let mut h = Sha256Hasher::new();
+    h.update(&(cad.solid_kind_idx as u64).to_le_bytes());
+    for d in cad.dims_m {
+        h.update(&d.to_bits().to_le_bytes());
+    }
+    h.update(&cad.fillet_r_m.to_bits().to_le_bytes());
+    h.finalize()
+}
+
 // ---------------------------------------------------------------------------
 // Per-App Undo State on DesktopStudioApp
 // ---------------------------------------------------------------------------
 
+/// Pairs a [`TrackedHistory`] with the SHA-256 digest of the last authored document
+/// state observed by `document_undo`.
+///
+/// Whenever the live document changes outside `document_undo` (such as opening a
+/// project, calling `eda_doc_open` / `set_eda_board_doc`, or mutating studio state
+/// directly), comparing the current authored digest against `last_known_digest`
+/// detects the divergence so stale history is dropped and the save point becomes
+/// unknown rather than allowing undo/redo to overwrite the live document.
+#[derive(Debug)]
+struct SyncedHistory<D> {
+    tracked: TrackedHistory<D>,
+    last_known_digest: [u8; 32],
+}
+
+impl<D> SyncedHistory<D> {
+    fn new(initial_digest: [u8; 32]) -> Self {
+        Self {
+            tracked: TrackedHistory::default_bounded(),
+            last_known_digest: initial_digest,
+        }
+    }
+
+    #[inline]
+    fn is_stale(&self, current_digest: [u8; 32]) -> bool {
+        self.last_known_digest != current_digest
+    }
+
+    /// Drops stale history and clears the save point if the live document diverged
+    /// from the last authored state known to this history.
+    fn sync(&mut self, current_digest: [u8; 32]) -> bool {
+        if self.last_known_digest != current_digest {
+            self.tracked.clear(false);
+            self.last_known_digest = current_digest;
+            true
+        } else {
+            false
+        }
+    }
+
+    #[inline]
+    fn note_state(&mut self, current_digest: [u8; 32]) {
+        self.last_known_digest = current_digest;
+    }
+
+    #[inline]
+    fn can_undo(&self, current_digest: [u8; 32]) -> bool {
+        !self.is_stale(current_digest) && self.tracked.can_undo()
+    }
+
+    #[inline]
+    fn can_redo(&self, current_digest: [u8; 32]) -> bool {
+        !self.is_stale(current_digest) && self.tracked.can_redo()
+    }
+
+    #[inline]
+    fn is_dirty(&self, current_digest: [u8; 32]) -> bool {
+        self.is_stale(current_digest) || self.tracked.is_dirty()
+    }
+
+    fn status(&self, document: DocumentKind, current_digest: [u8; 32]) -> DocumentUndoStatus {
+        if self.is_stale(current_digest) {
+            DocumentUndoStatus {
+                document,
+                can_undo: false,
+                can_redo: false,
+                undo_len: 0,
+                redo_len: 0,
+                capacity: self.tracked.capacity(),
+                dropped: 0,
+                dirty: true,
+            }
+        } else {
+            status_from_tracked(document, &self.tracked)
+        }
+    }
+
+    fn mark_saved(&mut self, current_digest: [u8; 32]) {
+        self.sync(current_digest);
+        self.tracked.mark_saved();
+    }
+
+    fn clear(&mut self, current_digest: [u8; 32], clean: bool) {
+        self.tracked.clear(clean);
+        self.last_known_digest = current_digest;
+    }
+}
+
 /// Per-app bounded undo/redo state stored on [`DesktopStudioApp`].
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(crate) struct State {
     cad: CadUndoTracker,
-    cad_panel: TrackedHistory<CadStudioState>,
-    eda: TrackedHistory<EdaDocumentState>,
-    sim: TrackedHistory<SimStudioState>,
-    audio_pattern: TrackedHistory<AudioPatternState>,
+    cad_panel: SyncedHistory<CadStudioState>,
+    eda: SyncedHistory<EdaDocumentState>,
+    sim: SyncedHistory<SimStudioState>,
+    audio_pattern: SyncedHistory<AudioPatternState>,
+}
+
+impl Default for State {
+    fn default() -> Self {
+        Self {
+            cad: CadUndoTracker::default(),
+            cad_panel: SyncedHistory::new(cad_panel_authored_digest(&CadStudioState::default())),
+            eda: SyncedHistory::new(eda_authored_digest(&EdaStudioState::default(), None)),
+            sim: SyncedHistory::new(sim_authored_digest(&SimStudioState::default())),
+            audio_pattern: SyncedHistory::new(audio_pattern_authored_digest(
+                &AudioPatternState::default(),
+            )),
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1503,15 +1807,15 @@ pub(crate) struct State {
 impl DesktopStudioApp {
     /// Returns the [`DocumentKind`] owned by the currently active studio, if any.
     ///
-    /// Returns `Some` even while a sub-editor (such as Study, Notebook, Mix, or DAW v2)
-    /// is covering the studio so callers know not to fall through to terrain undo.
+    /// Returns `Some` even while a sub-editor (such as Study, Notebook, Motor, Sim Suite,
+    /// Mix, or DAW v2) is covering the studio so callers know not to fall through to terrain undo.
     pub fn studio_owns_document_undo(&self) -> Option<DocumentKind> {
         DocumentKind::from_studio(self.active_studio)
     }
 
     /// Returns the [`DocumentKind`] whose document is currently active and directly
     /// editable in the active studio, or `None` when another studio, playtest, or a
-    /// sub-editor overlay (Study, Notebook, Motor, Mix, DAW v2) is active.
+    /// sub-editor overlay (Study, Notebook, Motor, Sim Suite, Mix, DAW v2) is active.
     pub fn active_undo_document(&self) -> Option<DocumentKind> {
         if self.playtest.is_some() {
             return None;
@@ -1520,7 +1824,9 @@ impl DesktopStudioApp {
             StudioId::Cad if !self.showing_study() => Some(DocumentKind::Cad),
             StudioId::Eda => Some(DocumentKind::Eda),
             StudioId::SimAnalysis
-                if !self.showing_notebook() && !self.workspace.interactive.motor.visible() =>
+                if !self.showing_notebook()
+                    && !self.workspace.interactive.motor.visible()
+                    && !self.showing_sim_suite() =>
             {
                 Some(DocumentKind::Sim)
             }
@@ -1594,18 +1900,59 @@ impl DesktopStudioApp {
         }
     }
 
+    fn cad_panel_digest(&self) -> [u8; 32] {
+        cad_panel_authored_digest(&self.workspace.interactive.cad)
+    }
+
+    fn eda_digest(&self) -> [u8; 32] {
+        eda_authored_digest(&self.workspace.interactive.eda, self.eda_board_doc.as_ref())
+    }
+
+    fn sim_digest(&self) -> [u8; 32] {
+        sim_authored_digest(&self.workspace.interactive.sim)
+    }
+
+    fn audio_pattern_digest(&self) -> [u8; 32] {
+        audio_pattern_authored_digest(&self.workspace.interactive.audio)
+    }
+
+    fn sync_cad_panel_history(&mut self) {
+        let digest = self.cad_panel_digest();
+        self.document_undo.cad_panel.sync(digest);
+    }
+
+    fn sync_eda_history(&mut self) {
+        let digest = self.eda_digest();
+        self.document_undo.eda.sync(digest);
+    }
+
+    fn sync_sim_history(&mut self) {
+        let digest = self.sim_digest();
+        self.document_undo.sim.sync(digest);
+    }
+
+    fn sync_audio_pattern_history(&mut self) {
+        let digest = self.audio_pattern_digest();
+        self.document_undo.audio_pattern.sync(digest);
+    }
+
     pub fn can_undo_document(&self, kind: DocumentKind) -> bool {
         match kind {
             DocumentKind::Cad => {
                 if self.cad_part.is_some() {
                     self.document_undo.cad.can_undo(self.cad_part.as_ref())
                 } else {
-                    self.document_undo.cad_panel.can_undo()
+                    self.document_undo
+                        .cad_panel
+                        .can_undo(self.cad_panel_digest())
                 }
             }
-            DocumentKind::Eda => self.document_undo.eda.can_undo(),
-            DocumentKind::Sim => self.document_undo.sim.can_undo(),
-            DocumentKind::AudioPattern => self.document_undo.audio_pattern.can_undo(),
+            DocumentKind::Eda => self.document_undo.eda.can_undo(self.eda_digest()),
+            DocumentKind::Sim => self.document_undo.sim.can_undo(self.sim_digest()),
+            DocumentKind::AudioPattern => self
+                .document_undo
+                .audio_pattern
+                .can_undo(self.audio_pattern_digest()),
         }
     }
 
@@ -1615,12 +1962,17 @@ impl DesktopStudioApp {
                 if self.cad_part.is_some() {
                     self.document_undo.cad.can_redo(self.cad_part.as_ref())
                 } else {
-                    self.document_undo.cad_panel.can_redo()
+                    self.document_undo
+                        .cad_panel
+                        .can_redo(self.cad_panel_digest())
                 }
             }
-            DocumentKind::Eda => self.document_undo.eda.can_redo(),
-            DocumentKind::Sim => self.document_undo.sim.can_redo(),
-            DocumentKind::AudioPattern => self.document_undo.audio_pattern.can_redo(),
+            DocumentKind::Eda => self.document_undo.eda.can_redo(self.eda_digest()),
+            DocumentKind::Sim => self.document_undo.sim.can_redo(self.sim_digest()),
+            DocumentKind::AudioPattern => self
+                .document_undo
+                .audio_pattern
+                .can_redo(self.audio_pattern_digest()),
         }
     }
 
@@ -1638,11 +1990,17 @@ impl DesktopStudioApp {
         match kind {
             DocumentKind::Cad => {
                 self.document_undo.cad.is_dirty(self.cad_part.as_ref())
-                    || self.document_undo.cad_panel.is_dirty()
+                    || self
+                        .document_undo
+                        .cad_panel
+                        .is_dirty(self.cad_panel_digest())
             }
-            DocumentKind::Eda => self.document_undo.eda.is_dirty(),
-            DocumentKind::Sim => self.document_undo.sim.is_dirty(),
-            DocumentKind::AudioPattern => self.document_undo.audio_pattern.is_dirty(),
+            DocumentKind::Eda => self.document_undo.eda.is_dirty(self.eda_digest()),
+            DocumentKind::Sim => self.document_undo.sim.is_dirty(self.sim_digest()),
+            DocumentKind::AudioPattern => self
+                .document_undo
+                .audio_pattern
+                .is_dirty(self.audio_pattern_digest()),
         }
     }
 
@@ -1668,18 +2026,26 @@ impl DesktopStudioApp {
                         dirty,
                     }
                 } else {
-                    let mut status =
-                        status_from_tracked(DocumentKind::Cad, &self.document_undo.cad_panel);
+                    let mut status = self
+                        .document_undo
+                        .cad_panel
+                        .status(DocumentKind::Cad, self.cad_panel_digest());
                     status.dirty = dirty;
                     status
                 }
             }
-            DocumentKind::Eda => status_from_tracked(DocumentKind::Eda, &self.document_undo.eda),
-            DocumentKind::Sim => status_from_tracked(DocumentKind::Sim, &self.document_undo.sim),
-            DocumentKind::AudioPattern => status_from_tracked(
-                DocumentKind::AudioPattern,
-                &self.document_undo.audio_pattern,
-            ),
+            DocumentKind::Eda => self
+                .document_undo
+                .eda
+                .status(DocumentKind::Eda, self.eda_digest()),
+            DocumentKind::Sim => self
+                .document_undo
+                .sim
+                .status(DocumentKind::Sim, self.sim_digest()),
+            DocumentKind::AudioPattern => self
+                .document_undo
+                .audio_pattern
+                .status(DocumentKind::AudioPattern, self.audio_pattern_digest()),
         }
     }
 
@@ -1688,81 +2054,155 @@ impl DesktopStudioApp {
             .map(|kind| self.document_undo_status(kind))
     }
 
-    /// Marks `kind`'s current document state as the clean save point.
+    /// Marks `kind`'s current document state as the clean save point while keeping
+    /// valid undo/redo history intact.
+    ///
+    /// If the live document diverged externally since the last tracked operation,
+    /// stale history is dropped before recording the save point so undo cannot
+    /// restore an older document over the saved state. After loading a replacement
+    /// document, call [`Self::clear_document_history`] with `clean = true` instead.
     pub fn mark_document_saved(&mut self, kind: DocumentKind) {
         match kind {
             DocumentKind::Cad => {
                 self.document_undo.cad.mark_saved(self.cad_part.as_ref());
-                self.document_undo.cad_panel.mark_saved();
+                let digest = self.cad_panel_digest();
+                self.document_undo.cad_panel.mark_saved(digest);
             }
-            DocumentKind::Eda => self.document_undo.eda.mark_saved(),
-            DocumentKind::Sim => self.document_undo.sim.mark_saved(),
-            DocumentKind::AudioPattern => self.document_undo.audio_pattern.mark_saved(),
+            DocumentKind::Eda => {
+                let digest = self.eda_digest();
+                self.document_undo.eda.mark_saved(digest);
+            }
+            DocumentKind::Sim => {
+                let digest = self.sim_digest();
+                self.document_undo.sim.mark_saved(digest);
+            }
+            DocumentKind::AudioPattern => {
+                let digest = self.audio_pattern_digest();
+                self.document_undo.audio_pattern.mark_saved(digest);
+            }
         }
     }
 
-    /// Marks all four document histories clean at their current states (for example
-    /// after a full project save or load).
+    /// Marks all four document histories clean at their current states after a full
+    /// project **save** (preserving valid undo/redo history while dropping any stale
+    /// history whose live document diverged externally).
+    ///
+    /// Do not use this as a project-load reset: after loading a project or replacing
+    /// documents, call [`Self::clear_all_document_histories`] with `clean = true`
+    /// (or [`Self::clear_document_history`] for one document) so the previous
+    /// document's undo/redo entries are cleared rather than retained.
     pub fn mark_all_documents_saved(&mut self) {
         for kind in DocumentKind::ALL {
             self.mark_document_saved(kind);
         }
     }
 
-    /// Clears `kind`'s undo/redo history and sets its dirty state (`clean = true`
-    /// marks the current state as saved; `clean = false` leaves it dirty).
+    /// Clears `kind`'s undo/redo history, synchronizes tracking to the current live
+    /// document state, and sets its dirty state (`clean = true` marks the current
+    /// state as saved, e.g. after loading a document; `clean = false` leaves it dirty).
     pub fn clear_document_history(&mut self, kind: DocumentKind, clean: bool) {
         match kind {
             DocumentKind::Cad => {
                 self.document_undo
                     .cad
                     .clear_history(self.cad_part.as_ref(), clean);
-                self.document_undo.cad_panel.clear(clean);
+                let digest = self.cad_panel_digest();
+                self.document_undo.cad_panel.clear(digest, clean);
             }
-            DocumentKind::Eda => self.document_undo.eda.clear(clean),
-            DocumentKind::Sim => self.document_undo.sim.clear(clean),
-            DocumentKind::AudioPattern => self.document_undo.audio_pattern.clear(clean),
+            DocumentKind::Eda => {
+                let digest = self.eda_digest();
+                self.document_undo.eda.clear(digest, clean);
+            }
+            DocumentKind::Sim => {
+                let digest = self.sim_digest();
+                self.document_undo.sim.clear(digest, clean);
+            }
+            DocumentKind::AudioPattern => {
+                let digest = self.audio_pattern_digest();
+                self.document_undo.audio_pattern.clear(digest, clean);
+            }
+        }
+    }
+
+    /// Clears all four document histories and synchronizes them to their current live
+    /// states (for example with `clean = true` immediately after loading a project).
+    pub fn clear_all_document_histories(&mut self, clean: bool) {
+        for kind in DocumentKind::ALL {
+            self.clear_document_history(kind, clean);
         }
     }
 
     /// Sets the bounded undo history capacity for `kind` (must be `>= 1`).
+    ///
+    /// Fails closed without modifying capacity if an undo group is currently open on `kind`.
     pub fn set_document_undo_capacity(
         &mut self,
         kind: DocumentKind,
         capacity: usize,
     ) -> Result<(), String> {
+        if capacity == 0 {
+            return Err(UndoError::InvalidCapacity.to_string());
+        }
         match kind {
             DocumentKind::Cad => {
+                self.sync_cad_panel_history();
+                if self.document_undo.cad_panel.tracked.is_group_active() {
+                    return Err(UndoError::GroupActive.to_string());
+                }
                 self.document_undo
                     .cad
                     .set_capacity(self.cad_part.as_ref(), capacity)?;
                 self.document_undo
                     .cad_panel
+                    .tracked
                     .set_capacity(capacity)
                     .map_err(|e| e.to_string())
             }
-            DocumentKind::Eda => self
-                .document_undo
-                .eda
-                .set_capacity(capacity)
-                .map_err(|e| e.to_string()),
-            DocumentKind::Sim => self
-                .document_undo
-                .sim
-                .set_capacity(capacity)
-                .map_err(|e| e.to_string()),
-            DocumentKind::AudioPattern => self
-                .document_undo
-                .audio_pattern
-                .set_capacity(capacity)
-                .map_err(|e| e.to_string()),
+            DocumentKind::Eda => {
+                self.sync_eda_history();
+                self.document_undo
+                    .eda
+                    .tracked
+                    .set_capacity(capacity)
+                    .map_err(|e| e.to_string())
+            }
+            DocumentKind::Sim => {
+                self.sync_sim_history();
+                self.document_undo
+                    .sim
+                    .tracked
+                    .set_capacity(capacity)
+                    .map_err(|e| e.to_string())
+            }
+            DocumentKind::AudioPattern => {
+                self.sync_audio_pattern_history();
+                self.document_undo
+                    .audio_pattern
+                    .tracked
+                    .set_capacity(capacity)
+                    .map_err(|e| e.to_string())
+            }
         }
     }
 
     /// Sets the bounded undo history capacity for all four document domains (must be `>= 1`).
+    ///
+    /// Fails atomically without modifying any document's capacity if any domain has
+    /// an active undo group.
     pub fn set_all_document_undo_capacities(&mut self, capacity: usize) -> Result<(), String> {
         if capacity == 0 {
             return Err(UndoError::InvalidCapacity.to_string());
+        }
+        self.sync_cad_panel_history();
+        self.sync_eda_history();
+        self.sync_sim_history();
+        self.sync_audio_pattern_history();
+        if self.document_undo.cad_panel.tracked.is_group_active()
+            || self.document_undo.eda.tracked.is_group_active()
+            || self.document_undo.sim.tracked.is_group_active()
+            || self.document_undo.audio_pattern.tracked.is_group_active()
+        {
+            return Err(UndoError::GroupActive.to_string());
         }
         for kind in DocumentKind::ALL {
             self.set_document_undo_capacity(kind, capacity)?;
@@ -1799,6 +2239,7 @@ impl DesktopStudioApp {
     /// Applies a [`CadPanelEdit`] to `workspace.interactive.cad` through CAD's
     /// bounded [`foundation::undo::History`] when no OCCT part is open.
     pub fn cad_apply_panel_edit(&mut self, edit: CadPanelEdit) -> Result<bool, String> {
+        self.sync_cad_panel_history();
         let label = edit.label();
         let next = stage_cad_panel_edit(&self.workspace.interactive.cad, &edit)?;
         if cad_panel_eq(&self.workspace.interactive.cad, &next) {
@@ -1808,34 +2249,46 @@ impl DesktopStudioApp {
             CadPanelEditCommand::from_staged(edit, self.workspace.interactive.cad.clone(), next);
         self.document_undo
             .cad_panel
+            .tracked
             .execute(&mut self.workspace.interactive.cad, Box::new(cmd))
             .map_err(|e| e.to_string())?;
+        let digest = self.cad_panel_digest();
+        self.document_undo.cad_panel.note_state(digest);
         self.cached_occt_cad_vis_mesh = None;
         self.mode_status = format!("CAD {label}");
         Ok(true)
     }
 
     pub fn cad_begin_panel_undo_group(&mut self, label: impl Into<String>) -> Result<(), String> {
+        self.sync_cad_panel_history();
         self.document_undo
             .cad_panel
+            .tracked
             .begin_group(label)
             .map_err(|e| e.to_string())
     }
 
     pub fn cad_commit_panel_undo_group(&mut self) -> Result<(), String> {
+        self.sync_cad_panel_history();
         self.document_undo
             .cad_panel
+            .tracked
             .commit_group()
             .map_err(|e| e.to_string())
     }
 
     pub fn cad_abort_panel_undo_group(&mut self) -> Result<(), String> {
-        self.document_undo
+        self.sync_cad_panel_history();
+        let res = self
+            .document_undo
             .cad_panel
+            .tracked
             .abort_group(&mut self.workspace.interactive.cad)
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| e.to_string());
+        let digest = self.cad_panel_digest();
+        self.document_undo.cad_panel.note_state(digest);
         self.cached_occt_cad_vis_mesh = None;
-        Ok(())
+        res
     }
 
     fn undo_cad_document(&mut self) -> Result<bool, String> {
@@ -1849,17 +2302,21 @@ impl DesktopStudioApp {
             self.document_undo.cad.sync(self.cad_part.as_ref());
             return Ok(true);
         }
+        self.sync_cad_panel_history();
         let changed = self
             .document_undo
             .cad_panel
+            .tracked
             .try_undo(&mut self.workspace.interactive.cad)
             .map_err(|e| e.to_string())?;
+        let digest = self.cad_panel_digest();
+        self.document_undo.cad_panel.note_state(digest);
         if changed {
             self.cached_occt_cad_vis_mesh = None;
             self.mode_status = format!(
                 "CAD undo (undo={} redo={})",
-                self.document_undo.cad_panel.undo_len(),
-                self.document_undo.cad_panel.redo_len()
+                self.document_undo.cad_panel.tracked.undo_len(),
+                self.document_undo.cad_panel.tracked.redo_len()
             );
         }
         Ok(changed)
@@ -1876,17 +2333,21 @@ impl DesktopStudioApp {
             self.document_undo.cad.sync(self.cad_part.as_ref());
             return Ok(true);
         }
+        self.sync_cad_panel_history();
         let changed = self
             .document_undo
             .cad_panel
+            .tracked
             .try_redo(&mut self.workspace.interactive.cad)
             .map_err(|e| e.to_string())?;
+        let digest = self.cad_panel_digest();
+        self.document_undo.cad_panel.note_state(digest);
         if changed {
             self.cached_occt_cad_vis_mesh = None;
             self.mode_status = format!(
                 "CAD redo (undo={} redo={})",
-                self.document_undo.cad_panel.undo_len(),
-                self.document_undo.cad_panel.redo_len()
+                self.document_undo.cad_panel.tracked.undo_len(),
+                self.document_undo.cad_panel.tracked.redo_len()
             );
         }
         Ok(changed)
@@ -1903,15 +2364,18 @@ impl DesktopStudioApp {
     /// (leaving the document and history untouched).
     pub fn eda_apply_undoable_edit(&mut self, edit: EdaEdit) -> Result<bool, String> {
         let label = edit.label();
-        let changed = self.with_eda_doc(|history, doc| -> Result<bool, String> {
+        let changed = self.with_eda_doc(|synced, doc| -> Result<bool, String> {
+            synced.sync(eda_doc_authored_digest(doc));
             let next = stage_eda_edit(doc, &edit)?;
             if eda_doc_eq(doc, &next) {
                 return Ok(false);
             }
             let cmd = EdaEditCommand::from_staged(edit, doc.clone(), next);
-            history
+            synced
+                .tracked
                 .execute(doc, Box::new(cmd))
                 .map_err(|e| e.to_string())?;
+            synced.note_state(eda_doc_authored_digest(doc));
             Ok(true)
         })?;
         if changed {
@@ -1922,48 +2386,65 @@ impl DesktopStudioApp {
     }
 
     pub fn eda_begin_undo_group(&mut self, label: impl Into<String>) -> Result<(), String> {
+        self.sync_eda_history();
         self.document_undo
             .eda
+            .tracked
             .begin_group(label)
             .map_err(|e| e.to_string())
     }
 
     pub fn eda_commit_undo_group(&mut self) -> Result<(), String> {
+        self.sync_eda_history();
         self.document_undo
             .eda
+            .tracked
             .commit_group()
             .map_err(|e| e.to_string())
     }
 
     pub fn eda_abort_undo_group(&mut self) -> Result<(), String> {
-        self.with_eda_doc(|history, doc| history.abort_group(doc).map_err(|e| e.to_string()))?;
+        self.with_eda_doc(|synced, doc| {
+            synced.sync(eda_doc_authored_digest(doc));
+            let res = synced.tracked.abort_group(doc).map_err(|e| e.to_string());
+            synced.note_state(eda_doc_authored_digest(doc));
+            res
+        })?;
         self.eda_authoring.reset_session();
         Ok(())
     }
 
     fn undo_eda_document(&mut self) -> Result<bool, String> {
-        let changed =
-            self.with_eda_doc(|history, doc| history.try_undo(doc).map_err(|e| e.to_string()))?;
+        let changed = self.with_eda_doc(|synced, doc| {
+            synced.sync(eda_doc_authored_digest(doc));
+            let res = synced.tracked.try_undo(doc).map_err(|e| e.to_string());
+            synced.note_state(eda_doc_authored_digest(doc));
+            res
+        })?;
         if changed {
             self.eda_authoring.reset_session();
             self.mode_status = format!(
                 "EDA undo (undo={} redo={})",
-                self.document_undo.eda.undo_len(),
-                self.document_undo.eda.redo_len()
+                self.document_undo.eda.tracked.undo_len(),
+                self.document_undo.eda.tracked.redo_len()
             );
         }
         Ok(changed)
     }
 
     fn redo_eda_document(&mut self) -> Result<bool, String> {
-        let changed =
-            self.with_eda_doc(|history, doc| history.try_redo(doc).map_err(|e| e.to_string()))?;
+        let changed = self.with_eda_doc(|synced, doc| {
+            synced.sync(eda_doc_authored_digest(doc));
+            let res = synced.tracked.try_redo(doc).map_err(|e| e.to_string());
+            synced.note_state(eda_doc_authored_digest(doc));
+            res
+        })?;
         if changed {
             self.eda_authoring.reset_session();
             self.mode_status = format!(
                 "EDA redo (undo={} redo={})",
-                self.document_undo.eda.undo_len(),
-                self.document_undo.eda.redo_len()
+                self.document_undo.eda.tracked.undo_len(),
+                self.document_undo.eda.tracked.redo_len()
             );
         }
         Ok(changed)
@@ -1971,7 +2452,7 @@ impl DesktopStudioApp {
 
     fn with_eda_doc<R>(
         &mut self,
-        f: impl FnOnce(&mut TrackedHistory<EdaDocumentState>, &mut EdaDocumentState) -> R,
+        f: impl FnOnce(&mut SyncedHistory<EdaDocumentState>, &mut EdaDocumentState) -> R,
     ) -> R {
         let mut doc = EdaDocumentState {
             interactive: std::mem::take(&mut self.workspace.interactive.eda),
@@ -1992,6 +2473,7 @@ impl DesktopStudioApp {
     /// Returns `Ok(true)` if authored Sim parameters changed, `Ok(false)` for a no-op
     /// (preserving redo), or `Err` on invalid input (leaving state and history untouched).
     pub fn sim_apply_undoable_edit(&mut self, edit: SimEdit) -> Result<bool, String> {
+        self.sync_sim_history();
         let label = edit.label();
         let next = stage_sim_edit(&self.workspace.interactive.sim, &edit)?;
         if sim_authored_eq(&self.workspace.interactive.sim, &next) {
@@ -2000,60 +2482,81 @@ impl DesktopStudioApp {
         let cmd = SimEditCommand::from_staged(edit, self.workspace.interactive.sim.clone(), next);
         self.document_undo
             .sim
+            .tracked
             .execute(&mut self.workspace.interactive.sim, Box::new(cmd))
             .map_err(|e| e.to_string())?;
+        let digest = self.sim_digest();
+        self.document_undo.sim.note_state(digest);
         self.mode_status = format!("Sim {label}");
         Ok(true)
     }
 
     pub fn sim_begin_undo_group(&mut self, label: impl Into<String>) -> Result<(), String> {
+        self.sync_sim_history();
         self.document_undo
             .sim
+            .tracked
             .begin_group(label)
             .map_err(|e| e.to_string())
     }
 
     pub fn sim_commit_undo_group(&mut self) -> Result<(), String> {
+        self.sync_sim_history();
         self.document_undo
             .sim
+            .tracked
             .commit_group()
             .map_err(|e| e.to_string())
     }
 
     pub fn sim_abort_undo_group(&mut self) -> Result<(), String> {
-        self.document_undo
+        self.sync_sim_history();
+        let res = self
+            .document_undo
             .sim
+            .tracked
             .abort_group(&mut self.workspace.interactive.sim)
-            .map_err(|e| e.to_string())
+            .map_err(|e| e.to_string());
+        let digest = self.sim_digest();
+        self.document_undo.sim.note_state(digest);
+        res
     }
 
     fn undo_sim_document(&mut self) -> Result<bool, String> {
+        self.sync_sim_history();
         let changed = self
             .document_undo
             .sim
+            .tracked
             .try_undo(&mut self.workspace.interactive.sim)
             .map_err(|e| e.to_string())?;
+        let digest = self.sim_digest();
+        self.document_undo.sim.note_state(digest);
         if changed {
             self.mode_status = format!(
                 "Sim undo (undo={} redo={})",
-                self.document_undo.sim.undo_len(),
-                self.document_undo.sim.redo_len()
+                self.document_undo.sim.tracked.undo_len(),
+                self.document_undo.sim.tracked.redo_len()
             );
         }
         Ok(changed)
     }
 
     fn redo_sim_document(&mut self) -> Result<bool, String> {
+        self.sync_sim_history();
         let changed = self
             .document_undo
             .sim
+            .tracked
             .try_redo(&mut self.workspace.interactive.sim)
             .map_err(|e| e.to_string())?;
+        let digest = self.sim_digest();
+        self.document_undo.sim.note_state(digest);
         if changed {
             self.mode_status = format!(
                 "Sim redo (undo={} redo={})",
-                self.document_undo.sim.undo_len(),
-                self.document_undo.sim.redo_len()
+                self.document_undo.sim.tracked.undo_len(),
+                self.document_undo.sim.tracked.redo_len()
             );
         }
         Ok(changed)
@@ -2072,6 +2575,7 @@ impl DesktopStudioApp {
         &mut self,
         edit: AudioPatternEdit,
     ) -> Result<bool, String> {
+        self.sync_audio_pattern_history();
         let label = edit.label();
         let before = AudioPatternSnapshot::from_state(&self.workspace.interactive.audio);
         let after = stage_audio_pattern_edit(&before, &edit)?;
@@ -2081,8 +2585,11 @@ impl DesktopStudioApp {
         let cmd = AudioPatternEditCommand::from_staged(edit, before, after);
         self.document_undo
             .audio_pattern
+            .tracked
             .execute(&mut self.workspace.interactive.audio, Box::new(cmd))
             .map_err(|e| e.to_string())?;
+        let digest = self.audio_pattern_digest();
+        self.document_undo.audio_pattern.note_state(digest);
         self.mode_status = format!("Audio pattern {label}");
         Ok(true)
     }
@@ -2091,53 +2598,71 @@ impl DesktopStudioApp {
         &mut self,
         label: impl Into<String>,
     ) -> Result<(), String> {
+        self.sync_audio_pattern_history();
         self.document_undo
             .audio_pattern
+            .tracked
             .begin_group(label)
             .map_err(|e| e.to_string())
     }
 
     pub fn audio_pattern_commit_undo_group(&mut self) -> Result<(), String> {
+        self.sync_audio_pattern_history();
         self.document_undo
             .audio_pattern
+            .tracked
             .commit_group()
             .map_err(|e| e.to_string())
     }
 
     pub fn audio_pattern_abort_undo_group(&mut self) -> Result<(), String> {
-        self.document_undo
+        self.sync_audio_pattern_history();
+        let res = self
+            .document_undo
             .audio_pattern
+            .tracked
             .abort_group(&mut self.workspace.interactive.audio)
-            .map_err(|e| e.to_string())
+            .map_err(|e| e.to_string());
+        let digest = self.audio_pattern_digest();
+        self.document_undo.audio_pattern.note_state(digest);
+        res
     }
 
     fn undo_audio_pattern_document(&mut self) -> Result<bool, String> {
+        self.sync_audio_pattern_history();
         let changed = self
             .document_undo
             .audio_pattern
+            .tracked
             .try_undo(&mut self.workspace.interactive.audio)
             .map_err(|e| e.to_string())?;
+        let digest = self.audio_pattern_digest();
+        self.document_undo.audio_pattern.note_state(digest);
         if changed {
             self.mode_status = format!(
                 "Audio pattern undo (undo={} redo={})",
-                self.document_undo.audio_pattern.undo_len(),
-                self.document_undo.audio_pattern.redo_len()
+                self.document_undo.audio_pattern.tracked.undo_len(),
+                self.document_undo.audio_pattern.tracked.redo_len()
             );
         }
         Ok(changed)
     }
 
     fn redo_audio_pattern_document(&mut self) -> Result<bool, String> {
+        self.sync_audio_pattern_history();
         let changed = self
             .document_undo
             .audio_pattern
+            .tracked
             .try_redo(&mut self.workspace.interactive.audio)
             .map_err(|e| e.to_string())?;
+        let digest = self.audio_pattern_digest();
+        self.document_undo.audio_pattern.note_state(digest);
         if changed {
             self.mode_status = format!(
                 "Audio pattern redo (undo={} redo={})",
-                self.document_undo.audio_pattern.undo_len(),
-                self.document_undo.audio_pattern.redo_len()
+                self.document_undo.audio_pattern.tracked.undo_len(),
+                self.document_undo.audio_pattern.tracked.redo_len()
             );
         }
         Ok(changed)

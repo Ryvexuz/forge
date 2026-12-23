@@ -2,6 +2,10 @@
 //! CAD, EDA, Sim, and Audio patterns, strict active-studio routing (never touching
 //! terrain), save-point / dirty tracking, and bounded history caps.
 
+use std::fs;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use desktop_studio::DesktopStudioApp;
 use desktop_studio::StudioDoc;
 use desktop_studio::cad_workspace::{
@@ -13,17 +17,45 @@ use desktop_studio::document_undo::{
     EdaEdit, EdaEditCommand, SimEdit, TrackedHistory, UndoDispatchOutcome,
 };
 use desktop_studio::eda_authoring::{BoardEdit, default_pads_for_component};
+use desktop_studio::eda_board_doc::EdaBoardDocument;
 use desktop_studio::studio_shell::{AudioMasterFx, StudioId};
 use eda_pcb::{
     FootprintPlacement, KeepoutZone, Layer, MountingHole, PinDirection, PinRef, RouterOptions,
     SchematicComponent, SchematicNet, SchematicPin,
 };
+use foundation::undo::UndoError;
 use live_link::level::LevelEntityKind;
 use parametric_cad::occt::{
     FLANGE_SKETCH_ID, FlangedBracketParams, build_flanged_bracket_commands,
 };
 use parametric_cad::settings::ParametricConfig;
 use parametric_cad::transaction::PartSession;
+
+struct TempTestDir(PathBuf);
+
+impl TempTestDir {
+    fn new(label: &str) -> Self {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "forge-w16e-undo-{label}-{}-{id}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp test dir");
+        Self(dir)
+    }
+
+    fn path(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+
+impl Drop for TempTestDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
 
 fn make_two_pin_comp(
     refdes: &str,
@@ -1437,6 +1469,41 @@ fn sub_editor_and_playtest_guards_protect_documents_and_terrain() {
     ))
     .expect("close Motor sub-tab");
     assert_eq!(app.active_undo_document(), Some(DocumentKind::Sim));
+
+    // Open Sim Suite panel -> Sim document undo & redo are blocked without touching Sim or terrain.
+    app.execute_mode_ui_action(desktop_studio::modes_ui::ModeUiAction::SimSuite(
+        desktop_studio::sim_suite_panel::SimSuiteAction::Toggle,
+    ))
+    .expect("open Sim Suite panel");
+    assert!(app.showing_sim_suite());
+    assert_eq!(app.studio_owns_document_undo(), Some(DocumentKind::Sim));
+    assert_eq!(app.active_undo_document(), None);
+    let suite_undo = app.dispatch_document_undo().unwrap();
+    assert_eq!(
+        suite_undo,
+        UndoDispatchOutcome::NothingToApply {
+            document: DocumentKind::Sim
+        }
+    );
+    assert!(suite_undo.is_handled());
+    let suite_redo = app.dispatch_document_redo().unwrap();
+    assert_eq!(
+        suite_redo,
+        UndoDispatchOutcome::NothingToApply {
+            document: DocumentKind::Sim
+        }
+    );
+    assert!(suite_redo.is_handled());
+    assert_eq!(app.workspace.interactive.sim.load_kn, 62.0);
+    assert_eq!(capture_terrain(&app), terrain_before);
+
+    // Close Sim Suite panel -> Sim document undo works again.
+    app.execute_mode_ui_action(desktop_studio::modes_ui::ModeUiAction::SimSuite(
+        desktop_studio::sim_suite_panel::SimSuiteAction::Toggle,
+    ))
+    .expect("close Sim Suite panel");
+    assert!(!app.showing_sim_suite());
+    assert_eq!(app.active_undo_document(), Some(DocumentKind::Sim));
     assert_eq!(
         app.dispatch_document_undo().unwrap(),
         UndoDispatchOutcome::Applied {
@@ -1464,4 +1531,531 @@ fn sub_editor_and_playtest_guards_protect_documents_and_terrain() {
     );
     assert_eq!(app.workspace.interactive.audio.bpm, 148.0);
     assert_eq!(capture_terrain(&app), terrain_before);
+}
+
+// ---------------------------------------------------------------------------
+// 8. Stale history protection: project load, eda_doc_open / set_eda_board_doc,
+//    and direct untracked edits never allow undo to clobber live content
+// ---------------------------------------------------------------------------
+
+#[test]
+fn project_load_drops_stale_history_and_never_restores_previous_document() {
+    let dir = TempTestDir::new("project-load");
+    let proj_path = dir.path().join("project_a.bssession");
+
+    // Author Project A across CAD panel, EDA (.bspcb2 + 16x10 grid), Sim, and Audio.
+    let mut author = DesktopStudioApp::new_cpu_preview();
+    author
+        .cad_apply_panel_edit(CadPanelEdit::SetFillet(0.022))
+        .unwrap();
+    author
+        .eda_apply_undoable_edit(EdaEdit::NewBoard {
+            name: "project_a_board".into(),
+            width_mm: 60.0,
+            height_mm: 40.0,
+        })
+        .unwrap();
+    author
+        .eda_apply_undoable_edit(EdaEdit::ToggleTrace { gx: 6, gy: 4 })
+        .unwrap();
+    author
+        .sim_apply_undoable_edit(SimEdit::SetLoad(37.5))
+        .unwrap();
+    author
+        .audio_pattern_apply_undoable_edit(AudioPatternEdit::SetBpm(136.0))
+        .unwrap();
+    author.save_project_as(&proj_path).expect("save Project A");
+
+    // Build a separate app session with active undo AND redo history in all four domains.
+    let mut app = DesktopStudioApp::new_cpu_preview();
+    app.cad_apply_panel_edit(CadPanelEdit::SetFillet(0.005))
+        .unwrap();
+    app.cad_apply_panel_edit(CadPanelEdit::SetFillet(0.009))
+        .unwrap();
+    assert!(app.undo_document(DocumentKind::Cad).unwrap());
+
+    app.eda_apply_undoable_edit(EdaEdit::NewBoard {
+        name: "stale_board".into(),
+        width_mm: 30.0,
+        height_mm: 20.0,
+    })
+    .unwrap();
+    app.eda_apply_undoable_edit(EdaEdit::ToggleTrace { gx: 4, gy: 4 })
+        .unwrap();
+    assert!(app.undo_document(DocumentKind::Eda).unwrap());
+
+    app.sim_apply_undoable_edit(SimEdit::SetLoad(72.0)).unwrap();
+    app.sim_apply_undoable_edit(SimEdit::SetLoad(84.0)).unwrap();
+    assert!(app.undo_document(DocumentKind::Sim).unwrap());
+
+    app.audio_pattern_apply_undoable_edit(AudioPatternEdit::SetBpm(158.0))
+        .unwrap();
+    app.audio_pattern_apply_undoable_edit(AudioPatternEdit::SetBpm(172.0))
+        .unwrap();
+    assert!(app.undo_document(DocumentKind::AudioPattern).unwrap());
+
+    for kind in DocumentKind::ALL {
+        assert!(app.can_undo_document(kind), "{kind:?} should have undo");
+        assert!(app.can_redo_document(kind), "{kind:?} should have redo");
+    }
+
+    // In-place project load (as used by F7 quick_load / load_session_from_path) replaces
+    // all four documents without notifying `document_undo`.
+    app.load_session_from_path(&proj_path)
+        .expect("load Project A into existing session");
+
+    // Stale history is immediately detected on status/dirty queries and dropped before undo/redo.
+    for kind in DocumentKind::ALL {
+        let status = app.document_undo_status(kind);
+        assert!(!status.can_undo, "{kind:?} stale undo must be hidden");
+        assert!(!status.can_redo, "{kind:?} stale redo must be hidden");
+        assert_eq!(status.undo_len, 0, "{kind:?}");
+        assert_eq!(status.redo_len, 0, "{kind:?}");
+        assert!(status.dirty, "{kind:?} save point must be unknown");
+        assert!(!app.can_undo_document(kind), "{kind:?}");
+        assert!(!app.can_redo_document(kind), "{kind:?}");
+
+        app.select_studio(kind.studio_id());
+        assert_eq!(
+            app.dispatch_document_undo().unwrap(),
+            UndoDispatchOutcome::NothingToApply { document: kind }
+        );
+        assert_eq!(
+            app.dispatch_document_redo().unwrap(),
+            UndoDispatchOutcome::NothingToApply { document: kind }
+        );
+    }
+
+    // Project A's authored documents remain completely intact (never clobbered by stale history).
+    assert!(close_to(
+        f64::from(app.workspace.interactive.cad.fillet_r_m),
+        0.022
+    ));
+    assert_eq!(
+        app.eda_board_doc().expect("Project A board").name,
+        "project_a_board"
+    );
+    assert!(app.workspace.interactive.eda.top_copper[4 * 16 + 6]);
+    assert!(!app.workspace.interactive.eda.top_copper[4 * 16 + 4]);
+    assert_eq!(app.workspace.interactive.sim.load_kn, 37.5);
+    assert_eq!(app.workspace.interactive.audio.bpm, 136.0);
+
+    // Clearing all document histories as a load baseline marks Project A clean with empty stacks.
+    app.clear_all_document_histories(true);
+    assert!(!app.any_document_is_dirty());
+
+    // Opening Project A into a clean app via `open_project` also never restores default state.
+    let mut reopened = DesktopStudioApp::new_cpu_preview();
+    reopened
+        .open_project(&proj_path)
+        .expect("open Project A on fresh app");
+    reopened.select_studio(StudioId::SimAnalysis);
+    assert_eq!(
+        reopened.dispatch_document_undo().unwrap(),
+        UndoDispatchOutcome::NothingToApply {
+            document: DocumentKind::Sim
+        }
+    );
+    assert_eq!(reopened.workspace.interactive.sim.load_kn, 37.5);
+
+    // Even if a caller calls `mark_all_documents_saved()` after replacing documents, stale
+    // history is dropped before marking saved so undo still cannot overwrite the loaded content.
+    reopened
+        .sim_apply_undoable_edit(SimEdit::SetLoad(99.0))
+        .unwrap();
+    reopened
+        .load_session_from_path(&proj_path)
+        .expect("reload Project A");
+    reopened.select_studio(StudioId::SimAnalysis);
+    reopened.mark_all_documents_saved();
+    assert!(!reopened.any_document_is_dirty());
+    assert!(!reopened.can_undo_document(DocumentKind::Sim));
+    assert_eq!(
+        reopened.dispatch_document_undo().unwrap(),
+        UndoDispatchOutcome::NothingToApply {
+            document: DocumentKind::Sim
+        }
+    );
+    assert_eq!(reopened.workspace.interactive.sim.load_kn, 37.5);
+}
+
+#[test]
+fn eda_doc_open_and_set_eda_board_doc_invalidate_stale_eda_history() {
+    let dir = TempTestDir::new("eda-replace");
+    let board_c_path = dir.path().join("board_c.bspcb2");
+
+    let board_c = EdaBoardDocument::new("board_c", 70.0, 45.0).expect("build board_c");
+    board_c
+        .save_new(&board_c_path)
+        .expect("save board_c.bspcb2");
+
+    let mut app = DesktopStudioApp::new_cpu_preview();
+    app.select_studio(StudioId::Eda);
+
+    // Create board A via tracked undo history and edit it.
+    app.eda_apply_undoable_edit(EdaEdit::NewBoard {
+        name: "board_a".into(),
+        width_mm: 50.0,
+        height_mm: 35.0,
+    })
+    .unwrap();
+    app.eda_apply_undoable_edit(EdaEdit::Board(BoardEdit::AddMountingHole(MountingHole {
+        x_mm: 10.0,
+        y_mm: 10.0,
+        drill_mm: 3.2,
+    })))
+    .unwrap();
+    app.mark_document_saved(DocumentKind::Eda);
+    assert!(app.can_undo_document(DocumentKind::Eda));
+    assert!(!app.document_is_dirty(DocumentKind::Eda));
+
+    // Replace board via `set_eda_board_doc` -> stale history must be dropped and dirty = true.
+    let board_b = EdaBoardDocument::new("board_b", 55.0, 38.0).expect("build board_b");
+    app.set_eda_board_doc(Some(board_b));
+    let status = app.document_undo_status(DocumentKind::Eda);
+    assert!(!status.can_undo);
+    assert!(!status.can_redo);
+    assert_eq!(status.undo_len, 0);
+    assert!(status.dirty);
+    assert_eq!(
+        app.dispatch_document_undo().unwrap(),
+        UndoDispatchOutcome::NothingToApply {
+            document: DocumentKind::Eda
+        }
+    );
+    assert_eq!(app.eda_board_doc().unwrap().name, "board_b");
+
+    // Make a tracked edit on board B so undo history is non-empty again, then open board C
+    // through `eda_doc_open`.
+    app.eda_apply_undoable_edit(EdaEdit::Board(BoardEdit::AddMountingHole(MountingHole {
+        x_mm: 12.0,
+        y_mm: 12.0,
+        drill_mm: 3.0,
+    })))
+    .unwrap();
+    assert!(app.can_undo_document(DocumentKind::Eda));
+
+    app.run_script_text(&format!("eda_doc_open {}\n", board_c_path.display()))
+        .expect("run eda_doc_open");
+    assert_eq!(app.eda_board_doc().unwrap().name, "board_c");
+    assert!(!app.can_undo_document(DocumentKind::Eda));
+    assert!(app.document_is_dirty(DocumentKind::Eda));
+    assert_eq!(
+        app.dispatch_document_undo().unwrap(),
+        UndoDispatchOutcome::NothingToApply {
+            document: DocumentKind::Eda
+        }
+    );
+    assert_eq!(app.eda_board_doc().unwrap().name, "board_c");
+
+    // Clearing the board via `set_eda_board_doc(None)` after tracked edits must not let undo
+    // resurrect the closed board.
+    app.eda_apply_undoable_edit(EdaEdit::Board(BoardEdit::AddMountingHole(MountingHole {
+        x_mm: 20.0,
+        y_mm: 20.0,
+        drill_mm: 3.2,
+    })))
+    .unwrap();
+    assert!(app.can_undo_document(DocumentKind::Eda));
+    app.set_eda_board_doc(None);
+    assert!(!app.can_undo_document(DocumentKind::Eda));
+    assert!(app.document_is_dirty(DocumentKind::Eda));
+    assert_eq!(
+        app.dispatch_document_undo().unwrap(),
+        UndoDispatchOutcome::NothingToApply {
+            document: DocumentKind::Eda
+        }
+    );
+    assert!(app.eda_board_doc().is_none());
+}
+
+#[test]
+fn direct_untracked_edit_drops_stale_history_and_preserves_direct_change() {
+    let mut app = DesktopStudioApp::new_cpu_preview();
+
+    // --- Sim direct untracked edit ---
+    app.select_studio(StudioId::SimAnalysis);
+    app.sim_apply_undoable_edit(SimEdit::SetLoad(40.0)).unwrap();
+    app.mark_document_saved(DocumentKind::Sim);
+    assert!(app.can_undo_document(DocumentKind::Sim));
+    assert!(!app.document_is_dirty(DocumentKind::Sim));
+
+    // Untracked direct mutation bypasses `document_undo`.
+    app.workspace.interactive.sim.load_kn = 91.0;
+    app.workspace.interactive.sim.solve_fem();
+    assert!(!app.can_undo_document(DocumentKind::Sim));
+    assert_eq!(app.document_undo_status(DocumentKind::Sim).undo_len, 0);
+    assert!(app.document_is_dirty(DocumentKind::Sim));
+    assert_eq!(
+        app.dispatch_document_undo().unwrap(),
+        UndoDispatchOutcome::NothingToApply {
+            document: DocumentKind::Sim
+        }
+    );
+    assert_eq!(app.workspace.interactive.sim.load_kn, 91.0);
+
+    // Subsequent tracked edit builds on the direct edit; undoing returns to 91.0 (not 40.0),
+    // and stays dirty because the save point is unknown.
+    app.sim_apply_undoable_edit(SimEdit::SetLoad(110.0))
+        .unwrap();
+    assert_eq!(
+        app.dispatch_document_undo().unwrap(),
+        UndoDispatchOutcome::Applied {
+            document: DocumentKind::Sim
+        }
+    );
+    assert_eq!(app.workspace.interactive.sim.load_kn, 91.0);
+    assert!(app.document_is_dirty(DocumentKind::Sim));
+
+    // Direct untracked edit while an undo group is open drops the stale group safely so
+    // abort/commit cannot clobber the direct edit.
+    app.sim_begin_undo_group("mid_group_direct").unwrap();
+    app.sim_apply_undoable_edit(SimEdit::SetLoad(120.0))
+        .unwrap();
+    app.workspace.interactive.sim.load_kn = 135.0;
+    app.workspace.interactive.sim.solve_fem();
+    assert!(app.sim_abort_undo_group().is_err());
+    assert_eq!(app.workspace.interactive.sim.load_kn, 135.0);
+
+    // --- Audio pattern direct untracked edit ---
+    app.select_studio(StudioId::Audio);
+    app.audio_pattern_apply_undoable_edit(AudioPatternEdit::SetBpm(132.0))
+        .unwrap();
+    app.workspace.interactive.audio.bpm = 166.0;
+    assert!(!app.can_undo_document(DocumentKind::AudioPattern));
+    assert!(app.document_is_dirty(DocumentKind::AudioPattern));
+    assert_eq!(
+        app.dispatch_document_undo().unwrap(),
+        UndoDispatchOutcome::NothingToApply {
+            document: DocumentKind::AudioPattern
+        }
+    );
+    assert_eq!(app.workspace.interactive.audio.bpm, 166.0);
+
+    // --- CAD panel direct untracked edit ---
+    app.select_studio(StudioId::Cad);
+    app.cad_apply_panel_edit(CadPanelEdit::SetFillet(0.020))
+        .unwrap();
+    app.workspace.interactive.cad.fillet_r_m = 0.029;
+    assert!(!app.can_undo_document(DocumentKind::Cad));
+    assert!(app.document_is_dirty(DocumentKind::Cad));
+    assert_eq!(
+        app.dispatch_document_undo().unwrap(),
+        UndoDispatchOutcome::NothingToApply {
+            document: DocumentKind::Cad
+        }
+    );
+    assert!(close_to(
+        f64::from(app.workspace.interactive.cad.fillet_r_m),
+        0.029
+    ));
+
+    // --- EDA grid direct untracked edit ---
+    app.select_studio(StudioId::Eda);
+    app.eda_apply_undoable_edit(EdaEdit::ToggleTrace { gx: 5, gy: 4 })
+        .unwrap();
+    let direct_idx = 4 * 16 + 7;
+    app.workspace.interactive.eda.top_copper[direct_idx] = true;
+    assert!(!app.can_undo_document(DocumentKind::Eda));
+    assert!(app.document_is_dirty(DocumentKind::Eda));
+    assert_eq!(
+        app.dispatch_document_undo().unwrap(),
+        UndoDispatchOutcome::NothingToApply {
+            document: DocumentKind::Eda
+        }
+    );
+    assert!(app.workspace.interactive.eda.top_copper[direct_idx]);
+    assert!(app.workspace.interactive.eda.top_copper[4 * 16 + 5]);
+}
+
+// ---------------------------------------------------------------------------
+// 9. Open undo groups: immediate dirty state, save during/after group,
+//    and refusing capacity changes while a group is open
+// ---------------------------------------------------------------------------
+
+#[test]
+fn open_undo_group_dirty_save_and_capacity_semantics() {
+    // --- Standalone TrackedHistory group dirty / save / capacity checks ---
+    let mut doc = EdaDocumentState::default();
+    let mut history = TrackedHistory::<EdaDocumentState>::new(8).unwrap();
+    assert!(!history.is_dirty());
+    assert!(!history.is_group_active());
+
+    // Opening an empty group keeps document clean until an edit executes.
+    history.begin_group("g1").unwrap();
+    assert!(history.is_group_active());
+    assert_eq!(history.open_group_len(), 0);
+    assert!(!history.is_dirty());
+
+    // First edit inside open group marks dirty IMMEDIATELY (before commit).
+    history
+        .execute(
+            &mut doc,
+            Box::new(EdaEditCommand::new(EdaEdit::ToggleTrace { gx: 4, gy: 4 })),
+        )
+        .unwrap();
+    assert!(history.is_dirty());
+    assert_eq!(history.open_group_len(), 1);
+    assert_eq!(history.undo_len(), 0);
+
+    // Changing capacity while a group is active is refused and preserves open group steps.
+    assert_eq!(history.set_capacity(4), Err(UndoError::GroupActive));
+    assert_eq!(history.capacity(), 8);
+    assert!(history.is_group_active());
+    assert_eq!(history.open_group_len(), 1);
+    assert!(history.is_dirty());
+
+    // Aborting rolls back edit 1 and restores cleanliness (save point was before the group).
+    history.abort_group(&mut doc).unwrap();
+    assert!(!history.is_group_active());
+    assert!(!history.is_dirty());
+    assert!(!doc.interactive.top_copper[4 * 16 + 4]);
+
+    // Case A: Save during an open group, then commit with no further edits -> stays clean!
+    history.begin_group("save_then_commit").unwrap();
+    history
+        .execute(
+            &mut doc,
+            Box::new(EdaEditCommand::new(EdaEdit::ToggleTrace { gx: 4, gy: 4 })),
+        )
+        .unwrap();
+    assert!(history.is_dirty());
+    history.mark_saved();
+    assert!(!history.is_dirty());
+    assert_eq!(history.saved_pos(), None);
+    history.commit_group().unwrap();
+    assert!(!history.is_group_active());
+    assert!(!history.is_dirty());
+    assert_eq!(history.saved_pos(), Some(1));
+    // Undoing the committed group makes it dirty; redoing returns to clean.
+    assert!(history.try_undo(&mut doc).unwrap());
+    assert!(history.is_dirty());
+    assert!(history.try_redo(&mut doc).unwrap());
+    assert!(!history.is_dirty());
+
+    // Case B: Save mid-group, then apply another edit in the same group -> dirty immediately,
+    // stays dirty after commit AND after undo (because undo skips past the mid-group save).
+    history.begin_group("save_mid_group").unwrap();
+    history
+        .execute(
+            &mut doc,
+            Box::new(EdaEditCommand::new(EdaEdit::ToggleTrace { gx: 5, gy: 4 })),
+        )
+        .unwrap();
+    assert!(history.is_dirty());
+    history.mark_saved();
+    assert!(!history.is_dirty());
+    history
+        .execute(
+            &mut doc,
+            Box::new(EdaEditCommand::new(EdaEdit::ToggleTrace { gx: 6, gy: 4 })),
+        )
+        .unwrap();
+    assert!(history.is_dirty());
+    history.commit_group().unwrap();
+    assert!(history.is_dirty());
+    assert!(history.try_undo(&mut doc).unwrap());
+    assert!(history.is_dirty());
+    // Saving after the group marks the current post-undo state clean.
+    history.mark_saved();
+    assert!(!history.is_dirty());
+
+    // Case C: Save during a group, then abort -> rolls back saved edit, so dirty = true!
+    history.begin_group("save_then_abort").unwrap();
+    history
+        .execute(
+            &mut doc,
+            Box::new(EdaEditCommand::new(EdaEdit::ToggleTrace { gx: 7, gy: 4 })),
+        )
+        .unwrap();
+    history.mark_saved();
+    assert!(!history.is_dirty());
+    history.abort_group(&mut doc).unwrap();
+    assert!(history.is_dirty());
+    assert!(!doc.interactive.top_copper[4 * 16 + 7]);
+
+    // Capacity change succeeds once no group is active.
+    history.set_capacity(4).unwrap();
+    assert_eq!(history.capacity(), 4);
+    assert!(history.is_dirty());
+}
+
+#[test]
+fn app_level_open_group_dirty_save_and_capacity_guards() {
+    let mut app = DesktopStudioApp::new_cpu_preview();
+    app.select_studio(StudioId::SimAnalysis);
+    let initial_load = app.workspace.interactive.sim.load_kn;
+    let initial_length = app.workspace.interactive.sim.length_m;
+    assert!(!app.document_is_dirty(DocumentKind::Sim));
+
+    // Begin group + edit -> dirty immediately before commit.
+    app.sim_begin_undo_group("beam_edit").unwrap();
+    assert!(!app.document_is_dirty(DocumentKind::Sim));
+    app.sim_apply_undoable_edit(SimEdit::SetLoad(52.0)).unwrap();
+    assert!(app.document_is_dirty(DocumentKind::Sim));
+    assert!(app.document_undo_status(DocumentKind::Sim).dirty);
+
+    // Capacity changes (single-doc and all-docs) are refused while group is active,
+    // without modifying ANY document's capacity or discarding open group steps.
+    assert!(
+        app.set_document_undo_capacity(DocumentKind::Sim, 6)
+            .is_err()
+    );
+    assert!(app.set_all_document_undo_capacities(6).is_err());
+    for kind in DocumentKind::ALL {
+        assert_eq!(
+            app.document_undo_status(kind).capacity,
+            DEFAULT_DOCUMENT_UNDO_CAPACITY
+        );
+    }
+
+    // Save during group, add a second step, commit -> still dirty and both steps survive commit.
+    app.mark_document_saved(DocumentKind::Sim);
+    assert!(!app.document_is_dirty(DocumentKind::Sim));
+    app.sim_apply_undoable_edit(SimEdit::SetLength(4.0))
+        .unwrap();
+    assert!(app.document_is_dirty(DocumentKind::Sim));
+    app.sim_commit_undo_group().unwrap();
+    assert!(app.document_is_dirty(DocumentKind::Sim));
+    assert_eq!(app.document_undo_status(DocumentKind::Sim).undo_len, 1);
+
+    // Single undo reverts BOTH grouped edits cleanly.
+    assert_eq!(
+        app.dispatch_document_undo().unwrap(),
+        UndoDispatchOutcome::Applied {
+            document: DocumentKind::Sim
+        }
+    );
+    assert_eq!(app.workspace.interactive.sim.load_kn, initial_load);
+    assert_eq!(app.workspace.interactive.sim.length_m, initial_length);
+    assert!(app.document_is_dirty(DocumentKind::Sim));
+
+    // Save after group + redo/undo round-trip.
+    app.mark_document_saved(DocumentKind::Sim);
+    assert!(!app.document_is_dirty(DocumentKind::Sim));
+
+    // After group is closed, capacity change succeeds across all four documents.
+    app.set_all_document_undo_capacities(6).unwrap();
+    for kind in DocumentKind::ALL {
+        assert_eq!(app.document_undo_status(kind).capacity, 6);
+    }
+
+    // Also verify CAD panel open group refuses CAD capacity changes atomically.
+    app.select_studio(StudioId::Cad);
+    app.cad_begin_panel_undo_group("cad_grp").unwrap();
+    app.cad_apply_panel_edit(CadPanelEdit::SetFillet(0.018))
+        .unwrap();
+    assert!(app.document_is_dirty(DocumentKind::Cad));
+    assert!(
+        app.set_document_undo_capacity(DocumentKind::Cad, 4)
+            .is_err()
+    );
+    assert_eq!(app.document_undo_status(DocumentKind::Cad).capacity, 6);
+    app.mark_document_saved(DocumentKind::Cad);
+    assert!(!app.document_is_dirty(DocumentKind::Cad));
+    app.cad_commit_panel_undo_group().unwrap();
+    assert!(!app.document_is_dirty(DocumentKind::Cad));
+    app.set_document_undo_capacity(DocumentKind::Cad, 4)
+        .unwrap();
+    assert_eq!(app.document_undo_status(DocumentKind::Cad).capacity, 4);
 }
