@@ -15,14 +15,16 @@ use mediaio::limits::DecodeLimits;
 
 const EXR_MAGIC: &[u8; 4] = &[0x76, 0x2F, 0x31, 0x01];
 
-/// Maximum equirectangular environment width accepted by default.
+/// Maximum equirectangular environment width accepted by default (standard 4K 2:1 panorama).
 pub const MAX_ENV_WIDTH: u32 = 4096;
-/// Maximum equirectangular environment height accepted by default.
+/// Maximum equirectangular environment height accepted by default (standard 4K 2:1 panorama).
 pub const MAX_ENV_HEIGHT: u32 = 2048;
-/// Maximum total pixels accepted by default (`2048 x 2048` / `4096 x 1024`, ~80 MiB with CDFs).
-pub const MAX_ENV_PIXELS: u64 = 4_194_304;
-/// Maximum encoded `.exr` byte size accepted by default (64 MiB).
-pub const MAX_ENV_FILE_BYTES: usize = 64 * 1024 * 1024;
+/// Maximum total pixels accepted by default (`4096 x 2048`, ~160 MiB with 2D CDFs;
+/// GPU upload additionally checks the active adapter's storage buffer budget).
+pub const MAX_ENV_PIXELS: u64 = (MAX_ENV_WIDTH as u64) * (MAX_ENV_HEIGHT as u64);
+/// Maximum encoded `.exr` file size and decoded channel buffer size accepted by default
+/// (128 MiB, covering up to a `4096 x 2048` f32 RGBA panorama).
+pub const MAX_ENV_FILE_BYTES: usize = 128 * 1024 * 1024;
 /// Maximum finite linear radiance kept per channel (matches IEEE-754 half max).
 pub const MAX_ENV_RADIANCE: f32 = 65_504.0;
 
@@ -83,41 +85,74 @@ impl CapturedEnvironment {
             "Invalid EXR environment: no layer with RGB or Y radiance channels found".to_string()
         })?;
 
-        let width = layer.width;
-        let height = layer.height;
-        check_env_dimensions(width, height, limits)?;
+        let dw = exr.display_window;
+        check_env_dimensions(dw.width, dw.height, limits)?;
+        check_env_dimensions(layer.width, layer.height, limits)?;
 
-        let expected = (width as usize)
-            .checked_mul(height as usize)
+        let layer_expected = (layer.width as usize)
+            .checked_mul(layer.height as usize)
             .ok_or_else(|| "EXR environment dimensions overflow pixel count".to_string())?;
+        let out_expected = (dw.width as usize)
+            .checked_mul(dw.height as usize)
+            .ok_or_else(|| "EXR environment display window overflows pixel count".to_string())?;
 
         let channels = resolve_radiance_channels(layer)?;
-        validate_channel_lengths(&channels, expected)?;
+        validate_channel_lengths(&channels, layer_expected)?;
 
-        let mut pixels = Vec::with_capacity(expected);
+        let data_x0 = i64::from(layer.data_position.0);
+        let data_y0 = i64::from(layer.data_position.1);
+        let data_x1 = data_x0 + i64::from(layer.width);
+        let data_y1 = data_y0 + i64::from(layer.height);
+        let disp_x0 = i64::from(dw.min_x);
+        let disp_y0 = i64::from(dw.min_y);
+        let disp_x1 = disp_x0 + i64::from(dw.width);
+        let disp_y1 = disp_y0 + i64::from(dw.height);
+
+        if data_x1 <= disp_x0 || data_x0 >= disp_x1 || data_y1 <= disp_y0 || data_y0 >= disp_y1 {
+            return Err(
+                "Invalid EXR environment: data window does not intersect display window".into(),
+            );
+        }
+
+        // Place decoded data-window samples at their true display-window coordinates so
+        // cropped or overscan EXRs keep accurate spherical directions (black outside data).
+        let mut pixels = vec![[0.0_f32, 0.0, 0.0, 1.0]; out_expected];
         let mut max_lum = 0.0_f32;
         let mut lum_sum = 0.0_f64;
 
-        for idx in 0..expected {
-            let rgb = match channels {
-                RadianceChannels::Rgb { r, g, b } => [
-                    decode_radiance_sample(r, idx, "R")?,
-                    decode_radiance_sample(g, idx, "G")?,
-                    decode_radiance_sample(b, idx, "B")?,
-                ],
-                RadianceChannels::Luma(y) => {
-                    let v = decode_radiance_sample(y, idx, "Y")?;
-                    [v, v, v]
+        let layer_w = layer.width as usize;
+        let disp_w = dw.width as usize;
+        for ly in 0..layer.height {
+            let out_y = data_y0 + i64::from(ly) - disp_y0;
+            let y_in = out_y >= 0 && out_y < i64::from(dw.height);
+            for lx in 0..layer.width {
+                let src_idx = (ly as usize) * layer_w + (lx as usize);
+                let rgb = match channels {
+                    RadianceChannels::Rgb { r, g, b } => [
+                        decode_radiance_sample(r, src_idx, "R")?,
+                        decode_radiance_sample(g, src_idx, "G")?,
+                        decode_radiance_sample(b, src_idx, "B")?,
+                    ],
+                    RadianceChannels::Luma(y) => {
+                        let v = decode_radiance_sample(y, src_idx, "Y")?;
+                        [v, v, v]
+                    }
+                };
+                let out_x = data_x0 + i64::from(lx) - disp_x0;
+                if y_in && out_x >= 0 && out_x < i64::from(dw.width) {
+                    let lum = 0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2];
+                    max_lum = max_lum.max(lum);
+                    lum_sum += f64::from(lum);
+                    let dst_idx = (out_y as usize) * disp_w + (out_x as usize);
+                    pixels[dst_idx] = [rgb[0], rgb[1], rgb[2], 1.0];
                 }
-            };
-            let lum = 0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2];
-            max_lum = max_lum.max(lum);
-            lum_sum += f64::from(lum);
-            pixels.push([rgb[0], rgb[1], rgb[2], 1.0]);
+            }
         }
 
-        let mean_luminance = if expected > 0 {
-            (lum_sum / expected as f64) as f32
+        let width = dw.width;
+        let height = dw.height;
+        let mean_luminance = if out_expected > 0 {
+            (lum_sum / out_expected as f64) as f32
         } else {
             0.0
         };
@@ -143,10 +178,29 @@ impl CapturedEnvironment {
 
     /// Reads and decodes an OpenEXR environment file using explicit `limits`.
     ///
-    /// Rejects non-regular files and checks file metadata before allocating; reads are
-    /// capped at `limits.max_bytes + 1` bytes so growing files cannot exhaust memory.
+    /// Rejects non-regular files (including named pipes/FIFOs) before opening, re-verifies
+    /// the opened descriptor, and caps reads at `limits.max_bytes + 1` bytes so growing
+    /// files cannot exhaust memory.
     pub fn from_exr_file_with_limits(path: &Path, limits: &DecodeLimits) -> Result<Self, String> {
-        let file = File::open(path)
+        let pre_meta = std::fs::metadata(path)
+            .map_err(|e| format!("Cannot open EXR environment '{}': {e}", path.display()))?;
+        if !pre_meta.is_file() {
+            return Err(format!(
+                "EXR environment '{}' is not a regular file",
+                path.display()
+            ));
+        }
+        let max_bytes_u64 = u64::try_from(limits.max_bytes).unwrap_or(u64::MAX);
+        if pre_meta.len() > max_bytes_u64 {
+            return Err(format!(
+                "EXR environment '{}' exceeds size limit: {} bytes (limit {} bytes)",
+                path.display(),
+                pre_meta.len(),
+                limits.max_bytes
+            ));
+        }
+
+        let file = open_exr_file_nonblocking(path)
             .map_err(|e| format!("Cannot open EXR environment '{}': {e}", path.display()))?;
         let meta = file.metadata().map_err(|e| {
             format!(
@@ -160,7 +214,6 @@ impl CapturedEnvironment {
                 path.display()
             ));
         }
-        let max_bytes_u64 = u64::try_from(limits.max_bytes).unwrap_or(u64::MAX);
         if meta.len() > max_bytes_u64 {
             return Err(format!(
                 "EXR environment '{}' exceeds size limit: {} bytes (limit {} bytes)",
@@ -203,6 +256,40 @@ impl CapturedEnvironment {
         let conditional = (self.hdri.conditional_cdf.len() as u64).div_ceil(4);
         let meta = 6_u64;
         (pixels + marginal + conditional + meta).saturating_mul(16)
+    }
+}
+
+fn open_exr_file_nonblocking(path: &Path) -> std::io::Result<File> {
+    #[cfg(all(
+        target_os = "linux",
+        any(
+            target_arch = "x86_64",
+            target_arch = "aarch64",
+            target_arch = "x86",
+            target_arch = "arm",
+            target_arch = "riscv64"
+        )
+    ))]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        const O_NONBLOCK: i32 = 0o4000;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(O_NONBLOCK)
+            .open(path)
+    }
+    #[cfg(not(all(
+        target_os = "linux",
+        any(
+            target_arch = "x86_64",
+            target_arch = "aarch64",
+            target_arch = "x86",
+            target_arch = "arm",
+            target_arch = "riscv64"
+        )
+    )))]
+    {
+        File::open(path)
     }
 }
 

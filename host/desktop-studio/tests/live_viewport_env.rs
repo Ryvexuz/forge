@@ -1,11 +1,11 @@
 //! Captured OpenEXR environment lighting and project material maps for the live path tracer.
 mod scratch;
 
-use adaptive_geom::{ClusterDag, SourceMesh};
+use adaptive_geom::{ClusterDag, DagScene, SourceMesh};
 use desktop_studio::dcc_lookdev::LookdevMaterial;
 use desktop_studio::live_viewport::LiveViewportEngine;
 use desktop_studio::live_viewport::captured_env::{
-    CapturedEnvironment, MAX_ENV_HEIGHT, MAX_ENV_WIDTH, default_env_limits,
+    CapturedEnvironment, MAX_ENV_HEIGHT, MAX_ENV_PIXELS, MAX_ENV_WIDTH, default_env_limits,
 };
 use desktop_studio::live_viewport::user_scene::{
     NormalMap, ScalarMap, USER_OBJECT_ID_BASE, UserMaterial, UserScene,
@@ -151,6 +151,23 @@ fn center_crop_mad(a: &[u8], b: &[u8], width: u32, height: u32) -> f64 {
     let x1 = (width * 3) / 4;
     let y0 = height / 4;
     let y1 = (height * 3) / 4;
+    let mut sum = 0.0_f64;
+    let mut count = 0_u64;
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let idx = ((y * width + x) * 4) as usize;
+            for c in 0..3 {
+                sum += (f64::from(a[idx + c]) - f64::from(b[idx + c])).abs();
+                count += 1;
+            }
+        }
+    }
+    sum / count.max(1) as f64
+}
+
+/// Mean absolute per-channel difference in `[0, 255]` over a sub-rectangle `[x0..x1, y0..y1)`.
+fn region_mad(a: &[u8], b: &[u8], width: u32, x0: u32, x1: u32, y0: u32, y1: u32) -> f64 {
+    assert_eq!(a.len(), b.len());
     let mut sum = 0.0_f64;
     let mut count = 0_u64;
     for y in y0..y1 {
@@ -824,4 +841,391 @@ fn bad_and_oversized_exr_files_fail_cleanly_without_panicking() {
     );
     assert!(!engine.has_captured_env());
     assert_eq!(engine.hdri, GpuHdriEnvMap::studio_softbox_dome(64, 32));
+}
+
+#[test]
+fn keep_edits_preserves_new_scene_material_without_overwriting_unedited_scalars() {
+    let mut engine = LiveViewportEngine::new(None).expect("live engine");
+    let env_exr = encode_rgb_f32_exr(
+        32,
+        16,
+        ExrCompression::Zip16,
+        ExrLayout::Scanlines,
+        |x, y| {
+            let band = if (x + y) % 4 == 0 { 6.0 } else { 0.4 };
+            [band, band, band]
+        },
+    );
+    engine
+        .load_captured_env_from_bytes("studio_bands.exr", &env_exr)
+        .unwrap();
+
+    let dag = gray_sphere_dag(1.0);
+    let cam = front_camera(2.9);
+
+    // 1. Start on default material (metallic 0.0, roughness 0.7), without inspector edits.
+    engine
+        .show_user_scene(UserScene::from_dag("Hero", &dag, 10_000).unwrap(), false)
+        .unwrap();
+    assert_eq!(engine.rt_scene.materials[0].metallic, 0.0);
+    assert!((engine.rt_scene.materials[0].roughness - 0.7).abs() < 1e-6);
+
+    // 2. Resync with keep_edits = true carrying a new material with metallic + roughness maps.
+    let metal_map = ScalarMap::new(8, 8, vec![1.0; 64]).unwrap();
+    let rough_map = ScalarMap::new(8, 8, vec![0.12; 64]).unwrap();
+    let gold_mapped = UserMaterial::default()
+        .with_base_color([0.95, 0.72, 0.14])
+        .with_metallic_map(metal_map)
+        .with_roughness_map(rough_map);
+
+    let mapped_scene = UserScene::from_dag("Hero", &dag, 10_000)
+        .unwrap()
+        .with_material(gold_mapped.clone())
+        .unwrap();
+    engine.show_user_scene(mapped_scene, true).unwrap();
+
+    let mat = &engine.rt_scene.materials[0];
+    assert_eq!(mat.base_color, [0.95, 0.72, 0.14]);
+    assert_eq!(mat.metallic, 1.0);
+    assert_eq!(mat.roughness, 1.0);
+    assert_ne!(mat.metallic_tex, INVALID_ID);
+    assert_ne!(mat.roughness_tex, INVALID_ID);
+    let kept_img = render_rgba8(&mut engine, &cam, 64, 64, 16);
+
+    // Compare against a fresh keep_edits = false load of the same mapped material.
+    let fresh_scene = UserScene::from_dag("Hero", &dag, 10_000)
+        .unwrap()
+        .with_material(gold_mapped)
+        .unwrap();
+    engine.show_user_scene(fresh_scene, false).unwrap();
+    let fresh_img = render_rgba8(&mut engine, &cam, 64, 64, 16);
+    assert_eq!(kept_img, fresh_img);
+
+    // 3. When the user *does* edit one field in the inspector (base_color), keep_edits = true
+    // preserves that edited field while keeping unedited fields from a newly supplied material.
+    engine
+        .show_user_scene(UserScene::from_dag("Hero", &dag, 10_000).unwrap(), false)
+        .unwrap();
+    engine.rt_scene.materials[0].base_color = [0.2, 0.8, 0.3];
+
+    let mapped_no_color = UserMaterial::default()
+        .with_metallic_map(ScalarMap::new(4, 4, vec![1.0; 16]).unwrap())
+        .with_roughness_map(ScalarMap::new(4, 4, vec![0.15; 16]).unwrap());
+    let resync_scene = UserScene::from_dag("Hero", &dag, 10_000)
+        .unwrap()
+        .with_material(mapped_no_color)
+        .unwrap();
+    engine.show_user_scene(resync_scene, true).unwrap();
+
+    let mat = &engine.rt_scene.materials[0];
+    assert_eq!(mat.base_color, [0.2, 0.8, 0.3]);
+    assert_eq!(mat.metallic, 1.0);
+    assert_eq!(mat.roughness, 1.0);
+    assert_ne!(mat.metallic_tex, INVALID_ID);
+    assert_ne!(mat.roughness_tex, INVALID_ID);
+}
+
+#[test]
+fn keep_edits_preserves_live_applied_material_maps_across_resync() {
+    let mut engine = LiveViewportEngine::new(None).expect("live engine");
+    let dag = gray_sphere_dag(1.0);
+    let cam = front_camera(2.9);
+
+    engine
+        .show_user_scene(UserScene::from_dag("Hero", &dag, 10_000).unwrap(), false)
+        .unwrap();
+
+    let normal_map = NormalMap::from_xyz(4, 4, &[[0.5, 0.0, 0.866]; 16]).unwrap();
+    let rough_map = ScalarMap::new(4, 4, vec![0.25; 16]).unwrap();
+    let metal_map = ScalarMap::new(4, 4, vec![0.8; 16]).unwrap();
+    let live_mat = UserMaterial::default()
+        .with_base_color([0.85, 0.55, 0.25])
+        .with_normal_map(normal_map, 1.2)
+        .with_roughness_map(rough_map)
+        .with_metallic_map(metal_map)
+        .with_coat(0.6, 0.1)
+        .with_uv_scale([2.5, 3.0]);
+
+    engine.set_user_material(None, live_mat.clone()).unwrap();
+    // Also apply a transform offset and an inspector IOR edit.
+    engine.scene_objects[0].transform.translation[0] += 0.35;
+    engine.rt_scene.materials[0].ior = 1.75;
+    engine.sync_object_transforms().unwrap();
+    let before_resync = render_rgba8(&mut engine, &cam, 64, 64, 8);
+
+    // Resync with a fresh UserScene that has no attached UserMaterial (matching sync_live_scene).
+    let resynced = UserScene::from_dag("Hero", &dag, 10_000).unwrap();
+    assert!(resynced.object_material(0).is_none());
+    engine.show_user_scene(resynced, true).unwrap();
+
+    assert_eq!(engine.user_material(USER_OBJECT_ID_BASE), Some(&live_mat));
+    let mat = &engine.rt_scene.materials[0];
+    assert_ne!(mat.normal_tex, INVALID_ID);
+    assert_ne!(mat.roughness_tex, INVALID_ID);
+    assert_ne!(mat.metallic_tex, INVALID_ID);
+    assert_eq!(mat.uv_scale, [2.5, 3.0]);
+    assert!((mat.coat_weight - 0.6).abs() < 1e-6);
+    assert!((mat.ior - 1.75).abs() < 1e-6);
+    assert!((engine.scene_objects[0].transform.translation[0] - 0.35).abs() < 1e-5);
+
+    let after_resync = render_rgba8(&mut engine, &cam, 64, 64, 8);
+    assert_eq!(before_resync, after_resync);
+}
+
+#[test]
+fn changing_one_objects_material_preserves_other_objects_inspector_edits() {
+    let mut engine = LiveViewportEngine::new(None).expect("live engine");
+    let mesh = SourceMesh::icosphere(2, 0.6);
+    let mut dag_scene = DagScene::new();
+    let mesh_id = dag_scene.add_mesh("ball", ClusterDag::build(&mesh));
+    dag_scene
+        .add_instance_trs(0, mesh_id, [-1.5, 0.0, 0.0], 0.0, 1.0, [1.0; 3])
+        .unwrap();
+    dag_scene
+        .add_instance_trs(1, mesh_id, [1.5, 0.0, 0.0], 0.0, 1.0, [1.0; 3])
+        .unwrap();
+
+    let user_scene = UserScene::from_instances("Pair", &dag_scene, 20_000).unwrap();
+    engine.show_user_scene(user_scene, false).unwrap();
+
+    let obj_a = USER_OBJECT_ID_BASE;
+    let obj_b = USER_OBJECT_ID_BASE + 1;
+
+    // Apply inspector scalar edits to object A across all 5 editable fields.
+    let edited_color = [0.15, 0.85, 0.25];
+    let edited_roughness = 0.22;
+    let edited_metallic = 0.75;
+    let edited_emission = [1.5, 0.4, 0.2];
+    let edited_ior = 1.85;
+    {
+        let mat_a = &mut engine.rt_scene.materials[0];
+        mat_a.base_color = edited_color;
+        mat_a.roughness = edited_roughness;
+        mat_a.metallic = edited_metallic;
+        mat_a.emission = edited_emission;
+        mat_a.ior = edited_ior;
+        engine.base_emissions[0] = edited_emission;
+    }
+
+    // Change object B's material via set_user_material(Some(obj_b), ...).
+    let normal_b = NormalMap::from_xyz(4, 4, &[[0.0, 0.6, 0.8]; 16]).unwrap();
+    let rough_b = ScalarMap::new(4, 4, vec![0.1; 16]).unwrap();
+    let mat_b = UserMaterial::default()
+        .with_base_color([0.9, 0.2, 0.2])
+        .with_normal_map(normal_b, 1.0)
+        .with_roughness_map(rough_b);
+    engine.set_user_material(Some(obj_b), mat_b).unwrap();
+
+    assert_ne!(engine.rt_scene.materials[1].normal_tex, INVALID_ID);
+    assert_ne!(engine.rt_scene.materials[1].roughness_tex, INVALID_ID);
+    assert_eq!(engine.rt_scene.materials[0].base_color, edited_color);
+    assert_eq!(engine.rt_scene.materials[0].roughness, edited_roughness);
+    assert_eq!(engine.rt_scene.materials[0].metallic, edited_metallic);
+    assert_eq!(engine.rt_scene.materials[0].emission, edited_emission);
+    assert_eq!(engine.rt_scene.materials[0].ior, edited_ior);
+    assert_eq!(engine.base_emissions[0], edited_emission);
+
+    // Clear object B's material via clear_user_material(Some(obj_b)): object A still keeps edits.
+    assert!(engine.clear_user_material(Some(obj_b)).unwrap());
+    assert_eq!(engine.rt_scene.materials[1].normal_tex, INVALID_ID);
+    assert_eq!(engine.rt_scene.materials[1].roughness_tex, INVALID_ID);
+    assert_eq!(engine.rt_scene.materials[0].base_color, edited_color);
+    assert_eq!(engine.rt_scene.materials[0].roughness, edited_roughness);
+    assert_eq!(engine.rt_scene.materials[0].metallic, edited_metallic);
+    assert_eq!(engine.rt_scene.materials[0].emission, edited_emission);
+    assert_eq!(engine.rt_scene.materials[0].ior, edited_ior);
+    assert_eq!(engine.base_emissions[0], edited_emission);
+    assert!(engine.user_material(obj_a).is_none());
+}
+
+#[test]
+fn split_coat_map_keeps_zero_coat_half_identical_to_uncoated_baseline() {
+    let mut engine = LiveViewportEngine::new(None).expect("live engine");
+    let spot = directional_spot_exr([0.1, 0.15, 0.98], [70.0, 70.0, 70.0], [0.06, 0.06, 0.06]);
+    engine
+        .load_captured_env_from_bytes("coat_spot.exr", &spot)
+        .unwrap();
+    engine.env.hdri_rotation_rad = 0.0;
+
+    let quad_dag = front_quad_dag();
+    let cam = front_camera(2.3);
+    let base_mat = UserMaterial::default()
+        .with_base_color([0.22, 0.06, 0.06])
+        .with_roughness(0.92)
+        .with_metallic(0.0);
+
+    // Baseline render: uncoated matte quad.
+    let uncoated_scene = UserScene::from_dag("Quad", &quad_dag, 100)
+        .unwrap()
+        .with_material(base_mat.clone())
+        .unwrap();
+    engine.show_user_scene(uncoated_scene, false).unwrap();
+    let uncoated_img = render_rgba8(&mut engine, &cam, 64, 64, 16);
+
+    // Split coat map: left half coat = 0.0, right half coat = 1.0.
+    let mut split_coat = Vec::with_capacity(8 * 8);
+    for _y in 0..8 {
+        for x in 0..8 {
+            split_coat.push(if x < 4 { 0.0 } else { 1.0 });
+        }
+    }
+    let coat_map = ScalarMap::new(8, 8, split_coat).unwrap();
+    let split_scene = UserScene::from_dag("Quad", &quad_dag, 100)
+        .unwrap()
+        .with_material(base_mat.with_coat_map(coat_map, 0.05))
+        .unwrap();
+    engine.show_user_scene(split_scene, false).unwrap();
+    let split_img = render_rgba8(&mut engine, &cam, 64, 64, 16);
+
+    // The zero-coat left half must match the uncoated baseline render.
+    let uncoated_left_mad = region_mad(&uncoated_img, &split_img, 64, 18, 28, 22, 42);
+    assert!(
+        uncoated_left_mad < 1.0,
+        "zero-coat half must match uncoated baseline render (mad={uncoated_left_mad:.3})"
+    );
+
+    // The coated right half must visibly differ from both the uncoated baseline and left half.
+    let coated_right_mad = region_mad(&uncoated_img, &split_img, 64, 36, 46, 22, 42);
+    assert!(
+        coated_right_mad > 8.0,
+        "coated half must visibly differ from uncoated baseline (mad={coated_right_mad:.2})"
+    );
+}
+
+#[test]
+fn exr_4k_limits_cropped_display_window_and_fifo_safety() {
+    // 1. Default limits are consistent and accept standard 4K (4096x2048) panoramas.
+    assert_eq!(
+        MAX_ENV_PIXELS,
+        u64::from(MAX_ENV_WIDTH) * u64::from(MAX_ENV_HEIGHT)
+    );
+    let panorama_4k = encode_rgb_f32_exr(
+        MAX_ENV_WIDTH,
+        MAX_ENV_HEIGHT,
+        ExrCompression::Rle,
+        ExrLayout::Scanlines,
+        |_, _| [1.0, 0.5, 0.25],
+    );
+    let env_4k = CapturedEnvironment::from_exr_bytes("studio_4k.exr", &panorama_4k).unwrap();
+    assert_eq!(
+        (env_4k.width, env_4k.height),
+        (MAX_ENV_WIDTH, MAX_ENV_HEIGHT)
+    );
+
+    // 2. Cropped EXR data window is placed at its display-window coordinates (black outside).
+    let cropped_w = 32_u32;
+    let cropped_h = 8_u32;
+    let cropped_n = (cropped_w * cropped_h) as usize;
+    let cropped_exr = encode_exr(&ExrImage {
+        display_window: ExrBounds {
+            min_x: 0,
+            min_y: 0,
+            width: 32,
+            height: 16,
+        },
+        layers: vec![ExrLayer {
+            name: None,
+            data_position: (0, 0),
+            width: cropped_w,
+            height: cropped_h,
+            compression: ExrCompression::Zip16,
+            layout: ExrLayout::Scanlines,
+            channels: vec![
+                ExrChannel {
+                    name: "R".into(),
+                    samples: ExrSamples::F32Bits(vec![4.0_f32.to_bits(); cropped_n]),
+                },
+                ExrChannel {
+                    name: "G".into(),
+                    samples: ExrSamples::F32Bits(vec![4.0_f32.to_bits(); cropped_n]),
+                },
+                ExrChannel {
+                    name: "B".into(),
+                    samples: ExrSamples::F32Bits(vec![4.0_f32.to_bits(); cropped_n]),
+                },
+            ],
+        }],
+    })
+    .unwrap();
+    let cropped_env = CapturedEnvironment::from_exr_bytes("cropped_sky.exr", &cropped_exr).unwrap();
+    assert_eq!((cropped_env.width, cropped_env.height), (32, 16));
+    assert_eq!(cropped_env.hdri.pixels[0], [4.0, 4.0, 4.0, 1.0]);
+    assert_eq!(cropped_env.hdri.pixels[12 * 32], [0.0, 0.0, 0.0, 1.0]);
+    assert!(
+        (cropped_env.mean_luminance - 2.0).abs() < 1e-3,
+        "cropped upper-half EXR should have half the radiance over full display window, got {}",
+        cropped_env.mean_luminance
+    );
+
+    // 3. Disjoint data window and oversized display window are cleanly rejected.
+    let disjoint_exr = encode_exr(&ExrImage {
+        display_window: ExrBounds {
+            min_x: 0,
+            min_y: 0,
+            width: 16,
+            height: 8,
+        },
+        layers: vec![ExrLayer {
+            name: None,
+            data_position: (32, 0),
+            width: 4,
+            height: 4,
+            compression: ExrCompression::None,
+            layout: ExrLayout::Scanlines,
+            channels: vec![ExrChannel {
+                name: "Y".into(),
+                samples: ExrSamples::F32Bits(vec![1.0_f32.to_bits(); 16]),
+            }],
+        }],
+    })
+    .unwrap();
+    let err = CapturedEnvironment::from_exr_bytes("disjoint.exr", &disjoint_exr).unwrap_err();
+    assert!(err.contains("intersect"), "{err}");
+
+    let tiny_limits = DecodeLimits {
+        max_width: 8,
+        max_height: 8,
+        max_pixels: 64,
+        ..default_env_limits()
+    };
+    let big_dw_exr = encode_exr(&ExrImage {
+        display_window: ExrBounds {
+            min_x: 0,
+            min_y: 0,
+            width: 32,
+            height: 16,
+        },
+        layers: vec![ExrLayer {
+            name: None,
+            data_position: (0, 0),
+            width: 4,
+            height: 4,
+            compression: ExrCompression::None,
+            layout: ExrLayout::Scanlines,
+            channels: vec![ExrChannel {
+                name: "Y".into(),
+                samples: ExrSamples::F32Bits(vec![1.0_f32.to_bits(); 16]),
+            }],
+        }],
+    })
+    .unwrap();
+    let err =
+        CapturedEnvironment::from_exr_bytes_with_limits("big_dw.exr", &big_dw_exr, &tiny_limits)
+            .unwrap_err();
+    assert!(err.contains("exceed"), "{err}");
+
+    // 4. On Unix, passing a named pipe (FIFO) fails immediately without hanging on open().
+    #[cfg(unix)]
+    {
+        let dir = scratch::create_dir(std::env::temp_dir(), "live-viewport-env-fifo");
+        let fifo_path = dir.join("pipe.exr");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo_path)
+            .status()
+            .expect("spawn mkfifo");
+        assert!(status.success(), "mkfifo failed");
+        let err = CapturedEnvironment::from_exr_file(&fifo_path).unwrap_err();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(err.contains("not a regular file"), "{err}");
+    }
 }

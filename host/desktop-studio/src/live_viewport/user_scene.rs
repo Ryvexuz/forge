@@ -265,8 +265,20 @@ pub struct UserMaterial {
     /// Scalar metallic in `[0.0, 1.0]`. Multiplies `metallic_map` when present.
     pub metallic: f32,
     /// Clearcoat weight in `[0.0, 1.0]`. Multiplies `coat_map` when present.
+    ///
+    /// Current path-tracer shader behavior: uniform non-metallic clearcoat uses the
+    /// dual-lobe `MAT_SKIN` BRDF (with `subsurface_weight = 0.0`, where the shader clamps
+    /// effective coat roughness to `[0.15, 0.95]`). Spatially varying `coat_map` and
+    /// metallic materials stay on `MAT_METALLIC_ROUGHNESS` and modulate per-texel
+    /// roughness toward `min(base_roughness, coat_roughness)` (so uncoated texels stay
+    /// uncoated, and coat adds no extra gloss where base roughness is already as smooth as
+    /// `coat_roughness`).
     pub coat_weight: f32,
     /// Clearcoat roughness in `[0.02, 1.0]`.
+    ///
+    /// Note: on uniform non-metallic clearcoat (`MAT_SKIN`), the path-tracer shader clamps
+    /// the second lobe's effective roughness to `[0.15, 0.95]`. Spatially varying coat
+    /// maps and metallic materials modulate roughness down to `0.02`.
     pub coat_roughness: f32,
     /// Tangent-space normal perturbation strength in `[0.0, 4.0]`.
     pub normal_strength: f32,
@@ -279,6 +291,9 @@ pub struct UserMaterial {
     /// Optional 2D linear metallic map.
     pub metallic_map: Option<ScalarMap>,
     /// Optional 2D linear clearcoat weight map.
+    ///
+    /// When spatially varying, stays on `MAT_METALLIC_ROUGHNESS` and modulates per-texel
+    /// roughness so texels with zero coat render identically to an uncoated surface.
     pub coat_map: Option<ScalarMap>,
     /// UV repeat scale for 2D material maps.
     pub uv_scale: [f32; 2],
@@ -1071,7 +1086,12 @@ fn compile_user_material(
         mat = mat.with_normal_tex(normal_id, normal_strength);
     }
 
-    if let Some(coat_map) = &um.coat_map {
+    let use_skin_dual_lobe = has_coat && !has_metallic && !coat_varies;
+
+    if !use_skin_dual_lobe
+        && has_coat
+        && let Some(coat_map) = &um.coat_map
+    {
         let (out_w, out_h) = match &um.roughness_map {
             Some(rm) => (coat_map.width.max(rm.width), coat_map.height.max(rm.height)),
             None => (coat_map.width, coat_map.height),
@@ -1096,7 +1116,7 @@ fn compile_user_material(
         mat.roughness_tex = rough_id;
     } else if let Some(rm) = &um.roughness_map {
         let mut texels = Vec::with_capacity(rm.values.len());
-        let fold_coat = has_coat && has_metallic;
+        let fold_coat = has_coat && !use_skin_dual_lobe;
         for &v in &rm.values {
             let mut r = if fold_coat {
                 (v * base_rough).clamp(0.02, 1.0)
@@ -1111,7 +1131,7 @@ fn compile_user_material(
         let rough_id = upload_linear_rgba32f(atlas, rm.width, rm.height, &texels, "roughness")?;
         mat.roughness = if fold_coat { 1.0 } else { base_rough };
         mat.roughness_tex = rough_id;
-    } else if has_coat && has_metallic {
+    } else if has_coat && !use_skin_dual_lobe {
         mat.roughness = (base_rough + (base_rough.min(coat_roughness) - base_rough) * coat_scalar)
             .clamp(0.02, 1.0);
     }
@@ -1132,17 +1152,14 @@ fn compile_user_material(
 
     mat.coat_weight = coat_mean.clamp(0.0, 1.0);
     mat.coat_roughness = coat_roughness;
-    if has_coat && !has_metallic {
-        // `platform/gpu` shaders evaluate `coat_weight` + `coat_roughness` in the dual-lobe
-        // `MAT_SKIN` BRDF. Setting `subsurface_weight = 0.0` disables SSS tinting while
-        // preserving `normal_tex`, `roughness_tex`, `albedo_tex`, and dual-lobe clearcoat.
+    if use_skin_dual_lobe {
+        // Uniform clearcoat on a non-metallic material uses the dual-lobe `MAT_SKIN` BRDF
+        // with `subsurface_weight = 0.0` (preserving `normal_tex`, `roughness_tex`, and
+        // `albedo_tex`). Spatially varying `coat_map` stays on `MAT_METALLIC_ROUGHNESS`
+        // with per-texel roughness modulation above so zero-coat texels stay uncoated.
         mat.material_type = MAT_SKIN;
         mat.subsurface_weight = 0.0;
-        mat.specular_lobe_mix = if coat_varies {
-            (coat_mean * 0.5).clamp(0.15, 0.55)
-        } else {
-            coat_mean.clamp(0.15, 0.90)
-        };
+        mat.specular_lobe_mix = coat_mean.clamp(0.15, 0.90);
     }
 
     Ok(mat)
