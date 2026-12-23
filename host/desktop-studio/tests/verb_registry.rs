@@ -61,6 +61,7 @@ const EXPECTED: &[&str] = &[
     "cad_edit",
     "cad_undo",
     "cad_redo",
+    "cad_part_export_step",
     "cad_close",
     "eda_route",
     "eda_layer",
@@ -417,6 +418,7 @@ fn permission_scopes() {
         ("media_bind", PermissionScope::MutateDocument),
         ("daw_undo", PermissionScope::MutateDocument),
         ("daw_redo", PermissionScope::MutateDocument),
+        ("cad_part_export_step", PermissionScope::WriteOutput),
         ("sim_live_case", PermissionScope::WriteOutput),
         ("sim_live_msh", PermissionScope::WriteOutput),
         ("viewport_mesh", PermissionScope::MutateDocument),
@@ -444,4 +446,36 @@ fn validation_rejects_duplicate_names_and_aliases() {
     shadow.aliases = &["query"];
     let error = validate_unique(&[first, shadow]).unwrap_err();
     assert!(error.contains("query"), "{error}");
+}
+
+#[test]
+fn open_part_step_is_a_single_create_only_file_verb() {
+    use verb_registry::ArgumentRole;
+    let name = "cad_part_export_step";
+    let step = find(name).unwrap();
+    assert_eq!(step.area, VerbArea::Cad);
+    assert_eq!(step.permission_scope, PermissionScope::WriteOutput);
+    assert_eq!(step.roles, [ArgumentRole::Destination]);
+    assert_eq!(step.usage, "cad_part_export_step <path>");
+    assert!(step.aliases.is_empty());
+    let discovery = help(Some(name)).unwrap();
+    for text in ["open CAD part", "new file", "OCCT", "write_output"] {
+        assert!(discovery.contains(text), "{discovery}");
+    }
+    assert!(
+        help(Some("cad"))
+            .unwrap()
+            .split_whitespace()
+            .any(|word| word.trim_end_matches(',') == name)
+    );
+    assert!(
+        help(Some("sim_live_case"))
+            .unwrap()
+            .contains("open Sim beam")
+    );
+    assert!(
+        help(Some("sim_live_msh"))
+            .unwrap()
+            .contains("supplied Gmsh")
+    );
 }
