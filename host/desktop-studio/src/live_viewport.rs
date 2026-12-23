@@ -14,8 +14,8 @@ mod wear_material;
 pub use wear_material::add_wear_material;
 
 use asset_db::{
-    AssetDb, AssetKind, AssetWatcher, DerivedCache, DerivedKey, ProvenanceRecord,
-    WatchChangeKind, sha256_hex,
+    AssetDb, AssetKind, AssetWatcher, DerivedCache, DerivedKey, ProvenanceRecord, WatchChangeKind,
+    sha256_hex,
 };
 use color::ocio::WorkingSpace;
 use color::ocio_lut::{LutDomain, SharedAcesDisplayContext};
@@ -28,9 +28,8 @@ use gpu::compute_rt::GpuPathTracer;
 use gpu::ray_query::{RayQueryInput, RayQueryInstance, RayQueryService};
 use gpu::rt_types::{
     GpuAddressMode, GpuHdriEnvMap, GpuLut3D, GpuRtMaterial, GpuRtTriangle, GpuTextureAtlas,
-    GpuTextureDesc, GpuTextureFilter, GpuTextureFormat, MAT_EMISSIVE,
-    RayTracingBackend, RtCamera, RtEnvironment, RtLutDomain, RtRenderOptions, RtRenderParams,
-    RtScene, RtToneMapMode,
+    GpuTextureDesc, GpuTextureFilter, GpuTextureFormat, MAT_EMISSIVE, RayTracingBackend, RtCamera,
+    RtEnvironment, RtLutDomain, RtRenderOptions, RtRenderParams, RtScene, RtToneMapMode,
 };
 
 const ACES_LUT_SOURCE_TAG: &[u8] = b"OCIO_BUILTIN_V5_ACES20_SDR_REC709_V1";
@@ -122,7 +121,10 @@ impl StudioAssetSync {
         let mut reloaded = Vec::new();
         let mut mirror = Vec::new();
         for ch in &change_set.changes {
-            if matches!(ch.change, WatchChangeKind::Created | WatchChangeKind::Modified) {
+            if matches!(
+                ch.change,
+                WatchChangeKind::Created | WatchChangeKind::Modified
+            ) {
                 let mut pmap = BTreeMap::new();
                 pmap.insert("uri".to_string(), ch.uri.clone());
                 let prov = ProvenanceRecord::new(
@@ -299,9 +301,8 @@ impl LiveViewportEngine {
         let t_cold0 = Instant::now();
         let gpu_ctx =
             gpu::shared_context().map_err(|e| format!("shared GpuContext init failed: {e}"))?;
-        let mut path_tracer =
-            GpuPathTracer::with_context(gpu_ctx.clone(), RayTracingBackend::Auto)
-                .map_err(|e| format!("GpuPathTracer init failed: {e}"))?;
+        let mut path_tracer = GpuPathTracer::with_context(gpu_ctx.clone(), RayTracingBackend::Auto)
+            .map_err(|e| format!("GpuPathTracer init failed: {e}"))?;
         let mut ray_query = RayQueryService::with_context(gpu_ctx, RayTracingBackend::Auto)
             .map_err(|e| format!("RayQueryService init failed: {e}"))?;
         let (aces_lut, aces_lut_cache_hit) = load_or_bake_aces_lut3d(derived_cache)?;
@@ -589,8 +590,8 @@ impl LiveViewportEngine {
             self.last_aces_enabled = inspector.lighting.aces_ocio_enabled;
         }
 
-        let low_res_nav = inspector.accum.is_navigating
-            || inspector.quality_mode == ViewportQualityMode::Preview;
+        let low_res_nav =
+            inspector.accum.is_navigating || inspector.quality_mode == ViewportQualityMode::Preview;
         let div = if low_res_nav {
             inspector.accum.interactive_scale_div.max(1)
         } else {
@@ -670,8 +671,7 @@ impl LiveViewportEngine {
 
         inspector.accum_dirty = false;
         inspector.accum.accumulated_spp = out.total_samples;
-        inspector.accum.converged =
-            !low_res_nav && out.total_samples >= inspector.accum.target_spp;
+        inspector.accum.converged = !low_res_nav && out.total_samples >= inspector.accum.target_spp;
         inspector.accum.is_navigating = false;
         inspector.accum.last_render_width = render_w;
         inspector.accum.last_render_height = render_h;
@@ -818,12 +818,16 @@ pub fn decode_ppm_rgba8(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
             out.extend_from_slice(&[scale(r.into())?, scale(g.into())?, scale(b.into())?, 255]);
         }
     } else if magic == "P3" {
-        let mut samples = std::str::from_utf8(&bytes[i..]).map_err(|e| e.to_string())?
+        let mut samples = std::str::from_utf8(&bytes[i..])
+            .map_err(|e| e.to_string())?
             .lines()
             .flat_map(|line| line.split('#').next().unwrap().split_ascii_whitespace());
         let mut next = || {
-            let value = samples.next().ok_or("P3 PPM pixel payload truncated")?
-                .parse::<u32>().map_err(|_| "invalid P3 PPM sample")?;
+            let value = samples
+                .next()
+                .ok_or("P3 PPM pixel payload truncated")?
+                .parse::<u32>()
+                .map_err(|_| "invalid P3 PPM sample")?;
             scale(value)
         };
         for _ in 0..len / 4 {
@@ -911,7 +915,8 @@ fn build_studio_showcase_scene() -> Result<ShowcaseSceneInit, String> {
     let gold_mat = GpuRtMaterial::metallic_roughness([0.96, 0.77, 0.35], 1.0, 0.16);
     let glass_mat = GpuRtMaterial::dielectric([0.96, 0.99, 1.0], 1.5);
     let skin_mat = GpuRtMaterial::skin([0.82, 0.61, 0.50], 0.38, 0.55, [1.0, 0.38, 0.22]);
-    let cloth_mat = GpuRtMaterial::cloth([0.22, 0.38, 0.68], 0.62, [0.85, 0.90, 1.0], 0.32, 0.25, 0.0);
+    let cloth_mat =
+        GpuRtMaterial::cloth([0.22, 0.38, 0.68], 0.62, [0.85, 0.90, 1.0], 0.32, 0.25, 0.0);
     let pedestal_mat = GpuRtMaterial::metallic_roughness([0.26, 0.29, 0.34], 0.12, 0.42);
     let light_mat = GpuRtMaterial::emissive([18.0, 16.5, 14.2]);
 
@@ -965,15 +970,7 @@ fn build_studio_showcase_scene() -> Result<ShowcaseSceneInit, String> {
             0.50,
             (16, 24),
         ),
-        make_sphere_object(
-            4,
-            "SkinBust",
-            3,
-            m_skin,
-            [0.0, 1.05, -0.55],
-            0.45,
-            (16, 24),
-        ),
+        make_sphere_object(4, "SkinBust", 3, m_skin, [0.0, 1.05, -0.55], 0.45, (16, 24)),
         make_box_object(
             5,
             "ClothBanner",
@@ -1022,7 +1019,14 @@ fn make_quad_object(
 ) -> LiveSceneObject {
     let mut tmp = RtScene::new();
     tmp.add_quad(quad[0], quad[1], quad[2], quad[3], material_id);
-    build_live_object(id, name, mesh_id, material_id, [0.0, 0.0, 0.0], tmp.triangles)
+    build_live_object(
+        id,
+        name,
+        mesh_id,
+        material_id,
+        [0.0, 0.0, 0.0],
+        tmp.triangles,
+    )
 }
 
 fn make_box_object(
@@ -1052,7 +1056,13 @@ fn make_sphere_object(
     stacks_slices: (u32, u32),
 ) -> LiveSceneObject {
     let mut tmp = RtScene::new();
-    tmp.add_uv_sphere([0.0, 0.0, 0.0], radius, stacks_slices.0, stacks_slices.1, material_id);
+    tmp.add_uv_sphere(
+        [0.0, 0.0, 0.0],
+        radius,
+        stacks_slices.0,
+        stacks_slices.1,
+        material_id,
+    );
     build_live_object(id, name, mesh_id, material_id, center, tmp.triangles)
 }
 
@@ -1120,7 +1130,11 @@ pub(super) fn freeze_scene(
         rebuild_world_triangles(objects, &mut frozen)?;
     }
     if inspector.material_dirty {
-        apply_light_scale(&mut frozen, base_emissions, inspector.lighting.light_intensity);
+        apply_light_scale(
+            &mut frozen,
+            base_emissions,
+            inspector.lighting.light_intensity,
+        );
     }
     Ok(frozen)
 }
@@ -1145,8 +1159,21 @@ fn rebuild_world_triangles(
             let t2 = xform_vec_norm(m, tri.t2);
             // The builder also invalidates area-light geometry and triangle IDs on a refit.
             rt_scene.add_triangle_full(
-                p0, p1, p2, n0, n1, n2, t0, t1, t2, tri.tangent_sign,
-                tri.uv0, tri.uv1, tri.uv2, tri.flags, mat_id,
+                p0,
+                p1,
+                p2,
+                n0,
+                n1,
+                n2,
+                t0,
+                t1,
+                t2,
+                tri.tangent_sign,
+                tri.uv0,
+                tri.uv1,
+                tri.uv2,
+                tri.flags,
+                mat_id,
             );
         }
     }
