@@ -774,7 +774,7 @@ impl DesktopStudioApp {
                     plan.name, plan.step_count, plan.wave_count
                 );
                 Ok(format!(
-                    "name={};steps={};waves={};max_parallelism={};produced={};studios={studios};order={};plan_sha256={}",
+                    "name={};steps={};waves={};max_parallelism={};produced={};studios={studios};order={};plan_sha256={};evidence=plan;ran=0",
                     clean(&plan.name),
                     plan.step_count,
                     plan.wave_count,
@@ -828,6 +828,7 @@ impl DesktopStudioApp {
         let cached = journal.count(StepStatus::Cached);
         let failed = journal.count(StepStatus::Failed);
         let skipped = journal.count(StepStatus::Skipped);
+        let evidence = self.cached_evidence(&manifest, &journal);
         let outcome = journal.outcome();
         if outcome != RunOutcome::Succeeded {
             let reason = journal
@@ -839,17 +840,55 @@ impl DesktopStudioApp {
                     |r| format!("step '{}' failed: {}", r.id, r.summary),
                 );
             return Err(format!(
-                "workflow '{}': {reason} ({ran} ran, {cached} cached, {skipped} skipped)",
+                "workflow '{}': {reason} ({ran} ran, {cached} cached, {skipped} skipped) {evidence}",
                 manifest.name
             ));
         }
-        self.mode_status = format!("Workflow '{}': {ran} ran, {cached} cached", manifest.name);
+        self.mode_status = format!(
+            "Workflow '{}': {ran} ran, {cached} journal hits (no files verified on hits)",
+            manifest.name
+        );
         Ok(format!(
-            "name={};steps={};ran={ran};cached={cached};failed={failed};skipped={skipped};manifest_sha256={}",
+            "name={};steps={};ran={ran};cached={cached};failed={failed};skipped={skipped};manifest_sha256={};{evidence}",
             clean(&manifest.name),
             journal.steps.len(),
             journal.manifest_sha256
         ))
+    }
+
+    /// Hits copy summaries and digests. Compare declared URIs with the live DB at the
+    /// end of this run, including records that already existed or came from other steps.
+    /// These payloads say nothing about files on disk. Journal artifact keys are logical
+    /// identifiers, so never open them as paths or replay a cached action here.
+    fn cached_evidence(&self, manifest: &WorkflowManifest, journal: &WorkflowRunJournal) -> String {
+        let db = &self.workspace.context.doc.db;
+        let mut digests = 0;
+        let mut uris = 0;
+        let mut present = 0;
+        let mut matching = 0;
+        for step in &manifest.steps {
+            let Some(hit) = journal
+                .step(&step.id)
+                .filter(|r| r.status == StepStatus::Cached)
+            else {
+                continue;
+            };
+            digests += hit.artifacts.len();
+            uris += step.produces.len();
+            for uri in &step.produces {
+                if let Some(asset) = db.get_by_uri(uri) {
+                    present += 1;
+                    if let Some(expected) = hit.artifacts.get(&artifact_path_for_uri(uri))
+                        && *expected == sha256_hex(&asset.payload)
+                    {
+                        matching += 1;
+                    }
+                }
+            }
+        }
+        format!(
+            "cached_digests={digests};cached_uris={uris};cached_db_present={present};cached_db_matches={matching};cached_effects_restored=0;cached_files_verified=0"
+        )
     }
 
     /// Executes one workflow step through the script interpreter and records

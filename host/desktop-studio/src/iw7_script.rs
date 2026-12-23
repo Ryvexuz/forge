@@ -516,7 +516,9 @@ impl DesktopStudioApp {
     }
 
     /// Expands the schedule's parameter matrix into waves and runs every
-    /// planned step through the script interpreter, wave by wave.
+    /// planned step sequentially through the script interpreter, wave by wave. The verified
+    /// count covers policy checks immediately after each step. An existing file can pass a
+    /// check and a subsequent step can still replace it.
     ///
     /// The plan is refused before any step runs when a template step calls a
     /// `workflow_*` verb. After each step every URI it declares in `produces`
@@ -596,14 +598,20 @@ impl DesktopStudioApp {
                 ran += 1;
             }
         }
+        let planned_width = plan
+            .waves
+            .iter()
+            .map(|wave| wave.steps.len())
+            .max()
+            .unwrap_or(0);
         self.mode_status = format!(
-            "Schedule '{}': {} cases, {ran} steps in {} waves",
+            "Schedule '{}': {} cases, {ran} sequential steps in {} planned waves",
             schedule.name,
             plan.cases.len(),
             plan.waves.len()
         );
         Ok(format!(
-            "name={};cases={};waves={};steps={};ran={ran};verified={verified};artifact_bytes={artifact_bytes};plan=schedules/{plan_name};schedule_sha256={}",
+            "name={};cases={};waves={};steps={};ran={ran};verified={verified};artifact_bytes={artifact_bytes};plan=schedules/{plan_name};schedule_sha256={};execution=sequential;planned_width={planned_width};verification=after_each_step",
             clean(&schedule.name),
             plan.cases.len(),
             plan.waves.len(),
@@ -646,12 +654,17 @@ impl DesktopStudioApp {
             .map(|(studio, n)| format!("{studio}:{n}"))
             .collect::<Vec<_>>()
             .join("|");
+        let evidence = if report.has_journal {
+            "journal"
+        } else {
+            "plan"
+        };
         self.mode_status = format!(
-            "Workflow report '{}': {} steps, {}",
+            "Workflow report '{}': {} steps, {} ({evidence})",
             report.workflow_name, report.step_count, report.outcome
         );
         Ok(format!(
-            "json={};md={};dot={};name={};steps={};waves={};outcome={};journal={};critical_path={};studios={studios};json_sha256={}",
+            "json={};md={};dot={};name={};steps={};waves={};outcome={};journal={};critical_path={};studios={studios};json_sha256={};evidence={evidence};workflow_files_verified=0",
             files[0].0,
             files[1].0,
             files[2].0,
