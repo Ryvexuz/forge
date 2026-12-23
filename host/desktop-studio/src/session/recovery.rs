@@ -258,6 +258,40 @@ mod tests {
     }
 
     #[test]
+    fn previous_accepts_a_live_draft_with_model_cad_stage_and_editable_media() {
+        let dir = crate::scratch::create_dir(std::env::temp_dir(), "recovery-draft-candidate");
+        let mut recovery = Recovery::new(&dir.join("draft.bssession"));
+        let mut app = DesktopStudioApp::new_cpu_preview();
+        app.workspace.interactive.cad.fillet_r_m = 0.011;
+        app.workspace.interactive.dcc.scrub_step_sec = 0.125;
+        assert!(app.workspace.interactive.media.split_selected_at_playhead());
+        app.select_studio(StudioId::Dcc);
+        app.run_script_text(
+            "model_new\nmodel_set floors 3\ngraph_new\ngraph_add image.solid 0 0 0.25",
+        )
+        .unwrap();
+        recovery.checkpoint(&app).unwrap();
+        let candidate = recovery.previous().expect("valid draft not recommended");
+        assert_eq!(Some(candidate.as_path()), recovery.path());
+        let mut cold = DesktopStudioApp::new_cpu_preview();
+        let data = cold.load_session_from_path(&candidate).unwrap();
+        assert!(data.model.is_some() && data.graph_draft.is_some());
+        for key in [
+            crate::project_docs::cad_part::DOC_KEY,
+            crate::project_docs::dcc_stage::DOC_KEY,
+            crate::project_docs::media_ws::DOC_KEY,
+        ] {
+            assert!(data.studio_doc(key).is_some(), "{key}");
+        }
+        assert_eq!(cold.workspace.interactive.dcc.scrub_step_sec, 0.125);
+        assert_eq!(
+            cold.workspace.interactive.media.clips.len(),
+            app.workspace.interactive.media.clips.len()
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn opening_an_untouched_paint_project_never_inserts_the_demo_stroke() {
         let dir = crate::scratch::create_dir(
             foundation::native::resolve_scratch_dir(None),
