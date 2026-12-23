@@ -329,10 +329,27 @@ fn legacy_and_level(root: &Path) {
                 .starts_with(&format!("BSSESSION {version}\n"))
         );
         let data = app.load_session_from_path(&path).unwrap();
+        let captured = app.capture_project().unwrap();
         if version == 1 {
+            // A v1 settings file has no typed documents. Its non-default
+            // legacy song and elevation become typed records on project save.
             assert_eq!(app.workspace.interactive.audio.bpm, 152.);
+            assert_eq!(app.workspace.interactive.geo.elevation_scale, 18.);
+            compare(&data, &app.capture_session());
+            assert_eq!(
+                captured.studio_docs().map(|(k, _)| k).collect::<Vec<_>>(),
+                ["audio_daw", "geo_scene"]
+            );
+            let next = root.join("upgraded.bssession");
+            app.save_project_as(&next).unwrap();
+            let mut cold = App::new_cpu_preview();
+            compare(&captured, &cold.load_session_from_path(&next).unwrap());
+            compare(&captured, &cold.capture_project().unwrap());
+            assert_eq!(cold.workspace.interactive.audio.bpm, 152.);
+            assert_eq!(cold.workspace.interactive.geo.elevation_scale, 18.);
+        } else {
+            compare(&data, &captured);
         }
-        compare(&data, &app.capture_project().unwrap());
     }
     let mut app = App::new_cpu_preview();
     app.place_entity_at_norm(0.5, 0.5, live_link::level::LevelEntityKind::Crystal)
