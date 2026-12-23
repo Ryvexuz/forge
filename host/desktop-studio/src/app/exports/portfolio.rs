@@ -26,7 +26,7 @@ pub fn export_deliverables_bundle_with_session(
         ..Default::default()
     })?;
 
-    // Only the GLB and movie producers require paths. Keep those private
+    // Use the same image, GLB and movie paths as direct exports. Keep them private
     // until all twelve results have been generated and checked.
     let scratch = StagingDir::create(StagingDir::path_beside(
         &std::env::temp_dir().join("bundle"),
@@ -43,11 +43,11 @@ pub fn export_deliverables_bundle_with_session(
         app.workspace.interactive.paint.begin_stroke();
         app.workspace.interactive.paint.paint_dab(0.58, 0.52);
     }
-    let png_bytes = app
-        .workspace
-        .interactive
-        .paint
-        .export_png_and_publish(&mut app.workspace.context.doc.db)?;
+    // Let the normal image exporter composite an active layer document first.
+    // The GLB below must embed the same paint pixels as this standalone PNG.
+    let png_path = scratch.file("hero_albedo.png");
+    let (_, png_len) = app.export_image_png_to_path(&png_path)?;
+    let png_bytes = read_output(&png_path, png_len)?;
 
     // 4.3 DCC: stylized hero character rig binary glTF 2.0 with embedded painted albedo
     app.select_studio(StudioId::Dcc);
@@ -162,7 +162,7 @@ pub fn export_deliverables_bundle_with_session(
         app.workspace.context.core_copies
     );
     report.push_str(&format!(
-        "\n12-file sample bundle from {source}. PNG uses the paint canvas. GLB embeds it on a generated hero. \
+        "\n12-file sample bundle from {source}. PNG uses the paint canvas with any active image layers composited. GLB embeds it on a generated hero. \
          STEP, STL and NC use CAD preset {part_id}. WAV uses the four-beat pattern at {bpm} BPM. \
          EDL uses the clip list. MP4 records a 30-frame viewport preview with pattern audio. \
          Gerber and drill use the grid board. SVG and BSLEVEL use Geo preset {}. \
