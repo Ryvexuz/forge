@@ -39,6 +39,9 @@ impl DesktopStudioApp {
         if self.mix.as_ref().is_some_and(|mix| mix.dirty()) {
             editors.push("Audio mix");
         }
+        if self.has_pending_recording() {
+            editors.push("DAW recording");
+        }
         if self.cut_editor.as_ref().is_some_and(|cut| cut.dirty()) {
             editors.push("Media cut");
         }
