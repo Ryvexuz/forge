@@ -23,7 +23,7 @@ use raster::tile::{TILE_PIXEL_COUNT, TILE_SIZE, Tile, TileStore};
 
 use crate::DesktopStudioApp;
 use crate::studio_shell::image_doc::srgb_u8_to_linear;
-use crate::studio_shell::{ImageDocError, ImageDocument, ImageLayer};
+use crate::studio_shell::{ImageDocError, ImageDocument, ImageLayer, TexturePaintCanvas};
 
 const PNG_SIG: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
 const JPEG_SOI: &[u8; 2] = &[0xFF, 0xD8];
@@ -33,10 +33,26 @@ const TIFF_TAG_ORIENTATION: u16 = 0x0112;
 const TIFF_TYPE_SHORT: u16 = 3;
 const DEFAULT_LAYER_NAME: &str = "Imported Image";
 
+/// Maximum side dimension allowed by `project_docs/image_doc.rs` (`BSIMG 1`).
+pub const MAX_SAVEABLE_DIM: u32 = 4096;
+/// Maximum layer count allowed by `project_docs/image_doc.rs` (`BSIMG 1`).
+pub const MAX_SAVEABLE_LAYERS: usize = 64;
+/// Maximum total non-empty pixel tiles across all layers allowed by `project_docs/image_doc.rs`.
+pub const MAX_SAVEABLE_TOTAL_PIXEL_TILES: usize = 256;
+const MAX_SAVEABLE_LAYER_NAME_BYTES: usize = 1024;
+
 /// Returns the existing workspace default decode limits (`DecodeLimits::standard_4k`).
 #[must_use]
 pub const fn default_decode_limits() -> DecodeLimits {
     DecodeLimits::standard_4k()
+}
+
+fn effective_import_limits(limits: &DecodeLimits) -> DecodeLimits {
+    DecodeLimits {
+        max_width: limits.max_width.min(MAX_SAVEABLE_DIM),
+        max_height: limits.max_height.min(MAX_SAVEABLE_DIM),
+        ..*limits
+    }
 }
 
 /// Supported picture formats for Image Studio import.
@@ -295,8 +311,13 @@ pub struct ImportedLayer {
     pub orientation: ExifOrientation,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct ImportUndoEntry {
+    doc_id: u64,
+    doc_width: u32,
+    doc_height: u32,
+    layer_id: u64,
+    layer_name: String,
     layer_index: usize,
     previous_active_layer: usize,
 }
@@ -418,6 +439,36 @@ fn parse_png_exif_orientation(bytes: &[u8]) -> Option<ExifOrientation> {
     None
 }
 
+fn parse_png_trns_chunk(bytes: &[u8]) -> Option<&[u8]> {
+    if !bytes.starts_with(PNG_SIG) {
+        return None;
+    }
+    let mut offset = PNG_SIG.len();
+    while offset.checked_add(12)? <= bytes.len() {
+        let len = u32::from_be_bytes([
+            bytes[offset],
+            bytes[offset + 1],
+            bytes[offset + 2],
+            bytes[offset + 3],
+        ]) as usize;
+        let chunk_type = &bytes[offset + 4..offset + 8];
+        let data_start = offset.checked_add(8)?;
+        let data_end = data_start.checked_add(len)?;
+        let next = data_end.checked_add(4)?;
+        if next > bytes.len() {
+            return None;
+        }
+        if chunk_type == b"tRNS" {
+            return Some(&bytes[data_start..data_end]);
+        }
+        if chunk_type == b"IDAT" || chunk_type == b"IEND" {
+            return None;
+        }
+        offset = next;
+    }
+    None
+}
+
 fn parse_tiff_orientation(tiff: &[u8]) -> Option<ExifOrientation> {
     let bo = tiff.get(0..2)?;
     let little_endian = match bo {
@@ -528,6 +579,9 @@ pub fn decode_picture_file(
 
 /// Decodes `bytes` and appends the picture as a new layer on top of `doc`,
 /// recording an undo entry in `history`.
+///
+/// Enforces project-save dimension, layer-count, name-length, and total tile
+/// limits before mutating `doc` or `history`.
 pub fn import_picture_bytes_as_layer(
     doc: &mut ImageDocument,
     history: &mut ImportHistory,
@@ -535,38 +589,64 @@ pub fn import_picture_bytes_as_layer(
     bytes: &[u8],
     limits: &DecodeLimits,
 ) -> Result<ImportedLayer, ImageImportError> {
-    let picture = decode_picture_bytes(bytes, limits)?;
+    let import_limits = effective_import_limits(limits);
+    let picture = decode_picture_bytes(bytes, &import_limits)?;
     push_decoded_layer(doc, history, name, picture, 0)
 }
 
 /// Reads `path`, decodes it within `limits`, and appends the picture as a new
 /// layer on top of `doc`, recording an undo entry in `history`.
+///
+/// Enforces project-save dimension, layer-count, name-length, and total tile
+/// limits before mutating `doc` or `history`.
 pub fn import_picture_file_as_layer(
     doc: &mut ImageDocument,
     history: &mut ImportHistory,
     path: &Path,
     limits: &DecodeLimits,
 ) -> Result<ImportedLayer, ImageImportError> {
-    let picture = decode_picture_file(path, limits)?;
+    let import_limits = effective_import_limits(limits);
+    let picture = decode_picture_file(path, &import_limits)?;
     let name = layer_name_from_path(path);
     push_decoded_layer(doc, history, name, picture, 0)
 }
 
 /// Undoes the most recent picture import by removing the imported layer from `doc`.
+///
+/// Validates both document identity (ID and dimensions) and layer identity (ID,
+/// index, and name) before removing anything. Preserves paint undo/redo history
+/// for surviving layers.
 pub fn undo_imported_layer(
     doc: &mut ImageDocument,
     history: &mut ImportHistory,
 ) -> Result<ImageLayer, ImageImportError> {
-    let Some(entry) = history.entries.last().copied() else {
+    let Some(entry) = history.entries.last().cloned() else {
         return Err(ImageImportError::UndoEmpty);
     };
-    if entry.layer_index >= doc.layer_count() || doc.layer_count() <= 1 {
+    let doc_matches = doc.doc_id() == entry.doc_id
+        && doc.width() == entry.doc_width
+        && doc.height() == entry.doc_height;
+    if !doc_matches {
+        history.clear();
         return Err(ImageImportError::UndoMismatch {
             expected_index: entry.layer_index,
             actual_layers: doc.layer_count(),
         });
     }
-    let removed = doc.remove_layer(entry.layer_index)?;
+    let layer_matches = doc.layer_count() > 1
+        && entry.layer_index < doc.layer_count()
+        && doc.layer_id(entry.layer_index) == Some(entry.layer_id)
+        && doc
+            .layer(entry.layer_index)
+            .is_some_and(|l| l.name == entry.layer_name);
+    if !layer_matches {
+        let _ = history.entries.pop();
+        return Err(ImageImportError::UndoMismatch {
+            expected_index: entry.layer_index,
+            actual_layers: doc.layer_count(),
+        });
+    }
+    let removed = doc.remove_layer_preserving_history(entry.layer_index)?;
     let _ = history.entries.pop();
     Ok(removed)
 }
@@ -579,6 +659,155 @@ fn layer_name_from_path(path: &Path) -> String {
         .to_string()
 }
 
+fn count_non_empty_tiles(store: &TileStore, width: u32, height: u32) -> usize {
+    let side = TILE_SIZE as u32;
+    let tiles_x = width.div_ceil(side) as i32;
+    let tiles_y = height.div_ceil(side) as i32;
+    let mut count = 0usize;
+    for ty in 0..tiles_y {
+        for tx in 0..tiles_x {
+            if let Some(tile) = store.tile_at(tx, ty)
+                && !tile.is_empty()
+            {
+                count += 1;
+            }
+        }
+    }
+    count
+}
+
+fn count_doc_non_empty_tiles(doc: &ImageDocument) -> usize {
+    let mut total = 0usize;
+    for layer in doc.layers() {
+        total = total.saturating_add(count_non_empty_tiles(
+            &layer.tiles,
+            doc.width(),
+            doc.height(),
+        ));
+    }
+    total
+}
+
+fn count_scaled_habit_non_empty_tiles(
+    canvas: &TexturePaintCanvas,
+    dst_w: u32,
+    dst_h: u32,
+) -> usize {
+    let src_w = canvas.width;
+    let src_h = canvas.height;
+    let expected = src_w.saturating_mul(src_h);
+    if src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 || canvas.pixels.len() != expected {
+        return 0;
+    }
+    let dw = dst_w as usize;
+    let dh = dst_h as usize;
+    let side = TILE_SIZE;
+    let tiles_x = dw.div_ceil(side);
+    let tiles_y = dh.div_ceil(side);
+    let mut count = 0usize;
+
+    if src_w <= dw && src_h <= dh {
+        for ty in 0..tiles_y {
+            let dy0 = ty * side;
+            let dy1 = (dy0 + side).min(dh);
+            let sy0 = (dy0 * src_h) / dh;
+            let sy1 = ((dy1 - 1) * src_h) / dh;
+            for tx in 0..tiles_x {
+                let dx0 = tx * side;
+                let dx1 = (dx0 + side).min(dw);
+                let sx0 = (dx0 * src_w) / dw;
+                let sx1 = ((dx1 - 1) * src_w) / dw;
+                let mut hit = false;
+                'search: for sy in sy0..=sy1 {
+                    let row = sy * src_w;
+                    for sx in sx0..=sx1 {
+                        if canvas.pixels[row + sx][3] > 0 {
+                            hit = true;
+                            break 'search;
+                        }
+                    }
+                }
+                if hit {
+                    count += 1;
+                }
+            }
+        }
+    } else {
+        for ty in 0..tiles_y {
+            let dy0 = ty * side;
+            let dy1 = (dy0 + side).min(dh);
+            for tx in 0..tiles_x {
+                let dx0 = tx * side;
+                let dx1 = (dx0 + side).min(dw);
+                let mut hit = false;
+                'search: for dy in dy0..dy1 {
+                    let sy = (dy * src_h) / dh;
+                    let row = sy * src_w;
+                    for dx in dx0..dx1 {
+                        let sx = (dx * src_w) / dw;
+                        if canvas.pixels[row + sx][3] > 0 {
+                            hit = true;
+                            break 'search;
+                        }
+                    }
+                }
+                if hit {
+                    count += 1;
+                }
+            }
+        }
+    }
+    count
+}
+
+fn validate_saveable_import(
+    doc_width: u32,
+    doc_height: u32,
+    existing_layers: usize,
+    existing_pixel_tiles: usize,
+    layer_name: &str,
+    picture: &DecodedPicture,
+) -> Result<(), ImageImportError> {
+    if doc_width == 0
+        || doc_height == 0
+        || doc_width > MAX_SAVEABLE_DIM
+        || doc_height > MAX_SAVEABLE_DIM
+    {
+        return Err(ImageImportError::LimitsExceeded(format!(
+            "document dimensions {doc_width}x{doc_height} exceed project-save limit {MAX_SAVEABLE_DIM}x{MAX_SAVEABLE_DIM}"
+        )));
+    }
+    if picture.width == 0
+        || picture.height == 0
+        || picture.width > MAX_SAVEABLE_DIM
+        || picture.height > MAX_SAVEABLE_DIM
+    {
+        return Err(ImageImportError::LimitsExceeded(format!(
+            "image dimensions {}x{} exceed project-save limit {MAX_SAVEABLE_DIM}x{MAX_SAVEABLE_DIM}",
+            picture.width, picture.height
+        )));
+    }
+    if existing_layers >= MAX_SAVEABLE_LAYERS {
+        return Err(ImageImportError::LimitsExceeded(format!(
+            "layer count would exceed project-save limit {MAX_SAVEABLE_LAYERS}"
+        )));
+    }
+    if layer_name.len() > MAX_SAVEABLE_LAYER_NAME_BYTES {
+        return Err(ImageImportError::LimitsExceeded(format!(
+            "layer name length {} bytes exceeds project-save limit {MAX_SAVEABLE_LAYER_NAME_BYTES}",
+            layer_name.len()
+        )));
+    }
+    let new_tiles = count_non_empty_tiles(&picture.tiles, doc_width, doc_height);
+    let total_tiles = existing_pixel_tiles.saturating_add(new_tiles);
+    if total_tiles > MAX_SAVEABLE_TOTAL_PIXEL_TILES {
+        return Err(ImageImportError::LimitsExceeded(format!(
+            "total pixel tile count {total_tiles} would exceed project-save limit {MAX_SAVEABLE_TOTAL_PIXEL_TILES}"
+        )));
+    }
+    Ok(())
+}
+
 fn push_decoded_layer(
     doc: &mut ImageDocument,
     history: &mut ImportHistory,
@@ -587,6 +816,16 @@ fn push_decoded_layer(
     previous_active_layer: usize,
 ) -> Result<ImportedLayer, ImageImportError> {
     let layer_name = name.into();
+    let existing_tiles = count_doc_non_empty_tiles(doc);
+    validate_saveable_import(
+        doc.width(),
+        doc.height(),
+        doc.layer_count(),
+        existing_tiles,
+        &layer_name,
+        &picture,
+    )?;
+
     let format = picture.format;
     let width = picture.width;
     let height = picture.height;
@@ -594,12 +833,25 @@ fn push_decoded_layer(
     let orientation = picture.orientation;
     let layer = picture.into_layer(layer_name.clone(), BlendMode::Normal, 1.0)?;
 
-    let mut layers = doc.layers().to_vec();
-    let layer_index = layers.len();
-    layers.push(layer);
-    *doc =
-        ImageDocument::from_restored_parts(doc.width(), doc.height(), layers, doc.stroke_count())?;
+    let doc_id = doc.doc_id();
+    let doc_width = doc.width();
+    let doc_height = doc.height();
+    let layer_index = doc.push_layer(layer)?;
+    let layer_id = doc
+        .layer_id(layer_index)
+        .ok_or(ImageDocError::MissingLayer(layer_index))?;
+
+    if history.entries.last().is_some_and(|e| {
+        e.doc_id != doc_id || e.doc_width != doc_width || e.doc_height != doc_height
+    }) {
+        history.clear();
+    }
     history.entries.push(ImportUndoEntry {
+        doc_id,
+        doc_width,
+        doc_height,
+        layer_id,
+        layer_name: layer_name.clone(),
         layer_index,
         previous_active_layer,
     });
@@ -616,42 +868,80 @@ fn push_decoded_layer(
 }
 
 impl DesktopStudioApp {
+    fn import_decoded_picture(
+        &mut self,
+        name: String,
+        picture: DecodedPicture,
+    ) -> Result<ImportedLayer, ImageImportError> {
+        let previous_active = self.workspace.interactive.active_image_layer_index();
+        let imported = if let Some(doc) = self.workspace.interactive.image_doc.as_mut() {
+            let existing_tiles = count_doc_non_empty_tiles(doc);
+            validate_saveable_import(
+                doc.width(),
+                doc.height(),
+                doc.layer_count(),
+                existing_tiles,
+                &name,
+                &picture,
+            )?;
+            if doc.has_active_stroke() {
+                let _ = doc.finish_interactive_stroke();
+            }
+            push_decoded_layer(
+                doc,
+                &mut self.image_import.history,
+                name,
+                picture,
+                previous_active,
+            )?
+        } else {
+            let base_tiles = count_scaled_habit_non_empty_tiles(
+                &self.workspace.interactive.paint,
+                picture.width,
+                picture.height,
+            );
+            validate_saveable_import(
+                picture.width,
+                picture.height,
+                1,
+                base_tiles,
+                &name,
+                &picture,
+            )?;
+            let mut new_doc = ImageDocument::from_habit_canvas_scaled(
+                &self.workspace.interactive.paint,
+                picture.width,
+                picture.height,
+            )?;
+            let imported = push_decoded_layer(
+                &mut new_doc,
+                &mut self.image_import.history,
+                name,
+                picture,
+                previous_active,
+            )?;
+            self.workspace.interactive.image_doc = Some(new_doc);
+            imported
+        };
+        self.workspace.interactive.image_active_layer = imported.layer_index;
+        self.workspace.interactive.image_preview_cache.invalidate();
+        Ok(imported)
+    }
+
     /// Imports PNG, JPEG, or OpenEXR bytes as a new layer in the active Image Studio document.
     ///
     /// If no multi-layer `ImageDocument` is active yet, initializes one sized to the
-    /// imported picture (with a `"Base"` layer beneath the imported layer so undo can
-    /// remove the imported layer cleanly).
+    /// imported picture via `ImageDocument::from_habit_canvas_scaled` (matching
+    /// `ensure_image_doc`) so existing Habit artwork is preserved on the `"Base"` layer.
     pub fn import_image_bytes(
         &mut self,
         name: impl Into<String>,
         bytes: &[u8],
         limits: &DecodeLimits,
     ) -> Result<ImportedLayer, ImageImportError> {
-        let picture = decode_picture_bytes(bytes, limits)?;
-        let previous_active = self.workspace.interactive.active_image_layer_index();
-        if self.workspace.interactive.image_doc.is_none() {
-            self.workspace.interactive.image_doc =
-                Some(ImageDocument::new(picture.width, picture.height)?);
-        }
-        let doc = self
-            .workspace
-            .interactive
-            .image_doc
-            .as_mut()
-            .expect("initialized");
-        if doc.has_active_stroke() {
-            let _ = doc.finish_interactive_stroke();
-        }
-        let imported = push_decoded_layer(
-            doc,
-            &mut self.image_import.history,
-            name,
-            picture,
-            previous_active,
-        )?;
-        self.workspace.interactive.image_active_layer = imported.layer_index;
-        self.workspace.interactive.image_preview_cache.invalidate();
-        Ok(imported)
+        let import_limits = effective_import_limits(limits);
+        let picture = decode_picture_bytes(bytes, &import_limits)?;
+        self.import_decoded_picture(name.into(), picture)
     }
 
     /// Imports a PNG, JPEG, or OpenEXR file as a new layer in the active Image Studio document.
@@ -660,44 +950,46 @@ impl DesktopStudioApp {
         path: &Path,
         limits: &DecodeLimits,
     ) -> Result<ImportedLayer, ImageImportError> {
-        let picture = decode_picture_file(path, limits)?;
-        let previous_active = self.workspace.interactive.active_image_layer_index();
-        if self.workspace.interactive.image_doc.is_none() {
-            self.workspace.interactive.image_doc =
-                Some(ImageDocument::new(picture.width, picture.height)?);
-        }
-        let doc = self
-            .workspace
-            .interactive
-            .image_doc
-            .as_mut()
-            .expect("initialized");
-        if doc.has_active_stroke() {
-            let _ = doc.finish_interactive_stroke();
-        }
-        let imported = push_decoded_layer(
-            doc,
-            &mut self.image_import.history,
-            layer_name_from_path(path),
-            picture,
-            previous_active,
-        )?;
-        self.workspace.interactive.image_active_layer = imported.layer_index;
-        self.workspace.interactive.image_preview_cache.invalidate();
-        Ok(imported)
+        let import_limits = effective_import_limits(limits);
+        let picture = decode_picture_file(path, &import_limits)?;
+        self.import_decoded_picture(layer_name_from_path(path), picture)
     }
 
     /// Undoes the most recent picture import, removing the imported layer from the active document.
     pub fn undo_image_import(&mut self) -> Result<ImageLayer, ImageImportError> {
-        let Some(entry) = self.image_import.history.entries.last().copied() else {
+        let Some(entry) = self.image_import.history.entries.last().cloned() else {
             return Err(ImageImportError::UndoEmpty);
         };
         let Some(doc) = self.workspace.interactive.image_doc.as_mut() else {
+            self.image_import.history.clear();
             return Err(ImageImportError::UndoMismatch {
                 expected_index: entry.layer_index,
                 actual_layers: 0,
             });
         };
+        let doc_matches = doc.doc_id() == entry.doc_id
+            && doc.width() == entry.doc_width
+            && doc.height() == entry.doc_height;
+        if !doc_matches {
+            self.image_import.history.clear();
+            return Err(ImageImportError::UndoMismatch {
+                expected_index: entry.layer_index,
+                actual_layers: doc.layer_count(),
+            });
+        }
+        let layer_matches = doc.layer_count() > 1
+            && entry.layer_index < doc.layer_count()
+            && doc.layer_id(entry.layer_index) == Some(entry.layer_id)
+            && doc
+                .layer(entry.layer_index)
+                .is_some_and(|l| l.name == entry.layer_name);
+        if !layer_matches {
+            let _ = self.image_import.history.entries.pop();
+            return Err(ImageImportError::UndoMismatch {
+                expected_index: entry.layer_index,
+                actual_layers: doc.layer_count(),
+            });
+        }
         if doc.has_active_stroke() {
             let _ = doc.finish_interactive_stroke();
         }
@@ -934,12 +1226,26 @@ fn decode_png_picture(
     let (out_w, out_h) =
         check_output_orientation_limits(raw.width, raw.height, orientation, limits)?;
     let row_bytes = validate_png_payload_len(&raw)?;
+    let trns_bytes = parse_png_trns_chunk(bytes);
+    let trns_grey: Option<u16> = match (&raw.color_type, trns_bytes) {
+        (PngColorType::Grey, Some(d)) if d.len() == 2 => Some(u16::from_be_bytes([d[0], d[1]])),
+        _ => None,
+    };
+    let trns_rgb: Option<[u16; 3]> = match (&raw.color_type, trns_bytes) {
+        (PngColorType::Rgb, Some(d)) if d.len() == 6 => Some([
+            u16::from_be_bytes([d[0], d[1]]),
+            u16::from_be_bytes([d[2], d[3]]),
+            u16::from_be_bytes([d[4], d[5]]),
+        ]),
+        _ => None,
+    };
     let has_alpha = match &raw.color_type {
         PngColorType::Rgba | PngColorType::GreyAlpha => true,
         PngColorType::Indexed { trns_alpha, .. } => {
             trns_alpha.as_ref().is_some_and(|t| !t.is_empty())
         }
-        PngColorType::Grey | PngColorType::Rgb => false,
+        PngColorType::Grey => trns_grey.is_some(),
+        PngColorType::Rgb => trns_rgb.is_some(),
     };
 
     let data = &raw.data;
@@ -971,24 +1277,36 @@ fn decode_png_picture(
             }
             PngColorType::Rgb if bit_depth == 8 => {
                 let i = sx * 3;
-                straight_linear_to_premul(
-                    srgb_u8_to_linear(row[i]),
-                    srgb_u8_to_linear(row[i + 1]),
-                    srgb_u8_to_linear(row[i + 2]),
-                    1.0,
-                )
+                let (r, g, b) = (row[i], row[i + 1], row[i + 2]);
+                if trns_rgb == Some([u16::from(r), u16::from(g), u16::from(b)]) {
+                    [0.0; 4]
+                } else {
+                    straight_linear_to_premul(
+                        srgb_u8_to_linear(r),
+                        srgb_u8_to_linear(g),
+                        srgb_u8_to_linear(b),
+                        1.0,
+                    )
+                }
             }
             PngColorType::Rgb => {
                 let i = sx * 6;
-                let r = f32::from(u16::from_be_bytes([row[i], row[i + 1]])) / 65535.0;
-                let g = f32::from(u16::from_be_bytes([row[i + 2], row[i + 3]])) / 65535.0;
-                let b = f32::from(u16::from_be_bytes([row[i + 4], row[i + 5]])) / 65535.0;
-                straight_linear_to_premul(
-                    srgb_f32_to_linear(r),
-                    srgb_f32_to_linear(g),
-                    srgb_f32_to_linear(b),
-                    1.0,
-                )
+                let r16 = u16::from_be_bytes([row[i], row[i + 1]]);
+                let g16 = u16::from_be_bytes([row[i + 2], row[i + 3]]);
+                let b16 = u16::from_be_bytes([row[i + 4], row[i + 5]]);
+                if trns_rgb == Some([r16, g16, b16]) {
+                    [0.0; 4]
+                } else {
+                    let r = f32::from(r16) / 65535.0;
+                    let g = f32::from(g16) / 65535.0;
+                    let b = f32::from(b16) / 65535.0;
+                    straight_linear_to_premul(
+                        srgb_f32_to_linear(r),
+                        srgb_f32_to_linear(g),
+                        srgb_f32_to_linear(b),
+                        1.0,
+                    )
+                }
             }
             PngColorType::GreyAlpha if bit_depth == 8 => {
                 let i = sx * 2;
@@ -1006,19 +1324,27 @@ fn decode_png_picture(
             }
             PngColorType::Grey if bit_depth == 16 => {
                 let i = sx * 2;
-                let g = srgb_f32_to_linear(
-                    f32::from(u16::from_be_bytes([row[i], row[i + 1]])) / 65535.0,
-                );
-                straight_linear_to_premul(g, g, g, 1.0)
+                let g16 = u16::from_be_bytes([row[i], row[i + 1]]);
+                if trns_grey == Some(g16) {
+                    [0.0; 4]
+                } else {
+                    let g = srgb_f32_to_linear(f32::from(g16) / 65535.0);
+                    straight_linear_to_premul(g, g, g, 1.0)
+                }
             }
             PngColorType::Grey => {
-                let raw_g = if bit_depth == 8 {
+                let raw_sample = if bit_depth == 8 {
                     row[sx]
                 } else {
-                    sub_byte_to_u8(bit_depth, sample_packed(row, sx, bit_depth))
+                    sample_packed(row, sx, bit_depth)
                 };
-                let g = srgb_u8_to_linear(raw_g);
-                straight_linear_to_premul(g, g, g, 1.0)
+                if trns_grey == Some(u16::from(raw_sample)) {
+                    [0.0; 4]
+                } else {
+                    let raw_g = sub_byte_to_u8(bit_depth, raw_sample);
+                    let g = srgb_u8_to_linear(raw_g);
+                    straight_linear_to_premul(g, g, g, 1.0)
+                }
             }
             PngColorType::Indexed {
                 palette_rgb,

@@ -8,6 +8,7 @@ use desktop_studio::image_import::{
     decode_picture_file, default_decode_limits, import_picture_bytes_as_layer,
     import_picture_file_as_layer, parse_exif_orientation, undo_imported_layer,
 };
+use desktop_studio::project_docs;
 use desktop_studio::studio_shell::ImageDocument;
 use desktop_studio::studio_shell::image_doc::premul_linear_to_rgba8_srgb;
 use mediaio::exr::{
@@ -17,6 +18,8 @@ use mediaio::image::{ColorTag, Image, SampleFormat};
 use mediaio::jpeg::{ChromaSubsampling, JpegEncodeOptions, encode_jpeg};
 use mediaio::limits::DecodeLimits;
 use mediaio::png::{PngColorType, encode_png, encode_png_raw};
+use raster::paint::BrushOptions;
+use raster::paint::StylusDab;
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -103,17 +106,20 @@ fn crc32_ieee(chunk_type: &[u8; 4], data: &[u8]) -> u32 {
 }
 
 fn inject_png_exif(png: &[u8], orientation: u16, little_endian: bool) -> Vec<u8> {
-    // Insert eXIf right after IHDR (8-byte sig + 4 len + 4 type + 13 data + 4 crc = 33 bytes).
-    let insert_at = 33;
-    let tiff = build_tiff_exif(orientation, little_endian);
-    let len = u32::try_from(tiff.len()).expect("tiff fits u32");
-    let crc = crc32_ieee(b"eXIf", &tiff);
+    inject_png_chunk_after_ihdr(png, *b"eXIf", &build_tiff_exif(orientation, little_endian))
+}
 
-    let mut out = Vec::with_capacity(png.len() + tiff.len() + 12);
+fn inject_png_chunk_after_ihdr(png: &[u8], chunk_type: [u8; 4], data: &[u8]) -> Vec<u8> {
+    // Insert right after IHDR (8-byte sig + 4 len + 4 type + 13 data + 4 crc = 33 bytes).
+    let insert_at = 33;
+    let len = u32::try_from(data.len()).expect("chunk data fits u32");
+    let crc = crc32_ieee(&chunk_type, data);
+
+    let mut out = Vec::with_capacity(png.len() + data.len() + 12);
     out.extend_from_slice(&png[..insert_at]);
     out.extend_from_slice(&len.to_be_bytes());
-    out.extend_from_slice(b"eXIf");
-    out.extend_from_slice(&tiff);
+    out.extend_from_slice(&chunk_type);
+    out.extend_from_slice(data);
     out.extend_from_slice(&crc.to_be_bytes());
     out.extend_from_slice(&png[insert_at..]);
     out
@@ -808,4 +814,462 @@ fn multi_tile_image_preserves_pixels_across_tile_boundaries() {
     );
     // Verify sparse interior pixel in tile (0,1) stays transparent.
     assert_eq!(pic.pixel(10, 257).unwrap(), [0.0; 4]);
+}
+
+#[test]
+fn project_save_limits_refused_before_mutation_and_valid_import_saves() {
+    let limits = default_decode_limits(); // standard_4k allows up to 8192 px
+
+    // 1. Valid import into fresh app succeeds and round-trips through project_docs::capture_all.
+    let mut app = DesktopStudioApp::new_cpu_preview();
+    let valid_png = make_rgba_png(8, 8, [255, 0, 0, 255].repeat(64));
+    let imported = app
+        .import_image_bytes("valid.png", &valid_png, &limits)
+        .expect("valid import should succeed");
+    assert_eq!(imported.layer_index, 1);
+
+    let mut session = app.capture_session();
+    project_docs::capture_all(&app, &mut session).expect("project save after import");
+    let prepared = project_docs::prepare_all(&session).expect("prepare saved project");
+    let saved_doc = prepared
+        .image_doc
+        .as_ref()
+        .expect("image_doc present")
+        .document();
+    assert_eq!(saved_doc.layer_count(), 2);
+    assert_eq!(saved_doc.layer(1).unwrap().name, "valid.png");
+
+    // 2. Oversized dimension (> 4096 px) refused cleanly before creating image_doc.
+    let mut fresh_app = DesktopStudioApp::new_cpu_preview();
+    let over_dim_png = make_rgba_png(4097, 1, vec![255; 4097 * 4]);
+    let err = fresh_app
+        .import_image_bytes("too_wide.png", &over_dim_png, &limits)
+        .unwrap_err();
+    assert!(
+        matches!(err, ImageImportError::LimitsExceeded(_)),
+        "expected LimitsExceeded, got {err:?}"
+    );
+    assert!(fresh_app.workspace.interactive.image_doc.is_none());
+    assert_eq!(
+        fresh_app.undo_image_import().unwrap_err(),
+        ImageImportError::UndoEmpty
+    );
+
+    // 3. Total pixel tile limit (> 256 tiles) refused cleanly without mutating doc.
+    // Default Habit paint canvas is 64x64 opaque, so a 4096x4096 photo would yield 256 + 256 tiles.
+    let mut opaque_app = DesktopStudioApp::new_cpu_preview();
+    let full_4k = make_rgba_png(4096, 4096, vec![255; 4096 * 4096 * 4]);
+    let err = opaque_app
+        .import_image_bytes("full_4k.png", &full_4k, &limits)
+        .unwrap_err();
+    assert!(
+        matches!(err, ImageImportError::LimitsExceeded(_)),
+        "expected tile LimitsExceeded on fresh opaque app, got {err:?}"
+    );
+    assert!(opaque_app.workspace.interactive.image_doc.is_none());
+
+    // On a transparent 1024x1024 doc (4x4 = 16 tiles per opaque layer), 16 layers fit (256 tiles),
+    // and the 17th non-empty layer (272 tiles) is refused cleanly without mutating the document.
+    let mut tile_doc = ImageDocument::new(1024, 1024).unwrap();
+    let mut tile_history = ImportHistory::default();
+    let tile_png = make_rgba_png(1024, 1024, vec![255; 1024 * 1024 * 4]);
+    for i in 0..16 {
+        import_picture_bytes_as_layer(
+            &mut tile_doc,
+            &mut tile_history,
+            format!("t{i}.png"),
+            &tile_png,
+            &limits,
+        )
+        .expect("layer within 256-tile budget");
+    }
+    let count_before = tile_doc.layer_count();
+    let hist_before = tile_history.len();
+    let err = import_picture_bytes_as_layer(
+        &mut tile_doc,
+        &mut tile_history,
+        "overflow.png",
+        &tile_png,
+        &limits,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err, ImageImportError::LimitsExceeded(_)),
+        "expected tile LimitsExceeded, got {err:?}"
+    );
+    assert_eq!(tile_doc.layer_count(), count_before);
+    assert_eq!(tile_history.len(), hist_before);
+
+    // 4. Layer count limit (max 64 layers) refused cleanly before mutation.
+    let mut layer_doc = ImageDocument::new(8, 8).unwrap();
+    let mut layer_history = ImportHistory::default();
+    let tiny_png = make_rgba_png(8, 8, [0, 255, 0, 255].repeat(64));
+    for i in 1..64 {
+        layer_doc
+            .add_layer(format!("L{i}"), raster::layer::BlendMode::Normal, 1.0)
+            .unwrap();
+    }
+    assert_eq!(layer_doc.layer_count(), 64);
+    let err = import_picture_bytes_as_layer(
+        &mut layer_doc,
+        &mut layer_history,
+        "layer_65.png",
+        &tiny_png,
+        &limits,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err, ImageImportError::LimitsExceeded(_)),
+        "expected layer-count LimitsExceeded, got {err:?}"
+    );
+    assert_eq!(layer_doc.layer_count(), 64);
+    assert!(layer_history.is_empty());
+
+    // 5. Layer name limit (max 1024 bytes) refused cleanly before mutation.
+    let mut name_doc = ImageDocument::new(8, 8).unwrap();
+    let mut name_history = ImportHistory::default();
+    let long_name = "a".repeat(1025);
+    let err = import_picture_bytes_as_layer(
+        &mut name_doc,
+        &mut name_history,
+        long_name,
+        &tiny_png,
+        &limits,
+    )
+    .unwrap_err();
+    assert!(matches!(err, ImageImportError::LimitsExceeded(_)));
+    assert_eq!(name_doc.layer_count(), 1);
+    assert!(name_history.is_empty());
+}
+
+#[test]
+fn import_undo_is_tied_to_document_and_layer_identity() {
+    let limits = default_decode_limits();
+    let png = make_rgba_png(8, 8, [255, 128, 0, 255].repeat(64));
+
+    // 1. Replacing document with another doc of identical dimensions/layer count refuses and clears.
+    let mut app = DesktopStudioApp::new_cpu_preview();
+    app.import_image_bytes("photo.png", &png, &limits).unwrap();
+    let mut other_doc = ImageDocument::new(8, 8).unwrap();
+    other_doc
+        .add_layer("photo.png", raster::layer::BlendMode::Normal, 1.0)
+        .unwrap();
+    app.workspace.interactive.image_doc = Some(other_doc);
+    app.workspace.interactive.image_active_layer = 1;
+
+    let err = app.undo_image_import().unwrap_err();
+    assert!(matches!(err, ImageImportError::UndoMismatch { .. }));
+    assert_eq!(
+        app.workspace
+            .interactive
+            .image_doc
+            .as_ref()
+            .unwrap()
+            .layer_count(),
+        2
+    );
+    // Subsequent undo sees history was cleared.
+    assert_eq!(
+        app.undo_image_import().unwrap_err(),
+        ImageImportError::UndoEmpty
+    );
+
+    // 2. Setting image_doc to None refuses and clears stale history.
+    app.workspace.interactive.image_doc = Some(ImageDocument::new(8, 8).unwrap());
+    app.import_image_bytes("photo.png", &png, &limits).unwrap();
+    app.workspace.interactive.image_doc = None;
+    assert!(matches!(
+        app.undo_image_import().unwrap_err(),
+        ImageImportError::UndoMismatch { .. }
+    ));
+    assert_eq!(
+        app.undo_image_import().unwrap_err(),
+        ImageImportError::UndoEmpty
+    );
+
+    // 3. Same document, imported layer replaced by unrelated layer with same name -> refused.
+    let mut doc = ImageDocument::new(8, 8).unwrap();
+    let mut history = ImportHistory::default();
+    import_picture_bytes_as_layer(&mut doc, &mut history, "same.png", &png, &limits).unwrap();
+    let _ = doc.remove_layer(1).unwrap();
+    doc.add_layer("same.png", raster::layer::BlendMode::Normal, 1.0)
+        .unwrap();
+    assert!(matches!(
+        undo_imported_layer(&mut doc, &mut history).unwrap_err(),
+        ImageImportError::UndoMismatch { .. }
+    ));
+    assert_eq!(doc.layer_count(), 2);
+    assert!(history.is_empty());
+
+    // 4. Reloaded project via prepare_all assigns a new doc_id, so prior undo entries cannot match.
+    let mut app2 = DesktopStudioApp::new_cpu_preview();
+    app2.import_image_bytes("saved.png", &png, &limits).unwrap();
+    let mut session = app2.capture_session();
+    project_docs::capture_all(&app2, &mut session).unwrap();
+    let prepared = project_docs::prepare_all(&session).unwrap();
+    app2.workspace.interactive.image_doc = Some(prepared.image_doc.unwrap().document().clone());
+    assert!(matches!(
+        app2.undo_image_import().unwrap_err(),
+        ImageImportError::UndoMismatch { .. }
+    ));
+    assert_eq!(
+        app2.workspace
+            .interactive
+            .image_doc
+            .as_ref()
+            .unwrap()
+            .layer_count(),
+        2
+    );
+}
+
+#[test]
+fn paint_undo_redo_and_habit_sync_preserved_across_import_and_undo() {
+    let limits = default_decode_limits();
+    let png = make_rgba_png(64, 64, [0, 255, 0, 255].repeat(64 * 64));
+
+    let mut app = DesktopStudioApp::new_cpu_preview();
+    app.workspace.interactive.ensure_image_doc(64, 64).unwrap();
+    let opts = BrushOptions {
+        size_scale: 1.0,
+        hardness: 1.0,
+        opacity_scale: 1.0,
+        stabilize: false,
+    };
+    let dab1 = [StylusDab {
+        center: [16.0, 16.0],
+        pressure: 1.0,
+        tilt_x: 0.0,
+        tilt_y: 0.0,
+        rotation: 0.0,
+    }];
+    let dab2 = [StylusDab {
+        center: [48.0, 48.0],
+        pressure: 1.0,
+        tilt_x: 0.0,
+        tilt_y: 0.0,
+        rotation: 0.0,
+    }];
+
+    {
+        let doc = app.workspace.interactive.image_doc.as_mut().unwrap();
+        doc.paint_stylus_stroke(0, &dab1, [255, 0, 0, 255], opts)
+            .unwrap();
+        doc.paint_stylus_stroke(0, &dab2, [0, 0, 255, 255], opts)
+            .unwrap();
+        // Leave 1 stroke on undo and 1 stroke on redo.
+        assert!(doc.undo().is_some());
+        assert_eq!(doc.undo_len(), 1);
+        assert_eq!(doc.redo_len(), 1);
+    }
+
+    let base_before_px = app
+        .workspace
+        .interactive
+        .image_doc
+        .as_ref()
+        .unwrap()
+        .composite_rgba8_pixels()
+        .unwrap();
+
+    app.import_image_bytes("overlay.png", &png, &limits)
+        .expect("import overlay");
+    {
+        let doc = app.workspace.interactive.image_doc.as_ref().unwrap();
+        assert_eq!(doc.undo_len(), 1, "import must preserve paint undo stack");
+        assert_eq!(doc.redo_len(), 1, "import must preserve paint redo stack");
+    }
+
+    // Paint an extra stroke on the imported layer itself; undoing import must drop only that layer's revision.
+    app.workspace
+        .interactive
+        .image_doc
+        .as_mut()
+        .unwrap()
+        .paint_stylus_stroke(1, &dab2, [255, 255, 0, 255], opts)
+        .unwrap();
+    assert_eq!(
+        app.workspace
+            .interactive
+            .image_doc
+            .as_ref()
+            .unwrap()
+            .undo_len(),
+        2
+    );
+
+    let removed = app.undo_image_import().expect("undo overlay import");
+    assert_eq!(removed.name, "overlay.png");
+    let doc = app.workspace.interactive.image_doc.as_mut().unwrap();
+    assert_eq!(
+        doc.undo_len(),
+        1,
+        "undo import must preserve surviving layer undo stack"
+    );
+    assert_eq!(doc.redo_len(), 0);
+    assert_eq!(doc.layer_count(), 1);
+    assert_eq!(doc.composite_rgba8_pixels().unwrap(), base_before_px);
+
+    // Exiting Image Studio mode sees undo_len() > 0 and syncs Base stroke back to Habit paint canvas.
+    let before_exit_px = app.workspace.interactive.paint.pixels[16 * 64 + 16];
+    assert_ne!(before_exit_px, [255, 0, 0, 255]);
+    app.workspace
+        .interactive
+        .disable_image_doc()
+        .expect("exit image doc");
+    assert_eq!(
+        app.workspace.interactive.paint.pixels[16 * 64 + 16],
+        [255, 0, 0, 255],
+        "painted stroke must sync back to Habit canvas"
+    );
+
+    // Also verify redo stack is preserved when no stroke was painted on the imported layer.
+    let mut doc2 = ImageDocument::new(64, 64).unwrap();
+    let mut hist2 = ImportHistory::default();
+    doc2.paint_stylus_stroke(0, &dab1, [255, 0, 0, 255], opts)
+        .unwrap();
+    doc2.paint_stylus_stroke(0, &dab2, [0, 0, 255, 255], opts)
+        .unwrap();
+    assert!(doc2.undo().is_some());
+    assert_eq!(doc2.undo_len(), 1);
+    assert_eq!(doc2.redo_len(), 1);
+    import_picture_bytes_as_layer(&mut doc2, &mut hist2, "layer.png", &png, &limits).unwrap();
+    assert_eq!(doc2.undo_len(), 1);
+    assert_eq!(doc2.redo_len(), 1);
+    undo_imported_layer(&mut doc2, &mut hist2).unwrap();
+    assert_eq!(doc2.undo_len(), 1);
+    assert_eq!(doc2.redo_len(), 1);
+    assert!(doc2.redo().is_some());
+    assert_eq!(doc2.undo_len(), 2);
+}
+
+#[test]
+fn first_import_preserves_existing_habit_artwork_on_base_layer() {
+    let mut app = DesktopStudioApp::new_cpu_preview();
+    assert!(app.workspace.interactive.image_doc.is_none());
+
+    // Paint distinctive magenta & cyan artwork into the 64x64 Habit canvas.
+    let magenta = [255, 0, 255, 255];
+    let cyan = [0, 255, 255, 255];
+    app.workspace.interactive.paint.pixels.fill(cyan);
+    app.workspace.interactive.paint.pixels[0] = magenta;
+
+    // Import a 64x64 PNG with transparent top-left pixel and opaque red top-right pixel.
+    let mut rgba = vec![0_u8; 64 * 64 * 4];
+    rgba[4..8].copy_from_slice(&[255, 0, 0, 255]); // (1,0) opaque red
+    let png = make_rgba_png(64, 64, rgba);
+
+    app.import_image_bytes("overlay.png", &png, &default_decode_limits())
+        .expect("first import");
+
+    let doc = app.workspace.interactive.image_doc.as_ref().unwrap();
+    assert_eq!(doc.layer_count(), 2);
+    let comp = doc.composite_rgba8_pixels().unwrap();
+    assert_eq!(
+        comp[0], magenta,
+        "Habit artwork visible through transparent imported pixel"
+    );
+    assert_eq!(
+        comp[1],
+        [255, 0, 0, 255],
+        "imported opaque pixel covers base"
+    );
+    assert_eq!(comp[63], cyan, "Habit artwork preserved across base layer");
+
+    app.undo_image_import().unwrap();
+    let after_undo = app
+        .workspace
+        .interactive
+        .image_doc
+        .as_ref()
+        .unwrap()
+        .composite_rgba8_pixels()
+        .unwrap();
+    assert_eq!(after_undo[0], magenta);
+    assert_eq!(after_undo[1], cyan);
+}
+
+#[test]
+fn png_greyscale_and_rgb_trns_preserve_transparency() {
+    let limits = default_decode_limits();
+
+    // 1. Greyscale 8-bit PNG with tRNS key = 42.
+    let base_grey8 = encode_png_raw(3, 1, 8, &PngColorType::Grey, &[42, 200, 42]).unwrap();
+    let trns_grey8 = inject_png_chunk_after_ihdr(&base_grey8, *b"tRNS", &42_u16.to_be_bytes());
+    let pic_g8 = decode_picture_bytes(&trns_grey8, &limits).expect("decode grey8 tRNS");
+    assert!(pic_g8.has_alpha);
+    assert_eq!(pic_g8.pixel(0, 0).unwrap(), [0.0; 4]);
+    assert_eq!(pic_g8.pixel(2, 0).unwrap(), [0.0; 4]);
+    assert_eq!(
+        premul_linear_to_rgba8_srgb(pic_g8.pixel(1, 0).unwrap()),
+        [200, 200, 200, 255]
+    );
+
+    // 2. Greyscale 16-bit PNG with tRNS key = 12345.
+    let mut g16_data = Vec::new();
+    for v in [12345_u16, 65535_u16] {
+        g16_data.extend_from_slice(&v.to_be_bytes());
+    }
+    let base_grey16 = encode_png_raw(2, 1, 16, &PngColorType::Grey, &g16_data).unwrap();
+    let trns_grey16 = inject_png_chunk_after_ihdr(&base_grey16, *b"tRNS", &12345_u16.to_be_bytes());
+    let pic_g16 = decode_picture_bytes(&trns_grey16, &limits).expect("decode grey16 tRNS");
+    assert!(pic_g16.has_alpha);
+    assert_eq!(pic_g16.pixel(0, 0).unwrap(), [0.0; 4]);
+    assert_approx(
+        pic_g16.pixel(1, 0).unwrap(),
+        [1.0, 1.0, 1.0, 1.0],
+        1e-4,
+        "g16 opaque",
+    );
+
+    // 3. RGB 8-bit PNG with tRNS key = (10, 20, 30).
+    let rgb8_data = [10, 20, 30, 255, 0, 0, 10, 20, 31];
+    let base_rgb8 = encode_png_raw(3, 1, 8, &PngColorType::Rgb, &rgb8_data).unwrap();
+    let mut rgb8_key = Vec::new();
+    for v in [10_u16, 20_u16, 30_u16] {
+        rgb8_key.extend_from_slice(&v.to_be_bytes());
+    }
+    let trns_rgb8 = inject_png_chunk_after_ihdr(&base_rgb8, *b"tRNS", &rgb8_key);
+    let pic_r8 = decode_picture_bytes(&trns_rgb8, &limits).expect("decode rgb8 tRNS");
+    assert!(pic_r8.has_alpha);
+    assert_eq!(pic_r8.pixel(0, 0).unwrap(), [0.0; 4]);
+    assert_eq!(
+        premul_linear_to_rgba8_srgb(pic_r8.pixel(1, 0).unwrap()),
+        [255, 0, 0, 255]
+    );
+    assert_eq!(
+        premul_linear_to_rgba8_srgb(pic_r8.pixel(2, 0).unwrap()),
+        [10, 20, 31, 255]
+    );
+
+    // 4. RGB 16-bit PNG with tRNS key = (1000, 2000, 3000).
+    let mut rgb16_data = Vec::new();
+    for v in [1000_u16, 2000, 3000, 0, 65535, 0] {
+        rgb16_data.extend_from_slice(&v.to_be_bytes());
+    }
+    let base_rgb16 = encode_png_raw(2, 1, 16, &PngColorType::Rgb, &rgb16_data).unwrap();
+    let mut rgb16_key = Vec::new();
+    for v in [1000_u16, 2000_u16, 3000_u16] {
+        rgb16_key.extend_from_slice(&v.to_be_bytes());
+    }
+    let trns_rgb16 = inject_png_chunk_after_ihdr(&base_rgb16, *b"tRNS", &rgb16_key);
+    let pic_r16 = decode_picture_bytes(&trns_rgb16, &limits).expect("decode rgb16 tRNS");
+    assert!(pic_r16.has_alpha);
+    assert_eq!(pic_r16.pixel(0, 0).unwrap(), [0.0; 4]);
+    assert_approx(
+        pic_r16.pixel(1, 0).unwrap(),
+        [0.0, 1.0, 0.0, 1.0],
+        1e-4,
+        "rgb16 opaque",
+    );
+
+    // 5. Verify compositing preserves base color behind tRNS transparent pixels.
+    let bg = [0, 50, 200, 255];
+    let mut doc = ImageDocument::with_background_srgb(3, 1, bg).unwrap();
+    let mut history = ImportHistory::default();
+    import_picture_bytes_as_layer(&mut doc, &mut history, "trns.png", &trns_rgb8, &limits).unwrap();
+    let comp = doc.composite_rgba8_pixels().unwrap();
+    assert_eq!(comp[0], bg);
+    assert_eq!(comp[1], [255, 0, 0, 255]);
+    assert_eq!(comp[2], [10, 20, 31, 255]);
 }
