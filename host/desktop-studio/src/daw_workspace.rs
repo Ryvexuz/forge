@@ -1085,6 +1085,12 @@ impl DawWorkspace {
         &self.project
     }
 
+    /// A read-only song for offline jobs. The same copy-on-write boundary as
+    /// bounce and playback keeps a later edit on the workspace thread.
+    pub(crate) fn project_snapshot(&self) -> Arc<Project> {
+        Arc::clone(&self.project)
+    }
+
     #[must_use]
     pub fn format(&self) -> Format {
         self.project.format()
