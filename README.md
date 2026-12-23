@@ -26,18 +26,13 @@ Through Broadsword (from the Broadsword root; injects `FORGE_NATIVE_ROOT` and th
 - Linux: `build/bin/broadsword build|test|check forge` (or `build/bin/broadsword run forge -- cargo ...`)
 - Windows: `build\bin\broadsword.exe build|test|check forge` (or `build\bin\broadsword.exe run forge -- cargo ...`)
 
-Workspace commands matching `.github/workflows/ci.yml`:
-- Windows (`build-test`):
-  - `cargo build --locked --workspace --all-targets`
-  - `python -I -B scripts/test_check_native_suites.py -v`
-  - `cargo test --locked --workspace --lib`
-- Windows (`clippy-ratchet`):
-  - `cargo clippy --locked --workspace --all-targets --message-format=json`
-- Linux (`check-linux`):
-  - `cargo check --locked --workspace --exclude desktop-studio --all-targets`
-  - `cargo check --locked -p desktop-studio --lib --bins`
-  - `FORGE_SDL3_DIR=<sdl-sdk-lib> cargo test --locked -p audio-device -j 4`
+Workspace CI is defined in the workflow files under `.github/workflows/` rather than duplicated here:
+- [`.github/workflows/ci.yml`](.github/workflows/ci.yml) (push and pull request to `main`):
+  - `build-test` (Windows): provisions native SDKs and C-ABI bridges, builds the workspace, runs [`scripts/test_check_native_suites.py`](scripts/test_check_native_suites.py), workspace lib/unit tests, and a curated integration test subset.
+  - `check-linux` (Linux): checks the workspace (excluding Win32-only `desktop-studio` test targets; `desktop-studio` lib and bins are checked separately), tests `audio-device` against SDL3, and runs workspace lib/unit tests (skipping the FFmpeg-SDK-dependent tests noted in the workflow) plus the same curated integration test subset.
+  - `clippy-ratchet` (Windows): runs workspace Clippy against per-crate legacy warning caps, requiring zero warnings on all unlisted crates.
+- [`.github/workflows/nightly-full-suite.yml`](.github/workflows/nightly-full-suite.yml) (daily schedule and `workflow_dispatch`): full Windows build, [`scripts/test_check_native_suites.py`](scripts/test_check_native_suites.py), and native integration suite verification via [`scripts/check_native_suites.py`](scripts/check_native_suites.py) with zero skips.
 
-The full Windows build, workspace tests, and native integration suites run in `.github/workflows/nightly-full-suite.yml`.
+For the exact commands, flags, test lists, skip lists, and warning caps, refer directly to those workflow files.
 
 For scoped local work, run `cargo check --locked -p <crate>` or `cargo test --locked -p <crate>` from the workspace root.
