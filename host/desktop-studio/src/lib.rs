@@ -42,6 +42,7 @@ pub mod habit_editor;
 mod iw5_script;
 mod iw6_script;
 pub mod jobs_panel;
+mod level_io;
 pub mod live_viewport;
 pub mod lookdev_turntable;
 mod material_graph;
@@ -61,6 +62,7 @@ pub mod path_requests;
 pub mod pbr_texture_bridge;
 pub mod sim_notebook;
 pub mod sim_suite_panel;
+mod stage_inspection;
 pub mod study_panel;
 mod study_cam;
 mod exit_prompt;
@@ -122,10 +124,7 @@ pub mod msh_study;
 mod scratch;
 
 pub use app::exports::{export_deliverables_bundle, export_deliverables_bundle_with_session};
-use app::frame::{
-    SUN_PRESETS, build_terrain_gi_grid, build_terrain_gi_grid_with_sun, compute_dag_focus, cross3,
-    dot3, viewport_ray_dir,
-};
+use app::frame::{SUN_PRESETS, build_terrain_gi_grid, compute_dag_focus};
 pub use app::package::{
     StudioCliInputs, export_portable_game_package, export_portable_game_package_with_cli,
     resolve_broadsword_game_exe,
@@ -159,9 +158,7 @@ use editor_shell::viewport_state::{ViewportAovMode, ViewportInspectorState, View
 use live_viewport::{LiveViewportEngine, StudioAssetSync, decode_ppm_rgba8};
 use gpu::visbuffer::{GpuDagCutStats, GpuVisBufferRenderer};
 use live_link::import_glb_mesh_bytes;
-use live_link::level::{
-    LevelBiome, LevelEntity, LevelEntityKind, PlayableLevel, SculptStamp, TerrainHeightfield,
-};
+use live_link::level::{LevelBiome, LevelEntity, SculptStamp, TerrainHeightfield};
 use crate::studio_shell::{
     StudioId, StudioMode, StudioPreset, StudioWorkspace, WorkflowOutcome, all_studio_presets,
     execute_studio_preset,
@@ -182,14 +179,10 @@ pub use sculpt::{
     BRUSH_STRENGTH_MAX, BRUSH_STRENGTH_MIN, EditOp, SculptBrush,
 };
 use sculpt::{
-    MAX_ENTITY_UNDO_STEPS, MAX_SCULPT_UNDO_STEPS, SculptSnapshot, TERRAIN_CHUNKS,
-    TERRAIN_HEIGHT_SCALE, TERRAIN_NX, TERRAIN_NZ, TERRAIN_WORLD_SIZE, apply_brush_at_world,
-    intersect_terrain_ray, normalize3, restore_sculpt_snapshot, sample_terrain_height,
+    SculptSnapshot, TERRAIN_CHUNKS, TERRAIN_HEIGHT_SCALE, TERRAIN_NX, TERRAIN_NZ, TERRAIN_WORLD_SIZE,
 };
 pub use viewport::AdaptiveVizMode;
-use viewport::{
-    StudioFramebuffer, VIEWPORT_3D_H, VIEWPORT_3D_W, VIEWPORT_HEIGHT, VIEWPORT_WIDTH,
-};
+use viewport::{StudioFramebuffer, VIEWPORT_HEIGHT, VIEWPORT_WIDTH};
 
 pub const ZOOM_MIN: f32 = 0.25;
 pub const ZOOM_MAX: f32 = 18.0;
@@ -253,7 +246,22 @@ pub(crate) struct CachedOcctCadVisMesh {
     mesh: SourceMesh,
 }
 
+/// Process-local identity retained by work that outlives its originating Studio.
+/// Keeping a clone alive makes a later application distinguishable even if the
+/// allocator reuses the application's address or a project path is reopened.
+#[derive(Clone, Debug, Default)]
+struct SessionIdentity(std::sync::Arc<()>);
+
+impl PartialEq for SessionIdentity {
+    fn eq(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for SessionIdentity {}
+
 pub struct DesktopStudioApp {
+    session_identity: SessionIdentity,
     close_prompt: exit_prompt::Prompt,
     debug: Option<Box<debug_panel::DebugPanel>>,
     pub workspace: StudioWorkspace,
@@ -340,6 +348,7 @@ pub struct DesktopStudioApp {
     pub last_level_status: String,
     pub last_step_export_path: Option<PathBuf>,
     authored_level_name: Option<String>,
+    level_source: Option<level_io::LevelSource>,
     imported_glb_bytes: Option<Vec<u8>>,
     imported_mesh_source: Option<(String, SourceMesh)>,
     /// Set together with either of the two above.
@@ -492,6 +501,7 @@ impl DesktopStudioApp {
         };
 
         let mut app = Self {
+            session_identity: SessionIdentity::default(),
             command_palette: Default::default(),
             jobs_panel: Default::default(),
             path_requests: Default::default(),
@@ -591,6 +601,7 @@ impl DesktopStudioApp {
             last_level_status: String::new(),
             last_step_export_path: None,
             authored_level_name: None,
+            level_source: None,
             imported_glb_bytes: None,
             imported_mesh_source: None,
             imported_mesh: None,
@@ -633,554 +644,6 @@ impl DesktopStudioApp {
         app.sync_timeline_playhead_from_media();
         app.mark_startup_baseline();
         app
-    }
-
-    pub fn set_brush(&mut self, radius: f32, strength: f32) {
-        self.brush.set(radius, strength);
-    }
-
-    pub fn adjust_brush_radius(&mut self, delta: f32) {
-        self.brush.adjust_radius(delta);
-    }
-
-    pub fn adjust_brush_strength(&mut self, delta: f32) {
-        self.brush.adjust_strength(delta);
-    }
-
-    pub fn begin_sculpt_stroke(&mut self) {
-        self.sculpt_drag_active = true;
-        self.drag_sculpt_undo_pushed = false;
-    }
-
-    pub fn end_sculpt_stroke(&mut self) {
-        self.sculpt_drag_active = false;
-        self.drag_sculpt_undo_pushed = false;
-    }
-
-    /// Maps normalized viewport coordinates `(norm_x, norm_y)` in `[0, 1]^2` onto the
-    /// `128x128` terrain heightfield, applies a smooth quartic brush displacement,
-    /// refits only affected `MutableClusterGrid` chunks, and performs targeted GPU
-    /// `update_dirty_clusters` buffer uploads.
-    pub fn apply_sculpt_brush(&mut self, norm_x: f32, norm_y: f32, raise: bool) -> bool {
-        if self.vis_scene_source != VisBufferSceneSource::Terrain {
-            return false;
-        }
-        if !norm_x.is_finite() || !norm_y.is_finite() {
-            return false;
-        }
-        let view = self.compute_camera_view();
-        let ray_dir = viewport_ray_dir(&view, norm_x.clamp(0.0, 1.0), norm_y.clamp(0.0, 1.0));
-        let Some((hx, hz)) = intersect_terrain_ray(
-            &self.sculpt_positions,
-            view.eye,
-            ray_dir,
-            self.camera_distance(),
-        ) else {
-            return false;
-        };
-
-        let should_push_undo = !self.sculpt_drag_active || !self.drag_sculpt_undo_pushed;
-        let pre_snapshot = if should_push_undo {
-            Some(SculptSnapshot::capture(
-                &self.sculpt_positions,
-                &self.sculpt_normals,
-                &self.sculpt_stamps,
-                &self.mutable_grid,
-                Vec::new(),
-            ))
-        } else {
-            None
-        };
-
-        let mut effective_brush = self.brush;
-        let pressure_scale = (0.25 + 0.75 * self.pen_pressure.clamp(0.05, 1.0)).clamp(0.25, 1.0);
-        effective_brush.strength = self.brush.strength * pressure_scale;
-
-        let Some(res) = apply_brush_at_world(
-            effective_brush,
-            hx,
-            hz,
-            raise,
-            &mut self.sculpt_positions,
-            &mut self.sculpt_normals,
-            &mut self.mutable_grid,
-            self.gpu_vis.as_mut(),
-            &mut self.sculpt_stamps,
-        ) else {
-            return false;
-        };
-
-        if let Some(mut snap) = pre_snapshot {
-            snap.dirty_chunks = res.dirty_chunks;
-            if self.sculpt_undo_stack.len() >= MAX_SCULPT_UNDO_STEPS {
-                self.sculpt_undo_stack.remove(0);
-                if let Some(idx) = self
-                    .edit_undo_stack
-                    .iter()
-                    .position(|op| *op == EditOp::Sculpt)
-                {
-                    self.edit_undo_stack.remove(idx);
-                }
-            }
-            self.sculpt_undo_stack.push(snap);
-            self.edit_undo_stack.push(EditOp::Sculpt);
-            self.sculpt_redo_stack.clear();
-            self.entity_redo_stack.clear();
-            self.edit_redo_stack.clear();
-            if self.sculpt_drag_active {
-                self.drag_sculpt_undo_pushed = true;
-            }
-        } else if let Some(top) = self.sculpt_undo_stack.last_mut() {
-            top.merge_dirty_chunks(&res.dirty_chunks);
-        }
-
-        self.sculpt_refit_count += 1;
-        self.last_refit_us = res.refit_us;
-        true
-    }
-
-    pub fn undo_sculpt(&mut self) -> bool {
-        let Some(prev) = self.sculpt_undo_stack.pop() else {
-            return false;
-        };
-        let dirty_chunks = prev.dirty_chunks.clone();
-        let current = SculptSnapshot::capture(
-            &self.sculpt_positions,
-            &self.sculpt_normals,
-            &self.sculpt_stamps,
-            &self.mutable_grid,
-            dirty_chunks.clone(),
-        );
-        self.sculpt_redo_stack.push(current);
-
-        let is_terrain = self.vis_scene_source == VisBufferSceneSource::Terrain;
-        restore_sculpt_snapshot(
-            &prev,
-            &dirty_chunks,
-            &mut self.sculpt_positions,
-            &mut self.sculpt_normals,
-            &mut self.sculpt_stamps,
-            &mut self.mutable_grid,
-            if is_terrain {
-                self.gpu_vis.as_mut()
-            } else {
-                None
-            },
-        );
-        if !is_terrain {
-            self.restore_terrain_to_visbuffer();
-        }
-        if let Some(idx) = self
-            .edit_undo_stack
-            .iter()
-            .rposition(|op| *op == EditOp::Sculpt)
-        {
-            self.edit_undo_stack.remove(idx);
-        }
-        self.edit_redo_stack.push(EditOp::Sculpt);
-        true
-    }
-
-    pub fn redo_sculpt(&mut self) -> bool {
-        let Some(next) = self.sculpt_redo_stack.pop() else {
-            return false;
-        };
-        let dirty_chunks = next.dirty_chunks.clone();
-        let current = SculptSnapshot::capture(
-            &self.sculpt_positions,
-            &self.sculpt_normals,
-            &self.sculpt_stamps,
-            &self.mutable_grid,
-            dirty_chunks.clone(),
-        );
-        self.sculpt_undo_stack.push(current);
-
-        let is_terrain = self.vis_scene_source == VisBufferSceneSource::Terrain;
-        restore_sculpt_snapshot(
-            &next,
-            &dirty_chunks,
-            &mut self.sculpt_positions,
-            &mut self.sculpt_normals,
-            &mut self.sculpt_stamps,
-            &mut self.mutable_grid,
-            if is_terrain {
-                self.gpu_vis.as_mut()
-            } else {
-                None
-            },
-        );
-        if !is_terrain {
-            self.restore_terrain_to_visbuffer();
-        }
-        if let Some(idx) = self
-            .edit_redo_stack
-            .iter()
-            .rposition(|op| *op == EditOp::Sculpt)
-        {
-            self.edit_redo_stack.remove(idx);
-        }
-        self.edit_undo_stack.push(EditOp::Sculpt);
-        true
-    }
-
-    pub fn sculpt_undo_len(&self) -> usize {
-        self.sculpt_undo_stack.len()
-    }
-
-    pub fn sculpt_redo_len(&self) -> usize {
-        self.sculpt_redo_stack.len()
-    }
-
-    pub fn undo(&mut self) -> bool {
-        match self.edit_undo_stack.last().copied() {
-            Some(EditOp::Entity) => self.undo_entity_edit(),
-            Some(EditOp::Sculpt) => self.undo_sculpt(),
-            None => {
-                if !self.entity_undo_stack.is_empty() {
-                    self.undo_entity_edit()
-                } else if !self.sculpt_undo_stack.is_empty() {
-                    self.undo_sculpt()
-                } else {
-                    false
-                }
-            }
-        }
-    }
-
-    pub fn redo(&mut self) -> bool {
-        match self.edit_redo_stack.last().copied() {
-            Some(EditOp::Entity) => self.redo_entity_edit(),
-            Some(EditOp::Sculpt) => self.redo_sculpt(),
-            None => {
-                if !self.entity_redo_stack.is_empty() {
-                    self.redo_entity_edit()
-                } else if !self.sculpt_redo_stack.is_empty() {
-                    self.redo_sculpt()
-                } else {
-                    false
-                }
-            }
-        }
-    }
-
-    fn push_entity_undo(&mut self) {
-        if self.entity_undo_stack.len() >= MAX_ENTITY_UNDO_STEPS {
-            self.entity_undo_stack.remove(0);
-            if let Some(idx) = self
-                .edit_undo_stack
-                .iter()
-                .position(|op| *op == EditOp::Entity)
-            {
-                self.edit_undo_stack.remove(idx);
-            }
-        }
-        self.entity_undo_stack.push(self.placed_entities.clone());
-        self.edit_undo_stack.push(EditOp::Entity);
-        self.entity_redo_stack.clear();
-        self.sculpt_redo_stack.clear();
-        self.edit_redo_stack.clear();
-    }
-
-    pub fn place_entity_at_norm(
-        &mut self,
-        norm_x: f32,
-        norm_y: f32,
-        kind: LevelEntityKind,
-    ) -> Option<u64> {
-        if !norm_x.is_finite() || !norm_y.is_finite() {
-            return None;
-        }
-        let view = self.compute_camera_view();
-        let ray_dir = viewport_ray_dir(&view, norm_x.clamp(0.0, 1.0), norm_y.clamp(0.0, 1.0));
-        let (hx, hz) = intersect_terrain_ray(
-            &self.sculpt_positions,
-            view.eye,
-            ray_dir,
-            self.camera_distance(),
-        )?;
-        let hy = sample_terrain_height(&self.sculpt_positions, hx, hz);
-        self.push_entity_undo();
-        let id = self.next_entity_id;
-        self.next_entity_id += 1;
-        let name = format!("{}_{}", kind.as_str(), id);
-        let speed = match kind {
-            LevelEntityKind::PatrolDrone => 5.5,
-            _ => 0.0,
-        };
-        self.placed_entities.push(LevelEntity {
-            id,
-            name,
-            kind,
-            pos: [hx, hy, hz],
-            yaw: 0.0,
-            speed,
-        });
-        self.selected_entity_id = Some(id);
-        Some(id)
-    }
-
-    pub fn select_entity_at_norm(&mut self, norm_x: f32, norm_y: f32) -> Option<u64> {
-        if !norm_x.is_finite() || !norm_y.is_finite() {
-            return None;
-        }
-        let view = self.compute_camera_view();
-        let f = normalize3(view.forward);
-        let world_up = if f[1].abs() > 0.99 {
-            [0.0, 0.0, 1.0]
-        } else {
-            [0.0, 1.0, 0.0]
-        };
-        let right = normalize3(cross3(f, world_up));
-        let up = cross3(right, f);
-        let tan_half_v = (view.fov_y_rad.clamp(0.05, 3.0) * 0.5).tan().max(1e-4);
-        let aspect = (VIEWPORT_3D_W.max(1) as f32) / (VIEWPORT_3D_H.max(1) as f32);
-        let tan_half_h = tan_half_v * aspect;
-
-        let mut best: Option<(u64, f32)> = None;
-        let max_d2 = 0.08_f32 * 0.08_f32;
-        for ent in &self.placed_entities {
-            let rel = [
-                ent.pos[0] - view.eye[0],
-                (ent.pos[1] + 1.0) - view.eye[1],
-                ent.pos[2] - view.eye[2],
-            ];
-            let z_cam = dot3(rel, f);
-            if z_cam <= 0.2 {
-                continue;
-            }
-            let x_ndc = dot3(rel, right) / (z_cam * tan_half_h);
-            let y_ndc = dot3(rel, up) / (z_cam * tan_half_v);
-            let px_norm = 0.5 + 0.5 * x_ndc;
-            let py_norm = 0.5 - 0.5 * y_ndc;
-            let dx = px_norm - norm_x;
-            let dy = py_norm - norm_y;
-            let d2 = dx * dx + dy * dy;
-            if d2 <= max_d2 && best.is_none_or(|(_, bd2)| d2 < bd2) {
-                best = Some((ent.id, d2));
-            }
-        }
-        self.selected_entity_id = best.map(|(id, _)| id);
-        self.selected_entity_id
-    }
-
-    pub fn delete_selected_entity(&mut self) -> bool {
-        let Some(sel_id) = self.selected_entity_id else {
-            return false;
-        };
-        let Some(pos) = self.placed_entities.iter().position(|e| e.id == sel_id) else {
-            self.selected_entity_id = None;
-            return false;
-        };
-        self.push_entity_undo();
-        self.placed_entities.remove(pos);
-        self.selected_entity_id = None;
-        true
-    }
-
-    pub fn undo_entity_edit(&mut self) -> bool {
-        let Some(prev) = self.entity_undo_stack.pop() else {
-            return false;
-        };
-        self.entity_redo_stack.push(self.placed_entities.clone());
-        self.placed_entities = prev;
-        if let Some(sel) = self.selected_entity_id
-            && !self.placed_entities.iter().any(|e| e.id == sel)
-        {
-            self.selected_entity_id = None;
-        }
-        if let Some(idx) = self
-            .edit_undo_stack
-            .iter()
-            .rposition(|op| *op == EditOp::Entity)
-        {
-            self.edit_undo_stack.remove(idx);
-        }
-        self.edit_redo_stack.push(EditOp::Entity);
-        true
-    }
-
-    pub fn redo_entity_edit(&mut self) -> bool {
-        let Some(next) = self.entity_redo_stack.pop() else {
-            return false;
-        };
-        self.entity_undo_stack.push(self.placed_entities.clone());
-        self.placed_entities = next;
-        if let Some(sel) = self.selected_entity_id
-            && !self.placed_entities.iter().any(|e| e.id == sel)
-        {
-            self.selected_entity_id = None;
-        }
-        if let Some(idx) = self
-            .edit_redo_stack
-            .iter()
-            .rposition(|op| *op == EditOp::Entity)
-        {
-            self.edit_redo_stack.remove(idx);
-        }
-        self.edit_undo_stack.push(EditOp::Entity);
-        true
-    }
-
-    pub fn move_selected_entity_to_norm(
-        &mut self,
-        norm_x: f32,
-        norm_y: f32,
-        push_undo: bool,
-    ) -> bool {
-        let Some(sel_id) = self.selected_entity_id else {
-            return false;
-        };
-        if !norm_x.is_finite() || !norm_y.is_finite() {
-            return false;
-        }
-        let view = self.compute_camera_view();
-        let ray_dir = viewport_ray_dir(&view, norm_x.clamp(0.0, 1.0), norm_y.clamp(0.0, 1.0));
-        let Some((hx, hz)) = intersect_terrain_ray(
-            &self.sculpt_positions,
-            view.eye,
-            ray_dir,
-            self.camera_distance(),
-        ) else {
-            return false;
-        };
-        let hy = sample_terrain_height(&self.sculpt_positions, hx, hz);
-        if push_undo {
-            self.push_entity_undo();
-        }
-        if let Some(ent) = self.placed_entities.iter_mut().find(|e| e.id == sel_id) {
-            ent.pos = [hx, hy, hz];
-            true
-        } else {
-            false
-        }
-    }
-
-    pub fn apply_playable_level(&mut self, level: &PlayableLevel) -> Result<(), String> {
-        let mut base = if let Some(ref hf) = level.heightfield {
-            let vx = TERRAIN_NX + 1;
-            let vz = TERRAIN_NZ + 1;
-            let mut sampled = Vec::with_capacity(vx * vz);
-            for iz in 0..vz {
-                let nz = iz as f32 / TERRAIN_NZ as f32;
-                for ix in 0..vx {
-                    let nx = ix as f32 / TERRAIN_NX as f32;
-                    sampled.push(hf.sample_bilinear(nx, nz));
-                }
-            }
-            SourceMesh::from_heightfield(
-                vx,
-                vz,
-                &sampled,
-                TERRAIN_WORLD_SIZE,
-                level.terrain_height_scale.max(TERRAIN_HEIGHT_SCALE),
-            )?
-        } else {
-            SourceMesh::terrain_grid(
-                TERRAIN_NX,
-                TERRAIN_NZ,
-                TERRAIN_WORLD_SIZE,
-                TERRAIN_HEIGHT_SCALE,
-            )
-        };
-        let half = TERRAIN_WORLD_SIZE * 0.5;
-        let cell_x = TERRAIN_WORLD_SIZE / TERRAIN_NX as f32;
-        let cell_z = TERRAIN_WORLD_SIZE / TERRAIN_NZ as f32;
-        let vx = TERRAIN_NX + 1;
-
-        for stamp in &level.sculpt_stamps {
-            if stamp.radius <= 1e-4 {
-                continue;
-            }
-            let r2_max = stamp.radius * stamp.radius;
-            let ix_min = (((stamp.center[0] - stamp.radius + half) / cell_x).floor() as isize)
-                .clamp(0, TERRAIN_NX as isize) as usize;
-            let ix_max = (((stamp.center[0] + stamp.radius + half) / cell_x).ceil() as isize)
-                .clamp(0, TERRAIN_NX as isize) as usize;
-            let iz_min = (((stamp.center[2] - stamp.radius + half) / cell_z).floor() as isize)
-                .clamp(0, TERRAIN_NZ as isize) as usize;
-            let iz_max = (((stamp.center[2] + stamp.radius + half) / cell_z).ceil() as isize)
-                .clamp(0, TERRAIN_NZ as isize) as usize;
-            for iz in iz_min..=iz_max {
-                for ix in ix_min..=ix_max {
-                    let idx = iz * vx + ix;
-                    let dx = base.positions[idx][0] - stamp.center[0];
-                    let dz = base.positions[idx][2] - stamp.center[2];
-                    let d2 = dx * dx + dz * dz;
-                    if d2 < r2_max {
-                        let u = 1.0 - d2 / r2_max;
-                        let w = u * u;
-                        base.positions[idx][1] =
-                            (base.positions[idx][1] + stamp.delta_y * w).clamp(-8.0, 36.0);
-                    }
-                }
-            }
-        }
-
-        sculpt::recompute_terrain_normals(
-            &base.positions,
-            &mut base.normals,
-            0,
-            TERRAIN_NX,
-            0,
-            TERRAIN_NZ,
-        );
-
-        self.sculpt_positions = base.positions.clone();
-        self.sculpt_normals = base.normals.clone();
-        self.mutable_grid = MutableClusterGrid::with_chunks(base, TERRAIN_CHUNKS, TERRAIN_CHUNKS);
-        self.gi_grid = build_terrain_gi_grid(&self.mutable_grid.dag);
-        self.active_instanced_scene = None;
-        self.model_visible = false;
-        self.imported_dag = None;
-        self.imported_focus = None;
-        self.hero_mesh_active = false;
-        self.vis_scene_source = VisBufferSceneSource::Terrain;
-        self.last_gpu_cut_stats = None;
-        if let Some(ref mut vis) = self.gpu_vis {
-            vis.upload_scene(&self.mutable_grid.dag, Some(&self.gi_grid));
-        }
-
-        self.sculpt_stamps = level.sculpt_stamps.clone();
-        self.placed_entities = level.entities.clone();
-        self.loaded_heightfield = level.heightfield.clone();
-        self.authored_level_name = Some(level.name.clone());
-        self.active_biome = level.biome;
-        self.next_entity_id = self
-            .placed_entities
-            .iter()
-            .map(|e| e.id)
-            .max()
-            .unwrap_or(0)
-            + 1;
-        self.entity_undo_stack.clear();
-        self.entity_redo_stack.clear();
-        self.sculpt_undo_stack.clear();
-        self.sculpt_redo_stack.clear();
-        self.edit_undo_stack.clear();
-        self.edit_redo_stack.clear();
-        self.drag_entity_undo_pushed = false;
-        self.sculpt_drag_active = false;
-        self.drag_sculpt_undo_pushed = false;
-        self.selected_entity_id = None;
-        self.playtest = None;
-
-        let view = self.compute_camera_view();
-        self.last_cut = self.mutable_grid.dag.select_cut(&view, &self.cut_config);
-        Ok(())
-    }
-
-    pub fn load_level_from_path(&mut self, path: &Path) -> Result<PlayableLevel, String> {
-        let level = PlayableLevel::load_from_path(path).map_err(|e| e.to_string())?;
-        self.apply_playable_level(&level)?;
-        self.cli_level_input = Some(
-            path.file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or("level.bslevel")
-                .to_string(),
-        );
-        self.last_level_status = format!("loaded {}", path.display());
-        self.mark_level_saved();
-        Ok(level)
     }
 
     /// Loads a Wavefront `.obj` mesh from disk directly into the Studio GPU VisBuffer (`AG-7`/`AG-8`).
@@ -1229,83 +692,6 @@ impl DesktopStudioApp {
         );
         self.note_imported_mesh(fname, true);
         Ok(tri_count)
-    }
-
-    /// Cycles the active terrain biome (`Alpine -> Forest -> Volcanic -> Alpine`),
-    /// re-tints terrain & GI palette, and re-uploads to GPU VisBuffer.
-    pub fn cycle_biome(&mut self) -> LevelBiome {
-        self.active_biome = match self.active_biome {
-            LevelBiome::Alpine => LevelBiome::Forest,
-            LevelBiome::Forest => LevelBiome::Volcanic,
-            LevelBiome::Volcanic => LevelBiome::Alpine,
-        };
-        self.apply_biome_palette();
-        self.active_biome
-    }
-
-    fn apply_biome_palette(&mut self) {
-        let mut min_y = f32::INFINITY;
-        let mut max_y = f32::NEG_INFINITY;
-        for p in &self.sculpt_positions {
-            min_y = min_y.min(p[1]);
-            max_y = max_y.max(p[1]);
-        }
-        let inv_span = 1.0 / (max_y - min_y).max(0.25);
-        let mut colors = Vec::with_capacity(self.sculpt_positions.len());
-        for p in &self.sculpt_positions {
-            let h = ((p[1] - min_y) * inv_span).clamp(0.0, 1.0);
-            let col = match self.active_biome {
-                LevelBiome::Alpine => {
-                    if h < 0.35 {
-                        lerp3([0.16, 0.34, 0.22], [0.38, 0.42, 0.48], h / 0.35)
-                    } else if h < 0.72 {
-                        lerp3([0.38, 0.42, 0.48], [0.58, 0.62, 0.68], (h - 0.35) / 0.37)
-                    } else {
-                        lerp3([0.58, 0.62, 0.68], [0.90, 0.93, 0.98], (h - 0.72) / 0.28)
-                    }
-                }
-                LevelBiome::Forest => {
-                    if h < 0.45 {
-                        lerp3([0.12, 0.34, 0.14], [0.22, 0.48, 0.19], h / 0.45)
-                    } else {
-                        lerp3([0.22, 0.48, 0.19], [0.42, 0.36, 0.24], (h - 0.45) / 0.55)
-                    }
-                }
-                LevelBiome::Volcanic => {
-                    if h < 0.55 {
-                        lerp3([0.14, 0.13, 0.15], [0.28, 0.22, 0.20], h / 0.55)
-                    } else {
-                        lerp3([0.28, 0.22, 0.20], [0.82, 0.30, 0.12], (h - 0.55) / 0.45)
-                    }
-                }
-            };
-            colors.push(col);
-        }
-
-        let mesh = SourceMesh {
-            positions: self.sculpt_positions.clone(),
-            normals: self.sculpt_normals.clone(),
-            colors,
-            indices: self.mutable_grid.mesh.indices.clone(),
-            is_foliage: false,
-        };
-        self.mutable_grid = MutableClusterGrid::with_chunks(mesh, TERRAIN_CHUNKS, TERRAIN_CHUNKS);
-        let (sun_dir, sun_col, sky_col) = match self.active_biome {
-            LevelBiome::Alpine => ([0.45, 0.85, 0.30], [2.4, 2.25, 1.95], [0.45, 0.65, 0.95]),
-            LevelBiome::Forest => ([0.38, 0.82, -0.42], [2.4, 2.15, 1.55], [0.36, 0.62, 0.48]),
-            LevelBiome::Volcanic => ([-0.62, 0.52, 0.58], [2.5, 1.35, 0.75], [0.42, 0.24, 0.28]),
-        };
-        self.gi_grid =
-            build_terrain_gi_grid_with_sun(&self.mutable_grid.dag, sun_dir, sun_col, sky_col);
-        if self.vis_scene_source == VisBufferSceneSource::Terrain
-            && let Some(ref mut vis) = self.gpu_vis
-        {
-            vis.set_sun_direction(sun_dir);
-            vis.upload_scene(&self.mutable_grid.dag, Some(&self.gi_grid));
-        }
-        let view = self.compute_camera_view();
-        self.last_cut = self.dag().select_cut(&view, &self.cut_config);
-        self.mode_status = format!("biome: {}", self.active_biome.as_str().to_ascii_uppercase());
     }
 
     fn refresh_canvas_from_proc_graph(&mut self, action_label: &str) -> Result<(), String> {
@@ -1412,45 +798,6 @@ impl DesktopStudioApp {
         self.cached_occt_cad_vis_mesh = None;
     }
 
-    /// Populates a structured 8-entity playable course (1 spawn, 4 crystals, 2 drones, 1 landmark)
-    /// across the terrain when no custom entities have been placed yet.
-    pub fn populate_authored_demo_course(&mut self) {
-        if !self.placed_entities.is_empty() {
-            return;
-        }
-        let specs = [
-            (0.50_f32, 0.50_f32, LevelEntityKind::PlayerSpawn),
-            (0.36, 0.42, LevelEntityKind::Crystal),
-            (0.64, 0.40, LevelEntityKind::Crystal),
-            (0.62, 0.64, LevelEntityKind::Crystal),
-            (0.38, 0.66, LevelEntityKind::Crystal),
-            (0.50, 0.34, LevelEntityKind::PatrolDrone),
-            (0.50, 0.68, LevelEntityKind::PatrolDrone),
-            (0.74, 0.52, LevelEntityKind::Prop),
-        ];
-        for (nx, ny, kind) in specs {
-            if self.place_entity_at_norm(nx, ny, kind).is_none() {
-                let hx = (nx - 0.5) * (TERRAIN_WORLD_SIZE * 0.45);
-                let hz = (ny - 0.5) * (TERRAIN_WORLD_SIZE * 0.45);
-                let hy = sample_terrain_height(&self.sculpt_positions, hx, hz);
-                let id = self.next_entity_id;
-                self.next_entity_id += 1;
-                let speed = match kind {
-                    LevelEntityKind::PatrolDrone => 5.5,
-                    _ => 0.0,
-                };
-                self.placed_entities.push(LevelEntity {
-                    id,
-                    name: format!("{}_{}", kind.as_str(), id),
-                    kind,
-                    pos: [hx, hy, hz],
-                    yaw: 0.0,
-                    speed,
-                });
-            }
-        }
-    }
-
     /// Evaluates `groups/shell/timeline` `AnimationDriver`, `AudioDriver`, and `VideoDriver` at the current playhead.
     pub fn evaluate_live_timeline(&mut self) {
         let len_ticks =
@@ -1551,20 +898,6 @@ impl DesktopStudioApp {
         self.move_media_history(true)
     }
 
-    /// Generates the active Geo DEM preset via `gis-core`, applies it to the Studio terrain, and exports `BSLEVEL 1`.
-    pub fn apply_geo_dem_to_terrain(&mut self) -> Result<PlayableLevel, String> {
-        let level = capability_pipeline::build_real_geo_level(
-            &mut self.workspace.interactive.geo,
-            &mut self.workspace.context.doc,
-        )?;
-        self.apply_playable_level(&level)?;
-        let out_path = resolve_scratch_file("geo-terrain.bslevel");
-        level.save_to_path(&out_path).map_err(|e| e.to_string())?;
-        self.last_level_status = format!("geo DEM saved {}", out_path.display());
-        self.mode_status = format!("DEM {} -> terrain", level.name);
-        Ok(level)
-    }
-
     pub fn is_dev_text_editing(&self) -> bool {
         self.active_studio == StudioId::DevSelfHost && self.workspace.interactive.dev.editing
     }
@@ -1663,37 +996,6 @@ impl DesktopStudioApp {
             inspection.mesh_count
         );
         Ok(inspection)
-    }
-
-    /// Inspects the currently loaded USD stage, or the tracked Forge fixture (`transforms.usda`).
-    pub fn dcc_stage_inspect_default_usd(&mut self) -> Result<dcc_stage::UsdStageInspection, String> {
-        let existing = self
-            .workspace
-            .interactive
-            .dcc
-            .session()
-            .and_then(|s| s.state.usd_stage_path.as_deref())
-            .map(PathBuf::from)
-            .filter(|p| p.is_file());
-        let usd_path = if let Some(path) = existing {
-            path
-        } else {
-            let forge_root = resolve_forge_and_repo_roots()
-                .map(|(forge, _)| forge)
-                .ok_or_else(|| "unable to locate forge root for USD fixture".to_owned())?;
-            let primary = forge_root.join("core/scene/tests/fixtures/usd/transforms.usda");
-            if primary.is_file() {
-                primary
-            } else {
-                let alt = forge_root.join("core/scene/tests/fixtures/usd/hierarchy.usda");
-                if alt.is_file() {
-                    alt
-                } else {
-                    return Err("no tracked USD fixture found in core/scene/tests/fixtures/usd".to_owned());
-                }
-            }
-        };
-        self.dcc_stage_inspect_usd(&usd_path, None, None)
     }
 
     /// Loads a rigged glTF character (e.g. `rigged_biped.gltf`) into the active DCC Stage session.
@@ -1801,102 +1103,6 @@ impl DesktopStudioApp {
             .render_lookdev_turnaround(out_dir, config)?;
         self.mode_status = format!("turnaround {} frames", result.frames.len());
         Ok(result)
-    }
-
-    pub fn toggle_playtest(&mut self) -> bool {
-        if self.playtest.is_some() {
-            self.playtest = None;
-            return false;
-        }
-        let spawn = self
-            .placed_entities
-            .iter()
-            .find(|e| e.kind == LevelEntityKind::PlayerSpawn)
-            .map(|e| e.pos)
-            .unwrap_or([0.0, sample_terrain_height(&self.sculpt_positions, 0.0, 0.0), 0.0]);
-        let total_crystals = self
-            .placed_entities
-            .iter()
-            .filter(|e| e.kind == LevelEntityKind::Crystal)
-            .count();
-        self.sculpt_mode = false;
-        self.placement_tool = PlacementTool::Orbit;
-        self.playtest = Some(PlaytestState {
-            player_pos: spawn,
-            player_yaw: 0.0,
-            collected_ids: Vec::new(),
-            active_entities: self.placed_entities.clone(),
-            drone_phase: 0.0,
-            total_crystals,
-            distance_moved: 0.0,
-        });
-        true
-    }
-
-    pub fn step_playtest(&mut self, forward_input: f32, right_input: f32, dt: f32) -> bool {
-        let Some(mut pie) = self.playtest.take() else {
-            return false;
-        };
-        let dt = dt.clamp(0.0, 0.25);
-        let cam = self.compute_camera_view();
-        let fx = cam.forward[0];
-        let fz = cam.forward[2];
-        let flen = (fx * fx + fz * fz).sqrt().max(1e-4);
-        let fwd_xz = [fx / flen, fz / flen];
-        let right_xz = [-fwd_xz[1], fwd_xz[0]];
-
-        let move_x = fwd_xz[0] * forward_input + right_xz[0] * right_input;
-        let move_z = fwd_xz[1] * forward_input + right_xz[1] * right_input;
-        let move_len = (move_x * move_x + move_z * move_z).sqrt();
-        if move_len > 1e-4 && dt > 0.0 {
-            let speed = 18.0_f32;
-            let step = speed * dt;
-            let half = TERRAIN_WORLD_SIZE * 0.5 - 1.0;
-            let old_x = pie.player_pos[0];
-            let old_z = pie.player_pos[2];
-            pie.player_pos[0] = (old_x + (move_x / move_len) * step).clamp(-half, half);
-            pie.player_pos[2] = (old_z + (move_z / move_len) * step).clamp(-half, half);
-            pie.player_yaw = (move_x / move_len).atan2(move_z / move_len);
-            let dx = pie.player_pos[0] - old_x;
-            let dz = pie.player_pos[2] - old_z;
-            pie.distance_moved += (dx * dx + dz * dz).sqrt();
-        }
-        pie.player_pos[1] =
-            sample_terrain_height(&self.sculpt_positions, pie.player_pos[0], pie.player_pos[2]);
-
-        pie.drone_phase += dt;
-        let drone_delta = 1.8 * dt;
-        for ent in &mut pie.active_entities {
-            if ent.kind == LevelEntityKind::PatrolDrone {
-                let ang = pie.drone_phase * 2.2 + ent.id as f32;
-                let half = TERRAIN_WORLD_SIZE * 0.5 - 1.0;
-                ent.pos[0] = (ent.pos[0] + ang.cos() * drone_delta).clamp(-half, half);
-                ent.pos[2] = (ent.pos[2] + ang.sin() * drone_delta).clamp(-half, half);
-                ent.pos[1] = sample_terrain_height(&self.sculpt_positions, ent.pos[0], ent.pos[2]);
-            }
-        }
-
-        let px = pie.player_pos[0];
-        let pz = pie.player_pos[2];
-        let mut newly_collected = Vec::new();
-        pie.active_entities.retain(|ent| {
-            if ent.kind == LevelEntityKind::Crystal {
-                let dx = ent.pos[0] - px;
-                let dz = ent.pos[2] - pz;
-                if dx * dx + dz * dz <= 9.0 {
-                    newly_collected.push(ent.id);
-                    return false;
-                }
-            }
-            true
-        });
-        if !newly_collected.is_empty() {
-            pie.collected_ids.extend(newly_collected);
-            let all_done = pie.collected_ids.len() >= pie.total_crystals && pie.total_crystals > 0;
-            self.pie_audio_trigger = Some(if all_done { 2 } else { 1 });
-        }
-        self.playtest = Some(pie);
-        true
     }
 
     pub fn active_preset(&self) -> &StudioPreset {
@@ -2364,13 +1570,4 @@ pub(crate) fn build_studio_timeline() -> Timeline {
             },
         ],
     }
-}
-
-fn lerp3(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
-    let u = t.clamp(0.0, 1.0);
-    [
-        a[0] + (b[0] - a[0]) * u,
-        a[1] + (b[1] - a[1]) * u,
-        a[2] + (b[2] - a[2]) * u,
-    ]
 }
