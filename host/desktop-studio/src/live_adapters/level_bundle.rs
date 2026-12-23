@@ -269,6 +269,24 @@ pub fn adapt_level_to_bundle(
 ) -> Result<AdaptedGameBundle, LevelBundleError> {
     validate_safe_name(&options.bundle_name, MAX_BUNDLE_NAME_LEN)
         .map_err(LevelBundleError::BundleName)?;
+    // Build the bounded lookup before general level validation so duplicate
+    // IDs keep the adapter's entity diagnostic and never replace an entry.
+    if !(MIN_ENTITIES..=MAX_ENTITIES).contains(&level.entities.len()) {
+        return Err(LevelBundleError::Entity(format!(
+            "entity count {} out of range {MIN_ENTITIES}..={MAX_ENTITIES}",
+            level.entities.len()
+        )));
+    }
+
+    let mut entity_by_id = BTreeMap::new();
+    for ent in &level.entities {
+        if entity_by_id.insert(ent.id, ent).is_some() {
+            return Err(LevelBundleError::Entity(format!(
+                "duplicate entity id {}",
+                ent.id
+            )));
+        }
+    }
     level
         .validate()
         .map_err(|e| LevelBundleError::Level(e.to_string()))?;
@@ -283,14 +301,6 @@ pub fn adapt_level_to_bundle(
         ));
     }
 
-    if !(MIN_ENTITIES..=MAX_ENTITIES).contains(&level.entities.len()) {
-        return Err(LevelBundleError::Entity(format!(
-            "entity count {} out of range {MIN_ENTITIES}..={MAX_ENTITIES}",
-            level.entities.len()
-        )));
-    }
-
-    let mut entity_by_id = BTreeMap::new();
     let mut seen_names = BTreeSet::new();
     let mut spawn_entity: Option<&LevelEntity> = None;
 
@@ -302,12 +312,6 @@ pub fn adapt_level_to_bundle(
             return Err(LevelBundleError::Entity(format!(
                 "duplicate entity name '{}'",
                 ent.name
-            )));
-        }
-        if entity_by_id.insert(ent.id, ent).is_some() {
-            return Err(LevelBundleError::Entity(format!(
-                "duplicate entity id {}",
-                ent.id
             )));
         }
         let world_pos = [ent.pos[0] as f64, ent.pos[1] as f64, ent.pos[2] as f64];
