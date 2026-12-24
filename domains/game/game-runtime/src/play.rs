@@ -2761,8 +2761,7 @@ mod tests {
     fn assert_matches_analytical(
         buf: &[u8],
         depth: &[f32],
-        w: usize,
-        h: usize,
+        (w, h): (usize, usize),
         cam: &CamBasis,
         verts: [[f32; 3]; 3],
         cols: [[f32; 3]; 3],
@@ -2833,7 +2832,7 @@ mod tests {
         let mut buf_a = vec![0u8; w * h * 4];
         let mut depth_a = vec![0.0f32; w * h];
         draw_world_triangle(&mut buf_a, &mut depth_a, (w, h), &cam, verts, cols, None);
-        let checked = assert_matches_analytical(&buf_a, &depth_a, w, h, &cam, verts, cols, 0.25);
+        let checked = assert_matches_analytical(&buf_a, &depth_a, (w, h), &cam, verts, cols, 0.25);
         assert!(checked > 500, "expected large triangle coverage, got {checked}");
 
         // Sample a pixel midway between near red vertex and far green/blue vertices.
@@ -2890,7 +2889,7 @@ mod tests {
                 None,
             );
             let checked =
-                assert_matches_analytical(&ref_buf, &ref_depth, w, h, &cam, verts, cols, 0.25);
+                assert_matches_analytical(&ref_buf, &ref_depth, (w, h), &cam, verts, cols, 0.25);
             assert!(checked > 100, "expected clipped coverage, got {checked}");
 
             // All cyclic rotations and reversed winding must produce identical
