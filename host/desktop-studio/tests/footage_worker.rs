@@ -242,6 +242,54 @@ fn finish(app: &mut App, id: u64) -> (bool, String) {
 }
 
 #[test]
+fn live_delivery_preserves_its_own_mix_when_reused_as_bound_footage() {
+    let edit = Edit(scratch::create_dir(std::env::temp_dir(), "bound mix"));
+    fs::create_dir(edit.0.join("project")).unwrap();
+    fs::write(
+        edit.source(),
+        include_bytes!("../../../platform/mediaio/tests/fixtures/wav/golden_s16_stereo_48k.wav"),
+    )
+    .unwrap();
+    let mut app = edit.app(|_| Ok(()));
+    app.run_script_text("media_live_delivery reel").unwrap();
+    let root = edit.0.join("project/edit_artifacts/live/media");
+    let mix = root.join("reel/reel_mix.wav");
+    let original = fs::read(&mix).unwrap();
+    app.bind_media_clip(3, &mix).unwrap();
+    let index = app.artifact_index().unwrap();
+    let records = |app: &App| {
+        app.workspace
+            .context
+            .doc
+            .db
+            .records()
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    let before = records(&app);
+    let attempt = app.run_script_text("media_live_delivery reel -30");
+    assert!(
+        fs::read(&mix).unwrap() == original,
+        "delivery overwrote bound audio"
+    );
+    let error = attempt.unwrap_err();
+    assert!(
+        error.contains("bound") && error.contains("reel_mix.wav"),
+        "{error}"
+    );
+    assert_eq!(app.artifact_index().unwrap(), index);
+    assert!(records(&app) == before);
+    assert_eq!(app.check_project_artifacts().unwrap().intact, 4);
+    assert_eq!(fs::read_dir(root.join("reel")).unwrap().count(), 4);
+
+    app.run_script_text("media_live_delivery alternate -30")
+        .unwrap();
+    assert!(fs::read(&mix).unwrap() == original);
+    assert!(fs::read(root.join("alternate/alternate_mix.wav")).unwrap() != original);
+    assert_eq!(app.check_project_artifacts().unwrap().intact, 8);
+}
+
+#[test]
 fn script_waits_for_bound_delivery_before_query_save_and_cold_reopen() {
     let edit = Edit::new();
     let mut app = edit.app(|_| Ok(()));
