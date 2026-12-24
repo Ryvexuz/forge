@@ -1,7 +1,10 @@
 //! Small real FFV1 and stereo inputs shared by the Media host tests.
 use crate::scratch;
 use desktop_studio::{
-    DesktopStudioApp as App, studio_shell::StudioId, win32_host::HostEvent as Event,
+    DesktopStudioApp as App,
+    modes_ui::{MEDIA_SPLIT_BTN, ModeUiFrame, UiRect},
+    studio_shell::StudioId,
+    win32_host::HostEvent as Event,
 };
 use mediaio::{
     codec::{CodecRegistry, ColorMetadata, Rational, VideoCodec, VideoStreamConfig},
@@ -91,15 +94,30 @@ pub fn app() -> App {
     app
 }
 
-pub fn click(a: &mut App, x: i32, y: i32) {
-    assert!(a.handle_event(Event::Click { x, y }).unwrap());
+#[track_caller]
+pub fn click(a: &mut App, button: UiRect) {
+    let rect = ModeUiFrame::from_layout(a.framebuffer().layout()).rect(button);
+    let press = Event::ViewportPointerDown {
+        x: rect.x + rect.w / 2,
+        y: rect.y + rect.h / 2,
+        right_button: false,
+        shift: false,
+    };
+    assert!(a.handle_event(press).unwrap());
+    assert!(a.handle_event(Event::ViewportPointerUp).unwrap());
 }
 
+#[track_caller]
 pub fn split(a: &mut App, at: f32) {
     a.workspace.interactive.media.scrub_to(at);
     let len = a.workspace.interactive.media.clips.len();
-    click(a, 153, 154);
-    assert_eq!(a.workspace.interactive.media.clips.len(), len + 1);
+    click(a, MEDIA_SPLIT_BTN);
+    assert_eq!(
+        a.workspace.interactive.media.clips.len(),
+        len + 1,
+        "{}",
+        a.mode_status
+    );
 }
 
 #[track_caller]
