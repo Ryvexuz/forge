@@ -639,8 +639,7 @@ impl DesktopStudioApp {
             response.push_str(warning);
         }
         if let Some(warning) = cleanup {
-            self.mode_status.push_str(". ");
-            self.mode_status.push_str(&warning);
+            add_publication_notice(&mut self.mode_status, run.area, &warning);
             response.push_str(";cleanup_warning=");
             response.push_str(&clean(&warning));
         }
