@@ -1781,19 +1781,33 @@ fn validate_ws_config(c: MediaWorkspaceConfig) -> Result<(), String> {
     Ok(())
 }
 
-fn validate_live_audio_budget(
+/// Shared by restore, interactive preview and delivery. Check the whole edit
+/// before loading a single source, including the generated audio lanes.
+pub(crate) fn validate_live_audio_budget(
     media: &MediaStudioState,
     config: MediaWorkspaceConfig,
 ) -> Result<(), String> {
-    let per_frame = u64::from(config.sample_rate / config.fps);
+    let per_frame = u64::from(
+        config
+            .sample_rate
+            .checked_div(config.fps)
+            .filter(|&n| n != 0)
+            .ok_or("invalid media workspace clock")?,
+    );
     let mut total_samples = 0u64;
     for clip in &media.clips {
+        if !clip.start_sec.is_finite() || !clip.duration_sec.is_finite() {
+            return Err("invalid media clip interval".into());
+        }
+        let (start, frames) = crate::media_workspace::clip_frames(clip, config.fps);
+        start
+            .checked_add(frames)
+            .and_then(|end| end.checked_mul(per_frame))
+            .ok_or("media clip interval overflow")?;
         if clip.track == 0 {
             continue;
         }
-        let frames = (f64::from(clip.duration_sec.max(0.0)) * f64::from(config.fps)).round() as u64;
         let samples = frames
-            .max(1)
             .checked_mul(per_frame)
             .ok_or("media audio sample count overflow")?;
         total_samples = total_samples
