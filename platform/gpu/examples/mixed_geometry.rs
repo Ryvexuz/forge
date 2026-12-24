@@ -93,13 +93,14 @@ fn main() {
     // SAFETY: single-threaded startup, before constructing the Vulkan instance.
     unsafe {
         std::env::set_var("WGPU_VALIDATION", "1");
-        // wgpu 24 also gates VK_EXT_debug_utils on DEBUG. Without its callback
+        // wgpu also gates VK_EXT_debug_utils on DEBUG. Without its callback
         // GpuLogger cannot verify synchronization validation or count errors.
         std::env::set_var("WGPU_DEBUG", "1");
         std::env::set_var("VK_LAYER_MESSAGE_ID_FILTER", "");
     }
     log::set_logger(&GpuLogger).unwrap();
-    log::set_max_level(log::LevelFilter::Info);
+    // wgpu passes the layer's information messages, which confirm what it checks, on as debug ones.
+    log::set_max_level(log::LevelFilter::Debug);
     let mut pt = GpuPathTracer::with_backend(BackendKind::Vulkan).unwrap();
     let info = pt.context().adapter.get_info();
     println!(

@@ -306,8 +306,8 @@ impl ExplicitWgpu {
         });
         let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("warp-pl"),
-            bind_group_layouts: &[&bgl],
-            push_constant_ranges: &[],
+            bind_group_layouts: &[Some(&bgl)],
+            immediate_size: 0,
         });
         let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
             label: Some("warp-pipe"),
@@ -401,9 +401,9 @@ impl ExplicitWgpu {
         let slice = staging.slice(..);
         let (tx, rx) = std::sync::mpsc::channel();
         slice.map_async(wgpu::MapMode::Read, move |r| { let _ = tx.send(r); });
-        self.device.poll(wgpu::Maintain::Wait);
+        gpu::wait_idle(&self.device);
         rx.recv().unwrap().map_err(|e| format!("{e}"))?;
-        let raw = slice.get_mapped_range();
+        let raw = slice.get_mapped_range().expect("the buffer is mapped");
         let out = cast_slice::<u8, [f32; 4]>(&raw)[..pixel_count].to_vec();
         drop(raw);
         staging.unmap();

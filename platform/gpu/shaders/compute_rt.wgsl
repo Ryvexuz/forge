@@ -1702,8 +1702,8 @@ fn main(
         }
     }
 
-    // See the rt-ray-stats allocation in compute_rt.rs for the Naga 24
-    // validation errors. Use one storage slice per group, including zeroes
+    // See the rt-ray-stats allocation in compute_rt.rs for the
+    // validation errors this avoids. Use one storage slice per group, including zeroes
     // for edge lanes, and read back only the compact prefix of group totals.
     let index = group.y * groups.x + group.x;
     let base = groups.x * groups.y + index * 63u;

@@ -22,8 +22,7 @@ use crate::{
 pub const RAY_QUERY_HW_WGSL: &str = include_str!("../shaders/ray_query_hw.wgsl");
 pub const RAY_QUERY_BVH_WGSL: &str = include_str!("../shaders/ray_query_bvh.wgsl");
 
-pub(crate) const HW_RT_FEATURES: wgpu::Features = wgpu::Features::EXPERIMENTAL_RAY_TRACING_ACCELERATION_STRUCTURE
-    .union(wgpu::Features::EXPERIMENTAL_RAY_QUERY);
+pub(crate) const HW_RT_FEATURES: wgpu::Features = wgpu::Features::EXPERIMENTAL_RAY_QUERY;
 
 /// Batched ray descriptor (`32` bytes).
 #[repr(C)]
@@ -133,7 +132,7 @@ enum AccelState {
         blases: Vec<wgpu::Blas>,
         _vbufs: Vec<wgpu::Buffer>,
         _ibufs: Vec<wgpu::Buffer>,
-        tlas_pkg: wgpu::TlasPackage,
+        tlas_pkg: wgpu::Tlas,
         instance_count: u32,
     },
     Compute {
@@ -157,18 +156,12 @@ struct ServiceState {
 
 /// Builds (or rebuilds after an instance edit) the ray-query TLAS from `instances`.
 ///
-/// Vulkan SYNC-HAZARD-READ-AFTER-WRITE on wgpu-core 24.0.5's instances_buffer: the safe
-/// `build_acceleration_structures` records vkCmdCopyBuffer into it and
-/// vkCmdBuildAccelerationStructuresKHR reading it in one command buffer, and wgpu-hal 24.0.4's
-/// barrier misses SHADER_READ at ACCELERATION_STRUCTURE_BUILD. As in `compute_rt::build_tlas`,
-/// serialize the instance records through the Vulkan HAL into a separate `TLAS_INPUT` buffer,
-/// wait for that upload, then build from it. Other backends keep the safe path. Remove after the
-/// wgpu upgrade fixes the barrier.
+/// Returns when the build has finished.
 fn build_rq_tlas(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     label: &str,
-    pkg: &wgpu::TlasPackage,
+    pkg: &wgpu::Tlas,
     blases: &[wgpu::Blas],
     instances: &[RayQueryInstance],
 ) -> Result<(), GpuError> {
@@ -183,55 +176,9 @@ fn build_rq_tlas(
     }
     let mut encoder =
         device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some(label) });
-    #[cfg(any(target_os = "linux", target_os = "windows", target_os = "android"))]
-    {
-        use wgpu::hal::Device as _;
-        // SAFETY: the callback only serializes descriptors, never retaining or destroying the device.
-        let records = unsafe {
-            device.as_hal::<wgpu::hal::api::Vulkan, _, _>(|vk| {
-                let Some(vk) = vk else { return Ok(None) };
-                let mut bytes = Vec::with_capacity(64 * instances.len());
-                for inst in instances {
-                    let blas_address = blases[inst.mesh_id as usize].handle().ok_or_else(|| {
-                        GpuError::InvalidInput("missing Vulkan BLAS address".into())
-                    })?;
-                    bytes.extend(vk.tlas_instance_to_bytes(wgpu::hal::TlasInstance {
-                        transform: inst.transform,
-                        custom_index: inst.custom_index & 0x00FF_FFFF,
-                        mask: inst.mask,
-                        blas_address,
-                    }));
-                }
-                Ok::<_, GpuError>(Some(bytes))
-            })
-        }?;
-        if let Some(bytes) = records {
-            let input = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("rq-tlas-input"),
-                contents: &bytes,
-                usage: wgpu::BufferUsages::TLAS_INPUT,
-            });
-            queue.submit([]);
-            device.poll(wgpu::Maintain::Wait);
-            let entry = wgpu::TlasBuildEntry {
-                tlas: pkg.tlas(),
-                instance_buffer: &input,
-                instance_count: instances.len() as u32,
-            };
-            // SAFETY: the Vulkan HAL encoded exactly one valid record per instance, each naming
-            // a BLAS that both callers built and waited for. `AccelState::Hardware` keeps those
-            // BLASes alive and unchanged for as long as the TLAS exists, including updates.
-            unsafe {
-                encoder.build_acceleration_structures_unsafe_tlas([], [&entry]);
-            }
-            queue.submit([encoder.finish()]);
-            device.poll(wgpu::Maintain::Wait);
-            return Ok(());
-        }
-    }
     encoder.build_acceleration_structures(std::iter::empty(), std::iter::once(pkg));
     queue.submit(Some(encoder.finish()));
-    device.poll(wgpu::Maintain::Wait);
+    crate::wait_idle(device);
     Ok(())
 }
 
@@ -251,14 +198,12 @@ pub(crate) fn create_mapped_blas_buffers(
         mapped_at_creation: true,
     });
     {
-        let mut view = vbuf.slice(..).get_mapped_range_mut();
-        let dst: &mut [[f32; 3]] = bytemuck::cast_slice_mut(&mut view[..vert_count * 12]);
-        for (ti, tri) in tris.iter().enumerate() {
-            let base = ti * 3;
-            dst[base] = tri.p0;
-            dst[base + 1] = add3(tri.p0, tri.e1);
-            dst[base + 2] = add3(tri.p0, tri.e2);
-        }
+        let mut view = vbuf.slice(..).get_mapped_range_mut().expect("the buffer is mapped");
+        let corners = tris
+            .iter()
+            .map(|tri| [tri.p0, add3(tri.p0, tri.e1), add3(tri.p0, tri.e2)]);
+        let (dst, _) = view.slice(..vert_count * 12).into_chunks::<36>();
+        dst.write_iter(corners.map(bytemuck::must_cast));
     }
     vbuf.unmap();
 
@@ -269,11 +214,9 @@ pub(crate) fn create_mapped_blas_buffers(
         mapped_at_creation: true,
     });
     {
-        let mut view = ibuf.slice(..).get_mapped_range_mut();
-        let dst: &mut [u32] = bytemuck::cast_slice_mut(&mut view[..vert_count * 4]);
-        for (i, slot) in dst.iter_mut().enumerate() {
-            *slot = i as u32;
-        }
+        let mut view = ibuf.slice(..).get_mapped_range_mut().expect("the buffer is mapped");
+        let (dst, _) = view.slice(..vert_count * 4).into_chunks::<4>();
+        dst.write_iter((0..vert_count as u32).map(u32::to_ne_bytes));
     }
     ibuf.unmap();
 
@@ -375,7 +318,7 @@ impl RayQueryService {
         let device = context.device.clone();
         let queue = context.queue.clone();
 
-        device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
         let (bgl, closest_pipeline, any_pipeline) = if active_rt_backend
             == RayTracingBackend::HardwareRayQuery
         {
@@ -399,7 +342,9 @@ impl RayQueryService {
                     wgpu::BindGroupLayoutEntry {
                         binding: 1,
                         visibility: wgpu::ShaderStages::COMPUTE,
-                        ty: wgpu::BindingType::AccelerationStructure,
+                        ty: wgpu::BindingType::AccelerationStructure {
+                            vertex_return: false,
+                        },
                         count: None,
                     },
                     bgl_storage(2, true, std::mem::size_of::<RayQueryInput>() as u64),
@@ -409,8 +354,8 @@ impl RayQueryService {
             });
             let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some("rq-hw-pl"),
-                bind_group_layouts: &[&bgl],
-                push_constant_ranges: &[],
+                bind_group_layouts: &[Some(&bgl)],
+                immediate_size: 0,
             });
             let closest = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
                 label: Some("rq-hw-closest"),
@@ -457,8 +402,8 @@ impl RayQueryService {
             });
             let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some("rq-bvh-pl"),
-                bind_group_layouts: &[&bgl],
-                push_constant_ranges: &[],
+                bind_group_layouts: &[Some(&bgl)],
+                immediate_size: 0,
             });
             let closest = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
                 label: Some("rq-bvh-closest"),
@@ -479,7 +424,7 @@ impl RayQueryService {
             (bgl, closest, any)
         };
 
-        if let Some(err) = pollster::block_on(device.pop_error_scope()) {
+        if let Some(err) = pollster::block_on(scope.pop()) {
             return Err(GpuError::InvalidInput(format!(
                 "RayQueryService pipeline validation failed: {err}"
             )));
@@ -609,7 +554,7 @@ impl RayQueryService {
             }
 
             state.queue.submit(std::iter::empty());
-            state.device.poll(wgpu::Maintain::Wait);
+            crate::wait_idle(&state.device);
             let mut enc_blas = state
                 .device
                 .create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -638,18 +583,17 @@ impl RayQueryService {
                 enc_blas.build_acceleration_structures(entries.iter(), std::iter::empty());
             }
             state.queue.submit(Some(enc_blas.finish()));
-            state.device.poll(wgpu::Maintain::Wait);
+            crate::wait_idle(&state.device);
             let blas_build_ms = t_blas0.elapsed().as_secs_f64() * 1e3;
 
             let t_tlas0 = Instant::now();
-            let tlas = state.device.create_tlas(&wgpu::CreateTlasDescriptor {
+            let mut tlas_pkg = state.device.create_tlas(&wgpu::CreateTlasDescriptor {
                 label: Some("rq-tlas"),
                 max_instances: instances.len() as u32,
                 flags: wgpu::AccelerationStructureFlags::PREFER_FAST_TRACE
                     | wgpu::AccelerationStructureFlags::ALLOW_UPDATE,
                 update_mode: wgpu::AccelerationStructureUpdateMode::Build,
             });
-            let mut tlas_pkg = wgpu::TlasPackage::new(tlas);
             for (idx, inst) in instances.iter().enumerate() {
                 tlas_pkg[idx] = Some(wgpu::TlasInstance::new(
                     &blases[inst.mesh_id as usize],
@@ -658,8 +602,8 @@ impl RayQueryService {
                     inst.mask,
                 ));
             }
-            // R04: Vulkan instances_buffer ordering (see `build_rq_tlas`), covered by
-            // tests/ray_query_sync.rs under Khronos synchronization validation.
+            // tests/ray_query_sync.rs covers the ordering of the instance upload and the build
+            // under Khronos synchronization validation.
             build_rq_tlas(
                 &state.device,
                 &state.queue,
@@ -1280,12 +1224,12 @@ pub(crate) fn map_read(
     slice.map_async(wgpu::MapMode::Read, move |res| {
         let _ = tx.send(res);
     });
-    device.poll(wgpu::Maintain::Wait);
+    crate::wait_idle(device);
     let map_res = rx
         .recv()
         .map_err(|e| GpuError::BufferMap(format!("channel recv failed: {e}")))?;
     map_res.map_err(|e| GpuError::BufferMap(e.to_string()))?;
-    let data = slice.get_mapped_range();
+    let data = slice.get_mapped_range().expect("the buffer is mapped");
     let out = data[..len].to_vec();
     drop(data);
     buf.unmap();

@@ -1,5 +1,7 @@
 // Hardware Ray Query Batch Service (closest-hit & any-hit via VK_KHR_ray_query).
 
+enable wgpu_ray_query;
+
 struct BatchParams {
     ray_count: u32,
     instance_count: u32,
@@ -58,7 +60,7 @@ fn batch_closest_hit(@builtin(global_invocation_id) gid: vec3<u32>) {
         out.u = isect.barycentrics.x;
         out.v = isect.barycentrics.y;
         out.primitive_index = isect.primitive_index;
-        out.instance_index = isect.instance_custom_index;
+        out.instance_index = isect.instance_custom_data;
         out.front_face = select(0u, 1u, isect.front_face);
         out.hit = 1u;
         out._pad = 0u;

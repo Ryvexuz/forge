@@ -45,17 +45,15 @@ static VK_FILTER_INIT: Once = Once::new();
 pub(crate) fn ensure_vulkan_naga_spv_filter() {
     VK_FILTER_INIT.call_once(|| {
         if std::env::var_os("VK_LAYER_MESSAGE_ID_FILTER").is_none() {
-            // Naga 24.0.0's SPIR-V backend emits Relaxed memory order with UniformMemory/WorkgroupMemory
-            // semantics on atomics and ArrayStride decorations on workgroup arrays, which Vulkan SDK
-            // 1.4.363+ spirv-val rejects as VUID-StandaloneSpirv-MemorySemantics-10871 and
-            // VUID-StandaloneSpirv-None-10684. Mute only those two naga-24 SPIR-V IDs so all real
-            // Vulkan validation checks remain active.
+            // Naga 30's SPIR-V backend still writes ArrayStride decorations on workgroup arrays,
+            // which Vulkan SDK 1.4.363+ spirv-val rejects as VUID-StandaloneSpirv-None-10684. Mute
+            // only that ID so all real Vulkan validation checks remain active.
             // SAFETY: Executed once under `VK_FILTER_INIT` before any `wgpu::Instance` or Vulkan
             // device is created on another thread in this process.
             unsafe {
                 std::env::set_var(
                     "VK_LAYER_MESSAGE_ID_FILTER",
-                    "VUID-StandaloneSpirv-MemorySemantics-10871,VUID-StandaloneSpirv-None-10684",
+                    "VUID-StandaloneSpirv-None-10684",
                 );
             }
         }
@@ -176,22 +174,20 @@ fn parse_dotted_version(name: &str) -> Option<Vec<u32>> {
     if parts.is_empty() { None } else { Some(parts) }
 }
 
+/// The compiler in `dir`. It loads `dxil.dll` itself, and needs it to sign shaders.
 #[cfg(windows)]
-fn has_dxc_pair(dir: &Path) -> Option<(String, String)> {
+fn dxc_with_dxil(dir: &Path) -> Option<String> {
     let dxc = dir.join("dxcompiler.dll");
     let dxil = dir.join("dxil.dll");
     if dxc.is_file() && dxil.is_file() {
-        Some((
-            dxc.to_string_lossy().into_owned(),
-            dxil.to_string_lossy().into_owned(),
-        ))
+        Some(dxc.to_string_lossy().into_owned())
     } else {
         None
     }
 }
 
 #[cfg(windows)]
-fn find_dynamic_dxc_in_kits_root(root: &Path, arch: &str) -> Option<(String, String)> {
+fn find_dynamic_dxc_in_kits_root(root: &Path, arch: &str) -> Option<String> {
     let bin_dir = root.join("bin");
     if let Ok(entries) = std::fs::read_dir(&bin_dir) {
         let mut versioned: Vec<(Vec<u32>, PathBuf)> = entries
@@ -208,19 +204,19 @@ fn find_dynamic_dxc_in_kits_root(root: &Path, arch: &str) -> Option<(String, Str
             .collect();
         versioned.sort_by(|a, b| b.0.cmp(&a.0));
         for (_ver, ver_dir) in versioned {
-            if let Some(pair) = has_dxc_pair(&ver_dir.join(arch)) {
-                return Some(pair);
+            if let Some(dxc) = dxc_with_dxil(&ver_dir.join(arch)) {
+                return Some(dxc);
             }
         }
     }
-    if let Some(pair) = has_dxc_pair(&bin_dir.join(arch)) {
-        return Some(pair);
+    if let Some(dxc) = dxc_with_dxil(&bin_dir.join(arch)) {
+        return Some(dxc);
     }
-    has_dxc_pair(&root.join("Redist").join("D3D").join(arch))
+    dxc_with_dxil(&root.join("Redist").join("D3D").join(arch))
 }
 
 #[cfg(windows)]
-fn find_dynamic_dxc_paths() -> Option<(String, String)> {
+fn find_dynamic_dxc_path() -> Option<String> {
     let arch = if cfg!(target_arch = "x86_64") {
         "x64"
     } else if cfg!(target_arch = "aarch64") {
@@ -231,15 +227,15 @@ fn find_dynamic_dxc_paths() -> Option<(String, String)> {
 
     if let Ok(exe) = std::env::current_exe()
         && let Some(exe_dir) = exe.parent()
-        && let Some(pair) = has_dxc_pair(exe_dir)
+        && let Some(dxc) = dxc_with_dxil(exe_dir)
     {
-        return Some(pair);
+        return Some(dxc);
     }
 
     if let Some(path_var) = std::env::var_os("PATH") {
         for dir in std::env::split_paths(&path_var) {
-            if let Some(pair) = has_dxc_pair(&dir) {
-                return Some(pair);
+            if let Some(dxc) = dxc_with_dxil(&dir) {
+                return Some(dxc);
             }
         }
     }
@@ -247,8 +243,8 @@ fn find_dynamic_dxc_paths() -> Option<(String, String)> {
     if let Some(vulkan_sdk) = std::env::var_os("VULKAN_SDK") {
         let sdk = PathBuf::from(vulkan_sdk);
         for sub in ["Bin", "Bin32"] {
-            if let Some(pair) = has_dxc_pair(&sdk.join(sub)) {
-                return Some(pair);
+            if let Some(dxc) = dxc_with_dxil(&sdk.join(sub)) {
+                return Some(dxc);
             }
         }
     }
@@ -263,16 +259,16 @@ fn find_dynamic_dxc_paths() -> Option<(String, String)> {
         }
     }
     for root in kit_roots {
-        if let Some(pair) = find_dynamic_dxc_in_kits_root(&root, arch) {
-            return Some(pair);
+        if let Some(dxc) = find_dynamic_dxc_in_kits_root(&root, arch) {
+            return Some(dxc);
         }
     }
 
     for env_key in ["SystemRoot", "WINDIR"] {
         if let Some(sys_root) = std::env::var_os(env_key)
-            && let Some(pair) = has_dxc_pair(&PathBuf::from(sys_root).join("System32"))
+            && let Some(dxc) = dxc_with_dxil(&PathBuf::from(sys_root).join("System32"))
         {
-            return Some(pair);
+            return Some(dxc);
         }
     }
     None
@@ -289,11 +285,8 @@ pub fn discover_dx12_compiler_from_choice(choice: Option<&str>) -> wgpu::Dx12Com
             Some("fxc") => wgpu::Dx12Compiler::Fxc,
             Some("staticdxc") => wgpu::Dx12Compiler::StaticDxc,
             Some("dxc" | "dynamicdxc") | None | Some("") => {
-                if let Some((dxc_path, dxil_path)) = find_dynamic_dxc_paths() {
-                    wgpu::Dx12Compiler::DynamicDxc {
-                        dxc_path,
-                        dxil_path,
-                    }
+                if let Some(dxc_path) = find_dynamic_dxc_path() {
+                    wgpu::Dx12Compiler::DynamicDxc { dxc_path }
                 } else {
                     wgpu::Dx12Compiler::Fxc
                 }
@@ -347,8 +340,13 @@ pub(crate) fn wgpu_instance_descriptor(backends: wgpu::Backends) -> wgpu::Instan
         flags,
         backend_options: wgpu::BackendOptions {
             gl: wgpu::GlBackendOptions::from_env_or_default(),
-            dx12: wgpu::Dx12BackendOptions { shader_compiler },
+            dx12: wgpu::Dx12BackendOptions {
+                shader_compiler,
+                ..Default::default()
+            },
+            ..Default::default()
         },
+        ..wgpu::InstanceDescriptor::new_without_display_handle()
     }
 }
 
@@ -426,6 +424,14 @@ impl AdapterSummary {
             format!("gpu:{}:{}", self.backend, self.name)
         }
     }
+}
+
+/// Blocks until the GPU has finished everything submitted to `device`.
+pub fn wait_idle(device: &wgpu::Device) {
+    // Only a deadline or an unknown submission can make this fail.
+    device
+        .poll(wgpu::PollType::wait_indefinitely())
+        .expect("waiting without a deadline");
 }
 
 /// Returns `true` when `(device_type, name)` identifies a CPU/software rasterizer
@@ -556,7 +562,7 @@ pub(crate) fn default_desktop_backends() -> wgpu::Backends {
 
 pub(crate) fn shared_wgpu_instance(backends: wgpu::Backends) -> wgpu::Instance {
     ensure_vulkan_naga_spv_filter();
-    wgpu::Instance::new(&wgpu_instance_descriptor(backends))
+    wgpu::Instance::new(wgpu_instance_descriptor(backends))
 }
 
 /// Options governing [`GpuContext`] creation and shared-context compatibility matching.
@@ -582,7 +588,7 @@ pub struct GpuContext {
 impl Drop for GpuContext {
     fn drop(&mut self) {
         let _guard = WGPU_INIT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        self.device.poll(wgpu::Maintain::Wait);
+        crate::wait_idle(&self.device);
     }
 }
 
@@ -654,6 +660,10 @@ fn preferred_adapter(
     Ok(index)
 }
 
+fn adapters_of(instance: &wgpu::Instance, backends: wgpu::Backends) -> Vec<wgpu::Adapter> {
+    pollster::block_on(instance.enumerate_adapters(backends))
+}
+
 fn select_adapter(
     instance: &wgpu::Instance,
     backends: wgpu::Backends,
@@ -664,8 +674,7 @@ fn select_adapter(
     force_software_fallback: bool,
 ) -> Result<wgpu::Adapter, GpuError> {
     if force_software_fallback {
-        let mut sw_candidates: Vec<wgpu::Adapter> = instance
-            .enumerate_adapters(backends)
+        let mut sw_candidates: Vec<wgpu::Adapter> = adapters_of(instance, backends)
             .into_iter()
             .filter(|a| {
                 let info = a.get_info();
@@ -678,7 +687,9 @@ fn select_adapter(
                 power_preference: wgpu::PowerPreference::LowPower,
                 compatible_surface: surface,
                 force_fallback_adapter: true,
+                ..Default::default()
             }))
+            .ok()
         }) {
             return Ok(a);
         }
@@ -689,8 +700,7 @@ fn select_adapter(
         .map(|s| s.trim().to_ascii_lowercase())
         .filter(|s| !s.is_empty());
 
-    let mut adapters: Vec<wgpu::Adapter> = instance
-        .enumerate_adapters(backends)
+    let mut adapters: Vec<wgpu::Adapter> = adapters_of(instance, backends)
         .into_iter()
         .filter(|a| surface.is_none_or(|s| a.is_surface_supported(s)))
         .collect();
@@ -705,7 +715,9 @@ fn select_adapter(
             power_preference: preference,
             compatible_surface: surface,
             force_fallback_adapter,
+            ..Default::default()
         }))
+        .ok()
     };
     let mut infos: Vec<_> = adapters.iter().map(wgpu::Adapter::get_info).collect();
     let matches_name = |info: &wgpu::AdapterInfo| {
@@ -784,7 +796,7 @@ impl GpuContext {
         let (ctx, surf) = Self::init_locked(
             options,
             Some(wgpu::SurfaceTargetUnsafe::RawHandle {
-                raw_display_handle,
+                raw_display_handle: Some(raw_display_handle),
                 raw_window_handle,
             }),
             false,
@@ -856,8 +868,7 @@ impl GpuContext {
             if avail.contains(wgpu::Features::RG11B10UFLOAT_RENDERABLE) {
                 features |= wgpu::Features::RG11B10UFLOAT_RENDERABLE;
             }
-            let hw_rt = wgpu::Features::EXPERIMENTAL_RAY_TRACING_ACCELERATION_STRUCTURE
-                | wgpu::Features::EXPERIMENTAL_RAY_QUERY;
+            let hw_rt = ray_query::HW_RT_FEATURES;
             if avail.contains(hw_rt) {
                 features |= hw_rt;
             }
@@ -865,16 +876,22 @@ impl GpuContext {
             features |= wgpu::Features::TIMESTAMP_QUERY;
         }
 
+        let experimental_features = if features.intersects(ray_query::HW_RT_FEATURES) {
+            // SAFETY: only hardware ray queries need this. Their shaders and acceleration
+            // structures are ours and are tested under Vulkan validation.
+            unsafe { wgpu::ExperimentalFeatures::enabled() }
+        } else {
+            wgpu::ExperimentalFeatures::disabled()
+        };
         let limits = adapter.limits();
-        let (device, queue) = pollster::block_on(adapter.request_device(
-            &wgpu::DeviceDescriptor {
-                label: Some("broadsword-forge-gpu-context"),
-                required_features: features,
-                required_limits: limits.clone(),
-                memory_hints: wgpu::MemoryHints::Performance,
-            },
-            None,
-        ))
+        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            label: Some("broadsword-forge-gpu-context"),
+            required_features: features,
+            required_limits: limits.clone(),
+            experimental_features,
+            memory_hints: wgpu::MemoryHints::Performance,
+            trace: wgpu::Trace::Off,
+        }))
         .map_err(|e| GpuError::RequestDevice(e.to_string()))?;
 
         GPU_CONTEXTS_CREATED.fetch_add(1, Ordering::Relaxed);
@@ -990,7 +1007,7 @@ pub fn list_backends() -> Vec<AdapterSummary> {
     let backends = wgpu::Backends::from_env().unwrap_or_else(default_desktop_backends);
     let instance = shared_wgpu_instance(backends);
     let mut out = Vec::new();
-    for adapter in instance.enumerate_adapters(backends) {
+    for adapter in adapters_of(&instance, backends) {
         let info = adapter.get_info();
         if let Some(backend) = backend_from_wgpu(info.backend) {
             out.push(summarize_adapter(backend, &info));
@@ -1067,7 +1084,8 @@ impl GpuDevice {
             ("compute_rt.wgsl", COMPUTE_RT_WGSL),
             ("ray_query_bvh.wgsl", RAY_QUERY_BVH_WGSL),
         ] {
-            self.ctx
+            let scope = self
+                .ctx
                 .device
                 .push_error_scope(wgpu::ErrorFilter::Validation);
             let _module = self
@@ -1077,7 +1095,7 @@ impl GpuDevice {
                     label: Some(name),
                     source: wgpu::ShaderSource::Wgsl(src.into()),
                 });
-            if let Some(err) = pollster::block_on(self.ctx.device.pop_error_scope()) {
+            if let Some(err) = pollster::block_on(scope.pop()) {
                 return Err(GpuError::InvalidInput(format!(
                     "WGSL validation failed for {name}: {err}"
                 )));
@@ -1408,7 +1426,7 @@ impl GpuDevice {
                     module: &module,
                     entry_point: Some("vs_main"),
                     compilation_options: wgpu::PipelineCompilationOptions::default(),
-                    buffers: &[wgpu::VertexBufferLayout {
+                    buffers: &[Some(wgpu::VertexBufferLayout {
                         array_stride: std::mem::size_of::<TriVertex>() as wgpu::BufferAddress,
                         step_mode: wgpu::VertexStepMode::Vertex,
                         attributes: &[
@@ -1423,7 +1441,7 @@ impl GpuDevice {
                                 format: wgpu::VertexFormat::Float32x4,
                             },
                         ],
-                    }],
+                    })],
                 },
                 primitive: wgpu::PrimitiveState {
                     topology: wgpu::PrimitiveTopology::TriangleList,
@@ -1436,8 +1454,8 @@ impl GpuDevice {
                 },
                 depth_stencil: Some(wgpu::DepthStencilState {
                     format: wgpu::TextureFormat::Depth32Float,
-                    depth_write_enabled: true,
-                    depth_compare: wgpu::CompareFunction::Less,
+                    depth_write_enabled: Some(true),
+                    depth_compare: Some(wgpu::CompareFunction::Less),
                     stencil: wgpu::StencilState::default(),
                     bias: wgpu::DepthBiasState::default(),
                 }),
@@ -1452,7 +1470,7 @@ impl GpuDevice {
                         write_mask: wgpu::ColorWrites::ALL,
                     })],
                 }),
-                multiview: None,
+                multiview_mask: None,
                 cache: None,
             });
 
@@ -1473,6 +1491,7 @@ impl GpuDevice {
                 label: Some("render-pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: &color_view,
+                    depth_slice: None,
                     resolve_target: None,
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Clear(wgpu::Color {
@@ -1494,6 +1513,7 @@ impl GpuDevice {
                 }),
                 timestamp_writes: None,
                 occlusion_query_set: None,
+                multiview_mask: None,
             });
             pass.set_pipeline(&pipeline);
             pass.set_vertex_buffer(0, vbuf.slice(..));
@@ -1545,12 +1565,12 @@ impl GpuDevice {
         slice.map_async(wgpu::MapMode::Read, move |res| {
             let _ = tx.send(res);
         });
-        self.ctx.device.poll(wgpu::Maintain::Wait);
+        crate::wait_idle(&self.ctx.device);
         let map_res = rx
             .recv()
             .map_err(|e| GpuError::BufferMap(format!("channel recv failed: {e}")))?;
         map_res.map_err(|e| GpuError::BufferMap(e.to_string()))?;
-        let data = slice.get_mapped_range();
+        let data = slice.get_mapped_range().expect("the buffer is mapped");
         let out = data[..len].to_vec();
         drop(data);
         buf.unmap();
@@ -1566,12 +1586,7 @@ mod adapter_tests {
     fn info(device_type: wgpu::DeviceType, name: &str) -> wgpu::AdapterInfo {
         wgpu::AdapterInfo {
             name: name.into(),
-            vendor: 0,
-            device: 0,
-            device_type,
-            driver: String::new(),
-            driver_info: String::new(),
-            backend: wgpu::Backend::Vulkan,
+            ..wgpu::AdapterInfo::new(device_type, wgpu::Backend::Vulkan)
         }
     }
 

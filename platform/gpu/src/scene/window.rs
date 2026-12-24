@@ -60,7 +60,7 @@ impl SceneWindow {
         };
         let view = image.texture.create_view(&Default::default());
         self.renderer.render(frame, &view, self.surface.size())?;
-        image.present();
+        self.surface.context().queue.present(image);
         Ok(true)
     }
 }
