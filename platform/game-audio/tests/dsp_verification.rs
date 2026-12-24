@@ -9,10 +9,11 @@ use std::sync::Arc;
 use game_audio::{
     AudioEngine, AudioError, AudioEvent, AudioLimits, BusEffectSpec, BusId, ConcurrencyGroupConfig,
     ConcurrencyGroupId, ConcurrencyRule, DistanceModel, DopplerConfig, DuckingConfig, EngineConfig,
-    InteractiveMusic, LimiterConfig, Listener, LoopRegion, MAX_SUBMIXES, MixerConfig, MusicLayer,
-    OcclusionQuery, OcclusionResult, PlayParams, ReverbParams, ReverbZone, SincTable, SoundCone,
-    SoundCue, SoundData, SoundVariation, Source3D, SpeakerLayout, StealPolicy, SubmixGraphDesc,
-    VirtualizeMode, VoiceId, VoicePriority, ZoneBounds, db_to_linear,
+    HrtfDataset, InteractiveMusic, LimiterConfig, Listener, ListenerOutputMode, LoopRegion,
+    MAX_SUBMIXES, MixerConfig, MusicLayer, OcclusionQuery, OcclusionResult, PlayParams,
+    ReverbParams, ReverbZone, SincTable, SoundCone, SoundCue, SoundData, SoundVariation, Source3D,
+    SpeakerLayout, StealPolicy, SubmixGraphDesc, VirtualizeMode, VoiceId, VoicePriority,
+    ZoneBounds, db_to_linear,
 };
 
 const SR: u32 = 48_000;
@@ -1992,5 +1993,310 @@ fn stopping_voices_do_not_block_concurrency_group_limits() {
             } if *voice_id == b && *by_voice_id == d
         )),
         "expected StopOldest to evict oldest active voice {b:?}, not Stopping voice {a:?}: events={ev_d:?}"
+    );
+}
+
+#[test]
+fn hrtf_headphone_symmetry_ild_and_itd_match_measured_sadie2_dataset() {
+    let dataset = HrtfDataset::default_sadie2_kemar(SR);
+    assert_eq!(dataset.sample_rate(), SR);
+    assert_eq!(dataset.elevation_count(), 13);
+    assert_eq!(dataset.azimuth_count(), 19);
+
+    // Build a clean unit impulse clip with ample room for 64-tap HRIR + 35-sample ITD tail.
+    let mut imp = vec![0.0_f32; 512];
+    imp[32] = 1.0;
+    let imp_clip = SoundData::from_interleaved_f32(imp, SR, 1, &AudioLimits::for_memory())
+        .unwrap()
+        .into_shared();
+
+    let render_dir = |mode: ListenerOutputMode, dir: [f32; 3]| -> (Vec<f32>, Vec<f32>) {
+        let mut engine = AudioEngine::new_offline(offline_config(SpeakerLayout::Stereo));
+        engine
+            .set_listener(Listener::default().with_output_mode(mode))
+            .unwrap();
+        let vid = engine.alloc_voice_id();
+        let mut p = PlayParams::new(vid);
+        // Listener forward = -Z, right = +X, up = +Y. Place source at distance 1.0 (ref_distance = 1.0
+        // => exact unity distance attenuation).
+        p.spatial = Some(Source3D {
+            position: [dir[0], dir[1], -dir[2]],
+            distance_model: DistanceModel::Inverse {
+                ref_distance: 1.0,
+                max_distance: 100.0,
+                rolloff: 1.0,
+            },
+            ..Source3D::default()
+        });
+        engine
+            .play_memory_with_params(Arc::clone(&imp_clip), p)
+            .unwrap();
+        let out = engine.render_frames(512).unwrap();
+        let l: Vec<f32> = out.iter().step_by(2).copied().collect();
+        let r: Vec<f32> = out.iter().skip(1).step_by(2).copied().collect();
+        (l, r)
+    };
+
+    // Estimate signed physical interaural arrival lag (R relative to L) in samples by
+    // zero-phase 4th-order Butterworth low-pass (< 2.5 kHz, |H|^2 = 1 / (1 + (f/2500)^4))
+    // cross-correlation with parabolic sub-sample peak interpolation (matching the SADIE II D2
+    // SOFA ITD measurement weighting).
+    let lowpass_2k5 = |sig: &[f32]| -> Vec<f64> {
+        let w0 = std::f64::consts::TAU * 2_500.0 / f64::from(SR);
+        let cos_w0 = w0.cos();
+        let alpha = w0.sin() / std::f64::consts::SQRT_2;
+        let a0 = 1.0 + alpha;
+        let b0 = ((1.0 - cos_w0) * 0.5) / a0;
+        let b1 = (1.0 - cos_w0) / a0;
+        let b2 = b0;
+        let a1 = (-2.0 * cos_w0) / a0;
+        let a2 = (1.0 - alpha) / a0;
+        let run_biquad = |input: &[f64]| -> Vec<f64> {
+            let mut out = vec![0.0_f64; input.len()];
+            let (mut z1, mut z2) = (0.0_f64, 0.0_f64);
+            for (dst, &x) in out.iter_mut().zip(input.iter()) {
+                let y = b0 * x + z1;
+                z1 = b1 * x - a1 * y + z2;
+                z2 = b2 * x - a2 * y;
+                *dst = y;
+            }
+            out
+        };
+        let fwd: Vec<f64> = sig.iter().map(|&x| f64::from(x)).collect();
+        let mut y = run_biquad(&fwd);
+        y.reverse();
+        let mut y2 = run_biquad(&y);
+        y2.reverse();
+        y2
+    };
+
+    let measure_itd_lag = |l: &[f32], r: &[f32]| -> f32 {
+        let lp_l = lowpass_2k5(l);
+        let lp_r = lowpass_2k5(r);
+        let max_lag = 60isize;
+        let mut best_lag = 0isize;
+        let mut best_corr = f64::NEG_INFINITY;
+        let mut corrs = Vec::with_capacity((2 * max_lag + 1) as usize);
+        for lag in -max_lag..=max_lag {
+            let mut sum = 0.0_f64;
+            for (i, &lv) in lp_l.iter().enumerate() {
+                let j = i as isize + lag;
+                if j >= 0 && (j as usize) < lp_r.len() {
+                    sum += lv * lp_r[j as usize];
+                }
+            }
+            corrs.push(sum);
+            if sum > best_corr {
+                best_corr = sum;
+                best_lag = lag;
+            }
+        }
+        let idx = (best_lag + max_lag) as usize;
+        if idx > 0 && idx + 1 < corrs.len() {
+            let y0 = corrs[idx - 1];
+            let y1 = corrs[idx];
+            let y2 = corrs[idx + 1];
+            let denom = 2.0 * (y0 - 2.0 * y1 + y2);
+            if denom.abs() > 1e-12 {
+                let frac = ((y0 - y2) / denom).clamp(-0.5, 0.5);
+                return (best_lag as f64 + frac) as f32;
+            }
+        }
+        best_lag as f32
+    };
+
+    let measure_ild_db = |l: &[f32], r: &[f32]| -> f32 {
+        let el: f64 = l.iter().map(|&x| f64::from(x) * f64::from(x)).sum();
+        let er: f64 = r.iter().map(|&x| f64::from(x) * f64::from(x)).sum();
+        (10.0 * ((el + 1e-18) / (er + 1e-18)).log10()) as f32
+    };
+
+    // 1. Exact median-plane symmetry (front 0° and back 180°).
+    for &(label, dir) in &[("front", [0.0, 0.0, 1.0]), ("back", [0.0, 0.0, -1.0])] {
+        let (l, r) = render_dir(ListenerOutputMode::Headphones, dir);
+        let max_diff = l
+            .iter()
+            .zip(r.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f32, f32::max);
+        assert!(
+            max_diff < 1e-5,
+            "HRTF median plane {label} must be symmetric: max |L-R|={max_diff:.6}"
+        );
+    }
+
+    // 2. Left/right symmetry + ILD & ITD parity against measured SADIE II D2 dataset on both
+    //    exact grid angles (30°, 60°, 90°, 120°) and interpolated off-grid angles (45°, el=22.5°).
+    //    `measured_itd_opt` lists the exact measured SADIE II D2 (symmetrized) physical ITD in
+    //    samples at 48 kHz directly from `D2_48K_24bit_256tap_FIR_SOFA.sofa`.
+    for &(az_deg, el_deg, measured_itd_opt) in &[
+        (30.0_f32, 0.0_f32, Some(13.469_f32)),
+        (45.0_f32, 0.0_f32, None),
+        (60.0_f32, 0.0_f32, Some(26.938_f32)),
+        (90.0_f32, 0.0_f32, Some(34.250_f32)),
+        (120.0_f32, 0.0_f32, Some(25.281_f32)),
+        (45.0_f32, 22.5_f32, None),
+        (75.0_f32, -30.0_f32, None),
+    ] {
+        let el = el_deg.to_radians();
+        let az = az_deg.to_radians();
+        // Left hemisphere direction: x_right = -sin(az)*cos(el), y_up = sin(el), z_fwd = cos(az)*cos(el).
+        let dir_left = [-az.sin() * el.cos(), el.sin(), az.cos() * el.cos()];
+        let dir_right = [az.sin() * el.cos(), el.sin(), az.cos() * el.cos()];
+
+        let (ll, lr) = render_dir(ListenerOutputMode::Headphones, dir_left);
+        let (rl, rr) = render_dir(ListenerOutputMode::Headphones, dir_right);
+
+        // Exact mirror symmetry: L(left) == R(right) and R(left) == L(right).
+        let sym_err_1 = ll
+            .iter()
+            .zip(rr.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f32, f32::max);
+        let sym_err_2 = lr
+            .iter()
+            .zip(rl.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f32, f32::max);
+        assert!(
+            sym_err_1 < 1e-5 && sym_err_2 < 1e-5,
+            "HRTF L/R symmetry failed at az={az_deg} el={el_deg}: err=({sym_err_1:.6}, {sym_err_2:.6})"
+        );
+
+        let expected = dataset.lookup(dir_left[0], dir_left[1], dir_left[2]);
+        let exp_ild = expected.ild_db();
+        // Zero-pad the dataset HRIR pair at the same offset (32 inside 512) so the zero-phase
+        // low-pass estimator sees identical boundary conditions as the rendered impulse output.
+        let mut pad_l = vec![0.0_f32; 512];
+        let mut pad_r = vec![0.0_f32; 512];
+        pad_l[32..32 + expected.hrir_l.len()].copy_from_slice(&expected.hrir_l);
+        pad_r[32..32 + expected.hrir_r.len()].copy_from_slice(&expected.hrir_r);
+        let exp_itd = expected.signed_itd_samples() + measure_itd_lag(&pad_l, &pad_r);
+
+        let got_ild = measure_ild_db(&ll, &lr);
+        let got_itd = measure_itd_lag(&ll, &lr);
+        assert!(
+            (got_ild - exp_ild).abs() < 0.25,
+            "HRTF ILD mismatch at az={az_deg} el={el_deg}: got {got_ild:.3} dB, expected {exp_ild:.3} dB"
+        );
+        assert!(
+            (got_itd - exp_itd).abs() < 0.25,
+            "HRTF ITD mismatch at az={az_deg} el={el_deg}: got {got_itd:.3} samp, expected {exp_itd:.3} samp"
+        );
+        if let Some(ref_itd) = measured_itd_opt {
+            assert!(
+                (got_itd - ref_itd).abs() < 0.50,
+                "HRTF rendered ITD diverged from raw SADIE II D2 measurement at az={az_deg}: got {got_itd:.3} samp, measured {ref_itd:.3} samp"
+            );
+        }
+        // Verify mirrored right direction has negated ILD and negated ITD!
+        let got_ild_r = measure_ild_db(&rl, &rr);
+        let got_itd_r = measure_itd_lag(&rl, &rr);
+        assert!(
+            (got_ild_r + exp_ild).abs() < 0.25 && (got_itd_r + exp_itd).abs() < 0.25,
+            "HRTF right mirror mismatch at az=-{az_deg} el={el_deg}: ild={got_ild_r:.3}, itd={got_itd_r:.3}"
+        );
+    }
+
+    // 3. Per-listener switch: Speakers mode at pure left (90°) produces zero contralateral signal
+    //    and zero ITD, whereas Headphones mode produces real head-shadow contralateral response
+    //    and ~34.25-sample (~0.71 ms) ITD.
+    let (spk_l, spk_r) = render_dir(ListenerOutputMode::Speakers, [-1.0, 0.0, 0.0]);
+    let spk_r_peak = spk_r.iter().fold(0.0_f32, |a, &s| a.max(s.abs()));
+    let spk_l_peak = spk_l.iter().fold(0.0_f32, |a, &s| a.max(s.abs()));
+    assert!(
+        spk_l_peak > 0.9 && spk_r_peak < 1e-6,
+        "Speakers mode pure left should isolate L: L={spk_l_peak:.4}, R={spk_r_peak:.6}"
+    );
+    let (hp_l, hp_r) = render_dir(ListenerOutputMode::Headphones, [-1.0, 0.0, 0.0]);
+    let hp_r_energy: f32 = hp_r.iter().map(|s| s * s).sum::<f32>().sqrt();
+    let hp_itd = measure_itd_lag(&hp_l, &hp_r);
+    assert!(
+        hp_r_energy > 0.05 && (hp_itd - 34.25).abs() < 0.50,
+        "Headphones mode pure left should have real contralateral energy and ~34.25 samp ITD: R_E={hp_r_energy:.4}, ITD={hp_itd:.2}"
+    );
+}
+
+#[test]
+fn hrtf_moving_source_and_turning_listener_stay_click_free() {
+    const CLICK_LIMIT: f32 = 0.042;
+    let sine = make_sine_mono(440.0, 4_800, 0.45);
+    let mut cfg = offline_config(SpeakerLayout::Stereo);
+    cfg.mixer.smooth_frames = Some(240);
+    let mut engine = AudioEngine::new_offline(cfg);
+
+    engine
+        .set_listener_output_mode(ListenerOutputMode::Headphones)
+        .unwrap();
+
+    let vid = engine.alloc_voice_id();
+    let mut p = PlayParams::new(vid);
+    p.loop_region = LoopRegion::new(0, 4_800);
+    p.spatial = Some(Source3D {
+        position: [0.0, 0.0, -3.0],
+        distance_model: DistanceModel::Inverse {
+            ref_distance: 3.0,
+            max_distance: 100.0,
+            rolloff: 1.0,
+        },
+        ..Source3D::default()
+    });
+    engine.play_memory_with_params(sine, p).unwrap();
+
+    let mut all = Vec::new();
+    // Phase 1: Orbit source full 360° horizontally + oscillate elevation while in Headphones mode.
+    for step in 0..72usize {
+        let az = TAU * (step as f32) / 72.0;
+        let el = (az * 2.0).sin() * 0.6;
+        let pos = [
+            3.0 * az.sin() * el.cos(),
+            3.0 * el.sin(),
+            -3.0 * az.cos() * el.cos(),
+        ];
+        engine
+            .set_voice_spatial(
+                vid,
+                Source3D {
+                    position: pos,
+                    distance_model: DistanceModel::Inverse {
+                        ref_distance: 3.0,
+                        max_distance: 100.0,
+                        rolloff: 1.0,
+                    },
+                    ..Source3D::default()
+                },
+            )
+            .unwrap();
+        all.extend(engine.render_frames(128).unwrap());
+    }
+
+    // Phase 2: Rotate the listener 360° and toggle Headphones -> Speakers -> Headphones mid-tone.
+    for step in 0..48usize {
+        let yaw = TAU * (step as f32) / 48.0;
+        let mode = if (16..32).contains(&step) {
+            ListenerOutputMode::Speakers
+        } else {
+            ListenerOutputMode::Headphones
+        };
+        engine
+            .set_listener(Listener {
+                forward: [yaw.sin(), 0.0, -yaw.cos()],
+                output_mode: mode,
+                ..Listener::default()
+            })
+            .unwrap();
+        all.extend(engine.render_frames(128).unwrap());
+    }
+
+    let frames = all.len() / 2;
+    let mut max_delta = 0.0_f32;
+    for f in 1..frames {
+        let dl = (all[f * 2] - all[(f - 1) * 2]).abs();
+        let dr = (all[f * 2 + 1] - all[(f - 1) * 2 + 1]).abs();
+        max_delta = max_delta.max(dl).max(dr);
+    }
+    assert!(
+        max_delta < CLICK_LIMIT,
+        "HRTF orbiting source / rotating listener / mode switch clicked: max_delta={max_delta:.5} >= {CLICK_LIMIT}"
     );
 }

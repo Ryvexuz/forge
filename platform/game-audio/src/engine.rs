@@ -17,8 +17,8 @@ use crate::output::LiveOutput;
 use crate::queue::{QueueConsumer, QueueProducer, spsc_queue};
 use crate::resampler::LoopRegion;
 use crate::spatial::{
-    DopplerConfig, Listener, OcclusionQuery, OcclusionResult, ReverbZoneManager, Source3D,
-    SpeakerLayout,
+    DopplerConfig, Listener, ListenerOutputMode, OcclusionQuery, OcclusionResult,
+    ReverbZoneManager, Source3D, SpeakerLayout,
 };
 use crate::stream::StreamWorker;
 use crate::submix::{BusEffectSpec, SubmixGraphDesc};
@@ -342,6 +342,13 @@ impl AudioEngine {
     pub fn set_listener(&mut self, listener: Listener) -> Result<(), AudioError> {
         self.listener = listener;
         self.send(Command::SetListener(listener))
+    }
+
+    /// Switches the listener between loudspeaker panning (`Speakers`) and binaural HRTF
+    /// (`Headphones`) smoothly without clicks.
+    pub fn set_listener_output_mode(&mut self, mode: ListenerOutputMode) -> Result<(), AudioError> {
+        self.listener.output_mode = mode;
+        self.send(Command::SetListener(self.listener))
     }
 
     pub fn set_doppler(&mut self, doppler: DopplerConfig) -> Result<(), AudioError> {

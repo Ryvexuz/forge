@@ -12,8 +12,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use game_audio::{
     AudioEvent, AudioLimits, BusEffectSpec, BusId, Command, ConcurrencyGroupConfig,
     ConcurrencyGroupId, ConcurrencyRule, DistanceModel, DuckingConfig, LimiterConfig, Listener,
-    LoopRegion, Mixer, MixerConfig, OcclusionResult, PlayParams, ReverbParams, SoundData, Source3D,
-    SpeakerLayout, SubmixGraphDesc, VirtualizeMode, VoiceId, VoicePriority, spsc_queue,
+    ListenerOutputMode, LoopRegion, Mixer, MixerConfig, OcclusionResult, PlayParams, ReverbParams,
+    SoundData, Source3D, SpeakerLayout, SubmixGraphDesc, VirtualizeMode, VoiceId, VoicePriority,
+    spsc_queue,
 };
 
 struct CountingAllocator;
@@ -180,11 +181,12 @@ fn audio_callback_never_allocates_or_deallocates() {
         }
     }
 
-    // Queue live parameter updates, bus changes, and stops.
+    // Queue live parameter updates, headphone HRTF mode, bus changes, and stops.
     cmd_tx
         .try_push(Command::SetListener(Listener {
             position: [1.0, 0.0, 0.0],
             velocity: [2.0, 0.0, 0.0],
+            output_mode: ListenerOutputMode::Headphones,
             ..Listener::default()
         }))
         .ok()

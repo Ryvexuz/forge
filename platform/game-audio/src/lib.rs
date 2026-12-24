@@ -28,6 +28,7 @@ pub mod decode;
 pub mod effects;
 pub mod engine;
 pub mod error;
+pub mod hrtf;
 pub mod limits;
 pub mod mixer;
 pub mod music;
@@ -53,6 +54,7 @@ pub use effects::{
 };
 pub use engine::{AudioEngine, EngineConfig};
 pub use error::AudioError;
+pub use hrtf::{HRTF_TAPS, HrtfDataset, HrtfEntry};
 pub use limits::AudioLimits;
 pub use mixer::{
     DEFAULT_MAX_VIRTUAL_VOICES, DEFAULT_VIRTUALIZE_THRESHOLD, MIN_VOICES, Mixer, MixerConfig,
@@ -62,9 +64,10 @@ pub use output::LiveOutput;
 pub use queue::{QueueConsumer, QueueProducer, spsc_queue};
 pub use resampler::{LoopRegion, SincTable};
 pub use spatial::{
-    DistanceModel, DopplerConfig, Listener, MAX_CURVE_POINTS, MAX_OUTPUT_CHANNELS, OcclusionQuery,
-    OcclusionResult, ReverbZone, ReverbZoneManager, SoundCone, Source3D, SpatialResult,
-    SpeakerLayout, ZoneBounds, compute_doppler_ratio, compute_pan_gains, evaluate_spatial,
+    DistanceModel, DopplerConfig, Listener, ListenerOutputMode, MAX_CURVE_POINTS,
+    MAX_OUTPUT_CHANNELS, OcclusionQuery, OcclusionResult, ReverbZone, ReverbZoneManager, SoundCone,
+    Source3D, SpatialResult, SpeakerLayout, ZoneBounds, compute_doppler_ratio, compute_pan_gains,
+    evaluate_spatial,
 };
 pub use stream::{StreamVoiceSource, StreamWorker};
 pub use submix::{

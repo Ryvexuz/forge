@@ -16,6 +16,7 @@ use crate::effects::{
     ReverbParams, SidechainDucker,
 };
 use crate::error::AudioError;
+use crate::hrtf::HrtfDataset;
 use crate::queue::{QueueConsumer, QueueProducer};
 use crate::resampler::SincTable;
 use crate::spatial::{DopplerConfig, Listener, SpeakerLayout, evaluate_spatial};
@@ -112,6 +113,7 @@ pub struct Mixer {
     listener: Listener,
     doppler: DopplerConfig,
     sinc_table: SincTable,
+    hrtf_dataset: HrtfDataset,
     voices: Box<[VoiceSlot]>,
     virtual_voices: Box<[VirtualVoiceSlot]>,
     concurrency: ConcurrencyTable,
@@ -177,6 +179,7 @@ impl Mixer {
         let retire_hold: Vec<VoiceSource> =
             (0..RETIRE_HOLD_CAP).map(|_| VoiceSource::Empty).collect();
         let sinc_table = SincTable::new_with_simd(!config.force_scalar_resampler);
+        let hrtf_dataset = HrtfDataset::default_sadie2_kemar(config.sample_rate);
 
         Ok(Self {
             channels,
@@ -186,6 +189,7 @@ impl Mixer {
             listener: Listener::default(),
             doppler: config.doppler,
             sinc_table,
+            hrtf_dataset,
             voices: voices.into_boxed_slice(),
             virtual_voices: virtual_voices.into_boxed_slice(),
             concurrency: ConcurrencyTable::default(),
@@ -686,7 +690,12 @@ impl Mixer {
                 let layout = self.config.layout;
                 if let Some(idx) = self.find_voice_index(voice_id) {
                     self.voices[idx].spatial = Some(spatial);
-                    self.voices[idx].update_spatial(&listener, &doppler, layout);
+                    self.voices[idx].update_spatial(
+                        &listener,
+                        &doppler,
+                        layout,
+                        &self.hrtf_dataset,
+                    );
                     self.check_real_voice_virtualize(idx);
                 } else if let Some(v_idx) = self.find_virtual_index(voice_id) {
                     self.virtual_voices[v_idx].spatial = Some(spatial);
@@ -790,7 +799,7 @@ impl Mixer {
                 self.voices[idx].lifecycle,
                 VoiceLifecycle::Active | VoiceLifecycle::Stopping | VoiceLifecycle::Virtualizing
             ) {
-                self.voices[idx].update_spatial(&listener, &doppler, layout);
+                self.voices[idx].update_spatial(&listener, &doppler, layout, &self.hrtf_dataset);
                 self.check_real_voice_virtualize(idx);
             }
         }
@@ -914,6 +923,7 @@ impl Mixer {
                 &listener,
                 &doppler,
                 layout,
+                &self.hrtf_dataset,
             );
             let _ = self.event_tx.try_push(AudioEvent::VoiceRealized {
                 voice_id: vid,
@@ -1090,6 +1100,7 @@ impl Mixer {
                 &listener,
                 &doppler,
                 layout,
+                &self.hrtf_dataset,
             );
             // `incoming_virt.source` was moved into `self.voices[r_idx]`; it holds `VoiceSource::Empty`.
             self.trigger_declick(stolen_bus, stolen_last);
@@ -1117,6 +1128,7 @@ impl Mixer {
                 &listener,
                 &doppler,
                 layout,
+                &self.hrtf_dataset,
             );
             let _ = self.event_tx.try_push(AudioEvent::VoiceRealized {
                 voice_id: incoming_id,
@@ -1457,6 +1469,7 @@ impl Mixer {
                 &self.listener,
                 &self.doppler,
                 self.config.layout,
+                &self.hrtf_dataset,
             );
             return;
         }
@@ -1501,6 +1514,7 @@ impl Mixer {
                     &self.listener,
                     &self.doppler,
                     self.config.layout,
+                    &self.hrtf_dataset,
                 );
                 return;
             }

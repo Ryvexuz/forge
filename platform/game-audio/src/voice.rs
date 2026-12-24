@@ -6,10 +6,11 @@ use std::sync::Arc;
 use crate::concurrency::ConcurrencyGroupId;
 use crate::decode::{MAX_MARKERS_PER_CLIP, SoundData};
 use crate::effects::{BusId, SmoothBiquad, Smoother};
+use crate::hrtf::{HrtfDataset, HrtfVoiceState};
 use crate::resampler::{LoopRegion, SincTable};
 use crate::spatial::{
-    DopplerConfig, Listener, MAX_OUTPUT_CHANNELS, OcclusionResult, Source3D, SpeakerLayout,
-    center_gains, compute_doppler_ratio, evaluate_spatial,
+    DopplerConfig, Listener, ListenerOutputMode, MAX_OUTPUT_CHANNELS, OcclusionResult, Source3D,
+    SpeakerLayout, center_gains, compute_doppler_ratio, evaluate_spatial,
 };
 use crate::stream::StreamVoiceSource;
 
@@ -542,6 +543,7 @@ pub(crate) struct VoiceSlot {
     pub lpf_hz: Smoother,
     pub lpf_enabled: bool,
     pub lpf_filters: [SmoothBiquad; 2],
+    pub hrtf: Box<HrtfVoiceState>,
     pub markers: [MarkerPoint; MAX_MARKERS_PER_CLIP],
     pub marker_count: usize,
     pub last_output: [f32; MAX_OUTPUT_CHANNELS],
@@ -582,6 +584,7 @@ impl VoiceSlot {
             lpf_hz: Smoother::new(20_000.0),
             lpf_enabled: false,
             lpf_filters: [SmoothBiquad::passthrough(); 2],
+            hrtf: Box::new(HrtfVoiceState::new(smooth_frames)),
             markers: [MarkerPoint::default(); MAX_MARKERS_PER_CLIP],
             marker_count: 0,
             last_output: [0.0; MAX_OUTPUT_CHANNELS],
@@ -602,6 +605,7 @@ impl VoiceSlot {
         listener: &Listener,
         doppler: &DopplerConfig,
         layout: SpeakerLayout,
+        hrtf_dataset: &HrtfDataset,
     ) {
         self.lifecycle = VoiceLifecycle::Active;
         self.id = params.voice_id;
@@ -632,6 +636,7 @@ impl VoiceSlot {
         self.markers = params.markers;
         self.marker_count = params.marker_count.min(MAX_MARKERS_PER_CLIP);
         self.last_output = [0.0; MAX_OUTPUT_CHANNELS];
+        self.hrtf.reset(self.smooth_frames);
 
         self.init_spatial_and_fade(
             params.fade_in_frames,
@@ -639,6 +644,7 @@ impl VoiceSlot {
             listener,
             doppler,
             layout,
+            hrtf_dataset,
         );
     }
 
@@ -651,6 +657,7 @@ impl VoiceSlot {
         listener: &Listener,
         doppler: &DopplerConfig,
         layout: SpeakerLayout,
+        hrtf_dataset: &HrtfDataset,
     ) {
         let source = std::mem::replace(&mut virt.source, VoiceSource::Empty);
         virt.active = false;
@@ -682,6 +689,7 @@ impl VoiceSlot {
         self.markers = virt.markers;
         self.marker_count = virt.marker_count;
         self.last_output = [0.0; MAX_OUTPUT_CHANNELS];
+        self.hrtf.reset(self.smooth_frames);
 
         self.init_spatial_and_fade(
             self.smooth_frames,
@@ -689,6 +697,7 @@ impl VoiceSlot {
             listener,
             doppler,
             layout,
+            hrtf_dataset,
         );
     }
 
@@ -736,6 +745,7 @@ impl VoiceSlot {
         listener: &Listener,
         doppler: &DopplerConfig,
         layout: SpeakerLayout,
+        hrtf_dataset: &HrtfDataset,
     ) {
         let mut init_pans = [0.0_f32; MAX_OUTPUT_CHANNELS];
         if let Some(src3d) = self.spatial {
@@ -744,11 +754,24 @@ impl VoiceSlot {
             self.doppler_ratio = res.doppler_ratio;
             self.cone_lpf_hz = res.cone_lpf_hz;
             init_pans = res.channel_gains;
+            if listener.output_mode == ListenerOutputMode::Headphones && src3d.spatial_blend > 1e-6
+            {
+                let entry = hrtf_dataset.lookup(
+                    res.listener_dir[0],
+                    res.listener_dir[1],
+                    res.listener_dir[2],
+                );
+                self.hrtf
+                    .set_target(Some(&entry), src3d.spatial_blend, true);
+            } else {
+                self.hrtf.set_target(None, 0.0, true);
+            }
         } else {
             self.spatial_atten = 1.0;
             self.doppler_ratio = 1.0;
             self.cone_lpf_hz = None;
             center_gains(layout, &mut init_pans);
+            self.hrtf.set_target(None, 0.0, true);
         }
 
         let eff_gain = self.effective_target_gain();
@@ -804,8 +827,10 @@ impl VoiceSlot {
         listener: &Listener,
         doppler: &DopplerConfig,
         layout: SpeakerLayout,
+        hrtf_dataset: &HrtfDataset,
     ) {
         let Some(src3d) = self.spatial else {
+            self.hrtf.set_target(None, 0.0, false);
             return;
         };
         let res = evaluate_spatial(listener, &src3d, doppler, layout);
@@ -816,6 +841,17 @@ impl VoiceSlot {
         self.gain_smoother.set_target(eff, self.smooth_frames);
         for c in 0..layout.channels() {
             self.pan_smoothers[c].set_target(res.channel_gains[c], self.smooth_frames);
+        }
+        if listener.output_mode == ListenerOutputMode::Headphones && src3d.spatial_blend > 1e-6 {
+            let entry = hrtf_dataset.lookup(
+                res.listener_dir[0],
+                res.listener_dir[1],
+                res.listener_dir[2],
+            );
+            self.hrtf
+                .set_target(Some(&entry), src3d.spatial_blend, false);
+        } else {
+            self.hrtf.set_target(None, 0.0, false);
         }
         self.apply_voice_lpf(false);
     }
@@ -972,9 +1008,10 @@ impl VoiceSlot {
         let is_spatial = self.spatial.is_some();
         let lpf_active =
             self.lpf_enabled || self.lpf_mix.current() > 1e-6 || self.lpf_mix.is_ramping();
+        let hrtf_active = self.hrtf.is_active();
 
-        // Fast block-resampler path for mono in-memory voices (both steady-state and smoothly
-        // ramping gain/fade/pan when the listener or source moves every block).
+        // Fast block-resampler path for mono in-memory voices (steady-state, smoothly ramping
+        // speaker panning, and binaural headphone HRTF).
         let any_ramping = self.gain_smoother.is_ramping()
             || self.fade_smoother.is_ramping()
             || self.reverb_send.is_ramping()
@@ -993,7 +1030,68 @@ impl VoiceSlot {
             let total_src = data.frames();
             let src_samples = data.samples();
 
-            if !any_ramping {
+            if hrtf_active {
+                while cursor_frame < frames {
+                    let chunk = (frames - cursor_frame).min(mono_buf.len());
+                    let produced = sinc.resample_mono_block(
+                        src_samples,
+                        total_src,
+                        &mut self.cursor,
+                        &mut self.has_looped,
+                        ratio,
+                        self.loop_region,
+                        &mut mono_buf[..chunk],
+                    );
+                    for (i, &s) in mono_buf[..produced].iter().enumerate() {
+                        let f_idx = cursor_frame + i;
+                        let g = self.gain_smoother.next_value() * self.fade_smoother.next_value();
+                        let rev_send = self.reverb_send.next_value();
+                        let scaled = s * g;
+                        let (hl, hr, bmix) = self.hrtf.process_sample(scaled);
+                        let spk_w = 1.0 - bmix;
+                        let mut out_frame = [0.0_f32; MAX_OUTPUT_CHANNELS];
+                        if out_channels == 2 {
+                            let pl = self.pan_smoothers[0].next_value();
+                            let pr = self.pan_smoothers[1].next_value();
+                            let l = scaled * pl * spk_w + hl * bmix;
+                            let r = scaled * pr * spk_w + hr * bmix;
+                            bus_buf[f_idx * 2] += l;
+                            bus_buf[f_idx * 2 + 1] += r;
+                            out_frame[0] = l;
+                            out_frame[1] = r;
+                            if rev_send > 1e-6 {
+                                reverb_buf[f_idx * 2] += l * rev_send;
+                                reverb_buf[f_idx * 2 + 1] += r * rev_send;
+                            }
+                        } else {
+                            let base = f_idx * out_channels;
+                            for c in 0..out_channels {
+                                let p = self.pan_smoothers[c].next_value();
+                                let h_ch = match c {
+                                    0 => hl,
+                                    1 => hr,
+                                    _ => 0.0,
+                                };
+                                let v = scaled * p * spk_w + h_ch * bmix;
+                                bus_buf[base + c] += v;
+                                out_frame[c] = v;
+                            }
+                            if rev_send > 1e-6 {
+                                let (rl, rr) =
+                                    crate::effects::stereo_tap(&out_frame[..out_channels]);
+                                reverb_buf[f_idx * 2] += rl * rev_send;
+                                reverb_buf[f_idx * 2 + 1] += rr * rev_send;
+                            }
+                        }
+                        self.last_output = out_frame;
+                    }
+                    cursor_frame += produced;
+                    if produced < chunk {
+                        outcome = RenderOutcome::Finished;
+                        break;
+                    }
+                }
+            } else if !any_ramping {
                 let gain = self.gain_smoother.current() * self.fade_smoother.current();
                 let rev_send = self.reverb_send.current();
                 let mut ch_gains = [0.0_f32; MAX_OUTPUT_CHANNELS];
@@ -1248,10 +1346,25 @@ impl VoiceSlot {
                     mono += (wet - mono) * lpf_mix;
                 }
                 let scaled = mono * gain;
-                for c in 0..out_channels {
-                    let sample = scaled * pans[c];
-                    bus_buf[base + c] += sample;
-                    out_frame[c] = sample;
+                if hrtf_active && is_spatial {
+                    let (hl, hr, bmix) = self.hrtf.process_sample(scaled);
+                    let spk_w = 1.0 - bmix;
+                    for c in 0..out_channels {
+                        let h_ch = match c {
+                            0 => hl,
+                            1 => hr,
+                            _ => 0.0,
+                        };
+                        let sample = scaled * pans[c] * spk_w + h_ch * bmix;
+                        bus_buf[base + c] += sample;
+                        out_frame[c] = sample;
+                    }
+                } else {
+                    for c in 0..out_channels {
+                        let sample = scaled * pans[c];
+                        bus_buf[base + c] += sample;
+                        out_frame[c] = sample;
+                    }
                 }
                 if rev_send > 1e-6 {
                     let (rl, rr) = crate::effects::stereo_tap(&out_frame[..out_channels]);
