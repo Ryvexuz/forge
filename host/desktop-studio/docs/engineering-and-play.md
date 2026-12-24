@@ -24,9 +24,11 @@ Save a named project before producing live reports. For example, `bench.bssessio
 
 **For an editable part**, use a build with the native Open CASCADE (OCCT) bridge and its matching libraries. A project can retain a deferred part and report its dimensions while native evaluation is unavailable. Restore that runtime before editing, exporting STEP or evaluating the solid.
 
-1. In CAD Studio choose **NEW PART**, replace the suggested argument with `occt_chamfered_block` and press Enter. An existing open part must be closed first. Save it before confirming a discard.
-2. Choose **EDIT DIM**, read the dimension keys in millimetres, enter `h 217.375` and press Enter. Check the changed height with `cad_dimensions`. Use **UNDO**, then **REDO** while the part is the most recent edit. Preset changes have a separate history. The explicit commands `cad_undo` and `cad_redo` target the part.
-3. Choose **SAVE PART AS STEP** for the solid in STEP AP214, or **SAVE PART AS DXF** for top, front and right projections in DXF R12. Save the project separately for future feature edits. Reopen the STEP in a reader and measure the Z extent in millimetres.
+1. In CAD Studio choose **NEW PART**. Press Ctrl+U to clear the suggested argument, type `occt_chamfered_block` and press Enter. An existing open part must be closed first. Save it before confirming a discard.
+2. Choose **EDIT DIM** and read the dimension keys in millimetres. Press Ctrl+U, type `h 217.375` and press Enter.
+3. Press Ctrl+Shift+P, type `cad_dimensions` and press Enter. If the CAD panel cuts off the result, press Ctrl+Shift+P again. The bottom of the palette shows the full reply ending in `h=217.375`. Press Esc to return to CAD.
+4. Use **UNDO**, check the height, then **REDO** and check again. On the default part the height goes back to about 140 mm, then returns to 217.375 mm. Preset changes have a separate history. The explicit commands `cad_undo` and `cad_redo` target the part.
+5. Choose **SAVE PART AS STEP** for the solid in STEP AP214, or **SAVE PART AS DXF** for top, front and right projections in DXF R12. Save the project separately for future feature edits. Reopen the STEP in a reader and measure the Z extent in millimetres.
 
 `block.bs` reproduces the edit, exports the part and runs a comparison under load.
 
@@ -117,7 +119,7 @@ Expect `unchecked` followed by `unconverged` for the default cantilever. In this
 
 **MSH** opens the file prompt. Confirm the unit in the follow-up arguments. The suggested `unit=mm` would shrink a mesh authored in metres by a factor of 1,000. Supply `unit=m` or `unit=mm` explicitly. Use a connected volume of four-node linear tetrahedra (Gmsh type 4) in Gmsh ASCII 2.2 or 4.1. The importer accepts up to 64 MiB and the study allows 65,536 degrees of freedom.
 
-With a source checkout, copy `domains/sim/fem/tests/fixtures/l_bracket.msh` into your working folder. Run `mesh.bs`.
+With a source checkout, copy `domains/sim/fem/tests/fixtures/l_bracket.msh` into your working folder. Run `mesh.bs` or follow the windowed steps below in a fresh folder.
 
 ```text
 switch_mode sim
@@ -125,6 +127,10 @@ project_save_as mesh.bssession
 sim_live_msh bracket l_bracket.msh steel unit=m fix=x_min x_max=0:-250:0
 project_save
 ```
+
+1. In Sim and Analysis Studio save the project as `mesh.bssession`. Choose **MSH**, enter `l_bracket.msh` and press Enter.
+2. Check for 396 tetrahedra and 432 degrees of freedom at the bottom of the palette. Press Ctrl+U to clear the suggested arguments. Type `bracket l_bracket.msh steel unit=m fix=x_min x_max=0:-250:0` and press Enter.
+3. Open F9 and look for **live-msh-bracket** marked **Published** with two artifacts. Save the project again. The beam preview can still show about 86 MPa for its own case. The bracket result in the report should be about 4.06 MPa peak element stress and 0.0054 mm maximum displacement.
 
 Look in `mesh_artifacts/live/msh/bracket/` for `bracket.msh_study.json` and `bracket.msh_study.vtk`. Match `source_sha256` to the mesh file. The supplied bracket gives 396 tetrahedra and 432 degrees of freedom. Confirm the metre input, a clamped minimum X side, a −250 N total Y force on the maximum X side and an opposing reaction near +250 N. Check which exterior faces were selected. The command uses bounding-box sides (`x_min` through `z_max`) and discards named physical groups. If a side misses the intended patch, stop and revise the model. VTK displacement is in m and element stress in Pa. Tet4 stress is constant within an element. The peak depends on the mesh and the report gives no safety factor.
 
