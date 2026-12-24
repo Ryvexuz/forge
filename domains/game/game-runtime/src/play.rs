@@ -2129,8 +2129,7 @@ fn run_interactive_game(mut game: PlayableGame, watch_path: Option<&Path>) -> Re
         .and_then(|m| m.modified().ok());
 
     while win.is_open() {
-        let mut input = win.pump();
-        if input.close_requested {
+        if !win.poll_events() {
             break;
         }
 
@@ -2154,6 +2153,7 @@ fn run_interactive_game(mut game: PlayableGame, watch_path: Option<&Path>) -> Re
         accum += frame_dt;
 
         while accum >= FIXED_DT {
+            let input = win.take_tick_input();
             game.step(&input, FIXED_DT);
             if !game.audio_muted
                 && let Some(ref mut ao) = audio_out
@@ -2161,11 +2161,6 @@ fn run_interactive_game(mut game: PlayableGame, watch_path: Option<&Path>) -> Re
                 let pcm = game.audio.mix_pcm16_block(44_100, 735);
                 let _ = ao.write_pcm16(&pcm);
             }
-            input.reset_pressed = false;
-            input.next_level_pressed = false;
-            input.mute_toggled = false;
-            input.mouse_dx = 0.0;
-            input.mouse_dy = 0.0;
             accum -= FIXED_DT;
         }
 
