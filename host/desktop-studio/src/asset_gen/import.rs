@@ -4,12 +4,15 @@ use std::collections::BTreeMap;
 use std::error::Error;
 use std::fmt;
 use std::fs;
-use std::io::{self, Read};
+use std::io::{self, Read, Seek};
 use std::path::{Component, Path, PathBuf};
 
 use agent_api::asset_gen::adapters::MAX_RESPONSE_BYTES;
 use agent_api::asset_gen::{AssetGenArtifact, AssetGenArtifactKind, AssetGenJobId, sha256_hex};
 use foundation::json::JsonValue;
+
+use crate::agent_studio_tools::access::is_link;
+use crate::bridge_support::{ensure_output_dir, validate_output_dir};
 
 /// Largest artifact file read back from disk for import (the adapters' response-size cap).
 pub const MAX_SAVED_ARTIFACT_BYTES: usize = MAX_RESPONSE_BYTES;
@@ -93,7 +96,10 @@ impl AssetImportRecord {
             "target".into(),
             JsonValue::String(self.target.as_str().to_owned()),
         );
-        map.insert("asset_uri".into(), JsonValue::String(self.asset_uri.clone()));
+        map.insert(
+            "asset_uri".into(),
+            JsonValue::String(self.asset_uri.clone()),
+        );
         map.insert(
             "saved_path".into(),
             self.saved_path.as_ref().map_or(JsonValue::Null, |path| {
@@ -158,7 +164,11 @@ impl fmt::Display for ArtifactImportError {
                 write!(f, "unsafe artifact filename {raw:?}: {reason}")
             }
             Self::StagingIo { path, message } => {
-                write!(f, "failed staging artifact at '{}': {message}", path.display())
+                write!(
+                    f,
+                    "failed staging artifact at '{}': {message}",
+                    path.display()
+                )
             }
             Self::HashMismatch { expected, actual } => {
                 write!(
@@ -360,8 +370,14 @@ impl ArtifactImporter {
             reason,
         };
 
+        if saved.sha256_hex.len() != 64 || !saved.sha256_hex.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            return Err(reject(
+                "saved artifact must include its SHA-256 digest".to_owned(),
+            ));
+        }
         let meta = fs::symlink_metadata(path).map_err(|err| reject(err.to_string()))?;
-        if meta.file_type().is_symlink() {
+        if is_link(&meta) {
             return Err(reject("saved artifact must not be a symlink".to_owned()));
         }
         if !meta.is_file() {
@@ -387,9 +403,13 @@ impl ArtifactImporter {
                 meta.len()
             )));
         }
-        let file = fs::File::open(&canon_path).map_err(|err| reject(err.to_string()))?;
+        let source = ArtifactFile::open(&canon_path).map_err(reject)?;
+        if !same_entry(&meta, &source.original) {
+            return Err(reject("saved artifact changed while opening".into()));
+        }
         let mut bytes = Vec::new();
-        file.take(limit + 1)
+        (&source.file)
+            .take(limit + 1)
             .read_to_end(&mut bytes)
             .map_err(|err| reject(err.to_string()))?;
         if bytes.len() > MAX_SAVED_ARTIFACT_BYTES {
@@ -398,6 +418,12 @@ impl ArtifactImporter {
             )));
         }
 
+        source.check_name().map_err(reject)?;
+        if fs::canonicalize(path).map_err(|err| reject(err.to_string()))? != canon_path
+            || fs::canonicalize(source_root).map_err(|err| reject(err.to_string()))? != canon_root
+        {
+            return Err(reject("saved artifact moved during import".into()));
+        }
         Ok(AssetGenArtifact {
             id: saved.id.clone(),
             kind: saved.kind,
@@ -419,35 +445,60 @@ impl ArtifactImporter {
         target: StudioImportTarget,
         staging_dir: Option<&Path>,
     ) -> Result<AssetImportRecord, ArtifactImportError> {
-        Self::validate_compatibility(artifact.kind, target)?;
-        let safe_filename = Self::sanitize_filename(&artifact.filename)?;
+        self.import_with_history(job_id, artifact, target, staging_dir, &[])
+    }
 
-        let actual_sha256 = sha256_hex(&artifact.bytes);
-        if !artifact.sha256_hex.is_empty() && artifact.sha256_hex != actual_sha256 {
+    pub(super) fn verify_payload(
+        artifact: &AssetGenArtifact,
+    ) -> Result<String, ArtifactImportError> {
+        Self::sanitize_filename(&artifact.filename)?;
+        let actual = sha256_hex(&artifact.bytes);
+        // Low-level callers may supply raw bytes without a digest. Saved descriptors
+        // always have one, even when constructed directly by a caller.
+        if !artifact.sha256_hex.is_empty() && !artifact.sha256_hex.eq_ignore_ascii_case(&actual) {
             return Err(ArtifactImportError::HashMismatch {
                 expected: artifact.sha256_hex.clone(),
-                actual: actual_sha256,
+                actual,
             });
         }
+        Ok(actual)
+    }
 
-        let saved_path = match staging_dir {
-            Some(root) => Some(stage_artifact_bytes(
-                root,
-                target,
-                &safe_filename,
-                &artifact.bytes,
-            )?),
-            None => None,
-        };
-
+    pub(super) fn import_with_history(
+        &self,
+        job_id: &AssetGenJobId,
+        artifact: &AssetGenArtifact,
+        target: StudioImportTarget,
+        staging_dir: Option<&Path>,
+        history: &[AssetImportRecord],
+    ) -> Result<AssetImportRecord, ArtifactImportError> {
+        Self::validate_compatibility(artifact.kind, target)?;
+        let digest = Self::verify_payload(artifact)?;
+        let asset_uri = Self::asset_uri(target, &artifact.filename);
+        // A previously issued URI remains bound even if its file was removed.
+        if history.iter().any(|old| {
+            old.asset_uri == asset_uri
+                && (old.kind != artifact.kind
+                    || old.byte_len != artifact.bytes.len()
+                    || old.sha256_hex != digest)
+        }) {
+            return Err(ArtifactImportError::InvalidDescriptor {
+                reason: format!("{asset_uri} is already bound to another artifact"),
+            });
+        }
+        let saved_path = staging_dir
+            .map(|root| {
+                stage_artifact_bytes(root, target, &artifact.filename, &artifact.bytes, &digest)
+            })
+            .transpose()?;
         Ok(AssetImportRecord {
             artifact_id: artifact.id.clone(),
             job_id: job_id.clone(),
             target,
-            asset_uri: Self::asset_uri(target, &safe_filename),
+            asset_uri,
             saved_path,
             kind: artifact.kind,
-            sha256_hex: actual_sha256,
+            sha256_hex: digest,
             byte_len: artifact.bytes.len(),
         })
     }
@@ -458,75 +509,139 @@ fn stage_artifact_bytes(
     target: StudioImportTarget,
     safe_filename: &str,
     bytes: &[u8],
+    digest: &str,
 ) -> Result<PathBuf, ArtifactImportError> {
-    let target_dir = root.join(target.as_str());
-    ensure_not_symlink(&target_dir, "staging target directory must not be a symlink")?;
-
-    fs::create_dir_all(&target_dir).map_err(|err| staging_io(&target_dir, err))?;
-
-    let canon_root = fs::canonicalize(root).map_err(|err| staging_io(root, err))?;
-    let canon_target = fs::canonicalize(&target_dir).map_err(|err| staging_io(&target_dir, err))?;
-    if !canon_target.starts_with(&canon_root) {
-        return Err(ArtifactImportError::StagingIo {
-            path: target_dir,
-            message: "staging target directory escapes staging root".to_owned(),
-        });
-    }
-
-    let dest = target_dir.join(safe_filename);
-    if dest.parent() != Some(target_dir.as_path()) {
-        return Err(ArtifactImportError::StagingIo {
-            path: dest,
-            message: "destination path escapes staging target directory".to_owned(),
-        });
-    }
-    let canon_dest_candidate = canon_target.join(safe_filename);
-    if !canon_dest_candidate.starts_with(&canon_root) {
-        return Err(ArtifactImportError::StagingIo {
-            path: dest,
-            message: "destination path escapes staging root".to_owned(),
-        });
-    }
-
-    match fs::symlink_metadata(&dest) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() {
-                return Err(ArtifactImportError::StagingIo {
-                    path: dest,
-                    message: "destination path must not be a symlink".to_owned(),
-                });
-            }
-            if meta.file_type().is_dir() {
-                return Err(ArtifactImportError::StagingIo {
-                    path: dest,
-                    message: "destination path is a directory".to_owned(),
-                });
-            }
+    let dir = root.join(target.as_str());
+    let dest = dir.join(safe_filename);
+    let reject = |message: String| ArtifactImportError::StagingIo {
+        path: dest.clone(),
+        message,
+    };
+    #[cfg(windows)]
+    refuse_reparse_directories(&dir).map_err(reject)?;
+    ensure_output_dir(&dir).map_err(|err| reject(err.to_string()))?;
+    match dest.symlink_metadata() {
+        Ok(_) => {}
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            // Publish through a private sibling. Never truncate, rename over or
+            // remove a file that another job may already have staged.
+            crate::path_requests::write_bytes_atomic(&dest, bytes, false, false).map_err(reject)?;
         }
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-        Err(err) => return Err(staging_io(&dest, err)),
+        Err(err) => return Err(reject(err.to_string())),
     }
-
-    fs::write(&dest, bytes).map_err(|err| staging_io(&dest, err))?;
+    // Verify existing and newly published names alike. An identical repeat
+    // leaves the original file (including any other hard links) untouched.
+    ArtifactFile::open(&dest)
+        .and_then(|mut file| file.verify(bytes.len(), digest))
+        .map_err(reject)?;
     Ok(dest)
 }
 
-fn ensure_not_symlink(path: &Path, message: &str) -> Result<(), ArtifactImportError> {
-    match fs::symlink_metadata(path) {
-        Ok(meta) if meta.file_type().is_symlink() => Err(ArtifactImportError::StagingIo {
-            path: path.to_owned(),
-            message: message.to_owned(),
-        }),
-        Ok(_) => Ok(()),
-        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(err) => Err(staging_io(path, err)),
+/// Keep the descriptor alive across decoding. A new object at the same name,
+/// or an edit to the original object, cannot change the source of a plan.
+pub(super) struct ArtifactFile {
+    path: PathBuf,
+    parent: fs::Metadata,
+    original: fs::Metadata,
+    pub(super) file: fs::File,
+}
+
+fn same_entry(old: &fs::Metadata, now: &fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        old.dev() == now.dev() && old.ino() == now.ino()
+    }
+    #[cfg(not(unix))]
+    {
+        // Stable std lacks Windows file indexes. An unavailable timestamp
+        // is not evidence that two directory entries are the same.
+        matches!((old.created(), now.created()), (Ok(a), Ok(b)) if a == b)
     }
 }
 
-fn staging_io(path: &Path, err: io::Error) -> ArtifactImportError {
-    ArtifactImportError::StagingIo {
-        path: path.to_owned(),
-        message: err.to_string(),
+#[cfg(windows)]
+fn refuse_reparse_directories(dir: &Path) -> Result<(), String> {
+    // Directory junctions need not report themselves as symlinks.
+    let mut prefix = PathBuf::new();
+    for component in dir.components() {
+        prefix.push(component);
+        if matches!(component, Component::RootDir | Component::Prefix(_)) {
+            continue;
+        }
+        match prefix.symlink_metadata() {
+            Ok(meta) if is_link(&meta) => {
+                return Err(format!("refusing link at {}", prefix.display()));
+            }
+            Ok(_) => {}
+            Err(err) if err.kind() == io::ErrorKind::NotFound => break,
+            Err(err) => return Err(err.to_string()),
+        }
+    }
+    Ok(())
+}
+
+fn artifact_meta(path: &Path) -> Result<(fs::Metadata, fs::Metadata), String> {
+    let dir = path.parent().ok_or("staged path has no directory")?;
+    #[cfg(windows)]
+    refuse_reparse_directories(dir)?;
+    validate_output_dir(dir).map_err(|err| err.to_string())?;
+    let parent = dir.symlink_metadata().map_err(|err| err.to_string())?;
+    let meta = path.symlink_metadata().map_err(|err| err.to_string())?;
+    if is_link(&parent) || is_link(&meta) || !meta.is_file() {
+        return Err("expected a regular artifact file without links".into());
+    }
+    Ok((parent, meta))
+}
+
+impl ArtifactFile {
+    pub(super) fn open(path: &Path) -> Result<Self, String> {
+        let path = std::path::absolute(path).map_err(|e| e.to_string())?;
+        let (parent, original) = artifact_meta(&path)?;
+        let file = fs::File::open(&path).map_err(|err| err.to_string())?;
+        let opened = file.metadata().map_err(|err| err.to_string())?;
+        if !opened.is_file() || !same_entry(&original, &opened) {
+            return Err("artifact file changed while opening".into());
+        }
+        Ok(Self {
+            path,
+            parent,
+            original,
+            file,
+        })
+    }
+
+    pub(super) fn len(&self) -> u64 {
+        self.original.len()
+    }
+
+    pub(super) fn check_name(&self) -> Result<(), String> {
+        let (parent, meta) = artifact_meta(&self.path)?;
+        if !same_entry(&self.parent, &parent)
+            || !same_entry(&self.original, &meta)
+            || self.len() != meta.len()
+            || self.original.modified().ok() != meta.modified().ok()
+        {
+            return Err("artifact file changed before adoption".into());
+        }
+        Ok(())
+    }
+
+    pub(super) fn verify(&mut self, len: usize, digest: &str) -> Result<(), String> {
+        self.check_name()?;
+        if self.len() != len as u64 {
+            return Err("staged file has a different length".into());
+        }
+        // Digest the held file again to catch in-place edits with restored
+        // timestamps. The decoder and DB always use the first verified buffer.
+        self.file.rewind().map_err(|e| e.to_string())?;
+        let (count, actual) =
+            foundation::sha256::sha256_reader(&mut (&self.file).take(self.len().saturating_add(1)))
+                .map_err(|e| e.to_string())?;
+        if count != self.len() || !actual.eq_ignore_ascii_case(digest) {
+            return Err("staged file sha256 mismatch".into());
+        }
+        self.check_name()
     }
 }
 
