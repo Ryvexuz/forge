@@ -102,9 +102,7 @@ fn accessor_span_includes_the_fourth_color_component() {
             r#""byteOffset":72,"byteLength":44"#,
         )
     });
-    let err = import_glb_mesh_bytes(&data)
-        .err()
-        .expect("missing last alpha byte");
+    let err = import_glb_mesh_bytes(&data).expect_err("missing last alpha byte");
     assert!(err.contains("bufferView"), "{err}");
 }
 
