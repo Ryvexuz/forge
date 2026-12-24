@@ -25,7 +25,7 @@ use crate::viewport::{
 };
 use crate::{
     CachedOcctCadVisMesh, DesktopStudioApp, PlacementTool, VisBufferSceneSource, ZOOM_MAX,
-    ZOOM_MIN, cad_workspace, session, sim_suite_panel, win32_host,
+    ZOOM_MIN, cad_workspace, sim_suite_panel, win32_host,
 };
 
 impl DesktopStudioApp {
@@ -165,27 +165,16 @@ impl DesktopStudioApp {
 
     /// Cycles the directional sun preset and re-propagates `VoxelGiGrid` bounce irradiance to GPU.
     pub fn cycle_sun_angle(&mut self) {
-        let material = self
-            .workspace
-            .context
-            .doc
-            .db
-            .get_by_uri(session::SOURCE)
-            .is_some();
-        self.apply_sun_preset(self.sun_angle_idx + 1, material);
+        self.apply_sun_preset(self.sun_angle_idx + 1);
     }
 
-    pub(crate) fn apply_sun_preset(&mut self, idx: usize, material: bool) {
+    pub(crate) fn apply_sun_preset(&mut self, idx: usize) {
         self.sun_angle_idx = idx % SUN_PRESETS.len();
         let p = &SUN_PRESETS[self.sun_angle_idx];
-        // The hero is lit by the same environment whether loaded before
-        // or after the preset. Its painted albedo must not become the light.
-        let environment = if material && self.hero_mesh_active {
-            &self.mutable_grid.dag
-        } else {
-            self.dag()
-        };
-        let gi = build_terrain_gi_grid_with_sun(environment, p.dir, p.sun_col, p.sky_col);
+        // The same environment lights every subject. Loading a project sets
+        // the sun before the mesh, while an artist can change it afterwards.
+        let gi =
+            build_terrain_gi_grid_with_sun(&self.mutable_grid.dag, p.dir, p.sun_col, p.sky_col);
         if let Some(ref mut vis) = self.gpu_vis {
             vis.set_sun_direction(p.dir);
             vis.update_gi_grid(&gi);
