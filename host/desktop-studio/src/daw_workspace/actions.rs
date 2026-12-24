@@ -541,7 +541,6 @@ impl DesktopStudioApp {
                 Ok(self.mode_status.clone())
             }
             ["daw_save", path] => {
-                self.export_sources().check_outputs([Path::new(path)])?;
                 let ws = self
                     .daw_ws
                     .as_deref_mut()

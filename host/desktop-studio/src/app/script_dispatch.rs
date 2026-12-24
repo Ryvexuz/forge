@@ -367,6 +367,13 @@ impl DesktopStudioApp {
                 line.is_query().then_some(reply)
             }
             VerbArea::Daw => {
+                // Check the actual destination while quotes still delimit one path.
+                // The DAW line handler cannot represent every parsed argument.
+                if let ["daw_save", path] = tokens {
+                    self.export_sources()
+                        .check_outputs([Path::new(path)])
+                        .map_err(at)?;
+                }
                 let reply = self.daw_command(&line.handler_line()?).map_err(at)?;
                 line.is_query().then_some(reply)
             }
