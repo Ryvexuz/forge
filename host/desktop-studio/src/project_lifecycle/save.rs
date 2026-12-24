@@ -81,6 +81,10 @@ impl DesktopStudioApp {
             status.push_str(". ");
             status.push_str(notice);
         }
+        if let Some(notice) = self.level_omission_notice() {
+            status.push_str(". ");
+            status.push_str(notice);
+        }
         status
     }
 

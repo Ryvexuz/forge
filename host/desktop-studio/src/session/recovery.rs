@@ -58,6 +58,9 @@ pub struct Recovery {
     closing: bool,
     /// The last mesh reported as too large for the recovery copy.
     omitted_mesh: Option<String>,
+    /// Independent level files are outside the session format. This notice
+    /// never changes which recovery slot holds the latest session.
+    level_notice: Option<&'static str>,
 }
 
 impl DesktopStudioApp {
@@ -81,6 +84,7 @@ impl Recovery {
             pending: false,
             closing: false,
             omitted_mesh: None,
+            level_notice: None,
         }
     }
 
@@ -107,7 +111,9 @@ impl Recovery {
     }
 
     pub(crate) fn omission_warning(&self) -> Option<String> {
-        let mut warning = self.omitted_mesh.clone()?;
+        let Some(mut warning) = self.omitted_mesh.clone() else {
+            return self.level_notice.map(str::to_owned);
+        };
         if let Some((path, digest)) = &self.complete
             && unchanged_copy(path, digest)
         {
@@ -115,6 +121,10 @@ impl Recovery {
                 ". Earlier recovery copy retained at \"{}\"",
                 path.display()
             ));
+        }
+        if let Some(level) = self.level_notice {
+            warning.push_str(". ");
+            warning.push_str(level);
         }
         Some(warning)
     }
@@ -247,8 +257,10 @@ impl Recovery {
         // and preserve a scheduled retry, including its omission diagnostics.
         self.pending = false;
         self.observed = Some(EditRevision::current(app));
-        if capture.omitted_mesh != self.omitted_mesh {
+        let level_notice = app.level_omission_notice();
+        if capture.omitted_mesh != self.omitted_mesh || level_notice != self.level_notice {
             self.omitted_mesh = capture.omitted_mesh;
+            self.level_notice = level_notice;
             if let Some(notice) = self.omission_warning() {
                 eprintln!("broadsword_studio: recovery copy: {notice}");
                 return Ok(Some(notice));
@@ -297,10 +309,15 @@ impl Recovery {
                 return Err(format!("{save}. Recovery also failed: {copy}"));
             }
             if let Some(file) = self.path() {
-                return Err(format!(
+                let mut message = format!(
                     "{save}. Open the recovery copy with --session \"{}\"",
                     file.display()
-                ));
+                );
+                if let Some(notice) = self.omission_warning() {
+                    message.push_str(". ");
+                    message.push_str(&notice);
+                }
+                return Err(message);
             }
             return Err(save);
         }
@@ -320,6 +337,7 @@ impl Recovery {
             *slot = None;
         }
         self.omitted_mesh = None;
+        self.level_notice = None;
         Ok(())
     }
 }
