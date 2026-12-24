@@ -1,9 +1,10 @@
 //! Four user paths with different contracts. The editor moves relative to its
 //! orbit camera and tests pickups in XZ. The runtime accelerates, grounds the
 //! runner and resolves prop contacts. The image preview has its own runner.
-//! Launching a generic package is a finite manifest smoke test. Only the
-//! Habit player exposes offline frame and stereo capture of a saved run.
+//! A generic package opens its level for play, or runs a finite manifest smoke
+//! test when asked. Only the Habit player exposes offline frame and stereo capture of a saved run.
 mod scratch;
+mod workspace_bin;
 
 use asset_db::{AssetKind, AssetRevision, sha256_hex};
 use desktop_studio::{
@@ -36,6 +37,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// Payload files in a package. Linux adds SDL3 and its licence.
+const FILES: usize = if cfg!(target_os = "linux") { 9 } else { 7 };
 const HERO: &str = "textures://hero/painted_albedo.png";
 const NOTE: &str = "UNRELATED_STUDIO_DRAFT_94211";
 const OUTPUTS: [(&str, &str); 3] = [
@@ -69,33 +72,6 @@ impl Drop for Site {
 }
 
 // As in package_transaction, exercise the matching sibling on fresh targets too.
-fn sibling(package: &str, binary: &str) -> PathBuf {
-    let profile = Path::new(env!("CARGO_BIN_EXE_broadsword-studio"))
-        .parent()
-        .unwrap();
-    let player = profile.join(format!("{binary}{}", std::env::consts::EXE_SUFFIX));
-    if !player.is_file() {
-        let mut build = Command::new(env!("CARGO"));
-        build
-            .current_dir(env!("CARGO_MANIFEST_DIR"))
-            .args([
-                "build",
-                "--locked",
-                "--offline",
-                "-p",
-                package,
-                "--bin",
-                binary,
-            ])
-            .env("CARGO_TARGET_DIR", profile.parent().unwrap());
-        if profile.ends_with("release") {
-            build.arg("--release");
-        }
-        assert!(build.status().unwrap().success());
-    }
-    assert!(player.is_file());
-    player
-}
 
 fn success(output: Output) -> String {
     assert!(
@@ -507,7 +483,7 @@ fn deferred_package(app: &mut App, dest: &Path, exe: &Path) -> PathBuf {
 #[test]
 fn move_the_verified_stage_then_run_its_real_launcher_from_another_folder() {
     let site = Site::new();
-    let game = sibling("game-runtime", "broadsword-game");
+    let game = workspace_bin::build("game-runtime", "broadsword-game");
     let level = courtyard();
     let src = site.sub("author");
     let level_path = src.join("courtyard.bslevel");
@@ -518,10 +494,11 @@ fn move_the_verified_stage_then_run_its_real_launcher_from_another_folder() {
     let private = app.save_project_as(&src.join("source.bssession")).unwrap();
     assert!(fs::read_to_string(private).unwrap().contains(NOTE));
     let dest = site.0.join("package");
-    let stage = deferred_package(&mut app, &dest, &game);
-    assert_eq!(verify_portable_game_package(&stage).unwrap(), 7);
+    let stage = deferred_package(&mut app, &dest, game);
+    assert_eq!(verify_portable_game_package(&stage).unwrap(), FILES);
     let files = contents(&stage);
-    let names = BTreeSet::from([
+    #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
+    let mut names = BTreeSet::from([
         "assets",
         "assets/level.bslevel",
         "assets/hero_albedo.png",
@@ -533,13 +510,18 @@ fn move_the_verified_stage_then_run_its_real_launcher_from_another_folder() {
         LAUNCHER_SCRIPT_NAME,
         GAME_EXE_PACKAGE_NAME,
     ]);
+    #[cfg(target_os = "linux")]
+    names.extend([
+        desktop_studio::PACKAGED_SDL3,
+        desktop_studio::PACKAGED_SDL3_LICENSE,
+    ]);
     assert_eq!(
         files.keys().map(String::as_str).collect::<BTreeSet<_>>(),
         names
     );
     assert_eq!(
         files[GAME_EXE_PACKAGE_NAME],
-        sha256_hex(&fs::read(&game).unwrap())
+        sha256_hex(&fs::read(game).unwrap())
     );
     inspect_game_files(
         &stage,
@@ -581,6 +563,7 @@ fn move_the_verified_stage_then_run_its_real_launcher_from_another_folder() {
     let cwd = site.sub("elsewhere");
     let launch = || {
         outside(&moved.join(LAUNCHER_SCRIPT_NAME), &cwd)
+            .args(["--smoke-frames", "8"])
             .output()
             .unwrap()
     };
@@ -595,9 +578,9 @@ fn move_the_verified_stage_then_run_its_real_launcher_from_another_folder() {
         "{error}"
     );
     fs::rename(&saved, &audio).unwrap();
-    assert_eq!(verify_portable_game_package(&moved).unwrap(), 7);
-    // Invoke the launcher itself on each platform. Even without forwarded
-    // arguments the manifest route ends after eight autoplay frames.
+    assert_eq!(verify_portable_game_package(&moved).unwrap(), FILES);
+    // Invoke the launcher itself on each platform. It forwards the request
+    // for eight autoplay frames instead of opening the game.
     let report = success(launch());
     for part in [
         format!(
@@ -818,7 +801,7 @@ fn live_bundle_inspects_navigation_and_the_separate_tape_then_refuses_a_heightfi
 #[test]
 fn authored_dimensions_reach_every_level_copy_without_changing_the_96_m_run() {
     let site = Site::new();
-    let game = sibling("game-runtime", "broadsword-game");
+    let game = workspace_bin::build("game-runtime", "broadsword-game");
     let mut runs = Vec::new();
     for (name, size, scale) in [("standard", 96., 10.), ("authored", 58.25, 19.5)] {
         let dir = site.sub(name);
@@ -838,9 +821,9 @@ fn authored_dimensions_reach_every_level_copy_without_changing_the_96_m_run() {
         app.export_level_to_path(&loose).unwrap();
         assert_eq!(PlayableLevel::load_from_path(&loose).unwrap(), level);
         let package = dir.join("package");
-        app.export_portable_game_package(&package, Some(&game))
+        app.export_portable_game_package(&package, Some(game))
             .unwrap();
-        assert_eq!(verify_portable_game_package(&package).unwrap(), 7);
+        assert_eq!(verify_portable_game_package(&package).unwrap(), FILES);
         assert_eq!(
             fs::read(package.join("assets/level.bslevel")).unwrap(),
             fs::read(&loose).unwrap()
@@ -885,7 +868,7 @@ fn moved_habit_replays_actual_turns_and_pixels_while_a_stale_run_cannot_be_reuse
     // Existing unmodified stereo fixture from game-editor/tests/portable.rs.
     let pcm = [250_i16, -123, 32760, 42, -30456, 100];
     let site = Site::new();
-    let player = sibling("game-editor", "habit-player");
+    let player = workspace_bin::build("game-editor", "habit-player");
     let cwd = site.sub("outside");
     let project = site.sub("trails");
     let source = site.0.join("source");
@@ -1006,7 +989,7 @@ fn moved_habit_replays_actual_turns_and_pixels_while_a_stale_run_cannot_be_reuse
 
     let game = site.0.join("verified");
     let packed = success(
-        outside(&player, &cwd)
+        outside(player, &cwd)
             .arg("pack")
             .arg(&source)
             .arg(&game)
@@ -1019,7 +1002,7 @@ fn moved_habit_replays_actual_turns_and_pixels_while_a_stale_run_cannot_be_reuse
     );
     assert_eq!(
         success(
-            outside(&player, &cwd)
+            outside(player, &cwd)
                 .arg("--verify")
                 .arg(&game)
                 .output()
@@ -1048,7 +1031,7 @@ fn moved_habit_replays_actual_turns_and_pixels_while_a_stale_run_cannot_be_reuse
     let files = contents(&moved);
     let name = player.file_name().unwrap().to_str().unwrap();
     assert_eq!(files.len(), staged.len() + 1);
-    assert_eq!(files[name], sha256_hex(&fs::read(&player).unwrap()));
+    assert_eq!(files[name], sha256_hex(&fs::read(player).unwrap()));
     for (file, digest) in staged {
         if file != "manifest.sha256" {
             assert_eq!(files[&file], digest);
@@ -1080,5 +1063,89 @@ fn moved_habit_replays_actual_turns_and_pixels_while_a_stale_run_cannot_be_reuse
         sha256_hex(&first),
         sha256_hex(&last),
         sha256_hex(&mixed)
+    );
+}
+
+/// Open a moved package with no SDK or home folder, as on another PC. The
+/// game must keep running, with its window library loaded from the package.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_moved_package_opens_for_play_with_its_own_sdl3() {
+    let site = Site::new();
+    let game = workspace_bin::build("game-runtime", "broadsword-game");
+    let level_path = site.0.join("courtyard.bslevel");
+    courtyard().save_to_path(&level_path).unwrap();
+    let mut app = studio();
+    app.load_level_from_path(&level_path).unwrap();
+    let dest = site.0.join("package");
+    app.export_portable_game_package(&dest, Some(game)).unwrap();
+    drop(app);
+    let moved = site.sub("other pc").join("moved game");
+    fs::rename(&dest, &moved).unwrap();
+    let cwd = site.sub("elsewhere");
+    let start = || {
+        let mut command = outside(&moved.join(LAUNCHER_SCRIPT_NAME), &cwd);
+        for (key, _) in std::env::vars_os() {
+            if key.to_string_lossy().starts_with("FORGE_") {
+                command.env_remove(key);
+            }
+        }
+        command
+            .env("HOME", &cwd)
+            .env_remove("XDG_DATA_HOME")
+            .env("SDL_VIDEO_DRIVER", "dummy")
+            .env("SDL_AUDIO_DRIVER", "dummy")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap()
+    };
+
+    let library = fs::canonicalize(moved.join(desktop_studio::PACKAGED_SDL3)).unwrap();
+    // The launcher execs the game, so both have this process ID.
+    let mut child = start();
+    let maps = format!("/proc/{}/maps", child.id());
+    let begun = Instant::now();
+    let loaded = loop {
+        let mapped = fs::read_to_string(&maps).unwrap_or_default();
+        let sdl3: BTreeSet<_> = mapped
+            .lines()
+            .filter_map(|line| line.find('/').map(|at| line[at..].to_owned()))
+            .filter(|path| path.contains("libSDL3"))
+            .collect();
+        if !sdl3.is_empty() || child.try_wait().unwrap().is_some() {
+            break sdl3;
+        }
+        if begun.elapsed() > Duration::from_secs(60) {
+            break sdl3;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    // Long enough to open the window and present frames.
+    std::thread::sleep(Duration::from_secs(2));
+    let ended = child.try_wait().unwrap();
+    let _ = child.kill();
+    let output = child.wait_with_output().unwrap();
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        ended.is_none(),
+        "the game closed by itself: {ended:?} {error}"
+    );
+    assert_eq!(
+        loaded,
+        BTreeSet::from([library.to_str().unwrap().to_owned()]),
+        "{error}"
+    );
+
+    // Play is refused as well when a packaged file has changed.
+    let level = moved.join("assets/level.bslevel");
+    let mut bytes = fs::read(&level).unwrap();
+    bytes.push(b'\n');
+    fs::write(&level, bytes).unwrap();
+    let output = start().wait_with_output().unwrap();
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !output.status.success() && error.contains("level.bslevel"),
+        "{error}"
     );
 }

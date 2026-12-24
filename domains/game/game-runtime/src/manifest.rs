@@ -59,6 +59,11 @@ pub const LAUNCHER_SCRIPT_NAME: &str = if cfg!(windows) {
     "launch_playtest.sh"
 };
 
+/// Linux packages carry the SDL3 library their window, sound and controllers
+/// need, with its licence. Both files are present or neither is.
+pub const PACKAGED_SDL3: &str = "libSDL3.so.0";
+pub const PACKAGED_SDL3_LICENSE: &str = "SDL3-LICENSE.txt";
+
 const TEXT: &str = "PACKAGE_MANIFEST.txt";
 const JSON: &str = "export_manifest.json";
 const LEVEL: &str = "assets/level.bslevel";
@@ -289,6 +294,8 @@ fn json_inventory(
             TEXT => "manifest",
             rel if rel == player => "executable",
             rel if rel == launcher => "launcher",
+            PACKAGED_SDL3 if player == "broadsword-game" => "library",
+            PACKAGED_SDL3_LICENSE if player == "broadsword-game" => "license",
             _ => return Err(format!("unexpected package member '{name}'")),
         };
         if entry.get("kind").is_some_and(|v| v.as_str() != Some(role)) {
@@ -310,6 +317,11 @@ fn json_inventory(
         if members.insert(name, Member { digest, sha }).is_some() {
             return Err(format!("duplicate {JSON} member '{name}'"));
         }
+    }
+    if members.contains_key(PACKAGED_SDL3) != members.contains_key(PACKAGED_SDL3_LICENSE) {
+        return Err(format!(
+            "{JSON} must list {PACKAGED_SDL3} and {PACKAGED_SDL3_LICENSE} together"
+        ));
     }
     for name in [LEVEL, MESH, IMAGE, AUDIO, player, launcher] {
         let optional = purpose == PackageUse::Standalone && (name == player || name == launcher);
@@ -408,14 +420,8 @@ pub fn verify_portable_inventory(dir: &Path) -> Result<(usize, String), String> 
     Ok((verified.count, launcher))
 }
 
-pub fn run_manifest_smoke_session(
-    manifest_path: &Path,
-    frames: usize,
-) -> Result<ManifestSmokeReport, String> {
-    if frames == 0 {
-        return Err("smoke session requires --smoke-frames >= 1".to_string());
-    }
-    let (root, mut verified) = verify(manifest_path, PackageUse::Standalone)?;
+/// Load the packaged level, checked against the scene the manifest describes.
+fn take_level(root: &JsonValue, verified: &mut Inventory) -> Result<PlayableLevel, String> {
     let scene = root.get("scene").ok_or("missing scene object")?;
     let expected_level_name = string(scene, "level_name")?;
     let expected_entity_count =
@@ -438,6 +444,28 @@ pub fn run_manifest_smoke_session(
             expected_entity_count
         ));
     }
+    Ok(level)
+}
+
+/// Check every packaged file, then open the packaged level for play.
+pub fn run_manifest_interactive(
+    manifest_path: &Path,
+    renderer: crate::play::gpu::RendererChoice,
+) -> Result<(), String> {
+    let (root, mut verified) = verify(manifest_path, PackageUse::Standalone)?;
+    let level = take_level(&root, &mut verified)?;
+    crate::play::run_interactive_with_level(Some(&level), renderer)
+}
+
+pub fn run_manifest_smoke_session(
+    manifest_path: &Path,
+    frames: usize,
+) -> Result<ManifestSmokeReport, String> {
+    if frames == 0 {
+        return Err("smoke session requires --smoke-frames >= 1".to_string());
+    }
+    let (root, mut verified) = verify(manifest_path, PackageUse::Standalone)?;
+    let level = take_level(&root, &mut verified)?;
 
     let (glb_bytes, glb_sha256) = verified.take(MESH)?;
     let decoded_glb = import_glb_mesh_bytes(&glb_bytes)?;

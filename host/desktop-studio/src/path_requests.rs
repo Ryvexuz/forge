@@ -1069,15 +1069,17 @@ fn write_file_with_link<T>(
     create_parent_folder(path)?;
     let staged = staging_path(path);
     let value = build(&staged)?;
-    let owner = staged
+    let owner_meta = staged
         .symlink_metadata()
         .map_err(|e| format!("Inspect staged file {}: {e}", staged.display()))?;
-    if !owner.is_file() {
+    if !owner_meta.is_file() {
         return Err(format!(
             "Staged output is not a regular file: {}",
             staged.display()
         ));
     }
+    let owner = OwnedFile::from_path(&staged, &owner_meta)
+        .map_err(|e| format!("Inspect staged file {}: {e}", staged.display()))?;
     let result = if allow_overwrite {
         match fs::rename(&staged, path) {
             Ok(()) => return Ok(value), // The staging name is free for others.
@@ -1132,7 +1134,7 @@ fn write_staged_bytes(
         .and_then(|()| file.sync_all())
         .and_then(|()| before_publish(&file));
     if result.is_err()
-        && let Ok(owner) = file.metadata()
+        && let Ok(owner) = OwnedFile::from_file(&file)
     {
         cleanup_owned_file(staged, &owner);
     }
@@ -1164,28 +1166,49 @@ fn copy_to_new_file(staged: &Path, path: &Path) -> io::Result<()> {
     let mut to = OpenOptions::new().write(true).create_new(true).open(path)?;
     let copied = io::copy(&mut from, &mut to).and_then(|_| to.sync_all());
     if copied.is_err()
-        && let Ok(owner) = to.metadata()
+        && let Ok(owner) = OwnedFile::from_file(&to)
     {
         cleanup_owned_file(path, &owner);
     }
     copied
 }
 
+/// Captured identity and metadata for a staged file owned by this process.
+pub(crate) struct OwnedFile {
+    id: foundation::file_id::FileId,
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+}
+
+impl OwnedFile {
+    pub(crate) fn from_file(file: &File) -> io::Result<Self> {
+        let meta = file.metadata()?;
+        Ok(Self {
+            id: foundation::file_id::FileId::from_file(file)?,
+            len: meta.len(),
+            modified: meta.modified().ok(),
+        })
+    }
+
+    fn from_path(path: &Path, meta: &fs::Metadata) -> io::Result<Self> {
+        Ok(Self {
+            id: foundation::file_id::FileId::from_path(path)?,
+            len: meta.len(),
+            modified: meta.modified().ok(),
+        })
+    }
+}
+
 /// Match the staging name to the file we opened before publishing or
 /// cleaning it up. The check and the final filesystem call are separate.
-pub(crate) fn check_owned_file(path: &Path, owner: &fs::Metadata) -> io::Result<()> {
+pub(crate) fn check_owned_file(path: &Path, owner: &OwnedFile) -> io::Result<()> {
     let current = path.symlink_metadata()?;
-    #[cfg(unix)]
-    let same = {
-        use std::os::unix::fs::MetadataExt;
-        current.dev() == owner.dev() && current.ino() == owner.ino()
-    };
-    #[cfg(not(unix))]
-    let same = owner
-        .created()
-        .is_ok_and(|created| current.created().ok() == Some(created))
-        && owner.len() == current.len()
-        && owner.modified().ok() == current.modified().ok();
+    let same = foundation::file_id::FileId::from_path(path)? == owner.id
+        && if cfg!(unix) {
+            true
+        } else {
+            owner.len == current.len() && owner.modified == current.modified().ok()
+        };
     if !current.is_file() || !same {
         return Err(io::Error::other("file changed, leaving it in place"));
     }
@@ -1194,7 +1217,7 @@ pub(crate) fn check_owned_file(path: &Path, owner: &fs::Metadata) -> io::Result<
 
 /// Cleanup cannot change an already committed write into an error. Also do
 /// not remove a different file occupying the now-public staging name.
-pub(crate) fn cleanup_owned_file(path: &Path, owner: &fs::Metadata) {
+pub(crate) fn cleanup_owned_file(path: &Path, owner: &OwnedFile) {
     let remove = || -> io::Result<()> {
         check_owned_file(path, owner)?;
         fs::remove_file(path)

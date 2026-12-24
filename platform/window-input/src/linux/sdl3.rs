@@ -14,7 +14,7 @@ use std::sync::{Mutex, OnceLock};
 use std::thread::ThreadId;
 
 mod discovery;
-pub use discovery::SDL3_SONAME;
+pub use discovery::{SDL3_SONAME, sdl3_library_file};
 
 /// Minimum required SDL3 runtime version: 3.2.0 (`major * 1_000_000 + minor * 1_000 + micro`).
 pub const MIN_SDL_VERSION: i32 = 3_002_000;
@@ -25,6 +25,7 @@ pub const SDL_INIT_GAMEPAD: u32 = 0x0000_2000;
 
 /// Window creation and state flags (`SDL_WindowFlags`).
 pub const SDL_WINDOW_HIDDEN: u64 = 0x0000_0000_0000_0008;
+pub const SDL_WINDOW_OCCLUDED: u64 = 0x0000_0000_0000_0004;
 pub const SDL_WINDOW_MINIMIZED: u64 = 0x0000_0000_0000_0040;
 pub const SDL_WINDOW_INPUT_FOCUS: u64 = 0x0000_0000_0000_0200;
 
@@ -588,6 +589,7 @@ pub struct Sdl3Api {
         unsafe extern "C" fn(window: *mut SdlWindow, min_w: c_int, min_h: c_int) -> bool,
     pub set_window_maximum_size:
         unsafe extern "C" fn(window: *mut SdlWindow, max_w: c_int, max_h: c_int) -> bool,
+    pub set_window_resizable: unsafe extern "C" fn(window: *mut SdlWindow, resizable: bool) -> bool,
     pub get_window_flags: unsafe extern "C" fn(window: *mut SdlWindow) -> u64,
     pub lock_surface: unsafe extern "C" fn(surface: *mut SdlSurface) -> bool,
     pub unlock_surface: unsafe extern "C" fn(surface: *mut SdlSurface),
@@ -687,6 +689,7 @@ fn load_api_from_soname(soname: &str) -> Result<Sdl3Api, String> {
         get_ticks_ns: resolve!(c"SDL_GetTicksNS"),
         set_window_minimum_size: resolve!(c"SDL_SetWindowMinimumSize"),
         set_window_maximum_size: resolve!(c"SDL_SetWindowMaximumSize"),
+        set_window_resizable: resolve!(c"SDL_SetWindowResizable"),
         get_window_flags: resolve!(c"SDL_GetWindowFlags"),
         lock_surface: resolve!(c"SDL_LockSurface"),
         unlock_surface: resolve!(c"SDL_UnlockSurface"),

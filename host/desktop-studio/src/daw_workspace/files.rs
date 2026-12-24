@@ -371,8 +371,7 @@ impl DawWorkspace {
             false,
             allow_overwrite && original.is_some(),
             |staged, file| {
-                let owner = file
-                    .metadata()
+                let owner = FileEntry::from_file(file)
                     .map_err(|e| format!("stat staged song {}: {e}", staged.display()))?;
                 after_sync(staged);
                 commit = Some(commit_lock());
@@ -438,7 +437,7 @@ pub(crate) struct ExportTarget {
 
 struct ExportDestination {
     folder: OutputFolder,
-    incumbents: Vec<Option<fs::Metadata>>,
+    incumbents: Vec<Option<FileEntry>>,
 }
 
 impl ExportTarget {
@@ -765,7 +764,7 @@ fn sanitize_stem_filename(name: &str, idx: usize) -> String {
 /// missing components must stay absent until the publisher creates them.
 struct OutputFolder {
     path: PathBuf,
-    components: Vec<(PathBuf, Option<fs::Metadata>)>,
+    components: Vec<(PathBuf, Option<foundation::file_id::FileId>)>,
 }
 
 impl OutputFolder {
@@ -805,7 +804,7 @@ impl OutputFolder {
         for (path, old) in &self.components {
             match (old, output_folder(path)?) {
                 (None, None) => {}
-                (Some(old), Some(now)) if same_object(old, &now) => {}
+                (Some(old), Some(now)) if old == &now => {}
                 _ => return Err(format!("DAW output directory changed: {}", path.display())),
             }
         }
@@ -828,10 +827,10 @@ impl OutputFolder {
     fn create_missing(&mut self) -> Result<(), String> {
         for (path, owner) in &mut self.components {
             match owner {
-                Some(old) if output_folder(path)?.is_some_and(|now| same_object(old, &now)) => {}
+                Some(old) if output_folder(path)?.is_some_and(|now| *old == now) => {}
                 Some(_) => return Err(format!("DAW output directory changed: {}", path.display())),
                 None => {
-                    fs::create_dir(path.as_path())
+                    fs::create_dir(&*path)
                         .map_err(|e| format!("create DAW directory {}: {e}", path.display()))?;
                     *owner = Some(output_folder(path)?.ok_or_else(|| {
                         format!("new DAW directory disappeared: {}", path.display())
@@ -863,57 +862,66 @@ fn output_metadata(path: &Path) -> Result<Option<fs::Metadata>, String> {
     Ok(Some(meta))
 }
 
-fn output_folder(path: &Path) -> Result<Option<fs::Metadata>, String> {
+fn output_folder(path: &Path) -> Result<Option<foundation::file_id::FileId>, String> {
     let meta = output_metadata(path)?;
-    if meta.as_ref().is_some_and(|m| !m.is_dir()) {
-        return Err(format!("DAW output {} is not a directory", path.display()));
+    match meta {
+        None => Ok(None),
+        Some(m) if m.is_dir() => Ok(Some(
+            foundation::file_id::FileId::from_path(path)
+                .map_err(|e| format!("inspect DAW output {}: {e}", path.display()))?,
+        )),
+        Some(_) => Err(format!("DAW output {} is not a directory", path.display())),
     }
-    Ok(meta)
 }
 
-fn output_file(path: &Path) -> Result<Option<fs::Metadata>, String> {
-    let meta = output_metadata(path)?;
-    if let Some(meta) = &meta {
-        if !meta.is_file() {
-            return Err(format!(
-                "DAW output {} is not a regular file",
-                path.display()
-            ));
-        }
-        if meta.permissions().readonly() {
-            return Err(format!("DAW output {} is read-only", path.display()));
-        }
-    }
-    Ok(meta)
+struct FileEntry {
+    id: foundation::file_id::FileId,
+    meta: fs::Metadata,
 }
 
-fn same_object(old: &fs::Metadata, now: &fs::Metadata) -> bool {
+impl FileEntry {
+    fn from_file(file: &fs::File) -> std::io::Result<Self> {
+        let meta = file.metadata()?;
+        let id = foundation::file_id::FileId::from_file(file)?;
+        Ok(Self { id, meta })
+    }
+}
+
+fn output_file(path: &Path) -> Result<Option<FileEntry>, String> {
+    let meta = output_metadata(path)?;
+    let Some(meta) = meta else {
+        return Ok(None);
+    };
+    if !meta.is_file() {
+        return Err(format!(
+            "DAW output {} is not a regular file",
+            path.display()
+        ));
+    }
+    if meta.permissions().readonly() {
+        return Err(format!("DAW output {} is read-only", path.display()));
+    }
+    let id = foundation::file_id::FileId::from_path(path)
+        .map_err(|e| format!("inspect DAW output {}: {e}", path.display()))?;
+    Ok(Some(FileEntry { id, meta }))
+}
+
+fn same_revision(old: &FileEntry, now: &FileEntry) -> bool {
+    if old.id != now.id {
+        return false;
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        old.dev() == now.dev() && old.ino() == now.ino()
-    }
-    #[cfg(not(unix))]
-    {
-        // Stable Windows std exposes creation times but no file indexes.
-        matches!((old.created(), now.created()), (Ok(a), Ok(b)) if a == b)
-    }
-}
-
-fn same_revision(old: &fs::Metadata, now: &fs::Metadata) -> bool {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        if (old.ctime(), old.ctime_nsec()) != (now.ctime(), now.ctime_nsec()) {
+        if (old.meta.ctime(), old.meta.ctime_nsec()) != (now.meta.ctime(), now.meta.ctime_nsec()) {
             return false;
         }
     }
-    same_object(old, now)
-        && old.len() == now.len()
-        && matches!((old.modified(), now.modified()), (Ok(a), Ok(b)) if a == b)
+    old.meta.len() == now.meta.len()
+        && matches!((old.meta.modified(), now.meta.modified()), (Ok(a), Ok(b)) if a == b)
 }
 
-fn check_file(path: &Path, old: Option<&fs::Metadata>) -> Result<(), String> {
+fn check_file(path: &Path, old: Option<&FileEntry>) -> Result<(), String> {
     match (old, output_file(path)?) {
         (None, None) => Ok(()),
         (Some(old), Some(now)) if same_revision(old, &now) => Ok(()),
@@ -926,14 +934,12 @@ fn check_file(path: &Path, old: Option<&fs::Metadata>) -> Result<(), String> {
 fn verify_saved_song(path: &Path, expected: &[u8]) -> Result<(), String> {
     let changed = || format!("saved DAW song changed before adoption: {}", path.display());
     let current = output_file(path)?.ok_or_else(changed)?;
-    if current.len() != expected.len() as u64 {
+    if current.meta.len() != expected.len() as u64 {
         return Err(changed());
     }
     let mut file = fs::File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
-    let opened = file
-        .metadata()
-        .map_err(|e| format!("stat {}: {e}", path.display()))?;
-    if !opened.is_file() || !same_revision(&current, &opened) {
+    let opened = FileEntry::from_file(&file).map_err(|e| format!("stat {}: {e}", path.display()))?;
+    if !opened.meta.is_file() || !same_revision(&current, &opened) {
         return Err(changed());
     }
     let mut buf = [0u8; 8192];

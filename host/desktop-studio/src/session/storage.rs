@@ -2,6 +2,7 @@
 //! An observed project is replaceable only at its observed revision.
 use super::{MAX_FILE_BYTES, StudioSessionData, archive};
 use crate::agent_studio_tools::access::FilePolicy;
+use foundation::file_id::FileId;
 use foundation::sha256::sha256;
 use std::{
     cell::RefCell,
@@ -19,7 +20,7 @@ const CHANGED: &str = "project changed since open or save. Save a copy instead";
 
 #[derive(Default)]
 pub(crate) struct Projects {
-    observed: RefCell<BTreeMap<PathBuf, (Digest, Metadata)>>,
+    observed: RefCell<BTreeMap<PathBuf, (Digest, FileId)>>,
     /// Process-local authority belongs to the caller. Never deserialize it.
     pub(crate) policy: Option<FilePolicy>,
 }
@@ -35,18 +36,6 @@ pub(super) fn is_link(meta: &Metadata) -> bool {
     meta.is_symlink()
 }
 
-pub(crate) fn same_object(left: &Metadata, right: &Metadata) -> bool {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        left.dev() == right.dev() && left.ino() == right.ino()
-    }
-    #[cfg(not(unix))]
-    {
-        left.created().ok() == right.created().ok()
-    }
-}
-
 /// Flush a newly published name, so that a power loss cannot undo a save that
 /// was already reported. The file is in place by now, and some file systems
 /// cannot flush a folder, so a failure is reported without failing the save.
@@ -60,9 +49,9 @@ pub(super) fn sync_folder(folder: &Path) {
     let _ = folder;
 }
 
-fn regular_file(path: &Path) -> io::Result<Option<Metadata>> {
+fn regular_file(path: &Path) -> io::Result<Option<(FileId, Metadata)>> {
     match path.symlink_metadata() {
-        Ok(meta) if meta.is_file() && !is_link(&meta) => Ok(Some(meta)),
+        Ok(meta) if meta.is_file() && !is_link(&meta) => Ok(Some((FileId::from_path(path)?, meta))),
         Ok(_) => Err(io::Error::other(
             "project must be a regular file, links refused",
         )),
@@ -84,8 +73,8 @@ fn read_text(file: &File) -> io::Result<String> {
 /// Keep the approved folder and incumbent fixed across validation and publication.
 pub(crate) struct ProjectPath {
     path: PathBuf,
-    directory: Metadata,
-    incumbent: Option<Metadata>,
+    directory: FileId,
+    incumbent: Option<(FileId, Metadata)>,
 }
 
 impl ProjectPath {
@@ -137,14 +126,15 @@ impl ProjectPath {
             if !directory.is_dir() || is_link(&directory) {
                 return Err(io::Error::other("project folder changed or became a link"));
             }
+            let directory_id = FileId::from_path(&folder)?;
             let folder = folder.canonicalize()?;
             crate::audio_mix::local(&folder).map_err(io::Error::other)?;
-            if !same_object(&directory, &folder.symlink_metadata()?) {
+            if directory_id != FileId::from_path(&folder)? {
                 return Err(io::Error::other("project folder changed"));
             }
             let path = folder.join(name);
             Ok(Self {
-                directory,
+                directory: directory_id,
                 incumbent: regular_file(&path)?,
                 path,
             })
@@ -160,7 +150,7 @@ impl ProjectPath {
         let meta = parent.symlink_metadata()?;
         if !meta.is_dir()
             || is_link(&meta)
-            || !same_object(&self.directory, &meta)
+            || FileId::from_path(parent)? != self.directory
             || parent.canonicalize()? != parent
         {
             return Err(io::Error::other("project folder changed or became a link"));
@@ -173,8 +163,8 @@ impl ProjectPath {
         match (&self.incumbent, regular_file(&self.path)?) {
             (None, None) => Ok(()),
             (None, Some(_)) => Err(io::Error::new(io::ErrorKind::AlreadyExists, CONFLICT)),
-            (Some(old), Some(now))
-                if same_object(old, &now)
+            (Some((old_id, old)), Some((now_id, now)))
+                if old_id == &now_id
                     && old.len() == now.len()
                     && old.modified().ok() == now.modified().ok() =>
             {
@@ -185,11 +175,11 @@ impl ProjectPath {
     }
 
     fn open(&self) -> io::Result<File> {
-        let previous = self.incumbent.as_ref().ok_or(io::ErrorKind::NotFound)?;
+        let (previous_id, _) = self.incumbent.as_ref().ok_or(io::ErrorKind::NotFound)?;
         self.check_current()?;
         let source = File::open(&self.path)?;
         let opened = source.metadata()?;
-        if !opened.is_file() || !same_object(previous, &opened) {
+        if !opened.is_file() || FileId::from_file(&source)? != *previous_id {
             return Err(io::Error::other(CHANGED));
         }
         Ok(source)
@@ -323,8 +313,8 @@ impl ProjectPath {
 }
 
 fn still_staged(temp: &Path, staged: &File) -> io::Result<bool> {
-    let opened = staged.metadata()?;
-    Ok(regular_file(temp)?.is_some_and(|meta| same_object(&opened, &meta)))
+    let opened = FileId::from_file(staged)?;
+    Ok(regular_file(temp)?.is_some_and(|(id, _)| opened == id))
 }
 
 pub(super) fn read(path: &Path) -> Result<String, String> {
@@ -338,9 +328,9 @@ impl Projects {
             .policy
             .as_ref()
             .is_none_or(|policy| policy.check(&path).is_ok())
-            && let Ok(Some(meta)) = regular_file(&path)
+            && let Ok(Some((id, _))) = regular_file(&path)
         {
-            observed.insert(path, (digest, meta));
+            observed.insert(path, (digest, id));
         } else {
             observed.remove(&path);
         }
@@ -392,7 +382,7 @@ impl Projects {
                 if !project
                     .incumbent
                     .as_ref()
-                    .is_some_and(|now| same_object(previous, now))
+                    .is_some_and(|(now_id, _)| previous == now_id)
                 {
                     return Err(CHANGED.into());
                 }
@@ -587,7 +577,7 @@ mod tests {
             .into_iter()
             .find(|dir| {
                 dir.metadata()
-                    .is_ok_and(|m| m.dev() != project.directory.dev())
+                    .is_ok_and(|m| m.dev() != folder.metadata().unwrap().dev())
             })
             .expect("a separate temporary filesystem");
         let staging = crate::scratch::create_dir(other, "session-stage");
@@ -607,6 +597,65 @@ mod tests {
         assert_eq!(fs::read(&temp).unwrap(), b"complete");
         drop(file);
         fs::remove_dir_all(staging).unwrap();
+        fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn equal_creation_times_do_not_alias_replaced_stage_or_project() {
+        use std::os::windows::fs::FileTimesExt;
+        use std::time::{Duration, SystemTime};
+
+        let folder = scratch();
+        let stamp = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let times = fs::FileTimes::new()
+            .set_created(stamp)
+            .set_modified(stamp)
+            .set_accessed(stamp);
+
+        let target = folder.join("target");
+        let stage = folder.join("stage");
+        let moved = folder.join("moved");
+        let payload = b"same bytes!";
+
+        let mut original = File::create_new(&target).unwrap();
+        original.write_all(payload).unwrap();
+        original.set_times(times).unwrap();
+        drop(original);
+
+        let projects = Projects::default();
+        projects.remember(target.clone(), sha256(payload));
+
+        fs::rename(&target, &moved).unwrap();
+        let mut substitute = File::create_new(&target).unwrap();
+        substitute.write_all(payload).unwrap();
+        substitute.set_times(times).unwrap();
+        drop(substitute);
+
+        let project = ProjectPath::resolve(&target, false).unwrap();
+        let err = projects
+            .save(project, &StudioSessionData::default())
+            .unwrap_err();
+        assert!(err.contains(CHANGED), "{err}");
+        assert_eq!(fs::read(&target).unwrap(), payload);
+
+        let mut staged = File::create_new(&stage).unwrap();
+        staged.write_all(payload).unwrap();
+        staged.set_times(times).unwrap();
+        fs::rename(&stage, folder.join("old-stage")).unwrap();
+        let mut replaced_stage = File::create_new(&stage).unwrap();
+        replaced_stage.write_all(payload).unwrap();
+        replaced_stage.set_times(times).unwrap();
+        drop(replaced_stage);
+
+        assert!(!still_staged(&stage, &staged).unwrap());
+        let project = ProjectPath::resolve(&target, false).unwrap();
+        let err = project
+            .commit(&stage, &mut staged, b"new", Target::Replace)
+            .unwrap_err();
+        assert!(err.to_string().contains("staging file changed"), "{err}");
+        assert_eq!(fs::read(&stage).unwrap(), payload);
+        drop(staged);
         fs::remove_dir_all(folder).unwrap();
     }
 }

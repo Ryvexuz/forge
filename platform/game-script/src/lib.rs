@@ -1,0 +1,29 @@
+//! Gameplay scripts in Luau, sandboxed and repeatable.
+//!
+//! A game implements [`GameHost`] and drives a [`ScriptRuntime`]. The runtime knows nothing about
+//! rendering, physics or files: it runs the hooks of every scripted entity in a fixed order and
+//! passes what scripts ask for to the host. [`headless::HeadlessGame`] is a small in-memory host
+//! for tests and tools.
+//!
+//! See `README.md` for the script API, the order inside a frame and the rules for replays.
+
+mod api;
+mod fault;
+pub mod headless;
+mod host;
+mod runtime;
+mod shared;
+mod value;
+mod vm;
+
+pub use fault::{Fault, FaultKind};
+pub use host::{
+    AnimationRequest, EntityId, GameHost, LevelRequest, LogLevel, Menu, RayHit, ScreenText,
+    ScriptBinding, SoundRequest, Spawned,
+};
+pub use runtime::{Contact, ContactKind, Event, ReloadReport, ScriptRuntime};
+pub use shared::ScriptLimits;
+pub use value::ScriptValue;
+
+/// Type definitions of the script API for editors, in the format `luau-lsp` reads.
+pub const TYPE_DEFINITIONS: &str = include_str!("../types/forge.d.luau");

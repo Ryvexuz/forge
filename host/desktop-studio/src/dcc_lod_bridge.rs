@@ -1979,9 +1979,23 @@ fn require_real_ancestors(path: &Path) -> BridgeResult<()> {
 
 /// The stage can also contain an un-restored original, or a file deposited
 /// independently during publication. Clean up only entries we still own.
+#[derive(Clone)]
+struct TrackedFile {
+    id: foundation::file_id::FileId,
+    meta: std::fs::Metadata,
+}
+
+impl TrackedFile {
+    fn from_path(path: &Path) -> std::io::Result<Self> {
+        let meta = std::fs::symlink_metadata(path)?;
+        let id = foundation::file_id::FileId::from_path(path)?;
+        Ok(Self { id, meta })
+    }
+}
+
 #[derive(Default)]
 struct StageCleanup {
-    files: BTreeMap<PathBuf, std::fs::Metadata>,
+    files: BTreeMap<PathBuf, TrackedFile>,
     previous: bool,
     retain: bool,
 }
@@ -1990,18 +2004,12 @@ impl StageCleanup {
     fn check_file(&self, path: &Path) -> BridgeResult<()> {
         let changed = || io_msg(path, "staging file missing or changed");
         let ours = self.files.get(path).ok_or_else(changed)?;
-        let current = lstat(path)?.ok_or_else(changed)?;
-        #[cfg(unix)]
-        let same = {
-            use std::os::unix::fs::MetadataExt;
-            ours.dev() == current.dev() && ours.ino() == current.ino()
-        };
-        #[cfg(not(unix))]
-        let same = ours.created().ok() == current.created().ok();
-        if !same
-            || !current.is_file()
-            || ours.len() != current.len()
-            || ours.modified().ok() != current.modified().ok()
+        let _ = lstat(path)?.ok_or_else(changed)?;
+        let current = TrackedFile::from_path(path).map_err(|_| changed())?;
+        if ours.id != current.id
+            || !current.meta.is_file()
+            || ours.meta.len() != current.meta.len()
+            || ours.meta.modified().ok() != current.meta.modified().ok()
         {
             return Err(changed());
         }
@@ -2039,8 +2047,10 @@ fn write_new_file(path: &Path, bytes: &[u8], cleanup: &mut StageCleanup) -> Brid
         .map_err(|e| io_msg(path, e))?;
     let written = f.write_all(bytes).and_then(|()| f.sync_all());
     drop(f);
-    if let Some(meta) = lstat(path)? {
-        cleanup.files.insert(path.to_owned(), meta);
+    if lstat(path)?.is_some()
+        && let Ok(entry) = TrackedFile::from_path(path)
+    {
+        cleanup.files.insert(path.to_owned(), entry);
     }
     written.map_err(|e| io_msg(path, e))
 }
@@ -2147,8 +2157,13 @@ fn stage_and_commit(
                 if lstat(&previous)?.is_some() {
                     return Err(io_msg(&previous, "backup path occupied"));
                 }
+                let tracked = TrackedFile {
+                    id: foundation::file_id::FileId::from_path(&target)
+                        .map_err(|e| io_msg(&target, e))?,
+                    meta,
+                };
                 std::fs::rename(&target, &previous).map_err(|e| io_msg(&target, e))?;
-                cleanup.files.insert(previous.clone(), meta);
+                cleanup.files.insert(previous.clone(), tracked);
             }
             done.push((file, had_previous, None));
             #[cfg(test)]

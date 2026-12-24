@@ -6,6 +6,7 @@ use std::path::Path;
 
 pub use game_runtime::manifest::{
     EXPORT_MANIFEST_SCHEMA_VERSION, GAME_EXE_PACKAGE_NAME, GAME_PKG_HEADER, LAUNCHER_SCRIPT_NAME,
+    PACKAGED_SDL3, PACKAGED_SDL3_LICENSE,
 };
 
 #[cfg(windows)]

@@ -1,0 +1,205 @@
+//! Unfolds prefab instances into plain entities.
+
+use foundation::transform::Transform;
+use foundation::vec::Vec3;
+
+use super::{
+    ComponentKind, Components, Content, LevelDocument, MAX_RESOLVED_ENTITIES, Override, Prefab,
+    PrefabInstance, Script, Value,
+};
+use crate::level::LevelError;
+
+/// Marks ids of prefab children, clear of every id a level file can hold.
+const PREFAB_CHILD_FLAG: u64 = 1 << 48;
+
+/// Id of the entity that node `node` of the prefab placed as entity `instance` becomes. It stays
+/// the same as long as both ids do, so saves and replays can rely on it. The root node takes the
+/// instance's own id instead.
+pub const fn prefab_child_id(instance: u64, node: u32) -> u64 {
+    PREFAB_CHILD_FLAG | (instance << 16) | node as u64
+}
+
+/// An entity with its prefab, if any, already applied.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ResolvedEntity {
+    pub id: u64,
+    pub name: String,
+    pub parent: Option<u64>,
+    /// Relative to the parent.
+    pub transform: Transform,
+    pub components: Components,
+    /// The prefab it came from.
+    pub prefab: Option<String>,
+}
+
+impl LevelDocument {
+    /// Every entity of the level in ascending id order, with prefabs unfolded.
+    pub fn resolve(&self) -> Result<Vec<ResolvedEntity>, LevelError> {
+        self.validate()?;
+        let mut out = Vec::with_capacity(self.entities.len());
+        for (&id, entity) in &self.entities {
+            match &entity.content {
+                Content::Own(components) => out.push(ResolvedEntity {
+                    id,
+                    name: entity.name.clone(),
+                    parent: entity.parent,
+                    transform: entity.transform,
+                    components: (**components).clone(),
+                    prefab: None,
+                }),
+                Content::Instance(instance) => {
+                    let placed = self.instantiate(
+                        instance,
+                        id,
+                        &mut |node| prefab_child_id(id, node),
+                        entity.transform,
+                    )?;
+                    out.extend(placed.into_iter().map(|mut part| {
+                        if part.id == id {
+                            part.name.clone_from(&entity.name);
+                            part.parent = entity.parent;
+                        }
+                        part
+                    }));
+                }
+            }
+            if out.len() > MAX_RESOLVED_ENTITIES {
+                return Err(LevelError::LimitExceeded(format!(
+                    "more than {MAX_RESOLVED_ENTITIES} entities once prefabs are unfolded"
+                )));
+            }
+        }
+        out.sort_unstable_by_key(|entity| entity.id);
+        Ok(out)
+    }
+
+    /// Copies one prefab, root first. The root becomes entity `root`, and `child_id` is asked once
+    /// for the id of every other node, in ascending node order. This is also how a running game
+    /// spawns a prefab. The document must be valid.
+    pub fn instantiate(
+        &self,
+        instance: &PrefabInstance,
+        root: u64,
+        child_id: &mut dyn FnMut(u32) -> u64,
+        transform: Transform,
+    ) -> Result<Vec<ResolvedEntity>, LevelError> {
+        let name = &instance.prefab;
+        let prefab = self
+            .prefabs
+            .get(name)
+            .ok_or_else(|| LevelError::Malformed(format!("there is no prefab `{name}`")))?;
+        let root_node = prefab.root().ok_or_else(|| {
+            LevelError::Malformed(format!("prefab `{name}` has no single root node"))
+        })?;
+        let ids: std::collections::BTreeMap<u32, u64> = prefab
+            .nodes
+            .keys()
+            .map(|&node| {
+                (
+                    node,
+                    if node == root_node {
+                        root
+                    } else {
+                        child_id(node)
+                    },
+                )
+            })
+            .collect();
+        let real_id = |node: u32| {
+            ids.get(&node)
+                .copied()
+                .ok_or_else(|| LevelError::Malformed(format!("prefab `{name}` has no node {node}")))
+        };
+
+        let mut out = Vec::with_capacity(prefab.nodes.len());
+        for (&node_id, node) in &prefab.nodes {
+            let mut components = node.components.clone();
+            let own = components.properties.values_mut();
+            let params = components
+                .script
+                .iter_mut()
+                .flat_map(|s| s.params.values_mut());
+            for value in own.chain(params) {
+                if let Value::Entity(target) = value {
+                    // Validation keeps node references within u32.
+                    *target = real_id(u32::try_from(*target).unwrap_or(u32::MAX))?;
+                }
+            }
+            let mut placed = node.transform;
+            if let Some(change) = instance.overrides.get(&node_id) {
+                change.apply(&mut placed, &mut components);
+            }
+            let is_root = node_id == root_node;
+            let part = ResolvedEntity {
+                id: real_id(node_id)?,
+                name: node.name.clone(),
+                parent: node.parent.map(real_id).transpose()?,
+                transform: if is_root { transform } else { placed },
+                components,
+                prefab: Some(name.clone()),
+            };
+            out.insert(if is_root { 0 } else { out.len() }, part);
+        }
+        Ok(out)
+    }
+}
+
+impl Prefab {
+    /// The one node without a parent, or `None` if there is not exactly one.
+    pub fn root(&self) -> Option<u32> {
+        let mut roots = self.nodes.iter().filter(|(_, node)| node.parent.is_none());
+        let (&id, _) = roots.next()?;
+        roots.next().is_none().then_some(id)
+    }
+}
+
+impl Override {
+    fn apply(&self, transform: &mut Transform, components: &mut Components) {
+        if let Some(position) = self.position {
+            transform.translation = Vec3::from_array(position);
+        }
+        if let Some(rotation) = self.rotation {
+            transform.rotation = rotation;
+        }
+        if let Some(scale) = self.scale {
+            transform.scale = Vec3::from_array(scale);
+        }
+        for kind in &self.remove {
+            components.remove(*kind);
+        }
+        fn replace<T: Clone>(old: &mut Option<T>, new: &Option<T>) {
+            if new.is_some() {
+                old.clone_from(new);
+            }
+        }
+        let set = &self.set;
+        replace(&mut components.model, &set.model);
+        replace(&mut components.collider, &set.collider);
+        replace(&mut components.light, &set.light);
+        replace(&mut components.sound, &set.sound);
+        replace(&mut components.camera, &set.camera);
+        replace(&mut components.spawn, &set.spawn);
+        replace(&mut components.script, &set.script);
+        components.tags.extend(set.tags.iter().cloned());
+        components.properties.extend(set.properties.clone());
+        if let Some(Script { params, .. }) = &mut components.script {
+            params.extend(self.params.clone());
+        }
+    }
+}
+
+impl Components {
+    pub fn remove(&mut self, kind: ComponentKind) {
+        match kind {
+            ComponentKind::Model => self.model = None,
+            ComponentKind::Collider => self.collider = None,
+            ComponentKind::Light => self.light = None,
+            ComponentKind::Sound => self.sound = None,
+            ComponentKind::Camera => self.camera = None,
+            ComponentKind::Spawn => self.spawn = None,
+            ComponentKind::Script => self.script = None,
+            ComponentKind::Tags => self.tags.clear(),
+            ComponentKind::Properties => self.properties.clear(),
+        }
+    }
+}

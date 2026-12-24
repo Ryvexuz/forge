@@ -56,7 +56,7 @@ numerics = { path = "../../core/numerics", features = ["nedo"] }
 scene = { path = "../../core/scene" }
 procedural-geometry = { path = "../../domains/model/procedural-geometry" }
 sculpt-model = { package = "sculpt", path = "../../domains/model/sculpting" }
-animation-core = { path = "../../domains/model/animation-core" }
+animation-core = { path = "../../platform/animation-core" }
 rigging-tools = { path = "../../domains/model/rigging-tools" }
 character-assets = { path = "../../domains/model/character-assets" }
 mediaio = { path = "../../platform/mediaio" }

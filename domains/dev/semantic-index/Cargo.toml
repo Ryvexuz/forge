@@ -8,6 +8,7 @@ description = "Multi-file Rust & LL lexical/syntactic symbol index, atomic proje
 
 [dependencies]
 code-editor = { path = "../code-editor" }
+foundation = { path = "../../../core/foundation" }
 tree-sitter = { workspace = true }
 tree-sitter-rust = { workspace = true }
 tree-sitter-python = { workspace = true }
