@@ -12,6 +12,7 @@ use crate::DesktopStudioApp;
 use crate::bridge_jobs::BridgeJobContext;
 use crate::cad_fem_bridge::StructuralMaterialSpec;
 use crate::cad_workspace::ActiveCadPart;
+use crate::capability_pipeline::MeshComparison;
 use crate::eda_cad_thermal_bridge::{self, BoardSource, EdaThermalBridgeSpec};
 use crate::iw6_script::{parse_count, parse_f64};
 use crate::live_adapters::cad_solid::{
@@ -22,7 +23,6 @@ use crate::live_adapters::eda_thermal::{
     ComponentThermalInput, EdaThermalAdapterConfig, eda_thermal_spec_from_document,
 };
 use crate::live_adapters::sim_case::{self, SimCaseSpec};
-use crate::providers::simulation::MeshComparison;
 
 pub(super) fn prepare_eda_thermal(
     app: &DesktopStudioApp,
