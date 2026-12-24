@@ -281,6 +281,15 @@ pub(super) struct ParsedMediaWs {
     snapshot: Option<LiveMediaSnapshot>,
 }
 
+/// Clip ids and footage paths a document refers to. Paths are not opened.
+pub(super) fn footage_references(payload: &str) -> Result<Vec<(u32, std::path::PathBuf)>, String> {
+    Ok(parse_document(payload)?
+        .bound
+        .into_iter()
+        .map(|(id, footage)| (id, footage.path))
+        .collect())
+}
+
 pub(super) fn parse_document(payload: &str) -> Result<ParsedMediaWs, String> {
     if payload.len() > MAX_PAYLOAD_BYTES {
         return Err(format!(
