@@ -56,6 +56,85 @@ fn command_help_names_the_actual_sample_inputs() {
 }
 
 #[test]
+fn editor_source_in_the_final_sample_directory_cannot_be_replaced_by_the_private_reel() {
+    let root = Folder::new();
+    let out = root.0.join("sample set");
+    let media = out.join("4.6-media");
+    fs::create_dir_all(&media).unwrap();
+    let reel = media.join("reel_master.mp4");
+    let clip: &[u8] =
+        include_bytes!("../../../platform/mediaio/tests/fixtures/codec/pattern_256x256_4f.mp4");
+    fs::write(&reel, clip).unwrap();
+    let mut app = DesktopStudioApp::new_cpu_preview();
+    app.bind_media_clip(1, &reel).unwrap();
+    let project = root.0.join("scene.bssession");
+    app.save_project_as(&project).unwrap();
+    drop(app);
+    let saved = fs::read(&project).unwrap();
+    let result = root.export(Some(&project));
+    assert!(fs::read(&reel).unwrap() == clip);
+    assert!(!result.status.success());
+    let error = String::from_utf8_lossy(&result.stderr);
+    assert!(
+        error.contains("bound footage") && error.contains("reel_master.mp4"),
+        "{error}"
+    );
+    assert_eq!(fs::read_dir(&out).unwrap().count(), 1);
+    assert_eq!(fs::read_dir(&media).unwrap().count(), 1);
+    assert!(fs::read(&project).unwrap() == saved);
+
+    // A sample records the viewport and the pattern. An unrelated offline
+    // clip does not prevent exporting that sample to another directory.
+    let retained = root.0.join("original");
+    fs::rename(&out, &retained).unwrap();
+    let separate = root.0.join("other");
+    let result = Command::new(BIN)
+        .current_dir(&root.0)
+        .arg("--session")
+        .arg(&project)
+        .arg("--export-deliverables")
+        .arg(&separate)
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert_eq!(
+        &fs::read(separate.join("4.6-media/reel_master.mp4")).unwrap()[4..8],
+        b"ftyp"
+    );
+    assert!(fs::read(retained.join("4.6-media/reel_master.mp4")).unwrap() == clip);
+    assert!(!out.exists());
+    assert!(fs::read(&project).unwrap() == saved);
+}
+
+#[test]
+fn editor_source_session_keeps_its_name_at_the_end_of_a_sample_publication() {
+    let root = Folder::new();
+    let out = root.0.join("sample set");
+    let project = out.join("4.11-geo/geo_terrain.bslevel");
+    let mut app = DesktopStudioApp::new_cpu_preview();
+    app.save_project_as(&project).unwrap();
+    drop(app);
+    let saved = fs::read(&project).unwrap();
+    let result = root.export(Some(&project));
+    assert!(fs::read(&project).unwrap() == saved);
+    assert!(!result.status.success());
+    let error = String::from_utf8_lossy(&result.stderr);
+    assert!(
+        error.contains("open project") && error.contains("geo_terrain.bslevel"),
+        "{error}"
+    );
+    assert_eq!(fs::read_dir(&out).unwrap().count(), 1);
+    assert_eq!(fs::read_dir(out.join("4.11-geo")).unwrap().count(), 1);
+    DesktopStudioApp::new_cpu_preview()
+        .open_project(&project)
+        .unwrap();
+}
+
+#[test]
 fn a_conflict_at_the_final_terrain_file_changes_none_of_the_earlier_members() {
     let root = Folder::new();
     let out = root.0.join("sample set");

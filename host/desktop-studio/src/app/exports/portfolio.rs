@@ -129,6 +129,11 @@ pub fn export_deliverables_bundle_with_session(
         (&map, svg_txt.as_bytes()),
         ("4.11-geo/geo_terrain.bslevel", level_text.as_bytes()),
     ];
+    // The private reel was written to scratch. Check every public name
+    // against the loaded session before replacing any member of the set.
+    let targets = files.each_ref().map(|&(name, _)| out_dir.join(name));
+    app.export_sources()
+        .check_outputs(targets.iter().map(std::path::PathBuf::as_path))?;
     // This headless app is private to the export and has no external DB to
     // adopt. Preserve the committed outcome if staging cleanup fails.
     let publication = bridge_support::publish_staged_dir_with_commit(&out_dir, &files, |_| {})
