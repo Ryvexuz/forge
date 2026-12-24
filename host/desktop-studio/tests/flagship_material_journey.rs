@@ -28,6 +28,7 @@ use std::{
 #[path = "material_continuity/fixture.rs"]
 #[allow(dead_code)]
 mod fixture;
+mod workspace_bin;
 use fixture::{canvas, compare};
 
 const BUILD_GRAPH: &str = "graph_new
@@ -351,71 +352,8 @@ fn verify_deliverables_cli(dir: &Path, session_path: &Path, expected_rgba: &[u8]
     });
 }
 
-fn ensure_broadsword_game_exe() {
-    static BUILT: std::sync::OnceLock<Result<(), String>> = std::sync::OnceLock::new();
-    let res = BUILT.get_or_init(|| {
-        if desktop_studio::resolve_broadsword_game_exe(None).is_ok() {
-            return Ok(());
-        }
-        let cargo = std::env::var_os("CARGO").unwrap_or_else(|| std::ffi::OsString::from("cargo"));
-        let cur_exe = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
-        let is_release = cur_exe
-            .components()
-            .any(|c| c.as_os_str().eq_ignore_ascii_case("release"));
-        let target_dir = std::env::var_os("CARGO_TARGET_DIR")
-            .map(PathBuf::from)
-            .or_else(|| {
-                let profile_name = if is_release { "release" } else { "debug" };
-                cur_exe
-                    .ancestors()
-                    .find(|p| {
-                        p.file_name()
-                            .is_some_and(|n| n.eq_ignore_ascii_case(profile_name))
-                    })
-                    .and_then(|p| p.parent())
-                    .map(Path::to_path_buf)
-            });
-        let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-        let workspace_root = manifest_dir
-            .parent()
-            .and_then(|p| p.parent())
-            .unwrap_or(&manifest_dir);
-        let mut cmd = Command::new(cargo);
-        cmd.current_dir(workspace_root).args([
-            "build",
-            "--locked",
-            "--offline",
-            "-p",
-            "game-runtime",
-            "--bin",
-            "broadsword-game",
-            "-j",
-            "1",
-        ]);
-        if is_release {
-            cmd.arg("--release");
-        }
-        if let Some(td) = target_dir {
-            cmd.env("CARGO_TARGET_DIR", td);
-        }
-        let out = cmd
-            .output()
-            .map_err(|e| format!("failed to build broadsword-game: {e}"))?;
-        if !out.status.success() {
-            return Err(format!(
-                "cargo build -p game-runtime --bin broadsword-game failed: {}",
-                String::from_utf8_lossy(&out.stderr)
-            ));
-        }
-        desktop_studio::resolve_broadsword_game_exe(None).map(|_| ())
-    });
-    if let Err(err) = res {
-        panic!("broadsword-game binary unavailable: {err}");
-    }
-}
-
 fn verify_package_game_cli(dir: &Path, session_path: &Path, expected_rgba: &[u8]) {
-    ensure_broadsword_game_exe();
+    workspace_bin::build("game-runtime", "broadsword-game");
     let out_dir = dir.join("game-package");
     let output = Command::new(env!("CARGO_BIN_EXE_broadsword-studio"))
         .args(["--session"])

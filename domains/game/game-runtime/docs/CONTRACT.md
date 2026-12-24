@@ -24,5 +24,7 @@ on Linux or
 `.\broadsword-game.exe --manifest export_manifest.json --smoke-frames 60`
 in PowerShell. Keep the referenced level, GLB, PNG and WAV together with
 the manifest and the platform's runtime dependencies. This checks the
-package and exercises a bounded simulation. Test interactive play and
+package and exercises a bounded simulation. Replace `--smoke-frames 60` with
+`--play` to check the files and open the packaged level in a window. Test
+interactive play and
 installation on an isolated computer separately.

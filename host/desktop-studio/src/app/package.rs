@@ -6,6 +6,7 @@
 //! and adopts the exported assets.
 
 mod executable;
+mod sdl3;
 mod session_io;
 mod staging;
 
@@ -518,10 +519,26 @@ impl PackageInputs {
         let bundled_exe_info = Some((exe_name, exe_size, exe_sha));
         manifest_entries.push((session::GAME_EXE_PACKAGE_NAME, "executable", exe_bytes));
 
+        let sdl3 = sdl3::runtime_files();
+        if let Ok(files) = &sdl3 {
+            for (name, kind, bytes) in files {
+                stage.write(&out_dir.join(name), bytes)?;
+                manifest_entries.push((*name, *kind, bytes.clone()));
+            }
+        }
+
+        // Both launchers open the game. `--smoke-frames N` runs the check instead.
         let launcher_body = if cfg!(windows) {
-            "@echo off\r\n\"%~dp0broadsword-game.exe\" --manifest \"%~dp0export_manifest.json\"\r\n"
+            "@echo off\r\n\"%~dp0broadsword-game.exe\" --manifest \"%~dp0export_manifest.json\" --play %*\r\n".to_owned()
         } else {
-            "#!/bin/sh\nset -eu\nDIR=$(CDPATH= cd -- \"$(dirname -- \"$0\")\" && pwd)\nexec \"$DIR/broadsword-game\" --manifest \"$DIR/export_manifest.json\" \"$@\"\n"
+            let sdl3_dir = if sdl3.as_ref().is_ok_and(|files| !files.is_empty()) {
+                "export FORGE_SDL3_DIR=\"$DIR\"\n"
+            } else {
+                ""
+            };
+            format!(
+                "#!/bin/sh\nset -eu\nDIR=$(CDPATH= cd -- \"$(dirname -- \"$0\")\" && pwd)\n{sdl3_dir}exec \"$DIR/broadsword-game\" --manifest \"$DIR/export_manifest.json\" --play \"$@\"\n"
+            )
         };
         let launcher_path = out_dir.join(session::LAUNCHER_SCRIPT_NAME);
         let launcher = stage.create(&launcher_path)?;
@@ -580,13 +597,16 @@ impl PackageInputs {
         stage.check()?;
         let staged = inspect_stage(&out_dir)?;
         let verified = verify_owned_package(&out_dir)?;
-        Ok((
-            format!(
-                "game_pkg_ok files={verified} authored={} core_copies={}",
-                self.has_authored_scene, self.core_copies
-            ),
-            staged,
-        ))
+        let mut summary = format!(
+            "game_pkg_ok files={verified} authored={} core_copies={}",
+            self.has_authored_scene, self.core_copies
+        );
+        if let Err(why) = sdl3 {
+            summary.push_str(&format!(
+                " (SDL3 not included, so the game needs it on the other PC: {why})"
+            ));
+        }
+        Ok((summary, staged))
     }
 
     /// The hero as GLB, recorded like `export_dcc_hero_glb` does.
@@ -916,7 +936,7 @@ impl PlayerSource {
 
 // The two inventories go last. No other name in the output tree belongs to
 // the exporter, even when the containing folder was created by Studio.
-const PAYLOADS: [&str; 7] = [
+const REQUIRED: [&str; 7] = [
     "assets/hero_albedo.png",
     "assets/hero_character.glb",
     "assets/soundtrack.wav",
@@ -925,10 +945,11 @@ const PAYLOADS: [&str; 7] = [
     session::GAME_EXE_PACKAGE_NAME,
     session::LAUNCHER_SCRIPT_NAME,
 ];
+const OPTIONAL: [&str; 2] = [session::PACKAGED_SDL3, session::PACKAGED_SDL3_LICENSE];
 const INVENTORIES: [&str; 2] = ["PACKAGE_MANIFEST.txt", "export_manifest.json"];
 
 fn members() -> impl Iterator<Item = &'static str> {
-    PAYLOADS.into_iter().chain(INVENTORIES)
+    REQUIRED.into_iter().chain(OPTIONAL).chain(INVENTORIES)
 }
 
 type Files = BTreeMap<&'static str, FileStamp>;
@@ -1067,7 +1088,13 @@ fn inspect_members(dir: &Path) -> Result<Files, String> {
 
 fn inspect_stage(dir: &Path) -> Result<PackageRevision, String> {
     let revision = PackageRevision::capture(dir)?;
-    if revision.files.len() != PAYLOADS.len() + INVENTORIES.len() {
+    let optional = OPTIONAL.map(|name| revision.files.contains_key(name));
+    if !REQUIRED
+        .iter()
+        .chain(&INVENTORIES)
+        .all(|name| revision.files.contains_key(name))
+        || optional[0] != optional[1]
+    {
         return Err(format!("incomplete staged package in {}", dir.display()));
     }
     // A new destination is published by renaming the whole folder, so also
@@ -1109,9 +1136,16 @@ fn verify_owned_package(dir: &Path) -> Result<usize, String> {
         .get("assets")
         .and_then(JsonValue::as_array)
         .ok_or("missing game assets")?;
-    if listed.len() != PAYLOADS.len()
-        || assets.len() != PAYLOADS.len()
-        || !PAYLOADS.iter().all(|path| {
+    // An optional file on disk belongs to the package only if it is listed.
+    let mut expected = REQUIRED.to_vec();
+    for name in OPTIONAL {
+        if listed.contains(&name) || entry(&dir.join(name))?.is_some() {
+            expected.push(name);
+        }
+    }
+    if listed.len() != expected.len()
+        || assets.len() != expected.len()
+        || !expected.iter().all(|path| {
             listed.contains(path)
                 && assets
                     .iter()
@@ -1165,8 +1199,11 @@ impl PackageTarget {
     ) -> Result<Self, String> {
         let dir = std::path::absolute(path).map_err(|e| io_error(path, e))?;
         let previous = PackageRevision::capture(&dir)?;
-        if !previous.files.is_empty() && previous.files.len() != PAYLOADS.len() + INVENTORIES.len()
-        {
+        let complete = REQUIRED
+            .iter()
+            .chain(&INVENTORIES)
+            .all(|name| previous.files.contains_key(name));
+        if !previous.files.is_empty() && !complete {
             return Err(format!(
                 "refusing to overwrite unverified game files in {}",
                 path.display()
@@ -1294,12 +1331,18 @@ fn replace_package(
 ) -> Result<BTreeMap<PathBuf, FileStamp>, String> {
     let mut change = Replacement::begin(folder, dir, previous, staged)?;
     for name in members() {
-        let Some(new) = staged.get(name) else {
+        let new = staged.get(name);
+        // A file the new package no longer has is still backed up, so an old
+        // library cannot stay behind outside the new inventory.
+        if new.is_none() && !previous.contains_key(name) {
             continue;
-        };
+        }
         if let Err(error) = change
             .backup(name, previous.get(name))
-            .and_then(|file| file.install(new))
+            .and_then(|file| match new {
+                Some(new) => file.install(new),
+                None => Ok(()),
+            })
         {
             return Err(change.rollback_error(error));
         }
