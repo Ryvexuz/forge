@@ -191,6 +191,30 @@ fn assert_iso_bmff(bytes: &[u8], brand_hint: &str) {
     );
 }
 
+/// The movie index (`moov`) must precede the media (`mdat`) so playback can
+/// start before the whole file has arrived.
+fn assert_index_first(bytes: &[u8]) {
+    let mut boxes = Vec::new();
+    let mut at = 0usize;
+    while let Some(header) = bytes.get(at..at + 8) {
+        let kind: [u8; 4] = header[4..].try_into().unwrap();
+        let size = match u32::from_be_bytes(header[..4].try_into().unwrap()) {
+            1 => u64::from_be_bytes(bytes[at + 8..at + 16].try_into().unwrap()),
+            size => u64::from(size),
+        };
+        assert!(size >= 8, "bad box size {size} at byte {at}");
+        boxes.push(kind);
+        at += usize::try_from(size).unwrap();
+    }
+    assert_eq!(at, bytes.len(), "boxes do not cover the file");
+    let position = |kind: &[u8; 4]| boxes.iter().position(|b| b == kind);
+    let (moov, mdat) = (position(b"moov"), position(b"mdat"));
+    assert!(
+        moov.is_some() && mdat.is_some() && moov < mdat,
+        "moov at {moov:?}, mdat at {mdat:?}"
+    );
+}
+
 #[test]
 fn uhd_chunked_render_streams_a_playable_movie_in_bounded_memory() {
     let scratch = Scratch::new("render");
@@ -269,6 +293,7 @@ fn uhd_chunked_render_streams_a_playable_movie_in_bounded_memory() {
     assert_eq!(bytes.len() as u64, movie.bytes);
     assert_eq!(outcome.report.bytes_written, movie.bytes);
     assert_iso_bmff(&bytes, "mp4");
+    assert_index_first(&bytes);
 
     // Playable: every frame decodes at 3840x2160 and the AAC track spans 2 s.
     let v = probe(
@@ -490,6 +515,7 @@ fn sink_errors_clean_up_and_pcm_mov_publishes_exact_audio() {
     let bytes = fs::read(&out).unwrap();
     assert_eq!(bytes.len() as u64, report.bytes);
     assert_iso_bmff(&bytes, "mov");
+    assert_index_first(&bytes);
     let a = probe(&out, "a:0", "stream=codec_name,nb_read_frames,duration_ts");
     assert_eq!(a["codec_name"], "pcm_s16le");
     assert_eq!(a["duration_ts"], "24000");
@@ -814,4 +840,101 @@ fn replaced_parent_directory_blocks_publish_and_cleanup() {
             assert!(old.join(leaf).is_file());
         }
     }
+}
+
+/// The staged file revisions must catch writes into the owned inode itself. A
+/// wrapper around the real ffmpeg appends to a staged input once the mux has
+/// read it, which is after its revision was captured.
+#[cfg(unix)]
+#[test]
+fn finish_refuses_staged_inputs_modified_in_place_during_mux() {
+    use std::os::unix::fs::MetadataExt;
+
+    let real = ffmpeg();
+    let rgba = [70u8, 140, 210, 255].repeat(640 * 360);
+    let block = vec![[0.25f32, -0.25]; 2_000];
+
+    for role in ["video", "audio"] {
+        let scratch = Scratch::new(&format!("inplace-{role}"));
+        let tools = Scratch::new(&format!("inplace-tools-{role}"));
+        let out = scratch.0.join("cut.mp4");
+        fs::write(&out, b"keep deliverable").unwrap();
+        let wrapper = tools.0.join("ffmpeg");
+        // Only the mux pass names the video stage; the audio stage is its
+        // sibling with the next reservation number, so match it by glob.
+        let script = format!(
+            "#!/bin/sh\n\
+             video=\n\
+             for a in \"$@\"; do case \"$a\" in *.video.tmp) video=$a ;; esac; done\n\
+             '{real}' \"$@\" || exit\n\
+             [ -n \"$video\" ] || exit 0\n\
+             if [ {role} = video ]; then target=$video\n\
+             else target=$(echo \"${{video%/*}}\"/.*.audio.tmp); fi\n\
+             printf tampered >> \"$target\" && : > '{marker}'\n",
+            real = real.display(),
+            marker = tools.0.join("tampered").display(),
+        );
+        // Written by a child process so this multi-threaded test binary never
+        // holds a write handle to the executable (ETXTBSY).
+        assert!(
+            Command::new("sh")
+                .args(["-c", "printf %s \"$2\" > \"$1\" && chmod +x \"$1\"", "sh"])
+                .arg(&wrapper)
+                .arg(&script)
+                .status()
+                .unwrap()
+                .success()
+        );
+
+        let mut sink =
+            MovieSink::create_with_ffmpeg(&wrapper, &out, small_movie_config(Some(RATE))).unwrap();
+        sink.push_frame(&frame(0, &rgba, &block, 0)).unwrap();
+        sink.push_frame(&frame(1, &rgba, &block, 2_000)).unwrap();
+        let target = staging_path_for(&sink.staging_paths(), role);
+        let inode = fs::metadata(&target).unwrap().ino();
+        // A second link keeps the inode observable after cleanup.
+        let kept = tools.0.join("kept");
+        fs::hard_link(&target, &kept).unwrap();
+
+        let err = sink.finish().unwrap_err();
+        assert!(matches!(err, MovieSinkError::Io(_)), "{role}: {err}");
+        assert!(
+            tools.0.join("tampered").is_file(),
+            "{role}: wrapper never ran"
+        );
+        assert_eq!(fs::metadata(&kept).unwrap().ino(), inode);
+        assert!(fs::read(&kept).unwrap().ends_with(b"tampered"), "{role}");
+        assert_eq!(fs::read(&out).unwrap(), b"keep deliverable");
+        assert_eq!(scratch.entries(), ["cut.mp4"], "{role}");
+    }
+}
+
+/// The audio spool is still unflushed here, so growing it in place must be
+/// caught by the length check rather than muxed into the movie.
+#[test]
+fn finish_refuses_audio_spool_grown_in_place() {
+    let scratch = Scratch::new("grown-spool");
+    let out = scratch.0.join("cut.mp4");
+    fs::write(&out, b"keep deliverable").unwrap();
+    let ff = ffmpeg();
+    let rgba = [30u8, 30, 90, 255].repeat(640 * 360);
+    let block = vec![[0.25f32, -0.25]; 2_000];
+
+    let mut sink =
+        MovieSink::create_with_ffmpeg(&ff, &out, small_movie_config(Some(RATE))).unwrap();
+    sink.push_frame(&frame(0, &rgba, &block, 0)).unwrap();
+    let spool = staging_path_for(&sink.staging_paths(), "audio");
+    // Two 16-bit channels of one 2000-sample block are 8000 bytes.
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&spool)
+        .unwrap()
+        .set_len(32_000)
+        .unwrap();
+
+    let err = sink.finish().unwrap_err();
+    assert!(matches!(err, MovieSinkError::Io(_)), "{err}");
+    assert!(err.to_string().contains("changed size"), "{err}");
+    assert_eq!(fs::read(&out).unwrap(), b"keep deliverable");
+    assert_eq!(scratch.entries(), ["cut.mp4"]);
 }
