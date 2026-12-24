@@ -58,7 +58,7 @@ impl DesktopStudioApp {
         }
         let job = DeliveryJob::new(delivery)
             .map_err(|e| e.to_string())?
-            .with_bound_footage(self.bound_footage());
+            .with_export_sources(self.export_sources());
         let mut percent = 0.0f32;
         let report = job
             .deliver(ws.edit(), ws.source().clone(), &mixdown, &mut |p| {
