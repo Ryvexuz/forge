@@ -183,6 +183,7 @@ fn media_delivery_uses_the_edit_and_grade_but_ignores_view_navigation() {
 
     let site = Site::new();
     let mut app = site.app();
+    app.select_studio(desktop_studio::studio_shell::StudioId::Media);
     app.open_media_workspace_with(MediaWorkspaceConfig {
         width: 128,
         height: 72,
