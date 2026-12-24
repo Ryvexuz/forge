@@ -1,0 +1,73 @@
+# Version 2 levels
+
+[world](../src/world/mod.rs) plays the levels that
+[LEVEL2.md](../../../../core/live-link/docs/LEVEL2.md) describes, with their own models, sounds and
+[scripts](../../../../platform/game-script/README.md). The campaign in
+[play.rs](../src/play.rs) does not use it. A `.bslevel` that starts with `BSLEVEL 2` comes here,
+older ones go to the campaign.
+
+```text
+broadsword-game --level game/levels/gate.bslevel                       play in a window
+broadsword-game --level game/levels/gate.bslevel --slot second         continue another saved game
+broadsword-game --level game/levels/gate.bslevel --smoke-frames 300    check without a window
+broadsword-game --level game/levels/gate.bslevel --export out/game     write a package
+```
+
+[key_and_door](../../../../platform/game-script/examples/key_and_door) is a complete example.
+
+## Folders
+
+Asset paths start at the project folder. That is the one around `levels`, or the level's own folder
+if it is not called `levels`. The other version 2 levels in the same folder are the ones that
+`game.load_level("name")` can open. A level loads only if every asset is there with the size and hash
+that the level lists.
+
+## Steps and frames
+
+Steps last 1/60 s. In each, input is sampled, physics moves, scripts run, and then a level change is
+carried out. A frame can take several steps, or none. It is drawn between the last two steps, and
+`frame_update` sees the same places. What `frame_update` moves is for the eye only: colliders stay,
+and the checksum of the game leaves it out, so the frame rate does not change what happens. A
+computer that would need more than eight steps in a frame plays in slow motion instead.
+
+## Bodies
+
+| In the level | In [game-physics](../../../../platform/game-physics/src/lib.rs) |
+|---|---|
+| `static`, `dynamic MASS`, `sensor` | the same |
+| `kinematic` | moves by its velocity, or to where a script or its parent puts it, and pushes others |
+| `character MASS` | a capsule that stays upright, climbs steps and rides platforms |
+
+Setting the velocity of a character walks it. It jumps when the height part is more than before.
+Children go with their parents, except `dynamic` ones, which only start there.
+
+## Input
+
+`input.toml` beside the levels names the actions of a game and their controls. The top of
+[input.rs](../src/world/input.rs) describes the form. Without the file these defaults hold:
+`move_x`, `move_z`, `look_x`, `look_y`, `jump`, `run`, `use`, `fire`, `aim`, `pause`, `menu_up`,
+`menu_down`, `menu_accept` and `quit`. A player's own `input.toml` in the folder of the saved games
+goes before the one of the game.
+
+## Saved games
+
+`save.set` writes `saves/<slot>.bssave` in `broadsword-games/<game>` below `~/.local/share` or
+`%APPDATA%`, at most once per second, before a level change and at the end. A new file replaces the
+old one in one go. A damaged file, or one from another version, is refused with its path and left as
+it is.
+
+## Drawing and sound
+
+`Game::picture` lists what a frame shows and `Game::take_sounds` what starts, moves and stops, as
+plain data. [Show](../src/world/show.rs) hands the picture to `gpu::scene`,
+[Speaker](../src/world/speaker.rs) the sounds to `game-audio`. Not drawn yet, each with one warning
+per level: textures of models, sky panoramas, and directional lights besides the sun. Screen texts
+have the characters of ASCII only. Nothing is drawn without a GPU.
+
+## Packages
+
+A package has the levels, exactly the assets they list, `input.toml`, the program, SDL3 on Linux, the
+licence notices and a launcher. `export_manifest.json` lists each file with size and SHA-256. The
+folder can be moved. Checks without `--play` read every file and name those that changed. Compressed
+sounds (FLAC and Ogg) need FFmpeg on the player's computer, which packages do not have yet. WAV works
+everywhere.

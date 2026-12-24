@@ -1,0 +1,577 @@
+//! The running level: the game as its scripts see it.
+
+use std::collections::BTreeMap;
+use std::rc::Rc;
+
+use foundation::hash::Fnv1a64Hasher;
+use foundation::quat::Quat;
+use foundation::transform::Transform;
+use foundation::vec::Vec3;
+use game_script::{
+    AnimationRequest, Contact, EntityId, GameHost, LevelRequest, LogLevel, Menu, RayHit,
+    ScreenText, ScriptBinding, ScriptValue, SoundRequest, Spawned,
+};
+use live_link::level_document::{
+    Body, Components, FIRST_RUNTIME_ENTITY_ID, PrefabInstance, ResolvedEntity,
+};
+
+use super::bodies::Bodies;
+use super::entities::{Entities, Entity};
+use super::input::Input;
+use super::models::{Animation, Animations};
+use super::project::LoadedLevel;
+use super::saves::Saves;
+use super::screen::Screen;
+use super::sound::Sounds;
+
+/// Length of a step in seconds.
+pub const STEP: f64 = 1.0 / 60.0;
+
+/// The terrain is an entity too, so that scripts can ask what they hit. No level uses this id.
+pub const TERRAIN_ENTITY: EntityId = FIRST_RUNTIME_ENTITY_ID - 1;
+
+/// Messages kept until someone reads them.
+const MAX_LOG: usize = 1_000;
+
+/// When scripts run.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum Moment {
+    Step,
+    /// In a frame, this part of the way from the step before to the last one.
+    Frame(f32),
+}
+
+#[derive(Debug)]
+pub struct World {
+    pub(super) level: Rc<LoadedLevel>,
+    pub(super) entities: Entities,
+    pub(super) bodies: Bodies,
+    pub(super) animations: Animations,
+    pub(super) input: Input,
+    pub(super) screen: Screen,
+    pub(super) saves: Saves,
+    pub(super) sounds: Sounds,
+    pub(super) moment: Moment,
+    /// The first win or loss.
+    pub(super) outcome: Option<LevelRequest>,
+    /// Another level, or this one again, once the step is over.
+    pub(super) change: Option<LevelRequest>,
+    /// Every level, with the reason if it cannot be played.
+    pub(super) levels: BTreeMap<String, Option<String>>,
+    log: Vec<(LogLevel, String)>,
+    next_id: EntityId,
+}
+
+type Scripts = Vec<(EntityId, ScriptBinding)>;
+
+impl World {
+    /// Sets up a level and returns the scripts to start.
+    pub(super) fn new(
+        level: Rc<LoadedLevel>,
+        levels: BTreeMap<String, Option<String>>,
+        input: Input,
+        saves: Saves,
+    ) -> Result<(Self, Scripts), String> {
+        let mut world = Self {
+            bodies: Bodies::new(Vec3::from_array(level.document.world.gravity))?,
+            level,
+            entities: Entities::default(),
+            animations: Animations::new(),
+            input,
+            screen: Screen::default(),
+            saves,
+            sounds: Sounds::default(),
+            moment: Moment::Step,
+            outcome: None,
+            change: None,
+            levels,
+            log: Vec::new(),
+            next_id: FIRST_RUNTIME_ENTITY_ID,
+        };
+        let scripts = world.fill()?;
+        Ok((world, scripts))
+    }
+
+    /// Goes to a level, or back to the start of this one. Input, saves and the log stay.
+    pub(super) fn enter(&mut self, level: Rc<LoadedLevel>) -> Result<Scripts, String> {
+        self.bodies = Bodies::new(Vec3::from_array(level.document.world.gravity))?;
+        self.level = level;
+        self.entities = Entities::default();
+        self.animations.clear();
+        self.screen = Screen::default();
+        self.sounds.restart();
+        self.outcome = None;
+        self.change = None;
+        self.next_id = FIRST_RUNTIME_ENTITY_ID;
+        self.fill()
+    }
+
+    fn fill(&mut self) -> Result<Scripts, String> {
+        let level = self.level.clone();
+        if let Some(ground) = &level.ground {
+            let entity = ResolvedEntity {
+                id: TERRAIN_ENTITY,
+                name: "Terrain".to_owned(),
+                parent: None,
+                transform: Transform::IDENTITY,
+                components: Components::default(),
+                prefab: None,
+            };
+            self.entities.add(vec![entity]);
+            let added = self.bodies.add_ground(TERRAIN_ENTITY, ground.triangles());
+            added.map_err(|e| format!("the terrain: {e}"))?;
+        }
+        self.add(level.entities.clone())
+    }
+
+    /// Adds entities with everything that belongs to them, or nothing at all.
+    fn add(&mut self, group: Vec<ResolvedEntity>) -> Result<Scripts, String> {
+        let ids: Vec<EntityId> = group.iter().map(|entity| entity.id).collect();
+        self.entities.add(group);
+        let mut scripts = Vec::new();
+        for &id in &ids {
+            if let Err(error) = self.equip(id, &mut scripts) {
+                let name = self.name(id).unwrap_or_default();
+                let error = format!("entity {id} `{name}`: {error}");
+                for id in ids {
+                    self.destroy(id);
+                }
+                return Err(error);
+            }
+        }
+        Ok(scripts)
+    }
+
+    /// Starts the components of a new entity.
+    fn equip(&mut self, id: EntityId, scripts: &mut Scripts) -> Result<(), String> {
+        let level = &self.level;
+        let Some(entity) = self.entities.get(id) else {
+            return Ok(());
+        };
+        let parts = &entity.components;
+        if let Some(collider) = &parts.collider {
+            let mesh = |name: &str| level.models.get(name).map(|model| &model.triangles);
+            self.bodies.add(id, collider, entity.world(), mesh)?;
+        }
+        if let Some(clip) = parts
+            .model
+            .as_ref()
+            .and_then(|model| model.animation.as_ref())
+        {
+            let animation = start_clip(level, entity, clip, true, 1.0)?;
+            self.animations.insert(id, animation);
+        }
+        if let Some(sound) = parts.sound.as_ref().filter(|sound| sound.autoplay) {
+            self.sounds.carry(id, sound, entity.world().translation);
+        }
+        if let Some(script) = &parts.script {
+            let asset = level.document.assets.get(&script.asset);
+            let asset = asset.ok_or_else(|| format!("there is no script `{}`", script.asset))?;
+            let params = script.params.iter().map(|(k, v)| (k.clone(), v.into()));
+            let binding = ScriptBinding {
+                script: asset.path.clone(),
+                params: params.collect(),
+            };
+            scripts.push((id, binding));
+        }
+        Ok(())
+    }
+
+    /// Moves everything by one step and returns what began or stopped touching.
+    pub(super) fn simulate(&mut self) -> Result<Vec<Contact>, String> {
+        self.entities.begin_step();
+        self.input.begin_step();
+        let contacts = self.bodies.step(STEP as f32)?;
+        let mut moved: Vec<(usize, EntityId, Transform)> = Vec::new();
+        for (id, at) in self.bodies.moved() {
+            let Some(entity) = self.entities.get(id) else {
+                continue;
+            };
+            let old = entity.world();
+            // Characters stand upright whichever way they face.
+            let rotation = if is_character(entity) {
+                old.rotation
+            } else {
+                at.rotation
+            };
+            let new = Transform::new(at.translation, rotation, old.scale);
+            if new != old {
+                moved.push((self.depth(id), id, new));
+            }
+        }
+        // What hangs on something else comes first, so that its own way is not lost when it is
+        // carried along.
+        moved.sort_by_key(|(depth, id, _)| (std::cmp::Reverse(*depth), *id));
+        let mut changed = Vec::new();
+        for (_, id, new) in moved {
+            changed.clear();
+            // Falling things do not hang on anything.
+            let free = |entity: &Entity| matches!(body(entity), Some(Body::Dynamic { .. }));
+            self.entities.place(id, new, free, &mut changed);
+            for child in changed.iter().filter(|child| **child != id) {
+                if let Some(entity) = self.entities.get(*child) {
+                    self.bodies.place(*child, entity.world())?;
+                }
+            }
+        }
+        Ok(contacts)
+    }
+
+    fn depth(&self, id: EntityId) -> usize {
+        let above = |id: &EntityId| self.entities.get(*id).and_then(|entity| entity.parent);
+        std::iter::successors(above(&id), above).count()
+    }
+
+    pub fn entities(&self) -> &Entities {
+        &self.entities
+    }
+
+    pub fn screen(&self) -> &Screen {
+        &self.screen
+    }
+
+    pub fn input(&self) -> &Input {
+        &self.input
+    }
+
+    pub fn input_mut(&mut self) -> &mut Input {
+        &mut self.input
+    }
+
+    pub fn saved(&self, key: &str) -> Option<&ScriptValue> {
+        self.saves.get(key)
+    }
+
+    /// The animation of an entity.
+    pub fn animation(&self, id: EntityId) -> Option<&Animation> {
+        self.animations.get(&id)
+    }
+
+    /// Everything scripts wrote, and every fault, since the last call.
+    pub fn take_log(&mut self) -> Vec<(LogLevel, String)> {
+        std::mem::take(&mut self.log)
+    }
+
+    /// Differs as soon as places, movement or properties differ. What frames move is left out,
+    /// because computers draw at different speeds.
+    pub(super) fn hash(&self, hash: &mut Fnv1a64Hasher) {
+        hash.update(&self.bodies.checksum().to_le_bytes());
+        for (id, entity) in self.entities.iter() {
+            hash.update(&id.to_le_bytes());
+            if !entity.placed_by_frame() {
+                let at = entity.world();
+                let parts = [at.translation, at.scale]
+                    .into_iter()
+                    .flat_map(Vec3::to_array);
+                for x in parts.chain(at.rotation.to_xyzw()) {
+                    hash.update(&x.to_bits().to_le_bytes());
+                }
+            }
+            for (key, value) in &entity.properties {
+                ScriptValue::Text(key.clone()).hash(hash);
+                value.hash(hash);
+            }
+        }
+    }
+
+    fn known(&self, id: EntityId) -> Result<&Entity, String> {
+        let entity = self.entities.get(id);
+        entity.ok_or_else(|| format!("entity {id} no longer exists"))
+    }
+}
+
+fn body(entity: &Entity) -> Option<Body> {
+    entity
+        .components
+        .collider
+        .as_ref()
+        .map(|collider| collider.body)
+}
+
+fn is_character(entity: &Entity) -> bool {
+    matches!(body(entity), Some(Body::Character { .. }))
+}
+
+fn start_clip(
+    level: &LoadedLevel,
+    entity: &Entity,
+    clip: &str,
+    looping: bool,
+    speed: f32,
+) -> Result<Animation, String> {
+    let model = entity.components.model.as_ref();
+    let asset = &model
+        .ok_or_else(|| format!("`{}` has no model to animate", entity.name))?
+        .asset;
+    let model = level
+        .models
+        .get(asset)
+        .ok_or_else(|| format!("there is no model `{asset}`"))?;
+    let in_model = |error: &str| format!("model `{asset}`: {error}");
+    match &model.rig {
+        Ok(Some(rig)) => {
+            Animation::new(rig.clone(), clip, looping, speed).map_err(|e| in_model(&e))
+        }
+        Ok(None) => Err(in_model("it has no skeleton, so it cannot play clips")),
+        Err(error) => Err(in_model(error)),
+    }
+}
+
+impl GameHost for World {
+    fn exists(&self, entity: EntityId) -> bool {
+        self.entities.get(entity).is_some()
+    }
+
+    fn name(&self, entity: EntityId) -> Option<String> {
+        Some(self.entities.get(entity)?.name.clone())
+    }
+
+    fn has_tag(&self, entity: EntityId, tag: &str) -> bool {
+        let entity = self.entities.get(entity);
+        entity.is_some_and(|entity| entity.components.tags.contains(tag))
+    }
+
+    fn parent(&self, entity: EntityId) -> Option<EntityId> {
+        self.entities.get(entity)?.parent
+    }
+
+    fn find_by_name(&self, name: &str) -> Option<EntityId> {
+        self.entities.first_named(name)
+    }
+
+    fn find_by_tag(&self, tag: &str) -> Vec<EntityId> {
+        self.entities.tagged(tag).collect()
+    }
+
+    fn subtree(&self, entity: EntityId) -> Vec<EntityId> {
+        self.entities.subtree(entity)
+    }
+
+    /// In a frame this is the place where the entity is drawn, so that a camera that follows it
+    /// moves as smoothly as it does.
+    fn transform(&self, entity: EntityId) -> Option<Transform> {
+        let entity = self.entities.get(entity)?;
+        Some(match self.moment {
+            Moment::Step => entity.world(),
+            Moment::Frame(part) => entity.drawn(part),
+        })
+    }
+
+    fn set_transform(&mut self, entity: EntityId, transform: Transform) -> Result<(), String> {
+        let old = self.known(entity)?.world();
+        if let Moment::Frame(part) = self.moment {
+            // For the eye only: colliders stay where the steps put them.
+            self.entities.place_drawn(entity, transform, part);
+            return Ok(());
+        }
+        let mut changed = Vec::new();
+        self.entities
+            .place(entity, transform, |_| false, &mut changed);
+        for id in changed {
+            let Some(part) = self.entities.get(id) else {
+                continue;
+            };
+            let at = part.world();
+            if transform.scale == old.scale {
+                self.bodies.place(id, at)?;
+            } else if let Some(collider) = &part.components.collider {
+                // Colliders cannot change their size, so a new one takes over.
+                let velocity = self.bodies.velocity(id);
+                self.bodies.remove(id);
+                let models = &self.level.models;
+                let mesh = |name: &str| models.get(name).map(|model| &model.triangles);
+                self.bodies.add(id, collider, at, mesh)?;
+                if let Some(velocity) = velocity {
+                    self.bodies.set_velocity(id, velocity)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn velocity(&self, entity: EntityId) -> Option<Vec3> {
+        self.bodies.velocity(entity)
+    }
+
+    fn set_velocity(&mut self, entity: EntityId, velocity: Vec3) -> Result<(), String> {
+        let found = self.known(entity)?;
+        if self.bodies.velocity(entity).is_none() {
+            return Err(format!(
+                "`{}` cannot have a velocity; it needs a dynamic, kinematic or character collider",
+                found.name
+            ));
+        }
+        self.bodies.set_velocity(entity, velocity)
+    }
+
+    fn property(&self, entity: EntityId, key: &str) -> Option<ScriptValue> {
+        self.entities.get(entity)?.properties.get(key).cloned()
+    }
+
+    fn set_property(
+        &mut self,
+        entity: EntityId,
+        key: &str,
+        value: Option<ScriptValue>,
+    ) -> Result<(), String> {
+        let found = self.entities.get_mut(entity);
+        let found = found.ok_or_else(|| format!("entity {entity} no longer exists"))?;
+        match value {
+            Some(value) => found.properties.insert(key.to_owned(), value),
+            None => found.properties.remove(key),
+        };
+        Ok(())
+    }
+
+    fn spawn(
+        &mut self,
+        prefab: &str,
+        transform: Transform,
+        properties: BTreeMap<String, ScriptValue>,
+    ) -> Result<Spawned, String> {
+        let root = self.next_id;
+        let mut next = root + 1;
+        let instance = PrefabInstance {
+            prefab: prefab.to_owned(),
+            overrides: BTreeMap::new(),
+        };
+        let mut child_id = |_| {
+            next += 1;
+            next - 1
+        };
+        let level = self.level.clone();
+        let group = level
+            .document
+            .instantiate(&instance, root, &mut child_id, transform);
+        let group = group.map_err(|e| e.to_string())?;
+        self.next_id = next;
+        let scripts = self.add(group)?;
+        if let Some(root) = self.entities.get_mut(root) {
+            root.properties.extend(properties);
+        }
+        Ok(Spawned { root, scripts })
+    }
+
+    fn destroy(&mut self, entity: EntityId) {
+        for id in self.entities.remove(entity) {
+            self.bodies.remove(id);
+            self.animations.remove(&id);
+            self.sounds.entity_gone(id);
+        }
+    }
+
+    fn raycast(
+        &self,
+        origin: Vec3,
+        direction: Vec3,
+        max_distance: f32,
+        ignore: Option<EntityId>,
+    ) -> Option<RayHit> {
+        let ignored = ignore
+            .map(|id| self.entities.subtree(id))
+            .unwrap_or_default();
+        self.bodies
+            .raycast(origin, direction, max_distance, &ignored)
+    }
+
+    fn play_sound(&mut self, request: SoundRequest) -> Result<u64, String> {
+        if !self.level.sounds.contains_key(&request.sound) {
+            return Err(format!("the level has no sound `{}`", request.sound));
+        }
+        Ok(self.sounds.play(request))
+    }
+
+    fn stop_sound(&mut self, handle: u64) {
+        self.sounds.stop(handle);
+    }
+
+    fn play_animation(
+        &mut self,
+        entity: EntityId,
+        request: AnimationRequest,
+    ) -> Result<(), String> {
+        let AnimationRequest {
+            clip,
+            looping,
+            speed,
+            blend,
+        } = &request;
+        if let Some(animation) = self.animations.get_mut(&entity) {
+            return animation.play(clip, *looping, *speed, *blend);
+        }
+        let animation = start_clip(&self.level, self.known(entity)?, clip, *looping, *speed)?;
+        self.animations.insert(entity, animation);
+        Ok(())
+    }
+
+    fn action(&self, action: &str) -> Result<f32, String> {
+        let state = self.input.state(action);
+        Ok(state.ok_or_else(|| no_action(action))?.now)
+    }
+
+    fn previous_action(&self, action: &str) -> Result<f32, String> {
+        let state = self.input.state(action);
+        Ok(state.ok_or_else(|| no_action(action))?.before)
+    }
+
+    fn show_text(&mut self, id: &str, text: ScreenText) {
+        self.screen.show_text(id, text);
+    }
+
+    fn clear_text(&mut self, id: Option<&str>) {
+        self.screen.clear_text(id);
+    }
+
+    fn show_menu(&mut self, id: &str, menu: Menu) {
+        self.screen.show_menu(id, menu);
+    }
+
+    fn close_menu(&mut self, id: &str) {
+        self.screen.close_menu(id);
+    }
+
+    fn save_value(&mut self, key: &str, value: Option<ScriptValue>) -> Result<(), String> {
+        self.saves.set(key, value)
+    }
+
+    fn load_value(&self, key: &str) -> Option<ScriptValue> {
+        self.saves.get(key).cloned()
+    }
+
+    fn level_request(&mut self, request: LevelRequest) -> Result<(), String> {
+        match &request {
+            LevelRequest::Win(_) | LevelRequest::Lose(_) => {
+                // Whoever touches the exit and an enemy at once gets what came first.
+                self.outcome.get_or_insert(request);
+            }
+            LevelRequest::Load(name) => match self.levels.get(name) {
+                None => return Err(format!("there is no level `{name}`")),
+                Some(Some(problem)) => {
+                    return Err(format!("level `{name}` cannot be played: {problem}"));
+                }
+                Some(None) => self.change = Some(request),
+            },
+            LevelRequest::Restart => self.change = Some(request),
+        }
+        Ok(())
+    }
+
+    fn log(&mut self, level: LogLevel, text: &str) {
+        if self.log.len() >= MAX_LOG {
+            self.log.drain(..MAX_LOG / 2);
+        }
+        self.log.push((level, text.to_owned()));
+    }
+}
+
+fn no_action(action: &str) -> String {
+    format!(
+        "there is no input action `{action}`; add it to `{}`",
+        super::input::INPUT_FILE
+    )
+}
+
+/// Turns the -Z axis, which cameras and lights look along, into a direction.
+pub(super) fn forward(rotation: Quat) -> Vec3 {
+    rotation.rotate_vec(Vec3::new(0.0, 0.0, -1.0))
+}

@@ -8,11 +8,18 @@ description = "Fixed-timestep ECS runtime, live asset sync, A* navmesh, delta sn
 
 [dependencies]
 adaptive-geom = { path = "../../../core/adaptive-geom" }
+animation-core = { path = "../../../platform/animation-core" }
 asset-db = { path = "../../../core/asset-db" }
 foundation = { path = "../../../core/foundation" }
+game-audio = { path = "../../../platform/game-audio" }
+game-physics = { path = "../../../platform/game-physics" }
+game-script = { path = "../../../platform/game-script" }
 gpu = { path = "../../../platform/gpu" }
 live-link = { path = "../../../core/live-link" }
 mediaio = { path = "../../../platform/mediaio" }
+reflect = { path = "../../../core/reflect" }
+scene = { path = "../../../core/scene", default-features = false }
+text = { path = "../../../platform/text" }
 window-input = { path = "../../../platform/window-input" }
 rapier3d = { workspace = true }
 

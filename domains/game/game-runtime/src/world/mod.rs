@@ -1,0 +1,44 @@
+//! Plays version 2 levels: entities, physics, scripts, input, sound, screens and saves.
+//!
+//! [`Project::open`] finds the files that belong to a level and [`Game::new`] starts it. A game
+//! takes window events with [`Game::event`], lets time pass with [`Game::frame`], and then says
+//! what to show ([`Game::picture`]) and what to play ([`Game::take_sounds`]) as plain data.
+//! [`Show`] hands the one to `gpu::scene` and [`Speaker`] the other to `game-audio`.
+//!
+//! Steps have a fixed length, frames do not. What is drawn lies between the last two steps.
+
+mod bodies;
+mod entities;
+mod game;
+mod ground;
+mod input;
+mod letters;
+mod models;
+mod package;
+mod picture;
+mod project;
+mod run;
+mod saves;
+mod screen;
+mod show;
+mod sound;
+mod speaker;
+mod state;
+mod window;
+
+pub use entities::{Entities, Entity};
+pub use game::{Game, GameOptions, Outcome};
+pub use ground::Ground;
+pub use input::{ActionState, Binding, Control, INPUT_FILE, Input, InputMap};
+pub use models::{Animation, Model, Rig, Rows, Triangles};
+pub use package::{PACKAGE_MANIFEST, Package, Player, export, is_package};
+pub use picture::{Picture, ShownLight, ShownModel, View};
+pub use project::{LoadedLevel, Project, is_level};
+pub use run::{SmokeReport, Source, smoke};
+pub use saves::{Saves, user_folder};
+pub use screen::{Choice, Line, Screen};
+pub use show::Show;
+pub use sound::{SoundCommand, Voice};
+pub use speaker::Speaker;
+pub use state::{STEP, TERRAIN_ENTITY, World};
+pub use window::play;

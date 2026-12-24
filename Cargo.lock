@@ -937,13 +937,20 @@ name = "game-runtime"
 version = "0.1.0"
 dependencies = [
  "adaptive-geom",
+ "animation-core",
  "asset-db",
  "audio-device",
  "foundation",
+ "game-audio",
+ "game-physics",
+ "game-script",
  "gpu",
  "live-link",
  "mediaio",
  "rapier3d",
+ "reflect",
+ "scene",
+ "text",
  "window-input",
 ]
 
