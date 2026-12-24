@@ -17,15 +17,15 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 pub(crate) const MAX_PATH_CHARS: usize = 1024;
-const PROJECT_EXTENSION: &str = "bssession";
+const PROJECT_EXTENSIONS: &[&str] = &["bssession", "bsproject"];
 const STEP_EXTENSIONS: &[&str] = &["step", "stp"];
 
 /// Kind of file path requested through the typed path prompt.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PathRequestKind {
-    /// Save the active Studio project to a chosen `.bssession` path.
+    /// Save the active Studio project to a chosen `.bssession` or opt-in `.bsproject` path.
     ProjectSaveAs,
-    /// Open an existing `.bssession` Studio project.
+    /// Open an existing `.bssession` or `.bsproject` Studio project.
     ProjectOpen,
     /// Export the active CAD solid as STEP AP214 (`.step`).
     ExportCadStep,
@@ -91,7 +91,7 @@ impl PathRequestKind {
     #[must_use]
     pub const fn extensions(self) -> &'static [&'static str] {
         match self {
-            Self::ProjectSaveAs | Self::ProjectOpen => &[PROJECT_EXTENSION],
+            Self::ProjectSaveAs | Self::ProjectOpen => PROJECT_EXTENSIONS,
             Self::ExportCadStep => STEP_EXTENSIONS,
             Self::ExportCadStl => &["stl"],
             Self::ExportCadGcode => &["nc", "gcode", "ngc", "cnc", "tap"],
