@@ -462,7 +462,7 @@ impl PackageInputs {
         out_dir: &Path,
         exe_override: Option<&Path>,
         step: Step<'_>,
-    ) -> Result<(String, Files), String> {
+    ) -> Result<(String, PackageRevision), String> {
         let assets_dir = out_dir.join("assets");
         fs::create_dir(out_dir).map_err(|e| io_error(out_dir, e))?;
         fs::create_dir(&assets_dir).map_err(|e| {
@@ -590,14 +590,14 @@ impl PackageInputs {
             .map_err(|e| e.to_string())?;
 
         step(0.85, "checking the package")?;
-        let files = inspect_stage(out_dir)?;
+        let staged = inspect_stage(out_dir)?;
         let verified = verify_owned_package(out_dir)?;
         Ok((
             format!(
                 "game_pkg_ok files={verified} authored={} core_copies={}",
                 self.has_authored_scene, self.core_copies
             ),
-            files,
+            staged,
         ))
     }
 
@@ -890,8 +890,7 @@ fn members() -> impl Iterator<Item = &'static str> {
 
 type Files = BTreeMap<&'static str, FileStamp>;
 
-/// Keep expensive inventory and payload verification on the worker. Recheck
-/// identity, size, mode and modification time on the frame that publishes.
+/// Identity and file attributes expected to survive a transaction's renames.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct FileStamp {
     size: u64,
@@ -945,13 +944,14 @@ fn check_folders(dir: &Path) -> Result<(), String> {
 }
 
 fn file_stamp(file: &Path) -> Result<Option<FileStamp>, String> {
-    let Some(meta) = entry(file)? else {
-        return Ok(None);
-    };
+    entry(file)?.map(|meta| stamp(file, &meta)).transpose()
+}
+
+fn stamp(file: &Path, meta: &fs::Metadata) -> Result<FileStamp, String> {
     if !meta.is_file() {
         return Err(format!("{} is not a regular package file", file.display()));
     }
-    Ok(Some(FileStamp {
+    Ok(FileStamp {
         size: meta.len(),
         modified: meta.modified().ok(),
         permissions: meta.permissions(),
@@ -962,7 +962,7 @@ fn file_stamp(file: &Path) -> Result<Option<FileStamp>, String> {
         },
         #[cfg(not(unix))]
         created: meta.created().ok(),
-    }))
+    })
 }
 
 /// NTFS can reuse a recently vacated name's creation time on rename. Read
@@ -986,20 +986,45 @@ fn move_member(from: &Path, to: &Path, expected: &FileStamp) -> io::Result<FileS
     Ok(expected.clone())
 }
 
-fn inspect_members(dir: &Path) -> Result<Files, String> {
-    check_folders(&dir.join("assets"))?;
-    let mut files = Files::new();
-    for name in members() {
-        if let Some(stamp) = file_stamp(&dir.join(name))? {
-            files.insert(name, stamp);
-        }
-    }
-    Ok(files)
+/// Keep inventory and payload hashing on the worker. A later in-place edit
+/// can preserve both length and mtime, so compare Unix change times as well
+/// until publication starts. Renames themselves can change ctime, so rollback
+/// uses the stable file stamps separately.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct PackageRevision {
+    files: Files,
+    #[cfg(unix)]
+    changed: BTreeMap<&'static str, (i64, i64)>,
 }
 
-fn inspect_stage(dir: &Path) -> Result<Files, String> {
-    let files = inspect_members(dir)?;
-    if files.len() != PAYLOADS.len() + INVENTORIES.len() {
+impl PackageRevision {
+    fn capture(dir: &Path) -> Result<Self, String> {
+        check_folders(&dir.join("assets"))?;
+        let mut revision = Self::default();
+        for name in members() {
+            let path = dir.join(name);
+            if let Some(meta) = entry(&path)? {
+                revision.files.insert(name, stamp(&path, &meta)?);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::MetadataExt;
+                    revision
+                        .changed
+                        .insert(name, (meta.ctime(), meta.ctime_nsec()));
+                }
+            }
+        }
+        Ok(revision)
+    }
+}
+
+fn inspect_members(dir: &Path) -> Result<Files, String> {
+    Ok(PackageRevision::capture(dir)?.files)
+}
+
+fn inspect_stage(dir: &Path) -> Result<PackageRevision, String> {
+    let revision = PackageRevision::capture(dir)?;
+    if revision.files.len() != PAYLOADS.len() + INVENTORIES.len() {
         return Err(format!("incomplete staged package in {}", dir.display()));
     }
     // A new destination is published by renaming the whole folder, so also
@@ -1015,7 +1040,7 @@ fn inspect_stage(dir: &Path) -> Result<Files, String> {
             }
         }
     }
-    Ok(files)
+    Ok(revision)
 }
 
 /// A familiar filename is not permission to replace it. Before following
@@ -1062,7 +1087,7 @@ struct PackageTarget {
     dir: PathBuf,
     selected: FolderRevision,
     staging: StagingPlan,
-    previous: Files,
+    previous: PackageRevision,
     prompt_status: Option<String>,
 }
 
@@ -1088,8 +1113,9 @@ impl PackageTarget {
         prompt_status: Option<String>,
     ) -> Result<Self, String> {
         let dir = std::path::absolute(path).map_err(|e| io_error(path, e))?;
-        let previous = inspect_members(&dir)?;
-        if !previous.is_empty() && previous.len() != PAYLOADS.len() + INVENTORIES.len() {
+        let previous = PackageRevision::capture(&dir)?;
+        if !previous.files.is_empty() && previous.files.len() != PAYLOADS.len() + INVENTORIES.len()
+        {
             return Err(format!(
                 "refusing to overwrite unverified game files in {}",
                 path.display()
@@ -1115,7 +1141,7 @@ impl PackageTarget {
     }
 
     fn check(&self) -> Result<(), String> {
-        if inspect_members(&self.dir)? != self.previous {
+        if PackageRevision::capture(&self.dir)? != self.previous {
             return Err(format!(
                 "game package changed before publication in {}",
                 self.dir.display()
@@ -1141,7 +1167,7 @@ impl PackageTarget {
         step: Step<'_>,
     ) -> Result<StagedPackage, String> {
         self.check()?;
-        if !self.previous.is_empty() {
+        if !self.previous.files.is_empty() {
             step(0.01, "checking the previous package")?;
             verify_owned_package(&self.dir).map_err(|e| {
                 format!(
@@ -1153,12 +1179,12 @@ impl PackageTarget {
         step(0.04, "preparing the package")?;
         let folder = self.staging.create()?;
         let new = folder.file(NEW_PACKAGE);
-        let (summary, files) = inputs.build(&new, exe, step)?;
+        let (summary, verified) = inputs.build(&new, exe, step)?;
         step(0.99, "ready to publish the package")?;
         Ok(StagedPackage {
             target: self,
             folder,
-            files,
+            verified,
             summary,
         })
     }
@@ -1167,7 +1193,7 @@ impl PackageTarget {
 struct StagedPackage {
     target: PackageTarget,
     folder: StagingDir,
-    files: Files,
+    verified: PackageRevision,
     summary: String,
 }
 
@@ -1175,7 +1201,7 @@ impl StagedPackage {
     fn publish(self) -> Result<String, String> {
         self.folder.check_owner()?;
         let new = self.folder.file(NEW_PACKAGE);
-        if inspect_stage(&new)? != self.files {
+        if inspect_stage(&new)? != self.verified {
             return Err("staged game package changed before publication".into());
         }
         self.target.check()?;
@@ -1185,7 +1211,12 @@ impl StagedPackage {
                 format!("failed to move the game package to {}: {e}", dir.display())
             })?;
         } else {
-            replace_package(&self.folder, dir, &self.target.previous, &self.files)?;
+            replace_package(
+                &self.folder,
+                dir,
+                &self.target.previous.files,
+                &self.verified.files,
+            )?;
         }
         let mut status = self.target.prompt_status.unwrap_or(self.summary);
         if let Err(warning) = self.folder.cleanup() {
@@ -1507,7 +1538,7 @@ mod tests {
             }
         }
         let previous = inspect_members(&out).unwrap();
-        let staged = inspect_stage(&new).unwrap();
+        let staged = inspect_stage(&new).unwrap().files;
         for interrupt in members() {
             let mut change = Replacement::begin(&folder, &out, &previous, &staged).unwrap();
             for name in members() {

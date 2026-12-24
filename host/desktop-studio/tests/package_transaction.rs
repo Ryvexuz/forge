@@ -264,6 +264,86 @@ fn staging_changes_between_worker_and_frame_do_not_become_live() {
     }
 }
 
+#[cfg(unix)]
+fn edit_without_changing_size_or_modified_time(path: &Path) -> Vec<u8> {
+    use std::os::unix::fs::MetadataExt;
+
+    let old = fs::metadata(path).unwrap();
+    let mut bytes = fs::read(path).unwrap();
+    bytes[0] ^= 1;
+    fs::write(path, &bytes).unwrap();
+    fs::File::options()
+        .write(true)
+        .open(path)
+        .unwrap()
+        .set_modified(old.modified().unwrap())
+        .unwrap();
+    let new = fs::metadata(path).unwrap();
+    assert_eq!((old.dev(), old.ino()), (new.dev(), new.ino()));
+    assert_eq!(old.len(), new.len());
+    assert_eq!(old.permissions(), new.permissions());
+    assert_eq!(old.modified().unwrap(), new.modified().unwrap());
+    assert_ne!(
+        (old.ctime(), old.ctime_nsec()),
+        (new.ctime(), new.ctime_nsec())
+    );
+    bytes
+}
+
+#[cfg(unix)]
+#[test]
+fn a_restored_mtime_cannot_hide_an_edit_to_the_verified_stage() {
+    let dir = Scratch::new();
+    let out = dir.0.join("portable");
+    let mut app = DesktopStudioApp::new_cpu_preview();
+    let before = assets(&app);
+    let job = app.start_game_package(&out, Some(player())).unwrap();
+    wait(&app, job);
+    let stage = dir.stage().unwrap().join("new");
+    edit_without_changing_size_or_modified_time(&stage.join("assets/level.bslevel"));
+    assert!(verify_portable_game_package(&stage).is_err());
+    app.step_and_render().unwrap();
+    assert!(!out.exists(), "published unverified package bytes");
+    assert!(
+        app.mode_status.contains("staged game package changed"),
+        "{}",
+        app.mode_status
+    );
+    assert!(assets(&app) == before);
+    assert!(dir.stage().is_none());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_restored_mtime_cannot_authorize_overwriting_an_edited_destination() {
+    let dir = Scratch::new();
+    let out = dir.0.join("portable");
+    DesktopStudioApp::new_cpu_preview()
+        .export_portable_game_package(&out, Some(player()))
+        .unwrap();
+    let mut app = DesktopStudioApp::new_cpu_preview();
+    let before = assets(&app);
+    let job = app.start_game_package(&out, Some(player())).unwrap();
+    wait(&app, job);
+    let level = out.join("assets/level.bslevel");
+    let edited = edit_without_changing_size_or_modified_time(&level);
+    assert!(verify_portable_game_package(&out).is_err());
+    app.step_and_render().unwrap();
+    assert!(fs::read(level).unwrap() == edited, "lost the later edit");
+    assert!(
+        app.mode_status.contains("game package changed"),
+        "{}",
+        app.mode_status
+    );
+    assert!(assets(&app) == before);
+    assert!(
+        !fs::read_dir(out)
+            .unwrap()
+            .map(Result::unwrap)
+            .any(|e| e.file_name().to_string_lossy().starts_with(".studio-"))
+    );
+}
+
 #[test]
 fn stale_or_unowned_member_names_cannot_authorize_replacement() {
     let dir = Scratch::new();
