@@ -47,6 +47,15 @@ impl DesktopStudioApp {
         ) {
             return Ok(None);
         }
+        // Preserve the original keys for the authored board. Translating to
+        // SaveLevel/LoadLevel would make them indistinguishable from the
+        // explicit Ctrl+L / Ctrl+Shift+L scratch grid shortcuts.
+        if self.showing_eda()
+            && self.eda_board_doc().is_some()
+            && matches!(ev, HostEvent::SaveProject | HostEvent::OpenProject)
+        {
+            return Ok(None);
+        }
         if let Some(own) = self.editor_shortcut(ev) {
             return self.dispatch_host_event(own).map(Some);
         }

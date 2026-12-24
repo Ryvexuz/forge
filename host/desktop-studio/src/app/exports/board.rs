@@ -1,7 +1,6 @@
 use std::path::Path;
 
-use crate::DesktopStudioApp;
-use crate::path_requests::{write_bytes_atomic, write_folder_staged};
+use crate::{DesktopStudioApp, eda_project::EdaExport, path_requests::write_bytes_atomic};
 
 impl DesktopStudioApp {
     /// Exports the verified fabrication bundle of the open `.bspcb2` board, or
@@ -11,14 +10,12 @@ impl DesktopStudioApp {
         dir: &Path,
         create_missing_parents: bool,
     ) -> Result<(), String> {
-        let command = if self.eda_board_doc().is_some() {
-            "eda_doc_export"
-        } else {
-            "eda_export"
-        };
-        write_folder_staged(dir, create_missing_parents, |staged| {
-            self.eda_command(&format!("{command} {}", staged.display()))
-        })?;
+        self.publish_eda_bundle(
+            dir,
+            EdaExport::Active {
+                create_missing_parents,
+            },
+        )?;
         self.mode_status = format!("Exported Gerber files to {}", dir.display());
         Ok(())
     }
@@ -42,7 +39,7 @@ impl DesktopStudioApp {
             allow_overwrite,
         )?;
         self.mark_eda_doc_saved();
-        self.mode_status = format!("Saved board {name}");
+        self.mode_status = format!("Saved board {name} to {}", path.display());
         Ok(())
     }
 }
