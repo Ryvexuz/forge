@@ -4,6 +4,8 @@
 //! every identifier in the workspace spelled like the old name must either be
 //! one of those edits and resolve only to the renamed item, or resolve to
 //! something else. Anything that cannot be resolved refuses the whole rename.
+//! So does a use in code `cfg` disables: rust-analyzer still resolves names
+//! there, but with the enabled code's imports, which can be wrong.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -343,6 +345,7 @@ impl<'a> Session<'a> {
     ) -> Result<(usize, Edits)> {
         let target = self.target(file, offset, name)?;
         let def = &self.index.defs[target];
+        self.check_active(name, occurrences)?;
         let edits = self.rename_edits(def, new_name, occurrences)?;
         self.verify(def, name, file, offset, occurrences, &edits)?;
         Ok((target, edits))
@@ -485,6 +488,57 @@ impl<'a> Session<'a> {
             .into_iter()
             .map(|(rel, spans)| (rel, spans.into_iter().collect()))
             .collect())
+    }
+
+    /// Refuses uses inside code that the analyzed `cfg` leaves out.
+    fn check_active(
+        &mut self,
+        name: &str,
+        occurrences: &BTreeMap<String, Vec<Occurrence>>,
+    ) -> Result<()> {
+        for (rel, found) in occurrences {
+            // Only an attribute written in this file can disable part of it. A
+            // module disabled from its parent is unlinked and resolves nothing.
+            if !self.index.files[rel].text.contains("cfg") {
+                continue;
+            }
+            for (start, end) in self.inactive(rel)? {
+                if let Some(o) = found.iter().find(|o| start <= o.start && o.start < end) {
+                    return Err(refused(format!(
+                        "{rel}:{}: `{name}` appears in code disabled by cfg, which cannot be checked",
+                        o.line
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Byte ranges rust-analyzer reports as disabled by `cfg`.
+    fn inactive(&mut self, rel: &str) -> Result<Vec<(usize, usize)>> {
+        let path = uri(&to_path(&self.root, rel)).map_err(unverified)?;
+        let answer = self
+            .analyzer
+            .request(
+                "textDocument/diagnostic",
+                object([("textDocument", object([("uri", string(&path))]))]),
+            )
+            .map_err(unverified)?;
+        let items = answer
+            .get("items")
+            .and_then(J::as_array)
+            .ok_or_else(|| unverified("missing diagnostics"))?;
+        let mut ranges = Vec::new();
+        for item in items {
+            if item.get("code").and_then(J::as_str) != Some("inactive_code") {
+                continue;
+            }
+            let range = item
+                .get("range")
+                .ok_or_else(|| unverified("missing diagnostic range"))?;
+            ranges.push(self.byte_range(rel, range)?);
+        }
+        Ok(ranges)
     }
 
     /// Accounts for every use of the old name, edited or not.

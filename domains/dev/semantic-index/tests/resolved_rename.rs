@@ -364,7 +364,21 @@ fn uses_that_cannot_be_resolved_refuse_the_whole_rename() {
     for (addition, reason) in [
         (
             "\n#[cfg(feature = \"extra\")]\npub fn extra() -> u8 {\n    draw()\n}\n",
-            "cannot resolve",
+            "disabled by cfg",
+        ),
+        (
+            "\npub fn partly() -> u8 {\n    #[cfg(feature = \"extra\")]\n    let _ = draw();\n    0\n}\n",
+            "disabled by cfg",
+        ),
+        // The enabled configuration cannot say what `draw` means here: with
+        // the feature on it is `text::draw`, which is not being renamed.
+        (
+            "\n#[cfg(feature = \"extra\")]\nmod other {\n    use crate::text::draw;\n    pub fn call() {\n        draw();\n    }\n}\n",
+            "disabled by cfg",
+        ),
+        (
+            "\n#[cfg(not(test))]\npub fn release_only() -> u8 {\n    draw()\n}\n",
+            "disabled by cfg",
         ),
         (
             "\n#[macro_export]\nmacro_rules! call {\n    () => {\n        $crate::draw()\n    };\n}\n",

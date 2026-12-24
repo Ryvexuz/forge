@@ -129,7 +129,7 @@ fn accepted_bytes_match_preview_and_build_with_unrelated_bindings_intact() {
 #[test]
 fn reviewed_occurrences_preserve_unrelated_bindings_and_check_unselected_files() {
     let ws = Workspace::new();
-    let lib = "pub fn draw() {}\r\npub fn call() { draw(); }\n\
+    let lib = "pub mod local;\npub fn draw() {}\r\npub fn call() { draw(); }\n\
                pub fn local() -> i32 { let draw = 4; draw }\r\n";
     let other = "pub fn amount() -> i32 { let draw = 5; draw }\n";
     fs::write(ws.0.join(LIB), lib).unwrap();

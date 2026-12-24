@@ -130,6 +130,7 @@ impl Analyzer {
                         "general",
                         object([("positionEncodings", J::Array(vec![string("utf-16")]))]),
                     ),
+                    ("textDocument", object([("diagnostic", object([]))])),
                 ]),
             );
             params.insert(
@@ -146,6 +147,14 @@ impl Analyzer {
                         ]),
                     ),
                     ("procMacro", object([("enable", J::Bool(false))])),
+                    // Renames depend on the `inactive_code` diagnostic.
+                    (
+                        "diagnostics",
+                        object([
+                            ("enable", J::Bool(true)),
+                            ("disabled", J::Array(Vec::new())),
+                        ]),
+                    ),
                     (
                         "linkedProjects",
                         J::Array(vec![string(
