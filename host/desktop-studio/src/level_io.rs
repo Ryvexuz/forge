@@ -2,9 +2,7 @@
 
 use crate::{
     DesktopStudioApp, EditOp, PlacementTool, PlaytestState, SessionIdentity, VisBufferSceneSource,
-    app::frame::{
-        build_terrain_gi_grid, build_terrain_gi_grid_with_sun, cross3, dot3, viewport_ray_dir,
-    },
+    app::frame::{build_terrain_gi_grid, cross3, dot3, sun_preset, viewport_ray_dir},
     capability_pipeline,
     modes_ui::resolve_scratch_file,
     sculpt::{
@@ -574,8 +572,10 @@ impl DesktopStudioApp {
         {
             return Err("level produces non-finite terrain geometry".into());
         }
+        let sun = sun_preset(level.biome, self.sun_angle_idx).ok_or("unknown sun preset")?;
+        tint_terrain(&mut base, level.biome, level.terrain_height_scale);
         let grid = MutableClusterGrid::with_chunks(base, TERRAIN_CHUNKS, TERRAIN_CHUNKS);
-        let gi_grid = build_terrain_gi_grid(&grid.dag);
+        let gi_grid = build_terrain_gi_grid(&grid.dag, sun);
         let source = LevelSource {
             session: self.session_identity.clone(),
             path: path.map(Path::to_owned),
@@ -597,6 +597,7 @@ impl DesktopStudioApp {
         self.vis_scene_source = VisBufferSceneSource::Terrain;
         self.last_gpu_cut_stats = None;
         if let Some(ref mut vis) = self.gpu_vis {
+            vis.set_sun_direction(sun.dir);
             vis.upload_scene(&self.mutable_grid.dag, Some(&self.gi_grid));
             vis.clear_albedo_texture();
         }
@@ -652,65 +653,20 @@ impl DesktopStudioApp {
     }
 
     pub(super) fn apply_biome_palette(&mut self) {
-        let mut min_y = f32::INFINITY;
-        let mut max_y = f32::NEG_INFINITY;
-        for p in &self.sculpt_positions {
-            min_y = min_y.min(p[1]);
-            max_y = max_y.max(p[1]);
-        }
-        let inv_span = 1.0 / (max_y - min_y).max(0.25);
-        let mut colors = Vec::with_capacity(self.sculpt_positions.len());
-        for p in &self.sculpt_positions {
-            let h = ((p[1] - min_y) * inv_span).clamp(0.0, 1.0);
-            let col = match self.active_biome {
-                LevelBiome::Alpine => {
-                    if h < 0.35 {
-                        lerp3([0.16, 0.34, 0.22], [0.38, 0.42, 0.48], h / 0.35)
-                    } else if h < 0.72 {
-                        lerp3([0.38, 0.42, 0.48], [0.58, 0.62, 0.68], (h - 0.35) / 0.37)
-                    } else {
-                        lerp3([0.58, 0.62, 0.68], [0.90, 0.93, 0.98], (h - 0.72) / 0.28)
-                    }
-                }
-                LevelBiome::Forest => {
-                    if h < 0.45 {
-                        lerp3([0.12, 0.34, 0.14], [0.22, 0.48, 0.19], h / 0.45)
-                    } else {
-                        lerp3([0.22, 0.48, 0.19], [0.42, 0.36, 0.24], (h - 0.45) / 0.55)
-                    }
-                }
-                LevelBiome::Volcanic => {
-                    if h < 0.55 {
-                        lerp3([0.14, 0.13, 0.15], [0.28, 0.22, 0.20], h / 0.55)
-                    } else {
-                        lerp3([0.28, 0.22, 0.20], [0.82, 0.30, 0.12], (h - 0.55) / 0.45)
-                    }
-                }
-            };
-            colors.push(col);
-        }
-
-        let mesh = SourceMesh {
+        let mut mesh = SourceMesh {
             positions: self.sculpt_positions.clone(),
             normals: self.sculpt_normals.clone(),
-            colors,
+            colors: Vec::new(),
             indices: self.mutable_grid.mesh.indices.clone(),
             is_foliage: false,
         };
+        let scale = self
+            .level_source
+            .as_ref()
+            .map_or(TERRAIN_HEIGHT_SCALE, |level| level.terrain_height_scale);
+        tint_terrain(&mut mesh, self.active_biome, scale);
         self.mutable_grid = MutableClusterGrid::with_chunks(mesh, TERRAIN_CHUNKS, TERRAIN_CHUNKS);
-        let (sun_dir, sun_col, sky_col) = match self.active_biome {
-            LevelBiome::Alpine => ([0.45, 0.85, 0.30], [2.4, 2.25, 1.95], [0.45, 0.65, 0.95]),
-            LevelBiome::Forest => ([0.38, 0.82, -0.42], [2.4, 2.15, 1.55], [0.36, 0.62, 0.48]),
-            LevelBiome::Volcanic => ([-0.62, 0.52, 0.58], [2.5, 1.35, 0.75], [0.42, 0.24, 0.28]),
-        };
-        self.gi_grid =
-            build_terrain_gi_grid_with_sun(&self.mutable_grid.dag, sun_dir, sun_col, sky_col);
-        if self.vis_scene_source == VisBufferSceneSource::Terrain
-            && let Some(ref mut vis) = self.gpu_vis
-        {
-            vis.set_sun_direction(sun_dir);
-            vis.upload_scene(&self.mutable_grid.dag, Some(&self.gi_grid));
-        }
+        self.refresh_environment(true);
         let view = self.compute_camera_view();
         self.last_cut = self.dag().select_cut(&view, &self.cut_config);
         self.show_package_edit(format!(
@@ -879,6 +835,46 @@ impl DesktopStudioApp {
         }
         self.playtest = Some(pie);
         true
+    }
+}
+
+/// Match the generated Alpine colors when cycling back to the original biome.
+/// The other two palettes use the visible height range of the terrain.
+fn tint_terrain(mesh: &mut SourceMesh, biome: LevelBiome, scale: f32) {
+    let mut min_y = f32::INFINITY;
+    let mut max_y = f32::NEG_INFINITY;
+    for p in &mesh.positions {
+        min_y = min_y.min(p[1]);
+        max_y = max_y.max(p[1]);
+    }
+    let inv_span = 1.0 / (max_y - min_y).max(0.25);
+    let base = min_y.min(0.0);
+    let span = (max_y - base).max(scale).max(TERRAIN_HEIGHT_SCALE);
+    mesh.colors.clear();
+    mesh.colors.reserve(mesh.positions.len());
+    for (p, normal) in mesh.positions.iter().zip(&mesh.normals) {
+        let h = ((p[1] - min_y) * inv_span).clamp(0.0, 1.0);
+        let col = match biome {
+            LevelBiome::Alpine => {
+                let elevation = ((p[1] - base) / span).clamp(0.0, 1.0);
+                SourceMesh::alpine_color(elevation, normal[1])
+            }
+            LevelBiome::Forest => {
+                if h < 0.45 {
+                    lerp3([0.12, 0.34, 0.14], [0.22, 0.48, 0.19], h / 0.45)
+                } else {
+                    lerp3([0.22, 0.48, 0.19], [0.42, 0.36, 0.24], (h - 0.45) / 0.55)
+                }
+            }
+            LevelBiome::Volcanic => {
+                if h < 0.55 {
+                    lerp3([0.14, 0.13, 0.15], [0.28, 0.22, 0.20], h / 0.55)
+                } else {
+                    lerp3([0.28, 0.22, 0.20], [0.82, 0.30, 0.12], (h - 0.55) / 0.45)
+                }
+            }
+        };
+        mesh.colors.push(col);
     }
 }
 

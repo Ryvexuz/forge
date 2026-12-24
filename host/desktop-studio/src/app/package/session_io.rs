@@ -476,13 +476,17 @@ impl DesktopStudioApp {
         if let Some(studio) = STUDIO_ORDER.get(data.active_studio_idx).copied() {
             self.select_studio(studio);
         }
-        let rebuild = data.is_settings_only() || self.active_biome != data.biome;
+        // A mesh-only project has a legacy settings header inside its document
+        // envelope. Reapplying an unchanged biome would repaint the generated
+        // terrain and change the bounce light on the mesh. A bare settings
+        // import still explicitly reapplies the palette to the retained terrain.
+        let rebuild = keep_terrain || self.active_biome != data.biome;
         if rebuild {
             self.active_biome = data.biome;
+            self.sun_angle_idx = data.sun_angle_idx;
             self.apply_biome_palette();
-        }
-        if rebuild || self.sun_angle_idx != data.sun_angle_idx {
-            self.apply_sun_preset(data.sun_angle_idx, !data.is_settings_only());
+        } else if self.sun_angle_idx != data.sun_angle_idx {
+            self.apply_sun_preset(data.sun_angle_idx);
         }
         self.workspace.interactive.cad.solid_kind_idx = data.cad_solid_idx;
         self.workspace.interactive.cad.fillet_r_m = data.cad_fillet_r_m.clamp(0.0, 0.03);
