@@ -1,0 +1,14 @@
+
+// Rounds light to what the compact format can hold, up or down at random in proportion. The format
+// cuts the rest off, so without this skies and plain walls would band and every pass would lose
+// about half a step. Mantissas have 6 bits, and 5 for blue.
+fn stored(color: vec3<f32>, at: vec2<f32>) -> vec3<f32> {
+    if (g.forward.w < 0.5) {
+        return color;
+    }
+    let noise = fract(52.9829189 * fract(dot(floor(at), vec2<f32>(0.06711056, 0.00583715))));
+    let step = vec3<u32>(1u << 17u, 1u << 17u, 1u << 18u);
+    let bits = bitcast<vec3<u32>>(clamp(color, vec3<f32>(0.0), vec3<f32>(60000.0)));
+    let up = bits + vec3<u32>(noise * vec3<f32>(step));
+    return bitcast<vec3<f32>>(up & ~(step - vec3<u32>(1u)));
+}

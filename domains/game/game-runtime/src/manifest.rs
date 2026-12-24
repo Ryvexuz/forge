@@ -448,10 +448,13 @@ fn take_level(root: &JsonValue, verified: &mut Inventory) -> Result<PlayableLeve
 }
 
 /// Check every packaged file, then open the packaged level for play.
-pub fn run_manifest_interactive(manifest_path: &Path) -> Result<(), String> {
+pub fn run_manifest_interactive(
+    manifest_path: &Path,
+    renderer: crate::play::gpu::RendererChoice,
+) -> Result<(), String> {
     let (root, mut verified) = verify(manifest_path, PackageUse::Standalone)?;
     let level = take_level(&root, &mut verified)?;
-    crate::play::run_interactive_with_level(Some(&level))
+    crate::play::run_interactive_with_level(Some(&level), renderer)
 }
 
 pub fn run_manifest_smoke_session(

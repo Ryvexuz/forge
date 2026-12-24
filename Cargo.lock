@@ -924,6 +924,7 @@ dependencies = [
  "asset-db",
  "audio-device",
  "foundation",
+ "gpu",
  "live-link",
  "mediaio",
  "rapier3d",
@@ -1201,8 +1202,10 @@ dependencies = [
  "adaptive-geom",
  "bytemuck",
  "log",
+ "mediaio",
  "numerics",
  "pollster",
+ "scene",
  "wgpu",
 ]
 

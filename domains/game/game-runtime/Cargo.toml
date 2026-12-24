@@ -10,6 +10,7 @@ description = "Fixed-timestep ECS runtime, live asset sync, A* navmesh, delta sn
 adaptive-geom = { path = "../../../core/adaptive-geom" }
 asset-db = { path = "../../../core/asset-db" }
 foundation = { path = "../../../core/foundation" }
+gpu = { path = "../../../platform/gpu" }
 live-link = { path = "../../../core/live-link" }
 mediaio = { path = "../../../platform/mediaio" }
 window-input = { path = "../../../platform/window-input" }
