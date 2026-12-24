@@ -15,6 +15,7 @@ use std::{
     fs,
     io::{Read, Write},
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 pub mod authoring_ext;
@@ -119,19 +120,32 @@ impl Layout {
     }
 }
 
+/// One authored revision. Playback, tool selection, pinned artwork and the
+/// particle simulation are independent of the undoable level content.
+#[derive(Clone, Default, PartialEq)]
+struct Revision {
+    layout: Layout,
+    // Grid-only edits share the rule graphs, emitters and prefab data.
+    ext: Arc<AuthoringExt>,
+}
+
+impl Revision {
+    fn extensions_mut(&mut self) -> &mut AuthoringExt {
+        Arc::make_mut(&mut self.ext)
+    }
+}
+
 pub(super) struct Editor {
     folder: Option<PathBuf>,
     visible: bool,
     tool: Tool,
-    history: Vec<Layout>,
+    history: Vec<Revision>,
     cursor: usize,
-    saved: Layout,
-    ext: AuthoringExt,
-    saved_ext: AuthoringExt,
+    saved: Revision,
     vfx_preview: authoring_ext::VfxPreviewState,
     slot: u16,
     saved_run: Option<String>,
-    completed: Option<(Layout, AuthoringExt, String)>,
+    completed: Option<String>,
     recording: Recording,
     live: live::Playback,
     kit: Option<Kit>,
@@ -145,11 +159,9 @@ impl Editor {
             folder,
             visible: true,
             tool: Tool::Spawn,
-            history: vec![Layout::default()],
+            history: vec![Revision::default()],
             cursor: 0,
-            saved: Layout::default(),
-            ext: AuthoringExt::default(),
-            saved_ext: AuthoringExt::default(),
+            saved: Revision::default(),
             vfx_preview: authoring_ext::VfxPreviewState::default(),
             slot: 0,
             saved_run: None,
@@ -167,28 +179,54 @@ impl Editor {
             .unwrap_or_else(|| resolve_scratch_file(""))
     }
     fn current(&self) -> &Layout {
-        &self.history[self.cursor]
+        &self.history[self.cursor].layout
+    }
+    fn extensions(&self) -> &AuthoringExt {
+        &self.history[self.cursor].ext
     }
     pub(super) fn dirty(&self) -> bool {
-        self.current() != &self.saved
-            || self.ext != self.saved_ext
-            || self.run() != self.saved_run.as_deref()
+        self.history[self.cursor] != self.saved || self.run() != self.saved_run.as_deref()
     }
     fn run(&self) -> Option<&str> {
-        if let Some((layout, ext, script)) = &self.completed
-            && layout == self.current()
-            && ext == &self.ext
-        {
-            return Some(script);
-        }
-        if self.current() == &self.saved && self.ext == self.saved_ext {
-            return self.saved_run.as_deref();
-        }
-        None
+        self.completed.as_deref().or(self.saved_run.as_deref())
     }
+
+    /// Prepare the whole edit before changing history. A rejected compound
+    /// action or unchanged value keeps both the redo branch and the run.
+    fn edit<T>(
+        &mut self,
+        apply: impl FnOnce(&mut Revision) -> Result<T, String>,
+    ) -> Result<T, String> {
+        let mut next = self.history[self.cursor].clone();
+        let result = apply(&mut next)?;
+        if next != self.history[self.cursor] {
+            self.history.truncate(self.cursor + 1);
+            self.history.push(next);
+            self.select_revision(self.history.len() - 1);
+            if self.history.len() > 65 {
+                self.history.remove(0);
+                self.cursor -= 1;
+            }
+        }
+        Ok(result)
+    }
+
+    fn select_revision(&mut self, index: usize) {
+        let emitters = &self.history[index].ext.vfx_emitters;
+        if emitters != &self.history[self.cursor].ext.vfx_emitters {
+            self.vfx_preview.sync_from_specs(emitters);
+        }
+        self.cursor = index;
+        // Undo and redo restore content only. A fresh completion or opening
+        // and verifying an existing trail is needed to offer a saved run.
+        self.completed = None;
+        self.saved_run = None;
+    }
+
     fn play_frame(&mut self, step: Option<InputState>, count: usize) -> Result<String, String> {
         let pie = self.playing.as_mut().ok_or("Start Play before moving")?;
         let total = pie.game().crystals.len();
+        let mut finished = false;
         if count != 0 && pie.game().score() < total {
             let mut ticks = 0;
             while ticks < count && pie.game().score() < total {
@@ -203,19 +241,16 @@ impl Editor {
             if let Some(input) = step {
                 self.recording.append(input, ticks);
             }
-            if pie.game().score() == total && self.recording.ticks <= MAX_TICKS {
-                self.completed = Some((
-                    self.history[self.cursor].clone(),
-                    self.ext.clone(),
-                    self.recording.script.clone(),
-                ));
-            }
+            finished = pie.game().score() == total && self.recording.ticks <= MAX_TICKS;
         }
         let kit = self.kit.as_mut().ok_or("Missing artwork")?;
         self.pixels.resize(640 * 360 * 4, 0);
         if let Err(message) = pie.render_preview(&mut kit.doc, &mut self.pixels, 640, 360) {
             self.playing = None;
             return Err(message);
+        }
+        if finished {
+            self.completed = Some(self.recording.script.clone());
         }
         let score = pie.game().score();
         Ok(format!(
@@ -337,29 +372,27 @@ impl DesktopStudioApp {
             }
             A::Place(x, z) => {
                 if e.tool != Tool::Erase
-                    && e.ext.prefab_instances.iter().any(|p| p.x == x && p.z == z)
+                    && e.extensions()
+                        .prefab_instances
+                        .iter()
+                        .any(|p| p.x == x && p.z == z)
                 {
                     return Err("Cell occupied".into());
                 }
-                let mut next = e.current().clone();
-                next.drop_at(e.tool, x, z)?;
-                e.history.truncate(e.cursor + 1);
-                e.history.push(next);
-                if e.history.len() > 65 {
-                    e.history.remove(0);
-                }
-                e.cursor = e.history.len() - 1;
+                let tool = e.tool;
+                e.edit(|next| next.layout.drop_at(tool, x, z))?;
                 format!("{:?}  /  X {x} m    Z {z} m", e.tool)
             }
             A::Undo => {
-                e.cursor = e.cursor.checked_sub(1).ok_or("Nothing to undo")?;
+                let previous = e.cursor.checked_sub(1).ok_or("Nothing to undo")?;
+                e.select_revision(previous);
                 "Undone".into()
             }
             A::Redo => {
                 if e.cursor + 1 >= e.history.len() {
                     return Err("Nothing to redo".into());
                 }
-                e.cursor += 1;
+                e.select_revision(e.cursor + 1);
                 "Redone".into()
             }
             A::Reset => {
@@ -377,11 +410,13 @@ impl DesktopStudioApp {
                 let (layout, ext, kit, saved_run, n) = Kit::open(&e.root())?;
                 let mut vfx_preview = authoring_ext::VfxPreviewState::default();
                 vfx_preview.sync_from_specs(&ext.vfx_emitters);
+                let revision = Revision {
+                    layout,
+                    ext: Arc::new(ext),
+                };
                 **e = Editor {
-                    history: vec![layout.clone()],
-                    saved: layout,
-                    saved_ext: ext.clone(),
-                    ext,
+                    history: vec![revision.clone()],
+                    saved: revision,
                     vfx_preview,
                     slot: n,
                     saved_run,
@@ -402,7 +437,8 @@ impl DesktopStudioApp {
                 "Play stopped".into()
             }
             A::Save | A::Play => {
-                let layout = e.current().clone();
+                let revision = &e.history[e.cursor];
+                let layout = &revision.layout;
                 if !layout.0.iter().any(|v| v.0 == Tool::Spawn) {
                     return Err("Place a spawn".into());
                 }
@@ -414,9 +450,8 @@ impl DesktopStudioApp {
                 let result = if a == A::Save {
                     let run = e.run().map(str::to_owned);
                     let kit = new.as_ref().or(e.kit.as_ref()).ok_or("Missing artwork")?;
-                    let n = kit.save(&layout, &e.ext, &root, run.as_deref())?;
-                    e.saved = layout;
-                    e.saved_ext = e.ext.clone();
+                    let n = kit.save(layout, &revision.ext, &root, run.as_deref())?;
+                    e.saved = revision.clone();
                     e.slot = n;
                     e.saved_run = run;
                     e.completed = None;
@@ -432,7 +467,7 @@ impl DesktopStudioApp {
                     let kit = new.as_mut().or(e.kit.as_mut()).ok_or("Missing artwork")?;
                     e.playing = Some(Box::new(
                         layout
-                            .build_with_ext(kit.hero, &e.ext)?
+                            .build_with_ext(kit.hero, &revision.ext)?
                             .start_pie(&mut kit.doc)?,
                     ));
                     e.recording = Recording::default();

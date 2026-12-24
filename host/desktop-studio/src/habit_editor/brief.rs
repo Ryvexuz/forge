@@ -333,12 +333,18 @@ impl DesktopStudioApp {
             return Err("Stop Play before editing".into());
         }
         let marks = layout.0.len();
-        e.history.truncate(e.cursor + 1);
-        e.history.push(layout);
-        if e.history.len() > 65 {
-            e.history.remove(0);
-        }
-        e.cursor = e.history.len() - 1;
+        e.edit(|next| {
+            if layout.0.iter().any(|&(_, x, z)| {
+                next.ext
+                    .prefab_instances
+                    .iter()
+                    .any(|p| p.x == x && p.z == z)
+            }) {
+                return Err("Cell occupied".into());
+            }
+            next.layout = layout;
+            Ok(())
+        })?;
         self.mode_status = format!("Brief  /  {}  ({marks} marks)", plan.title);
         Ok(())
     }
