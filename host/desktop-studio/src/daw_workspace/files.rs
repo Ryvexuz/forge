@@ -323,9 +323,13 @@ impl DawWorkspace {
         create_missing_parents: bool,
         allow_overwrite: bool,
     ) -> Result<usize, String> {
-        self.publish_song(path, create_missing_parents, |target, bytes, exists| {
-            path_requests::write_bytes_atomic(target, bytes, false, allow_overwrite && exists)
-        })
+        self.publish_song(
+            path,
+            create_missing_parents,
+            allow_overwrite,
+            |_| {},
+            |_| {},
+        )
     }
 
     /// Serialize the exclusively borrowed song once. Only a verified write
@@ -334,7 +338,9 @@ impl DawWorkspace {
         &mut self,
         path: &Path,
         create_missing_parents: bool,
-        publish: impl FnOnce(&Path, &[u8], bool) -> Result<(), String>,
+        allow_overwrite: bool,
+        after_sync: impl FnOnce(&Path),
+        after_publish: impl FnOnce(&Path),
     ) -> Result<usize, String> {
         let leaf = path.file_name().ok_or("Missing DAW file name")?;
         let parent = path.parent().unwrap_or(Path::new("."));
@@ -342,18 +348,35 @@ impl DawWorkspace {
         let target = folder.path.join(leaf);
         let original = output_file(&target)?;
         let bytes = self.save_daw_bytes()?;
-        let _commit = commit_lock();
         if create_missing_parents {
             folder.create_missing()?;
         }
         folder.check()?;
         check_file(&target, original.as_ref())?;
-        publish(&target, &bytes, original.is_some())?;
+        let mut commit = None;
+        path_requests::write_bytes_atomic_checked(
+            &target,
+            &bytes,
+            false,
+            allow_overwrite && original.is_some(),
+            |staged, file| {
+                let owner = file
+                    .metadata()
+                    .map_err(|e| format!("stat staged song {}: {e}", staged.display()))?;
+                after_sync(staged);
+                commit = Some(commit_lock());
+                folder.check()?;
+                check_file(staged, Some(&owner))?;
+                check_file(&target, original.as_ref())
+            },
+        )?;
+        after_publish(&target);
         folder.check()?;
         verify_saved_song(&target, &bytes)?;
         folder.check()?;
         self.path = Some(path.to_path_buf());
         self.mark_saved();
+        drop(commit);
         Ok(bytes.len())
     }
 
@@ -1383,6 +1406,73 @@ mod stem_commit {
     }
 
     #[test]
+    fn editing_the_incumbent_during_save_blocks_the_final_swap() {
+        let out = Output::new();
+        let mut ws = song();
+        let saved = out.0.join("saved.daw");
+        ws.save_daw_file(&saved).unwrap();
+        let previous = fs::read(&saved).unwrap();
+        ws.set_strip_mute("first", true).unwrap();
+        let expected = ws.save_daw_bytes().unwrap();
+        let history = ws.undo_len();
+        let target = out.0.join("target.daw");
+        fs::write(&target, b"incumbent").unwrap();
+        let error = ws
+            .publish_song(
+                &target,
+                false,
+                true,
+                |staged| {
+                    assert_eq!(fs::read(staged).unwrap(), expected);
+                    assert_eq!(fs::read(&target).unwrap(), b"incumbent");
+                    fs::write(&target, b"outside edit during staging").unwrap();
+                },
+                |_| panic!("published over an external edit"),
+            )
+            .unwrap_err();
+        assert!(error.contains("output file changed"), "{error}");
+        assert_eq!(fs::read(&target).unwrap(), b"outside edit during staging");
+        assert_eq!(fs::read(&saved).unwrap(), previous);
+        assert_eq!(fs::read_dir(&out.0).unwrap().count(), MEMBERS.len() + 2);
+        assert_eq!(ws.path(), Some(saved.as_path()));
+        assert!(ws.dirty());
+        assert_eq!(ws.undo_len(), history);
+        ws.save_daw_file(&target).unwrap();
+        assert_eq!(fs::read(&target).unwrap(), expected);
+        assert_eq!(ws.path(), Some(target.as_path()));
+        assert!(!ws.dirty());
+    }
+
+    #[test]
+    fn replaced_staging_file_is_neither_published_nor_removed() {
+        let out = Output::new();
+        let mut ws = song();
+        let destination = out.0.join("current.daw");
+        fs::write(&destination, b"incumbent").unwrap();
+        let moved = out.0.join("moved.daw");
+        let mut occupied = PathBuf::new();
+        let error = ws
+            .publish_song(
+                &destination,
+                false,
+                true,
+                |staged| {
+                    fs::rename(staged, &moved).unwrap();
+                    fs::write(staged, b"outside staging occupant").unwrap();
+                    occupied = staged.to_owned();
+                },
+                |_| panic!("published a different staging file"),
+            )
+            .unwrap_err();
+        assert!(error.contains("output file changed"), "{error}");
+        assert_eq!(fs::read(occupied).unwrap(), b"outside staging occupant");
+        assert_eq!(fs::read(moved).unwrap(), ws.save_daw_bytes().unwrap());
+        assert_eq!(fs::read(destination).unwrap(), b"incumbent");
+        assert_eq!(ws.path(), None);
+        assert!(ws.dirty());
+    }
+
+    #[test]
     fn same_length_substitution_prevents_adoption_and_keeps_the_last_save_point() {
         let out = Output::new();
         let mut ws = song();
@@ -1393,14 +1483,17 @@ mod stem_commit {
         let undo = ws.undo_len();
         let target = out.0.join("other.daw");
         let error = ws
-            .publish_song(&target, false, |path, bytes, exists| {
-                assert!(!exists);
-                path_requests::write_bytes_atomic(path, bytes, false, false)?;
-                let mut changed = bytes.to_vec();
-                *changed.last_mut().unwrap() ^= 1;
-                fs::write(path, changed).unwrap();
-                Ok(())
-            })
+            .publish_song(
+                &target,
+                false,
+                false,
+                |_| {},
+                |path| {
+                    let mut changed = fs::read(path).unwrap();
+                    *changed.last_mut().unwrap() ^= 1;
+                    fs::write(path, changed).unwrap();
+                },
+            )
             .unwrap_err();
         assert!(error.contains("changed before adoption"), "{error}");
         assert_eq!(ws.path(), Some(saved.as_path()));
