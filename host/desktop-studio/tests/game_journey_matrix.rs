@@ -241,7 +241,7 @@ fn image_preview(app: &mut App) -> Vec<u32> {
         let start = (top + y) * fb.width() + left + 288;
         let row = &fb.pixels()[start..start + 64];
         let offset = (y * 640 + 288) * 4;
-        for (pixel, bgra) in row.iter().zip(expected[offset..].chunks_exact(4)) {
+        for (pixel, &bgra) in row.iter().zip(expected[offset..].as_chunks::<4>().0) {
             assert_eq!(pixel.to_le_bytes(), bgra);
         }
         visible.extend_from_slice(row);

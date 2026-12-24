@@ -336,7 +336,7 @@ fn rejected_drag_samples_preserve_normals_refit_undo_and_redo_across_a_real_leve
 #[test]
 fn existing_high_and_low_bslevel_stamps_keep_their_legacy_meaning() {
     let mut heights = vec![100.; COUNT];
-    for row in heights.chunks_exact_mut(SIDE) {
+    for row in heights.as_chunks_mut::<SIDE>().0 {
         row[TERRAIN_NX / 2..].fill(-30.);
     }
     let mut prior = level(heights);
