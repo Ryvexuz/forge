@@ -93,26 +93,58 @@ impl ClusterDag {
     /// Builds a multi-level `ClusterDag` from multiple `SourceMesh` layers (e.g. terrain + canopy),
     /// keeping foliage and opaque geometry in separate DAG branches.
     pub fn build_multi(meshes: &[&SourceMesh]) -> Self {
+        Self::build_layers(meshes, None)
+    }
+
+    /// Use one 16-bit position grid across a compact, static scene. Shared
+    /// edges then decode identically even at cluster and layer boundaries.
+    /// Prefer local grids for widely separated assets or mutable chunks.
+    pub fn build_shared_grid(meshes: &[&SourceMesh]) -> Self {
+        let mut lo = [f32::INFINITY; 3];
+        let mut hi = [f32::NEG_INFINITY; 3];
+        for p in meshes.iter().flat_map(|mesh| &mesh.positions) {
+            for k in 0..3 {
+                lo[k] = lo[k].min(p[k]);
+                hi[k] = hi[k].max(p[k]);
+            }
+        }
+        let extent = std::array::from_fn(|k| (hi[k] - lo[k]).max(0.));
+        Self::build_layers(meshes, Some((lo, extent)))
+    }
+
+    fn build_layers(meshes: &[&SourceMesh], grid: Option<([f32; 3], [f32; 3])>) -> Self {
         let mut leaf_clusters = Vec::new();
         let mut source_tri_count = 0usize;
         for &mesh in meshes {
             source_tri_count += mesh.indices.len();
-            let mut part = clusterize_mesh(mesh);
-            for c in &mut part {
+            for mut c in clusterize_mesh(mesh) {
+                if let Some((origin, extent)) = grid {
+                    let mut positions = Vec::with_capacity(c.verts_q.len());
+                    let mut normals = Vec::with_capacity(c.verts_q.len());
+                    for &v in &c.source_vert_indices {
+                        positions.push(mesh.positions[v as usize]);
+                        normals.push(mesh.normals.get(v as usize).copied().unwrap_or([0., 1., 0.]));
+                    }
+                    c.refit_in_frame(&positions, &normals, origin, extent);
+                }
                 c.id = leaf_clusters.len();
-                leaf_clusters.push(c.clone());
+                leaf_clusters.push(c);
             }
         }
-        Self::build_from_leaves(leaf_clusters, source_tri_count)
+        Self::build_from_leaves(leaf_clusters, source_tri_count, grid)
     }
 
     /// Builds a chunk-aligned `ClusterDag` (`chunks_x x chunks_z`) for O(dirty chunks) refitting.
     pub(crate) fn build_chunked(mesh: &SourceMesh, chunks_x: u32, chunks_z: u32) -> Self {
         let leaf_clusters = clusterize_mesh_chunked(mesh, chunks_x, chunks_z);
-        Self::build_from_leaves(leaf_clusters, mesh.indices.len())
+        Self::build_from_leaves(leaf_clusters, mesh.indices.len(), None)
     }
 
-    fn build_from_leaves(mut leaf_clusters: Vec<Cluster>, source_tri_count: usize) -> Self {
+    fn build_from_leaves(
+        mut leaf_clusters: Vec<Cluster>,
+        source_tri_count: usize,
+        grid: Option<([f32; 3], [f32; 3])>,
+    ) -> Self {
         if leaf_clusters.is_empty() {
             return Self {
                 levels: Vec::new(),
@@ -312,6 +344,9 @@ impl ClusterDag {
 
                 let mut parent_cluster_ids = Vec::with_capacity(parent_parts.len());
                 for (mut pcluster, pexact) in parent_parts {
+                    if let Some((origin, extent)) = grid {
+                        pcluster.refit_in_frame(&pexact.positions, &pexact.normals, origin, extent);
+                    }
                     let pid = clusters.len();
                     pcluster.id = pid;
                     // Guarantee parent cluster sphere encloses the merged child group sphere.
@@ -990,4 +1025,30 @@ pub(crate) fn refit_parent_cluster_bounds(
     ]);
     cluster.sphere_center = c;
     cluster.sphere_radius = r;
+}
+
+#[cfg(test)]
+mod grid_tests {
+    use super::*;
+
+    #[test]
+    fn shared_grid_keeps_duplicate_source_vertices_bit_identical() {
+        let terrain = SourceMesh::terrain_grid(40, 40, 96., 9.);
+        let dag = ClusterDag::build_shared_grid(&[&terrain]);
+        assert!(dag.levels.len() > 1);
+        let mut seen = std::collections::HashMap::new();
+        let mut shared = 0;
+        for c in &dag.clusters {
+            assert_eq!(c.origin, dag.clusters[0].origin);
+            assert_eq!(c.extent, dag.clusters[0].extent);
+            for (i, &id) in c.source_vert_indices.iter().enumerate() {
+                let bits = c.decode_vertex_pos(i).map(f32::to_bits);
+                if let Some(previous) = seen.insert(id, bits) {
+                    assert_eq!(previous, bits);
+                    shared += 1;
+                }
+            }
+        }
+        assert!(shared > 0);
+    }
 }

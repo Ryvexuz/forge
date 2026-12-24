@@ -1371,6 +1371,16 @@ impl Cluster {
             (max[1] - min[1]).max(0.0),
             (max[2] - min[2]).max(0.0),
         ];
+        self.refit_in_frame(positions, normals, min, extent);
+    }
+
+    pub(crate) fn refit_in_frame(
+        &mut self,
+        positions: &[[f32; 3]],
+        normals: &[[f32; 3]],
+        min: [f32; 3],
+        extent: [f32; 3],
+    ) {
         let scale_inv = compute_scale_inv(extent);
 
         self.origin = min;

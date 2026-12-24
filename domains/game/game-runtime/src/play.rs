@@ -2355,7 +2355,11 @@ fn build_level_scene(
     if !props_mesh.indices.is_empty() {
         meshes.push(&props_mesh);
     }
-    let dag = ClusterDag::build_multi(&meshes);
+    let dag = if habit {
+        ClusterDag::build_multi(&meshes)
+    } else {
+        ClusterDag::build_shared_grid(&meshes)
+    };
 
     let mut gi_grid = VoxelGiGrid::new(26, 10, 26, [-52.0, -2.0, -52.0], 4.0);
     if let Some(level0) = dag.levels.first() {
