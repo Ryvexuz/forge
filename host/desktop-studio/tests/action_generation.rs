@@ -602,6 +602,8 @@ fn a_verified_game_snapshot_does_not_replace_later_asset_diagnostics() {
     let dest = tmp.0.join("game");
     let job = app.start_game_package(&dest, Some(player())).unwrap();
     ready(&mut app, job);
+    app.cycle_biome();
+    assert!(app.mode_status.starts_with("biome: "));
     let db = &mut app.workspace.context.doc.db;
     db.upsert(WAV, AssetKind::Audio, b"new".to_vec(), BTreeMap::new());
     let audio = &mut app.workspace.interactive.audio;

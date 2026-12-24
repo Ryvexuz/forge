@@ -712,7 +712,10 @@ impl DesktopStudioApp {
         }
         let view = self.compute_camera_view();
         self.last_cut = self.dag().select_cut(&view, &self.cut_config);
-        self.mode_status = format!("biome: {}", self.active_biome.as_str().to_ascii_uppercase());
+        self.show_package_edit(format!(
+            "biome: {}",
+            self.active_biome.as_str().to_ascii_uppercase()
+        ));
     }
 
     /// Populates a structured 8-entity playable course (1 spawn, 4 crystals, 2 drones, 1 landmark)

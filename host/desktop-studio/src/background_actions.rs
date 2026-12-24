@@ -1070,6 +1070,21 @@ impl DesktopStudioApp {
         Ok(job_id)
     }
 
+    /// A biome edit gives immediate feedback while a captured package is
+    /// running. Let that package replace its own temporary feedback, without
+    /// reclaiming the line after another action, warning or session took it.
+    pub(crate) fn show_package_edit(&mut self, message: String) {
+        for active in &self.background_actions.actions {
+            if active.action == BackgroundAction::PackageGame
+                && active.owner.current(self)
+                && active.owner.owns_status(self)
+            {
+                active.owner.notice.replace(Some(message.clone()));
+            }
+        }
+        self.mode_status = message;
+    }
+
     fn finish_action(&mut self, job_id: u64) {
         let actions = &mut self.background_actions.actions;
         // A newer job may have replaced this one.
