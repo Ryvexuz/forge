@@ -93,6 +93,16 @@ pub enum Command {
     SetLimiter(LimiterConfig),
 }
 
+impl Command {
+    /// Returns `true` when this command owns heap-backed audio resources that would deallocate if
+    /// dropped on the real-time audio thread.
+    #[inline]
+    #[must_use]
+    pub const fn carries_resource(&self) -> bool {
+        matches!(self, Self::PlayMemory { .. } | Self::PlayStream { .. })
+    }
+}
+
 /// Owned audio resources handed back from the audio thread to the game thread for deallocation.
 ///
 /// The audio thread NEVER drops an `Arc<SoundData>` or `Box<StreamVoiceSource>` directly;

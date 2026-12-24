@@ -112,6 +112,14 @@ impl<T> QueueProducer<T> {
         self.len() == 0
     }
 
+    /// Exact number of free slots currently available to push without failing.
+    #[must_use]
+    pub fn free_slots(&self) -> usize {
+        let tail = self.inner.tail.load(Ordering::Relaxed);
+        let head = self.inner.head.load(Ordering::Acquire);
+        self.inner.cap.saturating_sub(tail.wrapping_sub(head))
+    }
+
     /// Attempts to enqueue `item` without blocking or allocating.
     /// Returns `Err(item)` if the queue is full.
     pub fn try_push(&mut self, item: T) -> Result<(), T> {
@@ -147,6 +155,20 @@ impl<T> QueueConsumer<T> {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.len() == 0
+    }
+
+    /// Returns a shared reference to the front element without removing it.
+    #[must_use]
+    pub fn peek(&self) -> Option<&T> {
+        let head = self.inner.head.load(Ordering::Relaxed);
+        let tail = self.inner.tail.load(Ordering::Acquire);
+        if head == tail {
+            return None;
+        }
+        let slot = &self.inner.slots[head & self.inner.mask];
+        // SAFETY: Sole consumer holds `&self`, so `head` cannot advance while the borrow is live,
+        // and `tail` Acquire guarantees the slot at `head` was fully initialized by the producer.
+        Some(unsafe { (*slot.get()).assume_init_ref() })
     }
 
     /// Attempts to dequeue the next item without blocking or allocating.

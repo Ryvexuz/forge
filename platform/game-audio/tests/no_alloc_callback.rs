@@ -276,3 +276,138 @@ fn audio_callback_never_allocates_or_deallocates() {
     }
     assert!(saw_marker && saw_steal && saw_finish);
 }
+
+#[test]
+fn audio_callback_never_deallocates_when_retire_queue_is_full() {
+    let sr = 48_000u32;
+    let frames = 256usize;
+
+    // Deliberately tiny retire queue (capacity 16) that the control thread NEVER drains during the
+    // callback loop, while pushing 192 rejected plays (> retire queue + any small holding buffer)
+    // whose ONLY remaining `Arc<SoundData>` references are held by the command queue / mixer!
+    let (mut cmd_tx, cmd_rx) = spsc_queue(512);
+    let (retire_tx, mut retire_rx) = spsc_queue(16);
+    let (event_tx, _event_rx) = spsc_queue(512);
+
+    let config = MixerConfig {
+        sample_rate: sr,
+        layout: SpeakerLayout::Stereo,
+        max_voices: 128,
+        max_virtual_voices: 16,
+        max_block_frames: 256,
+        ..MixerConfig::default()
+    };
+    let mut mixer = Mixer::new(config, cmd_rx, retire_tx, event_tx);
+
+    // 1. Concurrency RejectNew(1) path: first voice plays, next 96 unique clips get rejected.
+    let g_rej = ConcurrencyGroupId(1);
+    cmd_tx
+        .try_push(Command::SetConcurrencyGroup {
+            group: g_rej,
+            config: ConcurrencyGroupConfig::new(1, ConcurrencyRule::RejectNew),
+        })
+        .ok()
+        .unwrap();
+
+    for i in 0..97u64 {
+        let unique_clip =
+            SoundData::from_interleaved_f32(vec![0.1_f32; 512], sr, 1, &AudioLimits::for_memory())
+                .unwrap()
+                .into_shared();
+        let mut p = PlayParams::new(VoiceId(1 + i));
+        p.concurrency_group = Some(g_rej);
+        p.priority = VoicePriority(250);
+        // Move `unique_clip` directly so the mixer/queue holds the sole strong Arc reference!
+        cmd_tx
+            .try_push(Command::PlayMemory {
+                params: p,
+                data: unique_clip,
+            })
+            .ok()
+            .unwrap();
+    }
+
+    // 2. Priority-rejection path: fill remaining 127 real slots with priority 250, then send 96
+    // unique priority-1 clips that cannot steal any slot.
+    let blocker_clip =
+        SoundData::from_interleaved_f32(vec![0.0_f32; 4_800], sr, 1, &AudioLimits::for_memory())
+            .unwrap()
+            .into_shared();
+    for i in 0..127u64 {
+        let mut p = PlayParams::new(VoiceId(1_000 + i));
+        p.priority = VoicePriority(250);
+        p.loop_region = LoopRegion::new(0, 4_800);
+        cmd_tx
+            .try_push(Command::PlayMemory {
+                params: p,
+                data: Arc::clone(&blocker_clip),
+            })
+            .ok()
+            .unwrap();
+    }
+    drop(blocker_clip);
+
+    for i in 0..96u64 {
+        let unique_clip =
+            SoundData::from_interleaved_f32(vec![0.1_f32; 512], sr, 1, &AudioLimits::for_memory())
+                .unwrap()
+                .into_shared();
+        let mut p = PlayParams::new(VoiceId(2_000 + i));
+        p.priority = VoicePriority(1);
+        cmd_tx
+            .try_push(Command::PlayMemory {
+                params: p,
+                data: unique_clip,
+            })
+            .ok()
+            .unwrap();
+    }
+
+    let mut out = vec![0.0_f32; frames * 2];
+
+    // Never drain `retire_rx`! Every callback must execute with 0 allocations AND 0 deallocations.
+    CALLBACK_ALLOCS.store(0, Ordering::SeqCst);
+    CALLBACK_DEALLOCS.store(0, Ordering::SeqCst);
+    TRACK_THIS_THREAD.with(|t| t.set(true));
+
+    for _ in 0..32 {
+        let n = mixer.render_block(&mut out);
+        assert_eq!(n, frames);
+    }
+
+    TRACK_THIS_THREAD.with(|t| t.set(false));
+
+    let allocs = CALLBACK_ALLOCS.load(Ordering::SeqCst);
+    let deallocs = CALLBACK_DEALLOCS.load(Ordering::SeqCst);
+    assert_eq!(
+        allocs, 0,
+        "callback allocated {allocs} times with full retire queue"
+    );
+    assert_eq!(
+        deallocs, 0,
+        "callback deallocated {deallocs} times when retire queue was full (must be 0)"
+    );
+
+    // Now simulate control thread draining retired resources and verify deferred commands finish
+    // cleanly without losing track or deallocating on the audio thread.
+    let mut total_reclaimed = 0usize;
+    for _ in 0..32 {
+        while let Some(r) = retire_rx.try_pop() {
+            drop(r);
+            total_reclaimed += 1;
+        }
+        TRACK_THIS_THREAD.with(|t| t.set(true));
+        let _ = mixer.render_block(&mut out);
+        TRACK_THIS_THREAD.with(|t| t.set(false));
+    }
+    while let Some(r) = retire_rx.try_pop() {
+        drop(r);
+        total_reclaimed += 1;
+    }
+    assert_eq!(CALLBACK_ALLOCS.load(Ordering::SeqCst), 0);
+    assert_eq!(CALLBACK_DEALLOCS.load(Ordering::SeqCst), 0);
+    assert!(
+        total_reclaimed >= 192,
+        "expected all 192 rejected clips to retire off-thread once drained, got {total_reclaimed}"
+    );
+}

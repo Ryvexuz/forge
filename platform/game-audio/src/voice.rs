@@ -370,7 +370,7 @@ impl VirtualVoiceSlot {
                 self.doppler_ratio = 1.0;
                 return;
             }
-            let cone_atten = if dist > 1e-5 {
+            let cone_atten = if dist > 1e-5 && src.cone.outer_gain < 1.0 - 1e-6 {
                 let inv = -1.0 / dist;
                 let dir_to_listener = [dx * inv, dy * inv, dz * inv];
                 let dlen = (src.direction[0] * src.direction[0]
@@ -393,15 +393,25 @@ impl VirtualVoiceSlot {
             let raw_atten = dist_atten * cone_atten;
             let atten = 1.0 + (raw_atten - 1.0) * blend;
             self.audibility = self.user_gain * atten * occ;
-            let raw_dop = compute_doppler_ratio(
-                listener.position,
-                listener.velocity,
-                src.position,
-                src.velocity,
-                doppler,
-                src.doppler_scale,
-            );
-            self.doppler_ratio = 1.0 + (raw_dop - 1.0) * blend;
+            let has_motion = listener.velocity[0] != 0.0
+                || listener.velocity[1] != 0.0
+                || listener.velocity[2] != 0.0
+                || src.velocity[0] != 0.0
+                || src.velocity[1] != 0.0
+                || src.velocity[2] != 0.0;
+            if has_motion && doppler.factor > 0.0 && src.doppler_scale > 0.0 {
+                let raw_dop = compute_doppler_ratio(
+                    listener.position,
+                    listener.velocity,
+                    src.position,
+                    src.velocity,
+                    doppler,
+                    src.doppler_scale,
+                );
+                self.doppler_ratio = 1.0 + (raw_dop - 1.0) * blend;
+            } else {
+                self.doppler_ratio = 1.0;
+            }
         } else {
             self.audibility = self.user_gain * occ;
             self.doppler_ratio = 1.0;
@@ -766,11 +776,6 @@ impl VoiceSlot {
         self.user_gain * self.spatial_atten * self.occlusion.gain_scale.clamp(0.0, 1.0)
     }
 
-    #[inline]
-    pub fn current_audibility(&self) -> f32 {
-        (self.gain_smoother.current() * self.fade_smoother.current()).abs()
-    }
-
     pub fn dist_sq_to(&self, listener_pos: [f32; 3]) -> f32 {
         match self.spatial {
             Some(s) => {
@@ -783,8 +788,13 @@ impl VoiceSlot {
         }
     }
 
+    /// Only `Active` or `Virtualizing` looping memory voices may move into a virtual slot.
+    /// `Stopping` voices must ALWAYS finish/retire and must NEVER be demoted to virtual.
     pub fn is_virtualizable(&self) -> bool {
-        self.virtualize_mode != VirtualizeMode::Disabled
+        matches!(
+            self.lifecycle,
+            VoiceLifecycle::Active | VoiceLifecycle::Virtualizing
+        ) && self.virtualize_mode != VirtualizeMode::Disabled
             && self.loop_region.is_some()
             && matches!(self.source, VoiceSource::Memory(_))
     }
@@ -963,73 +973,129 @@ impl VoiceSlot {
         let lpf_active =
             self.lpf_enabled || self.lpf_mix.current() > 1e-6 || self.lpf_mix.is_ramping();
 
-        // Fast block path for steady-state mono in-memory voices.
+        // Fast block-resampler path for mono in-memory voices (both steady-state and smoothly
+        // ramping gain/fade/pan when the listener or source moves every block).
         let any_ramping = self.gain_smoother.is_ramping()
             || self.fade_smoother.is_ramping()
             || self.reverb_send.is_ramping()
             || self.pan_smoothers[..out_channels]
                 .iter()
                 .any(Smoother::is_ramping);
-        if !any_ramping
-            && !lpf_active
+        if !lpf_active
             && self.marker_count == 0
             && self.lifecycle == VoiceLifecycle::Active
             && src_ch == 1
             && let VoiceSource::Memory(ref data) = self.source
         {
-            let gain = self.gain_smoother.current() * self.fade_smoother.current();
-            let rev_send = self.reverb_send.current();
-            let mut ch_gains = [0.0_f32; MAX_OUTPUT_CHANNELS];
-            for c in 0..out_channels {
-                ch_gains[c] = gain * self.pan_smoothers[c].current();
-            }
-
             let mut mono_buf = [0.0_f32; 256];
             let mut cursor_frame = start_offset;
-            let mut finished = false;
-            let mut last_sample = 0.0_f32;
+            let mut outcome = RenderOutcome::Running;
             let total_src = data.frames();
             let src_samples = data.samples();
 
-            while cursor_frame < frames {
-                let chunk = (frames - cursor_frame).min(mono_buf.len());
-                let produced = sinc.resample_mono_block(
-                    src_samples,
-                    total_src,
-                    &mut self.cursor,
-                    &mut self.has_looped,
-                    ratio,
-                    self.loop_region,
-                    &mut mono_buf[..chunk],
-                );
-                if produced > 0 {
-                    last_sample = mono_buf[produced - 1];
-                    if out_channels == 2 {
-                        let gl = ch_gains[0];
-                        let gr = ch_gains[1];
-                        let dst_slice =
-                            &mut bus_buf[cursor_frame * 2..(cursor_frame + produced) * 2];
-                        for (i, &s) in mono_buf[..produced].iter().enumerate() {
-                            dst_slice[i * 2] += s * gl;
-                            dst_slice[i * 2 + 1] += s * gr;
-                        }
-                        if rev_send > 1e-6 {
-                            let rl = gl * rev_send;
-                            let rr = gr * rev_send;
-                            let rev_slice =
-                                &mut reverb_buf[cursor_frame * 2..(cursor_frame + produced) * 2];
+            if !any_ramping {
+                let gain = self.gain_smoother.current() * self.fade_smoother.current();
+                let rev_send = self.reverb_send.current();
+                let mut ch_gains = [0.0_f32; MAX_OUTPUT_CHANNELS];
+                for c in 0..out_channels {
+                    ch_gains[c] = gain * self.pan_smoothers[c].current();
+                }
+                let mut last_sample = 0.0_f32;
+
+                while cursor_frame < frames {
+                    let chunk = (frames - cursor_frame).min(mono_buf.len());
+                    let produced = sinc.resample_mono_block(
+                        src_samples,
+                        total_src,
+                        &mut self.cursor,
+                        &mut self.has_looped,
+                        ratio,
+                        self.loop_region,
+                        &mut mono_buf[..chunk],
+                    );
+                    if produced > 0 {
+                        last_sample = mono_buf[produced - 1];
+                        if out_channels == 2 {
+                            let gl = ch_gains[0];
+                            let gr = ch_gains[1];
+                            let dst_slice =
+                                &mut bus_buf[cursor_frame * 2..(cursor_frame + produced) * 2];
                             for (i, &s) in mono_buf[..produced].iter().enumerate() {
-                                rev_slice[i * 2] += s * rl;
-                                rev_slice[i * 2 + 1] += s * rr;
+                                dst_slice[i * 2] += s * gl;
+                                dst_slice[i * 2 + 1] += s * gr;
+                            }
+                            if rev_send > 1e-6 {
+                                let rl = gl * rev_send;
+                                let rr = gr * rev_send;
+                                let rev_slice = &mut reverb_buf
+                                    [cursor_frame * 2..(cursor_frame + produced) * 2];
+                                for (i, &s) in mono_buf[..produced].iter().enumerate() {
+                                    rev_slice[i * 2] += s * rl;
+                                    rev_slice[i * 2 + 1] += s * rr;
+                                }
+                            }
+                        } else {
+                            for (i, &s) in mono_buf[..produced].iter().enumerate() {
+                                let f_idx = cursor_frame + i;
+                                let base = f_idx * out_channels;
+                                let mut out_frame = [0.0_f32; MAX_OUTPUT_CHANNELS];
+                                for c in 0..out_channels {
+                                    let v = s * ch_gains[c];
+                                    bus_buf[base + c] += v;
+                                    out_frame[c] = v;
+                                }
+                                if rev_send > 1e-6 {
+                                    let (rl, rr) =
+                                        crate::effects::stereo_tap(&out_frame[..out_channels]);
+                                    reverb_buf[f_idx * 2] += rl * rev_send;
+                                    reverb_buf[f_idx * 2 + 1] += rr * rev_send;
+                                }
                             }
                         }
-                    } else {
-                        for (i, &s) in mono_buf[..produced].iter().enumerate() {
-                            let f_idx = cursor_frame + i;
+                    }
+                    cursor_frame += produced;
+                    if produced < chunk {
+                        outcome = RenderOutcome::Finished;
+                        break;
+                    }
+                }
+                for c in 0..out_channels {
+                    self.last_output[c] = last_sample * ch_gains[c];
+                }
+            } else {
+                // Ramping gain/fade/pan path still uses the SIMD polyphase block resampler!
+                while cursor_frame < frames {
+                    let chunk = (frames - cursor_frame).min(mono_buf.len());
+                    let produced = sinc.resample_mono_block(
+                        src_samples,
+                        total_src,
+                        &mut self.cursor,
+                        &mut self.has_looped,
+                        ratio,
+                        self.loop_region,
+                        &mut mono_buf[..chunk],
+                    );
+                    for (i, &s) in mono_buf[..produced].iter().enumerate() {
+                        let f_idx = cursor_frame + i;
+                        let g = self.gain_smoother.next_value() * self.fade_smoother.next_value();
+                        let rev_send = self.reverb_send.next_value();
+                        let scaled = s * g;
+                        let mut out_frame = [0.0_f32; MAX_OUTPUT_CHANNELS];
+                        if out_channels == 2 {
+                            let l = scaled * self.pan_smoothers[0].next_value();
+                            let r = scaled * self.pan_smoothers[1].next_value();
+                            bus_buf[f_idx * 2] += l;
+                            bus_buf[f_idx * 2 + 1] += r;
+                            out_frame[0] = l;
+                            out_frame[1] = r;
+                            if rev_send > 1e-6 {
+                                reverb_buf[f_idx * 2] += l * rev_send;
+                                reverb_buf[f_idx * 2 + 1] += r * rev_send;
+                            }
+                        } else {
                             let base = f_idx * out_channels;
-                            let mut out_frame = [0.0_f32; MAX_OUTPUT_CHANNELS];
                             for c in 0..out_channels {
-                                let v = s * ch_gains[c];
+                                let v = scaled * self.pan_smoothers[c].next_value();
                                 bus_buf[base + c] += v;
                                 out_frame[c] = v;
                             }
@@ -1040,23 +1106,20 @@ impl VoiceSlot {
                                 reverb_buf[f_idx * 2 + 1] += rr * rev_send;
                             }
                         }
+                        self.last_output = out_frame;
                     }
-                }
-                cursor_frame += produced;
-                if produced < chunk {
-                    finished = true;
-                    break;
+                    cursor_frame += produced;
+                    if produced < chunk {
+                        outcome = RenderOutcome::Finished;
+                        break;
+                    }
                 }
             }
 
-            for c in 0..out_channels {
-                self.last_output[c] = last_sample * ch_gains[c];
-            }
-            if finished {
+            if outcome == RenderOutcome::Finished {
                 self.mark_pending_retire();
-                return RenderOutcome::Finished;
             }
-            return RenderOutcome::Running;
+            return outcome;
         }
 
         let mut outcome = RenderOutcome::Running;

@@ -33,6 +33,16 @@ pub const DEFAULT_MAX_VIRTUAL_VOICES: usize = 1_024;
 pub const DEFAULT_VIRTUALIZE_THRESHOLD: f32 = 1e-4;
 /// Hysteresis multiplier for waking a virtualized voice back to a real slot.
 const VIRTUALIZE_WAKE_HYSTERESIS: f32 = 1.25;
+/// Required target-audibility margin before a same-priority virtual voice replaces an active
+/// real voice (~1.2 dB), preventing oscillation when > `max_voices` sources are audible.
+const PROMOTE_SWAP_MARGIN: f32 = 1.15;
+/// Maximum real<->virtual priority/audibility swaps performed in a single sub-block (strictly
+/// below `MAX_DECLICK_TAILS` so declick tails never overrun and event/CPU budgets stay bounded).
+const MAX_PROMOTE_SWAPS_PER_BLOCK: usize = 8;
+/// Maximum waiting virtual voices promoted into free real slots in a single sub-block.
+const MAX_FREE_PROMOTES_PER_BLOCK: usize = 32;
+/// Fixed pre-allocated holding capacity for retired resources when `retire_tx` is temporarily full.
+const RETIRE_HOLD_CAP: usize = 32;
 /// Number of pre-allocated declick fade-out tails for stolen voices.
 const MAX_DECLICK_TAILS: usize = 32;
 /// Default stolen-voice micro-fade length in frames (~2.7 ms at 48 kHz).
@@ -114,6 +124,8 @@ pub struct Mixer {
     limiter: LookaheadLimiter,
     cmd_rx: QueueConsumer<Command>,
     retire_tx: QueueProducer<RetiredResource>,
+    retire_hold: Box<[VoiceSource]>,
+    retire_hold_count: usize,
     event_tx: QueueProducer<AudioEvent>,
 }
 
@@ -162,6 +174,8 @@ impl Mixer {
             .map(|_| VirtualVoiceSlot::empty(config.sample_rate))
             .collect();
         let reverb_send_buf = vec![0.0_f32; config.max_block_frames * 2].into_boxed_slice();
+        let retire_hold: Vec<VoiceSource> =
+            (0..RETIRE_HOLD_CAP).map(|_| VoiceSource::Empty).collect();
         let sinc_table = SincTable::new_with_simd(!config.force_scalar_resampler);
 
         Ok(Self {
@@ -184,6 +198,8 @@ impl Mixer {
             limiter: LookaheadLimiter::new(config.sample_rate, channels, config.limiter),
             cmd_rx,
             retire_tx,
+            retire_hold: retire_hold.into_boxed_slice(),
+            retire_hold_count: 0,
             event_tx,
             config,
         })
@@ -283,13 +299,24 @@ impl Mixer {
         let sample_count = frames * ch;
         let bus_count = self.submix.nodes.len();
 
-        // 1. Flush any previously finished voices into the lock-free retire queue.
+        // 1. Flush held and pending retired resources into the lock-free retire queue first.
         self.flush_pending_retirements();
 
-        // 2. Drain all pending lock-free commands.
-        while let Some(cmd) = self.cmd_rx.try_pop() {
+        // 2. Drain pending lock-free commands, reserving retire capacity before accepting any
+        //    resource-owning play command so the audio thread NEVER drops an Arc or stream.
+        while let Some(cmd_ref) = self.cmd_rx.peek() {
+            if cmd_ref.carries_resource() && self.available_retire_capacity() < 2 {
+                break;
+            }
+            let Some(cmd) = self.cmd_rx.try_pop() else {
+                break;
+            };
             self.apply_command(cmd);
         }
+
+        // 2b. Reconcile real and virtual voice pools (bounded free-slot promotions and capped
+        //     priority/audibility swaps using target audibility + margin).
+        self.reconcile_virtual_voices();
 
         // 3. Clear per-bus accumulation buffers and stereo reverb send buffer.
         for node in self.submix.nodes.iter_mut() {
@@ -388,8 +415,10 @@ impl Mixer {
             }
         }
 
-        // 7. Retire voices that finished during this block (never drops on RT thread).
+        // 7. Retire voices that finished during this block (never drops on RT thread), then
+        //    immediately give newly freed real slots to the most deserving waiting virtual voices.
         self.flush_pending_retirements();
+        self.promote_waiting_into_free_slots();
 
         // 8. Evaluate the acyclic submix graph in topological order (leaves -> parents -> Master).
         let duck_sc_idx = BusId::VOICE.index();
@@ -478,7 +507,31 @@ impl Mixer {
         self.mixer_frame = self.mixer_frame.wrapping_add(frames as u64);
     }
 
+    #[inline]
+    fn available_retire_capacity(&self) -> usize {
+        self.retire_tx.free_slots()
+            + self
+                .retire_hold
+                .len()
+                .saturating_sub(self.retire_hold_count)
+    }
+
     fn flush_pending_retirements(&mut self) {
+        if self.retire_hold_count > 0 {
+            for slot in self.retire_hold.iter_mut() {
+                if matches!(slot, VoiceSource::Empty) {
+                    continue;
+                }
+                if Self::try_retire_source(&mut self.retire_tx, slot) {
+                    self.retire_hold_count -= 1;
+                    if self.retire_hold_count == 0 {
+                        break;
+                    }
+                } else {
+                    break;
+                }
+            }
+        }
         for voice in self.voices.iter_mut() {
             if voice.lifecycle != VoiceLifecycle::PendingRetire {
                 continue;
@@ -496,6 +549,29 @@ impl Mixer {
                 virt.active = false;
             }
         }
+    }
+
+    /// Moves `source` into `retire_tx`, falling back to the fixed pre-allocated `retire_hold`
+    /// array if `retire_tx` is full. Returns `false` only if both are full, leaving `source`
+    /// intact (never drops on the audio thread).
+    fn retire_source_or_hold(&mut self, source: &mut VoiceSource) -> bool {
+        if Self::try_retire_source(&mut self.retire_tx, source) {
+            return true;
+        }
+        if self.retire_hold_count >= self.retire_hold.len() {
+            return false;
+        }
+        if let VoiceSource::Stream(stream) = source {
+            stream.signal_stop();
+        }
+        for slot in self.retire_hold.iter_mut() {
+            if matches!(slot, VoiceSource::Empty) {
+                *slot = std::mem::replace(source, VoiceSource::Empty);
+                self.retire_hold_count += 1;
+                return true;
+            }
+        }
+        false
     }
 
     fn try_retire_source(
@@ -593,7 +669,6 @@ impl Mixer {
                     let listener = self.listener;
                     let doppler = self.doppler;
                     self.virtual_voices[v_idx].refresh_audibility(&listener, &doppler);
-                    self.try_promote_virtual_slot(v_idx);
                 }
             }
             Command::SetVoicePitch { voice_id, pitch } => {
@@ -616,7 +691,6 @@ impl Mixer {
                 } else if let Some(v_idx) = self.find_virtual_index(voice_id) {
                     self.virtual_voices[v_idx].spatial = Some(spatial);
                     self.virtual_voices[v_idx].refresh_audibility(&listener, &doppler);
-                    self.try_promote_virtual_slot(v_idx);
                 }
             }
             Command::SetVoiceOcclusion {
@@ -631,7 +705,6 @@ impl Mixer {
                     let listener = self.listener;
                     let doppler = self.doppler;
                     self.virtual_voices[v_idx].refresh_audibility(&listener, &doppler);
-                    self.try_promote_virtual_slot(v_idx);
                 }
             }
             Command::SetVoiceReverbSend { voice_id, send } => {
@@ -721,10 +794,9 @@ impl Mixer {
                 self.check_real_voice_virtualize(idx);
             }
         }
-        for v_idx in 0..self.virtual_voices.len() {
-            if self.virtual_voices[v_idx].active {
-                self.virtual_voices[v_idx].refresh_audibility(&listener, &doppler);
-                self.try_promote_virtual_slot(v_idx);
+        for virt in self.virtual_voices.iter_mut() {
+            if virt.active {
+                virt.refresh_audibility(&listener, &doppler);
             }
         }
     }
@@ -774,12 +846,57 @@ impl Mixer {
         }
     }
 
-    fn try_promote_virtual_slot(&mut self, v_idx: usize) {
-        let wake_threshold = self.virtualize_threshold * VIRTUALIZE_WAKE_HYSTERESIS;
-        if !self.virtual_voices[v_idx].active
-            || self.virtual_voices[v_idx].audibility < wake_threshold
-        {
+    /// Gives free real voice slots to the most deserving waiting virtual voices (highest priority,
+    /// then loudest), bounded per block and completely allocation-free.
+    fn promote_waiting_into_free_slots(&mut self) {
+        if self.virtual_voices.is_empty() {
             return;
+        }
+        let mut free_slots = [0usize; MAX_FREE_PROMOTES_PER_BLOCK];
+        let mut free_count = 0usize;
+        for (i, v) in self.voices.iter().enumerate() {
+            if v.lifecycle == VoiceLifecycle::Free {
+                free_slots[free_count] = i;
+                free_count += 1;
+                if free_count == MAX_FREE_PROMOTES_PER_BLOCK {
+                    break;
+                }
+            }
+        }
+        if free_count == 0 {
+            return;
+        }
+
+        let wake_threshold = self.virtualize_threshold * VIRTUALIZE_WAKE_HYSTERESIS;
+        let mut best_virts = [(0usize, VoicePriority(0), 0.0_f32); MAX_FREE_PROMOTES_PER_BLOCK];
+        let mut best_count = 0usize;
+
+        for (v_idx, virt) in self.virtual_voices.iter().enumerate() {
+            if !virt.active || virt.audibility < wake_threshold {
+                continue;
+            }
+            let cand = (v_idx, virt.priority, virt.audibility);
+            if best_count == free_count {
+                let last = best_virts[best_count - 1];
+                if cand.1 < last.1 || (cand.1 == last.1 && cand.2 <= last.2) {
+                    continue;
+                }
+            }
+            let mut pos = best_count.min(free_count - 1);
+            if best_count < free_count {
+                pos = best_count;
+                best_count += 1;
+            }
+            while pos > 0 {
+                let prev = best_virts[pos - 1];
+                if cand.1 > prev.1 || (cand.1 == prev.1 && cand.2 > prev.2) {
+                    best_virts[pos] = prev;
+                    pos -= 1;
+                } else {
+                    break;
+                }
+            }
+            best_virts[pos] = cand;
         }
 
         let listener = self.listener;
@@ -787,11 +904,9 @@ impl Mixer {
         let layout = self.config.layout;
         let now = self.mixer_frame;
 
-        if let Some(slot_idx) = self
-            .voices
-            .iter()
-            .position(|v| v.lifecycle == VoiceLifecycle::Free)
-        {
+        for k in 0..best_count {
+            let slot_idx = free_slots[k];
+            let v_idx = best_virts[k].0;
             let vid = self.virtual_voices[v_idx].id;
             self.voices[slot_idx].realize_from_virtual(
                 &mut self.virtual_voices[v_idx],
@@ -804,41 +919,219 @@ impl Mixer {
                 voice_id: vid,
                 mixer_frame: now,
             });
+        }
+    }
+
+    /// Reconciles real and virtual voice pools once per sub-block: first fills any free real
+    /// slots, then executes at most `MAX_PROMOTE_SWAPS_PER_BLOCK` priority/audibility swaps using
+    /// target audibility and a clear hysteresis margin (`PROMOTE_SWAP_MARGIN`).
+    fn reconcile_virtual_voices(&mut self) {
+        if self.virtual_voices.is_empty() {
+            return;
+        }
+        self.promote_waiting_into_free_slots();
+
+        // If any real slot is still free, no waiting virtual voice needs to steal a real slot.
+        if self
+            .voices
+            .iter()
+            .any(|v| v.lifecycle == VoiceLifecycle::Free)
+        {
             return;
         }
 
-        // All real slots busy: steal a lower-priority (or same-priority strictly quieter) voice.
-        let incoming_prio = self.virtual_voices[v_idx].priority;
-        let incoming_aud = self.virtual_voices[v_idx].audibility;
-        if let Some(victim_idx) = self.select_steal_victim(incoming_prio) {
-            let victim = &self.voices[victim_idx];
-            let can_replace =
-                victim.priority < incoming_prio || victim.current_audibility() < incoming_aud;
-            if !can_replace {
-                return;
+        // 1. Collect up to `MAX_PROMOTE_SWAPS_PER_BLOCK` weakest real voices (ascending order:
+        //    fading-out/virtualizing first, then lowest priority, then lowest target audibility).
+        let mut weakest =
+            [(0usize, false, VoicePriority(255), f32::INFINITY); MAX_PROMOTE_SWAPS_PER_BLOCK];
+        let mut weak_count = 0usize;
+
+        let real_is_weaker =
+            |a: (usize, bool, VoicePriority, f32), b: (usize, bool, VoicePriority, f32)| -> bool {
+                if a.1 != b.1 {
+                    a.1
+                } else if a.2 != b.2 {
+                    a.2 < b.2
+                } else {
+                    a.3 < b.3
+                }
+            };
+
+        for (r_idx, v) in self.voices.iter().enumerate() {
+            if !matches!(
+                v.lifecycle,
+                VoiceLifecycle::Active | VoiceLifecycle::Stopping | VoiceLifecycle::Virtualizing
+            ) {
+                continue;
             }
-            let incoming_id = self.virtual_voices[v_idx].id;
-            if self.evict_real_slot(victim_idx, incoming_id) {
-                self.voices[victim_idx].realize_from_virtual(
-                    &mut self.virtual_voices[v_idx],
-                    now,
-                    &listener,
-                    &doppler,
-                    layout,
-                );
-                let _ = self.event_tx.try_push(AudioEvent::VoiceRealized {
-                    voice_id: incoming_id,
-                    mixer_frame: now,
-                });
+            let fading = matches!(
+                v.lifecycle,
+                VoiceLifecycle::Stopping | VoiceLifecycle::Virtualizing
+            );
+            let cand = (r_idx, fading, v.priority, v.effective_target_gain());
+            if weak_count == MAX_PROMOTE_SWAPS_PER_BLOCK
+                && !real_is_weaker(cand, weakest[weak_count - 1])
+            {
+                continue;
             }
+            let mut pos = if weak_count < MAX_PROMOTE_SWAPS_PER_BLOCK {
+                let p = weak_count;
+                weak_count += 1;
+                p
+            } else {
+                MAX_PROMOTE_SWAPS_PER_BLOCK - 1
+            };
+            while pos > 0 && real_is_weaker(cand, weakest[pos - 1]) {
+                weakest[pos] = weakest[pos - 1];
+                pos -= 1;
+            }
+            weakest[pos] = cand;
+        }
+        if weak_count == 0 {
+            return;
+        }
+
+        let virt_beats_real = |v_prio: VoicePriority,
+                               v_aud: f32,
+                               r_fading: bool,
+                               r_prio: VoicePriority,
+                               r_aud: f32|
+         -> bool {
+            if r_fading {
+                v_prio >= r_prio
+            } else if v_prio != r_prio {
+                v_prio > r_prio
+            } else {
+                v_aud > r_aud * PROMOTE_SWAP_MARGIN
+            }
+        };
+
+        // 2. Collect up to `MAX_PROMOTE_SWAPS_PER_BLOCK` strongest eligible virtual voices that
+        //    beat at least the single weakest real voice `weakest[0]`.
+        let wake_threshold = self.virtualize_threshold * VIRTUALIZE_WAKE_HYSTERESIS;
+        let (_, w0_fading, w0_prio, w0_aud) = weakest[0];
+        let mut strongest = [(0usize, VoicePriority(0), 0.0_f32); MAX_PROMOTE_SWAPS_PER_BLOCK];
+        let mut strong_count = 0usize;
+
+        for (v_idx, virt) in self.virtual_voices.iter().enumerate() {
+            if !virt.active || virt.audibility < wake_threshold {
+                continue;
+            }
+            if !virt_beats_real(virt.priority, virt.audibility, w0_fading, w0_prio, w0_aud) {
+                continue;
+            }
+            let cand = (v_idx, virt.priority, virt.audibility);
+            if strong_count == MAX_PROMOTE_SWAPS_PER_BLOCK {
+                let last = strongest[strong_count - 1];
+                if cand.1 < last.1 || (cand.1 == last.1 && cand.2 <= last.2) {
+                    continue;
+                }
+            }
+            let mut pos = if strong_count < MAX_PROMOTE_SWAPS_PER_BLOCK {
+                let p = strong_count;
+                strong_count += 1;
+                p
+            } else {
+                MAX_PROMOTE_SWAPS_PER_BLOCK - 1
+            };
+            while pos > 0 {
+                let prev = strongest[pos - 1];
+                if cand.1 > prev.1 || (cand.1 == prev.1 && cand.2 > prev.2) {
+                    strongest[pos] = prev;
+                    pos -= 1;
+                } else {
+                    break;
+                }
+            }
+            strongest[pos] = cand;
+        }
+        if strong_count == 0 {
+            return;
+        }
+
+        // 3. Execute paired swaps (strongest virtual <-> weakest real), capped at `MAX_PROMOTE_SWAPS_PER_BLOCK`.
+        let pairs = weak_count.min(strong_count);
+        for k in 0..pairs {
+            let (r_idx, r_fading, r_prio, r_aud) = weakest[k];
+            let (v_idx, v_prio, v_aud) = strongest[k];
+            if !virt_beats_real(v_prio, v_aud, r_fading, r_prio, r_aud) {
+                break;
+            }
+            self.swap_real_and_virtual(r_idx, v_idx);
+        }
+    }
+
+    /// Promotes `v_idx` into `r_idx`, either swapping `r_idx` in-place into `v_idx` (when `r_idx`
+    /// is virtualizable and NOT `Stopping`) or retiring `r_idx` off-thread.
+    fn swap_real_and_virtual(&mut self, r_idx: usize, v_idx: usize) {
+        let incoming_id = self.virtual_voices[v_idx].id;
+        let listener = self.listener;
+        let doppler = self.doppler;
+        let layout = self.config.layout;
+        let now = self.mixer_frame;
+
+        if self.voices[r_idx].is_virtualizable() {
+            // In-place swap: works even when the virtual voice pool is 100% occupied!
+            let stolen_id = self.voices[r_idx].id;
+            let stolen_bus = self.voices[r_idx].bus;
+            let stolen_last = self.voices[r_idx].last_output;
+
+            let mut incoming_virt = VirtualVoiceSlot::empty(self.config.sample_rate);
+            std::mem::swap(&mut self.virtual_voices[v_idx], &mut incoming_virt);
+
+            self.voices[r_idx].demote_into_virtual(
+                &mut self.virtual_voices[v_idx],
+                &listener,
+                &doppler,
+            );
+            self.voices[r_idx].realize_from_virtual(
+                &mut incoming_virt,
+                now,
+                &listener,
+                &doppler,
+                layout,
+            );
+            // `incoming_virt.source` was moved into `self.voices[r_idx]`; it holds `VoiceSource::Empty`.
+            self.trigger_declick(stolen_bus, stolen_last);
+            let _ = self.event_tx.try_push(AudioEvent::VoiceVirtualized {
+                voice_id: stolen_id,
+                mixer_frame: now,
+            });
+            let _ = self.event_tx.try_push(AudioEvent::VoiceStolen {
+                voice_id: stolen_id,
+                by_voice_id: incoming_id,
+                mixer_frame: now,
+            });
+            let _ = self.event_tx.try_push(AudioEvent::VoiceRealized {
+                voice_id: incoming_id,
+                mixer_frame: now,
+            });
+            return;
+        }
+
+        // Real victim is `Stopping` or non-virtualizable: retire it cleanly (never demote).
+        if self.force_retire_real_slot(r_idx, incoming_id) {
+            self.voices[r_idx].realize_from_virtual(
+                &mut self.virtual_voices[v_idx],
+                now,
+                &listener,
+                &doppler,
+                layout,
+            );
+            let _ = self.event_tx.try_push(AudioEvent::VoiceRealized {
+                voice_id: incoming_id,
+                mixer_frame: now,
+            });
         }
     }
 
     fn retire_virtual_slot(&mut self, v_idx: usize) {
-        let virt = &mut self.virtual_voices[v_idx];
-        virt.active = false;
-        if !Self::try_retire_source(&mut self.retire_tx, &mut virt.source) {
-            virt.pending_retire = true;
+        let mut source =
+            std::mem::replace(&mut self.virtual_voices[v_idx].source, VoiceSource::Empty);
+        self.virtual_voices[v_idx].active = false;
+        if !self.retire_source_or_hold(&mut source) {
+            self.virtual_voices[v_idx].source = source;
+            self.virtual_voices[v_idx].pending_retire = true;
         }
     }
 
@@ -901,12 +1194,15 @@ impl Mixer {
             return false;
         }
 
-        // Count active real + virtual voices in this concurrency group.
+        // Count non-stopping real + virtual voices in this concurrency group.
+        // Voices already in `VoiceLifecycle::Stopping` are excluded so long fade-outs never block
+        // `RejectNew` or steal eviction targets from active sounds; they remain bounded by
+        // `MixerConfig::max_voices`.
         let mut count: usize = 0;
         for v in self.voices.iter() {
             if matches!(
                 v.lifecycle,
-                VoiceLifecycle::Active | VoiceLifecycle::Stopping | VoiceLifecycle::Virtualizing
+                VoiceLifecycle::Active | VoiceLifecycle::Virtualizing
             ) && v.concurrency_group == Some(group_id)
             {
                 count += 1;
@@ -959,14 +1255,14 @@ impl Mixer {
         for (i, v) in self.voices.iter().enumerate() {
             if matches!(
                 v.lifecycle,
-                VoiceLifecycle::Active | VoiceLifecycle::Stopping | VoiceLifecycle::Virtualizing
+                VoiceLifecycle::Active | VoiceLifecycle::Virtualizing
             ) && v.concurrency_group == Some(group_id)
             {
                 consider(
                     &mut best,
                     Candidate::Real(i),
                     v.birth_frame,
-                    v.current_audibility(),
+                    v.effective_target_gain(),
                     v.dist_sq_to(listener_pos),
                     v.priority,
                 );
@@ -1050,23 +1346,32 @@ impl Mixer {
         self.force_retire_real_slot(idx, by_voice_id)
     }
 
-    /// Retires a real slot completely (with declick tail) and emits `VoiceStolen`.
+    /// Retires a real slot completely (with declick tail). Emits `VoiceFinished` when the slot
+    /// was already `Stopping`, and `VoiceStolen` otherwise.
     fn force_retire_real_slot(&mut self, idx: usize, by_voice_id: VoiceId) -> bool {
         let mut old_source = std::mem::replace(&mut self.voices[idx].source, VoiceSource::Empty);
-        if !Self::try_retire_source(&mut self.retire_tx, &mut old_source) {
+        if !self.retire_source_or_hold(&mut old_source) {
             self.voices[idx].source = old_source;
             return false;
         }
+        let was_stopping = self.voices[idx].lifecycle == VoiceLifecycle::Stopping;
         let stolen_id = self.voices[idx].id;
         let stolen_bus = self.voices[idx].bus;
         let stolen_last = self.voices[idx].last_output;
         self.voices[idx].lifecycle = VoiceLifecycle::Free;
         self.trigger_declick(stolen_bus, stolen_last);
-        let _ = self.event_tx.try_push(AudioEvent::VoiceStolen {
-            voice_id: stolen_id,
-            by_voice_id,
-            mixer_frame: self.mixer_frame,
-        });
+        if was_stopping {
+            let _ = self.event_tx.try_push(AudioEvent::VoiceFinished {
+                voice_id: stolen_id,
+                mixer_frame: self.mixer_frame,
+            });
+        } else {
+            let _ = self.event_tx.try_push(AudioEvent::VoiceStolen {
+                voice_id: stolen_id,
+                by_voice_id,
+                mixer_frame: self.mixer_frame,
+            });
+        }
         true
     }
 
@@ -1095,7 +1400,11 @@ impl Mixer {
 
         // 0. Enforce concurrency group limits before allocating any voice slot.
         if !self.enforce_concurrency(&params, incoming_aud, incoming_dist_sq) {
-            let _ = Self::try_retire_source(&mut self.retire_tx, &mut source);
+            let retired = self.retire_source_or_hold(&mut source);
+            debug_assert!(
+                retired,
+                "retire capacity was reserved before popping Play command"
+            );
             let _ = self.event_tx.try_push(AudioEvent::VoiceRejected {
                 voice_id: params.voice_id,
                 mixer_frame: self.mixer_frame,
@@ -1154,6 +1463,34 @@ impl Mixer {
 
         // 3. Select steal victim among real slots (priority <= incoming).
         if let Some(idx) = self.select_steal_victim(params.priority) {
+            // If an incoming virtualizable looping voice has the same priority as an active real
+            // victim and is not louder than it, place the newcomer directly into a virtual slot
+            // instead of churning a louder real voice out.
+            if can_virtualize
+                && self.voices[idx].lifecycle == VoiceLifecycle::Active
+                && self.voices[idx].priority == params.priority
+                && incoming_aud <= self.voices[idx].effective_target_gain()
+                && let Some(v_idx) = self
+                    .virtual_voices
+                    .iter()
+                    .position(VirtualVoiceSlot::is_free)
+            {
+                let vid = params.voice_id;
+                self.virtual_voices[v_idx].init_from_params(
+                    params,
+                    source,
+                    source_rate,
+                    source_channels,
+                    self.mixer_frame,
+                    &self.listener,
+                    &self.doppler,
+                );
+                let _ = self.event_tx.try_push(AudioEvent::VoiceVirtualized {
+                    voice_id: vid,
+                    mixer_frame: self.mixer_frame,
+                });
+                return;
+            }
             if self.evict_real_slot(idx, params.voice_id) {
                 self.voices[idx].start(
                     params,
@@ -1193,7 +1530,11 @@ impl Mixer {
         }
 
         // 4. Reject cleanly without dropping on the RT thread.
-        let _ = Self::try_retire_source(&mut self.retire_tx, &mut source);
+        let retired = self.retire_source_or_hold(&mut source);
+        debug_assert!(
+            retired,
+            "retire capacity was reserved before popping Play command"
+        );
         let _ = self.event_tx.try_push(AudioEvent::VoiceRejected {
             voice_id: params.voice_id,
             mixer_frame: self.mixer_frame,
@@ -1231,7 +1572,7 @@ impl Mixer {
                     } else {
                         match self.config.steal_policy {
                             StealPolicy::LowestPriorityThenQuietest => {
-                                v.current_audibility() < b.current_audibility()
+                                v.effective_target_gain() < b.effective_target_gain()
                             }
                             StealPolicy::LowestPriorityThenOldest => v.birth_frame < b.birth_frame,
                         }

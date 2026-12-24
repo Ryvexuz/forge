@@ -12,7 +12,7 @@ use game_audio::{
     InteractiveMusic, LimiterConfig, Listener, LoopRegion, MAX_SUBMIXES, MixerConfig, MusicLayer,
     OcclusionQuery, OcclusionResult, PlayParams, ReverbParams, ReverbZone, SincTable, SoundCone,
     SoundCue, SoundData, SoundVariation, Source3D, SpeakerLayout, StealPolicy, SubmixGraphDesc,
-    VirtualizeMode, VoicePriority, ZoneBounds, db_to_linear,
+    VirtualizeMode, VoiceId, VoicePriority, ZoneBounds, db_to_linear,
 };
 
 const SR: u32 = 48_000;
@@ -1592,5 +1592,405 @@ fn submix_graph_rejects_cycles_and_routes_named_buses_and_effects() {
     assert!(
         (comp_db - (-15.0)).abs() < 1.5,
         "bus compressor output level {comp_db:.2} dBFS outside expected -15.0 +/- 1.5 dBFS"
+    );
+}
+
+#[test]
+fn stopped_looping_voice_never_resurrects_when_stolen() {
+    let clip = make_sine_mono(440.0, 2_400, 0.2);
+    let mut engine = AudioEngine::new_offline(offline_config(SpeakerLayout::Stereo));
+
+    // Fill all 128 real slots with looping virtualizable voices.
+    let mut ids = Vec::with_capacity(128);
+    for _ in 0..128 {
+        let vid = engine.alloc_voice_id();
+        let mut p = PlayParams::new(vid);
+        p.priority = VoicePriority(128);
+        p.loop_region = LoopRegion::new(0, 2_400);
+        p.virtualize = Some(VirtualizeMode::PlayWhenSilent);
+        engine
+            .play_memory_with_params(Arc::clone(&clip), p)
+            .unwrap();
+        ids.push(vid);
+    }
+    let _ = engine.render_frames(256).unwrap();
+    assert_eq!(
+        engine.offline_mixer_mut().unwrap().active_voice_count(),
+        128
+    );
+
+    // Stop voice 0 with a long fade (1 second = 48,000 frames) so it stays in `Stopping`.
+    let stopped_vid = ids[0];
+    engine.stop_voice(stopped_vid, Some(48_000)).unwrap();
+    let _ = engine.render_frames(256).unwrap();
+    let _ = engine.poll_events();
+
+    // Start voice #129 (same priority) -> steals the `Stopping` voice 0.
+    let thief_vid = engine.alloc_voice_id();
+    let mut p_thief = PlayParams::new(thief_vid);
+    p_thief.priority = VoicePriority(128);
+    engine
+        .play_memory_with_params(Arc::clone(&clip), p_thief)
+        .unwrap();
+    let _ = engine.render_frames(256).unwrap();
+
+    let steal_events = engine.poll_events();
+    assert!(
+        !steal_events
+            .iter()
+            .any(|e| matches!(e, AudioEvent::VoiceVirtualized { voice_id, .. } if *voice_id == stopped_vid)),
+        "a Stopping voice must never be demoted to virtual: events={steal_events:?}"
+    );
+    assert!(
+        steal_events.iter().any(|e| matches!(
+            e,
+            AudioEvent::VoiceFinished { voice_id, .. } | AudioEvent::VoiceStolen { voice_id, .. }
+                if *voice_id == stopped_vid
+        )),
+        "expected Stopping victim to be retired with VoiceFinished or VoiceStolen: events={steal_events:?}"
+    );
+
+    // Stop every remaining voice so all 128 real slots become free.
+    for &vid in &ids[1..] {
+        engine.stop_voice(vid, Some(64)).unwrap();
+    }
+    engine.stop_voice(thief_vid, Some(64)).unwrap();
+    let _ = engine.render_frames(1_024).unwrap();
+
+    // Move listener too (would previously wake any zombie virtual voice).
+    engine
+        .set_listener(Listener {
+            position: [1.0, 0.0, 0.0],
+            ..Listener::default()
+        })
+        .unwrap();
+    let tail = engine.render_frames(1_024).unwrap();
+    let tail_events = engine.poll_events();
+    assert!(
+        !tail_events.iter().any(
+            |e| matches!(e, AudioEvent::VoiceRealized { voice_id, .. } if *voice_id == stopped_vid)
+        ),
+        "stopped voice resurrected from virtual pool: events={tail_events:?}"
+    );
+    assert_eq!(engine.offline_mixer_mut().unwrap().active_voice_count(), 0);
+    assert_eq!(engine.offline_mixer_mut().unwrap().virtual_voice_count(), 0);
+    let peak = tail.iter().fold(0.0_f32, |a, &s| a.max(s.abs()));
+    assert!(
+        peak < 1e-6,
+        "expected exact silence after all voices stopped, got peak={peak:.6}"
+    );
+}
+
+#[test]
+fn waiting_virtual_voice_wakes_without_commands_when_slot_frees() {
+    let short_clip = make_sine_mono(220.0, 512, 0.01);
+    let loop_clip = make_sine_mono(880.0, 2_400, 0.4);
+    let mut engine = AudioEngine::new_offline(offline_config(SpeakerLayout::Stereo));
+
+    // Fill all 128 real slots with high-priority (200) short non-looping sounds (512 frames).
+    for _ in 0..128 {
+        let vid = engine.alloc_voice_id();
+        let mut p = PlayParams::new(vid);
+        p.priority = VoicePriority(200);
+        engine
+            .play_memory_with_params(Arc::clone(&short_clip), p)
+            .unwrap();
+    }
+    // Start a lower-priority (100) audible looping voice: all real slots hold higher priority,
+    // so it starts waiting in a virtual slot.
+    let waiter_vid = engine.alloc_voice_id();
+    let mut pw = PlayParams::new(waiter_vid);
+    pw.priority = VoicePriority(100);
+    pw.loop_region = LoopRegion::new(0, 2_400);
+    pw.virtualize = Some(VirtualizeMode::PlayWhenSilent);
+    engine
+        .play_memory_with_params(Arc::clone(&loop_clip), pw)
+        .unwrap();
+
+    let _ = engine.render_frames(256).unwrap();
+    assert_eq!(
+        engine.offline_mixer_mut().unwrap().active_voice_count(),
+        128
+    );
+    assert_eq!(engine.offline_mixer_mut().unwrap().virtual_voice_count(), 1);
+
+    // Send ZERO commands! Render blocks while the 128 short sounds finish naturally at frame 512.
+    let mut out = Vec::new();
+    for _ in 0..8 {
+        out.extend(engine.render_frames(256).unwrap());
+    }
+    let events = engine.poll_events();
+    assert!(
+        events.iter().any(
+            |e| matches!(e, AudioEvent::VoiceRealized { voice_id, .. } if *voice_id == waiter_vid)
+        ),
+        "waiting virtual voice never woke without commands: events={events:?}"
+    );
+    assert_eq!(engine.offline_mixer_mut().unwrap().active_voice_count(), 1);
+    assert_eq!(engine.offline_mixer_mut().unwrap().virtual_voice_count(), 0);
+    let late_rms = channel_rms(&out[out.len() - 512 * 2..], 2, 0, 0);
+    assert!(
+        late_rms > 0.1,
+        "woken virtual voice should be audibly playing, got rms={late_rms:.5}"
+    );
+}
+
+#[test]
+fn promotion_does_not_thrash_with_400_audible_sources_and_moving_listener() {
+    const CLICK_LIMIT: f32 = 0.042;
+    const TOTAL_SOURCES: usize = 400;
+    const SWAP_CAP: usize = 8;
+    const SWAP_MARGIN: f32 = 1.15;
+
+    let clip = make_sine_mono(220.0, 2_400, 0.005);
+    let mut cfg = offline_config(SpeakerLayout::Stereo);
+    cfg.mixer.max_voices = 128;
+    cfg.mixer.max_virtual_voices = 512;
+    cfg.mixer.smooth_frames = Some(240);
+    let mut engine = AudioEngine::new_offline(cfg);
+
+    let dist_model = DistanceModel::Inverse {
+        ref_distance: 1.0,
+        max_distance: 500.0,
+        rolloff: 1.0,
+    };
+
+    // Place 400 audible looping sources along a 20x20 grid centered at origin.
+    let mut sources: Vec<(VoiceId, [f32; 3])> = Vec::with_capacity(TOTAL_SOURCES);
+    for i in 0..TOTAL_SOURCES {
+        let gx = (i % 20) as f32 - 9.5;
+        let gz = (i / 20) as f32 - 9.5;
+        let pos = [gx * 2.5, 0.0, gz * 2.5];
+        let vid = engine.alloc_voice_id();
+        let mut p = PlayParams::new(vid);
+        p.priority = VoicePriority(128);
+        p.loop_region = LoopRegion::new(0, 2_400);
+        p.virtualize = Some(VirtualizeMode::PlayWhenSilent);
+        p.spatial = Some(Source3D {
+            position: pos,
+            distance_model: dist_model,
+            ..Source3D::default()
+        });
+        engine
+            .play_memory_with_params(Arc::clone(&clip), p)
+            .unwrap();
+        sources.push((vid, pos));
+    }
+
+    // Track which voices are currently real via the event stream.
+    let mut real_set = std::collections::BTreeSet::<VoiceId>::new();
+    for &(vid, _) in &sources {
+        real_set.insert(vid);
+    }
+
+    let mut all_samples: Vec<f32> = Vec::new();
+    let mut max_swaps_in_block = 0usize;
+
+    // Initial block to start all 400 voices (128 real, 272 virtual).
+    all_samples.extend(engine.render_frames(256).unwrap());
+    for ev in engine.poll_events() {
+        match ev {
+            AudioEvent::VoiceVirtualized { voice_id, .. } => {
+                real_set.remove(&voice_id);
+            }
+            AudioEvent::VoiceRealized { voice_id, .. } => {
+                real_set.insert(voice_id);
+            }
+            _ => {}
+        }
+    }
+
+    // Move the listener every single 256-frame block for 48 blocks, then hold at final position
+    // for 32 blocks so bounded swaps settle cleanly to the loudest 128.
+    let mut final_listener_pos = [0.0_f32; 3];
+    for step in 0..80usize {
+        let listener_pos = if step < 48 {
+            let t = step as f32 * 0.25;
+            [t.cos() * 14.0, 0.0, t.sin() * 14.0]
+        } else {
+            final_listener_pos
+        };
+        final_listener_pos = listener_pos;
+        if step < 48 {
+            engine
+                .set_listener(Listener {
+                    position: listener_pos,
+                    ..Listener::default()
+                })
+                .unwrap();
+        }
+        let block = engine.render_frames(256).unwrap();
+        all_samples.extend_from_slice(&block);
+
+        let mut swaps_this_block = 0usize;
+        for ev in engine.poll_events() {
+            match ev {
+                AudioEvent::VoiceVirtualized { voice_id, .. } => {
+                    real_set.remove(&voice_id);
+                }
+                AudioEvent::VoiceRealized { voice_id, .. } => {
+                    real_set.insert(voice_id);
+                    swaps_this_block += 1;
+                }
+                _ => {}
+            }
+        }
+        max_swaps_in_block = max_swaps_in_block.max(swaps_this_block);
+        assert!(
+            swaps_this_block <= SWAP_CAP,
+            "block {step}: swaps_this_block={swaps_this_block} exceeded cap {SWAP_CAP}"
+        );
+    }
+
+    // Check output click bound across the entire moving + settling timeline.
+    let frames = all_samples.len() / 2;
+    let mut max_delta = 0.0_f32;
+    for f in 1..frames {
+        let dl = (all_samples[f * 2] - all_samples[(f - 1) * 2]).abs();
+        let dr = (all_samples[f * 2 + 1] - all_samples[(f - 1) * 2 + 1]).abs();
+        max_delta = max_delta.max(dl).max(dr);
+    }
+    assert!(
+        max_delta < CLICK_LIMIT,
+        "400-source moving listener clicked: max_delta={max_delta:.5} >= {CLICK_LIMIT} (max_swaps={max_swaps_in_block})"
+    );
+
+    // Verify settled real set matches the loudest 128 within SWAP_MARGIN.
+    assert_eq!(real_set.len(), 128);
+    assert_eq!(
+        engine.offline_mixer_mut().unwrap().active_voice_count(),
+        128
+    );
+    assert_eq!(
+        engine.offline_mixer_mut().unwrap().virtual_voice_count(),
+        TOTAL_SOURCES - 128
+    );
+
+    let aud_for = |pos: [f32; 3]| -> f32 {
+        let dx = pos[0] - final_listener_pos[0];
+        let dy = pos[1] - final_listener_pos[1];
+        let dz = pos[2] - final_listener_pos[2];
+        let d = (dx * dx + dy * dy + dz * dz).sqrt();
+        dist_model.attenuation(d)
+    };
+    let min_real_aud = sources
+        .iter()
+        .filter(|(vid, _)| real_set.contains(vid))
+        .map(|(_, pos)| aud_for(*pos))
+        .fold(f32::INFINITY, f32::min);
+    let max_virt_aud = sources
+        .iter()
+        .filter(|(vid, _)| !real_set.contains(vid))
+        .map(|(_, pos)| aud_for(*pos))
+        .fold(0.0_f32, f32::max);
+    assert!(
+        max_virt_aud <= min_real_aud * SWAP_MARGIN + 1e-4,
+        "real set did not settle to loudest 128 within margin {SWAP_MARGIN}: min_real={min_real_aud:.5}, max_virt={max_virt_aud:.5}"
+    );
+}
+
+#[test]
+fn stopping_voices_do_not_block_concurrency_group_limits() {
+    let clip = make_sine_mono(440.0, 24_000, 0.25);
+    let mut engine = AudioEngine::new_offline(offline_config(SpeakerLayout::Stereo));
+
+    // 1. RejectNew with max_instances = 1: a 5 s fading-out voice must NOT block a new voice.
+    let g_reject = ConcurrencyGroupId(20);
+    engine
+        .set_concurrency_group(
+            g_reject,
+            ConcurrencyGroupConfig::new(1, ConcurrencyRule::RejectNew),
+        )
+        .unwrap();
+    let v1 = engine.alloc_voice_id();
+    let mut p1 = PlayParams::new(v1);
+    p1.concurrency_group = Some(g_reject);
+    engine
+        .play_memory_with_params(Arc::clone(&clip), p1)
+        .unwrap();
+    let _ = engine.render_frames(128).unwrap();
+
+    // Begin 5-second fade-out on v1.
+    engine.stop_voice(v1, Some(240_000)).unwrap();
+    let _ = engine.render_frames(128).unwrap();
+    let _ = engine.poll_events();
+
+    // New voice v2 in the same RejectNew(1) group must succeed immediately!
+    let v2 = engine.alloc_voice_id();
+    let mut p2 = PlayParams::new(v2);
+    p2.concurrency_group = Some(g_reject);
+    engine
+        .play_memory_with_params(Arc::clone(&clip), p2)
+        .unwrap();
+    let _ = engine.render_frames(128).unwrap();
+    let evs = engine.poll_events();
+    assert!(
+        !evs.iter()
+            .any(|e| matches!(e, AudioEvent::VoiceRejected { voice_id, .. } if *voice_id == v2)),
+        "Stopping voice erroneously blocked RejectNew concurrency group: events={evs:?}"
+    );
+
+    // 2. StopOldest with max_instances = 2: an already-Stopping oldest voice must NOT be picked.
+    let g_oldest = ConcurrencyGroupId(21);
+    engine
+        .set_concurrency_group(
+            g_oldest,
+            ConcurrencyGroupConfig::new(2, ConcurrencyRule::StopOldest),
+        )
+        .unwrap();
+    let a = engine.alloc_voice_id();
+    let mut pa = PlayParams::new(a);
+    pa.concurrency_group = Some(g_oldest);
+    engine
+        .play_memory_with_params(Arc::clone(&clip), pa)
+        .unwrap();
+    let _ = engine.render_frames(64).unwrap();
+
+    let b = engine.alloc_voice_id();
+    let mut pb = PlayParams::new(b);
+    pb.concurrency_group = Some(g_oldest);
+    engine
+        .play_memory_with_params(Arc::clone(&clip), pb)
+        .unwrap();
+    let _ = engine.render_frames(64).unwrap();
+
+    // Start long fade on `a` (oldest); active count in g_oldest is now 1 (`b`).
+    engine.stop_voice(a, Some(240_000)).unwrap();
+    let _ = engine.render_frames(64).unwrap();
+    let _ = engine.poll_events();
+
+    // Playing `c` brings active count to 2 (`b`, `c`) without stealing anything.
+    let c = engine.alloc_voice_id();
+    let mut pc = PlayParams::new(c);
+    pc.concurrency_group = Some(g_oldest);
+    engine
+        .play_memory_with_params(Arc::clone(&clip), pc)
+        .unwrap();
+    let _ = engine.render_frames(64).unwrap();
+    let ev_c = engine.poll_events();
+    assert!(
+        !ev_c
+            .iter()
+            .any(|e| matches!(e, AudioEvent::VoiceStolen { .. })),
+        "playing c should not steal when only 1 non-stopping voice existed: {ev_c:?}"
+    );
+
+    // Playing `d` exceeds active count 2 -> must steal `b` (oldest active), NOT `a` (already stopping).
+    let d = engine.alloc_voice_id();
+    let mut pd = PlayParams::new(d);
+    pd.concurrency_group = Some(g_oldest);
+    engine.play_memory_with_params(clip, pd).unwrap();
+    let _ = engine.render_frames(64).unwrap();
+    let ev_d = engine.poll_events();
+    assert!(
+        ev_d.iter().any(|e| matches!(
+            e,
+            AudioEvent::VoiceStolen {
+                voice_id,
+                by_voice_id,
+                ..
+            } if *voice_id == b && *by_voice_id == d
+        )),
+        "expected StopOldest to evict oldest active voice {b:?}, not Stopping voice {a:?}: events={ev_d:?}"
     );
 }

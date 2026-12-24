@@ -13,8 +13,8 @@ use std::time::Instant;
 
 use game_audio::{
     AudioEngine, AudioLimits, BusId, DistanceModel, DuckingConfig, EngineConfig, LimiterConfig,
-    LoopRegion, MixerConfig, PlayParams, ReverbParams, SoundData, Source3D, SpeakerLayout,
-    VirtualizeMode, VoicePriority,
+    Listener, LoopRegion, MixerConfig, PlayParams, ReverbParams, SoundData, Source3D,
+    SpeakerLayout, VirtualizeMode, VoicePriority,
 };
 
 const SAMPLE_RATE: u32 = 48_000;
@@ -23,7 +23,13 @@ const VOICE_COUNT: usize = 128;
 const WARMUP_BLOCKS: usize = 64;
 const MEASURED_BLOCKS: usize = 512;
 
-fn run_case(label: &str, pitched: bool, force_scalar: bool, virtual_extra: usize) {
+fn run_case(
+    label: &str,
+    pitched: bool,
+    force_scalar: bool,
+    virtual_extra: usize,
+    all_audible_moving: bool,
+) {
     let clip = SoundData::from_interleaved_f32(
         (0..4_800)
             .map(|i| 0.05 * (TAU * 330.0 * (i as f32) / (SAMPLE_RATE as f32)).sin())
@@ -75,7 +81,13 @@ fn run_case(label: &str, pitched: bool, force_scalar: bool, virtual_extra: usize
         p.spatial = Some(Source3D {
             position: [angle.cos() * 6.0, 0.0, angle.sin() * 6.0],
             velocity: if pitched { [4.0, 0.0, 0.0] } else { [0.0; 3] },
-            distance_model: if virtual_extra > 0 {
+            distance_model: if all_audible_moving {
+                DistanceModel::Inverse {
+                    ref_distance: 1.0,
+                    max_distance: 500.0,
+                    rolloff: 1.0,
+                }
+            } else if virtual_extra > 0 {
                 DistanceModel::Linear {
                     ref_distance: 1.0,
                     max_distance: 25.0,
@@ -90,22 +102,39 @@ fn run_case(label: &str, pitched: bool, force_scalar: bool, virtual_extra: usize
             .expect("queue audible voice");
     }
 
-    // Queue out-of-range looping 3D sources that live in the virtual voice pool.
+    // Queue extra looping 3D sources (either out-of-range virtual or all-audible competing).
     for i in 0..virtual_extra {
         let vid = engine.alloc_voice_id();
         let mut p = PlayParams::new(vid);
         p.bus = BusId::Effects;
-        p.priority = VoicePriority(64);
+        p.priority = if all_audible_moving {
+            VoicePriority(128)
+        } else {
+            VoicePriority(64)
+        };
         p.gain = 0.08;
         p.pitch = 0.80 + ((i % 11) as f32) * 0.04;
         p.loop_region = LoopRegion::new(0, 4_800);
         p.virtualize = Some(VirtualizeMode::PlayWhenSilent);
         let angle = TAU * (i as f32) / (virtual_extra as f32);
+        let radius = if all_audible_moving {
+            10.0 + ((i % 20) as f32) * 2.0
+        } else {
+            60.0
+        };
         p.spatial = Some(Source3D {
-            position: [angle.cos() * 60.0, 0.0, angle.sin() * 60.0],
-            distance_model: DistanceModel::Linear {
-                ref_distance: 1.0,
-                max_distance: 25.0,
+            position: [angle.cos() * radius, 0.0, angle.sin() * radius],
+            distance_model: if all_audible_moving {
+                DistanceModel::Inverse {
+                    ref_distance: 1.0,
+                    max_distance: 500.0,
+                    rolloff: 1.0,
+                }
+            } else {
+                DistanceModel::Linear {
+                    ref_distance: 1.0,
+                    max_distance: 25.0,
+                }
             },
             ..Source3D::default()
         });
@@ -115,8 +144,18 @@ fn run_case(label: &str, pitched: bool, force_scalar: bool, virtual_extra: usize
     }
 
     let mut out = vec![0.0_f32; BLOCK_FRAMES * 2];
-    for _ in 0..WARMUP_BLOCKS {
+    for step in 0..WARMUP_BLOCKS {
+        if all_audible_moving {
+            let t = step as f32 * 0.05;
+            engine
+                .set_listener(Listener {
+                    position: [t.cos() * 15.0, 0.0, t.sin() * 15.0],
+                    ..Listener::default()
+                })
+                .expect("warmup listener");
+        }
         engine.render_block(&mut out).expect("warmup block");
+        let _ = engine.poll_events();
     }
 
     let (real_n, virt_n, simd) = {
@@ -135,12 +174,24 @@ fn run_case(label: &str, pitched: bool, force_scalar: bool, virtual_extra: usize
 
     let mut times_us = Vec::with_capacity(MEASURED_BLOCKS);
     let mut checksum = 0.0_f64;
-    for _ in 0..MEASURED_BLOCKS {
+    for step in 0..MEASURED_BLOCKS {
+        if all_audible_moving {
+            let t = (WARMUP_BLOCKS + step) as f32 * 0.05;
+            engine
+                .set_listener(Listener {
+                    position: [t.cos() * 15.0, 0.0, t.sin() * 15.0],
+                    ..Listener::default()
+                })
+                .expect("bench listener");
+        }
         let t0 = Instant::now();
         engine.render_block(&mut out).expect("bench block");
         let elapsed_us = t0.elapsed().as_secs_f64() * 1e6;
         times_us.push(elapsed_us);
         checksum += f64::from(out[0]) + f64::from(out[out.len() - 1]);
+        if all_audible_moving {
+            let _ = engine.poll_events();
+        }
     }
 
     times_us.sort_by(|a, b| a.total_cmp(b));
@@ -163,23 +214,34 @@ fn main() {
         true,
         false,
         0,
+        false,
     );
     run_case(
         "3D pitched (FORCED SCALAR) + reverb + duck + limiter",
         true,
         true,
         0,
+        false,
     );
     run_case(
         "1000 looping 3D (128 audible + 872 virtual) + reverb + duck + limiter",
         true,
         false,
         872,
+        false,
+    );
+    run_case(
+        "1000 ALL-AUDIBLE looping 3D + moving listener every block",
+        true,
+        false,
+        872,
+        true,
     );
     run_case(
         "3D 1:1 passthrough + reverb + duck + limiter",
         false,
         false,
         0,
+        false,
     );
 }

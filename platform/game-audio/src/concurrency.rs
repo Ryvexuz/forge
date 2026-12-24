@@ -36,6 +36,14 @@ pub enum ConcurrencyRule {
 }
 
 /// Configuration for one concurrency group.
+///
+/// # Stopping voices policy
+/// Voices that have already begun stopping (`StopVoice` / `StopAll` fade-out) do **not** count
+/// toward `max_instances` and are **not** selected as concurrency eviction victims: a long
+/// fade-out will never block a new sound under [`ConcurrencyRule::RejectNew`], nor cause
+/// [`ConcurrencyRule::StopOldest`] to pick a voice that is already leaving. Total simultaneous
+/// fading voices remain bounded by [`crate::MixerConfig::max_voices`], and real-voice stealing
+/// still reclaims stopping voices first when all real slots are full.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ConcurrencyGroupConfig {
     /// Maximum simultaneous voices allowed in this group (`0` rejects all plays).
