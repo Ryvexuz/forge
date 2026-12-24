@@ -3,10 +3,11 @@
 
 use std::collections::BTreeMap;
 use std::fs::File;
+mod game_inventory;
 pub mod recovery;
 pub(crate) mod storage;
 use std::io::{BufWriter, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use crate::material_graph::{active_library_dir, open_graph, open_graph_in_dir};
 use crate::studio_shell::AudioMasterFx;
@@ -1287,8 +1288,10 @@ impl LatencyCsvLogger {
     }
 }
 
-pub const GAME_PKG_HEADER: &str = "BSGAMEPKG 1";
-pub const EXPORT_MANIFEST_SCHEMA_VERSION: u64 = 1;
+pub use game_inventory::{
+    EXPORT_MANIFEST_SCHEMA_VERSION, GAME_EXE_PACKAGE_NAME, GAME_PKG_HEADER, LAUNCHER_SCRIPT_NAME,
+    STUDIO_EXE_NAME, verify_portable_game_package,
+};
 
 pub fn fnv1a64(bytes: &[u8]) -> u64 {
     asset_db::fnv1a_64(bytes)
@@ -1299,258 +1302,6 @@ pub use foundation::json::{JsonValue, parse_json};
 pub fn json_escape(s: &str) -> String {
     foundation::json::to_json_compact(&JsonValue::String(s.to_owned()))
         .expect("JSON string serialization")
-}
-
-fn validate_pkg_rel_path(rel: &str) -> Result<PathBuf, String> {
-    if rel.is_empty()
-        || rel.starts_with('/')
-        || rel.starts_with('\\')
-        || rel.contains('\\')
-        || rel.contains(':')
-        || rel
-            .split('/')
-            .any(|seg| seg.is_empty() || seg == "." || seg == "..")
-    {
-        return Err(format!("unsafe relative path in manifest: '{rel}'"));
-    }
-    let mut target = PathBuf::new();
-    for seg in rel.split('/') {
-        target.push(seg);
-    }
-    Ok(target)
-}
-
-#[cfg(windows)]
-pub const GAME_EXE_PACKAGE_NAME: &str = "broadsword-game.exe";
-#[cfg(not(windows))]
-pub const GAME_EXE_PACKAGE_NAME: &str = "broadsword-game";
-
-#[cfg(windows)]
-pub const STUDIO_EXE_NAME: &str = "broadsword-studio.exe";
-#[cfg(not(windows))]
-pub const STUDIO_EXE_NAME: &str = "broadsword-studio";
-
-#[cfg(windows)]
-pub const LAUNCHER_SCRIPT_NAME: &str = "launch_playtest.bat";
-#[cfg(not(windows))]
-pub const LAUNCHER_SCRIPT_NAME: &str = "launch_playtest.sh";
-
-/// Verifies a self-contained portable game package created by `export_portable_game_package`
-/// (`PACKAGE_MANIFEST.txt` header `BSGAMEPKG 1`, exact byte lengths, `fnv1a64` hashes, relative paths,
-/// relocatable launcher script, and `export_manifest.json` SHA-256 inventory).
-pub fn verify_portable_game_package(pkg_dir: &Path) -> Result<usize, String> {
-    let manifest_path = pkg_dir.join("PACKAGE_MANIFEST.txt");
-    let manifest_txt = std::fs::read_to_string(&manifest_path)
-        .map_err(|e| format!("failed to read {}: {e}", manifest_path.display()))?;
-    let mut lines = manifest_txt
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty());
-    let Some(header) = lines.next() else {
-        return Err("empty PACKAGE_MANIFEST.txt".to_string());
-    };
-    if header != GAME_PKG_HEADER {
-        return Err(format!(
-            "invalid package manifest header '{header}' (expected '{GAME_PKG_HEADER}')"
-        ));
-    }
-
-    let mut verified_count = 0usize;
-    for line in lines {
-        let parts: Vec<&str> = line.split('|').collect();
-        if parts.len() != 3 {
-            return Err(format!("malformed package manifest entry '{line}'"));
-        }
-        let rel = parts[0];
-        let rel_pb = validate_pkg_rel_path(rel)?;
-        let expected_size: usize = parts[1]
-            .parse()
-            .map_err(|_| format!("bad size '{}' for '{rel}'", parts[1]))?;
-        let expected_hash = parts[2];
-
-        let target = pkg_dir.join(rel_pb);
-        let bytes = std::fs::read(&target)
-            .map_err(|e| format!("missing package file '{}': {e}", target.display()))?;
-        if bytes.len() != expected_size {
-            return Err(format!(
-                "size mismatch for '{rel}': expected {expected_size}, got {}",
-                bytes.len()
-            ));
-        }
-        let got_hash = format!("{:016x}", fnv1a64(&bytes));
-        if got_hash != expected_hash {
-            return Err(format!(
-                "checksum mismatch for '{rel}': expected {expected_hash}, got {got_hash}"
-            ));
-        }
-        verified_count += 1;
-    }
-
-    if verified_count < 5 {
-        return Err(format!(
-            "incomplete portable game package: only {verified_count} verified files (expected >= 5)"
-        ));
-    }
-
-    #[cfg(windows)]
-    {
-        let bat_path = pkg_dir.join(LAUNCHER_SCRIPT_NAME);
-        let bat = std::fs::read_to_string(&bat_path)
-            .map_err(|e| format!("missing launcher script {}: {e}", bat_path.display()))?;
-        if !bat.contains("%~dp0") {
-            return Err("launch_playtest.bat must use relocatable %~dp0 paths".to_string());
-        }
-        if !bat.contains(GAME_EXE_PACKAGE_NAME) || bat.contains(STUDIO_EXE_NAME) {
-            return Err(
-                "launch_playtest.bat must launch broadsword-game.exe (not broadsword-studio.exe)"
-                    .to_string(),
-            );
-        }
-        let has_drive_path = bat
-            .as_bytes()
-            .windows(2)
-            .any(|w| w[0].is_ascii_alphabetic() && w[1] == b':');
-        if has_drive_path {
-            return Err("launch_playtest.bat must not contain hardcoded drive letters".to_string());
-        }
-    }
-    #[cfg(not(windows))]
-    {
-        let sh_path = pkg_dir.join(LAUNCHER_SCRIPT_NAME);
-        let sh = std::fs::read_to_string(&sh_path)
-            .map_err(|e| format!("missing launcher script {}: {e}", sh_path.display()))?;
-        if !sh.starts_with("#!/bin/sh\n") || !sh.contains("dirname") {
-            return Err(
-                "launch_playtest.sh must be a POSIX shell script using relocatable dirname paths"
-                    .to_string(),
-            );
-        }
-        if !sh.contains(GAME_EXE_PACKAGE_NAME) || sh.contains("broadsword-studio") {
-            return Err(
-                "launch_playtest.sh must launch broadsword-game (not broadsword-studio)"
-                    .to_string(),
-            );
-        }
-        if sh.contains("/home/")
-            || sh.contains("/tmp/")
-            || sh
-                .as_bytes()
-                .windows(2)
-                .any(|w| w[0].is_ascii_alphabetic() && w[1] == b':')
-        {
-            return Err("launch_playtest.sh must not contain hardcoded host paths".to_string());
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mode = std::fs::metadata(&sh_path)
-                .map_err(|e| format!("failed to stat {}: {e}", sh_path.display()))?
-                .permissions()
-                .mode();
-            if mode & 0o111 == 0 {
-                return Err(format!(
-                    "launcher script {} must have execute permission",
-                    sh_path.display()
-                ));
-            }
-        }
-    }
-    if pkg_dir.join("broadsword-studio.exe").exists() || pkg_dir.join("broadsword-studio").exists()
-    {
-        return Err(format!(
-            "portable game package must not bundle {STUDIO_EXE_NAME}"
-        ));
-    }
-
-    let json_path = pkg_dir.join("export_manifest.json");
-    let json_txt = std::fs::read_to_string(&json_path)
-        .map_err(|e| format!("missing {}: {e}", json_path.display()))?;
-    let json = parse_json(&json_txt).map_err(|e| format!("invalid export_manifest.json: {e}"))?;
-    let schema = json
-        .get("schema_version")
-        .and_then(JsonValue::as_u64)
-        .ok_or("export_manifest.json missing integer schema_version")?;
-    if schema != EXPORT_MANIFEST_SCHEMA_VERSION {
-        return Err(format!(
-            "unsupported export_manifest.json schema_version {schema}"
-        ));
-    }
-    let exe_obj = json
-        .get("executable")
-        .ok_or("export_manifest.json missing executable object")?;
-    if exe_obj.get("present").and_then(JsonValue::as_bool) != Some(true) {
-        return Err("export_manifest.json executable.present must be true".to_string());
-    }
-    if exe_obj.get("package_path").and_then(JsonValue::as_str) != Some(GAME_EXE_PACKAGE_NAME) {
-        return Err(format!(
-            "export_manifest.json executable.package_path must be {GAME_EXE_PACKAGE_NAME}"
-        ));
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let exe_path = pkg_dir.join(GAME_EXE_PACKAGE_NAME);
-        let mode = std::fs::metadata(&exe_path)
-            .map_err(|e| format!("missing packaged executable {}: {e}", exe_path.display()))?
-            .permissions()
-            .mode();
-        if mode & 0o111 == 0 {
-            return Err(format!(
-                "packaged executable {} must have execute permission",
-                exe_path.display()
-            ));
-        }
-    }
-    let is_authored = json
-        .get("is_authored_scene")
-        .and_then(JsonValue::as_bool)
-        .ok_or("export_manifest.json missing boolean is_authored_scene")?;
-    let is_demo = json
-        .get("is_demo_fallback")
-        .and_then(JsonValue::as_bool)
-        .ok_or("export_manifest.json missing boolean is_demo_fallback")?;
-    if is_authored == is_demo {
-        return Err("export_manifest.json is_authored_scene must be !is_demo_fallback".to_string());
-    }
-    let assets = json
-        .get("assets")
-        .and_then(JsonValue::as_array)
-        .ok_or("export_manifest.json missing assets array")?;
-    if assets.len() < 5 {
-        return Err("export_manifest.json assets inventory incomplete".to_string());
-    }
-    for entry in assets {
-        let rel = entry
-            .get("path")
-            .and_then(JsonValue::as_str)
-            .ok_or("export_manifest.json asset missing path")?;
-        let expected_sha = entry
-            .get("sha256")
-            .and_then(JsonValue::as_str)
-            .ok_or("export_manifest.json asset missing sha256")?;
-        let expected_size = entry
-            .get("size_bytes")
-            .and_then(JsonValue::as_u64)
-            .ok_or("export_manifest.json asset missing size_bytes")?
-            as usize;
-        let rel_pb = validate_pkg_rel_path(rel)?;
-        let bytes = std::fs::read(pkg_dir.join(rel_pb))
-            .map_err(|e| format!("missing manifest asset '{rel}': {e}"))?;
-        if bytes.len() != expected_size {
-            return Err(format!(
-                "export_manifest.json size mismatch for '{rel}': expected {expected_size}, got {}",
-                bytes.len()
-            ));
-        }
-        let actual_sha = asset_db::sha256_hex(&bytes);
-        if actual_sha != expected_sha {
-            return Err(format!(
-                "export_manifest.json sha256 mismatch for '{rel}': expected {expected_sha}, got {actual_sha}"
-            ));
-        }
-    }
-
-    Ok(verified_count)
 }
 
 use crate::pen_input::PaintedSample;
