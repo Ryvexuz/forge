@@ -120,11 +120,11 @@ impl DesktopStudioApp {
 
     pub(super) fn ui_media_toggle_play(&mut self) {
         self.workspace.interactive.media.toggle_play();
-        self.mode_status = if self.workspace.interactive.media.playing {
+        self.media_source_status(if self.workspace.interactive.media.playing {
             "media playing".to_string()
         } else {
             "media paused".to_string()
-        };
+        });
     }
 
     pub(super) fn ui_media_next_clip(&mut self) {
@@ -136,7 +136,7 @@ impl DesktopStudioApp {
             .clips
             .get(self.workspace.interactive.media.selected_clip_idx)
         {
-            self.mode_status = format!("clip: {}", c.name);
+            self.media_source_status(format!("clip: {}", c.name));
         }
     }
 
@@ -149,19 +149,19 @@ impl DesktopStudioApp {
             .clips
             .get(self.workspace.interactive.media.selected_clip_idx)
         {
-            self.mode_status = format!("trim {} -> {:.1}s", c.name, c.duration_sec);
+            self.media_source_status(format!("trim {} -> {:.1}s", c.name, c.duration_sec));
         }
         Ok(())
     }
 
     pub(super) fn ui_media_split_clip(&mut self) -> Result<(), String> {
         if self.split_media_clip()? {
-            self.mode_status = format!(
+            self.media_source_status(format!(
                 "split -> {} clips",
                 self.workspace.interactive.media.clips.len()
-            );
+            ));
         } else {
-            self.mode_status = "clip too short to split".to_string();
+            self.media_source_status("clip too short to split".into());
         }
         Ok(())
     }
@@ -175,7 +175,7 @@ impl DesktopStudioApp {
             .clips
             .get(self.workspace.interactive.media.selected_clip_idx)
         {
-            self.mode_status = format!("gain {:+.1} dB", c.gain_db);
+            self.media_source_status(format!("gain {:+.1} dB", c.gain_db));
         }
         Ok(())
     }
@@ -184,9 +184,9 @@ impl DesktopStudioApp {
         let len = self.workspace.interactive.media.timeline_len_sec;
         self.workspace.interactive.media.scrub_to(norm * len);
         self.sync_timeline_playhead_from_media();
-        self.mode_status = format!(
+        self.media_source_status(format!(
             "playhead {:.2}s",
             self.workspace.interactive.media.playhead_sec
-        );
+        ));
     }
 }
