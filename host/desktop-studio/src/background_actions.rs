@@ -516,16 +516,20 @@ impl State {
         }
     }
 
-    /// Stops the running import and every other action, because the project they
-    /// belong to is being replaced. The frame loop reports them as cancelled.
-    pub(crate) fn cancel_import(&self, notice: &str) {
+    /// Release the old project's queued snapshots immediately, even when all
+    /// workers are busy. The frame loop still owns the cancellation notices.
+    pub(crate) fn retire_session(
+        &self,
+        notice: &str,
+        pool: &crate::background_jobs::BackgroundComputePool,
+    ) {
         if let Some(import) = &self.import {
             import.owner.retire(notice);
-            import.job.cancel();
+            import.job.cancel_in_pool(pool);
         }
         for active in &self.actions {
             active.owner.retire(notice);
-            active.job.cancel();
+            active.job.cancel_in_pool(pool);
         }
     }
 }
