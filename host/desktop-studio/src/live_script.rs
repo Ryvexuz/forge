@@ -426,10 +426,9 @@ impl Destination {
         }
     }
 
-    /// Clears `staging` for a run whose worker may still be going. The worker's
-    /// own [`StagedOutput`] clears whatever it writes after this. Doing it here
-    /// too covers Studio exiting before the worker gets that far.
-    pub(crate) fn clear_abandoned(&self, staging: &Path) {
+    /// Exercise a repeated cleanup after the staging owner has finished.
+    #[cfg(test)]
+    fn clear_abandoned(&self, staging: &Path) {
         let created = lock_created_dirs();
         self.clear_uncommitted(staging);
         for dir in self.folders().iter().filter(|dir| created.contains(*dir)) {
@@ -616,7 +615,8 @@ impl StagedOutput {
         Ok(output)
     }
 
-    pub(crate) fn staging(&self) -> &Path {
+    #[cfg(test)]
+    fn staging(&self) -> &Path {
         &self.staging
     }
 
@@ -656,6 +656,27 @@ impl StagedOutput {
             staged: metadata,
             previous: None,
         });
+        Ok(())
+    }
+
+    /// An unrelated run may have extended the index while this worker ran.
+    /// Only the exact claims this run will change need to match dispatch.
+    pub(crate) fn check_destination(
+        &self,
+        dispatch: &ArtifactIndex,
+        current: &ArtifactIndex,
+    ) -> Result<(), String> {
+        for file in &self.files {
+            let record = &file.record;
+            if dispatch.by_uri(record.uri()) != current.by_uri(record.uri())
+                || dispatch.by_path(record.path()) != current.by_path(record.path())
+            {
+                return Err(format!(
+                    "the destination for {} changed, so the result was discarded",
+                    record.uri()
+                ));
+            }
+        }
         Ok(())
     }
 
@@ -816,18 +837,30 @@ impl StagedOutput {
         errors
     }
 
-    /// Makes the published files permanent.
-    pub(crate) fn keep(mut self) {
+    /// Make the published files permanent. A cleanup failure after adoption
+    /// is a warning, with the actual folder retained for manual recovery.
+    pub(crate) fn keep(mut self) -> Option<String> {
         self.kept = true;
+        let _created = lock_created_dirs();
+        self.destination
+            .check_dirs(&self.staging, None)
+            .and_then(|()| {
+                fs::remove_dir_all(&self.staging).map_err(|e| io_error(&self.staging, &e))
+            })
+            .err()
+            .map(|e| {
+                format!(
+                    "Published, but could not clean {}: {e}",
+                    self.staging.display()
+                )
+            })
     }
 }
 
 impl Drop for StagedOutput {
     fn drop(&mut self) {
         let mut created = lock_created_dirs();
-        if self.kept {
-            let _ = fs::remove_dir_all(&self.staging);
-        } else {
+        if !self.kept {
             // Fallback for unwinding. Do not panic if stderr is unavailable.
             for detail in self.rollback() {
                 use std::io::Write;
@@ -876,7 +909,10 @@ impl DesktopStudioApp {
             return self.artifacts_query();
         }
         let run = self.prepare_live(tokens)?;
-        self.run_live(run)
+        match tokens {
+            ["geo_live_terrain", _, dem] => self.run_live_with_file(run, Some(Path::new(dem))),
+            _ => self.run_live(run),
+        }
     }
 
     fn prepare_live(&self, tokens: &[&str]) -> Result<LiveRun, String> {

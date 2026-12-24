@@ -170,6 +170,6 @@ impl DesktopStudioApp {
             })
             .transpose()?;
         let run = prepare_geo_terrain(self, name, dem_str.as_ref())?;
-        self.run_live(run)
+        self.run_live_with_file(run, dem)
     }
 }

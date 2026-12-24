@@ -476,6 +476,7 @@ impl DesktopStudioApp {
             let clean = !self.document_is_dirty(kind);
             self.clear_document_history(kind, clean);
         }
+        self.retire_session_live_runs();
         self.session_identity = Default::default();
         Ok(())
     }
