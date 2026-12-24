@@ -55,7 +55,7 @@ use parametric_cad::model::{
     SketchSpec,
 };
 use parametric_cad::occt::{FlangedBracketParams, OcctPartSession, build_flanged_bracket_commands};
-use parametric_cad::settings::ParametricConfig;
+use parametric_cad::settings::{ParametricConfig, ParametricError};
 use parametric_cad::transaction::PartSession;
 
 use crate::studio_shell::CadStudioState;
@@ -697,19 +697,28 @@ impl CadWorkspace {
         // An edit that changes nothing must not discard the redo steps.
         if dimension.value_mm != value_mm {
             let solids = self.counts()?.solids;
-            let before = self.save_pcad_string()?;
-            self.edit_dimension(dimension.feature, &dimension.name, value_mm)?;
-            // OCCT accepts a cut that severs the part, but the result is no longer one part.
-            let pieces = self.counts()?.solids;
-            if pieces > solids {
-                let config = self.session.config().clone();
-                *self.session = OcctPartSession::load_from_str(&before, config)
-                    .map_err(|e| format!("CAD part `{}`: restore failed: {e}", self.part_id))?;
-                return Err(format!(
-                    "setting `{key}` to {value_mm} mm would cut CAD part `{}` into {pieces} pieces",
-                    self.part_id
-                ));
-            }
+            let part = &self.part_id;
+            // The kernel still owns its old live shape, caches and redo
+            // branch during this check. A rejected cut needs no reload.
+            self.session.edit_dimension_checked(
+                dimension.feature,
+                &dimension.name,
+                value_mm,
+                |candidate| {
+                    let shape = candidate.final_shape().ok_or_else(|| {
+                        ParametricError::geometry(format!("CAD part `{part}` has no regenerated solid"))
+                    })?;
+                    let pieces = shape.counts()?.solids;
+                    if pieces > solids {
+                        return Err(ParametricError::geometry(format!(
+                            "setting `{key}` to {value_mm} mm would cut CAD part `{part}` into {pieces} pieces"
+                        )));
+                    }
+                    Ok(())
+                },
+            ).map_err(|e| format!(
+                "parametric edit_dimension({:?}, {}) failed: {e}", dimension.feature, dimension.name
+            ))?;
         }
         Ok(dimension.clone())
     }
@@ -2471,6 +2480,50 @@ fn build_brep_boss_flanged_plate_session(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn late_mass_check_can_reject_a_valid_larger_shape_without_losing_redo() {
+        let mut part = CadWorkspace::from_occt_brep_preset(
+            OcctBrepPreset::ChamferedBlock,
+            &CadStudioState::default(),
+        )
+        .unwrap();
+        let d = part
+            .named_dimensions()
+            .into_iter()
+            .find(|d| d.key == "h")
+            .unwrap();
+        part.edit_named_dimension(&d.key, d.value_mm + 10.).unwrap();
+        let accepted = part.mass_properties().unwrap().volume_mm3;
+        part.undo().unwrap();
+        let before = part.mass_properties().unwrap().volume_mm3;
+        let session = part.occt_session();
+        let version = part.state_digest().unwrap();
+        let revisions = session.feature_revisions().clone();
+        let stats = session.last_regen_stats().unwrap().clone();
+        let history = session.history().entries().as_ptr();
+        let error = part
+            .occt_session_mut()
+            .edit_dimension_checked(d.feature, &d.name, d.value_mm + 5., |candidate| {
+                let shape = candidate.final_shape().unwrap();
+                assert!(shape.is_valid()?);
+                assert_eq!(shape.counts()?.solids, 1);
+                if shape.mass_properties()?.volume_mm3 > before {
+                    return Err(ParametricError::geometry("volume increased"));
+                }
+                Ok(())
+            })
+            .unwrap_err();
+        assert!(error.to_string().contains("volume increased"), "{error}");
+        assert_eq!(part.state_digest().unwrap(), version);
+        let session = part.occt_session();
+        assert_eq!(session.last_regen_stats(), Some(&stats));
+        assert_eq!(session.feature_revisions(), &revisions);
+        assert_eq!(session.history().entries().as_ptr(), history);
+        assert_eq!(part.mass_properties().unwrap().volume_mm3, before);
+        part.redo().unwrap();
+        assert_eq!(part.mass_properties().unwrap().volume_mm3, accepted);
+    }
 
     #[test]
     fn legacy_cad_preset_wraps_modulo_three() {

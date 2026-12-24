@@ -47,6 +47,7 @@ impl DesktopStudioApp {
         let part = CadWorkspace::from_occt_brep_preset(preset, &self.workspace.interactive.cad)?;
         let volume_mm3 = part.mass_properties()?.volume_mm3;
         self.set_cad_workspace(part);
+        self.note_cad_part_change(None);
         self.workspace.switch_mode(StudioMode::Cad);
         self.mode_status = format!("CAD new {}: {volume_mm3:.0} mm3", preset.name());
         Ok(())
@@ -62,8 +63,7 @@ impl DesktopStudioApp {
     /// Sets the dimension `key` (see [`CadDimension::key`]) of the open part.
     pub fn edit_cad_part_dimension(&mut self, key: &str, value_mm: f64) -> Result<(), String> {
         let before = self
-            .live_cad_part()?
-            .edit_named_dimension(key, value_mm)?
+            .change_cad_part(true, |part| part.edit_named_dimension(key, value_mm))?
             .value_mm;
         self.mode_status = format!("CAD {key}: {before:.3} -> {value_mm:.3} mm");
         Ok(())
@@ -71,14 +71,14 @@ impl DesktopStudioApp {
 
     /// Reverts the latest edit of the open part.
     pub fn undo_cad_part(&mut self) -> Result<(), String> {
-        self.live_cad_part()?.undo()?;
+        self.change_cad_part(false, CadWorkspace::undo)?;
         self.mode_status = "CAD undo".to_owned();
         Ok(())
     }
 
     /// Applies the latest undone edit of the open part again.
     pub fn redo_cad_part(&mut self) -> Result<(), String> {
-        self.live_cad_part()?.redo()?;
+        self.change_cad_part(false, CadWorkspace::redo)?;
         self.mode_status = "CAD redo".to_owned();
         Ok(())
     }
@@ -88,6 +88,7 @@ impl DesktopStudioApp {
         let part_id = self.active_cad_part().ok_or(NO_PART)?.part_id().to_owned();
         let unsaved = self.dirty_documents().contains(&StudioDoc::Cad);
         self.set_active_cad_part(None);
+        self.note_cad_part_change(None);
         let note = if unsaved { " (unsaved)" } else { "" };
         self.mode_status = format!("CAD closed {part_id}{note}");
         Ok(())
@@ -130,16 +131,31 @@ impl DesktopStudioApp {
         }
     }
 
-    /// The open part, evaluated first if its project was opened without OCCT.
-    fn live_cad_part(&mut self) -> Result<&mut CadWorkspace, String> {
-        let upgraded = match self.active_cad_part().ok_or(NO_PART)? {
-            ActiveCadPart::Live(_) => None,
-            ActiveCadPart::Deferred(part) => Some(part.upgrade_to_live()?),
+    /// Use one commit point for API, command and window edits. Failed or
+    /// unchanged operations keep deferred parts deferred and retain the mesh.
+    fn change_cad_part<T>(
+        &mut self,
+        branches: bool,
+        apply: impl FnOnce(&mut CadWorkspace) -> Result<T, String>,
+    ) -> Result<T, String> {
+        let part = self.cad_part.as_mut().ok_or(NO_PART)?;
+        let cursor = part.history().cursor();
+        let revision = part.revision();
+        let result = match part {
+            ActiveCadPart::Live(workspace) => apply(workspace)?,
+            ActiveCadPart::Deferred(deferred) => {
+                let mut candidate = deferred.upgrade_to_live()?;
+                let result = apply(&mut candidate)?;
+                if candidate.revision() != revision {
+                    *part = ActiveCadPart::live(candidate);
+                }
+                result
+            }
         };
-        if let Some(part) = upgraded {
-            self.set_cad_workspace(part);
+        if part.revision() != revision {
+            self.note_cad_part_change(branches.then_some(cursor));
         }
-        self.cad_workspace_mut().ok_or_else(|| NO_PART.to_owned())
+        Ok(result)
     }
 }
 
@@ -167,6 +183,33 @@ mod step_tests {
     fn deferred(text: &str) -> ActiveCadPart {
         let part = DeferredCadPart::from_pcad_str("restored", None, text, 0.1, 0.3).unwrap();
         ActiveCadPart::deferred(part)
+    }
+
+    #[test]
+    fn rejected_edit_and_exact_noop_keep_the_preview_allocation() {
+        let mut app = DesktopStudioApp::new_cpu_preview();
+        let preset = OcctBrepPreset::ChamferedBlock;
+        app.create_cad_part(preset).unwrap();
+        app.load_occt_brep_cad_to_visbuffer(preset).unwrap();
+        let allocation = |app: &DesktopStudioApp| {
+            let cache = app.cached_occt_cad_vis_mesh.as_ref().unwrap();
+            assert!(!cache.mesh.positions.is_empty());
+            cache.mesh.positions.as_ptr()
+        };
+        let before = allocation(&app);
+        let h = app
+            .cad_part_dimensions()
+            .unwrap()
+            .into_iter()
+            .find(|d| d.key == "h")
+            .unwrap()
+            .value_mm;
+        assert!(app.edit_cad_part_dimension("h", -1.).is_err());
+        assert_eq!(allocation(&app), before);
+        app.edit_cad_part_dimension("h", h).unwrap();
+        assert_eq!(allocation(&app), before);
+        app.edit_cad_part_dimension("h", h + 5.).unwrap();
+        assert!(app.cached_occt_cad_vis_mesh.is_none());
     }
 
     #[test]

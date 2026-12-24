@@ -5,7 +5,6 @@ use crate::{
     DesktopStudioApp,
     background_actions::MeshFormat,
     daw_io::RecordState,
-    document_undo::DocumentKind,
     eda_board_doc::EdaBoardDocument,
     image_import,
     modes_ui::{PATH_BROWSE_BTN, UiRect, draw_button},
@@ -312,8 +311,7 @@ impl DesktopStudioApp {
         self.mode_status = format!("Opened board {}", board.name);
         self.set_eda_board_doc(Some(board));
         self.mark_eda_doc_saved();
-        // The grid board shares this history and may still be unsaved.
-        self.clear_document_history(DocumentKind::Eda, !self.eda_copper_dirty());
+        self.reset_opened_board_history();
         Ok(())
     }
 
