@@ -68,8 +68,10 @@ impl RunnerVisibilityProbe {
             .expect("render blue runner probe");
 
         self.buf_a
-            .chunks_exact(4)
-            .zip(self.buf_b.chunks_exact(4))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(self.buf_b.as_chunks::<4>().0.iter())
             .filter(|(a, b)| a != b)
             .count()
     }
@@ -302,7 +304,11 @@ NODATA_value -9999
     let mut probe = RunnerVisibilityProbe::new();
 
     let n = game.terrain_normal_at(game.player_pos[0], game.player_pos[2]);
-    assert!(n[1] < 0.65, "expected steep terrain ny < 0.65, got {}", n[1]);
+    assert!(
+        n[1] < 0.65,
+        "expected steep terrain ny < 0.65, got {}",
+        n[1]
+    );
     assert_camera_clear_and_valid(&game, "steep spawn");
     assert!(
         probe.visible_runner_pixels(&mut game) > 20,
@@ -363,8 +369,7 @@ fn smooth_camera_recovery_after_hill_occlusion_avoids_snapping() {
     assert_camera_clear_and_valid(&game, "occluded spawn");
 
     let pitch = 0.24_f32;
-    let nominal_dist =
-        ((9.2 * pitch.cos()).powi(2) + (9.2 * pitch.sin() + 1.8).powi(2)).sqrt();
+    let nominal_dist = ((9.2 * pitch.cos()).powi(2) + (9.2 * pitch.sin() + 1.8).powi(2)).sqrt();
     let occluded_dist = dist3(game.cam_eye, camera_target(&game));
     assert!(
         occluded_dist < nominal_dist - 4.0,
