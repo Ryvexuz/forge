@@ -84,6 +84,25 @@ impl DesktopStudioApp {
         status
     }
 
+    /// Late imports and live runs may replace an ordinary Save or F6
+    /// confirmation. Model, mesh and dependency warnings take priority.
+    pub(crate) fn showing_plain_project_save(&self) -> bool {
+        let Some(notice) = self.mode_status.strip_prefix("Saved project ") else {
+            return false;
+        };
+        let Some(path) = self.project_path() else {
+            return false;
+        };
+        let label = file_label(&path);
+        notice == label || notice.strip_suffix(" (F6)") == Some(label.as_str())
+    }
+
+    pub(crate) fn showing_project_save_warning(&self) -> bool {
+        self.mode_status.starts_with("Project save failed: ")
+            || (self.mode_status.starts_with("Saved project ")
+                && !self.showing_plain_project_save())
+    }
+
     /// Save to the current project. Unnamed projects need Save As first.
     pub fn save_project(&mut self) -> Result<PathBuf, String> {
         let path = self

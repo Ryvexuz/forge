@@ -248,7 +248,7 @@ impl DesktopStudioApp {
         }
         let report = DeliveryJob::new(delivery)
             .and_then(|job| {
-                job.deliver(
+                job.with_bound_footage(self.bound_footage()).deliver(
                     timeline.edit(),
                     timeline.source().clone(),
                     &mixdown,
