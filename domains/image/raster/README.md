@@ -28,15 +28,16 @@ structural tests use only `std`. No spilling tiles to disk is implemented.
 
 ## Build and test
 
-Build and test **only through Broadsword**, from its controlling checkout:
+From the Broadsword root, with Forge checked out at `projects/forge` and the
+launcher installed at `build/bin/broadsword`, use Bash:
 
-```text
-build/bin/broadsword.exe build forge --task t-20261122-042017-9
-build/bin/broadsword.exe check forge --task t-20261122-042017-9
-build/bin/broadsword.exe test forge --task t-20261122-042017-9
+```bash
+./build/bin/broadsword run forge -- cargo build --locked -p raster
+./build/bin/broadsword run forge -- cargo check --locked -p raster --all-targets
+./build/bin/broadsword run forge -- cargo test --locked -p raster
 ```
 
-Do not invoke Cargo directly. The workspace root owns workspace membership.
+To use a Broadsword task worktree, add `--task` and your task's ID before `--`.
 
 `cargo_toml_has_no_dependencies` checks the manifest using a deliberately small,
 fail-closed syntax: `[package]` with single-line string metadata and an

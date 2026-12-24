@@ -22,14 +22,16 @@ Conversions, rate validation, interpolation, and playback belong to later briefs
 
 ## Build and test
 
-Use Broadsword only, from the forge workspace context; do not invoke Cargo
-directly:
+From the Broadsword root, with Forge checked out at `projects/forge` and the
+launcher installed at `build/bin/broadsword`, use Bash:
 
-```text
-broadsword build forge --task t-20261122-042017-6
-broadsword check forge --task t-20261122-042017-6
-broadsword test forge --task t-20261122-042017-6
+```bash
+./build/bin/broadsword run forge -- cargo build --locked -p timeline
+./build/bin/broadsword run forge -- cargo check --locked -p timeline --all-targets
+./build/bin/broadsword run forge -- cargo test --locked -p timeline
 ```
+
+To use a Broadsword task worktree, add `--task` and your task's ID before `--`.
 
 The `structure_no_dependencies_and_no_absolute_paths` integration test reads the
 manifest and every Rust, Python, C header, and Markdown source in this crate.

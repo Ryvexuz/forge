@@ -24,17 +24,16 @@ and this skeleton does not either.
 
 ## Build and test
 
-Build, check, and test **only through Broadsword**, from the forge root, using
-the Broadsword executable supplied by the orchestrator:
+From the Broadsword root, with Forge checked out at `projects/forge` and the
+launcher installed at `build/bin/broadsword`, use Bash:
 
-```text
-broadsword build forge --task t-20261122-042017-10
-broadsword check forge --task t-20261122-042017-10
-broadsword test forge --task t-20261122-042017-10
+```bash
+./build/bin/broadsword run forge -- cargo build --locked -p brush-engine
+./build/bin/broadsword run forge -- cargo check --locked -p brush-engine --all-targets
+./build/bin/broadsword run forge -- cargo test --locked -p brush-engine
 ```
 
-Do not invoke Cargo directly. Broadsword owns the build route and shared build
-configuration.
+To use a Broadsword task worktree, add `--task` and your task's ID before `--`.
 
 ## Dependency guard
 

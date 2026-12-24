@@ -23,13 +23,18 @@ skeleton and still needs comparison with that source.
 
 ## Build and test
 
-Build, check, and test **only through Broadsword**, from its managed environment:
+From the Broadsword root, with Forge checked out at `projects/forge` and the
+launcher installed at `build/bin/broadsword`, use Bash:
 
-- `broadsword build forge --task t-20261122-042017-3`
-- `broadsword check forge --task t-20261122-042017-3`
-- `broadsword test forge --task t-20261122-042017-3`
+```bash
+./build/bin/broadsword run forge -- cargo build --locked -p mesh-kernel
+./build/bin/broadsword run forge -- cargo check --locked -p mesh-kernel --all-targets
+./build/bin/broadsword run forge -- cargo test --locked -p mesh-kernel
+```
 
-Do not invoke Cargo directly. No third-party, cross-group, or cross-repository
+To use a Broadsword task worktree, add `--task` and your task's ID before `--`.
+
+No third-party, cross-group, or cross-repository
 dependencies are used, and this crate has no nested workspace.
 
 ## Deterministic fixtures

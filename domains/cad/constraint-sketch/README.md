@@ -21,14 +21,16 @@ remaining data types, algorithms, file contract, and UI are future work.
 
 ## Build and test
 
-Build, check, and test only through Broadsword, never by invoking Cargo directly.
-From the Broadsword checkout, use:
+From the Broadsword root, with Forge checked out at `projects/forge` and the
+launcher installed at `build/bin/broadsword`, use Bash:
 
-```text
-build/bin/broadsword.exe build forge --task t-20261122-042017-7
-build/bin/broadsword.exe check forge --task t-20261122-042017-7
-build/bin/broadsword.exe test forge --task t-20261122-042017-7
+```bash
+./build/bin/broadsword run forge -- cargo build --locked -p constraint-sketch
+./build/bin/broadsword run forge -- cargo check --locked -p constraint-sketch --all-targets
+./build/bin/broadsword run forge -- cargo test --locked -p constraint-sketch
 ```
+
+To use a Broadsword task worktree, add `--task` and your task's ID before `--`.
 
 The `cargo_toml_has_no_dependencies` integration test checks that normal,
 development, and build dependency tables are empty or absent. Its std-only

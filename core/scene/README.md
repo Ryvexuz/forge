@@ -18,14 +18,16 @@ update order belongs in `src/instance.rs`. `docs/FORMAT.md` is only a placeholde
 
 ## Build and test
 
-Build, test, and check only through Broadsword, from the Broadsword command
-environment; do not invoke Cargo directly:
+From the Broadsword root, with Forge checked out at `projects/forge` and the
+launcher installed at `build/bin/broadsword`, use Bash:
 
-```text
-broadsword build forge --task t-20261122-042017-4
-broadsword test forge --task t-20261122-042017-4
-broadsword check forge --task t-20261122-042017-4
+```bash
+./build/bin/broadsword run forge -- cargo build --locked -p scene
+./build/bin/broadsword run forge -- cargo check --locked -p scene --all-targets
+./build/bin/broadsword run forge -- cargo test --locked -p scene
 ```
+
+To use a Broadsword task worktree, add `--task` and your task's ID before `--`.
 
 The structure tests check the skeleton manifest's empty dependency tables and
 scan every Rust source file under `src/` for imports rooted outside `std`,

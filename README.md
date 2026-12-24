@@ -97,7 +97,7 @@ The four layers form an acyclic dependency graph. ADR 0005 is in the separate Br
 
 From this Forge root, `cargo check --locked -p desktop-studio --lib --bins` checks the Studio library and binaries. `cargo test --locked -p foundation` runs one core package's tests.
 
-If you use Broadsword, run the launcher from the **Broadsword root** with Forge checked out at `projects/forge`. The launcher supplies a shared `build/` target and native root. Substitute `build` or `test` for `check` to run those jobs.
+If you use Broadsword, run the launcher from the **Broadsword root** with Forge checked out at `projects/forge`. The launcher supplies a shared `build/` target and native root. Substitute `build` or `test` for `check` to run those jobs. These commands need an already installed launcher at `build/bin`. A Forge checkout does not provide one. The Cargo commands above do not use it.
 
 | Shell | Check Forge | Run a scoped check |
 | --- | --- | --- |

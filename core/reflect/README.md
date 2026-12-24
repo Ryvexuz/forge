@@ -6,11 +6,16 @@ runtime limit enforcement is implemented yet.
 
 ## Build and test
 
-Build and test only through Broadsword, never by invoking Cargo directly.
-For this task, the orchestrator runs:
+From the Broadsword root, with Forge checked out at `projects/forge` and the
+launcher installed at `build/bin/broadsword`, use Bash:
 
-- `build/bin/broadsword.exe check forge --task t-20261122-042017-2`
-- `build/bin/broadsword.exe test forge --task t-20261122-042017-2`
+```bash
+./build/bin/broadsword run forge -- cargo build --locked -p reflect
+./build/bin/broadsword run forge -- cargo check --locked -p reflect --all-targets
+./build/bin/broadsword run forge -- cargo test --locked -p reflect
+```
+
+To use a Broadsword task worktree, add `--task` and your task's ID before `--`.
 
 The crate produces both an `rlib` and a `cdylib`. The cdylib lands in
 Broadsword's configured shared Cargo target directory, under the selected

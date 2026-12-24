@@ -6,7 +6,11 @@ All drawing happens in software, into an in-memory framebuffer. Because of that:
 - **tests can see the output:** they compare rendered frames byte for byte against golden images;
 - **a window is only a viewer:** a small Win32 window (an SDL3 window on Linux) displays the framebuffer.
 
-Build and test it only through Broadsword: `broadsword test render`.
+This crate is the `render` package in the Forge workspace. The separate `render` repository is an archive. The commands in this file run from the Broadsword root, with Forge checked out at `projects/forge` and the launcher installed at `build/bin/broadsword`. To use a Broadsword task worktree, add `--task` and your task's ID before `--`. Build and test with:
+
+```bash
+./build/bin/broadsword run forge -- cargo test --locked -p render
+```
 
 ## What it does
 
@@ -26,8 +30,10 @@ Build and test it only through Broadsword: `broadsword test render`.
 
 ## The viewer (Windows)
 
+The `spin`, `replay` and `car` examples open a window only on Windows. On Linux, pass `--frames N`.
+
 ```
-broadsword run render -- cargo run --offline --release --example spin
+./build/bin/broadsword run forge -- cargo run --locked -p render --release --example spin
 ```
 
 Controls: W/S forward/back, A/D left/right, E/Q up/down, arrow keys turn and look, Esc or the close box quits.
@@ -36,7 +42,7 @@ Keys only count while the window has focus.
 For a headless timing run that opens no window:
 
 ```
-broadsword run render -- cargo run --offline --release --example spin -- --frames 120
+./build/bin/broadsword run forge -- cargo run --locked -p render --release --example spin -- --frames 120
 ```
 
 It renders 120 frames of a 640x480 scene, prints the average frame time and exits 0. `--width` and `--height`
@@ -59,7 +65,7 @@ The renderer and crash-sim are separate projects that meet only through a file: 
   the last frame after the end.
 
 ```
-broadsword run render -- cargo run --offline --release --example replay -- tests/fixtures/trajectory.csv
+./build/bin/broadsword run forge -- cargo run --locked -p render --release --example replay -- domains/render/render/tests/fixtures/trajectory.csv
 ```
 
 Plays in real time from the file's own `t` column. Space pauses, R restarts, the fly keys move the camera,
@@ -80,9 +86,10 @@ manifest is kept as written. It is not compared with the mesh, because a skin om
 vertices.
 
 ```
-broadsword run render -- cargo run --offline --release --example play_dir -- --dir <replay> --out <ppm-dir>
+./build/bin/broadsword run forge -- cargo run --locked -p render --release --example play_dir -- --dir <replay> --out <ppm-dir>
 ```
 
+Relative `<replay>` and `<ppm-dir>` paths start at the Forge root (or the task worktree).
 The camera looks at the origin from `(4, 2, 6)`. Width and height default to 320 by 180. The
 command prints `play_dir: ok frames=<n> dt=<dt> structure=<name> width=<w> height=<h>` and
 writes `frame_000000.ppm` onward only after every listed frame has drawn. This does not change
@@ -108,9 +115,9 @@ on a new platform with a pixel or two different, that is why.
 ## Shaded meshes, one light and shadows (milestone 2)
 
 ```
-broadsword run render -- cargo run --offline --release --example car
-broadsword run render -- cargo run --offline --release --example car -- --frames 120
-broadsword run render -- cargo run --offline --release --example car -- --present 30
+./build/bin/broadsword run forge -- cargo run --locked -p render --release --example car
+./build/bin/broadsword run forge -- cargo run --locked -p render --release --example car -- --frames 120
+./build/bin/broadsword run forge -- cargo run --locked -p render --release --example car -- --present 30
 ```
 
 `examples/car.rs` turns a car on a turntable in a window (fly keys as above). `--frames N` renders headless and
