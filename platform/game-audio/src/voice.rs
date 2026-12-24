@@ -1,14 +1,15 @@
-//! Mixer voice state, priorities, voice stealing policies, marker crossing detection,
-//! and click-free declick tails for stolen voices.
+//! Mixer voice state, priorities, voice stealing policies, virtual voices, marker crossing
+//! detection, and click-free declick tails for stolen voices.
 
 use std::sync::Arc;
 
+use crate::concurrency::ConcurrencyGroupId;
 use crate::decode::{MAX_MARKERS_PER_CLIP, SoundData};
 use crate::effects::{BusId, SmoothBiquad, Smoother};
 use crate::resampler::{LoopRegion, SincTable};
 use crate::spatial::{
     DopplerConfig, Listener, MAX_OUTPUT_CHANNELS, OcclusionResult, Source3D, SpeakerLayout,
-    center_gains, evaluate_spatial,
+    center_gains, compute_doppler_ratio, evaluate_spatial,
 };
 use crate::stream::StreamVoiceSource;
 
@@ -26,7 +27,7 @@ impl Default for VoicePriority {
     }
 }
 
-/// Strategy used when all voice slots are busy and a new voice arrives.
+/// Strategy used when all real voice slots are busy and a new voice arrives.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum StealPolicy {
     /// Steal the lowest-priority voice (`<= new priority`), tie-breaking by lowest audibility.
@@ -34,6 +35,20 @@ pub enum StealPolicy {
     LowestPriorityThenQuietest,
     /// Steal the lowest-priority voice (`<= new priority`), tie-breaking by oldest playback age.
     LowestPriorityThenOldest,
+}
+
+/// Behavior when a sound becomes inaudible (out of range / zero gain) or loses a real voice slot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum VirtualizeMode {
+    /// Never virtualize; the voice plays on a real slot until finished or stolen.
+    #[default]
+    Disabled,
+    /// Move into a virtual voice slot that advances its exact playhead cursor without mixing DSP,
+    /// seamlessly fading back into a real voice slot when audible again.
+    PlayWhenSilent,
+    /// Move into a virtual voice slot while silent, restarting from frame 0 (or `loop_start`)
+    /// when audible again.
+    RestartOnResume,
 }
 
 /// Compact `Copy` marker entry stored inside a voice slot (zero heap allocations on RT thread).
@@ -65,6 +80,11 @@ pub struct PlayParams {
     pub reverb_send: f32,
     /// Fade-in duration in mixer frames (`0` = immediate start from sample 0).
     pub fade_in_frames: u32,
+    /// Optional concurrency group limiting simultaneous instances.
+    pub concurrency_group: Option<ConcurrencyGroupId>,
+    /// Optional virtualization policy (`None` defaults to `PlayWhenSilent` for looping voices
+    /// and `Disabled` for one-shots).
+    pub virtualize: Option<VirtualizeMode>,
     /// Fixed-capacity list of timeline markers to report when crossed.
     pub markers: [MarkerPoint; MAX_MARKERS_PER_CLIP],
     /// Number of valid entries in `markers`.
@@ -87,8 +107,25 @@ impl PlayParams {
             occlusion: OcclusionResult::unobstructed(),
             reverb_send: 0.0,
             fade_in_frames: 0,
+            concurrency_group: None,
+            virtualize: None,
             markers: [MarkerPoint::default(); MAX_MARKERS_PER_CLIP],
             marker_count: 0,
+        }
+    }
+
+    /// Effective virtualization mode (`PlayWhenSilent` by default for looping sounds).
+    #[must_use]
+    pub const fn effective_virtualize_mode(&self) -> VirtualizeMode {
+        match self.virtualize {
+            Some(m) => m,
+            None => {
+                if self.loop_region.is_some() {
+                    VirtualizeMode::PlayWhenSilent
+                } else {
+                    VirtualizeMode::Disabled
+                }
+            }
         }
     }
 
@@ -105,22 +142,41 @@ impl PlayParams {
     }
 }
 
-/// Active audio sample source held by a [`VoiceSlot`].
+/// Active audio sample source held by a [`VoiceSlot`] or [`VirtualVoiceSlot`].
 pub(crate) enum VoiceSource {
     Empty,
     Memory(Arc<SoundData>),
     Stream(Box<StreamVoiceSource>),
 }
 
-/// Lifecycle state of a voice slot inside the mixer.
+impl VoiceSource {
+    pub fn total_frames(&self) -> usize {
+        match self {
+            Self::Memory(d) => d.frames(),
+            Self::Stream(_) | Self::Empty => 0,
+        }
+    }
+}
+
+/// Lifecycle state of a real voice slot inside the mixer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum VoiceLifecycle {
     Free,
     Active,
     Stopping,
+    /// Fading smoothly to zero before moving into a virtual voice slot.
+    Virtualizing,
     /// Finished playing, waiting to transfer its owned resource into the lock-free retire queue
-    /// (guarantees `dealloc` never runs on the audio thread even if the retire queue is momentarily full).
+    /// (guarantees `dealloc` never runs on the audio thread even if the retire queue is full).
     PendingRetire,
+}
+
+/// Outcome of rendering one real voice slot for a block.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RenderOutcome {
+    Running,
+    Finished,
+    ReadyToVirtualize,
 }
 
 /// Short linear ramp-to-zero tail that prevents step clicks when a voice is stolen mid-wave.
@@ -176,12 +232,283 @@ impl DeclickTail {
     }
 }
 
-/// Single pre-allocated voice slot inside the real-time mixer.
+/// Pre-allocated virtual voice slot tracking playhead position for silent or out-of-range
+/// looping sounds without consuming a real DSP mixing slot.
+pub(crate) struct VirtualVoiceSlot {
+    pub active: bool,
+    pub pending_retire: bool,
+    pub id: VoiceId,
+    pub bus: BusId,
+    pub priority: VoicePriority,
+    pub concurrency_group: Option<ConcurrencyGroupId>,
+    pub virtualize_mode: VirtualizeMode,
+    pub birth_frame: u64,
+    pub start_frame: u64,
+    pub source: VoiceSource,
+    pub source_rate: u32,
+    pub source_channels: u16,
+    pub total_frames: usize,
+    pub cursor: f64,
+    pub has_looped: bool,
+    pub loop_region: Option<LoopRegion>,
+    pub user_gain: f32,
+    pub user_pitch: f32,
+    pub spatial: Option<Source3D>,
+    pub occlusion: OcclusionResult,
+    pub reverb_send: f32,
+    pub audibility: f32,
+    pub doppler_ratio: f32,
+    pub markers: [MarkerPoint; MAX_MARKERS_PER_CLIP],
+    pub marker_count: usize,
+    pub sample_rate: f64,
+}
+
+impl VirtualVoiceSlot {
+    pub fn empty(sample_rate: u32) -> Self {
+        Self {
+            active: false,
+            pending_retire: false,
+            id: VoiceId(0),
+            bus: BusId::Effects,
+            priority: VoicePriority(0),
+            concurrency_group: None,
+            virtualize_mode: VirtualizeMode::Disabled,
+            birth_frame: 0,
+            start_frame: 0,
+            source: VoiceSource::Empty,
+            source_rate: sample_rate.max(1),
+            source_channels: 1,
+            total_frames: 0,
+            cursor: 0.0,
+            has_looped: false,
+            loop_region: None,
+            user_gain: 0.0,
+            user_pitch: 1.0,
+            spatial: None,
+            occlusion: OcclusionResult::unobstructed(),
+            reverb_send: 0.0,
+            audibility: 0.0,
+            doppler_ratio: 1.0,
+            markers: [MarkerPoint::default(); MAX_MARKERS_PER_CLIP],
+            marker_count: 0,
+            sample_rate: f64::from(sample_rate.max(1)),
+        }
+    }
+
+    pub fn is_free(&self) -> bool {
+        !self.active && !self.pending_retire
+    }
+
+    /// Initializes this virtual slot directly from incoming [`PlayParams`] (e.g. an out-of-range
+    /// looping sound that does not need a real slot yet).
+    #[allow(clippy::too_many_arguments)]
+    pub fn init_from_params(
+        &mut self,
+        params: PlayParams,
+        source: VoiceSource,
+        source_rate: u32,
+        source_channels: u16,
+        now_frame: u64,
+        listener: &Listener,
+        doppler: &DopplerConfig,
+    ) {
+        self.active = true;
+        self.pending_retire = false;
+        self.id = params.voice_id;
+        self.bus = params.bus;
+        self.priority = params.priority;
+        self.concurrency_group = params.concurrency_group;
+        self.virtualize_mode = params.effective_virtualize_mode();
+        self.birth_frame = now_frame;
+        self.start_frame = params.start_frame;
+        self.total_frames = source.total_frames();
+        self.source = source;
+        self.source_rate = source_rate.max(1);
+        self.source_channels = source_channels.clamp(1, 8);
+        self.cursor = 0.0;
+        self.has_looped = false;
+        self.loop_region = params.loop_region;
+        self.user_gain = if params.gain.is_finite() {
+            params.gain.clamp(0.0, 8.0)
+        } else {
+            0.0
+        };
+        self.user_pitch = if params.pitch.is_finite() {
+            params.pitch.clamp(0.0625, 16.0)
+        } else {
+            1.0
+        };
+        self.spatial = params.spatial;
+        self.occlusion = params.occlusion;
+        self.reverb_send = if params.reverb_send.is_finite() {
+            params.reverb_send.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        self.markers = params.markers;
+        self.marker_count = params.marker_count.min(MAX_MARKERS_PER_CLIP);
+        self.refresh_audibility(listener, doppler);
+    }
+
+    /// Recomputes audibility and Doppler ratio without computing pan matrices.
+    pub fn refresh_audibility(&mut self, listener: &Listener, doppler: &DopplerConfig) {
+        let occ = self.occlusion.gain_scale.clamp(0.0, 1.0);
+        if let Some(src) = self.spatial {
+            let blend = src.spatial_blend.clamp(0.0, 1.0);
+            if blend <= 1e-6 {
+                self.audibility = self.user_gain * occ;
+                self.doppler_ratio = 1.0;
+                return;
+            }
+            let dx = src.position[0] - listener.position[0];
+            let dy = src.position[1] - listener.position[1];
+            let dz = src.position[2] - listener.position[2];
+            let dist = (dx * dx + dy * dy + dz * dz).sqrt();
+            let dist_atten = src.distance_model.attenuation(dist);
+            if dist_atten <= 1e-7 && blend >= 1.0 - 1e-6 {
+                self.audibility = 0.0;
+                self.doppler_ratio = 1.0;
+                return;
+            }
+            let cone_atten = if dist > 1e-5 {
+                let inv = -1.0 / dist;
+                let dir_to_listener = [dx * inv, dy * inv, dz * inv];
+                let dlen = (src.direction[0] * src.direction[0]
+                    + src.direction[1] * src.direction[1]
+                    + src.direction[2] * src.direction[2])
+                    .sqrt();
+                let sdir = if dlen > 1e-6 {
+                    [
+                        src.direction[0] / dlen,
+                        src.direction[1] / dlen,
+                        src.direction[2] / dlen,
+                    ]
+                } else {
+                    [0.0, 0.0, -1.0]
+                };
+                src.cone.evaluate(sdir, dir_to_listener).0
+            } else {
+                1.0
+            };
+            let raw_atten = dist_atten * cone_atten;
+            let atten = 1.0 + (raw_atten - 1.0) * blend;
+            self.audibility = self.user_gain * atten * occ;
+            let raw_dop = compute_doppler_ratio(
+                listener.position,
+                listener.velocity,
+                src.position,
+                src.velocity,
+                doppler,
+                src.doppler_scale,
+            );
+            self.doppler_ratio = 1.0 + (raw_dop - 1.0) * blend;
+        } else {
+            self.audibility = self.user_gain * occ;
+            self.doppler_ratio = 1.0;
+        }
+    }
+
+    pub fn dist_sq_to(&self, listener_pos: [f32; 3]) -> f32 {
+        match self.spatial {
+            Some(s) => {
+                let dx = s.position[0] - listener_pos[0];
+                let dy = s.position[1] - listener_pos[1];
+                let dz = s.position[2] - listener_pos[2];
+                dx * dx + dy * dy + dz * dz
+            }
+            None => 0.0,
+        }
+    }
+
+    /// Advances the virtual voice playhead by `frames` mixer samples in O(1) time without running
+    /// any resampling, filtering, panning, or reverb DSP.
+    #[inline]
+    pub fn advance_block<F>(&mut self, block_start_frame: u64, frames: usize, mut on_marker: F)
+    where
+        F: FnMut(VoiceId, u32, u64),
+    {
+        if !self.active || self.virtualize_mode != VirtualizeMode::PlayWhenSilent {
+            return;
+        }
+        let block_end = block_start_frame + frames as u64;
+        if self.start_frame >= block_end {
+            return;
+        }
+        let start_offset = self.start_frame.saturating_sub(block_start_frame) as usize;
+        let active_frames = frames - start_offset;
+        if active_frames == 0 {
+            return;
+        }
+
+        let ratio = ((f64::from(self.source_rate) / self.sample_rate)
+            * f64::from(self.user_pitch)
+            * f64::from(self.doppler_ratio))
+        .clamp(0.03125, 16.0);
+        let delta = ratio * (active_frames as f64);
+
+        let Some(lr) = self.loop_region else {
+            self.cursor += delta;
+            return;
+        };
+        let end = if self.total_frames > 0 {
+            (lr.end_frame as usize).min(self.total_frames) as f64
+        } else {
+            lr.end_frame as f64
+        };
+        let start = lr.start_frame as f64;
+        let loop_len = end - start;
+        if loop_len <= 0.0 {
+            self.cursor += delta;
+            return;
+        }
+
+        if self.marker_count == 0 {
+            let next_pos = self.cursor + delta;
+            if next_pos >= end {
+                self.cursor = start + (next_pos - end) % loop_len;
+                self.has_looped = true;
+            } else {
+                self.cursor = next_pos;
+            }
+            return;
+        }
+
+        // Exact sample-stepped marker checking only when markers are actually attached.
+        for f in start_offset..frames {
+            let prev = self.cursor;
+            let next_raw = prev + ratio;
+            let wrapped = next_raw >= end;
+            let next = if wrapped {
+                self.has_looped = true;
+                start + (next_raw - end) % loop_len
+            } else {
+                next_raw
+            };
+            self.cursor = next;
+            let mixer_frame = block_start_frame + f as u64;
+            for m in &self.markers[..self.marker_count] {
+                let mf = m.frame as f64;
+                let crossed = if !wrapped {
+                    mf >= prev && mf < next
+                } else {
+                    (mf >= prev && mf < end) || (mf >= start && mf < next)
+                };
+                if crossed {
+                    on_marker(self.id, m.id, mixer_frame);
+                }
+            }
+        }
+    }
+}
+
+/// Single pre-allocated real voice slot inside the real-time mixer.
 pub(crate) struct VoiceSlot {
     pub lifecycle: VoiceLifecycle,
     pub id: VoiceId,
     pub bus: BusId,
     pub priority: VoicePriority,
+    pub concurrency_group: Option<ConcurrencyGroupId>,
+    pub virtualize_mode: VirtualizeMode,
     pub birth_frame: u64,
     pub start_frame: u64,
     pub source: VoiceSource,
@@ -220,6 +547,8 @@ impl VoiceSlot {
             id: VoiceId(0),
             bus: BusId::Effects,
             priority: VoicePriority(0),
+            concurrency_group: None,
+            virtualize_mode: VirtualizeMode::Disabled,
             birth_frame: 0,
             start_frame: 0,
             source: VoiceSource::Empty,
@@ -268,6 +597,8 @@ impl VoiceSlot {
         self.id = params.voice_id;
         self.bus = params.bus;
         self.priority = params.priority;
+        self.concurrency_group = params.concurrency_group;
+        self.virtualize_mode = params.effective_virtualize_mode();
         self.birth_frame = now_frame;
         self.start_frame = params.start_frame;
         self.source = source;
@@ -292,7 +623,110 @@ impl VoiceSlot {
         self.marker_count = params.marker_count.min(MAX_MARKERS_PER_CLIP);
         self.last_output = [0.0; MAX_OUTPUT_CHANNELS];
 
-        // Evaluate initial spatial state and snap smoothers so playback begins at exact target.
+        self.init_spatial_and_fade(
+            params.fade_in_frames,
+            params.reverb_send,
+            listener,
+            doppler,
+            layout,
+        );
+    }
+
+    /// Promotes a [`VirtualVoiceSlot`] into this real voice slot, preserving exact playhead
+    /// cursor (or restarting if `RestartOnResume`) and fading in smoothly without clicks.
+    pub fn realize_from_virtual(
+        &mut self,
+        virt: &mut VirtualVoiceSlot,
+        now_frame: u64,
+        listener: &Listener,
+        doppler: &DopplerConfig,
+        layout: SpeakerLayout,
+    ) {
+        let source = std::mem::replace(&mut virt.source, VoiceSource::Empty);
+        virt.active = false;
+        virt.pending_retire = false;
+
+        self.lifecycle = VoiceLifecycle::Active;
+        self.id = virt.id;
+        self.bus = virt.bus;
+        self.priority = virt.priority;
+        self.concurrency_group = virt.concurrency_group;
+        self.virtualize_mode = virt.virtualize_mode;
+        self.birth_frame = virt.birth_frame;
+        self.start_frame = virt.start_frame.max(now_frame);
+        self.source = source;
+        self.source_rate = virt.source_rate;
+        self.source_channels = virt.source_channels;
+        if virt.virtualize_mode == VirtualizeMode::RestartOnResume {
+            self.cursor = virt.loop_region.map_or(0.0, |lr| lr.start_frame as f64);
+            self.has_looped = false;
+        } else {
+            self.cursor = virt.cursor;
+            self.has_looped = virt.has_looped;
+        }
+        self.loop_region = virt.loop_region;
+        self.user_gain = virt.user_gain;
+        self.user_pitch = virt.user_pitch;
+        self.spatial = virt.spatial;
+        self.occlusion = virt.occlusion;
+        self.markers = virt.markers;
+        self.marker_count = virt.marker_count;
+        self.last_output = [0.0; MAX_OUTPUT_CHANNELS];
+
+        self.init_spatial_and_fade(
+            self.smooth_frames,
+            virt.reverb_send,
+            listener,
+            doppler,
+            layout,
+        );
+    }
+
+    /// Demotes this real voice slot into `virt`, transferring ownership of `self.source` and
+    /// preserving the exact playhead cursor without allocating or dropping on the RT thread.
+    pub fn demote_into_virtual(
+        &mut self,
+        virt: &mut VirtualVoiceSlot,
+        listener: &Listener,
+        doppler: &DopplerConfig,
+    ) {
+        let source = std::mem::replace(&mut self.source, VoiceSource::Empty);
+        self.lifecycle = VoiceLifecycle::Free;
+
+        virt.active = true;
+        virt.pending_retire = false;
+        virt.id = self.id;
+        virt.bus = self.bus;
+        virt.priority = self.priority;
+        virt.concurrency_group = self.concurrency_group;
+        virt.virtualize_mode = self.virtualize_mode;
+        virt.birth_frame = self.birth_frame;
+        virt.start_frame = self.start_frame;
+        virt.total_frames = source.total_frames();
+        virt.source = source;
+        virt.source_rate = self.source_rate;
+        virt.source_channels = self.source_channels;
+        virt.cursor = self.cursor;
+        virt.has_looped = self.has_looped;
+        virt.loop_region = self.loop_region;
+        virt.user_gain = self.user_gain;
+        virt.user_pitch = self.user_pitch;
+        virt.spatial = self.spatial;
+        virt.occlusion = self.occlusion;
+        virt.reverb_send = self.reverb_send.target();
+        virt.markers = self.markers;
+        virt.marker_count = self.marker_count;
+        virt.refresh_audibility(listener, doppler);
+    }
+
+    fn init_spatial_and_fade(
+        &mut self,
+        fade_in_frames: u32,
+        reverb_send: f32,
+        listener: &Listener,
+        doppler: &DopplerConfig,
+        layout: SpeakerLayout,
+    ) {
         let mut init_pans = [0.0_f32; MAX_OUTPUT_CHANNELS];
         if let Some(src3d) = self.spatial {
             let res = evaluate_spatial(listener, &src3d, doppler, layout);
@@ -309,14 +743,14 @@ impl VoiceSlot {
 
         let eff_gain = self.effective_target_gain();
         self.gain_smoother.reset(eff_gain);
-        if params.fade_in_frames > 0 {
+        if fade_in_frames > 0 {
             self.fade_smoother.reset(0.0);
-            self.fade_smoother.set_target(1.0, params.fade_in_frames);
+            self.fade_smoother.set_target(1.0, fade_in_frames);
         } else {
             self.fade_smoother.reset(1.0);
         }
-        self.reverb_send.reset(if params.reverb_send.is_finite() {
-            params.reverb_send.clamp(0.0, 1.0)
+        self.reverb_send.reset(if reverb_send.is_finite() {
+            reverb_send.clamp(0.0, 1.0)
         } else {
             0.0
         });
@@ -335,6 +769,24 @@ impl VoiceSlot {
     #[inline]
     pub fn current_audibility(&self) -> f32 {
         (self.gain_smoother.current() * self.fade_smoother.current()).abs()
+    }
+
+    pub fn dist_sq_to(&self, listener_pos: [f32; 3]) -> f32 {
+        match self.spatial {
+            Some(s) => {
+                let dx = s.position[0] - listener_pos[0];
+                let dy = s.position[1] - listener_pos[1];
+                let dz = s.position[2] - listener_pos[2];
+                dx * dx + dy * dy + dz * dz
+            }
+            None => 0.0,
+        }
+    }
+
+    pub fn is_virtualizable(&self) -> bool {
+        self.virtualize_mode != VirtualizeMode::Disabled
+            && self.loop_region.is_some()
+            && matches!(self.source, VoiceSource::Memory(_))
     }
 
     pub fn update_spatial(
@@ -392,7 +844,10 @@ impl VoiceSlot {
     }
 
     pub fn begin_stop(&mut self, fade_frames: Option<u32>) {
-        if self.lifecycle != VoiceLifecycle::Active && self.lifecycle != VoiceLifecycle::Stopping {
+        if !matches!(
+            self.lifecycle,
+            VoiceLifecycle::Active | VoiceLifecycle::Stopping | VoiceLifecycle::Virtualizing
+        ) {
             return;
         }
         self.lifecycle = VoiceLifecycle::Stopping;
@@ -402,6 +857,24 @@ impl VoiceSlot {
             self.mark_pending_retire();
         } else {
             self.fade_smoother.set_target(0.0, frames);
+        }
+    }
+
+    /// Begins a smooth click-free fade to zero before demoting into a virtual voice slot.
+    pub fn begin_virtualize(&mut self) {
+        if self.lifecycle != VoiceLifecycle::Active || !self.is_virtualizable() {
+            return;
+        }
+        self.lifecycle = VoiceLifecycle::Virtualizing;
+        self.fade_smoother.set_target(0.0, self.smooth_frames);
+    }
+
+    /// Cancels an in-progress virtualization fade if the voice becomes audible again before
+    /// the fade completes.
+    pub fn cancel_virtualize(&mut self) {
+        if self.lifecycle == VoiceLifecycle::Virtualizing {
+            self.lifecycle = VoiceLifecycle::Active;
+            self.fade_smoother.set_target(1.0, self.smooth_frames);
         }
     }
 
@@ -450,7 +923,7 @@ impl VoiceSlot {
     }
 
     /// Renders this voice into `bus_buf` (`frames * out_channels`) and `reverb_buf` (`frames * 2`),
-    /// returning `true` if the voice finished naturally or completed its stop fade during this block.
+    /// returning whether it stays active, finished, or completed its fade to virtualize.
     #[allow(clippy::too_many_arguments)]
     pub fn render_into<F>(
         &mut self,
@@ -461,20 +934,22 @@ impl VoiceSlot {
         bus_buf: &mut [f32],
         reverb_buf: &mut [f32],
         mut on_marker: F,
-    ) -> bool
+    ) -> RenderOutcome
     where
         F: FnMut(VoiceId, u32, u64),
     {
-        if self.lifecycle != VoiceLifecycle::Active && self.lifecycle != VoiceLifecycle::Stopping {
-            return false;
+        if !matches!(
+            self.lifecycle,
+            VoiceLifecycle::Active | VoiceLifecycle::Stopping | VoiceLifecycle::Virtualizing
+        ) {
+            return RenderOutcome::Running;
         }
         let block_end_frame = block_start_frame + frames as u64;
         if self.start_frame >= block_end_frame {
-            return false;
+            return RenderOutcome::Running;
         }
         let start_offset = self.start_frame.saturating_sub(block_start_frame) as usize;
 
-        // Refill streaming sliding window once per block before rendering.
         if let VoiceSource::Stream(ref mut stream) = self.source {
             stream.refill_window();
         }
@@ -488,8 +963,7 @@ impl VoiceSlot {
         let lpf_active =
             self.lpf_enabled || self.lpf_mix.current() > 1e-6 || self.lpf_mix.is_ramping();
 
-        // Fast block path for steady-state mono in-memory voices (handles 3D & 2D mono voices
-        // without per-sample smoother, LPF, or marker branching).
+        // Fast block path for steady-state mono in-memory voices.
         let any_ramping = self.gain_smoother.is_ramping()
             || self.fade_smoother.is_ramping()
             || self.reverb_send.is_ramping()
@@ -580,11 +1054,12 @@ impl VoiceSlot {
             }
             if finished {
                 self.mark_pending_retire();
+                return RenderOutcome::Finished;
             }
-            return finished;
+            return RenderOutcome::Running;
         }
 
-        let mut finished = false;
+        let mut outcome = RenderOutcome::Running;
         for frame in start_offset..frames {
             let gain = self.gain_smoother.next_value() * self.fade_smoother.next_value();
             let rev_send = self.reverb_send.next_value();
@@ -603,7 +1078,6 @@ impl VoiceSlot {
                 pans[c] = self.pan_smoothers[c].next_value();
             }
 
-            // Sample one frame from memory or stream source.
             let mut raw = [0.0_f32; 8];
             let prev_logical_cursor;
             let next_logical_cursor;
@@ -613,7 +1087,7 @@ impl VoiceSlot {
                 VoiceSource::Memory(data) => {
                     let total_frames = data.frames();
                     if self.loop_region.is_none() && self.cursor >= total_frames as f64 {
-                        finished = true;
+                        outcome = RenderOutcome::Finished;
                         break;
                     }
                     prev_logical_cursor = self.cursor;
@@ -648,13 +1122,13 @@ impl VoiceSlot {
                 }
                 VoiceSource::Stream(stream) => {
                     if stream.is_exhausted() {
-                        finished = true;
+                        outcome = RenderOutcome::Finished;
                         break;
                     }
                     if (stream.read_pos() as usize) + 40 >= stream.valid_frames() {
                         stream.refill_window();
                         if stream.is_exhausted() {
-                            finished = true;
+                            outcome = RenderOutcome::Finished;
                             break;
                         }
                     }
@@ -674,12 +1148,11 @@ impl VoiceSlot {
                     wrapped_this_step = next_logical_cursor < prev_logical_cursor;
                 }
                 VoiceSource::Empty => {
-                    finished = true;
+                    outcome = RenderOutcome::Finished;
                     break;
                 }
             }
 
-            // Emit any timeline markers crossed by this sample step.
             if self.marker_count > 0 {
                 let mixer_frame = block_start_frame + frame as u64;
                 for m in &self.markers[..self.marker_count] {
@@ -698,12 +1171,10 @@ impl VoiceSlot {
                 }
             }
 
-            // Apply optional per-voice occlusion/cone low-pass filter on mono or stereo downmix.
             let base = frame * out_channels;
             let mut out_frame = [0.0_f32; MAX_OUTPUT_CHANNELS];
 
             if is_spatial || src_ch == 1 {
-                // Fold multichannel source to mono for 3D point-source spatialization.
                 let mut mono = 0.0_f32;
                 for &s in raw.iter().take(src_ch) {
                     mono += s;
@@ -725,7 +1196,6 @@ impl VoiceSlot {
                     reverb_buf[frame * 2 + 1] += rr * rev_send;
                 }
             } else if src_ch == 2 {
-                // 2D stereo direct routing (preserves stereo image cleanly at unity gain!).
                 let mut l = raw[0];
                 let mut r = raw[1];
                 if lpf_active {
@@ -745,7 +1215,6 @@ impl VoiceSlot {
                     reverb_buf[frame * 2 + 1] += sr_s * rev_send;
                 }
             } else {
-                // Multichannel 2D direct channel-for-channel copy.
                 let copy_ch = src_ch.min(out_channels);
                 for c in 0..copy_ch {
                     let sample = raw[c] * gain;
@@ -761,15 +1230,21 @@ impl VoiceSlot {
 
             self.last_output = out_frame;
 
-            if self.lifecycle == VoiceLifecycle::Stopping && !self.fade_smoother.is_ramping() {
-                finished = true;
-                break;
+            if !self.fade_smoother.is_ramping() {
+                if self.lifecycle == VoiceLifecycle::Stopping {
+                    outcome = RenderOutcome::Finished;
+                    break;
+                }
+                if self.lifecycle == VoiceLifecycle::Virtualizing {
+                    outcome = RenderOutcome::ReadyToVirtualize;
+                    break;
+                }
             }
         }
 
-        if finished {
+        if outcome == RenderOutcome::Finished {
             self.mark_pending_retire();
         }
-        finished
+        outcome
     }
 }

@@ -6,6 +6,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use crate::command::{AudioEvent, Command, RetiredResource};
+use crate::concurrency::{ConcurrencyGroupConfig, ConcurrencyGroupId};
 use crate::cue::{DeterministicRng, ResolvedCue, SoundCue};
 use crate::decode::{SoundData, load_file, load_wav_bytes};
 use crate::effects::{BusId, DuckingConfig, LimiterConfig, ReverbParams, db_to_linear};
@@ -20,14 +21,15 @@ use crate::spatial::{
     SpeakerLayout,
 };
 use crate::stream::StreamWorker;
+use crate::submix::{BusEffectSpec, SubmixGraphDesc};
 use crate::voice::{PlayParams, VoiceId};
 
-const COMMAND_QUEUE_CAP: usize = 2_048;
-const RETIRE_QUEUE_CAP: usize = 2_048;
-const EVENT_QUEUE_CAP: usize = 2_048;
+const COMMAND_QUEUE_CAP: usize = 4_096;
+const RETIRE_QUEUE_CAP: usize = 4_096;
+const EVENT_QUEUE_CAP: usize = 4_096;
 
 /// Top-level configuration for [`AudioEngine`].
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct EngineConfig {
     pub mixer: MixerConfig,
     /// Deterministic PRNG seed for [`SoundCue`] randomization.
@@ -59,6 +61,7 @@ enum EngineBackend {
 pub struct AudioEngine {
     sample_rate: u32,
     layout: SpeakerLayout,
+    submix_desc: SubmixGraphDesc,
     next_voice_id: u64,
     cmd_tx: QueueProducer<Command>,
     retire_rx: QueueConsumer<RetiredResource>,
@@ -74,16 +77,23 @@ pub struct AudioEngine {
 }
 
 impl AudioEngine {
-    /// Creates an engine in deterministic offline render mode (requires no audio hardware).
-    #[must_use]
-    pub fn new_offline(config: EngineConfig) -> Self {
+    /// Creates an engine in deterministic offline render mode (requires no audio hardware),
+    /// rejecting invalid or cyclic custom submix graphs with [`AudioError::InvalidConfig`].
+    pub fn try_new_offline(config: EngineConfig) -> Result<Self, AudioError> {
+        let submix_desc = config
+            .mixer
+            .submix_graph
+            .clone()
+            .unwrap_or_else(SubmixGraphDesc::default_five_bus);
         let (cmd_tx, cmd_rx) = spsc_queue(COMMAND_QUEUE_CAP);
         let (retire_tx, retire_rx) = spsc_queue(RETIRE_QUEUE_CAP);
         let (event_tx, event_rx) = spsc_queue(EVENT_QUEUE_CAP);
-        let mixer = Mixer::new(config.mixer, cmd_rx, retire_tx, event_tx);
-        Self {
+        let reverb_default = config.mixer.reverb;
+        let mixer = Mixer::try_new(config.mixer, cmd_rx, retire_tx, event_tx)?;
+        Ok(Self {
             sample_rate: mixer.sample_rate(),
             layout: mixer.layout(),
+            submix_desc,
             next_voice_id: 1,
             cmd_tx,
             retire_rx,
@@ -92,25 +102,39 @@ impl AudioEngine {
             stream_worker: None,
             rng: DeterministicRng::seeded(config.rng_seed),
             listener: Listener::default(),
-            reverb_zones: ReverbZoneManager::new(config.mixer.reverb),
+            reverb_zones: ReverbZoneManager::new(reverb_default),
             tracked_spatial: BTreeMap::new(),
             pending_events: Vec::new(),
             reclaimed_count: 0,
-        }
+        })
+    }
+
+    /// Creates an engine in deterministic offline render mode (panics if a custom submix graph is
+    /// invalid; use [`Self::try_new_offline`] to handle validation errors).
+    #[must_use]
+    pub fn new_offline(config: EngineConfig) -> Self {
+        Self::try_new_offline(config).expect("valid offline audio engine config")
     }
 
     /// Creates an engine outputting live audio through `platform/audio-device`.
     pub fn new_live(config: EngineConfig) -> Result<Self, AudioError> {
+        let submix_desc = config
+            .mixer
+            .submix_graph
+            .clone()
+            .unwrap_or_else(SubmixGraphDesc::default_five_bus);
         let (cmd_tx, cmd_rx) = spsc_queue(COMMAND_QUEUE_CAP);
         let (retire_tx, retire_rx) = spsc_queue(RETIRE_QUEUE_CAP);
         let (event_tx, event_rx) = spsc_queue(EVENT_QUEUE_CAP);
-        let mixer = Mixer::new(config.mixer, cmd_rx, retire_tx, event_tx);
+        let reverb_default = config.mixer.reverb;
+        let mixer = Mixer::try_new(config.mixer, cmd_rx, retire_tx, event_tx)?;
         let sr = mixer.sample_rate();
         let layout = mixer.layout();
         let live = LiveOutput::start(mixer, config.live_block_frames)?;
         Ok(Self {
             sample_rate: sr,
             layout,
+            submix_desc,
             next_voice_id: 1,
             cmd_tx,
             retire_rx,
@@ -119,7 +143,7 @@ impl AudioEngine {
             stream_worker: None,
             rng: DeterministicRng::seeded(config.rng_seed),
             listener: Listener::default(),
-            reverb_zones: ReverbZoneManager::new(config.mixer.reverb),
+            reverb_zones: ReverbZoneManager::new(reverb_default),
             tracked_spatial: BTreeMap::new(),
             pending_events: Vec::new(),
             reclaimed_count: 0,
@@ -139,6 +163,12 @@ impl AudioEngine {
     #[must_use]
     pub const fn channels(&self) -> usize {
         self.layout.channels()
+    }
+
+    /// Resolves a submix bus handle by name (case-insensitive).
+    #[must_use]
+    pub fn bus_id_by_name(&self, name: &str) -> Option<BusId> {
+        self.submix_desc.find_by_name(name)
     }
 
     /// Current offline mixer clock frame (`None` in live mode).
@@ -365,6 +395,35 @@ impl AudioEngine {
         self.send(Command::SetBusReverbSend { bus, send })
     }
 
+    /// Updates one insert effect slot on `bus` without allocating on the audio thread.
+    pub fn set_bus_effect(
+        &mut self,
+        bus: BusId,
+        slot: usize,
+        effect: BusEffectSpec,
+    ) -> Result<(), AudioError> {
+        self.send(Command::SetBusEffect { bus, slot, effect })
+    }
+
+    /// Smoothly updates an existing auxiliary send gain between `from` and `to`.
+    pub fn set_bus_send(&mut self, from: BusId, to: BusId, gain: f32) -> Result<(), AudioError> {
+        self.send(Command::SetBusSend { from, to, gain })
+    }
+
+    /// Configures a bounded concurrency group limiting simultaneous instances.
+    pub fn set_concurrency_group(
+        &mut self,
+        group: ConcurrencyGroupId,
+        config: ConcurrencyGroupConfig,
+    ) -> Result<(), AudioError> {
+        self.send(Command::SetConcurrencyGroup { group, config })
+    }
+
+    /// Clears limits on a concurrency group.
+    pub fn clear_concurrency_group(&mut self, group: ConcurrencyGroupId) -> Result<(), AudioError> {
+        self.send(Command::ClearConcurrencyGroup { group })
+    }
+
     pub fn set_ducking(&mut self, cfg: DuckingConfig) -> Result<(), AudioError> {
         self.send(Command::SetDucking(cfg))
     }
@@ -437,8 +496,7 @@ impl AudioEngine {
         self.reclaimed_count
     }
 
-    /// Drains all pending lock-free mixer events (markers, finished voices, steals, rejections)
-    /// and reclaims any retired resources.
+    /// Drains all pending lock-free mixer events and reclaims any retired resources.
     pub fn poll_events(&mut self) -> Vec<AudioEvent> {
         self.reclaim_retired();
         while let Some(ev) = self.event_rx.try_pop() {
