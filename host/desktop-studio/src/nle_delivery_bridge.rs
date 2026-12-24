@@ -172,6 +172,17 @@ fn invalid(msg: impl Into<String>) -> NleDeliveryError {
     NleDeliveryError::InvalidSpec(msg.into())
 }
 
+/// Shared by both delivery paths and the preflight before loading live sound.
+pub(crate) fn validate_program_length(program: u64, fps: u32) -> DeliveryResult<()> {
+    let fps = u64::from(fps);
+    if !(MIN_PROGRAM_SECS * fps..=MAX_PROGRAM_SECS * fps).contains(&program) {
+        return Err(invalid(format!(
+            "program length {program} frames outside {MIN_PROGRAM_SECS}..={MAX_PROGRAM_SECS} s at {fps} fps"
+        )));
+    }
+    Ok(())
+}
+
 // -------------------------------------------------------------------- spec
 
 /// One video shot placed back to back on `V1`.
@@ -474,11 +485,7 @@ impl NleDeliverySpec {
             }
             program += clip.duration_frames;
         }
-        if program < MIN_PROGRAM_SECS * fps || program > MAX_PROGRAM_SECS * fps {
-            return Err(invalid(format!(
-                "program length {program} frames outside {MIN_PROGRAM_SECS}..={MAX_PROGRAM_SECS} s at {fps} fps"
-            )));
-        }
+        validate_program_length(program, self.fps)?;
 
         let samples_per_frame = u64::from(self.sample_rate / self.fps);
         let nyquist_cap = (f64::from(self.sample_rate) * 0.45).min(MAX_TONE_HZ);
@@ -2203,12 +2210,7 @@ fn prepare_live(input: LiveDeliveryInput) -> DeliveryResult<(NleDeliverySpec, As
     }
 
     let program = input.timeline.total_duration_ticks() / ft;
-    let fps64 = u64::from(fps);
-    if !(MIN_PROGRAM_SECS * fps64..=MAX_PROGRAM_SECS * fps64).contains(&program) {
-        return Err(invalid(format!(
-            "program length {program} frames outside {MIN_PROGRAM_SECS}..={MAX_PROGRAM_SECS} s at {fps} fps"
-        )));
-    }
+    validate_program_length(program, fps)?;
 
     let spec = NleDeliverySpec {
         name: input.name,

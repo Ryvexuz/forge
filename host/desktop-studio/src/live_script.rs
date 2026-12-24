@@ -16,8 +16,8 @@
 //!
 //! A verb goes through three steps, and only the first is its own:
 //!
-//! 1. A `prepare_*` function adapts the live document into a [`LiveRun`]. It
-//!    only reads, so bad input is refused before anything exists on disk.
+//! 1. A `prepare_*` function captures inputs for a [`LiveRun`]. The worker
+//!    can validate file contents and rebuild transferable state in staging.
 //! 2. [`DesktopStudioApp::run_live`] runs the bridge as a `BridgeJob` against a
 //!    private `AssetDb` and a private staging folder. Scripts and agents wait
 //!    for it. The UI does not (see [`live_runs`](crate::live_runs)).
@@ -27,7 +27,7 @@
 //!    to recover any backups that could not be restored.
 //!
 //! `media_live_delivery` and `media_deliver` play the files that media clips are
-//! bound to, and refuse to start while one of them cannot be used.
+//! bound to. Neither publishes a delivery if a required source cannot be used.
 //!
 //! To add a verb, register it under `VerbArea::Live`, name it in [`LIVE_VERBS`]
 //! and give it a `prepare_*` function and an arm in `prepare_live`.
