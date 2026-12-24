@@ -466,6 +466,11 @@ fn uses_that_cannot_be_resolved_refuse_the_whole_rename() {
             "\nmacro_rules! keep {\n    ($($t:tt)*) => {\n        $($t)*\n    };\n}\nkeep! {\n    #[cfg(feature = \"extra\")]\n    pub fn kept() -> u8 {\n        draw()\n    }\n}\n",
             "disabled by cfg",
         ),
+        // A path written as a string is out of a rename's reach.
+        (
+            "\n#[cfg_attr(feature = \"extra\", serde(default = \"crate::draw\"))]\npub struct Saved;\n",
+            "serde attribute",
+        ),
         (
             "\n#[macro_export]\nmacro_rules! call {\n    () => {\n        $crate::draw()\n    };\n}\n",
             "macro_rules",

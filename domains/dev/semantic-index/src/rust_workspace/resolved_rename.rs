@@ -23,6 +23,7 @@ use super::{
     ItemDef, Role, RustWorkspaceIndex, WorkspaceItemKind, WorkspaceRename, for_each_node,
     is_ident_kind,
     manifest::{MAX_FILE_BYTES, to_path},
+    prev_token,
     rename::{PlanError, PlanObserver, RenameVerification, bare, validate_identifier},
     text,
 };
@@ -34,6 +35,18 @@ use crate::{
 /// Each use of the old name costs analyzer queries inside one time limit.
 const MAX_OCCURRENCES: usize = 4096;
 const MIB: u64 = 1 << 20;
+/// `serde` keys whose string value is a path to code.
+const SERDE_PATH_KEYS: [&str; 9] = [
+    "default",
+    "with",
+    "serialize_with",
+    "deserialize_with",
+    "skip_serializing_if",
+    "getter",
+    "from",
+    "into",
+    "try_from",
+];
 /// Planning stops when less than this is left, so that the rename fails rather
 /// than the system killing the program that asked for it.
 const MEMORY_FLOOR: u64 = 1024 * MIB;
@@ -182,6 +195,12 @@ impl RustWorkspaceIndex {
             )));
         }
 
+        if let Some(at) = self.named_by_serde(&name) {
+            return Err(refused(format!(
+                "{at}: a serde attribute names `{name}` in a string, which a rename does not rewrite"
+            )));
+        }
+
         let root = self
             .root
             .canonicalize()
@@ -213,6 +232,35 @@ impl RustWorkspaceIndex {
 
         self.finish_plan(name, new_name, target, edits, RenameVerification::Analyzer)
             .map_err(PlanError::Refused)
+    }
+
+    /// Where a `serde` attribute names `name` as a path inside a string.
+    fn named_by_serde(&self, name: &str) -> Option<String> {
+        for (rel, sf) in &self.files {
+            if !sf.text.contains("serde") {
+                continue;
+            }
+            let mut found = None;
+            for_each_node(&sf.tree, |node| {
+                if found.is_some() || node.kind() != "string_literal" {
+                    return;
+                }
+                let key = prev_token(node)
+                    .filter(|n| n.kind() == "=")
+                    .and_then(prev_token);
+                let path = text(node, &sf.text).trim_matches('"');
+                if key.is_some_and(|k| SERDE_PATH_KEYS.contains(&text(k, &sf.text)))
+                    && path.rsplit("::").next().map(bare) == Some(name)
+                    && has_ancestor(node, "attribute_item")
+                {
+                    found = Some(format!("{rel}:{}", node.start_row() + 1));
+                }
+            });
+            if found.is_some() {
+                return found;
+            }
+        }
+        None
     }
 
     /// Names of `macro_rules!` macros whose expansion mentions `cfg`.
