@@ -38,7 +38,7 @@ mod resolved_rename;
 pub use dead_code::WorkspaceDeadItem;
 pub use navigation::{CrateGraph, ImplementationSite, ReferenceKind, WorkspaceReference};
 pub use query::WorkspaceSymbol;
-pub use rename::{PlanError, RenameVerification, WorkspaceRename};
+pub use rename::{PlanError, PlanObserver, RenameVerification, WorkspaceRename};
 
 use std::{
     collections::{BTreeMap, BTreeSet},

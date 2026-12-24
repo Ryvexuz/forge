@@ -23,7 +23,7 @@ use super::{
     ItemDef, Role, RustWorkspaceIndex, WorkspaceItemKind, WorkspaceRename, for_each_node,
     is_ident_kind,
     manifest::{MAX_FILE_BYTES, to_path},
-    rename::{PlanError, RenameVerification, bare, validate_identifier},
+    rename::{PlanError, PlanObserver, RenameVerification, bare, validate_identifier},
     text,
 };
 use crate::{
@@ -87,6 +87,33 @@ impl RustWorkspaceIndex {
         offset: usize,
         new_name: &str,
     ) -> Result<WorkspaceRename> {
+        self.plan_rename_observed(file, offset, new_name, &())
+    }
+
+    /// [`Self::plan_rename`], reporting progress and stopping with
+    /// [`PlanError::Cancelled`] when `observer` asks. It blocks: run it off any
+    /// UI thread.
+    pub fn plan_rename_observed(
+        &self,
+        file: &str,
+        offset: usize,
+        new_name: &str,
+        observer: &dyn PlanObserver,
+    ) -> Result<WorkspaceRename> {
+        let planned = self.plan_resolved(file, offset, new_name, observer);
+        if observer.cancelled() {
+            return Err(PlanError::Cancelled);
+        }
+        planned
+    }
+
+    fn plan_resolved(
+        &self,
+        file: &str,
+        offset: usize,
+        new_name: &str,
+        observer: &dyn PlanObserver,
+    ) -> Result<WorkspaceRename> {
         if new_name.len() as u64 > MAX_FILE_BYTES {
             return Err(refused(format!("rename exceeds {MAX_FILE_BYTES} bytes")));
         }
@@ -119,7 +146,9 @@ impl RustWorkspaceIndex {
             .root
             .canonicalize()
             .map_err(|e| unverified(format!("{}: {e}", self.root.display())))?;
-        let mut session = Session::start(self, &root, file, &occurrences)?;
+        observer.progress(0.1, "rust-analyzer is loading the workspace");
+        let cancelled = || observer.cancelled();
+        let mut session = Session::start(self, &root, file, &occurrences, &cancelled, observer)?;
         let checked = session.checked_edits(file, span.0, &name, new_name, &occurrences);
         // A project that only partly loaded explains many refusals.
         let (target, edits) =
@@ -130,6 +159,7 @@ impl RustWorkspaceIndex {
                 (error, _) => error,
             })?;
         session.analyzer.shutdown().map_err(unverified)?;
+        observer.progress(0.98, "checking that no file changed");
         self.check_sources_on_disk().map_err(PlanError::Refused)?;
 
         self.finish_plan(name, new_name, target, edits, RenameVerification::Analyzer)
@@ -207,8 +237,9 @@ fn path_key(path: String) -> String {
 
 struct Session<'a> {
     index: &'a RustWorkspaceIndex,
+    observer: &'a dyn PlanObserver,
     root: PathBuf,
-    analyzer: Analyzer,
+    analyzer: Analyzer<'a>,
     /// Decoded analyzer path to indexed file.
     paths: BTreeMap<String, String>,
     /// Position converters, built on demand.
@@ -221,6 +252,8 @@ impl<'a> Session<'a> {
         root: &Path,
         selected: &str,
         occurrences: &BTreeMap<String, Vec<Occurrence>>,
+        cancelled: &'a dyn Fn() -> bool,
+        observer: &'a dyn PlanObserver,
     ) -> Result<Self> {
         let mut paths = BTreeMap::new();
         for rel in index.files.keys() {
@@ -231,13 +264,15 @@ impl<'a> Session<'a> {
         }
         let command = tool_command("rust-analyzer", None, root);
         // A warning still loads the project; every use is checked below.
-        let analyzer =
-            Analyzer::start(command, root, true).map_err(|why| match unavailable(root) {
+        let analyzer = Analyzer::start(command, root, true, cancelled).map_err(|why| {
+            match unavailable(root) {
                 Some(missing) => unverified(missing),
                 None => unverified(why),
-            })?;
+            }
+        })?;
         let mut session = Self {
             index,
+            observer,
             root: root.to_path_buf(),
             analyzer,
             paths,
@@ -343,9 +378,12 @@ impl<'a> Session<'a> {
         new_name: &str,
         occurrences: &BTreeMap<String, Vec<Occurrence>>,
     ) -> Result<(usize, Edits)> {
+        self.observer.progress(0.45, "resolving the selected name");
         let target = self.target(file, offset, name)?;
         let def = &self.index.defs[target];
+        self.observer.progress(0.5, "looking for disabled code");
         self.check_active(name, occurrences)?;
+        self.observer.progress(0.6, "finding edits");
         let edits = self.rename_edits(def, new_name, occurrences)?;
         self.verify(def, name, file, offset, occurrences, &edits)?;
         Ok((target, edits))
@@ -575,8 +613,15 @@ impl<'a> Session<'a> {
             .map(Resolved::Indexed)
             .collect();
 
+        let total: usize = occurrences.values().map(Vec::len).sum();
+        let mut done = 0;
         for (rel, found) in occurrences {
             for o in found {
+                done += 1;
+                self.observer.progress(
+                    0.7 + 0.25 * done as f32 / total.max(1) as f32,
+                    &format!("checking use {done} of {total}"),
+                );
                 let at = format!("{rel}:{}", o.line);
                 let is_edited = edited(rel, o.start);
                 if !is_edited && o.in_macro_body {

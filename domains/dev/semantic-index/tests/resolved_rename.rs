@@ -3,13 +3,15 @@
 //! `rust-analyzer` for the selected toolchain; without one these tests fail.
 
 use std::{
+    cell::{Cell, RefCell},
     fs,
     path::PathBuf,
     process::Command,
     sync::atomic::{AtomicUsize, Ordering},
+    time::{Duration, Instant},
 };
 
-use semantic_index::{PlanError, RenameVerification, RustWorkspaceIndex};
+use semantic_index::{PlanError, PlanObserver, RenameVerification, RustWorkspaceIndex};
 
 const LIB: &str = "crates/geometry/src/lib.rs";
 const SHAPES: &str = "crates/geometry/src/shapes.rs";
@@ -351,8 +353,87 @@ fn refused(ws: &Workspace, file: &str, needle: &str, within: usize) -> String {
     }
     match error {
         PlanError::Refused(why) => why,
-        PlanError::Unverified(why) => panic!("rust-analyzer did not check {needle}: {why}"),
+        other => panic!("rust-analyzer did not check {needle}: {other}"),
     }
+}
+
+/// Acts when the plan first reports a stage containing `at`.
+struct At<F: Fn()> {
+    at: &'static str,
+    action: F,
+    cancel: bool,
+    seen: Cell<bool>,
+    fractions: RefCell<Vec<f32>>,
+}
+
+impl<F: Fn()> At<F> {
+    fn new(at: &'static str, cancel: bool, action: F) -> Self {
+        Self {
+            at,
+            action,
+            cancel,
+            seen: Cell::new(false),
+            fractions: RefCell::new(Vec::new()),
+        }
+    }
+}
+
+impl<F: Fn()> PlanObserver for At<F> {
+    fn cancelled(&self) -> bool {
+        self.cancel && self.seen.get()
+    }
+
+    fn progress(&self, fraction: f32, stage: &str) {
+        self.fractions.borrow_mut().push(fraction);
+        if !self.seen.get() && stage.contains(self.at) {
+            self.seen.set(true);
+            (self.action)();
+        }
+    }
+}
+
+#[test]
+fn a_plan_reports_progress_can_be_cancelled_and_refuses_files_changed_meanwhile() {
+    let ws = Workspace::new();
+    let index = ws.index();
+    let at = offset(&index, SHAPES, "pub fn draw() -> u8", "pub fn ".len());
+
+    // Cancelled while the analyzer loads: it stops without waiting it out.
+    let cancel = At::new("loading", true, || {});
+    let started = Instant::now();
+    let error = index
+        .plan_rename_observed(SHAPES, at, "render", &cancel)
+        .unwrap_err();
+    assert_eq!(error, PlanError::Cancelled);
+    assert!(started.elapsed() < Duration::from_secs(5), "{started:?}");
+    ws.assert_sources(0);
+
+    // Every stage runs in order and the plan is still good afterwards.
+    let steady = At::new("never", false, || {});
+    let plan = index
+        .plan_rename_observed(SHAPES, at, "render", &steady)
+        .unwrap();
+    let fractions = steady.fractions.borrow();
+    assert!(fractions.len() > 5, "{fractions:?}");
+    assert!(fractions.windows(2).all(|w| w[0] <= w[1]), "{fractions:?}");
+    plan.check_unchanged(&ws.0).unwrap();
+
+    // A source edited while the plan runs refuses it.
+    let text = ws.0.join(TEXT);
+    let edited = format!("{}// edited meanwhile\n", render(TEMPLATES[2].1, 0));
+    let meddle = At::new("finding edits", false, || {
+        fs::write(&text, &edited).unwrap();
+    });
+    let error = index
+        .plan_rename_observed(SHAPES, at, "render", &meddle)
+        .unwrap_err();
+    assert!(
+        matches!(&error, PlanError::Refused(why) if why.contains("changed")),
+        "{error:?}"
+    );
+    assert!(plan.check_unchanged(&ws.0).is_err());
+    assert!(plan.apply(&ws.0).is_err());
+    assert_eq!(fs::read_to_string(&text).unwrap(), edited);
 }
 
 #[test]

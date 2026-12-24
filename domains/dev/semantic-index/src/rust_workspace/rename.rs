@@ -35,15 +35,31 @@ pub enum RenameVerification {
 /// Why [`RustWorkspaceIndex::plan_rename`] produced no plan.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PlanError {
+    /// The observer asked to stop. Nothing was planned.
+    Cancelled,
     /// Checked, and unsafe or unsupported.
     Refused(String),
     /// rust-analyzer is missing or failed, so nothing was verified.
     Unverified(String),
 }
 
+/// Follows a plan that can take tens of seconds, and can stop it.
+pub trait PlanObserver {
+    fn cancelled(&self) -> bool {
+        false
+    }
+
+    /// `fraction` is between 0 and 1 and never goes down.
+    fn progress(&self, _fraction: f32, _stage: &str) {}
+}
+
+/// Ignores progress and never cancels.
+impl PlanObserver for () {}
+
 impl std::fmt::Display for PlanError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::Cancelled => f.write_str("rename cancelled"),
             Self::Refused(why) => f.write_str(why),
             Self::Unverified(why) => write!(f, "rename unverified: {why}"),
         }
@@ -430,6 +446,12 @@ static NEXT_TEMP: AtomicU64 = AtomicU64::new(1);
 impl WorkspaceRename {
     /// How the occurrences were chosen. Show this wherever a plan is reviewed.
     #[must_use]
+    /// Fails if any indexed source, manifest or the source list under `root`
+    /// differs from what was planned. [`Self::apply`] checks this again.
+    pub fn check_unchanged(&self, root: &Path) -> Result<()> {
+        self.check_workspace(root, false)
+    }
+
     pub fn verification(&self) -> RenameVerification {
         self.verification
     }

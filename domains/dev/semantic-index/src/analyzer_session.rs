@@ -9,12 +9,16 @@ use std::{
     time::{Duration, Instant},
 };
 
-use code_editor::{ChildSupervisor, EditorConfig, JsonValue as J, LspSession, PositionEncoding};
+use code_editor::{
+    ChildSupervisor, EditorConfig, JsonValue as J, LspEvent, LspSession, PositionEncoding,
+};
 
 /// Whole session, from spawn to the last answer.
 const SESSION_LIMIT: Duration = Duration::from_secs(45);
 const INITIALIZE_LIMIT: Duration = Duration::from_secs(15);
 const SHUTDOWN_LIMIT: Duration = Duration::from_secs(5);
+/// How often a wait checks for cancellation.
+const POLL: Duration = Duration::from_millis(50);
 
 type Result<T> = std::result::Result<T, String>;
 
@@ -94,22 +98,30 @@ pub(crate) fn tool_command(program: &str, toolchain: Option<&str>, dir: &Path) -
     cmd
 }
 
-/// An initialized, fully loaded analyzer for one project root.
-pub(crate) struct Analyzer {
+/// An initialized, fully loaded analyzer for one project root. Dropping it
+/// kills the process tree.
+pub(crate) struct Analyzer<'a> {
     child: ChildSupervisor,
     session: LspSession,
     deadline: Instant,
     next: i64,
     /// What the analyzer said was wrong with a project it still loaded.
     pub(crate) warning: Option<String>,
+    cancelled: &'a dyn Fn() -> bool,
 }
 
-impl Analyzer {
+impl<'a> Analyzer<'a> {
     /// Spawns `command` on the Cargo project at `root` and waits until it has
     /// finished loading. Build scripts and proc macros stay disabled.
     /// `accept_warnings` also accepts a project loaded with health `warning`;
     /// only use it when the caller verifies every answer it depends on.
-    pub(crate) fn start(command: Command, root: &Path, accept_warnings: bool) -> Result<Self> {
+    /// Every wait gives up once `cancelled` returns true.
+    pub(crate) fn start(
+        command: Command,
+        root: &Path,
+        accept_warnings: bool,
+        cancelled: &'a dyn Fn() -> bool,
+    ) -> Result<Self> {
         let deadline = Instant::now() + SESSION_LIMIT;
         let manifest: PathBuf = root.join("Cargo.toml");
         let manifest = manifest.to_str().ok_or("non UTF-8 source path")?;
@@ -147,6 +159,9 @@ impl Analyzer {
                         ]),
                     ),
                     ("procMacro", object([("enable", J::Bool(false))])),
+                    // Priming caches for a whole workspace only delays the
+                    // few files a rename reads.
+                    ("cachePriming", object([("enable", J::Bool(false))])),
                     // Renames depend on the `inactive_code` diagnostic.
                     (
                         "diagnostics",
@@ -167,34 +182,64 @@ impl Analyzer {
         let mut child =
             ChildSupervisor::spawn(command, &EditorConfig::default()).map_err(|e| e.to_string())?;
         child.send_message(&request).map_err(|e| e.to_string())?;
-        child
-            .recv_response(&mut session, init, INITIALIZE_LIMIT)
-            .map_err(|e| e.to_string())?;
-        if session.encoding() != PositionEncoding::Utf16 {
-            return Err("expected UTF-16 positions".into());
-        }
-        child
-            .send_message(&session.initialized_notification())
-            .map_err(|e| e.to_string())?;
         let mut analyzer = Self {
             child,
             session,
             deadline,
             next: 100,
             warning: None,
+            cancelled,
         };
+        analyzer.initialized(init)?;
         analyzer.wait_until_loaded(accept_warnings)?;
         Ok(analyzer)
+    }
+
+    /// The next message before `until`, unless cancelled.
+    fn receive(&mut self, until: Instant, on_timeout: &str) -> Result<J> {
+        loop {
+            if (self.cancelled)() {
+                return Err("cancelled".into());
+            }
+            let wait = until.saturating_duration_since(Instant::now());
+            if wait.is_zero() {
+                return Err(on_timeout.into());
+            }
+            let message = self
+                .child
+                .poll_message(wait.min(POLL))
+                .map_err(|e| e.to_string())?;
+            if let Some(message) = message {
+                return Ok(message);
+            }
+        }
+    }
+
+    fn initialized(&mut self, id: i64) -> Result<()> {
+        let until = self.deadline.min(Instant::now() + INITIALIZE_LIMIT);
+        loop {
+            let message = self.receive(until, "analyzer initialize timeout")?;
+            match self
+                .session
+                .handle_message(&message)
+                .map_err(|e| e.to_string())?
+            {
+                LspEvent::Response { id: got, .. } if got == id => break,
+                LspEvent::Response { .. } => return Err("unexpected analyzer response".into()),
+                _ => {}
+            }
+        }
+        if self.session.encoding() != PositionEncoding::Utf16 {
+            return Err("expected UTF-16 positions".into());
+        }
+        let note = self.session.initialized_notification();
+        self.child.send_message(&note).map_err(|e| e.to_string())
     }
 
     // A definition can resolve before macro and test references are loaded.
     fn wait_until_loaded(&mut self, accept_warnings: bool) -> Result<()> {
         loop {
-            let remaining = self.remaining("workspace not ready")?;
-            let msg = self
-                .child
-                .recv_message(remaining)
-                .map_err(|e| e.to_string())?;
+            let msg = self.receive(self.deadline, "workspace not ready")?;
             if msg.get("id").is_some() {
                 return Err("unexpected analyzer request".into());
             }
@@ -253,11 +298,7 @@ impl Analyzer {
             ]))
             .map_err(|e| e.to_string())?;
         loop {
-            let remaining = self.remaining("analyzer response timeout")?;
-            let message = self
-                .child
-                .recv_message(remaining)
-                .map_err(|e| e.to_string())?;
+            let message = self.receive(self.deadline, "analyzer response timeout")?;
             if message.get("method").is_some() && message.get("id").is_none() {
                 continue;
             }

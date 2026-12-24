@@ -114,7 +114,7 @@ pub(super) fn query(
     let position = buffer_pos_to_lsp(doc.buffer(), offset, PositionEncoding::Utf16)
         .map_err(|e| e.to_string())?
         .to_json();
-    let mut client = Analyzer::start(stage.command("rust-analyzer"), &stage.dir, false)?;
+    let mut client = Analyzer::start(stage.command("rust-analyzer"), &stage.dir, false, &|| false)?;
     for (name, doc) in files {
         client.open(&stage.dir.join(name), &doc.buffer().to_text())?;
     }
