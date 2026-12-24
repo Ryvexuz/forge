@@ -219,7 +219,8 @@ fn watch_live_inputs(
 ) -> Result<SourceCheck, String> {
     // A blocking script holds exclusive access to all documents throughout
     // computation. File-backed sources can still change independently.
-    if !app.live_runs.background && !matches!(run.area, "msh" | "geo" | "media" | "daw") {
+    // Both Sim paths also validate preexisting dependencies before dispatch.
+    if !app.live_runs.background && !matches!(run.area, "msh" | "geo" | "media" | "daw" | "sim") {
         return Ok(Box::new(|_| Ok(true)));
     }
     match run.area {
