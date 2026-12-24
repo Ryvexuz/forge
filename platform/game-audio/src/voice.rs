@@ -488,6 +488,102 @@ impl VoiceSlot {
         let lpf_active =
             self.lpf_enabled || self.lpf_mix.current() > 1e-6 || self.lpf_mix.is_ramping();
 
+        // Fast block path for steady-state mono in-memory voices (handles 3D & 2D mono voices
+        // without per-sample smoother, LPF, or marker branching).
+        let any_ramping = self.gain_smoother.is_ramping()
+            || self.fade_smoother.is_ramping()
+            || self.reverb_send.is_ramping()
+            || self.pan_smoothers[..out_channels]
+                .iter()
+                .any(Smoother::is_ramping);
+        if !any_ramping
+            && !lpf_active
+            && self.marker_count == 0
+            && self.lifecycle == VoiceLifecycle::Active
+            && src_ch == 1
+            && let VoiceSource::Memory(ref data) = self.source
+        {
+            let gain = self.gain_smoother.current() * self.fade_smoother.current();
+            let rev_send = self.reverb_send.current();
+            let mut ch_gains = [0.0_f32; MAX_OUTPUT_CHANNELS];
+            for c in 0..out_channels {
+                ch_gains[c] = gain * self.pan_smoothers[c].current();
+            }
+
+            let mut mono_buf = [0.0_f32; 256];
+            let mut cursor_frame = start_offset;
+            let mut finished = false;
+            let mut last_sample = 0.0_f32;
+            let total_src = data.frames();
+            let src_samples = data.samples();
+
+            while cursor_frame < frames {
+                let chunk = (frames - cursor_frame).min(mono_buf.len());
+                let produced = sinc.resample_mono_block(
+                    src_samples,
+                    total_src,
+                    &mut self.cursor,
+                    &mut self.has_looped,
+                    ratio,
+                    self.loop_region,
+                    &mut mono_buf[..chunk],
+                );
+                if produced > 0 {
+                    last_sample = mono_buf[produced - 1];
+                    if out_channels == 2 {
+                        let gl = ch_gains[0];
+                        let gr = ch_gains[1];
+                        let dst_slice =
+                            &mut bus_buf[cursor_frame * 2..(cursor_frame + produced) * 2];
+                        for (i, &s) in mono_buf[..produced].iter().enumerate() {
+                            dst_slice[i * 2] += s * gl;
+                            dst_slice[i * 2 + 1] += s * gr;
+                        }
+                        if rev_send > 1e-6 {
+                            let rl = gl * rev_send;
+                            let rr = gr * rev_send;
+                            let rev_slice =
+                                &mut reverb_buf[cursor_frame * 2..(cursor_frame + produced) * 2];
+                            for (i, &s) in mono_buf[..produced].iter().enumerate() {
+                                rev_slice[i * 2] += s * rl;
+                                rev_slice[i * 2 + 1] += s * rr;
+                            }
+                        }
+                    } else {
+                        for (i, &s) in mono_buf[..produced].iter().enumerate() {
+                            let f_idx = cursor_frame + i;
+                            let base = f_idx * out_channels;
+                            let mut out_frame = [0.0_f32; MAX_OUTPUT_CHANNELS];
+                            for c in 0..out_channels {
+                                let v = s * ch_gains[c];
+                                bus_buf[base + c] += v;
+                                out_frame[c] = v;
+                            }
+                            if rev_send > 1e-6 {
+                                let (rl, rr) =
+                                    crate::effects::stereo_tap(&out_frame[..out_channels]);
+                                reverb_buf[f_idx * 2] += rl * rev_send;
+                                reverb_buf[f_idx * 2 + 1] += rr * rev_send;
+                            }
+                        }
+                    }
+                }
+                cursor_frame += produced;
+                if produced < chunk {
+                    finished = true;
+                    break;
+                }
+            }
+
+            for c in 0..out_channels {
+                self.last_output[c] = last_sample * ch_gains[c];
+            }
+            if finished {
+                self.mark_pending_retire();
+            }
+            return finished;
+        }
+
         let mut finished = false;
         for frame in start_offset..frames {
             let gain = self.gain_smoother.next_value() * self.fade_smoother.next_value();

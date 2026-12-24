@@ -440,6 +440,49 @@ fn resampler_frequency_response_and_aliasing_suppression() {
         alias_db < -55.0,
         "resampler aliasing at 2x pitch-up of 15 kHz: 18 kHz alias is {alias_db:.2} dB (must be < -55 dB)"
     );
+
+    // 3. Polyphase output accuracy vs direct Kaiser-sinc reference across pitch ratios (must be < -60 dB).
+    for &(label, ratio, freq_in) in &[
+        ("pitch_down_0.73x_4k", 0.73_f64, 4_000.0_f64),
+        ("pitch_up_1.15x_4k", 1.15_f64, 4_000.0_f64),
+        ("pitch_up_1.35x_4k", 1.35_f64, 4_000.0_f64),
+        ("pitch_up_1.80x_3k", 1.80_f64, 3_000.0_f64),
+    ] {
+        let src: Vec<f32> = (0..n_in)
+            .map(|i| {
+                (2.0 * std::f64::consts::PI * freq_in * (i as f64) / f64::from(SR)).sin() as f32
+            })
+            .collect();
+        let mut cursor = 64.0_f64;
+        let mut has_looped = false;
+        let mut poly_out = vec![0.0_f32; 1_024];
+        let produced = sinc.resample_mono_block(
+            &src,
+            n_in,
+            &mut cursor,
+            &mut has_looped,
+            ratio,
+            None,
+            &mut poly_out,
+        );
+        assert_eq!(produced, 1_024);
+
+        let mut err_sq = 0.0_f64;
+        let mut ref_sq = 0.0_f64;
+        for (i, &got) in poly_out.iter().enumerate() {
+            let pos = 64.0 + (i as f64) * ratio;
+            let expected = sinc.reference_mono_sample(&src, n_in, pos, ratio, None, false);
+            let diff = f64::from(got - expected);
+            err_sq += diff * diff;
+            ref_sq += f64::from(expected) * f64::from(expected);
+        }
+        let diff_db = 10.0 * (err_sq / ref_sq.max(1e-18)).max(1e-18).log10();
+        println!("polyphase vs reference [{label}]: {diff_db:.2} dB");
+        assert!(
+            diff_db < -60.0,
+            "polyphase [{label}] deviated too far from direct reference: {diff_db:.2} dB"
+        );
+    }
 }
 
 #[test]
