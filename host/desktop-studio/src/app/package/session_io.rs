@@ -345,12 +345,6 @@ impl DesktopStudioApp {
         Ok(data)
     }
 
-    pub(crate) fn capture_material_project(&self) -> Result<StudioSessionData, String> {
-        let mut data = self.capture_material_settings()?;
-        data.studio_docs = self.project_docs();
-        Ok(data)
-    }
-
     pub(crate) fn has_pending_recording(&self) -> bool {
         self.daw_workspace()
             .is_some_and(|ws| pending_recording(ws.recording_state()))
