@@ -1,4 +1,6 @@
 --!strict
+local steer = require("./lib/steer")
+
 local settings = parameters({ speed = 4 })
 local state = persist({ frozen = false })
 
@@ -16,6 +18,7 @@ function fixed_update(_dt: number)
 	end
 	-- Falling stays with physics.
 	entity.velocity = way * settings.speed + vector.create(0, entity.velocity.y, 0)
+	steer.show_walk(entity, way * settings.speed)
 end
 
 function on_event(name: string)

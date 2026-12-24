@@ -327,7 +327,12 @@ impl LevelDocument {
                 }
             }
         }
-        if let Body::Dynamic { mass } = collider.body {
+        if matches!(collider.body, Body::Character { .. })
+            && !matches!(collider.shape, Shape::Capsule { .. })
+        {
+            return Err(malformed(format!("{at} is a character, which needs a capsule")));
+        }
+        if let Body::Dynamic { mass } | Body::Character { mass } = collider.body {
             positive(format_args!("{at} mass"), &[mass])?;
         }
         finite(format_args!("{at} collider offset"), &collider.offset)?;

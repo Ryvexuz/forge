@@ -1,0 +1,151 @@
+//! What one frame shows, as plain data. Nothing here knows how it is drawn.
+
+use foundation::transform::Transform;
+use foundation::vec::Vec3;
+use game_script::EntityId;
+use live_link::level_document::{Fog, LightKind, Sky, Sun};
+
+use super::game::Game;
+use super::models::Rows;
+use super::screen::Line;
+use super::state::forward;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct View {
+    pub eye: Vec3,
+    pub forward: Vec3,
+    pub up: Vec3,
+    /// Vertical field of view in radians.
+    pub fov_y: f32,
+    pub near: f32,
+    pub far: f32,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ShownModel<'a> {
+    pub entity: EntityId,
+    /// Asset name, a key of [`super::LoadedLevel::models`].
+    pub model: &'a str,
+    /// Rows of the affine matrix from model to world space.
+    pub place: Rows,
+    /// For models that play a clip: one matrix per joint of the skin, from the model at rest to
+    /// the model as posed.
+    pub joints: Option<Vec<Rows>>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ShownLight {
+    pub entity: EntityId,
+    pub kind: LightKind,
+    pub position: Vec3,
+    /// The way the light travels.
+    pub direction: Vec3,
+    /// Colour times intensity.
+    pub color: Vec3,
+    pub shadows: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct Picture<'a> {
+    pub view: View,
+    pub sky: &'a Sky,
+    pub sun: Option<&'a Sun>,
+    pub fog: Option<&'a Fog>,
+    /// In ascending entity order.
+    pub models: Vec<ShownModel<'a>>,
+    pub lights: Vec<ShownLight>,
+    /// Texts and the open menu, back to front.
+    pub lines: Vec<Line>,
+}
+
+impl Game {
+    /// What to draw now, after [`Game::frame`].
+    pub fn picture(&self) -> Picture<'_> {
+        let part = self.part();
+        let world = self.world();
+        let settings = &world.level.document.world;
+        let mut models = Vec::new();
+        let mut lights = Vec::new();
+        // The camera that is marked active, else the first one.
+        let mut view: Option<(bool, View)> = None;
+        for (entity, thing) in world.entities().iter() {
+            let parts = &thing.components;
+            if parts.model.is_none() && parts.light.is_none() && parts.camera.is_none() {
+                continue;
+            }
+            let at = thing.drawn(part);
+            if let Some(model) = &parts.model {
+                models.push(ShownModel {
+                    entity,
+                    model: &model.asset,
+                    place: rows(at),
+                    joints: world
+                        .animation(entity)
+                        .map(super::models::Animation::joints),
+                });
+            }
+            if let Some(light) = &parts.light {
+                lights.push(ShownLight {
+                    entity,
+                    kind: light.kind,
+                    position: at.translation,
+                    direction: forward(at.rotation),
+                    color: Vec3::from_array(light.color) * light.intensity,
+                    shadows: light.shadows,
+                });
+            }
+            if let Some(camera) = &parts.camera
+                && view.is_none_or(|(active, _)| camera.active && !active)
+            {
+                let shown = View {
+                    eye: at.translation,
+                    forward: forward(at.rotation),
+                    up: at.rotation.rotate_vec(Vec3::Y),
+                    fov_y: camera.fov.to_radians(),
+                    near: camera.near,
+                    far: camera.far,
+                };
+                view = Some((camera.active, shown));
+            }
+        }
+        Picture {
+            view: view.map_or_else(|| overview(settings.size), |(_, view)| view),
+            sky: &settings.sky,
+            sun: settings.sun.as_ref(),
+            fog: settings.fog.as_ref(),
+            models,
+            lights,
+            lines: world.screen().lines(),
+        }
+    }
+}
+
+/// A look at the whole level from its south side, for levels without a camera.
+fn overview([width, _, depth]: [f32; 3]) -> View {
+    let eye = Vec3::new(0.0, width.max(depth) * 0.6, depth * 0.9);
+    let forward = (eye * -1.0).normalize();
+    let far = eye.length() * 4.0;
+    View {
+        eye,
+        forward,
+        up: Vec3::Y,
+        fov_y: 60_f32.to_radians(),
+        near: 0.1,
+        far,
+    }
+}
+
+fn rows(at: Transform) -> Rows {
+    let [x, y, z] = [
+        Vec3::X * at.scale.x,
+        Vec3::Y * at.scale.y,
+        Vec3::Z * at.scale.z,
+    ]
+    .map(|axis| at.rotation.rotate_vec(axis));
+    let t = at.translation;
+    [
+        [x.x, y.x, z.x, t.x],
+        [x.y, y.y, z.y, t.y],
+        [x.z, y.z, z.z, t.z],
+    ]
+}

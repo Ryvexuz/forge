@@ -1,6 +1,6 @@
 //! Standalone playable desktop game binary `broadsword-game` (`game-runtime`).
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use game_runtime::manifest::{run_manifest_interactive, run_manifest_smoke_session};
@@ -9,6 +9,7 @@ use game_runtime::play::{
     run_game_smoke_campaign, run_game_smoke_session_with_level, run_interactive_campaign,
     run_interactive_with_level_path,
 };
+use game_runtime::world::{self, Source};
 use live_link::level::PlayableLevel;
 
 fn main() -> ExitCode {
@@ -20,6 +21,8 @@ fn main() -> ExitCode {
     let mut play = false;
     let mut corrupt_sim = false;
     let mut renderer = RendererChoice::Auto;
+    let mut export: Option<PathBuf> = None;
+    let mut slot: Option<String> = None;
     let mut i = 0usize;
     while i < args.len() {
         match args[i].as_str() {
@@ -64,6 +67,22 @@ fn main() -> ExitCode {
                     }
                 }
             }
+            "--export" => {
+                i += 1;
+                let Some(val) = args.get(i) else {
+                    eprintln!("broadsword_game: error: --export requires a new folder");
+                    return ExitCode::from(1);
+                };
+                export = Some(PathBuf::from(val));
+            }
+            "--slot" => {
+                i += 1;
+                let Some(val) = args.get(i) else {
+                    eprintln!("broadsword_game: error: --slot requires a name");
+                    return ExitCode::from(1);
+                };
+                slot = Some(val.clone());
+            }
             "--campaign" => {
                 campaign = true;
             }
@@ -75,7 +94,7 @@ fn main() -> ExitCode {
             }
             "--help" | "-h" => {
                 println!(
-                    "Usage: broadsword-game [--campaign] [--level <path.bslevel>] [--manifest <export_manifest.json> [--play]] [--smoke-frames <n>] [--corrupt-sim] [--renderer auto|gpu|cpu]\n  Default (no args): opens interactive 3-stage 1280x720 desktop campaign.\n  --manifest checks an exported game and steps it for a few frames. Add --play to open it in a window. --smoke-frames always runs the check.\n  --renderer picks who draws the window: auto uses the GPU and falls back to the CPU, gpu fails without one."
+                    "Usage: broadsword-game [--campaign] [--level <path.bslevel>] [--manifest <export_manifest.json> [--play]] [--smoke-frames <n>] [--corrupt-sim] [--renderer auto|gpu|cpu]\n       broadsword-game --level <version 2 .bslevel> [--smoke-frames <n> | --slot <name> | --export <new folder>]\n  Default (no args): opens interactive 3-stage 1280x720 desktop campaign.\n  --manifest checks an exported game and steps it for a few frames. Add --play to open it in a window. --smoke-frames always runs the check.\n  --renderer picks who draws the window: auto uses the GPU and falls back to the CPU, gpu fails without one.\n  --slot names the saved game that a version 2 level continues, `main` by default.\n  --export writes the game around a version 2 level to a folder that runs anywhere."
                 );
                 return ExitCode::SUCCESS;
             }
@@ -89,6 +108,32 @@ fn main() -> ExitCode {
 
     if play && manifest_path.is_none() {
         eprintln!("broadsword_game: error: --play requires --manifest");
+        return ExitCode::from(1);
+    }
+    let source = match (&manifest_path, &level_path) {
+        (Some(path), _) if world::is_package(path) => Some(Source::Package(path)),
+        (None, Some(path)) if world::is_level(path) => Some(Source::Level(path)),
+        _ => None,
+    };
+    if let Some(source) = source {
+        let old = campaign || corrupt_sim || renderer == RendererChoice::Cpu;
+        let result = if old {
+            Err("--campaign, --corrupt-sim and --renderer cpu do not go with version 2 levels".to_owned())
+        } else {
+            // Like for older packages, a manifest without --play is only checked.
+            let checked = smoke_frames.or((manifest_path.is_some() && !play).then_some(8));
+            run_world(source, checked, slot.as_deref(), export.as_deref())
+        };
+        return match result {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("broadsword_game: error: {err}");
+                ExitCode::from(1)
+            }
+        };
+    }
+    if export.is_some() || slot.is_some() {
+        eprintln!("broadsword_game: error: --export and --slot need a version 2 level");
         return ExitCode::from(1);
     }
     let checks_only = smoke_frames.is_some() || corrupt_sim || (manifest_path.is_some() && !play);
@@ -212,4 +257,32 @@ fn main() -> ExitCode {
     }
 
     ExitCode::SUCCESS
+}
+
+/// Checks, exports or plays a version 2 level.
+fn run_world(
+    source: Source<'_>,
+    smoke_frames: Option<usize>,
+    slot: Option<&str>,
+    export: Option<&Path>,
+) -> Result<(), String> {
+    match (smoke_frames, export, source) {
+        (None, Some(target), Source::Level(level)) => {
+            let project = world::Project::open(level)?;
+            let player = world::Player::current()?;
+            let package = world::export(&project, target, &project.name(), &player)?;
+            println!(
+                "broadsword_game: ok exported={} files={}",
+                target.display(),
+                package.paths().count()
+            );
+            Ok(())
+        }
+        (None, None, _) => world::play(source, slot.unwrap_or("main")),
+        (Some(frames), None, _) => {
+            println!("broadsword_game: ok {}", world::smoke(source, frames)?);
+            Ok(())
+        }
+        (_, Some(_), _) => Err("--export needs a version 2 --level and nothing else".to_owned()),
+    }
 }

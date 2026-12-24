@@ -394,20 +394,20 @@ impl ScriptRuntime {
         hash.update(&self.shared.time.get().to_bits().to_le_bytes());
         for (id, instance) in &self.instances {
             hash.update(&id.to_le_bytes());
-            ScriptValue::Text(instance.script.to_string()).hash(&mut hash);
+            ScriptValue::Text(instance.script.to_string()).add_to_hash(&mut hash);
             hash.update(&[u8::from(instance.started), u8::from(instance.stopped)]);
             hash.update(&instance.rng.clone().next_u64().to_le_bytes());
             if let Some(state) = self.state(*id) {
-                state.hash(&mut hash);
+                state.add_to_hash(&mut hash);
             }
         }
         self.shared.timers.borrow().hash(&mut hash);
         for (target, event) in self.shared.events.borrow().iter() {
             hash.update(&target.unwrap_or(0).to_le_bytes());
             hash.update(&event.sender.unwrap_or(0).to_le_bytes());
-            ScriptValue::Text(event.name.clone()).hash(&mut hash);
+            ScriptValue::Text(event.name.clone()).add_to_hash(&mut hash);
             if let Some(data) = &event.data {
-                data.hash(&mut hash);
+                data.add_to_hash(&mut hash);
             }
         }
         hash.finish()

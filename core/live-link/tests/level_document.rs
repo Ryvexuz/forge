@@ -81,6 +81,7 @@ entity 1 "Spieler Größe"
 entity 2 "Eye"
   parent 1
   position 0 1.6 0
+  collider capsule 0.3 1.7 character 70 friction 0.5 bounce 0
   camera fov 70 near 0.1 far 500 active
 
 entity 3 "Blue door"
@@ -598,6 +599,11 @@ fn broken_levels_are_refused_with_the_line_or_the_reason() {
         ),
         ("entity 1 \"a\"\ncollider mesh m dynamic 1", "dynamic mesh"),
         (
+            "entity 1 \"a\"\ncollider box 1 1 1 character 70",
+            "needs a capsule",
+        ),
+        ("entity 1 \"a\"\ncollider capsule 1 3 character 0", "mass"),
+        (
             "entity 1 \"a\"\ncollider capsule 1 1 static",
             "at least twice the radius",
         ),
@@ -755,6 +761,9 @@ fn random_damage_never_crashes_the_reader() {
     for _ in 0..4_000 {
         let mut lines: Vec<String> = clean.lines().map(str::to_owned).collect();
         for _ in 0..=rng.gen_range_usize(3) {
+            if lines.len() < 2 {
+                break;
+            }
             let at = 1 + rng.gen_range_usize(lines.len() - 1);
             match rng.gen_range_usize(6) {
                 0 => {

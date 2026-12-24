@@ -1,0 +1,6 @@
+# Controls of this game. A minus sign turns one around. Actions that are missing here keep the
+# engine's defaults. Players can put a file like this in the folder of their saved games.
+[actions]
+move_x = ["d", "right", "-a", "-left", "pad:left_x", "pad:dpad_right", "-pad:dpad_left"]
+move_z = ["s", "down", "-w", "-up", "pad:left_y", "pad:dpad_down", "-pad:dpad_up"]
+menu_accept = ["enter", "space", "pad:south"]
