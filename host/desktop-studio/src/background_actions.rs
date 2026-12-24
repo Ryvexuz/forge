@@ -155,7 +155,7 @@ impl MeshSelection {
 #[derive(Debug)]
 struct ActiveImport {
     owner: ActionOwner,
-    selection: MeshSelection,
+    selection: Option<MeshSelection>,
     path: PathBuf,
     source: FileRevision,
     file_name: String,
@@ -498,6 +498,14 @@ impl Drop for State {
 }
 
 impl State {
+    /// Once the owner installs another scene, even switching back to one
+    /// with identical bounds must not revive an earlier import request.
+    pub(crate) fn scene_replaced(&mut self) {
+        if let Some(import) = &mut self.import {
+            import.selection = None;
+        }
+    }
+
     /// The state for a project that replaces this one: settings, but no work.
     pub(crate) fn for_next_project(&self) -> Self {
         Self {
@@ -1060,6 +1068,21 @@ impl DesktopStudioApp {
         Ok(job_id)
     }
 
+    /// A biome edit gives immediate feedback while a captured package is
+    /// running. Let that package replace its own temporary feedback, without
+    /// reclaiming the line after another action, warning or session took it.
+    pub(crate) fn show_package_edit(&mut self, message: String) {
+        for active in &self.background_actions.actions {
+            if active.action == BackgroundAction::PackageGame
+                && active.owner.current(self)
+                && active.owner.owns_status(self)
+            {
+                active.owner.notice.replace(Some(message.clone()));
+            }
+        }
+        self.mode_status = message;
+    }
+
     fn finish_action(&mut self, job_id: u64) {
         let actions = &mut self.background_actions.actions;
         // A newer job may have replaced this one.
@@ -1184,7 +1207,7 @@ impl DesktopStudioApp {
         self.mode_status = format!("Importing {file_name} (job #{job_id})");
         self.background_actions.import = Some(ActiveImport {
             owner: ActionOwner::new(self),
-            selection: MeshSelection::capture(self),
+            selection: Some(MeshSelection::capture(self)),
             path,
             source,
             file_name,
@@ -1254,7 +1277,7 @@ impl DesktopStudioApp {
         } else {
             // Import has no asset records, so there is nothing to merge.
             job.wait_and_commit(&mut AssetDb::new()).and_then(|done| {
-                if selection != MeshSelection::capture(self) {
+                if selection != Some(MeshSelection::capture(self)) {
                     return Err(BridgeJobError::Bridge("scene selection changed".into()));
                 }
                 if !source.unchanged(&path) {
