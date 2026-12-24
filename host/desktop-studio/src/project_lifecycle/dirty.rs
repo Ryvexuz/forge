@@ -123,8 +123,7 @@ impl DesktopStudioApp {
     pub(crate) fn image_layer_digest(&self) -> Option<Digest> {
         self.workspace
             .interactive
-            .image_doc
-            .as_ref()
+            .editable_image_doc()
             .map(image_digest)
     }
 

@@ -1249,10 +1249,7 @@ pub fn render_mode_panel(fb: &mut StudioFramebuffer, view: &ModePanelView<'_>, a
         StudioId::Dcc => "MODEL / GENERATOR AND SCULPT",
         StudioId::Cad => "CAD SOLID AND PART",
         StudioId::Geo => "GEO DEM + BSLEVEL BRIDGE",
-        StudioId::ImageTexture if view.interactive.image_doc.is_some() => {
-            "IMAGE MULTI-LAYER PBR STUDIO"
-        }
-        StudioId::ImageTexture => "IMAGE 64x64 PAINT CANVAS",
+        StudioId::ImageTexture => layers::image_panel_title(view.interactive),
         StudioId::DevSelfHost => "DEV SELF-HOST IDE (IN-PLACE EDIT)",
         StudioId::Audio => "AUDIO 16x4 STEP SEQUENCER",
         StudioId::Media => "MEDIA NLE TIMELINE + EDL",
