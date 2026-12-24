@@ -228,6 +228,7 @@ impl DesktopStudioApp {
     /// into `dir` on the background pool. Returns the job id.
     pub fn start_daw_export(&mut self, dir: &Path) -> Result<u64, String> {
         self.require_audio_for_daw()?;
+        self.check_daw_export_sources(dir)?;
         let ws = self
             .daw_ws
             .as_deref_mut()
@@ -476,6 +477,7 @@ impl DesktopStudioApp {
             ["daw_import", _, ..] => self.import_daw_wav(Path::new(rest)),
             ["daw_export", _, ..] => {
                 self.require_audio_for_daw()?;
+                self.check_daw_export_sources(Path::new(rest))?;
                 let ws = self
                     .daw_ws
                     .as_deref_mut()
@@ -533,6 +535,7 @@ impl DesktopStudioApp {
                 Ok(self.mode_status.clone())
             }
             ["daw_save", path] => {
+                self.export_sources().check_outputs([Path::new(path)])?;
                 let ws = self
                     .daw_ws
                     .as_deref_mut()

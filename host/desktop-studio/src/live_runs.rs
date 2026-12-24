@@ -673,7 +673,9 @@ impl DesktopStudioApp {
             .map_err(LiveFailure::Discarded)?;
         let old_count = index.len();
         let mut prev_geo_doc = None;
-        let media_targets = (run.area == "media").then(|| output.target_paths());
+        // A clip can refer to a previous movie delivery, a DAW master or an
+        // individual stem. Resolve its current binding at the last owner check.
+        let media_targets = matches!(run.area, "media" | "daw").then(|| output.target_paths());
         let before_install = || {
             // Hashing the old destinations may itself take long enough for a
             // source to change or for a detached panel token to be cancelled.
