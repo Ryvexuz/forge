@@ -808,7 +808,7 @@ fn parse_master_fx(raw: &str) -> Result<AudioMasterFx, String> {
     .ok_or_else(|| format!("audio_daw unknown `pattern.master_fx` `{raw}`"))
 }
 
-fn decode_hex(raw: &str) -> Result<Vec<u8>, String> {
+pub(crate) fn decode_hex(raw: &str) -> Result<Vec<u8>, String> {
     if raw.is_empty() || !raw.len().is_multiple_of(2) {
         return Err("audio_daw `daw_v2.project_hex` must be non-empty even-length hex".into());
     }

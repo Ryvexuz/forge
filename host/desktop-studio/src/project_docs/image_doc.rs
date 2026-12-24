@@ -32,8 +32,8 @@ const MAX_LAYER_NAME_BYTES: usize = 1024;
 const MAX_TOTAL_PIXEL_TILES: usize = 256;
 const MAX_TOTAL_MASK_TILES: usize = 256;
 /// Upper bounds on compressed binary tile size before base64 decoding.
-const MAX_COMPRESSED_RGBA_TILE_BYTES: usize = 1_200_000;
-const MAX_COMPRESSED_MASK_TILE_BYTES: usize = 350_000;
+pub(crate) const MAX_COMPRESSED_RGBA_TILE_BYTES: usize = 1_200_000;
+pub(crate) const MAX_COMPRESSED_MASK_TILE_BYTES: usize = 350_000;
 
 /// Upper bound on the length of any `BSIMG 1` text that satisfies the format's
 /// dimension, layer, name, tile-count and per-tile limits. An archive stores the
@@ -1000,7 +1000,7 @@ where
     Ok(out)
 }
 
-fn encode_base64(input: &[u8]) -> String {
+pub(crate) fn encode_base64(input: &[u8]) -> String {
     let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
     for chunk in input.chunks(3) {
         let b0 = u32::from(chunk[0]);
@@ -1043,7 +1043,10 @@ const fn decode_base64_char(b: u8) -> Option<u8> {
     }
 }
 
-fn decode_base64_strict(input: &str, max_decoded_bytes: usize) -> Result<Vec<u8>, String> {
+pub(crate) fn decode_base64_strict(
+    input: &str,
+    max_decoded_bytes: usize,
+) -> Result<Vec<u8>, String> {
     let bytes = input.as_bytes();
     if bytes.is_empty() {
         return Ok(Vec::new());

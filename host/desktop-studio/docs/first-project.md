@@ -70,3 +70,36 @@ f 1 2 3
 5. To compare versions, use **Ctrl+O** from **DCC**, set the field to `desk.bssession` and press Enter. Then open `desk-copy.bssession` the same way. The original should retain your stage and timeline edits. In the copy, look for **SRC TRIS: 1** in **DCC** to confirm the imported triangle. If asked to discard changes, press Esc and review them first.
 
 See [Files and recovery](files-and-recovery.md) for backup, conflicts, job failures and recovery after an interruption.
+
+## Save a larger project and move it to another machine
+
+A bare name still creates a single `.bssession`. To keep the original, use
+**Ctrl+Shift+S** and enter a new name ending in `.bsproject`, for example
+`workshop.bsproject`. Save before importing a large image. Studio puts the
+versioned project file beside an `assets` folder and checks the size and
+SHA-256 of each referenced file when it reads it. Unchanged tiles, audio
+blocks and other identical data can share storage across saves in that folder.
+
+Keep the project file and its `assets` together. Editing or deleting a shared
+asset can break several projects and recovery copies. A normal save leaves
+older assets in place. To take only the current saved project with you, save
+your edits and run the following in the project folder. Use
+`broadsword-studio.exe` on Windows.
+
+```sh
+broadsword-studio --export-portable-project workshop.bsproject "Workshop copy"
+```
+
+Choose a new folder on a drive with hard-link support. Move the **whole**
+exported folder, then open `workshop.bsproject` inside it with **Ctrl+O**.
+Export reads the saved revision. It leaves the active project, recovery copies,
+unreferenced assets and neighboring files behind. If export reports linked
+footage, rigs, library groups or other outside files, keep the originals and
+their dependencies together. This exporter only handles self-contained
+projects. It preserves unknown documents as opaque data and cannot inspect
+links inside them. Source editor buffers keep their text, and saving those
+buffers back to source files still requires the source tree.
+
+To return to a single file, use **Save project as** with a new
+`.bssession` name. The original single-file limits apply. If the contents are
+too large, keep the `.bsproject` and its assets.

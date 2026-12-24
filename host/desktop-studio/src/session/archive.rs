@@ -1,5 +1,6 @@
 //! An opt-in root names immutable, sibling assets. The root goes through
 //! the same staged, revision-checked publication as legacy sessions.
+mod payload;
 use super::{
     MAX_DOCS, MAX_DOCS_BYTES, MAX_PROJECT_BYTES, StudioSessionData, members, storage,
     valid_doc_name,
@@ -49,7 +50,13 @@ pub(super) fn encode(path: &Path, data: &StudioSessionData) -> Result<String, St
     writeln!(root, "core={} assets/{key}", core.len()).unwrap();
     for (name, text) in data.studio_docs() {
         check_document(name, text.len())?;
-        if text.len() <= BLOCK {
+        if let Some(index) = payload::pack(path, name, text)? {
+            if index.len() > MAX_DOCS_BYTES {
+                return Err("oversized project descriptor".into());
+            }
+            let key = members::put(path, index.as_bytes())?;
+            writeln!(root, "packed={name} {} assets/{key}", index.len()).unwrap();
+        } else if text.len() <= BLOCK {
             let key = members::put(path, text.as_bytes())?;
             writeln!(root, "doc={name} {} assets/{key}", text.len()).unwrap();
         } else {
@@ -107,8 +114,15 @@ pub(super) fn decode(path: &Path, root: &str) -> Result<StudioSessionData, Strin
     let mut refs = BTreeMap::new();
     for line in lines {
         let blocked = line.starts_with("blocks=");
+        let packed = line.starts_with("packed=");
         let (name, value) = line
-            .strip_prefix(if blocked { "blocks=" } else { "doc=" })
+            .strip_prefix(if packed {
+                "packed="
+            } else if blocked {
+                "blocks="
+            } else {
+                "doc="
+            })
             .and_then(|s| s.split_once(' '))
             .ok_or("invalid document entry")?;
         if !valid_doc_name(name)
@@ -117,11 +131,18 @@ pub(super) fn decode(path: &Path, root: &str) -> Result<StudioSessionData, Strin
         {
             return Err("invalid, duplicate or unordered project document".into());
         }
-        let entry = reference(value, document_limit(name))?;
-        if blocked != (entry.1 > BLOCK) {
+        let entry = reference(
+            value,
+            if packed {
+                MAX_DOCS_BYTES
+            } else {
+                document_limit(name)
+            },
+        )?;
+        if !packed && blocked != (entry.1 > BLOCK) {
             return Err("noncanonical project document layout".into());
         }
-        refs.insert(name, entry);
+        refs.insert(name, (entry, packed));
     }
     let read = |(key, len)| {
         String::from_utf8(members::get(path, key, len)?)
@@ -136,8 +157,10 @@ pub(super) fn decode(path: &Path, root: &str) -> Result<StudioSessionData, Strin
     if data.core_text() != core {
         return Err("noncanonical project settings".into());
     }
-    for (name, (key, len)) in refs {
-        let text = if len <= BLOCK {
+    for (name, ((key, len), packed)) in refs {
+        let text = if packed {
+            payload::unpack(path, name, &read((key, len))?)?
+        } else if len <= BLOCK {
             read((key, len))?
         } else {
             let index = members::get(path, key, len.div_ceil(BLOCK) * KEY_BYTES)?;
@@ -149,6 +172,7 @@ pub(super) fn decode(path: &Path, root: &str) -> Result<StudioSessionData, Strin
             }
             String::from_utf8(bytes).map_err(|_| "invalid document encoding")?
         };
+        check_document(name, text.len())?;
         data.studio_docs.insert(name.to_owned(), text);
     }
     data.project_origin = true;

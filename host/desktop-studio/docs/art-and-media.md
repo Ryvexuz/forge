@@ -35,7 +35,7 @@ Layer rows show index, opacity, mask and default channel. `auto` uses the layer 
 
 Albedo uses sRGB. Normal and ORM use linear data (`LIN`). ORM packs occlusion, roughness and metallic into red, green and blue. Studio reads PNG and JPEG as sRGB, applying supported EXIF orientation. It treats the first OpenEXR layer as premultiplied linear data.
 
-Convert other formats first. If import or save fails, try a smaller image. Limits include 4096 pixels per side, 64 layers and 256 occupied pixel tiles of 256 × 256 pixels across the stack. Studio documents share an 8 MiB encoded project budget.
+Convert other formats first. If import or save fails, try a smaller image. Limits include 4096 pixels per side, 64 layers and 256 occupied pixel tiles of 256 × 256 pixels across the stack. In a `.bssession`, studio documents share an 8 MiB encoded budget. For larger editable images, [save a `.bsproject`](first-project.md#save-a-larger-project-and-move-it-to-another-machine) before importing. Image dimensions, layers and tile counts still apply.
 
 ## Check the object and lighting
 

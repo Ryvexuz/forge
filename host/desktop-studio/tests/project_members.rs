@@ -498,3 +498,28 @@ fn portable_cli_exports_from_an_unrelated_working_directory() {
         StudioSessionData::load_from_path(&dir.0.join("moved copy/scene.bsproject")).unwrap();
     assert_eq!(loaded.studio_doc("notes"), Some(NOTES));
 }
+
+#[test]
+fn a_valid_checksum_never_authorizes_an_unknown_version_or_path() {
+    let dir = Folder::new();
+    let project = dir.project("validation", "scene.bsproject");
+    data(&[("notes", NOTES)]).save_to_path(&project).unwrap();
+    let original = fs::read_to_string(&project).unwrap();
+    let (body, _) = original.rsplit_once("project_sha256=").unwrap();
+    for changed in [
+        body.replace("BSPROJECT 1", "BSPROJECT 2"),
+        body.replace(" assets/", " ../assets/"),
+        body.replace(" assets/", " /assets/"),
+        body.replace("doc=notes ", "doc=notes 0"),
+        body.replace("doc=notes ", "blocks=notes "),
+        format!("{body}{}\n", body.lines().last().unwrap()),
+    ] {
+        let root = format!("{changed}project_sha256={}\n", hash(changed.as_bytes()));
+        fs::write(&project, &root).unwrap();
+        assert!(
+            StudioSessionData::load_from_path(&project).is_err(),
+            "{root}"
+        );
+        assert_eq!(fs::read_to_string(&project).unwrap(), root);
+    }
+}
