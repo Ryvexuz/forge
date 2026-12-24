@@ -13,7 +13,7 @@ Cells divide the positive octant box into five linear tetrahedra each. The small
 
 The y=0 and z=0 normal displacements vanish by symmetry. Free fixes x only at the origin. BothEnds fixes x on both x faces and allows lateral strain. The output exposes the temperature vertices, all displacement nodes, support indices, reaction forces in N, and net support moment in N·m around the origin. Heat and resultant balance checks use 1e-7 times the heat or nodal load scale (floor 1 W or 1 N). Moment uses the force tolerance times the longest dimension.
 
-The thermal_box tests cover closed-form affine temperature and free displacement fields, uniform restrained expansion and contraction, and refinement under volumetric heating. They are local analytical checks. A matched published COMSOL model and any transport coupling to CFD remain open.
+The thermal_box tests cover closed-form affine temperature and free displacement fields, uniform restrained expansion and contraction, and refinement under volumetric heating. They are local analytical checks. Transport coupling to CFD remains open.
 
 ## Coupled thermal problem (GAP2-08)
 
@@ -23,3 +23,14 @@ The thermal_box tests cover closed-form affine temperature and free displacement
 * CFD handoff: `WallHeatFlux` carries a per-face heat flux from fluid into solid. The solution returns a `WallCoupling` per face (mean wall temperature, area, heat in), in the same order. A connected component with no fixed temperature and no h > 0 face is rejected as singular.
 * `solve_steady` and `solve_transient` (backward Euler with consistent capacity) report an `EnergyBalance` covering sources, Dirichlet reactions, convection, prescribed flux, CFD wall flux, the storage rate and the residual.
 * Evidence (`tests/coupled_thermal.rs`): a two-material wall with a fixed temperature on one side and Robin on the other matches the series resistance L1/k1 + L2/k2 + 1/h to < 1e-4 relative (measured about 5e-14). The 3D box reproduces the same 1D solution. The energy balance closes to < 1e-9 relative, in 1D and 3D, with sources, Robin, prescribed flux and CFD wall flux.
+
+## Published comparison
+
+`tests/published_beam.rs` rebuilds the COMSOL 6.4 verification model [Thermally Loaded Beam](https://doc.comsol.com/6.4/doc/com.comsol.help.models.sme.thermally_loaded_beam/thermally_loaded_beam.html): a 3 m simply supported steel beam, 0.04 m square, with 50 K across its depth and 50 K across its width. COMSOL uses beam elements with the gradients typed in. This test uses a solid mesh, solves conduction from the heat through the four side faces, and applies the resulting temperatures as thermal strain.
+
+| Midspan deflection | COMSOL | Here |
+| --- | ---: | ---: |
+| Vertical | 15.5 mm | 15.47 mm |
+| Total transverse | 21.9 mm | 21.88 mm |
+
+The test also checks the closed-form deflection, the axial growth, zero support forces and a coarser mesh.

@@ -1,5 +1,5 @@
 use std::collections::BTreeMap;
-use std::f64::consts::FRAC_PI_6;
+use std::f64::consts::{FRAC_PI_6, PI};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -617,6 +617,173 @@ fn e2e_10_part_assembly_drawing_and_dxf_roundtrip() {
     assert_eq!(report.line_count, total_edges);
     assert_eq!(report.circle_count, total_circles);
     assert_eq!(report.dimension_count, total_dims);
+}
+
+/// Drive the rail, the carriage and the swing arm to one position.
+fn drive(asm: &mut Assembly, rail_mm: f64, carriage_mm: f64, swing_rad: f64) {
+    let mut driven = 0;
+    for mate in &mut asm.mates {
+        match (&mut mate.kind, mate.part_a.0, mate.part_b.0) {
+            (MateKind::Slider { offset_mm, .. }, 1, 2) => *offset_mm = Some(rail_mm),
+            (MateKind::Distance { distance_mm, .. }, 2, 4) => *distance_mm = carriage_mm,
+            (MateKind::Revolute { angle_rad, .. }, 5, 6) => *angle_rad = Some(swing_rad),
+            _ => continue,
+        }
+        driven += 1;
+    }
+    assert_eq!(driven, 3);
+}
+
+/// Every part's origin and turn about Z, worked out by hand from the mate
+/// dimensions instead of the solver.
+fn expected_poses(rail_mm: f64, carriage_mm: f64, swing_rad: f64) -> [(Vec3, f64); 10] {
+    let rail = [rail_mm, 15.0, 20.0];
+    let carriage = [rail[0] + carriage_mm, rail[1], rail[2] + 15.0];
+    let pin = [carriage[0] + 20.0, carriage[1] + 45.0, carriage[2] + 18.0];
+    let arm = [pin[0], pin[1], pin[2] + 20.0];
+    let shaft = [
+        arm[0] + 60.0 * swing_rad.cos(),
+        arm[1] + 60.0 * swing_rad.sin(),
+        arm[2] + 12.0,
+    ];
+    [
+        ([0.0; 3], 0.0),
+        (rail, 0.0),
+        ([20.0, 85.0, 20.0], 0.0),
+        (carriage, 0.0),
+        (pin, 0.0),
+        (arm, swing_rad),
+        (shaft, swing_rad),
+        ([shaft[0], shaft[1], shaft[2] + 15.0], swing_rad),
+        ([pin[0], pin[1], pin[2] + 5.0], 0.0),
+        ([180.0, 15.0, 20.0], 0.0),
+    ]
+}
+
+/// Move the mechanism as a user drags it: each solve starts from the last
+/// pose. Every part must follow its mates all the way out and back, and the
+/// DXF drawn at a stop must show the parts where they are at that stop.
+#[test]
+fn ten_parts_follow_their_mates_through_a_full_stroke_and_redraw() {
+    const STEPS: usize = 48;
+    let opts = SolverOptions::default();
+    let mut asm = build_10_part_assembly();
+    // Point-to-point distances also hold for a mirrored part, 11 degrees away
+    // on the right rail. The solver keeps the side a part starts on, so place
+    // every part roughly where it belongs, as a user would.
+    for (part, (origin, turn)) in asm
+        .parts
+        .iter_mut()
+        .zip(expected_poses(20.0, 50.0, FRAC_PI_6))
+        .skip(1)
+    {
+        let placed = Se3::from_axis_angle([0.0, 0.0, 1.0], turn, origin).unwrap();
+        let off = Se3::from_axis_angle([1.0, -2.0, 2.0], 0.03, [1.0, -1.5, 0.8]).unwrap();
+        part.initial_pose = placed.compose(&off);
+    }
+    let mut drawings = Vec::new();
+    let mut worst = 0.0_f64;
+    let mut most_iterations = 0;
+    // Out over the first half and back to the start over the second.
+    for step in 0..=2 * STEPS {
+        let t = (step as f64 / STEPS as f64 * PI).cos().mul_add(-0.5, 0.5);
+        let (rail, carriage) = (20.0 - 15.0 * t, 50.0 + 65.0 * t);
+        let swing = FRAC_PI_6 - 200.0_f64.to_radians() * t;
+        drive(&mut asm, rail, carriage, swing);
+        let solved = solve_assembly(&asm, &opts)
+            .unwrap_or_else(|e| panic!("step {step} of the stroke: {e:?}"));
+        most_iterations = most_iterations.max(solved.iterations);
+        assert_eq!(solved.poses.len(), 10);
+        for (i, (origin, turn)) in expected_poses(rail, carriage, swing).into_iter().enumerate() {
+            let pose = &solved.poses[&PartId(i as u64 + 1)];
+            assert_se3_orthonormal(pose, &format!("step {step} part {}", i + 1));
+            // Compare a full frame, so a flipped or twisted part also fails.
+            for (local, turned) in [
+                ([0.0; 3], [0.0; 3]),
+                ([1.0, 0.0, 0.0], [turn.cos(), turn.sin(), 0.0]),
+                ([0.0, 0.0, 1.0], [0.0, 0.0, 1.0]),
+            ] {
+                let actual = pose.transform_point(local);
+                for axis in 0..3 {
+                    let error = (actual[axis] - origin[axis] - turned[axis]).abs();
+                    worst = worst.max(error);
+                    assert!(
+                        error < 1e-4,
+                        "step {step} part {} is {error} mm away on axis {axis}: {actual:?}",
+                        i + 1
+                    );
+                }
+            }
+        }
+        if step % (STEPS / 4) == 0 {
+            let sheet = generate_orthographic_drawing(
+                &solved,
+                &[ViewKind::Front, ViewKind::Top, ViewKind::Right],
+                "Stroke",
+            )
+            .unwrap();
+            let text = export_dxf_r12(&sheet).unwrap();
+            verify_dxf_round_trip(&sheet, &text, 1e-5).unwrap();
+            check_drawn_position(&sheet, &text, rail, carriage, swing);
+            drawings.push(text);
+        }
+        for part in &mut asm.parts {
+            part.initial_pose = solved.poses[&part.id];
+        }
+    }
+    println!("stroke worst error {worst:.3e} mm, at most {most_iterations} iterations");
+    assert_eq!(drawings.len(), 9);
+    for pair in drawings.windows(2) {
+        assert_ne!(pair[0], pair[1], "the drawing did not follow the motion");
+    }
+}
+
+/// The plan view, read from the DXF text alone, has the shaft collar where
+/// the arm carries it, measured from the fixed base plate.
+fn check_drawn_position(
+    sheet: &assemblies_drawings::drawing::DrawingSheet,
+    dxf: &str,
+    rail: f64,
+    carriage: f64,
+    swing: f64,
+) {
+    let entities = parse_dxf_r12(dxf).unwrap().entities;
+    let expected = expected_poses(rail, carriage, swing);
+    // The sheet can only shift a view. The base plate starts at the origin,
+    // so the shift is where the plan puts its corner.
+    let plan = sheet.views.iter().find(|v| v.kind == ViewKind::Top).unwrap();
+    let corner = plan
+        .edges
+        .iter()
+        .filter(|e| e.part_id == PartId(1))
+        .flat_map(|e| [e.start, e.end])
+        .fold([f64::INFINITY; 2], |m, p| [m[0].min(p[0]), m[1].min(p[1])]);
+    let drawn = |x: f64, y: f64, r: f64| {
+        entities.iter().any(|e| {
+            matches!(e, DxfEntity::Circle { cx, cy, radius, .. }
+                if (cx - corner[0] - x).abs() < 1e-4
+                    && (cy - corner[1] - y).abs() < 1e-4
+                    && (radius - r).abs() < 1e-6)
+        })
+    };
+    let collar = expected[7].0;
+    assert!(
+        drawn(collar[0], collar[1], 10.0),
+        "no collar at {collar:?} in the plan for rail {rail}, carriage {carriage}, swing {swing}"
+    );
+    assert!(!drawn(collar[0] + 1.0, collar[1], 10.0));
+    // The rail's long edge moves with its slider.
+    let edge = expected[1].0;
+    assert!(
+        entities.iter().any(|e| {
+            matches!(e, DxfEntity::Line { x1, y1, x2, y2, .. }
+                if [(x1, y1), (x2, y2)].iter().any(|(x, y)| {
+                    (*x - corner[0] - edge[0]).abs() < 1e-4
+                        && (*y - corner[1] - edge[1]).abs() < 1e-4
+                }))
+        }),
+        "no rail corner at {edge:?} in the plan"
+    );
 }
 
 #[test]
