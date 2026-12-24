@@ -327,6 +327,48 @@ impl StudioTextEngine {
         layout.width.ceil() as i32
     }
 
+    pub fn measure_width_px(&mut self, text: &str, font_size_px: f32, bold: bool) -> f32 {
+        if text.is_empty() {
+            return 0.0;
+        }
+        self.get_or_layout(text, font_size_px, bold).width
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_text_px(
+        &mut self,
+        pixels: &mut [u32],
+        fb_w: usize,
+        fb_h: usize,
+        x: f32,
+        y_top: f32,
+        font_size_px: f32,
+        bold: bool,
+        text_str: &str,
+        rgba: [u8; 4],
+        clip: [i32; 4],
+    ) {
+        if text_str.is_empty() {
+            return;
+        }
+        let mut layout = self.get_or_layout(text_str, font_size_px, bold);
+        for line in &mut layout.lines {
+            for run in &mut line.runs {
+                run.color = rgba;
+            }
+        }
+        self.glyph_cache.draw_layout_into_bgra_u32(
+            &layout,
+            &self.fonts,
+            x,
+            y_top,
+            pixels,
+            fb_w,
+            fb_h,
+            clip,
+        );
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn draw_text(
         &mut self,

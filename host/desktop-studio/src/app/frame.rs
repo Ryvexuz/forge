@@ -886,6 +886,10 @@ impl DesktopStudioApp {
             sculpt_mode: self.sculpt_mode,
             brush: self.brush,
             is_imported_mesh: self.vis_scene_source == VisBufferSceneSource::ImportedMesh,
+            imported_geo_overlays: self
+                .imported_geo_dataset
+                .as_ref()
+                .map(|dataset| dataset.overlays.len()),
             use_gpu_two_pass: self.use_gpu_two_pass && self.last_gpu_cut_stats.is_some(),
             last_gpu_cut_stats: self.last_gpu_cut_stats,
             interactive: &self.workspace.interactive,

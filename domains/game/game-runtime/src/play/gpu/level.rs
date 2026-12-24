@@ -5,8 +5,7 @@
 //! reach.
 use super::super::runner::{BEACON, Finish, PLATE as PLATE_TINT, Rig, Ring};
 use super::super::{
-    LevelMeshes, PlayableGame, SourceMesh, TERRAIN_GRID_N, TERRAIN_WORLD_SIZE, WORLD_HALF, cross3,
-    jewel, norm3,
+    LevelMeshes, PlayableGame, SourceMesh, TERRAIN_GRID_N, cross3, jewel, norm3,
 };
 use super::look::{GROUND, LEAF, Look, STONE, TRUNK, textures};
 use super::{ALERT, Vec3, linear, paint};
@@ -29,6 +28,7 @@ const GROUND_N: usize = TERRAIN_GRID_N * 2;
 /// Builds everything that stays put. Also returns the lowest ground.
 pub(super) fn world(game: &PlayableGame, look: &Look) -> (World, f32) {
     let LevelMeshes {
+        size: (size_x, size_z),
         terrain,
         terrain_heights: heights,
         props,
@@ -41,6 +41,7 @@ pub(super) fn world(game: &PlayableGame, look: &Look) -> (World, f32) {
         });
     let span = (hi - lo).max(1.0);
 
+    let half = [size_x * 0.5, size_z * 0.5];
     let map = GroundMap::new(game, &heights);
     let mut far = Mesh::default();
     let (mut trunks, mut leaves) = (Mesh::default(), Mesh::default());
@@ -49,10 +50,10 @@ pub(super) fn world(game: &PlayableGame, look: &Look) -> (World, f32) {
         let (shelf, objects) = split_ground(scenery);
         let (slopes, near): (Vec<_>, Vec<_>) = shelf.into_iter().partition(|tri| {
             tri.iter()
-                .all(|&i| beyond(scenery.positions[i as usize]) > FAR_EDGE_M - 0.5)
+                .all(|&i| beyond(half, scenery.positions[i as usize]) > FAR_EDGE_M - 0.5)
         });
         append(&mut far, scenery, &near);
-        roughen(&mut far, scenery, &slopes);
+        roughen(&mut far, scenery, &slopes, half);
         standing(scenery, &objects, &mut trunks, &mut leaves);
     }
     // The ground material paints itself. Vertex colours are for everything else.
@@ -90,7 +91,7 @@ pub(super) fn world(game: &PlayableGame, look: &Look) -> (World, f32) {
     debug_assert_eq!(instances[0].mesh, STATIC);
 
     let grid = &game.gi_grid;
-    let half = 0.5 * grid.cell_size;
+    let centre = 0.5 * grid.cell_size;
     // The grid holds sun and sky light that reached each cell. Its brightness says how open the
     // cell is and how much the ground around it throws back.
     let samples = grid.irradiance.iter().map(|&[r, g, b]| {
@@ -105,7 +106,7 @@ pub(super) fn world(game: &PlayableGame, look: &Look) -> (World, f32) {
         instances,
         grass,
         light_volume: Some(LightVolume {
-            origin: grid.origin.map(|v| v + half),
+            origin: grid.origin.map(|v| v + centre),
             spacing: grid.cell_size,
             size: [grid.nx, grid.ny, grid.nz].map(|v| v as u32),
             samples: samples.collect(),
@@ -144,7 +145,7 @@ fn standing(mesh: &SourceMesh, tris: &[[u32; 3]], trunks: &mut Mesh, leaves: &mu
 fn ground(game: &PlayableGame, map: &GroundMap) -> Mesh {
     let side = GROUND_N + 1;
     let vertices = (0..side * side).map(|i| {
-        let (x, z) = (ground_at(i % side), ground_at(i / side));
+        let [x, z] = map.at(i % side, i / side);
         let position = [x, game.terrain_height_at(x, z), z];
         Vertex {
             openness: map.open[i],
@@ -160,10 +161,6 @@ fn ground(game: &PlayableGame, map: &GroundMap) -> Mesh {
         mesh.indices.extend([a, c, b, b, c, d]);
     }
     mesh
-}
-
-fn ground_at(i: usize) -> f32 {
-    i as f32 * (TERRAIN_WORLD_SIZE / GROUND_N as f32) - WORLD_HALF
 }
 
 /// Splits scenery into the ground that continues the play area and the objects standing on it.
@@ -189,9 +186,9 @@ fn split_ground(mesh: &SourceMesh) -> (Vec<[u32; 3]>, Vec<[u32; 3]>) {
         .partition(|tri| root(&mut parent, tri[0]) == shelf)
 }
 
-/// Metres outside the square play area.
-fn beyond([x, _, z]: Vec3) -> f32 {
-    x.abs().max(z.abs()) - WORLD_HALF
+/// Metres outside the play area, which reaches `half` from the origin along x and z.
+fn beyond(half: [f32; 2], [x, _, z]: Vec3) -> f32 {
+    (x.abs() - half[0]).max(z.abs() - half[1])
 }
 
 /// Ridged relief in 0..=1, in world metres.
@@ -206,9 +203,9 @@ const FAR_EDGE_M: f32 = 10.0;
 
 /// Subdivides the distant slopes and carves crags into them. Relief starts from zero at the
 /// shelf, and an unchanged copy just underneath closes the hairline between the two densities.
-fn roughen(out: &mut Mesh, mesh: &SourceMesh, tris: &[[u32; 3]]) {
+fn roughen(out: &mut Mesh, mesh: &SourceMesh, tris: &[[u32; 3]], half: [f32; 2]) {
     const SPLIT: usize = 6;
-    let ramp = |p: Vec3| ((beyond(p) - FAR_EDGE_M) / 16.0).clamp(0.0, 1.0);
+    let ramp = |p: Vec3| ((beyond(half, p) - FAR_EDGE_M) / 16.0).clamp(0.0, 1.0);
     let mut backing = SourceMesh {
         positions: mesh.positions.clone(),
         normals: mesh.normals.clone(),
@@ -281,6 +278,8 @@ fn roughen(out: &mut Mesh, mesh: &SourceMesh, tris: &[[u32; 3]]) {
 
 /// Smooth normals and baked openness at every vertex of the playable ground.
 struct GroundMap {
+    /// Metres across the ground, along x and z.
+    size: [f32; 2],
     open: Vec<f32>,
     normals: Vec<Vec3>,
 }
@@ -288,11 +287,12 @@ struct GroundMap {
 impl GroundMap {
     fn new(game: &PlayableGame, heights: &[f32]) -> Self {
         const N: usize = GROUND_N + 1;
-        let step = TERRAIN_WORLD_SIZE / GROUND_N as f32;
-        let world = ground_at;
+        let size = <[f32; 2]>::from(game.terrain_world_extent());
+        let step = size.map(|v| v / GROUND_N as f32);
         // A uniform cubic B-spline over the collision samples has continuous curvature, so the
         // grid cannot show up in the lighting.
-        let cell = TERRAIN_WORLD_SIZE / TERRAIN_GRID_N as f32;
+        let cell = size.map(|v| v / TERRAIN_GRID_N as f32);
+        let fine = GROUND_N as f32 / TERRAIN_GRID_N as f32;
         let sample = |ix: isize, iz: isize| {
             let c = |v: isize| v.clamp(0, TERRAIN_GRID_N as isize) as usize;
             heights[c(iz) * (TERRAIN_GRID_N + 1) + c(ix)]
@@ -316,10 +316,10 @@ impl GroundMap {
         let mut smoothed = Vec::with_capacity(N * N);
         let mut normals = Vec::with_capacity(N * N);
         for z in 0..N {
-            let gz = (world(z) + WORLD_HALF) / cell;
+            let gz = z as f32 / fine;
             let (bz, dz) = basis(gz.fract());
             for x in 0..N {
-                let gx = (world(x) + WORLD_HALF) / cell;
+                let gx = x as f32 / fine;
                 let (bx, dx) = basis(gx.fract());
                 let (mut h, mut sx, mut sz) = (0.0, 0.0, 0.0);
                 for j in 0..4 {
@@ -331,7 +331,7 @@ impl GroundMap {
                     }
                 }
                 smoothed.push(h);
-                normals.push(norm3([-sx / cell, 1.0, -sz / cell], [0.0, 1.0, 0.0]));
+                normals.push(norm3([-sx / cell[0], 1.0, -sz / cell[1]], [0.0, 1.0, 0.0]));
             }
         }
         let open = (0..N * N)
@@ -353,13 +353,14 @@ impl GroundMap {
                     for reach in [1, 3, 6, 11] {
                         let at = |v: isize| v.clamp(0, N as isize - 1) as usize;
                         let h = smoothed[at(z + dz * reach) * N + at(x + dx * reach)];
-                        let run = reach as f32 * step * ((dx * dx + dz * dz) as f32).sqrt();
+                        let run =
+                            reach as f32 * (dx as f32 * step[0]).hypot(dz as f32 * step[1]);
                         rise = rise.max((h - smoothed[i]) / run);
                     }
                     // One minus the sine of the horizon angle.
                     open += 0.125 * (1.0 - rise / (1.0 + rise * rise).sqrt());
                 }
-                let (wx, wz) = (world(i % N), world(i / N));
+                let [wx, wz] = ground_at(size, i % N, i / N);
                 for prop in &game.props {
                     let d2 = (wx - prop.pos[0]).powi(2) + (wz - prop.pos[2]).powi(2);
                     let r = prop.radius;
@@ -370,29 +371,47 @@ impl GroundMap {
                 open
             })
             .collect();
-        Self { open, normals }
+        Self {
+            size,
+            open,
+            normals,
+        }
+    }
+
+    fn at(&self, x: usize, z: usize) -> [f32; 2] {
+        ground_at(self.size, x, z)
     }
 
     fn normal(&self, x: f32, z: f32) -> Vec3 {
-        let at = |v: f32| {
-            (((v + WORLD_HALF) / TERRAIN_WORLD_SIZE * GROUND_N as f32 + 0.5) as usize).min(GROUND_N)
+        let at = |v: f32, size: f32| {
+            ((v / size + 0.5) * GROUND_N as f32 + 0.5).clamp(0.0, GROUND_N as f32) as usize
         };
-        self.normals[at(z) * (GROUND_N + 1) + at(x)]
+        self.normals[at(z, self.size[1]) * (GROUND_N + 1) + at(x, self.size[0])]
     }
+}
+
+/// Where a corner of the ground mesh is, along x and z.
+fn ground_at(size: [f32; 2], x: usize, z: usize) -> [f32; 2] {
+    let at = |i: usize, size: f32| i as f32 * (size / GROUND_N as f32) - size * 0.5;
+    [at(x, size[0]), at(z, size[1])]
 }
 
 /// Loose stones, seeded per square metre so a level always looks the same.
 fn scatter_stones(game: &PlayableGame, look: &Look) -> Mesh {
     let mut mesh = Mesh::default();
-    let half = WORLD_HALF as i32;
+    let half = <[f32; 2]>::from(game.terrain_world_extent()).map(|v| v * 0.5);
+    let [cells_x, cells_z] = half.map(|v| v.ceil() as i32);
     let mut rng = SplitMix64::new(game.biome_theme.canopy_seed ^ 0x5745_4e4f);
     let mut roll = |lo: f32, hi: f32| rng.range_f64(f64::from(lo), f64::from(hi)) as f32;
-    for iz in -half..half {
-        for ix in -half..half {
+    for iz in -cells_z..cells_z {
+        for ix in -cells_x..cells_x {
             if roll(0.0, 1.0) > look.scree {
                 continue;
             }
             let (x, z) = (ix as f32 + roll(0.0, 1.0), iz as f32 + roll(0.0, 1.0));
+            if x.abs() > half[0] || z.abs() > half[1] {
+                continue;
+            }
             // Mostly pebbles. Nothing is tall enough to look like it should block the runner.
             let size = 0.045 + 0.22 * roll(0.0, 1.0).powi(4);
             let squash = roll(0.5, 0.8);
@@ -453,9 +472,10 @@ fn scatter_grass(
 ) -> Vec<Blade> {
     let mut rng = SplitMix64::new(game.biome_theme.canopy_seed ^ 0x4752_4153);
     let mut blades = Vec::new();
-    for _ in 0..(look.grass_density * TERRAIN_WORLD_SIZE * TERRAIN_WORLD_SIZE) as usize {
+    let [size_x, size_z] = map.size;
+    for _ in 0..(look.grass_density * size_x * size_z) as usize {
         let mut roll = || rng.next_f64_unit() as f32;
-        let [x, z] = [roll(), roll()].map(|v| v * TERRAIN_WORLD_SIZE - WORLD_HALF);
+        let (x, z) = (roll() * size_x - size_x * 0.5, roll() * size_z - size_z * 0.5);
         let (keep, yaw, tall, lean, tint) = (roll(), roll(), roll(), roll(), roll());
         // Meadows and bare patches a few metres across.
         let patch = 0.55
@@ -601,26 +621,63 @@ fn octahedron() -> Mesh {
 
 #[cfg(test)]
 mod tests {
-    use super::super::super::builtin_campaign_levels;
+    use super::super::super::{LevelBiome, builtin_campaign_levels};
     use super::*;
+    use live_link::level::{PlayableLevel, TerrainHeightfield};
 
     #[test]
     fn every_level_becomes_a_world_on_its_collision_surface() {
         for level in &builtin_campaign_levels() {
-            let game = PlayableGame::from_level(Some(level), false);
-            let (world, lo) = world(&game, &Look::new(&game.biome_theme));
-            for v in &world.meshes[STATIC as usize].vertices {
-                let [x, y, z] = v.position;
-                assert!((y - game.terrain_height_at(x, z)).abs() < 1e-3);
-                assert!(y >= lo - 1e-3 && v.normal[1] > 0.3 && (0.0..=1.0).contains(&v.openness));
+            stands_on_its_ground(level, [48.0, 48.0]);
+        }
+    }
+
+    #[test]
+    fn a_rectangular_map_keeps_its_shape() {
+        for size in [[96.0, 31.0], [12.5, 96.0]] {
+            let mut level = builtin_campaign_levels()[0].clone();
+            level.entities.clear();
+            // A gentle slope with one bump.
+            level.heightfield = Some(TerrainHeightfield {
+                ncols: 3,
+                nrows: 3,
+                heights: vec![0.0, 0.1, 0.2, 0.1, 0.3, 0.3, 0.2, 0.3, 0.4],
+            });
+            [level.terrain_world_size, _] = size;
+            level.terrain_world_size_z = Some(size[1]);
+            stands_on_its_ground(&level, size.map(|v| v * 0.5));
+        }
+    }
+
+    fn stands_on_its_ground(level: &PlayableLevel, half: [f32; 2]) {
+        let game = PlayableGame::from_level(Some(level), false);
+        let (world, lo) = world(&game, &Look::new(&game.biome_theme));
+        let mut reach = [0.0_f32; 2];
+        for v in &world.meshes[STATIC as usize].vertices {
+            let [x, y, z] = v.position;
+            reach = [reach[0].max(x.abs()), reach[1].max(z.abs())];
+            assert!((y - game.terrain_height_at(x, z)).abs() < 1e-3);
+            assert!(y >= lo - 1e-3 && v.normal[1] > 0.3 && (0.0..=1.0).contains(&v.openness));
+        }
+        assert!((0..2).all(|k| (reach[k] - half[k]).abs() < 1e-3), "{reach:?}");
+        for blade in &world.grass {
+            let [x, y, z] = blade.root;
+            assert!(x.abs() <= half[0] && z.abs() <= half[1]);
+            assert!((y - game.terrain_height_at(x, z)).abs() < 0.05);
+        }
+        let bare = game.biome_theme.biome == LevelBiome::Volcanic;
+        assert_eq!(world.grass.is_empty(), bare);
+        assert!(world.instances.len() >= 4);
+        // Everything the runner has to reach is on the ground.
+        assert!(!game.crystals.is_empty() && !game.drones.is_empty());
+        for at in game.crystals.iter().map(|c| c.pos) {
+            assert!(at[0].abs() < half[0] && at[2].abs() < half[1], "{at:?}");
+        }
+        for drone in &game.drones {
+            for &(c, r) in &drone.waypoints {
+                let [x, z] = super::super::super::cell_to_world(c, r);
+                assert!(x.abs() < half[0] + 1.5 && z.abs() < half[1] + 1.5);
             }
-            for blade in &world.grass {
-                let [x, y, z] = blade.root;
-                assert!((y - game.terrain_height_at(x, z)).abs() < 0.05);
-            }
-            let bare = game.biome_theme.biome == super::super::super::LevelBiome::Volcanic;
-            assert_eq!(world.grass.is_empty(), bare);
-            assert!(world.instances.len() >= 4);
         }
     }
 }
