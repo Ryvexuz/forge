@@ -2,6 +2,7 @@
 //! A run always starts from rest. Only a passing run can be shown or saved.
 
 use crate::modes_ui::{UiRect, draw_button, resolve_scratch_file};
+use crate::path_requests::{check_owned_file, cleanup_owned_file};
 use crate::viewport::{ClipRect, StudioFramebuffer, rgb};
 use block_sim::motor::{MAX_BYTES, MotorDiagram, Sample, Scope, Trace};
 use std::fs::{self, File};
@@ -137,16 +138,15 @@ impl MotorPanel {
                 fs::create_dir_all(parent)?;
             }
             let tmp = path.with_file_name(format!(".motor-csv-{}.tmp", std::process::id()));
-            let mut file = File::create(&tmp)?;
-            let result = file
+            let mut file = File::create_new(&tmp)?;
+            let written = file
                 .write_all(text.as_bytes())
                 .and_then(|()| file.sync_all());
-            drop(file);
-            result
+            let owner = file.metadata()?;
+            written
+                .and_then(|()| check_owned_file(&tmp, &owner))
                 .and_then(|()| fs::rename(&tmp, path))
-                .inspect_err(|_| {
-                    let _ = fs::remove_file(&tmp);
-                })
+                .inspect_err(|_| cleanup_owned_file(&tmp, &owner))
         };
         write().map_err(|e| format!("export scope csv: {e}"))
     }
