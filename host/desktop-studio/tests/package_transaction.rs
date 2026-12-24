@@ -121,6 +121,91 @@ fn wait(app: &DesktopStudioApp, job: u64) {
 }
 
 #[test]
+fn package_stage_cleanup_preserves_another_editors_save_as() {
+    let dir = Scratch::new();
+    let out = dir.0.join("existing game");
+    fs::create_dir(&out).unwrap();
+    let mut app = DesktopStudioApp::new_cpu_preview();
+    let job = app.start_game_package(&out, Some(player())).unwrap();
+    wait(&app, job);
+    let stage = Scratch::stage_in(&out).unwrap();
+    let draft = stage.join("Authoring copy.bssession");
+    let mut editor = DesktopStudioApp::new_cpu_preview();
+    editor.cycle_biome();
+    editor.save_project_as(&draft).unwrap();
+    let saved = fs::read(&draft).unwrap();
+    app.step_and_render().unwrap();
+    verify_portable_game_package(&out).unwrap();
+    assert!(draft.is_file(), "package cleanup deleted another project");
+    assert!(fs::read(&draft).unwrap() == saved);
+    desktop_studio::StudioSessionData::load_from_path(&draft).unwrap();
+    assert_eq!(fs::read_dir(&stage).unwrap().count(), 1);
+    let status = &app.mode_status;
+    assert!(
+        status.starts_with("game_pkg_ok")
+            && status.contains("cleanup failed")
+            && status.contains(&stage.display().to_string()),
+        "{status}"
+    );
+}
+
+#[test]
+fn package_stage_cancel_preserves_a_replaced_session_and_unrelated_file() {
+    use desktop_studio::background_actions::BackgroundAction;
+
+    let dir = Scratch::new();
+    let out = dir.0.join("portable");
+    let mut app = DesktopStudioApp::new_cpu_preview();
+    let before = assets(&app);
+    let job = app.start_game_package(&out, Some(player())).unwrap();
+    wait(&app, job);
+    let stage = dir.stage().unwrap();
+    let draft = stage.join("new/assets/session.bssession");
+    let original = dir.0.join("original.bssession");
+    fs::rename(&draft, &original).unwrap();
+    let mut editor = DesktopStudioApp::new_cpu_preview();
+    editor.cycle_biome();
+    editor.save_project_as(&draft).unwrap();
+    let saved = fs::read(&draft).unwrap();
+    let notes = stage.join("new/assets/notes.txt");
+    fs::write(&notes, b"work in progress").unwrap();
+    assert!(app.cancel_background_action(BackgroundAction::PackageGame));
+    app.step_and_render().unwrap();
+    assert!(!out.exists());
+    assert!(assets(&app) == before);
+    assert!(original.is_file());
+    assert!(
+        draft.is_file(),
+        "cancellation deleted a replacement session"
+    );
+    assert!(fs::read(&draft).unwrap() == saved);
+    desktop_studio::StudioSessionData::load_from_path(&draft).unwrap();
+    assert_eq!(fs::read(notes).unwrap(), b"work in progress");
+    assert_eq!(files(&stage).len(), 2, "owned stage files leaked");
+}
+
+#[test]
+fn package_stage_ordinary_cancellation_releases_every_owned_file() {
+    use desktop_studio::background_actions::BackgroundAction;
+
+    let dir = Scratch::new();
+    let out = dir.0.join("portable");
+    let mut app = DesktopStudioApp::new_cpu_preview();
+    let job = app.start_game_package(&out, Some(player())).unwrap();
+    wait(&app, job);
+    assert!(
+        dir.stage()
+            .unwrap()
+            .join("new/assets/session.bssession")
+            .is_file()
+    );
+    assert!(app.cancel_background_action(BackgroundAction::PackageGame));
+    app.step_and_render().unwrap();
+    assert!(!out.exists());
+    assert!(dir.stage().is_none());
+}
+
+#[test]
 fn package_input_guard_keeps_its_reopened_session_until_saved_elsewhere() {
     let dir = Scratch::new();
     let out = dir.0.join("portable");
