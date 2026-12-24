@@ -89,6 +89,7 @@ pub struct Capture {
     input: SpscConsumer<f32>,
     read: u64,
     started: Option<Instant>,
+    stopped: bool,
     origin: Instant,
     shutdown: Duration,
     backend: Backend,
@@ -133,23 +134,37 @@ impl Capture {
             input,
             read: 0,
             started: None,
+            stopped: false,
             origin,
             shutdown: Duration::from_millis(cfg.shutdown_grace_ms),
             backend,
         })
     }
 
-    /// Resumes the input device. Later calls do nothing.
+    /// True once the input has been started, including after a terminal stop.
+    #[must_use]
+    pub fn has_started(&self) -> bool {
+        self.started.is_some()
+    }
+
+    /// Resumes the input device. Repeated calls while running do nothing.
     pub fn start(&mut self) -> Result<(), String> {
+        if self.is_device_lost() {
+            return Err("SDL audio capture failed".into());
+        }
+        if self.stopped {
+            return Err("capture already stopped".into());
+        }
         if self.started.is_some() {
             return Ok(());
         }
-        self.started = Some(Instant::now());
+        let start = Instant::now();
         // SAFETY: The initialized stream is paused.
         if !unsafe { (self.audio.api.resume)(self.stream) } {
             self.counters.lifecycle.signal_device_loss();
             return Err(self.audio.failure("SDL_ResumeAudioStreamDevice"));
         }
+        self.started = Some(start);
         Ok(())
     }
 
@@ -222,6 +237,9 @@ impl Capture {
             if self.is_device_lost() {
                 return Err("SDL audio capture failed".into());
             }
+            if self.stopped {
+                return Err("not enough pending frames after capture stopped".into());
+            }
             if wait.elapsed() >= timeout {
                 return Err("SDL capture timed out".into());
             }
@@ -230,18 +248,33 @@ impl Capture {
         Ok(())
     }
 
-    /// Pauses the device, waits for the callback to leave, and reports what
-    /// the transport observed. Unread frames remain counted as pending.
-    pub fn finish(self) -> Result<CaptureEvidence, String> {
-        let start = self.started.ok_or("capture never started")?;
+    /// Ends acquisition permanently. Pending input can still be read before
+    /// [`finish`](Self::finish) collects the counters. Safe to repeat.
+    pub fn stop(&mut self) -> Result<(), String> {
+        if self.stopped {
+            return Ok(());
+        }
+        self.started.ok_or("capture never started")?;
         // SAFETY: The live stream stays bound until drop.
-        unsafe { (self.audio.api.pause)(self.stream) };
+        if !unsafe { (self.audio.api.pause)(self.stream) } {
+            self.counters.lifecycle.signal_device_loss();
+            return Err(self.audio.failure("SDL_PauseAudioStreamDevice"));
+        }
         if !self.counters.lifecycle.shutdown_and_wait(self.shutdown) {
             return Err("SDL capture callback still active after pause".into());
         }
         if self.counters.lifecycle.is_device_lost() {
             return Err("SDL audio capture failed".into());
         }
+        self.stopped = true;
+        Ok(())
+    }
+
+    /// Stops acquisition and reports what the transport observed. Unread
+    /// frames remain counted as pending, including when stopped earlier.
+    pub fn finish(mut self) -> Result<CaptureEvidence, String> {
+        self.stop()?;
+        let start = self.started.ok_or("capture never started")?;
         let mut spec = Spec::default();
         let mut frames = 0;
         // SAFETY: Stream is live; out pointers have SDL_AudioSpec and int layout.

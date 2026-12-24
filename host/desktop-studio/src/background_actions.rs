@@ -535,7 +535,7 @@ pub(crate) struct FileRevision {
 }
 
 impl FileRevision {
-    fn capture(meta: &fs::Metadata) -> Self {
+    pub(crate) fn capture(meta: &fs::Metadata) -> Self {
         #[cfg(unix)]
         use std::os::unix::fs::MetadataExt;
         Self {
@@ -549,7 +549,7 @@ impl FileRevision {
         }
     }
 
-    fn unchanged(&self, path: &Path) -> bool {
+    pub(crate) fn unchanged(&self, path: &Path) -> bool {
         fs::metadata(path).is_ok_and(|meta| meta.is_file() && *self == Self::capture(&meta))
     }
 }
