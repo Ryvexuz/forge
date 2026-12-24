@@ -1,4 +1,4 @@
-//! Soft ground contacts for the CPU Habit renderer. Reconstruct the visible
+//! Soft ground contacts for the CPU game renderer. Reconstruct the visible
 //! receiver from inverse depth so a shadow can neither float nor write depth.
 use super::{CamBasis, PLAYER_HEIGHT, PlayableGame, sample_heights_at};
 
@@ -77,6 +77,11 @@ impl PlayableGame {
         shade(self.player_pos, PLAYER_HEIGHT, 0.56, 0.65);
         for prop in &self.props {
             shade(prop.pos, prop.height, prop.radius * 1.55, 0.42);
+        }
+        for drone in &self.drones {
+            let hover = (self.elapsed_secs * 4.2 + drone.id as f32 * 1.4).sin() * 0.12;
+            let [x, y, z] = drone.pos;
+            shade([x, y + hover - 0.30, z], 0.60, 0.90, 0.56);
         }
         for item in &self.crystals {
             if !item.collected {
