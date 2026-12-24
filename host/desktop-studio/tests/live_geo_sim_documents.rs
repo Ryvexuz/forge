@@ -232,8 +232,8 @@ fn geo_replacement_rejects_discarding_recorded_terrain_provenance() {
     let origin =
         asset_db::ProvenanceRecord::new("survey", "1", "grid", Vec::new(), Default::default());
     db.set_provenance(grid.id, origin.clone()).unwrap();
-    // An untouched CPU preview captures only legacy settings, so applying
-    // it directly would not replace the survey. Author a real document.
+    // Check replacement both with an authored document and with a blank
+    // project whose serialized header is identical to legacy settings.
     let mut other = DesktopStudioApp::new_cpu_preview();
     other.workspace.interactive.sim.load_kn = 49.;
     let incoming = other.capture_project().unwrap();
@@ -250,11 +250,27 @@ fn geo_replacement_rejects_discarding_recorded_terrain_provenance() {
     assert_eq!(db.provenance(grid.id), Some(&origin));
     assert_eq!(app.workspace.interactive.sim.load_kn, prior_load);
 
-    let settings = DesktopStudioApp::new_cpu_preview()
-        .capture_project()
-        .unwrap();
+    let blank = DesktopStudioApp::new_cpu_preview();
+    let settings = blank.capture_session();
     assert!(settings.is_settings_only() && settings.studio_docs().next().is_none());
+    let project = blank.capture_project().unwrap();
+    assert_eq!(project.to_text(), settings.to_text());
+    let path = dir.project("blank");
+    project.save_to_path(&path).unwrap();
+    let named = desktop_studio::StudioSessionData::load_from_path(&path).unwrap();
+    for replacement in [&project, &named] {
+        let error = app.apply_session(replacement).unwrap_err();
+        assert!(
+            error.contains("provenance") && error.contains(&grid.uri),
+            "{error}"
+        );
+        let db = &app.workspace.context.doc.db;
+        assert_eq!(db.get_by_uri(&grid.uri), Some(&grid));
+        assert_eq!(db.provenance(grid.id), Some(&origin));
+    }
     app.apply_session(&settings).unwrap();
+    let legacy = desktop_studio::StudioSessionData::from_text(&settings.to_text()).unwrap();
+    app.apply_session(&legacy).unwrap();
     let db = &app.workspace.context.doc.db;
     assert_eq!(db.get_by_uri(&grid.uri), Some(&grid));
     assert_eq!(db.provenance(grid.id), Some(&origin));

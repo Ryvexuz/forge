@@ -494,6 +494,10 @@ pub const SESSION_HEADER: &str = "BSSESSION 1";
 /// Legacy settings, verified artwork, or a project with editable model history.
 #[derive(Clone, Debug, PartialEq)]
 pub struct StudioSessionData {
+    /// A bare BSSESSION 1 header can represent either an explicit empty
+    /// project or just settings. Remember the caller's intent across clones.
+    /// The header on disk stays byte-compatible with legacy settings.
+    pub(crate) project_origin: bool,
     pub active_studio_idx: usize,
     pub biome: LevelBiome,
     pub sun_angle_idx: usize,
@@ -770,6 +774,7 @@ impl StudioSessionData {
             return Err("nested studio documents".into());
         }
         let mut data = Self::from_text_in(core, library_dir)?;
+        data.project_origin = true;
         for (name, doc) in docs {
             data.set_studio_doc(&name, doc)?;
         }
@@ -894,7 +899,9 @@ impl StudioSessionData {
             }
             return Ok(data);
         }
-        Self::parse_project(text, library_dir)
+        let mut data = Self::parse_project(text, library_dir)?;
+        data.project_origin = !data.is_settings_only();
+        Ok(data)
     }
 
     fn parse_project(text: &str, library_dir: &Path) -> Result<Self, String> {
@@ -972,6 +979,7 @@ impl StudioSessionData {
         }
 
         let mut data = Self {
+            project_origin: true,
             active_studio_idx: 0,
             biome: LevelBiome::Alpine,
             sun_angle_idx: 0,
