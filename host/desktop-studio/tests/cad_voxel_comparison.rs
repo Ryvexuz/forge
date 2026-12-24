@@ -118,10 +118,11 @@ fn check_balance(mesh: &TetMesh, elastic: &TetElasticSolution, case: Case, react
         .filter(|(_, p)| p.x.abs() < 1e-12 && p.y <= case.wall_height_mm * 1e-3 + 1e-12)
         .collect();
     assert_eq!(3 * held.len(), elastic.reactions.len());
+    let reactions = elastic.reactions.as_chunks::<3>().0;
     let mut torque = Vec3::ZERO;
-    for ((node, p), r) in held.into_iter().zip(elastic.reactions.chunks_exact(3)) {
+    for ((node, p), &[rx, ry, rz]) in held.into_iter().zip(reactions) {
         assert_eq!(elastic.displacement(node), Vec3::ZERO);
-        torque += p.cross(Vec3::new(r[0], r[1], r[2]));
+        torque += p.cross(Vec3::new(rx, ry, rz));
     }
     let arm = Vec3::new(0.1, 0.0, case.load_depth_mm * 0.0005);
     assert!(

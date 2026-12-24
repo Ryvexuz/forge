@@ -141,6 +141,87 @@ fn same_path_f7_and_script_round_trip_retire_ready_results_without_changing_new_
 }
 
 #[test]
+fn late_live_publication_keeps_a_newer_save_warning_and_the_artifact_notice() {
+    let site = Site::new();
+    let mut app = site.app();
+    let model = site.0.join("original.model");
+    app.run_script_text(&format!(
+        "model_new\nmodel_save \"{}\"\nmodel_set width 7",
+        model.display()
+    ))
+    .unwrap();
+    let original = fs::read(&model).unwrap();
+    let job = launch(&mut app, "geo_live_terrain", "ridge");
+    ready(&app, job);
+    app.save_project().unwrap();
+    let warning = app.mode_status.clone();
+    assert!(warning.contains("unchanged until model_save"), "{warning}");
+
+    app.step_and_render().unwrap();
+    assert!(app.mode_status.starts_with(&warning), "{}", app.mode_status);
+    assert!(
+        app.mode_status
+            .contains("Save the project to keep the new artifact records"),
+        "{}",
+        app.mode_status
+    );
+    assert_eq!(app.check_project_artifacts().unwrap().intact, 4);
+    assert_eq!(
+        app.jobs_panel.job(job).unwrap().status,
+        JobStatus::Completed
+    );
+    assert_eq!(fs::read(model).unwrap(), original);
+}
+
+#[test]
+fn late_live_discard_and_cancellation_leave_a_failed_save_visible() {
+    for cancelled in [true, false] {
+        let site = Site::new();
+        let mut app = site.app();
+        let job = launch(&mut app, "geo_live_terrain", "ridge");
+        ready(&app, job);
+        if cancelled {
+            assert!(app.jobs_panel.cancel_job_in_pool(job, &app.bg_pool));
+        } else {
+            app.workspace.interactive.geo.seed ^= 31;
+        }
+        let path = app.project_path().unwrap();
+        fs::write(&path, b"another editor's revision").unwrap();
+        app.handle_event(HostEvent::QuickSaveSession).unwrap();
+        let failure = app.mode_status.clone();
+        assert!(failure.starts_with("Project save failed:"), "{failure}");
+
+        app.step_and_render().unwrap();
+        assert_eq!(app.mode_status, failure);
+        assert_eq!(fs::read(path).unwrap(), b"another editor's revision");
+        let status = &app.jobs_panel.job(job).unwrap().status;
+        if cancelled {
+            assert_eq!(status, &JobStatus::Cancelled);
+        } else {
+            assert!(matches!(status, JobStatus::Failed(reason) if reason.contains("discarded")));
+        }
+        site.assert_unpublished(&app);
+    }
+}
+
+#[test]
+fn late_live_publication_can_replace_a_plain_quicksave_confirmation() {
+    let site = Site::new();
+    let mut app = site.app();
+    let job = launch(&mut app, "geo_live_terrain", "ridge");
+    ready(&app, job);
+    app.handle_event(HostEvent::QuickSaveSession).unwrap();
+    assert_eq!(app.mode_status, "Saved project site.bssession (F6)");
+    app.step_and_render().unwrap();
+    assert!(
+        app.mode_status.starts_with("Live terrain ridge"),
+        "{}",
+        app.mode_status
+    );
+    assert_eq!(app.check_project_artifacts().unwrap().intact, 4);
+}
+
+#[test]
 fn editing_the_active_source_after_compute_discards_the_old_result() {
     let site = Site::new();
     let mut app = site.app();

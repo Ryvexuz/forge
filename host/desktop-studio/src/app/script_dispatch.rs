@@ -357,7 +357,9 @@ impl DesktopStudioApp {
                 line.is_query().then_some(reply)
             }
             VerbArea::Eda => {
-                let reply = self.eda_command(&line.handler_line()?).map_err(at)?;
+                let reply = self
+                    .eda_command_from(&line.handler_line()?, line.origin != CommandOrigin::Script)
+                    .map_err(at)?;
                 line.is_query().then_some(reply)
             }
             VerbArea::Model => {

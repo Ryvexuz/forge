@@ -310,8 +310,17 @@ impl DesktopStudioApp {
     }
 
     pub fn set_eda_board_doc(&mut self, doc: Option<EdaBoardDocument>) {
+        self.replace_eda_board_doc(doc, false);
+    }
+
+    pub(crate) fn replace_eda_board_doc(
+        &mut self,
+        doc: Option<EdaBoardDocument>,
+        opened_in_ui: bool,
+    ) {
         self.eda_board_doc = doc;
         self.eda_authoring.reset_session();
+        self.reset_board_history(opened_in_ui);
     }
 
     pub(crate) fn showing_eda(&self) -> bool {
@@ -388,7 +397,7 @@ impl DesktopStudioApp {
         Ok(message)
     }
 
-    fn eda_doc_command(&mut self, line: &str) -> Result<String, String> {
+    fn eda_doc_command(&mut self, line: &str, interactive: bool) -> Result<String, String> {
         let (cmd, arg) = line
             .split_once(char::is_whitespace)
             .map_or((line, ""), |(a, b)| (a, b.trim()));
@@ -467,11 +476,14 @@ impl DesktopStudioApp {
                 if arg.is_empty() {
                     return Err("Expected eda_doc_open PATH".into());
                 }
-                let path = PathBuf::from(arg);
-                let doc = EdaBoardDocument::open(&path)?;
+                let path = Path::new(arg);
+                if interactive {
+                    self.open_eda_board(path)?;
+                    return Ok(self.mode_status.clone());
+                }
+                let doc = EdaBoardDocument::open(path)?;
                 let name = doc.name.clone();
-                self.eda_board_doc = Some(doc);
-                self.eda_authoring.reset_session();
+                self.set_eda_board_doc(Some(doc));
                 self.mark_eda_doc_saved();
                 format!("Opened {name} from {}", path.display())
             }
@@ -506,12 +518,20 @@ impl DesktopStudioApp {
     }
 
     pub(crate) fn eda_command(&mut self, line: &str) -> Result<String, String> {
+        self.eda_command_from(line, true)
+    }
+
+    pub(crate) fn eda_command_from(
+        &mut self,
+        line: &str,
+        interactive: bool,
+    ) -> Result<String, String> {
         if !self.showing_eda() {
             return Err("Switch to EDA before editing the board".into());
         }
         let first_word = line.split_whitespace().next().unwrap_or("");
         if first_word.starts_with("eda_doc_") || line.trim() == "query eda_doc" {
-            return self.eda_doc_command(line);
+            return self.eda_doc_command(line, interactive);
         }
         let eda = &mut self.workspace.interactive.eda;
         validate(eda)?;
@@ -572,6 +592,7 @@ impl DesktopStudioApp {
                         }
                         *eda = decode(&file)?;
                         self.saved_copper = Some(revision(eda));
+                        self.reset_opened_grid_history();
                         format!("Opened {}", file.display())
                     }
                     "eda_export" => self.publish_eda_bundle(&file, EdaExport::GridReview)?,

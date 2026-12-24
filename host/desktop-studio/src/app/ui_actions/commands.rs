@@ -87,7 +87,10 @@ impl DesktopStudioApp {
         self.mode_status.clear();
         let verb = line.split_whitespace().next().unwrap_or_default();
         let run = |app: &mut Self| app.run_script_from(line, origin, mesh);
-        let result = if verb.starts_with("eda_doc_") || verb == "eda_route" || verb == "eda_layer" {
+        let result = if verb == "eda_doc_open" {
+            // Opening a different file cannot be an undoable edit to the old one.
+            run(self)
+        } else if verb.starts_with("eda_doc_") || verb == "eda_route" || verb == "eda_layer" {
             self.with_eda_history(run)
         } else {
             // Only the live verbs named in `live_runs` run in the background,
