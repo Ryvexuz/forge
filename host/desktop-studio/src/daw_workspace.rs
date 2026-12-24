@@ -13,7 +13,7 @@ mod transport;
 
 pub use files::{BounceExportSummary, WavImportReport};
 pub use plugins::DiscoveredClapPlugin;
-pub use transport::{LivePlayReport, SongState};
+pub use transport::{LivePlayReport, PlaybackClock, SongState};
 
 pub(crate) use files::write_bounce_wavs;
 pub(crate) use plugins::{RenderInserts, render_song};
@@ -941,6 +941,7 @@ pub struct DawWorkspace {
     transport: Option<Transport>,
     transport_block_frames: usize,
     last_live_report: Option<LivePlayReport>,
+    last_playback_clock: PlaybackClock,
     playback: Option<SongPlayback>,
     selected_track: usize,
     master_gain: f64,
@@ -974,6 +975,7 @@ impl DawWorkspace {
             transport: None,
             transport_block_frames: DEFAULT_BLOCK_FRAMES,
             last_live_report: None,
+            last_playback_clock: PlaybackClock::default(),
             playback: None,
             selected_track: 0,
             master_gain: 1.0,
@@ -2403,14 +2405,14 @@ impl DawWorkspace {
         if song == SongState::Starting {
             fb.draw_text(32, 422, 1, "Transport: starting song", cyan);
         } else if song == SongState::Playing {
-            let at_s = self.playhead_position().0 as f64 / timeline::time::TICKS_PER_SECOND as f64;
-            fb.draw_text(
-                32,
-                422,
-                1,
-                &format!("Transport: playing {at_s:.1} / {dur_s:.1} s"),
-                cyan,
-            );
+            let clock = self.playback_clock();
+            let position = clock.position_label();
+            let line = if clock.loop_range.is_some() {
+                format!("Playing {position}  loops {}", clock.completed_loops)
+            } else {
+                format!("Playing {position} / {dur_s:.1} s")
+            };
+            fb.draw_text(32, 422, 1, &line, cyan);
         } else if let SongState::Failed(error) = &song {
             fb.draw_text(32, 422, 1, "Transport: playback failed", gold);
             fb.draw_text(
@@ -2424,15 +2426,26 @@ impl DawWorkspace {
                 gold,
             );
         } else if let Some(rep) = newest.as_ref().or(self.last_live_report.as_ref()) {
+            let clock = self.playback_clock();
+            let observed = clock.output.ring_underflows;
+            let xruns = observed.map_or_else(|| "unavailable".to_owned(), |n| n.to_string());
+            let progress = if clock.position.is_some() {
+                clock.position_label()
+            } else {
+                format!("{} blocks", rep.blocks)
+            };
             fb.draw_text(
                 32,
                 422,
                 1,
-                &format!(
-                    "Transport: drv={} blks={} xruns={}",
-                    rep.driver, rep.blocks, rep.xruns
-                ),
-                if rep.xruns == 0 { mint } else { gold },
+                &format!("{}  {progress}  ring xruns {xruns}", rep.driver),
+                if rep.clean_continuity {
+                    mint
+                } else if observed.is_some() {
+                    gold
+                } else {
+                    muted
+                },
             );
         } else {
             fb.draw_text(32, 422, 1, "Transport: idle (bounce to stream)", muted);

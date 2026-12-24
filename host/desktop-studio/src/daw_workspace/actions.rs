@@ -309,8 +309,8 @@ impl DesktopStudioApp {
             DawAction::PlayOffline => {
                 let rep = ws.play_offline(DAW_SAMPLE_RATE as usize, DEFAULT_BLOCK_FRAMES)?;
                 format!(
-                    "Offline play: {} blocks, {} frames, {} xruns",
-                    rep.blocks, rep.frames, rep.xruns
+                    "Offline play: {} blocks, {} frames, device xruns unavailable",
+                    rep.blocks, rep.frames
                 )
             }
             DawAction::PlayLive => {
