@@ -13,6 +13,11 @@
 //! - [`install`] and [`reset`] infallibly restore validated state (or defaults).
 //! - [`dirty_digest`] is the SHA-256 hex digest of the canonical capture.
 //!
+//! An opt-in `.bsproject` holds larger songs. [`capture_archive`] and
+//! [`prepare_archive`] write and read the same canonical text within the
+//! standalone `.daw` bounds, while [`capture`] and [`prepare`] keep the
+//! embedded session bounds. The project bytes are `daw_v2.project_hex`.
+//!
 //! The `"audio_daw"` key is distinct from the unmanaged legacy `"daw"` key.
 //! Transient playback state (play flag, playhead, meters, last WAV size) and
 //! derived DAW renders (bounces, live reports, the CLAP discovery catalog) are
@@ -40,6 +45,33 @@ pub const FORMAT_VERSION: u64 = 1;
 
 /// Maximum accepted payload size (4 MiB, bounded below `session::MAX_DOCS_BYTES`).
 pub const MAX_PAYLOAD_BYTES: usize = 4 * 1024 * 1024;
+
+/// Largest v2 project a standalone `.daw` file holds (matching
+/// `daw::project::storage`).
+const MAX_DAW_V2_BYTES: usize = 160 * 1024 * 1024;
+
+/// Largest `.bsproject` document: a full standalone song as hex, plus the
+/// embedded payload bound for the pattern and metadata around it.
+pub(crate) const ARCHIVE_BYTES: usize = 2 * MAX_DAW_V2_BYTES + MAX_PAYLOAD_BYTES;
+
+/// Size bounds of one of the two containers of the document.
+#[derive(Clone, Copy)]
+struct Bounds {
+    payload: usize,
+    project: usize,
+}
+
+/// Inside a `.bssession`.
+const EMBEDDED: Bounds = Bounds {
+    payload: MAX_PAYLOAD_BYTES,
+    project: MAX_PAYLOAD_BYTES / 2,
+};
+
+/// Beside an opt-in `.bsproject`.
+const ARCHIVE: Bounds = Bounds {
+    payload: ARCHIVE_BYTES,
+    project: MAX_DAW_V2_BYTES,
+};
 
 /// Inclusive tempo bounds shared by the pattern and the DAW v2 workspace.
 pub const MIN_BPM: f64 = 20.0;
@@ -212,31 +244,48 @@ impl PreparedAudioDaw {
 /// Returns `Ok(None)` when the pattern is at its fresh default and no DAW v2
 /// workspace is open.
 pub fn capture(app: &DesktopStudioApp) -> Result<Option<String>, String> {
+    capture_within(app, EMBEDDED)
+}
+
+/// [`capture`] for a `.bsproject`, within the standalone `.daw` bounds.
+pub(crate) fn capture_archive(app: &DesktopStudioApp) -> Result<Option<String>, String> {
+    capture_within(app, ARCHIVE)
+}
+
+fn capture_within(app: &DesktopStudioApp, bounds: Bounds) -> Result<Option<String>, String> {
     let pattern = AudioPatternDoc::from_state(&app.workspace.interactive.audio);
     let daw = app.daw_workspace();
     if daw.is_none() && pattern == default_pattern() {
         return Ok(None);
     }
-    encode(&pattern, daw).map(Some)
+    encode(&pattern, daw, bounds).map(Some)
 }
 
 /// Pure, fail-closed parser and validator for `"audio_daw"` payloads.
 /// Performs zero mutation of [`DesktopStudioApp`].
 pub fn prepare(payload: &str) -> Result<PreparedAudioDaw, String> {
+    prepare_within(payload, EMBEDDED)
+}
+
+/// [`prepare`] for a document stored by a `.bsproject`.
+pub(crate) fn prepare_archive(payload: &str) -> Result<PreparedAudioDaw, String> {
+    prepare_within(payload, ARCHIVE)
+}
+
+fn prepare_within(payload: &str, bounds: Bounds) -> Result<PreparedAudioDaw, String> {
     if payload.is_empty() {
         return Err("audio_daw payload is empty".into());
     }
-    if payload.len() > MAX_PAYLOAD_BYTES {
+    if payload.len() > bounds.payload {
         return Err(format!(
-            "audio_daw payload ({} bytes) exceeds limit ({MAX_PAYLOAD_BYTES} bytes)",
-            payload.len()
+            "audio_daw payload ({} bytes) exceeds limit ({} bytes)",
+            payload.len(),
+            bounds.payload
         ));
     }
-    let root = parse_json_with_options(
-        payload,
-        JsonOptions::strict(MAX_PAYLOAD_BYTES, MAX_JSON_DEPTH),
-    )
-    .map_err(|e| format!("malformed audio_daw JSON: {e}"))?;
+    let root =
+        parse_json_with_options(payload, JsonOptions::strict(bounds.payload, MAX_JSON_DEPTH))
+            .map_err(|e| format!("malformed audio_daw JSON: {e}"))?;
     let root = require_exact_object(&root, ROOT_KEYS, "root")?;
 
     let format = require_str(root, "format", "root")?;
@@ -311,6 +360,12 @@ fn reset_audio_history(app: &mut DesktopStudioApp) {
 /// `Ok(None)` when [`capture`] would return `Ok(None)`.
 pub fn dirty_digest(app: &DesktopStudioApp) -> Result<Option<String>, String> {
     Ok(capture(app)?.map(|payload| sha256_hex(payload.as_bytes())))
+}
+
+/// [`dirty_digest`] for unsaved-change tracking, which must also compare songs
+/// that only a `.bsproject` can hold. Equal to it whenever both succeed.
+pub(crate) fn tracking_digest(app: &DesktopStudioApp) -> Result<Option<String>, String> {
+    Ok(capture_archive(app)?.map(|payload| sha256_hex(payload.as_bytes())))
 }
 
 fn default_pattern() -> AudioPatternDoc {
@@ -433,7 +488,11 @@ fn daw_metadata(ws: &DawWorkspace) -> (Vec<DawTrackMeta>, Vec<(String, String)>)
     (tracks, inserts)
 }
 
-fn encode(pattern: &AudioPatternDoc, daw: Option<&DawWorkspace>) -> Result<String, String> {
+fn encode(
+    pattern: &AudioPatternDoc,
+    daw: Option<&DawWorkspace>,
+    bounds: Bounds,
+) -> Result<String, String> {
     pattern.validate()?;
 
     let tracks = (0..PATTERN_TRACKS)
@@ -478,7 +537,7 @@ fn encode(pattern: &AudioPatternDoc, daw: Option<&DawWorkspace>) -> Result<Strin
 
     let daw_val = match daw {
         None => JsonValue::Null,
-        Some(ws) => encode_daw(ws)?,
+        Some(ws) => encode_daw(ws, bounds.project)?,
     };
 
     let mut root = BTreeMap::new();
@@ -493,28 +552,28 @@ fn encode(pattern: &AudioPatternDoc, daw: Option<&DawWorkspace>) -> Result<Strin
 
     let encoded = to_json_canonical(&JsonValue::Object(root))
         .map_err(|e| format!("failed to encode audio_daw JSON: {e}"))?;
-    if encoded.len() > MAX_PAYLOAD_BYTES {
+    if encoded.len() > bounds.payload {
         return Err(format!(
-            "encoded audio_daw payload ({} bytes) exceeds limit ({MAX_PAYLOAD_BYTES} bytes); \
+            "encoded audio_daw payload ({} bytes) exceeds limit ({} bytes); \
              shorten DAW v2 audio takes or save them with the DAW's own .daw file",
-            encoded.len()
+            encoded.len(),
+            bounds.payload
         ));
     }
     Ok(encoded)
 }
 
-fn encode_daw(ws: &DawWorkspace) -> Result<JsonValue, String> {
+fn encode_daw(ws: &DawWorkspace, max_bytes: usize) -> Result<JsonValue, String> {
     if ws.format() != Format::V2 {
         return Err("audio_daw only persists DAW v2 (BSDAW2LE) workspaces".into());
     }
     validate_bpm(ws.bpm(), "daw_v2.bpm")?;
     let bytes = ws.save_daw_bytes()?;
-    if bytes.len() > MAX_PAYLOAD_BYTES / 2 {
+    if bytes.len() > max_bytes {
         return Err(format!(
-            "audio_daw DAW v2 project ({} bytes) exceeds embeddable limit ({} bytes); \
+            "audio_daw DAW v2 project ({} bytes) exceeds embeddable limit ({max_bytes} bytes); \
              shorten audio takes or save them with the DAW's own .daw file",
-            bytes.len(),
-            MAX_PAYLOAD_BYTES / 2
+            bytes.len()
         ));
     }
     let (tracks, inserts) = daw_metadata(ws);
@@ -865,3 +924,6 @@ fn parse_daw(val: &JsonValue) -> Result<PreparedDawV2, String> {
         inserts,
     })
 }
+
+#[cfg(test)]
+mod tests;
