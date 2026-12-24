@@ -74,8 +74,10 @@ fn pixels(session: &AgentSession, uri: &str) -> Vec<f32> {
     assert_eq!(&bytes[12..16], &SIZE.to_le_bytes());
     assert_eq!(bytes.len(), 16 + (SIZE * SIZE * 16) as usize);
     bytes[16..]
-        .chunks_exact(4)
-        .map(|v| f32::from_le_bytes(v.try_into().unwrap()))
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|v| f32::from_le_bytes(*v))
         .collect()
 }
 
