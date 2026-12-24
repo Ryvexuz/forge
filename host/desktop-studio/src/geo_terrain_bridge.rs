@@ -826,7 +826,7 @@ fn validate_projected_metric_crs_str(crs: &str) -> Result<(), GeoTerrainError> {
     validate_projected_metric_crs(&info)
 }
 
-fn validate_projected_metric_crs(crs: &CrsInfo) -> Result<(), GeoTerrainError> {
+pub(crate) fn validate_projected_metric_crs(crs: &CrsInfo) -> Result<(), GeoTerrainError> {
     let label = crs.definition();
     if crs.is_geographic {
         return Err(GeoTerrainError::InvalidCrs(format!(

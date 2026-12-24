@@ -155,12 +155,9 @@ impl GeoLayerMetadata {
         print_opts: &PrintMapOptions,
         terrain_export: GeoTerrainExportFlags,
     ) -> Result<Self, String> {
-        let crs_label = dataset
-            .raster
-            .crs()
-            .code
-            .clone()
-            .unwrap_or_else(|| dataset.raster.crs().definition().to_owned());
+        // Bounds belong to the resulting raster, including after a requested
+        // warp. Keep its authority code or the actual WKT for a custom CRS.
+        let crs_label = dataset.raster.crs_definition().to_owned();
 
         let mut layer_counts: BTreeMap<(String, String), usize> = BTreeMap::new();
         for feat in &dataset.overlays {
