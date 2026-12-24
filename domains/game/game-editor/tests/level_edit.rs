@@ -372,6 +372,8 @@ fn old_terrain_does_not_pile_up_without_limit() {
             heights: vec![value; 1025 * 1025],
         }),
         stamps: Vec::new(),
+        layers: Vec::new(),
+        mix: None,
     };
     for i in 0..140 {
         editor

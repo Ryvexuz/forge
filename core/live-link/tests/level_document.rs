@@ -133,6 +133,26 @@ fn text_round_trips_without_loss_and_is_stable() {
 }
 
 #[test]
+fn ground_layers_and_their_mix_are_kept_exactly() {
+    let text = "BSLEVEL 2\n\nlevel \"Ground\"\n\nterrain\n  size 30\n  layer grass\n  layer rock tile 2.5 color 0.5 0.4 0.3 roughness 0.7 texture rock normal rock_n\n  mix 3 2\n  mix-row 0 ff0000FF807f\n  mix-row 1 ff00ff00ff00\n\nasset rock texture \"rock.png\"\n  sha256 0000000000000000000000000000000000000000000000000000000000000000\n  bytes 1\n\nasset rock_n texture \"rock_n.png\"\n  sha256 0000000000000000000000000000000000000000000000000000000000000000\n  bytes 1\n";
+    let doc = LevelDocument::from_text(text).unwrap();
+    let terrain = doc.terrain.as_ref().unwrap();
+    assert_eq!(terrain.layers[0], GroundLayer::new("grass"));
+    let rock = &terrain.layers[1];
+    assert_eq!((rock.tile, rock.color), (2.5, [0.5, 0.4, 0.3]));
+    assert_eq!(rock.normal.as_deref(), Some("rock_n"));
+    let mix = terrain.mix.as_ref().unwrap();
+    assert_eq!((mix.ncols, mix.nrows), (3, 2));
+    assert_eq!(
+        mix.shares,
+        [255, 0, 0, 255, 128, 127, 255, 0, 255, 0, 255, 0]
+    );
+    let saved = doc.to_text().unwrap();
+    assert_eq!(LevelDocument::from_text(&saved).unwrap(), doc);
+    assert!(saved.contains("mix-row 0 ff0000ff807f\n"), "{saved}");
+}
+
+#[test]
 fn degrees_are_accepted_and_saved_as_a_quaternion() {
     let text = "BSLEVEL 2\nlevel \"a\"\nentity 1 \"b\"\nrotation-degrees 0 90 0\n";
     let doc = LevelDocument::from_text(text).unwrap();
@@ -639,6 +659,35 @@ fn broken_levels_are_refused_with_the_line_or_the_reason() {
         ("terrain\nheights 2 2\nrow 1 1 2", "out of order"),
         ("terrain\nheights 9999 9999", "columns and rows"),
         ("terrain\nterrain", "terrain is given twice"),
+        ("terrain\nmix 2 2", "needs a `layer`"),
+        ("terrain\nmix-row 0 ff", "needs a `mix`"),
+        ("terrain\nlayer a\nlayer a", "given twice"),
+        ("terrain\nlayer a tile 0", "tile"),
+        ("terrain\nlayer a roughness 2", "0 to 1"),
+        ("terrain\nlayer a texture none", "not listed"),
+        ("terrain\nlayer a\nmix 1 2", "columns and rows"),
+        ("terrain\nlayer a\nmix 2 2\nlayer b", "above `mix`"),
+        (
+            "terrain\nlayer a\nmix 2 2\nmix-row 0 ffff",
+            "1 of its 2 mix rows",
+        ),
+        ("terrain\nlayer a\nmix 2 2\nmix-row 1 ffff", "out of order"),
+        (
+            "terrain\nlayer a\nmix 2 2\nmix-row 0 fff",
+            "4 hexadecimal digits",
+        ),
+        (
+            "terrain\nlayer a\nmix 2 2\nmix-row 0 ffxf",
+            "4 hexadecimal digits",
+        ),
+        (
+            "terrain\nlayer a\nmix 2 2\nmix-row 0 ffff\nmix-row 1 fffe",
+            "add up to 255",
+        ),
+        (
+            "terrain\nlayer a\nlayer b\nlayer c\nlayer d\nlayer e\nlayer f\nlayer g\nlayer h\nlayer i",
+            "at most 8",
+        ),
         ("world\nsize 1 1 0", "greater than zero"),
         ("world\nsun 0 0 0", "must not be zero"),
         ("asset s script \"t.luau\"", "asset `s` is given twice"),

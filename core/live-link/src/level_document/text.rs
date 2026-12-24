@@ -11,9 +11,9 @@ use foundation::vec::Vec3;
 
 use super::{
     Asset, AssetKind, Body, Camera, Collider, ComponentKind, Components, Content, Entity, Fog,
-    LEVEL_DOCUMENT_HEADER, LevelDocument, Light, LightKind, MAX_DOCUMENT_BYTES,
-    MAX_HEIGHTFIELD_SIDE, Model, Override, Prefab, PrefabInstance, PrefabNode, Script, Shape,
-    Sound, Sun, Terrain, Value, WorldSettings,
+    GroundLayer, LEVEL_DOCUMENT_HEADER, LayerMix, LevelDocument, Light, LightKind,
+    MAX_DOCUMENT_BYTES, MAX_GROUND_LAYERS, MAX_HEIGHTFIELD_SIDE, Model, Override, Prefab,
+    PrefabInstance, PrefabNode, Script, Shape, Sound, Sun, Terrain, Value, WorldSettings,
 };
 use crate::level::{LEVEL_HEADER, LevelError, PlayableLevel, SculptStamp, TerrainHeightfield};
 
@@ -225,7 +225,37 @@ impl Writer {
                 self.line(&format!("row {index} {}", numbers(row)));
             }
         }
+        for layer in &terrain.layers {
+            let mut line = format!(
+                "layer {} tile {} color {} roughness {}",
+                layer.name,
+                number(layer.tile),
+                numbers(&layer.color),
+                number(layer.roughness)
+            );
+            for (word, asset) in [("texture", &layer.texture), ("normal", &layer.normal)] {
+                if let Some(asset) = asset {
+                    let _ = write!(line, " {word} {asset}");
+                }
+            }
+            self.line(&line);
+        }
+        if let Some(mix) = &terrain.mix {
+            self.line(&format!("mix {} {}", mix.ncols, mix.nrows));
+            let row = mix.ncols * terrain.layers.len();
+            for (index, row) in mix.shares.chunks(row.max(1)).enumerate() {
+                self.line(&format!("mix-row {index} {}", hex(row)));
+            }
+        }
     }
+}
+
+fn hex(bytes: &[u8]) -> String {
+    let digit = |n: u8| char::from(b"0123456789abcdef"[usize::from(n)]);
+    bytes
+        .iter()
+        .flat_map(|&byte| [digit(byte >> 4), digit(byte & 15)])
+        .collect()
 }
 
 fn collider_line(collider: &Collider) -> String {
@@ -417,7 +447,7 @@ enum Block {
     /// Only at the top of the file, before the first block.
     None,
     World,
-    Terrain(Terrain, Option<Rows>),
+    Terrain(Terrain, Option<Rows>, Option<MixRows>),
     Asset(String, Asset),
     Prefab(String),
     Node(String, u32, Box<PrefabNode>),
@@ -428,6 +458,12 @@ struct Rows {
     columns: usize,
     rows: usize,
     heights: Vec<f32>,
+}
+
+struct MixRows {
+    columns: usize,
+    rows: usize,
+    shares: Vec<u8>,
 }
 
 struct Reader {
@@ -661,7 +697,7 @@ fn once_key(key: &str) -> &str {
 fn repeats(key: &str) -> bool {
     matches!(
         key,
-        "property" | "param" | "override" | "stamp" | "row" | "without"
+        "property" | "param" | "override" | "stamp" | "row" | "layer" | "mix-row" | "without"
     )
 }
 
@@ -685,7 +721,10 @@ impl Reader {
                 )));
             }
             Block::World => world_line(key, &mut line, &mut self.doc.world)?,
-            Block::Terrain(terrain, rows) => terrain_line(key, &mut line, terrain, rows)?,
+            Block::Terrain(terrain, rows, mix) => {
+                terrain_line(key, &mut line, terrain, rows)?
+                    || ground_line(key, &mut line, terrain, mix)?
+            }
             Block::Asset(_, asset) => match key {
                 "sha256" => {
                     asset.sha256 = line.name("a SHA-256")?;
@@ -740,16 +779,7 @@ impl Reader {
                 self.doc.world.sun = None;
                 Block::World
             }
-            "terrain" => Block::Terrain(
-                Terrain {
-                    size: self.doc.world.size[0],
-                    height_scale: 1.0,
-                    surface: "default".to_owned(),
-                    heightfield: None,
-                    stamps: Vec::new(),
-                },
-                None,
-            ),
+            "terrain" => Block::Terrain(Terrain::flat(self.doc.world.size[0]), None, None),
             "asset" => {
                 let name = line.name("an asset name")?;
                 let word = line.word("an asset kind")?;
@@ -811,7 +841,7 @@ impl Reader {
         let twice = |what: String| Err(LevelError::Malformed(format!("{what} is given twice")));
         match std::mem::replace(&mut self.block, Block::None) {
             Block::None | Block::World | Block::Prefab(_) => {}
-            Block::Terrain(mut terrain, rows) => {
+            Block::Terrain(mut terrain, rows, mix) => {
                 if let Some(rows) = rows {
                     if rows.heights.len() != rows.columns * rows.rows {
                         return Err(LevelError::Malformed(format!(
@@ -824,6 +854,21 @@ impl Reader {
                         ncols: rows.columns,
                         nrows: rows.rows,
                         heights: rows.heights,
+                    });
+                }
+                if let Some(mix) = mix {
+                    let row = mix.columns * terrain.layers.len();
+                    if mix.shares.len() != row * mix.rows {
+                        return Err(LevelError::Malformed(format!(
+                            "the terrain has {} of its {} mix rows",
+                            mix.shares.len() / row,
+                            mix.rows
+                        )));
+                    }
+                    terrain.mix = Some(LayerMix {
+                        ncols: mix.columns,
+                        nrows: mix.rows,
+                        shares: mix.shares,
                     });
                 }
                 if self.doc.terrain.replace(terrain).is_some() {
@@ -950,6 +995,96 @@ fn terrain_line(
             for _ in 0..rows.columns {
                 rows.heights.push(line.parse("a height")?);
             }
+        }
+        _ => return Ok(false),
+    }
+    Ok(true)
+}
+
+/// The lines about what the ground is made of.
+fn ground_line(
+    key: &str,
+    line: &mut Line<'_>,
+    terrain: &mut Terrain,
+    mix: &mut Option<MixRows>,
+) -> Read<bool> {
+    match key {
+        "layer" => {
+            if mix.is_some() {
+                return Err(line.error("every `layer` belongs above `mix`"));
+            }
+            if terrain.layers.len() == MAX_GROUND_LAYERS {
+                return Err(
+                    line.error(format!("the ground has at most {MAX_GROUND_LAYERS} layers"))
+                );
+            }
+            let mut layer = GroundLayer::new(line.name("a layer name")?);
+            if line.take("tile") {
+                layer.tile = line.parse("a size")?;
+            }
+            if line.take("color") {
+                layer.color = line.floats("a colour")?;
+            }
+            if line.take("roughness") {
+                layer.roughness = line.parse("a roughness")?;
+            }
+            if line.take("texture") {
+                layer.texture = Some(line.name("a texture asset")?);
+            }
+            if line.take("normal") {
+                layer.normal = Some(line.name("a texture asset")?);
+            }
+            terrain.layers.push(layer);
+        }
+        "mix" => {
+            let columns: usize = line.parse("a column count")?;
+            let rows: usize = line.parse("a row count")?;
+            let sides = 2..=MAX_HEIGHTFIELD_SIDE;
+            if !sides.contains(&columns) || !sides.contains(&rows) {
+                return Err(line.error(format!(
+                    "a mix has 2 to {MAX_HEIGHTFIELD_SIDE} columns and rows"
+                )));
+            }
+            if terrain.layers.is_empty() {
+                return Err(line.error("`mix` needs a `layer` line above it"));
+            }
+            *mix = Some(MixRows {
+                columns,
+                rows,
+                shares: Vec::new(),
+            });
+        }
+        "mix-row" => {
+            let index: usize = line.parse("a row number")?;
+            let Some(mix) = mix else {
+                return Err(line.error("`mix-row` needs a `mix` line above it"));
+            };
+            let length = mix.columns * terrain.layers.len();
+            let expected = mix.shares.len() / length;
+            if index != expected || index >= mix.rows {
+                return Err(line.error(format!(
+                    "mix-row {index} is out of order, there are {} rows and {expected} came before",
+                    mix.rows
+                )));
+            }
+            let text = line.word("the shares")?.as_bytes();
+            let digit = |byte: u8| char::from(byte).to_digit(16);
+            let shares: Option<Vec<u8>> = text
+                .chunks(2)
+                .map(|pair| match pair {
+                    &[high, low] => Some((digit(high)? * 16 + digit(low)?) as u8),
+                    _ => None,
+                })
+                .collect();
+            let shares = shares
+                .filter(|shares| shares.len() == length)
+                .ok_or_else(|| {
+                    line.error(format!(
+                        "a mix-row has {} hexadecimal digits here",
+                        length * 2
+                    ))
+                })?;
+            mix.shares.extend(shares);
         }
         _ => return Ok(false),
     }

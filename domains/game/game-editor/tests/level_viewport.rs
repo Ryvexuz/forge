@@ -306,6 +306,8 @@ fn a_brush_shapes_the_ground_under_the_mouse() {
                 surface: "grass".into(),
                 heightfield: None,
                 stamps: Vec::new(),
+                layers: Vec::new(),
+                mix: None,
             });
             Ok(())
         })

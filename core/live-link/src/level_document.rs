@@ -39,6 +39,7 @@ pub const MAX_DOCUMENT_ENTITIES: usize = 100_000;
 pub const MAX_RESOLVED_ENTITIES: usize = 400_000;
 pub const MAX_PARENT_DEPTH: usize = 64;
 pub const MAX_HEIGHTFIELD_SIDE: usize = 1_025;
+pub const MAX_GROUND_LAYERS: usize = 8;
 
 /// Largest id a level file may give an entity. Larger ids belong to prefab children
 /// ([`prefab_child_id`]) and to entities a game creates while it runs
@@ -173,6 +174,63 @@ pub struct Terrain {
     pub surface: String,
     pub heightfield: Option<TerrainHeightfield>,
     pub stamps: Vec<SculptStamp>,
+    /// What the ground is made of. Without any, the game chooses by `surface`.
+    pub layers: Vec<GroundLayer>,
+    /// How the layers are mixed. Without it, the first layer covers everything.
+    pub mix: Option<LayerMix>,
+}
+
+impl Terrain {
+    /// Flat ground with a look the game chooses.
+    pub fn flat(size: f32) -> Self {
+        Self {
+            size,
+            height_scale: 1.0,
+            surface: "default".to_owned(),
+            heightfield: None,
+            stamps: Vec::new(),
+            layers: Vec::new(),
+            mix: None,
+        }
+    }
+}
+
+/// One material of the ground, such as grass or rock.
+#[derive(Clone, Debug, PartialEq)]
+pub struct GroundLayer {
+    pub name: String,
+    /// Colour picture from the asset table, repeated every `tile` metres.
+    pub texture: Option<String>,
+    /// Normal map from the asset table.
+    pub normal: Option<String>,
+    pub tile: f32,
+    /// Linear RGB, multiplied with the texture.
+    pub color: [f32; 3],
+    /// 0 is a mirror, 1 is chalk.
+    pub roughness: f32,
+}
+
+impl GroundLayer {
+    pub fn new(name: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            texture: None,
+            normal: None,
+            tile: 4.0,
+            color: [1.0; 3],
+            roughness: 0.9,
+        }
+    }
+}
+
+/// The share of every layer at a grid of points that spans the terrain like the heights do. The
+/// two grids can have different numbers of points.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LayerMix {
+    pub ncols: usize,
+    pub nrows: usize,
+    /// Row by row, and at each point one byte for every layer. They add up to 255.
+    pub shares: Vec<u8>,
 }
 
 #[derive(Clone, Debug, PartialEq)]

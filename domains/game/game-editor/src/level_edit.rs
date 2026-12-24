@@ -19,11 +19,13 @@ use live_link::level_document::{
 };
 use viewport_tools::Change;
 
+mod paint;
 mod prefabs;
 mod structure;
 mod terrain;
 mod viewport;
 
+pub use paint::ShapeRule;
 pub use terrain::{Brush, Falloff, Tool};
 pub use viewport::{Button, Keys, Shapes, Viewport};
 

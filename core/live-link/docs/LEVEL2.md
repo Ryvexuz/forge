@@ -58,7 +58,7 @@ entity 1 "First coin"
 | Block | Lines |
 |---|---|
 | `world` | `size`, `gravity`, `sky-top`, `sky-horizon`, `sky-ambient`, `sky-texture`, `sun`, `fog`, `property` |
-| `terrain` | `size`, `height-scale`, `surface`, `stamp`, `heights`, `row` |
+| `terrain` | `size`, `height-scale`, `surface`, `stamp`, `heights`, `row`, `layer`, `mix`, `mix-row` |
 | `asset NAME KIND "path"` | `sha256`, `bytes`. Kinds: `model`, `texture`, `sound`, `script`, `data` |
 | `prefab NAME` | `node ID "name"` blocks. One node has no parent and is the root |
 | `node`, `entity` | `parent`, `position`, `rotation` (quaternion x y z w) or `rotation-degrees`, `scale`, and the components below |
@@ -71,6 +71,15 @@ ASSET ...`, `camera ...`, `spawn GROUP`, `script ASSET` followed by `param` line
 
 `property` and `param` values have a type: `bool`, `number`, `text`, `vec3`, `entity` or `asset`.
 Inside a prefab, `entity 2` means node 2 of the same prefab.
+
+## Ground
+
+Heights are a grid of points over the whole terrain, `row` by row along z, each from low to high x.
+Up to 8 `layer NAME [tile METRES] [color R G B] [roughness R] [texture ASSET] [normal ASSET]` lines
+say what the ground is made of. `mix COLUMNS ROWS` is a second grid, which may be finer or coarser
+than the heights. Its `mix-row` lines hold two hexadecimal digits for every layer at every point, in
+the order of the `layer` lines. They add up to 255. Without `mix` the first layer covers everything,
+and without layers the game chooses a look by `surface`.
 
 ## Assets
 

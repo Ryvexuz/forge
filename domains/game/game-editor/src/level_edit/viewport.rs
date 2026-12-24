@@ -500,6 +500,12 @@ impl Viewport {
 /// The brush's tool with these keys held.
 fn held(tool: Tool, keys: Keys) -> Tool {
     match tool {
+        Tool::Paint { .. } | Tool::Blend { .. } if keys.ctrl => Tool::Blend { rate: 4.0 },
+        Tool::Paint { layer, rate, .. } if keys.shift => Tool::Paint {
+            layer,
+            rate,
+            amount: 0.0,
+        },
         _ if keys.ctrl => Tool::Smooth { rate: 4.0 },
         Tool::Raise { rate } if keys.shift => Tool::Raise { rate: -rate },
         Tool::Noise { rate, size } if keys.shift => Tool::Noise { rate: -rate, size },

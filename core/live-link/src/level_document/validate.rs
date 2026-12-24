@@ -9,8 +9,9 @@ use foundation::transform::Transform;
 use super::{
     AssetKind, Body, Collider, ComponentKind, Components, Content, LevelDocument, LightKind,
     MAX_AUTHORED_ENTITY_ID, MAX_DOCUMENT_ASSETS, MAX_DOCUMENT_ENTITIES, MAX_DOCUMENT_PREFABS,
-    MAX_HEIGHTFIELD_SIDE, MAX_PARENT_DEPTH, MAX_PREFAB_NODE_ID, MAX_PREFAB_NODES, Override, Prefab,
-    PrefabInstance, Shape, Terrain, Value, WorldSettings, prefab_child_id,
+    MAX_GROUND_LAYERS, MAX_HEIGHTFIELD_SIDE, MAX_PARENT_DEPTH, MAX_PREFAB_NODE_ID,
+    MAX_PREFAB_NODES, Override, Prefab, PrefabInstance, Shape, Terrain, Value, WorldSettings,
+    prefab_child_id,
 };
 use crate::level::{LevelError, MAX_LEVEL_STAMPS};
 
@@ -118,6 +119,12 @@ impl LevelDocument {
         self.check_world(&self.world)?;
         if let Some(terrain) = &self.terrain {
             check_terrain(terrain)?;
+            for layer in &terrain.layers {
+                for asset in [&layer.texture, &layer.normal].into_iter().flatten() {
+                    let at = format!("terrain layer `{}`", layer.name);
+                    self.check_asset(&at, asset, AssetKind::Texture)?;
+                }
+            }
         }
         for (name, prefab) in &self.prefabs {
             identifier("prefab name", name)?;
@@ -447,6 +454,43 @@ fn check_terrain(terrain: &Terrain) -> Checked {
             )));
         }
         finite("heightfield", &field.heights)?;
+    }
+    limit("terrain layers", terrain.layers.len(), MAX_GROUND_LAYERS)?;
+    for (i, layer) in terrain.layers.iter().enumerate() {
+        identifier("terrain layer", &layer.name)?;
+        if terrain.layers[..i].iter().any(|l| l.name == layer.name) {
+            return Err(malformed(format!(
+                "terrain layer `{}` is given twice",
+                layer.name
+            )));
+        }
+        positive("terrain layer tile", &[layer.tile])?;
+        at_least_zero("terrain layer color", &layer.color)?;
+        if !(0.0..=1.0).contains(&layer.roughness) {
+            return Err(range("terrain layer roughness must be 0 to 1"));
+        }
+    }
+    if let Some(mix) = &terrain.mix {
+        let sides = 2..=MAX_HEIGHTFIELD_SIDE;
+        if !sides.contains(&mix.ncols) || !sides.contains(&mix.nrows) {
+            return Err(range(format!(
+                "terrain mix {}x{} must be 2 to {MAX_HEIGHTFIELD_SIDE} on each side",
+                mix.ncols, mix.nrows
+            )));
+        }
+        let layers = terrain.layers.len();
+        if layers == 0 || mix.shares.len() != mix.ncols * mix.nrows * layers {
+            return Err(malformed(format!(
+                "terrain mix {}x{} of {layers} layers holds {} shares",
+                mix.ncols,
+                mix.nrows,
+                mix.shares.len()
+            )));
+        }
+        let full = |point: &[u8]| point.iter().map(|&s| u32::from(s)).sum::<u32>() == 255;
+        if !mix.shares.chunks(layers).all(full) {
+            return Err(range("the shares of a terrain mix must add up to 255"));
+        }
     }
     Ok(())
 }
