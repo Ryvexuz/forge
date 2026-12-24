@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::fs::File;
 pub(crate) mod archive;
 mod game_inventory;
-mod members;
+pub(crate) mod members;
 pub use archive::export_portable_project;
 pub mod recovery;
 pub(crate) mod storage;

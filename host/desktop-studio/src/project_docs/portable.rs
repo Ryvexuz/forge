@@ -1,6 +1,7 @@
-//! Portable export copies only what a project document embeds. A project that
-//! needs any other file is refused here, from the document text alone: nothing
-//! is opened or probed, so a missing file is refused like a present one.
+//! Portable export copies what a project document embeds and the files its
+//! artifact index records ([`collect`]). A project that needs any other file
+//! is refused here, from the document text alone: nothing is opened or probed,
+//! so a missing file is refused like a present one.
 //!
 //! Recorded outputs (the DCC look-dev PNG), the source editor's cached buffers
 //! and documents this build does not know are not dependencies.
@@ -9,16 +10,17 @@ use std::collections::BTreeSet;
 
 use nodegraph::subgraph::ASSET_PREFIX;
 
+mod copy;
+pub(crate) use copy::collect;
+
 use super::{artifact_index, dcc_stage, media_ws};
 use crate::geo_real_import::{GEO_IMPORTED_TERRAIN_DOC_KEY, decode_remembered_terrain};
 use crate::material_graph::MATH_GRAPH_DOC;
 use crate::session::StudioSessionData;
 
-/// Indexed files named in the refusal before the rest are only counted.
-const LISTED_ARTIFACTS: usize = 5;
-
-/// Refuses `data` if any part of it depends on a file outside the project,
-/// naming every such dependency and what to do about it.
+/// Refuses `data` if any part of it depends on a file outside the project that
+/// [`collect`] does not copy, naming every such dependency and what to do
+/// about it.
 pub(crate) fn validate(data: &StudioSessionData) -> Result<(), String> {
     let invalid = |key: &str, e: String| format!("project document '{key}' invalid: {e}");
     let mut problems = Vec::new();
@@ -51,23 +53,7 @@ pub(crate) fn validate(data: &StudioSessionData) -> Result<(), String> {
     }
 
     if let Some(payload) = data.studio_doc(artifact_index::DOC_KEY) {
-        let prepared =
-            artifact_index::prepare(payload).map_err(|e| invalid(artifact_index::DOC_KEY, e))?;
-        let index = prepared.index();
-        if !index.is_empty() {
-            let mut listed: Vec<String> = index
-                .records()
-                .take(LISTED_ARTIFACTS)
-                .map(|record| format!("'{}'", record.path()))
-                .collect();
-            if index.len() > LISTED_ARTIFACTS {
-                listed.push(format!("{} more", index.len() - LISTED_ARTIFACTS));
-            }
-            problems.push(format!(
-                "the artifact index lists project files ({}): remove those artifacts from the index",
-                listed.join(", ")
-            ));
-        }
+        artifact_index::prepare(payload).map_err(|e| invalid(artifact_index::DOC_KEY, e))?;
     }
 
     if let Some(payload) = data.studio_doc(GEO_IMPORTED_TERRAIN_DOC_KEY) {
@@ -198,23 +184,23 @@ mod tests {
     }
 
     #[test]
-    fn indexed_artifacts_are_refused_and_the_list_is_bounded() {
-        let records: Vec<String> = (0..7)
-            .map(|i| {
-                format!(
-                    r#"{{"bytes":1,"path":"out/{i}.bin","sha256":"{}","uri":"out://{i}"}}"#,
-                    "0".repeat(64)
-                )
-            })
-            .collect();
+    fn only_indexed_files_may_live_outside_the_document() {
+        let record = format!(
+            r#"{{"bytes":1,"path":"out/a.bin","sha256":"{}","uri":"out://a"}}"#,
+            "0".repeat(64)
+        );
         let payload = format!(
-            r#"{{"artifacts":[{}],"format":"{}","version":1}}"#,
-            records.join(","),
+            r#"{{"artifacts":[{record}],"format":"{}","version":1}}"#,
             artifact_index::FORMAT_TAG
         );
-        let message = refusal(&with_doc(artifact_index::DOC_KEY, payload));
-        assert_names(&message, &["out/0.bin", "out/4.bin", "2 more"]);
-        assert!(!message.contains("out/5.bin"), "{message}");
+        let mut data = with_doc(artifact_index::DOC_KEY, payload);
+        assert_eq!(validate(&data), Ok(()));
+        data.graph_draft = Some("nodes\n0,asset/dirt.bsg,0,0\n".into());
+        let message = validate(&data).expect_err("linked group");
+        assert_names(&message, &["dirt.bsg"]);
+        assert!(!message.contains("out/a.bin"), "{message}");
+        let corrupted = with_doc(artifact_index::DOC_KEY, "corrupted".into());
+        assert!(validate(&corrupted).is_err());
     }
 
     #[test]

@@ -35,7 +35,7 @@ pub(super) fn is_link(meta: &Metadata) -> bool {
     meta.is_symlink()
 }
 
-pub(super) fn same_object(left: &Metadata, right: &Metadata) -> bool {
+pub(crate) fn same_object(left: &Metadata, right: &Metadata) -> bool {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;

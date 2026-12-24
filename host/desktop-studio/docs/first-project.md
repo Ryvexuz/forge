@@ -92,11 +92,16 @@ broadsword-studio --export-portable-project workshop.bsproject "Workshop copy"
 
 Choose a new folder on a drive with hard-link support. Move the **whole**
 exported folder, then open `workshop.bsproject` inside it with **Ctrl+O**.
-Export reads the saved revision. It leaves the active project, recovery copies,
-unreferenced assets and neighboring files behind. If export reports linked
-footage, rigs, library groups or other outside files, keep the originals and
-their dependencies together. This exporter only handles self-contained
-projects. It preserves unknown documents as opaque data and cannot inspect
+Export reads the saved revision. It also copies every file recorded in the
+project's artifact index to the same relative path, and stops if one is missing,
+is a link or no longer matches its recorded size and SHA-256. It leaves the
+active project, recovery copies, unreferenced assets and unrecorded neighboring
+files behind. If export reports linked footage, rigs, library groups or other
+outside files, keep the originals and their dependencies together, because it
+does not copy those. A failed export never creates the destination folder, so
+you can fix the problem and run the same command again.
+
+Export preserves unknown documents as opaque data and cannot inspect
 links inside them. Source editor buffers keep their text, and saving those
 buffers back to source files still requires the source tree.
 
