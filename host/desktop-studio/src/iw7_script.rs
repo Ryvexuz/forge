@@ -106,14 +106,19 @@ pub(crate) fn read_bounded(path: &Path, limit: usize, what: &str) -> Result<Stri
         return Err(format!("{what} {shown} is not a regular file"));
     }
     let limit = limit as u64;
+    let oversized = || format!("{what} {shown} exceeds {limit} bytes");
+    if meta.len() > limit {
+        return Err(oversized());
+    }
+    // A file can grow between metadata inspection and the end of the read.
     let mut text = String::new();
     fs::File::open(path)
         .map_err(|e| format!("{what} {shown}: {e}"))?
-        .take(limit + 1)
+        .take(limit.saturating_add(1))
         .read_to_string(&mut text)
         .map_err(|e| format!("{what} {shown}: {e}"))?;
     if text.len() as u64 > limit {
-        return Err(format!("{what} {shown} exceeds {limit} bytes"));
+        return Err(oversized());
     }
     Ok(text)
 }
@@ -143,14 +148,11 @@ fn diagnostic_sources(dir: &Path) -> Vec<DevSourceFile> {
         if files.len() == dev_diagnostics_bridge::MAX_FILES {
             break;
         }
-        let Ok(text) = fs::read_to_string(dir.join(&name)) else {
+        let limit = dev_diagnostics_bridge::DEFAULT_MAX_FILE_BYTES
+            .min(dev_diagnostics_bridge::MAX_TOTAL_SOURCE_BYTES - total);
+        let Ok(text) = read_bounded(&dir.join(&name), limit, "diagnostic source") else {
             continue;
         };
-        if text.len() > dev_diagnostics_bridge::DEFAULT_MAX_FILE_BYTES
-            || total + text.len() > dev_diagnostics_bridge::MAX_TOTAL_SOURCE_BYTES
-        {
-            continue;
-        }
         total += text.len();
         files.push(DevSourceFile::new(name, text));
     }
@@ -676,5 +678,105 @@ impl DesktopStudioApp {
             report.has_journal,
             report.critical_path.join("|")
         ))
+    }
+}
+
+#[cfg(test)]
+mod diagnostic_source_tests {
+    use super::*;
+    use dev_diagnostics_bridge::{DEFAULT_MAX_FILE_BYTES, MAX_TOTAL_SOURCE_BYTES};
+
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn new() -> Self {
+            Self(crate::scratch::create_dir(
+                foundation::native::resolve_scratch_dir(None),
+                "diagnostic-sources",
+            ))
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn mark_unread(path: &Path) -> std::time::SystemTime {
+        use std::time::{Duration, SystemTime};
+        let past = SystemTime::UNIX_EPOCH + Duration::from_secs(1_234_567_890);
+        fs::File::open(path)
+            .unwrap()
+            .set_times(fs::FileTimes::new().set_accessed(past))
+            .unwrap();
+        fs::metadata(path).unwrap().accessed().unwrap()
+    }
+
+    #[test]
+    fn diagnostics_skips_known_oversize_without_reading_its_payload() {
+        let dir = Scratch::new();
+        let mut app = DesktopStudioApp::new_cpu_preview();
+        app.save_project_as(&dir.0.join("source.bssession"))
+            .unwrap();
+        let large = dir.0.join("a.md");
+        fs::write(&large, vec![b'x'; DEFAULT_MAX_FILE_BYTES + 1]).unwrap();
+        fs::write(dir.0.join("b.rs"), [0xff]).unwrap();
+        let text = "pub fn answer() -> u8 { 42 }\n";
+        fs::write(dir.0.join("c.rs"), text).unwrap();
+        #[cfg(target_os = "linux")]
+        let before = mark_unread(&large);
+
+        let output = app.run_script_text("dev_diagnostics local").unwrap();
+        let reply = &output.queries[0].1;
+        assert!(reply.split(';').any(|item| item == "files=1"), "{reply}");
+        let db = &app.workspace.context.doc.db;
+        let source = db
+            .get_by_uri("dev://diagnostics/local/sources/c.rs")
+            .unwrap();
+        assert_eq!(source.payload.as_slice(), text.as_bytes());
+        assert!(
+            db.get_by_uri("dev://diagnostics/local/sources/a.md")
+                .is_none()
+        );
+        assert!(
+            db.get_by_uri("dev://diagnostics/local/sources/b.rs")
+                .is_none()
+        );
+        #[cfg(target_os = "linux")]
+        assert_eq!(fs::metadata(large).unwrap().accessed().unwrap(), before);
+    }
+
+    #[test]
+    fn remaining_budget_skips_a_larger_source_and_accepts_the_exact_fit() {
+        let dir = Scratch::new();
+        let fill = vec![b'x'; DEFAULT_MAX_FILE_BYTES];
+        let mut remaining = MAX_TOTAL_SOURCE_BYTES - 5;
+        let mut count = 0;
+        while remaining > 0 {
+            let size = remaining.min(fill.len());
+            fs::write(dir.0.join(format!("fill{count:03}.md")), &fill[..size]).unwrap();
+            remaining -= size;
+            count += 1;
+        }
+        let too_big = dir.0.join("one.md");
+        fs::write(&too_big, "excess").unwrap();
+        fs::write(dir.0.join("two.md"), "exact").unwrap();
+        fs::write(dir.0.join("zero.md"), "").unwrap();
+        #[cfg(target_os = "linux")]
+        let before = mark_unread(&too_big);
+
+        let files = diagnostic_sources(&dir.0);
+        assert_eq!(files.len(), count + 2);
+        assert_eq!(files[0].content.len(), DEFAULT_MAX_FILE_BYTES);
+        assert_eq!(files[count], DevSourceFile::new("two.md", "exact"));
+        assert_eq!(files[count + 1], DevSourceFile::new("zero.md", ""));
+        assert_eq!(
+            files.iter().map(|f| f.content.len()).sum::<usize>(),
+            MAX_TOTAL_SOURCE_BYTES
+        );
+        #[cfg(target_os = "linux")]
+        assert_eq!(fs::metadata(too_big).unwrap().accessed().unwrap(), before);
     }
 }
