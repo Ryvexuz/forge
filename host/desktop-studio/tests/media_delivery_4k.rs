@@ -573,3 +573,245 @@ fn output_paths_with_parent_components_or_symlinked_dirs_are_refused() {
     drop(sink);
     assert!(fs::read_dir(&real).unwrap().next().is_none());
 }
+
+fn staging_path_for(paths: &[PathBuf], role: &str) -> PathBuf {
+    let suffix = format!(".{role}{MOVIE_STAGING_SUFFIX}");
+    paths
+        .iter()
+        .find(|p| p.to_string_lossy().ends_with(&suffix))
+        .unwrap_or_else(|| panic!("missing {role} staging path in {paths:?}"))
+        .clone()
+}
+
+fn small_movie_config(audio_sample_rate: Option<u32>) -> MovieSinkConfig {
+    MovieSinkConfig {
+        width: 640,
+        height: 360,
+        ..MovieSinkConfig::uhd_4k(24, audio_sample_rate)
+    }
+    .with_video_bitrate_kbps(1_000)
+}
+
+#[test]
+fn abort_preserves_substituted_staging_files() {
+    let scratch = Scratch::new("abort-sub");
+    let held = Scratch::new("abort-sub-held");
+    let out = scratch.0.join("cut.mp4");
+    fs::write(&out, b"keep deliverable").unwrap();
+    let ff = ffmpeg();
+    let rgba = [40u8, 80, 120, 255].repeat(640 * 360);
+    let block = vec![[0.25f32, -0.25]; 2_000];
+
+    let mut sink =
+        MovieSink::create_with_ffmpeg(&ff, &out, small_movie_config(Some(RATE))).unwrap();
+    sink.push_frame(&frame(0, &rgba, &block, 0)).unwrap();
+    let staging = sink.staging_paths();
+    assert_eq!(staging.len(), 3);
+    for (idx, path) in staging.iter().enumerate() {
+        let moved = held.0.join(format!("orig-{idx}"));
+        fs::rename(path, &moved).unwrap();
+        fs::write(path, format!("foreign-{idx}")).unwrap();
+    }
+    sink.abort();
+
+    assert_eq!(fs::read(&out).unwrap(), b"keep deliverable");
+    for (idx, path) in staging.iter().enumerate() {
+        assert_eq!(
+            fs::read_to_string(path).unwrap(),
+            format!("foreign-{idx}"),
+            "abort deleted or overwrote {}",
+            path.display()
+        );
+        assert!(held.0.join(format!("orig-{idx}")).is_file());
+    }
+}
+
+#[test]
+fn finish_refuses_substituted_staging_files_without_overwriting_or_deleting() {
+    let ff = ffmpeg();
+    let rgba = [20u8, 100, 160, 255].repeat(640 * 360);
+    let block = vec![[0.25f32, -0.25]; 2_000];
+
+    for role in ["video", "audio", "movie"] {
+        let scratch = Scratch::new(&format!("fin-sub-{role}"));
+        let held = Scratch::new(&format!("fin-sub-held-{role}"));
+        let out = scratch.0.join("cut.mp4");
+        fs::write(&out, b"keep deliverable").unwrap();
+        let mut sink =
+            MovieSink::create_with_ffmpeg(&ff, &out, small_movie_config(Some(RATE))).unwrap();
+        sink.push_frame(&frame(0, &rgba, &block, 0)).unwrap();
+        sink.push_frame(&frame(1, &rgba, &block, 2_000)).unwrap();
+        let staging = sink.staging_paths();
+        let target = staging_path_for(&staging, role);
+        let sentinel = format!("foreign-{role}-replacement");
+        fs::rename(&target, held.0.join(role)).unwrap();
+        fs::write(&target, &sentinel).unwrap();
+
+        let err = sink.finish().unwrap_err();
+        assert!(matches!(err, MovieSinkError::Io(_)), "{role}: {err}");
+        assert_eq!(fs::read(&out).unwrap(), b"keep deliverable");
+        assert_eq!(
+            fs::read_to_string(&target).unwrap(),
+            sentinel,
+            "{role}: replacement was overwritten or deleted"
+        );
+        for other in staging.iter().filter(|p| *p != &target) {
+            assert!(
+                !other.exists(),
+                "{role}: unsubstituted staging file left behind: {}",
+                other.display()
+            );
+        }
+        assert!(held.0.join(role).is_file());
+    }
+}
+
+#[test]
+fn finish_refuses_substituted_video_only_stage_and_publishes_clean_video_only() {
+    let scratch = Scratch::new("video-only");
+    let held = Scratch::new("video-only-held");
+    let out = scratch.0.join("silent.mp4");
+    fs::write(&out, b"keep video").unwrap();
+    let ff = ffmpeg();
+    let config = small_movie_config(None);
+    let rgba = [10u8, 180, 90, 255].repeat(640 * 360);
+
+    let mut sink = MovieSink::create_with_ffmpeg(&ff, &out, config).unwrap();
+    sink.push_frame(&frame(0, &rgba, &[], 0)).unwrap();
+    sink.push_frame(&frame(1, &rgba, &[], 0)).unwrap();
+    let staging = sink.staging_paths();
+    assert_eq!(staging.len(), 1);
+    let video = &staging[0];
+    fs::rename(video, held.0.join("video")).unwrap();
+    fs::write(video, b"not our video").unwrap();
+
+    let err = sink.finish().unwrap_err();
+    assert!(matches!(err, MovieSinkError::Io(_)), "{err}");
+    assert_eq!(fs::read(&out).unwrap(), b"keep video");
+    assert_eq!(fs::read(video).unwrap(), b"not our video");
+    fs::remove_file(video).unwrap();
+
+    // Control: untouched video-only sink publishes cleanly through fd:.
+    let mut sink = MovieSink::create_with_ffmpeg(&ff, &out, config).unwrap();
+    sink.push_frame(&frame(0, &rgba, &[], 0)).unwrap();
+    sink.push_frame(&frame(1, &rgba, &[], 0)).unwrap();
+    let report = sink.finish().unwrap();
+    assert_eq!((report.frames, report.audio_samples), (2, 0));
+    assert_eq!(scratch.entries(), ["silent.mp4"]);
+    let bytes = fs::read(&out).unwrap();
+    assert_eq!(bytes.len() as u64, report.bytes);
+    assert_iso_bmff(&bytes, "mp4");
+    let v = probe(&out, "v:0", "stream=codec_name,nb_read_frames");
+    assert_eq!(
+        (v["codec_name"].as_str(), v["nb_read_frames"].as_str()),
+        ("h264", "2")
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn finish_and_abort_preserve_symlinks_and_targets() {
+    let ff = ffmpeg();
+    let rgba = [90u8, 50, 200, 255].repeat(640 * 360);
+    let block = vec![[0.25f32, -0.25]; 2_000];
+
+    for (role, do_finish) in [
+        ("video", false),
+        ("audio", false),
+        ("movie", false),
+        ("video", true),
+        ("audio", true),
+        ("movie", true),
+    ] {
+        let scratch = Scratch::new(&format!("sym-{role}-{do_finish}"));
+        let held = Scratch::new(&format!("sym-held-{role}-{do_finish}"));
+        let out = scratch.0.join("cut.mp4");
+        fs::write(&out, b"keep deliverable").unwrap();
+        let victim = held.0.join("victim.bin");
+        let sentinel = format!("victim-bytes-{role}-{do_finish}");
+        fs::write(&victim, &sentinel).unwrap();
+
+        let mut sink =
+            MovieSink::create_with_ffmpeg(&ff, &out, small_movie_config(Some(RATE))).unwrap();
+        sink.push_frame(&frame(0, &rgba, &block, 0)).unwrap();
+        let staging = sink.staging_paths();
+        let target = staging_path_for(&staging, role);
+        fs::rename(&target, held.0.join(role)).unwrap();
+        std::os::unix::fs::symlink(&victim, &target).unwrap();
+        // Keep encoding/spooling after the symlink is in place to prove the
+        // encoder and audio spool never write through the substituted path.
+        sink.push_frame(&frame(1, &rgba, &block, 2_000)).unwrap();
+
+        if do_finish {
+            let err = sink.finish().unwrap_err();
+            assert!(matches!(err, MovieSinkError::Io(_)), "{role}: {err}");
+        } else {
+            sink.abort();
+        }
+        assert_eq!(fs::read(&out).unwrap(), b"keep deliverable");
+        assert!(
+            fs::symlink_metadata(&target)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "{role} ({do_finish}): symlink was removed"
+        );
+        assert_eq!(
+            fs::read_to_string(&victim).unwrap(),
+            sentinel,
+            "{role} ({do_finish}): symlink target was overwritten"
+        );
+        for other in staging.iter().filter(|p| *p != &target) {
+            assert!(
+                !other.exists(),
+                "{role} ({do_finish}): unsubstituted staging file left behind: {}",
+                other.display()
+            );
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn replaced_parent_directory_blocks_publish_and_cleanup() {
+    let ff = ffmpeg();
+    let rgba = [120u8, 60, 30, 255].repeat(640 * 360);
+    let block = vec![[0.25f32, -0.25]; 2_000];
+
+    for do_finish in [false, true] {
+        let scratch = Scratch::new(&format!("parent-swap-{do_finish}"));
+        let dir = scratch.0.join("out");
+        let old = scratch.0.join("old");
+        fs::create_dir(&dir).unwrap();
+        let out = dir.join("cut.mp4");
+
+        let mut sink =
+            MovieSink::create_with_ffmpeg(&ff, &out, small_movie_config(Some(RATE))).unwrap();
+        sink.push_frame(&frame(0, &rgba, &block, 0)).unwrap();
+        sink.push_frame(&frame(1, &rgba, &block, 2_000)).unwrap();
+        let staging = sink.staging_paths();
+
+        fs::rename(&dir, &old).unwrap();
+        fs::create_dir(&dir).unwrap();
+        fs::write(&out, b"new folder output").unwrap();
+        for (idx, path) in staging.iter().enumerate() {
+            fs::write(path, format!("new-folder-sentinel-{idx}")).unwrap();
+        }
+
+        if do_finish {
+            let err = sink.finish().unwrap_err();
+            assert!(matches!(err, MovieSinkError::Io(_)), "{err}");
+        } else {
+            sink.abort();
+        }
+        assert_eq!(fs::read(&out).unwrap(), b"new folder output");
+        for (idx, path) in staging.iter().enumerate() {
+            let leaf = path.file_name().unwrap();
+            assert_eq!(
+                fs::read_to_string(path).unwrap(),
+                format!("new-folder-sentinel-{idx}")
+            );
+            assert!(old.join(leaf).is_file());
+        }
+    }
+}
