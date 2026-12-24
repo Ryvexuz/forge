@@ -6,6 +6,13 @@ rust-version.workspace = true
 publish = false
 description = "Public sandboxed agent automation session, deterministic replay/undo log, and text-brief level builder (Node 5.3)."
 
+# A test helper, built only so the adapter tests can start a real subprocess.
+[[bin]]
+name = "fake-asset-worker"
+path = "tests/support/fake_asset_worker.rs"
+test = false
+doc = false
+
 [dependencies]
 foundation = { path = "../foundation" }
 asset-db = { path = "../asset-db" }

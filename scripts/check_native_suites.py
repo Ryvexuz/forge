@@ -165,7 +165,8 @@ def main():
     executables = artifacts(metadata, messages.splitlines(), required)
     before = fingerprints(executables)
     lines = []
-    with subprocess.Popen(cargo, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+    # Run every test program, so one failure does not hide the ones after it.
+    with subprocess.Popen([*cargo, "--no-fail-fast"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                           encoding="utf-8", errors="replace") as proc:
         for line in proc.stdout:
             sys.stdout.write(line)
