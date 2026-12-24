@@ -5,17 +5,15 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use super::{
-    FileStamp, FolderRevision, StagingDir, check_folders, entry, file_stamp, io_error, stamp,
-};
+use super::{FileStamp, FolderRevision, StagingDir, check_folders, file_stamp, io_error};
+use crate::background_actions::StagedFiles;
 use crate::session::StudioSessionData;
 use crate::session::storage::ProjectPath;
 
 pub(super) struct PackageStage {
     pub(super) folder: StagingDir,
     dirs: BTreeMap<PathBuf, FolderRevision>,
-    // Open files pin identity through edits, renames and interrupted writes.
-    files: BTreeMap<PathBuf, fs::File>,
+    files: StagedFiles,
     // Only a committed replacement releases its previous files for deletion.
     pub(super) backups: BTreeMap<PathBuf, FileStamp>,
 }
@@ -25,7 +23,7 @@ impl PackageStage {
         Self {
             folder,
             dirs: BTreeMap::new(),
-            files: BTreeMap::new(),
+            files: StagedFiles::default(),
             backups: BTreeMap::new(),
         }
     }
@@ -52,19 +50,12 @@ impl PackageStage {
 
     pub(super) fn check(&self) -> Result<(), String> {
         self.check_dirs()?;
-        for (path, file) in &self.files {
-            let meta = file.metadata().map_err(|e| io_error(path, e))?;
-            if file_stamp(path)? != Some(stamp(path, &meta)?) {
-                return Err(format!("staged game package changed: {}", path.display()));
-            }
-        }
-        Ok(())
+        self.files.check("game package")
     }
 
     pub(super) fn create(&mut self, path: &Path) -> Result<&mut fs::File, String> {
         self.check_dirs()?;
-        let file = fs::File::create_new(path).map_err(|e| io_error(path, e))?;
-        Ok(self.files.entry(path.to_owned()).or_insert(file))
+        self.files.create(path).map_err(|e| io_error(path, e))
     }
 
     pub(super) fn write(&mut self, path: &Path, bytes: &[u8]) -> Result<(), String> {
@@ -90,7 +81,7 @@ impl PackageStage {
 
     pub(super) fn published(&mut self) -> Result<(), String> {
         // The new files are now live. Do not look for them in the stage.
-        self.files.clear();
+        self.files = StagedFiles::default();
         self.cleanup()
     }
 
@@ -107,17 +98,7 @@ impl PackageStage {
                 {
                     continue;
                 }
-                self.files.retain(|path, file| {
-                    if path.parent() != Some(dir) {
-                        return true;
-                    }
-                    if let Ok(meta) = file.metadata()
-                        && let Ok(owned) = stamp(path, &meta)
-                    {
-                        remove_payload(path, &owned);
-                    }
-                    false
-                });
+                self.files.remove_in(dir);
                 for (path, owned) in &self.backups {
                     if path.parent() == Some(dir)
                         && matches!(file_stamp(path), Ok(Some(now)) if now == *owned)
@@ -130,23 +111,6 @@ impl PackageStage {
             // Unrecognized entries stay. Report any residue to the caller.
             fs::remove_dir(root)
         })
-    }
-}
-
-fn remove_payload(path: &Path, owned: &FileStamp) {
-    let same = |candidate: &Path| matches!(file_stamp(candidate), Ok(Some(now)) if now == *owned);
-    if same(path) {
-        let _ = fs::remove_file(path);
-    } else if matches!(entry(path), Ok(None))
-        && let Ok(mut entries) = fs::read_dir(path.parent().unwrap())
-        && let Some(renamed) = entries.find_map(|item| {
-            let candidate = item.ok()?.path();
-            same(&candidate).then_some(candidate)
-        })
-    {
-        // An in-folder rename of our output is still our file. Ignore extra
-        // links when the original name survives and never follow symlinks.
-        let _ = fs::remove_file(renamed);
     }
 }
 

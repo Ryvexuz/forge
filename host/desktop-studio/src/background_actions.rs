@@ -25,6 +25,7 @@
 //! discarded. Loading or closing a project cancels all of them.
 
 use std::cell::{Cell, RefCell};
+use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -246,7 +247,7 @@ impl DirectoryIdentity {
     }
 }
 
-fn linked_folder(metadata: &fs::Metadata) -> bool {
+fn is_link(metadata: &fs::Metadata) -> bool {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
@@ -356,7 +357,7 @@ impl StagingPlan {
             }
             if !current
                 .symlink_metadata()
-                .is_ok_and(|m| m.is_dir() && !linked_folder(&m))
+                .is_ok_and(|m| m.is_dir() && !is_link(&m))
             {
                 return Err(format!("output folder changed: {}", current.display()));
             }
@@ -372,7 +373,7 @@ impl StagingPlan {
             .path
             .symlink_metadata()
             .map_err(|e| format!("inspect staging folder {}: {e}", self.path.display()))?;
-        if !identity.is_dir() || linked_folder(&identity) {
+        if !identity.is_dir() || is_link(&identity) {
             return Err(format!(
                 "staging folder {} was replaced",
                 self.path.display()
@@ -472,7 +473,7 @@ impl StagingDir {
 
     fn check_identity(&self, current: &fs::Metadata) -> Result<(), String> {
         let path = &self.path;
-        if !current.is_dir() || linked_folder(current) || !self.identity.matches(current) {
+        if !current.is_dir() || is_link(current) || !self.identity.matches(current) {
             return Err(format!("staging folder {} was replaced", path.display()));
         }
         Ok(())
@@ -578,13 +579,87 @@ impl FileRevision {
 
 pub(crate) fn output_revision(path: &Path) -> Result<Option<FileRevision>, String> {
     match fs::symlink_metadata(path) {
-        Ok(meta) if meta.is_file() => Ok(Some(FileRevision::capture(&meta))),
+        Ok(meta) if meta.is_file() && !is_link(&meta) => Ok(Some(FileRevision::capture(&meta))),
         Ok(_) => Err(format!(
             "output changed or is not a file: {}",
             path.display()
         )),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(format!("inspect output {}: {e}", path.display())),
+    }
+}
+
+/// Pin the files that the exporter actually created, including partial writes.
+/// An open handle tracks in-place edits without adopting a replacement file.
+#[derive(Default)]
+pub(crate) struct StagedFiles(BTreeMap<PathBuf, File>);
+
+impl StagedFiles {
+    pub(crate) fn create(&mut self, path: &Path) -> std::io::Result<&mut File> {
+        use std::collections::btree_map::Entry;
+        match self.0.entry(path.to_owned()) {
+            Entry::Vacant(slot) => Ok(slot.insert(File::create_new(path)?)),
+            Entry::Occupied(_) => Err(std::io::ErrorKind::AlreadyExists.into()),
+        }
+    }
+
+    pub(crate) fn check(&self, label: &str) -> Result<(), String> {
+        for (path, file) in &self.0 {
+            let meta = file
+                .metadata()
+                .map_err(|e| format!("{}: {e}", path.display()))?;
+            if output_revision(path)? != Some(FileRevision::capture(&meta)) {
+                return Err(format!("staged {label} changed: {}", path.display()));
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn published(&mut self, path: &Path) {
+        self.0.remove(path);
+    }
+
+    /// The caller has checked the directory's own identity. Never descend
+    /// into other folders or remove entries just because the name matches.
+    pub(crate) fn remove_in(&mut self, dir: &Path) {
+        self.0.retain(|path, file| {
+            if path.parent() != Some(dir) {
+                return true;
+            }
+            if let Ok(meta) = file.metadata() {
+                remove_payload(path, &meta);
+            }
+            false
+        });
+    }
+}
+
+fn remove_payload(path: &Path, meta: &fs::Metadata) {
+    #[cfg(not(unix))]
+    if meta.created().is_err() {
+        return;
+    }
+    let owned = FileRevision::capture(meta);
+    let same =
+        |candidate: &Path| matches!(output_revision(candidate), Ok(Some(now)) if now == owned);
+    if same(path) {
+        let _ = fs::remove_file(path);
+        return;
+    }
+    // A renamed worker file remains ours. Do not follow extra hard links
+    // or search outside the checked parent.
+    #[cfg(unix)]
+    if std::os::unix::fs::MetadataExt::nlink(meta) != 1 {
+        return;
+    }
+    if matches!(output_revision(path), Ok(None))
+        && let Ok(mut entries) = fs::read_dir(path.parent().unwrap())
+        && let Some(renamed) = entries.find_map(|item| {
+            let candidate = item.ok()?.path();
+            same(&candidate).then_some(candidate)
+        })
+    {
+        let _ = fs::remove_file(renamed);
     }
 }
 
