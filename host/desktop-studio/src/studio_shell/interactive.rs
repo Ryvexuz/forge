@@ -1554,14 +1554,11 @@ impl DccStudioState {
         config: Option<&crate::dcc_lookdev::LookdevTurnaroundConfig>,
     ) -> Result<crate::dcc_lookdev::LookdevFrameResult, String> {
         let session = self.ensure_session()?;
-        let geom = session
-            .active_lookdev_geometry()
-            .map_err(|e| e.to_string())?;
         let default_cfg = crate::dcc_lookdev::LookdevTurnaroundConfig::preview_from_camera_state(
             &session.state.lookdev,
         );
         let effective_cfg = config.unwrap_or(&default_cfg);
-        let result = crate::dcc_lookdev::render_stage_geometry_png(&geom, effective_cfg, out_png)?;
+        let result = crate::dcc_lookdev::render_active_frame(session, effective_cfg, out_png)?;
         session.state.last_lookdev_output_png = Some(out_png.to_string_lossy().into_owned());
         self.last_lookdev_png = Some(out_png.to_path_buf());
         self.last_status = format!(
@@ -1578,13 +1575,10 @@ impl DccStudioState {
         config: Option<&crate::dcc_lookdev::LookdevTurnaroundConfig>,
     ) -> Result<crate::dcc_lookdev::LookdevTurnaroundResult, String> {
         let session = self.ensure_session()?;
-        let geom = session
-            .active_lookdev_geometry()
-            .map_err(|e| e.to_string())?;
         let default_cfg =
             crate::dcc_lookdev::LookdevTurnaroundConfig::from_camera_state(&session.state.lookdev);
         let effective_cfg = config.unwrap_or(&default_cfg);
-        let result = crate::dcc_lookdev::render_stage_turnaround(&geom, effective_cfg, out_dir)?;
+        let result = crate::dcc_lookdev::render_active_turnaround(session, effective_cfg, out_dir)?;
         if let Some(first) = result.frames.first() {
             session.state.last_lookdev_output_png = Some(first.path.to_string_lossy().into_owned());
             self.last_lookdev_png = Some(first.path.clone());

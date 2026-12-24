@@ -176,22 +176,34 @@ pub(crate) fn next_staging_sibling_path(path: &Path, suffix: &str) -> PathBuf {
 /// Atomically writes `bytes` to `path` after verifying neither `path` nor any parent
 /// directory is a symlink or non-regular file.
 pub(crate) fn write_safe_file(path: &Path, bytes: &[u8], label: &str) -> Result<(), String> {
+    write_safe_file_checked(path, bytes, label, || Ok(()))
+}
+
+pub(crate) fn write_safe_file_checked(
+    path: &Path,
+    bytes: &[u8],
+    label: &str,
+    before_publish: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
     validate_safe_write_target(path, label)?;
     let tmp = next_staging_sibling_path(path, ".tmp");
+    // Only a successful create gives us a staging file to clean up.
+    let mut f = fs::File::create_new(&tmp).map_err(|e| {
+        format!(
+            "failed to create {label} staging file {}: {e}",
+            tmp.display()
+        )
+    })?;
     let write_res = (|| -> Result<(), String> {
-        let mut f = fs::File::create_new(&tmp).map_err(|e| {
-            format!(
-                "failed to create {label} staging file {}: {e}",
-                tmp.display()
-            )
-        })?;
         f.write_all(bytes).and_then(|_| f.sync_all()).map_err(|e| {
             format!(
                 "failed to write {label} staging file {}: {e}",
                 tmp.display()
             )
         })?;
+        drop(f);
         validate_safe_write_target(path, label)?;
+        before_publish()?;
         fs::rename(&tmp, path)
             .map_err(|e| format!("failed to publish {label} to {}: {e}", path.display()))
     })();
@@ -199,6 +211,40 @@ pub(crate) fn write_safe_file(path: &Path, bytes: &[u8], label: &str) -> Result<
         let _ = fs::remove_file(&tmp);
     }
     write_res
+}
+
+/// The destination has already passed the ordinary safe-write checks.
+/// An existing file may also be an input under another spelling.
+pub(crate) fn reject_source_alias(source: &Path, output: &Path) -> Result<(), String> {
+    let conflict = || {
+        format!(
+            "output {} aliases a DCC source {}",
+            output.display(),
+            source.display()
+        )
+    };
+    if source == output {
+        return Err(conflict());
+    }
+    if !output.try_exists().map_err(|e| e.to_string())?
+        || !source.try_exists().map_err(|e| e.to_string())?
+    {
+        return Ok(());
+    }
+    #[cfg(unix)]
+    let same = {
+        use std::os::unix::fs::MetadataExt;
+        let a = fs::metadata(source).map_err(|e| e.to_string())?;
+        let b = fs::metadata(output).map_err(|e| e.to_string())?;
+        a.dev() == b.dev() && a.ino() == b.ino()
+    };
+    #[cfg(not(unix))]
+    let same = fs::canonicalize(source).map_err(|e| e.to_string())?
+        == fs::canonicalize(output).map_err(|e| e.to_string())?;
+    if same {
+        return Err(conflict());
+    }
+    Ok(())
 }
 
 /// Reads a regular, non-symlink file up to `max_bytes`.
@@ -3150,6 +3196,29 @@ impl DccStageSession {
             self.confirm_source(Subject::Usd)?;
         }
         Ok(())
+    }
+
+    pub(crate) fn check_output_path(&self, output: &Path) -> Result<(), String> {
+        // An inactive rig or character is still a project input.
+        for binding in self.references.values() {
+            // The first observation is the source itself, unless it was
+            // missing, in which case its saved path still needs protection.
+            for path in std::iter::once(binding.source.as_path())
+                .chain(binding.files.iter().skip(1).map(|file| file.path.as_path()))
+            {
+                if let Some(policy) = &self.policy {
+                    policy.check(path)?;
+                }
+                reject_source_alias(path, output)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn before_output_publish(&mut self, output: &Path) -> Result<(), String> {
+        self.confirm_source(self.subject())
+            .map_err(|e| e.to_string())?;
+        self.check_output_path(output)
     }
 
     /// Extracts [`DccStageGeometry`] for the current posed & DQS-skinned rig.

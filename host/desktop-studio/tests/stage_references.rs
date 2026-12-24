@@ -521,3 +521,54 @@ fn external_character_texture_is_never_reported_as_embedded_or_replaced_by_fallb
     assert!(offline.active_lookdev_geometry().is_err());
     assert!(offline.status_summary().contains("missing"));
 }
+
+#[test]
+fn stage_outputs_cannot_replace_inputs_or_a_referenced_texture() {
+    let dir = Folder::new();
+    let (rig, _, image) = sidecars(&dir);
+    let mut app = App::new_cpu_preview();
+    app.dcc_stage_load_rig_gltf(&rig).unwrap();
+    let mut cfg = LookdevTurnaroundConfig::single_angle(64, 64, 20.0);
+    let error = app
+        .dcc_stage_render_lookdev_png(&image, Some(&cfg))
+        .unwrap_err();
+    assert!(error.contains("source"), "{error}");
+    assert_eq!(fs::read(&image).unwrap(), TEXTURE);
+    let stage = dir.usd();
+    inspect(&mut app, &stage);
+    let error = app
+        .dcc_stage_render_lookdev_png(&stage, Some(&cfg))
+        .unwrap_err();
+    assert!(error.contains("source"), "{error}");
+    assert_eq!(fs::read_to_string(&stage).unwrap(), FIN);
+    cfg.emit_stitched_sheet = true;
+    cfg.output_png = Some(image.clone());
+    let out = dir.0.join("frames");
+    let error = app
+        .dcc_stage_render_turnaround(&out, Some(&cfg))
+        .unwrap_err();
+    assert!(error.contains("source"), "{error}");
+    assert!(!out.join("frame_000.png").exists());
+    assert_eq!(fs::read(image).unwrap(), TEXTURE);
+    assert!(app.workspace.interactive.dcc.last_lookdev_png.is_none());
+}
+
+#[cfg(unix)]
+#[test]
+fn preflight_detects_a_hardlinked_later_frame_before_touching_the_first() {
+    let dir = Folder::new();
+    let source = dir.usd();
+    let mut app = App::new_cpu_preview();
+    inspect(&mut app, &source);
+    fs::hard_link(&source, dir.0.join("frame_001.png")).unwrap();
+    let cfg = LookdevTurnaroundConfig::single_angle(64, 64, 15.0).with_frame_count(2);
+    let error = app
+        .dcc_stage_render_turnaround(&dir.0, Some(&cfg))
+        .unwrap_err();
+    assert!(error.contains("source"), "{error}");
+    assert!(!dir.0.join("frame_000.png").exists());
+    assert_eq!(
+        fs::read_to_string(dir.0.join("frame_001.png")).unwrap(),
+        FIN
+    );
+}
