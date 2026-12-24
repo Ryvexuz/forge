@@ -10,9 +10,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use game_audio::{
-    AudioEvent, AudioLimits, BusId, Command, DistanceModel, DuckingConfig, LimiterConfig, Listener,
+    AudioEvent, AudioLimits, BusEffectSpec, BusId, Command, ConcurrencyGroupConfig,
+    ConcurrencyGroupId, ConcurrencyRule, DistanceModel, DuckingConfig, LimiterConfig, Listener,
     LoopRegion, Mixer, MixerConfig, OcclusionResult, PlayParams, ReverbParams, SoundData, Source3D,
-    SpeakerLayout, VoiceId, VoicePriority, spsc_queue,
+    SpeakerLayout, SubmixGraphDesc, VirtualizeMode, VoiceId, VoicePriority, spsc_queue,
 };
 
 struct CountingAllocator;
@@ -79,17 +80,64 @@ fn audio_callback_never_allocates_or_deallocates() {
     let (retire_tx, mut retire_rx) = spsc_queue(2_048);
     let (event_tx, mut event_rx) = spsc_queue(2_048);
 
+    let mut graph = SubmixGraphDesc::default_five_bus();
+    let custom_bus = graph.add_bus("sfx_sub", BusId::Effects).unwrap();
+    graph
+        .add_effect(
+            custom_bus,
+            BusEffectSpec::Compressor {
+                threshold_db: -12.0,
+                ratio: 3.0,
+                attack_ms: 5.0,
+                release_ms: 40.0,
+                makeup_db: 0.0,
+            },
+        )
+        .unwrap();
+
     let config = MixerConfig {
         sample_rate: sr,
         layout: SpeakerLayout::Stereo,
         max_voices: 128,
+        max_virtual_voices: 256,
         max_block_frames: 512,
         ducking: DuckingConfig::default(),
         reverb: ReverbParams::default(),
         limiter: LimiterConfig::default(),
+        submix_graph: Some(graph),
         ..MixerConfig::default()
     };
     let mut mixer = Mixer::new(config, cmd_rx, retire_tx, event_tx);
+
+    // Configure a concurrency group and also queue 24 out-of-range virtualized looping voices.
+    cmd_tx
+        .try_push(Command::SetConcurrencyGroup {
+            group: ConcurrencyGroupId(1),
+            config: ConcurrencyGroupConfig::new(8, ConcurrencyRule::StopOldest),
+        })
+        .ok()
+        .unwrap();
+    for i in 0..24u64 {
+        let mut p = PlayParams::new(VoiceId(10_000 + i));
+        p.bus = custom_bus;
+        p.loop_region = LoopRegion::new(0, 1_024);
+        p.virtualize = Some(VirtualizeMode::PlayWhenSilent);
+        p.spatial = Some(Source3D {
+            position: [0.0, 0.0, -50.0],
+            distance_model: DistanceModel::Linear {
+                ref_distance: 1.0,
+                max_distance: 10.0,
+            },
+            ..Source3D::default()
+        });
+        cmd_tx
+            .try_push(Command::PlayMemory {
+                params: p,
+                data: Arc::clone(&clip),
+            })
+            .ok()
+            .unwrap();
+    }
 
     // Queue 136 voices (128 fill all slots + 8 trigger voice stealing!), plus bus & listener edits.
     for i in 0..136u64 {
@@ -221,7 +269,9 @@ fn audio_callback_never_allocates_or_deallocates() {
             AudioEvent::MarkerPassed { .. } => saw_marker = true,
             AudioEvent::VoiceStolen { .. } => saw_steal = true,
             AudioEvent::VoiceFinished { .. } => saw_finish = true,
-            AudioEvent::VoiceRejected { .. } => {}
+            AudioEvent::VoiceRejected { .. }
+            | AudioEvent::VoiceVirtualized { .. }
+            | AudioEvent::VoiceRealized { .. } => {}
         }
     }
     assert!(saw_marker && saw_steal && saw_finish);

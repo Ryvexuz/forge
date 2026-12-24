@@ -7,11 +7,12 @@ use std::f32::consts::{FRAC_PI_4, TAU};
 use std::sync::Arc;
 
 use game_audio::{
-    AudioEngine, AudioEvent, AudioLimits, BusId, DistanceModel, DopplerConfig, DuckingConfig,
-    EngineConfig, InteractiveMusic, LimiterConfig, Listener, LoopRegion, MixerConfig, MusicLayer,
+    AudioEngine, AudioError, AudioEvent, AudioLimits, BusEffectSpec, BusId, ConcurrencyGroupConfig,
+    ConcurrencyGroupId, ConcurrencyRule, DistanceModel, DopplerConfig, DuckingConfig, EngineConfig,
+    InteractiveMusic, LimiterConfig, Listener, LoopRegion, MAX_SUBMIXES, MixerConfig, MusicLayer,
     OcclusionQuery, OcclusionResult, PlayParams, ReverbParams, ReverbZone, SincTable, SoundCone,
-    SoundCue, SoundData, SoundVariation, Source3D, SpeakerLayout, StealPolicy, VoicePriority,
-    ZoneBounds, db_to_linear,
+    SoundCue, SoundData, SoundVariation, Source3D, SpeakerLayout, StealPolicy, SubmixGraphDesc,
+    VirtualizeMode, VoicePriority, ZoneBounds, db_to_linear,
 };
 
 const SR: u32 = 48_000;
@@ -60,6 +61,7 @@ fn offline_config(layout: SpeakerLayout) -> EngineConfig {
                 ..LimiterConfig::default()
             },
             smooth_frames: Some(240),
+            ..MixerConfig::default()
         },
         ..EngineConfig::default()
     }
@@ -1074,5 +1076,521 @@ fn randomized_sound_cue_interactive_music_and_offline_determinism() {
     assert!(
         (amp_200 - 0.4).abs() < 0.03 && (amp_600 - 0.4).abs() < 0.03,
         "combat layer fade failed: 200Hz={amp_200:.4}, 600Hz={amp_600:.4}"
+    );
+}
+
+#[test]
+fn avx2_and_scalar_resampler_agree_within_minus_100_db() {
+    let simd = SincTable::new_with_simd(true);
+    let scalar = SincTable::new_with_simd(false);
+    assert!(!scalar.is_using_avx2());
+
+    let n_in = 8_192usize;
+    for &(label, ratio, freq_in) in &[
+        ("band0_0.73x", 0.73_f64, 4_000.0_f64),
+        ("band1_1.15x", 1.15_f64, 4_000.0_f64),
+        ("band2_1.35x", 1.35_f64, 4_000.0_f64),
+        ("band3_1.80x", 1.80_f64, 3_000.0_f64),
+    ] {
+        let src: Vec<f32> = (0..n_in)
+            .map(|i| {
+                (2.0 * std::f64::consts::PI * freq_in * (i as f64) / f64::from(SR)).sin() as f32
+            })
+            .collect();
+        let mut c_simd = 64.0_f64;
+        let mut c_scal = 64.0_f64;
+        let mut l_simd = false;
+        let mut l_scal = false;
+        let mut out_simd = vec![0.0_f32; 2_048];
+        let mut out_scal = vec![0.0_f32; 2_048];
+
+        assert_eq!(
+            simd.resample_mono_block(
+                &src,
+                n_in,
+                &mut c_simd,
+                &mut l_simd,
+                ratio,
+                None,
+                &mut out_simd
+            ),
+            2_048
+        );
+        assert_eq!(
+            scalar.resample_mono_block(
+                &src,
+                n_in,
+                &mut c_scal,
+                &mut l_scal,
+                ratio,
+                None,
+                &mut out_scal
+            ),
+            2_048
+        );
+
+        let mut err_sq = 0.0_f64;
+        let mut ref_sq = 0.0_f64;
+        for (&a, &b) in out_simd.iter().zip(out_scal.iter()) {
+            let d = f64::from(a - b);
+            err_sq += d * d;
+            ref_sq += f64::from(b) * f64::from(b);
+        }
+        let diff_db = 10.0 * (err_sq / ref_sq.max(1e-18)).max(1e-18).log10();
+        println!("simd vs scalar [{label}]: {diff_db:.2} dB");
+        assert!(
+            diff_db < -100.0,
+            "SIMD and scalar resamplers diverged on {label}: {diff_db:.2} dB (must be < -100 dB)"
+        );
+    }
+
+    // Also verify full offline mixer render parity (`force_scalar_resampler: false` vs `true`).
+    let clip = make_sine_mono(440.0, 4_800, 0.25);
+    let render_mix = |force_scalar: bool| -> Vec<f32> {
+        let mut cfg = offline_config(SpeakerLayout::Stereo);
+        cfg.mixer.force_scalar_resampler = force_scalar;
+        let mut engine = AudioEngine::new_offline(cfg);
+        for i in 0..16 {
+            let vid = engine.alloc_voice_id();
+            let mut p = PlayParams::new(vid);
+            p.pitch = 0.75 + (i as f32) * 0.07;
+            p.loop_region = LoopRegion::new(0, 4_800);
+            p.spatial = Some(Source3D {
+                position: [(i as f32) - 8.0, 0.0, -4.0],
+                ..Source3D::default()
+            });
+            engine
+                .play_memory_with_params(Arc::clone(&clip), p)
+                .unwrap();
+        }
+        engine.render_frames(1_024).unwrap()
+    };
+    let mix_simd = render_mix(false);
+    let mix_scal = render_mix(true);
+    let mut err_sq = 0.0_f64;
+    let mut ref_sq = 0.0_f64;
+    for (&a, &b) in mix_simd.iter().zip(mix_scal.iter()) {
+        let d = f64::from(a - b);
+        err_sq += d * d;
+        ref_sq += f64::from(b) * f64::from(b);
+    }
+    let mix_diff_db = 10.0 * (err_sq / ref_sq.max(1e-18)).max(1e-18).log10();
+    println!("full 16-voice mixer simd vs scalar: {mix_diff_db:.2} dB");
+    assert!(
+        mix_diff_db < -100.0,
+        "full mixer SIMD vs scalar exceeded -100 dB: {mix_diff_db:.2} dB"
+    );
+}
+
+#[test]
+fn virtual_voices_preserve_exact_playhead_and_resume_in_time() {
+    // Looping ramp clip [0, 4800) with unique value at every sample index.
+    let loop_len = 4_800usize;
+    let ramp: Vec<f32> = (0..loop_len)
+        .map(|i| 0.1 + 0.8 * (i as f32) / (loop_len as f32))
+        .collect();
+    let clip = SoundData::from_interleaved_f32(ramp.clone(), SR, 1, &AudioLimits::for_memory())
+        .unwrap()
+        .into_shared();
+
+    let mut cfg = offline_config(SpeakerLayout::Stereo);
+    cfg.mixer.smooth_frames = Some(128);
+    let mut engine = AudioEngine::new_offline(cfg);
+
+    // 1. Start out of range (dist = 20 m > max_distance = 10 m) -> starts virtualized immediately!
+    let vid = engine.alloc_voice_id();
+    let mut p = PlayParams::new(vid);
+    p.loop_region = LoopRegion::new(0, loop_len as u64);
+    p.virtualize = Some(VirtualizeMode::PlayWhenSilent);
+    p.spatial = Some(Source3D {
+        position: [0.0, 0.0, -20.0],
+        distance_model: DistanceModel::Linear {
+            ref_distance: 1.0,
+            max_distance: 10.0,
+        },
+        ..Source3D::default()
+    });
+    engine
+        .play_memory_with_params(Arc::clone(&clip), p)
+        .unwrap();
+
+    // Advance 6,000 frames silently (1.25 loops -> playhead advances to exact frame 1,200!).
+    let silent = engine.render_frames(6_000).unwrap();
+    assert!(
+        silent.iter().all(|&s| s == 0.0),
+        "virtualized voice must output exact silence"
+    );
+    {
+        let m = engine.offline_mixer_mut().unwrap();
+        assert_eq!(m.active_voice_count(), 0);
+        assert_eq!(m.virtual_voice_count(), 1);
+    }
+    let evs1 = engine.poll_events();
+    assert!(
+        evs1.iter().any(
+            |e| matches!(e, AudioEvent::VoiceVirtualized { voice_id, .. } if *voice_id == vid)
+        ),
+        "expected VoiceVirtualized event, got {evs1:?}"
+    );
+
+    // 2. Move source into range (dist = 1 m -> attenuation = 1.0, center pan = cos(pi/4)).
+    engine
+        .set_voice_spatial(
+            vid,
+            Source3D {
+                position: [0.0, 0.0, -1.0],
+                distance_model: DistanceModel::Linear {
+                    ref_distance: 1.0,
+                    max_distance: 10.0,
+                },
+                ..Source3D::default()
+            },
+        )
+        .unwrap();
+
+    let resumed = engine.render_frames(512).unwrap();
+    {
+        let m = engine.offline_mixer_mut().unwrap();
+        assert_eq!(m.active_voice_count(), 1);
+        assert_eq!(m.virtual_voice_count(), 0);
+    }
+    let evs2 = engine.poll_events();
+    assert!(
+        evs2.iter()
+            .any(|e| matches!(e, AudioEvent::VoiceRealized { voice_id, .. } if *voice_id == vid)),
+        "expected VoiceRealized event, got {evs2:?}"
+    );
+
+    // After the 128-frame fade-in, sample at frame `f` must match `ramp[(6000 + f) % 4800] * cos(pi/4)`!
+    let center_gain = FRAC_PI_4.cos();
+    for f in 160..500 {
+        let expected_idx = (6_000 + f) % loop_len;
+        let expected = ramp[expected_idx] * center_gain;
+        let got = resumed[f * 2];
+        assert!(
+            (got - expected).abs() < 1e-4,
+            "resumed virtual voice playhead drifted at frame {f} (src {expected_idx}): got {got:.6}, expected {expected:.6}"
+        );
+    }
+
+    // 3. Move back out of range -> click-free fade-out and re-virtualization!
+    engine
+        .set_voice_spatial(
+            vid,
+            Source3D {
+                position: [0.0, 0.0, -25.0],
+                distance_model: DistanceModel::Linear {
+                    ref_distance: 1.0,
+                    max_distance: 10.0,
+                },
+                ..Source3D::default()
+            },
+        )
+        .unwrap();
+    let _ = engine.render_frames(256).unwrap();
+    {
+        let m = engine.offline_mixer_mut().unwrap();
+        assert_eq!(m.active_voice_count(), 0);
+        assert_eq!(m.virtual_voice_count(), 1);
+    }
+}
+
+#[test]
+fn concurrency_groups_enforce_limits_and_eviction_rules() {
+    let clip = make_sine_stereo(440.0, 24_000, 0.3);
+
+    // 1. RejectNew: max 2 -> 3rd rejected.
+    {
+        let mut engine = AudioEngine::new_offline(offline_config(SpeakerLayout::Stereo));
+        let grp = ConcurrencyGroupId(1);
+        engine
+            .set_concurrency_group(
+                grp,
+                ConcurrencyGroupConfig::new(2, ConcurrencyRule::RejectNew),
+            )
+            .unwrap();
+        let mut ids = Vec::new();
+        for _ in 0..3 {
+            let id = engine.alloc_voice_id();
+            let mut p = PlayParams::new(id);
+            p.concurrency_group = Some(grp);
+            engine
+                .play_memory_with_params(Arc::clone(&clip), p)
+                .unwrap();
+            ids.push(id);
+        }
+        let _ = engine.render_frames(64).unwrap();
+        assert_eq!(engine.offline_mixer_mut().unwrap().active_voice_count(), 2);
+        let evs = engine.poll_events();
+        assert!(evs.iter().any(
+            |e| matches!(e, AudioEvent::VoiceRejected { voice_id, .. } if *voice_id == ids[2])
+        ));
+    }
+
+    // 2. StopOldest: max 2 -> 3rd evicts 1st.
+    {
+        let mut engine = AudioEngine::new_offline(offline_config(SpeakerLayout::Stereo));
+        let grp = ConcurrencyGroupId(2);
+        engine
+            .set_concurrency_group(
+                grp,
+                ConcurrencyGroupConfig::new(2, ConcurrencyRule::StopOldest),
+            )
+            .unwrap();
+        let mut ids = Vec::new();
+        for _ in 0..3 {
+            let id = engine.alloc_voice_id();
+            let mut p = PlayParams::new(id);
+            p.concurrency_group = Some(grp);
+            engine
+                .play_memory_with_params(Arc::clone(&clip), p)
+                .unwrap();
+            let _ = engine.render_frames(32).unwrap();
+            ids.push(id);
+        }
+        assert_eq!(engine.offline_mixer_mut().unwrap().active_voice_count(), 2);
+        let evs = engine.poll_events();
+        assert!(evs.iter().any(|e| matches!(
+            e,
+            AudioEvent::VoiceStolen { voice_id, by_voice_id, .. }
+                if *voice_id == ids[0] && *by_voice_id == ids[2]
+        )));
+    }
+
+    // 3. StopQuietest: louder voice evicts quietest; quieter voice is rejected.
+    {
+        let mut engine = AudioEngine::new_offline(offline_config(SpeakerLayout::Stereo));
+        let grp = ConcurrencyGroupId(3);
+        engine
+            .set_concurrency_group(
+                grp,
+                ConcurrencyGroupConfig::new(2, ConcurrencyRule::StopQuietest),
+            )
+            .unwrap();
+        let id_loud = engine.alloc_voice_id();
+        let mut p1 = PlayParams::new(id_loud);
+        p1.concurrency_group = Some(grp);
+        p1.gain = 0.8;
+        engine
+            .play_memory_with_params(Arc::clone(&clip), p1)
+            .unwrap();
+
+        let id_quiet = engine.alloc_voice_id();
+        let mut p2 = PlayParams::new(id_quiet);
+        p2.concurrency_group = Some(grp);
+        p2.gain = 0.2;
+        engine
+            .play_memory_with_params(Arc::clone(&clip), p2)
+            .unwrap();
+        let _ = engine.render_frames(32).unwrap();
+
+        // Quieter incoming (0.1) must be rejected.
+        let id_tiny = engine.alloc_voice_id();
+        let mut p3 = PlayParams::new(id_tiny);
+        p3.concurrency_group = Some(grp);
+        p3.gain = 0.1;
+        engine
+            .play_memory_with_params(Arc::clone(&clip), p3)
+            .unwrap();
+
+        // Medium incoming (0.5) must evict `id_quiet` (0.2).
+        let id_med = engine.alloc_voice_id();
+        let mut p4 = PlayParams::new(id_med);
+        p4.concurrency_group = Some(grp);
+        p4.gain = 0.5;
+        engine
+            .play_memory_with_params(Arc::clone(&clip), p4)
+            .unwrap();
+        let _ = engine.render_frames(32).unwrap();
+
+        let evs = engine.poll_events();
+        assert!(evs.iter().any(
+            |e| matches!(e, AudioEvent::VoiceRejected { voice_id, .. } if *voice_id == id_tiny)
+        ));
+        assert!(evs.iter().any(|e| matches!(
+            e,
+            AudioEvent::VoiceStolen { voice_id, by_voice_id, .. }
+                if *voice_id == id_quiet && *by_voice_id == id_med
+        )));
+    }
+
+    // 4. StopFarthest: closer voice evicts farthest; farther incoming is rejected.
+    {
+        let mut engine = AudioEngine::new_offline(offline_config(SpeakerLayout::Stereo));
+        let grp = ConcurrencyGroupId(4);
+        engine
+            .set_concurrency_group(
+                grp,
+                ConcurrencyGroupConfig::new(2, ConcurrencyRule::StopFarthest),
+            )
+            .unwrap();
+        let id_near = engine.alloc_voice_id();
+        let mut p1 = PlayParams::new(id_near);
+        p1.concurrency_group = Some(grp);
+        p1.spatial = Some(Source3D {
+            position: [0.0, 0.0, -3.0],
+            ..Source3D::default()
+        });
+        engine
+            .play_memory_with_params(Arc::clone(&clip), p1)
+            .unwrap();
+
+        let id_far = engine.alloc_voice_id();
+        let mut p2 = PlayParams::new(id_far);
+        p2.concurrency_group = Some(grp);
+        p2.spatial = Some(Source3D {
+            position: [0.0, 0.0, -20.0],
+            ..Source3D::default()
+        });
+        engine
+            .play_memory_with_params(Arc::clone(&clip), p2)
+            .unwrap();
+        let _ = engine.render_frames(32).unwrap();
+
+        let id_closer = engine.alloc_voice_id();
+        let mut p3 = PlayParams::new(id_closer);
+        p3.concurrency_group = Some(grp);
+        p3.spatial = Some(Source3D {
+            position: [0.0, 0.0, -5.0],
+            ..Source3D::default()
+        });
+        engine.play_memory_with_params(clip, p3).unwrap();
+        let _ = engine.render_frames(32).unwrap();
+
+        let evs = engine.poll_events();
+        assert!(evs.iter().any(|e| matches!(
+            e,
+            AudioEvent::VoiceStolen { voice_id, by_voice_id, .. }
+                if *voice_id == id_far && *by_voice_id == id_closer
+        )));
+    }
+}
+
+#[test]
+fn submix_graph_rejects_cycles_and_routes_named_buses_and_effects() {
+    // 1. Cycle detection & bounded bus count.
+    {
+        let mut g = SubmixGraphDesc::default_five_bus();
+        let a = g.add_bus("a", BusId::Effects).unwrap();
+        let b = g.add_bus("b", a).unwrap();
+        // Create cycle: a -> b -> a
+        g.set_parent(a, b).unwrap();
+        let mut cfg = offline_config(SpeakerLayout::Stereo);
+        cfg.mixer.submix_graph = Some(g);
+        assert!(matches!(
+            AudioEngine::try_new_offline(cfg),
+            Err(AudioError::InvalidConfig(_))
+        ));
+    }
+    {
+        let mut g = SubmixGraphDesc::default_five_bus();
+        let a = g.add_bus("a", BusId::Master).unwrap();
+        let b = g.add_bus("b", a).unwrap();
+        // Send cycle: a -> b (send) and b -> a (parent)
+        g.add_send(a, b, 0.5).unwrap();
+        assert!(matches!(
+            g.validate(None),
+            Err(AudioError::InvalidConfig(_))
+        ));
+    }
+    {
+        let mut g = SubmixGraphDesc::default_five_bus();
+        while g.len() < MAX_SUBMIXES {
+            let name = format!("extra_{}", g.len());
+            g.add_bus(name, BusId::Master).unwrap();
+        }
+        assert!(matches!(
+            g.add_bus("too_many", BusId::Master),
+            Err(AudioError::LimitsExceeded(_))
+        ));
+    }
+
+    // 2. Custom named submixes + HPF + Compressor + Aux Send into StereoDelay!
+    let mut graph = SubmixGraphDesc::default_five_bus();
+    let weapons = graph.add_bus("weapons", BusId::Effects).unwrap();
+    let slapback = graph.add_bus("slapback", BusId::Master).unwrap();
+    let compressed = graph.add_bus("compressed", BusId::Master).unwrap();
+
+    // Weapons bus has a 2 kHz high-pass filter and sends 0.5 to a 20 ms slapback delay bus.
+    graph
+        .add_effect(
+            weapons,
+            BusEffectSpec::HighPass {
+                cutoff_hz: 2_000.0,
+                q: std::f32::consts::FRAC_1_SQRT_2,
+            },
+        )
+        .unwrap();
+    graph.add_send(weapons, slapback, 0.5).unwrap();
+    graph
+        .add_effect(
+            slapback,
+            BusEffectSpec::StereoDelay {
+                delay_ms: 20.0,
+                feedback: 0.0,
+                mix: 1.0,
+            },
+        )
+        .unwrap();
+    // Compressed bus has a 4:1 compressor at -18 dBFS threshold.
+    graph
+        .add_effect(
+            compressed,
+            BusEffectSpec::Compressor {
+                threshold_db: -18.0,
+                ratio: 4.0,
+                attack_ms: 2.0,
+                release_ms: 50.0,
+                makeup_db: 0.0,
+            },
+        )
+        .unwrap();
+
+    let mut cfg = offline_config(SpeakerLayout::Stereo);
+    cfg.mixer.submix_graph = Some(graph);
+    let mut engine = AudioEngine::try_new_offline(cfg).unwrap();
+    assert_eq!(engine.bus_id_by_name("weapons"), Some(weapons));
+    assert_eq!(engine.bus_id_by_name("SLAPBACK"), Some(slapback));
+
+    // Verify HPF on `weapons` strongly attenuates 200 Hz while passing 4,000 Hz, and aux send
+    // produces a delayed echo at 20 ms (960 frames)!
+    let low_tone = make_sine_stereo(200.0, 4_800, 0.5);
+    engine.play_memory(low_tone, weapons, 1.0).unwrap();
+    let low_out = engine.render_frames(4_800).unwrap();
+    let low_l: Vec<f32> = low_out.iter().step_by(2).copied().collect();
+    let low_amp = goertzel_amplitude(&low_l[1_200..4_400], f64::from(SR), 200.0);
+    assert!(
+        low_amp < 0.02,
+        "2 kHz HPF on `weapons` must suppress 200 Hz (got amp={low_amp:.4})"
+    );
+
+    // Render silence to flush delay tail, then fire a short 4 kHz burst (240 frames = 5 ms)
+    // and check for the 20 ms (960-frame) slapback echo!
+    let _ = engine.render_frames(2_400).unwrap();
+    let short_high = make_sine_stereo(4_000.0, 240, 0.5);
+    engine.play_memory(short_high, weapons, 1.0).unwrap();
+    let burst_out = engine.render_frames(1_600).unwrap();
+    let dry_rms = channel_rms(&burst_out[0..240 * 2], 2, 0, 20);
+    let gap_rms = channel_rms(&burst_out[400 * 2..800 * 2], 2, 0, 0);
+    let echo_rms = channel_rms(&burst_out[960 * 2..1_200 * 2], 2, 0, 20);
+    assert!(
+        dry_rms > 0.25 && gap_rms < 1e-3 && echo_rms > dry_rms * 0.35,
+        "aux send slapback echo check failed: dry={dry_rms:.4}, gap={gap_rms:.5}, echo={echo_rms:.4}"
+    );
+
+    // Verify `compressed` bus attenuates a 0 dBFS peak sine (-6 dBFS -> 0.5, threshold -18 dBFS,
+    // 12 dB over at 4:1 => ~9 dB reduction -> target peak ~ -15 dBFS = 0.178).
+    let hot = make_sine_stereo(1_000.0, 4_800, 0.5);
+    engine.play_memory(hot, compressed, 1.0).unwrap();
+    let comp_out = engine.render_frames(4_800).unwrap();
+    let comp_peak = comp_out[2_400 * 2..]
+        .iter()
+        .fold(0.0_f32, |a, &s| a.max(s.abs()));
+    let comp_db = 20.0 * comp_peak.log10();
+    // Exact steady-state peak detection on 0.5 (-6.02 dBFS) with -18 dB threshold and 4:1 ratio:
+    // output = -18 + (-6.02 - -18)/4 = -15.0 dBFS (+/- 1.5 dB for envelope ripple).
+    assert!(
+        (comp_db - (-15.0)).abs() < 1.5,
+        "bus compressor output level {comp_db:.2} dBFS outside expected -15.0 +/- 1.5 dBFS"
     );
 }
