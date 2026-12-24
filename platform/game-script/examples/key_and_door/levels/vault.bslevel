@@ -93,9 +93,9 @@ prefab key
   node 1 "Key"
     model key_model
     collider sphere 0.4 sensor friction 0.5 bounce 0
+    light point 3 color 1 0.75 0.3 intensity 1.5
     script key
     tags pickup
-    light point 3 color 1 0.75 0.3 intensity 1.5
 
 prefab player
   node 1 "Player"
@@ -136,19 +136,9 @@ entity 13 "West wall"
   position -12 1.5 0
   collider box 0.5 3 24 static friction 0.5 bounce 0
 
-entity 17 "West wall stones"
-  parent 13
-  rotation-degrees 0 90 0
-  model wall_model
-
 entity 14 "East wall"
   position 12 1.5 0
   collider box 0.5 3 24 static friction 0.5 bounce 0
-
-entity 18 "East wall stones"
-  parent 14
-  rotation-degrees 0 90 0
-  model wall_model
 
 entity 15 "Gate wall left"
   position -6.5 1.5 -4
@@ -159,6 +149,16 @@ entity 16 "Gate wall right"
   position 6.5 1.5 -4
   model gate_wall_model
   collider box 11 3 0.5 static friction 0.5 bounce 0
+
+entity 17 "West wall stones"
+  parent 13
+  rotation 0 0.7071068 0 0.7071068
+  model wall_model
+
+entity 18 "East wall stones"
+  parent 14
+  rotation 0 0.7071068 0 0.7071068
+  model wall_model
 
 entity 20 "Door"
   position 0 1.5 -4
