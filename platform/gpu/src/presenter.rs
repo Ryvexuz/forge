@@ -32,7 +32,7 @@ pub enum NativeSurfaceTarget {
 }
 
 impl NativeSurfaceTarget {
-    fn raw(self) -> Result<(rwh::RawDisplayHandle, rwh::RawWindowHandle), GpuError> {
+    pub(crate) fn raw(self) -> Result<(rwh::RawDisplayHandle, rwh::RawWindowHandle), GpuError> {
         let non_null = |ptr, name| {
             NonNull::new(ptr).ok_or_else(|| GpuError::InvalidInput(format!("null {name}")))
         };
@@ -104,7 +104,7 @@ fn choose_present_mode(
         .ok_or_else(|| GpuError::InvalidInput("surface has no present modes".into()))
 }
 
-fn choose_alpha_mode(
+pub(crate) fn choose_alpha_mode(
     modes: &[wgpu::CompositeAlphaMode],
     prefer_premultiplied: bool,
 ) -> Result<wgpu::CompositeAlphaMode, GpuError> {

@@ -7,6 +7,7 @@ mod offscreen;
 pub mod presenter;
 pub mod ray_query;
 pub mod reference;
+mod render_surface;
 pub mod rt_types;
 pub mod visbuffer;
 
@@ -20,6 +21,7 @@ pub use offscreen::OffscreenPresenter;
 pub use pollster;
 pub use presenter::{NativeSurfaceTarget, SurfacePresenter};
 pub use ray_query::{RAY_QUERY_BVH_WGSL, RAY_QUERY_HW_WGSL, RayQueryService};
+pub use render_surface::RenderSurface;
 pub use rt_types::{
     AccelBuildStats, GpuAddressMode, GpuTextureAtlas, GpuTextureDesc, GpuTextureFilter,
     GpuTextureFormat, RayTracingBackend,
