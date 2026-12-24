@@ -73,10 +73,10 @@ impl Model {
                 triangles
                     .vertices
                     .extend(primitive.positions.iter().map(|p| place(*p)));
-                let corners = primitive.indices.chunks_exact(3);
+                let corners = primitive.indices.as_chunks::<3>().0.iter();
                 triangles
                     .indices
-                    .extend(corners.map(|c| [first + c[0], first + c[1], first + c[2]]));
+                    .extend(corners.map(|corner| corner.map(|index| first + index)));
             }
         }
         let rig = if document.nodes.iter().any(|node| node.skin.is_some()) {

@@ -266,6 +266,7 @@ impl Bodies {
     /// Adds what characters began to touch.
     fn touches(&mut self, seconds: f32, out: &mut Vec<Contact>) -> Result<(), String> {
         let mut now = Vec::with_capacity(self.walkers.len());
+        let pushers = self.kinds.values().any(|kind| *kind == Body::Kinematic);
         for (id, walker) in &self.walkers {
             let Some(state) = self.physics.character(*id) else {
                 continue;
@@ -288,7 +289,9 @@ impl Bodies {
                 let close = near(TOUCH)?;
                 touching.retain(|other| walker.touching.contains(other) || close.contains(other));
             }
-            for other in near(REACH)? {
+            // Only moving things can push.
+            let around = if pushers { near(REACH)? } else { Vec::new() };
+            for other in around {
                 if !touching.contains(&other) && self.is_pushed(at, walker, other, seconds) {
                     touching.insert(other);
                 }
