@@ -1,47 +1,11 @@
 //! Each test compares the simulation with an answer worked out by hand.
 
+mod common;
+
+use common::*;
 use foundation::quat::Quat;
 use foundation::vec::Vec3;
 use game_physics::*;
-
-const DT: f32 = 1.0 / 60.0;
-const G: f32 = 9.81;
-
-fn v(x: f32, y: f32, z: f32) -> Vec3 {
-    Vec3::new(x, y, z)
-}
-
-fn world() -> World {
-    World::new(Config::default()).unwrap()
-}
-
-fn cube(size: Vec3) -> Shape {
-    Shape::Box(size)
-}
-
-fn ball(radius: f32) -> Shape {
-    Shape::Sphere { radius }
-}
-
-fn dynamic(shape: Shape, mass: f32, at: Vec3) -> BodySpec {
-    BodySpec::new(shape, BodyType::Dynamic { mass }, at)
-}
-
-fn fixed(shape: Shape, at: Vec3) -> BodySpec {
-    BodySpec::new(shape, BodyType::Static, at)
-}
-
-/// A flat floor with its top at y = 0.
-fn floor(w: &mut World, id: Id) {
-    let spec = fixed(cube(v(400.0, 2.0, 400.0)), v(0.0, -1.0, 0.0));
-    w.add(id, &spec).unwrap();
-}
-
-fn run(w: &mut World, seconds: f32) {
-    for _ in 0..(seconds / DT).round() as usize {
-        w.step(DT).unwrap();
-    }
-}
 
 fn at(w: &World, id: Id) -> Vec3 {
     w.body(id).unwrap().transform.translation
@@ -49,14 +13,6 @@ fn at(w: &World, id: Id) -> Vec3 {
 
 fn speed(a: Vec3) -> f32 {
     (a.x * a.x + a.y * a.y + a.z * a.z).sqrt()
-}
-
-#[track_caller]
-fn close(actual: f32, expected: f32, tolerance: f32) {
-    assert!(
-        (actual - expected).abs() <= tolerance,
-        "{actual} is not within {tolerance} of {expected}"
-    );
 }
 
 /// Distance a box of friction 0.5 slides in 3 s down a slab tilted `degrees`.
