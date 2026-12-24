@@ -508,8 +508,10 @@ impl DawMixdownSpec {
         Some(u64::from(self.sample_rate / self.fps))
     }
 
-    /// Fail-closed validation of every spec field before any synthesis or I/O runs.
-    pub fn validate(&self) -> BridgeResult<()> {
+    /// Check program settings before live audio for the stems is available.
+    /// Returns the number of samples per frame. Call [`Self::validate`] on
+    /// the completed spec to also check the stems and their aggregate length.
+    pub fn validate_program_settings(&self) -> BridgeResult<u64> {
         validate_safe_name("mixdown name", &self.name)?;
         if !SUPPORTED_SAMPLE_RATES.contains(&self.sample_rate) {
             return Err(invalid(format!(
@@ -570,6 +572,12 @@ impl DawMixdownSpec {
             }
         }
 
+        Ok(spf)
+    }
+
+    /// Fail-closed validation of every spec field before any synthesis or I/O runs.
+    pub fn validate(&self) -> BridgeResult<()> {
+        let spf = self.validate_program_settings()?;
         if self.stems.is_empty() || self.stems.len() > MAX_STEMS {
             return Err(invalid(format!(
                 "stem count {} outside 1..={MAX_STEMS}",
@@ -1386,6 +1394,7 @@ fn mix_and_master(
     aligned: &AlignedTimeline,
     rendered: &[RenderedStem],
     spf: u64,
+    progress: &mut dyn FnMut(f32, &'static str) -> BridgeResult<()>,
 ) -> BridgeResult<MasterMixOutcome> {
     let sr = spec.sample_rate;
     let total_frames_u64 = spec
@@ -1422,7 +1431,7 @@ fn mix_and_master(
         )));
     }
 
-    // Measure pre-normalization loudness with both NLE and DAW meters.
+    progress(0.58, "measuring source loudness")?;
     let raw_nle = measure_nle(sr, &raw_mix)?;
     let source_lufs = raw_nle
         .integrated_lufs
@@ -1453,6 +1462,7 @@ fn mix_and_master(
         )));
     }
 
+    progress(0.61, "normalizing the master")?;
     let gain_lin = db_to_lin(applied_gain_db);
     let mut mastered_f64: Vec<[f64; 2]> = raw_mix
         .iter()
@@ -1461,6 +1471,7 @@ fn mix_and_master(
 
     // Optional latency-compensated lookahead brick-wall limiter from `audio_dsp`.
     if let Some(lim_spec) = spec.master_limiter {
+        progress(0.64, "limiting the master")?;
         let effective_ceiling = lim_spec.ceiling_db.min(safe_ceiling_db);
         let lookahead = lim_spec.lookahead_samples;
         let mut limiter = Limiter::new(effective_ceiling, lim_spec.release_ms, lookahead)
@@ -1511,6 +1522,7 @@ fn mix_and_master(
     }
 
     // Final 4x oversampled true-peak ceiling guard (protects against inter-sample overs).
+    progress(0.68, "checking the master peak")?;
     let pre_encode_daw =
         measure_stereo(&mastered_f64, sr).map_err(|e| DawMixdownError::Loudness(e.to_string()))?;
     if pre_encode_daw.true_peak_dbtp > safe_ceiling_db {
@@ -1525,9 +1537,11 @@ fn mix_and_master(
     }
 
     // Encode PCM16 stereo WAV via `mediaio` and round-trip verify.
+    progress(0.71, "encoding the master")?;
     let (wav_bytes, pcm) = encode_and_verify_pcm16_wav(sr, &mastered_f64)?;
 
     // Cross-verify shipped PCM16 audio with both `nle` and `daw` BS.1770 meters.
+    progress(0.74, "measuring the encoded master")?;
     let shipped_nle = measure_nle(sr, &pcm16_to_f32(&pcm))?;
     let integrated_lufs = shipped_nle
         .integrated_lufs
@@ -1539,6 +1553,7 @@ fn mix_and_master(
         .sample_peak_dbfs
         .ok_or_else(|| DawMixdownError::Loudness("shipped master WAV has no sample peak".into()))?;
 
+    progress(0.77, "cross-checking master loudness")?;
     let shipped_daw =
         measure_pcm16(&pcm, sr).map_err(|e| DawMixdownError::Loudness(e.to_string()))?;
 
@@ -2105,6 +2120,18 @@ pub fn run_daw_mixdown_bridge(
     out_dir: &Path,
     db: &mut AssetDb,
 ) -> Result<DawMixdownReport, DawMixdownError> {
+    run_with_progress(spec, out_dir, db, |_, _| Ok(()))
+}
+
+/// Same bridge with cooperative cancellation at safe boundaries. The final
+/// file transaction completes or rolls back as a unit once started.
+pub(crate) fn run_with_progress(
+    spec: &DawMixdownSpec,
+    out_dir: &Path,
+    db: &mut AssetDb,
+    mut progress: impl FnMut(f32, &'static str) -> BridgeResult<()>,
+) -> BridgeResult<DawMixdownReport> {
+    progress(0.0, "checking mixdown inputs")?;
     spec.validate()?;
     let out_dir = validate_out_dir(out_dir)?;
     let spf = spec
@@ -2114,14 +2141,21 @@ pub fn run_daw_mixdown_bridge(
     // 1. Synthesize and DSP-process each stem via `daw` + `audio_dsp`, bounce stem WAVs.
     let mut rendered = Vec::with_capacity(spec.stems.len());
     for (idx, stem) in spec.stems.iter().enumerate() {
+        progress(
+            0.5 * idx as f32 / spec.stems.len() as f32,
+            "encoding mixdown stems",
+        )?;
         rendered.push(render_stem(spec, idx, stem, spf)?);
     }
 
     // 2. Align all stems on an `nle::NleTimeline` and verify timeline integrity.
+    progress(0.5, "aligning mixdown stems")?;
     let aligned = assemble_nle_timeline(spec)?;
 
     // 3. Sum aligned stems through `nle::AudioMixer`, normalize/limit, bounce master WAV.
-    let master = mix_and_master(spec, &aligned, &rendered, spf)?;
+    progress(0.55, "mixing and mastering audio")?;
+    let master = mix_and_master(spec, &aligned, &rendered, spf, &mut progress)?;
+    progress(0.8, "checking master and stem outputs")?;
 
     let duration_tc = Timecode::from_frame_index(spec.program_frames, aligned.rate)
         .map_err(|e| DawMixdownError::Timeline(e.to_string()))?
@@ -2234,7 +2268,11 @@ pub fn run_daw_mixdown_bridge(
     let mut role_to_id: BTreeMap<String, AssetId> = BTreeMap::new();
     let mut artifacts = Vec::with_capacity(pending.len());
 
-    for entry in &pending {
+    for (i, entry) in pending.iter().enumerate() {
+        progress(
+            0.85 + 0.1 * i as f32 / pending.len() as f32,
+            "staging mixdown records",
+        )?;
         let sha256 = sha256_hex(&entry.bytes);
         let uri = format!("{prefix}/{}", entry.file);
         let format_ext = entry.file.rsplit('.').next().unwrap_or("").to_string();
@@ -2291,6 +2329,7 @@ pub fn run_daw_mixdown_bridge(
         .iter()
         .map(|e| (e.file.as_str(), e.bytes.as_slice()))
         .collect();
+    progress(0.98, "writing mixdown files")?;
     write_artifacts_atomically(&out_dir, &job_dir, &spec.name, &files)?;
     *db = staged;
 
