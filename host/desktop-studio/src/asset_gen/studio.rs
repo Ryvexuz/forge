@@ -24,24 +24,28 @@
 //! are validated before a project load mutates anything.
 
 use std::collections::BTreeMap;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use agent_api::asset_gen::config::AssetGenConfig;
 use agent_api::asset_gen::{
-    AssetGenArtifactKind, AssetGenJobId, AssetGenRegistry, OFFLINE_PROVIDER_ID,
+    AssetGenArtifactKind, AssetGenJobId, AssetGenJobState, AssetGenRegistry, OFFLINE_PROVIDER_ID,
 };
 use asset_db::AssetKind;
 use foundation::json::{JsonValue, parse_json, to_json_compact};
 use foundation::sha256::sha256_hex;
 
+use super::bridge::read_staged_snapshot;
+use super::import::ArtifactFile;
 use super::{
-    AssetGenPanelAction, AssetGenPanelEvent, AssetGenPanelTab, AssetGenProfileStore,
-    AssetGenStudioController, AssetImportRecord, BridgeLimits, MaterialTextureSlot,
-    PROFILES_STUDIO_DOC_KEY, SavedArtifactRef, SceneMeshFormat, StudioImportTarget,
-    plan_material_texture, plan_scene_object, read_staged_bytes,
+    ArtifactImporter, AssetGenPanelAction, AssetGenPanelEvent, AssetGenPanelTab,
+    AssetGenProfileStore, AssetGenStudioController, AssetImportRecord, BridgeLimits,
+    MaterialTextureSlot, PROFILES_STUDIO_DOC_KEY, SavedArtifactRef, SceneMeshFormat,
+    StudioImportTarget, plan_material_texture, plan_scene_object,
 };
 use crate::DesktopStudioApp;
-use crate::session::StudioSessionData;
+use crate::import_scene::PreparedMesh;
+use crate::session::{ImportedMeshDoc, StoredMesh, StudioSessionData};
 
 /// Largest MCP tool-result JSON accepted by `asset_gen_import_saved`.
 const MAX_TOOL_RESULT_BYTES: u64 = 1 << 20;
@@ -123,6 +127,14 @@ fn resample_nearest(src: &[[u8; 4]], sw: usize, sh: usize, dw: usize, dh: usize)
         }
     }
     out
+}
+
+struct GeneratedMesh {
+    record: AssetImportRecord,
+    source: ArtifactFile,
+    format: SceneMeshFormat,
+    mesh: PreparedMesh,
+    bytes: Vec<u8>,
 }
 
 impl DesktopStudioApp {
@@ -246,9 +258,78 @@ impl DesktopStudioApp {
         Ok(&panel.jobs()[index])
     }
 
-    fn stage_asset_gen_imports(&mut self) {
+    fn check_asset_gen_destination(
+        &self,
+        target: StudioImportTarget,
+        filename: &str,
+    ) -> Result<PathBuf, String> {
+        let name = ArtifactImporter::sanitize_filename(filename).map_err(|e| e.to_string())?;
         let dir = self.asset_gen_project_dir().join(STAGING_DIR);
-        self.asset_gen.controller.set_staging_dir(Some(dir));
+        if let Some(policy) = &self.session_files.policy {
+            policy.check(&dir.join(target.as_str()).join(name))?;
+        }
+        Ok(dir)
+    }
+
+    fn with_project_staging<T>(
+        &mut self,
+        dir: PathBuf,
+        import: impl FnOnce(&mut AssetGenStudioController) -> Result<T, String>,
+    ) -> Result<T, String> {
+        let controller = &mut self.asset_gen.controller;
+        let previous = controller.staging_dir().map(Path::to_owned);
+        controller.set_staging_dir(Some(dir));
+        import(controller).inspect_err(|_| controller.set_staging_dir(previous))
+    }
+
+    fn check_generated_source(&self, record: &AssetImportRecord) -> Result<(), String> {
+        let path = record
+            .saved_path
+            .as_deref()
+            .ok_or("imported artifact was not staged to disk")?;
+        let dir = self
+            .asset_gen
+            .controller
+            .staging_dir()
+            .ok_or("missing staging directory")?;
+        let name = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .ok_or("missing staging filename")?;
+        if dir.join(record.target.as_str()).join(name) != path
+            || ArtifactImporter::asset_uri(record.target, name) != record.asset_uri
+        {
+            return Err("generated artifact no longer belongs to this staging directory".into());
+        }
+        if let Some(policy) = &self.session_files.policy {
+            policy.check(path)?;
+        }
+        Ok(())
+    }
+
+    fn check_generated_adoption(
+        &self,
+        record: &AssetImportRecord,
+        source: &mut ArtifactFile,
+        kind: AssetKind,
+        payload: &[u8],
+    ) -> Result<(), String> {
+        if self.find_asset_gen_import(&record.asset_uri)? != *record {
+            return Err("generated import changed before adoption".into());
+        }
+        self.check_generated_source(record)?;
+        if let Some(old) = self.workspace.context.doc.db.get_by_uri(&record.asset_uri)
+            && (old.kind != kind
+                || old.metadata.get("source").map(String::as_str) != Some("asset_gen")
+                || old.metadata.get("sha256") != Some(&record.sha256_hex)
+                || old.payload.as_slice() != payload)
+        {
+            return Err(format!(
+                "{} is already in use by another asset",
+                record.asset_uri
+            ));
+        }
+        source.verify(record.byte_len, &record.sha256_hex)
     }
 
     /// Applies an imported PNG to a material slot. Color slots (`base_color`, `albedo`)
@@ -262,7 +343,9 @@ impl DesktopStudioApp {
     ) -> Result<String, String> {
         let record = self.find_asset_gen_import(uri)?;
         let limits = BridgeLimits::default();
-        let bytes = read_staged_bytes(&record, &limits).map_err(|e| e.to_string())?;
+        self.check_generated_source(&record)?;
+        let (bytes, mut source) =
+            read_staged_snapshot(&record, &limits).map_err(|e| e.to_string())?;
         let plan =
             plan_material_texture(&record, &bytes, slot, &limits).map_err(|e| e.to_string())?;
         let live = matches!(
@@ -271,6 +354,13 @@ impl DesktopStudioApp {
         );
         if live {
             self.check_graph_edit()?;
+            // check_graph_edit only checks a canvas with an authored graph.
+            if !self.proc_graph.authored {
+                self.workspace
+                    .interactive
+                    .paint
+                    .check_source(&self.workspace.context.doc.db)?;
+            }
         }
         let meta = BTreeMap::from([
             ("width".to_string(), plan.width.to_string()),
@@ -280,12 +370,6 @@ impl DesktopStudioApp {
             ("source".to_string(), "asset_gen".to_string()),
             ("sha256".to_string(), plan.sha256_hex.clone()),
         ]);
-        self.workspace.context.doc.db.upsert(
-            &plan.asset_uri,
-            AssetKind::Texture,
-            plan.rgba8.clone(),
-            meta,
-        );
         let mut reply = format!(
             "slot={};uri={};size={}x{}",
             slot.as_str(),
@@ -294,8 +378,10 @@ impl DesktopStudioApp {
             plan.height
         );
         if live {
-            self.activate_paint_tools();
-            let paint = &mut self.workspace.interactive.paint;
+            // A failed hero commit must leave both slots, paint history, DB
+            // event queues, selection and the active editor untouched.
+            let mut db = self.workspace.context.doc.db.clone();
+            let mut paint = self.workspace.interactive.paint.clone();
             let pixels = resample_nearest(
                 plan.pixels(),
                 plan.width as usize,
@@ -308,50 +394,97 @@ impl DesktopStudioApp {
                 paint.mark_override(index);
             }
             paint.pixels = pixels;
-            let version = paint.commit_to_asset_db(&mut self.workspace.context.doc.db)?;
+            let version = paint.commit_to_asset_db(&mut db)?;
+            self.check_generated_adoption(&record, &mut source, AssetKind::Texture, &plan.rgba8)?;
+            db.upsert(&plan.asset_uri, AssetKind::Texture, plan.rgba8, meta);
+            self.activate_paint_tools();
+            self.workspace.context.doc.db = db;
+            self.workspace.interactive.paint = paint;
             self.workspace.context.selected_uri = Some(HERO_URI.to_string());
             self.refresh_active_hero();
             self.mode_status = format!("generated texture {} -> hero v{version}", plan.asset_uri);
             reply.push_str(&format!(";hero_version={version}"));
+        } else {
+            self.check_generated_adoption(&record, &mut source, AssetKind::Texture, &plan.rgba8)?;
+            self.workspace.context.doc.db.upsert(
+                &plan.asset_uri,
+                AssetKind::Texture,
+                plan.rgba8,
+                meta,
+            );
         }
         Ok(reply)
     }
 
     /// Places an imported GLB or OBJ mesh in the live scene (VisBuffer, DCC preview and game
-    /// package) through the regular mesh loaders, at the plan's identity placement.
+    /// package) through the shared decoder, at the plan's identity placement.
     pub fn apply_generated_mesh(&mut self, uri: &str) -> Result<String, String> {
+        let ready = self.prepare_generated_mesh(uri)?;
+        self.adopt_generated_mesh(ready)
+    }
+
+    fn prepare_generated_mesh(&self, uri: &str) -> Result<GeneratedMesh, String> {
         let record = self.find_asset_gen_import(uri)?;
+        self.check_generated_source(&record)?;
         let limits = BridgeLimits::default();
-        let bytes = read_staged_bytes(&record, &limits).map_err(|e| e.to_string())?;
+        let (bytes, source) = read_staged_snapshot(&record, &limits).map_err(|e| e.to_string())?;
         let plan = plan_scene_object(&record, &bytes, None, &limits).map_err(|e| e.to_string())?;
-        let path = plan
+        let name = plan
             .source_path
-            .clone()
-            .ok_or("imported mesh was not staged to disk")?;
-        let format = match plan.format {
-            SceneMeshFormat::Glb => {
-                self.load_glb_from_path(&path)?;
-                "glb"
-            }
+            .as_deref()
+            .and_then(Path::file_name)
+            .and_then(|s| s.to_str())
+            .ok_or("missing staging filename")?
+            .to_owned();
+        // Both the shared scene decoder and the DB receive these verified
+        // bytes. A path is never used to re-fetch mesh data after validation.
+        let mesh = match plan.format {
+            SceneMeshFormat::Glb => PreparedMesh::glb(name, bytes.clone())?,
             SceneMeshFormat::Obj => {
-                self.load_obj_from_path(&path)?;
-                "obj"
+                let obj = std::str::from_utf8(&bytes).map_err(|err| err.to_string())?;
+                let doc = ImportedMeshDoc {
+                    name,
+                    shown: true,
+                    mesh: StoredMesh::Obj(adaptive_geom::SourceMesh::from_obj_str(obj)?),
+                };
+                PreparedMesh::prepare(doc, || Ok(()))?
             }
         };
+        Ok(GeneratedMesh {
+            record,
+            source,
+            format: plan.format,
+            mesh,
+            bytes,
+        })
+    }
+
+    fn adopt_generated_mesh(&mut self, ready: GeneratedMesh) -> Result<String, String> {
+        let GeneratedMesh {
+            record,
+            mut source,
+            format,
+            mesh,
+            bytes,
+        } = ready;
+        let format = format.as_str();
         let meta = BTreeMap::from([
             ("format".to_string(), format.to_string()),
             ("source".to_string(), "asset_gen".to_string()),
-            ("sha256".to_string(), plan.sha256_hex.clone()),
+            ("sha256".to_string(), record.sha256_hex.clone()),
         ]);
+        self.check_generated_adoption(&record, &mut source, AssetKind::Mesh, &bytes)?;
         self.workspace
             .context
             .doc
             .db
-            .upsert(&plan.asset_uri, AssetKind::Mesh, bytes, meta);
-        self.mode_status = format!("generated mesh {} placed in scene", plan.asset_uri);
+            .upsert(&record.asset_uri, AssetKind::Mesh, bytes, meta);
+        self.install_imported_mesh(mesh, true);
+        self.mode_status = format!("generated mesh {} placed in scene", record.asset_uri);
+        self.append_glb_notice();
         Ok(format!(
             "uri={};format={format};sha256={}",
-            plan.asset_uri, plan.sha256_hex
+            record.asset_uri, record.sha256_hex
         ))
     }
 
@@ -362,41 +495,90 @@ impl DesktopStudioApp {
         index: usize,
         target: StudioImportTarget,
     ) -> Result<AssetImportRecord, String> {
-        let meta = std::fs::symlink_metadata(tool_result)
-            .map_err(|e| format!("cannot read {}: {e}", tool_result.display()))?;
-        if !meta.is_file() || meta.len() > MAX_TOOL_RESULT_BYTES {
+        if let Some(policy) = &self.session_files.policy {
+            policy.check_folder(out_root)?;
+            policy.check(tool_result)?;
+        }
+        let read_error = |e| format!("cannot read {}: {e}", tool_result.display());
+        let meta = std::fs::symlink_metadata(tool_result).map_err(read_error)?;
+        if !meta.is_file()
+            || crate::agent_studio_tools::access::is_link(&meta)
+            || meta.len() > MAX_TOOL_RESULT_BYTES
+        {
             return Err(format!(
                 "{} must be a regular file of at most {MAX_TOOL_RESULT_BYTES} bytes",
                 tool_result.display()
             ));
         }
-        let text = std::fs::read_to_string(tool_result)
-            .map_err(|e| format!("cannot read {}: {e}", tool_result.display()))?;
+        let mut text = String::new();
+        std::fs::File::open(tool_result)
+            .map_err(read_error)?
+            .take(MAX_TOOL_RESULT_BYTES + 1)
+            .read_to_string(&mut text)
+            .map_err(read_error)?;
+        if text.len() as u64 > MAX_TOOL_RESULT_BYTES {
+            return Err("tool result grew above the size limit while reading".into());
+        }
         let json = parse_json(&text).map_err(|e| format!("invalid tool result JSON: {e}"))?;
         let job = json
             .get("job_id")
             .and_then(JsonValue::as_str)
             .filter(|s| !s.is_empty())
             .ok_or("tool result has no job_id")?;
-        let entry = json
+        if json
+            .get("ok")
+            .is_some_and(|value| !matches!(value, JsonValue::Bool(true)))
+            || json
+                .get("state")
+                .is_some_and(|value| value.as_str() != Some(AssetGenJobState::Succeeded.as_str()))
+        {
+            return Err("tool result is not a completed success".into());
+        }
+        let entries = json
             .get("artifacts")
             .and_then(JsonValue::as_array)
-            .and_then(|a| a.get(index))
+            .filter(|entries| index < entries.len())
             .ok_or_else(|| format!("tool result has no artifact {index}"))?;
-        let mut saved = SavedArtifactRef::from_tool_json(entry).map_err(|e| e.to_string())?;
-        if let Some(policy) = &self.session_files.policy {
-            // As in load_saved_artifact, a relative path is relative to the
-            // producer's working directory. Pin the exact spelling we check.
-            saved.saved_path = std::path::absolute(&saved.saved_path).map_err(|e| e.to_string())?;
-            policy.check_source(out_root, &saved.saved_path)?;
+
+        // Scope every descriptor and the selected destination before reading
+        // any source bytes. Never infer which artifact the user selected.
+        let mut saved = Vec::with_capacity(entries.len());
+        for entry in entries {
+            let mut member = SavedArtifactRef::from_tool_json(entry).map_err(|e| e.to_string())?;
+            ArtifactImporter::sanitize_filename(&member.filename).map_err(|e| e.to_string())?;
+            if let Some(policy) = &self.session_files.policy {
+                member.saved_path =
+                    std::path::absolute(&member.saved_path).map_err(|e| e.to_string())?;
+                policy.check_source(out_root, &member.saved_path)?;
+            }
+            saved.push(member);
         }
-        self.stage_asset_gen_imports();
-        self.asset_gen.controller.import_saved_artifact(
-            &AssetGenJobId::from(job.to_string()),
-            out_root,
-            &saved,
-            target,
-        )
+        let selected = &saved[index];
+        ArtifactImporter::validate_compatibility(selected.kind, target)
+            .map_err(|e| e.to_string())?;
+        let dir = self.check_asset_gen_destination(target, &selected.filename)?;
+        // Verify siblings one at a time before loading the selected member.
+        // No output directory, file or record exists until the whole set passes.
+        let load = |i: usize| {
+            let artifact = ArtifactImporter::load_saved_artifact(out_root, &saved[i])
+                .map_err(|e| e.to_string())?;
+            if entries[i]
+                .get("byte_len")
+                .is_some_and(|len| len.as_i64() != Some(artifact.bytes.len() as i64))
+            {
+                return Err(format!("artifact {i} has the wrong byte length"));
+            }
+            Ok(artifact)
+        };
+        for i in 0..saved.len() {
+            if i != index {
+                ArtifactImporter::verify_payload(&load(i)?).map_err(|e| e.to_string())?;
+            }
+        }
+        let artifact = load(index)?;
+        self.with_project_staging(dir, |panel| {
+            panel.import_loaded_artifact(&AssetGenJobId::from(job.to_owned()), &artifact, target)
+        })
     }
 
     fn asset_gen_summary(&self) -> String {
@@ -482,8 +664,9 @@ impl DesktopStudioApp {
                     .artifacts
                     .iter()
                     .find(|a| a.kind == AssetGenArtifactKind::ImagePng)
-                    .ok_or_else(|| format!("job '{job}' has no PNG artifact"))?
-                    .clone();
+                    .ok_or_else(|| format!("job '{job}' has no PNG artifact"))?;
+                ArtifactImporter::verify_payload(source).map_err(|e| e.to_string())?;
+                let source = source.clone();
                 let panel = &mut self.asset_gen.controller;
                 if let [_, _, format] = tokens {
                     panel.draft_mut().mesh_format = (*format).to_string();
@@ -513,17 +696,26 @@ impl DesktopStudioApp {
                 }
             }
             ["asset_gen_import", job, index, target] => {
+                let job = self.resolve_asset_gen_job(job)?;
+                let artifact_index = parse_num::<usize>(index, "artifact index")?;
+                let target_workspace = parse_target(target)?;
+                let artifact = job.artifacts.get(artifact_index).ok_or_else(|| {
+                    format!(
+                        "artifact index {artifact_index} out of bounds for job '{}'",
+                        job.job_id
+                    )
+                })?;
+                let dir = self.check_asset_gen_destination(target_workspace, &artifact.filename)?;
                 let action = AssetGenPanelAction::ImportArtifact {
-                    job_id: self.resolve_asset_gen_job(job)?.job_id.clone(),
-                    artifact_index: parse_num(index, "artifact index")?,
-                    target_workspace: parse_target(target)?,
+                    job_id: job.job_id.clone(),
+                    artifact_index,
+                    target_workspace,
                 };
-                self.stage_asset_gen_imports();
-                match self.asset_gen.controller.dispatch(action) {
+                self.with_project_staging(dir, |panel| match panel.dispatch(action) {
                     AssetGenPanelEvent::ArtifactImported(record) => Ok(record.asset_uri),
                     AssetGenPanelEvent::Error(e) => Err(e),
                     other => Err(format!("unexpected panel event {other:?}")),
-                }
+                })
             }
             ["asset_gen_import_saved", root, result, index, target] => self
                 .asset_gen_import_saved(
@@ -547,5 +739,137 @@ impl DesktopStudioApp {
                 tokens.join(" ")
             )),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use agent_api::asset_gen::AssetGenArtifact;
+    use std::fs;
+
+    struct Scratch(PathBuf);
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn triangle(x: f32) -> Vec<u8> {
+        live_link::export_glb_bytes(
+            "triangle",
+            &[[0., 0., 0.], [x, 0., 0.], [0., 1., 0.]],
+            &[[0., 0., 1.]; 3],
+            &[[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]],
+            &[[0, 1, 2]],
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn replacement_or_in_place_edit_after_decode_aborts_before_any_mesh_effect() {
+        let root = Scratch(crate::scratch::create_dir(
+            foundation::native::resolve_scratch_dir(None),
+            "staged-mesh",
+        ));
+        let mut app = DesktopStudioApp::new_cpu_preview();
+        let prior = triangle(1.);
+        let previous = root.0.join("previous.glb");
+        fs::write(&previous, &prior).unwrap();
+        app.load_glb_from_path(&previous).unwrap();
+        let prior_dag = format!("{:?}", app.imported_dag);
+        let status = app.mode_status.clone();
+        let selection = app.workspace.context.selected_uri.clone();
+        app.asset_gen_mut()
+            .set_staging_dir(Some(root.0.join("stage")));
+        let obj = |x| format!("v 0 0 0\nv {x} 0 0\nv 0 1 0\nf 1 2 3\n").into_bytes();
+        let mut records = Vec::new();
+        for (kind, name, mime, bytes, alternate) in [
+            (
+                AssetGenArtifactKind::MeshGlb,
+                "new.glb",
+                "model/gltf-binary",
+                triangle(2.),
+                triangle(8.),
+            ),
+            (
+                AssetGenArtifactKind::MeshObj,
+                "new.obj",
+                "text/plain",
+                obj(2),
+                obj(8),
+            ),
+        ] {
+            let artifact = AssetGenArtifact::new(
+                name,
+                kind,
+                mime,
+                name,
+                bytes.clone(),
+                None,
+                None,
+                BTreeMap::new(),
+            );
+            let record = app
+                .asset_gen_mut()
+                .import_loaded_artifact(
+                    &AssetGenJobId::from("test"),
+                    &artifact,
+                    StudioImportTarget::DccScene,
+                )
+                .unwrap();
+            let path = record.saved_path.as_deref().unwrap();
+            for replace in [true, false] {
+                let ready = app.prepare_generated_mesh(&record.asset_uri).unwrap();
+                let modified = fs::metadata(path).unwrap().modified().unwrap();
+                if replace {
+                    fs::rename(path, path.with_extension("original")).unwrap();
+                }
+                fs::write(path, &alternate).unwrap();
+                if !replace {
+                    // Length and modification time can both match after an edit.
+                    assert_eq!(alternate.len(), bytes.len());
+                    fs::File::options()
+                        .write(true)
+                        .open(path)
+                        .unwrap()
+                        .set_modified(modified)
+                        .unwrap();
+                }
+                assert!(app.adopt_generated_mesh(ready).is_err());
+                assert_eq!(fs::read(path).unwrap(), alternate);
+                assert_eq!(app.imported_glb_bytes.as_ref(), Some(&prior));
+                assert_eq!(format!("{:?}", app.imported_dag), prior_dag);
+                assert_eq!(app.mode_status, status);
+                assert_eq!(app.workspace.context.selected_uri, selection);
+                assert!(
+                    app.workspace
+                        .context
+                        .doc
+                        .db
+                        .get_by_uri(&record.asset_uri)
+                        .is_none()
+                );
+                fs::write(path, &bytes).unwrap();
+            }
+            records.push((record.asset_uri, bytes));
+        }
+        for (uri, bytes) in records {
+            app.apply_generated_mesh(&uri).unwrap();
+            assert_eq!(
+                app.workspace
+                    .context
+                    .doc
+                    .db
+                    .get_by_uri(&uri)
+                    .unwrap()
+                    .payload
+                    .as_slice(),
+                bytes
+            );
+        }
+        assert!(app.imported_glb_bytes.is_none());
+        assert_eq!(app.cli_obj_input.as_deref(), Some("new.obj"));
+        assert_ne!(format!("{:?}", app.imported_dag), prior_dag);
     }
 }

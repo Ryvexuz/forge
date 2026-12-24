@@ -647,10 +647,29 @@ impl AssetGenStudioController {
             return Err(msg);
         };
 
-        match self
-            .importer
-            .import_artifact(job_id, artifact, target, self.staging_dir.as_deref())
-        {
+        if job.state != AssetGenJobState::Succeeded {
+            let msg = format!("job '{job_id}' has not succeeded");
+            self.last_error = Some(msg.clone());
+            return Err(msg);
+        }
+        // Selecting one member must not publish anything from a partial or
+        // corrupt response. The selected member is verified by the importer.
+        let result = job
+            .artifacts
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| *i != artifact_index)
+            .try_for_each(|(_, sibling)| ArtifactImporter::verify_payload(sibling).map(drop))
+            .and_then(|()| {
+                self.importer.import_with_history(
+                    job_id,
+                    artifact,
+                    target,
+                    self.staging_dir.as_deref(),
+                    &self.imported_assets,
+                )
+            });
+        match result {
             Ok(record) => {
                 job.imported_target = Some(record.clone());
                 self.record_import(&record);
@@ -678,15 +697,25 @@ impl AssetGenStudioController {
         saved: &SavedArtifactRef,
         target: StudioImportTarget,
     ) -> Result<AssetImportRecord, String> {
-        let result =
-            ArtifactImporter::load_saved_artifact(source_root, saved).and_then(|artifact| {
-                self.importer.import_artifact(
-                    job_id,
-                    &artifact,
-                    target,
-                    self.staging_dir.as_deref(),
-                )
-            });
+        let artifact = ArtifactImporter::load_saved_artifact(source_root, saved)
+            .map_err(|err| err.to_string())
+            .inspect_err(|msg| self.last_error = Some(msg.clone()))?;
+        self.import_loaded_artifact(job_id, &artifact, target)
+    }
+
+    pub(super) fn import_loaded_artifact(
+        &mut self,
+        job_id: &AssetGenJobId,
+        artifact: &AssetGenArtifact,
+        target: StudioImportTarget,
+    ) -> Result<AssetImportRecord, String> {
+        let result = self.importer.import_with_history(
+            job_id,
+            artifact,
+            target,
+            self.staging_dir.as_deref(),
+            &self.imported_assets,
+        );
         match result {
             Ok(record) => {
                 self.record_import(&record);
