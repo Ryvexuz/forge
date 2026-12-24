@@ -4,8 +4,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::io::{Read as _, Write as _};
 use std::path::{Component, Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use asset_db::{AssetDb, AssetKind};
 use daw::project::{Bounce, Format, Project};
@@ -17,7 +16,9 @@ use timeline::time::Time;
 use super::{DAW_SAMPLE_RATE, DawWorkspace, MAX_TAKE_FRAMES, render_song};
 use crate::{
     background_jobs::BackgroundComputePool,
-    daw_io::{self, BounceJob, BounceSource, BounceState, ExportTarget, ResampledImportReport},
+    bridge_support::{self, BridgeSupportError, PublishFailure, PublishStep},
+    daw_io::{self, BounceJob, BounceSource, BounceState, ResampledImportReport},
+    path_requests,
 };
 
 /// Maximum `.daw` v2 file size accepted from disk (matching `daw::project::storage`).
@@ -26,7 +27,15 @@ const MAX_DAW_V2_BYTES: u64 = 160 * 1024 * 1024;
 /// Largest WAV file read from disk: a full-length 32-bit stereo take plus metadata.
 const MAX_WAV_BYTES: u64 = MAX_TAKE_FRAMES as u64 * 8 + 1024 * 1024;
 
-static SAFE_WRITE_SEQ: AtomicU64 = AtomicU64::new(0);
+/// Different workspaces can export to the same directory. The bridge's
+/// backup/install sequence needs exclusive access through commit or rollback.
+/// Render and stage in parallel, then recheck the destination under this lock.
+fn commit_lock() -> MutexGuard<'static, ()> {
+    static DAW_COMMIT: Mutex<()> = Mutex::new(());
+    DAW_COMMIT
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
 
 /// What a WAV import placed on the timeline.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -179,10 +188,7 @@ impl DawWorkspace {
             Some(bounce) => BounceSource::Bounced(Arc::clone(bounce)),
             None => BounceSource::Render(Arc::clone(&self.project), self.capture_inserts()?),
         };
-        let target = ExportTarget {
-            dir: dir.to_path_buf(),
-            song: include_daw_file.then(|| self.project.save()).transpose()?,
-        };
+        let target = ExportTarget::capture(&self.project, dir, include_daw_file)?;
         self.last_export = None;
         self.spawn_bounce(pool, source, Some(target))
     }
@@ -269,20 +275,20 @@ impl DawWorkspace {
     }
 
     /// Writes `master.wav`, `stem-<track>.wav` for every stem, and optionally `song.daw`
-    /// into `dir` using symlink-safe atomic file creation.
+    /// into `dir` as a staged set. An existing directory retains unrelated files.
     pub fn export_bounce_wavs(
         &mut self,
         dir: &Path,
         include_daw_file: bool,
     ) -> Result<BounceExportSummary, String> {
-        ensure_safe_dir(dir, "DAW bounce output")?;
+        let target = ExportTarget::capture(&self.project, dir, include_daw_file)?;
+        target.destination.as_ref().map_err(Clone::clone)?;
         self.poll_bounce();
         if self.last_bounce.is_none() {
             let _ = self.bounce()?;
         }
         let bounce = self.last_bounce.as_ref().ok_or("missing bounced audio")?;
-        let song = include_daw_file.then(|| self.project.save()).transpose()?;
-        write_bounce_wavs(bounce, song.as_deref(), dir)
+        target.write(bounce, |_| false)
     }
 
     /// Serializes the v2 project to canonical `BSDAW2LE` bytes.
@@ -308,13 +314,46 @@ impl DawWorkspace {
 
     /// Saves the v2 project to `path` using a symlink-safe atomic rename.
     pub fn save_daw_file(&mut self, path: &Path) -> Result<usize, String> {
-        let bytes = self.project.save()?;
-        if let Some(parent) = path.parent() {
-            ensure_safe_dir(parent, "DAW project parent")?;
+        self.save_song_to(path, true, true)
+    }
+
+    pub(crate) fn save_song_to(
+        &mut self,
+        path: &Path,
+        create_missing_parents: bool,
+        allow_overwrite: bool,
+    ) -> Result<usize, String> {
+        self.publish_song(path, create_missing_parents, |target, bytes, exists| {
+            path_requests::write_bytes_atomic(target, bytes, false, allow_overwrite && exists)
+        })
+    }
+
+    /// Serialize the exclusively borrowed song once. Only a verified write
+    /// moves the save point. Undo and redo keep their original entries.
+    fn publish_song(
+        &mut self,
+        path: &Path,
+        create_missing_parents: bool,
+        publish: impl FnOnce(&Path, &[u8], bool) -> Result<(), String>,
+    ) -> Result<usize, String> {
+        let leaf = path.file_name().ok_or("Missing DAW file name")?;
+        let parent = path.parent().unwrap_or(Path::new("."));
+        let mut folder = OutputFolder::inspect(parent)?;
+        let target = folder.path.join(leaf);
+        let original = output_file(&target)?;
+        let bytes = self.save_daw_bytes()?;
+        let _commit = commit_lock();
+        if create_missing_parents {
+            folder.create_missing()?;
         }
-        write_bytes_atomic_safe(path, &bytes, "DAW v2 project")?;
+        folder.check()?;
+        check_file(&target, original.as_ref())?;
+        publish(&target, &bytes, original.is_some())?;
+        folder.check()?;
+        verify_saved_song(&target, &bytes)?;
+        folder.check()?;
         self.path = Some(path.to_path_buf());
-        self.history.mark_saved();
+        self.mark_saved();
         Ok(bytes.len())
     }
 
@@ -351,47 +390,187 @@ impl DawWorkspace {
     }
 }
 
-/// Writes `master.wav`, one `stem-<track>.wav` per stem and, with the saved
-/// `song`, `song.daw` into `dir`.
-pub(crate) fn write_bounce_wavs(
-    bounce: &Bounce,
-    song: Option<&[u8]>,
-    dir: &Path,
-) -> Result<BounceExportSummary, String> {
-    ensure_safe_dir(dir, "DAW bounce output")?;
-    let master_path = dir.join("master.wav");
-    write_bytes_atomic_safe(&master_path, &bounce.master, "master WAV")?;
+/// A promised export outlives the editable song. Capture the filenames and
+/// destination revisions before queuing or rendering either kind of bounce.
+pub(crate) struct ExportTarget {
+    dir: PathBuf,
+    stems: Vec<(String, PathBuf)>,
+    song: Option<Vec<u8>>,
+    // Invalid destinations, like other I/O failures, are reported by the
+    // background job. The direct caller checks this before rendering.
+    destination: Result<ExportDestination, String>,
+}
 
-    let mut stem_paths = Vec::with_capacity(bounce.stems.len());
-    let mut used_names = HashSet::new();
-    for (idx, (track_name, wav)) in bounce.stems.iter().enumerate() {
-        let safe = sanitize_stem_filename(track_name, idx);
-        let filename = if used_names.insert(safe.clone()) {
-            format!("stem-{safe}.wav")
-        } else {
-            format!("stem-{safe}-{idx}.wav")
-        };
-        let stem_path = dir.join(filename);
-        write_bytes_atomic_safe(&stem_path, wav, "stem WAV")?;
-        stem_paths.push((track_name.clone(), stem_path));
+struct ExportDestination {
+    folder: OutputFolder,
+    incumbents: Vec<Option<fs::Metadata>>,
+}
+
+impl ExportTarget {
+    fn capture(project: &Project, dir: &Path, include_song: bool) -> Result<Self, String> {
+        let names = project
+            .strips()
+            .map(|(name, _)| name)
+            .chain(project.aux_buses().iter().map(|bus| bus.name.as_str()));
+        let stems = stem_names(names);
+        let destination = OutputFolder::inspect(dir).and_then(|folder| {
+            let incumbents = std::iter::once(Path::new("master.wav"))
+                .chain(stems.iter().map(|(_, name)| name.as_path()))
+                .chain(include_song.then_some(Path::new("song.daw")))
+                .map(|name| output_file(&folder.path.join(name)))
+                .collect::<Result<_, _>>()?;
+            Ok(ExportDestination { folder, incumbents })
+        });
+        Ok(Self {
+            dir: dir.to_owned(),
+            stems,
+            song: include_song.then(|| project.save()).transpose()?,
+            destination,
+        })
     }
 
-    let daw_path = match song {
-        Some(bytes) => {
-            let p = dir.join("song.daw");
-            write_bytes_atomic_safe(&p, bytes, "DAW v2 project")?;
-            Some(p)
+    pub(crate) fn write(
+        self,
+        bounce: &Bounce,
+        mut cancelled: impl FnMut(&PublishStep) -> bool,
+    ) -> Result<BounceExportSummary, String> {
+        let mut dest = self.destination?;
+        if self
+            .stems
+            .iter()
+            .map(|(track, _)| track)
+            .ne(bounce.stems.iter().map(|(track, _)| track))
+        {
+            return Err("rendered stems do not match the captured song".into());
         }
-        None => None,
-    };
+        let mut files = vec![(Path::new("master.wav"), bounce.master.as_slice())];
+        for ((_, name), (_, wav)) in self.stems.iter().zip(&bounce.stems) {
+            files.push((name.as_path(), wav));
+        }
+        if let Some(song) = &self.song {
+            files.push((Path::new("song.daw"), song));
+        }
+        dest.check_all(&files)?;
+        let output = dest.folder.path.clone();
+        let mut creating = None;
+        let mut commit = None;
+        let outcome = bridge_support::publish_with_commit_hook(
+            &output,
+            &files,
+            |step| {
+                if matches!(
+                    step,
+                    PublishStep::RenameFreshTarget(_) | PublishStep::CreateBackupDir(_)
+                ) {
+                    commit = Some(commit_lock());
+                }
+                if cancelled(&step) {
+                    return Err(BridgeSupportError::Io("DAW export cancelled".into()));
+                }
+                dest.before_step(&files, step, &mut creating)
+                    .map_err(BridgeSupportError::Io)
+            },
+            |_| {},
+        );
+        drop(commit);
+        match outcome {
+            Err(PublishFailure::Rejected(error) | PublishFailure::Restored(error)) => {
+                return Err(error.to_string());
+            }
+            Err(PublishFailure::Retained { error, backups }) => {
+                return Err(format!("{error} (retained DAW backups: {backups:?})"));
+            }
+            Ok(publication) => {
+                // A cleanup problem after commit cannot turn a completed
+                // export into a failure or discard its summary.
+                if let Some(error) = publication.cleanup_warning {
+                    let _ = writeln!(std::io::stderr().lock(), "DAW export: {error}");
+                }
+            }
+        }
+        Ok(BounceExportSummary {
+            master_path: self.dir.join("master.wav"),
+            stem_paths: self
+                .stems
+                .into_iter()
+                .map(|(track, file)| (track, self.dir.join(file)))
+                .collect(),
+            daw_path: self.song.map(|_| self.dir.join("song.daw")),
+            dir: self.dir,
+            master_bytes: bounce.master.len(),
+        })
+    }
+}
 
-    Ok(BounceExportSummary {
-        dir: dir.to_path_buf(),
-        master_path,
-        stem_paths,
-        daw_path,
-        master_bytes: bounce.master.len(),
-    })
+impl ExportDestination {
+    fn check_all(&self, files: &[(&Path, &[u8])]) -> Result<(), String> {
+        self.folder.check()?;
+        for ((name, _), old) in files.iter().zip(&self.incumbents) {
+            check_file(&self.folder.path.join(name), old.as_ref())?;
+        }
+        Ok(())
+    }
+
+    fn before_step(
+        &mut self,
+        files: &[(&Path, &[u8])],
+        step: PublishStep,
+        creating: &mut Option<PathBuf>,
+    ) -> Result<(), String> {
+        if let Some(parent) = creating.take() {
+            self.folder.record_created(&parent)?;
+        }
+        match step {
+            // A fresh folder commits by rename. In an existing folder check
+            // the complete set after staging, then each incumbent again just
+            // before moving it into backup. Earlier names have changed by then.
+            PublishStep::RenameFreshTarget(_) | PublishStep::CreateBackupDir(_) => {
+                self.check_all(files)
+            }
+            PublishStep::BackupTarget { index, rel_path } => {
+                self.folder.check()?;
+                check_file(
+                    &self.folder.path.join(rel_path),
+                    self.incumbents[index].as_ref(),
+                )
+            }
+            PublishStep::CreateParentDir(parent) => {
+                self.folder.check()?;
+                *creating = Some(parent);
+                Ok(())
+            }
+            _ => self.folder.check(),
+        }
+    }
+}
+
+/// The sanitized leaves are ASCII. Reserve portable, case-insensitive keys
+/// for all literal leaves first, including those resembling a generated suffix.
+fn stem_names<'a>(names: impl Iterator<Item = &'a str>) -> Vec<(String, PathBuf)> {
+    let stems: Vec<_> = names
+        .enumerate()
+        .map(|(i, name)| (name, sanitize_stem_filename(name, i)))
+        .collect();
+    let mut reserved: HashSet<_> = stems
+        .iter()
+        .map(|(_, name)| name.to_ascii_lowercase())
+        .collect();
+    let mut seen = HashSet::new();
+    stems
+        .into_iter()
+        .enumerate()
+        .map(|(i, (track, mut name))| {
+            let key = name.to_ascii_lowercase();
+            if !seen.insert(key.clone()) {
+                let mut suffix = i;
+                while !reserved.insert(format!("{key}-{suffix}")) {
+                    suffix += 1;
+                }
+                name = format!("{name}-{suffix}");
+            }
+            (track.to_owned(), PathBuf::from(format!("stem-{name}.wav")))
+        })
+        .collect()
 }
 
 /// Reads a regular file of bounded size.
@@ -536,73 +715,191 @@ fn sanitize_stem_filename(name: &str, idx: usize) -> String {
     }
 }
 
-fn ensure_safe_dir(dir: &Path, label: &str) -> Result<(), String> {
-    if dir.as_os_str().is_empty() {
-        return Ok(());
-    }
-    let mut cur = PathBuf::new();
-    for comp in dir.components() {
-        cur.push(comp);
-        match comp {
-            Component::Prefix(_) | Component::RootDir | Component::CurDir => continue,
-            Component::ParentDir | Component::Normal(_) => {}
-        }
-        match fs::symlink_metadata(&cur) {
-            Ok(meta) if meta.file_type().is_symlink() => {
-                return Err(format!(
-                    "refusing symlinked {label} directory {}",
-                    cur.display()
-                ));
-            }
-            Ok(meta) if !meta.is_dir() => {
-                return Err(format!("{label} path {} is not a directory", cur.display()));
-            }
-            Ok(_) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                if let Err(create_err) = fs::create_dir(&cur)
-                    && create_err.kind() != std::io::ErrorKind::AlreadyExists
-                {
-                    return Err(format!(
-                        "failed to create {label} dir {}: {create_err}",
-                        cur.display()
-                    ));
-                }
-            }
-            Err(e) => {
-                return Err(format!(
-                    "failed to inspect {label} dir {}: {e}",
-                    cur.display()
-                ));
-            }
-        }
-    }
-    Ok(())
+/// All existing components must still be the selected directories, and all
+/// missing components must stay absent until the publisher creates them.
+struct OutputFolder {
+    path: PathBuf,
+    components: Vec<(PathBuf, Option<fs::Metadata>)>,
 }
 
-fn write_bytes_atomic_safe(path: &Path, bytes: &[u8], label: &str) -> Result<(), String> {
-    let name = path
-        .file_name()
-        .ok_or_else(|| format!("missing file name for {label}"))?;
-    if let Ok(meta) = fs::symlink_metadata(path)
-        && (meta.file_type().is_symlink() || meta.is_dir())
+impl OutputFolder {
+    fn inspect(dir: &Path) -> Result<Self, String> {
+        let dir = if dir.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            dir
+        };
+        let absolute = std::path::absolute(dir)
+            .map_err(|e| format!("resolve DAW output {}: {e}", dir.display()))?;
+        let mut path = PathBuf::new();
+        let mut components = Vec::new();
+        for part in absolute.components() {
+            match part {
+                Component::CurDir => continue,
+                Component::ParentDir => {
+                    // Inspect before collapsing '..' so a link never escapes
+                    // validation through lexical path normalization.
+                    if path.pop() {
+                        components.pop();
+                    }
+                    continue;
+                }
+                Component::Prefix(_) => {
+                    path.push(part);
+                    continue;
+                }
+                _ => path.push(part),
+            }
+            components.push((path.clone(), output_folder(&path)?));
+        }
+        Ok(Self { path, components })
+    }
+
+    fn check(&self) -> Result<(), String> {
+        for (path, old) in &self.components {
+            match (old, output_folder(path)?) {
+                (None, None) => {}
+                (Some(old), Some(now)) if same_object(old, &now) => {}
+                _ => return Err(format!("DAW output directory changed: {}", path.display())),
+            }
+        }
+        Ok(())
+    }
+
+    fn record_created(&mut self, path: &Path) -> Result<(), String> {
+        let (_, owner) = self
+            .components
+            .iter_mut()
+            .find(|(part, old)| part == path && old.is_none())
+            .ok_or_else(|| format!("unexpected DAW output directory {}", path.display()))?;
+        *owner = Some(
+            output_folder(path)?
+                .ok_or_else(|| format!("new DAW directory disappeared: {}", path.display()))?,
+        );
+        Ok(())
+    }
+
+    fn create_missing(&mut self) -> Result<(), String> {
+        for (path, owner) in &mut self.components {
+            match owner {
+                Some(old) if output_folder(path)?.is_some_and(|now| same_object(old, &now)) => {}
+                Some(_) => return Err(format!("DAW output directory changed: {}", path.display())),
+                None => {
+                    fs::create_dir(path.as_path())
+                        .map_err(|e| format!("create DAW directory {}: {e}", path.display()))?;
+                    *owner = Some(output_folder(path)?.ok_or_else(|| {
+                        format!("new DAW directory disappeared: {}", path.display())
+                    })?);
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn output_metadata(path: &Path) -> Result<Option<fs::Metadata>, String> {
+    let meta = match path.symlink_metadata() {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("inspect DAW output {}: {e}", path.display())),
+    };
+    #[cfg(windows)]
     {
-        return Err(format!("refusing unsafe {label} target {}", path.display()));
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(format!("refusing reparse point at {}", path.display()));
+        }
     }
-    let seq = SAFE_WRITE_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp = path.with_file_name(format!(
-        ".{}.{}.{seq}.tmp",
-        name.to_string_lossy(),
-        std::process::id()
-    ));
-    let mut file =
-        fs::File::create_new(&tmp).map_err(|e| format!("stage {label} {}: {e}", tmp.display()))?;
-    let res = file.write_all(bytes).and_then(|_| file.sync_all());
-    drop(file);
-    if let Err(e) = res.and_then(|_| fs::rename(&tmp, path)) {
-        let _ = fs::remove_file(&tmp);
-        return Err(format!("write {label} {}: {e}", path.display()));
+    if meta.is_symlink() {
+        return Err(format!("refusing symlink at {}", path.display()));
     }
-    Ok(())
+    Ok(Some(meta))
+}
+
+fn output_folder(path: &Path) -> Result<Option<fs::Metadata>, String> {
+    let meta = output_metadata(path)?;
+    if meta.as_ref().is_some_and(|m| !m.is_dir()) {
+        return Err(format!("DAW output {} is not a directory", path.display()));
+    }
+    Ok(meta)
+}
+
+fn output_file(path: &Path) -> Result<Option<fs::Metadata>, String> {
+    let meta = output_metadata(path)?;
+    if let Some(meta) = &meta {
+        if !meta.is_file() {
+            return Err(format!(
+                "DAW output {} is not a regular file",
+                path.display()
+            ));
+        }
+        if meta.permissions().readonly() {
+            return Err(format!("DAW output {} is read-only", path.display()));
+        }
+    }
+    Ok(meta)
+}
+
+fn same_object(old: &fs::Metadata, now: &fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        old.dev() == now.dev() && old.ino() == now.ino()
+    }
+    #[cfg(not(unix))]
+    {
+        // Stable Windows std exposes creation times but no file indexes.
+        matches!((old.created(), now.created()), (Ok(a), Ok(b)) if a == b)
+    }
+}
+
+fn same_revision(old: &fs::Metadata, now: &fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if (old.ctime(), old.ctime_nsec()) != (now.ctime(), now.ctime_nsec()) {
+            return false;
+        }
+    }
+    same_object(old, now)
+        && old.len() == now.len()
+        && matches!((old.modified(), now.modified()), (Ok(a), Ok(b)) if a == b)
+}
+
+fn check_file(path: &Path, old: Option<&fs::Metadata>) -> Result<(), String> {
+    match (old, output_file(path)?) {
+        (None, None) => Ok(()),
+        (Some(old), Some(now)) if same_revision(old, &now) => Ok(()),
+        _ => Err(format!("DAW output file changed: {}", path.display())),
+    }
+}
+
+/// Compare every byte with the serialization already in memory, without
+/// allocating a second copy. Verify the opened file and its named revision.
+fn verify_saved_song(path: &Path, expected: &[u8]) -> Result<(), String> {
+    let changed = || format!("saved DAW song changed before adoption: {}", path.display());
+    let current = output_file(path)?.ok_or_else(changed)?;
+    if current.len() != expected.len() as u64 {
+        return Err(changed());
+    }
+    let mut file = fs::File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
+    let opened = file
+        .metadata()
+        .map_err(|e| format!("stat {}: {e}", path.display()))?;
+    if !opened.is_file() || !same_revision(&current, &opened) {
+        return Err(changed());
+    }
+    let mut buf = [0u8; 8192];
+    for chunk in expected.chunks(buf.len()) {
+        let part = &mut buf[..chunk.len()];
+        file.read_exact(part)
+            .map_err(|e| format!("read {}: {e}", path.display()))?;
+        if part != chunk {
+            return Err(changed());
+        }
+    }
+    check_file(path, Some(&current))
 }
 
 /// Canonical `BSDAW1LE` / `BSDAW2LE` wire codec mirroring `daw::project::storage`
@@ -920,5 +1217,198 @@ pub(super) mod daw_wire {
         }
         out.extend_from_slice(&sha256(&out));
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod stem_commit {
+    use super::*;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    const WAV: &[u8] =
+        include_bytes!("../../../../platform/mediaio/tests/fixtures/wav/golden_s16_stereo_48k.wav");
+    const MEMBERS: [&str; 3] = ["master.wav", "stem-first.wav", "stem-last.wav"];
+
+    struct Output(PathBuf);
+
+    impl Output {
+        fn new() -> Self {
+            let dir = crate::scratch::create_dir(std::env::temp_dir(), "daw-publish");
+            for name in MEMBERS {
+                fs::write(dir.join(name), name).unwrap();
+            }
+            Self(dir)
+        }
+
+        fn original(&self) {
+            for name in MEMBERS {
+                assert_eq!(fs::read(self.0.join(name)).unwrap(), name.as_bytes());
+            }
+            assert_eq!(fs::read_dir(&self.0).unwrap().count(), MEMBERS.len());
+        }
+    }
+
+    impl Drop for Output {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn song() -> DawWorkspace {
+        let mut ws = DawWorkspace::new(0.02).unwrap();
+        for name in ["first", "last"] {
+            ws.import_wav_take(name, Time(0), WAV).unwrap();
+            ws.set_strip_gain(name, 0.25).unwrap();
+        }
+        ws
+    }
+
+    #[test]
+    fn cancel_between_last_backup_and_install_restores_the_entire_set() {
+        let out = Output::new();
+        let mut ws = song();
+        let target = ExportTarget::capture(&ws.project, &out.0, false).unwrap();
+        ws.bounce().unwrap();
+        let bounce = ws.last_bounce.take().unwrap();
+        let mut pool = BackgroundComputePool::new();
+        let (ready, held) = mpsc::channel();
+        let (resume, wait) = mpsc::channel();
+        let id = pool
+            .spawn_job("DAW commit", move |ctx| {
+                target.write(&bounce, |step| {
+                    if matches!(step, PublishStep::SwapTarget { index: 2, .. }) {
+                        ready.send(()).unwrap();
+                        wait.recv_timeout(Duration::from_secs(60)).unwrap();
+                    }
+                    ctx.is_cancelled()
+                })?;
+                Ok(String::new())
+            })
+            .unwrap();
+        let job = pool.take_job(id).unwrap();
+        held.recv_timeout(Duration::from_secs(60)).unwrap();
+        assert!(
+            fs::read(out.0.join(MEMBERS[0]))
+                .unwrap()
+                .starts_with(b"RIFF")
+        );
+        assert!(
+            fs::read(out.0.join(MEMBERS[1]))
+                .unwrap()
+                .starts_with(b"RIFF")
+        );
+        assert!(!out.0.join(MEMBERS[2]).exists());
+        job.request_cancel();
+        resume.send(()).unwrap();
+        let result = job.wait();
+        assert!(
+            !result.succeeded && result.summary.contains("cancelled"),
+            "{result:?}"
+        );
+        out.original();
+    }
+
+    #[test]
+    fn blocked_restore_reports_the_only_original_and_leaves_the_competitor() {
+        let out = Output::new();
+        let mut ws = song();
+        let target = ExportTarget::capture(&ws.project, &out.0, false).unwrap();
+        let mut backup = None;
+        let error = target
+            .write(ws.bounce().unwrap(), |step| {
+                match step {
+                    PublishStep::CreateBackupDir(dir) => backup = Some(dir.clone()),
+                    PublishStep::SwapTarget { index: 2, rel_path } => {
+                        // The original is in backup and an outside writer claims the name.
+                        fs::write(out.0.join(rel_path), b"another writer").unwrap();
+                    }
+                    _ => {}
+                }
+                false
+            })
+            .unwrap_err();
+        let retained = backup.unwrap().join(MEMBERS[2]);
+        assert!(error.contains(&retained.display().to_string()), "{error}");
+        assert_eq!(fs::read(retained).unwrap(), MEMBERS[2].as_bytes());
+        assert_eq!(fs::read(out.0.join(MEMBERS[2])).unwrap(), b"another writer");
+        for name in &MEMBERS[..2] {
+            assert_eq!(fs::read(out.0.join(name)).unwrap(), name.as_bytes());
+        }
+    }
+
+    #[test]
+    fn late_incumbent_edit_rolls_back_earlier_swaps() {
+        let out = Output::new();
+        let mut ws = song();
+        let target = ExportTarget::capture(&ws.project, &out.0, false).unwrap();
+        let error = target
+            .write(ws.bounce().unwrap(), |step| {
+                if let PublishStep::BackupTarget { index: 2, rel_path } = step {
+                    fs::write(out.0.join(rel_path), b"edited during publication").unwrap();
+                }
+                false
+            })
+            .unwrap_err();
+        assert!(error.contains(MEMBERS[2]), "{error}");
+        assert_eq!(
+            fs::read(out.0.join(MEMBERS[2])).unwrap(),
+            b"edited during publication"
+        );
+        for name in &MEMBERS[..2] {
+            assert_eq!(fs::read(out.0.join(name)).unwrap(), name.as_bytes());
+        }
+        assert_eq!(fs::read_dir(&out.0).unwrap().count(), MEMBERS.len());
+    }
+
+    #[test]
+    fn cancelling_before_a_fresh_directory_rename_removes_staged_files_and_parents() {
+        let out = Output::new();
+        let mut ws = song();
+        let nested = out.0.join("one/two/mix");
+        let target = ExportTarget::capture(&ws.project, &nested, true).unwrap();
+        let error = target
+            .write(ws.bounce().unwrap(), |step| {
+                matches!(step, PublishStep::RenameFreshTarget(_))
+            })
+            .unwrap_err();
+        assert!(error.contains("cancelled"), "{error}");
+        out.original();
+        let export = ws.export_bounce_wavs(&nested, true).unwrap();
+        assert_eq!(
+            fs::read(export.daw_path.unwrap()).unwrap(),
+            ws.save_daw_bytes().unwrap()
+        );
+        assert_eq!(fs::read_dir(nested).unwrap().count(), 4);
+    }
+
+    #[test]
+    fn same_length_substitution_prevents_adoption_and_keeps_the_last_save_point() {
+        let out = Output::new();
+        let mut ws = song();
+        let saved = out.0.join("saved.daw");
+        ws.save_daw_file(&saved).unwrap();
+        let previous = fs::read(&saved).unwrap();
+        ws.set_strip_mute("first", true).unwrap();
+        let undo = ws.undo_len();
+        let target = out.0.join("other.daw");
+        let error = ws
+            .publish_song(&target, false, |path, bytes, exists| {
+                assert!(!exists);
+                path_requests::write_bytes_atomic(path, bytes, false, false)?;
+                let mut changed = bytes.to_vec();
+                *changed.last_mut().unwrap() ^= 1;
+                fs::write(path, changed).unwrap();
+                Ok(())
+            })
+            .unwrap_err();
+        assert!(error.contains("changed before adoption"), "{error}");
+        assert_eq!(ws.path(), Some(saved.as_path()));
+        assert!(ws.dirty());
+        assert_eq!(ws.undo_len(), undo);
+        assert!(ws.undo().unwrap());
+        assert!(!ws.dirty());
+        assert_eq!(ws.save_daw_bytes().unwrap(), previous);
+        assert_eq!(fs::read(saved).unwrap(), previous);
     }
 }

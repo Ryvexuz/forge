@@ -73,11 +73,7 @@ impl DesktopStudioApp {
         allow_overwrite: bool,
     ) -> Result<(), String> {
         let ws = self.shown_daw_workspace()?;
-        let bytes = ws.save_daw_bytes()?;
-        write_bytes_atomic(path, &bytes, create_missing_parents, allow_overwrite)?;
-        // The name is ours now. Writing the same song again records the file
-        // in the workspace and clears its unsaved mark.
-        let len = ws.save_daw_file(path)?;
+        let len = ws.save_song_to(path, create_missing_parents, allow_overwrite)?;
         self.sync_daw_ui_summary();
         self.mode_status = format!("Saved song ({len}B)");
         Ok(())
