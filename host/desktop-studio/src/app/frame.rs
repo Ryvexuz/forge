@@ -625,6 +625,7 @@ impl DesktopStudioApp {
         if self.showing_media_workspace() {
             self.compose_current_frame(&camera_view);
             self.present_media_workspace();
+            self.present_media_sources();
             return Ok(self.framebuffer.fnv1a_hash());
         }
         if self.showing_mix() {
@@ -638,6 +639,7 @@ impl DesktopStudioApp {
             self.compose_current_frame(&camera_view);
             if let Some(daw) = &self.daw_ws {
                 daw.present(&mut self.framebuffer, &self.mode_status);
+                daw.present_song_name(&mut self.framebuffer);
             }
             return Ok(self.framebuffer.fnv1a_hash());
         }
@@ -757,6 +759,8 @@ impl DesktopStudioApp {
         }
 
         self.compose_current_frame(&camera_view);
+        // File names and input state belong to the live window only.
+        self.present_media_sources();
         // Keep debugger locals out of the offline export compositor.
         if self.active_studio == StudioId::DevSelfHost
             && let Some(panel) = &self.debug

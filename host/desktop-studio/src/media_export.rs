@@ -25,7 +25,10 @@ use std::{
 use timeline::time::{Rate, TICKS_PER_SECOND, Time};
 use timeline::view::TimelineView;
 
-const DEFAULT_RATE: Rate = Rate { num: 15, den: 1 };
+/// MP4 and MP4 AS both record this many frames of the viewport. The API
+/// still accepts an explicit duration and rate independently of these buttons.
+pub(crate) const REEL_FRAMES: usize = 30;
+pub(crate) const DEFAULT_RATE: Rate = Rate { num: 15, den: 1 };
 const RATE: usize = 22_050;
 const REEL_URI: &str = "media://deliverables/reel_master.mp4";
 
@@ -768,6 +771,40 @@ mod tests {
                 12
             ),
             Time(0)
+        );
+    }
+
+    #[test]
+    fn live_song_and_input_details_stay_out_of_reel_frames() {
+        let mut app = DesktopStudioApp::new_cpu_preview();
+        let footer = |app: &mut DesktopStudioApp| {
+            app.select_studio(StudioId::Media);
+            app.step_and_render().unwrap();
+            let positions = (693..706).flat_map(|y| (26..434).map(move |x| y * VIEWPORT_WIDTH + x));
+            let window: Vec<_> = positions
+                .clone()
+                .flat_map(|i| app.framebuffer().pixels()[i].to_le_bytes())
+                .collect();
+            let mut raw = Vec::new();
+            app.write_media_frames(&mut raw, ExportClock::new(1, DEFAULT_RATE).unwrap())
+                .unwrap();
+            let reel: Vec<_> = positions
+                .flat_map(|i| &raw[4 * i..4 * i + 4])
+                .copied()
+                .collect();
+            (window, reel)
+        };
+        let (before, original) = footer(&mut app);
+        app.select_studio(StudioId::Audio);
+        app.open_daw_workspace().unwrap();
+        let (after, exported) = footer(&mut app);
+        assert!(
+            before != after,
+            "the visible source must reflect the open song"
+        );
+        assert!(
+            original == exported,
+            "the live song details leaked into the reel"
         );
     }
 
