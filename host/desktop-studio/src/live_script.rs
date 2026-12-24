@@ -36,8 +36,9 @@ mod audio;
 mod engineering;
 mod geo;
 mod media;
+mod staging;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{self, ErrorKind, Read};
 use std::path::{Path, PathBuf};
@@ -65,6 +66,7 @@ use audio::prepare_daw_mixdown;
 use engineering::{prepare_cad_fem, prepare_eda_thermal, prepare_sim_case};
 use geo::prepare_geo_terrain;
 use media::prepare_media_delivery;
+use staging::Staging;
 
 /// Script verbs handled by [`DesktopStudioApp::live_command`].
 pub(crate) const LIVE_VERBS: &[&str] = &[
@@ -393,7 +395,7 @@ impl Destination {
     fn check_dirs(
         &self,
         folder: &Path,
-        mut created: Option<&mut BTreeSet<PathBuf>>,
+        mut created: Option<&mut BTreeMap<PathBuf, fs::Metadata>>,
     ) -> Result<(), String> {
         let relative = folder
             .strip_prefix(&self.root)
@@ -407,33 +409,16 @@ impl Destination {
                 Err(e) if e.kind() == ErrorKind::NotFound => {
                     let created = created.as_deref_mut().ok_or_else(|| io_error(&dir, &e))?;
                     fs::create_dir(&dir).map_err(|e| io_error(&dir, &e))?;
-                    created.insert(dir.clone());
+                    let metadata = fs::symlink_metadata(&dir).map_err(|e| io_error(&dir, &e))?;
+                    if !metadata.is_dir() || is_link(&metadata) {
+                        return Err(format!("{} is not a real folder", dir.display()));
+                    }
+                    created.insert(dir.clone(), metadata);
                 }
                 Err(e) => return Err(io_error(&dir, &e)),
             }
         }
         Ok(())
-    }
-
-    /// A worker and a failed publisher can both reach this path. Only a
-    /// committed run may recursively delete the replaced folder, so a backup
-    /// that could not be restored survives even if cleanup runs twice.
-    fn clear_uncommitted(&self, staging: &Path) {
-        if !staging.as_os_str().is_empty() && self.check_dirs(staging, None).is_ok() {
-            let _ = fs::remove_dir_all(staging.join("bridge"));
-            let _ = fs::remove_dir(staging.join("replaced"));
-            let _ = fs::remove_dir(staging);
-        }
-    }
-
-    /// Exercise a repeated cleanup after the staging owner has finished.
-    #[cfg(test)]
-    fn clear_abandoned(&self, staging: &Path) {
-        let created = lock_created_dirs();
-        self.clear_uncommitted(staging);
-        for dir in self.folders().iter().filter(|dir| created.contains(*dir)) {
-            let _ = fs::remove_dir(dir);
-        }
     }
 }
 
@@ -442,8 +427,8 @@ impl Destination {
 ///
 /// Held while a run changes folders under a project, because workers clean up
 /// on their own threads while other runs start and publish.
-fn lock_created_dirs() -> MutexGuard<'static, BTreeSet<PathBuf>> {
-    static CREATED: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
+fn lock_created_dirs() -> MutexGuard<'static, BTreeMap<PathBuf, fs::Metadata>> {
+    static CREATED: Mutex<BTreeMap<PathBuf, fs::Metadata>> = Mutex::new(BTreeMap::new());
     CREATED.lock().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -474,10 +459,7 @@ fn regular_file(path: &Path) -> Result<bool, String> {
     regular_metadata(path).map(|meta| meta.is_some())
 }
 
-fn same_file(old: &fs::Metadata, now: &fs::Metadata) -> bool {
-    if old.len() != now.len() || old.modified().ok() != now.modified().ok() {
-        return false;
-    }
+fn same_object(old: &fs::Metadata, now: &fs::Metadata) -> bool {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
@@ -485,8 +467,25 @@ fn same_file(old: &fs::Metadata, now: &fs::Metadata) -> bool {
     }
     #[cfg(not(unix))]
     {
-        old.created().ok() == now.created().ok()
+        // Stable std does not expose Windows file indexes. Never accept two
+        // unsupported creation times as evidence of ownership.
+        matches!((old.created(), now.created()), (Ok(a), Ok(b)) if a == b)
     }
+}
+
+/// Before a move, reject even an in-place Unix edit with a restored mtime.
+/// A rename itself can update ctime, so journal the post-move metadata.
+fn same_revision(old: &fs::Metadata, now: &fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if (old.ctime(), old.ctime_nsec()) != (now.ctime(), now.ctime_nsec()) {
+            return false;
+        }
+    }
+    old.len() == now.len()
+        && matches!((old.modified(), now.modified()), (Ok(a), Ok(b)) if a == b)
+        && same_object(old, now)
 }
 
 /// The shared SHA-256 reader pulls bounded chunks. Check cancellation on
@@ -511,16 +510,71 @@ fn file_digest(path: &Path, job: Option<&BridgeJobContext<'_>>) -> Result<(u64, 
         .map_err(|e| io_error(path, &e))
 }
 
+/// The identity and indexed contents at one end of a journalled move.
+#[derive(Clone)]
+struct Revision {
+    metadata: fs::Metadata,
+    record: ArtifactRecord,
+}
+
+impl Revision {
+    fn move_to(mut self, source: &Path, target: &Path) -> Result<Self, String> {
+        let file = fs::File::open(source).map_err(|e| io_error(target, &e))?;
+        let current = file.metadata().map_err(|e| io_error(source, &e))?;
+        if !same_revision(&self.metadata, &current) {
+            return Err(format!(
+                "file changed before publication: {}",
+                source.display()
+            ));
+        }
+        fs::rename(source, target).map_err(|e| io_error(target, &e))?;
+        // A rename may change Unix ctime or the Windows creation time. Read
+        // from the open object, never a possible replacement at either path.
+        // A failed refresh must not leave a completed move unjournalled.
+        if let Ok(after) = file.metadata() {
+            self.metadata = after;
+        }
+        Ok(self)
+    }
+
+    fn check(&self, path: &Path) -> Result<(), String> {
+        if !regular_metadata(path)?.is_some_and(|now| same_revision(&self.metadata, &now)) {
+            return Err(format!("file missing or changed: {}", path.display()));
+        }
+        Ok(())
+    }
+
+    fn verify_contents(&self, path: &Path) -> Result<(), String> {
+        self.check(path)?;
+        let (bytes, digest) = file_digest(path, None)?;
+        if bytes != self.record.bytes() || digest != self.record.sha256() {
+            return Err(format!("file contents changed: {}", path.display()));
+        }
+        self.check(path)
+    }
+}
+
 /// The backup and install moves can fail independently. A target occupied
 /// after a failed install belongs to someone else, never to this run.
 struct FileChange {
     target: PathBuf,
-    backup: Option<PathBuf>,
-    installed: Option<ArtifactRecord>,
+    backup: Option<(PathBuf, Revision)>,
+    installed: Option<Revision>,
 }
 
 impl FileChange {
-    fn install(&mut self, file: StagedFile) -> Result<(), String> {
+    fn install(
+        &mut self,
+        file: StagedFile,
+        destination: &Destination,
+        staging: &Staging,
+    ) -> Result<(), String> {
+        staging.check_dir(destination, &destination.path())?;
+        staging.check_dir(destination, file.path.parent().expect("artifact parent"))?;
+        if let Some((backup, revision)) = &self.backup {
+            staging.check_dir(destination, backup.parent().expect("backup folder"))?;
+            revision.check(backup)?;
+        }
         if regular_file(&self.target)? {
             return Err(format!(
                 "{} appeared during publication",
@@ -529,34 +583,48 @@ impl FileChange {
         }
         // Checking all incumbents can take time. Reject a substituted source
         // at the move too. If absent, the move itself reports the failure.
-        if regular_metadata(&file.path)?.is_some_and(|meta| !same_file(&file.staged, &meta)) {
+        if regular_metadata(&file.path)?.is_some_and(|meta| !same_revision(&file.staged, &meta)) {
             return Err(format!("staged artifact changed: {}", file.path.display()));
         }
-        fs::rename(&file.path, &self.target).map_err(|e| io_error(&self.target, &e))?;
-        self.installed = Some(file.record);
-        Ok(())
+        let revision = Revision {
+            metadata: file.staged,
+            record: file.record,
+        };
+        let installed = self
+            .installed
+            .insert(revision.move_to(&file.path, &self.target)?);
+        installed.check(&self.target)
     }
 
-    fn undo(&self, destination: &Destination) -> Result<(), String> {
-        destination.check_dirs(&destination.path(), None)?;
+    fn undo(&self, destination: &Destination, staging: &Staging) -> Result<(), String> {
+        let dest = destination.path();
+        staging.check_dir(destination, &dest)?;
         let occupied = regular_file(&self.target)?;
         if occupied {
-            let Some(record) = &self.installed else {
+            let Some(revision) = &self.installed else {
                 return Err("destination occupied before installation".into());
             };
-            // Hash only during rollback. Even a regular file may now contain
-            // someone else's edits, which must not be removed or overwritten.
-            let (bytes, digest) = file_digest(&self.target, None)?;
-            if bytes != record.bytes() || digest != record.sha256() {
-                return Err("installed file has changed".into());
-            }
+            revision.verify_contents(&self.target)?;
         }
-        if let Some(backup) = &self.backup {
-            destination.check_dirs(backup.parent().expect("backup folder"), None)?;
-            if !regular_file(backup)? {
-                return Err(format!("missing backup {}", backup.display()));
-            }
-            // Replace our install in one move. On failure keep both files.
+        if let Some((backup, revision)) = &self.backup {
+            let folder = backup.parent().expect("backup folder");
+            staging.check_dir(destination, folder)?;
+            revision.verify_contents(backup)?;
+            staging.check_dir(destination, folder)?;
+        }
+        // Both hashes can be large. Recheck the destination just before
+        // replacing our install, including the case of a failed installation.
+        staging.check_dir(destination, &dest)?;
+        if occupied {
+            self.installed
+                .as_ref()
+                .expect("checked install")
+                .check(&self.target)?;
+        } else if regular_file(&self.target)? {
+            return Err("destination occupied during rollback".into());
+        }
+        if let Some((backup, revision)) = &self.backup {
+            revision.check(backup)?;
             fs::rename(backup, &self.target).map_err(|e| io_error(backup, &e))?;
         } else if occupied {
             fs::remove_file(&self.target).map_err(|e| io_error(&self.target, &e))?;
@@ -571,7 +639,7 @@ struct StagedFile {
     /// Identity captured by the worker at hashing time.
     staged: fs::Metadata,
     /// Populated only after the incumbent's URI, path, size and digest match.
-    previous: Option<fs::Metadata>,
+    previous: Option<Revision>,
 }
 
 /// A run's staging folder and every change it makes under the project folder.
@@ -581,7 +649,7 @@ struct StagedFile {
 /// only once nothing writes to it any more.
 pub(crate) struct StagedOutput {
     destination: Destination,
-    staging: PathBuf,
+    staging: Staging,
     /// Staged files and the index records they will have.
     files: Vec<StagedFile>,
     /// Every backup and install, including unfinished pairs.
@@ -592,7 +660,7 @@ pub(crate) struct StagedOutput {
 impl StagedOutput {
     pub(crate) fn create(destination: Destination) -> Result<Self, String> {
         let mut output = Self {
-            staging: PathBuf::new(),
+            staging: Staging::default(),
             destination,
             files: Vec::new(),
             published: Vec::new(),
@@ -607,9 +675,13 @@ impl StagedOutput {
             .ok_or("bad output folder")?;
         let parent = output.destination.root.join(parent);
         output.destination.check_dirs(&parent, Some(&mut created))?;
-        output.staging = create_staging_dir(&parent, name)?;
+        let root = create_staging_dir(&parent, name)?;
+        output.staging.root = root.clone();
+        output.staging.remember_dir(&output.destination, &root)?;
         for folder in [output.bridge_dir(), output.replaced_dir()] {
+            output.staging.check_dir(&output.destination, &root)?;
             fs::create_dir(&folder).map_err(|e| io_error(&folder, &e))?;
+            output.staging.remember_dir(&output.destination, &folder)?;
         }
         drop(created);
         Ok(output)
@@ -617,17 +689,25 @@ impl StagedOutput {
 
     #[cfg(test)]
     fn staging(&self) -> &Path {
-        &self.staging
+        &self.staging.root
     }
 
     /// Folder the bridge writes into.
-    pub(crate) fn bridge_dir(&self) -> PathBuf {
-        self.staging.join("bridge")
+    fn bridge_dir(&self) -> PathBuf {
+        self.staging.root.join("bridge")
     }
 
     /// Folder that holds replaced files until the run is kept.
     fn replaced_dir(&self) -> PathBuf {
-        self.staging.join("replaced")
+        self.staging.root.join("replaced")
+    }
+
+    /// Verify the queued worker still owns its output before starting the bridge.
+    pub(crate) fn write_bridge(
+        &mut self,
+        write: impl FnOnce(&Path) -> Result<LiveOutput, String>,
+    ) -> Result<LiveOutput, String> {
+        self.staging.write_bridge(&self.destination, write)
     }
 
     /// Hashes a staged file and adds it to the ones to publish. Meant for the
@@ -642,8 +722,7 @@ impl StagedOutput {
             .file_name()
             .and_then(|name| name.to_str())
             .ok_or_else(|| format!("bad artifact path {}", staged.display()))?;
-        let metadata = regular_metadata(&staged)?
-            .ok_or_else(|| format!("missing artifact {}", staged.display()))?;
+        let metadata = self.staging.remember_file(&self.destination, &staged)?;
         let (bytes, sha256) = file_digest(&staged, job)?;
         let path = format!("{}/{file_name}", self.destination.dir);
         let record = ArtifactRecord::new(uri, &path, &sha256, bytes)?;
@@ -684,6 +763,8 @@ impl StagedOutput {
     /// An absent target can be rebuilt. A present one must match the open
     /// project's current index, including the bytes actually on disk.
     fn check_targets(&mut self, index: &ArtifactIndex) -> Result<(), String> {
+        self.staging
+            .remember_dir(&self.destination, &self.destination.path())?;
         for file in &mut self.files {
             let record = &file.record;
             let path = self.destination.root.join(record.path());
@@ -711,7 +792,10 @@ impl StagedOutput {
                     record.path()
                 ));
             }
-            file.previous = Some(meta);
+            file.previous = Some(Revision {
+                metadata: meta,
+                record: old.clone(),
+            });
         }
         Ok(())
     }
@@ -723,10 +807,12 @@ impl StagedOutput {
     /// immutable history and cannot identify every other saved copy.
     pub(crate) fn publish(&mut self, index: &mut ArtifactIndex) -> Result<(usize, bool), String> {
         let mut created = lock_created_dirs();
+        self.staging
+            .check_empty(&self.destination, &self.replaced_dir())?;
+        self.staging
+            .check_dir(&self.destination, &self.bridge_dir())?;
         self.destination
             .check_dirs(&self.destination.path(), Some(&mut created))?;
-        self.destination.check_dirs(&self.replaced_dir(), None)?;
-        self.destination.check_dirs(&self.bridge_dir(), None)?;
         let mut names = BTreeSet::new();
         let mut uris = BTreeSet::new();
         let mut candidate = index.clone();
@@ -737,7 +823,12 @@ impl StagedOutput {
                 return Err(format!("duplicate live artifact {}", record.path()));
             }
             regular_file(&self.destination.root.join(record.path()))?;
-            if !regular_metadata(&file.path)?.is_some_and(|meta| same_file(&file.staged, &meta)) {
+            self.staging.check_dir(
+                &self.destination,
+                file.path.parent().expect("artifact parent"),
+            )?;
+            if !regular_metadata(&file.path)?.is_some_and(|meta| same_revision(&file.staged, &meta))
+            {
                 return Err(format!("staged artifact changed: {}", file.path.display()));
             }
             if let Some(previous) = candidate.insert(record.clone())? {
@@ -755,9 +846,12 @@ impl StagedOutput {
         let count = files.len();
         self.published.reserve(count);
         for file in files {
-            self.destination.check_dirs(&self.bridge_dir(), None)?;
-            self.backup(&file.record, file.previous.as_ref())?
-                .install(file)?;
+            self.backup(&file.record, file.previous.as_ref())?;
+            self.published.last_mut().expect("just recorded").install(
+                file,
+                &self.destination,
+                &self.staging,
+            )?;
         }
         Ok(count)
     }
@@ -765,23 +859,24 @@ impl StagedOutput {
     fn backup(
         &mut self,
         record: &ArtifactRecord,
-        previous: Option<&fs::Metadata>,
-    ) -> Result<&mut FileChange, String> {
-        self.destination
-            .check_dirs(&self.destination.path(), None)?;
+        previous: Option<&Revision>,
+    ) -> Result<(), String> {
+        self.staging
+            .check_dir(&self.destination, &self.destination.path())?;
         let target = self.destination.root.join(record.path());
         let backup = match (previous, regular_metadata(&target)?) {
             (None, None) => None,
-            (Some(old), Some(now)) if same_file(old, &now) => {
-                self.destination.check_dirs(&self.replaced_dir(), None)?;
+            (Some(old), Some(now)) if same_revision(&old.metadata, &now) => {
+                self.staging
+                    .check_dir(&self.destination, &self.replaced_dir())?;
                 let held = self
                     .replaced_dir()
                     .join(target.file_name().expect("artifact name"));
                 if regular_file(&held)? {
                     return Err(format!("backup path occupied: {}", held.display()));
                 }
-                fs::rename(&target, &held).map_err(|e| io_error(&target, &e))?;
-                Some(held)
+                let revision = old.clone().move_to(&target, &held)?;
+                Some((held, revision))
             }
             _ => {
                 return Err(format!(
@@ -795,18 +890,9 @@ impl StagedOutput {
             backup,
             installed: None,
         });
-        let change = self.published.last_mut().expect("just recorded");
-        // A racing replacement caught by the move is still journalled. Abort
-        // and restore it instead of installing over somebody else's contents.
-        if let (Some(old), Some(held)) = (previous, &change.backup)
-            && !regular_metadata(held)?.is_some_and(|meta| same_file(old, &meta))
-        {
-            return Err(format!(
-                "live artifact changed during backup: {}",
-                change.target.display()
-            ));
-        }
-        Ok(change)
+        // The move has already happened. Install checks the new path after
+        // this journal entry so every failure passes through recovery.
+        Ok(())
     }
 
     /// Roll back before returning a publication or project-index error so the
@@ -823,11 +909,11 @@ impl StagedOutput {
     fn rollback(&mut self) -> Vec<String> {
         let mut errors = Vec::new();
         for change in self.published.drain(..).rev() {
-            if let Err(error) = change.undo(&self.destination) {
+            if let Err(error) = change.undo(&self.destination, &self.staging) {
                 let target = change.target.display();
                 errors.push(match change.backup {
-                    Some(backup) => format!(
-                        "failed to restore {target}: {error}; recovery backup: {}",
+                    Some((backup, _)) => format!(
+                        "failed to restore {target}: {error}; verify recovery backup at {}",
                         backup.display()
                     ),
                     None => format!("failed to undo publication of {target}: {error}"),
@@ -842,18 +928,35 @@ impl StagedOutput {
     pub(crate) fn keep(mut self) -> Option<String> {
         self.kept = true;
         let _created = lock_created_dirs();
-        self.destination
-            .check_dirs(&self.staging, None)
-            .and_then(|()| {
-                fs::remove_dir_all(&self.staging).map_err(|e| io_error(&self.staging, &e))
-            })
-            .err()
-            .map(|e| {
-                format!(
-                    "Published, but could not clean {}: {e}",
-                    self.staging.display()
-                )
-            })
+        self.clear_published().err().map(|e| {
+            format!(
+                "Published, but could not clean {}: {e}",
+                self.staging.root.display()
+            )
+        })
+    }
+
+    fn clear_published(&self) -> Result<(), String> {
+        let replaced = self.replaced_dir();
+        let dest = self.destination.path();
+        self.staging.check_dir(&self.destination, &replaced)?;
+        self.staging
+            .check_dir(&self.destination, &self.bridge_dir())?;
+        self.staging.check_dir(&self.destination, &dest)?;
+        for change in &self.published {
+            if let Some((backup, revision)) = &change.backup {
+                self.staging.check_dir(&self.destination, &replaced)?;
+                self.staging.check_dir(&self.destination, &dest)?;
+                if let Some(installed) = &change.installed {
+                    installed.check(&change.target)?;
+                } else {
+                    return Err(format!("incomplete install: {}", change.target.display()));
+                }
+                revision.check(backup)?;
+                fs::remove_file(backup).map_err(|e| io_error(backup, &e))?;
+            }
+        }
+        self.staging.clear(&self.destination)
     }
 }
 
@@ -866,12 +969,18 @@ impl Drop for StagedOutput {
                 use std::io::Write;
                 let _ = writeln!(std::io::stderr(), "live rollback: {detail}");
             }
-            self.destination.clear_uncommitted(&self.staging);
+            let _ = self.staging.clear(&self.destination);
         }
         for dir in self.destination.folders() {
-            if self.kept {
+            let Some(identity) = created.get(&dir) else {
+                continue;
+            };
+            if self.kept
+                || self.destination.check_dirs(&dir, None).is_err()
+                || !fs::symlink_metadata(&dir).is_ok_and(|meta| same_object(identity, &meta))
+            {
                 created.remove(&dir);
-            } else if created.contains(&dir) {
+            } else {
                 // Fails, as it should, on a folder that something else now uses.
                 match fs::remove_dir(&dir) {
                     Err(e) if e.kind() != ErrorKind::NotFound => {}
@@ -1013,6 +1122,17 @@ mod restore_tests {
                     .add_file(&format!("game://{name}"), staged, None)
                     .unwrap();
             }
+            output
+        }
+
+        fn published(&self) -> StagedOutput {
+            let mut output = self.stage();
+            let dest = output.destination.path();
+            fs::create_dir_all(&dest).unwrap();
+            fs::write(dest.join("first"), b"old first").unwrap();
+            fs::write(dest.join("third"), b"old third").unwrap();
+            let mut prior = self.previous_index(&output);
+            output.publish(&mut prior).unwrap();
             output
         }
     }
@@ -1198,23 +1318,190 @@ mod restore_tests {
         let dest = output.destination.clone();
         let target = dest.path().join("first");
         let backup = output.replaced_dir().join("first");
-        let staging = output.staging().to_owned();
+        let staging = output.staging.clone();
         fs::create_dir_all(dest.path()).unwrap();
         fs::write(&target, b"original").unwrap();
 
         let prior = project.previous_index(&output);
         output.check_targets(&prior).unwrap();
         let file = output.files.remove(0);
-        let change = output.backup(&file.record, file.previous.as_ref()).unwrap();
+        output.backup(&file.record, file.previous.as_ref()).unwrap();
         fs::write(&target, b"new occupant").unwrap();
-        let cause = change.install(file).unwrap_err();
+        let cause = output
+            .published
+            .last_mut()
+            .unwrap()
+            .install(file, &dest, &output.staging)
+            .unwrap_err();
         let error = output.rollback_error(cause.clone());
         assert!(error.starts_with(&cause), "{error}");
         assert_names_path(&error, &backup);
         assert_names_path(&error, &target);
-        dest.clear_abandoned(&staging);
+        // Even a second cleanup with the original ownership evidence must
+        // leave the blocked backup available for recovery.
+        assert!(staging.clear(&dest).is_err());
         assert_eq!(fs::read(&target).unwrap(), b"new occupant");
         assert_eq!(fs::read(&backup).unwrap(), b"original");
+    }
+
+    #[test]
+    fn swapping_the_destination_between_backup_and_install_stops_the_move() {
+        let project = Project::new();
+        let mut output = project.stage();
+        let dest = output.destination.path();
+        fs::create_dir_all(&dest).unwrap();
+        fs::write(dest.join("first"), b"old first").unwrap();
+        let prior = project.previous_index(&output);
+        output.check_targets(&prior).unwrap();
+        let file = output.files.remove(0);
+        output.backup(&file.record, file.previous.as_ref()).unwrap();
+        let backup = output.replaced_dir().join("first");
+        fs::rename(&dest, project.0.join("original")).unwrap();
+        fs::create_dir(&dest).unwrap();
+
+        let cause = output
+            .published
+            .last_mut()
+            .unwrap()
+            .install(file, &output.destination, &output.staging)
+            .unwrap_err();
+        assert_names_path(&cause, &dest);
+        let error = output.rollback_error(cause);
+        assert_names_path(&error, &backup);
+        assert_eq!(fs::read(backup).unwrap(), b"old first");
+        assert_eq!(fs::read_dir(&dest).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn a_replaced_backup_directory_is_neither_restored_nor_cleaned_on_commit() {
+        for commit in [false, true] {
+            let project = Project::new();
+            let output = project.published();
+            let dest = output.destination.path();
+            let replaced = output.replaced_dir();
+            let moved = project.0.join("saved");
+            fs::rename(&replaced, &moved).unwrap();
+            fs::create_dir(&replaced).unwrap();
+            let impostor = replaced.join("first");
+            fs::write(&impostor, b"somebody else's file").unwrap();
+
+            if commit {
+                let warning = output.keep().expect("blocked cleanup");
+                assert_names_path(&warning, &replaced);
+            } else {
+                let error = output.rollback_error("index failure".into());
+                assert_names_path(&error, &dest.join("first"));
+                assert_names_path(&error, &impostor);
+                assert!(!dest.join("second").exists());
+            }
+            assert_eq!(fs::read(&impostor).unwrap(), b"somebody else's file");
+            assert_eq!(fs::read(moved.join("first")).unwrap(), b"old first");
+            assert_eq!(fs::read(dest.join("first")).unwrap(), b"new first");
+        }
+    }
+
+    #[test]
+    fn a_changed_backup_cannot_overwrite_an_install_or_block_unrelated_recovery() {
+        let project = Project::new();
+        let output = project.published();
+        let dest = output.destination.path();
+        let held = output.replaced_dir().join("first");
+        let modified = fs::metadata(&held).unwrap().modified().unwrap();
+        fs::write(&held, b"bad first").unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&held)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
+
+        let error = output.rollback_error("index failure".into());
+        assert_names_path(&error, &dest.join("first"));
+        assert_names_path(&error, &held);
+        assert_eq!(fs::read(held).unwrap(), b"bad first");
+        assert_eq!(fs::read(dest.join("first")).unwrap(), b"new first");
+        assert!(!dest.join("second").exists());
+        assert_eq!(fs::read(dest.join("third")).unwrap(), b"old third");
+    }
+
+    #[test]
+    fn rollback_does_not_overwrite_a_replacement_destination_with_identical_files() {
+        let project = Project::new();
+        let output = project.published();
+        let dest = output.destination.path();
+        let held = output.replaced_dir().join("first");
+        let moved = project.0.join("published");
+        fs::rename(&dest, &moved).unwrap();
+        fs::create_dir(&dest).unwrap();
+        for name in ["first", "second", "third"] {
+            fs::copy(moved.join(name), dest.join(name)).unwrap();
+        }
+        let error = output.rollback_error("index failure".into());
+        assert_names_path(&error, &held);
+        assert_eq!(fs::read(held).unwrap(), b"old first");
+        for name in ["first", "second", "third"] {
+            assert_eq!(
+                fs::read(dest.join(name)).unwrap(),
+                fs::read(moved.join(name)).unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn keep_removes_only_journalled_backups_and_preserves_unexpected_entries() {
+        let project = Project::new();
+        let output = project.published();
+        let root = output.staging().to_owned();
+        let backup = output.replaced_dir().join("first");
+        for folder in [&root, &output.bridge_dir(), &output.replaced_dir()] {
+            fs::write(folder.join("notes"), b"preserve").unwrap();
+        }
+        let warning = output.keep().expect("retained extra files");
+        assert_names_path(&warning, &root);
+        assert!(!backup.exists());
+        for path in ["notes", "bridge/notes", "replaced/notes"] {
+            assert_eq!(fs::read(root.join(path)).unwrap(), b"preserve");
+        }
+    }
+
+    #[test]
+    fn a_replaced_backup_file_survives_commit_cleanup() {
+        let project = Project::new();
+        let output = project.published();
+        let backup = output.replaced_dir().join("first");
+        let saved = project.0.join("saved");
+        fs::rename(&backup, &saved).unwrap();
+        fs::write(&backup, b"foreign").unwrap();
+        let warning = output.keep().expect("blocked cleanup");
+        assert_names_path(&warning, &backup);
+        assert_eq!(fs::read(&backup).unwrap(), b"foreign");
+        assert_eq!(fs::read(&saved).unwrap(), b"old first");
+    }
+
+    #[test]
+    fn a_nested_bridge_folder_cannot_be_replaced_around_the_same_staged_file() {
+        let project = Project::new();
+        let mut output = project.stage();
+        let nested = output.bridge_dir().join("bundle");
+        fs::create_dir(&nested).unwrap();
+        let file = nested.join("manifest");
+        fs::write(&file, b"manifest").unwrap();
+        output
+            .add_file("game://manifest", file.clone(), None)
+            .unwrap();
+        let moved = project.0.join("moved");
+        fs::rename(&nested, &moved).unwrap();
+        fs::create_dir(&nested).unwrap();
+        fs::rename(moved.join("manifest"), &file).unwrap();
+        fs::write(nested.join("foreign"), b"unrelated").unwrap();
+
+        let mut index = ArtifactIndex::new();
+        let error = output.publish(&mut index).unwrap_err();
+        assert_names_path(&error, &nested);
+        assert!(index.is_empty());
+        drop(output);
+        assert_eq!(fs::read(file).unwrap(), b"manifest");
+        assert_eq!(fs::read(nested.join("foreign")).unwrap(), b"unrelated");
     }
 
     #[cfg(unix)]
@@ -1277,6 +1564,25 @@ mod job_tests {
     }
 
     #[test]
+    fn a_failed_writer_cannot_clean_a_replacement_bridge() {
+        let folder = Folder::new();
+        let (_, mut output) = folder.terrain();
+        let bridge = output.bridge_dir();
+        let saved = folder.0.join("saved");
+        let result = output.write_bridge(|dir| {
+            fs::write(dir.join("partial"), b"started").unwrap();
+            fs::rename(dir, &saved).unwrap();
+            fs::create_dir(dir).unwrap();
+            fs::write(dir.join("notes"), b"preserve").unwrap();
+            Err("write interrupted".into())
+        });
+        assert_eq!(result.err().as_deref(), Some("write interrupted"));
+        drop(output);
+        assert_eq!(fs::read(saved.join("partial")).unwrap(), b"started");
+        assert_eq!(fs::read(bridge.join("notes")).unwrap(), b"preserve");
+    }
+
+    #[test]
     fn a_cancelled_context_stops_the_prepared_bridge_before_it_writes() {
         let folder = Folder::new();
         let (bridge, output) = folder.terrain();
@@ -1320,7 +1626,7 @@ mod job_tests {
         let (resume, wait) = mpsc::channel();
         let (observed, evidence) = mpsc::channel();
         let job = BridgeJob::spawn_with_context(&mut pool, "terrain", move |ctx, db| {
-            let live = bridge(ctx, &output.bridge_dir(), db)?;
+            let live = output.write_bridge(|dir| bridge(ctx, dir, db))?;
             let (uri, path) = &live.files[0];
             let mut input = DigestInput {
                 file: fs::File::open(path).unwrap(),
