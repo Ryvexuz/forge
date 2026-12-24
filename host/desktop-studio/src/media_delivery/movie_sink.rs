@@ -10,8 +10,11 @@
 //! Every intermediate file is a hidden sibling of the deliverable ending in
 //! [`MOVIE_STAGING_SUFFIX`], reserved with `create_new` and pinned by an open
 //! handle alongside the parent directory's identity so concurrent sinks never
-//! share one and substituted paths are never read, overwritten, published or
-//! removed. FFmpeg receives owned file handles (`fd:` / `pipe:0`) without `-y`.
+//! share one and substituted paths are never overwritten, published or removed.
+//! FFmpeg writes only through owned file handles (`fd:`) and reads the PCM
+//! spool through one (`pipe:0`), without `-y`. The mux pass has a single stdin,
+//! so it reopens the encoded video by path: a path substituted at that moment
+//! can be read, and the revision check after the mux then refuses to publish.
 //! The deliverable appears only through one atomic rename at the end of
 //! [`MovieSink::finish`]. [`MovieSink::abort`], dropping an unfinished sink or
 //! any error closes ffmpeg's stdin, kills and reaps the child, and removes only
@@ -43,6 +46,12 @@ const MAX_SAMPLE_RATE: u32 = 192_000;
 const MAX_WIDTH: u32 = 4096;
 const MAX_HEIGHT: u32 = 2304;
 const STAGING_ATTEMPTS: u64 = 64;
+/// Space reserved for the movie index: a fixed part plus this much per video or
+/// audio packet. The per-packet MP4/MOV sample tables need under 48 bytes.
+const MOOV_BASE_BYTES: u64 = 64 * 1024;
+const MOOV_BYTES_PER_PACKET: u64 = 64;
+/// Fewest samples in an audio packet: PCM at the lowest rate (AAC uses 1024).
+const MIN_AUDIO_PACKET_SAMPLES: u64 = 512;
 /// Bytes of ffmpeg diagnostics kept for error messages.
 const STDERR_TAIL: usize = 8 * 1024;
 
@@ -223,7 +232,7 @@ pub struct MovieSink {
     ffmpeg: PathBuf,
     output: PathBuf,
     /// Pinned identity of the output directory captured before staging.
-    parent: Option<DirectoryIdentity>,
+    parent: DirectoryIdentity,
     /// Encoded video of the first pass. The final staged file when video-only.
     video_stage: Option<StagedFile>,
     /// PCM16 spool, when the movie has audio.
@@ -286,7 +295,7 @@ impl MovieSink {
             config,
             ffmpeg: ffmpeg.to_path_buf(),
             output,
-            parent: Some(parent_identity),
+            parent: parent_identity,
             video_stage: None,
             audio_stage: None,
             mux_stage: None,
@@ -317,15 +326,8 @@ impl MovieSink {
         Ok(sink)
     }
 
-    fn check_parent(&self) -> Result<(), MovieSinkError> {
-        self.parent
-            .as_ref()
-            .ok_or_else(|| MovieSinkError::Io("missing output directory identity".into()))?
-            .check()
-    }
-
     fn spawn_encoder(&mut self) -> Result<(), MovieSinkError> {
-        self.check_parent()?;
+        self.parent.check()?;
         let video_stage = self
             .video_stage
             .as_ref()
@@ -579,11 +581,18 @@ impl MovieSink {
             )));
         }
         self.close_encoder()?;
-        self.check_parent()?;
+        self.parent.check()?;
         let video_stage = self
             .video_stage
             .as_ref()
             .ok_or_else(|| MovieSinkError::Io("missing video staging file".into()))?;
+        // Flush before capturing: Windows may report a stale size and write
+        // time for data ffmpeg wrote until the handle is flushed. This is also
+        // the durability sync of a video-only movie.
+        video_stage
+            .file
+            .sync_all()
+            .map_err(|e| MovieSinkError::Io(format!("sync staged video: {e}")))?;
         let video_rev = video_stage.check_owned("video", None)?;
 
         let (bytes, staged_path, published_mux) =
@@ -603,24 +612,18 @@ impl MovieSink {
                 }
                 mux_stage.check_owned("mux", None)?;
                 self.mux(video_stage, audio_stage, mux_stage, rate)?;
-                self.check_parent()?;
+                self.parent.check()?;
                 video_stage.check_owned("video", Some(&video_rev))?;
                 audio_stage.check_owned("audio", Some(&audio_rev))?;
-                let mux_rev = mux_stage.check_owned("mux", None)?;
                 mux_stage
                     .file
                     .sync_all()
                     .map_err(|e| MovieSinkError::Io(format!("sync staged movie: {e}")))?;
-                let mux_rev = mux_stage.check_owned("mux", Some(&mux_rev))?;
-                self.check_parent()?;
+                let mux_rev = mux_stage.check_owned("mux", None)?;
+                self.parent.check()?;
                 (mux_rev.len, mux_stage.path.clone(), true)
             } else {
-                video_stage
-                    .file
-                    .sync_all()
-                    .map_err(|e| MovieSinkError::Io(format!("sync staged movie: {e}")))?;
-                let video_rev = video_stage.check_owned("video", Some(&video_rev))?;
-                self.check_parent()?;
+                self.parent.check()?;
                 (video_rev.len, video_stage.path.clone(), false)
             };
 
@@ -648,10 +651,14 @@ impl MovieSink {
 
     /// Copy the encoded H.264 stream and encode the spooled PCM into `mux_stage`.
     ///
-    /// Both the PCM spool (`pipe:0`) and the muxed output (`fd:`) are passed as
-    /// owned handles without `-y`. `-movflags +faststart` is omitted because
-    /// ffmpeg's second pass reopens its output URL with `AVIO_FLAG_READ`, which
-    /// is incompatible with `fd:`.
+    /// The PCM spool (`pipe:0`) and the muxed output (`fd:`) are passed as owned
+    /// handles without `-y`; the video input is opened by path.
+    ///
+    /// The index goes in front of the media through `-moov_size`, which ffmpeg
+    /// fills by seeking within its open output. `-movflags +faststart` must not
+    /// be used here: it reopens the output URL for reading, and reopening `fd:`
+    /// reads stdin, which silently corrupts the movie with a zero exit status.
+    /// The cost is unused reserved space left in the file as a `free` box.
     fn mux(
         &self,
         video_stage: &StagedFile,
@@ -693,7 +700,15 @@ impl MovieSink {
             }
             MovieAudioCodec::Pcm16 => cmd.args(["-c:a", "pcm_s16le"]),
         };
+        let audio_packets = self.audio_samples / MIN_AUDIO_PACKET_SAMPLES + 1;
+        let moov_size = self
+            .frames
+            .saturating_add(audio_packets)
+            .saturating_mul(MOOV_BYTES_PER_PACKET)
+            .saturating_add(MOOV_BASE_BYTES)
+            .min(i32::MAX as u64);
         let mut child = cmd
+            .args(["-moov_size", &moov_size.to_string()])
             .args(["-f", codec.container(), "fd:"])
             .stdin(audio_in)
             .stdout(mux_out)
@@ -715,7 +730,7 @@ impl MovieSink {
     }
 
     fn remove_all_owned(&mut self) {
-        if self.check_parent().is_ok() {
+        if self.parent.check().is_ok() {
             for stage in [
                 self.video_stage.as_ref(),
                 self.audio_stage.as_ref(),
