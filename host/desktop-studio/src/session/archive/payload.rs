@@ -57,15 +57,30 @@ fn tiles(
     mut convert: impl FnMut(&str, usize) -> Result<String, String>,
 ) -> Result<String, String> {
     let mut result = String::new();
+    let (mut pixels, mut masks) = (0, 0);
     for line in text.split_inclusive('\n') {
-        let limit = if line.starts_with("tile=") {
-            image_doc::MAX_COMPRESSED_RGBA_TILE_BYTES
+        let (limit, count, most) = if line.starts_with("tile=") {
+            (
+                image_doc::MAX_COMPRESSED_RGBA_TILE_BYTES,
+                &mut pixels,
+                image_doc::MAX_TOTAL_PIXEL_TILES,
+            )
         } else if line.starts_with("mtile=") {
-            image_doc::MAX_COMPRESSED_MASK_TILE_BYTES
+            (
+                image_doc::MAX_COMPRESSED_MASK_TILE_BYTES,
+                &mut masks,
+                image_doc::MAX_TOTAL_MASK_TILES,
+            )
         } else {
             result.push_str(line);
             continue;
         };
+        // The document parser has the same limit, but it only runs once every
+        // tile is in memory, and many lines can name one stored tile.
+        *count += 1;
+        if *count > most {
+            return Err("too many image tiles".into());
+        }
         let (header, payload) = line
             .strip_suffix('\n')
             .and_then(|s| s.split_once(' '))
@@ -96,4 +111,26 @@ fn song(
     out.push('"');
     out.push_str(rest);
     Ok(Some(out))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn repeated_tiles_stop_at_the_document_limit_before_they_are_read() {
+        for (line, most) in [
+            ("tile=0,0 x\n", image_doc::MAX_TOTAL_PIXEL_TILES),
+            ("mtile=0,0 x\n", image_doc::MAX_TOTAL_MASK_TILES),
+        ] {
+            let mut reads = 0;
+            let mut convert = |_: &str, _| {
+                reads += 1;
+                Ok(String::from("y"))
+            };
+            assert!(tiles(&line.repeat(most), &mut convert).is_ok());
+            assert!(tiles(&line.repeat(most + 1), &mut convert).is_err());
+            assert_eq!(reads, 2 * most);
+        }
+    }
 }

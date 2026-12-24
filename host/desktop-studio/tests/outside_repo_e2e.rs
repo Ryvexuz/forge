@@ -6,6 +6,8 @@
 //! The child processes do not inherit Cargo's or Broadsword's environment variables (or
 //! Cargo's `LD_LIBRARY_PATH`), so they cannot find the source tree through them.
 
+mod workspace_bin;
+
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::Write;
@@ -208,28 +210,9 @@ fn script_saves_reloads_and_exports_deliverables() {
     }
 }
 
-/// Builds `broadsword-game` beside `broadsword-studio`, where packaging looks for it.
-/// This is test setup, so it runs in the workspace with Cargo's environment intact.
-fn build_game_beside_studio() {
-    let profile_dir = Path::new(STUDIO_BIN).parent().expect("binary directory");
-    let target_dir = profile_dir.parent().expect("target directory");
-    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
-    let mut build = Command::new(cargo);
-    build
-        .current_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."))
-        .args(["build", "--locked", "--offline"])
-        .args(["-p", "game-runtime", "--bin", "broadsword-game"])
-        .env("CARGO_TARGET_DIR", target_dir);
-    if profile_dir.file_name().is_some_and(|n| n == "release") {
-        build.arg("--release");
-    }
-    let output = build.output().expect("spawn cargo build");
-    assert_ok(&output, "cargo build broadsword-game");
-}
-
 #[test]
 fn portable_game_package_runs_after_being_moved() {
-    build_game_beside_studio();
+    workspace_bin::build("game-runtime", "broadsword-game");
     let scratch = Scratch::new("package");
     let root = scratch.path();
     let project = author_project(root);
@@ -247,17 +230,9 @@ fn portable_game_package_runs_after_being_moved() {
     fs::rename(&packaged, &moved).expect("move package");
     verify_portable_game_package(&moved).expect("moved package verifies");
 
-    // The launcher is started from outside the package. The Windows launcher forwards no
-    // arguments, so there the packaged executable is run headlessly itself.
-    let mut game = if cfg!(windows) {
-        let mut game = outside_command(moved.join(GAME_EXE_PACKAGE_NAME), root);
-        game.arg("--manifest")
-            .arg(moved.join("export_manifest.json"));
-        game
-    } else {
-        outside_command(moved.join(LAUNCHER_SCRIPT_NAME), root)
-    };
-    let output = game
+    // The launcher is started from outside the package. It opens the game unless asked
+    // for a number of check frames.
+    let output = outside_command(moved.join(LAUNCHER_SCRIPT_NAME), root)
         .args(["--smoke-frames", "8"])
         .output()
         .expect("launch packaged game");

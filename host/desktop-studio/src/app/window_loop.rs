@@ -457,10 +457,8 @@ impl DesktopStudioApp {
         }
         match result {
             Some((copy, warning)) => {
-                let mut message = format!(
-                    "{error}. Open the recovery copy with --session \"{}\"",
-                    copy.display()
-                );
+                let mut message =
+                    format!("{error}. {}", crate::session::recovery::open_copy(&copy));
                 if let Some(notice) = warning {
                     message.push_str(". ");
                     message.push_str(&notice);

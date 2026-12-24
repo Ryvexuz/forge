@@ -1304,7 +1304,7 @@ impl LatencyCsvLogger {
 
 pub use game_inventory::{
     EXPORT_MANIFEST_SCHEMA_VERSION, GAME_EXE_PACKAGE_NAME, GAME_PKG_HEADER, LAUNCHER_SCRIPT_NAME,
-    STUDIO_EXE_NAME, verify_portable_game_package,
+    PACKAGED_SDL3, PACKAGED_SDL3_LICENSE, STUDIO_EXE_NAME, verify_portable_game_package,
 };
 
 pub fn fnv1a64(bytes: &[u8]) -> u64 {

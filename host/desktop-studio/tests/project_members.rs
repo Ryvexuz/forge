@@ -388,6 +388,14 @@ fn a_stale_desktop_save_cannot_replace_a_newer_project() {
     assert_eq!(fs::read(&project).unwrap(), root);
     assert_docs(&second, NOTES, "my stale plan");
 
+    // Closing the stale editor saves a recovery copy, which reads the same
+    // assets folder. The message has to say so.
+    let mut recovery = desktop_studio::session::recovery::Recovery::new(&project);
+    let message = recovery.finish(&second).unwrap_err();
+    assert!(message.contains("Keep the assets folder"), "{message}");
+    let copy = StudioSessionData::load_from_path(recovery.path().unwrap()).unwrap();
+    assert_eq!(copy.studio_doc("lab_plan"), Some("my stale plan"));
+
     let mut cold = App::new_cpu_preview();
     cold.open_project(&project).unwrap();
     assert_docs(&cold, "their note", PLAN);

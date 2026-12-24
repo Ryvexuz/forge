@@ -14,11 +14,29 @@ The two-dimensional MAC solver lives in `domains/sim/cfd`. Its validation case u
 
 ## Evidence and limits
 
-The sample set comes from the existing 13 u and 10 v points attributed to Ghia, Ghia and Shin (1982) in `tests/cfd.rs`, Forge revision `e3310db9624b66af8421f014f852469b580686b1`, Git blob `7199f108ab8266358f9927d5862df6049dd127be`. This is the repository subset. No new paper data were imported. Independent verification against the paper and permission for redistribution remain open. The original 32 × 32 test retains its own arrays, fixed 2,500 steps and final-divergence check for historical comparison.
+The sample set comes from the existing 13 u and 10 v points attributed to Ghia, Ghia and Shin (1982) in `tests/cfd.rs`, Forge revision `e3310db9624b66af8421f014f852469b580686b1`, Git blob `7199f108ab8266358f9927d5862df6049dd127be`. This is the repository subset. Permission for redistribution remains open. The full tables described below agree with this subset. The original 32 × 32 test retains its own arrays, fixed 2,500 steps and final-divergence check for historical comparison.
 
 `cargo run --offline --locked --release -p cfd --example cfd_check` from Forge prints all predicted samples. Successful checks write `node320-cfd/cavity_report.txt` under the configured scratch directory. Use the current exit code and output to distinguish a successful run from a prior report on disk. Simulation Studio exercises the 32 × 32 case and its fault injection uses the wrong lid speed.
 
 The channel test checks a parabolic reference at discrete nodes. The k-epsilon test checks positivity and the algebraic eddy-viscosity relation. These two tests do not qualify turbulent cavity flow.
+
+## Full published tables
+
+`cfd::ghia` holds all 17 rows of Table I (u on x = 0.5) at Reynolds numbers 100, 400 and 1000, and all 17 rows of Table II (v on y = 0.5) at 100 and 1000.
+
+* The u columns were checked on 2026-12-24 against [a transcription of Table I](https://gist.github.com/ivan-pi/3e9326d18a366ffe6a8e5bfda6353219). Both quantities at 100 and 1000 were checked against Tables 1 to 4 of [a separate cavity study](https://www.k-dense.ai/examples/session_20260712_022750_60e19a117e08/writing_outputs/final/cavity_report.pdf) that reprints them. We have not read the paper itself. The Table II column at 400 is left out because we found no second copy to check it against.
+* `compare_with_ghia` runs `TurbulentFlow` without a turbulence model from rest to a steady state, and fails if the flow never settles. `TurbulentFlow::with_upwind` sets the share of upwind dissipation. The comparison uses 0, which is second order. The default 0.2 adds viscosity of up to 0.1 |u| dx. At Reynolds number 1000 on 128 cells that can rival the fluid's own viscosity.
+* `tests/ghia.rs` checks all 34 values at Reynolds number 100, convergence under refinement, the cost of the default dissipation at 400, and that another speed's column does not match. `cargo run --release -p cfd --example ghia_check` runs all three speeds on 128 cells and prints the errors.
+
+Measured on 2026-12-24 with 128 x 128 cells and no added dissipation. The lid speed is 1.
+
+| Reynolds number | u, largest error | u, RMS | v, largest error | v, RMS |
+| --- | --- | --- | --- | --- |
+| 100 | 0.0049 | 0.0023 | 0.0091 | 0.0046 |
+| 400 | 0.0020 | 0.0010 | no checked column | |
+| 1000 | 0.0030 | 0.0018 | 0.0124 | 0.0058 |
+
+Errors at Reynolds number 100 stop shrinking below 32 cells. The study cited above finds the same gap on its own 128 grid (0.0043 in u, 0.0084 in v), so what remains there is probably the published table's own error. At Reynolds number 1000 on 64 cells the default dissipation raises the RMS error in u from 0.011 to 0.026.
 
 ## Coupled eddy-viscosity solver (GAP2-08)
 

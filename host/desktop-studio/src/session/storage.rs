@@ -47,6 +47,19 @@ pub(crate) fn same_object(left: &Metadata, right: &Metadata) -> bool {
     }
 }
 
+/// Flush a newly published name, so that a power loss cannot undo a save that
+/// was already reported. The file is in place by now, and some file systems
+/// cannot flush a folder, so a failure is reported without failing the save.
+pub(super) fn sync_folder(folder: &Path) {
+    // Windows cannot flush a folder through a read-only handle.
+    #[cfg(unix)]
+    if let Err(e) = File::open(folder).and_then(|folder| folder.sync_all()) {
+        eprintln!("could not flush folder {}: {e}", folder.display());
+    }
+    #[cfg(not(unix))]
+    let _ = folder;
+}
+
 fn regular_file(path: &Path) -> io::Result<Option<Metadata>> {
     match path.symlink_metadata() {
         Ok(meta) if meta.is_file() && !is_link(&meta) => Ok(Some(meta)),
@@ -283,7 +296,9 @@ impl ProjectPath {
         // slot) is supported on volumes without hard links. Only create-only
         // requests require a no-clobber operation after the final check.
         if !matches!(guard, Target::Create) {
-            return fs::rename(temp, &self.path);
+            fs::rename(temp, &self.path)?;
+            self.sync_folder();
+            return Ok(());
         }
         // Do not fall back to a truncating copy or expose a partially filled
         // project when the destination filesystem cannot publish exclusively.
@@ -295,7 +310,15 @@ impl ProjectPath {
                     "cannot create project exclusively (hard link failed: {e}). Choose a folder that supports hard links"
                 ))
             }
-        })
+        })?;
+        self.sync_folder();
+        Ok(())
+    }
+
+    fn sync_folder(&self) {
+        if let Some(parent) = self.path.parent() {
+            sync_folder(parent);
+        }
     }
 }
 

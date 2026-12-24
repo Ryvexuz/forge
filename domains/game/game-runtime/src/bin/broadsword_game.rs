@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use game_runtime::manifest::run_manifest_smoke_session;
+use game_runtime::manifest::{run_manifest_interactive, run_manifest_smoke_session};
 use game_runtime::play::gpu::RendererChoice;
 use game_runtime::play::{
     run_game_smoke_campaign, run_game_smoke_session_with_level, run_interactive_campaign,
@@ -17,6 +17,7 @@ fn main() -> ExitCode {
     let mut level_path: Option<PathBuf> = None;
     let mut manifest_path: Option<PathBuf> = None;
     let mut campaign = false;
+    let mut play = false;
     let mut corrupt_sim = false;
     let mut renderer = RendererChoice::Auto;
     let mut i = 0usize;
@@ -66,12 +67,15 @@ fn main() -> ExitCode {
             "--campaign" => {
                 campaign = true;
             }
+            "--play" => {
+                play = true;
+            }
             "--corrupt-sim" => {
                 corrupt_sim = true;
             }
             "--help" | "-h" => {
                 println!(
-                    "Usage: broadsword-game [--campaign] [--level <path.bslevel>] [--manifest <export_manifest.json>] [--smoke-frames <n>] [--corrupt-sim] [--renderer auto|gpu|cpu]\n  Default (no args): opens interactive 3-stage 1280x720 desktop campaign.\n  --renderer picks who draws the window: auto uses the GPU and falls back to the CPU, gpu fails without one."
+                    "Usage: broadsword-game [--campaign] [--level <path.bslevel>] [--manifest <export_manifest.json> [--play]] [--smoke-frames <n>] [--corrupt-sim] [--renderer auto|gpu|cpu]\n  Default (no args): opens interactive 3-stage 1280x720 desktop campaign.\n  --manifest checks an exported game and steps it for a few frames. Add --play to open it in a window. --smoke-frames always runs the check.\n  --renderer picks who draws the window: auto uses the GPU and falls back to the CPU, gpu fails without one."
                 );
                 return ExitCode::SUCCESS;
             }
@@ -83,14 +87,27 @@ fn main() -> ExitCode {
         i += 1;
     }
 
-    if renderer == RendererChoice::Gpu && (manifest_path.is_some() || smoke_frames.is_some() || corrupt_sim) {
+    if play && manifest_path.is_none() {
+        eprintln!("broadsword_game: error: --play requires --manifest");
+        return ExitCode::from(1);
+    }
+    let checks_only = smoke_frames.is_some() || corrupt_sim || (manifest_path.is_some() && !play);
+    if renderer == RendererChoice::Gpu && checks_only {
         eprintln!(
             "broadsword_game: error: --renderer gpu draws a window. Smoke and manifest checks run on the CPU renderer"
         );
         return ExitCode::from(1);
     }
-
     if let Some(ref m_path) = manifest_path {
+        if play && smoke_frames.is_none() {
+            return match run_manifest_interactive(m_path, renderer) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(err) => {
+                    eprintln!("broadsword_game: cannot play {}: {err}", m_path.display());
+                    ExitCode::from(1)
+                }
+            };
+        }
         let frames = smoke_frames.unwrap_or(8);
         match run_manifest_smoke_session(m_path, frames) {
             Ok(rep) => {
