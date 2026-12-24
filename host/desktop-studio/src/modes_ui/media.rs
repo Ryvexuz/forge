@@ -1,6 +1,143 @@
 //! Audio sequencer and video timeline drawing.
 
 use super::*;
+use crate::DesktopStudioApp;
+use crate::daw_io::RecordState;
+use crate::daw_workspace::DawWorkspace;
+use crate::media_export::{DEFAULT_RATE, REEL_FRAMES};
+use crate::media_workspace::MediaWorkspaceConfig;
+
+/// Show only a single line of the basename. A file can contain a newline on
+/// Unix, which must not make the following line look like a second control.
+fn basename(path: &Path) -> String {
+    path.file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .replace(char::is_control, " ")
+}
+
+fn source_label(fb: &mut StudioFramebuffer, x: i32, y: i32, w: i32, text: &str, ink: u32) {
+    // The Studio Grid face is fixed-width. Leave room for the adjacent
+    // column even when a bound clip or song has a very long name.
+    let chars = w / fb.measure_text_w("M", 1).max(1);
+    if chars >= 3 {
+        fb.draw_text(x, y, 1, &truncate(text, chars as usize), ink);
+    }
+}
+
+impl DawWorkspace {
+    fn song_label(&self) -> String {
+        let name = self.path().map_or_else(|| "Untitled".into(), basename);
+        let title = if self.dirty() { "Edited song" } else { "Song" };
+        format!("{title}   {name}")
+    }
+
+    /// The full DAW presenter has its own input and transport readouts.
+    pub(crate) fn present_song_name(&self, fb: &mut StudioFramebuffer) {
+        source_label(fb, 32, 194, 276, &self.song_label(), rgb(235, 240, 247));
+    }
+}
+
+fn input_status(state: &RecordState) -> &'static str {
+    match state {
+        RecordState::Starting => "opening input",
+        RecordState::Recording { .. } => "active",
+        RecordState::Stopped { .. } => "stopped, take pending",
+        _ => state.label(),
+    }
+}
+
+impl DesktopStudioApp {
+    fn recording_and_song(&self) -> String {
+        let Some(daw) = self.daw_workspace() else {
+            return "Recording inactive   |   No song open".into();
+        };
+        let status = input_status(&daw.recording_state());
+        format!("Recording {status}   |   {}", daw.song_label())
+    }
+
+    fn timeline_sources(&self) -> (String, String) {
+        let media = &self.workspace.interactive.media;
+        // Follow the same split/undo bindings as delivery, without reopening
+        // files on every frame. Bound does not imply online or decodable.
+        let bound = self.media_import.bindings(&media.clips);
+        let selected = match media.clips.get(media.selected_clip_idx) {
+            None => "none".into(),
+            Some(clip) => match bound.get(&clip.id) {
+                Some(file) => format!("bound   {}", basename(&file.path)),
+                None => "generated".into(),
+            },
+        };
+        let fps = MediaWorkspaceConfig::LIVE.fps;
+        let movie = if bound.is_empty() {
+            "Generated"
+        } else {
+            "Bound"
+        };
+        (
+            format!("Palette   media_deliver   |   {movie} timeline movie at {fps} fps"),
+            format!(
+                "{}/{} bound   |   Selected   {selected}",
+                bound.len(),
+                media.clips.len()
+            ),
+        )
+    }
+
+    /// Use the generic orbit/sculpt hint area in the window, leaving the view
+    /// buttons, frame counter and underlying export compositor unchanged.
+    pub(crate) fn present_media_sources(&mut self) {
+        if self.playtest.is_some()
+            || !matches!(self.active_studio, StudioId::Media | StudioId::Audio)
+        {
+            return;
+        }
+        let legend = self.framebuffer.layout().bottom_legend;
+        let start = legend.x + 26;
+        let (_, _, _, first_button) =
+            crate::shell_context::view_hitboxes(self.framebuffer.layout())[0];
+        let end = first_button.x - 6;
+        let width = (end - start) / 2;
+        if width <= 0 || legend.h < 30 {
+            return;
+        }
+        let (left, right, detail) = if self.active_studio == StudioId::Media {
+            let rate = DEFAULT_RATE.num as f64 / DEFAULT_RATE.den as f64;
+            let seconds = REEL_FRAMES as f64 / rate;
+            let (delivery, timeline) = self.timeline_sources();
+            (
+                format!(
+                    "MP4/MP4 AS | Viewport reel + pattern | {seconds} s, {REEL_FRAMES} frames at {rate} fps"
+                ),
+                delivery,
+                timeline,
+            )
+        } else {
+            (
+                "Audio pattern   |   WAV to DB + MP4 reel".into(),
+                "DAW v2   |   Song master and stems".into(),
+                "REOPEN MIX   |   Offline mix".into(),
+            )
+        };
+        let song = self.recording_and_song();
+        let fb = &mut self.framebuffer;
+        let palette = fb.palette();
+        let accent = palette.resolve_accent(self.active_studio);
+        fb.fill_rect(
+            start - 2,
+            legend.y + 4,
+            end - start + 2,
+            legend.h - 16,
+            palette.bar_bg,
+        );
+        for (x, title, line) in [(start, left, song), (start + width, right, detail)] {
+            source_label(fb, x, legend.y + 6, width - 6, &title, accent);
+            if legend.h >= 48 {
+                source_label(fb, x, legend.y + 21, width - 6, &line, palette.legend_text);
+            }
+        }
+    }
+}
 
 pub(super) fn render_audio_panel(
     fb: &mut StudioFramebuffer,
@@ -309,4 +446,27 @@ pub(super) fn render_media_panel(
         &truncate(view.mode_status, 44),
         rgb(142, 222, 168),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_an_open_recording_is_marked_active() {
+        assert_eq!(input_status(&RecordState::Idle), "idle");
+        assert_eq!(input_status(&RecordState::Starting), "opening input");
+        assert_eq!(
+            input_status(&RecordState::Recording { frames: 0 }),
+            "active"
+        );
+        assert_eq!(
+            input_status(&RecordState::Stopped { frames: 1 }),
+            "stopped, take pending"
+        );
+        assert_eq!(
+            input_status(&RecordState::Failed("device unavailable".into())),
+            "failed"
+        );
+    }
 }

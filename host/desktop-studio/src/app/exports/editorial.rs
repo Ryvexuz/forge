@@ -1,10 +1,8 @@
 use std::path::Path;
 
 use crate::DesktopStudioApp;
+use crate::media_export::REEL_FRAMES;
 use crate::path_requests::{check_parent_folder, check_writable_target, write_bytes_atomic};
-
-/// Length of an MP4 export, the same reel as the Media panel's MP4 button.
-const MEDIA_MP4_FRAMES: usize = 30;
 
 impl DesktopStudioApp {
     /// Records the Media reel as an MP4.
@@ -16,7 +14,7 @@ impl DesktopStudioApp {
     ) -> Result<(), String> {
         let len = self.export_chosen_mp4(
             out_path,
-            MEDIA_MP4_FRAMES,
+            REEL_FRAMES,
             create_missing_parents,
             allow_overwrite,
         )?;

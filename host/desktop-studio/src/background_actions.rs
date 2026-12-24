@@ -39,6 +39,7 @@ use crate::bridge_jobs::{BridgeJob, BridgeJobContext, BridgeJobError};
 use crate::capability_pipeline::{self, FemPipelineResult};
 use crate::import_scene::PreparedMesh;
 use crate::jobs_panel::PublicationOutcome;
+use crate::media_export::REEL_FRAMES;
 use crate::modes_ui::resolve_scratch_file;
 use crate::studio_shell::StudioMode;
 use crate::studio_shell::interactive::SimStudioState;
@@ -692,9 +693,6 @@ fn read_mesh(
     })
 }
 
-/// Frames of the reel the Media panel's MP4 button exports.
-const BUTTON_MP4_FRAMES: usize = 30;
-
 /// The solver result of the Sim panel's beam.
 const BEAM_RESULT_URI: &str = "sim://fem/beam_solution.json";
 
@@ -963,9 +961,9 @@ impl DesktopStudioApp {
     pub(crate) fn export_mp4_from_ui(&mut self) -> Result<(), String> {
         let path = resolve_scratch_file("reel_master.mp4");
         if self.background_actions.background_buttons && self.can_export_mp4_in_background() {
-            return self.start_mp4_export(&path, BUTTON_MP4_FRAMES).map(drop);
+            return self.start_mp4_export(&path, REEL_FRAMES).map(drop);
         }
-        let bytes = self.export_media_mp4(&path, BUTTON_MP4_FRAMES)?;
+        let bytes = self.export_media_mp4(&path, REEL_FRAMES)?;
         self.mode_status = format!("MP4 exported ({bytes}B)");
         Ok(())
     }
