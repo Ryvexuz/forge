@@ -288,30 +288,30 @@ impl<T, E> SharedState<T, E> {
 
     /// Install a worker outcome and signal readiness once. A finish hook
     /// unwinding before claim invalidates only a still-pending ready result.
-    fn finish(&self, outcome: WorkerOutcome<T, E>, pool_cancelled: bool) -> bool {
+    fn finish(&self, outcome: WorkerOutcome<T, E>, pool: Option<&BackgroundJobContext>) -> bool {
         let mut discarded = None;
-        let (hook, cancelled) = {
+        let (hook, cancelled, replaced) = {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             if inner.claimed {
                 return self.is_cancelled();
             }
-            if inner.outcome.is_some() {
-                if matches!(inner.outcome, Some(WorkerOutcome::Ready { .. }))
-                    && matches!(outcome, WorkerOutcome::Panicked(_))
-                {
-                    let rejected = inner.outcome.replace(outcome);
-                    self.set_phase(BridgeJobPhase::Panicked);
-                    drop(inner);
-                    drop(rejected);
-                }
+            if inner.outcome.is_some()
+                && !(matches!(inner.outcome, Some(WorkerOutcome::Ready { .. }))
+                    && matches!(outcome, WorkerOutcome::Panicked(_)))
+            {
                 return self.is_cancelled();
             }
-            let outcome = if pool_cancelled || self.is_cancelled() {
-                discarded = Some(outcome);
-                WorkerOutcome::Cancelled
-            } else {
-                outcome
-            };
+            // A completion hook may unwind after another thread has already
+            // observed cancellation of its ready result. Sample the pool flag
+            // under the same lock as observers and publication claims.
+            let mut visible = self.phase.lock().unwrap_or_else(|e| e.into_inner());
+            let outcome =
+                if pool.is_some_and(BackgroundJobContext::is_cancelled) || self.is_cancelled() {
+                    discarded = Some(outcome);
+                    WorkerOutcome::Cancelled
+                } else {
+                    outcome
+                };
             let phase = match &outcome {
                 WorkerOutcome::Ready { .. } => BridgeJobPhase::Ready,
                 WorkerOutcome::Failed(_) => BridgeJobPhase::Failed,
@@ -321,10 +321,16 @@ impl<T, E> SharedState<T, E> {
                     BridgeJobPhase::Cancelled
                 }
             };
-            inner.outcome = Some(outcome);
-            self.set_phase(phase);
-            (inner.on_finished.take(), phase == BridgeJobPhase::Cancelled)
+            let replaced = inner.outcome.replace(outcome);
+            *visible = phase;
+            (
+                inner.on_finished.take(),
+                phase == BridgeJobPhase::Cancelled,
+                replaced,
+            )
         };
+        // User-defined output destructors must run outside both locks.
+        drop(replaced);
         self.done_cv.notify_all();
         if let Some(hook) = hook {
             hook();
@@ -360,6 +366,7 @@ impl<T, E> SharedState<T, E> {
 /// or an unexpected unwind occurs.
 struct WorkerGuard<T, E> {
     shared: Arc<SharedState<T, E>>,
+    pool: Option<BackgroundJobContext>,
     disarmed: bool,
 }
 
@@ -367,6 +374,7 @@ impl<T, E> WorkerGuard<T, E> {
     fn new(shared: Arc<SharedState<T, E>>) -> Self {
         Self {
             shared,
+            pool: None,
             disarmed: false,
         }
     }
@@ -384,10 +392,11 @@ impl<T, E> Drop for WorkerGuard<T, E> {
         if std::thread::panicking() {
             self.shared.finish(
                 WorkerOutcome::Panicked("worker panicked unexpectedly".to_string()),
-                false,
+                self.pool.as_ref(),
             );
         } else {
-            self.shared.finish(WorkerOutcome::Cancelled, false);
+            self.shared
+                .finish(WorkerOutcome::Cancelled, self.pool.as_ref());
         }
     }
 }
@@ -559,9 +568,10 @@ where
                 // queued closure without invoking it still transitions
                 // `SharedState` to `Cancelled` and wakes any waiter.
                 let mut guard = guard;
+                guard.pool = Some(pool_ctx.clone());
 
                 if worker_shared.is_cancelled() || pool_ctx.is_cancelled() {
-                    worker_shared.finish(WorkerOutcome::Cancelled, true);
+                    worker_shared.finish(WorkerOutcome::Cancelled, Some(&pool_ctx));
                     guard.disarm();
                     return Err("cancelled".to_string());
                 }
@@ -586,7 +596,7 @@ where
                                 worker_db,
                                 derived,
                             },
-                            pool_ctx.is_cancelled(),
+                            Some(&pool_ctx),
                         );
                         guard.disarm();
                         if !cancelled {
@@ -598,8 +608,8 @@ where
                     Ok((Err(err), worker_db)) => {
                         drop(worker_db);
                         let err_summary = err.to_string();
-                        let cancelled = worker_shared
-                            .finish(WorkerOutcome::Failed(err), pool_ctx.is_cancelled());
+                        let cancelled =
+                            worker_shared.finish(WorkerOutcome::Failed(err), Some(&pool_ctx));
                         guard.disarm();
                         if cancelled {
                             Err("cancelled".to_string())
@@ -609,10 +619,8 @@ where
                     }
                     Err(payload) => {
                         let msg = panic_payload_message(payload);
-                        let cancelled = worker_shared.finish(
-                            WorkerOutcome::Panicked(msg.clone()),
-                            pool_ctx.is_cancelled(),
-                        );
+                        let cancelled = worker_shared
+                            .finish(WorkerOutcome::Panicked(msg.clone()), Some(&pool_ctx));
                         guard.disarm();
                         if cancelled {
                             Err("cancelled".to_string())

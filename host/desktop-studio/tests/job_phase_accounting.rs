@@ -619,3 +619,52 @@ fn unwinding_finish_hook_cannot_merge_a_pending_result_or_reopen_a_consumed_one(
         );
     }
 }
+
+#[test]
+fn a_late_panic_cannot_turn_observed_cancellation_back_into_a_publishable_result_or_failure() {
+    let mut pool = BackgroundComputePool::with_max_concurrent(1);
+    let (start, run) = mpsc::channel();
+    let (entered, seen) = mpsc::channel();
+    let (resume, hold) = mpsc::channel();
+    let mut job = BridgeJob::spawn(&mut pool, "late panic", move |db| {
+        run.recv_timeout(TIMEOUT).unwrap();
+        db.upsert("mesh", AssetKind::Mesh, vec![7], BTreeMap::new());
+        Ok::<_, String>(())
+    })
+    .unwrap();
+    let observer = job.observer();
+    let token = job.cancel_token();
+    job.on_finished(move || {
+        entered.send(()).unwrap();
+        hold.recv_timeout(TIMEOUT).unwrap();
+        panic!("cancelled completion failed")
+    });
+    start.send(()).unwrap();
+    seen.recv_timeout(TIMEOUT).unwrap();
+    assert_eq!(observer.phase(), Bridge::Ready);
+    assert!(pool.request_cancel(job.job_id()));
+    assert_eq!(observer.phase(), Bridge::Cancelled);
+    assert!(observer.cancellation_requested() && token.is_cancelled());
+    resume.send(()).unwrap();
+    assert_eq!(pool.join_all().len(), 1);
+    // The worker really panicked. Publication had already been cancelled.
+    assert_eq!(
+        observer.worker().phase(),
+        Worker::Finished(Outcome::Panicked)
+    );
+    assert_eq!(observer.phase(), Bridge::Cancelled);
+    assert!(job.is_cancelled() && token.is_cancelled());
+    let mut target = AssetDb::new();
+    let subscriber = target.subscribe("owner", None);
+    assert_eq!(
+        job.poll_commit(&mut target),
+        Some(Err(BridgeJobError::Cancelled))
+    );
+    assert_eq!(
+        job.poll_commit(&mut target),
+        Some(Err(BridgeJobError::AlreadyConsumed))
+    );
+    assert_eq!(target.asset_count(), 0);
+    assert!(target.drain_events(subscriber).is_empty());
+    assert_eq!(observer.phase(), Bridge::Cancelled);
+}
