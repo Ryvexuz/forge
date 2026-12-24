@@ -474,7 +474,7 @@ fn failed_and_successful_status_keep_the_second_line_visible_in_the_palette() {
                 [0, 0, 652, 36],
             );
             control.draw_text(&mut expected, 652, 36, 12, 20, 1, last, fg, [0, 0, 652, 36]);
-            for (j, row) in expected.chunks_exact(652).enumerate() {
+            for (j, row) in expected.as_chunks::<652>().0.iter().enumerate() {
                 let start = (rect.y as usize + j) * a.framebuffer().width() + rect.x as usize;
                 assert_eq!(
                     &a.framebuffer().pixels()[start..start + row.len()],
@@ -482,7 +482,7 @@ fn failed_and_successful_status_keep_the_second_line_visible_in_the_palette() {
                     "{theme:?} {prefix} row {j}"
                 );
             }
-            for half in expected.chunks_exact(652 * 18) {
+            for half in expected.as_chunks::<{ 652 * 18 }>().0 {
                 assert!(half.iter().any(|&p| p != bg));
             }
         }

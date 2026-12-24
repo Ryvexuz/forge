@@ -161,7 +161,7 @@ fn cpu_projects_each_mesh_with_its_own_transform_and_color() {
     check_cut(&app);
     let mut left_red = 0;
     let mut right_blue = 0;
-    for row in pixels(&app, 180, 80).chunks_exact(360) {
+    for row in pixels(&app, 180, 80).as_chunks::<360>().0 {
         left_red += row[..180]
             .iter()
             .filter(|&&p| (p >> 16) & 255 > 16 && p & 65535 == 0)
