@@ -108,7 +108,10 @@ fn assert_assignment(app: &App, expected: &[[u8; 4]]) {
         .find_map(|line| line.strip_prefix("paint="))
         .unwrap();
     assert_eq!(saved.len(), 4096 * 12);
-    for (index, chunk) in saved.as_bytes().chunks_exact(12).enumerate() {
+    let (entries, trailing) = saved.as_bytes().as_chunks::<12>();
+    assert!(trailing.is_empty());
+    assert_eq!(entries.len(), expected.len());
+    for (index, chunk) in entries.iter().enumerate() {
         let entry = std::str::from_utf8(chunk).unwrap();
         assert_eq!(usize::from_str_radix(&entry[..4], 16).unwrap(), index);
         assert_eq!(
