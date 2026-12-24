@@ -4,9 +4,11 @@ Gameplay scripts in [Luau](https://luau.org), sandboxed and repeatable. A game i
 `GameHost` and drives a `ScriptRuntime`. The crate knows nothing about rendering, physics or files.
 
 - `types/forge.d.luau` lists every function scripts can use. Editors read it for completion.
-- `examples/key_and_door` is a complete game of two levels, eight scripts and three sounds.
-  `tests/key_and_door.rs` plays it to a win and to both ways of losing.
-- `HeadlessGame` is the in-memory host those tests use.
+- `examples/key_and_door` is a complete game of two levels with scripts, sounds and models.
+  `make_models.py` in it writes the models. `tests/key_and_door.rs` plays it to a win and to both
+  ways of losing.
+- `HeadlessGame` is the in-memory host those tests use. `game_runtime::world` is the one that games
+  run on, with physics, sound and a picture.
 
 ## A script
 
@@ -54,8 +56,11 @@ One fixed step, `ScriptRuntime::fixed_update`. Entities always go by ascending i
 
 One drawn frame, `ScriptRuntime::frame_update`: `frame_update` of each entity. It is for things
 that are only seen or heard, such as cameras and texts. Moving an entity is allowed, because
-cameras need it; spawning, destroying, velocities, properties, events, timers, saves and level
+cameras need it; the host may show places between two steps then. Spawning, destroying, velocities, properties, events, timers, saves and level
 changes are errors there.
+
+`entity:play_animation` can be called in every step with `loop = true`: a looping clip that already
+plays goes on. Without `loop` the clip starts from its beginning each time.
 
 A game should do this in every fixed step: record input, move physics, call `fixed_update` with the
 contacts, then carry out the level request, if any.

@@ -8,7 +8,7 @@ local settings = parameters({
 	run = 3,
 	sight = 5,
 })
-local state = persist({ post = vector.zero, returning = false, chasing = false })
+local state = persist({ post = vector.zero, returning = false, chasing = false, over = false })
 
 function start()
 	state.post = entity.position
@@ -28,6 +28,9 @@ local function visible_player(): Entity?
 end
 
 function fixed_update(_dt: number)
+	if state.over then
+		return
+	end
 	local player = visible_player()
 	if player then
 		if not state.chasing then
@@ -42,11 +45,20 @@ function fixed_update(_dt: number)
 		end
 		entity.velocity = velocity or vector.zero
 	end
+	steer.show_walk(entity, entity.velocity)
 	state.chasing = player ~= nil
 end
 
 function on_collision(other: Entity)
 	if other:has_tag("player") then
 		world.broadcast("lost", "A guard caught you.")
+	end
+end
+
+function on_event(name: string)
+	if name == "game_over" then
+		state.over = true
+		entity.velocity = vector.zero
+		steer.show_walk(entity, vector.zero)
 	end
 end
