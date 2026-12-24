@@ -11,9 +11,11 @@ use desktop_studio::{
         GEO_IMPORTED_TERRAIN_DOC_KEY, GeoImportConfig, PrintMapOptions, run_geo_real_pipeline,
     },
     media_workspace::MediaWorkspaceConfig,
+    project_docs::artifact_index::{ArtifactIndex, ArtifactRecord},
     session::export_portable_project,
     studio_shell::StudioId,
 };
+use foundation::sha256::sha256_hex;
 use gis_core::gdal_native::{GdalDataType, GdalRuntime, RasterSpec};
 use mediaio::{
     codec::{CodecRegistry, ColorMetadata, Rational, VideoCodec, VideoStreamConfig},
@@ -490,15 +492,7 @@ fn a_source_that_cannot_be_copied_stops_the_export() {
         root.refused(&edit.project, &["media clip 2", name, "links refused"]);
         fs::remove_file(file).unwrap();
 
-        let folder = file.parent().unwrap();
-        let real = root.0.join("real take");
-        fs::rename(folder, &real).unwrap();
-        fs::copy(&kept, real.join("shot.mkv")).unwrap();
-        symlink(&real, folder).unwrap();
-        root.refused(&edit.project, &["media clip 2", name, "is a link"]);
-        fs::remove_file(folder).unwrap();
-        fs::rename(&real, folder).unwrap();
-
+        fs::copy(&kept, file).unwrap();
         fs::set_permissions(file, fs::Permissions::from_mode(0o000)).unwrap();
         // A superuser can read it anyway.
         if fs::File::open(file).is_err() {
@@ -832,4 +826,136 @@ fn linked_groups_travel_with_the_material() {
     root.refused(&second.join("edit.bsproject"), &[]);
     fs::remove_file(&group).unwrap();
     root.refused(&second.join("edit.bsproject"), &["material-03.bsg"]);
+}
+
+// ---------------------------------------------------------------------------
+// Linked folders
+
+/// Moves `folder` to another drive and leaves a link to it in its place.
+#[cfg(unix)]
+fn move_behind_link(root: &Root, folder: &str) -> PathBuf {
+    let real = root.folder("drive").join(folder);
+    fs::rename(root.0.join(folder), &real).unwrap();
+    std::os::unix::fs::symlink(&real, root.0.join(folder)).unwrap();
+    real
+}
+
+/// Removes the drive and the links to it, so only the export is left.
+#[cfg(unix)]
+fn unplug(root: &Root, folders: &[&str]) {
+    for folder in folders {
+        fs::remove_file(root.0.join(folder)).unwrap();
+    }
+    fs::remove_dir_all(root.0.join("drive")).unwrap();
+}
+
+/// Replaces `file` with a link to its content, for as long as `check` runs.
+#[cfg(unix)]
+fn as_link(file: &Path, check: impl FnOnce()) {
+    let kept = file.with_extension("kept");
+    fs::rename(file, &kept).unwrap();
+    std::os::unix::fs::symlink(&kept, file).unwrap();
+    check();
+    fs::remove_file(file).unwrap();
+    fs::rename(&kept, file).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn footage_behind_a_linked_folder_is_carried() {
+    let root = Root::new();
+    let edit = edit(&root);
+    move_behind_link(&root, "raw footage");
+    let exported = root.export(&edit.project, "Portable copy");
+    unplug(&root, &["raw footage"]);
+    assert_plays(&mut open(&exported), &exported);
+}
+
+#[cfg(unix)]
+#[test]
+fn terrain_behind_a_linked_folder_is_carried_but_a_linked_dem_is_not() {
+    let root = Root::new();
+    let (project, dem) = terrain(&root);
+    move_behind_link(&root, "survey data");
+    as_link(&dem, || {
+        root.refused(&project, &["imported terrain DEM", "links refused"]);
+    });
+    let exported = root.export(&project, "Portable copy");
+    unplug(&root, &["survey data"]);
+    assert_terrain(&exported, "behind-a-link");
+}
+
+#[cfg(unix)]
+#[test]
+fn stage_sources_behind_linked_folders_are_carried_but_linked_files_are_not() {
+    let root = Root::new();
+    let project = stage(&root);
+    // `models` is two levels above the rig and the character.
+    for folder in ["models", "sets"] {
+        move_behind_link(&root, folder);
+    }
+    for (file, subject) in [
+        ("models/rig/hero.gltf", "rig"),
+        ("models/rig/textures/skin.png", "rig"),
+        ("models/cast/hero.glb", "character"),
+        ("sets/quad.usda", "usd"),
+    ] {
+        as_link(&root.0.join(file), || {
+            root.refused(&project, &[&format!("DCC stage {subject}")]);
+        });
+    }
+    let exported = root.export(&project, "Portable copy");
+    assert_eq!(copies(&exported), STAGE_COPIES);
+    unplug(&root, &["models", "sets"]);
+    assert_stage(&exported);
+}
+
+/// Groups sit beside the project and Studio opens no project through a link, so
+/// no linked folder leads to one. A group that is itself a link is refused.
+#[cfg(unix)]
+#[test]
+fn a_linked_group_or_project_folder_is_refused() {
+    let root = Root::new();
+    let (project, _) = grouped(&root);
+    as_link(&root.0.join("My Project/material-03.bsg"), || {
+        root.refused(&project, &["material-03.bsg"]);
+    });
+    let shortcut = root.0.join("shortcut");
+    std::os::unix::fs::symlink(root.0.join("My Project"), &shortcut).unwrap();
+    root.refused(&shortcut.join("edit.bsproject"), &["links refused"]);
+}
+
+/// The strict side: a file the artifact index records stays under the rule for
+/// the project's own files, even when a clip links to it too.
+#[cfg(unix)]
+#[test]
+fn a_recorded_artifact_behind_a_linked_folder_is_still_refused() {
+    let root = Root::new();
+    let folder = root.folder("My Project");
+    let real = root.folder("drive/takes");
+    write_video(&real.join("shot.mkv"), 40);
+    std::os::unix::fs::symlink(&real, folder.join("takes")).unwrap();
+    let mut app = App::new_cpu_preview();
+    app.select_studio(StudioId::Media);
+    app.open_media_workspace_with(CONFIG).unwrap();
+    app.bind_media_clip(1, &folder.join("takes/shot.mkv"))
+        .unwrap();
+    let linked_only = folder.join("linked.bsproject");
+    app.save_project_as(&linked_only).unwrap();
+    root.export(&linked_only, "carried");
+
+    let content = fs::read(real.join("shot.mkv")).unwrap();
+    let mut index = ArtifactIndex::new();
+    let record = ArtifactRecord::new(
+        "out://take",
+        "takes/shot.mkv",
+        &sha256_hex(&content),
+        content.len() as u64,
+    )
+    .unwrap();
+    index.insert(record).unwrap();
+    app.set_artifact_index(index).unwrap();
+    let recorded = folder.join("recorded.bsproject");
+    app.save_project_as(&recorded).unwrap();
+    root.refused(&recorded, &["artifact 'takes/shot.mkv'"]);
 }

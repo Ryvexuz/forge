@@ -16,7 +16,7 @@ use foundation::file_id::FileId;
 use foundation::sha256::sha256_reader;
 use gis_core::gdal_native::{GdalOpenFlags, GdalRuntime};
 
-use super::copy::{Expected, Output, collect, open_regular, open_root};
+use super::copy::{Expected, Output, collect, open_regular};
 use crate::dcc_stage::Subject;
 use crate::geo_real_import::{
     GEO_IMPORTED_TERRAIN_DOC_KEY, decode_remembered_terrain, encode_remembered_terrain,
@@ -494,7 +494,9 @@ struct Source {
     seen: Revision,
 }
 
-/// Holds the folder of a linked file and returns its name there.
+/// Holds the folder of a linked file and returns its name there. The user
+/// chose the file, so links on the way to its folder are followed: home folders
+/// and media drives are often linked. The file itself may not be a link.
 fn open_parent(path: &Path) -> io::Result<(Folder, String)> {
     let parent = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
     let name = path
@@ -503,7 +505,8 @@ fn open_parent(path: &Path) -> io::Result<(Folder, String)> {
         .to_str()
         .ok_or_else(|| io::Error::other("file name is not valid UTF-8"))?
         .to_owned();
-    Ok((open_root(parent)?, name))
+    let resolved = parent.canonicalize()?;
+    Ok((Folder::open(resolved.clone(), &resolved)?, name))
 }
 
 /// Hashes a linked file, streaming it.

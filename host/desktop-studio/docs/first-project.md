@@ -116,7 +116,9 @@ name become `_`. Each copy's size and SHA-256 go into the artifact index, so
 opening the project tells you if a copy was damaged or replaced.
 
 Export stops and names the file if a recorded or linked file is missing,
-unreadable, a link or inside a linked folder, or changes while it is copied. A
+unreadable or a link, or changes while it is copied. Footage, DEM and DCC files
+may be reached through linked folders, such as a linked media drive. A recorded
+artifact may not, and neither may the project file. A
 playlist or other list of media files is refused: bind the clip to the media
 file itself. A virtual raster (`.vrt`), a DEM changed since it was imported, or
 a companion file name that Windows cannot hold is refused too. So is a rig or
