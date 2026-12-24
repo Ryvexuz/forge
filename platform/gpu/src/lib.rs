@@ -468,7 +468,14 @@ impl std::error::Error for GpuError {}
 pub const PREFIX_SUM_WGSL: &str = include_str!("../shaders/prefix_sum.wgsl");
 pub const MATMUL_WGSL: &str = include_str!("../shaders/matmul.wgsl");
 pub const TRIANGLES_WGSL: &str = include_str!("../shaders/triangles.wgsl");
-pub const VISBUFFER_WGSL: &str = include_str!("../shaders/visbuffer.wgsl");
+/// Visibility buffer rasterization and shading. Also compiled by `adaptive-render`, so that both
+/// renderers draw the same pixels.
+pub const VISBUFFER_SHARED_WGSL: &str = include_str!("../shaders/visbuffer_shared.wgsl");
+/// The complete visibility buffer shader of [`visbuffer`].
+pub const VISBUFFER_WGSL: &str = concat!(
+    include_str!("../shaders/visbuffer.wgsl"),
+    include_str!("../shaders/visbuffer_shared.wgsl"),
+);
 pub const CULL_HIZ_WGSL: &str = include_str!("../shaders/cull_hiz.wgsl");
 pub const DAG_CUT_WGSL: &str = include_str!("../shaders/dag_cut.wgsl");
 pub const DAG_COMPACT_WGSL: &str = include_str!("../shaders/dag_compact.wgsl");
