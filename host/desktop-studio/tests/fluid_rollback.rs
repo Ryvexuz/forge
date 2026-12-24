@@ -54,7 +54,11 @@ fn outputs(spec: &Spec, report: &Report, db: &AssetDb) {
         .chunks_exact(3 * frame.width)
         .zip(png.data.chunks_exact(8 * frame.width))
     {
-        for (expected, actual) in rgb.chunks_exact(3).zip(rgba.chunks_exact(4)) {
+        let (components, extra_rgb) = rgb.as_chunks::<3>();
+        let (pixels, extra_rgba) = rgba.as_chunks::<4>();
+        assert!(extra_rgb.is_empty() && extra_rgba.is_empty());
+        assert_eq!(components.len(), pixels.len());
+        for (expected, actual) in components.iter().zip(pixels) {
             assert_eq!(&actual[..3], expected);
             assert_eq!(actual[3], 255);
         }
