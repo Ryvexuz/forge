@@ -133,10 +133,17 @@ impl Presentation {
     }
 }
 
+fn scene_pixels(bytes: &[u8]) -> &[[u8; 4]] {
+    let (pixels, tail) = bytes.as_chunks::<4>();
+    assert!(tail.is_empty());
+    assert_eq!(pixels.len(), (SIZE.0 * SIZE.1) as usize);
+    pixels
+}
+
 fn changed_channels(before: &[u8], after: &[u8], moving: bool) {
     assert_eq!(before.len(), after.len());
     let (mut changed, mut retained, mut entered, mut exited) = (0, 0, 0, 0);
-    for (a, b) in before.chunks_exact(4).zip(after.chunks_exact(4)) {
+    for (a, b) in scene_pixels(before).iter().zip(scene_pixels(after)) {
         let red = |px: &[u8]| px[0] > 0 && px[1] == 0 && px[2] == 0;
         match (red(a), red(b)) {
             (true, true) => {
@@ -215,7 +222,7 @@ fn texture_and_resize(frame: &mut Presentation, dag: &ClusterDag, edited: &[u8])
         .unwrap();
     let blue = frame.render(dag, SIZE);
     assert!(blue != edited);
-    for (raw, lit) in edited.chunks_exact(4).zip(blue.chunks_exact(4)) {
+    for (raw, lit) in scene_pixels(edited).iter().zip(scene_pixels(&blue)) {
         if raw[2] == 0 {
             assert!(lit[0] == 0 && lit[1] == 0 && lit[2] > 0);
         } else {
