@@ -6,7 +6,7 @@
 //! pipeline and consumes `gis_core::facade::{GeoRaster, GeoVector, CrsTransform}` backed by
 //! real `gdal_native` and `proj_native`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -207,6 +207,15 @@ impl GeoRealDataset {
             "raw m declared"
         } else {
             "raw m assumed"
+        }
+    }
+
+    /// Plain-English elevation unit phrase for the printed map data credit line.
+    pub fn elevation_unit_credit(&self) -> &'static str {
+        if self.raw_unit.is_some() {
+            "metres"
+        } else {
+            "metres (unit not stated in file)"
         }
     }
 
@@ -509,7 +518,7 @@ pub fn import_geo_dataset(config: &GeoImportConfig) -> Result<GeoRealDataset, St
 
     for vpath in &config.vector_paths {
         let (loaded, reprojected) = load_vector_overlay_file(vpath, raster.crs(), bounds)?;
-        overlays.extend(loaded);
+        extend_overlays_dedup(&mut overlays, loaded, bounds);
         reprojected_feature_count += reprojected;
     }
 
@@ -590,9 +599,10 @@ pub fn load_vector_overlay_file(
                 }
                 None => feat.geometry.clone(),
             };
-            if geometry_overlaps_bounds(&geom, dem_bounds) {
-                overlapping_count += 1;
+            if !geometry_overlaps_bounds(&geom, dem_bounds) {
+                continue;
             }
+            overlapping_count += 1;
             let kind = classify_feature(feat, &layer.name);
             overlays.push(VectorOverlayFeature {
                 fid: feat.fid,
@@ -607,23 +617,27 @@ pub fn load_vector_overlay_file(
         }
     }
 
-    if overlays.is_empty() {
-        return Err(format!(
-            "vector overlay {} contains no valid features",
-            vpath.display()
-        ));
-    }
     if overlapping_count == 0 {
+        let total_features: usize = vec_ds.layers.iter().map(|l| l.features.len()).sum();
+        if total_features == 0 {
+            return Err(format!(
+                "vector overlay {} contains no valid features",
+                vpath.display()
+            ));
+        }
         return Err(format!(
             "vector overlay {} does not overlap the open terrain bounds",
             vpath.display()
         ));
     }
 
-    Ok((overlays, reprojected_count))
+    let mut deduped = Vec::with_capacity(overlays.len());
+    extend_overlays_dedup(&mut deduped, overlays, dem_bounds);
+    Ok((deduped, reprojected_count))
 }
 
-/// Returns a copy of `dataset` with an OSM, GeoJSON, or GeoPackage overlay file appended.
+/// Returns a copy of `dataset` with an OSM, GeoJSON, or GeoPackage overlay file appended,
+/// deduplicating true duplicate features that match existing overlays in class, name, and geometry.
 /// Fails closed if the file cannot be read, contains no features, or does not overlap the DEM.
 pub fn append_vector_overlay(
     dataset: &GeoRealDataset,
@@ -631,12 +645,147 @@ pub fn append_vector_overlay(
 ) -> Result<(GeoRealDataset, usize), String> {
     let (loaded, reprojected) =
         load_vector_overlay_file(overlay_path, dataset.raster.crs(), dataset.bounds)?;
-    let added = loaded.len();
     let mut updated = dataset.clone();
-    updated.vector_paths.push(overlay_path.to_path_buf());
-    updated.overlays.extend(loaded);
+    if !updated.vector_paths.iter().any(|p| p == overlay_path) {
+        updated.vector_paths.push(overlay_path.to_path_buf());
+    }
+    let added = extend_overlays_dedup(&mut updated.overlays, loaded, dataset.bounds);
     updated.reprojected_feature_count += reprojected;
     Ok((updated, added))
+}
+
+fn extend_overlays_dedup(
+    existing: &mut Vec<VectorOverlayFeature>,
+    incoming: Vec<VectorOverlayFeature>,
+    dem_bounds: GeoBounds,
+) -> usize {
+    let span = dem_bounds.width().max(dem_bounds.height()).max(1e-6);
+    let tol = (span * 2e-4).max(1e-6);
+    let mut added = 0usize;
+    for feat in incoming {
+        if existing
+            .iter()
+            .any(|prev| features_are_duplicate(prev, &feat, tol))
+        {
+            continue;
+        }
+        existing.push(feat);
+        added += 1;
+    }
+    added
+}
+
+fn features_are_duplicate(
+    a: &VectorOverlayFeature,
+    b: &VectorOverlayFeature,
+    tol: f64,
+) -> bool {
+    if a.kind != b.kind {
+        return false;
+    }
+    let norm_label = |l: &Option<String>| {
+        l.as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_ascii_lowercase)
+    };
+    if norm_label(&a.label) != norm_label(&b.label) {
+        return false;
+    }
+    geometries_match(&a.geometry, &b.geometry, tol)
+}
+
+fn points_close(a: (f64, f64), b: (f64, f64), tol: f64) -> bool {
+    (a.0 - b.0).abs() <= tol && (a.1 - b.1).abs() <= tol
+}
+
+fn lines_match(a: &[(f64, f64)], b: &[(f64, f64)], tol: f64) -> bool {
+    if a.len() != b.len() || a.is_empty() {
+        return false;
+    }
+    let fwd = a.iter().zip(b.iter()).all(|(&p, &q)| points_close(p, q, tol));
+    if fwd {
+        return true;
+    }
+    a.iter()
+        .zip(b.iter().rev())
+        .all(|(&p, &q)| points_close(p, q, tol))
+}
+
+fn strip_closed_ring(ring: &[(f64, f64)], tol: f64) -> &[(f64, f64)] {
+    if ring.len() >= 2 && points_close(ring[0], ring[ring.len() - 1], tol) {
+        &ring[..ring.len() - 1]
+    } else {
+        ring
+    }
+}
+
+fn rings_match(a: &[(f64, f64)], b: &[(f64, f64)], tol: f64) -> bool {
+    let ra = strip_closed_ring(a, tol);
+    let rb = strip_closed_ring(b, tol);
+    if ra.len() != rb.len() || ra.is_empty() {
+        return false;
+    }
+    ra.iter()
+        .all(|&p| rb.iter().any(|&q| points_close(p, q, tol)))
+        && rb
+            .iter()
+            .all(|&q| ra.iter().any(|&p| points_close(p, q, tol)))
+}
+
+fn single_point_geom(g: &GeoGeometry) -> Option<(f64, f64)> {
+    match g {
+        GeoGeometry::Point(p) => Some(*p),
+        GeoGeometry::MultiPoint(pts) if pts.len() == 1 => Some(pts[0]),
+        _ => None,
+    }
+}
+
+fn single_line_geom(g: &GeoGeometry) -> Option<&[(f64, f64)]> {
+    match g {
+        GeoGeometry::LineString(pts) => Some(pts.as_slice()),
+        GeoGeometry::MultiLineString(lines) if lines.len() == 1 => Some(lines[0].as_slice()),
+        _ => None,
+    }
+}
+
+fn single_poly_geom(g: &GeoGeometry) -> Option<&[(f64, f64)]> {
+    match g {
+        GeoGeometry::Polygon { exterior, .. } => Some(exterior.as_slice()),
+        GeoGeometry::MultiPolygon(polys) if polys.len() == 1 => Some(polys[0].0.as_slice()),
+        _ => None,
+    }
+}
+
+fn geometries_match(a: &GeoGeometry, b: &GeoGeometry, tol: f64) -> bool {
+    if let (Some(pa), Some(pb)) = (single_point_geom(a), single_point_geom(b)) {
+        return points_close(pa, pb, tol);
+    }
+    if let (Some(la), Some(lb)) = (single_line_geom(a), single_line_geom(b)) {
+        return lines_match(la, lb, tol);
+    }
+    if let (Some(pa), Some(pb)) = (single_poly_geom(a), single_poly_geom(b)) {
+        return rings_match(pa, pb, tol);
+    }
+    match (a, b) {
+        (GeoGeometry::MultiPoint(pa), GeoGeometry::MultiPoint(pb)) => {
+            pa.len() == pb.len()
+                && pa.iter().all(|&p| pb.iter().any(|&q| points_close(p, q, tol)))
+        }
+        (GeoGeometry::MultiLineString(la), GeoGeometry::MultiLineString(lb)) => {
+            la.len() == lb.len()
+                && la
+                    .iter()
+                    .all(|sa| lb.iter().any(|sb| lines_match(sa, sb, tol)))
+        }
+        (GeoGeometry::MultiPolygon(pa), GeoGeometry::MultiPolygon(pb)) => {
+            pa.len() == pb.len()
+                && pa
+                    .iter()
+                    .all(|(ea, _)| pb.iter().any(|(eb, _)| rings_match(ea, eb, tol)))
+        }
+        _ => false,
+    }
 }
 
 fn cell_center_ground_extent_m(raster: &GeoRaster) -> Result<(f64, f64), String> {
@@ -1548,6 +1697,129 @@ fn render_hillshade_base_rgba(
     rgba
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LegendEntry {
+    MajorContour,
+    MinorContour,
+    PrimaryRoad,
+    MinorRoad,
+    Waterway,
+    Building,
+    OpenArea,
+    OtherLine,
+    Landmark,
+    Graticule,
+}
+
+impl LegendEntry {
+    const fn label(self) -> &'static str {
+        match self {
+            Self::MajorContour => "Major contour",
+            Self::MinorContour => "Minor contour",
+            Self::PrimaryRoad => "Primary road",
+            Self::MinorRoad => "Minor road / trail",
+            Self::Waterway => "Waterway",
+            Self::Building => "Building",
+            Self::OpenArea => "Meadow / open area",
+            Self::OtherLine => "Boundary / path",
+            Self::Landmark => "Landmark / POI",
+            Self::Graticule => "WGS84 grid",
+        }
+    }
+}
+
+fn is_major_road(feat: &VectorOverlayFeature) -> bool {
+    feat.highway.as_deref().is_some_and(|h| {
+        matches!(
+            h,
+            "motorway" | "trunk" | "primary" | "secondary" | "tertiary"
+        )
+    })
+}
+
+fn has_polygon_geometry(geom: &GeoGeometry) -> bool {
+    match geom {
+        GeoGeometry::Polygon { exterior, .. } => exterior.len() >= 3,
+        GeoGeometry::MultiPolygon(polys) => polys.iter().any(|(ext, _)| ext.len() >= 3),
+        _ => false,
+    }
+}
+
+fn has_line_geometry(geom: &GeoGeometry) -> bool {
+    match geom {
+        GeoGeometry::LineString(pts) => pts.len() >= 2,
+        GeoGeometry::MultiLineString(lines) => lines.iter().any(|l| l.len() >= 2),
+        _ => false,
+    }
+}
+
+fn collect_legend_entries(
+    dataset: &GeoRealDataset,
+    contours: &[ContourLevel],
+    graticule: &[GraticuleLine],
+) -> Vec<LegendEntry> {
+    let mut entries = Vec::new();
+    if contours.iter().any(|l| l.major && !l.segments.is_empty()) {
+        entries.push(LegendEntry::MajorContour);
+    }
+    if contours.iter().any(|l| !l.major && !l.segments.is_empty()) {
+        entries.push(LegendEntry::MinorContour);
+    }
+    if dataset
+        .overlays
+        .iter()
+        .any(|f| f.kind == VectorOverlayKind::Road && is_major_road(f))
+    {
+        entries.push(LegendEntry::PrimaryRoad);
+    }
+    if dataset
+        .overlays
+        .iter()
+        .any(|f| f.kind == VectorOverlayKind::Road && !is_major_road(f))
+    {
+        entries.push(LegendEntry::MinorRoad);
+    }
+    if dataset
+        .overlays
+        .iter()
+        .any(|f| f.kind == VectorOverlayKind::Waterway)
+    {
+        entries.push(LegendEntry::Waterway);
+    }
+    if dataset
+        .overlays
+        .iter()
+        .any(|f| f.kind == VectorOverlayKind::Building)
+    {
+        entries.push(LegendEntry::Building);
+    }
+    if dataset
+        .overlays
+        .iter()
+        .any(|f| f.kind == VectorOverlayKind::Feature && has_polygon_geometry(&f.geometry))
+    {
+        entries.push(LegendEntry::OpenArea);
+    }
+    if dataset
+        .overlays
+        .iter()
+        .any(|f| f.kind == VectorOverlayKind::Feature && has_line_geometry(&f.geometry))
+    {
+        entries.push(LegendEntry::OtherLine);
+    }
+    if dataset
+        .overlays
+        .iter()
+        .any(|f| f.kind == VectorOverlayKind::Landmark && !geometry_points(&f.geometry).is_empty())
+    {
+        entries.push(LegendEntry::Landmark);
+    }
+    if !graticule.is_empty() {
+        entries.push(LegendEntry::Graticule);
+    }
+    entries
+}
+
 #[derive(Debug, Clone, Copy)]
 struct SheetChromeGeometry {
     border_x: f64,
@@ -1579,12 +1851,16 @@ struct SheetChromeGeometry {
 }
 
 impl SheetChromeGeometry {
-    fn from_frame(frame: &MapFrame, scale_bar_mm: f64) -> Self {
+    fn from_frame(frame: &MapFrame, scale_bar_mm: f64, legend_entry_count: usize) -> Self {
         let sx = frame.page_w_mm / 297.0;
         let sy = frame.page_h_mm / 210.0;
         let b = frame.border_mm;
         let legend_x = frame.sidebar_x_mm + 4.5 * sx;
         let legend_w = (frame.page_w_mm - b - 4.5 * sx - legend_x).max(30.0);
+        let sym_y0 = frame.header_y_mm + 49.5 * sy;
+        let sym_step = 5.5 * sy;
+        let info_rule_y = sym_y0 + (legend_entry_count.max(1) as f64) * sym_step + 1.8 * sy;
+        let info_y0 = info_rule_y + 5.6 * sy;
         Self {
             border_x: b,
             border_y: b,
@@ -1594,7 +1870,7 @@ impl SheetChromeGeometry {
             sidebar_x: frame.sidebar_x_mm,
             footer_rule_y: frame.footer_y_mm,
             sb_x: b + 5.0 * sx,
-            sb_y: frame.footer_y_mm + 4.5 * sy,
+            sb_y: frame.footer_y_mm + 4.2 * sy,
             sb_h: 3.0 * sy,
             sb_w: scale_bar_mm,
             legend_x,
@@ -1605,17 +1881,18 @@ impl SheetChromeGeometry {
             na_half_w: 3.8 * sx,
             ramp_y: frame.header_y_mm + 34.5 * sy,
             ramp_h: 4.5 * sy,
-            sym_y0: frame.header_y_mm + 49.5 * sy,
-            sym_step: 5.5 * sy,
+            sym_y0,
+            sym_step,
             sym_w: 11.5 * sx,
-            info_rule_y: frame.header_y_mm + 101.0 * sy,
-            info_y0: frame.header_y_mm + 106.8 * sy,
-            info_step: 5.4 * sy,
-            credit_y: frame.page_h_mm - b - 3.6 * sy,
+            info_rule_y,
+            info_y0,
+            info_step: 5.3 * sy,
+            credit_y: frame.page_h_mm - b - 3.0 * sy,
         }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_vector2d_overlay_scene(
     dataset: &GeoRealDataset,
     frame: &MapFrame,
@@ -1624,6 +1901,7 @@ fn build_vector2d_overlay_scene(
     options: &PrintMapOptions,
     contours: &[ContourLevel],
     graticule: &[GraticuleLine],
+    legend_entries: &[LegendEntry],
 ) -> Scene {
     let mut scene = Scene::new(options.width, options.height, Color::TRANSPARENT);
     let sw = |mm: f64| (xform.len(mm) as f32).max(0.6);
@@ -1747,13 +2025,7 @@ fn build_vector2d_overlay_scene(
                 append_geom_polys(&feat.geometry, frame, xform, &mut building_fill);
             }
             VectorOverlayKind::Road => {
-                let is_major = feat.highway.as_deref().is_some_and(|h| {
-                    matches!(
-                        h,
-                        "motorway" | "trunk" | "primary" | "secondary" | "tertiary"
-                    )
-                });
-                let target = if is_major {
+                let target = if is_major_road(feat) {
                     &mut road_primary
                 } else {
                     &mut road_minor
@@ -2182,196 +2454,244 @@ fn build_vector2d_overlay_scene(
         p.line_to(p1x as f32, p1y as f32);
         p
     };
-    scene.commands.push(DrawCmd::Stroke {
-        id: "legend-sym-major-contour".to_string(),
-        paint: PaintRef::Solid(Color::from_rgba8(86, 52, 26, 255)),
-        style: StrokeStyle {
-            width: sw(0.48),
-            cap: LineCap::Butt,
-            join: LineJoin::Bevel,
-            miter_limit: 4.0,
-        },
-        opacity: 0.92,
-        clip: None,
-        transform: Matrix::IDENTITY,
-        path: sym_line(0),
-    });
-    scene.commands.push(DrawCmd::Stroke {
-        id: "legend-sym-minor-contour".to_string(),
-        paint: PaintRef::Solid(Color::from_rgba8(136, 98, 62, 255)),
-        style: StrokeStyle {
-            width: sw(0.26),
-            cap: LineCap::Butt,
-            join: LineJoin::Bevel,
-            miter_limit: 4.0,
-        },
-        opacity: 0.78,
-        clip: None,
-        transform: Matrix::IDENTITY,
-        path: sym_line(1),
-    });
-    scene.commands.push(DrawCmd::Stroke {
-        id: "legend-sym-road-primary-casing".to_string(),
-        paint: PaintRef::Solid(Color::from_rgba8(48, 32, 22, 255)),
-        style: StrokeStyle {
-            width: sw(1.15),
-            cap: LineCap::Round,
-            join: LineJoin::Round,
-            miter_limit: 4.0,
-        },
-        opacity: 0.95,
-        clip: None,
-        transform: Matrix::IDENTITY,
-        path: sym_line(2),
-    });
-    scene.commands.push(DrawCmd::Stroke {
-        id: "legend-sym-road-primary-fill".to_string(),
-        paint: PaintRef::Solid(Color::from_rgba8(232, 146, 36, 255)),
-        style: StrokeStyle {
-            width: sw(0.65),
-            cap: LineCap::Round,
-            join: LineJoin::Round,
-            miter_limit: 4.0,
-        },
-        opacity: 1.0,
-        clip: None,
-        transform: Matrix::IDENTITY,
-        path: sym_line(2),
-    });
-    scene.commands.push(DrawCmd::Stroke {
-        id: "legend-sym-road-minor-casing".to_string(),
-        paint: PaintRef::Solid(Color::from_rgba8(54, 42, 34, 255)),
-        style: StrokeStyle {
-            width: sw(0.90),
-            cap: LineCap::Round,
-            join: LineJoin::Round,
-            miter_limit: 4.0,
-        },
-        opacity: 0.9,
-        clip: None,
-        transform: Matrix::IDENTITY,
-        path: sym_line(3),
-    });
-    scene.commands.push(DrawCmd::Stroke {
-        id: "legend-sym-road-minor-fill".to_string(),
-        paint: PaintRef::Solid(Color::from_rgba8(244, 212, 114, 255)),
-        style: StrokeStyle {
-            width: sw(0.48),
-            cap: LineCap::Round,
-            join: LineJoin::Round,
-            miter_limit: 4.0,
-        },
-        opacity: 0.98,
-        clip: None,
-        transform: Matrix::IDENTITY,
-        path: sym_line(3),
-    });
-    scene.commands.push(DrawCmd::Stroke {
-        id: "legend-sym-waterway".to_string(),
-        paint: PaintRef::Solid(Color::from_rgba8(32, 112, 184, 255)),
-        style: StrokeStyle {
-            width: sw(0.70),
-            cap: LineCap::Round,
-            join: LineJoin::Round,
-            miter_limit: 4.0,
-        },
-        opacity: 0.95,
-        clip: None,
-        transform: Matrix::IDENTITY,
-        path: sym_line(4),
-    });
-    let bldg_y = chrome.sym_y0 + 5.0 * chrome.sym_step;
-    let (blx, bly) = xform.pt(chrome.legend_x + chrome.sym_w * 0.25, bldg_y - 1.4);
-    let mut bldg_box = VecPath::new();
-    push_rect(&mut bldg_box, blx, bly, xform.len(chrome.sym_w * 0.5), xform.len(2.8));
-    scene.commands.push(DrawCmd::Fill {
-        id: "legend-sym-building-fill".to_string(),
-        paint: PaintRef::Solid(Color::from_rgba8(82, 74, 68, 255)),
-        fill_rule: FillRule::NonZero,
-        opacity: 0.9,
-        clip: None,
-        transform: Matrix::IDENTITY,
-        path: bldg_box.clone(),
-    });
-    scene.commands.push(DrawCmd::Stroke {
-        id: "legend-sym-building-outline".to_string(),
-        paint: PaintRef::Solid(Color::from_rgba8(36, 30, 26, 255)),
-        style: StrokeStyle {
-            width: sw(0.28),
-            cap: LineCap::Butt,
-            join: LineJoin::Miter,
-            miter_limit: 4.0,
-        },
-        opacity: 1.0,
-        clip: None,
-        transform: Matrix::IDENTITY,
-        path: bldg_box,
-    });
-    let area_y = chrome.sym_y0 + 6.0 * chrome.sym_step;
-    let (arx, ary) = xform.pt(chrome.legend_x + chrome.sym_w * 0.15, area_y - 1.35);
-    let mut area_box = VecPath::new();
-    push_rect(&mut area_box, arx, ary, xform.len(chrome.sym_w * 0.7), xform.len(2.7));
-    scene.commands.push(DrawCmd::Fill {
-        id: "legend-sym-area-fill".to_string(),
-        paint: PaintRef::Solid(Color::from_rgba8(142, 176, 124, 255)),
-        fill_rule: FillRule::NonZero,
-        opacity: 0.42,
-        clip: None,
-        transform: Matrix::IDENTITY,
-        path: area_box.clone(),
-    });
-    scene.commands.push(DrawCmd::Stroke {
-        id: "legend-sym-area-outline".to_string(),
-        paint: PaintRef::Solid(Color::from_rgba8(74, 116, 62, 255)),
-        style: StrokeStyle {
-            width: sw(0.35),
-            cap: LineCap::Butt,
-            join: LineJoin::Miter,
-            miter_limit: 4.0,
-        },
-        opacity: 0.9,
-        clip: None,
-        transform: Matrix::IDENTITY,
-        path: area_box,
-    });
-    let poi_y = chrome.sym_y0 + 7.0 * chrome.sym_step;
-    let (poix, poiy) = xform.pt(chrome.legend_x + chrome.sym_w * 0.5, poi_y);
-    let mut poi_halo = VecPath::new();
-    let mut poi_core = VecPath::new();
-    push_diamond(&mut poi_halo, poix, poiy, xform.len(1.8));
-    push_diamond(&mut poi_core, poix, poiy, xform.len(1.2));
-    scene.commands.push(DrawCmd::Fill {
-        id: "legend-sym-poi-halo".to_string(),
-        paint: PaintRef::Solid(Color::from_rgba8(255, 252, 245, 255)),
-        fill_rule: FillRule::NonZero,
-        opacity: 0.96,
-        clip: None,
-        transform: Matrix::IDENTITY,
-        path: poi_halo,
-    });
-    scene.commands.push(DrawCmd::Fill {
-        id: "legend-sym-poi-core".to_string(),
-        paint: PaintRef::Solid(Color::from_rgba8(198, 42, 42, 255)),
-        fill_rule: FillRule::NonZero,
-        opacity: 1.0,
-        clip: None,
-        transform: Matrix::IDENTITY,
-        path: poi_core,
-    });
-    scene.commands.push(DrawCmd::Stroke {
-        id: "legend-sym-graticule".to_string(),
-        paint: PaintRef::Solid(Color::from_rgba8(42, 68, 96, 255)),
-        style: StrokeStyle {
-            width: sw(0.28),
-            cap: LineCap::Butt,
-            join: LineJoin::Bevel,
-            miter_limit: 4.0,
-        },
-        opacity: 0.65,
-        clip: None,
-        transform: Matrix::IDENTITY,
-        path: sym_line(8),
-    });
+    for (row, &entry) in legend_entries.iter().enumerate() {
+        let row_y = chrome.sym_y0 + row as f64 * chrome.sym_step;
+        match entry {
+            LegendEntry::MajorContour => {
+                scene.commands.push(DrawCmd::Stroke {
+                    id: "legend-sym-major-contour".to_string(),
+                    paint: PaintRef::Solid(Color::from_rgba8(86, 52, 26, 255)),
+                    style: StrokeStyle {
+                        width: sw(0.48),
+                        cap: LineCap::Butt,
+                        join: LineJoin::Bevel,
+                        miter_limit: 4.0,
+                    },
+                    opacity: 0.92,
+                    clip: None,
+                    transform: Matrix::IDENTITY,
+                    path: sym_line(row),
+                });
+            }
+            LegendEntry::MinorContour => {
+                scene.commands.push(DrawCmd::Stroke {
+                    id: "legend-sym-minor-contour".to_string(),
+                    paint: PaintRef::Solid(Color::from_rgba8(136, 98, 62, 255)),
+                    style: StrokeStyle {
+                        width: sw(0.26),
+                        cap: LineCap::Butt,
+                        join: LineJoin::Bevel,
+                        miter_limit: 4.0,
+                    },
+                    opacity: 0.78,
+                    clip: None,
+                    transform: Matrix::IDENTITY,
+                    path: sym_line(row),
+                });
+            }
+            LegendEntry::PrimaryRoad => {
+                scene.commands.push(DrawCmd::Stroke {
+                    id: "legend-sym-road-primary-casing".to_string(),
+                    paint: PaintRef::Solid(Color::from_rgba8(48, 32, 22, 255)),
+                    style: StrokeStyle {
+                        width: sw(1.15),
+                        cap: LineCap::Round,
+                        join: LineJoin::Round,
+                        miter_limit: 4.0,
+                    },
+                    opacity: 0.95,
+                    clip: None,
+                    transform: Matrix::IDENTITY,
+                    path: sym_line(row),
+                });
+                scene.commands.push(DrawCmd::Stroke {
+                    id: "legend-sym-road-primary-fill".to_string(),
+                    paint: PaintRef::Solid(Color::from_rgba8(232, 146, 36, 255)),
+                    style: StrokeStyle {
+                        width: sw(0.65),
+                        cap: LineCap::Round,
+                        join: LineJoin::Round,
+                        miter_limit: 4.0,
+                    },
+                    opacity: 1.0,
+                    clip: None,
+                    transform: Matrix::IDENTITY,
+                    path: sym_line(row),
+                });
+            }
+            LegendEntry::MinorRoad => {
+                scene.commands.push(DrawCmd::Stroke {
+                    id: "legend-sym-road-minor-casing".to_string(),
+                    paint: PaintRef::Solid(Color::from_rgba8(54, 42, 34, 255)),
+                    style: StrokeStyle {
+                        width: sw(0.90),
+                        cap: LineCap::Round,
+                        join: LineJoin::Round,
+                        miter_limit: 4.0,
+                    },
+                    opacity: 0.9,
+                    clip: None,
+                    transform: Matrix::IDENTITY,
+                    path: sym_line(row),
+                });
+                scene.commands.push(DrawCmd::Stroke {
+                    id: "legend-sym-road-minor-fill".to_string(),
+                    paint: PaintRef::Solid(Color::from_rgba8(244, 212, 114, 255)),
+                    style: StrokeStyle {
+                        width: sw(0.48),
+                        cap: LineCap::Round,
+                        join: LineJoin::Round,
+                        miter_limit: 4.0,
+                    },
+                    opacity: 0.98,
+                    clip: None,
+                    transform: Matrix::IDENTITY,
+                    path: sym_line(row),
+                });
+            }
+            LegendEntry::Waterway => {
+                scene.commands.push(DrawCmd::Stroke {
+                    id: "legend-sym-waterway".to_string(),
+                    paint: PaintRef::Solid(Color::from_rgba8(32, 112, 184, 255)),
+                    style: StrokeStyle {
+                        width: sw(0.70),
+                        cap: LineCap::Round,
+                        join: LineJoin::Round,
+                        miter_limit: 4.0,
+                    },
+                    opacity: 0.95,
+                    clip: None,
+                    transform: Matrix::IDENTITY,
+                    path: sym_line(row),
+                });
+            }
+            LegendEntry::Building => {
+                let (blx, bly) = xform.pt(chrome.legend_x + chrome.sym_w * 0.25, row_y - 1.4);
+                let mut bldg_box = VecPath::new();
+                push_rect(
+                    &mut bldg_box,
+                    blx,
+                    bly,
+                    xform.len(chrome.sym_w * 0.5),
+                    xform.len(2.8),
+                );
+                scene.commands.push(DrawCmd::Fill {
+                    id: "legend-sym-building-fill".to_string(),
+                    paint: PaintRef::Solid(Color::from_rgba8(82, 74, 68, 255)),
+                    fill_rule: FillRule::NonZero,
+                    opacity: 0.9,
+                    clip: None,
+                    transform: Matrix::IDENTITY,
+                    path: bldg_box.clone(),
+                });
+                scene.commands.push(DrawCmd::Stroke {
+                    id: "legend-sym-building-outline".to_string(),
+                    paint: PaintRef::Solid(Color::from_rgba8(36, 30, 26, 255)),
+                    style: StrokeStyle {
+                        width: sw(0.28),
+                        cap: LineCap::Butt,
+                        join: LineJoin::Miter,
+                        miter_limit: 4.0,
+                    },
+                    opacity: 1.0,
+                    clip: None,
+                    transform: Matrix::IDENTITY,
+                    path: bldg_box,
+                });
+            }
+            LegendEntry::OpenArea => {
+                let (arx, ary) = xform.pt(chrome.legend_x + chrome.sym_w * 0.15, row_y - 1.35);
+                let mut area_box = VecPath::new();
+                push_rect(
+                    &mut area_box,
+                    arx,
+                    ary,
+                    xform.len(chrome.sym_w * 0.7),
+                    xform.len(2.7),
+                );
+                scene.commands.push(DrawCmd::Fill {
+                    id: "legend-sym-area-fill".to_string(),
+                    paint: PaintRef::Solid(Color::from_rgba8(142, 176, 124, 255)),
+                    fill_rule: FillRule::NonZero,
+                    opacity: 0.42,
+                    clip: None,
+                    transform: Matrix::IDENTITY,
+                    path: area_box.clone(),
+                });
+                scene.commands.push(DrawCmd::Stroke {
+                    id: "legend-sym-area-outline".to_string(),
+                    paint: PaintRef::Solid(Color::from_rgba8(74, 116, 62, 255)),
+                    style: StrokeStyle {
+                        width: sw(0.35),
+                        cap: LineCap::Butt,
+                        join: LineJoin::Miter,
+                        miter_limit: 4.0,
+                    },
+                    opacity: 0.9,
+                    clip: None,
+                    transform: Matrix::IDENTITY,
+                    path: area_box,
+                });
+            }
+            LegendEntry::OtherLine => {
+                scene.commands.push(DrawCmd::Stroke {
+                    id: "legend-sym-other-line".to_string(),
+                    paint: PaintRef::Solid(Color::from_rgba8(74, 116, 62, 255)),
+                    style: StrokeStyle {
+                        width: sw(0.45),
+                        cap: LineCap::Round,
+                        join: LineJoin::Round,
+                        miter_limit: 4.0,
+                    },
+                    opacity: 0.85,
+                    clip: None,
+                    transform: Matrix::IDENTITY,
+                    path: sym_line(row),
+                });
+            }
+            LegendEntry::Landmark => {
+                let (poix, poiy) = xform.pt(chrome.legend_x + chrome.sym_w * 0.5, row_y);
+                let mut poi_halo = VecPath::new();
+                let mut poi_core = VecPath::new();
+                push_diamond(&mut poi_halo, poix, poiy, xform.len(1.8));
+                push_diamond(&mut poi_core, poix, poiy, xform.len(1.2));
+                scene.commands.push(DrawCmd::Fill {
+                    id: "legend-sym-poi-halo".to_string(),
+                    paint: PaintRef::Solid(Color::from_rgba8(255, 252, 245, 255)),
+                    fill_rule: FillRule::NonZero,
+                    opacity: 0.96,
+                    clip: None,
+                    transform: Matrix::IDENTITY,
+                    path: poi_halo,
+                });
+                scene.commands.push(DrawCmd::Fill {
+                    id: "legend-sym-poi-core".to_string(),
+                    paint: PaintRef::Solid(Color::from_rgba8(198, 42, 42, 255)),
+                    fill_rule: FillRule::NonZero,
+                    opacity: 1.0,
+                    clip: None,
+                    transform: Matrix::IDENTITY,
+                    path: poi_core,
+                });
+            }
+            LegendEntry::Graticule => {
+                scene.commands.push(DrawCmd::Stroke {
+                    id: "legend-sym-graticule".to_string(),
+                    paint: PaintRef::Solid(Color::from_rgba8(42, 68, 96, 255)),
+                    style: StrokeStyle {
+                        width: sw(0.28),
+                        cap: LineCap::Butt,
+                        join: LineJoin::Bevel,
+                        miter_limit: 4.0,
+                    },
+                    opacity: 0.65,
+                    clip: None,
+                    transform: Matrix::IDENTITY,
+                    path: sym_line(row),
+                });
+            }
+        }
+    }
 
     scene
 }
@@ -2546,9 +2866,24 @@ struct PlacedLabel {
     clipped_to_map: bool,
 }
 
+#[derive(Debug, Clone)]
+struct ContourLabel {
+    level_idx: usize,
+    elevation_m: f64,
+    cx_mm: f64,
+    cy_mm: f64,
+    angle_rad: f64,
+    gap_half_w_mm: f64,
+    gap_half_h_mm: f64,
+    font_size_mm: f64,
+    text: String,
+    color: [u8; 3],
+}
+
 struct SheetLabels {
     header: Vec<PlacedLabel>,
     graticule: Vec<PlacedLabel>,
+    contour_labels: Vec<ContourLabel>,
     landmarks: Vec<PlacedLabel>,
     scale_bar: Vec<PlacedLabel>,
     north_arrow: Vec<PlacedLabel>,
@@ -2566,6 +2901,437 @@ impl SheetLabels {
             .chain(&self.north_arrow)
             .chain(&self.legend)
             .chain(&self.credit)
+    }
+}
+
+fn stitch_contour_polylines(segments: &[((f64, f64), (f64, f64))]) -> Vec<Vec<(f64, f64)>> {
+    if segments.is_empty() {
+        return Vec::new();
+    }
+    let key = |p: (f64, f64)| -> (i64, i64) {
+        ((p.0 * 1000.0).round() as i64, (p.1 * 1000.0).round() as i64)
+    };
+    let mut adj: BTreeMap<(i64, i64), Vec<usize>> = BTreeMap::new();
+    for (idx, &(a, b)) in segments.iter().enumerate() {
+        adj.entry(key(a)).or_default().push(idx);
+        adj.entry(key(b)).or_default().push(idx);
+    }
+
+    let mut used = vec![false; segments.len()];
+    let mut chains = Vec::new();
+
+    let pick_next = |endpoint: (f64, f64),
+                     prev_dir: (f64, f64),
+                     used: &[bool],
+                     adj: &BTreeMap<(i64, i64), Vec<usize>>|
+     -> Option<(usize, (f64, f64))> {
+        let ep_key = key(endpoint);
+        let cands = adj.get(&ep_key)?;
+        let mut best: Option<(usize, (f64, f64), f64)> = None;
+        for &si in cands {
+            if used[si] {
+                continue;
+            }
+            let (a, b) = segments[si];
+            let next_pt = if key(a) == ep_key { b } else { a };
+            let dx = next_pt.0 - endpoint.0;
+            let dy = next_pt.1 - endpoint.1;
+            let len = dx.hypot(dy).max(1e-9);
+            let dot = (dx * prev_dir.0 + dy * prev_dir.1) / len;
+            if best.is_none_or(|(_, _, best_dot)| dot > best_dot) {
+                best = Some((si, next_pt, dot));
+            }
+        }
+        best.map(|(si, pt, _)| (si, pt))
+    };
+
+    for i in 0..segments.len() {
+        if used[i] {
+            continue;
+        }
+        used[i] = true;
+        let (a, b) = segments[i];
+        let mut chain = VecDeque::from([a, b]);
+
+        loop {
+            let back = *chain.back().unwrap();
+            let prev = chain[chain.len() - 2];
+            let dir_len = (back.0 - prev.0).hypot(back.1 - prev.1).max(1e-9);
+            let dir = ((back.0 - prev.0) / dir_len, (back.1 - prev.1) / dir_len);
+            let Some((si, next_pt)) = pick_next(back, dir, &used, &adj) else {
+                break;
+            };
+            used[si] = true;
+            chain.push_back(next_pt);
+            if key(next_pt) == key(*chain.front().unwrap()) {
+                break;
+            }
+        }
+
+        loop {
+            let front = *chain.front().unwrap();
+            let next = chain[1];
+            let dir_len = (front.0 - next.0).hypot(front.1 - next.1).max(1e-9);
+            let dir = ((front.0 - next.0) / dir_len, (front.1 - next.1) / dir_len);
+            let Some((si, prev_pt)) = pick_next(front, dir, &used, &adj) else {
+                break;
+            };
+            used[si] = true;
+            chain.push_front(prev_pt);
+            if key(prev_pt) == key(*chain.back().unwrap()) {
+                break;
+            }
+        }
+
+        chains.push(chain.into_iter().collect());
+    }
+
+    chains
+}
+
+fn polyline_cum_lengths(pts: &[(f64, f64)]) -> Vec<f64> {
+    let mut cum = Vec::with_capacity(pts.len());
+    cum.push(0.0);
+    for w in pts.windows(2) {
+        let prev = *cum.last().unwrap();
+        cum.push(prev + (w[1].0 - w[0].0).hypot(w[1].1 - w[0].1));
+    }
+    cum
+}
+
+fn sample_polyline_at(pts: &[(f64, f64)], cum: &[f64], s: f64) -> (f64, f64) {
+    if pts.is_empty() {
+        return (0.0, 0.0);
+    }
+    if s <= 0.0 || pts.len() == 1 {
+        return pts[0];
+    }
+    let total = *cum.last().unwrap_or(&0.0);
+    if s >= total {
+        return *pts.last().unwrap();
+    }
+    let idx = cum.partition_point(|&v| v < s).saturating_sub(1);
+    let i1 = (idx + 1).min(pts.len() - 1);
+    let seg_len = (cum[i1] - cum[idx]).max(1e-9);
+    let t = ((s - cum[idx]) / seg_len).clamp(0.0, 1.0);
+    (
+        pts[idx].0 + (pts[i1].0 - pts[idx].0) * t,
+        pts[idx].1 + (pts[i1].1 - pts[idx].1) * t,
+    )
+}
+
+fn point_to_segment_dist(p: (f64, f64), a: (f64, f64), b: (f64, f64)) -> f64 {
+    let abx = b.0 - a.0;
+    let aby = b.1 - a.1;
+    let len_sq = abx * abx + aby * aby;
+    if len_sq <= 1e-12 {
+        return (p.0 - a.0).hypot(p.1 - a.1);
+    }
+    let t = (((p.0 - a.0) * abx + (p.1 - a.1) * aby) / len_sq).clamp(0.0, 1.0);
+    let qx = a.0 + abx * t;
+    let qy = a.1 + aby * t;
+    (p.0 - qx).hypot(p.1 - qy)
+}
+
+fn collect_overlay_segments_mm(
+    dataset: &GeoRealDataset,
+    frame: &MapFrame,
+) -> Vec<((f64, f64), (f64, f64))> {
+    let mut segs = Vec::new();
+    let push_pts = |pts: &[(f64, f64)], close: bool, out: &mut Vec<((f64, f64), (f64, f64))>| {
+        for w in pts.windows(2) {
+            out.push((frame.geo_to_px(w[0].0, w[0].1), frame.geo_to_px(w[1].0, w[1].1)));
+        }
+        if close && pts.len() >= 3 {
+            out.push((
+                frame.geo_to_px(pts[pts.len() - 1].0, pts[pts.len() - 1].1),
+                frame.geo_to_px(pts[0].0, pts[0].1),
+            ));
+        }
+    };
+    for feat in &dataset.overlays {
+        if !matches!(
+            feat.kind,
+            VectorOverlayKind::Road | VectorOverlayKind::Waterway | VectorOverlayKind::Building
+        ) {
+            continue;
+        }
+        match &feat.geometry {
+            GeoGeometry::LineString(pts) => push_pts(pts, false, &mut segs),
+            GeoGeometry::MultiLineString(lines) => {
+                for l in lines {
+                    push_pts(l, false, &mut segs);
+                }
+            }
+            GeoGeometry::Polygon { exterior, .. } => push_pts(exterior, true, &mut segs),
+            GeoGeometry::MultiPolygon(polys) => {
+                for (ext, _) in polys {
+                    push_pts(ext, true, &mut segs);
+                }
+            }
+            GeoGeometry::Point(_) | GeoGeometry::MultiPoint(_) => {}
+        }
+    }
+    segs
+}
+
+fn obb_aabb(cx: f64, cy: f64, hw: f64, hh: f64, angle_rad: f64) -> (f64, f64, f64, f64) {
+    let ca = angle_rad.cos().abs();
+    let sa = angle_rad.sin().abs();
+    let rx = hw * ca + hh * sa;
+    let ry = hw * sa + hh * ca;
+    (cx - rx, cy - ry, cx + rx, cy + ry)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn place_major_contour_labels(
+    contours: &[ContourLevel],
+    frame: &MapFrame,
+    dataset: &GeoRealDataset,
+    avoid_boxes: &[(f64, f64, f64, f64)],
+    landmark_pts: &[(f64, f64)],
+    measure_engine: &mut crate::ui_compositor::StudioTextEngine,
+) -> Vec<ContourLabel> {
+    let sx = frame.page_w_mm / 297.0;
+    let sy = frame.page_h_mm / 210.0;
+    let fs = sx.min(sy);
+    let cl_font_mm = 2.15 * fs;
+    let frame_margin = 2.8 * fs;
+    let overlay_segs = collect_overlay_segments_mm(dataset, frame);
+    let boxes_overlap = |a: (f64, f64, f64, f64), b: (f64, f64, f64, f64)| {
+        a.0 < b.2 && b.0 < a.2 && a.1 < b.3 && b.1 < a.3
+    };
+
+    let mut placed: Vec<ContourLabel> = Vec::new();
+    let mut placed_aabbs: Vec<(f64, f64, f64, f64)> = Vec::new();
+
+    for (level_idx, level) in contours.iter().enumerate() {
+        if !level.major || level.segments.is_empty() {
+            continue;
+        }
+        let text = format!("{:.0} m", level.elevation_m);
+        let text_w = conservative_text_width_mm(measure_engine, &text, cl_font_mm, false);
+        let gap_half_w = 0.5 * text_w + 1.15 * fs;
+        let gap_half_h = 0.5 * cl_font_mm + 0.55 * fs;
+        let min_chain_len = (gap_half_w * 2.8).max(15.0 * fs);
+
+        let mut chains = stitch_contour_polylines(&level.segments);
+        chains.sort_by(|a, b| {
+            let la = *polyline_cum_lengths(a).last().unwrap_or(&0.0);
+            let lb = *polyline_cum_lengths(b).last().unwrap_or(&0.0);
+            lb.total_cmp(&la)
+        });
+
+        for chain in chains {
+            let cum = polyline_cum_lengths(&chain);
+            let total_len = *cum.last().unwrap_or(&0.0);
+            if total_len < min_chain_len {
+                continue;
+            }
+            let target_count = if total_len > 92.0 * fs { 2 } else { 1 };
+            let margin_s = (gap_half_w + 2.5 * fs).min(total_len * 0.35);
+            let step_s = (2.8 * fs).max(1.5);
+
+            let mut chain_cands: Vec<(f64, f64, f64, f64, f64, (f64, f64, f64, f64))> = Vec::new();
+            let mut s = margin_s;
+            while s <= total_len - margin_s {
+                let p_c = sample_polyline_at(&chain, &cum, s);
+                let p_back = sample_polyline_at(&chain, &cum, (s - gap_half_w).max(0.0));
+                let p_fwd = sample_polyline_at(&chain, &cum, (s + gap_half_w).min(total_len));
+                let dx = p_fwd.0 - p_back.0;
+                let dy = p_fwd.1 - p_back.1;
+                let chord_len = dx.hypot(dy);
+                let straightness = chord_len / (2.0 * gap_half_w).max(1e-6);
+
+                if straightness >= 0.88 && chord_len > 1e-4 {
+                    // Check perpendicular deviation of interior vertices along the label span.
+                    let nx = -dy / chord_len;
+                    let ny = dx / chord_len;
+                    let mut max_dev = 0.0_f64;
+                    for (vi, &vlen) in cum.iter().enumerate() {
+                        if vlen >= s - gap_half_w && vlen <= s + gap_half_w {
+                            let pt = chain[vi];
+                            let dev = ((pt.0 - p_back.0) * nx + (pt.1 - p_back.1) * ny).abs();
+                            max_dev = max_dev.max(dev);
+                        }
+                    }
+
+                    if max_dev <= 0.90 * fs {
+                        let mut angle_rad = dy.atan2(dx);
+                        if angle_rad > std::f64::consts::FRAC_PI_2 {
+                            angle_rad -= std::f64::consts::PI;
+                        } else if angle_rad < -std::f64::consts::FRAC_PI_2 {
+                            angle_rad += std::f64::consts::PI;
+                        }
+                        let aabb = obb_aabb(p_c.0, p_c.1, gap_half_w, gap_half_h, angle_rad);
+                        let inside_frame = aabb.0 >= frame.x + frame_margin
+                            && aabb.2 <= frame.x + frame.w - frame_margin
+                            && aabb.1 >= frame.y + frame_margin
+                            && aabb.3 <= frame.y + frame.h - frame_margin;
+
+                        let pad_box = (
+                            aabb.0 - 1.3 * fs,
+                            aabb.1 - 1.3 * fs,
+                            aabb.2 + 1.3 * fs,
+                            aabb.3 + 1.3 * fs,
+                        );
+                        let hits_avoid = avoid_boxes.iter().any(|&b| boxes_overlap(pad_box, b));
+                        let hits_landmark = landmark_pts
+                            .iter()
+                            .any(|&(lx, ly)| (p_c.0 - lx).hypot(p_c.1 - ly) < gap_half_w + 2.8 * fs);
+
+                        if inside_frame && !hits_avoid && !hits_landmark {
+                            let edge_dist = (p_c.0 - frame.x)
+                                .min(frame.x + frame.w - p_c.0)
+                                .min(p_c.1 - frame.y)
+                                .min(frame.y + frame.h - p_c.1);
+                            let min_ovl_dist = overlay_segs
+                                .iter()
+                                .map(|&(a, b)| point_to_segment_dist(p_c, a, b))
+                                .fold(f64::INFINITY, f64::min);
+                            let ovl_penalty = if min_ovl_dist < 3.2 * fs {
+                                (3.2 * fs - min_ovl_dist) * 0.9
+                            } else {
+                                0.0
+                            };
+                            let score = straightness * 3.0
+                                + angle_rad.cos() * 1.4
+                                + edge_dist.min(14.0 * fs) * 0.12
+                                - ovl_penalty;
+                            chain_cands.push((score, s, p_c.0, p_c.1, angle_rad, aabb));
+                        }
+                    }
+                }
+                s += step_s;
+            }
+
+            chain_cands.sort_by(|a, b| b.0.total_cmp(&a.0));
+            let mut chosen_s: Vec<f64> = Vec::new();
+            for (_, s_pos, cx, cy, angle_rad, aabb) in chain_cands {
+                if chosen_s.len() >= target_count {
+                    break;
+                }
+                if chosen_s
+                    .iter()
+                    .any(|&prev_s| (s_pos - prev_s).abs() < 46.0 * fs)
+                {
+                    continue;
+                }
+                let pad_self = (
+                    aabb.0 - 2.6 * fs,
+                    aabb.1 - 2.6 * fs,
+                    aabb.2 + 2.6 * fs,
+                    aabb.3 + 2.6 * fs,
+                );
+                if placed_aabbs.iter().any(|&b| boxes_overlap(pad_self, b))
+                    || placed
+                        .iter()
+                        .any(|p| (cx - p.cx_mm).hypot(cy - p.cy_mm) < 18.0 * fs)
+                {
+                    continue;
+                }
+                chosen_s.push(s_pos);
+                placed_aabbs.push(aabb);
+                placed.push(ContourLabel {
+                    level_idx,
+                    elevation_m: level.elevation_m,
+                    cx_mm: cx,
+                    cy_mm: cy,
+                    angle_rad,
+                    gap_half_w_mm: gap_half_w,
+                    gap_half_h_mm: gap_half_h,
+                    font_size_mm: cl_font_mm,
+                    text: text.clone(),
+                    color: [72, 42, 18],
+                });
+            }
+        }
+    }
+
+    placed
+}
+
+fn clip_segment_outside_obb(
+    a: (f64, f64),
+    b: (f64, f64),
+    label: &ContourLabel,
+    out: &mut Vec<((f64, f64), (f64, f64))>,
+) {
+    let ca = label.angle_rad.cos();
+    let sa = label.angle_rad.sin();
+    let to_local = |p: (f64, f64)| -> (f64, f64) {
+        let dx = p.0 - label.cx_mm;
+        let dy = p.1 - label.cy_mm;
+        (dx * ca + dy * sa, -dx * sa + dy * ca)
+    };
+    let (u0, v0) = to_local(a);
+    let (u1, v1) = to_local(b);
+    let du = u1 - u0;
+    let dv = v1 - v0;
+    let hw = label.gap_half_w_mm;
+    let hh = label.gap_half_h_mm;
+
+    let mut t0 = 0.0_f64;
+    let mut t1 = 1.0_f64;
+    for (p, q) in [
+        (-du, u0 + hw),
+        (du, hw - u0),
+        (-dv, v0 + hh),
+        (dv, hh - v0),
+    ] {
+        if p.abs() < 1e-12 {
+            if q < 0.0 {
+                out.push((a, b));
+                return;
+            }
+        } else {
+            let r = q / p;
+            if p < 0.0 {
+                if r > t1 {
+                    out.push((a, b));
+                    return;
+                }
+                if r > t0 {
+                    t0 = r;
+                }
+            } else {
+                if r < t0 {
+                    out.push((a, b));
+                    return;
+                }
+                if r < t1 {
+                    t1 = r;
+                }
+            }
+        }
+    }
+
+    if t0 > t1 {
+        out.push((a, b));
+        return;
+    }
+    let lerp = |t: f64| (a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t);
+    if t0 > 1e-4 {
+        out.push((a, lerp(t0)));
+    }
+    if t1 < 1.0 - 1e-4 {
+        out.push((lerp(t1), b));
+    }
+}
+
+fn mask_contour_segments_for_labels(
+    contours: &mut [ContourLevel],
+    contour_labels: &[ContourLabel],
+) {
+    for label in contour_labels {
+        let Some(level) = contours.get_mut(label.level_idx) else {
+            continue;
+        };
+        let mut next = Vec::with_capacity(level.segments.len() + 4);
+        for &(a, b) in &level.segments {
+            clip_segment_outside_obb(a, b, label, &mut next);
+        }
+        level.segments = next;
     }
 }
 
@@ -2598,6 +3364,18 @@ fn measure_text_mm(
     f64::from(engine.measure_width_px(text, font_px, bold)) / PROBE_PX_PER_MM
 }
 
+fn conservative_text_width_mm(
+    engine: &mut crate::ui_compositor::StudioTextEngine,
+    text: &str,
+    font_size_mm: f64,
+    bold: bool,
+) -> f64 {
+    let engine_w = measure_text_mm(engine, text, font_size_mm, bold);
+    let avg_char = if bold { 0.64 } else { 0.60 };
+    let svg_est_w = text.chars().count() as f64 * font_size_mm * avg_char;
+    engine_w.max(svg_est_w)
+}
+
 fn fit_text_to_width_mm(
     engine: &mut crate::ui_compositor::StudioTextEngine,
     text: &str,
@@ -2605,7 +3383,7 @@ fn fit_text_to_width_mm(
     bold: bool,
     max_w_mm: f64,
 ) -> String {
-    if measure_text_mm(engine, text, font_size_mm, bold) <= max_w_mm {
+    if conservative_text_width_mm(engine, text, font_size_mm, bold) <= max_w_mm {
         return text.to_string();
     }
     let chars: Vec<char> = text.chars().collect();
@@ -2615,7 +3393,7 @@ fn fit_text_to_width_mm(
         let mid = lo.midpoint(hi + 1);
         let mut cand: String = chars[..mid].iter().collect();
         cand.push_str("...");
-        if measure_text_mm(engine, &cand, font_size_mm, bold) <= max_w_mm {
+        if conservative_text_width_mm(engine, &cand, font_size_mm, bold) <= max_w_mm {
             lo = mid;
         } else {
             hi = mid - 1;
@@ -2632,52 +3410,76 @@ fn wrap_credit_lines_to_width_mm(
     font_size_mm: f64,
     max_w_mm: f64,
 ) -> Vec<String> {
+    const MAX_CREDIT_LINES: usize = 3;
     let mut out: Vec<String> = Vec::new();
     for raw in raw_lines {
-        if measure_text_mm(engine, raw, font_size_mm, false) <= max_w_mm {
+        if out.len() >= MAX_CREDIT_LINES {
+            break;
+        }
+        if conservative_text_width_mm(engine, raw, font_size_mm, false) <= max_w_mm {
             out.push(raw.clone());
             continue;
         }
-        // Word-wrap onto at most two lines, then measure-truncate the second if still wider.
-        let mut first = String::new();
-        let mut rest_idx = 0usize;
-        for (i, token) in raw.split(' ').enumerate() {
-            let candidate = if first.is_empty() {
+        let mut current = String::new();
+        for token in raw.split(' ') {
+            if token.is_empty() {
+                continue;
+            }
+            let candidate = if current.is_empty() {
                 token.to_string()
             } else {
-                format!("{first} {token}")
+                format!("{current} {token}")
             };
-            if i == 0 || measure_text_mm(engine, &candidate, font_size_mm, false) <= max_w_mm {
-                first = candidate;
-                rest_idx = i + 1;
+            if conservative_text_width_mm(engine, &candidate, font_size_mm, false) <= max_w_mm {
+                current = candidate;
+            } else if current.is_empty() {
+                // Single unbroken token wider than the box: fit-truncate it on its own line.
+                out.push(fit_text_to_width_mm(
+                    engine,
+                    token,
+                    font_size_mm,
+                    false,
+                    max_w_mm,
+                ));
+                if out.len() >= MAX_CREDIT_LINES {
+                    break;
+                }
             } else {
-                break;
+                out.push(current);
+                if out.len() >= MAX_CREDIT_LINES {
+                    current = String::new();
+                    break;
+                }
+                if conservative_text_width_mm(engine, token, font_size_mm, false) <= max_w_mm {
+                    current = token.to_string();
+                } else {
+                    current = fit_text_to_width_mm(engine, token, font_size_mm, false, max_w_mm);
+                }
             }
         }
-        let remainder: String = raw.split(' ').skip(rest_idx).collect::<Vec<_>>().join(" ");
-        out.push(fit_text_to_width_mm(engine, &first, font_size_mm, false, max_w_mm));
-        if !remainder.is_empty() && out.len() < 2 {
+        if !current.is_empty() && out.len() < MAX_CREDIT_LINES {
             out.push(fit_text_to_width_mm(
                 engine,
-                &remainder,
+                &current,
                 font_size_mm,
                 false,
                 max_w_mm,
             ));
         }
     }
-    if out.len() > 2 {
-        let joined = out[1..].join(" | ");
-        out.truncate(1);
-        out.push(fit_text_to_width_mm(
-            engine,
-            &joined,
-            font_size_mm,
-            false,
-            max_w_mm,
-        ));
-    }
     out
+}
+
+fn shorten_filename_for_credit(name: &str, max_chars: usize) -> String {
+    let count = name.chars().count();
+    if count <= max_chars || max_chars < 12 {
+        return name.to_string();
+    }
+    let head = (max_chars - 3) * 2 / 3;
+    let tail = (max_chars - 3) - head;
+    let start: String = name.chars().take(head).collect();
+    let end: String = name.chars().skip(count - tail).collect();
+    format!("{start}...{end}")
 }
 
 fn truncate_chars(text: &str, max_chars: usize) -> String {
@@ -2696,30 +3498,34 @@ fn format_data_credit_lines(dataset: &GeoRealDataset, options: &PrintMapOptions)
     {
         return vec![custom.trim().to_string()];
     }
-    let dem_name = dataset
+    let dem_raw = dataset
         .dem_path
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or(&dataset.name);
+    let dem_name = shorten_filename_for_credit(dem_raw, 48);
     let crs_label = dataset.raster.crs().code.as_deref().unwrap_or("CUSTOM CRS");
-    let line1 = format!(
-        "DATA CREDIT: DEM {dem_name} ({crs_label}, {}) | Broadsword Forge (GDAL/PROJ)",
-        dataset.raw_height_label()
-    );
+    let elev_credit = dataset.elevation_unit_credit();
+    let line1 = format!("DATA CREDIT: DEM {dem_name} ({crs_label}, {elev_credit})");
     if dataset.vector_paths.is_empty() {
-        vec![line1]
+        vec![format!("{line1} | Broadsword Forge (GDAL/PROJ)")]
     } else {
         let overlay_summary = dataset
             .vector_paths
             .iter()
             .map(|p| {
-                p.file_name()
+                let raw = p
+                    .file_name()
                     .and_then(|s| s.to_str())
-                    .unwrap_or("overlay")
+                    .unwrap_or("overlay");
+                shorten_filename_for_credit(raw, 42)
             })
             .collect::<Vec<_>>()
             .join(", ");
-        vec![line1, format!("OVERLAYS: {overlay_summary}")]
+        vec![
+            line1,
+            format!("OVERLAYS: {overlay_summary} | Broadsword Forge (GDAL/PROJ)"),
+        ]
     }
 }
 
@@ -2730,7 +3536,9 @@ fn build_sheet_labels(
     chrome: &SheetChromeGeometry,
     options: &PrintMapOptions,
     contour_interval_m: f64,
+    contours: &[ContourLevel],
     graticule: &[GraticuleLine],
+    legend_entries: &[LegendEntry],
     scale_bar_meters: f64,
 ) -> SheetLabels {
     let sx = frame.page_w_mm / 297.0;
@@ -2744,11 +3552,16 @@ fn build_sheet_labels(
     let crs_label = dataset.raster.crs().code.as_deref().unwrap_or("CUSTOM CRS");
     let ink = [28, 34, 42];
     let muted = [66, 82, 100];
+    let mut measure_engine = crate::ui_compositor::StudioTextEngine::new();
+    let header_max_w = (chrome.border_x + chrome.border_w - 5.0 * sx - chrome.sb_x).max(80.0);
 
     let mut header = Vec::new();
-    let title_str = truncate_chars(
+    let title_str = fit_text_to_width_mm(
+        &mut measure_engine,
         &format!("BROADSWORD TOPOGRAPHIC MAP - {title}"),
-        68,
+        4.5 * fs,
+        true,
+        header_max_w,
     );
     header.push(PlacedLabel {
         x_mm: chrome.sb_x,
@@ -2762,7 +3575,7 @@ fn build_sheet_labels(
         clipped_to_map: false,
     });
     let subtitle = format!(
-        "PAPER: {} ({:.0}x{:.0} mm) | SCALE 1:{} | CRS: {} | EXTENT: {:.0}x{:.0} m | ELEV: {:.0}..{:.0} m ({})",
+        "PAPER: {} ({:.0}x{:.0} mm) | SCALE 1:{} | CRS: {} | EXTENT: {:.0}x{:.0} m | ELEV: {:.0}..{:.0} m",
         options.paper_name,
         frame.page_w_mm,
         frame.page_h_mm,
@@ -2772,12 +3585,11 @@ fn build_sheet_labels(
         dataset.ground_height_m,
         dataset.min_elevation_m,
         dataset.max_elevation_m,
-        dataset.raw_height_label()
     );
     header.push(PlacedLabel {
         x_mm: chrome.sb_x,
         y_mm: chrome.border_y + 13.8 * sy,
-        text: truncate_chars(&subtitle, 165),
+        text: fit_text_to_width_mm(&mut measure_engine, &subtitle, 2.55 * fs, false, header_max_w),
         font_size_mm: 2.55 * fs,
         bold: false,
         anchor: TextAnchor::Start,
@@ -2837,10 +3649,10 @@ fn build_sheet_labels(
 
     // Place names (landmarks + named open areas) with exact measured width, frame-edge
     // clamping, deduplication, and collision avoidance.
-    let mut measure_engine = crate::ui_compositor::StudioTextEngine::new();
     let mut landmarks: Vec<PlacedLabel> = Vec::new();
     let mut placed_boxes: Vec<(f64, f64, f64, f64)> = Vec::new();
     let mut placed_anchor_pts: Vec<(String, f64, f64)> = Vec::new();
+    let mut landmark_pts: Vec<(f64, f64)> = Vec::new();
     let lm_font_mm = 2.6 * fs;
     let boxes_overlap = |a: (f64, f64, f64, f64), b: (f64, f64, f64, f64)| {
         a.0 < b.2 && b.0 < a.2 && a.1 < b.3 && b.1 < a.3
@@ -2855,7 +3667,8 @@ fn build_sheet_labels(
         }) {
             return;
         }
-        let est_w = measure_text_mm(&mut measure_engine, &label_text, font_mm, bold) + 1.4;
+        let est_w =
+            conservative_text_width_mm(&mut measure_engine, &label_text, font_mm, bold) + 1.4;
         let est_h = font_mm * 1.3;
         let pad_x = 1.6 * sx;
         let pad_y = 1.6 * sy;
@@ -2912,21 +3725,32 @@ fn build_sheet_labels(
         }
     };
     for feat in &dataset.overlays {
-        let Some(name) = feat.label.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
-            continue;
-        };
         if feat.kind == VectorOverlayKind::Landmark {
             for (gx, gy) in geometry_points(&feat.geometry) {
                 let (mx, my) = frame.geo_to_px(gx, gy);
-                place_map_name(name, mx, my, lm_font_mm, true, [26, 22, 20], false);
+                landmark_pts.push((mx, my));
+                if let Some(name) = feat.label.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    place_map_name(name, mx, my, lm_font_mm, true, [26, 22, 20], false);
+                }
             }
         } else if feat.kind == VectorOverlayKind::Feature
+            && let Some(name) = feat.label.as_deref().map(str::trim).filter(|s| !s.is_empty())
             && let Some((gx, gy)) = geometry_polygon_centroid(&feat.geometry)
         {
             let (mx, my) = frame.geo_to_px(gx, gy);
             place_map_name(name, mx, my, 2.35 * fs, false, [44, 78, 36], true);
         }
     }
+
+    // Major contour elevation labels placed along smooth sections, upright, avoiding place names.
+    let contour_labels = place_major_contour_labels(
+        contours,
+        frame,
+        dataset,
+        &placed_boxes,
+        &landmark_pts,
+        &mut measure_engine,
+    );
 
     // Scale bar labels.
     let half_label = format_metric_distance(scale_bar_meters * 0.5);
@@ -2968,17 +3792,19 @@ fn build_sheet_labels(
         },
     ];
     let scale_info_x = chrome.sb_x + chrome.sb_w + 8.0 * sx;
-    let scale_info_max_w = (chrome.sidebar_x - 3.0 * sx - scale_info_x).max(20.0);
-    let max_scale_chars = ((scale_info_max_w / (2.5 * fs * 0.56)) as usize).max(16);
+    let scale_info_max_w = (chrome.sidebar_x - 4.0 * sx - scale_info_x).max(20.0);
     scale_bar.push(PlacedLabel {
         x_mm: scale_info_x,
         y_mm: chrome.sb_y + 2.4 * sy,
-        text: truncate_chars(
+        text: fit_text_to_width_mm(
+            &mut measure_engine,
             &format!(
                 "SCALE 1:{} | CI {:.0} m | {}",
                 frame.scale_denom, contour_interval_m, crs_label
             ),
-            max_scale_chars,
+            2.65 * fs,
+            true,
+            scale_info_max_w,
         ),
         font_size_mm: 2.65 * fs,
         bold: true,
@@ -2990,13 +3816,16 @@ fn build_sheet_labels(
     scale_bar.push(PlacedLabel {
         x_mm: scale_info_x,
         y_mm: sb_label_y,
-        text: truncate_chars(
+        text: fit_text_to_width_mm(
+            &mut measure_engine,
             &format!(
                 "1 cm on page = {} on ground ({})",
                 format_metric_distance(frame.scale_denom as f64 / 100.0),
                 options.paper_name
             ),
-            max_scale_chars + 6,
+            2.35 * fs,
+            false,
+            scale_info_max_w,
         ),
         font_size_mm: 2.35 * fs,
         bold: false,
@@ -3019,7 +3848,7 @@ fn build_sheet_labels(
         clipped_to_map: false,
     }];
 
-    // Legend labels.
+    // Legend labels (only drawn classes).
     let mut legend = vec![
         PlacedLabel {
             x_mm: chrome.legend_x,
@@ -3035,7 +3864,7 @@ fn build_sheet_labels(
         PlacedLabel {
             x_mm: chrome.legend_x,
             y_mm: chrome.ramp_y - 2.0 * sy,
-            text: format!("Elevation ({})", dataset.raw_height_label()),
+            text: "Elevation (m)".to_string(),
             font_size_mm: 2.35 * fs,
             bold: false,
             anchor: TextAnchor::Start,
@@ -3066,22 +3895,11 @@ fn build_sheet_labels(
             clipped_to_map: false,
         },
     ];
-    let sym_names = [
-        "Major contour",
-        "Minor contour",
-        "Primary road",
-        "Minor road / trail",
-        "Waterway",
-        "Building",
-        "Meadow / open area",
-        "Landmark / POI",
-        "WGS84 grid",
-    ];
-    for (idx, name) in sym_names.iter().enumerate() {
+    for (idx, &entry) in legend_entries.iter().enumerate() {
         legend.push(PlacedLabel {
             x_mm: chrome.legend_x + chrome.sym_w + 3.0 * sx,
             y_mm: chrome.sym_y0 + idx as f64 * chrome.sym_step + 0.9 * sy,
-            text: (*name).to_string(),
+            text: entry.label().to_string(),
             font_size_mm: 2.45 * fs,
             bold: false,
             anchor: TextAnchor::Start,
@@ -3091,7 +3909,7 @@ fn build_sheet_labels(
         });
     }
 
-    let info_lines = [
+    let mut info_lines = vec![
         format!("PAPER: {}", options.paper_name),
         format!("SIZE: {:.0} x {:.0} mm", frame.page_w_mm, frame.page_h_mm),
         format!("SCALE: 1:{}", frame.scale_denom),
@@ -3103,23 +3921,44 @@ fn build_sheet_labels(
             dataset.raster.height(),
             dataset.mean_slope_deg
         ),
-        format!(
+    ];
+    if dataset.overlays.is_empty() {
+        info_lines.push("OVERLAYS: none".to_string());
+    } else {
+        info_lines.push(format!(
             "ROADS: {}   WATER: {}",
             dataset.overlay_count(VectorOverlayKind::Road),
             dataset.overlay_count(VectorOverlayKind::Waterway)
-        ),
-        format!(
-            "BLDGS: {}   POIS: {}",
-            dataset.overlay_count(VectorOverlayKind::Building),
-            dataset.overlay_count(VectorOverlayKind::Landmark)
-        ),
-        "ENGINE: gis-core+vector2d".to_string(),
-    ];
+        ));
+        let areas = dataset.overlay_count(VectorOverlayKind::Feature);
+        if areas > 0 {
+            info_lines.push(format!(
+                "BLDGS: {}  AREAS: {}  POIS: {}",
+                dataset.overlay_count(VectorOverlayKind::Building),
+                areas,
+                dataset.overlay_count(VectorOverlayKind::Landmark)
+            ));
+        } else {
+            info_lines.push(format!(
+                "BLDGS: {}   POIS: {}",
+                dataset.overlay_count(VectorOverlayKind::Building),
+                dataset.overlay_count(VectorOverlayKind::Landmark)
+            ));
+        }
+    }
+    info_lines.push("ENGINE: gis-core+vector2d".to_string());
+    let sidebar_text_max_w = (chrome.legend_w - 1.0 * sx).max(20.0);
     for (idx, line) in info_lines.iter().enumerate() {
         legend.push(PlacedLabel {
             x_mm: chrome.legend_x,
             y_mm: chrome.info_y0 + idx as f64 * chrome.info_step,
-            text: truncate_chars(line, 34),
+            text: fit_text_to_width_mm(
+                &mut measure_engine,
+                line,
+                2.35 * fs,
+                false,
+                sidebar_text_max_w,
+            ),
             font_size_mm: 2.35 * fs,
             bold: false,
             anchor: TextAnchor::Start,
@@ -3129,9 +3968,10 @@ fn build_sheet_labels(
         });
     }
 
-    // Data credit lines measured against the exact left footer width so they never cross the sidebar border.
-    let credit_font_mm = 2.2 * fs;
-    let credit_max_w = (chrome.sidebar_x - 5.0 * sx - chrome.sb_x).max(40.0);
+    // Data credit lines measured conservatively against the left footer width so they
+    // never cross the sidebar divider in either PNG or SVG.
+    let credit_font_mm = 2.15 * fs;
+    let credit_max_w = (chrome.sidebar_x - 6.0 * sx - chrome.sb_x).max(40.0);
     let raw_credit_lines = format_data_credit_lines(dataset, options);
     let fitted_credit_lines = wrap_credit_lines_to_width_mm(
         &mut measure_engine,
@@ -3139,15 +3979,13 @@ fn build_sheet_labels(
         credit_font_mm,
         credit_max_w,
     );
+    let credit_step = 3.8 * sy;
+    let credit_count = fitted_credit_lines.len();
     let credit: Vec<PlacedLabel> = fitted_credit_lines
         .iter()
         .enumerate()
         .map(|(idx, line)| {
-            let y_mm = if fitted_credit_lines.len() == 1 {
-                chrome.credit_y
-            } else {
-                chrome.credit_y - 4.0 * sy + idx as f64 * 4.0 * sy
-            };
+            let y_mm = chrome.credit_y - ((credit_count.saturating_sub(1) - idx) as f64) * credit_step;
             PlacedLabel {
                 x_mm: chrome.sb_x,
                 y_mm,
@@ -3165,11 +4003,160 @@ fn build_sheet_labels(
     SheetLabels {
         header,
         graticule: graticule_labels,
+        contour_labels,
         landmarks,
         scale_bar,
         north_arrow,
         legend,
         credit,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_rotated_contour_label_bgra(
+    engine: &mut crate::ui_compositor::StudioTextEngine,
+    bgra: &mut [u32],
+    fb_w: usize,
+    fb_h: usize,
+    xform: PageTransform,
+    label: &ContourLabel,
+    clip: [i32; 4],
+) {
+    let font_px = (xform.len(label.font_size_mm) as f32).clamp(6.0, 48.0);
+    let text_w = engine.measure_width_px(&label.text, font_px, false);
+    let pad = 8usize;
+    let tile_w = (text_w.ceil() as usize + pad * 2).max(16);
+    let tile_h = ((font_px * 1.8).ceil() as usize + pad * 2).max(16);
+    let tile_cx = tile_w as f32 * 0.5;
+    let tile_cy = tile_h as f32 * 0.5;
+    let draw_x = tile_cx - text_w * 0.5;
+    let draw_y = tile_cy - font_px * 0.46;
+    let tile_clip = [0, 0, tile_w as i32, tile_h as i32];
+
+    // Render halo and glyph coverage masks as white on black so alpha is exact.
+    let mut halo_tile = vec![0xff00_0000u32; tile_w * tile_h];
+    let r = (font_px * 0.13).clamp(1.1, 2.0);
+    let d = r * 0.72;
+    let offsets = [
+        (-r, 0.0),
+        (r, 0.0),
+        (0.0, -r),
+        (0.0, r),
+        (-d, -d),
+        (d, -d),
+        (-d, d),
+        (d, d),
+        (-0.6, 0.0),
+        (0.6, 0.0),
+        (0.0, -0.6),
+        (0.0, 0.6),
+    ];
+    for (ox, oy) in offsets {
+        engine.draw_text_px(
+            &mut halo_tile,
+            tile_w,
+            tile_h,
+            draw_x + ox,
+            draw_y + oy,
+            font_px,
+            false,
+            &label.text,
+            [255, 255, 255, 255],
+            tile_clip,
+        );
+    }
+
+    let mut fg_tile = vec![0xff00_0000u32; tile_w * tile_h];
+    engine.draw_text_px(
+        &mut fg_tile,
+        tile_w,
+        tile_h,
+        draw_x,
+        draw_y,
+        font_px,
+        false,
+        &label.text,
+        [255, 255, 255, 255],
+        tile_clip,
+    );
+
+    let (cx_px, cy_px) = xform.pt(label.cx_mm, label.cy_mm);
+    let ca = label.angle_rad.cos();
+    let sa = label.angle_rad.sin();
+    let half_w = tile_w as f64 * 0.5;
+    let half_h = tile_h as f64 * 0.5;
+    let rx = half_w * ca.abs() + half_h * sa.abs();
+    let ry = half_w * sa.abs() + half_h * ca.abs();
+
+    let min_x = ((cx_px - rx).floor() as i32).max(clip[0]).max(0);
+    let max_x = ((cx_px + rx).ceil() as i32).min(clip[2]).min(fb_w as i32);
+    let min_y = ((cy_px - ry).floor() as i32).max(clip[1]).max(0);
+    let max_y = ((cy_px + ry).ceil() as i32).min(clip[3]).min(fb_h as i32);
+
+    let sample_mask = |tile: &[u32], sx: f64, sy: f64| -> f32 {
+        let x0 = sx.floor() as isize;
+        let y0 = sy.floor() as isize;
+        let fx = (sx - x0 as f64) as f32;
+        let fy = (sy - y0 as f64) as f32;
+        let at = |ix: isize, iy: isize| -> f32 {
+            if ix < 0 || iy < 0 || ix >= tile_w as isize || iy >= tile_h as isize {
+                0.0
+            } else {
+                (((tile[iy as usize * tile_w + ix as usize] >> 16) & 0xff) as f32) / 255.0
+            }
+        };
+        let v00 = at(x0, y0);
+        let v10 = at(x0 + 1, y0);
+        let v01 = at(x0, y0 + 1);
+        let v11 = at(x0 + 1, y0 + 1);
+        let top = v00 + (v10 - v00) * fx;
+        let bot = v01 + (v11 - v01) * fx;
+        top + (bot - top) * fy
+    };
+
+    let halo_col = [248.0_f32, 244.0_f32, 234.0_f32];
+    let fg_col = [
+        f32::from(label.color[0]),
+        f32::from(label.color[1]),
+        f32::from(label.color[2]),
+    ];
+
+    for py in min_y..max_y {
+        let dy = (py as f64 + 0.5) - cy_px;
+        for px in min_x..max_x {
+            let dx = (px as f64 + 0.5) - cx_px;
+            let u = dx * ca + dy * sa;
+            let v = -dx * sa + dy * ca;
+            let tx = u + half_w - 0.5;
+            let ty = v + half_h - 0.5;
+            if tx < -1.0 || ty < -1.0 || tx > tile_w as f64 || ty > tile_h as f64 {
+                continue;
+            }
+            let ha = (sample_mask(&halo_tile, tx, ty) * 0.96).clamp(0.0, 1.0);
+            let fa = sample_mask(&fg_tile, tx, ty).clamp(0.0, 1.0);
+            if ha <= 1e-3 && fa <= 1e-3 {
+                continue;
+            }
+            let idx = py as usize * fb_w + px as usize;
+            let dst = bgra[idx];
+            let mut r = ((dst >> 16) & 0xff) as f32;
+            let mut g = ((dst >> 8) & 0xff) as f32;
+            let mut b = (dst & 0xff) as f32;
+            if ha > 1e-3 {
+                r = r * (1.0 - ha) + halo_col[0] * ha;
+                g = g * (1.0 - ha) + halo_col[1] * ha;
+                b = b * (1.0 - ha) + halo_col[2] * ha;
+            }
+            if fa > 1e-3 {
+                r = r * (1.0 - fa) + fg_col[0] * fa;
+                g = g * (1.0 - fa) + fg_col[1] * fa;
+                b = b * (1.0 - fa) + fg_col[2] * fa;
+            }
+            bgra[idx] = 0xff00_0000
+                | ((r.clamp(0.0, 255.0).round() as u32) << 16)
+                | ((g.clamp(0.0, 255.0).round() as u32) << 8)
+                | (b.clamp(0.0, 255.0).round() as u32);
+        }
     }
 }
 
@@ -3202,6 +4189,9 @@ fn render_labels_into_rgba(
     let full_clip = [0, 0, width as i32, height as i32];
 
     let mut engine = crate::ui_compositor::StudioTextEngine::new();
+    for cl in &labels.contour_labels {
+        draw_rotated_contour_label_bgra(&mut engine, &mut bgra, w, h, xform, cl, map_clip);
+    }
     for label in labels.all() {
         let font_px = (xform.len(label.font_size_mm) as f32).clamp(6.0, 48.0);
         let (px, py_baseline) = xform.pt(label.x_mm, label.y_mm);
@@ -3306,6 +4296,7 @@ fn build_print_svg(
     options: &PrintMapOptions,
     contours: &[ContourLevel],
     graticule: &[GraticuleLine],
+    legend_entries: &[LegendEntry],
     scale_bar_meters: f64,
     labels: &SheetLabels,
 ) -> String {
@@ -3321,12 +4312,11 @@ fn build_print_svg(
     );
     let _ = writeln!(
         svg,
-        "<desc>Paper {} ({pw:.0} x {ph:.0} mm). Scale 1:{}. Source CRS {}. Map CRS {}. Elevations {}.</desc>",
+        "<desc>Paper {} ({pw:.0} x {ph:.0} mm). Scale 1:{}. Source CRS {}. Map CRS {}. Elevations in m.</desc>",
         xml_escape(&options.paper_name),
         frame.scale_denom,
         xml_escape(&dataset.source_crs),
         xml_escape(dataset.raster.crs_definition()),
-        dataset.raw_height_label()
     );
     svg.push_str("<defs>\n");
     let _ = writeln!(
@@ -3569,6 +4559,26 @@ fn build_print_svg(
     }
     svg.push_str("</g>\n");
 
+    // 4b. Major contour elevation labels (upright along contour lines, with halo and carved gaps).
+    svg.push_str("<g id=\"contour-labels\" clip-path=\"url(#map-clip)\">\n");
+    for cl in &labels.contour_labels {
+        let deg = cl.angle_rad.to_degrees();
+        let y_shift = cl.font_size_mm * 0.34;
+        let _ = writeln!(
+            svg,
+            "  <text x=\"0\" y=\"{y_shift:.2}\" transform=\"translate({:.2} {:.2}) rotate({deg:.1})\" text-anchor=\"middle\" data-elevation-m=\"{:.0}\" data-angle-deg=\"{deg:.1}\" fill=\"#{:02x}{:02x}{:02x}\" font-family=\"sans-serif\" font-size=\"{:.2}\" paint-order=\"stroke\" stroke=\"#f8f4ea\" stroke-width=\"0.95\" stroke-linejoin=\"round\">{}</text>",
+            cl.cx_mm,
+            cl.cy_mm,
+            cl.elevation_m,
+            cl.color[0],
+            cl.color[1],
+            cl.color[2],
+            cl.font_size_mm,
+            xml_escape(&cl.text)
+        );
+    }
+    svg.push_str("</g>\n");
+
     // 5. Neatline frame.
     let _ = writeln!(
         svg,
@@ -3643,78 +4653,90 @@ fn build_print_svg(
     let sym_x0 = chrome.legend_x;
     let sym_x1 = chrome.legend_x + chrome.sym_w;
     let sym_y = |row: usize| chrome.sym_y0 + row as f64 * chrome.sym_step;
-    let _ = writeln!(
-        svg,
-        "  <line x1=\"{sym_x0:.2}\" y1=\"{:.2}\" x2=\"{sym_x1:.2}\" y2=\"{:.2}\" stroke=\"#56341a\" stroke-width=\"0.48\"/>",
-        sym_y(0),
-        sym_y(0)
-    );
-    let _ = writeln!(
-        svg,
-        "  <line x1=\"{sym_x0:.2}\" y1=\"{:.2}\" x2=\"{sym_x1:.2}\" y2=\"{:.2}\" stroke=\"#88623e\" stroke-width=\"0.26\"/>",
-        sym_y(1),
-        sym_y(1)
-    );
-    let _ = writeln!(
-        svg,
-        "  <line x1=\"{sym_x0:.2}\" y1=\"{:.2}\" x2=\"{sym_x1:.2}\" y2=\"{:.2}\" stroke=\"#302016\" stroke-width=\"1.15\" stroke-linecap=\"round\"/>",
-        sym_y(2),
-        sym_y(2)
-    );
-    let _ = writeln!(
-        svg,
-        "  <line x1=\"{sym_x0:.2}\" y1=\"{:.2}\" x2=\"{sym_x1:.2}\" y2=\"{:.2}\" stroke=\"#e89224\" stroke-width=\"0.65\" stroke-linecap=\"round\"/>",
-        sym_y(2),
-        sym_y(2)
-    );
-    let _ = writeln!(
-        svg,
-        "  <line x1=\"{sym_x0:.2}\" y1=\"{:.2}\" x2=\"{sym_x1:.2}\" y2=\"{:.2}\" stroke=\"#362a22\" stroke-width=\"0.90\" stroke-linecap=\"round\"/>",
-        sym_y(3),
-        sym_y(3)
-    );
-    let _ = writeln!(
-        svg,
-        "  <line x1=\"{sym_x0:.2}\" y1=\"{:.2}\" x2=\"{sym_x1:.2}\" y2=\"{:.2}\" stroke=\"#f4d472\" stroke-width=\"0.48\" stroke-linecap=\"round\"/>",
-        sym_y(3),
-        sym_y(3)
-    );
-    let _ = writeln!(
-        svg,
-        "  <line x1=\"{sym_x0:.2}\" y1=\"{:.2}\" x2=\"{sym_x1:.2}\" y2=\"{:.2}\" stroke=\"#2070b8\" stroke-width=\"0.70\" stroke-linecap=\"round\"/>",
-        sym_y(4),
-        sym_y(4)
-    );
-    let _ = writeln!(
-        svg,
-        "  <rect x=\"{:.2}\" y=\"{:.2}\" width=\"{:.2}\" height=\"2.80\" fill=\"#524a44\" stroke=\"#241e1a\" stroke-width=\"0.28\"/>",
-        sym_x0 + chrome.sym_w * 0.25,
-        sym_y(5) - 1.4,
-        chrome.sym_w * 0.5
-    );
-    let _ = writeln!(
-        svg,
-        "  <rect x=\"{:.2}\" y=\"{:.2}\" width=\"{:.2}\" height=\"2.70\" fill=\"#8eb07c\" fill-opacity=\"0.42\" stroke=\"#4a743e\" stroke-width=\"0.35\"/>",
-        sym_x0 + chrome.sym_w * 0.15,
-        sym_y(6) - 1.35,
-        chrome.sym_w * 0.7
-    );
-    let poi_cx = sym_x0 + chrome.sym_w * 0.5;
-    let poi_cy = sym_y(7);
-    let _ = writeln!(
-        svg,
-        "  <polygon points=\"{poi_cx:.2},{:.2} {:.2},{poi_cy:.2} {poi_cx:.2},{:.2} {:.2},{poi_cy:.2}\" fill=\"#c62a2a\" stroke=\"#fffcf5\" stroke-width=\"0.45\"/>",
-        poi_cy - 1.35,
-        poi_cx + 1.35,
-        poi_cy + 1.35,
-        poi_cx - 1.35
-    );
-    let _ = writeln!(
-        svg,
-        "  <line x1=\"{sym_x0:.2}\" y1=\"{:.2}\" x2=\"{sym_x1:.2}\" y2=\"{:.2}\" stroke=\"#2a4460\" stroke-width=\"0.28\" stroke-opacity=\"0.65\"/>",
-        sym_y(8),
-        sym_y(8)
-    );
+    for (row, &entry) in legend_entries.iter().enumerate() {
+        let y = sym_y(row);
+        match entry {
+            LegendEntry::MajorContour => {
+                let _ = writeln!(
+                    svg,
+                    "  <line x1=\"{sym_x0:.2}\" y1=\"{y:.2}\" x2=\"{sym_x1:.2}\" y2=\"{y:.2}\" stroke=\"#56341a\" stroke-width=\"0.48\"/>"
+                );
+            }
+            LegendEntry::MinorContour => {
+                let _ = writeln!(
+                    svg,
+                    "  <line x1=\"{sym_x0:.2}\" y1=\"{y:.2}\" x2=\"{sym_x1:.2}\" y2=\"{y:.2}\" stroke=\"#88623e\" stroke-width=\"0.26\"/>"
+                );
+            }
+            LegendEntry::PrimaryRoad => {
+                let _ = writeln!(
+                    svg,
+                    "  <line x1=\"{sym_x0:.2}\" y1=\"{y:.2}\" x2=\"{sym_x1:.2}\" y2=\"{y:.2}\" stroke=\"#302016\" stroke-width=\"1.15\" stroke-linecap=\"round\"/>"
+                );
+                let _ = writeln!(
+                    svg,
+                    "  <line x1=\"{sym_x0:.2}\" y1=\"{y:.2}\" x2=\"{sym_x1:.2}\" y2=\"{y:.2}\" stroke=\"#e89224\" stroke-width=\"0.65\" stroke-linecap=\"round\"/>"
+                );
+            }
+            LegendEntry::MinorRoad => {
+                let _ = writeln!(
+                    svg,
+                    "  <line x1=\"{sym_x0:.2}\" y1=\"{y:.2}\" x2=\"{sym_x1:.2}\" y2=\"{y:.2}\" stroke=\"#362a22\" stroke-width=\"0.90\" stroke-linecap=\"round\"/>"
+                );
+                let _ = writeln!(
+                    svg,
+                    "  <line x1=\"{sym_x0:.2}\" y1=\"{y:.2}\" x2=\"{sym_x1:.2}\" y2=\"{y:.2}\" stroke=\"#f4d472\" stroke-width=\"0.48\" stroke-linecap=\"round\"/>"
+                );
+            }
+            LegendEntry::Waterway => {
+                let _ = writeln!(
+                    svg,
+                    "  <line x1=\"{sym_x0:.2}\" y1=\"{y:.2}\" x2=\"{sym_x1:.2}\" y2=\"{y:.2}\" stroke=\"#2070b8\" stroke-width=\"0.70\" stroke-linecap=\"round\"/>"
+                );
+            }
+            LegendEntry::Building => {
+                let _ = writeln!(
+                    svg,
+                    "  <rect x=\"{:.2}\" y=\"{:.2}\" width=\"{:.2}\" height=\"2.80\" fill=\"#524a44\" stroke=\"#241e1a\" stroke-width=\"0.28\"/>",
+                    sym_x0 + chrome.sym_w * 0.25,
+                    y - 1.4,
+                    chrome.sym_w * 0.5
+                );
+            }
+            LegendEntry::OpenArea => {
+                let _ = writeln!(
+                    svg,
+                    "  <rect x=\"{:.2}\" y=\"{:.2}\" width=\"{:.2}\" height=\"2.70\" fill=\"#8eb07c\" fill-opacity=\"0.42\" stroke=\"#4a743e\" stroke-width=\"0.35\"/>",
+                    sym_x0 + chrome.sym_w * 0.15,
+                    y - 1.35,
+                    chrome.sym_w * 0.7
+                );
+            }
+            LegendEntry::OtherLine => {
+                let _ = writeln!(
+                    svg,
+                    "  <line x1=\"{sym_x0:.2}\" y1=\"{y:.2}\" x2=\"{sym_x1:.2}\" y2=\"{y:.2}\" stroke=\"#4a743e\" stroke-width=\"0.45\" stroke-linecap=\"round\"/>"
+                );
+            }
+            LegendEntry::Landmark => {
+                let poi_cx = sym_x0 + chrome.sym_w * 0.5;
+                let _ = writeln!(
+                    svg,
+                    "  <polygon points=\"{poi_cx:.2},{:.2} {:.2},{y:.2} {poi_cx:.2},{:.2} {:.2},{y:.2}\" fill=\"#c62a2a\" stroke=\"#fffcf5\" stroke-width=\"0.45\"/>",
+                    y - 1.35,
+                    poi_cx + 1.35,
+                    y + 1.35,
+                    poi_cx - 1.35
+                );
+            }
+            LegendEntry::Graticule => {
+                let _ = writeln!(
+                    svg,
+                    "  <line x1=\"{sym_x0:.2}\" y1=\"{y:.2}\" x2=\"{sym_x1:.2}\" y2=\"{y:.2}\" stroke=\"#2a4460\" stroke-width=\"0.28\" stroke-opacity=\"0.65\"/>"
+                );
+            }
+        }
+    }
     let _ = writeln!(
         svg,
         "  <line x1=\"{:.2}\" y1=\"{:.2}\" x2=\"{:.2}\" y2=\"{:.2}\" stroke=\"#78808a\" stroke-width=\"0.24\"/>",
@@ -3752,13 +4774,7 @@ fn emit_svg_line_overlay(
 ) {
     match feat.kind {
         VectorOverlayKind::Road => {
-            let is_major = feat.highway.as_deref().is_some_and(|h| {
-                matches!(
-                    h,
-                    "motorway" | "trunk" | "primary" | "secondary" | "tertiary"
-                )
-            });
-            let (casing_w, inner_w, inner_col) = if is_major {
+            let (casing_w, inner_w, inner_col) = if is_major_road(feat) {
                 ("1.25", "0.72", "#e89224")
             } else {
                 ("0.95", "0.52", "#f4d472")
@@ -3835,21 +4851,25 @@ pub fn export_print_map(
         frame.page_w_mm,
         frame.page_h_mm,
     );
-    let (contour_interval_m, contours) = extract_contours(dataset, &frame, options);
-    let contour_segment_count: usize = contours.iter().map(|l| l.segments.len()).sum();
+    let (contour_interval_m, mut contours) = extract_contours(dataset, &frame, options);
     let graticule = build_graticule(dataset, &frame, options)?;
+    let legend_entries = collect_legend_entries(dataset, &contours, &graticule);
     let max_bar_mm = (frame.sidebar_x_mm - frame.border_mm - 90.0).clamp(32.0, 76.0);
     let (scale_bar_meters, scale_bar_mm) = choose_scale_bar_meters(frame.scale_denom, max_bar_mm);
-    let chrome = SheetChromeGeometry::from_frame(&frame, scale_bar_mm);
+    let chrome = SheetChromeGeometry::from_frame(&frame, scale_bar_mm, legend_entries.len());
     let labels = build_sheet_labels(
         dataset,
         &frame,
         &chrome,
         options,
         contour_interval_m,
+        &contours,
         &graticule,
+        &legend_entries,
         scale_bar_meters,
     );
+    mask_contour_segments_for_labels(&mut contours, &labels.contour_labels);
+    let contour_segment_count: usize = contours.iter().map(|l| l.segments.len()).sum();
 
     let svg_text = build_print_svg(
         dataset,
@@ -3858,6 +4878,7 @@ pub fn export_print_map(
         options,
         &contours,
         &graticule,
+        &legend_entries,
         scale_bar_meters,
         &labels,
     );
@@ -3871,6 +4892,7 @@ pub fn export_print_map(
         options,
         &contours,
         &graticule,
+        &legend_entries,
     );
     let rendered = render_vector_scene(&scene, options.width, options.height)
         .map_err(|e| format!("vector2d print map render failed: {e}"))?;
