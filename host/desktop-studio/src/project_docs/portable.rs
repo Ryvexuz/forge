@@ -128,7 +128,7 @@ mod tests {
 
     fn media_payload() -> String {
         let mut app = DesktopStudioApp::new_cpu_preview();
-        app.workspace.interactive.media.playhead_sec = 1.0;
+        app.workspace.interactive.media.clips[0].name = "Opening".into();
         media_ws::capture(&app)
             .expect("capture media")
             .expect("edited media")

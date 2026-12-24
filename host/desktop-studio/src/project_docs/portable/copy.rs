@@ -1,10 +1,10 @@
 //! Copies the files the artifact index records into a portable folder. Only
 //! recorded paths are read. Each one must match its recorded size and SHA-256.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fs::{self, File, Metadata};
 use std::io::{self, Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use foundation::sha256::Sha256Hasher;
 
@@ -282,6 +282,7 @@ impl Output {
 mod tests {
     use super::*;
     use crate::project_docs::artifact_index::ArtifactIndex;
+    use std::path::PathBuf;
 
     fn scratch() -> PathBuf {
         crate::scratch::create_dir(

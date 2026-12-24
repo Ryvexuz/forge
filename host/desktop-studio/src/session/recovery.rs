@@ -55,6 +55,18 @@ impl EditRevision {
 
 type OwnedCopy = (PathBuf, [u8; 32]);
 
+/// How to open a recovery copy, and what it needs to stay readable.
+pub(crate) fn open_copy(file: &Path) -> String {
+    let mut message = format!(
+        "Open the recovery copy with --session \"{}\"",
+        file.display()
+    );
+    if super::archive::selected(file) {
+        message.push_str(". Keep the assets folder beside it");
+    }
+    message
+}
+
 fn unchanged_copy(path: &Path, digest: &[u8; 32]) -> bool {
     path.symlink_metadata().is_ok_and(|m| m.is_file())
         && storage::read(path).is_ok_and(|text| sha256(text.as_bytes()) == *digest)
@@ -340,10 +352,7 @@ impl Recovery {
                 );
             }
             if let Some(file) = self.path() {
-                let mut message = format!(
-                    "{save}. Open the recovery copy with --session \"{}\"",
-                    file.display()
-                );
+                let mut message = format!("{save}. {}", open_copy(file));
                 if let Some(notice) = self.omission_warning() {
                     message.push_str(". ");
                     message.push_str(&notice);

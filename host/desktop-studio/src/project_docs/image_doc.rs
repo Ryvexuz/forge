@@ -29,8 +29,8 @@ const MAX_DIM: u32 = 4096;
 const MAX_LAYERS: usize = 64;
 const MAX_LAYER_NAME_BYTES: usize = 1024;
 /// Caps total decompressed tile memory across all layers to prevent zip-bomb DoS.
-const MAX_TOTAL_PIXEL_TILES: usize = 256;
-const MAX_TOTAL_MASK_TILES: usize = 256;
+pub(crate) const MAX_TOTAL_PIXEL_TILES: usize = 256;
+pub(crate) const MAX_TOTAL_MASK_TILES: usize = 256;
 /// Upper bounds on compressed binary tile size before base64 decoding.
 pub(crate) const MAX_COMPRESSED_RGBA_TILE_BYTES: usize = 1_200_000;
 pub(crate) const MAX_COMPRESSED_MASK_TILE_BYTES: usize = 350_000;
