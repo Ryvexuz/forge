@@ -569,7 +569,7 @@ impl ExportDestination {
 
 /// The sanitized leaves are ASCII. Reserve portable, case-insensitive keys
 /// for all literal leaves first, including those resembling a generated suffix.
-fn stem_names<'a>(names: impl Iterator<Item = &'a str>) -> Vec<(String, PathBuf)> {
+pub(crate) fn stem_names<'a>(names: impl Iterator<Item = &'a str>) -> Vec<(String, PathBuf)> {
     let stems: Vec<_> = names
         .enumerate()
         .map(|(i, name)| (name, sanitize_stem_filename(name, i)))

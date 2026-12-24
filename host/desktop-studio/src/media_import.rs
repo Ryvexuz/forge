@@ -305,10 +305,16 @@ pub(crate) struct ExportSources {
 
 impl DesktopStudioApp {
     pub(crate) fn export_sources(&self) -> ExportSources {
-        let clips = &self.workspace.interactive.media.clips;
         ExportSources {
             project: self.project_path(),
             policy: self.session_files.policy.clone(),
+            ..self.bound_footage_sources()
+        }
+    }
+
+    pub(crate) fn bound_footage_sources(&self) -> ExportSources {
+        let clips = &self.workspace.interactive.media.clips;
+        ExportSources {
             footage: self
                 .media_import
                 .bindings(clips)
@@ -316,6 +322,7 @@ impl DesktopStudioApp {
                 .map(|f| f.path)
                 .collect(),
             access: self.media_import.access.clone(),
+            ..ExportSources::default()
         }
     }
 }
@@ -333,7 +340,7 @@ impl ExportSources {
         let resolve = |path: &Path| {
             path.canonicalize()
                 .or_else(|err| match err.kind() {
-                    std::io::ErrorKind::NotFound => {
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory => {
                         // An unsaved or removed file may still have a real
                         // parent. Resolve aliases such as dir/../edit.mp4.
                         let absolute = std::path::absolute(path)?;

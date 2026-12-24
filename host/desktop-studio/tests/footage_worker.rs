@@ -313,6 +313,119 @@ fn live_delivery_preserves_its_own_mix_when_reused_as_bound_footage() {
 const VIDEO: &[u8] =
     include_bytes!("../../../platform/mediaio/tests/fixtures/codec/pattern_256x256_4f.mp4");
 
+fn confirm_save_as(app: &mut App, path: &Path) -> Result<PathBuf, String> {
+    use desktop_studio::path_requests::{PathRequestKind, PathRequestOutcome};
+
+    app.open_path_request(PathRequestKind::ProjectSaveAs, path.display().to_string());
+    assert!(matches!(
+        app.submit_path_request().unwrap(),
+        PathRequestOutcome::NeedsOverwriteConfirmation { .. }
+    ));
+    app.confirm_path_overwrite()
+}
+
+#[test]
+fn save_with_footage_keeps_the_clip_and_dirty_project_after_overwrite_confirmation() {
+    let dir = Edit(scratch::create_dir(std::env::temp_dir(), "save over clip"));
+    let path = dir.0.join("clip.mp4");
+    let project = dir.0.join("edit.bssession");
+    fs::write(&path, VIDEO).unwrap();
+    let mut app = App::new_cpu_preview();
+    app.save_project_as(&project).unwrap();
+    let original = fs::read(&project).unwrap();
+    app.bind_media_clip(1, &path).unwrap();
+    assert!(app.project_is_dirty());
+
+    let result = confirm_save_as(&mut app, &path);
+    assert!(fs::read(&path).unwrap() == VIDEO);
+    let err = result.unwrap_err();
+    assert!(
+        err.contains("bound footage") && err.contains("clip.mp4"),
+        "{err}"
+    );
+    assert_eq!(app.project_path().as_ref(), Some(&project));
+    assert_eq!(fs::read(&project).unwrap(), original);
+    assert!(app.project_is_dirty());
+    assert!(app.cancel_path_request());
+    assert_eq!(app.save_project().unwrap(), project);
+    assert!(!app.project_is_dirty());
+    let mut cold = App::new_cpu_preview();
+    cold.open_project(&project).unwrap();
+    let clips = cold.media_footage();
+    assert_eq!(clips[0].footage.path, path);
+    assert_eq!(clips[0].problem, None);
+    assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 2);
+}
+
+#[test]
+fn save_with_footage_reserves_the_offline_name_and_allows_an_unrelated_save() {
+    let dir = Edit(scratch::create_dir(std::env::temp_dir(), "missing clip"));
+    let folder = dir.0.join("media");
+    let source = folder.join("clip.mp4");
+    let retained = dir.0.join("retained.mp4");
+    let project = dir.0.join("edit.bssession");
+    fs::create_dir(&folder).unwrap();
+    fs::write(&source, VIDEO).unwrap();
+    let mut app = App::new_cpu_preview();
+    app.bind_media_clip(1, &source).unwrap();
+    fs::rename(&source, &retained).unwrap();
+    let result = app.save_project_as(&source);
+    assert!(!source.exists());
+    let err = result.unwrap_err();
+    assert!(
+        err.contains("bound footage") && err.contains("clip.mp4"),
+        "{err}"
+    );
+    assert!(app.project_path().is_none());
+
+    // The old media directory is now a file. The offline clip must still
+    // round trip and pick up the footage when its folder is restored.
+    fs::remove_dir(&folder).unwrap();
+    fs::write(&folder, b"placeholder").unwrap();
+    app.save_project_as(&project).unwrap();
+    let mut cold = App::new_cpu_preview();
+    cold.open_project(&project).unwrap();
+    let offline = cold.media_footage();
+    assert_eq!(offline[0].footage.path, source);
+    assert_eq!(
+        offline[0].problem,
+        Some(desktop_studio::media_import::FootageError::Missing(
+            source.clone()
+        ))
+    );
+    assert_eq!(fs::read(&folder).unwrap(), b"placeholder");
+    fs::remove_file(&folder).unwrap();
+    fs::create_dir(&folder).unwrap();
+    fs::rename(&retained, &source).unwrap();
+    assert_eq!(cold.media_footage()[0].problem, None);
+    assert!(fs::read(&source).unwrap() == VIDEO);
+}
+
+#[cfg(unix)]
+#[test]
+fn save_with_footage_follows_a_source_link_and_allows_an_independent_name() {
+    let dir = Edit(scratch::create_dir(std::env::temp_dir(), "source link"));
+    let clip = dir.0.join("clip.mp4");
+    let alias = dir.0.join("alias.mp4");
+    let separate = dir.0.join("edit.bssession");
+    fs::write(&clip, VIDEO).unwrap();
+    std::os::unix::fs::symlink(&clip, &alias).unwrap();
+    fs::hard_link(&clip, &separate).unwrap();
+    let mut app = App::new_cpu_preview();
+    app.bind_media_clip(1, &alias).unwrap();
+    let result = confirm_save_as(&mut app, &clip);
+    assert!(fs::read(&alias).unwrap() == VIDEO);
+    assert!(result.unwrap_err().contains("bound footage"));
+    assert!(app.cancel_path_request());
+    assert_eq!(confirm_save_as(&mut app, &separate).unwrap(), separate);
+    assert!(fs::read(&clip).unwrap() == VIDEO);
+    let mut cold = App::new_cpu_preview();
+    cold.open_project(&separate).unwrap();
+    let clips = cold.media_footage();
+    assert_eq!(clips[0].footage.path, alias);
+    assert_eq!(clips[0].problem, None);
+}
+
 #[test]
 fn open_project_is_not_a_viewport_export_target_even_after_confirmation() {
     use desktop_studio::path_requests::AuthoringPathKind;
