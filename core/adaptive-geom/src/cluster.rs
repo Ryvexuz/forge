@@ -109,14 +109,7 @@ impl SourceMesh {
             let n = normalize3_or(normals[i], [0.0, 1.0, 0.0]);
             normals[i] = n;
             let elev = ((positions[i][1] - base_h) / span_h).clamp(0.0, 1.0);
-            let slope = 1.0 - n[1].clamp(0.0, 1.0);
-            colors[i] = if elev > 0.72 && slope < 0.35 {
-                [0.88, 0.91, 0.95]
-            } else if slope > 0.25 || elev > 0.55 {
-                [0.42, 0.41, 0.44]
-            } else {
-                [0.16 + 0.14 * elev, 0.38 + 0.12 * elev, 0.14]
-            };
+            colors[i] = Self::alpine_color(elev, n[1]);
         }
 
         Ok(Self {
@@ -126,6 +119,19 @@ impl SourceMesh {
             indices,
             is_foliage: false,
         })
+    }
+
+    /// Heightfield color for a normalized elevation and the vertical component
+    /// of its unit normal. A palette change can reuse it without rebuilding geometry.
+    pub fn alpine_color(elevation: f32, normal_y: f32) -> [f32; 3] {
+        let slope = 1.0 - normal_y.clamp(0.0, 1.0);
+        if elevation > 0.72 && slope < 0.35 {
+            [0.88, 0.91, 0.95]
+        } else if slope > 0.25 || elevation > 0.55 {
+            [0.42, 0.41, 0.44]
+        } else {
+            [0.16 + 0.14 * elevation, 0.38 + 0.12 * elevation, 0.14]
+        }
     }
 
     /// Generates a smooth undulating alpine terrain grid with `nx * nz * 2` triangles.

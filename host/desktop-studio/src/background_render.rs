@@ -1,7 +1,7 @@
 //! Freeze the submitted beauty scene on the caller. Workers own all inputs and never load a demo.
 use crate::{
-    DesktopStudioApp, SUN_PRESETS, SourceMesh, ViewportAovMode, ViewportQualityMode,
-    VisBufferSceneSource, background_jobs::BackgroundJobContext, live_viewport, model_editor,
+    DesktopStudioApp, SourceMesh, ViewportAovMode, ViewportQualityMode, VisBufferSceneSource,
+    app::frame::sun_preset, background_jobs::BackgroundJobContext, live_viewport, model_editor,
 };
 use gpu::{
     compute_rt::{GpuPathTracer, cpu_trace_scene_with_options},
@@ -140,9 +140,8 @@ impl Snapshot {
                 let mut camera =
                     RtCamera::look_at([0.; 3], view.forward, [0., 1., 0.], view.fov_y_rad, 0., 1.);
                 camera.origin = view.eye;
-                let preset = SUN_PRESETS
-                    .get(app.sun_angle_idx)
-                    .ok_or("unknown sun preset")?;
+                let preset =
+                    sun_preset(app.active_biome, app.sun_angle_idx).ok_or("unknown sun preset")?;
                 let env = RtEnvironment {
                     enabled: true,
                     zenith: preset.sky_col,

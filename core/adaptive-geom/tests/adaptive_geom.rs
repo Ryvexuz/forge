@@ -482,6 +482,12 @@ fn obj_and_heightfield_ingest_into_cluster_dag_and_reject_invalid() {
         .expect("build heightfield SourceMesh");
     assert_eq!(hf_mesh.positions.len(), 16);
     assert_eq!(hf_mesh.indices.len(), 18);
+    // A switch back to Alpine must reuse the generated lowland, rock and snow
+    // colors. The same high point becomes rock on a steep face.
+    assert_eq!(hf_mesh.colors[0], [0.16, 0.38, 0.14]);
+    assert_eq!(hf_mesh.colors[5], [0.42, 0.41, 0.44]);
+    assert_eq!(hf_mesh.colors[6], [0.88, 0.91, 0.95]);
+    assert_eq!(SourceMesh::alpine_color(0.8, 0.5), hf_mesh.colors[5]);
     let hf_dag = ClusterDag::build(&hf_mesh);
     assert_eq!(hf_dag.source_tri_count, 18);
 
