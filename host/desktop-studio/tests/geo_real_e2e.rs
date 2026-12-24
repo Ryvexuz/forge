@@ -149,7 +149,10 @@ fn geo_real_e2e_import_print_map_and_game_runtime_terrain() {
     assert!(map.svg_text.contains("data-graticule=\"parallel\""));
     assert!(map.svg_text.contains("<g id=\"scale-bar\""));
     assert!(map.svg_text.contains("0 m"));
-    assert!(map.svg_text.contains("SCALE ~ 1:"));
+    assert!(map.svg_text.contains("SCALE 1:"));
+    assert!(map.svg_text.contains("<g id=\"legend\""));
+    assert!(map.svg_text.contains("<g id=\"north-arrow\""));
+    assert!(map.svg_text.contains("<g id=\"data-credit\""));
 
     // Verify AssetDb records for SVG & PNG.
     let svg_uri = map.svg_uri.as_deref().expect("SVG AssetDb URI");
@@ -503,5 +506,589 @@ fn geo_panel_preserves_44_char_status_line_and_non_overlapping_real_geotiff_butt
     assert!(
         changed > 20,
         "Geo status line must render full 44 chars without truncation/overlap (changed={changed} px)"
+    );
+}
+
+fn click_ui_rect(app: &mut DesktopStudioApp, r: desktop_studio::modes_ui::UiRect) {
+    use desktop_studio::win32_host::HostEvent;
+    let x = r.x + r.w / 2;
+    let y = r.y + r.h / 2;
+    app.handle_event(HostEvent::ViewportPointerDown {
+        x,
+        y,
+        right_button: false,
+        shift: false,
+    })
+    .unwrap();
+    app.handle_event(HostEvent::ViewportPointerUp).unwrap();
+}
+
+fn replace_prompt_text(app: &mut DesktopStudioApp, text: &str) {
+    use desktop_studio::win32_host::HostEvent;
+    let current_len = app.path_requests.text().map_or(0, |s| s.chars().count());
+    for _ in 0..current_len {
+        app.handle_event(HostEvent::TextBackspace).unwrap();
+    }
+    for ch in text.chars() {
+        app.handle_event(HostEvent::TextChar(ch)).unwrap();
+    }
+}
+
+fn parse_attr<'a>(tag: &'a str, name: &str) -> Option<&'a str> {
+    let needle = format!("{name}=\"");
+    let start = tag.find(&needle)? + needle.len();
+    let rest = &tag[start..];
+    let end = rest.find('"')?;
+    Some(&rest[..end])
+}
+
+#[test]
+fn geo_window_journey_import_overlay_print_map_svg_scale_and_png() {
+    use desktop_studio::modes_ui::{GEO_EXPORT_SVG_BTN, document_buttons};
+    use desktop_studio::path_requests::{AuthoringPathKind, PathRequestKind};
+    use desktop_studio::studio_shell::StudioId;
+    use desktop_studio::win32_host::HostEvent;
+    use gis_core::LonLat;
+    use gis_core::facade::CrsTransform;
+
+    let data_dir = fixture_dir();
+    let dem_path = data_dir.join("mt_rainier_patch_utm10n.tif");
+    let osm_path = data_dir.join("mt_rainier_patch_features.osm");
+    let gpkg_path = data_dir.join("mt_rainier_patch_features.gpkg");
+    let out_dir = unique_temp_path("window_journey");
+    std::fs::create_dir_all(&out_dir).unwrap();
+    let export_svg = out_dir.join("rainier_sheet.svg");
+    let export_png = out_dir.join("rainier_sheet.png");
+
+    let mut app = DesktopStudioApp::new_cpu_preview();
+    app.select_studio(StudioId::Geo);
+
+    let geo_btn = |label: &str| {
+        document_buttons(StudioId::Geo)
+            .iter()
+            .find(|b| b.label == label)
+            .unwrap_or_else(|| panic!("missing Geo document button {label}"))
+            .rect
+    };
+
+    // 1. Click IMPORT in the Geo window, type GeoTIFF path, press Enter.
+    click_ui_rect(&mut app, geo_btn("IMPORT"));
+    assert_eq!(app.path_requests.kind(), Some(PathRequestKind::ImportDem));
+    replace_prompt_text(&mut app, &dem_path.display().to_string());
+    app.handle_event(HostEvent::TextEnter).unwrap();
+    assert!(
+        !app.path_requests.is_active(),
+        "DEM import failed: {:?}",
+        app.path_requests.error()
+    );
+    assert!(app.has_imported_geo_dataset());
+    assert_eq!(
+        app.imported_geo_dataset().unwrap().overlays.len(),
+        0,
+        "initial DEM import starts with no overlays"
+    );
+
+    // 2. Click OVERLAY in the Geo window, add OSM 0.6 XML overlay via the same file-choosing route.
+    click_ui_rect(&mut app, geo_btn("OVERLAY"));
+    assert_eq!(
+        app.path_requests.path_kind(),
+        Some(AuthoringPathKind::ImportGeoOverlay.into())
+    );
+    replace_prompt_text(&mut app, &osm_path.display().to_string());
+    app.handle_event(HostEvent::TextEnter).unwrap();
+    assert!(
+        !app.path_requests.is_active(),
+        "OSM overlay import failed: {:?}",
+        app.path_requests.error()
+    );
+    let after_osm = app.imported_geo_dataset().unwrap().overlays.len();
+    assert!(
+        after_osm >= 4,
+        "expected OSM overlay features on imported terrain, got {after_osm}"
+    );
+
+    // Also verify GeoPackage adds cleanly through the same OVERLAY route.
+    click_ui_rect(&mut app, geo_btn("OVERLAY"));
+    replace_prompt_text(&mut app, &gpkg_path.display().to_string());
+    app.handle_event(HostEvent::TextEnter).unwrap();
+    assert!(
+        !app.path_requests.is_active(),
+        "GPKG overlay import failed: {:?}",
+        app.path_requests.error()
+    );
+    let dataset = app.imported_geo_dataset().unwrap().clone();
+    assert!(
+        dataset.overlays.len() > after_osm,
+        "expected GPKG features appended to overlays"
+    );
+
+    // 3. Click EXPORT CONTOUR/PRINT MAP with imported terrain open -> opens path prompt.
+    click_ui_rect(&mut app, GEO_EXPORT_SVG_BTN);
+    assert_eq!(
+        app.path_requests.kind(),
+        Some(PathRequestKind::ExportGeoSvg),
+        "EXPORT PRINT MAP with imported terrain open must ask for output path"
+    );
+    replace_prompt_text(&mut app, &export_svg.display().to_string());
+    app.handle_event(HostEvent::TextEnter).unwrap();
+    assert!(
+        !app.path_requests.is_active(),
+        "print map export failed: {:?}",
+        app.path_requests.error()
+    );
+    assert!(export_svg.is_file(), "expected exported SVG file");
+    assert!(export_png.is_file(), "expected exported companion PNG file");
+
+    // 4. Parse exported SVG and verify paper size, true 1:N scale, scale bar, known ground
+    //    distance in page millimetres, legend, grid, north arrow, and data credit line.
+    let svg = std::fs::read_to_string(&export_svg).unwrap();
+    let svg_tag = svg.lines().next().expect("SVG root tag");
+    let width_mm: f64 = parse_attr(svg_tag, "width")
+        .expect("svg width")
+        .strip_suffix("mm")
+        .expect("SVG width must be in mm")
+        .parse()
+        .unwrap();
+    let height_mm: f64 = parse_attr(svg_tag, "height")
+        .expect("svg height")
+        .strip_suffix("mm")
+        .expect("SVG height must be in mm")
+        .parse()
+        .unwrap();
+    assert!((width_mm - 297.0).abs() < 1e-3, "expected A4 width 297 mm");
+    assert!((height_mm - 210.0).abs() < 1e-3, "expected A4 height 210 mm");
+    assert_eq!(parse_attr(svg_tag, "data-paper"), Some("A4 Landscape"));
+    let scale_denom: f64 = parse_attr(svg_tag, "data-scale-denominator")
+        .expect("data-scale-denominator")
+        .parse()
+        .unwrap();
+    assert!(scale_denom >= 100.0);
+    assert!(svg.contains(&format!("SCALE 1:{}", scale_denom as u64)));
+    assert!(svg.contains("<g id=\"legend\">"));
+    assert!(svg.contains("<g id=\"graticule\">"));
+    assert!(svg.contains("<g id=\"north-arrow\">"));
+    assert!(svg.contains("<g id=\"data-credit\">"));
+    assert!(svg.contains("mt_rainier_patch_utm10n.tif"));
+    assert!(svg.contains("mt_rainier_patch_features.osm"));
+
+    // Measure drawn scale bar rectangles directly from <g id="scale-bar">.
+    let sb_start = svg.find("<g id=\"scale-bar\"").expect("scale-bar group");
+    let sb_end = sb_start + svg[sb_start..].find("</g>").expect("scale-bar end");
+    let sb_block = &svg[sb_start..sb_end];
+    let sb_header = sb_block.lines().next().unwrap();
+    let sb_meters: f64 = parse_attr(sb_header, "data-meters").unwrap().parse().unwrap();
+    let mut sb_min_x = f64::INFINITY;
+    let mut sb_max_x = f64::NEG_INFINITY;
+    let mut sb_rects = 0usize;
+    for line in sb_block.lines() {
+        if line.trim_start().starts_with("<rect ") {
+            let x: f64 = parse_attr(line, "x").unwrap().parse().unwrap();
+            let w: f64 = parse_attr(line, "width").unwrap().parse().unwrap();
+            sb_min_x = sb_min_x.min(x);
+            sb_max_x = sb_max_x.max(x + w);
+            sb_rects += 1;
+        }
+    }
+    assert_eq!(sb_rects, 4, "expected 4 alternating scale bar segments");
+    let drawn_sb_mm = sb_max_x - sb_min_x;
+    let expected_sb_mm = sb_meters * 1000.0 / scale_denom;
+    assert!(
+        (drawn_sb_mm - expected_sb_mm).abs() < 0.05,
+        "scale bar drawn {drawn_sb_mm:.3} mm != true scale {expected_sb_mm:.3} mm (1:{scale_denom})"
+    );
+
+    // Measure neatline width & height in page mm against known ground dimensions.
+    let neatline = svg
+        .lines()
+        .find(|l| l.contains("id=\"map-neatline\""))
+        .expect("map-neatline rect");
+    let neat_w_mm: f64 = parse_attr(neatline, "width").unwrap().parse().unwrap();
+    let neat_h_mm: f64 = parse_attr(neatline, "height").unwrap().parse().unwrap();
+    assert!(
+        (neat_w_mm - dataset.ground_width_m * 1000.0 / scale_denom).abs() < 0.05,
+        "neatline width {neat_w_mm:.3} mm != true scale {:.3} mm",
+        dataset.ground_width_m * 1000.0 / scale_denom
+    );
+    assert!(
+        (neat_h_mm - dataset.ground_height_m * 1000.0 / scale_denom).abs() < 0.05,
+        "neatline height {neat_h_mm:.3} mm != true scale {:.3} mm",
+        dataset.ground_height_m * 1000.0 / scale_denom
+    );
+
+    // Measure a known ground distance between two distinct drawn OSM landmarks in SVG mm!
+    let mut panorama_mm = None;
+    let mut myrtle_mm = None;
+    for line in svg.lines() {
+        if line.contains("data-kind=\"landmark\"") && line.contains("<polygon ") {
+            let name = parse_attr(line, "data-name").unwrap_or("");
+            let cx: f64 = parse_attr(line, "data-cx-mm").unwrap().parse().unwrap();
+            let cy: f64 = parse_attr(line, "data-cy-mm").unwrap().parse().unwrap();
+            if name == "Panorama Point" && panorama_mm.is_none() {
+                panorama_mm = Some((cx, cy));
+            } else if name == "Myrtle Falls" && myrtle_mm.is_none() {
+                myrtle_mm = Some((cx, cy));
+            }
+        }
+    }
+    let (p1, p2) = (
+        panorama_mm.expect("Panorama Point landmark in SVG"),
+        myrtle_mm.expect("Myrtle Falls landmark in SVG"),
+    );
+    let measured_mm = ((p2.0 - p1.0).powi(2) + (p2.1 - p1.1).powi(2)).sqrt();
+    let find_landmark_geo = |target: &str| {
+        dataset
+            .overlays
+            .iter()
+            .find(|f| f.label.as_deref() == Some(target))
+            .and_then(|f| match f.geometry {
+                gis_core::facade::GeoGeometry::Point(pt) => Some(pt),
+                _ => None,
+            })
+            .unwrap()
+    };
+    let g1 = find_landmark_geo("Panorama Point");
+    let g2 = find_landmark_geo("Myrtle Falls");
+    let utm_to_wgs = CrsTransform::new("EPSG:32610", "EPSG:4326").unwrap();
+    let (lon1, lat1) = utm_to_wgs.forward(g1.0, g1.1).unwrap();
+    let (lon2, lat2) = utm_to_wgs.forward(g2.0, g2.1).unwrap();
+    let true_ground_m =
+        CrsTransform::geodesic_wgs84(LonLat::new(lon1, lat1), LonLat::new(lon2, lat2))
+            .unwrap()
+            .distance_m;
+    let expected_landmark_mm = true_ground_m * 1000.0 / scale_denom;
+    assert!(
+        (measured_mm - expected_landmark_mm).abs() < 0.25,
+        "Panorama Point -> Myrtle Falls measured {measured_mm:.3} mm vs true scale {expected_landmark_mm:.3} mm ({true_ground_m:.1} m at 1:{scale_denom})"
+    );
+
+    // 5. Decode exported PNG and verify non-blank content with overlays and labels.
+    let png_bytes = std::fs::read(&export_png).unwrap();
+    if let Ok(preview_dir) = std::env::var("W33_GEOMAP_IMAGE_DIR") {
+        let dir = PathBuf::from(preview_dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("mt_rainier_print_map.png"), &png_bytes).unwrap();
+        std::fs::write(dir.join("mt_rainier_print_map.svg"), svg.as_bytes()).unwrap();
+    }
+    let decoded = decode_png(&png_bytes, 16_000_000).expect("decode exported PNG");
+    assert_eq!((decoded.width, decoded.height), (1485, 1050));
+    let dark_label_pixels = decoded
+        .data
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .filter(|px| px[0] < 60 && px[1] < 60 && px[2] < 70)
+        .count();
+    assert!(
+        dark_label_pixels > 5_000,
+        "expected crisp rendered chrome/text pixels in PNG, found {dark_label_pixels}"
+    );
+
+    let _ = std::fs::remove_dir_all(&out_dir);
+}
+
+#[test]
+fn geo_rectangular_dem_preserves_aspect_ratio_heights_and_legacy_levels() {
+    use desktop_studio::modes_ui::document_buttons;
+    use desktop_studio::studio_shell::StudioId;
+    use desktop_studio::win32_host::HostEvent;
+    use gis_core::DemGrid;
+    use gis_core::facade::GeoRaster;
+
+    let tmp_dir = unique_temp_path("rect_dem");
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+
+    // Test both wide (2:1) and tall (1:2) rectangular DEMs.
+    for &(label, ncols, nrows) in &[("wide_2to1", 97usize, 49usize), ("tall_1to2", 49usize, 97usize)] {
+        let mut data = Vec::with_capacity(ncols * nrows);
+        for r in 0..nrows {
+            let v = r as f64 / (nrows - 1) as f64;
+            for c in 0..ncols {
+                let u = c as f64 / (ncols - 1) as f64;
+                let elev = 1200.0
+                    + 260.0 * (u * std::f64::consts::PI).sin() * (v * std::f64::consts::PI).sin()
+                    + 85.0 * u
+                    + 45.0 * v;
+                data.push(elev);
+            }
+        }
+        let grid = DemGrid {
+            ncols,
+            nrows,
+            xllcorner: 595_600.0,
+            yllcorner: 5_181_050.0,
+            cellsize: 30.0,
+            nodata: -9999.0,
+            data,
+        };
+        let tif_path = tmp_dir.join(format!("{label}.tif"));
+        GeoRaster::from_dem_grid(&grid, "EPSG:32610")
+            .unwrap()
+            .write_geotiff(&tif_path)
+            .unwrap();
+
+        let mut app = DesktopStudioApp::new_cpu_preview();
+        app.select_studio(StudioId::Geo);
+        let import_btn = document_buttons(StudioId::Geo)
+            .iter()
+            .find(|b| b.label == "IMPORT")
+            .unwrap()
+            .rect;
+        click_ui_rect(&mut app, import_btn);
+        replace_prompt_text(&mut app, &tif_path.display().to_string());
+        app.handle_event(HostEvent::TextEnter).unwrap();
+        assert!(
+            !app.path_requests.is_active(),
+            "{label} import failed: {:?}",
+            app.path_requests.error()
+        );
+
+        let dataset = app.imported_geo_dataset().unwrap().clone();
+        let expected_aspect = dataset.ground_width_m / dataset.ground_height_m;
+        let exported_lvl = app.export_playable_level(label);
+        let (wx, wz) = exported_lvl.terrain_world_extent();
+        let actual_aspect = f64::from(wx) / f64::from(wz);
+        assert!(
+            (actual_aspect - expected_aspect).abs() < 0.01,
+            "{label}: world extent ({wx} x {wz}) aspect {actual_aspect:.4} != DEM aspect {expected_aspect:.4}"
+        );
+        assert!(
+            (wx.max(wz) - 96.0).abs() < 1e-3,
+            "{label}: longest axis should be 96 m, got ({wx}, {wz})"
+        );
+        assert!(exported_lvl.terrain_world_size_z.is_some());
+
+        // Round-trip BSLEVEL 1 text and verify PlayableGame proportions + < 0.1 m elevation accuracy.
+        let level_text = exported_lvl.to_text().unwrap();
+        assert!(level_text.contains("world_size_z,"));
+        let reloaded = PlayableLevel::from_text(&level_text).unwrap();
+        assert_eq!(reloaded.terrain_world_extent(), (wx, wz));
+
+        let game = PlayableGame::from_level(Some(&reloaded), false);
+        assert_eq!(game.terrain_world_extent(), (wx, wz));
+        assert_eq!(game.terrain_field().world_extent(), (wx, wz));
+
+        let mut doc = LiveDocument::new();
+        let handoff = build_game_terrain_handoff(&dataset, &mut doc).unwrap();
+        assert_eq!(handoff.mapping.world_extent(), (wx, wz));
+        let report = verify_terrain_elevation_accuracy(&dataset, &handoff, &game, 17, 0.1)
+            .expect("rectangular DEM game-runtime elevation accuracy < 0.1 m");
+        assert!(
+            report.max_abs_err_m < 0.1,
+            "{label}: max terrain err {:.4} m >= 0.1 m",
+            report.max_abs_err_m
+        );
+    }
+
+    // Verify older saved BSLEVEL 1 files (without world_size_z) still open identically unchanged.
+    let legacy_text = "\
+BSLEVEL 1
+world,legacy_ridge,96.000000,10.000000,0.000000,12.000000,0.000000
+heightfield,3,3
+hf_row,0,10.000000,11.000000,12.000000
+hf_row,1,11.000000,14.000000,13.000000
+hf_row,2,12.000000,13.000000,15.000000
+entity,1,spawn,entry,0.000000,14.000000,0.000000,0.000000,0.000000
+";
+    let legacy = PlayableLevel::from_text(legacy_text).expect("open legacy BSLEVEL 1");
+    assert_eq!(legacy.terrain_world_size, 96.0);
+    assert_eq!(legacy.terrain_world_size_z, None);
+    assert_eq!(legacy.terrain_world_extent(), (96.0, 96.0));
+    let reserialized = legacy.to_text().unwrap();
+    assert!(
+        !reserialized.contains("world_size_z"),
+        "legacy square level must not emit world_size_z"
+    );
+    let legacy_game = PlayableGame::from_level(Some(&legacy), false);
+    assert_eq!(legacy_game.terrain_world_extent(), (96.0, 96.0));
+    assert!((legacy_game.terrain_height_at(0.0, 0.0) - 14.0).abs() < 1e-3);
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn geo_overlay_and_export_errors_leave_open_map_unchanged() {
+    use desktop_studio::modes_ui::{GEO_EXPORT_SVG_BTN, document_buttons};
+    use desktop_studio::studio_shell::StudioId;
+    use desktop_studio::win32_host::HostEvent;
+
+    let data_dir = fixture_dir();
+    let dem_path = data_dir.join("mt_rainier_patch_utm10n.tif");
+    let valid_geojson = data_dir.join("mt_rainier_patch_features.geojson");
+    let tmp_dir = unique_temp_path("geo_errors");
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+
+    let geo_btn = |label: &str| {
+        document_buttons(StudioId::Geo)
+            .iter()
+            .find(|b| b.label == label)
+            .unwrap()
+            .rect
+    };
+
+    // 1. Clicking OVERLAY before importing a DEM reports a clear error and opens no prompt.
+    let mut fresh = DesktopStudioApp::new_cpu_preview();
+    fresh.select_studio(StudioId::Geo);
+    click_ui_rect(&mut fresh, geo_btn("OVERLAY"));
+    assert!(
+        fresh.mode_status.contains("Import a GeoTIFF DEM first"),
+        "expected status error, got: {}",
+        fresh.mode_status
+    );
+    assert!(!fresh.path_requests.is_active());
+
+    // 2. Import DEM + valid GeoJSON overlay, then snapshot state.
+    let mut app = DesktopStudioApp::new_cpu_preview();
+    app.select_studio(StudioId::Geo);
+    click_ui_rect(&mut app, geo_btn("IMPORT"));
+    replace_prompt_text(&mut app, &dem_path.display().to_string());
+    app.handle_event(HostEvent::TextEnter).unwrap();
+    click_ui_rect(&mut app, geo_btn("OVERLAY"));
+    replace_prompt_text(&mut app, &valid_geojson.display().to_string());
+    app.handle_event(HostEvent::TextEnter).unwrap();
+    assert!(!app.path_requests.is_active());
+
+    let before_overlays = app.imported_geo_dataset().unwrap().overlays.len();
+    let before_svg = app
+        .workspace
+        .context
+        .doc
+        .db
+        .get_by_uri("geo://maps/mt_rainier_patch_utm10n_print.svg")
+        .unwrap()
+        .payload
+        .clone();
+    let before_level = app.export_playable_level("snap");
+
+    // 3. Corrupt overlay file -> reports error and leaves open map unchanged.
+    let corrupt_path = tmp_dir.join("corrupt.geojson");
+    std::fs::write(&corrupt_path, b"{not valid json!!!").unwrap();
+    click_ui_rect(&mut app, geo_btn("OVERLAY"));
+    replace_prompt_text(&mut app, &corrupt_path.display().to_string());
+    app.handle_event(HostEvent::TextEnter).unwrap();
+    assert!(app.path_requests.is_active());
+    assert!(app.path_requests.error().is_some());
+    app.handle_event(HostEvent::TextEscape).unwrap();
+    assert_eq!(
+        app.imported_geo_dataset().unwrap().overlays.len(),
+        before_overlays
+    );
+    assert_eq!(app.export_playable_level("snap"), before_level);
+    assert_eq!(
+        app.workspace
+            .context
+            .doc
+            .db
+            .get_by_uri("geo://maps/mt_rainier_patch_utm10n_print.svg")
+            .unwrap()
+            .payload,
+        before_svg
+    );
+
+    // 4. Valid GeoJSON far outside DEM bounds (non-overlapping) -> reports error, map unchanged.
+    let far_geojson = tmp_dir.join("paris_far.geojson");
+    std::fs::write(
+        &far_geojson,
+        r#"{"type":"FeatureCollection","features":[{"type":"Feature","properties":{"name":"Paris"},"geometry":{"type":"Point","coordinates":[2.3522,48.8566]}}]}"#,
+    )
+    .unwrap();
+    click_ui_rect(&mut app, geo_btn("OVERLAY"));
+    replace_prompt_text(&mut app, &far_geojson.display().to_string());
+    app.handle_event(HostEvent::TextEnter).unwrap();
+    assert!(app.path_requests.is_active());
+    let overlap_err = app
+        .path_requests
+        .error()
+        .expect("non-overlapping overlay must show error")
+        .to_owned();
+    assert!(overlap_err.contains("does not overlap"), "{overlap_err}");
+    app.handle_event(HostEvent::TextEscape).unwrap();
+    assert_eq!(
+        app.imported_geo_dataset().unwrap().overlays.len(),
+        before_overlays
+    );
+    assert_eq!(app.export_playable_level("snap"), before_level);
+
+    // 5. Empty GeoJSON -> reports error, map unchanged.
+    let empty_geojson = tmp_dir.join("empty.geojson");
+    std::fs::write(
+        &empty_geojson,
+        r#"{"type":"FeatureCollection","features":[]}"#,
+    )
+    .unwrap();
+    let empty_err = app
+        .add_geo_overlay_from_path(&empty_geojson)
+        .expect_err("empty overlay must fail");
+    assert!(empty_err.contains("no valid features"), "{empty_err}");
+    assert_eq!(
+        app.imported_geo_dataset().unwrap().overlays.len(),
+        before_overlays
+    );
+
+    // 6. Export to a location whose companion .png target is a directory -> error reported,
+    //    no SVG left behind, open map unchanged.
+    let blocked_svg = tmp_dir.join("blocked_sheet.svg");
+    let blocked_png_dir = tmp_dir.join("blocked_sheet.png");
+    std::fs::create_dir(&blocked_png_dir).unwrap();
+    click_ui_rect(&mut app, GEO_EXPORT_SVG_BTN);
+    replace_prompt_text(&mut app, &blocked_svg.display().to_string());
+    app.handle_event(HostEvent::TextEnter).unwrap();
+    assert!(app.path_requests.is_active());
+    let export_err = app
+        .path_requests
+        .error()
+        .expect("blocked PNG target must report error")
+        .to_owned();
+    assert!(export_err.contains("directory"), "{export_err}");
+    assert!(!blocked_svg.exists(), "must not leave partial SVG behind");
+    app.handle_event(HostEvent::TextEscape).unwrap();
+    assert_eq!(
+        app.imported_geo_dataset().unwrap().overlays.len(),
+        before_overlays
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn geo_scratch_write_failure_is_reported_not_ignored() {
+    const CHILD_VAR: &str = "GEO_REAL_E2E_SCRATCH_FAIL_CHILD";
+    if std::env::var_os(CHILD_VAR).is_none() {
+        let dir = unique_temp_path("scratch_fail");
+        std::fs::create_dir_all(&dir).unwrap();
+        let blocker = dir.join("regular-file");
+        std::fs::write(&blocker, b"block").unwrap();
+        let blocked = blocker.join("scratch");
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "geo_scratch_write_failure_is_reported_not_ignored",
+                "--nocapture",
+            ])
+            .env(CHILD_VAR, "1")
+            .env("FORGE_SCRATCH_DIR", &blocked)
+            .output()
+            .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            output.status.success(),
+            "child test failed:\n{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+
+    let dem_path = fixture_dir().join("mt_rainier_patch_utm10n.tif");
+    let mut app = DesktopStudioApp::new_cpu_preview();
+    let err = app
+        .import_dem_from_path(&dem_path)
+        .expect_err("scratch write failure must be reported instead of ignored");
+    assert!(
+        err.contains("scratch") || err.contains("failed to write"),
+        "unexpected error: {err}"
+    );
+    assert!(
+        !app.has_imported_geo_dataset(),
+        "failed import must not leave open imported dataset"
     );
 }
