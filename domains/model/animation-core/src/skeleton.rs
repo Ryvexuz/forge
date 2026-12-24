@@ -104,11 +104,11 @@ impl Skeleton {
                         "skin vertex references out-of-range joint {idx}"
                     )));
                 }
-                acc = acc + skin_mats[idx].transform_point(v.position) * wf;
+                acc += skin_mats[idx].transform_point(v.position) * wf;
                 weight_sum += wf;
             }
             if weight_sum > 0.0 && (weight_sum - 1.0).abs() > 1e-6 {
-                acc = acc / weight_sum;
+                acc /= weight_sum;
             } else if weight_sum == 0.0 {
                 acc = v.position;
             }
