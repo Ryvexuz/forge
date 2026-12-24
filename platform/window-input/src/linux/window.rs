@@ -25,11 +25,11 @@ use super::sdl3::{
     SDL_PIXELFORMAT_XRGB8888, SDL_PROP_WINDOW_WAYLAND_DISPLAY_POINTER,
     SDL_PROP_WINDOW_WAYLAND_SURFACE_POINTER, SDL_PROP_WINDOW_X11_DISPLAY_POINTER,
     SDL_PROP_WINDOW_X11_SCREEN_NUMBER, SDL_PROP_WINDOW_X11_WINDOW_NUMBER, SDL_SURFACE_LOCK_NEEDED,
-    SDL_WINDOW_HIDDEN, SDL_WINDOW_INPUT_FOCUS, SDL_WINDOW_MINIMIZED, SDL_WINDOW_OCCLUDED, Sdl3Api, SdlEvent, SdlGamepad,
-    SdlGamepadAxisEvent, SdlGamepadButtonEvent, SdlKeyboardEvent, SdlMouseButtonEvent,
-    SdlMouseMotionEvent, SdlMouseWheelEvent, SdlPenAxisEvent, SdlPenMotionEvent,
-    SdlPenProximityEvent, SdlPenTouchEvent, SdlSurface, SdlVideoRuntime, SdlWindow,
-    acquire_video_runtime,
+    SDL_WINDOW_HIDDEN, SDL_WINDOW_INPUT_FOCUS, SDL_WINDOW_MINIMIZED, SDL_WINDOW_OCCLUDED, Sdl3Api,
+    SdlEvent, SdlGamepad, SdlGamepadAxisEvent, SdlGamepadButtonEvent, SdlKeyboardEvent,
+    SdlMouseButtonEvent, SdlMouseMotionEvent, SdlMouseWheelEvent, SdlPenAxisEvent,
+    SdlPenMotionEvent, SdlPenProximityEvent, SdlPenTouchEvent, SdlSurface, SdlVideoRuntime,
+    SdlWindow, acquire_video_runtime,
 };
 use crate::desktop::{DesktopEvent, DesktopPlacement, DesktopWindowOptions, NativeWindowHandle};
 use crate::events::{GamepadAxis, GamepadButton, MouseButton};
@@ -424,8 +424,7 @@ impl LinuxDesktopWindow {
         }
         let (mut w, mut h) = (0, 0);
         // SAFETY: the window is live and both out-pointers are writable.
-        let ok =
-            unsafe { (api.get_window_size_in_pixels)(self.window.as_ptr(), &mut w, &mut h) };
+        let ok = unsafe { (api.get_window_size_in_pixels)(self.window.as_ptr(), &mut w, &mut h) };
         (ok && w > 0 && h > 0).then_some((w as u32, h as u32))
     }
 

@@ -818,7 +818,8 @@ mod imp {
         pub fn drawable_size(&self) -> Option<(u32, u32)> {
             let mut rect = Rect::default();
             // SAFETY: `self.hwnd` is a live window owned by this thread and `rect` is writable.
-            let ok = unsafe { IsIconic(self.hwnd) == 0 && GetClientRect(self.hwnd, &mut rect) != 0 };
+            let ok =
+                unsafe { IsIconic(self.hwnd) == 0 && GetClientRect(self.hwnd, &mut rect) != 0 };
             let (w, h) = (rect.right - rect.left, rect.bottom - rect.top);
             (ok && w > 0 && h > 0).then_some((w as u32, h as u32))
         }
