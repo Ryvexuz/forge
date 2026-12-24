@@ -212,11 +212,10 @@ impl State {
             .collect()
     }
 
-    /// Remember the current clips, so that a split right half keeps its own
-    /// binding from here on. Entries of clips that are gone stay for a redo.
+    /// Remember only present clips. The app's history owns the exact bindings
+    /// for redo, including a previous use of the same id at the same time.
     pub(crate) fn sync(&mut self, clips: &[MediaClip]) {
-        let synced = self.synced(clips);
-        self.clips.extend(synced);
+        self.clips = self.synced(clips);
     }
 
     fn synced(&self, clips: &[MediaClip]) -> BTreeMap<u32, Known> {
@@ -302,6 +301,7 @@ impl DesktopStudioApp {
         local(path)?;
         let path = std::path::absolute(path).map_err(|e| e.to_string())?;
         storable_path(&path)?;
+        self.check_media_preview_budget()?;
         let info = check_decodes(&path, track != 0, &self.media_import.access)
             .map_err(|e| e.report().to_string())?;
         let footage = Footage {
@@ -309,8 +309,8 @@ impl DesktopStudioApp {
             source_in_sec: 0.0,
         };
         let status = format!("Bound {}", footage.path.display());
-        self.set_footage(clip_id, Some(footage))?;
-        self.mode_status = status;
+        self.change_media_binding(clip_id, Some(footage))?;
+        self.media_source_status(status);
         Ok(info)
     }
 
@@ -321,8 +321,8 @@ impl DesktopStudioApp {
         if !self.media_import.bindings(clips).contains_key(&clip_id) {
             return Ok(false);
         }
-        self.set_footage(clip_id, None)?;
-        self.mode_status = "Clip uses generated content".into();
+        self.change_media_binding(clip_id, None)?;
+        self.media_source_status("Clip uses generated content".into());
         Ok(true)
     }
 
@@ -355,15 +355,15 @@ impl DesktopStudioApp {
             .ok_or_else(|| format!("No media clip with id {clip_id}"))
     }
 
-    fn set_footage(&mut self, clip_id: u32, footage: Option<Footage>) -> Result<(), String> {
-        let clips = &self.workspace.interactive.media.clips;
-        let previous = self.media_import.clone();
-        self.media_import.set(clips, clip_id, footage);
-        if let Err(error) = self.rebuild_media_workspace() {
-            self.media_import = previous;
-            return Err(error);
-        }
-        Ok(())
+    fn change_media_binding(
+        &mut self,
+        clip_id: u32,
+        footage: Option<Footage>,
+    ) -> Result<(), String> {
+        let mut next = self.media_import.clone();
+        let open = footage.is_some();
+        next.set(&self.workspace.interactive.media.clips, clip_id, footage);
+        self.record_media_binding(next, open)
     }
 }
 
