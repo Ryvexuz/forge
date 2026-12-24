@@ -681,6 +681,84 @@ fn cpu_sun_uses_the_same_environment_before_import_after_import_and_on_reload() 
 }
 
 #[test]
+fn cpu_biome_changes_keep_the_same_mesh_environment_across_reload_and_reversal() {
+    let project = Project::new();
+    let path = project.file("panel.glb");
+    fs::write(&path, panel(PALETTE)).unwrap();
+    let mut app = cpu();
+    app.load_glb_from_path(&path).unwrap();
+    fs::remove_file(path).unwrap();
+    let alpine = app.gi_grid.irradiance.clone();
+    let morning = panel_pixel(&mut app);
+    app.cycle_biome();
+    let forest = app.gi_grid.irradiance.clone();
+    assert!(forest != alpine);
+    let shaded = panel_pixel(&mut app);
+    assert_ne!(shaded, morning);
+    app.save_project_as(&project.session()).unwrap();
+    let mut cold = cpu();
+    cold.open_project(&project.session()).unwrap();
+    check_panel(&cold);
+    assert_eq!(report(&mut cold, "query biome"), "forest");
+    check_light(&cold, &forest);
+    assert_eq!(panel_pixel(&mut cold), shaded);
+
+    // Change to volcanic at noon in opposite orders, then return to Alpine.
+    app.cycle_sun_angle();
+    app.cycle_biome();
+    cold.cycle_biome();
+    cold.cycle_sun_angle();
+    assert_eq!(report(&mut cold, "query biome"), "volcanic");
+    check_light(&cold, &app.gi_grid.irradiance);
+    assert_eq!(panel_pixel(&mut cold), panel_pixel(&mut app));
+    cold.cycle_biome();
+    for _ in 0..3 {
+        cold.cycle_sun_angle();
+    }
+    assert_eq!(report(&mut cold, "query biome"), "alpine");
+    check_light(&cold, &alpine);
+    assert_eq!(panel_pixel(&mut cold), morning);
+}
+
+#[test]
+fn gpu_biome_edit_relights_the_displayed_mesh_and_matches_a_cold_upload() {
+    fn rendered(app: &mut App) -> u32 {
+        assert!(app.gpu_vis.is_some() && app.use_gpu_visbuffer && app.use_gpu_two_pass);
+        app.last_gpu_cut_stats = None;
+        let value = panel_pixel(app);
+        assert!(app.last_gpu_cut_stats.is_some());
+        assert!(((value >> 16) & 255) > (value & 255), "{value:#x}");
+        value
+    }
+
+    let project = Project::new();
+    let path = project.file("panel.glb");
+    fs::write(&path, panel(PALETTE)).unwrap();
+    let mut app = App::new();
+    app.select_studio(StudioId::Dcc);
+    app.paused = true;
+    app.hero_anim_playing = false;
+    app.load_glb_from_path(&path).unwrap();
+    fs::remove_file(path).unwrap();
+    let first = rendered(&mut app);
+    app.cycle_biome();
+    let shaded = rendered(&mut app);
+    assert_ne!(first, shaded);
+    app.save_project_as(&project.session()).unwrap();
+    drop(app);
+
+    let mut cold = App::new();
+    cold.paused = true;
+    cold.hero_anim_playing = false;
+    cold.open_project(&project.session()).unwrap();
+    check_panel(&cold);
+    assert_eq!(rendered(&mut cold), shaded);
+    cold.cycle_biome();
+    cold.cycle_biome();
+    assert_eq!(rendered(&mut cold), first);
+}
+
+#[test]
 fn cpu_primary_stays_local_and_editable_source_bytes_survive_a_cold_open_and_failed_replacement() {
     let project = Project::new();
     let path = project.file("panel.glb");
