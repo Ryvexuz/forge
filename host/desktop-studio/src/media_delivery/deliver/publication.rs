@@ -345,7 +345,9 @@ impl Staged {
         observe(Boundary::Install, self);
         check_cancel(token, frames)?;
         if single && self.target.original.is_some() {
-            // A standalone replacement still commits in one atomic rename.
+            // The standalone rename bypasses move_new's source check. Recheck
+            // both names before replacing the incumbent in one atomic move.
+            self.check_verified()?;
             self.target.check(self.target.original.as_ref())?;
             fs::rename(&self.path, &self.target.path).map_err(|e| io(&self.target.path, e))?;
         } else {
@@ -905,6 +907,81 @@ mod tests {
         fs::remove_file(&wav).unwrap();
         fs::remove_file(held).unwrap();
         dir.assert_set("old");
+    }
+
+    fn replace_verified_stage_at_install(role: &'static str, previous: bool, standalone: bool) {
+        let dir = Scratch::new(previous);
+        let token = AtomicBool::new(false);
+        let output = dir.0.join(role);
+        let held = dir.0.join("held");
+        let expected = format!("new {role}");
+        let foreign = format!("bad {role}");
+        let mut replaced = None;
+        let mut observe = |step: Boundary, file: &Staged| {
+            if step == Boundary::Install && file.target.role == role {
+                assert!(replaced.is_none());
+                fs::rename(&file.path, &held).unwrap();
+                fs::write(&file.path, &foreign).unwrap();
+                replaced = Some(file.path.clone());
+            }
+        };
+        let stage_one = || {
+            Target::capture(&output, role)
+                .unwrap()
+                .stage_bytes(&[&output], expected.as_bytes(), &token, 2)
+                .unwrap()
+        };
+        let result = if standalone {
+            stage_one().install(&token, 2, true, &mut observe)
+        } else {
+            dir.stage().commit(&token, 2, &mut observe)
+        };
+
+        let path = replaced.expect("reached the verified file's install boundary");
+        if previous {
+            assert_eq!(fs::read_to_string(&output).unwrap(), format!("old {role}"));
+        } else {
+            assert!(!output.try_exists().unwrap());
+        }
+        let error = result.unwrap_err();
+        assert!(
+            error.to_string().contains(&path.display().to_string()),
+            "{error}"
+        );
+        assert_eq!(fs::read_to_string(&path).unwrap(), foreign);
+        assert_eq!(fs::read_to_string(&held).unwrap(), expected);
+        fs::remove_file(path).unwrap();
+        fs::remove_file(held).unwrap();
+        dir.assert_set(if previous { "old" } else { "" });
+        if standalone {
+            publish(vec![stage_one()], &token, 2).unwrap();
+            assert_eq!(fs::read_to_string(output).unwrap(), expected);
+        } else {
+            dir.retry();
+        }
+    }
+
+    #[test]
+    fn a_stage_swap_at_install_preserves_the_standalone_incumbent() {
+        for role in ["movie", "manifest"] {
+            replace_verified_stage_at_install(role, true, true);
+        }
+    }
+
+    #[test]
+    fn a_stage_swap_at_install_preserves_an_absent_standalone_target() {
+        for role in ["movie", "manifest"] {
+            replace_verified_stage_at_install(role, false, true);
+        }
+    }
+
+    #[test]
+    fn a_stage_swap_at_install_rolls_back_the_entire_set() {
+        for previous in [true, false] {
+            for role in ROLES {
+                replace_verified_stage_at_install(role, previous, false);
+            }
+        }
     }
 
     #[test]
