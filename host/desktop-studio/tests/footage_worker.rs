@@ -287,6 +287,110 @@ fn live_delivery_preserves_its_own_mix_when_reused_as_bound_footage() {
     assert!(fs::read(&mix).unwrap() == original);
     assert!(fs::read(root.join("alternate/alternate_mix.wav")).unwrap() != original);
     assert_eq!(app.check_project_artifacts().unwrap().intact, 8);
+
+    #[cfg(unix)]
+    {
+        let alias = edit.0.join("linked.wav");
+        std::os::unix::fs::symlink(&mix, &alias).unwrap();
+        app.bind_media_clip(3, &alias).unwrap();
+        let error = app
+            .run_script_text("media_live_delivery reel -30")
+            .unwrap_err();
+        assert!(error.contains("bound"), "{error}");
+        assert!(fs::read(&mix).unwrap() == original);
+    }
+
+    // Replacing a distinct hard link by rename leaves the bound name intact.
+    let retained = edit.0.join("retained.wav");
+    fs::hard_link(&mix, &retained).unwrap();
+    app.bind_media_clip(3, &retained).unwrap();
+    app.run_script_text("media_live_delivery reel -30").unwrap();
+    assert!(fs::read(&mix).unwrap() != original);
+    assert!(fs::read(&retained).unwrap() == original);
+    assert_eq!(app.check_project_artifacts().unwrap().intact, 8);
+}
+
+const VIDEO: &[u8] =
+    include_bytes!("../../../platform/mediaio/tests/fixtures/codec/pattern_256x256_4f.mp4");
+
+#[test]
+fn bound_footage_survives_direct_and_confirmed_movie_overwrites() {
+    use desktop_studio::path_requests::AuthoringPathKind;
+
+    let dir = Edit(scratch::create_dir(std::env::temp_dir(), "bound video"));
+    let path = dir.0.join("shot.mp4");
+    fs::write(&path, VIDEO).unwrap();
+    fs::create_dir(dir.0.join("elsewhere")).unwrap();
+    let spelled = dir.0.join("elsewhere/../shot.mp4");
+    let mut app = App::new_cpu_preview();
+    app.select_studio(StudioId::Media);
+    app.bind_media_clip(1, &spelled).unwrap();
+    let before = app.workspace.context.doc.db.asset_count();
+    let check = |err: String| {
+        assert!(err.contains("bound") && err.contains("shot.mp4"), "{err}");
+        assert!(fs::read(&path).unwrap() == VIDEO);
+    };
+    check(app.export_media_mp4(&path, 1).unwrap_err());
+    check(app.start_mp4_export(&path, 1).unwrap_err());
+    check(app.deliver_media_4k(&path, Some(0..1)).unwrap_err());
+    check(
+        app.run_script_text(&format!("media_deliver '{}' 0 1", path.display()))
+            .unwrap_err(),
+    );
+    app.set_background_ui_actions(false);
+    app.open_path_request(
+        AuthoringPathKind::ExportMediaMp4,
+        path.display().to_string(),
+    );
+    app.submit_path_request().unwrap();
+    check(app.confirm_path_overwrite().unwrap_err());
+    assert_eq!(app.workspace.context.doc.db.asset_count(), before);
+    assert_eq!(app.workspace.interactive.media.last_mp4_bytes, 0);
+    assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 2);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_delivery_manifest_cannot_replace_bound_footage_through_a_link() {
+    let dir = Edit(scratch::create_dir(std::env::temp_dir(), "bound manifest"));
+    let path = dir.0.join("shot.mp4");
+    let manifest = dir.0.join("shot.manifest.json");
+    let alias = dir.0.join("source.mp4");
+    fs::write(&manifest, VIDEO).unwrap();
+    std::os::unix::fs::symlink(&manifest, &alias).unwrap();
+    let mut app = App::new_cpu_preview();
+    app.bind_media_clip(1, &alias).unwrap();
+    let error = app
+        .run_script_text(&format!("media_deliver '{}' 0 1", path.display()))
+        .unwrap_err();
+    assert!(
+        error.contains("bound") && error.contains("shot.manifest.json"),
+        "{error}"
+    );
+    assert!(!path.exists());
+    assert!(fs::read(&alias).unwrap() == VIDEO);
+    assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 2);
+}
+
+#[test]
+fn an_mp4_worker_cannot_replace_footage_bound_after_dispatch() {
+    let dir = Edit(scratch::create_dir(std::env::temp_dir(), "late binding"));
+    let path = dir.0.join("shot.mp4");
+    fs::write(&path, VIDEO).unwrap();
+    let mut app = App::new_cpu_preview();
+    app.select_studio(StudioId::Media);
+    let before = app.workspace.context.doc.db.asset_count();
+    let job = app.start_mp4_export(&path, 1).unwrap();
+    let info = app.bg_pool.take_job(job).unwrap().wait();
+    assert!(info.succeeded, "{info:?}");
+    app.bind_media_clip(1, &path).unwrap();
+    let status = app.mode_status.clone();
+    app.step_and_render().unwrap();
+    assert!(fs::read(&path).unwrap() == VIDEO);
+    assert_eq!(app.mode_status, status);
+    assert_eq!(app.workspace.context.doc.db.asset_count(), before);
+    assert_eq!(app.workspace.interactive.media.last_mp4_bytes, 0);
+    assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 1);
 }
 
 #[test]
