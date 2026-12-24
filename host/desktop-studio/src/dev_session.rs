@@ -2,7 +2,9 @@
 mod cargo_output;
 
 use crate::{
-    DesktopStudioApp, JsonValue, json_escape,
+    DesktopStudioApp, JsonValue,
+    dev_editor::RenameStep,
+    json_escape,
     modes_ui::{ModeUiAction, resolve_forge_and_repo_roots, resolve_scratch_file},
     parse_json,
     studio_shell::{
@@ -315,6 +317,9 @@ impl DesktopStudioApp {
         if self.dev_cargo.is_some() {
             return Err("A Dev Cargo job is already running".into());
         }
+        if self.dev_rename_running() {
+            return Err("Wait for the rename to be planned, or cancel it".into());
+        }
         let job = crate::dev_jobs::DevCargoJob::start(
             &mut self.bg_pool,
             &self.workspace.interactive.dev,
@@ -397,6 +402,37 @@ impl DesktopStudioApp {
         {
             self.mode_status = result.unwrap_or_else(|e| e);
         }
+    }
+
+    /// True while a rename preview is being planned in the background.
+    #[must_use]
+    pub fn dev_rename_running(&self) -> bool {
+        let rename = &self.workspace.interactive.dev.code.rename;
+        rename
+            .as_ref()
+            .is_some_and(|r| matches!(r.step, RenameStep::Planning(_)))
+    }
+
+    /// Shows planning progress and applies a finished plan to the review.
+    pub(crate) fn poll_dev_rename(&mut self) {
+        if !self.dev_rename_running() {
+            return;
+        }
+        let root = match self.dev_rename_root() {
+            Ok(root) => root,
+            // Debugging or another studio took over: stop planning.
+            Err(message) => {
+                self.workspace.interactive.dev.code.rename = None;
+                self.mode_status = message;
+                return;
+            }
+        };
+        let dev = &mut self.workspace.interactive.dev;
+        let Some(mut review) = dev.code.rename.take() else {
+            return;
+        };
+        self.mode_status = review.poll(dev, &root).unwrap_or_else(|| review.status());
+        dev.code.rename = Some(review);
     }
 
     pub(crate) fn dev_rename_root(&self) -> Result<PathBuf, String> {

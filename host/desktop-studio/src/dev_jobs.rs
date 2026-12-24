@@ -7,8 +7,10 @@
 mod dead_code;
 mod output;
 mod process;
+mod rename;
 
 pub(crate) use output::publish as publish_log;
+pub(crate) use rename::{DevRenameJob, Planned, RenameRequest};
 
 use crate::SessionIdentity;
 use crate::background_jobs::{BackgroundComputePool, BackgroundJobObserver, BackgroundJobPhase};

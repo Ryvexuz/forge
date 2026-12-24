@@ -416,7 +416,7 @@ The provider examples also have distinct scopes. `builtin_pgs` and `rapier3d` pe
 
 ## Rename and check unused code
 
-In the Dev workspace, save your work, put the cursor on a function, struct or method name and select **REVIEW RENAME**. Type the current name, then the new one. Studio asks rust-analyzer which uses belong to that item and shows each change before writing. If a use cannot be checked, the rename is refused and says why.
+In the Dev workspace, save your work, put the cursor on a function, struct or method name and select **REVIEW RENAME**. Type the current name, then the new one. Studio asks rust-analyzer which uses belong to that item and shows each change before writing. It works in the background and shows its progress; **ESC** cancels, and a file saved while it runs refuses the preview. If a use cannot be checked, the rename is refused and says why.
 
 Install it with `rustup component add rust-analyzer rust-src`. Without rust-analyzer, Studio says the rename is unverified. Pressing ENTER again builds a syntax-only preview that matches by name. It can list unrelated locals and methods, so check every line.
 

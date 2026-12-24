@@ -69,6 +69,16 @@ pub(crate) fn render_rename(fb: &mut StudioFramebuffer, review: &RenameReview, s
         fb.draw_text(468, top + 10, 1, &name, text);
     }
     let next = match &review.step {
+        RenameStep::Planning(job) => {
+            let (fraction, stage) = job.stage();
+            fb.draw_text(362, 264, 1, "Planning the rename in the background.", text);
+            fb.draw_text(362, 292, 1, &tail(&stage, 120), text);
+            fb.fill_rounded_rect(362, 320, 884, 10, 4, rgb(28, 37, 52));
+            let done = (884.0 * fraction.clamp(0.0, 1.0)) as i32;
+            fb.fill_rect(362, 320, done, 10, accent);
+            fb.draw_text(362, 348, 1, "No file is written until you confirm.", muted);
+            "WORKING"
+        }
         RenameStep::Current | RenameStep::Replacement | RenameStep::Unverified(_) => {
             for (i, line) in [
                 "Enter the exact name at the cursor, then type its replacement.",

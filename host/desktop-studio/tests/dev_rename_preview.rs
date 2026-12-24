@@ -148,6 +148,26 @@ fn type_name(app: &mut App, name: &str) {
     key(app, ENTER, false);
 }
 
+/// Steps frames until the background planning job has been applied.
+fn planned(app: &mut App) {
+    let deadline = Instant::now() + Duration::from_secs(120);
+    while app.dev_rename_running() {
+        assert!(
+            Instant::now() < deadline,
+            "rename planning hung: {}",
+            app.mode_status
+        );
+        std::thread::sleep(Duration::from_millis(20));
+        app.step_and_render().unwrap();
+    }
+}
+
+/// Types the replacement and waits for what planning answers.
+fn plan_name(app: &mut App, name: &str) {
+    type_name(app, name);
+    planned(app);
+}
+
 fn status(app: &App, expected: &str) {
     assert!(
         app.mode_status.contains(expected),
@@ -159,7 +179,7 @@ fn status(app: &App, expected: &str) {
 fn preview(app: &mut App) {
     click(app, DEV_RENAME);
     type_name(app, "draw");
-    type_name(app, "render");
+    plan_name(app, "render");
     status(app, "2 of 2");
     status(app, "rust-analyzer checked");
     app.step_and_render().unwrap();
@@ -180,7 +200,7 @@ fn button_never_uses_find_and_cancel_preserves_the_editor() {
             key(app, b'J' as usize, true);
             key(app, 0x78, false);
             assert!(!app.jobs_panel.is_open());
-            type_name(app, "render");
+            plan_name(app, "render");
             status(app, "2 of 2");
             assert_eq!(dev_workspace::capture(app).unwrap(), before);
             key(app, ESC, false);
@@ -276,12 +296,12 @@ fn symbol_errors_and_changed_focus_cannot_publish_a_stale_review() {
         |src, app| {
             click(app, DEV_RENAME);
             type_name(app, "other_name");
-            type_name(app, "render");
-            status(app, "draw");
+            plan_name(app, "render");
+            status(app, "cursor is on draw");
             key(app, ESC, false);
             click(app, DEV_RENAME);
             type_name(app, "draw");
-            type_name(app, "fn");
+            plan_name(app, "fn");
             status(app, "keyword");
             key(app, ESC, false);
             preview(app);
@@ -300,7 +320,7 @@ fn symbol_errors_and_changed_focus_cannot_publish_a_stale_review() {
             }
             click(app, DEV_RENAME);
             type_name(app, "Kind");
-            type_name(app, "Variant");
+            plan_name(app, "Variant");
             status(app, "not supported");
             assert_original(src);
         },
@@ -323,11 +343,25 @@ fn project_replacement_drops_confirmation_and_direct_callers_remain_explicit() {
             send(app, Event::Undo);
             app.dev_safe_rename("render").unwrap();
             status(app, "renamed draw -> render in 2 file(s)");
+            // The unrelated local `draw` in other.rs was left alone, so taking
+            // that name again is refused.
             app.workspace.interactive.dev.search_query = "draw".into();
+            let error = app
+                .execute_mode_ui_action(ModeUiAction::DevSafeRename)
+                .unwrap_err();
+            assert!(error.contains("already used"), "{error}");
+            app.workspace.interactive.dev.search_query = "paint".into();
             app.execute_mode_ui_action(ModeUiAction::DevSafeRename)
                 .unwrap();
-            status(app, "renamed render -> draw in 2 file(s)");
-            assert_original(src);
+            status(app, "renamed render -> paint in 2 file(s)");
+            for (file, original) in [("lib.rs", LIB), ("main.rs", MAIN)] {
+                assert_eq!(
+                    fs::read_to_string(src.join(file)).unwrap(),
+                    original.replacen("draw", "paint", 1),
+                    "{file}"
+                );
+            }
+            assert_eq!(fs::read_to_string(src.join("other.rs")).unwrap(), OTHER);
         },
     );
 }
@@ -343,12 +377,13 @@ fn without_rust_analyzer_only_an_explicit_labelled_syntax_preview_can_write() {
             assert_original(src);
             click(app, DEV_RENAME);
             type_name(app, "draw");
-            type_name(app, "render");
+            plan_name(app, "render");
             status(app, "rename unverified");
             status(app, "syntax-only preview");
             app.step_and_render().unwrap();
             assert_original(src);
             key(app, ENTER, false);
+            planned(app);
             // Matching by name also proposes the unrelated local and its use.
             status(app, "4 of 4");
             status(app, "syntax only, unverified");
@@ -421,6 +456,70 @@ fn dead_code_button_lists_unused_items_with_file_and_line() {
                     .is_err()
             );
             assert!(!app.dev_cargo_running());
+        },
+    );
+}
+
+#[test]
+fn planning_runs_in_the_background_cancels_and_refuses_files_changed_meanwhile() {
+    isolated(
+        "planning_runs_in_the_background_cancels_and_refuses_files_changed_meanwhile",
+        |src, app| {
+            let before = dev_workspace::capture(app).unwrap();
+            click(app, DEV_RENAME);
+            type_name(app, "draw");
+            let started = Instant::now();
+            type_name(app, "render");
+            // The key press returns at once; frames keep drawing while it plans.
+            assert!(started.elapsed() < Duration::from_secs(2));
+            assert!(app.dev_rename_running());
+            status(app, "Planning rename");
+            app.step_and_render().unwrap();
+            // Typing and ENTER change nothing while it runs.
+            send(app, Event::TextChar('x'));
+            key(app, ENTER, false);
+            assert!(app.dev_rename_running());
+            let error = app.execute_mode_ui_action(ModeUiAction::DevRunCheck);
+            assert!(error.is_err() && !app.dev_cargo_running());
+            key(app, ESC, false);
+            status(app, "cancelled");
+            assert!(!app.dev_rename_running());
+            app.step_and_render().unwrap();
+            assert_eq!(dev_workspace::capture(app).unwrap(), before);
+            assert_original(src);
+
+            // A source saved elsewhere while the job runs refuses the plan.
+            for file in ["lib.rs", "main.rs"] {
+                click(app, DEV_RENAME);
+                type_name(app, "draw");
+                type_name(app, "render");
+                // Save only after the job has read the workspace.
+                while !app.mode_status.contains("rust-analyzer") {
+                    assert!(app.dev_rename_running(), "{}", app.mode_status);
+                    std::thread::sleep(Duration::from_millis(5));
+                    app.step_and_render().unwrap();
+                }
+                let original = fs::read_to_string(src.join(file)).unwrap();
+                let external = format!("{original}// saved meanwhile\n");
+                fs::write(src.join(file), &external).unwrap();
+                planned(app);
+                status(app, "changed");
+                key(app, ENTER, false);
+                planned(app);
+                assert_eq!(fs::read_to_string(src.join(file)).unwrap(), external);
+                key(app, ESC, false);
+                fs::write(src.join(file), original).unwrap();
+                assert_original(src);
+            }
+
+            // Leaving the Dev workspace drops the job.
+            click(app, DEV_RENAME);
+            type_name(app, "draw");
+            type_name(app, "render");
+            send(app, Event::SelectStudio(StudioId::Eda));
+            assert!(!app.dev_rename_running());
+            send(app, Event::SelectStudio(StudioId::DevSelfHost));
+            assert_original(src);
         },
     );
 }

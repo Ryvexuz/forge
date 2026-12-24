@@ -599,6 +599,7 @@ impl DesktopStudioApp {
         self.drain_completions();
         self.poll_debug_panel();
         self.poll_dev_cargo();
+        self.poll_dev_rename();
         self.poll_media_workspace_export();
         let interactive = playback.is_some();
         if let Some((player, now)) = playback {
