@@ -296,6 +296,12 @@ impl DesktopStudioApp {
             .map(|text| material_graph::open_graph_in_dir(text, library_dir))
             .transpose()?;
         let model = self.prepare_project_model(data.model.as_ref())?;
+        // A settings import leaves the user's artwork in place. A project
+        // without a model must not inherit the previous scene or its undo log.
+        let clear_model = model.is_none() && !data.is_settings_only();
+        if clear_model && self.model_dirty() {
+            return Err("Save your model before replacing it".into());
+        }
         let prepared_docs = project_docs::prepare_all_in(data, library_dir, policy)?;
         // The Offline Mix remains open even when another studio is visible.
         // Refuse before replacing any project state, including artwork and DB.
@@ -429,6 +435,10 @@ impl DesktopStudioApp {
         }
         if let Some(model) = model {
             self.install_project_model(model);
+        } else if clear_model {
+            self.model = None;
+            self.model_saved = None;
+            self.project_model_digest.set(None);
         }
         if let Some(draft) = draft {
             self.graph_draft = Some(draft);
