@@ -15,7 +15,8 @@ use timeline::time::Time;
 
 use crate::background_jobs::BackgroundComputePool;
 use crate::daw_workspace::{
-    BounceExportSummary, DAW_SAMPLE_RATE, WavImportReport, render_song, write_bounce_wavs,
+    BounceExportSummary, DAW_SAMPLE_RATE, RenderInserts, WavImportReport, render_song,
+    write_bounce_wavs,
 };
 
 /// App-side DAW audio state.
@@ -210,7 +211,7 @@ pub(crate) struct ExportTarget {
 /// The audio a background job starts from.
 pub(crate) enum BounceSource {
     Bounced(Arc<Bounce>),
-    Render(Arc<Project>, Vec<PathBuf>),
+    Render(Arc<Project>, RenderInserts),
 }
 
 pub(crate) struct BounceOutput {
@@ -254,9 +255,9 @@ impl BounceJob {
             let run = || -> BounceResult {
                 let bounce = match source {
                     BounceSource::Bounced(bounce) => bounce,
-                    BounceSource::Render(project, insert_paths) => {
+                    BounceSource::Render(project, inserts) => {
                         ctx.set_progress(0.05, "rendering");
-                        Arc::new(render_song(&project, &insert_paths)?)
+                        Arc::new(render_song(&project, inserts)?)
                     }
                 };
                 if ctx.is_cancelled() {
