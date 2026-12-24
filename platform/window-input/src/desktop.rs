@@ -377,7 +377,13 @@ mod imp {
         }
     }
 
-    fn contact(hwnd: Hwnd, clock: &QpcClock, msg: u32, sample: PenSample) -> Option<PenSample> {
+    /// Fills in where a pen touches and how hard. `None` while it hovers.
+    pub(crate) fn contact(
+        hwnd: Hwnd,
+        clock: &QpcClock,
+        msg: u32,
+        sample: PenSample,
+    ) -> Option<PenSample> {
         let mut info = PointerPenInfo::default();
         // SAFETY: info has the POINTER_PEN_INFO layout and is writable.
         if unsafe { GetPointerPenInfo(sample.id, &mut info) } == 0 {
@@ -1098,3 +1104,5 @@ mod imp {
 }
 
 pub use imp::DesktopWindow;
+#[cfg(windows)]
+pub(crate) use imp::contact as win32_pen_contact;
