@@ -126,6 +126,65 @@ fn accepted_bytes_match_preview_and_build_with_unrelated_bindings_intact() {
 }
 
 #[test]
+fn reviewed_occurrences_preserve_unrelated_bindings_and_check_unselected_files() {
+    let ws = Workspace::new();
+    let lib = "pub fn draw() {}\r\npub fn call() { draw(); }\n\
+               pub fn local() -> i32 { let draw = 4; draw }\r\n";
+    let other = "pub fn amount() -> i32 { let draw = 5; draw }\n";
+    fs::write(ws.0.join(LIB), lib).unwrap();
+    fs::write(ws.0.join(LOCAL), other).unwrap();
+    let index = RustWorkspaceIndex::load(&ws.0).unwrap();
+    let cursor = lib.find("draw();").unwrap();
+    let plan = index.plan_rename(LIB, cursor, "render").unwrap();
+    assert_eq!(plan.edits[LIB].len(), 4);
+    assert_eq!(plan.edits[LOCAL].len(), 2);
+    let selected = plan
+        .select_edits(&index, |file, (start, _)| file == LIB && start <= cursor)
+        .unwrap();
+    let preview = selected.preview(&index).unwrap();
+    assert_eq!(preview.len(), 1);
+    assert_eq!(preview[LIB], lib.replacen("draw", "render", 2));
+    assert_eq!(fs::read_to_string(ws.0.join(LIB)).unwrap(), lib);
+
+    let changed = format!("{other}// someone else edited this\n");
+    fs::write(ws.0.join(LOCAL), &changed).unwrap();
+    let updated = RustWorkspaceIndex::load(&ws.0).unwrap();
+    assert!(plan.select_edits(&updated, |_, _| true).is_err());
+    assert!(selected.apply(&ws.0).unwrap_err().contains(LOCAL));
+    assert_eq!(fs::read_to_string(ws.0.join(LOCAL)).unwrap(), changed);
+    assert_eq!(fs::read_to_string(ws.0.join(LIB)).unwrap(), lib);
+    ws.check_clean();
+
+    fs::write(ws.0.join(LOCAL), other).unwrap();
+    assert_eq!(selected.apply(&ws.0).unwrap(), [LIB]);
+    assert_eq!(fs::read_to_string(ws.0.join(LIB)).unwrap(), preview[LIB]);
+    assert_eq!(fs::read_to_string(ws.0.join(LOCAL)).unwrap(), other);
+    ws.check_clean();
+    RustWorkspaceIndex::cargo_check(&ws.0, &ws.0.join("target"), None).unwrap();
+}
+
+#[test]
+fn occurrence_selection_cannot_omit_the_definition_or_authorize_forged_edits() {
+    let ws = Workspace::new();
+    let index = RustWorkspaceIndex::load(&ws.0).unwrap();
+    let mut plan = ws.plan();
+    assert_eq!(plan.select_edits(&index, |_, _| true).unwrap(), plan);
+    assert!(
+        plan.select_edits(&index, |file, _| file != LIB)
+            .unwrap_err()
+            .contains("definition")
+    );
+    let mut selection = plan.select_edits(&index, |file, _| file != LAST).unwrap();
+    selection
+        .edits
+        .insert(LAST.into(), plan.edits[LAST].clone());
+    assert!(selection.apply(&ws.0).is_err());
+    plan.edits.remove(FIRST);
+    assert!(plan.select_edits(&index, |_, _| true).is_err());
+    ws.check_sources(None);
+}
+
+#[test]
 fn duplicate_method_definitions_are_not_guessed() {
     let ws = Workspace::new();
     fs::write(

@@ -22,7 +22,7 @@ use crate::{SymbolKind, lexer::is_rust_keyword, syntax::SyntaxNode};
 type Digest = [u8; 32];
 
 /// A checked rename plan. Nothing is written until [`WorkspaceRename::apply`].
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkspaceRename {
     pub old_name: String,
     pub new_name: String,
@@ -223,15 +223,8 @@ impl RustWorkspaceIndex {
 
         let mut outputs = BTreeMap::new();
         for (rel, spans) in &edits {
-            let src = &self.files[rel].text;
-            let updated =
-                splice(src, spans, &old_name, new_name).map_err(|e| format!("{rel}: {e}"))?;
-            let before = error_count(&self.files[rel].tree);
-            let after = error_count(&self.parse_rust(&updated)?);
-            if after > before {
-                return Err(format!("rename would introduce parse errors in {rel}"));
-            }
-            outputs.insert(rel.clone(), sha256_bytes(updated.as_bytes()));
+            let digest = self.rename_output(rel, spans, &old_name, new_name)?;
+            outputs.insert(rel.clone(), digest);
         }
         Ok(WorkspaceRename {
             old_name,
@@ -249,6 +242,22 @@ impl RustWorkspaceIndex {
             include_custom_targets: self.include_custom_targets,
             lib_names: self.lib_names.clone(),
         })
+    }
+
+    fn rename_output(
+        &self,
+        rel: &str,
+        spans: &[(usize, usize)],
+        old_name: &str,
+        new_name: &str,
+    ) -> Result<Digest> {
+        let file = &self.files[rel];
+        let updated =
+            splice(&file.text, spans, old_name, new_name).map_err(|e| format!("{rel}: {e}"))?;
+        if error_count(&self.parse_rust(&updated)?) > error_count(&file.tree) {
+            return Err(format!("rename would introduce parse errors in {rel}"));
+        }
+        Ok(sha256_bytes(updated.as_bytes()))
     }
 
     /// Whether one occurrence of the old name is renamed (`Ok(true)`), left
@@ -302,6 +311,47 @@ impl RustWorkspaceIndex {
 static NEXT_TEMP: AtomicU64 = AtomicU64::new(1);
 
 impl WorkspaceRename {
+    /// Select occurrences from an unmodified, full rename plan. The predicate
+    /// receives each relative file and its half-open byte span in edit order.
+    /// The definition must be retained. Review omitted uses carefully, as
+    /// syntactic checks alone cannot prove that the selection still compiles.
+    ///
+    /// Re-plan against the supplied index before offering any edits. The
+    /// selected plan keeps the original workspace checks, including files in
+    /// which every edit was declined.
+    pub fn select_edits(
+        &self,
+        index: &RustWorkspaceIndex,
+        mut keep: impl FnMut(&str, (usize, usize)) -> bool,
+    ) -> Result<Self> {
+        let def = &self.definition;
+        let mut selected = index.plan_rename(&def.file, def.start, &self.new_name)?;
+        if selected != *self {
+            return Err("rename plan or workspace changed since review; re-plan the rename".into());
+        }
+        for (rel, spans) in &mut selected.edits {
+            spans.retain(|&span| keep(rel, span));
+        }
+        if !selected
+            .edits
+            .get(&def.file)
+            .is_some_and(|spans| spans.contains(&(def.start, def.end)))
+        {
+            return Err("the renamed definition must remain selected".into());
+        }
+        selected.edits.retain(|_, spans| !spans.is_empty());
+        selected
+            .outputs
+            .retain(|rel, _| selected.edits.contains_key(rel));
+        for (rel, spans) in &selected.edits {
+            if spans != &self.edits[rel] {
+                let digest = index.rename_output(rel, spans, &self.old_name, &self.new_name)?;
+                selected.outputs.insert(rel.clone(), digest);
+            }
+        }
+        Ok(selected)
+    }
+
     fn check_edit_set(&self) -> Result<()> {
         if !self.edits.keys().eq(self.outputs.keys()) {
             return Err("rename edit set changed; re-plan the rename".into());
