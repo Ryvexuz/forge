@@ -28,6 +28,7 @@ use foundation::sha256::sha256_reader;
 
 use crate::DesktopStudioApp;
 use crate::agent_studio_tools::access::FilePolicy;
+use crate::project_docs::portable;
 
 /// Canonical key for the artifact index in `StudioSessionData::studio_docs`.
 pub const DOC_KEY: &str = "artifact_index";
@@ -521,7 +522,7 @@ pub fn reset(app: &mut DesktopStudioApp) {
     app.remove_project_doc(DOC_KEY);
 }
 
-fn encode(index: &ArtifactIndex) -> Result<String, String> {
+pub(crate) fn encode(index: &ArtifactIndex) -> Result<String, String> {
     let artifacts = index
         .records()
         .map(|record| {
@@ -628,6 +629,26 @@ impl DesktopStudioApp {
         self.open_project_with_report(path)?.artifacts
     }
 
+    /// Bound clips whose file is not one of the portable copies beside the
+    /// project.
+    fn external_media_links(&self) -> usize {
+        let bound = self
+            .media_import
+            .bindings(&self.workspace.interactive.media.clips);
+        let folder = self
+            .project_path()
+            .and_then(|path| portable::sources::project_folder(&path));
+        let index = self.artifact_index().unwrap_or_default();
+        bound
+            .values()
+            .filter(|footage| {
+                folder.as_deref().is_none_or(|folder| {
+                    portable::sources::stored_form(&index, folder, &footage.path).is_none()
+                })
+            })
+            .count()
+    }
+
     /// File checks are advisory. Keep a successful open or save distinct from
     /// an unresolved dependency, and hash the index only once per operation.
     pub(crate) fn report_project_dependencies(&mut self) -> Result<ArtifactReport, String> {
@@ -644,13 +665,11 @@ impl DesktopStudioApp {
         }
         // A restored clip path is a reference, not permission to open it.
         // Leave availability and decoding to the explicit footage check.
-        let bound = self
-            .media_import
-            .bindings(&self.workspace.interactive.media.clips);
-        if !bound.is_empty() {
+        let external = self.external_media_links();
+        if external > 0 {
             self.mode_status.push_str(&format!(
-                ". {} external media {} not copied or verified. Check for offline files before moving the project.",
-                bound.len(), if bound.len() == 1 { "link was" } else { "links were" }
+                ". {external} external media {} not copied or verified. Check for offline files before moving the project.",
+                if external == 1 { "link was" } else { "links were" }
             ));
         }
         report

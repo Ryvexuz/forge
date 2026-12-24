@@ -44,6 +44,7 @@ use super::storage::is_link;
 use foundation::file_id::FileId;
 
 /// A checked folder held open for the whole operation.
+#[derive(Debug)]
 pub(crate) struct Folder {
     path: PathBuf,
     handle: File,
