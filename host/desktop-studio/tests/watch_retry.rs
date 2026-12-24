@@ -469,3 +469,153 @@ fn periodic_frame_reports_failed_save_and_retries_at_the_normal_cadence() {
         b"replacement"
     );
 }
+
+#[test]
+fn cache_damage_is_retryable_even_when_the_watched_bytes_never_change() {
+    use asset_db::ProvenanceRecord;
+    use desktop_studio::asset_live_sync::png_decode_key;
+
+    let site = Site::new();
+    let mut app = site.app();
+    assert_eq!(site.attach(&mut app), 0);
+    let image = channel_image(60);
+    let digest = sha256_hex(&site.write_png(&image));
+    let key = png_decode_key(&digest).unwrap();
+    let provenance = ProvenanceRecord::new(
+        "test",
+        "1",
+        "bad dimensions",
+        vec![digest.clone()],
+        BTreeMap::new(),
+    );
+    app.asset_sync
+        .as_mut()
+        .unwrap()
+        .derived_cache
+        .put(key, &[255; 8], provenance)
+        .unwrap();
+    let error = app.poll_asset_watcher().unwrap_err();
+    assert!(error.contains("cached PNG decode"), "{error}");
+    assert_eq!(app.watched_png_status().unwrap().rejected, 0);
+    assert!(db(&app).get_by_uri(HERO).is_none());
+    app.asset_sync
+        .as_mut()
+        .unwrap()
+        .derived_cache
+        .invalidate_source(&digest)
+        .unwrap();
+    assert_eq!(app.poll_asset_watcher().unwrap(), 1);
+    assert_eq!(app.workspace.interactive.paint.pixels, image);
+    assert_eq!(app.poll_asset_watcher().unwrap(), 0);
+}
+
+#[test]
+fn an_active_stroke_stays_undoable_when_the_pending_png_is_superseded() {
+    use desktop_studio::win32_host::HostEvent;
+    let site = Site::new();
+    let mut app = site.app();
+    app.run_script_text(ASSIGN).unwrap();
+    assert_eq!(site.attach(&mut app), 0);
+    let base = app.workspace.interactive.paint.pixels.clone();
+    app.execute_mode_ui_action(ModeUiAction::ImagePaintStart { u: 0.0, v: 0.0 })
+        .unwrap();
+    let stroke = app.workspace.interactive.paint.pixels.clone();
+    assert_ne!(base[0], stroke[0]);
+    site.write_png(&channel_image(53));
+    assert!(app.poll_asset_watcher().unwrap_err().contains("stroke"));
+    assert!(app.workspace.interactive.paint.has_pending_commit());
+    assert_eq!(app.workspace.interactive.paint.pixels, stroke);
+    app.handle_event(HostEvent::ViewportPointerUp).unwrap();
+    let latest = channel_image(65);
+    site.write_png(&latest);
+    assert_eq!(app.poll_asset_watcher().unwrap(), 1);
+    assert_assignment(&app, &latest);
+    app.execute_mode_ui_action(ModeUiAction::ImageUndo).unwrap();
+    assert_eq!(app.workspace.interactive.paint.pixels, stroke);
+    app.execute_mode_ui_action(ModeUiAction::ImageUndo).unwrap();
+    assert_eq!(app.workspace.interactive.paint.pixels, base);
+    assert_eq!(app.poll_asset_watcher().unwrap(), 0);
+}
+
+#[test]
+fn a_cold_poll_retries_retiring_only_an_absent_watcher_owned_record() {
+    let site = Site::new();
+    let image = channel_image(24);
+    site.write_png(&image);
+    let referenced = site.watch().join("referenced.bin");
+    fs::write(&referenced, b"retained input").unwrap();
+    let mut app = site.app();
+    assert_eq!(site.attach(&mut app), 2);
+    let mut disk = AssetDb::load_from_dir(&site.store()).unwrap();
+    let original = disk.get_by_uri(WATCHED).unwrap().clone();
+    let foreign = disk.upsert(
+        "studio://watched/unrelated.png",
+        AssetKind::Texture,
+        original.payload.to_vec(),
+        original.metadata.clone(),
+    );
+    let input = disk
+        .get_by_uri("studio://watched/referenced.bin")
+        .unwrap()
+        .id;
+    disk.add_dependency(foreign, input).unwrap();
+    disk.save_to_dir(&site.store()).unwrap();
+    drop(app);
+    fs::remove_file(referenced).unwrap();
+    fs::remove_file(site.watch().join("painted_albedo.png")).unwrap();
+    let mut sync = site.open().unwrap();
+    let mut inspector = ViewportInspectorState::default();
+    fs::create_dir(site.blocker()).unwrap();
+    let err = sync.poll_changes(&mut inspector).unwrap_err();
+    assert!(err.contains("store.lock"), "{err}");
+    assert_eq!(sync.db.get(original.id), Some(&original));
+    fs::remove_dir(site.blocker()).unwrap();
+    assert!(sync.poll_changes(&mut inspector).unwrap().is_empty());
+    let reopened = site.open().unwrap();
+    for store in [&sync.db, &reopened.db] {
+        assert!(store.get_by_uri(WATCHED).is_none());
+        assert_eq!(store.get(foreign), disk.get(foreign));
+        assert_eq!(store.get(input), disk.get(input));
+        assert_eq!(store.dependencies(foreign), [input]);
+    }
+}
+
+#[test]
+fn an_unavailable_watch_root_is_not_an_empty_authoritative_scan() {
+    let site = Site::new();
+    site.write_png(&channel_image(21));
+    let mut sync = site.open().unwrap();
+    sync.poll_changes(&mut ViewportInspectorState::default())
+        .unwrap();
+    let original = sync.db.get_by_uri(WATCHED).unwrap().clone();
+    drop(sync);
+    fs::rename(site.watch(), site.0.join("detached")).unwrap();
+    assert!(site.open().is_err());
+    assert!(!site.watch().exists());
+    let db = AssetDb::load_from_dir(&site.store()).unwrap();
+    assert_eq!(db.get(original.id), Some(&original));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_skipped_symlink_is_not_proof_of_offline_deletion() {
+    let site = Site::new();
+    let nested = site.watch().join("maps");
+    let uri = "studio://watched/maps/a.bin";
+    fs::create_dir(&nested).unwrap();
+    fs::write(nested.join("a.bin"), b"local").unwrap();
+    let mut sync = site.open().unwrap();
+    let mut inspector = ViewportInspectorState::default();
+    sync.poll_changes(&mut inspector).unwrap();
+    let original = sync.db.get_by_uri(uri).unwrap().clone();
+    drop(sync);
+    fs::rename(&nested, site.0.join("kept")).unwrap();
+    let outside = site.0.join("outside");
+    fs::create_dir(&outside).unwrap();
+    std::os::unix::fs::symlink(&outside, &nested).unwrap();
+    let mut sync = site.open().unwrap();
+    assert!(sync.poll_changes(&mut inspector).unwrap().is_empty());
+    assert_eq!(sync.db.get(original.id), Some(&original));
+    assert_eq!(site.open().unwrap().db.get(original.id), Some(&original));
+    assert_eq!(fs::read_dir(outside).unwrap().count(), 0);
+}
