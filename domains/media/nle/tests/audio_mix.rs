@@ -311,3 +311,52 @@ fn five_minute_timeline_mix_in_blocks_has_no_nan_or_clipping() {
     unbound.add_clip(t, 9, 0, tps, 0, tps).unwrap();
     assert!(AudioMixer::from_timeline(&unbound, SR, &sources, &fades, &gains).is_err());
 }
+
+#[test]
+fn trimmed_source_keeps_absolute_time_without_loading_its_prefix() {
+    let mut edit = NleTimeline::new(u64::from(SR), 24, 2, 4);
+    let track = edit.add_track_kind("A1", nle::TrackKind::Audio).unwrap();
+    let hour = u64::from(SR) * 3600;
+    edit.add_clip(track, 7, 100, 4, hour + 2, hour + 6).unwrap();
+    let windows = |first, len| {
+        AudioMixer::from_timeline_windows(
+            &edit,
+            SR,
+            &BTreeMap::from([(7, constant(0.25, len))]),
+            &BTreeMap::from([(7, first)]),
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+        )
+    };
+    let mut mixer = windows(hour, 6).unwrap();
+    assert_eq!(mixer.clips()[0].source_in, 2);
+    assert_eq!(mixer.clips()[0].source.len(), 6);
+    assert_eq!(
+        mixer.timeline_spans().collect::<Vec<_>>(),
+        [(100, hour + 2, 4)]
+    );
+    let tail = constant(0.5, 8);
+    mixer.add_clip(clip(0, 104, 8, &tail)).unwrap();
+    assert_eq!(
+        mixer.clone().timeline_spans().collect::<Vec<_>>(),
+        [(100, hour + 2, 4), (104, 0, 8)]
+    );
+    let samples = mixer.mix_pcm16(99, 14).0;
+    assert_eq!(samples[0], [0, 0]);
+    assert_eq!(samples[4], [8192, -8192]);
+    assert_eq!(samples[5], [16384, -16384]);
+    assert_eq!(samples[13], [0, 0]);
+    assert!(windows(hour, 5).is_err());
+    assert!(windows(hour + 3, 3).is_err());
+    assert!(windows(u64::MAX, 6).is_err());
+    assert!(
+        AudioMixer::from_timeline(
+            &edit,
+            SR,
+            &BTreeMap::from([(7, constant(0.25, 6))]),
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+        )
+        .is_err()
+    );
+}

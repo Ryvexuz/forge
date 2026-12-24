@@ -672,7 +672,7 @@ pub(crate) struct FootageVideo {
     /// Output frame of the file that the clip starts at.
     first_frame: u64,
     /// Clip length in output frames.
-    pub(crate) frames: u64,
+    frames: u64,
     fps: u32,
     open: Option<OpenVideo>,
     /// A decode failure, kept so that it is not retried on every tick.
@@ -726,7 +726,16 @@ impl FootageVideo {
         self.open = None;
     }
 
-    /// Clip frame `frame` as sRGB8 RGBA, fitted into `w` x `h`.
+    /// The NLE passes an absolute source frame, including its own in-point.
+    pub(crate) fn end_frame(&self) -> u64 {
+        self.first_frame + self.frames
+    }
+
+    pub(crate) fn contains_frame(&self, frame: u64) -> bool {
+        (self.first_frame..self.end_frame()).contains(&frame)
+    }
+
+    /// Source frame `frame` as sRGB8 RGBA, fitted into `w` x `h`.
     pub(crate) fn decode(&mut self, frame: u64, w: u32, h: u32) -> Result<Vec<u8>, FootageError> {
         // Checked every time, so a file that comes back is picked up again.
         if let Err(e) = check_present(&self.path, &self.access) {
@@ -753,7 +762,7 @@ impl FootageVideo {
             Some(open) => open,
             None => self.open.insert(OpenVideo::open(&self.path, &self.access)?),
         };
-        let sec = (self.first_frame + frame) as f64 / f64::from(self.fps);
+        let sec = frame as f64 / f64::from(self.fps);
         open.seek(sec).map_err(|e| unusable(&self.path, e))?;
         fit_rgba(&open.shown, open.coding, w as usize, h as usize)
             .map_err(|e| unusable(&self.path, e).into())
