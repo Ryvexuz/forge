@@ -15,8 +15,8 @@ use desktop_studio::document_undo::{DocumentKind, SimEdit};
 use desktop_studio::eda_board_doc::{EdaBoardDocument, verify_fab_bundle};
 use desktop_studio::path_requests::{
     AuthoringPathKind, PathKind, PathRequestKind, PathRequestOptions, PathRequestOutcome,
-    PathRequestPhase, PathRequestState, normalize_request_path, write_bytes_atomic,
-    write_new_bytes_with_link,
+    PathRequestPhase, PathRequestState, check_parent_folder, check_writable_target,
+    normalize_request_path, validate_read_target, write_bytes_atomic, write_new_bytes_with_link,
 };
 use desktop_studio::studio_shell::StudioId;
 use desktop_studio::win32_host::HostEvent;
@@ -1530,4 +1530,182 @@ fn loading_a_project_clears_undo_history_and_saving_keeps_it() {
         app.document_is_dirty(kind),
         "the save point moved with the save"
     );
+}
+
+#[test]
+fn bsproject_opt_in_prompts_and_filters_validate_like_bssession() {
+    use PathRequestKind as P;
+
+    // Legacy .bssession stays the default; .bsproject is opt-in in project filters.
+    for kind in [P::ProjectSaveAs, P::ProjectOpen] {
+        assert_eq!(kind.default_extension(), Some("bssession"));
+        assert_eq!(kind.extensions(), &["bssession", "bsproject"]);
+        assert_eq!(PathKind::from(kind).extensions(), &["bssession", "bsproject"]);
+
+        assert_eq!(
+            normalize_request_path(kind, "untitled scene").unwrap(),
+            PathBuf::from("untitled scene.bssession")
+        );
+        for typed in [
+            "hero.bsproject",
+            "hero.BSPROJECT",
+            "part v1.2.bsproject",
+            "work.v2/hero scene.bsproject",
+        ] {
+            assert_eq!(
+                normalize_request_path(kind, typed).unwrap(),
+                PathBuf::from(typed)
+            );
+        }
+        assert_eq!(
+            normalize_request_path(kind, "\"my folder/hero scene.bsproject\"").unwrap(),
+            PathBuf::from("my folder/hero scene.bsproject")
+        );
+        assert_eq!(
+            normalize_request_path(kind, "'my folder/hero scene.bsproject'").unwrap(),
+            PathBuf::from("my folder/hero scene.bsproject")
+        );
+        for bad in ["", "   ", "dir.bsproject/", "bad\0.bsproject"] {
+            assert!(normalize_request_path(kind, bad).is_err(), "{kind:?} {bad:?}");
+        }
+    }
+
+    let tmp = TempTestDir::new("bsproject_validation");
+    let missing_parent = tmp.path().join("absent").join("scene.bsproject");
+    assert!(check_parent_folder(&missing_parent, false).is_err());
+    assert!(check_parent_folder(&missing_parent, true).is_ok());
+
+    let missing_err = validate_read_target(P::ProjectOpen, &missing_parent).unwrap_err();
+    assert!(
+        missing_err.contains("No project file at")
+            && missing_err.contains("parent folder does not exist"),
+        "{missing_err}"
+    );
+
+    let dir_target = tmp.path().join("folder.bsproject");
+    fs::create_dir(&dir_target).unwrap();
+    assert!(
+        check_writable_target(&dir_target)
+            .unwrap_err()
+            .contains("directory")
+    );
+    assert!(
+        validate_read_target(P::ProjectOpen, &dir_target)
+            .unwrap_err()
+            .contains("directory")
+    );
+
+    let missing_leaf = tmp.path().join("missing.bsproject");
+    assert!(
+        validate_read_target(P::ProjectOpen, &missing_leaf)
+            .unwrap_err()
+            .contains("No project file at")
+    );
+
+    let existing = tmp.path().join("existing scene.bsproject");
+    let sentinel = b"EXISTING_BSPROJECT_SENTINEL";
+    fs::write(&existing, sentinel).unwrap();
+    assert!(validate_read_target(P::ProjectOpen, &existing).is_ok());
+    assert!(check_writable_target(&existing).is_ok());
+
+    let mut app = DesktopStudioApp::new_cpu_preview();
+
+    // Missing parent folder is refused by Save As without creating directories.
+    app.open_path_request(P::ProjectSaveAs, missing_parent.display().to_string());
+    let err = app.submit_path_request().unwrap_err();
+    assert!(err.contains("Parent folder does not exist"), "{err}");
+    assert!(!missing_parent.parent().unwrap().exists());
+    assert_eq!(app.path_requests.phase(), Some(&PathRequestPhase::Editing));
+    app.cancel_path_request();
+
+    // Existing .bsproject requires explicit overwrite confirmation and preserves bytes on cancel.
+    app.open_path_request(P::ProjectSaveAs, existing.display().to_string());
+    assert_eq!(
+        app.submit_path_request().unwrap(),
+        PathRequestOutcome::NeedsOverwriteConfirmation {
+            kind: P::ProjectSaveAs.into(),
+            path: existing.clone(),
+        }
+    );
+    assert_eq!(fs::read(&existing).unwrap(), sentinel);
+    app.cancel_path_request();
+    assert_eq!(fs::read(&existing).unwrap(), sentinel);
+
+    // Read-only .bsproject is refused even after overwrite confirmation.
+    let locked = tmp.path().join("locked.bsproject");
+    fs::write(&locked, b"LOCKED_BSPROJECT").unwrap();
+    set_file_readonly(&locked, true);
+    app.open_path_request(P::ProjectSaveAs, locked.display().to_string());
+    assert_eq!(
+        app.submit_path_request().unwrap(),
+        PathRequestOutcome::NeedsOverwriteConfirmation {
+            kind: P::ProjectSaveAs.into(),
+            path: locked.clone(),
+        }
+    );
+    let err = app.confirm_path_overwrite().unwrap_err();
+    assert!(
+        err.to_ascii_lowercase().contains("read-only"),
+        "expected read-only error, got: {err}"
+    );
+    assert_eq!(fs::read(&locked).unwrap(), b"LOCKED_BSPROJECT");
+    app.cancel_path_request();
+
+    // Open prompt validates missing file and directory target just like .bssession.
+    app.open_path_request(P::ProjectOpen, missing_leaf.display().to_string());
+    assert!(
+        app.submit_path_request()
+            .unwrap_err()
+            .contains("No project file at")
+    );
+    assert_eq!(app.path_requests.phase(), Some(&PathRequestPhase::Editing));
+    app.cancel_path_request();
+
+    app.open_path_request(P::ProjectOpen, dir_target.display().to_string());
+    assert!(
+        app.submit_path_request()
+            .unwrap_err()
+            .contains("directory")
+    );
+    app.cancel_path_request();
+
+    // Opening a .bsproject while dirty asks before discarding unsaved edits.
+    let default_load = app.workspace.interactive.sim.load_kn;
+    app.sim_apply_undoable_edit(SimEdit::SetLoad(default_load + 5.0))
+        .unwrap();
+    app.open_path_request(P::ProjectOpen, existing.display().to_string());
+    assert!(matches!(
+        app.submit_path_request().unwrap(),
+        PathRequestOutcome::NeedsDiscardConfirmation { path, .. } if path == existing
+    ));
+    app.cancel_path_request();
+
+    // The in-app folder browser lists both .bssession and .bsproject and filters cleanly.
+    let legacy = tmp.path().join("legacy.bssession");
+    fs::write(&legacy, b"LEGACY").unwrap();
+    app.open_path_request(P::ProjectOpen, tmp.path().display().to_string());
+    assert!(app.open_file_browser());
+    let listed: Vec<String> = app
+        .file_browser()
+        .unwrap()
+        .rows()
+        .iter()
+        .map(|row| row.label.clone())
+        .collect();
+    assert!(listed.iter().any(|name| name == "legacy.bssession"));
+    assert!(listed.iter().any(|name| name == "existing scene.bsproject"));
+    for ch in ".bsproject".chars() {
+        assert!(app.file_browser_event(HostEvent::TextChar(ch)));
+    }
+    let filtered: Vec<String> = app
+        .file_browser()
+        .unwrap()
+        .rows()
+        .iter()
+        .filter(|row| row.label.ends_with(".bssession") || row.label.ends_with(".bsproject"))
+        .map(|row| row.label.clone())
+        .collect();
+    assert!(!filtered.iter().any(|name| name == "legacy.bssession"));
+    assert!(filtered.iter().any(|name| name == "existing scene.bsproject"));
+    app.cancel_path_request();
 }

@@ -11,6 +11,51 @@ use desktop_studio::{
     run_smoke_session_with_options, run_studio_script_file_with_inputs,
 };
 
+const EXPORT_PORTABLE_PROJECT_FLAG: &str = "--export-portable-project";
+const EXPORT_PORTABLE_PROJECT_USAGE: &str =
+    "Usage: broadsword-studio --export-portable-project <source.bsproject> <new-folder>";
+const EXPORT_PORTABLE_PROJECT_HELP: &str = "broadsword-studio --export-portable-project <source.bsproject> <new-folder>\nExport a .bsproject and its referenced assets into a new self-contained folder.";
+
+#[derive(Debug, PartialEq, Eq)]
+enum PortableProjectCli {
+    NotRequested,
+    Help,
+    Run {
+        source: PathBuf,
+        destination: PathBuf,
+    },
+}
+
+fn is_cli_flag(arg: &str) -> bool {
+    arg.starts_with("--") || arg == "-h"
+}
+
+fn parse_export_portable_project_args(args: &[String]) -> Result<PortableProjectCli, String> {
+    if !args.iter().any(|arg| arg == EXPORT_PORTABLE_PROJECT_FLAG) {
+        return Ok(PortableProjectCli::NotRequested);
+    }
+    if args.first().map(String::as_str) != Some(EXPORT_PORTABLE_PROJECT_FLAG) {
+        return Err(format!(
+            "broadsword_studio: {EXPORT_PORTABLE_PROJECT_FLAG} cannot be combined with other options.\n{EXPORT_PORTABLE_PROJECT_USAGE}"
+        ));
+    }
+    if args.len() == 2 && matches!(args[1].as_str(), "--help" | "-h") {
+        return Ok(PortableProjectCli::Help);
+    }
+    if args[1..].iter().any(|arg| is_cli_flag(arg)) {
+        return Err(format!(
+            "broadsword_studio: {EXPORT_PORTABLE_PROJECT_FLAG} cannot be combined with other options.\n{EXPORT_PORTABLE_PROJECT_USAGE}"
+        ));
+    }
+    if args.len() != 3 || args[1].trim().is_empty() || args[2].trim().is_empty() {
+        return Err(EXPORT_PORTABLE_PROJECT_USAGE.into());
+    }
+    Ok(PortableProjectCli::Run {
+        source: PathBuf::from(&args[1]),
+        destination: PathBuf::from(&args[2]),
+    })
+}
+
 /// Exit with a usage error when `mode` is combined with flags it cannot honour.
 fn refuse_with(mode: &str, conflicts: &[(&str, bool)]) {
     let used: Vec<&str> = conflicts
@@ -36,6 +81,36 @@ fn use_user_settings() {
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    match parse_export_portable_project_args(&args) {
+        Ok(PortableProjectCli::NotRequested) => {}
+        Ok(PortableProjectCli::Help) => {
+            println!("{EXPORT_PORTABLE_PROJECT_HELP}");
+            return;
+        }
+        Ok(PortableProjectCli::Run {
+            source,
+            destination,
+        }) => match desktop_studio::session::export_portable_project(
+            source.as_path(),
+            destination.as_path(),
+        ) {
+            Ok(exported) => {
+                println!(
+                    "broadsword_studio: exported portable project to {}",
+                    exported.display()
+                );
+                return;
+            }
+            Err(err) => {
+                eprintln!("broadsword_studio: export-portable-project failed: {err}");
+                std::process::exit(1);
+            }
+        },
+        Err(err) => {
+            eprintln!("{err}");
+            std::process::exit(1);
+        }
+    }
     if args.first().is_some_and(|arg| arg == "--agent") {
         if args
             .get(1)
@@ -284,6 +359,7 @@ fn main() {
                 println!(
                     "broadsword-studio --agent [--mcp] [--grant <scope>,...] [--out <dir>] [--max-commands <n>] [--deny <tool>]\nServe local JSON-RPC (MCP with --mcp) on stdin/stdout. Read-only unless granted. See --agent --help."
                 );
+                println!("{EXPORT_PORTABLE_PROJECT_HELP}");
                 println!(
                     "Usage: broadsword-studio [--level <path.bslevel>] [--obj <path.obj>] [--glb <path.glb>] [--session <path.bssession>] [--log-latency <path.csv>] [--analyze-latency <path.csv>] [--script <path.bs>] [--play] [--export-deliverables <dir>] [--package-game <dir>] [--smoke-frames <n>] [--corrupt-studio] [--assets <dir>]\nInteractive --session keeps a numbered recovery copy beside the project during edits. After interruption open that copy with --session.\n--script loads --session/--level/--obj/--glb/--assets first; project_save writes back to --session.\n--export-deliverables writes a 12-file sample bundle. Optional --session <path> supplies saved controls.\nPNG uses the paint canvas with any active image layers composited. GLB shows a generated hero with that paint. STEP, STL and NC use the CAD preset.\nWAV uses the four-beat pattern. EDL uses the clip list. MP4 records a 30-frame viewport preview with pattern audio.\nGerber and drill use the grid board. SVG and BSLEVEL use the Geo preset. Imported meshes, DAW takes and authored PCB documents remain separate.\nIn the window: Ctrl+S Save, Ctrl+Shift+S Save As, Ctrl+O Open, Ctrl+N New, F6/F7 quick save/reload, Ctrl+L / Ctrl+Shift+L level save/load.\nThe window remembers theme and shortcuts per user; BROADSWORD_STUDIO_SETTINGS names another file, or turns this off when empty."
                 );
@@ -438,6 +514,168 @@ fn main() {
         Err(err) => {
             eprintln!("broadsword_studio: failed: {err}");
             std::process::exit(1);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        EXPORT_PORTABLE_PROJECT_HELP, EXPORT_PORTABLE_PROJECT_USAGE, PortableProjectCli,
+        parse_export_portable_project_args,
+    };
+    use std::path::PathBuf;
+
+    fn owned(args: &[&str]) -> Vec<String> {
+        args.iter().map(|arg| (*arg).to_string()).collect()
+    }
+
+    #[test]
+    fn export_portable_project_cli_ignores_unrelated_args() {
+        for args in [
+            &[] as &[&str],
+            &["--help"],
+            &["-h"],
+            &["--session", "demo.bssession"],
+            &["--play"],
+        ] {
+            assert_eq!(
+                parse_export_portable_project_args(&owned(args)),
+                Ok(PortableProjectCli::NotRequested),
+                "{args:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn export_portable_project_cli_parses_source_and_destination() {
+        assert_eq!(
+            parse_export_portable_project_args(&owned(&[
+                "--export-portable-project",
+                "demo.bsproject",
+                "portable_out",
+            ])),
+            Ok(PortableProjectCli::Run {
+                source: PathBuf::from("demo.bsproject"),
+                destination: PathBuf::from("portable_out"),
+            })
+        );
+        assert_eq!(
+            parse_export_portable_project_args(&owned(&[
+                "--export-portable-project",
+                "my projects/hero scene.bsproject",
+                "out dir/portable copy",
+            ])),
+            Ok(PortableProjectCli::Run {
+                source: PathBuf::from("my projects/hero scene.bsproject"),
+                destination: PathBuf::from("out dir/portable copy"),
+            })
+        );
+    }
+
+    #[test]
+    fn export_portable_project_cli_supports_help() {
+        assert!(
+            EXPORT_PORTABLE_PROJECT_HELP
+                .contains("--export-portable-project <source.bsproject> <new-folder>")
+        );
+        for flag in ["--help", "-h"] {
+            assert_eq!(
+                parse_export_portable_project_args(&owned(&["--export-portable-project", flag])),
+                Ok(PortableProjectCli::Help),
+                "{flag}"
+            );
+        }
+    }
+
+    #[test]
+    fn export_portable_project_cli_rejects_missing_extra_or_blank_args() {
+        for args in [
+            &["--export-portable-project"][..],
+            &["--export-portable-project", "demo.bsproject"],
+            &["--export-portable-project", "demo.bsproject", "out", "extra"],
+            &["--export-portable-project", "", "out"],
+            &["--export-portable-project", "   ", "out"],
+            &["--export-portable-project", "demo.bsproject", ""],
+            &["--export-portable-project", "demo.bsproject", "   "],
+        ] {
+            let err = parse_export_portable_project_args(&owned(args)).unwrap_err();
+            assert!(
+                err.contains(EXPORT_PORTABLE_PROJECT_USAGE),
+                "{args:?} -> {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn export_portable_project_cli_is_mutually_exclusive_with_other_options() {
+        for args in [
+            &["--export-portable-project", "demo.bsproject", "out", "--play"][..],
+            &[
+                "--export-portable-project",
+                "demo.bsproject",
+                "out",
+                "--session",
+                "demo.bssession",
+            ],
+            &[
+                "--export-portable-project",
+                "demo.bsproject",
+                "out",
+                "--package-game",
+                "pkg",
+            ],
+            &[
+                "--export-portable-project",
+                "demo.bsproject",
+                "out",
+                "--export-deliverables",
+                "bundle",
+            ],
+            &[
+                "--export-portable-project",
+                "demo.bsproject",
+                "out",
+                "--script",
+                "edit.bs",
+            ],
+            &[
+                "--export-portable-project",
+                "demo.bsproject",
+                "out",
+                "--smoke-frames",
+                "4",
+            ],
+            &["--export-portable-project", "demo.bsproject", "out", "-h"],
+            &["--export-portable-project", "--help", "--play"],
+            &["--play", "--export-portable-project", "demo.bsproject", "out"],
+            &[
+                "--session",
+                "demo.bssession",
+                "--export-portable-project",
+                "demo.bsproject",
+                "out",
+            ],
+            &[
+                "--agent",
+                "--export-portable-project",
+                "demo.bsproject",
+                "out",
+            ],
+            &["--help", "--export-portable-project"],
+            &["--export-portable-project", "--session", "out"],
+            &["--export-portable-project", "demo.bsproject", "--play"],
+            &[
+                "--export-portable-project",
+                "demo.bsproject",
+                "--export-portable-project",
+            ],
+        ] {
+            let err = parse_export_portable_project_args(&owned(args)).unwrap_err();
+            assert!(
+                err.contains("cannot be combined") && err.contains(EXPORT_PORTABLE_PROJECT_USAGE),
+                "{args:?} -> {err}"
+            );
         }
     }
 }

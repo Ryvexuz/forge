@@ -167,3 +167,32 @@ fn windows_paths_use_the_final_component_after_either_separator() {
         assert!(normalize_request_path(Request::ProjectSaveAs, folder).is_err());
     }
 }
+
+#[test]
+fn project_requests_accept_opt_in_bsproject_while_keeping_bssession_default() {
+    for request in [Request::ProjectSaveAs, Request::ProjectOpen] {
+        assert_eq!(request.default_extension(), Some("bssession"));
+        assert_eq!(request.extensions(), &["bssession", "bsproject"]);
+        assert_eq!(
+            PathKind::from(request).extensions(),
+            &["bssession", "bsproject"]
+        );
+        for (typed, expected) in [
+            ("scene", "scene.bssession"),
+            ("scene.bsproject", "scene.bsproject"),
+            ("scene.BSPROJECT", "scene.BSPROJECT"),
+            ("'work.v2/part v1.2.bsproject'", "work.v2/part v1.2.bsproject"),
+            ("CON.bsproject", "CON.bsproject"),
+        ] {
+            assert_eq!(
+                normalize_request_path(request, typed).unwrap(),
+                PathBuf::from(expected),
+                "{request:?} {typed:?}"
+            );
+        }
+    }
+    assert_eq!(
+        normalize_request_path(Request::ExportCadStl, "part.bsproject").unwrap(),
+        PathBuf::from("part.bsproject.stl")
+    );
+}
