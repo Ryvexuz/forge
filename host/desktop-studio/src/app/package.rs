@@ -22,7 +22,9 @@ use live_link::export_glb_textured_bytes;
 use live_link::level::{LevelEntity, LevelEntityKind, PlayableLevel};
 
 use crate::app::frame::build_dcc_hero_mesh;
-use crate::background_actions::{BackgroundAction, Publication, StagingDir, Step, asset_state};
+use crate::background_actions::{
+    BackgroundAction, FolderRevision, Publication, StagingDir, StagingPlan, Step, asset_state,
+};
 use crate::path_requests::{check_new_folder_target, check_parent_folder};
 use crate::sculpt::{TERRAIN_WORLD_SIZE, sample_terrain_height};
 use crate::session::{StudioSessionData, fnv1a64, json_escape, verify_portable_game_package};
@@ -1058,12 +1060,33 @@ fn verify_owned_package(dir: &Path) -> Result<usize, String> {
 
 struct PackageTarget {
     dir: PathBuf,
+    selected: FolderRevision,
+    staging: StagingPlan,
     previous: Files,
     prompt_status: Option<String>,
 }
 
 impl PackageTarget {
     fn update(path: &Path) -> Result<Self, String> {
+        Self::capture(path, true, None)
+    }
+
+    fn new_folder(path: &Path, create_missing_parents: bool) -> Result<Self, String> {
+        check_folders(path)?;
+        check_parent_folder(path, create_missing_parents)?;
+        check_new_folder_target(path)?;
+        Self::capture(
+            path,
+            create_missing_parents,
+            Some(format!("Exported game to {}", path.display())),
+        )
+    }
+
+    fn capture(
+        path: &Path,
+        create_missing_parents: bool,
+        prompt_status: Option<String>,
+    ) -> Result<Self, String> {
         let dir = std::path::absolute(path).map_err(|e| io_error(path, e))?;
         let previous = inspect_members(&dir)?;
         if !previous.is_empty() && previous.len() != PAYLOADS.len() + INVENTORIES.len() {
@@ -1072,20 +1095,23 @@ impl PackageTarget {
                 path.display()
             ));
         }
+        // An existing output can be a mount root or have a read-only parent.
+        // Stage inside it for updates. A new folder or an empty-folder prompt
+        // needs a sibling stage so the target stays absent or empty.
+        let selected = FolderRevision::capture(&dir)?;
+        let beside = if prompt_status.is_none() && selected.exists() {
+            dir.join(INVENTORIES[0])
+        } else {
+            dir.clone()
+        };
+        let staging = StagingPlan::beside(&beside, "package", create_missing_parents)?;
         Ok(Self {
             dir,
+            selected,
+            staging,
             previous,
-            prompt_status: None,
+            prompt_status,
         })
-    }
-
-    fn new_folder(path: &Path, create_missing_parents: bool) -> Result<Self, String> {
-        check_folders(path)?;
-        check_parent_folder(path, create_missing_parents)?;
-        check_new_folder_target(path)?;
-        let mut target = Self::update(path)?;
-        target.prompt_status = Some(format!("Exported game to {}", path.display()));
-        Ok(target)
     }
 
     fn check(&self) -> Result<(), String> {
@@ -1105,7 +1131,7 @@ impl PackageTarget {
                 return Err(format!("portable game package must not bundle {name}"));
             }
         }
-        Ok(())
+        self.selected.check()
     }
 
     fn stage(
@@ -1125,16 +1151,7 @@ impl PackageTarget {
             })?;
         }
         step(0.04, "preparing the package")?;
-        // Stage beside the entries we rename. An existing output may be a
-        // drive or mount root, or writable under a read-only parent. A new
-        // folder and the empty-folder prompt still need a sibling directory
-        // so the destination stays absent or empty until publication.
-        let beside = if self.prompt_status.is_none() && entry(&self.dir)?.is_some() {
-            self.dir.join(INVENTORIES[0])
-        } else {
-            self.dir.clone()
-        };
-        let folder = StagingDir::create(StagingDir::path_beside(&beside, "package"))?;
+        let folder = self.staging.create()?;
         let new = folder.file(NEW_PACKAGE);
         let (summary, files) = inputs.build(&new, exe, step)?;
         step(0.99, "ready to publish the package")?;
@@ -1156,6 +1173,7 @@ struct StagedPackage {
 
 impl StagedPackage {
     fn publish(self) -> Result<String, String> {
+        self.folder.check_owner()?;
         let new = self.folder.file(NEW_PACKAGE);
         if inspect_stage(&new)? != self.files {
             return Err("staged game package changed before publication".into());

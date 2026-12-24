@@ -210,11 +210,189 @@ struct ActiveAction {
     job: BridgeJob<Publish, String>,
 }
 
+/// Changes to the contents, including the worker's own files, are expected.
+#[derive(Debug)]
+struct DirectoryIdentity {
+    metadata: fs::Metadata,
+    // Keep the inode from being recycled on unlink where permissions allow
+    // opening the directory. A writable folder need not be readable.
+    #[cfg(unix)]
+    _pin: Option<fs::ReadDir>,
+}
+
+impl DirectoryIdentity {
+    fn new(_path: &Path, metadata: fs::Metadata) -> Self {
+        Self {
+            metadata,
+            #[cfg(unix)]
+            _pin: fs::read_dir(_path).ok(),
+        }
+    }
+
+    fn matches(&self, current: &fs::Metadata) -> bool {
+        let old = &self.metadata;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            old.dev() == current.dev()
+                && old.ino() == current.ino()
+                && old.created().ok() == current.created().ok()
+        }
+        #[cfg(not(unix))]
+        {
+            old.created()
+                .is_ok_and(|time| current.created().ok() == Some(time))
+        }
+    }
+}
+
+fn linked_folder(metadata: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        metadata.file_attributes() & 0x400 != 0 // FILE_ATTRIBUTE_REPARSE_POINT
+    }
+    #[cfg(not(windows))]
+    {
+        metadata.is_symlink()
+    }
+}
+
+/// Observe the selected directory itself, including an explicitly absent
+/// package destination. Per-file stamps alone cannot identify an empty folder.
+#[derive(Debug)]
+pub(crate) struct FolderRevision {
+    path: PathBuf,
+    identity: Option<DirectoryIdentity>,
+}
+
+impl FolderRevision {
+    fn inspect(path: &Path) -> Result<Option<fs::Metadata>, String> {
+        match fs::metadata(path) {
+            Ok(meta) if meta.is_dir() => Ok(Some(meta)),
+            Ok(_) => Err(format!("output folder changed: {}", path.display())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(format!("inspect output folder {}: {e}", path.display())),
+        }
+    }
+
+    pub(crate) fn capture(path: &Path) -> Result<Self, String> {
+        Ok(Self {
+            path: path.to_owned(),
+            identity: Self::inspect(path)?.map(|m| DirectoryIdentity::new(path, m)),
+        })
+    }
+
+    pub(crate) fn exists(&self) -> bool {
+        self.identity.is_some()
+    }
+
+    pub(crate) fn check(&self) -> Result<(), String> {
+        match (&self.identity, Self::inspect(&self.path)?) {
+            (None, None) => Ok(()),
+            (Some(old), Some(now)) if old.matches(&now) => Ok(()),
+            _ => Err(format!("output folder changed: {}", self.path.display())),
+        }
+    }
+}
+
+/// Bind the nearest existing parent when the user starts the export. Only
+/// missing descendants approved at dispatch may be created on the worker.
+/// These checks cover changes between dispatch, staging and publication.
+/// A concurrent writer can still race an individual check and filesystem call.
+#[derive(Debug)]
+pub(crate) struct StagingPlan {
+    path: PathBuf,
+    anchor: FolderRevision,
+}
+
+impl StagingPlan {
+    pub(crate) fn beside(
+        target: &Path,
+        purpose: &str,
+        create_missing_parents: bool,
+    ) -> Result<Self, String> {
+        Self::new(
+            StagingDir::path_beside(target, purpose),
+            create_missing_parents,
+        )
+    }
+
+    fn new(path: PathBuf, create_missing_parents: bool) -> Result<Self, String> {
+        let path = std::path::absolute(path).map_err(|e| format!("staging path: {e}"))?;
+        for parent in path.ancestors().skip(1) {
+            let anchor = FolderRevision::capture(parent)?;
+            if anchor.exists() {
+                return Ok(Self { path, anchor });
+            }
+            if !create_missing_parents {
+                return Err(format!(
+                    "Parent folder does not exist: {}",
+                    parent.display()
+                ));
+            }
+        }
+        Err(format!("missing staging parent for {}", path.display()))
+    }
+
+    pub(crate) fn create(&self) -> Result<StagingDir, String> {
+        self.anchor.check()?;
+        let parent = self.path.parent().ok_or("missing staging parent")?;
+        let suffix = parent
+            .strip_prefix(&self.anchor.path)
+            .map_err(|e| e.to_string())?;
+        let mut current = self.anchor.path.clone();
+        for part in suffix {
+            current.push(part);
+            // Another export may have created a shared parent. Never follow
+            // a link introduced in a previously absent path component.
+            if let Err(e) = fs::create_dir(&current)
+                && e.kind() != std::io::ErrorKind::AlreadyExists
+            {
+                return Err(format!(
+                    "create output directory {}: {e}",
+                    current.display()
+                ));
+            }
+            if !current
+                .symlink_metadata()
+                .is_ok_and(|m| m.is_dir() && !linked_folder(&m))
+            {
+                return Err(format!("output folder changed: {}", current.display()));
+            }
+        }
+        let parent = FolderRevision::capture(parent)?;
+        if !parent.exists() {
+            return Err(format!("output folder changed: {}", parent.path.display()));
+        }
+        self.anchor.check()?;
+        fs::create_dir(&self.path)
+            .map_err(|e| format!("create staging folder {}: {e}", self.path.display()))?;
+        let identity = self
+            .path
+            .symlink_metadata()
+            .map_err(|e| format!("inspect staging folder {}: {e}", self.path.display()))?;
+        if !identity.is_dir() || linked_folder(&identity) {
+            return Err(format!(
+                "staging folder {} was replaced",
+                self.path.display()
+            ));
+        }
+        Ok(StagingDir {
+            path: self.path.clone(),
+            parent,
+            identity: DirectoryIdentity::new(&self.path, identity),
+            keep: Cell::new(false),
+        })
+    }
+}
+
 /// A private folder for files that are not finished. Removed on drop.
 #[derive(Debug)]
 pub(crate) struct StagingDir {
     path: PathBuf,
-    identity: fs::Metadata,
+    parent: FolderRevision,
+    identity: DirectoryIdentity,
     keep: Cell<bool>,
 }
 
@@ -243,22 +421,10 @@ impl StagingDir {
         }
     }
 
-    /// Creates the folder `path` and any missing parents.
+    /// Immediate staging for synchronous callers. Queued exports capture a
+    /// StagingPlan at dispatch, before the filesystem can change under them.
     pub(crate) fn create(path: PathBuf) -> Result<Self, String> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| format!("create output directory {}: {e}", parent.display()))?;
-        }
-        std::fs::create_dir(&path)
-            .map_err(|e| format!("create staging folder {}: {e}", path.display()))?;
-        let identity = path
-            .symlink_metadata()
-            .map_err(|e| format!("inspect staging folder {}: {e}", path.display()))?;
-        Ok(Self {
-            path,
-            identity,
-            keep: Cell::new(false),
-        })
+        StagingPlan::new(path, true)?.create()
     }
 
     pub(crate) fn file(&self, name: &str) -> PathBuf {
@@ -281,11 +447,13 @@ impl StagingDir {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
             Err(e) => return Err(failed(e)),
         };
+        self.parent.check()?;
         self.check_identity(&current)?;
         fs::remove_dir_all(path).map_err(failed)
     }
 
     pub(crate) fn check_owner(&self) -> Result<(), String> {
+        self.parent.check()?;
         let current = self
             .path
             .symlink_metadata()
@@ -295,27 +463,7 @@ impl StagingDir {
 
     fn check_identity(&self, current: &fs::Metadata) -> Result<(), String> {
         let path = &self.path;
-        #[cfg(unix)]
-        let ours = {
-            use std::os::unix::fs::MetadataExt;
-            self.identity.dev() == current.dev() && self.identity.ino() == current.ino()
-        };
-        #[cfg(not(unix))]
-        let ours = self
-            .identity
-            .created()
-            .is_ok_and(|time| current.created().ok() == Some(time));
-        #[cfg(windows)]
-        {
-            use std::os::windows::fs::MetadataExt;
-            if current.file_attributes() & 0x400 != 0 {
-                return Err(format!(
-                    "staging folder {} became a reparse point",
-                    path.display()
-                ));
-            }
-        }
-        if !ours || !current.is_dir() || current.is_symlink() {
+        if !current.is_dir() || linked_folder(current) || !self.identity.matches(current) {
             return Err(format!("staging folder {} was replaced", path.display()));
         }
         Ok(())
@@ -1245,6 +1393,45 @@ mod tests {
         assert_eq!(observed.recv().unwrap(), Err("cancelled".into()));
         assert!(!path.exists());
         fs::remove_dir(root).unwrap();
+    }
+
+    #[test]
+    fn staging_creates_only_the_missing_descendants_under_the_selected_folder() {
+        let root = scratch("staging-approved-parents");
+        let parent = root.join("shared/delivery");
+        let out = parent.join("reel.mp4");
+        assert!(StagingPlan::beside(&out, "export", false).is_err());
+        let plan = StagingPlan::beside(&out, "export", true).unwrap();
+        assert!(!root.join("shared").exists());
+        // A second export has since created the first component.
+        fs::create_dir(root.join("shared")).unwrap();
+        fs::write(root.join("shared/notes"), "keep").unwrap();
+        let stage = plan.create().unwrap();
+        assert!(
+            stage
+                .file("frames")
+                .starts_with(std::path::absolute(&parent).unwrap())
+        );
+        stage.check_owner().unwrap();
+        stage.cleanup().unwrap();
+        assert_eq!(fs::read_dir(parent).unwrap().count(), 0);
+        assert_eq!(fs::read(root.join("shared/notes")).unwrap(), b"keep");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn staging_rejects_a_link_introduced_in_an_approved_missing_parent() {
+        let root = scratch("staging-linked-parents");
+        let other = root.join("other");
+        fs::create_dir(&other).unwrap();
+        let out = root.join("deliveries/new/reel.mp4");
+        let plan = StagingPlan::beside(&out, "export", true).unwrap();
+        std::os::unix::fs::symlink(&other, root.join("deliveries")).unwrap();
+        assert!(plan.create().unwrap_err().contains("changed"));
+        assert_eq!(fs::read_dir(&other).unwrap().count(), 0);
+        assert_eq!(fs::read_link(root.join("deliveries")).unwrap(), other);
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

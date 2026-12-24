@@ -9,7 +9,8 @@ use super::{
     capability_pipeline, parse_json, resolve_studio_ffmpeg,
 };
 use crate::background_actions::{
-    BackgroundAction, FileRevision, Publication, StagingDir, Step, asset_state, output_revision,
+    BackgroundAction, FileRevision, Publication, StagingDir, StagingPlan, Step, asset_state,
+    output_revision,
 };
 use crate::path_requests::{
     check_parent_folder, check_writable_target, target_exists, write_file_staged,
@@ -215,25 +216,28 @@ impl DesktopStudioApp {
                 out_path.display()
             ));
         }
+        let out_path = std::path::absolute(out_path).map_err(|e| format!("MP4 path: {e}"))?;
+        let destination = output_revision(&out_path)?;
+        let staging = StagingPlan::beside(&out_path, "export", create_missing_parents)?;
         self.verify_invariants()?;
         let show_scene = self.copy_media_scene()?;
         let undo_depth = self.media_history.depth();
         let recorded = asset_state(&self.workspace.context.doc.db, REEL_URI);
         let previous_bytes = self.workspace.interactive.media.last_mp4_bytes;
-        let out_path = std::path::absolute(out_path).map_err(|e| format!("MP4 path: {e}"))?;
-        let destination = output_revision(&out_path)?;
-        let folder = StagingDir::path_beside(&out_path, "export");
         self.start_action(BackgroundAction::ExportMp4, move |step| {
             let ffmpeg = resolve_studio_ffmpeg()?;
             step(0.02, "copying the scene")?;
             let mut scene = Self::new_cpu_preview();
             show_scene(&mut scene);
-            let folder = StagingDir::create(folder)?;
+            let folder = staging.create()?;
             let movie = scene.stage_movie(folder, &ffmpeg, clock, undo_depth, step)?;
             Ok(Box::new(move |app: &mut Self| {
+                // The worker already created any approved missing parents.
+                // A removed or replaced one cannot be recreated here.
+                movie.folder.check_owner()?;
                 write_file_staged(
                     &out_path,
-                    create_missing_parents,
+                    false,
                     allow_overwrite && destination.is_some(),
                     |staged| {
                         movie.check_contents()?;

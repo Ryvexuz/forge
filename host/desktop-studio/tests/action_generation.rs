@@ -297,6 +297,98 @@ fn movie_app() -> DesktopStudioApp {
     app
 }
 
+fn hold_worker_slot(app: &mut DesktopStudioApp) -> mpsc::Sender<()> {
+    let (release, hold) = mpsc::channel();
+    app.bg_pool.set_max_concurrent(1);
+    app.bg_pool
+        .spawn_job("hold export", move |_| {
+            hold.recv_timeout(Duration::from_secs(30)).unwrap();
+            Ok("released".into())
+        })
+        .unwrap();
+    release
+}
+
+#[test]
+fn a_queued_movie_does_not_recreate_a_removed_parent_without_permission() {
+    let tmp = Scratch::new();
+    let parent = tmp.0.join("movies");
+    fs::create_dir(&parent).unwrap();
+    let movie = parent.join("reel.mp4");
+    let mut app = movie_app();
+    let release = hold_worker_slot(&mut app);
+    let job = app
+        .start_mp4_export_with_options(&movie, 1, false, false)
+        .unwrap();
+    assert_eq!(app.bg_pool.queued_count(), 1);
+    fs::remove_dir(&parent).unwrap();
+    release.send(()).unwrap();
+    let info = app.bg_pool.take_job(job).unwrap().wait();
+    app.step_and_render().unwrap();
+    assert!(!parent.exists());
+    assert!(
+        !info.succeeded && info.summary.contains("changed"),
+        "{info:?}"
+    );
+    assert!(app.workspace.context.doc.db.get_by_uri(REEL).is_none());
+
+    let job = app
+        .start_mp4_export_with_options(&movie, 1, true, false)
+        .unwrap();
+    ready(&mut app, job);
+    app.step_and_render().unwrap();
+    assert_eq!(&fs::read(movie).unwrap()[4..8], b"ftyp");
+    assert!(app.workspace.context.doc.db.get_by_uri(REEL).is_some());
+    assert_eq!(fs::read_dir(parent).unwrap().count(), 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_queued_movie_does_not_follow_a_retargeted_parent_link() {
+    use std::os::unix::fs::symlink;
+    let tmp = Scratch::new();
+    let original = tmp.0.join("original");
+    let other = tmp.0.join("other");
+    fs::create_dir(&original).unwrap();
+    fs::create_dir(&other).unwrap();
+    let link = tmp.0.join("selected");
+    symlink(&original, &link).unwrap();
+    let mut app = movie_app();
+    let release = hold_worker_slot(&mut app);
+    let job = app.start_mp4_export(&link.join("reel.mp4"), 1).unwrap();
+    assert_eq!(app.bg_pool.queued_count(), 1);
+    fs::remove_file(&link).unwrap();
+    symlink(&other, &link).unwrap();
+    release.send(()).unwrap();
+    let info = app.bg_pool.take_job(job).unwrap().wait();
+    app.step_and_render().unwrap();
+    assert_eq!(fs::read_dir(&other).unwrap().count(), 0);
+    assert_eq!(fs::read_dir(original).unwrap().count(), 0);
+    assert_eq!(fs::read_link(link).unwrap(), other);
+    assert!(
+        !info.succeeded && info.summary.contains("changed"),
+        "{info:?}"
+    );
+    assert!(app.workspace.context.doc.db.get_by_uri(REEL).is_none());
+}
+
+#[test]
+fn a_ready_movie_does_not_recreate_a_parent_moved_after_encoding() {
+    let tmp = Scratch::new();
+    let parent = tmp.0.join("movies");
+    fs::create_dir(&parent).unwrap();
+    let mut app = movie_app();
+    let job = app.start_mp4_export(&parent.join("reel.mp4"), 1).unwrap();
+    ready(&mut app, job);
+    let moved = tmp.0.join("moved");
+    fs::rename(&parent, &moved).unwrap();
+    app.step_and_render().unwrap();
+    assert!(!parent.exists());
+    assert!(!moved.join("reel.mp4").exists());
+    assert!(app.workspace.context.doc.db.get_by_uri(REEL).is_none());
+    assert!(app.mode_status.contains("changed"), "{}", app.mode_status);
+}
+
 #[test]
 fn allowing_mp4_replacement_does_not_authorize_a_newer_incumbent() {
     let tmp = Scratch::new();
@@ -358,6 +450,94 @@ fn a_changed_staged_movie_cannot_publish_unchecked_bytes() {
     assert!(!dest.exists());
     assert!(app.workspace.context.doc.db.get_by_uri(REEL).is_none());
     tmp.no_staging();
+}
+
+#[test]
+fn a_queued_package_does_not_recreate_a_removed_parent_without_permission() {
+    let tmp = Scratch::new();
+    let parent = tmp.0.join("deliveries");
+    fs::create_dir(&parent).unwrap();
+    let game = parent.join("game");
+    let mut app = DesktopStudioApp::new_cpu_preview();
+    let before = app.workspace.context.doc.db.asset_count();
+    let exe = player();
+    let release = hold_worker_slot(&mut app);
+    let job = app
+        .start_game_package_to_folder(&game, false, Some(exe))
+        .unwrap();
+    assert_eq!(app.bg_pool.queued_count(), 1);
+    fs::remove_dir(&parent).unwrap();
+    release.send(()).unwrap();
+    let info = app.bg_pool.take_job(job).unwrap().wait();
+    app.step_and_render().unwrap();
+    assert!(!parent.exists());
+    assert!(
+        !info.succeeded && info.summary.contains("changed"),
+        "{info:?}"
+    );
+    assert_eq!(app.workspace.context.doc.db.asset_count(), before);
+
+    let job = app
+        .start_game_package_to_folder(&game, true, Some(exe))
+        .unwrap();
+    ready(&mut app, job);
+    app.step_and_render().unwrap();
+    assert!(verify_portable_game_package(&game).unwrap() >= 7);
+    assert_eq!(fs::read_dir(parent).unwrap().count(), 1);
+}
+
+#[test]
+fn a_ready_package_does_not_replace_another_empty_folder() {
+    let tmp = Scratch::new();
+    let game = tmp.0.join("game");
+    fs::create_dir(&game).unwrap();
+    let mut app = DesktopStudioApp::new_cpu_preview();
+    let before = app.workspace.context.doc.db.asset_count();
+    let job = app
+        .start_game_package_to_folder(&game, false, Some(player()))
+        .unwrap();
+    ready(&mut app, job);
+    let original = tmp.0.join("original");
+    fs::rename(&game, &original).unwrap();
+    fs::create_dir(&game).unwrap();
+    app.step_and_render().unwrap();
+    assert_eq!(fs::read_dir(game).unwrap().count(), 0);
+    assert_eq!(fs::read_dir(original).unwrap().count(), 0);
+    assert_eq!(app.workspace.context.doc.db.asset_count(), before);
+    assert!(app.mode_status.contains("changed"), "{}", app.mode_status);
+    tmp.no_staging();
+}
+
+#[test]
+fn a_ready_package_cannot_publish_from_a_replaced_staging_folder() {
+    let tmp = Scratch::new();
+    let game = tmp.0.join("game");
+    let mut app = DesktopStudioApp::new_cpu_preview();
+    let before = app.workspace.context.doc.db.asset_count();
+    let job = app.start_game_package(&game, Some(player())).unwrap();
+    ready(&mut app, job);
+    let stage = fs::read_dir(&tmp.0)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let detached = tmp.0.join("detached");
+    fs::rename(&stage, &detached).unwrap();
+    fs::create_dir(&stage).unwrap();
+    // Even the exact same verified members do not authorize use of this folder.
+    fs::rename(detached.join("new"), stage.join("new")).unwrap();
+    fs::write(stage.join("mine"), "keep").unwrap();
+    app.step_and_render().unwrap();
+    assert!(!game.exists());
+    assert_eq!(app.workspace.context.doc.db.asset_count(), before);
+    assert_eq!(fs::read(stage.join("mine")).unwrap(), b"keep");
+    assert!(verify_portable_game_package(&stage.join("new")).unwrap() >= 7);
+    assert!(
+        app.mode_status.contains("staging folder"),
+        "{}",
+        app.mode_status
+    );
 }
 
 #[test]
