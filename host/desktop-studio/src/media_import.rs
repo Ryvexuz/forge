@@ -153,8 +153,8 @@ impl MediaAccess {
     }
 }
 
-/// A denied read must abort preparation. Only ordinary decoding failures can
-/// become an offline clip, which remains useful for interactive relinking.
+/// A denied or cancelled read must abort preparation. Only ordinary decoding
+/// failures can become an offline clip for interactive relinking.
 pub(crate) enum ReadError {
     Denied(FootageError),
     Offline(FootageError),
@@ -377,12 +377,20 @@ fn unusable(path: &Path, detail: impl fmt::Display) -> FootageError {
     }
 }
 
-fn check_present(path: &Path, access: &MediaAccess) -> ReadResult<()> {
+/// Snapshot a file only after checking the caller's current authority.
+pub(crate) fn footage_metadata(
+    path: &Path,
+    access: &MediaAccess,
+) -> Result<std::fs::Metadata, String> {
+    check_present(path, access).map_err(|error| error.report().to_string())
+}
+
+fn check_present(path: &Path, access: &MediaAccess) -> ReadResult<std::fs::Metadata> {
     // Checked again here because the path may come from a project file.
     local(path).map_err(|e| unusable(path, e))?;
     access.before_read(path)?;
     match std::fs::metadata(path) {
-        Ok(meta) if meta.is_file() => Ok(()),
+        Ok(meta) if meta.is_file() => Ok(meta),
         Ok(_) => Err(unusable(path, "not a regular file").into()),
         Err(e)
             if matches!(
@@ -403,6 +411,13 @@ fn ffmpeg(path: &Path) -> Result<&'static FfmpegNative, FootageError> {
     })
 }
 
+/// Check even video clips that the poster won't need to decode.
+pub(crate) fn check_video_header(path: &Path, access: &MediaAccess) -> Result<(), String> {
+    probe(path, false, access)
+        .map(|_| ())
+        .map_err(|error| error.report().to_string())
+}
+
 /// Read the file's header without decoding it.
 fn probe(path: &Path, audio: bool, access: &MediaAccess) -> ReadResult<FootageInfo> {
     check_present(path, access)?;
@@ -415,7 +430,7 @@ fn probe(path: &Path, audio: bool, access: &MediaAccess) -> ReadResult<FootageIn
         TrackKind::Video
     };
     let Some(track) = info.tracks.iter().find(|t| t.kind == kind) else {
-        if audio && let Some(wav) = read_wav(path, access)? {
+        if audio && let Some(wav) = read_wav(path, access, None)? {
             return Ok(FootageInfo {
                 codec: "wav",
                 duration_sec: Some(wav.frame_count() as f64 / f64::from(wav.sample_rate)),
@@ -453,15 +468,38 @@ fn probe(path: &Path, audio: bool, access: &MediaAccess) -> ReadResult<FootageIn
 fn check_decodes(path: &Path, audio: bool, access: &MediaAccess) -> ReadResult<FootageInfo> {
     let info = probe(path, audio, access)?;
     if audio {
-        load_audio(path, 0, 1, 1, info.sample_rate.unwrap_or(48_000), access)?;
+        load_audio(
+            path,
+            0,
+            1,
+            1,
+            info.sample_rate.unwrap_or(48_000),
+            access,
+            None,
+        )?;
     } else {
         OpenVideo::open(path, access)?;
     }
     Ok(info)
 }
 
+/// Delivery owns this callback for the duration of the read. The live preview
+/// and stored workspace retain neither the job nor references into its stack.
+pub(crate) type AudioCheckpoint<'a> = dyn Fn(&Path) -> Result<(), String> + 'a;
+
+fn audio_checkpoint(path: &Path, checkpoint: Option<&AudioCheckpoint<'_>>) -> ReadResult<()> {
+    if let Some(check) = checkpoint {
+        check(path).map_err(|error| ReadError::Denied(unusable(path, error)))?;
+    }
+    Ok(())
+}
+
 /// PCM WAV formats that the FFmpeg codec list leaves out, such as 24-bit.
-fn read_wav(path: &Path, access: &MediaAccess) -> ReadResult<Option<AudioBuffer>> {
+fn read_wav(
+    path: &Path,
+    access: &MediaAccess,
+    checkpoint: Option<&AudioCheckpoint<'_>>,
+) -> ReadResult<Option<AudioBuffer>> {
     access.before_read(path)?;
     let mut file = std::fs::File::open(path).map_err(|e| unusable(path, e))?;
     let mut bytes = Vec::new();
@@ -472,9 +510,18 @@ fn read_wav(path: &Path, access: &MediaAccess) -> ReadResult<Option<AudioBuffer>
     if bytes.len() < 12 || &bytes[..4] != b"RIFF" || &bytes[8..] != b"WAVE" {
         return Ok(None);
     }
-    file.take(MAX_WAV_BYTES as u64)
+    let mut body = file.take(MAX_WAV_BYTES as u64);
+    // Keep the file bound unchanged. Give the worker an opportunity to stop
+    // between chunks instead of reading the full fallback buffer first.
+    while body
+        .by_ref()
+        .take(64 * 1024)
         .read_to_end(&mut bytes)
-        .map_err(|e| unusable(path, e))?;
+        .map_err(|e| unusable(path, e))?
+        != 0
+    {
+        audio_checkpoint(path, checkpoint)?;
+    }
     if bytes.len() > MAX_WAV_BYTES {
         return Err(unusable(path, "WAV files in this format can be at most 1 GiB").into());
     }
@@ -497,6 +544,7 @@ pub(crate) fn load_audio(
     len: u64,
     rate: u32,
     access: &MediaAccess,
+    checkpoint: Option<&AudioCheckpoint<'_>>,
 ) -> ReadResult<Arc<[StereoF32]>> {
     let bad = |e: &dyn fmt::Display| unusable(path, e);
     check_present(path, access)?;
@@ -511,7 +559,8 @@ pub(crate) fn load_audio(
     access.before_read(path)?;
     let info = probe_file(path, &LIMITS).map_err(|e| bad(&e))?;
     let (source_rate, mut pcm) = if info.first_audio().is_none() {
-        let wav = read_wav(path, access)?.ok_or_else(|| bad(&"it has no audio track"))?;
+        let wav =
+            read_wav(path, access, checkpoint)?.ok_or_else(|| bad(&"it has no audio track"))?;
         let start = usize::try_from(start_at(wav.sample_rate)).unwrap_or(usize::MAX);
         let samples = to_stereo(&wav, start, needed(wav.sample_rate));
         (wav.sample_rate, samples)
@@ -525,6 +574,7 @@ pub(crate) fn load_audio(
         if start > 0
             && let Some(first) = &chunk
         {
+            audio_checkpoint(path, checkpoint)?;
             // Count from the first sample: not every stream starts at time zero.
             let origin = reader.sample_position().unwrap_or(0) - first.frame_count() as i64;
             let at = origin.saturating_add_unsigned(start).max(0);
@@ -533,6 +583,7 @@ pub(crate) fn load_audio(
         }
         let mut samples = Vec::new();
         while let Some(buf) = chunk {
+            audio_checkpoint(path, checkpoint)?;
             if buf.sample_rate != source_rate {
                 return Err(bad(&"its sample rate changes while playing").into());
             }

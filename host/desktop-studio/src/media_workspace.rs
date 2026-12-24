@@ -16,7 +16,9 @@ use crate::{
     DesktopStudioApp,
     audio_mix::local,
     background_jobs::BackgroundComputePool,
-    media_import::{Footage, FootageError, FootageVideo, MediaAccess, ReadError, load_audio},
+    media_import::{
+        AudioCheckpoint, Footage, FootageError, FootageVideo, MediaAccess, ReadError, load_audio,
+    },
     studio_shell::{MediaStudioState, StudioId, StudioMode},
     viewport::{StudioFramebuffer, VIEWPORT_RECT, rgb},
 };
@@ -786,6 +788,14 @@ fn frames_of(sec: f32, fps: u32) -> u64 {
     (f64::from(sec.max(0.0)) * f64::from(fps)).round() as u64
 }
 
+/// Start and duration use independent rounding, even at a subframe boundary.
+pub(crate) fn clip_frames(clip: &crate::studio_shell::MediaClip, fps: u32) -> (u64, u64) {
+    (
+        frames_of(clip.start_sec, fps),
+        frames_of(clip.duration_sec, fps).max(1),
+    )
+}
+
 fn tint(name: &str) -> ([u8; 3], [u8; 3]) {
     let h = name.bytes().fold(0x811c_9dc5u32, |h, b| {
         (h ^ u32::from(b)).wrapping_mul(0x0100_0193)
@@ -816,7 +826,13 @@ pub fn workspace_from_studio(
     media: &MediaStudioState,
     config: MediaWorkspaceConfig,
 ) -> Result<MediaWorkspace, String> {
-    workspace_with_footage(media, config, &BTreeMap::new(), &MediaAccess::default())
+    workspace_with_footage(
+        media,
+        config,
+        &BTreeMap::new(),
+        &MediaAccess::default(),
+        None,
+    )
 }
 
 /// As [`workspace_from_studio`], with the clips in `bound` playing their files.
@@ -827,6 +843,7 @@ pub(crate) fn workspace_with_footage(
     config: MediaWorkspaceConfig,
     bound: &BTreeMap<u32, Footage>,
     access: &MediaAccess,
+    checkpoint: Option<&AudioCheckpoint<'_>>,
 ) -> Result<MediaWorkspace, String> {
     config.validate()?;
     let references = References {
@@ -845,8 +862,7 @@ pub(crate) fn workspace_with_footage(
     let mut offline = Vec::new();
     let per_frame = u64::from(config.sample_rate / fps);
     for clip in &media.clips {
-        let start = frames_of(clip.start_sec, fps);
-        let len = frames_of(clip.duration_sec, fps).max(1);
+        let (start, len) = clip_frames(clip, fps);
         let audio = clip.track != 0;
         let kind = usize::from(audio);
         let free = lanes[kind]
@@ -879,7 +895,15 @@ pub(crate) fn workspace_with_footage(
             let samples = len * per_frame;
             let sound = match footage {
                 Some((path, first)) => {
-                    match load_audio(path, first, fps, samples, config.sample_rate, access) {
+                    match load_audio(
+                        path,
+                        first,
+                        fps,
+                        samples,
+                        config.sample_rate,
+                        access,
+                        checkpoint,
+                    ) {
                         Ok(sound) => sound,
                         Err(ReadError::Denied(problem)) => return Err(problem.to_string()),
                         Err(ReadError::Offline(problem)) => {
@@ -957,7 +981,7 @@ impl LiveMedia {
         bound: &BTreeMap<u32, Footage>,
         access: &MediaAccess,
     ) -> Result<Self, String> {
-        let mut ws = workspace_with_footage(media, snapshot.config, bound, access)?;
+        let mut ws = workspace_with_footage(media, snapshot.config, bound, access, None)?;
         ws.set_grade(snapshot.grade)?;
         ws.set_display(snapshot.display)?;
         if let Some((comp, start_sec)) = snapshot.title {
@@ -1010,7 +1034,7 @@ impl DesktopStudioApp {
         let media = &self.workspace.interactive.media;
         self.media_import.sync(&media.clips);
         let bound = self.media_import.bindings(&media.clips);
-        let ws = workspace_with_footage(media, config, &bound, &self.media_import.access)?;
+        let ws = workspace_with_footage(media, config, &bound, &self.media_import.access, None)?;
         self.media_workspace = Some(Box::new(LiveMedia {
             ws,
             clips: media.clips.clone(),
@@ -1066,8 +1090,13 @@ impl DesktopStudioApp {
             return Ok(());
         };
         let bound = self.media_import.bindings(&media.clips);
-        let mut ws =
-            workspace_with_footage(media, live.ws.config(), &bound, &self.media_import.access)?;
+        let mut ws = workspace_with_footage(
+            media,
+            live.ws.config(),
+            &bound,
+            &self.media_import.access,
+            None,
+        )?;
         ws.set_grade(live.ws.grade)?;
         ws.set_display(live.ws.display.clone())?;
         if let Some(title) = &live.ws.title {
