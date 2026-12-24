@@ -21,7 +21,7 @@ use crate::sculpt::normalize3;
 use crate::studio_shell::{self, StudioId};
 use crate::viewport::{
     AdaptiveVizMode, PlaytestOverlay, StudioFramebuffer, VIEWPORT_3D_H, VIEWPORT_3D_W,
-    ViewportRenderState, render_studio_frame,
+    ViewportRenderState, render_frame_with_scene,
 };
 use crate::{
     CachedOcctCadVisMesh, DesktopStudioApp, PlacementTool, VisBufferSceneSource, ZOOM_MAX,
@@ -107,6 +107,15 @@ impl DesktopStudioApp {
         }
     }
 
+    /// A composed frame belongs to one upload and one camera. Clear it
+    /// before any early return or offline capture can reuse another source.
+    pub(crate) fn invalidate_preview_frame(&mut self) {
+        self.gpu_rgba_scratch.clear();
+        self.last_gpu_cut_stats = None;
+        self.preview_warning = None;
+        self.last_cut = Default::default();
+    }
+
     pub(crate) fn activate_imported_dag(
         &mut self,
         dag: ClusterDag,
@@ -120,14 +129,15 @@ impl DesktopStudioApp {
         self.imported_focus = Some(focus);
         self.vis_scene_source = VisBufferSceneSource::ImportedMesh;
         self.hero_mesh_active = hero_active;
-        if !hero_active && let Some(ref mut vis) = self.gpu_vis {
+        if let Some(ref mut vis) = self.gpu_vis {
+            // Even a new pose must not inherit a failed or stale paint upload.
             vis.clear_albedo_texture();
         }
         self.sculpt_mode = false;
         if self.placement_tool == PlacementTool::Sculpt {
             self.placement_tool = PlacementTool::Orbit;
         }
-        self.last_gpu_cut_stats = None;
+        self.invalidate_preview_frame();
         if let Some(ref mut vis) = self.gpu_vis {
             vis.upload_scene(&dag, Some(&self.gi_grid));
         }
@@ -274,7 +284,7 @@ impl DesktopStudioApp {
         if self.placement_tool == PlacementTool::Sculpt {
             self.placement_tool = PlacementTool::Orbit;
         }
-        self.last_gpu_cut_stats = None;
+        self.invalidate_preview_frame();
     }
 
     /// Re-uploads `&self.mutable_grid.dag` to `gpu_vis` and restores `VisBufferSceneSource::Terrain`.
@@ -289,7 +299,7 @@ impl DesktopStudioApp {
         self.imported_dag = None;
         self.imported_focus = None;
         self.hero_mesh_active = false;
-        self.last_gpu_cut_stats = None;
+        self.invalidate_preview_frame();
         if let Some(ref mut vis) = self.gpu_vis {
             vis.clear_albedo_texture();
             vis.upload_scene(&self.mutable_grid.dag, Some(&self.gi_grid));
@@ -619,6 +629,9 @@ impl DesktopStudioApp {
     }
 
     fn render_current_frame(&mut self) -> Result<u64, String> {
+        self.gpu_rgba_scratch.clear();
+        self.last_gpu_cut_stats = None;
+        self.preview_warning = None;
         let camera_view = self.compute_camera_view();
         if self.showing_material() {
             self.compose_current_frame(&camera_view);
@@ -702,9 +715,12 @@ impl DesktopStudioApp {
         } else {
             camera_view
         };
-        self.last_cut = self.dag().select_cut(&camera_view, &self.cut_config);
-
-        self.gpu_rgba_scratch.clear();
+        self.last_cut = if self.active_instanced_scene.is_none() {
+            self.dag().select_cut(&camera_view, &self.cut_config)
+        } else {
+            // Instance items are pairs, not indices into the terrain DAG.
+            Default::default()
+        };
         if game_visible {
             self.game_preview.as_mut().expect("enabled preview").frame(
                 &mut self.workspace.context.doc,
@@ -733,61 +749,13 @@ impl DesktopStudioApp {
                     );
                 }
             }
-        } else if !self.showing_fem()
-            && self.adaptive_enabled
-            && self.use_gpu_visbuffer
-            && let Some(ref mut vis) = self.gpu_vis
-        {
-            let vis_mode = match self.adaptive_viz {
-                AdaptiveVizMode::LitGi => VisDebugMode::Shaded,
-                AdaptiveVizMode::ClusterIds => VisDebugMode::ClusterIds,
-                AdaptiveVizMode::VoxelFarField => VisDebugMode::VoxelBricks,
-                AdaptiveVizMode::GiRadiance => VisDebugMode::GiRadiance,
-            };
-            if self.use_gpu_two_pass {
-                let two_pass_res = if let Some(ref scene) = self.active_instanced_scene {
-                    vis.render_instanced_two_pass(
-                        scene,
-                        &camera_view,
-                        &self.cut_config,
-                        vis_mode,
-                        VIEWPORT_3D_W,
-                        VIEWPORT_3D_H,
-                    )
-                } else {
-                    vis.render_gpu_driven_two_pass(
-                        &camera_view,
-                        &self.cut_config,
-                        vis_mode,
-                        VIEWPORT_3D_W,
-                        VIEWPORT_3D_H,
-                    )
-                };
-                match two_pass_res {
-                    Ok((pixels, stats)) => {
-                        self.gpu_rgba_scratch = pixels;
-                        self.last_gpu_cut_stats = Some(stats);
-                    }
-                    Err(_) => {
-                        if let Ok(pixels) = vis.render(
-                            &camera_view,
-                            &self.last_cut,
-                            vis_mode,
-                            VIEWPORT_3D_W,
-                            VIEWPORT_3D_H,
-                        ) {
-                            self.gpu_rgba_scratch = pixels;
-                        }
-                    }
+        } else if !self.showing_fem() && self.adaptive_enabled {
+            if self.use_gpu_visbuffer {
+                if let Err(message) = self.render_gpu_preview(&camera_view) {
+                    self.preview_warning = Some(message);
                 }
-            } else if let Ok(pixels) = vis.render(
-                &camera_view,
-                &self.last_cut,
-                vis_mode,
-                VIEWPORT_3D_W,
-                VIEWPORT_3D_H,
-            ) {
-                self.gpu_rgba_scratch = pixels;
+            } else if self.gpu_vis.is_none() {
+                self.preview_warning.clone_from(&self.gpu_startup_failure);
             }
         }
 
@@ -801,6 +769,59 @@ impl DesktopStudioApp {
             panel.render(&mut self.framebuffer, &self.workspace.interactive.dev);
         }
         Ok(self.framebuffer.fnv1a_hash())
+    }
+
+    fn render_gpu_preview(&mut self, view: &CameraView) -> Result<(), String> {
+        let Some(vis) = self.gpu_vis.as_mut() else {
+            return Err("CPU preview. GPU device unavailable".into());
+        };
+        let mode = match self.adaptive_viz {
+            AdaptiveVizMode::LitGi => VisDebugMode::Shaded,
+            AdaptiveVizMode::ClusterIds => VisDebugMode::ClusterIds,
+            AdaptiveVizMode::VoxelFarField => VisDebugMode::VoxelBricks,
+            AdaptiveVizMode::GiRadiance => VisDebugMode::GiRadiance,
+        };
+        let (w, h) = (VIEWPORT_3D_W, VIEWPORT_3D_H);
+        let mut failure = None;
+        if self.use_gpu_two_pass {
+            let result = if let Some(scene) = &self.active_instanced_scene {
+                vis.render_instanced_two_pass(scene, view, &self.cut_config, mode, w, h)
+            } else {
+                vis.render_gpu_driven_two_pass(view, &self.cut_config, mode, w, h)
+            };
+            match result {
+                Ok((pixels, stats)) => {
+                    self.gpu_rgba_scratch = pixels;
+                    self.last_gpu_cut_stats = Some(stats);
+                    return Ok(());
+                }
+                Err(error) => failure = Some(format!("GPU two-pass failed: {error:?}")),
+            }
+        }
+        // The single-pass API accepts one mesh and a list of local cluster
+        // IDs. Passing it a terrain cut for an uploaded scene can draw the
+        // wrong subject or index a different mesh. Use the instance CPU cut.
+        if self.active_instanced_scene.is_some() {
+            return match failure {
+                Some(message) => Err(format!("CPU instances. {message}")),
+                None => Ok(()),
+            };
+        }
+        let pixels =
+            vis.render(view, &self.last_cut, mode, w, h)
+                .map_err(|error| match &failure {
+                    Some(earlier) => {
+                        format!(
+                            "CPU preview. GPU two-pass and single-pass failed: {earlier}. {error:?}"
+                        )
+                    }
+                    None => format!("CPU preview. GPU single-pass failed: {error:?}"),
+                })?;
+        self.gpu_rgba_scratch = pixels;
+        if let Some(message) = failure {
+            self.preview_warning = Some(format!("GPU single-pass. {message}"));
+        }
+        Ok(())
     }
 
     // Offline export can composite the current scene without advancing a game,
@@ -826,6 +847,15 @@ impl DesktopStudioApp {
         } else {
             &self.mutable_grid.dag
         };
+        let instanced = self
+            .active_instanced_scene
+            .as_ref()
+            .map(|scene| (scene, scene.select_cut(camera_view, &self.cut_config)));
+        if let Some((_, selected)) = &instanced {
+            self.last_cut.active_tris = selected.active_tris;
+        }
+        let rendered_on_gpu =
+            self.use_gpu_visbuffer && (!self.adaptive_enabled || gpu_rgba.is_some());
         let state = ViewportRenderState {
             study: self.showing_study().then_some(&self.study),
             game_preview: self.game_preview.as_deref().filter(|_| game_visible),
@@ -845,13 +875,13 @@ impl DesktopStudioApp {
             frame_index: self.frame_index,
             adaptive_enabled: self.adaptive_enabled,
             adaptive_viz: self.adaptive_viz,
-            use_gpu_visbuffer: self.use_gpu_visbuffer,
+            use_gpu_visbuffer: rendered_on_gpu,
             gpu_backend_label: &self.gpu_backend_label,
             gpu_rgba,
             sculpt_mode: self.sculpt_mode,
             brush: self.brush,
             is_imported_mesh: self.vis_scene_source == VisBufferSceneSource::ImportedMesh,
-            use_gpu_two_pass: self.use_gpu_two_pass,
+            use_gpu_two_pass: self.use_gpu_two_pass && self.last_gpu_cut_stats.is_some(),
             last_gpu_cut_stats: self.last_gpu_cut_stats,
             interactive: &self.workspace.interactive,
             sculpt_stamp_count: self.sculpt_stamps.len(),
@@ -891,7 +921,12 @@ impl DesktopStudioApp {
             cut: &self.last_cut,
             camera_view,
         };
-        render_studio_frame(&mut self.framebuffer, &state);
+        render_frame_with_scene(
+            &mut self.framebuffer,
+            &state,
+            instanced.as_ref().map(|(scene, cut)| (*scene, cut)),
+            self.preview_warning.as_deref(),
+        );
     }
 }
 
