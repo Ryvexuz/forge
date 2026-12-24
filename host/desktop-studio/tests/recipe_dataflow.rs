@@ -115,7 +115,7 @@ fn install_source(app: &mut App, root: &Path, recipe: &str, change: Change) -> O
             if matches!(change, Change::CharacterHeight) {
                 rig.skeleton.rest_height *= 1.25;
                 for bone in &mut rig.skeleton.bones {
-                    bone.rest_local_pos = bone.rest_local_pos * 1.25;
+                    bone.rest_local_pos *= 1.25;
                     bone.length *= 1.25;
                 }
             }

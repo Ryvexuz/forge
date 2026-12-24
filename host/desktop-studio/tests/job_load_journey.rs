@@ -543,15 +543,14 @@ fn revoked_read_and_worker_panic_free_the_slot_for_a_clean_retry() {
     assert_eq!(checked_files(&site, &app).len(), 4);
 }
 
-#[test]
-fn shutdown_during_a_bound_read_releases_staging_only_after_the_reader_returns() {
+fn gated_media(site: &Site) -> (App, mpsc::Receiver<()>, mpsc::Sender<()>) {
     use std::sync::Mutex;
     let site = Site::new();
     let (entered, reading) = mpsc::channel();
     let (release, hold) = mpsc::channel();
     let hold = Mutex::new(Some(hold));
     let owner = thread::current().id();
-    let mut app = media_project(&site, move |_| {
+    let app = media_project(site, move |_| {
         if thread::current().id() != owner
             && let Some(wait) = hold.lock().unwrap().take()
         {
@@ -560,6 +559,68 @@ fn shutdown_during_a_bound_read_releases_staging_only_after_the_reader_returns()
         }
         Ok(())
     });
+    (app, reading, release)
+}
+
+#[test]
+fn f9_releases_queued_work_immediately_and_running_media_after_the_bound_read() {
+    let site = Site::new();
+    let (mesh, _) = site.mesh();
+    let (mut app, reading, release) = gated_media(&site);
+    let saved = fs::read(site.project()).unwrap();
+    let baseline = retained_payload_bytes(&app);
+    app.bg_pool.set_max_concurrent(1);
+    let active = live(&mut app, "media_live_delivery", "reel");
+    reading.recv_timeout(Duration::from_secs(120)).unwrap();
+    let observer = app.bg_pool.observe(active).unwrap();
+    let queued = app.start_mesh_import(MeshFormat::Obj, &mesh).unwrap();
+    let waiting = app.bg_pool.observe(queued).unwrap();
+    assert_eq!(app.bg_pool.queued_count(), 1);
+    panel(&mut app, Panel::Toggle);
+    assert!(app.jobs_panel.select_job(queued));
+    let queued_start = Instant::now();
+    panel(&mut app, Panel::Cancel);
+    let queued_elapsed = queued_start.elapsed();
+    assert_eq!(app.bg_pool.queued_count(), 0);
+    assert_eq!(
+        waiting.phase(),
+        BackgroundJobPhase::Finished(BackgroundJobOutcome::Cancelled),
+    );
+    assert!(!observer.cancellation_requested());
+
+    assert!(app.jobs_panel.select_job(active));
+    let requested = Instant::now();
+    panel(&mut app, Panel::Cancel);
+    let action = requested.elapsed();
+    assert!(observer.cancellation_requested());
+    assert!(!observer.info().completed);
+    assert_eq!(app.bg_pool.running_count(), 1);
+    assert!(fs::read_dir(site.file("project")).unwrap().count() > 1);
+    let unblocked = Instant::now();
+    release.send(()).unwrap();
+    worker_done(&app, active);
+    let worker = unblocked.elapsed();
+    app.step_and_render().unwrap();
+    let cleanup = requested.elapsed();
+    assert_eq!(app.bg_pool.active_count(), 0);
+    for id in [queued, active] {
+        assert_eq!(app.jobs_panel.job(id).unwrap().status, JobStatus::Cancelled);
+    }
+    assert!(!observer.info().succeeded);
+    assert!(app.mesh_import_job().is_none());
+    assert!(app.imported_dag.is_none());
+    assert_eq!(retained_payload_bytes(&app), baseline);
+    assert!(app.artifact_index().unwrap().is_empty());
+    site.clean_project(&saved);
+    eprintln!(
+        "F9 queued cancel through release={queued_elapsed:?} running action={action:?} read return to worker finish={worker:?} running cancel through owner cleanup={cleanup:?}"
+    );
+}
+
+#[test]
+fn shutdown_during_a_bound_read_releases_staging_only_after_the_reader_returns() {
+    let site = Site::new();
+    let (mut app, reading, release) = gated_media(&site);
     let saved = fs::read(site.project()).unwrap();
     let job = live(&mut app, "media_live_delivery", "reel");
     let observer = app.bg_pool.observe(job).unwrap();

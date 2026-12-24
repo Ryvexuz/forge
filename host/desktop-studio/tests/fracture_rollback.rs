@@ -105,7 +105,9 @@ fn outputs(spec: &Spec, report: &Report, db: &AssetDb) {
         (spec.preview_width, spec.preview_height)
     );
     assert_eq!(png.data.len(), (4 * png.width * png.height) as usize);
-    assert!(png.data.chunks_exact(4).any(|rgba| rgba != &png.data[..4]));
+    let (pixels, remainder) = png.data.as_chunks::<4>();
+    assert!(remainder.is_empty());
+    assert!(pixels.iter().any(|rgba| rgba != &pixels[0]));
 }
 
 fn exercise(block: impl FnOnce(&Path, &mut dyn FnMut())) {

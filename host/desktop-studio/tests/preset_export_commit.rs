@@ -232,7 +232,7 @@ fn final_nc_conflict_preserves_the_whole_occt_bundle_and_retry_publishes_all_fou
         };
         if !is_occt_available() {
             let before = state(&app);
-            let error = run(&mut app).err().expect("native OCCT missing");
+            let error = run(&mut app).expect_err("native OCCT missing");
             assert!(
                 error.contains("requires the native OCCT library"),
                 "{error}"
@@ -251,9 +251,7 @@ fn final_nc_conflict_preserves_the_whole_occt_bundle_and_retry_publishes_all_fou
         fs::write(nc.join("keep"), "foreign").unwrap();
         app.workspace.interactive.cad.dims_m[0] += 0.025;
         let before = state(&app);
-        let error = run(&mut app)
-            .err()
-            .expect("refuse directory at final member");
+        let error = run(&mut app).expect_err("refuse directory at final member");
         assert!(error.contains(".nc"), "{error}");
         assert!(
             [&step, &stl, &dxf].map(|p| fs::read(p).unwrap()) == prior,
