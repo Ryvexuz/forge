@@ -1686,13 +1686,26 @@ mod tests {
 
     #[test]
     fn f9_distinguishes_running_cancel_from_a_failed_install_with_recovery_backup() {
-        use crate::jobs_panel::{JobPhase, JobStatus};
+        use crate::jobs_panel::{JobPhase, JobStatus, JobsPanelState};
         use crate::modes_ui::{JobsPanelAction, ModeUiAction, render_jobs_panel};
         use crate::viewport::{StudioFramebuffer, rgb};
         use std::sync::mpsc;
         use std::time::{Duration, Instant};
 
         const TIMEOUT: Duration = Duration::from_secs(120);
+        fn check_footer(fb: &StudioFramebuffer, text: &str) {
+            let mut expected = StudioFramebuffer::new(1280, 720);
+            expected.fill_rect(324, 584, 632, 14, rgb(25, 34, 49));
+            expected.draw_text(324, 584, 1, text, rgb(142, 222, 168));
+            for y in 584..598 {
+                let start = y * 1280 + 324;
+                assert!(
+                    fb.pixels()[start..start + 632] == expected.pixels()[start..start + 632],
+                    "F9 footer should show {text:?} on line {y}"
+                );
+            }
+        }
+
         let first = "assets/level.bslevel";
         let last = "export_manifest.json";
         for cancel in [true, false] {
@@ -1751,6 +1764,24 @@ mod tests {
                 app.execute_mode_ui_action(ModeUiAction::JobsPanel(JobsPanelAction::Cancel))
                     .unwrap();
                 assert_eq!(app.jobs_panel.job_phase(job), Some(JobPhase::Cancelling));
+                // Publication has been vetoed, but the worker still owns the stage.
+                // The legacy receipt stays available to callers of the action.
+                let receipt = format!("cancelled job #{job}");
+                assert_eq!(app.mode_status, receipt);
+                app.step_and_render().unwrap();
+                assert!(stage.is_dir());
+                assert!(!app.bg_pool.job_info(job).unwrap().completed);
+                let stopping = format!("Cancelling job #{job}. Publication blocked.");
+                check_footer(app.framebuffer(), &stopping);
+
+                let mut panel = JobsPanelState::new();
+                panel.refresh_from_app(&app).unwrap();
+                let mut fb = StudioFramebuffer::new(1280, 720);
+                render_jobs_panel(&mut fb, &panel, app.active_studio, None, &receipt);
+                check_footer(&fb, &stopping);
+                let newer = "Saved project with a warning";
+                render_jobs_panel(&mut fb, &panel, app.active_studio, None, newer);
+                check_footer(&fb, newer);
             }
             resume.send(()).unwrap();
             let until = Instant::now() + TIMEOUT;
@@ -1771,6 +1802,10 @@ mod tests {
                 assert_eq!(app.jobs_panel.job_phase(job), Some(JobPhase::Cancelled));
                 assert_eq!(fs::read(out.join(last)).unwrap(), b"old");
                 assert!(!stage.exists());
+                let receipt = format!("cancelled job #{job}");
+                let mut fb = StudioFramebuffer::new(1280, 720);
+                render_jobs_panel(&mut fb, &app.jobs_panel, app.active_studio, None, &receipt);
+                check_footer(&fb, &receipt);
             } else {
                 assert_eq!(app.jobs_panel.job_phase(job), Some(JobPhase::Failed));
                 let row = app.jobs_panel.selected_job().unwrap();
