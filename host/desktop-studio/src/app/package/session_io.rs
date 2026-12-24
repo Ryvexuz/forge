@@ -9,6 +9,7 @@ use live_link::import_glb_mesh_bytes;
 
 use crate::daw_io::RecordState;
 use crate::document_undo::DocumentKind;
+use crate::geo_real_import::{LAST_IMPORTED_TERRAIN_GRID_URI, LAST_IMPORTED_TERRAIN_URI};
 use crate::session::{ProceduralTextureGraph, StudioSessionData};
 use crate::viewport::STUDIO_ORDER;
 use crate::{
@@ -167,6 +168,19 @@ impl DesktopStudioApp {
             self.imported_mesh_source = None;
             self.cli_obj_input = None;
             self.cli_glb_input = None;
+        }
+    }
+
+    /// A cached grid belongs to the session that imported it. Even an identical
+    /// saved path and dimensions can refer to new elevations after a reload.
+    /// Let the incoming project's remembered terrain resolve from its own doc.
+    fn clear_imported_terrain_cache(&mut self) {
+        let context = &mut self.workspace.context;
+        for uri in [LAST_IMPORTED_TERRAIN_URI, LAST_IMPORTED_TERRAIN_GRID_URI] {
+            let _ = context.doc.db.remove_by_uri(uri);
+            if context.selected_uri.as_deref() == Some(uri) {
+                context.selected_uri = None;
+            }
         }
     }
 }
@@ -409,6 +423,7 @@ impl DesktopStudioApp {
             self.restore_terrain_to_visbuffer();
         }
         self.clear_imported_mesh();
+        self.clear_imported_terrain_cache();
         self.mode_status = format!(
             "{} ({})",
             if data.is_settings_only() {
