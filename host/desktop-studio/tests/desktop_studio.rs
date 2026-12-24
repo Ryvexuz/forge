@@ -3,65 +3,7 @@ use desktop_studio::win32_host::HostEvent;
 use desktop_studio::{AdaptiveVizMode, DesktopStudioApp, run_smoke_session};
 use desktop_studio::studio_shell::{StudioMode, all_studio_presets};
 
-fn ensure_broadsword_game_exe() {
-    static BUILT: std::sync::OnceLock<Result<(), String>> = std::sync::OnceLock::new();
-    let res = BUILT.get_or_init(|| {
-        if desktop_studio::resolve_broadsword_game_exe(None).is_ok() {
-            return Ok(());
-        }
-        let cargo = std::env::var_os("CARGO").unwrap_or_else(|| std::ffi::OsString::from("cargo"));
-        let cur_exe = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
-        let is_release = cur_exe
-            .components()
-            .any(|c| c.as_os_str().eq_ignore_ascii_case("release"));
-        let target_dir = std::env::var_os("CARGO_TARGET_DIR")
-            .map(std::path::PathBuf::from)
-            .or_else(|| {
-                let profile_name = if is_release { "release" } else { "debug" };
-                cur_exe
-                    .ancestors()
-                    .find(|p| p.file_name().is_some_and(|n| n.eq_ignore_ascii_case(profile_name)))
-                    .and_then(|p| p.parent())
-                    .map(std::path::Path::to_path_buf)
-            });
-        let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-        let workspace_root = manifest_dir
-            .parent()
-            .and_then(|p| p.parent())
-            .unwrap_or(&manifest_dir);
-        let mut cmd = std::process::Command::new(cargo);
-        cmd.current_dir(workspace_root).args([
-            "build",
-            "--locked",
-            "--offline",
-            "-p",
-            "game-runtime",
-            "--bin",
-            "broadsword-game",
-            "-j",
-            "1",
-        ]);
-        if is_release {
-            cmd.arg("--release");
-        }
-        if let Some(td) = target_dir {
-            cmd.env("CARGO_TARGET_DIR", td);
-        }
-        let out = cmd
-            .output()
-            .map_err(|e| format!("failed to build broadsword-game: {e}"))?;
-        if !out.status.success() {
-            return Err(format!(
-                "cargo build -p game-runtime --bin broadsword-game failed: {}",
-                String::from_utf8_lossy(&out.stderr)
-            ));
-        }
-        desktop_studio::resolve_broadsword_game_exe(None).map(|_| ())
-    });
-    if let Err(err) = res {
-        panic!("broadsword-game binary unavailable: {err}");
-    }
-}
+mod workspace_bin;
 
 #[test]
 fn smoke_session_covers_all_9_studios_zero_copy() {
@@ -1770,7 +1712,7 @@ fn wave_i_nodegraph_controls_dev_symbol_jump_audio_fx_and_portable_game_package(
     assert!((legacy_sess.nodegraph_solid - 0.72).abs() < 1e-6);
 
     // 4. Portable game package export, checksum verification, negative controls, & isolated smoke boot
-    ensure_broadsword_game_exe();
+    workspace_bin::build("game-runtime", "broadsword-game");
     let pkg_dir = resolve_scratch_file("wave_i_game_pkg");
     let _ = std::fs::remove_dir_all(&pkg_dir);
     let pkg_summary = export_portable_game_package(&pkg_dir, None).unwrap();
@@ -1827,7 +1769,7 @@ fn wave_j_script_parity_quicksave_hotkeys_authored_course_and_latency_analyzer()
     app.paused = true;
 
     // 1. End-to-end .bs script parity (set_audio_fx, set_biome, set_nodegraph, save_session, package_game, query)
-    ensure_broadsword_game_exe();
+    workspace_bin::build("game-runtime", "broadsword-game");
     let sess_path = resolve_scratch_file("wave_j_script.bssession");
     let pkg_dir = resolve_scratch_file("wave_j_script_pkg");
     let script_path = resolve_scratch_file("wave_j_recipe.bs");
@@ -2311,7 +2253,7 @@ fn package_game_exports_authored_scene_and_cli_inputs_without_demo_fallback() {
     use live_link::{export_glb_bytes, import_glb_mesh_bytes};
     use desktop_studio::studio_shell::{AudioMasterFx, StudioId};
 
-    ensure_broadsword_game_exe();
+    workspace_bin::build("game-runtime", "broadsword-game");
 
     // 1. Author a non-demo scene in an active DesktopStudioApp (3 custom entities, 1 sculpt stamp,
     //    Volcanic biome, LowPass audio FX, custom paint dab, non-default nodegraph params).
@@ -2550,6 +2492,13 @@ fn package_game_exports_authored_scene_and_cli_inputs_without_demo_fallback() {
         "assets/hero_albedo.png",
         "assets/soundtrack.wav",
         "assets/session.bssession",
+    ] {
+        std::fs::copy(cli_pkg_dir.join(rel), isolated_dir.join(rel)).unwrap();
+    }
+    #[cfg(target_os = "linux")]
+    for rel in [
+        desktop_studio::PACKAGED_SDL3,
+        desktop_studio::PACKAGED_SDL3_LICENSE,
     ] {
         std::fs::copy(cli_pkg_dir.join(rel), isolated_dir.join(rel)).unwrap();
     }

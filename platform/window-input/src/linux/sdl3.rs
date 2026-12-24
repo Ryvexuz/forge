@@ -14,7 +14,7 @@ use std::sync::{Mutex, OnceLock};
 use std::thread::ThreadId;
 
 mod discovery;
-pub use discovery::SDL3_SONAME;
+pub use discovery::{SDL3_SONAME, sdl3_library_file};
 
 /// Minimum required SDL3 runtime version: 3.2.0 (`major * 1_000_000 + minor * 1_000 + micro`).
 pub const MIN_SDL_VERSION: i32 = 3_002_000;
