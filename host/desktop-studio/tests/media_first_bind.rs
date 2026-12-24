@@ -195,6 +195,57 @@ fn missing_source_evicts_the_shown_frame_and_recovers_at_the_same_playhead() {
 }
 
 #[test]
+fn history_and_edit_notices_keep_a_missing_source_visible_until_recovery() {
+    use desktop_studio::{modes_ui::ModeUiAction as Action, win32_host::HostEvent};
+    let files = Files::new();
+    let source = files.picture(112, 24);
+    let moved = files.0.join("moved.mkv");
+    let mut edit = app();
+    edit.bind_media_clip(1, &source).unwrap();
+    edit.unbind_media_clip(1).unwrap();
+    fs::rename(&source, &moved).unwrap();
+    let warn = |app: &App, action: &str| {
+        let status = &app.mode_status;
+        assert!(
+            status.starts_with("Missing media file")
+                && status.contains("source-112")
+                && status.contains(action),
+            "{status}"
+        );
+    };
+    assert!(edit.handle_event(HostEvent::Undo).unwrap());
+    warn(&edit, "timeline undo");
+    assert!(edit.media_workspace_frame().is_err());
+    assert!(edit.handle_event(HostEvent::Redo).unwrap());
+    assert!(edit.mode_status.starts_with("timeline redo"));
+    assert!(edit.media_footage().is_empty());
+    assert!(edit.handle_event(HostEvent::Undo).unwrap());
+    warn(&edit, "timeline undo");
+    split(&mut edit, 0.5);
+    warn(&edit, "split");
+    assert!(edit.handle_event(HostEvent::Undo).unwrap());
+    warn(&edit, "timeline undo");
+    assert!(edit.handle_event(HostEvent::Redo).unwrap());
+    warn(&edit, "timeline redo");
+    for (action, expected) in [
+        (Action::MediaNextClip, "clip:"),
+        (Action::MediaAdjustGain(-2.), "gain"),
+        (Action::MediaTrimSelected(-0.5), "trim"),
+        (Action::MediaScrub(0.), "playhead"),
+        (Action::MediaTogglePlay, "playing"),
+        (Action::MediaTogglePlay, "paused"),
+    ] {
+        edit.execute_mode_ui_action(action).unwrap();
+        warn(&edit, expected);
+    }
+    fs::rename(&moved, &source).unwrap();
+    frame(&mut edit, 112, 13, 24);
+    assert!(!edit.mode_status.contains("Missing media file"));
+    edit.execute_mode_ui_action(Action::MediaNextClip).unwrap();
+    assert!(edit.mode_status.starts_with("clip:"));
+}
+
+#[test]
 fn refused_undo_and_rebind_preserve_driver_selection_frame_and_redo() {
     let files = Files::new();
     let first = files.picture(31, 24);
