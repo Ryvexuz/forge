@@ -1437,3 +1437,91 @@ fn encoded_8mib_save_cap_refuses_noisy_import_without_mutating_state() {
     project_docs::capture_all(&budgeted_app, &mut budgeted_session)
         .expect("capture_all succeeds when combined studio_docs fit within 8 MiB");
 }
+
+/// Noise that encodes to about 16 MiB, over the 8 MiB embedded size.
+fn oversized_noise_png() -> Vec<u8> {
+    make_rgba_png(1024, 768, make_noisy_rgba_bytes(1024, 768))
+}
+
+#[test]
+fn bsproject_import_over_the_embedded_size_saves_and_reopens() {
+    let dir = TempDirGuard::new("bsproject_large");
+    let path = dir.path.join("large.bsproject");
+    let limits = default_decode_limits();
+    let png = oversized_noise_png();
+    let mut app = DesktopStudioApp::new_cpu_preview();
+    app.save_project_as(&path).expect("name the project");
+
+    let imported = app
+        .import_image_bytes("noisy.png", &png, &limits)
+        .expect("a .bsproject stores the image separately");
+    assert_eq!(imported.layer_index, 1);
+    // The same document is still over the embedded size.
+    let mut session = app.capture_session();
+    project_docs::capture_all(&app, &mut session).unwrap_err();
+
+    app.save_project().expect("save the large image");
+    let mut reopened = DesktopStudioApp::new_cpu_preview();
+    reopened
+        .load_session_from_path(&path)
+        .expect("reopen the large image");
+    let saved = reopened.workspace.interactive.image_doc.as_ref().unwrap();
+    let picture = decode_picture_bytes(&png, &limits).unwrap();
+    assert_eq!((saved.width(), saved.height()), (1024, 768));
+    assert_eq!(saved.layers()[1].name, "noisy.png");
+    for y in 0..3 {
+        for x in 0..4 {
+            let pixels = saved.layers()[1].tiles.tile_at(x, y).unwrap().pixels();
+            assert!(
+                pixels == picture.tiles.tile_at(x, y).unwrap().pixels(),
+                "tile {x},{y} changed"
+            );
+        }
+    }
+    assert_eq!(app.undo_image_import().unwrap().name, "noisy.png");
+
+    // The format's own limits still apply to a .bsproject.
+    let wide = make_rgba_png(4097, 1, [9, 9, 9, 255].repeat(4097));
+    assert!(matches!(
+        app.import_image_bytes("wide.png", &wide, &limits),
+        Err(ImageImportError::LimitsExceeded(_))
+    ));
+}
+
+#[test]
+fn bsproject_import_does_not_share_the_embedded_document_budget() {
+    let dir = TempDirGuard::new("bsproject_budget");
+    let mut app = DesktopStudioApp::new_cpu_preview();
+    app.save_project_as(&dir.path.join("budget.bsproject"))
+        .expect("name the project");
+    app.set_project_doc("daw", "d".repeat(7_500_000)).unwrap();
+    let png = make_rgba_png(256, 256, make_noisy_rgba_bytes(256, 256));
+    app.import_image_bytes("noisy.png", &png, &default_decode_limits())
+        .expect("each .bsproject document has its own budget");
+    // The same documents do not fit together in a session file.
+    let mut session = app.capture_session();
+    project_docs::capture_all(&app, &mut session).unwrap_err();
+}
+
+#[test]
+fn only_the_active_project_kind_allows_a_large_import() {
+    let dir = TempDirGuard::new("bssession_large");
+    let png = oversized_noise_png();
+    let mut app = DesktopStudioApp::new_cpu_preview();
+    // Having saved a .bsproject earlier does not matter once a session is active.
+    app.save_project_as(&dir.path.join("earlier.bsproject"))
+        .unwrap();
+    let active = app
+        .save_project_as(&dir.path.join("active.bssession"))
+        .unwrap();
+    assert_eq!(app.project_path(), Some(active));
+    let err = app
+        .import_image_bytes("noisy.png", &png, &default_decode_limits())
+        .unwrap_err();
+    assert!(matches!(err, ImageImportError::LimitsExceeded(_)), "{err}");
+    assert!(app.workspace.interactive.image_doc.is_none());
+    assert_eq!(
+        app.undo_image_import().unwrap_err(),
+        ImageImportError::UndoEmpty
+    );
+}

@@ -2,7 +2,7 @@
 
 use super::{Digest, StudioDoc, kept_docs};
 use crate::{DesktopStudioApp, project_docs, session::StudioSessionData};
-use foundation::sha256::sha256;
+use foundation::sha256::{Sha256Hasher, sha256};
 use std::collections::BTreeMap;
 
 fn material_digest(data: &StudioSessionData) -> Digest {
@@ -36,17 +36,28 @@ fn docs_digest(docs: &BTreeMap<String, String>) -> BTreeMap<String, Digest> {
         .collect()
 }
 
+/// Hash the exact little-endian bits of `values` through a fixed buffer.
+fn hash_f32_bits(hash: &mut Sha256Hasher, values: &[f32]) {
+    let mut bytes = [0u8; 4096];
+    for chunk in values.chunks(bytes.len() / 4) {
+        for (out, v) in bytes.chunks_exact_mut(4).zip(chunk) {
+            out.copy_from_slice(&v.to_bits().to_le_bytes());
+        }
+        hash.update(&bytes[..chunk.len() * 4]);
+    }
+}
+
 /// Everything an Image document would save: layer order, properties,
 /// pixels and masks, whether or not a layer is visible.
 fn image_digest(doc: &crate::studio_shell::ImageDocument) -> Digest {
     use raster::tile::TILE_SIZE;
-    let mut bytes = Vec::new();
-    bytes.extend_from_slice(&doc.width().to_le_bytes());
-    bytes.extend_from_slice(&doc.height().to_le_bytes());
+    let mut hash = Sha256Hasher::new();
+    hash.update(&doc.width().to_le_bytes());
+    hash.update(&doc.height().to_le_bytes());
     let tiles_x = (doc.width() as usize).div_ceil(TILE_SIZE) as i32;
     let tiles_y = (doc.height() as usize).div_ceil(TILE_SIZE) as i32;
     for layer in doc.layers() {
-        bytes.extend_from_slice(
+        hash.update(
             format!(
                 "{}|{}|{}|{:?}|{}|{}|{}\n",
                 layer.name,
@@ -62,29 +73,23 @@ fn image_digest(doc: &crate::studio_shell::ImageDocument) -> Digest {
         let mut tiles: Vec<_> = layer.tiles.tiles().collect();
         tiles.sort_by_key(|(coord, _)| **coord);
         for ((x, y), tile) in tiles {
-            bytes.extend_from_slice(&x.to_le_bytes());
-            bytes.extend_from_slice(&y.to_le_bytes());
-            for px in tile.pixels() {
-                for v in px {
-                    bytes.extend_from_slice(&v.to_bits().to_le_bytes());
-                }
-            }
+            hash.update(&x.to_le_bytes());
+            hash.update(&y.to_le_bytes());
+            hash_f32_bits(&mut hash, tile.pixels().as_flattened());
         }
         if let Some(mask) = &layer.mask {
             for y in 0..tiles_y {
                 for x in 0..tiles_x {
                     if let Some(values) = mask.tile_at(x, y) {
-                        bytes.extend_from_slice(&x.to_le_bytes());
-                        bytes.extend_from_slice(&y.to_le_bytes());
-                        for v in values {
-                            bytes.extend_from_slice(&v.to_bits().to_le_bytes());
-                        }
+                        hash.update(&x.to_le_bytes());
+                        hash.update(&y.to_le_bytes());
+                        hash_f32_bits(&mut hash, values);
                     }
                 }
             }
         }
     }
-    sha256(&bytes)
+    hash.finalize()
 }
 
 /// Digest of the editable multilayer Image document plus persisted interactive view settings.
@@ -467,5 +472,79 @@ impl DesktopStudioApp {
 
     pub(crate) fn close_names(&self) -> Vec<&'static str> {
         self.project.close_names.borrow().clone()
+    }
+}
+
+#[cfg(test)]
+mod image_digest_tests {
+    use super::image_digest;
+    use crate::studio_shell::{ImageDocument, ImageLayer};
+    use foundation::sha256::sha256;
+    use raster::{
+        layer::BlendMode,
+        mask::Mask,
+        tile::{TILE_PIXEL_COUNT, Tile},
+    };
+
+    /// The streamed digest covers the same bytes, in the same order, as one
+    /// contiguous buffer.
+    #[test]
+    fn streamed_image_digest_matches_the_contiguous_bytes() {
+        let pixels = |seed: usize| -> Vec<[f32; 4]> {
+            (0..TILE_PIXEL_COUNT)
+                .map(|i| {
+                    let v = ((i * 31 + seed) % 509) as f32 / 1024.0;
+                    [v, v * 0.5, v * 0.25, 0.75]
+                })
+                .collect()
+        };
+        let values: Vec<f32> = (0..TILE_PIXEL_COUNT)
+            .map(|i| (i % 997) as f32 / 997.0)
+            .collect();
+        let mut painted = ImageLayer::new("Painted", BlendMode::Normal, 0.5).unwrap();
+        // Written out of order: the digest sorts tiles by coordinate.
+        for (x, y) in [(1, 1), (0, 0), (1, 0)] {
+            let tile = Tile::from_pixels(pixels((x + 2 * y) as usize)).unwrap();
+            painted.tiles.write_tile(x, y, tile);
+        }
+        let mut mask = Mask::new();
+        mask.write_tile(1, 0, values.clone()).unwrap();
+        painted.mask = Some(mask);
+        let empty = ImageLayer::new("Empty", BlendMode::Normal, 1.0).unwrap();
+        let doc = ImageDocument::from_restored_parts(300, 270, vec![painted, empty], 0).unwrap();
+
+        let mut bytes = Vec::<u8>::new();
+        bytes.extend(300u32.to_le_bytes());
+        bytes.extend(270u32.to_le_bytes());
+        for (layer, tiles) in doc
+            .layers()
+            .iter()
+            .zip([&[(0i32, 0i32), (1, 0), (1, 1)][..], &[]])
+        {
+            let head = format!(
+                "{}|true|{}|Normal|{}|{}|{}\n",
+                layer.name,
+                layer.opacity.to_bits(),
+                layer.default_roughness.to_bits(),
+                layer.default_metallic.to_bits(),
+                layer.mask.is_some(),
+            );
+            bytes.extend(head.as_bytes());
+            for &(x, y) in tiles {
+                bytes.extend(x.to_le_bytes());
+                bytes.extend(y.to_le_bytes());
+                for v in pixels((x + 2 * y) as usize).iter().flatten() {
+                    bytes.extend(v.to_bits().to_le_bytes());
+                }
+            }
+            if layer.mask.is_some() {
+                bytes.extend(1i32.to_le_bytes());
+                bytes.extend(0i32.to_le_bytes());
+                for v in &values {
+                    bytes.extend(v.to_bits().to_le_bytes());
+                }
+            }
+        }
+        assert_eq!(image_digest(&doc), sha256(&bytes));
     }
 }

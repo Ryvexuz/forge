@@ -960,16 +960,21 @@ impl DesktopStudioApp {
         let layer_index = candidate_doc.push_layer(layer)?;
         let entry = ImportUndoEntry::new(&candidate_doc, layer_index, previous_active)?;
 
-        // Validate against project_docs::capture_all so both the 8 MiB image_doc
-        // cap and the 8 MiB combined studio_docs cap are enforced with the real
-        // encoder. Restore the original document and active layer untouched on failure.
+        // Capture exactly as Save would for the current project, so an import
+        // that Save cannot write is refused. Only an active `.bsproject` stores
+        // documents separately; sessions and untitled projects keep the 8 MiB
+        // image_doc and combined studio_docs caps. Restore the original document
+        // and active layer untouched on failure.
+        let archive = self
+            .project_path()
+            .filter(|path| crate::session::archive::selected(path));
         let prev_doc = self.workspace.interactive.image_doc.take();
         let prev_raw_active = self.workspace.interactive.image_active_layer;
         self.workspace.interactive.image_doc = Some(candidate_doc);
         self.workspace.interactive.image_active_layer = layer_index;
 
         let mut session = self.capture_session();
-        if let Err(err) = project_docs::capture_all(self, &mut session) {
+        if let Err(err) = project_docs::capture_all_to(self, &mut session, archive.as_deref()) {
             self.workspace.interactive.image_doc = prev_doc;
             self.workspace.interactive.image_active_layer = prev_raw_active;
             return Err(ImageImportError::LimitsExceeded(format!(
