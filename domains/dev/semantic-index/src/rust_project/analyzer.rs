@@ -1,78 +1,11 @@
 use super::*;
+use crate::analyzer_session::{Analyzer, object, string, uri};
 use code_editor::{
-    ChildSupervisor, EditorConfig, JsonValue as J, LspRange, LspSession, PositionEncoding,
-    buffer_pos_to_lsp, decode_file_uri, lsp_pos_to_buffer,
+    JsonValue as J, LspRange, PositionEncoding, buffer_pos_to_lsp, decode_file_uri,
+    lsp_pos_to_buffer,
 };
 
 type Changes = BTreeMap<String, Vec<EditOp>>;
-fn object<const N: usize>(items: [(&str, J); N]) -> J {
-    J::Object(items.into_iter().map(|(k, v)| (k.to_string(), v)).collect())
-}
-fn string(s: &str) -> J {
-    J::String(s.into())
-}
-
-fn uri(path: &Path) -> Result<String> {
-    let s = path.to_str().ok_or("non UTF-8 scratch path")?;
-    let s = s.strip_prefix(r"\\?\").unwrap_or(s).replace('\\', "/");
-    let mut encoded = String::from("file://");
-    if !s.starts_with('/') {
-        encoded.push('/');
-    }
-    for b in s.bytes() {
-        if b.is_ascii_alphanumeric() || b"-._~/".contains(&b) {
-            encoded.push(b as char);
-        } else {
-            encoded.push_str(&format!("%{b:02X}"));
-        }
-    }
-    Ok(encoded)
-}
-
-struct Client {
-    child: ChildSupervisor,
-    deadline: Instant,
-    next: i64,
-}
-impl Client {
-    fn request(&mut self, method: &str, params: J) -> Result<J> {
-        self.next += 1;
-        let id = self.next;
-        self.child
-            .send_message(&object([
-                ("id", J::Integer(id)),
-                ("jsonrpc", string("2.0")),
-                ("method", string(method)),
-                ("params", params),
-            ]))
-            .map_err(|e| e.to_string())?;
-        loop {
-            let remaining = self.deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                return Err("analyzer response timeout".into());
-            }
-            let message = self
-                .child
-                .recv_message(remaining)
-                .map_err(|e| e.to_string())?;
-            if message.get("method").is_some() && message.get("id").is_none() {
-                continue;
-            }
-            if message.get("id").and_then(J::as_i64) != Some(id) || message.get("method").is_some()
-            {
-                return Err("unexpected analyzer response".into());
-            }
-            if let Some(error) = message.get("error") {
-                return Err(format!("analyzer error during {method}: {error:?}"));
-            }
-            return message
-                .get("result")
-                .cloned()
-                .ok_or_else(|| "missing analyzer result".into());
-        }
-    }
-}
-
 struct SourceMap<'a> {
     stage: &'a Stage,
     files: &'a RustDocuments,
@@ -181,89 +114,9 @@ pub(super) fn query(
     let position = buffer_pos_to_lsp(doc.buffer(), offset, PositionEncoding::Utf16)
         .map_err(|e| e.to_string())?
         .to_json();
-    let root = uri(&stage.dir)?;
-    let mut session = LspSession::new();
-    let (init, mut req) = session.begin_initialize(Some(&root));
-    if let J::Object(map) = &mut req
-        && let Some(J::Object(params)) = map.get_mut("params")
-    {
-        params.insert(
-            "capabilities".into(),
-            object([
-                (
-                    "experimental",
-                    object([("serverStatusNotification", J::Bool(true))]),
-                ),
-                (
-                    "general",
-                    object([("positionEncodings", J::Array(vec![string("utf-16")]))]),
-                ),
-            ]),
-        );
-        params.insert(
-            "initializationOptions".into(),
-            object([
-                ("checkOnSave", J::Bool(false)),
-                ("references", object([("excludeTests", J::Bool(false))])),
-                (
-                    "cargo",
-                    object([
-                        ("allTargets", J::Bool(true)),
-                        ("buildScripts", object([("enable", J::Bool(false))])),
-                        ("extraArgs", J::Array(vec![string("--offline")])),
-                    ]),
-                ),
-                ("procMacro", object([("enable", J::Bool(false))])),
-            ]),
-        );
-    }
-    let mut client = Client {
-        child: ChildSupervisor::spawn(stage.command("rust-analyzer"), &EditorConfig::default())
-            .map_err(|e| e.to_string())?,
-        deadline: Instant::now() + Duration::from_secs(45),
-        next: 100,
-    };
-    let child = &mut client.child;
-    child.send_message(&req).map_err(|e| e.to_string())?;
-    child
-        .recv_response(&mut session, init, Duration::from_secs(15))
-        .map_err(|e| e.to_string())?;
-    if session.encoding() != PositionEncoding::Utf16 {
-        return Err("expected UTF-16 positions".into());
-    }
-    child
-        .send_message(&session.initialized_notification())
-        .map_err(|e| e.to_string())?;
+    let mut client = Analyzer::start(stage.command("rust-analyzer"), &stage.dir, false)?;
     for (name, doc) in files {
-        let open = session
-            .did_open(
-                &uri(&stage.dir.join(name))?,
-                "rust",
-                1,
-                &doc.buffer().to_text(),
-            )
-            .map_err(|e| e.to_string())?;
-        child.send_message(&open).map_err(|e| e.to_string())?;
-    }
-    // A definition can resolve before macro and test references are loaded.
-    loop {
-        let remaining = client.deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            return Err("workspace not ready".into());
-        }
-        let msg = child.recv_message(remaining).map_err(|e| e.to_string())?;
-        if msg.get("id").is_some() {
-            return Err("unexpected analyzer request".into());
-        }
-        if msg.get("method").and_then(J::as_str) == Some("experimental/serverStatus") {
-            let status = msg.get("params").ok_or("missing server status")?;
-            if status.get("quiescent").and_then(J::as_bool) == Some(true) {
-                if status.get("health").and_then(J::as_str) != Some("ok") {
-                    return Err("analyzer project loading failed".into());
-                }
-                break;
-            }
-        }
+        client.open(&stage.dir.join(name), &doc.buffer().to_text())?;
     }
     let sources = SourceMap { stage, files };
     let text_doc = object([("uri", string(&uri(&stage.dir.join(file))?))]);
@@ -282,9 +135,7 @@ pub(super) fn query(
             J::Object(_) => break sources.location(&answer)?,
             _ => return Err("expected one definition".into()),
         }
-        if Instant::now() >= client.deadline {
-            return Err("definition unavailable".into());
-        }
+        client.remaining("definition unavailable")?;
         std::thread::sleep(Duration::from_millis(100));
     };
     let declaration = index
@@ -340,16 +191,14 @@ pub(super) fn query(
     } else {
         Changes::new()
     };
-    client
-        .child
-        .shutdown_and_wait(&mut session, Duration::from_secs(5))
-        .map_err(|e| e.to_string())?;
+    client.shutdown()?;
     Ok((symbol, changes))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use code_editor::EditorConfig;
 
     #[test]
     fn workspace_edit_is_exact_and_confined() {

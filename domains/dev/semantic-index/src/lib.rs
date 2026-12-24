@@ -1,5 +1,6 @@
 //! Broadsword Semantic Code Index (`groups/dev/semantic-index`, Node 3.26).
 
+mod analyzer_session;
 pub mod bk_tree;
 pub mod cst_index;
 pub mod ident_words;
@@ -21,9 +22,9 @@ pub use refactor::{RenameError, safe_rename};
 pub use rust_project::{RustDocuments, RustLibrary, RustRename, RustSite, RustSymbol};
 pub use rust_toolchain::{is_valid_toolchain_name, rust_tool_command};
 pub use rust_workspace::{
-    CrateGraph, ImplementationSite, ReferenceKind, RefreshStats, RustWorkspaceIndex,
-    WorkspaceCrate, WorkspaceDeadItem, WorkspaceItemKind, WorkspaceLocation, WorkspaceReference,
-    WorkspaceRename, WorkspaceSymbol,
+    CrateGraph, ImplementationSite, PlanError, ReferenceKind, RefreshStats, RenameVerification,
+    RustWorkspaceIndex, WorkspaceCrate, WorkspaceDeadItem, WorkspaceItemKind, WorkspaceLocation,
+    WorkspaceReference, WorkspaceRename, WorkspaceSymbol,
 };
 pub use syntax::{
     SyntaxBackend, SyntaxNode, SyntaxNodeSpec, SyntaxSpan, SyntaxTree, SyntaxTreeBuilder,

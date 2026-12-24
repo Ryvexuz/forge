@@ -1,4 +1,5 @@
 //! Public workspace rename contract on a trusted, dependency-free Cargo fixture.
+//! Needs a working `rust-analyzer`; without one these tests fail.
 
 use std::{
     fs,
@@ -6,7 +7,7 @@ use std::{
     sync::atomic::{AtomicUsize, Ordering},
 };
 
-use semantic_index::{RustWorkspaceIndex, WorkspaceRename};
+use semantic_index::{RenameVerification, RustWorkspaceIndex, WorkspaceRename};
 
 const FIRST: &str = "src/alpha.rs";
 const LIB: &str = "src/lib.rs";
@@ -135,7 +136,19 @@ fn reviewed_occurrences_preserve_unrelated_bindings_and_check_unselected_files()
     fs::write(ws.0.join(LOCAL), other).unwrap();
     let index = RustWorkspaceIndex::load(&ws.0).unwrap();
     let cursor = lib.find("draw();").unwrap();
-    let plan = index.plan_rename(LIB, cursor, "render").unwrap();
+    // Resolved: only the function and its call.
+    let resolved = index.plan_rename(LIB, cursor, "render").unwrap();
+    assert_eq!(resolved.verification(), RenameVerification::Analyzer);
+    assert_eq!(resolved.edits.keys().collect::<Vec<_>>(), [LIB]);
+    assert_eq!(
+        resolved.preview(&index).unwrap()[LIB],
+        lib.replacen("draw", "render", 2)
+    );
+    // Syntax only: it also proposes unrelated locals, which review removes.
+    let plan = index
+        .plan_rename_syntax_only(LIB, cursor, "render")
+        .unwrap();
+    assert_eq!(plan.verification(), RenameVerification::SyntaxOnly);
     assert_eq!(plan.edits[LIB].len(), 4);
     assert_eq!(plan.edits[LOCAL].len(), 2);
     let selected = plan
@@ -185,7 +198,7 @@ fn occurrence_selection_cannot_omit_the_definition_or_authorize_forged_edits() {
 }
 
 #[test]
-fn duplicate_method_definitions_are_not_guessed() {
+fn a_method_on_another_type_is_not_renamed() {
     let ws = Workspace::new();
     fs::write(
         ws.0.join(LOCAL),
@@ -194,7 +207,9 @@ fn duplicate_method_definitions_are_not_guessed() {
     .unwrap();
     let index = RustWorkspaceIndex::load(&ws.0).unwrap();
     let at = index.source(LIB).unwrap().find("scale(&").unwrap();
-    assert!(index.plan_rename(LIB, at, "measure").is_err());
+    assert!(index.plan_rename_syntax_only(LIB, at, "measure").is_err());
+    let plan = index.plan_rename(LIB, at, "measure").unwrap();
+    assert_eq!(plan.edits.keys().collect::<Vec<_>>(), [FIRST, LIB, LAST]);
     ws.check_sources(Some(LOCAL));
 }
 
