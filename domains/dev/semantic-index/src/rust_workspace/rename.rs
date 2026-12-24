@@ -515,23 +515,29 @@ fn is_link(meta: &fs::Metadata) -> bool {
     meta.is_symlink()
 }
 
-fn same_object(a: &fs::Metadata, b: &fs::Metadata) -> bool {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        a.dev() == b.dev() && a.ino() == b.ino()
+struct Entry {
+    id: foundation::file_id::FileId,
+    meta: fs::Metadata,
+}
+
+impl Entry {
+    fn from_path(path: &Path, meta: fs::Metadata) -> Result<Self> {
+        let id = foundation::file_id::FileId::from_path(path).map_err(|e| io_error(path, e))?;
+        Ok(Self { id, meta })
     }
-    #[cfg(not(unix))]
-    {
-        a.created().ok() == b.created().ok()
+
+    fn from_file(path: &Path, file: &fs::File) -> Result<Self> {
+        let meta = file.metadata().map_err(|e| io_error(path, e))?;
+        let id = foundation::file_id::FileId::from_file(file).map_err(|e| io_error(path, e))?;
+        Ok(Self { id, meta })
     }
 }
 
-fn same_version(a: &fs::Metadata, b: &fs::Metadata) -> bool {
-    same_object(a, b)
-        && a.len() == b.len()
-        && a.modified().ok() == b.modified().ok()
-        && a.permissions() == b.permissions()
+fn same_version(a: &Entry, b: &Entry) -> bool {
+    a.id == b.id
+        && a.meta.len() == b.meta.len()
+        && a.meta.modified().ok() == b.meta.modified().ok()
+        && a.meta.permissions() == b.meta.permissions()
 }
 
 // Checking just the leaf would follow a redirected parent into another tree.
@@ -557,7 +563,7 @@ fn check_parents(root: &Path, path: &Path) -> Result<()> {
     }
 }
 
-fn read_source(root: &Path, path: &Path, editing: bool) -> Result<(String, fs::Metadata)> {
+fn read_source(root: &Path, path: &Path, editing: bool) -> Result<(String, Entry)> {
     check_parents(root, path)?;
     let meta = path.symlink_metadata().map_err(|e| io_error(path, e))?;
     if !meta.is_file() || is_link(&meta) {
@@ -566,14 +572,15 @@ fn read_source(root: &Path, path: &Path, editing: bool) -> Result<(String, fs::M
     if meta.len() > MAX_FILE_BYTES {
         return Err(format!("{} exceeds {MAX_FILE_BYTES} bytes", path.display()));
     }
+    let expected = Entry::from_path(path, meta)?;
     if editing {
-        if meta.permissions().readonly() {
+        if expected.meta.permissions().readonly() {
             return Err(format!("{} is read-only", path.display()));
         }
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt;
-            if meta.nlink() != 1 {
+            if expected.meta.nlink() != 1 {
                 return Err(format!("{} has multiple hard links", path.display()));
             }
             let parent = path.parent().unwrap();
@@ -592,26 +599,27 @@ fn read_source(root: &Path, path: &Path, editing: bool) -> Result<(String, fs::M
         .write(editing)
         .open(path)
         .map_err(|e| io_error(path, e))?;
-    let opened = file.metadata().map_err(|e| io_error(path, e))?;
-    if !same_version(&meta, &opened) {
+    let opened = Entry::from_file(path, &file)?;
+    if !same_version(&expected, &opened) {
         return Err(format!("{} changed while opening", path.display()));
     }
-    let mut src = String::with_capacity(meta.len() as usize);
-    file.take(meta.len() + 1)
+    let mut src = String::with_capacity(expected.meta.len() as usize);
+    file.take(expected.meta.len() + 1)
         .read_to_string(&mut src)
         .map_err(|e| io_error(path, e))?;
-    let current = path.symlink_metadata().map_err(|e| io_error(path, e))?;
-    if src.len() as u64 != meta.len() || !same_version(&meta, &current) {
+    let current_meta = path.symlink_metadata().map_err(|e| io_error(path, e))?;
+    let current = Entry::from_path(path, current_meta)?;
+    if src.len() as u64 != expected.meta.len() || !same_version(&expected, &current) {
         return Err(format!("{} changed while reading", path.display()));
     }
-    Ok((src, meta))
+    Ok((src, expected))
 }
 
 /// An expected file revision. Keep enough information to recognize our own
 /// files after a move without keeping one file descriptor per workspace file.
 struct Version {
     path: PathBuf,
-    meta: fs::Metadata,
+    meta: Entry,
     digest: Digest,
 }
 
@@ -631,14 +639,15 @@ impl Version {
             opts.mode(0o600);
         }
         let mut file = opts.open(&path).map_err(|e| io_error(&path, e))?;
-        let created = file.metadata().map_err(|e| io_error(&path, e))?;
+        let created = foundation::file_id::FileId::from_file(&file).map_err(|e| io_error(&path, e))?;
         let written = file
             .write_all(contents.as_bytes())
-            .and_then(|()| file.set_permissions(self.meta.permissions()))
+            .and_then(|()| file.set_permissions(self.meta.meta.permissions()))
             .and_then(|()| file.sync_all());
         drop(file);
         let meta = path.symlink_metadata().map_err(|e| io_error(&path, e))?;
-        if !same_object(&created, &meta) || !meta.is_file() || is_link(&meta) {
+        let entry = Entry::from_path(&path, meta)?;
+        if created != entry.id || !entry.meta.is_file() || is_link(&entry.meta) {
             return Err(format!("{} changed during staging", path.display()));
         }
         if let Err(e) = written {
@@ -650,7 +659,7 @@ impl Version {
         }
         Ok(Self {
             path,
-            meta,
+            meta: entry,
             digest: sha256_bytes(contents.as_bytes()),
         })
     }
@@ -714,8 +723,8 @@ impl<'a> Change<'a> {
     }
 
     fn check_staging(&self, root: &Path) -> Result<()> {
-        let perms = self.original.meta.permissions();
-        if self.backup.meta.permissions() != perms || self.staged.meta.permissions() != perms {
+        let perms = self.original.meta.meta.permissions();
+        if self.backup.meta.meta.permissions() != perms || self.staged.meta.meta.permissions() != perms {
             return Err(format!("{}: could not preserve permissions", self.rel));
         }
         self.backup.check_at(root, &self.backup.path)?;

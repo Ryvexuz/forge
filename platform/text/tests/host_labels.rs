@@ -204,7 +204,9 @@ fn lower_clip_inside_the_ink_preserves_the_visible_rows() {
     };
     let full = render(50);
     let ink_rows: Vec<_> = full
-        .chunks_exact(120)
+        .as_chunks::<120>()
+        .0
+        .iter()
         .enumerate()
         .filter(|(_, row)| row.iter().any(|&p| p != background))
         .map(|(i, _)| i)

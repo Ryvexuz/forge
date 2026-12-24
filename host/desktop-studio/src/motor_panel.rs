@@ -2,7 +2,7 @@
 //! A run always starts from rest. Only a passing run can be shown or saved.
 
 use crate::modes_ui::{UiRect, draw_button, resolve_scratch_file};
-use crate::path_requests::{check_owned_file, cleanup_owned_file};
+use crate::path_requests::{OwnedFile, check_owned_file, cleanup_owned_file};
 use crate::viewport::{ClipRect, StudioFramebuffer, rgb};
 use block_sim::motor::{MAX_BYTES, MotorDiagram, Sample, Scope, Trace};
 use std::fs::{self, File};
@@ -142,7 +142,7 @@ impl MotorPanel {
             let written = file
                 .write_all(text.as_bytes())
                 .and_then(|()| file.sync_all());
-            let owner = file.metadata()?;
+            let owner = OwnedFile::from_file(&file)?;
             written
                 .and_then(|()| check_owned_file(&tmp, &owner))
                 .and_then(|()| fs::rename(&tmp, path))

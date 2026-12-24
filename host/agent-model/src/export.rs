@@ -374,16 +374,16 @@ fn publish_staged(
     bytes: &[u8],
 ) -> Result<(), ModelError> {
     let verify = |file: &fs::File| -> std::io::Result<()> {
+        #[cfg(not(unix))]
         let opened = file.metadata()?;
         let named = fs::symlink_metadata(tmp)?;
+        let same_id = foundation::file_id::FileId::from_file(file)?
+            == foundation::file_id::FileId::from_path(tmp)?;
         #[cfg(unix)]
-        let same = {
-            use std::os::unix::fs::MetadataExt;
-            opened.dev() == named.dev() && opened.ino() == named.ino()
-        };
+        let same = same_id;
         #[cfg(not(unix))]
-        let same = named.is_file()
-            && opened.created()? == named.created()?
+        let same = same_id
+            && named.is_file()
             && opened.len() == named.len()
             && staged_prefix_matches(tmp, bytes, opened.len())?;
         if !named.is_file() || !same {

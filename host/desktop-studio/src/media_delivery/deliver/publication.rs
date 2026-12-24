@@ -28,34 +28,44 @@ fn check_cancel(token: &AtomicBool, frames_rendered: u64) -> Result<()> {
     Ok(())
 }
 
-fn same_object(old: &Metadata, now: &Metadata) -> bool {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        (old.dev(), old.ino()) == (now.dev(), now.ino())
+#[derive(Clone)]
+struct Entry {
+    id: foundation::file_id::FileId,
+    meta: Metadata,
+}
+
+impl Entry {
+    fn from_path(path: &Path, meta: Metadata) -> Result<Self> {
+        let id = foundation::file_id::FileId::from_path(path).map_err(|e| io(path, e))?;
+        Ok(Self { id, meta })
     }
-    #[cfg(not(unix))]
-    {
-        // Stable std does not expose Windows file indexes.
-        matches!((old.created(), now.created()), (Ok(a), Ok(b)) if a == b)
+
+    fn from_file(path: &Path, file: &File) -> Result<Self> {
+        let meta = file.metadata().map_err(|e| io(path, e))?;
+        let id = foundation::file_id::FileId::from_file(file).map_err(|e| io(path, e))?;
+        Ok(Self { id, meta })
     }
 }
 
-fn same_revision(old: &Metadata, now: &Metadata) -> bool {
+fn same_object(old: &Entry, now: &Entry) -> bool {
+    old.id == now.id
+}
+
+fn same_revision(old: &Entry, now: &Entry) -> bool {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        if (old.ctime(), old.ctime_nsec()) != (now.ctime(), now.ctime_nsec()) {
+        if (old.meta.ctime(), old.meta.ctime_nsec()) != (now.meta.ctime(), now.meta.ctime_nsec()) {
             return false;
         }
     }
     same_after_move(old, now)
 }
 
-fn same_after_move(old: &Metadata, now: &Metadata) -> bool {
+fn same_after_move(old: &Entry, now: &Entry) -> bool {
     same_object(old, now)
-        && old.len() == now.len()
-        && matches!((old.modified(), now.modified()), (Ok(a), Ok(b)) if a == b)
+        && old.meta.len() == now.meta.len()
+        && matches!((old.meta.modified(), now.meta.modified()), (Ok(a), Ok(b)) if a == b)
 }
 
 fn same_name(a: &Path, b: &Path) -> bool {
@@ -64,19 +74,20 @@ fn same_name(a: &Path, b: &Path) -> bool {
 }
 
 pub(super) fn conflict(a: &Path, b: &Path) -> bool {
-    #[cfg(unix)]
-    if let (Ok(first), Ok(second)) = (fs::symlink_metadata(a), fs::symlink_metadata(b))
-        && same_object(&first, &second)
+    if let (Ok(first), Ok(second)) = (
+        foundation::file_id::FileId::from_path(a),
+        foundation::file_id::FileId::from_path(b),
+    ) && first == second
     {
         return true;
     }
     same_name(a, b)
 }
 
-fn inspect(path: &Path) -> Result<Option<Metadata>> {
+fn inspect(path: &Path) -> Result<Option<Entry>> {
     validate_output_path(path)?;
     match fs::symlink_metadata(path) {
-        Ok(m) if m.is_file() && !is_link(&m) => Ok(Some(m)),
+        Ok(m) if m.is_file() && !is_link(&m) => Ok(Some(Entry::from_path(path, m)?)),
         Ok(_) => Err(io(path, "expected a regular file")),
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
         Err(e) => Err(io(path, e)),
@@ -86,7 +97,7 @@ fn inspect(path: &Path) -> Result<Option<Metadata>> {
 /// Storage without hard-link support still gets the original rename semantics.
 /// Recheck both ends after the failed link. As with any path-based rename,
 /// another process can race the final check on these filesystems.
-fn checked_rename(source: &Path, dest: &Path, expected: &Metadata) -> Result<()> {
+fn checked_rename(source: &Path, dest: &Path, expected: &Entry) -> Result<()> {
     if !inspect(source)?.is_some_and(|m| same_revision(expected, &m)) {
         return Err(io(source, "move source changed"));
     }
@@ -98,7 +109,7 @@ fn checked_rename(source: &Path, dest: &Path, expected: &Metadata) -> Result<()>
 
 /// Backups, installs and restores all expect an empty destination. Use an
 /// exclusive directory entry creation wherever the filesystem supports it.
-fn move_new(source: &Path, dest: &Path, expected: &Metadata) -> Result<()> {
+fn move_new(source: &Path, dest: &Path, expected: &Entry) -> Result<()> {
     if !inspect(source)?.is_some_and(|m| same_revision(expected, &m)) {
         return Err(io(source, "move source changed"));
     }
@@ -134,20 +145,20 @@ fn move_new(source: &Path, dest: &Path, expected: &Metadata) -> Result<()> {
     Ok(())
 }
 
-fn directory(path: &Path) -> Result<Metadata> {
+fn directory(path: &Path) -> Result<Entry> {
     let m = fs::symlink_metadata(path).map_err(|e| io(path, e))?;
     if !m.is_dir() || is_link(&m) {
         return Err(io(path, "expected a real directory"));
     }
-    Ok(m)
+    Entry::from_path(path, m)
 }
 
 /// The destination as observed before rendering, including absence.
 pub(super) struct Target {
     path: PathBuf,
     role: &'static str,
-    parent: Metadata,
-    original: Option<Metadata>,
+    parent: Entry,
+    original: Option<Entry>,
 }
 
 impl Target {
@@ -170,7 +181,7 @@ impl Target {
         Ok(())
     }
 
-    fn check(&self, expected: Option<&Metadata>) -> Result<()> {
+    fn check(&self, expected: Option<&Entry>) -> Result<()> {
         self.check_parent()?;
         match (expected, inspect(&self.path)?) {
             (Some(old), Some(now)) if same_revision(old, &now) => Ok(()),
@@ -197,7 +208,7 @@ impl Target {
             }
             match OpenOptions::new().write(true).create_new(true).open(&path) {
                 Ok(file) => {
-                    let revision = file.metadata().map_err(|e| io(&path, e))?;
+                    let revision = Entry::from_file(&path, &file)?;
                     return Ok(Staged {
                         target: self,
                         path,
@@ -238,7 +249,7 @@ pub(super) struct Staged {
     target: Target,
     pub(super) path: PathBuf,
     handle: Option<File>,
-    revision: Metadata,
+    revision: Entry,
     digest: Option<String>,
     backup: Option<Backup>,
     installed: bool,
@@ -253,13 +264,13 @@ impl Staged {
             .map_err(|e| io(&self.path, e))
     }
 
-    fn owned(&self, path: &Path) -> Result<Metadata> {
+    fn owned(&self, path: &Path) -> Result<Entry> {
         self.target.check_parent()?;
         let current = inspect(path)?
             .filter(|m| same_object(&self.revision, m))
             .ok_or_else(|| io(path, "delivery file disappeared or was replaced"))?;
         if let Some(handle) = &self.handle
-            && !same_revision(&handle.metadata().map_err(|e| io(path, e))?, &current)
+            && !same_revision(&Entry::from_file(path, handle)?, &current)
         {
             return Err(io(path, "delivery name no longer matches the open file"));
         }
@@ -279,8 +290,8 @@ impl Staged {
         self.target.check_parent()?;
         let current = inspect(&self.path)?.ok_or_else(|| io(&self.path, "missing muxed movie"))?;
         let file = File::open(&self.path).map_err(|e| io(&self.path, e))?;
-        if current.len() != expected_bytes
-            || !same_revision(&current, &file.metadata().map_err(|e| io(&self.path, e))?)
+        if current.meta.len() != expected_bytes
+            || !same_revision(&current, &Entry::from_file(&self.path, &file)?)
         {
             return Err(DeliveryError::Verification("muxed movie changed".into()));
         }
@@ -299,7 +310,7 @@ impl Staged {
         let before = self.owned(&self.path)?;
         let (bytes, digest) = sha256_file_cancellable(&self.path, token, frames)?;
         if bytes == 0
-            || bytes != before.len()
+            || bytes != before.meta.len()
             || !same_revision(&before, &self.owned(&self.path)?)
             || expected.map_or_else(
                 || !same_revision(&self.revision, &before),
@@ -358,9 +369,9 @@ impl Staged {
         // than an unrelated replacement at the destination.
         if !single {
             let file = self.handle.as_ref().expect("verified stage");
-            let moved = file.metadata().map_err(|e| io(&self.target.path, e))?;
-            if moved.len() != self.revision.len()
-                || moved.modified().ok() != self.revision.modified().ok()
+            let moved = Entry::from_file(&self.target.path, file)?;
+            if moved.meta.len() != self.revision.meta.len()
+                || moved.meta.modified().ok() != self.revision.meta.modified().ok()
             {
                 return Err(io(&self.target.path, "file changed during install"));
             }
@@ -392,13 +403,13 @@ impl Staged {
 /// destinations have different parents. Drop never recursively deletes it.
 struct Backup {
     folder: PathBuf,
-    identity: Metadata,
+    identity: Entry,
     path: PathBuf,
-    revision: Metadata,
+    revision: Entry,
 }
 
 impl Backup {
-    fn create(target: &Target, original: &Metadata, names: &[PathBuf]) -> Result<Self> {
+    fn create(target: &Target, original: &Entry, names: &[PathBuf]) -> Result<Self> {
         for _ in 0..STAGING_ATTEMPTS {
             let folder = target.sibling("-previous");
             if names.iter().any(|name| same_name(name, &folder)) {

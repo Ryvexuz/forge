@@ -1,0 +1,765 @@
+//! Undoable editing of a version 2 level ([`LevelDocument`]).
+//!
+//! Every change goes through [`LevelEditor::edit`]. It remembers the parts it
+//! touched, checks the whole level afterwards and puts everything back if the
+//! result is not valid, so the level can always be saved and played.
+
+use std::collections::BTreeMap;
+use std::collections::BTreeSet;
+use std::fmt;
+
+use foundation::mat::DMat4;
+use foundation::quat::{DQuat, Quat};
+use foundation::transform::{DTransform, Transform};
+use foundation::vec::{DVec3, Vec3};
+use live_link::level::LevelError;
+use live_link::level_document::{
+    Asset, Content, Entity, LevelDocument, MAX_AUTHORED_ENTITY_ID, Override, Prefab, PrefabNode,
+    Terrain, Value, WorldSettings, prefab_child_id,
+};
+use viewport_tools::Change;
+
+mod prefabs;
+mod structure;
+
+/// Undo steps kept, and roughly how much memory they may hold.
+const MAX_STEPS: usize = 1000;
+const MAX_BYTES: usize = 512 << 20;
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum EditError {
+    /// The change would make the level invalid.
+    Level(LevelError),
+    /// The change makes no sense here. The text says why.
+    Refused(String),
+}
+
+impl fmt::Display for EditError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Level(error) => error.fmt(f),
+            Self::Refused(why) => f.write_str(why),
+        }
+    }
+}
+
+impl std::error::Error for EditError {}
+
+impl From<LevelError> for EditError {
+    fn from(error: LevelError) -> Self {
+        Self::Level(error)
+    }
+}
+
+fn refused<T>(why: impl Into<String>) -> Result<T, EditError> {
+    Err(EditError::Refused(why.into()))
+}
+
+/// The parts of the level an edit touched, as they were on the other side of
+/// it. `None` means the part did not exist.
+#[derive(Debug, Default)]
+struct Parts {
+    name: Option<String>,
+    world: Option<WorldSettings>,
+    terrain: Option<Option<Terrain>>,
+    assets: BTreeMap<String, Option<Asset>>,
+    prefabs: BTreeMap<String, Option<Prefab>>,
+    entities: BTreeMap<u64, Option<Entity>>,
+}
+
+fn swap<K: Ord + Clone, V>(now: &mut BTreeMap<K, V>, other: &mut BTreeMap<K, Option<V>>) {
+    for (key, value) in other {
+        let old = match value.take() {
+            Some(value) => now.insert(key.clone(), value),
+            None => now.remove(key),
+        };
+        *value = old;
+    }
+}
+
+impl Parts {
+    /// Exchange these parts with the level's. Doing it twice changes nothing.
+    fn swap(&mut self, level: &mut LevelDocument) {
+        if let Some(name) = &mut self.name {
+            std::mem::swap(name, &mut level.name);
+        }
+        if let Some(world) = &mut self.world {
+            std::mem::swap(world, &mut level.world);
+        }
+        if let Some(terrain) = &mut self.terrain {
+            std::mem::swap(terrain, &mut level.terrain);
+        }
+        swap(&mut level.assets, &mut self.assets);
+        swap(&mut level.prefabs, &mut self.prefabs);
+        swap(&mut level.entities, &mut self.entities);
+    }
+
+    /// Forget parts that ended up as they were.
+    fn drop_unchanged(&mut self, level: &LevelDocument) {
+        self.name.take_if(|name| *name == level.name);
+        self.world.take_if(|world| *world == level.world);
+        self.terrain.take_if(|terrain| *terrain == level.terrain);
+        self.assets
+            .retain(|key, old| old.as_ref() != level.assets.get(key));
+        self.prefabs
+            .retain(|key, old| old.as_ref() != level.prefabs.get(key));
+        self.entities
+            .retain(|key, old| old.as_ref() != level.entities.get(key));
+    }
+
+    fn is_empty(&self) -> bool {
+        self.name.is_none()
+            && self.world.is_none()
+            && self.terrain.is_none()
+            && self.assets.is_empty()
+            && self.prefabs.is_empty()
+            && self.entities.is_empty()
+    }
+
+    /// Take over the older state of `earlier`, making the two one step.
+    fn merge(&mut self, earlier: Self) {
+        self.name = earlier.name.or(self.name.take());
+        self.world = earlier.world.or(self.world.take());
+        self.terrain = earlier.terrain.or(self.terrain.take());
+        self.assets.extend(earlier.assets);
+        self.prefabs.extend(earlier.prefabs);
+        self.entities.extend(earlier.entities);
+    }
+
+    /// Terrain is the only part that can be large by itself.
+    fn bytes(&self) -> usize {
+        let heights = self
+            .terrain
+            .iter()
+            .flatten()
+            .filter_map(|t| t.heightfield.as_ref());
+        let nodes: usize = self.prefabs.values().flatten().map(|p| p.nodes.len()).sum();
+        heights.map(|h| h.heights.len() * 4).sum::<usize>()
+            + (self.entities.len() + self.assets.len() + self.prefabs.len() + nodes + 1) * 512
+    }
+}
+
+/// A level being changed. Each getter remembers the part before handing it
+/// out.
+pub struct Tx<'a> {
+    level: &'a mut LevelDocument,
+    old: Parts,
+    selection: Option<BTreeSet<u64>>,
+}
+
+impl Tx<'_> {
+    pub fn level(&self) -> &LevelDocument {
+        self.level
+    }
+
+    pub fn name(&mut self) -> &mut String {
+        self.old.name.get_or_insert_with(|| self.level.name.clone());
+        &mut self.level.name
+    }
+
+    pub fn world(&mut self) -> &mut WorldSettings {
+        self.old
+            .world
+            .get_or_insert_with(|| self.level.world.clone());
+        &mut self.level.world
+    }
+
+    pub fn terrain(&mut self) -> &mut Option<Terrain> {
+        self.old
+            .terrain
+            .get_or_insert_with(|| self.level.terrain.clone());
+        &mut self.level.terrain
+    }
+
+    pub fn entity(&mut self, id: u64) -> Result<&mut Entity, EditError> {
+        self.keep_entity(id);
+        match self.level.entities.get_mut(&id) {
+            Some(entity) => Ok(entity),
+            None => refused(format!("there is no entity {id}")),
+        }
+    }
+
+    /// Put an entity in place, or take it away with `None`.
+    pub fn put_entity(&mut self, id: u64, entity: Option<Entity>) {
+        self.keep_entity(id);
+        match entity {
+            Some(entity) => self.level.entities.insert(id, entity),
+            None => self.level.entities.remove(&id),
+        };
+    }
+
+    fn keep_entity(&mut self, id: u64) {
+        let now = || self.level.entities.get(&id).cloned();
+        self.old.entities.entry(id).or_insert_with(now);
+    }
+
+    pub fn put_asset(&mut self, name: &str, asset: Option<Asset>) {
+        let now = || self.level.assets.get(name).cloned();
+        self.old.assets.entry(name.to_owned()).or_insert_with(now);
+        match asset {
+            Some(asset) => self.level.assets.insert(name.to_owned(), asset),
+            None => self.level.assets.remove(name),
+        };
+    }
+
+    pub fn put_prefab(&mut self, name: &str, prefab: Option<Prefab>) {
+        let now = || self.level.prefabs.get(name).cloned();
+        self.old.prefabs.entry(name.to_owned()).or_insert_with(now);
+        match prefab {
+            Some(prefab) => self.level.prefabs.insert(name.to_owned(), prefab),
+            None => self.level.prefabs.remove(name),
+        };
+    }
+
+    /// What is selected once this edit is done.
+    pub fn select(&mut self, ids: impl IntoIterator<Item = u64>) {
+        self.selection = Some(ids.into_iter().collect());
+    }
+
+    /// An unused id for a new entity.
+    pub fn new_id(&self) -> Result<u64, EditError> {
+        if let Some(id) = self.level.next_entity_id() {
+            return Ok(id);
+        }
+        // The largest id is taken, so look for a gap.
+        let free = (1..=MAX_AUTHORED_ENTITY_ID)
+            .zip(self.level.entities.keys())
+            .find(|(id, used)| id != *used);
+        free.map_or_else(
+            || refused("the level has no room for another entity"),
+            |(id, _)| Ok(id),
+        )
+    }
+
+    /// Every value that can point at an entity of the level.
+    fn values_mut(entity: &mut Entity) -> Vec<&mut BTreeMap<String, Value>> {
+        match &mut entity.content {
+            Content::Own(components) => {
+                let mut maps = vec![&mut components.properties];
+                maps.extend(components.script.as_mut().map(|script| &mut script.params));
+                maps
+            }
+            Content::Instance(instance) => instance
+                .overrides
+                .values_mut()
+                .flat_map(|change| [&mut change.set.properties, &mut change.params])
+                .collect(),
+        }
+    }
+
+    /// Change what every entity value of the level points at. `None` removes
+    /// the value. Returns how many were removed.
+    fn retarget(&mut self, to: &dyn Fn(u64) -> Option<u64>) -> usize {
+        fn wants(value: &Value, to: &dyn Fn(u64) -> Option<u64>) -> bool {
+            matches!(value, Value::Entity(id) if to(*id) != Some(*id))
+        }
+        fn change(map: &mut BTreeMap<String, Value>, to: &dyn Fn(u64) -> Option<u64>) -> usize {
+            let before = map.len();
+            map.retain(|_, value| match value {
+                Value::Entity(id) => to(*id).map(|new| *id = new).is_some(),
+                _ => true,
+            });
+            before - map.len()
+        }
+        let mut removed = 0;
+        if self
+            .level
+            .world
+            .properties
+            .values()
+            .any(|value| wants(value, to))
+        {
+            removed += change(&mut self.world().properties, to);
+        }
+        let ids: Vec<u64> = self.level.entities.keys().copied().collect();
+        for id in ids {
+            let Some(entity) = self.level.entities.get_mut(&id) else {
+                continue;
+            };
+            if Self::values_mut(entity)
+                .iter()
+                .any(|map| map.values().any(|value| wants(value, to)))
+            {
+                self.keep_entity(id);
+                let Some(entity) = self.level.entities.get_mut(&id) else {
+                    continue;
+                };
+                removed += Self::values_mut(entity)
+                    .into_iter()
+                    .map(|map| change(map, to))
+                    .sum::<usize>();
+                if let Content::Instance(instance) = &mut entity.content {
+                    instance
+                        .overrides
+                        .retain(|_, change| *change != Override::default());
+                }
+            }
+        }
+        removed
+    }
+}
+
+struct Step {
+    id: u64,
+    label: String,
+    parts: Parts,
+    /// The selection on the other side of the step.
+    selection: BTreeSet<u64>,
+    /// Steps with the same token are one.
+    token: Option<u64>,
+}
+
+/// One selected object during a drag.
+struct Dragged {
+    id: u64,
+    /// Before the drag.
+    local: Transform,
+    world: DTransform,
+    /// From the world into the parent's space.
+    into_parent: DMat4,
+    parent_turn: DQuat,
+}
+
+pub struct LevelEditor {
+    level: LevelDocument,
+    selection: BTreeSet<u64>,
+    undo: Vec<Step>,
+    redo: Vec<Step>,
+    next_step: u64,
+    /// The step before the oldest one kept.
+    base: u64,
+    saved: Option<u64>,
+    drag: Option<Vec<Dragged>>,
+}
+
+impl LevelEditor {
+    pub fn new(level: LevelDocument) -> Result<Self, EditError> {
+        level.validate()?;
+        Ok(Self {
+            level,
+            selection: BTreeSet::new(),
+            undo: Vec::new(),
+            redo: Vec::new(),
+            next_step: 1,
+            base: 0,
+            saved: Some(0),
+            drag: None,
+        })
+    }
+
+    /// The level as it is now. During a drag it shows the dragged positions.
+    pub fn level(&self) -> &LevelDocument {
+        &self.level
+    }
+
+    // --- Selection ---------------------------------------------------------
+
+    pub fn selection(&self) -> &BTreeSet<u64> {
+        &self.selection
+    }
+
+    /// Select these and nothing else. Ids of nothing are left out.
+    pub fn select(&mut self, ids: impl IntoIterator<Item = u64>) {
+        self.selection = ids.into_iter().filter(|&id| self.exists(id)).collect();
+    }
+
+    pub fn toggle_selected(&mut self, id: u64) {
+        if !self.selection.remove(&id) && self.exists(id) {
+            self.selection.insert(id);
+        }
+    }
+
+    /// The selection without anything that lies below another selected
+    /// object, which moves along by itself.
+    pub fn selected_roots(&self) -> Vec<u64> {
+        let below = |id: u64| {
+            std::iter::successors(self.parent(id), |&above| self.parent(above))
+                .any(|above| self.selection.contains(&above))
+        };
+        self.selection
+            .iter()
+            .copied()
+            .filter(|&id| !below(id))
+            .collect()
+    }
+
+    // --- Placement ---------------------------------------------------------
+
+    /// Whether `id` is an entity, or a part that a prefab adds.
+    pub fn exists(&self, id: u64) -> bool {
+        self.local(id).is_some()
+    }
+
+    /// The prefab part behind `id`: its instance, node number, node and
+    /// override. `None` for entities of the level itself.
+    fn part(&self, id: u64) -> Option<(u64, u32, &PrefabNode, Option<&Override>)> {
+        let (owner, node) = (id >> 16 & MAX_AUTHORED_ENTITY_ID, (id & 0xffff) as u32);
+        if id <= MAX_AUTHORED_ENTITY_ID || prefab_child_id(owner, node) != id {
+            return None;
+        }
+        let Content::Instance(instance) = &self.level.entities.get(&owner)?.content else {
+            return None;
+        };
+        let part = self.level.prefabs.get(&instance.prefab)?.nodes.get(&node)?;
+        part.parent?;
+        Some((owner, node, part, instance.overrides.get(&node)))
+    }
+
+    /// The object above `id`.
+    pub fn parent(&self, id: u64) -> Option<u64> {
+        if let Some(entity) = self.level.entities.get(&id) {
+            return entity.parent;
+        }
+        let (owner, _, part, _) = self.part(id)?;
+        let above = prefab_child_id(owner, part.parent?);
+        // The prefab's root is the instance itself.
+        Some(if self.part(above).is_some() {
+            above
+        } else {
+            owner
+        })
+    }
+
+    /// Placement relative to the parent.
+    pub fn local(&self, id: u64) -> Option<Transform> {
+        if let Some(entity) = self.level.entities.get(&id) {
+            return Some(entity.transform);
+        }
+        let (_, _, part, change) = self.part(id)?;
+        let mut at = part.transform;
+        if let Some(change) = change {
+            at.translation = change.position.map_or(at.translation, Vec3::from_array);
+            at.rotation = change.rotation.unwrap_or(at.rotation);
+            at.scale = change.scale.map_or(at.scale, Vec3::from_array);
+        }
+        Some(at)
+    }
+
+    /// Everything above `id` and itself, outermost first.
+    fn chain(&self, id: u64) -> Vec<Transform> {
+        let mut chain: Vec<_> = std::iter::successors(Some(id), |&at| self.parent(at))
+            .filter_map(|at| self.local(at))
+            .collect();
+        chain.reverse();
+        chain
+    }
+
+    /// From the object's own space into the world.
+    pub fn world_matrix(&self, id: u64) -> DMat4 {
+        self.chain(id)
+            .into_iter()
+            .fold(DMat4::IDENTITY, |all, at| all * wide(at).to_mat4())
+    }
+
+    /// Where handles for `id` go: its place and direction in the world, with
+    /// its own size.
+    pub fn handle(&self, id: u64) -> Option<DTransform> {
+        let own = self.local(id)?;
+        let turn = self
+            .chain(id)
+            .into_iter()
+            .fold(DQuat::IDENTITY, |all, at| all * wide(at).rotation);
+        let place = self.world_matrix(id).cols[3].truncate();
+        Some(DTransform::new(place, turn.normalize(), own.scale.into()))
+    }
+
+    fn write_local(
+        level: &mut LevelDocument,
+        id: u64,
+        original: Option<(u64, u32, Transform)>,
+        to: Transform,
+    ) {
+        match original {
+            None => {
+                if let Some(entity) = level.entities.get_mut(&id) {
+                    entity.transform = to;
+                }
+            }
+            // A copy only records what differs from its prefab.
+            Some((owner, node, from)) => {
+                if let Some(Content::Instance(instance)) =
+                    level.entities.get_mut(&owner).map(|e| &mut e.content)
+                {
+                    let change = instance.overrides.entry(node).or_default();
+                    change.position =
+                        (to.translation != from.translation).then(|| to.translation.to_array());
+                    change.rotation = (to.rotation != from.rotation).then_some(to.rotation);
+                    change.scale = (to.scale != from.scale).then(|| to.scale.to_array());
+                    if *change == Override::default() {
+                        instance.overrides.remove(&node);
+                    }
+                }
+            }
+        }
+    }
+
+    fn original(&self, id: u64) -> Option<(u64, u32, Transform)> {
+        self.part(id)
+            .map(|(owner, node, part, _)| (owner, node, part.transform))
+    }
+
+    /// Place `id` relative to its parent. Parts of a prefab copy change for
+    /// that copy only.
+    pub fn set_local(&mut self, id: u64, to: Transform) -> Result<(), EditError> {
+        if !self.exists(id) {
+            return refused(format!("there is no object {id}"));
+        }
+        let original = self.original(id);
+        self.edit("Move", |tx| {
+            tx.keep_entity(original.map_or(id, |(owner, ..)| owner));
+            Self::write_local(tx.level, id, original, to);
+            Ok(())
+        })
+    }
+
+    // --- Dragging handles --------------------------------------------------
+
+    /// Start moving, turning or scaling the selection. Follow with
+    /// [`Self::drag_to`], then [`Self::finish_drag`] or
+    /// [`Self::cancel_drag`]. `false` if nothing is selected.
+    pub fn begin_drag(&mut self) -> bool {
+        self.cancel_drag();
+        let mut dragged = Vec::new();
+        for id in self.selected_roots() {
+            let (Some(local), Some(world)) = (self.local(id), self.handle(id)) else {
+                continue;
+            };
+            let (above, parent_turn) =
+                self.parent(id)
+                    .map_or((DMat4::IDENTITY, DQuat::IDENTITY), |above| {
+                        let turn = self.handle(above).map_or(DQuat::IDENTITY, |at| at.rotation);
+                        (self.world_matrix(above), turn)
+                    });
+            if let Some(into_parent) = above.inverse() {
+                dragged.push(Dragged {
+                    id,
+                    local,
+                    world,
+                    into_parent,
+                    parent_turn,
+                });
+            }
+        }
+        if dragged.is_empty() {
+            return false;
+        }
+        self.drag = Some(dragged);
+        true
+    }
+
+    pub fn dragging(&self) -> bool {
+        self.drag.is_some()
+    }
+
+    /// Show the selection as `change` leaves it. The change counts from the
+    /// start of the drag, so repeated calls do not add up.
+    pub fn drag_to(&mut self, change: &Change) {
+        let Some(dragged) = self.drag.take() else {
+            return;
+        };
+        for item in &dragged {
+            let original = self.original(item.id);
+            Self::write_local(&mut self.level, item.id, original, item.after(change));
+        }
+        self.drag = Some(dragged);
+    }
+
+    pub fn cancel_drag(&mut self) {
+        for item in self.drag.take().into_iter().flatten() {
+            let original = self.original(item.id);
+            Self::write_local(&mut self.level, item.id, original, item.local);
+        }
+    }
+
+    /// Keep the drag as one undo step.
+    pub fn finish_drag(&mut self, label: &str) -> Result<(), EditError> {
+        let ends: Vec<_> = (self.drag.iter().flatten())
+            .filter_map(|item| Some((item.id, self.original(item.id), self.local(item.id)?)))
+            .collect();
+        self.cancel_drag();
+        self.edit(label, |tx| {
+            for (id, original, to) in ends {
+                tx.keep_entity(original.map_or(id, |(owner, ..)| owner));
+                Self::write_local(tx.level, id, original, to);
+            }
+            Ok(())
+        })
+    }
+
+    // --- History -----------------------------------------------------------
+
+    /// Change the level as one undo step. If `change` fails or leaves an
+    /// invalid level, nothing happens. Ends a drag in progress without
+    /// keeping it.
+    pub fn edit<R>(
+        &mut self,
+        label: &str,
+        change: impl FnOnce(&mut Tx<'_>) -> Result<R, EditError>,
+    ) -> Result<R, EditError> {
+        self.edit_as(label, None, change)
+    }
+
+    /// Like [`Self::edit`], but joins the step before if it has the same
+    /// `token`. Use one token for all the steps of a slider or a text field.
+    pub fn edit_live<R>(
+        &mut self,
+        label: &str,
+        token: u64,
+        change: impl FnOnce(&mut Tx<'_>) -> Result<R, EditError>,
+    ) -> Result<R, EditError> {
+        self.edit_as(label, Some(token), change)
+    }
+
+    fn edit_as<R>(
+        &mut self,
+        label: &str,
+        token: Option<u64>,
+        change: impl FnOnce(&mut Tx<'_>) -> Result<R, EditError>,
+    ) -> Result<R, EditError> {
+        self.cancel_drag();
+        let mut tx = Tx {
+            level: &mut self.level,
+            old: Parts::default(),
+            selection: None,
+        };
+        let result = change(&mut tx).and_then(|value| {
+            tx.level.validate()?;
+            Ok(value)
+        });
+        let Tx {
+            mut old, selection, ..
+        } = tx;
+        let value = match result {
+            Ok(value) => value,
+            Err(error) => {
+                old.swap(&mut self.level);
+                return Err(error);
+            }
+        };
+        let before = self.selection.clone();
+        self.select(selection.unwrap_or_else(|| before.clone()));
+        old.drop_unchanged(&self.level);
+        if old.is_empty() {
+            return Ok(value);
+        }
+        self.redo.clear();
+        let id = self.next_step;
+        self.next_step += 1;
+        let mut step = Step {
+            id,
+            label: label.to_owned(),
+            parts: old,
+            selection: before,
+            token,
+        };
+        let joins =
+            |last: &mut Step| token.is_some() && last.token == token && self.saved != Some(last.id);
+        if let Some(last) = self.undo.pop_if(joins) {
+            step.parts.merge(last.parts);
+            step.selection = last.selection;
+        }
+        self.undo.push(step);
+        self.trim();
+        Ok(value)
+    }
+
+    fn trim(&mut self) {
+        let mut bytes: usize = self.undo.iter().map(|step| step.parts.bytes()).sum();
+        // The newest step always stays.
+        while self.undo.len() > 1 && (self.undo.len() > MAX_STEPS || bytes > MAX_BYTES) {
+            let oldest = self.undo.remove(0);
+            bytes -= oldest.parts.bytes();
+            self.base = oldest.id;
+        }
+    }
+
+    pub fn undo_label(&self) -> Option<&str> {
+        self.undo.last().map(|step| step.label.as_str())
+    }
+
+    pub fn redo_label(&self) -> Option<&str> {
+        self.redo.last().map(|step| step.label.as_str())
+    }
+
+    /// Take back the last step, or the drag in progress. `false` if there is
+    /// nothing to take back.
+    pub fn undo(&mut self) -> bool {
+        if self.drag.is_some() {
+            self.cancel_drag();
+            return true;
+        }
+        let Some(step) = self.undo.pop() else {
+            return false;
+        };
+        let step = self.swap_step(step);
+        self.redo.push(step);
+        true
+    }
+
+    pub fn redo(&mut self) -> bool {
+        self.cancel_drag();
+        let Some(step) = self.redo.pop() else {
+            return false;
+        };
+        let step = self.swap_step(step);
+        self.undo.push(step);
+        true
+    }
+
+    fn swap_step(&mut self, mut step: Step) -> Step {
+        step.parts.swap(&mut self.level);
+        std::mem::swap(&mut step.selection, &mut self.selection);
+        // The step is over once it was undone. Later edits start a new one.
+        step.token = None;
+        step
+    }
+
+    fn current_step(&self) -> u64 {
+        self.undo.last().map_or(self.base, |step| step.id)
+    }
+
+    /// Whether the level differs from what was last saved.
+    pub fn is_dirty(&self) -> bool {
+        self.saved != Some(self.current_step())
+    }
+
+    pub fn mark_saved(&mut self) {
+        self.saved = Some(self.current_step());
+    }
+}
+
+impl Dragged {
+    /// Only differences are taken into the parent's space. A drag back to the
+    /// start therefore gives exactly the start again, without rounding.
+    fn after(&self, change: &Change) -> Transform {
+        let world = change.apply(self.world);
+        let mut to = self.local;
+        let by = self
+            .into_parent
+            .transform_vec(world.translation - self.world.translation);
+        let place: DVec3 = to.translation.into();
+        to.translation = (place + by).into();
+        match change {
+            Change::Rotate { angle, .. } if *angle != 0.0 => {
+                to.rotation = narrow(self.parent_turn.inverse() * world.rotation);
+            }
+            Change::Scale { factors, .. } => {
+                let scale: DVec3 = to.scale.into();
+                to.scale = (scale * *factors).into();
+            }
+            Change::Move(_) | Change::Rotate { .. } => {}
+        }
+        to
+    }
+}
+
+fn wide(at: Transform) -> DTransform {
+    let turn = at.rotation;
+    let turn = DQuat::new(turn.w.into(), turn.x.into(), turn.y.into(), turn.z.into());
+    DTransform::new(at.translation.into(), turn.normalize(), at.scale.into())
+}
+
+fn narrow(turn: DQuat) -> Quat {
+    let turn = turn.normalize();
+    Quat::new(turn.w as f32, turn.x as f32, turn.y as f32, turn.z as f32)
+}

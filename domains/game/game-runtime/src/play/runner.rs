@@ -4,19 +4,21 @@
 //! Only torso, pauldrons and gauntlets take the live hero material.
 use super::{CamBasis, PlayableGame, RunnerMaterial, cross3, draw_quad, material, norm3};
 
-const SUIT: [f32; 3] = [0.16, 0.19, 0.26];
-const PLATE: [f32; 3] = [0.34, 0.39, 0.50];
+type Quad = [[f32; 3]; 4];
+
+pub(super) const SUIT: [f32; 3] = [0.16, 0.19, 0.26];
+pub(super) const PLATE: [f32; 3] = [0.34, 0.39, 0.50];
 const SHELL: [f32; 3] = [0.88, 0.92, 0.98];
 const PACK: [f32; 3] = [0.95, 0.52, 0.18];
 const ENERGY: [f32; 3] = [0.28, 0.96, 1.0];
-const BEACON: [f32; 3] = [1.0, 0.82, 0.30];
+pub(super) const BEACON: [f32; 3] = [1.0, 0.82, 0.30];
 
 /// Horizontal cross-section: centre, half width and half depth.
 #[derive(Clone, Copy)]
-struct Ring([f32; 3], f32, f32);
+pub(super) struct Ring(pub [f32; 3], pub f32, pub f32);
 
 #[derive(Clone, Copy)]
-enum Finish<'a> {
+pub(super) enum Finish<'a> {
     /// Sun-lit flat colour.
     Lit([f32; 3]),
     /// Sun-lit live material, one full UV square per facet.
@@ -25,42 +27,31 @@ enum Finish<'a> {
     Glow([f32; 3]),
 }
 
-struct Rig<'a> {
-    buf: &'a mut [u8],
-    depth: &'a mut [f32],
-    size: (usize, usize),
-    cam: &'a CamBasis,
-    sun: [f32; 3],
-    origin: [f32; 3],
-    /// Sine and cosine of the runner's yaw.
-    facing: (f32, f32),
+/// Places runner-space solids in the world and hands each outward face to `emit`.
+pub(super) struct Rig<F> {
+    pub origin: [f32; 3],
+    /// Sine and cosine of the yaw.
+    pub facing: (f32, f32),
+    pub emit: F,
 }
 
-impl Rig<'_> {
+impl<'a, F: FnMut(Quad, [f32; 3], Finish<'a>)> Rig<F> {
     fn world(&self, [x, y, f]: [f32; 3]) -> [f32; 3] {
         let (sy, cy) = self.facing;
         let [px, py, pz] = self.origin;
         [px + cy * x + sy * f, py + y, pz + sy * x - cy * f]
     }
 
-    fn face(&mut self, local: [[f32; 3]; 4], finish: Finish) {
+    fn face(&mut self, local: Quad, finish: Finish<'a>) {
         let p = local.map(|v| self.world(v));
         let across: [f32; 3] = std::array::from_fn(|k| p[2][k] - p[0][k]);
         let other: [f32; 3] = std::array::from_fn(|k| p[3][k] - p[1][k]);
         let normal = norm3(cross3(across, other), [0., 1., 0.]);
-        // A sun along the normal gives `draw_quad` full, unshaded colour.
-        let (color, sun, texture) = match finish {
-            Finish::Lit(color) => (color, self.sun, None),
-            Finish::Painted(texture) => (material::ARMOR, self.sun, Some(texture)),
-            Finish::Glow(color) => (color, normal, None),
-        };
-        draw_quad(
-            self.buf, self.depth, self.size, self.cam, p, normal, color, sun, texture,
-        );
+        (self.emit)(p, normal, finish);
     }
 
     /// Closed eight-sided solid between two cross-sections, corners chamfered.
-    fn solid(&mut self, low: Ring, high: Ring, finish: Finish) {
+    pub(super) fn solid(&mut self, low: Ring, high: Ring, finish: Finish<'a>) {
         // Counter-clockwise from above, starting on the back left.
         let section = |Ring([x, y, f], w, d): Ring| {
             let c = w.min(d) * 0.45;
@@ -98,6 +89,25 @@ impl PlayableGame {
         sun_dir: [f32; 3],
         armor: Option<&RunnerMaterial>,
     ) {
+        let mut depth = std::mem::take(&mut self.depth_buf);
+        self.runner_faces(armor, |p, normal, finish| {
+            // A sun along the normal gives `draw_quad` full, unshaded colour.
+            let (color, sun, texture) = match finish {
+                Finish::Lit(color) => (color, sun_dir, None),
+                Finish::Painted(texture) => (material::ARMOR, sun_dir, Some(texture)),
+                Finish::Glow(color) => (color, normal, None),
+            };
+            draw_quad(buf, &mut depth, (w, h), cam, p, normal, color, sun, texture);
+        });
+        self.depth_buf = depth;
+    }
+
+    /// The posed runner as world-space faces, for either renderer.
+    pub(super) fn runner_faces<'a>(
+        &self,
+        armor: Option<&'a RunnerMaterial>,
+        emit: impl FnMut(Quad, [f32; 3], Finish<'a>),
+    ) {
         let flash = self.invuln_timer > 0.0 && ((self.elapsed_secs * 18.0) as i32 % 2 == 0);
         let armor = match armor {
             _ if flash => Finish::Lit([1.0, 0.85, 0.35]),
@@ -105,13 +115,9 @@ impl PlayableGame {
             None => Finish::Lit(material::ARMOR),
         };
         let mut rig = Rig {
-            buf,
-            depth: &mut self.depth_buf,
-            size: (w, h),
-            cam,
-            sun: sun_dir,
             origin: self.player_pos,
             facing: self.player_yaw.sin_cos(),
+            emit,
         };
 
         // Gait fades out as the runner slows, so standing still is a neutral pose.

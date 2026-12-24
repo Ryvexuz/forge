@@ -395,6 +395,11 @@ impl Win32GameWindow {
         self.inner.as_ref().map_or(0, DesktopWindow::hwnd)
     }
 
+    /// The native window, unless the game runs headless.
+    pub(crate) const fn desktop(&self) -> Option<&DesktopWindow> {
+        self.inner.as_ref()
+    }
+
     pub fn is_open(&self) -> bool {
         !(self.closed
             || self

@@ -106,10 +106,10 @@ impl<'a> Canvas<'a> {
                 continue;
             }
             for px in pixels {
-                for (dst, src) in px.iter_mut().zip([col[2], col[1], col[0]]) {
+                // Opaque frames stay opaque. A transparent overlay ends up premultiplied.
+                for (dst, src) in px.iter_mut().zip([col[2], col[1], col[0], 255]) {
                     *dst = ((u16::from(src) * a + u16::from(*dst) * (255 - a)) / 255) as u8;
                 }
-                px[3] = 255;
             }
         }
     }

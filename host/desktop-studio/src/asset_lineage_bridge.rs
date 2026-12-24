@@ -1877,15 +1877,26 @@ fn is_link(meta: &fs::Metadata) -> bool {
     meta.file_type().is_symlink()
 }
 
-fn same_object(a: &fs::Metadata, b: &fs::Metadata) -> bool {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        a.dev() == b.dev() && a.ino() == b.ino()
+#[derive(Clone, Copy)]
+struct Owner {
+    id: foundation::file_id::FileId,
+    is_dir: bool,
+}
+
+impl Owner {
+    fn from_path(path: &Path, meta: &fs::Metadata) -> Result<Self, AssetLineageError> {
+        Ok(Self {
+            id: foundation::file_id::FileId::from_path(path).map_err(|e| io_err(path, e))?,
+            is_dir: meta.is_dir(),
+        })
     }
-    #[cfg(not(unix))]
-    {
-        matches!((a.created(), b.created()), (Ok(a), Ok(b)) if a == b)
+
+    fn from_file(path: &Path, file: &File) -> Result<Self, AssetLineageError> {
+        let meta = file.metadata().map_err(|e| io_err(path, e))?;
+        Ok(Self {
+            id: foundation::file_id::FileId::from_file(file).map_err(|e| io_err(path, e))?,
+            is_dir: meta.is_dir(),
+        })
     }
 }
 
@@ -1900,8 +1911,8 @@ struct ImportArtifact {
     source: PathBuf,
     target: PathBuf,
     expected: FileDigest,
-    owner: Option<fs::Metadata>,
-    stage: Option<(PathBuf, fs::Metadata)>,
+    owner: Option<Owner>,
+    stage: Option<(PathBuf, Owner)>,
 }
 
 fn plan_artifacts(
@@ -1929,7 +1940,7 @@ fn plan_artifacts(
                 // can stay in place, but never replace a different incumbent.
                 let actual = hash_regular_file(&target, expected.len)?;
                 verify_digest_equal(&art.relative_path, &expected, &actual)?;
-                Some(meta)
+                Some(Owner::from_path(&target, &meta)?)
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
             Err(e) => return Err(io_err(&target, e)),
@@ -1947,7 +1958,7 @@ fn plan_artifacts(
 
 struct CreatedPath {
     path: PathBuf,
-    owner: fs::Metadata,
+    owner: Owner,
     expected: Option<FileDigest>,
     temporary: bool,
 }
@@ -1961,10 +1972,11 @@ impl CreatedPath {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
             Err(e) => return Err(io_err(path, e)),
         };
-        if is_link(&now) || !same_object(&now, &self.owner) {
+        let now_id = foundation::file_id::FileId::from_path(path).map_err(|e| io_err(path, e))?;
+        if is_link(&now) || now_id != self.owner.id {
             return Err(changed_member(path));
         }
-        if self.owner.is_dir() {
+        if self.owner.is_dir {
             return fs::remove_dir(path).map_err(|e| io_err(path, e));
         }
         if let Some(expected) = &self.expected {
@@ -1976,14 +1988,15 @@ impl CreatedPath {
 
 fn verify_import_file(
     path: &Path,
-    owner: &fs::Metadata,
+    owner: &Owner,
     expected: &FileDigest,
 ) -> Result<(), AssetLineageError> {
     import_root(path.parent().expect("import parent"), "import parent")?;
     let actual = hash_regular_file(path, expected.len)?;
     verify_digest_equal(&path.display().to_string(), expected, &actual)?;
     let now = fs::symlink_metadata(path).map_err(|e| io_err(path, e))?;
-    if is_link(&now) || !now.is_file() || !same_object(owner, &now) {
+    let now_id = foundation::file_id::FileId::from_path(path).map_err(|e| io_err(path, e))?;
+    if is_link(&now) || !now.is_file() || owner.id != now_id {
         return Err(changed_member(path));
     }
     Ok(())
@@ -2006,10 +2019,11 @@ impl ImportGuard {
         }
         for path in missing.into_iter().rev() {
             fs::create_dir(path).map_err(|e| io_err(path, e))?;
-            let owner = fs::symlink_metadata(path).map_err(|e| io_err(path, e))?;
-            if is_link(&owner) || !owner.is_dir() {
+            let owner_meta = fs::symlink_metadata(path).map_err(|e| io_err(path, e))?;
+            if is_link(&owner_meta) || !owner_meta.is_dir() {
                 return Err(changed_member(path));
             }
+            let owner = Owner::from_path(path, &owner_meta)?;
             self.created.push(CreatedPath {
                 path: path.into(),
                 owner,
@@ -2026,16 +2040,16 @@ impl ImportGuard {
         path: &Path,
         expected: &FileDigest,
         temporary: bool,
-    ) -> Result<fs::Metadata, AssetLineageError> {
+    ) -> Result<Owner, AssetLineageError> {
         import_root(source.parent().expect("source parent"), "source parent")?;
         ensure_file_target_not_symlink(source)?;
         let mut reader = File::open(source).map_err(|e| io_err(source, e))?;
         import_root(path.parent().expect("import parent"), "import parent")?;
         let mut file = File::create_new(path).map_err(|e| io_err(path, e))?;
-        let owner = file.metadata().map_err(|e| io_err(path, e))?;
+        let owner = Owner::from_file(path, &file)?;
         self.created.push(CreatedPath {
             path: path.into(),
-            owner: owner.clone(),
+            owner,
             expected: None,
             temporary,
         });
@@ -2126,11 +2140,11 @@ fn publish_import(
                 Ok(()) => {
                     guard.created.push(CreatedPath {
                         path: target.clone(),
-                        owner: owner.clone(),
+                        owner: *owner,
                         expected: Some(file.expected.clone()),
                         temporary: false,
                     });
-                    owner.clone()
+                    *owner
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
                     return Err(io_err(target, e));

@@ -40,7 +40,8 @@ pub(super) fn get(project: &Path, hash: &str, len: usize) -> Result<Vec<u8>, Str
         .map_err(|e| format!("failed to read asset {hash} for {}: {e}", project.display()))
 }
 
-use super::storage::{is_link, same_object};
+use super::storage::is_link;
+use foundation::file_id::FileId;
 
 /// A checked folder held open for the whole operation.
 pub(crate) struct Folder {
@@ -58,6 +59,7 @@ impl Folder {
                 path.display()
             )));
         }
+        let seen_id = FileId::from_path(via)?;
         let mut options = File::options();
         options.read(true);
         #[cfg(windows)]
@@ -73,15 +75,11 @@ impl Folder {
             handle: options.open(via)?,
             path,
         };
-        if !same_object(&seen, &folder.handle.metadata()?) {
+        if seen_id != FileId::from_file(&folder.handle)? {
             return Err(folder.changed());
         }
         #[cfg(target_os = "linux")]
-        if !folder
-            .at(".")
-            .metadata()
-            .is_ok_and(|meta| same_object(&seen, &meta))
-        {
+        if !FileId::from_path(&folder.at(".")).is_ok_and(|id| id == seen_id) {
             return Err(io::Error::other("asset storage requires /proc"));
         }
         folder.check()?;
@@ -119,7 +117,7 @@ impl Folder {
         let now = self.path.symlink_metadata()?;
         if !now.is_dir()
             || is_link(&now)
-            || !same_object(&self.handle.metadata()?, &now)
+            || FileId::from_file(&self.handle)? != FileId::from_path(&self.path)?
             || self.path.canonicalize()? != self.path
         {
             return Err(self.changed());
@@ -214,8 +212,13 @@ impl Store {
     }
 
     fn still_staged(&self, stage: &str, file: &File) -> io::Result<bool> {
-        let now = self.assets.at(stage).symlink_metadata()?;
-        Ok(now.is_file() && !is_link(&now) && same_object(&file.metadata()?, &now))
+        let path = self.assets.at(stage);
+        let now = path.symlink_metadata()?;
+        Ok(
+            now.is_file()
+                && !is_link(&now)
+                && FileId::from_file(file)? == FileId::from_path(&path)?,
+        )
     }
 
     fn commit(&self, stage: &str, file: &mut File, hash: &str, bytes: &[u8]) -> io::Result<()> {
@@ -251,7 +254,8 @@ impl Store {
             }
             Ok(meta)
         };
-        let seen = regular()?;
+        let _ = regular()?;
+        let seen_id = FileId::from_path(&path)?;
         let mut options = File::options();
         options.read(true);
         #[cfg(windows)]
@@ -263,7 +267,8 @@ impl Store {
         }
         let file = options.open(&path)?;
         let held = file.metadata()?;
-        if !held.is_file() || is_link(&held) || !same_object(&seen, &held) {
+        let held_id = FileId::from_file(&file)?;
+        if !held.is_file() || is_link(&held) || seen_id != held_id {
             return Err(io::Error::other("asset changed while it was being opened"));
         }
         let expected = len as u64;
@@ -283,7 +288,10 @@ impl Store {
         }
         // The resolved name also refuses a case variant on Windows, which
         // would go missing when the project is moved to Linux.
-        if !same_object(&held, &regular()?) || path.canonicalize()? != self.assets.path.join(hash) {
+        let _ = regular()?;
+        if held_id != FileId::from_path(&path)?
+            || path.canonicalize()? != self.assets.path.join(hash)
+        {
             return Err(io::Error::other("asset changed while it was being read"));
         }
         Ok((file, bytes))
@@ -513,6 +521,43 @@ mod tests {
         fs::write(folder.join(FOLDER).join(hash.to_uppercase()), "abc").unwrap();
         assert!(put(&project, b"abc").is_err());
         assert!(get(&project, &hash, 3).is_err());
+        fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn replaced_stage_with_equal_creation_time_is_rejected() {
+        use std::os::windows::fs::FileTimesExt;
+        use std::time::{Duration, SystemTime};
+
+        let folder = scratch();
+        let store = Store::open(&folder.join("a.bsproject"), true).unwrap();
+        let stamp = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let times = fs::FileTimes::new()
+            .set_created(stamp)
+            .set_modified(stamp)
+            .set_accessed(stamp);
+
+        let hash = sha256_hex(b"abc");
+        let stage = "same-time-stage";
+        let path = store.assets.path.join(stage);
+        let mut file = File::create_new(&path).unwrap();
+        file.write_all(b"abc").unwrap();
+        file.set_times(times).unwrap();
+
+        fs::rename(&path, folder.join("moved-stage")).unwrap();
+        let mut replacement = File::create_new(&path).unwrap();
+        replacement.write_all(b"abc").unwrap();
+        replacement.set_times(times).unwrap();
+        drop(replacement);
+
+        assert!(!store.still_staged(stage, &file).unwrap());
+        let err = store.commit(stage, &mut file, &hash, b"abc").unwrap_err();
+        assert!(err.to_string().contains("staging file changed"), "{err}");
+        assert!(!store.assets.path.join(&hash).exists());
+        assert_eq!(fs::read(&path).unwrap(), b"abc");
+        drop(file);
+        drop(store);
         fs::remove_dir_all(folder).unwrap();
     }
 }

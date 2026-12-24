@@ -1,0 +1,13 @@
+[package]
+name = "viewport-tools"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+description = "Camera rays, object picking and move, rotate and scale handles for every 3D view."
+
+[dependencies]
+foundation = { path = "../../core/foundation" }
+
+[lints]
+workspace = true

@@ -256,6 +256,16 @@ mod imp {
         fn GetWindowLongPtrW(hwnd: Hwnd, index: i32) -> isize;
         fn LoadCursorW(instance: isize, cursor_name: usize) -> isize;
         fn IsIconic(hwnd: Hwnd) -> i32;
+        fn GetClientRect(hwnd: Hwnd, rect: *mut Rect) -> i32;
+        fn SetWindowPos(
+            hwnd: Hwnd,
+            insert_after: Hwnd,
+            x: i32,
+            y: i32,
+            w: i32,
+            h: i32,
+            flags: u32,
+        ) -> i32;
         fn GetKeyState(n_virt_key: i32) -> i16;
         fn GetAsyncKeyState(vk: i32) -> i16;
         fn GetFocus() -> Hwnd;
@@ -338,6 +348,12 @@ mod imp {
     const MK_MBUTTON: usize = 0x0010;
     const PM_REMOVE: u32 = 1;
     const GWLP_USERDATA: i32 = -21;
+    const GWL_STYLE: i32 = -16;
+    const SWP_NOSIZE: u32 = 0x0001;
+    const SWP_NOMOVE: u32 = 0x0002;
+    const SWP_NOZORDER: u32 = 0x0004;
+    const SWP_NOACTIVATE: u32 = 0x0010;
+    const SWP_FRAMECHANGED: u32 = 0x0020;
     const SW_SHOWNORMAL: i32 = 1;
     const SW_SHOWNOACTIVATE: i32 = 4;
     const SW_SHOWMINNOACTIVE: i32 = 7;
@@ -346,6 +362,8 @@ mod imp {
     const WS_CAPTION: u32 = 0x00C0_0000;
     const WS_SYSMENU: u32 = 0x0008_0000;
     const WS_MINIMIZEBOX: u32 = 0x0002_0000;
+    const WS_THICKFRAME: u32 = 0x0004_0000;
+    const WS_MAXIMIZEBOX: u32 = 0x0001_0000;
     const WS_EX_TOOLWINDOW: u32 = 0x0000_0080;
     const WS_EX_NOACTIVATE: u32 = 0x0800_0000;
 
@@ -795,6 +813,39 @@ mod imp {
             self.height
         }
 
+        /// Current client area in pixels, or `None` while the window is minimised. Swapchains
+        /// follow this rather than `width` and `height`, which stay at the opened size.
+        pub fn drawable_size(&self) -> Option<(u32, u32)> {
+            let mut rect = Rect::default();
+            // SAFETY: `self.hwnd` is a live window owned by this thread and `rect` is writable.
+            let ok =
+                unsafe { IsIconic(self.hwnd) == 0 && GetClientRect(self.hwnd, &mut rect) != 0 };
+            let (w, h) = (rect.right - rect.left, rect.bottom - rect.top);
+            (ok && w > 0 && h > 0).then_some((w as u32, h as u32))
+        }
+
+        /// Let the user resize and maximise a window opened at a fixed size. Only for hosts
+        /// whose renderer follows `drawable_size`. The larger frame keeps the outer size, so
+        /// the client area shrinks slightly until the host reads the new size.
+        pub fn allow_resize(&self) {
+            // SAFETY: `self.hwnd` is a live window owned by this thread. The style change adds
+            // frame bits only and SWP_FRAMECHANGED makes the system recompute the client area.
+            unsafe {
+                let style = GetWindowLongPtrW(self.hwnd, GWL_STYLE);
+                let resizable = (WS_THICKFRAME | WS_MAXIMIZEBOX) as isize;
+                SetWindowLongPtrW(self.hwnd, GWL_STYLE, style | resizable);
+                SetWindowPos(
+                    self.hwnd,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOSIZE | SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                );
+            }
+        }
+
         /// Opt in to contact events instead of pen-promoted mouse messages.
         pub fn enable_direct_pen(&self) {
             self.state.direct_pen.set(true);
@@ -1061,6 +1112,12 @@ mod imp {
         pub fn height(&self) -> usize {
             0
         }
+
+        pub fn drawable_size(&self) -> Option<(u32, u32)> {
+            None
+        }
+
+        pub fn allow_resize(&self) {}
 
         pub fn enable_direct_pen(&self) {}
 
