@@ -23,6 +23,24 @@ pub(crate) struct Character {
     pub(crate) state: CharacterState,
 }
 
+impl Character {
+    /// Forgets what it stood on, if that was `ground`.
+    pub(crate) fn lose_ground(&mut self, ground: Id) {
+        if self.state.ground == Some(ground) {
+            self.state.ground = None;
+        }
+    }
+
+    /// Starts over after being moved: nothing underfoot and no fall under way.
+    pub(crate) fn land_afresh(&mut self) {
+        self.rise = 0.0;
+        self.jump = None;
+        self.state.grounded = false;
+        self.state.ground = None;
+        self.state.velocity = Vec3::ZERO;
+    }
+}
+
 impl World {
     /// Adds a character standing at `position`.
     pub fn add_character(

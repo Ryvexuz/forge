@@ -228,6 +228,9 @@ impl World {
         self.rapier.remove_body(entity.body);
         self.owners.remove(&entity.collider);
         self.characters.remove(&id);
+        for character in self.characters.values_mut() {
+            character.lose_ground(id);
+        }
         self.vehicles.remove(&id);
         self.joints.retain(|_, j| j.a != id && j.b != id);
         let removed = &mut self.removed;
@@ -345,6 +348,9 @@ impl World {
         self.wake_neighbours(collider);
         if let Some(body) = self.rapier.bodies.get_mut(body) {
             body.set_position(pose(position, turn), true);
+        }
+        if let Some(character) = self.characters.get_mut(&id) {
+            character.land_afresh();
         }
         self.refresh(collider);
         Ok(())

@@ -1,0 +1,740 @@
+//! Each test compares the simulation with an answer worked out by hand.
+
+use foundation::quat::Quat;
+use foundation::vec::Vec3;
+use game_physics::*;
+
+const DT: f32 = 1.0 / 60.0;
+const G: f32 = 9.81;
+
+fn v(x: f32, y: f32, z: f32) -> Vec3 {
+    Vec3::new(x, y, z)
+}
+
+fn world() -> World {
+    World::new(Config::default()).unwrap()
+}
+
+fn cube(size: Vec3) -> Shape {
+    Shape::Box(size)
+}
+
+fn ball(radius: f32) -> Shape {
+    Shape::Sphere { radius }
+}
+
+fn dynamic(shape: Shape, mass: f32, at: Vec3) -> BodySpec {
+    BodySpec::new(shape, BodyType::Dynamic { mass }, at)
+}
+
+fn fixed(shape: Shape, at: Vec3) -> BodySpec {
+    BodySpec::new(shape, BodyType::Static, at)
+}
+
+/// A flat floor with its top at y = 0.
+fn floor(w: &mut World, id: Id) {
+    let spec = fixed(cube(v(400.0, 2.0, 400.0)), v(0.0, -1.0, 0.0));
+    w.add(id, &spec).unwrap();
+}
+
+fn run(w: &mut World, seconds: f32) {
+    for _ in 0..(seconds / DT).round() as usize {
+        w.step(DT).unwrap();
+    }
+}
+
+fn at(w: &World, id: Id) -> Vec3 {
+    w.body(id).unwrap().transform.translation
+}
+
+fn speed(a: Vec3) -> f32 {
+    (a.x * a.x + a.y * a.y + a.z * a.z).sqrt()
+}
+
+#[track_caller]
+fn close(actual: f32, expected: f32, tolerance: f32) {
+    assert!(
+        (actual - expected).abs() <= tolerance,
+        "{actual} is not within {tolerance} of {expected}"
+    );
+}
+
+/// Distance a box of friction 0.5 slides in 3 s down a slab tilted `degrees`.
+fn slide(degrees: f32) -> f32 {
+    let mut w = world();
+    let angle = degrees.to_radians();
+    let turn = Quat::from_axis_angle(v(1.0, 0.0, 0.0), angle);
+    let mut slab = fixed(cube(v(4.0, 1.0, 100.0)), Vec3::ZERO);
+    slab.transform.rotation = turn;
+    w.add(1, &slab).unwrap();
+    let up = turn.rotate_vec(v(0.0, 0.75, 0.0));
+    let mut block = dynamic(cube(v(0.5, 0.5, 0.5)), 1.0, up);
+    block.transform.rotation = turn;
+    block.can_sleep = false;
+    w.add(2, &block).unwrap();
+    run(&mut w, 3.0);
+    let end = at(&w, 2);
+    speed(v(end.x - up.x, end.y - up.y, end.z - up.z))
+}
+
+#[test]
+fn a_box_starts_sliding_where_the_slope_beats_friction() {
+    // It holds while tan(angle) < 0.5, which is up to 26.6 degrees.
+    assert!(slide(25.0) < 0.02, "moved {}", slide(25.0));
+    let angle = 32f32.to_radians();
+    let expected = 0.5 * G * (angle.sin() - 0.5 * angle.cos()) * 9.0;
+    close(slide(32.0), expected, expected * 0.03);
+}
+
+#[test]
+fn a_sliding_box_stops_after_the_friction_distance() {
+    let mut w = world();
+    floor(&mut w, 1);
+    let mut block = dynamic(cube(v(1.0, 0.5, 1.0)), 3.0, v(0.0, 0.25, 0.0));
+    block.velocity = v(10.0, 0.0, 0.0);
+    w.add(2, &block).unwrap();
+    run(&mut w, 4.0);
+    // v² / (2 µ g)
+    let expected = 100.0 / (2.0 * 0.5 * G);
+    close(at(&w, 2).x, expected, expected * 0.02);
+}
+
+#[test]
+fn a_pendulum_swings_with_its_period() {
+    let mut w = world();
+    let (length, radius, amplitude) = (2.0f32, 0.1f32, 0.1f32);
+    w.add(1, &fixed(ball(0.05), v(0.0, 5.0, 0.0))).unwrap();
+    let start = v(
+        length * amplitude.sin(),
+        5.0 - length * amplitude.cos(),
+        0.0,
+    );
+    let mut bob = dynamic(ball(radius), 1.0, start);
+    bob.can_sleep = false;
+    w.add(2, &bob).unwrap();
+    let anchor = v(0.0, 5.0, 0.0);
+    w.add_joint(1, 2, &JointSpec::Ball { anchor }).unwrap();
+
+    let mut crossings = Vec::new();
+    let mut last = at(&w, 2).x;
+    for step in 1..=1200 {
+        w.step(DT).unwrap();
+        let x = at(&w, 2).x;
+        if x.signum() != last.signum() {
+            let fraction = last / (last - x);
+            crossings.push((step as f32 - 1.0 + fraction) * DT);
+        }
+        last = x;
+    }
+    assert!(crossings.len() >= 6, "{crossings:?}");
+    let halves = (crossings.len() - 1) as f32;
+    let period = 2.0 * (crossings[crossings.len() - 1] - crossings[0]) / halves;
+    // A solid bob has its own inertia, and a finite swing lengthens the period.
+    let effective = (length * length + 0.4 * radius * radius) / (G * length);
+    let expected = std::f32::consts::TAU * effective.sqrt() * (1.0 + amplitude * amplitude / 16.0);
+    close(period, expected, expected * 0.01);
+}
+
+/// Velocities after a 2 kg ball at 3 m/s strikes a resting 1 kg ball.
+fn collide(bounce: f32) -> (f32, f32) {
+    let mut w = World::new(Config {
+        gravity: Vec3::ZERO,
+        ..Config::default()
+    })
+    .unwrap();
+    for (id, mass, x, speed) in [(1, 2.0, -1.0, 3.0), (2, 1.0, 1.0, 0.0)] {
+        let mut spec = dynamic(ball(0.5), mass, v(x, 0.0, 0.0));
+        spec.velocity = v(speed, 0.0, 0.0);
+        spec.bounce = bounce;
+        spec.friction = 0.0;
+        w.add(id, &spec).unwrap();
+    }
+    run(&mut w, 1.5);
+    (w.velocity(1).unwrap().x, w.velocity(2).unwrap().x)
+}
+
+#[test]
+fn elastic_and_inelastic_collisions_keep_momentum() {
+    let (a, b) = collide(1.0);
+    close(a, 1.0, 0.03);
+    close(b, 4.0, 0.12);
+    let (a, b) = collide(0.0);
+    close(a, 2.0, 0.06);
+    close(b, 2.0, 0.06);
+}
+
+fn car(w: &mut World) {
+    let chassis = dynamic(cube(v(1.8, 0.6, 4.0)), 1200.0, v(0.0, 0.9, 0.0));
+    w.add(10, &chassis).unwrap();
+    let wheel = |x, z, steered, driven| WheelSpec {
+        attach: v(x, -0.1, z),
+        radius: 0.35,
+        rest_length: 0.3,
+        travel: 0.2,
+        stiffness: 60.0,
+        damping: 10.0,
+        steered,
+        driven,
+        braked: true,
+    };
+    let spec = VehicleSpec {
+        wheels: vec![
+            wheel(0.85, 1.35, true, false),
+            wheel(-0.85, 1.35, true, false),
+            wheel(0.85, -1.35, false, true),
+            wheel(-0.85, -1.35, false, true),
+        ],
+        drive_force: 6000.0,
+        top_speed: 40.0,
+        brake_force: 9000.0,
+        max_steer: 0.3,
+        grip: 1.2,
+        drag: 1.0,
+    };
+    w.add_vehicle(10, &spec).unwrap();
+}
+
+#[test]
+fn a_vehicle_reaches_its_steady_speed_and_brakes() {
+    let mut w = world();
+    // Long enough for 45 s near 30 m/s.
+    let road = fixed(cube(v(20.0, 2.0, 4000.0)), v(0.0, -1.0, 1900.0));
+    w.add(1, &road).unwrap();
+    car(&mut w);
+    let pedal = VehicleInput {
+        throttle: 1.0,
+        ..VehicleInput::default()
+    };
+    w.drive(10, pedal).unwrap();
+    run(&mut w, 45.0);
+    // Drive F (1 - v / top) balances drag c v².
+    let (force, top, drag) = (6000.0f32, 40.0f32, 1.0f32);
+    let slope = force / top;
+    let expected = (-slope + (slope * slope + 4.0 * drag * force).sqrt()) / (2.0 * drag);
+    let state = w.vehicle(10).unwrap();
+    close(state.speed, expected, expected * 0.03);
+    assert!(state.wheels.iter().all(|wheel| wheel.on_ground));
+
+    let brake = VehicleInput {
+        brake: 1.0,
+        ..VehicleInput::default()
+    };
+    w.drive(10, brake).unwrap();
+    run(&mut w, 10.0);
+    close(w.vehicle(10).unwrap().speed, 0.0, 0.2);
+}
+
+#[test]
+fn a_vehicle_turns_on_its_steering_radius_to_the_right() {
+    let mut w = world();
+    floor(&mut w, 1);
+    car(&mut w);
+    let input = VehicleInput {
+        throttle: 0.12,
+        steer: 1.0,
+        brake: 0.0,
+    };
+    w.drive(10, input).unwrap();
+    run(&mut w, 8.0);
+    let speed = w.vehicle(10).unwrap().speed;
+    assert!(speed > 0.5 && speed < 8.0, "{speed}");
+    // Turning right while facing +z turns towards -x: negative about +y.
+    let yaw_rate = w.body(10).unwrap().angular_velocity.y;
+    assert!(yaw_rate < 0.0, "{yaw_rate}");
+    // Rear wheels follow wheelbase / tan(steer); the centre is half a
+    // wheelbase ahead of them.
+    let rear = 2.7 / 0.3f32.tan();
+    let expected = (rear * rear + 1.35 * 1.35).sqrt();
+    close(speed / -yaw_rate, expected, expected * 0.08);
+}
+
+fn walker(w: &mut World, max_slope: f32) {
+    let spec = CharacterSpec {
+        max_slope: max_slope.to_radians(),
+        ..CharacterSpec::default()
+    };
+    w.add_character(5, &spec, v(0.0, 0.95, 0.0)).unwrap();
+}
+
+/// Where a character walking +z at 2 m/s ends up after meeting a ramp.
+fn climb(degrees: f32) -> Vec3 {
+    let mut w = world();
+    floor(&mut w, 1);
+    let angle = degrees.to_radians();
+    let turn = Quat::from_axis_angle(v(1.0, 0.0, 0.0), -angle);
+    // A slab whose top face rises from the floor at z = 2.
+    let along = turn.rotate_vec(v(0.0, 0.0, 4.0));
+    let down = turn.rotate_vec(v(0.0, -0.25, 0.0));
+    let mut ramp = fixed(
+        cube(v(3.0, 0.5, 8.0)),
+        v(0.0, along.y + down.y, 2.0 + along.z + down.z),
+    );
+    ramp.transform.rotation = turn;
+    w.add(2, &ramp).unwrap();
+    walker(&mut w, 45.0);
+    w.walk(5, v(0.0, 0.0, 2.0)).unwrap();
+    run(&mut w, 4.0);
+    w.character(5).unwrap().position
+}
+
+#[test]
+fn a_character_climbs_only_slopes_within_its_limit() {
+    let gentle = climb(35.0);
+    assert!(gentle.y > 3.0, "{gentle:?}");
+    let steep = climb(60.0);
+    assert!(steep.y < 1.4, "{steep:?}");
+}
+
+/// Where a character walking into a ledge of this height ends up.
+fn mount(height: f32) -> Vec3 {
+    let mut w = world();
+    floor(&mut w, 1);
+    let ledge = fixed(cube(v(6.0, height, 6.0)), v(0.0, height / 2.0, 5.0));
+    w.add(2, &ledge).unwrap();
+    walker(&mut w, 50.0);
+    w.walk(5, v(0.0, 0.0, 2.0)).unwrap();
+    run(&mut w, 2.5);
+    w.character(5).unwrap().position
+}
+
+#[test]
+fn a_character_steps_onto_low_ledges_only() {
+    let low = mount(0.3);
+    assert!(low.z > 3.0, "{low:?}");
+    close(low.y, 1.2, 0.05);
+    let high = mount(0.6);
+    assert!(high.z < 2.0, "{high:?}");
+    close(high.y, 0.9, 0.05);
+}
+
+#[test]
+fn a_character_rides_a_moving_platform() {
+    let mut w = world();
+    let platform = BodySpec::new(
+        cube(v(6.0, 0.5, 6.0)),
+        BodyType::Kinematic,
+        v(0.0, 2.0, 0.0),
+    );
+    w.add(2, &platform).unwrap();
+    w.add_character(5, &CharacterSpec::default(), v(0.0, 3.16, 0.0))
+        .unwrap();
+    run(&mut w, 0.5);
+    for step in 1..=240 {
+        let to = v(2.0 * step as f32 * DT, 2.0, 0.0);
+        w.set_transform(2, to, Quat::IDENTITY).unwrap();
+        w.step(DT).unwrap();
+    }
+    let state = w.character(5).unwrap();
+    assert_eq!(state.ground, Some(2));
+    close(state.position.x - at(&w, 2).x, 0.0, 0.1);
+    close(at(&w, 2).x, 8.0, 0.01);
+}
+
+#[test]
+fn a_teleported_character_leaves_its_platform_behind() {
+    let mut w = world();
+    let mut platform = BodySpec::new(
+        cube(v(6.0, 0.5, 6.0)),
+        BodyType::Kinematic,
+        v(0.0, 2.0, 0.0),
+    );
+    platform.velocity = v(3.0, 0.0, 0.0);
+    w.add(2, &platform).unwrap();
+    w.add_character(5, &CharacterSpec::default(), v(0.0, 3.16, 0.0))
+        .unwrap();
+    run(&mut w, 0.5);
+    assert_eq!(w.character(5).unwrap().ground, Some(2));
+    w.teleport(5, v(20.0, 30.0, 0.0), Quat::IDENTITY).unwrap();
+    w.step(DT).unwrap();
+    let state = w.character(5).unwrap();
+    assert_eq!(state.ground, None);
+    close(state.position.x, 20.0, 1e-4);
+}
+
+#[test]
+fn a_character_pushes_a_box() {
+    let mut w = world();
+    floor(&mut w, 1);
+    let crate_ = dynamic(cube(v(0.8, 0.8, 0.8)), 10.0, v(0.0, 0.4, 1.5));
+    w.add(2, &crate_).unwrap();
+    walker(&mut w, 50.0);
+    w.walk(5, v(0.0, 0.0, 2.0)).unwrap();
+    run(&mut w, 3.0);
+    let pushed = at(&w, 2).z;
+    let walker = w.character(5).unwrap().position.z;
+    assert!(pushed > 2.5, "{pushed}");
+    assert!(walker < pushed - 0.6, "{walker} {pushed}");
+}
+
+#[test]
+fn a_character_jumps_to_the_height_its_speed_gives() {
+    let mut w = world();
+    floor(&mut w, 1);
+    walker(&mut w, 50.0);
+    run(&mut w, 0.5);
+    let start = w.character(5).unwrap().position.y;
+    w.jump(5, 4.0).unwrap();
+    let mut top = start;
+    for _ in 0..120 {
+        w.step(DT).unwrap();
+        top = top.max(w.character(5).unwrap().position.y);
+    }
+    // v² / 2g, less at most one step of travel.
+    close(top - start, 16.0 / (2.0 * G), 0.07);
+    assert!(w.character(5).unwrap().grounded);
+}
+
+#[test]
+fn a_sensor_reports_entry_and_exit_and_blocks_nothing() {
+    let mut w = world();
+    let zone = BodySpec::new(cube(v(2.0, 1.0, 2.0)), BodyType::Sensor, v(0.0, 2.0, 0.0));
+    w.add(9, &zone).unwrap();
+    w.add(3, &dynamic(ball(0.2), 1.0, v(0.0, 5.0, 0.0)))
+        .unwrap();
+    let mut seen = Vec::new();
+    for _ in 0..120 {
+        w.step(DT).unwrap();
+        seen.extend_from_slice(w.events());
+    }
+    assert_eq!(seen.len(), 2, "{seen:?}");
+    assert!(matches!(
+        seen[0],
+        ContactEvent::Begin {
+            a: 9,
+            b: 3,
+            sensor: true,
+            ..
+        }
+    ));
+    assert_eq!(
+        seen[1],
+        ContactEvent::End {
+            a: 9,
+            b: 3,
+            sensor: true
+        }
+    );
+    let fall = 0.5 * G * 4.0;
+    close(5.0 - at(&w, 3).y, fall, fall * 0.01);
+}
+
+#[test]
+fn a_sensor_notices_a_character() {
+    let mut w = world();
+    floor(&mut w, 1);
+    let zone = BodySpec::new(cube(v(2.0, 2.0, 1.0)), BodyType::Sensor, v(0.0, 1.0, 2.0));
+    w.add(9, &zone).unwrap();
+    walker(&mut w, 50.0);
+    w.walk(5, v(0.0, 0.0, 2.0)).unwrap();
+    let mut seen = Vec::new();
+    for _ in 0..180 {
+        w.step(DT).unwrap();
+        seen.extend(w.events().iter().filter(|e| e.pair() == (9, 5)).copied());
+    }
+    assert!(
+        matches!(
+            seen[..],
+            [ContactEvent::Begin { .. }, ContactEvent::End { .. }]
+        ),
+        "{seen:?}"
+    );
+}
+
+#[test]
+fn a_contact_reports_its_normal_and_impulse() {
+    let mut w = world();
+    floor(&mut w, 1);
+    let mut drop = dynamic(ball(0.25), 2.0, v(0.0, 1.25, 0.0));
+    drop.can_sleep = false;
+    w.add(2, &drop).unwrap();
+    for _ in 0..60 {
+        w.step(DT).unwrap();
+        if let Some(ContactEvent::Begin {
+            a,
+            b,
+            normal,
+            impulse,
+            point,
+            ..
+        }) = w.events().first().copied()
+        {
+            assert_eq!((a, b), (1, 2));
+            assert!(normal.y > 0.99, "{normal:?}");
+            close(point.y, 0.0, 0.1);
+            // Stopping 2 kg that fell one metre.
+            let expected = 2.0 * (2.0 * G * 1.0).sqrt();
+            close(impulse, expected, expected * 0.15);
+            return;
+        }
+    }
+    panic!("the ball never touched the floor");
+}
+
+#[test]
+fn removing_a_body_ends_its_contacts_and_wakes_what_rested_on_it() {
+    let mut w = world();
+    floor(&mut w, 1);
+    let shelf = fixed(cube(v(2.0, 0.2, 2.0)), v(0.0, 1.0, 0.0));
+    w.add(2, &shelf).unwrap();
+    w.add(3, &dynamic(cube(v(0.5, 0.5, 0.5)), 1.0, v(0.0, 1.35, 0.0)))
+        .unwrap();
+    run(&mut w, 4.0);
+    assert!(w.body(3).unwrap().sleeping);
+    w.remove(2).unwrap();
+    w.step(DT).unwrap();
+    assert!(w.events().contains(&ContactEvent::End {
+        a: 2,
+        b: 3,
+        sensor: false
+    }));
+    run(&mut w, 2.0);
+    close(at(&w, 3).y, 0.25, 0.01);
+}
+
+#[test]
+fn layers_that_do_not_collide_pass_through() {
+    let mut layers = LayerMatrix::default();
+    layers.set(Layer(1), Layer(3), false);
+    let mut w = World::new(Config {
+        layers,
+        ..Config::default()
+    })
+    .unwrap();
+    let mut ground = fixed(cube(v(20.0, 1.0, 20.0)), v(0.0, -0.5, 0.0));
+    ground.layer = Layer(1);
+    w.add(1, &ground).unwrap();
+    for (id, x, layer) in [(2, -2.0, Layer(3)), (3, 2.0, Layer(0))] {
+        let mut spec = dynamic(cube(v(1.0, 1.0, 1.0)), 1.0, v(x, 2.0, 0.0));
+        spec.layer = layer;
+        w.add(id, &spec).unwrap();
+    }
+    run(&mut w, 2.0);
+    assert!(at(&w, 2).y < -5.0);
+    close(at(&w, 3).y, 0.5, 0.01);
+}
+
+#[test]
+fn a_compound_table_rests_on_a_triangle_mesh() {
+    let mut w = world();
+    let ground = Shape::TriMesh {
+        vertices: vec![
+            v(-5.0, 0.0, -5.0),
+            v(5.0, 0.0, -5.0),
+            v(5.0, 0.0, 5.0),
+            v(-5.0, 0.0, 5.0),
+        ],
+        indices: vec![[0, 2, 1], [0, 3, 2]],
+    };
+    w.add(1, &fixed(ground, Vec3::ZERO)).unwrap();
+    let leg = cube(v(0.2, 0.5, 0.2));
+    let table = Shape::Compound(vec![
+        (Vec3::ZERO, Quat::IDENTITY, cube(v(2.0, 0.5, 1.0))),
+        (v(-0.75, -0.5, 0.0), Quat::IDENTITY, leg.clone()),
+        (v(0.75, -0.5, 0.0), Quat::IDENTITY, leg),
+    ]);
+    w.add(2, &dynamic(table, 5.0, v(0.0, 1.0, 0.0))).unwrap();
+    run(&mut w, 3.0);
+    close(at(&w, 2).y, 0.75, 0.015);
+    assert!(speed(w.velocity(2).unwrap()) < 0.01);
+}
+
+#[test]
+fn scale_and_offset_place_the_shape_in_entity_space() {
+    let mut w = world();
+    floor(&mut w, 1);
+    let mut spec = dynamic(cube(v(1.0, 1.0, 1.0)), 1.0, v(0.0, 3.0, 0.0));
+    spec.transform.scale = v(1.0, 2.0, 1.0);
+    spec.offset = v(0.0, 0.5, 0.0);
+    w.add(2, &spec).unwrap();
+    run(&mut w, 3.0);
+    // The box is 2 tall with its centre 1 above the entity, so the entity
+    // rests on the floor.
+    close(at(&w, 2).y, 0.0, 0.01);
+    assert_eq!(w.body(2).unwrap().transform.scale, v(1.0, 2.0, 1.0));
+}
+
+#[test]
+fn a_resting_body_sleeps_until_struck() {
+    let mut w = world();
+    floor(&mut w, 1);
+    w.add(2, &dynamic(cube(v(1.0, 1.0, 1.0)), 2.0, v(0.0, 0.5, 0.0)))
+        .unwrap();
+    run(&mut w, 5.0);
+    assert!(w.body(2).unwrap().sleeping);
+    let mut shot = dynamic(ball(0.2), 5.0, v(-3.0, 0.5, 0.0));
+    shot.velocity = v(15.0, 0.0, 0.0);
+    w.add(3, &shot).unwrap();
+    run(&mut w, 1.0);
+    assert!(at(&w, 2).x > 0.1, "{:?}", at(&w, 2));
+}
+
+#[test]
+fn casts_and_overlaps_find_what_is_there() {
+    let mut w = world();
+    w.add(4, &fixed(cube(v(1.0, 4.0, 4.0)), v(5.0, 0.0, 0.0)))
+        .unwrap();
+    let all = QueryFilter::default();
+    let x = v(1.0, 0.0, 0.0);
+    let hit = w.raycast(Vec3::ZERO, x, 100.0, &all).unwrap();
+    assert_eq!(hit.id, 4);
+    close(hit.distance, 4.5, 1e-4);
+    assert!(hit.normal.x < -0.999);
+    assert!(
+        w.raycast(Vec3::ZERO, v(-1.0, 0.0, 0.0), 100.0, &all)
+            .is_none()
+    );
+    let ignoring = QueryFilter {
+        ignore: &[4],
+        ..QueryFilter::default()
+    };
+    assert!(w.raycast(Vec3::ZERO, x, 100.0, &ignoring).is_none());
+
+    let probe = ball(0.5);
+    let swept = w
+        .shape_cast(&probe, Vec3::ZERO, Quat::IDENTITY, x, 100.0, &all)
+        .unwrap()
+        .unwrap();
+    close(swept.distance, 4.0, 1e-3);
+    close(swept.point.x, 4.5, 1e-3);
+    let found = |from| {
+        w.overlap(&probe, v(from, 0.0, 0.0), Quat::IDENTITY, &all)
+            .unwrap()
+    };
+    assert_eq!(found(4.2), [4]);
+    assert!(found(3.0).is_empty());
+}
+
+#[test]
+fn a_ragdoll_knee_bends_within_its_limits_and_stays_joined() {
+    let mut w = World::new(Config {
+        gravity: Vec3::ZERO,
+        ..Config::default()
+    })
+    .unwrap();
+    let bone = || Shape::Capsule {
+        radius: 0.08,
+        height: 0.46,
+    };
+    let ragdoll = RagdollSpec {
+        bones: vec![
+            (1, dynamic(bone(), 8.0, v(0.0, 2.0, 0.0))),
+            (2, dynamic(bone(), 4.0, v(0.0, 1.5, 0.0))),
+        ],
+        joints: vec![(
+            1,
+            2,
+            JointSpec::Hinge {
+                anchor: v(0.0, 1.75, 0.0),
+                axis: v(1.0, 0.0, 0.0),
+                limits: Some([0.0, 2.0]),
+            },
+        )],
+    };
+    assert_eq!(w.add_ragdoll(&ragdoll).unwrap().len(), 1);
+    w.set_velocity(2, v(0.0, 0.0, 8.0)).unwrap();
+    for _ in 0..180 {
+        w.step(DT).unwrap();
+        let a = w.body(1).unwrap().transform;
+        let b = w.body(2).unwrap().transform;
+        let [x, _, _, qw] = (a.rotation.conjugate() * b.rotation).to_xyzw();
+        let angle = 2.0 * (x * qw.signum()).atan2(qw.abs());
+        assert!((-0.1..=2.1).contains(&angle), "{angle}");
+        // Where each bone thinks the knee is.
+        let end = |t: &foundation::transform::Transform, y| {
+            let r = t.rotation.rotate_vec(v(0.0, y, 0.0));
+            v(
+                t.translation.x + r.x,
+                t.translation.y + r.y,
+                t.translation.z + r.z,
+            )
+        };
+        let (p, q) = (end(&a, -0.25), end(&b, 0.25));
+        assert!(speed(v(p.x - q.x, p.y - q.y, p.z - q.z)) < 0.05);
+    }
+}
+
+#[test]
+fn a_refused_ragdoll_leaves_nothing_behind() {
+    let mut w = world();
+    let ragdoll = RagdollSpec {
+        bones: vec![(1, dynamic(ball(0.1), 1.0, Vec3::ZERO))],
+        joints: vec![(1, 7, JointSpec::Ball { anchor: Vec3::ZERO })],
+    };
+    assert!(w.add_ragdoll(&ragdoll).is_err());
+    assert_eq!(w.ids().count(), 0);
+}
+
+#[test]
+fn bad_input_is_refused() {
+    let mut w = world();
+    let good = dynamic(ball(1.0), 1.0, Vec3::ZERO);
+    w.add(1, &good).unwrap();
+    assert_eq!(w.add(1, &good), Err(Error::Exists(1)));
+    assert_eq!(
+        w.add(2, &dynamic(ball(0.0), 1.0, Vec3::ZERO)),
+        Err(Error::Invalid("shape size"))
+    );
+    assert_eq!(
+        w.add(2, &dynamic(ball(1.0), f32::NAN, Vec3::ZERO)),
+        Err(Error::Invalid("mass"))
+    );
+    assert_eq!(w.remove(2), Err(Error::Unknown(2)));
+    assert!(w.step(0.0).is_err());
+    assert!(!w.contains(2));
+}
+
+/// Boxes, balls, ropes, a vehicle and a character all interacting.
+fn busy(threads: usize) -> u64 {
+    let mut w = World::new(Config {
+        threads,
+        ..Config::default()
+    })
+    .unwrap();
+    floor(&mut w, 1);
+    car(&mut w);
+    for i in 0..216u64 {
+        let (x, y, z) = (i % 6, i / 36, i / 6 % 6);
+        let place = v(x as f32 * 0.55 - 6.0, 0.4 + y as f32 * 0.6, z as f32 * 0.55);
+        let shape = if i % 3 == 0 {
+            ball(0.25)
+        } else {
+            cube(v(0.5, 0.5, 0.5))
+        };
+        w.add(100 + i, &dynamic(shape, 1.0, place)).unwrap();
+    }
+    for i in 0..20u64 {
+        let (a, b) = (100 + 180 + i, 100 + 181 + i);
+        let rope = JointSpec::Rope {
+            anchor_a: at(&w, a),
+            anchor_b: at(&w, b),
+            length: 1.0,
+        };
+        w.add_joint(a, b, &rope).unwrap();
+    }
+    walker(&mut w, 50.0);
+    w.walk(5, v(-1.5, 0.0, 0.5)).unwrap();
+    let input = VehicleInput {
+        throttle: 0.6,
+        steer: -0.4,
+        brake: 0.0,
+    };
+    w.drive(10, input).unwrap();
+    run(&mut w, 5.0);
+    w.state_hash()
+}
+
+#[test]
+fn the_same_calls_give_the_same_state_on_any_thread_count() {
+    let first = busy(1);
+    for threads in [1, 2, 4, 6] {
+        assert_eq!(busy(threads), first, "{threads} threads");
+    }
+}
+
+/// CI runs this on Linux and Windows against the same recorded value.
+#[cfg(feature = "cross-platform-determinism")]
+#[test]
+fn the_state_matches_the_recorded_cross_platform_value() {
+    let recorded = include_str!("fixtures/cross_platform.hash").trim();
+    assert_eq!(format!("{:016x}", busy(4)), recorded);
+}
