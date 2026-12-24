@@ -1,7 +1,7 @@
 //! Runs the `devicecheck` example as a user would. Headless SDL drivers make
 //! the live `inspect` and `latency` cases deterministic; the real default
 //! driver is exercised only when a PipeWire session exists.
-#![cfg(target_os = "linux")]
+#![cfg(any(target_os = "linux", target_os = "windows"))]
 
 use std::fs;
 use std::path::{Path, PathBuf};

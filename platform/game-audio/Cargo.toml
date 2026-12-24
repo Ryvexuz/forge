@@ -1,0 +1,13 @@
+[package]
+name = "game-audio"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+description = "Real-time lock-free 3D game audio mixer, asset decoder, disk streamer, buses, and effects."
+
+[dependencies]
+audio-device = { path = "../audio-device" }
+mediaio = { path = "../mediaio" }
+
+[lints]
+workspace = true

@@ -1,6 +1,7 @@
 //! SDL owns the device thread and any sample rate conversion. The producer
 //! publishes whole interleaved frames, and the callback never waits for data.
 mod capture;
+mod loader;
 
 pub use capture::Capture;
 
@@ -9,11 +10,11 @@ use crate::config::{AudioDeviceConfig, parse_config_str};
 use crate::evidence::PlaybackEvidence;
 use crate::ring::{SpscConsumer, SpscProducer, SpscRing, StreamLifecycle};
 use foundation::dynlib::DynLib;
+use loader::{SDL_INIT_LOCK, load_sdl3};
 use std::ffi::{CStr, c_char, c_int, c_void};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
-use window_input::{SDL_INIT_LOCK, load_sdl3};
 
 const INIT_AUDIO: u32 = 0x10;
 const DEFAULT_PLAYBACK: u32 = 0xffff_ffff;
@@ -243,8 +244,8 @@ unsafe extern "C" fn feed(data: *mut c_void, stream: Stream, additional: c_int, 
     counts.callbacks.fetch_add(1, Ordering::Release);
 }
 
-/// Default Linux output. Open and drop on the SDL owner thread. Dropping
-/// cancels pending output. Use finish for a finite clip.
+/// Default SDL3 output (Linux and Windows). Open and drop on the SDL owner
+/// thread. Dropping cancels pending output. Use finish for a finite clip.
 pub struct Playback {
     audio: Audio,
     stream: Stream,

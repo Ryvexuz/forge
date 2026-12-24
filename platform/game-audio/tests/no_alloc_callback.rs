@@ -1,0 +1,228 @@
+//! Counting-allocator verification proving ZERO heap allocations and ZERO heap deallocations
+//! occur inside [`Mixer::render_block`] under a full 128-voice workload (plays, sample-accurate
+//! starts, voice stealing, stops, bus changes, ducking, reverb, limiter, marker firing, and
+//! resource retirement).
+
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
+use std::f32::consts::TAU;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use game_audio::{
+    AudioEvent, AudioLimits, BusId, Command, DistanceModel, DuckingConfig, LimiterConfig, Listener,
+    LoopRegion, Mixer, MixerConfig, OcclusionResult, PlayParams, ReverbParams, SoundData, Source3D,
+    SpeakerLayout, VoiceId, VoicePriority, spsc_queue,
+};
+
+struct CountingAllocator;
+
+thread_local! {
+    static TRACK_THIS_THREAD: Cell<bool> = const { Cell::new(false) };
+}
+
+static CALLBACK_ALLOCS: AtomicUsize = AtomicUsize::new(0);
+static CALLBACK_DEALLOCS: AtomicUsize = AtomicUsize::new(0);
+
+// SAFETY: Delegates directly to `System` while incrementing atomic counters when tracking is enabled.
+unsafe impl GlobalAlloc for CountingAllocator {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        if TRACK_THIS_THREAD.with(Cell::get) {
+            CALLBACK_ALLOCS.fetch_add(1, Ordering::Relaxed);
+        }
+        // SAFETY: Forwarded unchanged to the system allocator.
+        unsafe { System.alloc(layout) }
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        if TRACK_THIS_THREAD.with(Cell::get) {
+            CALLBACK_DEALLOCS.fetch_add(1, Ordering::Relaxed);
+        }
+        // SAFETY: Forwarded unchanged to the system allocator.
+        unsafe { System.dealloc(ptr, layout) }
+    }
+}
+
+#[global_allocator]
+static GLOBAL: CountingAllocator = CountingAllocator;
+
+#[test]
+fn audio_callback_never_allocates_or_deallocates() {
+    let sr = 48_000u32;
+    let frames = 256usize;
+
+    // Build clips on the game thread before entering the real-time region.
+    let mut clip_raw = SoundData::from_interleaved_f32(
+        (0..2_048)
+            .map(|i| 0.2 * (TAU * 440.0 * (i as f32) / (sr as f32)).sin())
+            .collect(),
+        sr,
+        1,
+        &AudioLimits::for_memory(),
+    )
+    .unwrap();
+    clip_raw.add_marker(7, 100, "beat").unwrap();
+    let clip = clip_raw.into_shared();
+
+    let short_clip = SoundData::from_interleaved_f32(
+        (0..300)
+            .map(|i| 0.3 * (TAU * 880.0 * (i as f32) / (sr as f32)).sin())
+            .collect(),
+        sr,
+        1,
+        &AudioLimits::for_memory(),
+    )
+    .unwrap()
+    .into_shared();
+
+    let (mut cmd_tx, cmd_rx) = spsc_queue(2_048);
+    let (retire_tx, mut retire_rx) = spsc_queue(2_048);
+    let (event_tx, mut event_rx) = spsc_queue(2_048);
+
+    let config = MixerConfig {
+        sample_rate: sr,
+        layout: SpeakerLayout::Stereo,
+        max_voices: 128,
+        max_block_frames: 512,
+        ducking: DuckingConfig::default(),
+        reverb: ReverbParams::default(),
+        limiter: LimiterConfig::default(),
+        ..MixerConfig::default()
+    };
+    let mut mixer = Mixer::new(config, cmd_rx, retire_tx, event_tx);
+
+    // Queue 136 voices (128 fill all slots + 8 trigger voice stealing!), plus bus & listener edits.
+    for i in 0..136u64 {
+        let mut p = PlayParams::new(VoiceId(i + 1));
+        p.bus = match i % 4 {
+            0 => BusId::Effects,
+            1 => BusId::Music,
+            2 => BusId::Voice,
+            _ => BusId::Interface,
+        };
+        p.priority = VoicePriority((i % 100) as u8);
+        p.pitch = 0.8 + ((i % 7) as f32) * 0.1;
+        p.start_frame = (i % 64) * 2;
+        p.reverb_send = 0.25;
+        p.spatial = Some(Source3D {
+            position: [(i as f32) - 64.0, 0.0, -5.0],
+            velocity: [10.0, 0.0, 0.0],
+            distance_model: DistanceModel::default(),
+            ..Source3D::default()
+        });
+        if i % 3 == 0 {
+            p.loop_region = LoopRegion::new(0, 1_024);
+            p.copy_markers_from(&clip);
+            cmd_tx
+                .try_push(Command::PlayMemory {
+                    params: p,
+                    data: Arc::clone(&clip),
+                })
+                .ok()
+                .unwrap();
+        } else {
+            // Short non-looping voices that finish and must retire without deallocating on RT thread!
+            cmd_tx
+                .try_push(Command::PlayMemory {
+                    params: p,
+                    data: Arc::clone(&short_clip),
+                })
+                .ok()
+                .unwrap();
+        }
+    }
+
+    // Queue live parameter updates, bus changes, and stops.
+    cmd_tx
+        .try_push(Command::SetListener(Listener {
+            position: [1.0, 0.0, 0.0],
+            velocity: [2.0, 0.0, 0.0],
+            ..Listener::default()
+        }))
+        .ok()
+        .unwrap();
+    cmd_tx
+        .try_push(Command::SetBusLowPass {
+            bus: BusId::Music,
+            cutoff_hz: Some(1_200.0),
+        })
+        .ok()
+        .unwrap();
+    cmd_tx
+        .try_push(Command::SetBusVolume {
+            bus: BusId::Effects,
+            volume: 0.7,
+            fade_frames: Some(128),
+        })
+        .ok()
+        .unwrap();
+    cmd_tx
+        .try_push(Command::SetVoiceOcclusion {
+            voice_id: VoiceId(130),
+            occlusion: OcclusionResult::from_factor(0.8, -10.0, 800.0),
+        })
+        .ok()
+        .unwrap();
+    cmd_tx
+        .try_push(Command::StopVoice {
+            voice_id: VoiceId(131),
+            fade_frames: Some(128),
+        })
+        .ok()
+        .unwrap();
+
+    // Drop our local Arcs so that the mixer's copies are the ONLY remaining strong references!
+    // If the mixer accidentally drops an Arc on the audio thread instead of pushing to `retire_tx`,
+    // `CALLBACK_DEALLOCS` will immediately become non-zero!
+    drop(clip);
+    drop(short_clip);
+
+    let mut out = vec![0.0_f32; frames * 2];
+
+    // Enter strict zero-alloc / zero-dealloc audio callback region.
+    CALLBACK_ALLOCS.store(0, Ordering::SeqCst);
+    CALLBACK_DEALLOCS.store(0, Ordering::SeqCst);
+    TRACK_THIS_THREAD.with(|t| t.set(true));
+
+    for _ in 0..16 {
+        let n = mixer.render_block(&mut out);
+        assert_eq!(n, frames);
+    }
+
+    TRACK_THIS_THREAD.with(|t| t.set(false));
+
+    let allocs = CALLBACK_ALLOCS.load(Ordering::SeqCst);
+    let deallocs = CALLBACK_DEALLOCS.load(Ordering::SeqCst);
+    assert_eq!(
+        allocs, 0,
+        "audio callback performed {allocs} heap allocations (must be 0)"
+    );
+    assert_eq!(
+        deallocs, 0,
+        "audio callback performed {deallocs} heap deallocations (must be 0)"
+    );
+
+    // Verify work actually happened: events fired and finished/stolen voices were retired off-thread.
+    let mut retired = 0usize;
+    while let Some(res) = retire_rx.try_pop() {
+        drop(res);
+        retired += 1;
+    }
+    assert!(
+        retired > 50,
+        "expected finished & stolen sounds to be retired to game thread, got {retired}"
+    );
+
+    let mut saw_marker = false;
+    let mut saw_steal = false;
+    let mut saw_finish = false;
+    while let Some(ev) = event_rx.try_pop() {
+        match ev {
+            AudioEvent::MarkerPassed { .. } => saw_marker = true,
+            AudioEvent::VoiceStolen { .. } => saw_steal = true,
+            AudioEvent::VoiceFinished { .. } => saw_finish = true,
+            AudioEvent::VoiceRejected { .. } => {}
+        }
+    }
+    assert!(saw_marker && saw_steal && saw_finish);
+}
