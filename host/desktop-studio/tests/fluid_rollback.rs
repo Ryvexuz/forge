@@ -49,16 +49,29 @@ fn outputs(spec: &Spec, report: &Report, db: &AssetDb) {
         (png.width as usize, png.height as usize),
         (2 * frame.width, frame.height)
     );
-    for (rgb, rgba) in frame
+    assert_eq!(frame.pixels.len(), 3 * frame.width * frame.height);
+    assert_eq!(png.data.len(), 8 * frame.width * frame.height);
+    for (y, (rgb, rgba)) in frame
         .pixels
         .chunks_exact(3 * frame.width)
         .zip(png.data.chunks_exact(8 * frame.width))
+        .enumerate()
     {
         let (components, extra_rgb) = rgb.as_chunks::<3>();
         let (pixels, extra_rgba) = rgba.as_chunks::<4>();
         assert!(extra_rgb.is_empty() && extra_rgba.is_empty());
-        assert_eq!(components.len(), pixels.len());
-        for (expected, actual) in components.iter().zip(pixels) {
+        // Only the left panel is the volume render. The equally wide right
+        // panel is a pair of CFD heatmaps with a one-pixel divider.
+        let (volume, cfd) = pixels.split_at(frame.width);
+        assert_eq!(components.len(), volume.len());
+        assert_eq!(cfd.len(), frame.width);
+        assert!(cfd.iter().all(|p| p[3] == 255));
+        let divider = [72, 78, 90, 255];
+        assert_eq!(cfd[0], divider);
+        if y == frame.height / 2 {
+            assert!(cfd.iter().all(|p| *p == divider));
+        }
+        for (expected, actual) in components.iter().zip(volume) {
             assert_eq!(&actual[..3], expected);
             assert_eq!(actual[3], 255);
         }
