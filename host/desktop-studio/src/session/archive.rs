@@ -165,7 +165,7 @@ pub(super) fn decode(path: &Path, root: &str) -> Result<StudioSessionData, Strin
         } else {
             let index = members::get(path, key, len.div_ceil(BLOCK) * KEY_BYTES)?;
             let mut bytes = Vec::new();
-            for part in index.chunks_exact(KEY_BYTES) {
+            for part in index.as_chunks::<KEY_BYTES>().0 {
                 let hash = std::str::from_utf8(part).map_err(|_| "invalid block key")?;
                 let chunk = members::get(path, hash, BLOCK.min(len - bytes.len()))?;
                 bytes.extend_from_slice(&chunk);

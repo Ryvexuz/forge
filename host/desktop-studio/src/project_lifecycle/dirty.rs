@@ -40,7 +40,7 @@ fn docs_digest(docs: &BTreeMap<String, String>) -> BTreeMap<String, Digest> {
 fn hash_f32_bits(hash: &mut Sha256Hasher, values: &[f32]) {
     let mut bytes = [0u8; 4096];
     for chunk in values.chunks(bytes.len() / 4) {
-        for (out, v) in bytes.chunks_exact_mut(4).zip(chunk) {
+        for (out, v) in bytes.as_chunks_mut::<4>().0.iter_mut().zip(chunk) {
             out.copy_from_slice(&v.to_bits().to_le_bytes());
         }
         hash.update(&bytes[..chunk.len() * 4]);

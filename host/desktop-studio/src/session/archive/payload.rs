@@ -40,7 +40,7 @@ pub(super) fn unpack(path: &Path, name: &str, descriptor: &str) -> Result<String
             let (key, len) = reference(entry, audio_daw::ARCHIVE_BYTES / 2)?;
             let index = members::get(path, key, len.div_ceil(BLOCK) * KEY_BYTES)?;
             let mut hex = String::new();
-            for part in index.chunks_exact(KEY_BYTES) {
+            for part in index.as_chunks::<KEY_BYTES>().0 {
                 let hash = std::str::from_utf8(part).map_err(|_| "invalid song block key")?;
                 let block = members::get(path, hash, BLOCK.min(len - hex.len() / 2))?;
                 hex.push_str(&foundation::sha256::bytes_to_hex(&block));
