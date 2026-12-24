@@ -28,7 +28,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::{self, Write as _};
 use std::fs;
-use std::io::Write as _;
+use std::io::{Read as _, Write as _};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -54,6 +54,8 @@ pub const MAX_DOFS: usize = 65_536;
 pub const MAX_MSH_FILE_BYTES: u64 = 64 * 1024 * 1024;
 /// Whether `fem::msh_import` currently preserves named physical groups.
 pub const IMPORTER_PRESERVES_NAMED_GROUPS: bool = false;
+/// Keep the limitation visible even in the short Sim status field.
+pub(crate) const STRESS_WARNING: &str = "Tet4 stress mesh-dependent, no safety factor";
 /// Explicit caveat emitted in reports and status text for direct tet4 imported-mesh solves.
 pub const MESH_APPROXIMATION_NOTE: &str = "Direct linear 4-node tetrahedral mesh (not voxelized, \
     no stair-stepped boundary); constant strain/stress per element means peak von Mises stress is \
@@ -573,9 +575,8 @@ impl MshStudySolution {
     #[must_use]
     pub fn status_line(&self, study_name: &str) -> String {
         format!(
-            "MSH study {study_name}: {} tets, input={} -> SI(m,N,Pa), \
-             max_disp={:.6} m ({:.4} mm), peak_elem_vm={:.3} MPa [tet4 direct; no voxelization; \
-             stress mesh-dependent]",
+            "{STRESS_WARNING} | MSH study {study_name} | {} tets, input={} -> SI(m,N,Pa), \
+             max_disp={:.6} m ({:.4} mm), peak_elem_vm={:.3} MPa [tet4 direct, no voxelization]",
             self.mesh.tets.len(),
             self.input_length_unit,
             self.max_displacement_m,
@@ -606,8 +607,44 @@ pub struct MshStudyReport {
     pub result_mesh: MshStudyArtifact,
 }
 
+/// The mesh that was parsed for an editable file prompt. The user can still
+/// change the assumed unit, material, loads and supports before submitting.
+#[derive(Debug, Clone)]
+pub(crate) struct MeshSelection {
+    pub(crate) path: PathBuf,
+    sha256: String,
+    pub(crate) tets: usize,
+    pub(crate) dofs: usize,
+}
+
+pub(crate) fn select_msh_file(path: &Path) -> Result<MeshSelection> {
+    let path = std::path::absolute(path).map_err(|e| io_error(path, e))?;
+    let bytes = read_mesh_bytes(&path)?;
+    let mesh = parse_mesh_bytes(&path, &bytes, true)?;
+    Ok(MeshSelection {
+        path,
+        dofs: check_dofs(&mesh)?,
+        tets: mesh.tets.len(),
+        sha256: sha256_hex(&bytes),
+    })
+}
+
+fn check_dofs(mesh: &TetMesh) -> Result<usize> {
+    let dofs = 3 * mesh.nodes.len();
+    if dofs > MAX_DOFS {
+        return Err(MshStudyError::Solve(format!(
+            "the imported mesh needs {dofs} degrees of freedom, above the limit of {MAX_DOFS}"
+        )));
+    }
+    Ok(dofs)
+}
+
 /// Validates and reads a user-supplied Gmsh ASCII `.msh` file (format 4.1 or 2.2).
 pub fn load_msh_file(path: &Path, reorient_inverted: bool) -> Result<TetMesh> {
+    parse_mesh_bytes(path, &read_mesh_bytes(path)?, reorient_inverted)
+}
+
+fn read_mesh_bytes(path: &Path) -> Result<Vec<u8>> {
     if path.as_os_str().is_empty() {
         return Err(MshStudyError::InvalidPath {
             path: path.to_path_buf(),
@@ -646,7 +683,11 @@ pub fn load_msh_file(path: &Path, reorient_inverted: bool) -> Result<TetMesh> {
             max_bytes: MAX_MSH_FILE_BYTES,
         });
     }
-    let bytes = fs::read(path).map_err(|e| io_error(path, e))?;
+    // The file may grow or be replaced after metadata was obtained.
+    let mut bytes = Vec::new();
+    fs::File::open(path)
+        .and_then(|file| file.take(MAX_MSH_FILE_BYTES + 1).read_to_end(&mut bytes))
+        .map_err(|e| io_error(path, e))?;
     if bytes.len() as u64 > MAX_MSH_FILE_BYTES {
         return Err(MshStudyError::FileTooLarge {
             path: path.to_path_buf(),
@@ -654,11 +695,15 @@ pub fn load_msh_file(path: &Path, reorient_inverted: bool) -> Result<TetMesh> {
             max_bytes: MAX_MSH_FILE_BYTES,
         });
     }
-    let src = match std::str::from_utf8(&bytes) {
+    Ok(bytes)
+}
+
+fn parse_mesh_bytes(path: &Path, bytes: &[u8], reorient_inverted: bool) -> Result<TetMesh> {
+    let src = match std::str::from_utf8(bytes) {
         Ok(s) => s,
         Err(_) => {
             // Gmsh binary files start with an ASCII `$MeshFormat` header whose file_type != 0.
-            if looks_like_binary_gmsh_header(&bytes) {
+            if looks_like_binary_gmsh_header(bytes) {
                 return Err(MshStudyError::Import(MshError::Binary));
             }
             return Err(MshStudyError::NonUtf8 {
@@ -715,7 +760,24 @@ pub fn solve_tet_mesh(
     mesh_in_input_units: &TetMesh,
     spec: &MshStudySpec,
 ) -> Result<MshStudySolution> {
+    solve_with_regions(source_label, mesh_in_input_units, spec).map(|(solution, _)| solution)
+}
+
+/// Actual indices in the imported, remapped mesh, in the same order as the
+/// VTK points. Original Gmsh tags need not be consecutive or even sorted.
+struct AppliedRegions {
+    tolerance_m: f64,
+    support_nodes: Vec<Vec<usize>>,
+    load_faces: Vec<Vec<[usize; 3]>>,
+}
+
+fn solve_with_regions(
+    source_label: &str,
+    mesh_in_input_units: &TetMesh,
+    spec: &MshStudySpec,
+) -> Result<(MshStudySolution, AppliedRegions)> {
     spec.validate()?;
+    check_dofs(mesh_in_input_units)?;
     mesh_in_input_units
         .validate()
         .map_err(|e| MshStudyError::Import(MshError::Mesh(e)))?;
@@ -743,17 +805,21 @@ pub fn solve_tet_mesh(
     if bodies != 1 {
         return Err(MshStudyError::DisconnectedMesh { bodies });
     }
-    let dofs = 3 * mesh.nodes.len();
-    if dofs > MAX_DOFS {
-        return Err(MshStudyError::Solve(format!(
-            "the imported mesh needs {dofs} degrees of freedom, above the limit of {MAX_DOFS}"
-        )));
-    }
-
     let boundary = Boundary::new(&mesh);
+    let mut regions = AppliedRegions {
+        tolerance_m: boundary.tol_m,
+        support_nodes: Vec::with_capacity(spec.supports.len()),
+        load_faces: Vec::with_capacity(spec.loads.len()),
+    };
     let (dirichlet, owners, mut supports) =
-        apply_supports(&boundary, &spec.supports, spec.length_unit)?;
-    let (tractions, loads) = apply_loads(&boundary, &spec.loads, &dirichlet, spec.length_unit)?;
+        apply_supports(&boundary, &spec.supports, spec.length_unit, &mut regions)?;
+    let (tractions, loads) = apply_loads(
+        &boundary,
+        &spec.loads,
+        &dirichlet,
+        spec.length_unit,
+        &mut regions,
+    )?;
 
     let elastic = solve_tet3d_elasticity_general(
         &TetElasticProblem {
@@ -826,7 +892,7 @@ pub fn solve_tet_mesh(
         .sum();
     let volume_weighted_mean_von_mises_pa = vm_vol_sum / volume_m3;
 
-    Ok(MshStudySolution {
+    let solution = MshStudySolution {
         source_label: source_label.to_owned(),
         input_length_unit: spec.length_unit,
         bbox_min_m: boundary.lo,
@@ -842,7 +908,8 @@ pub fn solve_tet_mesh(
         max_displacement_m,
         peak_von_mises_pa,
         volume_weighted_mean_von_mises_pa,
-    })
+    };
+    Ok((solution, regions))
 }
 
 /// Loads, solves and publishes artifacts for a user-supplied `.msh` file.
@@ -854,10 +921,46 @@ pub fn run_msh_file_study(
     out_dir: &Path,
     db: &mut AssetDb,
 ) -> Result<MshStudyReport> {
+    run_selected_msh_study(path, spec, None, out_dir, db).map(|(report, _)| report)
+}
+
+struct MeshOrigin {
+    label: String,
+    sha256: String,
+    bytes: usize,
+}
+
+pub(crate) fn run_selected_msh_study(
+    path: &Path,
+    spec: &MshStudySpec,
+    selected: Option<&MeshSelection>,
+    out_dir: &Path,
+    db: &mut AssetDb,
+) -> Result<(MshStudyReport, String)> {
     spec.validate()?;
     validate_out_dir(out_dir)?;
-    let solution = solve_msh_file(path, spec)?;
-    publish_solution(solution, spec, out_dir, db)
+    // Compare the very buffer passed to the importer. Reopening the file
+    // between hashing and parsing would allow a different mesh to be solved.
+    let bytes = read_mesh_bytes(path)?;
+    let origin = MeshOrigin {
+        label: path
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned(),
+        sha256: sha256_hex(&bytes),
+        bytes: bytes.len(),
+    };
+    if selected.is_some_and(|input| input.sha256 != origin.sha256) {
+        return Err(invalid(
+            "the selected MSH file changed. Choose the mesh again",
+        ));
+    }
+    let mesh = parse_mesh_bytes(path, &bytes, spec.reorient_inverted)?;
+    drop(bytes);
+    let solved = solve_with_regions(&path.display().to_string(), &mesh, spec)?;
+    let report = publish_solution(solved, &origin, spec, out_dir, db)?;
+    Ok((report, origin.sha256))
 }
 
 /// Parses, solves and publishes artifacts for inline Gmsh ASCII `.msh` text.
@@ -872,12 +975,24 @@ pub fn run_msh_str_study(
 ) -> Result<MshStudyReport> {
     spec.validate()?;
     validate_out_dir(out_dir)?;
-    let solution = solve_msh_str(source_label, msh_src, spec)?;
-    publish_solution(solution, spec, out_dir, db)
+    let mesh = read_msh_str_with(
+        msh_src,
+        MshImportOptions {
+            reorient_inverted: spec.reorient_inverted,
+        },
+    )?;
+    let origin = MeshOrigin {
+        label: source_label.to_owned(),
+        sha256: sha256_hex(msh_src.as_bytes()),
+        bytes: msh_src.len(),
+    };
+    let solved = solve_with_regions(source_label, &mesh, spec)?;
+    publish_solution(solved, &origin, spec, out_dir, db)
 }
 
 fn publish_solution(
-    solution: MshStudySolution,
+    (solution, regions): (MshStudySolution, AppliedRegions),
+    origin: &MeshOrigin,
     spec: &MshStudySpec,
     out_dir: &Path,
     db: &mut AssetDb,
@@ -885,12 +1000,14 @@ fn publish_solution(
     let mesh_file = format!("{}.msh_study.vtk", spec.name);
     let report_file = format!("{}.msh_study.json", spec.name);
     let uri = |file: &str| format!("{MSH_STUDY_URI_PREFIX}/{}/{file}", spec.name);
-    let vtk = result_mesh_vtk(&solution).into_bytes();
+    let vtk = result_mesh_vtk(&solution, origin).into_bytes();
     let vtk_sha256 = sha256_hex(&vtk);
     let status = solution.status_line(&spec.name);
     let mut report_json = to_json_pretty(&report_value(
         spec,
         &solution,
+        &regions,
+        origin,
         &status,
         &uri(&mesh_file),
         &vtk_sha256,
@@ -902,7 +1019,10 @@ fn publish_solution(
     let mut register = |file: &str, kind, format: &str, bytes: &[u8]| {
         let sha256 = sha256_hex(bytes);
         let metadata = BTreeMap::from([
-            ("source".to_owned(), solution.source_label.clone()),
+            ("source".to_owned(), origin.label.clone()),
+            ("source_sha256".to_owned(), origin.sha256.clone()),
+            ("source_bytes".to_owned(), origin.bytes.to_string()),
+            ("topology".to_owned(), "tet4".to_owned()),
             ("format".to_owned(), format.to_owned()),
             ("sha256".to_owned(), sha256.clone()),
             (
@@ -1058,19 +1178,20 @@ fn apply_supports(
     boundary: &Boundary<'_>,
     supports: &[Support],
     unit: LengthUnit,
+    regions: &mut AppliedRegions,
 ) -> Result<AppliedSupports> {
     let mut held: BTreeMap<usize, usize> = BTreeMap::new();
     let mut results = Vec::with_capacity(supports.len());
     for (index, support) in supports.iter().enumerate() {
         let inside = boundary.selector(&support.region, unit);
-        let mut node_count = 0;
+        let mut nodes = Vec::new();
         for &node in boundary.face_nodes.iter().filter(|&&n| inside(n)) {
-            node_count += 1;
+            nodes.push(node);
             for axis in (0..3).filter(|&a| support.fixed_axes[a]) {
                 held.entry(3 * node + axis).or_insert(index);
             }
         }
-        if node_count == 0 {
+        if nodes.is_empty() {
             return Err(MshStudyError::EmptyRegion {
                 kind: "support",
                 name: support.name.clone(),
@@ -1079,9 +1200,10 @@ fn apply_supports(
         }
         results.push(SupportResult {
             name: support.name.clone(),
-            node_count,
+            node_count: nodes.len(),
             reaction_n: [0.0; 3],
         });
+        regions.support_nodes.push(nodes);
     }
     let (dofs, owners) = held.into_iter().map(|(dof, s)| ((dof, 0.0), s)).unzip();
     Ok((dofs, owners, results))
@@ -1092,6 +1214,7 @@ fn apply_loads(
     loads: &[Load],
     dirichlet: &[(usize, f64)],
     unit: LengthUnit,
+    regions: &mut AppliedRegions,
 ) -> Result<(Vec<TractionFace>, Vec<LoadResult>)> {
     let held: BTreeSet<usize> = dirichlet.iter().map(|&(dof, _)| dof).collect();
     let mut tractions = Vec::new();
@@ -1146,6 +1269,7 @@ fn apply_loads(
             face_count: faces.len(),
             area_m2,
         });
+        regions.load_faces.push(faces);
     }
     Ok((tractions, results))
 }
@@ -1174,37 +1298,64 @@ fn vec3(v: [f64; 3]) -> JsonValue {
 fn report_value(
     spec: &MshStudySpec,
     solution: &MshStudySolution,
+    regions: &AppliedRegions,
+    origin: &MeshOrigin,
     status: &str,
     mesh_uri: &str,
     mesh_sha256: &str,
 ) -> JsonValue {
     let e = &solution.elastic;
     let unit = solution.input_length_unit;
-    let supports = spec.supports.iter().zip(&solution.supports).map(|(s, r)| {
-        object([
-            ("name", text(&s.name)),
-            ("region", text(s.region.format_with_unit(unit))),
-            (
-                "fixed_axes",
-                JsonValue::Array(s.fixed_axes.map(JsonValue::Bool).into()),
-            ),
-            ("node_count", count(r.node_count)),
-            ("reaction_n", vec3(r.reaction_n)),
-        ])
-    });
-    let loads = spec.loads.iter().zip(&solution.loads).map(|(l, r)| {
-        object([
-            ("name", text(&l.name)),
-            ("region", text(l.region.format_with_unit(unit))),
-            ("force_n", vec3(l.force_n)),
-            ("face_count", count(r.face_count)),
-            ("area_m2", num(r.area_m2)),
-        ])
-    });
+    let supports = spec
+        .supports
+        .iter()
+        .zip(&solution.supports)
+        .zip(&regions.support_nodes)
+        .map(|((s, r), nodes)| {
+            object([
+                ("name", text(&s.name)),
+                ("region", text(s.region.format_with_unit(unit))),
+                (
+                    "fixed_axes",
+                    JsonValue::Array(s.fixed_axes.map(JsonValue::Bool).into()),
+                ),
+                ("node_count", count(r.node_count)),
+                (
+                    "node_indices",
+                    JsonValue::Array(nodes.iter().copied().map(count).collect()),
+                ),
+                ("reaction_n", vec3(r.reaction_n)),
+            ])
+        });
+    let loads = spec
+        .loads
+        .iter()
+        .zip(&solution.loads)
+        .zip(&regions.load_faces)
+        .map(|((l, r), faces)| {
+            object([
+                ("name", text(&l.name)),
+                ("region", text(l.region.format_with_unit(unit))),
+                ("force_n", vec3(l.force_n)),
+                ("face_count", count(r.face_count)),
+                (
+                    "face_node_indices",
+                    JsonValue::Array(
+                        faces
+                            .iter()
+                            .map(|face| JsonValue::Array(face.map(count).into()))
+                            .collect(),
+                    ),
+                ),
+                ("area_m2", num(r.area_m2)),
+            ])
+        });
     object([
         ("schema", text(MSH_STUDY_SCHEMA)),
         ("name", text(&spec.name)),
-        ("source", text(&solution.source_label)),
+        ("source", text(&origin.label)),
+        ("source_sha256", text(&origin.sha256)),
+        ("source_bytes", count(origin.bytes)),
         ("status", text(status)),
         (
             "units",
@@ -1221,6 +1372,11 @@ fn report_value(
             "boundary_selection",
             object([
                 ("mode", text("bounding_box_region")),
+                (
+                    "index_basis",
+                    text("zero-based VTK point indices, not Gmsh tags"),
+                ),
+                ("tolerance_m", num(regions.tolerance_m)),
                 (
                     "named_groups_preserved",
                     JsonValue::Bool(IMPORTER_PRESERVES_NAMED_GROUPS),
@@ -1243,6 +1399,10 @@ fn report_value(
             object([
                 ("node_count", count(solution.mesh.nodes.len())),
                 ("tet_count", count(solution.mesh.tets.len())),
+                ("topology", text("tet4")),
+                ("reorient_inverted", JsonValue::Bool(spec.reorient_inverted)),
+                ("dofs", count(3 * solution.mesh.nodes.len())),
+                ("max_dofs", count(MAX_DOFS)),
                 ("boundary_face_count", count(solution.boundary_face_count)),
                 ("volume_m3", num(solution.volume_m3)),
                 ("bbox_min_m", vec3(solution.bbox_min_m)),
@@ -1299,7 +1459,7 @@ fn report_value(
 }
 
 /// Legacy ASCII VTK unstructured grid in SI units (`m`, `Pa`).
-fn result_mesh_vtk(solution: &MshStudySolution) -> String {
+fn result_mesh_vtk(solution: &MshStudySolution, origin: &MeshOrigin) -> String {
     let (nodes, tets) = (&solution.mesh.nodes, &solution.mesh.tets);
     let mut out = String::new();
     // Title line is limited to 256 characters by the legacy VTK specification.
@@ -1307,8 +1467,9 @@ fn result_mesh_vtk(solution: &MshStudySolution) -> String {
         out,
         "# vtk DataFile Version 3.0\n\
          MSH FEM study (input {u}, output SI m/N/Pa). Direct linear tet4 mesh (not voxelized); \
-         element stresses are constant and mesh-dependent.\n\
+         element stresses are constant and mesh-dependent. source_sha256={}\n\
          ASCII\nDATASET UNSTRUCTURED_GRID\nPOINTS {} double",
+        origin.sha256,
         nodes.len(),
         u = solution.input_length_unit,
     );

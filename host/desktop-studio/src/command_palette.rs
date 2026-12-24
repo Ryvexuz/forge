@@ -54,6 +54,9 @@ pub enum PaletteOutcome {
 struct Prompt {
     spec: &'static VerbSpec,
     args: String,
+    /// A file browser selection belongs to this one editable prompt. Escape,
+    /// close and a new argument entry must not bind an unrelated command.
+    mesh: Option<crate::msh_study::MeshSelection>,
     /// Set when Enter was pressed with too few arguments.
     incomplete: bool,
 }
@@ -109,6 +112,23 @@ impl CommandPaletteState {
         self.prompt
             .as_ref()
             .map(|prompt| (prompt.spec.name, prompt.args.as_str()))
+    }
+
+    pub(crate) fn bind_mesh(
+        &mut self,
+        mesh: crate::msh_study::MeshSelection,
+    ) -> Result<(), String> {
+        let prompt = self
+            .prompt
+            .as_mut()
+            .filter(|p| p.spec.name == crate::app::script_dispatch::MSH_STUDY_VERB)
+            .ok_or("No MSH study prompt is open")?;
+        prompt.mesh = Some(mesh);
+        Ok(())
+    }
+
+    pub(crate) fn selected_mesh(&self) -> Option<&crate::msh_study::MeshSelection> {
+        self.prompt.as_ref()?.mesh.as_ref()
     }
 
     /// Recently run verbs, newest first.
@@ -361,6 +381,7 @@ impl CommandPaletteState {
             self.prompt = Some(Prompt {
                 spec,
                 args: String::new(),
+                mesh: None,
                 incomplete: false,
             });
         }
