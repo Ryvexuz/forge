@@ -14,7 +14,7 @@ const BODY: [f32; 3] = [0.10, 0.86, 0.96];
 const ICE: [f32; 3] = [0.80, 1.0, 1.0];
 
 const HALO: [f32; 3] = [0.24, 0.92, 1.0];
-const HALO_RADII: [f32; 2] = [1.25, 1.65];
+const HALO_RADII: [f32; 2] = [1.05, HALF_HEIGHT];
 const HALO_ALPHA: f32 = 0.40;
 
 /// Vertical hover shared by the pickup and its contact shadow.
