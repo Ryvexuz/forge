@@ -62,6 +62,17 @@ fn stroke(
     raise: bool,
     accepted: bool,
 ) -> (MutableClusterGrid, Vec<SculptStamp>) {
+    stroke_with_radius(heights, x, z, 1.5, raise, accepted)
+}
+
+fn stroke_with_radius(
+    heights: &[f32],
+    x: f32,
+    z: f32,
+    radius: f32,
+    raise: bool,
+    accepted: bool,
+) -> (MutableClusterGrid, Vec<SculptStamp>) {
     let mesh = SourceMesh::from_heightfield(
         SIDE,
         TERRAIN_NZ + 1,
@@ -78,7 +89,7 @@ fn stroke(
     let mut stamps = Vec::new();
     let result = apply_brush_at_world(
         SculptBrush {
-            radius: 1.5,
+            radius,
             strength: 1.,
         },
         x,
@@ -185,6 +196,19 @@ fn preflight_accounts_for_the_saved_footprint_and_excludes_exact_zero_weight() {
     assert!(stored.center[0] * stored.center[0] + stored.center[2] * stored.center[2] < 2.25);
     stroke(&heights, x, z, true, false);
 
+    // Here only the radius changes at persistence. The center already
+    // consists of exact six-decimal fields.
+    let (x, z, r) = (1.5_f32, 0.001_338_f32, 1.500_000_6_f32);
+    trial.sculpt_stamps[0].center = [x, 10., z];
+    trial.sculpt_stamps[0].radius = r;
+    let stored = PlayableLevel::from_text(&trial.to_text().unwrap())
+        .unwrap()
+        .sculpt_stamps[0];
+    assert_eq!(stored.center, trial.sculpt_stamps[0].center);
+    assert_eq!(x * x + z * z, r * r);
+    assert!(x * x + z * z < stored.radius * stored.radius);
+    stroke_with_radius(&heights, x, z, r, true, false);
+
     let (grid, stamps) = stroke(&heights, 1.5, 0., true, true);
     assert_eq!(grid.mesh.positions[CENTER][1], 100.);
     assert_eq!(grid.mesh.positions[CENTER + 2][1], 11.);
@@ -207,10 +231,32 @@ fn studio(heights: Vec<f32>) -> DesktopStudioApp {
 }
 
 #[test]
+fn studio_refuses_both_directions_on_high_and_low_plateaus() {
+    for y in [100., -30.] {
+        let mut app = studio(vec![y; COUNT]);
+        app.camera_pan_offset = [0., y - 11., 0.];
+        let incoming = app.export_playable_level("plateau");
+        let prior = app.dirty_documents();
+        for raise in [true, false] {
+            assert!(!app.apply_sculpt_brush(0.5, 0.5, raise));
+            assert!(app.mode_status.contains("Height outside"));
+            assert!(app.mutable_grid.mesh.positions.iter().all(|p| p[1] == y));
+            assert_eq!(app.sculpt_undo_len(), 0);
+            assert_eq!(app.sculpt_refit_count, 0);
+            assert_eq!(app.export_playable_level("plateau"), incoming);
+            assert_eq!(app.dirty_documents(), prior);
+        }
+    }
+}
+
+#[test]
 fn rejected_drag_samples_preserve_normals_refit_undo_and_redo_across_a_real_level_save() {
     let mut heights = vec![10.; COUNT];
     heights[CENTER + 4] = 100.;
     let mut app = studio(heights);
+    let scratch = Scratch::new();
+    app.export_level_to_path(&scratch.0.join("before.bslevel"))
+        .unwrap();
     let original = app.mutable_grid.mesh.positions.clone();
     let normals = app.mutable_grid.mesh.normals.clone();
     let original_errors = group_errors(&app.mutable_grid);
@@ -258,7 +304,6 @@ fn rejected_drag_samples_preserve_normals_refit_undo_and_redo_across_a_real_leve
     assert!(app.mutable_grid.mesh.normals == edited_normals);
     assert_eq!(group_errors(&app.mutable_grid), edited_errors);
 
-    let scratch = Scratch::new();
     let path = scratch.0.join("mixed.bslevel");
     app.export_level_to_path(&path).unwrap();
     assert!(!app.dirty_documents().contains(&StudioDoc::Terrain));
