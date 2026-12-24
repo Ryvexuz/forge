@@ -444,14 +444,14 @@ fn manifest_digest(root: &Path, rel: &str) -> Option<Digest> {
 static NEXT_TEMP: AtomicU64 = AtomicU64::new(1);
 
 impl WorkspaceRename {
-    /// How the occurrences were chosen. Show this wherever a plan is reviewed.
-    #[must_use]
     /// Fails if any indexed source, manifest or the source list under `root`
     /// differs from what was planned. [`Self::apply`] checks this again.
     pub fn check_unchanged(&self, root: &Path) -> Result<()> {
         self.check_workspace(root, false)
     }
 
+    /// How the occurrences were chosen. Show this wherever a plan is reviewed.
+    #[must_use]
     pub fn verification(&self) -> RenameVerification {
         self.verification
     }
