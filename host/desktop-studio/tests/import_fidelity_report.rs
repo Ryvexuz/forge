@@ -84,7 +84,8 @@ fn view(app: &App) -> String {
 }
 
 fn stored(app: &App) -> String {
-    app.capture_session()
+    app.capture_project()
+        .unwrap()
         .studio_doc("imported_mesh")
         .unwrap()
         .to_owned()
@@ -152,7 +153,7 @@ fn primary_view_and_original_asset_are_distinct_across_worker_and_cold_open() {
     assert!(!cold.project_is_dirty());
 
     cold.restore_terrain_to_visbuffer();
-    let hidden = cold.capture_session();
+    let hidden = cold.capture_project().unwrap();
     direct.apply_session(&hidden).unwrap();
     assert_eq!(direct.vis_scene_source, VisBufferSceneSource::Terrain);
     assert_eq!(direct.imported_glb_report(), Some(&report));
@@ -189,7 +190,7 @@ fn malformed_primary_never_replaces_a_shown_or_hidden_project_mesh() {
         assert!(app.mode_status.contains(&err), "{}", app.mode_status);
         assert_eq!(view(&app), before);
         for shown in [0, 1] {
-            let mut data = app.capture_session();
+            let mut data = app.capture_project().unwrap();
             let text = format!(
                 "BSIMPORTEDMESH 1\nshown={shown}\nformat=glb\nname=bad.glb\n{}",
                 base64_encode(&invalid)
