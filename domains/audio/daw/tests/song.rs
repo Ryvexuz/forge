@@ -588,13 +588,7 @@ fn live_record_captures_an_overdub_take_while_playing() {
     assert_eq!(&decode(&out.stems[0].1)[..frames], take.as_slice());
 }
 
-#[test]
-fn rejected_output_does_not_leave_the_input_running() {
-    let case = "rejected_output_does_not_leave_the_input_running";
-    if !in_child(case) {
-        assert!(child(case, "dummy").status().unwrap().success());
-        return;
-    }
+fn fixture_transport() -> Transport {
     let bounce = Bounce {
         master: include_bytes!(
             "../../../../platform/mediaio/tests/fixtures/wav/golden_s16_stereo_48k.wav"
@@ -602,7 +596,71 @@ fn rejected_output_does_not_leave_the_input_running() {
         .to_vec(),
         stems: Vec::new(),
     };
-    let mut transport = Transport::from_bounce(&bounce, 512).unwrap();
+    Transport::from_bounce(&bounce, 512).unwrap()
+}
+
+#[test]
+fn a_single_block_overdub_starts_the_guide_before_capture_returns() {
+    let case = "a_single_block_overdub_starts_the_guide_before_capture_returns";
+    if !in_child(case) {
+        assert!(child(case, "dummy").status().unwrap().success());
+        return;
+    }
+    let mut transport = fixture_transport();
+    let cfg = audio_device::config::default_profile().unwrap();
+    let mut capture = audio_device::backend::Capture::open(&cfg).unwrap();
+    let mut sink = DeviceSink::open_default(RATE as u32, 2, 512).unwrap();
+    assert!(sink.prefill_frames() > 512);
+    let (report, take) = transport
+        .record(&mut sink, &mut capture, 512, Duration::from_secs(30))
+        .unwrap();
+    assert!(sink.is_running());
+    assert_eq!((report.frames, report.blocks, take.len()), (512, 1, 512));
+    assert_eq!(report.xruns, 0);
+    assert_eq!(transport.position(), t(512));
+    // An intentional tail shorter than a device request is not starvation.
+    std::thread::sleep(Duration::from_millis(120));
+    let output = sink.finish().unwrap();
+    assert_eq!((output.frames_submitted, output.frames_written), (512, 512));
+    assert!(output.transport_continuity().is_clean(), "{output:?}");
+    let input = capture.finish().unwrap();
+    assert_eq!(input.frames_read, 512);
+    assert!(input.transport_continuity().is_clean(), "{input:?}");
+}
+
+#[test]
+fn overdub_checks_the_whole_take_before_opening_the_capture_interval() {
+    let case = "overdub_checks_the_whole_take_before_opening_the_capture_interval";
+    if !in_child(case) {
+        assert!(child(case, "dummy").status().unwrap().success());
+        return;
+    }
+    let mut transport = fixture_transport();
+    transport.seek(t(512)).unwrap();
+    let cfg = audio_device::config::default_profile().unwrap();
+    let mut capture = audio_device::backend::Capture::open(&cfg).unwrap();
+    let mut sink = DeviceSink::open_default(RATE as u32, 2, 512).unwrap();
+    for frames in [0, transport.frames() - 512 + 1, usize::MAX] {
+        assert!(
+            transport
+                .record(&mut sink, &mut capture, frames, Duration::from_secs(30))
+                .is_err()
+        );
+        assert_eq!(transport.position(), t(512));
+        assert!(!sink.is_running());
+        assert_eq!(sink.blocks_written(), 0);
+    }
+    assert!(capture.finish().unwrap_err().contains("never started"));
+}
+
+#[test]
+fn rejected_output_does_not_leave_the_input_running() {
+    let case = "rejected_output_does_not_leave_the_input_running";
+    if !in_child(case) {
+        assert!(child(case, "dummy").status().unwrap().success());
+        return;
+    }
+    let mut transport = fixture_transport();
     let cfg = audio_device::config::default_profile().unwrap();
     let mut capture = audio_device::backend::Capture::open(&cfg).unwrap();
     let mut sink = DeviceSink::open_default(44_100, 2, 512).unwrap();
