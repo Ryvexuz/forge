@@ -2459,8 +2459,7 @@ mod rollback_tests {
         spec.steps += 1;
         CHANGE.set(Some(change));
         let error = run_destruction_fracture_bridge(&spec, &root.0, &mut db)
-            .err()
-            .expect("publication overwrote a late occupant");
+            .expect_err("publication overwrote a late occupant");
         assert!(CHANGE.take().is_none(), "did not reach last install");
         assert!(matches!(error, DestructionFractureError::Io { .. }));
         assert!(db.records().eq(old.records()));
@@ -2596,8 +2595,7 @@ mod rollback_tests {
         let failed = run_destruction_fracture_bridge(&spec, &root.0, &mut db);
         fs::set_permissions(&first.out_dir, permissions).unwrap();
         let error = failed
-            .err()
-            .expect("final install succeeded under a read-only directory")
+            .expect_err("final install succeeded under a read-only directory")
             .to_string();
         assert!(CHANGE.take().is_none());
         assert!(db.records().eq(old.records()));

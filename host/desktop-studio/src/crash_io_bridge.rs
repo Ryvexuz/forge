@@ -2322,8 +2322,7 @@ mod rollback_tests {
         BLOCK_WRITE.set(true);
         let failed = run_crash_io_bridge(&spec, &root.0, &mut db);
         let error = failed
-            .err()
-            .expect("last staged write should fail")
+            .expect_err("last staged write should fail")
             .to_string();
         assert!(!BLOCK_WRITE.get());
         assert!(db.records().eq(old.records()));
@@ -2372,8 +2371,7 @@ mod rollback_tests {
         spec.steps += 1;
         CHANGE.set(Some(change));
         let error = run_crash_io_bridge(&spec, &root.0, &mut db)
-            .err()
-            .expect("publication overwrote a late occupant");
+            .expect_err("publication overwrote a late occupant");
         assert!(CHANGE.take().is_none(), "did not reach last install");
         assert!(matches!(error, CrashIoBridgeError::Io { .. }));
         assert!(db.records().eq(old.records()));
@@ -2491,8 +2489,7 @@ mod rollback_tests {
         let failed = run_crash_io_bridge(&spec, &root.0, &mut db);
         fs::set_permissions(&first.out_dir, permissions).unwrap();
         let error = failed
-            .err()
-            .expect("final install succeeded under a read-only directory")
+            .expect_err("final install succeeded under a read-only directory")
             .to_string();
         assert!(CHANGE.take().is_none());
         assert!(db.records().eq(old.records()));

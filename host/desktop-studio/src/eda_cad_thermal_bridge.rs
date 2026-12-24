@@ -3533,7 +3533,8 @@ mod tests {
 
     #[test]
     fn via_pad_drill_and_design_rule_validation_fails_closed() {
-        let cases: Vec<(&str, Box<dyn Fn(&mut EdaThermalBridgeSpec)>)> = vec![
+        type Mutation = Box<dyn Fn(&mut EdaThermalBridgeSpec)>;
+        let cases: Vec<(&str, Mutation)> = vec![
             (
                 "unknown via net",
                 Box::new(|s| s.vias[0].net = "NOPE".to_string()),
@@ -3703,7 +3704,7 @@ mod tests {
             }
             retained = Some((foreign, b"another writer".to_vec()));
         } else {
-            let error = result.err().expect("publication should have failed");
+            let error = result.expect_err("publication should have failed");
             assert!(matches!(error, EdaThermalBridgeError::Io { .. }));
             assert!(db.records().eq(old.records()));
             for record in old.records() {

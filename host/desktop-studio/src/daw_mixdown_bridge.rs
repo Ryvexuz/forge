@@ -2450,7 +2450,7 @@ mod rollback_tests {
                 );
             }
         } else {
-            let error = result.err().expect("overwrote a late occupant");
+            let error = result.expect_err("overwrote a late occupant");
             assert!(matches!(error, DawMixdownError::Io { .. }));
             assert!(db.records().eq(old.records()));
             let message = error.to_string();
