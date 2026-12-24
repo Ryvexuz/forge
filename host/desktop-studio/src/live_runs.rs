@@ -316,6 +316,17 @@ fn run_bridge(
 }
 
 impl DesktopStudioApp {
+    /// Called only after a replacement was validated and installed. Queued
+    /// jobs must not start reading files or loading plug-ins from the retired
+    /// session. Finished jobs still report their discarded results on drain.
+    pub(crate) fn retire_session_live_runs(&self) {
+        for run in &self.live_runs.active {
+            if run.session == self.session_identity && !run.job.is_finished() {
+                run.job.cancel_in_pool(&self.bg_pool);
+            }
+        }
+    }
+
     /// The live verb for the open document and the arguments Studio can fill in.
     /// `true` means the verb still needs input only the user has.
     pub(crate) fn live_document_verb(&self) -> Option<(&'static str, &'static str, bool)> {

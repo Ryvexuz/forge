@@ -260,3 +260,45 @@ fn pending_publication_survives_pool_pruning_and_detachment_until_the_owner_fini
         );
     }
 }
+
+#[test]
+fn only_a_successful_session_install_retires_queued_live_work() {
+    let site = Site::new();
+    let mut app = site.app();
+    let current = app.project_path().unwrap();
+    let (release, wait) = std::sync::mpsc::channel::<()>();
+    app.bg_pool.set_max_concurrent(1);
+    let gate = app
+        .bg_pool
+        .spawn_job("hold worker", move |_| {
+            let _ = wait.recv();
+            Ok("released".into())
+        })
+        .unwrap();
+    let job = launch(&mut app, "geo_live_terrain", "retired");
+    assert_eq!(app.bg_pool.queued_count(), 1);
+    assert!(
+        app.load_session_from_path(&site.0.join("not-there.bssession"))
+            .is_err()
+    );
+    assert_eq!(app.bg_pool.queued_count(), 1);
+    assert!(!app.bg_pool.job_info(job).unwrap().completed);
+    app.load_session_from_path(&current).unwrap();
+    let notice = app.mode_status.clone();
+    assert_eq!(
+        app.bg_pool.queued_count(),
+        0,
+        "retired work must not start on release"
+    );
+    let worker = app.bg_pool.job_info(job).unwrap();
+    assert!(worker.completed && !worker.succeeded, "{worker:?}");
+    drop(release);
+    assert!(app.bg_pool.take_job(gate).unwrap().wait().succeeded);
+    app.step_and_render().unwrap();
+    assert_eq!(
+        app.jobs_panel.job(job).unwrap().status,
+        JobStatus::Cancelled
+    );
+    assert_eq!(app.mode_status, notice);
+    site.assert_unpublished(&app);
+}
