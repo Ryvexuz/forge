@@ -198,13 +198,6 @@ fn terrain_source(
     Ok(source)
 }
 
-fn daw_bindings(ws: &crate::daw_workspace::DawWorkspace) -> Vec<Option<PathBuf>> {
-    ws.project()
-        .inserts()
-        .map(|(_, id)| ws.catalog().get(id).map(|entry| entry.path.clone()))
-        .collect()
-}
-
 fn watch_live_inputs(
     app: &DesktopStudioApp,
     run: &LiveRun,
@@ -212,7 +205,7 @@ fn watch_live_inputs(
 ) -> Result<SourceCheck, String> {
     // A blocking script holds exclusive access to all documents throughout
     // computation. File-backed sources can still change independently.
-    if !app.live_runs.background && !matches!(run.area, "msh" | "geo" | "media") {
+    if !app.live_runs.background && !matches!(run.area, "msh" | "geo" | "media" | "daw") {
         return Ok(Box::new(|_| Ok(true)));
     }
     match run.area {
@@ -257,16 +250,23 @@ fn watch_live_inputs(
             watch_source(app, move |app| input_file(app, &path))
         }
         "daw" => {
+            use crate::live_adapters::daw_mixdown::capture_inserts;
+
             let ws = app.daw_workspace().ok_or("no DAW song is open")?;
             let project = ws.project_snapshot();
             let bpm = ws.bpm().to_bits();
-            let plugins = daw_bindings(ws);
+            let plugins = capture_inserts(ws).map_err(|e| e.to_string())?;
             Ok(Box::new(move |app| {
-                Ok(app.daw_workspace().is_some_and(|ws| {
-                    Arc::ptr_eq(&project, &ws.project_snapshot())
-                        && bpm == ws.bpm().to_bits()
-                        && plugins == daw_bindings(ws)
-                }))
+                let Some(ws) = app.daw_workspace() else {
+                    return Ok(false);
+                };
+                // Master controls live outside Project. Normalization absorbs
+                // positive gain, but a muted master cannot be delivered.
+                Ok(Arc::ptr_eq(&project, &ws.project_snapshot())
+                    && bpm == ws.bpm().to_bits()
+                    && !ws.master_mute()
+                    && ws.master_gain() != 0.0
+                    && plugins == capture_inserts(ws).map_err(|e| e.to_string())?)
             }))
         }
         "media" => watch_source(app, |app| {

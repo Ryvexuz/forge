@@ -289,6 +289,31 @@ fn finish(app: &mut DesktopStudioApp, id: u64, cancelled: bool) {
 }
 
 #[test]
+fn muting_the_master_during_a_mix_blocks_publication_until_retry() {
+    let folder = Folder::new();
+    let mut app = project(&folder);
+    for (gain, muted) in [(1.0, true), (0.0, false)] {
+        let release = gate(&mut app);
+        let id = start(&mut app);
+        app.daw_workspace_mut()
+            .unwrap()
+            .set_master(gain, muted)
+            .unwrap();
+        release.send(()).unwrap();
+        wait_for_publication(&mut app, id);
+        assert!(app.bg_pool.job_info(id).unwrap().succeeded);
+        assert!(app.mode_status.contains("discarded"), "{}", app.mode_status);
+        assert!(app.artifact_index().unwrap().is_empty());
+        app.daw_workspace_mut()
+            .unwrap()
+            .set_master(1.0, false)
+            .unwrap();
+    }
+    let id = start(&mut app);
+    finish(&mut app, id, false);
+}
+
+#[test]
 fn every_decoded_stem_and_master_match_independent_reference_after_gain_edit() {
     let folder = Folder::new();
     let mut app = project(&folder);
@@ -466,6 +491,46 @@ static void record_call(char phase) {
     }
 
     #[test]
+    fn retired_mix_cancels_queued_clap_before_loading_the_old_plugin() {
+        let folder = Folder::new();
+        let mut app = project(&folder);
+        // The project on disk predates the insert. Reloading the same path
+        // must retire its queued job, even though its output cannot publish.
+        let marker = attach(&mut app, &folder, None);
+        let before = fs::read(&marker).unwrap();
+        let release = gate(&mut app);
+        let job = start(&mut app);
+        app.load_session_from_path(&folder.0.join("mix.bssession"))
+            .unwrap();
+        assert!(
+            app.daw_workspace()
+                .unwrap()
+                .project()
+                .inserts()
+                .next()
+                .is_none()
+        );
+        let status = app.mode_status.clone();
+        let records = app.workspace.context.doc.db.asset_count();
+        release.send(()).unwrap();
+        wait_for_publication(&mut app, job);
+        assert_eq!(
+            fs::read(&marker).unwrap(),
+            before,
+            "the previous session's queued worker loaded its retired insert"
+        );
+        app.jobs_panel.refresh_jobs(&app.bg_pool);
+        assert_eq!(
+            app.jobs_panel.job(job).unwrap().status,
+            desktop_studio::jobs_panel::JobStatus::Cancelled
+        );
+        assert_eq!(app.mode_status, status);
+        assert_eq!(app.workspace.context.doc.db.asset_count(), records);
+        assert!(app.artifact_index().unwrap().is_empty());
+        assert!(!folder.0.join("mix_artifacts/live/daw/song").exists());
+    }
+
+    #[test]
     fn cancellation_during_a_real_block_stops_before_the_next_and_releases_the_insert() {
         let folder = Folder::new();
         let mut app = project(&folder);
@@ -519,5 +584,86 @@ static void record_call(char phase) {
         assert_eq!(before, fs::read(&marker).unwrap());
         assert_eq!(app.artifact_index().unwrap().len(), 0);
         assert!(!folder.0.join("mix_artifacts/live/daw/song").exists());
+    }
+
+    fn replace_loaded_insert(folder: &Folder) {
+        let plugin = folder.0.join("gain.clap");
+        let replacement = folder.0.join("next.clap");
+        fs::copy(&plugin, &replacement).unwrap();
+        fs::rename(&replacement, &plugin).unwrap();
+    }
+
+    fn assert_discarded_mix(folder: &Folder, app: &DesktopStudioApp, message: &str) {
+        let prefix = desktop_studio::daw_mixdown_bridge::bridge_uri_prefix("song");
+        assert!(message.contains("discarded"), "{message}");
+        assert!(app.artifact_index().unwrap().is_empty());
+        assert!(
+            app.workspace
+                .context
+                .doc
+                .db
+                .records()
+                .all(|r| !r.uri.starts_with(&prefix))
+        );
+        assert!(!folder.0.join("mix_artifacts/live/daw/song").exists());
+    }
+
+    #[test]
+    fn insert_adoption_rechecks_a_ready_mix_before_frame_publication() {
+        let folder = Folder::new();
+        let mut app = project(&folder);
+        let marker = attach(&mut app, &folder, None);
+        let before = fs::read_to_string(&marker).unwrap();
+        let job = start(&mut app);
+        let deadline = Instant::now() + Duration::from_secs(120);
+        loop {
+            let info = app.bg_pool.job_info(job).unwrap();
+            if info.completed {
+                assert!(info.succeeded, "{info:?}");
+                break;
+            }
+            assert!(Instant::now() < deadline, "{info:?}");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_worker_calls(
+            &before,
+            &fs::read_to_string(&marker).unwrap(),
+            RATE.div_ceil(256),
+        );
+        replace_loaded_insert(&folder);
+        wait_for_publication(&mut app, job);
+        assert_discarded_mix(&folder, &app, &app.mode_status);
+    }
+
+    #[test]
+    fn insert_adoption_rechecks_a_blocking_script_after_processing() {
+        let folder = Folder::new();
+        let mut app = project(&folder);
+        let (mut coordinator, worker) = UnixStream::pair().unwrap();
+        coordinator
+            .set_read_timeout(Some(Duration::from_secs(120)))
+            .unwrap();
+        worker
+            .set_read_timeout(Some(Duration::from_secs(120)))
+            .unwrap();
+        let marker = attach(&mut app, &folder, Some(&worker));
+        let before = fs::read_to_string(&marker).unwrap();
+        let result = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let mut block = [0];
+                coordinator.read_exact(&mut block).unwrap();
+                assert_eq!(block, [b'1']);
+                // Keep the old module mapped and atomically replace its path.
+                replace_loaded_insert(&folder);
+                coordinator.write_all(b"1").unwrap();
+            });
+            app.run_script_text("daw_live_mixdown song")
+        });
+        assert_worker_calls(
+            &before,
+            &fs::read_to_string(&marker).unwrap(),
+            RATE.div_ceil(256),
+        );
+        assert_discarded_mix(&folder, &app, &result.expect_err("moved plug-in input"));
     }
 }
