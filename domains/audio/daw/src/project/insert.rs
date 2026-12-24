@@ -4,7 +4,7 @@ use audio_dsp::{
     plugin::{CLAP_PARAM_IS_AUTOMATABLE, ClapEvent, ClapPluginInstance},
 };
 
-const BLOCK: usize = 256;
+pub(super) const BLOCK: usize = 256;
 impl Insert {
     /// Events must lie inside the host track's visible `[start, start + length)`.
     pub(super) fn validate(&self, start: i64, length: i64) -> Result<()> {
@@ -67,6 +67,7 @@ impl Insert {
         p.flush_params().map_err(|e| e.to_string())?;
         p.load_state(state).map_err(|e| e.to_string())?;
         self.check(&p)?;
+        checkpoint()?;
         p.activate(f64::from(RATE), 1, BLOCK as u32)
             .map_err(|e| e.to_string())?;
         let mut events = self.events.iter().peekable();

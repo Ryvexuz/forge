@@ -97,13 +97,39 @@ pub fn live_mixdown_spec(
 struct InsertBinding {
     path: PathBuf,
     identity: PluginIdentity,
+    revision: InsertRevision,
+}
+
+/// Recheck the file selected at submission before loading it on the worker.
+/// This detects stale queued input. It cannot lock out an external writer.
+#[derive(PartialEq)]
+struct InsertRevision {
+    len: u64,
+    modified: std::time::SystemTime,
+    #[cfg(unix)]
+    identity: (u64, u64, i64, i64),
+    #[cfg(not(unix))]
+    created: Option<std::time::SystemTime>,
+}
+
+fn insert_revision(path: &Path) -> Result<InsertRevision, DawMixdownError> {
+    #[cfg(unix)]
+    use std::os::unix::fs::MetadataExt;
+    let failed = |e| song_err(&format!("inspect CLAP plugin {}", path.display()), e);
+    let meta = path.metadata().map_err(failed)?;
+    Ok(InsertRevision {
+        len: meta.len(),
+        modified: meta.modified().map_err(failed)?,
+        #[cfg(unix)]
+        identity: (meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec()),
+        #[cfg(not(unix))]
+        created: meta.created().ok(),
+    })
 }
 
 /// Bounded value settings carried alongside a shared immutable song.
 pub(crate) struct MixdownPlan {
-    options: LiveMixdownOptions,
-    program_frames: u64,
-    bpm: f64,
+    spec: DawMixdownSpec,
     inserts: Vec<InsertBinding>,
 }
 
@@ -123,10 +149,23 @@ impl MixdownPlan {
                 "the open DAW song has {stem_count} tracks and buses; the mixdown bridge takes at most {MAX_STEMS}"
             )));
         }
-        let program_frames = program_frames(project, options.fps)?;
+        let spec = DawMixdownSpec {
+            name: options.name.clone(),
+            sample_rate: DAW_SAMPLE_RATE,
+            fps: options.fps,
+            program_frames: program_frames(project, options.fps)?,
+            bpm: workspace.bpm(),
+            aux_delay_ms: 0.0,
+            aux_feedback: 0.0,
+            target_lufs: options.target_lufs,
+            max_true_peak_dbtp: options.max_true_peak_dbtp,
+            master_limiter: options.master_limiter,
+            stems: Vec::new(),
+        };
+        let samples_per_frame = spec.validate_program_settings()?;
         // Include padding to the next whole video frame. Enforce the existing
         // delivery budget before allocating even the first floating-point stem.
-        let samples = program_frames * u64::from(DAW_SAMPLE_RATE / options.fps) * stem_count as u64;
+        let samples = spec.program_frames * samples_per_frame * stem_count as u64;
         if samples > MAX_TOTAL_STEM_FRAMES {
             return Err(invalid(format!(
                 "total stem sample frames {samples} exceeds cap {MAX_TOTAL_STEM_FRAMES}"
@@ -150,18 +189,15 @@ impl MixdownPlan {
                     format!("CLAP plugin {id:?} has not been discovered"),
                 )
             })?;
+            let path = std::path::absolute(&entry.path)
+                .map_err(|e| song_err(&format!("locate CLAP plugin {id:?}"), e))?;
             inserts.push(InsertBinding {
-                path: std::path::absolute(&entry.path)
-                    .map_err(|e| song_err(&format!("locate CLAP plugin {id:?}"), e))?,
+                revision: insert_revision(&path)?,
+                path,
                 identity: entry.identity.clone(),
             });
         }
-        Ok(Self {
-            options: options.clone(),
-            program_frames,
-            bpm: workspace.bpm(),
-            inserts,
-        })
+        Ok(Self { spec, inserts })
     }
 
     pub(crate) fn render(
@@ -169,16 +205,17 @@ impl MixdownPlan {
         project: &Project,
         mut progress: impl FnMut(f32, &'static str) -> Result<(), String>,
     ) -> Result<LiveMixdown, DawMixdownError> {
-        let Self {
-            options,
-            program_frames,
-            bpm,
-            inserts,
-        } = self;
+        let Self { mut spec, inserts } = self;
         let mut plugins = Vec::with_capacity(inserts.len());
         for binding in inserts {
             progress(0.02, "loading DAW inserts").map_err(DawMixdownError::DawSession)?;
             let id = &binding.identity.id;
+            if insert_revision(&binding.path)? != binding.revision {
+                return Err(song_err(
+                    "render",
+                    format!("CLAP plugin {id:?} changed while queued"),
+                ));
+            }
             let plugin = ClapPluginInstance::load(&binding.path)
                 .map_err(|e| song_err(&format!("load CLAP plugin {id:?}"), e))?;
             if plugin.identity() != &binding.identity {
@@ -206,12 +243,21 @@ impl MixdownPlan {
         }
         let external_gain: Vec<_> = controls.iter().map(|(_, _, g, _)| g.is_some()).collect();
         let audio = project
-            .render_mixdown_stems(plugins, &external_gain, |done, total| {
-                progress(
-                    0.04 + 0.26 * done as f32 / total as f32,
-                    "rendering DAW tracks and aux returns",
-                )
-            })
+            .render_mixdown_stems(
+                plugins,
+                &external_gain,
+                |done, total| {
+                    progress(
+                        0.04 + 0.32 * done as f32 / total as f32,
+                        "rendering DAW tracks and aux returns",
+                    )
+                },
+                |name, samples| {
+                    let frames: Arc<[[f32; 2]]> =
+                        samples.into_iter().map(|f| f.map(|v| v as f32)).collect();
+                    (name.to_owned(), frames)
+                },
+            )
             .map_err(|e| song_err("render the open song", e))?;
         if audio.len() != controls.len()
             || audio
@@ -224,22 +270,16 @@ impl MixdownPlan {
 
         let mut used = BTreeSet::new();
         let mut sources = Vec::with_capacity(stem_count);
-        let mut stems = Vec::with_capacity(stem_count);
-        for ((source, pan, gain_db, mute), (_, samples)) in controls.into_iter().zip(audio) {
-            progress(
-                0.30 + 0.08 * stems.len() as f32 / stem_count as f32,
-                "converting DAW stems",
-            )
-            .map_err(DawMixdownError::DawSession)?;
-            let frames: Arc<[[f32; 2]]> = samples.iter().map(|f| f.map(|v| v as f32)).collect();
-            stems.push(StemSpec {
+        spec.stems.reserve(stem_count);
+        for ((source, pan, gain_db, mute), (_, frames)) in controls.into_iter().zip(audio) {
+            spec.stems.push(StemSpec {
                 name: stem_name(source, &mut used),
                 source: StemSource::Pcm(PcmAudio {
                     sample_rate: DAW_SAMPLE_RATE,
                     frames,
                 }),
                 start_frame: 0,
-                duration_frames: program_frames,
+                duration_frames: spec.program_frames,
                 pan,
                 gain_db: gain_db.unwrap_or(0.),
                 fade_in_frames: 0,
@@ -251,19 +291,6 @@ impl MixdownPlan {
             });
             sources.push(source.to_owned());
         }
-        let spec = DawMixdownSpec {
-            name: options.name,
-            sample_rate: DAW_SAMPLE_RATE,
-            fps: options.fps,
-            program_frames,
-            bpm,
-            aux_delay_ms: 0.0,
-            aux_feedback: 0.0,
-            target_lufs: options.target_lufs,
-            max_true_peak_dbtp: options.max_true_peak_dbtp,
-            master_limiter: options.master_limiter,
-            stems,
-        };
         progress(0.38, "checking DAW delivery settings").map_err(DawMixdownError::DawSession)?;
         spec.validate()?;
         Ok(LiveMixdown { spec, sources })

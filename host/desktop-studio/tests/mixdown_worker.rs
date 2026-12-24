@@ -250,7 +250,7 @@ fn gate(app: &mut DesktopStudioApp) -> mpsc::Sender<()> {
     release
 }
 
-fn finish(app: &mut DesktopStudioApp, id: u64, cancelled: bool) {
+fn wait_for_publication(app: &mut DesktopStudioApp, id: u64) {
     let compute = Instant::now();
     let deadline = compute + Duration::from_secs(120);
     while !app.bg_pool.job_info(id).unwrap().completed {
@@ -267,6 +267,10 @@ fn finish(app: &mut DesktopStudioApp, id: u64, cancelled: bool) {
         assert!(Instant::now() < deadline, "publication {}", app.mode_status);
     }
     eprintln!("publication frame {:?}", start.elapsed());
+}
+
+fn finish(app: &mut DesktopStudioApp, id: u64, cancelled: bool) {
+    wait_for_publication(app, id);
     if cancelled {
         assert!(
             app.mode_status.to_ascii_lowercase().contains("cancel"),
@@ -312,34 +316,67 @@ fn every_decoded_stem_and_master_match_independent_reference_after_gain_edit() {
 #[cfg(target_os = "linux")]
 mod clap {
     use super::*;
-    // Use the repository's real CLAP gain effect. Add one activation record per
-    // pass without replacing any of its processing, state or parameter code.
-    fn attach(app: &mut DesktopStudioApp, folder: &Folder) -> PathBuf {
+    use std::io::{Read, Write};
+    use std::os::{fd::AsRawFd, unix::net::UnixStream};
+
+    // Trace the repository's actual CLAP gain effect. The optional socket
+    // holds the first *processed* block so that cancellation cannot race it.
+    fn attach(app: &mut DesktopStudioApp, folder: &Folder, pause: Option<&UnixStream>) -> PathBuf {
         let source = include_str!("../../../domains/audio/daw/tests/fixtures/daw_inserts.c");
-        let marker = folder.0.join("activations");
+        let marker = folder.0.join("calls");
         let input = folder.0.join("gain.c");
         let plugin = folder.0.join("gain.clap");
-        let start = "    (void)rate;";
-        assert_eq!(source.matches(start).count(), 1);
-        let code = source.replace(
-            start,
-            r#"    (void)rate;
-    FILE *record = fopen(ACTIVATIONS, "a");
-    if (!record) return false;
-    fprintf(record, "%lu\n", (unsigned long)pthread_self());
-    fclose(record);"#,
-        );
-        fs::write(&input, format!("#include <pthread.h>\n{code}")).unwrap();
-        let built =
-            std::process::Command::new(std::env::var_os("CC").unwrap_or_else(|| "cc".into()))
-                .args(["-fPIC", "-shared", "-std=c11", "-pthread", "-I"])
-                .arg(audio_dsp::plugin::resolve_clap_include_dir().unwrap())
-                .arg(format!("-DACTIVATIONS={marker:?}"))
-                .arg(&input)
-                .arg("-o")
-                .arg(&plugin)
-                .output()
-                .unwrap();
+        let trace = r#"
+#include <pthread.h>
+#include <stdio.h>
+#include <sys/socket.h>
+static void record_call(char phase) {
+    FILE *record = fopen(CALLS, "a");
+    if (record) {
+        fprintf(record, "%c %lu\n", phase, (unsigned long)pthread_self());
+        fclose(record);
+    }
+}
+"#;
+        let mut code = format!("{trace}\n{source}");
+        for (method, event) in [
+            ("plugin_init", 'I'),
+            ("plugin_activate", 'A'),
+            ("plugin_stop", 'S'),
+            ("plugin_deactivate", 'D'),
+            ("plugin_destroy", 'X'),
+        ] {
+            let offset = code.find(&format!("CLAP_ABI {method}(")).unwrap();
+            let body = offset + code[offset..].find('{').unwrap() + 1;
+            code.insert_str(body, &format!(" record_call('{event}');"));
+        }
+        let done = "    return CLAP_PROCESS_CONTINUE;";
+        assert_eq!(code.matches(done).count(), 1);
+        let block = r#"
+    record_call('B');
+#ifdef PAUSE_FD
+    if (pr->steady_time == 0) {
+        char token = '1';
+        if (send(PAUSE_FD, &token, 1, MSG_NOSIGNAL) != 1 ||
+            recv(PAUSE_FD, &token, 1, 0) != 1) return CLAP_PROCESS_ERROR;
+    }
+#endif
+"#;
+        fs::write(&input, code.replace(done, &format!("{block}{done}"))).unwrap();
+        let mut cc =
+            std::process::Command::new(std::env::var_os("CC").unwrap_or_else(|| "cc".into()));
+        if let Some(fd) = pause {
+            cc.arg(format!("-DPAUSE_FD={}", fd.as_raw_fd()));
+        }
+        let built = cc
+            .args(["-fPIC", "-shared", "-std=c11", "-pthread", "-I"])
+            .arg(audio_dsp::plugin::resolve_clap_include_dir().unwrap())
+            .arg(format!("-DCALLS={marker:?}"))
+            .arg(&input)
+            .arg("-o")
+            .arg(&plugin)
+            .output()
+            .unwrap();
         assert!(
             built.status.success(),
             "{}",
@@ -352,15 +389,39 @@ mod clap {
         marker
     }
 
+    fn assert_worker_calls(before: &str, after: &str, blocks: usize) {
+        let owner = before.lines().last().unwrap().split_once(' ').unwrap().1;
+        let mut calls = String::new();
+        let mut worker = None;
+        for call in after.strip_prefix(before).unwrap().lines() {
+            let (phase, thread) = call.split_once(' ').unwrap();
+            assert_ne!(thread, owner, "plug-in {phase} ran on the UI thread");
+            assert_eq!(
+                thread,
+                *worker.get_or_insert(thread),
+                "plug-in changed thread"
+            );
+            calls.push_str(phase);
+        }
+        assert_eq!(calls, format!("IA{}SDX", "B".repeat(blocks)));
+    }
+
     #[test]
     fn queued_song_does_not_touch_clap_and_aux_sends_share_one_worker_pass() {
         let folder = Folder::new();
         let mut app = project(&folder);
-        let marker = attach(&mut app, &folder);
+        let marker = attach(&mut app, &folder, None);
+        let registered = fs::read(&marker).unwrap();
+        let err = app.run_script_text("daw_live_mixdown song 0").unwrap_err();
+        assert!(err.contains("target_lufs 0 outside"), "{err}");
+        assert_eq!(
+            fs::read(&marker).unwrap(),
+            registered,
+            "invalid settings loaded CLAP"
+        );
         expected(app.daw_workspace().unwrap(), &folder.0.join("legacy"));
         let observed = || fs::read_to_string(&marker).unwrap();
         let before = observed();
-        let owner = before.lines().last().unwrap();
         let gate = gate(&mut app);
         let now = Instant::now();
         let job = start(&mut app);
@@ -377,22 +438,17 @@ mod clap {
         compare(&folder, "legacy");
         assert_eq!(
             before, queued,
-            "CLAP was activated on the owner during preparation"
+            "CLAP was loaded on the owner during preparation"
         );
-        let new: Vec<_> = finished.strip_prefix(&before).unwrap().lines().collect();
-        assert_eq!(new.len(), 1, "insert was replayed for aux return");
-        assert_ne!(
-            new[0], owner,
-            "plugin must be instantiated and processed by the worker"
-        );
+        assert_worker_calls(&before, &finished, RATE.div_ceil(256));
     }
 
     #[test]
     fn cancelling_a_queued_mix_runs_no_inserts_or_publication() {
         let folder = Folder::new();
         let mut app = project(&folder);
-        let marker = attach(&mut app, &folder);
-        let before = fs::read(&marker).ok();
+        let marker = attach(&mut app, &folder, None);
+        let before = fs::read(&marker).unwrap();
         let gate = gate(&mut app);
         let job = start(&mut app);
         app.jobs_panel.refresh_jobs(&app.bg_pool);
@@ -404,8 +460,64 @@ mod clap {
         assert!(!folder.0.join("mix_artifacts/live/daw/song").exists());
         assert_eq!(
             before,
-            fs::read(&marker).ok(),
+            fs::read(&marker).unwrap(),
             "cancelled job already processed inserts"
         );
+    }
+
+    #[test]
+    fn cancellation_during_a_real_block_stops_before_the_next_and_releases_the_insert() {
+        let folder = Folder::new();
+        let mut app = project(&folder);
+        let (mut owner, worker) = UnixStream::pair().unwrap();
+        owner
+            .set_read_timeout(Some(Duration::from_secs(120)))
+            .unwrap();
+        worker
+            .set_read_timeout(Some(Duration::from_secs(120)))
+            .unwrap();
+        let marker = attach(&mut app, &folder, Some(&worker));
+        let before = fs::read_to_string(&marker).unwrap();
+        let id = start(&mut app);
+        let mut block = [0];
+        owner.read_exact(&mut block).unwrap();
+        assert_eq!(block, [b'1']);
+        let info = app.bg_pool.job_info(id).unwrap();
+        assert!(!info.completed && info.progress > 0. && info.progress < 1.);
+        assert!(info.summary.contains("rendering DAW tracks"), "{info:?}");
+        let now = Instant::now();
+        app.step_and_render().unwrap();
+        eprintln!("frame during CLAP processing {:?}", now.elapsed());
+        app.jobs_panel.refresh_jobs(&app.bg_pool);
+        assert!(app.jobs_panel.cancel_job(id));
+        owner.write_all(b"1").unwrap();
+        finish(&mut app, id, true);
+        assert_worker_calls(&before, &fs::read_to_string(&marker).unwrap(), 1);
+        assert_eq!(app.artifact_index().unwrap().len(), 0);
+        assert!(!folder.0.join("mix_artifacts/live/daw/song").exists());
+    }
+
+    #[test]
+    fn replacing_a_queued_insert_with_an_identical_file_prevents_loading_it() {
+        let folder = Folder::new();
+        let mut app = project(&folder);
+        let marker = attach(&mut app, &folder, None);
+        let before = fs::read(&marker).unwrap();
+        let release = gate(&mut app);
+        let id = start(&mut app);
+        let plugin = folder.0.join("gain.clap");
+        let replacement = folder.0.join("replacement.clap");
+        fs::copy(&plugin, &replacement).unwrap();
+        fs::rename(replacement, plugin).unwrap();
+        release.send(()).unwrap();
+        wait_for_publication(&mut app, id);
+        assert!(
+            app.mode_status.contains("changed while queued"),
+            "{}",
+            app.mode_status
+        );
+        assert_eq!(before, fs::read(&marker).unwrap());
+        assert_eq!(app.artifact_index().unwrap().len(), 0);
+        assert!(!folder.0.join("mix_artifacts/live/daw/song").exists());
     }
 }
