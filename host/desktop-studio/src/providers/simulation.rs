@@ -548,6 +548,14 @@ fn compute_study(
         .map(|u| u[1].abs())
         .fold(0.0_f64, f64::max);
     let max_von_mises_pa = solution.max_von_mises_pa;
+    // A direct call can supply a finite load outside the authored panel's
+    // range. Reject an unrepresentable preview before publishing any assets.
+    if cells == SOLID_CELLS
+        && (!((max_deflection_3d_m * 1000.0) as f32).is_finite()
+            || !((max_von_mises_pa / 1e6) as f32).is_finite())
+    {
+        return Err("FEM solution overflows the displayed mm or MPa value".into());
+    }
     let safety_factor =
         (max_von_mises_pa > 0.0).then(|| material.yield_strength_pa / max_von_mises_pa);
     let inertia_z = b_m * h_m.powi(3) / 12.0;
@@ -1055,7 +1063,35 @@ pub fn verify_fem_export(part: &PhysicalAssetRecord, payload: &[u8]) -> Result<(
     {
         return Err("FEM export material does not match the CAD part".into());
     }
-    verify_fem_convergence(data, mat.yield_strength_pa)
+    verify_fem_convergence(data, mat.yield_strength_pa)?;
+    // Convergence only compares two discretizations. It cannot validate the
+    // stress recovery method or turn the base yield ratio into a verified one.
+    if get("stress_verified")?.as_bool() != Some(false)
+        || get("safety_factor_verified")?.as_bool() != Some(false)
+        || string("safety_factor_basis")? != "yield_over_preview_peak"
+        || string("stress_recovery")? != "element_vertex_peak"
+    {
+        return Err("FEM export misrepresents preview stress or safety factor".into());
+    }
+    let base = part
+        .fem
+        .as_ref()
+        .ok_or("FEM part has no attached analysis")?;
+    let optional = |key: &str| match get(key)? {
+        Json::Null => Ok(None),
+        _ => float(key).map(Some),
+    };
+    if float("max_von_mises_pa")? != base.max_von_mises_pa
+        || float("stress_mpa")? != base.max_von_mises_pa / 1e6
+        || float("max_abs_y_m")? != base.max_displacement_m
+        || float("deflection_mm")? != base.max_displacement_m * 1000.0
+        || float("tet_max_deflection_mm")? != base.max_displacement_m * 1000.0
+        || optional("sf")? != base.safety_factor
+        || optional("natural_freq_hz")? != base.natural_freq_hz
+    {
+        return Err("FEM export disagrees with the attached base solution".into());
+    }
+    Ok(())
 }
 
 /// Recomputes the convergence verdict from the exported coarse and refined
@@ -1086,17 +1122,14 @@ fn verify_fem_convergence(data: &BTreeMap<String, Json>, yield_pa: f64) -> Resul
     };
     let cells = |obj: &BTreeMap<String, Json>| -> Result<[u64; 3], String> {
         let v = field(obj, "mesh_cells")?;
-        let axes: Vec<u64> = v
-            .as_array()
-            .map(|a| {
-                a.iter()
-                    .filter_map(Json::as_u64)
-                    .filter(|&n| n > 0)
-                    .collect()
-            })
-            .unwrap_or_default();
-        <[u64; 3]>::try_from(axes).map_err(|_| "FEM mesh_cells is not three positive counts".into())
+        let invalid = "FEM mesh_cells is not three positive counts";
+        let [x, y, z] = v.as_array().ok_or(invalid)? else {
+            return Err(invalid.into());
+        };
+        let count = |value: &Json| value.as_u64().filter(|&n| n > 0).ok_or(invalid);
+        Ok([count(x)?, count(y)?, count(z)?])
     };
+    let coarse = cells(data)?;
     let verified = flag(data, "mesh_convergence_verified")?;
     let status = field(data, "mesh_convergence_status")?;
     let status = status
@@ -1119,7 +1152,6 @@ fn verify_fem_convergence(data: &BTreeMap<String, Json>, yield_pa: f64) -> Resul
             false
         }
         Json::Object(fine) => {
-            let coarse = cells(data)?;
             let refined = cells(fine)?;
             if (0..3).any(|i| refined[i] <= coarse[i]) {
                 return forged(

@@ -24,7 +24,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use asset_db::{AssetDb, AssetId, AssetKind};
-use foundation::json::{JsonValue, to_json_pretty};
+use foundation::json::{JsonValue, parse_json, to_json_pretty};
 use foundation::sha256::sha256_hex;
 use live_link::LiveDocument;
 
@@ -294,7 +294,7 @@ pub fn run_sim_case(
         &solution,
         &beam_uri,
         &beam_sha,
-        beam_len,
+        &beam_solution_json,
         &profile_uri,
         &profile_sha,
         profile_len,
@@ -497,7 +497,7 @@ fn build_manifest_json(
     solution: &FemPipelineResult,
     beam_uri: &str,
     beam_sha: &str,
-    beam_bytes: u64,
+    beam_json: &str,
     profile_uri: &str,
     profile_sha: &str,
     profile_bytes: u64,
@@ -571,10 +571,44 @@ fn build_manifest_json(
             .natural_freq_hz
             .map_or(JsonValue::Null, JsonValue::Float),
     );
-    root.insert(
-        "mesh_convergence_verified".to_owned(),
-        JsonValue::Bool(solution.mesh_convergence_verified),
-    );
+    // The summary always describes the base solve. Copy the qualification
+    // and doubled mesh from the exact payload linked below. Reconstructing
+    // them from the f32 display values would give different change ratios.
+    let JsonValue::Object(mut evidence) = parse_json(beam_json)
+        .map_err(|e| SimCaseAdapterError::Publish(format!("read FEM evidence: {e}")))?
+    else {
+        return Err(SimCaseAdapterError::Publish(
+            "FEM report is not an object".into(),
+        ));
+    };
+    root.insert("result_mesh".into(), JsonValue::String("base".into()));
+    for key in [
+        "element",
+        "mesh_cells",
+        "support_model",
+        "load_location",
+        "loaded_mean_deflection_m",
+        "peak_position_m",
+        "stress_recovery",
+        "stress_verified",
+        "safety_factor_verified",
+        "safety_factor_basis",
+        "mesh_convergence_verified",
+        "mesh_convergence_status",
+        "mesh_convergence_tol_pct",
+        "refinement",
+        "converged_max_von_mises_pa",
+        "converged_sf",
+        "beam_model",
+        "beam_tip_deflection_mm",
+        "beam_midspan_deflection_mm",
+        "frequency_model",
+    ] {
+        let value = evidence
+            .remove(key)
+            .ok_or_else(|| SimCaseAdapterError::Publish(format!("FEM report lacks {key}")))?;
+        root.insert(key.into(), value);
+    }
 
     let artifacts = BTreeMap::from([
         (
@@ -582,7 +616,7 @@ fn build_manifest_json(
             JsonValue::Object(BTreeMap::from([
                 ("uri".to_owned(), JsonValue::String(beam_uri.to_owned())),
                 ("sha256".to_owned(), JsonValue::String(beam_sha.to_owned())),
-                ("bytes".to_owned(), JsonValue::Int(beam_bytes as i64)),
+                ("bytes".to_owned(), JsonValue::Int(beam_json.len() as i64)),
             ])),
         ),
         (
