@@ -65,7 +65,6 @@ const SUBPIX_HALF_I64: i64 = SUBPIX_ONE_I64 / 2;
 const SUBPIX_ONE_I128: i128 = 1 << SUBPIX_BITS;
 const SUBPIX_HALF_I128: i128 = SUBPIX_ONE_I128 / 2;
 const SUBPIX_SCALE_F64: f64 = SUBPIX_ONE_I64 as f64;
-const SUBPIX_AREA_MIN_F32: f32 = 0.15 * 256.0 * 256.0;
 const MAX_FAST_COORD_PX: f32 = 2_000_000.0;
 const MAX_WIDE_COORD_PX: f32 = 1e14;
 const MAX_FAST_DIM: usize = 65_536;
@@ -272,7 +271,7 @@ fn raster_tri_z_i64(
         area = -area;
     }
     let area_f = area as f32;
-    if area_f < SUBPIX_AREA_MIN_F32 {
+    if area == 0 {
         return;
     }
     let inv_area = 1.0 / area_f;
@@ -382,7 +381,7 @@ fn raster_tri_z_i128(
         area = -area;
     }
     let area_f = area as f32;
-    if area_f < SUBPIX_AREA_MIN_F32 {
+    if area == 0 {
         return;
     }
     let inv_area = 1.0 / area_f;
@@ -442,6 +441,19 @@ fn raster_tri_z_i128(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_subpixel_triangle_can_still_cover_a_sample() {
+        let tri = Projected {
+            points: [(0.4, 0.4, 1.), (0.6, 0.4, 1.), (0.5, 0.6, 1.)],
+            colors: [[1., 0., 0.]; 3],
+        };
+        let mut pixels = [0; 4];
+        let mut depth = [0.];
+        draw_rows(&[tri], &mut pixels, &mut depth, 1, 1, 1);
+        assert_eq!(pixels, [0, 0, 255, 255]);
+        assert!((depth[0] - 1.).abs() < f32::EPSILON);
+    }
 
     #[test]
     fn bands_match_serial_depth_and_color_across_uneven_boundaries() {
