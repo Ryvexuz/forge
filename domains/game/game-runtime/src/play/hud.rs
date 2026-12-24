@@ -530,12 +530,18 @@ impl PlayableGame {
             return;
         };
         let room = c.cols - 2 * MARGIN - 24;
-        let mut text = toast.as_str();
-        while text_width(text, 1) > room {
-            let mut chars = text.chars();
-            chars.next_back();
-            text = chars.as_str();
+        // Measure the visible UTF-8 prefix once, including when even the
+        // plate alone is wider than the viewport.
+        let mut width = -1;
+        let mut end = 0;
+        for (start, ch) in toast.char_indices() {
+            width += metrics(ch).1 + 1;
+            if width > room {
+                break;
+            }
+            end = start + ch.len_utf8();
         }
+        let text = &toast[..end];
         if text.is_empty() {
             return;
         }
