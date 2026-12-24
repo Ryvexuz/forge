@@ -1449,16 +1449,7 @@ impl DccStudioState {
     #[must_use]
     pub fn status_line(&self) -> String {
         if let Some(session) = &self.session {
-            let ik = if session.state.foot_ik.enabled { "on" } else { "off" };
-            let usd = match session.state.usd_active_backend {
-                Some(crate::dcc_stage::UsdBackendKind::PixarNative) => "pxr",
-                Some(crate::dcc_stage::UsdBackendKind::PureRust) => "rust",
-                None => "none",
-            };
-            format!(
-                "DCC t={:.2}s ik={ik} usd={usd} {}",
-                session.state.scrub_time_sec, session.state.active_clip_name
-            )
+            session.inspector_status()
         } else {
             self.last_status.clone()
         }

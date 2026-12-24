@@ -124,7 +124,7 @@ impl DesktopStudioApp {
 
     fn commit_project(&mut self, path: &Path, replace: bool) -> Result<PathBuf, String> {
         self.flush_pending_paint()?;
-        let capture = self.capture_project_for_save()?;
+        let capture = self.capture_project_to(Some(path))?;
         let project = self.project_destination(path)?;
         let key = project.key().to_owned();
         if replace {

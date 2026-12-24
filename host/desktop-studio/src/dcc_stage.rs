@@ -11,6 +11,7 @@
 //! - Clean geometry handoff (`DccStageGeometry` / `DccStageMesh`) for `dcc_lookdev` (`studio-render`).
 
 use crate::agent_studio_tools::access::FilePolicy;
+use crate::project_docs::artifact_index::ArtifactIndex;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::fs;
@@ -26,6 +27,7 @@ use animation_core::math::{Mat4 as AnimMat4, Quat as AnimQuat};
 use animation_core::skeleton::{Pose as AnimPose, Skeleton as AnimSkeleton};
 use character_assets::{CharacterGenConfig, generate_character_bundle, load_open_character};
 use foundation::json::{JsonOptions, JsonValue, parse_json_with_options, to_json_pretty};
+use foundation::sha256::sha256_reader;
 use rigging_tools::{
     LocalPose, Quat as RigQuat, Skeleton as RigSkeleton, SkinWeightTable, Vec3 as RigVec3,
     WorldPose, default_biped_skeleton, deform_dqs, evaluate_walk_pose, invert_world_poses,
@@ -957,48 +959,121 @@ pub fn load_rig_project_file(path: &Path) -> Result<(RigProject, RigRestMesh), D
 
 /// Loads a rigged glTF 2.0 character file (e.g. `rigged_biped.gltf`) via `animation_core::gltf_import`.
 pub fn load_rigged_gltf(path: &Path) -> Result<DccGltfRigAsset, DccStageError> {
-    load_rigged_gltf_in(path, None)
+    let (_, asset) = read_gltf_source(path, SourceContext::default())?;
+    asset.ok_or_else(|| DccStageError::Animation("missing glTF rig".into()))
 }
 
-fn load_rigged_gltf_in(
+fn read_gltf_source(
     path: &Path,
-    policy: Option<&FilePolicy>,
-) -> Result<DccGltfRigAsset, DccStageError> {
-    let bin_path = path.with_extension("bin");
-    if let Some(policy) = policy {
-        policy.check(&bin_path).map_err(DccStageError::Animation)?;
-        policy.check(path).map_err(DccStageError::Animation)?;
+    context: SourceContext<'_>,
+) -> Result<(StageReferences, Option<DccGltfRigAsset>), DccStageError> {
+    // Preserve the grant preflight for the implicit companion before opening
+    // the JSON. Explicit URIs are checked separately when encountered.
+    if let Some(policy) = context.policy {
+        policy
+            .check(&path.with_extension("bin"))
+            .map_err(DccStageError::Animation)?;
     }
-    let text = read_regular_string_capped(path, MAX_GLTF_JSON_BYTES, "glTF")
-        .map_err(DccStageError::Animation)?;
-    if let Some(policy) = policy {
-        policy.check(&bin_path).map_err(DccStageError::Animation)?;
-    }
-    let external_bin = match fs::symlink_metadata(&bin_path) {
-        Ok(meta) if meta.file_type().is_symlink() => {
-            return Err(DccStageError::Animation(format!(
-                "refusing symlinked glTF .bin sidecar `{}`",
-                bin_path.display()
-            )));
+    StageReferences::load(Subject::Rig, path, context, |references| {
+        let text = read_regular_string_capped(path, MAX_GLTF_JSON_BYTES, "glTF")
+            .map_err(DccStageError::Animation)?;
+        let document = rig_document(&text)?;
+        let mut buffer = None;
+        for entry in array(&document, "buffers") {
+            let declared = match entry.get("uri") {
+                Some(JsonValue::String(uri)) if uri.starts_with("data:") => continue,
+                Some(JsonValue::String(uri)) => sibling_uri(path, uri)?,
+                Some(_) => return Err(DccStageError::Animation("invalid buffer URI".into())),
+                None => path.with_extension("bin"),
+            };
+            // animation_core's skeletal reader takes one external buffer.
+            if buffer.as_ref().is_some_and(|prior| prior != &declared) {
+                return Err(DccStageError::Animation(
+                    "cannot bind several different external buffers to one rig".into(),
+                ));
+            }
+            buffer = Some(declared);
         }
-        Ok(meta) if meta.is_file() => {
-            read_regular_file_capped(&bin_path, MAX_GLTF_BIN_BYTES, "glTF .bin sidecar")
+        let bytes = if let Some(buffer) = buffer {
+            references.record(&buffer, "buffer", context)?;
+            references.require()?;
+            read_regular_file_capped(&buffer, MAX_GLTF_BIN_BYTES, "glTF buffer")
                 .map_err(DccStageError::Animation)?
+        } else {
+            Vec::new()
+        };
+        for image in array(&document, "images") {
+            references.image(image.get("uri").and_then(JsonValue::as_str), context)?;
         }
-        Ok(_) => Vec::new(),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
-        Err(e) => {
-            return Err(DccStageError::Animation(format!(
-                "failed to inspect `{}`: {e}",
-                bin_path.display()
-            )));
+        import_rig_proxy(&text, &bytes, Some(path.to_owned()))
+    })
+}
+
+fn array<'a>(document: &'a JsonValue, key: &str) -> &'a [JsonValue] {
+    document
+        .get(key)
+        .and_then(JsonValue::as_array)
+        .unwrap_or_default()
+}
+
+// Only the skeleton is imported. Reject dangling skin/node references before
+// that projection can silently turn a malformed subject into a valid capsule.
+fn rig_document(text: &str) -> Result<JsonValue, DccStageError> {
+    let document = foundation::json::parse_json(text)
+        .map_err(|e| DccStageError::Animation(format!("invalid glTF JSON: {e}")))?;
+    let nodes = array(&document, "nodes");
+    let skins = array(&document, "skins");
+    let valid_node = |index: &JsonValue| index.as_u64().is_some_and(|i| i < nodes.len() as u64);
+    for node in nodes {
+        if node
+            .get("skin")
+            .is_some_and(|s| s.as_u64().is_none_or(|i| i >= skins.len() as u64))
+        {
+            return Err(DccStageError::Animation(
+                "invalid node skin reference".into(),
+            ));
         }
-    };
-    parse_rigged_gltf(&text, &external_bin, Some(path.to_path_buf()))
+        if !array(node, "children").iter().all(valid_node) {
+            return Err(DccStageError::Animation(
+                "invalid child node reference".into(),
+            ));
+        }
+        for (field, length) in [("translation", 3), ("rotation", 4), ("scale", 3)] {
+            if node.get(field).is_some() && array(node, field).len() != length {
+                return Err(DccStageError::Animation(format!(
+                    "invalid {field} in rig node"
+                )));
+            }
+        }
+    }
+    for skin in skins {
+        let joints = array(skin, "joints");
+        let mut seen = std::collections::BTreeSet::new();
+        if joints.is_empty()
+            || !joints
+                .iter()
+                .all(|index| valid_node(index) && seen.insert(index.as_u64()))
+            || skin.get("skeleton").is_some_and(|index| !valid_node(index))
+        {
+            return Err(DccStageError::Animation(
+                "invalid skin joint reference".into(),
+            ));
+        }
+    }
+    Ok(document)
 }
 
 /// Parses rigged glTF 2.0 JSON text and builds a triangulated bind-pose mesh for DQS skinning.
 pub fn parse_rigged_gltf(
+    gltf_text: &str,
+    external_bin: &[u8],
+    source_path: Option<PathBuf>,
+) -> Result<DccGltfRigAsset, DccStageError> {
+    rig_document(gltf_text)?;
+    import_rig_proxy(gltf_text, external_bin, source_path)
+}
+
+fn import_rig_proxy(
     gltf_text: &str,
     external_bin: &[u8],
     source_path: Option<PathBuf>,
@@ -1143,9 +1218,17 @@ pub fn scrub_gltf_rig_pose(
     let (resolved_clip_name, mut pose, clip_duration) = if asset.imported.clips.is_empty() {
         ("rest".to_owned(), skel.rest_pose(), 1.0)
     } else {
-        let clip = clip_name
-            .and_then(|name| asset.imported.clips.iter().find(|c| c.name == name))
-            .unwrap_or(&asset.imported.clips[0]);
+        let clip = match clip_name {
+            Some(name) => asset
+                .imported
+                .clips
+                .iter()
+                .find(|c| c.name == name)
+                .ok_or_else(|| {
+                    DccStageError::Animation(format!("clip `{name}` not found in loaded rig"))
+                })?,
+            None => &asset.imported.clips[0],
+        };
         (
             clip.name.clone(),
             clip.sample(skel, time_sec, true),
@@ -2489,9 +2572,56 @@ impl DccStageState {
         Self::from_json_value(&val)
     }
 
+    fn source_paths(&mut self) -> impl Iterator<Item = &mut String> {
+        [
+            &mut self.usd_stage_path,
+            &mut self.rig_asset_path,
+            &mut self.character_asset_path,
+        ]
+        .into_iter()
+        .flatten()
+    }
+
+    // A path beneath the destination travels with the tree. No name search,
+    // filesystem probes or fallback to the old folder on a moved project.
+    pub(crate) fn relativize_sources(&mut self, destination: &Path) -> Result<(), DccStageError> {
+        let destination = std::path::absolute(destination)
+            .map_err(|e| DccStageError::Persistence(e.to_string()))?;
+        if let Some(folder) = destination.parent() {
+            for path in self.source_paths() {
+                if let Ok(local) = Path::new(path).strip_prefix(folder)
+                    && !local.as_os_str().is_empty()
+                    && local
+                        .components()
+                        .all(|c| matches!(c, Component::Normal(_)))
+                {
+                    *path = local.to_string_lossy().into_owned();
+                }
+            }
+        }
+        self.validate()
+    }
+
+    pub(crate) fn resolve_sources(&mut self, folder: &Path) -> Result<(), DccStageError> {
+        for path in self.source_paths() {
+            if Path::new(path).is_relative() {
+                *path = folder
+                    .join(&*path)
+                    .into_os_string()
+                    .into_string()
+                    .map_err(|_| {
+                        DccStageError::Persistence("Invalid UTF-8 in DCC asset path".into())
+                    })?;
+            }
+        }
+        self.validate()
+    }
+
     /// Writes this stage state as pretty JSON to `path`, refusing symlinked targets or parents.
     pub fn save_to_file(&self, path: &Path) -> Result<(), DccStageError> {
-        let text = self.to_json_string()?;
+        let mut stored = self.clone();
+        stored.relativize_sources(path)?;
+        let text = stored.to_json_string()?;
         write_safe_file(path, text.as_bytes(), "stage state").map_err(DccStageError::Persistence)
     }
 
@@ -2499,8 +2629,289 @@ impl DccStageState {
     pub fn load_from_file(path: &Path) -> Result<Self, DccStageError> {
         let raw = read_regular_string_capped(path, MAX_STAGE_STATE_JSON_BYTES, "stage state")
             .map_err(DccStageError::Persistence)?;
-        Self::from_json_string(&raw)
+        let mut state = Self::from_json_string(&raw)?;
+        if let Some(folder) = path.parent() {
+            state.resolve_sources(folder)?;
+        }
+        Ok(state)
     }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
+enum Subject {
+    Usd,
+    Rig,
+    Character,
+}
+
+impl Subject {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Usd => "usd",
+            Self::Rig => "rig",
+            Self::Character => "character",
+        }
+    }
+
+    fn path(self, state: &DccStageState) -> Option<&Path> {
+        match self {
+            Self::Usd => &state.usd_stage_path,
+            Self::Rig => &state.rig_asset_path,
+            Self::Character => &state.character_asset_path,
+        }
+        .as_deref()
+        .map(Path::new)
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct SourceContext<'a> {
+    policy: Option<&'a FilePolicy>,
+    index: Option<(&'a Path, &'a ArtifactIndex)>,
+    restoring: bool,
+}
+
+#[derive(Debug, Clone)]
+struct StageFile {
+    kind: &'static str,
+    path: PathBuf,
+    bytes: u64,
+    digest: String,
+}
+
+impl StageFile {
+    fn fingerprint(
+        path: &Path,
+        kind: &str,
+        policy: Option<&FilePolicy>,
+    ) -> Result<Option<(u64, String)>, DccStageError> {
+        if !check_referenced_asset_file(path, kind, policy)? {
+            return Ok(None);
+        }
+        fs::File::open(path)
+            .and_then(|mut f| sha256_reader(&mut f))
+            .map(Some)
+            .map_err(|e| {
+                DccStageError::Persistence(format!("unreadable {kind} {}: {e}", path.display()))
+            })
+    }
+
+    fn check(&self, policy: Option<&FilePolicy>) -> Result<(), DccStageError> {
+        let problem = match Self::fingerprint(&self.path, self.kind, policy)? {
+            None => "missing",
+            Some((bytes, digest)) if bytes == self.bytes && digest == self.digest => return Ok(()),
+            Some(_) => "changed",
+        };
+        Err(DccStageError::Persistence(format!(
+            "{problem} {} {}; reopen the intended source",
+            self.kind,
+            self.path.display()
+        )))
+    }
+}
+
+/// The v1 stage stores paths only. Existing project artifact records can
+/// corroborate an older capture. Otherwise only this load can be witnessed.
+#[derive(Debug, Clone)]
+struct StageReferences {
+    source: PathBuf,
+    files: Vec<StageFile>,
+    problem: Option<String>,
+    unverified: bool,
+    textures: usize,
+}
+
+// glTF names are URIs relative to the document, not paths relative to
+// Studio's current directory. Only a local file can supply a sidecar.
+fn sibling_uri(source: &Path, uri: &str) -> Result<PathBuf, DccStageError> {
+    let invalid = || DccStageError::Persistence(format!("invalid local asset URI {uri:?}"));
+    let mut bytes = uri.bytes();
+    let mut decoded = Vec::new();
+    while let Some(b) = bytes.next() {
+        if b == b'%' {
+            let mut digit = || {
+                bytes
+                    .next()
+                    .and_then(|d| char::from(d).to_digit(16))
+                    .ok_or_else(invalid)
+            };
+            decoded.push((digit()? * 16 + digit()?) as u8);
+        } else {
+            decoded.push(b);
+        }
+    }
+    let name = String::from_utf8(decoded).map_err(|_| invalid())?;
+    if name.is_empty() || name.starts_with("//") || name.contains(['\0', ':', '\\']) {
+        return Err(invalid());
+    }
+    Ok(source.with_file_name(name))
+}
+
+impl StageReferences {
+    fn image(
+        &mut self,
+        uri: Option<&str>,
+        context: SourceContext<'_>,
+    ) -> Result<(), DccStageError> {
+        self.textures += 1;
+        if let Some(uri) = uri.filter(|uri| !uri.starts_with("data:")) {
+            let image = sibling_uri(&self.source, uri)?;
+            self.record(&image, "texture", context)?;
+        }
+        Ok(())
+    }
+
+    fn record(
+        &mut self,
+        path: &Path,
+        kind: &'static str,
+        context: SourceContext<'_>,
+    ) -> Result<(), DccStageError> {
+        if self.files.iter().any(|file| file.path == path) {
+            return Ok(());
+        }
+        let Some((bytes, digest)) = StageFile::fingerprint(path, kind, context.policy)? else {
+            self.problem
+                .get_or_insert_with(|| format!("missing {kind} {}", path.display()));
+            return Ok(());
+        };
+        let saved = context
+            .index
+            .and_then(|(root, index)| index.by_path(path.strip_prefix(root).ok()?.to_str()?));
+        if let Some(record) = saved {
+            if record.bytes() != bytes || record.sha256() != digest {
+                self.problem
+                    .get_or_insert_with(|| format!("changed {kind} {}", path.display()));
+            }
+        } else if context.restoring {
+            self.unverified = true;
+        }
+        self.files.push(StageFile {
+            kind,
+            path: path.to_owned(),
+            bytes,
+            digest,
+        });
+        Ok(())
+    }
+
+    fn require(&self) -> Result<(), DccStageError> {
+        if let Some(issue) = &self.problem {
+            return Err(DccStageError::Persistence(issue.clone()));
+        }
+        Ok(())
+    }
+
+    fn check(&self, policy: Option<&FilePolicy>) -> Result<(), DccStageError> {
+        self.require()?;
+        for file in &self.files {
+            file.check(policy)?;
+        }
+        Ok(())
+    }
+
+    fn load<T>(
+        subject: Subject,
+        path: &Path,
+        context: SourceContext<'_>,
+        load: impl FnOnce(&mut Self) -> Result<T, DccStageError>,
+    ) -> Result<(Self, Option<T>), DccStageError> {
+        let mut references = Self {
+            source: path.to_owned(),
+            files: Vec::new(),
+            problem: None,
+            unverified: false,
+            textures: 0,
+        };
+        // Neither USD backend can apply a caller's grant to nested layers.
+        // Reject before even hashing the file, including if it appears late.
+        if subject == Subject::Usd && context.policy.is_some() {
+            if !check_referenced_asset_file(path, "USD stage", context.policy)? && context.restoring
+            {
+                references.problem = Some(format!("missing usd {}", path.display()));
+                return Ok((references, None));
+            }
+            return Err(DccStageError::Usd(
+                "Cannot authorize referenced USD layers under --out".into(),
+            ));
+        }
+        references.record(path, subject.label(), context)?;
+        if references.problem.is_some() && context.restoring {
+            return Ok((references, None));
+        }
+        references.require()?;
+        let data = match load(&mut references) {
+            Ok(data) => data,
+            Err(error) if context.restoring && context.policy.is_none() => {
+                if matches!(error, DccStageError::Persistence(_)) && references.problem.is_none() {
+                    return Err(error);
+                }
+                references
+                    .problem
+                    .get_or_insert_with(|| format!("invalid {}: {error}", subject.label()));
+                return Ok((references, None));
+            }
+            Err(error) => return Err(error),
+        };
+        // A native loader may have reopened several paths. Do not bind a
+        // result to different bytes if a source changed during that work.
+        if references.problem.is_none() {
+            references.check(context.policy)?;
+        }
+        Ok((references, Some(data)))
+    }
+}
+
+struct UsdSource {
+    inspection: UsdStageInspection,
+    geometry: Result<DccStageGeometry, DccStageError>,
+}
+
+fn read_usd_source(
+    path: &Path,
+    backend: Option<UsdBackendKind>,
+    time: Option<f64>,
+    context: SourceContext<'_>,
+) -> Result<(StageReferences, Option<UsdSource>), DccStageError> {
+    StageReferences::load(Subject::Usd, path, context, |references| {
+        let (scene, decision) = load_usd_scene_graceful(path, backend, time)?;
+        // The native bridge exposes texture bindings and composition errors,
+        // but no complete inventory of all participating layers.
+        references.unverified |= scene.backend == UsdBackendKind::PixarNative;
+        if let Some(error) = scene.metrics.composition_errors.first() {
+            references.problem = Some(format!("USD composition failed: {error}"));
+        }
+        for material in &scene.materials {
+            let preview = material.texture_bindings.iter().map(|b| &b.texture);
+            let material_x = material.materialx.iter().flat_map(|m| &m.textures);
+            for texture in preview.chain(material_x) {
+                references.textures += 1;
+                let file = texture
+                    .resolved_path
+                    .as_deref()
+                    .filter(|name| !name.is_empty())
+                    .unwrap_or(&texture.asset_path);
+                references.record(&path.with_file_name(file), "texture", context)?;
+            }
+        }
+        Ok(UsdSource {
+            inspection: summarize_usd_scene(path, &scene, &decision),
+            geometry: extract_usd_geometry(&scene, Some(path)),
+        })
+    })
+}
+
+fn read_character_source(
+    path: &Path,
+    context: SourceContext<'_>,
+) -> Result<(StageReferences, Option<OpenCharacterAsset>), DccStageError> {
+    StageReferences::load(Subject::Character, path, context, |references| {
+        let asset = load_open_character(path).map_err(DccStageError::Character)?;
+        for image in &asset.doc.images {
+            references.image(image.uri.as_deref(), context)?;
+        }
+        Ok(asset)
+    })
 }
 
 /// Interactive/headless live DCC stage session owning stage state, loaded USD inspection,
@@ -2508,8 +2919,12 @@ impl DccStageState {
 #[derive(Debug, Clone)]
 pub struct DccStageSession {
     pub state: DccStageState,
+    selected: Option<Subject>,
+    references: BTreeMap<Subject, StageReferences>,
+    policy: Option<FilePolicy>,
     pub usd_inspection: Option<UsdStageInspection>,
     usd_geometry: Option<DccStageGeometry>,
+    usd_geometry_error: Option<String>,
     pub rig_project: RigProject,
     pub rig_rest_mesh: RigRestMesh,
     pub gltf_rig: Option<DccGltfRigAsset>,
@@ -2524,8 +2939,12 @@ impl DccStageSession {
         let (rig_project, rig_rest_mesh) = default_biped_rig_project(1.0)?;
         let mut session = Self {
             state: DccStageState::default(),
+            selected: None,
+            references: BTreeMap::new(),
+            policy: None,
             usd_inspection: None,
             usd_geometry: None,
+            usd_geometry_error: None,
             rig_project,
             rig_rest_mesh,
             gltf_rig: None,
@@ -2544,28 +2963,54 @@ impl DccStageSession {
         preferred_backend: Option<UsdBackendKind>,
         time_code: Option<f64>,
     ) -> Result<&UsdStageInspection, DccStageError> {
-        let (scene, decision) = load_usd_scene_graceful(path, preferred_backend, time_code)?;
-        let inspection = summarize_usd_scene(path, &scene, &decision);
-        self.usd_geometry = extract_usd_geometry(&scene, Some(path)).ok();
+        let (references, source) =
+            read_usd_source(path, preferred_backend, time_code, self.context())?;
+        let source = source.ok_or_else(|| DccStageError::Usd("missing stage".into()))?;
+        self.references.insert(Subject::Usd, references);
+        self.selected = Some(Subject::Usd);
         self.state.usd_stage_path = Some(path.to_string_lossy().into_owned());
         self.state.usd_backend_preference = preferred_backend;
-        self.state.usd_active_backend = Some(inspection.active_backend);
         self.state.usd_time_code = time_code;
-        self.usd_inspection = Some(inspection);
+        self.install_usd(source);
         Ok(self.usd_inspection.as_ref().unwrap())
+    }
+
+    fn install_usd(&mut self, source: UsdSource) {
+        self.state.usd_active_backend = Some(source.inspection.active_backend);
+        self.usd_inspection = Some(source.inspection);
+        (self.usd_geometry, self.usd_geometry_error) = match source.geometry {
+            Ok(geometry) => (Some(geometry), None),
+            Err(error) => (None, Some(error.to_string())),
+        };
+    }
+
+    fn context(&self) -> SourceContext<'_> {
+        SourceContext {
+            policy: self.policy.as_ref(),
+            ..Default::default()
+        }
     }
 
     /// Loads a rigged glTF character (e.g. `rigged_biped.gltf`) and scrubs it at the current timestamp.
     pub fn load_rig_gltf(&mut self, path: &Path) -> Result<&SkinnedPoseSample, DccStageError> {
-        let asset = load_rigged_gltf(path)?;
+        let (references, asset) = read_gltf_source(path, self.context())?;
+        let asset = asset.ok_or_else(|| DccStageError::Animation("missing rig".into()))?;
+        let clip = asset.imported.clips.first();
+        let sample = scrub_gltf_rig_pose(
+            &asset,
+            clip.map(|clip| clip.name.as_str()),
+            self.state.scrub_time_sec,
+            Some(&self.state.foot_ik),
+            &self.state.ik_targets,
+        )?;
+        // A failing decode or first pose leaves the previous subject intact.
+        self.references.insert(Subject::Rig, references);
+        self.selected = Some(Subject::Rig);
         self.state.rig_asset_path = Some(path.to_string_lossy().into_owned());
-        if let Some(first_clip) = asset.imported.clips.first() {
-            self.state.active_clip_name = first_clip.name.clone();
-            self.state.clip_duration_sec = first_clip.duration.max(1e-6);
-        }
+        self.state.active_clip_name = sample.clip_name.clone();
+        self.state.clip_duration_sec = clip.map_or(1.0, |clip| clip.duration.max(1e-6));
         self.gltf_rig = Some(asset);
-        let t = self.state.scrub_time_sec;
-        self.scrub_pose(t)
+        Ok(self.last_pose.insert(sample))
     }
 
     /// Loads an artist-authored `.glb` or `.vrm` character via `open_human::load_open_character`.
@@ -2573,7 +3018,14 @@ impl DccStageSession {
         &mut self,
         path: &Path,
     ) -> Result<&DccCharacterSummary, DccStageError> {
-        let (asset, summary) = load_open_character_asset(path)?;
+        let (references, asset) = read_character_source(path, self.context())?;
+        let asset = asset.ok_or_else(|| DccStageError::Character("missing character".into()))?;
+        let summary = summarize_open_character(
+            &asset,
+            DccCharacterSource::OpenCharacterFile(path.to_owned()),
+        )?;
+        self.references.insert(Subject::Character, references);
+        self.selected = Some(Subject::Character);
         self.state.character_asset_path = Some(path.to_string_lossy().into_owned());
         self.state.use_procedural_character_fallback = false;
         self.open_character = Some(asset);
@@ -2623,24 +3075,81 @@ impl DccStageSession {
         Ok(self.last_pose.as_ref().unwrap())
     }
 
+    fn subject(&self) -> Subject {
+        if let Some(selected) = self.selected {
+            return selected;
+        }
+        // Legacy documents do not save an active slot. Keep their explicit
+        // character/rig preference, without treating the initial pose as an
+        // artist selection when only a USD stage was named.
+        if self.state.character_asset_path.is_some() || self.open_character.is_some() {
+            Subject::Character
+        } else if self.state.rig_asset_path.is_some() || self.gltf_rig.is_some() {
+            Subject::Rig
+        } else if self.state.usd_stage_path.is_some() {
+            Subject::Usd
+        } else if self.state.use_procedural_character_fallback {
+            Subject::Character
+        } else {
+            Subject::Rig
+        }
+    }
+
+    fn check_source(&self, subject: Subject) -> Result<(), DccStageError> {
+        match (subject.path(&self.state), self.references.get(&subject)) {
+            (None, None) => Ok(()),
+            (Some(path), Some(binding)) if binding.source == path => {
+                binding.check(self.policy.as_ref())
+            }
+            _ => Err(DccStageError::Persistence(format!(
+                "{} source changed or not loaded, reopen it explicitly",
+                subject.label()
+            ))),
+        }
+    }
+
+    fn confirm_source(&mut self, subject: Subject) -> Result<(), DccStageError> {
+        let check = self.check_source(subject);
+        if let Err(error) = &check
+            && let Some(binding) = self.references.get_mut(&subject)
+        {
+            binding.problem.get_or_insert_with(|| match error {
+                DccStageError::Persistence(message) => message.clone(),
+                _ => error.to_string(),
+            });
+        }
+        check
+    }
+
+    pub(crate) fn confirm_named_usd(&mut self) -> Result<(), DccStageError> {
+        if self.references.contains_key(&Subject::Usd) {
+            self.confirm_source(Subject::Usd)?;
+        }
+        Ok(())
+    }
+
     /// Extracts [`DccStageGeometry`] for the current posed & DQS-skinned rig.
     pub fn extract_rig_geometry(&mut self) -> Result<DccStageGeometry, DccStageError> {
-        if self.last_pose.is_none() {
-            let t = self.state.scrub_time_sec;
-            let _ = self.scrub_pose(t)?;
-        }
-        let pose = self.last_pose.as_ref().unwrap();
-        let src = self.state.rig_asset_path.as_ref().map(PathBuf::from);
-        pose.to_stage_geometry(&self.state.stage_name, src)
+        self.confirm_source(Subject::Rig)?;
+        let src = Subject::Rig.path(&self.state).map(Path::to_owned);
+        let label = self.state.stage_name.clone();
+        self.scrub_pose(self.state.scrub_time_sec)?
+            .to_stage_geometry(label, src)
     }
 
     /// Extracts [`DccStageGeometry`] for the loaded open-human character (or opt-in procedural fallback).
     pub fn extract_character_geometry(&self) -> Result<DccStageGeometry, DccStageError> {
+        self.check_source(Subject::Character)?;
+        self.character_geometry()
+    }
+
+    fn character_geometry(&self) -> Result<DccStageGeometry, DccStageError> {
         if let Some(asset) = &self.open_character {
             let src = self.state.character_asset_path.as_deref().map(Path::new);
             return extract_open_character_geometry(asset, src);
         }
-        if self.state.use_procedural_character_fallback {
+        if self.state.use_procedural_character_fallback && self.state.character_asset_path.is_none()
+        {
             let (geom, _) = extract_procedural_character_geometry(1, 0)?;
             return Ok(geom);
         }
@@ -2652,54 +3161,140 @@ impl DccStageSession {
     /// Returns cached [`DccStageGeometry`] from the currently opened OpenUSD stage, if it contains meshes.
     #[must_use]
     pub fn extract_usd_geometry(&self) -> Option<DccStageGeometry> {
+        self.check_source(Subject::Usd).ok()?;
         self.usd_geometry.clone()
     }
 
-    /// Returns the best active [`DccStageGeometry`] for headless lookdev rendering:
-    /// prefers loaded open-human character, then posed/skinned rig, then USD stage meshes,
-    /// then opt-in procedural fallback.
+    /// Returns the selected geometry after checking its inputs. Offline
+    /// inspection and pose scrubbing never authorize a substitute for output.
     pub fn active_lookdev_geometry(&mut self) -> Result<DccStageGeometry, DccStageError> {
-        if self.open_character.is_some() {
-            return self.extract_character_geometry();
+        match self.subject() {
+            Subject::Rig => self.extract_rig_geometry(),
+            Subject::Character => {
+                self.confirm_source(Subject::Character)?;
+                self.character_geometry()
+            }
+            Subject::Usd => {
+                self.confirm_source(Subject::Usd)?;
+                self.usd_geometry.clone().ok_or_else(|| {
+                    DccStageError::Usd(
+                        self.usd_geometry_error
+                            .clone()
+                            .unwrap_or_else(|| "no renderable USD mesh".into()),
+                    )
+                })
+            }
         }
-        if self.last_pose.is_some() || self.gltf_rig.is_some() {
-            return self.extract_rig_geometry();
+    }
+
+    fn describe(&self, subject: Subject) -> String {
+        let label = subject.label();
+        let proxy = if subject == Subject::Rig && self.state.rig_asset_path.is_some() {
+            " proxy"
+        } else {
+            ""
+        };
+        let Some(binding) = self.references.get(&subject) else {
+            return if subject.path(&self.state).is_some() {
+                format!("{label} not loaded{proxy}")
+            } else {
+                format!("{label} built-in")
+            };
+        };
+        if subject.path(&self.state) != Some(binding.source.as_path()) {
+            return format!("{label} changed{proxy}");
         }
-        if let Some(usd_geom) = self.extract_usd_geometry() {
-            return Ok(usd_geom);
+        if let Some(problem) = &binding.problem {
+            return format!("{label}{proxy} {problem}");
         }
-        if self.state.use_procedural_character_fallback {
-            return self.extract_character_geometry();
+        if subject == Subject::Usd && self.usd_geometry_error.is_some() {
+            return "usd inspection only".into();
         }
-        self.extract_rig_geometry()
+        let evidence = if binding.unverified {
+            " unverified"
+        } else {
+            ""
+        };
+        let textures = if binding.textures > 0 {
+            format!(" textures={} (material proxy)", binding.textures)
+        } else {
+            String::new()
+        };
+        format!("{label} loaded{proxy}{evidence}{textures}")
+    }
+
+    // Called for every draw. Check disk contents on load and before rendering,
+    // never from the inspector's paint loop.
+    pub(crate) fn inspector_status(&self) -> String {
+        let ik = if self.state.foot_ik.enabled {
+            "on"
+        } else {
+            "off"
+        };
+        format!(
+            "DCC {} t={:.2}s ik={ik} {}",
+            self.describe(self.subject()),
+            self.state.scrub_time_sec,
+            self.state.active_clip_name
+        )
+    }
+
+    fn live_backend(&self) -> &'static str {
+        self.usd_inspection
+            .as_ref()
+            .map(|inspection| usd_backend_to_str(inspection.active_backend))
+            .unwrap_or("none")
+    }
+
+    fn active_mesh_stats(&self) -> (usize, usize, usize, Aabb3) {
+        match self.subject() {
+            Subject::Usd => self
+                .usd_geometry
+                .as_ref()
+                .map(|g| (0, g.total_vertices, g.total_triangles, g.bounds)),
+            Subject::Character => self
+                .character_summary
+                .as_ref()
+                .map(|c| (0, c.vertex_count, c.triangle_count, c.bounds)),
+            Subject::Rig => self.last_pose.as_ref().map(|p| {
+                (
+                    p.bone_names.len(),
+                    p.skinned_positions.len(),
+                    p.indices.len(),
+                    p.bounds,
+                )
+            }),
+        }
+        .unwrap_or((
+            0,
+            0,
+            0,
+            Aabb3 {
+                min: [0.0; 3],
+                max: [0.0; 3],
+            },
+        ))
     }
 
     /// Returns a concise human-readable status line suitable for Studio mode panels.
     #[must_use]
     pub fn status_summary(&self) -> String {
-        let usd = self
-            .state
-            .usd_active_backend
-            .map(usd_backend_to_str)
-            .unwrap_or("none");
-        let verts = self
-            .last_pose
-            .as_ref()
-            .map(|p| p.skinned_positions.len())
-            .unwrap_or(0);
-        let tris = self
-            .last_pose
-            .as_ref()
-            .map(|p| p.indices.len())
-            .unwrap_or(0);
+        let (_, verts, tris, _) = self.active_mesh_stats();
+        let mut sources = vec![self.describe(self.subject())];
+        for subject in [Subject::Usd, Subject::Rig, Subject::Character] {
+            if subject != self.subject() && subject.path(&self.state).is_some() {
+                sources.push(self.describe(subject));
+            }
+        }
         format!(
-            "stage={} clip={} t={:.2}s usd={} verts={} tris={}",
+            "stage={} clip={} t={:.2}s usd={} verts={} tris={} subject={}",
             self.state.stage_name,
             self.state.active_clip_name,
             self.state.scrub_time_sec,
-            usd,
+            self.live_backend(),
             verts,
-            tris
+            tris,
+            sources.join(", ")
         )
     }
 
@@ -2707,34 +3302,15 @@ impl DccStageSession {
     /// `AssetDb` upsert idempotence (no timestamps, randomness, or host-specific paths).
     #[must_use]
     pub fn deterministic_mesh_descriptor_bytes(&self) -> Vec<u8> {
-        let usd_backend = self
-            .state
-            .usd_active_backend
-            .map(usd_backend_to_str)
-            .unwrap_or("none");
-        let (bones, verts, tris, bmin, bmax) = match &self.last_pose {
-            Some(pose) => (
-                pose.bone_names.len(),
-                pose.skinned_positions.len(),
-                pose.indices.len(),
-                pose.bounds.min,
-                pose.bounds.max,
-            ),
-            None => (
-                self.rig_project.skeleton.bones.len(),
-                self.rig_rest_mesh.positions.len(),
-                self.rig_rest_mesh.indices.len(),
-                [0.0, 0.0, 0.0],
-                [0.0, 0.0, 0.0],
-            ),
-        };
+        let (bones, verts, tris, bounds) = self.active_mesh_stats();
+        let (bmin, bmax) = (bounds.min, bounds.max);
         format!(
             "dcc_stage=v{};stage={};clip={};t={:.4};usd={};bones={};verts={};tris={};min={:.4},{:.4},{:.4};max={:.4},{:.4},{:.4}",
             self.state.schema_version,
             self.state.stage_name,
             self.state.active_clip_name,
             self.state.scrub_time_sec,
-            usd_backend,
+            self.live_backend(),
             bones,
             verts,
             tris,
@@ -2757,67 +3333,90 @@ impl DccStageSession {
     /// re-hydrating referenced regular non-symlink USD, rig, and character files when present
     /// on disk and evaluating the DQS-skinned pose at `state.scrub_time_sec`.
     pub fn from_state(state: DccStageState) -> Result<Self, DccStageError> {
-        Self::from_state_with_policy(state, None)
+        Self::restore(state, None, None)
     }
 
-    pub(crate) fn from_state_with_policy(
+    pub(crate) fn restore(
         state: DccStageState,
         policy: Option<&FilePolicy>,
+        index: Option<(&Path, &ArtifactIndex)>,
     ) -> Result<Self, DccStageError> {
         state.validate()?;
-        let mut session = Self::new()?;
-        session.state = state.clone();
-
-        if let Some(usd_path) = state.usd_stage_path.as_deref() {
-            let p = Path::new(usd_path);
-            if check_referenced_asset_file(p, "USD stage", policy)? {
-                // Both USD backends can follow composition arcs internally.
-                // Neither can apply the caller's grant to nested layers.
-                if policy.is_some() {
-                    return Err(DccStageError::Usd(
-                        "Cannot authorize referenced USD layers under --out".into(),
-                    ));
+        let context = SourceContext {
+            policy,
+            index,
+            restoring: true,
+        };
+        if let Some(policy) = policy {
+            for subject in [Subject::Usd, Subject::Rig, Subject::Character] {
+                if let Some(path) = subject.path(&state) {
+                    policy.check(path).map_err(DccStageError::Persistence)?;
                 }
-                let _ =
-                    session.open_usd_stage(p, state.usd_backend_preference, state.usd_time_code)?;
             }
         }
-        if let Some(rig_path) = state.rig_asset_path.as_deref() {
-            let p = Path::new(rig_path);
-            if check_referenced_asset_file(p, "rig asset", policy)? {
-                if p.extension().and_then(|e| e.to_str()) == Some("gltf") {
-                    let asset = load_rigged_gltf_in(p, policy)?;
-                    session.gltf_rig = Some(asset);
+        let mut session = Self::new()?;
+        session.state = state;
+        session.policy = policy.cloned();
+
+        if let Some(path) = Subject::Usd.path(&session.state) {
+            let (references, source) = read_usd_source(
+                path,
+                session.state.usd_backend_preference,
+                session.state.usd_time_code,
+                context,
+            )?;
+            session.references.insert(Subject::Usd, references);
+            if let Some(source) = source {
+                session.install_usd(source);
+            }
+        }
+        if let Some(path) = Subject::Rig.path(&session.state) {
+            let references = if path
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("gltf"))
+            {
+                let (mut references, asset) = read_gltf_source(path, context)?;
+                let clip = &session.state.active_clip_name;
+                if asset.as_ref().is_some_and(|asset| {
+                    !asset.imported.clips.is_empty()
+                        && !asset.imported.clips.iter().any(|c| &c.name == clip)
+                }) {
+                    references.problem = Some(format!("missing rig clip {clip}"));
                 } else {
-                    if let Some(policy) = policy {
-                        policy.check(p).map_err(DccStageError::Rig)?;
+                    session.gltf_rig = asset;
+                }
+                references
+            } else {
+                let (mut references, rig) =
+                    StageReferences::load(Subject::Rig, path, context, |_| {
+                        load_rig_project_file(path)
+                    })?;
+                if let Some((project, rest_mesh)) = rig {
+                    if project.weights.vertex_count != rest_mesh.positions.len() {
+                        references.problem = Some("rig skin does not match the proxy mesh".into());
                     }
-                    let (project, rest_mesh) = load_rig_project_file(p)?;
                     session.rig_project = project;
                     session.rig_rest_mesh = rest_mesh;
                 }
-            }
+                references
+            };
+            session.references.insert(Subject::Rig, references);
         }
-        if let Some(char_path) = state.character_asset_path.as_deref() {
-            let p = Path::new(char_path);
-            if check_referenced_asset_file(p, "character asset", policy)? {
-                if let Some(policy) = policy {
-                    policy.check(p).map_err(DccStageError::Character)?;
-                }
-                let (asset, summary) = load_open_character_asset(p)?;
+        if let Some(path) = Subject::Character.path(&session.state) {
+            let (references, asset) = read_character_source(path, context)?;
+            session.references.insert(Subject::Character, references);
+            if let Some(asset) = asset {
+                let summary = summarize_open_character(
+                    &asset,
+                    DccCharacterSource::OpenCharacterFile(path.to_owned()),
+                )?;
                 session.open_character = Some(asset);
                 session.character_summary = Some(summary);
             }
         }
 
-        // Restore exact persisted clip/scrub/lookdev state and re-evaluate pose at saved timestamp.
-        session.state.active_clip_name = state.active_clip_name;
-        session.state.clip_duration_sec = state.clip_duration_sec;
-        session.state.scrub_time_sec = state.scrub_time_sec;
-        session.state.foot_ik = state.foot_ik;
-        session.state.ik_targets = state.ik_targets;
-        session.state.lookdev = state.lookdev;
-        session.state.last_lookdev_output_png = state.last_lookdev_output_png;
+        // Retain a scrub-capable preview even if the named rig is offline.
+        // The source check prevents exposing it as the missing artist mesh.
         let t = session.state.scrub_time_sec;
         let _ = session.scrub_pose(t)?;
         Ok(session)

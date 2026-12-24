@@ -96,12 +96,20 @@ impl PreparedProjectDocs {
 /// entry under its key is removed so previously saved docs do not resurrect
 /// after being cleared/disabled.
 pub fn capture_all(app: &DesktopStudioApp, data: &mut StudioSessionData) -> Result<(), String> {
+    capture_all_to(app, data, None)
+}
+
+pub(crate) fn capture_all_to(
+    app: &DesktopStudioApp,
+    data: &mut StudioSessionData,
+    destination: Option<&Path>,
+) -> Result<(), String> {
     // Capture everything before editing the caller's snapshot. A replacement
     // can free a slot or space needed by a different document captured earlier.
     let changes = [
         (image_doc::DOC_KEY, image_doc::capture(app)?),
         (cad_part::DOC_KEY, cad_part::capture(app)?),
-        (dcc_stage::DOC_KEY, dcc_stage::capture(app)?),
+        (dcc_stage::DOC_KEY, dcc_stage::capture_to(app, destination)?),
         (media_ws::DOC_KEY, media_ws::capture(app)?),
         (sim_analysis::DOC_KEY, sim_analysis::capture(app)?),
         (dev_workspace::DOC_KEY, dev_workspace::capture(app)?),
@@ -183,9 +191,13 @@ pub(crate) fn prepare_all_in(
         .map_err(|e| format!("project document '{}' invalid: {e}", cad_part::DOC_KEY))?;
     let dcc_stage = data
         .studio_doc(dcc_stage::DOC_KEY)
-        .map(|payload| match policy {
-            Some(policy) => dcc_stage::prepare_with_policy(payload, project_dir, policy),
-            None => dcc_stage::prepare(payload),
+        .map(|payload| {
+            dcc_stage::prepare_in(
+                payload,
+                project_dir,
+                policy,
+                artifact_index.as_ref().map(|prepared| prepared.index()),
+            )
         })
         .transpose()
         .map_err(|e| format!("project document '{}' invalid: {e}", dcc_stage::DOC_KEY))?;
