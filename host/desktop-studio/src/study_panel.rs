@@ -264,27 +264,6 @@ impl DesktopStudioApp {
             return Err("Switch to CAD outside playtest for study commands".into());
         }
         let reply = self.study.apply(line)?;
-        // Saving, inspecting and playing the accepted revision leave a pending
-        // edit alone. A replacement or synchronous revision supersedes it.
-        if matches!(
-            line.split_whitespace().next(),
-            Some(
-                "study_new"
-                    | "study_open"
-                    | "study_reset"
-                    | "study_link"
-                    | "study_link_reload"
-                    | "study_edit"
-                    | "study_length"
-                    | "study_depth"
-                    | "study_height"
-                    | "study_load"
-                    | "study_support"
-                    | "study_material"
-            )
-        ) {
-            self.study.proposal = None;
-        }
         self.mode_status = reply.clone();
         Ok(reply)
     }
@@ -338,6 +317,10 @@ impl StudyPanel {
             };
             self.cam = None;
             self.link = None;
+            // A successful replacement retires the pending revision, even when
+            // the new project happens to have identical inputs. Merely viewing,
+            // saving or stepping the accepted revision leaves the proposal alone.
+            self.proposal = None;
             self.project = Some(project);
             self.dirty = name == "study_new";
             self.playing = false;
@@ -432,10 +415,14 @@ impl StudyPanel {
                     project.step(&input)?;
                 }
             }
-            ["study_reset"] => *project = EngineeringProject::decode(&project.encode()?)?,
+            ["study_reset"] => {
+                *project = EngineeringProject::decode(&project.encode()?)?;
+                self.proposal = None;
+            }
             _ => {
                 let next = revised(project.spec(), &words)?;
                 project.revise(next)?;
+                self.proposal = None;
                 self.dirty = true;
             }
         }
@@ -675,6 +662,7 @@ impl StudyPanel {
                 let project = ProfileProject::build(read_link(&path)?)?;
                 let reply = format!("Linked {}", project.report()?);
                 self.cam = None;
+                self.proposal = None;
                 self.project = None;
                 self.link = Some(LinkState {
                     path,
