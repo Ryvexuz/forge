@@ -420,7 +420,8 @@ impl DesktopStudioApp {
         );
         // Old jobs may replace this ordinary load notice with cancellation.
         // Later recovery and dependency warnings belong to the new session.
-        self.background_actions.cancel_import(&self.mode_status);
+        self.background_actions
+            .retire_session(&self.mode_status, &self.bg_pool);
         if loading_material && self.proc_graph.authored && !matches!(data.model, Some((true, _))) {
             self.show_authored_hero();
         }
