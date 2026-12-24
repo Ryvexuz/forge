@@ -323,6 +323,43 @@ struct ImportUndoEntry {
     layer_name: String,
     layer_index: usize,
     previous_active_layer: usize,
+    prior_brush: Option<u64>,
+}
+
+impl ImportUndoEntry {
+    fn new(
+        doc: &ImageDocument,
+        layer_index: usize,
+        previous_active_layer: usize,
+    ) -> Result<Self, ImageDocError> {
+        let layer_id = doc
+            .layer_id(layer_index)
+            .ok_or(ImageDocError::MissingLayer(layer_index))?;
+        Ok(Self {
+            doc_id: doc.doc_id(),
+            doc_width: doc.width(),
+            doc_height: doc.height(),
+            layer_id,
+            layer_name: doc.layers()[layer_index].name.clone(),
+            layer_index,
+            previous_active_layer,
+            prior_brush: doc.last_brush_id(),
+        })
+    }
+
+    fn same_document(&self, doc: &ImageDocument) -> bool {
+        self.doc_id == doc.doc_id()
+            && self.doc_width == doc.width()
+            && self.doc_height == doc.height()
+    }
+
+    fn same_layer(&self, doc: &ImageDocument) -> bool {
+        doc.layer_count() > 1
+            && doc.layer_id(self.layer_index) == Some(self.layer_id)
+            && doc
+                .layer(self.layer_index)
+                .is_some_and(|layer| layer.name == self.layer_name)
+    }
 }
 
 /// LIFO undo stack for layers added via picture import.
@@ -332,6 +369,36 @@ pub struct ImportHistory {
 }
 
 impl ImportHistory {
+    fn record(&mut self, entry: ImportUndoEntry) {
+        if self.entries.last().is_some_and(|prev| {
+            prev.doc_id != entry.doc_id
+                || prev.doc_width != entry.doc_width
+                || prev.doc_height != entry.doc_height
+        }) {
+            self.clear();
+        }
+        self.entries.push(entry);
+    }
+
+    fn check_undo(&mut self, doc: &ImageDocument) -> Result<ImportUndoEntry, ImageImportError> {
+        let entry = self
+            .entries
+            .last()
+            .cloned()
+            .ok_or(ImageImportError::UndoEmpty)?;
+        if !entry.same_document(doc) {
+            self.clear();
+        } else if !entry.same_layer(doc) {
+            self.entries.pop();
+        } else {
+            return Ok(entry);
+        }
+        Err(ImageImportError::UndoMismatch {
+            expected_index: entry.layer_index,
+            actual_layers: doc.layer_count(),
+        })
+    }
+
     /// Number of undoable imported layers currently recorded.
     #[must_use]
     pub fn len(&self) -> usize {
@@ -623,32 +690,7 @@ pub fn undo_imported_layer(
     doc: &mut ImageDocument,
     history: &mut ImportHistory,
 ) -> Result<ImageLayer, ImageImportError> {
-    let Some(entry) = history.entries.last().cloned() else {
-        return Err(ImageImportError::UndoEmpty);
-    };
-    let doc_matches = doc.doc_id() == entry.doc_id
-        && doc.width() == entry.doc_width
-        && doc.height() == entry.doc_height;
-    if !doc_matches {
-        history.clear();
-        return Err(ImageImportError::UndoMismatch {
-            expected_index: entry.layer_index,
-            actual_layers: doc.layer_count(),
-        });
-    }
-    let layer_matches = doc.layer_count() > 1
-        && entry.layer_index < doc.layer_count()
-        && doc.layer_id(entry.layer_index) == Some(entry.layer_id)
-        && doc
-            .layer(entry.layer_index)
-            .is_some_and(|l| l.name == entry.layer_name);
-    if !layer_matches {
-        let _ = history.entries.pop();
-        return Err(ImageImportError::UndoMismatch {
-            expected_index: entry.layer_index,
-            actual_layers: doc.layer_count(),
-        });
-    }
+    let entry = history.check_undo(doc)?;
     let removed = doc.remove_layer_preserving_history(entry.layer_index)?;
     let _ = history.entries.pop();
     Ok(removed)
@@ -840,9 +882,7 @@ fn push_decoded_layer(
     // the 8 MiB encoded cap) before mutating the live document or history.
     let mut candidate_doc = doc.clone();
     let layer_index = candidate_doc.push_layer(layer)?;
-    let layer_id = candidate_doc
-        .layer_id(layer_index)
-        .ok_or(ImageDocError::MissingLayer(layer_index))?;
+    let entry = ImportUndoEntry::new(&candidate_doc, layer_index, previous_active_layer)?;
     project_docs::image_doc::validate_encoded_size(
         &candidate_doc,
         layer_index,
@@ -853,25 +893,8 @@ fn push_decoded_layer(
         ImageImportError::LimitsExceeded(format!("image import exceeds project-save limit: {err}"))
     })?;
 
-    let doc_id = candidate_doc.doc_id();
-    let doc_width = candidate_doc.width();
-    let doc_height = candidate_doc.height();
     *doc = candidate_doc;
-
-    if history.entries.last().is_some_and(|e| {
-        e.doc_id != doc_id || e.doc_width != doc_width || e.doc_height != doc_height
-    }) {
-        history.clear();
-    }
-    history.entries.push(ImportUndoEntry {
-        doc_id,
-        doc_width,
-        doc_height,
-        layer_id,
-        layer_name: layer_name.clone(),
-        layer_index,
-        previous_active_layer,
-    });
+    history.record(entry);
 
     Ok(ImportedLayer {
         layer_index,
@@ -890,14 +913,14 @@ impl DesktopStudioApp {
         name: String,
         picture: DecodedPicture,
     ) -> Result<ImportedLayer, ImageImportError> {
-        let previous_active = self.workspace.interactive.active_image_layer_index();
+        let previous_active = self.workspace.interactive.editable_image_layer_index();
         let format = picture.format;
         let width = picture.width;
         let height = picture.height;
         let has_alpha = picture.has_alpha;
         let orientation = picture.orientation;
 
-        let mut candidate_doc = if let Some(doc) = self.workspace.interactive.image_doc.as_ref() {
+        let mut candidate_doc = if let Some(doc) = self.workspace.interactive.editable_image_doc() {
             let existing_tiles = count_doc_non_empty_tiles(doc);
             validate_saveable_import(
                 doc.width(),
@@ -935,12 +958,7 @@ impl DesktopStudioApp {
 
         let layer = picture.into_layer(name.clone(), BlendMode::Normal, 1.0)?;
         let layer_index = candidate_doc.push_layer(layer)?;
-        let layer_id = candidate_doc
-            .layer_id(layer_index)
-            .ok_or(ImageDocError::MissingLayer(layer_index))?;
-        let doc_id = candidate_doc.doc_id();
-        let doc_width = candidate_doc.width();
-        let doc_height = candidate_doc.height();
+        let entry = ImportUndoEntry::new(&candidate_doc, layer_index, previous_active)?;
 
         // Validate against project_docs::capture_all so both the 8 MiB image_doc
         // cap and the 8 MiB combined studio_docs cap are enforced with the real
@@ -959,20 +977,8 @@ impl DesktopStudioApp {
             )));
         }
 
-        if self.image_import.history.entries.last().is_some_and(|e| {
-            e.doc_id != doc_id || e.doc_width != doc_width || e.doc_height != doc_height
-        }) {
-            self.image_import.history.clear();
-        }
-        self.image_import.history.entries.push(ImportUndoEntry {
-            doc_id,
-            doc_width,
-            doc_height,
-            layer_id,
-            layer_name: name.clone(),
-            layer_index,
-            previous_active_layer: previous_active,
-        });
+        self.workspace.interactive.inactive_image_doc = None;
+        self.image_import.history.record(entry);
         self.workspace.interactive.image_preview_cache.invalidate();
 
         Ok(ImportedLayer {
@@ -988,7 +994,7 @@ impl DesktopStudioApp {
 
     /// Imports PNG, JPEG, or OpenEXR bytes as a new layer in the active Image Studio document.
     ///
-    /// If no multi-layer `ImageDocument` is active yet, initializes one sized to the
+    /// Resumes any hidden layers. If no document exists, initializes one sized to the
     /// imported picture via `ImageDocument::from_habit_canvas_scaled` (matching
     /// `ensure_image_doc`) so existing Habit artwork is preserved on the `"Base"` layer.
     pub fn import_image_bytes(
@@ -1013,50 +1019,83 @@ impl DesktopStudioApp {
         self.import_decoded_picture(layer_name_from_path(path), picture)
     }
 
-    /// Undoes the most recent picture import, removing the imported layer from the active document.
+    /// Explicit import undo also removes any strokes on the imported layer.
+    /// Other layers retain their own history, including in Habit view.
     pub fn undo_image_import(&mut self) -> Result<ImageLayer, ImageImportError> {
-        let Some(entry) = self.image_import.history.entries.last().cloned() else {
-            return Err(ImageImportError::UndoEmpty);
-        };
-        let Some(doc) = self.workspace.interactive.image_doc.as_mut() else {
-            self.image_import.history.clear();
+        let state = &mut self.workspace.interactive;
+        let history = &mut self.image_import.history;
+        let Some(doc) = state
+            .image_doc
+            .as_mut()
+            .or(state.inactive_image_doc.as_mut())
+        else {
+            let entry = history.entries.last().ok_or(ImageImportError::UndoEmpty)?;
+            let expected_index = entry.layer_index;
+            history.clear();
             return Err(ImageImportError::UndoMismatch {
-                expected_index: entry.layer_index,
+                expected_index,
                 actual_layers: 0,
             });
         };
-        let doc_matches = doc.doc_id() == entry.doc_id
-            && doc.width() == entry.doc_width
-            && doc.height() == entry.doc_height;
-        if !doc_matches {
-            self.image_import.history.clear();
-            return Err(ImageImportError::UndoMismatch {
-                expected_index: entry.layer_index,
-                actual_layers: doc.layer_count(),
-            });
-        }
-        let layer_matches = doc.layer_count() > 1
-            && entry.layer_index < doc.layer_count()
-            && doc.layer_id(entry.layer_index) == Some(entry.layer_id)
-            && doc
-                .layer(entry.layer_index)
-                .is_some_and(|l| l.name == entry.layer_name);
-        if !layer_matches {
-            let _ = self.image_import.history.entries.pop();
-            return Err(ImageImportError::UndoMismatch {
-                expected_index: entry.layer_index,
-                actual_layers: doc.layer_count(),
-            });
-        }
+        let entry = history.check_undo(doc)?;
         if doc.has_active_stroke() {
-            let _ = doc.finish_interactive_stroke();
+            doc.finish_interactive_stroke()?;
         }
-        let removed = undo_imported_layer(doc, &mut self.image_import.history)?;
-        self.workspace.interactive.image_active_layer = entry
+        let removed = doc.remove_layer_preserving_history(entry.layer_index)?;
+        history.entries.pop();
+        state.image_active_layer = entry
             .previous_active_layer
             .min(doc.layer_count().saturating_sub(1));
-        self.workspace.interactive.image_preview_cache.invalidate();
+        state.image_preview_cache.invalidate();
         Ok(removed)
+    }
+
+    /// The editor walks imports and strokes together. The public document
+    /// methods still expose brush-only undo and redo, and image_import_undo
+    /// still targets the most recent import explicitly.
+    pub(crate) fn step_image_history(&mut self, redo: bool) -> Result<(), ImageImportError> {
+        let state = &mut self.workspace.interactive;
+        let previous = state.active_image_layer_index();
+        let Some(doc) = state.image_doc.as_mut() else {
+            return Ok(());
+        };
+        if doc.has_active_stroke() {
+            doc.finish_interactive_stroke()?;
+        }
+        let history = &mut self.image_import.history;
+        if redo {
+            if let Some(index) = doc.redo_import_if_next()? {
+                let entry = ImportUndoEntry::new(doc, index, previous)?;
+                self.mode_status = format!("Restored imported layer '{}'", entry.layer_name);
+                history.record(entry);
+                state.image_active_layer = index;
+                state.image_preview_cache.invalidate();
+                return Ok(());
+            }
+        } else if let Some(entry) = history.entries.last()
+            && entry.same_document(doc)
+            && entry.same_layer(doc)
+            && doc.undo_import_if_latest(entry.layer_index, entry.prior_brush)?
+        {
+            state.image_active_layer = entry
+                .previous_active_layer
+                .min(doc.layer_count().saturating_sub(1));
+            self.mode_status = format!("Removed imported layer '{}'", entry.layer_name);
+            history.entries.pop();
+            state.image_preview_cache.invalidate();
+            return Ok(());
+        }
+
+        let change = if redo { doc.redo() } else { doc.undo() };
+        if change.is_some() {
+            let action = if redo { "redo" } else { "undo" };
+            self.mode_status = format!(
+                "image layer {action} (undo={} redo={})",
+                doc.undo_len(),
+                doc.redo_len()
+            );
+        }
+        Ok(())
     }
 }
 

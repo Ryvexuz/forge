@@ -106,17 +106,8 @@ impl DesktopStudioApp {
     }
 
     pub(super) fn ui_image_undo(&mut self) -> Result<(), String> {
-        if let Some(doc) = self.workspace.interactive.image_doc.as_mut() {
-            if doc.has_active_stroke() {
-                let _ = doc.finish_interactive_stroke();
-            }
-            if doc.undo().is_some() {
-                self.mode_status = format!(
-                    "image layer undo (undo={} redo={})",
-                    doc.undo_len(),
-                    doc.redo_len()
-                );
-            }
+        if self.workspace.interactive.image_doc_active() {
+            self.step_image_history(false).map_err(|e| e.to_string())?;
         } else if self.workspace.interactive.paint.undo() {
             let ver = self
                 .workspace
@@ -130,17 +121,8 @@ impl DesktopStudioApp {
     }
 
     pub(super) fn ui_image_redo(&mut self) -> Result<(), String> {
-        if let Some(doc) = self.workspace.interactive.image_doc.as_mut() {
-            if doc.has_active_stroke() {
-                let _ = doc.finish_interactive_stroke();
-            }
-            if doc.redo().is_some() {
-                self.mode_status = format!(
-                    "image layer redo (undo={} redo={})",
-                    doc.undo_len(),
-                    doc.redo_len()
-                );
-            }
+        if self.workspace.interactive.image_doc_active() {
+            self.step_image_history(true).map_err(|e| e.to_string())?;
         } else if self.workspace.interactive.paint.redo() {
             let ver = self
                 .workspace
@@ -247,16 +229,9 @@ impl DesktopStudioApp {
 
     pub(super) fn ui_image_toggle_layer_mode(&mut self) -> Result<(), String> {
         if self.workspace.interactive.image_doc_active() {
-            let synced = self
-                .workspace
-                .interactive
-                .disable_image_doc_returning_synced()?;
-            if synced {
-                let ver = self
-                    .workspace
-                    .interactive
-                    .paint
-                    .commit_to_asset_db(&mut self.workspace.context.doc.db)?;
+            if let Some(mut paint) = self.workspace.interactive.prepare_image_doc_exit()? {
+                let ver = paint.commit_to_asset_db(&mut self.workspace.context.doc.db)?;
+                self.workspace.interactive.paint = paint;
                 self.workspace.context.selected_uri =
                     Some("textures://hero/painted_albedo.png".to_string());
                 self.refresh_active_hero();
@@ -264,11 +239,12 @@ impl DesktopStudioApp {
             } else {
                 self.mode_status = "64x64 Habit canvas mode".to_string();
             }
+            let fresh_seed = self.image_doc_is_fresh_habit_seed();
+            self.workspace.interactive.hide_image_doc(fresh_seed);
         } else {
-            let dim = studio_shell::DEFAULT_IMAGE_DOC_DIM;
-            self.workspace.interactive.ensure_image_doc(dim, dim)?;
+            let (width, height) = self.workspace.interactive.resume_image_doc()?;
             self.workspace.interactive.sync_image_doc_preview()?;
-            self.mode_status = format!("multi-layer {dim}x{dim} active");
+            self.mode_status = format!("multi-layer {width}x{height} active");
         }
         Ok(())
     }
