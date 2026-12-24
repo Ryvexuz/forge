@@ -642,6 +642,14 @@ struct StagedFile {
     previous: Option<Revision>,
 }
 
+#[cfg(test)]
+thread_local! {
+    // Deterministically edit a live input or request cancellation as the
+    // owner validates the first incumbent. Never replace the actual hash.
+    static AFTER_TARGET_DIGEST: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::Cell::new(None) };
+}
+
 /// A run's staging folder and every change it makes under the project folder.
 /// Dropping it undoes those changes unless [`Self::keep`] was called.
 ///
@@ -786,6 +794,10 @@ impl StagedOutput {
                 ));
             }
             let (bytes, digest) = file_digest(&path, None)?;
+            #[cfg(test)]
+            if let Some(change) = AFTER_TARGET_DIGEST.take() {
+                change();
+            }
             if bytes != old.bytes() || digest != old.sha256() {
                 return Err(format!(
                     "live artifact '{}' changed since it was indexed. Choose another run name",
@@ -800,12 +812,21 @@ impl StagedOutput {
         Ok(())
     }
 
+    #[cfg(test)]
+    fn publish(&mut self, index: &mut ArtifactIndex) -> Result<(usize, bool), String> {
+        self.publish_checked(index, || Ok(()))
+    }
+
     /// Check the entire set before replacing anything, then recheck each
     /// destination at the move. The lock serializes Studio's file operations,
     /// not concurrent mutations by another process. The returned flag warns
     /// that older saves may still name a replaced revision. The index has no
     /// immutable history and cannot identify every other saved copy.
-    pub(crate) fn publish(&mut self, index: &mut ArtifactIndex) -> Result<(usize, bool), String> {
+    pub(crate) fn publish_checked<E: From<String>>(
+        &mut self,
+        index: &mut ArtifactIndex,
+        before_install: impl FnOnce() -> Result<(), E>,
+    ) -> Result<(usize, bool), E> {
         let mut created = lock_created_dirs();
         self.staging
             .check_empty(&self.destination, &self.replaced_dir())?;
@@ -820,7 +841,7 @@ impl StagedOutput {
         for file in &self.files {
             let record = &file.record;
             if !names.insert(record.path().to_ascii_lowercase()) || !uris.insert(record.uri()) {
-                return Err(format!("duplicate live artifact {}", record.path()));
+                return Err(format!("duplicate live artifact {}", record.path()).into());
             }
             regular_file(&self.destination.root.join(record.path()))?;
             self.staging.check_dir(
@@ -829,13 +850,14 @@ impl StagedOutput {
             )?;
             if !regular_metadata(&file.path)?.is_some_and(|meta| same_revision(&file.staged, &meta))
             {
-                return Err(format!("staged artifact changed: {}", file.path.display()));
+                return Err(format!("staged artifact changed: {}", file.path.display()).into());
             }
             if let Some(previous) = candidate.insert(record.clone())? {
                 changed |= previous.path() == record.path() && previous != *record;
             }
         }
         self.check_targets(index)?;
+        before_install()?;
         let count = self.install_files()?;
         *index = candidate;
         Ok((count, changed))
@@ -1560,6 +1582,144 @@ mod job_tests {
     impl Drop for Folder {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    mod late_publication {
+        use super::*;
+        use crate::geo_real_import::GEO_IMPORTED_TERRAIN_DOC_KEY as TERRAIN;
+
+        fn dem(path: &Path, scale: f64) {
+            gis_core::facade::GeoRaster::from_dem_grid(
+                &gis_core::DemGrid {
+                    ncols: 7,
+                    nrows: 5,
+                    xllcorner: 595_600.0,
+                    yllcorner: 5_181_050.0,
+                    cellsize: 30.0,
+                    nodata: -9999.0,
+                    data: (0..35).map(|i| 100.0 + scale * f64::from(i)).collect(),
+                },
+                "EPSG:32610",
+            )
+            .unwrap()
+            .write_geotiff(path)
+            .unwrap();
+        }
+
+        fn start(app: &mut DesktopStudioApp, name: &str, file: Option<&Path>) -> u64 {
+            let reply = app
+                .with_background_live_runs("geo_live_terrain", |app| {
+                    app.run_geo_live_terrain(name, file)
+                })
+                .unwrap();
+            reply.strip_prefix("job=").unwrap().parse().unwrap()
+        }
+
+        fn finished(app: &mut DesktopStudioApp, expected: &[u64]) {
+            let jobs = app.bg_pool.join_all();
+            for &id in expected {
+                assert!(
+                    jobs.iter().any(|j| j.job_id == id && j.succeeded),
+                    "{jobs:?}"
+                );
+            }
+        }
+
+        fn rerun(cancel: bool) {
+            let folder = Folder::new();
+            let mut app = DesktopStudioApp::new_cpu_preview();
+            app.save_project_as(&folder.0.join("site.bssession"))
+                .unwrap();
+            app.run_geo_live_terrain("ridge", None).unwrap();
+            let index = app.artifact_index().unwrap();
+            let db = app.workspace.context.doc.db.clone();
+            let path = folder.0.join("incoming.tif");
+            dem(&path, 1.0);
+            let job = start(&mut app, "ridge", Some(&path));
+            finished(&mut app, &[job]);
+            if cancel {
+                let token = app.jobs_panel.unregister_cancel_token(job).unwrap();
+                AFTER_TARGET_DIGEST.set(Some(Box::new(move || assert!(token.cancel()))));
+            } else {
+                let input = path.clone();
+                AFTER_TARGET_DIGEST.set(Some(Box::new(move || {
+                    fs::rename(&input, input.with_extension("old")).unwrap();
+                    dem(&input, 2.0);
+                })));
+            }
+            app.drain_completions();
+            assert!(AFTER_TARGET_DIGEST.take().is_none(), "no incumbent checked");
+            let status = if cancel {
+                "Cancelled live run"
+            } else {
+                "discarded"
+            };
+            assert!(app.mode_status.contains(status), "{}", app.mode_status);
+            assert_eq!(app.artifact_index().unwrap(), index);
+            assert_eq!(app.check_project_artifacts().unwrap().intact, 4);
+            let after = &app.workspace.context.doc.db;
+            assert_eq!(after.asset_count(), db.asset_count());
+            for record in db.records() {
+                assert_eq!(after.get_by_uri(&record.uri), Some(record));
+            }
+            let geo = folder.0.join("site_artifacts/live/geo");
+            assert_eq!(fs::read_dir(geo).unwrap().count(), 1);
+            app.run_geo_live_terrain("ridge", Some(&path)).unwrap();
+            assert_ne!(app.artifact_index().unwrap(), index);
+            assert_eq!(app.check_project_artifacts().unwrap().intact, 4);
+        }
+
+        #[test]
+        fn changed_dem_during_target_validation_discards_the_rerun() {
+            rerun(false);
+        }
+
+        #[test]
+        fn cancellation_during_target_validation_prevents_installation() {
+            rerun(true);
+        }
+
+        #[test]
+        fn independent_names_may_sync_the_same_missing_or_older_terrain_doc() {
+            for absent in [true, false] {
+                let folder = Folder::new();
+                let mut app = DesktopStudioApp::new_cpu_preview();
+                app.save_project_as(&folder.0.join("site.bssession"))
+                    .unwrap();
+                let old = folder.0.join("original.tif");
+                let current = folder.0.join("incoming.tif");
+                dem(&old, 1.0);
+                dem(&current, 2.0);
+                app.import_dem_from_path(&old).unwrap();
+                let prior = app.project_doc(TERRAIN).unwrap();
+                app.import_dem_from_path(&current).unwrap();
+                let expected = app.remove_project_doc(TERRAIN).unwrap();
+                assert_ne!(expected, prior);
+                if !absent {
+                    app.set_project_doc(TERRAIN, prior.clone()).unwrap();
+                }
+                let a = start(&mut app, "east", None);
+                let b = start(&mut app, "west", None);
+                finished(&mut app, &[a, b]);
+                app.drain_completions();
+                assert_eq!(app.project_doc(TERRAIN).as_ref(), Some(&expected));
+                assert_eq!(
+                    app.check_project_artifacts().unwrap().intact,
+                    8,
+                    "{}",
+                    app.mode_status
+                );
+                // A user replacing the synced document with a different valid
+                // terrain is still a real edit, even with the current grid cached.
+                let c = start(&mut app, "north", None);
+                finished(&mut app, &[c]);
+                app.set_project_doc(TERRAIN, prior.clone()).unwrap();
+                app.drain_completions();
+                assert!(app.mode_status.contains("discarded"), "{}", app.mode_status);
+                assert_eq!(app.project_doc(TERRAIN), Some(prior));
+                assert_eq!(app.check_project_artifacts().unwrap().intact, 8);
+            }
         }
     }
 

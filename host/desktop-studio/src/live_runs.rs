@@ -22,12 +22,12 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use crate::agent_studio_tools::access::FilePolicy;
-use crate::bridge_jobs::{BridgeJob, BridgeJobContext};
+use crate::bridge_jobs::{BridgeJob, BridgeJobContext, BridgeJobError};
 use crate::geo_real_import::{
     self, GEO_IMPORTED_TERRAIN_DOC_KEY, LAST_IMPORTED_TERRAIN_GRID_URI, LAST_IMPORTED_TERRAIN_URI,
 };
 use crate::iw6_script::clean;
-use crate::jobs_panel::PublicationOutcome;
+use crate::jobs_panel::{JobCancelToken, PublicationOutcome};
 pub use crate::live_adapters::sim_case;
 use crate::live_script::{BridgeCall, Destination, LIVE_VERBS, LiveOutput, LiveRun, StagedOutput};
 use crate::project_docs::artifact_index::ArtifactIndex;
@@ -41,6 +41,7 @@ use foundation::sha256::sha256;
 enum LiveFailure {
     Failed(String),
     Discarded(String),
+    Cancelled,
 }
 
 impl From<String> for LiveFailure {
@@ -256,7 +257,20 @@ fn watch_live_inputs(
         "sim" => watch_source(app, project_docs::sim_analysis::dirty_digest),
         "geo" => {
             let file = input.map(Path::to_owned);
-            watch_source(app, move |app| terrain_source(app, file.as_deref()))
+            let mut initial = terrain_source(app, file.as_deref())?;
+            Ok(Box::new(move |app| {
+                let current = terrain_source(app, file.as_deref())?;
+                // A sibling run may have synced the imported terrain while
+                // we were queued. Accept exactly that document, still checking
+                // the import record, grid and any external source revision.
+                if initial.document != current.document
+                    && let Some(info) =
+                        geo_real_import::last_imported_terrain(&app.workspace.context.doc)?
+                {
+                    initial.document = Some(geo_real_import::encode_remembered_terrain(&info)?);
+                }
+                Ok(initial == current)
+            }))
         }
         "msh" => {
             let path = input.ok_or("missing MSH source path")?.to_owned();
@@ -308,6 +322,9 @@ struct ActiveRun {
     /// `<area>/<name>`, for messages.
     title: String,
     job: BridgeJob<FinishedRun, String>,
+    // The generic bridge claim only merges into our private DB clone. Keep
+    // the host token live through validation of the public file set.
+    cancel: Option<JobCancelToken>,
 }
 
 /// The app's background live runs.
@@ -449,6 +466,7 @@ impl DesktopStudioApp {
         } else {
             self.publish_live(run).map_err(|error| match error {
                 LiveFailure::Failed(message) | LiveFailure::Discarded(message) => message,
+                LiveFailure::Cancelled => BridgeJobError::<String>::Cancelled.to_string(),
             })
         }
     }
@@ -500,15 +518,16 @@ impl DesktopStudioApp {
             destination,
             title,
             job,
+            cancel: None,
         })
     }
 
     /// Leaves `run` to the frame loop and the jobs panel.
-    fn track_live(&mut self, run: ActiveRun) -> String {
+    fn track_live(&mut self, mut run: ActiveRun) -> String {
         let job_id = run.job.job_id();
         // Unlike the pool's flag, the token also stops a finished run that has
         // not been published.
-        self.jobs_panel.register_publication(&run.job);
+        run.cancel = Some(self.jobs_panel.register_publication(&run.job));
         let completions = self.live_runs.completions();
         run.job
             .on_finished(move || completions.push(move |app| app.finish_tracked_live(job_id)));
@@ -524,11 +543,10 @@ impl DesktopStudioApp {
         };
         let run = active.remove(at);
         let title = run.title.clone();
-        let cancelled = run.job.is_cancelled();
         let current = run.session == self.session_identity;
         let status = match self.publish_live(run) {
             Ok(_) => PublicationOutcome::Published,
-            Err(_) if cancelled => {
+            Err(LiveFailure::Cancelled) => {
                 if current {
                     self.mode_status = format!("Cancelled live run {title}");
                 }
@@ -555,6 +573,9 @@ impl DesktopStudioApp {
 
     /// Waits for `run` and publishes its result into the open project.
     fn publish_live(&mut self, run: ActiveRun) -> Result<String, LiveFailure> {
+        if run.job.is_cancelled() {
+            return Err(LiveFailure::Cancelled);
+        }
         if self.session_identity != run.session
             || self.project_path().as_ref() != Some(&run.project)
         {
@@ -570,38 +591,60 @@ impl DesktopStudioApp {
         } = run
             .job
             .wait_and_commit(&mut db)
-            .map_err(|e| e.to_string())?
+            .map_err(|err| match err {
+                BridgeJobError::Cancelled => LiveFailure::Cancelled,
+                other => LiveFailure::Failed(other.to_string()),
+            })?
             .output;
 
-        if !(run.source)(self).map_err(|err| {
-            LiveFailure::Discarded(format!(
-                "source check failed, so the result was discarded: {err}"
-            ))
-        })? {
-            return Err(LiveFailure::Discarded(
-                "the live source changed, so its result was discarded".into(),
-            ));
-        }
         let mut index = self.artifact_index()?;
         output
             .check_destination(&run.index, &index)
             .map_err(LiveFailure::Discarded)?;
         let old_count = index.len();
-        let prev_geo_doc = if run.area == "geo" {
-            let prev = self.project_doc(GEO_IMPORTED_TERRAIN_DOC_KEY);
-            let _ = self.sync_remembered_geo_terrain_doc()?;
-            Some(prev)
-        } else {
-            None
+        let mut prev_geo_doc = None;
+        let before_install = || {
+            // Hashing the old destinations may itself take long enough for a
+            // source to change or for a detached panel token to be cancelled.
+            let cancelled = || {
+                run.cancel
+                    .as_ref()
+                    .is_some_and(JobCancelToken::is_cancelled)
+            };
+            if cancelled() {
+                return Err(LiveFailure::Cancelled);
+            }
+            let current = (run.source)(self);
+            if cancelled() {
+                return Err(LiveFailure::Cancelled);
+            }
+            if !current.map_err(|err| {
+                LiveFailure::Discarded(format!(
+                    "source check failed, so the result was discarded: {err}"
+                ))
+            })? {
+                return Err(LiveFailure::Discarded(
+                    "the live source changed, so its result was discarded".into(),
+                ));
+            }
+            if run.area == "geo" {
+                let prev = self.project_doc(GEO_IMPORTED_TERRAIN_DOC_KEY);
+                self.sync_remembered_geo_terrain_doc()?;
+                prev_geo_doc = Some(prev);
+            }
+            Ok(())
         };
-        let publish_result = output.publish(&mut index).and_then(|(files, changed)| {
-            let added = index.len() > old_count;
-            self.set_artifact_index(index)?;
-            Ok((files, changed, added))
-        });
+        let publish_result =
+            output
+                .publish_checked(&mut index, before_install)
+                .and_then(|(files, changed)| {
+                    let added = index.len() > old_count;
+                    self.set_artifact_index(index)?;
+                    Ok((files, changed, added))
+                });
         let (files, changed, added) = match publish_result {
             Ok(result) => result,
-            Err(mut err) => {
+            Err(LiveFailure::Failed(mut err)) => {
                 if let Some(prev) = prev_geo_doc {
                     match prev {
                         Some(text) => {
@@ -620,6 +663,8 @@ impl DesktopStudioApp {
                 }
                 return Err(LiveFailure::Failed(output.rollback_error(err)));
             }
+            // The final guard failed before any install or document mutation.
+            Err(error) => return Err(error),
         };
         let cleanup = output.keep();
         self.workspace.context.doc.db = db;
