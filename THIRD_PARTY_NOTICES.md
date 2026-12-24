@@ -7,7 +7,7 @@ This document provides machine-verified third-party license notices, copyright a
 ## Supply-Chain Zero-GPL Summary
 
 - **Root Harness (`crates/broadsword`):** `1` workspace crate, `0` external third-party crates (pure Rust `std`-only).
-- **Forge Workspace (`projects/forge`):** `63` workspace crates, `324` resolved external third-party crates (`cargo metadata --format-version 1 --offline --locked`), **0 GPL/AGPL-only crates** (dual-licensed `r-efi 7.2.0` (`MIT OR Apache-2.0 OR LGPL-2.1-or-later`) is consumed under `MIT` / `Apache-2.0`).
+- **Forge Workspace (`projects/forge`):** `65` workspace crates, `330` resolved external third-party crates (`cargo metadata --format-version 1 --offline --locked`), **0 GPL/AGPL-only crates** (dual-licensed `r-efi 7.2.0` (`MIT OR Apache-2.0 OR LGPL-2.1-or-later`) is consumed under `MIT` / `Apache-2.0`).
 - **Native C/C++ Bundles (`shared/native/`):** `10` staged bundles (`0` GPL-linked libraries; dynamic unmodified LGPL only for `ffmpeg-lgpl`, `occt`, `proj-gdal`; `libx264`/`libx265`/`xvid` excluded; `libopenh264` enabled).
 - **Automated Gate:** `python -I -B scripts/check_licenses.py` and `python -I -B scripts/native_deps.py verify-manifest`.
 
@@ -15,7 +15,7 @@ This document provides machine-verified third-party license notices, copyright a
 
 ## 1. Forge Workspace Resolved Third-Party Rust Crates
 
-Total resolved external crate packages from `cargo metadata --format-version 1 --offline --locked`: **324**.
+Total resolved external crate packages from `cargo metadata --format-version 1 --offline --locked`: **330**.
 
 Key adopted libraries include `faer` (`0.24.4`, `MIT`), `libm` (`0.2.16`, `MIT`), `wgpu` (`24.0.5`, `MIT OR Apache-2.0`), `rapier3d` (`0.36.1`, `Apache-2.0`), `parry3d` (`0.31.1`, `Apache-2.0`), `robust` (`1.2.0`, `MIT/Apache-2.0`), `meshopt` (`0.7.0`, `MIT`), `rkyv` (`0.8.18`, `MIT`), `lz4_flex` (`0.14.2`, `MIT`), `rustfft` (`6.4.1`, `MIT OR Apache-2.0`), `tree-sitter` (`0.27.2`, `MIT`), `wasmi` (`2.0.5`, `MIT OR Apache-2.0`), `exr` (`1.74.3`, `BSD-3-Clause`), `png` (`0.17.16`, `MIT OR Apache-2.0`), `rustybuzz` (`0.20.1`, `MIT`), `ttf-parser` (`0.25.1`, `MIT OR Apache-2.0`), and `openusd` / `openusd-schemas` (`0.9.0`, `MIT OR Apache-2.0`).
 
@@ -36,6 +36,7 @@ Key adopted libraries include `faer` (`0.24.4`, `MIT`), `libm` (`0.2.16`, `MIT`)
 | `bitflags` | `1.3.2` | `MIT/Apache-2.0` | https://github.com/bitflags/bitflags | The Rust Project Developers |
 | `bitflags` | `2.13.2` | `MIT OR Apache-2.0` | https://github.com/bitflags/bitflags | The Rust Project Developers |
 | `block` | `0.1.6` | `MIT` | http://github.com/SSheldon/rust-block | Steven Sheldon |
+| `bstr` | `1.14.0` | `MIT OR Apache-2.0` | https://github.com/BurntSushi/bstr | Andrew Gallant <jamslam@gmail.com> |
 | `bumpalo` | `3.20.4` | `MIT OR Apache-2.0` | https://github.com/fitzgen/bumpalo | Nick Fitzgerald <fitzgen@gmail.com> |
 | `bytecheck` | `0.8.3` | `MIT` | https://github.com/rkyv/bytecheck | David Koloski <djkoloski@gmail.com> |
 | `bytecheck_derive` | `0.8.3` | `MIT` | https://github.com/rkyv/bytecheck | David Koloski <djkoloski@gmail.com> |
@@ -131,6 +132,7 @@ Key adopted libraries include `faer` (`0.24.4`, `MIT`), `libm` (`0.2.16`, `MIT`)
 | `jni-sys` | `0.3.1` | `MIT OR Apache-2.0` | https://github.com/jni-rs/jni-sys | Steven Fackler <sfackler@gmail.com> |
 | `jni-sys` | `0.4.1` | `MIT OR Apache-2.0` | https://github.com/jni-rs/jni-sys | Steven Fackler <sfackler@gmail.com>, Robert Bragg <robert@sixbynine.org> |
 | `jni-sys-macros` | `0.4.1` | `MIT OR Apache-2.0` | https://github.com/jni-rs/jni-sys | Robert Bragg <robert@sixbynine.org> |
+| `jobserver` | `0.1.36` | `MIT OR Apache-2.0` | https://github.com/rust-lang/jobserver-rs | Alex Crichton <alex@alexcrichton.com> |
 | `jpeg-encoder` | `0.6.1` | `(MIT OR Apache-2.0) AND IJG` | https://github.com/vstroebel/jpeg-encoder | Volker Ströbel <volkerstroebel@mysurdity.de> |
 | `js-sys` | `0.3.107` | `MIT OR Apache-2.0` | https://github.com/wasm-bindgen/wasm-bindgen/tree/master/crates/js-sys | The wasm-bindgen Developers |
 | `khronos-egl` | `6.0.0` | `MIT/Apache-2.0` | https://github.com/timothee-haudebourg/khronos-egl | Timothée Haudebourg <author@haudebourg.net>, Sean Kerr <sean@metatomic.io> |
@@ -147,14 +149,18 @@ Key adopted libraries include `faer` (`0.24.4`, `MIT`), `libm` (`0.2.16`, `MIT`)
 | `logos` | `0.16.2` | `MIT OR Apache-2.0` | https://github.com/maciejhirsz/logos | Maciej Hirsz <hello@maciej.codes>, Jérome Eertmans (maintainer) <jeertmans@icloud.com> |
 | `logos-codegen` | `0.16.2` | `MIT OR Apache-2.0` | https://github.com/maciejhirsz/logos | Maciej Hirsz <hello@maciej.codes>, Jérome Eertmans (maintainer) <jeertmans@icloud.com> |
 | `logos-derive` | `0.16.2` | `MIT OR Apache-2.0` | https://github.com/maciejhirsz/logos | Maciej Hirsz <hello@maciej.codes>, Jérome Eertmans (maintainer) <jeertmans@icloud.com> |
+| `luau0-src` | `0.24.1+luau748` | `MIT` | https://github.com/mlua-rs/luau-src-rs | Aleksandr Orlenko; bundles Luau 0.748, Copyright (c) 2019-2024 Roblox Corporation, Copyright (c) 1994-2019 Lua.org, PUC-Rio |
 | `lz4_flex` | `0.14.2` | `MIT` | https://github.com/pseitz/lz4_flex | Pascal Seitz <pascal.seitz@gmail.com>, Arthur Silva <arthurprs@gmail.com>, ticki <Ticki@users.noreply.github.com> |
 | `malloc_buf` | `0.0.6` | `MIT` | https://github.com/SSheldon/malloc_buf | Steven Sheldon |
 | `matrixmultiply` | `0.3.11` | `MIT/Apache-2.0` | https://github.com/bluss/matrixmultiply/ | bluss, R. Janis Goldschmidt |
+| `maybe-dangling` | `0.1.2` | `Zlib OR MIT OR Apache-2.0` | https://github.com/danielhenrymantilla/maybe-dangling.rs | Daniel Henry-Mantilla <daniel.henry.mantilla@gmail.com> |
 | `memchr` | `2.8.4` | `Unlicense OR MIT` | https://github.com/BurntSushi/memchr | Andrew Gallant <jamslam@gmail.com>, bluss |
 | `meshopt` | `0.7.0` | `MIT OR Apache-2.0` | https://github.com/gwihlidal/meshopt-rs | Graham Wihlidal <graham@wihlidal.ca> |
 | `metal` | `0.31.0` | `MIT OR Apache-2.0` | https://github.com/gfx-rs/metal-rs | gfx-rs developers |
 | `miniz_oxide` | `0.8.9` | `MIT OR Zlib OR Apache-2.0` | https://github.com/Frommi/miniz_oxide/tree/master/miniz_oxide | Frommi <daniil.liferenko@gmail.com>, oyvindln <oyvindln@users.noreply.github.com>, Rich Geldreich richgel99@gmail.com |
 | `miniz_oxide` | `0.9.1` | `MIT OR Zlib OR Apache-2.0` | https://github.com/Frommi/miniz_oxide/tree/master/miniz_oxide | Frommi <daniil.liferenko@gmail.com>, oyvindln <oyvindln@users.noreply.github.com>, Rich Geldreich richgel99@gmail.com |
+| `mlua` | `0.12.3` | `MIT` | https://github.com/mlua-rs/mlua | Aleksandr Orlenko <zxteam@pm.me>, kyren <catherine@kyju.org> |
+| `mlua-sys` | `0.14.0` | `MIT` | https://github.com/mlua-rs/mlua | Aleksandr Orlenko <zxteam@pm.me> |
 | `multiversion` | `0.8.1` | `MIT OR Apache-2.0` | https://github.com/calebzulawski/multiversion | Caleb Zulawski <caleb.zulawski@gmail.com> |
 | `multiversion-macros` | `0.8.1` | `MIT OR Apache-2.0` | https://github.com/calebzulawski/multiversion | Caleb Zulawski <caleb.zulawski@gmail.com> |
 | `munge` | `0.4.7` | `MIT` | https://github.com/djkoloski/munge | David Koloski <djkoloski@gmail.com> |
@@ -508,6 +514,7 @@ integrity on load in pure Rust (`std`).
 | Khronos `MetalRoughSpheres.glb` & screenshot | `projects/forge/domains/render/render/tests/fixtures/khronos/MetalRoughSpheres/` | `CC-BY-4.0` | Copyright 2017, Analytical Graphics, Inc., credits Ed Mackey (`KhronosGroup/glTF-Sample-Assets` commit `e124e8d8d7330a5372bc2b4d00d39a4a9d7997ea`) |
 | OpenUSD `Kitchen_set` | `shared/native/openusd-fixtures/` | `TOST-1.0` | Pixar OpenUSD sample scene (`https://openusd.org/files/Kitchen_set.zip`) |
 | Synthetic Test Fonts (`ForgeLatin`, `ForgeLatinBold`, `ForgeArabic`, `ForgeHebrew`, `ForgeDevanagari`) | `projects/forge/platform/text/tests/fonts/*.ttf` | `CC0-1.0 / MIT / Apache-2.0` | Project-authored OpenType/TrueType fixtures generated deterministically by `tests/common/sfnt_builder.rs` |
+| Sounds of the key-and-door example game | `projects/forge/platform/game-script/examples/key_and_door/sounds/` | Same as the project | Project-authored sine tones |
 | Vector2D Conformance Suite PNGs | `projects/forge/platform/vector2d/tests/suite/` | `MIT / Apache-2.0` | Self-authored Broadsword / Forge conformance suite |
 
 ---

@@ -1,0 +1,97 @@
+# game-script
+
+Gameplay scripts in [Luau](https://luau.org), sandboxed and repeatable. A game implements
+`GameHost` and drives a `ScriptRuntime`. The crate knows nothing about rendering, physics or files.
+
+- `types/forge.d.luau` lists every function scripts can use. Editors read it for completion.
+- `examples/key_and_door` is a complete game of two levels, eight scripts and three sounds.
+  `tests/key_and_door.rs` plays it to a win and to both ways of losing.
+- `HeadlessGame` is the in-memory host those tests use.
+
+## A script
+
+```lua
+local settings = parameters({ speed = 2 })   -- a level can change these
+local state = persist({ visits = 0 })        -- a hot reload keeps these
+
+function fixed_update(dt)
+    entity.position += entity.forward * settings.speed * dt
+end
+
+function on_trigger_enter(other)
+    if other:has_tag("player") then
+        state.visits += 1
+        world.broadcast("visited", { count = state.visits })
+    end
+end
+```
+
+Each entity gets its own copy of the global variables. All entities with the same script share one
+interpreter; different scripts have separate ones and talk through events and properties.
+`require("./lib/x")` starts at the file's folder, `require("lib/x")` at the project folder. Every
+module has to be in the asset table of the level.
+
+## Editor support
+
+With the Luau Language Server, pass `types/forge.d.luau` as definition file and put a `.luaurc` like
+the one of `examples/key_and_door` in the project. Check a project without an editor:
+
+```text
+luau-lsp analyze --platform=standard --definitions=types/forge.d.luau --base-luaurc=.luaurc scripts
+```
+
+## Order
+
+One fixed step, `ScriptRuntime::fixed_update`. Entities always go by ascending id.
+
+1. Time advances. Work limits start anew.
+2. New scripts load, all of them. Then `start` runs for each.
+3. Contacts from physics: exits, then enters, then collisions, by ids. Both sides are told.
+4. Events sent before this step, oldest first. Events sent during the step wait for the next.
+5. Timers and waiting tasks that are due, by due time and then by age.
+6. `fixed_update`.
+7. Destroyed entities: `on_destroy` for each and its children, then the game removes them.
+
+One drawn frame, `ScriptRuntime::frame_update`: `frame_update` of each entity. It is for things
+that are only seen or heard, such as cameras and texts. Moving an entity is allowed, because
+cameras need it; spawning, destroying, velocities, properties, events, timers, saves and level
+changes are errors there.
+
+A game should do this in every fixed step: record input, move physics, call `fixed_update` with the
+contacts, then carry out the level request, if any.
+
+## Replays
+
+The same scripts, seed, input values, steps and contacts give the same game with the same build of
+the engine. `ScriptRuntime::checksum` shows after every step whether two runs agree. For that:
+
+- `world.time()` counts fixed steps. There is no clock, date or file access.
+- `math.random` draws from one stream per entity. `frame_update` has a stream of its own.
+- Work limits count steps of the interpreter, not time. Only `max_call_time` looks at the clock. It
+  is a last resort, and a replay in which it strikes is not repeatable.
+- What `frame_update` moves must not decide what happens in the game, because the number of frames
+  differs between computers.
+- `pairs` over a table with functions, tables or entities as keys has no fixed order. Text and
+  number keys do.
+
+## Limits and errors
+
+| Limit | Default | Counts |
+|---|---|---|
+| `memory_per_script` | 16 MiB | all entities with the same script together |
+| `work_per_step` | 200,000 | calls and loop passes of one entity in a step, and again in a frame |
+| `max_call_time` | 2 s | one call |
+
+A script that fails or goes over a limit is stopped for that entity, even if it catches the error
+itself. The game goes on. `take_faults` and the host's log give file, line, message and stack. When
+three copies of a script run out of work in one step, all copies stop.
+
+Scripts have no files, network, processes, native modules or compiled code. `loadstring`, `getfenv` and
+`collectgarbage` are missing.
+
+## Hot reload
+
+`reload_script` replaces a script or a module. Entities keep `persist` tables, properties and random
+streams. Entries that changed their type or are gone are reported. Timers end, and `on_reload` is
+the place to start them again. `start` does not run a second time. If the new version does not
+compile or does not load for every entity, the old one keeps running.
