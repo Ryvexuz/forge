@@ -613,6 +613,7 @@ impl DesktopStudioApp {
             .map_err(LiveFailure::Discarded)?;
         let old_count = index.len();
         let mut prev_geo_doc = None;
+        let media_targets = (run.area == "media").then(|| output.target_paths());
         let before_install = || {
             // Hashing the old destinations may itself take long enough for a
             // source to change or for a detached panel token to be cancelled.
@@ -624,7 +625,14 @@ impl DesktopStudioApp {
             if cancelled() {
                 return Err(LiveFailure::Cancelled);
             }
-            let current = (run.source)(self);
+            let current = (run.source)(self).and_then(|current| {
+                // A previously indexed mix may itself be a clip in this edit.
+                if current && let Some(targets) = &media_targets {
+                    self.bound_footage()
+                        .check_outputs(targets.iter().map(PathBuf::as_path))?;
+                }
+                Ok(current)
+            });
             if cancelled() {
                 return Err(LiveFailure::Cancelled);
             }

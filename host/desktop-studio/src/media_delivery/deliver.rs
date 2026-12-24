@@ -767,6 +767,7 @@ pub struct DeliveryReport {
 pub struct DeliveryJob {
     config: DeliveryConfig,
     cancel: Arc<AtomicBool>,
+    footage: crate::media_import::BoundFootage,
 }
 
 impl DeliveryJob {
@@ -775,7 +776,23 @@ impl DeliveryJob {
         Ok(Self {
             config,
             cancel: Arc::new(AtomicBool::new(false)),
+            footage: Default::default(),
         })
+    }
+
+    pub(crate) fn with_bound_footage(mut self, footage: crate::media_import::BoundFootage) -> Self {
+        self.footage = footage;
+        self
+    }
+
+    fn check_footage(&self) -> Result<(), DeliveryError> {
+        let config = &self.config;
+        let paths = std::iter::once(config.output_path.as_path())
+            .chain(config.manifest_path.as_deref())
+            .chain(config.sidecar_wav_path.as_deref());
+        self.footage
+            .check_outputs(paths)
+            .map_err(DeliveryError::Config)
     }
 
     /// Share an external cancel token across audio mixdown, 4K render, mux, and verify.
@@ -834,6 +851,7 @@ impl DeliveryJob {
     ) -> Result<DeliveryReport, DeliveryError> {
         let started = Instant::now();
         self.config.validate()?;
+        self.check_footage()?;
 
         // Resolve and validate all output paths up front before doing any work.
         let output_abs = validate_output_path(&self.config.output_path)?;
@@ -1060,6 +1078,8 @@ impl DeliveryJob {
             .as_ref()
             .ok_or_else(|| DeliveryError::Verification("missing probed audio stream".into()))?;
 
+        // Source links may have moved during the render and verification.
+        self.check_footage()?;
         let manifest = DeliveryManifest {
             schema_version: DELIVERY_MANIFEST_SCHEMA_VERSION,
             output_path: output_abs.to_string_lossy().into_owned(),
