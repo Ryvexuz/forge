@@ -760,6 +760,28 @@ mod tests {
     }
 
     #[test]
+    fn a_name_that_differs_only_by_case_gets_a_number() {
+        let root = crate::scratch::create_dir(
+            foundation::native::resolve_scratch_dir(None),
+            "portable-case",
+        )
+        .canonicalize()
+        .unwrap();
+        let data = StudioSessionData::from_text("BSSESSION 1\n").unwrap();
+        let output = collect(&data, &root.join("a.bsproject"), &root).unwrap();
+        let mut index = ArtifactIndex::new();
+        let record = ArtifactRecord::new("out://a", "Sources/Shot.mkv", &"0".repeat(64), 1);
+        index.insert(record.unwrap()).unwrap();
+        let carried = Carried::new(&root, output, index);
+        // The recorded folder's spelling is followed, as Windows has only one.
+        assert_eq!(
+            carried.free(&carried.sources, "SHOT.MKV"),
+            "Sources/SHOT-2.MKV"
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn a_source_that_changes_stops_the_export() {
         let root = crate::scratch::create_dir(
             foundation::native::resolve_scratch_dir(None),
