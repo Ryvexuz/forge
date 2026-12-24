@@ -1053,6 +1053,9 @@ pub fn export_glb_textured_bytes(
 
 use foundation::json::{JsonOptions, JsonValue, parse_json_with_options};
 
+mod glb;
+pub use glb::GlbImportReport;
+
 struct GlbAccessorMeta<'a> {
     start: usize,
     bv_end: usize,
@@ -1060,6 +1063,28 @@ struct GlbAccessorMeta<'a> {
     comp_type: usize,
     stride: usize,
     acc_type: &'a str,
+}
+
+impl GlbAccessorMeta<'_> {
+    /// Prove the last complete element fits before allocating for a declared
+    /// count. This also bounds all subsequent stride multiplications.
+    fn checked_stride(&self, width: usize) -> Result<usize, String> {
+        let stride = if self.stride == 0 { width } else { self.stride };
+        if stride < width {
+            return Err("GLB byteStride is smaller than an element".into());
+        }
+        let fits = self
+            .count
+            .checked_sub(1)
+            .and_then(|last| last.checked_mul(stride))
+            .and_then(|offset| self.start.checked_add(offset))
+            .and_then(|start| start.checked_add(width))
+            .is_some_and(|end| end <= self.bv_end);
+        if !fits {
+            return Err("GLB accessor count or span is invalid for bufferView".into());
+        }
+        Ok(stride)
+    }
 }
 
 fn read_glb_accessor_meta<'a>(
@@ -1092,7 +1117,10 @@ fn read_glb_accessor_meta<'a>(
         .get("type")
         .and_then(JsonValue::as_str)
         .ok_or_else(|| format!("GLB accessor {accessor_idx} missing type"))?;
-    let acc_off = acc.get("byteOffset").and_then(JsonValue::as_usize).unwrap_or(0);
+    if acc.contains_key("sparse") {
+        return Err(format!("GLB sparse accessor {accessor_idx} is unsupported"));
+    }
+    let acc_off = glb::integer(acc, "byteOffset")?.unwrap_or(0);
 
     let buffer_views = root
         .get("bufferViews")
@@ -1102,12 +1130,20 @@ fn read_glb_accessor_meta<'a>(
         .get(bv_idx)
         .and_then(JsonValue::as_object)
         .ok_or_else(|| format!("GLB bufferView {bv_idx} out of range"))?;
-    let bv_off = bv.get("byteOffset").and_then(JsonValue::as_usize).unwrap_or(0);
+    if glb::integer(bv, "buffer")? != Some(0) {
+        return Err(format!("GLB bufferView {bv_idx} needs embedded buffer 0"));
+    }
+    let bv_off = glb::integer(bv, "byteOffset")?.unwrap_or(0);
     let bv_len = bv
         .get("byteLength")
         .and_then(JsonValue::as_usize)
         .ok_or_else(|| format!("GLB bufferView {bv_idx} missing byteLength"))?;
-    let stride = bv.get("byteStride").and_then(JsonValue::as_usize).unwrap_or(0);
+    let stride = match glb::integer(bv, "byteStride")? {
+        Some(n) if !(4..=252).contains(&n) || !n.is_multiple_of(4) => {
+            return Err(format!("GLB bufferView {bv_idx} has invalid byteStride"));
+        }
+        n => n.unwrap_or(0),
+    };
 
     let start = bv_off
         .checked_add(acc_off)
@@ -1140,7 +1176,7 @@ fn read_glb_vec3_f32(
             meta.acc_type, meta.comp_type
         ));
     }
-    let stride = meta.stride.max(12);
+    let stride = meta.checked_stride(12)?;
     let mut out = Vec::with_capacity(meta.count);
     for i in 0..meta.count {
         let off = meta
@@ -1177,7 +1213,7 @@ fn read_glb_colors(
         ));
     }
     let elem_bytes = if meta.acc_type == "VEC4" { 16 } else { 12 };
-    let stride = meta.stride.max(elem_bytes);
+    let stride = meta.checked_stride(elem_bytes)?;
     let mut out = Vec::with_capacity(meta.count);
     for i in 0..meta.count {
         let off = meta
@@ -1218,7 +1254,7 @@ fn read_glb_indices(
         5123 => 2,
         other => return Err(format!("GLB unsupported index componentType {other}")),
     };
-    let stride = meta.stride.max(elem_bytes);
+    let stride = meta.checked_stride(elem_bytes)?;
     let mut flat = Vec::with_capacity(meta.count);
     for i in 0..meta.count {
         let off = meta
@@ -1275,6 +1311,12 @@ fn compute_area_normals(positions: &[[f32; 3]], indices: &[[u32; 3]]) -> Vec<[f3
 
 /// Parses a binary glTF 2.0 (`.glb`) container and extracts its primary triangle mesh attributes.
 pub fn import_glb_mesh_bytes(bytes: &[u8]) -> Result<GlbMeshData, String> {
+    import_glb_mesh_with_report(bytes).map(|(mesh, _)| mesh)
+}
+
+/// Decode the same primary mesh as [`import_glb_mesh_bytes`] and describe
+/// the omitted parts of the authored asset from the same parsed document.
+pub fn import_glb_mesh_with_report(bytes: &[u8]) -> Result<(GlbMeshData, GlbImportReport), String> {
     if bytes.len() < 12 {
         return Err("GLB header shorter than 12 bytes".to_string());
     }
@@ -1296,6 +1338,7 @@ pub fn import_glb_mesh_bytes(bytes: &[u8]) -> Result<GlbMeshData, String> {
     let mut pos = 12usize;
     let mut json_chunk: Option<&[u8]> = None;
     let mut bin_chunk: Option<&[u8]> = None;
+    let mut extra_chunks = 0;
     while pos < bytes.len() {
         if pos + 8 > bytes.len() {
             return Err("GLB truncated chunk header".to_string());
@@ -1310,10 +1353,14 @@ pub fn import_glb_mesh_bytes(bytes: &[u8]) -> Result<GlbMeshData, String> {
             return Err("GLB chunk exceeds container bounds".to_string());
         }
         let data = &bytes[data_start..data_end];
-        if chunk_type == GLB_CHUNK_JSON && json_chunk.is_none() {
-            json_chunk = Some(data);
-        } else if chunk_type == GLB_CHUNK_BIN && bin_chunk.is_none() {
-            bin_chunk = Some(data);
+        if !chunk_len.is_multiple_of(4) {
+            return Err("GLB chunk length is not aligned".into());
+        }
+        match chunk_type {
+            GLB_CHUNK_JSON if pos == 12 => json_chunk = Some(data),
+            GLB_CHUNK_BIN if bin_chunk.is_none() => bin_chunk = Some(data),
+            GLB_CHUNK_JSON | GLB_CHUNK_BIN => return Err("GLB duplicate or misplaced chunk".into()),
+            _ => extra_chunks += 1,
         }
         pos = data_end;
     }
@@ -1334,6 +1381,7 @@ pub fn import_glb_mesh_bytes(bytes: &[u8]) -> Result<GlbMeshData, String> {
         .as_object()
         .ok_or_else(|| "GLB root JSON must be an object".to_string())?;
 
+    let bin = glb::embedded_buffer(root, bin)?;
     let meshes = root
         .get("meshes")
         .and_then(JsonValue::as_array)
@@ -1368,6 +1416,7 @@ pub fn import_glb_mesh_bytes(bytes: &[u8]) -> Result<GlbMeshData, String> {
         .get("attributes")
         .and_then(JsonValue::as_object)
         .ok_or_else(|| "GLB primitive missing attributes".to_string())?;
+    let report = GlbImportReport::inspect(root, meshes, prim0, attrs, extra_chunks)?;
 
     let pos_acc = attrs
         .get("POSITION")
@@ -1378,7 +1427,7 @@ pub fn import_glb_mesh_bytes(bytes: &[u8]) -> Result<GlbMeshData, String> {
         return Err("GLB mesh has zero vertices".to_string());
     }
 
-    let indices = if let Some(idx_acc) = prim0.get("indices").and_then(JsonValue::as_usize) {
+    let indices = if let Some(idx_acc) = glb::integer(prim0, "indices")? {
         read_glb_indices(root, bin, idx_acc)?
     } else if positions.len().is_multiple_of(3) {
         (0..positions.len() / 3)
@@ -1400,7 +1449,7 @@ pub fn import_glb_mesh_bytes(bytes: &[u8]) -> Result<GlbMeshData, String> {
         }
     }
 
-    let normals = if let Some(norm_acc) = attrs.get("NORMAL").and_then(JsonValue::as_usize) {
+    let normals = if let Some(norm_acc) = glb::integer(attrs, "NORMAL")? {
         let n = read_glb_vec3_f32(root, bin, norm_acc)?;
         if n.len() != n_verts {
             return Err("GLB NORMAL length mismatch".to_string());
@@ -1410,7 +1459,7 @@ pub fn import_glb_mesh_bytes(bytes: &[u8]) -> Result<GlbMeshData, String> {
         compute_area_normals(&positions, &indices)
     };
 
-    let colors = if let Some(col_acc) = attrs.get("COLOR_0").and_then(JsonValue::as_usize) {
+    let colors = if let Some(col_acc) = glb::integer(attrs, "COLOR_0")? {
         let c = read_glb_colors(root, bin, col_acc)?;
         if c.len() != n_verts {
             return Err("GLB COLOR_0 length mismatch".to_string());
@@ -1420,13 +1469,16 @@ pub fn import_glb_mesh_bytes(bytes: &[u8]) -> Result<GlbMeshData, String> {
         vec![[0.78, 0.80, 0.84]; n_verts]
     };
 
-    Ok(GlbMeshData {
-        name: mesh_name,
-        positions,
-        normals,
-        colors,
-        indices,
-    })
+    Ok((
+        GlbMeshData {
+            name: mesh_name,
+            positions,
+            normals,
+            colors,
+            indices,
+        },
+        report,
+    ))
 }
 
 /// Exports 2.5D perimeter + pocket CNC milling toolpaths (RS-274 G-code, metric mm) from parametric CAD dimensions.

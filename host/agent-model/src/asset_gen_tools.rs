@@ -9,10 +9,11 @@
 //! - `out_root`-sandboxed path validation for both `save_rel_path` and `source_path`
 //!   (rejects `..`, absolute paths, root/prefix components, backslashes, and symlinks
 //!   anywhere along the path; creates missing parent directories safely on write),
+//! - one staged file set per generation, with checked replacement and recovery on error,
 //! - structured JSON responses and actionable offline/provider errors that never crash
 //!   the MCP server.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
@@ -432,12 +433,12 @@ impl<'a> Args<'a> {
         }
     }
 
-    fn save_target(&self, out_root: Option<&Path>) -> Result<Option<ValidatedPath>, ToolError> {
+    fn save_target(&self, out_root: Option<&Path>) -> Result<Option<SaveTarget>, ToolError> {
         match self.opt_str("save_rel_path")? {
             None => Ok(None),
             Some(rel) => {
                 let root = require_out_root(out_root)?;
-                validate_path_under_root(root, rel, true, "save_rel_path").map(Some)
+                SaveTarget::capture(root, rel).map(Some)
             }
         }
     }
@@ -499,14 +500,7 @@ where
         Some(prev_id) if prev_id != target => {
             let _ = registry.set_active(prev_id);
         }
-        None => {
-            // AssetGenRegistry has no clear_active(); unregistering clears
-            // active_provider_id when it matches `target`, and re-registering
-            // keeps the provider registered without resetting active_provider_id.
-            if let Some(provider) = registry.unregister(target) {
-                registry.register(provider);
-            }
-        }
+        None => registry.clear_active(),
         Some(_) => {}
     }
     result.map_err(provider_err)
@@ -562,8 +556,9 @@ fn handle_generate_image(
         format,
         extra: BTreeMap::new(),
     };
-    let resp = with_provider_override(registry, provider_id.as_deref(), |r| r.generate_image(&req))?;
-    format_generation_response(&resp, save_target.as_ref())
+    let resp =
+        with_provider_override(registry, provider_id.as_deref(), |r| r.generate_image(&req))?;
+    format_generation_response(&resp, save_target)
 }
 
 fn handle_edit_image(
@@ -616,7 +611,7 @@ fn handle_edit_image(
         extra: BTreeMap::new(),
     };
     let resp = with_provider_override(registry, provider_id.as_deref(), |r| r.edit_image(&req))?;
-    format_generation_response(&resp, save_target.as_ref())
+    format_generation_response(&resp, save_target)
 }
 
 fn handle_image_to_3d(
@@ -660,7 +655,7 @@ fn handle_image_to_3d(
         extra: BTreeMap::new(),
     };
     let resp = with_provider_override(registry, provider_id.as_deref(), |r| r.image_to_3d(&req))?;
-    format_generation_response(&resp, save_target.as_ref())
+    format_generation_response(&resp, save_target)
 }
 
 fn handle_remove_bg(
@@ -695,7 +690,7 @@ fn handle_remove_bg(
         extra: BTreeMap::new(),
     };
     let resp = with_provider_override(registry, provider_id.as_deref(), |r| r.remove_bg(&req))?;
-    format_generation_response(&resp, save_target.as_ref())
+    format_generation_response(&resp, save_target)
 }
 
 fn handle_job_status(registry: &AssetGenRegistry, args: &JsonValue) -> Result<JsonValue, ToolError> {
@@ -764,27 +759,30 @@ fn format_job_status(status: &AssetGenJobStatus) -> JsonValue {
 
 fn format_generation_response(
     resp: &AssetGenResponse,
-    save_target: Option<&ValidatedPath>,
+    save_target: Option<SaveTarget>,
 ) -> Result<JsonValue, ToolError> {
     let mut artifact_values = Vec::with_capacity(resp.artifacts.len());
     let mut saved_paths = Vec::new();
+    let mut warnings: Vec<_> = resp
+        .warnings
+        .iter()
+        .cloned()
+        .map(JsonValue::String)
+        .collect();
 
     if let Some(target) = save_target
         && !resp.artifacts.is_empty()
     {
-        for (idx, artifact) in resp.artifacts.iter().enumerate() {
-            let dest = if idx == 0 {
-                target.clone()
-            } else {
-                let derived_rel = derive_artifact_rel_path(&target.rel_path, artifact, idx);
-                validate_path_under_root(&target.canon_root, &derived_rel, true, "save_rel_path")?
-            };
-            write_artifact_atomic(&dest, &artifact.bytes)?;
-            let abs_str = dest.abs_path.display().to_string();
-            let rel_str = dest.rel_path.clone();
-            saved_paths.push(JsonValue::String(abs_str.clone()));
-            artifact_values.push(artifact_json(artifact, Some((&abs_str, &rel_str))));
+        let set = GeneratedSet::prepare(target, &resp.artifacts)?;
+        for (artifact, member) in resp.artifacts.iter().zip(&set.members) {
+            let path = member.dest.abs_path.display().to_string();
+            artifact_values.push(artifact_json(
+                artifact,
+                Some((&path, &member.dest.rel_path)),
+            ));
+            saved_paths.push(JsonValue::String(path));
         }
+        warnings.extend(set.publish()?.into_iter().map(JsonValue::String));
     } else {
         for artifact in &resp.artifacts {
             artifact_values.push(artifact_json(artifact, None));
@@ -801,13 +799,6 @@ fn format_generation_response(
             },
             JsonValue::Int,
         );
-    let warnings = resp
-        .warnings
-        .iter()
-        .cloned()
-        .map(JsonValue::String)
-        .collect();
-
     Ok(json_obj(vec![
         ("ok", JsonValue::Bool(true)),
         ("provider_id", JsonValue::String(resp.provider_id.clone())),
@@ -966,7 +957,7 @@ fn validate_path_under_root(
                         "`{field}` destination `{raw_rel}` is a directory"
                     )));
                 }
-                if is_last && !for_write && !meta.is_file() {
+                if is_last && !meta.is_file() {
                     return Err(invalid(format!(
                         "`{field}` `{raw_rel}` is not a regular file"
                     )));
@@ -1007,55 +998,6 @@ fn validate_path_under_root(
     })
 }
 
-fn ensure_parent_dirs_no_symlink(target: &ValidatedPath) -> Result<PathBuf, ToolError> {
-    let mut cur = target.canon_root.clone();
-    let parent_count = target.rel_components.len().saturating_sub(1);
-    for seg in target.rel_components.iter().take(parent_count) {
-        cur.push(seg);
-        match fs::symlink_metadata(&cur) {
-            Ok(meta) => {
-                if meta.file_type().is_symlink() {
-                    return Err(invalid("`save_rel_path` must not traverse symlinks"));
-                }
-                if !meta.is_dir() {
-                    return Err(invalid(format!(
-                        "`save_rel_path` parent component `{seg}` is not a directory"
-                    )));
-                }
-            }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                match fs::create_dir(&cur) {
-                    Ok(()) => {}
-                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-                        let meta = fs::symlink_metadata(&cur).map_err(|err| {
-                            ToolError::Tool(write_error_json(format!(
-                                "cannot inspect created directory {}: {err}",
-                                cur.display()
-                            )))
-                        })?;
-                        if meta.file_type().is_symlink() || !meta.is_dir() {
-                            return Err(invalid("`save_rel_path` must not traverse symlinks"));
-                        }
-                    }
-                    Err(e) => {
-                        return Err(ToolError::Tool(write_error_json(format!(
-                            "cannot create directory {}: {e}",
-                            cur.display()
-                        ))));
-                    }
-                }
-            }
-            Err(e) => {
-                return Err(ToolError::Tool(write_error_json(format!(
-                    "cannot inspect directory {}: {e}",
-                    cur.display()
-                ))));
-            }
-        }
-    }
-    Ok(cur)
-}
-
 fn write_error_json(msg: String) -> JsonValue {
     json_obj(vec![
         ("ok", JsonValue::Bool(false)),
@@ -1071,37 +1013,780 @@ fn write_error_json(msg: String) -> JsonValue {
     ])
 }
 
-fn write_artifact_atomic(target: &ValidatedPath, bytes: &[u8]) -> Result<(), ToolError> {
-    let parent = ensure_parent_dirs_no_symlink(target)?;
-    if let Ok(meta) = fs::symlink_metadata(&target.abs_path) {
-        if meta.file_type().is_symlink() {
-            return Err(invalid("`save_rel_path` must not target a symlink"));
-        }
-        if meta.is_dir() {
-            return Err(invalid("`save_rel_path` destination is a directory"));
-        }
-    }
-    let file_name = target
-        .rel_components
-        .last()
-        .map(String::as_str)
-        .unwrap_or("artifact");
-    let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let tmp = parent.join(format!(".{file_name}.{}.{seq}.tmp", std::process::id()));
-    let io_err = |e: io::Error| ToolError::Tool(write_error_json(format!("write failed: {e}")));
+fn write_failed(message: impl Into<String>) -> ToolError {
+    ToolError::Tool(write_error_json(message.into()))
+}
 
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&tmp)
-        .map_err(io_err)?;
-    let write_res = file.write_all(bytes).and_then(|()| file.sync_all());
-    drop(file);
-    if let Err(e) = write_res.and_then(|()| fs::rename(&tmp, &target.abs_path)) {
-        let _ = fs::remove_file(&tmp);
-        return Err(io_err(e));
+fn at(path: &Path, err: impl std::fmt::Display) -> String {
+    format!("{}: {err}", path.display())
+}
+
+/// A dangling link still occupies its name.
+fn entry(path: &Path) -> Result<Option<fs::Metadata>, String> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => Ok(Some(meta)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(at(path, e)),
+    }
+}
+
+fn vacant(path: &Path) -> Result<(), String> {
+    if entry(path)?.is_some() {
+        return Err(at(path, "destination occupied"));
     }
     Ok(())
+}
+
+fn same_entry(opened: &fs::Metadata, named: &fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        opened.dev() == named.dev() && opened.ino() == named.ino()
+    }
+    #[cfg(not(unix))]
+    {
+        opened
+            .created()
+            .is_ok_and(|stamp| named.created().ok() == Some(stamp))
+    }
+}
+
+/// Retain the identity of each ancestor. A parent can be replaced by a
+/// different ordinary directory as well as by a symlink during generation.
+struct Directory {
+    path: PathBuf,
+    metadata: fs::Metadata,
+    #[cfg(unix)]
+    _handle: Option<fs::File>,
+}
+
+impl Directory {
+    fn capture(path: PathBuf) -> Result<Self, String> {
+        let metadata = fs::symlink_metadata(&path).map_err(|e| at(&path, e))?;
+        if !metadata.is_dir() {
+            return Err(at(&path, "expected a directory"));
+        }
+        Ok(Self {
+            #[cfg(unix)]
+            // Pin the inode against reuse where directory read access permits.
+            _handle: fs::File::open(&path).ok(),
+            path,
+            metadata,
+        })
+    }
+
+    fn check(&self) -> Result<(), String> {
+        let current = fs::symlink_metadata(&self.path).map_err(|e| at(&self.path, e))?;
+        if !current.is_dir() || !same_entry(&self.metadata, &current) {
+            return Err(at(&self.path, "directory changed"));
+        }
+        Ok(())
+    }
+}
+
+/// Check the directory entry against the open file as well as its content.
+/// Keeping the handle through each rename also covers reused creation times
+/// at Windows destination names. No old user files are buffered in memory.
+struct SavedFile {
+    path: PathBuf,
+    handle: fs::File,
+    digest: String,
+    permissions: fs::Permissions,
+}
+
+impl SavedFile {
+    fn original(path: &Path) -> Result<Option<Self>, String> {
+        let Some(metadata) = entry(path)? else {
+            return Ok(None);
+        };
+        if !metadata.is_file() || metadata.permissions().readonly() {
+            return Err(at(path, "not a writable regular file"));
+        }
+        let mut handle = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(path)
+            .map_err(|e| at(path, e))?;
+        let opened = handle.metadata().map_err(|e| at(path, e))?;
+        if !same_entry(&opened, &metadata) {
+            return Err(at(path, "file changed while opening"));
+        }
+        let (_, digest) =
+            foundation::sha256::sha256_reader(&mut handle).map_err(|e| at(path, e))?;
+        Ok(Some(Self {
+            path: path.to_owned(),
+            handle,
+            digest,
+            permissions: metadata.permissions(),
+        }))
+    }
+
+    fn stage(
+        path: PathBuf,
+        artifact: &AssetGenArtifact,
+        prior: Option<&Self>,
+    ) -> Result<Self, String> {
+        let mut handle = OpenOptions::new()
+            .create_new(true)
+            .read(true)
+            .write(true)
+            .open(&path)
+            .map_err(|e| at(&path, e))?;
+        let mut write = || -> io::Result<fs::Permissions> {
+            handle.write_all(&artifact.bytes)?;
+            #[cfg(unix)]
+            if let Some(old) = prior {
+                use std::os::unix::fs::PermissionsExt;
+                handle
+                    .set_permissions(fs::Permissions::from_mode(old.permissions.mode() & 0o777))?;
+            }
+            #[cfg(not(unix))]
+            let _ = prior;
+            handle.sync_all()?;
+            Ok(handle.metadata()?.permissions())
+        };
+        let permissions = match write() {
+            Ok(permissions) => permissions,
+            Err(error) => {
+                // Even a short write only owns its own prefix. Refuse to
+                // delete another writer's content at this stage name.
+                let cleanup = || -> Result<(), String> {
+                    let meta = handle.metadata().map_err(|e| at(&path, e))?;
+                    let len = usize::try_from(meta.len()).map_err(|e| at(&path, e))?;
+                    let bytes = artifact
+                        .bytes
+                        .get(..len)
+                        .ok_or_else(|| at(&path, "longer than staged payload"))?;
+                    Self {
+                        path: path.clone(),
+                        handle,
+                        digest: foundation::sha256::sha256_hex(bytes),
+                        permissions: meta.permissions(),
+                    }
+                    .remove()
+                };
+                let mut problem = at(&path, error);
+                if let Err(detail) = cleanup() {
+                    problem.push_str(&format!("; cleanup failed: {detail}"));
+                }
+                return Err(problem);
+            }
+        };
+        Ok(Self {
+            path,
+            handle,
+            digest: artifact.sha256_hex.clone(),
+            permissions,
+        })
+    }
+
+    fn check(&self) -> Result<(), String> {
+        let path = &self.path;
+        let named = fs::symlink_metadata(path).map_err(|e| at(path, e))?;
+        let opened = self.handle.metadata().map_err(|e| at(path, e))?;
+        if !named.is_file()
+            || !same_entry(&opened, &named)
+            || named.permissions() != self.permissions
+            || named.len() != opened.len()
+        {
+            return Err(at(path, "file or permissions changed"));
+        }
+        #[cfg(unix)]
+        let mut file = {
+            use std::io::Seek;
+            let mut handle = &self.handle;
+            handle.rewind().map_err(|e| at(path, e))?;
+            handle
+        };
+        // Creation times can be inherited by a replacement at a reused name.
+        // Check the bytes at the name as well on platforms without inode IDs.
+        #[cfg(not(unix))]
+        let mut file = fs::File::open(path).map_err(|e| at(path, e))?;
+        let (_, digest) = foundation::sha256::sha256_reader(&mut file).map_err(|e| at(path, e))?;
+        if !digest.eq_ignore_ascii_case(&self.digest) {
+            return Err(at(path, "file contents changed"));
+        }
+        let current = fs::symlink_metadata(path).map_err(|e| at(path, e))?;
+        if !current.is_file()
+            || !same_entry(&opened, &current)
+            || current.permissions() != self.permissions
+            || current.len() != opened.len()
+        {
+            return Err(at(path, "file changed during verification"));
+        }
+        Ok(())
+    }
+
+    fn move_to(&mut self, to: &Path) -> Result<(), String> {
+        self.check()?;
+        vacant(to)?;
+        fs::rename(&self.path, to).map_err(|e| at(to, e))?;
+        self.path = to.to_owned();
+        Ok(())
+    }
+
+    fn remove(self) -> Result<(), String> {
+        self.check()?;
+        fs::remove_file(&self.path).map_err(|e| at(&self.path, e))
+    }
+}
+
+/// The base destination and all existing parents are known before calling
+/// the provider. The sibling extensions are known only after it returns.
+struct SaveTarget {
+    base: ValidatedPath,
+    parents: Vec<Directory>,
+    prior: Option<SavedFile>,
+}
+
+impl SaveTarget {
+    fn capture(root: &Path, rel: &str) -> Result<Self, ToolError> {
+        let base = validate_path_under_root(root, rel, true, "save_rel_path")?;
+        let mut path = base.canon_root.clone();
+        let mut parents = vec![Directory::capture(path.clone()).map_err(write_failed)?];
+        for name in &base.rel_components[..base.rel_components.len() - 1] {
+            path.push(name);
+            if entry(&path).map_err(write_failed)?.is_none() {
+                break;
+            }
+            parents.push(Directory::capture(path.clone()).map_err(write_failed)?);
+        }
+        let prior = SavedFile::original(&base.abs_path).map_err(write_failed)?;
+        Ok(Self {
+            base,
+            parents,
+            prior,
+        })
+    }
+}
+
+struct Member {
+    dest: ValidatedPath,
+    prior: Option<SavedFile>,
+    next: Option<SavedFile>,
+}
+
+impl Member {
+    fn check_destination(&self) -> Result<(), String> {
+        match &self.prior {
+            Some(old) => old.check(),
+            None => vacant(&self.dest.abs_path),
+        }
+    }
+
+    fn backup(&self) -> Option<&SavedFile> {
+        self.prior
+            .as_ref()
+            .filter(|old| old.path != self.dest.abs_path)
+    }
+
+    fn finish(&mut self, committed: bool, issues: &mut Vec<String>) {
+        if committed {
+            if self.backup().is_some()
+                && let Some(old) = self.prior.take()
+                && let Err(problem) = old.remove()
+            {
+                issues.push(problem);
+            }
+            return;
+        }
+
+        // Keep a valid installed copy if the backup itself was tampered with.
+        if let Some(old) = self.backup()
+            && let Err(problem) = old.check()
+        {
+            issues.push(format!("cannot verify recovery backup {problem}"));
+            if self
+                .next
+                .as_ref()
+                .is_some_and(|new| new.path == self.dest.abs_path)
+            {
+                return;
+            }
+        }
+        // Release the handle before restoring this name on Windows.
+        if let Some(next) = self.next.take()
+            && let Err(problem) = next.remove()
+        {
+            issues.push(problem);
+        }
+        if let Some(old) = &mut self.prior
+            && old.path != self.dest.abs_path
+            && let Err(problem) = old.move_to(&self.dest.abs_path)
+        {
+            issues.push(format!(
+                "failed to restore {problem}; recovery backup: {}",
+                old.path.display()
+            ));
+        }
+    }
+}
+
+/// Every derived file is a sibling. Keep the staged files and replacement
+/// backups in a single exclusively created directory on the same filesystem.
+/// This recovers from reported failures and unwinding. Readers can observe
+/// intermediate moves, and a concurrent writer can race a path check and
+/// rename. This is not a crash-atomic filesystem transaction.
+struct GeneratedSet {
+    parents: Vec<Directory>,
+    existing: usize,
+    stage: Option<Directory>,
+    members: Vec<Member>,
+    installed: usize,
+    finished: bool,
+}
+
+impl GeneratedSet {
+    fn prepare(mut target: SaveTarget, artifacts: &[AssetGenArtifact]) -> Result<Self, ToolError> {
+        let base = target.base;
+        let mut set = Self {
+            existing: target.parents.len(),
+            parents: target.parents,
+            stage: None,
+            members: Vec::with_capacity(artifacts.len()),
+            installed: 0,
+            finished: false,
+        };
+        set.check_dirs().map_err(write_failed)?;
+        let parent = set.parents.last().expect("validated root");
+        if set.existing < base.rel_components.len() {
+            vacant(&parent.path.join(&base.rel_components[set.existing - 1]))
+                .map_err(write_failed)?;
+        }
+        let mut names = BTreeSet::new();
+        for (i, artifact) in artifacts.iter().enumerate() {
+            let (dest, prior) = if i == 0 {
+                (base.clone(), target.prior.take())
+            } else {
+                let rel = derive_artifact_rel_path(&base.rel_path, artifact, i);
+                let dest = validate_path_under_root(&base.canon_root, &rel, true, "save_rel_path")?;
+                if dest.abs_path.parent() != base.abs_path.parent() {
+                    return Err(invalid("derived output changed parent directory"));
+                }
+                let prior = SavedFile::original(&dest.abs_path).map_err(write_failed)?;
+                (dest, prior)
+            };
+            if !names.insert(dest.rel_path.to_ascii_lowercase()) {
+                return Err(invalid(format!("duplicate output {}", dest.rel_path)));
+            }
+            if !foundation::sha256::sha256_hex(&artifact.bytes)
+                .eq_ignore_ascii_case(&artifact.sha256_hex)
+            {
+                return Err(write_failed(at(&dest.abs_path, "payload SHA-256 mismatch")));
+            }
+            let member = Member {
+                dest,
+                prior,
+                next: None,
+            };
+            member.check_destination().map_err(write_failed)?;
+            set.members.push(member);
+        }
+        if let Err(cause) = set.stage_all(&base, artifacts) {
+            return Err(set.abort(cause));
+        }
+        Ok(set)
+    }
+
+    fn check_dirs(&self) -> Result<(), String> {
+        for dir in self.parents.iter().chain(self.stage.iter()) {
+            dir.check()?;
+        }
+        Ok(())
+    }
+
+    fn stage_all(
+        &mut self,
+        base: &ValidatedPath,
+        artifacts: &[AssetGenArtifact],
+    ) -> Result<(), String> {
+        self.check_dirs()?;
+        for name in &base.rel_components[self.existing - 1..base.rel_components.len() - 1] {
+            let path = self.parents.last().expect("validated root").path.join(name);
+            fs::create_dir(&path).map_err(|e| at(&path, e))?;
+            self.parents.push(Directory::capture(path)?);
+        }
+        let parent = &self.parents.last().expect("validated root").path;
+        let folder = loop {
+            let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let name = format!(".forge-model-set.{}.{seq}", std::process::id());
+            if self.members.iter().any(|m| {
+                m.dest
+                    .rel_components
+                    .last()
+                    .is_some_and(|leaf| leaf.eq_ignore_ascii_case(&name))
+            }) {
+                continue;
+            }
+            let path = parent.join(name);
+            #[cfg(unix)]
+            let created = {
+                use std::os::unix::fs::DirBuilderExt;
+                fs::DirBuilder::new().mode(0o700).create(&path)
+            };
+            #[cfg(not(unix))]
+            let created = fs::create_dir(&path);
+            match created {
+                Ok(()) => break Directory::capture(path)?,
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(at(&path, e)),
+            }
+        };
+        let stage = folder.path.clone();
+        self.stage = Some(folder);
+        for (i, artifact) in artifacts.iter().enumerate() {
+            self.check_dirs()?;
+            let member = &mut self.members[i];
+            let path = stage.join(format!("{i}.new"));
+            member.next = Some(
+                SavedFile::stage(path, artifact, member.prior.as_ref())
+                    .map_err(|error| at(&member.dest.abs_path, error))?,
+            );
+        }
+        Ok(())
+    }
+
+    fn install_next(&mut self) -> Result<(), String> {
+        self.check_dirs()?;
+        let index = self.installed;
+        if index == 0 {
+            // All payloads must be complete before the first original moves.
+            for member in &self.members {
+                member.check_destination()?;
+                member.next.as_ref().expect("staged member").check()?;
+            }
+        }
+        let member = &mut self.members[index];
+        if let Some(previous) = &mut member.prior {
+            let folder = &self.stage.as_ref().expect("staged set").path;
+            previous.move_to(&folder.join(format!("{index}.old")))?;
+        }
+        self.check_dirs()?;
+        let member = &mut self.members[index];
+        member
+            .next
+            .as_mut()
+            .expect("staged member")
+            .move_to(&member.dest.abs_path)?;
+        self.installed += 1;
+        Ok(())
+    }
+
+    fn publish(mut self) -> Result<Vec<String>, ToolError> {
+        while self.installed < self.members.len() {
+            if let Err(cause) = self.install_next() {
+                return Err(self.abort(cause));
+            }
+        }
+        // Never discard a backup if a previously installed member no longer matches.
+        let check = self.check_dirs().and_then(|()| {
+            self.members
+                .iter()
+                .try_for_each(|member| member.next.as_ref().expect("installed member").check())
+        });
+        if let Err(cause) = check {
+            return Err(self.abort(cause));
+        }
+        Ok(self.finish(true))
+    }
+
+    fn abort(&mut self, mut cause: String) -> ToolError {
+        for detail in self.finish(false) {
+            cause.push_str("; ");
+            cause.push_str(&detail);
+        }
+        let mut error = write_error_json(cause);
+        if self.stage.is_some() && self.check_dirs().is_ok() {
+            let paths: Vec<_> = self
+                .members
+                .iter()
+                .filter_map(Member::backup)
+                .filter(|file| file.check().is_ok())
+                .map(|file| JsonValue::String(file.path.display().to_string()))
+                .collect();
+            if !paths.is_empty()
+                && let JsonValue::Object(body) = &mut error
+                && let Some(JsonValue::Object(detail)) = body.get_mut("error")
+            {
+                detail.insert("recovery_paths".into(), JsonValue::Array(paths));
+            }
+        }
+        ToolError::Tool(error)
+    }
+
+    /// A failed cleanup after commit is a warning. A failed restore before
+    /// commit must identify the recovery file and leave it in place.
+    fn finish(&mut self, committed: bool) -> Vec<String> {
+        let mut issues = Vec::new();
+        if self.finished {
+            return issues;
+        }
+        self.finished = true;
+        if self.stage.is_some() {
+            for i in (0..self.members.len()).rev() {
+                if let Err(problem) = self.check_dirs() {
+                    issues.push(problem);
+                    for backup in self.members.iter().filter_map(Member::backup) {
+                        issues.push(at(&backup.path, "recovery location changed, check backup"));
+                    }
+                    return issues;
+                }
+                self.members[i].finish(committed, &mut issues);
+            }
+        }
+        if self.members.iter().any(|m| m.backup().is_some()) {
+            return issues;
+        }
+        // Remove only owned, empty directories. Never recursively clean a
+        // name that may now contain someone else's files or a recovery copy.
+        if let Some(stage) = &self.stage
+            && let Err(problem) = self
+                .check_dirs()
+                .and_then(|()| fs::remove_dir(&stage.path).map_err(|e| at(&stage.path, e)))
+        {
+            issues.push(problem);
+        }
+        if !committed {
+            self.stage = None;
+            while self.parents.len() > self.existing {
+                if let Err(problem) = self.check_dirs() {
+                    issues.push(problem);
+                    break;
+                }
+                let parent = self.parents.pop().expect("created parent");
+                if let Err(e) = fs::remove_dir(&parent.path) {
+                    issues.push(at(&parent.path, e));
+                    break;
+                }
+            }
+        }
+        issues
+    }
+}
+
+impl Drop for GeneratedSet {
+    fn drop(&mut self) {
+        let _ = self.finish(false);
+    }
+}
+
+#[cfg(test)]
+mod generated_set {
+    use super::*;
+    use agent_api::asset_gen::AssetGenArtifactKind;
+
+    struct Site(PathBuf);
+
+    impl Site {
+        fn new() -> Self {
+            let base = foundation::native::resolve_scratch_dir(Some(Path::new(env!(
+                "CARGO_MANIFEST_DIR"
+            ))));
+            fs::create_dir_all(&base).unwrap();
+            let id = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let root = base.join(format!("model-set-test-{}-{id}", std::process::id()));
+            fs::create_dir(&root).unwrap();
+            Self(root.canonicalize().unwrap())
+        }
+
+        fn stage(&self, name: &str) -> GeneratedSet {
+            let target = SaveTarget::capture(&self.0, name).unwrap();
+            let artifacts: Vec<_> = (0..3)
+                .map(|i| {
+                    AssetGenArtifact::new(
+                        format!("record-{i}"),
+                        AssetGenArtifactKind::MetadataJson,
+                        "application/json",
+                        "details.json",
+                        payload(i),
+                        None,
+                        None,
+                        BTreeMap::new(),
+                    )
+                })
+                .collect();
+            GeneratedSet::prepare(target, &artifacts).unwrap()
+        }
+
+        fn retry(&self) {
+            let warnings = self.stage("a.json").publish().unwrap();
+            assert!(warnings.is_empty(), "{warnings:?}");
+            for (i, path) in ["a.json", "a_1.json", "a_2.json"].iter().enumerate() {
+                assert_eq!(fs::read(self.0.join(path)).unwrap(), payload(i));
+            }
+        }
+    }
+
+    impl Drop for Site {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn payload(i: usize) -> Vec<u8> {
+        format!(r#"{{"member":{i}}}"#).into_bytes()
+    }
+
+    fn write_error(set: GeneratedSet) -> JsonValue {
+        let ToolError::Tool(response) = set.publish().unwrap_err() else {
+            panic!("expected a structured write failure");
+        };
+        assert_eq!(response.get("ok"), Some(&JsonValue::Bool(false)));
+        assert!(response.get("saved_paths").is_none());
+        let detail = response.get("error").unwrap();
+        assert_eq!(detail.get("code").unwrap().as_str(), Some("write_failed"));
+        assert_eq!(detail.get("retryable").unwrap().as_bool(), Some(false));
+        detail.clone()
+    }
+
+    #[test]
+    fn failed_last_move_rolls_back_old_and_new_members_and_allows_retry() {
+        let site = Site::new();
+        let root = &site.0;
+        fs::write(root.join("a.json"), "first old").unwrap();
+        fs::write(root.join("a_2.json"), "last old").unwrap();
+        let mut set = site.stage("a.json");
+        set.install_next().unwrap();
+        set.install_next().unwrap();
+        assert_eq!(fs::read(root.join("a.json")).unwrap(), payload(0));
+        assert_eq!(fs::read(root.join("a_1.json")).unwrap(), payload(1));
+        // The last move will fail after its original has gone to backup.
+        let last = &set.members[2].next.as_ref().unwrap().path;
+        let moved = root.join("moved");
+        fs::rename(last, &moved).unwrap();
+        let detail = write_error(set);
+        assert!(detail.get("recovery_paths").is_none());
+        assert_eq!(fs::read(root.join("a.json")).unwrap(), b"first old");
+        assert!(!root.join("a_1.json").exists());
+        assert_eq!(fs::read(root.join("a_2.json")).unwrap(), b"last old");
+        assert_eq!(fs::read(&moved).unwrap(), payload(2));
+        assert_eq!(fs::read_dir(root).unwrap().count(), 3);
+        site.retry();
+    }
+
+    #[test]
+    fn blocked_restore_discloses_the_original_and_preserves_the_late_occupants() {
+        let site = Site::new();
+        let root = &site.0;
+        let first = root.join("a.json");
+        let late = root.join("a_2.json");
+        fs::write(&first, "only original").unwrap();
+        let mut set = site.stage("a.json");
+        set.install_next().unwrap();
+        set.install_next().unwrap();
+        let backup = set.members[0].backup().unwrap().path.clone();
+        // A same-size edit to the installed file must not be deleted. A
+        // separate writer wins the last name before publication reaches it.
+        fs::write(&first, payload(7)).unwrap();
+        fs::create_dir(&late).unwrap();
+        fs::write(late.join("notes"), b"late").unwrap();
+        let detail = write_error(set);
+        let msg = detail.get("message").unwrap().as_str().unwrap();
+        assert!(
+            msg.contains("a_2.json") && msg.contains("failed to restore"),
+            "{msg}"
+        );
+        assert!(msg.contains(&backup.display().to_string()), "{msg}");
+        let paths = detail.get("recovery_paths").unwrap().as_array().unwrap();
+        assert_eq!(paths.len(), 1);
+        assert_eq!(Path::new(paths[0].as_str().unwrap()), backup);
+        assert_eq!(fs::read(&backup).unwrap(), b"only original");
+        assert_eq!(fs::read(&first).unwrap(), payload(7));
+        assert!(!root.join("a_1.json").exists());
+        assert_eq!(fs::read(late.join("notes")).unwrap(), b"late");
+        assert_eq!(fs::read_dir(backup.parent().unwrap()).unwrap().count(), 1);
+        // Resolve the conflict externally and retry with the retained copy.
+        fs::rename(&first, root.join("edited")).unwrap();
+        fs::rename(&late, root.join("independent")).unwrap();
+        fs::rename(&backup, &first).unwrap();
+        fs::remove_dir(backup.parent().unwrap()).unwrap();
+        assert_eq!(fs::read(&first).unwrap(), b"only original");
+        site.retry();
+        assert_eq!(fs::read(root.join("edited")).unwrap(), payload(7));
+    }
+
+    #[test]
+    fn changed_last_original_and_replaced_stage_are_detected_before_the_first_move() {
+        for replace_stage in [false, true] {
+            let site = Site::new();
+            let root = &site.0;
+            let first = root.join("a.json");
+            let last = root.join("a_2.json");
+            fs::write(&first, "original").unwrap();
+            fs::write(&last, "last").unwrap();
+            let set = site.stage("a.json");
+            let staged = set.members[2].next.as_ref().unwrap().path.clone();
+            if replace_stage {
+                fs::rename(&staged, root.join("original-stage")).unwrap();
+                fs::write(&staged, payload(9)).unwrap();
+                #[cfg(windows)]
+                {
+                    use std::os::windows::fs::FileTimesExt;
+                    let created = fs::metadata(root.join("original-stage"))
+                        .unwrap()
+                        .created()
+                        .unwrap();
+                    OpenOptions::new()
+                        .write(true)
+                        .open(&staged)
+                        .unwrap()
+                        .set_times(fs::FileTimes::new().set_created(created))
+                        .unwrap();
+                }
+            } else {
+                fs::write(&last, "edit").unwrap();
+            }
+            let error = write_error(set);
+            assert!(error.get("recovery_paths").is_none());
+            assert_eq!(fs::read(first).unwrap(), b"original");
+            assert!(!root.join("a_1.json").exists());
+            if replace_stage {
+                assert_eq!(fs::read(&staged).unwrap(), payload(9));
+                assert_eq!(fs::read(root.join("original-stage")).unwrap(), payload(2));
+                assert_eq!(fs::read(last).unwrap(), b"last");
+            } else {
+                assert_eq!(fs::read(last).unwrap(), b"edit");
+                assert_eq!(fs::read_dir(root).unwrap().count(), 2);
+            }
+        }
+    }
+
+    #[test]
+    fn unwinding_restores_originals_and_removes_only_new_empty_parents() {
+        let site = Site::new();
+        let keep = site.0.join("keep");
+        fs::create_dir(&keep).unwrap();
+        fs::write(keep.join("a.json"), b"original").unwrap();
+        for name in ["keep/a.json", "keep/new/sub/a.json"] {
+            let mut set = site.stage(name);
+            set.install_next().unwrap();
+            set.install_next().unwrap();
+            assert_eq!(fs::read(site.0.join(name)).unwrap(), payload(0));
+            let result = std::panic::catch_unwind(move || {
+                let _interrupted = set;
+                panic!("interrupted publication");
+            });
+            assert!(result.is_err());
+            assert_eq!(fs::read(keep.join("a.json")).unwrap(), b"original");
+            assert_eq!(fs::read_dir(&keep).unwrap().count(), 1);
+        }
+    }
+
+    #[test]
+    fn committed_cleanup_warning_preserves_a_foreign_stage_member() {
+        let site = Site::new();
+        let set = site.stage("a.json");
+        let foreign = set.stage.as_ref().unwrap().path.join("other");
+        fs::write(&foreign, "another writer").unwrap();
+        let warnings = set.publish().unwrap();
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.contains(&foreign.parent().unwrap().display().to_string()))
+        );
+        assert_eq!(fs::read(foreign).unwrap(), b"another writer");
+        assert_eq!(fs::read(site.0.join("a_2.json")).unwrap(), payload(2));
+    }
 }
 
 /// Encodes `bytes` as standard RFC 4648 base64 with `=` padding.
@@ -1313,6 +1998,10 @@ mod tests {
         assert!(res.is_ok(), "override call should succeed: {res:?}");
         assert_eq!(reg.active_provider_id(), None);
         assert_eq!(reg.list_providers().len(), 1);
+        let response = res.unwrap();
+        let id = AssetGenJobId::from(response.get("job_id").unwrap().as_str().unwrap());
+        assert_eq!(reg.job_status(&id).unwrap().provider_id, "mock_temp");
+        assert_eq!(reg.active_provider_id(), None);
 
         // Also handle overriding to OFFLINE_PROVIDER_ID when it is not registered.
         let offline_args = json_obj(vec![
@@ -1331,5 +2020,12 @@ mod tests {
         ]);
         assert!(dispatch(&mut reg, TOOL_GENERATE_IMAGE, &bad_args, None).is_err());
         assert_eq!(reg.active_provider_id(), None);
+        reg.set_active(OFFLINE_PROVIDER_ID).unwrap();
+        let response = dispatch(&mut reg, TOOL_GENERATE_IMAGE, &args, None).unwrap();
+        let next = AssetGenJobId::from(response.get("job_id").unwrap().as_str().unwrap());
+        assert_ne!(id, next);
+        assert_eq!(reg.active_provider_id(), Some(OFFLINE_PROVIDER_ID));
+        assert_eq!(reg.job_status(&id).unwrap().provider_id, "mock_temp");
+        assert_eq!(reg.job_status(&next).unwrap().provider_id, "mock_temp");
     }
 }

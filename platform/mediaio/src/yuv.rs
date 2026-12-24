@@ -104,7 +104,6 @@ fn convert_rows(
     u_plane: &[u8],
     v_plane: &[u8],
     out: &mut [u8],
-    out_row_base: usize,
     w: usize,
     cw: usize,
     rows: std::ops::Range<usize>,
@@ -122,7 +121,7 @@ fn convert_rows(
         let y1 = &y_plane[(py + 1) * w..(py + 2) * w];
         let ur = &u_plane[cy * cw..(cy + 1) * cw];
         let vr = &v_plane[cy * cw..(cy + 1) * cw];
-        let out_y = py - out_row_base;
+        let out_y = py - row_start;
         let (dst0, dst1) = out[out_y * row_bytes..(out_y + 2) * row_bytes].split_at_mut(row_bytes);
 
         // Compute chroma offsets once per 2x2 pixel quad (exact same arithmetic as yuv_bt709_limited_pixel).
@@ -175,7 +174,7 @@ fn convert_rows(
         let y_row = &y_plane[py * w..(py + 1) * w];
         let u_row = &u_plane[cy * cw..(cy + 1) * cw];
         let v_row = &v_plane[cy * cw..(cy + 1) * cw];
-        let out_y = py - out_row_base;
+        let out_y = py - row_start;
         let dst_row = &mut out[out_y * row_bytes..(out_y + 1) * row_bytes];
         for px_pair in 0..pairs {
             let x = px_pair * 2;
@@ -256,7 +255,7 @@ pub fn yuv420_to_rgba8_into(
             height: frame.height,
         });
     }
-    convert_rows(&frame.y, &frame.u, &frame.v, out, 0, w, cw, 0..h);
+    convert_rows(&frame.y, &frame.u, &frame.v, out, w, cw, 0..h);
     Ok(())
 }
 
@@ -358,7 +357,7 @@ impl YuvConverter {
                         let v = unsafe { std::slice::from_raw_parts(j.v_ptr.0, j.v_len) };
                         // SAFETY: Each worker receives a disjoint `out` row slice via `split_at_mut` until `remaining == 0`.
                         let out = unsafe { std::slice::from_raw_parts_mut(ws.out_ptr.0, ws.out_len) };
-                        convert_rows(y, u, v, out, ws.row_start, j.w, j.cw, ws.row_start..ws.row_end);
+                        convert_rows(y, u, v, out, j.w, j.cw, ws.row_start..ws.row_end);
                     }
 
                     let (lock, cv) = &*st;
@@ -398,7 +397,7 @@ impl YuvConverter {
             });
         }
         if h < 256 || self.workers <= 1 {
-            convert_rows(&frame.y, &frame.u, &frame.v, out, 0, w, cw, 0..h);
+            convert_rows(&frame.y, &frame.u, &frame.v, out, w, cw, 0..h);
             return Ok(());
         }
 

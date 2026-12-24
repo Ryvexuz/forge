@@ -30,13 +30,14 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use adaptive_geom::{ClusterDag, SourceMesh};
+use adaptive_geom::SourceMesh;
 use asset_db::{AssetDb, AssetId, AssetRecord, ProvenanceRecord};
 use foundation::json::{JsonValue, parse_json, to_json_canonical};
-use live_link::{LiveDocument, import_glb_mesh_bytes};
+use live_link::LiveDocument;
 
 use crate::bridge_jobs::{BridgeJob, BridgeJobContext, BridgeJobError};
 use crate::capability_pipeline::{self, FemPipelineResult};
+use crate::import_scene::PreparedMesh;
 use crate::jobs_panel::PublicationOutcome;
 use crate::modes_ui::resolve_scratch_file;
 use crate::studio_shell::StudioMode;
@@ -57,20 +58,6 @@ pub enum MeshFormat {
     Obj,
     /// Binary glTF 2.0, `.glb`.
     Glb,
-}
-
-/// What a project package later needs from the imported file.
-enum MeshSource {
-    Obj(SourceMesh),
-    Glb(Vec<u8>),
-}
-
-/// A mesh the worker has finished, ready to be shown.
-struct ImportedMesh {
-    file_name: String,
-    source: MeshSource,
-    dag: ClusterDag,
-    status: String,
 }
 
 /// Keep the dispatching session alive without retaining the app. The status
@@ -159,7 +146,7 @@ struct ActiveImport {
     path: PathBuf,
     source: FileRevision,
     file_name: String,
-    job: BridgeJob<ImportedMesh, String>,
+    job: BridgeJob<PreparedMesh, String>,
 }
 
 /// A slow UI action other than the mesh import.
@@ -679,43 +666,29 @@ fn read_mesh(
     format: MeshFormat,
     path: &Path,
     file_name: String,
-) -> Result<ImportedMesh, String> {
+) -> Result<PreparedMesh, String> {
+    use crate::session::{ImportedMeshDoc, StoredMesh};
+
     ctx.set_progress(0.05, "reading the file");
-    let (mesh, name, glb) = match format {
-        MeshFormat::Obj => (
-            read_obj(path, || ctx.is_cancelled())?,
-            file_name.clone(),
-            None,
-        ),
+    let mesh = match format {
+        MeshFormat::Obj => StoredMesh::Obj(read_obj(path, || ctx.is_cancelled())?),
         MeshFormat::Glb => {
             let bytes = read_glb(path, MAX_GLB_BYTES, || ctx.is_cancelled())?;
             ctx.set_progress(0.3, "decoding the mesh");
-            let decoded = import_glb_mesh_bytes(&bytes)?;
-            let mesh = SourceMesh {
-                positions: decoded.positions,
-                normals: decoded.normals,
-                colors: decoded.colors,
-                indices: decoded.indices,
-                is_foliage: false,
-            };
-            (mesh, decoded.name, Some(bytes))
+            StoredMesh::Glb(bytes)
         }
     };
-    if ctx.is_cancelled() {
-        return Err("cancelled".into());
-    }
-    ctx.set_progress(0.5, "building the mesh");
-    let dag = ClusterDag::build(&mesh);
-    let tris = mesh.indices.len();
-    let (label, source) = match glb {
-        Some(bytes) => ("glb", MeshSource::Glb(bytes)),
-        None => ("obj", MeshSource::Obj(mesh)),
+    let doc = ImportedMeshDoc {
+        name: file_name,
+        shown: true,
+        mesh,
     };
-    Ok(ImportedMesh {
-        file_name,
-        source,
-        dag,
-        status: format!("{label} {name} ({tris} tris)"),
+    PreparedMesh::prepare(doc, || {
+        if ctx.is_cancelled() {
+            return Err("cancelled".into());
+        }
+        ctx.set_progress(0.5, "building the mesh");
+        Ok(())
     })
 }
 
@@ -1308,11 +1281,8 @@ impl DesktopStudioApp {
                 PublicationOutcome::Discarded(format!("import source changed: {}", path.display()))
             }
             Ok(done) => {
-                let mut mesh = done.output;
-                if !report && !self.showing_plain_project_save() {
-                    mesh.status.clone_from(&self.mode_status);
-                }
-                self.install_mesh(mesh);
+                let announce = report || self.showing_plain_project_save();
+                self.install_imported_mesh(done.output, announce);
                 PublicationOutcome::Published
             }
             Err(BridgeJobError::Cancelled) => {
@@ -1337,24 +1307,6 @@ impl DesktopStudioApp {
         }
         self.jobs_panel
             .finish_publication(job_id, outcome, &self.bg_pool);
-    }
-
-    fn install_mesh(&mut self, mesh: ImportedMesh) {
-        let name = mesh.file_name.clone();
-        match mesh.source {
-            MeshSource::Obj(source) => {
-                self.imported_glb_bytes = None;
-                self.imported_mesh_source = Some((mesh.file_name.clone(), source));
-                self.cli_obj_input = Some(mesh.file_name);
-            }
-            MeshSource::Glb(bytes) => {
-                self.imported_glb_bytes = Some(bytes);
-                self.imported_mesh_source = None;
-                self.cli_glb_input = Some(mesh.file_name);
-            }
-        }
-        self.activate_imported_dag(mesh.dag, false, mesh.status);
-        self.note_imported_mesh(name, true);
     }
 }
 

@@ -46,8 +46,8 @@ pub const MAX_CRATES: usize = 4_096;
 /// Maximum number of listed file paths permitted in a document.
 pub const MAX_FILES: usize = 32_768;
 
-/// Maximum number of editable buffer lines permitted (matches `DevWorkspaceState::select_file`).
-pub const MAX_EDIT_LINES: usize = 32_768;
+/// Maximum physical source lines, excluding the cursor row after a final newline.
+pub const MAX_EDIT_LINES: usize = DevWorkspaceState::MAX_SOURCE_LINES;
 
 /// Maximum number of cached preview window lines permitted.
 pub const MAX_PREVIEW_LINES: usize = 128;
@@ -60,9 +60,9 @@ pub const MAX_DRAFTS: usize = 256;
 
 const MAX_JSON_DEPTH: usize = 8;
 const MAX_PATH_BYTES: usize = 1_024;
-const MAX_LINE_BYTES: usize = 64 * 1024;
+pub(crate) const MAX_LINE_BYTES: usize = 64 * 1024;
 const MAX_ENDING_BYTES: usize = 2;
-const MAX_QUERY_BYTES: usize = 1_024;
+pub(crate) const MAX_QUERY_BYTES: usize = 1_024;
 const MAX_COMMAND_BYTES: usize = 4_096;
 const MAX_SAVE_ERROR_BYTES: usize = 4_096;
 
@@ -112,10 +112,10 @@ impl PreparedDevWorkspace {
 
 /// Captures the DevSelfHost workspace state into canonical UTF-8 JSON.
 ///
-/// Returns `Ok(None)` when `app.workspace.interactive.dev` is at its untouched
-/// default state. Fails closed on invalid invariants or oversized payloads.
+/// Returns `Ok(None)` for an untouched editor, even during a debug preview.
+/// Fails closed on invalid invariants or oversized payloads.
 pub fn capture(app: &DesktopStudioApp) -> Result<Option<String>, String> {
-    let dev = &app.workspace.interactive.dev;
+    let dev = app.project_dev_workspace();
     if is_default(dev) {
         return Ok(None);
     }
@@ -124,14 +124,9 @@ pub fn capture(app: &DesktopStudioApp) -> Result<Option<String>, String> {
 
 /// Computes a deterministic SHA-256 digest of all persisted DevSelfHost state.
 ///
-/// Returns `Ok(None)` when `app.workspace.interactive.dev` is at default state.
+/// Returns `Ok(None)` when the project editor is at default state.
 pub fn dirty_digest(app: &DesktopStudioApp) -> Result<Option<[u8; 32]>, String> {
-    let dev = &app.workspace.interactive.dev;
-    if is_default(dev) {
-        return Ok(None);
-    }
-    let encoded = encode_dev_workspace(dev)?;
-    Ok(Some(sha256(encoded.as_bytes())))
+    Ok(capture(app)?.map(|encoded| sha256(encoded.as_bytes())))
 }
 
 /// Pure, fail-closed parse and validation of a `"dev_workspace"` JSON payload.
@@ -180,7 +175,7 @@ pub fn prepare(payload: &str) -> Result<PreparedDevWorkspace, String> {
     state.files = require_string_vec(obj, "files", MAX_FILES, MAX_PATH_BYTES)?;
     state.selected_file_idx = require_usize(obj, "selected_file_idx")?;
     state.preview_lines = require_string_vec(obj, "preview_lines", MAX_PREVIEW_LINES, MAX_LINE_BYTES)?;
-    state.edit_lines = require_string_vec(obj, "edit_lines", MAX_EDIT_LINES, MAX_LINE_BYTES)?;
+    state.edit_lines = require_edit_lines(obj, "edit_lines")?;
     state.cursor_line = require_usize(obj, "cursor_line")?;
     state.cursor_col = require_usize(obj, "cursor_col")?;
     state.search_query = require_bounded_string(obj, "search_query", MAX_QUERY_BYTES)?;
@@ -211,12 +206,12 @@ pub fn prepare(payload: &str) -> Result<PreparedDevWorkspace, String> {
 /// Infallibly installs a validated [`PreparedDevWorkspace`] into
 /// `app.workspace.interactive.dev`.
 pub fn install(app: &mut DesktopStudioApp, prepared: PreparedDevWorkspace) {
-    app.workspace.interactive.dev = prepared.state;
+    app.replace_project_dev_workspace(prepared.state);
 }
 
 /// Infallibly resets `app.workspace.interactive.dev` to its untouched default state.
 pub fn reset(app: &mut DesktopStudioApp) {
-    app.workspace.interactive.dev = DevWorkspaceState::default();
+    app.replace_project_dev_workspace(DevWorkspaceState::default());
 }
 
 fn is_default(dev: &DevWorkspaceState) -> bool {
@@ -241,6 +236,13 @@ fn is_default(dev: &DevWorkspaceState) -> bool {
         && dev.last_exit_code.is_none()
         && dev.last_output_lines.is_empty()
         && dev.save_error.is_none()
+}
+
+/// Room for log entries and any extra scroll digits after installing the
+/// command and exit code. Drafts and source always take precedence.
+pub(crate) fn remaining_log_bytes(dev: &DevWorkspaceState) -> Result<usize, String> {
+    debug_assert!(dev.last_output_lines.is_empty() && dev.output_scroll == 0);
+    Ok(MAX_PAYLOAD_BYTES - encode_dev_workspace(dev)?.len())
 }
 
 fn encode_dev_workspace(dev: &DevWorkspaceState) -> Result<String, String> {
@@ -331,7 +333,7 @@ fn validate_state(dev: &DevWorkspaceState) -> Result<(), String> {
     validate_rel_paths(&dev.crates, "crates", MAX_CRATES)?;
     validate_rel_paths(&dev.files, "files", MAX_FILES)?;
     validate_lines(&dev.preview_lines, "preview_lines", MAX_PREVIEW_LINES)?;
-    validate_lines(&dev.edit_lines, "edit_lines", MAX_EDIT_LINES)?;
+    validate_edit_lines(&dev.edit_lines, "edit_lines")?;
     validate_endings(&dev.edit_lines, dev.endings(), "endings")?;
     validate_lines(&dev.last_output_lines, "last_output_lines", MAX_OUTPUT_LINES)?;
 
@@ -368,7 +370,7 @@ fn validate_state(dev: &DevWorkspaceState) -> Result<(), String> {
                 "dev_workspace `{prefix}.original` exceeds {MAX_PAYLOAD_BYTES} bytes"
             ));
         }
-        validate_lines(&draft.edit.lines, &format!("{prefix}.lines"), MAX_EDIT_LINES)?;
+        validate_edit_lines(&draft.edit.lines, &format!("{prefix}.lines"))?;
         validate_endings(
             &draft.edit.lines,
             &draft.edit.endings,
@@ -707,7 +709,7 @@ fn require_drafts_vec(
             ));
         }
         let original = require_bounded_string(map, "original", MAX_PAYLOAD_BYTES)?;
-        let lines = require_string_vec(map, "lines", MAX_EDIT_LINES, MAX_LINE_BYTES)?;
+        let lines = require_edit_lines(map, "lines")?;
         let endings = require_endings_vec(map, "endings")?;
         let line = require_usize(map, "line")?;
         let col = require_usize(map, "col")?;
@@ -761,6 +763,26 @@ fn validate_rel_paths(paths: &[String], field: &str, max_count: usize) -> Result
         }
     }
     Ok(())
+}
+
+// A final LF or CRLF creates one empty cursor row. validate_endings still
+// requires a real separator for every row after the first.
+fn edit_row_limit(last: Option<&str>) -> usize {
+    MAX_EDIT_LINES + usize::from(last == Some(""))
+}
+
+fn validate_edit_lines(lines: &[String], field: &str) -> Result<(), String> {
+    let limit = edit_row_limit(lines.last().map(String::as_str));
+    validate_lines(lines, field, limit)
+}
+
+fn require_edit_lines(obj: &BTreeMap<String, JsonValue>, key: &str) -> Result<Vec<String>, String> {
+    let last = obj
+        .get(key)
+        .and_then(JsonValue::as_array)
+        .and_then(|items| items.last())
+        .and_then(JsonValue::as_str);
+    require_string_vec(obj, key, edit_row_limit(last), MAX_LINE_BYTES)
 }
 
 fn validate_lines(lines: &[String], field: &str, max_count: usize) -> Result<(), String> {

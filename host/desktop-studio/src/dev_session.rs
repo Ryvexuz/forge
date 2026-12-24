@@ -1,4 +1,6 @@
 //! Explicit local actions for a trusted Forge checkout. Reopening never builds or runs code.
+mod cargo_output;
+
 use crate::{
     DesktopStudioApp, JsonValue, json_escape,
     modes_ui::{ModeUiAction, resolve_forge_and_repo_roots, resolve_scratch_file},
@@ -134,99 +136,32 @@ fn diff(dev: &mut DevWorkspaceState, root: &Path) -> Result<String, String> {
         return Err("No Git checkout at Forge root".into());
     }
     let git = |args: &[&str]| {
-        let output = Command::new("git")
-            .current_dir(root)
-            .env_remove("GIT_DIR")
-            .env_remove("GIT_WORK_TREE")
-            .env_remove("GIT_INDEX_FILE")
-            .args(["--no-pager", "--literal-pathspecs"])
-            .args(args)
-            .arg("--")
-            .arg(file)
-            .output()
-            .map_err(err)?;
-        if !output.status.success() {
-            return Err(String::from_utf8_lossy(&output.stderr).into_owned());
-        }
-        String::from_utf8(output.stdout).map_err(err)
+        crate::dev_jobs::git_output(
+            Command::new("git")
+                .current_dir(root)
+                .env_remove("GIT_DIR")
+                .env_remove("GIT_WORK_TREE")
+                .env_remove("GIT_INDEX_FILE")
+                .args(["--no-pager", "--literal-pathspecs"])
+                .args(args)
+                .arg("--")
+                .arg(file),
+        )
     };
     git(&["ls-files", "--error-unmatch"])?;
     let patch = git(&["diff", "--no-color", "--no-ext-diff", "--no-textconv"])?;
-    dev.last_command = format!("git diff -- {}", file.display());
-    dev.last_output_lines = patch.lines().map(str::to_owned).collect();
+    let label = format!("git diff -- {}", file.display());
+    dev.saved_source(root)?;
+    let unchanged = patch.is_empty();
+    crate::dev_jobs::publish_log(dev, label, Some(0), patch)?;
     dev.show_output = true;
     dev.output_scroll = 0;
-    dev.last_exit_code = Some(0);
-    Ok(if patch.is_empty() {
+    Ok(if unchanged {
         "No unstaged change"
     } else {
         "Saved file compared with Git index"
     }
     .into())
-}
-
-fn artifact(stdout: &str, manifest: &Path, package: &str, build: &Path) -> Result<PathBuf, String> {
-    let mut found = None;
-    let mut done = false;
-    let manifest = manifest.canonicalize().map_err(err)?;
-    let lib = manifest.with_file_name("src").join("lib.rs");
-    let build = build.canonicalize().map_err(err)?;
-    let target_name = package.replace('-', "_");
-    for line in stdout.lines() {
-        if done {
-            return Err("Trailing Cargo output".into());
-        }
-        let j = parse_json(line).map_err(err)?;
-        let reason = j.get("reason").and_then(JsonValue::as_str);
-        if reason == Some("build-finished") {
-            done = j.get("success").and_then(JsonValue::as_bool) == Some(true);
-            continue;
-        }
-        if reason != Some("compiler-artifact")
-            || j.get("profile")
-                .and_then(|p| p.get("test"))
-                .and_then(JsonValue::as_bool)
-                != Some(true)
-        {
-            continue;
-        }
-        let Some(exe) = j.get("executable").and_then(JsonValue::as_str) else {
-            continue;
-        };
-        let target = j.get("target").ok_or("Missing target")?;
-        let path = |v: &JsonValue, key: &str| {
-            Path::new(
-                v.get(key)
-                    .and_then(JsonValue::as_str)
-                    .ok_or("Missing artifact path")?,
-            )
-            .canonicalize()
-            .map_err(err)
-        };
-        let exe_path = Path::new(exe).canonicalize().map_err(err)?;
-        if found.is_some()
-            || path(&j, "manifest_path")? != manifest
-            || path(target, "src_path")? != lib
-            || target.get("name").and_then(JsonValue::as_str) != Some(&target_name)
-            || !exe_path
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .is_some_and(|s| s.starts_with(&format!("{target_name}-")))
-            || !j
-                .get("filenames")
-                .and_then(JsonValue::as_array)
-                .is_some_and(|names| names.iter().any(|n| n.as_str() == Some(exe)))
-            || !exe_path.starts_with(&build)
-            || !exe_path.is_file()
-        {
-            return Err("Unexpected Cargo test executable".into());
-        }
-        found = Some(exe_path)
-    }
-    if !done {
-        return Err("Cargo build incomplete".into());
-    }
-    found.ok_or_else(|| "No lib test executable".into())
 }
 
 /// A Cargo target the Dev workspace can build for debugging (GAP-11).
@@ -279,74 +214,6 @@ pub fn dev_debug_target(package: &str, file: &str) -> Result<DevDebugTarget, Str
         }
         _ => Ok(target),
     }
-}
-
-fn target_artifact(
-    stdout: &str,
-    manifest: &Path,
-    src: &Path,
-    name: &str,
-    test: bool,
-    build: &Path,
-) -> Result<PathBuf, String> {
-    let manifest = manifest.canonicalize().map_err(err)?;
-    let src = src.canonicalize().map_err(err)?;
-    let build = build.canonicalize().map_err(err)?;
-    let (mut found, mut done) = (None, false);
-    for line in stdout.lines() {
-        if done {
-            return Err("Trailing Cargo output".into());
-        }
-        let j = parse_json(line).map_err(err)?;
-        let reason = j.get("reason").and_then(JsonValue::as_str);
-        if reason == Some("build-finished") {
-            done = j.get("success").and_then(JsonValue::as_bool) == Some(true);
-            continue;
-        }
-        if reason != Some("compiler-artifact") {
-            continue;
-        }
-        let Some(exe) = j.get("executable").and_then(JsonValue::as_str) else {
-            continue;
-        };
-        let target = j.get("target").ok_or("Missing target")?;
-        if target.get("name").and_then(JsonValue::as_str) != Some(name)
-            || j.get("profile")
-                .and_then(|p| p.get("test"))
-                .and_then(JsonValue::as_bool)
-                != Some(test)
-        {
-            continue;
-        }
-        let path = |v: &JsonValue, key: &str| {
-            Path::new(
-                v.get(key)
-                    .and_then(JsonValue::as_str)
-                    .ok_or("Missing artifact path")?,
-            )
-            .canonicalize()
-            .map_err(err)
-        };
-        let exe_path = Path::new(exe).canonicalize().map_err(err)?;
-        let stem_ok = exe_path
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .is_some_and(|s| s == name || s.starts_with(&format!("{}-", name.replace('-', "_"))));
-        if found.is_some()
-            || path(&j, "manifest_path")? != manifest
-            || path(target, "src_path")? != src
-            || !stem_ok
-            || !exe_path.starts_with(&build)
-            || !exe_path.is_file()
-        {
-            return Err("Unexpected Cargo executable".into());
-        }
-        found = Some(exe_path);
-    }
-    if !done {
-        return Err("Cargo build incomplete".into());
-    }
-    found.ok_or_else(|| format!("No executable for target {name}"))
 }
 
 /// The selected source's bin or integration-test target. `None` keeps the
@@ -409,38 +276,28 @@ impl DesktopStudioApp {
             }
             DevDebugTarget::LibTest => unreachable!("library tests use the original path"),
         };
-        let output = command
+        command
             .args([
                 "--message-format=json-render-diagnostics",
                 "--manifest-path",
             ])
             .arg(&manifest)
             .arg("--target-dir")
-            .arg(&build)
-            .output()
-            .map_err(err)?;
-        dev.last_command = format!("{label} ({package})");
-        dev.last_exit_code = output.status.code();
-        dev.last_output_lines = String::from_utf8_lossy(&output.stderr)
-            .lines()
-            .map(str::to_owned)
-            .collect();
-        dev.output_scroll = dev.last_output_lines.len().saturating_sub(8);
-        if !output.status.success() {
-            dev.show_output = true;
-            return Err("Build failed. Inspect log or jump to error".into());
-        }
-        let exe = target_artifact(
-            std::str::from_utf8(&output.stdout).map_err(err)?,
+            .arg(&build);
+        let exe = cargo_output::build(
+            dev,
+            &mut command,
+            format!("{label} ({package})"),
+            root,
             &manifest,
-            &source,
-            &name,
-            test,
             &build,
+            cargo_output::Target::Named {
+                name: &name,
+                source: &source,
+                test,
+            },
         )?;
         let row = dev.cursor_line;
-        dev.last_output_lines
-            .push(format!("Debug image {}", exe.display()));
         self.prepare_rust_debug(&exe, &source)?;
         self.workspace.interactive.dev.move_cursor(row as isize);
         Ok(match target {
@@ -458,11 +315,12 @@ impl DesktopStudioApp {
         if self.dev_cargo.is_some() {
             return Err("A Dev Cargo job is already running".into());
         }
-        let job = crate::dev_jobs::DevCargoJob::spawn(
+        let job = crate::dev_jobs::DevCargoJob::start(
             &mut self.bg_pool,
             &self.workspace.interactive.dev,
             repo_root,
             kind,
+            Some(self.session_identity.clone()),
         )?;
         self.mode_status = format!("{} running in background", kind.label());
         self.dev_cargo = Some(job);
@@ -475,6 +333,19 @@ impl DesktopStudioApp {
         self.dev_cargo.is_some()
     }
 
+    pub(crate) fn retire_dev_cargo(&mut self) {
+        if let Some(job) = self.dev_cargo.take() {
+            self.bg_pool.request_cancel(job.job_id);
+            job.stop();
+            // Stop owns the direct child. The worker may still be unwinding
+            // its pipes, but can no longer publish into any editor.
+            let _ = self.bg_pool.take_job(job.job_id);
+            if self.mode_status == format!("{} running in background", job.kind.label()) {
+                self.mode_status.clear();
+            }
+        }
+    }
+
     /// Applies a finished Dev Cargo job and keeps the code-editor mirror current.
     pub(crate) fn poll_dev_cargo(&mut self) {
         if self.active_studio == StudioId::DevSelfHost && self.debug.is_none() {
@@ -484,7 +355,12 @@ impl DesktopStudioApp {
             return;
         };
         let (job_id, kind) = (job.job_id, job.kind);
-        let result = match job.poll(&self.bg_pool) {
+        let dev = &self.workspace.interactive.dev;
+        if self.debug.is_some() || !job.still_selected(dev, &self.session_identity) {
+            self.retire_dev_cargo();
+            return;
+        }
+        let result = match job.poll() {
             crate::dev_jobs::JobPoll::Pending => return,
             crate::dev_jobs::JobPoll::Ready(result) => result,
             crate::dev_jobs::JobPoll::TerminatedWithoutResult(reason) => {
@@ -494,26 +370,49 @@ impl DesktopStudioApp {
         if let Some(handle) = self.bg_pool.take_job(job_id) {
             handle.wait();
         }
+        let result = if result.is_ok() && !job.current_content(dev) {
+            Err(format!(
+                "{} result discarded because its input changed",
+                kind.label()
+            ))
+        } else {
+            result
+        };
         self.dev_cargo = None;
-        match result {
-            Ok(outcome) => {
-                let code = outcome.exit_code;
-                crate::dev_jobs::apply_outcome(&mut self.workspace.interactive.dev, outcome);
-                self.mode_status = format!("{} exit {code}", kind.label());
-            }
-            Err(e) => self.mode_status = e,
+        let result = result.and_then(|outcome| {
+            crate::dev_jobs::publish(&mut self.workspace.interactive.dev, outcome)
+        });
+        if self.active_studio == StudioId::DevSelfHost
+            && self.mode_status == format!("{} running in background", kind.label())
+        {
+            self.mode_status = match result {
+                Ok(code) => format!("{} exit {code}", kind.label()),
+                Err(e) => e,
+            };
         }
     }
 
-    /// Renames the symbol under the Dev cursor to `new_name` across the workspace.
-    pub fn dev_safe_rename(&mut self, new_name: &str) -> Result<String, String> {
+    pub(crate) fn dev_rename_root(&self) -> Result<PathBuf, String> {
         if self.active_studio != StudioId::DevSelfHost || self.debug.is_some() {
             return Err("Open the Dev workspace first".into());
         }
         if self.dev_cargo.is_some() {
             return Err("Wait for the Dev Cargo job before renaming".into());
         }
-        let (root, _) = resolve_forge_and_repo_roots().ok_or("No Forge workspace")?;
+        resolve_forge_and_repo_roots()
+            .map(|(root, _)| root)
+            .ok_or_else(|| "No Forge workspace".into())
+    }
+
+    pub(crate) fn begin_dev_rename(&mut self) -> Result<(), String> {
+        let root = self.dev_rename_root()?;
+        self.mode_status = self.workspace.interactive.dev.begin_rename(&root)?;
+        Ok(())
+    }
+
+    /// Renames the symbol under the Dev cursor to `new_name` across the workspace.
+    pub fn dev_safe_rename(&mut self, new_name: &str) -> Result<String, String> {
+        let root = self.dev_rename_root()?;
         let status = self
             .workspace
             .interactive
@@ -539,6 +438,8 @@ impl DesktopStudioApp {
             ModeUiAction::DevDiff => diff(dev, &root)?,
             ModeUiAction::DevGoToDefinition => dev.go_to_definition(&root)?,
             ModeUiAction::DevSafeRename => {
+                // Explicit callers of execute_mode_ui_action supply the
+                // destination. The interactive button never reads FIND.
                 let name = dev.search_query.trim().to_owned();
                 if name.is_empty() {
                     return Err("Type the new name in FIND, then RENAME".into());
@@ -550,6 +451,7 @@ impl DesktopStudioApp {
             }
             ModeUiAction::DevBuildDebug => {
                 let (source, _) = dev.saved_source(&root)?;
+                let source = source.to_owned();
                 let directory = root.join(&dev.crates[dev.selected_crate_idx]);
                 if !source.starts_with(directory.join("src"))
                     || source.extension().is_none_or(|s| s != "rs")
@@ -570,7 +472,8 @@ impl DesktopStudioApp {
                 if !build.is_absolute() || !build.is_dir() {
                     return Err("Select an existing absolute shared Cargo target directory".into());
                 }
-                let output = Command::new("cargo")
+                let mut command = Command::new("cargo");
+                command
                     .current_dir(&root)
                     .args([
                         "test",
@@ -585,30 +488,17 @@ impl DesktopStudioApp {
                     .arg("--target-dir")
                     .arg(&build)
                     .arg("--config")
-                    .arg(format!("profile.test.package.{package}.debug=2"))
-                    .output()
-                    .map_err(err)?;
-                dev.last_command = format!("cargo test --offline --lib --no-run ({package})");
-                dev.last_exit_code = output.status.code();
-                dev.last_output_lines = String::from_utf8_lossy(&output.stderr)
-                    .lines()
-                    .map(str::to_owned)
-                    .collect();
-                dev.output_scroll = dev.last_output_lines.len().saturating_sub(8);
-                if !output.status.success() {
-                    dev.show_output = true;
-                    return Err("Build failed. Inspect log or jump to error".into());
-                }
-                let exe = artifact(
-                    std::str::from_utf8(&output.stdout).map_err(err)?,
+                    .arg(format!("profile.test.package.{package}.debug=2"));
+                let exe = cargo_output::build(
+                    dev,
+                    &mut command,
+                    format!("cargo test --offline --lib --no-run ({package})"),
+                    &root,
                     &manifest,
-                    &package,
                     &build,
+                    cargo_output::Target::Library { package: &package },
                 )?;
-                let source = dev.saved_source(&root)?.0.to_owned();
                 let row = dev.cursor_line;
-                dev.last_output_lines
-                    .push(format!("Debug image {}", exe.display()));
                 self.prepare_rust_debug(&exe, &source)?;
                 self.workspace.interactive.dev.move_cursor(row as isize);
                 format!("Built {package} lib test")
@@ -620,6 +510,9 @@ impl DesktopStudioApp {
 }
 
 pub(super) fn present(fb: &mut StudioFramebuffer, dev: &DevWorkspaceState, status: &str) {
+    if let Some(review) = &dev.code.rename {
+        return crate::modes_ui::render_rename(fb, review, status);
+    }
     let (left, top, w, h) = VIEWPORT_RECT;
     let bg = rgb(18, 23, 33);
     let text = rgb(211, 223, 238);

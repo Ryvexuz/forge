@@ -266,6 +266,7 @@ impl DesktopStudioApp {
             }
         };
         if self.active_studio != studio {
+            self.workspace.interactive.dev.code.rename = None;
             self.active_studio = studio;
             self.mode_status.clear();
             if studio == StudioId::Media {

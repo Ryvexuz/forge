@@ -12,10 +12,10 @@
 
 use std::error::Error;
 use std::fmt;
-use std::fs;
 use std::io::Read;
 use std::path::PathBuf;
 
+use super::import::ArtifactFile;
 use crate::asset_gen::{AssetImportRecord, MAX_SAVED_ARTIFACT_BYTES, StudioImportTarget};
 use agent_api::asset_gen::{AssetGenArtifactKind, sha256_hex};
 use foundation::json::{JsonValue, parse_json};
@@ -197,6 +197,13 @@ pub fn read_staged_bytes(
     record: &AssetImportRecord,
     limits: &BridgeLimits,
 ) -> Result<Vec<u8>, BridgeError> {
+    read_staged_snapshot(record, limits).map(|(bytes, _)| bytes)
+}
+
+pub(super) fn read_staged_snapshot(
+    record: &AssetImportRecord,
+    limits: &BridgeLimits,
+) -> Result<(Vec<u8>, ArtifactFile), BridgeError> {
     let path = record
         .saved_path
         .as_deref()
@@ -207,27 +214,22 @@ pub fn read_staged_bytes(
         path: path.to_owned(),
         reason,
     };
-    let meta = fs::symlink_metadata(path).map_err(|err| io_err(err.to_string()))?;
-    if meta.file_type().is_symlink() {
-        return Err(io_err("staged artifact must not be a symlink".to_owned()));
-    }
-    if !meta.is_file() {
-        return Err(io_err("staged artifact is not a regular file".to_owned()));
-    }
+    let source = ArtifactFile::open(path).map_err(io_err)?;
     let limit = u64::try_from(limits.max_bytes).unwrap_or(u64::MAX);
-    if meta.len() > limit {
+    if source.len() > limit {
         return Err(BridgeError::TooLarge {
-            len: usize::try_from(meta.len()).unwrap_or(usize::MAX),
+            len: usize::try_from(source.len()).unwrap_or(usize::MAX),
             max: limits.max_bytes,
         });
     }
-    let file = fs::File::open(path).map_err(|err| io_err(err.to_string()))?;
     let mut bytes = Vec::new();
-    file.take(limit.saturating_add(1))
+    (&source.file)
+        .take(limit.saturating_add(1))
         .read_to_end(&mut bytes)
         .map_err(|err| io_err(err.to_string()))?;
     check_size(bytes.len(), limits)?;
-    Ok(bytes)
+    source.check_name().map_err(io_err)?;
+    Ok((bytes, source))
 }
 
 fn check_size(len: usize, limits: &BridgeLimits) -> Result<(), BridgeError> {

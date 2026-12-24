@@ -4,12 +4,12 @@ use std::cell::OnceCell;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use adaptive_geom::{ClusterDag, SourceMesh};
-use live_link::import_glb_mesh_bytes;
+use live_link::GlbImportReport;
 
 use crate::daw_io::RecordState;
 use crate::document_undo::DocumentKind;
 use crate::geo_real_import::{LAST_IMPORTED_TERRAIN_GRID_URI, LAST_IMPORTED_TERRAIN_URI};
+use crate::import_scene::PreparedMesh;
 use crate::session::{ProceduralTextureGraph, StudioSessionData};
 use crate::studio_shell::interactive::PREVIEW;
 use crate::viewport::STUDIO_ORDER;
@@ -30,6 +30,7 @@ fn pending_recording(state: RecordState) -> bool {
 /// The imported mesh as a project document.
 pub(crate) struct ImportedMeshInfo {
     pub(super) name: String,
+    pub(crate) glb_report: Option<GlbImportReport>,
     /// Differs for every import, also when a file is imported again.
     pub(crate) revision: u64,
     /// Bounds and triangle count of its scene, `None` if it was never shown.
@@ -40,13 +41,6 @@ pub(crate) struct ImportedMeshInfo {
 
 type MeshScene = (([f32; 3], f32), usize);
 
-/// A decoded and checked mesh document.
-struct PreparedMesh {
-    doc: session::ImportedMeshDoc,
-    /// Only for a mesh that was shown.
-    dag: Option<ClusterDag>,
-}
-
 /// Decodes the imported mesh of a project, if it has one.
 fn prepare_imported_mesh(data: &StudioSessionData) -> Result<Option<PreparedMesh>, String> {
     let Some(text) = data.studio_doc(session::IMPORTED_MESH_DOC) else {
@@ -54,22 +48,7 @@ fn prepare_imported_mesh(data: &StudioSessionData) -> Result<Option<PreparedMesh
     };
     let prepare = || {
         let doc = session::parse_imported_mesh(text)?;
-        let dag = match &doc.mesh {
-            session::StoredMesh::Obj(mesh) => doc.shown.then(|| ClusterDag::build(mesh)),
-            session::StoredMesh::Glb(bytes) => {
-                let decoded = import_glb_mesh_bytes(bytes)?;
-                doc.shown.then(|| {
-                    ClusterDag::build(&SourceMesh {
-                        positions: decoded.positions,
-                        normals: decoded.normals,
-                        colors: decoded.colors,
-                        indices: decoded.indices,
-                        is_foliage: false,
-                    })
-                })
-            }
-        };
-        Ok(PreparedMesh { doc, dag })
+        PreparedMesh::prepare(doc, || Ok(()))
     };
     prepare().map(Some).map_err(|e: String| {
         format!(
@@ -81,10 +60,16 @@ fn prepare_imported_mesh(data: &StudioSessionData) -> Result<Option<PreparedMesh
 
 impl DesktopStudioApp {
     /// Call after the imported mesh was replaced, and shown if `shown`.
-    pub(crate) fn note_imported_mesh(&mut self, name: String, shown: bool) {
+    pub(crate) fn note_imported_mesh(
+        &mut self,
+        name: String,
+        shown: bool,
+        glb_report: Option<GlbImportReport>,
+    ) {
         static NEXT: AtomicU64 = AtomicU64::new(1);
         self.imported_mesh = Some(ImportedMeshInfo {
             name,
+            glb_report,
             revision: NEXT.fetch_add(1, Ordering::Relaxed),
             scene: shown.then(|| self.mesh_scene()).flatten(),
             body: OnceCell::new(),
@@ -136,27 +121,6 @@ impl DesktopStudioApp {
         data.studio_doc(session::IMPORTED_MESH_DOC)
             .is_none()
             .then(|| info.too_large_notice())
-    }
-
-    fn install_imported_mesh(&mut self, mesh: PreparedMesh) {
-        let PreparedMesh { doc, dag } = mesh;
-        let name = doc.name;
-        match doc.mesh {
-            session::StoredMesh::Obj(source) => {
-                self.imported_mesh_source = Some((name.clone(), source));
-                self.cli_obj_input = Some(name.clone());
-            }
-            session::StoredMesh::Glb(bytes) => {
-                self.imported_glb_bytes = Some(bytes);
-                self.cli_glb_input = Some(name.clone());
-            }
-        }
-        let shown = dag.is_some();
-        if let Some(dag) = dag {
-            let status = self.mode_status.clone();
-            self.activate_imported_dag(dag, false, status);
-        }
-        self.note_imported_mesh(name, shown);
     }
 
     /// Forgets the imported mesh of the project that is being replaced.
@@ -562,7 +526,8 @@ impl DesktopStudioApp {
             self.show_authored_hero();
         }
         if let Some(mesh) = imported_mesh {
-            self.install_imported_mesh(mesh);
+            self.install_imported_mesh(mesh, false);
+            self.append_glb_notice();
         }
         if let Some(model) = model {
             self.install_project_model(model);
@@ -593,6 +558,7 @@ impl DesktopStudioApp {
             self.clear_document_history(kind, clean);
         }
         self.retire_session_live_runs();
+        self.retire_dev_cargo();
         self.session_identity = Default::default();
         Ok(())
     }

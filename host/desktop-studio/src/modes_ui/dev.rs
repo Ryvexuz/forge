@@ -1,15 +1,203 @@
 //! Development workspace inspector drawing.
 
 use super::*;
+use crate::dev_editor::{RenamePreview, RenameReview, RenameStep};
+use crate::viewport::VIEWPORT_RECT;
+
+pub(crate) const RENAME_CANCEL: UiRect = UiRect::new(362, 610, 152, 34);
+pub(crate) const RENAME_TOGGLE: UiRect = UiRect::new(528, 610, 200, 34);
+pub(crate) const RENAME_ADVANCE: UiRect = UiRect::new(976, 610, 270, 34);
+const ROWS: usize = 5;
+const ROW_HEIGHT: i32 = 54;
+const CHANGES: UiRect = UiRect::new(362, 240, 884, ROW_HEIGHT * ROWS as i32);
+
+fn first_row(view: &RenamePreview) -> usize {
+    view.cursor
+        .saturating_sub(ROWS / 2)
+        .min(view.len().saturating_sub(ROWS))
+}
+
+pub(crate) fn rename_row_at(view: &RenamePreview, x: i32, y: i32) -> Option<usize> {
+    if !CHANGES.contains(x, y) {
+        return None;
+    }
+    let row = first_row(view) + ((y - CHANGES.y) / ROW_HEIGHT) as usize;
+    (row < view.len()).then_some(row)
+}
+
+fn tail(text: &str, count: usize) -> String {
+    match text.char_indices().rev().nth(count) {
+        Some((i, ch)) => format!("...{}", &text[i + ch.len_utf8()..]),
+        None => text.to_owned(),
+    }
+}
+
+pub(crate) fn render_rename(fb: &mut StudioFramebuffer, review: &RenameReview, status: &str) {
+    let (x, y, w, h) = VIEWPORT_RECT;
+    let text = rgb(226, 235, 247);
+    let muted = rgb(171, 190, 211);
+    let accent = rgb(129, 218, 186);
+    let warning = rgb(253, 206, 120);
+    let ink = rgb(18, 23, 33);
+    fb.fill_rect(x, y, w, h, ink);
+    fb.draw_text(362, 112, 2, "WORKSPACE RENAME", text);
+    fb.draw_text(362, 144, 1, &tail(&review.file, 120), muted);
+    for (top, label, value, current) in [
+        (
+            164,
+            "CURRENT",
+            &review.old,
+            matches!(review.step, RenameStep::Current),
+        ),
+        (
+            199,
+            "NEW",
+            &review.new,
+            matches!(review.step, RenameStep::Replacement),
+        ),
+    ] {
+        fb.draw_text(362, top + 10, 1, label, muted);
+        fb.fill_rounded_rect(456, top, 790, 28, 4, rgb(28, 37, 52));
+        if current {
+            fb.stroke_rounded_rect(456, top, 790, 28, 4, accent);
+        }
+        let mut name = tail(value, 103);
+        if current {
+            name.push('|');
+        }
+        fb.draw_text(468, top + 10, 1, &name, text);
+    }
+    let next = match &review.step {
+        RenameStep::Current | RenameStep::Replacement => {
+            for (i, line) in [
+                "Enter the exact name at the cursor, then type its replacement.",
+                "Studio can rename a free function, a struct or an inherent method.",
+                "Trait methods, ambiguous names and existing destinations cannot be renamed.",
+                "Comments and string literals stay unchanged.",
+                "Preview the workspace changes before writing any file.",
+            ]
+            .iter()
+            .enumerate()
+            {
+                fb.draw_text(362, 264 + i as i32 * 28, 1, line, text);
+            }
+            if matches!(review.step, RenameStep::Current) {
+                "NEXT / ENTER"
+            } else {
+                "PREVIEW / ENTER"
+            }
+        }
+        RenameStep::Preview(view) => {
+            let first = first_row(view);
+            for i in first..(first + ROWS).min(view.len()) {
+                let row = view.row(i);
+                let top = CHANGES.y + (i - first) as i32 * ROW_HEIGHT;
+                if i == view.cursor {
+                    fb.fill_rounded_rect(
+                        CHANGES.x,
+                        top,
+                        CHANGES.w,
+                        ROW_HEIGHT - 2,
+                        4,
+                        rgb(43, 59, 75),
+                    );
+                }
+                let mark = if row.definition {
+                    "DEF"
+                } else if row.checked {
+                    "[x]"
+                } else {
+                    "[ ]"
+                };
+                let location = format!(
+                    "{mark}   {}:{}:{}  ({}/{})",
+                    tail(row.path, 87),
+                    row.line,
+                    row.column,
+                    i + 1,
+                    view.len()
+                );
+                fb.draw_text(
+                    372,
+                    top + 5,
+                    1,
+                    &location,
+                    if i == view.cursor { warning } else { text },
+                );
+                let before = tail(row.prefix, 40);
+                let after: String = row.suffix.chars().take(40).collect();
+                let old = format!("- {before}{}{after}", review.old);
+                let new = format!("+ {before}{}{after}", review.new);
+                fb.draw_text(
+                    386,
+                    top + 20,
+                    1,
+                    &truncate(&old, 119),
+                    if row.checked {
+                        rgb(245, 150, 139)
+                    } else {
+                        muted
+                    },
+                );
+                if row.checked {
+                    fb.draw_text(386, top + 35, 1, &truncate(&new, 119), accent);
+                } else {
+                    fb.draw_text(386, top + 35, 1, "Keep this occurrence", muted);
+                }
+            }
+            fb.draw_text(362, 525, 1, "Syntax only. Check local names and method receivers. Skipping real uses can break the build.", warning);
+            draw_button(fb, RENAME_TOGGLE, "TOGGLE / SPACE", accent, false);
+            if view.confirming {
+                "APPLY SELECTED / ENTER"
+            } else {
+                "CONFIRM SELECTION / ENTER"
+            }
+        }
+    };
+    for (i, line) in status
+        .chars()
+        .take(360)
+        .collect::<Vec<_>>()
+        .chunks(120)
+        .enumerate()
+    {
+        fb.draw_text(
+            362,
+            548 + i as i32 * 17,
+            1,
+            &line.iter().collect::<String>(),
+            text,
+        );
+    }
+    draw_button(fb, RENAME_CANCEL, "CANCEL / ESC", accent, false);
+    draw_button(fb, RENAME_ADVANCE, next, accent, true);
+}
 
 pub(super) fn render_dev_panel(fb: &mut StudioFramebuffer, view: &ModePanelView<'_>, accent: u32) {
     let dev = &view.interactive.dev;
+    if dev.code.rename.is_some() {
+        fb.draw_text(32, 148, 1, "RENAME CONTROLS", accent);
+        for (i, line) in [
+            "ENTER     Continue",
+            "BACKSPACE Edit or go back",
+            "ESC       Cancel",
+            "UP / DOWN Choose a change",
+            "SPACE     Include or skip",
+            "DEF       Required definition",
+        ]
+        .iter()
+        .enumerate()
+        {
+            fb.draw_text(32, 177 + i as i32 * 24, 1, line, rgb(211, 223, 238));
+        }
+        return;
+    }
     draw_button(fb, DEV_BUILD_DEBUG, "BUILD + DEBUG", accent, false);
     draw_button(fb, DEV_DIFF, "GIT DIFF", accent, false);
     draw_button(fb, DEV_BOOKMARK, "BOOKMARK", accent, false);
     draw_button(fb, DEV_REOPEN, "REOPEN", accent, false);
     draw_button(fb, DEV_GOTO_DEF, "GO TO DEF", accent, false);
-    draw_button(fb, DEV_RENAME, "RENAME TO FIND", accent, false);
+    draw_button(fb, DEV_RENAME, "REVIEW RENAME", accent, false);
     let crate_name = dev
         .crates
         .get(dev.selected_crate_idx)
