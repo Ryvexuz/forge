@@ -209,6 +209,56 @@ fn the_app_imports_a_44100_hz_file_from_a_script() {
 }
 
 #[test]
+fn export_preserves_every_stem_when_names_collide_with_generated_suffixes() {
+    let dir = TempDir::new("daw-stem-names");
+    let (_, pcm) = decode_pcm16_wav(include_bytes!(
+        "../../../platform/mediaio/tests/fixtures/wav/golden_s16_stereo_48k.wav"
+    ))
+    .unwrap();
+    let mut ws = DawWorkspace::new(1.0).unwrap();
+    // The third track used to get the already occupied fallback of the second.
+    // The last two also collide on case-insensitive filesystems.
+    let tracks = [
+        "Room Mic",
+        "Room_Mic-2",
+        "Room_Mic",
+        "Room_Mic-3",
+        "Bus",
+        "bus",
+    ];
+    for (i, name) in tracks.iter().enumerate() {
+        ws.record_audio_take(name, Time(0), &pcm[i..]).unwrap();
+    }
+    let mut pool = BackgroundComputePool::new();
+    ws.start_export(&mut pool, &dir.0, true).unwrap();
+    wait_until("stems", || ws.poll_bounce() != BounceState::Running);
+    assert_eq!(ws.bounce_state(), BounceState::Finished);
+    let first = ws.last_export().unwrap().clone();
+    assert_eq!(first.stem_paths.len(), tracks.len());
+    let mut names = std::collections::HashSet::new();
+    let bounce = ws.bounce().unwrap();
+    assert_eq!(bounce.stems.len(), tracks.len());
+    for ((label, path), (original, wav)) in first.stem_paths.iter().zip(&bounce.stems) {
+        assert_eq!(label, original);
+        assert!(
+            names.insert(
+                path.file_name()
+                    .unwrap()
+                    .to_str()
+                    .unwrap()
+                    .to_ascii_lowercase()
+            ),
+            "duplicate stem path {path:?}"
+        );
+        assert!(fs::read(path).unwrap() == *wav, "wrong stem for {label}");
+    }
+    assert_eq!(first.stem_paths[0].1, dir.0.join("stem-Room_Mic.wav"));
+    let repeated = ws.export_bounce_wavs(&dir.0, true).unwrap();
+    assert_eq!(first.stem_paths, repeated.stem_paths);
+    assert_eq!(fs::read_dir(&dir.0).unwrap().count(), tracks.len() + 2);
+}
+
+#[test]
 fn exported_wavs_match_the_bounce() {
     let dir = TempDir::new("daw-io-export");
     let mut ws = song(1);
