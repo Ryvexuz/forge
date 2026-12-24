@@ -1613,7 +1613,7 @@ impl PlayableGame {
 
         // 1. World-space atmosphere and sun
         let sky = sky::Sky::new(&self.biome_theme, sun_dir);
-        sky.render(buf, w, h, &cam);
+
 
         // 2. Adaptive ClusterDag triangles (HW + SW cuts) lit with sun + VoxelGiGrid indirect irradiance
         let mut triangles = Vec::new();
@@ -1660,6 +1660,7 @@ impl PlayableGame {
             groundcover::scatter(self, &cam, &mut triangles);
         }
         raster::draw_scene(&triangles, buf, &mut self.depth_buf, w, h);
+        sky.render(buf, w, h, &cam, &self.depth_buf);
 
         // 3. Far-field VoxelBrickLod cubes
         for &bi in &self.last_cut.voxel_bricks {
