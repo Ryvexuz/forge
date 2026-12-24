@@ -264,6 +264,9 @@ impl JobRow {
                 PublicationOutcome::Published => {
                     (JobPhase::Published, JobStatus::Completed, "Published")
                 }
+                // Superseding an import or solve closes publication immediately.
+                // Its worker may still be inside a call or cleaning up staging.
+                PublicationOutcome::Cancelled if self.status.is_running() => return worker,
                 PublicationOutcome::Cancelled => {
                     (JobPhase::Cancelled, JobStatus::Cancelled, "Cancelled")
                 }
@@ -506,6 +509,20 @@ impl JobsPanelState {
     #[must_use]
     pub fn last_status(&self) -> Option<&str> {
         self.last_status.as_deref()
+    }
+
+    fn cancellation_receipt(job_id: u64) -> String {
+        format!("cancelled job #{job_id}")
+    }
+
+    /// The action receipt confirms a publication veto. Only replace that
+    /// exact receipt while the corresponding worker is still active.
+    pub(crate) fn cancelling_publication(&self, status: &str) -> Option<u64> {
+        self.cancel_requested_ids.iter().copied().find(|&id| {
+            self.job_phase(id) == Some(JobPhase::Cancelling)
+                && self.publications.contains_key(&id)
+                && status == Self::cancellation_receipt(id)
+        })
     }
 
     /// Returns all currently displayed job rows.
@@ -752,6 +769,11 @@ impl JobsPanelState {
         let id = info.job_id;
         let publication = self.publications.get(&id);
         if worker.is_some_and(|worker| worker.cancellation_requested)
+            || (!info.completed
+                && matches!(
+                    publication,
+                    Some(Publication::Finished(PublicationOutcome::Cancelled))
+                ))
             || self
                 .cancel_tokens
                 .get(&id)
@@ -1117,7 +1139,7 @@ impl JobsPanelState {
                 // An ordinary worker can ignore a request and complete normally.
                 format!("cancel requested for job #{job_id}")
             } else {
-                format!("cancelled job #{job_id}")
+                Self::cancellation_receipt(job_id)
             },
         );
         true
