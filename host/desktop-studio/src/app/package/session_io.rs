@@ -483,9 +483,9 @@ impl DesktopStudioApp {
         let rebuild = keep_terrain || self.active_biome != data.biome;
         if rebuild {
             self.active_biome = data.biome;
+            self.sun_angle_idx = data.sun_angle_idx;
             self.apply_biome_palette();
-        }
-        if rebuild || self.sun_angle_idx != data.sun_angle_idx {
+        } else if self.sun_angle_idx != data.sun_angle_idx {
             self.apply_sun_preset(data.sun_angle_idx);
         }
         self.workspace.interactive.cad.solid_kind_idx = data.cad_solid_idx;
