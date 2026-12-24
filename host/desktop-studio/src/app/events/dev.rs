@@ -156,10 +156,8 @@ impl DesktopStudioApp {
                     self.dispatch_ui_action(ModeUiAction::DevSaveFile)?;
                 }
             }
-            HostEvent::DevJumpError => {
-                if self.active_studio == StudioId::DevSelfHost {
-                    self.execute_mode_ui_action(ModeUiAction::DevJumpError)?;
-                }
+            HostEvent::DevJumpError if self.active_studio == StudioId::DevSelfHost => {
+                self.execute_mode_ui_action(ModeUiAction::DevJumpError)?;
             }
             _ => {}
         }
