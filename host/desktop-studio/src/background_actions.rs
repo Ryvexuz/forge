@@ -938,6 +938,15 @@ impl DesktopStudioApp {
         self.start_beam_job(true)
     }
 
+    pub(crate) fn fem_job_current(&self, id: u64) -> bool {
+        self.active_action(BackgroundAction::SolveFem)
+            .is_some_and(|action| {
+                action.job.job_id() == id
+                    && action.owner.current(self)
+                    && !action.job.is_cancelled()
+            })
+    }
+
     fn pending_beam(&self) -> Option<&BeamRequest> {
         let action = self.active_action(BackgroundAction::SolveFem)?;
         if !action.owner.current(self) || action.job.is_cancelled() {
@@ -985,7 +994,11 @@ impl DesktopStudioApp {
                 &mut self.workspace.interactive.sim,
             );
         }
-        if self.workspace.interactive.sim.surface.is_none() && self.pending_beam().is_none() {
+        if self.workspace.interactive.sim.surface.is_none()
+            && !self
+                .background_action_job(BackgroundAction::SolveFem)
+                .is_some_and(|id| self.fem_job_current(id))
+        {
             self.queue_beam(BeamOperation::Entry, self.workspace.interactive.sim.clone())?;
         }
         Ok(())
@@ -1216,6 +1229,7 @@ impl DesktopStudioApp {
         let actions = &mut self.background_actions.actions;
         if let Some(at) = actions.iter().position(|active| active.action == action) {
             let previous = actions.remove(at);
+            self.study.retire_edit(previous.job.job_id());
             previous.job.cancel_in_pool(&self.bg_pool);
             self.jobs_panel.finish_publication(
                 previous.job.job_id(),
@@ -1295,6 +1309,7 @@ impl DesktopStudioApp {
         } else {
             published
         };
+        self.study.retire_edit(job_id);
         let outcome = match published {
             None => {
                 if report {

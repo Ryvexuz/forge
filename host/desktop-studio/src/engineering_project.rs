@@ -228,6 +228,13 @@ struct Revision {
 }
 impl Revision {
     fn replay(name: &str, history: Vec<StudySpec>) -> Result<Self, String> {
+        Self::replay_with_progress(name, history, &|_, _| Ok(()))
+    }
+    fn replay_with_progress(
+        name: &str,
+        history: Vec<StudySpec>,
+        progress: &dyn Fn(usize, usize) -> Result<(), String>,
+    ) -> Result<Self, String> {
         if name.is_empty()
             || name.len() > 32
             || !name
@@ -249,6 +256,7 @@ impl Revision {
         let mut study_uri = String::new();
         let mut prefix = Vec::new();
         for (i, spec) in history.iter().enumerate() {
+            progress(i, history.len())?;
             if i > 0 {
                 for (k, (id, dimension)) in [(1, "w"), (1, "d"), (2, "h")].into_iter().enumerate() {
                     if spec.dims_mm[k] != history[i - 1].dims_mm[k] {
@@ -329,6 +337,7 @@ impl Revision {
                 return Err("FEM re-solve is not bound to the edited CAD geometry".into());
             }
         }
+        progress(history.len(), history.len())?;
         Ok(Self {
             name: name.into(),
             history,
@@ -360,6 +369,47 @@ pub struct EngineeringProject {
     level: StudyLevel,
 }
 
+/// Only the bounded, authored input history crosses from a running Study to
+/// the replay worker. No view, live game or external handle travels with it.
+#[derive(Clone)]
+pub(crate) struct StudyEdit {
+    name: String,
+    history: Vec<StudySpec>,
+    base: usize,
+}
+
+pub(crate) struct SolvedEdit {
+    next: Revision,
+    base: usize,
+}
+
+impl StudyEdit {
+    pub(crate) fn spec(&self) -> &StudySpec {
+        self.history.last().expect("open study has a revision")
+    }
+
+    pub(crate) fn push(&mut self, spec: StudySpec) -> Result<(), String> {
+        spec.validate()?;
+        if self.history.len() == MAX_REVISIONS || *self.spec() == spec {
+            return Err("expected 1 to 16 distinct successive revisions".into());
+        }
+        self.history.push(spec);
+        Ok(())
+    }
+
+    pub(crate) fn solve(
+        self,
+        progress: &dyn Fn(usize, usize) -> Result<(), String>,
+    ) -> Result<SolvedEdit, String> {
+        let next = Revision::replay_with_progress(&self.name, self.history, progress)?;
+        next.fem()?;
+        Ok(SolvedEdit {
+            next,
+            base: self.base,
+        })
+    }
+}
+
 impl EngineeringProject {
     pub fn new(
         name: &str,
@@ -375,9 +425,24 @@ impl EngineeringProject {
     }
     /// Rebuild in isolation. A failed solve or invalid spawn keeps the current game and part.
     pub fn revise(&mut self, spec: StudySpec) -> Result<(), String> {
-        let mut history = self.current.history.clone();
-        history.push(spec);
-        let next = Revision::replay(&self.current.name, history)?;
+        let mut edit = self.propose();
+        edit.push(spec)?;
+        self.accept(edit.solve(&|_, _| Ok(()))?)
+    }
+
+    pub(crate) fn propose(&self) -> StudyEdit {
+        StudyEdit {
+            name: self.current.name.clone(),
+            history: self.current.history.clone(),
+            base: self.generation(),
+        }
+    }
+
+    pub(crate) fn accept(&mut self, solved: SolvedEdit) -> Result<(), String> {
+        let SolvedEdit { next, base } = solved;
+        if next.name != self.current.name || next.history[..base] != self.current.history {
+            return Err("Study revision was superseded".into());
+        }
         let source = next.doc.spawn_bound_game_body(&next.name).map_err(err)?;
         self.level.replace(&next.doc, &source)?;
         self.current = next;
