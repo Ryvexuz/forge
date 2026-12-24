@@ -24,6 +24,7 @@ use crate::NavGrid;
 use crate::win32_game::{InputState, Placement, Win32GameWindow};
 
 mod contact;
+mod landscape;
 mod material;
 pub use material::RunnerMaterial;
 
@@ -2388,18 +2389,10 @@ fn build_level_scene(
     }
 
     let mut meshes = vec![&terrain];
-    let canopy;
+    let surroundings;
     if !habit {
-        let mut trees = SourceMesh::canopy_forest(theme.canopy_trees, theme.canopy_seed);
-        if theme.biome != LevelBiome::Alpine {
-            for c in &mut trees.colors {
-                c[0] = (c[0] * theme.canopy_tint[0]).clamp(0.0, 1.0);
-                c[1] = (c[1] * theme.canopy_tint[1]).clamp(0.0, 1.0);
-                c[2] = (c[2] * theme.canopy_tint[2]).clamp(0.0, 1.0);
-            }
-        }
-        canopy = trees;
-        meshes.push(&canopy);
+        surroundings = landscape::surroundings(&terrain, theme);
+        meshes.push(&surroundings);
     }
     if !props_mesh.indices.is_empty() {
         meshes.push(&props_mesh);
