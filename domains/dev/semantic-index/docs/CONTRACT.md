@@ -14,4 +14,8 @@ If rust-analyzer is missing or fails, the result is `PlanError::Unverified`. The
 
 It needs rust-analyzer and the standard library sources for the toolchain in use: `rustup component add rust-analyzer rust-src`. Without the sources, uses inside standard macros such as `assert_eq!` cannot be resolved, so those renames are refused.
 
+A large workspace costs memory: the syntax index and rust-analyzer together. Planning reads available memory and refuses to start rust-analyzer when less is free than it expects to need plus 1 GiB, and stops it, and any index load made with `load_observed`, when less than 1 GiB is left. Cancelling, failing and dropping all end the analyzer's process tree. `PlanObserver::available_memory` is where the reading comes from. The symbol and call tables of `semantic_index` are built on first use, so a rename does not pay for them.
+
+What the analyzer settings cost: cache priming and check-on-save are off, which loses nothing. Build scripts are off, so a `cfg` they set counts as disabled and a use under it refuses the rename. Proc macros are off, so a use that only expansion could explain refuses it. A `serde` path written as a string refuses it; other strings that a macro reads as code are not seen, so build after a rename.
+
 `workspace_dead_code` lists what the compiler reports as unused across the Cargo workspace. It builds the workspace, so build scripts and proc macros run.

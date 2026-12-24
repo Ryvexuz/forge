@@ -72,7 +72,7 @@ impl PlanObserver for Watch<'_> {
 
 fn plan(request: &RenameRequest, observer: &Watch<'_>) -> Result<Planned, PlanError> {
     observer.progress(0.02, "reading the workspace");
-    let index = RustWorkspaceIndex::load(&request.root).map_err(PlanError::Refused)?;
+    let index = RustWorkspaceIndex::load_observed(&request.root, observer)?;
     let source = index.source(&request.file);
     if source.map(|s| sha256(s.as_bytes())) != Some(request.original) {
         return Err(PlanError::Refused(

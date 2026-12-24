@@ -107,7 +107,7 @@ pub(crate) struct Analyzer<'a> {
     next: i64,
     /// What the analyzer said was wrong with a project it still loaded.
     pub(crate) warning: Option<String>,
-    cancelled: &'a dyn Fn() -> bool,
+    stop: &'a dyn Fn() -> Option<String>,
 }
 
 impl<'a> Analyzer<'a> {
@@ -115,12 +115,13 @@ impl<'a> Analyzer<'a> {
     /// finished loading. Build scripts and proc macros stay disabled.
     /// `accept_warnings` also accepts a project loaded with health `warning`;
     /// only use it when the caller verifies every answer it depends on.
-    /// Every wait gives up once `cancelled` returns true.
+    /// Every wait gives up, with its reason, once `stop` returns one. The
+    /// process tree is killed when this value is dropped, on success or not.
     pub(crate) fn start(
         command: Command,
         root: &Path,
         accept_warnings: bool,
-        cancelled: &'a dyn Fn() -> bool,
+        stop: &'a dyn Fn() -> Option<String>,
     ) -> Result<Self> {
         let deadline = Instant::now() + SESSION_LIMIT;
         let manifest: PathBuf = root.join("Cargo.toml");
@@ -188,18 +189,18 @@ impl<'a> Analyzer<'a> {
             deadline,
             next: 100,
             warning: None,
-            cancelled,
+            stop,
         };
         analyzer.initialized(init)?;
         analyzer.wait_until_loaded(accept_warnings)?;
         Ok(analyzer)
     }
 
-    /// The next message before `until`, unless cancelled.
+    /// The next message before `until`, unless told to stop.
     fn receive(&mut self, until: Instant, on_timeout: &str) -> Result<J> {
         loop {
-            if (self.cancelled)() {
-                return Err("cancelled".into());
+            if let Some(why) = (self.stop)() {
+                return Err(why);
             }
             let wait = until.saturating_duration_since(Instant::now());
             if wait.is_zero() {

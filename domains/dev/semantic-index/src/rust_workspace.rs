@@ -45,11 +45,11 @@ use std::{
     fs,
     path::{Path, PathBuf},
     process::Output,
-    sync::Arc,
+    sync::{Arc, OnceLock},
 };
 
 use crate::{
-    Lang, RefSite, SemanticIndex, SymbolDef, SymbolKind,
+    Lang, SemanticIndex, SymbolKind,
     cst_index::index_syntax_tree,
     index::module_name_from_path,
     rust_toolchain::{is_valid_toolchain_name, rust_tool_command},
@@ -167,9 +167,6 @@ struct SourceFile {
     tree: SyntaxTree,
     krate: usize,
     defs: Vec<ItemDef>,
-    semantic_defs: Vec<SymbolDef>,
-    semantic_refs: Vec<RefSite>,
-    call_edges: BTreeMap<String, BTreeSet<String>>,
 }
 
 /// Syntactic role of one identifier occurrence.
@@ -553,46 +550,42 @@ fn build_source_file(
     let tree = backend.parse(Lang::Rust, &text)?;
     let mut defs = Vec::new();
     collect_defs(rel, &text, &tree, &mut defs);
-    let mut file_sem = SemanticIndex::default();
-    let module_scope = module_name_from_path(rel);
-    index_syntax_tree(&mut file_sem, rel, &text, Lang::Rust, &module_scope, &tree);
     Ok(SourceFile {
         text,
         tree,
         krate,
         defs,
-        semantic_defs: file_sem.definitions,
-        semantic_refs: file_sem.references,
-        call_edges: file_sem.call_edges,
     })
+}
+
+/// Symbols, references and call edges of every file. Built on first use: it is
+/// large, and navigation and rename do not need it.
+fn build_semantic_index(files: &BTreeMap<String, SourceFile>) -> SemanticIndex {
+    let mut index = SemanticIndex::default();
+    for (rel, sf) in files {
+        let mut file = SemanticIndex::default();
+        let scope = module_name_from_path(rel);
+        index_syntax_tree(&mut file, rel, &sf.text, Lang::Rust, &scope, &sf.tree);
+        for mut def in file.definitions {
+            def.id = index.definitions.len();
+            index.definitions.push(def);
+        }
+        index.references.extend(file.references);
+        for (caller, callees) in file.call_edges {
+            index.call_edges.entry(caller).or_default().extend(callees);
+        }
+    }
+    index
 }
 
 struct WorkspaceTables {
     defs: Vec<ItemDef>,
     def_at: BTreeMap<(String, usize), usize>,
     module_names: BTreeSet<String>,
-    index: SemanticIndex,
 }
 
 fn assemble_workspace_tables(files: &BTreeMap<String, SourceFile>) -> WorkspaceTables {
-    let mut defs = Vec::new();
-    let mut index = SemanticIndex::default();
-    for sf in files.values() {
-        defs.extend(sf.defs.iter().cloned());
-        for def in &sf.semantic_defs {
-            let mut cloned = def.clone();
-            cloned.id = index.definitions.len();
-            index.definitions.push(cloned);
-        }
-        index.references.extend(sf.semantic_refs.iter().cloned());
-        for (caller, callees) in &sf.call_edges {
-            index
-                .call_edges
-                .entry(caller.clone())
-                .or_default()
-                .extend(callees.iter().cloned());
-        }
-    }
+    let defs: Vec<ItemDef> = files.values().flat_map(|sf| sf.defs.clone()).collect();
     let def_at = defs
         .iter()
         .enumerate()
@@ -607,7 +600,6 @@ fn assemble_workspace_tables(files: &BTreeMap<String, SourceFile>) -> WorkspaceT
         defs,
         def_at,
         module_names,
-        index,
     }
 }
 
@@ -710,7 +702,7 @@ pub struct RustWorkspaceIndex {
     files: BTreeMap<String, SourceFile>,
     defs: Vec<ItemDef>,
     def_at: BTreeMap<(String, usize), usize>,
-    index: SemanticIndex,
+    index: OnceLock<SemanticIndex>,
     /// Library and path-dependency facts, parallel to `crates`.
     links: Vec<navigation::CrateLinks>,
 }
@@ -737,10 +729,18 @@ impl RustWorkspaceIndex {
         Self::load_with_backend(root, Arc::new(TreeSitterBackend::new()))
     }
 
+    /// [`Self::load`] with a check before each file that can end it.
+    fn load_until(
+        root: &Path,
+        stop: &mut dyn FnMut() -> Option<PlanError>,
+    ) -> std::result::Result<Self, PlanError> {
+        Self::load_impl(root, Arc::new(TreeSitterBackend::new()), false, stop)
+    }
+
     /// Same as [`Self::load`], using a caller-supplied [`SyntaxBackend`] for
     /// all CST parsing and incremental refreshes.
     pub fn load_with_backend(root: &Path, backend: Arc<dyn SyntaxBackend>) -> Result<Self> {
-        Self::load_impl(root, backend, false)
+        Self::load_impl(root, backend, false, &mut || None).map_err(String::from)
     }
 
     /// Like [`Self::load`], also indexing explicit package-relative `.rs` paths
@@ -748,32 +748,38 @@ impl RustWorkspaceIndex {
     /// Only the declared entry files are added. This mode checks every source
     /// directory component for symlinks, hidden directories and `target/`.
     pub fn load_with_custom_targets(root: &Path) -> Result<Self> {
-        Self::load_impl(root, Arc::new(TreeSitterBackend::new()), true)
+        Self::load_impl(root, Arc::new(TreeSitterBackend::new()), true, &mut || None)
+            .map_err(String::from)
     }
 
     fn load_impl(
         root: &Path,
         backend: Arc<dyn SyntaxBackend>,
         include_custom_targets: bool,
-    ) -> Result<Self> {
+        stop: &mut dyn FnMut() -> Option<PlanError>,
+    ) -> std::result::Result<Self, PlanError> {
         let DiscoveredWorkspace {
             crates,
             lib_names,
             paths,
             links,
-        } = discover_workspace(root, include_custom_targets)?;
+        } = discover_workspace(root, include_custom_targets).map_err(PlanError::Refused)?;
         let mut files = BTreeMap::new();
         for (rel, path) in &paths {
-            let text = fs::read_to_string(path).map_err(|e| format!("cannot read {rel}: {e}"))?;
+            if let Some(why) = stop() {
+                return Err(why);
+            }
+            let text = fs::read_to_string(path)
+                .map_err(|e| PlanError::Refused(format!("cannot read {rel}: {e}")))?;
             let krate = owning_crate_index(&crates, rel);
-            let sf = build_source_file(rel, text, krate, backend.as_ref())?;
+            let sf = build_source_file(rel, text, krate, backend.as_ref())
+                .map_err(PlanError::Refused)?;
             files.insert(rel.clone(), sf);
         }
         let WorkspaceTables {
             defs,
             def_at,
             module_names,
-            index,
         } = assemble_workspace_tables(&files);
         Ok(Self {
             root: root.to_path_buf(),
@@ -785,7 +791,7 @@ impl RustWorkspaceIndex {
             files,
             defs,
             def_at,
-            index,
+            index: OnceLock::new(),
             links,
         })
     }
@@ -854,7 +860,7 @@ impl RustWorkspaceIndex {
             self.defs = tables.defs;
             self.def_at = tables.def_at;
             self.module_names = tables.module_names;
-            self.index = tables.index;
+            self.index = OnceLock::new();
         }
 
         Ok(stats)
@@ -886,7 +892,7 @@ impl RustWorkspaceIndex {
 
     /// The crate-agnostic [`SemanticIndex`] over all workspace files.
     pub fn semantic_index(&self) -> &SemanticIndex {
-        &self.index
+        self.index.get_or_init(|| build_semantic_index(&self.files))
     }
 
     pub(super) fn parse_rust(&self, src: &str) -> Result<SyntaxTree> {

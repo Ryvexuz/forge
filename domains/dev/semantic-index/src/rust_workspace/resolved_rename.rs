@@ -33,6 +33,12 @@ use crate::{
 
 /// Each use of the old name costs analyzer queries inside one time limit.
 const MAX_OCCURRENCES: usize = 4096;
+const MIB: u64 = 1 << 20;
+/// Planning stops when less than this is left, so that the rename fails rather
+/// than the system killing the program that asked for it.
+const MEMORY_FLOOR: u64 = 1024 * MIB;
+const ANALYZER_BASE: u64 = 512 * MIB;
+const ANALYZER_PER_SOURCE_BYTE: u64 = 60;
 
 type Result<T> = std::result::Result<T, PlanError>;
 /// A definition or occurrence: relative file and identifier start byte.
@@ -46,6 +52,33 @@ fn refused(why: impl Into<String>) -> PlanError {
 
 fn unverified(why: impl Into<String>) -> PlanError {
     PlanError::Unverified(why.into())
+}
+
+/// What rust-analyzer is expected to need for this much workspace source.
+fn analyzer_memory(source_bytes: u64) -> u64 {
+    ANALYZER_BASE + source_bytes.saturating_mul(ANALYZER_PER_SOURCE_BYTE)
+}
+
+/// Why planning must stop because less than `needed` bytes are free.
+fn low_memory(observer: &dyn PlanObserver, needed: u64) -> Option<String> {
+    let free = observer.available_memory()?;
+    let gib = |bytes: u64| bytes as f64 / (1024 * MIB) as f64;
+    (free < needed).then(|| {
+        format!(
+            "not enough free memory ({:.1} GiB free, {:.1} GiB needed); \
+             close other programs and try again",
+            gib(free),
+            gib(needed)
+        )
+    })
+}
+
+/// Cancellation or low memory while the workspace is read.
+fn stopped_reading(observer: &dyn PlanObserver) -> Option<PlanError> {
+    if observer.cancelled() {
+        return Some(PlanError::Cancelled);
+    }
+    low_memory(observer, MEMORY_FLOOR).map(refused)
 }
 
 /// One identifier spelled like the old name (raw or not).
@@ -64,6 +97,13 @@ enum Resolved {
 }
 
 impl RustWorkspaceIndex {
+    /// [`Self::load`] ahead of a rename: it stops with
+    /// [`PlanError::Cancelled`] when `observer` asks, and refuses when memory
+    /// runs low.
+    pub fn load_observed(root: &Path, observer: &dyn PlanObserver) -> Result<Self> {
+        Self::load_until(root, &mut || stopped_reading(observer))
+    }
+
     /// Plans renaming the struct, function or method named at `file`/`offset`
     /// (its definition or any use) to `new_name`, as resolved by
     /// rust-analyzer. A trait method renames with its trait declaration,
@@ -146,9 +186,18 @@ impl RustWorkspaceIndex {
             .root
             .canonicalize()
             .map_err(|e| unverified(format!("{}: {e}", self.root.display())))?;
+        let source_bytes = self.files.values().map(|f| f.text.len() as u64).sum();
+        if let Some(why) = low_memory(observer, MEMORY_FLOOR + analyzer_memory(source_bytes)) {
+            return Err(unverified(format!("rust-analyzer was not started: {why}")));
+        }
         observer.progress(0.1, "rust-analyzer is loading the workspace");
-        let cancelled = || observer.cancelled();
-        let mut session = Session::start(self, &root, file, &occurrences, &cancelled, observer)?;
+        let stop = || {
+            if observer.cancelled() {
+                return Some("cancelled".to_string());
+            }
+            low_memory(observer, MEMORY_FLOOR)
+        };
+        let mut session = Session::start(self, &root, file, &occurrences, &stop, observer)?;
         let checked = session.checked_edits(file, span.0, &name, new_name, &occurrences);
         // A project that only partly loaded explains many refusals.
         let (target, edits) =
@@ -321,7 +370,7 @@ impl<'a> Session<'a> {
         root: &Path,
         selected: &str,
         occurrences: &BTreeMap<String, Vec<Occurrence>>,
-        cancelled: &'a dyn Fn() -> bool,
+        stop: &'a dyn Fn() -> Option<String>,
         observer: &'a dyn PlanObserver,
     ) -> Result<Self> {
         let mut paths = BTreeMap::new();
@@ -333,12 +382,11 @@ impl<'a> Session<'a> {
         }
         let command = tool_command("rust-analyzer", None, root);
         // A warning still loads the project; every use is checked below.
-        let analyzer = Analyzer::start(command, root, true, cancelled).map_err(|why| {
-            match unavailable(root) {
+        let analyzer =
+            Analyzer::start(command, root, true, stop).map_err(|why| match unavailable(root) {
                 Some(missing) => unverified(missing),
                 None => unverified(why),
-            }
-        })?;
+            })?;
         let mut session = Self {
             index,
             observer,

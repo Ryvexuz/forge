@@ -51,6 +51,12 @@ pub trait PlanObserver {
 
     /// `fraction` is between 0 and 1 and never goes down.
     fn progress(&self, _fraction: f32, _stage: &str) {}
+
+    /// Bytes of memory still usable, or `None` when the platform does not say.
+    /// Planning stops before the PC runs out of it.
+    fn available_memory(&self) -> Option<u64> {
+        code_editor::available_memory_bytes()
+    }
 }
 
 /// Ignores progress and never cancels.

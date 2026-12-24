@@ -5,7 +5,7 @@
 use std::{
     cell::{Cell, RefCell},
     fs,
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::Command,
     sync::atomic::{AtomicUsize, Ordering},
     time::{Duration, Instant},
@@ -510,6 +510,92 @@ fn uses_that_cannot_be_resolved_refuse_the_whole_rename() {
     assert!(why.contains("outside the workspace"), "{why}");
     let why = refused(&ws, LIB, "let draw = 3", "let ".len());
     assert!(why.contains("local binding"), "{why}");
+    ws.assert_sources(0);
+}
+
+/// Reports `free` bytes until the stage named `at`, then almost nothing.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+struct Memory<'a> {
+    at: &'static str,
+    free: Cell<u64>,
+    stages: RefCell<Vec<String>>,
+    ran: Cell<bool>,
+    root: &'a Path,
+}
+
+impl<'a> Memory<'a> {
+    fn new(at: &'static str, free: u64, root: &'a Path) -> Self {
+        Self {
+            at,
+            free: Cell::new(free),
+            stages: RefCell::default(),
+            ran: Cell::new(false),
+            root,
+        }
+    }
+}
+
+impl PlanObserver for Memory<'_> {
+    fn available_memory(&self) -> Option<u64> {
+        Some(self.free.get())
+    }
+
+    fn progress(&self, _: f32, stage: &str) {
+        self.stages.borrow_mut().push(stage.to_string());
+        if stage.contains(self.at) {
+            #[cfg(target_os = "linux")]
+            self.ran.set(runs_in(self.root));
+            self.free.set(64 << 20);
+        }
+    }
+}
+
+/// Whether any process works in `dir`, as rust-analyzer and its children do.
+#[cfg(target_os = "linux")]
+fn runs_in(dir: &Path) -> bool {
+    let dir = dir.canonicalize().unwrap();
+    fs::read_dir("/proc")
+        .unwrap()
+        .filter_map(|entry| fs::read_link(entry.ok()?.path().join("cwd")).ok())
+        .any(|cwd| cwd.starts_with(&dir))
+}
+
+#[test]
+fn low_memory_stops_a_rename_and_leaves_no_analyzer_running() {
+    const PLENTY: u64 = 64 << 30;
+    let ws = Workspace::new();
+    let index = ws.index();
+    let at = offset(&index, SHAPES, "pub fn draw() -> u8", "pub fn ".len());
+
+    let none = Memory::new("never", 64 << 20, &ws.0);
+    let error = RustWorkspaceIndex::load_observed(&ws.0, &none).unwrap_err();
+    assert!(
+        matches!(&error, PlanError::Refused(why) if why.contains("not enough free memory")),
+        "{error:?}"
+    );
+    let error = index
+        .plan_rename_observed(SHAPES, at, "render", &none)
+        .unwrap_err();
+    assert!(
+        matches!(&error, PlanError::Unverified(why) if why.contains("was not started")),
+        "{error:?}"
+    );
+    assert!(none.stages.borrow().is_empty(), "{:?}", none.stages);
+
+    // Memory runs out while the analyzer is up.
+    let later = Memory::new("resolving", PLENTY, &ws.0);
+    let error = index
+        .plan_rename_observed(SHAPES, at, "render", &later)
+        .unwrap_err();
+    assert!(
+        matches!(&error, PlanError::Unverified(why) if why.contains("not enough free memory")),
+        "{error:?}"
+    );
+    #[cfg(target_os = "linux")]
+    {
+        assert!(later.ran.get(), "the analyzer never ran");
+        assert!(!runs_in(&ws.0), "the analyzer was left running");
+    }
     ws.assert_sources(0);
 }
 
