@@ -3,6 +3,7 @@
 use crate::background_jobs::{BackgroundComputePool, BackgroundJobObserver, BackgroundJobPhase};
 use foundation::sha256::sha256;
 use semantic_index::{PlanError, PlanObserver, RustWorkspaceIndex, WorkspaceRename};
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::{
     Arc, Mutex,
@@ -22,10 +23,11 @@ pub(crate) struct RenameRequest {
     pub syntax_only: bool,
 }
 
-/// A plan with the index it was checked against, kept for confirmation.
+/// A plan and the text of the files it edits, for the review. The index is not
+/// kept: on a large workspace it costs gigabytes.
 pub(crate) struct Planned {
     pub plan: WorkspaceRename,
-    pub index: Arc<RustWorkspaceIndex>,
+    pub sources: BTreeMap<String, String>,
 }
 
 type Slot = Arc<Mutex<Option<Result<Planned, PlanError>>>>;
@@ -98,10 +100,12 @@ fn plan(request: &RenameRequest, observer: &Watch<'_>) -> Result<Planned, PlanEr
     };
     plan.check_unchanged(&request.root)
         .map_err(PlanError::Refused)?;
-    Ok(Planned {
-        plan,
-        index: Arc::new(index),
-    })
+    let sources = plan
+        .edits
+        .keys()
+        .filter_map(|rel| Some((rel.clone(), index.source(rel)?.to_owned())))
+        .collect();
+    Ok(Planned { plan, sources })
 }
 
 impl DevRenameJob {

@@ -70,8 +70,6 @@ struct ReviewFile {
 #[derive(Debug, Clone)]
 pub(crate) struct RenamePreview {
     plan: WorkspaceRename,
-    /// The index the plan was checked against. Publication rechecks disk.
-    index: Arc<RustWorkspaceIndex>,
     files: Vec<ReviewFile>,
     checked: Vec<bool>,
     selected: usize,
@@ -91,18 +89,18 @@ pub(crate) struct RenameRow<'a> {
 
 impl RenamePreview {
     /// Retain one copy per touched source, not one line string per match.
-    fn new(Planned { plan, index }: Planned) -> Result<Self, String> {
+    fn new(Planned { plan, mut sources }: Planned) -> Result<Self, String> {
         let mut first = 0;
         let mut files = Vec::new();
         for (path, spans) in &plan.edits {
-            let text = index.source(path).ok_or("Missing indexed source")?;
+            let text = sources.remove(path).ok_or("Missing indexed source")?;
             let lines = std::iter::once(0)
                 .chain(text.match_indices('\n').map(|(i, _)| i + 1))
                 .collect();
             files.push(ReviewFile {
                 path: path.clone(),
                 first,
-                text: text.to_owned(),
+                text,
                 lines,
             });
             first += spans.len();
@@ -112,7 +110,6 @@ impl RenamePreview {
         }
         Ok(Self {
             plan,
-            index,
             files,
             checked: vec![true; first],
             selected: first,
@@ -236,7 +233,7 @@ impl RenameReview {
                 let mut choices = view.checked.iter();
                 let selected = view
                     .plan
-                    .select_edits(&view.index, |_, _| choices.next().copied().unwrap_or(false))?;
+                    .select_edits_on_disk(root, |_, _| choices.next().copied().unwrap_or(false))?;
                 if choices.next().is_some()
                     || selected.edits.values().map(Vec::len).sum::<usize>() != view.selected
                 {

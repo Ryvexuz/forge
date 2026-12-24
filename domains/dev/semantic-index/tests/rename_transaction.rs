@@ -159,6 +159,12 @@ fn reviewed_occurrences_preserve_unrelated_bindings_and_check_unselected_files()
     assert_eq!(preview[LIB], lib.replacen("draw", "render", 2));
     assert_eq!(fs::read_to_string(ws.0.join(LIB)).unwrap(), lib);
 
+    // Without an index, the same selection is checked against the disk.
+    let on_disk = plan
+        .select_edits_on_disk(&ws.0, |file, (start, _)| file == LIB && start <= cursor)
+        .unwrap();
+    assert_eq!(on_disk.preview(&index).unwrap(), preview);
+
     let changed = format!("{other}// someone else edited this\n");
     fs::write(ws.0.join(LOCAL), &changed).unwrap();
     let updated = RustWorkspaceIndex::load(&ws.0).unwrap();

@@ -435,6 +435,8 @@ impl RustWorkspaceIndex {
     }
 }
 
+const STALE: &str = "rename plan or workspace changed since review; re-plan the rename";
+
 fn manifest_digest(root: &Path, rel: &str) -> Option<Digest> {
     fs::read(to_path(root, rel))
         .ok()
@@ -467,15 +469,49 @@ impl WorkspaceRename {
     pub fn select_edits(
         &self,
         index: &RustWorkspaceIndex,
-        mut keep: impl FnMut(&str, (usize, usize)) -> bool,
+        keep: impl FnMut(&str, (usize, usize)) -> bool,
     ) -> Result<Self> {
-        let unmodified = self.old_name == self.planned.old_name
+        if !self.is_as_planned() || self.preview(index).is_err() {
+            return Err(STALE.into());
+        }
+        self.select(keep, |rel, spans| {
+            index.rename_output(rel, spans, &self.old_name, &self.new_name)
+        })
+    }
+
+    /// [`Self::select_edits`] without keeping an index alive: a large workspace
+    /// costs gigabytes to hold. Only the edited sources under `root` are read
+    /// here; [`Self::apply`] checks the whole workspace before writing.
+    pub fn select_edits_on_disk(
+        &self,
+        root: &Path,
+        keep: impl FnMut(&str, (usize, usize)) -> bool,
+    ) -> Result<Self> {
+        if !self.is_as_planned() {
+            return Err(STALE.into());
+        }
+        self.check_edit_set()?;
+        self.select(keep, |rel, spans| {
+            let (src, _) = read_source(root, &to_path(root, rel), true)?;
+            // Fails unless the file still holds the planned content.
+            self.replacement(rel, &src)?;
+            let updated = splice(&src, spans, &self.old_name, &self.new_name)?;
+            Ok(sha256_bytes(updated.as_bytes()))
+        })
+    }
+
+    fn is_as_planned(&self) -> bool {
+        self.old_name == self.planned.old_name
             && self.new_name == self.planned.new_name
             && self.definition == self.planned.definition
-            && self.edits == self.planned.edits;
-        if !unmodified || self.preview(index).is_err() {
-            return Err("rename plan or workspace changed since review; re-plan the rename".into());
-        }
+            && self.edits == self.planned.edits
+    }
+
+    fn select(
+        &self,
+        mut keep: impl FnMut(&str, (usize, usize)) -> bool,
+        output: impl Fn(&str, &[(usize, usize)]) -> Result<Digest>,
+    ) -> Result<Self> {
         let def = &self.definition;
         let mut selected = self.clone();
         for (rel, spans) in &mut selected.edits {
@@ -494,8 +530,7 @@ impl WorkspaceRename {
             .retain(|rel, _| selected.edits.contains_key(rel));
         for (rel, spans) in &selected.edits {
             if spans != &self.edits[rel] {
-                let digest = index.rename_output(rel, spans, &self.old_name, &self.new_name)?;
-                selected.outputs.insert(rel.clone(), digest);
+                selected.outputs.insert(rel.clone(), output(rel, spans)?);
             }
         }
         Ok(selected)
