@@ -281,7 +281,7 @@ pub struct PlayableGame {
 
     pub dag: ClusterDag,
     pub gi_grid: VoxelGiGrid,
-    /// Habit only. Set false to use the original opaque ground discs.
+    /// Set false to compare with the original opaque ground discs.
     pub contact_shadows: bool,
     pub cut_config: CutConfig,
     pub last_cut: CutSelection,
@@ -1495,7 +1495,7 @@ impl PlayableGame {
         }
 
         // 4. Shade ground before drawing the actors and standalone HUD.
-        if self.habit && self.contact_shadows {
+        if self.contact_shadows {
             self.shade_contacts(buf, w, h, &cam, sun_dir);
         } else {
             self.draw_reference_discs(buf, w, h, &cam);
@@ -2351,7 +2351,9 @@ fn build_level_scene(
 
     let terrain_heights: Vec<f32> = terrain.positions.iter().map(|p| p[1]).collect();
 
-    if theme.biome != LevelBiome::Alpine && !terrain.positions.is_empty() {
+    if !habit {
+        landscape::paint_terrain(&mut terrain, theme);
+    } else if theme.biome != LevelBiome::Alpine && !terrain.positions.is_empty() {
         let min_h = terrain_heights.iter().copied().fold(f32::INFINITY, f32::min).min(0.0);
         let max_h = terrain_heights
             .iter()
@@ -2672,7 +2674,7 @@ fn shade_world_vertex(
     let irr = gi_grid.sample_irradiance(pos, norm);
     let ambient = sky.ambient(norm[1]);
     let out = std::array::from_fn(|k| {
-        let light = sun_rad[k] * ndotl + irr[k] * 0.40 + ambient[k];
+        let light = sun_rad[k] * ndotl + irr[k] * 0.40 + ambient[k] + 0.16 * (1. - norm[1].max(0.));
         let lit = albedo[k] * light;
         (lit / (1.0 + 0.32 * lit)).clamp(0.0, 1.0)
     });

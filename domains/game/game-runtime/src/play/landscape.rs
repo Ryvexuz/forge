@@ -16,6 +16,48 @@ fn boundary(i: usize) -> usize {
     z * (N + 1) + x
 }
 
+// Vary the transition bands in world space. A single flat threshold would
+// paint a regular sawtooth line across the coarse collision grid.
+pub(super) fn paint_terrain(terrain: &mut SourceMesh, theme: &BiomeTheme) {
+    let (lo, hi) = terrain
+        .positions
+        .iter()
+        .fold((f32::INFINITY, f32::NEG_INFINITY), |(lo, hi), p| {
+            (lo.min(p[1]), hi.max(p[1]))
+        });
+    let span = (hi - lo).max(1.);
+    let smooth = |t: f32| {
+        let a = t.clamp(0., 1.);
+        a * a * (3. - 2. * a)
+    };
+    let mut rng = SplitMix64::new(theme.canopy_seed);
+    for (([x, y, z], n), color) in terrain
+        .positions
+        .iter()
+        .copied()
+        .zip(&terrain.normals)
+        .zip(&mut terrain.colors)
+    {
+        let slope = 1. - n[1].clamp(0., 1.);
+        let grain = rng.range_f64(-1., 1.) as f32;
+        let bands = (x * 0.38 + z * 0.51 + (z * 0.41).sin()).sin() * 0.5
+            + (z * 0.82 - x * 0.16).cos() * 0.5;
+        let altitude = (y - lo) / span + 0.07 * bands + 0.045 * grain;
+        let (low, mid, high) = match theme.biome {
+            LevelBiome::Alpine => ([0.13, 0.39, 0.26], [0.32, 0.37, 0.47], [0.91, 0.97, 1.0]),
+            LevelBiome::Forest => ([0.055, 0.26, 0.19], [0.30, 0.46, 0.17], [0.64, 0.52, 0.24]),
+            LevelBiome::Volcanic => ([0.82, 0.19, 0.035], [0.24, 0.13, 0.17], [0.34, 0.29, 0.36]),
+        };
+        let rock = smooth((altitude - 0.26) * 3.6).max(smooth(slope * 4.));
+        let cap = smooth((altitude - 0.60) * 4.1) * (1. - smooth(slope * 3.));
+        let variation = 1. + 0.09 * grain + 0.11 * bands;
+        *color = std::array::from_fn(|k| {
+            let base = low[k] + (mid[k] - low[k]) * rock;
+            ((base + (high[k] - base) * cap) * variation).clamp(0., 1.)
+        });
+    }
+}
+
 pub(super) fn surroundings(terrain: &SourceMesh, theme: &BiomeTheme) -> SourceMesh {
     let mut mesh = SourceMesh {
         positions: Vec::new(),
@@ -26,9 +68,9 @@ pub(super) fn surroundings(terrain: &SourceMesh, theme: &BiomeTheme) -> SourceMe
     };
     let mut rng = SplitMix64::new(theme.canopy_seed);
     let relief = match theme.biome {
-        LevelBiome::Alpine => 33.,
-        LevelBiome::Forest => 19.,
-        LevelBiome::Volcanic => 27.,
+        LevelBiome::Alpine => 13.,
+        LevelBiome::Forest => 9.,
+        LevelBiome::Volcanic => 16.,
     };
     // A continuous foothill shelf, then two interleaved ridgelines.
     for (ring, radius) in [WORLD_HALF, WORLD_HALF + 9., 76., 111.]
