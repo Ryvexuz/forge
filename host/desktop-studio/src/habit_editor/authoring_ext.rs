@@ -783,13 +783,10 @@ impl DesktopStudioApp {
             return Err("Open Level Editor first".into());
         }
         let need_art = self.habit.as_ref().is_some_and(|e| e.kit.is_none());
-        let art = if need_art {
-            Some(self.capture_material_project()?)
-        } else {
-            None
-        };
+        let new_kit = need_art
+            .then(|| super::storage::Kit::capture(self))
+            .transpose()?;
         let e = self.habit.as_mut().ok_or("Open Level Editor first")?;
-        let new_kit = art.map(super::storage::Kit::new).transpose()?;
         let hero = new_kit
             .as_ref()
             .or(e.kit.as_ref())
