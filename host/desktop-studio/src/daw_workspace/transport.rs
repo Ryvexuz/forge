@@ -426,15 +426,20 @@ impl DawWorkspace {
     ) -> Result<LivePlayReport, String> {
         use audio_dsp::sink::DeviceSink;
 
+        self.project().validate_record(take_name, at, frames)?;
+        if block_frames == 0 {
+            return Err("block_frames must be > 0".into());
+        }
         self.stop_song();
         self.last_live_report = None;
         self.last_playback_clock = PlaybackClock::default();
         // Opened first, so a missing input is reported before anything plays.
         let mut capture = daw_io::open_input()?;
-        let transport = self.ensure_transport(block_frames)?;
-        transport.seek(at)?;
+        // Validate the device ring before allocating the transport block.
         let mut sink = DeviceSink::open_default(DAW_SAMPLE_RATE, 2, block_frames)
             .map_err(|e| e.to_string())?;
+        let transport = self.ensure_transport(block_frames)?;
+        transport.seek(at)?;
         let (report, pcm) = transport.record(&mut sink, &mut capture, frames, timeout)?;
         let end = transport.position();
         let cap_ev = capture.finish()?;

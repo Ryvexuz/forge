@@ -507,6 +507,66 @@ fn a_changed_staged_movie_cannot_publish_unchecked_bytes() {
 }
 
 #[test]
+fn a_queued_package_cannot_substitute_a_rebuilt_player() {
+    use std::io::Write;
+
+    let tmp = Scratch::new();
+    let game = tmp.0.join("game");
+    let source = tmp.0.join(GAME_EXE_PACKAGE_NAME);
+    fs::copy(player(), &source).unwrap();
+    let mut app = DesktopStudioApp::new_cpu_preview();
+    let before = app.workspace.context.doc.db.asset_count();
+    let release = hold_worker_slot(&mut app);
+    let job = app.start_game_package(&game, Some(&source)).unwrap();
+    assert_eq!(app.bg_pool.queued_count(), 1);
+    fs::rename(&source, tmp.0.join("previous-player")).unwrap();
+    fs::copy(player(), &source).unwrap();
+    fs::File::options()
+        .append(true)
+        .open(&source)
+        .unwrap()
+        .write_all(b"rebuilt")
+        .unwrap();
+    release.send(()).unwrap();
+    let info = app.bg_pool.take_job(job).unwrap().wait();
+    app.step_and_render().unwrap();
+    assert!(!game.exists(), "published a different player");
+    assert!(
+        !info.succeeded && info.summary.contains("changed"),
+        "{info:?}"
+    );
+    assert_eq!(app.workspace.context.doc.db.asset_count(), before);
+    tmp.no_staging();
+
+    let retry = app.start_game_package(&game, Some(&source)).unwrap();
+    ready(&mut app, retry);
+    app.step_and_render().unwrap();
+    verify_portable_game_package(&game).unwrap();
+    assert!(fs::read(game.join(GAME_EXE_PACKAGE_NAME)).unwrap() == fs::read(source).unwrap());
+    tmp.no_staging();
+}
+
+#[test]
+fn a_ready_package_checks_the_player_before_adopting_export_records() {
+    let tmp = Scratch::new();
+    let game = tmp.0.join("game");
+    let source = tmp.0.join(GAME_EXE_PACKAGE_NAME);
+    fs::copy(player(), &source).unwrap();
+    let mut app = DesktopStudioApp::new_cpu_preview();
+    let before = app.workspace.context.doc.db.asset_count();
+    let job = app
+        .start_game_package_to_folder(&game, false, Some(&source))
+        .unwrap();
+    ready(&mut app, job);
+    fs::rename(&source, tmp.0.join("previous-player")).unwrap();
+    app.step_and_render().unwrap();
+    assert!(!game.exists(), "published after the selected player moved");
+    assert!(app.mode_status.contains("changed"), "{}", app.mode_status);
+    assert_eq!(app.workspace.context.doc.db.asset_count(), before);
+    tmp.no_staging();
+}
+
+#[test]
 fn a_queued_package_does_not_recreate_a_removed_parent_without_permission() {
     let tmp = Scratch::new();
     let parent = tmp.0.join("deliveries");
