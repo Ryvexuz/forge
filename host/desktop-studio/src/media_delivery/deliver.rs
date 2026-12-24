@@ -16,11 +16,15 @@
 //! 4. [`DeliveryPhase::VerifyManifest`]: computes a streaming SHA-256 hex digest of the
 //!    staged movie, runs `ffprobe` with bounded stdout/stderr to verify video & audio
 //!    stream presence and A/V duration equality (failing closed on divergence or missing
-//!    streams), stages and fsyncs the JSON manifest (when requested), and atomically
-//!    publishes the verified movie (and manifest / optional WAV) via `rename`.
+//!    streams), stages and fsyncs the JSON manifest (when requested), and
+//!    commits the verified set with the manifest last.
 //!
-//! Any cancellation, encoder error, or verification failure removes every staging file
-//! and leaves any pre-existing deliverable at the destination byte-for-byte untouched.
+//! Before commitment, cancellation and sink or verification errors preserve
+//! previous outputs. A failed multi-file commit rolls back its moves. If a
+//! restore is blocked, the error identifies the recoverable original.
+//! Separate paths cannot have a single atomic visibility point for readers.
+
+mod publication;
 
 use super::audio_mixdown::{
     AvSyncReport, MixStats, MixdownSpec, VideoRate, aligned_sample_count, f32_to_pcm16,
@@ -41,7 +45,7 @@ use nle::{
 use std::{
     collections::BTreeMap,
     fmt,
-    fs::{self, File, OpenOptions},
+    fs::{self, File},
     io::{BufWriter, ErrorKind, Read, Write},
     ops::Range,
     path::{Component, Path, PathBuf},
@@ -419,19 +423,22 @@ impl DeliveryConfig {
             .transpose()?;
 
         if let Some(m) = &manifest
-            && m == &out
+            && publication::conflict(m, &out)
         {
             return Err(DeliveryError::Config(
                 "manifest_path must differ from output_path".into(),
             ));
         }
         if let Some(w) = &wav {
-            if w == &out {
+            if publication::conflict(w, &out) {
                 return Err(DeliveryError::Config(
                     "sidecar_wav_path must differ from output_path".into(),
                 ));
             }
-            if manifest.as_ref() == Some(w) {
+            if manifest
+                .as_ref()
+                .is_some_and(|m| publication::conflict(m, w))
+            {
                 return Err(DeliveryError::Config(
                     "sidecar_wav_path must differ from manifest_path".into(),
                 ));
@@ -858,6 +865,25 @@ impl DeliveryJob {
             });
         }
 
+        // Preserve destination revisions from before the first progress callback.
+        let names = [
+            Some(output_abs.as_path()),
+            sidecar_wav_abs.as_deref(),
+            manifest_abs.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>();
+        let movie_target = publication::Target::capture(&output_abs, "movie")?;
+        let wav_target = sidecar_wav_abs
+            .as_deref()
+            .map(|path| publication::Target::capture(path, "wav"))
+            .transpose()?;
+        let manifest_target = manifest_abs
+            .as_deref()
+            .map(|path| publication::Target::capture(path, "manifest"))
+            .transpose()?;
+
         // Resolve staged LGPL ffmpeg + ffprobe up front (fail closed if either is missing).
         let (ffmpeg, ffprobe) = self.resolve_tools()?;
 
@@ -888,16 +914,18 @@ impl DeliveryJob {
         let elapsed_ms = || u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
 
         // Phase 1: Audio mixdown, A/V boundary audit, loudness metering (+ optional staged WAV).
-        let mut staged_wav = match &sidecar_wav_abs {
-            Some(wav_dest) => Some(reserve_staging(wav_dest, "wav")?),
-            None => None,
-        };
+        let staged_wav = wav_target
+            .map(|target| target.reserve(&names))
+            .transpose()?;
         let (mixer, audio_stats, av_sync, sidecar_wav_sha256) = self.run_audio_mixdown_phase(
             mixdown,
             &range,
             start_sample,
             end_sample,
-            staged_wav.as_ref().map(|g| g.path.as_path()),
+            staged_wav
+                .as_ref()
+                .map(publication::Staged::writer)
+                .transpose()?,
             |samples_mixed, phase_frac| {
                 progress_reports += 1;
                 progress(&DeliveryProgress {
@@ -924,7 +952,7 @@ impl DeliveryJob {
 
         // Reserve a sibling staged movie path so `MovieSink::finish` never overwrites
         // `output_abs` before SHA-256 and `ffprobe` verification pass.
-        let mut staged_movie = reserve_staging(&output_abs, "movie")?;
+        let mut staged_movie = movie_target.reserve(&names)?;
         let mut sink = MovieSink::create_with_ffmpeg(&ffmpeg, &staged_movie.path, sink_config)
             .map_err(|e| DeliveryError::Render(e.to_string()))?;
         let byte_meter = sink.byte_meter();
@@ -986,9 +1014,11 @@ impl DeliveryJob {
             elapsed_ms: elapsed_ms(),
         });
 
+        staged_movie.release_reservation()?;
         let mut movie_report = sink
             .finish()
             .map_err(|e| DeliveryError::Mux(e.to_string()))?;
+        staged_movie.adopt_movie(movie_report.bytes)?;
         render_report.bytes_written = byte_meter.load(Ordering::Relaxed);
 
         progress_reports += 1;
@@ -1025,7 +1055,7 @@ impl DeliveryJob {
         });
 
         let (hashed_bytes, sha256_hex) =
-            sha256_file_cancellable(&staged_movie.path, &self.cancel, delivered_frames)?;
+            staged_movie.verify(None, &self.cancel, delivered_frames)?;
         if hashed_bytes != movie_report.bytes {
             return Err(DeliveryError::Verification(format!(
                 "staged movie size changed during hashing ({hashed_bytes} vs {} bytes)",
@@ -1090,55 +1120,26 @@ impl DeliveryJob {
             sidecar_wav_sha256_hex: sidecar_wav_sha256,
         };
 
-        // Stage and fsync the manifest JSON before touching `output_abs` so a serialization
-        // or write failure cannot leave an unmanifested movie published.
-        let mut staged_manifest = match &manifest_abs {
-            Some(dest) => {
-                let json = manifest.to_json_pretty()?;
-                Some(stage_bytes_synced(dest, "manifest", json.as_bytes())?)
-            }
-            None => None,
-        };
-
-        // Final cancel check immediately before atomic rename.
-        if self.is_cancelled() {
-            return Err(DeliveryError::Cancelled {
-                phase: DeliveryPhase::VerifyManifest,
-                frames_rendered: delivered_frames,
-            });
+        let mut files = vec![staged_movie];
+        if let Some(mut wav) = staged_wav {
+            let digest = manifest
+                .sidecar_wav_sha256_hex
+                .as_deref()
+                .ok_or_else(|| DeliveryError::Verification("missing staged WAV digest".into()))?;
+            wav.verify(Some(digest), &self.cancel, delivered_frames)?;
+            files.push(wav);
         }
-
-        // Re-verify targets are not symlinks/dirs before atomic publish.
-        let _ = validate_output_path(&output_abs)?;
-        if let Some(m) = &manifest_abs {
-            let _ = validate_output_path(m)?;
+        if let Some(target) = manifest_target {
+            let json = manifest.to_json_pretty()?;
+            files.push(target.stage_bytes(
+                &names,
+                json.as_bytes(),
+                &self.cancel,
+                delivered_frames,
+            )?);
         }
-        if let Some(w) = &sidecar_wav_abs {
-            let _ = validate_output_path(w)?;
-        }
-
-        // Atomic publish of movie, then manifest and optional sidecar WAV.
-        fs::rename(&staged_movie.path, &output_abs).map_err(|e| {
-            DeliveryError::Io(format!(
-                "publish verified movie {}: {e}",
-                output_abs.display()
-            ))
-        })?;
-        staged_movie.disarm();
+        publication::publish(files, &self.cancel, delivered_frames)?;
         movie_report.path = output_abs.clone();
-
-        if let (Some(mut staged_m), Some(dest_m)) = (staged_manifest.take(), &manifest_abs) {
-            fs::rename(&staged_m.path, dest_m).map_err(|e| {
-                DeliveryError::Io(format!("publish manifest {}: {e}", dest_m.display()))
-            })?;
-            staged_m.disarm();
-        }
-        if let (Some(mut staged_w), Some(dest_w)) = (staged_wav.take(), &sidecar_wav_abs) {
-            fs::rename(&staged_w.path, dest_w).map_err(|e| {
-                DeliveryError::Io(format!("publish sidecar WAV {}: {e}", dest_w.display()))
-            })?;
-            staged_w.disarm();
-        }
 
         progress_reports += 1;
         progress(&DeliveryProgress {
@@ -1203,7 +1204,7 @@ impl DeliveryJob {
         range: &Range<u64>,
         start_sample: u64,
         end_sample: u64,
-        staged_wav_path: Option<&Path>,
+        staged_wav_file: Option<File>,
         mut on_progress: impl FnMut(u64, f32),
     ) -> Result<(AudioMixer, MixStats, AvSyncReport, Option<String>), DeliveryError> {
         let mixer = mixdown
@@ -1218,20 +1219,13 @@ impl DeliveryJob {
         }
 
         let total_samples = end_sample.saturating_sub(start_sample);
-        let mut wav_writer = match staged_wav_path {
-            Some(path) => {
+        let mut wav_writer = match staged_wav_file {
+            Some(file) => {
                 let data_bytes = wav_data_len(total_samples).ok_or_else(|| {
                     DeliveryError::AudioMixdown(
                         "sidecar WAV exceeds 4 GiB RIFF/WAVE limit".into(),
                     )
                 })?;
-                let file = OpenOptions::new()
-                    .write(true)
-                    .truncate(true)
-                    .open(path)
-                    .map_err(|e| {
-                        DeliveryError::Io(format!("open staged WAV {}: {e}", path.display()))
-                    })?;
                 let mut w = BufWriter::with_capacity(64 * 1024, file);
                 let header = wav_header_pcm16_stereo(mixdown.sample_rate, data_bytes);
                 w.write_all(&header)
@@ -1761,11 +1755,14 @@ pub fn write_manifest_atomic(
 ) -> Result<PathBuf, DeliveryError> {
     let dest = validate_output_path(path)?;
     let json = manifest.to_json_pretty()?;
-    let mut staged = stage_bytes_synced(&dest, "manifest", json.as_bytes())?;
-    let _ = validate_output_path(&dest)?;
-    fs::rename(&staged.path, &dest)
-        .map_err(|e| DeliveryError::Io(format!("publish manifest {}: {e}", dest.display())))?;
-    staged.disarm();
+    let token = AtomicBool::new(false);
+    let staged = publication::Target::capture(&dest, "manifest")?.stage_bytes(
+        &[&dest],
+        json.as_bytes(),
+        &token,
+        0,
+    )?;
+    publication::publish(vec![staged], &token, 0)?;
     Ok(dest)
 }
 
@@ -1830,6 +1827,7 @@ pub fn validate_output_path(output: &Path) -> Result<PathBuf, DeliveryError> {
             "output {} is a directory",
             output.display()
         ))),
+        Ok(meta) if !meta.is_file() => Err(unsafe_path("destination is not a regular file".into())),
         Ok(_) => Ok(abs),
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(abs),
         Err(e) => Err(DeliveryError::Io(format!("inspect {}: {e}", abs.display()))),
@@ -1883,77 +1881,6 @@ fn validate_mixdown_alignment(
 }
 
 const MIX_CANCELLED_SENTINEL: &str = "__forge_delivery_mix_cancelled__";
-
-/// RAII guard that removes a reserved staging file on drop unless disarmed after publish.
-struct StagingGuard {
-    path: PathBuf,
-    armed: bool,
-}
-
-impl StagingGuard {
-    fn disarm(&mut self) {
-        self.armed = false;
-    }
-}
-
-impl Drop for StagingGuard {
-    fn drop(&mut self) {
-        if self.armed && !self.path.as_os_str().is_empty() {
-            let _ = fs::remove_file(&self.path);
-        }
-    }
-}
-
-fn reserve_staging(dest: &Path, role: &str) -> Result<StagingGuard, DeliveryError> {
-    let parent = dest
-        .parent()
-        .ok_or_else(|| DeliveryError::Config("output path has no parent directory".into()))?;
-    if dest.file_name().is_none() {
-        return Err(DeliveryError::Config("output path has no file name".into()));
-    }
-    for _ in 0..STAGING_ATTEMPTS {
-        let n = NEXT_DELIVER_STAGE.fetch_add(1, Ordering::Relaxed);
-        let path = parent.join(format!(
-            ".forge-deliver-{}-{n}-{role}{DELIVERY_STAGING_SUFFIX}",
-            std::process::id()
-        ));
-        match OpenOptions::new().write(true).create_new(true).open(&path) {
-            Ok(_file) => {
-                return Ok(StagingGuard { path, armed: true });
-            }
-            Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
-            Err(e) => {
-                return Err(DeliveryError::Io(format!(
-                    "reserve staging file {}: {e}",
-                    path.display()
-                )));
-            }
-        }
-    }
-    Err(DeliveryError::Io("no free delivery staging file name".into()))
-}
-
-fn stage_bytes_synced(
-    dest: &Path,
-    role: &str,
-    bytes: &[u8],
-) -> Result<StagingGuard, DeliveryError> {
-    let guard = reserve_staging(dest, role)?;
-    let mut file = OpenOptions::new()
-        .write(true)
-        .truncate(true)
-        .open(&guard.path)
-        .map_err(|e| {
-            DeliveryError::Io(format!("open staging file {}: {e}", guard.path.display()))
-        })?;
-    file.write_all(bytes).map_err(|e| {
-        DeliveryError::Io(format!("write staging file {}: {e}", guard.path.display()))
-    })?;
-    file.sync_all().map_err(|e| {
-        DeliveryError::Io(format!("sync staging file {}: {e}", guard.path.display()))
-    })?;
-    Ok(guard)
-}
 
 enum BoundedReadError {
     LimitExceeded,
