@@ -400,6 +400,63 @@ fn a_ready_import_survives_history_pruning_until_the_owner_consumes_cancellation
 }
 
 #[test]
+fn detached_panel_cancels_a_ready_import_even_after_worker_pruning() {
+    let site = Site::new();
+    let file = site.0.join("ready.obj");
+    fs::write(&file, OBJ).unwrap();
+    let mut host = Host::new();
+    let scene = host.app.vis_scene_source;
+    let job = host.app.start_mesh_import(MeshFormat::Obj, &file).unwrap();
+    wait_for(&host.app.bg_pool, job);
+    let mut panel = JobsPanelState::new();
+    panel.refresh_from_app(&host.app).unwrap();
+    assert!(panel.select_job(job));
+    assert_eq!(panel.job_phase(job), Some(JobPhase::Ready));
+    assert_eq!(host.app.bg_pool.prune_finished(), 1);
+    assert!(panel.cancel_selected());
+    assert!(!panel.cancel_job(job));
+    host.app.step_and_render().unwrap();
+    assert_eq!(host.app.vis_scene_source, scene);
+    assert_eq!(host.app.mesh_import_job(), None);
+    panel.refresh_from_app(&host.app).unwrap();
+    assert_eq!(panel.job_phase(job), None);
+}
+
+#[test]
+fn detached_panel_cannot_cancel_an_import_the_owner_already_installed() {
+    let site = Site::new();
+    let file = site.0.join("installed.obj");
+    fs::write(&file, OBJ).unwrap();
+    let mut host = Host::new();
+    let job = host.app.start_mesh_import(MeshFormat::Obj, &file).unwrap();
+    wait_for(&host.app.bg_pool, job);
+    let mut panel = JobsPanelState::new();
+    panel.refresh_from_app(&host.app).unwrap();
+    assert!(panel.select_job(job));
+    assert_eq!(panel.job_phase(job), Some(JobPhase::Ready));
+    let receipt = panel.clone().unregister_cancel_token(job).unwrap();
+    let active = edge(&draw(&panel), JOBS_CANCEL_BTN);
+    host.app.step_and_render().unwrap();
+    assert_eq!(
+        host.app.jobs_panel.job_phase(job),
+        Some(JobPhase::Published)
+    );
+    assert_eq!(
+        host.app.vis_scene_source,
+        VisBufferSceneSource::ImportedMesh
+    );
+    // No app refresh and no pool reference. A stale selected row must not
+    // acknowledge a cancellation or signal the old token after publication.
+    assert!(!panel.cancel_selected());
+    assert!(!receipt.is_cancelled());
+    assert_eq!(panel.jobs_summary().cancellable, 0);
+    assert_ne!(edge(&draw(&panel), JOBS_CANCEL_BTN), active);
+    panel.refresh_from_app(&host.app).unwrap();
+    assert_eq!(panel.job_phase(job), Some(JobPhase::Published));
+    assert!(!panel.job(job).unwrap().cancel_requested);
+}
+
+#[test]
 fn source_changed_after_success_is_discarded_and_the_next_import_can_publish() {
     let site = Site::new();
     let file = site.0.join("changed.obj");

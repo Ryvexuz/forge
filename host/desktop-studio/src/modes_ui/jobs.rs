@@ -245,6 +245,10 @@ pub fn render_jobs_panel(
         "Tab jobs or artifacts | Up/Down select | Esc close | F9 toggle",
         OVERLAY_MUTED,
     );
+    let cancelling = panel
+        .cancelling_publication(status)
+        .map(|id| format!("Cancelling job #{id}. Publication blocked."));
+    let status = cancelling.as_deref().unwrap_or(status);
     // Keep the selected job's diagnostic visible after refresh or a change of
     // session. Restoration errors end with the path of the retained backup.
     if on_jobs
