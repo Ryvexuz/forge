@@ -5,7 +5,10 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use foundation::intersect::DRay;
-use foundation::vec::DVec3;
+use foundation::quat::Quat;
+use foundation::rng::Rng;
+use foundation::transform::Transform;
+use foundation::vec::{DVec3, Vec3};
 use game_editor::level_edit::{Shapes as _, Viewport};
 use game_editor::session::Session;
 use game_runtime::world::{GameOptions, Picture};
@@ -286,4 +289,49 @@ fn things_are_put_down_on_what_is_under_the_mouse() {
         .unwrap();
     let at = over(&viewport, &session, far * 4.0, 0.0);
     assert!((at.y - 2.0).abs() < 1e-6, "{at:?} {far}");
+}
+
+#[test]
+fn the_editor_shows_objects_where_the_game_puts_them() {
+    let folder = Folder::new("places");
+    let path = folder.0.join("levels/third.bslevel");
+    let mut session = Session::create(&path, LevelDocument::new("third")).unwrap();
+    let mut rng = Rng::from_seed(11);
+    let mut ids: Vec<u64> = Vec::new();
+    // Towers of stretched, mirrored and turned objects on each other.
+    for i in 0..60 {
+        let id = session.place("models/key.glb", DVec3::ZERO).unwrap();
+        let above = (i % 6 != 0).then(|| ids[ids.len() - 1]);
+        let mut some =
+            |low: f32, high: f32| Vec3::from_array([(); 3].map(|()| rng.range_f32(low, high)));
+        let (at, axis, scale) = (some(-3.0, 3.0), some(0.1, 1.0), some(-2.0, 2.0));
+        session
+            .editor
+            .edit("stack", |tx| {
+                let entity = tx.entity(id)?;
+                entity.parent = above;
+                entity.transform = Transform::new(
+                    at,
+                    Quat::from_axis_angle(axis.normalize(), at.x),
+                    // Not close to zero, where nothing is left to compare.
+                    Vec3::from_array(scale.to_array().map(|v| v + 0.3_f32.copysign(v))),
+                );
+                Ok(())
+            })
+            .unwrap();
+        ids.push(id);
+    }
+    let game = session.play(GameOptions::default()).unwrap();
+    let picture = game.picture();
+    assert_eq!(picture.models.len(), ids.len());
+    for shown in &picture.models {
+        let here = session.editor.world_matrix(shown.entity);
+        for (row, there) in shown.place.iter().enumerate() {
+            for (column, there) in there.iter().enumerate() {
+                let here = here.cols[column].to_array()[row];
+                let size = here.abs().max(1.0);
+                assert!((here - f64::from(*there)).abs() < 1e-3 * size);
+            }
+        }
+    }
 }

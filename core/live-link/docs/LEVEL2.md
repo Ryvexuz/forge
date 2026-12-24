@@ -64,6 +64,9 @@ entity 1 "First coin"
 | `node`, `entity` | `parent`, `position`, `rotation` (quaternion x y z w) or `rotation-degrees`, `scale`, and the components below |
 | `entity` that is a copy | `copy-of PREFAB`, then `override NODE ...` with any component line, a placement, `param`, or `without COMPONENT` |
 
+A child is placed in its parent's space, and the scales are multiplied along the child's own axes. Under a parent that is both turned
+and stretched unevenly this leaves out the skew that an exact product would have.
+
 Components: `model ASSET [animation "clip"]`, `collider box|sphere|capsule|mesh ... static|dynamic
 MASS|kinematic|character MASS|sensor [friction] [bounce] [offset]`, `light
 directional|point|spot ...`, `sound ASSET ...`, `camera ...`, `spawn GROUP`, `script ASSET` followed

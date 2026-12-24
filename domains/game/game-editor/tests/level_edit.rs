@@ -267,22 +267,25 @@ fn a_new_parent_keeps_objects_where_they_are() {
         editor.reparent_selected(Some(2)).is_err(),
         "a parent below itself"
     );
-    // A squashed, turned parent would skew the bolt.
-    editor
-        .edit("Squash", |tx| {
+    // Below a squashed, turned parent as well. The game never skews objects.
+    let squash = |editor: &mut LevelEditor, scale: Vec3| {
+        editor.edit("Squash", |tx| {
             tx.entity(4)?.transform = Transform {
                 rotation: Quat::from_axis_angle(Vec3::Z, 0.5),
-                scale: Vec3::new(1.0, 3.0, 1.0),
+                scale,
                 ..Transform::IDENTITY
             };
             Ok(())
         })
-        .unwrap();
+    };
+    squash(&mut editor, Vec3::new(1.0, 3.0, 1.0)).unwrap();
     editor.select([3]);
-    assert!(matches!(
-        editor.reparent_selected(Some(4)),
-        Err(EditError::Refused(_))
-    ));
+    editor.reparent_selected(Some(4)).unwrap();
+    assert!(editor.world_matrix(3).approx_eq(bolt, 1e-5));
+    // No object can be without size, so there is always a way back out.
+    assert!(squash(&mut editor, Vec3::new(1.0, 0.0, 1.0)).is_err());
+    editor.reparent_selected(None).unwrap();
+    assert!(editor.world_matrix(3).approx_eq(bolt, 1e-5));
 }
 
 /// Every entity as the game would see it, by name.

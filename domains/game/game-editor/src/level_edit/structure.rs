@@ -2,10 +2,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use foundation::transform::Transform;
+use foundation::transform::{DTransform, Transform};
 use live_link::level_document::{Entity, LevelDocument, MAX_AUTHORED_ENTITY_ID, prefab_child_id};
 
-use super::{EditError, LevelEditor, Tx, refused};
+use super::{EditError, LevelEditor, Tx, narrow, refused, unplace};
 
 /// `roots` and every entity below them.
 pub(super) fn with_children(
@@ -146,27 +146,13 @@ impl LevelEditor {
                 "objects cannot be nested in or out of a prefab copy; unpack the copy first",
             );
         }
-        let into = match parent {
-            Some(above) => self.world_matrix(above).inverse(),
-            None => Some(foundation::mat::DMat4::IDENTITY),
-        };
-        let Some(into) = into else {
-            return refused("the new parent has no size");
-        };
+        let above = parent.map_or(DTransform::IDENTITY, |above| self.world(above));
         let mut placed = Vec::new();
         for id in ids {
-            let to = into * self.world_matrix(id);
-            // A stretched and turned parent would skew the object.
-            let Ok(to) = foundation::transform::DTransform::from_mat4(loosened(to)) else {
-                return refused(
-                    "the new parent is stretched, so the object cannot keep its shape there",
-                );
+            let Some(to) = unplace(above, self.world(id)) else {
+                return refused("the new parent has no size");
             };
-            let to = Transform::new(
-                to.translation.into(),
-                super::narrow(to.rotation),
-                to.scale.into(),
-            );
+            let to = Transform::new(to.translation.into(), narrow(to.rotation), to.scale.into());
             placed.push((id, to));
         }
         self.edit("Change parent", |tx| {
@@ -178,27 +164,6 @@ impl LevelEditor {
             Ok(())
         })
     }
-}
-
-/// Clear skew that is only rounding in the level's single precision numbers,
-/// so that the exact check does not trip over it.
-fn loosened(m: foundation::mat::DMat4) -> foundation::mat::DMat4 {
-    let [x, y, z] = [0, 1, 2].map(|i| m.cols[i].truncate());
-    let skew =
-        |a: foundation::vec::DVec3, b: foundation::vec::DVec3| a.dot(b) / (a.length() * b.length());
-    if [skew(x, y), skew(y, z), skew(z, x)]
-        .iter()
-        .any(|s| s.abs() > 1e-5)
-    {
-        return m;
-    }
-    let y = y - x * (x.dot(y) / x.length_sq());
-    let z = z - x * (x.dot(z) / x.length_sq());
-    let z = z - y * (y.dot(z) / y.length_sq());
-    foundation::mat::DMat4::from_mat3_translation(
-        foundation::mat::DMat3::from_cols(x, y, z),
-        m.cols[3].truncate(),
-    )
 }
 
 /// Where a link to `id` points once the entities in `new_ids` were renamed.
