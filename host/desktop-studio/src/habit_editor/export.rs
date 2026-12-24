@@ -85,7 +85,7 @@ impl DesktopStudioApp {
         let (layout, ext, kit, recording, n) = Kit::open(root)?;
         if e.slot != n
             || e.current() != &layout
-            || e.ext != ext
+            || e.extensions() != &ext
             || e.kit.as_ref().map(|k| k.art.to_text()) != Some(kit.art.to_text())
             || recording.as_deref() != Some(run)
         {

@@ -242,6 +242,9 @@ impl AuthoringExt {
             .get(&inst.prefab_id)
             .and_then(|t| t.props.get(key))
             .cloned();
+        if tpl_val.is_some() && !inst.props.contains_key(key) && inst.props.len() >= 32 {
+            return Err("instance exceeds 32 properties".into());
+        }
         inst.overridden_keys.remove(key);
         if let Some(val) = tpl_val {
             inst.props.insert(key.to_string(), val);
@@ -263,6 +266,14 @@ impl AuthoringExt {
             .ok_or_else(|| format!("unknown prefab '{prefab_id}'"))?;
         if !tpl.props.contains_key(key) && tpl.props.len() >= 32 {
             return Err("prefab exceeds 32 properties".into());
+        }
+        if self.prefab_instances.iter().any(|inst| {
+            inst.prefab_id == prefab_id
+                && !inst.overridden_keys.contains(key)
+                && !inst.props.contains_key(key)
+                && inst.props.len() >= 32
+        }) {
+            return Err("instance exceeds 32 properties".into());
         }
         tpl.props.insert(key.to_string(), val.to_string());
         let mut propagated = 0;
@@ -481,24 +492,24 @@ pub(super) fn apply_authoring_action(
 ) -> Result<String, String> {
     match action {
         AuthoringAction::CycleBiome => {
-            let biome = editor.ext.cycle_biome();
+            let biome = editor.edit(|next| Ok(next.extensions_mut().cycle_biome()))?;
             Ok(format!("Biome  /  {}", biome.as_str()))
         }
-        AuthoringAction::PlaceDefaultPrefab => {
+        AuthoringAction::PlaceDefaultPrefab => editor.edit(|next| {
             const PID: &str = "beacon_pillar";
-            if !editor.ext.prefabs.contains_key(PID) {
+            if !next.ext.prefabs.contains_key(PID) {
                 let mut props = BTreeMap::new();
                 props.insert("kind".to_string(), "prop".to_string());
                 props.insert("material".to_string(), "basalt".to_string());
                 props.insert("glow".to_string(), "amber".to_string());
-                editor.ext.register_prefab(PrefabTemplate {
+                next.extensions_mut().register_prefab(PrefabTemplate {
                     id: PID.to_string(),
                     default_mass_kg: 18.0,
                     props,
                 })?;
             }
             let mut chosen = None;
-            let start = editor.ext.prefab_instances.len();
+            let start = next.ext.prefab_instances.len();
             for offset in 0..64 {
                 let slot = start + offset;
                 let cx = -12 + ((slot as i32) % 7) * 4;
@@ -506,12 +517,12 @@ pub(super) fn apply_authoring_action(
                 if !(-44..=44).contains(&cx) || !(-44..=44).contains(&cz) {
                     continue;
                 }
-                let occupied_grid = editor
-                    .current()
+                let occupied_grid = next
+                    .layout
                     .0
                     .iter()
                     .any(|&(_, gx, gz)| gx == cx && gz == cz);
-                let occupied_prefab = editor
+                let occupied_prefab = next
                     .ext
                     .prefab_instances
                     .iter()
@@ -522,10 +533,10 @@ pub(super) fn apply_authoring_action(
                 }
             }
             let (candidate_x, candidate_z) = chosen.ok_or("No free cell for default prefab")?;
-            let mut suffix = editor.ext.prefab_instances.len() + 1;
+            let mut suffix = next.ext.prefab_instances.len() + 1;
             let name = loop {
                 let candidate = format!("beacon_{suffix}");
-                if !editor
+                if !next
                     .ext
                     .prefab_instances
                     .iter()
@@ -535,16 +546,15 @@ pub(super) fn apply_authoring_action(
                 }
                 suffix += 1;
             };
-            editor
-                .ext
+            next.extensions_mut()
                 .instantiate_prefab(PID, &name, candidate_x, candidate_z)?;
             Ok(format!(
                 "Prefab  /  {name} ({candidate_x} m, {candidate_z} m)"
             ))
-        }
+        }),
         AuthoringAction::AddDefaultRule => {
             if !editor
-                .ext
+                .extensions()
                 .script_rules
                 .iter()
                 .any(|r| r.name == "score_bonus")
@@ -555,29 +565,32 @@ pub(super) fn apply_authoring_action(
                 let scaled = graph.add_node(ScriptOp::Mul(c, mult));
                 let base = graph.add_node(ScriptOp::Const(50.0));
                 let out = graph.add_node(ScriptOp::Add(scaled, base));
-                editor.ext.add_script_rule(ScriptRule {
-                    name: "score_bonus".into(),
-                    graph,
-                    output: out,
+                editor.edit(|next| {
+                    next.extensions_mut().add_script_rule(ScriptRule {
+                        name: "score_bonus".into(),
+                        graph,
+                        output: out,
+                    })
                 })?;
                 Ok("Rule  /  added score_bonus".into())
             } else {
                 Ok(format!(
                     "Rules active  /  {}",
-                    editor.ext.script_rules.len()
+                    editor.extensions().script_rules.len()
                 ))
             }
         }
         AuthoringAction::ToggleVfxEmitter => {
-            if editor.ext.vfx_emitters.is_empty() {
-                editor.ext.add_vfx_emitter(VfxEmitterSpec {
-                    name: "spark_fountain".into(),
-                    origin: [0.0, 1.5, 0.0],
-                    emit_rate_hz: 24.0,
-                    particle_life_s: 1.2,
-                    initial_vel: [1.2, 4.5, -0.8],
+            if editor.extensions().vfx_emitters.is_empty() {
+                editor.edit(|next| {
+                    next.extensions_mut().add_vfx_emitter(VfxEmitterSpec {
+                        name: "spark_fountain".into(),
+                        origin: [0.0, 1.5, 0.0],
+                        emit_rate_hz: 24.0,
+                        particle_life_s: 1.2,
+                        initial_vel: [1.2, 4.5, -0.8],
+                    })
                 })?;
-                editor.vfx_preview.sync_from_specs(&editor.ext.vfx_emitters);
                 let count = editor.vfx_preview.step_many(15, 1.0 / 60.0);
                 Ok(format!("VFX  /  spark_fountain ({count} particles)"))
             } else {
@@ -586,9 +599,6 @@ pub(super) fn apply_authoring_action(
             }
         }
         AuthoringAction::StepVfxPreview => {
-            if editor.vfx_preview.emitters.len() != editor.ext.vfx_emitters.len() {
-                editor.vfx_preview.sync_from_specs(&editor.ext.vfx_emitters);
-            }
             let count = editor.vfx_preview.step_many(10, 1.0 / 60.0);
             Ok(format!("VFX stepped  /  {count} particles"))
         }
@@ -623,12 +633,19 @@ impl DesktopStudioApp {
         if !self.showing_habit() {
             return Err("Open Level Editor first".into());
         }
-        Ok(&self.habit.as_ref().ok_or("Open Level Editor first")?.ext)
+        Ok(self
+            .habit
+            .as_ref()
+            .ok_or("Open Level Editor first")?
+            .extensions())
     }
 
     pub fn habit_set_biome(&mut self, biome: LevelBiome) -> Result<(), String> {
         let e = self.require_habit_mut()?;
-        e.ext.set_biome(biome);
+        e.edit(|next| {
+            next.extensions_mut().set_biome(biome);
+            Ok(())
+        })?;
         self.mode_status = format!("Biome  /  {}", biome.as_str());
         Ok(())
     }
@@ -636,7 +653,7 @@ impl DesktopStudioApp {
     pub fn habit_register_prefab(&mut self, tpl: PrefabTemplate) -> Result<(), String> {
         let id = tpl.id.clone();
         let e = self.require_habit_mut()?;
-        e.ext.register_prefab(tpl)?;
+        e.edit(|next| next.extensions_mut().register_prefab(tpl))?;
         self.mode_status = format!("Prefab template  /  {id}");
         Ok(())
     }
@@ -652,7 +669,10 @@ impl DesktopStudioApp {
         if e.current().0.iter().any(|&(_, gx, gz)| gx == x && gz == z) {
             return Err("Cell occupied".into());
         }
-        e.ext.instantiate_prefab(prefab_id, instance_name, x, z)?;
+        e.edit(|next| {
+            next.extensions_mut()
+                .instantiate_prefab(prefab_id, instance_name, x, z)
+        })?;
         self.mode_status = format!("Prefab instance  /  {instance_name}");
         Ok(())
     }
@@ -664,7 +684,10 @@ impl DesktopStudioApp {
         val: &str,
     ) -> Result<(), String> {
         let e = self.require_habit_mut()?;
-        e.ext.set_instance_override(instance_name, key, val)?;
+        e.edit(|next| {
+            next.extensions_mut()
+                .set_instance_override(instance_name, key, val)
+        })?;
         self.mode_status = format!("Override  /  {instance_name}.{key}={val}");
         Ok(())
     }
@@ -675,7 +698,10 @@ impl DesktopStudioApp {
         key: &str,
     ) -> Result<(), String> {
         let e = self.require_habit_mut()?;
-        e.ext.clear_instance_override(instance_name, key)?;
+        e.edit(|next| {
+            next.extensions_mut()
+                .clear_instance_override(instance_name, key)
+        })?;
         self.mode_status = format!("Cleared override  /  {instance_name}.{key}");
         Ok(())
     }
@@ -687,7 +713,10 @@ impl DesktopStudioApp {
         val: &str,
     ) -> Result<usize, String> {
         let e = self.require_habit_mut()?;
-        let propagated = e.ext.update_prefab_prop(prefab_id, key, val)?;
+        let propagated = e.edit(|next| {
+            next.extensions_mut()
+                .update_prefab_prop(prefab_id, key, val)
+        })?;
         self.mode_status = format!("Propagated {prefab_id}.{key}={val} ({propagated} instances)");
         Ok(propagated)
     }
@@ -695,7 +724,7 @@ impl DesktopStudioApp {
     pub fn habit_add_script_rule(&mut self, rule: ScriptRule) -> Result<usize, String> {
         let name = rule.name.clone();
         let e = self.require_habit_mut()?;
-        let idx = e.ext.add_script_rule(rule)?;
+        let idx = e.edit(|next| next.extensions_mut().add_script_rule(rule))?;
         self.mode_status = format!("Rule  /  {name}");
         Ok(idx)
     }
@@ -703,8 +732,7 @@ impl DesktopStudioApp {
     pub fn habit_add_vfx_emitter(&mut self, spec: VfxEmitterSpec) -> Result<usize, String> {
         let name = spec.name.clone();
         let e = self.require_habit_mut()?;
-        let idx = e.ext.add_vfx_emitter(spec)?;
-        e.vfx_preview.sync_from_specs(&e.ext.vfx_emitters);
+        let idx = e.edit(|next| next.extensions_mut().add_vfx_emitter(spec))?;
         self.mode_status = format!("VFX emitter  /  {name}");
         Ok(idx)
     }
@@ -714,9 +742,6 @@ impl DesktopStudioApp {
             return Err("Open Level Editor first".into());
         }
         let e = self.habit.as_mut().ok_or("Open Level Editor first")?;
-        if e.vfx_preview.emitters.len() != e.ext.vfx_emitters.len() {
-            e.vfx_preview.sync_from_specs(&e.ext.vfx_emitters);
-        }
         let count = e.vfx_preview.step_many(steps, dt);
         Ok(count)
     }
@@ -770,7 +795,7 @@ impl DesktopStudioApp {
             .or(e.kit.as_ref())
             .ok_or("Missing artwork")?
             .hero;
-        let project = e.current().build_with_ext(hero, &e.ext)?;
+        let project = e.current().build_with_ext(hero, e.extensions())?;
         let level = project.save_bslevel(path)?;
         if let Some(kit) = new_kit {
             e.kit = Some(kit);
