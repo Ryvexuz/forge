@@ -375,8 +375,7 @@ impl Session {
         let dt = Duration::from_secs_f64(1. / 60.);
         let mut next = Instant::now();
         while window.is_open() {
-            let mut input = window.pump();
-            if input.close_requested {
+            if !window.poll_events() {
                 break;
             }
             let now = Instant::now();
@@ -384,6 +383,7 @@ impl Session {
                 next = now;
             }
             while next <= now {
+                let input = window.take_tick_input();
                 let samples = self.tick(&input);
                 if let Some(device) = &mut output
                     && !device.write_pcm16(&samples)
@@ -391,10 +391,6 @@ impl Session {
                     eprintln!("Audio buffer unavailable, continuing silently");
                     output = None;
                 }
-                input.reset_pressed = false;
-                input.mute_toggled = false;
-                input.mouse_dx = 0.;
-                input.mouse_dy = 0.;
                 next += dt;
             }
             self.draw(&mut frame)?;

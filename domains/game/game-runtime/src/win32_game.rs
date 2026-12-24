@@ -57,7 +57,7 @@ pub struct InputState {
 pub const GAMEPAD_STICK_DEADZONE: f32 = 0.20;
 /// Default deadzone applied to normalized gamepad trigger axes (`[0.0, 1.0]`).
 pub const GAMEPAD_TRIGGER_DEADZONE: f32 = 0.15;
-/// Camera look delta (radians per `pump()`) at full right-stick deflection.
+/// Camera look delta in radians per simulation tick at full right-stick deflection.
 pub const GAMEPAD_LOOK_SENSITIVITY: f32 = 0.06;
 
 /// Applies a symmetric axial deadzone to a normalized stick axis in `[-1.0, 1.0]`,
@@ -181,13 +181,39 @@ struct HeldKeys {
     e: bool,
     shift: bool,
     space: bool,
-    reset_edge: bool,
-    next_edge: bool,
-    mute_edge: bool,
+    reset: Presses,
+    next: Presses,
+    mute: Presses,
     dragging: bool,
     last_mouse: (i32, i32),
     mouse_dx: f32,
     mouse_dy: f32,
+}
+
+/// A second physical press can arrive before even the first tick. Each
+/// action has one bit in InputState, so deliver them on successive ticks.
+#[derive(Default)]
+struct Presses {
+    keyboard_down: bool,
+    pending: usize,
+}
+
+impl Presses {
+    fn key(&mut self, down: bool, repeat: bool) {
+        if update_button_edge(&mut self.keyboard_down, down) && !repeat {
+            self.push();
+        }
+    }
+
+    fn push(&mut self) {
+        self.pending = self.pending.saturating_add(1);
+    }
+
+    fn take(&mut self) -> bool {
+        let pressed = self.pending != 0;
+        self.pending = self.pending.saturating_sub(1);
+        pressed
+    }
 }
 
 #[derive(Default)]
@@ -229,9 +255,9 @@ fn set_key(keys: &mut HeldKeys, vk: usize, down: bool, is_repeat: bool) {
         0x45 => keys.e = down,
         VK_SHIFT => keys.shift = down,
         VK_SPACE => keys.space = down,
-        0x52 if down && !is_repeat => keys.reset_edge = true,
-        0x4E if down && !is_repeat => keys.next_edge = true,
-        0x4D if down && !is_repeat => keys.mute_edge = true,
+        0x52 => keys.reset.key(down, is_repeat),
+        0x4E => keys.next.key(down, is_repeat),
+        0x4D => keys.mute.key(down, is_repeat),
         _ => {}
     }
 }
@@ -284,22 +310,22 @@ fn set_gamepad_button(
         GamepadButton::RightShoulder => gamepad.right_shoulder = down,
         GamepadButton::North => {
             if update_button_edge(&mut gamepad.north, down) {
-                keys.reset_edge = true;
+                keys.reset.push();
             }
         }
         GamepadButton::East => {
             if update_button_edge(&mut gamepad.east, down) {
-                keys.next_edge = true;
+                keys.next.push();
             }
         }
         GamepadButton::Back => {
             if update_button_edge(&mut gamepad.back, down) {
-                keys.mute_edge = true;
+                keys.mute.push();
             }
         }
         GamepadButton::RightStick => {
             if update_button_edge(&mut gamepad.right_stick, down) {
-                keys.mute_edge = true;
+                keys.mute.push();
             }
         }
         GamepadButton::Start => {
@@ -434,7 +460,20 @@ impl Win32GameWindow {
         }
     }
 
-    /// Processes a batch of [`DesktopEvent`]s and returns the resulting frame [`InputState`].
+    /// Drain the OS queue even on a render frame with no simulation ticks.
+    /// A close request takes effect immediately. Presses and drag distance
+    /// stay pending until a tick, or until focus loss clears all controls.
+    #[must_use]
+    pub fn poll_events(&mut self) -> bool {
+        if let Some(inner) = self.inner.as_mut() {
+            for event in inner.pump_events() {
+                self.handle_event(event);
+            }
+        }
+        self.is_open()
+    }
+
+    /// Convenience for callers that process one event batch per tick.
     pub fn pump_with_events<I>(&mut self, events: I) -> InputState
     where
         I: IntoIterator<Item = DesktopEvent>,
@@ -442,7 +481,13 @@ impl Win32GameWindow {
         for ev in events {
             self.handle_event(ev);
         }
+        self.take_tick_input()
+    }
 
+    /// Sample held controls on every step. Consume accumulated mouse motion
+    /// and at most one pending press of each action, including during catch-up.
+    #[must_use]
+    pub fn take_tick_input(&mut self) -> InputState {
         let (look_x, look_y) = apply_radial_stick_deadzone(
             self.gamepad.right_x,
             self.gamepad.right_y,
@@ -473,27 +518,22 @@ impl Win32GameWindow {
             jump: self.keys.space || self.gamepad.south,
             cam_left: self.keys.q || self.gamepad.left_shoulder,
             cam_right: self.keys.e || self.gamepad.right_shoulder,
-            reset_pressed: self.keys.reset_edge,
-            next_level_pressed: self.keys.next_edge,
-            mute_toggled: self.keys.mute_edge,
+            reset_pressed: self.keys.reset.take(),
+            next_level_pressed: self.keys.next.take(),
+            mute_toggled: self.keys.mute.take(),
             close_requested: !self.is_open(),
             mouse_dx: self.keys.mouse_dx + look_x * GAMEPAD_LOOK_SENSITIVITY,
             mouse_dy: self.keys.mouse_dy + look_y * GAMEPAD_LOOK_SENSITIVITY,
         };
-        self.keys.reset_edge = false;
-        self.keys.next_edge = false;
-        self.keys.mute_edge = false;
         self.keys.mouse_dx = 0.0;
         self.keys.mouse_dy = 0.0;
         input
     }
 
+    /// Poll and sample immediately for a caller that advances one tick.
     pub fn pump(&mut self) -> InputState {
-        let events = match self.inner.as_mut() {
-            Some(inner) => inner.pump_events(),
-            None => Vec::new(),
-        };
-        self.pump_with_events(events)
+        let _ = self.poll_events();
+        self.take_tick_input()
     }
 
     pub fn present_bgra(&mut self, buf: &[u8], width: usize, height: usize) -> Result<(), String> {
