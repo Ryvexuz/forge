@@ -197,6 +197,7 @@ type Publish = Box<dyn FnOnce(&mut DesktopStudioApp) -> Result<Publication, Stri
 struct ActiveAction {
     owner: ActionOwner,
     action: BackgroundAction,
+    study: bool,
     job: BridgeJob<Publish, String>,
     beam: Option<Arc<BeamRequest>>,
 }
@@ -723,10 +724,7 @@ enum BeamOperation {
     Entry,
     Explicit,
     Edit(SimEdit),
-    History {
-        redo: bool,
-        before: Box<SimStudioState>,
-    },
+    History,
 }
 
 type BeamAssets = (
@@ -752,21 +750,24 @@ struct BeamRequest {
     before: SimStudioState,
     target: SimStudioState,
     history: DocumentUndoStatus,
+    offset: isize,
     incumbent: BeamAssets,
 }
 
 impl BeamRequest {
     fn matches(&self, app: &DesktopStudioApp) -> bool {
         let current = &app.workspace.interactive.sim;
-        let tracked = matches!(
-            self.operation,
-            BeamOperation::Edit(_) | BeamOperation::History { .. }
-        );
+        let tracked = self.offset != 0 || matches!(self.operation, BeamOperation::Edit(_));
+        let cursor = app.document_undo_status(DocumentKind::Sim);
         same_beam(current, &self.before)
             && same_solution(current, &self.before)
             && (!tracked
                 || (!app.sim_edit_group_active()
-                    && app.document_undo_status(DocumentKind::Sim) == self.history))
+                    && cursor
+                        == DocumentUndoStatus {
+                            dirty: cursor.dirty,
+                            ..self.history
+                        }))
             && beam_assets(&app.workspace.context.doc) == self.incumbent
     }
 }
@@ -939,16 +940,23 @@ impl DesktopStudioApp {
     }
 
     pub(crate) fn fem_job_current(&self, id: u64) -> bool {
-        self.active_action(BackgroundAction::SolveFem)
-            .is_some_and(|action| {
-                action.job.job_id() == id
-                    && action.owner.current(self)
-                    && !action.job.is_cancelled()
-            })
+        self.background_actions.actions.iter().any(|action| {
+            action.action == BackgroundAction::SolveFem
+                && action.job.job_id() == id
+                && action.owner.current(self)
+                && !action.job.is_cancelled()
+        })
+    }
+
+    fn active_beam(&self) -> Option<&ActiveAction> {
+        self.background_actions
+            .actions
+            .iter()
+            .find(|active| active.beam.is_some())
     }
 
     fn pending_beam(&self) -> Option<&BeamRequest> {
-        let action = self.active_action(BackgroundAction::SolveFem)?;
+        let action = self.active_beam()?;
         if !action.owner.current(self) || action.job.is_cancelled() {
             return None;
         }
@@ -960,7 +968,8 @@ impl DesktopStudioApp {
     /// The previous document stays editable, saveable and undoable as before.
     pub(crate) fn proposed_beam(&self) -> Option<&SimStudioState> {
         let request = self.pending_beam()?;
-        matches!(request.operation, BeamOperation::Edit(_)).then_some(&request.target)
+        (request.offset != 0 || matches!(request.operation, BeamOperation::Edit(_)))
+            .then_some(&request.target)
     }
 
     pub(crate) fn propose_beam_edit(
@@ -968,9 +977,10 @@ impl DesktopStudioApp {
         edit: SimEdit,
         target: SimStudioState,
     ) -> Result<(), String> {
-        if same_beam(&target, &self.workspace.interactive.sim) {
+        let offset = self.pending_beam().map_or(0, |request| request.offset);
+        if offset == 0 && same_beam(&target, &self.workspace.interactive.sim) {
             if self.proposed_beam().is_some() {
-                self.cancel_background_action(BackgroundAction::SolveFem);
+                self.cancel_pending_beam();
             }
             return Ok(());
         }
@@ -980,9 +990,9 @@ impl DesktopStudioApp {
             target.load_kn,
             target.stiffness_gpa
         );
-        let id = self.queue_beam(BeamOperation::Edit(edit), target)?;
+        let id = self.queue_beam(BeamOperation::Edit(edit), target, offset)?;
         self.mode_status = format!("{notice} (job #{id})");
-        if let Some(active) = self.active_action(BackgroundAction::SolveFem) {
+        if let Some(active) = self.active_beam() {
             active.owner.notice.replace(Some(self.mode_status.clone()));
         }
         Ok(())
@@ -994,12 +1004,12 @@ impl DesktopStudioApp {
                 &mut self.workspace.interactive.sim,
             );
         }
-        if self.workspace.interactive.sim.surface.is_none()
-            && !self
-                .background_action_job(BackgroundAction::SolveFem)
-                .is_some_and(|id| self.fem_job_current(id))
-        {
-            self.queue_beam(BeamOperation::Entry, self.workspace.interactive.sim.clone())?;
+        if self.workspace.interactive.sim.surface.is_none() && self.pending_beam().is_none() {
+            self.queue_beam(
+                BeamOperation::Entry,
+                self.workspace.interactive.sim.clone(),
+                0,
+            )?;
         }
         Ok(())
     }
@@ -1009,47 +1019,53 @@ impl DesktopStudioApp {
             self.pending_beam().map(|r| &r.operation),
             Some(BeamOperation::Entry)
         ) {
-            self.cancel_background_action(BackgroundAction::SolveFem);
+            self.cancel_pending_beam();
         }
     }
 
-    pub(crate) fn refresh_beam_after_history(
-        &mut self,
-        redo: bool,
-        before: SimStudioState,
-    ) -> Result<(), String> {
-        let mut target = self.workspace.interactive.sim.clone();
-        if self.background_ui_actions() {
-            self.queue_beam(
-                BeamOperation::History {
-                    redo,
-                    before: Box::new(before),
-                },
-                target,
-            )?;
-        } else {
-            capability_pipeline::execute_real_fem_solve(
-                &mut target,
-                &mut self.workspace.context.doc,
-            )?;
-            self.workspace.interactive.sim = target;
+    fn cancel_pending_beam(&mut self) {
+        if let Some(active) = self.active_beam() {
+            active.job.cancel_in_pool(&self.bg_pool);
+            active.owner.notice.replace(None);
         }
+    }
+
+    /// Coalesce pending history against the still-accepted cursor. Undo first
+    /// withdraws an unaccepted edit, preserving any earlier history request.
+    pub(crate) fn propose_sim_history(&mut self, redo: bool) -> Result<(), String> {
+        let pending = self.pending_beam();
+        let withdraw =
+            !redo && pending.is_some_and(|r| matches!(r.operation, BeamOperation::Edit(_)));
+        let mut offset = pending.map_or(0, |r| r.offset);
+        if !withdraw {
+            offset += if redo { 1 } else { -1 };
+        }
+        if offset == 0 {
+            self.cancel_pending_beam();
+            self.mode_status = "Sim proposal withdrawn".into();
+        } else if let Some(target) = self.sim_history_at(offset, false)? {
+            self.queue_beam(BeamOperation::History, target, offset)?;
+        } else {
+            let verb = if redo { "redo" } else { "undo" };
+            self.mode_status = format!("Nothing to {verb} in Sim");
+        }
+        Ok(())
+    }
+
+    pub(crate) fn refresh_beam_after_history(&mut self) -> Result<(), String> {
+        let mut target = self.workspace.interactive.sim.clone();
+        capability_pipeline::execute_real_fem_solve(&mut target, &mut self.workspace.context.doc)?;
+        self.workspace.interactive.sim = target;
         Ok(())
     }
 
     pub(crate) fn restore_beam_history(
         &mut self,
-        redo: bool,
+        offset: isize,
         before: SimStudioState,
     ) -> Result<(), String> {
-        let restored = if redo {
-            self.undo_document(DocumentKind::Sim)?
-        } else {
-            self.redo_document(DocumentKind::Sim)?
-        };
-        if !restored {
-            return Err("Sim history moved before the failed solve could be restored".into());
-        }
+        self.sim_history_at(-offset, true)?
+            .ok_or("Sim history moved before the failed solve could be restored")?;
         self.workspace.interactive.sim = before;
         Ok(())
     }
@@ -1057,38 +1073,61 @@ impl DesktopStudioApp {
     fn start_beam_job(&mut self, check_mesh: bool) -> Result<u64, String> {
         self.workspace.switch_mode(StudioMode::Sim);
         // SOLVE or 2X also accepts any proposal already visible to the user.
-        let (operation, target) = match self.pending_beam() {
+        let pending = self.pending_beam();
+        let offset = pending.map_or(0, |r| r.offset);
+        let (operation, target) = match pending {
             Some(BeamRequest {
                 operation: BeamOperation::Edit(edit),
                 target,
                 ..
             }) => (BeamOperation::Edit(edit.clone()), target.clone()),
+            Some(request) if offset != 0 => (BeamOperation::History, request.target.clone()),
             _ => (
                 BeamOperation::Explicit,
                 self.workspace.interactive.sim.clone(),
             ),
         };
-        self.queue_beam_with_mesh(operation, target, check_mesh, true)
+        self.queue_beam_with_mesh(operation, target, offset, check_mesh, true)
     }
 
     fn queue_beam(
         &mut self,
         operation: BeamOperation,
         target: SimStudioState,
+        offset: isize,
     ) -> Result<u64, String> {
-        self.queue_beam_with_mesh(operation, target, false, false)
+        self.queue_beam_with_mesh(operation, target, offset, false, false)
     }
 
     fn queue_beam_with_mesh(
         &mut self,
         operation: BeamOperation,
         target: SimStudioState,
+        offset: isize,
         check_mesh: bool,
         select: bool,
     ) -> Result<u64, String> {
+        let history_base = if offset == 0 {
+            self.workspace.interactive.sim.clone()
+        } else {
+            self.sim_history_at(offset, false)?
+                .ok_or("Sim history changed")?
+        };
+        // An edit followed by its inverse on a pending undo is still a
+        // history request. The freshly solved result must reach the model
+        // without creating an empty edit or discarding its redo tail.
+        let operation = if offset != 0
+            && matches!(operation, BeamOperation::Edit(_))
+            && same_beam(&target, &history_base)
+        {
+            BeamOperation::History
+        } else {
+            operation
+        };
         let request = Arc::new(BeamRequest {
             operation,
             target,
+            offset,
             before: self.workspace.interactive.sim.clone(),
             history: self.document_undo_status(DocumentKind::Sim),
             incumbent: beam_assets(&self.workspace.context.doc),
@@ -1125,13 +1164,29 @@ impl DesktopStudioApp {
                     }
                     return Ok(Publication::Discarded(status.into()));
                 }
-                if let BeamOperation::Edit(edit) = &request.operation {
+                if offset != 0 {
+                    let Some(base) = app.sim_history_at(offset, false)? else {
+                        return Ok(Publication::Discarded("Sim history changed".into()));
+                    };
+                    if !same_beam(&base, &history_base) {
+                        return Ok(Publication::Discarded("Sim history replaced".into()));
+                    }
+                    app.sim_history_at(offset, true)?
+                        .ok_or("Sim history changed")?;
+                }
+                let accepted = if let BeamOperation::Edit(edit) = &request.operation {
                     app.accept_sim_edit(edit.clone(), sim, |_, doc| {
                         publish_beam(doc, &solved, &result.asset_uri)
-                    })?;
+                    })
                 } else {
-                    publish_beam(&mut app.workspace.context.doc, &solved, &result.asset_uri)?;
-                    app.workspace.interactive.sim = sim;
+                    publish_beam(&mut app.workspace.context.doc, &solved, &result.asset_uri)
+                        .map(|()| app.workspace.interactive.sim = sim)
+                };
+                if let Err(error) = accepted {
+                    if offset != 0 {
+                        app.restore_beam_history(offset, request.before.clone())?;
+                    }
+                    return Err(error);
                 }
                 if select && app.workspace.context.selected_uri == selection {
                     app.workspace.context.selected_uri = Some(result.asset_uri);
@@ -1183,8 +1238,14 @@ impl DesktopStudioApp {
     }
 
     fn active_action(&self, action: BackgroundAction) -> Option<&ActiveAction> {
-        let mut actions = self.background_actions.actions.iter();
-        actions.find(|active| active.action == action)
+        // The separate Study and Sim actions retain one public FEM category.
+        // If both are pending, the active document owns the button.
+        let study = action == BackgroundAction::SolveFem && self.showing_study();
+        self.background_actions
+            .actions
+            .iter()
+            .filter(|active| active.action == action)
+            .max_by_key(|active| active.study == study)
     }
 
     /// Refuses a second `action` while one is running.
@@ -1212,22 +1273,45 @@ impl DesktopStudioApp {
         action: BackgroundAction,
         work: impl FnOnce(Step<'_>) -> Result<Publish, String> + Send + 'static,
     ) -> Result<u64, String> {
-        let job =
-            BridgeJob::spawn_with_context(&mut self.bg_pool, action.job_label(), |ctx, _db| {
-                let step = |progress: f32, summary: &str| {
-                    if ctx.is_cancelled() {
-                        return Err("cancelled".to_string());
-                    }
-                    ctx.set_progress(progress, summary);
-                    Ok(())
-                };
-                work(&step)
-            })
-            .map_err(|e| e.to_string())?;
+        self.start_action_for(action, false, work)
+    }
+
+    pub(crate) fn start_study_action(
+        &mut self,
+        work: impl FnOnce(Step<'_>) -> Result<Publish, String> + Send + 'static,
+    ) -> Result<u64, String> {
+        self.start_action_for(BackgroundAction::SolveFem, true, work)
+    }
+
+    fn start_action_for(
+        &mut self,
+        action: BackgroundAction,
+        study: bool,
+        work: impl FnOnce(Step<'_>) -> Result<Publish, String> + Send + 'static,
+    ) -> Result<u64, String> {
+        let label = if study {
+            "study-fem"
+        } else {
+            action.job_label()
+        };
+        let job = BridgeJob::spawn_with_context(&mut self.bg_pool, label, |ctx, _db| {
+            let step = |progress: f32, summary: &str| {
+                if ctx.is_cancelled() {
+                    return Err("cancelled".to_string());
+                }
+                ctx.set_progress(progress, summary);
+                Ok(())
+            };
+            work(&step)
+        })
+        .map_err(|e| e.to_string())?;
         let job_id = job.job_id();
 
         let actions = &mut self.background_actions.actions;
-        if let Some(at) = actions.iter().position(|active| active.action == action) {
+        if let Some(at) = actions
+            .iter()
+            .position(|active| active.action == action && active.study == study)
+        {
             let previous = actions.remove(at);
             self.study.retire_edit(previous.job.job_id());
             previous.job.cancel_in_pool(&self.bg_pool);
@@ -1247,6 +1331,7 @@ impl DesktopStudioApp {
         self.background_actions.actions.push(ActiveAction {
             owner,
             action,
+            study,
             job,
             beam: None,
         });
@@ -1278,10 +1363,7 @@ impl DesktopStudioApp {
             return;
         };
         let ActiveAction {
-            owner,
-            action,
-            job,
-            beam,
+            owner, action, job, ..
         } = actions.remove(at);
         let report = owner.owns_status(self);
         // The worker's AssetDb stays empty. Only a current owner may execute
@@ -1295,19 +1377,6 @@ impl DesktopStudioApp {
             }
         } else {
             None
-        };
-        // History steps apply immediately. A rejected automatic solve must
-        // return the cursor to its original entry, unless a new owner took over.
-        let published = if owner.current(self)
-            && matches!(published, None | Some(Err(_)))
-            && let Some(request) = beam.as_deref()
-            && let BeamOperation::History { redo, before } = &request.operation
-            && request.matches(self)
-            && let Err(error) = self.restore_beam_history(*redo, (**before).clone())
-        {
-            Some(Err(error))
-        } else {
-            published
         };
         self.study.retire_edit(job_id);
         let outcome = match published {

@@ -3027,6 +3027,63 @@ impl DesktopStudioApp {
         self.document_undo.sim.tracked.is_group_active()
     }
 
+    /// Sim commands replay immutable before/after snapshots. Walk them on a
+    /// scratch model so a pending solve changes neither the saved inputs nor
+    /// the history cursor. Only a current publication commits the walk.
+    pub(crate) fn sim_history_at(
+        &mut self,
+        offset: isize,
+        commit: bool,
+    ) -> Result<Option<SimStudioState>, String> {
+        self.sync_sim_history();
+        let tracked = &mut self.document_undo.sim.tracked;
+        if tracked.is_group_active() {
+            return Err("A Sim edit group is already active".into());
+        }
+        let count = offset.unsigned_abs();
+        let redo = offset > 0;
+        if count
+            > if redo {
+                tracked.redo_len()
+            } else {
+                tracked.undo_len()
+            }
+        {
+            return Ok(None);
+        }
+        let mut scratch = self.workspace.interactive.sim.clone();
+        let mut step = |redo: bool, state: &mut SimStudioState| {
+            let changed = if redo {
+                tracked.try_redo(state)
+            } else {
+                tracked.try_undo(state)
+            }
+            .map_err(|e| e.to_string())?;
+            changed
+                .then_some(())
+                .ok_or_else(|| "Sim history moved during replay".to_string())
+        };
+        for done in 0..count {
+            if let Err(error) = step(redo, &mut scratch) {
+                for _ in 0..done {
+                    step(!redo, &mut scratch)?;
+                }
+                return Err(error);
+            }
+        }
+        if commit {
+            self.workspace.interactive.sim = scratch.clone();
+            let digest = self.sim_digest();
+            self.document_undo.sim.note_state(digest);
+        } else {
+            let mut restore = scratch.clone();
+            for _ in 0..count {
+                step(!redo, &mut restore)?;
+            }
+        }
+        Ok(Some(scratch))
+    }
+
     /// An interactive solve supplies the accepted solid as the command's
     /// after-state. An unsuccessful proposal never invalidates the redo stack.
     pub(crate) fn record_sim_edit(
