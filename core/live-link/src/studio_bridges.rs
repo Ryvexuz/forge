@@ -419,6 +419,144 @@ pub fn export_edl_text(title: &str, clips: &[EdlClipSpec<'_>]) -> Result<String,
     Ok(out)
 }
 
+/// One normal-speed CMX edit. Source and record in-points are inclusive frame
+/// numbers at `fps`. Their exclusive out-points are exactly `frames` later.
+/// Use this form for already quantized timeline edits, without a seconds round trip.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct EdlFrameClip<'a> {
+    pub name: &'a str,
+    pub track: &'a str,
+    pub fps: u32,
+    pub source_in: u64,
+    pub record_in: u64,
+    pub frames: u64,
+    pub gain_db: f32,
+}
+
+/// Same non-drop integer rates and 24-hour clock as the NLE timecode reader.
+/// The core bridge cannot depend on the media domain.
+fn edl_day(fps: u32) -> Result<u64, String> {
+    match fps {
+        24 | 25 | 30 | 50 | 60 => Ok(86_400 * u64::from(fps)),
+        _ => Err(format!("unsupported non-drop EDL frame rate {fps}")),
+    }
+}
+
+impl<'a> EdlClipSpec<'a> {
+    /// Map a seconds-based Studio edit to exact frame boundaries. As in
+    /// Studio's preview, round start and duration independently, keeping a
+    /// positive sub-frame clip for one frame. Half frames round forward.
+    pub fn at_rate(self, fps: u32, source_in_sec: f64) -> Result<EdlFrameClip<'a>, String> {
+        let day = edl_day(fps)?;
+        let quantize = |seconds: f64| {
+            let frames = (seconds * f64::from(fps)).round();
+            if !seconds.is_finite() || seconds < 0. || frames >= day as f64 {
+                return Err("EDL timing is outside the non-drop clock".to_owned());
+            }
+            Ok(frames as u64)
+        };
+        if self.duration_sec <= 0.0 {
+            return Err("EDL duration must be positive".into());
+        }
+        let clip = EdlFrameClip {
+            name: self.name,
+            track: self.track,
+            fps,
+            source_in: quantize(source_in_sec)?,
+            record_in: quantize(f64::from(self.start_sec))?,
+            frames: quantize(f64::from(self.duration_sec))?.max(1),
+            gain_db: self.gain_db,
+        };
+        clip.out_points(day)?;
+        Ok(clip)
+    }
+}
+
+impl EdlFrameClip<'_> {
+    fn out_points(&self, day: u64) -> Result<(u64, u64), String> {
+        if self.frames == 0 {
+            return Err("EDL duration must be positive".into());
+        }
+        let end = |start: u64| {
+            start
+                .checked_add(self.frames)
+                .filter(|out| *out < day)
+                .ok_or_else(|| "EDL range exceeds the non-drop clock".to_owned())
+        };
+        Ok((end(self.source_in)?, end(self.record_in)?))
+    }
+}
+
+/// Export exact source and record boundaries, with the sequence rate in an
+/// EDL comment. All clips must use the same supported rate. The original
+/// [`export_edl_text`] still writes its legacy, fixed 30 fps demo format.
+pub fn export_edl_frames(title: &str, clips: &[EdlFrameClip<'_>]) -> Result<String, String> {
+    // Existing CMX reader constraints in domains/media/nle/src/edl.rs.
+    const MAX_EDL_BYTES: usize = 4 * 1024 * 1024;
+    let fps = clips
+        .first()
+        .ok_or("EDL export requires at least one clip")?
+        .fps;
+    let day = edl_day(fps)?;
+    let title = title.trim();
+    if title.is_empty() || title.len() > 70 || !title.bytes().all(|b| (0x20..=0x7e).contains(&b)) {
+        return Err("EDL title must be 1 to 70 printable ASCII bytes".into());
+    }
+    if clips.len() > 999 {
+        return Err("EDL event numbers must fit 001 through 999".into());
+    }
+    let timecode = |frame: u64| {
+        let seconds = frame / u64::from(fps);
+        format!(
+            "{:02}:{:02}:{:02}:{:02}",
+            seconds / 3600,
+            seconds / 60 % 60,
+            seconds % 60,
+            frame % u64::from(fps)
+        )
+    };
+    let mut out = format!("TITLE: {title}\nFCM: NON-DROP FRAME\n* FRAME RATE: {fps}\n\n");
+    for (index, clip) in clips.iter().enumerate() {
+        let number = index + 1;
+        if clip.fps != fps {
+            return Err(format!("EDL event {number} has a different frame rate"));
+        }
+        if clip.name.len() > MAX_EDL_BYTES - out.len() {
+            return Err("EDL exceeds the reader's byte budget".into());
+        }
+        if clip.name.trim().is_empty()
+            || clip.name.chars().any(char::is_control)
+            || !clip.gain_db.is_finite()
+        {
+            return Err(format!("invalid EDL name or gain at event {number}"));
+        }
+        let track = if clip.track.eq_ignore_ascii_case("audio")
+            || clip.track.eq_ignore_ascii_case("a")
+        {
+            "A"
+        } else if clip.track.eq_ignore_ascii_case("video") || clip.track.eq_ignore_ascii_case("v") {
+            "V"
+        } else {
+            return Err(format!("unsupported EDL track at event {number}"));
+        };
+        let (source_out, record_out) = clip.out_points(day)?;
+        let _ = writeln!(
+            out,
+            "{number:03}  REEL{number:03}  {track:<5} C        {} {} {} {}",
+            timecode(clip.source_in),
+            timecode(source_out),
+            timecode(clip.record_in),
+            timecode(record_out)
+        );
+        let _ = writeln!(out, "* FROM CLIP NAME: {}", clip.name.trim());
+        let _ = writeln!(out, "* GAIN DB: {:.2}\n", clip.gain_db);
+        if out.len() > MAX_EDL_BYTES {
+            return Err("EDL exceeds the reader's byte budget".into());
+        }
+    }
+    Ok(out)
+}
+
 fn gerber_coord_34(mm: f32) -> i64 {
     (f64::from(mm) * 10_000.0).round() as i64
 }

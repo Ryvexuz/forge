@@ -56,7 +56,7 @@ fn open_and_query(root: &Path) -> Vec<JsonValue> {
 fn audio_project(root: &Path, wav: &Path, live: bool) {
     fs::write(wav, mediaio::encode_pcm16_wav_bytes(48_000, &[411; 48_000])).unwrap();
     let mut app = App::new_cpu_preview();
-    app.select_studio(StudioId::Media);
+    app.select_studio(if live { StudioId::Media } else { StudioId::Dcc });
     app.bind_media_clip(3, wav).unwrap();
     if live {
         app.open_media_workspace_with(MediaWorkspaceConfig {
@@ -67,6 +67,9 @@ fn audio_project(root: &Path, wav: &Path, live: bool) {
             cache_bytes: 1 << 20,
         })
         .unwrap();
+    } else {
+        app.select_studio(StudioId::Media);
+        assert!(app.media_workspace().is_none());
     }
     app.save_project_as(&root.join("out/sample.bssession"))
         .unwrap();

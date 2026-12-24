@@ -2,16 +2,13 @@
 
 use crate::{
     DesktopStudioApp,
+    media_export::REEL_FRAMES,
     path_requests::{
         AuthoringPathKind, check_new_folder_target, check_parent_folder, check_writable_target,
         validate_read_target,
     },
 };
 use std::path::Path;
-
-/// Frames of a reel exported in the background from the path prompt, the same
-/// as when the prompt waits for it.
-const PROMPT_MP4_FRAMES: usize = 30;
 
 impl DesktopStudioApp {
     pub(super) fn execute_authoring_path(
@@ -45,7 +42,7 @@ impl DesktopStudioApp {
             A::ExportMediaMp4
                 if self.background_ui_actions() && self.can_export_mp4_in_background() =>
             {
-                self.start_mp4_export_with_options(path, PROMPT_MP4_FRAMES, parents, overwrite)
+                self.start_mp4_export_with_options(path, REEL_FRAMES, parents, overwrite)
                     .map(drop)
             }
             A::ExportMediaMp4 => self.export_media_mp4_to_path(path, parents, overwrite),

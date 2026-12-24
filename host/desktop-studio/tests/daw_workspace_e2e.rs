@@ -509,6 +509,112 @@ mod linux_e2e {
     }
 
     #[test]
+    fn clap_inserts_match_across_direct_background_and_disk_playback_renders() {
+        use desktop_studio::background_jobs::BackgroundComputePool;
+        use desktop_studio::daw_io::BounceState;
+        use desktop_studio::daw_workspace::SongState;
+        use std::time::Instant;
+
+        let case =
+            "linux_e2e::clap_inserts_match_across_direct_background_and_disk_playback_renders";
+        if !in_audio_child(case) {
+            let dir = unique_dir("daw-v2-render-routes");
+            let raw = dir.join("played.raw");
+            let status = spawn_audio_child(case, "disk")
+                .env("SDL_AUDIO_DISK_OUTPUT_FILE", &raw)
+                .status()
+                .unwrap();
+            assert!(status.success(), "disk playback child failed");
+
+            // Read the device file after SDL closes it. Padding or a late
+            // refill can add whole silent frames, never extra signal.
+            let bytes = fs::read(&raw).unwrap();
+            let (samples, partial) = bytes.as_chunks::<4>();
+            assert!(partial.is_empty());
+            let (frames, partial) = samples.as_chunks::<2>();
+            assert!(partial.is_empty());
+            let mut played = frames.iter().map(|frame| {
+                frame.map(|sample| {
+                    let value = f32::from_le_bytes(sample);
+                    assert!(value.is_finite());
+                    (value * 32_768.0).round() as i16
+                })
+            });
+            let (rate, expected) =
+                decode_pcm16_wav(&fs::read(raw.with_extension("wav")).unwrap()).unwrap();
+            assert_eq!(rate, DAW_SAMPLE_RATE);
+            assert_eq!(expected.len(), 5 * DAW_SAMPLE_RATE as usize);
+            assert!(expected.iter().any(|frame| *frame != [0, 0]));
+            for (i, frame) in expected.into_iter().enumerate() {
+                loop {
+                    let actual = played.next().unwrap_or_else(|| panic!("missing frame {i}"));
+                    if actual == frame {
+                        break;
+                    }
+                    assert_eq!(actual, [0, 0], "unexpected audio before frame {i}");
+                }
+            }
+            assert!(played.all(|frame| frame == [0, 0]));
+            fs::remove_dir_all(dir).unwrap();
+            return;
+        }
+
+        let raw = PathBuf::from(std::env::var_os("SDL_AUDIO_DISK_OUTPUT_FILE").unwrap());
+        let plugins = raw.parent().unwrap().join("plugins");
+        fs::create_dir(&plugins).unwrap();
+        let mut reference = build_full_v2_song(&plugins);
+        let song = reference.save_daw_bytes().unwrap();
+        let direct = reference.bounce().unwrap();
+        let check_render = |ws: &DawWorkspace| {
+            let actual = ws.last_bounce().expect("fresh render was not collected");
+            assert!(actual.master == direct.master, "master differs");
+            assert!(actual.stems == direct.stems, "stem order or bytes differ");
+        };
+
+        let mut ws = DawWorkspace::new(1.0).unwrap();
+        ws.load_daw_bytes(&song).unwrap();
+        let mut pool = BackgroundComputePool::with_max_concurrent(1);
+        for error in [
+            ws.start_bounce(&mut pool).unwrap_err(),
+            ws.play_song().unwrap_err(),
+        ] {
+            assert!(error.contains("missing discovered CLAP plugin"), "{error}");
+        }
+        assert_eq!(ws.bounce_state(), BounceState::Idle);
+        assert_eq!(ws.song_state(), SongState::Idle);
+        assert_eq!(ws.discover_plugins_in_dirs(&[plugins]).len(), 2);
+        ws.start_bounce(&mut pool).unwrap();
+        let start = Instant::now();
+        while ws.poll_bounce() == BounceState::Running {
+            assert!(start.elapsed() < Duration::from_secs(60), "bounce stalled");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(ws.bounce_state(), BounceState::Finished);
+        check_render(&ws);
+
+        // Reopen to force the playback thread down its rendering path.
+        ws.load_daw_bytes(&song).unwrap();
+        assert!(ws.last_bounce().is_none());
+        ws.play_song().unwrap();
+        let start = Instant::now();
+        while ws.is_song_playing() {
+            assert!(
+                start.elapsed() < Duration::from_secs(60),
+                "playback stalled"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(ws.song_state(), SongState::Finished);
+        assert!(!ws.stop_song());
+        let report = ws.last_live_report().unwrap();
+        assert_eq!(report.driver, "disk");
+        assert_eq!(report.frames, 5 * u64::from(DAW_SAMPLE_RATE));
+        check_render(&ws);
+        assert!(ws.save_daw_bytes().unwrap() == song);
+        fs::write(raw.with_extension("wav"), &direct.master).unwrap();
+    }
+
+    #[test]
     fn live_transport_play_over_device_sink_dummy_driver_zero_xruns() {
         let case = "linux_e2e::live_transport_play_over_device_sink_dummy_driver_zero_xruns";
         if !in_audio_child(case) {

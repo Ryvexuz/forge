@@ -45,14 +45,16 @@ impl DesktopStudioApp {
         }
     }
 
-    pub(super) fn step_frame_playback(&mut self) {
+    pub(super) fn step_frame_playback(&mut self, interactive: bool) {
         if self.playtest.is_some() {
             let _ = self.step_playtest(0.0, 0.0, 1.0 / 60.0);
         }
         if self.workspace.interactive.audio.playing {
             self.workspace.interactive.audio.advance(1.0 / 60.0);
         }
-        if self.workspace.interactive.media.playing {
+        // Interactive Media already followed the window or audio clock, even
+        // if another viewport needed to stop its device before rendering.
+        if !interactive && self.workspace.interactive.media.playing {
             self.workspace.interactive.media.advance(1.0 / 60.0);
             self.sync_timeline_playhead_from_media();
         }

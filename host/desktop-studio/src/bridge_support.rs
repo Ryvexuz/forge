@@ -1446,7 +1446,8 @@ where
     legacy_publish_result(publish_staged_dir_with_commit(target_dir, files, |_| {}))
 }
 
-#[cfg(test)]
+/// Checkpoints immediately before a staging or publication operation. A
+/// failed check takes the same rollback path as a filesystem error.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum PublishStep {
     CreateParentDir(PathBuf),
@@ -1460,10 +1461,8 @@ pub(crate) enum PublishStep {
     SwapTarget { index: usize, rel_path: PathBuf },
 }
 
-#[cfg(test)]
 struct FnPublishHook<F>(F);
 
-#[cfg(test)]
 impl<F> PublishHook for FnPublishHook<F>
 where
     F: FnMut(PublishStep) -> BridgeSupportResult<()>,
@@ -1523,7 +1522,8 @@ where
     legacy_publish_result(publish_with_commit_hook(target_dir, files, on_step, |_| {}))
 }
 
-#[cfg(test)]
+/// Like `publish_staged_dir_with_commit`, with a chance to check cancellation
+/// and the caller's approved destination before each irreversible step.
 pub(crate) fn publish_with_commit_hook<P, B, F>(
     target_dir: &Path,
     files: &[(P, B)],

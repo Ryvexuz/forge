@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
 use asset_db::AssetKind;
-use live_link::{EdlClipSpec, LiveDocument, export_edl_text};
+use live_link::{EdlClipSpec, LiveDocument, export_edl_text, studio_bridges::export_edl_frames};
 
 use super::{MediaClip, MediaStudioState};
 
@@ -141,25 +141,53 @@ impl MediaStudioState {
         true
     }
 
-    pub fn export_edl_and_publish(&mut self, doc: &mut LiveDocument) -> Result<(String, String), String> {
+    pub fn export_edl_and_publish(
+        &mut self,
+        doc: &mut LiveDocument,
+    ) -> Result<(String, String), String> {
         let edl = self.encode_edl()?;
         let uri = self.publish_edl(doc, &edl);
         Ok((uri, edl))
     }
 
+    fn edl_clips(&self) -> impl Iterator<Item = EdlClipSpec<'_>> {
+        self.clips.iter().map(|c| EdlClipSpec {
+            name: &c.name,
+            track: if c.track == 0 { "V" } else { "A" },
+            start_sec: c.start_sec,
+            duration_sec: c.duration_sec,
+            gain_db: c.gain_db,
+        })
+    }
+
     pub(crate) fn encode_edl(&self) -> Result<String, String> {
-        let specs: Vec<EdlClipSpec<'_>> = self
-            .clips
-            .iter()
-            .map(|c| EdlClipSpec {
-                name: &c.name,
-                track: if c.track == 0 { "V" } else { "A" },
-                start_sec: c.start_sec,
-                duration_sec: c.duration_sec,
-                gain_db: c.gain_db,
+        export_edl_text(
+            "BROADSWORD_MEDIA_TIMELINE",
+            &self.edl_clips().collect::<Vec<_>>(),
+        )
+    }
+
+    /// File and scratch interchange use the workspace clock. Export remains
+    /// available offline because the source positions live in the document.
+    pub(crate) fn encode_bound_edl(
+        &self,
+        fps: u32,
+        bound: &BTreeMap<u32, crate::media_import::Footage>,
+    ) -> Result<String, String> {
+        if bound.is_empty() {
+            return self.encode_edl();
+        }
+        let events = self
+            .edl_clips()
+            .zip(&self.clips)
+            .map(|(spec, clip)| {
+                spec.at_rate(
+                    fps,
+                    bound.get(&clip.id).map_or(0., |file| file.source_in_sec),
+                )
             })
-            .collect();
-        export_edl_text("BROADSWORD_MEDIA_TIMELINE", &specs)
+            .collect::<Result<Vec<_>, _>>()?;
+        export_edl_frames("BROADSWORD_MEDIA_TIMELINE", &events)
     }
 
     pub(crate) fn publish_edl(&mut self, doc: &mut LiveDocument, edl: &str) -> String {

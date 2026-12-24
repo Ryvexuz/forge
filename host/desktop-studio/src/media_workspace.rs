@@ -12,6 +12,9 @@
 //! The Glass Orchard cut editor (`media_cut.rs`) and its MOV delivery are a
 //! separate document and are unchanged.
 
+mod playback;
+pub use playback::{MediaPlayback, MediaPlaybackReport};
+
 use crate::{
     DesktopStudioApp,
     audio_mix::local,
@@ -109,7 +112,7 @@ impl GeneratedSource {
 impl FrameSource for GeneratedSource {
     fn frame_count(&self, asset_id: u32) -> Option<u64> {
         match self.footage.get(&asset_id) {
-            Some(video) => Some(video.frames),
+            Some(video) => Some(video.end_frame()),
             None => self.reels.get(&asset_id).map(|r| r.frames),
         }
     }
@@ -124,7 +127,7 @@ impl FrameSource for GeneratedSource {
             }
         }
         if let Some(video) = self.footage.get_mut(&asset_id) {
-            if frame >= video.frames {
+            if !video.contains_frame(frame) {
                 return Err("footage frame out of range".into());
             }
             return video.decode(frame, w, h).map_err(err);
@@ -183,6 +186,7 @@ struct Title {
 
 struct Audio {
     sources: BTreeMap<u32, Arc<[StereoF32]>>,
+    origins: BTreeMap<u32, u64>,
     fades: BTreeMap<ClipId, (Fade, Fade)>,
     gains_db: BTreeMap<ClipId, f32>,
     /// Files of bound clips that could not be decoded. Mixing is refused while
@@ -204,6 +208,17 @@ impl References {
             self.access.check(path)?;
         }
         Ok(())
+    }
+
+    fn missing(&self) -> Result<Vec<PathBuf>, String> {
+        let mut missing = Vec::new();
+        for path in &self.files {
+            self.access.check(path)?;
+            if !path.is_file() {
+                missing.push(path.clone());
+            }
+        }
+        Ok(missing)
     }
 }
 
@@ -267,6 +282,7 @@ impl<S: FrameSource + Clone + Send + 'static> MediaWorkspace<S> {
             title: None,
             audio: Audio {
                 sources: BTreeMap::new(),
+                origins: BTreeMap::new(),
                 fades: BTreeMap::new(),
                 gains_db: BTreeMap::new(),
                 offline: Vec::new(),
@@ -384,10 +400,15 @@ impl<S: FrameSource + Clone + Send + 'static> MediaWorkspace<S> {
     ) -> Result<(), String> {
         let audio = Audio {
             sources,
+            origins: BTreeMap::new(),
             fades,
             gains_db,
             offline: Vec::new(),
         };
+        self.install_audio(audio)
+    }
+
+    fn install_audio(&mut self, audio: Audio) -> Result<(), String> {
         Self::build_mixer(&self.edit, self.config.sample_rate, &audio)?;
         self.audio = audio;
         Ok(())
@@ -398,10 +419,11 @@ impl<S: FrameSource + Clone + Send + 'static> MediaWorkspace<S> {
         sample_rate: u32,
         audio: &Audio,
     ) -> Result<AudioMixer, String> {
-        AudioMixer::from_timeline(
+        AudioMixer::from_timeline_windows(
             edit,
             sample_rate,
             &audio.sources,
+            &audio.origins,
             &audio.fades,
             &audio.gains_db,
         )
@@ -481,6 +503,7 @@ impl<S: FrameSource + Clone + Send + 'static> MediaWorkspace<S> {
         copy.references = self.references.clone();
         copy.audio = Audio {
             sources: self.audio.sources.clone(),
+            origins: self.audio.origins.clone(),
             fades: self.audio.fades.clone(),
             gains_db: self.audio.gains_db.clone(),
             offline: self.audio.offline.clone(),
@@ -846,6 +869,7 @@ pub(crate) fn workspace_with_footage(
     checkpoint: Option<&AudioCheckpoint<'_>>,
 ) -> Result<MediaWorkspace, String> {
     config.validate()?;
+    crate::project_docs::media_ws::validate_live_audio_budget(media, config)?;
     let references = References {
         access: access.clone(),
         files: bound.values().map(|f| f.path.clone()).collect(),
@@ -857,6 +881,7 @@ pub(crate) fn workspace_with_footage(
     let mut lanes: [Vec<Lane>; 2] = Default::default();
     let mut source = GeneratedSource::default();
     let mut sources = BTreeMap::new();
+    let mut origins = BTreeMap::new();
     let mut fades = BTreeMap::new();
     let mut gains = BTreeMap::new();
     let mut offline = Vec::new();
@@ -884,14 +909,31 @@ pub(crate) fn workspace_with_footage(
         let (track, used) = &mut lanes[kind][lane];
         used.push((start, start + len));
         let asset = clip.id;
-        let id = edit
-            .add_clip(*track, asset, start * step, len * step, 0, len * step)
-            .map_err(err)?;
         let footage = bound.get(&clip.id).map(|f| {
             let first = (f.source_in_sec * f64::from(fps)).round() as u64;
             (&f.path, first)
         });
+        let first = footage.map_or(0, |(_, first)| first);
+        let source_end = first
+            .checked_add(len)
+            .and_then(|end| end.checked_mul(step))
+            .ok_or("media source interval overflow")?;
+        let id = edit
+            .add_clip(
+                *track,
+                asset,
+                start * step,
+                len * step,
+                first * step,
+                source_end,
+            )
+            .map_err(err)?;
         if audio {
+            // Keep the original in-point on the edit while decoding only
+            // the audible window. The mixer addresses samples within it.
+            if first != 0 {
+                origins.insert(asset, first * step);
+            }
             let samples = len * per_frame;
             let sound = match footage {
                 Some((path, first)) => {
@@ -939,9 +981,14 @@ pub(crate) fn workspace_with_footage(
         }
     }
     let mut ws = MediaWorkspace::new(config, edit, source)?;
-    ws.set_audio(sources, fades, gains)?;
+    ws.install_audio(Audio {
+        sources,
+        origins,
+        fades,
+        gains_db: gains,
+        offline,
+    })?;
     ws.references = references;
-    ws.audio.offline = offline;
     Ok(ws)
 }
 
@@ -956,12 +1003,30 @@ pub(crate) struct LiveMediaSnapshot {
 /// Live Media Studio workspace state held by the app.
 pub(crate) struct LiveMedia {
     ws: MediaWorkspace,
+    // An outstanding transport cannot outlive or retain its source mix.
+    mix_epoch: Arc<()>,
+    // The public seconds field is f32. Keep the exact sample while playing
+    // and across pause, including late frames of long projects.
+    at_sample: Option<(f32, u64)>,
     clips: Vec<crate::studio_shell::MediaClip>,
+    missing: Vec<PathBuf>,
     shown: Option<MediaFrame>,
     export: Option<MediaExportJob>,
 }
 
 impl LiveMedia {
+    fn new(media: &MediaStudioState, ws: MediaWorkspace) -> Result<Self, String> {
+        Ok(Self {
+            missing: ws.references.missing()?,
+            mix_epoch: Arc::new(()),
+            at_sample: None,
+            ws,
+            clips: media.clips.clone(),
+            shown: None,
+            export: None,
+        })
+    }
+
     pub(crate) fn snapshot_state(&self) -> LiveMediaSnapshot {
         LiveMediaSnapshot {
             config: self.ws.config,
@@ -987,12 +1052,7 @@ impl LiveMedia {
         if let Some((comp, start_sec)) = snapshot.title {
             ws.set_title(comp, start_sec)?;
         }
-        Ok(Self {
-            ws,
-            clips: media.clips.clone(),
-            shown: None,
-            export: None,
-        })
+        Self::new(media, ws)
     }
 }
 
@@ -1032,15 +1092,11 @@ impl DesktopStudioApp {
             return Err("Wait for the media export to finish".into());
         }
         let media = &self.workspace.interactive.media;
-        self.media_import.sync(&media.clips);
         let bound = self.media_import.bindings(&media.clips);
         let ws = workspace_with_footage(media, config, &bound, &self.media_import.access, None)?;
-        self.media_workspace = Some(Box::new(LiveMedia {
-            ws,
-            clips: media.clips.clone(),
-            shown: None,
-            export: None,
-        }));
+        let prepared = LiveMedia::new(media, ws)?;
+        self.media_import.sync(&media.clips);
+        self.media_workspace = Some(Box::new(prepared));
         self.mode_status = match self.footage_problem() {
             Some(problem) => format!("{problem}. Media workspace open"),
             None => "Media workspace open".into(),
@@ -1072,6 +1128,7 @@ impl DesktopStudioApp {
     pub fn media_workspace_mut(&mut self) -> Option<&mut MediaWorkspace> {
         self.media_workspace.as_mut().map(|l| {
             l.shown = None;
+            l.mix_epoch = Arc::new(());
             &mut l.ws
         })
     }
@@ -1081,56 +1138,103 @@ impl DesktopStudioApp {
         self.media_footage().into_iter().find_map(|f| f.problem)
     }
 
-    /// Rebuild the open workspace from the clip list and its bindings, keeping
-    /// the format, grade, display transform and title.
-    pub(crate) fn rebuild_media_workspace(&mut self) -> Result<(), String> {
-        let media = &self.workspace.interactive.media;
-        self.media_import.sync(&media.clips);
-        let Some(live) = self.media_workspace.as_mut() else {
+    pub(crate) fn check_media_preview_budget(&self) -> Result<(), String> {
+        let config = if let Some(live) = &self.media_workspace {
+            live.ws.config()
+        } else if self.media_studio_active() {
+            MediaWorkspaceConfig::LIVE
+        } else {
             return Ok(());
         };
-        let bound = self.media_import.bindings(&media.clips);
-        let mut ws = workspace_with_footage(
-            media,
-            live.ws.config(),
-            &bound,
-            &self.media_import.access,
-            None,
-        )?;
-        ws.set_grade(live.ws.grade)?;
-        ws.set_display(live.ws.display.clone())?;
-        if let Some(title) = &live.ws.title {
-            ws.set_title(title.comp.clone(), title.start_sec)?;
+        crate::project_docs::media_ws::validate_live_audio_budget(
+            &self.workspace.interactive.media,
+            config,
+        )
+    }
+
+    /// Prepare against the proposed edit list. Keep the prior frame, grade
+    /// and export untouched until the edit and driver can both commit.
+    pub(crate) fn prepare_media_preview(
+        &self,
+        media: &MediaStudioState,
+        bound: &BTreeMap<u32, Footage>,
+        open: bool,
+    ) -> Result<Option<Box<LiveMedia>>, String> {
+        let access = &self.media_import.access;
+        let preview = if let Some(live) = &self.media_workspace {
+            LiveMedia::restore(media, live.snapshot_state(), bound, access)?
+        } else if open && self.media_studio_active() {
+            let ws =
+                workspace_with_footage(media, MediaWorkspaceConfig::LIVE, bound, access, None)?;
+            LiveMedia::new(media, ws)?
+        } else {
+            // A script may attach sources without opening a foreground editor.
+            return Ok(None);
+        };
+        Ok(Some(Box::new(preview)))
+    }
+
+    pub(crate) fn install_media_preview(&mut self, prepared: Option<Box<LiveMedia>>) {
+        if let Some(mut next) = prepared {
+            next.export = self
+                .media_workspace
+                .as_mut()
+                .and_then(|live| live.export.take());
+            self.media_workspace = Some(next);
+            if let Some(problem) = self.media_preview_problem() {
+                self.mode_status = problem.to_string();
+            }
         }
-        live.ws = ws;
-        live.clips = media.clips.clone();
-        live.shown = None;
+    }
+
+    fn media_preview_problem(&self) -> Option<FootageError> {
+        let live = self.media_workspace.as_ref()?;
+        live.missing
+            .first()
+            .cloned()
+            .map(FootageError::Missing)
+            .or_else(|| live.ws.audio.offline.first().cloned())
+    }
+
+    pub(crate) fn media_source_status(&mut self, status: String) {
+        self.mode_status = match self.media_preview_problem() {
+            Some(problem) => format!("{problem}. {status}"),
+            None => status,
+        };
+    }
+
+    fn rebuild_media_workspace(&mut self) -> Result<(), String> {
+        let media = &self.workspace.interactive.media;
+        let bound = self.media_import.bindings(&media.clips);
+        let preview = self.prepare_media_preview(media, &bound, false)?;
+        self.media_import.sync(&media.clips);
+        self.install_media_preview(preview);
         Ok(())
     }
 
-    /// Composite the frame at the Media playhead, rebuilding the sequence if
-    /// the clip list changed. Unchanged frames are served from the last result.
-    pub fn media_workspace_frame(&mut self) -> Result<&MediaFrame, String> {
+    // Refresh before advancing either stream. Even a still frame or a
+    // previously queued mix must respect revoked access and missing files.
+    fn refresh_media_workspace(&mut self) -> Result<(), String> {
         let live = self
             .media_workspace
             .as_ref()
             .ok_or("No media workspace open")?;
-        live.ws.references.check()?;
-        // Sound that was missing is loaded once its file is back. Even a
-        // presence check reads metadata, including on a cached frame.
-        let mut returned = false;
-        for error in &live.ws.audio.offline {
-            if let FootageError::Missing(path) = error {
-                self.media_import.access.check(path)?;
-                if path.is_file() {
-                    returned = true;
-                    break;
-                }
+        let missing = live.ws.references.missing()?;
+        let changed = missing != live.missing;
+        let recovered = changed && missing.is_empty();
+        if changed || live.clips != self.workspace.interactive.media.clips {
+            self.rebuild_media_workspace()?;
+            if recovered {
+                self.media_source_status("Media sources available".into());
             }
         }
-        if returned || live.clips != self.workspace.interactive.media.clips {
-            self.rebuild_media_workspace()?;
-        }
+        Ok(())
+    }
+
+    /// Composite the playhead frame. Invalidate the decoded picture and mix
+    /// on disappearance and return, even at an unchanged playhead.
+    pub fn media_workspace_frame(&mut self) -> Result<&MediaFrame, String> {
+        self.refresh_media_workspace()?;
         let media = &self.workspace.interactive.media;
         let live = self
             .media_workspace
@@ -1140,7 +1244,17 @@ impl DesktopStudioApp {
         if count == 0 {
             return Err("Media timeline is empty".into());
         }
-        let index = frames_of(media.playhead_sec, live.ws.config().fps).min(count - 1);
+        let config = live.ws.config();
+        let index = match live.at_sample {
+            Some((sec, sample)) if sec == media.playhead_sec => {
+                sample / u64::from(config.sample_rate / config.fps)
+            }
+            _ => {
+                live.at_sample = None;
+                frames_of(media.playhead_sec, config.fps)
+            }
+        }
+        .min(count - 1);
         if live.shown.as_ref().is_none_or(|f| f.index != index) {
             live.shown = Some(live.ws.render_frame(index)?);
         }

@@ -599,8 +599,10 @@ impl DesktopStudioApp {
                 StudioId::DevSelfHost => self.dev_text_event(ev)?,
                 StudioId::Media => {
                     if self.media_timeline_undo()? {
-                        self.mode_status =
-                            format!("timeline undo ({})", self.media_history.depth());
+                        self.media_source_status(format!(
+                            "timeline undo ({})",
+                            self.media_history.depth()
+                        ));
                     }
                 }
                 // CAD, EDA, Sim and Audio undo their own document, never the terrain.
@@ -618,8 +620,10 @@ impl DesktopStudioApp {
                 StudioId::DevSelfHost => self.dev_text_event(ev)?,
                 StudioId::Media => {
                     if self.media_timeline_redo()? {
-                        self.mode_status =
-                            format!("timeline redo ({})", self.media_history.depth());
+                        self.media_source_status(format!(
+                            "timeline redo ({})",
+                            self.media_history.depth()
+                        ));
                     }
                 }
                 _ => {

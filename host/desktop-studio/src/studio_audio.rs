@@ -3,6 +3,107 @@
 //! Preserves `live_link::WinmmAudioOut` unchanged on Windows (and non-Linux fallback targets)
 //! while using `audio_device::backend::Playback` (SDL3 audio backend) on Linux.
 
+/// Progress at the nearest observable output stage. Neither backend reports
+/// a physical speaker timestamp or a hardware underrun counter.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum PlaybackPosition {
+    /// No output clock is available (for example, offline processing).
+    #[default]
+    Unavailable,
+    /// Frames the device callback has actually copied to SDL.
+    Callback(u64),
+    /// Frames estimated from elapsed time and the occupied WinMM queue.
+    Estimated(u64),
+}
+
+impl PlaybackPosition {
+    #[must_use]
+    pub fn frames(self) -> Option<u64> {
+        match self {
+            Self::Unavailable => None,
+            Self::Callback(n) | Self::Estimated(n) => Some(n),
+        }
+    }
+}
+
+/// Application submissions and output progress for one playback stream.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct PlaybackCounters {
+    pub submitted_frames: u64,
+    pub position: PlaybackPosition,
+    /// Short reads at the SDL playback ring, if the backend observes them.
+    pub ring_underflows: Option<u64>,
+}
+
+#[cfg(target_os = "linux")]
+impl PlaybackCounters {
+    pub(crate) fn from_sdl(stream: &audio_device::backend::Playback) -> Self {
+        Self {
+            submitted_frames: stream.frames_submitted(),
+            position: PlaybackPosition::Callback(stream.frames_written()),
+            ring_underflows: Some(stream.underflows()),
+        }
+    }
+
+    pub(crate) fn from_evidence(ev: &audio_device::evidence::PlaybackEvidence) -> Self {
+        Self {
+            submitted_frames: ev.frames_submitted,
+            position: PlaybackPosition::Callback(ev.frames_written),
+            ring_underflows: Some(ev.ring_underflows),
+        }
+    }
+}
+
+// WinmmAudioOut owns four slots. Successful submissions displace older
+// writes. Keep their actual sizes so partial blocks bound the estimate too.
+#[cfg(any(not(target_os = "linux"), test))]
+pub(crate) const WINMM_SLOTS: usize = 4;
+
+#[cfg(any(not(target_os = "linux"), test))]
+#[derive(Default)]
+struct QueueClock {
+    origin: Option<std::time::Instant>,
+    base: u64,
+    recent: [u64; WINMM_SLOTS],
+}
+
+#[cfg(any(not(target_os = "linux"), test))]
+impl QueueClock {
+    fn accepted(&mut self, now: std::time::Instant, rate: u32, before: u64, frames: u64) {
+        if frames == 0 {
+            return;
+        }
+        if self.estimate(now, rate, before) == before {
+            // Time spent idle cannot be charged to a later submission.
+            self.origin = Some(now);
+            self.base = before;
+        }
+        self.recent.rotate_right(1);
+        self.recent[0] = frames;
+    }
+
+    fn estimate(&self, now: std::time::Instant, rate: u32, submitted: u64) -> u64 {
+        let elapsed = self
+            .origin
+            .map_or(0.0, |at| now.duration_since(at).as_secs_f64());
+        let queued = self.recent.iter().sum();
+        self.base
+            .saturating_add((elapsed * f64::from(rate)) as u64)
+            .clamp(submitted.saturating_sub(queued), submitted)
+    }
+
+    fn counters(&self, now: std::time::Instant, rate: u32, submitted: u64) -> PlaybackCounters {
+        PlaybackCounters {
+            submitted_frames: submitted,
+            position: match self.origin {
+                Some(_) => PlaybackPosition::Estimated(self.estimate(now, rate, submitted)),
+                None => PlaybackPosition::Unavailable,
+            },
+            ring_underflows: None,
+        }
+    }
+}
+
 #[cfg(target_os = "linux")]
 mod imp {
     use audio_device::backend::Playback;
@@ -127,12 +228,17 @@ mod imp {
             self.frames_submitted
         }
 
+        #[must_use]
+        pub fn playback_counters(&self) -> super::PlaybackCounters {
+            super::PlaybackCounters::from_sdl(&self.inner)
+        }
+
         pub fn non_zero_samples_submitted(&self) -> u64 {
             self.non_zero_samples_submitted
         }
 
         pub fn is_active(&self) -> bool {
-            true
+            !self.inner.is_device_lost()
         }
 
         pub fn finish(self, timeout: Duration) -> Result<PlaybackEvidence, String> {
@@ -144,10 +250,12 @@ mod imp {
 #[cfg(not(target_os = "linux"))]
 mod imp {
     use live_link::WinmmAudioOut;
+    use std::time::Instant;
 
     pub struct StudioAudioOut {
         inner: WinmmAudioOut,
         non_zero_samples_submitted: u64,
+        clock: super::QueueClock,
     }
 
     impl StudioAudioOut {
@@ -156,6 +264,7 @@ mod imp {
             Ok(Self {
                 inner,
                 non_zero_samples_submitted: 0,
+                clock: super::QueueClock::default(),
             })
         }
 
@@ -168,8 +277,15 @@ mod imp {
         }
 
         pub fn write_pcm16(&mut self, samples: &[i16]) -> bool {
+            let before = self.inner.frames_submitted();
             let ok = self.inner.write_pcm16(samples);
             if ok {
+                self.clock.accepted(
+                    Instant::now(),
+                    self.inner.sample_rate(),
+                    before,
+                    self.inner.frames_submitted().saturating_sub(before),
+                );
                 self.non_zero_samples_submitted +=
                     samples.iter().filter(|&&s| s != 0).count() as u64;
             }
@@ -192,6 +308,12 @@ mod imp {
             self.inner.frames_submitted()
         }
 
+        #[must_use]
+        pub fn playback_counters(&self) -> super::PlaybackCounters {
+            self.clock
+                .counters(Instant::now(), self.sample_rate(), self.frames_submitted())
+        }
+
         pub fn non_zero_samples_submitted(&self) -> u64 {
             self.non_zero_samples_submitted
         }
@@ -206,7 +328,35 @@ pub use imp::StudioAudioOut;
 
 #[cfg(test)]
 mod tests {
-    use super::StudioAudioOut;
+    use super::{PlaybackPosition, QueueClock, StudioAudioOut};
+
+    #[test]
+    fn winmm_estimate_stays_inside_the_real_queue_and_excludes_idle_time() {
+        use std::time::{Duration, Instant};
+        let mut clock = QueueClock::default();
+        let now = Instant::now();
+        let rate = 48_000;
+        assert_eq!(
+            clock.counters(now, rate, 0).position,
+            PlaybackPosition::Unavailable
+        );
+        let mut submitted = 0;
+        for frames in [950, 60, 90, 10, 70] {
+            clock.accepted(now, rate, submitted, frames);
+            submitted += frames;
+        }
+        let progress = clock.counters(now, rate, submitted);
+        assert_eq!(progress.position, PlaybackPosition::Estimated(950));
+        assert_eq!(progress.ring_underflows, None);
+        let later = now + Duration::from_secs(1);
+        assert_eq!(clock.estimate(later, rate, submitted), submitted);
+        clock.accepted(later, rate, submitted, 120);
+        assert_eq!(clock.estimate(later, rate, submitted + 120), submitted);
+        assert_eq!(
+            clock.estimate(later + Duration::from_millis(1), rate, submitted + 120),
+            submitted + 48
+        );
+    }
 
     #[test]
     fn rejects_invalid_sample_rate_and_channels() {
