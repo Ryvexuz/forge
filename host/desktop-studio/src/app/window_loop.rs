@@ -3,20 +3,20 @@
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use foundation::trace;
 use window_input::latency::{Clock, LatencyRecorder, QpcClock};
 
 use crate::modes_ui::resolve_scratch_file;
-use crate::session::LatencyCsvLogger;
+use crate::session::{LatencyCsvLogger, recovery::Recovery};
 use crate::studio_audio::StudioAudioOut;
 use crate::studio_shell::StudioId;
 use crate::viewport::{
     AdaptiveVizMode, STUDIO_ORDER, VIEWPORT_HEIGHT, VIEWPORT_RECT, VIEWPORT_WIDTH,
 };
 use crate::win32_host::{HostEvent, Placement, Win32Window};
-use crate::{DesktopStudioApp, ZOOM_MAX, session, win32_host};
+use crate::{DesktopStudioApp, ZOOM_MAX, win32_host};
 
 mod ingress;
 
@@ -310,10 +310,7 @@ pub fn run_interactive_with_args(
 }
 
 /// Recovery copies follow the current project through New, Open and Save As.
-fn follow_project_recovery(
-    app: &mut DesktopStudioApp,
-    recovery: &mut Option<session::recovery::Recovery>,
-) {
+fn follow_project_recovery(app: &mut DesktopStudioApp, recovery: &mut Option<Recovery>) {
     let current = app.project_path();
     if recovery.as_ref().map(|r| r.project()) == current.as_deref() {
         return;
@@ -323,12 +320,54 @@ fn follow_project_recovery(
     {
         app.mode_status = format!("Recovery failed  /  {message}");
     }
-    *recovery = current.as_deref().map(session::recovery::Recovery::new);
-    if let Some(copy) = recovery.as_ref().and_then(|r| r.previous()) {
+    *recovery = current.as_deref().map(|path| Recovery::watching(path, app));
+    if let Some((copy, older)) = recovery.as_ref().and_then(Recovery::previous_copies) {
         app.mode_status = format!(
             "Recovery available. Open with --session \"{}\"",
             copy.display()
         );
+        if let Some(path) = older {
+            app.mode_status.push_str(&format!(
+                ". Older copy with imported mesh at \"{}\"",
+                path.display()
+            ));
+        }
+        eprintln!("{}", app.mode_status);
+    }
+}
+
+fn step_with_recovery(
+    app: &mut DesktopStudioApp,
+    recovery: &mut Option<Recovery>,
+    input: bool,
+) -> Result<(), String> {
+    // A browser result can install a project after the last window event.
+    follow_project_recovery(app, recovery);
+    let session = app.session_identity.clone();
+    let rendered = app.step_and_render();
+    if session != app.session_identity {
+        follow_project_recovery(app, recovery);
+    }
+    if let Err(error) = rendered {
+        return Err(app.recover_failed_frame(recovery.as_mut(), error));
+    }
+    checkpoint_after_frame(app, recovery.as_mut(), Instant::now(), input);
+    Ok(())
+}
+
+/// Both completion drains and any paint commit must precede the revision
+/// sample. A ready worker still awaiting publication has no durable result.
+fn checkpoint_after_frame(
+    app: &mut DesktopStudioApp,
+    recovery: Option<&mut Recovery>,
+    now: Instant,
+    input: bool,
+) {
+    let Some(recovery) = recovery else { return };
+    match recovery.update_after_frame(app, now, input) {
+        Ok(None) => {}
+        Ok(Some(notice)) => app.mode_status = format!("Recovery warning  /  {notice}"),
+        Err(message) => app.mode_status = format!("Recovery failed  /  {message}"),
     }
 }
 
@@ -339,7 +378,7 @@ fn follow_project_recovery(
 /// and only our own recovery copy is removed.
 pub(crate) fn recovery_after_event(
     app: &mut DesktopStudioApp,
-    recovery: &mut Option<session::recovery::Recovery>,
+    recovery: &mut Option<Recovery>,
     keep_running: bool,
 ) -> Result<(), String> {
     follow_project_recovery(app, recovery);
@@ -379,19 +418,16 @@ impl DesktopStudioApp {
     /// An untitled project, or one whose folder cannot be written, is copied
     /// to the scratch folder, then to the system temp folder. A failing or
     /// panicking copy never hides `error`.
-    pub fn recover_before_fatal(
-        &self,
-        recovery: Option<&mut session::recovery::Recovery>,
-        error: String,
-    ) -> String {
+    pub fn recover_before_fatal(&self, recovery: Option<&mut Recovery>, error: String) -> String {
         const UNTITLED: &str = "studio-untitled.bssession";
-        use session::recovery::Recovery;
-        let checkpoint = |r: &mut Recovery| -> Result<PathBuf, String> {
+        let checkpoint = |r: &mut Recovery| -> Result<(PathBuf, Option<String>), String> {
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 r.checkpoint(self)?;
-                r.path()
+                let path = r
+                    .path()
                     .map(Path::to_path_buf)
-                    .ok_or_else(|| "missing recovery copy".to_string())
+                    .ok_or_else(|| "missing recovery copy".to_string())?;
+                Ok((path, r.omission_warning()))
             }))
             .unwrap_or_else(|_| Err("the recovery writer panicked".into()))
         };
@@ -416,12 +452,30 @@ impl DesktopStudioApp {
             }
         }
         match result {
-            Some(copy) => format!(
-                "{error}. Open the recovery copy with --session \"{}\"",
-                copy.display()
-            ),
+            Some((copy, warning)) => {
+                let mut message = format!(
+                    "{error}. Open the recovery copy with --session \"{}\"",
+                    copy.display()
+                );
+                if let Some(notice) = warning {
+                    message.push_str(". ");
+                    message.push_str(&notice);
+                }
+                message
+            }
             None => format!("{error}. Recovery also failed: {}", failures.join("; ")),
         }
+    }
+
+    fn recover_failed_frame(
+        &mut self,
+        recovery: Option<&mut Recovery>,
+        mut error: String,
+    ) -> String {
+        if let Err(message) = self.flush_pending_paint() {
+            error.push_str(&format!(". Paint commit failed: {message}"));
+        }
+        self.recover_before_fatal(recovery, error)
     }
 }
 
@@ -617,16 +671,8 @@ fn run_window(options: WindowOptions<'_>) -> Result<(), String> {
     }
     // Startup content (the demo dab, CLI imports) is the clean baseline.
     app.mark_startup_baseline();
-    let mut recovery = app
-        .project_path()
-        .map(|p| session::recovery::Recovery::new(&p));
-    if let Some(copy) = recovery.as_ref().and_then(|r| r.previous()) {
-        app.mode_status = format!(
-            "Recovery available. Open with --session \"{}\"",
-            copy.display()
-        );
-        eprintln!("{}", app.mode_status);
-    }
+    let mut recovery = None;
+    follow_project_recovery(&mut app, &mut recovery);
     let mut latency_logger = latency_csv_path
         .map(LatencyCsvLogger::create_trace)
         .transpose()?;
@@ -659,16 +705,8 @@ fn run_window(options: WindowOptions<'_>) -> Result<(), String> {
             );
             return Ok(());
         }
-        if let Some(r) = &mut recovery
-            && let Err(message) = r.update(&app, std::time::Instant::now(), input.received != 0)
-        {
-            app.mode_status = format!("Recovery failed  /  {message}");
-        }
         app.monitor_trail(&window, &mut trail_stream);
-        if let Err(error) = app.step_and_render() {
-            let _ = app.flush_pending_paint();
-            return Err(app.recover_before_fatal(recovery.as_mut(), error));
-        }
+        step_with_recovery(&mut app, &mut recovery, input.received != 0)?;
         if let Some(kind) = app.pie_audio_trigger.take()
             && let Some(ref mut ao) = audio_out
         {
@@ -692,8 +730,7 @@ fn run_window(options: WindowOptions<'_>) -> Result<(), String> {
             last_audio_step = None;
         }
         if let Err(error) = window.present(app.framebuffer()) {
-            let _ = app.flush_pending_paint();
-            return Err(app.recover_before_fatal(recovery.as_mut(), error));
+            return Err(app.recover_failed_frame(recovery.as_mut(), error));
         }
         presented_frames += 1;
         let present_us = window.clock().now_us();
@@ -767,11 +804,125 @@ pub fn synthesize_pie_chime_pcm16(kind: u8, sample_rate: u32) -> Vec<i16> {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
     use window_input::latency::FakeClock;
 
     use super::*;
 
     const INTERVAL_US: u64 = 16_000;
+
+    #[test]
+    fn checkpoint_follows_adoption_and_offers_the_earlier_mesh_after_omission() {
+        use crate::background_actions::MeshFormat;
+
+        let dir = crate::scratch::create_dir(std::env::temp_dir(), "frame-recovery");
+        let project = dir.join("scene.bssession");
+        let mesh = dir.join("part.obj");
+        fs::write(&mesh, "v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n").unwrap();
+        let mut app = DesktopStudioApp::new_cpu_preview();
+        app.save_project_as(&project).unwrap();
+        let original = fs::read(&project).unwrap();
+        let mut recovery = None;
+        let id = app.start_mesh_import(MeshFormat::Obj, &mesh).unwrap();
+        assert!(app.bg_pool.take_job(id).unwrap().wait().succeeded);
+        // Adoption on the first frame, without a prior input batch.
+        step_with_recovery(&mut app, &mut recovery, false).unwrap();
+        let mut writer = recovery.unwrap();
+        let complete = writer.path().unwrap().to_owned();
+        let preserved = fs::read(&complete).unwrap();
+        assert!(
+            crate::StudioSessionData::load_from_path(&complete)
+                .unwrap()
+                .studio_doc("imported_mesh")
+                .is_some()
+        );
+
+        for i in 0..64 {
+            app.set_project_doc(&format!("note{i}"), "first".into())
+                .unwrap();
+        }
+        let due = Instant::now() + Duration::from_secs(3);
+        checkpoint_after_frame(&mut app, Some(&mut writer), due, false);
+        assert!(
+            app.mode_status.contains("part.obj was not saved"),
+            "{}",
+            app.mode_status
+        );
+        assert!(app.mode_status.contains(&complete.display().to_string()));
+        let partial = writer.path().unwrap().to_owned();
+        assert_ne!(partial, complete);
+        app.set_project_doc("note0", "second".into()).unwrap();
+        let failed_save = writer.finish(&app).unwrap_err();
+        assert!(
+            failed_save.contains("part.obj was not saved"),
+            "{failed_save}"
+        );
+        assert_eq!(writer.path().unwrap(), partial);
+        assert_eq!(
+            crate::StudioSessionData::load_from_path(&partial)
+                .unwrap()
+                .studio_doc("note0"),
+            Some("second")
+        );
+        assert_eq!(fs::read(&project).unwrap(), original);
+        assert_eq!(fs::read(&complete).unwrap(), preserved);
+
+        // A fresh process has no knowledge of the previous writer's slots.
+        // Ensure the newer copy remains first even on coarse file systems.
+        fs::File::options()
+            .write(true)
+            .open(&complete)
+            .unwrap()
+            .set_modified(std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000_000))
+            .unwrap();
+        let mut next = DesktopStudioApp::new_cpu_preview();
+        next.load_session_from_path(&project).unwrap();
+        let mut discovered = None;
+        follow_project_recovery(&mut next, &mut discovered);
+        let status = &next.mode_status;
+        assert!(status.contains(&partial.display().to_string()), "{status}");
+        assert!(status.contains(&complete.display().to_string()), "{status}");
+        assert_eq!(
+            discovered.as_ref().unwrap().previous_copies(),
+            Some((partial.clone(), Some(complete.clone())))
+        );
+        discovered.unwrap().retire().unwrap();
+        assert_eq!(fs::read(&complete).unwrap(), preserved);
+        assert!(partial.is_file());
+        writer.retire().unwrap();
+        assert!(!complete.exists() && !partial.exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn fatal_frame_flushes_a_pending_stroke_before_writing_the_rescue_copy() {
+        let dir = crate::scratch::create_dir(std::env::temp_dir(), "fatal-paint");
+        let project = dir.join("paint.bssession");
+        let mut app = DesktopStudioApp::init_preview(true, false);
+        app.select_studio(StudioId::ImageTexture);
+        app.save_project_as(&project).unwrap();
+        let saved = fs::read(&project).unwrap();
+        app.execute_mode_ui_action(crate::modes_ui::ModeUiAction::ImagePaintStart {
+            u: 0.3,
+            v: 0.7,
+        })
+        .unwrap();
+        assert!(app.workspace.interactive.paint.has_pending_commit());
+        let mut recovery = None;
+        let message = step_with_recovery(&mut app, &mut recovery, false).unwrap_err();
+        let writer = recovery.unwrap();
+        let copy = writer.path().unwrap();
+        assert!(message.contains(&copy.display().to_string()), "{message}");
+        assert!(!app.workspace.interactive.paint.has_pending_commit());
+        let mut next = DesktopStudioApp::new_cpu_preview();
+        next.load_session_from_path(copy).unwrap();
+        assert_eq!(
+            next.workspace.interactive.paint.pixels,
+            app.workspace.interactive.paint.pixels
+        );
+        assert_eq!(fs::read(&project).unwrap(), saved);
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     fn pacer_at(start_us: u64) -> (FakeClock, FramePacer) {
         let clock = FakeClock::new(start_us);

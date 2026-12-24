@@ -142,6 +142,9 @@ pub(crate) struct ProjectState {
     /// later tracks replace entries here before saving. The imported mesh is
     /// left out: the app holds it and adds it to each capture.
     docs: RefCell<BTreeMap<String, String>>,
+    /// Changes to retained document text between installations. Recovery can
+    /// observe worker publications without encoding the index on every frame.
+    docs_revision: u64,
     /// Digest of each studio document as last loaded or saved.
     saved_docs: RefCell<BTreeMap<String, Digest>>,
     /// Default-view terrain as last loaded or saved as a level.
@@ -192,6 +195,10 @@ impl DesktopStudioApp {
         self.project.docs.borrow().get(name).cloned()
     }
 
+    pub(crate) fn project_docs_revision(&self) -> u64 {
+        self.project.docs_revision
+    }
+
     /// Stage a studio document (see [`StudioDoc::doc_name`]) for the next
     /// project save. Names and the document count and size limits are
     /// checked here, so a rejected document never reaches a save or a
@@ -199,13 +206,18 @@ impl DesktopStudioApp {
     pub fn set_project_doc(&mut self, name: &str, text: String) -> Result<(), String> {
         let mut docs = self.project.docs.borrow_mut();
         crate::session::check_studio_doc(&docs, name, &text)?;
-        docs.insert(name.to_owned(), text);
+        if docs.get(name) != Some(&text) {
+            docs.insert(name.to_owned(), text);
+            self.project.docs_revision = self.project.docs_revision.wrapping_add(1);
+        }
         Ok(())
     }
 
     /// Drop a studio document from the project. The next save omits it.
     pub fn remove_project_doc(&mut self, name: &str) -> Option<String> {
-        self.project.docs.borrow_mut().remove(name)
+        let removed = self.project.docs.borrow_mut().remove(name)?;
+        self.project.docs_revision = self.project.docs_revision.wrapping_add(1);
+        Some(removed)
     }
 
     /// Open a project file in a fresh Studio state. Unsaved work is refused.
