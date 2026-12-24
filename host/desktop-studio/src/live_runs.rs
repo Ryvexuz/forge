@@ -21,6 +21,7 @@ use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 
+use crate::agent_studio_tools::access::FilePolicy;
 use crate::bridge_jobs::{BridgeJob, BridgeJobContext};
 use crate::geo_real_import::{
     self, GEO_IMPORTED_TERRAIN_DOC_KEY, LAST_IMPORTED_TERRAIN_GRID_URI, LAST_IMPORTED_TERRAIN_URI,
@@ -93,11 +94,15 @@ struct InputFile {
 }
 
 fn input_file(app: &DesktopStudioApp, path: &Path) -> Result<InputFile, String> {
+    file_revision(app.session_files.policy.as_ref(), path)
+}
+
+fn file_revision(policy: Option<&FilePolicy>, path: &Path) -> Result<InputFile, String> {
     #[cfg(unix)]
     use std::os::unix::fs::MetadataExt;
     let failed = |e| format!("cannot check {}: {e}", path.display());
     let path = std::path::absolute(path).map_err(failed)?;
-    if let Some(policy) = &app.session_files.policy {
+    if let Some(policy) = policy {
         policy.check(&path)?;
     }
     let meta = path.metadata().map_err(failed)?;
@@ -113,6 +118,39 @@ fn input_file(app: &DesktopStudioApp, path: &Path) -> Result<InputFile, String> 
         #[cfg(not(unix))]
         created: meta.created().ok(),
     })
+}
+
+/// Pin a user's file choice before handing a read to the pool. In particular
+/// a DEM may be replaced while waiting in the queue or during a long warp.
+pub(crate) struct LiveFile {
+    selected: InputFile,
+    policy: Option<FilePolicy>,
+}
+
+impl LiveFile {
+    pub(crate) fn capture(app: &DesktopStudioApp, path: &Path) -> Result<Self, String> {
+        Ok(Self {
+            selected: input_file(app, path)?,
+            policy: app.session_files.policy.clone(),
+        })
+    }
+
+    pub(crate) fn read<T>(
+        self,
+        load: impl FnOnce(&Path) -> Result<T, String>,
+    ) -> Result<T, String> {
+        let path = &self.selected.path;
+        let check = || {
+            if file_revision(self.policy.as_ref(), path)? != self.selected {
+                return Err(format!("live source changed: {}", path.display()));
+            }
+            Ok(())
+        };
+        check()?;
+        let result = load(path);
+        check()?;
+        result
+    }
 }
 
 #[derive(PartialEq)]
@@ -233,12 +271,13 @@ fn watch_live_inputs(
         }
         "media" => watch_source(app, |app| {
             let clips = &app.workspace.interactive.media.clips;
-            let mut files = Vec::new();
-            for binding in app.media_import.bindings(clips).values() {
+            let bound = app.media_import.bindings(clips);
+            let mut files = Vec::with_capacity(bound.len());
+            for binding in bound.values() {
                 app.media_import.access.check(&binding.path)?;
                 files.push(input_file(app, &binding.path)?);
             }
-            Ok((project_docs::media_ws::dirty_digest(app)?, files))
+            Ok((project_docs::media_ws::delivery_digest(app, &bound)?, files))
         }),
         area => Err(format!("unknown live source {area}")),
     }

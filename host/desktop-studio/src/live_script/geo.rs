@@ -10,7 +10,10 @@ use crate::bridge_jobs::BridgeJobContext;
 use crate::geo_real_import::{self, GEO_IMPORTED_TERRAIN_DOC_KEY, RememberedGeoTerrain};
 use crate::geo_terrain_bridge::{self, GeoTerrainSpec};
 use crate::iw6_script::clean;
-use crate::live_adapters::geo_terrain::{self, DEFAULT_PRESET_GRID_DIM, PresetTerrain};
+use crate::live_adapters::geo_terrain::{
+    self, DEFAULT_PRESET_GRID_DIM, ImportedTerrain, PresetTerrain,
+};
+use crate::live_runs::LiveFile;
 
 enum GeoRunSource {
     File,
@@ -24,44 +27,67 @@ pub(super) fn prepare_geo_terrain(
     dem: Option<&&str>,
 ) -> Result<LiveRun, String> {
     let name = run_name(name)?;
-    let (spec, source) = if let Some(dem) = dem {
-        let mut terrain =
-            geo_terrain::terrain_from_geotiff_path(Path::new(dem)).map_err(|e| e.to_string())?;
-        terrain.asset_name.clone_from(&name);
-        (
-            geo_terrain::geo_terrain_spec!(geo_terrain_bridge, terrain),
-            GeoRunSource::File,
-        )
-    } else if let Some(remembered) = app.remembered_geo_terrain()? {
-        let cached_grid = geo_real_import::last_imported_terrain_grid(&app.workspace.context.doc)?;
-        let mut terrain = geo_real_import::load_terrain_from_remembered(&remembered, cached_grid)?;
-        terrain.asset_name.clone_from(&name);
-        (
-            geo_terrain::geo_terrain_spec!(geo_terrain_bridge, terrain),
-            GeoRunSource::Imported(remembered.name),
-        )
-    } else {
-        let geo = &app.workspace.interactive.geo;
-        let preset_name = geo.preset_name().to_owned();
-        let preset = PresetTerrain {
-            asset_name: name.clone(),
-            preset_name: preset_name.clone(),
-            elevation_scale: f64::from(geo.elevation_scale),
-            seed: geo.seed,
-            ncols: DEFAULT_PRESET_GRID_DIM,
-            nrows: DEFAULT_PRESET_GRID_DIM,
-        };
-        let terrain = geo_terrain::terrain_from_preset(&preset).map_err(|e| e.to_string())?;
-        (
-            geo_terrain::geo_terrain_spec!(geo_terrain_bridge, terrain),
-            GeoRunSource::Preset(preset_name),
-        )
+    if let Some(dem) = dem {
+        let file = LiveFile::capture(app, Path::new(dem))?;
+        return Ok(terrain_run(name, GeoRunSource::File, move || {
+            file.read(|path| {
+                geo_terrain::terrain_from_geotiff_path(path).map_err(|e| e.to_string())
+            })
+        }));
+    }
+    if let Some(mut remembered) = app.remembered_geo_terrain()? {
+        let source = GeoRunSource::Imported(remembered.name.clone());
+        let cached = geo_real_import::last_imported_terrain_grid(&app.workspace.context.doc)?;
+        if remembered.adapter_error.is_some()
+            || cached
+                .as_ref()
+                .is_some_and(|grid| grid.asset_name == remembered.name)
+        {
+            // In-session warps remain available with the original volume offline.
+            let grid = geo_real_import::load_terrain_from_remembered(&remembered, cached)?;
+            return Ok(terrain_run(name, source, move || Ok(grid)));
+        }
+        let file = LiveFile::capture(app, &remembered.dem_path)
+            .map_err(|e| format!("cannot reload imported terrain '{}': {e}", remembered.name))?;
+        return Ok(terrain_run(name, source, move || {
+            file.read(|path| {
+                remembered.dem_path = path.to_owned();
+                geo_real_import::load_terrain_from_remembered(&remembered, None)
+            })
+        }));
+    }
+    let geo = &app.workspace.interactive.geo;
+    let preset = PresetTerrain {
+        asset_name: name.clone(),
+        preset_name: geo.preset_name().to_owned(),
+        elevation_scale: f64::from(geo.elevation_scale),
+        seed: geo.seed,
+        ncols: DEFAULT_PRESET_GRID_DIM,
+        nrows: DEFAULT_PRESET_GRID_DIM,
     };
-    Ok(LiveRun {
+    geo_terrain::validate_preset_terrain(&preset).map_err(|e| e.to_string())?;
+    let source = GeoRunSource::Preset(preset.preset_name.clone());
+    Ok(terrain_run(name, source, move || {
+        geo_terrain::terrain_from_preset(&preset).map_err(|e| e.to_string())
+    }))
+}
+
+fn terrain_run(
+    name: String,
+    source: GeoRunSource,
+    load: impl FnOnce() -> Result<ImportedTerrain, String> + Send + 'static,
+) -> LiveRun {
+    LiveRun {
         area: "geo",
-        name,
-        bridge: Box::new(move |ctx, dir, db| run_geo_terrain(ctx, &spec, &source, dir, db)),
-    })
+        name: name.clone(),
+        bridge: Box::new(move |ctx, dir, db| {
+            ctx.live_step(0.02, "preparing terrain grid")?;
+            let mut terrain = load()?;
+            terrain.asset_name = name;
+            let spec = geo_terrain::geo_terrain_spec!(geo_terrain_bridge, terrain);
+            run_geo_terrain(ctx, &spec, &source, dir, db)
+        }),
+    }
 }
 
 fn run_geo_terrain(
