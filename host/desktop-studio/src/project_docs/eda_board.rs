@@ -21,6 +21,7 @@ use foundation::json::{JsonOptions, JsonValue, parse_json_with_options, to_json_
 use foundation::sha256::sha256;
 
 use crate::DesktopStudioApp;
+use crate::document_undo::DocumentKind;
 use crate::eda_board_doc::EdaBoardDocument;
 use crate::studio_shell::{EdaPad, EdaStudioState};
 
@@ -164,18 +165,28 @@ pub fn prepare(payload: &str) -> Result<PreparedEdaBoard, String> {
 /// Infallibly installs a validated [`PreparedEdaBoard`] into [`DesktopStudioApp`],
 /// restoring both `app.workspace.interactive.eda` and `app.eda_board_doc`.
 pub fn install(app: &mut DesktopStudioApp, prepared: PreparedEdaBoard) {
-    let copper_rev = copper_revision(&prepared.eda);
-    app.workspace.interactive.eda = prepared.eda;
-    app.set_eda_board_doc(prepared.board_doc);
-    app.saved_copper = Some(copper_rev);
-    app.mark_eda_doc_saved();
+    app.saved_copper = Some(copper_revision(&prepared.eda));
+    replace_documents(app, prepared.eda, prepared.board_doc);
 }
 
 /// Resets both interactive EDA state and `app.eda_board_doc` to clean defaults.
 pub fn reset(app: &mut DesktopStudioApp) {
-    app.workspace.interactive.eda = EdaStudioState::default();
-    app.set_eda_board_doc(None);
     app.saved_copper = None;
+    replace_documents(app, EdaStudioState::default(), None);
+}
+
+fn replace_documents(
+    app: &mut DesktopStudioApp,
+    grid: EdaStudioState,
+    board: Option<EdaBoardDocument>,
+) {
+    // Both documents replace the session together. Clearing just the board
+    // would roll back a matching grid draft over the newly loaded grid.
+    app.workspace.interactive.eda = grid;
+    app.eda_board_doc = board;
+    app.eda_authoring.reset_session();
+    let clean = !app.document_is_dirty(DocumentKind::Eda);
+    app.clear_document_history(DocumentKind::Eda, clean);
     app.mark_eda_doc_saved();
 }
 
