@@ -1,6 +1,7 @@
 //! Bounded per-document undo/redo histories for CAD, EDA, Sim, and Audio patterns (`W16-E`).
 //!
-//! Each supported studio owns its own independent undo/redo history and save-point tracker:
+//! CAD presets and open parts have independent histories, as do PCB documents and
+//! the scratch grid. Undo follows the last successfully edited target within the studio.
 //! - **CAD** (`StudioId::Cad`) integrates the CAD kernel's own parametric `CommandHistory` via
 //!   [`crate::cad_workspace::CadWorkspace`] / [`crate::cad_authoring`] while enforcing a bounded
 //!   undo depth and exact save-point / dirty tracking across monotonically increasing kernel
@@ -355,11 +356,16 @@ impl<D> TrackedHistory<D> {
     }
 
     pub fn execute(&mut self, doc: &mut D, cmd: Box<dyn Command<D>>) -> Result<(), UndoError> {
-        let before_pos = self.logical_pos();
-        self.history.execute(doc, cmd)?;
+        self.push_command(doc, cmd)?;
         if let Some(count) = self.open_group_edits.as_mut() {
             *count += 1;
         }
+        Ok(())
+    }
+
+    fn push_command(&mut self, doc: &mut D, cmd: Box<dyn Command<D>>) -> Result<(), UndoError> {
+        let before_pos = self.logical_pos();
+        self.history.execute(doc, cmd)?;
         if matches!(self.save_point, SavePoint::AtPos(saved) if before_pos < saved) {
             // The redo branch containing the save point was discarded.
             self.save_point = SavePoint::None;
@@ -500,14 +506,6 @@ impl EdaEditCommand {
         }
     }
 
-    fn from_staged(edit: EdaEdit, before: EdaDocumentState, after: EdaDocumentState) -> Self {
-        Self {
-            edit,
-            before: Some(before),
-            after: Some(after),
-        }
-    }
-
     pub fn edit(&self) -> &EdaEdit {
         &self.edit
     }
@@ -623,10 +621,7 @@ fn eda_doc_eq(a: &EdaDocumentState, b: &EdaDocumentState) -> bool {
     eda_state_eq(&a.interactive, &b.interactive) && a.board_doc == b.board_doc
 }
 
-fn eda_authored_digest(
-    interactive: &EdaStudioState,
-    board_doc: Option<&EdaBoardDocument>,
-) -> [u8; 32] {
+fn grid_digest(interactive: &EdaStudioState) -> [u8; 32] {
     let mut h = Sha256Hasher::new();
     h.update(&(interactive.width as u64).to_le_bytes());
     h.update(&(interactive.height as u64).to_le_bytes());
@@ -647,6 +642,11 @@ fn eda_authored_digest(
     for &cell in &interactive.bottom_copper {
         h.update(&[u8::from(cell)]);
     }
+    h.finalize()
+}
+
+fn board_digest(board_doc: Option<&EdaBoardDocument>) -> [u8; 32] {
+    let mut h = Sha256Hasher::new();
     match board_doc {
         Some(board) => {
             h.update(&[1]);
@@ -667,10 +667,6 @@ fn eda_authored_digest(
         None => h.update(&[0]),
     }
     h.finalize()
-}
-
-fn eda_doc_authored_digest(doc: &EdaDocumentState) -> [u8; 32] {
-    eda_authored_digest(&doc.interactive, doc.board_doc.as_ref())
 }
 
 // ---------------------------------------------------------------------------
@@ -1541,11 +1537,10 @@ fn cad_doc_content_digest(part: Option<&ActiveCadPart>) -> [u8; 32] {
 }
 
 // ---------------------------------------------------------------------------
-// CAD Studio Panel Document (pre-OCCT / no open ActiveCadPart) + Commands
+// CAD Studio preset panel and commands
 // ---------------------------------------------------------------------------
 
-/// One undoable edit against the CAD Studio panel state ([`CadStudioState`])
-/// when no live parametric [`ActiveCadPart`] is open.
+/// One undoable edit against the preset panel, independent of the open part.
 #[derive(Debug, Clone, PartialEq)]
 pub enum CadPanelEdit {
     CycleSolid,
@@ -1580,14 +1575,6 @@ impl CadPanelEditCommand {
             edit,
             before: None,
             after: None,
-        }
-    }
-
-    fn from_staged(edit: CadPanelEdit, before: CadStudioState, after: CadStudioState) -> Self {
-        Self {
-            edit,
-            before: Some(before),
-            after: Some(after),
         }
     }
 
@@ -1716,6 +1703,7 @@ fn cad_panel_authored_digest(cad: &CadStudioState) -> [u8; 32] {
 struct SyncedHistory<D> {
     tracked: TrackedHistory<D>,
     last_known_digest: [u8; 32],
+    group_start: Option<Box<D>>,
 }
 
 impl<D> SyncedHistory<D> {
@@ -1723,6 +1711,7 @@ impl<D> SyncedHistory<D> {
         Self {
             tracked: TrackedHistory::default_bounded(),
             last_known_digest: initial_digest,
+            group_start: None,
         }
     }
 
@@ -1736,6 +1725,7 @@ impl<D> SyncedHistory<D> {
     fn sync(&mut self, current_digest: [u8; 32]) -> bool {
         if self.last_known_digest != current_digest {
             self.tracked.clear(false);
+            self.group_start = None;
             self.last_known_digest = current_digest;
             true
         } else {
@@ -1787,7 +1777,246 @@ impl<D> SyncedHistory<D> {
 
     fn clear(&mut self, current_digest: [u8; 32], clean: bool) {
         self.tracked.clear(clean);
+        self.group_start = None;
         self.last_known_digest = current_digest;
+    }
+}
+
+// A fully validated replacement needs only the state on the other side
+// of the edit. Undo and redo never rerun a router or validate stale inputs.
+struct Replace<D>(D);
+
+impl<D: 'static> Command<D> for Replace<D> {
+    fn apply(&mut self, doc: &mut D) -> Result<(), String> {
+        std::mem::swap(doc, &mut self.0);
+        Ok(())
+    }
+
+    fn undo(&mut self, doc: &mut D) -> Result<(), String> {
+        self.apply(doc)
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
+
+impl<D: 'static> SyncedHistory<D> {
+    // History::execute discards redo immediately. Keep edits visible during
+    // a group, counting them for mid-group saves, and defer the branch until
+    // commit. Aborting then restores both the document and its old redo tail.
+    fn replace(&mut self, current: &mut D, next: D) -> Result<(), String> {
+        if let Some(count) = &mut self.tracked.open_group_edits {
+            let old = std::mem::replace(current, next);
+            if *count == 0 {
+                self.group_start = Some(Box::new(old));
+            }
+            *count += 1;
+            return Ok(());
+        }
+        self.tracked
+            .execute(current, Box::new(Replace(next)))
+            .map_err(|e| e.to_string())
+    }
+
+    fn step_replacement(&mut self, doc: &mut D, redo: bool) -> Result<(), String> {
+        let changed = if redo {
+            self.tracked.try_redo(doc)
+        } else {
+            self.tracked.try_undo(doc)
+        }
+        .map_err(|e| e.to_string())?;
+        debug_assert!(changed, "a reachable replacement must be present");
+        Ok(())
+    }
+
+    fn commit_replacements(&mut self, current: &mut D) -> Result<(), String> {
+        if let Some(before) = self.group_start.take() {
+            let proposed = std::mem::replace(current, *before);
+            // The group already counted all edits for mid-group save points.
+            self.tracked
+                .push_command(current, Box::new(Replace(proposed)))
+                .map_err(|e| e.to_string())?;
+        }
+        self.tracked.commit_group().map_err(|e| e.to_string())
+    }
+
+    fn abort_replacements(&mut self, current: &mut D) -> Result<(), String> {
+        self.tracked
+            .abort_group(current)
+            .map_err(|e| e.to_string())?;
+        if let Some(before) = self.group_start.take() {
+            *current = *before;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum EdaTarget {
+    Board,
+    #[default]
+    Grid,
+}
+
+impl EdaEdit {
+    fn target(&self) -> EdaTarget {
+        match self {
+            Self::NewBoard { .. }
+            | Self::Board(_)
+            | Self::BoardBatch(_)
+            | Self::ReplaceBoard(_) => EdaTarget::Board,
+            Self::ToggleTrace { .. } | Self::ToggleLayer | Self::ClearTraces => EdaTarget::Grid,
+        }
+    }
+}
+
+// Only an explicit group containing edits to both surfaces gets a link.
+// The two positions are logical history positions *after* the group. If
+// one side branches or expires, its partner cannot be replayed alone.
+#[derive(Debug)]
+struct JoinedEdit {
+    board: Option<u64>,
+    grid: Option<u64>,
+}
+
+impl JoinedEdit {
+    fn positions(&self, target: EdaTarget) -> (Option<u64>, Option<u64>) {
+        match target {
+            EdaTarget::Board => (self.board, self.grid),
+            EdaTarget::Grid => (self.grid, self.board),
+        }
+    }
+}
+
+#[derive(Debug)]
+struct EdaHistories {
+    board: SyncedHistory<Option<EdaBoardDocument>>,
+    grid: SyncedHistory<EdaStudioState>,
+    selected: EdaTarget,
+    pending: Option<EdaTarget>,
+    joined: Vec<JoinedEdit>,
+}
+
+impl Default for EdaHistories {
+    fn default() -> Self {
+        Self {
+            board: SyncedHistory::new(board_digest(None)),
+            grid: SyncedHistory::new(grid_digest(&EdaStudioState::default())),
+            selected: EdaTarget::Grid,
+            pending: None,
+            joined: Vec::new(),
+        }
+    }
+}
+
+impl EdaHistories {
+    fn group_active(&self) -> bool {
+        self.board.tracked.is_group_active() || self.grid.tracked.is_group_active()
+    }
+
+    fn focus(&self) -> EdaTarget {
+        self.pending.unwrap_or(self.selected)
+    }
+
+    // Retain markers only for steps which are still in the bounded stack.
+    fn discard_links(&mut self, target: EdaTarget, floor: u64, cursor: u64) {
+        self.joined.retain_mut(|step| {
+            let side = match target {
+                EdaTarget::Board => &mut step.board,
+                EdaTarget::Grid => &mut step.grid,
+            };
+            if side.is_some_and(|p| p <= floor || p >= cursor) {
+                *side = None;
+            }
+            step.board.is_some() || step.grid.is_some()
+        });
+    }
+
+    fn note_edit(&mut self, target: EdaTarget) {
+        if self.group_active() {
+            self.pending = Some(target);
+            return;
+        }
+        self.selected = target;
+        let (floor, cursor) = match target {
+            EdaTarget::Board => (
+                self.board.tracked.dropped(),
+                self.board.tracked.logical_pos(),
+            ),
+            EdaTarget::Grid => (self.grid.tracked.dropped(), self.grid.tracked.logical_pos()),
+        };
+        self.discard_links(target, floor, cursor);
+    }
+
+    // Count only reachable steps. A mixed transaction must be on top of
+    // both stacks at once before the editor can move it in either direction.
+    fn available(
+        &self,
+        target: EdaTarget,
+        redo: bool,
+        own: DocumentUndoStatus,
+        other: DocumentUndoStatus,
+    ) -> usize {
+        let distance = |status: DocumentUndoStatus, position: u64| {
+            let cursor = status.dropped + status.undo_len as u64;
+            if redo {
+                position.checked_sub(cursor + 1)
+            } else {
+                cursor.checked_sub(position)
+            }
+        };
+        let count = |s: DocumentUndoStatus| if redo { s.redo_len } else { s.undo_len };
+        let mut paired = 0;
+        let mut joined = self.joined.iter();
+        while let Some(step) = if redo {
+            joined.next()
+        } else {
+            joined.next_back()
+        } {
+            let (here, there) = step.positions(target);
+            let Some(n) = here.and_then(|p| distance(own, p)) else {
+                continue;
+            };
+            if n >= count(own) as u64 {
+                break;
+            }
+            if paired >= count(other)
+                || there.and_then(|p| distance(other, p)) != Some(paired as u64)
+            {
+                return n as usize;
+            }
+            paired += 1;
+        }
+        count(own)
+    }
+
+    fn status(&self, board: [u8; 32], grid: [u8; 32]) -> DocumentUndoStatus {
+        let pcb = self.board.status(DocumentKind::Eda, board);
+        let scratch = self.grid.status(DocumentKind::Eda, grid);
+        let target = self.target(board, grid);
+        let (mut own, other) = match target {
+            EdaTarget::Board => (pcb, scratch),
+            EdaTarget::Grid => (scratch, pcb),
+        };
+        own.dirty |= other.dirty;
+        own.redo_len = self.available(target, true, own, other);
+        own.undo_len = self.available(target, false, own, other);
+        own.can_redo &= own.redo_len > 0 && !self.group_active();
+        own.can_undo &= own.undo_len > 0 && !self.group_active();
+        own
+    }
+
+    fn target(&self, board: [u8; 32], grid: [u8; 32]) -> EdaTarget {
+        // A direct script or host API can replace either document outside
+        // the history wrapper. Never undo an older document over that edit.
+        if self.board.is_stale(board) {
+            EdaTarget::Board
+        } else if self.grid.is_stale(grid) {
+            EdaTarget::Grid
+        } else {
+            self.focus()
+        }
     }
 }
 
@@ -1796,7 +2025,10 @@ impl<D> SyncedHistory<D> {
 pub(crate) struct State {
     cad: CadUndoTracker,
     cad_panel: SyncedHistory<CadStudioState>,
-    eda: SyncedHistory<EdaDocumentState>,
+    // A panel edit remains selected across a Studio switch until the
+    // concurrently open part changes or is replaced.
+    panel_for_part: Option<(u64, [u8; 32])>,
+    eda: EdaHistories,
     sim: SyncedHistory<SimStudioState>,
     audio_pattern: SyncedHistory<AudioPatternState>,
     daw_capacity: usize,
@@ -1817,8 +2049,9 @@ impl Default for State {
     fn default() -> Self {
         Self {
             cad: CadUndoTracker::default(),
+            panel_for_part: None,
             cad_panel: SyncedHistory::new(cad_panel_authored_digest(&CadStudioState::default())),
-            eda: SyncedHistory::new(eda_authored_digest(&EdaStudioState::default(), None)),
+            eda: EdaHistories::default(),
             sim: SyncedHistory::new(sim_authored_digest(&SimStudioState::default())),
             audio_pattern: SyncedHistory::new(audio_pattern_authored_digest(
                 &AudioPatternState::default(),
@@ -1915,7 +2148,7 @@ impl DesktopStudioApp {
     pub fn undo_document(&mut self, kind: DocumentKind) -> Result<bool, String> {
         match kind {
             DocumentKind::Cad => self.undo_cad_document(),
-            DocumentKind::Eda => self.undo_eda_document(),
+            DocumentKind::Eda => self.step_eda_history(false),
             DocumentKind::Sim => self.undo_sim_document(),
             DocumentKind::AudioPattern => self.undo_audio_pattern_document(),
             DocumentKind::Daw => self.undo_daw_document(),
@@ -1927,19 +2160,48 @@ impl DesktopStudioApp {
     pub fn redo_document(&mut self, kind: DocumentKind) -> Result<bool, String> {
         match kind {
             DocumentKind::Cad => self.redo_cad_document(),
-            DocumentKind::Eda => self.redo_eda_document(),
+            DocumentKind::Eda => self.step_eda_history(true),
             DocumentKind::Sim => self.redo_sim_document(),
             DocumentKind::AudioPattern => self.redo_audio_pattern_document(),
             DocumentKind::Daw => self.redo_daw_document(),
         }
     }
 
+    fn panel_owner(&self) -> Option<(u64, [u8; 32])> {
+        let part = self.cad_part.as_ref()?;
+        Some((part.revision(), cad_doc_content_digest(Some(part))))
+    }
+
+    fn selected_cad_part(&self) -> Option<&ActiveCadPart> {
+        let part = self.cad_part.as_ref()?;
+        if self.document_undo.cad_panel.tracked.is_group_active()
+            || (self.document_undo.panel_for_part.is_some()
+                && self.document_undo.panel_for_part == self.panel_owner())
+        {
+            return None;
+        }
+        Some(part)
+    }
+
+    pub(crate) fn note_cad_part_change(&mut self, branched_at: Option<usize>) {
+        self.document_undo.panel_for_part = None;
+        let part = self.cad_part.as_ref();
+        match branched_at {
+            Some(cursor) => self.document_undo.cad.note_edit_branched(cursor, part),
+            None => self.document_undo.cad.sync(part),
+        }
+        self.cached_occt_cad_vis_mesh = None;
+    }
+
     fn cad_panel_digest(&self) -> [u8; 32] {
         cad_panel_authored_digest(&self.workspace.interactive.cad)
     }
 
-    fn eda_digest(&self) -> [u8; 32] {
-        eda_authored_digest(&self.workspace.interactive.eda, self.eda_board_doc.as_ref())
+    fn eda_status(&self) -> DocumentUndoStatus {
+        self.document_undo.eda.status(
+            board_digest(self.eda_board_doc.as_ref()),
+            grid_digest(&self.workspace.interactive.eda),
+        )
     }
 
     fn sim_digest(&self) -> [u8; 32] {
@@ -1956,8 +2218,48 @@ impl DesktopStudioApp {
     }
 
     fn sync_eda_history(&mut self) {
-        let digest = self.eda_digest();
-        self.document_undo.eda.sync(digest);
+        let pcb = board_digest(self.eda_board_doc.as_ref());
+        let scratch = grid_digest(&self.workspace.interactive.eda);
+        let history = &mut self.document_undo.eda;
+        let target = history.target(pcb, scratch);
+        let board_changed = history.board.sync(pcb);
+        let grid_changed = history.grid.sync(scratch);
+        if board_changed {
+            history.discard_links(EdaTarget::Board, 0, 0);
+        }
+        if grid_changed {
+            history.discard_links(EdaTarget::Grid, 0, 0);
+        }
+        if board_changed || grid_changed {
+            // An external replacement interrupted an explicit transaction.
+            // Keep that replacement, but roll back the group's untouched
+            // partner so no half-transaction or orphan group can survive.
+            self.cancel_eda_draft();
+            self.document_undo.eda.selected = target;
+        }
+    }
+
+    fn cancel_eda_draft(&mut self) {
+        let history = &mut self.document_undo.eda;
+        if history.board.tracked.is_group_active() {
+            history
+                .board
+                .abort_replacements(&mut self.eda_board_doc)
+                .expect("uncommitted board snapshots");
+            history
+                .board
+                .note_state(board_digest(self.eda_board_doc.as_ref()));
+        }
+        if history.grid.tracked.is_group_active() {
+            history
+                .grid
+                .abort_replacements(&mut self.workspace.interactive.eda)
+                .expect("uncommitted grid snapshots");
+            history
+                .grid
+                .note_state(grid_digest(&self.workspace.interactive.eda));
+        }
+        history.pending = None;
     }
 
     fn sync_sim_history(&mut self) {
@@ -1973,7 +2275,7 @@ impl DesktopStudioApp {
     pub fn can_undo_document(&self, kind: DocumentKind) -> bool {
         match kind {
             DocumentKind::Cad => {
-                if self.cad_part.is_some() {
+                if self.selected_cad_part().is_some() {
                     self.document_undo.cad.can_undo(self.cad_part.as_ref())
                 } else {
                     self.document_undo
@@ -1981,7 +2283,7 @@ impl DesktopStudioApp {
                         .can_undo(self.cad_panel_digest())
                 }
             }
-            DocumentKind::Eda => self.document_undo.eda.can_undo(self.eda_digest()),
+            DocumentKind::Eda => self.eda_status().can_undo,
             DocumentKind::Sim => self.document_undo.sim.can_undo(self.sim_digest()),
             DocumentKind::AudioPattern => self
                 .document_undo
@@ -1994,7 +2296,7 @@ impl DesktopStudioApp {
     pub fn can_redo_document(&self, kind: DocumentKind) -> bool {
         match kind {
             DocumentKind::Cad => {
-                if self.cad_part.is_some() {
+                if self.selected_cad_part().is_some() {
                     self.document_undo.cad.can_redo(self.cad_part.as_ref())
                 } else {
                     self.document_undo
@@ -2002,7 +2304,7 @@ impl DesktopStudioApp {
                         .can_redo(self.cad_panel_digest())
                 }
             }
-            DocumentKind::Eda => self.document_undo.eda.can_redo(self.eda_digest()),
+            DocumentKind::Eda => self.eda_status().can_redo,
             DocumentKind::Sim => self.document_undo.sim.can_redo(self.sim_digest()),
             DocumentKind::AudioPattern => self
                 .document_undo
@@ -2031,7 +2333,7 @@ impl DesktopStudioApp {
                         .cad_panel
                         .is_dirty(self.cad_panel_digest())
             }
-            DocumentKind::Eda => self.document_undo.eda.is_dirty(self.eda_digest()),
+            DocumentKind::Eda => self.eda_status().dirty,
             DocumentKind::Sim => self.document_undo.sim.is_dirty(self.sim_digest()),
             DocumentKind::AudioPattern => self
                 .document_undo
@@ -2051,7 +2353,7 @@ impl DesktopStudioApp {
         match kind {
             DocumentKind::Cad => {
                 let dirty = self.document_is_dirty(DocumentKind::Cad);
-                if let Some(part) = self.cad_part.as_ref() {
+                if let Some(part) = self.selected_cad_part() {
                     DocumentUndoStatus {
                         document: DocumentKind::Cad,
                         can_undo: self.document_undo.cad.can_undo(Some(part)),
@@ -2071,10 +2373,7 @@ impl DesktopStudioApp {
                     status
                 }
             }
-            DocumentKind::Eda => self
-                .document_undo
-                .eda
-                .status(DocumentKind::Eda, self.eda_digest()),
+            DocumentKind::Eda => self.eda_status(),
             DocumentKind::Sim => self
                 .document_undo
                 .sim
@@ -2128,8 +2427,9 @@ impl DesktopStudioApp {
                 self.document_undo.cad_panel.mark_saved(digest);
             }
             DocumentKind::Eda => {
-                let digest = self.eda_digest();
-                self.document_undo.eda.mark_saved(digest);
+                self.sync_eda_history();
+                self.document_undo.eda.board.tracked.mark_saved();
+                self.document_undo.eda.grid.tracked.mark_saved();
             }
             DocumentKind::Sim => {
                 let digest = self.sim_digest();
@@ -2172,10 +2472,23 @@ impl DesktopStudioApp {
                     .clear_history(self.cad_part.as_ref(), clean);
                 let digest = self.cad_panel_digest();
                 self.document_undo.cad_panel.clear(digest, clean);
+                self.document_undo.panel_for_part = None;
             }
             DocumentKind::Eda => {
-                let digest = self.eda_digest();
-                self.document_undo.eda.clear(digest, clean);
+                let history = &mut self.document_undo.eda;
+                history
+                    .board
+                    .clear(board_digest(self.eda_board_doc.as_ref()), clean);
+                history
+                    .grid
+                    .clear(grid_digest(&self.workspace.interactive.eda), clean);
+                history.selected = if self.eda_board_doc.is_some() {
+                    EdaTarget::Board
+                } else {
+                    EdaTarget::Grid
+                };
+                history.pending = None;
+                history.joined.clear();
             }
             DocumentKind::Sim => {
                 let digest = self.sim_digest();
@@ -2233,11 +2546,22 @@ impl DesktopStudioApp {
             }
             DocumentKind::Eda => {
                 self.sync_eda_history();
-                self.document_undo
-                    .eda
+                let history = &mut self.document_undo.eda;
+                if history.group_active() {
+                    return Err(UndoError::GroupActive.to_string());
+                }
+                history
+                    .board
                     .tracked
                     .set_capacity(capacity)
-                    .map_err(|e| e.to_string())
+                    .map_err(|e| e.to_string())?;
+                history
+                    .grid
+                    .tracked
+                    .set_capacity(capacity)
+                    .map_err(|e| e.to_string())?;
+                history.joined.clear();
+                Ok(())
             }
             DocumentKind::Sim => {
                 self.sync_sim_history();
@@ -2278,7 +2602,7 @@ impl DesktopStudioApp {
         self.sync_sim_history();
         self.sync_audio_pattern_history();
         if self.document_undo.cad_panel.tracked.is_group_active()
-            || self.document_undo.eda.tracked.is_group_active()
+            || self.document_undo.eda.group_active()
             || self.document_undo.sim.tracked.is_group_active()
             || self.document_undo.audio_pattern.tracked.is_group_active()
             || self
@@ -2383,26 +2707,10 @@ impl DesktopStudioApp {
     /// and updates the CAD save-point and bounded history tracker.
     pub fn cad_apply_dimension_edit(&mut self, key: &str, value_mm: f64) -> Result<(), String> {
         self.document_undo.cad.sync(self.cad_part.as_ref());
-        let before_cursor = self
-            .cad_part
-            .as_ref()
-            .map_or(0, |part| part.history().cursor());
-        let before_rev = self.cad_part.as_ref().map_or(0, ActiveCadPart::revision);
-
-        self.edit_cad_part_dimension(key, value_mm)?;
-
-        let after_rev = self.cad_part.as_ref().map_or(0, ActiveCadPart::revision);
-        if after_rev != before_rev {
-            self.cached_occt_cad_vis_mesh = None;
-            self.document_undo
-                .cad
-                .note_edit_branched(before_cursor, self.cad_part.as_ref());
-        }
-        Ok(())
+        self.edit_cad_part_dimension(key, value_mm)
     }
 
-    /// Applies a [`CadPanelEdit`] to `workspace.interactive.cad` through CAD's
-    /// bounded [`foundation::undo::History`] when no OCCT part is open.
+    /// Applies a preset edit independently of any open OCCT part.
     pub fn cad_apply_panel_edit(&mut self, edit: CadPanelEdit) -> Result<bool, String> {
         self.sync_cad_panel_history();
         let label = edit.label();
@@ -2410,13 +2718,12 @@ impl DesktopStudioApp {
         if cad_panel_eq(&self.workspace.interactive.cad, &next) {
             return Ok(false);
         }
-        let cmd =
-            CadPanelEditCommand::from_staged(edit, self.workspace.interactive.cad.clone(), next);
         self.document_undo
             .cad_panel
-            .tracked
-            .execute(&mut self.workspace.interactive.cad, Box::new(cmd))
-            .map_err(|e| e.to_string())?;
+            .replace(&mut self.workspace.interactive.cad, next)?;
+        if !self.document_undo.cad_panel.tracked.is_group_active() {
+            self.document_undo.panel_for_part = self.panel_owner();
+        }
         let digest = self.cad_panel_digest();
         self.document_undo.cad_panel.note_state(digest);
         self.cached_occt_cad_vis_mesh = None;
@@ -2435,36 +2742,37 @@ impl DesktopStudioApp {
 
     pub fn cad_commit_panel_undo_group(&mut self) -> Result<(), String> {
         self.sync_cad_panel_history();
+        let changed = self.document_undo.cad_panel.group_start.is_some();
         self.document_undo
             .cad_panel
-            .tracked
-            .commit_group()
-            .map_err(|e| e.to_string())
+            .commit_replacements(&mut self.workspace.interactive.cad)?;
+        if changed {
+            self.document_undo.panel_for_part = self.panel_owner();
+        }
+        Ok(())
     }
 
     pub fn cad_abort_panel_undo_group(&mut self) -> Result<(), String> {
         self.sync_cad_panel_history();
-        let res = self
-            .document_undo
+        let changed = self.document_undo.cad_panel.group_start.is_some();
+        self.document_undo
             .cad_panel
-            .tracked
-            .abort_group(&mut self.workspace.interactive.cad)
-            .map_err(|e| e.to_string());
+            .abort_replacements(&mut self.workspace.interactive.cad)?;
         let digest = self.cad_panel_digest();
         self.document_undo.cad_panel.note_state(digest);
-        self.cached_occt_cad_vis_mesh = None;
-        res
+        if changed {
+            self.cached_occt_cad_vis_mesh = None;
+        }
+        Ok(())
     }
 
     fn undo_cad_document(&mut self) -> Result<bool, String> {
         self.document_undo.cad.sync(self.cad_part.as_ref());
-        if let Some(part) = self.cad_part.as_ref() {
+        if let Some(part) = self.selected_cad_part() {
             if !self.document_undo.cad.can_undo(Some(part)) {
                 return Ok(false);
             }
             self.undo_cad_part()?;
-            self.cached_occt_cad_vis_mesh = None;
-            self.document_undo.cad.sync(self.cad_part.as_ref());
             return Ok(true);
         }
         self.sync_cad_panel_history();
@@ -2489,13 +2797,11 @@ impl DesktopStudioApp {
 
     fn redo_cad_document(&mut self) -> Result<bool, String> {
         self.document_undo.cad.sync(self.cad_part.as_ref());
-        if let Some(part) = self.cad_part.as_ref() {
+        if let Some(part) = self.selected_cad_part() {
             if !self.document_undo.cad.can_redo(Some(part)) {
                 return Ok(false);
             }
             self.redo_cad_part()?;
-            self.cached_occt_cad_vis_mesh = None;
-            self.document_undo.cad.sync(self.cad_part.as_ref());
             return Ok(true);
         }
         self.sync_cad_panel_history();
@@ -2528,32 +2834,82 @@ impl DesktopStudioApp {
     /// for a no-op edit (preserving the redo stack), or `Err` on validation failure
     /// (leaving the document and history untouched).
     pub fn eda_apply_undoable_edit(&mut self, edit: EdaEdit) -> Result<bool, String> {
-        let label = edit.label();
-        let changed = self.with_eda_doc(|synced, doc| -> Result<bool, String> {
-            synced.sync(eda_doc_authored_digest(doc));
-            let next = stage_eda_edit(doc, &edit)?;
-            if eda_doc_eq(doc, &next) {
-                return Ok(false);
-            }
-            let cmd = EdaEditCommand::from_staged(edit, doc.clone(), next);
-            synced
-                .tracked
-                .execute(doc, Box::new(cmd))
-                .map_err(|e| e.to_string())?;
-            synced.note_state(eda_doc_authored_digest(doc));
-            Ok(true)
-        })?;
-        if changed {
-            self.eda_authoring.reset_session();
-            self.mode_status = format!("EDA {label}");
+        let target = edit.target();
+        // Stage only the edited side. In particular, a grid gesture must
+        // never capture an old PCB or its routing reports in the grid stack.
+        let current = match target {
+            EdaTarget::Board => EdaDocumentState {
+                board_doc: self.eda_board_doc.clone(),
+                ..Default::default()
+            },
+            EdaTarget::Grid => EdaDocumentState {
+                interactive: self.workspace.interactive.eda.clone(),
+                board_doc: None,
+            },
+        };
+        let next = stage_eda_edit(&current, &edit)?;
+        if eda_doc_eq(&current, &next) {
+            return Ok(false);
         }
-        Ok(changed)
+        match target {
+            EdaTarget::Board => {
+                self.sync_eda_history();
+                let history = &mut self.document_undo.eda;
+                history
+                    .board
+                    .replace(&mut self.eda_board_doc, next.board_doc)?;
+                history
+                    .board
+                    .note_state(board_digest(self.eda_board_doc.as_ref()));
+                history.note_edit(target);
+                self.eda_authoring.reset_session();
+            }
+            EdaTarget::Grid => self.record_grid_edit(next.interactive)?,
+        }
+        self.mode_status = format!("EDA {}", edit.label());
+        Ok(true)
+    }
+
+    /// Store the successful route as a single replacement, preserving the
+    /// active layer and the report computed for the whole route.
+    pub(crate) fn record_grid_edit(&mut self, next: EdaStudioState) -> Result<(), String> {
+        self.sync_eda_history();
+        let history = &mut self.document_undo.eda;
+        let grid = &mut self.workspace.interactive.eda;
+        history.grid.replace(grid, next)?;
+        history.grid.note_state(grid_digest(grid));
+        history.note_edit(EdaTarget::Grid);
+        Ok(())
+    }
+
+    pub(crate) fn reset_opened_board_history(&mut self) {
+        // Discard the previous board draft first. Even an identical file
+        // must survive cancellation of the group's scratch-grid edits.
+        self.document_undo
+            .eda
+            .board
+            .clear(board_digest(self.eda_board_doc.as_ref()), true);
+        self.sync_eda_history();
+        self.cancel_eda_draft();
+        let history = &mut self.document_undo.eda;
+        history.discard_links(EdaTarget::Board, 0, 0);
+        history.selected = EdaTarget::Board;
     }
 
     pub fn eda_begin_undo_group(&mut self, label: impl Into<String>) -> Result<(), String> {
         self.sync_eda_history();
-        self.document_undo
-            .eda
+        let history = &mut self.document_undo.eda;
+        if history.group_active() {
+            return Err(UndoError::GroupAlreadyActive.to_string());
+        }
+        let label = label.into();
+        history
+            .board
+            .tracked
+            .begin_group(label.clone())
+            .map_err(|e| e.to_string())?;
+        history
+            .grid
             .tracked
             .begin_group(label)
             .map_err(|e| e.to_string())
@@ -2561,72 +2917,93 @@ impl DesktopStudioApp {
 
     pub fn eda_commit_undo_group(&mut self) -> Result<(), String> {
         self.sync_eda_history();
-        self.document_undo
-            .eda
-            .tracked
-            .commit_group()
-            .map_err(|e| e.to_string())
-    }
-
-    pub fn eda_abort_undo_group(&mut self) -> Result<(), String> {
-        self.with_eda_doc(|synced, doc| {
-            synced.sync(eda_doc_authored_digest(doc));
-            let res = synced.tracked.abort_group(doc).map_err(|e| e.to_string());
-            synced.note_state(eda_doc_authored_digest(doc));
-            res
-        })?;
-        self.eda_authoring.reset_session();
+        let history = &mut self.document_undo.eda;
+        let board = history.board.group_start.is_some();
+        let grid = history.grid.group_start.is_some();
+        history.board.commit_replacements(&mut self.eda_board_doc)?;
+        history
+            .grid
+            .commit_replacements(&mut self.workspace.interactive.eda)?;
+        if board {
+            history.note_edit(EdaTarget::Board);
+        }
+        if grid {
+            history.note_edit(EdaTarget::Grid);
+        }
+        if board && grid {
+            history.joined.push(JoinedEdit {
+                board: Some(history.board.tracked.logical_pos()),
+                grid: Some(history.grid.tracked.logical_pos()),
+            });
+        }
+        if let Some(target) = history.pending.take() {
+            history.selected = target;
+        }
         Ok(())
     }
 
-    fn undo_eda_document(&mut self) -> Result<bool, String> {
-        let changed = self.with_eda_doc(|synced, doc| {
-            synced.sync(eda_doc_authored_digest(doc));
-            let res = synced.tracked.try_undo(doc).map_err(|e| e.to_string());
-            synced.note_state(eda_doc_authored_digest(doc));
-            res
-        })?;
-        if changed {
-            self.eda_authoring.reset_session();
-            self.mode_status = format!(
-                "EDA undo (undo={} redo={})",
-                self.document_undo.eda.tracked.undo_len(),
-                self.document_undo.eda.tracked.redo_len()
-            );
+    pub fn eda_abort_undo_group(&mut self) -> Result<(), String> {
+        self.sync_eda_history();
+        let history = &mut self.document_undo.eda;
+        if !history.group_active() {
+            return Err(UndoError::NoActiveGroup.to_string());
         }
-        Ok(changed)
+        let edited_board = history.board.group_start.is_some();
+        self.cancel_eda_draft();
+        if edited_board {
+            self.eda_authoring.reset_session();
+        }
+        Ok(())
     }
 
-    fn redo_eda_document(&mut self) -> Result<bool, String> {
-        let changed = self.with_eda_doc(|synced, doc| {
-            synced.sync(eda_doc_authored_digest(doc));
-            let res = synced.tracked.try_redo(doc).map_err(|e| e.to_string());
-            synced.note_state(eda_doc_authored_digest(doc));
-            res
-        })?;
-        if changed {
-            self.eda_authoring.reset_session();
-            self.mode_status = format!(
-                "EDA redo (undo={} redo={})",
-                self.document_undo.eda.tracked.undo_len(),
-                self.document_undo.eda.tracked.redo_len()
-            );
+    fn step_eda_history(&mut self, redo: bool) -> Result<bool, String> {
+        self.sync_eda_history();
+        let history = &mut self.document_undo.eda;
+        if history.group_active() {
+            return Err(UndoError::GroupActive.to_string());
         }
-        Ok(changed)
-    }
-
-    fn with_eda_doc<R>(
-        &mut self,
-        f: impl FnOnce(&mut SyncedHistory<EdaDocumentState>, &mut EdaDocumentState) -> R,
-    ) -> R {
-        let mut doc = EdaDocumentState {
-            interactive: std::mem::take(&mut self.workspace.interactive.eda),
-            board_doc: self.eda_board_doc.take(),
+        let target = history.selected;
+        let status = history.status(
+            history.board.last_known_digest,
+            history.grid.last_known_digest,
+        );
+        let available = if redo {
+            status.can_redo
+        } else {
+            status.can_undo
         };
-        let result = f(&mut self.document_undo.eda, &mut doc);
-        self.workspace.interactive.eda = doc.interactive;
-        self.eda_board_doc = doc.board_doc;
-        result
+        if !available {
+            return Ok(false);
+        }
+        let step = match target {
+            EdaTarget::Board => history.board.tracked.logical_pos(),
+            EdaTarget::Grid => history.grid.tracked.logical_pos(),
+        } + u64::from(redo);
+        let joined = history
+            .joined
+            .iter()
+            .any(|group| group.positions(target).0 == Some(step));
+        if joined || target == EdaTarget::Board {
+            let board = &mut self.eda_board_doc;
+            history.board.step_replacement(board, redo)?;
+            history.board.note_state(board_digest(board.as_ref()));
+            self.eda_authoring.reset_session();
+        }
+        if joined || target == EdaTarget::Grid {
+            let grid = &mut self.workspace.interactive.eda;
+            history.grid.step_replacement(grid, redo)?;
+            history.grid.note_state(grid_digest(grid));
+        }
+        let status = history.status(
+            history.board.last_known_digest,
+            history.grid.last_known_digest,
+        );
+        let action = if redo { "redo" } else { "undo" };
+        self.mode_status = format!(
+            "EDA {action} (undo={} redo={})",
+            status.undo_len, status.redo_len
+        );
+        Ok(true)
     }
 
     // -----------------------------------------------------------------------

@@ -64,20 +64,35 @@ impl DesktopStudioApp {
     ) -> Result<T, String> {
         let grid = self.workspace.interactive.eda.clone();
         let board = self.eda_board_doc.clone();
-        let reply = run(self)?;
-        let status = self.mode_status.clone();
-
-        let revision = |doc: &Option<EdaBoardDocument>| {
-            doc.as_ref()
-                .map(EdaBoardDocument::revision_sha256)
-                .transpose()
+        // A direct command can change the active layer before routing or
+        // reporting fails. Restore the originals on any failure before the
+        // accepted edit reaches history, including revision validation.
+        let checked = run(self).and_then(|reply| {
+            let revision = |doc: &Option<EdaBoardDocument>| {
+                doc.as_ref()
+                    .map(EdaBoardDocument::revision_sha256)
+                    .transpose()
+            };
+            let board_changed =
+                board != self.eda_board_doc && revision(&board)? != revision(&self.eda_board_doc)?;
+            Ok((reply, board_changed))
+        });
+        let (reply, board_changed) = match checked {
+            Ok(result) => result,
+            Err(error) => {
+                self.eda_board_doc = board;
+                self.workspace.interactive.eda = grid;
+                return Err(error);
+            }
         };
-        // A check of the board stores its report but edits nothing.
-        if revision(&board)? != revision(&self.eda_board_doc)? {
+        let status = self.mode_status.clone();
+        // Each command targets one surface. A DRC check updates only a
+        // report and must leave the history selection unchanged.
+        if board_changed {
             let edited = std::mem::replace(&mut self.eda_board_doc, board);
             self.eda_apply_undoable_edit(EdaEdit::replace_board(edited))?;
         }
-        let edited = &self.workspace.interactive.eda;
+        let edited: &EdaStudioState = &self.workspace.interactive.eda;
         if (
             edited.active_layer,
             &edited.top_copper,
@@ -85,48 +100,10 @@ impl DesktopStudioApp {
         ) != (grid.active_layer, &grid.top_copper, &grid.bottom_copper)
         {
             let edited = std::mem::replace(&mut self.workspace.interactive.eda, grid);
-            self.eda_begin_undo_group("EDA route")?;
-            if let Err(error) = self.replay_grid_edits(&edited) {
-                self.eda_abort_undo_group()?;
-                return Err(error);
-            }
-            self.eda_commit_undo_group()?;
+            self.record_grid_edit(edited)?;
         }
         self.mode_status = status;
         Ok(reply)
-    }
-
-    /// Turns the grid board into `target` with undoable edits.
-    fn replay_grid_edits(&mut self, target: &EdaStudioState) -> Result<(), String> {
-        let first = self.workspace.interactive.eda.active_layer;
-        for layer in [first, u8::from(first == 0)] {
-            let eda = &self.workspace.interactive.eda;
-            let (now, wanted) = if layer == 0 {
-                (&eda.top_copper, &target.top_copper)
-            } else {
-                (&eda.bottom_copper, &target.bottom_copper)
-            };
-            let width = eda.width;
-            let cells: Vec<usize> = (0..now.len()).filter(|&i| now[i] != wanted[i]).collect();
-            if cells.is_empty() {
-                continue;
-            }
-            self.show_grid_layer(layer)?;
-            for cell in cells {
-                self.eda_apply_undoable_edit(EdaEdit::ToggleTrace {
-                    gx: cell % width,
-                    gy: cell / width,
-                })?;
-            }
-        }
-        self.show_grid_layer(target.active_layer)
-    }
-
-    fn show_grid_layer(&mut self, layer: u8) -> Result<(), String> {
-        if self.workspace.interactive.eda.active_layer != layer {
-            self.eda_apply_undoable_edit(EdaEdit::ToggleLayer)?;
-        }
-        Ok(())
     }
 
     pub(super) fn cad_part_action(&mut self, action: CadPartAction) -> Result<(), String> {

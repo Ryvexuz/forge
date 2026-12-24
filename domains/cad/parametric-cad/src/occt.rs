@@ -592,6 +592,14 @@ impl OcctPartSession {
     }
 
     pub fn apply_command(&mut self, cmd: Command) -> Result<(), ParametricError> {
+        self.apply_command_checked(cmd, |_| Ok(()))
+    }
+
+    fn apply_command_checked(
+        &mut self,
+        cmd: Command,
+        check: impl FnOnce(&OcctPartEval) -> Result<(), ParametricError>,
+    ) -> Result<(), ParametricError> {
         let cand_rev = self.next_revision()?;
         let mut cand_doc = self.document.clone();
         let mut cand_hist = self.history.clone();
@@ -608,7 +616,7 @@ impl OcctPartSession {
                 }
             };
 
-        self.stage_and_commit(cand_doc, cand_hist, cand_rev, &touched, &[])
+        self.stage_and_commit(cand_doc, cand_hist, cand_rev, &touched, &[], check)
     }
 
     pub fn edit_dimension(
@@ -616,6 +624,19 @@ impl OcctPartSession {
         feature_id: FeatureId,
         dim_name: &str,
         new_value_mm: f64,
+    ) -> Result<(), ParametricError> {
+        self.edit_dimension_checked(feature_id, dim_name, new_value_mm, |_| Ok(()))
+    }
+
+    /// Runs an additional geometry check on the regenerated candidate before
+    /// adopting the dimension, its history branch or any evaluation caches.
+    /// A rejection preserves the live shape and any available redo steps.
+    pub fn edit_dimension_checked(
+        &mut self,
+        feature_id: FeatureId,
+        dim_name: &str,
+        new_value_mm: f64,
+        check: impl FnOnce(&OcctPartEval) -> Result<(), ParametricError>,
     ) -> Result<(), ParametricError> {
         let cand_rev = self.next_revision()?;
         let old_value_mm = match get_dimension_value(&self.document, feature_id, dim_name) {
@@ -625,12 +646,15 @@ impl OcctPartSession {
                 return Err(err);
             }
         };
-        self.apply_command(Command::EditDimension {
-            feature_id,
-            dim_name: dim_name.to_string(),
-            old_value_mm,
-            new_value_mm,
-        })
+        self.apply_command_checked(
+            Command::EditDimension {
+                feature_id,
+                dim_name: dim_name.to_string(),
+                old_value_mm,
+                new_value_mm,
+            },
+            check,
+        )
     }
 
     pub fn edit_feature_param(
@@ -672,7 +696,7 @@ impl OcctPartSession {
             }
         };
 
-        self.stage_and_commit(cand_doc, cand_hist, cand_rev, &dirty, &removed)
+        self.stage_and_commit(cand_doc, cand_hist, cand_rev, &dirty, &removed, |_| Ok(()))
     }
 
     pub fn redo(&mut self) -> Result<(), ParametricError> {
@@ -692,7 +716,7 @@ impl OcctPartSession {
             }
         };
 
-        self.stage_and_commit(cand_doc, cand_hist, cand_rev, &touched, &[])
+        self.stage_and_commit(cand_doc, cand_hist, cand_rev, &touched, &[], |_| Ok(()))
     }
 
     pub fn regenerate_all(&mut self) -> Result<(), ParametricError> {
@@ -700,7 +724,7 @@ impl OcctPartSession {
         let all_ids: Vec<FeatureId> = self.document.features.iter().map(|f| f.id).collect();
         let cand_doc = self.document.clone();
         let cand_hist = self.history.clone();
-        self.stage_and_commit(cand_doc, cand_hist, cand_rev, &all_ids, &[])
+        self.stage_and_commit(cand_doc, cand_hist, cand_rev, &all_ids, &[], |_| Ok(()))
     }
 
     fn stage_and_commit(
@@ -710,6 +734,7 @@ impl OcctPartSession {
         cand_rev: u64,
         root_dirty: &[FeatureId],
         removed: &[FeatureId],
+        check: impl FnOnce(&OcctPartEval) -> Result<(), ParametricError>,
     ) -> Result<(), ParametricError> {
         if let Err(err) = cand_doc
             .validate(&self.config)
@@ -772,6 +797,11 @@ impl OcctPartSession {
 
         cand_doc.revision = cand_rev;
         if let Err(err) = encode_document(&cand_doc, &cand_hist, &self.config) {
+            self.record_failure(cand_rev, None, &err);
+            return Err(err);
+        }
+
+        if let Err(err) = check(&cand_eval) {
             self.record_failure(cand_rev, None, &err);
             return Err(err);
         }
