@@ -65,11 +65,11 @@ fn check_plate(backend: BrepBackend, engine: Engine) {
     let mut lo = [f64::INFINITY; 3];
     let mut hi = [f64::NEG_INFINITY; 3];
     let mut six_volume = 0.0;
-    for triangle in stl[84..].chunks_exact(50) {
+    for triangle in stl[84..].as_chunks::<50>().0 {
         let mut points = [[0.0; 3]; 3];
-        for (point, xyz) in points.iter_mut().zip(triangle[12..48].chunks_exact(12)) {
-            for (k, bytes) in xyz.chunks_exact(4).enumerate() {
-                let value = f32::from_le_bytes(bytes.try_into().unwrap()) as f64;
+        for (point, xyz) in points.iter_mut().zip(triangle[12..48].as_chunks::<12>().0) {
+            for (k, bytes) in xyz.as_chunks::<4>().0.iter().enumerate() {
+                let value = f32::from_le_bytes(*bytes) as f64;
                 assert!(value.is_finite());
                 point[k] = value;
                 lo[k] = lo[k].min(value);
