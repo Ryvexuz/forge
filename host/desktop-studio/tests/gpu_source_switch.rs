@@ -89,6 +89,8 @@ fn cpu_preview_shows_instance_color_after_hero_and_restores_terrain() {
     let mut app = setup(App::new_cpu_preview());
     let level = app.export_playable_level("restore");
     let terrain = frame(&mut app);
+    let normals = app.mutable_grid.mesh.normals.clone();
+    let colors = app.mutable_grid.mesh.colors.clone();
     app.load_hero_mesh_to_visbuffer().unwrap();
     assert!(frame(&mut app) != red);
     app.load_instanced_scene_to_visbuffer(subject(RED));
@@ -96,7 +98,28 @@ fn cpu_preview_shows_instance_color_after_hero_and_restores_terrain() {
     check_cut(&app);
     app.apply_playable_level(&level).unwrap();
     assert!(app.active_instanced_scene.is_none());
+    assert!(app.mutable_grid.mesh.normals == normals);
+    assert!(app.mutable_grid.mesh.colors == colors);
     assert!(frame(&mut app) == terrain);
+}
+
+#[test]
+fn cpu_instance_debug_shading_uses_the_selected_sun_direction() {
+    let mut app = setup(App::new_cpu_preview());
+    app.load_instanced_scene_to_visbuffer(subject(RED));
+    // Cluster IDs are shaded with the direct sun alone. A change in terrain
+    // bounce cannot disguise a stale light direction in this view.
+    app.adaptive_viz = AdaptiveVizMode::ClusterIds;
+    let morning = frame(&mut app);
+    check_cut(&app);
+    app.cycle_sun_angle();
+    let noon = frame(&mut app);
+    check_cut(&app);
+    assert!(noon != morning);
+    for _ in 0..3 {
+        app.cycle_sun_angle();
+    }
+    assert!(frame(&mut app) == morning);
 }
 
 #[test]
@@ -179,6 +202,33 @@ fn debug_colors_identify_instances_for_both_cluster_and_voxel_cuts() {
 fn lose_upload(app: &mut App) {
     let ctx = app.gpu_vis.as_ref().unwrap().context().clone();
     app.gpu_vis = Some(GpuVisBufferRenderer::with_context(ctx).unwrap());
+}
+
+#[test]
+fn relighting_retires_gpu_pixels_and_preserves_the_visible_instance_cut() {
+    let mut app = setup(App::new());
+    app.load_instanced_scene_to_visbuffer(subject(BLUE));
+    let alpine = frame(&mut app);
+    assert!(app.last_gpu_cut_stats.is_some());
+    check_cut(&app);
+    app.cycle_biome();
+    assert!(app.last_gpu_cut_stats.is_none());
+    check_cut(&app);
+    let forest = frame(&mut app);
+    assert!(forest != alpine);
+    assert!(app.last_gpu_cut_stats.is_some());
+    app.cycle_sun_angle();
+    assert!(app.last_gpu_cut_stats.is_none());
+    check_cut(&app);
+    lose_upload(&mut app);
+    let fallback = frame(&mut app);
+    assert!(app.preview_warning.as_deref().unwrap().contains("CPU"));
+    let mut expected = setup(App::new_cpu_preview());
+    expected.cycle_sun_angle();
+    expected.cycle_biome();
+    expected.load_instanced_scene_to_visbuffer(subject(BLUE));
+    assert!(fallback == frame(&mut expected));
+    check_cut(&app);
 }
 
 #[test]

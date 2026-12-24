@@ -849,6 +849,15 @@ mod tests {
 
     #[test]
     fn copied_instances_render_the_snapshot_even_after_a_source_change() {
+        check_instance_snapshot(false);
+    }
+
+    #[test]
+    fn copied_instances_keep_the_selected_biome_and_sun() {
+        check_instance_snapshot(true);
+    }
+
+    fn check_instance_snapshot(relight: bool) {
         use adaptive_geom::{ClusterDag, DagScene, SourceMesh};
 
         let mut app = DesktopStudioApp::new_cpu_preview();
@@ -861,6 +870,10 @@ mod tests {
             .add_instance_trs(3, slot, [4., 1., 5.], 0.6, 1.5, [0., 1., 0.])
             .unwrap();
         app.load_instanced_scene_to_visbuffer(instances);
+        if relight {
+            app.cycle_biome();
+            app.cycle_sun_angle();
+        }
         let clock = ExportClock::new(1, DEFAULT_RATE).unwrap();
         let mut expected = Vec::new();
         app.write_media_frames(&mut expected, clock).unwrap();
@@ -872,6 +885,8 @@ mod tests {
 
         let mut worker = DesktopStudioApp::new_cpu_preview();
         snapshot(&mut worker);
+        assert_eq!(worker.sun_angle_idx, usize::from(relight));
+        assert_eq!(worker.active_biome, app.active_biome);
         let scene = worker.active_instanced_scene.as_ref().unwrap();
         assert_eq!(scene.instances[0].color_tint, [0., 1., 0.]);
         let mut frames = Vec::new();
