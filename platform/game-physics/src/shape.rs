@@ -2,7 +2,8 @@
 
 use crate::types::{BodySpec, BodyType, Error, Shape};
 use foundation::vec::Vec3;
-use rapier3d::parry::shape::{SharedShape, TriMeshFlags};
+use rapier3d::parry::shape::{HeightFieldFlags, SharedShape, TriMeshFlags};
+use rapier3d::parry::utils::Array2;
 use rapier3d::prelude::{Pose, Rotation, Vector};
 
 pub(crate) fn vector(v: Vec3) -> Vector {
@@ -95,13 +96,44 @@ pub(crate) fn build(shape: &Shape, scale: Vec3, hollow: bool) -> Result<SharedSh
                 SharedShape::convex_hull(&vertices).ok_or(Error::Invalid("convex hull"))?
             }
         }
+        Shape::Heightfield {
+            heights,
+            columns,
+            size,
+        } => {
+            let columns = *columns;
+            let rows = heights.len().checked_div(columns).unwrap_or(0);
+            if !hollow || rows < 2 || columns < 2 || rows * columns != heights.len() {
+                return Err(Error::Invalid("heightfield"));
+            }
+            if heights.iter().any(|h| !h.is_finite()) {
+                return Err(Error::Invalid("heightfield"));
+            }
+            // Rapier stores the grid column by column.
+            let data = (0..columns)
+                .flat_map(|c| (0..rows).map(move |r| heights[r * columns + c]))
+                .collect();
+            let scale = Vector::new(
+                positive(size.x * s.x)?,
+                positive(size.y * s.y)?,
+                positive(size.z * s.z)?,
+            );
+            SharedShape::heightfield_with_flags(
+                Array2::new(rows, columns, data),
+                scale,
+                HeightFieldFlags::FIX_INTERNAL_EDGES,
+            )
+        }
         Shape::Compound(parts) => {
             if parts.is_empty() {
                 return Err(Error::Invalid("compound"));
             }
             let mut built = Vec::with_capacity(parts.len());
             for (position, turn, part) in parts {
-                if matches!(part, Shape::Compound(_) | Shape::TriMesh { .. }) {
+                if matches!(
+                    part,
+                    Shape::Compound(_) | Shape::TriMesh { .. } | Shape::Heightfield { .. }
+                ) {
                     return Err(Error::Invalid("compound part"));
                 }
                 let place = Vec3::new(

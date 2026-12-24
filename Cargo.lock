@@ -908,6 +908,7 @@ version = "0.1.0"
 dependencies = [
  "foundation",
  "rapier3d",
+ "rayon",
 ]
 
 [[package]]

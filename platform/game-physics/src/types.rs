@@ -78,6 +78,15 @@ pub enum Shape {
         vertices: Vec<Vec3>,
         indices: Vec<[u32; 3]>,
     },
+    /// Ground given by heights on a regular grid, centred on the body. Static
+    /// bodies only.
+    Heightfield {
+        /// `columns` values along x for each of the rows along z.
+        heights: Vec<f32>,
+        columns: usize,
+        /// Extent along x, factor on the heights, extent along z.
+        size: Vec3,
+    },
     /// Several shapes rigidly joined, each placed in the body's space.
     Compound(Vec<(Vec3, Quat, Shape)>),
 }
@@ -115,6 +124,8 @@ pub struct BodySpec {
     pub can_sleep: bool,
     /// Sweep the body each step so it cannot pass through thin geometry.
     pub continuous: bool,
+    /// World axes (x, y, z) a dynamic body may not turn about.
+    pub locked_rotation: [bool; 3],
     pub gravity_scale: f32,
     pub linear_damping: f32,
     pub angular_damping: f32,
@@ -134,6 +145,7 @@ impl BodySpec {
             angular_velocity: Vec3::ZERO,
             can_sleep: true,
             continuous: false,
+            locked_rotation: [false; 3],
             gravity_scale: 1.0,
             linear_damping: 0.0,
             angular_damping: 0.0,

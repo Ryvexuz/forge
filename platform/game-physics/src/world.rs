@@ -11,6 +11,7 @@ use crate::vehicle::Vehicle;
 use foundation::quat::Quat;
 use foundation::transform::Transform;
 use foundation::vec::Vec3;
+use rapier3d::parry::shape::SharedShape;
 use rapier3d::prelude::*;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::mpsc;
@@ -29,10 +30,24 @@ pub(crate) struct Entity {
     pub(crate) collider: ColliderHandle,
     pub(crate) kind: Kind,
     scale: Vec3,
+    /// The shape and offset as given, for scaling again. Characters keep
+    /// their own.
+    source: Option<(crate::types::Shape, Vec3)>,
     /// Where a kinematic body was told to be by the end of the next step.
     target: Option<Pose>,
     /// The velocity a kinematic body was given, which carries it every step.
     drive: Option<Vec3>,
+}
+
+/// A turn rate without its parts about locked axes, which Rapier would keep
+/// turning.
+fn unlocked(spin: Vec3, locked: [bool; 3]) -> Vector {
+    let kept = |locked: bool, value: f32| if locked { 0.0 } else { value };
+    Vector::new(
+        kept(locked[0], spin.x),
+        kept(locked[1], spin.y),
+        kept(locked[2], spin.z),
+    )
 }
 
 /// A simulated world.
@@ -48,10 +63,12 @@ pub struct World {
     pub(crate) next_joint: u64,
     /// Pairs now in contact, keyed as their events report them, with whether
     /// the first is a sensor.
-    touching: BTreeMap<(Id, Id), bool>,
+    pub(crate) touching: BTreeMap<(Id, Id), bool>,
+    /// Pairs of a resized entity, waiting to be found again.
+    recheck: BTreeMap<(Id, Id), bool>,
     /// End events caused by removals, delivered by the next step.
     removed: Vec<ContactEvent>,
-    events: Vec<ContactEvent>,
+    pub(crate) events: Vec<ContactEvent>,
 }
 
 impl World {
@@ -81,6 +98,7 @@ impl World {
             joints: BTreeMap::new(),
             next_joint: 0,
             touching: BTreeMap::new(),
+            recheck: BTreeMap::new(),
             removed: Vec::new(),
             events: Vec::new(),
         })
@@ -119,7 +137,7 @@ impl World {
                 Kind::Dynamic,
                 RigidBodyBuilder::dynamic()
                     .linvel(vector(spec.velocity))
-                    .angvel(vector(spec.angular_velocity)),
+                    .angvel(unlocked(spec.angular_velocity, spec.locked_rotation)),
             ),
         };
         body = body
@@ -129,6 +147,8 @@ impl World {
             .gravity_scale(spec.gravity_scale)
             .linear_damping(spec.linear_damping)
             .angular_damping(spec.angular_damping);
+        let [x, y, z] = spec.locked_rotation;
+        body = body.enabled_rotations(!x, !y, !z);
         let mut collider = ColliderBuilder::new(geometry)
             .translation(vector(shape::offset(spec)))
             .friction(spec.friction)
@@ -137,6 +157,8 @@ impl World {
             collider = collider.mass(mass);
         }
         self.insert(id, kind, spec.layer, spec.transform.scale, body, collider);
+        self.entities.get_mut(&id).ok_or(Error::Unknown(id))?.source =
+            Some((spec.shape.clone(), spec.offset));
         if kind == Kind::Kinematic && spec.velocity != Vec3::ZERO {
             self.entities.get_mut(&id).ok_or(Error::Unknown(id))?.drive = Some(spec.velocity);
         }
@@ -171,6 +193,7 @@ impl World {
                 collider,
                 kind,
                 scale,
+                source: None,
                 target: None,
                 drive: None,
             },
@@ -234,6 +257,13 @@ impl World {
         self.vehicles.remove(&id);
         self.joints.retain(|_, j| j.a != id && j.b != id);
         let removed = &mut self.removed;
+        self.recheck.retain(|&(a, b), &mut sensor| {
+            let involved = a == id || b == id;
+            if involved {
+                removed.push(ContactEvent::End { a, b, sensor });
+            }
+            !involved
+        });
         self.touching.retain(|&(a, b), &mut sensor| {
             let involved = a == id || b == id;
             if involved {
@@ -276,17 +306,23 @@ impl World {
     }
 
     /// The velocity of something physics can move: `None` for static bodies and
-    /// sensors.
+    /// sensors. For a character this is its own movement, without that of the
+    /// ground it rides, so that handing it back changes nothing.
     pub fn velocity(&self, id: Id) -> Option<Vec3> {
         match self.entities.get(&id)?.kind {
             Kind::Static | Kind::Sensor => None,
-            Kind::Character => Some(self.characters.get(&id)?.state.velocity),
+            Kind::Character => {
+                let fall = self.config.gravity.y * self.rapier.integration_parameters.dt;
+                Some(self.characters.get(&id)?.velocity(fall))
+            }
             Kind::Dynamic | Kind::Kinematic => Some(self.body(id)?.velocity),
         }
     }
 
-    /// Sets the velocity of a dynamic body, the walking velocity of a
-    /// character, or the velocity that carries a kinematic body from now on.
+    /// Sets the velocity of a dynamic body, or the velocity that carries a
+    /// kinematic body from now on. A character walks at the horizontal part
+    /// until told otherwise, and leaves the next step at exactly the vertical
+    /// part: a jump pad says it once, a ladder every step.
     pub fn set_velocity(&mut self, id: Id, velocity: Vec3) -> Result<(), Error> {
         if !finite(velocity) {
             return Err(Error::Invalid("velocity"));
@@ -298,7 +334,11 @@ impl World {
                     entity.drive = Some(velocity);
                 }
             }
-            Kind::Character => self.walk(id, velocity)?,
+            Kind::Character => {
+                if let Some(character) = self.characters.get_mut(&id) {
+                    character.set_velocity(velocity);
+                }
+            }
             Kind::Static | Kind::Sensor => return Err(Error::Unknown(id)),
         }
         Ok(())
@@ -308,7 +348,14 @@ impl World {
         if !finite(velocity) {
             return Err(Error::Invalid("velocity"));
         }
-        self.dynamic(id)?.set_angvel(vector(velocity), true);
+        let body = self.dynamic(id)?;
+        let locked = [
+            LockedAxes::ROTATION_LOCKED_X,
+            LockedAxes::ROTATION_LOCKED_Y,
+            LockedAxes::ROTATION_LOCKED_Z,
+        ]
+        .map(|axis| body.locked_axes().contains(axis));
+        body.set_angvel(unlocked(velocity, locked), true);
         Ok(())
     }
 
@@ -356,6 +403,91 @@ impl World {
         Ok(())
     }
 
+    /// Forbids or allows a dynamic body to turn about each world axis. A turn
+    /// under way about a locked axis stops.
+    pub fn set_rotation_lock(&mut self, id: Id, locked: [bool; 3]) -> Result<(), Error> {
+        let body = self.dynamic(id)?;
+        let [x, y, z] = locked;
+        body.set_enabled_rotations(!x, !y, !z, true);
+        let spin = vec3(body.angvel());
+        body.set_angvel(unlocked(spin, locked), true);
+        Ok(())
+    }
+
+    /// Resizes what was added, to `scale` times its original size. The mass
+    /// stays, joints keep their anchors and a character keeps its feet where
+    /// they are.
+    pub fn set_scale(&mut self, id: Id, scale: Vec3) -> Result<(), Error> {
+        if !finite(scale) || scale.x == 0.0 || scale.y == 0.0 || scale.z == 0.0 {
+            return Err(Error::Invalid("scale"));
+        }
+        let entity = self.entities.get(&id).ok_or(Error::Unknown(id))?;
+        let (body, collider, kind) = (entity.body, entity.collider, entity.kind);
+        let (geometry, offset, lift) = match &entity.source {
+            Some((source, offset)) => {
+                let geometry = shape::build(source, scale, kind != Kind::Dynamic)?;
+                let offset = Vec3::new(offset.x * scale.x, offset.y * scale.y, offset.z * scale.z);
+                (geometry, offset, 0.0)
+            }
+            None => {
+                let character = self.characters.get_mut(&id).ok_or(Error::Unknown(id))?;
+                let lift = character.scale(scale);
+                let (capsule, offset) = character.geometry();
+                (SharedShape::new(capsule), offset, lift)
+            }
+        };
+        // A new collider, because Rapier goes on using the old contact points
+        // of one whose shape changes while nothing moves.
+        let old = self
+            .rapier
+            .colliders
+            .get(collider)
+            .ok_or(Error::Unknown(id))?;
+        let mut replacement = ColliderBuilder::new(geometry)
+            .translation(vector(offset))
+            .friction(old.friction())
+            .restitution(old.restitution())
+            .sensor(old.is_sensor())
+            .collision_groups(old.collision_groups())
+            .active_events(old.active_events())
+            .active_collision_types(old.active_collision_types());
+        if kind == Kind::Dynamic {
+            replacement = replacement.mass(old.mass());
+        }
+        self.wake_neighbours(collider);
+        if lift != 0.0
+            && let Some(body) = self.rapier.bodies.get_mut(body)
+        {
+            let mut position = *body.position();
+            position.translation.y += lift;
+            body.set_position(position, true);
+        }
+        self.rapier.remove_collider(collider);
+        let replacement = self.rapier.insert_collider(replacement, Some(body));
+        self.rapier.wake_up(body, true);
+        self.owners.remove(&collider);
+        self.owners.insert(replacement, id);
+        if let Some(entity) = self.entities.get_mut(&id) {
+            entity.collider = replacement;
+            entity.scale = scale;
+        }
+        // What the old collider touched is compared with what the new one does
+        // in the next step.
+        let characters = &self.characters;
+        let recheck = &mut self.recheck;
+        self.touching.retain(|&(a, b), &mut sensor| {
+            let theirs = a == id || b == id;
+            let by_distance =
+                !sensor && (characters.contains_key(&a) || characters.contains_key(&b));
+            if theirs && !by_distance {
+                recheck.insert((a, b), sensor);
+            }
+            !theirs || by_distance
+        });
+        self.refresh(replacement);
+        Ok(())
+    }
+
     /// Advances by `dt` seconds. Use the same `dt` every step.
     pub fn step(&mut self, dt: f32) -> Result<(), Error> {
         if !(dt.is_finite() && dt > 0.0) {
@@ -379,6 +511,10 @@ impl World {
                 CollisionEvent::Stopped(a, b, _) => self.ended(a, b),
             }
         }
+        for ((a, b), sensor) in std::mem::take(&mut self.recheck) {
+            self.events.push(ContactEvent::End { a, b, sensor });
+        }
+        self.character_contacts();
         // Threads may report pairs in any order; each pair's own events keep
         // theirs.
         self.events.sort_by_key(ContactEvent::pair);
@@ -424,11 +560,18 @@ impl World {
         })
     }
 
+    fn of_a_character(&self, (a, b): (Id, Id)) -> bool {
+        self.characters.contains_key(&a) || self.characters.contains_key(&b)
+    }
+
     fn began(&mut self, first: ColliderHandle, second: ColliderHandle) {
         let Some((pair, sensor)) = self.key(first, second) else {
             return;
         };
-        if self.touching.insert(pair, sensor).is_some() {
+        if !sensor && self.of_a_character(pair) {
+            return;
+        }
+        if self.touching.insert(pair, sensor).is_some() || self.recheck.remove(&pair).is_some() {
             return;
         }
         let (a, b) = pair;
@@ -481,9 +624,12 @@ impl World {
     }
 
     fn ended(&mut self, first: ColliderHandle, second: ColliderHandle) {
-        let Some((pair, _)) = self.key(first, second) else {
+        let Some((pair, sensor)) = self.key(first, second) else {
             return;
         };
+        if !sensor && self.of_a_character(pair) {
+            return;
+        }
         if let Some(sensor) = self.touching.remove(&pair) {
             let (a, b) = pair;
             self.events.push(ContactEvent::End { a, b, sensor });
