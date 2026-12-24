@@ -15,7 +15,7 @@ pub use files::{BounceExportSummary, WavImportReport};
 pub use plugins::DiscoveredClapPlugin;
 pub use transport::{LivePlayReport, SongState};
 
-pub(crate) use files::write_bounce_wavs;
+pub(crate) use files::ExportTarget;
 pub(crate) use plugins::{RenderInserts, render_song};
 use transport::SongPlayback;
 
