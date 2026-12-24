@@ -25,6 +25,7 @@ use crate::DesktopStudioApp;
 use crate::bridge_jobs::{BridgeJob, BridgeJobContext};
 use crate::geo_real_import::GEO_IMPORTED_TERRAIN_DOC_KEY;
 use crate::iw6_script::clean;
+use crate::jobs_panel::JobStatus;
 pub use crate::live_adapters::sim_case;
 use crate::live_script::{BridgeCall, Destination, LIVE_VERBS, LiveOutput, LiveRun, StagedOutput};
 use crate::studio_shell::StudioId;
@@ -235,7 +236,7 @@ impl DesktopStudioApp {
         // not been published.
         let token = run.job.cancel_token();
         self.jobs_panel
-            .register_cancel_fn(job_id, move || token.cancel());
+            .register_publish_cancel_fn(job_id, move || token.cancel());
         let completions = self.live_runs.completions();
         run.job
             .on_finished(move || completions.push(move |app| app.finish_tracked_live(job_id)));
@@ -250,14 +251,21 @@ impl DesktopStudioApp {
             return;
         };
         let run = active.remove(at);
-        self.jobs_panel.unregister_cancel_token(job_id);
         let title = run.title.clone();
         let cancelled = run.job.is_cancelled();
-        match self.publish_live(run) {
-            Ok(_) => {}
-            Err(_) if cancelled => self.mode_status = format!("Cancelled live run {title}"),
-            Err(message) => self.show_ui_error(&format!("Live run {title} failed"), &message),
-        }
+        let status = match self.publish_live(run) {
+            Ok(_) => JobStatus::Completed,
+            Err(_) if cancelled => {
+                self.mode_status = format!("Cancelled live run {title}");
+                JobStatus::Cancelled
+            }
+            Err(message) => {
+                self.show_ui_error(&format!("Live run {title} failed"), &message);
+                JobStatus::Failed(message)
+            }
+        };
+        self.jobs_panel
+            .finish_publication(job_id, status, &self.bg_pool);
         if self.jobs_panel.is_open()
             && let Err(message) = self.refresh_jobs_panel()
         {

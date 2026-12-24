@@ -22,7 +22,9 @@ use live_link::export_glb_textured_bytes;
 use live_link::level::{LevelEntity, LevelEntityKind, PlayableLevel};
 
 use crate::app::frame::build_dcc_hero_mesh;
-use crate::background_actions::{BackgroundAction, StagingDir, Step};
+use crate::background_actions::{
+    BackgroundAction, FolderRevision, Publication, StagingDir, StagingPlan, Step, asset_state,
+};
 use crate::path_requests::{check_new_folder_target, check_parent_folder};
 use crate::sculpt::{TERRAIN_WORLD_SIZE, sample_terrain_height};
 use crate::session::{StudioSessionData, fnv1a64, json_escape, verify_portable_game_package};
@@ -162,6 +164,7 @@ impl DesktopStudioApp {
             let package = target.stage(&mut inputs, exe.as_deref(), step)?;
             Ok(Box::new(move |app: &mut Self| {
                 app.publish_package(package, &inputs)
+                    .map(Publication::Published)
             }))
         })
     }
@@ -250,6 +253,7 @@ impl DesktopStudioApp {
             }
         }
         Ok(PackageInputs {
+            previous: PackageOwner::capture(self),
             has_authored_scene,
             is_demo_fallback,
             level,
@@ -268,7 +272,18 @@ impl DesktopStudioApp {
     /// Records the assets of a finished package in the project. An asset that was
     /// changed after the package was started is newer and stays.
     fn record_package(&mut self, built: &PackageInputs) {
+        const WAV: &str = "audio://studio/pattern_stereo.wav";
+        const HERO: &str = "dcc://hero/character_rig.glb";
+        let current = PackageOwner::capture(self);
         let live = &mut self.workspace.context.doc.db;
+        let unchanged =
+            |db: &AssetDb, uri: &str| asset_state(db, uri) == asset_state(&built.original_db, uri);
+        let material_current =
+            current.material == built.previous.material && unchanged(live, session::SOURCE);
+        let hero_current = current.import == built.previous.import
+            && (!matches!(built.hero, HeroSource::Rig { .. }) || material_current);
+        let png_current = material_current && unchanged(live, EXPORTED_PNG);
+        let wav_current = unchanged(live, WAV);
         let mut records: Vec<&AssetRecord> = built
             .db
             .records()
@@ -276,20 +291,43 @@ impl DesktopStudioApp {
             .collect();
         records.sort_unstable_by_key(|record| record.id);
         for record in records {
-            if live.get_by_uri(&record.uri) == built.original_db.get_by_uri(&record.uri) {
-                live.upsert(
-                    record.uri.clone(),
-                    record.kind,
-                    record.payload.as_ref().clone(),
-                    record.metadata.clone(),
-                );
+            let uri = record.uri.as_str();
+            if !unchanged(live, uri)
+                || (uri == session::SOURCE && !material_current)
+                || (uri == EXPORTED_PNG && !png_current)
+                || (uri == HERO && !hero_current)
+            {
+                continue;
             }
+            let mut metadata = record.metadata.clone();
+            if metadata.get("source_uri").map(String::as_str) == Some(session::SOURCE) {
+                // A different asset can take the next ID while the package is
+                // built. Pin the newly adopted source under its live ID.
+                let Some(source) = live.get_by_uri(session::SOURCE) else {
+                    continue;
+                };
+                let Ok(pin) = live.source_revision(source.id) else {
+                    continue;
+                };
+                metadata.insert("source_id".into(), pin.id.0.to_string());
+                metadata.insert("source_manifest_sha256".into(), pin.manifest_sha256);
+            }
+            live.upsert(
+                record.uri.clone(),
+                record.kind,
+                record.payload.as_ref().clone(),
+                metadata,
+            );
         }
         let interactive = &mut self.workspace.interactive;
-        interactive.paint.last_png_bytes = built.paint.last_png_bytes;
-        interactive.audio.last_wav_bytes = built.audio.last_wav_bytes;
-        interactive.audio.last_peak = built.audio.last_peak;
-        interactive.audio.spectrum_bands = built.audio.spectrum_bands;
+        if png_current && current.png == built.previous.png {
+            interactive.paint.last_png_bytes = built.paint.last_png_bytes;
+        }
+        if wav_current && current.wav == built.previous.wav {
+            interactive.audio.last_wav_bytes = built.audio.last_wav_bytes;
+            interactive.audio.last_peak = built.audio.last_peak;
+            interactive.audio.spectrum_bands = built.audio.spectrum_bands;
+        }
     }
 
     fn build_demo_fallback_entities(&self) -> Vec<LevelEntity> {
@@ -365,8 +403,35 @@ impl HeroSource {
     }
 }
 
+/// A package may still publish its captured scene after edits. Adopt only
+/// records and diagnostics that still describe the same live selection.
+struct PackageOwner {
+    import: Option<u64>,
+    material: u64,
+    png: usize,
+    wav: (usize, f32, [f32; 8]),
+}
+
+impl PackageOwner {
+    fn capture(app: &DesktopStudioApp) -> Self {
+        let interactive = &app.workspace.interactive;
+        let audio = &interactive.audio;
+        Self {
+            import: app
+                .imported_mesh
+                .as_ref()
+                .filter(|_| app.imported_mesh_shown())
+                .map(|mesh| mesh.revision),
+            material: app.material_generation,
+            png: interactive.paint.last_png_bytes,
+            wav: (audio.last_wav_bytes, audio.last_peak, audio.spectrum_bands),
+        }
+    }
+}
+
 /// A copy of everything a game package contains, independent of the app.
 struct PackageInputs {
+    previous: PackageOwner,
     has_authored_scene: bool,
     is_demo_fallback: bool,
     level: PlayableLevel,
@@ -995,12 +1060,33 @@ fn verify_owned_package(dir: &Path) -> Result<usize, String> {
 
 struct PackageTarget {
     dir: PathBuf,
+    selected: FolderRevision,
+    staging: StagingPlan,
     previous: Files,
     prompt_status: Option<String>,
 }
 
 impl PackageTarget {
     fn update(path: &Path) -> Result<Self, String> {
+        Self::capture(path, true, None)
+    }
+
+    fn new_folder(path: &Path, create_missing_parents: bool) -> Result<Self, String> {
+        check_folders(path)?;
+        check_parent_folder(path, create_missing_parents)?;
+        check_new_folder_target(path)?;
+        Self::capture(
+            path,
+            create_missing_parents,
+            Some(format!("Exported game to {}", path.display())),
+        )
+    }
+
+    fn capture(
+        path: &Path,
+        create_missing_parents: bool,
+        prompt_status: Option<String>,
+    ) -> Result<Self, String> {
         let dir = std::path::absolute(path).map_err(|e| io_error(path, e))?;
         let previous = inspect_members(&dir)?;
         if !previous.is_empty() && previous.len() != PAYLOADS.len() + INVENTORIES.len() {
@@ -1009,20 +1095,23 @@ impl PackageTarget {
                 path.display()
             ));
         }
+        // An existing output can be a mount root or have a read-only parent.
+        // Stage inside it for updates. A new folder or an empty-folder prompt
+        // needs a sibling stage so the target stays absent or empty.
+        let selected = FolderRevision::capture(&dir)?;
+        let beside = if prompt_status.is_none() && selected.exists() {
+            dir.join(INVENTORIES[0])
+        } else {
+            dir.clone()
+        };
+        let staging = StagingPlan::beside(&beside, "package", create_missing_parents)?;
         Ok(Self {
             dir,
+            selected,
+            staging,
             previous,
-            prompt_status: None,
+            prompt_status,
         })
-    }
-
-    fn new_folder(path: &Path, create_missing_parents: bool) -> Result<Self, String> {
-        check_folders(path)?;
-        check_parent_folder(path, create_missing_parents)?;
-        check_new_folder_target(path)?;
-        let mut target = Self::update(path)?;
-        target.prompt_status = Some(format!("Exported game to {}", path.display()));
-        Ok(target)
     }
 
     fn check(&self) -> Result<(), String> {
@@ -1042,7 +1131,7 @@ impl PackageTarget {
                 return Err(format!("portable game package must not bundle {name}"));
             }
         }
-        Ok(())
+        self.selected.check()
     }
 
     fn stage(
@@ -1062,16 +1151,7 @@ impl PackageTarget {
             })?;
         }
         step(0.04, "preparing the package")?;
-        // Stage beside the entries we rename. An existing output may be a
-        // drive or mount root, or writable under a read-only parent. A new
-        // folder and the empty-folder prompt still need a sibling directory
-        // so the destination stays absent or empty until publication.
-        let beside = if self.prompt_status.is_none() && entry(&self.dir)?.is_some() {
-            self.dir.join(INVENTORIES[0])
-        } else {
-            self.dir.clone()
-        };
-        let folder = StagingDir::create(StagingDir::path_beside(&beside, "package"))?;
+        let folder = self.staging.create()?;
         let new = folder.file(NEW_PACKAGE);
         let (summary, files) = inputs.build(&new, exe, step)?;
         step(0.99, "ready to publish the package")?;
@@ -1093,6 +1173,7 @@ struct StagedPackage {
 
 impl StagedPackage {
     fn publish(self) -> Result<String, String> {
+        self.folder.check_owner()?;
         let new = self.folder.file(NEW_PACKAGE);
         if inspect_stage(&new)? != self.files {
             return Err("staged game package changed before publication".into());

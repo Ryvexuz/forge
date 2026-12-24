@@ -173,10 +173,8 @@ impl DesktopStudioApp {
         self.project.path.borrow().clone()
     }
 
-    /// A loaded project brings its studio documents with it. A mesh import that
-    /// is still running belongs to the scene before the load.
+    /// A loaded project brings its studio documents with it.
     pub(crate) fn apply_project_docs(&self, data: &StudioSessionData) {
-        self.background_actions.cancel_import();
         *self.project.docs.borrow_mut() = kept_docs(data);
     }
 
