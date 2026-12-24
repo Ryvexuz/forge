@@ -297,6 +297,9 @@ impl DesktopStudioApp {
         }
     }
 
+    /// A project includes the biome and Geo documents. The default playable
+    /// level (heightfield, stamps, world parameters, spawn and entities) has
+    /// its own `.bslevel` file and saved baseline.
     pub fn capture_project(&self) -> Result<StudioSessionData, String> {
         if self.graph_draft.is_some() {
             self.check_graph_edit()?;
@@ -610,6 +613,7 @@ impl DesktopStudioApp {
     /// Refuses to replace a file this session did not open, or one that
     /// changed on disk since it was opened or saved, and to write a project
     /// without its imported mesh.
+    /// Save the default level separately with [`Self::export_level_to_path`].
     pub fn save_session_to_path(&self, path: &Path) -> Result<(), String> {
         let ProjectCapture { data, omitted_mesh } = self.capture_project_to(Some(path))?;
         if let Some(notice) = omitted_mesh {
@@ -618,6 +622,9 @@ impl DesktopStudioApp {
         self.session_files
             .save(self.project_destination(path)?, &data)?;
         self.note_project_model(&data);
+        if let Some(notice) = self.level_omission_notice() {
+            eprintln!("broadsword_studio: saved session: {notice}");
+        }
         Ok(())
     }
 

@@ -637,13 +637,12 @@ impl DesktopStudioApp {
             }
             HostEvent::SaveLevel => {
                 let out_path = resolve_scratch_file("studio-level.bslevel");
-                let _ = self.export_level_to_path(&out_path)?;
-                self.last_level_status = format!("saved {}", out_path.display());
+                self.save_quick_level(&out_path)?;
             }
             HostEvent::LoadLevel => {
                 let out_path = resolve_scratch_file("studio-level.bslevel");
                 if out_path.is_file() {
-                    let _ = self.load_level_from_path(&out_path)?;
+                    self.load_quick_level(&out_path)?;
                 }
             }
             HostEvent::TogglePlaytest => {

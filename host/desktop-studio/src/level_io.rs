@@ -29,6 +29,7 @@ pub(super) struct LevelSource {
     terrain_world_size: f32,
     terrain_height_scale: f32,
     player_spawn: [f32; 3],
+    separate_spawn: bool,
 }
 
 fn checked_next_entity_id(level: &PlayableLevel) -> Result<u64, String> {
@@ -504,6 +505,42 @@ impl DesktopStudioApp {
         self.install_playable_level(level, None)
     }
 
+    pub(crate) fn level_name(&self) -> &str {
+        self.authored_level_name
+            .as_deref()
+            .unwrap_or("studio_authored")
+    }
+
+    pub(crate) fn level_dimensions(&self) -> (f32, f32) {
+        self.level_source
+            .as_ref()
+            .map_or((TERRAIN_WORLD_SIZE, TERRAIN_HEIGHT_SCALE), |source| {
+                (source.terrain_world_size, source.terrain_height_scale)
+            })
+    }
+
+    /// BSLEVEL 1 has a world spawn even without a marker. Only a marker
+    /// that already supplied the spawn on import should keep driving it.
+    /// Fresh Studio levels retain their first-marker or ground fallback.
+    pub(crate) fn level_spawn(&self) -> [f32; 3] {
+        if let Some(source) = &self.level_source
+            && source.separate_spawn
+        {
+            return source.player_spawn;
+        }
+        self.placed_entities
+            .iter()
+            .find(|e| e.kind == LevelEntityKind::PlayerSpawn)
+            .map(|e| e.pos)
+            .unwrap_or_else(|| {
+                [
+                    0.0,
+                    sample_terrain_height(&self.sculpt_positions, 0.0, 0.0),
+                    0.0,
+                ]
+            })
+    }
+
     fn install_playable_level(
         &mut self,
         level: &PlayableLevel,
@@ -592,6 +629,11 @@ impl DesktopStudioApp {
             terrain_world_size: level.terrain_world_size,
             terrain_height_scale: level.terrain_height_scale,
             player_spawn: level.player_spawn,
+            separate_spawn: level
+                .entities
+                .iter()
+                .find(|e| e.kind == LevelEntityKind::PlayerSpawn)
+                .is_none_or(|entity| entity.pos != level.player_spawn),
         };
 
         self.sculpt_positions = grid.mesh.positions.clone();
@@ -641,10 +683,32 @@ impl DesktopStudioApp {
     }
 
     pub fn load_level_from_path(&mut self, path: &Path) -> Result<PlayableLevel, String> {
+        let level = self.read_level(path)?;
+        self.mark_level_saved_at(path, &level);
+        Ok(level)
+    }
+
+    pub(crate) fn load_quick_level(&mut self, path: &Path) -> Result<(), String> {
+        let level = self.read_level(path)?;
+        if !self.adopt_quick_level(path, &level) {
+            self.last_level_status.push_str(". Named level unchanged");
+        }
+        Ok(())
+    }
+
+    fn read_level(&mut self, path: &Path) -> Result<PlayableLevel, String> {
         let level = PlayableLevel::load_from_path(path).map_err(|e| e.to_string())?;
         self.install_playable_level(&level, Some(path))?;
         self.last_level_status = format!("loaded {}", path.display());
-        self.mark_level_saved();
+        if self.level_dimensions() != (TERRAIN_WORLD_SIZE, TERRAIN_HEIGHT_SCALE) {
+            let notice = format!(
+                "Studio previews a {TERRAIN_WORLD_SIZE} m grid with base scale {TERRAIN_HEIGHT_SCALE}. Level files retain {} m and scale {}",
+                level.terrain_world_size, level.terrain_height_scale
+            );
+            self.last_level_status.push_str(". ");
+            self.last_level_status.push_str(&notice);
+            self.mode_status = notice;
+        }
         Ok(level)
     }
 
@@ -795,16 +859,7 @@ impl DesktopStudioApp {
             self.playtest = None;
             return false;
         }
-        let spawn = self
-            .placed_entities
-            .iter()
-            .find(|e| e.kind == LevelEntityKind::PlayerSpawn)
-            .map(|e| e.pos)
-            .unwrap_or([
-                0.0,
-                sample_terrain_height(&self.sculpt_positions, 0.0, 0.0),
-                0.0,
-            ]);
+        let spawn = self.level_spawn();
         let total_crystals = self
             .placed_entities
             .iter()
@@ -944,6 +999,7 @@ mod tests {
             terrain_world_size: incoming.terrain_world_size,
             terrain_height_scale: incoming.terrain_height_scale,
             player_spawn: incoming.player_spawn,
+            separate_spawn: true,
         };
         assert_eq!(app.level_source.as_ref(), Some(&expected));
         assert_eq!(
