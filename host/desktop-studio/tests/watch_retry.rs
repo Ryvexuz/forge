@@ -619,3 +619,65 @@ fn a_skipped_symlink_is_not_proof_of_offline_deletion() {
     assert_eq!(site.open().unwrap().db.get(original.id), Some(&original));
     assert_eq!(fs::read_dir(outside).unwrap().count(), 0);
 }
+
+#[test]
+fn old_deletions_do_not_remove_another_projects_records_edges_or_events() {
+    use asset_db::ProvenanceRecord;
+    const REASSIGNED: &str = "studio://watched/reassigned.bin";
+    const REPLACED: &str = "studio://watched/replaced.bin";
+    const OWNED: &str = "studio://watched/owned.bin";
+    let site = Site::new();
+    let mut app = site.app();
+    let next = site.0.join("next.bssession");
+    app.save_project_as(&next).unwrap();
+    for name in ["reassigned.bin", "replaced.bin", "owned.bin", "kept.bin"] {
+        fs::write(site.watch().join(name), name).unwrap();
+    }
+    assert_eq!(site.attach(&mut app), 4);
+    app.load_session_from_path(&next).unwrap();
+    let doc = &mut app.workspace.context.doc.db;
+    // One record keeps the exact bytes but now has an independent owner.
+    let reassigned = doc.get_by_uri(REASSIGNED).unwrap().clone();
+    let project = ProvenanceRecord::new("project", "1", "import", Vec::new(), BTreeMap::new());
+    doc.set_provenance(reassigned.id, project.clone()).unwrap();
+    // The other keeps the previous provenance but has different content.
+    let record = doc.get_by_uri(REPLACED).unwrap();
+    let replaced = doc.upsert(
+        REPLACED,
+        record.kind,
+        b"in project B".to_vec(),
+        record.metadata.clone(),
+    );
+    let replaced = doc.get(replaced).unwrap().clone();
+    let owned = doc.get_by_uri(OWNED).unwrap().id;
+    let output = doc.upsert(
+        "project://asset",
+        AssetKind::Generic,
+        b"kept".to_vec(),
+        BTreeMap::new(),
+    );
+    doc.add_dependency(output, reassigned.id).unwrap();
+    let sid = doc.subscribe("replacement", None);
+    for name in ["reassigned.bin", "replaced.bin", "owned.bin"] {
+        fs::remove_file(site.watch().join(name)).unwrap();
+    }
+    fs::write(site.watch().join("incoming.bin"), b"new").unwrap();
+    assert_eq!(app.poll_asset_watcher().unwrap(), 2);
+    let doc = &mut app.workspace.context.doc.db;
+    assert_eq!(doc.get_by_uri(REASSIGNED), Some(&reassigned));
+    assert_eq!(doc.provenance(reassigned.id), Some(&project));
+    assert_eq!(doc.get_by_uri(REPLACED), Some(&replaced));
+    assert_eq!(doc.dependencies(output), [reassigned.id]);
+    assert!(doc.get(owned).is_none());
+    let incoming = doc.get_by_uri("studio://watched/incoming.bin").unwrap().id;
+    let events = doc.drain_events(sid);
+    assert_eq!(events.len(), 2);
+    assert!(events.iter().any(|e| e.id == owned && !e.is_transitive));
+    assert!(events.iter().any(|e| e.id == incoming && !e.is_transitive));
+    let mirror = site.open().unwrap().db;
+    assert_eq!(mirror.asset_count(), 2);
+    for removed in [REASSIGNED, REPLACED, OWNED] {
+        assert!(mirror.get_by_uri(removed).is_none());
+    }
+    assert_eq!(app.poll_asset_watcher().unwrap(), 0);
+}

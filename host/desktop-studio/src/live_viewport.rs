@@ -281,18 +281,48 @@ impl StudioAssetSync {
             reloaded.insert(change.uri.clone(), (change.kind, change.path.clone()));
         }
 
+        // The filesystem poll removes an outgoing file by URI. On a project
+        // switch that URI can already belong to a different record. In that
+        // case rebuild the replay from the new document's untouched snapshot
+        // so its edges, IDs and subscriptions stay intact.
+        if replay && let Some(previous) = target.as_deref() {
+            let foreign = |uri: &str| {
+                let Some(current) = previous.get_by_uri(uri) else {
+                    return false;
+                };
+                self.db.get_by_uri(uri).is_none_or(|old| {
+                    old.kind != current.kind
+                        || old.payload != current.payload
+                        || old.metadata != current.metadata
+                        || self
+                            .db
+                            .provenance(old.id)
+                            .is_none_or(|source| previous.provenance(current.id) != Some(source))
+                })
+            };
+            if changes.deleted().any(|change| foreign(&change.uri)) {
+                candidate = previous.clone();
+                for change in changes.deleted().filter(|change| !foreign(&change.uri)) {
+                    candidate.remove_by_uri(&change.uri);
+                }
+                // Include incoming records from this poll in the replay below.
+                reloaded.clear();
+            }
+        }
+
         // A project replacement can retain the same watched records while
         // losing the canvas, viewport or material that consumed them. Also
         // repair a replacement AssetDb supplied directly to poll_changes_into.
         if replay || target.is_some() {
-            for rec in self.db.records() {
+            let source = mirror.as_ref().unwrap_or(&self.db);
+            for rec in source.records() {
                 let Some(state) = watcher.state(&rec.uri) else {
                     continue;
                 };
                 if reloaded.contains_key(&rec.uri) {
                     continue;
                 }
-                let provenance = self.db.provenance(rec.id);
+                let provenance = source.provenance(rec.id);
                 if !replay
                     && candidate.get_by_uri(&rec.uri).is_some_and(|current| {
                         current.kind == rec.kind
