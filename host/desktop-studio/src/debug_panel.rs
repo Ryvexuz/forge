@@ -227,6 +227,8 @@ impl DesktopStudioApp {
         }
         let preview = DevWorkspaceState::debug_preview(&files.source.path, &original);
         self.select_studio(StudioId::DevSelfHost);
+        // Leaving a debugger must never resume a pending source write.
+        self.workspace.interactive.dev.code.rename = None;
         let previous = std::mem::replace(&mut self.workspace.interactive.dev, preview);
         self.debug = Some(Box::new(DebugPanel {
             files,

@@ -361,7 +361,7 @@ impl DesktopStudioApp {
 
     pub fn handle_click(&mut self, x: i32, y: i32) -> Option<StudioId> {
         // A pen tap arrives here before the open prompt or overlay sees it.
-        if self.overlay_open() || self.project_prompt_active() {
+        if self.overlay_open() || self.project_prompt_active() || self.dev_rename_open() {
             return None;
         }
         if (self.showing_cut()
@@ -385,6 +385,9 @@ impl DesktopStudioApp {
 
     /// Processes a single window host event. Returns `Ok(false)` when close is requested.
     pub(crate) fn dispatch_host_event(&mut self, ev: HostEvent) -> Result<bool, String> {
+        if !self.project_prompt_active() && !self.overlay_open() && self.dev_rename_event(ev) {
+            return Ok(true);
+        }
         if let HostEvent::Key(key) = ev {
             return self.key_event(key);
         }

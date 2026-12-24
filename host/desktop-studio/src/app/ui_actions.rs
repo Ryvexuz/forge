@@ -657,7 +657,14 @@ impl DesktopStudioApp {
             }
             return Ok(());
         }
-        match self.execute_mode_ui_action(action) {
+        // A window action starts a review. Explicit programmatic callers
+        // keep the direct execution API.
+        let result = if action == ModeUiAction::DevSafeRename {
+            self.begin_dev_rename()
+        } else {
+            self.execute_mode_ui_action(action)
+        };
+        match result {
             Err(message)
                 if self.graph_draft.is_some()
                     && matches!(
@@ -736,6 +743,14 @@ impl DesktopStudioApp {
     }
 
     pub fn click_mode_ui(&mut self, x: i32, y: i32) -> Result<bool, String> {
+        if self.dev_rename_event(crate::win32_host::HostEvent::ViewportPointerDown {
+            x,
+            y,
+            right_button: false,
+            shift: false,
+        }) {
+            return Ok(true);
+        }
         if self.material_click(x, y) {
             return Ok(true);
         }

@@ -62,7 +62,7 @@ const MAX_JSON_DEPTH: usize = 8;
 const MAX_PATH_BYTES: usize = 1_024;
 const MAX_LINE_BYTES: usize = 64 * 1024;
 const MAX_ENDING_BYTES: usize = 2;
-const MAX_QUERY_BYTES: usize = 1_024;
+pub(crate) const MAX_QUERY_BYTES: usize = 1_024;
 const MAX_COMMAND_BYTES: usize = 4_096;
 const MAX_SAVE_ERROR_BYTES: usize = 4_096;
 

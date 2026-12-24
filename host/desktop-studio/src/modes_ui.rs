@@ -8,6 +8,7 @@ mod jobs;
 mod layers;
 mod media;
 
+pub(crate) use dev::{RENAME_ADVANCE, RENAME_CANCEL, RENAME_TOGGLE, rename_row_at, render_rename};
 pub use jobs::{render_command_palette, render_jobs_panel};
 pub use layers::{
     render_image_doc_cached_preview, render_image_doc_channel_preview, render_image_doc_preview,
@@ -138,7 +139,8 @@ pub enum ModeUiAction {
     DevReopen,
     /// Jump to the definition of the identifier under the cursor (`semantic-index`).
     DevGoToDefinition,
-    /// Rename the struct/method/fn under the cursor to the FIND text, workspace-wide.
+    /// Review a workspace rename in Studio. Explicit programmatic execution
+    /// retains the caller-supplied FIND destination for compatibility.
     DevSafeRename,
     // Audio
     AudioOpenMix,

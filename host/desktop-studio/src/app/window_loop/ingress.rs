@@ -14,6 +14,7 @@ pub(super) struct FrameInput {
 fn capture_text(app: &DesktopStudioApp) -> bool {
     app.confirming_close()
         || app.project_prompt_active()
+        || app.dev_rename_open()
         || app.is_dev_text_editing()
         || app.showing_notebook()
 }
