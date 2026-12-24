@@ -545,7 +545,6 @@ fn revoked_read_and_worker_panic_free_the_slot_for_a_clean_retry() {
 
 fn gated_media(site: &Site) -> (App, mpsc::Receiver<()>, mpsc::Sender<()>) {
     use std::sync::Mutex;
-    let site = Site::new();
     let (entered, reading) = mpsc::channel();
     let (release, hold) = mpsc::channel();
     let hold = Mutex::new(Some(hold));
