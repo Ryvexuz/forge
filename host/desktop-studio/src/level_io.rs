@@ -590,24 +590,42 @@ impl DesktopStudioApp {
                 .clamp(0, TERRAIN_NZ as isize) as usize;
             let iz_max = (((stamp.center[2] + stamp.radius + half) / cell_z).ceil() as isize)
                 .clamp(0, TERRAIN_NZ as isize) as usize;
+            let mut touched = false;
             for iz in iz_min..=iz_max {
                 for ix in ix_min..=ix_max {
                     let idx = iz * vx + ix;
                     if let Some(height) = sculpt::stamp_height(base.positions[idx], stamp) {
                         base.positions[idx][1] = sculpt::legacy_height(height);
+                        touched = true;
                     }
                 }
             }
+            // The live brush updates normals only in its footprint and one
+            // neighboring row. Keep the generated face-weighted normals on
+            // every other vertex, including when no strokes were saved.
+            if touched && level.heightfield.is_none() {
+                sculpt::recompute_terrain_normals(
+                    &base.positions,
+                    &mut base.normals,
+                    ix_min,
+                    ix_max,
+                    iz_min,
+                    iz_max,
+                );
+            }
         }
 
-        sculpt::recompute_terrain_normals(
-            &base.positions,
-            &mut base.normals,
-            0,
-            TERRAIN_NX,
-            0,
-            TERRAIN_NZ,
-        );
+        // Imported surveys already use finite differences on the full grid.
+        if level.heightfield.is_some() {
+            sculpt::recompute_terrain_normals(
+                &base.positions,
+                &mut base.normals,
+                0,
+                TERRAIN_NX,
+                0,
+                TERRAIN_NZ,
+            );
+        }
 
         if base
             .positions
