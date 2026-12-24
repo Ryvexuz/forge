@@ -182,6 +182,75 @@ fn queued_source_replacement_is_detected_before_import() {
 }
 
 #[test]
+fn a_retired_import_preserves_the_graph_recovery_notice_from_the_new_session() {
+    let tmp = Scratch::new();
+    let project = tmp.0.join("draft.bssession");
+    let mut author = DesktopStudioApp::new_cpu_preview();
+    author
+        .run_script_text("graph_new\ngraph_add image.solid 0 0 0.125")
+        .unwrap();
+    author.save_project_as(&project).unwrap();
+
+    let mut app = DesktopStudioApp::new_cpu_preview();
+    let job = app
+        .start_mesh_import(MeshFormat::Obj, &tmp.file("old.obj", TRI))
+        .unwrap();
+    ready(&mut app, job);
+    app.load_session_from_path(&project).unwrap();
+    let message = app.mode_status.clone();
+    assert!(message.contains("Recovered graph draft"), "{message}");
+    let loaded = scene(&app);
+    app.step_and_render().unwrap();
+    assert_eq!(app.mesh_import_job(), None);
+    assert_eq!(scene(&app), loaded);
+    assert_eq!(app.mode_status, message);
+}
+
+#[test]
+fn a_successful_import_preserves_a_project_save_warning() {
+    let tmp = Scratch::new();
+    let mut app = DesktopStudioApp::new_cpu_preview();
+    let model = tmp.0.join("original.model");
+    app.run_script_text(&format!(
+        "model_new\nmodel_save {}\nmodel_set width 7",
+        model.display()
+    ))
+    .unwrap();
+    let original = fs::read(&model).unwrap();
+    let job = app
+        .start_mesh_import(MeshFormat::Obj, &tmp.file("replacement.obj", TRI))
+        .unwrap();
+    ready(&mut app, job);
+    app.save_project_as(&tmp.0.join("edited.bssession"))
+        .unwrap();
+    let message = app.mode_status.clone();
+    assert!(message.contains("unchanged until model_save"), "{message}");
+    app.step_and_render().unwrap();
+    assert_eq!(app.mesh_import_job(), None);
+    assert_eq!(app.dag().source_tri_count, 1);
+    assert_eq!(fs::read(&model).unwrap(), original);
+    assert_eq!(app.mode_status, message);
+}
+
+#[test]
+fn a_successful_import_replaces_a_plain_quicksave_confirmation() {
+    let tmp = Scratch::new();
+    let mut app = DesktopStudioApp::new_cpu_preview();
+    app.save_project_as(&tmp.0.join("current.bssession"))
+        .unwrap();
+    let job = app
+        .start_mesh_import(MeshFormat::Obj, &tmp.file("new.obj", TRI))
+        .unwrap();
+    ready(&mut app, job);
+    app.handle_event(desktop_studio::win32_host::HostEvent::QuickSaveSession)
+        .unwrap();
+    assert_eq!(app.mode_status, "Saved project current.bssession (F6)");
+    app.step_and_render().unwrap();
+    assert_eq!(app.mesh_import_job(), None);
+    assert_eq!(app.mode_status, "obj new.obj (1 tris)");
+}
+
+#[test]
 fn a_reloaded_session_keeps_newer_status_and_discards_a_ready_solver() {
     let tmp = Scratch::new();
     let mut app = DesktopStudioApp::new_cpu_preview();

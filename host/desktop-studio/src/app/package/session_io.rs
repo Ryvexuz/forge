@@ -418,6 +418,9 @@ impl DesktopStudioApp {
             },
             self.active_biome.as_str().to_ascii_uppercase()
         );
+        // Old jobs may replace this ordinary load notice with cancellation.
+        // Later recovery and dependency warnings belong to the new session.
+        self.background_actions.cancel_import(&self.mode_status);
         if loading_material && self.proc_graph.authored && !matches!(data.model, Some((true, _))) {
             self.show_authored_hero();
         }

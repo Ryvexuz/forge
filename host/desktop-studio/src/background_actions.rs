@@ -1077,6 +1077,19 @@ impl DesktopStudioApp {
         }
     }
 
+    /// Import success may replace an ordinary Save or F6 confirmation. A
+    /// model, mesh or dependency warning appended to it takes priority.
+    fn showing_plain_project_save(&self) -> bool {
+        let Some(notice) = self.mode_status.strip_prefix("Saved project ") else {
+            return false;
+        };
+        let Some(path) = self.project_path() else {
+            return false;
+        };
+        let label = crate::path_requests::display_file_label(&path);
+        notice == label || notice.strip_suffix(" (F6)") == Some(label.as_str())
+    }
+
     fn finish_mesh_import(&mut self, job_id: u64) {
         let import = &mut self.background_actions.import;
         // A newer import may have replaced this one.
@@ -1111,9 +1124,7 @@ impl DesktopStudioApp {
         };
         let outcome = match result {
             Ok(mut mesh) => {
-                // Saving while an import runs keeps the normal import success
-                // notice. Later errors or another action's notice take priority.
-                if !report && !self.mode_status.starts_with("Saved project ") {
+                if !report && !self.showing_plain_project_save() {
                     mesh.status.clone_from(&self.mode_status);
                 }
                 self.install_mesh(mesh);
@@ -1162,7 +1173,7 @@ impl DesktopStudioApp {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::cell::{Cell, RefCell};
+    use std::cell::Cell;
 
     fn scratch(name: &str) -> std::path::PathBuf {
         crate::scratch::create_dir(foundation::native::resolve_scratch_dir(None), name)
