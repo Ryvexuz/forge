@@ -329,3 +329,112 @@ fn explicit_refinement_uses_the_proposed_load_and_stays_selected_over_a_tab_chan
     assert!(fields.get("refinement").unwrap().as_object().is_some());
     assert_eq!(app.document_undo_status(SIM).undo_len, 1);
 }
+
+fn rail() -> App {
+    let mut app = App::new_cpu_preview();
+    app.run_script_text("switch_mode cad\nstudy_new").unwrap();
+    app.set_background_ui_actions(true);
+    app
+}
+
+fn study_bytes(app: &App) -> Vec<u8> {
+    app.study_project().unwrap().encode().unwrap()
+}
+
+#[test]
+fn study_support_material_and_geometry_move_step_fem_and_game_together() {
+    let mut app = rail();
+    let mut reference = rail();
+    // A programmatic script must remain sequential even with the UI setting on.
+    let initial = study_bytes(&app);
+    let mut prior_mass = app.study_project().unwrap().level().entity().mass_kg;
+    for (offset, command) in ["study_support", "study_material", "study_length 100"]
+        .into_iter()
+        .enumerate()
+    {
+        let before = study_bytes(&app);
+        let pending = edit(&mut app, Action::StudyCommand(command));
+        wait(&app, pending);
+        assert_eq!(study_bytes(&app), before);
+        reference.run_script_text(command).unwrap();
+        assert!(reference.background_action_job(JOB).is_none());
+        app.run_script_text("query study").unwrap();
+        publish(&mut app, pending);
+        let project = app.study_project().unwrap();
+        assert_eq!(project.generation(), offset + 2);
+        assert_eq!(study_bytes(&app), study_bytes(&reference));
+        let mass = project.level().entity().mass_kg;
+        match offset {
+            0 => assert_eq!(mass, prior_mass),
+            1 => assert!(mass > prior_mass),
+            _ => assert!((mass / prior_mass - 1.1).abs() < 1e-9),
+        }
+        prior_mass = mass;
+        let solution =
+            foundation::json::parse_json(std::str::from_utf8(project.fem_bytes()).unwrap())
+                .unwrap();
+        assert_eq!(
+            solution.get("support_model").unwrap().as_str(),
+            Some("pin_roller")
+        );
+        assert_eq!(
+            solution.get("step_sha256").unwrap().as_str(),
+            Some(asset_db::sha256_hex(project.step_bytes()).as_str())
+        );
+        assert_eq!(
+            solution.get("geometry_revision").unwrap().as_u64(),
+            Some(project.geometry_revision())
+        );
+        assert_ne!(study_bytes(&app), initial);
+    }
+}
+
+#[test]
+fn cancelling_a_ready_study_or_replacing_it_from_the_script_never_installs_the_old_body() {
+    let mut app = rail();
+    let initial = study_bytes(&app);
+    let change = edit(&mut app, Action::StudyCommand("study_height 10"));
+    wait(&app, change);
+    assert!(app.cancel_background_action(JOB));
+    publish(&mut app, change);
+    assert_eq!(study_bytes(&app), initial);
+
+    let previous = edit(&mut app, Action::StudyCommand("study_load 0.25"));
+    wait(&app, previous);
+    app.run_script_text("study_depth 10").unwrap();
+    let foreground = study_bytes(&app);
+    assert_ne!(foreground, initial);
+    let notice = app.mode_status.clone();
+    publish(&mut app, previous);
+    assert_eq!(study_bytes(&app), foreground);
+    assert_eq!(app.mode_status, notice);
+    assert_eq!(
+        app.study_project().unwrap().spec().dims_mm,
+        [1000.0, 90.0, 120.0]
+    );
+    assert_eq!(app.study_project().unwrap().spec().load_kn, 0.75);
+}
+
+#[test]
+fn rapid_study_proposals_keep_revision_order_and_refused_edits_leave_the_candidate_intact() {
+    let mut app = rail();
+    let initial = study_bytes(&app);
+    let first = edit(&mut app, Action::StudyCommand("study_material"));
+    let second = edit(&mut app, Action::StudyCommand("study_length 100"));
+    let third = edit(&mut app, Action::StudyCommand("study_support"));
+    assert_ne!(first, second);
+    assert_ne!(second, third);
+    assert!(
+        app.execute_mode_ui_action(Action::StudyCommand("study_height -150"))
+            .is_err()
+    );
+    assert_eq!(job(&app), third);
+    assert_eq!(study_bytes(&app), initial);
+    publish(&mut app, third);
+    let mut reference = rail();
+    reference
+        .run_script_text("study_material\nstudy_length 100\nstudy_support")
+        .unwrap();
+    assert_eq!(app.study_project().unwrap().generation(), 4);
+    assert_eq!(study_bytes(&app), study_bytes(&reference));
+}

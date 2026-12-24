@@ -341,7 +341,7 @@ impl DesktopStudioApp {
             | ModeUiAction::BackgroundJobs(_) => unreachable!("handled by shell_ui_action"),
             ModeUiAction::Habit(action) => self.habit_action_tracked(action)?,
             ModeUiAction::StudyCommand(command) => {
-                self.study_command(command)?;
+                self.study_ui_command(command)?;
             }
             ModeUiAction::ModelCommand(command) => {
                 self.model_command(command)?;

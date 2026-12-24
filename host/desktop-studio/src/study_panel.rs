@@ -2,8 +2,9 @@
 //! the live Studio document or repurposes the legacy CAD preset.
 use crate::{
     DesktopStudioApp,
+    background_actions::{BackgroundAction, Publication},
     engineering_project::{
-        EngineeringLinkFile, EngineeringProject, ProfileProject, StudySpec, Support,
+        EngineeringLinkFile, EngineeringProject, ProfileProject, StudyEdit, StudySpec, Support,
     },
     modes_ui::{UiRect, draw_button, resolve_scratch_file},
     studio_shell::{StudioId, StudioMode},
@@ -14,7 +15,7 @@ use live_link::{
     MaterialSpec, PlayableLevel,
     level::{LevelEntity, LevelEntityKind},
 };
-use std::path::PathBuf;
+use std::{path::PathBuf, sync::Arc};
 
 const W: usize = 896;
 const H: usize = 504;
@@ -53,6 +54,7 @@ const BUTTONS: &[(UiRect, &str, &str)] = &[
 pub struct StudyPanel {
     cam: Option<crate::study_cam::Preview>,
     project: Option<EngineeringProject>,
+    proposal: Option<(u64, Arc<StudyEdit>)>,
     visible: bool,
     playing: bool,
     dirty: bool,
@@ -194,6 +196,66 @@ impl DesktopStudioApp {
             && self.study.visible
             && self.playtest.is_none()
     }
+    /// Only interactive revision edits opt into the FEM worker. Scripts,
+    /// reads, playback and external files keep their sequential contract.
+    pub(crate) fn study_ui_command(&mut self, line: &str) -> Result<(), String> {
+        let words: Vec<_> = line.split_whitespace().collect();
+        if !self.background_ui_actions()
+            || !self.showing_study()
+            || !matches!(
+                words.first().copied(),
+                Some(
+                    "study_edit"
+                        | "study_length"
+                        | "study_depth"
+                        | "study_height"
+                        | "study_load"
+                        | "study_support"
+                        | "study_material"
+                )
+            )
+        {
+            return self.study_command(line).map(drop);
+        }
+        let Some(project) = self.study.project.as_ref() else {
+            return self.study_command(line).map(drop);
+        };
+        let mut plan = match &self.study.proposal {
+            Some((id, pending)) if self.fem_job_current(*id) => (**pending).clone(),
+            _ => project.propose(),
+        };
+        plan.push(revised(plan.spec(), &words)?)?;
+        let pending = Arc::new(plan);
+        let request = pending.clone();
+        let id = self.start_action(BackgroundAction::SolveFem, move |step| {
+            let solved = (*request)
+                .clone()
+                .solve(&|done, total| step(done as f32 / total as f32, "rebuilding CAD and FEM"))?;
+            Ok(Box::new(move |app| {
+                let panel = &mut app.study;
+                if panel
+                    .proposal
+                    .as_ref()
+                    .is_none_or(|(_, current)| !Arc::ptr_eq(current, &request))
+                {
+                    return Ok(Publication::Discarded("Study edit superseded".into()));
+                }
+                let project = panel.project.as_mut().ok_or("Study was closed")?;
+                project.accept(solved)?;
+                panel.dirty = true;
+                panel.cam = None;
+                panel.pixels.clear();
+                panel.playing = false;
+                Ok(Publication::Published(format!(
+                    "Study revision {}",
+                    project.generation()
+                )))
+            }))
+        })?;
+        self.study.proposal = Some((id, pending));
+        Ok(())
+    }
+
     pub(crate) fn study_command(&mut self, line: &str) -> Result<String, String> {
         if self.active_studio != StudioId::Cad
             || self.workspace.active_mode != StudioMode::Cad
@@ -202,11 +264,22 @@ impl DesktopStudioApp {
             return Err("Switch to CAD outside playtest for study commands".into());
         }
         let reply = self.study.apply(line)?;
+        if !line.trim_start().starts_with("query ") {
+            // A save, open, reset or foreground edit is an explicit choice
+            // of the accepted project even if the replacement is identical.
+            self.study.proposal = None;
+        }
         self.mode_status = reply.clone();
         Ok(reply)
     }
 }
 impl StudyPanel {
+    pub(crate) fn retire_edit(&mut self, job: u64) {
+        if self.proposal.as_ref().is_some_and(|(id, _)| *id == job) {
+            self.proposal = None;
+        }
+    }
+
     /// The open study has edits that are not in its file.
     pub(crate) fn dirty(&self) -> bool {
         self.dirty
