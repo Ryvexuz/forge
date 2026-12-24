@@ -25,6 +25,7 @@ use crate::win32_game::{InputState, Placement, Win32GameWindow};
 
 mod contact;
 mod material;
+mod runner;
 pub use material::RunnerMaterial;
 
 pub const GAME_WIDTH: usize = 1280;
@@ -1468,7 +1469,7 @@ impl PlayableGame {
             });
             draw_box_faces(
                 buf, &mut self.depth_buf, w, h, &cam, corners, b.half_axes.map(|a| norm3(a, [0., 1., 0.])),
-                [0.98, 0.46, 0.09], sun_dir, None,
+                [0.98, 0.46, 0.09], sun_dir,
             );
         }
 
@@ -1676,148 +1677,6 @@ impl PlayableGame {
                 0.78,
             );
         }
-    }
-
-    fn render_runner_avatar(
-        &mut self,
-        buf: &mut [u8],
-        w: usize,
-        h: usize,
-        cam: &CamBasis,
-        sun_dir: [f32; 3],
-        armor: Option<&RunnerMaterial>,
-    ) {
-        let flash = self.invuln_timer > 0.0 && ((self.elapsed_secs * 18.0) as i32 % 2 == 0);
-        let armor_col = if flash {
-            [1.0, 0.85, 0.35]
-        } else {
-            material::ARMOR
-        };
-        let armor = if flash { None } else { armor };
-        let dark_col = [0.16, 0.19, 0.26];
-        let visor_col = [0.28, 0.96, 1.0];
-
-        let p = self.player_pos;
-        let yaw = self.player_yaw;
-        let (sy, cy) = yaw.sin_cos();
-        let stride = if self.grounded {
-            self.run_phase.sin() * 0.28
-        } else {
-            0.22
-        };
-
-        // Legs
-        let leg_r_off = [cy * 0.18 + sy * stride, 0.38, sy * 0.18 - cy * stride];
-        let leg_l_off = [-cy * 0.18 - sy * stride, 0.38, -sy * 0.18 + cy * stride];
-        draw_box(
-            buf,
-            &mut self.depth_buf,
-            w,
-            h,
-            cam,
-            [p[0] + leg_r_off[0], p[1] + leg_r_off[1], p[2] + leg_r_off[2]],
-            [0.13, 0.38, 0.14],
-            yaw,
-            dark_col,
-            sun_dir,
-        );
-        draw_box(
-            buf,
-            &mut self.depth_buf,
-            w,
-            h,
-            cam,
-            [p[0] + leg_l_off[0], p[1] + leg_l_off[1], p[2] + leg_l_off[2]],
-            [0.13, 0.38, 0.14],
-            yaw,
-            dark_col,
-            sun_dir,
-        );
-
-        // Torso
-        draw_surface_box(
-            buf,
-            &mut self.depth_buf,
-            w,
-            h,
-            cam,
-            [p[0], p[1] + 1.02, p[2]],
-            [0.32, 0.36, 0.20],
-            yaw,
-            armor_col,
-            sun_dir,
-            armor,
-        );
-
-        // Backpack thruster
-        draw_box(
-            buf,
-            &mut self.depth_buf,
-            w,
-            h,
-            cam,
-            [p[0] - sy * 0.26, p[1] + 1.05, p[2] + cy * 0.26],
-            [0.20, 0.26, 0.11],
-            yaw,
-            [0.95, 0.52, 0.18],
-            sun_dir,
-        );
-
-        // Arms
-        let arm_r_off = [cy * 0.42 - sy * stride * 0.8, 1.00, sy * 0.42 + cy * stride * 0.8];
-        let arm_l_off = [-cy * 0.42 + sy * stride * 0.8, 1.00, -sy * 0.42 - cy * stride * 0.8];
-        draw_surface_box(
-            buf,
-            &mut self.depth_buf,
-            w,
-            h,
-            cam,
-            [p[0] + arm_r_off[0], p[1] + arm_r_off[1], p[2] + arm_r_off[2]],
-            [0.10, 0.28, 0.11],
-            yaw,
-            armor_col,
-            sun_dir,
-            armor,
-        );
-        draw_surface_box(
-            buf,
-            &mut self.depth_buf,
-            w,
-            h,
-            cam,
-            [p[0] + arm_l_off[0], p[1] + arm_l_off[1], p[2] + arm_l_off[2]],
-            [0.10, 0.28, 0.11],
-            yaw,
-            armor_col,
-            sun_dir,
-            armor,
-        );
-
-        // Helmet & visor
-        draw_box(
-            buf,
-            &mut self.depth_buf,
-            w,
-            h,
-            cam,
-            [p[0], p[1] + 1.58, p[2]],
-            [0.22, 0.22, 0.22],
-            yaw,
-            [0.88, 0.92, 0.98],
-            sun_dir,
-        );
-        draw_box(
-            buf,
-            &mut self.depth_buf,
-            w,
-            h,
-            cam,
-            [p[0] + sy * 0.16, p[1] + 1.60, p[2] - cy * 0.16],
-            [0.18, 0.08, 0.10],
-            yaw,
-            visor_col,
-            sun_dir,
-        );
     }
 
     fn render_hud(&self, buf: &mut [u8], w: usize, h: usize) {
@@ -2927,23 +2786,6 @@ fn draw_box(
     base_col: [f32; 3],
     sun_dir: [f32; 3],
 ) {
-    draw_surface_box(buf, depth, w, h, cam, center, half, yaw, base_col, sun_dir, None);
-}
-
-#[allow(clippy::too_many_arguments)]
-fn draw_surface_box(
-    buf: &mut [u8],
-    depth: &mut [f32],
-    w: usize,
-    h: usize,
-    cam: &CamBasis,
-    center: [f32; 3],
-    half: [f32; 3],
-    yaw: f32,
-    base_col: [f32; 3],
-    sun_dir: [f32; 3],
-    texture: Option<&RunnerMaterial>,
-) {
     let (sy, cy) = yaw.sin_cos();
     let local = [
         [-half[0], -half[1], -half[2]],
@@ -2964,14 +2806,14 @@ fn draw_surface_box(
         ];
     }
     draw_box_faces(buf, depth, w, h, cam, corners,
-        [[cy, 0., -sy], [0., 1., 0.], [sy, 0., cy]], base_col, sun_dir, texture);
+        [[cy, 0., -sy], [0., 1., 0.], [sy, 0., cy]], base_col, sun_dir);
 }
 
 #[allow(clippy::too_many_arguments)]
 fn draw_box_faces(
     buf: &mut [u8], depth: &mut [f32], w: usize, h: usize, cam: &CamBasis,
     corners: [[f32; 3]; 8], [x, y, z]: [[f32; 3]; 3],
-    base_col: [f32; 3], sun_dir: [f32; 3], texture: Option<&RunnerMaterial>,
+    base_col: [f32; 3], sun_dir: [f32; 3],
 ) {
     let faces = [
         ([4, 5, 6, 7], z),
@@ -2982,29 +2824,43 @@ fn draw_box_faces(
         ([0, 1, 5, 4], y.map(|n| -n)),
     ];
     for (f, n) in faces {
-        let shade = 0.34 + 0.66 * dot3(n, sun_dir).max(0.0);
-        let c = [
-            (base_col[0] * shade).clamp(0.0, 1.0),
-            (base_col[1] * shade).clamp(0.0, 1.0),
-            (base_col[2] * shade).clamp(0.0, 1.0),
-        ];
-        // Per-face UVs run from bottom left to top left in winding order.
-        let attrs = if texture.is_some() {
-            [[0., 1., shade], [1., 1., shade], [1., 0., shade], [0., 0., shade]]
-        } else {
-            [c; 4]
-        };
-        for tri in [[0, 1, 2], [0, 2, 3]] {
-            draw_world_triangle(
-                buf,
-                depth,
-                (w, h),
-                cam,
-                tri.map(|i| corners[f[i]]),
-                tri.map(|i| attrs[i]),
-                texture,
-            );
-        }
+        let quad = f.map(|i| corners[i]);
+        draw_quad(buf, depth, (w, h), cam, quad, n, base_col, sun_dir, None);
+    }
+}
+
+/// One sun-lit face, wound bottom left, bottom right, top right, top left as
+/// seen from outside. A texture covers it once.
+#[allow(clippy::too_many_arguments)]
+fn draw_quad(
+    buf: &mut [u8],
+    depth: &mut [f32],
+    size: (usize, usize),
+    cam: &CamBasis,
+    quad: [[f32; 3]; 4],
+    normal: [f32; 3],
+    base_col: [f32; 3],
+    sun_dir: [f32; 3],
+    texture: Option<&RunnerMaterial>,
+) {
+    let shade = 0.34 + 0.66 * dot3(normal, sun_dir).max(0.0);
+    let c = base_col.map(|v| (v * shade).clamp(0.0, 1.0));
+    // Textured faces carry [u, v, light] in place of vertex colors.
+    let attrs = if texture.is_some() {
+        [[0., 1., shade], [1., 1., shade], [1., 0., shade], [0., 0., shade]]
+    } else {
+        [c; 4]
+    };
+    for tri in [[0, 1, 2], [0, 2, 3]] {
+        draw_world_triangle(
+            buf,
+            depth,
+            size,
+            cam,
+            tri.map(|i| quad[i]),
+            tri.map(|i| attrs[i]),
+            texture,
+        );
     }
 }
 
