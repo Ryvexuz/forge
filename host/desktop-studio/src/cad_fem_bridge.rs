@@ -2670,7 +2670,7 @@ mod tests {
             }
             retained = Some((foreign, b"another writer".to_vec()));
         } else {
-            let error = result.err().expect("publication should have failed");
+            let error = result.expect_err("publication should have failed");
             assert!(matches!(error, CadFemBridgeError::Io { .. }));
             assert!(db.records().eq(old.records()));
             for record in old.records() {
