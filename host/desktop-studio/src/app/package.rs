@@ -1615,6 +1615,69 @@ mod tests {
     }
 
     #[test]
+    fn package_stage_does_not_overwrite_a_late_payload_or_remove_replaced_assets() {
+        let dir = scratch("package-stage-replaced-assets");
+        let root = dir.join("stage");
+        let mut stage = PackageStage::new(StagingDir::create(root.clone()).unwrap());
+        let new = stage.create_tree(NEW_PACKAGE).unwrap();
+        let assets = new.join("assets");
+        let late = assets.join("hero_albedo.png");
+        fs::write(&late, "another export").unwrap();
+        assert!(stage.write(&late, b"our export").is_err());
+        assert_eq!(fs::read(&late).unwrap(), b"another export");
+
+        let manifest = new.join("PACKAGE_MANIFEST.txt");
+        stage.write(&manifest, b"our manifest").unwrap();
+        let moved = dir.join("moved");
+        fs::rename(&assets, &moved).unwrap();
+        fs::create_dir(&assets).unwrap();
+        assert!(stage.write(&assets.join("level.bslevel"), b"ours").is_err());
+        drop(stage);
+        assert!(!manifest.exists());
+        assert_eq!(fs::read_dir(&assets).unwrap().count(), 0);
+        assert_eq!(
+            fs::read(moved.join("hero_albedo.png")).unwrap(),
+            b"another export"
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn package_stage_discards_only_unchanged_committed_backups() {
+        let dir = scratch("package-stage-committed-backups");
+        let root = dir.join("stage");
+        let out = dir.join("game");
+        fs::create_dir_all(out.join("assets")).unwrap();
+        let mut stage = PackageStage::new(StagingDir::create(root.clone()).unwrap());
+        let new = stage.create_tree(NEW_PACKAGE).unwrap();
+        let old = stage.create_tree(OLD_PACKAGE).unwrap();
+        let first = "assets/level.bslevel";
+        let last = "PACKAGE_MANIFEST.txt";
+        for name in [first, last] {
+            fs::write(out.join(name), b"old").unwrap();
+            stage.write(&new.join(name), b"new").unwrap();
+        }
+        let before = inspect_members(&out).unwrap();
+        let after = inspect_members(&new).unwrap();
+        stage.backups = replace_package(&stage.folder, &out, &before, &after).unwrap();
+        // A new file arrives at a backup name between commit and cleanup.
+        let moved = dir.join("previous level");
+        fs::rename(old.join(first), &moved).unwrap();
+        fs::write(old.join(first), b"independent edit").unwrap();
+        let warning = stage.published().unwrap_err();
+        assert!(warning.contains(&root.display().to_string()), "{warning}");
+        drop(stage);
+        assert_eq!(fs::read(old.join(first)).unwrap(), b"independent edit");
+        assert_eq!(fs::read(moved).unwrap(), b"old");
+        assert!(!old.join(last).exists());
+        assert!(!new.exists());
+        for name in [first, last] {
+            assert_eq!(fs::read(out.join(name)).unwrap(), b"new");
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn interrupted_install_at_every_member_rolls_back_the_entire_set() {
         let dir = scratch("package-each-move");
         let out = dir.join("game");
