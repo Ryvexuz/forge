@@ -309,6 +309,7 @@ impl DesktopStudioApp {
             selected_entity_id,
             playtest,
             active_biome,
+            sun_angle_idx,
             mode_status,
             timeline_sample,
             hero_anim_phase,

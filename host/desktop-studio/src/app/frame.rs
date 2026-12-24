@@ -110,10 +110,16 @@ impl DesktopStudioApp {
     /// A composed frame belongs to one upload and one camera. Clear it
     /// before any early return or offline capture can reuse another source.
     pub(crate) fn invalidate_preview_frame(&mut self) {
+        self.invalidate_preview_shading();
+        self.last_cut = Default::default();
+    }
+
+    // A light edit can precede a Media snapshot. Keep the geometry selection
+    // but discard the pixels and submission status for the previous lighting.
+    fn invalidate_preview_shading(&mut self) {
         self.gpu_rgba_scratch.clear();
         self.last_gpu_cut_stats = None;
         self.preview_warning = None;
-        self.last_cut = Default::default();
     }
 
     pub(crate) fn activate_imported_dag(
@@ -186,6 +192,9 @@ impl DesktopStudioApp {
 
     pub(crate) fn refresh_environment(&mut self, terrain_rebuilt: bool) -> &'static SunPreset {
         self.sun_angle_idx %= SUN_PRESETS.len();
+        if self.viewport_inspector.quality_mode == ViewportQualityMode::Preview {
+            self.invalidate_preview_shading();
+        }
         let p = sun_preset(self.active_biome, self.sun_angle_idx).expect("normalized sun preset");
         // The same environment lights every subject. Loading a project sets
         // the sun before the mesh, while an artist can change it afterwards.
@@ -627,9 +636,7 @@ impl DesktopStudioApp {
     }
 
     fn render_current_frame(&mut self) -> Result<u64, String> {
-        self.gpu_rgba_scratch.clear();
-        self.last_gpu_cut_stats = None;
-        self.preview_warning = None;
+        self.invalidate_preview_shading();
         let camera_view = self.compute_camera_view();
         if self.showing_material() {
             self.compose_current_frame(&camera_view);
@@ -931,6 +938,9 @@ impl DesktopStudioApp {
             &state,
             instanced.as_ref().map(|(scene, cut)| (*scene, cut)),
             notice,
+            sun_preset(self.active_biome, self.sun_angle_idx)
+                .unwrap_or(&SUN_PRESETS[0])
+                .dir,
         );
     }
 }

@@ -950,7 +950,7 @@ impl ViewportRenderState<'_> {
 }
 
 pub fn render_studio_frame(fb: &mut StudioFramebuffer, state: &ViewportRenderState<'_>) {
-    render_frame_with_scene(fb, state, None, None);
+    render_frame_with_scene(fb, state, None, None, crate::SUN_PRESETS[0].dir);
 }
 
 /// Each instance item indexes its own mesh. Single-mesh cluster indices
@@ -961,6 +961,7 @@ type InstanceItems<'a> = (&'a DagScene, &'a InstancedCutSelection);
 struct FrameCut<'a> {
     instances: Option<InstanceItems<'a>>,
     warning: Option<&'a str>,
+    sun_dir: [f32; 3],
     source_tris: usize,
     active_tris: usize,
     hw: usize,
@@ -973,11 +974,13 @@ pub(crate) fn render_frame_with_scene(
     state: &ViewportRenderState<'_>,
     instances: Option<InstanceItems<'_>>,
     warning: Option<&str>,
+    sun_dir: [f32; 3],
 ) {
     let cut = match instances {
         Some((scene, selected)) => FrameCut {
             instances,
             warning,
+            sun_dir,
             source_tris: scene.total_instanced_tri_count(),
             active_tris: selected.active_tris,
             hw: selected.hw_items.len(),
@@ -987,6 +990,7 @@ pub(crate) fn render_frame_with_scene(
         None => FrameCut {
             instances,
             warning,
+            sun_dir,
             source_tris: state.dag.source_tri_count,
             active_tris: state.cut.active_tris,
             hw: state.cut.hw_clusters.len(),
@@ -2033,7 +2037,7 @@ fn render_adaptive_viewport(
             }
         }
     } else {
-        render_adaptive_cpu_fallback(fb, state, accent, clip, cut.instances);
+        render_adaptive_cpu_fallback(fb, state, accent, clip, cut);
     }
 
     let t_ui = Instant::now();
@@ -2279,8 +2283,9 @@ fn render_adaptive_cpu_fallback(
     state: &ViewportRenderState<'_>,
     accent: u32,
     clip: ClipRect,
-    instances: Option<InstanceItems<'_>>,
+    cut: FrameCut<'_>,
 ) {
+    let instances = cut.instances;
     let cam = CamBasis::from_camera(state.camera_view, clip);
     fb.clear_depth_rect(clip);
 
@@ -2314,7 +2319,7 @@ fn render_adaptive_cpu_fallback(
         }
     }
 
-    let sun_dir = norm3([0.45, 0.85, 0.30], [0.0, 1.0, 0.0]);
+    let sun_dir = norm3(cut.sun_dir, [0.0, 1.0, 0.0]);
     let mut proj_verts: Vec<Option<(f32, f32, f32)>> = Vec::with_capacity(128);
     let mut vert_cols: Vec<[f32; 3]> = Vec::with_capacity(128);
 
