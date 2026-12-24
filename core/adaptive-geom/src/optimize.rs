@@ -67,9 +67,7 @@ fn flatten_tris(indices: &[[u32; 3]]) -> Vec<u32> {
 
 #[inline]
 fn unflatten_tris(flat: &[u32]) -> Vec<[u32; 3]> {
-    flat.chunks_exact(3)
-        .map(|c| [c[0], c[1], c[2]])
-        .collect()
+    flat.as_chunks::<3>().0.to_vec()
 }
 
 #[inline]
@@ -159,6 +157,9 @@ pub fn optimize_mesh_vertex_fetch(
     (new_positions, unflatten_tris(&flat))
 }
 
+/// Optimized positions, normals, colors and triangle indices, in that order.
+pub type OptimizedMesh = (Vec<[f32; 3]>, Vec<[f32; 3]>, Vec<[f32; 3]>, Vec<[u32; 3]>);
+
 /// Full `meshopt` optimization pipeline: vertex cache -> overdraw -> vertex fetch across
 /// parallel position, normal, and color streams.
 pub fn optimize_mesh_pipeline(
@@ -166,7 +167,7 @@ pub fn optimize_mesh_pipeline(
     normals: &[[f32; 3]],
     colors: &[[f32; 3]],
     indices: &[[u32; 3]],
-) -> (Vec<[f32; 3]>, Vec<[f32; 3]>, Vec<[f32; 3]>, Vec<[u32; 3]>) {
+) -> OptimizedMesh {
     if indices.is_empty() || positions.is_empty() {
         return (
             positions.to_vec(),
@@ -313,9 +314,7 @@ pub fn build_meshlets(
         let ml = built.get(idx);
         let bounds = compute_meshlet_bounds(ml, &adapter);
         let tri_offset = triangle_indices.len() as u32;
-        for tri in ml.triangles.chunks_exact(3) {
-            triangle_indices.push([tri[0], tri[1], tri[2]]);
-        }
+        triangle_indices.extend_from_slice(ml.triangles.as_chunks::<3>().0);
         descriptors.push(MeshletDescriptor {
             vertex_offset: m.vertex_offset,
             triangle_offset: tri_offset,

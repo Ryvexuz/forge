@@ -10,13 +10,18 @@ pub(super) fn scatter(game: &PlayableGame, cam: &CamBasis, out: &mut Vec<Project
         LevelBiome::Alpine => ([0.13, 0.20, 0.27], [0.74, 0.82, 0.88]),
         LevelBiome::Volcanic => ([0.095, 0.053, 0.075], [0.47, 0.31, 0.27]),
     };
+    let density = match theme.biome {
+        LevelBiome::Forest => 0.47,
+        LevelBiome::Alpine => 0.085,
+        LevelBiome::Volcanic => 0.19,
+    };
     let extent = WORLD_HALF as i32;
     let range = |p: f32| (p.floor() as i32 - 22).max(-extent)..(p.floor() as i32 + 23).min(extent);
     for iz in range(cam.eye[2]) {
         for ix in range(cam.eye[0]) {
             let key = ((iz as u32 as u64) << 32) | ix as u32 as u64;
             let mut rng = SplitMix64::new(theme.canopy_seed ^ key);
-            if rng.range_f64(0., 1.) > 0.43 {
+            if rng.range_f64(0., 1.) > density {
                 continue;
             }
             let x = ix as f32 + rng.range_f64(0.18, 0.82) as f32;
@@ -57,8 +62,8 @@ pub(super) fn scatter(game: &PlayableGame, cam: &CamBasis, out: &mut Vec<Project
                     );
                 }
             } else {
-                let r = scale * 0.15;
-                let apex = [x + r * 0.25, y + r * 0.81, z];
+                let r = scale * rng.range_f64(0.07, 0.22) as f32;
+                let apex = [x + r * 0.25, y + r * 0.59, z];
                 let ring = [[x - r, z], [x, z - r * 0.74], [x + r, z], [x, z + r * 0.74]]
                     .map(|[a, b]| [a, game.terrain_height_at(a, b) - r * 0.16, b]);
                 for i in 0..4 {
