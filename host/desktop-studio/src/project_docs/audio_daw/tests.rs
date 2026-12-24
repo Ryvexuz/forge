@@ -54,3 +54,39 @@ fn archive_text_and_digest_match_the_session_form_when_it_fits() {
     assert!(prepare_archive(&payload).unwrap().daw_v2().is_some());
     assert!(prepare_archive("").unwrap_err().contains("empty"));
 }
+
+#[test]
+fn tracking_encodes_the_song_only_after_it_changes() {
+    let encodes = || SONG_ENCODES.get();
+    // Tracking must agree with hashing the whole document.
+    let check = |app: &DesktopStudioApp| {
+        let whole = capture_archive(app).unwrap().expect("open DAW");
+        let digest = tracking_digest(app).unwrap().expect("open DAW");
+        assert!(digest == sha256_hex(whole.as_bytes()));
+        digest
+    };
+
+    let mut app = long_song();
+    let saved = check(&app);
+    let first = encodes();
+    assert_eq!(check(&app), saved);
+    app.workspace.interactive.audio.toggle_step(0, 1);
+    assert_ne!(check(&app), saved);
+    app.workspace.interactive.audio.toggle_step(0, 1);
+    assert_eq!(check(&app), saved);
+    assert_eq!(encodes(), first, "the song did not change");
+
+    app.daw_workspace_mut().unwrap().set_bpm(136.0).unwrap();
+    assert_ne!(check(&app), saved);
+    app.daw_workspace_mut().unwrap().set_bpm(120.0).unwrap();
+    assert_eq!(check(&app), saved);
+
+    // An edit and its undo end at the saved content, so tracking is clean.
+    let before = encodes();
+    let ws = app.daw_workspace_mut().unwrap();
+    ws.set_master(0.5, false).unwrap();
+    assert_ne!(check(&app), saved);
+    assert!(app.daw_workspace_mut().unwrap().undo().unwrap());
+    assert_eq!(check(&app), saved);
+    assert_eq!(encodes(), before + 2);
+}

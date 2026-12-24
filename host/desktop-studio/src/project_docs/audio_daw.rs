@@ -23,6 +23,7 @@
 //! derived DAW renders (bounces, live reports, the CLAP discovery catalog) are
 //! not persisted: they are caches rebuilt from the persisted document.
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
@@ -32,7 +33,7 @@ use crate::document_undo::DocumentKind;
 use crate::studio_shell::{AudioMasterFx, AudioPatternState, StudioId, StudioMode};
 use daw::project::Format;
 use foundation::json::{JsonOptions, JsonValue, parse_json_with_options, to_json_canonical};
-use foundation::sha256::{bytes_to_hex, sha256_hex};
+use foundation::sha256::{Sha256Hasher, bytes_to_hex, sha256_hex};
 
 /// Canonical `StudioSessionData::studio_docs` key (distinct from unmanaged `"daw"`).
 pub const DOC_KEY: &str = "audio_daw";
@@ -364,8 +365,85 @@ pub fn dirty_digest(app: &DesktopStudioApp) -> Result<Option<String>, String> {
 
 /// [`dirty_digest`] for unsaved-change tracking, which must also compare songs
 /// that only a `.bsproject` can hold. Equal to it whenever both succeed.
+///
+/// It is the digest of [`capture_archive`]'s text. Tracking runs often and a
+/// song can be hundreds of megabytes of hex, so the hash of the song's part
+/// of that text is kept until the song or its tempo changes.
 pub(crate) fn tracking_digest(app: &DesktopStudioApp) -> Result<Option<String>, String> {
-    Ok(capture_archive(app)?.map(|payload| sha256_hex(payload.as_bytes())))
+    let Some(ws) = app.daw_workspace() else {
+        return dirty_digest(app);
+    };
+    // The document without a song is small. Canonical keys are sorted, so the
+    // song is its first member and everything after it is unaffected by it.
+    let pattern = AudioPatternDoc::from_state(&app.workspace.interactive.audio);
+    let frame = encode(&pattern, None, ARCHIVE)?;
+    let rest = frame
+        .strip_prefix(NO_SONG)
+        .ok_or("audio_daw canonical key order changed")?;
+    let key = (ws.project().revision(), ws.bpm().to_bits());
+    SONG_HASH.with_borrow_mut(|cache| {
+        let song = match cache {
+            Some(song) if song.key == key => song,
+            _ => cache.insert(SongHash::of(ws, key)?),
+        };
+        check_payload(song.len + rest.len(), ARCHIVE)?;
+        let mut hash = song.hash.clone();
+        hash.update(rest.as_bytes());
+        Ok(Some(hash.finalize_hex()))
+    })
+}
+
+/// Start of the canonical document, up to the value of `daw_v2`.
+const SONG_PREFIX: &str = "{\"daw_v2\":";
+/// Start of a canonical document without a song.
+const NO_SONG: &str = "{\"daw_v2\":null";
+
+/// Hash state after the canonical text up to the end of the song.
+struct SongHash {
+    /// Project revision and tempo bits: all that the song's text depends on.
+    key: (u64, u64),
+    hash: Sha256Hasher,
+    /// Bytes hashed.
+    len: usize,
+}
+
+impl SongHash {
+    fn of(ws: &DawWorkspace, key: (u64, u64)) -> Result<Self, String> {
+        #[cfg(test)]
+        SONG_ENCODES.set(SONG_ENCODES.get() + 1);
+        let song = to_json_canonical(&encode_daw(ws, ARCHIVE.project)?)
+            .map_err(|e| format!("failed to encode audio_daw JSON: {e}"))?;
+        let mut hash = Sha256Hasher::new();
+        hash.update(SONG_PREFIX.as_bytes());
+        hash.update(song.as_bytes());
+        Ok(Self {
+            key,
+            hash,
+            len: SONG_PREFIX.len() + song.len(),
+        })
+    }
+}
+
+thread_local! {
+    /// One entry is enough: an app has one song, and revisions are never
+    /// shared, so a different app or song only replaces it.
+    static SONG_HASH: RefCell<Option<SongHash>> = const { RefCell::new(None) };
+}
+
+#[cfg(test)]
+thread_local! {
+    static SONG_ENCODES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn check_payload(len: usize, bounds: Bounds) -> Result<(), String> {
+    if len > bounds.payload {
+        return Err(format!(
+            "encoded audio_daw payload ({len} bytes) exceeds limit ({} bytes); \
+             shorten DAW v2 audio takes or save them with the DAW's own .daw file",
+            bounds.payload
+        ));
+    }
+    Ok(())
 }
 
 fn default_pattern() -> AudioPatternDoc {
@@ -552,14 +630,7 @@ fn encode(
 
     let encoded = to_json_canonical(&JsonValue::Object(root))
         .map_err(|e| format!("failed to encode audio_daw JSON: {e}"))?;
-    if encoded.len() > bounds.payload {
-        return Err(format!(
-            "encoded audio_daw payload ({} bytes) exceeds limit ({} bytes); \
-             shorten DAW v2 audio takes or save them with the DAW's own .daw file",
-            encoded.len(),
-            bounds.payload
-        ));
-    }
+    check_payload(encoded.len(), bounds)?;
     Ok(encoded)
 }
 

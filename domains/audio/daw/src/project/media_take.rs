@@ -415,6 +415,7 @@ impl Project {
         &mut self,
         request: FlacTakeRequest<'_>,
     ) -> std::result::Result<FlacTakeImportReport, MediaTakeError> {
+        self.touch();
         let range = request.source_range;
         let frame_count_u64 = range
             .frame_count()
