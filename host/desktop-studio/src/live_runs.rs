@@ -638,7 +638,7 @@ impl DesktopStudioApp {
             let current = (run.source)(self).and_then(|current| {
                 // A previously indexed mix may itself be a clip in this edit.
                 if current && let Some(targets) = &media_targets {
-                    self.bound_footage()
+                    self.export_sources()
                         .check_outputs(targets.iter().map(PathBuf::as_path))?;
                 }
                 Ok(current)

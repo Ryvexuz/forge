@@ -111,6 +111,7 @@ impl DesktopStudioApp {
         target: PackageTarget,
         exe_override: Option<&Path>,
     ) -> Result<String, String> {
+        target.check_sources(self)?;
         let mut inputs = self.package_inputs()?;
         let player = PlayerSource::capture(exe_override)?;
         let package = target.stage(&mut inputs, player, &|_, _| Ok(()))?;
@@ -123,7 +124,7 @@ impl DesktopStudioApp {
         inputs: &PackageInputs,
     ) -> Result<String, String> {
         self.verify_invariants()?;
-        let status = package.publish()?;
+        let status = package.publish(self)?;
         self.record_package(inputs);
         Ok(inputs.publication_status(status))
     }
@@ -160,6 +161,7 @@ impl DesktopStudioApp {
         exe_override: Option<&Path>,
     ) -> Result<u64, String> {
         self.check_action_free(BackgroundAction::PackageGame)?;
+        target.check_sources(self)?;
         let mut inputs = self.package_inputs()?;
         // Resolve once at dispatch. A missing player still reports through
         // Jobs like other build errors, even if it appears while queued.
@@ -1131,6 +1133,14 @@ struct PackageTarget {
 }
 
 impl PackageTarget {
+    /// A verified package can itself supply Studio's open project or a clip.
+    /// Only its members are replaced. Other files beside them remain usable.
+    fn check_sources(&self, app: &DesktopStudioApp) -> Result<(), String> {
+        let paths: Vec<_> = members().map(|name| self.dir.join(name)).collect();
+        app.export_sources()
+            .check_outputs(paths.iter().map(PathBuf::as_path))
+    }
+
     fn update(path: &Path) -> Result<Self, String> {
         Self::capture(path, true, None)
     }
@@ -1240,7 +1250,7 @@ struct StagedPackage {
 }
 
 impl StagedPackage {
-    fn publish(self) -> Result<String, String> {
+    fn publish(self, app: &DesktopStudioApp) -> Result<String, String> {
         self.folder.check_owner()?;
         let new = self.folder.file(NEW_PACKAGE);
         if inspect_stage(&new)? != self.verified {
@@ -1248,6 +1258,8 @@ impl StagedPackage {
         }
         self.target.check()?;
         self.player.check()?;
+        // A binding or Save As can change even after a worker is ready.
+        self.target.check_sources(app)?;
         let dir = &self.target.dir;
         if entry(dir)?.is_none() || (cfg!(unix) && self.target.prompt_status.is_some()) {
             fs::rename(&new, dir).map_err(|e| {
@@ -1686,13 +1698,26 @@ mod tests {
 
     #[test]
     fn f9_distinguishes_running_cancel_from_a_failed_install_with_recovery_backup() {
-        use crate::jobs_panel::{JobPhase, JobStatus};
+        use crate::jobs_panel::{JobPhase, JobStatus, JobsPanelState};
         use crate::modes_ui::{JobsPanelAction, ModeUiAction, render_jobs_panel};
         use crate::viewport::{StudioFramebuffer, rgb};
         use std::sync::mpsc;
         use std::time::{Duration, Instant};
 
         const TIMEOUT: Duration = Duration::from_secs(120);
+        fn check_footer(fb: &StudioFramebuffer, text: &str) {
+            let mut expected = StudioFramebuffer::new(1280, 720);
+            expected.fill_rect(324, 584, 632, 14, rgb(25, 34, 49));
+            expected.draw_text(324, 584, 1, text, rgb(142, 222, 168));
+            for y in 584..598 {
+                let start = y * 1280 + 324;
+                assert!(
+                    fb.pixels()[start..start + 632] == expected.pixels()[start..start + 632],
+                    "F9 footer should show {text:?} on line {y}"
+                );
+            }
+        }
+
         let first = "assets/level.bslevel";
         let last = "export_manifest.json";
         for cancel in [true, false] {
@@ -1751,6 +1776,24 @@ mod tests {
                 app.execute_mode_ui_action(ModeUiAction::JobsPanel(JobsPanelAction::Cancel))
                     .unwrap();
                 assert_eq!(app.jobs_panel.job_phase(job), Some(JobPhase::Cancelling));
+                // Publication has been vetoed, but the worker still owns the stage.
+                // The legacy receipt stays available to callers of the action.
+                let receipt = format!("cancelled job #{job}");
+                assert_eq!(app.mode_status, receipt);
+                app.step_and_render().unwrap();
+                assert!(stage.is_dir());
+                assert!(!app.bg_pool.job_info(job).unwrap().completed);
+                let stopping = format!("Cancelling job #{job}. Publication blocked.");
+                check_footer(app.framebuffer(), &stopping);
+
+                let mut panel = JobsPanelState::new();
+                panel.refresh_from_app(&app).unwrap();
+                let mut fb = StudioFramebuffer::new(1280, 720);
+                render_jobs_panel(&mut fb, &panel, app.active_studio, None, &receipt);
+                check_footer(&fb, &stopping);
+                let newer = "Saved project with a warning";
+                render_jobs_panel(&mut fb, &panel, app.active_studio, None, newer);
+                check_footer(&fb, newer);
             }
             resume.send(()).unwrap();
             let until = Instant::now() + TIMEOUT;
@@ -1771,6 +1814,10 @@ mod tests {
                 assert_eq!(app.jobs_panel.job_phase(job), Some(JobPhase::Cancelled));
                 assert_eq!(fs::read(out.join(last)).unwrap(), b"old");
                 assert!(!stage.exists());
+                let receipt = format!("cancelled job #{job}");
+                let mut fb = StudioFramebuffer::new(1280, 720);
+                render_jobs_panel(&mut fb, &app.jobs_panel, app.active_studio, None, &receipt);
+                check_footer(&fb, &receipt);
             } else {
                 assert_eq!(app.jobs_panel.job_phase(job), Some(JobPhase::Failed));
                 let row = app.jobs_panel.selected_job().unwrap();
