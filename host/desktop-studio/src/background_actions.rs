@@ -910,6 +910,8 @@ impl DesktopStudioApp {
     }
 
     /// The job number of `action` if it has been started and not yet published.
+    /// For FEM this is the sole job in any view, or the visible document's
+    /// job if both the beam and the CAD study are running.
     #[must_use]
     pub fn background_action_job(&self, action: BackgroundAction) -> Option<u64> {
         self.active_action(action).map(|active| active.job.job_id())
@@ -1034,10 +1036,15 @@ impl DesktopStudioApp {
     /// withdraws an unaccepted edit, preserving any earlier history request.
     pub(crate) fn propose_sim_history(&mut self, redo: bool) -> Result<(), String> {
         let pending = self.pending_beam();
-        let withdraw =
-            !redo && pending.is_some_and(|r| matches!(r.operation, BeamOperation::Edit(_)));
+        let editing = pending.is_some_and(|r| matches!(r.operation, BeamOperation::Edit(_)));
+        if editing && redo {
+            // The proposed edit would branch here. Its old redo tail is
+            // retained for cancellation, never used to replace the proposal.
+            self.mode_status = "Nothing to redo while a Sim edit is pending".into();
+            return Ok(());
+        }
         let mut offset = pending.map_or(0, |r| r.offset);
-        if !withdraw {
+        if !editing {
             offset += if redo { 1 } else { -1 };
         }
         if offset == 0 {
