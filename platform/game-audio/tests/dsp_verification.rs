@@ -1,0 +1,1078 @@
+//! Analytical DSP and gameplay verification tests for `game-audio`.
+//!
+//! Every assertion compares rendered samples against closed-form analytical values rather than
+//! saved snapshots of earlier engine output.
+
+use std::f32::consts::{FRAC_PI_4, TAU};
+use std::sync::Arc;
+
+use game_audio::{
+    AudioEngine, AudioEvent, AudioLimits, BusId, DistanceModel, DopplerConfig, DuckingConfig,
+    EngineConfig, InteractiveMusic, LimiterConfig, Listener, LoopRegion, MixerConfig, MusicLayer,
+    OcclusionQuery, OcclusionResult, PlayParams, ReverbParams, ReverbZone, SincTable, SoundCone,
+    SoundCue, SoundData, SoundVariation, Source3D, SpeakerLayout, StealPolicy, VoicePriority,
+    ZoneBounds, db_to_linear,
+};
+
+const SR: u32 = 48_000;
+
+fn make_sine_mono(freq_hz: f32, frames: usize, amp: f32) -> Arc<SoundData> {
+    let samples: Vec<f32> = (0..frames)
+        .map(|i| amp * (TAU * freq_hz * (i as f32) / (SR as f32)).sin())
+        .collect();
+    SoundData::from_interleaved_f32(samples, SR, 1, &AudioLimits::for_memory())
+        .expect("valid sine clip")
+        .into_shared()
+}
+
+fn make_sine_stereo(freq_hz: f32, frames: usize, amp: f32) -> Arc<SoundData> {
+    let mut samples = Vec::with_capacity(frames * 2);
+    for i in 0..frames {
+        let v = amp * (TAU * freq_hz * (i as f32) / (SR as f32)).sin();
+        samples.push(v);
+        samples.push(v);
+    }
+    SoundData::from_interleaved_f32(samples, SR, 2, &AudioLimits::for_memory())
+        .expect("valid stereo sine clip")
+        .into_shared()
+}
+
+fn offline_config(layout: SpeakerLayout) -> EngineConfig {
+    EngineConfig {
+        mixer: MixerConfig {
+            sample_rate: SR,
+            layout,
+            max_voices: 128,
+            max_block_frames: 512,
+            steal_policy: StealPolicy::LowestPriorityThenQuietest,
+            doppler: DopplerConfig::default(),
+            ducking: DuckingConfig {
+                enabled: false,
+                ..DuckingConfig::default()
+            },
+            reverb: ReverbParams {
+                wet_level: 0.0,
+                ..ReverbParams::default()
+            },
+            limiter: LimiterConfig {
+                enabled: false,
+                lookahead_ms: 0.0,
+                ..LimiterConfig::default()
+            },
+            smooth_frames: Some(240),
+        },
+        ..EngineConfig::default()
+    }
+}
+
+fn channel_rms(interleaved: &[f32], channels: usize, ch: usize, skip_frames: usize) -> f32 {
+    let total_frames = interleaved.len() / channels;
+    let start = skip_frames.min(total_frames);
+    let count = total_frames - start;
+    if count == 0 {
+        return 0.0;
+    }
+    let mut sum_sq = 0.0_f64;
+    for f in start..total_frames {
+        let s = f64::from(interleaved[f * channels + ch]);
+        sum_sq += s * s;
+    }
+    (sum_sq / (count as f64)).sqrt() as f32
+}
+
+/// Evaluates the single-frequency DFT magnitude (normalized to peak sine amplitude) at `freq_hz`
+/// with a Hann window to suppress spectral leakage.
+fn goertzel_amplitude(samples: &[f32], sample_rate: f64, freq_hz: f64) -> f64 {
+    let n = samples.len();
+    if n == 0 {
+        return 0.0;
+    }
+    let omega = 2.0 * std::f64::consts::PI * freq_hz / sample_rate;
+    let mut re = 0.0_f64;
+    let mut im = 0.0_f64;
+    let mut win_sum = 0.0_f64;
+    for (i, &x) in samples.iter().enumerate() {
+        let w = 0.5 * (1.0 - (2.0 * std::f64::consts::PI * (i as f64) / (n as f64)).cos());
+        let v = f64::from(x) * w;
+        let phase = omega * (i as f64);
+        re += v * phase.cos();
+        im -= v * phase.sin();
+        win_sum += w;
+    }
+    2.0 * re.hypot(im) / win_sum
+}
+
+/// Estimates dominant frequency in `[min_hz, max_hz]` using coarse+fine DFT peak search.
+fn measure_dominant_freq(samples: &[f32], sample_rate: f64, min_hz: f64, max_hz: f64) -> f64 {
+    let mut best_f = min_hz;
+    let mut best_mag = -1.0_f64;
+    let mut f = min_hz;
+    while f <= max_hz {
+        let mag = goertzel_amplitude(samples, sample_rate, f);
+        if mag > best_mag {
+            best_mag = mag;
+            best_f = f;
+        }
+        f += 2.0;
+    }
+    // Fine refinement to 0.1 Hz around coarse peak.
+    let lo = (best_f - 3.0).max(min_hz);
+    let hi = (best_f + 3.0).min(max_hz);
+    let mut fine_f = lo;
+    while fine_f <= hi {
+        let mag = goertzel_amplitude(samples, sample_rate, fine_f);
+        if mag > best_mag {
+            best_mag = mag;
+            best_f = fine_f;
+        }
+        fine_f += 0.1;
+    }
+    best_f
+}
+
+#[test]
+fn distance_attenuation_matches_worked_out_values() {
+    let clip = make_sine_mono(1_000.0, 4_096, 1.0);
+    // Mono clip centered in stereo gives `L = R = sample * cos(pi/4)`, so combined stereo RMS
+    // equals `sqrt(rms_l^2 + rms_r^2) = clip_rms * attenuation = (1 / sqrt(2)) * attenuation`.
+    let base_rms = std::f32::consts::FRAC_1_SQRT_2;
+
+    let measure_atten = |model: DistanceModel, dist: f32| -> f32 {
+        let mut engine = AudioEngine::new_offline(offline_config(SpeakerLayout::Stereo));
+        let vid = engine.alloc_voice_id();
+        let mut params = PlayParams::new(vid);
+        params.spatial = Some(Source3D {
+            position: [0.0, 0.0, -dist],
+            distance_model: model,
+            ..Source3D::default()
+        });
+        engine
+            .play_memory_with_params(Arc::clone(&clip), params)
+            .unwrap();
+        let rendered = engine.render_frames(2_400).unwrap();
+        let rms_l = channel_rms(&rendered, 2, 0, 240);
+        let rms_r = channel_rms(&rendered, 2, 1, 240);
+        (rms_l * rms_l + rms_r * rms_r).sqrt() / base_rms
+    };
+
+    // 1. Inverse model: ref = 2.0, max = 50.0, rolloff = 1.0 => g(d) = 2 / (2 + (d - 2)) = 2 / d.
+    let inv = DistanceModel::Inverse {
+        ref_distance: 2.0,
+        max_distance: 50.0,
+        rolloff: 1.0,
+    };
+    for &(d, expected) in &[
+        (0.5_f32, 1.0_f32),
+        (2.0, 1.0),
+        (4.0, 0.5),
+        (8.0, 0.25),
+        (20.0, 0.1),
+        (80.0, 2.0 / 50.0),
+    ] {
+        let got = measure_atten(inv, d);
+        assert!(
+            (got - expected).abs() < 1e-3,
+            "inverse d={d}: got {got:.5}, expected {expected:.5}"
+        );
+    }
+
+    // 2. Linear model: ref = 5.0, max = 25.0 => g(d) = 1 - (d - 5) / 20.
+    let lin = DistanceModel::Linear {
+        ref_distance: 5.0,
+        max_distance: 25.0,
+    };
+    for &(d, expected) in &[
+        (2.0_f32, 1.0_f32),
+        (5.0, 1.0),
+        (10.0, 0.75),
+        (15.0, 0.50),
+        (20.0, 0.25),
+        (25.0, 0.0),
+        (40.0, 0.0),
+    ] {
+        let got = measure_atten(lin, d);
+        assert!(
+            (got - expected).abs() < 1e-3,
+            "linear d={d}: got {got:.5}, expected {expected:.5}"
+        );
+    }
+
+    // 3. Custom piecewise-linear curve.
+    let curve = DistanceModel::custom_curve(&[(0.0, 1.0), (10.0, 0.8), (20.0, 0.2), (40.0, 0.0)]);
+    for &(d, expected) in &[
+        (0.0_f32, 1.0_f32),
+        (5.0, 0.9),
+        (15.0, 0.5),
+        (30.0, 0.1),
+        (50.0, 0.0),
+    ] {
+        let got = measure_atten(curve, d);
+        assert!(
+            (got - expected).abs() < 1e-3,
+            "custom curve d={d}: got {got:.5}, expected {expected:.5}"
+        );
+    }
+}
+
+#[test]
+fn constant_power_pan_law_stereo_51_and_71() {
+    let clip = make_sine_mono(1_000.0, 2_048, 1.0);
+    let clip_rms = std::f32::consts::FRAC_1_SQRT_2;
+
+    // 1. Stereo constant-power pan law across pan positions [-1, -0.5, 0, +0.5, +1].
+    for &pan in &[-1.0_f32, -0.5, 0.0, 0.5, 1.0] {
+        let z = -(1.0 - pan * pan).max(0.0).sqrt();
+        let mut engine = AudioEngine::new_offline(offline_config(SpeakerLayout::Stereo));
+        let vid = engine.alloc_voice_id();
+        let mut params = PlayParams::new(vid);
+        params.spatial = Some(Source3D {
+            position: [pan * 2.0, 0.0, z * 2.0],
+            distance_model: DistanceModel::Inverse {
+                ref_distance: 10.0,
+                max_distance: 100.0,
+                rolloff: 1.0,
+            },
+            ..Source3D::default()
+        });
+        engine
+            .play_memory_with_params(Arc::clone(&clip), params)
+            .unwrap();
+        // 1056 - 96 = 960 frames = exact 20 periods of 1 kHz at 48 kHz (zero partial-period RMS bias).
+        let out = engine.render_frames(1_056).unwrap();
+        let gl = channel_rms(&out, 2, 0, 96) / clip_rms;
+        let gr = channel_rms(&out, 2, 1, 96) / clip_rms;
+
+        let expected_angle = (pan + 1.0) * FRAC_PI_4;
+        let exp_l = expected_angle.cos();
+        let exp_r = expected_angle.sin();
+        assert!(
+            (gl - exp_l).abs() < 1e-3 && (gr - exp_r).abs() < 1e-3,
+            "stereo pan={pan}: got ({gl:.4}, {gr:.4}), expected ({exp_l:.4}, {exp_r:.4})"
+        );
+        let power = gl * gl + gr * gr;
+        assert!(
+            (power - 1.0).abs() < 2e-3,
+            "stereo constant power violated at pan={pan}: L^2+R^2={power:.5}"
+        );
+    }
+
+    // 2. 5.1 & 7.1 constant-power VBAP across 36 azimuths (every 10 degrees) + exact speaker checks.
+    for layout in [SpeakerLayout::Surround51, SpeakerLayout::Surround71] {
+        let ch = layout.channels();
+        for deg in (-180..180).step_by(10) {
+            let az = (deg as f32).to_radians();
+            // Listener faces -Z, right is +X: pos = (sin(az), 0, -cos(az)) * 2.0.
+            let pos = [az.sin() * 2.0, 0.0, -az.cos() * 2.0];
+            let mut engine = AudioEngine::new_offline(offline_config(layout));
+            let vid = engine.alloc_voice_id();
+            let mut params = PlayParams::new(vid);
+            params.spatial = Some(Source3D {
+                position: pos,
+                distance_model: DistanceModel::Inverse {
+                    ref_distance: 10.0,
+                    max_distance: 100.0,
+                    rolloff: 1.0,
+                },
+                ..Source3D::default()
+            });
+            engine
+                .play_memory_with_params(Arc::clone(&clip), params)
+                .unwrap();
+            let out = engine.render_frames(1_056).unwrap();
+            let mut gains = vec![0.0_f32; ch];
+            let mut power = 0.0_f32;
+            for (c, g) in gains.iter_mut().enumerate().take(ch) {
+                let rms = channel_rms(&out, ch, c, 96) / clip_rms;
+                *g = rms;
+                power += rms * rms;
+            }
+            assert!(
+                gains[3] < 1e-6,
+                "{layout:?} deg={deg}: LFE channel must remain silent during panning"
+            );
+            assert!(
+                (power - 1.0).abs() < 2e-3,
+                "{layout:?} deg={deg}: constant power violated, sum(g^2)={power:.5}, gains={gains:?}"
+            );
+            if deg == 0 {
+                assert!(
+                    (gains[2] - 1.0).abs() < 1e-3,
+                    "{layout:?} 0 deg must isolate FC (ch 2), got {gains:?}"
+                );
+            }
+            if deg == 30 {
+                assert!(
+                    (gains[1] - 1.0).abs() < 1e-3,
+                    "{layout:?} +30 deg must isolate FR (ch 1), got {gains:?}"
+                );
+            }
+            if layout == SpeakerLayout::Surround71 && deg == 90 {
+                assert!(
+                    (gains[7] - 1.0).abs() < 1e-3,
+                    "7.1 +90 deg must isolate SR (ch 7), got {gains:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn doppler_frequency_matches_classical_physics() {
+    let f_src = 1_000.0_f32;
+    let clip = make_sine_mono(f_src, 24_000, 0.8);
+    let c = 343.0_f32;
+
+    // Approaching source at 34.3 m/s (0.1 Mach): exact f_obs = 1000 * 343 / (343 - 34.3) = 1111.111 Hz.
+    // Receding source at 34.3 m/s: exact f_obs = 1000 * 343 / (343 + 34.3) = 909.091 Hz.
+    // Moving listener + moving source: v_l = +17.15 toward, v_s = +34.3 toward:
+    // f_obs = 1000 * (343 + 17.15) / (343 - 34.3) = 1166.667 Hz.
+    let cases = [
+        (
+            "approaching",
+            [0.0, 0.0, 0.0],
+            [10.0, 0.0, 0.0],
+            [-34.3, 0.0, 0.0],
+            1000.0 * c / (c - 34.3),
+        ),
+        (
+            "receding",
+            [0.0, 0.0, 0.0],
+            [10.0, 0.0, 0.0],
+            [34.3, 0.0, 0.0],
+            1000.0 * c / (c + 34.3),
+        ),
+        (
+            "both_approaching",
+            [17.15, 0.0, 0.0],
+            [10.0, 0.0, 0.0],
+            [-34.3, 0.0, 0.0],
+            1000.0 * (c + 17.15) / (c - 34.3),
+        ),
+    ];
+
+    for (label, listener_vel, src_pos, src_vel, expected_hz) in cases {
+        let mut engine = AudioEngine::new_offline(offline_config(SpeakerLayout::Stereo));
+        engine
+            .set_listener(Listener {
+                position: [0.0, 0.0, 0.0],
+                velocity: listener_vel,
+                ..Listener::default()
+            })
+            .unwrap();
+        let vid = engine.alloc_voice_id();
+        let mut params = PlayParams::new(vid);
+        params.spatial = Some(Source3D {
+            position: src_pos,
+            velocity: src_vel,
+            distance_model: DistanceModel::Inverse {
+                ref_distance: 20.0,
+                max_distance: 200.0,
+                rolloff: 1.0,
+            },
+            ..Source3D::default()
+        });
+        engine
+            .play_memory_with_params(Arc::clone(&clip), params)
+            .unwrap();
+
+        let rendered = engine.render_frames(8_192).unwrap();
+        // Extract right channel (source is at +X).
+        let right: Vec<f32> = rendered.iter().skip(1).step_by(2).copied().collect();
+        let measured = measure_dominant_freq(&right[512..7_680], f64::from(SR), 700.0, 1_400.0);
+        assert!(
+            (measured - f64::from(expected_hz)).abs() < 1.5,
+            "Doppler `{label}`: measured {measured:.2} Hz, expected {expected_hz:.2} Hz"
+        );
+    }
+}
+
+#[test]
+fn resampler_frequency_response_and_aliasing_suppression() {
+    let sinc = SincTable::new();
+    let n_in = 8_192usize;
+    let n_out = 4_096usize;
+
+    // 1. Passband flatness at non-integer pitch down (ratio = 0.73) across 1, 5, 10, 14 kHz.
+    let ratio_down = 0.73_f64;
+    for &freq_in in &[1_000.0_f64, 5_000.0, 10_000.0, 14_000.0] {
+        let src: Vec<f32> = (0..n_in)
+            .map(|i| {
+                (2.0 * std::f64::consts::PI * freq_in * (i as f64) / f64::from(SR)).sin() as f32
+            })
+            .collect();
+        let mut out = Vec::with_capacity(n_out);
+        let mut frame_buf = [0.0_f32; 8];
+        for i in 0..n_out {
+            let pos = 64.0 + (i as f64) * ratio_down;
+            sinc.sample_frame(&src, 1, n_in, pos, ratio_down, None, false, &mut frame_buf);
+            out.push(frame_buf[0]);
+        }
+        let expected_freq_out = freq_in * ratio_down;
+        let amp = goertzel_amplitude(&out[256..n_out - 256], f64::from(SR), expected_freq_out);
+        let err_db = 20.0 * amp.log10();
+        assert!(
+            err_db.abs() < 0.25,
+            "resampler passband at {freq_in} Hz (ratio {ratio_down}): gain error {err_db:.3} dB exceeds +/-0.25 dB"
+        );
+    }
+
+    // 2. Aliasing rejection when pitching UP by 2.0x:
+    // Source tone at 15 kHz -> naive 2x step maps to 30 kHz -> aliases to 48 - 30 = 18 kHz!
+    // Band-limited Kaiser-sinc downsampler must suppress the 18 kHz alias by > 55 dB.
+    let ratio_up = 2.0_f64;
+    let alias_src_hz = 15_000.0_f64;
+    let aliased_hz = f64::from(SR) - alias_src_hz * ratio_up; // 18,000 Hz
+    let src: Vec<f32> = (0..n_in)
+        .map(|i| {
+            (2.0 * std::f64::consts::PI * alias_src_hz * (i as f64) / f64::from(SR)).sin() as f32
+        })
+        .collect();
+    let mut out = Vec::with_capacity(n_out / 2);
+    let mut frame_buf = [0.0_f32; 8];
+    for i in 0..(n_out / 2) {
+        let pos = 64.0 + (i as f64) * ratio_up;
+        sinc.sample_frame(&src, 1, n_in, pos, ratio_up, None, false, &mut frame_buf);
+        out.push(frame_buf[0]);
+    }
+    let alias_amp = goertzel_amplitude(&out[128..out.len() - 128], f64::from(SR), aliased_hz);
+    let alias_db = 20.0 * alias_amp.max(1e-9).log10();
+    assert!(
+        alias_db < -55.0,
+        "resampler aliasing at 2x pitch-up of 15 kHz: 18 kHz alias is {alias_db:.2} dB (must be < -55 dB)"
+    );
+
+    // 3. Polyphase output accuracy vs direct Kaiser-sinc reference across pitch ratios (must be < -60 dB).
+    for &(label, ratio, freq_in) in &[
+        ("pitch_down_0.73x_4k", 0.73_f64, 4_000.0_f64),
+        ("pitch_up_1.15x_4k", 1.15_f64, 4_000.0_f64),
+        ("pitch_up_1.35x_4k", 1.35_f64, 4_000.0_f64),
+        ("pitch_up_1.80x_3k", 1.80_f64, 3_000.0_f64),
+    ] {
+        let src: Vec<f32> = (0..n_in)
+            .map(|i| {
+                (2.0 * std::f64::consts::PI * freq_in * (i as f64) / f64::from(SR)).sin() as f32
+            })
+            .collect();
+        let mut cursor = 64.0_f64;
+        let mut has_looped = false;
+        let mut poly_out = vec![0.0_f32; 1_024];
+        let produced = sinc.resample_mono_block(
+            &src,
+            n_in,
+            &mut cursor,
+            &mut has_looped,
+            ratio,
+            None,
+            &mut poly_out,
+        );
+        assert_eq!(produced, 1_024);
+
+        let mut err_sq = 0.0_f64;
+        let mut ref_sq = 0.0_f64;
+        for (i, &got) in poly_out.iter().enumerate() {
+            let pos = 64.0 + (i as f64) * ratio;
+            let expected = sinc.reference_mono_sample(&src, n_in, pos, ratio, None, false);
+            let diff = f64::from(got - expected);
+            err_sq += diff * diff;
+            ref_sq += f64::from(expected) * f64::from(expected);
+        }
+        let diff_db = 10.0 * (err_sq / ref_sq.max(1e-18)).max(1e-18).log10();
+        println!("polyphase vs reference [{label}]: {diff_db:.2} dB");
+        assert!(
+            diff_db < -60.0,
+            "polyphase [{label}] deviated too far from direct reference: {diff_db:.2} dB"
+        );
+    }
+}
+
+#[test]
+fn loop_points_are_exact_to_the_sample_and_seamless() {
+    // 1. Exact per-sample index check on stereo 2D clip (unity gain, 1.0x pitch, no limiter delay).
+    let total_frames = 200usize;
+    let loop_start = 40u64;
+    let loop_end = 100u64;
+    let loop_len = (loop_end - loop_start) as usize;
+    let mut samples = Vec::with_capacity(total_frames * 2);
+    for i in 0..total_frames {
+        let v = (i as f32) / (total_frames as f32);
+        samples.push(v);
+        samples.push(-v);
+    }
+    let clip = SoundData::from_interleaved_f32(samples, SR, 2, &AudioLimits::for_memory())
+        .unwrap()
+        .into_shared();
+
+    let mut engine = AudioEngine::new_offline(offline_config(SpeakerLayout::Stereo));
+    let vid = engine.alloc_voice_id();
+    let mut params = PlayParams::new(vid);
+    params.loop_region = LoopRegion::new(loop_start, loop_end);
+    engine.play_memory_with_params(clip, params).unwrap();
+
+    // Render intro (40 frames) + 5 full loops (300 frames) = 340 frames.
+    let out = engine.render_frames(340).unwrap();
+    for frame in 0..340 {
+        let expected_src_frame = if frame < loop_start as usize {
+            frame
+        } else {
+            loop_start as usize + ((frame - loop_start as usize) % loop_len)
+        };
+        let exp = (expected_src_frame as f32) / (total_frames as f32);
+        let got_l = out[frame * 2];
+        let got_r = out[frame * 2 + 1];
+        assert!(
+            (got_l - exp).abs() < 1e-6 && (got_r + exp).abs() < 1e-6,
+            "loop mismatch at output frame {frame} (expected src frame {expected_src_frame}): got ({got_l}, {got_r}), expected ({exp}, {})",
+            -exp
+        );
+    }
+
+    // 2. Seamlessness with fractional pitch (1.23x) across a period-aligned sine loop (480 Hz -> 100 frames/period).
+    let period_sine = make_sine_stereo(480.0, 600, 0.5);
+    let mut engine2 = AudioEngine::new_offline(offline_config(SpeakerLayout::Stereo));
+    let vid2 = engine2.alloc_voice_id();
+    let mut params2 = PlayParams::new(vid2);
+    params2.pitch = 1.23;
+    params2.loop_region = LoopRegion::new(100, 300); // exact 2 periods of 480 Hz
+    engine2
+        .play_memory_with_params(period_sine, params2)
+        .unwrap();
+    let out2 = engine2.render_frames(1_200).unwrap();
+    // Analytical max derivative of 480*1.23 = 590.4 Hz sine at amp 0.5: 0.5 * 2*pi*590.4/48000 = 0.03864.
+    let mut max_delta = 0.0_f32;
+    for f in 10..1_200 {
+        let d = (out2[f * 2] - out2[(f - 1) * 2]).abs();
+        max_delta = max_delta.max(d);
+    }
+    assert!(
+        max_delta < 0.045,
+        "fractional-pitch loop produced discontinuity: max delta {max_delta:.5}"
+    );
+}
+
+#[test]
+fn limiter_never_exceeds_ceiling_on_overload_and_impulses() {
+    let ceiling_db = -1.0_f32;
+    let ceiling_lin = db_to_linear(ceiling_db);
+    let mut cfg = offline_config(SpeakerLayout::Stereo);
+    cfg.mixer.limiter = LimiterConfig {
+        enabled: true,
+        ceiling_db,
+        lookahead_ms: 2.0,
+        release_ms: 40.0,
+    };
+
+    let mut engine = AudioEngine::new_offline(cfg);
+    let loud_sine = make_sine_stereo(440.0, 4_800, 0.9);
+    // 16 simultaneous voices summing to ~14.4 linear (+23 dBFS!).
+    for _ in 0..16 {
+        engine
+            .play_memory(Arc::clone(&loud_sine), BusId::Effects, 1.0)
+            .unwrap();
+    }
+    // Also inject a sudden 4.0-amplitude impulse mid-render.
+    let mut imp_samples = vec![0.0_f32; 256 * 2];
+    imp_samples[100] = 4.0;
+    imp_samples[101] = -4.0;
+    let impulse = SoundData::from_interleaved_f32(imp_samples, SR, 2, &AudioLimits::for_memory())
+        .unwrap()
+        .into_shared();
+    let vid = engine.alloc_voice_id();
+    let mut p = PlayParams::new(vid);
+    p.start_frame = 1_000;
+    engine.play_memory_with_params(impulse, p).unwrap();
+
+    let out = engine.render_frames(4_800).unwrap();
+    let peak = out.iter().fold(0.0_f32, |acc, &s| acc.max(s.abs()));
+    assert!(
+        peak <= ceiling_lin + 1e-6,
+        "limiter ceiling exceeded: peak={peak:.6}, ceiling={ceiling_lin:.6} ({ceiling_db} dBFS)"
+    );
+    // Ensure signal actually reached close to the ceiling (limiter is limiting, not muting).
+    assert!(
+        peak > ceiling_lin * 0.85,
+        "limiter output unexpectedly quiet: peak={peak:.6}, ceiling={ceiling_lin:.6}"
+    );
+}
+
+#[test]
+fn no_clicks_on_stop_gain_jump_bus_change_or_steal() {
+    // 440 Hz stereo sine at amp 0.5 => analytical max sample-to-sample slope =
+    // 0.5 * 2*pi*440/48000 = 0.028798. Any unsmoothed cut/mute/jump produces a ~0.5 step click.
+    // Smooth 5 ms (240-sample) ramps add at most 0.5 / 240 = 0.0021 to the slope, so every
+    // transition must stay strictly below 0.042!
+    const CLICK_LIMIT: f32 = 0.042;
+    let sine = make_sine_stereo(440.0, 24_000, 0.5);
+
+    let max_step_delta = |samples: &[f32]| -> f32 {
+        let frames = samples.len() / 2;
+        let mut max_d = 0.0_f32;
+        for f in 1..frames {
+            let dl = (samples[f * 2] - samples[(f - 1) * 2]).abs();
+            let dr = (samples[f * 2 + 1] - samples[(f - 1) * 2 + 1]).abs();
+            max_d = max_d.max(dl).max(dr);
+        }
+        max_d
+    };
+
+    // 1. Mid-wave voice stop (at wave peak).
+    {
+        let mut engine = AudioEngine::new_offline(offline_config(SpeakerLayout::Stereo));
+        let vid = engine
+            .play_memory(Arc::clone(&sine), BusId::Effects, 1.0)
+            .unwrap();
+        let mut all = engine.render_frames(512).unwrap();
+        engine.stop_voice(vid, None).unwrap();
+        all.extend(engine.render_frames(1_024).unwrap());
+        let d = max_step_delta(&all);
+        assert!(
+            d < CLICK_LIMIT,
+            "voice stop clicked: max delta {d:.5} >= {CLICK_LIMIT}"
+        );
+        // Verify tail settled to exact silence.
+        let tail_peak = all[all.len() - 200..]
+            .iter()
+            .fold(0.0_f32, |a, &s| a.max(s.abs()));
+        assert!(
+            tail_peak < 1e-6,
+            "voice stop did not reach silence: {tail_peak}"
+        );
+    }
+
+    // 2. Bus volume jump (1.0 -> 0.1 -> 1.0), bus mute & unmute, and bus low-pass toggle.
+    {
+        let mut engine = AudioEngine::new_offline(offline_config(SpeakerLayout::Stereo));
+        let _vid = engine
+            .play_memory(Arc::clone(&sine), BusId::Music, 1.0)
+            .unwrap();
+        let mut all = engine.render_frames(512).unwrap();
+        engine.set_bus_volume(BusId::Music, 0.1, None).unwrap();
+        all.extend(engine.render_frames(512).unwrap());
+        engine.set_bus_mute(BusId::Music, true, None).unwrap();
+        all.extend(engine.render_frames(512).unwrap());
+        engine.set_bus_mute(BusId::Music, false, None).unwrap();
+        engine.set_bus_volume(BusId::Music, 1.0, None).unwrap();
+        all.extend(engine.render_frames(512).unwrap());
+        engine.set_bus_low_pass(BusId::Music, Some(600.0)).unwrap();
+        all.extend(engine.render_frames(512).unwrap());
+        engine.set_bus_low_pass(BusId::Music, None).unwrap();
+        all.extend(engine.render_frames(512).unwrap());
+
+        let d = max_step_delta(&all);
+        assert!(
+            d < CLICK_LIMIT,
+            "bus volume/mute/LPF transitions clicked: max delta {d:.5} >= {CLICK_LIMIT}"
+        );
+    }
+
+    // 3. Voice steal mid-wave: 128 voices (1 loud 440 Hz sine at priority 1 + 127 silent voices at priority 200),
+    // stolen by a new silent voice at priority 100 -> declick tail must prevent a step click!
+    {
+        let mut engine = AudioEngine::new_offline(offline_config(SpeakerLayout::Stereo));
+        let silent = SoundData::from_interleaved_f32(
+            vec![0.0_f32; 4_800 * 2],
+            SR,
+            2,
+            &AudioLimits::for_memory(),
+        )
+        .unwrap()
+        .into_shared();
+        let vid0 = engine.alloc_voice_id();
+        let mut p0 = PlayParams::new(vid0);
+        p0.priority = VoicePriority(1);
+        engine
+            .play_memory_with_params(Arc::clone(&sine), p0)
+            .unwrap();
+        for _ in 1..128 {
+            let vid = engine.alloc_voice_id();
+            let mut p = PlayParams::new(vid);
+            p.priority = VoicePriority(200);
+            engine
+                .play_memory_with_params(Arc::clone(&silent), p)
+                .unwrap();
+        }
+        let mut all = engine.render_frames(512).unwrap();
+        let thief = engine.alloc_voice_id();
+        let mut pt = PlayParams::new(thief);
+        pt.priority = VoicePriority(100);
+        engine.play_memory_with_params(silent, pt).unwrap();
+        all.extend(engine.render_frames(512).unwrap());
+        let d = max_step_delta(&all);
+        assert!(
+            d < CLICK_LIMIT,
+            "voice steal clicked: max delta {d:.5} >= {CLICK_LIMIT}"
+        );
+    }
+}
+
+#[test]
+fn sample_accurate_start_and_timeline_markers() {
+    let mut raw_clip =
+        SoundData::from_interleaved_f32(vec![0.5_f32; 400 * 2], SR, 2, &AudioLimits::for_memory())
+            .unwrap();
+    raw_clip.add_marker(101, 50, "hit").unwrap();
+    raw_clip.add_marker(202, 150, "accent").unwrap();
+    let clip = raw_clip.into_shared();
+
+    let mut engine = AudioEngine::new_offline(offline_config(SpeakerLayout::Stereo));
+    let vid = engine.alloc_voice_id();
+    let mut params = PlayParams::new(vid);
+    params.start_frame = 37;
+    params.loop_region = LoopRegion::new(0, 200);
+    params.copy_markers_from(&clip);
+    engine.play_memory_with_params(clip, params).unwrap();
+
+    // Render 500 frames (starts at 37; loop 0: 37..237, loop 1: 237..437, loop 2: 437..500).
+    let out = engine.render_frames(500).unwrap();
+    for f in 0..37 {
+        assert_eq!(
+            out[f * 2],
+            0.0,
+            "expected exact zero before start_frame at {f}"
+        );
+        assert_eq!(out[f * 2 + 1], 0.0);
+    }
+    assert!(
+        (out[37 * 2] - 0.5).abs() < 1e-6,
+        "expected exact first sample at frame 37, got {}",
+        out[37 * 2]
+    );
+
+    let events = engine.poll_events();
+    let markers: Vec<(u32, u64)> = events
+        .into_iter()
+        .filter_map(|e| match e {
+            AudioEvent::MarkerPassed {
+                voice_id,
+                marker_id,
+                mixer_frame,
+            } if voice_id == vid => Some((marker_id, mixer_frame)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        markers,
+        vec![
+            (101, 37 + 50),
+            (202, 37 + 150),
+            (101, 237 + 50),
+            (202, 237 + 150),
+            (101, 437 + 50),
+        ]
+    );
+}
+
+#[test]
+fn voice_priorities_and_stealing_at_128_voices() {
+    let clip = make_sine_stereo(440.0, 24_000, 0.05);
+    let mut engine = AudioEngine::new_offline(offline_config(SpeakerLayout::Stereo));
+
+    // Fill all 128 voices: voice 0 has priority 10 (lowest), voices 1..128 have priority 200.
+    let lowest_id = engine.alloc_voice_id();
+    let mut p0 = PlayParams::new(lowest_id);
+    p0.priority = VoicePriority(10);
+    engine
+        .play_memory_with_params(Arc::clone(&clip), p0)
+        .unwrap();
+
+    for _ in 1..128 {
+        let id = engine.alloc_voice_id();
+        let mut p = PlayParams::new(id);
+        p.priority = VoicePriority(200);
+        engine
+            .play_memory_with_params(Arc::clone(&clip), p)
+            .unwrap();
+    }
+    let _ = engine.render_frames(64).unwrap();
+    assert_eq!(
+        engine.offline_mixer_mut().unwrap().active_voice_count(),
+        128
+    );
+
+    // 1. Incoming voice with priority 50 MUST steal `lowest_id` (priority 10).
+    let thief_id = engine.alloc_voice_id();
+    let mut p_thief = PlayParams::new(thief_id);
+    p_thief.priority = VoicePriority(50);
+    engine
+        .play_memory_with_params(Arc::clone(&clip), p_thief)
+        .unwrap();
+    let _ = engine.render_frames(64).unwrap();
+
+    let events = engine.poll_events();
+    assert!(
+        events.iter().any(|e| matches!(
+            e,
+            AudioEvent::VoiceStolen {
+                voice_id,
+                by_voice_id,
+                ..
+            } if *voice_id == lowest_id && *by_voice_id == thief_id
+        )),
+        "expected lowest-priority voice {lowest_id:?} to be stolen by {thief_id:?}, events={events:?}"
+    );
+
+    // 2. Incoming voice with priority 20 cannot steal priority 50 or 200 -> must be rejected!
+    let rejected_id = engine.alloc_voice_id();
+    let mut p_rej = PlayParams::new(rejected_id);
+    p_rej.priority = VoicePriority(20);
+    engine.play_memory_with_params(clip, p_rej).unwrap();
+    let _ = engine.render_frames(64).unwrap();
+
+    let events2 = engine.poll_events();
+    assert!(
+        events2.iter().any(|e| matches!(
+            e,
+            AudioEvent::VoiceRejected { voice_id, .. } if *voice_id == rejected_id
+        )),
+        "expected lower-priority voice to be rejected, events={events2:?}"
+    );
+}
+
+#[test]
+fn sidechain_ducking_attenuates_music_under_voice() {
+    let music_clip = make_sine_stereo(220.0, 48_000, 0.5);
+    let voice_clip = make_sine_stereo(880.0, 12_000, 0.6);
+
+    let mut cfg = offline_config(SpeakerLayout::Stereo);
+    cfg.mixer.ducking = DuckingConfig {
+        enabled: true,
+        threshold_db: -30.0,
+        duck_db: -12.0,
+        attack_ms: 10.0,
+        release_ms: 50.0,
+    };
+    let mut engine = AudioEngine::new_offline(cfg);
+
+    engine.play_memory(music_clip, BusId::Music, 1.0).unwrap();
+    // Baseline music level (no voice active).
+    let before = engine.render_frames(4_800).unwrap();
+    let rms_before = channel_rms(&before, 2, 0, 500);
+
+    // Trigger dialogue on Voice bus, mute Voice bus after side-chain? No, Voice feeds side-chain
+    // and Master; instead measure Music at 220 Hz via Goertzel so 880 Hz voice doesn't pollute!
+    engine.play_memory(voice_clip, BusId::Voice, 1.0).unwrap();
+    let during = engine.render_frames(12_000).unwrap();
+    let during_l: Vec<f32> = during.iter().step_by(2).copied().collect();
+    let music_amp_during =
+        goertzel_amplitude(&during_l[4_800..11_000], f64::from(SR), 220.0) as f32;
+    let before_l: Vec<f32> = before.iter().step_by(2).copied().collect();
+    let music_amp_before = goertzel_amplitude(&before_l[500..4_500], f64::from(SR), 220.0) as f32;
+
+    let duck_ratio_db = 20.0 * (music_amp_during / music_amp_before).log10();
+    assert!(
+        (duck_ratio_db - (-12.0)).abs() < 0.8,
+        "expected ~-12 dB music ducking under voice, got {duck_ratio_db:.2} dB (before rms={rms_before:.4})"
+    );
+
+    // After voice ends, music recovers back toward 0 dB.
+    let after = engine.render_frames(16_000).unwrap();
+    let after_l: Vec<f32> = after.iter().step_by(2).copied().collect();
+    let music_amp_after = goertzel_amplitude(&after_l[10_000..15_500], f64::from(SR), 220.0) as f32;
+    let recovered_db = 20.0 * (music_amp_after / music_amp_before).log10();
+    assert!(
+        recovered_db > -1.0,
+        "expected music to recover after voice ended, got {recovered_db:.2} dB"
+    );
+}
+
+#[test]
+fn sound_cones_occlusion_hook_and_reverb_zones() {
+    let clip = make_sine_mono(2_000.0, 24_000, 0.8);
+
+    // 1. Sound cone: inner = 60 deg, outer = 180 deg, outer_gain = 0.25.
+    let cone = SoundCone {
+        inner_angle_rad: 60.0_f32.to_radians(),
+        outer_angle_rad: 180.0_f32.to_radians(),
+        outer_gain: 0.25,
+        outer_lpf_hz: None,
+    };
+    let measure_cone = |src_dir: [f32; 3]| -> f32 {
+        let mut engine = AudioEngine::new_offline(offline_config(SpeakerLayout::Stereo));
+        let vid = engine.alloc_voice_id();
+        let mut p = PlayParams::new(vid);
+        p.spatial = Some(Source3D {
+            position: [0.0, 0.0, -5.0],
+            direction: src_dir,
+            distance_model: DistanceModel::Inverse {
+                ref_distance: 10.0,
+                max_distance: 100.0,
+                rolloff: 1.0,
+            },
+            cone,
+            ..Source3D::default()
+        });
+        engine
+            .play_memory_with_params(Arc::clone(&clip), p)
+            .unwrap();
+        let out = engine.render_frames(1_200).unwrap();
+        let l = channel_rms(&out, 2, 0, 100);
+        let r = channel_rms(&out, 2, 1, 100);
+        (l * l + r * r).sqrt()
+    };
+    // Source at (0,0,-5), listener at origin => dir_to_listener is (0,0,+1).
+    let on_axis = measure_cone([0.0, 0.0, 1.0]);
+    let off_axis_90 = measure_cone([1.0, 0.0, 0.0]); // half-angle 90 deg -> full angle 180 deg -> outer!
+    let ratio = off_axis_90 / on_axis;
+    assert!(
+        (ratio - 0.25).abs() < 1e-2,
+        "cone outer gain ratio: got {ratio:.4}, expected 0.25"
+    );
+
+    // 2. Occlusion hook + Reverb zone manager.
+    struct WallOcclusion;
+    impl OcclusionQuery for WallOcclusion {
+        fn query(&self, _listener: [f32; 3], source: [f32; 3]) -> OcclusionResult {
+            if source[0] > 5.0 {
+                OcclusionResult::from_factor(1.0, -12.0, 500.0)
+            } else {
+                OcclusionResult::unobstructed()
+            }
+        }
+    }
+
+    let mut cfg = offline_config(SpeakerLayout::Stereo);
+    cfg.mixer.reverb = ReverbParams {
+        decay_secs: 1.5,
+        damping: 0.2,
+        pre_delay_ms: 5.0,
+        wet_level: 0.0,
+        room_size: 1.0,
+    };
+    let mut engine = AudioEngine::new_offline(cfg);
+    engine.reverb_zones_mut().add_zone(ReverbZone {
+        id: 1,
+        bounds: ZoneBounds::Sphere {
+            center: [0.0, 0.0, 0.0],
+            radius: 10.0,
+        },
+        priority: 10,
+        fade_distance: 2.0,
+        wet_send: 0.8,
+        params: ReverbParams {
+            decay_secs: 2.0,
+            damping: 0.2,
+            pre_delay_ms: 5.0,
+            wet_level: 0.9,
+            room_size: 1.0,
+        },
+    });
+
+    // Play a short burst behind the wall at x = 8.0 and update environment hooks.
+    let burst = make_sine_mono(2_000.0, 2_400, 0.8);
+    let vid = engine.alloc_voice_id();
+    let mut p = PlayParams::new(vid);
+    p.spatial = Some(Source3D {
+        position: [8.0, 0.0, 0.0],
+        distance_model: DistanceModel::Inverse {
+            ref_distance: 20.0,
+            max_distance: 100.0,
+            rolloff: 1.0,
+        },
+        ..Source3D::default()
+    });
+    engine.play_memory_with_params(burst, p).unwrap();
+    engine.update_environment(Some(&WallOcclusion)).unwrap();
+
+    // Render burst + reverb tail (total 12,000 frames; dry burst ends at 2,400).
+    let out = engine.render_frames(12_000).unwrap();
+    // Occlusion (-12 dB + 500 Hz LPF on 2 kHz tone) must heavily attenuate the dry burst.
+    let dry_rms = channel_rms(&out[..2_400 * 2], 2, 1, 400);
+    assert!(
+        dry_rms < 0.05,
+        "occluded 2 kHz tone should be strongly attenuated by -12 dB + 500 Hz LPF, got rms={dry_rms:.4}"
+    );
+    // Reverb zone must produce audible decay tail well after the dry burst ended at frame 2,400!
+    let tail_rms = channel_rms(&out[4_000 * 2..10_000 * 2], 2, 0, 0);
+    assert!(
+        tail_rms > 1e-4,
+        "expected reverb tail from active ReverbZone, got tail_rms={tail_rms:.6}"
+    );
+}
+
+#[test]
+fn randomized_sound_cue_interactive_music_and_offline_determinism() {
+    let a = make_sine_stereo(220.0, 4_800, 0.3);
+    let b = make_sine_stereo(440.0, 4_800, 0.3);
+    let c = make_sine_stereo(660.0, 4_800, 0.3);
+
+    // 1. SoundCue weighted selection, avoid_repeat, pitch/gain bounds, and determinism.
+    let build_cue = || {
+        let mut cue = SoundCue::new(vec![
+            SoundVariation::new(Arc::clone(&a)).with_weight(1.0),
+            SoundVariation::new(Arc::clone(&b)).with_weight(3.0),
+            SoundVariation::new(Arc::clone(&c)).with_weight(1.0),
+        ]);
+        cue.gain_jitter_db = (-3.0, 0.0);
+        cue.pitch_jitter_semitones = (-2.0, 2.0);
+        cue.avoid_repeat = true;
+        cue
+    };
+
+    let run_script = || -> (Vec<usize>, Vec<f32>) {
+        let mut engine = AudioEngine::new_offline(offline_config(SpeakerLayout::Stereo));
+        let mut cue = build_cue();
+        let mut picks = Vec::new();
+        let mut prev = None;
+        for step in 0..8u64 {
+            let res = engine.play_cue(&mut cue, step * 512, None).unwrap();
+            if let Some(p) = prev {
+                assert_ne!(res.variation_index, p, "avoid_repeat failed");
+            }
+            prev = Some(res.variation_index);
+            assert!(
+                res.params.gain >= db_to_linear(-3.01) && res.params.gain <= 1.001,
+                "gain jitter out of range: {}",
+                res.params.gain
+            );
+            let min_p = 2.0_f32.powf(-2.01 / 12.0);
+            let max_p = 2.0_f32.powf(2.01 / 12.0);
+            assert!(
+                res.params.pitch >= min_p && res.params.pitch <= max_p,
+                "pitch jitter out of range: {}",
+                res.params.pitch
+            );
+            picks.push(res.variation_index);
+        }
+        let samples = engine.render_frames(6_000).unwrap();
+        (picks, samples)
+    };
+
+    let (picks1, samples1) = run_script();
+    let (picks2, samples2) = run_script();
+    assert_eq!(picks1, picks2, "cue randomization must be deterministic");
+    assert_eq!(
+        samples1, samples2,
+        "offline render must produce bit-identical samples for identical command lists"
+    );
+
+    // 2. Interactive music layers: start synchronized, fade combat layer in on state change.
+    let ambient = make_sine_stereo(200.0, 4_800, 0.4);
+    let combat = make_sine_stereo(600.0, 4_800, 0.4);
+    let mut music = InteractiveMusic::new(
+        vec![
+            MusicLayer::new("ambient", ambient, 1.0),
+            MusicLayer::new("combat", combat, 0.0),
+        ],
+        LoopRegion::new(0, 4_800),
+    );
+    music.define_state("explore", vec![1.0, 0.0]);
+    music.define_state("combat", vec![1.0, 1.0]);
+
+    let mut engine = AudioEngine::new_offline(offline_config(SpeakerLayout::Stereo));
+    music.start(&mut engine, 0).unwrap();
+    let explore_out = engine.render_frames(4_800).unwrap();
+    let exp_l: Vec<f32> = explore_out.iter().step_by(2).copied().collect();
+    assert!(goertzel_amplitude(&exp_l, f64::from(SR), 200.0) > 0.35);
+    assert!(goertzel_amplitude(&exp_l, f64::from(SR), 600.0) < 1e-4);
+
+    // Transition to combat over 50 ms.
+    music.set_state(&mut engine, "combat", 0.05).unwrap();
+    let combat_out = engine.render_frames(9_600).unwrap();
+    let cmb_l: Vec<f32> = combat_out.iter().step_by(2).copied().collect();
+    // After fade finishes (2400 frames), both 200 Hz ambient and 600 Hz combat layers are at 0.4!
+    let amp_200 = goertzel_amplitude(&cmb_l[4_800..9_600], f64::from(SR), 200.0);
+    let amp_600 = goertzel_amplitude(&cmb_l[4_800..9_600], f64::from(SR), 600.0);
+    assert!(
+        (amp_200 - 0.4).abs() < 0.03 && (amp_600 - 0.4).abs() < 0.03,
+        "combat layer fade failed: 200Hz={amp_200:.4}, 600Hz={amp_600:.4}"
+    );
+}
