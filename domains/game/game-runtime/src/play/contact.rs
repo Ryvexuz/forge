@@ -53,7 +53,7 @@ impl PlayableGame {
         }
         for item in &self.crystals {
             if !item.collected {
-                let bob = (self.elapsed_secs * 3.1 + item.id as f32 * 0.9).sin() * 0.22;
+                let bob = super::jewel::bob(self.elapsed_secs, item.id);
                 shade(
                     [item.pos[0], item.pos[1] + bob - 1.05, item.pos[2]],
                     2.1,
