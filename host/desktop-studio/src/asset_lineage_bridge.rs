@@ -1205,6 +1205,18 @@ pub fn export_portable_bundle(
     bundle_dir: &Path,
     spec: &BundleExportSpec,
 ) -> Result<PortableBundleManifest, AssetLineageError> {
+    export_portable_bundle_checked(db, source_root, bundle_dir, spec, |_| Ok(()))
+}
+
+/// [`export_portable_bundle`], with `check` given every payload and artifact path
+/// the export replaces. An error from it refuses the export before any write.
+pub(crate) fn export_portable_bundle_checked(
+    db: &AssetDb,
+    source_root: &Path,
+    bundle_dir: &Path,
+    spec: &BundleExportSpec,
+    check: impl FnOnce(&[PathBuf]) -> Result<(), String>,
+) -> Result<PortableBundleManifest, AssetLineageError> {
     validate_bundle_id(&spec.bundle_id)?;
     if !spec.include_payloads {
         return Err(AssetLineageError::InvalidInput(
@@ -1347,6 +1359,19 @@ pub fn export_portable_bundle(
         let digest = hash_regular_file(&src_path, MAX_SINGLE_FILE_BYTES)?;
         verified_artifacts.push((raw_rel.clone(), rel_path, digest));
     }
+
+    let blobs_dir = bundle_dir.join(BUNDLE_STORE_DIR).join("blobs");
+    let mut outputs: Vec<PathBuf> = verified_artifacts
+        .iter()
+        .map(|(_, rel_path, _)| bundle_dir.join(BUNDLE_ARTIFACTS_DIR).join(rel_path))
+        .collect();
+    for sha_hex in unique_payloads.keys() {
+        outputs.push(bundle_dir.join(BUNDLE_PAYLOADS_DIR).join(sha_hex));
+        if spec.include_store_snapshot {
+            outputs.push(blobs_dir.join(sha_hex));
+        }
+    }
+    check(&outputs).map_err(AssetLineageError::InvalidInput)?;
 
     // Ensure bundle directories exist without following symlinks.
     ensure_real_dir(bundle_dir)?;
