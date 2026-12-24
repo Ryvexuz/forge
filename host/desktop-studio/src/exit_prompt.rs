@@ -27,6 +27,9 @@ impl DesktopStudioApp {
         if self.graph_draft.is_some() {
             editors.push("Graph draft");
         }
+        if self.has_pending_math_graph() {
+            editors.push("Math graph");
+        }
         if self.habit.as_ref().is_some_and(|editor| editor.dirty()) {
             editors.push("Level");
         }

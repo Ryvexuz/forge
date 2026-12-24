@@ -19,9 +19,9 @@ use agent_api::mcp::{
 use agent_api::{JsonValue, PermissionScope};
 
 use crate::error::{ErrorCode, ModelError};
-use crate::eval::valid_label;
 use crate::export::{
     ExportFormat, ExportOptions, export_with_root, parse_step_schema, preview_with_root,
+    validate_destinations, validate_stem,
 };
 use crate::inspect::{InspectRequest, inspect};
 use crate::preview::{PreviewOptions, View, parse_views};
@@ -36,8 +36,7 @@ pub const NOT_INITIALIZED: i64 = -32003;
 pub const MAX_LINE_BYTES: usize = 1 << 20;
 /// Maximum fused exports per eval.
 pub const MAX_FUSED_EXPORTS: usize = 16;
-/// File stem of the `eval preview:true` sheet.
-pub const PREVIEW_STEM: &str = "preview";
+pub use crate::export::PREVIEW_STEM;
 
 /// Server policy.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -659,10 +658,27 @@ impl McpServer {
                             .map_err(|e| tool_err(&e, false))?;
                     }
                 }
-                let mut diff = self
-                    .session
+                if targets.is_empty() && !preview {
+                    return self
+                        .session
+                        .eval(code, &opts)
+                        .map_err(|e| tool_err(&e, true));
+                }
+                // A label may change in this very eval. Validate its destination on a candidate
+                // without appending a revision or disturbing undo/redo on a rejected request.
+                let mut candidate = self.session.clone();
+                let mut diff = candidate
                     .eval(code, &opts)
                     .map_err(|e| tool_err(&e, true))?;
+                validate_destinations(
+                    &candidate,
+                    targets
+                        .iter()
+                        .map(|t| (t.part.as_str(), t.format, t.stem.as_deref())),
+                    preview.then_some(&diff),
+                )
+                .map_err(|e| tool_err(&e, true))?;
+                self.session = candidate;
                 let mut failed = false;
                 if !targets.is_empty() {
                     let (records, f) = self.run_fused_exports(&targets);
@@ -864,21 +880,8 @@ impl McpServer {
                 .ok_or_else(|| invalid("each `out` entry needs `format`"))?;
             let format = ExportFormat::parse(fmt).map_err(|e| tool_err(&e, false))?;
             let stem = a.str("name")?;
-            // Without `name` the file stem falls back to the part's label (validated when set)
-            // or its name, so the part name must be a valid stem too.
-            let fallback = crate::export::default_stem(&self.session, part);
-            let effective = stem.unwrap_or(&fallback);
-            if !valid_label(effective) {
-                let e = ModelError::new(
-                    ErrorCode::PathRejected,
-                    format!("export name `{effective}` is not a valid file stem"),
-                )
-                .with_hint(if stem.is_some() {
-                    "use 1-64 characters from [A-Za-z0-9_-]"
-                } else {
-                    "the part name is used as the file stem; pass name=\"...\" with 1-64 characters from [A-Za-z0-9_-]"
-                });
-                return Err(tool_err(&e, false));
+            if let Some(name) = stem {
+                validate_stem(name).map_err(|e| tool_err(&e, false))?;
             }
             out.push(FusedExport {
                 part: part.to_string(),

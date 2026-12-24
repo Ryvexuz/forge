@@ -117,16 +117,83 @@ struct Known {
     footage: Option<Footage>,
 }
 
+type CheckPath = dyn Fn(&Path) -> Result<(), String> + Send + Sync;
+
+/// A caller's current authority, shared by the bindings and every decoder or
+/// worker snapshot derived from them. It never comes from the project file.
+#[derive(Clone, Default)]
+pub(crate) struct MediaAccess(Option<Arc<CheckPath>>);
+
+impl fmt::Debug for MediaAccess {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MediaAccess")
+            .field("checked", &self.0.is_some())
+            .finish()
+    }
+}
+
+impl MediaAccess {
+    pub(crate) fn new(check: impl Fn(&Path) -> Result<(), String> + Send + Sync + 'static) -> Self {
+        Self(Some(Arc::new(check)))
+    }
+
+    pub(crate) fn check(&self, path: &Path) -> Result<(), String> {
+        if let Some(check) = &self.0 {
+            if !path.is_absolute() {
+                return Err(format!("Unresolved footage path {}", path.display()));
+            }
+            check(path)?;
+        }
+        Ok(())
+    }
+
+    fn before_read(&self, path: &Path) -> ReadResult<()> {
+        self.check(path)
+            .map_err(|e| ReadError::Denied(unusable(path, e)))
+    }
+}
+
+/// A denied read must abort preparation. Only ordinary decoding failures can
+/// become an offline clip, which remains useful for interactive relinking.
+pub(crate) enum ReadError {
+    Denied(FootageError),
+    Offline(FootageError),
+}
+
+impl From<FootageError> for ReadError {
+    fn from(value: FootageError) -> Self {
+        Self::Offline(value)
+    }
+}
+
+impl ReadError {
+    fn report(self) -> FootageError {
+        match self {
+            Self::Denied(e) | Self::Offline(e) => e,
+        }
+    }
+}
+
+type ReadResult<T> = Result<T, ReadError>;
+
 /// Footage bindings by clip id. Empty until the first clip is bound.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub(crate) struct State {
     clips: BTreeMap<u32, Known>,
+    pub(crate) access: MediaAccess,
 }
 
 impl State {
     /// State of a freshly loaded project.
-    pub(crate) fn restored(clips: &[MediaClip], mut bound: BTreeMap<u32, Footage>) -> Self {
-        let mut state = Self::default();
+    pub(crate) fn restored(
+        clips: &[MediaClip],
+        mut bound: BTreeMap<u32, Footage>,
+        access: MediaAccess,
+    ) -> Self {
+        let mut state = Self {
+            access,
+            ..Self::default()
+        };
         if !bound.is_empty() {
             state.clips = clips
                 .iter()
@@ -235,13 +302,15 @@ impl DesktopStudioApp {
         local(path)?;
         let path = std::path::absolute(path).map_err(|e| e.to_string())?;
         storable_path(&path)?;
-        let info = check_decodes(&path, track != 0).map_err(|e| e.to_string())?;
+        let info = check_decodes(&path, track != 0, &self.media_import.access)
+            .map_err(|e| e.report().to_string())?;
         let footage = Footage {
             path,
             source_in_sec: 0.0,
         };
-        self.mode_status = format!("Bound {}", footage.path.display());
+        let status = format!("Bound {}", footage.path.display());
         self.set_footage(clip_id, Some(footage))?;
+        self.mode_status = status;
         Ok(info)
     }
 
@@ -269,7 +338,9 @@ impl DesktopStudioApp {
                 Some(ClipFootage {
                     clip_id: clip.id,
                     clip_name: clip.name.clone(),
-                    problem: probe(&footage.path, clip.track != 0).err(),
+                    problem: probe(&footage.path, clip.track != 0, &self.media_import.access)
+                        .err()
+                        .map(ReadError::report),
                     footage,
                 })
             })
@@ -286,8 +357,13 @@ impl DesktopStudioApp {
 
     fn set_footage(&mut self, clip_id: u32, footage: Option<Footage>) -> Result<(), String> {
         let clips = &self.workspace.interactive.media.clips;
+        let previous = self.media_import.clone();
         self.media_import.set(clips, clip_id, footage);
-        self.rebuild_media_workspace()
+        if let Err(error) = self.rebuild_media_workspace() {
+            self.media_import = previous;
+            return Err(error);
+        }
+        Ok(())
     }
 }
 
@@ -301,21 +377,22 @@ fn unusable(path: &Path, detail: impl fmt::Display) -> FootageError {
     }
 }
 
-fn check_present(path: &Path) -> Result<(), FootageError> {
+fn check_present(path: &Path, access: &MediaAccess) -> ReadResult<()> {
     // Checked again here because the path may come from a project file.
     local(path).map_err(|e| unusable(path, e))?;
+    access.before_read(path)?;
     match std::fs::metadata(path) {
         Ok(meta) if meta.is_file() => Ok(()),
-        Ok(_) => Err(unusable(path, "not a regular file")),
+        Ok(_) => Err(unusable(path, "not a regular file").into()),
         Err(e)
             if matches!(
                 e.kind(),
                 std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
             ) =>
         {
-            Err(FootageError::Missing(path.to_owned()))
+            Err(FootageError::Missing(path.to_owned()).into())
         }
-        Err(e) => Err(unusable(path, e)),
+        Err(e) => Err(unusable(path, e).into()),
     }
 }
 
@@ -327,9 +404,10 @@ fn ffmpeg(path: &Path) -> Result<&'static FfmpegNative, FootageError> {
 }
 
 /// Read the file's header without decoding it.
-fn probe(path: &Path, audio: bool) -> Result<FootageInfo, FootageError> {
-    check_present(path)?;
+fn probe(path: &Path, audio: bool, access: &MediaAccess) -> ReadResult<FootageInfo> {
+    check_present(path, access)?;
     ffmpeg(path)?;
+    access.before_read(path)?;
     let info = probe_file(path, &LIMITS).map_err(|e| unusable(path, e))?;
     let kind = if audio {
         TrackKind::Audio
@@ -337,7 +415,7 @@ fn probe(path: &Path, audio: bool) -> Result<FootageInfo, FootageError> {
         TrackKind::Video
     };
     let Some(track) = info.tracks.iter().find(|t| t.kind == kind) else {
-        if audio && let Some(wav) = read_wav(path)? {
+        if audio && let Some(wav) = read_wav(path, access)? {
             return Ok(FootageInfo {
                 codec: "wav",
                 duration_sec: Some(wav.frame_count() as f64 / f64::from(wav.sample_rate)),
@@ -352,7 +430,8 @@ fn probe(path: &Path, audio: bool) -> Result<FootageInfo, FootageError> {
             } else {
                 "it has no video track that can be decoded"
             },
-        ));
+        )
+        .into());
     };
     if !audio {
         yuv_coding(track.codec, track.color).map_err(|e| unusable(path, e))?;
@@ -371,18 +450,19 @@ fn probe(path: &Path, audio: bool) -> Result<FootageInfo, FootageError> {
 }
 
 /// [`probe`], then decode the first frame or samples.
-fn check_decodes(path: &Path, audio: bool) -> Result<FootageInfo, FootageError> {
-    let info = probe(path, audio)?;
+fn check_decodes(path: &Path, audio: bool, access: &MediaAccess) -> ReadResult<FootageInfo> {
+    let info = probe(path, audio, access)?;
     if audio {
-        load_audio(path, 0, 1, 1, info.sample_rate.unwrap_or(48_000))?;
+        load_audio(path, 0, 1, 1, info.sample_rate.unwrap_or(48_000), access)?;
     } else {
-        OpenVideo::open(path)?;
+        OpenVideo::open(path, access)?;
     }
     Ok(info)
 }
 
 /// PCM WAV formats that the FFmpeg codec list leaves out, such as 24-bit.
-fn read_wav(path: &Path) -> Result<Option<AudioBuffer>, FootageError> {
+fn read_wav(path: &Path, access: &MediaAccess) -> ReadResult<Option<AudioBuffer>> {
+    access.before_read(path)?;
     let mut file = std::fs::File::open(path).map_err(|e| unusable(path, e))?;
     let mut bytes = Vec::new();
     file.by_ref()
@@ -396,17 +476,11 @@ fn read_wav(path: &Path) -> Result<Option<AudioBuffer>, FootageError> {
         .read_to_end(&mut bytes)
         .map_err(|e| unusable(path, e))?;
     if bytes.len() > MAX_WAV_BYTES {
-        return Err(unusable(
-            path,
-            "WAV files in this format can be at most 1 GiB",
-        ));
+        return Err(unusable(path, "WAV files in this format can be at most 1 GiB").into());
     }
     let wav = decode_wav(&bytes, &LIMITS).map_err(|e| unusable(path, e))?;
     if wav.sample_rate == 0 || wav.channels == 0 {
-        return Err(unusable(
-            path,
-            "the WAV header has no sample rate or channels",
-        ));
+        return Err(unusable(path, "the WAV header has no sample rate or channels").into());
     }
     Ok(Some(wav))
 }
@@ -422,9 +496,10 @@ pub(crate) fn load_audio(
     fps: u32,
     len: u64,
     rate: u32,
-) -> Result<Arc<[StereoF32]>, FootageError> {
+    access: &MediaAccess,
+) -> ReadResult<Arc<[StereoF32]>> {
     let bad = |e: &dyn fmt::Display| unusable(path, e);
-    check_present(path)?;
+    check_present(path, access)?;
     let native = ffmpeg(path)?;
     let len = usize::try_from(len).map_err(|e| bad(&e))?;
     let start_at = |source_rate: u32| first_frame * u64::from(source_rate) / u64::from(fps);
@@ -433,13 +508,15 @@ pub(crate) fn load_audio(
         (len as u64 * u64::from(source_rate)).div_ceil(u64::from(rate)) as usize + 256
     };
 
+    access.before_read(path)?;
     let info = probe_file(path, &LIMITS).map_err(|e| bad(&e))?;
     let (source_rate, mut pcm) = if info.first_audio().is_none() {
-        let wav = read_wav(path)?.ok_or_else(|| bad(&"it has no audio track"))?;
+        let wav = read_wav(path, access)?.ok_or_else(|| bad(&"it has no audio track"))?;
         let start = usize::try_from(start_at(wav.sample_rate)).unwrap_or(usize::MAX);
         let samples = to_stereo(&wav, start, needed(wav.sample_rate));
         (wav.sample_rate, samples)
     } else {
+        access.before_read(path)?;
         let mut reader = AudioStreamReader::open(path, &LIMITS).map_err(|e| bad(&e))?;
         let source_rate = reader.config().sample_rate;
         let want = needed(source_rate);
@@ -457,7 +534,7 @@ pub(crate) fn load_audio(
         let mut samples = Vec::new();
         while let Some(buf) = chunk {
             if buf.sample_rate != source_rate {
-                return Err(bad(&"its sample rate changes while playing"));
+                return Err(bad(&"its sample rate changes while playing").into());
             }
             samples.extend(to_stereo(&buf, 0, want - samples.len()));
             if samples.len() >= want {
@@ -540,6 +617,7 @@ fn to_stereo(buf: &AudioBuffer, skip: usize, max: usize) -> Vec<StereoF32> {
 /// Decodes one bound video clip. Clones share the file, not the decoder.
 pub(crate) struct FootageVideo {
     path: PathBuf,
+    access: MediaAccess,
     /// Output frame of the file that the clip starts at.
     first_frame: u64,
     /// Clip length in output frames.
@@ -552,7 +630,13 @@ pub(crate) struct FootageVideo {
 
 impl Clone for FootageVideo {
     fn clone(&self) -> Self {
-        Self::new(self.path.clone(), self.first_frame, self.frames, self.fps)
+        Self::new(
+            self.path.clone(),
+            self.first_frame,
+            self.frames,
+            self.fps,
+            self.access.clone(),
+        )
     }
 }
 
@@ -568,9 +652,16 @@ impl fmt::Debug for FootageVideo {
 }
 
 impl FootageVideo {
-    pub(crate) fn new(path: PathBuf, first_frame: u64, frames: u64, fps: u32) -> Self {
+    pub(crate) fn new(
+        path: PathBuf,
+        first_frame: u64,
+        frames: u64,
+        fps: u32,
+        access: MediaAccess,
+    ) -> Self {
         Self {
             path,
+            access,
             first_frame,
             frames,
             fps,
@@ -587,10 +678,10 @@ impl FootageVideo {
     /// Clip frame `frame` as sRGB8 RGBA, fitted into `w` x `h`.
     pub(crate) fn decode(&mut self, frame: u64, w: u32, h: u32) -> Result<Vec<u8>, FootageError> {
         // Checked every time, so a file that comes back is picked up again.
-        if let Err(e) = check_present(&self.path) {
+        if let Err(e) = check_present(&self.path, &self.access) {
             self.open = None;
             self.failed = None;
-            return Err(e);
+            return Err(e.report());
         }
         if let Some(e) = &self.failed {
             return Err(e.clone());
@@ -598,20 +689,23 @@ impl FootageVideo {
         let result = self.decode_open(frame, w, h);
         if let Err(e) = &result {
             self.open = None;
-            self.failed = Some(e.clone());
+            // Caller authority may change again. Never cache a refusal.
+            if let ReadError::Offline(problem) = e {
+                self.failed = Some(problem.clone());
+            }
         }
-        result
+        result.map_err(ReadError::report)
     }
 
-    fn decode_open(&mut self, frame: u64, w: u32, h: u32) -> Result<Vec<u8>, FootageError> {
+    fn decode_open(&mut self, frame: u64, w: u32, h: u32) -> ReadResult<Vec<u8>> {
         let open = match &mut self.open {
             Some(open) => open,
-            None => self.open.insert(OpenVideo::open(&self.path)?),
+            None => self.open.insert(OpenVideo::open(&self.path, &self.access)?),
         };
         let sec = (self.first_frame + frame) as f64 / f64::from(self.fps);
         open.seek(sec).map_err(|e| unusable(&self.path, e))?;
         fit_rgba(&open.shown, open.coding, w as usize, h as usize)
-            .map_err(|e| unusable(&self.path, e))
+            .map_err(|e| unusable(&self.path, e).into())
     }
 }
 
@@ -639,8 +733,9 @@ struct OpenVideo {
 }
 
 impl OpenVideo {
-    fn open(path: &Path) -> Result<Self, FootageError> {
+    fn open(path: &Path, access: &MediaAccess) -> ReadResult<Self> {
         ffmpeg(path)?;
+        access.before_read(path)?;
         let mut reader = VideoStreamReader::open(path, &LIMITS).map_err(|e| unusable(path, e))?;
         let track = reader.track();
         let coding = yuv_coding(track.codec, track.color).map_err(|e| unusable(path, e))?;
@@ -650,7 +745,7 @@ impl OpenVideo {
             .read_frame_into(&mut shown)
             .map_err(|e| unusable(path, e))?
         {
-            return Err(unusable(path, "it has no pictures"));
+            return Err(unusable(path, "it has no pictures").into());
         }
         let mut next = empty_frame();
         let has_next = reader

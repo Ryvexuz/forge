@@ -44,8 +44,8 @@ use crate::dcc_lod_bridge::{self, DccLodBridgeSpec};
 use crate::dev_diagnostics_bridge::{self, DevDiagnosticsSpec, DevSourceFile};
 use crate::image_color_sheet_bridge::{self, ImageColorSheetSpec, SheetArtifactKind};
 use crate::iw6_script::{
-    clean, ensure_real_dir, is_workflow_verb, parse_count, parse_f64, read_journal, safe_name,
-    write_atomic,
+    clean, ensure_real_dir, is_workflow_verb, parse_count, parse_f64, publish_workflow_files,
+    read_journal, safe_name, write_atomic,
 };
 use crate::nle_delivery_bridge::{self, NleDeliverySpec};
 use crate::sim_matrix_sweep_bridge::{self, ConvergenceSpec, SimMatrixSweepSpec, SweepRange};
@@ -516,7 +516,9 @@ impl DesktopStudioApp {
     }
 
     /// Expands the schedule's parameter matrix into waves and runs every
-    /// planned step through the script interpreter, wave by wave.
+    /// planned step sequentially through the script interpreter, wave by wave. The verified
+    /// count covers policy checks immediately after each step. An existing file can pass a
+    /// check and a subsequent step can still replace it.
     ///
     /// The plan is refused before any step runs when a template step calls a
     /// `workflow_*` verb. After each step every URI it declares in `produces`
@@ -596,14 +598,20 @@ impl DesktopStudioApp {
                 ran += 1;
             }
         }
+        let planned_width = plan
+            .waves
+            .iter()
+            .map(|wave| wave.steps.len())
+            .max()
+            .unwrap_or(0);
         self.mode_status = format!(
-            "Schedule '{}': {} cases, {ran} steps in {} waves",
+            "Schedule '{}': {} cases, {ran} sequential steps in {} planned waves",
             schedule.name,
             plan.cases.len(),
             plan.waves.len()
         );
         Ok(format!(
-            "name={};cases={};waves={};steps={};ran={ran};verified={verified};artifact_bytes={artifact_bytes};plan=schedules/{plan_name};schedule_sha256={}",
+            "name={};cases={};waves={};steps={};ran={ran};verified={verified};artifact_bytes={artifact_bytes};plan=schedules/{plan_name};schedule_sha256={};execution=sequential;planned_width={planned_width};verification=after_each_step",
             clean(&schedule.name),
             plan.cases.len(),
             plan.waves.len(),
@@ -627,31 +635,37 @@ impl DesktopStudioApp {
         let journal = journal_path.map(read_journal).transpose()?;
         let report = WorkflowExecutionReport::generate(&manifest, journal.as_ref())
             .map_err(|e| format!("report: {e}"))?;
-        let root = self.iw7_output_root()?;
-        let mut files = Vec::new();
-        for format in [
+        let (_, dir) = self.iw7_output_dir("reports")?;
+        let files = [
             ReportFormat::Json,
             ReportFormat::Markdown,
             ReportFormat::Dot,
-        ] {
-            let rel = format!("reports/{name}.report.{}", format.extension());
-            let record = report
-                .write_to_sandbox(&root, &rel, format)
-                .map_err(|e| format!("report: {e}"))?;
-            files.push((rel, record));
-        }
+        ]
+        .map(|format| {
+            (
+                format!("{name}.report.{}", format.extension()),
+                report.render(format),
+            )
+        });
+        let digest = foundation::sha256::sha256_hex(files[0].1.as_bytes());
+        let warning = publish_workflow_files(&dir, &files).map_err(|e| format!("report: {e}"))?;
         let studios = report
             .studio_counts
             .iter()
             .map(|(studio, n)| format!("{studio}:{n}"))
             .collect::<Vec<_>>()
             .join("|");
+        let evidence = if report.has_journal {
+            "journal"
+        } else {
+            "plan"
+        };
         self.mode_status = format!(
-            "Workflow report '{}': {} steps, {}",
+            "Workflow report '{}': {} steps, {} ({evidence})",
             report.workflow_name, report.step_count, report.outcome
         );
         Ok(format!(
-            "json={};md={};dot={};name={};steps={};waves={};outcome={};journal={};critical_path={};studios={studios};json_sha256={}",
+            "json=reports/{};md=reports/{};dot=reports/{};name={};steps={};waves={};outcome={};journal={};critical_path={};studios={studios};json_sha256={digest};evidence={evidence};workflow_files_verified=0{warning}",
             files[0].0,
             files[1].0,
             files[2].0,
@@ -660,8 +674,7 @@ impl DesktopStudioApp {
             report.wave_count,
             clean(&report.outcome.to_string()),
             report.has_journal,
-            report.critical_path.join("|"),
-            files[0].1.sha256
+            report.critical_path.join("|")
         ))
     }
 }

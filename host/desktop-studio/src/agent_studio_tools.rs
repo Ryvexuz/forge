@@ -19,29 +19,23 @@
 //! under `--out` they are refused.
 
 use std::collections::BTreeMap;
-use std::fs;
-use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
 
 use agent_api::mcp::json_obj;
 use agent_api::workflow_manifest::WorkflowManifest;
-use agent_api::workflow_runner::{FailurePolicy, StepExecutionOutput, StepStatus, WorkflowRunner};
 use agent_api::{JsonValue, PermissionScope};
 
 use crate::DesktopStudioApp;
-use crate::bridge_support::is_windows_reserved_name;
-use crate::path_requests::{PathRequestKind, normalize_request_path};
 use crate::studio_shell::ScriptOutput;
-use crate::verb_registry::{self, PermissionScope as VerbScope, VerbArea, VerbSpec};
+use crate::verb_registry::{self, ArgumentRole, PermissionScope as VerbScope, VerbArea, VerbSpec};
+
+pub(crate) mod access;
+mod workflow;
 
 pub const TOOL_OPEN_PROJECT: &str = "studio.open_project";
 pub const TOOL_SAVE_PROJECT: &str = "studio.save_project";
 pub const TOOL_RUN_VERB: &str = "studio.run_verb";
 pub const TOOL_RUN_WORKFLOW: &str = "studio.run_workflow";
-
-/// Material library used until a project under `--out` brings its own folder.
-const LIBRARY_DIR: &str = "material_library";
-const MAX_PATH_BYTES: usize = 1024;
 
 /// Whether `name` is one of the tools in this module.
 pub fn is_studio_tool(name: &str) -> bool {
@@ -135,7 +129,11 @@ pub(crate) fn policy_names(spec: &VerbSpec) -> Vec<&'static str> {
 
 /// The `help [area|verb]` reply, limited to the verbs `usable` accepts. It reads like
 /// [`verb_registry::help`]; a hidden verb or area reads like one that does not exist.
-fn help(topic: Option<&str>, usable: &dyn Fn(&VerbSpec) -> bool) -> Result<String, String> {
+fn help(
+    topic: Option<&str>,
+    usable: &dyn Fn(&VerbSpec) -> bool,
+    studio: &StudioTools,
+) -> Result<String, String> {
     let visible = |area| verb_registry::in_area(area).filter(|spec| usable(spec));
     let Some(topic) = topic else {
         let areas: Vec<_> = VerbArea::ALL
@@ -159,6 +157,7 @@ fn help(topic: Option<&str>, usable: &dyn Fn(&VerbSpec) -> bool) -> Result<Strin
         if spec.permission_scope == VerbScope::RunWorkflow {
             text.push_str(&format!("; run it with {TOOL_RUN_WORKFLOW}"));
         }
+        studio.describe_verb(spec, &mut text);
         return Ok(text);
     }
     Err(format!(
@@ -176,6 +175,12 @@ pub(crate) enum StudioError {
     Denied(String),
     /// The studio reported an error while running.
     Failed(String),
+}
+
+fn message(error: StudioError) -> String {
+    match error {
+        StudioError::Invalid(m) | StudioError::Denied(m) | StudioError::Failed(m) => m,
+    }
 }
 
 fn invalid(message: impl Into<String>) -> StudioError {
@@ -299,53 +304,62 @@ pub(crate) fn cost(spec: &VerbSpec) -> usize {
     usize::from(spec.permission_scope != VerbScope::ReadOnly)
 }
 
+/// Shared with the final access checks so a policy grant is not mistaken for
+/// an assigned project folder or an authorized material library.
+fn writes_beside_project(spec: &VerbSpec) -> bool {
+    spec.permission_scope == VerbScope::WriteOutput
+        && !spec.roles.contains(&ArgumentRole::Destination)
+        && spec.area != VerbArea::MaterialGraph
+}
+
+fn uses_material_library(spec: &VerbSpec) -> bool {
+    matches!(
+        spec.name,
+        "graph_list" | "graph_group_list" | "graph_linked_stale"
+    )
+}
+
 /// One argument in a registry usage line, such as `<path>`, `[steps]` or `<title...>`.
 #[derive(Debug, PartialEq, Eq)]
 struct Placeholder {
     text: &'static str,
+    role: ArgumentRole,
     /// Arguments it takes: `[x y]` takes two.
     width: usize,
     required: bool,
     repeats: bool,
 }
 
-impl Placeholder {
-    /// The argument names a file or folder: `<path>`, `<dir>` or a file name pattern such
-    /// as `<manifest.json>`.
-    fn is_path(&self) -> bool {
-        matches!(self.text, "path" | "dir" | "root" | "result") || self.text.contains('.')
-    }
-
-    /// The argument names what the verb writes, for a verb that writes files.
-    fn is_destination(&self) -> bool {
-        matches!(self.text, "path" | "dir") || self.text.starts_with("out.")
-    }
-}
-
 /// Splits the arguments of a usage line. Alternatives such as `<a|b>` stay in one piece.
-fn placeholders(spec: &VerbSpec) -> Vec<Placeholder> {
+fn placeholders(spec: &VerbSpec) -> Result<Vec<Placeholder>, StudioError> {
+    let unknown = || denied(format!("unclassified argument in {}", spec.name));
+    let mut roles = spec.roles.iter().copied();
     let mut found = Vec::new();
     let mut rest = spec.usage;
     while let Some(start) = rest.find(['<', '[']) {
         let required = rest.as_bytes()[start] == b'<';
         let close = if required { '>' } else { ']' };
         let body = &rest[start + 1..];
-        let Some(end) = body.find(close) else { break };
+        let end = body.find(close).ok_or_else(unknown)?;
         let inner = &body[..end];
         rest = &body[end + 1..];
         let text = inner.trim_end_matches("...");
         found.push(Placeholder {
             text,
+            role: roles.next().ok_or_else(unknown)?,
             width: text.split_whitespace().count().max(1),
             required,
             repeats: text.len() != inner.len() || rest.starts_with("..."),
         });
     }
-    found
+    if roles.next().is_some() {
+        return Err(unknown());
+    }
+    Ok(found)
 }
 
 pub(crate) fn has_path_argument(spec: &VerbSpec) -> bool {
-    placeholders(spec).iter().any(Placeholder::is_path)
+    spec.roles.iter().any(|role| role.is_path())
 }
 
 /// Pairs each argument with its placeholder. Optional placeholders are filled from the
@@ -379,116 +393,14 @@ fn bind<'a>(
     }
 }
 
-/// The folder every studio tool path must stay in.
-#[derive(Debug, Clone)]
-struct Sandbox(PathBuf);
-
-impl Sandbox {
-    /// `raw` as an absolute path below `--out`. Accepts a relative path, or an absolute one
-    /// that already starts with `--out`.
-    fn resolve(&self, raw: &str, project_save_as: bool) -> Result<PathBuf, StudioError> {
-        let shown = raw.escape_debug();
-        if raw.is_empty() || raw.len() > MAX_PATH_BYTES {
-            return Err(invalid(format!("path must be 1-{MAX_PATH_BYTES} bytes")));
-        }
-        let normalized;
-        let given = if project_save_as {
-            // Preserve the agent's rejection of Windows aliases even when
-            // appending an extension would hide a trailing dot or space.
-            if raw.ends_with(['.', ' ']) {
-                return Err(denied(format!("path '{shown}' has an unsafe name")));
-            }
-            // Plan, check links and dispatch the same name as save_project_as.
-            // For example, "part v1.2" is saved as "part v1.2.bssession".
-            normalized =
-                normalize_request_path(PathRequestKind::ProjectSaveAs, raw).map_err(invalid)?;
-            normalized.as_path()
-        } else {
-            Path::new(raw)
-        };
-        let relative = given.strip_prefix(&self.0).unwrap_or(given);
-        let mut path = self.0.clone();
-        for part in relative.components() {
-            let name = match part {
-                Component::CurDir => continue,
-                Component::Normal(name) => name.to_str().unwrap_or_default(),
-                _ => return Err(denied(format!("path '{shown}' is outside --out"))),
-            };
-            // Windows gives these names another meaning: separators, streams, devices, and
-            // trailing dots or spaces that it drops.
-            if name.contains(['\\', ':'])
-                || name.contains(char::is_control)
-                || name.ends_with(['.', ' '])
-                || is_windows_reserved_name(name)
-            {
-                return Err(denied(format!("path '{shown}' has an unsafe name")));
-            }
-            path.push(name);
-        }
-        if path == self.0 {
-            return Err(denied(format!("path '{shown}' names --out itself")));
-        }
-        self.refuse_links(&path)?;
-        Ok(path)
-    }
-
-    /// Fails when `path` is not below `--out` or reaches it through a link.
-    fn refuse_links(&self, path: &Path) -> Result<(), StudioError> {
-        let relative = path
-            .strip_prefix(&self.0)
-            .map_err(|_| denied(format!("{} is outside --out", path.display())))?;
-        let mut current = self.0.clone();
-        for part in relative.components() {
-            if !matches!(part, Component::Normal(_)) {
-                return Err(denied(format!("{} is outside --out", path.display())));
-            }
-            current.push(part);
-            match fs::symlink_metadata(&current) {
-                Ok(meta) if meta.file_type().is_symlink() => {
-                    return Err(denied(format!("{} is a link", current.display())));
-                }
-                Ok(_) => {}
-                Err(e) if e.kind() == ErrorKind::NotFound => break,
-                Err(e) => return Err(denied(format!("{}: {e}", current.display()))),
-            }
-        }
-        Ok(())
-    }
-
-    /// Like [`Self::refuse_links`], and also refuses links anywhere inside `folder`.
-    fn refuse_links_within(&self, folder: &Path) -> Result<(), StudioError> {
-        self.refuse_links(folder)?;
-        let mut pending = vec![folder.to_path_buf()];
-        while let Some(dir) = pending.pop() {
-            let entries = match fs::read_dir(&dir) {
-                Ok(entries) => entries,
-                Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
-                    continue;
-                }
-                Err(e) => return Err(denied(format!("{}: {e}", dir.display()))),
-            };
-            for entry in entries {
-                let entry = entry.map_err(|e| denied(format!("{}: {e}", dir.display())))?;
-                let kind = entry
-                    .file_type()
-                    .map_err(|e| denied(format!("{}: {e}", entry.path().display())))?;
-                if kind.is_symlink() {
-                    return Err(denied(format!("{} is a link", entry.path().display())));
-                }
-                if kind.is_dir() {
-                    pending.push(entry.path());
-                }
-            }
-        }
-        Ok(())
-    }
-}
-
 /// The studio session behind the tools. The app starts on the first call that runs.
 #[derive(Default)]
 pub(crate) struct StudioTools {
     out: Option<PathBuf>,
     app: Option<Box<DesktopStudioApp>>,
+    // A dirty check can resolve linked groups on disk. Discovery reuses the
+    // last actual call's report instead of capturing the project again.
+    last_unsaved: bool,
 }
 
 impl StudioTools {
@@ -496,17 +408,108 @@ impl StudioTools {
         Self {
             out: out.map(Path::to_path_buf),
             app: None,
+            last_unsaved: false,
         }
     }
 
-    fn sandbox(&self) -> Result<Sandbox, StudioError> {
-        let out = self
-            .out
-            .as_ref()
-            .ok_or_else(|| denied("no output directory granted (start with --out <dir>)"))?;
-        std::path::absolute(out)
-            .map(Sandbox)
-            .map_err(|e| denied(format!("--out {}: {e}", out.display())))
+    /// Read cached session identity only. Discovery never starts a CPU preview,
+    /// replays a deferred CAD document or probes a native bridge.
+    fn document(&self) -> &'static str {
+        match self.app.as_deref() {
+            None => "not_initialized",
+            Some(app) if app.project_path().is_some() => "open",
+            Some(_) => "untitled",
+        }
+    }
+
+    pub(crate) fn readiness(&self) -> JsonValue {
+        json_obj(vec![
+            ("session", JsonValue::String("studio".into())),
+            ("backend", JsonValue::String("cpu_preview".into())),
+            ("document", JsonValue::String(self.document().into())),
+            ("unsaved_at_last_call", JsonValue::Bool(self.last_unsaved)),
+        ])
+    }
+
+    fn describe_verb(&self, spec: &VerbSpec, text: &mut String) {
+        text.push_str(&format!(
+            ". Studio tool session (CPU preview), grant {}.",
+            required_scope(spec).as_str()
+        ));
+        if spec.permission_scope == VerbScope::External {
+            text.push_str(" Device, network and plugin availability is unchecked.");
+        }
+        if spec.name == "workflow_inspect" || writes_beside_project(spec) {
+            if self.document() != "open" {
+                text.push_str(" This needs a saved project.");
+            } else {
+                text.push_str(" Uses the open project's folder.");
+            }
+        }
+        if self.out.is_none() && uses_material_library(spec) {
+            text.push_str(" Library access requires --out.");
+        }
+        let app = self.app.as_deref();
+        if matches!(spec.name, "cad_new" | "cad_part_export_step")
+            && app.is_some_and(DesktopStudioApp::showing_study)
+        {
+            text.push_str(" Return from Study to the CAD preset first.");
+        }
+        match spec.name {
+            "cad_new" => {
+                if app.and_then(DesktopStudioApp::active_cad_part).is_some() {
+                    text.push_str(" A CAD part is already open.");
+                } else {
+                    text.push_str(" OCCT availability unknown until used.");
+                }
+            }
+            "cad_dimensions"
+            | "cad_edit"
+            | "cad_undo"
+            | "cad_redo"
+            | "cad_close"
+            | "cad_part_export_step"
+            | "cad_live_fem" => {
+                let part = app.and_then(DesktopStudioApp::active_cad_part);
+                text.push_str(match part {
+                    None => " There is no open CAD part.",
+                    Some(p) if p.is_live() => " Uses the open live CAD part.",
+                    Some(_) => " The open CAD part is deferred.",
+                });
+                if !matches!(spec.name, "cad_dimensions" | "cad_close")
+                    && !part.is_some_and(|p| p.is_live())
+                {
+                    text.push_str(" OCCT availability unknown until used.");
+                }
+            }
+            "run_studio" | "eda_doc_new_reference" => {
+                text.push_str(" Uses an example or preset in this session.");
+            }
+            "dev_diagnostics" => text.push_str(" Reads sources in the project folder."),
+            "dev_intel_snapshot" => text.push_str(" Uses this session's profiling samples."),
+            "dev_asset_lineage" | "dev_asset_bundle_export" | "dev_asset_bundle_import" => {
+                text.push_str(" Uses the Studio project's asset database.");
+            }
+            _ if matches!(
+                spec.area,
+                VerbArea::Iw5Bridge
+                    | VerbArea::Iw6Bridge
+                    | VerbArea::Iw7Bridge
+                    | VerbArea::Iw8Bridge
+            ) =>
+            {
+                text.push_str(
+                    " Generates an example from parameters and writes project artifacts.",
+                );
+            }
+            _ if spec.area == VerbArea::Live => {
+                text.push_str(" Uses this session's document inputs.")
+            }
+            _ if spec.area == VerbArea::Model => {
+                text.push_str(" Uses the Studio modeling document.")
+            }
+            _ => {}
+        }
     }
 
     /// Checks everything that can be checked before running. Writes nothing.
@@ -515,26 +518,7 @@ impl StudioTools {
         if step.spec.permission_scope != VerbScope::RunWorkflow {
             return Ok(StudioPlan(Work::Verb(step)));
         }
-        let [path] = &step.paths[..] else {
-            return Err(invalid(format!("usage: {}", step.spec.usage)));
-        };
-        let manifest =
-            WorkflowManifest::from_path(path).map_err(|e| invalid(format!("workflow: {e}")))?;
-        let mut steps = BTreeMap::new();
-        for item in &manifest.steps {
-            let in_step = |e| match e {
-                StudioError::Invalid(m) => invalid(format!("workflow step '{}': {m}", item.id)),
-                StudioError::Denied(m) => denied(format!("workflow step '{}': {m}", item.id)),
-                failed @ StudioError::Failed(_) => failed,
-            };
-            let spec = registered(&item.verb).map_err(in_step)?;
-            if spec.area == VerbArea::Workflow {
-                return Err(in_step(invalid(format!("may not nest {}", spec.name))));
-            }
-            let step = self.step(spec, item.args.clone()).map_err(in_step)?;
-            steps.insert(item.id.clone(), step);
-        }
-        Ok(StudioPlan(Work::Workflow { manifest, steps }))
+        self.plan_workflow(&step)
     }
 
     /// Checks the arguments of one verb against its usage and confines its paths.
@@ -543,13 +527,15 @@ impl StudioTools {
         if args.iter().any(|arg| arg.contains(char::is_control)) {
             return Err(invalid("arguments may not contain control characters"));
         }
-        let slots = placeholders(spec);
+        let slots = placeholders(spec)?;
         let bound = bind(spec, &slots, args.len())?;
         // Without the argument these verbs use a file in the shared scratch folder.
-        if let Some(slot) = slots
-            .iter()
-            .find(|s| matches!(s.text, "path" | "dir") && !bound.iter().any(|b| b == s))
-        {
+        if let Some(slot) = slots.iter().find(|s| {
+            matches!(
+                s.role,
+                ArgumentRole::Source | ArgumentRole::Destination | ArgumentRole::ReadWrite
+            ) && !bound.contains(s)
+        }) {
             return Err(invalid(format!(
                 "{} needs an explicit {}",
                 spec.name, slot.text
@@ -561,7 +547,7 @@ impl StudioTools {
         let free_text = spec.usage.ends_with("...>");
         let mut paths = Vec::new();
         for (i, (arg, slot)) in args.iter_mut().zip(&bound).enumerate() {
-            if slot.is_path() {
+            if slot.role.is_path() {
                 let path = self
                     .sandbox()?
                     .resolve(arg, spec.name == "project_save_as")?;
@@ -587,18 +573,21 @@ impl StudioTools {
     }
 
     /// Runs an authorized plan. Returns the commands to charge, also when it fails: a verb
-    /// that failed may have done part of its work. `usable` says which verbs `help` may show.
+    /// that failed may have done part of its work. `usable` filters help using
+    /// the cost incurred so far within this call.
     pub(crate) fn run(
         &mut self,
         plan: &StudioPlan,
-        usable: &dyn Fn(&VerbSpec) -> bool,
+        usable: &dyn Fn(&VerbSpec, usize) -> bool,
     ) -> (usize, Result<JsonValue, StudioError>) {
         match &plan.0 {
             Work::Verb(step) => match self.prepare(step) {
                 Ok(()) => {
-                    let result = self
-                        .run_line(step, usable)
-                        .map(|out| self.verb_report(step.spec, &out));
+                    let result = self.run_line(step, &|spec| usable(spec, 0));
+                    if step.spec.name != "help" {
+                        self.record_unsaved();
+                    }
+                    let result = result.map(|out| self.verb_report(step.spec, &out));
                     (cost(step.spec), result)
                 }
                 Err(e) => (0, Err(e)),
@@ -607,117 +596,9 @@ impl StudioTools {
         }
     }
 
-    fn run_workflow(
-        &mut self,
-        manifest: &WorkflowManifest,
-        steps: &BTreeMap<String, Step>,
-        usable: &dyn Fn(&VerbSpec) -> bool,
-    ) -> (usize, Result<JsonValue, StudioError>) {
-        let mut charged = 0;
-        let journal = WorkflowRunner::new()
-            .with_failure_policy(FailurePolicy::StopOnFirstFailure)
-            .execute_with(manifest, None, |item| {
-                let step = steps.get(&item.id).ok_or("step was not planned")?;
-                self.prepare(step).map_err(message)?;
-                charged += cost(step.spec);
-                let out = self.run_line(step, usable).map_err(message)?;
-                let db = &self.app().workspace.context.doc.db;
-                if let Some(uri) = item.produces.iter().find(|u| db.get_by_uri(u).is_none()) {
-                    return Err(format!("did not produce '{uri}'"));
-                }
-                let replies: Vec<&str> = out.queries.iter().map(|(_, r)| r.as_str()).collect();
-                Ok(StepExecutionOutput::new(replies.join(" ")))
-            });
-        let journal = match journal {
-            Ok(journal) => journal,
-            Err(e) => return (charged, Err(StudioError::Failed(format!("workflow: {e}")))),
-        };
-        let ran = journal.count(StepStatus::Succeeded);
-        if let Some(failed) = journal
-            .steps
-            .iter()
-            .find(|step| step.status == StepStatus::Failed)
-        {
-            let error = format!(
-                "workflow '{}' stopped at step '{}' after {ran} of {} steps: {}",
-                manifest.name,
-                failed.id,
-                journal.steps.len(),
-                failed.summary
-            );
-            return (charged, Err(StudioError::Failed(error)));
-        }
-        let steps = journal
-            .steps
-            .iter()
-            .map(|step| {
-                json_obj(vec![
-                    ("id", JsonValue::String(step.id.clone())),
-                    ("verb", JsonValue::String(step.verb.clone())),
-                    ("reply", JsonValue::String(step.summary.clone())),
-                ])
-            })
-            .collect();
-        let mut report = vec![
-            ("name", JsonValue::String(manifest.name.clone())),
-            (
-                "manifest_sha256",
-                JsonValue::String(journal.manifest_sha256.clone()),
-            ),
-            ("steps", JsonValue::Array(steps)),
-        ];
-        report.extend(self.project_report());
-        (charged, Ok(json_obj(report)))
-    }
-
     fn app(&mut self) -> &mut DesktopStudioApp {
         self.app
             .get_or_insert_with(|| Box::new(DesktopStudioApp::new_cpu_preview()))
-    }
-
-    /// Last checks on the current session, then the output folder. Runs right before each
-    /// step, because an earlier step can change the project.
-    fn prepare(&mut self, step: &Step) -> Result<(), StudioError> {
-        if step.spec.permission_scope == VerbScope::ReadOnly {
-            return Ok(());
-        }
-        let sandbox = self.sandbox()?;
-        let writes = step.spec.permission_scope == VerbScope::WriteOutput;
-        let named = placeholders(step.spec)
-            .iter()
-            .any(Placeholder::is_destination);
-        let app = self.app();
-        // Saved materials and imported assets go to the library folder, whatever the scope.
-        if sandbox.refuse_links(&app.material_library_dir()).is_err() {
-            app.set_material_library_dir(&sandbox.0.join(LIBRARY_DIR));
-        }
-        // Imported assets are staged in subfolders of the library.
-        sandbox.refuse_links_within(&app.material_library_dir().join("asset_gen"))?;
-        match app.project_path() {
-            Some(project) => {
-                sandbox.refuse_links(&project)?;
-                if let (Some(folder), Some(stem)) = (project.parent(), project.file_stem()) {
-                    let mut name = stem.to_owned();
-                    name.push("_artifacts");
-                    sandbox.refuse_links_within(&folder.join(name))?;
-                }
-            }
-            None if writes && !named && step.spec.area != VerbArea::MaterialGraph => {
-                return Err(StudioError::Failed(format!(
-                    "{} writes beside the project; save the project first with {TOOL_SAVE_PROJECT}",
-                    step.spec.name
-                )));
-            }
-            None => {}
-        }
-        for path in &step.paths {
-            sandbox.refuse_links(path)?;
-        }
-        if writes {
-            fs::create_dir_all(&sandbox.0)
-                .map_err(|e| StudioError::Failed(format!("{}: {e}", sandbox.0.display())))?;
-        }
-        Ok(())
     }
 
     fn run_line(
@@ -727,8 +608,8 @@ impl StudioTools {
     ) -> Result<ScriptOutput, StudioError> {
         // The script handler lists the whole registry, so it is not used here.
         if step.spec.name == "help" {
-            let text =
-                help(step.args.first().map(String::as_str), usable).map_err(StudioError::Failed)?;
+            let text = help(step.args.first().map(String::as_str), usable, self)
+                .map_err(StudioError::Failed)?;
             return Ok(ScriptOutput {
                 queries: vec![("help".into(), text)],
                 executed_commands: 1,
@@ -758,7 +639,7 @@ impl StudioTools {
         })
     }
 
-    fn verb_report(&mut self, spec: &VerbSpec, out: &ScriptOutput) -> JsonValue {
+    fn verb_report(&self, spec: &VerbSpec, out: &ScriptOutput) -> JsonValue {
         let replies = out
             .queries
             .iter()
@@ -772,23 +653,24 @@ impl StudioTools {
         json_obj(report)
     }
 
-    fn project_report(&mut self) -> Vec<(&'static str, JsonValue)> {
-        let app = self.app();
+    fn record_unsaved(&mut self) {
+        self.last_unsaved = self
+            .app
+            .as_deref()
+            .is_some_and(DesktopStudioApp::project_is_dirty);
+    }
+
+    fn project_report(&self) -> Vec<(&'static str, JsonValue)> {
+        let project = self.app.as_deref().and_then(DesktopStudioApp::project_path);
         vec![
             (
                 "project",
-                app.project_path().map_or(JsonValue::Null, |path| {
+                project.map_or(JsonValue::Null, |path| {
                     JsonValue::String(path.display().to_string())
                 }),
             ),
-            ("unsaved", JsonValue::Bool(app.project_is_dirty())),
+            ("unsaved", JsonValue::Bool(self.last_unsaved)),
         ]
-    }
-}
-
-fn message(error: StudioError) -> String {
-    match error {
-        StudioError::Invalid(m) | StudioError::Denied(m) | StudioError::Failed(m) => m,
     }
 }
 
@@ -855,7 +737,7 @@ mod tests {
     fn every_registry_usage_parses_and_every_file_argument_is_seen_as_a_path() {
         let mut with_paths = Vec::new();
         for spec in verb_registry::VERBS {
-            let slots = placeholders(spec);
+            let slots = placeholders(spec).unwrap();
             assert_eq!(
                 slots.is_empty(),
                 spec.usage == spec.name,
@@ -884,6 +766,7 @@ mod tests {
                 "study_cam_export",
                 "study_cam_verify",
                 "study_link",
+                "cad_part_export_step",
                 "eda_save",
                 "eda_open",
                 "eda_export",
@@ -921,9 +804,145 @@ mod tests {
     }
 
     #[test]
+    fn every_path_role_matches_the_handlers_and_malformed_specs_are_denied() {
+        use ArgumentRole::{Destination, OptionalSource, ReadWrite, Source, Value};
+        let outputs = [
+            "project_save_as",
+            "save_session",
+            "checkpoint_session",
+            "package_game",
+            "study_save",
+            "study_cam_export",
+            "cad_part_export_step",
+            "eda_save",
+            "eda_export",
+            "eda_doc_save",
+            "eda_doc_export",
+            "model_save",
+            "daw_export",
+            "daw_save",
+            "asset_gen_profiles_save",
+            "media_deliver",
+        ];
+        for entry in verb_registry::VERBS {
+            let roles = entry.roles;
+            assert_eq!(
+                roles.contains(&Destination),
+                outputs.contains(&entry.name),
+                "{}",
+                entry.name
+            );
+            match entry.name {
+                "asset_gen_import_saved" => assert_eq!(roles, [Source, Source, Value, Value]),
+                "graph_library_dir" => assert_eq!(roles, [ReadWrite]),
+                "media_deliver" => assert_eq!(roles, [Destination, Value]),
+                "media_bind" => assert_eq!(roles, [Value, Source]),
+                "workflow_run_cached" => assert_eq!(roles, [Source, ReadWrite]),
+                "workflow_diff" => assert_eq!(roles, [Value, Source, Source]),
+                "workflow_report" => assert_eq!(roles, [Value, Source, OptionalSource]),
+                "geo_live_terrain" => assert_eq!(roles, [Value, OptionalSource]),
+                "sim_live_msh" => assert_eq!(roles, [Value, Source, Value, Value]),
+                name if outputs.contains(&name) => assert_eq!(roles, [Destination], "{name}"),
+                name if has_path_argument(entry) => assert_eq!(roles, [Source], "{name}"),
+                name => assert!(roles.iter().all(|&r| r == Value), "{name}"),
+            }
+        }
+        let mut bad = *spec("project_open");
+        for roles in [&[][..], &[Source, Value]] {
+            bad.roles = roles;
+            assert!(matches!(placeholders(&bad), Err(StudioError::Denied(_))));
+        }
+        // File syntax comes only from the declared role, never the help spelling.
+        let renamed = VerbSpec {
+            usage: "project_open <document>",
+            ..*spec("project_open")
+        };
+        assert_eq!(placeholders(&renamed).unwrap()[0].role, Source);
+        let dotted = VerbSpec {
+            usage: "help <v1.2>",
+            ..*spec("help")
+        };
+        assert_eq!(placeholders(&dotted).unwrap()[0].role, Value);
+    }
+
+    #[test]
+    fn query_aliases_and_both_sim_routes_keep_their_scope_and_file_bindings() {
+        let tools = StudioTools::new(None);
+        for subject in ["project", "project_docs", "artifacts", "daw", "viewport"] {
+            let query = tools.step(spec("query"), vec![subject.into()]).unwrap();
+            assert_eq!(required_scope(query.spec), PermissionScope::ReadOnly);
+            assert!(query.paths.is_empty());
+        }
+        for &(name, alias) in crate::iw8_script::IW8_BRIDGE_VERBS {
+            assert_eq!(spec(alias), spec(name));
+            assert_eq!(policy_names(spec(alias)), [name, alias]);
+            assert_eq!(required_scope(spec(alias)), PermissionScope::SceneMutate);
+            assert!(!has_path_argument(spec(alias)));
+        }
+        let out = std::env::temp_dir().join(format!("studio-sim-roles-{}", std::process::id()));
+        let tools = StudioTools::new(Some(&out));
+        let case = tools
+            .step(
+                spec("sim_live_case"),
+                vec!["study".into(), "check_mesh".into()],
+            )
+            .unwrap();
+        assert!(case.paths.is_empty());
+        let msh = |path: &str| {
+            tools.step(
+                spec("sim_live_msh"),
+                ["study", path, "steel", "unit=mm", "fix=xmin", "xmax=1:2:3"]
+                    .into_iter()
+                    .map(String::from)
+                    .collect(),
+            )
+        };
+        assert!(matches!(
+            msh("../ungranted.msh"),
+            Err(StudioError::Denied(_))
+        ));
+        let mesh = msh("my mesh.msh").unwrap();
+        assert_eq!(mesh.paths, [out.join("my mesh.msh")]);
+        assert_eq!(mesh.args[1], mesh.paths[0].to_str().unwrap());
+        for step in [case, mesh] {
+            assert_eq!(step.spec.area, VerbArea::Live);
+            assert_eq!(step.spec.permission_scope, VerbScope::WriteOutput);
+            assert_eq!(required_scope(step.spec), PermissionScope::SceneMutate);
+        }
+        assert!(!out.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_only_file_grant_is_rechecked_before_constructing_the_application() {
+        use std::fs;
+        use std::os::unix::fs::symlink;
+        let root = std::env::temp_dir().join(format!("studio-read-roles-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let out = root.join("out");
+        let elsewhere = root.join("elsewhere");
+        fs::create_dir(&elsewhere).unwrap();
+        let mut tools = StudioTools::new(Some(&out));
+        let probe = tools
+            .step(spec("eda_verify"), vec!["bundle".into()])
+            .unwrap();
+        let policy = tools.sandbox().unwrap();
+        assert!(policy.check(Path::new("bundle")).is_err());
+        assert!(policy.check(&out.join("bundle")).is_ok());
+        symlink(&elsewhere, &out).unwrap();
+        assert!(matches!(tools.prepare(&probe), Err(StudioError::Denied(_))));
+        assert!(policy.check(&out.join("bundle")).is_err());
+        assert!(tools.app.is_none());
+        assert!(fs::read_dir(&elsewhere).unwrap().next().is_none());
+        fs::remove_file(out).unwrap();
+        fs::remove_dir(elsewhere).unwrap();
+        fs::remove_dir(root).unwrap();
+    }
+
+    #[test]
     fn optional_arguments_bind_from_the_left_only_when_there_are_enough() {
         let texts = |name: &str, count: usize| -> Vec<&'static str> {
-            let slots = placeholders(spec(name));
+            let slots = placeholders(spec(name)).unwrap();
             bind(spec(name), &slots, count)
                 .unwrap()
                 .iter()
@@ -937,7 +956,7 @@ mod tests {
         );
         assert_eq!(texts("media_mograph", 3), ["name", "title", "title"]);
         assert_eq!(texts("study_cam", 2), ["x_mm y_mm", "x_mm y_mm"]);
-        let slots = placeholders(spec("study_cam"));
+        let slots = placeholders(spec("study_cam")).unwrap();
         assert!(bind(spec("study_cam"), &slots, 1).is_err());
         assert!(bind(spec("project_save"), &[], 1).is_err());
     }

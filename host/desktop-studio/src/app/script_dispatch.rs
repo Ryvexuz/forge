@@ -20,21 +20,21 @@ use std::path::Path;
 use live_link::level::LevelBiome;
 
 use crate::app::package::StudioCliInputs;
-use crate::background_actions::{BackgroundAction, MeshFormat};
-use crate::bridge_support::is_windows_reserved_name;
-use crate::cad_fem_bridge::StructuralMaterialSpec;
+use crate::background_actions::MeshFormat;
 use crate::cad_workspace::OcctBrepPreset;
 use crate::image_import::default_decode_limits;
-use crate::iw6_script::{parse_f64, safe_name};
-use crate::live_script::{LiveOutput, LiveRun};
 use crate::modes_ui::ViewportMaterial;
-use crate::msh_study::{self, BoxSide, LengthUnit, Load, MshStudySpec, Region, Support};
 use crate::script_lexer::{self, LexError};
 use crate::studio_shell::{self, ScriptOutput, StudioId};
 use crate::verb_registry::{self, VerbArea, VerbSpec};
 use crate::{
     DesktopStudioApp, iw5_script, iw6_script, iw7_script, iw8_script, live_script, session,
 };
+
+mod jobs;
+mod mesh;
+
+use mesh::prepare_msh_study;
 
 /// The elastic study of an imported `.msh` file. The other `VerbArea::Live`
 /// verbs belong to [`live_script`].
@@ -86,22 +86,39 @@ const _: () = {
         iw7_script::IW7_BRIDGE_VERBS,
         VerbArea::Iw7Bridge
     ));
+    let mut i = 0;
+    while i < iw8_script::IW8_BRIDGE_VERBS.len() {
+        let (name, alias) = iw8_script::IW8_BRIDGE_VERBS[i];
+        let Some(spec) = registered_in(name, VerbArea::Iw8Bridge) else {
+            panic!("missing IW8 bridge verb");
+        };
+        assert!(spec.aliases.len() == 1 && same_text(spec.aliases[0], alias));
+        i += 1;
+    }
     assert!(all_registered(live_script::LIVE_VERBS, VerbArea::Live));
+    assert!(all_registered(
+        &["sim_live_case", MSH_STUDY_VERB],
+        VerbArea::Live
+    ));
 };
+
+const fn registered_in(name: &str, area: VerbArea) -> Option<&'static VerbSpec> {
+    let mut v = 0;
+    while v < verb_registry::VERBS.len() {
+        let spec = &verb_registry::VERBS[v];
+        if spec.area as u8 == area as u8 && same_text(spec.name, name) {
+            return Some(spec);
+        }
+        v += 1;
+    }
+    None
+}
 
 const fn all_registered(names: &[&str], area: VerbArea) -> bool {
     let mut n = 0;
     while n < names.len() {
-        let mut v = 0;
-        loop {
-            if v == verb_registry::VERBS.len() {
-                return false;
-            }
-            let spec = &verb_registry::VERBS[v];
-            if spec.area as u8 == area as u8 && same_text(spec.name, names[n]) {
-                break;
-            }
-            v += 1;
+        if registered_in(names[n], area).is_none() {
+            return false;
         }
         n += 1;
     }
@@ -150,10 +167,7 @@ fn ends_in_free_text(spec: &VerbSpec) -> bool {
 fn ends_in_line_path(spec: &VerbSpec) -> bool {
     let takes_line = matches!(spec.area, VerbArea::Study | VerbArea::Eda | VerbArea::Model)
         || matches!(spec.name, "daw_import" | "daw_export");
-    takes_line
-        && ["<path>", "[path]", "<dir>", "[dir]"]
-            .iter()
-            .any(|arg| spec.usage.ends_with(arg))
+    takes_line && spec.roles.last().is_some_and(|role| role.is_path())
 }
 
 /// The verb's handler reads a name with spaces between the verb and its last
@@ -389,6 +403,9 @@ impl DesktopStudioApp {
             }
             ["cad_undo"] => self.undo_cad_part()?,
             ["cad_redo"] => self.redo_cad_part()?,
+            ["cad_part_export_step", path] => {
+                self.export_cad_part_step_to_path(Path::new(path), false, false)?;
+            }
             ["cad_close"] => self.close_cad_part()?,
             _ => return Err(line.usage()),
         }
@@ -418,35 +435,6 @@ impl DesktopStudioApp {
             ["viewport_env_clear"] => self.clear_viewport_environment()?,
             ["viewport_material", source] => {
                 self.set_viewport_material(ViewportMaterial::parse(source)?)?;
-            }
-            _ => return Err(line.usage()),
-        }
-        Ok(self.mode_status.clone())
-    }
-
-    fn background_verb(&mut self, line: &ScriptLine<'_>) -> Result<String, String> {
-        match line.tokens {
-            ["background_jobs", state] => self.set_background_jobs(on_or_off(state)?),
-            ["background_cancel", job] => {
-                let (what, cancelled) = match *job {
-                    "mesh" => ("mesh import", self.cancel_mesh_import()),
-                    "mp4" => (
-                        "MP4 export",
-                        self.cancel_background_action(BackgroundAction::ExportMp4),
-                    ),
-                    "package" => (
-                        "game package",
-                        self.cancel_background_action(BackgroundAction::PackageGame),
-                    ),
-                    "fem" => (
-                        "FEM solve",
-                        self.cancel_background_action(BackgroundAction::SolveFem),
-                    ),
-                    _ => return Err(line.usage()),
-                };
-                if !cancelled {
-                    return Err(format!("no {what} is running"));
-                }
             }
             _ => return Err(line.usage()),
         }
@@ -679,105 +667,6 @@ fn on_or_off(text: &str) -> Result<bool, String> {
     }
 }
 
-/// The elastic study of a `.msh` file. The mesh is read on the worker.
-fn prepare_msh_study(line: &ScriptLine<'_>) -> Result<LiveRun, String> {
-    let [_, name, path, material, args @ ..] = line.tokens else {
-        return Err(line.usage());
-    };
-    let name = safe_name(name, "name")?;
-    if name.starts_with('-') || is_windows_reserved_name(name) {
-        return Err(format!(
-            "bad name '{name}' (reserved, or starts with a dash)"
-        ));
-    }
-    let material = match *material {
-        "steel" => StructuralMaterialSpec::steel_1018(),
-        "aluminum" => StructuralMaterialSpec::aluminum_6061(),
-        "titanium" => StructuralMaterialSpec::titanium_ti6al4v(),
-        _ => {
-            return Err(format!(
-                "bad material '{material}' (expected steel|aluminum|titanium)"
-            ));
-        }
-    };
-    let side = |text: &str| {
-        BoxSide::parse(text)
-            .map(Region::Side)
-            .map_err(|e| e.to_string())
-    };
-    let mut unit = None;
-    let (mut supports, mut loads) = (Vec::new(), Vec::new());
-    for arg in args {
-        let (key, value) = arg.split_once('=').ok_or_else(|| {
-            format!("bad argument '{arg}' (expected unit=mm, fix=side or side=fx:fy:fz)")
-        })?;
-        match key {
-            "unit" => {
-                let parsed = LengthUnit::parse(value).map_err(|e| e.to_string())?;
-                if unit.replace(parsed).is_some() {
-                    return Err("'unit' is given twice".into());
-                }
-            }
-            "fix" => supports.push(Support::clamp(format!("fix_{value}"), side(value)?)),
-            _ => {
-                let force = value
-                    .split(':')
-                    .map(|axis| parse_f64(axis, "force"))
-                    .collect::<Result<Vec<_>, _>>()?;
-                loads.push(Load {
-                    name: format!("load_{key}"),
-                    region: side(key)?,
-                    force_n: force.try_into().map_err(|_| {
-                        format!("bad force '{value}' (expected fx:fy:fz in newtons)")
-                    })?,
-                });
-            }
-        }
-    }
-    let spec = MshStudySpec {
-        name: name.to_owned(),
-        // Guessing here would scale every result.
-        length_unit: unit.ok_or("a .msh file has no length unit: add unit=m or unit=mm")?,
-        reorient_inverted: true,
-        material_name: material.name,
-        youngs_pa: material.youngs_pa,
-        poisson: material.poisson,
-        supports,
-        loads,
-    };
-    spec.validate().map_err(|e| e.to_string())?;
-    let path = std::path::absolute(path).map_err(|e| format!("bad mesh path '{path}': {e}"))?;
-    if !path.is_file() {
-        return Err(format!("No MSH file at {}", path.display()));
-    }
-    Ok(LiveRun {
-        area: "msh",
-        name: name.to_owned(),
-        bridge: Box::new(move |ctx, dir, db| {
-            ctx.live_step(0.1, "loading and solving the MSH study")?;
-            let out =
-                msh_study::run_msh_file_study(&path, &spec, dir, db).map_err(|e| e.to_string())?;
-            ctx.live_step(0.8, "collecting MSH results")?;
-            let solution = &out.solution;
-            Ok(LiveOutput {
-                reply: format!(
-                    "report={};mesh={};tets={};max_displacement_mm={:.6};peak_mpa={:.3}",
-                    out.report.uri,
-                    out.result_mesh.uri,
-                    solution.mesh.tets.len(),
-                    solution.max_displacement_m * 1e3,
-                    solution.peak_von_mises_pa / 1e6
-                ),
-                status: out.status,
-                files: vec![
-                    (out.report.uri, out.report.path),
-                    (out.result_mesh.uri, out.result_mesh.path),
-                ],
-            })
-        }),
-    })
-}
-
 fn provider_studio(name: &str) -> Option<StudioId> {
     match name.to_ascii_lowercase().as_str() {
         "eda" => Some(StudioId::Eda),
@@ -813,4 +702,36 @@ pub fn run_studio_script_file_with_inputs(
         app.workspace.context.core_copies,
         queries.join(",")
     ))
+}
+
+#[cfg(test)]
+mod dispatch_tests {
+    use super::*;
+
+    #[test]
+    fn live_registry_is_exactly_the_live_handlers_plus_the_two_sim_routes() {
+        let mut handlers = live_script::LIVE_VERBS.to_vec();
+        handlers.extend(["sim_live_case", MSH_STUDY_VERB]);
+        handlers.sort_unstable();
+        let mut registered: Vec<_> = verb_registry::in_area(VerbArea::Live)
+            .map(|spec| spec.name)
+            .collect();
+        registered.sort_unstable();
+        assert_eq!(registered, handlers);
+        let mut app = DesktopStudioApp::new_cpu_preview();
+        for (line, diagnostic) in [
+            ("sim_live_case s wrong", "expected check_mesh"),
+            (
+                r#"sim_live_msh s "mesh input.msh" steel fix=xmin xmax=0:1:0"#,
+                "bad side",
+            ),
+            (
+                r#"sim_live_msh s "mesh input.msh" steel fix=x_min x_max=0:1:0"#,
+                "add unit=m or unit=mm",
+            ),
+        ] {
+            let error = app.run_script_text(line).unwrap_err();
+            assert!(error.contains(diagnostic), "{line}: {error}");
+        }
+    }
 }

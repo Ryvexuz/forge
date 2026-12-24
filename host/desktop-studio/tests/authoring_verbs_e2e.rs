@@ -537,8 +537,13 @@ fn help_answers_everywhere_and_changes_nothing() {
     };
     let before = state(&app);
     let areas = run(&mut app, "help");
-    assert!(areas.contains("cad (6)"), "{areas}");
-    assert!(run(&mut app, "help cad").contains("cad_edit"));
+    assert!(areas.contains("cad (7)"), "{areas}");
+    assert_eq!(
+        run(&mut app, "help cad"),
+        "cad verbs: cad_new, cad_dimensions, cad_edit, cad_undo, cad_redo, cad_part_export_step, cad_close"
+    );
+    let step = run(&mut app, "help cad_part_export_step");
+    assert!(step.starts_with("cad_part_export_step <path>"), "{step}");
     let verb = run(&mut app, "help cad_live_fem # units?");
     assert!(verb.starts_with("cad_live_fem <name> <material>"), "{verb}");
     assert_eq!(

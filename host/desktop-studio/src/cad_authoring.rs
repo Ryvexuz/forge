@@ -109,6 +109,27 @@ impl DesktopStudioApp {
         Ok(reply)
     }
 
+    /// Evaluate a deferred document on this thread, but keep it deferred if
+    /// producing or publishing the file fails. A live part is only borrowed,
+    /// so exporting cannot reset its undo stack or invalidate its viewport.
+    pub(crate) fn with_cad_part_for_export<T>(
+        &mut self,
+        export: impl FnOnce(&CadWorkspace) -> Result<T, String>,
+    ) -> Result<T, String> {
+        if self.showing_study() {
+            return Err("Use Study CAM for this project or return to the CAD preset".into());
+        }
+        match self.active_cad_part().ok_or(NO_PART)? {
+            ActiveCadPart::Live(part) => export(part),
+            ActiveCadPart::Deferred(part) => {
+                let live = part.upgrade_to_live()?;
+                let published = export(&live)?;
+                self.set_cad_workspace(live);
+                Ok(published)
+            }
+        }
+    }
+
     /// The open part, evaluated first if its project was opened without OCCT.
     fn live_cad_part(&mut self) -> Result<&mut CadWorkspace, String> {
         let upgraded = match self.active_cad_part().ok_or(NO_PART)? {
@@ -119,5 +140,205 @@ impl DesktopStudioApp {
             self.set_cad_workspace(part);
         }
         self.cad_workspace_mut().ok_or_else(|| NO_PART.to_owned())
+    }
+}
+
+#[cfg(test)]
+mod step_tests {
+    use super::*;
+    use crate::cad_workspace::{DeferredCadPart, is_occt_available};
+    use brep_kernel::occt_native::OcctShape;
+    use std::{fs, path::PathBuf};
+
+    struct Folder(PathBuf);
+
+    impl Folder {
+        fn new() -> Self {
+            Self(crate::scratch::create_dir(std::env::temp_dir(), "cad-step"))
+        }
+    }
+
+    impl Drop for Folder {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn deferred(text: &str) -> ActiveCadPart {
+        let part = DeferredCadPart::from_pcad_str("restored", None, text, 0.1, 0.3).unwrap();
+        ActiveCadPart::deferred(part)
+    }
+
+    #[test]
+    fn rejected_create_only_export_preserves_deferred_part_and_retry() {
+        let dir = Folder::new();
+        let original = dir.0.join("original.step");
+        let mut app = DesktopStudioApp::new_cpu_preview();
+        app.create_cad_part(OcctBrepPreset::ChamferedBlock).unwrap();
+        app.export_cad_part_step_to_path(&original, false, false)
+            .unwrap();
+        let old = fs::read(&original).unwrap();
+        app.edit_cad_part_dimension("h", 67.0).unwrap();
+        let part = app.cad_workspace().unwrap();
+        let volume = part.mass_properties().unwrap().volume_mm3;
+        let text = part.save_pcad_string().unwrap();
+        app.set_active_cad_part(Some(deferred(&text)));
+        let digest = app.active_cad_part().unwrap().state_digest().unwrap();
+        let status = app.mode_status.clone();
+        for target in [
+            original.clone(),
+            dir.0.join("missing").join("part.step"),
+            dir.0.join(format!("{}.step", "x".repeat(300))),
+        ] {
+            let err = app
+                .export_cad_part_step_to_path(&target, false, false)
+                .unwrap_err();
+            assert!(
+                err.contains(&target.parent().unwrap().display().to_string()),
+                "{err}"
+            );
+            let unchanged = app.active_cad_part().unwrap();
+            assert!(unchanged.as_deferred().is_some(), "{err}");
+            assert_eq!(unchanged.state_digest().unwrap(), digest);
+            assert_eq!(app.mode_status, status);
+            assert_eq!(app.last_step_export_path.as_ref(), Some(&original));
+            assert_eq!(fs::read(&original).unwrap(), old);
+            assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 1);
+        }
+        // The DXF control evaluates the same deferred part. Its failed
+        // write must also leave the document available for a later retry.
+        let occupied = dir.0.join("drawing.dxf");
+        fs::write(&occupied, b"other drawing").unwrap();
+        let error = app
+            .export_cad_part_dxf_to_path(&occupied, false, false)
+            .unwrap_err();
+        assert!(error.contains("refusing to overwrite"), "{error}");
+        assert_eq!(fs::read(occupied).unwrap(), b"other drawing");
+        assert!(app.active_cad_part().unwrap().as_deferred().is_some());
+        assert_eq!(app.mode_status, status);
+        assert_eq!(app.last_step_export_path.as_ref(), Some(&original));
+        let retry = dir.0.join("changed part.stp");
+        app.export_cad_part_step_to_path(&retry, false, false)
+            .unwrap();
+        let solid = OcctShape::from_step_file(&retry, true).unwrap();
+        let actual = solid.shape.mass_properties().unwrap().volume_mm3;
+        assert!((actual - volume).abs() <= 1e-6 * volume);
+        assert_eq!(app.last_step_export_path, Some(retry));
+        assert!(app.mode_status.starts_with("STEP restored "));
+        assert_eq!(app.cad_workspace().unwrap().state_digest().unwrap(), digest);
+        app.undo_cad_part().unwrap();
+        assert_ne!(
+            app.cad_workspace()
+                .unwrap()
+                .mass_properties()
+                .unwrap()
+                .volume_mm3,
+            volume
+        );
+        assert_eq!(fs::read(original).unwrap(), old);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn create_only_export_leaves_a_dangling_link_alone() {
+        let dir = Folder::new();
+        let path = dir.0.join("linked.step");
+        let outside = dir.0.join("nonexistent");
+        std::os::unix::fs::symlink(&outside, &path).unwrap();
+        let mut app = DesktopStudioApp::new_cpu_preview();
+        app.create_cad_part(OcctBrepPreset::ChamferedBlock).unwrap();
+        let status = app.mode_status.clone();
+        let err = app
+            .export_cad_part_step_to_path(&path, false, false)
+            .unwrap_err();
+        assert!(err.contains("refusing to overwrite"), "{err}");
+        assert_eq!(app.mode_status, status);
+        assert!(app.last_step_export_path.is_none());
+        assert_eq!(path.read_link().unwrap(), outside);
+        assert!(!outside.exists());
+        assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn absent_or_hidden_part_never_falls_back_to_a_preset() {
+        let dir = Folder::new();
+        let target = dir.0.join("hidden.step");
+        let mut app = DesktopStudioApp::new_cpu_preview();
+        assert_eq!(
+            app.export_cad_part_step_to_path(&target, false, false)
+                .unwrap_err(),
+            NO_PART
+        );
+        app.create_cad_part(OcctBrepPreset::ChamferedBlock).unwrap();
+        let digest = app.cad_workspace().unwrap().state_digest().unwrap();
+        app.run_script_text("switch_mode cad\nstudy_new").unwrap();
+        assert!(app.showing_study());
+        let status = app.mode_status.clone();
+        let err = app
+            .export_cad_part_step_to_path(&target, false, false)
+            .unwrap_err();
+        assert!(err.contains("Study CAM"), "{err}");
+        assert_eq!(app.cad_workspace().unwrap().state_digest().unwrap(), digest);
+        assert_eq!(app.mode_status, status);
+        assert!(app.last_step_export_path.is_none());
+        assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn deferred_export_requires_occt_in_the_export_process() {
+        const PCAD: &str = "FORGE_TEST_DEFERRED_STEP_PCAD";
+        if let Some(input) = std::env::var_os(PCAD) {
+            assert!(!is_occt_available());
+            let part = deferred(&fs::read_to_string(&input).unwrap());
+            let digest = part.state_digest().unwrap();
+            let mut app = DesktopStudioApp::new_cpu_preview();
+            app.set_active_cad_part(Some(part));
+            let target = PathBuf::from(input).with_extension("step");
+            let status = app.mode_status.clone();
+            let err = app
+                .export_cad_part_step_to_path(&target, false, false)
+                .unwrap_err();
+            assert!(err.contains("requires the native OCCT library"), "{err}");
+            assert!(app.last_step_export_path.is_none());
+            assert_eq!(app.mode_status, status);
+            let part = app.active_cad_part().unwrap();
+            assert!(part.as_deferred().is_some());
+            assert_eq!(part.state_digest().unwrap(), digest);
+            assert!(!target.exists());
+            println!("DEFERRED_STEP_REFUSED");
+            return;
+        }
+        // The native bridge loader caches its first lookup in a process.
+        let dir = Folder::new();
+        let input = dir.0.join("part.pcad");
+        let mut app = DesktopStudioApp::new_cpu_preview();
+        app.create_cad_part(OcctBrepPreset::FilletedLBracket)
+            .unwrap();
+        fs::write(
+            &input,
+            app.cad_workspace().unwrap().save_pcad_string().unwrap(),
+        )
+        .unwrap();
+        let result = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                &format!(
+                    "{}::deferred_export_requires_occt_in_the_export_process",
+                    module_path!().split_once("::").unwrap().1
+                ),
+                "--nocapture",
+            ])
+            .env(PCAD, &input)
+            .env("FORGE_OCCT_DIR", dir.0.join("missing_sdk"))
+            .env("FORGE_OCCT_BRIDGE_DIR", dir.0.join("missing_bridge"))
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&result.stdout);
+        assert!(
+            result.status.success() && stdout.contains("DEFERRED_STEP_REFUSED"),
+            "{stdout}\n{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 1);
     }
 }

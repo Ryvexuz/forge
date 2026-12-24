@@ -44,6 +44,7 @@ use eda_pcb::Layer;
 
 use crate::asset_lineage_bridge::{self, BundleExportSpec};
 use crate::audio_game_bridge::{self, AudioGameBridgeSpec};
+use crate::bridge_support::{self, PublishFailure};
 use crate::cad_assembly_bom_bridge::{self, CadAssemblyBridgeSpec};
 use crate::control_sim_bridge::{
     self, ComplianceSpec, ControlMode, ControlSimBridgeSpec, FrequencyGridSpec,
@@ -151,24 +152,121 @@ pub(crate) fn ensure_real_dir(dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Writes `bytes` to `path` through a temporary sibling and a rename, and
-/// refuses to replace a symlink or a non-file.
+/// Scripts may name an existing directory with `..`. Resolve that spelling before
+/// entering the bridge helpers, without canonicalizing away a linked ancestor.
+fn publication_dir(dir: &Path) -> Result<PathBuf, String> {
+    use std::path::Component;
+    if !dir.components().any(|c| c == Component::ParentDir) {
+        return Ok(dir.to_owned());
+    }
+    let mut prefix = PathBuf::new();
+    for part in dir.components() {
+        prefix.push(part);
+        if matches!(part, Component::Normal(_)) {
+            let meta = fs::symlink_metadata(&prefix)
+                .map_err(|e| format!("failed to stat {}: {e}", prefix.display()))?;
+            if !meta.is_dir() || meta.file_type().is_symlink() {
+                return Err(format!("{} is not a real directory", prefix.display()));
+            }
+        }
+    }
+    fs::canonicalize(dir).map_err(|e| format!("failed to resolve {}: {e}", dir.display()))
+}
+
+/// Keep the single-file API and refuse non-regular destinations. The bridge writes
+/// and syncs an exclusively created sibling before renaming it over the old file.
 pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
     if let Ok(meta) = fs::symlink_metadata(path)
         && (meta.file_type().is_symlink() || !meta.is_file())
     {
         return Err(format!("refusing to overwrite {}", path.display()));
     }
-    let file_name = path
+    let name = path
         .file_name()
         .and_then(|n| n.to_str())
         .ok_or_else(|| format!("bad output path {}", path.display()))?;
-    let tmp = path.with_file_name(format!(".{file_name}.{}.tmp", std::process::id()));
-    fs::write(&tmp, bytes).map_err(|e| format!("failed to write {}: {e}", tmp.display()))?;
-    fs::rename(&tmp, path).map_err(|e| {
-        let _ = fs::remove_file(&tmp);
-        format!("failed to write {}: {e}", path.display())
-    })
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let dir = publication_dir(parent)?;
+    let dest = if dir == parent {
+        path.to_owned()
+    } else {
+        dir.join(name)
+    };
+    bridge_support::atomic_write(&dest, bytes)
+        .map_err(|e| format!("failed to write {}: {e}", path.display()))
+}
+
+#[cfg(test)]
+type BeforeInstall = fn(&Path, usize, &Path);
+
+#[cfg(test)]
+thread_local! {
+    // Tests change real directory entries between backup and rename.
+    static BEFORE_INSTALL: std::cell::Cell<Option<BeforeInstall>> = const {
+        std::cell::Cell::new(None)
+    };
+}
+
+/// Publish one set of sibling report or catalog files. The reply suffix is empty on
+/// ordinary success. A cleanup warning describes committed files and must not trigger
+/// an execution retry. No workflow step is replayed or reverted here.
+pub(crate) fn publish_workflow_files(
+    dir: &Path,
+    files: &[(String, String)],
+) -> Result<String, String> {
+    // The bridge requires callers in this process to serialize swaps to the same directory.
+    static PUBLISH: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = PUBLISH
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let dir = publication_dir(dir)?;
+    // Keep the single-report sandbox's canonical containment check, including on
+    // platforms with directory redirections distinct from ordinary symlinks.
+    let root = dir
+        .parent()
+        .ok_or_else(|| format!("missing output root for {}", dir.display()))?;
+    let canonical = |p: &Path| {
+        fs::canonicalize(p).map_err(|e| format!("failed to resolve {}: {e}", p.display()))
+    };
+    if !canonical(&dir)?.starts_with(canonical(root)?) {
+        return Err(format!("{} escapes the artifact folder", dir.display()));
+    }
+    let publish = || bridge_support::publish_staged_dir_with_commit(&dir, files, |_| {});
+    #[cfg(not(test))]
+    let outcome = publish();
+    #[cfg(test)]
+    let outcome = if let Some(change) = BEFORE_INSTALL.take() {
+        let mut payload = PathBuf::new();
+        bridge_support::publish_with_commit_hook(
+            &dir,
+            files,
+            |step| {
+                use bridge_support::PublishStep;
+                match step {
+                    PublishStep::CreateStagingDir(stage) => payload = stage.join("payload"),
+                    PublishStep::SwapTarget { index, rel_path } => {
+                        change(&dir, index, &payload.join(rel_path))
+                    }
+                    _ => {}
+                }
+                Ok(())
+            },
+            |_| {},
+        )
+    } else {
+        publish()
+    };
+
+    match outcome {
+        Ok(done) => Ok(done.cleanup_warning.map_or_else(String::new, |warning| {
+            format!(";cleanup_warning={}", clean(&warning.to_string()))
+        })),
+        Err(PublishFailure::Rejected(error)) => Err(error.to_string()),
+        Err(PublishFailure::Restored(error)) => Err(format!("previous files restored: {error}")),
+        Err(PublishFailure::Retained { error, .. }) => {
+            Err(format!("publication needs manual inspection: {error}"))
+        }
+    }
 }
 
 /// Reads a run journal from a regular, non-symlink file within the size cap.
@@ -774,7 +872,7 @@ impl DesktopStudioApp {
                     plan.name, plan.step_count, plan.wave_count
                 );
                 Ok(format!(
-                    "name={};steps={};waves={};max_parallelism={};produced={};studios={studios};order={};plan_sha256={}",
+                    "name={};steps={};waves={};max_parallelism={};produced={};studios={studios};order={};plan_sha256={};evidence=plan;ran=0",
                     clean(&plan.name),
                     plan.step_count,
                     plan.wave_count,
@@ -821,35 +919,89 @@ impl DesktopStudioApp {
                 self.workflow_cached_step(step, out)
             })
             .map_err(|e| format!("workflow: {e}"))?;
-        let text = journal.to_json().map_err(|e| format!("workflow: {e}"))?;
-        write_atomic(journal_path, text.as_bytes())?;
+        let saved = journal
+            .to_json()
+            .map_err(|e| format!("workflow: {e}"))
+            .and_then(|text| write_atomic(journal_path, text.as_bytes()));
 
         let ran = journal.count(StepStatus::Succeeded);
         let cached = journal.count(StepStatus::Cached);
         let failed = journal.count(StepStatus::Failed);
         let skipped = journal.count(StepStatus::Skipped);
+        let evidence = self.cached_evidence(&manifest, &journal);
         let outcome = journal.outcome();
-        if outcome != RunOutcome::Succeeded {
+        if outcome != RunOutcome::Succeeded || saved.is_err() {
             let reason = journal
                 .steps
                 .iter()
                 .find(|r| r.status == StepStatus::Failed)
                 .map_or_else(
-                    || "steps did not run".to_owned(),
+                    || {
+                        if outcome == RunOutcome::Succeeded {
+                            "completed".to_owned()
+                        } else {
+                            "steps did not run".to_owned()
+                        }
+                    },
                     |r| format!("step '{}' failed: {}", r.id, r.summary),
                 );
-            return Err(format!(
-                "workflow '{}': {reason} ({ran} ran, {cached} cached, {skipped} skipped)",
+            let mut message = format!(
+                "workflow '{}': {reason} ({ran} ran, {cached} cached, {skipped} skipped) {evidence}",
                 manifest.name
-            ));
+            );
+            if let Err(error) = saved {
+                message.push_str(&format!(
+                    ". The journal was not saved at {}. Executed steps were not rolled back. {error}",
+                    journal_path.display()
+                ));
+            }
+            return Err(message);
         }
-        self.mode_status = format!("Workflow '{}': {ran} ran, {cached} cached", manifest.name);
+        self.mode_status = format!(
+            "Workflow '{}': {ran} ran, {cached} journal hits (no files verified on hits)",
+            manifest.name
+        );
         Ok(format!(
-            "name={};steps={};ran={ran};cached={cached};failed={failed};skipped={skipped};manifest_sha256={}",
+            "name={};steps={};ran={ran};cached={cached};failed={failed};skipped={skipped};manifest_sha256={};{evidence}",
             clean(&manifest.name),
             journal.steps.len(),
             journal.manifest_sha256
         ))
+    }
+
+    /// Hits copy summaries and digests. Compare declared URIs with the live DB at the
+    /// end of this run, including records that already existed or came from other steps.
+    /// These payloads say nothing about files on disk. Journal artifact keys are logical
+    /// identifiers, so never open them as paths or replay a cached action here.
+    fn cached_evidence(&self, manifest: &WorkflowManifest, journal: &WorkflowRunJournal) -> String {
+        let db = &self.workspace.context.doc.db;
+        let mut digests = 0;
+        let mut uris = 0;
+        let mut present = 0;
+        let mut matching = 0;
+        for step in &manifest.steps {
+            let Some(hit) = journal
+                .step(&step.id)
+                .filter(|r| r.status == StepStatus::Cached)
+            else {
+                continue;
+            };
+            digests += hit.artifacts.len();
+            uris += step.produces.len();
+            for uri in &step.produces {
+                if let Some(asset) = db.get_by_uri(uri) {
+                    present += 1;
+                    if let Some(expected) = hit.artifacts.get(&artifact_path_for_uri(uri))
+                        && *expected == sha256_hex(&asset.payload)
+                    {
+                        matching += 1;
+                    }
+                }
+            }
+        }
+        format!(
+            "cached_digests={digests};cached_uris={uris};cached_db_present={present};cached_db_matches={matching};cached_effects_restored=0;cached_files_verified=0"
+        )
     }
 
     /// Executes one workflow step through the script interpreter and records
@@ -892,5 +1044,175 @@ impl DesktopStudioApp {
             output = output.with_artifact_digest(path, digest);
         }
         Ok(output)
+    }
+}
+
+#[cfg(test)]
+mod workflow_publication {
+    use super::*;
+
+    struct Fixture {
+        root: PathBuf,
+        app: DesktopStudioApp,
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            let root = crate::scratch::create_dir(std::env::temp_dir(), "workflow-products");
+            let mut app = DesktopStudioApp::new_cpu_preview();
+            app.save_project_as(&root.join("job.bssession")).unwrap();
+            Self { root, app }
+        }
+
+        fn catalog(&self) -> PathBuf {
+            self.root.join("job_artifacts/catalog")
+        }
+        fn stage(&self) -> PathBuf {
+            fs::read_dir(self.catalog())
+                .unwrap()
+                .map(|e| e.unwrap().path())
+                .find(|p| {
+                    p.file_name()
+                        .unwrap()
+                        .to_string_lossy()
+                        .starts_with(".bridge.publish-")
+                })
+                .unwrap()
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.root);
+        }
+    }
+
+    const CATALOG: &str = "workflow_catalog pack cad_to_fem_and_bom";
+    const MEMBERS: [&str; 3] = [
+        "pack.catalog.json",
+        "pack.validation.json",
+        "pack.workflow.json",
+    ];
+
+    #[test]
+    fn missing_second_report_rolls_back_a_fresh_install_and_an_existing_set() {
+        let mut f = Fixture::new();
+        let input = f.root.join("job.json");
+        let command = format!("workflow_report doc \"{}\"", input.display());
+        let manifest = |name: &str| {
+            format!(
+                r#"{{"schema":"forge.workflow.v1","name":"{name}","steps":[{{"id":"a","studio":"dcc","verb":"set_biome","args":["forest"]}}]}}"#
+            )
+        };
+        let reports = f.root.join("job_artifacts/reports");
+        let remove_second = |dir: &Path, index: usize, staged: &Path| {
+            if index == 1 {
+                assert!(
+                    fs::read_to_string(dir.join("doc.report.json"))
+                        .unwrap()
+                        .contains("new run")
+                );
+                assert!(staged.ends_with("doc.report.md"));
+                fs::remove_file(staged).unwrap();
+            }
+        };
+        fs::write(&input, manifest("new run")).unwrap();
+        BEFORE_INSTALL.set(Some(remove_second));
+        let err = f.app.run_script_text(&command).unwrap_err();
+        assert!(err.contains("previous files restored"), "{err}");
+        assert_eq!(fs::read_dir(&reports).unwrap().count(), 0);
+
+        fs::write(&input, manifest("old run")).unwrap();
+        f.app.run_script_text(&command).unwrap();
+        let paths = ["json", "md", "dot"].map(|ext| reports.join(format!("doc.report.{ext}")));
+        let prior = paths.each_ref().map(|p| fs::read(p).unwrap());
+        fs::write(&input, manifest("new run")).unwrap();
+        BEFORE_INSTALL.set(Some(remove_second));
+        let err = f.app.run_script_text(&command).unwrap_err();
+        assert!(err.contains("previous files restored"), "{err}");
+        assert_eq!(paths.each_ref().map(|p| fs::read(p).unwrap()), prior);
+        assert_eq!(fs::read_dir(&reports).unwrap().count(), 3);
+        f.app.run_script_text(&command).unwrap();
+        assert_ne!(fs::read(&paths[0]).unwrap(), prior[0]);
+    }
+
+    #[test]
+    fn missing_third_catalog_member_restores_previous_bytes_and_allows_retry() {
+        let mut f = Fixture::new();
+        fs::create_dir_all(f.catalog()).unwrap();
+        for name in MEMBERS {
+            fs::write(f.catalog().join(name), name).unwrap();
+        }
+        BEFORE_INSTALL.set(Some(|dir, index, staged| {
+            if index == 2 {
+                assert!(staged.ends_with(MEMBERS[2]));
+                for name in &MEMBERS[..2] {
+                    assert_ne!(fs::read_to_string(dir.join(name)).unwrap(), *name);
+                }
+                fs::remove_file(staged).unwrap();
+            }
+        }));
+        let err = f.app.run_script_text(CATALOG).unwrap_err();
+        assert!(err.contains("previous files restored"), "{err}");
+        for name in MEMBERS {
+            assert_eq!(fs::read_to_string(f.catalog().join(name)).unwrap(), name);
+        }
+        assert_eq!(fs::read_dir(f.catalog()).unwrap().count(), 3);
+        f.app.run_script_text(CATALOG).unwrap();
+        for name in MEMBERS {
+            assert_ne!(fs::read_to_string(f.catalog().join(name)).unwrap(), name);
+        }
+    }
+
+    #[test]
+    fn occupied_restore_target_preserves_the_foreign_file_and_names_the_backup() {
+        let mut f = Fixture::new();
+        fs::create_dir_all(f.catalog()).unwrap();
+        for name in MEMBERS {
+            fs::write(f.catalog().join(name), name).unwrap();
+        }
+        BEFORE_INSTALL.set(Some(|dir, index, _| {
+            if index == 2 {
+                assert!(!dir.join(MEMBERS[2]).exists());
+                fs::write(dir.join(MEMBERS[2]), b"foreign").unwrap();
+            }
+        }));
+        let err = f.app.run_script_text(CATALOG).unwrap_err();
+        let backup = f.stage().join("backup").join(MEMBERS[2]);
+        assert!(
+            err.contains("manual inspection") && err.contains(&backup.display().to_string()),
+            "{err}"
+        );
+        assert_eq!(fs::read_to_string(backup).unwrap(), MEMBERS[2]);
+        assert_eq!(fs::read(f.catalog().join(MEMBERS[2])).unwrap(), b"foreign");
+        for name in &MEMBERS[..2] {
+            assert_eq!(fs::read_to_string(f.catalog().join(name)).unwrap(), *name);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cleanup_warning_reports_committed_files_without_failing_the_workflow() {
+        use std::os::unix::fs::PermissionsExt;
+        let mut f = Fixture::new();
+        BEFORE_INSTALL.set(Some(|_, index, staged| {
+            if index == 2 {
+                let stage = staged.parent().unwrap().parent().unwrap();
+                fs::set_permissions(stage, fs::Permissions::from_mode(0o555)).unwrap();
+            }
+        }));
+        let result = f.app.run_script_text(CATALOG);
+        let stage = f.stage();
+        fs::set_permissions(&stage, fs::Permissions::from_mode(0o755)).unwrap();
+        let reply = result.unwrap().queries.remove(0).1;
+        assert!(
+            reply.contains(";cleanup_warning=")
+                && reply.contains(&clean(&stage.display().to_string())),
+            "{reply}"
+        );
+        for name in MEMBERS {
+            let text = fs::read_to_string(f.catalog().join(name)).unwrap();
+            foundation::json::parse_json(&text).unwrap();
+        }
     }
 }
