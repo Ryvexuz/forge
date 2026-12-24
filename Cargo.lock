@@ -1178,8 +1178,10 @@ dependencies = [
  "adaptive-geom",
  "bytemuck",
  "log",
+ "mediaio",
  "numerics",
  "pollster",
+ "scene",
  "wgpu",
 ]
 
