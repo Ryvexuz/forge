@@ -553,8 +553,27 @@ impl JobsPanelState {
         }
     }
 
+    // A standalone renderer can still have a Ready row after the owner has
+    // claimed it. The shared bridge observer outlives both the worker's pool
+    // entry and the owner handle, so it can close that cancellation window.
+    fn publication_accepts_cancel(&self, job_id: u64) -> bool {
+        match self.publications.get(&job_id) {
+            None => true,
+            Some(Publication::Finished(_)) => false,
+            Some(Publication::Pending(observer)) => {
+                !observer.cancellation_requested()
+                    && matches!(
+                        observer.phase(),
+                        BridgeJobPhase::Pending | BridgeJobPhase::Ready
+                    )
+            }
+        }
+    }
+
     fn can_cancel(&self, row: &JobRow) -> bool {
-        row.is_cancellable() && self.job_phase(row.job_id) != Some(JobPhase::Publishing)
+        row.is_cancellable()
+            && self.job_phase(row.job_id) != Some(JobPhase::Publishing)
+            && self.publication_accepts_cancel(row.job_id)
     }
 
     pub(crate) fn can_cancel_selected(&self) -> bool {
@@ -1081,6 +1100,11 @@ impl JobsPanelState {
                 row.cancel_requested = true;
             }
             self.last_status = Some(format!("cancel already requested for job #{job_id}"));
+            return false;
+        }
+
+        if !self.publication_accepts_cancel(job_id) {
+            self.last_status = Some(format!("job #{job_id} cannot be cancelled"));
             return false;
         }
 
