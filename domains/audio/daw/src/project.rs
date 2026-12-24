@@ -548,6 +548,12 @@ impl Project {
         self.check(&data)?;
         Ok(data)
     }
+    /// Check a fixed-length take against the same track, timeline and source
+    /// limits as [`record`](Self::record) before opening an input device.
+    pub fn validate_record(&self, name: &str, start: Time, frames: usize) -> Result<()> {
+        self.added(name, start, frames).map(|_| ())
+    }
+
     /// Record caller-supplied input frames through an armed DAW track.
     pub fn record(&mut self, name: &str, start: Time, src: &[Frame]) -> Result<()> {
         let data = self.added(name, start, src.len())?;

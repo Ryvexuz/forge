@@ -333,21 +333,42 @@ impl Playback {
         self.queue(samples)
     }
 
+    /// Whether the stream has actually resumed and is still available.
+    #[must_use]
+    pub fn is_running(&self) -> bool {
+        self.started.is_some() && !self.is_device_lost()
+    }
+
     /// Resumes the device once queued audio exists. Later calls do nothing.
     pub fn start(&mut self) -> Result<(), String> {
+        if self.is_device_lost() {
+            return Err("SDL audio submission failed".into());
+        }
         if self.started.is_some() {
             return Ok(());
         }
         if self.submitted == 0 {
             return Err("no audio submitted".into());
         }
-        self.started = Some(Instant::now());
+        let start = Instant::now();
         // SAFETY: The initialized stream is paused and has queued input.
         if !unsafe { (self.audio.api.resume)(self.stream) } {
             self.counters.lifecycle.signal_device_loss();
             return Err(self.audio.failure("SDL_ResumeAudioStreamDevice"));
         }
+        self.started = Some(start);
         Ok(())
+    }
+
+    /// All frames in the current segment have been submitted. Resume even a
+    /// short segment, allowing the device to ask for a partial last block.
+    /// Subsequent submissions return to normal underrun accounting.
+    pub fn start_drain(&mut self) -> Result<(), String> {
+        if self.submitted == 0 {
+            return Err("no audio submitted".into());
+        }
+        self.counters.finishing.store(true, Ordering::Release);
+        self.start()
     }
 
     /// Callback reads that found fewer queued frames than the device asked
@@ -394,6 +415,9 @@ impl Playback {
         }
         if !self.output.try_push_slice(samples) {
             return Err("audio ring full".into());
+        }
+        if self.counters.finishing.load(Ordering::Relaxed) {
+            self.counters.finishing.store(false, Ordering::Release);
         }
         self.submitted += (samples.len() / channels) as u64;
         Ok(())
