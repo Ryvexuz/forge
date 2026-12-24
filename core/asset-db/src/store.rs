@@ -63,7 +63,7 @@ pub(crate) fn save_db_to_dir(db: &AssetDb, dir: &Path) -> Result<String, AssetDb
     // The marker is read for stale-lock recovery. The permanent guard is
     // opened with create enabled, which would follow even a dangling link.
     for path in [&lock_path, &dir.join(format!("{STORE_LOCK_FILE}.guard"))] {
-        if existing(path)?.is_some_and(|meta| !meta.is_file()) {
+        if existing(path)?.is_some_and(|entry| !entry.meta.is_file()) {
             return Err(AssetDbError::CorruptStore(format!(
                 "store lock path is not a regular file: {}",
                 path.display()
@@ -79,10 +79,10 @@ pub(crate) fn save_db_to_dir(db: &AssetDb, dir: &Path) -> Result<String, AssetDb
     }
     store.check()?;
     let incumbent = existing(&manifest_path)?;
-    if let Some(meta) = &incumbent {
-        if meta.is_file() {
+    if let Some(entry) = &incumbent {
+        if entry.meta.is_file() {
             verify_previous(&store)?;
-        } else if !meta.is_dir() {
+        } else if !entry.meta.is_dir() {
             return Err(AssetDbError::CorruptStore("manifest is not a regular file".into()));
         }
         // A blocking directory is left intact: the final rename reports the
@@ -95,7 +95,7 @@ pub(crate) fn save_db_to_dir(db: &AssetDb, dir: &Path) -> Result<String, AssetDb
 
     // Write every unique content blob before updating the manifest so the manifest
     // never references a missing or partially written blob.
-    let mut written_blobs: HashMap<String, Metadata> = HashMap::new();
+    let mut written_blobs: HashMap<String, FileEntry> = HashMap::new();
     let mut manifest_body = String::new();
     manifest_body.push_str(&format!("schema={STORE_SCHEMA}\n"));
     manifest_body.push_str(&format!("next_id={}\n", db.next_id));
@@ -490,7 +490,7 @@ fn verify_previous(store: &StoreDirs<'_>) -> Result<(), AssetDbError> {
     Ok(())
 }
 
-fn ensure_blob_on_disk(store: &StoreDirs<'_>, expected_sha: &str, payload: &[u8]) -> Result<Metadata, AssetDbError> {
+fn ensure_blob_on_disk(store: &StoreDirs<'_>, expected_sha: &str, payload: &[u8]) -> Result<FileEntry, AssetDbError> {
     store.check()?;
     let path = store.blobs.join(expected_sha);
     let meta = match existing(&path)? {
@@ -527,7 +527,7 @@ fn write_staged_file(
     path: &Path,
     bytes: &[u8],
     before_commit: impl FnOnce() -> Result<(), AssetDbError>,
-) -> Result<Metadata, AssetDbError> {
+) -> Result<FileEntry, AssetDbError> {
     let parent = path
         .parent()
         .ok_or_else(|| AssetDbError::CorruptStore(format!("path '{}' has no parent", path.display())))?;
@@ -546,18 +546,17 @@ fn write_staged_file(
     } else {
         parent
     };
-    let directory = folder.symlink_metadata().map_err(|e| io_err(path, e))?;
+    let directory = checked_metadata(folder)?;
     let mut file = OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(&tmp_path)
         .map_err(|e| io_err(path, e))?;
-    let owned = file.metadata().map_err(|e| io_err(path, e))?;
+    let owned = FileEntry::from_file(&tmp_path, &file)?;
     let still_ours = || {
-        folder
-            .symlink_metadata()
-            .is_ok_and(|meta| same_object(&meta, &directory))
-            && checked_metadata(&tmp_path).is_ok_and(|meta| meta.is_file() && same_object(&meta, &owned))
+        checked_metadata(folder).is_ok_and(|entry| entry.id == directory.id)
+            && checked_metadata(&tmp_path)
+                .is_ok_and(|entry| entry.meta.is_file() && entry.id == owned.id)
     };
     let result = (|| {
         file.write_all(bytes)
@@ -566,7 +565,7 @@ fn write_staged_file(
         drop(file);
         before_commit()?;
         let staged = checked_metadata(&tmp_path)?;
-        if !staged.is_file() || !same_object(&owned, &staged) || staged.len() != bytes.len() as u64 {
+        if !staged.meta.is_file() || owned.id != staged.id || staged.meta.len() != bytes.len() as u64 {
             return Err(changed(&tmp_path));
         }
         rename_for_commit(&tmp_path, path).map_err(|e| io_err(path, e))?;
@@ -593,15 +592,21 @@ fn changed(path: &Path) -> AssetDbError {
     AssetDbError::CorruptStore(format!("store path changed: {}", path.display()))
 }
 
-fn same_object(a: &Metadata, b: &Metadata) -> bool {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        a.dev() == b.dev() && a.ino() == b.ino()
+struct FileEntry {
+    id: foundation::file_id::FileId,
+    meta: Metadata,
+}
+
+impl FileEntry {
+    fn from_path(path: &Path, meta: Metadata) -> Result<Self, AssetDbError> {
+        let id = foundation::file_id::FileId::from_path(path).map_err(|e| io_err(path, e))?;
+        Ok(Self { id, meta })
     }
-    #[cfg(not(unix))]
-    {
-        a.created().ok() == b.created().ok()
+
+    fn from_file(path: &Path, file: &File) -> Result<Self, AssetDbError> {
+        let meta = file.metadata().map_err(|e| io_err(path, e))?;
+        let id = foundation::file_id::FileId::from_file(file).map_err(|e| io_err(path, e))?;
+        Ok(Self { id, meta })
     }
 }
 
@@ -622,30 +627,34 @@ fn reject_link(path: &Path, meta: Metadata) -> Result<Metadata, AssetDbError> {
     Ok(meta)
 }
 
-fn checked_metadata(path: &Path) -> Result<Metadata, AssetDbError> {
-    reject_link(path, path.symlink_metadata().map_err(|e| io_err(path, e))?)
+fn checked_metadata(path: &Path) -> Result<FileEntry, AssetDbError> {
+    let meta = reject_link(path, path.symlink_metadata().map_err(|e| io_err(path, e))?)?;
+    FileEntry::from_path(path, meta)
 }
 
 pub(crate) fn ensure_not_symlink(path: &Path) -> Result<(), AssetDbError> {
-    checked_metadata(path).map(|_| ())
+    reject_link(path, path.symlink_metadata().map_err(|e| io_err(path, e))?).map(|_| ())
 }
 
-fn existing(path: &Path) -> Result<Option<Metadata>, AssetDbError> {
+fn existing(path: &Path) -> Result<Option<FileEntry>, AssetDbError> {
     match path.symlink_metadata() {
-        Ok(meta) => reject_link(path, meta).map(Some),
+        Ok(meta) => {
+            let meta = reject_link(path, meta)?;
+            FileEntry::from_path(path, meta).map(Some)
+        }
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(io_err(path, e)),
     }
 }
 
-fn check_unchanged(path: &Path, expected: Option<&Metadata>) -> Result<(), AssetDbError> {
+fn check_unchanged(path: &Path, expected: Option<&FileEntry>) -> Result<(), AssetDbError> {
     match (expected, existing(path)?) {
         (None, None) => Ok(()),
         (Some(old), Some(now))
-            if same_object(old, &now)
-                && old.file_type() == now.file_type()
-                && old.len() == now.len()
-                && old.modified().ok() == now.modified().ok() =>
+            if old.id == now.id
+                && old.meta.file_type() == now.meta.file_type()
+                && old.meta.len() == now.meta.len()
+                && old.meta.modified().ok() == now.meta.modified().ok() =>
         {
             Ok(())
         }
@@ -657,19 +666,19 @@ fn open_regular(path: &Path) -> Result<File, AssetDbError> {
     open_store_file(path, checked_metadata(path)?, false)
 }
 
-fn open_store_file(path: &Path, expected: Metadata, manifest: bool) -> Result<File, AssetDbError> {
-    if !expected.is_file() {
+fn open_store_file(path: &Path, expected: FileEntry, manifest: bool) -> Result<File, AssetDbError> {
+    if !expected.meta.is_file() {
         return Err(io_err(path, io::Error::other("expected a regular file")));
     }
     let file = File::open(path).map_err(|e| io_err(path, e))?;
-    let actual = file.metadata().map_err(|e| io_err(path, e))?;
-    if !actual.is_file() {
+    let actual = FileEntry::from_file(path, &file)?;
+    if !actual.meta.is_file() {
         return Err(changed(path));
     }
     // An ordinary writer can atomically replace the manifest between the
     // reader's stat and open. Accept the new handle only if the current entry
     // still names that regular file. Blob names, in contrast, are immutable.
-    if same_object(&expected, &actual) || (manifest && same_object(&checked_metadata(path)?, &actual)) {
+    if expected.id == actual.id || (manifest && checked_metadata(path)?.id == actual.id) {
         Ok(file)
     } else {
         Err(changed(path))
@@ -678,9 +687,9 @@ fn open_store_file(path: &Path, expected: Metadata, manifest: bool) -> Result<Fi
 
 struct StoreDirs<'a> {
     root: &'a Path,
-    root_meta: Metadata,
+    root_meta: FileEntry,
     blobs: PathBuf,
-    blobs_meta: Option<Metadata>,
+    blobs_meta: Option<FileEntry>,
 }
 
 impl<'a> StoreDirs<'a> {
@@ -712,18 +721,18 @@ impl<'a> StoreDirs<'a> {
 
     fn check(&self) -> Result<(), AssetDbError> {
         let root = checked_metadata(self.root)?;
-        if !root.is_dir() || !same_object(&self.root_meta, &root) {
+        if !root.meta.is_dir() || self.root_meta.id != root.id {
             return Err(changed(self.root));
         }
         match (&self.blobs_meta, existing(&self.blobs)?) {
             (None, None) => Ok(()),
-            (Some(old), Some(now)) if now.is_dir() && same_object(old, &now) => Ok(()),
+            (Some(old), Some(now)) if now.meta.is_dir() && old.id == now.id => Ok(()),
             _ => Err(changed(&self.blobs)),
         }
     }
 }
 
-fn directory(path: &Path, create: bool) -> Result<Option<Metadata>, AssetDbError> {
+fn directory(path: &Path, create: bool) -> Result<Option<FileEntry>, AssetDbError> {
     let mut meta = existing(path)?;
     if create && meta.is_none() {
         if let Err(e) = fs::create_dir(path)
@@ -733,7 +742,7 @@ fn directory(path: &Path, create: bool) -> Result<Option<Metadata>, AssetDbError
         }
         meta = Some(checked_metadata(path)?);
     }
-    if meta.as_ref().is_some_and(|m| !m.is_dir()) {
+    if meta.as_ref().is_some_and(|m| !m.meta.is_dir()) {
         return Err(AssetDbError::CorruptStore(format!(
             "store path {} is not a directory",
             path.display()
