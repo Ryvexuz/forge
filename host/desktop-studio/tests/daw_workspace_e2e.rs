@@ -550,6 +550,59 @@ mod linux_e2e {
     }
 
     #[test]
+    fn invalid_overdub_is_rejected_before_opening_an_input_or_moving_the_playhead() {
+        let case =
+            "linux_e2e::invalid_overdub_is_rejected_before_opening_an_input_or_moving_the_playhead";
+        if !in_audio_child(case) {
+            assert!(
+                spawn_audio_child(case, "no-such-test-driver")
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            return;
+        }
+        let mut ws = DawWorkspace::new(1.0).unwrap();
+        let zero = seconds_to_time(0.0).unwrap();
+        let at = seconds_to_time(0.5).unwrap();
+        ws.record_audio_take("Existing", zero, &[[0, 0]; 32])
+            .unwrap();
+        let before = ws.save_daw_bytes().unwrap();
+        let playhead = ws.playhead_position();
+        for (name, frames, reason) in [
+            ("Existing", 32, "invalid or duplicate take"),
+            ("Empty", 0, "invalid or duplicate take"),
+            ("Late", 24_001, "invalid or duplicate take"),
+            ("Large", usize::MAX, "take too long"),
+        ] {
+            let error = ws
+                .record_capture_overdub(
+                    name,
+                    at,
+                    frames,
+                    DEFAULT_BLOCK_FRAMES,
+                    Duration::from_secs(1),
+                )
+                .unwrap_err();
+            assert!(error.contains(reason), "{name}: {error}");
+            assert_eq!(ws.playhead_position(), playhead);
+            assert_eq!(ws.save_daw_bytes().unwrap(), before);
+            assert!(ws.last_live_report().is_none());
+        }
+        let error = ws
+            .record_capture_overdub(
+                "Fits",
+                at,
+                24_000,
+                DEFAULT_BLOCK_FRAMES,
+                Duration::from_secs(1),
+            )
+            .unwrap_err();
+        assert!(error.contains("no audio input device"), "{error}");
+        assert_eq!(ws.save_daw_bytes().unwrap(), before);
+    }
+
+    #[test]
     fn live_capture_overdub_records_audio_device_input_into_v2_project() {
         let case = "linux_e2e::live_capture_overdub_records_audio_device_input_into_v2_project";
         if !in_audio_child(case) {

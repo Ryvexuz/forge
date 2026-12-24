@@ -461,7 +461,7 @@ fn capture_take(
             };
             last_audio = Instant::now();
         }
-        if stopping {
+        if stopping || frames.len() == max_frames {
             break;
         }
         if input.is_device_lost() {
@@ -474,10 +474,14 @@ fn capture_take(
         }
         std::thread::sleep(POLL);
     }
-    let dropped_frames = input.frames_dropped();
-    if let Err(error) = input.finish() {
-        device_error.get_or_insert(error);
-    }
+    let observed = input.frames_dropped();
+    let dropped_frames = match input.finish() {
+        Ok(evidence) => evidence.frames_dropped,
+        Err(error) => {
+            device_error.get_or_insert(error);
+            observed
+        }
+    };
     if frames.is_empty() {
         return Err(device_error
             .unwrap_or_else(|| "the recording was stopped before any audio arrived".into()));

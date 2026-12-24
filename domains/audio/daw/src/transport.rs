@@ -35,6 +35,9 @@ pub struct Transport {
 impl Transport {
     /// Plays the bounced master exactly as written (PCM16 codes / 32768).
     pub fn from_bounce(bounce: &Bounce, block_frames: usize) -> Result<Self> {
+        if block_frames == 0 {
+            return Err("transport requires a nonempty block".into());
+        }
         let (rate, pcm) = decode_pcm16_wav(&bounce.master).map_err(|e| e.to_string())?;
         if rate != RATE {
             return Err("expected a 48000 Hz master".into());
@@ -123,7 +126,8 @@ mod live {
         /// then returns the PCM16 frames captured after playback started.
         /// `capture` must be open and unstarted. The input is aligned to the
         /// first device callback after start, within one input buffer;
-        /// output latency is not compensated. Acquisition ends once the take
+        /// output latency is not compensated. The full take must fit between
+        /// the playhead and song end. Acquisition ends once the take
         /// is full, before conversion or output drain. Call `capture.finish()`
         /// to collect evidence, including any drops that occurred during it.
         pub fn record<S: Sink>(
@@ -138,14 +142,20 @@ mod live {
             {
                 return Err("capture must be 48 kHz stereo".into());
             }
+            if frames == 0 || frames > self.frames().saturating_sub(self.cursor) {
+                return Err("overdub must fit the remaining song".into());
+            }
+            // frames is bounded by the decoded stereo master.
             let mut raw = vec![0.0_f32; frames * CHANNELS];
             capture.start()?;
             let result = self.record_into(sink, capture, &mut raw, timeout);
             // Stop before PCM conversion and evidence collection. Even a
             // failed output or timed-out read must give up the input device.
-            let stopped = capture.stop();
-            let report = result?;
-            stopped?;
+            let report = match (result, capture.stop()) {
+                (Err(error), Err(stop)) => return Err(format!("{error}, stopping input: {stop}")),
+                (Err(error), _) | (_, Err(error)) => return Err(error),
+                (Ok(report), Ok(())) => report,
+            };
             let pcm = raw
                 .as_chunks::<CHANNELS>()
                 .0
@@ -164,7 +174,7 @@ mod live {
         ) -> Result<PlayReport> {
             let frames = raw.len() / CHANNELS;
             let before = sink.xruns();
-            let end = self.cursor.saturating_add(frames).min(self.frames());
+            let end = self.cursor + frames;
             let mut report = PlayReport {
                 blocks: 0,
                 frames: 0,
@@ -173,7 +183,12 @@ mod live {
             let mut filled = 0;
             while self.cursor < end {
                 let n = self.fill(end);
-                sink.write_block(&self.block).map_err(|e| e.to_string())?;
+                if self.cursor + n == end {
+                    sink.write_final_block(&self.block)
+                } else {
+                    sink.write_block(&self.block)
+                }
+                .map_err(|e| e.to_string())?;
                 self.cursor += n;
                 report.blocks += 1;
                 report.frames += n as u64;

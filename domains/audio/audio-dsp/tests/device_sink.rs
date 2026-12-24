@@ -134,6 +134,50 @@ fn a_stalled_renderer_is_counted_as_an_xrun() {
 }
 
 #[test]
+fn a_finite_segment_keeps_real_starvation_evidence_when_streaming_resumes() {
+    let case = "a_finite_segment_keeps_real_starvation_evidence_when_streaming_resumes";
+    if !in_child(case) {
+        assert!(child(case, "dummy").status().unwrap().success());
+        return;
+    }
+    let block = Block::new(BLOCK, 2, RATE).unwrap();
+    let mut sink = DeviceSink::open_default(RATE, 2, BLOCK).unwrap();
+    assert!(!sink.is_running());
+    sink.write_final_block(&block).unwrap();
+    assert!(sink.is_running());
+    std::thread::sleep(Duration::from_millis(120));
+    assert_eq!(sink.xruns(), 0);
+    sink.write_block(&block).unwrap();
+    std::thread::sleep(Duration::from_millis(400));
+    let misses = sink.xruns();
+    assert!(misses > 0, "continuous playback was starved");
+    sink.write_final_block(&block).unwrap();
+    let ev = sink.finish().unwrap();
+    assert!(ev.ring_underflows >= misses, "{ev:?}");
+    assert!(!ev.transport_continuity().is_clean());
+    assert_eq!(ev.frames_written, 3 * BLOCK as u64);
+}
+
+#[test]
+fn explicit_resume_below_prefill_is_visible_and_ring_sizes_cannot_wrap() {
+    let case = "explicit_resume_below_prefill_is_visible_and_ring_sizes_cannot_wrap";
+    if !in_child(case) {
+        assert!(child(case, "dummy").status().unwrap().success());
+        return;
+    }
+    assert!(DeviceSink::open_default(RATE, 2, usize::MAX).is_err());
+    let mut sink = DeviceSink::open_default(RATE, 2, BLOCK).unwrap();
+    assert!(sink.start().is_err());
+    assert!(!sink.is_running());
+    sink.write_block(&Block::new(BLOCK, 2, RATE).unwrap())
+        .unwrap();
+    assert!(!sink.is_running());
+    sink.start().unwrap();
+    assert!(sink.is_running());
+    assert_eq!(sink.finish().unwrap().frames_written, BLOCK as u64);
+}
+
+#[test]
 fn a_short_stream_below_the_prefill_still_plays_out() {
     let case = "a_short_stream_below_the_prefill_still_plays_out";
     if !in_child(case) {

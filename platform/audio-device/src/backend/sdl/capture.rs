@@ -143,18 +143,22 @@ impl Capture {
 
     /// Resumes the input device. Repeated calls while running do nothing.
     pub fn start(&mut self) -> Result<(), String> {
+        if self.is_device_lost() {
+            return Err("SDL audio capture failed".into());
+        }
         if self.stopped {
             return Err("capture already stopped".into());
         }
         if self.started.is_some() {
             return Ok(());
         }
-        self.started = Some(Instant::now());
+        let start = Instant::now();
         // SAFETY: The initialized stream is paused.
         if !unsafe { (self.audio.api.resume)(self.stream) } {
             self.counters.lifecycle.signal_device_loss();
             return Err(self.audio.failure("SDL_ResumeAudioStreamDevice"));
         }
+        self.started = Some(start);
         Ok(())
     }
 
