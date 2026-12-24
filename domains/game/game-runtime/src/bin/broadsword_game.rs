@@ -4,6 +4,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use game_runtime::manifest::run_manifest_smoke_session;
+use game_runtime::play::gpu::RendererChoice;
 use game_runtime::play::{
     run_game_smoke_campaign, run_game_smoke_session_with_level, run_interactive_campaign,
     run_interactive_with_level_path,
@@ -12,19 +13,12 @@ use live_link::level::PlayableLevel;
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    if args.is_empty() {
-        if let Err(err) = run_interactive_campaign() {
-            eprintln!("broadsword_game: error: {err}");
-            return ExitCode::from(1);
-        }
-        return ExitCode::SUCCESS;
-    }
-
     let mut smoke_frames: Option<usize> = None;
     let mut level_path: Option<PathBuf> = None;
     let mut manifest_path: Option<PathBuf> = None;
     let mut campaign = false;
     let mut corrupt_sim = false;
+    let mut renderer = RendererChoice::Auto;
     let mut i = 0usize;
     while i < args.len() {
         match args[i].as_str() {
@@ -58,6 +52,17 @@ fn main() -> ExitCode {
                     }
                 }
             }
+            "--renderer" => {
+                i += 1;
+                let parsed = args.get(i).ok_or("--renderer requires auto, gpu or cpu".to_string());
+                match parsed.and_then(|val| val.parse()) {
+                    Ok(choice) => renderer = choice,
+                    Err(err) => {
+                        eprintln!("broadsword_game: error: {err}");
+                        return ExitCode::from(1);
+                    }
+                }
+            }
             "--campaign" => {
                 campaign = true;
             }
@@ -66,7 +71,7 @@ fn main() -> ExitCode {
             }
             "--help" | "-h" => {
                 println!(
-                    "Usage: broadsword-game [--campaign] [--level <path.bslevel>] [--manifest <export_manifest.json>] [--smoke-frames <n>] [--corrupt-sim]\n  Default (no args): opens interactive 3-stage 1280x720 desktop campaign."
+                    "Usage: broadsword-game [--campaign] [--level <path.bslevel>] [--manifest <export_manifest.json>] [--smoke-frames <n>] [--corrupt-sim] [--renderer auto|gpu|cpu]\n  Default (no args): opens interactive 3-stage 1280x720 desktop campaign.\n  --renderer picks who draws the window: auto uses the GPU and falls back to the CPU, gpu fails without one."
                 );
                 return ExitCode::SUCCESS;
             }
@@ -76,6 +81,13 @@ fn main() -> ExitCode {
             }
         }
         i += 1;
+    }
+
+    if renderer == RendererChoice::Gpu && (manifest_path.is_some() || smoke_frames.is_some() || corrupt_sim) {
+        eprintln!(
+            "broadsword_game: error: --renderer gpu draws a window. Smoke and manifest checks run on the CPU renderer"
+        );
+        return ExitCode::from(1);
     }
 
     if let Some(ref m_path) = manifest_path {
@@ -174,8 +186,8 @@ fn main() -> ExitCode {
     }
 
     let launch_res = match level_path.as_deref() {
-        Some(p) => run_interactive_with_level_path(p),
-        None => run_interactive_campaign(),
+        Some(p) => run_interactive_with_level_path(p, renderer),
+        None => run_interactive_campaign(renderer),
     };
     if let Err(err) = launch_res {
         eprintln!("broadsword_game: error: {err}");

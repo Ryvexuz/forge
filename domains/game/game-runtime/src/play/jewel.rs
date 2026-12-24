@@ -27,7 +27,7 @@ fn lerp(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
 }
 
 /// Apex, three staggered hexagonal rings and culet, around the origin.
-fn vertices(spin: f32) -> [[f32; 3]; 20] {
+pub(super) fn vertices(spin: f32) -> [[f32; 3]; 20] {
     let mut out = [[0.0; 3]; 20];
     out[0][1] = HALF_HEIGHT;
     out[CULET][1] = -HALF_HEIGHT;
@@ -42,7 +42,7 @@ fn vertices(spin: f32) -> [[f32; 3]; 20] {
 }
 
 /// The six facets of each sixth of the cut.
-fn facets() -> impl Iterator<Item = [usize; 3]> {
+pub(super) fn facets() -> impl Iterator<Item = [usize; 3]> {
     (0..6).flat_map(|k| {
         let n = (k + 1) % 6;
         let [shoulder, girdle, lower] = [1, 7, 13];
@@ -58,7 +58,7 @@ fn facets() -> impl Iterator<Item = [usize; 3]> {
 }
 
 /// Unit normal of a facet of the cut, which always encloses the origin.
-fn outward([a, b, c]: [[f32; 3]; 3]) -> [f32; 3] {
+pub(super) fn outward([a, b, c]: [[f32; 3]; 3]) -> [f32; 3] {
     let edge = |p: [f32; 3]| [p[0] - a[0], p[1] - a[1], p[2] - a[2]];
     let n = norm3(cross3(edge(b), edge(c)), [0.0, 1.0, 0.0]);
     if dot3(n, a) < 0.0 { n.map(|v| -v) } else { n }
