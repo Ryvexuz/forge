@@ -21,8 +21,10 @@ use viewport_tools::Change;
 
 mod prefabs;
 mod structure;
+mod terrain;
 mod viewport;
 
+pub use terrain::{Brush, Falloff, Tool};
 pub use viewport::{Button, Keys, Shapes, Viewport};
 
 /// Undo steps kept, and roughly how much memory they may hold.
@@ -333,6 +335,7 @@ pub struct LevelEditor {
     base: u64,
     saved: Option<u64>,
     drag: Option<Vec<Dragged>>,
+    stroke: Option<terrain::Stroke>,
 }
 
 impl LevelEditor {
@@ -347,6 +350,7 @@ impl LevelEditor {
             base: 0,
             saved: Some(0),
             drag: None,
+            stroke: None,
         })
     }
 
@@ -540,7 +544,7 @@ impl LevelEditor {
     /// [`Self::drag_to`], then [`Self::finish_drag`] or
     /// [`Self::cancel_drag`]. `false` if nothing is selected.
     pub fn begin_drag(&mut self) -> bool {
-        self.cancel_drag();
+        self.cancel_live();
         let mut dragged = Vec::new();
         for id in self.selected_roots() {
             let (Some(local), Some(world)) = (self.local(id), self.handle(id)) else {
@@ -586,6 +590,12 @@ impl LevelEditor {
         self.drag = Some(dragged);
     }
 
+    /// Take back whatever the mouse is still doing.
+    fn cancel_live(&mut self) {
+        self.cancel_drag();
+        self.cancel_stroke();
+    }
+
     pub fn cancel_drag(&mut self) {
         for item in self.drag.take().into_iter().flatten() {
             let original = self.original(item.id);
@@ -598,7 +608,7 @@ impl LevelEditor {
         let ends: Vec<_> = (self.drag.iter().flatten())
             .filter_map(|item| Some((item.id, self.original(item.id), self.local(item.id)?)))
             .collect();
-        self.cancel_drag();
+        self.cancel_live();
         self.edit(label, |tx| {
             for (id, original, to) in ends {
                 tx.keep_entity(original.map_or(id, |(owner, ..)| owner));
@@ -638,7 +648,7 @@ impl LevelEditor {
         token: Option<u64>,
         change: impl FnOnce(&mut Tx<'_>) -> Result<R, EditError>,
     ) -> Result<R, EditError> {
-        self.cancel_drag();
+        self.cancel_live();
         let mut tx = Tx {
             level: &mut self.level,
             old: Parts::default(),
@@ -703,11 +713,11 @@ impl LevelEditor {
         self.redo.last().map(|step| step.label.as_str())
     }
 
-    /// Take back the last step, or the drag in progress. `false` if there is
+    /// Take back the last step, or the drag or stroke in progress. `false` if there is
     /// nothing to take back.
     pub fn undo(&mut self) -> bool {
-        if self.drag.is_some() {
-            self.cancel_drag();
+        if self.drag.is_some() || self.stroke.is_some() {
+            self.cancel_live();
             return true;
         }
         let Some(step) = self.undo.pop() else {
@@ -719,7 +729,7 @@ impl LevelEditor {
     }
 
     pub fn redo(&mut self) -> bool {
-        self.cancel_drag();
+        self.cancel_live();
         let Some(step) = self.redo.pop() else {
             return false;
         };
