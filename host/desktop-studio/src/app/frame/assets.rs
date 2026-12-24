@@ -10,7 +10,15 @@ impl DesktopStudioApp {
                 >= 15
         {
             self.last_watched_poll_frame = self.frame_index;
-            let _ = self.poll_asset_watcher();
+            if let Err(reason) = self.poll_asset_watcher() {
+                let message = format!("Watched assets pending retry: {reason}");
+                self.mode_status.clone_from(&message);
+                self.watch_delivery.frame_error = Some(message);
+            } else if let Some(previous) = self.watch_delivery.frame_error.take()
+                && self.mode_status == previous
+            {
+                self.mode_status = "Watched assets up to date".into();
+            }
         }
     }
 }

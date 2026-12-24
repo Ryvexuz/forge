@@ -9,15 +9,15 @@
 //! `textures://hero/painted_albedo.png` so both DCC and Game Preview redraw.
 //! A PNG that fails to decode is recorded and the last good render is kept.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use asset_db::{AssetDbError, CacheHitStatus, DerivedKey, ProvenanceRecord, sha256_hex};
 use mediaio::{limits::DecodeLimits, png::decode_png_raw};
 
-use crate::DesktopStudioApp;
-use crate::live_viewport::StudioAssetSync;
+use crate::live_viewport::{StudioAssetSync, decode_ppm_rgba8};
 use crate::studio_shell::{ImageDocument, interactive::TexturePaintCanvas};
+use crate::{DesktopStudioApp, SessionIdentity};
 
 /// Folder auto-watched when Studio starts in a directory that contains it.
 pub const AUTO_ASSETS_DIR: &str = ".broadsword-assets";
@@ -30,6 +30,24 @@ pub const PNG_DECODE_TRANSFORM: &str = "desktop-studio/png_rgba8_decode";
 const PNG_DECODE_PARAMS: &[u8] = b"v1;rgba8;srgb;straight;top-left";
 const HERO_URI: &str = "textures://hero/painted_albedo.png";
 const MAX_PNG_SIDE: u32 = 8192;
+
+/// The mirror can outlive a project. A notification is consumed only by the
+/// project in which its callback completed, including a definitive PNG rejection.
+#[derive(Default)]
+pub(super) struct WatchDelivery {
+    session: Option<SessionIdentity>,
+    pending: BTreeSet<String>,
+    pub(super) frame_error: Option<String>,
+}
+
+impl WatchDelivery {
+    pub(super) fn attached(session: &SessionIdentity) -> Self {
+        Self {
+            session: Some(session.clone()),
+            ..Self::default()
+        }
+    }
+}
 
 /// Result of applying one watched PNG revision.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -84,7 +102,10 @@ fn unpack(bytes: &[u8]) -> Result<(u32, u32, &[u8]), String> {
         .ok_or("cached PNG decode is truncated")?;
     let width = u32::from_le_bytes(head[..4].try_into().expect("4 bytes"));
     let height = u32::from_le_bytes(head[4..].try_into().expect("4 bytes"));
-    if width == 0 || height == 0 || rgba.len() as u64 != u64::from(width) * u64::from(height) * 4 {
+    if !(1..=MAX_PNG_SIDE).contains(&width)
+        || !(1..=MAX_PNG_SIDE).contains(&height)
+        || rgba.len() as u64 != u64::from(width) * u64::from(height) * 4
+    {
         return Err("cached PNG decode has the wrong size".into());
     }
     Ok((width, height, rgba))
@@ -170,6 +191,7 @@ impl DesktopStudioApp {
         let mut sync = StudioAssetSync::open(watch_root, cache_root)?;
         sync.unified = true;
         self.asset_sync = Some(sync);
+        self.watch_delivery = WatchDelivery::attached(&self.session_identity);
         self.poll_asset_watcher()
     }
 
@@ -213,24 +235,94 @@ impl DesktopStudioApp {
         self.asset_sync.as_ref().map(|s| &s.png_status)
     }
 
+    /// Polls `AssetWatcher`, reloads modified `.ppm`/`.png`/material files seamlessly into the GPU
+    /// viewport, invalidates `DerivedCache`, and persists `AssetDb` to disk.
+    pub fn poll_asset_watcher(&mut self) -> Result<usize, String> {
+        let Some(sync) = &mut self.asset_sync else {
+            return Ok(0);
+        };
+        let replay = self.watch_delivery.session.as_ref() != Some(&self.session_identity);
+        let changes = sync.poll_for_project(
+            sync.unified.then_some(&mut self.workspace.context.doc.db),
+            &mut self.viewport_inspector,
+            replay,
+        )?;
+        let delivery = &mut self.watch_delivery;
+        if replay {
+            delivery.session = Some(self.session_identity.clone());
+            delivery.pending.clear();
+        }
+        // The latest durable record supersedes any failed predecessor. Keep
+        // URI order across retries, but never redeliver a deleted file.
+        delivery
+            .pending
+            .retain(|uri| sync.watcher.state(uri).is_some());
+        delivery
+            .pending
+            .extend(changes.into_iter().map(|(uri, _, _)| uri));
+        let mut applied = 0;
+        while let Some(uri) = self.watch_delivery.pending.first().cloned() {
+            let success = self.deliver_watched_asset(&uri).map_err(|error| {
+                format!(
+                    "{uri}: {error} ({} pending)",
+                    self.watch_delivery.pending.len()
+                )
+            })?;
+            self.watch_delivery.pending.pop_first();
+            applied += usize::from(success);
+        }
+        if let Some(sync) = &self.asset_sync {
+            sync.sync_cache_telemetry(&mut self.viewport_inspector);
+        }
+        Ok(applied)
+    }
+
+    fn deliver_watched_asset(&mut self, uri: &str) -> Result<bool, String> {
+        let sync = self.asset_sync.as_ref().ok_or("missing watcher")?;
+        // Use exactly what was persisted. A subsequent on-disk edit belongs
+        // to the next poll, including for PPM and material files.
+        let bytes = sync
+            .db
+            .get_by_uri(uri)
+            .ok_or("missing mirrored record")?
+            .payload
+            .clone();
+        let path = &sync.watcher.state(uri).ok_or("missing watched path")?.path;
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or_default();
+        if ext.eq_ignore_ascii_case("png") {
+            return self.apply_watched_png(uri, &bytes);
+        }
+        if ext.eq_ignore_ascii_case("mat") || ext.eq_ignore_ascii_case("txt") {
+            let Ok(text) = std::str::from_utf8(&bytes) else {
+                return Ok(false);
+            };
+            self.apply_watched_material_override(text)?;
+            self.mode_status = format!("reloaded mat {uri}");
+        } else {
+            if ext.eq_ignore_ascii_case("ppm")
+                && let Ok((w, h, rgba)) = decode_ppm_rgba8(&bytes)
+            {
+                if let Some(engine) = &mut self.live_viewport {
+                    engine.reload_albedo_texture_rgba8(w, h, &rgba)?;
+                }
+                self.mode_status = format!("reloaded tex {uri}");
+            }
+            self.viewport_inspector.reset_accumulation();
+        }
+        Ok(true)
+    }
+
     /// Decodes a watched PNG (through `DerivedCache`) and pushes it to the live DCC viewport
     /// and, for the hero texture, to the shared document source read by DCC and Game Preview.
     /// A decode failure keeps the previous render and returns `Ok(false)`.
-    pub(crate) fn apply_watched_png(&mut self, uri: &str, path: &Path) -> Result<bool, String> {
+    fn apply_watched_png(&mut self, uri: &str, bytes: &[u8]) -> Result<bool, String> {
         let Some(sync) = self.asset_sync.as_mut() else {
             return Ok(false);
         };
-        let store = if sync.unified {
-            &self.workspace.context.doc.db
-        } else {
-            &sync.db
-        };
-        // Use the exact bytes the watcher ingested, not a second racy read.
-        let bytes = match store.get_by_uri(uri) {
-            Some(record) => record.payload.to_vec(),
-            None => std::fs::read(path).map_err(|e| format!("read {}: {e}", path.display()))?,
-        };
-        let sha = sha256_hex(&bytes);
+        let sha = sha256_hex(bytes);
         let key = png_decode_key(&sha)?;
         let provenance = ProvenanceRecord::new(
             "desktop-studio",
@@ -239,17 +331,18 @@ impl DesktopStudioApp {
             vec![sha.clone()],
             BTreeMap::from([("uri".to_string(), uri.to_string())]),
         );
+        let mut decode_error = None;
         let decoded = sync.derived_cache.get_or_compute(key, provenance, || {
-            decode_png_rgba8(&bytes)
+            decode_png_rgba8(bytes)
                 .map(|(w, h, rgba)| pack(w, h, &rgba))
+                .inspect_err(|reason| decode_error = Some(reason.clone()))
                 .map_err(AssetDbError::CorruptStore)
         });
         let (packed, cache) = match decoded {
             Ok(ok) => ok,
             Err(err) => {
-                let reason = match err {
-                    AssetDbError::CorruptStore(m) => m,
-                    other => other.to_string(),
+                let Some(reason) = decode_error else {
+                    return Err(format!("PNG cache failed: {err}"));
                 };
                 sync.png_status.rejected += 1;
                 sync.png_status.last_rejected = Some((uri.to_string(), reason.clone()));
@@ -259,6 +352,36 @@ impl DesktopStudioApp {
         };
         let (width, height, rgba) = unpack(&packed)?;
 
+        // Prepare the undo record, complete assignment mask and verified
+        // source together. Neither a failed commit nor a failed upload can
+        // leave a partial edit for a retry to snapshot as another stroke.
+        let mut prepared = None;
+        if is_hero_png(uri) {
+            let pixels = hero_pixels(width, height, rgba)?;
+            let db = &self.workspace.context.doc.db;
+            let current = &self.workspace.interactive.paint;
+            let unchanged = current.pixels == pixels
+                && (!self.proc_graph.authored || (0..pixels.len()).all(|i| current.overridden(i)))
+                && db
+                    .get_by_uri(HERO_URI)
+                    .is_some_and(|r| r.payload.as_slice() == pixels.as_flattened());
+            if !unchanged {
+                if current.has_pending_commit() {
+                    return Err("waiting for the active paint stroke to finish".into());
+                }
+                current.check_source(db)?;
+                let mut paint = current.clone();
+                let mut db = db.clone();
+                paint.begin_stroke();
+                for i in 0..pixels.len() {
+                    paint.mark_override(i);
+                }
+                paint.pixels = pixels;
+                let version = paint.commit_to_asset_db(&mut db)?;
+                prepared = Some((paint, db, version));
+            }
+        }
+
         let mut viewport_reloaded = false;
         if let Some(engine) = self.live_viewport.as_mut() {
             engine.reload_albedo_texture_rgba8(width, height, rgba)?;
@@ -266,27 +389,13 @@ impl DesktopStudioApp {
             viewport_reloaded = true;
         }
 
-        let mut hero_version = None;
-        if is_hero_png(uri) {
-            let pixels = hero_pixels(width, height, rgba)?;
-            let db = &self.workspace.context.doc.db;
-            let unchanged = self.workspace.interactive.paint.pixels == pixels
-                && db
-                    .get_by_uri(HERO_URI)
-                    .is_some_and(|r| r.payload.as_slice() == pixels.as_flattened());
-            // A background file edit never switches the user's view; it only
-            // records an undoable canvas revision and republishes the source.
-            if !unchanged {
-                let paint = &mut self.workspace.interactive.paint;
-                paint.begin_stroke();
-                paint.pixels = pixels;
-                let version = paint.commit_to_asset_db(&mut self.workspace.context.doc.db)?;
-                self.workspace.context.selected_uri = Some(HERO_URI.to_string());
-                self.refresh_active_hero();
-                hero_version = Some(version);
-            }
-        }
-
+        let hero_version = prepared.map(|(paint, db, version)| {
+            self.workspace.interactive.paint = paint;
+            self.workspace.context.doc.db = db;
+            self.workspace.context.selected_uri = Some(HERO_URI.to_string());
+            self.refresh_active_hero();
+            version
+        });
         let report = WatchedPngReport {
             uri: uri.to_string(),
             sha256: sha,

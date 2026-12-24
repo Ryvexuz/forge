@@ -271,9 +271,13 @@ fn rgba(value: &str) -> Result<[u8; 4], String> {
     if value.len() != 8 || !value.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err("invalid material RGBA".into());
     }
-    let bytes = u32::from_str_radix(value, 16)
-        .map_err(|_| "invalid material RGBA")?
-        .to_be_bytes();
+    u32::from_str_radix(value, 16)
+        .map(u32::to_be_bytes)
+        .map_err(|_| "invalid material RGBA".into())
+}
+
+fn opaque_rgba(value: &str) -> Result<[u8; 4], String> {
+    let bytes = rgba(value)?;
     if bytes[3] != 255 {
         return Err("material brush must be opaque".into());
     }
@@ -395,10 +399,10 @@ impl StudioSessionData {
         let manifest_sha256 = field("manifest=")?.to_string();
         let tint = match field("tint=")? {
             "none" => None,
-            raw => Some(rgba(raw)?),
+            raw => Some(opaque_rgba(raw)?),
         };
         let mut paint = TexturePaintCanvas::default();
-        paint.brush_color = rgba(field("brush=")?)?;
+        paint.brush_color = opaque_rgba(field("brush=")?)?;
         paint.palette_idx = field("palette=")?
             .parse()
             .map_err(|_| "bad palette index")?;
@@ -469,6 +473,8 @@ impl StudioSessionData {
                 return Err("invalid paint override order or index".into());
             }
             previous = Some(index);
+            // Generated texels store straight RGBA, including RGB under zero
+            // alpha. Presence in the edit list determines layer coverage.
             paint.pixels[index] = rgba(&edits[i + 4..i + 12])?;
             paint.mark_override(index);
         }

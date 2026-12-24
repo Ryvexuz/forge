@@ -6,7 +6,8 @@
 //! - `color::ocio_lut::SharedAcesDisplayContext` (baked 65^3 OCIO ACES 2.0 `GpuLut3D` cached in `DerivedCache`)
 //! - `asset_db::{AssetDb, AssetWatcher, DerivedCache, DerivedKey, ProvenanceRecord}` (live reload + persistence)
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::Metadata;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -20,8 +21,8 @@ use user_scene::{
 pub use wear_material::add_wear_material;
 
 use asset_db::{
-    AssetDb, AssetKind, AssetWatcher, DerivedCache, DerivedKey, ProvenanceRecord, WatchChangeKind,
-    sha256_hex,
+    AssetDb, AssetKind, AssetRecord, AssetWatcher, DerivedCache, DerivedKey, ProvenanceRecord,
+    WatchChangeKind, sha256_hex,
 };
 use color::ocio::WorkingSpace;
 use color::ocio_lut::{LutDomain, SharedAcesDisplayContext};
@@ -64,19 +65,111 @@ pub struct StudioAssetSync {
     pub png_status: crate::asset_live_sync::WatchedPngStatus,
 }
 
+// A cold watcher has no stamps for deletions that happened while Studio was
+// closed. Establish ownership using the ingestion record, never a URI alone.
+fn watched_source(root: &Path, db: &AssetDb, rec: &AssetRecord) -> Option<PathBuf> {
+    let relative = rec.uri.strip_prefix("studio://watched/")?;
+    if relative.split('/').any(|part| {
+        part.is_empty() || part.starts_with('.') || part == "blobs" || part.contains(['\\', ':'])
+    }) {
+        return None;
+    }
+    let source = root.join(relative);
+    let provenance = db.provenance(rec.id)?;
+    let digest = rec.metadata.get("sha256")?;
+    if provenance.creator_tool != "desktop-studio"
+        || provenance.creator_version != "wave3"
+        || provenance.transform_id != "asset_watcher_ingest"
+        || provenance.parent_hashes.as_slice() != std::slice::from_ref(digest)
+        || provenance.params.len() != 1
+        || provenance.params.get("uri") != Some(&rec.uri)
+        || rec.metadata.len() != 2
+        || rec.metadata.get("source_path")? != &source.to_str()?.replace('\\', "/")
+    {
+        return None;
+    }
+    Some(source)
+}
+
+/// An unavailable, removed or linked directory is never evidence that a
+/// particular watched file was deleted. Require a real containing directory.
+fn missing_in_watch_folder(path: &Path) -> Option<Metadata> {
+    let mut parent = None;
+    for dir in path
+        .parent()?
+        .ancestors()
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+    {
+        let meta = dir.symlink_metadata().ok()?;
+        if !meta.is_dir() || meta.is_symlink() {
+            return None;
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            if meta.file_attributes() & 0x400 != 0 {
+                return None;
+            }
+        }
+        parent = Some(meta);
+    }
+    match path.symlink_metadata() {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => parent,
+        _ => None,
+    }
+}
+
+fn same_watch_folder(before: &Metadata, after: &Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        before.dev() == after.dev() && before.ino() == after.ino()
+    }
+    #[cfg(not(unix))]
+    {
+        before
+            .created()
+            .is_ok_and(|stamp| after.created().ok() == Some(stamp))
+    }
+}
+
 impl StudioAssetSync {
     pub fn open(watch_root: &Path, cache_root: &Path) -> Result<Self, String> {
-        std::fs::create_dir_all(watch_root)
-            .map_err(|e| format!("create watch root {}: {e}", watch_root.display()))?;
+        let db_dir = cache_root.join("asset_db");
+        let manifest = db_dir.join("manifest.txt");
+        let db = match std::fs::symlink_metadata(&manifest) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => AssetDb::new(),
+            Err(error) => return Err(format!("inspect {}: {error}", manifest.display())),
+            Ok(_) => AssetDb::load_from_dir(&db_dir)
+                .map_err(|error| format!("load watched mirror {}: {error}", db_dir.display()))?,
+        };
+        // Keep auto-creation for a new watch. Recreating a disappeared
+        // source folder would turn a missing mount into an empty scan.
+        if !watch_root
+            .try_exists()
+            .map_err(|e| format!("inspect {}: {e}", watch_root.display()))?
+        {
+            if db
+                .records()
+                .any(|rec| watched_source(watch_root, &db, rec).is_some())
+            {
+                return Err(format!(
+                    "watch root {} is missing, keeping its mirror",
+                    watch_root.display()
+                ));
+            }
+            std::fs::create_dir_all(watch_root)
+                .map_err(|e| format!("create watch root {}: {e}", watch_root.display()))?;
+        } else if !watch_root.is_dir() {
+            return Err(format!(
+                "watch root {} is not a directory",
+                watch_root.display()
+            ));
+        }
         std::fs::create_dir_all(cache_root)
             .map_err(|e| format!("create cache root {}: {e}", cache_root.display()))?;
-
-        let db_dir = cache_root.join("asset_db");
-        let db = if db_dir.join("manifest.txt").is_file() {
-            AssetDb::load_from_dir(&db_dir).unwrap_or_else(|_| AssetDb::new())
-        } else {
-            AssetDb::new()
-        };
         let derived_cache = DerivedCache::open(cache_root.join("derived_cache"))
             .map_err(|e| format!("open DerivedCache failed: {e}"))?;
         let mut watcher = AssetWatcher::new(watch_root);
@@ -91,6 +184,30 @@ impl StudioAssetSync {
             unified: false,
             png_status: Default::default(),
         })
+    }
+
+    fn missing_before_initial_scan(&self) -> Vec<(String, PathBuf, Metadata)> {
+        if self.watcher.tracked_count() != 0
+            || !self.root.is_absolute()
+            || self.watcher.root() != self.root
+        {
+            return Vec::new();
+        }
+        self.db
+            .records()
+            .filter_map(|rec| {
+                let path = watched_source(&self.root, &self.db, rec)?;
+                let folder = missing_in_watch_folder(&path)?;
+                if self.watcher.classify_path(&path) != rec.kind
+                    || !self.db.dependencies(rec.id).is_empty()
+                    || !self.db.dependents(rec.id).is_empty()
+                    || sha256_hex(&rec.payload) != rec.metadata["sha256"]
+                {
+                    return None;
+                }
+                Some((rec.uri.clone(), path, folder))
+            })
+            .collect()
     }
 
     /// Polls the watched directory for modified/created/deleted assets and updates `AssetDb` + `DerivedCache`.
@@ -109,72 +226,164 @@ impl StudioAssetSync {
         target: Option<&mut AssetDb>,
         inspector: &mut ViewportInspectorState,
     ) -> Result<Vec<(String, AssetKind, PathBuf)>, String> {
-        let mirrored = target.is_some();
-        let db: &mut AssetDb = match target {
-            Some(db) => db,
-            None => &mut self.db,
-        };
-        let change_set = self
-            .watcher
-            .poll_with_cache(db, &mut self.derived_cache)
-            .map_err(|e| format!("AssetWatcher poll failed: {e}"))?;
+        self.poll_for_project(target, inspector, false)
+    }
 
+    pub(crate) fn poll_for_project(
+        &mut self,
+        target: Option<&mut AssetDb>,
+        inspector: &mut ViewportInspectorState,
+        replay: bool,
+    ) -> Result<Vec<(String, AssetKind, PathBuf)>, String> {
+        // Poll a candidate so that even the watched file stamps and the
+        // subscribers' coalesced event queues advance only after persistence.
+        // AssetDb clones share immutable payloads with the live document.
+        let missing = self.missing_before_initial_scan();
+        let mut watcher = self.watcher.clone();
+        let mut candidate = target.as_deref().unwrap_or(&self.db).clone();
+        let changes = watcher
+            .poll_with_cache(&mut candidate, &mut self.derived_cache)
+            .map_err(|e| format!("AssetWatcher poll failed: {e}"))?;
+        let mut mirror = (target.is_some() && !changes.is_empty()).then(|| self.db.clone());
+        let mut reloaded = BTreeMap::new();
+        for change in &changes.changes {
+            if change.change == WatchChangeKind::Deleted {
+                if let Some(mirror) = &mut mirror {
+                    mirror.remove_by_uri(&change.uri);
+                }
+                continue;
+            }
+            let id = change
+                .asset_id
+                .ok_or_else(|| format!("missing watched asset {}", change.uri))?;
+            let provenance = ProvenanceRecord::new(
+                "desktop-studio",
+                "wave3",
+                "asset_watcher_ingest",
+                vec![change.sha256.clone()],
+                BTreeMap::from([("uri".to_string(), change.uri.clone())]),
+            );
+            candidate
+                .set_provenance(id, provenance.clone())
+                .map_err(|e| e.to_string())?;
+            if let Some(mirror) = &mut mirror {
+                let rec = candidate.get(id).expect("just set provenance");
+                let stored = mirror.upsert(
+                    &rec.uri,
+                    rec.kind,
+                    rec.payload.to_vec(),
+                    rec.metadata.clone(),
+                );
+                mirror
+                    .set_provenance(stored, provenance)
+                    .map_err(|e| e.to_string())?;
+            }
+            reloaded.insert(change.uri.clone(), (change.kind, change.path.clone()));
+        }
+
+        // A project replacement can retain the same watched records while
+        // losing the canvas, viewport or material that consumed them. Also
+        // repair a replacement AssetDb supplied directly to poll_changes_into.
+        if replay || target.is_some() {
+            for rec in self.db.records() {
+                let Some(state) = watcher.state(&rec.uri) else {
+                    continue;
+                };
+                if reloaded.contains_key(&rec.uri) {
+                    continue;
+                }
+                let provenance = self.db.provenance(rec.id);
+                if !replay
+                    && candidate.get_by_uri(&rec.uri).is_some_and(|current| {
+                        current.kind == rec.kind
+                            && current.content_hash == rec.content_hash
+                            && current.metadata == rec.metadata
+                            && candidate.provenance(current.id) == provenance
+                    })
+                {
+                    continue;
+                }
+                if target.is_some() {
+                    let id = candidate.upsert(
+                        &rec.uri,
+                        rec.kind,
+                        rec.payload.to_vec(),
+                        rec.metadata.clone(),
+                    );
+                    if let Some(source) = provenance {
+                        candidate
+                            .set_provenance(id, source.clone())
+                            .map_err(|e| e.to_string())?;
+                    }
+                }
+                reloaded.insert(rec.uri.clone(), (rec.kind, state.path.clone()));
+            }
+        }
+
+        let mut save = !changes.is_empty();
+        if !missing.is_empty() && changes.files_scanned == watcher.tracked_count() {
+            let mut retired = BTreeSet::new();
+            // Limit offline reconciliation to the mirror. The new target may
+            // contain unrelated work, including the same URI or a reused id.
+            let store = if target.is_some() {
+                mirror.get_or_insert_with(|| self.db.clone())
+            } else {
+                &mut candidate
+            };
+            for (uri, path, before) in missing {
+                if watcher.state(&uri).is_none()
+                    && missing_in_watch_folder(&path)
+                        .is_some_and(|now| same_watch_folder(&before, &now))
+                    && let Some(removed) = store.remove_by_uri(&uri)
+                {
+                    retired.insert(removed.metadata["sha256"].clone());
+                    save = true;
+                }
+            }
+            for record in store.records() {
+                if let Some(digest) = record.metadata.get("sha256") {
+                    retired.remove(digest);
+                }
+            }
+            for digest in retired {
+                self.derived_cache
+                    .invalidate_source(&digest)
+                    .map_err(|e| format!("watch cache invalidation failed: {e}"))?;
+            }
+        }
+        if save {
+            mirror
+                .as_ref()
+                .unwrap_or(&candidate)
+                .save_to_dir(&self.db_dir)
+                .map_err(|e| {
+                    format!("AssetDb save_to_dir {} failed: {e}", self.db_dir.display())
+                })?;
+        }
+        if let Some(db) = target {
+            if !changes.is_empty() || !reloaded.is_empty() {
+                *db = candidate;
+            }
+            if let Some(mirror) = mirror {
+                self.db = mirror;
+            }
+        } else if save {
+            self.db = candidate;
+        }
+        self.watcher = watcher;
         inspector.watcher.enabled = true;
         inspector.watcher.watched_root = self.root.display().to_string();
         inspector.watcher.tracked_files = self.watcher.tracked_count();
         inspector.watcher.poll_count += 1;
-
-        let mut reloaded = Vec::new();
-        let mut mirror = Vec::new();
-        for ch in &change_set.changes {
-            if matches!(
-                ch.change,
-                WatchChangeKind::Created | WatchChangeKind::Modified
-            ) {
-                let mut pmap = BTreeMap::new();
-                pmap.insert("uri".to_string(), ch.uri.clone());
-                let prov = ProvenanceRecord::new(
-                    "desktop-studio",
-                    "wave3",
-                    "asset_watcher_ingest",
-                    vec![ch.sha256.clone()],
-                    pmap,
-                );
-                if let Some(id) = ch.asset_id {
-                    let _ = db.set_provenance(id, prov.clone());
-                    if mirrored && let Some(rec) = db.get(id) {
-                        mirror.push((
-                            ch.uri.clone(),
-                            Some((rec.kind, rec.payload.to_vec(), rec.metadata.clone(), prov)),
-                        ));
-                    }
-                }
-                inspector.watcher.reload_count += 1;
-                inspector.watcher.last_reloaded_uri = ch.uri.clone();
-                reloaded.push((ch.uri.clone(), ch.kind, ch.path.clone()));
-            } else if mirrored {
-                mirror.push((ch.uri.clone(), None));
-            }
-        }
-        for (uri, record) in mirror {
-            match record {
-                Some((kind, payload, metadata, prov)) => {
-                    let id = self.db.upsert(uri, kind, payload, metadata);
-                    let _ = self.db.set_provenance(id, prov);
-                }
-                None => {
-                    let _ = self.db.remove_by_uri(&uri);
-                }
-            }
-        }
-
-        if !change_set.is_empty() {
-            self.db
-                .save_to_dir(&self.db_dir)
-                .map_err(|e| format!("AssetDb save_to_dir failed: {e}"))?;
+        inspector.watcher.reload_count += reloaded.len() as u64;
+        if let Some((uri, _)) = reloaded.last_key_value() {
+            inspector.watcher.last_reloaded_uri.clone_from(uri);
         }
         self.sync_cache_telemetry(inspector);
-        Ok(reloaded)
+        Ok(reloaded
+            .into_iter()
+            .map(|(uri, (kind, path))| (uri, kind, path))
+            .collect())
     }
 
     pub fn sync_cache_telemetry(&self, inspector: &mut ViewportInspectorState) {
