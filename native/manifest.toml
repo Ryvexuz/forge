@@ -596,6 +596,21 @@ required_paths = [
     "include/OpenImageDenoise/oidn.h",
 ]
 
+# Sound on Windows. The Linux SDK builds its own copy of SDL3.
+[[packages]]
+id = "sdl3"
+version = "3.4.22"
+platform = "windows-x86_64"
+license = "Zlib"
+linkage = "dynamic-permissive"
+optional = true
+broadsword_key = "native_sdl3_dir"
+url = "https://github.com/libsdl-org/SDL/releases/download/release-3.4.22/SDL3-3.4.22-win32-x64.zip"
+sha256 = "274a51d063f1e66dc4a529af80e52e5f9de382be3f045b84f0560d76b277f417"
+rel_dir = "shared/native/sdl3-3.4.22"
+license_files = ["LICENSE.txt"]
+required_paths = ["SDL3.dll"]
+
 [[packages]]
 id = "embree"
 version = "4.5.0"
