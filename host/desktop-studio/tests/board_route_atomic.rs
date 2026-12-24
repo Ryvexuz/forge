@@ -65,8 +65,7 @@ fn partial_diagnostics_are_available_to_the_domain_but_never_committed_by_the_ed
             route_button(&mut app).unwrap_err()
         } else {
             app.run_script_text("eda_doc_route")
-                .err()
-                .expect("script accepted partial route")
+                .expect_err("script accepted partial route")
         };
         assert!(message.contains(&error.to_string()), "{message}");
         app.step_and_render().unwrap();
