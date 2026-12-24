@@ -426,3 +426,98 @@ fn biped_proxy_binds_with_normalized_weights_and_loops_with_constraints() {
     assert!(start.max_vertex_delta(&next) > 0.01);
     assert!(start.max_vertex_delta(&end) < 1e-6);
 }
+
+#[test]
+fn singular_bind_cannot_replace_the_loaded_rig_or_hide_other_project_data() {
+    let dir = Folder::new();
+    let (file, buffer, _) = sidecars(&dir);
+    let mut app = App::new_cpu_preview();
+    app.dcc_stage_load_rig_gltf(&file).unwrap();
+    app.dcc_stage_scrub_pose(0.25).unwrap();
+    app.set_project_doc("notes", "rig notes".into()).unwrap();
+    let project = dir.0.join("pose.bssession");
+    app.save_project_as(&project).unwrap();
+    let original = app.dcc_stage_session().unwrap().last_pose.clone().unwrap();
+    let mut bytes = fs::read(&buffer).unwrap();
+    // The first MAT4 in this supplied file is the pelvis inverse bind.
+    bytes[..64].fill(0);
+    fs::write(&buffer, &bytes).unwrap();
+    let error = app.dcc_stage_load_rig_gltf(&file).unwrap_err();
+    assert!(error.contains("bind"), "{error}");
+    let stage = app.dcc_stage_session().unwrap();
+    assert_eq!(
+        stage.last_pose.as_ref().unwrap().skinned_positions,
+        original.skinned_positions
+    );
+    assert!(stage.active_lookdev_geometry().is_err());
+    let mut app = App::new_cpu_preview();
+    app.open_project(&project).unwrap();
+    assert_eq!(app.project_doc("notes").as_deref(), Some("rig notes"));
+    status(&mut app, "invalid");
+    status(&mut app, "proxy");
+    assert!(
+        app.dcc_stage_session()
+            .unwrap()
+            .active_lookdev_geometry()
+            .is_err()
+    );
+}
+
+#[test]
+fn external_character_texture_is_never_reported_as_embedded_or_replaced_by_fallback() {
+    let dir = Folder::new();
+    let source = dir.0.join("box.glb");
+    let image = dir.0.join("cloth blue.png");
+    fs::write(&image, TEXTURE).unwrap();
+    // Add a local texture reference without changing the fixture's mesh or BIN.
+    let original =
+        include_bytes!("../../../domains/render/render/tests/fixtures/khronos/Box/Box.glb");
+    let json_end = 20 + u32::from_le_bytes(original[12..16].try_into().unwrap()) as usize;
+    let mut json = std::str::from_utf8(&original[20..json_end])
+        .unwrap()
+        .replace(
+            r#""materials":"#,
+            r#""images":[{"uri":"cloth%20blue.png"}],"textures":[{"source":0}],"materials":"#,
+        )
+        .replace(
+            r#""baseColorFactor":"#,
+            r#""baseColorTexture":{"index":0},"baseColorFactor":"#,
+        );
+    while !json.len().is_multiple_of(4) {
+        json.push(' ');
+    }
+    let mut glb = original[..20].to_vec();
+    glb[12..16].copy_from_slice(&(json.len() as u32).to_le_bytes());
+    glb.extend_from_slice(json.as_bytes());
+    glb.extend_from_slice(&original[json_end..]);
+    let size = glb.len() as u32;
+    glb[8..12].copy_from_slice(&size.to_le_bytes());
+    fs::write(&source, glb).unwrap();
+    let mut stage = DccStageSession::new().unwrap();
+    let summary = stage.load_open_character(&source).unwrap();
+    assert_eq!(summary.triangle_count, 12);
+    assert_eq!(summary.embedded_image_count, 0);
+    let loaded = stage.active_lookdev_geometry().unwrap();
+    assert_eq!(loaded.source_kind, DccGeometrySourceKind::OpenCharacter);
+    assert_eq!(loaded.source_path.as_ref(), Some(&source));
+    let file = dir.0.join("scene.json");
+    stage.state.use_procedural_character_fallback = true;
+    stage.save_state(&file).unwrap();
+    let moved = dir.0.join("moved");
+    fs::create_dir(&moved).unwrap();
+    for name in ["scene.json", "box.glb", "cloth blue.png"] {
+        fs::rename(dir.0.join(name), moved.join(name)).unwrap();
+    }
+    let mut reopened = DccStageSession::load_state(&moved.join("scene.json")).unwrap();
+    assert_eq!(
+        reopened.active_lookdev_geometry().unwrap().source_path,
+        Some(moved.join("box.glb"))
+    );
+    fs::remove_file(moved.join("cloth blue.png")).unwrap();
+    let error = reopened.active_lookdev_geometry().unwrap_err().to_string();
+    assert!(error.contains("cloth blue.png"), "{error}");
+    fs::remove_file(moved.join("box.glb")).unwrap();
+    let mut offline = DccStageSession::load_state(&moved.join("scene.json")).unwrap();
+    assert!(offline.active_lookdev_geometry().is_err());
+    assert!(offline.status_summary().contains("missing"));
+}

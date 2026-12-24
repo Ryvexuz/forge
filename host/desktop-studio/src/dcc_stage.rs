@@ -1085,6 +1085,17 @@ fn import_rig_proxy(
         .skeleton
         .compute_world_transforms(&rest_pose)
         .map_err(|e| DccStageError::Animation(format!("rest world transforms failed: {e}")))?;
+    // A capsule uses its own inverse rest transforms. Check the authored
+    // skin first so that generating the proxy cannot mask a singular bind.
+    for (joint, rest) in imported.skeleton.joints.iter().zip(&rest_mats) {
+        joint
+            .inverse_bind
+            .inverse()
+            .and_then(|_| rest.inverse())
+            .map_err(|e| {
+                DccStageError::Animation(format!("invalid bind for {}: {e}", joint.name))
+            })?;
+    }
     let rest_world: Vec<WorldPose> = rest_mats
         .iter()
         .copied()
@@ -1774,7 +1785,20 @@ fn summarize_open_character(
         primitive_count: asset.primitive_count,
         triangle_count: asset.triangle_count,
         vertex_count: asset.vertex_count,
-        embedded_image_count: asset.embedded_image_count,
+        // The imported document counts URI entries alongside buffer views.
+        // Only embedded data travels in the character file itself.
+        embedded_image_count: asset
+            .doc
+            .images
+            .iter()
+            .filter(|image| {
+                !image.data.is_empty()
+                    || image
+                        .uri
+                        .as_deref()
+                        .is_some_and(|uri| uri.starts_with("data:"))
+            })
+            .count(),
         has_vrm_metadata: asset.has_vrm_metadata,
         vrm_title,
         vrm_author,
