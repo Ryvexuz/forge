@@ -216,6 +216,60 @@ fn live_second_collision_cycle_and_bad_output_leave_everything_intact() {
 }
 
 #[test]
+fn live_rejects_indirect_cycles_and_only_replaces_old_ancestry_after_repair() {
+    let folder = Folder::new();
+    let mut app = DesktopStudioApp::new_cpu_preview();
+    app.save_project_as(&folder.0.join("case.bssession"))
+        .unwrap();
+    let db = &mut app.workspace.context.doc.db;
+    let subscriber = seed(db, false);
+    let profile = db.get_by_uri(PROFILE).unwrap().id;
+    let manifest = db.get_by_uri(MANIFEST).unwrap().id;
+    let parent = db.upsert(
+        "other://prior",
+        AssetKind::Generic,
+        vec![1],
+        BTreeMap::new(),
+    );
+    db.add_dependency(profile, parent).unwrap();
+    db.add_dependency(parent, manifest).unwrap();
+    let before = db.clone();
+    let files = tree(&folder.0);
+    let index = app.artifact_index().unwrap();
+    let error = app.run_sim_live_case("beam", false).unwrap_err();
+    assert!(error.contains("cycle"), "{error}");
+    unchanged(&mut app.workspace.context.doc.db, before, subscriber);
+    assert_eq!(tree(&folder.0), files);
+    assert_eq!(app.artifact_index().unwrap(), index);
+
+    assert!(
+        app.workspace
+            .context
+            .doc
+            .db
+            .remove_dependency(parent, manifest)
+    );
+    app.run_sim_live_case("beam", false).unwrap();
+    let db = &app.workspace.context.doc.db;
+    let beam = db.get_by_uri(BEAM).unwrap().id;
+    assert_eq!(db.get_by_uri(PROFILE).unwrap().id, profile);
+    assert_eq!(db.get_by_uri(MANIFEST).unwrap().id, manifest);
+    assert!(db.dependencies(profile).is_empty());
+    assert!(db.provenance(profile).is_none());
+    assert_eq!(
+        db.dependencies(manifest)
+            .into_iter()
+            .collect::<BTreeSet<_>>(),
+        BTreeSet::from([beam, profile])
+    );
+    assert_eq!(
+        db.dependencies(db.get_by_uri("other://notes").unwrap().id),
+        [profile]
+    );
+    assert!(app.check_project_artifacts().unwrap().is_clean());
+}
+
+#[test]
 fn retry_commits_all_three_files_edges_and_events_and_preserves_unrelated_data() {
     let folder = Folder::new();
     let dir = folder.0.join("out");
