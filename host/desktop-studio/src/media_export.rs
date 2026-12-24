@@ -17,8 +17,9 @@ use crate::path_requests::{
 };
 use crate::studio_shell::StudioId;
 use std::{
+    collections::BTreeMap,
     fs,
-    io::Write,
+    io::{Read, Write},
     path::{Path, PathBuf},
     process::Command,
 };
@@ -90,9 +91,20 @@ impl ExportClock {
 struct MovieStage {
     folder: StagingDir,
     files: StagedFiles,
+    // Handle-captured revisions of completed files. Checking against them
+    // catches both path replacements and same-inode edits after writing.
+    pinned: BTreeMap<PathBuf, FileRevision>,
 }
 
 impl MovieStage {
+    fn new(folder: StagingDir) -> Self {
+        Self {
+            folder,
+            files: StagedFiles::default(),
+            pinned: BTreeMap::new(),
+        }
+    }
+
     fn create(&mut self, path: &Path) -> Result<&mut fs::File, String> {
         self.folder.check_owner()?;
         self.files
@@ -100,9 +112,83 @@ impl MovieStage {
             .map_err(|e| format!("create {}: {e}", path.display()))
     }
 
+    /// Pin a completed file to its owned handle's revision and verify that the
+    /// path still points to that same handle rather than a replacement.
+    fn pin(&mut self, path: &Path) -> Result<FileRevision, String> {
+        self.folder.check_owner()?;
+        let revision = self.files.revision(path)?;
+        if output_revision(path)?.as_ref() != Some(&revision) {
+            return Err(format!("staged MP4 changed: {}", path.display()));
+        }
+        self.pinned.insert(path.to_owned(), revision.clone());
+        Ok(revision)
+    }
+
+    fn check_pinned(
+        &self,
+        path: &Path,
+        expected: &FileRevision,
+        changed: &str,
+    ) -> Result<(), String> {
+        self.folder.check_owner()?;
+        let owned = self.files.revision(path)?;
+        if owned != *expected || output_revision(path)?.as_ref() != Some(expected) {
+            return Err(changed.into());
+        }
+        Ok(())
+    }
+
     fn check(&self) -> Result<(), String> {
         self.folder.check_owner()?;
-        self.files.check("MP4")
+        self.files.check("MP4")?;
+        for (path, expected) in &self.pinned {
+            let changed = format!("staged MP4 changed: {}", path.display());
+            self.check_pinned(path, expected, &changed)?;
+        }
+        Ok(())
+    }
+
+    fn read_pinned(
+        &self,
+        path: &Path,
+        expected: &FileRevision,
+        changed: &str,
+    ) -> Result<Vec<u8>, String> {
+        self.check_pinned(path, expected, changed)?;
+        let mut file = fs::File::open(path).map_err(|e| format!("read verified MP4: {e}"))?;
+        let meta = file
+            .metadata()
+            .map_err(|e| format!("read verified MP4: {e}"))?;
+        if FileRevision::capture(&meta) != *expected {
+            return Err(changed.into());
+        }
+        let len = usize::try_from(meta.len()).map_err(|_| "staged MP4 is too large")?;
+        let mut bytes = Vec::new();
+        bytes
+            .try_reserve_exact(len)
+            .map_err(|e| format!("read verified MP4: {e}"))?;
+        bytes.resize(len, 0);
+        file.read_exact(&mut bytes)
+            .map_err(|e| format!("read verified MP4: {e}"))?;
+        if file
+            .read(&mut [0u8; 1])
+            .map_err(|e| format!("read verified MP4: {e}"))?
+            != 0
+            || FileRevision::capture(
+                &file
+                    .metadata()
+                    .map_err(|e| format!("read verified MP4: {e}"))?,
+            ) != *expected
+        {
+            return Err(changed.into());
+        }
+        self.check_pinned(path, expected, changed)?;
+        Ok(bytes)
+    }
+
+    fn published(&mut self, path: &Path) {
+        self.pinned.remove(path);
+        self.files.published(path);
     }
 
     fn cleanup(&mut self) -> Result<(), String> {
@@ -131,20 +217,21 @@ struct StagedMovie {
 impl StagedMovie {
     fn move_to(&mut self, dest: &Path) -> std::io::Result<()> {
         fs::rename(&self.path, dest)?;
-        self.stage.files.published(&self.path);
+        self.stage.published(&self.path);
         Ok(())
     }
 
     /// Check the exact bytes verified by the worker before publishing the
     /// file or recording its bytes as the current reel.
     fn check_contents(&self) -> Result<(), String> {
-        use std::io::Read;
-        self.stage.folder.check_owner()?;
         let changed = "staged MP4 changed before publication";
-        if output_revision(&self.path)?.as_ref() != Some(&self.revision) {
+        self.stage
+            .check_pinned(&self.path, &self.revision, changed)?;
+        let mut file = fs::File::open(&self.path).map_err(|e| format!("inspect MP4: {e}"))?;
+        let meta = file.metadata().map_err(|e| format!("inspect MP4: {e}"))?;
+        if FileRevision::capture(&meta) != self.revision {
             return Err(changed.into());
         }
-        let mut file = fs::File::open(&self.path).map_err(|e| format!("inspect MP4: {e}"))?;
         let mut buf = [0u8; 64 * 1024];
         for expected in self.bytes.chunks(buf.len()) {
             let chunk = &mut buf[..expected.len()];
@@ -158,10 +245,13 @@ impl StagedMovie {
             .read(&mut [0u8; 1])
             .map_err(|e| format!("check MP4: {e}"))?
             != 0
-            || output_revision(&self.path)?.as_ref() != Some(&self.revision)
+            || FileRevision::capture(&file.metadata().map_err(|e| format!("check MP4: {e}"))?)
+                != self.revision
         {
             return Err(changed.into());
         }
+        self.stage
+            .check_pinned(&self.path, &self.revision, changed)?;
         Ok(())
     }
 }
@@ -429,10 +519,7 @@ impl DesktopStudioApp {
         let raw = folder.file("frames.bgra");
         let wav = folder.file("pattern.wav");
         let movie = folder.file("reel.mp4");
-        let mut stage = MovieStage {
-            folder,
-            files: StagedFiles::default(),
-        };
+        let mut stage = MovieStage::new(folder);
         let audio = capability_pipeline::execute_real_audio_dsp_wav(
             &mut self.workspace.interactive.audio.clone(),
             &mut asset_db::AssetDb::new(),
@@ -441,8 +528,10 @@ impl DesktopStudioApp {
             .create(&wav)?
             .write_all(&audio.wav_bytes)
             .map_err(|e| format!("write export audio: {e}"))?;
+        stage.pin(&wav)?;
         let file = stage.create(&raw)?;
         self.render_media_frames(std::io::BufWriter::new(file), clock, undo_depth, step)?;
+        stage.pin(&raw)?;
 
         step(0.75, "encoding")?;
         stage.check()?;
@@ -507,14 +596,14 @@ impl DesktopStudioApp {
             ])
             .stdout(encoded))?;
         step(0.9, "checking the movie")?;
+        // Capture the revision from the owned output handle before verifying
+        // by path, so a replacement cannot be adopted as our encoded file.
+        let revision = stage.pin(&movie)?;
         stage.check()?;
-        let revision = output_revision(&movie)?.ok_or("missing encoded MP4")?;
         verify_movie(ffmpeg, &movie, clock, &audio.wav_bytes)?;
 
-        let bytes = fs::read(&movie).map_err(|e| format!("read verified MP4: {e}"))?;
-        if output_revision(&movie)?.as_ref() != Some(&revision) {
-            return Err("staged MP4 changed during verification".into());
-        }
+        let bytes =
+            stage.read_pinned(&movie, &revision, "staged MP4 changed during verification")?;
         Ok(StagedMovie {
             path: movie,
             bytes,
@@ -1152,5 +1241,192 @@ mod tests {
             "{wrong_audio}"
         );
         fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn movie_stage_pins_revision_to_owned_handle_and_rejects_replacement() {
+        let root = crate::scratch::create_dir(
+            foundation::native::resolve_scratch_dir(None),
+            "movie-stage-pin",
+        );
+        let stage_dir = root.join("stage");
+        let mut stage = MovieStage::new(StagingDir::create(stage_dir.clone()).unwrap());
+        let movie = stage.folder.file("reel.mp4");
+        stage
+            .create(&movie)
+            .unwrap()
+            .write_all(b"encoded-movie")
+            .unwrap();
+
+        let worker_copy = root.join("worker.mp4");
+        fs::rename(&movie, &worker_copy).unwrap();
+        fs::write(&movie, b"other-owners-replacement").unwrap();
+
+        let err = stage.pin(&movie).unwrap_err();
+        assert!(
+            err.contains("staged MP4 changed") && err.contains("reel.mp4"),
+            "{err}"
+        );
+        let replacement_rev = output_revision(&movie).unwrap().unwrap();
+        assert_eq!(
+            stage
+                .check_pinned(&movie, &replacement_rev, "not owned")
+                .unwrap_err(),
+            "not owned"
+        );
+
+        drop(stage);
+        assert_eq!(fs::read(&movie).unwrap(), b"other-owners-replacement");
+        assert!(worker_copy.is_file());
+        assert_eq!(fs::read_dir(&stage_dir).unwrap().count(), 1);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn staged_movie_rejects_identical_byte_replacement_by_ownership() {
+        let root = crate::scratch::create_dir(
+            foundation::native::resolve_scratch_dir(None),
+            "movie-stage-identical",
+        );
+        let stage_dir = root.join("stage");
+        let mut stage = MovieStage::new(StagingDir::create(stage_dir.clone()).unwrap());
+        let movie = stage.folder.file("reel.mp4");
+        stage
+            .create(&movie)
+            .unwrap()
+            .write_all(b"verified-mp4-bytes")
+            .unwrap();
+        let revision = stage.pin(&movie).unwrap();
+        let bytes = stage
+            .read_pinned(&movie, &revision, "changed during verification")
+            .unwrap();
+        assert_eq!(bytes, b"verified-mp4-bytes");
+
+        let staged = StagedMovie {
+            path: movie.clone(),
+            bytes,
+            clock: ExportClock::new(1, DEFAULT_RATE).unwrap(),
+            stage,
+            revision,
+        };
+        staged.check_contents().unwrap();
+
+        let worker_copy = root.join("worker.mp4");
+        fs::rename(&movie, &worker_copy).unwrap();
+        fs::write(&movie, b"verified-mp4-bytes").unwrap();
+
+        let publish_err = staged.check_contents().unwrap_err();
+        assert!(
+            publish_err.contains("changed before publication"),
+            "{publish_err}"
+        );
+        let read_err = staged
+            .stage
+            .read_pinned(
+                &staged.path,
+                &staged.revision,
+                "changed during verification",
+            )
+            .unwrap_err();
+        assert_eq!(read_err, "changed during verification");
+
+        drop(staged);
+        assert_eq!(fs::read(&movie).unwrap(), b"verified-mp4-bytes");
+        assert!(worker_copy.is_file());
+        assert_eq!(fs::read_dir(&stage_dir).unwrap().count(), 1);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn stage_movie_rejects_same_inode_edits_to_frames_and_audio() {
+        let root = crate::scratch::create_dir(
+            foundation::native::resolve_scratch_dir(None),
+            "movie-stage-input-edit",
+        );
+        let ffmpeg = resolve_studio_ffmpeg().unwrap();
+        let clock = ExportClock::new(1, DEFAULT_RATE).unwrap();
+        for (label, input_name, phase) in [
+            ("wav-before-encode", "pattern.wav", "encoding"),
+            ("raw-before-encode", "frames.bgra", "encoding"),
+            ("wav-after-encode", "pattern.wav", "checking the movie"),
+            ("raw-after-encode", "frames.bgra", "checking the movie"),
+        ] {
+            let mut app = DesktopStudioApp::new_cpu_preview();
+            app.select_studio(StudioId::Media);
+            let stage_dir = root.join(label);
+            let target = stage_dir.join(input_name);
+            let folder = StagingDir::create(stage_dir.clone()).unwrap();
+            let err = app
+                .stage_movie(folder, &ffmpeg, clock, 0, &|_, summary| {
+                    if summary == phase {
+                        #[cfg(unix)]
+                        let before = {
+                            use std::os::unix::fs::MetadataExt;
+                            let meta = fs::symlink_metadata(&target).unwrap();
+                            (meta.dev(), meta.ino())
+                        };
+                        // Overwrite in place without unlinking so the inode stays the same.
+                        fs::write(&target, b"same-inode-edit").unwrap();
+                        #[cfg(unix)]
+                        {
+                            use std::os::unix::fs::MetadataExt;
+                            let meta = fs::symlink_metadata(&target).unwrap();
+                            assert_eq!((meta.dev(), meta.ino()), before);
+                        }
+                    }
+                    Ok(())
+                })
+                .err()
+                .expect("same-inode input edit must be rejected");
+            assert!(
+                err.contains("staged MP4 changed") && err.contains(input_name),
+                "{label}: {err}"
+            );
+            assert!(
+                !stage_dir.exists(),
+                "failed stage should clean up owned files for {label}"
+            );
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn stage_movie_rejects_replaced_reel_after_encoding_and_preserves_replacement() {
+        let root = crate::scratch::create_dir(
+            foundation::native::resolve_scratch_dir(None),
+            "movie-stage-replaced-reel",
+        );
+        let ffmpeg = resolve_studio_ffmpeg().unwrap();
+        let clock = ExportClock::new(1, DEFAULT_RATE).unwrap();
+        let mut app = DesktopStudioApp::new_cpu_preview();
+        app.select_studio(StudioId::Media);
+
+        let other = root.join("other.mp4");
+        app.export_media_mp4(&other, 2).unwrap();
+        let other_bytes = fs::read(&other).unwrap();
+
+        let stage_dir = root.join("stage");
+        let movie_path = stage_dir.join("reel.mp4");
+        let held = root.join("worker.mp4");
+        let folder = StagingDir::create(stage_dir.clone()).unwrap();
+        let err = app
+            .stage_movie(folder, &ffmpeg, clock, 0, &|_, summary| {
+                if summary == "checking the movie" {
+                    fs::rename(&movie_path, &held).unwrap();
+                    fs::rename(&other, &movie_path).unwrap();
+                }
+                Ok(())
+            })
+            .err()
+            .expect("replaced reel.mp4 must be rejected");
+        assert!(
+            err.contains("staged MP4 changed") && err.contains("reel.mp4"),
+            "{err}"
+        );
+        assert_eq!(fs::read(&movie_path).unwrap(), other_bytes);
+        assert!(held.is_file());
+        assert_eq!(fs::read_dir(&stage_dir).unwrap().count(), 1);
+        fs::remove_dir_all(root).unwrap();
     }
 }
