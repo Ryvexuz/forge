@@ -209,6 +209,18 @@ fn saved_edit(dir: &Scratch) -> [MediaFrame; 2] {
         ..Default::default()
     })
     .unwrap();
+    // The contact sheet uses each shot's midpoint. Establish that the
+    // graded pictures alone have no white pixels at those exact times.
+    let midpoints = [6, 30];
+    let white_pixels = |shot: &MediaFrame| {
+        shot.rgba
+            .iter()
+            .filter(|p| p[..3].iter().all(|v| *v > 240))
+            .count()
+    };
+    for index in midpoints {
+        assert_eq!(white_pixels(&ws.render_frame(index).unwrap()), 0);
+    }
     let mut title = MotionComp::new(128, 72, 4096, 8, 256, 2.).unwrap();
     title.add_font(
         FontFace::from_file(
@@ -217,6 +229,11 @@ fn saved_edit(dir: &Scratch) -> [MediaFrame; 2] {
         )
         .unwrap(),
     );
+    // Frame 6 is only 250 ms in. Give each glyph a three-frame fade with
+    // half-frame staggering so even the last letter is opaque by frame 5.
+    let mut style = ShapedTextStyle::new("TAKE", 24., [255; 4]);
+    style.animator.anim_duration = 3. / 24.;
+    style.animator.stagger_per_glyph = 0.5 / 24.;
     title
         .add_layer(MotionLayer {
             id: 0,
@@ -228,22 +245,18 @@ fn saved_edit(dir: &Scratch) -> [MediaFrame; 2] {
             },
             tx_expr: None,
             ty_expr: None,
-            content: LayerContent::ShapedText {
-                style: ShapedTextStyle::new("TAKE", 24., [255; 4]),
-                opacity: 1.,
-            },
+            content: LayerContent::ShapedText { style, opacity: 1. },
         })
         .unwrap();
     ws.set_title(title, 0.).unwrap();
-    // The two live contact-sheet thumbnails show the midpoint of each shot.
-    let shots = [6, 30].map(|i| ws.render_frame(i).unwrap());
+    assert_eq!(white_pixels(&ws.render_frame(0).unwrap()), 0);
+    let shots = midpoints.map(|i| ws.render_frame(i).unwrap());
     for shot in &shots {
+        let count = white_pixels(shot);
         assert!(
-            shot.rgba
-                .iter()
-                .filter(|p| p[..3].iter().all(|v| *v > 240))
-                .count()
-                > 50
+            count > 50,
+            "frame {} has only {count} white title pixels",
+            shot.index
         );
     }
     assert!(
@@ -280,10 +293,12 @@ fn live_retry(child: &mut Studio, dir: &Scratch, shots: &[MediaFrame; 2], master
     // pixel, including the saved font, across the edit.
     assert_eq!(width, 2 * 128 + 3 * 4);
     for (i, shot) in shots.iter().enumerate() {
-        for (y, row) in shot.rgba.chunks_exact(128).enumerate() {
+        assert_eq!((shot.width, shot.height), (128, 72));
+        assert_eq!(shot.rgba.len(), 128 * 72);
+        for (y, row) in shot.rgba.as_chunks::<128>().0.iter().enumerate() {
             let start = (y + 4) * width + 4 + i * 132;
             assert!(
-                row == &poster[start..start + 128],
+                row.as_slice() == &poster[start..start + 128],
                 "poster shot {i} row {y}"
             );
         }
@@ -403,10 +418,12 @@ fn check_movie(movie: &Path, reply: &str, codec: &str, source: &[Stereo]) {
     // Marker 12 in the first file, then markers 0 and 1 in the new one.
     // Every pixel should match the plain bound file, including the title area.
     for (frame, want) in
-        rgb.chunks_exact(BYTES)
+        rgb.as_chunks::<BYTES>()
+            .0
+            .iter()
             .zip([[60, 78, 172], [176, 30, 220], [176, 34, 216]])
     {
-        for pixel in frame.chunks_exact(3) {
+        for pixel in frame.as_chunks::<3>().0 {
             assert!(
                 pixel.iter().zip(want).all(|(&a, b)| a.abs_diff(b) <= 8),
                 "{movie:?} {pixel:?} vs {want:?}"
@@ -416,9 +433,10 @@ fn check_movie(movie: &Path, reply: &str, codec: &str, source: &[Stereo]) {
     assert!(rgb[BYTES + 1] < rgb[2 * BYTES + 1] && rgb[BYTES + 2] > rgb[2 * BYTES + 2]);
 
     let bytes = decode(movie, &["-map", "0:a:0", "-f", "s16le"]);
-    assert_eq!(bytes.len() % 4, 0);
-    let pcm: Vec<Stereo> = bytes
-        .chunks_exact(4)
+    let (frames, tail) = bytes.as_chunks::<4>();
+    assert!(tail.is_empty());
+    let pcm: Vec<Stereo> = frames
+        .iter()
         .map(|p| {
             [
                 i16::from_le_bytes([p[0], p[1]]),
