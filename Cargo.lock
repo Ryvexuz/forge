@@ -893,6 +893,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "game-audio"
+version = "0.1.0"
+dependencies = [
+ "audio-device",
+ "mediaio",
+]
+
+[[package]]
 name = "game-editor"
 version = "0.1.0"
 dependencies = [
