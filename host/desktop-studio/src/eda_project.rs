@@ -6,13 +6,17 @@ use crate::{
         build_eda_pcb_board, execute_real_eda_board_fab_package, execute_real_eda_drc,
         execute_real_eda_gerber,
     },
-    eda_board_doc::{EdaBoardDocument, verify_fab_bundle},
+    eda_board_doc::{
+        EdaBoardDocument, FAB_BUNDLE_BOARD_FILE, FAB_BUNDLE_MANIFEST_FILE, verify_fab_bundle,
+    },
     modes_ui::{ModeUiAction, resolve_scratch_file},
+    path_requests::{target_exists, write_folder_staged},
     studio_shell::{EdaStudioState, StudioId, StudioMode},
     viewport::{StudioFramebuffer, VIEWPORT_RECT, rgb},
 };
 use asset_db::sha256_hex;
 use eda_pcb::{Layer, export_fab_files, fab::export_outline, verify_fab_round_trip};
+use live_link::LiveDocument;
 use std::{
     fs,
     io::{Read, Write},
@@ -170,21 +174,7 @@ fn bundle(eda: &mut EdaStudioState, dir: &Path, verify: bool) -> Result<(), Stri
             }
         }
         for (name, text) in files {
-            let path = dir.join(name);
-            let mut actual = Vec::new();
-            if fs::symlink_metadata(&path)
-                .map_err(|e| format!("{name}: {e}"))?
-                .is_file()
-            {
-                fs::File::open(path)
-                    .map_err(error)?
-                    .take(text.len() as u64 + 1)
-                    .read_to_end(&mut actual)
-                    .map_err(error)?;
-            }
-            if actual != text.as_bytes() {
-                return Err(format!("Stale or different board file: {name}"));
-            }
+            check_board_file(dir, name, text.as_bytes())?;
         }
     } else {
         fs::create_dir(dir).map_err(|e| format!("Choose a new bundle directory: {e}"))?;
@@ -193,6 +183,101 @@ fn bundle(eda: &mut EdaStudioState, dir: &Path, verify: bool) -> Result<(), Stri
         }
     }
     Ok(())
+}
+
+fn check_board_file(dir: &Path, name: &str, expected: &[u8]) -> Result<(), String> {
+    let path = dir.join(name);
+    let meta = fs::symlink_metadata(&path).map_err(|e| format!("{name}: {e}"))?;
+    let mismatch = || format!("Stale or different board file: {name}");
+    if !meta.is_file() || meta.len() != expected.len() as u64 {
+        return Err(mismatch());
+    }
+    let mut actual = Vec::new();
+    fs::File::open(path)
+        .map_err(error)?
+        .take(expected.len() as u64 + 1)
+        .read_to_end(&mut actual)
+        .map_err(error)?;
+    if actual != expected {
+        return Err(mismatch());
+    }
+    Ok(())
+}
+
+/// Direct commands always request a new directory. The folder chooser can
+/// also publish into an existing empty folder and explicitly create parents.
+pub(crate) enum EdaExport {
+    Fabrication,
+    GridReview,
+    Active { create_missing_parents: bool },
+}
+
+enum BoardSource {
+    Authored(Box<EdaBoardDocument>),
+    Grid(Box<EdaStudioState>),
+}
+
+struct GeneratedBundle {
+    message: String,
+    /// Only the artifacts registered by the provider, paired with their URI.
+    registered_files: Vec<(String, String)>,
+}
+
+impl BoardSource {
+    fn generate(&mut self, staged: &Path, dir: &Path) -> Result<GeneratedBundle, String> {
+        match self {
+            Self::Authored(board) => {
+                let result = board.export_fab_bundle(staged)?;
+                let message = format!(
+                    "Fab bundle {} ({} files, manifest={})",
+                    dir.display(),
+                    result.bundle_files.len(),
+                    &result.manifest_sha256[..12]
+                );
+                let registered_files = result
+                    .bundle_files
+                    .into_iter()
+                    .filter(|name| {
+                        !matches!(
+                            name.as_str(),
+                            FAB_BUNDLE_BOARD_FILE | FAB_BUNDLE_MANIFEST_FILE
+                        )
+                    })
+                    .map(|name| {
+                        let uri = format!("eda://boards/{}/{name}", board.name);
+                        (name, uri)
+                    })
+                    .collect();
+                Ok(GeneratedBundle {
+                    message,
+                    registered_files,
+                })
+            }
+            Self::Grid(grid) => {
+                validate(grid)?;
+                bundle(grid, staged, false)?;
+                let registered_files = [
+                    ("top.gbr", "main_top.gbr"),
+                    ("bottom.gbr", "main_bottom.gbr"),
+                    ("holes.drl", "main.drl"),
+                ]
+                .into_iter()
+                .map(|(name, asset)| (name.into(), format!("eda://boards/{asset}")))
+                .collect();
+                Ok(GeneratedBundle {
+                    message: format!("Review bundle {}", dir.display()),
+                    registered_files,
+                })
+            }
+        }
+    }
+
+    fn register(&mut self, doc: &mut LiveDocument) -> Result<String, String> {
+        match self {
+            Self::Authored(board) => execute_real_eda_board_fab_package(board, doc).map(|r| r.0),
+            Self::Grid(grid) => execute_real_eda_gerber(grid, doc).map(|r| r.0),
+        }
+    }
 }
 
 fn layer(name: &str) -> Result<u8, String> {
@@ -233,6 +318,74 @@ impl DesktopStudioApp {
         self.active_studio == StudioId::Eda
             && self.workspace.active_mode == StudioMode::Eda
             && self.playtest.is_none()
+    }
+
+    pub(crate) fn publish_eda_bundle(
+        &mut self,
+        dir: &Path,
+        request: EdaExport,
+    ) -> Result<String, String> {
+        self.publish_eda_with(dir, request, |_, source, doc| source.register(doc))
+    }
+
+    fn publish_eda_with(
+        &mut self,
+        dir: &Path,
+        request: EdaExport,
+        register: impl FnOnce(&Path, &mut BoardSource, &mut LiveDocument) -> Result<String, String>,
+    ) -> Result<String, String> {
+        if !self.showing_eda() {
+            return Err("Switch to EDA before editing the board".into());
+        }
+        let (authored, parents) = match request {
+            EdaExport::Fabrication => (true, false),
+            EdaExport::GridReview => (false, false),
+            EdaExport::Active {
+                create_missing_parents,
+            } => (self.eda_board_doc.is_some(), create_missing_parents),
+        };
+        let check_direct = || {
+            if !matches!(request, EdaExport::Active { .. }) && target_exists(dir) {
+                return Err(format!("Choose a new bundle directory: {}", dir.display()));
+            }
+            Ok(())
+        };
+        check_direct()?;
+        let mut source = if authored {
+            BoardSource::Authored(Box::new(
+                self.eda_board_doc
+                    .clone()
+                    .ok_or("No active .bspcb2 board document")?,
+            ))
+        } else {
+            BoardSource::Grid(Box::new(self.workspace.interactive.eda.clone()))
+        };
+        let (message, db, uri) = write_folder_staged(dir, parents, |staged| {
+            let bundle = source.generate(staged, dir)?;
+            // Providers upsert records and queue subscriber events. Keep both
+            // private along with the DRC and fabrication reports until rename.
+            let mut doc = LiveDocument::new();
+            doc.db = self.workspace.context.doc.db.clone();
+            let uri = register(staged, &mut source, &mut doc)?;
+            for (name, key) in bundle.registered_files {
+                let record = doc
+                    .db
+                    .get_by_uri(&key)
+                    .ok_or_else(|| format!("Missing board asset: {key}"))?;
+                check_board_file(staged, &name, &record.payload)?;
+            }
+            check_direct()?;
+            Ok((bundle.message, doc.db, uri))
+        })?;
+        // No fallible work after publication. Leave unrelated document
+        // state, subscriptions and the other board's history intact.
+        self.workspace.context.doc.db = db;
+        self.workspace.context.selected_uri = Some(uri);
+        match source {
+            BoardSource::Authored(doc) => self.eda_board_doc = Some(*doc),
+            BoardSource::Grid(grid) => self.workspace.interactive.eda = *grid,
+        }
+        Ok(message)
     }
 
     fn eda_doc_command(&mut self, line: &str) -> Result<String, String> {
@@ -326,27 +479,7 @@ impl DesktopStudioApp {
                 if arg.is_empty() {
                     return Err("Expected eda_doc_export DIR".into());
                 }
-                let dir = PathBuf::from(arg);
-                let mut doc = self
-                    .eda_board_doc
-                    .take()
-                    .ok_or("No active .bspcb2 board document")?;
-                let result = (|| {
-                    let bundle_res = doc.export_fab_bundle(&dir)?;
-                    let (uri, _, _) = execute_real_eda_board_fab_package(
-                        &mut doc,
-                        &mut self.workspace.context.doc,
-                    )?;
-                    self.workspace.context.selected_uri = Some(uri);
-                    Ok::<_, String>(format!(
-                        "Fab bundle {} ({} files, manifest={})",
-                        dir.display(),
-                        bundle_res.bundle_files.len(),
-                        &bundle_res.manifest_sha256[..12]
-                    ))
-                })();
-                self.eda_board_doc = Some(doc);
-                result?
+                self.publish_eda_bundle(Path::new(arg), EdaExport::Fabrication)?
             }
             ["eda_doc_verify", ..] => {
                 if arg.is_empty() {
@@ -441,13 +574,7 @@ impl DesktopStudioApp {
                         self.saved_copper = Some(revision(eda));
                         format!("Opened {}", file.display())
                     }
-                    "eda_export" => {
-                        bundle(eda, &file, false)?;
-                        let (uri, _, _) =
-                            execute_real_eda_gerber(eda, &mut self.workspace.context.doc)?;
-                        self.workspace.context.selected_uri = Some(uri);
-                        format!("Review bundle {}", file.display())
-                    }
+                    "eda_export" => self.publish_eda_bundle(&file, EdaExport::GridReview)?,
                     _ => {
                         bundle(eda, &file, true)?;
                         format!("Verified {}", file.display())
@@ -567,5 +694,252 @@ pub(crate) fn present(fb: &mut StudioFramebuffer, eda: &EdaStudioState, status: 
     for row in 0..3 {
         let line: String = chars.by_ref().take(138).collect();
         fb.draw_text(380, 588 + row * 16, 1, &line, accent);
+    }
+}
+
+#[cfg(test)]
+mod publication_tests {
+    use super::*;
+    use crate::eda_board_doc::FAB_BUNDLE_GTL;
+    use asset_db::{AssetDb, AssetKind, SubscriberId};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    struct Export {
+        root: PathBuf,
+        app: DesktopStudioApp,
+        primary: String,
+        subscriber: SubscriberId,
+        previous: AssetDb,
+        board: Option<EdaBoardDocument>,
+        grid: EdaStudioState,
+    }
+
+    impl Drop for Export {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.root);
+        }
+    }
+
+    impl Export {
+        fn new(authored: bool) -> Self {
+            static NEXT: AtomicU64 = AtomicU64::new(0);
+            let root = std::env::temp_dir().join(format!(
+                "eda-export-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            fs::create_dir(&root).unwrap();
+            let mut app = DesktopStudioApp::new_cpu_preview();
+            app.select_studio(StudioId::Eda);
+            let primary = if authored {
+                let mut doc = EdaBoardDocument::reference_regulator_sensor_board().unwrap();
+                doc.route().unwrap();
+                let uri = format!("eda://boards/{}/{FAB_BUNDLE_GTL}", doc.name);
+                app.set_eda_board_doc(Some(doc));
+                uri
+            } else {
+                "eda://boards/main_top.gbr".to_string()
+            };
+            let db = &mut app.workspace.context.doc.db;
+            db.upsert(
+                &primary,
+                AssetKind::Generic,
+                b"previous output".to_vec(),
+                Default::default(),
+            );
+            let subscriber = db.subscribe("board exports", None);
+            // Leave an unrelated notification pending across the failed export.
+            db.upsert(
+                "project://notes",
+                AssetKind::Generic,
+                b"notes".to_vec(),
+                Default::default(),
+            );
+            app.workspace.context.selected_uri = Some("project://notes".into());
+            let previous = db.clone();
+            let board = app.eda_board_doc().cloned();
+            let grid = app.workspace.interactive.eda.clone();
+            Self {
+                root,
+                app,
+                primary,
+                subscriber,
+                previous,
+                board,
+                grid,
+            }
+        }
+
+        fn assert_unchanged(&mut self) {
+            assert_eq!(self.app.eda_board_doc(), self.board.as_ref());
+            let grid = &self.app.workspace.interactive.eda;
+            assert_eq!(encode(grid).unwrap(), encode(&self.grid).unwrap());
+            assert_eq!(grid.drc_summary, self.grid.drc_summary);
+            assert_eq!(grid.drc_engine, self.grid.drc_engine);
+            assert_eq!(grid.drc_violations, self.grid.drc_violations);
+            assert_eq!(grid.last_gerber_bytes, self.grid.last_gerber_bytes);
+            let context = &mut self.app.workspace.context;
+            assert_eq!(context.selected_uri.as_deref(), Some("project://notes"));
+            assert!(context.doc.db.records().eq(self.previous.records()));
+            let pending = self.previous.drain_events(self.subscriber);
+            assert_eq!(pending.len(), 1);
+            assert_eq!(context.doc.db.drain_events(self.subscriber), pending);
+        }
+
+        fn retry(&mut self, dir: &Path, chooser: bool) {
+            if chooser {
+                self.app.export_eda_gerber_to_folder(dir, false).unwrap();
+            } else {
+                let cmd = if self.board.is_some() {
+                    "eda_doc_export"
+                } else {
+                    "eda_export"
+                };
+                self.app
+                    .eda_command(&format!("{cmd} {}", dir.display()))
+                    .unwrap();
+            }
+            let context = &mut self.app.workspace.context;
+            assert_eq!(context.selected_uri.as_ref(), Some(&self.primary));
+            let db = &mut context.doc.db;
+            let current = db.get_by_uri(&self.primary).unwrap();
+            let previous = self.previous.get_by_uri(&self.primary).unwrap();
+            assert_eq!(current.id, previous.id);
+            assert_eq!(current.version, previous.version + 1);
+            assert_eq!(
+                db.get_by_uri("project://notes"),
+                self.previous.get_by_uri("project://notes")
+            );
+            let events = db.drain_events(self.subscriber);
+            assert_eq!(events.len(), if self.board.is_some() { 13 } else { 3 });
+            for event in events {
+                let name = match event.uri.rsplit('/').next().unwrap() {
+                    "main_top.gbr" => "top.gbr",
+                    "main_bottom.gbr" => "bottom.gbr",
+                    "main.drl" => "holes.drl",
+                    name => name,
+                };
+                assert_eq!(
+                    db.get(event.id).unwrap().payload.as_slice(),
+                    fs::read(dir.join(name)).unwrap()
+                );
+            }
+            if let Some(doc) = self.app.eda_board_doc() {
+                assert!(doc.last_drc_report.as_ref().unwrap().passed);
+                assert_eq!(verify_fab_bundle(dir).unwrap().drc_violations, 0);
+            } else {
+                let grid = &mut self.app.workspace.interactive.eda;
+                assert!(grid.last_gerber_bytes > 0);
+                bundle(grid, dir, true).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn chooser_conflicts_after_registration_preserve_the_competing_file_and_previous_assets() {
+        for authored in [true, false] {
+            for existing_empty in [true, false] {
+                let mut export = Export::new(authored);
+                let dir = export.root.join("package");
+                let conflict = if existing_empty {
+                    fs::create_dir(&dir).unwrap();
+                    dir.join("another writer")
+                } else {
+                    dir.clone()
+                };
+                let request = EdaExport::Active {
+                    create_missing_parents: false,
+                };
+                let error = export
+                    .app
+                    .publish_eda_with(&dir, request, |staged, source, doc| {
+                        assert!(staged.join("manifest.txt").is_file());
+                        let uri = source.register(doc)?;
+                        assert_eq!(uri, export.primary);
+                        assert_ne!(doc.db.get_by_uri(&uri), export.previous.get_by_uri(&uri));
+                        fs::write(&conflict, b"concurrent output").unwrap();
+                        Ok(uri)
+                    })
+                    .unwrap_err();
+                assert!(
+                    error.contains("Failed to write folder")
+                        || error.contains("Failed to replace folder"),
+                    "{error}"
+                );
+                assert_eq!(fs::read(&conflict).unwrap(), b"concurrent output");
+                assert_eq!(fs::read_dir(&export.root).unwrap().count(), 1);
+                fs::remove_file(conflict).unwrap();
+                if existing_empty {
+                    assert!(fs::read_dir(&dir).unwrap().next().is_none());
+                }
+                export.assert_unchanged();
+                export.retry(&dir, true);
+            }
+        }
+    }
+
+    #[test]
+    fn direct_registration_fails_drc_after_valid_files_are_generated() {
+        for authored in [true, false] {
+            let mut export = Export::new(authored);
+            let dir = export.root.join("direct");
+            let request = if authored {
+                EdaExport::Fabrication
+            } else {
+                EdaExport::GridReview
+            };
+            let mut reached_registration = false;
+            let error = export
+                .app
+                .publish_eda_with(&dir, request, |staged, source, doc| {
+                    assert!(!dir.try_exists().unwrap());
+                    // Break the private input only after a complete, verified stage.
+                    // The production registrar must actually fail its second DRC.
+                    match source {
+                        BoardSource::Authored(board) => {
+                            assert_eq!(verify_fab_bundle(staged).unwrap().drc_violations, 0);
+                            board.clear_routing();
+                        }
+                        BoardSource::Grid(grid) => {
+                            bundle(grid, staged, true).unwrap();
+                            grid.top_copper.fill(false);
+                        }
+                    }
+                    reached_registration = true;
+                    source.register(doc)
+                })
+                .unwrap_err();
+            assert!(reached_registration && error.contains("DRC"), "{error}");
+            assert!(fs::read_dir(&export.root).unwrap().next().is_none());
+            export.assert_unchanged();
+            export.retry(&dir, false);
+        }
+    }
+
+    #[test]
+    fn direct_export_rejects_successful_registration_of_different_copper() {
+        let mut export = Export::new(false);
+        let dir = export.root.join("different");
+        let error = export
+            .app
+            .publish_eda_with(&dir, EdaExport::GridReview, |staged, source, doc| {
+                let BoardSource::Grid(grid) = source else {
+                    panic!("expected grid")
+                };
+                let grid = grid.as_mut();
+                bundle(grid, staged, true).unwrap();
+                std::mem::swap(&mut grid.top_copper, &mut grid.bottom_copper);
+                let uri = source.register(doc)?;
+                assert_ne!(doc.db.get_by_uri(&uri), export.previous.get_by_uri(&uri));
+                Ok(uri)
+            })
+            .unwrap_err();
+        assert!(
+            error.contains("Stale or different board file: top.gbr"),
+            "{error}"
+        );
+        assert!(fs::read_dir(&export.root).unwrap().next().is_none());
+        export.assert_unchanged();
+        export.retry(&dir, false);
     }
 }

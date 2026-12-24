@@ -1,6 +1,9 @@
 //! Input for the EDA board.
 
-use crate::{DesktopStudioApp, modes_ui::ModeUiAction, win32_host::HostEvent};
+use crate::{
+    DesktopStudioApp, modes_ui::ModeUiAction, path_requests::AuthoringPathKind,
+    win32_host::HostEvent,
+};
 
 impl DesktopStudioApp {
     /// Keep unhandled board input from reaching the terrain underneath.
@@ -19,6 +22,12 @@ impl DesktopStudioApp {
                 self.click_mode_ui(x, y)?;
                 return Ok(true);
             }
+            HostEvent::SaveProject => Some(ModeUiAction::RequestAuthoringPath(
+                AuthoringPathKind::SaveEdaBoard,
+            )),
+            HostEvent::OpenProject => Some(ModeUiAction::RequestAuthoringPath(
+                AuthoringPathKind::OpenEdaBoard,
+            )),
             HostEvent::SaveLevel => Some(ModeUiAction::EdaProject("eda_save")),
             HostEvent::LoadLevel => Some(ModeUiAction::EdaProject("eda_open")),
             HostEvent::RunPreset => Some(ModeUiAction::EdaRunDrc),
