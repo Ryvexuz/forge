@@ -189,6 +189,7 @@ impl DesktopStudioApp {
     /// Name a project that does not exist yet. Save creates it.
     pub(crate) fn set_project_target(&self, path: &Path) {
         *self.project.path.borrow_mut() = Some(path.to_owned());
+        *self.daw_io.sources.current() = self.export_sources();
     }
 
     pub(crate) fn project_docs(&self) -> BTreeMap<String, String> {
@@ -277,7 +278,10 @@ impl DesktopStudioApp {
     }
 
     fn reset_project(&mut self) {
-        *self = self.fresh_project();
+        let mut next = self.fresh_project();
+        next.daw_io.sources = self.daw_io.sources.clone();
+        *next.daw_io.sources.current() = next.export_sources();
+        *self = next;
         self.mode_status = "New untitled project".into();
     }
 
@@ -296,6 +300,8 @@ impl DesktopStudioApp {
         let mut next = self.fresh_project();
         match next.read_project_file(path) {
             Ok(_) => {
+                next.daw_io.sources = self.daw_io.sources.clone();
+                *next.daw_io.sources.current() = next.export_sources();
                 *self = next;
                 self.clear_all_document_histories(true);
                 self.mode_status = format!("Opened project {}", file_label(path));

@@ -150,6 +150,8 @@ impl DesktopStudioApp {
         let capture = self.capture_project_for_save()?;
         let project = self.project_destination(path)?;
         let key = project.key().to_owned();
+        let sources = self.daw_io.sources.clone();
+        let mut current = sources.current();
         if replace {
             self.session_files.save_replacing(project, &capture.data)?;
         } else {
@@ -166,6 +168,8 @@ impl DesktopStudioApp {
             self.material_panel.beside(&key);
         }
         self.adopt_project(path, &capture.data);
+        *current = self.export_sources();
+        drop(current);
         self.mode_status = self.saved_status(path, capture.omitted_mesh.as_deref());
         let _ = self.report_project_dependencies();
         Ok(path.to_owned())

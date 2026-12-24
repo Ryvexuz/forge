@@ -2647,6 +2647,16 @@ impl DawWorkspace {
         dir: &Path,
         include_daw_file: bool,
     ) -> Result<u64, String> {
+        self.start_export_with_sources(pool, dir, include_daw_file, None)
+    }
+
+    fn start_export_with_sources(
+        &mut self,
+        pool: &mut BackgroundComputePool,
+        dir: &Path,
+        include_daw_file: bool,
+        sources: Option<daw_io::SharedSources>,
+    ) -> Result<u64, String> {
         self.require_no_bounce_job()?;
         let source = match &self.last_bounce {
             Some(bounce) => BounceSource::Bounced(Arc::clone(bounce)),
@@ -2655,6 +2665,7 @@ impl DawWorkspace {
         let target = ExportTarget {
             dir: dir.to_path_buf(),
             song: include_daw_file.then(|| self.project.save()).transpose()?,
+            sources,
         };
         self.last_export = None;
         self.spawn_bounce(pool, source, Some(target))
@@ -2772,7 +2783,7 @@ impl DawWorkspace {
         }
         let bounce = self.last_bounce.as_ref().ok_or("missing bounced audio")?;
         let song = include_daw_file.then(|| self.project.save()).transpose()?;
-        write_bounce_wavs(bounce, song.as_deref(), dir)
+        write_bounce_wavs(bounce, song.as_deref(), dir, None)
     }
 
     /// Enumerates host audio devices via `audio_device::backend::enumerate_devices`.
@@ -3404,27 +3415,52 @@ pub(crate) fn write_bounce_wavs(
     bounce: &Bounce,
     song: Option<&[u8]>,
     dir: &Path,
+    sources: Option<&daw_io::SharedSources>,
 ) -> Result<BounceExportSummary, String> {
     ensure_safe_dir(dir, "DAW bounce output")?;
     let master_path = dir.join("master.wav");
-    write_bytes_atomic_safe(&master_path, &bounce.master, "master WAV")?;
+    let mut members = vec![(master_path.clone(), bounce.master.as_slice(), "master WAV")];
 
     let mut stem_paths = Vec::with_capacity(bounce.stems.len());
     let names = stem_names(bounce.stems.iter().map(|(name, _)| name.as_str()));
     for ((_, wav), (track_name, leaf)) in bounce.stems.iter().zip(names) {
         let stem_path = dir.join(leaf);
-        write_bytes_atomic_safe(&stem_path, wav, "stem WAV")?;
+        members.push((stem_path.clone(), wav.as_slice(), "stem WAV"));
         stem_paths.push((track_name, stem_path));
     }
 
     let daw_path = match song {
         Some(bytes) => {
             let p = dir.join("song.daw");
-            write_bytes_atomic_safe(&p, bytes, "DAW v2 project")?;
+            members.push((p.clone(), bytes, "DAW v2 project"));
             Some(p)
         }
         None => None,
     };
+
+    // Render and sync every member off the UI thread. Serialize only the final
+    // source check and renames with binding a clip or adopting a project.
+    let mut files = crate::background_actions::StagedFiles::default();
+    let mut publish = || -> Result<(), String> {
+        let mut pending = Vec::new();
+        for (path, bytes, label) in &members {
+            let tmp = stage_daw_file(&mut files, path, bytes, label)?;
+            pending.push((tmp, path));
+        }
+        files.check("DAW export")?;
+        let current = sources.map(daw_io::SharedSources::current);
+        if let Some(inputs) = &current {
+            inputs.check_outputs(pending.iter().map(|(_, path)| path.as_path()))?;
+        }
+        for (tmp, path) in pending {
+            fs::rename(&tmp, path).map_err(|e| format!("publish {}: {e}", path.display()))?;
+            files.published(&tmp);
+        }
+        Ok(())
+    };
+    let result = publish();
+    files.remove_in(dir);
+    result?;
 
     Ok(BounceExportSummary {
         dir: dir.to_path_buf(),
@@ -4078,6 +4114,25 @@ fn ensure_safe_dir(dir: &Path, label: &str) -> Result<(), String> {
 }
 
 fn write_bytes_atomic_safe(path: &Path, bytes: &[u8], label: &str) -> Result<(), String> {
+    let mut files = crate::background_actions::StagedFiles::default();
+    let result = stage_daw_file(&mut files, path, bytes, label).and_then(|tmp| {
+        files.check(label)?;
+        fs::rename(&tmp, path).map_err(|e| format!("write {label} {}: {e}", path.display()))?;
+        files.published(&tmp);
+        Ok(())
+    });
+    if let Some(dir) = path.parent() {
+        files.remove_in(dir);
+    }
+    result
+}
+
+fn stage_daw_file(
+    files: &mut crate::background_actions::StagedFiles,
+    path: &Path,
+    bytes: &[u8],
+    label: &str,
+) -> Result<PathBuf, String> {
     let name = path
         .file_name()
         .ok_or_else(|| format!("missing file name for {label}"))?;
@@ -4092,15 +4147,13 @@ fn write_bytes_atomic_safe(path: &Path, bytes: &[u8], label: &str) -> Result<(),
         name.to_string_lossy(),
         std::process::id()
     ));
-    let mut file =
-        fs::File::create_new(&tmp).map_err(|e| format!("stage {label} {}: {e}", tmp.display()))?;
-    let res = file.write_all(bytes).and_then(|_| file.sync_all());
-    drop(file);
-    if let Err(e) = res.and_then(|_| fs::rename(&tmp, path)) {
-        let _ = fs::remove_file(&tmp);
-        return Err(format!("write {label} {}: {e}", path.display()));
-    }
-    Ok(())
+    let file = files
+        .create(&tmp)
+        .map_err(|e| format!("stage {label} {}: {e}", tmp.display()))?;
+    file.write_all(bytes)
+        .and_then(|_| file.sync_all())
+        .map_err(|e| format!("write {label} {}: {e}", path.display()))?;
+    Ok(tmp)
 }
 
 /// A valid, unused track name from the file stem (`daw::project` allows 64 bytes).
@@ -4272,11 +4325,17 @@ impl DesktopStudioApp {
     pub fn start_daw_export(&mut self, dir: &Path) -> Result<u64, String> {
         self.require_audio_for_daw()?;
         self.check_daw_export_sources(dir)?;
+        *self.daw_io.sources.current() = self.export_sources();
         let ws = self
             .daw_ws
             .as_deref_mut()
             .ok_or("Open DAW v2 Workspace first")?;
-        let id = ws.start_export(&mut self.bg_pool, dir, true)?;
+        let id = ws.start_export_with_sources(
+            &mut self.bg_pool,
+            dir,
+            true,
+            Some(self.daw_io.sources.clone()),
+        )?;
         self.sync_daw_ui_summary();
         self.mode_status = format!("Exporting WAVs to {}", dir.display());
         Ok(id)

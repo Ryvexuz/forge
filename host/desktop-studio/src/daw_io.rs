@@ -23,6 +23,17 @@ use crate::daw_workspace::{
 pub(crate) struct State {
     /// Publish the master to the asset database once the bounce finishes.
     pub(crate) publish_master: bool,
+    /// Follows the window, even when a queued export outlives its workspace.
+    pub(crate) sources: SharedSources,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct SharedSources(Arc<Mutex<crate::media_import::ExportSources>>);
+
+impl SharedSources {
+    pub(crate) fn current(&self) -> MutexGuard<'_, crate::media_import::ExportSources> {
+        lock(&self.0)
+    }
 }
 
 /// What a WAV import with sample-rate conversion placed on the timeline.
@@ -205,6 +216,7 @@ pub(crate) fn resample_to_project_rate(source: &[[f64; 2]], rate: u32) -> Vec<[i
 pub(crate) struct ExportTarget {
     pub(crate) dir: PathBuf,
     pub(crate) song: Option<Vec<u8>>,
+    pub(crate) sources: Option<SharedSources>,
 }
 
 /// The audio a background job starts from.
@@ -269,6 +281,7 @@ impl BounceJob {
                             &bounce,
                             target.song.as_deref(),
                             &target.dir,
+                            target.sources.as_ref(),
                         )?)
                     }
                     None => None,

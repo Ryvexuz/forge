@@ -394,6 +394,8 @@ impl DesktopStudioApp {
         local(path)?;
         let path = std::path::absolute(path).map_err(|e| e.to_string())?;
         storable_path(&path)?;
+        let sources = self.daw_io.sources.clone();
+        let mut current = sources.current();
         let info = check_decodes(&path, track != 0, &self.media_import.access)
             .map_err(|e| e.report().to_string())?;
         let footage = Footage {
@@ -402,6 +404,7 @@ impl DesktopStudioApp {
         };
         let status = format!("Bound {}", footage.path.display());
         self.set_footage(clip_id, Some(footage))?;
+        *current = self.export_sources();
         self.mode_status = status;
         Ok(info)
     }
@@ -414,6 +417,7 @@ impl DesktopStudioApp {
             return Ok(false);
         }
         self.set_footage(clip_id, None)?;
+        *self.daw_io.sources.current() = self.export_sources();
         self.mode_status = "Clip uses generated content".into();
         Ok(true)
     }
