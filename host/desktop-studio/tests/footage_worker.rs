@@ -314,6 +314,110 @@ const VIDEO: &[u8] =
     include_bytes!("../../../platform/mediaio/tests/fixtures/codec/pattern_256x256_4f.mp4");
 
 #[test]
+fn open_project_is_not_a_viewport_export_target_even_after_confirmation() {
+    use desktop_studio::path_requests::AuthoringPathKind;
+
+    let dir = Edit(scratch::create_dir(std::env::temp_dir(), "movie project"));
+    // Project Save As preserves explicit extensions.
+    let path = dir.0.join("edit.mp4");
+    let mut app = App::new_cpu_preview();
+    app.select_studio(StudioId::Media);
+    app.save_project_as(&path).unwrap();
+    let original = fs::read(&path).unwrap();
+    let count = app.workspace.context.doc.db.asset_count();
+    fs::create_dir(dir.0.join("elsewhere")).unwrap();
+    let alias = dir.0.join("elsewhere/../edit.mp4");
+    let check = |err: String| {
+        assert!(err.contains("project") && err.contains("edit.mp4"), "{err}");
+        assert_eq!(fs::read(&path).unwrap(), original);
+    };
+    check(app.export_media_mp4(&alias, 1).unwrap_err());
+    check(app.start_mp4_export(&path, 1).unwrap_err());
+    app.set_background_ui_actions(false);
+    app.open_path_request(
+        AuthoringPathKind::ExportMediaMp4,
+        path.display().to_string(),
+    );
+    app.submit_path_request().unwrap();
+    check(app.confirm_path_overwrite().unwrap_err());
+    assert_eq!(app.workspace.context.doc.db.asset_count(), count);
+    assert_eq!(app.workspace.interactive.media.last_mp4_bytes, 0);
+    App::new_cpu_preview().open_project(&path).unwrap();
+}
+
+#[test]
+fn open_project_survives_delivery_of_bound_footage_to_the_session_name() {
+    let dir = Edit(scratch::create_dir(
+        std::env::temp_dir(),
+        "project and footage",
+    ));
+    let project = dir.0.join("editor.bssession");
+    let source = dir.0.join("source.mp4");
+    fs::write(&source, VIDEO).unwrap();
+    let mut app = App::new_cpu_preview();
+    app.bind_media_clip(1, &source).unwrap();
+    app.save_project_as(&project).unwrap();
+    let original = fs::read(&project).unwrap();
+    let result = app.run_script_text(&format!("media_deliver '{}' 0 1", project.display()));
+    assert!(fs::read(&project).unwrap() == original);
+    let err = result.unwrap_err();
+    assert!(
+        err.contains("project") && err.contains("editor.bssession"),
+        "{err}"
+    );
+    assert!(!dir.0.join("editor.manifest.json").exists());
+    let mut cold = App::new_cpu_preview();
+    cold.open_project(&project).unwrap();
+    assert_eq!(cold.media_footage()[0].footage.path, source);
+}
+
+#[test]
+fn open_project_survives_a_generated_delivery_manifest_collision() {
+    let dir = Edit(scratch::create_dir(
+        std::env::temp_dir(),
+        "manifest and project",
+    ));
+    let project = dir.0.join("final.manifest.json");
+    let output = dir.0.join("final.mp4");
+    let mut app = App::new_cpu_preview();
+    app.save_project_as(&project).unwrap();
+    let original = fs::read(&project).unwrap();
+    let result = app.run_script_text(&format!("media_deliver '{}' 0 1", output.display()));
+    assert!(fs::read(&project).unwrap() == original);
+    let err = result.unwrap_err();
+    assert!(
+        err.contains("project") && err.contains("final.manifest.json"),
+        "{err}"
+    );
+    assert!(!output.exists());
+    assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 1);
+    App::new_cpu_preview().open_project(&project).unwrap();
+}
+
+#[test]
+fn open_project_saved_after_movie_dispatch_keeps_the_new_file_and_save_status() {
+    let dir = Edit(scratch::create_dir(
+        std::env::temp_dir(),
+        "movie then save as",
+    ));
+    let path = dir.0.join("new.mp4");
+    let mut app = App::new_cpu_preview();
+    app.select_studio(StudioId::Media);
+    let job = app.start_mp4_export(&path, 1).unwrap();
+    let info = app.bg_pool.take_job(job).unwrap().wait();
+    assert!(info.succeeded, "{info:?}");
+    app.save_project_as(&path).unwrap();
+    let original = fs::read(&path).unwrap();
+    let status = app.mode_status.clone();
+    app.step_and_render().unwrap();
+    assert!(fs::read(&path).unwrap() == original);
+    assert_eq!(app.mode_status, status);
+    assert_eq!(app.workspace.interactive.media.last_mp4_bytes, 0);
+    assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 1);
+    App::new_cpu_preview().open_project(&path).unwrap();
+}
+
+#[test]
 fn bound_footage_survives_direct_and_confirmed_movie_overwrites() {
     use desktop_studio::path_requests::AuthoringPathKind;
 

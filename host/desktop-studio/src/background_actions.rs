@@ -1643,6 +1643,57 @@ mod tests {
     }
 
     #[test]
+    fn f9_superseded_solve_stays_cancelling_until_the_worker_finishes() {
+        use crate::jobs_panel::{JobPhase, JobStatus};
+        use std::sync::mpsc;
+        use std::time::{Duration, Instant};
+
+        const TIMEOUT: Duration = Duration::from_secs(120);
+        let mut app = DesktopStudioApp::new_cpu_preview();
+        let (entered, held) = mpsc::channel();
+        let (resume, wait) = mpsc::channel();
+        let mut sim = app.workspace.interactive.sim.clone();
+        let old = app
+            .start_action(BackgroundAction::SolveFem, move |step| {
+                step(0.1, "solving")?;
+                let mut doc = LiveDocument::new();
+                let result = solve_beam(&mut sim, &mut doc, false)?;
+                entered.send(()).unwrap();
+                wait.recv_timeout(TIMEOUT).unwrap();
+                step(1.0, "ready")?;
+                Ok(Box::new(move |app: &mut DesktopStudioApp| {
+                    publish_beam(&mut app.workspace.context.doc, &doc, &result.asset_uri)?;
+                    Ok(Publication::Published(beam_status(&sim, &result, false)?))
+                }))
+            })
+            .unwrap();
+        held.recv_timeout(TIMEOUT).unwrap();
+        let new = app.start_fem_solve().unwrap();
+        assert_ne!(old, new);
+        app.jobs_panel.refresh_jobs(&app.bg_pool);
+        let phase = app.jobs_panel.job_phase(old);
+        let row = app.jobs_panel.job(old).unwrap().clone();
+        assert!(!app.bg_pool.job_info(old).unwrap().completed);
+        resume.send(()).unwrap();
+        let until = Instant::now() + TIMEOUT;
+        while [old, new]
+            .iter()
+            .any(|&id| !app.bg_pool.job_info(id).unwrap().completed)
+        {
+            assert!(Instant::now() < until);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        app.drain_completions();
+        app.jobs_panel.refresh_jobs(&app.bg_pool);
+        assert_eq!(app.jobs_panel.job_phase(old), Some(JobPhase::Cancelled));
+        assert_eq!(app.jobs_panel.job_phase(new), Some(JobPhase::Published));
+        assert_eq!(phase, Some(JobPhase::Cancelling));
+        assert_eq!(row.status, JobStatus::Running);
+        assert!(row.cancel_requested);
+        assert!(!row.is_cancellable());
+    }
+
+    #[test]
     fn dropping_project_state_cancels_but_does_not_delete_a_workers_live_folder() {
         use std::sync::mpsc;
         use std::time::Duration;
