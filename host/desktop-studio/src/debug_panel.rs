@@ -125,10 +125,13 @@ impl Selection {
         file.take(MAX_SOURCE + 1)
             .read_to_string(&mut text)
             .map_err(|e| e.to_string())?;
-        if text.lines().count() > 32768
+        if text.lines().count() > DevWorkspaceState::MAX_SOURCE_LINES
             || foundation::sha256::sha256_hex(text.as_bytes()) != source.hash
         {
-            return Err("Source changed or exceeds 32768 lines".into());
+            return Err(format!(
+                "Source changed or exceeds {} lines",
+                DevWorkspaceState::MAX_SOURCE_LINES
+            ));
         }
         Ok((
             Self {
@@ -243,6 +246,21 @@ impl DesktopStudioApp {
 
     pub fn debug_view(&self) -> Option<&DebugView> {
         self.debug.as_ref().map(|p| &p.view)
+    }
+
+    /// The preview only owns the view. Saves, recovery and unsaved-source
+    /// checks all refer to the editor that will return on Leave.
+    pub(crate) fn project_dev_workspace(&self) -> &DevWorkspaceState {
+        self.debug
+            .as_ref()
+            .map_or(&self.workspace.interactive.dev, |panel| &panel.previous)
+    }
+
+    /// Called only after successful project validation. Retire the previous
+    /// editor and its debugger before a later Leave or poll can restore it.
+    pub(crate) fn replace_project_dev_workspace(&mut self, state: DevWorkspaceState) {
+        self.debug = None;
+        self.workspace.interactive.dev = state;
     }
 
     fn leave_debug(&mut self) {

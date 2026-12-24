@@ -8,6 +8,9 @@ use super::{DevDraft, DevDraftSnapshot, DevEdit, DevEditSnapshot, DevWorkspaceSt
 mod text;
 
 impl DevWorkspaceState {
+    /// Physical lines. A final newline also leaves an empty row for the cursor.
+    pub(crate) const MAX_SOURCE_LINES: usize = 32_768;
+
     pub(crate) fn endings(&self) -> &[&'static str] {
         &self.endings
     }
@@ -265,11 +268,10 @@ impl DevWorkspaceState {
             return;
         }
 
-        const MAX_LINES: usize = 32_768;
         match fs::read_to_string(&full_path) {
             Ok(content) => {
                 for (i, raw) in content.split_inclusive('\n').enumerate() {
-                    if i == MAX_LINES {
+                    if i == Self::MAX_SOURCE_LINES {
                         self.refresh_preview();
                         return; // A partial preview never receives a writable source.
                     }
@@ -450,6 +452,7 @@ impl DevWorkspaceState {
 
         replace_dev_file(&target, original, &body)?;
         self.last_output_lines = vec![format!("saved {} bytes", body.len())];
+        self.output_scroll = 0;
         *original = body;
         self.dirty = false;
         self.save_error = None;

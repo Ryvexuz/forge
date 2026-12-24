@@ -46,9 +46,7 @@ impl DesktopStudioApp {
             editors.push("Sim notebook");
         }
         if self
-            .workspace
-            .interactive
-            .dev
+            .project_dev_workspace()
             .require_clean_buffers()
             .is_err()
         {
