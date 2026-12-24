@@ -1613,6 +1613,127 @@ mod tests {
     }
 
     #[test]
+    fn f9_distinguishes_running_cancel_from_a_failed_install_with_recovery_backup() {
+        use crate::jobs_panel::{JobPhase, JobStatus};
+        use crate::modes_ui::{JobsPanelAction, ModeUiAction, render_jobs_panel};
+        use crate::viewport::{StudioFramebuffer, rgb};
+        use std::sync::mpsc;
+        use std::time::{Duration, Instant};
+
+        const TIMEOUT: Duration = Duration::from_secs(120);
+        let first = "assets/level.bslevel";
+        let last = "export_manifest.json";
+        for cancel in [true, false] {
+            let dir = scratch("package-f9-recovery");
+            let out = dir.join("game");
+            fs::create_dir_all(out.join("assets")).unwrap();
+            for name in [first, last] {
+                fs::write(out.join(name), "old").unwrap();
+            }
+            let mut app = DesktopStudioApp::new_cpu_preview();
+            let (entered, held) = mpsc::channel();
+            let (resume, wait) = mpsc::channel();
+            let target = out.clone();
+            let plan = StagingPlan::beside(&out, "package", false).unwrap();
+            let job = app
+                .start_action(BackgroundAction::PackageGame, move |step| {
+                    let folder = plan.create()?;
+                    let new = folder.file(NEW_PACKAGE);
+                    fs::create_dir_all(new.join("assets")).unwrap();
+                    for name in [first, last] {
+                        fs::write(new.join(name), "new").unwrap();
+                    }
+                    let previous = inspect_members(&target)?;
+                    let staged = inspect_members(&new)?;
+                    step(0.9, "checking staged files")?;
+                    entered.send(folder.file("")).unwrap();
+                    wait.recv_timeout(TIMEOUT).unwrap();
+                    step(1.0, "ready")?;
+                    Ok(Box::new(move |app: &mut DesktopStudioApp| {
+                        // The bridge merge is done. The owner has yet to publish
+                        // the files, and cancellation can no longer stop it.
+                        app.jobs_panel.refresh_jobs(&app.bg_pool);
+                        let job = app.jobs_panel.selected_job_id().unwrap();
+                        assert_eq!(app.jobs_panel.job_phase(job), Some(JobPhase::Publishing));
+                        assert_eq!(app.jobs_panel.jobs_summary().cancellable, 0);
+                        assert!(!app.jobs_panel.cancel_selected_in_pool(&app.bg_pool));
+
+                        let mut change = Replacement::begin(&folder, &target, &previous, &staged)?;
+                        change
+                            .backup(first, previous.get(first))?
+                            .install(&staged[first])?;
+                        let member = change.backup(last, previous.get(last))?;
+                        fs::write(target.join(last), "late occupant").unwrap();
+                        let error = member.install(&staged[last]).unwrap_err();
+                        Err(change.rollback_error(error))
+                    }))
+                })
+                .unwrap();
+            let stage = held.recv_timeout(TIMEOUT).unwrap();
+            let backup = stage.join(OLD_PACKAGE).join(last);
+            app.execute_mode_ui_action(ModeUiAction::JobsPanel(JobsPanelAction::Toggle))
+                .unwrap();
+            assert_eq!(app.jobs_panel.selected_job_id(), Some(job));
+            assert_eq!(app.jobs_panel.job_phase(job), Some(JobPhase::Running));
+            if cancel {
+                app.execute_mode_ui_action(ModeUiAction::JobsPanel(JobsPanelAction::Cancel))
+                    .unwrap();
+                assert_eq!(app.jobs_panel.job_phase(job), Some(JobPhase::Cancelling));
+            }
+            resume.send(()).unwrap();
+            let until = Instant::now() + TIMEOUT;
+            while !app.bg_pool.job_info(job).unwrap().completed {
+                assert!(Instant::now() < until);
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            assert_eq!(app.bg_pool.job_info(job).unwrap().succeeded, !cancel);
+            app.jobs_panel.refresh_jobs(&app.bg_pool);
+            if !cancel {
+                assert_eq!(app.jobs_panel.job_phase(job), Some(JobPhase::Ready));
+            }
+            app.step_and_render().unwrap();
+            app.execute_mode_ui_action(ModeUiAction::JobsPanel(JobsPanelAction::Refresh))
+                .unwrap();
+            assert_eq!(fs::read(out.join(first)).unwrap(), b"old");
+            if cancel {
+                assert_eq!(app.jobs_panel.job_phase(job), Some(JobPhase::Cancelled));
+                assert_eq!(fs::read(out.join(last)).unwrap(), b"old");
+                assert!(!stage.exists());
+            } else {
+                assert_eq!(app.jobs_panel.job_phase(job), Some(JobPhase::Failed));
+                let row = app.jobs_panel.selected_job().unwrap();
+                let JobStatus::Failed(reason) = &row.status else {
+                    panic!("{row:?}")
+                };
+                assert!(reason.contains("failed to restore"), "{reason}");
+                assert!(reason.ends_with(&backup.display().to_string()), "{reason}");
+                assert_eq!(&row.stage, reason);
+                assert_eq!(fs::read(out.join(last)).unwrap(), b"late occupant");
+                assert_eq!(fs::read(&backup).unwrap(), b"old");
+                // The recovery location remains visible even when a refresh
+                // replaces the transient status line.
+                let mut fb = StudioFramebuffer::new(1280, 720);
+                render_jobs_panel(&mut fb, &app.jobs_panel, app.active_studio, None, "");
+                let mut expected = StudioFramebuffer::new(1280, 720);
+                expected.fill_rect(324, 598, 632, 14, rgb(25, 34, 49));
+                let suffix: String = reason
+                    .chars()
+                    .skip(reason.chars().count().saturating_sub(85))
+                    .collect();
+                expected.draw_text(324, 598, 1, &format!("...{suffix}"), rgb(255, 135, 114));
+                for y in 598..612 {
+                    let start = y * 1280 + 324;
+                    assert!(
+                        fb.pixels()[start..start + 632] == expected.pixels()[start..start + 632],
+                        "missing recovery path on F9 line {y}"
+                    );
+                }
+            }
+            fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
     fn blocked_restore_preserves_the_backup_and_restores_other_files_even_on_unwind() {
         let first = "assets/level.bslevel";
         let last = "export_manifest.json";

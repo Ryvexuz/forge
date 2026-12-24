@@ -37,7 +37,7 @@ use live_link::{LiveDocument, import_glb_mesh_bytes};
 
 use crate::bridge_jobs::{BridgeJob, BridgeJobContext, BridgeJobError};
 use crate::capability_pipeline::{self, FemPipelineResult};
-use crate::jobs_panel::JobStatus;
+use crate::jobs_panel::PublicationOutcome;
 use crate::modes_ui::resolve_scratch_file;
 use crate::studio_shell::StudioMode;
 use crate::studio_shell::interactive::SimStudioState;
@@ -881,6 +881,8 @@ impl DesktopStudioApp {
     /// setting carries over when another project is opened.
     pub fn set_background_ui_actions(&mut self, on: bool) {
         self.background_actions.background_buttons = on;
+        self.jobs_panel
+            .set_background(on, self.background_actions.background_imports);
     }
 
     #[must_use]
@@ -1055,7 +1057,7 @@ impl DesktopStudioApp {
             previous.job.cancel_in_pool(&self.bg_pool);
             self.jobs_panel.finish_publication(
                 previous.job.job_id(),
-                JobStatus::Cancelled,
+                PublicationOutcome::Cancelled,
                 &self.bg_pool,
             );
         }
@@ -1115,25 +1117,25 @@ impl DesktopStudioApp {
                 if report {
                     self.mode_status = format!("Cancelled {}", action.label());
                 }
-                JobStatus::Cancelled
+                PublicationOutcome::Cancelled
             }
             Some(Ok(Publication::Published(status))) => {
                 if report {
                     self.mode_status = status;
                 }
-                JobStatus::Completed
+                PublicationOutcome::Published
             }
             Some(Ok(Publication::Discarded(status))) => {
                 if report {
                     self.mode_status.clone_from(&status);
                 }
-                JobStatus::Failed(status)
+                PublicationOutcome::Discarded(status)
             }
             Some(Err(message)) => {
                 if report {
                     self.show_ui_error(&format!("{} failed", action.label()), &message);
                 }
-                JobStatus::Failed(message)
+                PublicationOutcome::Failed(message)
             }
         };
         self.jobs_panel
@@ -1152,6 +1154,12 @@ impl DesktopStudioApp {
     /// setting carries over when another project is opened.
     pub fn set_background_mesh_imports(&mut self, on: bool) {
         self.background_actions.background_imports = on;
+        self.jobs_panel
+            .set_background(self.background_actions.background_buttons, on);
+    }
+
+    pub(crate) fn background_mesh_imports(&self) -> bool {
+        self.background_actions.background_imports
     }
 
     /// The job number of the import that has not been installed yet.
@@ -1199,7 +1207,7 @@ impl DesktopStudioApp {
             previous.job.cancel_in_pool(&self.bg_pool);
             self.jobs_panel.finish_publication(
                 previous.job.job_id(),
-                JobStatus::Cancelled,
+                PublicationOutcome::Cancelled,
                 &self.bg_pool,
             );
         }
@@ -1289,44 +1297,43 @@ impl DesktopStudioApp {
             Err(BridgeJobError::Cancelled)
         } else {
             // Import has no asset records, so there is nothing to merge.
-            job.wait_and_commit(&mut AssetDb::new()).and_then(|done| {
-                if selection != Some(MeshSelection::capture(self)) {
-                    return Err(BridgeJobError::Bridge("scene selection changed".into()));
-                }
-                if !source.unchanged(&path) {
-                    return Err(BridgeJobError::Bridge(format!(
-                        "import source changed: {}",
-                        path.display()
-                    )));
-                }
-                Ok(done.output)
-            })
+            job.wait_and_commit(&mut AssetDb::new())
         };
         let outcome = match result {
-            Ok(mut mesh) => {
+            Ok(_) if selection != Some(MeshSelection::capture(self)) => {
+                PublicationOutcome::Discarded("scene selection changed".into())
+            }
+            Ok(_) if !source.unchanged(&path) => {
+                PublicationOutcome::Discarded(format!("import source changed: {}", path.display()))
+            }
+            Ok(done) => {
+                let mut mesh = done.output;
                 if !report && !self.showing_plain_project_save() {
                     mesh.status.clone_from(&self.mode_status);
                 }
                 self.install_mesh(mesh);
-                JobStatus::Completed
+                PublicationOutcome::Published
             }
             Err(BridgeJobError::Cancelled) => {
                 if report {
                     self.mode_status = format!("Cancelled import of {file_name}");
                 }
-                JobStatus::Cancelled
+                PublicationOutcome::Cancelled
             }
             Err(error) => {
                 let message = match error {
                     BridgeJobError::Bridge(message) => message,
                     other => other.to_string(),
                 };
-                if report {
-                    self.show_ui_error(&format!("Import of {file_name} failed"), &message);
-                }
-                JobStatus::Failed(message)
+                PublicationOutcome::Failed(message)
             }
         };
+        if report
+            && let PublicationOutcome::Failed(message) | PublicationOutcome::Discarded(message) =
+                &outcome
+        {
+            self.show_ui_error(&format!("Import of {file_name} failed"), message);
+        }
         self.jobs_panel
             .finish_publication(job_id, outcome, &self.bg_pool);
     }

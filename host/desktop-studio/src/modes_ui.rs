@@ -1638,6 +1638,9 @@ pub fn hit_test_jobs_panel(
         (JOBS_CLOSE_BTN, JobsPanelAction::Toggle),
     ];
     if let Some((_, action)) = buttons.iter().find(|(rect, _)| rect.contains(x, y)) {
+        if *action == JobsPanelAction::Cancel && !panel.can_cancel_selected() {
+            return None;
+        }
         return Some(ModeUiAction::JobsPanel(*action));
     }
     if RUN_ON_DOCUMENT_BTN.contains(x, y) {

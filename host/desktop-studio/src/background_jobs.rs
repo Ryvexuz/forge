@@ -62,6 +62,13 @@ pub enum BackgroundJobPhase {
     Finished(BackgroundJobOutcome),
 }
 
+/// A coherent progress and phase sample for Studio's jobs panel.
+pub(crate) struct JobSnapshot {
+    pub(crate) info: BackgroundJobInfo,
+    pub(crate) phase: BackgroundJobPhase,
+    pub(crate) cancellation_requested: bool,
+}
+
 /// Read-only worker status retained across pruning, detachment and pool drop.
 /// The observer holds neither the closure nor a reference to the pool.
 #[derive(Clone)]
@@ -70,6 +77,10 @@ pub struct BackgroundJobObserver {
 }
 
 impl BackgroundJobObserver {
+    pub(crate) fn snapshot(&self) -> JobSnapshot {
+        self.shared.snapshot()
+    }
+
     #[must_use]
     pub fn job_id(&self) -> u64 {
         self.shared.id
@@ -142,6 +153,19 @@ impl JobShared {
 
     fn info(&self) -> BackgroundJobInfo {
         let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        self.info_from(&st)
+    }
+
+    fn snapshot(&self) -> JobSnapshot {
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        JobSnapshot {
+            info: self.info_from(&st),
+            phase: st.phase,
+            cancellation_requested: self.cancel_flag.load(Ordering::SeqCst),
+        }
+    }
+
+    fn info_from(&self, st: &JobProgressState) -> BackgroundJobInfo {
         BackgroundJobInfo {
             job_id: self.id,
             label: self.label.clone(),
@@ -164,14 +188,7 @@ impl JobShared {
         while !st.completed() {
             st = self.done_cv.wait(st).unwrap_or_else(|e| e.into_inner());
         }
-        BackgroundJobInfo {
-            job_id: self.id,
-            label: self.label.clone(),
-            progress: st.progress,
-            completed: st.completed(),
-            succeeded: st.succeeded(),
-            summary: st.summary.clone(),
-        }
+        self.info_from(&st)
     }
 
     fn mark_finished(&self, result: BackgroundJobOutcome, summary: String) {
@@ -741,6 +758,15 @@ impl BackgroundComputePool {
     pub fn snapshot(&self) -> Vec<BackgroundJobInfo> {
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner.jobs.iter().map(|e| e.shared.info()).collect()
+    }
+
+    pub(crate) fn snapshot_with_phases(&self) -> Vec<JobSnapshot> {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner
+            .jobs
+            .iter()
+            .map(|entry| entry.shared.snapshot())
+            .collect()
     }
 
     /// Removes all finished job records from pool history while preserving all running

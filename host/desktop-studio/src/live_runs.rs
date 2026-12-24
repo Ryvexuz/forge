@@ -27,7 +27,7 @@ use crate::geo_real_import::{
     self, GEO_IMPORTED_TERRAIN_DOC_KEY, LAST_IMPORTED_TERRAIN_GRID_URI, LAST_IMPORTED_TERRAIN_URI,
 };
 use crate::iw6_script::clean;
-use crate::jobs_panel::JobStatus;
+use crate::jobs_panel::PublicationOutcome;
 pub use crate::live_adapters::sim_case;
 use crate::live_script::{BridgeCall, Destination, LIVE_VERBS, LiveOutput, LiveRun, StagedOutput};
 use crate::project_docs::artifact_index::ArtifactIndex;
@@ -35,6 +35,19 @@ use crate::studio_shell::StudioId;
 use crate::{DesktopStudioApp, SessionIdentity, project_docs};
 use asset_db::AssetRecord;
 use foundation::sha256::sha256;
+
+/// The script reports the same diagnostic in either case. F9 also distinguishes
+/// a stale result from a failure to compute or install a current result.
+enum LiveFailure {
+    Failed(String),
+    Discarded(String),
+}
+
+impl From<String> for LiveFailure {
+    fn from(message: String) -> Self {
+        Self::Failed(message)
+    }
+}
 
 type Completion = Box<dyn FnOnce(&mut DesktopStudioApp) + Send>;
 
@@ -422,7 +435,9 @@ impl DesktopStudioApp {
         if self.live_runs.background {
             Ok(self.track_live(run))
         } else {
-            self.publish_live(run)
+            self.publish_live(run).map_err(|error| match error {
+                LiveFailure::Failed(message) | LiveFailure::Discarded(message) => message,
+            })
         }
     }
 
@@ -500,20 +515,22 @@ impl DesktopStudioApp {
         let cancelled = run.job.is_cancelled();
         let current = run.session == self.session_identity;
         let status = match self.publish_live(run) {
-            Ok(_) => JobStatus::Completed,
+            Ok(_) => PublicationOutcome::Published,
             Err(_) if cancelled => {
                 if current {
                     self.mode_status = format!("Cancelled live run {title}");
                 }
-                JobStatus::Cancelled
+                PublicationOutcome::Cancelled
             }
-            Err(message) => {
-                if current {
-                    self.show_ui_error(&format!("Live run {title} failed"), &message);
-                }
-                JobStatus::Failed(message)
-            }
+            Err(LiveFailure::Discarded(message)) => PublicationOutcome::Discarded(message),
+            Err(LiveFailure::Failed(message)) => PublicationOutcome::Failed(message),
         };
+        if current
+            && let PublicationOutcome::Failed(message) | PublicationOutcome::Discarded(message) =
+                &status
+        {
+            self.show_ui_error(&format!("Live run {title} failed"), message);
+        }
         self.jobs_panel
             .finish_publication(job_id, status, &self.bg_pool);
         if self.jobs_panel.is_open()
@@ -525,11 +542,13 @@ impl DesktopStudioApp {
     }
 
     /// Waits for `run` and publishes its result into the open project.
-    fn publish_live(&mut self, run: ActiveRun) -> Result<String, String> {
+    fn publish_live(&mut self, run: ActiveRun) -> Result<String, LiveFailure> {
         if self.session_identity != run.session
             || self.project_path().as_ref() != Some(&run.project)
         {
-            return Err("another project is open now, so its result was discarded".into());
+            return Err(LiveFailure::Discarded(
+                "another project is open now, so its result was discarded".into(),
+            ));
         }
         let mut db = self.workspace.context.doc.db.clone();
         let FinishedRun {
@@ -542,13 +561,19 @@ impl DesktopStudioApp {
             .map_err(|e| e.to_string())?
             .output;
 
-        if !(run.source)(self)
-            .map_err(|err| format!("source check failed, so the result was discarded: {err}"))?
-        {
-            return Err("the live source changed, so its result was discarded".into());
+        if !(run.source)(self).map_err(|err| {
+            LiveFailure::Discarded(format!(
+                "source check failed, so the result was discarded: {err}"
+            ))
+        })? {
+            return Err(LiveFailure::Discarded(
+                "the live source changed, so its result was discarded".into(),
+            ));
         }
         let mut index = self.artifact_index()?;
-        output.check_destination(&run.index, &index)?;
+        output
+            .check_destination(&run.index, &index)
+            .map_err(LiveFailure::Discarded)?;
         let old_count = index.len();
         let prev_geo_doc = if run.area == "geo" {
             let prev = self.project_doc(GEO_IMPORTED_TERRAIN_DOC_KEY);
@@ -581,7 +606,7 @@ impl DesktopStudioApp {
                         }
                     }
                 }
-                return Err(output.rollback_error(err));
+                return Err(LiveFailure::Failed(output.rollback_error(err)));
             }
         };
         let cleanup = output.keep();
