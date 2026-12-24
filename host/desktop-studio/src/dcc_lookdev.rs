@@ -1700,6 +1700,12 @@ fn stitch_rendered_frames_to_sheet(
     for (idx, frame) in frames.iter().enumerate() {
         let raw =
             read_regular_file_capped(&frame.path, MAX_LOOKDEV_PNG_BYTES, "turnaround frame PNG")?;
+        if sha256_hex(&raw) != frame.verification.png_sha256 {
+            return Err(format!(
+                "turnaround frame {} changed before stitching",
+                frame.path.display()
+            ));
+        }
         let img = decode_png(&raw, &DecodeLimits::standard_4k()).map_err(|e| {
             format!(
                 "failed to decode rendered frame {} for sheet stitching: {e}",
@@ -1739,6 +1745,9 @@ fn stitch_rendered_frames_to_sheet(
     let encoded = encode_png(&sheet_img)
         .map_err(|e| format!("failed to encode stitched turnaround sheet PNG: {e}"))?;
     write_safe_file_checked(sheet_path, &encoded, "turnaround sheet", || {
+        for frame in frames {
+            reject_source_alias(&frame.path, sheet_path)?;
+        }
         origin.before_publish(sheet_path)
     })?;
     let verification = verify_rendered_png(sheet_path)?;
@@ -2266,6 +2275,51 @@ mod tests {
         assert_eq!(fs::read(second).unwrap(), b"prior frame");
         assert_eq!(fs::read_dir(&out).unwrap().count(), 2);
         assert!(app.workspace.interactive.dcc.last_lookdev_png.is_none());
+    }
+
+    #[test]
+    fn stage_publication_cannot_stitch_a_substituted_earlier_frame() {
+        let dir = TestDir::new("sheet_source_revision");
+        let source = tracked_usd(dir.path());
+        let mut app = crate::DesktopStudioApp::new_cpu_preview();
+        app.dcc_stage_inspect_usd(
+            &source,
+            Some(crate::dcc_stage::UsdBackendKind::PureRust),
+            None,
+        )
+        .unwrap();
+        let out = dir.path().join("frames");
+        fs::create_dir(&out).unwrap();
+        let sheet = out.join("turnaround_sheet.png");
+        fs::write(&sheet, b"prior sheet").unwrap();
+        let first = out.join("frame_000.png");
+        STAGED_PNG_PROBE.set(Some(Box::new(move |_| {
+            STAGED_PNG_PROBE.set(Some(Box::new(move |second| {
+                let a = verify_rendered_png(&first).unwrap();
+                let b = verify_rendered_png(second).unwrap();
+                assert_ne!(a.pixel_sha256, b.pixel_sha256);
+                fs::copy(second, first).unwrap();
+            })));
+        })));
+        let mut config = LookdevTurnaroundConfig::single_angle(64, 64, 0.0);
+        config.turntable_angles_deg.push(55.0);
+        config.emit_stitched_sheet = true;
+        let result = app.dcc_stage_render_turnaround(&out, Some(&config));
+        assert!(
+            STAGED_PNG_PROBE.take().is_none(),
+            "no second frame: {result:?}"
+        );
+        let error = result.unwrap_err();
+        assert!(
+            error.contains("changed") && error.contains("frame_000.png"),
+            "{error}"
+        );
+        assert_eq!(fs::read(sheet).unwrap(), b"prior sheet");
+        assert_eq!(
+            fs::read(out.join("frame_000.png")).unwrap(),
+            fs::read(out.join("frame_001.png")).unwrap()
+        );
+        assert_eq!(fs::read_dir(out).unwrap().count(), 3);
     }
 
     /// Builds a clean closed box mesh (12 triangles) for deterministic geometry tests.
