@@ -282,7 +282,7 @@ impl HeadlessGame {
             for x in t.rotation.to_xyzw() {
                 hash.update(&x.to_bits().to_le_bytes());
             }
-            ScriptValue::Map(thing.properties.clone()).hash(&mut hash);
+            ScriptValue::Map(thing.properties.clone()).add_to_hash(&mut hash);
         }
         hash.finish()
     }

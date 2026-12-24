@@ -268,8 +268,8 @@ impl World {
                 }
             }
             for (key, value) in &entity.properties {
-                ScriptValue::Text(key.clone()).hash(hash);
-                value.hash(hash);
+                ScriptValue::Text(key.clone()).add_to_hash(hash);
+                value.add_to_hash(hash);
             }
         }
     }
