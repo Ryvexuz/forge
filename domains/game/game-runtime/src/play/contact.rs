@@ -14,6 +14,7 @@ impl PlayableGame {
         let horizontal = sun[0].hypot(sun[2]);
         let axis = [-sun[0] / horizontal, -sun[2] / horizontal];
         let shear = horizontal / sun[1];
+        let mut casters = Vec::new();
         let mut shade = |pos: [f32; 3], height: f32, radius: f32, strength: f32| {
             let [x, y, z] = pos;
             let ground = self.terrain_height_at(x, z);
@@ -28,51 +29,18 @@ impl PlayableGame {
             let Some([x0, y0, x1, y1]) = bounds(cam, w, h, center, reach, width) else {
                 return;
             };
-            for py in y0..y1 {
-                let v = (cam.cy - (py as f32 + 0.5)) / cam.proj_scale;
-                for px in x0..x1 {
-                    let idx = py * w + px;
-                    let inv = self.depth_buf[idx];
-                    if inv <= 0. {
-                        continue;
-                    }
-                    let u = (px as f32 + 0.5 - cam.cx) / cam.proj_scale;
-                    let world = |k: usize| {
-                        cam.eye[k] + (cam.forward[k] + cam.right[k] * u + cam.up[k] * v) / inv
-                    };
-                    let dy = world(1) - ground;
-                    if dy.abs() >= width {
-                        continue;
-                    }
-                    let dx = world(0) - x;
-                    let dz = world(2) - z;
-                    let along = (dx * axis[0] + dz * axis[1] - offset + dy * shear) / half_length;
-                    let across = (dx * axis[1] - dz * axis[0]) / width;
-                    let distance = along * along + across * across;
-                    if distance >= 1. {
-                        continue;
-                    }
-                    // Reject nearer trunks, overhangs and other non-ground
-                    // geometry. Allow small differences from DAG quantization.
-                    let surface = sample_heights_at(&self.terrain_heights, x + dx, z + dz);
-                    if (ground + dy - surface).abs() > 0.045 {
-                        continue;
-                    }
-                    let penumbra = (1. - distance).clamp(0., 1.);
-                    let cast =
-                        penumbra * penumbra * (3. - 2. * penumbra) * strength / (1. + 0.38 * lift);
-                    let contact =
-                        (1. - (dx * dx + dz * dz + lift * lift) / (radius * radius)).max(0.);
-                    let fade = 1. - (dy / width).powi(2);
-                    let shade = (cast + (1. - cast) * 0.55 * contact * contact) * fade;
-                    // Direct sun is occluded, cool sky fill remains.
-                    for (value, weight) in
-                        buf[idx * 4..idx * 4 + 3].iter_mut().zip([0.64, 0.93, 1.0])
-                    {
-                        *value = (*value as f32 * (1. - shade * weight) + 0.5) as u8;
-                    }
-                }
-            }
+            casters.push((
+                [x0, y0, x1, y1],
+                x,
+                z,
+                ground,
+                lift,
+                width,
+                half_length,
+                offset,
+                radius,
+                strength,
+            ));
         };
         shade(self.player_pos, PLAYER_HEIGHT, 0.56, 0.65);
         for prop in &self.props {
@@ -94,6 +62,85 @@ impl PlayableGame {
                 );
             }
         }
+        let depth = &self.depth_buf;
+        let terrain = &self.terrain_heights;
+        let render = |first: usize, buf: &mut [u8]| {
+            let end = first + buf.len() / (4 * w);
+            for &(
+                [x0, y0, x1, y1],
+                x,
+                z,
+                ground,
+                lift,
+                width,
+                half_length,
+                offset,
+                radius,
+                strength,
+            ) in &casters
+            {
+                for py in y0.max(first)..y1.min(end) {
+                    let v = (cam.cy - (py as f32 + 0.5)) / cam.proj_scale;
+                    for px in x0..x1 {
+                        let idx = py * w + px;
+                        let inv = depth[idx];
+                        if inv <= 0. {
+                            continue;
+                        }
+                        let u = (px as f32 + 0.5 - cam.cx) / cam.proj_scale;
+                        let world = |k: usize| {
+                            cam.eye[k] + (cam.forward[k] + cam.right[k] * u + cam.up[k] * v) / inv
+                        };
+                        let dy = world(1) - ground;
+                        if dy.abs() >= width {
+                            continue;
+                        }
+                        let dx = world(0) - x;
+                        let dz = world(2) - z;
+                        let along =
+                            (dx * axis[0] + dz * axis[1] - offset + dy * shear) / half_length;
+                        let across = (dx * axis[1] - dz * axis[0]) / width;
+                        let distance = along * along + across * across;
+                        if distance >= 1. {
+                            continue;
+                        }
+                        // Reject nearer trunks, overhangs and other non-ground
+                        // geometry. Allow small differences from DAG quantization.
+                        let surface = sample_heights_at(terrain, x + dx, z + dz);
+                        if (ground + dy - surface).abs() > 0.045 {
+                            continue;
+                        }
+                        let penumbra = (1. - distance).clamp(0., 1.);
+                        let cast = penumbra * penumbra * (3. - 2. * penumbra) * strength
+                            / (1. + 0.38 * lift);
+                        let contact =
+                            (1. - (dx * dx + dz * dz + lift * lift) / (radius * radius)).max(0.);
+                        let fade = 1. - (dy / width).powi(2);
+                        let shade = (cast + (1. - cast) * 0.55 * contact * contact) * fade;
+                        // Direct sun is occluded, cool sky fill remains.
+                        for (value, weight) in buf[(idx - first * w) * 4..][..3]
+                            .iter_mut()
+                            .zip([0.64, 0.93, 1.0])
+                        {
+                            *value = (*value as f32 * (1. - shade * weight) + 0.5) as u8;
+                        }
+                    }
+                }
+            }
+        };
+        let rows = h.div_ceil(super::raster::workers(w, h));
+        let mut bands = buf[..4 * w * h].chunks_mut(4 * w * rows);
+        let top = bands.next().unwrap();
+        if rows == h {
+            render(0, top);
+            return;
+        }
+        std::thread::scope(|scope| {
+            for (i, band) in bands.enumerate() {
+                scope.spawn(move || render((i + 1) * rows, band));
+            }
+            render(0, top);
+        });
     }
 }
 

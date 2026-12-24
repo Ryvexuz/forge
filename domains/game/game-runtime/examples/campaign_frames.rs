@@ -33,7 +33,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             samples.push(start.elapsed().as_secs_f64() * 1000.0);
             if matches!(frame, 0 | 30 | 59) {
                 let mut rgba = pixels.clone();
-                for pixel in rgba.chunks_exact_mut(4) {
+                for pixel in rgba.as_chunks_mut::<4>().0 {
                     pixel.swap(0, 2);
                 }
                 let png = export_rgba_png_bytes(w as u32, h as u32, &rgba)?;

@@ -9,14 +9,17 @@ pub(super) fn draw_scene(
     w: usize,
     h: usize,
 ) {
-    let workers = if w * h < 320 * 360 {
+    draw_rows(triangles, buf, depth, w, h, workers(w, h));
+}
+
+pub(super) fn workers(w: usize, h: usize) -> usize {
+    if w * h < 320 * 360 {
         1
     } else {
         std::thread::available_parallelism()
             .map_or(1, usize::from)
             .min((w * h).div_ceil(256 * 1024))
-    };
-    draw_rows(triangles, buf, depth, w, h, workers);
+    }
 }
 
 fn draw_rows(
