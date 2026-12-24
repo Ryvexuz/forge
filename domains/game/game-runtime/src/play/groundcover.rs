@@ -1,6 +1,6 @@
 //! Low vegetation and scree in the near field. Seed each patch in world
 //! space so turning the camera or revisiting a stage cannot reshuffle it.
-use super::{CamBasis, LevelBiome, PlayableGame, Projected, WORLD_HALF, project_triangle};
+use super::{CamBasis, LevelBiome, PlayableGame, Projected, project_triangle};
 use foundation::rng::SplitMix64;
 
 pub(super) fn scatter(game: &PlayableGame, cam: &CamBasis, out: &mut Vec<Projected>) {
@@ -15,10 +15,13 @@ pub(super) fn scatter(game: &PlayableGame, cam: &CamBasis, out: &mut Vec<Project
         LevelBiome::Alpine => 0.085,
         LevelBiome::Volcanic => 0.19,
     };
-    let extent = WORLD_HALF as i32;
-    let range = |p: f32| (p.floor() as i32 - 22).max(-extent)..(p.floor() as i32 + 23).min(extent);
-    for iz in range(cam.eye[2]) {
-        for ix in range(cam.eye[0]) {
+    let (world_x, world_z) = game.terrain_world_extent();
+    let ext_x = (world_x * 0.5) as i32;
+    let ext_z = (world_z * 0.5) as i32;
+    let range =
+        |p: f32, ext: i32| (p.floor() as i32 - 22).max(-ext)..(p.floor() as i32 + 23).min(ext);
+    for iz in range(cam.eye[2], ext_z) {
+        for ix in range(cam.eye[0], ext_x) {
             let key = ((iz as u32 as u64) << 32) | ix as u32 as u64;
             let mut rng = SplitMix64::new(theme.canopy_seed ^ key);
             if rng.range_f64(0., 1.) > density {

@@ -76,6 +76,7 @@ impl DesktopStudioApp {
             || self.loaded_heightfield != level.heightfield
             || self.level_name() != level.name
             || self.level_dimensions() != (level.terrain_world_size, level.terrain_height_scale)
+            || self.level_world_size_z() != level.terrain_world_size_z
             || self.level_spawn() != level.player_spawn
             // Without an authored level, the biome is a project setting only.
             || (self.active_biome != level.biome && (saved.destination.is_some() || self.has_level()))

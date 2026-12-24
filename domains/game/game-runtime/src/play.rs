@@ -17,7 +17,7 @@ use live_link::level::{LevelBiome, LevelEntity, LevelEntityKind, PlayableLevel, 
 use crate::audio_fx::{GameAudioEngine, GameAudioKind};
 use crate::physics::{
     BodyDrive, BodyId, KinematicFallback, PhysicsSettings, PhysicsWorld, RapierPhysicsWorld,
-    TerrainField, sample_terrain_height,
+    TerrainField, sample_terrain_height, sample_terrain_height_rect,
 };
 use crate::GameRuntime;
 use crate::NavGrid;
@@ -312,6 +312,8 @@ pub struct PlayableGame {
     pub cut_config: CutConfig,
     pub last_cut: CutSelection,
     terrain_heights: Vec<f32>,
+    terrain_world_size_x: f32,
+    terrain_world_size_z: f32,
 
     pub player_entity_id: u64,
     pub player_pos: [f32; 3],
@@ -404,13 +406,27 @@ impl PlayableGame {
         self.player_body
     }
 
+    /// Horizontal terrain span `(world_size_x, world_size_z)` in metres.
+    pub fn terrain_world_extent(&self) -> (f32, f32) {
+        (self.terrain_world_size_x, self.terrain_world_size_z)
+    }
+
     /// A copy of the current level's ground heightfield.
     pub fn terrain_field(&self) -> TerrainField {
-        TerrainField::new(
-            TERRAIN_GRID_N,
-            TERRAIN_WORLD_SIZE,
-            self.terrain_heights.clone(),
-        )
+        if self.terrain_world_size_x == self.terrain_world_size_z {
+            TerrainField::new(
+                TERRAIN_GRID_N,
+                self.terrain_world_size_x,
+                self.terrain_heights.clone(),
+            )
+        } else {
+            TerrainField::new_rect(
+                TERRAIN_GRID_N,
+                self.terrain_world_size_x,
+                self.terrain_world_size_z,
+                self.terrain_heights.clone(),
+            )
+        }
         .expect("level terrain is a finite 64x64 grid")
     }
 
@@ -440,7 +456,11 @@ impl PlayableGame {
     pub fn validate_habit(level: &PlayableLevel) -> Result<(), String> {
         use LevelEntityKind::*;
         level.validate().map_err(|e| e.to_string())?;
-        if level.terrain_world_size != TERRAIN_WORLD_SIZE || level.terrain_height_scale != TERRAIN_HEIGHT_SCALE
+        if level.terrain_world_size != TERRAIN_WORLD_SIZE
+            || level
+                .terrain_world_size_z
+                .is_some_and(|size_z| size_z != TERRAIN_WORLD_SIZE)
+            || level.terrain_height_scale != TERRAIN_HEIGHT_SCALE
             || level.heightfield.is_some()
             || level.entities.len() > 256 || level.sculpt_stamps.len() > 256
         {
@@ -506,7 +526,8 @@ impl PlayableGame {
             Some(level) => BiomeTheme::from_level(level),
             None => BiomeTheme::default(),
         };
-        let (dag, gi_grid, terrain_heights) = build_level_scene(level, &biome_theme, habit);
+        let (dag, gi_grid, terrain_heights, terrain_world_size_x, terrain_world_size_z) =
+            build_level_scene(level, &biome_theme, habit);
 
         let cut_config = CutConfig {
             target_err_px: 1.5,
@@ -548,6 +569,8 @@ impl PlayableGame {
             cut_config,
             last_cut: CutSelection::default(),
             terrain_heights,
+            terrain_world_size_x,
+            terrain_world_size_z,
             player_entity_id: 0,
             player_pos: [0.0; 3],
             player_vel: [0.0; 3],
@@ -636,10 +659,13 @@ impl PlayableGame {
     pub fn reload_level(&mut self, level: &PlayableLevel) {
         self.biome_theme = BiomeTheme::from_level(level);
         self.habit = false;
-        let (dag, gi_grid, terrain_heights) = build_level_scene(Some(level), &self.biome_theme, false);
+        let (dag, gi_grid, terrain_heights, terrain_world_size_x, terrain_world_size_z) =
+            build_level_scene(Some(level), &self.biome_theme, false);
         self.dag = dag;
         self.gi_grid = gi_grid;
         self.terrain_heights = terrain_heights;
+        self.terrain_world_size_x = terrain_world_size_x;
+        self.terrain_world_size_z = terrain_world_size_z;
         self.authored_level = Some(level.clone());
         self.reset();
         self.hot_reload_toast = Some(format!("RELOADED: {}", level.name.to_ascii_uppercase()));
@@ -677,9 +703,15 @@ impl PlayableGame {
             (vec![(21, 20), (26, 22), (24, 26), (19, 24)], 6.5),
         ];
 
+        let clamp_edge = |val: f32, size: f32| {
+            let half = size * 0.5;
+            let lo = -half + 2.0;
+            let hi = half - 2.0;
+            if lo <= hi { val.clamp(lo, hi) } else { 0.0 }
+        };
         let (spawn_xz, crystal_xz, drone_specs, prop_specs) = if let Some(ref lvl) = self.authored_level {
-            let sx = lvl.player_spawn[0].clamp(-WORLD_HALF + 2.0, WORLD_HALF - 2.0);
-            let sz = lvl.player_spawn[2].clamp(-WORLD_HALF + 2.0, WORLD_HALF - 2.0);
+            let sx = clamp_edge(lvl.player_spawn[0], self.terrain_world_size_x);
+            let sz = clamp_edge(lvl.player_spawn[2], self.terrain_world_size_z);
             let mut crystals: Vec<[f32; 2]> = lvl
                 .entities
                 .iter()
@@ -911,9 +943,15 @@ impl PlayableGame {
         self.drones.iter().filter(|d| d.dist_moved > 0.25).count()
     }
 
-    /// Exact barycentric heightfield lookup matching `SourceMesh::terrain_grid(64, 64, 96.0, 10.0)`.
+    /// Exact barycentric heightfield lookup matching the active terrain grid.
     pub fn terrain_height_at(&self, x: f32, z: f32) -> f32 {
-        sample_heights_at(&self.terrain_heights, x, z)
+        sample_heights_at_extent(
+            &self.terrain_heights,
+            self.terrain_world_size_x,
+            self.terrain_world_size_z,
+            x,
+            z,
+        )
     }
 
     pub fn terrain_normal_at(&self, x: f32, z: f32) -> [f32; 3] {
@@ -1139,10 +1177,16 @@ impl PlayableGame {
                     } else {
                         (1.0, 0.0)
                     };
-                    self.player_pos[0] = (prop.pos[0] + nx * min_dist)
-                        .clamp(-WORLD_HALF + 2.0, WORLD_HALF - 2.0);
-                    self.player_pos[2] = (prop.pos[2] + nz * min_dist)
-                        .clamp(-WORLD_HALF + 2.0, WORLD_HALF - 2.0);
+                    let clamp_axis = |v: f32, size: f32| {
+                        let half = size * 0.5;
+                        let lo = -half + 2.0;
+                        let hi = half - 2.0;
+                        if lo <= hi { v.clamp(lo, hi) } else { 0.0 }
+                    };
+                    self.player_pos[0] =
+                        clamp_axis(prop.pos[0] + nx * min_dist, self.terrain_world_size_x);
+                    self.player_pos[2] =
+                        clamp_axis(prop.pos[2] + nz * min_dist, self.terrain_world_size_z);
                     let v_dot = self.player_vel[0] * nx + self.player_vel[2] * nz;
                     if v_dot < 0.0 {
                         self.player_vel[0] -= v_dot * nx;
@@ -2238,15 +2282,34 @@ fn prop_dimensions(kind: BiomePropKind) -> (f32, f32) {
     }
 }
 
-fn sample_heights_at(heights: &[f32], x: f32, z: f32) -> f32 {
-    sample_terrain_height(heights, TERRAIN_GRID_N, TERRAIN_WORLD_SIZE, x, z)
+fn sample_heights_at_extent(
+    heights: &[f32],
+    world_size_x: f32,
+    world_size_z: f32,
+    x: f32,
+    z: f32,
+) -> f32 {
+    if world_size_x == world_size_z {
+        sample_terrain_height(heights, TERRAIN_GRID_N, world_size_x, x, z)
+    } else {
+        sample_terrain_height_rect(heights, TERRAIN_GRID_N, world_size_x, world_size_z, x, z)
+    }
 }
 
 fn build_level_scene(
     level: Option<&PlayableLevel>,
     theme: &BiomeTheme,
     habit: bool,
-) -> (ClusterDag, VoxelGiGrid, Vec<f32>) {
+) -> (ClusterDag, VoxelGiGrid, Vec<f32>, f32, f32) {
+    let (world_size_x, world_size_z) = if habit {
+        (TERRAIN_WORLD_SIZE, TERRAIN_WORLD_SIZE)
+    } else if let Some(lvl) = level
+        && let Some(size_z) = lvl.terrain_world_size_z
+    {
+        (lvl.terrain_world_size, size_z)
+    } else {
+        (TERRAIN_WORLD_SIZE, TERRAIN_WORLD_SIZE)
+    };
     let mut terrain = if habit {
         let n = TERRAIN_GRID_N + 1;
         SourceMesh::from_heightfield(n, n, &vec![0.0; n * n], TERRAIN_WORLD_SIZE, TERRAIN_HEIGHT_SCALE)
@@ -2264,11 +2327,12 @@ fn build_level_scene(
                 sampled.push(hf.sample_bilinear(nx, nz));
             }
         }
-        SourceMesh::from_heightfield(
+        SourceMesh::from_heightfield_rect(
             vx,
             vz,
             &sampled,
-            TERRAIN_WORLD_SIZE,
+            world_size_x,
+            world_size_z,
             lvl.terrain_height_scale.max(TERRAIN_HEIGHT_SCALE),
         )
         .expect("valid resampled level heightfield")
@@ -2281,7 +2345,7 @@ fn build_level_scene(
         )
     };
     if let Some(lvl) = level {
-        apply_sculpt_stamps(&mut terrain, &lvl.sculpt_stamps);
+        apply_sculpt_stamps(&mut terrain, &lvl.sculpt_stamps, world_size_x, world_size_z);
     }
 
     let terrain_heights: Vec<f32> = terrain.positions.iter().map(|p| p[1]).collect();
@@ -2323,7 +2387,13 @@ fn build_level_scene(
         for e in lvl.entities.iter().filter(|e| e.kind == LevelEntityKind::Prop) {
             let prop_src = SourceMesh::biome_prop(theme.prop_kind, e.id.max(1));
             let base_v = props_mesh.positions.len() as u32;
-            let ground_y = sample_heights_at(&terrain_heights, e.pos[0], e.pos[2]);
+            let ground_y = sample_heights_at_extent(
+                &terrain_heights,
+                world_size_x,
+                world_size_z,
+                e.pos[0],
+                e.pos[2],
+            );
             let (sy, cy) = e.yaw.sin_cos();
             for p in &prop_src.positions {
                 let rx = p[0] * cy - p[2] * sy;
@@ -2380,33 +2450,37 @@ fn build_level_scene(
             2,
         );
     }
-    (dag, gi_grid, terrain_heights)
+    (dag, gi_grid, terrain_heights, world_size_x, world_size_z)
 }
 
 fn apply_sculpt_stamps(
     terrain: &mut adaptive_geom::SourceMesh,
     stamps: &[live_link::level::SculptStamp],
+    world_size_x: f32,
+    world_size_z: f32,
 ) {
     if stamps.is_empty() || terrain.positions.is_empty() {
         return;
     }
     let vx = TERRAIN_GRID_N + 1;
     let vz = TERRAIN_GRID_N + 1;
-    let cell = TERRAIN_WORLD_SIZE / TERRAIN_GRID_N as f32;
-    let half = WORLD_HALF;
+    let cell_x = world_size_x / TERRAIN_GRID_N as f32;
+    let cell_z = world_size_z / TERRAIN_GRID_N as f32;
+    let half_x = world_size_x * 0.5;
+    let half_z = world_size_z * 0.5;
 
     for st in stamps {
         let r2_max = st.radius * st.radius;
         if r2_max <= 1e-8 {
             continue;
         }
-        let ix_min = (((st.center[0] - st.radius + half) / cell).floor() as isize)
+        let ix_min = (((st.center[0] - st.radius + half_x) / cell_x).floor() as isize)
             .clamp(0, TERRAIN_GRID_N as isize) as usize;
-        let ix_max = (((st.center[0] + st.radius + half) / cell).ceil() as isize)
+        let ix_max = (((st.center[0] + st.radius + half_x) / cell_x).ceil() as isize)
             .clamp(0, TERRAIN_GRID_N as isize) as usize;
-        let iz_min = (((st.center[2] - st.radius + half) / cell).floor() as isize)
+        let iz_min = (((st.center[2] - st.radius + half_z) / cell_z).floor() as isize)
             .clamp(0, TERRAIN_GRID_N as isize) as usize;
-        let iz_max = (((st.center[2] + st.radius + half) / cell).ceil() as isize)
+        let iz_max = (((st.center[2] + st.radius + half_z) / cell_z).ceil() as isize)
             .clamp(0, TERRAIN_GRID_N as isize) as usize;
 
         for iz in iz_min..=iz_max {
@@ -2432,11 +2506,11 @@ fn apply_sculpt_stamps(
     for iz in 0..vz {
         let iz_d = iz.saturating_sub(1);
         let iz_u = (iz + 1).min(TERRAIN_GRID_N);
-        let dz_span = ((iz_u - iz_d) as f32 * cell).max(1e-4);
+        let dz_span = ((iz_u - iz_d) as f32 * cell_z).max(1e-4);
         for ix in 0..vx {
             let ix_l = ix.saturating_sub(1);
             let ix_r = (ix + 1).min(TERRAIN_GRID_N);
-            let dx_span = ((ix_r - ix_l) as f32 * cell).max(1e-4);
+            let dx_span = ((ix_r - ix_l) as f32 * cell_x).max(1e-4);
             let hl = terrain.positions[iz * vx + ix_l][1];
             let hr = terrain.positions[iz * vx + ix_r][1];
             let hd = terrain.positions[iz_d * vx + ix][1];

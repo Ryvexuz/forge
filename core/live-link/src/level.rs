@@ -125,6 +125,10 @@ pub struct PlayableLevel {
     pub name: String,
     pub biome: LevelBiome,
     pub terrain_world_size: f32,
+    /// Optional north-south (Z) terrain span in metres when the terrain is non-square.
+    /// `None` means a square field (`terrain_world_size × terrain_world_size`), matching older
+    /// `BSLEVEL 1` files.
+    pub terrain_world_size_z: Option<f32>,
     pub terrain_height_scale: f32,
     pub player_spawn: [f32; 3],
     pub entities: Vec<LevelEntity>,
@@ -174,12 +178,21 @@ impl PlayableLevel {
             name: name.into(),
             biome: LevelBiome::Alpine,
             terrain_world_size: 96.0,
+            terrain_world_size_z: None,
             terrain_height_scale: 10.0,
             player_spawn: [0.0, 4.0, 28.0],
             entities: Vec::new(),
             sculpt_stamps: Vec::new(),
             heightfield: None,
         }
+    }
+
+    /// Horizontal terrain extent `(world_size_x, world_size_z)` in metres.
+    pub fn terrain_world_extent(&self) -> (f32, f32) {
+        (
+            self.terrain_world_size,
+            self.terrain_world_size_z.unwrap_or(self.terrain_world_size),
+        )
     }
 
     pub fn validate(&self) -> Result<(), LevelError> {
@@ -190,6 +203,13 @@ impl PlayableLevel {
         if !self.terrain_world_size.is_finite() || self.terrain_world_size <= 0.0 {
             return Err(LevelError::OutOfRange(
                 "terrain_world_size must be finite and > 0".into(),
+            ));
+        }
+        if let Some(size_z) = self.terrain_world_size_z
+            && (!size_z.is_finite() || size_z <= 0.0)
+        {
+            return Err(LevelError::OutOfRange(
+                "terrain_world_size_z must be finite and > 0".into(),
             ));
         }
         if !self.terrain_height_scale.is_finite() || self.terrain_height_scale < 0.0 {
@@ -284,6 +304,11 @@ impl PlayableLevel {
             self.player_spawn[1],
             self.player_spawn[2],
         ));
+        if let Some(size_z) = self.terrain_world_size_z
+            && size_z != self.terrain_world_size
+        {
+            out.push_str(&format!("world_size_z,{}\n", positive_decimal(size_z)));
+        }
         if self.biome != LevelBiome::Alpine {
             out.push_str(&format!("biome,{}\n", self.biome.as_str()));
         }
@@ -346,6 +371,7 @@ impl PlayableLevel {
         }
 
         let mut seen_world = false;
+        let mut seen_world_size_z = false;
         let mut seen_biome = false;
         let mut level = PlayableLevel::new("untitled");
         level.version = version;
@@ -379,6 +405,16 @@ impl PlayableLevel {
                         parse_f32(cols[5], "spawn.y", line_no)?,
                         parse_f32(cols[6], "spawn.z", line_no)?,
                     ];
+                }
+                Some("world_size_z") => {
+                    if cols.len() != 2 || seen_world_size_z {
+                        return Err(LevelError::Malformed(format!(
+                            "line {line_no}: invalid world_size_z"
+                        )));
+                    }
+                    seen_world_size_z = true;
+                    level.terrain_world_size_z =
+                        Some(parse_f32(cols[1], "terrain_world_size_z", line_no)?);
                 }
                 Some("biome") => {
                     if cols.len() != 2 || seen_biome {
