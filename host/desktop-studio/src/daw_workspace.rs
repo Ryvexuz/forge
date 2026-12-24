@@ -3410,15 +3410,27 @@ pub(crate) fn write_bounce_wavs(
     write_bytes_atomic_safe(&master_path, &bounce.master, "master WAV")?;
 
     let mut stem_paths = Vec::with_capacity(bounce.stems.len());
+    // Reserve every preferred name before assigning suffixes. A track named
+    // "Room_Mic-2" may come before or after the second "Room Mic" variant.
+    // Sanitized names are ASCII, so folding also covers case-insensitive disks.
+    let preferred: Vec<_> = bounce
+        .stems
+        .iter()
+        .enumerate()
+        .map(|(idx, (name, _))| sanitize_stem_filename(name, idx))
+        .collect();
+    let mut reserved: HashSet<_> = preferred.iter().map(|s| s.to_ascii_lowercase()).collect();
     let mut used_names = HashSet::new();
-    for (idx, (track_name, wav)) in bounce.stems.iter().enumerate() {
-        let safe = sanitize_stem_filename(track_name, idx);
-        let filename = if used_names.insert(safe.clone()) {
-            format!("stem-{safe}.wav")
-        } else {
-            format!("stem-{safe}-{idx}.wav")
-        };
-        let stem_path = dir.join(filename);
+    for (idx, ((track_name, wav), mut safe)) in bounce.stems.iter().zip(preferred).enumerate() {
+        let key = safe.to_ascii_lowercase();
+        if !used_names.insert(key.clone()) {
+            let mut suffix = idx;
+            while !reserved.insert(format!("{key}-{suffix}")) {
+                suffix += 1;
+            }
+            safe = format!("{safe}-{suffix}");
+        }
+        let stem_path = dir.join(format!("stem-{safe}.wav"));
         write_bytes_atomic_safe(&stem_path, wav, "stem WAV")?;
         stem_paths.push((track_name.clone(), stem_path));
     }
