@@ -136,7 +136,7 @@ impl MeshComparison {
     }
 
     /// The value recorded as `mesh_convergence_status` in the FEM export.
-    fn status(check: Option<&Self>) -> &'static str {
+    pub(crate) fn status(check: Option<&Self>) -> &'static str {
         match check {
             None => "unchecked",
             Some(c) if c.converged => "converged",

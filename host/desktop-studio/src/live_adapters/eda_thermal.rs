@@ -88,7 +88,8 @@ pub struct EdaThermalAdapterConfig {
     /// Required thermal load and body height per placed component, keyed by refdes.
     pub component_loads: BTreeMap<String, ComponentThermalInput>,
     /// Optional per-net DC currents in amperes, keyed by net name.
-    /// Nets omitted here carry `0.0` A; naming a net absent from the board is an error.
+    /// The bridge applies the whole current to each trace segment, including
+    /// parallel paths. Omitted nets default to zero. Unknown names are errors.
     pub net_currents_a: BTreeMap<String, f64>,
     /// Enclosure keepout clearances around the board.
     pub enclosure: EnclosureSpec,
@@ -157,6 +158,15 @@ impl EdaThermalAdapterConfig {
     pub fn with_net_current(mut self, net_name: impl Into<String>, current_a: f64) -> Self {
         self.net_currents_a.insert(net_name.into(), current_a);
         self
+    }
+
+    /// Keep an omitted load distinct from an explicit zero after validation.
+    pub(crate) fn default_zero_amp_nets(&self, spec: &EdaThermalBridgeSpec) -> Vec<String> {
+        spec.nets
+            .iter()
+            .filter(|net| !self.net_currents_a.contains_key(&net.name))
+            .map(|net| net.name.clone())
+            .collect()
     }
 }
 

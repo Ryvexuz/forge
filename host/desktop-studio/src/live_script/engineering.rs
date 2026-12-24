@@ -10,10 +10,9 @@ use parametric_cad::settings::ParametricConfig;
 use super::{LiveOutput, LiveRun, run_name};
 use crate::DesktopStudioApp;
 use crate::bridge_jobs::BridgeJobContext;
-use crate::cad_authoring::approximate_fem_status;
 use crate::cad_fem_bridge::StructuralMaterialSpec;
 use crate::cad_workspace::ActiveCadPart;
-use crate::eda_cad_thermal_bridge::{self, EdaThermalBridgeSpec};
+use crate::eda_cad_thermal_bridge::{self, BoardSource, EdaThermalBridgeSpec};
 use crate::iw6_script::{parse_count, parse_f64};
 use crate::live_adapters::cad_solid::{
     BoxSide, CadFemStage, CadSolidFemReport, CadSolidFemSpec, CadSurface, Load, Region, Support,
@@ -23,6 +22,7 @@ use crate::live_adapters::eda_thermal::{
     ComponentThermalInput, EdaThermalAdapterConfig, eda_thermal_spec_from_document,
 };
 use crate::live_adapters::sim_case::{self, SimCaseSpec};
+use crate::providers::simulation::MeshComparison;
 
 pub(super) fn prepare_eda_thermal(
     app: &DesktopStudioApp,
@@ -39,10 +39,16 @@ pub(super) fn prepare_eda_thermal(
         add_board_load(&mut config, load)?;
     }
     let spec = eda_thermal_spec_from_document(board, &config).map_err(|e| e.to_string())?;
+    let source = BoardSource {
+        revision_sha256: board.revision_sha256()?,
+        default_zero_amp_nets: config.default_zero_amp_nets(&spec),
+    };
     Ok(LiveRun {
         area: "eda",
         name,
-        bridge: Box::new(move |ctx, dir, db| run_eda_thermal(ctx, &spec, dir.begin()?, db)),
+        bridge: Box::new(move |ctx, dir, db| {
+            run_eda_thermal(ctx, &spec, &source, dir.begin()?, db)
+        }),
     })
 }
 
@@ -84,28 +90,49 @@ fn add_board_load(config: &mut EdaThermalAdapterConfig, load: &str) -> Result<()
 fn run_eda_thermal(
     ctx: &BridgeJobContext<'_>,
     spec: &EdaThermalBridgeSpec,
+    source: &BoardSource,
     dir: &Path,
     db: &mut AssetDb,
 ) -> Result<LiveOutput, String> {
     ctx.live_step(0.1, "solving board temperatures")?;
-    let out = eda_cad_thermal_bridge::run_eda_cad_thermal_bridge(spec, dir, db)
+    let out = eda_cad_thermal_bridge::run_board_thermal(spec, dir, db, Some(source))
         .map_err(|e| e.to_string())?;
     ctx.live_step(0.8, "collecting thermal results")?;
     let uri = |role: &str| out.artifact(role).map_or("", |a| a.uri.as_str());
+    let verdict = |passed| if passed { "pass" } else { "fail" };
+    let health = verdict(out.passed);
+    let defaults = source.default_zero_amp_nets.len();
+    let current = if defaults > 0 {
+        "0A assumed"
+    } else {
+        "A/segment"
+    };
+    let temps_ok = out.thermal.components.iter().all(|c| !c.over_limit);
+    let ampacity_ok =
+        out.ampacity_violations.is_empty() && out.trace_ampacity.iter().all(|t| t.within_rating);
+    let clearance_ok = out.enclosure_findings.is_empty();
     Ok(LiveOutput {
         reply: format!(
-            "manifest={};heatmap={};passed={};max_c={:.3};power_w={:.3}",
+            "manifest={};heatmap={};passed={};max_c={:.3};power_w={:.3};source=authored_board;board_sha256={};drc_passed={};ampacity_passed={ampacity_ok};enclosure_passed={clearance_ok};temperatures_passed={temps_ok};thermal_model=2d_steady;current_model=full_net_per_segment;defaulted_currents={defaults};via_count={};via_heat_flow=ignored",
             uri("manifest"),
             uri("heatmap"),
             out.passed,
             out.thermal.max_c,
-            out.thermal.total_power_w
+            out.thermal.total_power_w,
+            source.revision_sha256,
+            out.drc.passed,
+            spec.vias.len(),
         ),
         status: format!(
-            "Live EDA thermal {}: max {:.1} C, {}",
+            "Live EDA thermal {}: PCB 2D C | {current} | no via heat | {health} — max {:.1} C, {:.3} W, DRC {}, ampacity {}, enclosure {}, temperatures {}, {defaults} net(s) default to 0 A, full current on each segment, {} via(s) excluded from heating, overall {health}",
             out.name,
             out.thermal.max_c,
-            if out.passed { "pass" } else { "fail" }
+            out.thermal.total_power_w,
+            verdict(out.drc.passed),
+            verdict(ampacity_ok),
+            verdict(clearance_ok),
+            verdict(temps_ok),
+            spec.vias.len(),
         ),
         files: out
             .artifacts
@@ -148,9 +175,23 @@ fn run_sim_case_live(
     ctx.live_step(0.1, "solving the open Sim case")?;
     let out = sim_case::run_sim_case(spec, dir, db).map_err(|e| e.to_string())?;
     ctx.live_step(0.8, "collecting beam results")?;
+    let refined = out.solution.refinement.as_ref();
+    let convergence = MeshComparison::status(refined);
+    let comparison = match refined {
+        None => "no check",
+        Some(c) if c.converged => "2x agrees",
+        Some(_) => "2x differs",
+    };
+    let refined_metrics = refined.map_or_else(String::new, |c| {
+        format!(
+            ";refined_max_deflection_mm={:.6};refined_peak_mpa={:.3}",
+            c.max_y_m * 1e3,
+            c.peak_pa / 1e6
+        )
+    });
     Ok(LiveOutput {
         reply: format!(
-            "manifest={};solution={};profile={};case={};tets={};dofs={};max_deflection_mm={:.6};max_stress_mpa={:.3};check_mesh={};converged={}",
+            "manifest={};solution={};profile={};case={};tets={};dofs={};max_deflection_mm={:.6};max_stress_mpa={:.3};check_mesh={};converged={};source=sim_beam;result_mesh=base;mesh_convergence_status={convergence};stress_verified=false;safety_factor_verified=false{refined_metrics}",
             out.manifest.uri,
             out.beam_solution.uri,
             out.profile_csv.uri,
@@ -163,7 +204,7 @@ fn run_sim_case_live(
             out.solution.mesh_convergence_verified,
         ),
         status: format!(
-            "Live Sim {}: {} ({} tets, d={:.2}mm, stress={:.1}MPa)",
+            "Live Sim {}: Beam base mm/MPa SF unverified {comparison} — {} ({} tets, d={:.2}mm, preview peak={:.1}MPa), mesh {convergence}, stress and safety factor unverified",
             out.name,
             out.case_name,
             out.solution.tet_count,
@@ -355,7 +396,7 @@ pub(super) fn prepare_cad_fem(
         Ok(LiveOutput {
             // The peak stress of a voxel mesh is approximate, so the key says so.
             reply: format!(
-                "report={};mesh={};tets={};max_displacement_mm={:.6};approx_peak_mpa={:.3};volume_error={:.4}",
+                "report={};mesh={};tets={};max_displacement_mm={:.6};approx_peak_mpa={:.3};volume_error={:.4};source=open_cad_part;mesh_kind=voxel;stress_verified=false;safety_factor=unavailable",
                 out.report.uri,
                 out.result_mesh.uri,
                 solution.mesh.tets.len(),
@@ -363,12 +404,13 @@ pub(super) fn prepare_cad_fem(
                 solution.peak_von_mises_pa / 1e6,
                 solution.voxel.relative_volume_error
             ),
-            status: approximate_fem_status(&format!(
-                "Live CAD FEM {}: {} tets, {:.4} mm",
+            status: format!(
+                "approximate FEM {}: Part voxel mm | peak MPa estimate — {} tets, {:.4} mm, {:.3} MPa on a stepped boundary, no safety factor",
                 spec.name,
                 solution.mesh.tets.len(),
-                solution.max_displacement_m * 1e3
-            )),
+                solution.max_displacement_m * 1e3,
+                solution.peak_von_mises_pa / 1e6
+            ),
             files: vec![
                 (out.report.uri, out.report.path),
                 (out.result_mesh.uri, out.result_mesh.path),

@@ -2,6 +2,15 @@
 
 use super::*;
 
+/// Live reports keep the job name and any publication notices in the detailed
+/// status. Fit the qualified summary ahead of those variable-length fields.
+fn live_summary<'a>(status: &'a str, prefix: &str) -> Option<&'a str> {
+    let (_, result) = status.rsplit_once(prefix)?;
+    let (_, report) = result.split_once(": ")?;
+    let (summary, _) = report.split_once(" — ")?;
+    Some(summary)
+}
+
 pub(super) fn render_dcc_panel(fb: &mut StudioFramebuffer, view: &ModePanelView<'_>, accent: u32) {
     for (rect, label, _) in MODEL_CONTROLS {
         draw_button(fb, rect, label, accent, true);
@@ -102,7 +111,10 @@ pub(super) fn render_cad_panel(fb: &mut StudioFramebuffer, view: &ModePanelView<
         32,
         314,
         1,
-        &truncate(view.mode_status, 44),
+        &truncate(
+            live_summary(view.mode_status, "approximate FEM ").unwrap_or(view.mode_status),
+            44,
+        ),
         rgb(142, 222, 168),
     );
 }
@@ -184,17 +196,16 @@ pub(super) fn render_eda_panel(fb: &mut StudioFramebuffer, view: &ModePanelView<
         rgb(248, 104, 98)
     };
     fb.draw_text(32, 308, 1, &eda.drc_summary, drc_col);
-    fb.draw_text(
-        32,
-        324,
-        1,
-        &format!(
+    let line = if let Some(summary) = live_summary(view.mode_status, "Live EDA thermal ") {
+        truncate(summary, 44)
+    } else {
+        format!(
             "GBR+DRL: {} B | {}",
             eda.last_gerber_bytes,
             truncate(view.mode_status, 22)
-        ),
-        rgb(186, 212, 232),
-    );
+        )
+    };
+    fb.draw_text(32, 324, 1, &line, rgb(186, 212, 232));
 }
 
 pub(super) fn render_sim_panel(fb: &mut StudioFramebuffer, view: &ModePanelView<'_>, accent: u32) {
@@ -254,15 +265,12 @@ pub(super) fn render_sim_panel(fb: &mut StudioFramebuffer, view: &ModePanelView<
     // Beam deflection curve canvas
     fb.fill_rounded_rect(32, 252, 278, 52, 4, rgb(18, 22, 30));
     fb.stroke_rounded_rect(32, 252, 278, 52, 4, rgb(48, 60, 80));
-    if sim.relative_stress.is_some() {
-        fb.draw_text(
-            40,
-            254,
-            1,
-            "HEIGHT Y DISP   COLOR RELATIVE STRESS",
-            rgb(174, 196, 224),
-        );
-    }
+    let source = if sim.relative_stress.is_some() {
+        "BASE Y / REL STRESS | SF UNVERIFIED"
+    } else {
+        "1D BEAM PREVIEW | SF UNVERIFIED"
+    };
+    fb.draw_text(40, 254, 1, source, rgb(174, 196, 224));
     fb.fill_rect(40, 265, 262, 1, rgb(64, 76, 98));
     for (i, &u) in sim.profile_y.iter().enumerate() {
         let px = 42 + (i as i32 * 256) / 15;
@@ -296,7 +304,10 @@ pub(super) fn render_sim_panel(fb: &mut StudioFramebuffer, view: &ModePanelView<
         32,
         326,
         1,
-        &truncate(view.mode_status, 44),
+        &truncate(
+            live_summary(view.mode_status, "Live Sim ").unwrap_or(view.mode_status),
+            44,
+        ),
         rgb(174, 196, 224),
     );
     draw_button(
