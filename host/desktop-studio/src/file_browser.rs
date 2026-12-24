@@ -13,12 +13,16 @@
 
 use std::fs;
 use std::path::{Component, Path, PathBuf};
+use std::sync::{Arc, mpsc};
 
-use crate::DesktopStudioApp;
+use crate::background_jobs::{
+    BackgroundComputePool, BackgroundJobObserver, BackgroundJobOutcome, BackgroundJobPhase,
+};
 use crate::modes_ui::{UiRect, draw_button};
 use crate::path_requests::{MAX_PATH_CHARS, PathRequestKind, PathRequestPhase};
 use crate::viewport::rgb;
 use crate::win32_host::HostEvent;
+use crate::{DesktopStudioApp, SessionIdentity};
 
 /// Most directory entries read from one folder, so a huge folder cannot stall
 /// the UI thread or grow without bound.
@@ -89,6 +93,15 @@ struct Entry {
     hidden: bool,
 }
 
+/// Actions that can change the folder. The same navigation rules apply to
+/// synchronous callers and to the window, which defers filesystem access.
+enum Navigation {
+    Up,
+    Enter(PathBuf),
+    Fill(PathBuf),
+    Stay,
+}
+
 /// Result of activating a row.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Activation {
@@ -136,6 +149,7 @@ pub struct FileBrowser {
     /// File name offered with "use this folder" when saving.
     file_name: String,
     for_write: bool,
+    loading: bool,
 }
 
 impl FileBrowser {
@@ -149,9 +163,17 @@ impl FileBrowser {
         file_name: impl Into<String>,
         show_hidden: bool,
     ) -> Self {
-        let mut browser = Self {
+        let mut browser = Self::empty(for_write, show_hidden);
+        browser.roots = roots;
+        browser.file_name = file_name.into();
+        browser.enter(Some(folder.into()), None);
+        browser
+    }
+
+    fn empty(for_write: bool, show_hidden: bool) -> Self {
+        Self {
             folder: None,
-            roots,
+            roots: Vec::new(),
             entries: Vec::new(),
             rows: Vec::new(),
             selected: 0,
@@ -162,11 +184,10 @@ impl FileBrowser {
             skipped: 0,
             listing_error: None,
             message: None,
-            file_name: file_name.into(),
+            file_name: String::new(),
             for_write,
-        };
-        browser.enter(Some(folder.into()), None);
-        browser
+            loading: false,
+        }
     }
 
     #[must_use]
@@ -220,6 +241,9 @@ impl FileBrowser {
     /// Explains an empty or partial list; `None` when there is nothing to say.
     #[must_use]
     pub fn notice(&self) -> Option<String> {
+        if self.loading {
+            return Some("Reading folder…".into());
+        }
         if let Some(error) = self.error() {
             return Some(error.to_string());
         }
@@ -273,10 +297,16 @@ impl FileBrowser {
 
     /// Removes a filter character, or goes up when the filter is empty.
     pub fn backspace(&mut self) {
+        let navigation = self.backspace_target();
+        self.follow(navigation);
+    }
+
+    fn backspace_target(&mut self) -> Navigation {
         if self.filter.pop().is_some() {
             self.apply_filter();
+            Navigation::Stay
         } else {
-            self.go_up();
+            Navigation::Up
         }
     }
 
@@ -303,36 +333,55 @@ impl FileBrowser {
 
     /// Goes up one level and selects the folder just left.
     pub fn go_up(&mut self) {
-        if let Some(target) = self.up_target() {
-            let left = self.folder.clone();
-            self.enter(target, left);
-        }
+        self.follow(Navigation::Up);
     }
 
     /// Opens the selected folder; files and special rows are left alone.
     pub fn open_selected_folder(&mut self) {
-        if let Some(row) = self.selected_row()
-            && matches!(row.kind, RowKind::Folder | RowKind::Root)
-        {
-            let path = row.path.clone();
-            self.enter(Some(path), None);
-        }
+        self.follow(self.selected_target(true));
     }
 
     /// Enter or click on the selected row.
     pub fn activate(&mut self) -> Activation {
-        let Some(row) = self.selected_row().cloned() else {
-            return Activation::Stay;
+        self.follow(self.selected_target(false))
+    }
+
+    fn selected_target(&self, folders_only: bool) -> Navigation {
+        let Some(row) = self.selected_row() else {
+            return Navigation::Stay;
         };
         match row.kind {
-            RowKind::Parent => self.go_up(),
-            RowKind::Folder | RowKind::Root => self.enter(Some(row.path), None),
-            RowKind::File => return self.fill(&row.path),
+            RowKind::Folder | RowKind::Root => Navigation::Enter(row.path.clone()),
+            _ if folders_only => Navigation::Stay,
+            RowKind::Parent => Navigation::Up,
+            RowKind::File => Navigation::Fill(row.path.clone()),
             RowKind::UseFolder => {
                 // Joining an empty name leaves a trailing separator, so the
                 // prompt asks for a file name.
-                return self.fill(&row.path.join(&self.file_name));
+                Navigation::Fill(row.path.join(&self.file_name))
             }
+        }
+    }
+
+    fn follow(&mut self, navigation: Navigation) -> Activation {
+        self.navigate(navigation, Self::enter)
+    }
+
+    fn navigate(
+        &mut self,
+        navigation: Navigation,
+        enter: impl FnOnce(&mut Self, Option<PathBuf>, Option<PathBuf>),
+    ) -> Activation {
+        match navigation {
+            Navigation::Stay => {}
+            Navigation::Fill(path) => return self.fill(&path),
+            Navigation::Up => {
+                if let Some(target) = self.up_target() {
+                    let left = self.folder.clone();
+                    enter(self, target, left);
+                }
+            }
+            Navigation::Enter(path) => enter(self, Some(path), None),
         }
         Activation::Stay
     }
@@ -355,16 +404,26 @@ impl FileBrowser {
 
     /// Shows `folder` (or the drive list), selecting `came_from` if listed.
     fn enter(&mut self, folder: Option<PathBuf>, came_from: Option<PathBuf>) {
+        self.reset_folder(folder);
+        self.read_folder(|| false);
+        self.show_listing(came_from);
+    }
+
+    fn reset_folder(&mut self, folder: Option<PathBuf>) {
         self.folder = folder;
         self.entries.clear();
+        self.rows.clear();
+        self.scroll = 0;
+        self.selected = 0;
         self.filter.clear();
         self.truncated = false;
         self.skipped = 0;
         self.listing_error = None;
         self.message = None;
-        if self.folder.is_some() {
-            self.read_folder();
-        }
+    }
+
+    fn show_listing(&mut self, came_from: Option<PathBuf>) {
+        self.loading = false;
         self.rebuild_rows();
         let keep = came_from.map(|path| {
             let kind = if self.folder.is_some() {
@@ -377,7 +436,7 @@ impl FileBrowser {
         self.reselect(keep);
     }
 
-    fn read_folder(&mut self) {
+    fn read_folder(&mut self, cancelled: impl Fn() -> bool) {
         let Some(folder) = self.folder.as_deref() else {
             return;
         };
@@ -389,6 +448,9 @@ impl FileBrowser {
             }
         };
         for (seen, item) in listing.enumerate() {
+            if cancelled() {
+                return;
+            }
             if seen >= MAX_ENTRIES {
                 self.truncated = true;
                 break;
@@ -424,6 +486,11 @@ impl FileBrowser {
     }
 
     fn rebuild_rows(&mut self) {
+        // Filter edits and hidden-file toggles during a read must not expose
+        // the previous rows or a selectable, unverified save destination.
+        if self.loading {
+            return;
+        }
         let mut rows = Vec::new();
         if let Some(folder) = self.folder.as_ref() {
             if self.for_write {
@@ -553,12 +620,88 @@ fn absolute(path: &Path) -> PathBuf {
     }
 }
 
+/// Each visit owns its own one-shot reply. Retiring the request drops the
+/// receiver, including when a path is revisited before its first read returns.
+struct PendingRead {
+    worker: BackgroundJobObserver,
+    reply: mpsc::Receiver<FileBrowser>,
+}
+
+impl std::fmt::Debug for PendingRead {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("PendingRead")
+            .field(&self.worker.job_id())
+            .finish()
+    }
+}
+
+impl PendingRead {
+    /// Initial path resolution, Windows drive discovery and directory entry
+    /// metadata can all touch a remote volume. Keep all three on the worker.
+    fn start(
+        pool: &mut BackgroundComputePool,
+        browser: &mut FileBrowser,
+        prompt: Option<String>,
+        came_from: Option<PathBuf>,
+    ) -> Option<Self> {
+        browser.loading = true;
+        let mut listing = FileBrowser::empty(browser.for_write, browser.show_hidden);
+        listing.folder.clone_from(&browser.folder);
+        listing.file_name.clone_from(&browser.file_name);
+        listing.roots.clone_from(&browser.roots);
+        let (send, reply) = mpsc::channel();
+        let worker = pool.spawn_observed_job("Read folder", move |ctx| {
+            if let Some(raw) = prompt {
+                let (folder, name) = start_location(&raw);
+                if ctx.is_cancelled() {
+                    return Err("cancelled".into());
+                }
+                listing.folder = Some(folder);
+                listing.file_name = name;
+                listing.roots = system_roots();
+            }
+            if ctx.is_cancelled() {
+                return Err("cancelled".into());
+            }
+            listing.read_folder(|| ctx.is_cancelled());
+            if ctx.is_cancelled() {
+                return Err("cancelled".into());
+            }
+            listing.show_listing(came_from);
+            let status = match &listing.listing_error {
+                Some(error) => Err(error.clone()),
+                None => Ok("Folder read".to_string()),
+            };
+            send.send(listing)
+                .map_err(|_| "folder closed".to_string())?;
+            status
+        });
+        match worker {
+            Ok(worker) => Some(Self { worker, reply }),
+            Err(error) => {
+                browser.loading = false;
+                browser.listing_error = Some(error);
+                None
+            }
+        }
+    }
+
+    fn cancel(pending: &mut Option<Self>, pool: &BackgroundComputePool) {
+        if let Some(read) = pending.take() {
+            pool.request_cancel(read.worker.job_id());
+        }
+    }
+}
+
 /// The browser while it is open over a path request.
 #[derive(Debug)]
 struct Session {
     browser: FileBrowser,
     kind: PathRequestKind,
     prompt_text: String,
+    request: Arc<()>,
+    owner: SessionIdentity,
+    pending: Option<PendingRead>,
 }
 
 /// Browser state held by the app.
@@ -567,6 +710,8 @@ pub struct State {
     session: Option<Session>,
     /// Remembered between openings.
     show_hidden: bool,
+    /// Set only for the duration of ordinary window event dispatch.
+    pub(crate) window_input: bool,
 }
 
 impl DesktopStudioApp {
@@ -575,7 +720,9 @@ impl DesktopStudioApp {
     pub fn file_browser(&self) -> Option<&FileBrowser> {
         let session = self.file_browser.session.as_ref()?;
         let request = self.path_requests.active()?;
-        (request.kind == session.kind
+        (session.owner == self.session_identity
+            && Arc::ptr_eq(&session.request, &self.path_requests.identity)
+            && request.kind == session.kind
             && request.text == session.prompt_text
             && request.phase == PathRequestPhase::Editing)
             .then_some(&session.browser)
@@ -590,24 +737,80 @@ impl DesktopStudioApp {
         if request.phase != PathRequestPhase::Editing {
             return false;
         }
-        let (folder, name) = start_location(&request.text);
-        self.file_browser.session = Some(Session {
-            browser: FileBrowser::open(
+        if let Some(previous) = self.file_browser.session.as_mut() {
+            PendingRead::cancel(&mut previous.pending, &self.bg_pool);
+        }
+        let mut pending = None;
+        let browser = if self.file_browser.window_input {
+            let mut model =
+                FileBrowser::empty(request.kind.is_write(), self.file_browser.show_hidden);
+            pending = PendingRead::start(
+                &mut self.bg_pool,
+                &mut model,
+                Some(request.text.clone()),
+                None,
+            );
+            model
+        } else {
+            let (folder, name) = start_location(&request.text);
+            FileBrowser::open(
                 folder,
                 system_roots(),
                 request.kind.is_write(),
                 name,
                 self.file_browser.show_hidden,
-            ),
+            )
+        };
+        self.file_browser.session = Some(Session {
+            browser,
             kind: request.kind,
             prompt_text: request.text.clone(),
+            request: Arc::clone(&self.path_requests.identity),
+            owner: self.session_identity.clone(),
+            pending,
         });
         true
     }
 
     /// Closes the folder list, leaving the prompt as it was.
     pub fn close_file_browser(&mut self) {
-        self.file_browser.session = None;
+        if let Some(mut session) = self.file_browser.session.take() {
+            PendingRead::cancel(&mut session.pending, &self.bg_pool);
+        }
+    }
+
+    /// Adopt only after dispatch, so an input batch cannot click a row that
+    /// arrived after the frame the user saw. An empty batch makes progress too.
+    pub(crate) fn poll_file_browser(&mut self) {
+        if self.file_browser().is_none() {
+            self.close_file_browser();
+            return;
+        }
+        let Some(session) = self.file_browser.session.as_mut() else {
+            return;
+        };
+        let Some(read) = &session.pending else {
+            return;
+        };
+        let BackgroundJobPhase::Finished(outcome) = read.worker.phase() else {
+            return;
+        };
+        let current = &mut session.browser;
+        current.loading = false;
+        if read.worker.cancellation_requested() || outcome == BackgroundJobOutcome::Cancelled {
+            current.listing_error = Some("Folder read cancelled".into());
+        } else if let Ok(mut listing) = read.reply.try_recv() {
+            // Preserve edits made while the directory was being enumerated.
+            if !current.filter.is_empty() || current.show_hidden != listing.show_hidden {
+                listing.filter = std::mem::take(&mut current.filter);
+                listing.show_hidden = current.show_hidden;
+                listing.apply_filter();
+            }
+            *current = listing;
+        } else {
+            current.listing_error = Some(read.worker.info().summary);
+        }
+        session.pending = None;
     }
 
     /// Handles an event for the path prompt. Returns `true` when the folder
@@ -622,12 +825,12 @@ impl DesktopStudioApp {
             return false;
         };
         let browser = &mut session.browser;
-        let mut activation = Activation::Stay;
+        let mut navigation = Navigation::Stay;
         let mut close = false;
         match ev {
             HostEvent::Close => return false,
             HostEvent::TextEscape => close = true,
-            HostEvent::TextEnter => activation = browser.activate(),
+            HostEvent::TextEnter => navigation = browser.selected_target(false),
             HostEvent::TextCursorMove(delta) => browser.move_selection(match delta {
                 ..=-10 => -(VISIBLE_ROWS as isize),
                 10.. => VISIBLE_ROWS as isize,
@@ -635,9 +838,9 @@ impl DesktopStudioApp {
             }),
             HostEvent::TextHome => browser.select(0),
             HostEvent::TextEnd => browser.select(usize::MAX),
-            HostEvent::TextColMove(delta) if delta < 0 => browser.go_up(),
-            HostEvent::TextColMove(_) => browser.open_selected_folder(),
-            HostEvent::TextBackspace => browser.backspace(),
+            HostEvent::TextColMove(delta) if delta < 0 => navigation = Navigation::Up,
+            HostEvent::TextColMove(_) => navigation = browser.selected_target(true),
+            HostEvent::TextBackspace => navigation = browser.backspace_target(),
             HostEvent::TextChar('*') => browser.toggle_hidden(),
             HostEvent::TextChar(ch) => browser.push_filter(ch),
             HostEvent::ZoomFactor(factor) => {
@@ -653,10 +856,10 @@ impl DesktopStudioApp {
                 if let Some(index) = slot.map(|slot| browser.scroll + slot) {
                     if index < browser.rows.len() {
                         browser.select(index);
-                        activation = browser.activate();
+                        navigation = browser.selected_target(false);
                     }
                 } else if FooterButton::Parent.rect().contains(x, y) {
-                    browser.go_up();
+                    navigation = Navigation::Up;
                 } else if FooterButton::Hidden.rect().contains(x, y) {
                     browser.toggle_hidden();
                 } else if FooterButton::Cancel.rect().contains(x, y) {
@@ -667,6 +870,16 @@ impl DesktopStudioApp {
             _ => {}
         }
         self.file_browser.show_hidden = browser.show_hidden;
+        let activation = browser.navigate(navigation, |model, folder, came_from| {
+            PendingRead::cancel(&mut session.pending, &self.bg_pool);
+            // The drive list itself is already in memory.
+            if self.file_browser.window_input && folder.is_some() {
+                model.reset_folder(folder);
+                session.pending = PendingRead::start(&mut self.bg_pool, model, None, came_from);
+            } else {
+                model.enter(folder, came_from);
+            }
+        });
         if let Activation::Fill(text) = activation {
             self.path_requests.set_text(text);
             close = true;
@@ -694,9 +907,16 @@ impl DesktopStudioApp {
         fb.stroke_rounded_rect(PANEL.x, PANEL.y, PANEL.w, PANEL.h, 12, rgb(42, 50, 68));
         fb.draw_text(330, 100, 1, session.kind.category_header(), accent);
         fb.draw_text(330, 122, 2, session.kind.title(), ink);
-        let folder = browser
-            .folder()
-            .map_or_else(|| "Drives".into(), |f| f.display().to_string());
+        let folder = browser.folder().map_or_else(
+            || {
+                if browser.loading {
+                    "Resolving path…".into()
+                } else {
+                    "Drives".into()
+                }
+            },
+            |f| f.display().to_string(),
+        );
         fb.draw_text(330, 152, 1, &tail(&folder, 84), muted);
         for (slot, (index, row)) in browser
             .rows
