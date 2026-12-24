@@ -46,14 +46,8 @@ fn beam(cells: usize) -> (f64, f64, f64) {
     );
     // Hotter toward +y and toward -z, as in the published model.
     let q = CONDUCTIVITY * GRADIENT;
-    let sides: [(fn(Vec3) -> f64, f64, f64); 4] = [
-        (|p| p.y, SIDE, q),
-        (|p| p.y, 0., -q),
-        (|p| p.z, 0., q),
-        (|p| p.z, SIDE, -q),
-    ];
-    for (coordinate, at, flux) in sides {
-        let faces = thermal.boundary_faces_where(|p| (coordinate(p) - at).abs() < 1e-12);
+    for (axis, at, flux) in [(1, SIDE, q), (1, 0., -q), (2, 0., q), (2, SIDE, -q)] {
+        let faces = thermal.boundary_faces_where(|p| (p.to_array()[axis] - at).abs() < 1e-12);
         assert_eq!(faces.len(), cells * 4);
         for face in faces {
             thermal.add_heat_flux(face, flux);
