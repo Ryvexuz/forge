@@ -1580,9 +1580,29 @@ fn project_load_drops_stale_history_and_never_restores_previous_document() {
         height_mm: 20.0,
     })
     .unwrap();
+    // The authored PCB and scratch grid have independent undo stacks. Leave
+    // one undo and one redo on each, with the grid selected at load time.
+    app.eda_apply_undoable_edit(EdaEdit::Board(BoardEdit::AddMountingHole(MountingHole {
+        x_mm: 10.0,
+        y_mm: 10.0,
+        drill_mm: 3.2,
+    })))
+    .unwrap();
+    assert!(app.undo_document(DocumentKind::Eda).unwrap());
+    let pcb = app.document_undo_status(DocumentKind::Eda);
+    assert_eq!((pcb.undo_len, pcb.redo_len), (1, 1));
+    assert_eq!(app.eda_board_doc().unwrap().name, "stale_board");
+    assert!(app.eda_board_doc().unwrap().board.mounting_holes.is_empty());
+
+    app.eda_apply_undoable_edit(EdaEdit::ToggleTrace { gx: 5, gy: 4 })
+        .unwrap();
     app.eda_apply_undoable_edit(EdaEdit::ToggleTrace { gx: 4, gy: 4 })
         .unwrap();
     assert!(app.undo_document(DocumentKind::Eda).unwrap());
+    let grid = app.document_undo_status(DocumentKind::Eda);
+    assert_eq!((grid.undo_len, grid.redo_len), (1, 1));
+    assert!(app.workspace.interactive.eda.top_copper[4 * 16 + 5]);
+    assert!(!app.workspace.interactive.eda.top_copper[4 * 16 + 4]);
 
     app.sim_apply_undoable_edit(SimEdit::SetLoad(72.0)).unwrap();
     app.sim_apply_undoable_edit(SimEdit::SetLoad(84.0)).unwrap();
@@ -1599,12 +1619,11 @@ fn project_load_drops_stale_history_and_never_restores_previous_document() {
         assert!(app.can_redo_document(kind), "{kind:?} should have redo");
     }
 
-    // In-place project load (as used by F7 quick_load / load_session_from_path) replaces
-    // all four documents without notifying `document_undo`.
+    // Direct in-place loading replaces the documents and both EDA stacks.
     app.load_session_from_path(&proj_path)
         .expect("load Project A into existing session");
 
-    // Stale history is immediately detected on status/dirty queries and dropped before undo/redo.
+    // Old steps must be unavailable on the first status query and dispatch.
     for kind in DocumentKind::ALL {
         let status = app.document_undo_status(kind);
         assert!(!status.can_undo, "{kind:?} stale undo must be hidden");
@@ -1636,9 +1655,23 @@ fn project_load_drops_stale_history_and_never_restores_previous_document() {
         "project_a_board"
     );
     assert!(app.workspace.interactive.eda.top_copper[4 * 16 + 6]);
+    assert!(!app.workspace.interactive.eda.top_copper[4 * 16 + 5]);
     assert!(!app.workspace.interactive.eda.top_copper[4 * 16 + 4]);
     assert_eq!(app.workspace.interactive.sim.load_kn, 37.5);
     assert_eq!(app.workspace.interactive.audio.bpm, 136.0);
+
+    // The loaded PCB is selected first. Return to the grid and exhaust the
+    // new edit to make sure the previous grid history cannot resurface.
+    assert!(app.eda_apply_undoable_edit(EdaEdit::ToggleLayer).unwrap());
+    assert!(app.undo_document(DocumentKind::Eda).unwrap());
+    assert!(!app.undo_document(DocumentKind::Eda).unwrap());
+    let grid = app.document_undo_status(DocumentKind::Eda);
+    assert_eq!((grid.undo_len, grid.redo_len), (0, 1));
+    assert_eq!(
+        app.workspace.interactive.eda.top_copper,
+        author.workspace.interactive.eda.top_copper
+    );
+    assert_eq!(app.eda_board_doc(), author.eda_board_doc());
 
     // Clearing all document histories as a load baseline marks Project A clean with empty stacks.
     app.clear_all_document_histories(true);

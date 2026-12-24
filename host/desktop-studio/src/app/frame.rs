@@ -25,7 +25,7 @@ use crate::viewport::{
 };
 use crate::{
     CachedOcctCadVisMesh, DesktopStudioApp, PlacementTool, VisBufferSceneSource, ZOOM_MAX,
-    ZOOM_MIN, cad_workspace, session, sim_suite_panel, win32_host,
+    ZOOM_MIN, cad_workspace, sim_suite_panel, win32_host,
 };
 
 impl DesktopStudioApp {
@@ -110,10 +110,16 @@ impl DesktopStudioApp {
     /// A composed frame belongs to one upload and one camera. Clear it
     /// before any early return or offline capture can reuse another source.
     pub(crate) fn invalidate_preview_frame(&mut self) {
+        self.invalidate_preview_shading();
+        self.last_cut = Default::default();
+    }
+
+    // A light edit can precede a Media snapshot. Keep the geometry selection
+    // but discard the pixels and submission status for the previous lighting.
+    fn invalidate_preview_shading(&mut self) {
         self.gpu_rgba_scratch.clear();
         self.last_gpu_cut_stats = None;
         self.preview_warning = None;
-        self.last_cut = Default::default();
     }
 
     pub(crate) fn activate_imported_dag(
@@ -175,33 +181,34 @@ impl DesktopStudioApp {
 
     /// Cycles the directional sun preset and re-propagates `VoxelGiGrid` bounce irradiance to GPU.
     pub fn cycle_sun_angle(&mut self) {
-        let material = self
-            .workspace
-            .context
-            .doc
-            .db
-            .get_by_uri(session::SOURCE)
-            .is_some();
-        self.apply_sun_preset(self.sun_angle_idx + 1, material);
+        self.apply_sun_preset(self.sun_angle_idx + 1);
     }
 
-    pub(crate) fn apply_sun_preset(&mut self, idx: usize, material: bool) {
-        self.sun_angle_idx = idx % SUN_PRESETS.len();
-        let p = &SUN_PRESETS[self.sun_angle_idx];
-        // The hero is lit by the same environment whether loaded before
-        // or after the preset. Its painted albedo must not become the light.
-        let environment = if material && self.hero_mesh_active {
-            &self.mutable_grid.dag
-        } else {
-            self.dag()
-        };
-        let gi = build_terrain_gi_grid_with_sun(environment, p.dir, p.sun_col, p.sky_col);
+    pub(crate) fn apply_sun_preset(&mut self, idx: usize) {
+        self.sun_angle_idx = idx;
+        let p = self.refresh_environment(false);
+        self.mode_status = format!("sun: {}", p.label);
+    }
+
+    pub(crate) fn refresh_environment(&mut self, terrain_rebuilt: bool) -> &'static SunPreset {
+        self.sun_angle_idx %= SUN_PRESETS.len();
+        if self.viewport_inspector.quality_mode == ViewportQualityMode::Preview {
+            self.invalidate_preview_shading();
+        }
+        let p = sun_preset(self.active_biome, self.sun_angle_idx).expect("normalized sun preset");
+        // The same environment lights every subject. Loading a project sets
+        // the sun before the mesh, while an artist can change it afterwards.
+        let gi = build_terrain_gi_grid(&self.mutable_grid.dag, p);
         if let Some(ref mut vis) = self.gpu_vis {
             vis.set_sun_direction(p.dir);
-            vis.update_gi_grid(&gi);
+            if terrain_rebuilt && self.vis_scene_source == VisBufferSceneSource::Terrain {
+                vis.upload_scene(&self.mutable_grid.dag, Some(&gi));
+            } else {
+                vis.update_gi_grid(&gi);
+            }
         }
         self.gi_grid = gi;
-        self.mode_status = format!("sun: {}", p.label);
+        p
     }
 
     pub(crate) fn refresh_active_hero(&mut self) {
@@ -629,9 +636,7 @@ impl DesktopStudioApp {
     }
 
     fn render_current_frame(&mut self) -> Result<u64, String> {
-        self.gpu_rgba_scratch.clear();
-        self.last_gpu_cut_stats = None;
-        self.preview_warning = None;
+        self.invalidate_preview_shading();
         let camera_view = self.compute_camera_view();
         if self.showing_material() {
             self.compose_current_frame(&camera_view);
@@ -933,6 +938,9 @@ impl DesktopStudioApp {
             &state,
             instanced.as_ref().map(|(scene, cut)| (*scene, cut)),
             notice,
+            sun_preset(self.active_biome, self.sun_angle_idx)
+                .unwrap_or(&SUN_PRESETS[0])
+                .dir,
         );
     }
 }
@@ -971,21 +979,26 @@ pub(crate) const SUN_PRESETS: [SunPreset; 4] = [
     },
 ];
 
-pub(crate) fn build_terrain_gi_grid(dag: &ClusterDag) -> VoxelGiGrid {
-    build_terrain_gi_grid_with_sun(
-        dag,
-        [0.45, 0.85, 0.30],
-        [2.4, 2.25, 1.95],
-        [0.45, 0.65, 0.95],
-    )
+/// Each biome has its own morning light. Later sun presets are shared.
+pub(crate) fn sun_preset(biome: LevelBiome, idx: usize) -> Option<&'static SunPreset> {
+    match (idx, biome) {
+        (0, LevelBiome::Forest) => Some(&SunPreset {
+            label: "MORNING",
+            dir: [0.38, 0.82, -0.42],
+            sun_col: [2.4, 2.15, 1.55],
+            sky_col: [0.36, 0.62, 0.48],
+        }),
+        (0, LevelBiome::Volcanic) => Some(&SunPreset {
+            label: "MORNING",
+            dir: [-0.62, 0.52, 0.58],
+            sun_col: [2.5, 1.35, 0.75],
+            sky_col: [0.42, 0.24, 0.28],
+        }),
+        _ => SUN_PRESETS.get(idx),
+    }
 }
 
-pub(crate) fn build_terrain_gi_grid_with_sun(
-    dag: &ClusterDag,
-    sun_dir: [f32; 3],
-    sun_col: [f32; 3],
-    sky_col: [f32; 3],
-) -> VoxelGiGrid {
+pub(crate) fn build_terrain_gi_grid(dag: &ClusterDag, sun: &SunPreset) -> VoxelGiGrid {
     let mut gi_grid = VoxelGiGrid::new(24, 12, 24, [-52.0, -2.0, -52.0], 4.5);
     if let Some(level0) = dag.levels.first() {
         let leaf_bricks: Vec<VoxelBrickLod> = level0
@@ -998,7 +1011,7 @@ pub(crate) fn build_terrain_gi_grid_with_sun(
             })
             .collect();
         gi_grid.inject_bricks(&leaf_bricks);
-        gi_grid.propagate_sun_sky_bounce(sun_dir, sun_col, sky_col, 2);
+        gi_grid.propagate_sun_sky_bounce(sun.dir, sun.sun_col, sun.sky_col, 2);
     }
     gi_grid
 }
