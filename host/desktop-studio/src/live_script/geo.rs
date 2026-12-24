@@ -130,10 +130,19 @@ fn run_geo_terrain(
             ),
         ),
         GeoRunSource::Preset(preset_name) => (
-            format!("{base_reply};source=preset;preset={}", clean(preset_name)),
             format!(
-                "Live terrain {} (preset {}; no imported terrain): {}x{} cells, {:.1} m relief",
-                out.asset_name, preset_name, out.ncols, out.nrows, out.elevation_stats.relief_m
+                "{base_reply};source=preset;preset={};origin=synthetic;cellsize_m={}",
+                clean(preset_name),
+                out.cellsize_m
+            ),
+            format!(
+                "Live terrain with synthetic origin · {} (preset {}, no imported terrain) · {}x{} cells at {} m, {:.1} m relief",
+                out.asset_name,
+                preset_name,
+                out.ncols,
+                out.nrows,
+                out.cellsize_m,
+                out.elevation_stats.relief_m
             ),
         ),
     };

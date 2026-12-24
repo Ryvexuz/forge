@@ -46,15 +46,14 @@ pub const DEFAULT_PRESET_GRID_DIM: usize = 33;
 /// Default Geo Studio `elevation_scale` value (1x relief from `generate_synthetic_dem_ascii`).
 #[allow(dead_code)]
 pub const DEFAULT_PRESET_ELEVATION_SCALE: f64 = 14.0;
-/// Default projected CRS for Geo Studio synthetic presets (matches `geo_terrain_bridge::DEFAULT_CRS`).
+/// Synthetic placement of the generator's local (0, 0) in the bridge's
+/// projected frame. This anchor conveys no surveyed location.
 #[allow(dead_code)]
 const PRESET_CRS: &str = "EPSG:32610";
 #[allow(dead_code)]
 const PRESET_XLLCORNER_M: f64 = 595_600.0;
 #[allow(dead_code)]
 const PRESET_YLLCORNER_M: f64 = 5_181_050.0;
-#[allow(dead_code)]
-const PRESET_CELLSIZE_M: f64 = 30.0;
 /// Binary magic header for serialized [`ImportedTerrain`] grids.
 #[allow(dead_code)]
 const GRID_MAGIC: &[u8; 8] = b"BSGEOG01";
@@ -85,7 +84,7 @@ impl fmt::Display for GeoTerrainAdapterError {
 
 impl std::error::Error for GeoTerrainAdapterError {}
 
-/// Validated terrain grid taken unchanged from an imported raster.
+/// Terrain grid from an imported raster or a generated Geo Studio preset.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ImportedTerrain {
     pub asset_name: String,
@@ -317,6 +316,8 @@ pub fn validate_preset_terrain(preset: &PresetTerrain) -> Result<(), GeoTerrainA
 /// generator (`live_link::generate_synthetic_dem_ascii`) so every preset
 /// (`alpine_ridge`, `volcanic_caldera`, `river_canyon`) feeds its actual Studio
 /// terrain shape through `TerrainDemSource::ExplicitGrid`.
+/// The synthetic projected origin preserves the published placement. Keep
+/// the generated horizontal spacing even when the relief is exaggerated.
 #[allow(dead_code)]
 pub fn terrain_from_preset(
     preset: &PresetTerrain,
@@ -370,7 +371,7 @@ pub fn terrain_from_preset(
         nrows: dem.nrows,
         xllcorner: PRESET_XLLCORNER_M,
         yllcorner: PRESET_YLLCORNER_M,
-        cellsize_m: PRESET_CELLSIZE_M,
+        cellsize_m: dem.cellsize,
         elevations_m,
     })
 }
