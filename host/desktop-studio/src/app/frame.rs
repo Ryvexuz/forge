@@ -531,6 +531,8 @@ impl DesktopStudioApp {
             self.jobs_panel.refresh_jobs(&self.bg_pool);
             // After the job rows, so a job shown as completed has its results in.
             self.drain_completions();
+            self.jobs_panel
+                .set_background(self.background_ui_actions(), self.background_mesh_imports());
             let live_verb = self.live_document_verb().map(|(verb, ..)| verb);
             render_jobs_panel(
                 &mut self.framebuffer,

@@ -1,6 +1,7 @@
 //! Command palette and job overlays. Hit testing stays with the shared layout.
 
 use super::*;
+use crate::jobs_panel::{BackgroundSetting, JobPhase};
 
 fn overlay_frame(fb: &mut StudioFramebuffer, header: &str, title: &str) {
     let r = OVERLAY_RECT;
@@ -124,6 +125,15 @@ pub fn render_jobs_panel(
     let on_jobs = panel.active_tab() == JobsPanelTab::Jobs;
     let jobs = panel.jobs_summary();
     let accent = OVERLAY_ACCENT;
+    if let Some(setting) = panel.background() {
+        let label = match setting {
+            BackgroundSetting::Off => "Background jobs off",
+            BackgroundSetting::On => "Background jobs on",
+            BackgroundSetting::ImportsOnly => "Mesh imports on   Other actions off",
+            BackgroundSetting::ActionsOnly => "Mesh imports off   Other actions on",
+        };
+        fb.draw_text(610, 141, 1, label, OVERLAY_MUTED);
+    }
     draw_button(
         fb,
         JOBS_TAB_BTN,
@@ -140,7 +150,7 @@ pub fn render_jobs_panel(
     );
     draw_button(fb, JOBS_REFRESH_BTN, "REFRESH [R]", accent, false);
     draw_button(fb, JOBS_VERIFY_BTN, "VERIFY [V]", accent, false);
-    let can_cancel = on_jobs && panel.selected_job().is_some_and(|row| row.is_cancellable());
+    let can_cancel = panel.can_cancel_selected();
     draw_button(fb, JOBS_CANCEL_BTN, "CANCEL [C]", accent, can_cancel);
     draw_button(fb, JOBS_CLOSE_BTN, "CLOSE", accent, false);
 
@@ -162,18 +172,23 @@ pub fn render_jobs_panel(
         }
         let (name, state, detail, bad) = if on_jobs {
             let job = &panel.jobs()[index];
-            let state = if job.cancel_requested && job.status.is_running() {
-                "Cancelling".to_string()
-            } else if job.status.is_running() {
-                format!("{}%", job.progress_percent())
+            let phase = panel
+                .job_phase(job.job_id)
+                .expect("visible job has a phase");
+            let state = if phase == JobPhase::Running {
+                format!("Running {}%", job.progress_percent())
             } else {
-                job.status.as_str().to_string()
+                phase.as_str().to_string()
             };
             (
                 format!("#{} {}", job.job_id, job.label),
                 state,
-                job.stage.clone(),
-                matches!(job.status, JobStatus::Failed(_)),
+                if matches!(phase, JobPhase::Published | JobPhase::Cancelled) {
+                    String::new()
+                } else {
+                    job.stage.clone()
+                },
+                phase == JobPhase::Failed,
             )
         } else {
             let artifact = &panel.artifacts()[index];
@@ -208,7 +223,17 @@ pub fn render_jobs_panel(
     );
     fb.draw_text(324, 474, 1, "FILES", accent);
     for button in jobs_panel_buttons(studio) {
-        draw_button(fb, button.rect, button.label, accent, false);
+        let selected = matches!(
+            (button.action, panel.background()),
+            (
+                ModeUiAction::BackgroundJobs(true),
+                Some(BackgroundSetting::On)
+            ) | (
+                ModeUiAction::BackgroundJobs(false),
+                Some(BackgroundSetting::Off)
+            )
+        );
+        draw_button(fb, button.rect, button.label, accent, selected);
     }
     for (index, kind) in file_requests(studio).enumerate() {
         draw_button(fb, path_request_btn(index), kind.title(), accent, false);
@@ -220,5 +245,20 @@ pub fn render_jobs_panel(
         "Tab jobs or artifacts | Up/Down select | Esc close | F9 toggle",
         OVERLAY_MUTED,
     );
-    render_overlay_status(fb, status);
+    // Keep the selected job's diagnostic visible after refresh or a change of
+    // session. Restoration errors end with the path of the retained backup.
+    if on_jobs
+        && let Some(job) = panel.selected_job()
+        && let JobStatus::Failed(reason) = &job.status
+    {
+        render_overlay_status(fb, &truncate(status, 88));
+        let color = match panel.job_phase(job.job_id) {
+            Some(JobPhase::Discarded) => accent,
+            _ => OVERLAY_ERROR,
+        };
+        let detail = tail(reason, 88).replace(char::is_control, " ");
+        fb.draw_text(324, 598, 1, &detail, color);
+    } else {
+        render_overlay_status(fb, status);
+    }
 }

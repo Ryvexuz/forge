@@ -21,8 +21,10 @@ use editor_shell::viewport_state::BackgroundJobInfo;
 use foundation::native::resolve_under_root;
 
 use crate::DesktopStudioApp;
-use crate::background_jobs::{BackgroundComputePool, BackgroundJobObserver};
-use crate::bridge_jobs::BridgeJob;
+use crate::background_jobs::{
+    BackgroundComputePool, BackgroundJobOutcome, BackgroundJobPhase, JobSnapshot,
+};
+use crate::bridge_jobs::{BridgeJob, BridgeJobObserver, BridgeJobPhase};
 use crate::project_docs::artifact_index::{
     self, ArtifactIndex, ArtifactProblem, ArtifactRecord, ArtifactReport,
 };
@@ -89,6 +91,52 @@ impl JobStatus {
     }
 }
 
+/// The phase displayed in F9, including the owner's work after computation.
+/// `JobStatus` stays compatible with callers that only need a terminal result.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JobPhase {
+    Queued,
+    Running,
+    Cancelling,
+    /// Computation succeeded. The owner has yet to claim the result.
+    Ready,
+    /// The owner has claimed the result. Cancellation is no longer possible.
+    Publishing,
+    /// A worker with no owner publication completed.
+    Completed,
+    Published,
+    Failed,
+    Discarded,
+    Cancelled,
+}
+
+impl JobPhase {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Queued => "Queued",
+            Self::Running => "Running",
+            Self::Cancelling => "Cancelling",
+            Self::Ready => "Ready",
+            Self::Publishing => "Publishing",
+            Self::Completed => "Completed",
+            Self::Published => "Published",
+            Self::Failed => "Failed",
+            Self::Discarded => "Discarded",
+            Self::Cancelled => "Cancelled",
+        }
+    }
+
+    fn from_status(status: &JobStatus) -> Self {
+        match status {
+            JobStatus::Running => Self::Running,
+            JobStatus::Completed => Self::Completed,
+            JobStatus::Failed(_) => Self::Failed,
+            JobStatus::Cancelled => Self::Cancelled,
+        }
+    }
+}
+
 /// Cloneable, thread-safe, idempotent cancellation token for a tracked job.
 ///
 /// Can wrap a `crate::bridge_jobs::BridgeCancelToken` closure or any other
@@ -151,7 +199,7 @@ pub struct JobRow {
     /// Current stage or terminal summary reported by the worker.
     pub stage: String,
     pub status: JobStatus,
-    /// Whether cooperative cancellation has already been requested from the panel.
+    /// Whether the panel, bridge, or worker pool has received a cancel request.
     pub cancel_requested: bool,
 }
 
@@ -159,8 +207,11 @@ impl JobRow {
     /// Builds a normalized row from a [`BackgroundJobInfo`] snapshot.
     #[must_use]
     pub fn from_info(info: &BackgroundJobInfo, cancel_requested: bool) -> Self {
+        Self::with_status(info, cancel_requested, classify_job_status(info))
+    }
+
+    fn with_status(info: &BackgroundJobInfo, cancel_requested: bool, status: JobStatus) -> Self {
         let progress = normalize_progress(info.progress);
-        let status = classify_job_status(info);
         Self {
             job_id: info.job_id,
             label: info.label.clone(),
@@ -171,21 +222,66 @@ impl JobRow {
         }
     }
 
-    fn apply_publication(&mut self, publication: &JobStatus) {
-        self.stage = match publication {
-            JobStatus::Running if self.status == JobStatus::Completed => {
-                if self.cancel_requested {
-                    "Cancellation requested".into()
+    fn observed(worker: &JobSnapshot, requested: bool) -> (Self, JobPhase) {
+        use BackgroundJobOutcome as Outcome;
+        use BackgroundJobPhase as Worker;
+        let info = &worker.info;
+        let (status, phase) = match worker.phase {
+            Worker::Queued => (JobStatus::Running, JobPhase::Queued),
+            Worker::Running => (JobStatus::Running, JobPhase::Running),
+            Worker::Finished(Outcome::Succeeded) => (JobStatus::Completed, JobPhase::Completed),
+            Worker::Finished(Outcome::Cancelled) => (JobStatus::Cancelled, JobPhase::Cancelled),
+            Worker::Finished(Outcome::Failed | Outcome::Panicked) => {
+                // A plain pool closure returning Err is a typed worker failure.
+                // Legacy JobStatus callers also recognize a cooperative cancel
+                // reply following an actual request. It cannot set the phase.
+                let status = if worker.cancellation_requested {
+                    classify_job_status(info)
                 } else {
-                    "Awaiting publication".into()
-                }
+                    JobStatus::Failed(info.summary.clone())
+                };
+                (status, JobPhase::Failed)
             }
-            JobStatus::Running => return,
-            JobStatus::Completed => "Published".into(),
-            JobStatus::Failed(message) => message.clone(),
-            JobStatus::Cancelled => "Cancelled".into(),
         };
-        self.status = publication.clone();
+        (Self::with_status(info, requested, status), phase)
+    }
+
+    fn apply_publication(&mut self, publication: &Publication, worker: JobPhase) -> JobPhase {
+        let (phase, status, detail) = match publication {
+            Publication::Pending(observer) => match observer.phase() {
+                BridgeJobPhase::Ready => {
+                    (JobPhase::Ready, JobStatus::Running, "Awaiting publication")
+                }
+                BridgeJobPhase::Merging | BridgeJobPhase::Merged => {
+                    (JobPhase::Publishing, JobStatus::Running, "Applying result")
+                }
+                BridgeJobPhase::Cancelled if self.status.is_terminal() => {
+                    (JobPhase::Cancelled, JobStatus::Cancelled, "Cancelled")
+                }
+                _ => return worker,
+            },
+            Publication::Finished(outcome) => match outcome {
+                PublicationOutcome::Published => {
+                    (JobPhase::Published, JobStatus::Completed, "Published")
+                }
+                PublicationOutcome::Cancelled => {
+                    (JobPhase::Cancelled, JobStatus::Cancelled, "Cancelled")
+                }
+                PublicationOutcome::Failed(reason) => (
+                    JobPhase::Failed,
+                    JobStatus::Failed(reason.clone()),
+                    reason.as_str(),
+                ),
+                PublicationOutcome::Discarded(reason) => (
+                    JobPhase::Discarded,
+                    JobStatus::Failed(reason.clone()),
+                    reason.as_str(),
+                ),
+            },
+        };
+        self.status = status;
+        self.stage = detail.to_owned();
+        phase
     }
 
     /// Returns progress rounded to an integer percentage in `0..=100`.
@@ -194,7 +290,8 @@ impl JobRow {
         (normalize_progress(self.progress) * 100.0).round() as u8
     }
 
-    /// Returns `true` when this job is active and cancellation has not yet been requested.
+    /// Whether this row is active with no cancellation request. The panel also
+    /// guards the short, non-cancellable [`JobPhase::Publishing`] interval.
     #[must_use]
     pub const fn is_cancellable(&self) -> bool {
         self.status.is_running() && !self.cancel_requested
@@ -309,27 +406,38 @@ pub struct ArtifactsSummary {
     pub total_disk_bytes: u64,
 }
 
+/// Supplied by the owner after accepting, refusing or rolling back a result.
+#[derive(Debug, Clone)]
+pub(crate) enum PublicationOutcome {
+    Published,
+    Failed(String),
+    Discarded(String),
+    Cancelled,
+}
+
 /// A worker can leave pool history while its owner still holds staged output.
 /// The observer retains only progress and cancellation state.
 #[derive(Clone)]
 enum Publication {
-    Pending(BackgroundJobObserver),
-    Finished(JobStatus),
-}
-
-impl Publication {
-    fn status(&self) -> &JobStatus {
-        match self {
-            Self::Pending(_) => &JobStatus::Running,
-            Self::Finished(status) => status,
-        }
-    }
+    Pending(BridgeJobObserver),
+    Finished(PublicationOutcome),
 }
 
 impl fmt::Debug for Publication {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.status().fmt(f)
+        match self {
+            Self::Pending(observer) => observer.phase().fmt(f),
+            Self::Finished(outcome) => outcome.fmt(f),
+        }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BackgroundSetting {
+    Off,
+    On,
+    ImportsOnly,
+    ActionsOnly,
 }
 
 /// UI-agnostic state for the background jobs and saved project artifacts panel.
@@ -338,6 +446,8 @@ pub struct JobsPanelState {
     open: bool,
     active_tab: JobsPanelTab,
     jobs: Vec<JobRow>,
+    phases: BTreeMap<u64, JobPhase>,
+    background: Option<BackgroundSetting>,
     artifacts: Vec<ArtifactRow>,
     selected: Option<PanelSelection>,
     cancel_tokens: BTreeMap<u64, JobCancelToken>,
@@ -408,6 +518,44 @@ impl JobsPanelState {
     #[must_use]
     pub fn job(&self, job_id: u64) -> Option<&JobRow> {
         self.jobs.iter().find(|row| row.job_id == job_id)
+    }
+
+    /// The last observed phase of a job still present in the panel.
+    #[must_use]
+    pub fn job_phase(&self, job_id: u64) -> Option<JobPhase> {
+        let phase = *self.phases.get(&job_id)?;
+        if self.cancel_requested_ids.contains(&job_id)
+            && matches!(
+                phase,
+                JobPhase::Queued | JobPhase::Running | JobPhase::Ready
+            )
+        {
+            Some(JobPhase::Cancelling)
+        } else {
+            Some(phase)
+        }
+    }
+
+    fn can_cancel(&self, row: &JobRow) -> bool {
+        row.is_cancellable() && self.job_phase(row.job_id) != Some(JobPhase::Publishing)
+    }
+
+    pub(crate) fn can_cancel_selected(&self) -> bool {
+        self.active_tab == JobsPanelTab::Jobs
+            && self.selected_job().is_some_and(|row| self.can_cancel(row))
+    }
+
+    pub(crate) fn set_background(&mut self, actions: bool, imports: bool) {
+        self.background = Some(match (actions, imports) {
+            (false, false) => BackgroundSetting::Off,
+            (true, true) => BackgroundSetting::On,
+            (false, true) => BackgroundSetting::ImportsOnly,
+            (true, false) => BackgroundSetting::ActionsOnly,
+        });
+    }
+
+    pub(crate) fn background(&self) -> Option<BackgroundSetting> {
+        self.background
     }
 
     /// Returns all currently displayed artifact rows.
@@ -517,17 +665,15 @@ impl JobsPanelState {
         let job_id = job.job_id();
         let token = job.cancel_token();
         self.register_cancel_fn(job_id, move || token.cancel());
-        self.publications.insert(
-            job_id,
-            Publication::Pending(job.observer().worker().clone()),
-        );
+        self.publications
+            .insert(job_id, Publication::Pending(job.observer()));
     }
 
     /// Preserve the owner's outcome across worker refreshes, until pruning.
     pub(crate) fn finish_publication(
         &mut self,
         job_id: u64,
-        status: JobStatus,
+        status: PublicationOutcome,
         pool: &BackgroundComputePool,
     ) {
         self.cancel_tokens.remove(&job_id);
@@ -555,38 +701,37 @@ impl JobsPanelState {
     /// longer present in `infos`. An unfinished owner publication remains
     /// selectable even if its worker has already been pruned or detached.
     pub fn refresh_jobs_from_infos(&mut self, infos: &[BackgroundJobInfo]) {
-        let mut live_ids: BTreeSet<_> = infos.iter().map(|i| i.job_id).collect();
-        let mut missing = Vec::new();
-        for (&id, publication) in &self.publications {
-            if let Publication::Pending(worker) = publication
-                && live_ids.insert(id)
-            {
-                missing.push(worker.info());
-            }
+        self.refresh_rows(infos.iter().map(|info| (info, None)));
+    }
+
+    fn refresh_rows<'a>(
+        &mut self,
+        workers: impl Iterator<Item = (&'a BackgroundJobInfo, Option<&'a JobSnapshot>)>,
+    ) {
+        let mut live_ids = BTreeSet::new();
+        self.jobs.clear();
+        self.phases.clear();
+        for (info, worker) in workers {
+            live_ids.insert(info.job_id);
+            self.add_row(info, worker);
         }
-        self.jobs = infos
+        let missing: Vec<_> = self
+            .publications
             .iter()
-            .chain(&missing)
-            .map(|info| {
-                let token_cancelled = self
-                    .cancel_tokens
-                    .get(&info.job_id)
-                    .is_some_and(JobCancelToken::is_cancelled);
-                if token_cancelled {
-                    self.cancel_requested_ids.insert(info.job_id);
+            .filter_map(|(&id, publication)| {
+                if let Publication::Pending(observer) = publication
+                    && live_ids.insert(id)
+                {
+                    Some(observer.worker().snapshot())
+                } else {
+                    None
                 }
-                let cancel_requested = self.cancel_requested_ids.contains(&info.job_id);
-                let mut row = JobRow::from_info(info, cancel_requested);
-                if let Some(publication) = self.publications.get(&info.job_id) {
-                    row.apply_publication(publication.status());
-                }
-                if row.status.is_terminal() {
-                    self.cancel_tokens.remove(&info.job_id);
-                }
-                row
             })
             .collect();
         if !missing.is_empty() {
+            for worker in &missing {
+                self.add_row(&worker.info, Some(worker));
+            }
             self.jobs.sort_by_key(|row| row.job_id);
         }
 
@@ -601,10 +746,43 @@ impl JobsPanelState {
         }
     }
 
+    fn add_row(&mut self, info: &BackgroundJobInfo, worker: Option<&JobSnapshot>) {
+        let id = info.job_id;
+        let publication = self.publications.get(&id);
+        if worker.is_some_and(|worker| worker.cancellation_requested)
+            || self
+                .cancel_tokens
+                .get(&id)
+                .is_some_and(JobCancelToken::is_cancelled)
+            || matches!(publication, Some(Publication::Pending(observer)) if observer.cancellation_requested())
+        {
+            self.cancel_requested_ids.insert(id);
+        }
+        let requested = self.cancel_requested_ids.contains(&id);
+        let (mut row, mut phase) = match worker {
+            Some(worker) => JobRow::observed(worker, requested),
+            None => {
+                // Raw snapshots have no phase information. Preserve the
+                // compatibility classification used by external renderers.
+                let row = JobRow::from_info(info, requested);
+                let phase = JobPhase::from_status(&row.status);
+                (row, phase)
+            }
+        };
+        if let Some(publication) = publication {
+            phase = row.apply_publication(publication, phase);
+        }
+        if row.status.is_terminal() {
+            self.cancel_tokens.remove(&id);
+        }
+        self.phases.insert(id, phase);
+        self.jobs.push(row);
+    }
+
     /// Rebuilds job rows from a live [`BackgroundComputePool`].
     pub fn refresh_jobs(&mut self, pool: &BackgroundComputePool) {
-        let snapshot = pool.snapshot();
-        self.refresh_jobs_from_infos(&snapshot);
+        let snapshot = pool.snapshot_with_phases();
+        self.refresh_rows(snapshot.iter().map(|worker| (&worker.info, Some(worker))));
     }
 
     /// Rebuilds artifact rows from `index` using fast metadata checks under `project_root`.
@@ -706,6 +884,27 @@ impl JobsPanelState {
     /// Jobs are refreshed before loading the artifact index so an invalid
     /// artifact index does not skip job refresh.
     pub fn refresh_from_app(&mut self, app: &DesktopStudioApp) -> Result<(), String> {
+        // A standalone renderer needs the owner's decision as well as the
+        // worker snapshot. Release any handles retained from an older owner.
+        for id in self.publications.keys() {
+            self.cancel_tokens.remove(id);
+            self.cancel_requested_ids.remove(id);
+        }
+        self.publications.clone_from(&app.jobs_panel.publications);
+        for id in self.publications.keys() {
+            if let Some(token) = app.jobs_panel.cancel_tokens.get(id) {
+                self.cancel_tokens.insert(*id, token.clone());
+            }
+            if app.jobs_panel.cancel_requested_ids.contains(id) {
+                self.cancel_requested_ids.insert(*id);
+            }
+        }
+        self.refresh_owned(app)
+    }
+
+    /// Studio has temporarily moved its own panel out of the app for refresh.
+    pub(crate) fn refresh_owned(&mut self, app: &DesktopStudioApp) -> Result<(), String> {
+        self.set_background(app.background_ui_actions(), app.background_mesh_imports());
         self.refresh_jobs(&app.bg_pool);
         let index = app.artifact_index()?;
         let root: Option<PathBuf> = app.project_path().map(|p| {
@@ -737,7 +936,10 @@ impl JobsPanelState {
 
     /// Requests cancellation of the currently selected job via its registered token.
     pub fn cancel_selected(&mut self) -> bool {
-        let Some(job_id) = self.selected_job_id() else {
+        let Some(job_id) = self
+            .selected_job_id()
+            .filter(|_| self.active_tab == JobsPanelTab::Jobs)
+        else {
             self.last_status = Some("no job selected".to_string());
             return false;
         };
@@ -747,7 +949,10 @@ impl JobsPanelState {
     /// Requests cancellation of the currently selected job via both its registered
     /// token and `pool`, refreshing job rows from `pool` afterward.
     pub fn cancel_selected_in_pool(&mut self, pool: &BackgroundComputePool) -> bool {
-        let Some(job_id) = self.selected_job_id() else {
+        let Some(job_id) = self
+            .selected_job_id()
+            .filter(|_| self.active_tab == JobsPanelTab::Jobs)
+        else {
             self.last_status = Some("no job selected".to_string());
             return false;
         };
@@ -765,7 +970,7 @@ impl JobsPanelState {
             if row.cancel_requested {
                 summary.cancel_requested += 1;
             }
-            if row.is_cancellable() {
+            if self.can_cancel(row) {
                 summary.cancellable += 1;
             }
             match row.status {
@@ -833,6 +1038,10 @@ impl JobsPanelState {
             return false;
         }
 
+        if self.job_phase(job_id) == Some(JobPhase::Publishing) {
+            self.last_status = Some(format!("job #{job_id} is publishing"));
+            return false;
+        }
         if self.cancel_requested_ids.contains(&job_id) {
             self.last_status = Some(format!("cancel already requested for job #{job_id}"));
             return false;
@@ -862,7 +1071,7 @@ impl JobsPanelState {
                 && !(matches!(
                     self.publications.get(&job_id),
                     Some(Publication::Pending(_))
-                ) && self.job(job_id).is_some_and(JobRow::is_cancellable))
+                ) && self.job(job_id).is_some_and(|row| self.can_cancel(row)))
             {
                 self.last_status = match self.job(job_id) {
                     Some(row) if row.status.is_terminal() => {
@@ -899,7 +1108,16 @@ impl JobsPanelState {
         if let Some(p) = pool {
             self.refresh_jobs(p);
         }
-        self.last_status = Some(format!("cancelled job #{job_id}"));
+        self.last_status = Some(
+            if self.job_phase(job_id) == Some(JobPhase::Cancelling)
+                && !self.publications.contains_key(&job_id)
+            {
+                // An ordinary worker can ignore a request and complete normally.
+                format!("cancel requested for job #{job_id}")
+            } else {
+                format!("cancelled job #{job_id}")
+            },
+        );
         true
     }
 }

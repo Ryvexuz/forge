@@ -127,7 +127,7 @@ impl DesktopStudioApp {
 
     pub(crate) fn refresh_jobs_panel(&mut self) -> Result<(), String> {
         let mut panel = std::mem::take(&mut self.jobs_panel);
-        let result = panel.refresh_from_app(self);
+        let result = panel.refresh_owned(self);
         self.jobs_panel = panel;
         result
     }
@@ -167,8 +167,11 @@ impl DesktopStudioApp {
                 self.show_jobs_panel_status();
             }
             JobsPanelAction::Cancel => {
-                self.jobs_panel.cancel_selected_in_pool(&self.bg_pool);
-                self.show_jobs_panel_status();
+                if self.jobs_panel.can_cancel_selected()
+                    && self.jobs_panel.cancel_selected_in_pool(&self.bg_pool)
+                {
+                    self.show_jobs_panel_status();
+                }
             }
             JobsPanelAction::SelectPrevious => self.move_jobs_selection(-1),
             JobsPanelAction::SelectNext => self.move_jobs_selection(1),
