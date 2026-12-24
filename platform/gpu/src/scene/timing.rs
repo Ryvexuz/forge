@@ -44,6 +44,7 @@ pub(super) struct Timer {
     active: Option<usize>,
     period_ns: f64,
     latest: Option<GpuTimes>,
+    fresh: Option<GpuTimes>,
 }
 
 /// The queries of the frame being recorded.
@@ -101,6 +102,7 @@ impl Timer {
             active: None,
             period_ns: f64::from(ctx.queue.get_timestamp_period()),
             latest: None,
+            fresh: None,
         })
     }
 
@@ -164,7 +166,14 @@ impl Timer {
                 post_ms: span(6, 7),
                 total_ms: span(0, 7),
             });
+            self.fresh = self.latest;
         }
+    }
+
+    /// As [`Self::take`], for the renderer's own use.
+    pub(super) fn fresh(&mut self) -> Option<GpuTimes> {
+        self.collect();
+        self.fresh.take()
     }
 
     /// The most recent finished measurement, handed out once.

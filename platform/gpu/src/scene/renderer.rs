@@ -3,14 +3,18 @@ use super::describe::Projection;
 use super::describe::{
     Frame, Instance, LightVolume, Material, Mesh, Surface, Vertex, World, is_finite,
 };
+use super::governor::Governor;
 use super::grass::{self, Patch};
 use super::light::{CASCADES, Cascade, MAP_SIZE, View, cascades, depth_range};
-use super::pipelines::{DEPTH, HDR, Layouts, OCCLUSION, Pipelines, SAMPLES};
+use super::pipelines::{
+    COMPACT, DEPTH, DISTANCE, HDR, Layouts, OCCLUSION, Pipelines, SAMPLES, SHADOW,
+};
 use super::texture::{Texture, half, noise};
 use super::timing::{GpuTimes, Part, Timer};
 use super::{MAX_COVERS, MAX_LIGHTS, Vec3, dot, sub, unit};
 use crate::{GpuContext, GpuError};
 use bytemuck::{Pod, Zeroable, cast_slice};
+use std::collections::BTreeMap;
 use std::ops::Range;
 use std::sync::{Arc, Mutex, PoisonError};
 use wgpu::util::{DeviceExt, TextureDataOrder};
@@ -61,7 +65,7 @@ pub(super) struct PackedVertex {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy, Pod, Zeroable)]
+#[derive(Clone, Copy, PartialEq, Pod, Zeroable)]
 pub(super) struct PackedInstance {
     transform: [Vec4; 3],
     material: u32,
@@ -220,6 +224,24 @@ fn append<'a>(
 ) -> Vec<Batch> {
     let mut out: Vec<Batch> = Vec::new();
     for item in items {
+        // Chunks of one mesh that lie next to each other in the index buffer are one draw.
+        if let (Some(last), Some(packed)) = (out.last_mut(), stream.last())
+            && last.instances.len() == 1
+            && *packed == item.packed
+            && let (
+                Shape::Mesh { first, count, base },
+                Shape::Mesh {
+                    first: next,
+                    count: more,
+                    base: same,
+                },
+            ) = (&mut last.shape, item.shape)
+            && *base == same
+            && *first + *count == next
+        {
+            *count += more;
+            continue;
+        }
         let at = stream.len() as u32;
         stream.push(item.packed);
         match out.last_mut() {
@@ -237,8 +259,8 @@ fn append<'a>(
 struct Loaded {
     vertices: wgpu::Buffer,
     indices: wgpu::Buffer,
-    /// Shape and bounding sphere of every mesh.
-    meshes: Vec<(Shape, Vec3, f32)>,
+    /// Shape and bounding sphere of every chunk of every mesh.
+    meshes: Vec<Vec<(Shape, Vec3, f32)>>,
     glass: Vec<bool>,
     items: Vec<Item>,
     grass: Option<wgpu::Buffer>,
@@ -250,12 +272,16 @@ struct Loaded {
 /// Everything sized to the target.
 struct Targets {
     size: (u32, u32),
+    /// Size of the scene before it is enlarged to `size`.
+    inner: (u32, u32),
     color: wgpu::TextureView,
     depth: wgpu::TextureView,
+    distance: wgpu::TextureView,
     occlusion: [wgpu::TextureView; 2],
     resolved: wgpu::TextureView,
     bloom: Vec<wgpu::TextureView>,
     frame: wgpu::BindGroup,
+    distance_from: wgpu::BindGroup,
     occlusion_from: wgpu::BindGroup,
     blur_from: wgpu::BindGroup,
     resolve_from: wgpu::BindGroup,
@@ -349,6 +375,28 @@ impl Stream {
     }
 }
 
+/// How precisely light is stored between passes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Detail {
+    /// Half floats. For captures, comparisons and graphics cards with memory of their own.
+    #[default]
+    Full,
+    /// Half the memory traffic, at a precision that dither hides, and softer textures at grazing
+    /// angles. For integrated graphics, which share memory with the CPU.
+    Compact,
+}
+
+impl Detail {
+    /// What a window on this adapter should use.
+    #[must_use]
+    pub fn suited_to(ctx: &GpuContext) -> Self {
+        match ctx.adapter.get_info().device_type {
+            wgpu::DeviceType::IntegratedGpu => Self::Compact,
+            _ => Self::Full,
+        }
+    }
+}
+
 /// What the last frame drew.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SceneStats {
@@ -384,9 +432,12 @@ pub struct SceneRenderer {
     /// The far cascade as it was last drawn.
     far_shadow: Option<Cascade>,
     timer: Option<Timer>,
+    governor: Governor,
     stats: SceneStats,
     lost: Arc<Mutex<Option<String>>>,
     encodes_srgb: bool,
+    /// Format of the scene before tone mapping.
+    light: wgpu::TextureFormat,
     ctx: Arc<GpuContext>,
 }
 
@@ -395,24 +446,32 @@ impl SceneRenderer {
     ///
     /// The renderer takes over the device's lost callback. Give it a context of its own when
     /// other code needs that callback too.
-    pub fn new(ctx: Arc<GpuContext>, format: wgpu::TextureFormat) -> Result<Self, GpuError> {
+    pub fn new(
+        ctx: Arc<GpuContext>,
+        format: wgpu::TextureFormat,
+        detail: Detail,
+    ) -> Result<Self, GpuError> {
         let lost = Arc::new(Mutex::new(None));
         let seen = lost.clone();
         ctx.device.set_device_lost_callback(move |reason, message| {
             let mut slot = seen.lock().unwrap_or_else(PoisonError::into_inner);
             slot.get_or_insert(format!("{reason:?}: {message}"));
         });
-        guarded(&ctx.clone(), || Self::build(ctx, format, lost))
+        guarded(&ctx.clone(), || Self::build(ctx, format, detail, lost))
     }
 
     fn build(
         ctx: Arc<GpuContext>,
         format: wgpu::TextureFormat,
+        detail: Detail,
         lost: Arc<Mutex<Option<String>>>,
     ) -> Self {
         let device = &ctx.device;
         let layouts = Layouts::new(device);
-        let pipelines = Pipelines::new(device, &layouts, format);
+        let renderable = wgpu::Features::RG11B10UFLOAT_RENDERABLE;
+        let compact = detail == Detail::Compact && ctx.features.contains(renderable);
+        let light = if compact { COMPACT } else { HDR };
+        let pipelines = Pipelines::new(device, &layouts, light, format);
         let uniform = |label, size| {
             device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some(label),
@@ -439,7 +498,7 @@ impl SceneRenderer {
             ..texture(
                 "shadows",
                 extent(MAP_SIZE, MAP_SIZE, CASCADES as u32),
-                DEPTH,
+                SHADOW,
                 1,
             )
         });
@@ -514,7 +573,12 @@ impl SceneRenderer {
             }),
             shadow_layers,
             clamped,
-            tiled: sampler("tiled", wgpu::AddressMode::Repeat, None, 4),
+            tiled: sampler(
+                "tiled",
+                wgpu::AddressMode::Repeat,
+                None,
+                if compact { 2 } else { 4 },
+            ),
             shadow_cmp: sampler("shadow", edge, Some(wgpu::CompareFunction::LessEqual), 1),
             noise,
             split_sum,
@@ -534,9 +598,11 @@ impl SceneRenderer {
             },
             far_shadow: None,
             timer: Timer::new(&ctx),
+            governor: Governor::default(),
             stats: SceneStats::default(),
             lost,
             encodes_srgb: format.is_srgb(),
+            light,
             pipelines,
             layouts,
             ctx,
@@ -557,6 +623,24 @@ impl SceneRenderer {
     /// without timestamp queries.
     pub fn take_gpu_times(&mut self) -> Option<GpuTimes> {
         self.timer.as_mut().and_then(Timer::take)
+    }
+
+    /// Draws the scene at this share of the target's width and height, from 0.5 to 1, and enlarges
+    /// it. The overlay stays at full size. Ends any budget.
+    pub fn set_scale(&mut self, scale: f32) {
+        self.governor = Governor::fixed(scale);
+    }
+
+    /// Lowers and raises the scale so that a frame takes at most `gpu_ms` on the GPU. Without
+    /// timestamp queries the scale stays where it is.
+    pub fn set_budget(&mut self, gpu_ms: f64) {
+        self.governor = Governor::budget(gpu_ms);
+    }
+
+    /// The share of the target's width and height that the next frame is drawn at.
+    #[must_use]
+    pub const fn scale(&self) -> f32 {
+        self.governor.scale()
     }
 
     /// Why the device was lost, once it is. Nothing can be drawn on it any more.
@@ -628,10 +712,20 @@ impl SceneRenderer {
     }
 
     fn draw(&mut self, frame: &Frame, target: &wgpu::TextureView, size: (u32, u32)) {
-        if self.targets.as_ref().is_none_or(|t| t.size != size) {
+        if let Some(times) = self.timer.as_mut().and_then(Timer::fresh) {
+            self.governor.observe(times);
+        }
+        let share = f64::from(self.governor.scale());
+        let inner = [size.0, size.1].map(|v| ((f64::from(v) * share).round() as u32).max(1));
+        let inner = (inner[0], inner[1]);
+        if self
+            .targets
+            .as_ref()
+            .is_none_or(|t| (t.size, t.inner) != (size, inner))
+        {
             // Free the previous set first. Two at once would double the peak.
             self.targets = None;
-            self.targets = Some(self.create_targets(size));
+            self.targets = Some(self.create_targets(size, inner));
         }
         let Some(targets) = &mut self.targets else {
             return;
@@ -642,7 +736,11 @@ impl SceneRenderer {
 
         // ---- What to draw ----
         let view = View::new(&frame.camera, size.0 as f32 / size.1 as f32);
-        let mut moving: Vec<Item> = frame.instances.iter().map(|i| loaded.item(i)).collect();
+        let mut moving: Vec<Item> = frame
+            .instances
+            .iter()
+            .flat_map(|i| loaded.items(i))
+            .collect();
         let mut soup_vertices: Vec<PackedVertex> = Vec::new();
         for soup in frame.soups.iter().filter(|s| !s.vertices.is_empty()) {
             let (center, radius) = bounds(soup.vertices.iter().map(|v| v.position));
@@ -708,15 +806,17 @@ impl SceneRenderer {
             })
             .collect();
         self.sprites.write(&self.ctx, &sprites);
-        let globals = pack_globals(
+        let mut globals = pack_globals(
             frame,
             &view,
             sun,
             &maps,
             &loaded.volume,
-            size,
+            inner,
             self.encodes_srgb,
         );
+        globals.finish[3] = f32::from(u8::from(inner != size));
+        globals.forward[3] = f32::from(u8::from(self.light == COMPACT));
         queue.write_buffer(&self.globals, 0, bytemuck::bytes_of(&globals));
         for ((buffer, _), map) in self.casters.iter().zip(&maps) {
             queue.write_buffer(buffer, 0, cast_slice(&map.matrix));
@@ -815,6 +915,15 @@ impl SceneRenderer {
         let enc = &mut encoder;
         if shades {
             let [rough, smooth] = &targets.occlusion;
+            full(
+                enc,
+                "distance",
+                &p.distance,
+                &targets.distance_from,
+                &targets.distance,
+                None,
+                clear,
+            );
             full(
                 enc,
                 "occlusion",
@@ -920,7 +1029,7 @@ impl SceneRenderer {
         };
     }
 
-    fn create_targets(&self, size: (u32, u32)) -> Targets {
+    fn create_targets(&self, size: (u32, u32), inner: (u32, u32)) -> Targets {
         let device = &self.ctx.device;
         let attach = wgpu::TextureUsages::RENDER_ATTACHMENT;
         let read = attach | wgpu::TextureUsages::TEXTURE_BINDING;
@@ -932,16 +1041,17 @@ impl SceneRenderer {
             })
         };
         let view = |t: wgpu::Texture| t.create_view(&Default::default());
-        let full = extent(size.0, size.1, 1);
-        let half = extent(size.0.div_ceil(2), size.1.div_ceil(2), 1);
-        let color = view(make("scene color", full, HDR, SAMPLES, read, 1));
+        let full = extent(inner.0, inner.1, 1);
+        let half = extent(inner.0.div_ceil(2), inner.1.div_ceil(2), 1);
+        let color = view(make("scene color", full, self.light, SAMPLES, read, 1));
         let depth = view(make("scene depth", full, DEPTH, SAMPLES, read, 1));
-        let resolved = view(make("scene resolved", full, HDR, 1, read, 1));
+        let resolved = view(make("scene resolved", full, self.light, 1, read, 1));
+        let distance = view(make("scene distance", half, DISTANCE, 1, read, 1));
         let occlusion = ["occlusion", "occlusion blurred"]
             .map(|label| view(make(label, half, OCCLUSION, 1, read, 1)));
 
         let mips = BLOOM_LEVELS.min(half.width.max(half.height).ilog2() + 1);
-        let chain = make("bloom", half, HDR, 1, read, mips);
+        let chain = make("bloom", half, self.light, 1, read, mips);
         let bloom: Vec<_> = (0..mips)
             .map(|level| {
                 chain.create_view(&wgpu::TextureViewDescriptor {
@@ -953,7 +1063,7 @@ impl SceneRenderer {
             .collect();
         let overlay = make(
             "overlay",
-            full,
+            extent(size.0, size.1, 1),
             wgpu::TextureFormat::Bgra8Unorm,
             1,
             wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
@@ -966,6 +1076,7 @@ impl SceneRenderer {
         let l = &self.layouts;
         Targets {
             size,
+            inner,
             frame: bind(
                 device,
                 "frame",
@@ -985,6 +1096,12 @@ impl SceneRenderer {
                 device,
                 "occlusion",
                 &l.occlusion,
+                &[globals.clone(), TextureView(&distance)],
+            ),
+            distance_from: bind(
+                device,
+                "distance",
+                &l.distance,
                 &[globals.clone(), TextureView(&depth)],
             ),
             blur_from: bind(
@@ -993,7 +1110,12 @@ impl SceneRenderer {
                 &l.blur,
                 &[TextureView(&occlusion[0])],
             ),
-            resolve_from: bind(device, "resolve", &l.resolve, &[TextureView(&color)]),
+            resolve_from: bind(
+                device,
+                "resolve",
+                &l.resolve,
+                &[TextureView(&color), globals.clone()],
+            ),
             bloom_from: std::iter::once(&resolved)
                 .chain(&bloom)
                 .map(|from| {
@@ -1025,6 +1147,7 @@ impl SceneRenderer {
             },
             color,
             depth,
+            distance,
             occlusion,
             resolved,
             bloom,
@@ -1033,8 +1156,7 @@ impl SceneRenderer {
 }
 
 impl Loaded {
-    fn item(&self, instance: &Instance) -> Item {
-        let (shape, center, radius) = self.meshes[instance.mesh as usize];
+    fn items(&self, instance: &Instance) -> impl Iterator<Item = Item> {
         let t = instance.transform;
         let column = |k: usize| [t[0][k], t[1][k], t[2][k]];
         let [x, y, z] = [column(0), column(1), column(2)];
@@ -1047,15 +1169,18 @@ impl Loaded {
         } else {
             square.iter().sum()
         };
-        Item {
+        let packed = pack_instance(instance);
+        let glass = self.glass[instance.material as usize];
+        let chunks = self.meshes[instance.mesh as usize].iter();
+        chunks.map(move |&(shape, center, radius)| Item {
             shape,
-            packed: pack_instance(instance),
+            packed,
             center: std::array::from_fn(|r| {
                 t[r][0] * center[0] + t[r][1] * center[1] + t[r][2] * center[2] + t[r][3]
             }),
             radius: radius * stretch.sqrt(),
-            glass: self.glass[instance.material as usize],
-        }
+            glass,
+        })
     }
 }
 
@@ -1147,6 +1272,25 @@ fn validate(world: &World) -> Result<(), String> {
     Ok(())
 }
 
+/// Splits a mesh that is both large and dense into cubes, so that a view or a shadow cascade only
+/// draws the part it can see.
+fn chunks_of(vertices: &[Vertex], indices: &[u32]) -> Vec<Vec<[u32; 3]>> {
+    const SIDE_M: f32 = 16.0;
+    const DENSE: usize = 2048;
+    let tris = indices.as_chunks::<3>().0;
+    let (_, radius) = bounds(vertices.iter().map(|v| v.position));
+    if tris.len() < DENSE || radius < SIDE_M {
+        return vec![tris.to_vec()];
+    }
+    let mut cells: BTreeMap<[i32; 3], Vec<[u32; 3]>> = BTreeMap::new();
+    for tri in tris {
+        let [a, b, c] = tri.map(|i| vertices[i as usize].position);
+        let cell = std::array::from_fn(|k| ((a[k] + b[k] + c[k]) / (3.0 * SIDE_M)).floor() as i32);
+        cells.entry(cell).or_default().push(*tri);
+    }
+    cells.into_values().collect()
+}
+
 fn upload_world(ctx: &GpuContext, layouts: &Layouts, world: &World) -> Loaded {
     let device = &ctx.device;
     let buffer = |label, bytes: &[u8], usage| {
@@ -1170,15 +1314,21 @@ fn upload_world(ctx: &GpuContext, layouts: &Layouts, world: &World) -> Loaded {
         indices: i,
     } in &world.meshes
     {
-        let shape = Shape::Mesh {
-            first: indices.len() as u32,
-            count: i.len() as u32,
-            base: vertices.len() as i32,
-        };
-        let (center, radius) = bounds(v.iter().map(|v| v.position));
-        meshes.push((shape, center, radius));
+        let base = vertices.len() as i32;
+        let mut chunks = Vec::new();
+        for tris in chunks_of(v, i) {
+            let used = tris.iter().flatten().map(|&i| v[i as usize].position);
+            let (center, radius) = bounds(used);
+            let shape = Shape::Mesh {
+                first: indices.len() as u32,
+                count: tris.len() as u32 * 3,
+                base,
+            };
+            chunks.push((shape, center, radius));
+            indices.extend(tris.as_flattened());
+        }
+        meshes.push(chunks);
         vertices.extend(v.iter().map(pack_vertex));
-        indices.extend(i);
     }
 
     let mut materials: Vec<PackedMaterial> = world.materials.iter().map(pack_material).collect();
@@ -1245,7 +1395,11 @@ fn upload_world(ctx: &GpuContext, layouts: &Layouts, world: &World) -> Loaded {
             ],
         ),
     };
-    loaded.items = world.instances.iter().map(|i| loaded.item(i)).collect();
+    loaded.items = world
+        .instances
+        .iter()
+        .flat_map(|i| loaded.items(i))
+        .collect();
     loaded
 }
 
@@ -1569,6 +1723,45 @@ mod tests {
         let exact = 1.0 - std::f32::consts::LN_2;
         assert!((scale + bias - exact).abs() < 0.01, "{scale} {bias}");
         assert!(bias < 0.01, "{bias}");
+    }
+
+    #[test]
+    fn chunks_cover_a_mesh_and_neighbours_draw_together() {
+        // A strip of cells 60 m long, dense enough to be split.
+        let vertices: Vec<_> = (0..3002)
+            .map(|i| {
+                Vertex::new(
+                    [(i / 2) as f32 * 0.04, 0.0, (i % 2) as f32],
+                    [0.0, 1.0, 0.0],
+                )
+            })
+            .collect();
+        let indices: Vec<u32> = (0..3000).flat_map(|i| [i, i + 1, i + 2]).collect();
+        let chunks = chunks_of(&vertices, &indices);
+        assert_eq!(chunks.len(), 4);
+        let mut all: Vec<_> = chunks.concat();
+        all.sort_unstable();
+        assert_eq!(all.as_flattened(), indices);
+        assert_eq!(chunks_of(&vertices[..3], &[0, 1, 2]), [vec![[0, 1, 2]]]);
+
+        let item = |first| Item {
+            shape: Shape::Mesh {
+                first,
+                count: 6,
+                base: 0,
+            },
+            packed: pack_instance(&Instance::at(0, 0, [0.0; 3])),
+            center: [0.0; 3],
+            radius: 1.0,
+            glass: false,
+        };
+        // The chunk from 12 to 18 is out of view.
+        let batches = batch([item(6), item(0), item(18)].iter(), &mut Vec::new());
+        let drawn: Vec<_> = batches
+            .iter()
+            .map(|b| (b.shape.triangles(), b.instances.len()))
+            .collect();
+        assert_eq!(drawn, [(4, 1), (2, 1)]);
     }
 
     #[test]

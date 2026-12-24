@@ -1,6 +1,6 @@
 //! Renders to memory: tests, thumbnails, tools and headless hosts.
 use super::describe::{Frame, World};
-use super::renderer::SceneRenderer;
+use super::renderer::{Detail, SceneRenderer};
 use crate::{GpuContext, GpuContextOptions, GpuError, shared_context_with};
 use std::sync::{Arc, mpsc};
 
@@ -43,12 +43,13 @@ pub struct SceneCapture {
 impl SceneCapture {
     /// Opens the shared device, on a hardware adapter unless `WGPU_ADAPTER_NAME` names another.
     pub fn new() -> Result<Self, GpuError> {
-        Self::with_context(shared_context_with(GpuContextOptions::default())?)
+        let ctx = shared_context_with(GpuContextOptions::default())?;
+        Self::with_context(ctx, Detail::Full)
     }
 
-    pub fn with_context(ctx: Arc<GpuContext>) -> Result<Self, GpuError> {
+    pub fn with_context(ctx: Arc<GpuContext>, detail: Detail) -> Result<Self, GpuError> {
         Ok(Self {
-            renderer: SceneRenderer::new(ctx, FORMAT)?,
+            renderer: SceneRenderer::new(ctx, FORMAT, detail)?,
             target: None,
         })
     }

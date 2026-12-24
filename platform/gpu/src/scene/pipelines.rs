@@ -3,7 +3,13 @@ use super::grass::PackedBlade;
 use super::renderer::{PackedInstance, PackedSprite, PackedVertex};
 
 pub(super) const HDR: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
+/// The same at half the size, without alpha. Steps are 1/64 of the value, 1/32 for blue.
+pub(super) const COMPACT: wgpu::TextureFormat = wgpu::TextureFormat::Rg11b10Ufloat;
 pub(super) const DEPTH: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
+/// Millimetres over the depth of a scene, which is finer than the texels of the maps.
+pub(super) const SHADOW: wgpu::TextureFormat = wgpu::TextureFormat::Depth16Unorm;
+/// Distance along the view at half size.
+pub(super) const DISTANCE: wgpu::TextureFormat = wgpu::TextureFormat::R32Float;
 /// Open share and view distance of screen-space occlusion.
 pub(super) const OCCLUSION: wgpu::TextureFormat = wgpu::TextureFormat::Rg16Float;
 pub(super) const SAMPLES: u32 = 4;
@@ -14,6 +20,7 @@ pub(super) struct Layouts {
     /// Just the globals. The depth pass cannot read the occlusion that is made from it.
     pub globals: wgpu::BindGroupLayout,
     pub world: wgpu::BindGroupLayout,
+    pub distance: wgpu::BindGroupLayout,
     pub occlusion: wgpu::BindGroupLayout,
     pub blur: wgpu::BindGroupLayout,
     pub resolve: wgpu::BindGroupLayout,
@@ -81,9 +88,10 @@ impl Layouts {
                 "world",
                 &[storage, image(D2Array), image(D2Array), image(D3)],
             ),
-            occlusion: layout("occlusion", &[uniform, depth(D2, true)]),
+            distance: layout("distance", &[uniform, depth(D2, true)]),
+            occlusion: layout("occlusion", &[uniform, texture(float(false), D2, false)]),
             blur: layout("blur", &[image(D2)]),
-            resolve: layout("resolve", &[texture(float(false), D2, true)]),
+            resolve: layout("resolve", &[texture(float(false), D2, true), uniform]),
             bloom: layout("bloom", &[image(D2), filtering]),
             present: layout(
                 "present",
@@ -167,6 +175,7 @@ impl Recipe<'_> {
 pub(super) struct Pipelines {
     pub shadow: wgpu::RenderPipeline,
     pub depth: wgpu::RenderPipeline,
+    pub distance: wgpu::RenderPipeline,
     pub occlusion: wgpu::RenderPipeline,
     pub blur: wgpu::RenderPipeline,
     pub mesh: wgpu::RenderPipeline,
@@ -186,15 +195,27 @@ macro_rules! wgsl {
 }
 
 /// Every shader module, by name.
-pub(super) const SHADERS: [(&str, &str); 7] = [
-    ("scene", wgsl!("globals.wgsl", "scene.wgsl")),
+pub(super) const SHADERS: [(&str, &str); 8] = [
+    ("scene", wgsl!("globals.wgsl", "stored.wgsl", "scene.wgsl")),
     ("shadow", wgsl!("shadow.wgsl")),
+    (
+        "distance",
+        wgsl!("globals.wgsl", "fullscreen.wgsl", "distance.wgsl"),
+    ),
     (
         "occlusion",
         wgsl!("globals.wgsl", "fullscreen.wgsl", "occlusion.wgsl"),
     ),
     ("blur", wgsl!("fullscreen.wgsl", "blur.wgsl")),
-    ("resolve", wgsl!("fullscreen.wgsl", "resolve.wgsl")),
+    (
+        "resolve",
+        wgsl!(
+            "globals.wgsl",
+            "stored.wgsl",
+            "fullscreen.wgsl",
+            "resolve.wgsl"
+        ),
+    ),
     ("bloom", wgsl!("fullscreen.wgsl", "bloom.wgsl")),
     (
         "present",
@@ -206,15 +227,24 @@ impl Pipelines {
     pub(super) fn new(
         device: &wgpu::Device,
         layouts: &Layouts,
+        light: wgpu::TextureFormat,
         target: wgpu::TextureFormat,
     ) -> Self {
-        let [scene, shadow, occlusion, blur, resolve, bloom, present] =
-            SHADERS.map(|(label, source)| {
-                device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                    label: Some(label),
-                    source: wgpu::ShaderSource::Wgsl(source.into()),
-                })
-            });
+        let [
+            scene,
+            shadow,
+            distance,
+            occlusion,
+            blur,
+            resolve,
+            bloom,
+            present,
+        ] = SHADERS.map(|(label, source)| {
+            device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some(label),
+                source: wgpu::ShaderSource::Wgsl(source.into()),
+            })
+        });
 
         use wgpu::VertexStepMode::{Instance, Vertex};
         const fn stride<T>() -> u64 {
@@ -260,7 +290,7 @@ impl Pipelines {
             fragment: Some("fs_mesh"),
             buffers: &meshes,
             strip: false,
-            format: HDR,
+            format: light,
             blend: None,
             // The depth pass has already kept the nearest surface.
             depth: depth(false, wgpu::CompareFunction::GreaterEqual),
@@ -291,7 +321,7 @@ impl Pipelines {
                 fragment: None,
                 buffers: &positions,
                 depth: Some(wgpu::DepthStencilState {
-                    format: DEPTH,
+                    format: SHADOW,
                     depth_write_enabled: true,
                     depth_compare: wgpu::CompareFunction::LessEqual,
                     stencil: Default::default(),
@@ -350,6 +380,14 @@ impl Pipelines {
             }
             .build(device),
             mesh: mesh.build(device),
+            distance: full(
+                "distance",
+                &layouts.distance,
+                &distance,
+                "fs_distance",
+                DISTANCE,
+                None,
+            ),
             occlusion: full(
                 "occlusion",
                 &layouts.occlusion,
@@ -371,7 +409,7 @@ impl Pipelines {
                 &layouts.resolve,
                 &resolve,
                 "fs_resolve",
-                HDR,
+                light,
                 None,
             ),
             bright: full(
@@ -379,7 +417,7 @@ impl Pipelines {
                 &layouts.bloom,
                 &bloom,
                 "fs_bright",
-                HDR,
+                light,
                 None,
             ),
             shrink: full(
@@ -387,7 +425,7 @@ impl Pipelines {
                 &layouts.bloom,
                 &bloom,
                 "fs_shrink",
-                HDR,
+                light,
                 None,
             ),
             grow: full(
@@ -395,7 +433,7 @@ impl Pipelines {
                 &layouts.bloom,
                 &bloom,
                 "fs_grow",
-                HDR,
+                light,
                 Some(ADDED),
             ),
             present: full(

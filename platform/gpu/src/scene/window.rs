@@ -1,6 +1,6 @@
 //! Renders into a native window.
 use super::describe::{Frame, World};
-use super::renderer::SceneRenderer;
+use super::renderer::{Detail, SceneRenderer};
 use crate::{GpuContextOptions, GpuError, NativeSurfaceTarget, RenderSurface};
 
 /// A [`SceneRenderer`] on a vsynced window surface.
@@ -29,7 +29,9 @@ impl SceneWindow {
         };
         // SAFETY: The caller guarantees that the handles are valid and outlive the surface.
         let surface = unsafe { RenderSurface::from_native(target, options, width, height)? };
-        let renderer = SceneRenderer::new(surface.context().clone(), surface.format())?;
+        let ctx = surface.context().clone();
+        let detail = Detail::suited_to(&ctx);
+        let renderer = SceneRenderer::new(ctx, surface.format(), detail)?;
         Ok(Self { surface, renderer })
     }
 

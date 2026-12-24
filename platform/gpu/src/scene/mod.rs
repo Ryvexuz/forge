@@ -12,11 +12,13 @@
 //!
 //! The picture is made in this order: three stabilised shadow cascades, a multisampled depth
 //! pass, ambient occlusion from that depth, the lit scene in half floats, a weighted resolve,
-//! bloom, then tone mapping with the overlay on top.
+//! bloom, then tone mapping with the overlay on top. [`SceneRenderer::set_budget`] trades scene
+//! resolution for speed on slow adapters, and the overlay stays at full size.
 //!
 //! [`SceneCapture`] renders to memory and [`SceneWindow`] to a native window.
 mod capture;
 mod describe;
+mod governor;
 mod grass;
 mod light;
 mod pipelines;
@@ -31,7 +33,7 @@ pub use describe::{
     Mesh, PointLight, Post, Projection, Sky, Soup, Sprite, Sun, Surface, SurfaceTexture, Vertex,
     World,
 };
-pub use renderer::{SceneRenderer, SceneStats};
+pub use renderer::{Detail, SceneRenderer, SceneStats};
 pub use texture::{Texture, noise};
 pub use timing::GpuTimes;
 pub use window::SceneWindow;

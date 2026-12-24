@@ -13,7 +13,7 @@ struct Globals {
     eye: vec4<f32>,         // w: seconds
     right: vec4<f32>,       // scaled to the frustum edge; w: radians per pixel
     up: vec4<f32>,          // scaled to the frustum edge; w: near plane
-    forward: vec4<f32>,
+    forward: vec4<f32>,     // w: 1 when light is stored in the compact format
     sun_dir: vec4<f32>,     // towards the sun
     sun_color: vec4<f32>,   // w: disc radiance
     // Sky colours are in display space, where blends between them look even.
@@ -29,6 +29,6 @@ struct Globals {
     volume_origin: vec4<f32>,   // w: 1 / spacing
     volume_size: vec4<f32>, // w: 1 when there is a volume
     post: vec4<f32>,        // exposure, bloom, saturation, contrast
-    finish: vec4<f32>,      // vignette, occlusion, 1 when the target encodes sRGB
+    finish: vec4<f32>,      // vignette, occlusion, 1 when the target encodes sRGB, 1 when enlarged
     lights: array<Light, 16>,
 };

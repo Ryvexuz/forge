@@ -1,9 +1,9 @@
 //! Properties of `gpu::scene`, checked on small synthetic scenes.
 use gpu::GpuError;
 use gpu::scene::{
-    Blade, Camera, CapturedImage, Clouds, Cone, Cover, Environment, Frame, Instance, LightVolume,
-    Material, Mesh, PointLight, Projection, SceneCapture, Soup, Sprite, Surface, SurfaceTexture,
-    Texture, Vertex, World,
+    Blade, Camera, CapturedImage, Clouds, Cone, Cover, Detail, Environment, Frame, Instance,
+    LightVolume, Material, Mesh, PointLight, Projection, SceneCapture, Soup, Sprite, Surface,
+    SurfaceTexture, Texture, Vertex, World,
 };
 use std::f32::consts::PI;
 use std::sync::{Mutex, MutexGuard, PoisonError};
@@ -656,6 +656,70 @@ fn the_overlay_lands_exactly_and_only_where_it_covers() {
             scene.capture(&short, w, h),
             Err(GpuError::InvalidInput(_))
         ));
+    });
+}
+
+#[test]
+fn a_smaller_scene_keeps_the_picture_and_a_sharp_overlay() {
+    let _gpu = serial();
+    let mut scene = capture(&busy_world());
+    with_busy_frame(|frame| {
+        let (w, h) = (320, 180);
+        let mut overlay = vec![0; (w * h * 4) as usize];
+        for at in (0..overlay.len()).step_by(28) {
+            overlay[at..at + 4].copy_from_slice(&[9, 80, 200, 255]);
+        }
+        let frame = Frame {
+            overlay: Some(&overlay),
+            ..*frame
+        };
+        let full = scene.capture(&frame, w, h).expect("render");
+        scene.renderer_mut().set_scale(0.6);
+        let small = scene.capture(&frame, w, h).expect("render");
+        let (mut off, mut count) = (0.0, 0.0);
+        for i in 0..w * h {
+            let [a, b] = [&full, &small].map(|image| image.pixel(i % w, i / w));
+            if i % 7 == 0 {
+                assert_eq!(b, [200, 80, 9]);
+            } else {
+                off += (0..3).map(|k| f32::from(a[k].abs_diff(b[k]))).sum::<f32>() / 3.0;
+                count += 1.0;
+            }
+        }
+        assert_ne!(full, small);
+        assert!(off / count < 4.0, "{} levels apart", off / count);
+        scene.renderer_mut().set_scale(1.0);
+        assert_eq!(scene.capture(&frame, w, h).expect("render"), full);
+    });
+}
+
+#[test]
+fn the_compact_format_shows_the_same_picture() {
+    let _gpu = serial();
+    let world = busy_world();
+    let mut full = capture(&world);
+    let ctx = full.renderer().context().clone();
+    with_busy_frame(|frame| {
+        let size = (320, 180);
+        let a = full.capture(frame, size.0, size.1).expect("render");
+        let mut compact = SceneCapture::with_context(ctx, Detail::Compact).expect("renderer");
+        compact.load(&world).expect("load");
+        let b = compact.capture(frame, size.0, size.1).expect("render");
+        // The mean keeps its sign, so dither averages out and a shift in colour does not.
+        for k in 0..3 {
+            let sum = |image: &CapturedImage| -> f64 {
+                let pixels = image.rgba.as_chunks::<4>().0.iter();
+                pixels.map(|p| f64::from(p[k])).sum()
+            };
+            let shift = (sum(&a) - sum(&b)) / f64::from(size.0 * size.1);
+            assert!(shift.abs() < 1.0, "channel {k} moved by {shift}");
+        }
+        let far = a
+            .rgba
+            .iter()
+            .zip(&b.rgba)
+            .filter(|(x, y)| x.abs_diff(**y) > 8);
+        assert!(far.count() < a.rgba.len() / 200);
     });
 }
 

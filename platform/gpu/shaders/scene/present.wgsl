@@ -30,10 +30,46 @@ fn decode(c: vec3<f32>) -> vec3<f32> {
     return select(high, c / 12.92, c <= vec3<f32>(0.04045));
 }
 
+// Catmull-Rom in five fetches. It works on compressed light, so its sharpening does not ring
+// around highlights.
+fn enlarged(uv: vec2<f32>) -> vec3<f32> {
+    let size = vec2<f32>(textureDimensions(scene));
+    let at = uv * size;
+    let center = floor(at - 0.5) + 0.5;
+    let f = at - center;
+    let w0 = f * (-0.5 + f * (1.0 - 0.5 * f));
+    let w1 = 1.0 + f * f * (-2.5 + 1.5 * f);
+    let w2 = f * (0.5 + f * (2.0 - 1.5 * f));
+    let w3 = f * f * (-0.5 + 0.5 * f);
+    let w12 = w1 + w2;
+    let t0 = (center - 1.0) / size;
+    let t12 = (center + w2 / w12) / size;
+    let t3 = (center + 2.0) / size;
+    var places = array<vec3<f32>, 5>(
+        vec3<f32>(t12.x, t0.y, w12.x * w0.y),
+        vec3<f32>(t0.x, t12.y, w0.x * w12.y),
+        vec3<f32>(t12.x, t12.y, w12.x * w12.y),
+        vec3<f32>(t3.x, t12.y, w3.x * w12.y),
+        vec3<f32>(t12.x, t3.y, w12.x * w3.y),
+    );
+    var sum = vec4<f32>(0.0);
+    for (var i = 0; i < 5; i = i + 1) {
+        let c = textureSampleLevel(scene, linear_clamp, places[i].xy, 0.0).rgb;
+        sum = sum + vec4<f32>(c / (1.0 + max(c.r, max(c.g, c.b))), 1.0) * places[i].z;
+    }
+    let light = clamp(sum.rgb / sum.a, vec3<f32>(0.0), vec3<f32>(0.995));
+    return light / (1.0 - max(light.r, max(light.g, light.b)));
+}
+
 @fragment
 fn fs_present(in: Quad) -> @location(0) vec4<f32> {
     let at = vec2<i32>(in.clip.xy);
-    var color = textureLoad(scene, at, 0).rgb;
+    var color: vec3<f32>;
+    if (g.finish.w > 0.5) {
+        color = enlarged(in.uv);
+    } else {
+        color = textureLoad(scene, at, 0).rgb;
+    }
     color = color + textureSampleLevel(bloom, linear_clamp, in.uv, 0.0).rgb * g.post.y;
     let off = in.uv - 0.5;
     color = color * g.post.x * (1.0 - g.finish.x * dot(off, off));

@@ -851,6 +851,9 @@ impl GpuContext {
             if avail.contains(wgpu::Features::TIMESTAMP_QUERY) {
                 features |= wgpu::Features::TIMESTAMP_QUERY;
             }
+            if avail.contains(wgpu::Features::RG11B10UFLOAT_RENDERABLE) {
+                features |= wgpu::Features::RG11B10UFLOAT_RENDERABLE;
+            }
             let hw_rt = wgpu::Features::EXPERIMENTAL_RAY_TRACING_ACCELERATION_STRUCTURE
                 | wgpu::Features::EXPERIMENTAL_RAY_QUERY;
             if avail.contains(hw_rt) {

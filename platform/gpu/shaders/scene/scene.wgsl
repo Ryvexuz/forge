@@ -119,6 +119,17 @@ fn sunlight(pos: vec3<f32>, normal: vec3<f32>) -> f32 {
     return lit + open;
 }
 
+// The same from a single fetch, for things too small to show a soft edge.
+fn sunlight_at(pos: vec3<f32>) -> f32 {
+    for (var i = 0; i < 3; i = i + 1) {
+        let at = (g.shadow[i] * vec4<f32>(pos + g.sun_dir.xyz * (g.texels[i] * 1.5), 1.0)).xyz;
+        if (min(min(at.x, 1.0 - at.x), min(at.y, 1.0 - at.y)) > 0.01 && at.z < 1.0) {
+            return textureSampleCompareLevel(shadows, shadow_cmp, at.xy, i, at.z);
+        }
+    }
+    return 1.0;
+}
+
 // ---- Ambient ------------------------------------------------------------------------------------
 
 struct Indirect {
@@ -525,7 +536,7 @@ fn fs_mesh(in: MeshOut) -> @location(0) vec4<f32> {
     color = color + mirror * (s.f0 * table.x + table.y) * shut;
 
     color = color + look.emissive * in.color.rgb;
-    return vec4<f32>(hazed(color, in.world) * info.z, info.z);
+    return vec4<f32>(stored(hazed(color, in.world) * info.z, in.clip.xy), info.z);
 }
 
 // ---- Grass --------------------------------------------------------------------------------------
@@ -550,6 +561,13 @@ fn vs_blade(
     let dist = length(to_eye);
     // Every blade has its own reach, so a meadow thins with distance instead of ending.
     let reach = 16.0 + 26.0 * fract(shape.x * 7.31 + shape.w * 3.17);
+    if (dist > reach) {
+        // Behind the far side of the clip volume, so nothing more is spent on it.
+        var none: BladeOut;
+        none.clip = vec4<f32>(0.0, 0.0, -1.0, 1.0);
+        none.color = vec3<f32>(0.0);
+        return none;
+    }
     let grow = smoothstep(reach, reach * 0.72, dist);
     let yaw = shape.x * 6.2832;
     let across = vec3<f32>(cos(yaw), 0.0, sin(yaw));
@@ -565,7 +583,7 @@ fn vs_blade(
         + vec3<f32>(lean.x * bend, along - 0.25 * bend * dot(lean, lean), lean.z * bend) * tall;
 
     let up = normalize(vec3<f32>(lean.x * along * 0.5, 1.0, lean.z * along * 0.5));
-    let lit = sunlight(root + vec3<f32>(0.0, tall * 0.6, 0.0), vec3<f32>(0.0, 1.0, 0.0));
+    let lit = sunlight_at(root + vec3<f32>(0.0, tall * 0.6, 0.0));
     let tip = tint.rgb * tint.rgb;
     let albedo = tip * mix(0.28, 1.0, along);
     let back = pow(max(dot(-to_eye / max(dist, 0.01), g.sun_dir.xyz), 0.0), 2.0);
@@ -586,7 +604,7 @@ fn vs_blade(
 
 @fragment
 fn fs_blade(in: BladeOut) -> @location(0) vec4<f32> {
-    return vec4<f32>(in.color, 1.0);
+    return vec4<f32>(stored(in.color, in.clip.xy), 1.0);
 }
 
 // ---- Sprites ------------------------------------------------------------------------------------
@@ -686,5 +704,5 @@ fn fs_sky(in: SkyOut) -> @location(0) vec4<f32> {
         let core = to_linear(mix(g.glow.rgb, vec3<f32>(1.0), 0.6)) * g.sun_color.w;
         color = color + core * (disc + corona * 0.06) * (1.0 - 0.75 * cover);
     }
-    return vec4<f32>(color, 1.0);
+    return vec4<f32>(stored(color, in.clip.xy), 1.0);
 }
