@@ -46,7 +46,7 @@ pub(super) fn prepare_daw_mixdown(
                 })
                 .map_err(|e| e.to_string())?;
             drop(project);
-            run_daw_mixdown(ctx, &live.spec, dir, db)
+            run_daw_mixdown(ctx, &live.spec, dir.begin()?, db)
         }),
     })
 }

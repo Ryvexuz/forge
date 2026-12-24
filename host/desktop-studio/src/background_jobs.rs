@@ -218,7 +218,12 @@ struct RunnableJob {
     detached: bool,
 }
 
+/// Only a real window has a process-exit waiter. Every worker holds the
+/// pool until after its closure, result ownership and final callbacks unwind.
+pub(crate) type WindowLifetime = std::sync::mpsc::Sender<std::convert::Infallible>;
+
 struct PoolInner {
+    window: Option<WindowLifetime>,
     max_concurrent: usize,
     max_finished_jobs: usize,
     running_workers: usize,
@@ -508,6 +513,7 @@ impl BackgroundComputePool {
     pub fn with_limits(max_concurrent: usize, max_finished_jobs: usize) -> Self {
         Self {
             inner: Arc::new(Mutex::new(PoolInner {
+                window: None,
                 max_concurrent: max_concurrent.max(1),
                 max_finished_jobs,
                 running_workers: 0,
@@ -515,6 +521,24 @@ impl BackgroundComputePool {
                 jobs: Vec::new(),
                 queue: VecDeque::new(),
             })),
+        }
+    }
+
+    pub(crate) fn attach_window(&mut self, window: WindowLifetime) {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).window = Some(window);
+    }
+
+    /// Project replacement cancels the old pool without waiting on writes.
+    /// Both pools belong to the same window until their last worker exits.
+    pub(crate) fn inherit_window(&mut self, previous: &Self) {
+        let window = previous
+            .inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .window
+            .clone();
+        if let Some(window) = window {
+            self.attach_window(window);
         }
     }
 

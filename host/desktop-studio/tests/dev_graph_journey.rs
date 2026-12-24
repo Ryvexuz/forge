@@ -260,7 +260,17 @@ fn assign_graph(app: &mut App) {
     assert_eq!(request(app, "query graph"), draft);
     assert_eq!(document(app), dev);
     assert_eq!(pixels(app), old);
-    app.run_script_text("graph_assign 1 0").unwrap();
+    let err = app.run_script_text("graph_assign 1 0").unwrap_err();
+    assert!(err.contains("output blend"), "{err}");
+    assert_eq!(request(app, "query graph"), draft);
+    assert_eq!(document(app), dev);
+    assert_eq!(pixels(app), old);
+    app.run_script_text(
+        "graph_add image.blend 200 0 0.75\ngraph_connect 0 2 a\ngraph_connect 1 2 b",
+    )
+    .unwrap();
+    let draft = request(app, "query graph");
+    app.run_script_text("graph_assign 2 0").unwrap();
     assert_eq!(request(app, "query graph"), draft);
     assert!(!app.unsaved_documents().contains(&"Graph draft"));
     assert_ne!(pixels(app), old);

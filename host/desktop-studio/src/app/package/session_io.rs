@@ -136,6 +136,32 @@ impl DesktopStudioApp {
         }
     }
 
+    /// Removing either record also removes its provenance and every incoming
+    /// edge. As with artwork, a retained map must not silently lose an input.
+    fn check_imported_terrain_removal(&self) -> Result<(), String> {
+        let db = &self.workspace.context.doc.db;
+        let cache = [LAST_IMPORTED_TERRAIN_URI, LAST_IMPORTED_TERRAIN_GRID_URI];
+        for uri in cache {
+            let Some(record) = db.get_by_uri(uri) else {
+                continue;
+            };
+            if db.provenance(record.id).is_some() {
+                return Err(format!("Cannot discard stored provenance for {uri}"));
+            }
+            for id in db.dependents(record.id) {
+                if let Some(asset) = db.get(id)
+                    && !cache.contains(&asset.uri.as_str())
+                {
+                    return Err(format!(
+                        "Cannot replace terrain still used by {}",
+                        asset.uri
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// A cached grid belongs to the session that imported it. Even an identical
     /// saved path and dimensions can refer to new elevations after a reload.
     /// Let the incoming project's remembered terrain resolve from its own doc.
@@ -318,7 +344,10 @@ impl DesktopStudioApp {
     pub fn apply_session(&mut self, data: &StudioSessionData) -> Result<(), String> {
         self.check_session_replacement()?;
         let library_dir = self.material_library_dir();
-        self.apply_session_in(data, &library_dir)
+        // A direct legacy header import has no incoming project or documents.
+        // A named load always resolves its own terrain, even at the same path.
+        let keep_terrain = data.is_settings_only() && data.studio_docs().next().is_none();
+        self.apply_session_in(data, &library_dir, keep_terrain)
     }
 
     /// Both entry points check pending edits before resolving files. Prepare
@@ -327,6 +356,7 @@ impl DesktopStudioApp {
         &mut self,
         data: &StudioSessionData,
         library_dir: &Path,
+        keep_terrain: bool,
     ) -> Result<(), String> {
         let policy = self.session_files.policy.as_ref();
         if let Some(policy) = policy {
@@ -347,6 +377,9 @@ impl DesktopStudioApp {
             return Err("Save your model before replacing it".into());
         }
         let prepared_docs = project_docs::prepare_all_in(data, library_dir, policy)?;
+        if !keep_terrain {
+            self.check_imported_terrain_removal()?;
+        }
         // The Offline Mix remains open even when another studio is visible.
         // Refuse before replacing any project state, including artwork and DB.
         if self.mix.is_some()
@@ -471,7 +504,9 @@ impl DesktopStudioApp {
             self.restore_terrain_to_visbuffer();
         }
         self.clear_imported_mesh();
-        self.clear_imported_terrain_cache();
+        if !keep_terrain {
+            self.clear_imported_terrain_cache();
+        }
         self.mode_status = format!(
             "{} ({})",
             if data.is_settings_only() {
@@ -511,7 +546,7 @@ impl DesktopStudioApp {
             self.bind_graph_library(library_dir);
         }
         self.linked_baseline = linked_baseline;
-        self.apply_project_docs(data);
+        self.apply_project_docs(data, keep_terrain);
 
         // Equal documents also replace the old owner's undo and redo stacks.
         // Direct installs keep unknown save points. F7 and fresh Open explicitly
@@ -599,7 +634,7 @@ impl DesktopStudioApp {
         let (data, key, digest) =
             session::storage::Projects::open_with_policy(path, self.session_files.policy.as_ref())?;
         let folder = key.parent().ok_or("Missing project folder")?;
-        self.apply_session_in(&data, folder)?;
+        self.apply_session_in(&data, folder, false)?;
         self.material_panel.beside(&key);
         self.session_files.remember(key, digest);
         if let Some((_, text)) = &data.model {
