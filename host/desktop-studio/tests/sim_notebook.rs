@@ -333,3 +333,119 @@ fn matrix_literals_run_in_sim_and_publish_csv_svg_to_asset_db() {
     assert!(app.notebook_output().is_none());
     assert!(app.publish_notebook_output(&mut db).is_err());
 }
+
+/// The plot slot's pixels must be the cell's rendered plot.
+fn shows_plot(app: &App, cell: &str, slot: usize) {
+    let plot = app.notebook_output().unwrap().plot(cell).unwrap();
+    let top = 176 + slot * 236;
+    for (j, p) in plot.rgba.as_chunks::<4>().0.iter().enumerate() {
+        assert_eq!(
+            app.framebuffer().pixels()[(top + j / 400) * 1280 + 824 + j % 400],
+            rgb(p[0], p[1], p[2]),
+            "{cell} pixel {j}"
+        );
+    }
+}
+
+#[test]
+fn matlab_spectral_tutorial_opens_edits_saves_and_publishes() {
+    let book = fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../domains/sim/matrix-lang/examples/basic_spectral_analysis.book"),
+    )
+    .unwrap()
+    .replace("\r\n", "\n");
+    let mut app = App::new_cpu_preview();
+    app.select_studio(StudioId::SimAnalysis);
+    let dir = scratch::create_dir(foundation::native::resolve_scratch_dir(None), "spectral");
+    let path = dir.join("spectral.book");
+    fs::write(&path, &book).unwrap();
+    app.open_notebook(&path).unwrap();
+    assert_eq!(app.mode_status, "All cells ran");
+    capture(&mut app, &dir, "signal-page");
+
+    app.execute_mode_ui_action(ModeUiAction::Notebook(Action::Next))
+        .unwrap();
+    capture(&mut app, &dir, "figure-page");
+    shows_plot(&app, "spectrum", 0);
+    shows_plot(&app, "centered", 1);
+    // 15 Hz one-sided, and -40 Hz on the centred axis.
+    click(&mut app, 921, 250);
+    assert!(
+        app.mode_status.starts_with("sample 150: x = 15, "),
+        "{}",
+        app.mode_status
+    );
+    click(&mut app, 904, 486);
+    assert!(
+        app.mode_status.starts_with("sample 100: x = -40, "),
+        "{}",
+        app.mode_status
+    );
+
+    let mut db = asset_db::AssetDb::new();
+    let published = app.publish_notebook_output(&mut db).unwrap();
+    assert_eq!(
+        published.svg_uris,
+        [
+            "notebook://spectral/centered.svg",
+            "notebook://spectral/spectrum.svg"
+        ]
+    );
+    for (uri, cell) in published.svg_uris.iter().zip(["centered", "spectrum"]) {
+        let svg = &db.get_by_uri(uri).unwrap().payload;
+        let doc = app.notebook_output().unwrap();
+        assert_eq!(svg.as_slice(), doc.plot(cell).unwrap().svg.as_bytes());
+    }
+    let values = db.get_by_uri(&published.csv_uri).unwrap();
+    assert_eq!(values.metadata["variables"], "10");
+    let csv = std::str::from_utf8(&values.payload).unwrap();
+    assert!(csv.contains("\ny.re,1,1000,") && csv.contains("\ny0.im,1,1000,"));
+
+    // Type at the end of the first figure's ylabel string.
+    click(&mut app, 94 + 8 * "ylabel('Power".len() as i32, 278);
+    app.handle_event(E::TextChar('!')).unwrap();
+    assert!(app.notebook_output().is_none());
+    app.handle_event(E::RunPreset).unwrap();
+    assert_eq!(app.mode_status, "All cells ran");
+    let label = |app: &App| {
+        app.notebook_output()
+            .unwrap()
+            .figure("spectrum")
+            .unwrap()
+            .y_label
+            .clone()
+    };
+    assert_eq!(label(&app), "Power!");
+
+    app.handle_event(E::DevSaveFile).unwrap();
+    let copy = app.mode_status.strip_prefix("Saved ").unwrap().to_owned();
+    let expected = book.replacen("ylabel('Power')", "ylabel('Power!')", 1);
+    assert_eq!(fs::read_to_string(&copy).unwrap(), expected);
+    let before = app.notebook_output().unwrap().outputs_csv().unwrap();
+    app.open_notebook(Path::new(&copy)).unwrap();
+    assert_eq!(
+        app.notebook_output().unwrap().outputs_csv().unwrap(),
+        before
+    );
+    assert_eq!(label(&app), "Power!");
+
+    // A complex result and a cell that assigns nothing both have a panel.
+    let small = dir.join("small.book");
+    fs::write(
+        &small,
+        "schema=matrix-notebook-v2\n%% spectrum\ny = fft([1 2 3])\n%% reset\nrng('default')\n",
+    )
+    .unwrap();
+    app.open_notebook(&small).unwrap();
+    capture(&mut app, &dir, "complex-page");
+    // Commands do not count against "assign each variable once".
+    let twice = dir.join("twice.book");
+    fs::write(
+        &twice,
+        "schema=matrix-notebook-v2\n%% a\nrng('default'); rng('default')\ny = 1\ny = 2\n",
+    )
+    .unwrap();
+    assert!(app.open_notebook(&twice).unwrap_err().contains("only once"));
+    println!("spectral captures in {}", dir.display());
+}

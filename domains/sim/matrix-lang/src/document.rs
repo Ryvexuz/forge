@@ -1,7 +1,8 @@
 //! Ordered, source-only notebooks. Executing a document never reads or writes a file.
+use crate::plot::{HEIGHT, WIDTH};
 use crate::{
-    MAX_ELEMENTS, Matrix, MatrixError, Notebook,
-    eval::{MAX_BYTES, WORK_LIMIT, identifier, is_builtin},
+    ComplexMatrix, Dialect, Figure, MAX_ELEMENTS, Matrix, MatrixError, Notebook,
+    eval::{MAX_BYTES, WORK_LIMIT, identifier, is_builtin_in},
     render_svg_line_plot,
 };
 use std::{
@@ -11,7 +12,10 @@ use std::{
     path::Path,
 };
 
-const HEADER: &str = "schema=matrix-notebook-v1";
+const HEADERS: [(Dialect, &str); 2] = [
+    (Dialect::V1, "schema=matrix-notebook-v1"),
+    (Dialect::V2, "schema=matrix-notebook-v2"),
+];
 /// Longest input name accepted by [`NotebookDocument::run_with_inputs`]. Each
 /// output element repeats its variable name in [`NotebookDocument::outputs_csv`],
 /// so this bounds the CSV a run's inputs can produce.
@@ -31,10 +35,13 @@ impl Plot {
         if (data.rows != 1 && data.cols != 1) || !(2..=4096).contains(&data.data.len()) {
             return Err("plot requires a vector with 2 to 4096 samples".into());
         }
-        let svg = render_svg_line_plot(&data.data, 400, 180);
+        Self::rasterize(render_svg_line_plot(&data.data, WIDTH, HEIGHT))
+    }
+
+    fn rasterize(svg: String) -> Result<Self, String> {
         let scene = vector2d::svg::parse_svg(&svg).map_err(|e| format!("SVG: {e:?}"))?;
-        let image =
-            vector2d::render::render(&scene, 400, 180).map_err(|e| format!("render: {e:?}"))?;
+        let image = vector2d::render::render(&scene, WIDTH as u32, HEIGHT as u32)
+            .map_err(|e| format!("render: {e:?}"))?;
         Ok(Self {
             svg,
             rgba: image.data,
@@ -50,13 +57,23 @@ struct Cell {
     source: String,
 }
 
+/// What a cell asked to have drawn.
+#[derive(Clone, Copy)]
+enum Source<'a> {
+    Vector(&'a Matrix),
+    Figure(&'a Figure),
+}
+
 #[derive(Default)]
 struct Outputs {
     values: BTreeMap<String, Matrix>,
+    complex: BTreeMap<String, ComplexMatrix>,
     plots: BTreeMap<String, Plot>,
+    figures: BTreeMap<String, Figure>,
 }
 
 pub struct NotebookDocument {
+    dialect: Dialect,
     cells: Vec<Cell>,
     outputs: Outputs,
 }
@@ -67,9 +84,12 @@ impl NotebookDocument {
             return Err("invalid or oversized notebook".into());
         }
         let mut lines = text.lines();
-        if lines.next() != Some(HEADER) {
-            return Err("unsupported notebook schema".into());
-        }
+        let first = lines.next();
+        let dialect = HEADERS
+            .iter()
+            .find(|(_, header)| first == Some(header))
+            .ok_or("unsupported notebook schema")?
+            .0;
         let mut cells: Vec<Cell> = Vec::new();
         for line in lines {
             if line.contains('\r') {
@@ -108,6 +128,7 @@ impl NotebookDocument {
             }
         }
         let doc = Self {
+            dialect,
             cells,
             outputs: Outputs::default(),
         };
@@ -120,10 +141,20 @@ impl NotebookDocument {
         Ok(doc)
     }
 
+    /// The language the document's schema line selects.
+    #[must_use]
+    pub fn dialect(&self) -> Dialect {
+        self.dialect
+    }
+
     /// Serialize only authored inputs and plot requests, never computed arrays or pixels.
     #[must_use]
     pub fn write(&self) -> String {
-        let mut out = format!("{HEADER}\n");
+        let header = HEADERS
+            .iter()
+            .find(|(dialect, _)| *dialect == self.dialect)
+            .map_or("", |(_, header)| header);
+        let mut out = format!("{header}\n");
         for cell in &self.cells {
             out.push_str("%% ");
             out.push_str(&cell.name);
@@ -212,7 +243,7 @@ impl NotebookDocument {
                     name.len()
                 ));
             }
-            if !identifier(name) || is_builtin(name) {
+            if !identifier(name) || is_builtin_in(self.dialect, name) {
                 return Err(format!("invalid input name {name:?}"));
             }
             if !names.insert(name) {
@@ -254,36 +285,59 @@ impl NotebookDocument {
 
     fn execute(&mut self, inputs: BTreeMap<String, Matrix>) -> Result<(), String> {
         self.outputs = Outputs::default();
-        let mut notebook = Notebook::new(MAX_ELEMENTS);
+        let mut notebook = Notebook::with_dialect(MAX_ELEMENTS, self.dialect);
         notebook.vars = inputs;
         let mut work = WORK_LIMIT;
         let mut plots = BTreeMap::new();
+        let mut figures = BTreeMap::new();
         let mut points = 0;
         for cell in &self.cells {
-            let result = notebook
+            let failed = |e: String| format!("{}: {e}", cell.name);
+            let outcome = notebook
                 .evaluate(&cell.source, &mut work)
-                .map_err(|e| format!("{}: {e}", cell.name))?;
-            if result.is_none() {
-                return Err(format!("{}: no statements", cell.name));
+                .map_err(|e| failed(e.to_string()))?;
+            if !outcome.ran {
+                return Err(failed("no statements".into()));
             }
-            if let Some(var) = &cell.plot {
-                let value = notebook
-                    .vars
-                    .get(var)
-                    .ok_or_else(|| format!("{}: unknown plot variable {var}", cell.name))?;
-                points += value.data.len();
-                if points > 8192 {
-                    return Err("notebook exceeds plot point limit".into());
+            let source = match (&cell.plot, notebook.figure()) {
+                (Some(_), Some(_)) => {
+                    return Err(failed("use either plot= or plot(x, y) in a cell".into()));
                 }
-                plots.insert(
-                    cell.name.clone(),
-                    Plot::draw(value).map_err(|e| format!("{}: {e}", cell.name))?,
-                );
+                (Some(var), None) => {
+                    if notebook.complex(var).is_some() {
+                        return Err(failed(format!("plot variable {var} is complex")));
+                    }
+                    let value = notebook
+                        .vars
+                        .get(var)
+                        .ok_or_else(|| failed(format!("unknown plot variable {var}")))?;
+                    Source::Vector(value)
+                }
+                (None, Some(figure)) => Source::Figure(figure),
+                (None, None) => continue,
+            };
+            points += match source {
+                Source::Vector(value) => value.data.len(),
+                Source::Figure(figure) => figure.x.len(),
+            };
+            if points > 8192 {
+                return Err("notebook exceeds plot point limit".into());
             }
+            let plot = match source {
+                Source::Vector(value) => Plot::draw(value),
+                Source::Figure(figure) => {
+                    figures.insert(cell.name.clone(), figure.clone());
+                    figure.to_svg().and_then(Plot::rasterize)
+                }
+            };
+            plots.insert(cell.name.clone(), plot.map_err(failed)?);
         }
+        let (values, complex) = notebook.into_variables();
         self.outputs = Outputs {
-            values: notebook.vars,
+            values,
+            complex,
             plots,
+            figures,
         };
         Ok(())
     }
@@ -298,6 +352,24 @@ impl NotebookDocument {
         self.outputs.plots.get(cell)
     }
 
+    /// A complex result. [`Self::value`] and [`Self::values`] hold only real
+    /// matrices, so nothing reads a complex value as if it were real.
+    #[must_use]
+    pub fn complex_value(&self, name: &str) -> Option<&ComplexMatrix> {
+        self.outputs.complex.get(name)
+    }
+
+    /// Complex bindings of the last successful run, sorted by name.
+    pub fn complex_values(&self) -> impl Iterator<Item = (&str, &ComplexMatrix)> {
+        self.outputs.complex.iter().map(|(k, v)| (k.as_str(), v))
+    }
+
+    /// The data and labels of a cell that drew with `plot(x, y)`.
+    #[must_use]
+    pub fn figure(&self, cell: &str) -> Option<&Figure> {
+        self.outputs.figures.get(cell)
+    }
+
     /// Final variable bindings of the last successful run, sorted by name.
     pub fn values(&self) -> impl Iterator<Item = (&str, &Matrix)> {
         self.outputs.values.iter().map(|(k, v)| (k.as_str(), v))
@@ -310,18 +382,30 @@ impl NotebookDocument {
 
     /// Long-format CSV of every output value: header `variable,row,col,value`,
     /// then one line per element with 1-based `row`/`col`, variables sorted by
-    /// name and elements in row-major order. Values use Rust's shortest
-    /// round-trip `f64` formatting. `None` until a run has succeeded.
+    /// name and elements in row-major order. A complex variable `y` appears as
+    /// `y.re` then `y.im`. Values use Rust's shortest round-trip `f64`
+    /// formatting. `None` until a run has produced a value or a figure.
     #[must_use]
     pub fn outputs_csv(&self) -> Option<String> {
-        if self.outputs.values.is_empty() {
+        let outputs = &self.outputs;
+        if outputs.values.is_empty() && outputs.complex.is_empty() && outputs.figures.is_empty() {
             return None;
         }
+        let mut columns: Vec<_> = self
+            .values()
+            .map(|(name, m)| (name, "", m))
+            .chain(
+                self.complex_values()
+                    .flat_map(|(name, z)| [(name, ".re", &z.re), (name, ".im", &z.im)]),
+            )
+            .collect();
+        // Stable, so `.re` stays ahead of `.im`.
+        columns.sort_by_key(|column| column.0);
         let mut csv = String::from("variable,row,col,value\n");
-        for (name, m) in &self.outputs.values {
+        for (name, part, m) in columns {
             for (k, v) in m.data.iter().enumerate() {
                 csv.push_str(&format!(
-                    "{name},{},{},{v}\n",
+                    "{name}{part},{},{},{v}\n",
                     k / m.cols + 1,
                     k % m.cols + 1
                 ));

@@ -5,7 +5,7 @@ use crate::{
     win32_host::HostEvent as Event,
 };
 use asset_db::{AssetDb, AssetKind};
-use matrix_lang::NotebookDocument;
+use matrix_lang::{Dialect, NotebookDocument, is_command, split_statements};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, File},
@@ -154,15 +154,22 @@ impl Editor {
             doc.edit(&cell.name, &(lines.join("\n") + "\n"))?;
             // F06 exposes final bindings. Require single assignments so
             // the value displayed for an earlier cell cannot be shadowed.
-            for statement in statements(lines) {
+            let statements =
+                statements(doc.dialect(), lines).map_err(|e| format!("{}: {e}", cell.name))?;
+            for statement in statements {
+                if doc.dialect() == Dialect::V2 && is_command(&statement) {
+                    continue;
+                }
                 let name = statement
                     .split_once('=')
                     .ok_or("Use named assignments in Sim")?
                     .0
-                    .trim();
-                if !names.insert(name) {
+                    .trim()
+                    .to_owned();
+                if names.contains(&name) {
                     return Err(format!("{}: assign {name} only once in Sim", cell.name));
                 }
+                names.insert(name);
             }
         }
         doc.run()?;
@@ -267,9 +274,10 @@ impl Editor {
     }
 }
 
-// Matrix Lang's own splitter, so `[1 2; 3 4]` rows are not statements.
-fn statements(lines: &[String]) -> impl Iterator<Item = &str> {
-    lines.iter().flat_map(|line| matrix_lang::statements(line))
+// Matrix Lang's own splitter, so `[1 2; 3 4]` rows are not statements and a v2
+// `...` joins its lines.
+fn statements(dialect: Dialect, lines: &[String]) -> Result<Vec<String>, String> {
+    split_statements(dialect, &lines.join("\n")).map_err(err)
 }
 
 /// AssetDb URIs written by [`publish_notebook`].
@@ -312,7 +320,8 @@ pub fn publish_notebook(
         ])
     };
     let mut csv_meta = meta("csv");
-    csv_meta.insert("variables".into(), doc.values().count().to_string());
+    let variables = doc.values().count() + doc.complex_values().count();
+    csv_meta.insert("variables".into(), variables.to_string());
     let csv_uri = format!("notebook://{name}/values.csv");
     db.upsert(&csv_uri, AssetKind::Generic, csv.into_bytes(), csv_meta);
     let mut svg_uris = Vec::new();
@@ -419,21 +428,32 @@ impl DesktopStudioApp {
                     return Err("Outside plot".into());
                 }
                 let index = ed.current().cell / 2 * 2 + slot;
-                let name = ed
-                    .cells
-                    .get(index)
-                    .and_then(|c| c.plot.as_ref())
-                    .ok_or("No plot here")?;
-                let value = ed
-                    .output
-                    .as_ref()
-                    .and_then(|doc| doc.value(name))
-                    .ok_or("Run All first")?;
-                let bin = (x * (value.data.len() - 1) + 190) / 380;
-                format!(
-                    "{name}[{bin}] = {:.10e}    (nearest sample, zero-based index)",
-                    value.data[bin]
-                )
+                let cell = ed.cells.get(index).ok_or("No plot here")?;
+                let figure = ed.output.as_ref().and_then(|doc| doc.figure(&cell.name));
+                if let Some(figure) = figure {
+                    // The hit area starts 10 px into the 400 px image.
+                    let bin = figure.nearest_sample(x + 10);
+                    format!(
+                        "sample {bin}: x = {}, y = {:.10e}    (nearest sample, zero-based index)",
+                        figure.x[bin], figure.y[bin]
+                    )
+                } else {
+                    let name = cell.plot.as_ref().ok_or(if ed.output.is_some() {
+                        "No plot here"
+                    } else {
+                        "Run All first"
+                    })?;
+                    let value = ed
+                        .output
+                        .as_ref()
+                        .and_then(|doc| doc.value(name))
+                        .ok_or("Run All first")?;
+                    let bin = (x * (value.data.len() - 1) + 190) / 380;
+                    format!(
+                        "{name}[{bin}] = {:.10e}    (nearest sample, zero-based index)",
+                        value.data[bin]
+                    )
+                }
             }
             A::Previous | A::Next | A::Focus { .. } => {
                 let rev = &mut ed.history[ed.cursor];

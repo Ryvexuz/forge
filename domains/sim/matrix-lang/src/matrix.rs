@@ -14,6 +14,13 @@ pub struct Matrix {
     pub data: Vec<f64>,
 }
 
+/// A complex matrix as two real matrices of the same shape.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ComplexMatrix {
+    pub re: Matrix,
+    pub im: Matrix,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MatrixError {
     ShapeMismatch,
@@ -361,6 +368,25 @@ impl Matrix {
             Index::At(m) => (m.rows, m.cols),
         };
         Self::from_vec(rows, cols, data, max_elements)
+    }
+
+    /// MATLAB's `fftshift`: rotate every dimension by half its length, rounded
+    /// down, so the zero-frequency element moves to the middle.
+    #[must_use]
+    pub fn fftshift(&self) -> Self {
+        let mut data = vec![0.0; self.data.len()];
+        for r in 0..self.rows {
+            for c in 0..self.cols {
+                let to =
+                    (r + self.rows / 2) % self.rows * self.cols + (c + self.cols / 2) % self.cols;
+                data[to] = self.data[r * self.cols + c];
+            }
+        }
+        Self {
+            rows: self.rows,
+            cols: self.cols,
+            data,
+        }
     }
 
     /// Concatenate a literal `[a b; c d]`: blocks in a row share their row

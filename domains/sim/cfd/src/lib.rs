@@ -5,6 +5,7 @@ mod cavity;
 pub mod config;
 pub mod diagnostics;
 pub mod dimensionless;
+pub mod ghia;
 pub mod laminar_profiles;
 pub mod lattice_boltzmann;
 pub mod multigrid;
@@ -22,7 +23,7 @@ pub use config::{CfdConfig, ConfigError};
 pub use diagnostics::{
     FlowFieldDiagnostics, ObstacleForces, compute_flow_diagnostics, compute_obstacle_forces,
 };
-pub use solver::{CfdError, KEpsilonState, MacCavity, solve_poiseuille_channel};
+pub use solver::{CfdError, DEFAULT_UPWIND, KEpsilonState, MacCavity, solve_poiseuille_channel};
 pub use thermal::{
     ThermalBoundary, ThermalConfig, ThermalScalar, ThermalWallBc, ThermalWallDiagnostics,
     ThermalWallLaw, WallHeatSample,
