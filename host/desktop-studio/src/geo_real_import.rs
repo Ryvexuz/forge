@@ -2762,9 +2762,9 @@ fn observe_file<T>(
                 path.display()
             ));
         }
-        let file = std::fs::File::open(path)
+        let mut file = std::fs::File::open(path)
             .map_err(|e| format!("cannot open DEM {}: {e}", path.display()))?;
-        sha256_reader(file)
+        sha256_reader(&mut file)
             .map(|(_, hash)| hash)
             .map_err(|e| format!("cannot read DEM {}: {e}", path.display()))
     };
