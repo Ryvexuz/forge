@@ -479,3 +479,53 @@ fn two_characters_walking_into_each_other_stop_without_passing() {
         close(a.y, 0.91, 0.01);
     }
 }
+
+/// Sixty characters pressing into each other, crates and a moving platform:
+/// with enough of them they are planned on several threads.
+#[test]
+fn a_crowd_does_the_same_on_any_number_of_threads() {
+    let crowd = |threads: usize| {
+        let mut w = World::new(Config {
+            threads,
+            ..Config::default()
+        })
+        .unwrap();
+        floor(&mut w, 1);
+        for n in 0..10 {
+            let at = v(n as f32 * 0.9 - 4.0, 0.3, 0.0);
+            w.add(100 + n, &dynamic(cube(v(0.6, 0.6, 0.6)), 10.0, at))
+                .unwrap();
+        }
+        let mut platform = BodySpec::new(
+            cube(v(6.0, 0.4, 2.0)),
+            BodyType::Kinematic,
+            v(0.0, 0.0, -5.0),
+        );
+        platform.velocity = v(0.4, 0.0, 0.0);
+        w.add(2, &platform).unwrap();
+        for n in 0..60_u64 {
+            let at = v(
+                (n % 10) as f32 * 0.7 - 3.0,
+                1.2,
+                (n / 10) as f32 * 1.1 - 4.0,
+            );
+            w.add_character(1000 + n, &CharacterSpec::default(), at)
+                .unwrap();
+            // Everyone heads for the middle.
+            w.walk(1000 + n, v(-at.x * 0.5, 0.0, -at.z * 0.5)).unwrap();
+        }
+        let mut seen = Vec::new();
+        for _ in 0..180 {
+            w.step(DT).unwrap();
+            seen.push(w.events().to_vec());
+        }
+        (w.state_hash(), seen)
+    };
+    let (hash, events) = crowd(1);
+    assert!(events.iter().any(|step| !step.is_empty()));
+    for threads in [2, 6] {
+        let (other, seen) = crowd(threads);
+        assert_eq!(other, hash, "{threads} threads");
+        assert_eq!(seen, events, "{threads} threads");
+    }
+}

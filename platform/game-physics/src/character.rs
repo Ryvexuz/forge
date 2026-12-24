@@ -12,9 +12,9 @@ use crate::world::{Kind, World};
 use foundation::quat::Quat;
 use foundation::vec::Vec3;
 use rapier3d::control::{CharacterCollision, CharacterLength, KinematicCharacterController};
+use rapier3d::na::ComplexField;
 use rapier3d::parry::query::{self, ShapeCastHit, ShapeCastStatus};
 use rapier3d::parry::shape::Capsule;
-use rapier3d::na::ComplexField;
 use rapier3d::prelude::*;
 use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
@@ -325,6 +325,7 @@ impl World {
                     handle,
                     pose: *collider.position(),
                     shape: collider.shape(),
+                    bounds: collider.compute_aabb(),
                     dynamic: kind == Kind::Dynamic,
                     character: kind == Kind::Character,
                     travel,
@@ -488,6 +489,7 @@ impl World {
             .map(|&handle| (handle, None))
             .chain(struck);
 
+        let around = capsule.compute_aabb(&here).loosened(LET_GO);
         let mut touches = Vec::new();
         for (handle, struck) in others {
             let (Some(&other), Some(collider)) =
@@ -496,6 +498,27 @@ impl World {
                 continue;
             };
             if other == id || !own.collision_groups().test(collider.collision_groups()) {
+                continue;
+            }
+            let pair = (other.min(id), other.max(id));
+            let fixed_underfoot = character.state.ground == Some(other)
+                && collider
+                    .parent()
+                    .and_then(|parent| self.rapier.bodies.get(parent))
+                    .is_some_and(RigidBody::is_fixed);
+            // Fixed ground it stood on this step and was already touching needs
+            // no second look: only a new touch needs where and how hard.
+            if struck.is_none() && fixed_underfoot && self.touching.contains_key(&pair) {
+                touches.push(Touch {
+                    pair,
+                    distance: 0.0,
+                    point: Vector::ZERO,
+                    normal: Vector::Y,
+                    impulse: 0.0,
+                });
+                continue;
+            }
+            if struck.is_none() && !around.intersects(&collider.compute_aabb()) {
                 continue;
             }
             let within = if struck.is_some() { 1.0 } else { LET_GO };
@@ -515,10 +538,10 @@ impl World {
             let closing = (theirs - vector(character.intent))
                 .dot(contact.normal1)
                 .max(0.0);
-            let (pair, normal) = if other < id {
-                ((other, id), contact.normal1)
+            let normal = if other < id {
+                contact.normal1
             } else {
-                ((id, other), -contact.normal1)
+                -contact.normal1
             };
             touches.push(Touch {
                 pair,

@@ -29,6 +29,8 @@ pub(crate) struct Obstacle<'a> {
     pub handle: ColliderHandle,
     pub pose: Pose,
     pub shape: &'a dyn Shape,
+    /// Around the shape, to pass over what is nowhere near cheaply.
+    pub bounds: Aabb,
     pub dynamic: bool,
     /// A character, which gives way as much as this one does.
     pub character: bool,
@@ -82,6 +84,13 @@ impl Sweeper<'_> {
         self.capsule.half_height() + self.capsule.radius
     }
 
+    /// Around the capsule when its middle is at `at`.
+    fn around(&self, at: Vector) -> Aabb {
+        let radius = self.capsule.radius;
+        let half = Vector::new(radius, self.half_height(), radius);
+        Aabb::new(at - half, at + half)
+    }
+
     /// The first obstacle met moving `motion` from `at`, keeping `gap` to it.
     fn cast(&self, at: Vector, motion: Vector, gap: f32, skip: &[usize]) -> Option<Met> {
         let length = motion.length();
@@ -96,9 +105,13 @@ impl Sweeper<'_> {
             compute_impact_geometry_on_penetration: true,
         };
         let from = Pose::from_translation(at);
+        let mut swept = self.around(at);
+        swept.mins += motion.min(Vector::ZERO);
+        swept.maxs += motion.max(Vector::ZERO);
+        let swept = swept.loosened(gap + 1e-3);
         let mut first: Option<Met> = None;
         for (index, obstacle) in self.obstacles.iter().enumerate() {
-            if skip.contains(&index) {
+            if skip.contains(&index) || !swept.intersects(&obstacle.bounds) {
                 continue;
             }
             let Ok(Some(hit)) = query::cast_shapes(
@@ -403,7 +416,10 @@ impl Sweeper<'_> {
         for _ in 0..TURNS {
             let mut moved = false;
             for (index, obstacle) in self.obstacles.iter().enumerate() {
-                if obstacle.dynamic || Some(index) == ground {
+                if obstacle.dynamic
+                    || Some(index) == ground
+                    || !self.around(at).intersects(&obstacle.bounds)
+                {
                     continue;
                 }
                 let here = Pose::from_translation(at);
