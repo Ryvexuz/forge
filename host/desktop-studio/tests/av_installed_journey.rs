@@ -381,7 +381,7 @@ fn check_movie(movie: &Path, reply: &str, codec: &str, source: &[Stereo]) {
     let video = probe(
         movie,
         "v:0",
-        "stream=codec_name,width,height,avg_frame_rate,duration",
+        "stream=codec_name,width,height,avg_frame_rate,duration,color_space,color_range",
     );
     let audio = probe(
         movie,
@@ -391,6 +391,8 @@ fn check_movie(movie: &Path, reply: &str, codec: &str, source: &[Stereo]) {
     assert_eq!(video["codec_name"], "h264");
     assert_eq!(video["width"], "3840");
     assert_eq!(video["height"], "2160");
+    assert_eq!(video["color_space"], "bt709");
+    assert_eq!(video["color_range"], "tv");
     assert_eq!(video["avg_frame_rate"], "24/1");
     assert_eq!(audio["codec_name"], codec);
     assert_eq!(audio["sample_rate"], "48000");
@@ -406,7 +408,10 @@ fn check_movie(movie: &Path, reply: &str, codec: &str, source: &[Stereo]) {
             "-map",
             "0:v:0",
             "-vf",
-            "scale=32:18",
+            // A 120:1 reduction with swscale's default fixed-point filter
+            // can shift even a constant, uncompressed color by nine levels.
+            // Retain the stream's own matrix and range during downsampling.
+            "scale=32:18:flags=accurate_rnd+full_chroma_int",
             "-pix_fmt",
             "rgb24",
             "-f",
