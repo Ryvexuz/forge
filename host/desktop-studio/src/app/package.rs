@@ -938,8 +938,7 @@ struct FileStamp {
     size: u64,
     modified: Option<std::time::SystemTime>,
     permissions: fs::Permissions,
-    #[cfg(unix)]
-    identity: (u64, u64),
+    id: foundation::file_id::FileId,
     #[cfg(not(unix))]
     created: Option<std::time::SystemTime>,
 }
@@ -993,15 +992,12 @@ fn stamp(file: &Path, meta: &fs::Metadata) -> Result<FileStamp, String> {
     if !meta.is_file() {
         return Err(format!("{} is not a regular package file", file.display()));
     }
+    let id = foundation::file_id::FileId::from_path(file).map_err(|e| io_error(file, e))?;
     Ok(FileStamp {
         size: meta.len(),
         modified: meta.modified().ok(),
         permissions: meta.permissions(),
-        #[cfg(unix)]
-        identity: {
-            use std::os::unix::fs::MetadataExt;
-            (meta.dev(), meta.ino())
-        },
+        id,
         #[cfg(not(unix))]
         created: meta.created().ok(),
     })

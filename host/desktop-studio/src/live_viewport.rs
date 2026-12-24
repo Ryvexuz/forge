@@ -7,7 +7,6 @@
 //! - `asset_db::{AssetDb, AssetWatcher, DerivedCache, DerivedKey, ProvenanceRecord}` (live reload + persistence)
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::Metadata;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -94,7 +93,7 @@ fn watched_source(root: &Path, db: &AssetDb, rec: &AssetRecord) -> Option<PathBu
 
 /// An unavailable, removed or linked directory is never evidence that a
 /// particular watched file was deleted. Require a real containing directory.
-fn missing_in_watch_folder(path: &Path) -> Option<Metadata> {
+fn missing_in_watch_folder(path: &Path) -> Option<foundation::file_id::FileId> {
     let mut parent = None;
     for dir in path
         .parent()?
@@ -114,25 +113,13 @@ fn missing_in_watch_folder(path: &Path) -> Option<Metadata> {
                 return None;
             }
         }
-        parent = Some(meta);
+        parent = Some(dir);
     }
     match path.symlink_metadata() {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => parent,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            foundation::file_id::FileId::from_path(parent?).ok()
+        }
         _ => None,
-    }
-}
-
-fn same_watch_folder(before: &Metadata, after: &Metadata) -> bool {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        before.dev() == after.dev() && before.ino() == after.ino()
-    }
-    #[cfg(not(unix))]
-    {
-        before
-            .created()
-            .is_ok_and(|stamp| after.created().ok() == Some(stamp))
     }
 }
 
@@ -187,7 +174,7 @@ impl StudioAssetSync {
         })
     }
 
-    fn missing_before_initial_scan(&self) -> Vec<(String, PathBuf, Metadata)> {
+    fn missing_before_initial_scan(&self) -> Vec<(String, PathBuf, foundation::file_id::FileId)> {
         if self.watcher.tracked_count() != 0
             || !self.root.is_absolute()
             || self.watcher.root() != self.root
@@ -363,8 +350,7 @@ impl StudioAssetSync {
             };
             for (uri, path, before) in missing {
                 if watcher.state(&uri).is_none()
-                    && missing_in_watch_folder(&path)
-                        .is_some_and(|now| same_watch_folder(&before, &now))
+                    && missing_in_watch_folder(&path).is_some_and(|now| before == now)
                     && let Some(removed) = store.remove_by_uri(&uri)
                 {
                     retired.insert(removed.metadata["sha256"].clone());

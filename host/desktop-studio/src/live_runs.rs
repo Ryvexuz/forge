@@ -101,10 +101,11 @@ fn watch_source<T: PartialEq + Send + 'static>(
 #[derive(PartialEq)]
 struct InputFile {
     path: PathBuf,
+    id: foundation::file_id::FileId,
     bytes: u64,
     modified: std::time::SystemTime,
     #[cfg(unix)]
-    identity: (u64, u64, i64, i64),
+    ctime: (i64, i64),
     #[cfg(not(unix))]
     created: Option<std::time::SystemTime>,
 }
@@ -121,16 +122,19 @@ fn file_revision(policy: Option<&FilePolicy>, path: &Path) -> Result<InputFile, 
     if let Some(policy) = policy {
         policy.check(&path)?;
     }
-    let meta = path.metadata().map_err(failed)?;
+    let file = std::fs::File::open(&path).map_err(failed)?;
+    let meta = file.metadata().map_err(failed)?;
     if !meta.is_file() {
         return Err(format!("{} is no longer a file", path.display()));
     }
+    let id = foundation::file_id::FileId::from_file(&file).map_err(failed)?;
     Ok(InputFile {
         path,
+        id,
         bytes: meta.len(),
         modified: meta.modified().map_err(failed)?,
         #[cfg(unix)]
-        identity: (meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec()),
+        ctime: (meta.ctime(), meta.ctime_nsec()),
         #[cfg(not(unix))]
         created: meta.created().ok(),
     })
