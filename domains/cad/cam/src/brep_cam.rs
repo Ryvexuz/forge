@@ -168,7 +168,10 @@ pub fn extract_cam_plan_from_occt(
 
     let part_height = stock.top_z - stock.bottom_z;
     let tool = ToolSpec::new(1, tool_d, (part_height + 10.0).max(25.0))?;
-    let stepover_mm = (tool_d * opts.stepover_ratio).clamp(0.25, tool_d);
+    // The validated ratio is at most one. Retain the planner's stepover
+    // floor and let CuttingParams::validate reject tools below it before
+    // generation, even when the caller explicitly selects a tiny diameter.
+    let stepover_mm = (tool_d * opts.stepover_ratio).max(0.25);
     let params = CuttingParams {
         stepover_mm,
         stepdown_mm: opts.stepdown_mm.max(0.25),
