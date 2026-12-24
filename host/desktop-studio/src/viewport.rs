@@ -2318,16 +2318,42 @@ fn render_adaptive_cpu_fallback(
     let mut proj_verts: Vec<Option<(f32, f32, f32)>> = Vec::with_capacity(128);
     let mut vert_cols: Vec<[f32; 3]> = Vec::with_capacity(128);
 
+    // For the diagnostic view, use the same packed mesh offsets and instance
+    // index as dag_compact.wgsl and visbuffer.wgsl. Local cluster zero from
+    // two draws must not look like one continuous cluster.
+    let mut offsets = Vec::new();
+    if let Some((scene, _)) = instances
+        && state.adaptive_viz == AdaptiveVizMode::ClusterIds
+    {
+        let (mut clusters, mut voxels) = (0, 0);
+        for slot in &scene.meshes {
+            offsets.push((clusters, voxels));
+            clusters += slot.dag.clusters.len();
+            voxels += slot.dag.voxels.len();
+        }
+    }
+    let diagnostic_id = |instance: Option<(&DagInstance, usize)>, local: usize, voxel: bool| {
+        let Some((inst, index)) = instance else {
+            return local;
+        };
+        let Some(&(clusters, bricks)) = offsets.get(inst.mesh_id) else {
+            return local;
+        };
+        let global = local + if voxel { bricks } else { clusters };
+        let id = (global as u32) ^ (index as u32).wrapping_mul(0x9e37_79b9);
+        (if voxel { id | 0x8000_0000 } else { id }) as usize
+    };
+
     // Decode only the selected clusters. Never expand a shared mesh into a
     // second full DAG or reinterpret another scene's cluster indices.
     let mut draw = |fb: &mut StudioFramebuffer,
                     dag: &ClusterDag,
                     cid: usize,
                     is_sw: bool,
-                    instance: Option<&DagInstance>| {
+                    instance: Option<(&DagInstance, usize)>| {
         let c = &dag.clusters[cid];
         let ctx = ShadeCtx {
-            cluster_id: cid,
+            cluster_id: diagnostic_id(instance, cid, false),
             is_sw,
             is_foliage: c.is_foliage,
             viz: state.adaptive_viz,
@@ -2340,7 +2366,7 @@ fn render_adaptive_cpu_fallback(
             let mut pos = c.decode_vertex_pos(vi);
             let mut norm = c.decode_vertex_normal(vi);
             let mut albedo = c.colors.get(vi).copied().unwrap_or([0.6, 0.6, 0.6]);
-            if let Some(instance) = instance {
+            if let Some((instance, _)) = instance {
                 pos = world_point(instance, pos);
                 norm = world_normal(instance, norm);
                 albedo = tinted(instance, albedo);
@@ -2366,7 +2392,7 @@ fn render_adaptive_cpu_fallback(
                     &scene.meshes[instance.mesh_id].dag,
                     cid,
                     sw,
-                    Some(instance),
+                    Some((instance, index)),
                 );
             }
         }
@@ -2389,9 +2415,17 @@ fn render_adaptive_cpu_fallback(
         clip,
     };
     let mut draw_brick =
-        |dag: &ClusterDag, idx: usize, wire_only: bool, instance: Option<&DagInstance>| {
+        |dag: &ClusterDag, idx: usize, wire_only: bool, instance: Option<(&DagInstance, usize)>| {
             if let Some(brick) = dag.voxels.get(idx) {
-                rasterize_voxel_brick(fb, &raster, brick, idx, wire_only, instance);
+                let id = diagnostic_id(instance, idx, true);
+                rasterize_voxel_brick(
+                    fb,
+                    &raster,
+                    brick,
+                    id,
+                    wire_only,
+                    instance.map(|(inst, _)| inst),
+                );
             }
         };
     // In VoxelFarField preview, show paired bricks when the cut has no
@@ -2403,7 +2437,7 @@ fn render_adaptive_cpu_fallback(
                 &scene.meshes[instance.mesh_id].dag,
                 brick,
                 false,
-                Some(instance),
+                Some((instance, index)),
             );
         }
         if selected.voxel_items.is_empty() && state.adaptive_viz == AdaptiveVizMode::VoxelFarField {
@@ -2411,7 +2445,7 @@ fn render_adaptive_cpu_fallback(
                 let instance = &scene.instances[index];
                 let dag = &scene.meshes[instance.mesh_id].dag;
                 if let Some(brick) = dag.clusters[cid].voxel_brick_idx {
-                    draw_brick(dag, brick, true, Some(instance));
+                    draw_brick(dag, brick, true, Some((instance, index)));
                 }
             }
         }

@@ -1,6 +1,10 @@
 //! A failed GPU submission must show the same subject through the same camera.
 use adaptive_geom::{ClusterDag, DagScene, SourceMesh};
-use desktop_studio::{DesktopStudioApp as App, studio_shell::StudioId, viewport::VIEWPORT_RECT};
+use desktop_studio::{
+    DesktopStudioApp as App,
+    studio_shell::StudioId,
+    viewport::{AdaptiveVizMode, VIEWPORT_RECT},
+};
 use gpu::visbuffer::GpuVisBufferRenderer;
 
 const RED: [f32; 3] = [1., 0., 0.];
@@ -130,6 +134,46 @@ fn cpu_projects_each_mesh_with_its_own_transform_and_color() {
     );
 }
 
+#[test]
+fn debug_colors_identify_instances_for_both_cluster_and_voxel_cuts() {
+    let mut app = setup(App::new_cpu_preview());
+    app.orbit_yaw = 0.;
+    app.orbit_pitch = 0.;
+    let mut scene = DagScene::new();
+    let slot = scene.add_mesh("shared", sphere(1, [1.; 3]));
+    for (id, x) in [(12, -1.55), (23, 1.55)] {
+        scene
+            .add_instance_trs(id, slot, [x, 0., 0.], 0.25, 0.7, RED)
+            .unwrap();
+    }
+    let mut reversed = scene.clone();
+    reversed.instances.swap(0, 1);
+    let draw = |app: &mut App, scene: &DagScene, mode| {
+        app.adaptive_viz = mode;
+        app.load_instanced_scene_to_visbuffer(scene.clone());
+        app.step_and_render().unwrap();
+        let cut = scene.select_cut(&app.compute_camera_view(), &app.cut_config);
+        assert_eq!(cut.visible_instances, 2);
+        if app.cut_config.voxel_crossover_px > 0. {
+            assert!(!cut.voxel_items.is_empty());
+            assert_eq!(cut.active_tris, 0);
+        } else {
+            assert!(cut.voxel_items.is_empty());
+            assert!(cut.active_tris > 0);
+        }
+        pixels(app, 240, 72)
+    };
+    for threshold in [0., 10_000.] {
+        app.cut_config.voxel_crossover_px = threshold;
+        let lit = draw(&mut app, &scene, AdaptiveVizMode::LitGi);
+        assert!(lit == draw(&mut app, &reversed, AdaptiveVizMode::LitGi));
+        let ids = draw(&mut app, &scene, AdaptiveVizMode::ClusterIds);
+        let other = draw(&mut app, &reversed, AdaptiveVizMode::ClusterIds);
+        let changed = ids.iter().zip(other).filter(|(a, b)| **a != *b).count();
+        assert!(changed > 100, "changed={changed} threshold={threshold}");
+    }
+}
+
 // Recreate the renderer on the actual device before any upload. The GPU API
 // rejects the call itself, so this exercises its real failure and recovery path.
 fn lose_upload(app: &mut App) {
@@ -190,6 +234,10 @@ fn unavailable_device_and_disabled_two_pass_keep_the_current_instances() {
         pixels
     };
     let before = warning_area(&app);
+    app.use_gpu_visbuffer = false;
+    assert!(frame(&mut app) == red);
+    assert_ne!(warning_area(&app), before);
+    app.use_gpu_visbuffer = true;
     app.use_gpu_two_pass = true;
     app.gpu_vis.take();
     assert!(frame(&mut app) == red);

@@ -921,11 +921,18 @@ impl DesktopStudioApp {
             cut: &self.last_cut,
             camera_view,
         };
+        let notice = self.preview_warning.as_deref().or_else(|| {
+            (instanced.is_some()
+                && self.use_gpu_visbuffer
+                && !self.use_gpu_two_pass
+                && gpu_rgba.is_none())
+            .then_some("CPU instances. GPU two-pass is disabled")
+        });
         render_frame_with_scene(
             &mut self.framebuffer,
             &state,
             instanced.as_ref().map(|(scene, cut)| (*scene, cut)),
-            self.preview_warning.as_deref(),
+            notice,
         );
     }
 }
