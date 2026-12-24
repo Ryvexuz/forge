@@ -15,6 +15,7 @@ use gpu::visbuffer::VisDebugMode;
 use live_link::level::LevelBiome;
 
 use crate::live_viewport::LiveViewportEngine;
+use crate::media_workspace::MediaPlayback;
 use crate::modes_ui::{render_command_palette, render_jobs_panel};
 use crate::sculpt::normalize3;
 use crate::studio_shell::{self, StudioId};
@@ -508,7 +509,24 @@ impl DesktopStudioApp {
     }
 
     pub fn step_and_render(&mut self) -> Result<u64, String> {
-        let hash = self.step_and_render_frame()?;
+        self.render_with_playback(None)
+    }
+
+    /// Use the window's monotonic time for Media. Keep the transport on the
+    /// window thread, separate from saved state and deterministic frame steps.
+    pub fn step_and_render_interactive(
+        &mut self,
+        player: &mut MediaPlayback,
+        now: std::time::Duration,
+    ) -> Result<u64, String> {
+        self.render_with_playback(Some((player, now)))
+    }
+
+    fn render_with_playback(
+        &mut self,
+        playback: Option<(&mut MediaPlayback, std::time::Duration)>,
+    ) -> Result<u64, String> {
+        let hash = self.step_and_render_frame(playback)?;
         win32_host::request_overlay_text_capture(self.overlay_open());
         if self.confirming_close() {
             return Ok(hash);
@@ -548,8 +566,14 @@ impl DesktopStudioApp {
         self.framebuffer.fnv1a_hash()
     }
 
-    fn step_and_render_frame(&mut self) -> Result<u64, String> {
+    fn step_and_render_frame(
+        &mut self,
+        playback: Option<(&mut MediaPlayback, std::time::Duration)>,
+    ) -> Result<u64, String> {
         if self.confirming_close() {
+            if let Some((player, _)) = playback {
+                player.stop();
+            }
             self.frame_index += 1;
             return Ok(self.draw_close_prompt());
         }
@@ -557,6 +581,10 @@ impl DesktopStudioApp {
         self.poll_debug_panel();
         self.poll_dev_cargo();
         self.poll_media_workspace_export();
+        let interactive = playback.is_some();
+        if let Some((player, now)) = playback {
+            player.advance(self, now);
+        }
         if self.showing_eda()
             || self.showing_mix()
             || self.showing_daw_workspace()
@@ -582,7 +610,7 @@ impl DesktopStudioApp {
         self.step_frame_camera();
         self.poll_watched_assets_for_frame();
         self.viewport_inspector.background_jobs = self.bg_pool.snapshot();
-        self.step_frame_playback();
+        self.step_frame_playback(interactive);
         self.update_frame_previews()?;
         self.frame_index += 1;
         self.render_current_frame()
@@ -628,6 +656,7 @@ impl DesktopStudioApp {
         if self.showing_media_workspace() {
             self.compose_current_frame(&camera_view);
             self.present_media_workspace();
+            self.present_media_sources();
             return Ok(self.framebuffer.fnv1a_hash());
         }
         if self.showing_mix() {
@@ -641,6 +670,7 @@ impl DesktopStudioApp {
             self.compose_current_frame(&camera_view);
             if let Some(daw) = &self.daw_ws {
                 daw.present(&mut self.framebuffer, &self.mode_status);
+                daw.present_song_name(&mut self.framebuffer);
             }
             return Ok(self.framebuffer.fnv1a_hash());
         }
@@ -760,6 +790,8 @@ impl DesktopStudioApp {
         }
 
         self.compose_current_frame(&camera_view);
+        // File names and input state belong to the live window only.
+        self.present_media_sources();
         // Keep debugger locals out of the offline export compositor.
         if self.active_studio == StudioId::DevSelfHost
             && let Some(panel) = &self.debug

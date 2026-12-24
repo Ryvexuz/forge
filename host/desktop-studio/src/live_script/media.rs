@@ -36,8 +36,6 @@ pub(super) fn prepare_media_delivery(
     // Carry the edit, bindings and presentation settings. In particular, do
     // not probe footage or copy a decoder, preview cache or mixed PCM here.
     let media = app.workspace.interactive.media.clone();
-    let mut bound = app.media_import.bindings(&media.clips);
-    let access = delivery_access(&mut bound, app.media_import.access.clone())?;
     let open = app
         .media_workspace
         .as_ref()
@@ -60,6 +58,9 @@ pub(super) fn prepare_media_delivery(
         nle_delivery_bridge::validate_program_length(frames, config.fps)
             .map_err(|e| e.to_string())?;
     }
+    crate::project_docs::media_ws::validate_live_audio_budget(&media, config)?;
+    let mut bound = app.media_import.bindings(&media.clips);
+    let access = delivery_access(&mut bound, app.media_import.access.clone())?;
     Ok(LiveRun {
         area: "media",
         name,
@@ -142,10 +143,11 @@ fn footage_timeline(
     app: &DesktopStudioApp,
     config: MediaWorkspaceConfig,
 ) -> Result<MediaWorkspace, String> {
+    let media = &app.workspace.interactive.media;
+    crate::project_docs::media_ws::validate_live_audio_budget(media, config)?;
     if let Some(problem) = app.media_footage().into_iter().find_map(|f| f.problem) {
         return Err(problem.to_string());
     }
-    let media = &app.workspace.interactive.media;
     let bound = app.media_import.bindings(&media.clips);
     workspace_with_footage(media, config, &bound, &app.media_import.access, None)
 }
@@ -190,7 +192,11 @@ impl DesktopStudioApp {
     /// [`Self::deliver_media_4k`] renders generated content only, so it handles
     /// timelines without bound clips.
     pub(crate) fn deliver_media_movie(&mut self, tokens: &[&str]) -> Result<String, String> {
-        if self.media_footage().is_empty() {
+        if self
+            .media_import
+            .bindings(&self.workspace.interactive.media.clips)
+            .is_empty()
+        {
             return self.media_deliver_command(tokens);
         }
         let frame = |what: &str, text: &str| {

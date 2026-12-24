@@ -5,7 +5,6 @@
 //! module. Nothing here blocks the UI thread except [`Recorder::finish`], which
 //! waits for the input device to close.
 
-use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
@@ -15,7 +14,7 @@ use timeline::time::Time;
 
 use crate::background_jobs::BackgroundComputePool;
 use crate::daw_workspace::{
-    BounceExportSummary, DAW_SAMPLE_RATE, WavImportReport, render_song, write_bounce_wavs,
+    BounceExportSummary, DAW_SAMPLE_RATE, ExportTarget, RenderInserts, WavImportReport, render_song,
 };
 
 /// App-side DAW audio state.
@@ -201,16 +200,10 @@ pub(crate) fn resample_to_project_rate(source: &[[f64; 2]], rate: u32) -> Vec<[i
 
 // --- Background bounce ------------------------------------------------------
 
-/// Where a background export writes, and the song file to write with it.
-pub(crate) struct ExportTarget {
-    pub(crate) dir: PathBuf,
-    pub(crate) song: Option<Vec<u8>>,
-}
-
 /// The audio a background job starts from.
 pub(crate) enum BounceSource {
     Bounced(Arc<Bounce>),
-    Render(Arc<Project>, Vec<PathBuf>),
+    Render(Arc<Project>, RenderInserts),
 }
 
 pub(crate) struct BounceOutput {
@@ -254,9 +247,9 @@ impl BounceJob {
             let run = || -> BounceResult {
                 let bounce = match source {
                     BounceSource::Bounced(bounce) => bounce,
-                    BounceSource::Render(project, insert_paths) => {
+                    BounceSource::Render(project, inserts) => {
                         ctx.set_progress(0.05, "rendering");
-                        Arc::new(render_song(&project, &insert_paths)?)
+                        Arc::new(render_song(&project, inserts)?)
                     }
                 };
                 if ctx.is_cancelled() {
@@ -265,11 +258,7 @@ impl BounceJob {
                 let export = match export {
                     Some(target) => {
                         ctx.set_progress(0.7, "writing WAV files");
-                        Some(write_bounce_wavs(
-                            &bounce,
-                            target.song.as_deref(),
-                            &target.dir,
-                        )?)
+                        Some(target.write(&bounce, |_| ctx.is_cancelled())?)
                     }
                     None => None,
                 };

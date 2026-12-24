@@ -986,9 +986,31 @@ pub fn write_bytes_atomic(
     create_missing_parents: bool,
     allow_overwrite: bool,
 ) -> Result<(), String> {
+    write_bytes_atomic_checked(
+        path,
+        bytes,
+        create_missing_parents,
+        allow_overwrite,
+        |_, _| Ok(()),
+    )
+}
+
+/// Revalidate a caller's destination after the full write and sync, while
+/// the staging handle is still owned. A rejected check follows the same
+/// cleanup path as a failed sync. On overwrite, a check and the final rename
+/// are separate operations. This cannot exclude another process racing them.
+pub(crate) fn write_bytes_atomic_checked(
+    path: &Path,
+    bytes: &[u8],
+    create_missing_parents: bool,
+    allow_overwrite: bool,
+    before_publish: impl FnOnce(&Path, &File) -> Result<(), String>,
+) -> Result<(), String> {
     write_file_staged(path, create_missing_parents, allow_overwrite, |staged| {
-        write_staged_bytes(staged, bytes)
-            .map_err(|e| format!("Failed to write {}: {e}", path.display()))
+        write_staged_bytes(staged, bytes, |file| {
+            before_publish(staged, file).map_err(io::Error::other)
+        })
+        .map_err(|e| format!("Failed to write {}: {e}", path.display()))
     })
 }
 
@@ -1010,7 +1032,7 @@ pub fn write_new_bytes_with_link(
         create_missing_parents,
         false,
         |staged| {
-            write_staged_bytes(staged, bytes)
+            write_staged_bytes(staged, bytes, |_| Ok(()))
                 .map_err(|e| format!("Failed to write {}: {e}", path.display()))
         },
         link,
@@ -1096,12 +1118,19 @@ pub(crate) fn write_folder_staged<T>(
     result
 }
 
-fn write_staged_bytes(staged: &Path, bytes: &[u8]) -> io::Result<()> {
+fn write_staged_bytes(
+    staged: &Path,
+    bytes: &[u8],
+    before_publish: impl FnOnce(&File) -> io::Result<()>,
+) -> io::Result<()> {
     let mut file = OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(staged)?;
-    let result = file.write_all(bytes).and_then(|()| file.sync_all());
+    let result = file
+        .write_all(bytes)
+        .and_then(|()| file.sync_all())
+        .and_then(|()| before_publish(&file));
     if result.is_err()
         && let Ok(owner) = file.metadata()
     {

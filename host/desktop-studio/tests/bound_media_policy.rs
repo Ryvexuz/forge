@@ -100,9 +100,15 @@ fn document(id: u32, path: &Path, live: bool) -> String {
         clip.gain_db = 0.;
     }
     media.scrub_to(0.);
+    if !live {
+        a.select_studio(StudioId::Dcc);
+    }
     a.bind_media_clip(id, path).unwrap();
     if live {
         a.open_media_workspace_with(CONFIG).unwrap();
+    } else {
+        a.select_studio(StudioId::Media);
+        assert!(a.media_workspace().is_none());
     }
     media_ws::capture(&a).unwrap().unwrap()
 }

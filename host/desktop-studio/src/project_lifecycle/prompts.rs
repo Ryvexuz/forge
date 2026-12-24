@@ -1,10 +1,9 @@
 //! Project confirmations, typed path requests and Studio file actions.
 
-use super::{StudioDoc, file_label};
+use super::file_label;
 use crate::{
     DesktopStudioApp,
     background_actions::MeshFormat,
-    daw_io::RecordState,
     document_undo::DocumentKind,
     eda_board_doc::EdaBoardDocument,
     image_import,
@@ -257,25 +256,8 @@ impl DesktopStudioApp {
     /// Opens a `.daw` song in the DAW workspace. Edits saved neither in the
     /// song's file nor in the project are not replaced.
     pub(super) fn open_daw_song(&mut self, path: &Path) -> Result<(), String> {
-        let was_open = self.daw_workspace().is_some();
-        self.open_daw_workspace()?;
-        let ws = self.shown_daw_workspace()?;
-        if !matches!(
-            ws.recording_state(),
-            RecordState::Idle | RecordState::Failed(_)
-        ) {
-            return Err("Finish the recording before opening another song".into());
-        }
-        if ws.dirty() && self.dirty_documents().contains(&StudioDoc::Daw) {
-            return Err("Save the song before opening another".into());
-        }
-        if let Err(error) = self.shown_daw_workspace()?.load_daw_file(path) {
-            if !was_open {
-                self.close_daw_workspace()?;
-            }
-            return Err(error);
-        }
-        self.sync_daw_ui_summary();
+        self.require_audio_for_daw()?;
+        self.load_daw_song(path)?;
         self.mode_status = format!("Opened song {}", file_label(path));
         Ok(())
     }
