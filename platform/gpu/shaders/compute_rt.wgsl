@@ -1395,8 +1395,11 @@ fn trace_path(
                     let wo_dot_m = clamp(dot(wo, m), 0.0, 1.0);
                     let sin2_t = eta * eta * max(0.0, 1.0 - wo_dot_m * wo_dot_m);
                     let f_val = eval_dielectric_fresnel(wo_dot_m, eta);
+                    // Drawn before the test, because `||` skips its right side and the CPU and ray-query
+                    // tracers always use up this number.
+                    let r_f = rand_f32(&rng);
                     var g1_signed = 1.0;
-                    if (sin2_t >= 1.0 || rand_f32(&rng) < f_val) {
+                    if (sin2_t >= 1.0 || r_f < f_val) {
                         let wi = normalize(reflect(-wo, m));
                         let n_dot_l = dot(n_eff, wi);
                         if (is_rough) {
@@ -1574,7 +1577,9 @@ fn trace_path(
                     } else if (hit_mt == MAT_CLOTH) {
                         let rough = clamp(hit_sm_s.roughness, 0.04, 1.0);
                         let trans = materials[hit_mid].transmission;
-                        if (trans > 0.0 && rand_f32(&rng) < trans) {
+                        // Drawn before the test, as above.
+                        let r_trans = rand_f32(&rng);
+                        if (trans > 0.0 && r_trans < trans) {
                             samp_n = -hit_n_s;
                             ray_sign = -1.0;
                         } else if (rand_f32(&rng) < 0.25) {
