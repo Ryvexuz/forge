@@ -26,6 +26,7 @@ use crate::win32_game::{InputState, Placement, Win32GameWindow};
 mod contact;
 mod hud;
 mod landscape;
+mod groundcover;
 mod material;
 mod runner;
 mod sky;
@@ -1653,6 +1654,9 @@ impl PlayableGame {
                     |tri| triangles.push(tri),
                 );
             }
+        }
+        if !self.habit {
+            groundcover::scatter(self, &cam, &mut triangles);
         }
         raster::draw_scene(&triangles, buf, &mut self.depth_buf, w, h);
 
