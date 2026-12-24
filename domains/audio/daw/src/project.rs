@@ -30,6 +30,7 @@ pub use render::StemRender;
 
 use crate::smf::{Smf, SmfFormat, SmfTrack, TempoChange};
 use crate::{AutomationLane, DawSession, MidiClip, MidiNote, decode_pcm16_wav};
+use std::sync::atomic::{AtomicU64, Ordering};
 use timeline::time::Time;
 
 const RATE: u32 = 48000;
@@ -206,6 +207,14 @@ pub struct Project {
     state: Vec<u8>,
     /// Aux buses and sends (v2); empty for every pre-existing document.
     routing: Routing,
+    /// See [`Project::revision`].
+    revision: u64,
+}
+
+/// A value no project in this process has had before.
+fn next_revision() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
 /// Stereo PCM16 WAVs. Stems follow insertion order (audio takes, then MIDI
@@ -458,6 +467,20 @@ fn capture(take: &mut Vec<Frame>, at: usize, data: &[Frame]) -> Result<()> {
 }
 
 impl Project {
+    /// Identifies the saved content without reading it: while it is unchanged,
+    /// [`Project::save`] returns the same bytes. No two projects share one.
+    /// An edit always changes it, even a rejected edit or one that restores
+    /// earlier content, so a changed revision does not prove changed bytes.
+    #[must_use]
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    /// Called first by every method that takes `&mut self`.
+    fn touch(&mut self) {
+        self.revision = next_revision();
+    }
+
     /// Strip settings in stem order (takes, then MIDI tracks). Use
     /// `set_strip` to validate any edits.
     pub fn strips(&self) -> impl Iterator<Item = (&str, &Strip)> {
@@ -503,17 +526,20 @@ impl Project {
             audio: vec![],
             state: vec![],
             routing: Routing::empty(),
+            revision: next_revision(),
         })
     }
 
     /// Switches a v1 project to the v2 format. Content is unchanged; later
     /// saves write `BSDAW2LE`. A v2 project stays v2.
     pub fn upgrade(&mut self) {
+        self.touch();
         self.format = Format::V2;
     }
 
     /// Changes the song length. Every take, note, point and event must still fit.
     pub fn set_duration(&mut self, duration: Time) -> Result<()> {
+        self.touch();
         let mut data = self.data.clone();
         data.duration = duration.0;
         self.update(data)
@@ -556,6 +582,7 @@ impl Project {
 
     /// Record caller-supplied input frames through an armed DAW track.
     pub fn record(&mut self, name: &str, start: Time, src: &[Frame]) -> Result<()> {
+        self.touch();
         let data = self.added(name, start, src.len())?;
         let mut pcm = vec![];
         capture(&mut pcm, 0, src)?;
@@ -564,6 +591,7 @@ impl Project {
         Ok(())
     }
     pub fn import(&mut self, name: &str, start: Time, wav: &[u8]) -> Result<()> {
+        self.touch();
         if wav.len() > 4 * self.format.caps().frames + 65536 {
             return Err("WAV exceeds take limit".into());
         }
@@ -577,6 +605,7 @@ impl Project {
         Ok(())
     }
     pub fn place(&mut self, name: &str, start: Time, source_in: Time, length: Time) -> Result<()> {
+        self.touch();
         let (mut data, i) = self.edited(name)?;
         let t = &mut data.takes[i];
         t.start = start.0;
@@ -586,6 +615,7 @@ impl Project {
     }
     /// Replace only the visible interval, retaining both trimmed handles.
     pub fn punch(&mut self, name: &str, at: Time, src: &[Frame]) -> Result<()> {
+        self.touch();
         let i = self.data.index(name)?;
         let t = &self.data.takes[i];
         let offset = sample(at.0)?
@@ -601,6 +631,7 @@ impl Project {
     }
     /// Sets the strip of a take or MIDI track.
     pub fn set_strip(&mut self, name: &str, strip: Strip) -> Result<()> {
+        self.touch();
         let mut data = self.data.clone();
         if let Ok(i) = data.index(name) {
             data.takes[i].strip = strip;
@@ -612,6 +643,7 @@ impl Project {
         self.update(data)
     }
     pub fn set_master(&mut self, gain: f64, mute: bool) -> Result<()> {
+        self.touch();
         let mut data = self.data.clone();
         data.master_gain = gain;
         data.master_mute = mute;
@@ -621,6 +653,7 @@ impl Project {
     /// Adds a MIDI track rendered by the built-in polyphonic synth (v2).
     /// Notes may be in any order; they render additively.
     pub fn add_midi(&mut self, name: &str, notes: Vec<Note>) -> Result<()> {
+        self.touch();
         if self.format != Format::V2 {
             return Err("MIDI tracks need a v2 project".into());
         }
@@ -638,6 +671,7 @@ impl Project {
 
     /// Replaces a MIDI track's notes.
     pub fn set_notes(&mut self, name: &str, notes: Vec<Note>) -> Result<()> {
+        self.touch();
         let mut data = self.data.clone();
         let i = data.midi_index(name).ok_or("unknown MIDI track")?;
         data.midi[i].notes = notes;
@@ -654,6 +688,7 @@ impl Project {
 
     /// Adds an aux return bus (v2).
     pub fn add_aux_bus(&mut self, bus: Bus) -> Result<()> {
+        self.touch();
         let mut routing = self.routing.clone();
         routing.buses.push(bus);
         self.set_routing(routing)
@@ -661,6 +696,7 @@ impl Project {
 
     /// Replaces an aux bus's settings. A new name also retargets its sends.
     pub fn set_aux_bus(&mut self, name: &str, bus: Bus) -> Result<()> {
+        self.touch();
         let mut routing = self.routing.clone();
         let i = routing.bus(name).ok_or("unknown aux bus")?;
         for s in routing.sends.iter_mut().filter(|s| s.bus == name) {
@@ -673,6 +709,7 @@ impl Project {
     /// Adds a send from a take or MIDI track to an aux bus (v2). One send
     /// per track and bus.
     pub fn add_track_send(&mut self, send: TrackSend) -> Result<()> {
+        self.touch();
         let mut routing = self.routing.clone();
         routing.sends.push(send);
         self.set_routing(routing)
@@ -680,6 +717,7 @@ impl Project {
 
     /// Removes the send from `track` to `bus`.
     pub fn remove_track_send(&mut self, track: &str, bus: &str) -> Result<()> {
+        self.touch();
         let mut routing = self.routing.clone();
         let i = routing
             .sends
@@ -715,6 +753,7 @@ impl Project {
     /// map to the nearest sample; a note shorter than half a sample keeps one
     /// sample. All tracks are added or none. Returns the new track names.
     pub fn import_mid(&mut self, prefix: &str, bytes: &[u8]) -> Result<Vec<String>> {
+        self.touch();
         if self.format != Format::V2 {
             return Err("MIDI tracks need a v2 project".into());
         }

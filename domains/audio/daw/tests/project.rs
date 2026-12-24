@@ -182,3 +182,33 @@ fn mute_covers_the_return_and_overload_does_not_clip_stems() {
     let out = p.bounce(None).unwrap();
     assert_eq!(decode_pcm16_wav(&out.stems[0].1).unwrap().1, [[0, 0]; 5]);
 }
+
+#[test]
+fn revision_changes_with_every_edit_and_only_then() {
+    let mut p = Project::new_v2(t(10)).unwrap();
+    let mut seen = vec![p.revision()];
+    let mut edited = |p: &Project| {
+        assert!(!seen.contains(&p.revision()), "revision did not change");
+        seen.push(p.revision());
+    };
+    p.record("Tape", t(0), &[[1, -1], [2, -2]]).unwrap();
+    edited(&p);
+    p.place("Tape", t(1), t(0), t(2)).unwrap();
+    edited(&p);
+    p.punch("Tape", t(1), &[[3, -3]]).unwrap();
+    edited(&p);
+    p.set_strip("Tape", Strip::default()).unwrap();
+    edited(&p);
+    p.set_master(0.5, false).unwrap();
+    edited(&p);
+    p.set_duration(t(20)).unwrap();
+    edited(&p);
+
+    let before = p.revision();
+    let bytes = p.save().unwrap();
+    p.bounce(None).unwrap();
+    assert_eq!(p.revision(), before);
+    // Equal content in another project is still another revision.
+    let reopened = Project::load(&bytes).unwrap();
+    assert_ne!(reopened.revision(), before);
+}

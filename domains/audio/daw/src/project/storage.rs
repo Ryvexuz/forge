@@ -189,6 +189,7 @@ impl Project {
             audio: takes,
             state,
             routing,
+            revision: super::next_revision(),
         })
     }
 }

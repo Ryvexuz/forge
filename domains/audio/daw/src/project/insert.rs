@@ -120,6 +120,7 @@ impl Project {
         plugin: ClapPluginInstance,
         events: Vec<Event>,
     ) -> Result<()> {
+        self.touch();
         if self.has_insert() {
             return Err("insert occupied".into());
         }
@@ -141,6 +142,7 @@ impl Project {
         plugin: ClapPluginInstance,
         events: Vec<Event>,
     ) -> Result<()> {
+        self.touch();
         if self.format != Format::V2 {
             return Err("insert chains need a v2 project".into());
         }
@@ -155,6 +157,7 @@ impl Project {
 
     /// Removes every insert and its state.
     pub fn detach(&mut self) {
+        self.touch();
         self.data.inserts.clear();
         self.state.clear();
     }
