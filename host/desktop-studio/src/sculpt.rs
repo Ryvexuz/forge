@@ -5,7 +5,7 @@ use std::time::Instant;
 
 use adaptive_geom::MutableClusterGrid;
 use gpu::visbuffer::GpuVisBufferRenderer;
-use live_link::level::SculptStamp;
+use live_link::level::{MAX_LEVEL_STAMPS, SculptStamp};
 
 pub const TERRAIN_NX: usize = 128;
 pub const TERRAIN_NZ: usize = 128;
@@ -250,6 +250,243 @@ pub struct SculptApplyResult {
     pub refit_us: f64,
 }
 
+/// BSLEVEL 1 applies the same absolute limits to each affected vertex at
+/// replay time. Existing stamps carry no marker for a different interpretation.
+pub(super) fn stamp_height(p: [f32; 3], stamp: &SculptStamp) -> Option<f32> {
+    let dx = p[0] - stamp.center[0];
+    let dz = p[2] - stamp.center[2];
+    let d2 = dx * dx + dz * dz;
+    let r2 = stamp.radius * stamp.radius;
+    if d2 < r2 {
+        let u = 1.0 - d2 / r2;
+        let weight = u * u;
+        Some(p[1] + stamp.delta_y * weight)
+    } else {
+        None
+    }
+}
+
+pub(super) fn legacy_height(height: f32) -> f32 {
+    height.clamp(-8.0, 36.0)
+}
+
+// Brush radii are always >= 1.5, so the small-positive fallback in the
+// BSLEVEL 1 writer cannot apply. Use its actual six-place decimal rounding.
+fn stored_stamp(stamp: SculptStamp) -> SculptStamp {
+    let stored = |v: f32| format!("{v:.6}").parse::<f32>().expect("finite decimal");
+    SculptStamp {
+        center: [stored(stamp.center[0]), 0., stored(stamp.center[2])],
+        radius: stored(stamp.radius),
+        delta_y: stored(stamp.delta_y),
+    }
+}
+
+fn check_height(p: [f32; 3], stamp: &SculptStamp) -> Result<Option<f32>, &'static str> {
+    let Some(requested) = stamp_height(p, stamp) else {
+        return Ok(None);
+    };
+    let result = legacy_height(requested);
+    // Preserve saturation for strokes starting inside the band. A vertex
+    // outside it may move back in only by the actual weighted brush delta.
+    if legacy_height(p[1]) != p[1] && requested != result {
+        return Err("Height outside -8 to 36 m would snap");
+    }
+    Ok(Some(result))
+}
+
+pub(super) struct BrushEdit {
+    stamp: SculptStamp,
+    changes: Vec<(usize, f32)>,
+    ix_min: usize,
+    ix_max: usize,
+    iz_min: usize,
+    iz_max: usize,
+}
+
+impl BrushEdit {
+    pub(super) fn prepare(
+        brush: SculptBrush,
+        hx: f32,
+        hz: f32,
+        raise: bool,
+        positions: &[[f32; 3]],
+        stamp_count: usize,
+    ) -> Result<Option<Self>, &'static str> {
+        if stamp_count >= MAX_LEVEL_STAMPS {
+            return Err("Level stamp limit reached");
+        }
+        if ![brush.radius, brush.strength, hx, hz]
+            .iter()
+            .all(|v| v.is_finite())
+            || positions.len() < (TERRAIN_NX + 1) * (TERRAIN_NZ + 1)
+        {
+            return Err("Invalid brush or terrain");
+        }
+        let radius = brush.radius.clamp(BRUSH_RADIUS_MIN, BRUSH_RADIUS_MAX);
+        let strength = brush.strength.clamp(BRUSH_STRENGTH_MIN, BRUSH_STRENGTH_MAX);
+        let stamp = SculptStamp {
+            center: [hx, 0., hz],
+            radius,
+            delta_y: if raise { strength } else { -strength },
+        };
+        let stored = stored_stamp(stamp);
+        let half = TERRAIN_WORLD_SIZE * 0.5;
+        let bounds = |center: f32, r: f32, count: usize| {
+            let cell = TERRAIN_WORLD_SIZE / count as f32;
+            let lo =
+                (((center - r + half) / cell).floor() as isize).clamp(0, count as isize) as usize;
+            let hi =
+                (((center + r + half) / cell).ceil() as isize).clamp(0, count as isize) as usize;
+            (lo, hi)
+        };
+        let (ix_min, ix_max) = bounds(hx, radius, TERRAIN_NX);
+        let (iz_min, iz_max) = bounds(hz, radius, TERRAIN_NZ);
+        let mut changes = Vec::new();
+        for iz in iz_min..=iz_max {
+            for ix in ix_min..=ix_max {
+                let idx = iz * (TERRAIN_NX + 1) + ix;
+                if let Some(height) = check_height(positions[idx], &stamp)? {
+                    changes.push((idx, height));
+                }
+            }
+        }
+        if changes.is_empty() {
+            return Ok(None);
+        }
+        if stored != stamp {
+            // Decimal rounding can bring a previously untouched high or low
+            // neighbor inside the radius. Check its exact replay footprint too.
+            let (x0, x1) = bounds(stored.center[0], stored.radius, TERRAIN_NX);
+            let (z0, z1) = bounds(stored.center[2], stored.radius, TERRAIN_NZ);
+            for iz in z0..=z1 {
+                for ix in x0..=x1 {
+                    let p = positions[iz * (TERRAIN_NX + 1) + ix];
+                    if legacy_height(p[1]) != p[1] {
+                        let _ = check_height(p, &stored)?;
+                    }
+                }
+            }
+        }
+        Ok(Some(Self {
+            stamp,
+            changes,
+            ix_min,
+            ix_max,
+            iz_min,
+            iz_max,
+        }))
+    }
+
+    pub(super) fn apply(
+        self,
+        sculpt_positions: &mut [[f32; 3]],
+        sculpt_normals: &mut [[f32; 3]],
+        mutable_grid: &mut MutableClusterGrid,
+        gpu_vis: Option<&mut GpuVisBufferRenderer>,
+        sculpt_stamps: &mut Vec<SculptStamp>,
+    ) -> Option<SculptApplyResult> {
+        let start = Instant::now();
+        if sculpt_normals.len() < (TERRAIN_NX + 1) * (TERRAIN_NZ + 1) {
+            return None;
+        }
+        let [hx, _, hz] = self.stamp.center;
+        let radius = self.stamp.radius;
+        let strength = self.stamp.delta_y.abs();
+        let half = TERRAIN_WORLD_SIZE * 0.5;
+        let cell_x = TERRAIN_WORLD_SIZE / TERRAIN_NX as f32;
+        let cell_z = TERRAIN_WORLD_SIZE / TERRAIN_NZ as f32;
+        let chunks_x = mutable_grid.chunks_x;
+        let chunks_z = mutable_grid.chunks_z;
+        let cx_min = ((((hx - radius - cell_x + half) / TERRAIN_WORLD_SIZE).clamp(0.0, 0.999_999)
+            * chunks_x as f32) as u32)
+            .min(chunks_x - 1);
+        let cx_max = ((((hx + radius + cell_x + half) / TERRAIN_WORLD_SIZE).clamp(0.0, 0.999_999)
+            * chunks_x as f32) as u32)
+            .min(chunks_x - 1);
+        let cz_min = ((((hz - radius - cell_z + half) / TERRAIN_WORLD_SIZE).clamp(0.0, 0.999_999)
+            * chunks_z as f32) as u32)
+            .min(chunks_z - 1);
+        let cz_max = ((((hz + radius + cell_z + half) / TERRAIN_WORLD_SIZE).clamp(0.0, 0.999_999)
+            * chunks_z as f32) as u32)
+            .min(chunks_z - 1);
+
+        let mut dirty_chunks = Vec::new();
+        for cz in cz_min..=cz_max {
+            for cx in cx_min..=cx_max {
+                dirty_chunks.push([cx, cz]);
+            }
+        }
+
+        if !dirty_chunks
+            .iter()
+            .any(|&[cx, cz]| !mutable_grid.clusters_in_chunk(cx, cz).is_empty())
+        {
+            return None;
+        }
+        for (idx, height) in self.changes {
+            sculpt_positions[idx][1] = height;
+        }
+        recompute_terrain_normals(
+            sculpt_positions,
+            sculpt_normals,
+            self.ix_min,
+            self.ix_max,
+            self.iz_min,
+            self.iz_max,
+        );
+        mutable_grid.refit_dirty_chunks(&dirty_chunks, sculpt_positions, sculpt_normals);
+
+        let mut dirty_cluster_ids = Vec::with_capacity(dirty_chunks.len() * 2);
+        let mut ancestor_groups = Vec::new();
+        for &[cx, cz] in &dirty_chunks {
+            for &cid in mutable_grid.clusters_in_chunk(cx, cz) {
+                dirty_cluster_ids.push(cid);
+                if let Some(gid) = mutable_grid.dag.clusters[cid].parent_group {
+                    ancestor_groups.push(gid);
+                }
+            }
+        }
+
+        ancestor_groups.sort_unstable();
+        ancestor_groups.dedup();
+        let mut next_groups = Vec::new();
+        while !ancestor_groups.is_empty() {
+            next_groups.clear();
+            for &gid in &ancestor_groups {
+                if let Some(group) = mutable_grid.dag.groups.get_mut(gid) {
+                    group.parent_error += strength;
+                    for &pid in &group.parent_clusters {
+                        if let Some(pgid) = mutable_grid.dag.clusters[pid].parent_group {
+                            next_groups.push(pgid);
+                        }
+                    }
+                }
+            }
+            next_groups.sort_unstable();
+            next_groups.dedup();
+            std::mem::swap(&mut ancestor_groups, &mut next_groups);
+        }
+
+        if let Some(vis) = gpu_vis {
+            vis.update_dirty_clusters(&mutable_grid.dag, &dirty_cluster_ids);
+        }
+
+        let center_y = sample_terrain_height(sculpt_positions, hx, hz);
+        sculpt_stamps.push(SculptStamp {
+            center: [hx, center_y, hz],
+            ..self.stamp
+        });
+
+        let refit_us = start.elapsed().as_secs_f64() * 1_000_000.0;
+        Some(SculptApplyResult {
+            dirty_chunks,
+            refit_us,
+        })
+    }
+}
+
+/// Apply a new stroke only if BSLEVEL 1 can replay it without snapping
+/// existing out-of-range samples to the legacy height limits.
 #[allow(clippy::too_many_arguments)]
 pub fn apply_brush_at_world(
     brush: SculptBrush,
@@ -262,134 +499,16 @@ pub fn apply_brush_at_world(
     gpu_vis: Option<&mut GpuVisBufferRenderer>,
     sculpt_stamps: &mut Vec<SculptStamp>,
 ) -> Option<SculptApplyResult> {
-    let t_start = Instant::now();
-    let radius = brush.radius.clamp(BRUSH_RADIUS_MIN, BRUSH_RADIUS_MAX);
-    let strength = brush.strength.clamp(BRUSH_STRENGTH_MIN, BRUSH_STRENGTH_MAX);
-    let half = TERRAIN_WORLD_SIZE * 0.5;
-    let cell_x = TERRAIN_WORLD_SIZE / TERRAIN_NX as f32;
-    let cell_z = TERRAIN_WORLD_SIZE / TERRAIN_NZ as f32;
-    let vx = TERRAIN_NX + 1;
-
-    let ix_min = (((hx - radius + half) / cell_x).floor() as isize)
-        .clamp(0, TERRAIN_NX as isize) as usize;
-    let ix_max = (((hx + radius + half) / cell_x).ceil() as isize)
-        .clamp(0, TERRAIN_NX as isize) as usize;
-    let iz_min = (((hz - radius + half) / cell_z).floor() as isize)
-        .clamp(0, TERRAIN_NZ as isize) as usize;
-    let iz_max = (((hz + radius + half) / cell_z).ceil() as isize)
-        .clamp(0, TERRAIN_NZ as isize) as usize;
-
-    let r2_max = radius * radius;
-    let delta = if raise { strength } else { -strength };
-    let mut modified = false;
-
-    for iz in iz_min..=iz_max {
-        for ix in ix_min..=ix_max {
-            let idx = iz * vx + ix;
-            let p = sculpt_positions[idx];
-            let dx = p[0] - hx;
-            let dz = p[2] - hz;
-            let d2 = dx * dx + dz * dz;
-            if d2 < r2_max {
-                let u = 1.0 - d2 / r2_max;
-                let w = u * u;
-                sculpt_positions[idx][1] = (p[1] + delta * w).clamp(-8.0, 36.0);
-                modified = true;
-            }
-        }
-    }
-
-    if !modified {
-        return None;
-    }
-
-    recompute_terrain_normals(
-        sculpt_positions,
-        sculpt_normals,
-        ix_min,
-        ix_max,
-        iz_min,
-        iz_max,
-    );
-
-    let chunks_x = mutable_grid.chunks_x;
-    let chunks_z = mutable_grid.chunks_z;
-    let cx_min = ((((hx - radius - cell_x + half) / TERRAIN_WORLD_SIZE)
-        .clamp(0.0, 0.999_999)
-        * chunks_x as f32) as u32)
-        .min(chunks_x - 1);
-    let cx_max = ((((hx + radius + cell_x + half) / TERRAIN_WORLD_SIZE)
-        .clamp(0.0, 0.999_999)
-        * chunks_x as f32) as u32)
-        .min(chunks_x - 1);
-    let cz_min = ((((hz - radius - cell_z + half) / TERRAIN_WORLD_SIZE)
-        .clamp(0.0, 0.999_999)
-        * chunks_z as f32) as u32)
-        .min(chunks_z - 1);
-    let cz_max = ((((hz + radius + cell_z + half) / TERRAIN_WORLD_SIZE)
-        .clamp(0.0, 0.999_999)
-        * chunks_z as f32) as u32)
-        .min(chunks_z - 1);
-
-    let mut dirty_chunks = Vec::new();
-    for cz in cz_min..=cz_max {
-        for cx in cx_min..=cx_max {
-            dirty_chunks.push([cx, cz]);
-        }
-    }
-
-    let stats = mutable_grid.refit_dirty_chunks(&dirty_chunks, sculpt_positions, sculpt_normals);
-    if stats.clusters_updated == 0 {
-        return None;
-    }
-
-    let mut dirty_cluster_ids = Vec::with_capacity(dirty_chunks.len() * 2);
-    let mut ancestor_groups = Vec::new();
-    for &[cx, cz] in &dirty_chunks {
-        for &cid in mutable_grid.clusters_in_chunk(cx, cz) {
-            dirty_cluster_ids.push(cid);
-            if let Some(gid) = mutable_grid.dag.clusters[cid].parent_group {
-                ancestor_groups.push(gid);
-            }
-        }
-    }
-
-    ancestor_groups.sort_unstable();
-    ancestor_groups.dedup();
-    let mut next_groups = Vec::new();
-    while !ancestor_groups.is_empty() {
-        next_groups.clear();
-        for &gid in &ancestor_groups {
-            if let Some(group) = mutable_grid.dag.groups.get_mut(gid) {
-                group.parent_error += strength;
-                for &pid in &group.parent_clusters {
-                    if let Some(pgid) = mutable_grid.dag.clusters[pid].parent_group {
-                        next_groups.push(pgid);
-                    }
-                }
-            }
-        }
-        next_groups.sort_unstable();
-        next_groups.dedup();
-        std::mem::swap(&mut ancestor_groups, &mut next_groups);
-    }
-
-    if let Some(vis) = gpu_vis {
-        vis.update_dirty_clusters(&mutable_grid.dag, &dirty_cluster_ids);
-    }
-
-    let center_y = sample_terrain_height(sculpt_positions, hx, hz);
-    sculpt_stamps.push(SculptStamp {
-        center: [hx, center_y, hz],
-        radius,
-        delta_y: delta,
-    });
-
-    let refit_us = t_start.elapsed().as_secs_f64() * 1_000_000.0;
-    Some(SculptApplyResult {
-        dirty_chunks,
-        refit_us,
-    })
+    BrushEdit::prepare(brush, hx, hz, raise, sculpt_positions, sculpt_stamps.len())
+        .ok()
+        .flatten()?
+        .apply(
+            sculpt_positions,
+            sculpt_normals,
+            mutable_grid,
+            gpu_vis,
+            sculpt_stamps,
+        )
 }
 
 pub fn restore_sculpt_snapshot(
