@@ -1697,11 +1697,9 @@ fn cad_panel_authored_digest(cad: &CadStudioState) -> [u8; 32] {
 /// Pairs a [`TrackedHistory`] with the SHA-256 digest of the last authored document
 /// state observed by `document_undo`.
 ///
-/// Whenever the live document changes outside `document_undo` (such as opening a
-/// project, calling `eda_doc_open` / `set_eda_board_doc`, or mutating studio state
-/// directly), comparing the current authored digest against `last_known_digest`
-/// detects the divergence so stale history is dropped and the save point becomes
-/// unknown rather than allowing undo/redo to overwrite the live document.
+/// Direct edits outside `document_undo` invalidate the history and save point
+/// when the authored digest changes. A file or host replacement also clears
+/// history explicitly because two different documents can have identical bytes.
 #[derive(Debug)]
 struct SyncedHistory<D> {
     tracked: TrackedHistory<D>,
@@ -2885,18 +2883,32 @@ impl DesktopStudioApp {
         Ok(())
     }
 
-    pub(crate) fn reset_opened_board_history(&mut self) {
-        // Discard the previous board draft first. Even an identical file
-        // must survive cancellation of the group's scratch-grid edits.
+    pub(crate) fn reset_board_history(&mut self, opened_in_ui: bool) {
+        let pcb = board_digest(self.eda_board_doc.as_ref());
+        let history = &mut self.document_undo.eda.board;
+        // Direct installs keep unknown save points. An interactive Open
+        // establishes the file as a new clean baseline for this board only.
+        let clean = opened_in_ui || !history.is_dirty(pcb);
+        history.clear(pcb, clean);
+        self.finish_eda_replacement(EdaTarget::Board);
+    }
+
+    pub(crate) fn reset_opened_grid_history(&mut self) {
         self.document_undo
             .eda
-            .board
-            .clear(board_digest(self.eda_board_doc.as_ref()), true);
+            .grid
+            .clear(grid_digest(&self.workspace.interactive.eda), true);
+        self.finish_eda_replacement(EdaTarget::Grid);
+    }
+
+    fn finish_eda_replacement(&mut self, target: EdaTarget) {
+        // Clear the replaced side first so cancelling a mixed draft can
+        // only restore the partner. The file may match the draft exactly.
         self.sync_eda_history();
         self.cancel_eda_draft();
         let history = &mut self.document_undo.eda;
-        history.discard_links(EdaTarget::Board, 0, 0);
-        history.selected = EdaTarget::Board;
+        history.discard_links(target, 0, 0);
+        history.selected = target;
     }
 
     pub fn eda_begin_undo_group(&mut self, label: impl Into<String>) -> Result<(), String> {

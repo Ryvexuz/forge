@@ -347,15 +347,14 @@ impl DesktopStudioApp {
 
     /// Opens a `.bspcb2` board. A board saved neither in its file nor in the
     /// project is not replaced.
-    pub(super) fn open_eda_board(&mut self, path: &Path) -> Result<(), String> {
+    pub(crate) fn open_eda_board(&mut self, path: &Path) -> Result<(), String> {
         if self.eda_doc_dirty() && self.eda_dirty() {
             return Err("Save the board before opening another".into());
         }
         let board = EdaBoardDocument::open(path)?;
         self.mode_status = format!("Opened board {}", board.name);
-        self.set_eda_board_doc(Some(board));
+        self.replace_eda_board_doc(Some(board), true);
         self.mark_eda_doc_saved();
-        self.reset_opened_board_history();
         Ok(())
     }
 
