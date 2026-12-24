@@ -67,11 +67,25 @@ impl DesktopStudioApp {
                 (None, Some(dag)) => UserScene::from_dag(label, dag, limit)?,
                 (None, None) => unreachable!("has_mesh checked both"),
             };
-            // A new pose or paint stroke is still the same hero. Anything else is new geometry.
-            let same_hero = self.hero_mesh_active && engine.user_scene_label() == Some(label);
+            // The hero survives a pose or paint refresh. An instanced scene
+            // has stable source IDs. A standalone replacement has neither.
+            let had_project_scene = engine.user_scene_label().is_some();
+            let same_kind = engine.can_refresh_user_scene(label);
+            let same_hero = self.hero_mesh_active && same_kind;
+            let keep_edits = same_hero || (same_kind && self.active_instanced_scene.is_some());
             let focus = scene.focus();
-            engine.show_user_scene(scene, same_hero)?;
-            if !same_hero {
+            let selected = inspector.selected_object_id;
+            let remapped = engine.show_user_scene_with_selection(scene, keep_edits, selected)?;
+            if had_project_scene {
+                inspector.selected_object_id = if selected.is_none() && !same_kind {
+                    engine.default_object_id()
+                } else {
+                    remapped
+                };
+            }
+            if same_hero {
+                reframe_after_reset(&mut inspector.camera, focus);
+            } else {
                 frame_camera(&mut inspector.camera, focus);
             }
             inspector.reset_accumulation();
@@ -94,19 +108,42 @@ impl DesktopStudioApp {
         Ok(())
     }
 
+    /// Resolve the edit target before touching either its transform or its
+    /// material. A default selected when switching to or from the showcase
+    /// is a different subject and must not receive this edit.
+    pub(super) fn sync_edit_target(&mut self) -> Result<Option<u64>, String> {
+        if self.viewport_inspector.selected_object_id.is_none() {
+            return Ok(None);
+        }
+        let was_project = self
+            .live_viewport
+            .as_ref()
+            .and_then(LiveViewportEngine::user_scene_label)
+            .is_some();
+        self.sync_live_scene()?;
+        let is_project = self
+            .live_viewport
+            .as_ref()
+            .and_then(LiveViewportEngine::user_scene_label)
+            .is_some();
+        if was_project != is_project {
+            return Ok(None);
+        }
+        Ok(self.viewport_inspector.selected_object_id)
+    }
+
     /// Click ray-picks an object in the interactive 3D viewport via `RayQueryService::batch_closest_hit`.
     pub fn pick_viewport_object_at_norm(
         &mut self,
         norm_x: f32,
         norm_y: f32,
     ) -> Result<Option<u64>, String> {
-        let cam = self.viewport_inspector.camera.clone();
-        let aspect = (VIEWPORT_3D_W.max(1) as f32) / (VIEWPORT_3D_H.max(1) as f32);
         self.sync_live_scene()?;
-        let (picked, pick_ms) = {
-            let engine = self.live_viewport.as_mut().unwrap();
-            engine.pick_object_at_norm(&cam, aspect, norm_x, norm_y)?
-        };
+        let engine = self.live_viewport.as_mut().expect("scene synchronized");
+        engine.sync_pending_transforms(&mut self.viewport_inspector)?;
+        let aspect = (VIEWPORT_3D_W.max(1) as f32) / (VIEWPORT_3D_H.max(1) as f32);
+        let (picked, pick_ms) =
+            engine.pick_object_at_norm(&self.viewport_inspector.camera, aspect, norm_x, norm_y)?;
         self.viewport_inspector.accum.last_pick_ms = pick_ms;
         self.select_viewport_object(picked);
         Ok(picked)

@@ -653,6 +653,14 @@ impl UserMaterial {
     }
 }
 
+/// Pick IDs follow the source ordering, even when an empty mesh is
+/// omitted from the uploaded objects. Keep the generated ID for validation.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct SourceInstance {
+    pub(super) identity: (u64, usize),
+    pub(super) pick_id: u64,
+}
+
 /// Project geometry ready for the live path tracer.
 #[derive(Debug, Clone)]
 pub struct UserScene {
@@ -668,7 +676,7 @@ pub struct UserScene {
     pub(super) object_avg_colors: Vec<[f32; 3]>,
     /// Empty for a single DAG. Viewport IDs are positional, so also retain the
     /// source instance and mesh IDs to recognize a replacement in the same slot.
-    pub(super) source_instances: Vec<(u64, usize)>,
+    pub(super) source_instances: Vec<SourceInstance>,
     /// None leaves the live material unspecified. Some(default) explicitly
     /// restores the palette. Any other material supplies a new override.
     pub(super) object_materials: Vec<Option<UserMaterial>>,
@@ -765,10 +773,11 @@ impl UserScene {
                 transform.translation = [m[3][0], m[3][1], m[3][2]];
                 transform.rotation_euler[1] = m[2][0].atan2(m[0][0]);
                 transform.scale = [inst.uniform_scale; 3];
-                (
-                    (transform, inst.color_tint, inst.mesh_id),
-                    (inst.id, inst.mesh_id),
-                )
+                let source = SourceInstance {
+                    identity: (inst.id, inst.mesh_id),
+                    pick_id: transform.object_id,
+                };
+                ((transform, inst.color_tint, inst.mesh_id), source)
             })
             .unzip();
         let mut scene = Self::assemble(label, placed, &meshes, palette)?;

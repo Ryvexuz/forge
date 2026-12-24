@@ -89,19 +89,26 @@ impl DesktopStudioApp {
                     .ok_or("The DCC stage has no mesh")?;
                 (
                     Some(UserMaterial::from_lookdev_material(&part.material)?),
-                    format!("lookdev {}", part.material.name),
+                    format!(
+                        "lookdev for entire scene from largest submesh '{}' ({})",
+                        part.name, part.material.name
+                    ),
                 )
             }
         };
         // Also brings a changed scene up to date, so the material lands on it.
         self.set_path_tracing(true)?;
-        let engine = self.ensure_live_viewport()?;
+        let engine = self
+            .live_viewport
+            .as_mut()
+            .expect("path tracing enabled above");
         match material {
             Some(material) => engine.set_user_material(None, material)?,
             None => {
                 engine.clear_user_material(None)?;
             }
         }
+        engine.refresh_inspector_selection(&mut self.viewport_inspector);
         self.viewport_inspector.mark_material_or_lighting_changed();
         self.mode_status = format!("Viewport material: {name}");
         Ok(())
@@ -110,15 +117,17 @@ impl DesktopStudioApp {
     /// What `query viewport` answers.
     pub(crate) fn viewport_report(&self) -> String {
         let engine = self.live_viewport.as_ref();
-        let material = engine.is_some_and(|engine| {
-            engine
-                .default_object_id()
-                .is_some_and(|id| engine.user_material(id).is_some())
+        // Preview may still cache the last traced scene after a replacement
+        // or terrain restore. Lighting belongs to the viewport independently.
+        let current = engine.filter(|engine| {
+            self.vis_scene_source == VisBufferSceneSource::ImportedMesh
+                && !engine.needs_user_scene()
         });
+        let material = current.is_some_and(LiveViewportEngine::has_user_material);
         format!(
             "path_traced={};scene={};environment={};material={}",
             self.viewport_inspector.quality_mode.is_path_traced(),
-            engine
+            current
                 .and_then(LiveViewportEngine::user_scene_label)
                 .unwrap_or("none"),
             engine
