@@ -25,6 +25,7 @@ use crate::win32_game::{InputState, Placement, Win32GameWindow};
 
 mod contact;
 mod material;
+mod sky;
 pub use material::RunnerMaterial;
 
 pub const GAME_WIDTH: usize = 1280;
@@ -64,8 +65,16 @@ pub struct BiomeTheme {
     pub biome: LevelBiome,
     pub label: &'static str,
     pub prop_kind: BiomePropKind,
+    /// Zenith, display RGB in 0..=255 like the other `sky_*` and cloud colours.
     pub sky_top: [f32; 3],
+    /// Clear sky just above the haze band.
     pub sky_horizon: [f32; 3],
+    /// Below the horizon, beyond the edge of the terrain.
+    pub sky_deep: [f32; 3],
+    /// Sunlight scattered around the sun and along the horizon beneath it.
+    pub sky_glow: [f32; 3],
+    pub cloud_color: [f32; 3],
+    /// Horizon haze that distant geometry fades into, display RGB in 0..=1.
     pub fog_color: [f32; 3],
     pub sun_color: [f32; 3],
     pub terrain_low_tint: [f32; 3],
@@ -89,9 +98,12 @@ impl BiomeTheme {
                 biome,
                 label: "ALPINE",
                 prop_kind: BiomePropKind::AlpinePine,
-                sky_top: [26.0, 58.0, 114.0],
-                sky_horizon: [124.0, 170.0, 208.0],
-                fog_color: [0.48, 0.64, 0.80],
+                sky_top: [28.0, 72.0, 140.0],
+                sky_horizon: [122.0, 170.0, 210.0],
+                sky_deep: [88.0, 118.0, 146.0],
+                sky_glow: [255.0, 228.0, 184.0],
+                cloud_color: [246.0, 248.0, 250.0],
+                fog_color: [0.73, 0.81, 0.87],
                 sun_color: [1.15, 1.08, 0.96],
                 terrain_low_tint: [0.16, 0.42, 0.16],
                 terrain_mid_tint: [0.42, 0.41, 0.44],
@@ -104,9 +116,12 @@ impl BiomeTheme {
                 biome,
                 label: "FOREST",
                 prop_kind: BiomePropKind::RedwoodTrunkCanopy,
-                sky_top: [20.0, 66.0, 86.0],
-                sky_horizon: [126.0, 190.0, 162.0],
-                fog_color: [0.42, 0.66, 0.56],
+                sky_top: [26.0, 80.0, 100.0],
+                sky_horizon: [118.0, 172.0, 160.0],
+                sky_deep: [58.0, 94.0, 84.0],
+                sky_glow: [255.0, 234.0, 176.0],
+                cloud_color: [234.0, 240.0, 218.0],
+                fog_color: [0.70, 0.79, 0.70],
                 sun_color: [1.10, 1.12, 0.92],
                 terrain_low_tint: [0.11, 0.34, 0.12],
                 terrain_mid_tint: [0.22, 0.37, 0.16],
@@ -119,9 +134,12 @@ impl BiomeTheme {
                 biome,
                 label: "VOLCANIC",
                 prop_kind: BiomePropKind::BasaltPillar,
-                sky_top: [44.0, 20.0, 24.0],
-                sky_horizon: [198.0, 96.0, 54.0],
-                fog_color: [0.64, 0.34, 0.24],
+                sky_top: [36.0, 20.0, 32.0],
+                sky_horizon: [142.0, 62.0, 48.0],
+                sky_deep: [68.0, 26.0, 24.0],
+                sky_glow: [255.0, 172.0, 92.0],
+                cloud_color: [56.0, 34.0, 40.0],
+                fog_color: [0.80, 0.43, 0.26],
                 sun_color: [1.28, 0.86, 0.62],
                 terrain_low_tint: [0.62, 0.20, 0.08],
                 terrain_mid_tint: [0.18, 0.16, 0.18],
@@ -1379,8 +1397,9 @@ impl PlayableGame {
         let cam = CamBasis::from_camera(&view, w, h);
         let sun_dir = norm3([0.45, 0.85, 0.30], [0.0, 1.0, 0.0]);
 
-        // 1. Sky gradient + sun glow
-        render_sky(buf, w, h, &cam, sun_dir, &self.biome_theme);
+        // 1. World-space atmosphere and sun
+        let sky = sky::Sky::new(&self.biome_theme, sun_dir);
+        sky.render(buf, w, h, &cam);
 
         // 2. Adaptive ClusterDag triangles (HW + SW cuts) lit with sun + VoxelGiGrid indirect irradiance
         let mut proj_verts: Vec<[f32; 3]> = Vec::with_capacity(128);
@@ -1406,7 +1425,8 @@ impl PlayableGame {
                     &self.gi_grid,
                     sun_dir,
                     cam.eye,
-                    &self.biome_theme,
+                    self.biome_theme.sun_color,
+                    &sky,
                 );
                 proj_verts.push(pos);
                 vert_cols.push(lit);
@@ -1436,6 +1456,7 @@ impl PlayableGame {
                         (brick.mean_albedo[1] * (0.65 + irr[1] * 0.35)).clamp(0.0, 1.0),
                         (brick.mean_albedo[2] * (0.65 + irr[2] * 0.35)).clamp(0.0, 1.0),
                     ];
+                    let col = sky.apply_haze(col, brick.center, cam.eye);
                     draw_box(
                         buf,
                         &mut self.depth_buf,
@@ -2646,7 +2667,8 @@ fn shade_world_vertex(
     gi_grid: &VoxelGiGrid,
     sun_dir: [f32; 3],
     cam_eye: [f32; 3],
-    theme: &BiomeTheme,
+    sun_rad: [f32; 3],
+    sky: &sky::Sky,
 ) -> [f32; 3] {
     let raw_ndotl = dot3(norm, sun_dir);
     let ndotl = if is_foliage {
@@ -2655,75 +2677,13 @@ fn shade_world_vertex(
         raw_ndotl.max(0.0)
     };
     let irr = gi_grid.sample_irradiance(pos, norm);
-    let sun_rad = theme.sun_color;
-    let sky_base = [0.09_f32, 0.12, 0.17];
-    let fog_col = theme.fog_color;
-
-    let dx = pos[0] - cam_eye[0];
-    let dy = pos[1] - cam_eye[1];
-    let dz = pos[2] - cam_eye[2];
-    let dist = (dx * dx + dy * dy + dz * dz).sqrt();
-    let fog = ((dist - 36.0) / 74.0).clamp(0.0, 0.72);
-
-    let mut out = [0.0_f32; 3];
-    for k in 0..3 {
-        let light = sun_rad[k] * ndotl + irr[k] * 0.40 + sky_base[k];
+    let ambient = sky.ambient(norm[1]);
+    let out = std::array::from_fn(|k| {
+        let light = sun_rad[k] * ndotl + irr[k] * 0.40 + ambient[k];
         let lit = albedo[k] * light;
-        let mapped = (lit / (1.0 + 0.32 * lit)).clamp(0.0, 1.0);
-        out[k] = mapped * (1.0 - fog) + fog_col[k] * fog;
-    }
-    out
-}
-
-fn render_sky(
-    buf: &mut [u8],
-    w: usize,
-    h: usize,
-    cam: &CamBasis,
-    sun_dir: [f32; 3],
-    theme: &BiomeTheme,
-) {
-    let sun_cam = [
-        dot3(sun_dir, cam.right),
-        dot3(sun_dir, cam.up),
-        dot3(sun_dir, cam.forward),
-    ];
-    let sun_screen = if sun_cam[2] > 0.05 {
-        Some(cam.project_cam(sun_cam))
-    } else {
-        None
-    };
-
-    let inv_h = 1.0 / (h.max(1) as f32);
-    for py in 0..h {
-        let t = (py as f32 * inv_h).clamp(0.0, 1.0);
-        let horizon = (t * 1.15).min(1.0);
-        let base_r = (theme.sky_top[0] + horizon * (theme.sky_horizon[0] - theme.sky_top[0])) as u8;
-        let base_g = (theme.sky_top[1] + horizon * (theme.sky_horizon[1] - theme.sky_top[1])) as u8;
-        let base_b = (theme.sky_top[2] + horizon * (theme.sky_horizon[2] - theme.sky_top[2])) as u8;
-        let row = py * w * 4;
-        for px in 0..w {
-            let mut r = base_r;
-            let mut g = base_g;
-            let mut b = base_b;
-            if let Some((sx, sy, _)) = sun_screen {
-                let ddx = px as f32 - sx;
-                let ddy = py as f32 - sy;
-                let d2 = ddx * ddx + ddy * ddy;
-                if d2 < 3600.0 {
-                    let glow = (1.0 - (d2.sqrt() / 60.0)).powi(2);
-                    r = (f32::from(r) + glow * 130.0).min(255.0) as u8;
-                    g = (f32::from(g) + glow * 118.0).min(255.0) as u8;
-                    b = (f32::from(b) + glow * 72.0).min(255.0) as u8;
-                }
-            }
-            let off = row + px * 4;
-            buf[off] = b;
-            buf[off + 1] = g;
-            buf[off + 2] = r;
-            buf[off + 3] = 255;
-        }
-    }
+        (lit / (1.0 + 0.32 * lit)).clamp(0.0, 1.0)
+    });
+    sky.apply_haze(out, pos, cam_eye)
 }
 
 fn draw_world_triangle(
