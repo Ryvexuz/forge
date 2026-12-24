@@ -21,7 +21,7 @@ const SHIFT: Keys = Keys {
 struct Cubes(Vec<u64>);
 
 impl Shapes for Cubes {
-    fn bounds(&self, id: u64) -> Option<DAabb3> {
+    fn bounds(&self, _: &LevelEditor, id: u64) -> Option<DAabb3> {
         (!self.0.contains(&id)).then(|| DAabb3::new(DVec3::splat(-0.5), DVec3::splat(0.5)))
     }
 }

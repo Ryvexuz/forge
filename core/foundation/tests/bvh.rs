@@ -121,3 +121,31 @@ fn dbvh_closest_any_hit_and_query_aabb_match_brute_force() {
         }
     }
 }
+
+#[test]
+fn triangles_that_shrink_toward_a_point_do_not_overflow_the_search() {
+    let mut size = 1e30_f64;
+    let tris: Vec<DTriangle> = (0..200)
+        .map(|_| {
+            size *= 0.5;
+            DTriangle {
+                a: DVec3::new(size, size, 0.0),
+                b: DVec3::new(size * 1.01, size, 0.0),
+                c: DVec3::new(size, size * 1.01, size * 0.01),
+            }
+        })
+        .collect();
+    let bvh = DBvh::build(tris.clone());
+    // Through every box, so that the search has to look into every level.
+    let along = DVec3::new(1.0, 1.0, 0.005);
+    let ray = DRay::new(-along, along);
+    let (mut brute, mut found) = (false, Vec::new());
+    for tri in &tris {
+        brute |= dray_triangle(ray, *tri).is_some();
+    }
+    assert_eq!(bvh.closest_hit(ray, f64::INFINITY).is_some(), brute);
+    assert_eq!(bvh.any_hit(ray, f64::INFINITY), brute);
+    bvh.query_aabb(bvh.bounds().unwrap(), &mut found);
+    found.sort_unstable();
+    assert_eq!(found, (0..200).collect::<Vec<_>>());
+}

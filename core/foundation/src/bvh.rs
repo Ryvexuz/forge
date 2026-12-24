@@ -51,7 +51,7 @@ macro_rules! impl_bvh {
                     nodes: Vec::with_capacity(n * 2),
                 };
                 if n > 0 {
-                    bvh.build_node(0, n);
+                    bvh.build_node(0, n, 0);
                 }
                 bvh
             }
@@ -86,7 +86,7 @@ macro_rules! impl_bvh {
                 (t.a + t.b + t.c) * (1.0 / 3.0)
             }
 
-            fn build_node(&mut self, start: usize, end: usize) -> usize {
+            fn build_node(&mut self, start: usize, end: usize, depth: usize) -> usize {
                 let mut bounds = $aabb::EMPTY;
                 let mut centroid_bounds = $aabb::EMPTY;
                 for i in start..end {
@@ -135,7 +135,10 @@ macro_rules! impl_bvh {
                         split += 1;
                     }
                 }
-                if split == start || split == end {
+                // Halving the space can peel off one triangle at a time when their sizes
+                // shrink toward a point. Halving the count then keeps the tree shallow
+                // enough for the fixed stacks of the queries.
+                if split == start || split == end || depth >= 32 {
                     split = start + count / 2;
                 }
 
@@ -146,8 +149,8 @@ macro_rules! impl_bvh {
                     start: 0,
                     count: 0,
                 });
-                let left = self.build_node(start, split);
-                let right = self.build_node(split, end);
+                let left = self.build_node(start, split, depth + 1);
+                let right = self.build_node(split, end, depth + 1);
                 self.nodes[node_idx].left = left;
                 self.nodes[node_idx].right = right;
                 node_idx

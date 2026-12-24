@@ -1,0 +1,74 @@
+//! The real shapes of models, so that clicks go through holes and past corners.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use foundation::aabb::DAabb3;
+use foundation::bvh::DBvh;
+use foundation::intersect::{DRay, DTriangle, dray_aabb};
+use foundation::vec::{DVec3, Vec3};
+
+use super::{LevelEditor, Shapes};
+
+/// The triangles of one model, ready to be clicked. Making one takes a moment
+/// for a large model, so do it away from the window's thread.
+pub struct ModelShape {
+    triangles: DBvh,
+    bounds: DAabb3,
+}
+
+impl ModelShape {
+    /// `None` if there is nothing to see. Triangles that name missing or
+    /// unusable points are left out.
+    pub fn new(points: &[Vec3], triangles: &[[u32; 3]]) -> Option<Self> {
+        let point = |index: u32| {
+            let at = points.get(usize::try_from(index).ok()?)?;
+            at.is_finite().then(|| DVec3::from(*at))
+        };
+        let triangles = triangles.iter().filter_map(|&[a, b, c]| {
+            Some(DTriangle {
+                a: point(a)?,
+                b: point(b)?,
+                c: point(c)?,
+            })
+        });
+        let triangles = DBvh::build(triangles.collect());
+        let bounds = triangles.bounds()?;
+        Some(Self { triangles, bounds })
+    }
+
+    pub fn bounds(&self) -> DAabb3 {
+        self.bounds
+    }
+
+    /// How far along `ray` the surface is, seen from either side.
+    pub fn hit(&self, ray: DRay) -> Option<f64> {
+        Some(self.triangles.closest_hit(ray, f64::INFINITY)?.t)
+    }
+}
+
+/// The shapes of a level's models by asset name. Those with an animation are
+/// clicked as they stand at rest.
+#[derive(Clone, Default)]
+pub struct ModelShapes(pub BTreeMap<String, Arc<ModelShape>>);
+
+/// What a model shows as while it is loading or if its file is unusable: a
+/// box of one metre, so that it can still be found, moved and removed.
+const UNKNOWN: DAabb3 = DAabb3 {
+    min: DVec3::splat(-0.5),
+    max: DVec3::splat(0.5),
+};
+
+impl Shapes for ModelShapes {
+    fn bounds(&self, editor: &LevelEditor, id: u64) -> Option<DAabb3> {
+        let model = editor.model(id)?;
+        Some(self.0.get(&model.asset).map_or(UNKNOWN, |s| s.bounds()))
+    }
+
+    fn hit(&self, editor: &LevelEditor, id: u64, ray: DRay) -> Option<f64> {
+        match self.0.get(&editor.model(id)?.asset) {
+            Some(shape) => shape.hit(ray),
+            None => dray_aabb(ray, UNKNOWN, f64::INFINITY),
+        }
+    }
+}

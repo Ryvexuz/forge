@@ -20,12 +20,12 @@ use super::{Brush, EditError, LevelEditor, Tool};
 pub trait Shapes {
     /// The box around an object in its own space, without its children.
     /// `None` for objects shown as an icon, such as lights and empty parents.
-    fn bounds(&self, id: u64) -> Option<DAabb3>;
+    fn bounds(&self, editor: &LevelEditor, id: u64) -> Option<DAabb3>;
 
     /// Where `ray`, in the object's own space, first hits it. The box is only
     /// a fair guess, so test the model's triangles if they are at hand.
-    fn hit(&self, id: u64, ray: DRay) -> Option<f64> {
-        dray_aabb(ray, self.bounds(id)?, f64::INFINITY)
+    fn hit(&self, editor: &LevelEditor, id: u64, ray: DRay) -> Option<f64> {
+        dray_aabb(ray, self.bounds(editor, id)?, f64::INFINITY)
     }
 }
 
@@ -391,7 +391,7 @@ impl Viewport {
         let all = (editor.objects().filter(|&id| wanted(id)))
             .map(|id| {
                 let to_world = editor.world_matrix(id);
-                shapes.bounds(id).map_or_else(
+                shapes.bounds(editor, id).map_or_else(
                     || DAabb3::from_points(&[to_world.cols[3].truncate()]),
                     |bounds| bounds.transform(to_world),
                 )
@@ -409,7 +409,7 @@ impl Viewport {
     // --- Selecting ---------------------------------------------------------
 
     /// What lies under `cursor`, nearest first. Icons are drawn over models,
-    /// so they come before them.
+    /// so they come before them. What the ground hides is left out.
     pub fn under(&self, editor: &LevelEditor, shapes: &impl Shapes, cursor: [f64; 2]) -> Vec<u64> {
         let Some(view) = self.view() else {
             return Vec::new();
@@ -418,8 +418,8 @@ impl Viewport {
         let mut hits: Vec<(bool, f64, u64)> = (editor.objects())
             .filter_map(|id| {
                 let to_world = editor.world_matrix(id);
-                if shapes.bounds(id).is_some() {
-                    let t = shapes.hit(id, into_object(ray, &to_world)?)?;
+                if shapes.bounds(editor, id).is_some() {
+                    let t = shapes.hit(editor, id, into_object(ray, &to_world)?)?;
                     return Some((true, t, id));
                 }
                 let at = to_world.cols[3].truncate();
@@ -428,6 +428,11 @@ impl Viewport {
                 near.then(|| (false, (at - view.eye()).length(), id))
             })
             .collect();
+        if let Some(ground) = editor.ground_under(ray) {
+            // Things that lie on the ground count as in front of it.
+            let far = (ground - ray.origin).length() * (1.0 + 1e-6) + 0.01;
+            hits.retain(|&(_, t, _)| t <= far);
+        }
         hits.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)).then(a.2.cmp(&b.2)));
         hits.into_iter().map(|(.., id)| id).collect()
     }
@@ -475,7 +480,7 @@ impl Viewport {
             let to_world: DMat4 = editor.world_matrix(id);
             // An icon counts by its middle.
             let bounds = shapes
-                .bounds(id)
+                .bounds(editor, id)
                 .unwrap_or_else(|| DAabb3::from_points(&[DVec3::ZERO]));
             region.catches(&view, bounds, &to_world, self.catch)
         };

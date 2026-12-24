@@ -14,18 +14,20 @@ use foundation::transform::{DTransform, Transform};
 use foundation::vec::{DVec3, Vec3};
 use live_link::level::LevelError;
 use live_link::level_document::{
-    Asset, Content, Entity, LevelDocument, MAX_AUTHORED_ENTITY_ID, Override, Prefab, PrefabNode,
-    Terrain, Value, WorldSettings, prefab_child_id,
+    Asset, ComponentKind, Content, Entity, LevelDocument, MAX_AUTHORED_ENTITY_ID, Model, Override,
+    Prefab, PrefabNode, Terrain, Value, WorldSettings, prefab_child_id,
 };
 use viewport_tools::Change;
 
 mod paint;
 mod prefabs;
+mod shapes;
 mod structure;
 mod terrain;
 mod viewport;
 
 pub use paint::ShapeRule;
+pub use shapes::{ModelShape, ModelShapes};
 pub use terrain::{Brush, Falloff, Tool};
 pub use viewport::{Button, Keys, Shapes, Viewport};
 
@@ -446,6 +448,25 @@ impl LevelEditor {
         } else {
             owner
         })
+    }
+
+    /// The model that `id` shows, if any.
+    pub fn model(&self, id: u64) -> Option<&Model> {
+        let (components, change) = match self.level.entities.get(&id).map(|e| &e.content) {
+            Some(Content::Own(components)) => (components.as_ref(), None),
+            Some(Content::Instance(instance)) => {
+                let nodes = &self.level.prefabs.get(&instance.prefab)?.nodes;
+                let (node, root) = nodes.iter().find(|(_, node)| node.parent.is_none())?;
+                (&root.components, instance.overrides.get(node))
+            }
+            None => {
+                let (_, _, part, change) = self.part(id)?;
+                (&part.components, change)
+            }
+        };
+        let kept = change.is_none_or(|change| !change.remove.contains(&ComponentKind::Model));
+        (change.and_then(|change| change.set.model.as_ref()))
+            .or_else(|| components.model.as_ref().filter(|_| kept))
     }
 
     /// Placement relative to the parent.
