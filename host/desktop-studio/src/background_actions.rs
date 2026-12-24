@@ -603,6 +603,17 @@ impl StagedFiles {
         }
     }
 
+    pub(crate) fn revision(&self, path: &Path) -> Result<FileRevision, String> {
+        let file = self
+            .0
+            .get(path)
+            .ok_or_else(|| format!("unstaged file: {}", path.display()))?;
+        let meta = file
+            .metadata()
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+        Ok(FileRevision::capture(&meta))
+    }
+
     pub(crate) fn check(&self, label: &str) -> Result<(), String> {
         for (path, file) in &self.0 {
             let meta = file
