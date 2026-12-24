@@ -373,7 +373,6 @@ pub(crate) fn default_dcc_stage_mesh_descriptor_bytes() -> &'static [u8] {
 
 #[derive(Debug, Clone)]
 struct DccPreview {
-    observer: SubscriberId,
     source: Option<AssetId>,
     error: Option<String>,
     pending_upload: bool,
@@ -403,6 +402,9 @@ pub struct TexturePaintCanvas {
     pub stroke_count: u64,
     pub(crate) palette_idx: usize,
     generation: u64,
+    // The subscription belongs to the database. A project with no material
+    // keeps draining it without binding the next canvas to the previous source.
+    preview_observer: Option<SubscriberId>,
     preview: Option<DccPreview>,
     layer: Option<PaintLayer>,
     dcc_mesh_descriptor: Option<Vec<u8>>,
