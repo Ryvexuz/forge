@@ -292,18 +292,24 @@ pub(crate) fn storable_path(path: &Path) -> Result<&str, String> {
     Ok(text)
 }
 
-/// Active source names, independent of any decoder or cached preview.
+/// Names that an export must leave intact, independent of any decoder or
+/// cached preview. Neither a movie nor one of its sidecars can own the open
+/// project's name, even on a timeline that uses no footage files.
 #[derive(Clone, Debug, Default)]
-pub(crate) struct BoundFootage {
-    paths: BTreeSet<PathBuf>,
+pub(crate) struct ExportSources {
+    project: Option<PathBuf>,
+    policy: Option<crate::agent_studio_tools::access::FilePolicy>,
+    footage: BTreeSet<PathBuf>,
     access: MediaAccess,
 }
 
 impl DesktopStudioApp {
-    pub(crate) fn bound_footage(&self) -> BoundFootage {
+    pub(crate) fn export_sources(&self) -> ExportSources {
         let clips = &self.workspace.interactive.media.clips;
-        BoundFootage {
-            paths: self
+        ExportSources {
+            project: self.project_path(),
+            policy: self.session_files.policy.clone(),
+            footage: self
                 .media_import
                 .bindings(clips)
                 .into_values()
@@ -314,20 +320,31 @@ impl DesktopStudioApp {
     }
 }
 
-impl BoundFootage {
+impl ExportSources {
     /// Publication uses rename. Follow source links and resolve alternate
     /// spellings, but two distinct hard links retain independent names.
     pub(crate) fn check_outputs<'a>(
         &self,
         outputs: impl IntoIterator<Item = &'a Path>,
     ) -> Result<(), String> {
-        if self.paths.is_empty() {
+        if self.project.is_none() && self.footage.is_empty() {
             return Ok(());
         }
         let resolve = |path: &Path| {
             path.canonicalize()
                 .or_else(|err| match err.kind() {
-                    std::io::ErrorKind::NotFound => std::path::absolute(path),
+                    std::io::ErrorKind::NotFound => {
+                        // An unsaved or removed file may still have a real
+                        // parent. Resolve aliases such as dir/../edit.mp4.
+                        let absolute = std::path::absolute(path)?;
+                        if let (Some(parent), Some(name)) =
+                            (absolute.parent(), absolute.file_name())
+                            && let Ok(folder) = parent.canonicalize()
+                        {
+                            return Ok(folder.join(name));
+                        }
+                        Ok(absolute)
+                    }
                     _ => Err(err),
                 })
                 .map_err(|e| format!("check media path {}: {e}", path.display()))
@@ -336,7 +353,18 @@ impl BoundFootage {
             .into_iter()
             .map(|path| Ok((resolve(path)?, path)))
             .collect::<Result<BTreeMap<_, _>, String>>()?;
-        for path in &self.paths {
+        if let Some(project) = &self.project {
+            if let Some(policy) = &self.policy {
+                policy.check(project)?;
+            }
+            if let Some(target) = targets.get(&resolve(project)?) {
+                return Err(format!(
+                    "Cannot overwrite the open project at {}. Choose a different output.",
+                    target.display()
+                ));
+            }
+        }
+        for path in &self.footage {
             self.access.check(path)?;
             if let Some(target) = targets.get(&resolve(path)?) {
                 return Err(format!(

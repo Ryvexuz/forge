@@ -264,6 +264,9 @@ impl JobRow {
                 PublicationOutcome::Published => {
                     (JobPhase::Published, JobStatus::Completed, "Published")
                 }
+                // Superseding an import or solve closes publication immediately.
+                // Its worker may still be inside a call or cleaning up staging.
+                PublicationOutcome::Cancelled if self.status.is_running() => return worker,
                 PublicationOutcome::Cancelled => {
                     (JobPhase::Cancelled, JobStatus::Cancelled, "Cancelled")
                 }
@@ -508,6 +511,20 @@ impl JobsPanelState {
         self.last_status.as_deref()
     }
 
+    fn cancellation_receipt(job_id: u64) -> String {
+        format!("cancelled job #{job_id}")
+    }
+
+    /// The action receipt confirms a publication veto. Only replace that
+    /// exact receipt while the corresponding worker is still active.
+    pub(crate) fn cancelling_publication(&self, status: &str) -> Option<u64> {
+        self.cancel_requested_ids.iter().copied().find(|&id| {
+            self.job_phase(id) == Some(JobPhase::Cancelling)
+                && self.publications.contains_key(&id)
+                && status == Self::cancellation_receipt(id)
+        })
+    }
+
     /// Returns all currently displayed job rows.
     #[must_use]
     pub fn jobs(&self) -> &[JobRow] {
@@ -536,8 +553,27 @@ impl JobsPanelState {
         }
     }
 
+    // A standalone renderer can still have a Ready row after the owner has
+    // claimed it. The shared bridge observer outlives both the worker's pool
+    // entry and the owner handle, so it can close that cancellation window.
+    fn publication_accepts_cancel(&self, job_id: u64) -> bool {
+        match self.publications.get(&job_id) {
+            None => true,
+            Some(Publication::Finished(_)) => false,
+            Some(Publication::Pending(observer)) => {
+                !observer.cancellation_requested()
+                    && matches!(
+                        observer.phase(),
+                        BridgeJobPhase::Pending | BridgeJobPhase::Ready
+                    )
+            }
+        }
+    }
+
     fn can_cancel(&self, row: &JobRow) -> bool {
-        row.is_cancellable() && self.job_phase(row.job_id) != Some(JobPhase::Publishing)
+        row.is_cancellable()
+            && self.job_phase(row.job_id) != Some(JobPhase::Publishing)
+            && self.publication_accepts_cancel(row.job_id)
     }
 
     pub(crate) fn can_cancel_selected(&self) -> bool {
@@ -752,6 +788,11 @@ impl JobsPanelState {
         let id = info.job_id;
         let publication = self.publications.get(&id);
         if worker.is_some_and(|worker| worker.cancellation_requested)
+            || (!info.completed
+                && matches!(
+                    publication,
+                    Some(Publication::Finished(PublicationOutcome::Cancelled))
+                ))
             || self
                 .cancel_tokens
                 .get(&id)
@@ -1062,6 +1103,11 @@ impl JobsPanelState {
             return false;
         }
 
+        if !self.publication_accepts_cancel(job_id) {
+            self.last_status = Some(format!("job #{job_id} cannot be cancelled"));
+            return false;
+        }
+
         let pool_cancelled = if let Some(p) = pool {
             let accepted = p.request_cancel(job_id);
             if !accepted {
@@ -1117,7 +1163,7 @@ impl JobsPanelState {
                 // An ordinary worker can ignore a request and complete normally.
                 format!("cancel requested for job #{job_id}")
             } else {
-                format!("cancelled job #{job_id}")
+                Self::cancellation_receipt(job_id)
             },
         );
         true
