@@ -499,14 +499,7 @@ where
         Some(prev_id) if prev_id != target => {
             let _ = registry.set_active(prev_id);
         }
-        None => {
-            // AssetGenRegistry has no clear_active(); unregistering clears
-            // active_provider_id when it matches `target`, and re-registering
-            // keeps the provider registered without resetting active_provider_id.
-            if let Some(provider) = registry.unregister(target) {
-                registry.register(provider);
-            }
-        }
+        None => registry.clear_active(),
         Some(_) => {}
     }
     result.map_err(provider_err)
@@ -1313,6 +1306,10 @@ mod tests {
         assert!(res.is_ok(), "override call should succeed: {res:?}");
         assert_eq!(reg.active_provider_id(), None);
         assert_eq!(reg.list_providers().len(), 1);
+        let response = res.unwrap();
+        let id = AssetGenJobId::from(response.get("job_id").unwrap().as_str().unwrap());
+        assert_eq!(reg.job_status(&id).unwrap().provider_id, "mock_temp");
+        assert_eq!(reg.active_provider_id(), None);
 
         // Also handle overriding to OFFLINE_PROVIDER_ID when it is not registered.
         let offline_args = json_obj(vec![
@@ -1331,5 +1328,12 @@ mod tests {
         ]);
         assert!(dispatch(&mut reg, TOOL_GENERATE_IMAGE, &bad_args, None).is_err());
         assert_eq!(reg.active_provider_id(), None);
+        reg.set_active(OFFLINE_PROVIDER_ID).unwrap();
+        let response = dispatch(&mut reg, TOOL_GENERATE_IMAGE, &args, None).unwrap();
+        let next = AssetGenJobId::from(response.get("job_id").unwrap().as_str().unwrap());
+        assert_ne!(id, next);
+        assert_eq!(reg.active_provider_id(), Some(OFFLINE_PROVIDER_ID));
+        assert_eq!(reg.job_status(&id).unwrap().provider_id, "mock_temp");
+        assert_eq!(reg.job_status(&next).unwrap().provider_id, "mock_temp");
     }
 }

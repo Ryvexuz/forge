@@ -511,9 +511,8 @@ impl AssetGenStudioController {
             if job.state.is_terminal() {
                 continue;
             }
-            match self.registry.job_status(&job.job_id) {
+            match self.registry.job_status_for(&job.provider_id, &job.job_id) {
                 Ok(status) => {
-                    job.provider_id = status.provider_id;
                     job.state = status.state;
                     job.progress = clamp_progress(status.progress);
                     job.message = status.message;
@@ -540,10 +539,31 @@ impl AssetGenStudioController {
         &mut self,
         job_id: &AssetGenJobId,
     ) -> Result<AssetGenJobStatus, AssetGenError> {
-        match self.registry.cancel_job(job_id) {
+        let result = self.registry.cancel_job(job_id);
+        self.record_cancellation(result)
+    }
+
+    /// Cancels a specific provider's job when native IDs are shared.
+    pub fn cancel_job_for(
+        &mut self,
+        provider_id: &str,
+        job_id: &AssetGenJobId,
+    ) -> Result<AssetGenJobStatus, AssetGenError> {
+        let result = self.registry.cancel_job_for(provider_id, job_id);
+        self.record_cancellation(result)
+    }
+
+    fn record_cancellation(
+        &mut self,
+        result: Result<AssetGenJobStatus, AssetGenError>,
+    ) -> Result<AssetGenJobStatus, AssetGenError> {
+        match result {
             Ok(status) => {
-                if let Some(job) = self.jobs.iter_mut().find(|j| &j.job_id == job_id) {
-                    job.provider_id = status.provider_id.clone();
+                for job in self.jobs.iter_mut().filter(|j| {
+                    j.job_id == status.job_id
+                        && j.provider_id == status.provider_id
+                        && j.operation == status.operation
+                }) {
                     job.state = status.state;
                     job.progress = clamp_progress(status.progress);
                     job.message = status.message.clone();
@@ -567,6 +587,25 @@ impl AssetGenStudioController {
         before - self.jobs.len()
     }
 
+    // Resolve against the registry before looking at cached rows. Clearing
+    // completed jobs must not make a previously ambiguous ID safe to guess.
+    pub(super) fn tracked_job_index(
+        &self,
+        provider_id: Option<&str>,
+        job_id: &AssetGenJobId,
+    ) -> Result<usize, String> {
+        let (owner, operation) = self
+            .registry
+            .resolve_job(provider_id, job_id)
+            .map_err(|e| e.message)?;
+        self.jobs
+            .iter()
+            .rposition(|job| {
+                job.job_id == *job_id && job.provider_id == owner && job.operation == operation
+            })
+            .ok_or_else(|| format!("job '{job_id}' not found"))
+    }
+
     /// Imports an artifact produced by a tracked job into the selected Studio target workspace.
     pub fn import_artifact(
         &mut self,
@@ -574,11 +613,31 @@ impl AssetGenStudioController {
         artifact_index: usize,
         target: StudioImportTarget,
     ) -> Result<AssetImportRecord, String> {
-        let Some(job) = self.jobs.iter_mut().find(|j| &j.job_id == job_id) else {
-            let msg = format!("job '{job_id}' not found");
-            self.last_error = Some(msg.clone());
-            return Err(msg);
-        };
+        self.import_from(None, job_id, artifact_index, target)
+    }
+
+    /// Imports from a specific owner without polling or changing selection.
+    pub fn import_artifact_for(
+        &mut self,
+        provider_id: &str,
+        job_id: &AssetGenJobId,
+        artifact_index: usize,
+        target: StudioImportTarget,
+    ) -> Result<AssetImportRecord, String> {
+        self.import_from(Some(provider_id), job_id, artifact_index, target)
+    }
+
+    fn import_from(
+        &mut self,
+        provider_id: Option<&str>,
+        job_id: &AssetGenJobId,
+        artifact_index: usize,
+        target: StudioImportTarget,
+    ) -> Result<AssetImportRecord, String> {
+        let index = self
+            .tracked_job_index(provider_id, job_id)
+            .inspect_err(|msg| self.last_error = Some(msg.clone()))?;
+        let job = &mut self.jobs[index];
         let Some(artifact) = job.artifacts.get(artifact_index) else {
             let msg = format!(
                 "artifact index {artifact_index} out of bounds for job '{job_id}' ({} artifacts)",
