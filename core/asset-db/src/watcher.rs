@@ -447,16 +447,17 @@ fn normalize_slashes(path: &Path) -> String {
     path.to_string_lossy().replace('\\', "/")
 }
 
-fn classify_extension(ext: &str) -> AssetKind {
+pub(crate) fn classify_extension(ext: &str) -> AssetKind {
     match ext {
-        "png" | "jpg" | "jpeg" | "exr" | "hdr" | "tga" | "bmp" | "webp" | "ktx2" | "dds" => {
+        "png" | "jpg" | "jpeg" | "exr" | "hdr" | "tga" | "bmp" | "webp" | "ktx2" | "dds" | "tif"
+        | "tiff" => {
             AssetKind::Texture
         }
         "obj" | "glb" | "gltf" | "fbx" | "msh" | "stl" | "ply" => AssetKind::Mesh,
-        "mat" | "mtlx" | "bsmat" => AssetKind::Material,
+        "mat" | "mtl" | "mtlx" | "bsmat" => AssetKind::Material,
         "step" | "stp" | "iges" | "igs" | "brep" => AssetKind::BrepPart,
-        "bsscene" | "scene" | "usd" | "usda" | "usdc" | "usdz" => AssetKind::Scene,
-        "lua" | "py" | "rs" | "wgsl" | "glsl" | "hlsl" => AssetKind::Script,
+        "bslevel" | "bsscene" | "scene" | "usd" | "usda" | "usdc" | "usdz" => AssetKind::Scene,
+        "lua" | "luau" | "py" | "rs" | "wgsl" | "glsl" | "hlsl" => AssetKind::Script,
         "wav" | "ogg" | "flac" | "mp3" => AssetKind::Audio,
         _ => AssetKind::Generic,
     }

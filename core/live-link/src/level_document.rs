@@ -19,12 +19,14 @@ use foundation::vec::Vec3;
 use crate::level::{LevelError, SculptStamp, TerrainHeightfield};
 
 mod assets;
+mod catalog;
 mod convert;
 mod expand;
 mod text;
 mod validate;
 
 pub use assets::{Asset, AssetKind};
+pub use catalog::LevelFormat;
 pub use expand::{ResolvedEntity, prefab_child_id};
 
 pub const LEVEL_DOCUMENT_HEADER: &str = "BSLEVEL 2";
