@@ -1,10 +1,11 @@
 //! Draws the same scenes with this crate's renderer and with `gpu::visbuffer`, and requires
 //! the same pixels and cut counters.
 //!
+//! Both compile the same rasterization and shading code, `gpu::VISBUFFER_SHARED_WGSL`.
+//!
 //! The one exception is a pixel where two voxel brick faces are closer together than the
-//! rounding error of their depths. `gpu` computes the depth from the transformed hit point,
-//! this crate from the distance along the ray, so either brick can win. Both renderers also
-//! settle exact ties by whichever write lands last, which can change from frame to frame.
+//! rounding error of their depths. Both renderers settle exact ties by whichever write lands
+//! last, which can change from frame to frame.
 //!
 //! Known differences:
 //! - Default sun: `gpu` uses `[0.45, 0.85, 0.30]` and has a setter; here it is fixed at [`SUN`].
@@ -15,8 +16,6 @@
 //!   crate returns an error.
 //! - Non-uniform scale, which `DagInstance` does not support: `gpu` blends vertex normals and
 //!   then transforms them; this crate transforms and normalizes them first.
-//! - Voxel bricks with a zero mean normal, which `VoxelBrickLod` never builds: the fallback is
-//!   up in the instance's space in `gpu` and up in the world here.
 //! - Only `gpu` has an albedo texture and partial cluster updates. Only this crate has separate
 //!   Hi-Z, culling and cut-selection calls.
 
@@ -311,6 +310,26 @@ fn instanced_scene_matches_in_every_mode() {
         }
     }
     assert!(bricks > 0, "no view drew voxel bricks");
+}
+
+/// The gray of a triangle in this mode comes from its color and normal. Many tints put many
+/// pixels close to the boundary between two 8-bit values, where any difference in rounding shows.
+#[test]
+fn tints_round_to_the_same_gray() {
+    let view = look([0.0, 9.0, 32.0], [0.0; 3]);
+    let gi = gi_grid();
+    let mut scene = props();
+    let mut p = Pair::new();
+    for step in 0..16 {
+        let tint = 0.4 + step as f32 * 0.037;
+        for inst in &mut scene.instances {
+            inst.color_tint = [tint; 3];
+        }
+        p.upload(&scene, &gi);
+        let a = adaptive_frame(&mut p.adaptive, &scene, &view, AMode::VoxelBricks);
+        let g = gpu_frame(&mut p.gpu, &scene, &view, GMode::VoxelBricks);
+        assert_same(&format!("tint {tint}"), &scene, &view, &a, &g);
+    }
 }
 
 #[test]
