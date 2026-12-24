@@ -815,6 +815,66 @@ fn live_bundle_inspects_navigation_and_the_separate_tape_then_refuses_a_heightfi
     assert_eq!(contents(&root), files);
 }
 
+#[test]
+fn authored_dimensions_reach_every_level_copy_without_changing_the_96_m_run() {
+    let site = Site::new();
+    let game = sibling("game-runtime", "broadsword-game");
+    let mut runs = Vec::new();
+    for (name, size, scale) in [("standard", 96., 10.), ("authored", 58.25, 19.5)] {
+        let dir = site.sub(name);
+        let mut level = flat();
+        level.terrain_world_size = size;
+        level.terrain_height_scale = scale;
+        let mut app = studio();
+        app.apply_playable_level(&level).unwrap();
+        app.save_project_as(&dir.join("matrix.bssession")).unwrap();
+        app.run_script_text("dcc_live_bundle crossing 24").unwrap();
+        let root = dir.join("matrix_artifacts/live/game/crossing");
+        let bundled = PlayableLevel::load_from_path(&root.join("level.bslevel")).unwrap();
+        assert_eq!(bundled, level, "{name} bundle");
+
+        // Compare with the two exports that already kept the dimensions.
+        let loose = dir.join("loose.bslevel");
+        app.export_level_to_path(&loose).unwrap();
+        assert_eq!(PlayableLevel::load_from_path(&loose).unwrap(), level);
+        let package = dir.join("package");
+        app.export_portable_game_package(&package, Some(&game))
+            .unwrap();
+        assert_eq!(verify_portable_game_package(&package).unwrap(), 7);
+        assert_eq!(
+            fs::read(package.join("assets/level.bslevel")).unwrap(),
+            fs::read(&loose).unwrap()
+        );
+
+        // The bundle manifest reports the fixed runtime field. It identifies
+        // the authored level, with its own dimensions, by hash.
+        let manifest =
+            parse_json(&fs::read_to_string(root.join("bundle_manifest.json")).unwrap()).unwrap();
+        assert_eq!(manifest.get("world_size_m").unwrap().as_f64(), Some(96.));
+        let sealed = manifest
+            .get("artifacts")
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item.get("path").unwrap().as_str() == Some("level.bslevel"))
+            .unwrap();
+        assert_eq!(
+            sealed.get("sha256").unwrap().as_str(),
+            Some(sha256_hex(&fs::read(root.join("level.bslevel")).unwrap()).as_str())
+        );
+        let runtime = fs::read(root.join("runtime.bswgame")).unwrap();
+        inspect_navigation(&level, &runtime);
+        let tape = fs::read_to_string(root.join("input_tape.bswtape")).unwrap();
+        InputTape::decode_text(&tape)
+            .unwrap()
+            .verify_on_game(&mut PlayableGame::from_level(Some(&bundled), false))
+            .unwrap();
+        runs.push((runtime, tape));
+    }
+    assert!(runs[0] == runs[1], "stored dimensions changed the run");
+}
+
 fn habit(app: &mut App, op: Habit) {
     app.execute_mode_ui_action(Ui::Habit(op)).unwrap();
 }

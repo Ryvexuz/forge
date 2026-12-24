@@ -1135,7 +1135,7 @@ struct PackageTarget {
 }
 
 impl PackageTarget {
-    /// A verified package can itself supply Studio's open project or a clip.
+    /// A verified package can itself supply Studio's open project, level or clip.
     /// Only its members are replaced. Other files beside them remain usable.
     fn check_sources(&self, app: &DesktopStudioApp) -> Result<(), String> {
         let paths: Vec<_> = members().map(|name| self.dir.join(name)).collect();

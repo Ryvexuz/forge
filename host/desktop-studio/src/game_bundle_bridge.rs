@@ -166,6 +166,10 @@ impl GameBundleEntitySpec {
 pub struct GameBundleSpec {
     pub bundle_name: String,
     pub biome: LevelBiome,
+    /// Authored dimensions stored in `level.bslevel`. The runtime always plays the
+    /// fixed [`WORLD_SIZE_M`] field, so neither value changes the simulation.
+    pub terrain_world_size: f32,
+    pub terrain_height_scale: f32,
     /// Entities authored into `game_editor::SceneEditor`. Must include exactly one
     /// [`LevelEntityKind::PlayerSpawn`] and at least one other entity.
     pub entities: Vec<GameBundleEntitySpec>,
@@ -238,6 +242,8 @@ impl GameBundleSpec {
         Self {
             bundle_name: bundle_name.into(),
             biome: LevelBiome::Alpine,
+            terrain_world_size: WORLD_SIZE_M,
+            terrain_height_scale: 10.0,
             entities: vec![root, spawn, crystal_a, crystal_b, drone, pillar],
             sculpt_stamps: vec![stamp],
             nav_cols: 32,
@@ -256,6 +262,17 @@ impl GameBundleSpec {
     pub fn validate(&self) -> Result<(), GameBundleError> {
         validate_safe_name(&self.bundle_name, MAX_BUNDLE_NAME_LEN)
             .map_err(GameBundleError::InvalidBundleName)?;
+
+        if !self.terrain_world_size.is_finite() || self.terrain_world_size <= 0.0 {
+            return Err(GameBundleError::LevelFormat(
+                "terrain_world_size must be finite and > 0".into(),
+            ));
+        }
+        if !self.terrain_height_scale.is_finite() || self.terrain_height_scale < 0.0 {
+            return Err(GameBundleError::LevelFormat(
+                "terrain_height_scale must be finite and >= 0".into(),
+            ));
+        }
 
         if !(MIN_ENTITIES..=MAX_ENTITIES).contains(&self.entities.len()) {
             return Err(GameBundleError::InvalidEntity(format!(
@@ -1004,7 +1021,8 @@ fn build_editor_and_level(
     }
 
     let mut level = editor.export_playable_level(&spec.bundle_name);
-    level.terrain_world_size = WORLD_SIZE_M;
+    level.terrain_world_size = spec.terrain_world_size;
+    level.terrain_height_scale = spec.terrain_height_scale;
     for entity in &mut level.entities {
         if let Some(&wp) = world_by_id.get(&entity.id) {
             entity.pos = [wp[0] as f32, wp[1] as f32, wp[2] as f32];

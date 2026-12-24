@@ -293,11 +293,12 @@ pub(crate) fn storable_path(path: &Path) -> Result<&str, String> {
 }
 
 /// Names that an export must leave intact, independent of any decoder or
-/// cached preview. Neither a movie nor one of its sidecars can own the open
-/// project's name, even on a timeline that uses no footage files.
+/// cached preview. No export can own the name of the open project or level,
+/// even on a timeline that uses no footage files.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct ExportSources {
     project: Option<PathBuf>,
+    level: Option<PathBuf>,
     policy: Option<crate::agent_studio_tools::access::FilePolicy>,
     footage: BTreeSet<PathBuf>,
     access: MediaAccess,
@@ -307,6 +308,7 @@ impl DesktopStudioApp {
     pub(crate) fn export_sources(&self) -> ExportSources {
         ExportSources {
             project: self.project_path(),
+            level: self.level_destination(),
             policy: self.session_files.policy.clone(),
             ..self.bound_footage_sources()
         }
@@ -334,7 +336,7 @@ impl ExportSources {
         &self,
         outputs: impl IntoIterator<Item = &'a Path>,
     ) -> Result<(), String> {
-        if self.project.is_none() && self.footage.is_empty() {
+        if self.project.is_none() && self.level.is_none() && self.footage.is_empty() {
             return Ok(());
         }
         let resolve = |path: &Path| {
@@ -370,6 +372,14 @@ impl ExportSources {
                     target.display()
                 ));
             }
+        }
+        if let Some(level) = &self.level
+            && let Some(target) = targets.get(&resolve(level)?)
+        {
+            return Err(format!(
+                "Cannot overwrite the open level at {}. Choose a different output.",
+                target.display()
+            ));
         }
         for path in &self.footage {
             self.access.check(path)?;

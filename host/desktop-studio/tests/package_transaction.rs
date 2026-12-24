@@ -12,9 +12,10 @@ use std::time::{Duration, Instant};
 
 use asset_db::AssetRecord;
 use desktop_studio::{
-    DesktopStudioApp, GAME_EXE_PACKAGE_NAME, resolve_broadsword_game_exe,
+    DesktopStudioApp, GAME_EXE_PACKAGE_NAME, StudioDoc, resolve_broadsword_game_exe,
     verify_portable_game_package,
 };
+use live_link::level::{LevelBiome, PlayableLevel};
 
 struct Scratch(PathBuf);
 
@@ -248,6 +249,85 @@ fn package_input_guard_keeps_its_reopened_session_until_saved_elsewhere() {
     );
     assert!(fs::read(&editable).unwrap() == copy);
     assert_eq!(app.project_path(), Some(editable));
+}
+
+#[test]
+fn package_input_guard_keeps_its_reopened_level_until_saved_elsewhere() {
+    let dir = Scratch::new();
+    let out = dir.0.join("original");
+    DesktopStudioApp::new_cpu_preview()
+        .export_portable_game_package(&out, Some(player()))
+        .unwrap();
+    let level = out.join("assets/level.bslevel");
+    let original = files(&out);
+    let mut app = DesktopStudioApp::new_cpu_preview();
+    app.load_level_from_path(&level).unwrap();
+    app.run_script_text("set_biome volcanic").unwrap();
+    assert!(app.dirty_documents().contains(&StudioDoc::Terrain));
+    let before = assets(&app);
+    let result = app.run_script_text(&format!("package_game '{}'", out.display()));
+    assert!(
+        files(&out) == original,
+        "the package replaced the open level"
+    );
+    let err = result.unwrap_err();
+    assert!(
+        err.contains("open level") && err.contains("level.bslevel"),
+        "{err}"
+    );
+    let err = app.start_game_package(&out, Some(player())).unwrap_err();
+    assert!(err.contains("open level"), "{err}");
+    assert!(dir.stage().is_none());
+    assert!(Scratch::stage_in(&out).is_none());
+    assert!(assets(&app) == before);
+
+    // Another folder receives the edit. That is not a save of the open level.
+    let alternate = dir.0.join("alternate");
+    app.export_portable_game_package(&alternate, Some(player()))
+        .unwrap();
+    verify_portable_game_package(&alternate).unwrap();
+    let packed = PlayableLevel::load_from_path(&alternate.join("assets/level.bslevel")).unwrap();
+    assert_eq!(packed.biome, LevelBiome::Volcanic);
+    assert!(files(&out) == original);
+    assert!(app.dirty_documents().contains(&StudioDoc::Terrain));
+
+    // Saving the level under another name releases the packaged one.
+    let editable = out.join("assets/editable.bslevel");
+    app.export_level_to_path(&editable).unwrap();
+    let copy = fs::read(&editable).unwrap();
+    app.export_portable_game_package(&out, Some(player()))
+        .unwrap();
+    verify_portable_game_package(&out).unwrap();
+    assert_eq!(PlayableLevel::load_from_path(&level).unwrap(), packed);
+    assert!(fs::read(&editable).unwrap() == copy);
+    assert!(!app.dirty_documents().contains(&StudioDoc::Terrain));
+}
+
+#[test]
+fn package_input_guard_rechecks_the_open_level_at_final_publication() {
+    let dir = Scratch::new();
+    let out = dir.0.join("original");
+    DesktopStudioApp::new_cpu_preview()
+        .export_portable_game_package(&out, Some(player()))
+        .unwrap();
+    let original = files(&out);
+    let mut app = DesktopStudioApp::new_cpu_preview();
+    app.run_script_text("set_biome volcanic").unwrap();
+    let job = app.start_game_package(&out, Some(player())).unwrap();
+    wait(&app, job);
+    assert!(app.bg_pool.job_info(job).unwrap().succeeded);
+    // The worker is ready, but the main thread has not published it yet.
+    app.load_level_from_path(&out.join("assets/level.bslevel"))
+        .unwrap();
+    let before = assets(&app);
+    app.step_and_render().unwrap();
+    assert!(
+        files(&out) == original,
+        "the package replaced the open level"
+    );
+    assert!(assets(&app) == before);
+    assert!(Scratch::stage_in(&out).is_none());
+    assert!(!app.dirty_documents().contains(&StudioDoc::Terrain));
 }
 
 #[test]
