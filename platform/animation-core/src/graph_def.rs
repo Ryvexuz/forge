@@ -1,0 +1,857 @@
+//! The plain data form of an animation graph, saved as versioned JSON.
+//!
+//! Clips are referred to by name; their keys stay in the imported files.
+
+use crate::AnimError;
+use crate::motion::RootMotionDef;
+use foundation::json::{JsonOptions, JsonValue, parse_json_with_options, to_json_pretty};
+use std::collections::BTreeMap;
+
+/// Value of `format` in a saved graph.
+pub const GRAPH_FORMAT: &str = "animation-graph";
+/// Version written by [`GraphDef::to_json`] and accepted by [`GraphDef::from_json`].
+pub const GRAPH_VERSION: u32 = 1;
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct GraphDef {
+    pub parameters: Vec<ParameterDef>,
+    pub clips: Vec<ClipDef>,
+    pub blend_spaces: Vec<BlendSpaceDef>,
+    pub machines: Vec<MachineDef>,
+    /// The first layer is the base; later layers go on top of it in order.
+    pub layers: Vec<LayerDef>,
+    pub root_motion: Option<RootMotionDef>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ParameterKind {
+    /// `smoothing_hz` follows changes with a critically damped spring, for
+    /// blend spaces and layer weights. Conditions see the set value.
+    Float {
+        default: f64,
+        smoothing_hz: Option<f64>,
+    },
+    Bool {
+        default: bool,
+    },
+    /// Stays set until a transition that tests it is taken.
+    Trigger,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ParameterDef {
+    pub name: String,
+    pub kind: ParameterKind,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct NamedTime {
+    pub name: String,
+    /// Seconds from the start of the clip.
+    pub time: f64,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ClipDef {
+    pub name: String,
+    pub looping: bool,
+    pub events: Vec<NamedTime>,
+    /// Clips with the same marker names, in the same cyclic order, are kept in
+    /// step segment by segment; without markers, by normalised time.
+    pub sync_markers: Vec<NamedTime>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct BlendSampleDef {
+    pub clip: String,
+    /// One value per axis.
+    pub at: Vec<f64>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct BlendSpaceDef {
+    pub name: String,
+    /// One or two float parameters.
+    pub axes: Vec<String>,
+    pub samples: Vec<BlendSampleDef>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum MotionDef {
+    Clip(String),
+    BlendSpace(String),
+    Machine(String),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct StateDef {
+    pub name: String,
+    pub motion: MotionDef,
+    /// Play rate, zero or more.
+    pub speed: f64,
+    /// Float parameter multiplying `speed`; negative values count as zero.
+    pub speed_param: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CompareOp {
+    Greater,
+    GreaterEqual,
+    Less,
+    LessEqual,
+    Equal,
+    NotEqual,
+    IsTrue,
+    IsFalse,
+    Triggered,
+}
+
+const OPS: [(CompareOp, &str); 9] = [
+    (CompareOp::Greater, ">"),
+    (CompareOp::GreaterEqual, ">="),
+    (CompareOp::Less, "<"),
+    (CompareOp::LessEqual, "<="),
+    (CompareOp::Equal, "=="),
+    (CompareOp::NotEqual, "!="),
+    (CompareOp::IsTrue, "is_true"),
+    (CompareOp::IsFalse, "is_false"),
+    (CompareOp::Triggered, "triggered"),
+];
+
+impl CompareOp {
+    pub(crate) fn compares_floats(self) -> bool {
+        !matches!(self, Self::IsTrue | Self::IsFalse | Self::Triggered)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ConditionDef {
+    pub param: String,
+    pub op: CompareOp,
+    /// Compared against by the float operators, unused otherwise.
+    pub value: f64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransitionBlend {
+    CrossFade,
+    /// Switch at once and decay the difference from the old motion.
+    Inertial,
+}
+
+/// Cross-fade weight curve.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum EaseDef {
+    Linear,
+    QuadIn,
+    QuadOut,
+    QuadInOut,
+    CubicIn,
+    CubicOut,
+    CubicInOut,
+    SineIn,
+    SineOut,
+    SineInOut,
+    /// CSS-style control points `[x1, y1, x2, y2]`, each in `[0, 1]`.
+    Bezier([f64; 4]),
+}
+
+const EASES: [(EaseDef, &str); 10] = [
+    (EaseDef::Linear, "linear"),
+    (EaseDef::QuadIn, "quad_in"),
+    (EaseDef::QuadOut, "quad_out"),
+    (EaseDef::QuadInOut, "quad_in_out"),
+    (EaseDef::CubicIn, "cubic_in"),
+    (EaseDef::CubicOut, "cubic_out"),
+    (EaseDef::CubicInOut, "cubic_in_out"),
+    (EaseDef::SineIn, "sine_in"),
+    (EaseDef::SineOut, "sine_out"),
+    (EaseDef::SineInOut, "sine_in_out"),
+];
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct TransitionDef {
+    /// `None` leaves from any state (`"*"` in JSON).
+    pub from: Option<String>,
+    pub to: String,
+    /// All must hold.
+    pub when: Vec<ConditionDef>,
+    /// Phase of the source cycle that has to be reached.
+    pub exit_time: Option<f64>,
+    /// Lower numbers are tried first; ties keep declaration order.
+    pub priority: i64,
+    /// Blend length in seconds.
+    pub duration: f64,
+    pub blend: TransitionBlend,
+    pub ease: EaseDef,
+    /// Whether another transition may start while this one is blending.
+    pub interruptible: bool,
+    /// The target continues at the source's cycle phase.
+    pub sync: bool,
+}
+
+impl TransitionDef {
+    /// A 0.2 s ease-in-out cross-fade with no condition yet.
+    pub fn new(from: Option<&str>, to: &str) -> Self {
+        Self {
+            from: from.map(str::to_owned),
+            to: to.to_owned(),
+            when: Vec::new(),
+            exit_time: None,
+            priority: 0,
+            duration: 0.2,
+            blend: TransitionBlend::CrossFade,
+            ease: EaseDef::SineInOut,
+            interruptible: true,
+            sync: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct MachineDef {
+    pub name: String,
+    pub entry: String,
+    pub states: Vec<StateDef>,
+    pub transitions: Vec<TransitionDef>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LayerMode {
+    Override,
+    /// Adds each clip's difference from a reference pose.
+    Additive(AdditiveReference),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AdditiveReference {
+    RestPose,
+    /// The first frame of the clip being played.
+    ClipStart,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct MaskDef {
+    pub joint: String,
+    pub weight: f64,
+    /// Also apply to every joint below this one.
+    pub descendants: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct LayerDef {
+    pub name: String,
+    pub machine: String,
+    pub mode: LayerMode,
+    pub weight: f64,
+    /// Float parameter multiplying `weight`, clamped to `[0, 1]`.
+    pub weight_param: Option<String>,
+    /// Applied in order. Empty means every joint at full weight.
+    pub mask: Vec<MaskDef>,
+}
+
+fn bad(path: &str, message: impl std::fmt::Display) -> AnimError {
+    AnimError::MalformedFormat(format!("{path}: {message}"))
+}
+
+/// A JSON object whose unknown keys have already been refused.
+struct Object<'a> {
+    path: String,
+    map: &'a BTreeMap<String, JsonValue>,
+}
+
+impl<'a> Object<'a> {
+    fn new(value: &'a JsonValue, path: String, keys: &[&str]) -> Result<Self, AnimError> {
+        let map = value
+            .as_object()
+            .ok_or_else(|| bad(&path, "expected an object"))?;
+        if let Some(key) = map.keys().find(|k| !keys.contains(&k.as_str())) {
+            return Err(bad(&path, format!("unknown key \"{key}\"")));
+        }
+        Ok(Self { path, map })
+    }
+
+    fn at(&self, key: &str) -> String {
+        format!("{}.{key}", self.path)
+    }
+
+    fn required(&self, key: &str) -> Result<&'a JsonValue, AnimError> {
+        self.map
+            .get(key)
+            .ok_or_else(|| bad(&self.path, format!("missing \"{key}\"")))
+    }
+
+    fn string(&self, key: &str) -> Result<String, AnimError> {
+        string(self.required(key)?, &self.at(key))
+    }
+
+    fn optional_string(&self, key: &str) -> Result<Option<String>, AnimError> {
+        self.map
+            .get(key)
+            .map(|v| string(v, &self.at(key)))
+            .transpose()
+    }
+
+    fn number_or(&self, key: &str, default: f64) -> Result<f64, AnimError> {
+        self.map
+            .get(key)
+            .map_or(Ok(default), |v| number(v, &self.at(key)))
+    }
+
+    fn flag_or(&self, key: &str, default: bool) -> Result<bool, AnimError> {
+        self.map.get(key).map_or(Ok(default), |v| {
+            v.as_bool()
+                .ok_or_else(|| bad(&self.at(key), "expected true or false"))
+        })
+    }
+
+    /// Items of an array, each with its path; a missing key is an empty list.
+    fn list(&self, key: &str) -> Result<Vec<(String, &'a JsonValue)>, AnimError> {
+        let Some(value) = self.map.get(key) else {
+            return Ok(Vec::new());
+        };
+        let items = value
+            .as_array()
+            .ok_or_else(|| bad(&self.at(key), "expected an array"))?;
+        Ok(items
+            .iter()
+            .enumerate()
+            .map(|(i, v)| (format!("{}[{i}]", self.at(key)), v))
+            .collect())
+    }
+}
+
+fn string(value: &JsonValue, path: &str) -> Result<String, AnimError> {
+    value
+        .as_str()
+        .map(str::to_owned)
+        .ok_or_else(|| bad(path, "expected a string"))
+}
+
+fn number(value: &JsonValue, path: &str) -> Result<f64, AnimError> {
+    value
+        .as_f64()
+        .filter(|v| v.is_finite())
+        .ok_or_else(|| bad(path, "expected a finite number"))
+}
+
+fn parse_parameter(path: String, value: &JsonValue) -> Result<ParameterDef, AnimError> {
+    let o = Object::new(value, path, &["name", "type", "default", "smoothing_hz"])?;
+    let kind = o.string("type")?;
+    if kind != "float" && o.map.contains_key("smoothing_hz") {
+        return Err(bad(&o.path, "only float parameters are smoothed"));
+    }
+    let kind = match kind.as_str() {
+        "float" => ParameterKind::Float {
+            default: o.number_or("default", 0.0)?,
+            smoothing_hz: o
+                .map
+                .get("smoothing_hz")
+                .map(|v| number(v, &o.at("smoothing_hz")))
+                .transpose()?,
+        },
+        "bool" => ParameterKind::Bool {
+            default: o.flag_or("default", false)?,
+        },
+        "trigger" if !o.map.contains_key("default") => ParameterKind::Trigger,
+        "trigger" => return Err(bad(&o.path, "a trigger has no default")),
+        other => return Err(bad(&o.at("type"), format!("unknown type \"{other}\""))),
+    };
+    Ok(ParameterDef {
+        name: o.string("name")?,
+        kind,
+    })
+}
+
+fn parse_named_time(path: String, value: &JsonValue) -> Result<NamedTime, AnimError> {
+    let o = Object::new(value, path, &["name", "time"])?;
+    Ok(NamedTime {
+        name: o.string("name")?,
+        time: number(o.required("time")?, &o.at("time"))?,
+    })
+}
+
+fn parse_clip_def(path: String, value: &JsonValue) -> Result<ClipDef, AnimError> {
+    let o = Object::new(value, path, &["name", "looping", "events", "sync_markers"])?;
+    let times = |key| -> Result<Vec<NamedTime>, AnimError> {
+        o.list(key)?
+            .into_iter()
+            .map(|(p, v)| parse_named_time(p, v))
+            .collect()
+    };
+    Ok(ClipDef {
+        name: o.string("name")?,
+        looping: o.flag_or("looping", true)?,
+        events: times("events")?,
+        sync_markers: times("sync_markers")?,
+    })
+}
+
+fn parse_blend_space(path: String, value: &JsonValue) -> Result<BlendSpaceDef, AnimError> {
+    let o = Object::new(value, path, &["name", "axes", "samples"])?;
+    let mut samples = Vec::new();
+    for (p, v) in o.list("samples")? {
+        let s = Object::new(v, p, &["clip", "at"])?;
+        samples.push(BlendSampleDef {
+            clip: s.string("clip")?,
+            at: s
+                .list("at")?
+                .into_iter()
+                .map(|(p, v)| number(v, &p))
+                .collect::<Result<_, _>>()?,
+        });
+    }
+    Ok(BlendSpaceDef {
+        name: o.string("name")?,
+        axes: o
+            .list("axes")?
+            .into_iter()
+            .map(|(p, v)| string(v, &p))
+            .collect::<Result<_, _>>()?,
+        samples,
+    })
+}
+
+fn parse_state(path: String, value: &JsonValue) -> Result<StateDef, AnimError> {
+    let o = Object::new(
+        value,
+        path,
+        &[
+            "name",
+            "clip",
+            "blend_space",
+            "machine",
+            "speed",
+            "speed_param",
+        ],
+    )?;
+    let motions = [
+        o.optional_string("clip")?.map(MotionDef::Clip),
+        o.optional_string("blend_space")?.map(MotionDef::BlendSpace),
+        o.optional_string("machine")?.map(MotionDef::Machine),
+    ];
+    let mut motions = motions.into_iter().flatten();
+    let (Some(motion), None) = (motions.next(), motions.next()) else {
+        return Err(bad(
+            &o.path,
+            "give exactly one of \"clip\", \"blend_space\" or \"machine\"",
+        ));
+    };
+    Ok(StateDef {
+        name: o.string("name")?,
+        motion,
+        speed: o.number_or("speed", 1.0)?,
+        speed_param: o.optional_string("speed_param")?,
+    })
+}
+
+fn parse_ease(value: &JsonValue, path: &str) -> Result<EaseDef, AnimError> {
+    if let Some(name) = value.as_str() {
+        return EASES
+            .iter()
+            .find(|(_, n)| *n == name)
+            .map(|(e, _)| *e)
+            .ok_or_else(|| bad(path, format!("unknown easing \"{name}\"")));
+    }
+    let points = value
+        .as_array()
+        .filter(|a| a.len() == 4)
+        .ok_or_else(|| bad(path, "expected an easing name or [x1, y1, x2, y2]"))?;
+    let mut out = [0.0; 4];
+    for (slot, v) in out.iter_mut().zip(points) {
+        *slot = number(v, path)?;
+    }
+    Ok(EaseDef::Bezier(out))
+}
+
+fn parse_transition(path: String, value: &JsonValue) -> Result<TransitionDef, AnimError> {
+    let o = Object::new(
+        value,
+        path,
+        &[
+            "from",
+            "to",
+            "when",
+            "exit_time",
+            "priority",
+            "duration",
+            "blend",
+            "ease",
+            "interruptible",
+            "sync",
+        ],
+    )?;
+    let from = o.string("from")?;
+    let mut out = TransitionDef::new((from != "*").then_some(from.as_str()), &o.string("to")?);
+    for (p, v) in o.list("when")? {
+        let c = Object::new(v, p, &["param", "op", "value"])?;
+        let name = c.string("op")?;
+        let op = OPS
+            .iter()
+            .find(|(_, n)| *n == name)
+            .map(|(op, _)| *op)
+            .ok_or_else(|| bad(&c.at("op"), format!("unknown operator \"{name}\"")))?;
+        if op.compares_floats() != c.map.contains_key("value") {
+            return Err(bad(
+                &c.path,
+                format!("\"value\" goes with a comparison and only with one (op \"{name}\")"),
+            ));
+        }
+        out.when.push(ConditionDef {
+            param: c.string("param")?,
+            op,
+            value: c.number_or("value", 0.0)?,
+        });
+    }
+    out.exit_time = o
+        .map
+        .get("exit_time")
+        .map(|v| number(v, &o.at("exit_time")))
+        .transpose()?;
+    if let Some(v) = o.map.get("priority") {
+        out.priority = v
+            .as_i64()
+            .ok_or_else(|| bad(&o.at("priority"), "expected a whole number"))?;
+    }
+    out.duration = o.number_or("duration", out.duration)?;
+    out.blend = match o.optional_string("blend")?.as_deref() {
+        None | Some("crossfade") => TransitionBlend::CrossFade,
+        Some("inertial") => TransitionBlend::Inertial,
+        Some(other) => return Err(bad(&o.at("blend"), format!("unknown blend \"{other}\""))),
+    };
+    if let Some(v) = o.map.get("ease") {
+        out.ease = parse_ease(v, &o.at("ease"))?;
+    }
+    out.interruptible = o.flag_or("interruptible", out.interruptible)?;
+    out.sync = o.flag_or("sync", out.sync)?;
+    Ok(out)
+}
+
+fn parse_machine(path: String, value: &JsonValue) -> Result<MachineDef, AnimError> {
+    let o = Object::new(value, path, &["name", "entry", "states", "transitions"])?;
+    Ok(MachineDef {
+        name: o.string("name")?,
+        entry: o.string("entry")?,
+        states: o
+            .list("states")?
+            .into_iter()
+            .map(|(p, v)| parse_state(p, v))
+            .collect::<Result<_, _>>()?,
+        transitions: o
+            .list("transitions")?
+            .into_iter()
+            .map(|(p, v)| parse_transition(p, v))
+            .collect::<Result<_, _>>()?,
+    })
+}
+
+fn parse_layer(path: String, value: &JsonValue) -> Result<LayerDef, AnimError> {
+    let o = Object::new(
+        value,
+        path,
+        &[
+            "name",
+            "machine",
+            "mode",
+            "reference",
+            "weight",
+            "weight_param",
+            "mask",
+        ],
+    )?;
+    let reference = o.optional_string("reference")?;
+    let mode = match o.optional_string("mode")?.as_deref() {
+        None | Some("override") => {
+            if reference.is_some() {
+                return Err(bad(&o.path, "\"reference\" is only for additive layers"));
+            }
+            LayerMode::Override
+        }
+        Some("additive") => LayerMode::Additive(match reference.as_deref() {
+            None | Some("clip_start") => AdditiveReference::ClipStart,
+            Some("rest_pose") => AdditiveReference::RestPose,
+            Some(other) => {
+                return Err(bad(
+                    &o.at("reference"),
+                    format!("unknown reference \"{other}\""),
+                ));
+            }
+        }),
+        Some(other) => return Err(bad(&o.at("mode"), format!("unknown mode \"{other}\""))),
+    };
+    let mut mask = Vec::new();
+    for (p, v) in o.list("mask")? {
+        let m = Object::new(v, p, &["joint", "weight", "descendants"])?;
+        mask.push(MaskDef {
+            joint: m.string("joint")?,
+            weight: m.number_or("weight", 1.0)?,
+            descendants: m.flag_or("descendants", true)?,
+        });
+    }
+    Ok(LayerDef {
+        name: o.string("name")?,
+        machine: o.string("machine")?,
+        mode,
+        weight: o.number_or("weight", 1.0)?,
+        weight_param: o.optional_string("weight_param")?,
+        mask,
+    })
+}
+
+fn object<const N: usize>(entries: [(&str, JsonValue); N]) -> BTreeMap<String, JsonValue> {
+    entries
+        .into_iter()
+        .map(|(k, v)| (k.to_owned(), v))
+        .collect()
+}
+
+fn text(s: &str) -> JsonValue {
+    JsonValue::String(s.to_owned())
+}
+
+fn num(v: f64) -> JsonValue {
+    JsonValue::Float(v)
+}
+
+fn flag(v: bool) -> JsonValue {
+    JsonValue::Bool(v)
+}
+
+fn array<T>(items: &[T], each: impl Fn(&T) -> JsonValue) -> JsonValue {
+    JsonValue::Array(items.iter().map(each).collect())
+}
+
+fn write_parameter(p: &ParameterDef) -> JsonValue {
+    let mut o = object([("name", text(&p.name))]);
+    match p.kind {
+        ParameterKind::Float {
+            default,
+            smoothing_hz,
+        } => {
+            o.insert("type".into(), text("float"));
+            o.insert("default".into(), num(default));
+            if let Some(hz) = smoothing_hz {
+                o.insert("smoothing_hz".into(), num(hz));
+            }
+        }
+        ParameterKind::Bool { default } => {
+            o.insert("type".into(), text("bool"));
+            o.insert("default".into(), flag(default));
+        }
+        ParameterKind::Trigger => {
+            o.insert("type".into(), text("trigger"));
+        }
+    }
+    JsonValue::Object(o)
+}
+
+fn write_clip_def(c: &ClipDef) -> JsonValue {
+    let time =
+        |t: &NamedTime| JsonValue::Object(object([("name", text(&t.name)), ("time", num(t.time))]));
+    JsonValue::Object(object([
+        ("name", text(&c.name)),
+        ("looping", flag(c.looping)),
+        ("events", array(&c.events, time)),
+        ("sync_markers", array(&c.sync_markers, time)),
+    ]))
+}
+
+fn write_blend_space(b: &BlendSpaceDef) -> JsonValue {
+    let sample = |s: &BlendSampleDef| {
+        JsonValue::Object(object([
+            ("clip", text(&s.clip)),
+            ("at", array(&s.at, |&v| num(v))),
+        ]))
+    };
+    JsonValue::Object(object([
+        ("name", text(&b.name)),
+        ("axes", array(&b.axes, |a| text(a))),
+        ("samples", array(&b.samples, sample)),
+    ]))
+}
+
+fn write_state(s: &StateDef) -> JsonValue {
+    let (key, motion) = match &s.motion {
+        MotionDef::Clip(name) => ("clip", name),
+        MotionDef::BlendSpace(name) => ("blend_space", name),
+        MotionDef::Machine(name) => ("machine", name),
+    };
+    let mut o = object([
+        ("name", text(&s.name)),
+        (key, text(motion)),
+        ("speed", num(s.speed)),
+    ]);
+    if let Some(p) = &s.speed_param {
+        o.insert("speed_param".into(), text(p));
+    }
+    JsonValue::Object(o)
+}
+
+fn write_transition(t: &TransitionDef) -> JsonValue {
+    let condition = |c: &ConditionDef| {
+        let name = OPS.iter().find(|(op, _)| *op == c.op).map_or("", |p| p.1);
+        let mut o = object([("param", text(&c.param)), ("op", text(name))]);
+        if c.op.compares_floats() {
+            o.insert("value".into(), num(c.value));
+        }
+        JsonValue::Object(o)
+    };
+    let ease = match t.ease {
+        EaseDef::Bezier(points) => array(&points, |&v| num(v)),
+        named => text(EASES.iter().find(|(e, _)| *e == named).map_or("", |p| p.1)),
+    };
+    let blend = match t.blend {
+        TransitionBlend::CrossFade => "crossfade",
+        TransitionBlend::Inertial => "inertial",
+    };
+    let mut o = object([
+        ("from", text(t.from.as_deref().unwrap_or("*"))),
+        ("to", text(&t.to)),
+        ("when", array(&t.when, condition)),
+        ("priority", JsonValue::Int(t.priority)),
+        ("duration", num(t.duration)),
+        ("blend", text(blend)),
+        ("ease", ease),
+        ("interruptible", flag(t.interruptible)),
+        ("sync", flag(t.sync)),
+    ]);
+    if let Some(e) = t.exit_time {
+        o.insert("exit_time".into(), num(e));
+    }
+    JsonValue::Object(o)
+}
+
+fn write_machine(m: &MachineDef) -> JsonValue {
+    JsonValue::Object(object([
+        ("name", text(&m.name)),
+        ("entry", text(&m.entry)),
+        ("states", array(&m.states, write_state)),
+        ("transitions", array(&m.transitions, write_transition)),
+    ]))
+}
+
+fn write_layer(l: &LayerDef) -> JsonValue {
+    let mask = |m: &MaskDef| {
+        JsonValue::Object(object([
+            ("joint", text(&m.joint)),
+            ("weight", num(m.weight)),
+            ("descendants", flag(m.descendants)),
+        ]))
+    };
+    let mut o = object([
+        ("name", text(&l.name)),
+        ("machine", text(&l.machine)),
+        ("weight", num(l.weight)),
+        ("mask", array(&l.mask, mask)),
+    ]);
+    match l.mode {
+        LayerMode::Override => {
+            o.insert("mode".into(), text("override"));
+        }
+        LayerMode::Additive(reference) => {
+            o.insert("mode".into(), text("additive"));
+            let reference = match reference {
+                AdditiveReference::RestPose => "rest_pose",
+                AdditiveReference::ClipStart => "clip_start",
+            };
+            o.insert("reference".into(), text(reference));
+        }
+    }
+    if let Some(p) = &l.weight_param {
+        o.insert("weight_param".into(), text(p));
+    }
+    JsonValue::Object(o)
+}
+
+impl GraphDef {
+    /// Reads a saved graph. This checks the shape of the data; references and
+    /// ranges are checked by [`crate::graph::AnimGraph::compile`].
+    pub fn from_json(source: &str) -> Result<Self, AnimError> {
+        let root = parse_json_with_options(source, JsonOptions::strict(16 << 20, 16))
+            .map_err(|e| AnimError::MalformedFormat(e.0))?;
+        let map = root
+            .as_object()
+            .ok_or_else(|| bad("graph", "expected an object"))?;
+        // Check the header first so a newer file is named as such.
+        if map.get("format").and_then(JsonValue::as_str) != Some(GRAPH_FORMAT) {
+            return Err(bad(
+                "graph",
+                format!("\"format\" must be \"{GRAPH_FORMAT}\""),
+            ));
+        }
+        let version = map
+            .get("version")
+            .and_then(JsonValue::as_u32)
+            .ok_or_else(|| bad("graph", "\"version\" must be a whole number"))?;
+        if version != GRAPH_VERSION {
+            return Err(AnimError::UnsupportedVersion(version));
+        }
+        let o = Object::new(
+            &root,
+            "graph".into(),
+            &[
+                "format",
+                "version",
+                "parameters",
+                "clips",
+                "blend_spaces",
+                "machines",
+                "layers",
+                "root_motion",
+            ],
+        )?;
+        macro_rules! items {
+            ($key:literal, $parse:ident) => {
+                o.list($key)?
+                    .into_iter()
+                    .map(|(p, v)| $parse(p, v))
+                    .collect::<Result<Vec<_>, _>>()?
+            };
+        }
+        let root_motion = match o.map.get("root_motion") {
+            None | Some(JsonValue::Null) => None,
+            Some(value) => {
+                let r = Object::new(
+                    value,
+                    o.at("root_motion"),
+                    &["joint", "vertical", "rotation"],
+                )?;
+                Some(RootMotionDef {
+                    joint: r.string("joint")?,
+                    vertical: r.flag_or("vertical", false)?,
+                    rotation: r.flag_or("rotation", true)?,
+                })
+            }
+        };
+        Ok(Self {
+            parameters: items!("parameters", parse_parameter),
+            clips: items!("clips", parse_clip_def),
+            blend_spaces: items!("blend_spaces", parse_blend_space),
+            machines: items!("machines", parse_machine),
+            layers: items!("layers", parse_layer),
+            root_motion,
+        })
+    }
+
+    /// Writes the graph as JSON with a fixed key order.
+    pub fn to_json(&self) -> Result<String, AnimError> {
+        let mut o = object([
+            ("format", text(GRAPH_FORMAT)),
+            ("version", JsonValue::Int(i64::from(GRAPH_VERSION))),
+            ("parameters", array(&self.parameters, write_parameter)),
+            ("clips", array(&self.clips, write_clip_def)),
+            ("blend_spaces", array(&self.blend_spaces, write_blend_space)),
+            ("machines", array(&self.machines, write_machine)),
+            ("layers", array(&self.layers, write_layer)),
+        ]);
+        if let Some(r) = &self.root_motion {
+            let root = object([
+                ("joint", text(&r.joint)),
+                ("vertical", flag(r.vertical)),
+                ("rotation", flag(r.rotation)),
+            ]);
+            o.insert("root_motion".into(), JsonValue::Object(root));
+        }
+        to_json_pretty(&JsonValue::Object(o)).map_err(|e| AnimError::MalformedFormat(e.0))
+    }
+}

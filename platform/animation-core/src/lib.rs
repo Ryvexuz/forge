@@ -1,18 +1,30 @@
-//! Core skeletal animation, keyframe curves, blending, two-bone/foot IK, and glTF skin/clip import.
+//! Skeletal animation: glTF skin and clip import, curves, IK, and the runtime
+//! that plays clips on characters: blend spaces, state machines, layers, root
+//! motion and events. A [`graph_def::GraphDef`] is compiled into a shared
+//! [`graph::AnimGraph`], and each character drives it with an
+//! [`animator::Animator`].
 
+pub mod animator;
 pub mod arc_length_table;
 pub mod bezier_fit;
+pub mod blend_space;
 pub mod catmull_rom;
 pub mod clip;
 pub mod curve;
 pub mod dual_quat;
 pub mod easing;
 pub mod gltf_import;
+pub mod graph;
+pub mod graph_def;
 pub mod ik;
+mod inertial;
 pub mod math;
+mod motion;
 pub mod skeleton;
 pub mod spring_damper;
 pub mod squad;
+
+pub use motion::{RootMotion, RootMotionDef, rotate_yaw};
 
 use std::fmt;
 

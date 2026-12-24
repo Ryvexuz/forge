@@ -1,8 +1,8 @@
 //! Animation clips, sampling, pose blending, and versioned text clip serialization.
 
+use crate::AnimError;
 use crate::math::{Quat, Transform, Vec3};
 use crate::skeleton::{Pose, Skeleton};
-use crate::AnimError;
 
 /// Per-joint TRS keyframe channels.
 #[derive(Debug, Clone, PartialEq)]
@@ -27,11 +27,7 @@ impl AnimationClip {
         let mut pose = skeleton.rest_pose();
         let t = if looping && self.duration > 0.0 {
             let m = time.rem_euclid(self.duration);
-            if m == 0.0 && time > 0.0 {
-                0.0
-            } else {
-                m
-            }
+            if m == 0.0 && time > 0.0 { 0.0 } else { m }
         } else {
             time.clamp(0.0, self.duration.max(0.0))
         };
@@ -223,7 +219,7 @@ pub fn parse_clip(text: &str) -> Result<AnimationClip, AnimError> {
                 _ => {
                     return Err(AnimError::MalformedFormat(format!(
                         "unrecognized line: {line}"
-                    )))
+                    )));
                 }
             }
         }
@@ -232,12 +228,13 @@ pub fn parse_clip(text: &str) -> Result<AnimationClip, AnimError> {
     let name = name.ok_or_else(|| AnimError::MalformedFormat("missing name".into()))?;
     let duration = duration.ok_or_else(|| AnimError::MalformedFormat("missing duration".into()))?;
     if let Some(expected) = expected_tracks
-        && expected != tracks.len() {
-            return Err(AnimError::MalformedFormat(format!(
-                "track count mismatch: declared {expected}, found {}",
-                tracks.len()
-            )));
-        }
+        && expected != tracks.len()
+    {
+        return Err(AnimError::MalformedFormat(format!(
+            "track count mismatch: declared {expected}, found {}",
+            tracks.len()
+        )));
+    }
     Ok(AnimationClip {
         name,
         duration,
@@ -324,6 +321,33 @@ pub struct SampledClip {
 }
 
 impl SampledClip {
+    /// Converts a joint-indexed clip (linear keys) into the named-joint form.
+    pub fn from_indexed(clip: &AnimationClip, skeleton: &Skeleton) -> Result<Self, AnimError> {
+        fn linear<T: Copy>(keys: &[(f64, T)]) -> Option<TrackKeys<T>> {
+            (!keys.is_empty()).then(|| TrackKeys::Linear(keys.to_vec()))
+        }
+        let mut tracks = Vec::with_capacity(clip.tracks.len());
+        for track in &clip.tracks {
+            let joint = skeleton.joints.get(track.joint).ok_or_else(|| {
+                AnimError::InvalidInput(format!(
+                    "clip '{}' animates joint {} which the skeleton does not have",
+                    clip.name, track.joint
+                ))
+            })?;
+            tracks.push(SampledJointTrack {
+                joint_name: joint.name.clone(),
+                translation: linear(&track.translation),
+                rotation: linear(&track.rotation),
+                scale: linear(&track.scale),
+            });
+        }
+        Ok(Self {
+            name: clip.name.clone(),
+            duration: clip.duration,
+            tracks,
+        })
+    }
+
     /// Samples the clip into a full pose using `skeleton.rest_pose()` for untracked or unmatched channels.
     pub fn sample(&self, skeleton: &Skeleton, time: f64, looping: bool) -> Pose {
         let mut pose = skeleton.rest_pose();
@@ -362,7 +386,7 @@ impl SampledClip {
     }
 }
 
-fn sample_track_vec3(keys: &TrackKeys<Vec3>, t: f64) -> Vec3 {
+pub(crate) fn sample_track_vec3(keys: &TrackKeys<Vec3>, t: f64) -> Vec3 {
     match keys {
         TrackKeys::Linear(k) => sample_vec3(k, t),
         TrackKeys::Step(k) => sample_step(k, t).unwrap_or(Vec3::ZERO),
@@ -370,7 +394,7 @@ fn sample_track_vec3(keys: &TrackKeys<Vec3>, t: f64) -> Vec3 {
     }
 }
 
-fn sample_track_quat(keys: &TrackKeys<Quat>, t: f64) -> Quat {
+pub(crate) fn sample_track_quat(keys: &TrackKeys<Quat>, t: f64) -> Quat {
     match keys {
         TrackKeys::Linear(k) => sample_quat(k, t),
         TrackKeys::Step(k) => sample_step(k, t).map_or(Quat::IDENTITY, Quat::normalized),
