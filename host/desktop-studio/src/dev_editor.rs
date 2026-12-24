@@ -7,8 +7,8 @@
 //! workspace-aware `semantic_index::RustWorkspaceIndex` built from saved files.
 use crate::studio_shell::DevWorkspaceState;
 use code_editor::{CaptureKind, Document, EditOp, EditorConfig, Highlighter};
-use semantic_index::RustWorkspaceIndex;
-use std::path::Path;
+use semantic_index::{RustWorkspaceIndex, WorkspaceRename};
+use std::path::{Path, PathBuf};
 
 /// Rebuild from scratch after this many incremental edits so the mirror's
 /// undo history stays bounded. The Dev state owns user-visible undo.
@@ -24,6 +24,203 @@ pub struct DevCodeBuffer {
     pub incremental_syncs: u64,
     /// Number of full rebuilds. Observable for tests.
     pub full_rebuilds: u64,
+    // Like the mirror, a review lives only for this editor. A reopened
+    // project must never retain an earlier confirmation or planned write.
+    pub(crate) rename: Option<Box<RenameReview>>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct RenameReview {
+    root: PathBuf,
+    pub file: String,
+    cursor: (usize, usize),
+    original: [u8; 32],
+    pub old: String,
+    pub new: String,
+    pub overflow: bool,
+    pub step: RenameStep,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) enum RenameStep {
+    Current,
+    Replacement,
+    Preview(Box<RenamePreview>),
+}
+
+#[derive(Debug, Clone)]
+struct ReviewFile {
+    path: String,
+    first: usize,
+    text: String,
+    lines: Vec<usize>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct RenamePreview {
+    plan: WorkspaceRename,
+    files: Vec<ReviewFile>,
+    checked: Vec<bool>,
+    selected: usize,
+    pub cursor: usize,
+    pub confirming: bool,
+}
+
+pub(crate) struct RenameRow<'a> {
+    pub path: &'a str,
+    pub line: usize,
+    pub column: usize,
+    pub prefix: &'a str,
+    pub suffix: &'a str,
+    pub definition: bool,
+    pub checked: bool,
+}
+
+impl RenamePreview {
+    /// Retain one copy per touched source, not one line string per match.
+    fn new(plan: WorkspaceRename, index: &RustWorkspaceIndex) -> Result<Self, String> {
+        let mut first = 0;
+        let mut files = Vec::new();
+        for (path, spans) in &plan.edits {
+            let text = index.source(path).ok_or("Missing indexed source")?;
+            let lines = std::iter::once(0)
+                .chain(text.match_indices('\n').map(|(i, _)| i + 1))
+                .collect();
+            files.push(ReviewFile {
+                path: path.clone(),
+                first,
+                text: text.to_owned(),
+                lines,
+            });
+            first += spans.len();
+        }
+        if first == 0 {
+            return Err("No matching identifiers in this workspace".into());
+        }
+        Ok(Self {
+            plan,
+            files,
+            checked: vec![true; first],
+            selected: first,
+            cursor: 0,
+            confirming: false,
+        })
+    }
+
+    pub fn len(&self) -> usize {
+        self.checked.len()
+    }
+
+    pub fn selected(&self) -> usize {
+        self.selected
+    }
+
+    pub fn row(&self, row: usize) -> RenameRow<'_> {
+        let file = &self.files[self.files.partition_point(|f| f.first <= row) - 1];
+        let (start, end) = self.plan.edits[&file.path][row - file.first];
+        let line = file.lines.partition_point(|&offset| offset <= start) - 1;
+        let stop = file.lines.get(line + 1).copied().unwrap_or(file.text.len());
+        let def = &self.plan.definition;
+        RenameRow {
+            path: &file.path,
+            line: line + 1,
+            column: start - file.lines[line] + 1,
+            prefix: &file.text[file.lines[line]..start],
+            suffix: file.text[end..stop].trim_end_matches(['\r', '\n']),
+            definition: file.path == def.file && start == def.start,
+            checked: self.checked[row],
+        }
+    }
+
+    pub fn toggle(&mut self) -> Result<(), String> {
+        self.confirming = false;
+        if self.row(self.cursor).definition {
+            return Err("The definition must remain selected".into());
+        }
+        self.checked[self.cursor] = !self.checked[self.cursor];
+        if self.checked[self.cursor] {
+            self.selected += 1;
+        } else {
+            self.selected -= 1;
+        }
+        Ok(())
+    }
+}
+
+impl RenameReview {
+    pub fn status(&self) -> String {
+        match &self.step {
+            RenameStep::Current => "Enter the current name at the cursor".into(),
+            RenameStep::Replacement => "Enter the new name".into(),
+            RenameStep::Preview(view) => format!(
+                "{} {} of {} edits for {} -> {}",
+                if view.confirming { "Confirm" } else { "Review" },
+                view.selected(),
+                view.len(),
+                self.old,
+                self.new,
+            ),
+        }
+    }
+
+    pub fn advance(
+        &mut self,
+        dev: &mut DevWorkspaceState,
+        root: &Path,
+    ) -> Result<Option<String>, String> {
+        // A source edit often moves the caret too. Report the unsaved work
+        // first so a user can keep it and retry after saving.
+        dev.require_clean_buffers()?;
+        if root != self.root
+            || dev.workspace_path()? != self.file
+            || (dev.cursor_line, dev.cursor_col) != self.cursor
+        {
+            return Err("Workspace, source or cursor changed. Cancel and review again".into());
+        }
+        let (_, original) = dev.loaded().ok_or("Select a complete saved file")?;
+        if foundation::sha256::sha256(original.as_bytes()) != self.original {
+            return Err("Source changed. Cancel and review again".into());
+        }
+        match &mut self.step {
+            RenameStep::Current => {
+                if self.old.is_empty() {
+                    return Err("Enter the current name at the cursor".into());
+                }
+                self.step = RenameStep::Replacement;
+            }
+            RenameStep::Replacement => {
+                let index = dev.rename_index(root, &self.file)?;
+                let offset = dev.cursor_offset()?;
+                let target = index.definition_at(&self.file, offset)?;
+                if target.name != self.old {
+                    return Err(format!(
+                        "The cursor is on {}. Enter that name first",
+                        target.name
+                    ));
+                }
+                let plan = index.plan_rename(&self.file, offset, &self.new)?;
+                self.step = RenameStep::Preview(Box::new(RenamePreview::new(plan, &index)?));
+            }
+            RenameStep::Preview(view) if !view.confirming => view.confirming = true,
+            RenameStep::Preview(view) => {
+                // Reload and compare the complete plan before interpreting the
+                // ordered choices. apply() rechecks disk again at publication.
+                view.confirming = false;
+                let index = dev.rename_index(root, &self.file)?;
+                let mut choices = view.checked.iter();
+                let selected = view
+                    .plan
+                    .select_edits(&index, |_, _| choices.next().copied().unwrap_or(false))?;
+                if choices.next().is_some()
+                    || selected.edits.values().map(Vec::len).sum::<usize>() != view.selected
+                {
+                    return Err("Rename selection changed. Cancel and review again".into());
+                }
+                return dev.apply_rename(root, &selected).map(Some);
+            }
+        }
+        Ok(None)
+    }
 }
 
 fn common_prefix(a: &str, b: &str) -> usize {
@@ -238,23 +435,56 @@ impl DevWorkspaceState {
         ))
     }
 
+    pub(crate) fn begin_rename(&mut self, root: &Path) -> Result<String, String> {
+        let file = self.workspace_path()?;
+        let (_, original) = self.saved_source(root)?;
+        let review = RenameReview {
+            root: root.to_owned(),
+            file,
+            cursor: (self.cursor_line, self.cursor_col),
+            original: foundation::sha256::sha256(original.as_bytes()),
+            old: String::new(),
+            new: String::new(),
+            overflow: false,
+            step: RenameStep::Current,
+        };
+        let status = review.status();
+        self.code.rename = Some(Box::new(review));
+        Ok(status)
+    }
+
+    fn rename_index(&self, root: &Path, file: &str) -> Result<RustWorkspaceIndex, String> {
+        let (_, original) = self.saved_source(root)?;
+        let index = RustWorkspaceIndex::load(root)?;
+        if index.source(file) != Some(original) {
+            return Err("Selected source changed or is outside the indexed workspace".into());
+        }
+        Ok(index)
+    }
+
     /// Renames the struct, method or function under the cursor across the
     /// workspace. Comments and string literals are never edited. Requires
     /// clean buffers because it writes saved files, then reloads the view.
     pub fn safe_rename(&mut self, forge_root: &Path, new_name: &str) -> Result<String, String> {
         self.require_clean_buffers()?;
-        if self.dirty {
-            return Err("Save the source before renaming".into());
-        }
         let file = self.workspace_path()?;
+        let index = self.rename_index(forge_root, &file)?;
         let offset = self.cursor_offset()?;
-        let index = RustWorkspaceIndex::load(forge_root)?;
         let plan = index.plan_rename(&file, offset, new_name)?;
+        self.apply_rename(forge_root, &plan)
+    }
+
+    fn apply_rename(
+        &mut self,
+        forge_root: &Path,
+        plan: &WorkspaceRename,
+    ) -> Result<String, String> {
         let changed = plan.apply(forge_root)?;
+        self.code.rename = None;
         let (row, col) = (self.cursor_line, self.cursor_col);
-        let (ci, fi) = (self.selected_crate_idx, self.selected_file_idx);
-        self.select_crate(ci, forge_root);
-        self.select_file(fi, forge_root);
+        // Reopen this exact source. A fresh listing may have a different order.
+        self.select_file(self.selected_file_idx, forge_root);
+        self.show_output = false;
         self.move_cursor(row as isize - self.cursor_line as isize);
         self.cursor_col = self
             .edit_lines

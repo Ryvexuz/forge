@@ -505,15 +505,27 @@ impl DesktopStudioApp {
         }
     }
 
-    /// Renames the symbol under the Dev cursor to `new_name` across the workspace.
-    pub fn dev_safe_rename(&mut self, new_name: &str) -> Result<String, String> {
+    pub(crate) fn dev_rename_root(&self) -> Result<PathBuf, String> {
         if self.active_studio != StudioId::DevSelfHost || self.debug.is_some() {
             return Err("Open the Dev workspace first".into());
         }
         if self.dev_cargo.is_some() {
             return Err("Wait for the Dev Cargo job before renaming".into());
         }
-        let (root, _) = resolve_forge_and_repo_roots().ok_or("No Forge workspace")?;
+        resolve_forge_and_repo_roots()
+            .map(|(root, _)| root)
+            .ok_or_else(|| "No Forge workspace".into())
+    }
+
+    pub(crate) fn begin_dev_rename(&mut self) -> Result<(), String> {
+        let root = self.dev_rename_root()?;
+        self.mode_status = self.workspace.interactive.dev.begin_rename(&root)?;
+        Ok(())
+    }
+
+    /// Renames the symbol under the Dev cursor to `new_name` across the workspace.
+    pub fn dev_safe_rename(&mut self, new_name: &str) -> Result<String, String> {
+        let root = self.dev_rename_root()?;
         let status = self
             .workspace
             .interactive
@@ -539,6 +551,8 @@ impl DesktopStudioApp {
             ModeUiAction::DevDiff => diff(dev, &root)?,
             ModeUiAction::DevGoToDefinition => dev.go_to_definition(&root)?,
             ModeUiAction::DevSafeRename => {
+                // Explicit callers of execute_mode_ui_action supply the
+                // destination. The interactive button never reads FIND.
                 let name = dev.search_query.trim().to_owned();
                 if name.is_empty() {
                     return Err("Type the new name in FIND, then RENAME".into());
@@ -620,6 +634,9 @@ impl DesktopStudioApp {
 }
 
 pub(super) fn present(fb: &mut StudioFramebuffer, dev: &DevWorkspaceState, status: &str) {
+    if let Some(review) = &dev.code.rename {
+        return crate::modes_ui::render_rename(fb, review, status);
+    }
     let (left, top, w, h) = VIEWPORT_RECT;
     let bg = rgb(18, 23, 33);
     let text = rgb(211, 223, 238);
