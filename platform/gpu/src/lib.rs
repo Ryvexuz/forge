@@ -144,7 +144,9 @@ fn read_windows_kits_root_from_registry() -> Vec<PathBuf> {
             };
             if q2 == 0 {
                 let words: Vec<u16> = buf[..byte_len as usize]
-                    .chunks_exact(2)
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
                     .map(|c| u16::from_le_bytes([c[0], c[1]]))
                     .take_while(|&w| w != 0)
                     .collect();
