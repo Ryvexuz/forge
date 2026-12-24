@@ -289,6 +289,82 @@ fn finish(app: &mut DesktopStudioApp, id: u64, cancelled: bool) {
 }
 
 #[test]
+fn bound_master_survives_a_blocking_mixdown_and_a_different_target_still_works() {
+    let folder = Folder::new();
+    let mut app = project(&folder);
+    app.run_script_text("daw_live_mixdown song").unwrap();
+    let root = folder.0.join("mix_artifacts/live/daw");
+    let master = root.join("song/song_master.wav");
+    let original = fs::read(&master).unwrap();
+    app.bind_media_clip(3, &master).unwrap();
+    let index = app.artifact_index().unwrap();
+    let attempt = app.run_script_text("daw_live_mixdown song -30");
+    assert!(
+        fs::read(&master).unwrap() == original,
+        "bound master replaced"
+    );
+    let error = attempt.unwrap_err();
+    assert!(
+        error.contains("bound") && error.contains("song_master.wav"),
+        "{error}"
+    );
+    assert_eq!(index, app.artifact_index().unwrap());
+    assert_eq!(app.check_project_artifacts().unwrap().intact, 6);
+
+    app.run_script_text("daw_live_mixdown alternate -30")
+        .unwrap();
+    assert!(fs::read(root.join("alternate/alternate_master.wav")).unwrap() != original);
+    assert!(fs::read(&master).unwrap() == original);
+    assert_eq!(app.check_project_artifacts().unwrap().intact, 12);
+}
+
+#[test]
+fn binding_a_stem_during_a_queued_mixdown_preserves_the_whole_previous_run() {
+    let folder = Folder::new();
+    let mut app = project(&folder);
+    app.run_script_text("daw_live_mixdown song").unwrap();
+    let dir = folder.0.join("mix_artifacts/live/daw/song");
+    let stem = dir.join("stem_Input.wav");
+    let original = fs::read(&stem).unwrap();
+    let index = app.artifact_index().unwrap();
+    app.daw_workspace_mut()
+        .unwrap()
+        .set_strip_gain("Input", 0.25)
+        .unwrap();
+    let release = gate(&mut app);
+    let id = start(&mut app);
+    app.bind_media_clip(3, &stem).unwrap();
+    let records = |app: &DesktopStudioApp| {
+        app.workspace
+            .context
+            .doc
+            .db
+            .records()
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    let before = records(&app);
+    release.send(()).unwrap();
+    wait_for_publication(&mut app, id);
+    assert!(app.bg_pool.job_info(id).unwrap().succeeded);
+    assert!(fs::read(&stem).unwrap() == original, "bound stem replaced");
+    let status = &app.mode_status;
+    assert!(
+        status.contains("discarded") && status.contains("stem_Input.wav"),
+        "{status}"
+    );
+    assert_eq!(index, app.artifact_index().unwrap());
+    assert!(records(&app) == before);
+    assert_eq!(app.check_project_artifacts().unwrap().intact, 6);
+    assert_eq!(fs::read_dir(&dir).unwrap().count(), 6);
+
+    assert!(app.unbind_media_clip(3).unwrap());
+    let id = start(&mut app);
+    finish(&mut app, id, false);
+    assert!(fs::read(&stem).unwrap() != original);
+}
+
+#[test]
 fn muting_the_master_during_a_mix_blocks_publication_until_retry() {
     let folder = Folder::new();
     let mut app = project(&folder);
