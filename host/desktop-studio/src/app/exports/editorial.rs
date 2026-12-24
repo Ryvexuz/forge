@@ -49,6 +49,7 @@ impl DesktopStudioApp {
     ) -> Result<(String, usize), String> {
         check_parent_folder(out_path, create_missing_parents)?;
         check_writable_target(out_path)?;
+        self.export_sources().check_outputs([out_path])?;
         let fps = self.media_workspace().map_or(
             crate::media_workspace::MediaWorkspaceConfig::LIVE.fps,
             |ws| ws.config().fps,

@@ -131,6 +131,79 @@ fn a_late_publication_failure_preserves_the_old_revision_and_the_edited_timeline
 }
 
 #[test]
+fn editor_source_at_the_chosen_edl_name_survives_overwrite_confirmation() {
+    let dir = Folder::new();
+    let mut app = App::new_cpu_preview();
+    app.select_studio(StudioId::Media);
+    let path = dir.0.join("cut.edl");
+    let source: &[u8] =
+        include_bytes!("../../../platform/mediaio/tests/fixtures/wav/golden_s16_stereo_48k.wav");
+    fs::write(&path, source).unwrap();
+    app.bind_media_clip(3, &path).unwrap();
+    let selected = app.workspace.context.selected_uri.clone();
+    assert!(matches!(
+        request(&mut app, &path).unwrap(),
+        PathRequestOutcome::NeedsOverwriteConfirmation { .. }
+    ));
+    let result = app.confirm_path_overwrite();
+    assert!(fs::read(&path).unwrap() == source);
+    let err = result.unwrap_err();
+    assert!(
+        err.contains("bound footage") && err.contains("cut.edl"),
+        "{err}"
+    );
+    assert_eq!(app.workspace.interactive.media.last_edl_bytes, 0);
+    assert_eq!(app.workspace.context.selected_uri, selected);
+    assert!(app.workspace.context.doc.db.get_by_uri(URI).is_none());
+    assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 1);
+}
+
+#[test]
+fn editor_source_open_at_the_scratch_edl_name_survives_a_button_export() {
+    let Some(dir) = std::env::var_os("FORGE_EDL_PROJECT_TEST_ROOT") else {
+        let root = Folder::new();
+        let out = Command::new(std::env::current_exe().unwrap())
+            .env("FORGE_EDL_PROJECT_TEST_ROOT", &root.0)
+            .env("FORGE_SCRATCH_DIR", &root.0)
+            .args([
+                "--exact",
+                "editor_source_open_at_the_scratch_edl_name_survives_a_button_export",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        App::new_cpu_preview()
+            .open_project(&root.0.join("media-master.edl"))
+            .unwrap();
+        return;
+    };
+    let path = PathBuf::from(dir).join("media-master.edl");
+    let mut app = App::new_cpu_preview();
+    app.select_studio(StudioId::Media);
+    app.save_project_as(&path).unwrap();
+    let saved = fs::read(&path).unwrap();
+    edit(&mut app);
+    let result = app.execute_mode_ui_action(ModeUiAction::MediaExportEdl);
+    assert!(fs::read(&path).unwrap() == saved);
+    let err = result.unwrap_err();
+    assert!(
+        err.contains("open project") && err.contains("media-master.edl"),
+        "{err}"
+    );
+    assert_eq!(app.workspace.interactive.media.last_edl_bytes, 0);
+    assert_eq!(
+        app.workspace.context.selected_uri.as_deref(),
+        Some("asset://other")
+    );
+    assert!(app.workspace.context.doc.db.get_by_uri(URI).is_none());
+}
+
+#[test]
 fn scratch_failure_cannot_mark_a_never_written_timeline_as_published() {
     let Some(dir) = std::env::var_os("FORGE_EDL_TEST_ROOT") else {
         let root = Folder::new();
