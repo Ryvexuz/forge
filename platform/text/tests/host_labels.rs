@@ -177,3 +177,114 @@ fn clipped_status_reuses_coverage_across_colors_without_overdrawing_its_neighbor
             .any(|&(i, p)| ordinary.iter().any(|&(j, q)| j == i && p != q))
     );
 }
+
+#[test]
+fn lower_clip_inside_the_ink_preserves_the_visible_rows() {
+    let face = FontFace::from_file(
+        &Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fonts/latin_regular.ttf"),
+    )
+    .unwrap();
+    let fonts = [face];
+    let line = layout_text("Open", &[], &fonts, &LayoutOptions::default()).unwrap();
+    let mut cache = GlyphCache::new(64);
+    let background = 0xfff0f0f0;
+    let mut render = |bottom| {
+        let mut pixels = vec![background; 120 * 50];
+        cache.draw_layout_into_bgra_u32(
+            &line,
+            &fonts,
+            4.,
+            4.,
+            &mut pixels,
+            120,
+            50,
+            [0, 0, 120, bottom],
+        );
+        pixels
+    };
+    let full = render(50);
+    let ink_rows: Vec<_> = full
+        .chunks_exact(120)
+        .enumerate()
+        .filter(|(_, row)| row.iter().any(|&p| p != background))
+        .map(|(i, _)| i)
+        .collect();
+    assert!(ink_rows.len() > 1);
+    let cut = ink_rows[0] + 1;
+    let clipped = render(cut as i32);
+    assert!(clipped[cut * 120..].iter().all(|&p| p == background));
+    assert_eq!(
+        &clipped[(cut - 1) * 120..cut * 120],
+        &full[(cut - 1) * 120..cut * 120]
+    );
+}
+
+#[test]
+fn a_devanagari_mark_left_of_its_origin_survives_the_right_clip() {
+    let face = FontFace::from_file(
+        &Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fonts/devanagari.ttf"),
+    )
+    .unwrap();
+    let mark_id = face.glyph_index('ं').unwrap();
+    let fonts = [face];
+    let line = layout_text("सं", &[], &fonts, &LayoutOptions::default()).unwrap();
+    let mark = line.lines[0]
+        .runs
+        .iter()
+        .flat_map(|r| &r.glyphs)
+        .find(|g| g.glyph_id == mark_id)
+        .unwrap();
+    let cut = (24. + mark.x).round() as i32;
+    assert!((1..80).contains(&cut));
+    let mut base = line.clone();
+    for run in &mut base.lines[0].runs {
+        run.glyphs.retain(|g| g.glyph_id != mark_id);
+    }
+    let bg = 0xfff0f0f0;
+    let mut cache = GlyphCache::new(64);
+    let mut render = |layout: &TextLayout, right| {
+        let mut pixels = vec![bg; 80 * 60];
+        cache.draw_layout_into_bgra_u32(
+            layout,
+            &fonts,
+            24.,
+            10.,
+            &mut pixels,
+            80,
+            60,
+            [0, 0, right, 60],
+        );
+        pixels
+    };
+    let full = render(&line, 80);
+    let bare = render(&base, 80);
+    let clipped = render(&line, cut);
+    let mut ink = 0;
+    for (i, &p) in clipped.iter().enumerate() {
+        if i % 80 < cut as usize {
+            ink += usize::from(full[i] != bare[i]);
+            assert_eq!(p, full[i], "pixel {i}");
+        } else {
+            assert_eq!(p, bg);
+        }
+    }
+    assert!(ink > 0, "the mark must cover pixels left of its origin");
+}
+
+#[test]
+fn offscreen_origins_do_not_wrap_or_write_outside_the_clip() {
+    let fonts = fixture_fonts();
+    let line = label("Save", &fonts, false, [255; 4], f32::INFINITY);
+    let mut cache = GlyphCache::new(64);
+    let bg = 0xff101820;
+    let mut pixels = vec![bg; 80 * 32];
+    for (x, y) in [
+        (f32::MAX, 0.),
+        (f32::MIN, 0.),
+        (0., f32::MAX),
+        (0., f32::MIN),
+    ] {
+        cache.draw_layout_into_bgra_u32(&line, &fonts, x, y, &mut pixels, 80, 32, [0, 0, 80, 32]);
+        assert!(pixels.iter().all(|&p| p == bg));
+    }
+}
