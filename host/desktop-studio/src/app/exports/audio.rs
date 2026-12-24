@@ -6,6 +6,26 @@ use crate::daw_workspace::DawWorkspace;
 use crate::path_requests::{write_bytes_atomic, write_folder_staged};
 
 impl DesktopStudioApp {
+    /// Check the entire promised set before a script writes its first file or
+    /// a worker receives the song. Use the same stem order and names as export.
+    pub(crate) fn check_daw_export_sources(&self, dir: &Path) -> Result<(), String> {
+        let project = self
+            .daw_workspace()
+            .ok_or("Open DAW v2 Workspace first")?
+            .project();
+        let names = project
+            .strips()
+            .map(|(name, _)| name)
+            .chain(project.aux_buses().iter().map(|bus| bus.name.as_str()));
+        let stems = crate::daw_workspace::stem_names(names);
+        let paths: Vec<_> = [dir.join("master.wav"), dir.join("song.daw")]
+            .into_iter()
+            .chain(stems.into_iter().map(|(_, name)| dir.join(name)))
+            .collect();
+        self.export_sources()
+            .check_outputs(paths.iter().map(|path| path.as_path()))
+    }
+
     /// The open DAW song with an up-to-date bounce, rendering it now if needed.
     fn bounced_daw_workspace(&mut self) -> Result<&mut DawWorkspace, String> {
         let ws = self.shown_daw_workspace()?;
@@ -37,6 +57,7 @@ impl DesktopStudioApp {
         create_missing_parents: bool,
         allow_overwrite: bool,
     ) -> Result<(), String> {
+        self.export_sources().check_outputs([out_path])?;
         let ws = self.bounced_daw_workspace()?;
         let master = &ws.last_bounce().ok_or("missing bounced audio")?.master;
         write_bytes_atomic(out_path, master, create_missing_parents, allow_overwrite)?;
@@ -72,6 +93,7 @@ impl DesktopStudioApp {
         create_missing_parents: bool,
         allow_overwrite: bool,
     ) -> Result<(), String> {
+        self.export_sources().check_outputs([path])?;
         let ws = self.shown_daw_workspace()?;
         let bytes = ws.save_daw_bytes()?;
         write_bytes_atomic(path, &bytes, create_missing_parents, allow_overwrite)?;
