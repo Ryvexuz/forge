@@ -1,0 +1,289 @@
+//! A level open in the editor, with real files around it.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use foundation::intersect::DRay;
+use foundation::vec::DVec3;
+use game_editor::level_edit::{Shapes as _, Viewport};
+use game_editor::session::Session;
+use game_runtime::world::{GameOptions, Picture};
+use live_link::level_document::{LevelDocument, Terrain};
+use viewport_tools::Side;
+
+/// A copy of the example game that is gone when the test is over.
+struct Folder(PathBuf);
+
+impl Folder {
+    fn new(name: &str) -> Self {
+        let to = std::env::temp_dir().join(format!("forge-session-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&to);
+        let from = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../platform/game-script/examples/key_and_door");
+        copy(&from, &to);
+        Self(to.canonicalize().unwrap())
+    }
+
+    fn open(&self) -> Session {
+        Session::open(&self.0.join("levels/gate.bslevel")).unwrap()
+    }
+}
+
+impl Drop for Folder {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn copy(from: &Path, to: &Path) {
+    fs::create_dir_all(to).unwrap();
+    for entry in fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let target = to.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy(&entry.path(), &target);
+        } else {
+            fs::copy(entry.path(), target).unwrap();
+        }
+    }
+}
+
+/// Lets frames pass until `done`.
+fn until(session: &mut Session, what: &str, mut done: impl FnMut(&Session) -> bool) {
+    let end = Instant::now() + Duration::from_secs(60);
+    loop {
+        session.update();
+        if done(session) {
+            return;
+        }
+        assert!(Instant::now() < end, "waited too long for {what}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn loaded(session: &Session) -> bool {
+    session.loading() == 0 && session.model("door_model").is_some()
+}
+
+fn shown(picture: &Picture<'_>, model: &str) -> usize {
+    picture.models.iter().filter(|m| m.model == model).count()
+}
+
+#[test]
+fn unsaved_work_can_be_played_and_leaves_no_trace() {
+    let folder = Folder::new("play");
+    let mut session = folder.open();
+    until(&mut session, "the models", loaded);
+    assert_eq!(session.problems(), []);
+    let before = session.editor.level().clone();
+    let file = fs::read(session.path()).unwrap();
+
+    let id = session
+        .place("models/key.glb", DVec3::new(1.0, 0.0, 2.0))
+        .unwrap();
+    assert_eq!(
+        session.editor.level().assets.len(),
+        before.assets.len(),
+        "the key was in the level already"
+    );
+    let changed = session.editor.level().clone();
+    let mut game = session.play(GameOptions::default()).unwrap();
+    let key = session.editor.model(id).unwrap().asset.clone();
+    let keys = shown(&game.picture(), &key);
+    assert!(keys >= 2, "the placed key and the one of the level");
+    for _ in 0..120 {
+        game.step().unwrap();
+    }
+    assert_eq!(game.take_faults().len(), 0);
+    drop(game);
+
+    assert_eq!(*session.editor.level(), changed);
+    assert_eq!(fs::read(session.path()).unwrap(), file);
+    assert!(session.editor.is_dirty() && !session.changed_outside());
+    assert!(session.editor.undo());
+    assert_eq!(*session.editor.level(), before);
+}
+
+#[test]
+fn a_file_from_the_project_brings_all_it_needs() {
+    let folder = Folder::new("place");
+    let root = &folder.0;
+    // The door as a text file with its buffer beside it, in a folder with a space in its name.
+    let glb = fs::read(root.join("models/door.glb")).unwrap();
+    let length = |at: usize| u32::from_le_bytes(glb[at..at + 4].try_into().unwrap()) as usize;
+    let json = std::str::from_utf8(&glb[20..20 + length(12)]).unwrap();
+    let data = &glb[28 + length(12)..];
+    fs::create_dir_all(root.join("new parts")).unwrap();
+    fs::write(root.join("new parts/My data.bin"), data).unwrap();
+    let json = json.replacen(
+        "\"byteLength\"",
+        "\"uri\":\"My%20data.bin\",\"byteLength\"",
+        1 + json[..json.find("\"buffers\"").unwrap()]
+            .matches("\"byteLength\"")
+            .count(),
+    );
+    // Only the buffer itself may name the file.
+    let (views, buffers) = json.split_at(json.find("\"buffers\"").unwrap());
+    let json = views.replace("\"uri\":\"My%20data.bin\",", "") + buffers;
+    fs::write(root.join("new parts/2 Doors.gltf"), json).unwrap();
+
+    let mut session = folder.open();
+    let before = session.editor.level().clone();
+    let id = session
+        .place("new parts/2 Doors.gltf", DVec3::ZERO)
+        .unwrap();
+    let level = session.editor.level();
+    assert_eq!(level.entities[&id].name, "2 Doors");
+    assert_eq!(level.assets["_2_doors"].path, "new parts/2 Doors.gltf");
+    assert_eq!(level.assets["my_data"].path, "new parts/My data.bin");
+    until(&mut session, "the door", |s| s.model("_2_doors").is_some());
+    session.play(GameOptions::default()).unwrap();
+    // One step takes back the object and its files.
+    assert!(session.editor.undo());
+    assert_eq!(*session.editor.level(), before);
+
+    for (path, why) in [
+        ("models/none.glb", "none.glb"),
+        ("scripts/door.luau", "by itself"),
+        ("make_models.py", "no file that a level can use"),
+        ("../outside.glb", "outside"),
+    ] {
+        let error = session.place(path, DVec3::ZERO).unwrap_err().to_string();
+        assert!(error.contains(why), "{error}");
+    }
+    assert_eq!(*session.editor.level(), before);
+}
+
+#[test]
+fn models_follow_their_files() {
+    let folder = Folder::new("follow");
+    let door = folder.0.join("models/door.glb");
+    let mut session = folder.open();
+    until(&mut session, "the models", loaded);
+    let corners = |s: &Session| s.model("door_model").unwrap().triangles.vertices.len();
+    let old = corners(&session);
+
+    // Another program writes a new version, first only a part of it.
+    let new = fs::read(folder.0.join("models/wall.glb")).unwrap();
+    fs::write(&door, &new[..new.len() / 2]).unwrap();
+    until(&mut session, "the half file", |s| !s.problems().is_empty());
+    assert_eq!(corners(&session), old, "the last good one stays");
+    fs::write(&door, &new).unwrap();
+    until(&mut session, "the new file", |s| corners(s) != old);
+    assert_eq!(session.problems(), []);
+
+    // Saving and playing take the new file, although the level names the old.
+    session.play(GameOptions::default()).unwrap();
+    session.save(false).unwrap();
+    let saved = LevelDocument::load_from_path(session.path()).unwrap();
+    assert_eq!(saved.assets["door_model"].bytes, new.len() as u64);
+    assert_eq!(saved.verify_assets(&folder.0), []);
+    assert!(!session.editor.is_dirty());
+
+    fs::remove_file(&door).unwrap();
+    until(&mut session, "the loss", |s| !s.problems().is_empty());
+    let (name, problem) = session.problems()[0];
+    assert_eq!(name, "door_model");
+    assert!(problem.contains("missing"), "{problem}");
+    let error = session.play(GameOptions::default()).err().unwrap();
+    assert!(error.contains("door_model"), "{error}");
+    // Work can be saved all the same.
+    session.save(false).unwrap();
+}
+
+#[test]
+fn changes_of_others_are_not_overwritten() {
+    let folder = Folder::new("others");
+    let mut session = folder.open();
+    session.place("models/key.glb", DVec3::ZERO).unwrap();
+    let path = session.path().to_path_buf();
+    let mut theirs = fs::read(&path).unwrap();
+    theirs.extend(b"\n");
+    fs::write(&path, &theirs).unwrap();
+    assert!(session.changed_outside());
+    let error = session.save(false).unwrap_err().to_string();
+    assert!(error.contains("another program"), "{error}");
+    assert_eq!(fs::read(&path).unwrap(), theirs);
+    session.save(true).unwrap();
+    assert!(!session.changed_outside() && !session.editor.is_dirty());
+
+    let mine = session.editor.level().clone();
+    session.place("models/key.glb", DVec3::ZERO).unwrap();
+    session.reload().unwrap();
+    assert_eq!(*session.editor.level(), mine);
+
+    // A copy goes into the project, not elsewhere and not over another file.
+    let other = path.with_file_name("vault.bslevel");
+    assert!(session.save_as(&other, false).is_err());
+    assert!(
+        session
+            .save_as(&std::env::temp_dir().join("x.bslevel"), false)
+            .is_err()
+    );
+    let copy = path.with_file_name("gate two.bslevel");
+    session.save_as(&copy, false).unwrap();
+    assert_eq!(session.path(), copy);
+    assert_eq!(LevelDocument::load_from_path(&copy).unwrap(), mine);
+}
+
+#[test]
+fn a_new_level_starts_empty_and_is_unsaved() {
+    let folder = Folder::new("new");
+    let path = folder.0.join("levels/third.bslevel");
+    let mut session = Session::create(&path, LevelDocument::new("third")).unwrap();
+    assert!(session.editor.is_dirty() && !path.exists());
+    assert_eq!(session.root(), folder.0);
+    session.place("models/wall.glb", DVec3::ZERO).unwrap();
+    // It plays before it was ever saved.
+    let game = session.play(GameOptions::default()).unwrap();
+    assert_eq!(shown(&game.picture(), "wall"), 1);
+    session.save(false).unwrap();
+    assert!(!session.editor.is_dirty() && path.exists());
+    assert!(Session::create(&path, LevelDocument::new("again")).is_err());
+}
+
+#[test]
+fn things_are_put_down_on_what_is_under_the_mouse() {
+    let folder = Folder::new("surface");
+    let path = folder.0.join("levels/third.bslevel");
+    let mut session = Session::create(&path, LevelDocument::new("third")).unwrap();
+    let id = session
+        .place("models/wall.glb", DVec3::new(0.0, 5.0, 0.0))
+        .unwrap();
+    until(&mut session, "the wall", |s| s.model("wall").is_some());
+    let bounds = session.shapes().bounds(&session.editor, id).unwrap();
+
+    let mut viewport = Viewport::default();
+    viewport.resize([800.0, 600.0]);
+    viewport.camera.stand(Side::Top);
+    viewport.frame(&session.editor, session.shapes());
+    let over = |viewport: &Viewport, session: &Session, x: f64, z: f64| {
+        let view = viewport.view().unwrap();
+        let cursor = view.project(DVec3::new(x, 0.0, z)).unwrap();
+        session.surface(viewport, cursor).unwrap()
+    };
+    let far = bounds.max.x + 1.0;
+    let middle = viewport
+        .view()
+        .unwrap()
+        .project(DVec3::new(0.0, 5.0, 0.0))
+        .unwrap();
+    let top = session.surface(&viewport, middle).unwrap();
+    let down = DRay::new(DVec3::new(0.0, 9.0, 0.0), -DVec3::Y);
+    let fall = session.shapes().hit(&session.editor, id, down).unwrap();
+    assert!((top.y - (5.0 + 9.0 - fall)).abs() < 1e-6, "{top:?}");
+    assert!(top.y > 5.0 && top.y <= 5.0 + bounds.max.y);
+    assert!(over(&viewport, &session, far * 4.0, 0.0).y.abs() < 1e-9);
+    session
+        .editor
+        .edit("ground", |tx| {
+            let mut ground = Terrain::flat(200.0);
+            ground.settle().heights.fill(2.0);
+            *tx.terrain() = Some(ground);
+            Ok(())
+        })
+        .unwrap();
+    let at = over(&viewport, &session, far * 4.0, 0.0);
+    assert!((at.y - 2.0).abs() < 1e-6, "{at:?} {far}");
+}

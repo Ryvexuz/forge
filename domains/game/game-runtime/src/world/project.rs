@@ -2,8 +2,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
-use live_link::level_document::{AssetKind, LEVEL_DOCUMENT_HEADER, LevelDocument, ResolvedEntity};
+use asset_db::catalog::resolve_uri;
+use live_link::level_document::{Asset, AssetKind, LEVEL_DOCUMENT_HEADER, LevelDocument, ResolvedEntity};
 
 use super::ground::Ground;
 use super::input::{INPUT_FILE, InputMap};
@@ -31,6 +33,9 @@ pub struct Project {
     /// The one to start with.
     pub first: String,
     pub input: InputMap,
+    /// Models that are in memory already, by the SHA-256 of their file. They are not read again.
+    /// Only for files that need no others.
+    pub known: BTreeMap<String, Arc<Model>>,
 }
 
 /// Everything a level needs, read and checked.
@@ -42,7 +47,7 @@ pub struct LoadedLevel {
     /// Source text by path.
     pub scripts: BTreeMap<String, String>,
     /// By asset name, like all of the following.
-    pub models: BTreeMap<String, Model>,
+    pub models: BTreeMap<String, Arc<Model>>,
     pub textures: BTreeMap<String, Vec<u8>>,
     pub sounds: BTreeMap<String, Vec<u8>>,
     pub ground: Option<Ground>,
@@ -52,16 +57,44 @@ impl Project {
     /// Opens the game that a level belongs to. The project folder is the one around the folder
     /// `levels`, or the level's own folder if it is called something else.
     pub fn open(level: &Path) -> Result<Self, String> {
+        let level = level
+            .canonicalize()
+            .map_err(|e| format!("{}: {e}", level.display()))?;
+        let project = Self::around(&level)?;
+        if project.levels.contains_key(&project.first) {
+            return Ok(project);
+        }
+        Err(format!(
+            "{}: this is not a version 2 level with the ending .bslevel",
+            level.display()
+        ))
+    }
+
+    /// Like [`Project::open`], but with `document` instead of what the file says, for an editor
+    /// with changes that are not saved. The file does not have to exist, its folder does.
+    pub fn with_document(level: &Path, document: LevelDocument) -> Result<Self, String> {
+        let mut project = Self::around(level)?;
+        let checked = quick_check(&document, &project.root).map(|()| document);
+        project.levels.insert(project.first.clone(), checked);
+        Ok(project)
+    }
+
+    /// The project folder of a level.
+    pub fn root_of(level: &Path) -> &Path {
+        let folder = level.parent().unwrap_or(Path::new(""));
+        match folder.parent() {
+            Some(outer) if folder.file_name().is_some_and(|name| name == "levels") => outer,
+            _ => folder,
+        }
+    }
+
+    /// What is in the folder of `level`.
+    fn around(level: &Path) -> Result<Self, String> {
         let shown =
             |path: &Path, error: &dyn std::fmt::Display| format!("{}: {error}", path.display());
-        let level = level.canonicalize().map_err(|e| shown(level, &e))?;
-        let first = stem(&level).ok_or_else(|| shown(&level, &"the file name is not text"))?;
+        let first = stem(level).ok_or_else(|| shown(level, &"the file name is not text"))?;
         let folder = level.parent().unwrap_or(Path::new("/")).to_path_buf();
-        let root = match folder.parent() {
-            Some(outer) if folder.file_name().is_some_and(|name| name == "levels") => outer,
-            _ => &folder,
-        };
-        let root = root.to_path_buf();
+        let root = Self::root_of(level).to_path_buf();
 
         let mut levels = BTreeMap::new();
         for entry in std::fs::read_dir(&folder).map_err(|e| shown(&folder, &e))? {
@@ -77,13 +110,6 @@ impl Project {
             });
             levels.insert(name, document);
         }
-        if !levels.contains_key(&first) {
-            return Err(shown(
-                &level,
-                &"this is not a version 2 level with the ending .bslevel",
-            ));
-        }
-
         let mut input = InputMap::default();
         let file = folder.join(INPUT_FILE);
         match std::fs::read_to_string(&file) {
@@ -97,6 +123,7 @@ impl Project {
             levels,
             first,
             input,
+            known: BTreeMap::new(),
         })
     }
 
@@ -143,6 +170,10 @@ impl Project {
         // One run shows everything that is wrong.
         let mut problems = Vec::new();
         for (asset_name, asset) in &document.assets {
+            if let Some(model) = self.known.get(&asset.sha256) {
+                loaded.models.insert(asset_name.clone(), model.clone());
+                continue;
+            }
             let result = document
                 .read_asset(&self.root, asset_name)
                 .map_err(|e| e.to_string());
@@ -156,8 +187,8 @@ impl Project {
                     }
                     AssetKind::Model => {
                         let model =
-                            Model::new(bytes, |uri| self.beside(document, &asset.path, uri))?;
-                        loaded.models.insert(asset_name, model);
+                            Model::new(bytes, |uri| self.beside(document, asset, uri))?;
+                        loaded.models.insert(asset_name, Arc::new(model));
                     }
                     AssetKind::Texture => {
                         loaded.textures.insert(asset_name, bytes);
@@ -185,13 +216,10 @@ impl Project {
     }
 
     /// Reads a file that a model names, which has to be an asset of the level too.
-    fn beside(&self, level: &LevelDocument, model: &str, uri: &str) -> Result<Vec<u8>, String> {
-        let folder = model.rsplit_once('/').map_or("", |(folder, _)| folder);
-        let path = if folder.is_empty() {
-            uri.to_owned()
-        } else {
-            format!("{folder}/{uri}")
-        };
+    fn beside(&self, level: &LevelDocument, model: &Asset, uri: &str) -> Result<Vec<u8>, String> {
+        let folder = model.path.rsplit_once('/').map_or("", |(folder, _)| folder);
+        let path = resolve_uri(folder, uri)
+            .ok_or_else(|| format!("it points outside the project: `{uri}`"))?;
         let mut assets = level.assets.iter();
         let (name, _) = assets
             .find(|(_, asset)| asset.path == path)

@@ -3,6 +3,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
+use foundation::intersect::DRay;
+use foundation::rng::Rng;
 use foundation::transform::Transform;
 use foundation::vec::{DVec3, Vec3};
 use game_editor::level_edit::{LevelEditor, ModelShape, ModelShapes, Shapes, Viewport};
@@ -195,4 +197,44 @@ fn unusable_triangles_are_left_out() {
     assert!(ModelShape::new(&points, &[[0, 1, 3], [0, 1, 9]]).is_none());
     let shape = ModelShape::new(&points, &[[0, 1, 3], [0, 1, 2]]).unwrap();
     assert_eq!(shape.bounds().max, DVec3::new(1.0, 1.0, 0.0));
+}
+
+#[test]
+fn clicks_along_an_edge_do_not_slip_through() {
+    // A flat plate from many triangles, with edges on whole and half numbers.
+    let side = 41_u32;
+    let points: Vec<Vec3> = (0..side * side)
+        .map(|i| {
+            Vec3::new(
+                (i % side) as f32 * 0.5 - 10.0,
+                (i / side) as f32 * 0.5 - 10.0,
+                1.0,
+            )
+        })
+        .collect();
+    let cells = (0..side - 1).flat_map(|y| (0..side - 1).map(move |x| y * side + x));
+    let triangles = cells.flat_map(|a| [[a, a + 1, a + side], [a + 1, a + side + 1, a + side]]);
+    let plate = ModelShape::new(&points, &triangles.collect::<Vec<_>>()).unwrap();
+    let mut rng = Rng::from_seed(7);
+    for i in 0..20_000 {
+        // Toward a point on an edge, a corner or a diagonal, often straight on.
+        let whole = rng.range_f64(0.0, 38.0).floor() * 0.5 - 9.5;
+        let free = rng.range_f64(-9.5, 9.5);
+        let at = match i % 4 {
+            0 => DVec3::new(whole, free, 1.0),
+            1 => DVec3::new(free, whole, 1.0),
+            2 => DVec3::new(whole, whole, 1.0),
+            _ => DVec3::new(free, -free, 1.0),
+        };
+        let from = match i % 3 {
+            0 => at + DVec3::Z * 20.0,
+            1 => DVec3::new(at.x, 0.0, 30.0),
+            _ => DVec3::new(rng.range_f64(-20.0, 20.0), 3.0, rng.range_f64(2.0, 90.0)),
+        };
+        let ray = DRay::new(from, (at - from).normalize());
+        let t = plate
+            .hit(ray)
+            .unwrap_or_else(|| panic!("missed {at:?} from {from:?}"));
+        assert!((ray.at(t) - at).length() < 1e-5, "{at:?} from {from:?}");
+    }
 }

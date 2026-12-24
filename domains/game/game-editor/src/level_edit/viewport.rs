@@ -415,19 +415,17 @@ impl Viewport {
             return Vec::new();
         };
         let ray = view.ray(cursor);
-        let mut hits: Vec<(bool, f64, u64)> = (editor.objects())
-            .filter_map(|id| {
-                let to_world = editor.world_matrix(id);
-                if shapes.bounds(editor, id).is_some() {
-                    let t = shapes.hit(editor, id, into_object(ray, &to_world)?)?;
-                    return Some((true, t, id));
-                }
-                let at = to_world.cols[3].truncate();
-                let icon = view.project(at)?;
-                let near = (0..2).all(|axis| (icon[axis] - cursor[axis]).abs() <= ICON);
-                near.then(|| (false, (at - view.eye()).length(), id))
-            })
-            .collect();
+        let icons = editor.objects().filter_map(|id| {
+            if shapes.bounds(editor, id).is_some() {
+                return None;
+            }
+            let at = editor.world_matrix(id).cols[3].truncate();
+            let icon = view.project(at)?;
+            let near = (0..2).all(|axis| (icon[axis] - cursor[axis]).abs() <= ICON);
+            near.then(|| (false, (at - ray.origin).dot(ray.dir), id))
+        });
+        let models = hits(editor, shapes, ray).map(|(t, id)| (true, t, id));
+        let mut hits: Vec<(bool, f64, u64)> = icons.chain(models).collect();
         if let Some(ground) = editor.ground_under(ray) {
             // Things that lie on the ground count as in front of it.
             let far = (ground - ray.origin).length() * (1.0 + 1e-6) + 0.01;
@@ -435,6 +433,23 @@ impl Viewport {
         }
         hits.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)).then(a.2.cmp(&b.2)));
         hits.into_iter().map(|(.., id)| id).collect()
+    }
+
+    /// The nearest place on an object or the ground under `cursor`, or else on
+    /// the plane at height zero.
+    pub fn surface(
+        &self,
+        editor: &LevelEditor,
+        shapes: &impl Shapes,
+        cursor: [f64; 2],
+    ) -> Option<DVec3> {
+        let ray = self.view()?.ray(cursor);
+        let ground = (editor.ground_under(ray)).map(|at| (at - ray.origin).length());
+        let near = (hits(editor, shapes, ray).map(|(t, _)| t))
+            .chain(ground)
+            .min_by(f64::total_cmp);
+        let plane = || Some(-ray.origin.y / ray.dir.y).filter(|t| t.is_finite() && *t > 0.0);
+        near.or_else(plane).map(|t| ray.at(t))
     }
 
     /// A click takes the whole prefab copy first. Clicking again in the same
@@ -500,6 +515,15 @@ impl Viewport {
         }
         caught
     }
+}
+
+/// The models that `ray` meets, and how far away.
+fn hits(editor: &LevelEditor, shapes: &impl Shapes, ray: DRay) -> impl Iterator<Item = (f64, u64)> {
+    editor.objects().filter_map(move |id| {
+        shapes.bounds(editor, id)?;
+        let ray = into_object(ray, &editor.world_matrix(id))?;
+        Some((shapes.hit(editor, id, ray)?, id))
+    })
 }
 
 /// The brush's tool with these keys held.

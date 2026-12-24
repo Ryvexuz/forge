@@ -614,7 +614,7 @@ impl LevelEditor {
     }
 
     /// Take back whatever the mouse is still doing.
-    fn cancel_live(&mut self) {
+    pub(crate) fn cancel_live(&mut self) {
         self.cancel_drag();
         self.cancel_stroke();
     }
@@ -776,6 +776,23 @@ impl LevelEditor {
     /// Whether the level differs from what was last saved.
     pub fn is_dirty(&self) -> bool {
         self.saved != Some(self.current_step())
+    }
+
+    /// Count the level as changed until it is saved, as when it is new.
+    pub fn mark_unsaved(&mut self) {
+        self.saved = None;
+    }
+
+    /// Take over sizes and hashes of files that changed on disk. This is no
+    /// step: the files stay as they are when a step is taken back.
+    pub(crate) fn refresh_assets(&mut self, assets: BTreeMap<String, Asset>) {
+        for (name, asset) in assets {
+            if let Some(old) = self.level.assets.get_mut(&name)
+                && old.path == asset.path
+            {
+                *old = asset;
+            }
+        }
     }
 
     pub fn mark_saved(&mut self) {

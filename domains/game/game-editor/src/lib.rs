@@ -11,6 +11,7 @@ mod habit;
 pub use habit::{HabitPie, HabitProject};
 
 pub mod level_edit;
+pub mod session;
 
 mod scene_doc;
 pub use scene_doc::{SCENE_DOC_MAX_BYTES, SceneDocError, SceneLoadReport};
