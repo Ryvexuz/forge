@@ -556,6 +556,7 @@ impl DesktopStudioApp {
             self.clear_document_history(kind, clean);
         }
         self.retire_session_live_runs();
+        self.retire_dev_cargo();
         self.session_identity = Default::default();
         Ok(())
     }

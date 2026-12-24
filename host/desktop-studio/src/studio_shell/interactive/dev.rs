@@ -47,6 +47,7 @@ impl DevWorkspaceState {
         loaded: Option<(PathBuf, String)>,
         drafts: Vec<DevDraftSnapshot>,
     ) {
+        self.code.source_revision = Default::default();
         self.endings = endings;
         self.loaded = loaded;
         self.drafts = drafts
@@ -133,6 +134,7 @@ impl DevWorkspaceState {
 
     fn leave_file(&mut self) {
         use std::mem::take;
+        self.code.source_revision = Default::default();
         self.save_error = None;
         if let Some((path, original)) = self.loaded.take()
             && self.dirty
@@ -451,6 +453,7 @@ impl DevWorkspaceState {
         }
 
         replace_dev_file(&target, original, &body)?;
+        self.code.source_revision = Default::default();
         self.last_output_lines = vec![format!("saved {} bytes", body.len())];
         self.output_scroll = 0;
         *original = body;
@@ -461,15 +464,15 @@ impl DevWorkspaceState {
     }
 
     pub fn run_check_selected(&mut self, repo_root: &Path) -> Result<i32, String> {
-        self.run_cargo_subcommand(repo_root, "check")
+        crate::dev_jobs::run_selected(self, repo_root, crate::dev_jobs::DevCargoKind::Check)
     }
 
     pub fn run_test_selected(&mut self, repo_root: &Path) -> Result<i32, String> {
-        self.run_cargo_subcommand(repo_root, "test")
+        crate::dev_jobs::run_selected(self, repo_root, crate::dev_jobs::DevCargoKind::Test)
     }
 
     pub fn run_clippy_selected(&mut self, repo_root: &Path) -> Result<i32, String> {
-        self.run_cargo_subcommand(repo_root, "clippy")
+        crate::dev_jobs::run_selected(self, repo_root, crate::dev_jobs::DevCargoKind::Clippy)
     }
 
     pub fn broadsword_harness_path(repo_root: &Path) -> PathBuf {
@@ -479,7 +482,11 @@ impl DevWorkspaceState {
             .join(format!("broadsword{}", std::env::consts::EXE_SUFFIX))
     }
 
-    fn run_cargo_subcommand(&mut self, repo_root: &Path, subcommand: &str) -> Result<i32, String> {
+    pub(crate) fn cargo_command(
+        &self,
+        repo_root: &Path,
+        subcommand: &str,
+    ) -> Result<(Command, String), String> {
         let rel_crate = self
             .crates
             .get(self.selected_crate_idx)
@@ -492,7 +499,12 @@ impl DevWorkspaceState {
             ));
         }
 
-        let forge_dir = if repo_root.join("projects").join("forge").join("Cargo.toml").is_file() {
+        let forge_dir = if repo_root
+            .join("projects")
+            .join("forge")
+            .join("Cargo.toml")
+            .is_file()
+        {
             repo_root.join("projects").join("forge")
         } else if repo_root.join("Cargo.toml").is_file() {
             repo_root.to_path_buf()
@@ -512,12 +524,13 @@ impl DevWorkspaceState {
         })?;
 
         let broadsword_exe = Self::broadsword_harness_path(repo_root);
-        let (output, cmd_desc) = if broadsword_exe.is_file() {
+        if broadsword_exe.is_file() {
             let cmd = format!(
                 "{} run forge -- cargo {subcommand} --offline -p {pkg_name}",
                 broadsword_exe.display()
             );
-            let out = Command::new(&broadsword_exe)
+            let mut command = Command::new(&broadsword_exe);
+            command
                 .args([
                     "run",
                     "forge",
@@ -528,39 +541,16 @@ impl DevWorkspaceState {
                     "-p",
                     &pkg_name,
                 ])
-                .current_dir(repo_root)
-                .output()
-                .map_err(|e| format!("failed to launch {}: {e}", broadsword_exe.display()))?;
-            (out, cmd)
+                .current_dir(repo_root);
+            Ok((command, cmd))
         } else {
             let cmd = format!("cargo {subcommand} --offline -p {pkg_name}");
-            let out = Command::new("cargo")
+            let mut command = Command::new("cargo");
+            command
                 .args([subcommand, "--offline", "-p", &pkg_name])
-                .current_dir(&forge_dir)
-                .output()
-                .map_err(|e| format!("failed to launch cargo {subcommand}: {e}"))?;
-            (out, cmd)
-        };
-
-        let code = output.status.code().unwrap_or(-1);
-        let mut lines = Vec::new();
-        for l in String::from_utf8_lossy(&output.stdout).lines() {
-            lines.push(l.to_string());
+                .current_dir(&forge_dir);
+            Ok((command, cmd))
         }
-        for l in String::from_utf8_lossy(&output.stderr).lines() {
-            lines.push(l.to_string());
-        }
-        if lines.len() > 4096 {
-            let omitted = lines.len() - 4095;
-            lines.drain(0..omitted);
-            lines.insert(0, format!("[{omitted} earlier output lines omitted]"));
-        }
-
-        self.last_command = cmd_desc;
-        self.last_exit_code = Some(code);
-        self.last_output_lines = lines;
-        self.output_scroll = self.last_output_lines.len().saturating_sub(8);
-        Ok(code)
     }
 }
 

@@ -24,6 +24,9 @@ pub struct DevCodeBuffer {
     pub incremental_syncs: u64,
     /// Number of full rebuilds. Observable for tests.
     pub full_rebuilds: u64,
+    // A command can outlive an edit and undo, save, or switch away and back.
+    // Keep this transient identity separate from cursor and rendering changes.
+    pub(crate) source_revision: std::sync::Arc<()>,
     // Like the mirror, a review lives only for this editor. A reopened
     // project must never retain an earlier confirmation or planned write.
     pub(crate) rename: Option<Box<RenameReview>>,

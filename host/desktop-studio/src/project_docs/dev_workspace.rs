@@ -60,7 +60,7 @@ pub const MAX_DRAFTS: usize = 256;
 
 const MAX_JSON_DEPTH: usize = 8;
 const MAX_PATH_BYTES: usize = 1_024;
-const MAX_LINE_BYTES: usize = 64 * 1024;
+pub(crate) const MAX_LINE_BYTES: usize = 64 * 1024;
 const MAX_ENDING_BYTES: usize = 2;
 pub(crate) const MAX_QUERY_BYTES: usize = 1_024;
 const MAX_COMMAND_BYTES: usize = 4_096;
@@ -236,6 +236,13 @@ fn is_default(dev: &DevWorkspaceState) -> bool {
         && dev.last_exit_code.is_none()
         && dev.last_output_lines.is_empty()
         && dev.save_error.is_none()
+}
+
+/// Room for log entries and any extra scroll digits after installing the
+/// command and exit code. Drafts and source always take precedence.
+pub(crate) fn remaining_log_bytes(dev: &DevWorkspaceState) -> Result<usize, String> {
+    debug_assert!(dev.last_output_lines.is_empty() && dev.output_scroll == 0);
+    Ok(MAX_PAYLOAD_BYTES - encode_dev_workspace(dev)?.len())
 }
 
 fn encode_dev_workspace(dev: &DevWorkspaceState) -> Result<String, String> {
