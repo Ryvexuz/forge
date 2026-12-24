@@ -729,7 +729,7 @@ fn glb_field<'a>(v: &'a Value, key: &str) -> Option<&'a Value> {
     entries.iter().find(|(k, _)| k == key).map(|(_, val)| val)
 }
 
-fn glb_str<'a>(v: Option<&'a Value>) -> Option<&'a str> {
+fn glb_str(v: Option<&Value>) -> Option<&str> {
     match v {
         Some(Value::String(s)) => Some(s.as_str()),
         _ => None,
