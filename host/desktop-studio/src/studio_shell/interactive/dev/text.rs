@@ -79,6 +79,7 @@ impl DevWorkspaceState {
 
     fn push_edit_undo(&mut self) {
         const MAX_UNDO: usize = 64;
+        self.last_match_line = None;
         if self.edit_undo_stack.len() >= MAX_UNDO {
             self.edit_undo_stack.remove(0);
         }
@@ -112,6 +113,7 @@ impl DevWorkspaceState {
     }
 
     fn finish_history_edit(&mut self) {
+        self.last_match_line = None;
         self.clamp_cursor();
         // Undoing a conflicted draft back to its original text must let the
         // user switch away and reopen the version now on disk.
