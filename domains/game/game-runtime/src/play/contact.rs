@@ -187,14 +187,11 @@ fn bounds(
             }
         }
     }
-    (hi[0] > lo[0] && hi[1] > lo[1]).then(|| {
-        [
-            lo[0] as usize,
-            lo[1] as usize,
-            (hi[0].ceil() as usize).min(w),
-            (hi[1].ceil() as usize).min(h),
-        ]
-    })
+    let x0 = lo[0] as usize;
+    let y0 = lo[1] as usize;
+    let x1 = (hi[0].ceil() as usize).min(w);
+    let y1 = (hi[1].ceil() as usize).min(h);
+    (x0 < x1 && y0 < y1).then_some([x0, y0, x1, y1])
 }
 
 #[cfg(test)]
