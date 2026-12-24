@@ -80,9 +80,9 @@ impl GlyphCache {
                 for glyph in &run.glyphs {
                     let gx = (origin_x + glyph.x).round() as isize;
                     let gy = (base_y + glyph.y).round() as isize;
-                    if gx >= cx1 || gy >= cy1 {
-                        continue;
-                    }
+                    // The baseline and pen origin can be outside the clip while
+                    // an ascender or a mark with a negative left bearing is in it.
+                    // Intersect the bitmap after applying its actual offsets.
                     let Some(bmp) =
                         self.get_or_rasterize(run.font_id, glyph.glyph_id, run.font_size_px, font)
                     else {
@@ -91,12 +91,12 @@ impl GlyphCache {
                     if bmp.width == 0 || bmp.height == 0 {
                         continue;
                     }
-                    let dx = gx + bmp.x_offset;
-                    let dy = gy + bmp.y_offset;
-                    let sy_start = (cy0 - dy).max(0) as usize;
-                    let sy_end = (cy1 - dy).min(bmp.height as isize).max(0) as usize;
-                    let sx_start = (cx0 - dx).max(0) as usize;
-                    let sx_end = (cx1 - dx).min(bmp.width as isize).max(0) as usize;
+                    let dx = gx.saturating_add(bmp.x_offset);
+                    let dy = gy.saturating_add(bmp.y_offset);
+                    let sy_start = cy0.saturating_sub(dy).max(0) as usize;
+                    let sy_end = cy1.saturating_sub(dy).clamp(0, bmp.height as isize) as usize;
+                    let sx_start = cx0.saturating_sub(dx).max(0) as usize;
+                    let sx_end = cx1.saturating_sub(dx).clamp(0, bmp.width as isize) as usize;
                     if sy_start >= sy_end || sx_start >= sx_end {
                         continue;
                     }
