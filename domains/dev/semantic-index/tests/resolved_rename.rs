@@ -461,6 +461,11 @@ fn uses_that_cannot_be_resolved_refuse_the_whole_rename() {
             "\n#[cfg(not(test))]\npub fn release_only() -> u8 {\n    draw()\n}\n",
             "disabled by cfg",
         ),
+        // Gated while passing through a macro, and by the macro itself.
+        (
+            "\nmacro_rules! keep {\n    ($($t:tt)*) => {\n        $($t)*\n    };\n}\nkeep! {\n    #[cfg(feature = \"extra\")]\n    pub fn kept() -> u8 {\n        draw()\n    }\n}\n",
+            "disabled by cfg",
+        ),
         (
             "\n#[macro_export]\nmacro_rules! call {\n    () => {\n        $crate::draw()\n    };\n}\n",
             "macro_rules",
@@ -470,6 +475,25 @@ fn uses_that_cannot_be_resolved_refuse_the_whole_rename() {
         let why = refused(&ws, SHAPES, definition.0, definition.1);
         assert!(why.contains(reason) && why.contains(LIB), "{why}");
     }
+    ws.write(LIB, &lib);
+
+    // The gate is written in another file than the code it disables.
+    ws.write(
+        LIB,
+        &format!(
+            "#[macro_use]\nmod gates;\n{lib}\ngate! {{\n    pub fn behind() -> u8 {{\n        draw()\n    }}\n}}\n"
+        ),
+    );
+    ws.write(
+        "crates/geometry/src/gates.rs",
+        "macro_rules! gate {\n    ($i:item) => {\n        #[cfg(feature = \"extra\")]\n        $i\n    };\n}\n",
+    );
+    let why = refused(&ws, SHAPES, definition.0, definition.1);
+    assert!(
+        why.contains("disabled by cfg") && why.contains(LIB),
+        "{why}"
+    );
+    fs::remove_file(ws.0.join("crates/geometry/src/gates.rs")).unwrap();
     ws.write(LIB, &lib);
 
     // A source no target compiles still spells the name.

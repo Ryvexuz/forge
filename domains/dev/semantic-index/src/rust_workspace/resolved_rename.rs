@@ -166,6 +166,75 @@ impl RustWorkspaceIndex {
             .map_err(PlanError::Refused)
     }
 
+    /// Names of `macro_rules!` macros whose expansion mentions `cfg`.
+    fn cfg_macros(&self) -> BTreeSet<&str> {
+        let mut names = BTreeSet::new();
+        for sf in self.files.values() {
+            for_each_node(&sf.tree, |node| {
+                if node.kind() == "macro_definition"
+                    && text(node, &sf.text).contains("cfg")
+                    && let Some(name) = node.child_by_field_name("name")
+                {
+                    names.insert(text(name, &sf.text));
+                }
+            });
+        }
+        names
+    }
+
+    /// Byte ranges of `rel` that a `cfg` could leave out. Too wide is fine:
+    /// rust-analyzer decides what is actually disabled.
+    fn gated_regions(&self, rel: &str, macros: &BTreeSet<&str>) -> Vec<(usize, usize)> {
+        let sf = &self.files[rel];
+        let mut regions = Vec::new();
+        for_each_node(&sf.tree, |node| {
+            let span = |n: SyntaxNode<'_>| (n.start_byte(), n.end_byte());
+            match node.kind() {
+                "attribute_item" | "inner_attribute_item" => {
+                    let written = text(node, &sf.text);
+                    // The analyzer always enables `test`.
+                    if !written.contains("cfg") || written == "#[cfg(test)]" {
+                        return;
+                    }
+                    let Some(parent) = node.parent() else { return };
+                    let listed = node.kind() == "attribute_item"
+                        && matches!(
+                            parent.kind(),
+                            "source_file"
+                                | "declaration_list"
+                                | "block"
+                                | "field_declaration_list"
+                                | "enum_variant_list"
+                        );
+                    let item = std::iter::successors(node.next_sibling(), |n| n.next_sibling())
+                        .find(|n| {
+                            !matches!(
+                                n.kind(),
+                                "attribute_item" | "line_comment" | "block_comment"
+                            )
+                        });
+                    regions.push(match item.filter(|_| listed) {
+                        Some(item) => (node.start_byte(), item.end_byte()),
+                        None => span(parent),
+                    });
+                }
+                "macro_invocation" => {
+                    let called = node.child_by_field_name("macro").map(|m| {
+                        let path = text(m, &sf.text);
+                        path.rsplit("::").next().unwrap_or(path)
+                    });
+                    if called.is_some_and(|name| macros.contains(name))
+                        || text(node, &sf.text).contains("cfg(")
+                    {
+                        regions.push(span(node));
+                    }
+                }
+                _ => {}
+            }
+        });
+        regions
+    }
+
     fn occurrences(&self, name: &str) -> BTreeMap<String, Vec<Occurrence>> {
         let mut out = BTreeMap::new();
         for (rel, sf) in &self.files {
@@ -534,10 +603,16 @@ impl<'a> Session<'a> {
         name: &str,
         occurrences: &BTreeMap<String, Vec<Occurrence>>,
     ) -> Result<()> {
+        let macros = self.index.cfg_macros();
         for (rel, found) in occurrences {
-            // Only an attribute written in this file can disable part of it. A
-            // module disabled from its parent is unlinked and resolves nothing.
-            if !self.index.files[rel].text.contains("cfg") {
+            // Diagnostics cost a full analysis of the file, so ask only where a
+            // use sits under something that could disable it. A module disabled
+            // from its parent is unlinked and resolves nothing.
+            let gated = self.index.gated_regions(rel, &macros);
+            if !found
+                .iter()
+                .any(|o| gated.iter().any(|&(a, b)| a <= o.start && o.start < b))
+            {
                 continue;
             }
             for (start, end) in self.inactive(rel)? {
