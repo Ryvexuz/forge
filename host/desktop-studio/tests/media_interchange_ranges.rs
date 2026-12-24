@@ -41,8 +41,9 @@ fn written(edit: &mut App, path: &Path) -> Vec<u8> {
             .db
             .get_by_uri(URI)
             .unwrap()
-            .payload,
-        file
+            .payload
+            .as_slice(),
+        file.as_slice()
     );
     file
 }
@@ -127,7 +128,7 @@ fn artifact(edit: &App, dir: &Path, extension: &str) -> Vec<u8> {
     assert!(items.next().is_none());
     let bytes = fs::read(dir.join(item.path())).unwrap();
     assert_eq!(
-        bytes,
+        bytes.as_slice(),
         edit.workspace
             .context
             .doc
@@ -135,6 +136,7 @@ fn artifact(edit: &App, dir: &Path, extension: &str) -> Vec<u8> {
             .get_by_uri(item.uri())
             .unwrap()
             .payload
+            .as_slice()
     );
     bytes
 }
@@ -275,8 +277,9 @@ fn scratch_and_file_export_the_same_offline_edit_only_after_a_successful_write()
             .db
             .get_by_uri(URI)
             .unwrap()
-            .payload,
-        scratch
+            .payload
+            .as_slice(),
+        scratch.as_slice()
     );
     assert_eq!(scratch, written(&mut edit, &files.0.join("offline.edl")));
     assert_ne!(scratch, prior);
