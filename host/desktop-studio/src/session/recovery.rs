@@ -1,7 +1,8 @@
 //! Interrupted interactive sessions leave a numbered project next to the
 //! original. Starting another session never adopts an old recovery slot.
 use super::storage;
-use crate::DesktopStudioApp;
+use crate::{DesktopStudioApp, SessionIdentity};
+use asset_db::AssetId;
 use foundation::sha256::sha256;
 use std::{
     fs,
@@ -9,11 +10,52 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// Persisted edits that can arrive without a new input event. Reading these
+/// fields never serializes a document, clones a payload, or consults job history.
+#[derive(PartialEq, Eq)]
+struct EditRevision {
+    session: SessionIdentity,
+    documents: u64,
+    mesh: Option<u64>,
+    material: u64,
+    paint: Option<(AssetId, u64, u64)>,
+}
+
+impl EditRevision {
+    fn current(app: &DesktopStudioApp) -> Self {
+        Self {
+            session: app.session_identity.clone(),
+            documents: app.project_docs_revision(),
+            mesh: app.imported_mesh.as_ref().map(|mesh| mesh.revision),
+            material: app.material_generation,
+            paint: app
+                .workspace
+                .context
+                .doc
+                .db
+                .get_by_uri(super::SOURCE)
+                .map(|record| (record.id, record.version, record.content_hash)),
+        }
+    }
+}
+
+type OwnedCopy = (PathBuf, [u8; 32]);
+
+fn unchanged_copy(path: &Path, digest: &[u8; 32]) -> bool {
+    path.symlink_metadata().is_ok_and(|m| m.is_file())
+        && storage::read(path).is_ok_and(|text| sha256(text.as_bytes()) == *digest)
+}
+
 pub struct Recovery {
     project: PathBuf,
-    copy: Option<(PathBuf, [u8; 32])>,
+    // A partial snapshot never overwrites the last complete one. As with
+    // ordinary checkpoints, only files created by this instance are reused.
+    complete: Option<OwnedCopy>,
+    partial: Option<OwnedCopy>,
+    observed: Option<EditRevision>,
     next: Option<Instant>,
     pending: bool,
+    closing: bool,
     /// The last mesh reported as too large for the recovery copy.
     omitted_mesh: Option<String>,
 }
@@ -32,10 +74,21 @@ impl Recovery {
     pub fn new(project: &Path) -> Self {
         Self {
             project: project.to_owned(),
-            copy: None,
+            complete: None,
+            partial: None,
+            observed: None,
             next: None,
             pending: false,
+            closing: false,
             omitted_mesh: None,
+        }
+    }
+
+    /// Establish the baseline before the window's first frame can adopt work.
+    pub(crate) fn watching(project: &Path, app: &DesktopStudioApp) -> Self {
+        Self {
+            observed: Some(EditRevision::current(app)),
+            ..Self::new(project)
         }
     }
 
@@ -45,7 +98,25 @@ impl Recovery {
     }
 
     pub fn path(&self) -> Option<&Path> {
-        self.copy.as_ref().map(|(path, _)| path.as_path())
+        let current = if self.omitted_mesh.is_some() {
+            &self.partial
+        } else {
+            &self.complete
+        };
+        current.as_ref().map(|(path, _)| path.as_path())
+    }
+
+    pub(crate) fn omission_warning(&self) -> Option<String> {
+        let mut warning = self.omitted_mesh.clone()?;
+        if let Some((path, digest)) = &self.complete
+            && unchanged_copy(path, digest)
+        {
+            warning.push_str(&format!(
+                ". Earlier recovery copy retained at \"{}\"",
+                path.display()
+            ));
+        }
+        Some(warning)
     }
 
     fn slot(&self, index: u16) -> PathBuf {
@@ -54,7 +125,10 @@ impl Recovery {
         PathBuf::from(name)
     }
 
-    pub(crate) fn previous(&self) -> Option<PathBuf> {
+    /// Recommend the newest valid copy. A missing embedded mesh does not tell
+    /// us whether the user removed it or the writer had to omit it. Offer the
+    /// older copy with geometry as a separate option in either case.
+    pub(crate) fn previous_copies(&self) -> Option<(PathBuf, Option<PathBuf>)> {
         let parent = self
             .project
             .parent()
@@ -87,64 +161,123 @@ impl Recovery {
         // Prefer the latest usable checkpoint. A torn write or a corrupt
         // document in another slot must not hide the last good copy.
         candidates.sort_unstable();
-        candidates
+        let mut valid = candidates
             .into_iter()
             .rev()
-            .map(|(_, path)| path)
-            .find(|path| validate_candidate(path).is_ok())
+            .filter_map(|(_, path)| validate_candidate(&path).ok().map(|mesh| (path, mesh)));
+        let (latest, has_mesh) = valid.next()?;
+        let older = if has_mesh {
+            None
+        } else {
+            valid.find_map(|(path, mesh)| mesh.then_some(path))
+        };
+        Some((latest, older))
     }
 
-    /// Input marks work pending. Coalesce a burst of edits but also flush
-    /// the last edit once the user stops generating events.
+    #[cfg(test)]
+    fn previous(&self) -> Option<PathBuf> {
+        self.previous_copies().map(|(latest, _)| latest)
+    }
+
+    /// Coalesce input and durable edits published between input events.
     pub fn update(
         &mut self,
         app: &DesktopStudioApp,
         now: Instant,
         input: bool,
     ) -> Result<(), String> {
-        self.pending |= input;
+        self.update_after_frame(app, now, input).map(drop)
+    }
+
+    /// Opening the unsaved-work prompt is the last chance to protect a recent
+    /// edit before an interruption. Repainting the prompt does no further work.
+    pub(crate) fn update_after_frame(
+        &mut self,
+        app: &DesktopStudioApp,
+        now: Instant,
+        input: bool,
+    ) -> Result<Option<String>, String> {
+        let revision = EditRevision::current(app);
+        let changed = self.observed.as_ref().is_some_and(|old| *old != revision);
+        self.observed = Some(revision);
+        let closing = app.confirming_close();
+        let opening = closing && !self.closing;
+        self.closing = closing;
+        self.pending |= changed || opening || (input && !closing);
         if !self.pending
-            || self.next.is_some_and(|next| now < next)
-            || app.confirming_close()
+            || (!opening && self.next.is_some_and(|next| now < next))
             || app.workspace.interactive.paint.has_pending_commit()
         {
-            return Ok(());
+            return Ok(None);
         }
         self.next = Some(now + Duration::from_secs(2));
-        self.checkpoint(app)?;
-        self.pending = false;
-        Ok(())
+        self.checkpoint_with_notice(app)
     }
 
     /// This is deliberately separate from Save. A recovery point must not
     /// mark the original, a model or a working graph as saved or assigned.
     pub fn checkpoint(&mut self, app: &DesktopStudioApp) -> Result<(), String> {
+        self.checkpoint_with_notice(app).map(drop)
+    }
+
+    fn checkpoint_with_notice(&mut self, app: &DesktopStudioApp) -> Result<Option<String>, String> {
         crate::audio_mix::local(&self.project)?;
         // Use the same live document capture as Save, including pending
         // drafts, without adopting the result as a saved project or model.
         let capture = app.capture_project_for_save()?;
         let mut data = capture.data;
         app.capture_graph_recovery(&mut data, &self.project)?;
-        // The rest of the project is still worth a recovery copy.
-        let omitted = capture.omitted_mesh;
-        if omitted != self.omitted_mesh {
-            if let Some(notice) = &omitted {
-                eprintln!("broadsword_studio: recovery copy: {notice}");
-            }
-            self.omitted_mesh = omitted;
+        let partial = capture.omitted_mesh.is_some();
+        let prior = if partial {
+            &self.partial
+        } else {
+            &self.complete
+        };
+        let copy = self.publish_copy(
+            &data,
+            prior.as_ref(),
+            partial == self.omitted_mesh.is_some(),
+        )?;
+        if partial {
+            self.partial = Some(copy);
+        } else {
+            self.complete = Some(copy);
         }
+        // A failed capture or publication must leave the previous copy current
+        // and preserve a scheduled retry, including its omission diagnostics.
+        self.pending = false;
+        self.observed = Some(EditRevision::current(app));
+        if capture.omitted_mesh != self.omitted_mesh {
+            self.omitted_mesh = capture.omitted_mesh;
+            if let Some(notice) = self.omission_warning() {
+                eprintln!("broadsword_studio: recovery copy: {notice}");
+                return Ok(Some(notice));
+            }
+        }
+        Ok(None)
+    }
+
+    fn publish_copy(
+        &self,
+        data: &super::StudioSessionData,
+        prior: Option<&OwnedCopy>,
+        current: bool,
+    ) -> Result<OwnedCopy, String> {
         let digest = sha256(data.to_text().as_bytes());
-        let (path, target) = if let Some((file, previous)) = &self.copy {
-            if *previous == digest
-                && file.symlink_metadata().is_ok_and(|m| m.is_file())
-                && storage::read(file).is_ok_and(|text| sha256(text.as_bytes()) == digest)
-            {
-                return Ok(());
+        let (path, target) = if let Some((file, previous)) = prior {
+            // On switching back from a partial copy, publish even identical
+            // bytes so discovery on restart sees the complete copy as newer.
+            if current && *previous == digest && unchanged_copy(file, previous) {
+                return Ok((file.clone(), digest));
             }
             (file.clone(), storage::Target::Matching(*previous))
         } else {
             let file = (1..=999)
                 .map(|n| self.slot(n))
+                .filter(|path| {
+                    self.complete.as_ref().is_none_or(|(file, _)| path != file)
+                        && self.partial.as_ref().is_none_or(|(file, _)| path != file)
+                })
                 .find(|path| {
                     path.symlink_metadata()
                         .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
@@ -153,13 +286,11 @@ impl Recovery {
             (file, storage::Target::Create)
         };
         storage::prepare(&path)?;
-        storage::publish(&path, &data, target)?;
-        self.copy = Some((path, digest));
-        Ok(())
+        storage::publish(&path, data, target)?;
+        Ok((path, digest))
     }
 
-    /// A close conflict leaves a complete copy, including any edits that
-    /// arrived after the last periodic checkpoint.
+    /// On a close conflict protect edits since the last periodic checkpoint.
     pub fn finish(&mut self, app: &DesktopStudioApp) -> Result<(), String> {
         if let Err(save) = app.save_session_to_path(&self.project) {
             if let Err(copy) = self.checkpoint(app) {
@@ -179,19 +310,24 @@ impl Recovery {
     pub fn retire(&mut self) -> Result<(), String> {
         // Only retire our own unchanged temporary copy on a successful save
         // or an explicit discard. Keep every pre-existing recovery project.
-        if let Some((file, digest)) = self.copy.take()
-            && file.symlink_metadata().is_ok_and(|m| m.is_file())
-            && storage::read(&file).is_ok_and(|s| sha256(s.as_bytes()) == digest)
-        {
-            fs::remove_file(file).map_err(|e| format!("Could not retire recovery copy: {e}"))?;
+        for slot in [&mut self.complete, &mut self.partial] {
+            if let Some((file, digest)) = slot.as_ref()
+                && unchanged_copy(file, digest)
+            {
+                fs::remove_file(file)
+                    .map_err(|e| format!("Could not retire recovery copy: {e}"))?;
+            }
+            *slot = None;
         }
+        self.omitted_mesh = None;
         Ok(())
     }
 }
 
 /// Validate only the saved data, without installing a project, contacting
 /// providers or opening the user's referenced footage, rigs or stages.
-fn validate_candidate(path: &Path) -> Result<(), String> {
+/// Return whether the validated copy includes imported geometry.
+fn validate_candidate(path: &Path) -> Result<bool, String> {
     let (data, _, digest) = storage::Projects::open(path)?;
     // The legacy settings reader also accepts incomplete sets of fields.
     // Our own writer always emits all settings, even for an empty project.
@@ -205,7 +341,9 @@ fn validate_candidate(path: &Path) -> Result<(), String> {
     }
     crate::material_graph::prepare_math_graph(&data)?;
     crate::asset_gen::studio::prepare_profiles(&data)?;
-    crate::project_docs::validate_embedded(data)
+    let has_mesh = data.studio_doc(super::IMPORTED_MESH_DOC).is_some();
+    crate::project_docs::validate_embedded(data)?;
+    Ok(has_mesh)
 }
 
 #[cfg(test)]

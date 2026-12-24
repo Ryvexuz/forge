@@ -20,17 +20,18 @@
 //! The song itself is never modified.
 
 use std::collections::BTreeSet;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use asset_db::AssetDb;
-use audio_dsp::plugin::ClapPluginInstance;
-use daw::project::{Point, Project, StemRender, Strip};
+use audio_dsp::plugin::{ClapPluginInstance, PluginIdentity};
+use daw::project::{Point, Project};
 
 use crate::daw_mixdown_bridge::{
     DawMixdownError, DawMixdownReport, DawMixdownSpec, MAX_NAME_LEN, MAX_PROGRAM_SECS,
-    MAX_STEM_GAIN_DB, MAX_STEMS, MIN_PROGRAM_SECS, MIN_STEM_GAIN_DB, MasterLimiterSpec, PcmAudio,
-    SUPPORTED_FPS, StemSource, StemSpec, run_daw_mixdown_bridge, validate_safe_name,
+    MAX_STEM_GAIN_DB, MAX_STEMS, MAX_TOTAL_STEM_FRAMES, MIN_PROGRAM_SECS, MIN_STEM_GAIN_DB,
+    MasterLimiterSpec, PcmAudio, SUPPORTED_FPS, StemSource, StemSpec, run_daw_mixdown_bridge,
+    validate_safe_name,
 };
 use crate::daw_workspace::{DAW_SAMPLE_RATE, DawWorkspace};
 
@@ -82,123 +83,230 @@ fn song_err(what: &str, e: impl std::fmt::Display) -> DawMixdownError {
     DawMixdownError::DawSession(format!("{what}: {e}"))
 }
 
-/// Builds the mixdown spec for the song currently open in `workspace`.
+/// Builds the mixdown spec for the song currently open in this workspace.
 pub fn live_mixdown_spec(
     workspace: &DawWorkspace,
     options: &LiveMixdownOptions,
 ) -> Result<LiveMixdown, DawMixdownError> {
-    validate_safe_name("mixdown name", &options.name)?;
-    let project = workspace.project();
-    let stem_count = project.strips().count() + project.aux_buses().len();
-    if project.strips().next().is_none() {
-        return Err(invalid("the open DAW song has no tracks to mix down"));
-    }
-    if stem_count > MAX_STEMS {
-        return Err(invalid(format!(
-            "the open DAW song has {stem_count} tracks and buses; the mixdown bridge takes at most {MAX_STEMS}"
-        )));
-    }
-    let program_frames = program_frames(project, options.fps)?;
+    MixdownPlan::capture(workspace, options)?.render(workspace.project(), |_, _| Ok(()))
+}
 
-    // Work on copies: neutral strips expose the audio ahead of the mapped controls.
-    let bytes = project
-        .save()
-        .map_err(|e| song_err("copy the open song", e))?;
-    let mut dry = load_copy(&bytes)?;
-    let strips: Vec<(String, Strip)> = project
-        .strips()
-        .map(|(name, strip)| (name.to_string(), strip.clone()))
-        .collect();
-    let mut controls = Vec::with_capacity(stem_count);
-    for (name, strip) in &strips {
-        let gain_db = if strip.send.is_empty() {
-            constant_gain(&strip.gain).and_then(bridge_gain_db)
-        } else {
-            // The echo tap is pre-fader, so one gain cannot stand for both paths.
-            None
-        };
-        let mut neutral = strip.clone();
-        neutral.pan = 0.0;
-        neutral.mute = false;
-        if gain_db.is_some() {
-            neutral.gain.clear();
-        }
-        dry.set_strip(name, neutral)
-            .map_err(|e| song_err(&format!("track {name:?}"), e))?;
-        controls.push((name.clone(), strip.pan, gain_db.unwrap_or(0.0), strip.mute));
-    }
-    let render = render(workspace, &dry)?;
-    refuse_silent_master(&render)?;
-    let mut audio = render.tracks;
+/// Capture only the trusted catalog bindings actually used by this song.
+/// Loaded CLAP objects never cross threads. As for a DAW bounce, the rendering
+/// thread creates, uses and drops its own instances.
+#[derive(PartialEq)]
+pub(crate) struct InsertBinding {
+    path: PathBuf,
+    identity: PluginIdentity,
+    revision: InsertRevision,
+}
 
-    if !project.aux_buses().is_empty() {
-        let mut wet = load_copy(&bytes)?;
-        for bus in project.aux_buses() {
-            let gain_db = bridge_gain_db(bus.gain);
-            let mut neutral = bus.clone();
-            neutral.mute = false;
-            if gain_db.is_some() {
-                neutral.gain = 1.0;
-            }
-            wet.set_aux_bus(&bus.name, neutral)
-                .map_err(|e| song_err(&format!("aux bus {:?}", bus.name), e))?;
-            controls.push((bus.name.clone(), 0.0, gain_db.unwrap_or(0.0), bus.mute));
-        }
-        audio.extend(self::render(workspace, &wet)?.buses);
-    }
+/// Recheck the file selected at submission before loading it on the worker.
+/// This detects stale queued input. It cannot lock out an external writer.
+#[derive(PartialEq)]
+struct InsertRevision {
+    len: u64,
+    modified: std::time::SystemTime,
+    #[cfg(unix)]
+    identity: (u64, u64, i64, i64),
+    #[cfg(not(unix))]
+    created: Option<std::time::SystemTime>,
+}
 
-    if audio.len() != controls.len()
-        || audio
-            .iter()
-            .zip(&controls)
-            .any(|((rendered, _), (name, ..))| rendered != name)
-    {
-        return Err(song_err("render", "stems do not match the song's tracks"));
-    }
-    if controls.iter().all(|&(_, _, _, mute)| mute) {
-        return Err(invalid("every track in the open DAW song is muted"));
-    }
+fn insert_revision(path: &Path) -> Result<InsertRevision, DawMixdownError> {
+    #[cfg(unix)]
+    use std::os::unix::fs::MetadataExt;
+    let failed = |e| song_err(&format!("inspect CLAP plugin {}", path.display()), e);
+    let meta = path.metadata().map_err(failed)?;
+    Ok(InsertRevision {
+        len: meta.len(),
+        modified: meta.modified().map_err(failed)?,
+        #[cfg(unix)]
+        identity: (meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec()),
+        #[cfg(not(unix))]
+        created: meta.created().ok(),
+    })
+}
 
-    let mut used = BTreeSet::new();
-    let mut sources = Vec::with_capacity(stem_count);
-    let mut stems = Vec::with_capacity(stem_count);
-    for ((source, pan, gain_db, mute), (_, samples)) in controls.into_iter().zip(audio) {
-        let frames: Arc<[[f32; 2]]> = samples.iter().map(|f| f.map(|v| v as f32)).collect();
-        stems.push(StemSpec {
-            name: stem_name(&source, &mut used),
-            source: StemSource::Pcm(PcmAudio {
-                sample_rate: DAW_SAMPLE_RATE,
-                frames,
-            }),
-            start_frame: 0,
-            duration_frames: program_frames,
-            pan,
-            gain_db,
-            fade_in_frames: 0,
-            fade_out_frames: 0,
-            eq_bands: Vec::new(),
-            compressor: None,
-            aux_send_gain: 0.0,
-            mute,
+/// The catalog entries and files used by this song, in insert order. Checking
+/// them again before publication needs no new CLAP instances or audio buffers.
+pub(crate) fn capture_inserts(
+    workspace: &DawWorkspace,
+) -> Result<Vec<InsertBinding>, DawMixdownError> {
+    let mut inserts = Vec::new();
+    for (track, id) in workspace.project().inserts() {
+        let entry = workspace.catalog().get(id).ok_or_else(|| {
+            song_err(
+                &format!("track {track:?}"),
+                format!("CLAP plugin {id:?} has not been discovered"),
+            )
+        })?;
+        let path = std::path::absolute(&entry.path)
+            .map_err(|e| song_err(&format!("locate CLAP plugin {id:?}"), e))?;
+        inserts.push(InsertBinding {
+            revision: insert_revision(&path)?,
+            path,
+            identity: entry.identity.clone(),
         });
-        sources.push(source);
+    }
+    Ok(inserts)
+}
+
+/// Bounded value settings carried alongside a shared immutable song.
+pub(crate) struct MixdownPlan {
+    spec: DawMixdownSpec,
+    inserts: Vec<InsertBinding>,
+}
+
+impl MixdownPlan {
+    pub(crate) fn capture(
+        workspace: &DawWorkspace,
+        options: &LiveMixdownOptions,
+    ) -> Result<Self, DawMixdownError> {
+        validate_safe_name("mixdown name", &options.name)?;
+        let project = workspace.project();
+        let stem_count = project.strips().count() + project.aux_buses().len();
+        if project.strips().next().is_none() {
+            return Err(invalid("the open DAW song has no tracks to mix down"));
+        }
+        if stem_count > MAX_STEMS {
+            return Err(invalid(format!(
+                "the open DAW song has {stem_count} tracks and buses; the mixdown bridge takes at most {MAX_STEMS}"
+            )));
+        }
+        let spec = DawMixdownSpec {
+            name: options.name.clone(),
+            sample_rate: DAW_SAMPLE_RATE,
+            fps: options.fps,
+            program_frames: program_frames(project, options.fps)?,
+            bpm: workspace.bpm(),
+            aux_delay_ms: 0.0,
+            aux_feedback: 0.0,
+            target_lufs: options.target_lufs,
+            max_true_peak_dbtp: options.max_true_peak_dbtp,
+            master_limiter: options.master_limiter,
+            stems: Vec::new(),
+        };
+        let samples_per_frame = spec.validate_program_settings()?;
+        // Include padding to the next whole video frame. Enforce the existing
+        // delivery budget before allocating even the first floating-point stem.
+        let samples = spec.program_frames * samples_per_frame * stem_count as u64;
+        if samples > MAX_TOTAL_STEM_FRAMES {
+            return Err(invalid(format!(
+                "total stem sample frames {samples} exceeds cap {MAX_TOTAL_STEM_FRAMES}"
+            )));
+        }
+        if workspace.master_mute() || workspace.master_gain() == 0.0 {
+            return Err(invalid(
+                "the open DAW song's master is muted or at zero gain",
+            ));
+        }
+        if project.strips().all(|(_, strip)| strip.mute)
+            && project.aux_buses().iter().all(|bus| bus.mute)
+        {
+            return Err(invalid("every track in the open DAW song is muted"));
+        }
+        Ok(Self {
+            spec,
+            inserts: capture_inserts(workspace)?,
+        })
     }
 
-    let spec = DawMixdownSpec {
-        name: options.name.clone(),
-        sample_rate: DAW_SAMPLE_RATE,
-        fps: options.fps,
-        program_frames,
-        bpm: workspace.bpm(),
-        aux_delay_ms: 0.0,
-        aux_feedback: 0.0,
-        target_lufs: options.target_lufs,
-        max_true_peak_dbtp: options.max_true_peak_dbtp,
-        master_limiter: options.master_limiter,
-        stems,
-    };
-    spec.validate()?;
-    Ok(LiveMixdown { spec, sources })
+    pub(crate) fn render(
+        self,
+        project: &Project,
+        mut progress: impl FnMut(f32, &'static str) -> Result<(), String>,
+    ) -> Result<LiveMixdown, DawMixdownError> {
+        let Self { mut spec, inserts } = self;
+        let mut plugins = Vec::with_capacity(inserts.len());
+        for binding in inserts {
+            progress(0.02, "loading DAW inserts").map_err(DawMixdownError::DawSession)?;
+            let id = &binding.identity.id;
+            if insert_revision(&binding.path)? != binding.revision {
+                return Err(song_err(
+                    "render",
+                    format!("CLAP plugin {id:?} changed while queued"),
+                ));
+            }
+            let plugin = ClapPluginInstance::load(&binding.path)
+                .map_err(|e| song_err(&format!("load CLAP plugin {id:?}"), e))?;
+            if plugin.identity() != &binding.identity {
+                return Err(song_err(
+                    "render",
+                    format!("discovered CLAP plugin {id:?} changed"),
+                ));
+            }
+            plugins.push(plugin);
+        }
+
+        let stem_count = project.strips().count() + project.aux_buses().len();
+        let mut controls = Vec::with_capacity(stem_count);
+        for (name, strip) in project.strips() {
+            let gain_db = if strip.send.is_empty() {
+                constant_gain(&strip.gain).and_then(bridge_gain_db)
+            } else {
+                // A single fader cannot represent the direct and pre-fader echo paths.
+                None
+            };
+            controls.push((name, strip.pan, gain_db, strip.mute));
+        }
+        for bus in project.aux_buses() {
+            controls.push((bus.name.as_str(), 0., bridge_gain_db(bus.gain), bus.mute));
+        }
+        let external_gain: Vec<_> = controls.iter().map(|(_, _, g, _)| g.is_some()).collect();
+        let audio = project
+            .render_mixdown_stems(
+                plugins,
+                &external_gain,
+                |done, total| {
+                    progress(
+                        0.04 + 0.32 * done as f32 / total as f32,
+                        "rendering DAW tracks and aux returns",
+                    )
+                },
+                |name, samples| {
+                    let frames: Arc<[[f32; 2]]> =
+                        samples.into_iter().map(|f| f.map(|v| v as f32)).collect();
+                    (name.to_owned(), frames)
+                },
+            )
+            .map_err(|e| song_err("render the open song", e))?;
+        if audio.len() != controls.len()
+            || audio
+                .iter()
+                .zip(&controls)
+                .any(|((name, _), (source, ..))| name != *source)
+        {
+            return Err(song_err("render", "stems do not match the song's tracks"));
+        }
+
+        let mut used = BTreeSet::new();
+        let mut sources = Vec::with_capacity(stem_count);
+        spec.stems.reserve(stem_count);
+        for ((source, pan, gain_db, mute), (_, frames)) in controls.into_iter().zip(audio) {
+            spec.stems.push(StemSpec {
+                name: stem_name(source, &mut used),
+                source: StemSource::Pcm(PcmAudio {
+                    sample_rate: DAW_SAMPLE_RATE,
+                    frames,
+                }),
+                start_frame: 0,
+                duration_frames: spec.program_frames,
+                pan,
+                gain_db: gain_db.unwrap_or(0.),
+                fade_in_frames: 0,
+                fade_out_frames: 0,
+                eq_bands: Vec::new(),
+                compressor: None,
+                aux_send_gain: 0.0,
+                mute,
+            });
+            sources.push(source.to_owned());
+        }
+        progress(0.38, "checking DAW delivery settings").map_err(DawMixdownError::DawSession)?;
+        spec.validate()?;
+        Ok(LiveMixdown { spec, sources })
+    }
 }
 
 /// Mixes the open song down through [`run_daw_mixdown_bridge`].
@@ -234,52 +342,6 @@ fn program_frames(project: &Project, fps: u32) -> Result<u64, DawMixdownError> {
         )));
     }
     Ok(samples.div_ceil(rate / u64::from(fps)))
-}
-
-fn load_copy(bytes: &[u8]) -> Result<Project, DawMixdownError> {
-    Project::load(bytes).map_err(|e| song_err("copy the open song", e))
-}
-
-/// Renders `project` with fresh instances of the workspace's CLAP plugins.
-fn render(workspace: &DawWorkspace, project: &Project) -> Result<StemRender, DawMixdownError> {
-    let mut plugins = Vec::new();
-    for (track, id) in project.inserts() {
-        let entry = workspace.catalog().get(id).ok_or_else(|| {
-            song_err(
-                &format!("track {track:?}"),
-                format!("CLAP plugin {id:?} has not been discovered"),
-            )
-        })?;
-        plugins.push(
-            ClapPluginInstance::load(&entry.path)
-                .map_err(|e| song_err(&format!("load CLAP plugin {id:?}"), e))?,
-        );
-    }
-    project
-        .render_bus_stems(plugins)
-        .map_err(|e| song_err("render the open song", e))
-}
-
-/// The project does not expose its master strip, but a muted or zeroed master
-/// is the only way audible stems render to digital silence.
-fn refuse_silent_master(render: &StemRender) -> Result<(), DawMixdownError> {
-    if render.master.iter().flatten().any(|&v| v != 0.0) {
-        return Ok(());
-    }
-    let audible = (0..render.master.len()).any(|i| {
-        let mut sum = [0.0_f64; 2];
-        for (_, stem) in render.tracks.iter().chain(&render.buses) {
-            sum[0] += stem[i][0];
-            sum[1] += stem[i][1];
-        }
-        sum != [0.0; 2]
-    });
-    if audible {
-        return Err(invalid(
-            "the open DAW song's master is muted or at zero gain",
-        ));
-    }
-    Ok(())
 }
 
 /// The lane's single value, or `None` when the gain moves over time.

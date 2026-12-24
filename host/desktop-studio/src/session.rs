@@ -492,8 +492,12 @@ impl StudioSessionData {
 pub const SESSION_HEADER: &str = "BSSESSION 1";
 
 /// Legacy settings, verified artwork, or a project with editable model history.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug)]
 pub struct StudioSessionData {
+    /// A bare BSSESSION 1 header can represent either an explicit empty
+    /// project or just settings. Remember the caller's intent across clones.
+    /// The header on disk stays byte-compatible with legacy settings.
+    pub(crate) project_origin: bool,
     pub active_studio_idx: usize,
     pub biome: LevelBiome,
     pub sun_angle_idx: usize,
@@ -516,6 +520,60 @@ pub struct StudioSessionData {
     /// Studio documents saved inside the project file, keyed by a stable name
     /// such as `daw` or `dcc_stage`. Unknown entries are preserved on resave.
     pub(crate) studio_docs: BTreeMap<String, String>,
+}
+
+// Equality compares captured values, including noncanonical in-memory edits.
+// Whether the caller intends to install a new project is an instruction for
+// apply_session, not a saved value. A named v1 file must still round-trip
+// through capture_session. Destructure exhaustively so new fields are reviewed.
+impl PartialEq for StudioSessionData {
+    fn eq(&self, other: &Self) -> bool {
+        fn content(data: &StudioSessionData) -> impl PartialEq + '_ {
+            let StudioSessionData {
+                project_origin: _,
+                active_studio_idx,
+                biome,
+                sun_angle_idx,
+                cad_solid_idx,
+                cad_fillet_r_m,
+                geo_preset_idx,
+                geo_elev_scale,
+                audio_bpm,
+                audio_stereo,
+                audio_steps,
+                audio_muted,
+                audio_gain,
+                audio_fx,
+                media_playhead_sec,
+                nodegraph_blend,
+                nodegraph_solid,
+                material,
+                model,
+                graph_draft,
+                studio_docs,
+            } = data;
+            (
+                (active_studio_idx, biome, sun_angle_idx),
+                (
+                    cad_solid_idx,
+                    cad_fillet_r_m,
+                    geo_preset_idx,
+                    geo_elev_scale,
+                ),
+                (
+                    audio_bpm,
+                    audio_stereo,
+                    audio_steps,
+                    audio_muted,
+                    audio_gain,
+                    audio_fx,
+                ),
+                (media_playhead_sec, nodegraph_blend, nodegraph_solid),
+                (material, model, graph_draft, studio_docs),
+            )
+        }
+        content(self) == content(other)
+    }
 }
 
 /// `StudioSessionData::studio_docs` key of the imported OBJ or GLB mesh.
@@ -770,6 +828,7 @@ impl StudioSessionData {
             return Err("nested studio documents".into());
         }
         let mut data = Self::from_text_in(core, library_dir)?;
+        data.project_origin = true;
         for (name, doc) in docs {
             data.set_studio_doc(&name, doc)?;
         }
@@ -894,7 +953,9 @@ impl StudioSessionData {
             }
             return Ok(data);
         }
-        Self::parse_project(text, library_dir)
+        let mut data = Self::parse_project(text, library_dir)?;
+        data.project_origin = !data.is_settings_only();
+        Ok(data)
     }
 
     fn parse_project(text: &str, library_dir: &Path) -> Result<Self, String> {
@@ -972,6 +1033,7 @@ impl StudioSessionData {
         }
 
         let mut data = Self {
+            project_origin: true,
             active_studio_idx: 0,
             biome: LevelBiome::Alpine,
             sun_angle_idx: 0,

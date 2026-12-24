@@ -24,23 +24,24 @@
 //! solve replaces the running one, and a solve whose beam was edited meanwhile is
 //! discarded. Loading or closing a project cancels all of them.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use adaptive_geom::{ClusterDag, SourceMesh};
-use asset_db::AssetDb;
+use asset_db::{AssetDb, AssetId, AssetRecord, ProvenanceRecord};
 use foundation::json::{JsonValue, parse_json, to_json_canonical};
 use live_link::{LiveDocument, import_glb_mesh_bytes};
 
-use crate::DesktopStudioApp;
 use crate::bridge_jobs::{BridgeJob, BridgeJobContext, BridgeJobError};
 use crate::capability_pipeline::{self, FemPipelineResult};
+use crate::jobs_panel::PublicationOutcome;
 use crate::modes_ui::resolve_scratch_file;
 use crate::studio_shell::StudioMode;
 use crate::studio_shell::interactive::SimStudioState;
+use crate::{DesktopStudioApp, SessionIdentity, VisBufferSceneSource};
 
 /// Largest GLB file Studio imports, the same as for a glTF `.bin` sidecar. OBJ
 /// files have their own limit in [`SourceMesh::from_obj_path`].
@@ -72,8 +73,91 @@ struct ImportedMesh {
     status: String,
 }
 
+/// Keep the dispatching session alive without retaining the app. The status
+/// line is shared with other actions. A load may replace our pending notice
+/// once, but a second load must not revive an even older cancellation.
+#[derive(Debug)]
+struct ActionOwner {
+    session: SessionIdentity,
+    notice: RefCell<Option<String>>,
+    retired: Cell<bool>,
+}
+
+impl ActionOwner {
+    fn new(app: &DesktopStudioApp) -> Self {
+        Self {
+            session: app.session_identity.clone(),
+            notice: RefCell::new(Some(app.mode_status.clone())),
+            retired: Cell::new(false),
+        }
+    }
+
+    fn retire(&self, notice: &str) {
+        let already_retired = self.retired.replace(true);
+        self.notice
+            .replace((!already_retired).then(|| notice.to_owned()));
+    }
+
+    fn owns_status(&self, app: &DesktopStudioApp) -> bool {
+        self.notice.borrow().as_ref() == Some(&app.mode_status)
+    }
+
+    fn current(&self, app: &DesktopStudioApp) -> bool {
+        !self.retired.get() && self.session == app.session_identity
+    }
+}
+
+/// Only record the assets the action may replace. Reusing an old version
+/// number, or changing just an edge, is still a different incumbent.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct AssetState {
+    record: AssetRecord,
+    dependencies: Vec<AssetId>,
+    provenance: Option<ProvenanceRecord>,
+}
+
+pub(crate) fn asset_state(db: &AssetDb, uri: &str) -> Option<AssetState> {
+    let record = db.get_by_uri(uri)?;
+    Some(AssetState {
+        record: record.clone(),
+        dependencies: db.dependencies(record.id),
+        provenance: db.provenance(record.id).cloned(),
+    })
+}
+
+#[derive(Debug, PartialEq)]
+struct MeshSelection {
+    source: VisBufferSceneSource,
+    revision: Option<u64>,
+    hero: bool,
+    model: bool,
+    instanced: bool,
+    entity: Option<u64>,
+    bounds: Option<([f32; 3], f32)>,
+    triangles: Option<usize>,
+}
+
+impl MeshSelection {
+    fn capture(app: &DesktopStudioApp) -> Self {
+        Self {
+            source: app.vis_scene_source,
+            revision: app.imported_mesh.as_ref().map(|m| m.revision),
+            hero: app.hero_mesh_active,
+            model: app.model_visible,
+            instanced: app.active_instanced_scene.is_some(),
+            entity: app.selected_entity_id,
+            bounds: app.imported_focus,
+            triangles: app.imported_dag.as_ref().map(|dag| dag.source_tri_count),
+        }
+    }
+}
+
 #[derive(Debug)]
 struct ActiveImport {
+    owner: ActionOwner,
+    selection: Option<MeshSelection>,
+    path: PathBuf,
+    source: FileRevision,
     file_name: String,
     job: BridgeJob<ImportedMesh, String>,
 }
@@ -110,20 +194,205 @@ impl BackgroundAction {
 /// cancelled, which ends the work.
 pub(crate) type Step<'a> = &'a dyn Fn(f32, &str) -> Result<(), String>;
 
-/// Publishes a finished action on the main thread and returns the status text.
-type Publish = Box<dyn FnOnce(&mut DesktopStudioApp) -> Result<String, String> + Send>;
+/// The pool knows whether computation succeeded. Only the owner can tell
+/// whether the result still belongs to this project at publication time.
+pub(crate) enum Publication {
+    Published(String),
+    Discarded(String),
+}
+
+type Publish = Box<dyn FnOnce(&mut DesktopStudioApp) -> Result<Publication, String> + Send>;
 
 #[derive(Debug)]
 struct ActiveAction {
+    owner: ActionOwner,
     action: BackgroundAction,
     job: BridgeJob<Publish, String>,
+}
+
+/// Changes to the contents, including the worker's own files, are expected.
+#[derive(Debug)]
+struct DirectoryIdentity {
+    metadata: fs::Metadata,
+    // Keep the inode from being recycled on unlink where permissions allow
+    // opening the directory. A writable folder need not be readable.
+    #[cfg(unix)]
+    _pin: Option<fs::ReadDir>,
+}
+
+impl DirectoryIdentity {
+    fn new(_path: &Path, metadata: fs::Metadata) -> Self {
+        Self {
+            metadata,
+            #[cfg(unix)]
+            _pin: fs::read_dir(_path).ok(),
+        }
+    }
+
+    fn matches(&self, current: &fs::Metadata) -> bool {
+        let old = &self.metadata;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            old.dev() == current.dev()
+                && old.ino() == current.ino()
+                && old.created().ok() == current.created().ok()
+        }
+        #[cfg(not(unix))]
+        {
+            old.created()
+                .is_ok_and(|time| current.created().ok() == Some(time))
+        }
+    }
+}
+
+fn linked_folder(metadata: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        metadata.file_attributes() & 0x400 != 0 // FILE_ATTRIBUTE_REPARSE_POINT
+    }
+    #[cfg(not(windows))]
+    {
+        metadata.is_symlink()
+    }
+}
+
+/// Observe the selected directory itself, including an explicitly absent
+/// package destination. Per-file stamps alone cannot identify an empty folder.
+#[derive(Debug)]
+pub(crate) struct FolderRevision {
+    path: PathBuf,
+    identity: Option<DirectoryIdentity>,
+}
+
+impl FolderRevision {
+    fn inspect(path: &Path) -> Result<Option<fs::Metadata>, String> {
+        match fs::metadata(path) {
+            Ok(meta) if meta.is_dir() => Ok(Some(meta)),
+            Ok(_) => Err(format!("output folder changed: {}", path.display())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(format!("inspect output folder {}: {e}", path.display())),
+        }
+    }
+
+    pub(crate) fn capture(path: &Path) -> Result<Self, String> {
+        Ok(Self {
+            path: path.to_owned(),
+            identity: Self::inspect(path)?.map(|m| DirectoryIdentity::new(path, m)),
+        })
+    }
+
+    pub(crate) fn exists(&self) -> bool {
+        self.identity.is_some()
+    }
+
+    pub(crate) fn check(&self) -> Result<(), String> {
+        match (&self.identity, Self::inspect(&self.path)?) {
+            (None, None) => Ok(()),
+            (Some(old), Some(now)) if old.matches(&now) => Ok(()),
+            _ => Err(format!("output folder changed: {}", self.path.display())),
+        }
+    }
+}
+
+/// Bind the nearest existing parent when the user starts the export. Only
+/// missing descendants approved at dispatch may be created on the worker.
+/// These checks cover changes between dispatch, staging and publication.
+/// A concurrent writer can still race an individual check and filesystem call.
+#[derive(Debug)]
+pub(crate) struct StagingPlan {
+    path: PathBuf,
+    anchor: FolderRevision,
+}
+
+impl StagingPlan {
+    pub(crate) fn beside(
+        target: &Path,
+        purpose: &str,
+        create_missing_parents: bool,
+    ) -> Result<Self, String> {
+        Self::new(
+            StagingDir::path_beside(target, purpose),
+            create_missing_parents,
+        )
+    }
+
+    fn new(path: PathBuf, create_missing_parents: bool) -> Result<Self, String> {
+        let path = std::path::absolute(path).map_err(|e| format!("staging path: {e}"))?;
+        for parent in path.ancestors().skip(1) {
+            let anchor = FolderRevision::capture(parent)?;
+            if anchor.exists() {
+                return Ok(Self { path, anchor });
+            }
+            if !create_missing_parents {
+                return Err(format!(
+                    "Parent folder does not exist: {}",
+                    parent.display()
+                ));
+            }
+        }
+        Err(format!("missing staging parent for {}", path.display()))
+    }
+
+    pub(crate) fn create(&self) -> Result<StagingDir, String> {
+        self.anchor.check()?;
+        let parent = self.path.parent().ok_or("missing staging parent")?;
+        let suffix = parent
+            .strip_prefix(&self.anchor.path)
+            .map_err(|e| e.to_string())?;
+        let mut current = self.anchor.path.clone();
+        for part in suffix {
+            current.push(part);
+            // Another export may have created a shared parent. Never follow
+            // a link introduced in a previously absent path component.
+            if let Err(e) = fs::create_dir(&current)
+                && e.kind() != std::io::ErrorKind::AlreadyExists
+            {
+                return Err(format!(
+                    "create output directory {}: {e}",
+                    current.display()
+                ));
+            }
+            if !current
+                .symlink_metadata()
+                .is_ok_and(|m| m.is_dir() && !linked_folder(&m))
+            {
+                return Err(format!("output folder changed: {}", current.display()));
+            }
+        }
+        let parent = FolderRevision::capture(parent)?;
+        if !parent.exists() {
+            return Err(format!("output folder changed: {}", parent.path.display()));
+        }
+        self.anchor.check()?;
+        fs::create_dir(&self.path)
+            .map_err(|e| format!("create staging folder {}: {e}", self.path.display()))?;
+        let identity = self
+            .path
+            .symlink_metadata()
+            .map_err(|e| format!("inspect staging folder {}: {e}", self.path.display()))?;
+        if !identity.is_dir() || linked_folder(&identity) {
+            return Err(format!(
+                "staging folder {} was replaced",
+                self.path.display()
+            ));
+        }
+        Ok(StagingDir {
+            path: self.path.clone(),
+            parent,
+            identity: DirectoryIdentity::new(&self.path, identity),
+            keep: Cell::new(false),
+        })
+    }
 }
 
 /// A private folder for files that are not finished. Removed on drop.
 #[derive(Debug)]
 pub(crate) struct StagingDir {
     path: PathBuf,
-    identity: fs::Metadata,
+    parent: FolderRevision,
+    identity: DirectoryIdentity,
     keep: Cell<bool>,
 }
 
@@ -152,22 +421,10 @@ impl StagingDir {
         }
     }
 
-    /// Creates the folder `path` and any missing parents.
+    /// Immediate staging for synchronous callers. Queued exports capture a
+    /// StagingPlan at dispatch, before the filesystem can change under them.
     pub(crate) fn create(path: PathBuf) -> Result<Self, String> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| format!("create output directory {}: {e}", parent.display()))?;
-        }
-        std::fs::create_dir(&path)
-            .map_err(|e| format!("create staging folder {}: {e}", path.display()))?;
-        let identity = path
-            .symlink_metadata()
-            .map_err(|e| format!("inspect staging folder {}: {e}", path.display()))?;
-        Ok(Self {
-            path,
-            identity,
-            keep: Cell::new(false),
-        })
+        StagingPlan::new(path, true)?.create()
     }
 
     pub(crate) fn file(&self, name: &str) -> PathBuf {
@@ -190,30 +447,26 @@ impl StagingDir {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
             Err(e) => return Err(failed(e)),
         };
-        #[cfg(unix)]
-        let ours = {
-            use std::os::unix::fs::MetadataExt;
-            self.identity.dev() == current.dev() && self.identity.ino() == current.ino()
-        };
-        #[cfg(not(unix))]
-        let ours = self
-            .identity
-            .created()
-            .is_ok_and(|time| current.created().ok() == Some(time));
-        #[cfg(windows)]
-        {
-            use std::os::windows::fs::MetadataExt;
-            if current.file_attributes() & 0x400 != 0 {
-                return Err(format!(
-                    "staging folder {} became a reparse point",
-                    path.display()
-                ));
-            }
-        }
-        if !ours || !current.is_dir() || current.is_symlink() {
+        self.parent.check()?;
+        self.check_identity(&current)?;
+        fs::remove_dir_all(path).map_err(failed)
+    }
+
+    pub(crate) fn check_owner(&self) -> Result<(), String> {
+        self.parent.check()?;
+        let current = self
+            .path
+            .symlink_metadata()
+            .map_err(|e| format!("inspect staging folder {}: {e}", self.path.display()))?;
+        self.check_identity(&current)
+    }
+
+    fn check_identity(&self, current: &fs::Metadata) -> Result<(), String> {
+        let path = &self.path;
+        if !current.is_dir() || linked_folder(current) || !self.identity.matches(current) {
             return Err(format!("staging folder {} was replaced", path.display()));
         }
-        fs::remove_dir_all(path).map_err(failed)
+        Ok(())
     }
 }
 
@@ -245,6 +498,14 @@ impl Drop for State {
 }
 
 impl State {
+    /// Once the owner installs another scene, even switching back to one
+    /// with identical bounds must not revive an earlier import request.
+    pub(crate) fn scene_replaced(&mut self) {
+        if let Some(import) = &mut self.import {
+            import.selection = None;
+        }
+    }
+
     /// The state for a project that replaces this one: settings, but no work.
     pub(crate) fn for_next_project(&self) -> Self {
         Self {
@@ -255,29 +516,80 @@ impl State {
         }
     }
 
-    /// Stops the running import and every other action, because the project they
-    /// belong to is being replaced. The frame loop reports them as cancelled.
-    pub(crate) fn cancel_import(&self) {
+    /// Release the old project's queued snapshots immediately, even when all
+    /// workers are busy. The frame loop still owns the cancellation notices.
+    pub(crate) fn retire_session(
+        &self,
+        notice: &str,
+        pool: &crate::background_jobs::BackgroundComputePool,
+    ) {
         if let Some(import) = &self.import {
-            import.job.cancel();
+            import.owner.retire(notice);
+            import.job.cancel_in_pool(pool);
         }
         for active in &self.actions {
-            active.job.cancel();
+            active.owner.retire(notice);
+            active.job.cancel_in_pool(pool);
         }
     }
 }
 
+/// A cheap dispatch and publication check. Follow user-selected import paths
+/// but never follow an output leaf that was replaced by a symlink.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct FileRevision {
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+    permissions: fs::Permissions,
+    #[cfg(unix)]
+    identity: (u64, u64, i64, i64),
+    #[cfg(not(unix))]
+    created: Option<std::time::SystemTime>,
+}
+
+impl FileRevision {
+    fn capture(meta: &fs::Metadata) -> Self {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+        Self {
+            len: meta.len(),
+            modified: meta.modified().ok(),
+            permissions: meta.permissions(),
+            #[cfg(unix)]
+            identity: (meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec()),
+            #[cfg(not(unix))]
+            created: meta.created().ok(),
+        }
+    }
+
+    fn unchanged(&self, path: &Path) -> bool {
+        fs::metadata(path).is_ok_and(|meta| meta.is_file() && *self == Self::capture(&meta))
+    }
+}
+
+pub(crate) fn output_revision(path: &Path) -> Result<Option<FileRevision>, String> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_file() => Ok(Some(FileRevision::capture(&meta))),
+        Ok(_) => Err(format!(
+            "output changed or is not a file: {}",
+            path.display()
+        )),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("inspect output {}: {e}", path.display())),
+    }
+}
+
 /// Refuses a file that cannot be imported, without reading it.
-fn check_mesh_file(format: MeshFormat, path: &Path) -> Result<(), String> {
+fn check_mesh_file(format: MeshFormat, path: &Path) -> Result<FileRevision, String> {
     let meta =
         std::fs::metadata(path).map_err(|e| format!("cannot open {}: {e}", path.display()))?;
     if !meta.is_file() {
         return Err(format!("{} is not a file", path.display()));
     }
-    match format {
-        MeshFormat::Obj => Ok(()),
-        MeshFormat::Glb => check_glb_size(path, meta.len(), MAX_GLB_BYTES),
+    if format == MeshFormat::Glb {
+        check_glb_size(path, meta.len(), MAX_GLB_BYTES)?;
     }
+    Ok(FileRevision::capture(&meta))
 }
 
 fn check_glb_size(path: &Path, bytes: u64, max_bytes: u64) -> Result<(), String> {
@@ -291,30 +603,73 @@ fn check_glb_size(path: &Path, bytes: u64, max_bytes: u64) -> Result<(), String>
     Ok(())
 }
 
-/// Reads a GLB of at most `max_bytes`, even if the file grows meanwhile.
-fn read_glb(
+/// Read exactly the observed length. Only one extra byte is ever probed,
+/// even when a writer appends faster than our reader can consume the file.
+fn read_mesh_bytes(
+    path: &Path,
+    format: MeshFormat,
+    max_bytes: u64,
+    is_cancelled: impl Fn() -> bool,
+) -> Result<Vec<u8>, String> {
+    let label = match format {
+        MeshFormat::Glb => "GLB",
+        MeshFormat::Obj => "OBJ",
+    };
+    let failed = |e: std::io::Error| format!("failed to read {label} {}: {e}", path.display());
+    let source = check_mesh_file(format, path)?;
+    let check_size = |len| match format {
+        MeshFormat::Glb => check_glb_size(path, len, max_bytes),
+        MeshFormat::Obj if len > max_bytes => Err(format!(
+            "OBJ file {} ({len} bytes) exceeds 64 MiB limit",
+            path.display()
+        )),
+        MeshFormat::Obj => Ok(()),
+    };
+    check_size(source.len)?;
+    let mut file = File::open(path).map_err(failed)?;
+    let changed = || format!("{label} source changed while reading {}", path.display());
+    if source != FileRevision::capture(&file.metadata().map_err(failed)?) {
+        return Err(changed());
+    }
+    let mut bytes = Vec::new();
+    bytes
+        .try_reserve_exact(source.len as usize)
+        .map_err(|e| format!("read {label}: {e}"))?;
+    bytes.resize(source.len as usize, 0);
+    for chunk in bytes.chunks_mut(READ_CHUNK_BYTES as usize) {
+        if is_cancelled() {
+            return Err("cancelled".into());
+        }
+        file.read_exact(chunk).map_err(failed)?;
+    }
+    if is_cancelled() {
+        return Err("cancelled".into());
+    }
+    let grew = file.read(&mut [0u8; 1]).map_err(failed)? != 0;
+    let after = FileRevision::capture(&file.metadata().map_err(failed)?);
+    if grew {
+        check_size(after.len.max(source.len + 1))?;
+    }
+    if grew || source != after || !source.unchanged(path) {
+        return Err(changed());
+    }
+    Ok(bytes)
+}
+
+pub(crate) fn read_glb(
     path: &Path,
     max_bytes: u64,
     is_cancelled: impl Fn() -> bool,
 ) -> Result<Vec<u8>, String> {
-    let failed = |e: std::io::Error| format!("failed to read GLB {}: {e}", path.display());
-    let mut file = File::open(path).map_err(failed)?;
-    let expected = file.metadata().map_err(failed)?.len();
-    check_glb_size(path, expected, max_bytes)?;
-    let mut bytes = Vec::with_capacity(expected as usize);
-    loop {
-        if is_cancelled() {
-            return Err("cancelled".into());
-        }
-        let read = (&mut file)
-            .take(READ_CHUNK_BYTES)
-            .read_to_end(&mut bytes)
-            .map_err(failed)?;
-        check_glb_size(path, bytes.len() as u64, max_bytes)?;
-        if read == 0 {
-            return Ok(bytes);
-        }
-    }
+    read_mesh_bytes(path, MeshFormat::Glb, max_bytes, is_cancelled)
+}
+
+pub(crate) fn read_obj(path: &Path, is_cancelled: impl Fn() -> bool) -> Result<SourceMesh, String> {
+    // Same limit and parser as SourceMesh::from_obj_path.
+    let bytes = read_mesh_bytes(path, MeshFormat::Obj, 64 * 1024 * 1024, is_cancelled)?;
+    let text = std::str::from_utf8(&bytes)
+        .map_err(|e| format!("failed to read OBJ {}: invalid UTF-8: {e}", path.display()))?;
+    SourceMesh::from_obj_str(text)
 }
 
 /// The worker's part of an import. It gives the same mesh and status text as
@@ -327,7 +682,11 @@ fn read_mesh(
 ) -> Result<ImportedMesh, String> {
     ctx.set_progress(0.05, "reading the file");
     let (mesh, name, glb) = match format {
-        MeshFormat::Obj => (SourceMesh::from_obj_path(path)?, file_name.clone(), None),
+        MeshFormat::Obj => (
+            read_obj(path, || ctx.is_cancelled())?,
+            file_name.clone(),
+            None,
+        ),
         MeshFormat::Glb => {
             let bytes = read_glb(path, MAX_GLB_BYTES, || ctx.is_cancelled())?;
             ctx.set_progress(0.3, "decoding the mesh");
@@ -365,6 +724,20 @@ const BUTTON_MP4_FRAMES: usize = 30;
 
 /// The solver result of the Sim panel's beam.
 const BEAM_RESULT_URI: &str = "sim://fem/beam_solution.json";
+
+/// A newer solution of the very same inputs is still a newer result.
+fn same_solution(a: &SimStudioState, b: &SimStudioState) -> bool {
+    a.solve_count == b.solve_count
+        && a.max_deflection_mm == b.max_deflection_mm
+        && a.max_stress_mpa == b.max_stress_mpa
+        && a.safety_factor == b.safety_factor
+        && a.natural_freq_hz == b.natural_freq_hz
+        && a.solver_label == b.solver_label
+        && a.relative_stress == b.relative_stress
+        && a.profile_y == b.profile_y
+        && a.surface.as_ref().map(std::sync::Arc::as_ptr)
+            == b.surface.as_ref().map(std::sync::Arc::as_ptr)
+}
 
 /// Whether `a` and `b` describe the same beam and load.
 fn same_beam(a: &SimStudioState, b: &SimStudioState) -> bool {
@@ -508,6 +881,8 @@ impl DesktopStudioApp {
     /// setting carries over when another project is opened.
     pub fn set_background_ui_actions(&mut self, on: bool) {
         self.background_actions.background_buttons = on;
+        self.jobs_panel
+            .set_background(on, self.background_actions.background_imports);
     }
 
     #[must_use]
@@ -528,7 +903,9 @@ impl DesktopStudioApp {
             return false;
         };
         active.job.cancel_in_pool(&self.bg_pool);
-        self.mode_status = format!("Cancelling {}", action.label());
+        let notice = format!("Cancelling {}", action.label());
+        active.owner.notice.replace(Some(notice.clone()));
+        self.mode_status = notice;
         true
     }
 
@@ -546,9 +923,18 @@ impl DesktopStudioApp {
     fn start_beam_job(&mut self, check_mesh: bool) -> Result<u64, String> {
         self.workspace.switch_mode(StudioMode::Sim);
         let input = self.workspace.interactive.sim.clone();
+        let selection = self.workspace.context.selected_uri.clone();
         let live_result = |app: &Self| {
-            let db = &app.workspace.context.doc.db;
-            db.get_by_uri(BEAM_RESULT_URI).cloned()
+            let doc = &app.workspace.context.doc;
+            (
+                doc.get_part("sim_cantilever").cloned(),
+                [
+                    BEAM_RESULT_URI,
+                    "live://cad/sim_cantilever",
+                    "live://fem/sim_cantilever",
+                ]
+                .map(|uri| asset_state(&doc.db, uri)),
+            )
         };
         let previous = live_result(self);
         self.start_action(BackgroundAction::SolveFem, move |step| {
@@ -559,17 +945,29 @@ impl DesktopStudioApp {
             let status = beam_status(&sim, &result, check_mesh)?;
             Ok(Box::new(move |app: &mut Self| {
                 // Editing the beam solves it again, and that result is newer.
-                if !same_beam(&app.workspace.interactive.sim, &input)
+                let current = &app.workspace.interactive.sim;
+                if !same_beam(current, &input)
+                    || !same_solution(current, &input)
                     || live_result(app) != previous
                 {
-                    return Ok("FEM result discarded: the beam was changed meanwhile".into());
+                    let status = "FEM result discarded: the beam was changed meanwhile";
+                    // An edit from the Sim load control expects this specific
+                    // feedback. Never replace an unrelated, later notice.
+                    if current.load_kn != input.load_kn
+                        && app.mode_status == format!("load: {:.0} kN", current.load_kn)
+                    {
+                        app.mode_status = status.into();
+                    }
+                    return Ok(Publication::Discarded(status.into()));
                 }
                 let context = &mut app.workspace.context;
                 publish_beam(&mut context.doc, &solved, &result.asset_uri)?;
-                context.selected_uri = Some(result.asset_uri);
+                if context.selected_uri == selection {
+                    context.selected_uri = Some(result.asset_uri);
+                }
                 sim.solve_count = app.workspace.interactive.sim.solve_count + 1;
                 app.workspace.interactive.sim = sim;
-                Ok(status)
+                Ok(Publication::Published(status))
             }))
         })
     }
@@ -656,22 +1054,39 @@ impl DesktopStudioApp {
         let actions = &mut self.background_actions.actions;
         if let Some(at) = actions.iter().position(|active| active.action == action) {
             let previous = actions.remove(at);
-            self.jobs_panel
-                .unregister_cancel_token(previous.job.job_id());
             previous.job.cancel_in_pool(&self.bg_pool);
+            self.jobs_panel.finish_publication(
+                previous.job.job_id(),
+                PublicationOutcome::Cancelled,
+                &self.bg_pool,
+            );
         }
         // As for imports, the token also stops a job that is finished but not
         // published.
-        let token = job.cancel_token();
-        self.jobs_panel
-            .register_cancel_fn(job_id, move || token.cancel());
+        self.jobs_panel.register_publication(&job);
         let completions = self.live_runs.completions();
         job.on_finished(move || completions.push(move |app| app.finish_action(job_id)));
         self.mode_status = format!("Started {} (job #{job_id})", action.label());
+        let owner = ActionOwner::new(self);
         self.background_actions
             .actions
-            .push(ActiveAction { action, job });
+            .push(ActiveAction { owner, action, job });
         Ok(job_id)
+    }
+
+    /// A biome edit gives immediate feedback while a captured package is
+    /// running. Let that package replace its own temporary feedback, without
+    /// reclaiming the line after another action, warning or session took it.
+    pub(crate) fn show_package_edit(&mut self, message: String) {
+        for active in &self.background_actions.actions {
+            if active.action == BackgroundAction::PackageGame
+                && active.owner.current(self)
+                && active.owner.owns_status(self)
+            {
+                active.owner.notice.replace(Some(message.clone()));
+            }
+        }
+        self.mode_status = message;
     }
 
     fn finish_action(&mut self, job_id: u64) {
@@ -683,19 +1098,48 @@ impl DesktopStudioApp {
         else {
             return;
         };
-        let ActiveAction { action, job } = actions.remove(at);
-        self.jobs_panel.unregister_cancel_token(job_id);
-        // The worker's `AssetDb` stays empty. `Publish` records the assets.
-        let published = match job.wait_and_commit(&mut AssetDb::new()) {
-            Ok(done) => (done.output)(self),
-            Err(BridgeJobError::Cancelled) => Ok(format!("Cancelled {}", action.label())),
-            Err(BridgeJobError::Bridge(message)) => Err(message),
-            Err(other) => Err(other.to_string()),
+        let ActiveAction { owner, action, job } = actions.remove(at);
+        let report = owner.owns_status(self);
+        // The worker's AssetDb stays empty. Only a current owner may execute
+        // the closure that publishes files or changes the live project.
+        let published = if owner.current(self) {
+            match job.wait_and_commit(&mut AssetDb::new()) {
+                Ok(done) => Some((done.output)(self)),
+                Err(BridgeJobError::Cancelled) => None,
+                Err(BridgeJobError::Bridge(message)) => Some(Err(message)),
+                Err(other) => Some(Err(other.to_string())),
+            }
+        } else {
+            None
         };
-        match published {
-            Ok(status) => self.mode_status = status,
-            Err(message) => self.show_ui_error(&format!("{} failed", action.label()), &message),
-        }
+        let outcome = match published {
+            None => {
+                if report {
+                    self.mode_status = format!("Cancelled {}", action.label());
+                }
+                PublicationOutcome::Cancelled
+            }
+            Some(Ok(Publication::Published(status))) => {
+                if report {
+                    self.mode_status = status;
+                }
+                PublicationOutcome::Published
+            }
+            Some(Ok(Publication::Discarded(status))) => {
+                if report {
+                    self.mode_status.clone_from(&status);
+                }
+                PublicationOutcome::Discarded(status)
+            }
+            Some(Err(message)) => {
+                if report {
+                    self.show_ui_error(&format!("{} failed", action.label()), &message);
+                }
+                PublicationOutcome::Failed(message)
+            }
+        };
+        self.jobs_panel
+            .finish_publication(job_id, outcome, &self.bg_pool);
         if self.jobs_panel.is_open()
             && let Err(message) = self.refresh_jobs_panel()
         {
@@ -710,6 +1154,12 @@ impl DesktopStudioApp {
     /// setting carries over when another project is opened.
     pub fn set_background_mesh_imports(&mut self, on: bool) {
         self.background_actions.background_imports = on;
+        self.jobs_panel
+            .set_background(self.background_actions.background_buttons, on);
+    }
+
+    pub(crate) fn background_mesh_imports(&self) -> bool {
+        self.background_actions.background_imports
     }
 
     /// The job number of the import that has not been installed yet.
@@ -722,9 +1172,10 @@ impl DesktopStudioApp {
     /// Starts importing `path` in the background and returns the job number.
     ///
     /// A missing file or an oversized GLB is refused here, and an import that is
-    /// already running then goes on. Later failures are shown in the status line.
+    /// already running then goes on. Later failures appear in Jobs (F9), and
+    /// on the status line if no newer action has taken it over.
     pub fn start_mesh_import(&mut self, format: MeshFormat, path: &Path) -> Result<u64, String> {
-        check_mesh_file(format, path)?;
+        let source = check_mesh_file(format, path)?;
         let file_name = path
             .file_name()
             .and_then(|s| s.to_str())
@@ -733,29 +1184,48 @@ impl DesktopStudioApp {
                 MeshFormat::Glb => "asset.glb",
             })
             .to_string();
-        let (worker_path, worker_name) = (path.to_owned(), file_name.clone());
+        let path = std::path::absolute(path).map_err(|e| format!("import path: {e}"))?;
+        let worker_source = source.clone();
+        let (worker_path, worker_name) = (path.clone(), file_name.clone());
         let job = BridgeJob::spawn_with_context(
             &mut self.bg_pool,
             format!("import-{file_name}"),
-            move |ctx, _db| read_mesh(ctx, format, &worker_path, worker_name),
+            move |ctx, _db| {
+                if !worker_source.unchanged(&worker_path) {
+                    return Err(format!("import source changed: {}", worker_path.display()));
+                }
+                let mesh = read_mesh(ctx, format, &worker_path, worker_name)?;
+                if !worker_source.unchanged(&worker_path) {
+                    return Err(format!("import source changed: {}", worker_path.display()));
+                }
+                Ok(mesh)
+            },
         )
         .map_err(|e| e.to_string())?;
         let job_id = job.job_id();
 
         if let Some(previous) = self.background_actions.import.take() {
-            self.jobs_panel
-                .unregister_cancel_token(previous.job.job_id());
             previous.job.cancel_in_pool(&self.bg_pool);
+            self.jobs_panel.finish_publication(
+                previous.job.job_id(),
+                PublicationOutcome::Cancelled,
+                &self.bg_pool,
+            );
         }
         // Unlike the pool's flag, the token also stops a finished import that has
         // not been installed.
-        let token = job.cancel_token();
-        self.jobs_panel
-            .register_cancel_fn(job_id, move || token.cancel());
+        self.jobs_panel.register_publication(&job);
         let completions = self.live_runs.completions();
         job.on_finished(move || completions.push(move |app| app.finish_mesh_import(job_id)));
         self.mode_status = format!("Importing {file_name} (job #{job_id})");
-        self.background_actions.import = Some(ActiveImport { file_name, job });
+        self.background_actions.import = Some(ActiveImport {
+            owner: ActionOwner::new(self),
+            selection: Some(MeshSelection::capture(self)),
+            path,
+            source,
+            file_name,
+            job,
+        });
         Ok(job_id)
     }
 
@@ -767,6 +1237,7 @@ impl DesktopStudioApp {
         };
         import.job.cancel_in_pool(&self.bg_pool);
         self.mode_status = format!("Cancelling import of {}", import.file_name);
+        import.owner.notice.replace(Some(self.mode_status.clone()));
         true
     }
 
@@ -779,6 +1250,15 @@ impl DesktopStudioApp {
         if self.background_actions.background_imports {
             return self.start_mesh_import(format, path).map(drop);
         }
+        self.import_mesh_now(format, path)
+    }
+
+    /// Install the mesh before returning, without relying on a future frame.
+    pub(crate) fn import_mesh_now(
+        &mut self,
+        format: MeshFormat,
+        path: &Path,
+    ) -> Result<(), String> {
         check_mesh_file(format, path)?;
         match format {
             MeshFormat::Obj => self.load_obj_from_path(path),
@@ -786,29 +1266,77 @@ impl DesktopStudioApp {
         }
     }
 
+    /// Import success may replace an ordinary Save or F6 confirmation. A
+    /// model, mesh or dependency warning appended to it takes priority.
+    fn showing_plain_project_save(&self) -> bool {
+        let Some(notice) = self.mode_status.strip_prefix("Saved project ") else {
+            return false;
+        };
+        let Some(path) = self.project_path() else {
+            return false;
+        };
+        let label = crate::path_requests::display_file_label(&path);
+        notice == label || notice.strip_suffix(" (F6)") == Some(label.as_str())
+    }
+
     fn finish_mesh_import(&mut self, job_id: u64) {
         let import = &mut self.background_actions.import;
         // A newer import may have replaced this one.
-        let Some(ActiveImport { file_name, job }) =
-            import.take_if(|import| import.job.job_id() == job_id)
+        let Some(ActiveImport {
+            owner,
+            selection,
+            path,
+            source,
+            file_name,
+            job,
+        }) = import.take_if(|import| import.job.job_id() == job_id)
         else {
             return;
         };
-        self.jobs_panel.unregister_cancel_token(job_id);
-        // An import has no asset records, so there is nothing to merge.
-        match job.wait_and_commit(&mut AssetDb::new()) {
-            Ok(done) => self.install_mesh(done.output),
+        let report = owner.owns_status(self);
+        let result = if !owner.current(self) {
+            Err(BridgeJobError::Cancelled)
+        } else {
+            // Import has no asset records, so there is nothing to merge.
+            job.wait_and_commit(&mut AssetDb::new())
+        };
+        let outcome = match result {
+            Ok(_) if selection != Some(MeshSelection::capture(self)) => {
+                PublicationOutcome::Discarded("scene selection changed".into())
+            }
+            Ok(_) if !source.unchanged(&path) => {
+                PublicationOutcome::Discarded(format!("import source changed: {}", path.display()))
+            }
+            Ok(done) => {
+                let mut mesh = done.output;
+                if !report && !self.showing_plain_project_save() {
+                    mesh.status.clone_from(&self.mode_status);
+                }
+                self.install_mesh(mesh);
+                PublicationOutcome::Published
+            }
             Err(BridgeJobError::Cancelled) => {
-                self.mode_status = format!("Cancelled import of {file_name}");
+                if report {
+                    self.mode_status = format!("Cancelled import of {file_name}");
+                }
+                PublicationOutcome::Cancelled
             }
             Err(error) => {
                 let message = match error {
                     BridgeJobError::Bridge(message) => message,
                     other => other.to_string(),
                 };
-                self.show_ui_error(&format!("Import of {file_name} failed"), &message);
+                PublicationOutcome::Failed(message)
             }
+        };
+        if report
+            && let PublicationOutcome::Failed(message) | PublicationOutcome::Discarded(message) =
+                &outcome
+        {
+            self.show_ui_error(&format!("Import of {file_name} failed"), message);
         }
+        self.jobs_panel
+            .finish_publication(job_id, outcome, &self.bg_pool);
     }
 
     fn install_mesh(&mut self, mesh: ImportedMesh) {
@@ -894,7 +1422,7 @@ mod tests {
                 let result = step(0.8, "still writing");
                 reported.send(result.clone()).unwrap();
                 result?;
-                Ok(Box::new(|_| Ok("published".into())))
+                Ok(Box::new(|_| Ok(Publication::Published("published".into()))))
             })
             .unwrap();
         waiting.recv_timeout(Duration::from_secs(30)).unwrap();
@@ -905,6 +1433,45 @@ mod tests {
         assert_eq!(observed.recv().unwrap(), Err("cancelled".into()));
         assert!(!path.exists());
         fs::remove_dir(root).unwrap();
+    }
+
+    #[test]
+    fn staging_creates_only_the_missing_descendants_under_the_selected_folder() {
+        let root = scratch("staging-approved-parents");
+        let parent = root.join("shared/delivery");
+        let out = parent.join("reel.mp4");
+        assert!(StagingPlan::beside(&out, "export", false).is_err());
+        let plan = StagingPlan::beside(&out, "export", true).unwrap();
+        assert!(!root.join("shared").exists());
+        // A second export has since created the first component.
+        fs::create_dir(root.join("shared")).unwrap();
+        fs::write(root.join("shared/notes"), "keep").unwrap();
+        let stage = plan.create().unwrap();
+        assert!(
+            stage
+                .file("frames")
+                .starts_with(std::path::absolute(&parent).unwrap())
+        );
+        stage.check_owner().unwrap();
+        stage.cleanup().unwrap();
+        assert_eq!(fs::read_dir(parent).unwrap().count(), 0);
+        assert_eq!(fs::read(root.join("shared/notes")).unwrap(), b"keep");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn staging_rejects_a_link_introduced_in_an_approved_missing_parent() {
+        let root = scratch("staging-linked-parents");
+        let other = root.join("other");
+        fs::create_dir(&other).unwrap();
+        let out = root.join("deliveries/new/reel.mp4");
+        let plan = StagingPlan::beside(&out, "export", true).unwrap();
+        std::os::unix::fs::symlink(&other, root.join("deliveries")).unwrap();
+        assert!(plan.create().unwrap_err().contains("changed"));
+        assert_eq!(fs::read_dir(&other).unwrap().count(), 0);
+        assert_eq!(fs::read_link(root.join("deliveries")).unwrap(), other);
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

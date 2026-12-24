@@ -314,3 +314,44 @@ fn win32_focus_and_capture_loss_release_mouse_and_pen() {
         assert_eq!(app.pen_pressure, 1.0);
     }
 }
+
+#[test]
+fn dismissing_a_path_prompt_retires_its_pen_contact_before_the_next_stroke() {
+    let mut app = DesktopStudioApp::new_cpu_preview();
+    app.select_studio(StudioId::ImageTexture);
+    let tip = sample(PenPhase::Down, 33, 145);
+    let clock = FakeClock::new(200);
+    for direct in [true, false] {
+        app.handle_event(HostEvent::SaveProjectAs).unwrap();
+        assert!(app.path_requests.is_active());
+        assert!(
+            app.handle_timed_event(HostEvent::Pen(tip), &clock)
+                .unwrap()
+                .1
+                .is_none()
+        );
+        if direct {
+            assert!(app.cancel_path_request());
+        } else {
+            app.handle_event(HostEvent::TextEscape).unwrap();
+        }
+        assert!(!app.pen_active);
+        let before = app.workspace.interactive.paint.stroke_count;
+        let stale = sample(PenPhase::Move, 45, 147);
+        assert!(
+            app.handle_timed_event(HostEvent::Pen(stale), &clock)
+                .unwrap()
+                .1
+                .is_none()
+        );
+        assert_eq!(app.workspace.interactive.paint.stroke_count, before);
+        let dab = app
+            .handle_timed_event(HostEvent::Pen(tip), &clock)
+            .unwrap()
+            .1;
+        assert_eq!(dab.unwrap().sample, tip);
+        app.handle_event(HostEvent::PointerCancel).unwrap();
+        assert!(!app.pen_active);
+        assert_eq!(app.workspace.interactive.paint.stroke_count, before + 1);
+    }
+}

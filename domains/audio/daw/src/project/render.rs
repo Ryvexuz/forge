@@ -1,4 +1,4 @@
-use super::{Bounce, MidiTrack, Project, RATE, Result, Strip, Take, floats, lane, sample};
+use super::{Bounce, MidiTrack, Project, RATE, Result, Strip, floats, insert::BLOCK, lane, sample};
 use crate::AutomationLane;
 use crate::{DawSession, MASTER_BUS, MidiClip, MidiNote};
 use audio_dsp::plugin::ClapPluginInstance;
@@ -22,6 +22,7 @@ fn route(
     start: usize,
     n: usize,
     source: Vec<[f64; 2]>,
+    checkpoint: &mut dyn FnMut() -> Result<()>,
 ) -> Result<Vec<[f64; 2]>> {
     // One stem includes both the direct fader and its own pre-fader
     // delay return. Keep headroom until the master session limits the sum.
@@ -39,6 +40,9 @@ fn route(
         let amount = lane(&strip.send, n, 0.)?;
         send.audio_clip.resize(n, [0.; 2]);
         for (i, frame) in source.iter().enumerate() {
+            if i.is_multiple_of(BLOCK) {
+                checkpoint()?;
+            }
             let dry = start + i;
             if dry + delay >= n {
                 break;
@@ -51,18 +55,18 @@ fn route(
     track.pan = strip.pan;
     track.mute = strip.mute;
     track.gain_lane = lane(&strip.gain, n, 1.)?;
-    track.audio_clip.resize(start, [0.; 2]);
-    track.audio_clip.extend(source);
+    if start == 0 {
+        track.audio_clip = source;
+    } else {
+        track.audio_clip.reserve(start + source.len());
+        track.audio_clip.resize(start, [0.; 2]);
+        track.audio_clip.extend(source);
+    }
+    checkpoint()?;
     session
         .mixdown_stereo(n, 120.)
         .map(|(out, _)| out)
         .map_err(|e| e.to_string())
-}
-
-impl Take {
-    fn route(&self, n: usize, source: Vec<[f64; 2]>) -> Result<Vec<[f64; 2]>> {
-        route(&self.name, &self.strip, sample(self.start)?, n, source)
-    }
 }
 
 impl MidiTrack {
@@ -98,78 +102,83 @@ pub struct StemRender {
     pub master: Vec<[f64; 2]>,
 }
 
-/// A track's signal on the full timeline as an aux send sees it.
-struct Tap<'a> {
-    name: &'a str,
-    strip: &'a Strip,
-    start: usize,
-    source: Vec<[f64; 2]>,
-}
-
 impl Project {
-    /// Feeds each track's sends into the aux buses and renders the returns.
-    fn aux_returns(&self, taps: &[Tap<'_>], n: usize) -> Result<Vec<(String, Vec<[f64; 2]>)>> {
-        let mut inputs = vec![vec![[0.0_f64; 2]; n]; self.routing.buses.len()];
-        for tap in taps {
-            if tap.strip.mute {
-                continue;
-            }
-            let gain = lane(&tap.strip.gain, n, 1.)?;
-            // The same constant-power pan law as `DawSession::mixdown_stereo`.
-            let angle = (tap.strip.pan.clamp(-1.0, 1.0) + 1.0) * std::f64::consts::FRAC_PI_4;
-            let (pan_l, pan_r) = (angle.cos(), angle.sin());
-            for send in self.routing.sends.iter().filter(|s| s.track == tap.name) {
-                let bus = self
-                    .routing
-                    .bus(&send.bus)
-                    .ok_or("send to an unknown aux bus")?;
-                let level: AutomationLane = lane(&send.automation, n, send.level)?;
-                for (i, frame) in tap.source.iter().enumerate() {
-                    let at = tap.start + i;
-                    if at >= n {
-                        break;
-                    }
-                    let tapped = if send.pre_fader {
-                        *frame
-                    } else {
-                        let g = gain.value_at(at as u64) * std::f64::consts::SQRT_2;
-                        [frame[0] * g * pan_l, frame[1] * g * pan_r]
-                    };
-                    let amount = level.value_at(at as u64);
-                    inputs[bus][at][0] += tapped[0] * amount;
-                    inputs[bus][at][1] += tapped[1] * amount;
+    /// Send the post-insert signal to each return before moving it into
+    /// the direct strip. This keeps a second full copy of every routed take
+    /// out of the render, including when the direct controls are deferred.
+    fn feed_returns(
+        &self,
+        inputs: &mut [Vec<[f64; 2]>],
+        name: &str,
+        strip: &Strip,
+        start: usize,
+        source: &[[f64; 2]],
+        checkpoint: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<()> {
+        if strip.mute || inputs.is_empty() {
+            return Ok(());
+        }
+        let n = inputs[0].len();
+        let gain = lane(&strip.gain, n, 1.)?;
+        // The same constant-power pan law as DawSession::mixdown_stereo.
+        let angle = (strip.pan.clamp(-1.0, 1.0) + 1.0) * std::f64::consts::FRAC_PI_4;
+        let (pan_l, pan_r) = (angle.cos(), angle.sin());
+        for send in self.routing.sends.iter().filter(|s| s.track == name) {
+            let bus = self
+                .routing
+                .bus(&send.bus)
+                .ok_or("send to an unknown aux bus")?;
+            let level: AutomationLane = lane(&send.automation, n, send.level)?;
+            for (i, frame) in source.iter().enumerate() {
+                if i.is_multiple_of(BLOCK) {
+                    checkpoint()?;
                 }
+                let at = start + i;
+                if at >= n {
+                    break;
+                }
+                let tapped = if send.pre_fader {
+                    *frame
+                } else {
+                    let g = gain.value_at(at as u64) * std::f64::consts::SQRT_2;
+                    [frame[0] * g * pan_l, frame[1] * g * pan_r]
+                };
+                let amount = level.value_at(at as u64);
+                inputs[bus][at][0] += tapped[0] * amount;
+                inputs[bus][at][1] += tapped[1] * amount;
             }
         }
-        let mut out = vec![];
-        for (bus, input) in self.routing.buses.iter().zip(inputs) {
-            let delay = bus.delay_samples as usize;
-            let mut wet = if delay == 0 {
-                input
-            } else {
-                let mut wet = vec![[0.0_f64; 2]; n];
-                for i in delay..n {
-                    for ch in 0..2 {
-                        wet[i][ch] = input[i - delay][ch] + bus.feedback * wet[i - delay][ch];
-                    }
-                }
-                wet
-            };
-            let gain = if bus.mute { 0. } else { bus.gain };
-            for frame in &mut wet {
-                *frame = frame.map(|v| v * gain);
-            }
-            out.push((bus.name.clone(), wet));
-        }
-        Ok(out)
+        Ok(())
     }
 
-    /// Renders every track stem, every aux bus return and the master of one
-    /// fresh offline pass in floating point, with one fresh matching CLAP
-    /// instance per insert in [`Project::inserts`] order. Without aux buses
-    /// the tracks and master are exactly what [`Project::bounce_chain`]
-    /// encodes.
-    pub fn render_bus_stems(&self, plugins: Vec<ClapPluginInstance>) -> Result<StemRender> {
+    /// Render floating-point track and aux stems once for an external mixer.
+    /// That mixer applies pan and mute, and applies gain wherever the matching
+    /// entry of external_gain is true (tracks followed by buses). Sends still
+    /// tap the original post-insert signal with the song's actual strip settings.
+    /// No master is mixed here. Convert each stem on completion so that output
+    /// in a smaller representation does not require an entire intermediate mix.
+    /// The progress callback receives the number of completed stems and the
+    /// total. Returning an error interrupts the pass.
+    pub fn render_mixdown_stems<T>(
+        &self,
+        plugins: Vec<ClapPluginInstance>,
+        external_gain: &[bool],
+        mut progress: impl FnMut(usize, usize) -> Result<()>,
+        convert: impl FnMut(&str, Vec<[f64; 2]>) -> T,
+    ) -> Result<Vec<T>> {
+        if external_gain.len() != self.data.tracks() + self.routing.buses.len() {
+            return Err("expected one gain setting per track and aux bus".into());
+        }
+        self.stems(plugins, Some(external_gain), &mut progress, convert)
+    }
+
+    fn stems<T>(
+        &self,
+        plugins: Vec<ClapPluginInstance>,
+        external_gain: Option<&[bool]>,
+        progress: &mut dyn FnMut(usize, usize) -> Result<()>,
+        mut convert: impl FnMut(&str, Vec<[f64; 2]>) -> T,
+    ) -> Result<Vec<T>> {
         self.check(&self.data)?;
         if self.data.tracks() == 0 {
             return Err("no takes".into());
@@ -180,47 +189,106 @@ impl Project {
         let mut plugins: Vec<Option<ClapPluginInstance>> = plugins.into_iter().map(Some).collect();
         let states = self.state_ranges();
         let n = sample(self.data.duration)?;
-        let mut chain = |name: &str, start: usize, source: &mut [[f64; 2]]| -> Result<()> {
-            for (i, fx) in self.data.inserts.iter().enumerate() {
-                if fx.track == name {
-                    let plugin = plugins[i].take().ok_or("missing CLAP insert")?;
-                    fx.process(plugin, &self.state[states[i].clone()], start, source)?;
+        let total = self.data.tracks() + self.routing.buses.len();
+        progress(0, total)?;
+        let mut inputs = Vec::with_capacity(self.routing.buses.len());
+        for _ in &self.routing.buses {
+            inputs.push(vec![[0.0_f64; 2]; n]);
+            progress(0, total)?;
+        }
+        let mut out = Vec::with_capacity(total);
+        let mut track =
+            |name: &str, strip: &Strip, start: usize, mut source: Vec<[f64; 2]>| -> Result<()> {
+                let index = out.len();
+                let mut checkpoint = || progress(index, total);
+                checkpoint()?;
+                for (i, fx) in self.data.inserts.iter().enumerate() {
+                    if fx.track == name {
+                        checkpoint()?;
+                        let plugin = plugins[i].take().ok_or("missing CLAP insert")?;
+                        fx.process(
+                            plugin,
+                            &self.state[states[i].clone()],
+                            start,
+                            &mut source,
+                            &mut checkpoint,
+                        )?;
+                    }
                 }
-            }
-            Ok(())
-        };
-        let sends = |name: &str| self.routing.sends.iter().any(|s| s.track == name);
-        let mut tracks = vec![];
-        let mut taps = vec![];
+                self.feed_returns(&mut inputs, name, strip, start, &source, &mut checkpoint)?;
+                let mut neutral;
+                let direct = if let Some(external) = external_gain {
+                    neutral = strip.clone();
+                    neutral.pan = 0.;
+                    neutral.mute = false;
+                    if external[index] {
+                        neutral.gain.clear();
+                    }
+                    &neutral
+                } else {
+                    strip
+                };
+                checkpoint()?;
+                let stem = route(name, direct, start, n, source, &mut checkpoint)?;
+                checkpoint()?;
+                out.push(convert(name, stem));
+                progress(out.len(), total)
+            };
         for (t, audio) in self.data.takes.iter().zip(&self.audio) {
             let offset = sample(t.source_in)?;
-            let mut source = floats(&audio[offset..offset + sample(t.length)?]);
-            let start = sample(t.start)?;
-            chain(&t.name, start, &mut source)?;
-            if sends(&t.name) {
-                taps.push(Tap {
-                    name: &t.name,
-                    strip: &t.strip,
-                    start,
-                    source: source.clone(),
-                });
-            }
-            tracks.push((t.name.clone(), t.route(n, source)?));
+            let source = floats(&audio[offset..offset + sample(t.length)?]);
+            track(&t.name, &t.strip, sample(t.start)?, source)?;
         }
         for m in &self.data.midi {
-            let mut source = m.synth(n)?;
-            chain(&m.name, 0, &mut source)?;
-            if sends(&m.name) {
-                taps.push(Tap {
-                    name: &m.name,
-                    strip: &m.strip,
-                    start: 0,
-                    source: source.clone(),
-                });
-            }
-            tracks.push((m.name.clone(), route(&m.name, &m.strip, 0, n, source)?));
+            track(&m.name, &m.strip, 0, m.synth(n)?)?;
         }
-        let buses = self.aux_returns(&taps, n)?;
+        for (bus, input) in self.routing.buses.iter().zip(inputs) {
+            let delay = bus.delay_samples as usize;
+            let mut wet = if delay == 0 {
+                input
+            } else {
+                let mut wet = vec![[0.0_f64; 2]; n];
+                for i in delay..n {
+                    if i.is_multiple_of(BLOCK) {
+                        progress(out.len(), total)?;
+                    }
+                    for ch in 0..2 {
+                        wet[i][ch] = input[i - delay][ch] + bus.feedback * wet[i - delay][ch];
+                    }
+                }
+                wet
+            };
+            let gain = match external_gain {
+                Some(external) if external[out.len()] => 1.,
+                None if bus.mute => 0.,
+                _ => bus.gain,
+            };
+            if gain != 1. {
+                for block in wet.chunks_mut(BLOCK) {
+                    progress(out.len(), total)?;
+                    for frame in block {
+                        *frame = frame.map(|v| v * gain);
+                    }
+                }
+            }
+            progress(out.len(), total)?;
+            out.push(convert(&bus.name, wet));
+            progress(out.len(), total)?;
+        }
+        Ok(out)
+    }
+
+    /// Renders every track stem, every aux bus return and the master of one
+    /// fresh offline pass in floating point, with one fresh matching CLAP
+    /// instance per insert in [`Project::inserts`] order. Without aux buses
+    /// the tracks and master are exactly what [`Project::bounce_chain`]
+    /// encodes.
+    pub fn render_bus_stems(&self, plugins: Vec<ClapPluginInstance>) -> Result<StemRender> {
+        let mut tracks = self.stems(plugins, None, &mut |_, _| Ok(()), |name, stem| {
+            (name.to_owned(), stem)
+        })?;
+        let buses = tracks.split_off(self.data.tracks());
+        let n = sample(self.data.duration)?;
         let mut session = DawSession::new(RATE, tracks.len() + buses.len(), 1, 0.98);
         let master = session.buses.get_mut(&MASTER_BUS).unwrap();
         master.gain = self.data.master_gain;
@@ -273,5 +341,83 @@ impl Project {
             master: wav(&render.master)?,
             stems,
         })
+    }
+}
+
+#[cfg(test)]
+mod mixdown_worker {
+    use super::*;
+    use crate::project::{Bus, Point, TrackSend};
+    use std::cell::Cell;
+    use timeline::time::Time;
+
+    #[test]
+    fn converted_stems_keep_the_original_send_and_can_be_interrupted_between_outputs() {
+        let time = |n| Time::from_samples(n, i64::from(RATE)).unwrap();
+        let mut song = Project::new_v2(time(1024)).unwrap();
+        song.record("input", time(5), &[[8192, -4096]]).unwrap();
+        song.set_strip(
+            "input",
+            Strip {
+                gain: vec![Point {
+                    tick: 0,
+                    value: 0.5,
+                }],
+                pan: 1.,
+                ..Strip::default()
+            },
+        )
+        .unwrap();
+        song.add_aux_bus(Bus {
+            gain: 0.25,
+            delay_samples: 8,
+            ..Bus::new("aux")
+        })
+        .unwrap();
+        song.add_track_send(TrackSend::new("input", "aux", 0.5))
+            .unwrap();
+
+        // Only the sampled frames survive conversion. Progress must not
+        // report a stem finished while the renderer still holds it.
+        let converted = Cell::new(0);
+        let first = |name: &str, frames: Vec<[f64; 2]>| {
+            converted.set(converted.get() + 1);
+            let index = if name == "input" { 5 } else { 13 };
+            frames[index]
+        };
+        let frames = song
+            .render_mixdown_stems(
+                vec![],
+                &[true, true],
+                |done, total| {
+                    assert_eq!(total, 2);
+                    assert_eq!(done, converted.get());
+                    Ok(())
+                },
+                first,
+            )
+            .unwrap();
+        assert_eq!(frames.len(), 2);
+        assert!((frames[0][0] - 0.25).abs() < 1e-12);
+        assert!((frames[0][1] + 0.125).abs() < 1e-12);
+        // Full right pan, 0.5 track gain and 0.5 send. The bus fader is
+        // applied later by the delivery mixer.
+        assert!(frames[1][0].abs() < 1e-12);
+        assert!((frames[1][1] + 0.125 * 0.25 * std::f64::consts::SQRT_2).abs() < 1e-12);
+        converted.set(0);
+        let result = song.render_mixdown_stems(
+            vec![],
+            &[true, true],
+            |done, _| {
+                if done == 1 {
+                    Err("cancelled".into())
+                } else {
+                    Ok(())
+                }
+            },
+            first,
+        );
+        assert_eq!(result.unwrap_err(), "cancelled");
+        assert_eq!(converted.get(), 1);
     }
 }

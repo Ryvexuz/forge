@@ -1,5 +1,6 @@
 //! Build timelines with bound footage for live delivery and movie export.
 
+use std::collections::BTreeMap;
 use std::ops::Range;
 use std::path::Path;
 
@@ -14,7 +15,10 @@ use crate::media_delivery::audio_mixdown::MixdownSpec;
 use crate::media_delivery::deliver::{DeliveryConfig, DeliveryJob, DeliveryReport};
 use crate::media_delivery::manifest_path_for;
 use crate::media_delivery::movie_sink::MovieAudioCodec;
-use crate::media_workspace::{MediaWorkspace, MediaWorkspaceConfig, workspace_with_footage};
+use crate::media_import::{Footage, MediaAccess, check_video_header, footage_metadata};
+use crate::media_workspace::{
+    MediaWorkspace, MediaWorkspaceConfig, clip_frames, workspace_with_footage,
+};
 use crate::nle_delivery_bridge;
 use crate::verb_registry;
 
@@ -29,31 +33,107 @@ pub(super) fn prepare_media_delivery(
     if let Some(target) = target_lufs {
         options.target_lufs = parse_f64(target, "target_lufs")?;
     }
-    let mut workspace = media_timeline_copy(app)?;
+    // Carry the edit, bindings and presentation settings. In particular, do
+    // not probe footage or copy a decoder, preview cache or mixed PCM here.
+    let media = app.workspace.interactive.media.clone();
+    let mut bound = app.media_import.bindings(&media.clips);
+    let access = delivery_access(&mut bound, app.media_import.access.clone())?;
+    let open = app
+        .media_workspace
+        .as_ref()
+        .map(|live| live.snapshot_state());
+    let config = open
+        .as_ref()
+        .map_or(MediaWorkspaceConfig::LIVE, |state| state.config);
+    // A saved edit may be much longer than the delivery window. Reject that
+    // case before allocating PCM. Keep short/empty edit diagnostics in the bridge.
+    let frames = media
+        .clips
+        .iter()
+        .map(|clip| {
+            let (start, len) = clip_frames(clip, config.fps);
+            start.saturating_add(len)
+        })
+        .max()
+        .unwrap_or(0);
+    if frames > nle_delivery_bridge::MAX_PROGRAM_SECS * u64::from(config.fps) {
+        nle_delivery_bridge::validate_program_length(frames, config.fps)
+            .map_err(|e| e.to_string())?;
+    }
     Ok(LiveRun {
         area: "media",
         name,
         bridge: Box::new(move |ctx, dir, db| {
-            run_media_delivery(ctx, &mut workspace, &options, dir, db)
+            // Audio is validated while loading it into the timeline. Check
+            // every video header, even when the poster skips the clip.
+            for clip in &media.clips {
+                if clip.track == 0
+                    && let Some(file) = bound.get(&clip.id)
+                {
+                    ctx.live_step(0.01, "checking bound video")?;
+                    check_video_header(&file.path, &access)?;
+                }
+            }
+            ctx.live_step(0.02, "building the media timeline")?;
+            let checkpoint = |path: &Path| {
+                ctx.live_step(0.05, "reading bound audio")?;
+                access.check(path)?;
+                // Authorization and file checks can themselves block.
+                if ctx.is_cancelled() {
+                    return Err("cancelled".into());
+                }
+                Ok(())
+            };
+            let mut workspace =
+                workspace_with_footage(&media, config, &bound, &access, Some(&checkpoint))?;
+            if let Some(open) = open {
+                ctx.live_step(0.08, "applying grade, display and title")?;
+                workspace.set_grade(open.grade)?;
+                workspace.set_display(open.display)?;
+                if let Some((title, start)) = open.title {
+                    workspace.set_title(title, start)?;
+                }
+            }
+            let result = run_media_delivery(ctx, &mut workspace, &options, dir.begin()?, db)?;
+            for file in bound.values() {
+                access.check(&file.path)?;
+            }
+            Ok(result)
         }),
     })
 }
 
-/// A copy of the media timeline that a worker can render. It is built from the
-/// Media Studio clip list, as opening the project does. An open media workspace
-/// adds its format, grade, display transform and title. Clips bound to a file
-/// play it.
-fn media_timeline_copy(app: &DesktopStudioApp) -> Result<MediaWorkspace, String> {
-    let Some(open) = app.media_workspace() else {
-        return footage_timeline(app, MediaWorkspaceConfig::LIVE);
-    };
-    let mut copy = footage_timeline(app, open.config())?;
-    copy.set_grade(open.grade())?;
-    copy.set_display(open.display().clone())?;
-    if let (Some(title), Some(start_sec)) = (open.title_comp(), open.title_start_sec()) {
-        copy.set_title(title.clone(), start_sec)?;
+/// Retain the caller's grant and the file revision selected at dispatch.
+/// Every open and cached use must satisfy both checks. Metadata detects
+/// stale inputs without decoding on the UI thread. It does not lock files.
+fn delivery_access(
+    bound: &mut BTreeMap<u32, Footage>,
+    original: MediaAccess,
+) -> Result<MediaAccess, String> {
+    let mut revisions = BTreeMap::new();
+    for file in bound.values_mut() {
+        if file.path.is_relative() {
+            // Only interactive documents can still have unresolved paths.
+            original.check(&file.path)?;
+            file.path = std::path::absolute(&file.path).map_err(|e| e.to_string())?;
+        }
+        if let std::collections::btree_map::Entry::Vacant(entry) =
+            revisions.entry(file.path.clone())
+        {
+            entry.insert(footage_metadata(&file.path, &original)?);
+        }
     }
-    Ok(copy)
+    Ok(MediaAccess::new(move |path| {
+        let before = revisions.get(path).ok_or("unknown delivery source")?;
+        let now = footage_metadata(path, &original)?;
+        if !super::same_revision(before, &now) {
+            return Err(format!(
+                "media source changed during delivery: {}",
+                path.display()
+            ));
+        }
+        Ok(())
+    }))
 }
 
 /// The media clip list as a timeline that plays bound files. Fails when one of
@@ -67,7 +147,7 @@ fn footage_timeline(
     }
     let media = &app.workspace.interactive.media;
     let bound = app.media_import.bindings(&media.clips);
-    workspace_with_footage(media, config, &bound, &app.media_import.access)
+    workspace_with_footage(media, config, &bound, &app.media_import.access, None)
 }
 
 fn run_media_delivery(

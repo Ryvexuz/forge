@@ -22,7 +22,9 @@ use live_link::export_glb_textured_bytes;
 use live_link::level::{LevelEntity, LevelEntityKind, PlayableLevel};
 
 use crate::app::frame::build_dcc_hero_mesh;
-use crate::background_actions::{BackgroundAction, StagingDir, Step};
+use crate::background_actions::{
+    BackgroundAction, FolderRevision, Publication, StagingDir, StagingPlan, Step, asset_state,
+};
 use crate::path_requests::{check_new_folder_target, check_parent_folder};
 use crate::sculpt::{TERRAIN_WORLD_SIZE, sample_terrain_height};
 use crate::session::{StudioSessionData, fnv1a64, json_escape, verify_portable_game_package};
@@ -162,6 +164,7 @@ impl DesktopStudioApp {
             let package = target.stage(&mut inputs, exe.as_deref(), step)?;
             Ok(Box::new(move |app: &mut Self| {
                 app.publish_package(package, &inputs)
+                    .map(Publication::Published)
             }))
         })
     }
@@ -250,6 +253,7 @@ impl DesktopStudioApp {
             }
         }
         Ok(PackageInputs {
+            previous: PackageOwner::capture(self),
             has_authored_scene,
             is_demo_fallback,
             level,
@@ -268,7 +272,18 @@ impl DesktopStudioApp {
     /// Records the assets of a finished package in the project. An asset that was
     /// changed after the package was started is newer and stays.
     fn record_package(&mut self, built: &PackageInputs) {
+        const WAV: &str = "audio://studio/pattern_stereo.wav";
+        const HERO: &str = "dcc://hero/character_rig.glb";
+        let current = PackageOwner::capture(self);
         let live = &mut self.workspace.context.doc.db;
+        let unchanged =
+            |db: &AssetDb, uri: &str| asset_state(db, uri) == asset_state(&built.original_db, uri);
+        let material_current =
+            current.material == built.previous.material && unchanged(live, session::SOURCE);
+        let hero_current = current.import == built.previous.import
+            && (!matches!(built.hero, HeroSource::Rig { .. }) || material_current);
+        let png_current = material_current && unchanged(live, EXPORTED_PNG);
+        let wav_current = unchanged(live, WAV);
         let mut records: Vec<&AssetRecord> = built
             .db
             .records()
@@ -276,20 +291,43 @@ impl DesktopStudioApp {
             .collect();
         records.sort_unstable_by_key(|record| record.id);
         for record in records {
-            if live.get_by_uri(&record.uri) == built.original_db.get_by_uri(&record.uri) {
-                live.upsert(
-                    record.uri.clone(),
-                    record.kind,
-                    record.payload.as_ref().clone(),
-                    record.metadata.clone(),
-                );
+            let uri = record.uri.as_str();
+            if !unchanged(live, uri)
+                || (uri == session::SOURCE && !material_current)
+                || (uri == EXPORTED_PNG && !png_current)
+                || (uri == HERO && !hero_current)
+            {
+                continue;
             }
+            let mut metadata = record.metadata.clone();
+            if metadata.get("source_uri").map(String::as_str) == Some(session::SOURCE) {
+                // A different asset can take the next ID while the package is
+                // built. Pin the newly adopted source under its live ID.
+                let Some(source) = live.get_by_uri(session::SOURCE) else {
+                    continue;
+                };
+                let Ok(pin) = live.source_revision(source.id) else {
+                    continue;
+                };
+                metadata.insert("source_id".into(), pin.id.0.to_string());
+                metadata.insert("source_manifest_sha256".into(), pin.manifest_sha256);
+            }
+            live.upsert(
+                record.uri.clone(),
+                record.kind,
+                record.payload.as_ref().clone(),
+                metadata,
+            );
         }
         let interactive = &mut self.workspace.interactive;
-        interactive.paint.last_png_bytes = built.paint.last_png_bytes;
-        interactive.audio.last_wav_bytes = built.audio.last_wav_bytes;
-        interactive.audio.last_peak = built.audio.last_peak;
-        interactive.audio.spectrum_bands = built.audio.spectrum_bands;
+        if png_current && current.png == built.previous.png {
+            interactive.paint.last_png_bytes = built.paint.last_png_bytes;
+        }
+        if wav_current && current.wav == built.previous.wav {
+            interactive.audio.last_wav_bytes = built.audio.last_wav_bytes;
+            interactive.audio.last_peak = built.audio.last_peak;
+            interactive.audio.spectrum_bands = built.audio.spectrum_bands;
+        }
     }
 
     fn build_demo_fallback_entities(&self) -> Vec<LevelEntity> {
@@ -365,8 +403,35 @@ impl HeroSource {
     }
 }
 
+/// A package may still publish its captured scene after edits. Adopt only
+/// records and diagnostics that still describe the same live selection.
+struct PackageOwner {
+    import: Option<u64>,
+    material: u64,
+    png: usize,
+    wav: (usize, f32, [f32; 8]),
+}
+
+impl PackageOwner {
+    fn capture(app: &DesktopStudioApp) -> Self {
+        let interactive = &app.workspace.interactive;
+        let audio = &interactive.audio;
+        Self {
+            import: app
+                .imported_mesh
+                .as_ref()
+                .filter(|_| app.imported_mesh_shown())
+                .map(|mesh| mesh.revision),
+            material: app.material_generation,
+            png: interactive.paint.last_png_bytes,
+            wav: (audio.last_wav_bytes, audio.last_peak, audio.spectrum_bands),
+        }
+    }
+}
+
 /// A copy of everything a game package contains, independent of the app.
 struct PackageInputs {
+    previous: PackageOwner,
     has_authored_scene: bool,
     is_demo_fallback: bool,
     level: PlayableLevel,
@@ -397,7 +462,7 @@ impl PackageInputs {
         out_dir: &Path,
         exe_override: Option<&Path>,
         step: Step<'_>,
-    ) -> Result<(String, Files), String> {
+    ) -> Result<(String, PackageRevision), String> {
         let assets_dir = out_dir.join("assets");
         fs::create_dir(out_dir).map_err(|e| io_error(out_dir, e))?;
         fs::create_dir(&assets_dir).map_err(|e| {
@@ -525,14 +590,14 @@ impl PackageInputs {
             .map_err(|e| e.to_string())?;
 
         step(0.85, "checking the package")?;
-        let files = inspect_stage(out_dir)?;
+        let staged = inspect_stage(out_dir)?;
         let verified = verify_owned_package(out_dir)?;
         Ok((
             format!(
                 "game_pkg_ok files={verified} authored={} core_copies={}",
                 self.has_authored_scene, self.core_copies
             ),
-            files,
+            staged,
         ))
     }
 
@@ -825,8 +890,7 @@ fn members() -> impl Iterator<Item = &'static str> {
 
 type Files = BTreeMap<&'static str, FileStamp>;
 
-/// Keep expensive inventory and payload verification on the worker. Recheck
-/// identity, size, mode and modification time on the frame that publishes.
+/// Identity and file attributes expected to survive a transaction's renames.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct FileStamp {
     size: u64,
@@ -880,13 +944,14 @@ fn check_folders(dir: &Path) -> Result<(), String> {
 }
 
 fn file_stamp(file: &Path) -> Result<Option<FileStamp>, String> {
-    let Some(meta) = entry(file)? else {
-        return Ok(None);
-    };
+    entry(file)?.map(|meta| stamp(file, &meta)).transpose()
+}
+
+fn stamp(file: &Path, meta: &fs::Metadata) -> Result<FileStamp, String> {
     if !meta.is_file() {
         return Err(format!("{} is not a regular package file", file.display()));
     }
-    Ok(Some(FileStamp {
+    Ok(FileStamp {
         size: meta.len(),
         modified: meta.modified().ok(),
         permissions: meta.permissions(),
@@ -897,7 +962,7 @@ fn file_stamp(file: &Path) -> Result<Option<FileStamp>, String> {
         },
         #[cfg(not(unix))]
         created: meta.created().ok(),
-    }))
+    })
 }
 
 /// NTFS can reuse a recently vacated name's creation time on rename. Read
@@ -921,20 +986,45 @@ fn move_member(from: &Path, to: &Path, expected: &FileStamp) -> io::Result<FileS
     Ok(expected.clone())
 }
 
-fn inspect_members(dir: &Path) -> Result<Files, String> {
-    check_folders(&dir.join("assets"))?;
-    let mut files = Files::new();
-    for name in members() {
-        if let Some(stamp) = file_stamp(&dir.join(name))? {
-            files.insert(name, stamp);
-        }
-    }
-    Ok(files)
+/// Keep inventory and payload hashing on the worker. A later in-place edit
+/// can preserve both length and mtime, so compare Unix change times as well
+/// until publication starts. Renames themselves can change ctime, so rollback
+/// uses the stable file stamps separately.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct PackageRevision {
+    files: Files,
+    #[cfg(unix)]
+    changed: BTreeMap<&'static str, (i64, i64)>,
 }
 
-fn inspect_stage(dir: &Path) -> Result<Files, String> {
-    let files = inspect_members(dir)?;
-    if files.len() != PAYLOADS.len() + INVENTORIES.len() {
+impl PackageRevision {
+    fn capture(dir: &Path) -> Result<Self, String> {
+        check_folders(&dir.join("assets"))?;
+        let mut revision = Self::default();
+        for name in members() {
+            let path = dir.join(name);
+            if let Some(meta) = entry(&path)? {
+                revision.files.insert(name, stamp(&path, &meta)?);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::MetadataExt;
+                    revision
+                        .changed
+                        .insert(name, (meta.ctime(), meta.ctime_nsec()));
+                }
+            }
+        }
+        Ok(revision)
+    }
+}
+
+fn inspect_members(dir: &Path) -> Result<Files, String> {
+    Ok(PackageRevision::capture(dir)?.files)
+}
+
+fn inspect_stage(dir: &Path) -> Result<PackageRevision, String> {
+    let revision = PackageRevision::capture(dir)?;
+    if revision.files.len() != PAYLOADS.len() + INVENTORIES.len() {
         return Err(format!("incomplete staged package in {}", dir.display()));
     }
     // A new destination is published by renaming the whole folder, so also
@@ -950,7 +1040,7 @@ fn inspect_stage(dir: &Path) -> Result<Files, String> {
             }
         }
     }
-    Ok(files)
+    Ok(revision)
 }
 
 /// A familiar filename is not permission to replace it. Before following
@@ -995,38 +1085,63 @@ fn verify_owned_package(dir: &Path) -> Result<usize, String> {
 
 struct PackageTarget {
     dir: PathBuf,
-    previous: Files,
+    selected: FolderRevision,
+    staging: StagingPlan,
+    previous: PackageRevision,
     prompt_status: Option<String>,
 }
 
 impl PackageTarget {
     fn update(path: &Path) -> Result<Self, String> {
-        let dir = std::path::absolute(path).map_err(|e| io_error(path, e))?;
-        let previous = inspect_members(&dir)?;
-        if !previous.is_empty() && previous.len() != PAYLOADS.len() + INVENTORIES.len() {
-            return Err(format!(
-                "refusing to overwrite unverified game files in {}",
-                path.display()
-            ));
-        }
-        Ok(Self {
-            dir,
-            previous,
-            prompt_status: None,
-        })
+        Self::capture(path, true, None)
     }
 
     fn new_folder(path: &Path, create_missing_parents: bool) -> Result<Self, String> {
         check_folders(path)?;
         check_parent_folder(path, create_missing_parents)?;
         check_new_folder_target(path)?;
-        let mut target = Self::update(path)?;
-        target.prompt_status = Some(format!("Exported game to {}", path.display()));
-        Ok(target)
+        Self::capture(
+            path,
+            create_missing_parents,
+            Some(format!("Exported game to {}", path.display())),
+        )
+    }
+
+    fn capture(
+        path: &Path,
+        create_missing_parents: bool,
+        prompt_status: Option<String>,
+    ) -> Result<Self, String> {
+        let dir = std::path::absolute(path).map_err(|e| io_error(path, e))?;
+        let previous = PackageRevision::capture(&dir)?;
+        if !previous.files.is_empty() && previous.files.len() != PAYLOADS.len() + INVENTORIES.len()
+        {
+            return Err(format!(
+                "refusing to overwrite unverified game files in {}",
+                path.display()
+            ));
+        }
+        // An existing output can be a mount root or have a read-only parent.
+        // Stage inside it for updates. A new folder or an empty-folder prompt
+        // needs a sibling stage so the target stays absent or empty.
+        let selected = FolderRevision::capture(&dir)?;
+        let beside = if prompt_status.is_none() && selected.exists() {
+            dir.join(INVENTORIES[0])
+        } else {
+            dir.clone()
+        };
+        let staging = StagingPlan::beside(&beside, "package", create_missing_parents)?;
+        Ok(Self {
+            dir,
+            selected,
+            staging,
+            previous,
+            prompt_status,
+        })
     }
 
     fn check(&self) -> Result<(), String> {
-        if inspect_members(&self.dir)? != self.previous {
+        if PackageRevision::capture(&self.dir)? != self.previous {
             return Err(format!(
                 "game package changed before publication in {}",
                 self.dir.display()
@@ -1042,7 +1157,7 @@ impl PackageTarget {
                 return Err(format!("portable game package must not bundle {name}"));
             }
         }
-        Ok(())
+        self.selected.check()
     }
 
     fn stage(
@@ -1052,7 +1167,7 @@ impl PackageTarget {
         step: Step<'_>,
     ) -> Result<StagedPackage, String> {
         self.check()?;
-        if !self.previous.is_empty() {
+        if !self.previous.files.is_empty() {
             step(0.01, "checking the previous package")?;
             verify_owned_package(&self.dir).map_err(|e| {
                 format!(
@@ -1062,23 +1177,14 @@ impl PackageTarget {
             })?;
         }
         step(0.04, "preparing the package")?;
-        // Stage beside the entries we rename. An existing output may be a
-        // drive or mount root, or writable under a read-only parent. A new
-        // folder and the empty-folder prompt still need a sibling directory
-        // so the destination stays absent or empty until publication.
-        let beside = if self.prompt_status.is_none() && entry(&self.dir)?.is_some() {
-            self.dir.join(INVENTORIES[0])
-        } else {
-            self.dir.clone()
-        };
-        let folder = StagingDir::create(StagingDir::path_beside(&beside, "package"))?;
+        let folder = self.staging.create()?;
         let new = folder.file(NEW_PACKAGE);
-        let (summary, files) = inputs.build(&new, exe, step)?;
+        let (summary, verified) = inputs.build(&new, exe, step)?;
         step(0.99, "ready to publish the package")?;
         Ok(StagedPackage {
             target: self,
             folder,
-            files,
+            verified,
             summary,
         })
     }
@@ -1087,14 +1193,15 @@ impl PackageTarget {
 struct StagedPackage {
     target: PackageTarget,
     folder: StagingDir,
-    files: Files,
+    verified: PackageRevision,
     summary: String,
 }
 
 impl StagedPackage {
     fn publish(self) -> Result<String, String> {
+        self.folder.check_owner()?;
         let new = self.folder.file(NEW_PACKAGE);
-        if inspect_stage(&new)? != self.files {
+        if inspect_stage(&new)? != self.verified {
             return Err("staged game package changed before publication".into());
         }
         self.target.check()?;
@@ -1104,7 +1211,12 @@ impl StagedPackage {
                 format!("failed to move the game package to {}: {e}", dir.display())
             })?;
         } else {
-            replace_package(&self.folder, dir, &self.target.previous, &self.files)?;
+            replace_package(
+                &self.folder,
+                dir,
+                &self.target.previous.files,
+                &self.verified.files,
+            )?;
         }
         let mut status = self.target.prompt_status.unwrap_or(self.summary);
         if let Err(warning) = self.folder.cleanup() {
@@ -1426,7 +1538,7 @@ mod tests {
             }
         }
         let previous = inspect_members(&out).unwrap();
-        let staged = inspect_stage(&new).unwrap();
+        let staged = inspect_stage(&new).unwrap().files;
         for interrupt in members() {
             let mut change = Replacement::begin(&folder, &out, &previous, &staged).unwrap();
             for name in members() {
@@ -1498,6 +1610,127 @@ mod tests {
         drop(change);
         drop(folder);
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn f9_distinguishes_running_cancel_from_a_failed_install_with_recovery_backup() {
+        use crate::jobs_panel::{JobPhase, JobStatus};
+        use crate::modes_ui::{JobsPanelAction, ModeUiAction, render_jobs_panel};
+        use crate::viewport::{StudioFramebuffer, rgb};
+        use std::sync::mpsc;
+        use std::time::{Duration, Instant};
+
+        const TIMEOUT: Duration = Duration::from_secs(120);
+        let first = "assets/level.bslevel";
+        let last = "export_manifest.json";
+        for cancel in [true, false] {
+            let dir = scratch("package-f9-recovery");
+            let out = dir.join("game");
+            fs::create_dir_all(out.join("assets")).unwrap();
+            for name in [first, last] {
+                fs::write(out.join(name), "old").unwrap();
+            }
+            let mut app = DesktopStudioApp::new_cpu_preview();
+            let (entered, held) = mpsc::channel();
+            let (resume, wait) = mpsc::channel();
+            let target = out.clone();
+            let plan = StagingPlan::beside(&out, "package", false).unwrap();
+            let job = app
+                .start_action(BackgroundAction::PackageGame, move |step| {
+                    let folder = plan.create()?;
+                    let new = folder.file(NEW_PACKAGE);
+                    fs::create_dir_all(new.join("assets")).unwrap();
+                    for name in [first, last] {
+                        fs::write(new.join(name), "new").unwrap();
+                    }
+                    let previous = inspect_members(&target)?;
+                    let staged = inspect_members(&new)?;
+                    step(0.9, "checking staged files")?;
+                    entered.send(folder.file("")).unwrap();
+                    wait.recv_timeout(TIMEOUT).unwrap();
+                    step(1.0, "ready")?;
+                    Ok(Box::new(move |app: &mut DesktopStudioApp| {
+                        // The bridge merge is done. The owner has yet to publish
+                        // the files, and cancellation can no longer stop it.
+                        app.jobs_panel.refresh_jobs(&app.bg_pool);
+                        let job = app.jobs_panel.selected_job_id().unwrap();
+                        assert_eq!(app.jobs_panel.job_phase(job), Some(JobPhase::Publishing));
+                        assert_eq!(app.jobs_panel.jobs_summary().cancellable, 0);
+                        assert!(!app.jobs_panel.cancel_selected_in_pool(&app.bg_pool));
+
+                        let mut change = Replacement::begin(&folder, &target, &previous, &staged)?;
+                        change
+                            .backup(first, previous.get(first))?
+                            .install(&staged[first])?;
+                        let member = change.backup(last, previous.get(last))?;
+                        fs::write(target.join(last), "late occupant").unwrap();
+                        let error = member.install(&staged[last]).unwrap_err();
+                        Err(change.rollback_error(error))
+                    }))
+                })
+                .unwrap();
+            let stage = held.recv_timeout(TIMEOUT).unwrap();
+            let backup = stage.join(OLD_PACKAGE).join(last);
+            app.execute_mode_ui_action(ModeUiAction::JobsPanel(JobsPanelAction::Toggle))
+                .unwrap();
+            assert_eq!(app.jobs_panel.selected_job_id(), Some(job));
+            assert_eq!(app.jobs_panel.job_phase(job), Some(JobPhase::Running));
+            if cancel {
+                app.execute_mode_ui_action(ModeUiAction::JobsPanel(JobsPanelAction::Cancel))
+                    .unwrap();
+                assert_eq!(app.jobs_panel.job_phase(job), Some(JobPhase::Cancelling));
+            }
+            resume.send(()).unwrap();
+            let until = Instant::now() + TIMEOUT;
+            while !app.bg_pool.job_info(job).unwrap().completed {
+                assert!(Instant::now() < until);
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            assert_eq!(app.bg_pool.job_info(job).unwrap().succeeded, !cancel);
+            app.jobs_panel.refresh_jobs(&app.bg_pool);
+            if !cancel {
+                assert_eq!(app.jobs_panel.job_phase(job), Some(JobPhase::Ready));
+            }
+            app.step_and_render().unwrap();
+            app.execute_mode_ui_action(ModeUiAction::JobsPanel(JobsPanelAction::Refresh))
+                .unwrap();
+            assert_eq!(fs::read(out.join(first)).unwrap(), b"old");
+            if cancel {
+                assert_eq!(app.jobs_panel.job_phase(job), Some(JobPhase::Cancelled));
+                assert_eq!(fs::read(out.join(last)).unwrap(), b"old");
+                assert!(!stage.exists());
+            } else {
+                assert_eq!(app.jobs_panel.job_phase(job), Some(JobPhase::Failed));
+                let row = app.jobs_panel.selected_job().unwrap();
+                let JobStatus::Failed(reason) = &row.status else {
+                    panic!("{row:?}")
+                };
+                assert!(reason.contains("failed to restore"), "{reason}");
+                assert!(reason.ends_with(&backup.display().to_string()), "{reason}");
+                assert_eq!(&row.stage, reason);
+                assert_eq!(fs::read(out.join(last)).unwrap(), b"late occupant");
+                assert_eq!(fs::read(&backup).unwrap(), b"old");
+                // The recovery location remains visible even when a refresh
+                // replaces the transient status line.
+                let mut fb = StudioFramebuffer::new(1280, 720);
+                render_jobs_panel(&mut fb, &app.jobs_panel, app.active_studio, None, "");
+                let mut expected = StudioFramebuffer::new(1280, 720);
+                expected.fill_rect(324, 598, 632, 14, rgb(25, 34, 49));
+                let suffix: String = reason
+                    .chars()
+                    .skip(reason.chars().count().saturating_sub(85))
+                    .collect();
+                expected.draw_text(324, 598, 1, &format!("...{suffix}"), rgb(255, 135, 114));
+                for y in 598..612 {
+                    let start = y * 1280 + 324;
+                    assert!(
+                        fb.pixels()[start..start + 632] == expected.pixels()[start..start + 632],
+                        "missing recovery path on F9 line {y}"
+                    );
+                }
+            }
+            fs::remove_dir_all(dir).unwrap();
+        }
     }
 
     #[test]

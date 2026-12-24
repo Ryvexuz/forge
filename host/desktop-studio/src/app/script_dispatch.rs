@@ -20,7 +20,6 @@ use std::path::Path;
 use live_link::level::LevelBiome;
 
 use crate::app::package::StudioCliInputs;
-use crate::background_actions::MeshFormat;
 use crate::cad_workspace::OcctBrepPreset;
 use crate::image_import::default_decode_limits;
 use crate::modes_ui::ViewportMaterial;
@@ -234,8 +233,19 @@ fn handler_line<'a>(
     }
 }
 
+/// The caller of this dispatch. Workflows invoke `run_script_text` for each
+/// step, so even a workflow started in the palette gets sequential steps.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum CommandOrigin {
+    Script,
+    Palette,
+    /// A bound shortcut, document run or other direct UI command.
+    Ui,
+}
+
 /// One tokenized script line.
 struct ScriptLine<'a> {
+    origin: CommandOrigin,
     number: usize,
     /// The trimmed source text.
     text: &'a str,
@@ -268,7 +278,17 @@ impl ScriptLine<'_> {
 }
 
 impl DesktopStudioApp {
+    /// Mesh imports and game packages finish before the next line, even with
+    /// background UI actions enabled. CLI and agent calls use this path too.
     pub fn run_script_text(&mut self, script: &str) -> Result<ScriptOutput, String> {
+        self.run_script_from(script, CommandOrigin::Script)
+    }
+
+    pub(super) fn run_script_from(
+        &mut self,
+        script: &str,
+        origin: CommandOrigin,
+    ) -> Result<ScriptOutput, String> {
         self.flush_pending_paint()?;
         let mut out = ScriptOutput::default();
         for (idx, raw_line) in script.lines().enumerate() {
@@ -287,6 +307,7 @@ impl DesktopStudioApp {
                 tokenize(raw_line, spec).map_err(|e| format!("script line {number}: {e}"))?;
             let tokens: Vec<&str> = tokens.iter().map(AsRef::as_ref).collect();
             let line = ScriptLine {
+                origin,
                 number,
                 text,
                 tokens: &tokens,
@@ -356,7 +377,12 @@ impl DesktopStudioApp {
             VerbArea::Iw8Bridge => Some(self.iw8_bridge_command(tokens).map_err(at)?),
             VerbArea::Live if tokens[0] == MSH_STUDY_VERB => {
                 let run = prepare_msh_study(line).map_err(at)?;
-                Some(self.run_live(run).map_err(at)?)
+                // prepare_msh_study validated this exact path token, including
+                // quoted and relative paths. Keep it for the late source check.
+                Some(
+                    self.run_live_with_file(run, Some(Path::new(tokens[2])))
+                        .map_err(at)?,
+                )
             }
             VerbArea::Live => Some(self.live_command(tokens).map_err(at)?),
             VerbArea::Viewport => Some(self.viewport_verb(line).map_err(at)?),
@@ -415,21 +441,7 @@ impl DesktopStudioApp {
     fn viewport_verb(&mut self, line: &ScriptLine<'_>) -> Result<String, String> {
         match line.tokens {
             ["query", _] => return Ok(self.viewport_report()),
-            ["viewport_mesh", path] => {
-                let path = Path::new(path);
-                let is = |ext: &str| {
-                    path.extension()
-                        .is_some_and(|e| e.eq_ignore_ascii_case(ext))
-                };
-                let format = if is("obj") {
-                    MeshFormat::Obj
-                } else if is("glb") {
-                    MeshFormat::Glb
-                } else {
-                    return Err(format!("{} is not an .obj or .glb file", path.display()));
-                };
-                self.import_mesh_from_prompt(format, path)?;
-            }
+            ["viewport_mesh", path] => self.viewport_mesh_verb(line.origin, Path::new(path))?,
             ["viewport_path_trace", state] => self.set_path_tracing(on_or_off(state)?)?,
             ["viewport_env", path] => self.load_viewport_environment(Path::new(path))?,
             ["viewport_env_clear"] => self.clear_viewport_environment()?,
@@ -599,9 +611,7 @@ impl DesktopStudioApp {
                 self.apply_biome_palette();
             }
             ["set_nodegraph", blend, solid] => self.set_nodegraph(line, blend, solid)?,
-            ["package_game", dir] => {
-                self.export_portable_game_package(Path::new(dir), None)?;
-            }
+            ["package_game", dir] => self.package_game_verb(line.origin, Path::new(dir))?,
             _ => {
                 return Err(line.error(line.usage()));
             }

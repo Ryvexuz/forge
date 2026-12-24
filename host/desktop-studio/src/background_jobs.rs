@@ -43,12 +43,84 @@ static NEXT_JOB_ID: AtomicU64 = AtomicU64::new(1);
 
 type JobWork = Box<dyn FnOnce(BackgroundJobContext) -> Result<String, String> + Send + 'static>;
 
+/// A worker result, independent of cancellation requests and any later host
+/// publication. A running closure can return success or failure after a request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BackgroundJobOutcome {
+    Succeeded,
+    Failed,
+    Panicked,
+    /// Removed without starting the closure.
+    Cancelled,
+}
+
+/// Worker phase. No interpretation of the free-form status summary is needed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BackgroundJobPhase {
+    Queued,
+    Running,
+    Finished(BackgroundJobOutcome),
+}
+
+/// A coherent progress and phase sample for Studio's jobs panel.
+pub(crate) struct JobSnapshot {
+    pub(crate) info: BackgroundJobInfo,
+    pub(crate) phase: BackgroundJobPhase,
+    pub(crate) cancellation_requested: bool,
+}
+
+/// Read-only worker status retained across pruning, detachment and pool drop.
+/// The observer holds neither the closure nor a reference to the pool.
+#[derive(Clone)]
+pub struct BackgroundJobObserver {
+    shared: Arc<JobShared>,
+}
+
+impl BackgroundJobObserver {
+    pub(crate) fn snapshot(&self) -> JobSnapshot {
+        self.shared.snapshot()
+    }
+
+    #[must_use]
+    pub fn job_id(&self) -> u64 {
+        self.shared.id
+    }
+
+    #[must_use]
+    pub fn phase(&self) -> BackgroundJobPhase {
+        self.shared
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .phase
+    }
+
+    #[must_use]
+    pub fn cancellation_requested(&self) -> bool {
+        self.shared.cancel_flag.load(Ordering::SeqCst)
+    }
+
+    #[must_use]
+    pub fn info(&self) -> BackgroundJobInfo {
+        self.shared.info()
+    }
+}
+
 #[derive(Debug, Clone)]
 struct JobProgressState {
     progress: f32,
-    completed: bool,
-    succeeded: bool,
+    phase: BackgroundJobPhase,
     summary: String,
+}
+
+impl JobProgressState {
+    fn completed(&self) -> bool {
+        matches!(self.phase, BackgroundJobPhase::Finished(_))
+    }
+
+    fn succeeded(&self) -> bool {
+        self.phase == BackgroundJobPhase::Finished(BackgroundJobOutcome::Succeeded)
+    }
 }
 
 struct JobShared {
@@ -60,16 +132,20 @@ struct JobShared {
 }
 
 impl JobShared {
-    fn new(id: u64, label: String, initial_summary: &str) -> Self {
+    fn new(id: u64, label: String, phase: BackgroundJobPhase) -> Self {
         Self {
             id,
             label,
             cancel_flag: AtomicBool::new(false),
             state: Mutex::new(JobProgressState {
                 progress: 0.0,
-                completed: false,
-                succeeded: false,
-                summary: initial_summary.to_string(),
+                phase,
+                summary: match phase {
+                    BackgroundJobPhase::Queued => "queued",
+                    BackgroundJobPhase::Running => "running",
+                    BackgroundJobPhase::Finished(_) => unreachable!("new worker is not finished"),
+                }
+                .to_string(),
             }),
             done_cv: Condvar::new(),
         }
@@ -77,12 +153,25 @@ impl JobShared {
 
     fn info(&self) -> BackgroundJobInfo {
         let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        self.info_from(&st)
+    }
+
+    fn snapshot(&self) -> JobSnapshot {
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        JobSnapshot {
+            info: self.info_from(&st),
+            phase: st.phase,
+            cancellation_requested: self.cancel_flag.load(Ordering::SeqCst),
+        }
+    }
+
+    fn info_from(&self, st: &JobProgressState) -> BackgroundJobInfo {
         BackgroundJobInfo {
             job_id: self.id,
             label: self.label.clone(),
             progress: st.progress,
-            completed: st.completed,
-            succeeded: st.succeeded,
+            completed: st.completed(),
+            succeeded: st.succeeded(),
             summary: st.summary.clone(),
         }
     }
@@ -91,35 +180,28 @@ impl JobShared {
         self.state
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .completed
+            .completed()
     }
 
     fn wait(&self) -> BackgroundJobInfo {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        while !st.completed {
+        while !st.completed() {
             st = self.done_cv.wait(st).unwrap_or_else(|e| e.into_inner());
         }
-        BackgroundJobInfo {
-            job_id: self.id,
-            label: self.label.clone(),
-            progress: st.progress,
-            completed: st.completed,
-            succeeded: st.succeeded,
-            summary: st.summary.clone(),
-        }
+        self.info_from(&st)
     }
 
-    fn mark_finished(&self, succeeded: bool, summary: String) {
+    fn mark_finished(&self, result: BackgroundJobOutcome, summary: String) {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         st.progress = 1.0;
-        st.completed = true;
-        st.succeeded = succeeded;
+        st.phase = BackgroundJobPhase::Finished(result);
         st.summary = summary;
     }
 
     fn mark_running(&self) {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if !st.completed {
+        if !st.completed() {
+            st.phase = BackgroundJobPhase::Running;
             st.summary = "running".to_string();
         }
     }
@@ -136,7 +218,12 @@ struct RunnableJob {
     detached: bool,
 }
 
+/// Only a real window has a process-exit waiter. Every worker holds the
+/// pool until after its closure, result ownership and final callbacks unwind.
+pub(crate) type WindowLifetime = std::sync::mpsc::Sender<std::convert::Infallible>;
+
 struct PoolInner {
+    window: Option<WindowLifetime>,
     max_concurrent: usize,
     max_finished_jobs: usize,
     running_workers: usize,
@@ -184,9 +271,9 @@ impl PoolInner {
     }
 }
 
-enum JobOutcome {
-    Succeeded(String),
-    Failed(String),
+struct JobOutcome {
+    result: BackgroundJobOutcome,
+    summary: String,
 }
 
 fn panic_payload_message(payload: Box<dyn Any + Send>) -> String {
@@ -204,9 +291,18 @@ fn execute_job(shared: &Arc<JobShared>, work: JobWork) -> JobOutcome {
         shared: Arc::clone(shared),
     };
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || work(ctx))) {
-        Ok(Ok(summary)) => JobOutcome::Succeeded(summary),
-        Ok(Err(err)) => JobOutcome::Failed(format!("error: {err}")),
-        Err(payload) => JobOutcome::Failed(format!("panic: {}", panic_payload_message(payload))),
+        Ok(Ok(summary)) => JobOutcome {
+            result: BackgroundJobOutcome::Succeeded,
+            summary,
+        },
+        Ok(Err(err)) => JobOutcome {
+            result: BackgroundJobOutcome::Failed,
+            summary: format!("error: {err}"),
+        },
+        Err(payload) => JobOutcome {
+            result: BackgroundJobOutcome::Panicked,
+            summary: format!("panic: {}", panic_payload_message(payload)),
+        },
     }
 }
 
@@ -222,7 +318,7 @@ fn pop_next_runnable(
             inner.record_finished(candidate.shared.id);
             candidate
                 .shared
-                .mark_finished(false, "cancelled".to_string());
+                .mark_finished(BackgroundJobOutcome::Cancelled, "cancelled".to_string());
             cancelled_queued.push((candidate.shared, candidate.work));
             continue;
         }
@@ -266,10 +362,7 @@ fn finish_and_claim_next(
         if next_job.is_none() {
             inner.running_workers = inner.running_workers.saturating_sub(1);
         }
-        match outcome {
-            JobOutcome::Succeeded(summary) => finished.mark_finished(true, summary),
-            JobOutcome::Failed(summary) => finished.mark_finished(false, summary),
-        }
+        finished.mark_finished(outcome.result, outcome.summary);
         next_job
     };
     drop_and_notify_cancelled(cancelled_queued);
@@ -308,6 +401,14 @@ pub struct BackgroundJobHandle {
 }
 
 impl BackgroundJobHandle {
+    /// Observe completion without taking ownership of the handle.
+    #[must_use]
+    pub fn observer(&self) -> BackgroundJobObserver {
+        BackgroundJobObserver {
+            shared: Arc::clone(&self.shared),
+        }
+    }
+
     #[must_use]
     pub fn info(&self) -> BackgroundJobInfo {
         self.shared.info()
@@ -330,7 +431,8 @@ impl BackgroundJobHandle {
             let mut inner = pool.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(pos) = inner.queue.iter().position(|q| q.shared.id == self.id) {
                 let job = inner.queue.remove(pos).expect("valid queue index");
-                job.shared.mark_finished(false, "cancelled".to_string());
+                job.shared
+                    .mark_finished(BackgroundJobOutcome::Cancelled, "cancelled".to_string());
                 cancelled_work = Some(job.work);
             }
         }
@@ -359,11 +461,16 @@ impl BackgroundJobContext {
     }
 
     pub fn set_progress(&self, progress: f32, summary: impl Into<String>) {
+        let summary = summary.into();
         let mut st = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        // A cloned context can outlive the closure that received it.
+        if st.completed() {
+            return;
+        }
         if progress.is_finite() {
             st.progress = progress.clamp(0.0, 1.0);
         }
-        st.summary = summary.into();
+        st.summary = summary;
     }
 }
 
@@ -406,6 +513,7 @@ impl BackgroundComputePool {
     pub fn with_limits(max_concurrent: usize, max_finished_jobs: usize) -> Self {
         Self {
             inner: Arc::new(Mutex::new(PoolInner {
+                window: None,
                 max_concurrent: max_concurrent.max(1),
                 max_finished_jobs,
                 running_workers: 0,
@@ -413,6 +521,24 @@ impl BackgroundComputePool {
                 jobs: Vec::new(),
                 queue: VecDeque::new(),
             })),
+        }
+    }
+
+    pub(crate) fn attach_window(&mut self, window: WindowLifetime) {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).window = Some(window);
+    }
+
+    /// Project replacement cancels the old pool without waiting on writes.
+    /// Both pools belong to the same window until their last worker exits.
+    pub(crate) fn inherit_window(&mut self, previous: &Self) {
+        let window = previous
+            .inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .window
+            .clone();
+        if let Some(window) = window {
+            self.attach_window(window);
         }
     }
 
@@ -479,6 +605,20 @@ impl BackgroundComputePool {
     where
         F: FnOnce(BackgroundJobContext) -> Result<String, String> + Send + 'static,
     {
+        self.spawn_observed_job(label, work)
+            .map(|observer| observer.job_id())
+    }
+
+    /// Submit using the same FIFO and limits as [`Self::spawn_job`]. The
+    /// returned observer works even for fast jobs with zero history retention.
+    pub fn spawn_observed_job<F>(
+        &mut self,
+        label: impl Into<String>,
+        work: F,
+    ) -> Result<BackgroundJobObserver, String>
+    where
+        F: FnOnce(BackgroundJobContext) -> Result<String, String> + Send + 'static,
+    {
         let id = NEXT_JOB_ID.fetch_add(1, Ordering::Relaxed);
         let label = label.into();
 
@@ -486,21 +626,30 @@ impl BackgroundComputePool {
         let max_finished = inner.max_finished_jobs;
         inner.prune_finished_to(max_finished);
 
-        if inner.running_workers < inner.max_concurrent {
-            let shared = Arc::new(JobShared::new(id, label.clone(), "running"));
-            inner.jobs.push(PoolJobEntry {
-                shared: Arc::clone(&shared),
-                finished_seq: None,
-            });
+        let run = inner.running_workers < inner.max_concurrent;
+        let phase = if run {
+            BackgroundJobPhase::Running
+        } else {
+            BackgroundJobPhase::Queued
+        };
+        let shared = Arc::new(JobShared::new(id, label, phase));
+        let observer = BackgroundJobObserver {
+            shared: Arc::clone(&shared),
+        };
+        inner.jobs.push(PoolJobEntry {
+            shared: Arc::clone(&shared),
+            finished_seq: None,
+        });
+        let runnable = RunnableJob {
+            shared,
+            work: Box::new(work),
+            detached: false,
+        };
+        if run {
             inner.running_workers += 1;
             drop(inner);
 
             let pool_ref = Arc::clone(&self.inner);
-            let runnable = RunnableJob {
-                shared,
-                work: Box::new(work),
-                detached: false,
-            };
             let spawn_res = thread::Builder::new()
                 .name(format!("bs-bg-job-{id}"))
                 .spawn(move || worker_loop(pool_ref, Some(runnable)));
@@ -509,22 +658,15 @@ impl BackgroundComputePool {
                 let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
                 inner.running_workers = inner.running_workers.saturating_sub(1);
                 inner.jobs.retain(|e| e.shared.id != id);
-                return Err(format!("failed to spawn background job '{label}': {err}"));
+                return Err(format!(
+                    "failed to spawn background job '{}': {err}",
+                    observer.shared.label
+                ));
             }
-            Ok(id)
         } else {
-            let shared = Arc::new(JobShared::new(id, label, "queued"));
-            inner.jobs.push(PoolJobEntry {
-                shared: Arc::clone(&shared),
-                finished_seq: None,
-            });
-            inner.queue.push_back(RunnableJob {
-                shared,
-                work: Box::new(work),
-                detached: false,
-            });
-            Ok(id)
+            inner.queue.push_back(runnable);
         }
+        Ok(observer)
     }
 
     /// Requests cancellation of a pool-owned job by ID.
@@ -546,7 +688,8 @@ impl BackgroundComputePool {
             if let Some(pos) = inner.queue.iter().position(|q| q.shared.id == id) {
                 let job = inner.queue.remove(pos).expect("valid queue index");
                 inner.record_finished(id);
-                job.shared.mark_finished(false, "cancelled".to_string());
+                job.shared
+                    .mark_finished(BackgroundJobOutcome::Cancelled, "cancelled".to_string());
                 cancelled_queued = Some((job.shared, job.work));
             }
             true
@@ -612,6 +755,19 @@ impl BackgroundComputePool {
             .len()
     }
 
+    /// Observe a retained record without taking it out of the pool.
+    #[must_use]
+    pub fn observe(&self, id: u64) -> Option<BackgroundJobObserver> {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner
+            .jobs
+            .iter()
+            .find(|entry| entry.shared.id == id)
+            .map(|entry| BackgroundJobObserver {
+                shared: Arc::clone(&entry.shared),
+            })
+    }
+
     #[must_use]
     pub fn job_info(&self, id: u64) -> Option<BackgroundJobInfo> {
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -626,6 +782,15 @@ impl BackgroundComputePool {
     pub fn snapshot(&self) -> Vec<BackgroundJobInfo> {
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner.jobs.iter().map(|e| e.shared.info()).collect()
+    }
+
+    pub(crate) fn snapshot_with_phases(&self) -> Vec<JobSnapshot> {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner
+            .jobs
+            .iter()
+            .map(|entry| entry.shared.snapshot())
+            .collect()
     }
 
     /// Removes all finished job records from pool history while preserving all running
@@ -688,8 +853,10 @@ impl Drop for BackgroundComputePool {
                     remaining.push_back(job);
                 } else {
                     job.shared.cancel_flag.store(true, Ordering::SeqCst);
-                    job.shared
-                        .mark_finished(false, "cancelled: pool dropped".to_string());
+                    job.shared.mark_finished(
+                        BackgroundJobOutcome::Cancelled,
+                        "cancelled: pool dropped".to_string(),
+                    );
                     cancelled_queued.push((job.shared, job.work));
                 }
             }

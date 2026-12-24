@@ -18,16 +18,37 @@
 //! completion from the old project never runs in the new one.
 
 use std::collections::VecDeque;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use crate::DesktopStudioApp;
-use crate::bridge_jobs::{BridgeJob, BridgeJobContext};
-use crate::geo_real_import::GEO_IMPORTED_TERRAIN_DOC_KEY;
+use crate::agent_studio_tools::access::FilePolicy;
+use crate::bridge_jobs::{BridgeJob, BridgeJobContext, BridgeJobError};
+use crate::geo_real_import::{
+    self, GEO_IMPORTED_TERRAIN_DOC_KEY, LAST_IMPORTED_TERRAIN_GRID_URI, LAST_IMPORTED_TERRAIN_URI,
+};
 use crate::iw6_script::clean;
+use crate::jobs_panel::{JobCancelToken, PublicationOutcome};
 pub use crate::live_adapters::sim_case;
 use crate::live_script::{BridgeCall, Destination, LIVE_VERBS, LiveOutput, LiveRun, StagedOutput};
+use crate::project_docs::artifact_index::ArtifactIndex;
 use crate::studio_shell::StudioId;
+use crate::{DesktopStudioApp, SessionIdentity, project_docs};
+use asset_db::AssetRecord;
+use foundation::sha256::sha256;
+
+/// The script reports the same diagnostic in either case. F9 also distinguishes
+/// a stale result from a failure to compute or install a current result.
+enum LiveFailure {
+    Failed(String),
+    Discarded(String),
+    Cancelled,
+}
+
+impl From<String> for LiveFailure {
+    fn from(message: String) -> Self {
+        Self::Failed(message)
+    }
+}
 
 type Completion = Box<dyn FnOnce(&mut DesktopStudioApp) + Send>;
 
@@ -61,17 +82,259 @@ struct FinishedRun {
     status: String,
 }
 
+/// The owner rechecks only this run's inputs. Editing a different studio,
+/// adding another run's artifacts or moving the playhead need not block it.
+type SourceCheck = Box<dyn FnOnce(&DesktopStudioApp) -> Result<bool, String> + Send>;
+
+fn watch_source<T: PartialEq + Send + 'static>(
+    app: &DesktopStudioApp,
+    read: impl Fn(&DesktopStudioApp) -> Result<T, String> + Send + 'static,
+) -> Result<SourceCheck, String> {
+    let initial = read(app)?;
+    Ok(Box::new(move |app| Ok(initial == read(app)?)))
+}
+
+/// Compare file identity and revision without rereading large movies or meshes
+/// on the frame thread. This is a stale-input check, not a filesystem lock.
+#[derive(PartialEq)]
+struct InputFile {
+    path: PathBuf,
+    bytes: u64,
+    modified: std::time::SystemTime,
+    #[cfg(unix)]
+    identity: (u64, u64, i64, i64),
+    #[cfg(not(unix))]
+    created: Option<std::time::SystemTime>,
+}
+
+fn input_file(app: &DesktopStudioApp, path: &Path) -> Result<InputFile, String> {
+    file_revision(app.session_files.policy.as_ref(), path)
+}
+
+fn file_revision(policy: Option<&FilePolicy>, path: &Path) -> Result<InputFile, String> {
+    #[cfg(unix)]
+    use std::os::unix::fs::MetadataExt;
+    let failed = |e| format!("cannot check {}: {e}", path.display());
+    let path = std::path::absolute(path).map_err(failed)?;
+    if let Some(policy) = policy {
+        policy.check(&path)?;
+    }
+    let meta = path.metadata().map_err(failed)?;
+    if !meta.is_file() {
+        return Err(format!("{} is no longer a file", path.display()));
+    }
+    Ok(InputFile {
+        path,
+        bytes: meta.len(),
+        modified: meta.modified().map_err(failed)?,
+        #[cfg(unix)]
+        identity: (meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec()),
+        #[cfg(not(unix))]
+        created: meta.created().ok(),
+    })
+}
+
+/// Pin a user's file choice before handing a read to the pool. In particular
+/// a DEM may be replaced while waiting in the queue or during a long warp.
+pub(crate) struct LiveFile {
+    selected: InputFile,
+    policy: Option<FilePolicy>,
+}
+
+impl LiveFile {
+    pub(crate) fn capture(app: &DesktopStudioApp, path: &Path) -> Result<Self, String> {
+        Ok(Self {
+            selected: input_file(app, path)?,
+            policy: app.session_files.policy.clone(),
+        })
+    }
+
+    pub(crate) fn read<T>(
+        self,
+        load: impl FnOnce(&Path) -> Result<T, String>,
+    ) -> Result<T, String> {
+        let path = &self.selected.path;
+        let check = || {
+            if file_revision(self.policy.as_ref(), path)? != self.selected {
+                return Err(format!("live source changed: {}", path.display()));
+            }
+            Ok(())
+        };
+        check()?;
+        let result = load(path);
+        check()?;
+        result
+    }
+}
+
+#[derive(PartialEq)]
+struct TerrainSource {
+    // A successful live publication also updates this project document.
+    document: Option<String>,
+    imported: Option<AssetRecord>,
+    grid: Option<AssetRecord>,
+    file: Option<InputFile>,
+    preset: Option<(String, u32, u64)>,
+}
+
+fn terrain_source(
+    app: &DesktopStudioApp,
+    explicit: Option<&Path>,
+) -> Result<TerrainSource, String> {
+    let doc = &app.workspace.context.doc;
+    let mut source = TerrainSource {
+        document: app.project_doc(GEO_IMPORTED_TERRAIN_DOC_KEY),
+        imported: doc.db.get_by_uri(LAST_IMPORTED_TERRAIN_URI).cloned(),
+        grid: None,
+        file: None,
+        preset: None,
+    };
+    if let Some(path) = explicit {
+        source.file = Some(input_file(app, path)?);
+    } else if let Some(info) = app.remembered_geo_terrain()? {
+        // Match the bridge's actual input. A cached warp remains usable even
+        // when the original raster is offline.
+        if geo_real_import::last_imported_terrain_grid(doc)?
+            .is_some_and(|grid| grid.asset_name == info.name)
+        {
+            source.grid = doc.db.get_by_uri(LAST_IMPORTED_TERRAIN_GRID_URI).cloned();
+        } else {
+            source.file = Some(input_file(app, &info.dem_path)?);
+        }
+    } else {
+        let geo = &app.workspace.interactive.geo;
+        source.preset = Some((
+            geo.preset_name().to_owned(),
+            geo.elevation_scale.to_bits(),
+            geo.seed,
+        ));
+    }
+    Ok(source)
+}
+
+fn watch_live_inputs(
+    app: &DesktopStudioApp,
+    run: &LiveRun,
+    input: Option<&Path>,
+) -> Result<SourceCheck, String> {
+    // A blocking script holds exclusive access to all documents throughout
+    // computation. File-backed sources can still change independently.
+    // Both Sim paths also validate preexisting dependencies before dispatch.
+    if !app.live_runs.background && !matches!(run.area, "msh" | "geo" | "media" | "daw" | "sim") {
+        return Ok(Box::new(|_| Ok(true)));
+    }
+    match run.area {
+        "game" => {
+            let name = run.name.clone();
+            watch_source(app, move |app| Ok(app.export_playable_level(&name)))
+        }
+        "dcc" => watch_source(app, |app| {
+            Ok(app.model.as_ref().map(|m| sha256(m.serialize().as_bytes())))
+        }),
+        "image" => watch_source(app, |app| {
+            let canvas = &app.workspace.interactive.paint;
+            Ok(match app.image_layer_digest() {
+                Some(digest) => (Some(digest), None),
+                None => (
+                    None,
+                    Some((
+                        canvas.width,
+                        canvas.height,
+                        sha256(canvas.pixels.as_flattened()),
+                    )),
+                ),
+            })
+        }),
+        "eda" => watch_source(app, |app| {
+            app.eda_board_doc()
+                .map(|board| board.revision_sha256())
+                .transpose()
+        }),
+        "cad" => watch_source(app, |app| {
+            app.active_cad_part()
+                .map(|part| Ok((part.revision(), part.state_digest()?)))
+                .transpose()
+        }),
+        "sim" => {
+            let name = run.name.clone();
+            watch_source(app, move |app| {
+                sim_case::check_manifest_edges(&app.workspace.context.doc.db, &name)?;
+                project_docs::sim_analysis::dirty_digest(app)
+            })
+        }
+        "geo" => {
+            let file = input.map(Path::to_owned);
+            let mut initial = terrain_source(app, file.as_deref())?;
+            Ok(Box::new(move |app| {
+                let current = terrain_source(app, file.as_deref())?;
+                // A sibling run may have synced the imported terrain while
+                // we were queued. Accept exactly that document, still checking
+                // the import record, grid and any external source revision.
+                if initial.document != current.document
+                    && let Some(info) =
+                        geo_real_import::last_imported_terrain(&app.workspace.context.doc)?
+                {
+                    initial.document = Some(geo_real_import::encode_remembered_terrain(&info)?);
+                }
+                Ok(initial == current)
+            }))
+        }
+        "msh" => {
+            let path = input.ok_or("missing MSH source path")?.to_owned();
+            watch_source(app, move |app| input_file(app, &path))
+        }
+        "daw" => {
+            use crate::live_adapters::daw_mixdown::capture_inserts;
+
+            let ws = app.daw_workspace().ok_or("no DAW song is open")?;
+            // Keep allocation identity, not the PCM owned by a cancelled or
+            // finished render. This weak reference also prevents Arc::get_mut
+            // from editing a ready result's source in place before adoption.
+            let project = Arc::downgrade(&ws.project_snapshot());
+            let bpm = ws.bpm().to_bits();
+            let plugins = capture_inserts(ws).map_err(|e| e.to_string())?;
+            Ok(Box::new(move |app| {
+                let Some(ws) = app.daw_workspace() else {
+                    return Ok(false);
+                };
+                // Master controls live outside Project. Normalization absorbs
+                // positive gain, but a muted master cannot be delivered.
+                Ok(project.ptr_eq(&Arc::downgrade(&ws.project_snapshot()))
+                    && bpm == ws.bpm().to_bits()
+                    && !ws.master_mute()
+                    && ws.master_gain() != 0.0
+                    && plugins == capture_inserts(ws).map_err(|e| e.to_string())?)
+            }))
+        }
+        "media" => watch_source(app, |app| {
+            let clips = &app.workspace.interactive.media.clips;
+            let bound = app.media_import.bindings(clips);
+            let mut files = Vec::with_capacity(bound.len());
+            for binding in bound.values() {
+                app.media_import.access.check(&binding.path)?;
+                files.push(input_file(app, &binding.path)?);
+            }
+            Ok((project_docs::media_ws::delivery_digest(app, &bound)?, files))
+        }),
+        area => Err(format!("unknown live source {area}")),
+    }
+}
+
 /// A live run that has not been published yet.
 struct ActiveRun {
     /// The project that was open when the run started.
     project: PathBuf,
+    session: SessionIdentity,
+    source: SourceCheck,
+    index: ArtifactIndex,
     area: &'static str,
     destination: Destination,
     /// `<area>/<name>`, for messages.
     title: String,
-    /// The folder the worker writes into.
-    staging: PathBuf,
     job: BridgeJob<FinishedRun, String>,
+    // The generic bridge claim only merges into our private DB clone. Keep
+    // the host token live through validation of the public file set.
+    cancel: Option<JobCancelToken>,
 }
 
 /// The app's background live runs.
@@ -93,9 +356,10 @@ impl State {
 impl Drop for State {
     /// The project is closing. Nothing that is still running gets published.
     fn drop(&mut self) {
-        for run in self.active.drain(..) {
+        // The queued closure, running writer or completed result owns its
+        // StagedOutput until it stops. Never race that owner to delete files.
+        for run in &self.active {
             run.job.cancel();
-            run.destination.clear_abandoned(&run.staging);
         }
     }
 }
@@ -112,7 +376,7 @@ fn run_bridge(
         files,
         reply,
         status,
-    } = bridge(ctx, &output.bridge_dir(), db)?;
+    } = output.write_bridge(|dir| bridge(ctx, dir, db))?;
     let count = files.len();
     for (index, (uri, staged)) in files.into_iter().enumerate() {
         let checked = index as f32 / count as f32;
@@ -143,6 +407,17 @@ fn add_publication_notice(status: &mut String, area: &str, notice: &str) {
 }
 
 impl DesktopStudioApp {
+    /// Called only after a replacement was validated and installed. Queued
+    /// jobs must not start reading files or loading plug-ins from the retired
+    /// session. Finished jobs still report their discarded results on drain.
+    pub(crate) fn retire_session_live_runs(&self) {
+        for run in &self.live_runs.active {
+            if run.session == self.session_identity && !run.job.is_finished() {
+                run.job.cancel_in_pool(&self.bg_pool);
+            }
+        }
+    }
+
     /// The live verb for the open document and the arguments Studio can fill in.
     /// `true` means the verb still needs input only the user has.
     pub(crate) fn live_document_verb(&self) -> Option<(&'static str, &'static str, bool)> {
@@ -187,27 +462,35 @@ impl DesktopStudioApp {
     /// Waits for the job and returns its reply, or returns the job's number at
     /// once when the UI asked for the run.
     pub(crate) fn run_live(&mut self, run: LiveRun) -> Result<String, String> {
-        let run = self.spawn_live(run)?;
+        self.run_live_with_file(run, None)
+    }
+
+    pub(crate) fn run_live_with_file(
+        &mut self,
+        run: LiveRun,
+        input: Option<&Path>,
+    ) -> Result<String, String> {
+        let run = self.spawn_live(run, input)?;
         if self.live_runs.background {
             Ok(self.track_live(run))
         } else {
-            self.publish_live(run)
+            self.publish_live(run).map_err(|error| match error {
+                LiveFailure::Failed(message) | LiveFailure::Discarded(message) => message,
+                LiveFailure::Cancelled => BridgeJobError::<String>::Cancelled.to_string(),
+            })
         }
     }
 
-    fn spawn_live(&mut self, run: LiveRun) -> Result<ActiveRun, String> {
+    fn spawn_live(&mut self, run: LiveRun, input: Option<&Path>) -> Result<ActiveRun, String> {
         let project = self
             .project_path()
             .ok_or("save the project first (project_save_as <path>)")?;
         let destination = Destination::new(&project, run.area, &run.name)?;
         let title = format!("{}/{}", run.area, run.name);
         let target = destination.path();
-        if let Some(other) = self
-            .live_runs
-            .active
-            .iter()
-            .find(|active| active.destination.path() == target)
-        {
+        if let Some(other) = self.live_runs.active.iter().find(|active| {
+            active.session == self.session_identity && active.destination.path() == target
+        }) {
             let state = if other.job.is_cancelled() {
                 "still stopping"
             } else {
@@ -219,35 +502,42 @@ impl DesktopStudioApp {
             ));
         }
         // Publishing reads the index again. A damaged one is refused up front.
-        self.artifact_index()?;
-
+        let index = self.artifact_index()?;
+        let source = watch_live_inputs(self, &run, input)?;
         let output = StagedOutput::create(destination.clone())?;
-        let staging = output.staging().to_owned();
         let bridge = run.bridge;
-        let job = BridgeJob::spawn_with_context(
+        let job = BridgeJob::spawn_derived(
             &mut self.bg_pool,
             format!("live-{}-{}", run.area, run.name),
-            move |ctx, db| run_bridge(ctx, db, bridge, output),
+            &self.workspace.context.doc.db,
+            move |ctx, _, db| {
+                let result = run_bridge(ctx, db, bridge, output)?;
+                // The bridge owns every record in its initially empty DB,
+                // including dependencies with no corresponding file.
+                let records = db.records().map(|record| record.id).collect();
+                Ok((result, records))
+            },
         )
         .map_err(|e| e.to_string())?;
         Ok(ActiveRun {
             project,
+            session: self.session_identity.clone(),
+            source,
+            index,
             area: run.area,
             destination,
             title,
-            staging,
             job,
+            cancel: None,
         })
     }
 
     /// Leaves `run` to the frame loop and the jobs panel.
-    fn track_live(&mut self, run: ActiveRun) -> String {
+    fn track_live(&mut self, mut run: ActiveRun) -> String {
         let job_id = run.job.job_id();
         // Unlike the pool's flag, the token also stops a finished run that has
         // not been published.
-        let token = run.job.cancel_token();
-        self.jobs_panel
-            .register_cancel_fn(job_id, move || token.cancel());
+        run.cancel = Some(self.jobs_panel.register_publication(&run.job));
         let completions = self.live_runs.completions();
         run.job
             .on_finished(move || completions.push(move |app| app.finish_tracked_live(job_id)));
@@ -262,25 +552,46 @@ impl DesktopStudioApp {
             return;
         };
         let run = active.remove(at);
-        self.jobs_panel.unregister_cancel_token(job_id);
         let title = run.title.clone();
-        let cancelled = run.job.is_cancelled();
-        match self.publish_live(run) {
-            Ok(_) => {}
-            Err(_) if cancelled => self.mode_status = format!("Cancelled live run {title}"),
-            Err(message) => self.show_ui_error(&format!("Live run {title} failed"), &message),
+        let current = run.session == self.session_identity;
+        let status = match self.publish_live(run) {
+            Ok(_) => PublicationOutcome::Published,
+            Err(LiveFailure::Cancelled) => {
+                if current {
+                    self.mode_status = format!("Cancelled live run {title}");
+                }
+                PublicationOutcome::Cancelled
+            }
+            Err(LiveFailure::Discarded(message)) => PublicationOutcome::Discarded(message),
+            Err(LiveFailure::Failed(message)) => PublicationOutcome::Failed(message),
+        };
+        if current
+            && let PublicationOutcome::Failed(message) | PublicationOutcome::Discarded(message) =
+                &status
+        {
+            self.show_ui_error(&format!("Live run {title} failed"), message);
         }
+        self.jobs_panel
+            .finish_publication(job_id, status, &self.bg_pool);
         if self.jobs_panel.is_open()
             && let Err(message) = self.refresh_jobs_panel()
+            && current
         {
             self.show_ui_error("Jobs panel", &message);
         }
     }
 
     /// Waits for `run` and publishes its result into the open project.
-    fn publish_live(&mut self, run: ActiveRun) -> Result<String, String> {
-        if self.project_path().as_ref() != Some(&run.project) {
-            return Err("another project is open now, so its result was discarded".into());
+    fn publish_live(&mut self, run: ActiveRun) -> Result<String, LiveFailure> {
+        if run.job.is_cancelled() {
+            return Err(LiveFailure::Cancelled);
+        }
+        if self.session_identity != run.session
+            || self.project_path().as_ref() != Some(&run.project)
+        {
+            return Err(LiveFailure::Discarded(
+                "another project is open now, so its result was discarded".into(),
+            ));
         }
         let mut db = self.workspace.context.doc.db.clone();
         let FinishedRun {
@@ -290,40 +601,82 @@ impl DesktopStudioApp {
         } = run
             .job
             .wait_and_commit(&mut db)
-            .map_err(|e| e.to_string())?
+            .map_err(|err| match err {
+                BridgeJobError::Cancelled => LiveFailure::Cancelled,
+                other => LiveFailure::Failed(other.to_string()),
+            })?
             .output;
 
         let mut index = self.artifact_index()?;
+        output
+            .check_destination(&run.index, &index)
+            .map_err(LiveFailure::Discarded)?;
         let old_count = index.len();
-        let prev_geo_doc = if run.area == "geo" {
-            let prev = self.project_doc(GEO_IMPORTED_TERRAIN_DOC_KEY);
-            let _ = self.sync_remembered_geo_terrain_doc()?;
-            Some(prev)
-        } else {
-            None
+        let mut prev_geo_doc = None;
+        let before_install = || {
+            // Hashing the old destinations may itself take long enough for a
+            // source to change or for a detached panel token to be cancelled.
+            let cancelled = || {
+                run.cancel
+                    .as_ref()
+                    .is_some_and(JobCancelToken::is_cancelled)
+            };
+            if cancelled() {
+                return Err(LiveFailure::Cancelled);
+            }
+            let current = (run.source)(self);
+            if cancelled() {
+                return Err(LiveFailure::Cancelled);
+            }
+            if !current.map_err(|err| {
+                LiveFailure::Discarded(format!(
+                    "source check failed, so the result was discarded: {err}"
+                ))
+            })? {
+                return Err(LiveFailure::Discarded(
+                    "the live source changed, so its result was discarded".into(),
+                ));
+            }
+            if run.area == "geo" {
+                let prev = self.project_doc(GEO_IMPORTED_TERRAIN_DOC_KEY);
+                self.sync_remembered_geo_terrain_doc()?;
+                prev_geo_doc = Some(prev);
+            }
+            Ok(())
         };
-        let publish_result = output.publish(&mut index).and_then(|(files, changed)| {
-            let added = index.len() > old_count;
-            self.set_artifact_index(index)?;
-            Ok((files, changed, added))
-        });
+        let publish_result =
+            output
+                .publish_checked(&mut index, before_install)
+                .and_then(|(files, changed)| {
+                    let added = index.len() > old_count;
+                    self.set_artifact_index(index)?;
+                    Ok((files, changed, added))
+                });
         let (files, changed, added) = match publish_result {
             Ok(result) => result,
-            Err(err) => {
+            Err(LiveFailure::Failed(mut err)) => {
                 if let Some(prev) = prev_geo_doc {
                     match prev {
                         Some(text) => {
-                            let _ = self.set_project_doc(GEO_IMPORTED_TERRAIN_DOC_KEY, text);
+                            if let Err(restore) =
+                                self.set_project_doc(GEO_IMPORTED_TERRAIN_DOC_KEY, text)
+                            {
+                                err.push_str(&format!(
+                                    "; failed to restore terrain document: {restore}"
+                                ));
+                            }
                         }
                         None => {
                             let _ = self.remove_project_doc(GEO_IMPORTED_TERRAIN_DOC_KEY);
                         }
                     }
                 }
-                return Err(output.rollback_error(err));
+                return Err(LiveFailure::Failed(output.rollback_error(err)));
             }
+            // The final guard failed before any install or document mutation.
+            Err(error) => return Err(error),
         };
-        output.keep();
+        let cleanup = output.keep();
         self.workspace.context.doc.db = db;
         self.mode_status = status;
         let mut response = format!(
@@ -339,6 +692,11 @@ impl DesktopStudioApp {
             add_publication_notice(&mut self.mode_status, run.area, warning);
             response.push_str(";warning=");
             response.push_str(warning);
+        }
+        if let Some(warning) = cleanup {
+            add_publication_notice(&mut self.mode_status, run.area, &warning);
+            response.push_str(";cleanup_warning=");
+            response.push_str(&clean(&warning));
         }
         Ok(response)
     }
@@ -408,5 +766,63 @@ mod tests {
         queue.push(|app| app.mode_status = "stale".into());
         app.step_and_render().expect("render");
         assert_eq!(app.mode_status, "New untitled project");
+    }
+}
+
+#[cfg(test)]
+mod live_generation {
+    use super::*;
+    use std::fs;
+    use std::sync::mpsc::channel;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn dropping_the_app_cannot_remove_a_running_writers_staging_directory() {
+        let root = crate::scratch::create_dir(
+            foundation::native::resolve_scratch_dir(None),
+            "live-shutdown",
+        );
+        let mut app = DesktopStudioApp::new_cpu_preview();
+        app.save_project_as(&root.join("late.bssession")).unwrap();
+        let (started, ready) = channel();
+        let (release, wait) = channel();
+        let (written, outcome) = channel();
+        let run = LiveRun {
+            area: "geo",
+            name: "late".into(),
+            bridge: Box::new(move |ctx, dir, _| {
+                ctx.live_step(0.1, "writing")?;
+                let dir = dir.begin()?;
+                fs::write(dir.join("first.bin"), [17; 200]).unwrap();
+                started.send(dir.to_owned()).unwrap();
+                wait.recv_timeout(Duration::from_secs(30)).unwrap();
+                // A native write can complete before its next cancellation point.
+                written
+                    .send(fs::write(dir.join("last.bin"), [42; 200]))
+                    .unwrap();
+                ctx.live_step(0.8, "finished writing")?;
+                Err("expected cancellation on close".into())
+            }),
+        };
+        app.with_background_live_runs("geo_live_terrain late", |app| app.run_live(run))
+            .unwrap();
+        let dir = ready.recv_timeout(Duration::from_secs(30)).unwrap();
+        drop(app);
+        let first = fs::read(dir.join("first.bin"));
+        release.send(()).unwrap();
+        outcome
+            .recv_timeout(Duration::from_secs(30))
+            .unwrap()
+            .unwrap();
+        assert_eq!(first.unwrap(), [17; 200]);
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while root.join("late_artifacts").exists() {
+            assert!(
+                Instant::now() < deadline,
+                "worker staging survived shutdown"
+            );
+            std::thread::sleep(Duration::from_millis(3));
+        }
+        fs::remove_dir_all(root).unwrap();
     }
 }

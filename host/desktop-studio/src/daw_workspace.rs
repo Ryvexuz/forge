@@ -1085,6 +1085,12 @@ impl DawWorkspace {
         &self.project
     }
 
+    /// A read-only song for offline jobs. The same copy-on-write boundary as
+    /// bounce and playback keeps a later edit on the workspace thread.
+    pub(crate) fn project_snapshot(&self) -> Arc<Project> {
+        Arc::clone(&self.project)
+    }
+
     #[must_use]
     pub fn format(&self) -> Format {
         self.project.format()
@@ -4916,5 +4922,118 @@ mod daw_wire {
         }
         out.extend_from_slice(&sha256(&out));
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod session_generation {
+    use super::*;
+    use crate::path_requests::{PathRequestKind, PathRequestOutcome};
+    use crate::win32_host::HostEvent;
+
+    #[test]
+    fn a_stopped_unplaced_take_survives_all_implicit_project_replacements() {
+        let dir = crate::scratch::create_dir(
+            foundation::native::resolve_scratch_dir(None),
+            "session-unplaced-take",
+        );
+        let mut app = DesktopStudioApp::new_cpu_preview();
+        app.select_studio(StudioId::Audio);
+        app.open_daw_workspace()
+            .unwrap()
+            .record_audio_take("Original", Time(0), &[[80, -40]; 128])
+            .unwrap();
+        app.select_studio(StudioId::Dcc);
+        let path = app.save_project_as(&dir.join("song.bssession")).unwrap();
+        let project = app.capture_project().unwrap();
+        let before = app.session_identity.clone();
+        assert!(app.unsaved_documents().is_empty());
+
+        // Start at the device boundary with real PCM. An occupied track forces
+        // finish_recording to retain the samples for a second placement attempt.
+        let frames = (0i16..512).map(|v| [v, -v]).collect::<Vec<_>>();
+        let ws = app.daw_workspace_mut().unwrap();
+        ws.unplaced_take = Some(CapturedTake {
+            start: Time(0),
+            frames: frames.clone(),
+            dropped_frames: 3,
+            device_error: None,
+        });
+        assert!(
+            ws.finish_recording("Original")
+                .unwrap_err()
+                .contains("already exists")
+        );
+        assert_eq!(
+            ws.recording_state(),
+            RecordState::Stopped {
+                frames: frames.len()
+            }
+        );
+        // Only placed takes enter the song. Saving it cannot release the capture.
+        app.save_project().unwrap();
+        assert!(app.unsaved_documents().contains(&"DAW recording"));
+        for error in [
+            app.apply_session(&project).unwrap_err(),
+            app.load_session_from_path(&path).unwrap_err(),
+            app.run_script_text(&format!("load_session \"{}\"", path.display()))
+                .unwrap_err(),
+            app.open_project(&path).unwrap_err(),
+            app.new_project().unwrap_err(),
+        ] {
+            assert!(error.contains("recording"), "{error}");
+        }
+        app.handle_event(HostEvent::QuickLoadSession).unwrap();
+        assert!(app.mode_status.contains("recording"), "{}", app.mode_status);
+        app.open_path_request(PathRequestKind::ProjectOpen, path.display().to_string());
+        assert!(matches!(app.submit_path_request().unwrap(),
+            PathRequestOutcome::NeedsDiscardConfirmation { unsaved, .. } if unsaved.contains("DAW recording")
+        ));
+        assert!(app.cancel_path_request());
+        assert_eq!(before, app.session_identity);
+        let ws = app.daw_workspace_mut().unwrap();
+        let report = ws.finish_recording("Recovered").unwrap();
+        assert_eq!((report.frames, report.dropped_frames), (frames.len(), 3));
+        assert_eq!(ws.take_buffer_handle("Recovered").unwrap().frames(), frames);
+        assert_eq!(ws.recording_state(), RecordState::Idle);
+        assert!(!app.unsaved_documents().contains(&"DAW recording"));
+        app.save_project().unwrap();
+        app.load_session_from_path(&path).unwrap();
+        assert_ne!(before, app.session_identity);
+        assert_eq!(
+            app.daw_workspace()
+                .unwrap()
+                .take_buffer_handle("Recovered")
+                .unwrap()
+                .frames(),
+            frames
+        );
+        // The prompt can still discard a second capture by explicit consent.
+        let active = app.session_identity.clone();
+        app.daw_workspace_mut().unwrap().unplaced_take = Some(CapturedTake {
+            start: Time(0),
+            frames: vec![[-77, 188]; 256],
+            dropped_frames: 0,
+            device_error: None,
+        });
+        app.open_path_request(PathRequestKind::ProjectOpen, path.display().to_string());
+        assert!(matches!(app.submit_path_request().unwrap(),
+            PathRequestOutcome::NeedsDiscardConfirmation { unsaved, .. } if unsaved.contains("DAW recording")
+        ));
+        assert_eq!(active, app.session_identity);
+        assert!(matches!(
+            app.submit_path_request().unwrap(),
+            PathRequestOutcome::Completed { .. }
+        ));
+        assert_ne!(active, app.session_identity);
+        assert_eq!(
+            app.daw_workspace().unwrap().recording_state(),
+            RecordState::Idle
+        );
+        assert_eq!(
+            app.daw_workspace().unwrap().track_names(),
+            ["Original", "Recovered"]
+        );
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

@@ -527,6 +527,9 @@ pub enum PathRequestOutcome {
 pub struct PathRequestState {
     active: Option<ActivePathRequest>,
     last_completed: Option<CompletedPathRequest>,
+    // A folder view retains this token. Copy on write retires it on edits or
+    // replacement, without allocating for every ordinary keystroke.
+    pub(crate) identity: std::sync::Arc<()>,
 }
 
 impl PathRequestState {
@@ -631,6 +634,7 @@ impl PathRequestState {
         initial_text: impl Into<String>,
         options: PathRequestOptions,
     ) {
+        std::sync::Arc::make_mut(&mut self.identity);
         self.active = Some(ActivePathRequest {
             kind: kind.into().into(),
             text: initial_text.into(),
@@ -650,6 +654,7 @@ impl PathRequestState {
     /// Replaces the typed path text and returns to editing mode.
     pub fn set_text(&mut self, text: impl Into<String>) {
         if let Some(req) = self.active.as_mut() {
+            std::sync::Arc::make_mut(&mut self.identity);
             req.text = text.into();
             req.phase = PathRequestPhase::Editing;
             req.error = None;
@@ -670,6 +675,7 @@ impl PathRequestState {
             PathRequestPhase::Editing | PathRequestPhase::ConfirmOverwrite { .. }
         ) {
             req.phase = PathRequestPhase::Editing;
+            std::sync::Arc::make_mut(&mut self.identity);
             req.text.push(ch);
             req.error = None;
         }
@@ -686,6 +692,7 @@ impl PathRequestState {
             PathRequestPhase::Editing | PathRequestPhase::ConfirmOverwrite { .. }
         ) {
             req.phase = PathRequestPhase::Editing;
+            std::sync::Arc::make_mut(&mut self.identity);
             req.text.pop();
             req.error = None;
         }
@@ -945,9 +952,19 @@ fn create_parent_folder(path: &Path) -> Result<(), String> {
 /// An unused hidden name beside `path`, so publishing stays on one filesystem.
 fn staging_path(path: &Path) -> PathBuf {
     static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+    let target = path.file_name().map(|leaf| leaf.to_string_lossy());
     loop {
         let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let staged = path.with_file_name(format!(".tmp.forge_path.{}.{seq}", std::process::id()));
+        let name = format!(".tmp.forge_path.{}.{seq}", std::process::id());
+        // The chosen output may itself be an unused temporary-looking name.
+        // Keep it out of the staging cleanup path, including Windows aliases.
+        if target.as_deref().is_some_and(|leaf| {
+            leaf.trim_end_matches([' ', '.'])
+                .eq_ignore_ascii_case(&name)
+        }) {
+            continue;
+        }
+        let staged = path.with_file_name(name);
         if !target_exists(&staged) {
             return staged;
         }

@@ -142,6 +142,9 @@ pub(crate) struct ProjectState {
     /// later tracks replace entries here before saving. The imported mesh is
     /// left out: the app holds it and adds it to each capture.
     docs: RefCell<BTreeMap<String, String>>,
+    /// Changes to retained document text between installations. Recovery can
+    /// observe worker publications without encoding the index on every frame.
+    docs_revision: u64,
     /// Digest of each studio document as last loaded or saved.
     saved_docs: RefCell<BTreeMap<String, Digest>>,
     /// Default-view terrain as last loaded or saved as a level.
@@ -173,11 +176,14 @@ impl DesktopStudioApp {
         self.project.path.borrow().clone()
     }
 
-    /// A loaded project brings its studio documents with it. A mesh import that
-    /// is still running belongs to the scene before the load.
-    pub(crate) fn apply_project_docs(&self, data: &StudioSessionData) {
-        self.background_actions.cancel_import();
-        *self.project.docs.borrow_mut() = kept_docs(data);
+    /// A loaded project brings its studio documents with it.
+    pub(crate) fn apply_project_docs(&self, data: &StudioSessionData, keep_terrain: bool) {
+        let mut docs = kept_docs(data);
+        let key = crate::geo_real_import::GEO_IMPORTED_TERRAIN_DOC_KEY;
+        if keep_terrain && let Some(terrain) = self.project_doc(key) {
+            docs.insert(key.to_owned(), terrain);
+        }
+        *self.project.docs.borrow_mut() = docs;
     }
 
     /// Name a project that does not exist yet. Save creates it.
@@ -194,6 +200,10 @@ impl DesktopStudioApp {
         self.project.docs.borrow().get(name).cloned()
     }
 
+    pub(crate) fn project_docs_revision(&self) -> u64 {
+        self.project.docs_revision
+    }
+
     /// Stage a studio document (see [`StudioDoc::doc_name`]) for the next
     /// project save. Names and the document count and size limits are
     /// checked here, so a rejected document never reaches a save or a
@@ -201,13 +211,18 @@ impl DesktopStudioApp {
     pub fn set_project_doc(&mut self, name: &str, text: String) -> Result<(), String> {
         let mut docs = self.project.docs.borrow_mut();
         crate::session::check_studio_doc(&docs, name, &text)?;
-        docs.insert(name.to_owned(), text);
+        if docs.get(name) != Some(&text) {
+            docs.insert(name.to_owned(), text);
+            self.project.docs_revision = self.project.docs_revision.wrapping_add(1);
+        }
         Ok(())
     }
 
     /// Drop a studio document from the project. The next save omits it.
     pub fn remove_project_doc(&mut self, name: &str) -> Option<String> {
-        self.project.docs.borrow_mut().remove(name)
+        let removed = self.project.docs.borrow_mut().remove(name)?;
+        self.project.docs_revision = self.project.docs_revision.wrapping_add(1);
+        Some(removed)
     }
 
     /// Open a project file in a fresh Studio state. Unsaved work is refused.
@@ -248,6 +263,7 @@ impl DesktopStudioApp {
         // Overwrite permission never carries into another project: Save As
         // replaces only the project that is open (see `write_project`).
         let mut next = Self::init_preview(self.corrupt_mode, self.gpu_vis.is_some());
+        next.bg_pool.inherit_window(&self.bg_pool);
         // The caller's grant still applies during preparation of the new project.
         next.session_files.policy = self.session_files.policy.clone();
         next.paused = self.paused;

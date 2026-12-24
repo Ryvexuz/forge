@@ -323,7 +323,10 @@ impl Projects {
         if let Some(policy) = policy {
             policy.check(&project.path)?;
         }
-        let data = project.parse(&text)?;
+        let mut data = project.parse(&text)?;
+        // A named file replaces the previous project's terrain even if the
+        // returned snapshot is later applied directly in another workspace.
+        data.project_origin = true;
         project.check_current().map_err(|e| e.to_string())?;
         Ok((data, project.path, sha256(text.as_bytes())))
     }

@@ -16,7 +16,8 @@ use std::time::{Duration, Instant};
 use asset_db::AssetDb;
 use desktop_studio::DesktopStudioApp;
 use desktop_studio::geo_real_import::{
-    GEO_IMPORTED_TERRAIN_DOC_KEY, GeoImportConfig, LAST_IMPORTED_TERRAIN_URI,
+    GEO_IMPORTED_TERRAIN_DOC_KEY, GeoImportConfig, LAST_IMPORTED_TERRAIN_GRID_URI,
+    LAST_IMPORTED_TERRAIN_URI, PrintMapOptions, run_geo_real_pipeline,
 };
 use desktop_studio::live_runs::sim_case::{
     SimCaseAdapterError, SimCaseSpec, extract_sim_case_spec, run_sim_case,
@@ -90,6 +91,322 @@ fn write_dem(path: &Path, grid: &DemGrid, crs: &str) {
         .expect("build raster")
         .write_geotiff(path)
         .expect("write GeoTIFF");
+}
+
+const IMPORT_CACHE: [&str; 2] = [LAST_IMPORTED_TERRAIN_URI, LAST_IMPORTED_TERRAIN_GRID_URI];
+
+fn saved_survey(project: &Path, scale: f64) -> DesktopStudioApp {
+    let dem = project.with_file_name("survey.tif");
+    write_dem(&dem, &make_dem(6, 5, 100.0, scale), "EPSG:32610");
+    let mut app = DesktopStudioApp::new_cpu_preview();
+    // Run the real import, keeping print previews out of global scratch.
+    let (_, _, _, summary) = run_geo_real_pipeline(
+        &GeoImportConfig::new(&dem, vec![]),
+        &PrintMapOptions::default(),
+        &mut app.workspace.context.doc,
+    )
+    .unwrap();
+    app.workspace.focus_asset(summary.svg_uri, [0.0, 2.5, 8.0]);
+    assert!(app.sync_remembered_geo_terrain_doc().unwrap());
+    app.save_project_as(project).unwrap();
+    for uri in IMPORT_CACHE {
+        assert!(
+            app.workspace.context.doc.db.get_by_uri(uri).is_some(),
+            "{uri}"
+        );
+    }
+    app
+}
+
+fn assert_retired_survey(app: &DesktopStudioApp) {
+    for uri in IMPORT_CACHE {
+        assert!(
+            app.workspace.context.doc.db.get_by_uri(uri).is_none(),
+            "{uri}"
+        );
+    }
+}
+
+#[test]
+fn geo_direct_settings_import_retains_an_offline_survey_and_its_asset_links() {
+    let dir = Scratch::new("geo_direct_settings");
+    let mut app = saved_survey(&dir.project("survey"), 40.0);
+    let before = app.remembered_geo_terrain().unwrap().unwrap();
+    let saved = app.project_doc(GEO_IMPORTED_TERRAIN_DOC_KEY).unwrap();
+    fs::remove_file(&before.dem_path).unwrap();
+    let map = app.workspace.context.selected_uri.clone().unwrap();
+    let db = &mut app.workspace.context.doc.db;
+    let map_id = db.get_by_uri(&map).unwrap().id;
+    let grid = db
+        .get_by_uri(LAST_IMPORTED_TERRAIN_GRID_URI)
+        .unwrap()
+        .clone();
+    db.add_dependency(map_id, grid.id).unwrap();
+    app.workspace
+        .focus_asset(LAST_IMPORTED_TERRAIN_GRID_URI, [0., 2.5, 8.]);
+    let mut settings = DesktopStudioApp::new_cpu_preview().capture_session();
+    assert!(settings.is_settings_only() && settings.studio_docs().next().is_none());
+    settings.audio_bpm = 157.;
+    app.apply_session(&settings).unwrap();
+    assert_eq!(app.capture_session().audio_bpm, 157.);
+    assert_eq!(app.remembered_geo_terrain().unwrap(), Some(before));
+    assert_eq!(app.project_doc(GEO_IMPORTED_TERRAIN_DOC_KEY), Some(saved));
+    let db = &app.workspace.context.doc.db;
+    assert_eq!(db.get_by_uri(&grid.uri), Some(&grid));
+    assert!(db.dependencies(map_id).contains(&grid.id));
+    assert_eq!(
+        app.workspace.context.selected_uri.as_deref(),
+        Some(LAST_IMPORTED_TERRAIN_GRID_URI)
+    );
+    let reply = app.run_geo_live_terrain("retained", None).unwrap();
+    assert!(reply.contains("relief_m=50.000"), "{reply}");
+}
+
+#[test]
+fn geo_named_legacy_session_cannot_adopt_the_current_projects_survey() {
+    let dir = Scratch::new("geo_named_settings");
+    let mut app = saved_survey(&dir.project("survey"), 40.0);
+    let path = dir.project("legacy");
+    fs::write(&path, "BSSESSION 1\nstudio=0\naudio_bpm=152\n").unwrap();
+    let installed = app.load_session_from_path(&path).unwrap();
+    assert!(installed.is_settings_only());
+    assert_eq!(app.capture_session().audio_bpm, 152.);
+    assert_retired_survey(&app);
+    assert_eq!(app.remembered_geo_terrain().unwrap(), None);
+    assert_eq!(app.project_doc(GEO_IMPORTED_TERRAIN_DOC_KEY), None);
+}
+
+#[test]
+fn geo_project_replacement_preserves_a_retained_maps_inputs_until_detached() {
+    let dir = Scratch::new("geo_replace_dependency");
+    let mut app = saved_survey(&dir.project("survey"), 40.0);
+    let selection = app.workspace.context.selected_uri.clone().unwrap();
+    let original = app.project_path();
+    let db = &mut app.workspace.context.doc.db;
+    let map = db.get_by_uri(&selection).unwrap().id;
+    let caches = IMPORT_CACHE.map(|uri| db.get_by_uri(uri).unwrap().clone());
+    let target = dir.project("target");
+    let mut incoming = DesktopStudioApp::new_cpu_preview();
+    incoming.workspace.interactive.sim.load_kn = 49.;
+    incoming.save_project_as(&target).unwrap();
+    let load = app.workspace.interactive.sim.load_kn;
+    assert_ne!(load, 49.);
+    let doc = app.project_doc(GEO_IMPORTED_TERRAIN_DOC_KEY).unwrap();
+    for record in &caches {
+        app.workspace
+            .context
+            .doc
+            .db
+            .add_dependency(map, record.id)
+            .unwrap();
+        let reason = app.load_session_from_path(&target).unwrap_err();
+        assert!(reason.contains(&selection), "{reason}");
+        assert_eq!(app.project_path(), original);
+        assert_eq!(app.workspace.interactive.sim.load_kn, load);
+        assert_eq!(
+            app.project_doc(GEO_IMPORTED_TERRAIN_DOC_KEY).as_ref(),
+            Some(&doc)
+        );
+        let db = &mut app.workspace.context.doc.db;
+        for cached in &caches {
+            assert_eq!(db.get_by_uri(&cached.uri), Some(cached));
+        }
+        assert!(db.dependencies(map).contains(&record.id));
+        assert!(db.remove_dependency(map, record.id));
+    }
+    app.load_session_from_path(&target).unwrap();
+    assert_retired_survey(&app);
+    assert_eq!(app.workspace.interactive.sim.load_kn, 49.);
+    assert_eq!(app.remembered_geo_terrain().unwrap(), None);
+}
+
+#[test]
+fn geo_replacement_rejects_discarding_recorded_terrain_provenance() {
+    let dir = Scratch::new("geo_replace_provenance");
+    let mut app = saved_survey(&dir.project("survey"), 40.0);
+    let db = &mut app.workspace.context.doc.db;
+    let grid = db
+        .get_by_uri(LAST_IMPORTED_TERRAIN_GRID_URI)
+        .unwrap()
+        .clone();
+    let origin =
+        asset_db::ProvenanceRecord::new("survey", "1", "grid", Vec::new(), Default::default());
+    db.set_provenance(grid.id, origin.clone()).unwrap();
+    // Check replacement both with an authored document and with a blank
+    // project whose serialized header is identical to legacy settings.
+    let mut other = DesktopStudioApp::new_cpu_preview();
+    other.workspace.interactive.sim.load_kn = 49.;
+    let incoming = other.capture_project().unwrap();
+    assert!(incoming.studio_docs().next().is_some());
+    let prior_load = app.workspace.interactive.sim.load_kn;
+    assert_ne!(prior_load, 49.);
+    let error = app.apply_session(&incoming).unwrap_err();
+    assert!(
+        error.contains("provenance") && error.contains(&grid.uri),
+        "{error}"
+    );
+    let db = &app.workspace.context.doc.db;
+    assert_eq!(db.get_by_uri(&grid.uri), Some(&grid));
+    assert_eq!(db.provenance(grid.id), Some(&origin));
+    assert_eq!(app.workspace.interactive.sim.load_kn, prior_load);
+
+    let blank = DesktopStudioApp::new_cpu_preview();
+    let settings = blank.capture_session();
+    assert!(settings.is_settings_only() && settings.studio_docs().next().is_none());
+    let project = blank.capture_project().unwrap();
+    assert_eq!(project.to_text(), settings.to_text());
+    let path = dir.project("blank");
+    project.save_to_path(&path).unwrap();
+    let named = desktop_studio::StudioSessionData::load_from_path(&path).unwrap();
+    assert_eq!(project, settings);
+    assert_eq!(settings, named);
+    let mut edited = named.clone();
+    edited.audio_gain[2] = edited.audio_gain[2].next_up();
+    assert_ne!(edited, settings);
+    let mut with_doc = settings.clone();
+    with_doc.set_studio_doc("notes", "terrain".into()).unwrap();
+    assert_ne!(with_doc, project);
+    for replacement in [&project, &named] {
+        let error = app.apply_session(replacement).unwrap_err();
+        assert!(
+            error.contains("provenance") && error.contains(&grid.uri),
+            "{error}"
+        );
+        let db = &app.workspace.context.doc.db;
+        assert_eq!(db.get_by_uri(&grid.uri), Some(&grid));
+        assert_eq!(db.provenance(grid.id), Some(&origin));
+    }
+    app.apply_session(&settings).unwrap();
+    let legacy = desktop_studio::StudioSessionData::from_text(&settings.to_text()).unwrap();
+    app.apply_session(&legacy).unwrap();
+    let db = &app.workspace.context.doc.db;
+    assert_eq!(db.get_by_uri(&grid.uri), Some(&grid));
+    assert_eq!(db.provenance(grid.id), Some(&origin));
+}
+
+#[test]
+fn geo_session_loading_a_project_without_terrain_cannot_republish_the_previous_import() {
+    let dir = Scratch::new("geo_session_empty");
+    let mut app = saved_survey(&dir.project("first"), 40.0);
+    let selection = app.workspace.context.selected_uri.clone().unwrap();
+    let map = app
+        .workspace
+        .context
+        .doc
+        .db
+        .get_by_uri(&selection)
+        .unwrap()
+        .clone();
+    let empty = dir.project("empty");
+    DesktopStudioApp::new_cpu_preview()
+        .save_project_as(&empty)
+        .unwrap();
+    app.load_session_from_path(&empty).unwrap();
+    assert_eq!(app.remembered_geo_terrain().unwrap(), None);
+    assert_retired_survey(&app);
+    assert_eq!(
+        app.workspace.context.doc.db.get_by_uri(&selection),
+        Some(&map)
+    );
+    assert_eq!(app.workspace.context.selected_uri, Some(selection));
+    let reply = app.run_geo_live_terrain("fresh", None).unwrap();
+    assert!(reply.contains("source=preset"), "{reply}");
+    assert_eq!(app.project_doc(GEO_IMPORTED_TERRAIN_DOC_KEY), None);
+    app.save_project().unwrap();
+    let mut reopened = DesktopStudioApp::new_cpu_preview();
+    reopened.load_session_from_path(&empty).unwrap();
+    assert_eq!(reopened.remembered_geo_terrain().unwrap(), None);
+}
+
+#[test]
+fn geo_session_script_load_resolves_the_incoming_project_even_with_equal_names() {
+    let dir = Scratch::new("geo_session_script");
+    let mut app = saved_survey(&dir.project("first"), 40.0);
+    let second = dir.project("second");
+    let other = saved_survey(&second, 180.0);
+    let expected = other.remembered_geo_terrain().unwrap().unwrap();
+    let document = other.project_doc(GEO_IMPORTED_TERRAIN_DOC_KEY).unwrap();
+    app.run_script_text(&format!("load_session \"{}\"", second.display()))
+        .unwrap();
+    assert_eq!(app.remembered_geo_terrain().unwrap(), Some(expected));
+    assert_retired_survey(&app);
+    let reply = app.run_geo_live_terrain("second", None).unwrap();
+    assert!(reply.contains("source=imported;imported=survey"), "{reply}");
+    assert!(reply.contains("relief_m=225.000"), "{reply}");
+    assert_eq!(
+        app.project_doc(GEO_IMPORTED_TERRAIN_DOC_KEY),
+        Some(document)
+    );
+}
+
+#[test]
+fn geo_session_f7_reloads_new_elevations_even_when_saved_metadata_matches_exactly() {
+    let dir = Scratch::new("geo_session_f7");
+    let project = dir.project("first");
+    let mut app = saved_survey(&project, 40.0);
+    let before = app.remembered_geo_terrain().unwrap().unwrap();
+    fs::remove_file(&before.dem_path).unwrap();
+    write_dem(
+        &before.dem_path,
+        &make_dem(6, 5, 100.0, 180.0),
+        "EPSG:32610",
+    );
+    app.handle_event(desktop_studio::win32_host::HostEvent::QuickLoadSession)
+        .unwrap();
+    assert_eq!(app.remembered_geo_terrain().unwrap(), Some(before));
+    let reply = app.run_geo_live_terrain("reloaded", None).unwrap();
+    assert!(reply.contains("relief_m=225.000"), "{reply}");
+    assert_retired_survey(&app);
+}
+
+#[test]
+fn geo_session_failed_install_preserves_offline_grid_until_successful_direct_apply() {
+    let dir = Scratch::new("geo_session_failure");
+    let mut app = saved_survey(&dir.project("first"), 40.0);
+    let before = app.remembered_geo_terrain().unwrap().unwrap();
+    let records = IMPORT_CACHE.map(|uri| {
+        app.workspace
+            .context
+            .doc
+            .db
+            .get_by_uri(uri)
+            .unwrap()
+            .clone()
+    });
+    fs::remove_file(&before.dem_path).unwrap();
+    app.workspace
+        .focus_asset(LAST_IMPORTED_TERRAIN_GRID_URI, [0.0, 2.5, 8.0]);
+    let incoming = DesktopStudioApp::new_cpu_preview()
+        .capture_project()
+        .unwrap();
+    let mut damaged = incoming.clone();
+    damaged
+        .set_studio_doc(
+            desktop_studio::project_docs::artifact_index::DOC_KEY,
+            "{}".into(),
+        )
+        .unwrap();
+    let error = app.apply_session(&damaged).unwrap_err();
+    assert!(error.contains("artifact_index"), "{error}");
+    assert_eq!(
+        app.workspace.context.selected_uri.as_deref(),
+        Some(LAST_IMPORTED_TERRAIN_GRID_URI)
+    );
+    app.save_project().unwrap();
+    for record in &records {
+        assert_eq!(
+            app.workspace.context.doc.db.get_by_uri(&record.uri),
+            Some(record)
+        );
+    }
+    assert_eq!(app.remembered_geo_terrain().unwrap(), Some(before));
+    let reply = app.run_geo_live_terrain("offline", None).unwrap();
+    assert!(reply.contains("source=imported;imported=survey"), "{reply}");
+    assert!(reply.contains("relief_m=50.000"), "{reply}");
+    app.apply_session(&incoming).unwrap();
+    assert_retired_survey(&app);
+    assert!(app.workspace.context.selected_uri.is_none());
+    assert_eq!(app.remembered_geo_terrain().unwrap(), None);
 }
 
 fn rainier_tif() -> PathBuf {

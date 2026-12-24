@@ -7,12 +7,25 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use adaptive_geom::{ClusterDag, SourceMesh};
 use live_link::import_glb_mesh_bytes;
 
+use crate::daw_io::RecordState;
+use crate::document_undo::DocumentKind;
+use crate::geo_real_import::{LAST_IMPORTED_TERRAIN_GRID_URI, LAST_IMPORTED_TERRAIN_URI};
 use crate::session::{ProceduralTextureGraph, StudioSessionData};
+use crate::studio_shell::interactive::PREVIEW;
 use crate::viewport::STUDIO_ORDER;
 use crate::{
     DesktopStudioApp, VisBufferSceneSource, asset_gen, material_graph, material_graph_session,
     project_docs, session,
 };
+
+// Stopped can mean either a finished capture worker or an earlier recording
+// that failed placement. Neither is part of the saved song yet.
+fn pending_recording(state: RecordState) -> bool {
+    match state {
+        RecordState::Starting | RecordState::Recording { .. } | RecordState::Stopped { .. } => true,
+        RecordState::Idle | RecordState::Failed(_) => false,
+    }
+}
 
 /// The imported mesh as a project document.
 pub(crate) struct ImportedMeshInfo {
@@ -158,6 +171,110 @@ impl DesktopStudioApp {
             self.cli_glb_input = None;
         }
     }
+
+    /// Removing either record also removes its provenance and every incoming
+    /// edge. As with artwork, a retained map must not silently lose an input.
+    fn check_imported_terrain_removal(&self) -> Result<(), String> {
+        let db = &self.workspace.context.doc.db;
+        let cache = [LAST_IMPORTED_TERRAIN_URI, LAST_IMPORTED_TERRAIN_GRID_URI];
+        for uri in cache {
+            let Some(record) = db.get_by_uri(uri) else {
+                continue;
+            };
+            if db.provenance(record.id).is_some() {
+                return Err(format!("Cannot discard stored provenance for {uri}"));
+            }
+            for id in db.dependents(record.id) {
+                if let Some(asset) = db.get(id)
+                    && !cache.contains(&asset.uri.as_str())
+                {
+                    return Err(format!(
+                        "Cannot replace terrain still used by {}",
+                        asset.uri
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// A cached grid belongs to the session that imported it. Even an identical
+    /// saved path and dimensions can refer to new elevations after a reload.
+    /// Let the incoming project's remembered terrain resolve from its own doc.
+    fn clear_imported_terrain_cache(&mut self) {
+        let context = &mut self.workspace.context;
+        for uri in [LAST_IMPORTED_TERRAIN_URI, LAST_IMPORTED_TERRAIN_GRID_URI] {
+            let _ = context.doc.db.remove_by_uri(uri);
+            if context.selected_uri.as_deref() == Some(uri) {
+                context.selected_uri = None;
+            }
+        }
+    }
+
+    /// Removing an AssetDb entry also deletes edges to it. Only the live DCC
+    /// preview is disposable. Retained assets must not lose an input.
+    fn prepare_artwork_removal(&self) -> Result<bool, String> {
+        self.check_artwork_removal()?;
+        let db = &self.workspace.context.doc.db;
+        let Some(source) = db.get_by_uri(session::SOURCE) else {
+            return Ok(false);
+        };
+        let preview = db.get_by_uri(PREVIEW).filter(|record| {
+            self.workspace.interactive.paint.preview_source() == Some(source.id)
+                && record.kind == asset_db::AssetKind::Texture
+                && record.payload == source.payload
+                && record.metadata.get("source_uri").map(String::as_str) == Some(session::SOURCE)
+                && record
+                    .metadata
+                    .get("source_id")
+                    .and_then(|s| s.parse::<u64>().ok())
+                    == Some(source.id.0)
+                && db.dependencies(record.id).contains(&source.id)
+        });
+        for id in db.transitive_dependents(source.id) {
+            if preview.is_none_or(|p| p.id != id) {
+                let asset = db
+                    .get(id)
+                    .map_or("another asset", |record| record.uri.as_str());
+                return Err(format!("Cannot replace artwork still used by {asset}"));
+            }
+        }
+        for record in std::iter::once(source).chain(preview) {
+            if db.provenance(record.id).is_some() {
+                return Err(format!(
+                    "Cannot discard stored provenance for {}",
+                    record.uri
+                ));
+            }
+        }
+        Ok(preview.is_some())
+    }
+
+    fn clear_project_artwork(&mut self, generation: u64, remove_preview: bool) {
+        let context = &mut self.workspace.context;
+        for uri in remove_preview
+            .then_some(PREVIEW)
+            .into_iter()
+            .chain([session::SOURCE])
+        {
+            let _ = context.doc.db.remove_by_uri(uri);
+            if context.selected_uri.as_deref() == Some(uri) {
+                context.selected_uri = None;
+            }
+            if self
+                .last_outcome
+                .as_ref()
+                .is_some_and(|outcome| outcome.artifact_uri == uri)
+            {
+                self.last_outcome = None;
+            }
+        }
+        self.workspace
+            .interactive
+            .paint
+            .reset_project_artwork(generation, &mut context.doc.db);
+        self.install_material_generation(generation);
+    }
 }
 
 impl ImportedMeshInfo {
@@ -182,6 +299,7 @@ impl DesktopStudioApp {
     pub fn capture_session(&self) -> StudioSessionData {
         let mut data = self.capture_settings();
         data.studio_docs = self.project_docs();
+        data.project_origin = !data.studio_docs.is_empty();
         data
     }
 
@@ -191,6 +309,7 @@ impl DesktopStudioApp {
             .position(|&s| s == self.active_studio)
             .unwrap_or(0);
         StudioSessionData {
+            project_origin: true,
             active_studio_idx,
             biome: self.active_biome,
             sun_angle_idx: self.sun_angle_idx,
@@ -245,21 +364,38 @@ impl DesktopStudioApp {
         Ok(data)
     }
 
+    pub(crate) fn has_pending_recording(&self) -> bool {
+        self.daw_workspace()
+            .is_some_and(|ws| pending_recording(ws.recording_state()))
+    }
+
+    fn check_session_replacement(&self) -> Result<(), String> {
+        self.check_graph_replacement()?;
+        if self.has_pending_recording() {
+            return Err("Finish or discard the DAW recording before loading a session".into());
+        }
+        Ok(())
+    }
+
     /// Applies a project, resolving linked material groups from the current
     /// material library folder.
     pub fn apply_session(&mut self, data: &StudioSessionData) -> Result<(), String> {
+        self.check_session_replacement()?;
         let library_dir = self.material_library_dir();
         self.apply_session_in(data, &library_dir)
     }
 
-    /// Applies a project, resolving linked `.bsg` material groups strictly
-    /// from `library_dir` (normally the project's folder).
+    /// Both entry points check pending edits before resolving files. Prepare
+    /// linked groups strictly from `library_dir` (normally the project folder).
     fn apply_session_in(
         &mut self,
         data: &StudioSessionData,
         library_dir: &Path,
     ) -> Result<(), String> {
-        self.check_graph_replacement()?;
+        // An unadorned settings import has no incoming terrain. Even a blank
+        // project capture or a named legacy file replaces the old survey.
+        let keep_terrain =
+            !data.project_origin && data.is_settings_only() && data.studio_docs().next().is_none();
         let policy = self.session_files.policy.as_ref();
         if let Some(policy) = policy {
             policy.check_folder(library_dir)?;
@@ -272,7 +408,16 @@ impl DesktopStudioApp {
             .map(|text| material_graph::open_graph_in_dir(text, library_dir))
             .transpose()?;
         let model = self.prepare_project_model(data.model.as_ref())?;
+        // A settings import leaves the user's artwork in place. A project
+        // without a model must not inherit the previous scene or its undo log.
+        let clear_model = model.is_none() && !data.is_settings_only();
+        if clear_model && self.model_dirty() {
+            return Err("Save your model before replacing it".into());
+        }
         let prepared_docs = project_docs::prepare_all_in(data, library_dir, policy)?;
+        if !keep_terrain {
+            self.check_imported_terrain_removal()?;
+        }
         // The Offline Mix remains open even when another studio is visible.
         // Refuse before replacing any project state, including artwork and DB.
         if self.mix.is_some()
@@ -294,12 +439,16 @@ impl DesktopStudioApp {
             policy.check_folder(library_dir)?;
         }
         let restored_material = data.restored_material(library_dir)?;
-        let linked_baseline = self.prepare_graph_baseline(
-            restored_material.as_ref().map(|m| &m.graph),
-            draft.as_ref(),
-            library_dir,
-        )?;
-        let next_generation = if restored_material.is_some() {
+        let clear_artwork = restored_material.is_none() && !data.is_settings_only();
+        let remove_preview = clear_artwork && self.prepare_artwork_removal()?;
+        let had_source = self
+            .workspace
+            .context
+            .doc
+            .db
+            .get_by_uri(session::SOURCE)
+            .is_some();
+        let next_generation = if restored_material.is_some() || (clear_artwork && had_source) {
             Some(
                 self.material_generation
                     .checked_add(1)
@@ -308,16 +457,8 @@ impl DesktopStudioApp {
         } else {
             None
         };
-        let fallback_graph = if restored_material.is_none()
-            && self
-                .workspace
-                .context
-                .doc
-                .db
-                .get_by_uri(session::SOURCE)
-                .is_none()
-        {
-            // A settings-only import has no artwork to replace an active graph or canvas.
+        let fallback_graph = if restored_material.is_none() && (clear_artwork || !had_source) {
+            // Only a legacy settings import keeps a pre-existing live material.
             let mut graph = ProceduralTextureGraph::new();
             graph.set_blend_factor(data.nodegraph_blend)?;
             graph.set_solid_luma(data.nodegraph_solid)?;
@@ -325,6 +466,16 @@ impl DesktopStudioApp {
         } else {
             None
         };
+        // Resolve only the incoming graph. A model-only project need not
+        // contain the outgoing project's linked material groups.
+        let linked_baseline = self.prepare_graph_baseline(
+            restored_material
+                .as_ref()
+                .map(|m| &m.graph)
+                .or(fallback_graph.as_ref()),
+            draft.as_ref(),
+            library_dir,
+        )?;
         if let Some(material) = &restored_material {
             self.workspace
                 .context
@@ -351,6 +502,12 @@ impl DesktopStudioApp {
             }
         } else if let Some(graph) = fallback_graph {
             self.proc_graph = graph;
+            if clear_artwork {
+                self.clear_project_artwork(
+                    next_generation.unwrap_or(self.material_generation),
+                    remove_preview,
+                );
+            }
         }
         if let Some(studio) = STUDIO_ORDER.get(data.active_studio_idx).copied() {
             self.select_studio(studio);
@@ -381,10 +538,13 @@ impl DesktopStudioApp {
             .media
             .scrub_to(data.media_playhead_sec);
         self.sync_timeline_playhead_from_media();
-        if self.model_visible {
+        if self.model_visible || (clear_artwork && self.hero_mesh_active) {
             self.restore_terrain_to_visbuffer();
         }
         self.clear_imported_mesh();
+        if !keep_terrain {
+            self.clear_imported_terrain_cache();
+        }
         self.mode_status = format!(
             "{} ({})",
             if data.is_settings_only() {
@@ -394,6 +554,10 @@ impl DesktopStudioApp {
             },
             self.active_biome.as_str().to_ascii_uppercase()
         );
+        // Old jobs may replace this ordinary load notice with cancellation.
+        // Later recovery and dependency warnings belong to the new session.
+        self.background_actions
+            .retire_session(&self.mode_status, &self.bg_pool);
         if loading_material && self.proc_graph.authored && !matches!(data.model, Some((true, _))) {
             self.show_authored_hero();
         }
@@ -402,10 +566,15 @@ impl DesktopStudioApp {
         }
         if let Some(model) = model {
             self.install_project_model(model);
+        } else if clear_model {
+            self.model = None;
+            self.model_saved = None;
+            self.project_model_digest.set(None);
         }
         if let Some(draft) = draft {
             self.graph_draft = Some(draft);
-            self.mode_status = "Recovered graph draft. Assign or abort it to finish editing.".into();
+            self.mode_status =
+                "Recovered graph draft. Assign or abort it to finish editing.".into();
         }
         project_docs::install_all(self, prepared_docs);
         self.install_asset_gen_profiles(asset_gen_profiles);
@@ -414,7 +583,17 @@ impl DesktopStudioApp {
             self.bind_graph_library(library_dir);
         }
         self.linked_baseline = linked_baseline;
-        self.apply_project_docs(data);
+        self.apply_project_docs(data, keep_terrain);
+
+        // Equal documents also replace the old owner's undo and redo stacks.
+        // Direct installs keep unknown save points. F7 and fresh Open explicitly
+        // establish a clean baseline. The DAW installer resets the song itself.
+        for kind in DocumentKind::ALL {
+            let clean = !self.document_is_dirty(kind);
+            self.clear_document_history(kind, clean);
+        }
+        self.retire_session_live_runs();
+        self.session_identity = Default::default();
         Ok(())
     }
 
@@ -487,6 +666,7 @@ impl DesktopStudioApp {
     }
 
     pub(crate) fn read_project_file(&mut self, path: &Path) -> Result<StudioSessionData, String> {
+        self.check_session_replacement()?;
         let (data, key, digest) =
             session::storage::Projects::open_with_policy(path, self.session_files.policy.as_ref())?;
         let folder = key.parent().ok_or("Missing project folder")?;
@@ -504,7 +684,128 @@ impl DesktopStudioApp {
                 .to_string(),
         );
         self.set_project_target(path);
-        self.mark_project_saved();
+        self.mark_loaded_project_saved(&data);
         Ok(data)
+    }
+}
+
+#[cfg(test)]
+mod session_generation {
+    use crate::DesktopStudioApp as App;
+    use crate::document_undo::{DocumentKind, SimEdit};
+    use crate::project_docs::audio_daw;
+    use crate::studio_shell::StudioId;
+    use crate::win32_host::HostEvent;
+    use std::path::PathBuf;
+
+    struct Folder(PathBuf);
+    impl Folder {
+        fn new() -> Self {
+            Self(crate::scratch::create_dir(
+                foundation::native::resolve_scratch_dir(None),
+                "session-identity",
+            ))
+        }
+    }
+    impl Drop for Folder {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn opening_active_and_stopped_recordings_all_need_adoption() {
+        use super::{RecordState, pending_recording};
+        assert!(pending_recording(RecordState::Starting));
+        assert!(pending_recording(RecordState::Recording { frames: 0 }));
+        assert!(pending_recording(RecordState::Recording { frames: 1024 }));
+        assert!(pending_recording(RecordState::Stopped { frames: 1024 }));
+        assert!(!pending_recording(RecordState::Idle));
+        assert!(!pending_recording(RecordState::Failed("no input".into())));
+    }
+
+    #[test]
+    fn identical_reload_and_returning_to_a_previous_path_each_retire_their_session() {
+        let folder = Folder::new();
+        let mut app = App::new_cpu_preview();
+        let first = app.session_identity.clone();
+        let a = app.save_project_as(&folder.0.join("a.bssession")).unwrap();
+        let mut other = App::new_cpu_preview();
+        other
+            .sim_apply_undoable_edit(SimEdit::SetLoad(37.5))
+            .unwrap();
+        let b = other
+            .save_project_as(&folder.0.join("b.bssession"))
+            .unwrap();
+        app.save_project().unwrap();
+        assert_eq!(first, app.session_identity);
+
+        let mut retired = vec![first];
+        let mut expect_new = |app: &App| {
+            assert!(!retired.contains(&app.session_identity));
+            retired.push(app.session_identity.clone());
+        };
+        app.load_session_from_path(&a).unwrap();
+        expect_new(&app);
+        app.run_script_text(&format!("load_session \"{}\"", b.display()))
+            .unwrap();
+        assert_eq!(app.workspace.interactive.sim.load_kn, 37.5);
+        expect_new(&app);
+        app.run_script_text(&format!("load_session \"{}\"", a.display()))
+            .unwrap();
+        assert_eq!(app.project_path().as_ref(), Some(&a));
+        expect_new(&app);
+        let returned = app.session_identity.clone();
+        std::fs::write(&b, "damaged").unwrap();
+        assert!(app.load_session_from_path(&b).is_err());
+        assert_eq!(returned, app.session_identity);
+        assert_eq!(app.project_path().as_ref(), Some(&a));
+        app.select_studio(StudioId::Dcc);
+        app.handle_event(HostEvent::QuickLoadSession).unwrap();
+        expect_new(&app);
+        let project = app.capture_project().unwrap();
+        app.apply_session(&project).unwrap();
+        expect_new(&app);
+        let settings = App::new_cpu_preview().capture_session();
+        assert!(settings.is_settings_only());
+        app.apply_session(&settings).unwrap();
+        expect_new(&app);
+    }
+
+    #[test]
+    fn failed_in_place_and_prepared_fresh_installs_preserve_owner_and_history() {
+        let folder = Folder::new();
+        let mut app = App::new_cpu_preview();
+        app.sim_apply_undoable_edit(SimEdit::SetLoad(61.5)).unwrap();
+        let a = app.save_project_as(&folder.0.join("a.bssession")).unwrap();
+        let b = folder.0.join("damaged.bssession");
+        // A real session envelope which fails document preparation, after parsing.
+        let mut broken = app.capture_session();
+        broken
+            .set_studio_doc(audio_daw::DOC_KEY, "{}".into())
+            .unwrap();
+        broken.save_to_path(&b).unwrap();
+        let before = app.session_identity.clone();
+        let history = app.document_undo_status(DocumentKind::Sim);
+        assert!(history.can_undo);
+        for error in [
+            app.apply_session(&broken).unwrap_err(),
+            app.load_session_from_path(&b).unwrap_err(),
+            app.open_project(&b).unwrap_err(),
+        ] {
+            assert!(error.contains(audio_daw::DOC_KEY), "{error}");
+        }
+        assert_eq!(before, app.session_identity);
+        assert_eq!(app.project_path().as_ref(), Some(&a));
+        assert_eq!(history, app.document_undo_status(DocumentKind::Sim));
+        assert_eq!(app.workspace.interactive.sim.load_kn, 61.5);
+        app.open_project(&a).unwrap();
+        let fresh = app.session_identity.clone();
+        assert_ne!(before, fresh);
+        assert!(!app.can_undo_document(DocumentKind::Sim));
+        app.new_project().unwrap();
+        assert_ne!(before, app.session_identity);
+        assert_ne!(fresh, app.session_identity);
+        assert!(app.project_path().is_none());
     }
 }

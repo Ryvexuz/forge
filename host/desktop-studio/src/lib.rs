@@ -647,7 +647,7 @@ impl DesktopStudioApp {
 
     /// Loads a Wavefront `.obj` mesh from disk directly into the Studio GPU VisBuffer (`AG-7`/`AG-8`).
     pub fn load_obj_from_path(&mut self, path: &Path) -> Result<(), String> {
-        let mesh = SourceMesh::from_obj_path(path)?;
+        let mesh = background_actions::read_obj(path, || false)?;
         let tri_count = mesh.indices.len();
         let dag = ClusterDag::build(&mesh);
         let fname = path
@@ -664,8 +664,8 @@ impl DesktopStudioApp {
 
     /// Imports a binary glTF 2.0 (`.glb`) mesh directly into the Studio GPU VisBuffer (`4.3`).
     pub fn load_glb_from_path(&mut self, path: &Path) -> Result<usize, String> {
-        let bytes = std::fs::read(path)
-            .map_err(|e| format!("failed to read GLB {}: {e}", path.display()))?;
+        let bytes =
+            background_actions::read_glb(path, background_actions::MAX_GLB_BYTES, || false)?;
         let decoded = import_glb_mesh_bytes(&bytes)?;
         let tri_count = decoded.indices.len();
         let mesh = SourceMesh {
