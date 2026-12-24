@@ -56,7 +56,9 @@ impl DesktopStudioApp {
         if let Some(range) = range {
             delivery = delivery.with_range(range);
         }
-        let job = DeliveryJob::new(delivery).map_err(|e| e.to_string())?;
+        let job = DeliveryJob::new(delivery)
+            .map_err(|e| e.to_string())?
+            .with_bound_footage(self.bound_footage());
         let mut percent = 0.0f32;
         let report = job
             .deliver(ws.edit(), ws.source().clone(), &mixdown, &mut |p| {
