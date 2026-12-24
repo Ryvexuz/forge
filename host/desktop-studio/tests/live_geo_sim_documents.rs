@@ -232,14 +232,29 @@ fn geo_replacement_rejects_discarding_recorded_terrain_provenance() {
     let origin =
         asset_db::ProvenanceRecord::new("survey", "1", "grid", Vec::new(), Default::default());
     db.set_provenance(grid.id, origin.clone()).unwrap();
-    let incoming = DesktopStudioApp::new_cpu_preview()
-        .capture_project()
-        .unwrap();
+    // An untouched CPU preview captures only legacy settings, so applying
+    // it directly would not replace the survey. Author a real document.
+    let mut other = DesktopStudioApp::new_cpu_preview();
+    other.workspace.interactive.sim.load_kn = 49.;
+    let incoming = other.capture_project().unwrap();
+    assert!(incoming.studio_docs().next().is_some());
+    let prior_load = app.workspace.interactive.sim.load_kn;
+    assert_ne!(prior_load, 49.);
     let error = app.apply_session(&incoming).unwrap_err();
     assert!(
         error.contains("provenance") && error.contains(&grid.uri),
         "{error}"
     );
+    let db = &app.workspace.context.doc.db;
+    assert_eq!(db.get_by_uri(&grid.uri), Some(&grid));
+    assert_eq!(db.provenance(grid.id), Some(&origin));
+    assert_eq!(app.workspace.interactive.sim.load_kn, prior_load);
+
+    let settings = DesktopStudioApp::new_cpu_preview()
+        .capture_project()
+        .unwrap();
+    assert!(settings.is_settings_only() && settings.studio_docs().next().is_none());
+    app.apply_session(&settings).unwrap();
     let db = &app.workspace.context.doc.db;
     assert_eq!(db.get_by_uri(&grid.uri), Some(&grid));
     assert_eq!(db.provenance(grid.id), Some(&origin));
