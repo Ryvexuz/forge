@@ -7,7 +7,7 @@
 //! workspace-aware `semantic_index::RustWorkspaceIndex` built from saved files.
 use crate::studio_shell::DevWorkspaceState;
 use code_editor::{CaptureKind, Document, EditOp, EditorConfig, Highlighter};
-use semantic_index::{RustWorkspaceIndex, WorkspaceRename};
+use semantic_index::{PlanError, RenameVerification, RustWorkspaceIndex, WorkspaceRename};
 use std::path::{Path, PathBuf};
 
 /// Rebuild from scratch after this many incremental edits so the mirror's
@@ -48,6 +48,9 @@ pub(crate) struct RenameReview {
 pub(crate) enum RenameStep {
     Current,
     Replacement,
+    /// rust-analyzer could not check the rename. Holds why; continuing builds
+    /// a preview labelled syntax-only, never silently.
+    Unverified(String),
     Preview(Box<RenamePreview>),
 }
 
@@ -110,6 +113,10 @@ impl RenamePreview {
         })
     }
 
+    pub fn verification(&self) -> RenameVerification {
+        self.plan.verification()
+    }
+
     pub fn len(&self) -> usize {
         self.checked.len()
     }
@@ -155,13 +162,18 @@ impl RenameReview {
         match &self.step {
             RenameStep::Current => "Enter the current name at the cursor".into(),
             RenameStep::Replacement => "Enter the new name".into(),
+            RenameStep::Unverified(why) => {
+                let why = why.trim_end_matches('.');
+                format!("rename unverified: {why}. Press ENTER for a syntax-only preview, or ESC")
+            }
             RenameStep::Preview(view) => format!(
-                "{} {} of {} edits for {} -> {}",
+                "{} {} of {} edits for {} -> {} ({})",
                 if view.confirming { "Confirm" } else { "Review" },
                 view.selected(),
                 view.len(),
                 self.old,
                 self.new,
+                verification_label(view.verification()),
             ),
         }
     }
@@ -194,14 +206,20 @@ impl RenameReview {
             RenameStep::Replacement => {
                 let index = dev.rename_index(root, &self.file)?;
                 let offset = dev.cursor_offset()?;
-                let target = index.definition_at(&self.file, offset)?;
-                if target.name != self.old {
-                    return Err(format!(
-                        "The cursor is on {}. Enter that name first",
-                        target.name
-                    ));
+                let name = index.identifier_at(&self.file, offset)?;
+                if name != self.old {
+                    return Err(format!("The cursor is on {name}. Enter that name first"));
                 }
-                let plan = index.plan_rename(&self.file, offset, &self.new)?;
+                self.step = match index.plan_rename(&self.file, offset, &self.new) {
+                    Ok(plan) => RenameStep::Preview(Box::new(RenamePreview::new(plan, &index)?)),
+                    Err(PlanError::Unverified(why)) => RenameStep::Unverified(why),
+                    Err(refused) => return Err(refused.to_string()),
+                };
+            }
+            RenameStep::Unverified(_) => {
+                let index = dev.rename_index(root, &self.file)?;
+                let offset = dev.cursor_offset()?;
+                let plan = index.plan_rename_syntax_only(&self.file, offset, &self.new)?;
                 self.step = RenameStep::Preview(Box::new(RenamePreview::new(plan, &index)?));
             }
             RenameStep::Preview(view) if !view.confirming => view.confirming = true,
@@ -223,6 +241,13 @@ impl RenameReview {
             }
         }
         Ok(None)
+    }
+}
+
+fn verification_label(verification: RenameVerification) -> &'static str {
+    match verification {
+        RenameVerification::Analyzer => "rust-analyzer checked",
+        RenameVerification::SyntaxOnly => "syntax only, unverified",
     }
 }
 
@@ -500,8 +525,12 @@ impl DevWorkspaceState {
         {
             self.cursor_col -= 1;
         }
+        let note = match plan.verification() {
+            RenameVerification::Analyzer => "",
+            RenameVerification::SyntaxOnly => " (syntax only, unverified)",
+        };
         Ok(format!(
-            "renamed {} -> {} in {} file(s)",
+            "renamed {} -> {} in {} file(s){note}",
             plan.old_name,
             plan.new_name,
             changed.len()

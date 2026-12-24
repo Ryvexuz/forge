@@ -1,11 +1,13 @@
-//! Studio rename review on an isolated, trusted workspace with no dependencies.
+//! Studio rename review and dead-code listing on an isolated, trusted workspace
+//! with no dependencies. Resolved renames need a working `rust-analyzer`;
+//! without one these tests fail.
 mod scratch;
 
 use desktop_studio::{
     DesktopStudioApp as App,
     modes_ui::{
-        DEV_EDIT_BTN, DEV_FILE_NEXT_BTN, DEV_RENAME, ModeUiAction, UiRect,
-        resolve_forge_and_repo_roots,
+        DEV_DEAD_CODE, DEV_EDIT_BTN, DEV_FILE_NEXT_BTN, DEV_JMP_ERR_BTN, DEV_RENAME, ModeUiAction,
+        UiRect, resolve_forge_and_repo_roots,
     },
     project_docs::dev_workspace,
     studio_shell::StudioId,
@@ -15,6 +17,7 @@ use std::{
     env, fs,
     path::{Path, PathBuf},
     process::Command,
+    time::{Duration, Instant},
 };
 
 const LIB: &str = "pub fn draw() -> u8 { 7 }\r\npub mod other;\n// é draw remains in comments\r\npub enum Kind { A }";
@@ -36,6 +39,11 @@ impl Drop for Checkout {
 // The actual workspace resolver starts at the process's current directory.
 // Keep the parent test runner and every other test's checkout untouched.
 fn isolated(name: &str, case: impl FnOnce(&Path, &mut App)) {
+    isolated_with(name, true, case);
+}
+
+// `tools: false` starts the child with an empty PATH, so no rust-analyzer.
+fn isolated_with(name: &str, tools: bool, case: impl FnOnce(&Path, &mut App)) {
     if let Some(dir) = env::var_os(CHILD) {
         let root = PathBuf::from(dir).join("projects/forge");
         assert_eq!(resolve_forge_and_repo_roots().unwrap().0, root);
@@ -74,13 +82,19 @@ fn isolated(name: &str, case: impl FnOnce(&Path, &mut App)) {
     fs::write(src.join("lib.rs"), LIB).unwrap();
     fs::write(src.join("main.rs"), MAIN).unwrap();
     fs::write(src.join("other.rs"), OTHER).unwrap();
-    let status = Command::new(env::current_exe().unwrap())
+    let mut child = Command::new(env::current_exe().unwrap());
+    child
         .current_dir(&dir)
         .env(CHILD, &dir)
         .env("FORGE_SCRATCH_DIR", &dir)
-        .args(["--exact", name, "--nocapture"])
-        .status()
-        .unwrap();
+        .env("CARGO_TARGET_DIR", dir.join("target"))
+        .args(["--exact", name, "--nocapture"]);
+    if !tools {
+        let empty = dir.join("no-tools");
+        fs::create_dir(&empty).unwrap();
+        child.env("PATH", empty);
+    }
+    let status = child.status().unwrap();
     assert!(status.success(), "isolated {name} failed");
 }
 
@@ -146,7 +160,8 @@ fn preview(app: &mut App) {
     click(app, DEV_RENAME);
     type_name(app, "draw");
     type_name(app, "render");
-    status(app, "4 of 4");
+    status(app, "2 of 2");
+    status(app, "rust-analyzer checked");
     app.step_and_render().unwrap();
 }
 
@@ -166,7 +181,7 @@ fn button_never_uses_find_and_cancel_preserves_the_editor() {
             key(app, 0x78, false);
             assert!(!app.jobs_panel.is_open());
             type_name(app, "render");
-            status(app, "4 of 4");
+            status(app, "2 of 2");
             assert_eq!(dev_workspace::capture(app).unwrap(), before);
             key(app, ESC, false);
             status(app, "cancelled");
@@ -177,20 +192,19 @@ fn button_never_uses_find_and_cancel_preserves_the_editor() {
 }
 
 #[test]
-fn review_excludes_unrelated_locals_and_reopens_the_accepted_bytes() {
+fn review_never_lists_unrelated_locals_and_reopens_the_accepted_bytes() {
     isolated(
-        "review_excludes_unrelated_locals_and_reopens_the_accepted_bytes",
+        "review_never_lists_unrelated_locals_and_reopens_the_accepted_bytes",
         |src, app| {
             let before = dev_workspace::capture(app).unwrap();
             preview(app);
             send(app, Event::TextChar(' '));
             status(app, "definition");
             key(app, DOWN, false);
-            key(app, DOWN, false);
             send(app, Event::TextChar(' '));
-            key(app, DOWN, false);
+            status(app, "1 of 2");
             send(app, Event::TextChar(' '));
-            status(app, "2 of 4");
+            status(app, "2 of 2");
             key(app, ENTER, false);
             status(app, "Confirm");
             app.step_and_render().unwrap();
@@ -308,12 +322,105 @@ fn project_replacement_drops_confirmation_and_direct_callers_remain_explicit() {
             assert_original(src);
             send(app, Event::Undo);
             app.dev_safe_rename("render").unwrap();
-            status(app, "renamed draw -> render in 3 file(s)");
+            status(app, "renamed draw -> render in 2 file(s)");
             app.workspace.interactive.dev.search_query = "draw".into();
             app.execute_mode_ui_action(ModeUiAction::DevSafeRename)
                 .unwrap();
-            status(app, "renamed render -> draw in 3 file(s)");
+            status(app, "renamed render -> draw in 2 file(s)");
             assert_original(src);
+        },
+    );
+}
+
+#[test]
+fn without_rust_analyzer_only_an_explicit_labelled_syntax_preview_can_write() {
+    isolated_with(
+        "without_rust_analyzer_only_an_explicit_labelled_syntax_preview_can_write",
+        false,
+        |src, app| {
+            let error = app.dev_safe_rename("render").unwrap_err();
+            assert!(error.contains("rename unverified"), "{error}");
+            assert_original(src);
+            click(app, DEV_RENAME);
+            type_name(app, "draw");
+            type_name(app, "render");
+            status(app, "rename unverified");
+            status(app, "syntax-only preview");
+            app.step_and_render().unwrap();
+            assert_original(src);
+            key(app, ENTER, false);
+            // Matching by name also proposes the unrelated local and its use.
+            status(app, "4 of 4");
+            status(app, "syntax only, unverified");
+            key(app, DOWN, false);
+            key(app, DOWN, false);
+            send(app, Event::TextChar(' '));
+            key(app, DOWN, false);
+            send(app, Event::TextChar(' '));
+            status(app, "2 of 4");
+            app.step_and_render().unwrap();
+            key(app, ENTER, false);
+            status(app, "Confirm");
+            assert_original(src);
+            key(app, ENTER, false);
+            status(
+                app,
+                "renamed draw -> render in 2 file(s) (syntax only, unverified)",
+            );
+            for (file, original) in [("lib.rs", LIB), ("main.rs", MAIN)] {
+                assert_eq!(
+                    fs::read_to_string(src.join(file)).unwrap(),
+                    original.replacen("draw", "render", 1),
+                    "{file}"
+                );
+            }
+            assert_eq!(fs::read_to_string(src.join("other.rs")).unwrap(), OTHER);
+        },
+    );
+}
+
+#[test]
+fn dead_code_button_lists_unused_items_with_file_and_line() {
+    isolated(
+        "dead_code_button_lists_unused_items_with_file_and_line",
+        |src, app| {
+            let seeded = format!("{OTHER}fn never_called() {{}}\r\n");
+            fs::write(src.join("other.rs"), &seeded).unwrap();
+            click(app, DEV_DEAD_CODE);
+            status(app, "dead code running in background");
+            let deadline = Instant::now() + Duration::from_secs(120);
+            while app.dev_cargo_running() {
+                assert!(Instant::now() < deadline, "dead code inspection hung");
+                std::thread::sleep(Duration::from_millis(50));
+                app.step_and_render().unwrap();
+            }
+            status(app, "dead code: 1 unused item(s)");
+            let dev = &app.workspace.interactive.dev;
+            assert_eq!(dev.last_exit_code, Some(0));
+            assert!(dev.show_output);
+            assert_eq!(
+                dev.last_output_lines,
+                [
+                    "dead code: 1 unused item(s)",
+                    "core/widget/src/other.rs:2  function `never_called` is never used",
+                    "  --> core/widget/src/other.rs:2:4",
+                ]
+            );
+            // Inspecting changes no source, and JMP opens the reported line.
+            assert_eq!(fs::read_to_string(src.join("other.rs")).unwrap(), seeded);
+            click(app, DEV_JMP_ERR_BTN);
+            status(app, "jump core/widget/src/other.rs:2:4");
+            // A draft would make the reported lines lie.
+            if !app.is_dev_text_editing() {
+                click(app, DEV_EDIT_BTN);
+            }
+            app.workspace.interactive.dev.insert_char('!');
+            assert!(app.workspace.interactive.dev.dirty);
+            assert!(
+                app.execute_mode_ui_action(ModeUiAction::DevDeadCode)
+                    .is_err()
+            );
+            assert!(!app.dev_cargo_running());
         },
     );
 }

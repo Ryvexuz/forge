@@ -3,6 +3,7 @@
 use super::*;
 use crate::dev_editor::{RenamePreview, RenameReview, RenameStep};
 use crate::viewport::VIEWPORT_RECT;
+use semantic_index::RenameVerification;
 
 pub(crate) const RENAME_CANCEL: UiRect = UiRect::new(362, 610, 152, 34);
 pub(crate) const RENAME_TOGGLE: UiRect = UiRect::new(528, 610, 200, 34);
@@ -68,11 +69,11 @@ pub(crate) fn render_rename(fb: &mut StudioFramebuffer, review: &RenameReview, s
         fb.draw_text(468, top + 10, 1, &name, text);
     }
     let next = match &review.step {
-        RenameStep::Current | RenameStep::Replacement => {
+        RenameStep::Current | RenameStep::Replacement | RenameStep::Unverified(_) => {
             for (i, line) in [
                 "Enter the exact name at the cursor, then type its replacement.",
-                "Studio can rename a free function, a struct or an inherent method.",
-                "Trait methods, ambiguous names and existing destinations cannot be renamed.",
+                "Studio can rename a function, a struct or a method, resolved by rust-analyzer.",
+                "A use it cannot resolve, or an existing destination name, refuses the rename.",
                 "Comments and string literals stay unchanged.",
                 "Preview the workspace changes before writing any file.",
             ]
@@ -81,10 +82,10 @@ pub(crate) fn render_rename(fb: &mut StudioFramebuffer, review: &RenameReview, s
             {
                 fb.draw_text(362, 264 + i as i32 * 28, 1, line, text);
             }
-            if matches!(review.step, RenameStep::Current) {
-                "NEXT / ENTER"
-            } else {
-                "PREVIEW / ENTER"
+            match review.step {
+                RenameStep::Current => "NEXT / ENTER",
+                RenameStep::Unverified(_) => "SYNTAX-ONLY PREVIEW / ENTER",
+                _ => "PREVIEW / ENTER",
             }
         }
         RenameStep::Preview(view) => {
@@ -145,7 +146,15 @@ pub(crate) fn render_rename(fb: &mut StudioFramebuffer, review: &RenameReview, s
                     fb.draw_text(386, top + 35, 1, "Keep this occurrence", muted);
                 }
             }
-            fb.draw_text(362, 525, 1, "Syntax only. Check local names and method receivers. Skipping real uses can break the build.", warning);
+            let note = match view.verification() {
+                RenameVerification::Analyzer => {
+                    "Resolved by rust-analyzer. Skipping a listed use can break the build."
+                }
+                RenameVerification::SyntaxOnly => {
+                    "SYNTAX ONLY, NOT VERIFIED. Matched by name: check every change."
+                }
+            };
+            fb.draw_text(362, 525, 1, note, warning);
             draw_button(fb, RENAME_TOGGLE, "TOGGLE / SPACE", accent, false);
             if view.confirming {
                 "APPLY SELECTED / ENTER"
@@ -198,6 +207,7 @@ pub(super) fn render_dev_panel(fb: &mut StudioFramebuffer, view: &ModePanelView<
     draw_button(fb, DEV_REOPEN, "REOPEN", accent, false);
     draw_button(fb, DEV_GOTO_DEF, "GO TO DEF", accent, false);
     draw_button(fb, DEV_RENAME, "REVIEW RENAME", accent, false);
+    draw_button(fb, DEV_DEAD_CODE, "DEAD CODE (WORKSPACE)", accent, false);
     let crate_name = dev
         .crates
         .get(dev.selected_crate_idx)
