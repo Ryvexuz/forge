@@ -229,11 +229,17 @@ impl DesktopStudioApp {
     pub fn start_daw_export(&mut self, dir: &Path) -> Result<u64, String> {
         self.require_audio_for_daw()?;
         self.check_daw_export_sources(dir)?;
+        *self.daw_io.sources.current() = self.export_sources();
         let ws = self
             .daw_ws
             .as_deref_mut()
             .ok_or("Open DAW v2 Workspace first")?;
-        let id = ws.start_export(&mut self.bg_pool, dir, true)?;
+        let id = ws.start_export_with_sources(
+            &mut self.bg_pool,
+            dir,
+            true,
+            Some(self.daw_io.sources.clone()),
+        )?;
         self.sync_daw_ui_summary();
         self.mode_status = format!("Exporting WAVs to {}", dir.display());
         Ok(id)

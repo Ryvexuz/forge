@@ -28,6 +28,7 @@ impl DesktopStudioApp {
             destination: Some(level_path(path)),
             level: level.clone(),
         });
+        *self.daw_io.sources.current() = self.export_sources();
     }
 
     pub(crate) fn level_destination(&self) -> Option<PathBuf> {

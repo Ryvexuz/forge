@@ -183,12 +183,23 @@ impl DawWorkspace {
         dir: &Path,
         include_daw_file: bool,
     ) -> Result<u64, String> {
+        self.start_export_with_sources(pool, dir, include_daw_file, None)
+    }
+
+    pub(super) fn start_export_with_sources(
+        &mut self,
+        pool: &mut BackgroundComputePool,
+        dir: &Path,
+        include_daw_file: bool,
+        sources: Option<daw_io::SharedSources>,
+    ) -> Result<u64, String> {
         self.require_no_bounce_job()?;
         let source = match &self.last_bounce {
             Some(bounce) => BounceSource::Bounced(Arc::clone(bounce)),
             None => BounceSource::Render(Arc::clone(&self.project), self.capture_inserts()?),
         };
-        let target = ExportTarget::capture(&self.project, dir, include_daw_file)?;
+        let mut target = ExportTarget::capture(&self.project, dir, include_daw_file)?;
+        target.sources = sources;
         self.last_export = None;
         self.spawn_bounce(pool, source, Some(target))
     }
@@ -422,6 +433,7 @@ pub(crate) struct ExportTarget {
     // Invalid destinations, like other I/O failures, are reported by the
     // background job. The direct caller checks this before rendering.
     destination: Result<ExportDestination, String>,
+    sources: Option<daw_io::SharedSources>,
 }
 
 struct ExportDestination {
@@ -449,6 +461,7 @@ impl ExportTarget {
             stems,
             song: include_song.then(|| project.save()).transpose()?,
             destination,
+            sources: None,
         })
     }
 
@@ -477,6 +490,7 @@ impl ExportTarget {
         let output = dest.folder.path.clone();
         let mut creating = None;
         let mut commit = None;
+        let mut current = None;
         let outcome = bridge_support::publish_with_commit_hook(
             &output,
             &files,
@@ -486,6 +500,14 @@ impl ExportTarget {
                     PublishStep::RenameFreshTarget(_) | PublishStep::CreateBackupDir(_)
                 ) {
                     commit = Some(commit_lock());
+                    current = self.sources.as_ref().map(daw_io::SharedSources::current);
+                    if let Some(inputs) = &current {
+                        let paths: Vec<_> =
+                            files.iter().map(|(leaf, _)| output.join(leaf)).collect();
+                        inputs
+                            .check_outputs(paths.iter().map(|p| p.as_path()))
+                            .map_err(BridgeSupportError::Io)?;
+                    }
                 }
                 if cancelled(&step) {
                     return Err(BridgeSupportError::Io("DAW export cancelled".into()));
@@ -495,6 +517,7 @@ impl ExportTarget {
             },
             |_| {},
         );
+        drop(current);
         drop(commit);
         match outcome {
             Err(PublishFailure::Rejected(error) | PublishFailure::Restored(error)) => {

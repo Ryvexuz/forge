@@ -22,6 +22,17 @@ use crate::daw_workspace::{
 pub(crate) struct State {
     /// Publish the master to the asset database once the bounce finishes.
     pub(crate) publish_master: bool,
+    /// Follows the window, even when a queued export outlives its workspace.
+    pub(crate) sources: SharedSources,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct SharedSources(Arc<Mutex<crate::media_import::ExportSources>>);
+
+impl SharedSources {
+    pub(crate) fn current(&self) -> MutexGuard<'_, crate::media_import::ExportSources> {
+        lock(&self.0)
+    }
 }
 
 /// What a WAV import with sample-rate conversion placed on the timeline.

@@ -716,3 +716,92 @@ mod sdl {
         app.execute_mode_ui_action(record).unwrap();
     }
 }
+
+fn queued_export_conflict(name: &str) {
+    let dir = TempDir::new("queued export");
+    let mut app = App::new_cpu_preview();
+    app.select_studio(StudioId::Audio);
+    *app.open_daw_workspace().unwrap() = song(1);
+    app.bg_pool.set_max_concurrent(1);
+    let release = block(&mut app.bg_pool);
+    let pcm =
+        include_bytes!("../../../platform/mediaio/tests/fixtures/wav/golden_s16_stereo_48k.wav");
+    for leaf in ["master.wav", "stem-Low.wav", "stem-High.wav"] {
+        fs::write(dir.0.join(leaf), pcm).unwrap();
+    }
+    app.start_daw_export(&dir.0).unwrap();
+    let path = dir.0.join(name);
+    if name == "song.daw" {
+        app.save_project_as(&path).unwrap();
+    } else {
+        app.bind_media_clip(3, &path).unwrap();
+    }
+    let snapshot = || {
+        fs::read_dir(&dir.0)
+            .unwrap()
+            .map(|entry| {
+                let entry = entry.unwrap();
+                (entry.file_name(), fs::read(entry.path()).unwrap())
+            })
+            .collect::<std::collections::BTreeMap<_, _>>()
+    };
+    let before = snapshot();
+    drop(release);
+    wait_until("queued export", || {
+        app.daw_workspace().unwrap().bounce_state() != BounceState::Running
+    });
+    assert!(
+        before == snapshot(),
+        "export overwrote files after adopting {name}"
+    );
+    let BounceState::Failed(error) = app.daw_workspace().unwrap().bounce_state() else {
+        panic!("expected a conflict for {name}");
+    };
+    assert!(error.contains(name), "{error}");
+}
+
+#[test]
+fn queued_export_protects_new_master_binding() {
+    queued_export_conflict("master.wav");
+}
+
+#[test]
+fn queued_export_protects_new_stem_binding() {
+    queued_export_conflict("stem-Low.wav");
+}
+
+#[test]
+fn queued_export_protects_new_project_destination() {
+    queued_export_conflict("song.daw");
+}
+
+#[test]
+fn queued_export_keeps_its_song_after_unrelated_binding_and_edit() {
+    let dir = TempDir::new("queued export control");
+    let mut app = App::new_cpu_preview();
+    app.select_studio(StudioId::Audio);
+    let ws = app.open_daw_workspace().unwrap();
+    *ws = song(1);
+    let original = ws.save_daw_bytes().unwrap();
+    app.bg_pool.set_max_concurrent(1);
+    let release = block(&mut app.bg_pool);
+    app.start_daw_export(&dir.0).unwrap();
+    let other = dir.0.join("unrelated.wav");
+    let pcm =
+        include_bytes!("../../../platform/mediaio/tests/fixtures/wav/golden_s16_stereo_48k.wav");
+    fs::write(&other, pcm).unwrap();
+    app.bind_media_clip(3, &other).unwrap();
+    app.daw_workspace_mut()
+        .unwrap()
+        .set_strip_gain("Low", 0.4)
+        .unwrap();
+    drop(release);
+    wait_until("queued export control", || app.bg_pool.active_count() == 0);
+    assert!(fs::read(&other).unwrap() == pcm);
+    assert!(fs::read(dir.0.join("song.daw")).unwrap() == original);
+    assert!(app.daw_workspace().unwrap().save_daw_bytes().unwrap() != original);
+    for leaf in ["master.wav", "stem-Low.wav", "stem-High.wav"] {
+        let bytes = fs::read(dir.0.join(leaf)).unwrap();
+        assert_eq!(decode_pcm16_wav(&bytes).unwrap().1.len(), RATE);
+    }
+}

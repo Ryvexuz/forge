@@ -96,6 +96,8 @@ impl DesktopStudioApp {
         let Some(bound) = &mut change.bindings else {
             return;
         };
+        let sources = self.daw_io.sources.clone();
+        let mut inputs = sources.current();
         let current = &mut self.workspace.interactive.media;
         let previous = self.media_import.bindings(&current.clips);
         if let Some(clips) = &mut change.clips {
@@ -106,6 +108,7 @@ impl DesktopStudioApp {
             std::mem::replace(bound, previous),
             self.media_import.access.clone(),
         );
+        *inputs = self.export_sources();
         self.install_media_preview(preview);
     }
 

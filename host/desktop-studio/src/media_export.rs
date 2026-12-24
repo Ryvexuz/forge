@@ -9,8 +9,8 @@ use super::{
     capability_pipeline, parse_json, resolve_studio_ffmpeg,
 };
 use crate::background_actions::{
-    BackgroundAction, FileRevision, Publication, StagingDir, StagingPlan, Step, asset_state,
-    output_revision,
+    BackgroundAction, FileRevision, Publication, StagedFiles, StagingDir, StagingPlan, Step,
+    asset_state, output_revision,
 };
 use crate::path_requests::{
     check_parent_folder, check_writable_target, target_exists, write_file_staged,
@@ -85,22 +85,61 @@ impl ExportClock {
     }
 }
 
+/// Own the raw frames, audio and encoder output from their first write,
+/// including when rendering stops before there is a complete movie.
+struct MovieStage {
+    folder: StagingDir,
+    files: StagedFiles,
+}
+
+impl MovieStage {
+    fn create(&mut self, path: &Path) -> Result<&mut fs::File, String> {
+        self.folder.check_owner()?;
+        self.files
+            .create(path)
+            .map_err(|e| format!("create {}: {e}", path.display()))
+    }
+
+    fn check(&self) -> Result<(), String> {
+        self.folder.check_owner()?;
+        self.files.check("MP4")
+    }
+
+    fn cleanup(&mut self) -> Result<(), String> {
+        self.folder.cleanup_with(|root| {
+            self.files.remove_in(root);
+            fs::remove_dir(root)
+        })
+    }
+}
+
+impl Drop for MovieStage {
+    fn drop(&mut self) {
+        let _ = self.cleanup();
+    }
+}
+
 /// A complete, verified movie that is still in its private folder.
 struct StagedMovie {
     path: PathBuf,
     bytes: Vec<u8>,
     clock: ExportClock,
-    /// Removes the folder once the movie has been moved out or dropped.
-    folder: StagingDir,
+    stage: MovieStage,
     revision: FileRevision,
 }
 
 impl StagedMovie {
+    fn move_to(&mut self, dest: &Path) -> std::io::Result<()> {
+        fs::rename(&self.path, dest)?;
+        self.stage.files.published(&self.path);
+        Ok(())
+    }
+
     /// Check the exact bytes verified by the worker before publishing the
     /// file or recording its bytes as the current reel.
     fn check_contents(&self) -> Result<(), String> {
         use std::io::Read;
-        self.folder.check_owner()?;
+        self.stage.folder.check_owner()?;
         let changed = "staged MP4 changed before publication";
         if output_revision(&self.path)?.as_ref() != Some(&self.revision) {
             return Err(changed.into());
@@ -188,9 +227,11 @@ impl DesktopStudioApp {
         // prevents simultaneous exports from sharing raw frames or audio.
         let folder = StagingDir::create(StagingDir::path_beside(out_path, "export"))?;
         let undo_depth = self.media_history.depth();
-        let movie = self.stage_movie(folder, &ffmpeg, clock, undo_depth, &|_, _| Ok(()))?;
+        let mut movie = self.stage_movie(folder, &ffmpeg, clock, undo_depth, &|_, _| Ok(()))?;
+        movie.check_contents()?;
         sources.check_outputs([final_path])?;
-        fs::rename(&movie.path, out_path)
+        movie
+            .move_to(out_path)
             .map_err(|e| format!("publish MP4 {}: {e}", out_path.display()))?;
         Ok(movie)
     }
@@ -238,11 +279,11 @@ impl DesktopStudioApp {
             let mut scene = Self::new_cpu_preview();
             show_scene(&mut scene);
             let folder = staging.create()?;
-            let movie = scene.stage_movie(folder, &ffmpeg, clock, undo_depth, step)?;
+            let mut movie = scene.stage_movie(folder, &ffmpeg, clock, undo_depth, step)?;
             Ok(Box::new(move |app: &mut Self| {
                 // The worker already created any approved missing parents.
                 // A removed or replaced one cannot be recreated here.
-                movie.folder.check_owner()?;
+                movie.stage.folder.check_owner()?;
                 write_file_staged(
                     &out_path,
                     false,
@@ -257,18 +298,23 @@ impl DesktopStudioApp {
                         }
                         // The user may have saved or bound the chosen file while encoding.
                         app.export_sources().check_outputs([out_path.as_path()])?;
-                        fs::rename(&movie.path, staged)
+                        movie
+                            .move_to(staged)
                             .map_err(|e| format!("publish MP4 {}: {e}", out_path.display()))
                     },
                 )?;
                 let len = movie.bytes.len();
+                let mut status = format!("MP4 exported ({len}B)");
+                if let Err(warning) = movie.stage.cleanup() {
+                    status.push_str(&format!(" (movie published, cleanup failed: {warning})"));
+                }
                 // A reel recorded since the start is newer than this one.
                 if asset_state(&app.workspace.context.doc.db, REEL_URI) == recorded
                     && app.workspace.interactive.media.last_mp4_bytes == previous_bytes
                 {
                     app.record_movie(movie);
                 }
-                Ok(Publication::Published(format!("MP4 exported ({len}B)")))
+                Ok(Publication::Published(status))
             }))
         })
     }
@@ -383,15 +429,29 @@ impl DesktopStudioApp {
         let raw = folder.file("frames.bgra");
         let wav = folder.file("pattern.wav");
         let movie = folder.file("reel.mp4");
+        let mut stage = MovieStage {
+            folder,
+            files: StagedFiles::default(),
+        };
         let audio = capability_pipeline::execute_real_audio_dsp_wav(
             &mut self.workspace.interactive.audio.clone(),
             &mut asset_db::AssetDb::new(),
         )?;
-        fs::write(&wav, &audio.wav_bytes).map_err(|e| format!("write export audio: {e}"))?;
-        let file = fs::File::create(&raw).map_err(|e| format!("create raw video: {e}"))?;
+        stage
+            .create(&wav)?
+            .write_all(&audio.wav_bytes)
+            .map_err(|e| format!("write export audio: {e}"))?;
+        let file = stage.create(&raw)?;
         self.render_media_frames(std::io::BufWriter::new(file), clock, undo_depth, step)?;
 
         step(0.75, "encoding")?;
+        stage.check()?;
+        // The MP4 muxer needs a seekable file. Give FFmpeg the exact handle
+        // we created so it never opens or truncates a replacement by name.
+        let encoded = stage
+            .create(&movie)?
+            .try_clone()
+            .map_err(|e| format!("open MP4 output: {e}"))?;
         run(Command::new(ffmpeg)
             .args([
                 "-v",
@@ -441,10 +501,13 @@ impl DesktopStudioApp {
                 "aac",
                 "-movie_timescale",
                 &RATE.to_string(),
+                "-f",
+                "mp4",
+                "fd:",
             ])
-            .arg(&movie))?;
+            .stdout(encoded))?;
         step(0.9, "checking the movie")?;
-        folder.check_owner()?;
+        stage.check()?;
         let revision = output_revision(&movie)?.ok_or("missing encoded MP4")?;
         verify_movie(ffmpeg, &movie, clock, &audio.wav_bytes)?;
 
@@ -456,7 +519,7 @@ impl DesktopStudioApp {
             path: movie,
             bytes,
             clock,
-            folder,
+            stage,
             revision,
         })
     }

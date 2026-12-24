@@ -351,6 +351,90 @@ fn movie_app() -> DesktopStudioApp {
     app
 }
 
+fn movie_stage(tmp: &Scratch) -> PathBuf {
+    fs::read_dir(&tmp.0)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.join("reel.mp4").is_file())
+        .expect("the worker has a verified movie waiting to publish")
+}
+
+#[test]
+fn movie_stage_publish_preserves_another_editors_save_as() {
+    let tmp = Scratch::new();
+    let mut app = movie_app();
+    let dest = tmp.0.join("finished.mp4");
+    let job = app.start_mp4_export(&dest, 1).unwrap();
+    ready(&mut app, job);
+    let stage = movie_stage(&tmp);
+    let project = stage.join("Authoring copy.bssession");
+    let mut editor = DesktopStudioApp::new_cpu_preview();
+    editor.cycle_biome();
+    editor.save_project_as(&project).unwrap();
+    let saved = fs::read(&project).unwrap();
+    app.step_and_render().unwrap();
+    let published = fs::read(dest).unwrap();
+    assert_eq!(&published[4..8], b"ftyp");
+    let recorded = app.workspace.context.doc.db.get_by_uri(REEL).unwrap();
+    assert!(*recorded.payload == published);
+    assert!(project.is_file(), "MP4 cleanup deleted another project");
+    assert!(fs::read(&project).unwrap() == saved);
+    desktop_studio::StudioSessionData::load_from_path(&project).unwrap();
+    assert_eq!(fs::read_dir(&stage).unwrap().count(), 1);
+    let status = &app.mode_status;
+    assert!(
+        status.starts_with("MP4 exported")
+            && status.contains("cleanup failed")
+            && status.contains(&stage.display().to_string()),
+        "{status}"
+    );
+}
+
+#[test]
+fn movie_stage_cancel_preserves_an_independent_reel_at_the_worker_path() {
+    let tmp = Scratch::new();
+    let mut app = movie_app();
+    let dest = tmp.0.join("cancelled.mp4");
+    let job = app.start_mp4_export(&dest, 1).unwrap();
+    ready(&mut app, job);
+    let stage = movie_stage(&tmp);
+    let reel = stage.join("reel.mp4");
+    let held = tmp.0.join("worker.mp4");
+    fs::rename(&reel, &held).unwrap();
+    let mut editor = movie_app();
+    editor.export_media_mp4(&reel, 2).unwrap();
+    let replacement = fs::read(&reel).unwrap();
+    assert!(fs::read(&held).unwrap() != replacement);
+    assert!(app.cancel_background_action(BackgroundAction::ExportMp4));
+    app.step_and_render().unwrap();
+    assert!(!dest.exists());
+    assert!(app.workspace.context.doc.db.get_by_uri(REEL).is_none());
+    assert!(held.is_file());
+    assert!(
+        reel.is_file(),
+        "cancellation deleted another editor's movie"
+    );
+    assert!(fs::read(&reel).unwrap() == replacement);
+    assert_eq!(fs::read_dir(&stage).unwrap().count(), 1);
+}
+
+#[test]
+fn movie_stage_ordinary_cancellation_removes_the_worker_files() {
+    let tmp = Scratch::new();
+    let mut app = movie_app();
+    let dest = tmp.0.join("cancelled.mp4");
+    let job = app.start_mp4_export(&dest, 1).unwrap();
+    ready(&mut app, job);
+    let stage = movie_stage(&tmp);
+    assert!(stage.join("frames.bgra").is_file());
+    assert!(stage.join("pattern.wav").is_file());
+    assert!(app.cancel_background_action(BackgroundAction::ExportMp4));
+    app.step_and_render().unwrap();
+    assert!(!dest.exists());
+    assert!(app.workspace.context.doc.db.get_by_uri(REEL).is_none());
+    tmp.no_staging();
+}
+
 fn hold_worker_slot(app: &mut DesktopStudioApp) -> mpsc::Sender<()> {
     let (release, hold) = mpsc::channel();
     app.bg_pool.set_max_concurrent(1);

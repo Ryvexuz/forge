@@ -391,6 +391,7 @@ pub(super) fn parse_document(payload: &str) -> Result<ParsedMediaWs, String> {
 pub fn install(app: &mut DesktopStudioApp, prepared: PreparedMediaWs) {
     app.workspace.interactive.media = prepared.media;
     app.media_import = prepared.footage;
+    *app.daw_io.sources.current() = app.export_sources();
     app.media_workspace = prepared.live_workspace;
     let size = app.timeline_view.size();
     app.timeline_view = TimelineView::new(
@@ -413,6 +414,7 @@ pub fn reset(app: &mut DesktopStudioApp) {
     fresh.scrub_to(playhead);
     app.workspace.interactive.media = fresh;
     app.media_import = Default::default();
+    *app.daw_io.sources.current() = app.export_sources();
     app.media_workspace = None;
     let size = app.timeline_view.size();
     app.timeline_view = TimelineView::new(
