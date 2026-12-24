@@ -49,6 +49,10 @@ fn same_revision(old: &Metadata, now: &Metadata) -> bool {
             return false;
         }
     }
+    same_after_move(old, now)
+}
+
+fn same_after_move(old: &Metadata, now: &Metadata) -> bool {
     same_object(old, now)
         && old.len() == now.len()
         && matches!((old.modified(), now.modified()), (Ok(a), Ok(b)) if a == b)
@@ -77,6 +81,57 @@ fn inspect(path: &Path) -> Result<Option<Metadata>> {
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
         Err(e) => Err(io(path, e)),
     }
+}
+
+/// Storage without hard-link support still gets the original rename semantics.
+/// Recheck both ends after the failed link. As with any path-based rename,
+/// another process can race the final check on these filesystems.
+fn checked_rename(source: &Path, dest: &Path, expected: &Metadata) -> Result<()> {
+    if !inspect(source)?.is_some_and(|m| same_revision(expected, &m)) {
+        return Err(io(source, "move source changed"));
+    }
+    if inspect(dest)?.is_some() {
+        return Err(io(dest, "move destination occupied"));
+    }
+    fs::rename(source, dest).map_err(|e| io(dest, e))
+}
+
+/// Backups, installs and restores all expect an empty destination. Use an
+/// exclusive directory entry creation wherever the filesystem supports it.
+fn move_new(source: &Path, dest: &Path, expected: &Metadata) -> Result<()> {
+    if !inspect(source)?.is_some_and(|m| same_revision(expected, &m)) {
+        return Err(io(source, "move source changed"));
+    }
+    if let Err(e) = fs::hard_link(source, dest) {
+        if e.kind() == ErrorKind::AlreadyExists {
+            return Err(io(dest, e));
+        }
+        return checked_rename(source, dest, expected);
+    }
+    // Linking updates ctime on Unix. Only unlink a name if the same original
+    // is still present under both names. Otherwise retain the recovery path.
+    let both_names = || {
+        for path in [source, dest] {
+            if !inspect(path)?.is_some_and(|m| same_after_move(expected, &m)) {
+                return Err(io(path, "delivery file changed during move"));
+            }
+        }
+        Ok(())
+    };
+    both_names().map_err(|e| io(dest, format!("check linked delivery file: {e}")))?;
+    if let Err(e) = fs::remove_file(source) {
+        if both_names().is_err() || fs::remove_file(dest).is_err() {
+            return Err(io(
+                dest,
+                format!(
+                    "retained link after failing to unlink {}: {e}",
+                    source.display()
+                ),
+            ));
+        }
+        return Err(io(source, e));
+    }
+    Ok(())
 }
 
 fn directory(path: &Path) -> Result<Metadata> {
@@ -289,7 +344,13 @@ impl Staged {
         })?;
         observe(Boundary::Install, self);
         check_cancel(token, frames)?;
-        fs::rename(&self.path, &self.target.path).map_err(|e| io(&self.target.path, e))?;
+        if single && self.target.original.is_some() {
+            // A standalone replacement still commits in one atomic rename.
+            self.target.check(self.target.original.as_ref())?;
+            fs::rename(&self.path, &self.target.path).map_err(|e| io(&self.target.path, e))?;
+        } else {
+            move_new(&self.path, &self.target.path, &self.revision)?;
+        }
         self.installed = true;
         // A rename may change ctime. Refresh from the same open object rather
         // than an unrelated replacement at the destination.
@@ -376,7 +437,7 @@ impl Backup {
         self.check()?;
         file.target.check(None)?;
         observe(Boundary::RestoreMove, file);
-        fs::rename(&self.path, &file.target.path).map_err(|e| io(&file.target.path, e))
+        move_new(&self.path, &file.target.path, &self.revision)
     }
 
     fn discard(&self) -> Result<()> {
@@ -408,15 +469,12 @@ impl Staged {
         }
         self.target.check(Some(original))?;
         check_cancel(token, frames)?;
-        fs::rename(&self.target.path, &backup.path).map_err(|e| io(&self.target.path, e))?;
+        move_new(&self.target.path, &backup.path, original)?;
         // Register the move before the first fallible operation, then account
         // for ctime changing on rename before any install can begin.
         let backup = self.backup.insert(backup);
         let moved = inspect(&backup.path)?.ok_or_else(|| io(&backup.path, "missing backup"))?;
-        if !same_object(original, &moved)
-            || original.len() != moved.len()
-            || original.modified().ok() != moved.modified().ok()
-        {
+        if !same_after_move(original, &moved) {
             return Err(io(&backup.path, "original changed while moving it"));
         }
         backup.revision = moved;
@@ -546,7 +604,7 @@ impl Drop for Publication {
 
 pub(super) fn publish(mut files: Vec<Staged>, token: &AtomicBool, frames: u64) -> Result<()> {
     if let [file] = files.as_mut_slice() {
-        // Preserve the single-rename contract of a standalone manifest/movie.
+        // Preserve the single visibility change for a standalone manifest/movie.
         return file.install(token, frames, true, &mut |_, _| {});
     }
     Publication {
@@ -643,6 +701,47 @@ mod tests {
     }
 
     #[test]
+    fn no_clobber_includes_private_backups_and_the_rename_fallback() {
+        let dir = Scratch::new(true);
+        let source = dir.0.join("movie");
+        let target = Target::capture(&source, "movie").unwrap();
+        let original = target.original.as_ref().unwrap();
+        let backup = Backup::create(&target, original, &[]).unwrap();
+        fs::write(&backup.path, b"another writer").unwrap();
+        assert!(move_new(&source, &backup.path, original).is_err());
+        assert!(checked_rename(&source, &backup.path, original).is_err());
+        assert_eq!(fs::read(&backup.path).unwrap(), b"another writer");
+        assert_eq!(fs::read(&source).unwrap(), b"old movie");
+        fs::remove_file(&backup.path).unwrap();
+        checked_rename(&source, &backup.path, original).unwrap();
+        assert!(!source.exists());
+        assert_eq!(fs::read(&backup.path).unwrap(), b"old movie");
+    }
+
+    #[test]
+    fn an_ordinary_file_arriving_after_each_install_check_wins() {
+        for role in ROLES {
+            let dir = Scratch::new(false);
+            let failure = dir
+                .stage()
+                .commit(&AtomicBool::new(false), 2, &mut |step, file| {
+                    if step == Boundary::Install && file.target.role == role {
+                        fs::write(&file.target.path, b"late writer").unwrap();
+                    }
+                })
+                .unwrap_err();
+            let path = dir.0.join(role);
+            assert!(
+                failure.to_string().contains(&path.display().to_string()),
+                "{failure}"
+            );
+            assert_eq!(fs::read(&path).unwrap(), b"late writer");
+            fs::remove_file(path).unwrap();
+            dir.assert_set("");
+        }
+    }
+
+    #[test]
     fn losing_each_stage_after_backup_restores_previous_or_absent_targets() {
         for prior in [false, true] {
             for role in ROLES {
@@ -718,7 +817,11 @@ mod tests {
 
     #[test]
     fn each_obstructed_restore_preserves_the_writer_and_reports_recoverable_originals() {
-        for obstruction in [Boundary::Restore, Boundary::RestoreMove] {
+        for (obstruction, directory) in [
+            (Boundary::Restore, false),
+            (Boundary::RestoreMove, false),
+            (Boundary::RestoreMove, true),
+        ] {
             for role in ROLES {
                 let dir = Scratch::new(true);
                 let cancel = AtomicBool::new(false);
@@ -730,8 +833,8 @@ mod tests {
                             cancel.store(true, Ordering::Release);
                         }
                         if step == obstruction && file.target.role == role {
-                            if step == Boundary::RestoreMove {
-                                // After validation, force a real file-to-directory rename failure.
+                            if directory {
+                                // After validation, force a real file-to-directory move failure.
                                 fs::create_dir(&file.target.path).unwrap();
                                 fs::write(file.target.path.join("mine"), b"foreign file").unwrap();
                             } else {
@@ -754,7 +857,7 @@ mod tests {
                     "{message}"
                 );
                 let conflict = dir.0.join(role);
-                let external = if obstruction == Boundary::RestoreMove {
+                let external = if directory {
                     conflict.join("mine")
                 } else {
                     conflict.clone()
@@ -767,7 +870,7 @@ mod tests {
                     );
                 }
                 fs::remove_file(external).unwrap();
-                if obstruction == Boundary::RestoreMove {
+                if directory {
                     fs::remove_dir(conflict).unwrap();
                 }
                 for (member, saved) in recoveries {
