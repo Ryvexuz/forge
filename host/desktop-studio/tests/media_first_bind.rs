@@ -5,6 +5,7 @@ use compositor::ColorWheelsGrade;
 use desktop_studio::{
     DesktopStudioApp as App,
     media_workspace::{MediaWorkspaceConfig, workspace_from_studio},
+    modes_ui::{MEDIA_CLIP_BTN, MEDIA_TRIM_DEC_BTN},
     project_docs::media_ws,
     studio_shell::StudioId,
 };
@@ -107,8 +108,8 @@ fn trimmed_right_half_retains_grade_and_exact_offset_on_reopen() {
         .unwrap();
     edit.bind_media_clip(1, &source).unwrap();
     split(&mut edit, 0.75);
-    click(&mut edit, 94, 150);
-    click(&mut edit, 142, 176);
+    click(&mut edit, MEDIA_CLIP_BTN);
+    click(&mut edit, MEDIA_TRIM_DEC_BTN);
     assert_eq!(edit.workspace.interactive.media.clips[1].duration_sec, 0.75);
     check_halves(&edit, &source, 0.75);
     assert!(edit.media_timeline_undo().unwrap());
