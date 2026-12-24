@@ -336,7 +336,7 @@ fn run_bridge(
         files,
         reply,
         status,
-    } = bridge(ctx, &output.bridge_dir(), db)?;
+    } = output.write_bridge(|dir| bridge(ctx, dir, db))?;
     let count = files.len();
     for (index, (uri, staged)) in files.into_iter().enumerate() {
         let checked = index as f32 / count as f32;
