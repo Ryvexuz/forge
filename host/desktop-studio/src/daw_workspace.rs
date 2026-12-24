@@ -15,7 +15,7 @@ pub use files::{BounceExportSummary, WavImportReport};
 pub use plugins::DiscoveredClapPlugin;
 pub use transport::{LivePlayReport, PlaybackClock, SongState};
 
-pub(crate) use files::ExportTarget;
+pub(crate) use files::{ExportTarget, stem_names};
 pub(crate) use plugins::{RenderInserts, render_song};
 use transport::SongPlayback;
 

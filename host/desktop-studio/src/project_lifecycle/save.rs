@@ -45,6 +45,10 @@ impl DesktopStudioApp {
             policy.check_folder(&self.material_library_dir())?;
         }
         self.check_material_library_at(project.key().parent().ok_or("Missing project folder")?)?;
+        // A project may replace its own file. Its saved clip bindings must
+        // still point to footage after a confirmed overwrite or quicksave.
+        self.bound_footage_sources()
+            .check_outputs([project.key()])?;
         Ok(project)
     }
 
