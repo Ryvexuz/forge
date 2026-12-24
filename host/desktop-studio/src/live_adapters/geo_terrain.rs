@@ -1,8 +1,9 @@
 //! Adapts imported terrain data to the geo terrain bridge.
 //!
-//! Both entry points, [`terrain_from_raster`] (the raster of an imported
-//! dataset, e.g. `GeoRealDataset::raster`) and [`terrain_from_geotiff_path`],
-//! produce an [`ImportedTerrain`]. [`geo_terrain_spec!`] turns that into the
+//! The entry points [`terrain_from_raster`] (the raster of an imported
+//! dataset, e.g. `GeoRealDataset::raster`) and [`terrain_from_geotiff_with_unit`]
+//! produce an [`ImportedTerrain`]. File reads also report the vertical unit.
+//! [`geo_terrain_spec!`] turns the grid into the
 //! bridge's `GeoTerrainSpec` with an explicit elevation grid.
 //!
 //! The grid carries the source
@@ -242,12 +243,8 @@ pub(crate) fn raw_elevation_band(
     Ok((view.into_raw_raster(), unit))
 }
 
-/// Reads a GeoTIFF DEM, naming the asset after the file stem.
-pub fn terrain_from_geotiff_path(path: &Path) -> Result<ImportedTerrain, GeoTerrainAdapterError> {
-    terrain_from_geotiff_with_unit(path).map(|(grid, _)| grid)
-}
-
-pub(crate) fn terrain_from_geotiff_with_unit(
+/// Reads a GeoTIFF DEM and its optional declared vertical unit.
+pub fn terrain_from_geotiff_with_unit(
     path: &Path,
 ) -> Result<(ImportedTerrain, Option<String>), GeoTerrainAdapterError> {
     use GeoTerrainAdapterError::{Format, Io};

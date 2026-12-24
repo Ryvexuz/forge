@@ -10,7 +10,7 @@ use desktop_studio::geo_real_import::{GeoImportConfig, import_geo_dataset};
 use desktop_studio::geo_terrain_bridge as bridge;
 use desktop_studio::geo_terrain_bridge::{TerrainDemSource, run_geo_terrain_bridge};
 use geo_terrain::{
-    GeoTerrainAdapterError, geo_terrain_spec, terrain_from_geotiff_path, terrain_from_raster,
+    GeoTerrainAdapterError, geo_terrain_spec, terrain_from_geotiff_with_unit, terrain_from_raster,
 };
 use gis_core::DemGrid;
 use gis_core::facade::GeoRaster;
@@ -74,7 +74,7 @@ fn geotiff_bounds_and_elevations_match_the_source() {
     let dem = small_dem();
     write_dem(&path, &dem, "EPSG:32610");
 
-    let terrain = terrain_from_geotiff_path(&path).expect("adapt");
+    let (terrain, unit) = terrain_from_geotiff_with_unit(&path).expect("adapt");
     assert_eq!(terrain.asset_name, "small_ridge_v2");
     assert_eq!(terrain.crs, "EPSG:32610");
     assert_eq!((terrain.ncols, terrain.nrows), (4, 3));
@@ -82,14 +82,18 @@ fn geotiff_bounds_and_elevations_match_the_source() {
     assert_eq!(terrain.yllcorner, dem.yllcorner);
     assert_eq!(terrain.cellsize_m, dem.cellsize);
     assert_eq!(terrain.elevations_m, dem.data);
-    assert_eq!(terrain_from_geotiff_path(&path).expect("again"), terrain);
+    assert_eq!(
+        terrain_from_geotiff_with_unit(&path).expect("again"),
+        (terrain, unit)
+    );
 }
 
 #[test]
 fn spec_runs_the_bridge_on_the_real_fixture() {
     let path = rainier_tif();
     let source = GeoRaster::open(&path).expect("open fixture");
-    let spec = geo_terrain_spec!(bridge, terrain_from_geotiff_path(&path).expect("adapt"));
+    let (terrain, _) = terrain_from_geotiff_with_unit(&path).expect("adapt");
+    let spec = geo_terrain_spec!(bridge, terrain);
     let TerrainDemSource::ExplicitGrid { elevations_m, .. } = &spec.source else {
         panic!("expected an explicit grid");
     };
@@ -111,7 +115,8 @@ fn imported_dataset_and_path_entry_points_agree() {
     let dataset =
         import_geo_dataset(&GeoImportConfig::new(&path, Vec::new())).expect("import dataset");
     let from_dataset = terrain_from_raster(&dataset.name, &dataset.raster).expect("dataset");
-    let from_path = terrain_from_geotiff_path(&path).expect("path");
+    let (from_path, unit) = terrain_from_geotiff_with_unit(&path).expect("path");
+    assert_eq!(dataset.raw_unit, unit);
     assert_eq!(from_dataset, from_path);
     assert_eq!(
         geo_terrain_spec!(bridge, from_dataset),
@@ -122,9 +127,9 @@ fn imported_dataset_and_path_entry_points_agree() {
 #[test]
 fn missing_unreadable_and_unsupported_files_are_refused() {
     let tmp = TempDir::new();
-    let missing = terrain_from_geotiff_path(&tmp.0.join("absent.tif"));
+    let missing = terrain_from_geotiff_with_unit(&tmp.0.join("absent.tif"));
     assert!(matches!(missing, Err(GeoTerrainAdapterError::Io(_))));
-    let directory = terrain_from_geotiff_path(&tmp.0);
+    let directory = terrain_from_geotiff_with_unit(&tmp.0);
     assert!(matches!(directory, Err(GeoTerrainAdapterError::Io(_))));
 
     for (name, bytes) in [
@@ -134,7 +139,7 @@ fn missing_unreadable_and_unsupported_files_are_refused() {
     ] {
         let path = tmp.0.join(name);
         fs::write(&path, bytes).expect("write input");
-        let result = terrain_from_geotiff_path(&path);
+        let result = terrain_from_geotiff_with_unit(&path);
         assert!(
             matches!(result, Err(GeoTerrainAdapterError::Format(_))),
             "{name}: {result:?}"
