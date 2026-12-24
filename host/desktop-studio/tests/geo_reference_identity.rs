@@ -459,3 +459,50 @@ fn v1_reference_round_trips_without_inventing_an_original_digest() {
     .write(&site.file());
     refused(&mut fresh, "wrong_crs", "CRS");
 }
+
+#[test]
+fn a_late_file_is_not_the_revision_selected_by_f7() {
+    let site = Site::new();
+    let mut app = site.import(PLAIN);
+    Band { gain: 2, ..PLAIN }.write(&site.file());
+    app.handle_event(HostEvent::QuickLoadSession).unwrap();
+    // A different file appears between the explicit refresh and the
+    // first live command. Give it a distinct timestamp even on coarse disks.
+    fs::remove_file(site.file()).unwrap();
+    Band { gain: 3, ..PLAIN }.write(&site.file());
+    fs::File::options()
+        .write(true)
+        .open(site.file())
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_600_000_000))
+        .unwrap();
+    refused(&mut app, "late_replacement", "changed");
+
+    fs::remove_file(site.file()).unwrap();
+    app.handle_event(HostEvent::QuickLoadSession).unwrap();
+    Band { gain: 2, ..PLAIN }.write(&site.file());
+    refused(&mut app, "late_arrival", "changed");
+
+    // An explicit refresh still checks the actual band's units.
+    Band {
+        unit: Some("ft"),
+        ..PLAIN
+    }
+    .write(&site.file());
+    app.handle_event(HostEvent::QuickLoadSession).unwrap();
+    refused(&mut app, "feet", "unit=ft");
+}
+
+#[test]
+fn f7_does_not_authorize_a_new_reference_supplied_by_the_incoming_project() {
+    let site = Site::new();
+    let other = Site::new();
+    let mut app = site.import(PLAIN);
+    let replacement = other.import(PLAIN);
+    // Same raster name, samples, CRS and shape but another project and path.
+    fs::copy(other.project(), site.project()).unwrap();
+    Band { gain: 2, ..PLAIN }.write(&other.file());
+    app.handle_event(HostEvent::QuickLoadSession).unwrap();
+    assert_eq!(app.project_doc(KEY), replacement.project_doc(KEY));
+    refused(&mut app, "incoming", "changed");
+}
