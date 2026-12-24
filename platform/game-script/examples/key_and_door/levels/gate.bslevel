@@ -1,0 +1,133 @@
+BSLEVEL 2
+
+level "The gate"
+
+world
+  size 24 8 24
+  gravity 0 -9.81 0
+  sky-top 0.18 0.36 0.72
+  sky-horizon 0.62 0.74 0.88
+  sky-ambient 0.3
+
+asset alarm sound "sounds/alarm.wav"
+  sha256 62a1031d53ac726f48e8e446d85b82511362b18e462c6c5a98454bebcd27c143
+  bytes 8864
+
+asset camera script "scripts/camera.luau"
+  sha256 bd9d1d58a92ba8c5aeae7a2910a9b50b785b76dc9fe3b818dc558f6406dce554
+  bytes 274
+
+asset door script "scripts/door.luau"
+  sha256 8b080bf6b8afc4d851046c8ea6e235afe2932931fd123c556086c5f275010596
+  bytes 765
+
+asset door_open sound "sounds/door_open.wav"
+  sha256 d0673376880bbf3071debbcb6954ee7b9be2be4abc535160734eb39b28765e6c
+  bytes 17684
+
+asset exit script "scripts/exit.luau"
+  sha256 584b91353941ece197be503e24964c29cfb124ed02c13688d5c856fd2801a91a
+  bytes 127
+
+asset guard script "scripts/guard.luau"
+  sha256 7a412ed50753125dd3729f6622f81491863bcd2eb47844dfc49083989aa1f3f9
+  bytes 1433
+
+asset key script "scripts/key.luau"
+  sha256 4dfb4fa2417f4267529498407be7a32d037fd5197069a879e9c1175689c196e5
+  bytes 355
+
+asset pickup sound "sounds/pickup.wav"
+  sha256 c7866514f2e4672341fc862cca927797c76a2ba13e3b409bf003bb81ffb3597c
+  bytes 7982
+
+asset player script "scripts/player.luau"
+  sha256 d87118a83d2ce6dc9470f56c41d67a3820dab0fefba8d51d3455c3a2783e0809
+  bytes 658
+
+asset rules script "scripts/rules.luau"
+  sha256 eb5f07ac12e5f4231fdf35c8749b21dad63486f2718d665641e6e1dab30a4eed
+  bytes 1289
+
+asset steer script "scripts/lib/steer.luau"
+  sha256 934a9368e0c63a1f66cd4d9e6be62b9b189a39c23cb4da8c329e574752cc3d25
+  bytes 473
+
+prefab guard
+  node 1 "Guard"
+    collider capsule 0.4 1.8 kinematic friction 0.5 bounce 0
+    script guard
+    tags guard
+
+prefab key
+  node 1 "Key"
+    collider sphere 0.4 sensor friction 0.5 bounce 0
+    script key
+    tags pickup
+
+prefab player
+  node 1 "Player"
+    collider capsule 0.4 1.8 dynamic 70 friction 0 bounce 0
+    script player
+    tags player
+
+entity 1 "Rules"
+  script rules
+  param next_level text "vault"
+  param seconds number 40
+
+entity 2 "Camera"
+  camera fov 60 near 0.1 far 1000
+  script camera
+  param target entity 3
+
+entity 3 "Player"
+  position 0 0.91 9
+  copy-of player
+
+entity 10 "Floor"
+  position 0 -0.5 0
+  collider box 24 1 24 static friction 0.5 bounce 0
+
+entity 11 "North wall"
+  position 0 1.5 -12
+  collider box 24 3 0.5 static friction 0.5 bounce 0
+
+entity 12 "South wall"
+  position 0 1.5 12
+  collider box 24 3 0.5 static friction 0.5 bounce 0
+
+entity 13 "West wall"
+  position -12 1.5 0
+  collider box 0.5 3 24 static friction 0.5 bounce 0
+
+entity 14 "East wall"
+  position 12 1.5 0
+  collider box 0.5 3 24 static friction 0.5 bounce 0
+
+entity 15 "Gate wall left"
+  position -6.5 1.5 -4
+  collider box 11 3 0.5 static friction 0.5 bounce 0
+
+entity 16 "Gate wall right"
+  position 6.5 1.5 -4
+  collider box 11 3 0.5 static friction 0.5 bounce 0
+
+entity 20 "Door"
+  position 0 1.5 -4
+  collider box 2 3 0.4 static friction 0.5 bounce 0
+  script door
+
+entity 21 "Exit"
+  position 0 1 -10
+  collider box 2 2 1 sensor friction 0.5 bounce 0
+  script exit
+
+entity 22 "Key"
+  position -9 0.6 2
+  copy-of key
+
+entity 30 "Guard"
+  position 4 0.9 0
+  copy-of guard
+  override 1 param patrol vec3 6 0 0
