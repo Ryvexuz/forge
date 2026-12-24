@@ -1,4 +1,10 @@
 use super::*;
+use crate::session::{ProceduralTextureGraph, SESSION_HEADER};
+use nodegraph::subgraph::ASSET_PREFIX;
+
+const ART_BYTES: u64 = 131_072;
+const TEXT_BYTES: u64 = 65_536;
+const HASH_BYTES: u64 = 256;
 
 // Only load projects that can be represented without losing authored data.
 // Rebuild the level and compare all fields including IDs, prefabs, rules, VFX and script ops.
@@ -72,52 +78,107 @@ fn err(e: std::io::Error) -> String {
 }
 
 pub(super) struct Kit {
-    pub(super) art: StudioSessionData,
+    // A portable session containing just the verified runner artwork.
+    art: String,
+    // Exact hashes of the on-disk members, including any extra data in a
+    // legacy artwork envelope. Projection must not hide an external edit.
+    saved_hashes: Option<String>,
+    pub(super) linked_pixels: bool,
     pub(super) hero: AssetId,
     pub(super) doc: LiveDocument,
 }
+
 impl Kit {
-    pub(super) fn new(art: StudioSessionData) -> Result<Self, String> {
+    pub(super) fn capture(app: &DesktopStudioApp) -> Result<Self, String> {
+        let library = app.material_library_dir();
+        let art = app.capture_material_settings()?;
+        let kit = Self::new(art, &library)?;
+        if kit.linked_pixels {
+            app.check_active_groups(&library)?;
+        }
+        Ok(kit)
+    }
+
+    fn new(art: StudioSessionData, library: &Path) -> Result<Self, String> {
         if art.model.is_some() {
             return Err("Expected artwork only".into());
         }
         let mat = art
-            .restored_material(&crate::material_graph::active_library_dir())?
+            .restored_material(library)?
             .ok_or("Paint or apply a graph first")?;
         let mut doc = LiveDocument::new();
         doc.db
             .restore_source(&mat.pin, mat.paint.pixels.as_flattened().to_vec())
             .map_err(|e| e.to_string())?;
+
+        let mut portable = StudioSessionData::from_text_in(SESSION_HEADER, library)?;
+        let linked_pixels = mat
+            .graph
+            .document
+            .graph()
+            .nodes()
+            .any(|(_, node)| node.type_name.starts_with(ASSET_PREFIX));
+        if linked_pixels {
+            // Keep the original source ID, version, metadata and straight RGBA,
+            // including RGB under zero alpha. The ordinary paint representation
+            // carries the pixels without asking a moved trail for a library.
+            portable.attach_material(
+                &ProceduralTextureGraph::new(),
+                &mat.paint,
+                &doc.db,
+                library,
+            )?;
+        } else {
+            portable.nodegraph_blend = art.nodegraph_blend;
+            portable.nodegraph_solid = art.nodegraph_solid;
+            portable.material = art.material;
+        }
         Ok(Self {
             hero: mat.pin.id,
-            art,
+            art: portable.to_text(),
+            saved_hashes: None,
+            linked_pixels,
             doc,
         })
     }
-    pub(super) fn open(
-        root: &Path,
-    ) -> Result<(Layout, AuthoringExt, Self, Option<String>, u16), String> {
-        let n = latest(root)?;
-        if n == 0 {
-            return Err("No saved trail".into());
+
+    fn same_material(&self, other: &Self) -> Result<bool, String> {
+        Ok(self.art == other.art
+            && self.hero == other.hero
+            && self
+                .doc
+                .db
+                .source_revision(self.hero)
+                .map_err(|e| e.to_string())?
+                == other
+                    .doc
+                    .db
+                    .source_revision(other.hero)
+                    .map_err(|e| e.to_string())?)
+    }
+
+    pub(super) fn same_saved_trail(&self, other: &Self) -> Result<bool, String> {
+        Ok(self.saved_hashes.is_some()
+            && self.saved_hashes == other.saved_hashes
+            && self.same_material(other)?)
+    }
+
+    /// Validate the same bytes and references before publication and on open.
+    fn checked(
+        level: &str,
+        art: &str,
+        run: Option<&str>,
+        library: &Path,
+    ) -> Result<(Layout, AuthoringExt, Self), String> {
+        if art.len() as u64 > ART_BYTES
+            || level.len() as u64 > TEXT_BYTES
+            || run.is_some_and(|s| s.len() as u64 > TEXT_BYTES)
+        {
+            return Err("Oversized Habit input".into());
         }
-        let dir = root.join(format!("trail-{n:03}"));
-        if !fs::symlink_metadata(&dir).map_err(err)?.is_dir() {
-            return Err("Invalid trail folder".into());
-        }
-        let level = read_member(&dir, "level.habit", 65_536)?;
-        let art = read_member(&dir, "art.bssession", 131_072)?;
-        let run = match dir.join("run.txt").symlink_metadata() {
-            Ok(_) => Some(read_member(&dir, "run.txt", 65_536)?),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-            Err(e) => return Err(err(e)),
-        };
-        if read_member(&dir, "hashes.txt", 256)? != pin(&level, &art, run.as_deref()) {
-            return Err("Trail checksum mismatch".into());
-        }
-        let mut kit = Self::new(StudioSessionData::from_text(&art)?)?;
-        let (layout, ext) = parse_layout_and_ext(&level, kit.hero)?;
-        if let Some(script) = &run {
+        let mut kit = Self::new(StudioSessionData::from_text_in(art, library)?, library)?;
+        let (layout, ext) = parse_layout_and_ext(level, kit.hero)?;
+        if let Some(script) = run {
             let mut pie = layout
                 .build_with_ext(kit.hero, &ext)?
                 .start_pie(&mut kit.doc)?;
@@ -132,46 +193,148 @@ impl Kit {
                 return Err("Incomplete trail recording".into());
             }
         }
+        Ok((layout, ext, kit))
+    }
+
+    pub(super) fn open(
+        root: &Path,
+        library: Option<&Path>,
+    ) -> Result<(Layout, AuthoringExt, Self, Option<String>, u16), String> {
+        let n = latest(root)?;
+        if n == 0 {
+            return Err("No saved trail".into());
+        }
+        let dir = root.join(format!("trail-{n:03}"));
+        if !fs::symlink_metadata(&dir).map_err(err)?.is_dir() {
+            return Err("Invalid trail folder".into());
+        }
+        let level = read_member(&dir, "level.habit", TEXT_BYTES)?;
+        let art = read_member(&dir, "art.bssession", ART_BYTES)?;
+        let run = match dir.join("run.txt").symlink_metadata() {
+            Ok(_) => Some(read_member(&dir, "run.txt", TEXT_BYTES)?),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(err(e)),
+        };
+        let hashes = read_member(&dir, "hashes.txt", HASH_BYTES)?;
+        if hashes != pin(&level, &art, run.as_deref()) {
+            return Err("Trail checksum mismatch".into());
+        }
+        // Older copies could contain a linked graph. Resolve it against
+        // this Studio's library or its normal scratch default, regardless
+        // of which other editor last selected a folder on this thread.
+        let library = library
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| resolve_scratch_file("material_library"));
+        let (layout, ext, mut kit) = Self::checked(&level, &art, run.as_deref(), &library)?;
+        kit.saved_hashes = Some(hashes);
         Ok((layout, ext, kit, run, n))
     }
+
     pub(super) fn save(
-        &self,
+        &mut self,
         layout: &Layout,
         ext: &AuthoringExt,
         root: &Path,
         run: Option<&str>,
     ) -> Result<u16, String> {
         let level = layout.build_with_ext(self.hero, ext)?.to_text()?;
-        let art = self.art.to_text();
-        parse_layout_and_ext(&level, self.hero)?;
-        StudioSessionData::from_text(&art)?;
+        let (_, _, restored) = Self::checked(&level, &self.art, run, root)?;
+        if !self.same_material(&restored)? {
+            return Err("Saved trail does not reproduce its runner artwork".into());
+        }
         fs::create_dir_all(root).map_err(err)?;
         let n = latest(root)? + 1;
         if n > 999 {
             return Err("No empty trail slots".into());
         }
-        use std::sync::atomic::{AtomicU64, Ordering};
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-        let dir = root.join(format!("trail-{n:03}"));
-        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-        let tmp = root.join(format!(".trail-{n}-{}-{seq}", std::process::id()));
-        fs::create_dir(&tmp).map_err(err)?;
-        let hashes = pin(&level, &art, run);
+        let hashes = pin(&level, &self.art, run);
         let mut entries = vec![
             ("level.habit", level.as_str()),
-            ("art.bssession", &art),
-            ("hashes.txt", &hashes),
+            ("art.bssession", self.art.as_str()),
+            ("hashes.txt", hashes.as_str()),
         ];
         if let Some(script) = run {
             entries.push(("run.txt", script));
         }
-        for (name, body) in entries {
-            let mut f = fs::File::create_new(tmp.join(name)).map_err(err)?;
-            f.write_all(body.as_bytes())
-                .and_then(|_| f.sync_all())
-                .map_err(err)?;
-        }
-        fs::rename(tmp, dir).map_err(err)?;
+        publish(root, n, &entries)?;
+        self.saved_hashes = Some(hashes);
         Ok(n)
+    }
+}
+
+fn publish(root: &Path, n: u16, entries: &[(&str, &str)]) -> Result<(), String> {
+    let dir = root.join(format!("trail-{n:03}"));
+    let staging = crate::background_actions::StagingPlan::beside(&dir, "trail", false)?.create()?;
+    let tmp = staging.file("copy");
+    fs::create_dir(&tmp).map_err(err)?;
+    for &(name, body) in entries {
+        let mut f = fs::File::create_new(tmp.join(name)).map_err(err)?;
+        f.write_all(body.as_bytes())
+            .and_then(|_| f.sync_all())
+            .map_err(err)?;
+    }
+    staging.check_owner()?;
+    if !tmp.symlink_metadata().map_err(err)?.is_dir()
+        || fs::read_dir(&tmp).map_err(err)?.count() != entries.len()
+    {
+        return Err("Trail contents changed before save".into());
+    }
+    for &(name, body) in entries {
+        if read_member(&tmp, name, body.len() as u64)? != body {
+            return Err("Trail contents changed before save".into());
+        }
+    }
+    if latest(root)? + 1 != n || crate::path_requests::target_exists(&dir) {
+        return Err("Trail destination changed before save".into());
+    }
+    fs::rename(&tmp, &dir).map_err(err)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn invalid_members_never_publish_or_advance_the_saved_copy() {
+        let dir = crate::scratch::create_dir(
+            foundation::native::resolve_scratch_dir(None),
+            "trail-members",
+        );
+        let mut app = DesktopStudioApp::new_cpu_preview();
+        app.execute_mode_ui_action(ModeUiAction::ImageApplyProcGraph)
+            .unwrap();
+        let mut kit = Kit::capture(&app).unwrap();
+        let mut layout = Layout::default();
+        layout.drop_at(Tool::Spawn, 0, 10).unwrap();
+        layout.drop_at(Tool::Crystal, 0, 0).unwrap();
+        let ext = AuthoringExt::default();
+        let save = |kit: &mut Kit, run| kit.save(&layout, &ext, &dir, run);
+        assert_eq!(save(&mut kit, None).unwrap(), 1);
+        let receipt = kit.saved_hashes.clone();
+        assert!(receipt.is_some());
+        let mut too_large = StudioSessionData::from_text(&kit.art).unwrap();
+        too_large
+            .set_studio_doc("extra", "x".repeat(ART_BYTES as usize))
+            .unwrap();
+        let art = std::mem::replace(&mut kit.art, too_large.to_text());
+        assert!(save(&mut kit, None).unwrap_err().contains("Oversized"));
+        kit.art = art;
+        let hero = kit.hero;
+        kit.hero = AssetId(hero.0 + 1);
+        assert!(save(&mut kit, None).is_err());
+        kit.hero = hero;
+        assert!(
+            save(&mut kit, Some("1 W+\n"))
+                .unwrap_err()
+                .contains("Incomplete")
+        );
+        assert_eq!(kit.saved_hashes, receipt);
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        assert_eq!(save(&mut kit, Some("43 W+\n")).unwrap(), 2);
+        let (_, _, opened, recording, slot) = Kit::open(&dir, None).unwrap();
+        assert!(opened.same_saved_trail(&kit).unwrap());
+        assert_eq!(recording.as_deref(), Some("43 W+\n"));
+        assert_eq!(slot, 2);
+        fs::remove_dir_all(dir).unwrap();
     }
 }

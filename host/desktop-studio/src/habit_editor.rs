@@ -343,11 +343,7 @@ impl DesktopStudioApp {
         }
         let need_art =
             self.habit.as_ref().is_some_and(|e| e.kit.is_none()) && matches!(a, A::Save | A::Play);
-        let art = if need_art {
-            Some(self.capture_material_project()?)
-        } else {
-            None
-        };
+        let art = need_art.then(|| Kit::capture(self));
         let e = self.habit.as_mut().ok_or("Open Level Editor first")?;
         if e.playing.is_some() && !matches!(a, A::Play | A::StepForward | A::Move(..) | A::Preview)
         {
@@ -407,7 +403,8 @@ impl DesktopStudioApp {
                 if e.dirty() {
                     return Err("Save your changes first".into());
                 }
-                let (layout, ext, kit, saved_run, n) = Kit::open(&e.root())?;
+                let (layout, ext, kit, saved_run, n) =
+                    Kit::open(&e.root(), self.material_panel.folder())?;
                 let mut vfx_preview = authoring_ext::VfxPreviewState::default();
                 vfx_preview.sync_from_specs(&ext.vfx_emitters);
                 let revision = Revision {
@@ -446,21 +443,26 @@ impl DesktopStudioApp {
                     return Err("Place at least one crystal".into());
                 }
                 let root = e.root();
-                let mut new = art.map(Kit::new).transpose()?;
+                let mut new = art.transpose()?;
                 let result = if a == A::Save {
                     let run = e.run().map(str::to_owned);
-                    let kit = new.as_ref().or(e.kit.as_ref()).ok_or("Missing artwork")?;
+                    let kit = new.as_mut().or(e.kit.as_mut()).ok_or("Missing artwork")?;
                     let n = kit.save(layout, &revision.ext, &root, run.as_deref())?;
                     e.saved = revision.clone();
                     e.slot = n;
                     e.saved_run = run;
                     e.completed = None;
                     format!(
-                        "Saved trail-{n:03} in {}",
+                        "Saved trail-{n:03} in {}{}",
                         if e.folder.is_some() {
                             "project folder"
                         } else {
                             "temporary scratch"
+                        },
+                        if kit.linked_pixels {
+                            ". Saved linked material as pixels. Edit the graph in the original project."
+                        } else {
+                            ""
                         }
                     )
                 } else {
