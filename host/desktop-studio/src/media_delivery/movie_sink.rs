@@ -8,18 +8,22 @@
 //! without re-encoding the picture.
 //!
 //! Every intermediate file is a hidden sibling of the deliverable ending in
-//! [`MOVIE_STAGING_SUFFIX`], reserved with `create_new` so concurrent sinks
-//! never share one. The deliverable appears only through one atomic rename at
-//! the end of [`MovieSink::finish`]. [`MovieSink::abort`], dropping an
-//! unfinished sink or any error closes ffmpeg's stdin, kills and reaps the
-//! child, and removes every staging file. A file already at the output path is
-//! never opened, truncated or removed unless a finished movie replaces it.
+//! [`MOVIE_STAGING_SUFFIX`], reserved with `create_new` and pinned by an open
+//! handle alongside the parent directory's identity so concurrent sinks never
+//! share one and substituted paths are never read, overwritten, published or
+//! removed. FFmpeg receives owned file handles (`fd:` / `pipe:0`) without `-y`.
+//! The deliverable appears only through one atomic rename at the end of
+//! [`MovieSink::finish`]. [`MovieSink::abort`], dropping an unfinished sink or
+//! any error closes ffmpeg's stdin, kills and reaps the child, and removes only
+//! still-owned staging files inside the unchanged parent directory. A file
+//! already at the output path is never opened, truncated or removed unless a
+//! finished movie replaces it.
 
 use nle::{FrameAudioSink, RenderedFrame, StereoF32};
 use std::{
     fmt,
     fs::{self, File, OpenOptions},
-    io::{BufWriter, ErrorKind, Read, Write},
+    io::{BufWriter, ErrorKind, Read, Seek, SeekFrom, Write},
     path::{Component, Path, PathBuf},
     process::{Child, ChildStderr, ChildStdin, Command, Stdio},
     sync::{
@@ -218,12 +222,14 @@ pub struct MovieSink {
     config: MovieSinkConfig,
     ffmpeg: PathBuf,
     output: PathBuf,
+    /// Pinned identity of the output directory captured before staging.
+    parent: Option<DirectoryIdentity>,
     /// Encoded video of the first pass. The final staged file when video-only.
-    video_stage: PathBuf,
+    video_stage: Option<StagedFile>,
     /// PCM16 spool, when the movie has audio.
-    audio_stage: Option<PathBuf>,
+    audio_stage: Option<StagedFile>,
     /// Muxed movie, when the movie has audio.
-    mux_stage: Option<PathBuf>,
+    mux_stage: Option<StagedFile>,
     child: Option<Child>,
     stdin: Option<ChildStdin>,
     stderr: Option<JoinHandle<String>>,
@@ -268,22 +274,20 @@ impl MovieSink {
                 ffmpeg.display()
             )));
         }
-        let output = validate_output(output)?;
+        let (output, parent_identity) = validate_output(output)?;
         let name = output
             .file_name()
             .ok_or_else(|| MovieSinkError::Config("output path has no file name".into()))?
             .to_string_lossy()
             .into_owned();
-        let parent = output
-            .parent()
-            .ok_or_else(|| MovieSinkError::Config("output path has no parent".into()))?
-            .to_path_buf();
+        let parent = parent_identity.path.clone();
         let has_audio = config.audio_sample_rate.is_some();
         let mut sink = Self {
             config,
             ffmpeg: ffmpeg.to_path_buf(),
-            output: output.clone(),
-            video_stage: PathBuf::new(),
+            output,
+            parent: Some(parent_identity),
+            video_stage: None,
             audio_stage: None,
             mux_stage: None,
             child: None,
@@ -297,20 +301,40 @@ impl MovieSink {
             bytes: Arc::new(AtomicU64::new(0)),
             published: false,
         };
-        // From here on `Drop` removes whatever was reserved.
-        let (path, _) = reserve(&parent, &name, "video")?;
-        sink.video_stage = path;
+        // From here on `Drop` removes whatever was reserved and is still owned.
+        sink.video_stage = Some(reserve(&parent, &name, "video")?);
         if has_audio {
-            let (path, file) = reserve(&parent, &name, "audio")?;
-            sink.audio_stage = Some(path);
-            sink.audio = Some(BufWriter::with_capacity(1 << 16, file));
-            sink.mux_stage = Some(reserve(&parent, &name, "movie")?.0);
+            let audio_stage = reserve(&parent, &name, "audio")?;
+            let spool_file = audio_stage
+                .file
+                .try_clone()
+                .map_err(|e| MovieSinkError::Io(format!("clone audio spool handle: {e}")))?;
+            sink.audio_stage = Some(audio_stage);
+            sink.audio = Some(BufWriter::with_capacity(1 << 16, spool_file));
+            sink.mux_stage = Some(reserve(&parent, &name, "movie")?);
         }
         sink.spawn_encoder()?;
         Ok(sink)
     }
 
+    fn check_parent(&self) -> Result<(), MovieSinkError> {
+        self.parent
+            .as_ref()
+            .ok_or_else(|| MovieSinkError::Io("missing output directory identity".into()))?
+            .check()
+    }
+
     fn spawn_encoder(&mut self) -> Result<(), MovieSinkError> {
+        self.check_parent()?;
+        let video_stage = self
+            .video_stage
+            .as_ref()
+            .ok_or_else(|| MovieSinkError::Io("missing video staging file".into()))?;
+        video_stage.check_owned("video", None)?;
+        let encoded = video_stage
+            .file
+            .try_clone()
+            .map_err(|e| MovieSinkError::Io(format!("clone video stage handle: {e}")))?;
         let c = self.config;
         // Video-only movies are published straight from the first pass.
         let format = if self.config.audio_sample_rate.is_some() {
@@ -318,8 +342,10 @@ impl MovieSink {
         } else {
             c.audio_codec.container()
         };
+        // Pass ffmpeg the exact handle created with `create_new` so it never
+        // reopens or overwrites a replacement by name.
         let mut child = Command::new(&self.ffmpeg)
-            .args(["-hide_banner", "-nostats", "-v", "error", "-y"])
+            .args(["-hide_banner", "-nostats", "-v", "error"])
             .args(["-f", "rawvideo", "-pix_fmt", "rgba"])
             .args(["-s", &format!("{}x{}", c.width, c.height)])
             .args(["-framerate", &c.fps.to_string(), "-i", "pipe:0", "-an"])
@@ -335,10 +361,9 @@ impl MovieSink {
                 "-bsf:v",
                 "h264_metadata=colour_primaries=1:transfer_characteristics=13:matrix_coefficients=1:video_full_range_flag=0",
             ])
-            .args(["-f", format])
-            .arg(&self.video_stage)
+            .args(["-f", format, "fd:"])
             .stdin(Stdio::piped())
-            .stdout(Stdio::null())
+            .stdout(encoded)
             .stderr(Stdio::piped())
             .spawn()
             .map_err(|e| {
@@ -363,9 +388,16 @@ impl MovieSink {
     /// Staging files currently reserved next to the output.
     #[must_use]
     pub fn staging_paths(&self) -> Vec<PathBuf> {
-        let mut paths = vec![self.video_stage.clone()];
-        paths.extend(self.audio_stage.clone());
-        paths.extend(self.mux_stage.clone());
+        let mut paths = Vec::new();
+        if let Some(stage) = &self.video_stage {
+            paths.push(stage.path.clone());
+        }
+        if let Some(stage) = &self.audio_stage {
+            paths.push(stage.path.clone());
+        }
+        if let Some(stage) = &self.mux_stage {
+            paths.push(stage.path.clone());
+        }
         paths
     }
 
@@ -387,13 +419,18 @@ impl MovieSink {
         self.bytes.clone()
     }
 
-    /// Stop the encoder and remove every staging file. The output path is untouched.
+    /// Stop the encoder and remove every still-owned staging file. The output
+    /// path and any substituted files are untouched.
     pub fn abort(self) {
         drop(self);
     }
 
     fn update_meter(&self) {
-        let video = fs::metadata(&self.video_stage).map_or(0, |m| m.len());
+        let video = self
+            .video_stage
+            .as_ref()
+            .and_then(|stage| stage.file.metadata().ok())
+            .map_or(0, |m| m.len());
         self.bytes
             .store(video + self.audio_bytes, Ordering::Relaxed);
     }
@@ -522,7 +559,8 @@ impl MovieSink {
     }
 
     /// Finish encoding, mux the audio and publish the movie with one atomic
-    /// rename. On error every staging file is removed and the output is untouched.
+    /// rename. On error every still-owned staging file is removed and the
+    /// output and any substituted files are untouched.
     pub fn finish(mut self) -> Result<MovieSinkReport, MovieSinkError> {
         if self.frames == 0 {
             return Err(MovieSinkError::Stream("no frames were written".into()));
@@ -541,36 +579,64 @@ impl MovieSink {
             )));
         }
         self.close_encoder()?;
-        let staged = match (
-            &self.audio_stage,
-            &self.mux_stage,
-            self.config.audio_sample_rate,
-        ) {
-            (Some(pcm), Some(mux), Some(rate)) => {
-                self.mux(pcm, mux, rate)?;
-                mux.clone()
-            }
-            _ => self.video_stage.clone(),
-        };
-        let file = File::open(&staged)
-            .map_err(|e| MovieSinkError::Io(format!("open staged movie: {e}")))?;
-        file.sync_all()
-            .map_err(|e| MovieSinkError::Io(format!("sync staged movie: {e}")))?;
-        let bytes = file
-            .metadata()
-            .map_err(|e| MovieSinkError::Io(format!("stat staged movie: {e}")))?
-            .len();
-        drop(file);
-        fs::rename(&staged, &self.output).map_err(|e| {
+        self.check_parent()?;
+        let video_stage = self
+            .video_stage
+            .as_ref()
+            .ok_or_else(|| MovieSinkError::Io("missing video staging file".into()))?;
+        let video_rev = video_stage.check_owned("video", None)?;
+
+        let (bytes, staged_path, published_mux) =
+            if let (Some(audio_stage), Some(mux_stage), Some(rate)) = (
+                self.audio_stage.as_ref(),
+                self.mux_stage.as_ref(),
+                self.config.audio_sample_rate,
+            ) {
+                let audio_rev = audio_stage.check_owned("audio", None)?;
+                if audio_rev.len != self.audio_bytes {
+                    return Err(MovieSinkError::Io(format!(
+                        "staged audio {} changed size ({} vs {} bytes)",
+                        audio_stage.path.display(),
+                        audio_rev.len,
+                        self.audio_bytes
+                    )));
+                }
+                mux_stage.check_owned("mux", None)?;
+                self.mux(video_stage, audio_stage, mux_stage, rate)?;
+                self.check_parent()?;
+                video_stage.check_owned("video", Some(&video_rev))?;
+                audio_stage.check_owned("audio", Some(&audio_rev))?;
+                let mux_rev = mux_stage.check_owned("mux", None)?;
+                mux_stage
+                    .file
+                    .sync_all()
+                    .map_err(|e| MovieSinkError::Io(format!("sync staged movie: {e}")))?;
+                let mux_rev = mux_stage.check_owned("mux", Some(&mux_rev))?;
+                self.check_parent()?;
+                (mux_rev.len, mux_stage.path.clone(), true)
+            } else {
+                video_stage
+                    .file
+                    .sync_all()
+                    .map_err(|e| MovieSinkError::Io(format!("sync staged movie: {e}")))?;
+                let video_rev = video_stage.check_owned("video", Some(&video_rev))?;
+                self.check_parent()?;
+                (video_rev.len, video_stage.path.clone(), false)
+            };
+
+        fs::rename(&staged_path, &self.output).map_err(|e| {
             MovieSinkError::Io(format!("publish movie {}: {e}", self.output.display()))
         })?;
         self.published = true;
         self.bytes.store(bytes, Ordering::Relaxed);
-        for path in self.staging_paths() {
-            if path != staged {
-                let _ = fs::remove_file(path);
-            }
+        // The published file now lives at `self.output`; drop our handle to it
+        // without trying to remove its old staging path.
+        if published_mux {
+            self.mux_stage = None;
+        } else {
+            self.video_stage = None;
         }
+        self.remove_all_owned();
         Ok(MovieSinkReport {
             path: self.output.clone(),
             bytes,
@@ -580,15 +646,46 @@ impl MovieSink {
         })
     }
 
-    /// Copy the encoded H.264 stream and encode the spooled PCM into `mux`.
-    fn mux(&self, pcm: &Path, mux: &Path, rate: u32) -> Result<(), MovieSinkError> {
+    /// Copy the encoded H.264 stream and encode the spooled PCM into `mux_stage`.
+    ///
+    /// Both the PCM spool (`pipe:0`) and the muxed output (`fd:`) are passed as
+    /// owned handles without `-y`. `-movflags +faststart` is omitted because
+    /// ffmpeg's second pass reopens its output URL with `AVIO_FLAG_READ`, which
+    /// is incompatible with `fd:`.
+    fn mux(
+        &self,
+        video_stage: &StagedFile,
+        audio_stage: &StagedFile,
+        mux_stage: &StagedFile,
+        rate: u32,
+    ) -> Result<(), MovieSinkError> {
+        let mut audio_file = &audio_stage.file;
+        audio_file
+            .seek(SeekFrom::Start(0))
+            .map_err(|e| MovieSinkError::Io(format!("rewind audio spool: {e}")))?;
+        let audio_in = audio_stage
+            .file
+            .try_clone()
+            .map_err(|e| MovieSinkError::Io(format!("clone audio spool handle: {e}")))?;
+        let mux_out = mux_stage
+            .file
+            .try_clone()
+            .map_err(|e| MovieSinkError::Io(format!("clone mux stage handle: {e}")))?;
         let codec = self.config.audio_codec;
         let mut cmd = Command::new(&self.ffmpeg);
-        cmd.args(["-hide_banner", "-nostdin", "-nostats", "-v", "error", "-y"])
+        cmd.args(["-hide_banner", "-nostats", "-v", "error"])
             .arg("-i")
-            .arg(&self.video_stage)
-            .args(["-f", "s16le", "-ar", &rate.to_string(), "-ac", "2", "-i"])
-            .arg(pcm)
+            .arg(&video_stage.path)
+            .args([
+                "-f",
+                "s16le",
+                "-ar",
+                &rate.to_string(),
+                "-ac",
+                "2",
+                "-i",
+                "pipe:0",
+            ])
             .args(["-map", "0:v:0", "-map", "1:a:0", "-c:v", "copy"]);
         match codec {
             MovieAudioCodec::Aac { bitrate_kbps } => {
@@ -597,10 +694,9 @@ impl MovieSink {
             MovieAudioCodec::Pcm16 => cmd.args(["-c:a", "pcm_s16le"]),
         };
         let mut child = cmd
-            .args(["-movflags", "+faststart", "-f", codec.container()])
-            .arg(mux)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
+            .args(["-f", codec.container(), "fd:"])
+            .stdin(audio_in)
+            .stdout(mux_out)
             .stderr(Stdio::piped())
             .spawn()
             .map_err(|e| MovieSinkError::Encoder(format!("spawn ffmpeg mux: {e}")))?;
@@ -616,6 +712,24 @@ impl MovieSink {
                 "ffmpeg mux exited with {status}: {diag}"
             )))
         }
+    }
+
+    fn remove_all_owned(&mut self) {
+        if self.check_parent().is_ok() {
+            for stage in [
+                self.video_stage.as_ref(),
+                self.audio_stage.as_ref(),
+                self.mux_stage.as_ref(),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                stage.remove_if_owned();
+            }
+        }
+        self.video_stage = None;
+        self.audio_stage = None;
+        self.mux_stage = None;
     }
 }
 
@@ -638,11 +752,7 @@ impl Drop for MovieSink {
         }
         let _ = self.join_stderr();
         drop(self.audio.take());
-        for path in self.staging_paths() {
-            if !path.as_os_str().is_empty() {
-                let _ = fs::remove_file(path);
-            }
-        }
+        self.remove_all_owned();
     }
 }
 
@@ -666,32 +776,166 @@ fn spawn_stderr_tail(mut err: ChildStderr) -> JoinHandle<String> {
     })
 }
 
-/// Absolute output path whose parent is an existing real directory.
-///
-/// Refuses `..` components, a missing file name, a directory at the output
-/// path, and a parent that is, or has an ancestor that is, a symbolic link
-/// (or Windows reparse point), so staging files and the published movie can
-/// only land in the directory the caller named. A symlink at the output path
-/// itself is replaced by the final rename, never followed.
-fn validate_output(output: &Path) -> Result<PathBuf, MovieSinkError> {
-    let unsafe_path = |detail: String| {
-        MovieSinkError::Config(format!("unsafe output {}: {detail}", output.display()))
-    };
-    if output.as_os_str().is_empty() {
-        return Err(unsafe_path("path is empty".into()));
+/// Pinned identity of the output directory where staging files live.
+#[derive(Debug)]
+struct DirectoryIdentity {
+    path: PathBuf,
+    metadata: fs::Metadata,
+    // Keep the directory inode from being recycled on unlink where permissions
+    // allow opening it.
+    #[cfg(unix)]
+    _pin: Option<fs::ReadDir>,
+}
+
+impl DirectoryIdentity {
+    fn capture(path: &Path, metadata: fs::Metadata) -> Self {
+        Self {
+            path: path.to_owned(),
+            metadata,
+            #[cfg(unix)]
+            _pin: fs::read_dir(path).ok(),
+        }
     }
-    if output.components().any(|c| c == Component::ParentDir) {
-        return Err(unsafe_path("path contains a `..` component".into()));
+
+    fn matches(&self, current: &fs::Metadata) -> bool {
+        let old = &self.metadata;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            old.dev() == current.dev()
+                && old.ino() == current.ino()
+                && old.created().ok() == current.created().ok()
+        }
+        #[cfg(not(unix))]
+        {
+            old.created()
+                .is_ok_and(|time| current.created().ok() == Some(time))
+        }
     }
-    if output.file_name().is_none() {
-        return Err(unsafe_path("path has no file name".into()));
+
+    fn check(&self) -> Result<(), MovieSinkError> {
+        let current = check_directory_ancestors(&self.path).map_err(|e| match e {
+            MovieSinkError::Config(msg) => MovieSinkError::Io(msg),
+            other => other,
+        })?;
+        if !self.matches(&current) {
+            return Err(MovieSinkError::Io(format!(
+                "output directory {} was replaced",
+                self.path.display()
+            )));
+        }
+        Ok(())
     }
-    let abs = std::path::absolute(output)
-        .map_err(|e| MovieSinkError::Io(format!("resolve output {}: {e}", output.display())))?;
-    let parent = abs
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .ok_or_else(|| unsafe_path("path has no parent directory".into()))?;
+}
+
+/// File revision captured from metadata without following symlinks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FileRevision {
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+    permissions: fs::Permissions,
+    #[cfg(unix)]
+    identity: (u64, u64, i64, i64),
+    #[cfg(not(unix))]
+    created: Option<std::time::SystemTime>,
+}
+
+impl FileRevision {
+    fn capture(meta: &fs::Metadata) -> Self {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+        Self {
+            len: meta.len(),
+            modified: meta.modified().ok(),
+            permissions: meta.permissions(),
+            #[cfg(unix)]
+            identity: (meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec()),
+            #[cfg(not(unix))]
+            created: meta.created().ok(),
+        }
+    }
+
+    fn has_strong_identity(meta: &fs::Metadata) -> bool {
+        #[cfg(unix)]
+        {
+            let _ = meta;
+            true
+        }
+        #[cfg(not(unix))]
+        {
+            meta.created().is_ok()
+        }
+    }
+}
+
+/// Staging file pinned by the exclusive handle returned from `create_new`.
+struct StagedFile {
+    path: PathBuf,
+    file: File,
+}
+
+impl StagedFile {
+    fn check_owned(
+        &self,
+        role: &str,
+        expected: Option<&FileRevision>,
+    ) -> Result<FileRevision, MovieSinkError> {
+        let handle_meta = self.file.metadata().map_err(|e| {
+            MovieSinkError::Io(format!("stat staged {role} {}: {e}", self.path.display()))
+        })?;
+        if !FileRevision::has_strong_identity(&handle_meta) {
+            return Err(MovieSinkError::Io(format!(
+                "staged {role} {} lacks stable file identity",
+                self.path.display()
+            )));
+        }
+        let owned = FileRevision::capture(&handle_meta);
+        if let Some(expected) = expected
+            && owned != *expected
+        {
+            return Err(MovieSinkError::Io(format!(
+                "staged {role} {} changed",
+                self.path.display()
+            )));
+        }
+        let current = fs::symlink_metadata(&self.path).map_err(|e| {
+            MovieSinkError::Io(format!(
+                "staged {role} {} missing or changed: {e}",
+                self.path.display()
+            ))
+        })?;
+        if !current.is_file() || is_link(&current) || FileRevision::capture(&current) != owned {
+            return Err(MovieSinkError::Io(format!(
+                "staged {role} {} was replaced",
+                self.path.display()
+            )));
+        }
+        Ok(owned)
+    }
+
+    /// Remove `self.path` only if it still names this exact owned file.
+    /// Caller must have checked the parent directory's identity.
+    fn remove_if_owned(&self) {
+        let Ok(handle_meta) = self.file.metadata() else {
+            return;
+        };
+        if !FileRevision::has_strong_identity(&handle_meta) {
+            return;
+        }
+        let owned = FileRevision::capture(&handle_meta);
+        let Ok(current) = fs::symlink_metadata(&self.path) else {
+            return;
+        };
+        if current.is_file() && !is_link(&current) && FileRevision::capture(&current) == owned {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
+/// Ensure `parent` and every ancestor above it are real non-symlink directories,
+/// returning `parent`'s metadata.
+fn check_directory_ancestors(parent: &Path) -> Result<fs::Metadata, MovieSinkError> {
+    let mut parent_meta = None;
     for ancestor in parent.ancestors() {
         if ancestor.parent().is_none() {
             break;
@@ -712,25 +956,80 @@ fn validate_output(output: &Path) -> Result<PathBuf, MovieSinkError> {
             }
         };
         if is_link(&meta) {
-            return Err(unsafe_path(format!(
-                "{} is a symbolic link or reparse point",
+            return Err(MovieSinkError::Config(format!(
+                "unsafe output directory {}: {} is a symbolic link or reparse point",
+                parent.display(),
                 ancestor.display()
             )));
         }
         if !meta.is_dir() {
-            return Err(unsafe_path(format!(
-                "{} is not a directory",
+            return Err(MovieSinkError::Config(format!(
+                "unsafe output directory {}: {} is not a directory",
+                parent.display(),
                 ancestor.display()
             )));
         }
+        if parent_meta.is_none() {
+            parent_meta = Some(meta);
+        }
     }
+    if let Some(meta) = parent_meta {
+        return Ok(meta);
+    }
+    let meta = fs::symlink_metadata(parent).map_err(|e| {
+        if e.kind() == ErrorKind::NotFound {
+            MovieSinkError::Config(format!(
+                "output directory {} does not exist",
+                parent.display()
+            ))
+        } else {
+            MovieSinkError::Io(format!("inspect {}: {e}", parent.display()))
+        }
+    })?;
+    if is_link(&meta) || !meta.is_dir() {
+        return Err(MovieSinkError::Config(format!(
+            "unsafe output directory {}: not a real directory",
+            parent.display()
+        )));
+    }
+    Ok(meta)
+}
+
+/// Absolute output path whose parent is an existing real directory.
+///
+/// Refuses `..` components, a missing file name, a directory at the output
+/// path, and a parent that is, or has an ancestor that is, a symbolic link
+/// (or Windows reparse point), so staging files and the published movie can
+/// only land in the directory the caller named. A symlink at the output path
+/// itself is replaced by the final rename, never followed.
+fn validate_output(output: &Path) -> Result<(PathBuf, DirectoryIdentity), MovieSinkError> {
+    let unsafe_path = |detail: String| {
+        MovieSinkError::Config(format!("unsafe output {}: {detail}", output.display()))
+    };
+    if output.as_os_str().is_empty() {
+        return Err(unsafe_path("path is empty".into()));
+    }
+    if output.components().any(|c| c == Component::ParentDir) {
+        return Err(unsafe_path("path contains a `..` component".into()));
+    }
+    if output.file_name().is_none() {
+        return Err(unsafe_path("path has no file name".into()));
+    }
+    let abs = std::path::absolute(output)
+        .map_err(|e| MovieSinkError::Io(format!("resolve output {}: {e}", output.display())))?;
+    let parent = abs
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .ok_or_else(|| unsafe_path("path has no parent directory".into()))?;
+    let parent_meta = check_directory_ancestors(parent)?;
+    let parent_identity = DirectoryIdentity::capture(parent, parent_meta);
     match fs::symlink_metadata(&abs) {
         Ok(meta) if meta.is_dir() => Err(MovieSinkError::Config(format!(
             "output {} is a directory",
             output.display()
         ))),
-        Ok(_) => Ok(abs),
-        Err(e) if e.kind() == ErrorKind::NotFound => Ok(abs),
+        Ok(_) => Ok((abs, parent_identity)),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok((abs, parent_identity)),
         Err(e) => Err(MovieSinkError::Io(format!(
             "inspect {}: {e}",
             abs.display()
@@ -750,16 +1049,22 @@ fn is_link(meta: &fs::Metadata) -> bool {
     meta.file_type().is_symlink()
 }
 
-/// Reserve a fresh hidden sibling `.<name>.<pid>-<n>.<role>.tmp` with `create_new`.
-fn reserve(parent: &Path, name: &str, role: &str) -> Result<(PathBuf, File), MovieSinkError> {
+/// Reserve a fresh hidden sibling `.<name>.<pid>-<n>.<role>.tmp` with `create_new`
+/// and keep its read/write handle open to pin identity.
+fn reserve(parent: &Path, name: &str, role: &str) -> Result<StagedFile, MovieSinkError> {
     for _ in 0..STAGING_ATTEMPTS {
         let n = NEXT_STAGING.fetch_add(1, Ordering::Relaxed);
         let path = parent.join(format!(
             ".{name}.{}-{n}.{role}{MOVIE_STAGING_SUFFIX}",
             std::process::id()
         ));
-        match OpenOptions::new().write(true).create_new(true).open(&path) {
-            Ok(file) => return Ok((path, file)),
+        match OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
+            Ok(file) => return Ok(StagedFile { path, file }),
             Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
             Err(e) => {
                 return Err(MovieSinkError::Io(format!(
