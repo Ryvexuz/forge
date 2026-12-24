@@ -19,12 +19,13 @@
 
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 use crate::agent_studio_tools::access::FilePolicy;
 use crate::bridge_jobs::{BridgeJob, BridgeJobContext, BridgeJobError};
 use crate::geo_real_import::{
     self, GEO_IMPORTED_TERRAIN_DOC_KEY, LAST_IMPORTED_TERRAIN_GRID_URI, LAST_IMPORTED_TERRAIN_URI,
+    TerrainReference,
 };
 use crate::iw6_script::clean;
 use crate::jobs_panel::{JobCancelToken, PublicationOutcome};
@@ -165,6 +166,26 @@ impl LiveFile {
         check()?;
         result
     }
+
+    /// Reuse the F7 choice only for this exact document and file revision.
+    /// Concurrent live workers must agree on the first observed grid.
+    pub(crate) fn terrain_refresh(
+        &self,
+        app: &DesktopStudioApp,
+    ) -> Option<Arc<OnceLock<TerrainReference>>> {
+        let refresh = app.live_runs.terrain_refresh.as_ref()?;
+        (refresh.session == app.session_identity
+            && self.selected == refresh.file
+            && app.project_doc(GEO_IMPORTED_TERRAIN_DOC_KEY).as_ref() == Some(&refresh.document))
+        .then(|| refresh.observed.clone())
+    }
+}
+
+struct TerrainRefresh {
+    session: SessionIdentity,
+    document: String,
+    file: InputFile,
+    observed: Arc<OnceLock<TerrainReference>>,
 }
 
 #[derive(PartialEq)]
@@ -335,6 +356,7 @@ struct ActiveRun {
 pub(crate) struct State {
     completions: CompletionQueue,
     active: Vec<ActiveRun>,
+    terrain_refresh: Option<TerrainRefresh>,
     /// Set while the UI runs a live verb: the run is started, not waited for.
     background: bool,
 }
@@ -400,6 +422,34 @@ fn add_publication_notice(status: &mut String, area: &str, notice: &str) {
 }
 
 impl DesktopStudioApp {
+    /// Only a user's reload of the same named project and identical authored
+    /// terrain can refresh an existing selection. Ordinary Open, a settings
+    /// import or a document supplied by the replacement cannot authorize it.
+    pub(crate) fn remember_terrain_refresh(&mut self, prior: Option<String>) {
+        self.live_runs.terrain_refresh = None;
+        let Some(document) = prior else { return };
+        if self.project_doc(GEO_IMPORTED_TERRAIN_DOC_KEY).as_ref() != Some(&document) {
+            return;
+        }
+        let Ok(info) = geo_real_import::decode_remembered_terrain(&document) else {
+            return;
+        };
+        if info.source.is_none() || info.adapter_error.is_some() {
+            return;
+        }
+        // Check permission and record only file metadata here. The DEM is
+        // opened, hashed and checked on the subsequent live worker.
+        let Ok(file) = input_file(self, &info.dem_path) else {
+            return;
+        };
+        self.live_runs.terrain_refresh = Some(TerrainRefresh {
+            session: self.session_identity.clone(),
+            document,
+            file,
+            observed: Arc::default(),
+        });
+    }
+
     /// Called only after a replacement was validated and installed. Queued
     /// jobs must not start reading files or loading plug-ins from the retired
     /// session. Finished jobs still report their discarded results on drain.

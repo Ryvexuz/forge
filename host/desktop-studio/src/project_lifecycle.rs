@@ -313,15 +313,19 @@ impl DesktopStudioApp {
 
     /// F7: reload the current project from disk, or the quicksave slot.
     pub(crate) fn quick_load(&mut self) -> Result<(), String> {
-        let path = self
-            .project_path()
-            .unwrap_or_else(|| resolve_scratch_file(QUICKSAVE));
+        use crate::geo_real_import::GEO_IMPORTED_TERRAIN_DOC_KEY as TERRAIN;
+        let current = self.project_path();
+        let terrain = current.as_ref().and_then(|_| self.project_doc(TERRAIN));
+        let path = current.unwrap_or_else(|| resolve_scratch_file(QUICKSAVE));
         if !path.is_file() {
             self.mode_status = "No saved project or quicksave yet".into();
             return Ok(());
         }
         match self.read_project_file(&path) {
             Ok(loaded) => {
+                self.remember_terrain_refresh(
+                    terrain.filter(|prior| loaded.studio_doc(TERRAIN) == Some(prior.as_str())),
+                );
                 // The reload happens in place. A document that looks the same
                 // in both projects would otherwise keep the old undo entries.
                 self.clear_all_document_histories(true);

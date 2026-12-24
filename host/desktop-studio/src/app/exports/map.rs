@@ -100,7 +100,7 @@ impl DesktopStudioApp {
         &mut self,
         config: &geo_real_import::GeoImportConfig,
     ) -> Result<geo_real_import::GeoRealImportSummary, String> {
-        let (_dataset, map, handoff, summary) = geo_real_import::run_geo_real_pipeline(
+        let (dataset, map, handoff, summary) = geo_real_import::run_geo_real_pipeline(
             config,
             &geo_real_import::PrintMapOptions::default(),
             &mut self.workspace.context.doc,
@@ -120,7 +120,9 @@ impl DesktopStudioApp {
             return Err(err);
         }
         self.mode_status = format!(
-            "REAL GEO {} ({}x{}, {} ovl, err {:.3}m)",
+            "REAL GEO {} · {} · {} ({}x{}, {} ovl, err {:.3}m)",
+            summary.crs_label,
+            dataset.raw_height_label(),
             summary.name,
             summary.dims.0,
             summary.dims.1,

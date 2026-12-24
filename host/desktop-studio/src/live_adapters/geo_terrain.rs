@@ -5,11 +5,12 @@
 //! produce an [`ImportedTerrain`]. [`geo_terrain_spec!`] turns that into the
 //! bridge's `GeoTerrainSpec` with an explicit elevation grid.
 //!
-//! Nothing is resampled, reprojected or filled: the grid carries the source
+//! The grid carries the source
 //! raster's origin, cell size, CRS and raw band samples as they are. A raster
 //! the bridge cannot represent that way (too large, rotated, non-square
 //! pixels, NODATA holes, geographic CRS) is refused. This adapter writes no
-//! files; the bridge refuses a non-metric projected CRS before it writes any.
+//! files. The bridge refuses a non-metric projected CRS before it writes any.
+//! GeoTIFF paths check calibration before using raw elevations as metres.
 //!
 //! This module only uses public workspace APIs so it can be compiled
 //! standalone (zero `crate::` imports), which is why the spec is built by a
@@ -199,8 +200,56 @@ pub fn terrain_from_raster(
     })
 }
 
+/// Unit spellings for an unconverted metre band. An absent label keeps
+/// the historical assumption and is reported separately from a declaration.
+pub(crate) fn is_metre_unit(unit: &str) -> bool {
+    matches!(
+        unit.trim().to_ascii_lowercase().as_str(),
+        "m" | "metre" | "metres" | "meter" | "meters"
+    )
+}
+
+/// Inspect the actual source band before any warp can drop its metadata.
+/// The raw and calibrated ranges are diagnostic only. The GIS view masks
+/// raw NODATA before applying scale and offset and never converts units.
+pub(crate) fn raw_elevation_band(
+    path: &Path,
+) -> Result<(GeoRaster, Option<String>), GeoTerrainAdapterError> {
+    let view = GeoRaster::open_calibrated(path)
+        .map_err(|e| GeoTerrainAdapterError::Format(format!("{}: {e}", path.display())))?;
+    let band = view.calibration();
+    let unit = band.unit_type().map(str::trim);
+    if band.is_calibrated() || unit.is_some_and(|u| !is_metre_unit(u)) {
+        let range = |values: Option<(f64, f64)>| {
+            values.map_or_else(
+                || "no valid samples".to_owned(),
+                |(lo, hi)| format!("{lo}..{hi}"),
+            )
+        };
+        return Err(GeoTerrainAdapterError::Raster(format!(
+            "unsupported elevation calibration for {} ({}). Raw terrain requires metres. \
+             raw={} calibrated={} unit={} scale={} offset={}. No vertical conversion applied.",
+            path.display(),
+            view.raw_raster().crs_definition(),
+            range(view.raw_raster().min_max_elevation()),
+            range(view.min_max_value()),
+            unit.unwrap_or("unspecified").escape_default(),
+            band.effective_scale(),
+            band.effective_offset(),
+        )));
+    }
+    let unit = unit.map(str::to_owned);
+    Ok((view.into_raw_raster(), unit))
+}
+
 /// Reads a GeoTIFF DEM, naming the asset after the file stem.
 pub fn terrain_from_geotiff_path(path: &Path) -> Result<ImportedTerrain, GeoTerrainAdapterError> {
+    terrain_from_geotiff_with_unit(path).map(|(grid, _)| grid)
+}
+
+pub(crate) fn terrain_from_geotiff_with_unit(
+    path: &Path,
+) -> Result<(ImportedTerrain, Option<String>), GeoTerrainAdapterError> {
     use GeoTerrainAdapterError::{Format, Io};
 
     let shown = path.display();
@@ -216,9 +265,9 @@ pub fn terrain_from_geotiff_path(path: &Path) -> Result<ImportedTerrain, GeoTerr
     if !matches!(magic.as_slice(), b"II*\0" | b"MM\0*" | b"II+\0" | b"MM\0+") {
         return Err(Format(format!("{shown} is empty or not a TIFF file")));
     }
-    let raster = GeoRaster::open(path).map_err(|e| Format(format!("{shown}: {e}")))?;
+    let (raster, unit) = raw_elevation_band(path)?;
     let asset_name = asset_name_from_path(path)?;
-    terrain_from_raster(&asset_name, &raster)
+    Ok((terrain_from_raster(&asset_name, &raster)?, unit))
 }
 
 /// Derives an asset name from a file stem the way the importer names datasets.

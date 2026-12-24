@@ -7,7 +7,9 @@ use asset_db::AssetDb;
 use super::{LiveOutput, LiveRun, run_name};
 use crate::DesktopStudioApp;
 use crate::bridge_jobs::BridgeJobContext;
-use crate::geo_real_import::{self, GEO_IMPORTED_TERRAIN_DOC_KEY, RememberedGeoTerrain};
+use crate::geo_real_import::{
+    self, GEO_IMPORTED_TERRAIN_DOC_KEY, RememberedGeoTerrain, TerrainReference,
+};
 use crate::geo_terrain_bridge::{self, GeoTerrainSpec};
 use crate::iw6_script::clean;
 use crate::live_adapters::geo_terrain::{
@@ -16,9 +18,38 @@ use crate::live_adapters::geo_terrain::{
 use crate::live_runs::LiveFile;
 
 enum GeoRunSource {
-    File,
-    Imported(String),
+    Raster {
+        imported: Option<String>,
+        identity: RasterIdentity,
+        reference: Option<TerrainReference>,
+    },
     Preset(String),
+}
+
+enum RasterIdentity {
+    File,
+    Cache,
+    Verified,
+    Refreshed,
+    Legacy,
+}
+
+impl RasterIdentity {
+    fn labels(&self) -> (&'static str, &'static str) {
+        match self {
+            Self::File => ("file", "Selected file"),
+            Self::Cache => ("cache", "Imported snapshot"),
+            Self::Verified => ("verified", "Verified file"),
+            Self::Refreshed => (
+                "refreshed",
+                "F7 refreshed file · reimport to save the new reference",
+            ),
+            Self::Legacy => (
+                "legacy_unverified",
+                "Legacy reference · original file unverified",
+            ),
+        }
+    }
 }
 
 pub(super) fn prepare_geo_terrain(
@@ -29,31 +60,64 @@ pub(super) fn prepare_geo_terrain(
     let name = run_name(name)?;
     if let Some(dem) = dem {
         let file = LiveFile::capture(app, Path::new(dem))?;
-        return Ok(terrain_run(name, GeoRunSource::File, move || {
-            file.read(|path| {
-                geo_terrain::terrain_from_geotiff_path(path).map_err(|e| e.to_string())
-            })
+        return Ok(terrain_run(name, move || {
+            let (grid, source) =
+                file.read(|path| geo_real_import::read_live_dem(path, None, None))?;
+            Ok((
+                grid,
+                GeoRunSource::Raster {
+                    imported: None,
+                    identity: RasterIdentity::File,
+                    reference: Some(source),
+                },
+            ))
         }));
     }
-    if let Some(mut remembered) = app.remembered_geo_terrain()? {
-        let source = GeoRunSource::Imported(remembered.name.clone());
-        let cached = geo_real_import::last_imported_terrain_grid(&app.workspace.context.doc)?;
-        if remembered.adapter_error.is_some()
-            || cached
-                .as_ref()
-                .is_some_and(|grid| grid.asset_name == remembered.name)
+    if let Some(remembered) = app.remembered_geo_terrain()? {
+        remembered.check_supported()?;
+        let imported = Some(remembered.name.clone());
+        if let Some(grid) = geo_real_import::last_imported_terrain_grid(&app.workspace.context.doc)?
+            && grid.asset_name == remembered.name
         {
-            // In-session warps remain available with the original volume offline.
-            let grid = geo_real_import::load_terrain_from_remembered(&remembered, cached)?;
-            return Ok(terrain_run(name, source, move || Ok(grid)));
+            // A cached warp is the original snapshot even when its backing
+            // file is offline. Never identify it as today's file contents.
+            return Ok(terrain_run(name, move || {
+                remembered.check_cached_grid(&grid)?;
+                let identity = if remembered.source.is_some() {
+                    RasterIdentity::Cache
+                } else {
+                    RasterIdentity::Legacy
+                };
+                Ok((
+                    grid,
+                    GeoRunSource::Raster {
+                        imported,
+                        identity,
+                        reference: remembered.source,
+                    },
+                ))
+            }));
         }
         let file = LiveFile::capture(app, &remembered.dem_path)
             .map_err(|e| format!("cannot reload imported terrain '{}': {e}", remembered.name))?;
-        return Ok(terrain_run(name, source, move || {
-            file.read(|path| {
-                remembered.dem_path = path.to_owned();
-                geo_real_import::load_terrain_from_remembered(&remembered, None)
-            })
+        let refresh = file.terrain_refresh(app);
+        return Ok(terrain_run(name, move || {
+            let (grid, current) = file.read(|path| {
+                geo_real_import::read_live_dem(path, Some(&remembered), refresh.as_deref())
+            })?;
+            let identity = match &remembered.source {
+                None => RasterIdentity::Legacy,
+                Some(saved) if *saved == current => RasterIdentity::Verified,
+                Some(_) => RasterIdentity::Refreshed,
+            };
+            Ok((
+                grid,
+                GeoRunSource::Raster {
+                    imported,
+                    identity,
+                    reference: Some(current),
+                },
+            ))
         }));
     }
     let geo = &app.workspace.interactive.geo;
@@ -66,23 +130,22 @@ pub(super) fn prepare_geo_terrain(
         nrows: DEFAULT_PRESET_GRID_DIM,
     };
     geo_terrain::validate_preset_terrain(&preset).map_err(|e| e.to_string())?;
-    let source = GeoRunSource::Preset(preset.preset_name.clone());
-    Ok(terrain_run(name, source, move || {
-        geo_terrain::terrain_from_preset(&preset).map_err(|e| e.to_string())
+    Ok(terrain_run(name, move || {
+        let grid = geo_terrain::terrain_from_preset(&preset).map_err(|e| e.to_string())?;
+        Ok((grid, GeoRunSource::Preset(preset.preset_name)))
     }))
 }
 
 fn terrain_run(
     name: String,
-    source: GeoRunSource,
-    load: impl FnOnce() -> Result<ImportedTerrain, String> + Send + 'static,
+    load: impl FnOnce() -> Result<(ImportedTerrain, GeoRunSource), String> + Send + 'static,
 ) -> LiveRun {
     LiveRun {
         area: "geo",
         name: name.clone(),
         bridge: Box::new(move |ctx, dir, db| {
             ctx.live_step(0.02, "preparing terrain grid")?;
-            let mut terrain = load()?;
+            let (mut terrain, source) = load()?;
             terrain.asset_name = name;
             let spec = geo_terrain::geo_terrain_spec!(geo_terrain_bridge, terrain);
             run_geo_terrain(ctx, &spec, &source, dir.begin()?, db)
@@ -112,23 +175,43 @@ fn run_geo_terrain(
         out.elevation_stats.relief_m
     );
     let (reply, status) = match source {
-        GeoRunSource::File => (
-            base_reply,
-            format!(
-                "Live terrain {}: {}x{} cells, {:.1} m relief",
-                out.asset_name, out.ncols, out.nrows, out.elevation_stats.relief_m
-            ),
-        ),
-        GeoRunSource::Imported(imported_name) => (
-            format!(
-                "{base_reply};source=imported;imported={}",
-                clean(imported_name)
-            ),
-            format!(
-                "Live terrain {} (imported {}): {}x{} cells, {:.1} m relief",
-                out.asset_name, imported_name, out.ncols, out.nrows, out.elevation_stats.relief_m
-            ),
-        ),
+        GeoRunSource::Raster {
+            imported,
+            identity,
+            reference,
+        } => {
+            let (source, label) = match imported {
+                Some(name) => (
+                    format!("source=imported;imported={}", clean(name)),
+                    format!(" (imported {name})"),
+                ),
+                None => ("source=file".to_owned(), String::new()),
+            };
+            let (state, description) = identity.labels();
+            let unit = reference.as_ref().and_then(|r| r.raw_unit.as_deref());
+            let mut reply = format!(
+                "{base_reply};{source};identity={state};crs={};samples=raw;unit={};scale=1;offset=0",
+                clean(&spec.crs),
+                unit.unwrap_or("assumed_m"),
+            );
+            if let Some(reference) = reference {
+                reply.push_str(&format!(
+                    ";source_crs={};source_sha256={}",
+                    clean(&reference.source_crs),
+                    reference.sha256
+                ));
+            }
+            let height = if unit.is_some() {
+                "raw m declared"
+            } else {
+                "raw m assumed"
+            };
+            let status = format!(
+                "{description} · {} · {height} · Live terrain {}{label} · {}x{} cells, {:.1} m relief",
+                spec.crs, out.asset_name, out.ncols, out.nrows, out.elevation_stats.relief_m
+            );
+            (reply, status)
+        }
         GeoRunSource::Preset(preset_name) => (
             format!(
                 "{base_reply};source=preset;preset={};origin=synthetic;cellsize_m={}",
