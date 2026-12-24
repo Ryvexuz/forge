@@ -51,6 +51,7 @@ fn main() {
         }
         "early" => {
             print!("first\r\nsecond");
+            std::io::stdout().flush().unwrap();
             eprint!("third\n");
         }
         _ => panic!(),
@@ -318,21 +319,26 @@ fn failed_load_preserves_running_child_equal_reload_reaps_it() {
     );
 }
 
+fn hold_workers(app: &mut App) -> Vec<mpsc::Sender<()>> {
+    let mut blockers = vec![];
+    for _ in 0..app.bg_pool.max_concurrent() {
+        let (tx, rx) = mpsc::channel::<()>();
+        blockers.push(tx);
+        app.bg_pool
+            .spawn_job("hold worker", move |_| {
+                let _ = rx.recv_timeout(Duration::from_secs(10));
+                Ok("released".into())
+            })
+            .unwrap();
+    }
+    blockers
+}
+
 #[test]
 fn reload_drops_queued_command_before_spawn() {
     isolated("reload_drops_queued_command_before_spawn", |mut app, _| {
         let data = app.capture_project().unwrap();
-        let mut blockers = vec![];
-        for _ in 0..app.bg_pool.max_concurrent() {
-            let (tx, rx) = mpsc::channel::<()>();
-            blockers.push(tx);
-            app.bg_pool
-                .spawn_job("hold worker", move |_| {
-                    let _ = rx.recv_timeout(Duration::from_secs(10));
-                    Ok("released".into())
-                })
-                .unwrap();
-        }
+        let blockers = hold_workers(&mut app);
         let id = start(&mut app, "early");
         assert_eq!(app.bg_pool.queued_count(), 1);
         app.apply_session(&data).unwrap();
@@ -342,6 +348,136 @@ fn reload_drops_queued_command_before_spawn() {
         assert!(all.iter().all(|info| info.job_id != id));
         assert!(!app.dev_cargo_running());
     });
+}
+
+#[test]
+fn dropping_pool_cancels_queue_without_publishing() {
+    isolated(
+        "dropping_pool_cancels_queue_without_publishing",
+        |mut app, _| {
+            let expected = document(&app);
+            let blockers = hold_workers(&mut app);
+            let id = start(&mut app, "early");
+            let observer = app.bg_pool.observe(id).unwrap();
+            assert_eq!(app.bg_pool.queued_count(), 1);
+            drop(std::mem::take(&mut app.bg_pool));
+            drop(blockers);
+            assert!(observer.info().completed && !observer.info().succeeded);
+            finish(&mut app);
+            assert!(!Path::new("pid").exists());
+            assert!(app.mode_status.contains("cancelled"));
+            assert_eq!(document(&app), expected);
+        },
+    );
+}
+
+#[test]
+fn queued_edit_and_undo_prevent_launch_without_polling() {
+    isolated(
+        "queued_edit_and_undo_prevent_launch_without_polling",
+        |mut app, _| {
+            let blockers = hold_workers(&mut app);
+            let id = start(&mut app, "early");
+            assert_eq!(app.bg_pool.queued_count(), 1);
+            let dev = &mut app.workspace.interactive.dev;
+            dev.insert_char('x');
+            assert!(dev.undo_edit() && !dev.dirty);
+            let expected = document(&app);
+            drop(blockers);
+            let all = app.bg_pool.join_all();
+            assert!(
+                !Path::new("pid").exists(),
+                "obsolete queued input reached the child"
+            );
+            assert!(!all.iter().find(|info| info.job_id == id).unwrap().succeeded);
+            finish(&mut app);
+            assert_eq!(document(&app), expected);
+        },
+    );
+}
+
+#[test]
+fn dropping_pool_reaps_running_child_before_any_frame() {
+    isolated(
+        "dropping_pool_reaps_running_child_before_any_frame",
+        |mut app, _| {
+            let expected = document(&app);
+            let id = running(&mut app);
+            let observer = app.bg_pool.observe(id).unwrap();
+            drop(std::mem::take(&mut app.bg_pool));
+            until("cancelled worker without a frame", || {
+                observer.info().completed
+            });
+            assert!(!observer.info().succeeded);
+            assert_reaped();
+            finish(&mut app);
+            assert_eq!(document(&app), expected);
+        },
+    );
+}
+
+#[test]
+fn detached_cancellation_after_exit_prevents_late_adoption() {
+    isolated(
+        "detached_cancellation_after_exit_prevents_late_adoption",
+        |mut app, _| {
+            let expected = document(&app);
+            let id = start(&mut app, "early");
+            let observer = app.bg_pool.observe(id).unwrap();
+            let handle = app.bg_pool.take_job(id).unwrap();
+            until("successful worker before adoption", || {
+                observer.info().completed
+            });
+            assert!(observer.info().succeeded);
+            assert_reaped();
+            handle.request_cancel();
+            finish(&mut app);
+            assert!(app.mode_status.contains("cancelled"));
+            assert_eq!(document(&app), expected);
+            assert!(handle.wait().succeeded);
+        },
+    );
+}
+
+#[test]
+fn direct_test_uses_the_same_bounded_output() {
+    isolated("direct_test_uses_the_same_bounded_output", |mut app, _| {
+        fs::write("scenario", "noisy").unwrap();
+        let dev = &mut app.workspace.interactive.dev;
+        assert_eq!(
+            dev.run_test_selected(&env::current_dir().unwrap()).unwrap(),
+            23
+        );
+        assert_reaped();
+        assert!(dev.last_command.contains("cargo test --offline -p widget"));
+        assert!(
+            dev.last_output_lines
+                .iter()
+                .any(|s| s.contains("truncated"))
+        );
+        assert_eq!(dev.last_output_lines.last().unwrap(), "last error");
+        dev_workspace::prepare(&document(&app)).unwrap();
+    });
+}
+
+#[test]
+fn navigation_in_an_unchanged_draft_preserves_newer_status() {
+    isolated(
+        "navigation_in_an_unchanged_draft_preserves_newer_status",
+        |mut app, _| {
+            app.workspace.interactive.dev.insert_char('x');
+            assert!(app.workspace.interactive.dev.dirty);
+            start(&mut app, "early");
+            app.workspace.interactive.dev.cursor_end();
+            app.mode_status = "reading draft".into();
+            finish(&mut app);
+            assert_reaped();
+            let dev = &app.workspace.interactive.dev;
+            assert!(dev.dirty && dev.edit_lines[0].starts_with('x'));
+            assert_eq!(dev.last_output_lines, ["first", "second", "third"]);
+            assert_eq!(app.mode_status, "reading draft");
+        },
+    );
 }
 
 #[test]
@@ -357,6 +493,26 @@ fn switched_file_retires_running_child_before_publication() {
             assert_reaped();
             assert_eq!(document(&app), expected);
             assert_eq!(app.mode_status, "inspecting main");
+        },
+    );
+}
+
+#[test]
+fn switched_file_reaps_child_without_a_frame() {
+    isolated(
+        "switched_file_reaps_child_without_a_frame",
+        |mut app, root| {
+            let id = running(&mut app);
+            let observer = app.bg_pool.observe(id).unwrap();
+            app.workspace.interactive.dev.select_file(2, root);
+            let expected = document(&app);
+            until("worker cancellation before any frame", || {
+                observer.info().completed
+            });
+            assert_reaped();
+            assert!(!observer.info().succeeded);
+            finish(&mut app);
+            assert_eq!(document(&app), expected);
         },
     );
 }
