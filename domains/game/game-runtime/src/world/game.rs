@@ -4,7 +4,10 @@ use std::collections::BTreeMap;
 use std::rc::Rc;
 
 use foundation::hash::Fnv1a64Hasher;
-use game_script::{EntityId, Event, Fault, LevelRequest, ScriptLimits, ScriptRuntime, ScriptValue};
+use game_script::{
+    EntityId, Event, Fault, GameHost as _, LevelRequest, LogLevel, ScriptLimits, ScriptRuntime,
+    ScriptValue,
+};
 use window_input::desktop::DesktopEvent;
 use window_input::events::MouseButton;
 
@@ -194,8 +197,12 @@ impl Game {
         self.scripts.fixed_update(&mut self.world, STEP, &contacts);
         let change = self.world.change.take();
         self.since_save += 1;
-        if self.world.saves.changed() && (self.since_save >= SAVE_EVERY || change.is_some()) {
-            self.save()?;
+        if self.world.saves.changed()
+            && (self.since_save >= SAVE_EVERY || change.is_some())
+            && let Err(error) = self.save()
+        {
+            // The values are still in memory. Later attempts may work, so the game goes on.
+            self.world.log(LogLevel::Error, &error);
         }
         match change {
             Some(LevelRequest::Restart) => self.enter(self.world.level.clone()),

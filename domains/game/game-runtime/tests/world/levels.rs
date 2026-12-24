@@ -136,6 +136,32 @@ fn saved_values_outlive_levels_and_sessions() {
 }
 
 #[test]
+fn a_full_disk_does_not_end_the_game() {
+    let folder = Folder::new("unwritable");
+    folder.write("counter.luau", COUNTER.as_bytes());
+    let assets = [("counter", "counter.luau")];
+    let level = folder.level("first", &assets, "entity 1 \"Counter\"\n  script counter\n");
+    let data = folder.0.join("data");
+    let options = GameOptions {
+        saves: Saves::open(&data, "one").unwrap(),
+        ..GameOptions::default()
+    };
+    let mut game = Game::new(Project::open(&level).unwrap(), options).unwrap();
+    // Not full, but nothing can be written either while a file has the name of the folder.
+    folder.write("data/saves", b"in the way");
+    tap(&mut game, GamepadButton::South);
+    wait(&mut game, 70);
+    let log = game.world_mut().take_log();
+    assert_eq!(log.len(), 1, "{log:?}");
+    assert!(log[0].1.contains("saves"), "{log:?}");
+    fs::remove_file(data.join("saves")).unwrap();
+    wait(&mut game, 60);
+    assert_eq!(game.world_mut().take_log().len(), 0);
+    let saved = Saves::open(&data, "one").unwrap();
+    assert_eq!(saved.get("jumps"), Some(&ScriptValue::Number(1.0)));
+}
+
+#[test]
 fn the_example_has_no_script_that_waits_for_a_player() {
     // Left alone, the game runs its time out without a fault.
     let mut game = start(&key_and_door().join("levels/vault.bslevel"));
