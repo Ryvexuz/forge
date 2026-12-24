@@ -44,6 +44,30 @@ const MANIFEST: &str = "case_manifest.json";
 pub const SIM_CASE_SCHEMA: &str = "forge.sim.live_case.v1";
 /// URI prefix of artifacts registered in [`AssetDb`].
 pub const SIM_CASE_URI_PREFIX: &str = "sim://live_case";
+
+/// The direct adapter adds manifest -> solution and manifest -> profile
+/// against the existing graph. A worker starts with an empty DB, so check
+/// those same reverse paths before replacing any prior output ancestry.
+pub(crate) fn check_manifest_edges(db: &AssetDb, name: &str) -> Result<(), String> {
+    let prefix = format!("{SIM_CASE_URI_PREFIX}/{name}");
+    let Some(manifest) = db.get_by_uri(&format!("{prefix}/{MANIFEST}")) else {
+        return Ok(());
+    };
+    let dependents = db.transitive_dependents(manifest.id);
+    for file in [BEAM, PROFILE] {
+        if let Some(input) = db.get_by_uri(&format!("{prefix}/{file}"))
+            && dependents.contains(&input.id)
+        {
+            return Err(asset_db::AssetDbError::CycleDetected {
+                from: manifest.id,
+                to: input.id,
+            }
+            .to_string());
+        }
+    }
+    Ok(())
+}
+
 /// Longest accepted run name, in bytes.
 pub const MAX_NAME_LEN: usize = 64;
 /// Number of supported beam load cases (`Cantilever`, `SimplySupported`, `CombinedCantilever`).

@@ -254,7 +254,13 @@ fn watch_live_inputs(
                 .map(|part| Ok((part.revision(), part.state_digest()?)))
                 .transpose()
         }),
-        "sim" => watch_source(app, project_docs::sim_analysis::dirty_digest),
+        "sim" => {
+            let name = run.name.clone();
+            watch_source(app, move |app| {
+                sim_case::check_manifest_edges(&app.workspace.context.doc.db, &name)?;
+                project_docs::sim_analysis::dirty_digest(app)
+            })
+        }
         "geo" => {
             let file = input.map(Path::to_owned);
             let mut initial = terrain_source(app, file.as_deref())?;
