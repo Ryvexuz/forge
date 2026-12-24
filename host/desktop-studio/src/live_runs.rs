@@ -271,12 +271,13 @@ fn watch_live_inputs(
         }
         "media" => watch_source(app, |app| {
             let clips = &app.workspace.interactive.media.clips;
-            let mut files = Vec::new();
-            for binding in app.media_import.bindings(clips).values() {
+            let bound = app.media_import.bindings(clips);
+            let mut files = Vec::with_capacity(bound.len());
+            for binding in bound.values() {
                 app.media_import.access.check(&binding.path)?;
                 files.push(input_file(app, &binding.path)?);
             }
-            Ok((project_docs::media_ws::dirty_digest(app)?, files))
+            Ok((project_docs::media_ws::delivery_digest(app, &bound)?, files))
         }),
         area => Err(format!("unknown live source {area}")),
     }

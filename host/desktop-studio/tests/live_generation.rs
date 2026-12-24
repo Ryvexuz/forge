@@ -177,6 +177,67 @@ fn failed_replacement_and_unrelated_source_edits_do_not_invalidate_the_result() 
 }
 
 #[test]
+fn media_delivery_uses_the_edit_and_grade_but_ignores_view_navigation() {
+    use desktop_studio::media_workspace::MediaWorkspaceConfig;
+    use timeline::view::TimelineView;
+
+    let site = Site::new();
+    let mut app = site.app();
+    app.open_media_workspace_with(MediaWorkspaceConfig {
+        width: 128,
+        height: 72,
+        fps: 24,
+        sample_rate: 48_000,
+        cache_bytes: 4 << 20,
+    })
+    .unwrap();
+    let job = launch(&mut app, "media_live_delivery", "edit");
+    ready(&app, job);
+    let media = &mut app.workspace.interactive.media;
+    media
+        .clips
+        .iter_mut()
+        .find(|clip| clip.track != 0)
+        .unwrap()
+        .gain_db -= 1.0;
+    app.step_and_render().unwrap();
+    assert!(app.mode_status.contains("discarded"), "{}", app.mode_status);
+    site.assert_unpublished(&app);
+
+    let job = launch(&mut app, "media_live_delivery", "edit");
+    ready(&app, job);
+    let ws = app.media_workspace_mut().unwrap();
+    let mut grade = ws.grade();
+    grade.exposure_stops += 0.5;
+    ws.set_grade(grade).unwrap();
+    app.step_and_render().unwrap();
+    assert!(app.mode_status.contains("discarded"), "{}", app.mode_status);
+    site.assert_unpublished(&app);
+
+    let job = launch(&mut app, "media_live_delivery", "edit");
+    ready(&app, job);
+    let media = &mut app.workspace.interactive.media;
+    assert!(media.clips.len() >= 2);
+    media.selected_clip_idx = (media.selected_clip_idx + 1) % media.clips.len();
+    media.scrub_to(0.25);
+    let view = &app.timeline_view;
+    app.timeline_view = TimelineView::new(
+        view.timeline.clone(),
+        view.zoom() + 1,
+        view.scroll(),
+        view.size(),
+    )
+    .unwrap();
+    app.step_and_render().unwrap();
+    assert_eq!(
+        app.check_project_artifacts().unwrap().intact,
+        4,
+        "{}",
+        app.mode_status
+    );
+}
+
+#[test]
 fn a_queued_dem_read_rejects_a_replaced_source_before_the_bridge_runs() {
     let site = Site::new();
     let mut app = site.app();

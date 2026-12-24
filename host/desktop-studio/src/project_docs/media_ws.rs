@@ -165,36 +165,63 @@ pub fn dirty_digest(app: &DesktopStudioApp) -> Result<Option<[u8; 32]>, String> 
     hash_u64(&mut h, selected_clip_idx as u64);
     // Transient `playhead_sec` and `playing` are intentionally excluded.
     hash_f32(&mut h, media.timeline_len_sec);
-    hash_u64(&mut h, media.clips.len() as u64);
-    for clip in &media.clips {
-        hash_u32(&mut h, clip.id);
-        hash_u8(&mut h, clip.track);
-        hash_f32(&mut h, clip.start_sec);
-        hash_f32(&mut h, clip.duration_sec);
-        hash_f32(&mut h, clip.gain_db);
-        hash_str(&mut h, &clip.name);
-    }
+    hash_clips(&mut h, media);
 
     hash_u64(&mut h, timeline_zoom);
     hash_i64(&mut h, timeline_scroll);
     hash_timeline(&mut h, &app.timeline_view.timeline);
 
     let bound = app.media_import.bindings(&media.clips);
-    hash_u64(&mut h, bound.len() as u64);
-    for (id, footage) in &bound {
-        hash_u32(&mut h, *id);
-        hash_f64(&mut h, footage.source_in_sec);
-        hash_str(&mut h, media_import::storable_path(&footage.path)?);
+    hash_sources(&mut h, app, &bound)?;
+    Ok(Some(h.finalize()))
+}
+
+/// Match the inputs of the live delivery bridge. Selection, zoom, scroll,
+/// transport and the independent driver timeline affect project persistence
+/// but are not inputs to a movie assembled from the Media Studio clips.
+pub(crate) fn delivery_digest(
+    app: &DesktopStudioApp,
+    bound: &BTreeMap<u32, Footage>,
+) -> Result<[u8; 32], String> {
+    let mut h = Sha256Hasher::new();
+    h.update(b"BSMEDIA_DELIVERY 1\0");
+    hash_clips(&mut h, &app.workspace.interactive.media);
+    hash_sources(&mut h, app, bound)?;
+    Ok(h.finalize())
+}
+
+fn hash_clips(h: &mut Sha256Hasher, media: &MediaStudioState) {
+    hash_u64(h, media.clips.len() as u64);
+    for clip in &media.clips {
+        hash_u32(h, clip.id);
+        hash_u8(h, clip.track);
+        hash_f32(h, clip.start_sec);
+        hash_f32(h, clip.duration_sec);
+        hash_f32(h, clip.gain_db);
+        hash_str(h, &clip.name);
+    }
+}
+
+fn hash_sources(
+    h: &mut Sha256Hasher,
+    app: &DesktopStudioApp,
+    bound: &BTreeMap<u32, Footage>,
+) -> Result<(), String> {
+    hash_u64(h, bound.len() as u64);
+    for (id, footage) in bound {
+        hash_u32(h, *id);
+        hash_f64(h, footage.source_in_sec);
+        hash_str(h, media_import::storable_path(&footage.path)?);
     }
 
     if let Some(ws) = app.media_workspace() {
-        hash_u8(&mut h, 1);
-        hash_live_workspace(&mut h, media, ws)?;
+        hash_u8(h, 1);
+        hash_live_workspace(h, &app.workspace.interactive.media, ws)?;
     } else {
-        hash_u8(&mut h, 0);
+        hash_u8(h, 0);
     }
 
-    Ok(Some(h.finalize()))
+    Ok(())
 }
 
 /// Reconstruct an interactive document. Missing media remains available
