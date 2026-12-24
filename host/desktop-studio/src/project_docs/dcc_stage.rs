@@ -300,7 +300,7 @@ mod tests {
     fn roundtrip_preserves_full_dcc_stage_session_and_rehydrates_assets() {
         let root = forge_root();
         let usda = root.join("core/scene/tests/fixtures/usd/transforms.usda");
-        let gltf = root.join("domains/model/animation-core/tests/fixtures/rigged_biped.gltf");
+        let gltf = root.join("platform/animation-core/tests/fixtures/rigged_biped.gltf");
         let box_glb = root.join("domains/render/render/tests/fixtures/khronos/Box/Box.glb");
 
         let mut src = DesktopStudioApp::new_cpu_preview();

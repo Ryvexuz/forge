@@ -387,7 +387,7 @@ fn e2e_openusd_stage_inspection_and_backend_policy() {
 #[test]
 fn e2e_rigged_biped_gltf_walk_clip_ik_and_dqs_skinning() {
     let gltf_path =
-        forge_root().join("domains/model/animation-core/tests/fixtures/rigged_biped.gltf");
+        forge_root().join("platform/animation-core/tests/fixtures/rigged_biped.gltf");
     assert!(
         gltf_path.is_file(),
         "expected tracked fixture {}",
@@ -569,7 +569,7 @@ fn e2e_open_human_glb_vrm_ingest_and_procedural_fallback() {
 fn e2e_headless_lookdev_png_and_turnaround_via_studio_render() {
     let dir = TestTempDir::new("lookdev");
     let gltf_path =
-        forge_root().join("domains/model/animation-core/tests/fixtures/rigged_biped.gltf");
+        forge_root().join("platform/animation-core/tests/fixtures/rigged_biped.gltf");
 
     let mut session = DccStageSession::new().expect("new DccStageSession");
     session
@@ -654,7 +654,7 @@ fn e2e_stage_state_json_round_trip() {
     let dir = TestTempDir::new("roundtrip");
     let root = forge_root();
     let usda = root.join("core/scene/tests/fixtures/usd/transforms.usda");
-    let gltf = root.join("domains/model/animation-core/tests/fixtures/rigged_biped.gltf");
+    let gltf = root.join("platform/animation-core/tests/fixtures/rigged_biped.gltf");
     let vrm_path = dir.path().join("persisted_hero.vrm");
     fs::write(&vrm_path, build_character_glb_bytes(true)).expect("write persisted .vrm");
 
@@ -758,7 +758,7 @@ fn e2e_studio_app_dcc_preset_and_ui_wiring() {
     let dir = TestTempDir::new("studio_ui");
     let root = forge_root();
     let transforms_usda = root.join("core/scene/tests/fixtures/usd/transforms.usda");
-    let rigged_gltf = root.join("domains/model/animation-core/tests/fixtures/rigged_biped.gltf");
+    let rigged_gltf = root.join("platform/animation-core/tests/fixtures/rigged_biped.gltf");
     let vrm_path = dir.path().join("ui_hero.vrm");
     fs::write(&vrm_path, build_character_glb_bytes(true)).expect("write ui_hero.vrm");
 
