@@ -1,6 +1,29 @@
 //! Paint, layered image previews and material cards.
 
 use super::*;
+use crate::live_adapters::pbr_layers::{infer_layer_channel, is_color_layer};
+use crate::pbr_texture_bridge::PbrLayerChannel;
+use crate::studio_shell::ImagePreviewChannel;
+
+pub(super) fn image_panel_title(interactive: &StudioInteractiveState) -> &'static str {
+    let Some(doc) = interactive.image_doc.as_ref() else {
+        return if interactive.editable_image_doc().is_some() {
+            "IMAGE 64x64 PAINT | PBR FROM LAYERS"
+        } else {
+            "IMAGE 64x64 PAINT CANVAS"
+        };
+    };
+    match interactive.image_preview_channel {
+        ImagePreviewChannel::Normal => "IMAGE | NORMAL ESTIMATE FROM LUMA",
+        ImagePreviewChannel::Orm => "IMAGE | ORM ESTIMATE FROM LUMA",
+        _ if (doc.width(), doc.height())
+            == (IMG_CANVAS_RECT.w as u32, IMG_CANVAS_RECT.h as u32) =>
+        {
+            "IMAGE | 1:1 PREVIEW | PNG 64x64"
+        }
+        _ => "IMAGE | SCALED PREVIEW | PNG 64x64",
+    }
+}
 
 pub(super) fn render_image_panel(
     fb: &mut StudioFramebuffer,
@@ -266,7 +289,15 @@ pub fn render_image_layer_pbr_card(
     let active_visible = doc.layer(active_idx).is_some_and(|l| l.visible);
     let channel = interactive.image_preview_channel;
 
-    fb.draw_text(26, 426, 1, "MULTI-LAYER PBR STUDIO", accent);
+    // A command's explicit overrides apply to that run only. The inspector
+    // describes the default binding for the next run from the UI.
+    fb.draw_text(
+        26,
+        426,
+        1,
+        "PBR DEFAULTS | NATIVE BAKE | SYNC 64x64",
+        accent,
+    );
     fb.fill_rounded_rect(24, 439, 294, 192, 6, rgb(26, 32, 44));
     fb.stroke_rounded_rect(24, 439, 294, 192, 6, rgb(48, 58, 78));
 
@@ -299,10 +330,10 @@ pub fn render_image_layer_pbr_card(
         480,
         1,
         &format!(
-            "{}x{} L:{}/{}",
+            "{}x{} #{} ({}L)",
             doc.width(),
             doc.height(),
-            active_idx + 1,
+            active_idx,
             doc.layer_count()
         ),
         rgb(210, 224, 245),
@@ -333,11 +364,35 @@ pub fn render_image_layer_pbr_card(
         }
         let vis_tag = if layer.visible { "V" } else { "-" };
         let marker = if is_active { ">" } else { " " };
-        let line = format!(
-            "{marker}[{vis_tag}] #{idx} {} ({:.0}%)",
-            truncate(&layer.name, 14),
-            layer.opacity * 100.0
+        let binding = infer_layer_channel(&layer.name);
+        let origin = if binding == PbrLayerChannel::Material {
+            "base"
+        } else {
+            "auto"
+        };
+        let space = if is_color_layer(binding) {
+            "sRGB"
+        } else {
+            "LIN"
+        };
+        let mask = if layer.mask.is_some() { " MASK" } else { "" };
+        let info = format!(
+            "{:.0}%{mask} {origin} {} {space}",
+            layer.opacity * 100.0,
+            binding.as_str()
         );
+        let prefix = format!("{marker}{vis_tag} #{idx}");
+        let name: String = layer
+            .name
+            .chars()
+            .take(15)
+            .map(|c| if c.is_control() { ' ' } else { c })
+            .collect();
+        let line = (4..=14)
+            .rev()
+            .map(|n| format!("{prefix} {}  {info}", truncate(&name, n)))
+            .find(|text| fb.measure_text_w(text, 1) <= 268)
+            .unwrap_or_else(|| format!("{prefix} {info}"));
         let col = if !layer.visible {
             rgb(122, 132, 152)
         } else if is_active {
@@ -372,4 +427,27 @@ pub fn render_image_layer_pbr_card(
         ),
         rgb(168, 222, 192),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn image_titles_distinguish_display_scale_estimates_and_retained_layers() {
+        let mut state = StudioInteractiveState::default();
+        assert_eq!(image_panel_title(&state), "IMAGE 64x64 PAINT CANVAS");
+        state.ensure_image_doc(128, 128).unwrap();
+        assert!(image_panel_title(&state).contains("1:1 PREVIEW"));
+        state.image_doc = Some(crate::studio_shell::ImageDocument::new(20, 16).unwrap());
+        assert!(image_panel_title(&state).contains("SCALED PREVIEW"));
+        for channel in [ImagePreviewChannel::Orm, ImagePreviewChannel::Normal] {
+            state.image_preview_channel = channel;
+            let title = image_panel_title(&state);
+            assert!(title.contains(channel.label()));
+            assert!(title.contains("ESTIMATE FROM LUMA"));
+        }
+        state.hide_image_doc(false);
+        assert!(image_panel_title(&state).contains("PBR FROM LAYERS"));
+    }
 }

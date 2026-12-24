@@ -1680,7 +1680,10 @@ impl StudioInteractiveState {
         self.image_doc.is_some()
     }
 
-    pub(crate) fn editable_image_doc(&self) -> Option<&crate::studio_shell::ImageDocument> {
+    /// The authored layer source, including a retained stack behind the Habit canvas.
+    /// Use this for document operations that do not depend on the visible editor.
+    #[must_use]
+    pub fn editable_image_doc(&self) -> Option<&crate::studio_shell::ImageDocument> {
         self.image_doc.as_ref().or(self.inactive_image_doc.as_ref())
     }
 

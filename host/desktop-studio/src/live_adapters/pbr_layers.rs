@@ -119,6 +119,25 @@ impl PbrLayerExtractConfig {
         self.channel_overrides.insert(index, channel);
         self
     }
+
+    /// Resolve explicit assignments by bottom-up index, even for duplicate names.
+    pub(crate) fn assignment(&self, index: usize, name: &str) -> (PbrLayerChannel, &'static str) {
+        if let Some(&channel) = self.channel_overrides.get(&index) {
+            return (channel, "explicit");
+        }
+        if self.infer_channels_from_names {
+            let channel = infer_layer_channel(name);
+            if channel != PbrLayerChannel::Material {
+                return (channel, "inferred");
+            }
+        }
+        (PbrLayerChannel::Material, "default")
+    }
+}
+
+/// RGB transfer of the paint input. Mask and opacity are always linear.
+pub(crate) fn is_color_layer(channel: PbrLayerChannel) -> bool {
+    matches!(channel, PbrLayerChannel::Material | PbrLayerChannel::Albedo)
 }
 
 fn matches_channel_token(lower: &str, token: &str) -> bool {
@@ -203,8 +222,7 @@ fn extract_layer_pixels(
     channel: PbrLayerChannel,
 ) -> Vec<[f32; 4]> {
     let mut out = vec![[0.0_f32; 4]; width * height];
-    let decode_data_channel =
-        !matches!(channel, PbrLayerChannel::Material | PbrLayerChannel::Albedo);
+    let decode_data_channel = !is_color_layer(channel);
     let tiles_x = width.div_ceil(TILE_SIZE);
     let tiles_y = height.div_ceil(TILE_SIZE);
     for ty in 0..tiles_y {
@@ -296,17 +314,7 @@ pub fn extract_pbr_layers_spec(
 
     let mut layers = Vec::with_capacity(layer_count);
     for (idx, layer) in doc.layers().iter().enumerate() {
-        let channel = config
-            .channel_overrides
-            .get(&idx)
-            .copied()
-            .unwrap_or_else(|| {
-                if config.infer_channels_from_names {
-                    infer_layer_channel(&layer.name)
-                } else {
-                    PbrLayerChannel::Material
-                }
-            });
+        let (channel, _) = config.assignment(idx, &layer.name);
         let pixels = extract_layer_pixels(&layer.tiles, width, height, channel);
         let mask = layer
             .mask
@@ -370,13 +378,13 @@ pub fn extract_pbr_layers_spec_from_canvas(
     extract_pbr_layers_spec(&doc, config)
 }
 
-/// Extracts layers from the active Image Studio state: uses the multi-layer [`ImageDocument`]
-/// when active, or falls back to the 64x64 [`TexturePaintCanvas`].
+/// Extracts the authored layers independently of editor visibility. Only a
+/// project with no layer source bakes the 64x64 [`TexturePaintCanvas`].
 pub fn extract_pbr_layers_spec_from_interactive(
     state: &StudioInteractiveState,
     config: &PbrLayerExtractConfig,
 ) -> Result<PbrLayersBridgeSpec, PbrLayersAdapterError> {
-    match state.image_doc.as_ref() {
+    match state.editable_image_doc() {
         Some(doc) => extract_pbr_layers_spec(doc, config),
         None => extract_pbr_layers_spec_from_canvas(&state.paint, config),
     }

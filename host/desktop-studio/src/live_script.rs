@@ -57,7 +57,7 @@ use crate::iw6_script::{clean, parse_count, parse_f64, safe_name};
 use crate::live_adapters::level_bundle::{self, LevelBundleOptions, adapt_level_to_bundle};
 use crate::live_adapters::model_lod::{LiveModelMesh, extract_from_model_scene};
 use crate::live_adapters::pbr_layers::{
-    PbrLayerExtractConfig, extract_pbr_layers_spec_from_interactive,
+    PbrLayerExtractConfig, extract_pbr_layers_spec_from_interactive, is_color_layer,
 };
 use crate::pbr_texture_bridge::{self, PbrLayerChannel, PbrLayersBridgeSpec};
 use crate::project_docs::artifact_index::{ArtifactIndex, ArtifactRecord, normalize_path};
@@ -203,12 +203,20 @@ fn prepare_pbr_layers(
             return Err(format!("layer {layer} is given twice"));
         }
     }
-    let spec = extract_pbr_layers_spec_from_interactive(&app.workspace.interactive, &config)
-        .map_err(|e| e.to_string())?;
+    let state = &app.workspace.interactive;
+    let source = if state.editable_image_doc().is_some() {
+        "native-layers"
+    } else {
+        "habit-canvas"
+    };
+    let spec =
+        extract_pbr_layers_spec_from_interactive(state, &config).map_err(|e| e.to_string())?;
     Ok(LiveRun {
         area: "image",
         name,
-        bridge: Box::new(move |ctx, dir, db| run_pbr_layers(ctx, &spec, dir.begin()?, db)),
+        bridge: Box::new(move |ctx, dir, db| {
+            run_pbr_layers(ctx, &spec, &config, source, dir.begin()?, db)
+        }),
     })
 }
 
@@ -240,9 +248,51 @@ fn parse_layer_channel(assignment: &str) -> Result<(usize, PbrLayerChannel), Str
 fn run_pbr_layers(
     ctx: &BridgeJobContext<'_>,
     spec: &PbrLayersBridgeSpec,
+    config: &PbrLayerExtractConfig,
+    source: &str,
     dir: &Path,
     db: &mut AssetDb,
 ) -> Result<LiveOutput, String> {
+    // Resolve names only from the captured stack. Keep arbitrary layer names
+    // in the escaped JSON manifest and identify them here by their index.
+    // Mean coverage is per input, before it can be covered by a higher layer.
+    let mut bindings = Vec::with_capacity(spec.layers.len());
+    for (index, layer) in spec.layers.iter().enumerate() {
+        ctx.live_step(
+            0.09 * index as f32 / spec.layers.len() as f32,
+            "checking layer coverage",
+        )?;
+        let (_, origin) = config.assignment(index, &layer.name);
+        let space = if is_color_layer(layer.channel) {
+            "srgb"
+        } else {
+            "linear"
+        };
+        let mask = if layer.mask.is_some() {
+            "masked"
+        } else {
+            "unmasked"
+        };
+        let visibility = if layer.visible { "visible" } else { "hidden" };
+        let coverage = if layer.visible && layer.opacity > 0.0 {
+            let total = layer
+                .pixels
+                .iter()
+                .enumerate()
+                .map(|(i, pixel)| {
+                    let factor = layer.mask.as_ref().map_or(1.0, |values| values[i]);
+                    f64::from(layer.opacity * factor * pixel[3])
+                })
+                .sum::<f64>();
+            total / layer.pixels.len() as f64
+        } else {
+            0.0
+        };
+        let channel = layer.channel.as_str();
+        bindings.push(format!(
+            "{index}:{origin}:{channel}:{space}:{mask}:{visibility}:coverage={coverage:.6}"
+        ));
+    }
     ctx.live_step(0.1, "rendering PBR maps")?;
     let out = pbr_texture_bridge::run_pbr_texture_bridge_from_layers(spec, dir, db)
         .map_err(|e| e.to_string())?;
@@ -253,19 +303,20 @@ fn run_pbr_layers(
         .map(|map| (map.uri, map.path))
         .collect();
     let reply = format!(
-        "manifest={};size={}x{};layers={};maps={}",
+        "manifest={};size={}x{};layers={};maps={};source={source};bindings={}",
         out.manifest_uri,
         out.width,
         out.height,
         out.layer_names.len(),
-        files.len()
+        files.len(),
+        bindings.join(",")
     );
     files.push((out.manifest_uri, out.manifest_path));
     Ok(LiveOutput {
         files,
         reply,
         status: format!(
-            "Live PBR material {}: {}x{}, {} layers",
+            "Live PBR material {}: {}x{}, {} layers ({source})",
             out.material_name,
             out.width,
             out.height,
