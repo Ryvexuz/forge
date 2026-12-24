@@ -2,20 +2,24 @@
 //! inherent methods. See the module docs of `rust_workspace` for the trust model.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs,
-    io::Write,
+    io::{self, Read, Write},
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
 };
 
-use code_editor::sha256_hex;
+use code_editor::sha256_bytes;
 
 use super::{
-    Result, Role, RustWorkspaceIndex, WorkspaceItemKind, WorkspaceLocation, error_count,
-    for_each_node, is_ident_kind, manifest::to_path, text,
+    Result, Role, RustWorkspaceIndex, WorkspaceItemKind, WorkspaceLocation, discover_workspace,
+    error_count, for_each_node, is_ident_kind,
+    manifest::{MAX_FILE_BYTES, to_path},
+    text,
 };
 use crate::{SymbolKind, lexer::is_rust_keyword, syntax::SyntaxNode};
+
+type Digest = [u8; 32];
 
 /// A checked rename plan. Nothing is written until [`WorkspaceRename::apply`].
 #[derive(Debug, Clone)]
@@ -27,8 +31,12 @@ pub struct WorkspaceRename {
     pub definition: WorkspaceLocation,
     /// Byte spans (end exclusive, ascending) to replace, per relative file.
     pub edits: BTreeMap<String, Vec<(usize, usize)>>,
-    /// SHA-256 of each edited file's content at planning time.
-    base: BTreeMap<String, String>,
+    /// Every source participated in checking names, even those without edits.
+    base: BTreeMap<String, Digest>,
+    /// Bind the public edit fields to the exact outputs that passed parsing.
+    outputs: BTreeMap<String, Digest>,
+    include_custom_targets: bool,
+    lib_names: BTreeSet<String>,
 }
 
 enum Mode {
@@ -73,16 +81,28 @@ fn validate_identifier(name: &str) -> Result<()> {
     Ok(())
 }
 
-fn splice(src: &str, spans: &[(usize, usize)], new_name: &str) -> String {
-    let mut out = String::with_capacity(src.len());
+fn splice(src: &str, spans: &[(usize, usize)], old_name: &str, new_name: &str) -> Result<String> {
+    let mut len = src.len();
     let mut last = 0;
+    for &(start, end) in spans {
+        if start < last || src.get(start..end) != Some(old_name) {
+            return Err("invalid rename spans; re-plan the rename".into());
+        }
+        len = (len - old_name.len())
+            .checked_add(new_name.len())
+            .filter(|&n| n as u64 <= MAX_FILE_BYTES)
+            .ok_or_else(|| format!("rename exceeds {MAX_FILE_BYTES} bytes"))?;
+        last = end;
+    }
+    let mut out = String::with_capacity(len);
+    last = 0;
     for &(start, end) in spans {
         out.push_str(&src[last..start]);
         out.push_str(new_name);
         last = end;
     }
     out.push_str(&src[last..]);
-    out
+    Ok(out)
 }
 
 impl RustWorkspaceIndex {
@@ -98,12 +118,21 @@ impl RustWorkspaceIndex {
     /// through `crate`/`self`/`super`/a workspace library/a workspace module
     /// (struct, fn) or through the method's own type or `Self` (method); and
     /// edits that would introduce new parse errors.
+    ///
+    /// Review every proposed edit. For a free function or struct, the syntax
+    /// index cannot distinguish all unqualified uses from local bindings.
+    /// For example, renaming `fn draw()` can also select `let draw = 1` in an
+    /// unrelated function. For a method, bare locals are excluded but receiver
+    /// types are not checked. A successful build alone cannot verify intent.
     pub fn plan_rename(
         &self,
         file: &str,
         offset: usize,
         new_name: &str,
     ) -> Result<WorkspaceRename> {
+        if new_name.len() as u64 > MAX_FILE_BYTES {
+            return Err(format!("rename exceeds {MAX_FILE_BYTES} bytes"));
+        }
         validate_identifier(new_name)?;
         let (old_name, role, _) = self.occurrence_at(file, offset)?;
         let target = self.resolve(file, &old_name, &role)?;
@@ -192,16 +221,17 @@ impl RustWorkspaceIndex {
             }
         }
 
-        let mut base = BTreeMap::new();
+        let mut outputs = BTreeMap::new();
         for (rel, spans) in &edits {
             let src = &self.files[rel].text;
-            let updated = splice(src, spans, new_name);
+            let updated =
+                splice(src, spans, &old_name, new_name).map_err(|e| format!("{rel}: {e}"))?;
             let before = error_count(&self.files[rel].tree);
             let after = error_count(&self.parse_rust(&updated)?);
             if after > before {
                 return Err(format!("rename would introduce parse errors in {rel}"));
             }
-            base.insert(rel.clone(), sha256_hex(src.as_bytes()));
+            outputs.insert(rel.clone(), sha256_bytes(updated.as_bytes()));
         }
         Ok(WorkspaceRename {
             old_name,
@@ -210,7 +240,14 @@ impl RustWorkspaceIndex {
             item: def.item,
             definition: self.location(target),
             edits,
-            base,
+            base: self
+                .files
+                .iter()
+                .map(|(rel, sf)| (rel.clone(), sha256_bytes(sf.text.as_bytes())))
+                .collect(),
+            outputs,
+            include_custom_targets: self.include_custom_targets,
+            lib_names: self.lib_names.clone(),
         })
     }
 
@@ -265,99 +302,701 @@ impl RustWorkspaceIndex {
 static NEXT_TEMP: AtomicU64 = AtomicU64::new(1);
 
 impl WorkspaceRename {
-    /// New full text of every edited file, computed from `idx`. Fails when
-    /// `idx` does not hold the exact content this plan was made from.
-    pub fn preview(&self, idx: &RustWorkspaceIndex) -> Result<BTreeMap<String, String>> {
-        self.edits
-            .iter()
-            .map(|(rel, spans)| {
-                let src = idx
-                    .source(rel)
-                    .ok_or_else(|| format!("{rel} is not indexed"))?;
-                if sha256_hex(src.as_bytes()) != self.base[rel] {
-                    return Err(format!("{rel} differs from the planned content"));
-                }
-                Ok((rel.clone(), splice(src, spans, &self.new_name)))
-            })
-            .collect()
+    fn check_edit_set(&self) -> Result<()> {
+        if !self.edits.keys().eq(self.outputs.keys()) {
+            return Err("rename edit set changed; re-plan the rename".into());
+        }
+        Ok(())
     }
 
-    /// Re-reads every edited file under `root`, refuses if any changed since
-    /// planning, then replaces each through a temp file in the same directory
-    /// and an atomic rename. Returns the changed relative paths.
+    fn replacement(&self, rel: &str, src: &str) -> Result<String> {
+        if sha256_bytes(src.as_bytes()) != self.base[rel] {
+            return Err(format!(
+                "{rel} changed since the workspace was indexed; reload and re-plan"
+            ));
+        }
+        let updated = splice(src, &self.edits[rel], &self.old_name, &self.new_name)
+            .map_err(|e| format!("{rel}: {e}"))?;
+        if sha256_bytes(updated.as_bytes()) != self.outputs[rel] {
+            return Err(format!("{rel}: planned edits changed; re-plan the rename"));
+        }
+        Ok(updated)
+    }
+
+    /// New full text of every edited file, computed from the checked index.
+    pub fn preview(&self, idx: &RustWorkspaceIndex) -> Result<BTreeMap<String, String>> {
+        self.check_edit_set()?;
+        if idx.lib_names != self.lib_names || !idx.files.keys().eq(self.base.keys()) {
+            return Err("workspace differs from the planned workspace".into());
+        }
+        let mut preview = BTreeMap::new();
+        for (rel, file) in &idx.files {
+            if self.outputs.contains_key(rel) {
+                preview.insert(rel.clone(), self.replacement(rel, &file.text)?);
+            } else if sha256_bytes(file.text.as_bytes()) != self.base[rel] {
+                return Err(format!("{rel} differs from the planned content"));
+            }
+        }
+        Ok(preview)
+    }
+
+    // A new caller or a conflicting binding in a previously unedited file
+    // also invalidates the plan. Use the same discovery mode as the index.
+    fn check_workspace(&self, root: &Path, published: bool) -> Result<()> {
+        let workspace = discover_workspace(root, self.include_custom_targets)?;
+        if workspace.lib_names != self.lib_names || !workspace.paths.keys().eq(self.base.keys()) {
+            return Err("workspace changed since indexing; reload and re-plan".into());
+        }
+        for (rel, path) in &workspace.paths {
+            let output = self.outputs.get(rel);
+            let digest = if published { output } else { None }.unwrap_or(&self.base[rel]);
+            let (src, _) = read_source(root, path, output.is_some())?;
+            if sha256_bytes(src.as_bytes()) != *digest {
+                return Err(format!("{rel} changed since indexing; reload and re-plan"));
+            }
+        }
+        Ok(())
+    }
+
+    /// Stages checked replacements and independent originals alongside the
+    /// edited files. Rechecks the workspace before publication and rolls back
+    /// completed replacements in reverse order on error. An error lists any
+    /// unrestored files and the locations of their retained originals.
+    ///
+    /// Each replacement is a single rename. The set is not crash-atomic. If
+    /// interrupted during publication, sibling `.rename-<pid>-<id>.original`
+    /// files contain the pre-rename bytes for manual recovery. Serialize writes
+    /// to this workspace: path checks and the final move are separate OS calls.
     pub fn apply(&self, root: &Path) -> Result<Vec<String>> {
-        let mut staged: Vec<(String, PathBuf, String, fs::Permissions)> = Vec::new();
-        for (rel, spans) in &self.edits {
-            let path = to_path(root, rel);
-            let meta = fs::symlink_metadata(&path).map_err(|e| format!("{rel}: {e}"))?;
-            if !meta.is_file() {
-                return Err(format!("{rel} is no longer a regular file"));
-            }
-            let current = fs::read_to_string(&path).map_err(|e| format!("{rel}: {e}"))?;
-            if sha256_hex(current.as_bytes()) != self.base[rel] {
-                return Err(format!(
-                    "{rel} changed since the workspace was indexed; reload and re-plan"
-                ));
-            }
-            staged.push((
-                rel.clone(),
-                path,
-                splice(&current, spans, &self.new_name),
-                meta.permissions(),
-            ));
-        }
+        self.apply_with(root, |from, to| fs::rename(from, to))
+    }
 
-        let mut temps: Vec<PathBuf> = Vec::new();
-        let written = staged.iter().try_for_each(|(rel, path, updated, perms)| {
-            let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("file");
-            let tmp = path.with_file_name(format!(
-                ".{file_name}.rename-{}-{}.tmp",
-                std::process::id(),
-                NEXT_TEMP.fetch_add(1, Ordering::Relaxed)
-            ));
-            let mut f = fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&tmp)
-                .map_err(|e| format!("{rel}: {e}"))?;
-            temps.push(tmp.clone());
-            f.write_all(updated.as_bytes())
-                .map_err(|e| format!("{rel}: {e}"))?;
-            f.sync_all().map_err(|e| format!("{rel}: {e}"))?;
-            drop(f);
-            fs::set_permissions(&tmp, perms.clone()).map_err(|e| format!("{rel}: {e}"))
-        });
-        if let Err(e) = written {
-            for tmp in &temps {
-                let _ = fs::remove_file(tmp);
+    fn apply_with(
+        &self,
+        root: &Path,
+        mut move_file: impl FnMut(&Path, &Path) -> io::Result<()>,
+    ) -> Result<Vec<String>> {
+        self.check_edit_set()?;
+        let id = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
+        let mut changes = Vec::with_capacity(self.edits.len());
+        let mut published = 0;
+        let result = (|| {
+            for rel in self.edits.keys() {
+                let path = to_path(root, rel);
+                let (src, meta) = read_source(root, &path, true)?;
+                let updated = self.replacement(rel, &src)?;
+                let original = Version {
+                    path,
+                    meta,
+                    digest: self.base[rel],
+                };
+                changes.push(Change::stage(root, rel, original, &src, &updated, id)?);
             }
-            return Err(e);
-        }
+            self.check_workspace(root, false)?;
+            for change in &changes {
+                change.check_staging(root)?;
+            }
+            for change in &changes {
+                // The preceding moves may have taken time. Recheck the
+                // particular destination and both siblings at its own turn.
+                change.check_staging(root)?;
+                change.original.check_at(root, &change.original.path)?;
+                move_file(&change.staged.path, &change.original.path)
+                    .map_err(|e| format!("publishing {}: {e}", change.rel))?;
+                published += 1;
+            }
+            self.check_workspace(root, true)
+        })();
 
-        let mut changed = Vec::new();
-        for ((rel, path, _, _), tmp) in staged.iter().zip(&temps) {
-            if let Err(e) = fs::rename(tmp, path) {
-                for rest in temps.iter().skip(changed.len()) {
-                    let _ = fs::remove_file(rest);
-                }
-                return Err(format!(
-                    "{rel}: {e} (already replaced: {})",
-                    if changed.is_empty() {
-                        "none".to_string()
+        let mut errors = Vec::new();
+        let mut remaining = Vec::new();
+        if let Err(reason) = &result {
+            errors.push(reason.clone());
+        }
+        for (i, change) in changes.iter().enumerate().rev() {
+            if i >= published {
+                change.staged.discard(root, &mut errors);
+            } else if result.is_err() {
+                // Never overwrite somebody else's new edits during rollback.
+                if let Err(e) = change.restore(root, &mut move_file) {
+                    let backup = &change.backup;
+                    let status = if backup.check_at(root, &backup.path).is_ok() {
+                        "original retained"
                     } else {
-                        changed.join(", ")
-                    }
-                ));
+                        "original missing or unverifiable"
+                    };
+                    errors.push(format!(
+                        "rollback failed for {}: {e}; {status} at {}",
+                        change.rel,
+                        backup.path.display()
+                    ));
+                    remaining.push(change.rel);
+                }
+                continue;
             }
-            changed.push(rel.clone());
+            change.backup.discard(root, &mut errors);
         }
-        Ok(changed)
+        let paths = self.edits.keys().cloned().collect::<Vec<_>>();
+        if errors.is_empty() {
+            return Ok(paths);
+        }
+        if result.is_ok() {
+            errors.insert(0, format!("rename committed: {}", paths.join(", ")));
+        } else if !remaining.is_empty() {
+            remaining.reverse();
+            errors.push(format!("already replaced: {}", remaining.join(", ")));
+        }
+        Err(errors.join("; "))
+    }
+}
+
+fn io_error(path: &Path, e: io::Error) -> String {
+    format!("{}: {e}", path.display())
+}
+
+fn is_link(meta: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if meta.file_attributes() & 0x400 != 0 {
+            return true; // FILE_ATTRIBUTE_REPARSE_POINT, including junctions.
+        }
+    }
+    meta.is_symlink()
+}
+
+fn same_object(a: &fs::Metadata, b: &fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        a.dev() == b.dev() && a.ino() == b.ino()
+    }
+    #[cfg(not(unix))]
+    {
+        a.created().ok() == b.created().ok()
+    }
+}
+
+fn same_version(a: &fs::Metadata, b: &fs::Metadata) -> bool {
+    same_object(a, b)
+        && a.len() == b.len()
+        && a.modified().ok() == b.modified().ok()
+        && a.permissions() == b.permissions()
+}
+
+// Checking just the leaf would follow a redirected parent into another tree.
+fn check_parents(root: &Path, path: &Path) -> Result<()> {
+    let parent = path
+        .parent()
+        .and_then(|p| p.strip_prefix(root).ok())
+        .ok_or_else(|| format!("{} escapes the workspace", path.display()))?;
+    let mut dir = root.to_path_buf();
+    let mut parts = parent.components();
+    loop {
+        let meta = dir.symlink_metadata().map_err(|e| io_error(&dir, e))?;
+        if !meta.is_dir() || is_link(&meta) {
+            return Err(format!("{} is not a regular directory", dir.display()));
+        }
+        let Some(component) = parts.next() else {
+            return Ok(());
+        };
+        if !matches!(component, std::path::Component::Normal(_)) {
+            return Err(format!("{} escapes the workspace", path.display()));
+        }
+        dir.push(component);
+    }
+}
+
+fn read_source(root: &Path, path: &Path, editing: bool) -> Result<(String, fs::Metadata)> {
+    check_parents(root, path)?;
+    let meta = path.symlink_metadata().map_err(|e| io_error(path, e))?;
+    if !meta.is_file() || is_link(&meta) {
+        return Err(format!("{} is not a regular file", path.display()));
+    }
+    if meta.len() > MAX_FILE_BYTES {
+        return Err(format!("{} exceeds {MAX_FILE_BYTES} bytes", path.display()));
+    }
+    if editing {
+        if meta.permissions().readonly() {
+            return Err(format!("{} is read-only", path.display()));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if meta.nlink() != 1 {
+                return Err(format!("{} has multiple hard links", path.display()));
+            }
+            let parent = path.parent().unwrap();
+            if parent
+                .symlink_metadata()
+                .map_err(|e| io_error(parent, e))?
+                .permissions()
+                .readonly()
+            {
+                return Err(format!("{} is read-only", parent.display()));
+            }
+        }
+    }
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(editing)
+        .open(path)
+        .map_err(|e| io_error(path, e))?;
+    let opened = file.metadata().map_err(|e| io_error(path, e))?;
+    if !same_version(&meta, &opened) {
+        return Err(format!("{} changed while opening", path.display()));
+    }
+    let mut src = String::with_capacity(meta.len() as usize);
+    file.take(meta.len() + 1)
+        .read_to_string(&mut src)
+        .map_err(|e| io_error(path, e))?;
+    let current = path.symlink_metadata().map_err(|e| io_error(path, e))?;
+    if src.len() as u64 != meta.len() || !same_version(&meta, &current) {
+        return Err(format!("{} changed while reading", path.display()));
+    }
+    Ok((src, meta))
+}
+
+/// An expected file revision. Keep enough information to recognize our own
+/// files after a move without keeping one file descriptor per workspace file.
+struct Version {
+    path: PathBuf,
+    meta: fs::Metadata,
+    digest: Digest,
+}
+
+impl Version {
+    fn sibling(&self, root: &Path, id: u64, suffix: &str, contents: &str) -> Result<Self> {
+        let name = self.path.file_name().unwrap().to_string_lossy();
+        let path = self.path.with_file_name(format!(
+            ".{name}.rename-{}-{id}.{suffix}",
+            std::process::id()
+        ));
+        check_parents(root, &path)?;
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts.open(&path).map_err(|e| io_error(&path, e))?;
+        let created = file.metadata().map_err(|e| io_error(&path, e))?;
+        let written = file
+            .write_all(contents.as_bytes())
+            .and_then(|()| file.set_permissions(self.meta.permissions()))
+            .and_then(|()| file.sync_all());
+        drop(file);
+        let meta = path.symlink_metadata().map_err(|e| io_error(&path, e))?;
+        if !same_object(&created, &meta) || !meta.is_file() || is_link(&meta) {
+            return Err(format!("{} changed during staging", path.display()));
+        }
+        if let Err(e) = written {
+            let mut problem = io_error(&path, e);
+            if let Err(cleanup) = fs::remove_file(&path) {
+                problem.push_str(&format!("; could not remove incomplete file: {cleanup}"));
+            }
+            return Err(problem);
+        }
+        Ok(Self {
+            path,
+            meta,
+            digest: sha256_bytes(contents.as_bytes()),
+        })
+    }
+
+    fn check_at(&self, root: &Path, path: &Path) -> Result<()> {
+        let (src, meta) = read_source(root, path, true)?;
+        if !same_version(&self.meta, &meta) || sha256_bytes(src.as_bytes()) != self.digest {
+            return Err(format!("{} changed during publication", path.display()));
+        }
+        Ok(())
+    }
+
+    fn discard(&self, root: &Path, errors: &mut Vec<String>) {
+        if self
+            .path
+            .symlink_metadata()
+            .is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+        {
+            return;
+        }
+        let removed = self
+            .check_at(root, &self.path)
+            .and_then(|()| fs::remove_file(&self.path).map_err(|e| io_error(&self.path, e)));
+        if let Err(e) = removed {
+            errors.push(format!("could not clean up {}: {e}", self.path.display()));
+        }
+    }
+}
+
+struct Change<'a> {
+    rel: &'a str,
+    original: Version,
+    backup: Version,
+    staged: Version,
+}
+
+impl<'a> Change<'a> {
+    fn stage(
+        root: &Path,
+        rel: &'a str,
+        original: Version,
+        src: &str,
+        updated: &str,
+        id: u64,
+    ) -> Result<Self> {
+        let backup = original.sibling(root, id, "original", src)?;
+        let staged = match original.sibling(root, id, "tmp", updated) {
+            Ok(staged) => staged,
+            Err(e) => {
+                let mut problems = vec![e];
+                backup.discard(root, &mut problems);
+                return Err(problems.join("; "));
+            }
+        };
+        Ok(Self {
+            rel,
+            original,
+            backup,
+            staged,
+        })
+    }
+
+    fn check_staging(&self, root: &Path) -> Result<()> {
+        let perms = self.original.meta.permissions();
+        if self.backup.meta.permissions() != perms || self.staged.meta.permissions() != perms {
+            return Err(format!("{}: could not preserve permissions", self.rel));
+        }
+        self.backup.check_at(root, &self.backup.path)?;
+        self.staged.check_at(root, &self.staged.path)
+    }
+
+    fn restore(
+        &self,
+        root: &Path,
+        move_file: &mut impl FnMut(&Path, &Path) -> io::Result<()>,
+    ) -> Result<()> {
+        self.backup.check_at(root, &self.backup.path)?;
+        self.staged.check_at(root, &self.original.path)?;
+        move_file(&self.backup.path, &self.original.path)
+            .map_err(|e| io_error(&self.original.path, e))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const RENAME_FILES: [(&str, &str); 3] = [
+        ("src/a.rs", "pub fn first() { crate::draw(); }\r\n"),
+        ("src/lib.rs", "mod a;\nmod z;\r\npub fn draw() {}\n"),
+        ("src/z.rs", "pub fn last() { crate::draw(); }"),
+    ];
+
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn new() -> Self {
+            let root = std::env::temp_dir().join(format!(
+                "forge-workspace-rename-{}-{}",
+                std::process::id(),
+                NEXT_TEMP.fetch_add(1, Ordering::Relaxed)
+            ));
+            fs::create_dir(&root).unwrap();
+            let ws = Self(root);
+            fs::create_dir(ws.0.join("src")).unwrap();
+            fs::write(
+                ws.0.join("Cargo.toml"),
+                "[workspace]\n[package]\nname = \"drawing\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+            )
+            .unwrap();
+            for (rel, text) in RENAME_FILES {
+                fs::write(ws.0.join(rel), text).unwrap();
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(ws.0.join("src/a.rs"), fs::Permissions::from_mode(0o750))
+                    .unwrap();
+            }
+            ws
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            fs::remove_dir_all(&self.0).unwrap();
+        }
+    }
+
+    fn draw_plan(root: &Path) -> WorkspaceRename {
+        let idx = RustWorkspaceIndex::load(root).unwrap();
+        let (file, contents) = RENAME_FILES[1];
+        assert_eq!(idx.source(file), Some(contents));
+        idx.plan_rename(file, contents.find("draw").unwrap(), "render")
+            .unwrap()
+    }
+
+    fn check_prefix(root: &Path, published: usize) {
+        for (i, (rel, src)) in RENAME_FILES.iter().enumerate() {
+            let expected = if i < published {
+                src.replace("draw", "render")
+            } else {
+                src.to_string()
+            };
+            assert_eq!(
+                fs::read(root.join(rel)).unwrap(),
+                expected.as_bytes(),
+                "{rel}"
+            );
+        }
+    }
+
+    fn sidecars(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+        fs::read_dir(root.join("src"))
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.file_name().unwrap().to_string_lossy().starts_with('.'))
+            .map(|path| {
+                let bytes = fs::read(&path).unwrap();
+                (path, bytes)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn final_move_failure_restores_both_preceding_files_in_reverse_and_retries() {
+        let ws = Scratch::new();
+        let plan = draw_plan(&ws.0);
+        let perms = fs::metadata(ws.0.join("src/a.rs")).unwrap().permissions();
+        let mut moves = Vec::new();
+        let error = plan
+            .apply_with(&ws.0, |from, to| {
+                moves.push(to.strip_prefix(&ws.0).unwrap().to_path_buf());
+                if to.ends_with("z.rs") {
+                    check_prefix(&ws.0, 2);
+                    fs::remove_file(from)?;
+                }
+                fs::rename(from, to)
+            })
+            .unwrap_err();
+        assert!(error.contains("src/z.rs"), "{error}");
+        assert_eq!(
+            moves,
+            [0, 1, 2, 1, 0].map(|i| PathBuf::from(RENAME_FILES[i].0))
+        );
+        check_prefix(&ws.0, 0);
+        assert_eq!(
+            fs::metadata(ws.0.join("src/a.rs")).unwrap().permissions(),
+            perms
+        );
+        assert!(sidecars(&ws.0).is_empty());
+        plan.apply(&ws.0).unwrap();
+        check_prefix(&ws.0, 3);
+        assert!(sidecars(&ws.0).is_empty());
+    }
+
+    #[test]
+    fn rollback_failure_and_intervening_edit_each_keep_their_recovery() {
+        let ws = Scratch::new();
+        let plan = draw_plan(&ws.0);
+        let first = ws.0.join("src/a.rs");
+        let second = ws.0.join("src/lib.rs");
+        let external = b"// external editor\n";
+        let error = plan
+            .apply_with(&ws.0, |from, to| {
+                if to.ends_with("z.rs") {
+                    check_prefix(&ws.0, 2);
+                    fs::write(&first, external)?;
+                    fs::remove_file(from)?;
+                } else if to == second && from.extension().unwrap() == "original" {
+                    // Race the restore after validation with a real directory conflict.
+                    fs::rename(to, ws.0.join("interrupted"))?;
+                    fs::create_dir(to)?;
+                }
+                fs::rename(from, to)
+            })
+            .unwrap_err();
+        assert!(
+            error.contains("src/z.rs") && error.contains("rollback failed"),
+            "{error}"
+        );
+        assert!(
+            error.contains("already replaced: src/a.rs, src/lib.rs"),
+            "{error}"
+        );
+        assert_eq!(fs::read(&first).unwrap(), external);
+        assert!(second.is_dir());
+        fs::rename(&first, ws.0.join("external")).unwrap();
+        fs::remove_dir(&second).unwrap();
+        let retained = sidecars(&ws.0);
+        assert_eq!(retained.len(), 2);
+        for (path, bytes) in retained {
+            assert!(error.contains(&path.display().to_string()), "{error}");
+            assert_eq!(path.extension().unwrap(), "original");
+            let (rel, text) = if path
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with(".a.rs.")
+            {
+                RENAME_FILES[0]
+            } else {
+                RENAME_FILES[1]
+            };
+            assert_eq!(bytes, text.as_bytes());
+            fs::rename(path, ws.0.join(rel)).unwrap();
+        }
+        check_prefix(&ws.0, 0);
+        plan.apply(&ws.0).unwrap();
+        check_prefix(&ws.0, 3);
+        assert_eq!(fs::read(ws.0.join("external")).unwrap(), external);
+    }
+
+    #[test]
+    fn changes_to_later_source_after_first_move_are_preserved() {
+        let ws = Scratch::new();
+        let last = ws.0.join("src/z.rs");
+        let edit = RENAME_FILES[2].1.replace("last", "next");
+        let error = draw_plan(&ws.0)
+            .apply_with(&ws.0, |from, to| {
+                fs::rename(from, to)?;
+                if to.ends_with("a.rs") && from.extension().unwrap() == "tmp" {
+                    fs::write(&last, &edit)?;
+                }
+                Ok(())
+            })
+            .unwrap_err();
+        assert!(error.contains("z.rs"), "{error}");
+        assert_eq!(fs::read_to_string(&last).unwrap(), edit);
+        for (rel, text) in &RENAME_FILES[..2] {
+            assert_eq!(fs::read_to_string(ws.0.join(rel)).unwrap(), *text);
+        }
+        assert!(sidecars(&ws.0).is_empty());
+    }
+
+    #[test]
+    fn swapped_sibling_is_never_published_or_removed_as_ours() {
+        for (when, suffix, committed) in [("a.rs", "tmp", false), ("z.rs", "original", true)] {
+            let ws = Scratch::new();
+            let external = b"an unrelated file";
+            let mut swapped = None;
+            let error = draw_plan(&ws.0)
+                .apply_with(&ws.0, |from, to| {
+                    fs::rename(from, to)?;
+                    if to.ends_with(when) && from.extension().unwrap() == "tmp" {
+                        let path = sidecars(&ws.0)
+                            .into_keys()
+                            .find(|path| {
+                                path.file_name()
+                                    .unwrap()
+                                    .to_string_lossy()
+                                    .starts_with(".z.rs.")
+                                    && path.extension().unwrap() == suffix
+                            })
+                            .unwrap();
+                        fs::remove_file(&path)?;
+                        fs::write(&path, external)?;
+                        swapped = Some(path);
+                    }
+                    Ok(())
+                })
+                .unwrap_err();
+            let swapped = swapped.unwrap();
+            assert_eq!(error.contains("rename committed"), committed, "{error}");
+            assert!(error.contains(&swapped.display().to_string()), "{error}");
+            assert_eq!(
+                sidecars(&ws.0),
+                BTreeMap::from([(swapped, external.to_vec())])
+            );
+            check_prefix(&ws.0, if committed { 3 } else { 0 });
+        }
+    }
+
+    #[test]
+    fn interrupted_publication_leaves_complete_originals_and_retry_preserves_them() {
+        const CHILD: &str = "FORGE_TEST_RENAME_INTERRUPTION";
+        if let Some(root) = std::env::var_os(CHILD) {
+            let root = PathBuf::from(root);
+            check_prefix(&root, 0);
+            draw_plan(&root)
+                .apply_with(&root, |from, to| {
+                    fs::rename(from, to)?;
+                    std::process::exit(73);
+                })
+                .unwrap();
+            panic!("child did not reach the first move");
+        }
+
+        let ws = Scratch::new();
+        let plan = draw_plan(&ws.0);
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("--exact")
+            .arg(concat!(
+                "rust_workspace::rename::tests::",
+                "interrupted_publication_leaves_complete_originals_and_retry_preserves_them"
+            ))
+            .env(CHILD, &ws.0)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(73), "{output:?}");
+        check_prefix(&ws.0, 1);
+        let retained = sidecars(&ws.0);
+        assert_eq!(retained.len(), 5);
+        for (rel, text) in RENAME_FILES {
+            let name = Path::new(rel).file_name().unwrap().to_string_lossy();
+            let original = retained
+                .iter()
+                .find(|(path, _)| {
+                    path.file_name()
+                        .unwrap()
+                        .to_string_lossy()
+                        .starts_with(&format!(".{name}.rename-"))
+                        && path.extension().unwrap() == "original"
+                })
+                .unwrap();
+            assert_eq!(original.1, text.as_bytes());
+            assert_eq!(
+                original.0.metadata().unwrap().permissions(),
+                ws.0.join(rel).metadata().unwrap().permissions()
+            );
+        }
+        assert!(plan.apply(&ws.0).is_err());
+        check_prefix(&ws.0, 1);
+        let (first, text) = RENAME_FILES[0];
+        let bytes = retained
+            .values()
+            .find(|bytes| **bytes == text.as_bytes())
+            .unwrap();
+        fs::write(ws.0.join(first), bytes).unwrap();
+        plan.apply(&ws.0).unwrap();
+        check_prefix(&ws.0, 3);
+        assert_eq!(sidecars(&ws.0), retained);
+    }
+
+    #[test]
+    fn exceeding_the_indexed_file_size_is_rejected_before_publication() {
+        let ws = Scratch::new();
+        let path = ws.0.join("src/z.rs");
+        let mut src = format!("{}\n//", RENAME_FILES[2].1);
+        src.extend(std::iter::repeat_n(
+            'x',
+            MAX_FILE_BYTES as usize - src.len(),
+        ));
+        fs::write(&path, &src).unwrap();
+        let index = RustWorkspaceIndex::load(&ws.0).unwrap();
+        let (file, contents) = RENAME_FILES[1];
+        let error = index
+            .plan_rename(file, contents.find("draw").unwrap(), "render")
+            .unwrap_err();
+        assert!(
+            error.contains("src/z.rs") && error.contains("exceeds"),
+            "{error}"
+        );
+        assert_eq!(fs::read(&path).unwrap(), src.as_bytes());
+        assert!(sidecars(&ws.0).is_empty());
+    }
 
     #[test]
     fn destination_identifiers_are_validated() {
@@ -374,7 +1013,7 @@ mod tests {
     #[test]
     fn splice_replaces_spans_in_order() {
         assert_eq!(
-            splice("a Old b Old", &[(2, 5), (8, 11)], "New"),
+            splice("a Old b Old", &[(2, 5), (8, 11)], "Old", "New").unwrap(),
             "a New b New"
         );
     }
