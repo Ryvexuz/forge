@@ -178,15 +178,15 @@ impl DesktopStudioApp {
         rate: Rate,
     ) -> Result<StagedMovie, String> {
         let clock = ExportClock::new(frames, rate)?;
-        let footage = self.bound_footage();
-        footage.check_outputs([final_path])?;
+        let sources = self.export_sources();
+        sources.check_outputs([final_path])?;
         let ffmpeg = resolve_studio_ffmpeg()?;
         // Only publish a complete, verified file. A private staging directory also
         // prevents simultaneous exports from sharing raw frames or audio.
         let folder = StagingDir::create(StagingDir::path_beside(out_path, "export"))?;
         let undo_depth = self.media_history.depth();
         let movie = self.stage_movie(folder, &ffmpeg, clock, undo_depth, &|_, _| Ok(()))?;
-        footage.check_outputs([final_path])?;
+        sources.check_outputs([final_path])?;
         fs::rename(&movie.path, out_path)
             .map_err(|e| format!("publish MP4 {}: {e}", out_path.display()))?;
         Ok(movie)
@@ -223,7 +223,7 @@ impl DesktopStudioApp {
         let out_path = std::path::absolute(out_path).map_err(|e| format!("MP4 path: {e}"))?;
         let destination = output_revision(&out_path)?;
         let staging = StagingPlan::beside(&out_path, "export", create_missing_parents)?;
-        self.bound_footage().check_outputs([out_path.as_path()])?;
+        self.export_sources().check_outputs([out_path.as_path()])?;
         self.verify_invariants()?;
         let show_scene = self.copy_media_scene()?;
         let undo_depth = self.media_history.depth();
@@ -252,8 +252,8 @@ impl DesktopStudioApp {
                                 out_path.display()
                             ));
                         }
-                        // The user may have bound the chosen file while encoding.
-                        app.bound_footage().check_outputs([out_path.as_path()])?;
+                        // The user may have saved or bound the chosen file while encoding.
+                        app.export_sources().check_outputs([out_path.as_path()])?;
                         fs::rename(&movie.path, staged)
                             .map_err(|e| format!("publish MP4 {}: {e}", out_path.display()))
                     },
