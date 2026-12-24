@@ -1,6 +1,10 @@
 //! Window host events: keyboard, pointer, pen and tab input routed to the active
 //! studio.
 
+mod audio;
+mod board;
+mod dev;
+
 use std::collections::{BTreeMap, BTreeSet};
 
 use editor_shell::hotkey::Chord;
@@ -13,8 +17,8 @@ use crate::studio_shell::{Keymap, StudioId};
 use crate::viewport::{VIEWPORT_RECT, hit_test_tab, point_in_viewport};
 use crate::win32_host::{HostEvent, HostKey};
 use crate::{
-    DesktopStudioApp, PlacementTool, VisBufferSceneSource, ZOOM_MAX, ZOOM_MIN, daw_workspace,
-    modes_ui, motor_panel, shell_context, verb_registry,
+    DesktopStudioApp, PlacementTool, VisBufferSceneSource, ZOOM_MAX, ZOOM_MIN, modes_ui,
+    motor_panel, shell_context, verb_registry,
 };
 
 /// Shortcut actions for the shell overlays. The rest are named by
@@ -399,81 +403,13 @@ impl DesktopStudioApp {
         if self.showing_notebook() && self.notebook_event(ev)? {
             return Ok(true);
         }
-        if self.showing_cut() || self.showing_mix() || self.showing_daw_workspace() {
-            match ev {
-                HostEvent::SelectStudio(_)
-                | HostEvent::FunctionKey(_)
-                | HostEvent::Click { .. }
-                | HostEvent::Close => {}
-                HostEvent::ViewportPointerDown {
-                    x,
-                    y,
-                    right_button: false,
-                    shift,
-                } => {
-                    // Shift+click on BOUNCE or EXPORT asks for the path.
-                    if shift
-                        && self.showing_daw_workspace()
-                        && let Some(kind) = daw_workspace::hit(x, y)
-                            .map(ModeUiAction::AudioDaw)
-                            .and_then(modes_ui::authoring_path_for)
-                    {
-                        self.dispatch_ui_action(ModeUiAction::RequestAuthoringPath(kind))?;
-                    } else {
-                        self.click_mode_ui(x, y)?;
-                    }
-                    return Ok(true);
-                }
-                HostEvent::Undo | HostEvent::Redo if self.showing_cut() => {
-                    self.dispatch_ui_action(if ev == HostEvent::Undo {
-                        ModeUiAction::MediaCutUndo
-                    } else {
-                        ModeUiAction::MediaCutRedo
-                    })?;
-                    return Ok(true);
-                }
-                HostEvent::Undo | HostEvent::Redo => {
-                    self.step_document_history(ev == HostEvent::Redo);
-                    return Ok(true);
-                }
-                // The DAW v2 workspace has no mix to render here.
-                HostEvent::SaveLevel if self.showing_cut() || self.showing_mix() => {
-                    self.dispatch_ui_action(if self.showing_cut() {
-                        ModeUiAction::MediaSaveCut
-                    } else {
-                        ModeUiAction::AudioRenderMix
-                    })?;
-                    return Ok(true);
-                }
-                _ => return Ok(true),
-            }
+        if (self.showing_cut() || self.showing_mix() || self.showing_daw_workspace())
+            && self.cut_or_audio_event(ev)?
+        {
+            return Ok(true);
         }
-        if self.showing_eda() {
-            let action = match ev {
-                HostEvent::SelectStudio(_)
-                | HostEvent::FunctionKey(_)
-                | HostEvent::Click { .. }
-                | HostEvent::Close => None,
-                HostEvent::ViewportPointerDown {
-                    x,
-                    y,
-                    right_button: false,
-                    ..
-                } => {
-                    self.click_mode_ui(x, y)?;
-                    return Ok(true);
-                }
-                HostEvent::SaveLevel => Some(ModeUiAction::EdaProject("eda_save")),
-                HostEvent::LoadLevel => Some(ModeUiAction::EdaProject("eda_open")),
-                HostEvent::RunPreset => Some(ModeUiAction::EdaRunDrc),
-                HostEvent::Undo => Some(ModeUiAction::DocumentUndo),
-                HostEvent::Redo => Some(ModeUiAction::DocumentRedo),
-                _ => return Ok(true),
-            };
-            if let Some(action) = action {
-                self.dispatch_ui_action(action)?;
-                return Ok(true);
-            }
+        if self.showing_eda() && self.eda_event(ev)? {
+            return Ok(true);
         }
         if self.showing_study() {
             // Do not forward gestures, saves or hotkeys to the hidden terrain.
@@ -657,11 +593,7 @@ impl DesktopStudioApp {
                     self.dispatch_ui_action(ModeUiAction::ModelCommand("model_undo"))?
                 }
                 StudioId::ImageTexture => self.execute_mode_ui_action(ModeUiAction::ImageUndo)?,
-                StudioId::DevSelfHost => {
-                    if self.workspace.interactive.dev.undo_edit() {
-                        self.mode_status = "dev edit undo".into();
-                    }
-                }
+                StudioId::DevSelfHost => self.dev_text_event(ev)?,
                 StudioId::Media => {
                     if self.media_timeline_undo()? {
                         self.mode_status =
@@ -680,11 +612,7 @@ impl DesktopStudioApp {
                     self.dispatch_ui_action(ModeUiAction::ModelCommand("model_redo"))?
                 }
                 StudioId::ImageTexture => self.execute_mode_ui_action(ModeUiAction::ImageRedo)?,
-                StudioId::DevSelfHost => {
-                    if self.workspace.interactive.dev.redo_edit() {
-                        self.mode_status = "dev edit redo".into();
-                    }
-                }
+                StudioId::DevSelfHost => self.dev_text_event(ev)?,
                 StudioId::Media => {
                     if self.media_timeline_redo()? {
                         self.mode_status =
@@ -883,71 +811,17 @@ impl DesktopStudioApp {
             HostEvent::TogglePause => {
                 self.paused = !self.paused;
             }
-            HostEvent::TextChar(ch) => {
-                if self.is_dev_text_editing() {
-                    self.workspace.interactive.dev.insert_char(ch);
-                }
-            }
-            HostEvent::TextBackspace => {
-                if self.is_dev_text_editing() {
-                    self.workspace.interactive.dev.backspace();
-                }
-            }
-            HostEvent::TextEnter => {
-                if self.is_dev_text_editing() {
-                    self.workspace.interactive.dev.insert_newline();
-                }
-            }
-            HostEvent::TextEscape => {
-                if self.is_dev_text_editing() {
-                    self.workspace.interactive.dev.toggle_editing();
-                    self.mode_status = "dev: read-only".to_string();
-                }
-            }
-            HostEvent::TextCursorMove(delta) => {
-                if self.active_studio == StudioId::DevSelfHost {
-                    self.workspace.interactive.dev.move_cursor(delta);
-                }
-            }
-            HostEvent::TextColMove(delta) => {
-                if self.is_dev_text_editing() {
-                    self.workspace.interactive.dev.move_col(delta);
-                }
-            }
-            HostEvent::TextHome => {
-                if self.is_dev_text_editing() {
-                    self.workspace.interactive.dev.cursor_home();
-                }
-            }
-            HostEvent::TextEnd => {
-                if self.is_dev_text_editing() {
-                    self.workspace.interactive.dev.cursor_end();
-                }
-            }
-            HostEvent::DevFindNext => {
-                if self.active_studio == StudioId::DevSelfHost {
-                    let q = if self.workspace.interactive.dev.search_query.is_empty() {
-                        "fn ".to_string()
-                    } else {
-                        self.workspace.interactive.dev.search_query.clone()
-                    };
-                    if let Some(ln) = self.workspace.interactive.dev.find_next(&q) {
-                        self.mode_status = format!("match '{q}' line {}", ln + 1);
-                    } else {
-                        self.mode_status = format!("no match for '{q}'");
-                    }
-                }
-            }
-            HostEvent::DevSaveFile => {
-                if self.active_studio == StudioId::DevSelfHost {
-                    self.dispatch_ui_action(ModeUiAction::DevSaveFile)?;
-                }
-            }
-            HostEvent::DevJumpError => {
-                if self.active_studio == StudioId::DevSelfHost {
-                    self.execute_mode_ui_action(ModeUiAction::DevJumpError)?;
-                }
-            }
+            HostEvent::TextChar(_)
+            | HostEvent::TextBackspace
+            | HostEvent::TextEnter
+            | HostEvent::TextEscape
+            | HostEvent::TextCursorMove(_)
+            | HostEvent::TextColMove(_)
+            | HostEvent::TextHome
+            | HostEvent::TextEnd
+            | HostEvent::DevFindNext
+            | HostEvent::DevSaveFile
+            | HostEvent::DevJumpError => self.dev_text_event(ev)?,
             HostEvent::ToggleHeroAnim => {
                 self.hero_anim_playing = !self.hero_anim_playing;
                 if self.hero_anim_playing && !self.hero_mesh_active {
