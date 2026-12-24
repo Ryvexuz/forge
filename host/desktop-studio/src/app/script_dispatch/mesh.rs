@@ -83,8 +83,8 @@ pub(super) fn prepare_msh_study(line: &ScriptLine<'_>) -> Result<LiveRun, String
         name: name.to_owned(),
         bridge: Box::new(move |ctx, dir, db| {
             ctx.live_step(0.1, "loading and solving the MSH study")?;
-            let out =
-                msh_study::run_msh_file_study(&path, &spec, dir, db).map_err(|e| e.to_string())?;
+            let out = msh_study::run_msh_file_study(&path, &spec, dir.begin()?, db)
+                .map_err(|e| e.to_string())?;
             ctx.live_step(0.8, "collecting MSH results")?;
             let solution = &out.solution;
             Ok(LiveOutput {

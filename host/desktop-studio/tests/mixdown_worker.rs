@@ -553,6 +553,16 @@ static void record_call(char phase) {
         let now = Instant::now();
         app.step_and_render().unwrap();
         eprintln!("frame during CLAP processing {:?}", now.elapsed());
+        // The blocked insert is still preparing inputs. It cannot have
+        // produced any files in the bridge folder.
+        let stage = fs::read_dir(folder.0.join("mix_artifacts/live/daw"))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let notes = stage.join("bridge/notes");
+        fs::write(&notes, b"other writer").unwrap();
         app.jobs_panel.refresh_jobs(&app.bg_pool);
         assert!(app.jobs_panel.cancel_job(id));
         owner.write_all(b"1").unwrap();
@@ -560,6 +570,7 @@ static void record_call(char phase) {
         assert_worker_calls(&before, &fs::read_to_string(&marker).unwrap(), 1);
         assert_eq!(app.artifact_index().unwrap().len(), 0);
         assert!(!folder.0.join("mix_artifacts/live/daw/song").exists());
+        assert_eq!(fs::read(notes).unwrap(), b"other writer");
     }
 
     #[test]
