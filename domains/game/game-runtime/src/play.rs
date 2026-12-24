@@ -25,6 +25,7 @@ use crate::win32_game::{InputState, Placement, Win32GameWindow};
 
 mod contact;
 mod hud;
+mod jewel;
 mod landscape;
 mod groundcover;
 mod material;
@@ -1715,43 +1716,8 @@ impl PlayableGame {
             self.draw_reference_discs(buf, w, h, &cam);
         }
 
-        // 5. Glowing spinning octahedron crystals
-        for crystal in &self.crystals {
-            if !crystal.collected {
-                let bob = (self.elapsed_secs * 3.1 + crystal.id as f32 * 0.9).sin() * 0.22;
-                let spin = self.elapsed_secs * 2.4 + crystal.id as f32 * 0.7;
-                let center = [crystal.pos[0], crystal.pos[1] + bob, crystal.pos[2]];
-                draw_octahedron(
-                    buf,
-                    &mut self.depth_buf,
-                    w,
-                    h,
-                    &cam,
-                    center,
-                    0.62,
-                    1.05,
-                    spin,
-                    [0.24, 0.92, 1.0],
-                    [0.95, 0.98, 0.55],
-                    sun_dir,
-                );
-                // Vertical beacon spire
-                draw_octahedron(
-                    buf,
-                    &mut self.depth_buf,
-                    w,
-                    h,
-                    &cam,
-                    [center[0], center[1] + 1.8, center[2]],
-                    0.16,
-                    0.75,
-                    -spin * 1.5,
-                    [0.40, 0.96, 1.0],
-                    [0.95, 1.0, 0.85],
-                    sun_dir,
-                );
-            }
-        }
+        // 5. Collectible crystals
+        self.draw_crystals(buf, (w, h), &cam, sun_dir);
 
         // 6. Armored A* patrol drones + A* target glow
         for drone in &self.drones {
@@ -1865,9 +1831,72 @@ impl PlayableGame {
             }
         }
 
+        // 7c. Halos last, so the finished depth buffer hides them behind actors
+        self.draw_crystal_halos(buf, (w, h), &cam);
+
         // 8. Crisp 5x7 bitmap HUD
         if show_hud {
             self.render_hud(buf, w, h);
+        }
+    }
+
+    fn draw_crystals(
+        &mut self,
+        buf: &mut [u8],
+        (w, h): (usize, usize),
+        cam: &CamBasis,
+        sun_dir: [f32; 3],
+    ) {
+        for crystal in self.crystals.iter().filter(|c| !c.collected) {
+            let [x, y, z] = crystal.pos;
+            let center = [x, y + jewel::bob(self.elapsed_secs, crystal.id), z];
+            if !self.habit {
+                let spin = self.elapsed_secs * 1.5 + crystal.id as f32 * 0.7;
+                jewel::draw(buf, &mut self.depth_buf, (w, h), cam, center, spin, sun_dir);
+                continue;
+            }
+            // Habit levels keep the reference octahedron and its beacon spire.
+            let spin = self.elapsed_secs * 2.4 + crystal.id as f32 * 0.7;
+            draw_octahedron(
+                buf,
+                &mut self.depth_buf,
+                w,
+                h,
+                cam,
+                center,
+                0.62,
+                1.05,
+                spin,
+                [0.24, 0.92, 1.0],
+                [0.95, 0.98, 0.55],
+                sun_dir,
+            );
+            draw_octahedron(
+                buf,
+                &mut self.depth_buf,
+                w,
+                h,
+                cam,
+                [center[0], center[1] + 1.8, center[2]],
+                0.16,
+                0.75,
+                -spin * 1.5,
+                [0.40, 0.96, 1.0],
+                [0.95, 1.0, 0.85],
+                sun_dir,
+            );
+        }
+    }
+
+    fn draw_crystal_halos(&self, buf: &mut [u8], size: (usize, usize), cam: &CamBasis) {
+        if self.habit {
+            return;
+        }
+        for crystal in self.crystals.iter().filter(|c| !c.collected) {
+            let [x, y, z] = crystal.pos;
+            let center = [x, y + jewel::bob(self.elapsed_secs, crystal.id), z];
+            let phase = self.elapsed_secs * 2.2 + crystal.id as f32 * 1.3;
+            jewel::draw_halo(buf, &self.depth_buf, size, cam, center, phase);
         }
     }
 
