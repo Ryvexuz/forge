@@ -435,3 +435,66 @@ fn a_failed_open_or_save_as_leaves_the_live_project_in_place() {
     cold.open_project(&live).unwrap();
     assert_docs(&cold, "after the failures", PLAN);
 }
+
+#[test]
+fn large_members_share_blocks_and_recover_across_utf8_boundaries() {
+    use desktop_studio::session::recovery::Recovery;
+    let dir = Folder::new();
+    let project = dir.project("large", "scene.bsproject");
+    let mut app = App::new_cpu_preview();
+    app.save_project_as(&project).unwrap();
+    let block = "x".repeat(128 * 1024);
+    let body = format!("{}{}東京", block.repeat(32), "z".repeat(block.len() - 1));
+    app.set_project_doc("notes", body.clone()).unwrap();
+    app.set_project_doc("other", format!("{body}!")).unwrap();
+    app.save_project().unwrap();
+    assert!(member(&project, &block).is_file());
+    let mut cold = App::new_cpu_preview();
+    cold.open_project(&project).unwrap();
+    assert_eq!(
+        cold.capture_project().unwrap().studio_doc("notes"),
+        Some(body.as_str())
+    );
+    let legacy = dir.project("legacy", "too-big.bssession");
+    assert!(cold.save_project_as(&legacy).is_err());
+    assert!(!legacy.exists());
+    cold.set_project_doc("pending", "after save".into())
+        .unwrap();
+    let mut recovery = Recovery::new(&project);
+    recovery.checkpoint(&cold).unwrap();
+    let copy = recovery.path().unwrap();
+    assert_eq!(copy.extension().unwrap(), "bsproject");
+    let restored = StudioSessionData::load_from_path(copy).unwrap();
+    assert_eq!(restored.studio_doc("pending"), Some("after save"));
+    assert_eq!(restored.studio_doc("notes"), Some(body.as_str()));
+    assert!(
+        StudioSessionData::load_from_path(&project)
+            .unwrap()
+            .studio_doc("pending")
+            .is_none()
+    );
+    fs::write(member(&project, &block), "y".repeat(block.len())).unwrap();
+    assert!(StudioSessionData::load_from_path(&project).is_err());
+}
+
+#[test]
+fn portable_cli_exports_from_an_unrelated_working_directory() {
+    let dir = Folder::new();
+    let project = dir.project("source folder", "scene.bsproject");
+    data(&[("notes", NOTES)]).save_to_path(&project).unwrap();
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_broadsword-studio"))
+        .current_dir(&dir.0)
+        .arg("--export-portable-project")
+        .arg(&project)
+        .arg("moved copy")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let loaded =
+        StudioSessionData::load_from_path(&dir.0.join("moved copy/scene.bsproject")).unwrap();
+    assert_eq!(loaded.studio_doc("notes"), Some(NOTES));
+}
