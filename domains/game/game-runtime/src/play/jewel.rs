@@ -14,7 +14,7 @@ const BODY: [f32; 3] = [0.10, 0.86, 0.96];
 const ICE: [f32; 3] = [0.80, 1.0, 1.0];
 
 const HALO: [f32; 3] = [0.24, 0.92, 1.0];
-const HALO_RADII: [f32; 2] = [1.05, HALF_HEIGHT];
+const HALO_RADII: [f32; 2] = [1.12, 0.92];
 const HALO_ALPHA: f32 = 0.40;
 
 /// Vertical hover shared by the pickup and its contact shadow.
@@ -132,6 +132,8 @@ pub(super) fn draw_halo(
     }
     let alpha = HALO_ALPHA * near * (0.86 + 0.14 * phase.sin()) / (1.0 + (c[2] / 40.0).powi(2));
     let (x, y, inv) = cam.project_cam(c);
+    // Concentrate the glow at the crown, above the tapered lower tip.
+    let y = y - 0.32 * inv * cam.proj_scale;
     let [rx, ry] = HALO_RADII.map(|r| r * inv * cam.proj_scale);
     let span = |mid: f32, r: f32, end: usize| {
         let edge = |v: f32| v.clamp(0.0, end as f32) as usize;
@@ -229,7 +231,9 @@ mod tests {
         for step in 0..12 {
             let (buf, depth) = jewel(step as f32 * 0.09);
             let covered: Vec<f32> = buf
-                .chunks_exact(4)
+                .as_chunks::<4>()
+                .0
+                .iter()
                 .zip(&depth)
                 .filter(|(_, z)| **z > 0.0)
                 .map(|(p, _)| luma(p))
