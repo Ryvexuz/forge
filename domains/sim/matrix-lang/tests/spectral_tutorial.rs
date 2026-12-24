@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use matrix_lang::{Dialect, EvalError, Figure, Matrix, Notebook, NotebookDocument};
 
 const NAMES: [&str; 8] = ["fs", "t", "x", "n", "f", "power", "f0", "power0"];
-const NOISE: &str = "  + 2.5*randn(size(t));                  % Gaussian noise;";
+const NOISE: &str = "  + 2.5*randn(size(t));                  % noise";
 
 fn book_path() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/basic_spectral_analysis.book")
