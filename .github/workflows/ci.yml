@@ -1,5 +1,5 @@
 # CI for the forge workspace. No secrets, no deploy steps; third-party actions are pinned to full commit SHAs.
-# Toolchain pinned via rust-toolchain.toml (1.100.0 + rustfmt, clippy); Cargo.lock tracked for deterministic `--locked` builds.
+# Toolchain pinned via rust-toolchain.toml (1.100.0 + rustfmt, clippy, rust-analyzer, rust-src); Cargo.lock tracked for deterministic `--locked` builds.
 # Push/PR CI runs workspace lib/unit tests, a curated integration set (Windows and Linux) and the checker self-test;
 # the full workspace + native integration suite runs in nightly-full-suite.yml.
 name: ci
