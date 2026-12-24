@@ -195,6 +195,15 @@ impl ProjectPath {
         StudioSessionData::from_text_in(text, folder)
     }
 
+    /// Validate against the destination's material library before writing,
+    /// including when a package owns the outer publication transaction.
+    pub(crate) fn checked_text(&self, data: &StudioSessionData) -> Result<String, String> {
+        let text = data.to_text();
+        self.parse(&text)?;
+        self.check_current().map_err(|e| e.to_string())?;
+        Ok(text)
+    }
+
     fn publish(&self, data: &StudioSessionData, guard: Target) -> Result<Digest, String> {
         static SEQ: AtomicU64 = AtomicU64::new(0);
         match (&guard, &self.incumbent) {
@@ -202,9 +211,7 @@ impl ProjectPath {
             (Target::Matching(_), None) => return Err(CHANGED.into()),
             _ => {}
         }
-        let text = data.to_text();
-        self.parse(&text)?;
-        self.check_current().map_err(|e| e.to_string())?;
+        let text = self.checked_text(data)?;
         let seq = SEQ.fetch_add(1, Ordering::Relaxed);
         let temp = self
             .path
