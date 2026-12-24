@@ -1,6 +1,7 @@
 //! An opt-in root names immutable, sibling assets. The root goes through
 //! the same staged, revision-checked publication as legacy sessions.
 mod payload;
+mod publish;
 use super::{
     MAX_DOCS, MAX_DOCS_BYTES, MAX_PROJECT_BYTES, StudioSessionData, members, storage,
     valid_doc_name,
@@ -9,7 +10,6 @@ use foundation::sha256::sha256_hex;
 use std::{
     collections::BTreeMap,
     fmt::Write,
-    fs,
     path::{Path, PathBuf},
 };
 
@@ -188,16 +188,36 @@ pub fn export_portable_project(source: &Path, destination: &Path) -> Result<Path
     }
     let (data, source, _) = storage::Projects::open(source)?;
     crate::project_docs::portable::validate(&data)?;
-    crate::project_docs::validate_embedded(data.clone())?;
+    use crate::background_actions::StagingDir;
     let name = source.file_name().ok_or("missing project file name")?;
-    let target = destination.join(name);
-    fs::create_dir(destination).map_err(|e| format!("create new portable folder: {e}"))?;
-    let result = storage::publish(&target, &data, storage::Target::Create);
-    if let Err(err) = result {
-        // Never recursively delete a folder someone else can write into.
-        let _ = fs::remove_dir(destination.join("assets"));
-        let _ = fs::remove_dir(destination);
-        return Err(err);
+    let leaf = destination
+        .file_name()
+        .ok_or("missing destination folder name")?;
+    let parent = destination
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let parent = parent
+        .canonicalize()
+        .map_err(|e| format!("resolve portable export parent: {e}"))?;
+    let target = parent.join(leaf);
+    if !target
+        .symlink_metadata()
+        .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+    {
+        return Err(format!(
+            "choose a new portable folder: {}",
+            target.display()
+        ));
     }
-    Ok(target)
+    let stage = StagingDir::path_beside(&target, "portable");
+    let guard = StagingDir::create(stage.clone())?;
+    guard.check_owner()?;
+    let file = stage.join(name);
+    storage::publish(&file, &data, storage::Target::Create)?;
+    crate::project_docs::validate_embedded(data)?;
+    guard.check_owner()?;
+    publish::exclusive(&stage, &target).map_err(|e| format!("publish portable folder: {e}"))?;
+    guard.preserve();
+    Ok(destination.join(name))
 }
