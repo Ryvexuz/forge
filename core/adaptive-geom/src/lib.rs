@@ -9,6 +9,7 @@ pub mod mutable;
 pub mod optimize;
 pub mod quant;
 pub mod scene;
+pub mod scenery;
 pub mod voxel;
 
 pub use cluster::{
@@ -23,4 +24,5 @@ pub use quant::{
     merge_bounding_spheres, quantize_pos,
 };
 pub use scene::{DagInstance, DagMeshSlot, DagScene, InstancedCutSelection};
+pub use scenery::SceneryPropKind;
 pub use voxel::{VoxelBrickLod, VoxelGiGrid};

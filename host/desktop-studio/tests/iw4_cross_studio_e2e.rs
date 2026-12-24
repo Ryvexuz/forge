@@ -25,6 +25,8 @@
 //! `forge-model` and `broadsword-game` are taken from beside `broadsword-studio`
 //! in the target directory and built there first when missing.
 
+mod workspace_bin;
+
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::Write;
@@ -83,44 +85,6 @@ impl Drop for Scratch {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
     }
-}
-
-/// Path of workspace binary `bin` (from `package`) beside `broadsword-studio`,
-/// building it into the same target directory first if it is missing, as the
-/// other packaging suites do for `broadsword-game`.
-fn workspace_bin(package: &str, bin: &str) -> PathBuf {
-    let studio = Path::new(STUDIO_BIN);
-    let path = studio.with_file_name(format!("{bin}{}", std::env::consts::EXE_SUFFIX));
-    if path.is_file() {
-        return path;
-    }
-    let profile_dir = studio.parent().expect("binary directory");
-    let release = profile_dir.file_name().is_some_and(|n| n == "release");
-    let target_dir = profile_dir.parent().expect("target directory");
-    let workspace = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
-    let mut cmd = Command::new(cargo);
-    cmd.current_dir(&workspace)
-        .args([
-            "build",
-            "--locked",
-            "--offline",
-            "-p",
-            package,
-            "--bin",
-            bin,
-        ])
-        .env("CARGO_TARGET_DIR", target_dir);
-    if release {
-        cmd.arg("--release");
-    }
-    let out = cmd.output().expect("spawn cargo build");
-    assert!(
-        out.status.success() && path.is_file(),
-        "cargo build -p {package} --bin {bin} failed: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    path
 }
 
 fn ok(out: &Output, context: &str) -> String {
@@ -247,7 +211,7 @@ fn mcp_generate(config: &Path, out: &Path) -> JsonValue {
         r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"asset_gen","arguments":{"op":"generate_image","prompt":"weathered bronze plate","width":48,"height":40,"seed":21,"save_rel_path":"tex/mcp_panel.png"}}}"#
             .to_owned(),
     ];
-    let mut child = Command::new(workspace_bin("agent-model", "forge-model"))
+    let mut child = Command::new(workspace_bin::build("agent-model", "forge-model"))
         .args(["serve", "--mcp", "--asset-gen-config"])
         .arg(config)
         .args(["--grant", "read_only,scene_mutate", "--out"])
@@ -323,7 +287,7 @@ fn engineering_scene() -> PlayableLevel {
 
 #[test]
 fn asset_gen_material_math_media_cad_and_game_round_trip_through_real_binaries() {
-    workspace_bin("game-runtime", "broadsword-game");
+    workspace_bin::build("game-runtime", "broadsword-game");
     let dir = Scratch::new("cross-studio");
     let root = &dir.0;
     let config = dir.path("asset_gen.json");

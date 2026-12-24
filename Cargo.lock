@@ -1545,6 +1545,7 @@ dependencies = [
 name = "matrix-lang"
 version = "0.1.0"
 dependencies = [
+ "foundation",
  "numerics",
  "vector2d",
 ]

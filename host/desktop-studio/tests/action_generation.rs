@@ -1,20 +1,17 @@
 //! Final owner-thread checks for queued imports, FEM, movies, and game packages.
 mod scratch;
+mod workspace_bin;
 
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::sync::{OnceLock, mpsc};
+use std::sync::mpsc;
 use std::time::Duration;
 
 use asset_db::AssetKind;
 use desktop_studio::background_actions::{BackgroundAction, MAX_GLB_BYTES, MeshFormat};
 use desktop_studio::studio_shell::StudioId;
-use desktop_studio::{
-    DesktopStudioApp, GAME_EXE_PACKAGE_NAME, resolve_broadsword_game_exe,
-    verify_portable_game_package,
-};
+use desktop_studio::{DesktopStudioApp, GAME_EXE_PACKAGE_NAME, verify_portable_game_package};
 
 const TRI: &str = "v 0 0 0\nv 3 0 0\nv 0 3 0\nf 1 2 3\n";
 const TETRA: &str = "v 0 0 0\nv 1 0 0\nv 0 1 0\nv 0 0 1\nf 1 3 2\nf 1 2 4\nf 1 4 3\nf 2 3 4\n";
@@ -59,33 +56,7 @@ impl Drop for Scratch {
 
 // Use the real player on fresh targets too, as in the portable smoke suite.
 fn player() -> &'static Path {
-    static GAME: OnceLock<PathBuf> = OnceLock::new();
-    GAME.get_or_init(|| {
-        if let Ok(game) = resolve_broadsword_game_exe(None) {
-            return game;
-        }
-        let profile = Path::new(env!("CARGO_BIN_EXE_broadsword-studio"))
-            .parent()
-            .unwrap();
-        let mut build = Command::new(env!("CARGO"));
-        build
-            .current_dir(env!("CARGO_MANIFEST_DIR"))
-            .args([
-                "build",
-                "--offline",
-                "--locked",
-                "-p",
-                "game-runtime",
-                "--bin",
-                "broadsword-game",
-            ])
-            .env("CARGO_TARGET_DIR", profile.parent().unwrap());
-        if profile.ends_with("release") {
-            build.arg("--release");
-        }
-        assert!(build.status().unwrap().success());
-        profile.join(GAME_EXE_PACKAGE_NAME)
-    })
+    workspace_bin::build("game-runtime", "broadsword-game")
 }
 
 fn ready(app: &mut DesktopStudioApp, job: u64) {

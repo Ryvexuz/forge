@@ -7,6 +7,7 @@ publish = false
 description = "MATLAB-style matrix language, FFT & FIR DSP, stateful notebook REPL, and SVG plotting (Node 3.23)."
 
 [dependencies]
+foundation = { path = "../../../core/foundation" }
 numerics = { path = "../../../core/numerics" }
 vector2d = { path = "../../../platform/vector2d" }
 

@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use game_runtime::manifest::run_manifest_smoke_session;
+use game_runtime::manifest::{run_manifest_interactive, run_manifest_smoke_session};
 use game_runtime::play::{
     run_game_smoke_campaign, run_game_smoke_session_with_level, run_interactive_campaign,
     run_interactive_with_level_path,
@@ -24,6 +24,7 @@ fn main() -> ExitCode {
     let mut level_path: Option<PathBuf> = None;
     let mut manifest_path: Option<PathBuf> = None;
     let mut campaign = false;
+    let mut play = false;
     let mut corrupt_sim = false;
     let mut i = 0usize;
     while i < args.len() {
@@ -61,12 +62,15 @@ fn main() -> ExitCode {
             "--campaign" => {
                 campaign = true;
             }
+            "--play" => {
+                play = true;
+            }
             "--corrupt-sim" => {
                 corrupt_sim = true;
             }
             "--help" | "-h" => {
                 println!(
-                    "Usage: broadsword-game [--campaign] [--level <path.bslevel>] [--manifest <export_manifest.json>] [--smoke-frames <n>] [--corrupt-sim]\n  Default (no args): opens interactive 3-stage 1280x720 desktop campaign."
+                    "Usage: broadsword-game [--campaign] [--level <path.bslevel>] [--manifest <export_manifest.json> [--play]] [--smoke-frames <n>] [--corrupt-sim]\n  Default (no args): opens interactive 3-stage 1280x720 desktop campaign.\n  --manifest checks an exported game and steps it for a few frames. Add --play to open it in a window. --smoke-frames always runs the check."
                 );
                 return ExitCode::SUCCESS;
             }
@@ -78,7 +82,20 @@ fn main() -> ExitCode {
         i += 1;
     }
 
+    if play && manifest_path.is_none() {
+        eprintln!("broadsword_game: error: --play requires --manifest");
+        return ExitCode::from(1);
+    }
     if let Some(ref m_path) = manifest_path {
+        if play && smoke_frames.is_none() {
+            return match run_manifest_interactive(m_path) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(err) => {
+                    eprintln!("broadsword_game: cannot play {}: {err}", m_path.display());
+                    ExitCode::from(1)
+                }
+            };
+        }
         let frames = smoke_frames.unwrap_or(8);
         match run_manifest_smoke_session(m_path, frames) {
             Ok(rep) => {

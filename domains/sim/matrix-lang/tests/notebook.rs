@@ -100,7 +100,7 @@ fn cells_are_atomic_and_script_cost_is_bounded() {
 #[test]
 fn format_and_plot_errors_publish_no_partial_results() {
     for bad in [
-        "schema=matrix-notebook-v2\n%% m\na=1",
+        "schema=matrix-notebook-v3\n%% m\na=1",
         "%% missing\na=2",
         "schema=matrix-notebook-v1\n%% a\nx=1\n%% a\ny=2",
         "schema=matrix-notebook-v1\n%% a plot=1x\nx=1",

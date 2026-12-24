@@ -1,6 +1,7 @@
 //! Scenic geometry outside the playable heightfield. The inner loop shares
 //! the actual edge samples, including sculpt edits, and never changes physics.
 use super::{BiomeTheme, LevelBiome, SourceMesh, TERRAIN_GRID_N as N, WORLD_HALF, cross3, norm3};
+use adaptive_geom::SceneryPropKind;
 use foundation::rng::SplitMix64;
 
 const LOOP: usize = N * 4;
@@ -133,44 +134,131 @@ pub(super) fn surroundings(terrain: &SourceMesh, theme: &BiomeTheme) -> SourceMe
         *n = norm3(*n, [0., 1., 0.]);
     }
 
-    // Root each distant silhouette on a shelf edge. Keep the decorative
-    // trees and basalt outside the area the player can walk through.
+    // Root each distant silhouette on the foothill shelf (ring 2 at WORLD_HALF + 10 m
+    // keeps even broad redwood crowns strictly outside the playable boundary).
     for slot in 0..theme.canopy_trees {
         let i = ((slot as f64 + rng.next_f64_unit()) * LOOP as f64 / theme.canopy_trees as f64)
             as usize;
-        let anchor = mesh.positions[LOOP + i];
-        let scale = rng.range_f64(0.72, 1.45) as f32;
+        let shelf_ring = if theme.biome == LevelBiome::Forest {
+            2
+        } else {
+            1
+        };
+        let anchor_idx = shelf_ring * LOOP + i;
+        let anchor = mesh.positions[anchor_idx];
+        let scale = rng.range_f64(0.76, 1.38) as f32;
+        let yaw = rng.range_f64(0.0, f64::from(std::f32::consts::TAU)) as f32;
+
+        // Sample neighboring shelf vertices so the prop base sinks cleanly on slopes.
+        let prev_i = (i + LOOP - 1) % LOOP;
+        let next_i = (i + 1) % LOOP;
+        let local_min_y = anchor[1]
+            .min(mesh.positions[shelf_ring * LOOP + prev_i][1])
+            .min(mesh.positions[shelf_ring * LOOP + next_i][1])
+            .min(mesh.positions[(shelf_ring - 1) * LOOP + i][1]);
+
         // Bake a soft contact into the shelf around the exact root vertex.
         // This remains attached at any camera angle without a depth decal.
         for delta in -3_isize..=3 {
-            let j = LOOP + (i as isize + delta).rem_euclid(LOOP as isize) as usize;
+            let j = shelf_ring * LOOP + (i as isize + delta).rem_euclid(LOOP as isize) as usize;
             let [x, _, z] = mesh.positions[j];
             let d2 = (x - anchor[0]).powi(2) + (z - anchor[2]).powi(2);
             let occlusion = 0.82 * (-d2 / (3.5 * scale * scale)).exp();
             mesh.colors[j] = mesh.colors[j].map(|c| c * (1. - occlusion));
         }
-        let prop = SourceMesh::biome_prop(theme.prop_kind, rng.next_u64());
-        let base = mesh.positions.len() as u32;
-        for p in prop.positions {
-            mesh.positions.push([
-                anchor[0] + scale * p[0],
-                anchor[1] + scale * p[1] - 0.3,
-                anchor[2] + scale * p[2],
-            ]);
-        }
-        mesh.normals.extend(prop.normals);
-        mesh.colors.extend(
-            prop.colors
-                .into_iter()
-                .map(|c| std::array::from_fn(|k| c[k] * theme.canopy_tint[k])),
-        );
-        mesh.indices.extend(
-            prop.indices
-                .into_iter()
-                .map(|tri| tri.map(|idx| idx + base)),
+
+        let prop_kind = match theme.biome {
+            LevelBiome::Alpine => SceneryPropKind::AlpineConifer,
+            LevelBiome::Forest => {
+                if slot % 5 == 1 || slot % 5 == 3 {
+                    SceneryPropKind::RedwoodYoung
+                } else {
+                    SceneryPropKind::RedwoodTall
+                }
+            }
+            LevelBiome::Volcanic => SceneryPropKind::BasaltCluster,
+        };
+        let prop = SourceMesh::scenery_prop(prop_kind, rng.next_u64());
+        append_rim_prop(
+            &mut mesh,
+            &prop,
+            [anchor[0], local_min_y - 0.25, anchor[2]],
+            yaw,
+            scale,
+            theme,
         );
     }
+
+    // Add a handful of biome rim accents (boulders on Alpine shelf, basalt crags on Volcanic rim).
+    let accent_specs: Option<(SceneryPropKind, usize, f32, f32)> = match theme.biome {
+        LevelBiome::Alpine => Some((SceneryPropKind::AlpineBoulder, 10, 1.15, 2.0)),
+        LevelBiome::Forest => None,
+        LevelBiome::Volcanic => Some((SceneryPropKind::BasaltCluster, 6, 0.72, 1.25)),
+    };
+    if let Some((kind, count, s_lo, s_hi)) = accent_specs {
+        for slot in 0..count {
+            let i = ((slot as f64 + 0.5 + rng.next_f64_unit() * 0.4) * LOOP as f64 / count as f64)
+                as usize
+                % LOOP;
+            let anchor = mesh.positions[2 * LOOP + i];
+            let prev_i = (i + LOOP - 1) % LOOP;
+            let next_i = (i + 1) % LOOP;
+            let local_min_y = anchor[1]
+                .min(mesh.positions[2 * LOOP + prev_i][1])
+                .min(mesh.positions[2 * LOOP + next_i][1])
+                .min(mesh.positions[LOOP + i][1]);
+            let scale = rng.range_f64(f64::from(s_lo), f64::from(s_hi)) as f32;
+            let yaw = rng.range_f64(0.0, f64::from(std::f32::consts::TAU)) as f32;
+            let prop = SourceMesh::scenery_prop(kind, rng.next_u64());
+            append_rim_prop(
+                &mut mesh,
+                &prop,
+                [anchor[0], local_min_y - 0.30, anchor[2]],
+                yaw,
+                scale,
+                theme,
+            );
+        }
+    }
+
     mesh
+}
+
+fn append_rim_prop(
+    mesh: &mut SourceMesh,
+    prop: &SourceMesh,
+    anchor: [f32; 3],
+    yaw: f32,
+    scale: f32,
+    theme: &BiomeTheme,
+) {
+    let base = mesh.positions.len() as u32;
+    let (sy, cy) = yaw.sin_cos();
+    for p in &prop.positions {
+        let rx = (p[0] * cy - p[2] * sy) * scale;
+        let rz = (p[0] * sy + p[2] * cy) * scale;
+        mesh.positions
+            .push([anchor[0] + rx, anchor[1] + scale * p[1], anchor[2] + rz]);
+    }
+    for n in &prop.normals {
+        let rx = n[0] * cy - n[2] * sy;
+        let rz = n[0] * sy + n[2] * cy;
+        mesh.normals.push(norm3([rx, n[1], rz], [0.0, 1.0, 0.0]));
+    }
+    // Gently blend toward `theme.canopy_tint` without clipping snow or crushing volcanic detail.
+    let blend = match theme.biome {
+        LevelBiome::Alpine => 0.15,
+        LevelBiome::Forest => 0.35,
+        LevelBiome::Volcanic => 0.25,
+    };
+    mesh.colors.extend(prop.colors.iter().map(|c| {
+        std::array::from_fn(|k| {
+            let tinted = c[k] * theme.canopy_tint[k];
+            (c[k] * (1.0 - blend) + tinted * blend).clamp(0.0, 1.0)
+        })
+    }));
+    mesh.indices
+        .extend(prop.indices.iter().map(|tri| tri.map(|idx| idx + base)));
 }
 
 #[cfg(test)]

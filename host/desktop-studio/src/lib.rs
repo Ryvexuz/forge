@@ -145,8 +145,9 @@ pub use project_lifecycle::StudioDoc;
 
 pub use session::{
     GAME_EXE_PACKAGE_NAME, JsonValue, LAUNCHER_SCRIPT_NAME, LatencyCsvLogger, LatencyCsvReport,
-    ProceduralTextureGraph, STUDIO_EXE_NAME, StudioSessionData, analyze_latency_csv_path,
-    analyze_latency_csv_text, fnv1a64, json_escape, parse_json, verify_portable_game_package,
+    PACKAGED_SDL3, PACKAGED_SDL3_LICENSE, ProceduralTextureGraph, STUDIO_EXE_NAME,
+    StudioSessionData, analyze_latency_csv_path, analyze_latency_csv_text, fnv1a64, json_escape,
+    parse_json, verify_portable_game_package,
 };
 
 use std::path::{Path, PathBuf};
