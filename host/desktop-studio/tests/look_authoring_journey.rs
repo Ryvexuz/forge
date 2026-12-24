@@ -631,6 +631,180 @@ fn panel_pixel(app: &mut App) -> u32 {
     pixel(app, 12, -15)
 }
 
+fn check_light(app: &App, expected: &[[f32; 3]]) {
+    let found = &app.gi_grid.irradiance;
+    assert_eq!(found.len(), expected.len());
+    for (i, (value, reference)) in found.iter().zip(expected).enumerate() {
+        assert_eq!(value, reference, "irradiance at cell {i}");
+    }
+}
+
+#[test]
+fn cpu_sun_uses_the_same_environment_before_import_after_import_and_on_reload() {
+    let project = Project::new();
+    let path = project.file("panel.glb");
+    fs::write(&path, panel(PALETTE)).unwrap();
+    let mut reference = cpu();
+    let morning = reference.gi_grid.irradiance.clone();
+    reference.cycle_sun_angle();
+    let noon = reference.gi_grid.irradiance.clone();
+    assert!(morning != noon);
+    reference.load_glb_from_path(&path).unwrap();
+    check_light(&reference, &noon);
+    let red = panel_pixel(&mut reference);
+    drop(reference);
+
+    let mut app = cpu();
+    app.load_glb_from_path(&path).unwrap();
+    check_light(&app, &morning);
+    let earlier = panel_pixel(&mut app);
+    assert_ne!(red, earlier);
+    app.cycle_sun_angle();
+    check_light(&app, &noon);
+    assert_eq!(panel_pixel(&mut app), red);
+    app.save_project_as(&project.session()).unwrap();
+    drop(app);
+    fs::remove_file(path).unwrap();
+
+    let mut cold = cpu();
+    cold.open_project(&project.session()).unwrap();
+    check_panel(&cold);
+    assert_eq!(cold.sun_angle_idx, 1);
+    check_light(&cold, &noon);
+    assert_eq!(panel_pixel(&mut cold), red);
+    for _ in 0..3 {
+        cold.cycle_sun_angle();
+    }
+    assert_eq!(cold.sun_angle_idx, 0);
+    check_light(&cold, &morning);
+    assert_eq!(panel_pixel(&mut cold), earlier);
+}
+
+#[test]
+fn cpu_biome_changes_keep_the_same_mesh_environment_across_reload_and_reversal() {
+    use desktop_studio::sculpt::{
+        TERRAIN_HEIGHT_SCALE, TERRAIN_NX, TERRAIN_NZ, TERRAIN_WORLD_SIZE,
+    };
+
+    let project = Project::new();
+    let path = project.file("panel.glb");
+    fs::write(&path, panel(PALETTE)).unwrap();
+    let mut app = cpu();
+    app.load_glb_from_path(&path).unwrap();
+    fs::remove_file(path).unwrap();
+    let generated = SourceMesh::terrain_grid(
+        TERRAIN_NX,
+        TERRAIN_NZ,
+        TERRAIN_WORLD_SIZE,
+        TERRAIN_HEIGHT_SCALE,
+    );
+    assert!(app.mutable_grid.mesh.colors == generated.colors);
+    let alpine = app.gi_grid.irradiance.clone();
+    let morning = panel_pixel(&mut app);
+    app.cycle_biome();
+    let forest = app.gi_grid.irradiance.clone();
+    assert!(forest != alpine);
+    let shaded = panel_pixel(&mut app);
+    assert_ne!(shaded, morning);
+    app.save_project_as(&project.session()).unwrap();
+    let mut cold = cpu();
+    cold.open_project(&project.session()).unwrap();
+    check_panel(&cold);
+    assert_eq!(report(&mut cold, "query biome"), "forest");
+    check_light(&cold, &forest);
+    assert_eq!(panel_pixel(&mut cold), shaded);
+
+    // Change to volcanic at noon in opposite orders, then return to Alpine.
+    app.cycle_sun_angle();
+    app.cycle_biome();
+    cold.cycle_biome();
+    cold.cycle_sun_angle();
+    assert_eq!(report(&mut cold, "query biome"), "volcanic");
+    check_light(&cold, &app.gi_grid.irradiance);
+    assert_eq!(panel_pixel(&mut cold), panel_pixel(&mut app));
+    cold.cycle_biome();
+    for _ in 0..3 {
+        cold.cycle_sun_angle();
+    }
+    assert_eq!(report(&mut cold, "query biome"), "alpine");
+    assert!(cold.mutable_grid.mesh.colors == generated.colors);
+    check_light(&cold, &alpine);
+    assert_eq!(panel_pixel(&mut cold), morning);
+}
+
+#[test]
+fn cpu_level_uses_its_saved_biome_and_the_selected_sun_from_the_first_frame() {
+    use live_link::level::{LevelBiome, PlayableLevel, TerrainHeightfield};
+
+    let mut level = PlayableLevel::new("flat");
+    level.biome = LevelBiome::Forest;
+    level.terrain_height_scale = 18.;
+    level.heightfield = Some(TerrainHeightfield {
+        ncols: 2,
+        nrows: 2,
+        heights: vec![3.; 4],
+    });
+    let mut app = cpu();
+    app.cycle_sun_angle();
+    app.apply_playable_level(&level).unwrap();
+    assert_eq!(app.active_biome, LevelBiome::Forest);
+    assert_eq!(app.sun_angle_idx, 1);
+    let forest = app.gi_grid.irradiance.clone();
+    assert_eq!(app.mutable_grid.mesh.colors[0], [0.12, 0.34, 0.14]);
+    assert_eq!(app.cycle_biome(), LevelBiome::Volcanic);
+    assert_eq!(app.mutable_grid.mesh.colors[0], [0.14, 0.13, 0.15]);
+    assert_eq!(app.cycle_biome(), LevelBiome::Alpine);
+    let elevation = 3.0 / 18.0;
+    assert_eq!(
+        app.mutable_grid.mesh.colors[0],
+        [0.16 + 0.14 * elevation, 0.38 + 0.12 * elevation, 0.14]
+    );
+    assert_eq!(app.cycle_biome(), LevelBiome::Forest);
+    check_light(&app, &forest);
+    for _ in 0..4 {
+        app.cycle_sun_angle();
+    }
+    check_light(&app, &forest);
+}
+
+#[test]
+fn gpu_biome_edit_relights_the_displayed_mesh_and_matches_a_cold_upload() {
+    fn rendered(app: &mut App) -> u32 {
+        assert!(app.gpu_vis.is_some() && app.use_gpu_visbuffer && app.use_gpu_two_pass);
+        app.last_gpu_cut_stats = None;
+        let value = panel_pixel(app);
+        assert!(app.last_gpu_cut_stats.is_some());
+        assert!(((value >> 16) & 255) > (value & 255), "{value:#x}");
+        value
+    }
+
+    let project = Project::new();
+    let path = project.file("panel.glb");
+    fs::write(&path, panel(PALETTE)).unwrap();
+    let mut app = App::new();
+    app.select_studio(StudioId::Dcc);
+    app.paused = true;
+    app.hero_anim_playing = false;
+    app.load_glb_from_path(&path).unwrap();
+    fs::remove_file(path).unwrap();
+    let first = rendered(&mut app);
+    app.cycle_biome();
+    let shaded = rendered(&mut app);
+    assert_ne!(first, shaded);
+    app.save_project_as(&project.session()).unwrap();
+    drop(app);
+
+    let mut cold = App::new();
+    cold.paused = true;
+    cold.hero_anim_playing = false;
+    cold.open_project(&project.session()).unwrap();
+    check_panel(&cold);
+    assert_eq!(rendered(&mut cold), shaded);
+    cold.cycle_biome();
+    cold.cycle_biome();
+    assert_eq!(rendered(&mut cold), first);
+}
+
 #[test]
 fn cpu_primary_stays_local_and_editable_source_bytes_survive_a_cold_open_and_failed_replacement() {
     let project = Project::new();
@@ -681,10 +855,7 @@ fn cpu_primary_stays_local_and_editable_source_bytes_survive_a_cold_open_and_fai
     assert_eq!(cold.dag().clusters[0].normals_oct, cluster.normals_oct);
     assert_eq!(cold.last_cut.hw_clusters, cut.hw_clusters);
     assert_eq!(cold.last_cut.sw_clusters, cut.sw_clusters);
-    assert_eq!(cold.gi_grid.irradiance.len(), light.len());
-    for (i, pair) in cold.gi_grid.irradiance.iter().zip(light).enumerate() {
-        assert_eq!(*pair.0, pair.1, "irradiance at cell {i}");
-    }
+    check_light(&cold, &light);
     assert_eq!(reopened, red, "first cold frame after reload");
     assert_eq!(panel_pixel(&mut cold), red);
     let big = project.file("oversized.glb");

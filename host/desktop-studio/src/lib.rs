@@ -474,7 +474,7 @@ impl DesktopStudioApp {
         let sculpt_positions = mutable_grid.mesh.positions.clone();
         let sculpt_normals = mutable_grid.mesh.normals.clone();
 
-        let gi_grid = build_terrain_gi_grid(&mutable_grid.dag);
+        let gi_grid = build_terrain_gi_grid(&mutable_grid.dag, &SUN_PRESETS[0]);
 
         let (mut gpu_vis, gpu_startup_failure) = if use_gpu {
             match gpu::shared_context().and_then(GpuVisBufferRenderer::with_context) {
