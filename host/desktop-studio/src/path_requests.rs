@@ -945,9 +945,19 @@ fn create_parent_folder(path: &Path) -> Result<(), String> {
 /// An unused hidden name beside `path`, so publishing stays on one filesystem.
 fn staging_path(path: &Path) -> PathBuf {
     static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+    let target = path.file_name().map(|leaf| leaf.to_string_lossy());
     loop {
         let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let staged = path.with_file_name(format!(".tmp.forge_path.{}.{seq}", std::process::id()));
+        let name = format!(".tmp.forge_path.{}.{seq}", std::process::id());
+        // The chosen output may itself be an unused temporary-looking name.
+        // Keep it out of the staging cleanup path, including Windows aliases.
+        if target.as_deref().is_some_and(|leaf| {
+            leaf.trim_end_matches([' ', '.'])
+                .eq_ignore_ascii_case(&name)
+        }) {
+            continue;
+        }
+        let staged = path.with_file_name(name);
         if !target_exists(&staged) {
             return staged;
         }

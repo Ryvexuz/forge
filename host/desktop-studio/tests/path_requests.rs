@@ -786,6 +786,47 @@ fn export_image_png_path_request_syncs_active_image_doc_edits() {
 }
 
 #[test]
+fn a_user_chosen_temporary_name_is_never_its_own_staging_file() {
+    const CHILD: &str = "FORGE_TEST_STAGING_DESTINATION";
+    let Some(root) = std::env::var_os(CHILD) else {
+        // Use a fresh process so other tests cannot advance the staging counter.
+        let tmp = TempTestDir::new("staging_destination");
+        let result = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "a_user_chosen_temporary_name_is_never_its_own_staging_file",
+            ])
+            .env(CHILD, tmp.path())
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&result.stdout),
+            String::from_utf8_lossy(&result.stderr)
+        );
+        assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 2);
+        return;
+    };
+    let root = PathBuf::from(root);
+    let pid = std::process::id();
+    let path = root.join(format!(".tmp.forge_path.{pid}.0"));
+    write_bytes_atomic(&path, b"mine", false, false).unwrap();
+    assert_eq!(fs::read(&path).unwrap(), b"mine");
+
+    // Also use a distinct staging name on case-insensitive filesystems.
+    let alias = root.join(format!(".TMP.FORGE_PATH.{pid}.2"));
+    write_new_bytes_with_link(&alias, b"other", false, |stage, target| {
+        assert!(!stage.as_os_str().eq_ignore_ascii_case(target.as_os_str()));
+        fs::hard_link(stage, target)
+    })
+    .unwrap();
+    assert_eq!(fs::read(&alias).unwrap(), b"other");
+    assert!(write_bytes_atomic(&path, b"replacement", false, false).is_err());
+    assert_eq!(fs::read(path).unwrap(), b"mine");
+}
+
+#[test]
 fn write_bytes_atomic_no_overwrite_refuses_concurrent_existing_file() {
     let tmp = TempTestDir::new("atomic_no_overwrite");
 
