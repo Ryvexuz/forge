@@ -1,0 +1,58 @@
+@group(0) @binding(0) var<uniform> g: Globals;
+@group(0) @binding(1) var scene: texture_2d<f32>;
+@group(0) @binding(2) var bloom: texture_2d<f32>;
+@group(0) @binding(3) var overlay: texture_2d<f32>;
+@group(0) @binding(4) var linear_clamp: sampler;
+
+// Khronos PBR Neutral, as in domains/render/render/shaders/pbr.wgsl. Base colours survive it.
+fn neutral(light: vec3<f32>) -> vec3<f32> {
+    let start = 0.8 - 0.04;
+    let x = min(light.r, min(light.g, light.b));
+    let offset = select(0.04, x - 6.25 * x * x, x < 0.08);
+    let color = light - offset;
+    let peak = max(color.r, max(color.g, color.b));
+    if (peak < start) {
+        return color;
+    }
+    let d = 1.0 - start;
+    let rolled = 1.0 - d * d / (peak + d - start);
+    let white = 1.0 - 1.0 / (0.15 * (peak - rolled) + 1.0);
+    return mix(color * (rolled / peak), vec3<f32>(rolled), white);
+}
+
+fn encode(c: vec3<f32>) -> vec3<f32> {
+    let high = 1.055 * pow(max(c, vec3<f32>(0.0031308)), vec3<f32>(1.0 / 2.4)) - 0.055;
+    return select(high, c * 12.92, c <= vec3<f32>(0.0031308));
+}
+
+fn decode(c: vec3<f32>) -> vec3<f32> {
+    let high = pow((max(c, vec3<f32>(0.0)) + 0.055) / 1.055, vec3<f32>(2.4));
+    return select(high, c / 12.92, c <= vec3<f32>(0.04045));
+}
+
+@fragment
+fn fs_present(in: Quad) -> @location(0) vec4<f32> {
+    let at = vec2<i32>(in.clip.xy);
+    var color = textureLoad(scene, at, 0).rgb;
+    color = color + textureSampleLevel(bloom, linear_clamp, in.uv, 0.0).rgb * g.post.y;
+    let off = in.uv - 0.5;
+    color = color * g.post.x * (1.0 - g.finish.x * dot(off, off));
+
+    let grey = dot(color, vec3<f32>(0.2126, 0.7152, 0.0722));
+    color = max(mix(vec3<f32>(grey), color, g.post.z), vec3<f32>(0.0));
+    if (g.post.w != 1.0) {
+        color = 0.18 * pow(max(color / 0.18, vec3<f32>(1e-6)), vec3<f32>(g.post.w));
+    }
+    var shown = encode(neutral(color));
+
+    // One level of ordered noise hides banding in smooth skies.
+    let noise = fract(52.9829189 * fract(dot(floor(in.clip.xy), vec2<f32>(0.06711056, 0.00583715))));
+    shown = clamp(shown + (noise - 0.5) / 255.0, vec3<f32>(0.0), vec3<f32>(1.0));
+
+    let over = textureLoad(overlay, at, 0);
+    shown = over.rgb + shown * (1.0 - over.a);
+    if (g.finish.z > 0.5) {
+        shown = decode(shown);
+    }
+    return vec4<f32>(shown, 1.0);
+}
