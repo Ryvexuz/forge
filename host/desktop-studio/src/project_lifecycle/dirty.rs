@@ -334,6 +334,59 @@ impl DesktopStudioApp {
         !self.unsaved_documents().is_empty()
     }
 
+    /// A model or recovered draft can arrive without a material. Do not
+    /// discard a stroke or a live canvas that has never been saved.
+    pub(crate) fn check_artwork_removal(&self) -> Result<(), String> {
+        let paint = &self.workspace.interactive.paint;
+        let message = "Save your artwork before replacing it";
+        if paint.has_pending_commit() {
+            return Err(message.into());
+        }
+        if self
+            .workspace
+            .context
+            .doc
+            .db
+            .get_by_uri(crate::session::SOURCE)
+            .is_none()
+        {
+            if self.proc_graph.authored
+                || paint.stroke_count != 0
+                || paint.pixels
+                    != crate::studio_shell::interactive::TexturePaintCanvas::default().pixels
+            {
+                return Err(message.into());
+            }
+            return Ok(());
+        }
+        let data = self
+            .capture_material_settings()
+            .map_err(|e| format!("{message}. {e}"))?;
+        let current = Some(material_digest(&data));
+        if self.project.material.get() == current {
+            return Ok(());
+        }
+        Err(message.into())
+    }
+
+    /// A settings-only import keeps the active canvas. It cannot establish a
+    /// new save point for artwork absent from the imported file.
+    pub(crate) fn mark_loaded_project_saved(&self, data: &StudioSessionData) {
+        let retained = data.is_settings_only()
+            && self
+                .workspace
+                .context
+                .doc
+                .db
+                .get_by_uri(crate::session::SOURCE)
+                .is_some();
+        let baseline = self.project.material.get();
+        self.mark_project_saved();
+        if retained {
+            self.project.material.set(baseline);
+        }
+    }
+
     /// Record the current state as the saved project baseline.
     pub(crate) fn mark_project_saved(&self) {
         if let Ok(data) = self.capture_material_project() {

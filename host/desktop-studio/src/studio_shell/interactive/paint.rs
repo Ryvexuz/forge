@@ -84,6 +84,7 @@ impl Default for TexturePaintCanvas {
             stroke_count: 0,
             palette_idx: 0,
             generation: 0,
+            preview_observer: None,
             preview: None,
             layer: None,
             dcc_mesh_descriptor: None,
@@ -430,6 +431,10 @@ impl TexturePaintCanvas {
         self.preview.as_ref()?.error.as_deref()
     }
 
+    pub(crate) fn preview_source(&self) -> Option<AssetId> {
+        self.preview.as_ref().and_then(|preview| preview.source)
+    }
+
     /// Only an explicit preset activation may accept a recreated source ID.
     pub(crate) fn rebind_generation(
         &mut self,
@@ -449,8 +454,9 @@ impl TexturePaintCanvas {
 
     pub(crate) fn bind_dcc_preview(&mut self, db: &mut AssetDb) -> Result<(), String> {
         let first = self.preview.is_none();
-        self.preview.get_or_insert_with(|| DccPreview {
-            observer: db.subscribe("DCC hero albedo", None),
+        self.preview_observer
+            .get_or_insert_with(|| db.subscribe("DCC hero albedo", None));
+        self.preview.get_or_insert(DccPreview {
             source: None,
             error: None,
             pending_upload: false,
@@ -465,6 +471,7 @@ impl TexturePaintCanvas {
 
     pub(crate) fn resume_preview(&mut self, old: &mut Self, generation: u64, db: &mut AssetDb) {
         self.generation = generation;
+        self.preview_observer = old.preview_observer.take();
         self.preview = old.preview.take();
         self.dcc_mesh_descriptor = old.dcc_mesh_descriptor.clone();
         if self.preview.is_some() {
@@ -472,12 +479,31 @@ impl TexturePaintCanvas {
         }
     }
 
+    pub(crate) fn reset_project_artwork(&mut self, generation: u64, db: &mut AssetDb) {
+        let preview_observer = self.preview_observer.take();
+        if let Some(observer) = preview_observer {
+            db.drain_events(observer);
+        }
+        *self = Self {
+            generation,
+            preview_observer,
+            ..Self::default()
+        };
+    }
+
     /// Also drain on frame submission to catch edits from other document producers.
     pub fn sync_dcc_preview(&mut self, db: &mut AssetDb) -> Result<bool, String> {
-        let Some(preview) = &self.preview else { return Ok(false) };
-        if !db.drain_events(preview.observer).iter().any(|event|
-            matches!(event.uri.as_str(), SOURCE | MESH | PREVIEW)
-        ) {
+        let Some(observer) = self.preview_observer else {
+            return Ok(false);
+        };
+        let events = db.drain_events(observer);
+        let Some(preview) = &self.preview else {
+            return Ok(false);
+        };
+        if !events
+            .iter()
+            .any(|event| matches!(event.uri.as_str(), SOURCE | MESH | PREVIEW))
+        {
             return match &preview.error {
                 Some(e) => Err(e.clone()),
                 None => Ok(false),
@@ -522,7 +548,9 @@ impl TexturePaintCanvas {
         })();
         // Publication is synchronous with exclusive access. Consume our own
         // notification without discarding any future source edit.
-        db.drain_events(preview.observer);
+        if let Some(observer) = self.preview_observer {
+            db.drain_events(observer);
+        }
         preview.error = result.as_ref().err().cloned();
         result
     }

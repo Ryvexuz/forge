@@ -11,6 +11,7 @@ use crate::daw_io::RecordState;
 use crate::document_undo::DocumentKind;
 use crate::geo_real_import::{LAST_IMPORTED_TERRAIN_GRID_URI, LAST_IMPORTED_TERRAIN_URI};
 use crate::session::{ProceduralTextureGraph, StudioSessionData};
+use crate::studio_shell::interactive::PREVIEW;
 use crate::viewport::STUDIO_ORDER;
 use crate::{
     DesktopStudioApp, VisBufferSceneSource, asset_gen, material_graph, material_graph_session,
@@ -183,6 +184,71 @@ impl DesktopStudioApp {
             }
         }
     }
+
+    /// Removing an AssetDb entry also deletes edges to it. Only the live DCC
+    /// preview is disposable. Retained assets must not lose an input.
+    fn prepare_artwork_removal(&self) -> Result<bool, String> {
+        self.check_artwork_removal()?;
+        let db = &self.workspace.context.doc.db;
+        let Some(source) = db.get_by_uri(session::SOURCE) else {
+            return Ok(false);
+        };
+        let preview = db.get_by_uri(PREVIEW).filter(|record| {
+            self.workspace.interactive.paint.preview_source() == Some(source.id)
+                && record.kind == asset_db::AssetKind::Texture
+                && record.payload == source.payload
+                && record.metadata.get("source_uri").map(String::as_str) == Some(session::SOURCE)
+                && record
+                    .metadata
+                    .get("source_id")
+                    .and_then(|s| s.parse::<u64>().ok())
+                    == Some(source.id.0)
+                && db.dependencies(record.id).contains(&source.id)
+        });
+        for id in db.transitive_dependents(source.id) {
+            if preview.is_none_or(|p| p.id != id) {
+                let asset = db
+                    .get(id)
+                    .map_or("another asset", |record| record.uri.as_str());
+                return Err(format!("Cannot replace artwork still used by {asset}"));
+            }
+        }
+        for record in std::iter::once(source).chain(preview) {
+            if db.provenance(record.id).is_some() {
+                return Err(format!(
+                    "Cannot discard stored provenance for {}",
+                    record.uri
+                ));
+            }
+        }
+        Ok(preview.is_some())
+    }
+
+    fn clear_project_artwork(&mut self, generation: u64, remove_preview: bool) {
+        let context = &mut self.workspace.context;
+        for uri in remove_preview
+            .then_some(PREVIEW)
+            .into_iter()
+            .chain([session::SOURCE])
+        {
+            let _ = context.doc.db.remove_by_uri(uri);
+            if context.selected_uri.as_deref() == Some(uri) {
+                context.selected_uri = None;
+            }
+            if self
+                .last_outcome
+                .as_ref()
+                .is_some_and(|outcome| outcome.artifact_uri == uri)
+            {
+                self.last_outcome = None;
+            }
+        }
+        self.workspace
+            .interactive
+            .paint
+            .reset_project_artwork(generation, &mut context.doc.db);
+        self.install_material_generation(generation);
+    }
 }
 
 impl ImportedMeshInfo {
@@ -338,12 +404,16 @@ impl DesktopStudioApp {
             policy.check_folder(library_dir)?;
         }
         let restored_material = data.restored_material(library_dir)?;
-        let linked_baseline = self.prepare_graph_baseline(
-            restored_material.as_ref().map(|m| &m.graph),
-            draft.as_ref(),
-            library_dir,
-        )?;
-        let next_generation = if restored_material.is_some() {
+        let clear_artwork = restored_material.is_none() && !data.is_settings_only();
+        let remove_preview = clear_artwork && self.prepare_artwork_removal()?;
+        let had_source = self
+            .workspace
+            .context
+            .doc
+            .db
+            .get_by_uri(session::SOURCE)
+            .is_some();
+        let next_generation = if restored_material.is_some() || (clear_artwork && had_source) {
             Some(
                 self.material_generation
                     .checked_add(1)
@@ -352,16 +422,8 @@ impl DesktopStudioApp {
         } else {
             None
         };
-        let fallback_graph = if restored_material.is_none()
-            && self
-                .workspace
-                .context
-                .doc
-                .db
-                .get_by_uri(session::SOURCE)
-                .is_none()
-        {
-            // A settings-only import has no artwork to replace an active graph or canvas.
+        let fallback_graph = if restored_material.is_none() && (clear_artwork || !had_source) {
+            // Only a legacy settings import keeps a pre-existing live material.
             let mut graph = ProceduralTextureGraph::new();
             graph.set_blend_factor(data.nodegraph_blend)?;
             graph.set_solid_luma(data.nodegraph_solid)?;
@@ -369,6 +431,16 @@ impl DesktopStudioApp {
         } else {
             None
         };
+        // Resolve only the incoming graph. A model-only project need not
+        // contain the outgoing project's linked material groups.
+        let linked_baseline = self.prepare_graph_baseline(
+            restored_material
+                .as_ref()
+                .map(|m| &m.graph)
+                .or(fallback_graph.as_ref()),
+            draft.as_ref(),
+            library_dir,
+        )?;
         if let Some(material) = &restored_material {
             self.workspace
                 .context
@@ -395,6 +467,12 @@ impl DesktopStudioApp {
             }
         } else if let Some(graph) = fallback_graph {
             self.proc_graph = graph;
+            if clear_artwork {
+                self.clear_project_artwork(
+                    next_generation.unwrap_or(self.material_generation),
+                    remove_preview,
+                );
+            }
         }
         if let Some(studio) = STUDIO_ORDER.get(data.active_studio_idx).copied() {
             self.select_studio(studio);
@@ -425,7 +503,7 @@ impl DesktopStudioApp {
             .media
             .scrub_to(data.media_playhead_sec);
         self.sync_timeline_playhead_from_media();
-        if self.model_visible {
+        if self.model_visible || (clear_artwork && self.hero_mesh_active) {
             self.restore_terrain_to_visbuffer();
         }
         self.clear_imported_mesh();
@@ -568,7 +646,7 @@ impl DesktopStudioApp {
                 .to_string(),
         );
         self.set_project_target(path);
-        self.mark_project_saved();
+        self.mark_loaded_project_saved(&data);
         Ok(data)
     }
 }
