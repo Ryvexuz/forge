@@ -265,6 +265,11 @@ fn entity_round_trip_preserves_identity_kind_transform_and_hierarchy() {
     let loaded_level =
         PlayableLevel::load_from_path(&report.level_path).expect("reload level.bslevel");
     assert_eq!(loaded_level.biome, level.biome);
+    assert_eq!(loaded_level.terrain_world_size, level.terrain_world_size);
+    assert_eq!(
+        loaded_level.terrain_height_scale,
+        level.terrain_height_scale
+    );
     assert_eq!(loaded_level.heightfield, level.heightfield);
     assert_eq!(loaded_level.sculpt_stamps, level.sculpt_stamps);
     assert_eq!(loaded_level.entities.len(), level.entities.len());
