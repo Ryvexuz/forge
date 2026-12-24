@@ -156,30 +156,64 @@ fn bounds(
 ) -> Option<[usize; 4]> {
     let mut lo = [w as f32, h as f32];
     let mut hi = [0f32, 0f32];
-    let mut behind = 0;
-    for dx in [-reach, reach] {
-        for dz in [-reach, reach] {
-            for dy in [-relief, relief] {
-                let c = cam.to_cam([center[0] + dx, center[1] + dy, center[2] + dz]);
-                if c[2] <= 0. {
-                    behind += 1;
-                    continue;
-                }
-                let (x, y, _) = cam.project_cam(c);
-                lo = [lo[0].min(x), lo[1].min(y)];
-                hi = [hi[0].max(x), hi[1].max(y)];
+    let mut include = |p| {
+        let (x, y, _) = cam.project_cam(p);
+        lo = [lo[0].min(x), lo[1].min(y)];
+        hi = [hi[0].max(x), hi[1].max(y)];
+    };
+    // Clip all twelve edges at the same near plane as the receiver mesh.
+    // A caster beside the eye can otherwise trigger a full-screen pass.
+    let corners: [_; 8] = std::array::from_fn(|i| {
+        let p = std::array::from_fn(|k| {
+            let r = if k == 1 { relief } else { reach };
+            center[k] + if i & (1 << k) == 0 { -r } else { r }
+        });
+        cam.to_cam(p)
+    });
+    for (i, &p) in corners.iter().enumerate() {
+        if p[2] < super::Z_NEAR {
+            continue;
+        }
+        include(p);
+        for bit in [1, 2, 4] {
+            let q = corners[i ^ bit];
+            if q[2] < super::Z_NEAR {
+                let t = (super::Z_NEAR - p[2]) / (q[2] - p[2]);
+                include([
+                    p[0] + (q[0] - p[0]) * t,
+                    p[1] + (q[1] - p[1]) * t,
+                    super::Z_NEAR,
+                ]);
             }
         }
     }
-    match behind {
-        8 => None,
-        0 if hi[0] <= lo[0] || hi[1] <= lo[1] => None,
-        0 => Some([
+    (hi[0] > lo[0] && hi[1] > lo[1]).then(|| {
+        [
             lo[0] as usize,
             lo[1] as usize,
             (hi[0].ceil() as usize).min(w),
             (hi[1].ceil() as usize).min(h),
-        ]),
-        _ => Some([0, 0, w, h]),
+        ]
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn crossing_the_eye_plane_does_not_force_a_full_screen_pass() {
+        let cam = CamBasis {
+            eye: [0.; 3],
+            forward: [0., 0., 1.],
+            right: [1., 0., 0.],
+            up: [0., 1., 0.],
+            cx: 100.,
+            cy: 100.,
+            proj_scale: 100.,
+        };
+        assert_eq!(bounds(&cam, 200, 200, [5., 0., 0.], 1., 1.), None);
+        assert_eq!(bounds(&cam, 200, 200, [0., 0., -1.], 1., 1.), None);
+        let [left, top, right, bottom] = bounds(&cam, 200, 200, [1.25, 0., 0.], 1., 1.).unwrap();
+        assert_eq!([left, top, right, bottom], [125, 0, 200, 200]);
     }
 }

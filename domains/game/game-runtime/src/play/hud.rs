@@ -100,7 +100,12 @@ impl<'a> Canvas<'a> {
         for py in y0..y1 {
             let row = (py * self.w) as usize * 4;
             let span = row + x0 as usize * 4..row + x1 as usize * 4;
-            for px in self.buf[span].as_chunks_mut::<4>().0 {
+            let pixels = self.buf[span].as_chunks_mut::<4>().0;
+            if alpha == 255 {
+                pixels.fill([col[2], col[1], col[0], 255]);
+                continue;
+            }
+            for px in pixels {
                 for (dst, src) in px.iter_mut().zip([col[2], col[1], col[0]]) {
                     *dst = ((u16::from(src) * a + u16::from(*dst) * (255 - a)) / 255) as u8;
                 }
