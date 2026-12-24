@@ -994,6 +994,53 @@ impl DesktopStudioApp {
             .unwrap_or_else(active_library_dir)
     }
 
+    fn project_material_graphs(&self) -> impl Iterator<Item = &GraphDocument> {
+        self.proc_graph
+            .authored
+            .then_some(&self.proc_graph.document)
+            .into_iter()
+            .chain(self.graph_draft.as_ref())
+    }
+
+    pub(crate) fn needs_material_library(&self) -> bool {
+        self.project_material_graphs().any(|doc| {
+            doc.graph()
+                .nodes()
+                .any(|(_, node)| node.type_name.starts_with(ASSET_PREFIX))
+        })
+    }
+
+    /// Destination parsing alone cannot identify a changed draft dependency or
+    /// a different graph that happens to produce the same material pixels.
+    /// Reuse the bounded recursive traversal, including nested group references.
+    pub(crate) fn check_material_library_at(&self, destination: &Path) -> Result<(), String> {
+        let current = self.material_library_dir();
+        if current == destination {
+            return Ok(());
+        }
+        let source = LibraryAssetSource { dir: &current };
+        let target = LibraryAssetSource { dir: destination };
+        let mut groups = BTreeMap::new();
+        let mut visiting = BTreeSet::new();
+        for doc in self.project_material_graphs() {
+            preflight_graph_with_memo(doc.graph(), &source, &mut visiting, &mut groups)?;
+        }
+        for path in groups.keys() {
+            let read = |library: &LibraryAssetSource<'_>| {
+                library
+                    .read(path)
+                    .map_err(|e| format!("linked group {}: {e}", library.dir.join(path).display()))
+            };
+            if read(&source)? != read(&target)? {
+                return Err(format!(
+                    "Linked group {path} differs in {}. Choose a folder with the same library.",
+                    destination.display()
+                ));
+            }
+        }
+        Ok(())
+    }
+
     fn sync_library_dir(&self) -> PathBuf {
         let dir = self.material_library_dir();
         set_active_library_dir(Some(dir.clone()));

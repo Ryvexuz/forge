@@ -988,37 +988,67 @@ pub fn write_new_bytes_with_link(
     create_missing_parents: bool,
     link: impl FnOnce(&Path, &Path) -> io::Result<()>,
 ) -> Result<(), String> {
-    check_parent_folder(path, create_missing_parents)?;
-    check_writable_target(path)?;
-    create_parent_folder(path)?;
-    let staged = staging_path(path);
-    let result = write_staged_bytes(&staged, bytes)
-        .map_err(|e| format!("Failed to write {}: {e}", path.display()))
-        .and_then(|()| publish_new_file(&staged, path, link));
-    finish_staging(&staged, result)
+    write_file_with_link(
+        path,
+        create_missing_parents,
+        false,
+        |staged| {
+            write_staged_bytes(staged, bytes)
+                .map_err(|e| format!("Failed to write {}: {e}", path.display()))
+        },
+        link,
+    )
 }
 
-/// Lets `build` write a staging file beside `path`, then publishes it.
+/// Build a complete file beside the destination, then publish it. A builder
+/// that fails owns its partial output. The staging name may already have been
+/// taken by another writer, in which case there is nothing of ours to unlink.
 pub(crate) fn write_file_staged<T>(
     path: &Path,
     create_missing_parents: bool,
     allow_overwrite: bool,
     build: impl FnOnce(&Path) -> Result<T, String>,
 ) -> Result<T, String> {
+    write_file_with_link(
+        path,
+        create_missing_parents,
+        allow_overwrite,
+        build,
+        |a, b| fs::hard_link(a, b),
+    )
+}
+
+fn write_file_with_link<T>(
+    path: &Path,
+    create_missing_parents: bool,
+    allow_overwrite: bool,
+    build: impl FnOnce(&Path) -> Result<T, String>,
+    link: impl FnOnce(&Path, &Path) -> io::Result<()>,
+) -> Result<T, String> {
     check_parent_folder(path, create_missing_parents)?;
     check_writable_target(path)?;
     create_parent_folder(path)?;
     let staged = staging_path(path);
-    let result = build(&staged).and_then(|value| {
-        if allow_overwrite {
-            fs::rename(&staged, path)
-                .map_err(|e| format!("Failed to write {}: {e}", path.display()))?;
-        } else {
-            publish_new_file(&staged, path, |from, to| fs::hard_link(from, to))?;
+    let value = build(&staged)?;
+    let owner = staged
+        .symlink_metadata()
+        .map_err(|e| format!("Inspect staged file {}: {e}", staged.display()))?;
+    if !owner.is_file() {
+        return Err(format!(
+            "Staged output is not a regular file: {}",
+            staged.display()
+        ));
+    }
+    let result = if allow_overwrite {
+        match fs::rename(&staged, path) {
+            Ok(()) => return Ok(value), // The staging name is free for others.
+            Err(e) => Err(format!("Failed to write {}: {e}", path.display())),
         }
-        Ok(value)
-    });
-    finish_staging(&staged, result)
+    } else {
+        publish_new_file(&staged, path, link)
+    };
+    cleanup_owned_file(&staged, &owner);
+    result.map(|()| value)
 }
 
 /// Lets `build` create and fill a staging folder beside `path`, then renames
@@ -1054,8 +1084,13 @@ fn write_staged_bytes(staged: &Path, bytes: &[u8]) -> io::Result<()> {
         .write(true)
         .create_new(true)
         .open(staged)?;
-    file.write_all(bytes)?;
-    file.sync_all()
+    let result = file.write_all(bytes).and_then(|()| file.sync_all());
+    if result.is_err()
+        && let Ok(owner) = file.metadata()
+    {
+        cleanup_owned_file(staged, &owner);
+    }
+    result
 }
 
 fn publish_new_file(
@@ -1082,21 +1117,42 @@ fn copy_to_new_file(staged: &Path, path: &Path) -> io::Result<()> {
     let mut from = File::open(staged)?;
     let mut to = OpenOptions::new().write(true).create_new(true).open(path)?;
     let copied = io::copy(&mut from, &mut to).and_then(|_| to.sync_all());
-    drop(to);
-    if copied.is_err() {
-        // This call created the file, so it holds nothing but the partial copy.
-        let _ = fs::remove_file(path);
+    if copied.is_err()
+        && let Ok(owner) = to.metadata()
+    {
+        cleanup_owned_file(path, &owner);
     }
     copied
 }
 
-/// Removes what is left of a staging file.
-fn finish_staging<T>(staged: &Path, result: Result<T, String>) -> Result<T, String> {
-    match fs::remove_file(staged) {
-        Err(e) if result.is_ok() && e.kind() != io::ErrorKind::NotFound => Err(format!(
-            "Failed to clean up staging file {}: {e}",
-            staged.display()
-        )),
-        _ => result,
+/// Cleanup cannot change an already committed write into an error. Also do
+/// not remove a different file occupying the now-public staging name.
+fn cleanup_owned_file(path: &Path, owner: &fs::Metadata) {
+    let remove = || -> io::Result<()> {
+        let current = path.symlink_metadata()?;
+        #[cfg(unix)]
+        let same = {
+            use std::os::unix::fs::MetadataExt;
+            current.dev() == owner.dev() && current.ino() == owner.ino()
+        };
+        #[cfg(not(unix))]
+        let same = owner
+            .created()
+            .is_ok_and(|created| current.created().ok() == Some(created))
+            && owner.len() == current.len()
+            && owner.modified().ok() == current.modified().ok();
+        if !current.is_file() || !same {
+            return Err(io::Error::other("file changed, leaving it in place"));
+        }
+        fs::remove_file(path)
+    };
+    if let Err(e) = remove()
+        && e.kind() != io::ErrorKind::NotFound
+    {
+        let _ = writeln!(
+            io::stderr().lock(),
+            "Could not clean up {}: {e}",
+            path.display()
+        );
     }
 }

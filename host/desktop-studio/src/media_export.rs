@@ -115,6 +115,31 @@ impl DesktopStudioApp {
         frames: usize,
         rate: Rate,
     ) -> Result<usize, String> {
+        let movie = self.render_movie_to(out_path, frames, rate)?;
+        Ok(self.record_movie(movie))
+    }
+
+    /// The typed prompt can still lose a race for a new file after encoding.
+    /// Do not record a temporary movie as the current reel.
+    pub(crate) fn export_chosen_mp4(
+        &mut self,
+        path: &Path,
+        frames: usize,
+        parents: bool,
+        overwrite: bool,
+    ) -> Result<usize, String> {
+        let movie = write_file_staged(path, parents, overwrite, |staged| {
+            self.render_movie_to(staged, frames, DEFAULT_RATE)
+        })?;
+        Ok(self.record_movie(movie))
+    }
+
+    fn render_movie_to(
+        &mut self,
+        out_path: &Path,
+        frames: usize,
+        rate: Rate,
+    ) -> Result<StagedMovie, String> {
         let clock = ExportClock::new(frames, rate)?;
         let ffmpeg = resolve_studio_ffmpeg()?;
         // Only publish a complete, verified file. A private staging directory also
@@ -124,7 +149,7 @@ impl DesktopStudioApp {
         let movie = self.stage_movie(folder, &ffmpeg, clock, undo_depth, &|_, _| Ok(()))?;
         fs::rename(&movie.path, out_path)
             .map_err(|e| format!("publish MP4 {}: {e}", out_path.display()))?;
-        Ok(self.record_movie(movie))
+        Ok(movie)
     }
 
     /// Starts [`Self::export_media_mp4`] in the background and returns the job
@@ -160,9 +185,8 @@ impl DesktopStudioApp {
         let undo_depth = self.media_history.depth();
         let recorded = self.recorded_reel_version();
         let out_path = out_path.to_owned();
-        let staging = StagingDir::path_beside(&out_path, "export");
-        let folder = staging.clone();
-        self.start_action(BackgroundAction::ExportMp4, Some(staging), move |step| {
+        let folder = StagingDir::path_beside(&out_path, "export");
+        self.start_action(BackgroundAction::ExportMp4, move |step| {
             let ffmpeg = resolve_studio_ffmpeg()?;
             step(0.02, "copying the scene")?;
             let mut scene = Self::new_cpu_preview();

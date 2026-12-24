@@ -6,7 +6,8 @@ use crate::path_requests::{check_parent_folder, check_writable_target, write_byt
 use crate::{DesktopStudioApp, capability_pipeline, geo_real_import};
 
 impl DesktopStudioApp {
-    /// Exports the active Geo DEM preset as a print-ready contour `.svg` sheet to a chosen path.
+    /// Exports the active Geo DEM preset as a print-ready contour `.svg` sheet.
+    /// The separately imported terrain remains the default for `geo_live_terrain`.
     pub fn export_geo_svg_to_path(&mut self, out_path: &Path) -> Result<(PathBuf, String), String> {
         self.export_geo_svg_to_path_with_options(out_path, true, true)
     }
@@ -19,24 +20,60 @@ impl DesktopStudioApp {
     ) -> Result<(PathBuf, String), String> {
         check_parent_folder(out_path, create_missing_parents)?;
         check_writable_target(out_path)?;
-        let geo_res = capability_pipeline::execute_real_geo_deliverable(
-            &mut self.workspace.interactive.geo,
-            &mut self.workspace.context.doc,
-        )?;
-        write_bytes_atomic(
-            out_path,
-            geo_res.svg_text.as_bytes(),
-            create_missing_parents,
-            allow_overwrite,
-        )?;
-        self.workspace.context.selected_uri = Some(geo_res.svg_uri.clone());
+        let svg = self.publish_preset_svg(|bytes| {
+            write_bytes_atomic(out_path, bytes, create_missing_parents, allow_overwrite)
+        })?;
+        Ok((out_path.to_path_buf(), svg))
+    }
+
+    /// The provider builds a level and its map together. Keep the candidate
+    /// telemetry, records and subscriber events private until the SVG is on disk.
+    fn publish_preset_svg(
+        &mut self,
+        install: impl FnOnce(&[u8]) -> Result<(), String>,
+    ) -> Result<String, String> {
+        let mut geo = self.workspace.interactive.geo.clone();
+        let preset = geo.preset_name();
+        // Direct imports and presets can share a level URI. The remembered
+        // terrain metadata and grid have their own identities, so replacing
+        // the level does not replace the input used by live terrain runs.
+        let level_uri = format!("geo://levels/{preset}.bslevel");
+        let replaces_import = self
+            .workspace
+            .context
+            .doc
+            .db
+            .get_by_uri(&level_uri)
+            .is_some_and(|record| {
+                record
+                    .metadata
+                    .get("engine")
+                    .is_some_and(|source| source == "gis-core::facade")
+            })
+            && matches!(self.remembered_geo_terrain(), Ok(Some(info)) if info.name == preset);
+        let result = self
+            .workspace
+            .context
+            .doc
+            .stage_update(|doc| -> Result<_, String> {
+                let result = capability_pipeline::execute_real_geo_deliverable(&mut geo, doc)?;
+                install(result.svg_text.as_bytes())?;
+                Ok(result)
+            })?;
+        self.workspace.interactive.geo = geo;
+        self.workspace.context.selected_uri = Some(result.svg_uri.clone());
         self.mode_status = format!(
-            "SVG {} ({}B, UTM Z{})",
-            geo_res.svg_uri,
-            geo_res.svg_text.len(),
-            geo_res.utm_zone
+            "SVG {} ({}B, UTM Z{}) from preset {preset}",
+            result.svg_uri,
+            result.svg_text.len(),
+            result.utm_zone
         );
-        Ok((out_path.to_path_buf(), geo_res.svg_text))
+        if replaces_import {
+            self.mode_status.push_str(
+                ". Replaced the imported level record. The remembered terrain is unchanged.",
+            );
+        }
+        Ok(result.svg_text)
     }
 
     /// Exports the active Geo DEM preset via `domains/geo/gis-core` as a print-ready contour `.svg`
@@ -91,5 +128,60 @@ impl DesktopStudioApp {
             summary.max_terrain_err_m
         );
         Ok(summary)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn a_destination_change_after_rendering_does_not_commit_the_candidate() {
+        let dir = crate::scratch::create_dir(std::env::temp_dir(), "geo-publication");
+        let mut app = DesktopStudioApp::new_cpu_preview();
+        let original = dir.join("previous.svg");
+        let (_, first) = app.export_geo_svg_to_path(&original).unwrap();
+        app.workspace.interactive.geo.seed = 2027;
+        let status = app.mode_status.clone();
+        let selection = app.workspace.context.selected_uri.clone();
+        let previous = app.workspace.context.doc.db.clone();
+        let count = app.workspace.interactive.geo.last_svg_bytes;
+        for overwrite in [false, true] {
+            let path = dir.join(if overwrite {
+                "directory.svg"
+            } else {
+                "other.svg"
+            });
+            assert!(!path.exists());
+            let err = app
+                .publish_preset_svg(|svg| {
+                    assert_ne!(svg, first.as_bytes());
+                    if overwrite {
+                        fs::create_dir(&path).unwrap();
+                        fs::write(path.join("notes"), b"foreign").unwrap();
+                    } else {
+                        fs::write(&path, b"foreign").unwrap();
+                    }
+                    write_bytes_atomic(&path, svg, false, overwrite)
+                })
+                .unwrap_err();
+            if overwrite {
+                assert!(err.contains("directory"), "{err}");
+                assert_eq!(fs::read(path.join("notes")).unwrap(), b"foreign");
+            } else {
+                assert!(err.contains("refusing to overwrite"), "{err}");
+                assert_eq!(fs::read(path).unwrap(), b"foreign");
+            }
+            assert_eq!(fs::read_to_string(&original).unwrap(), first);
+            assert_eq!(app.mode_status, status);
+            assert_eq!(app.workspace.context.selected_uri, selection);
+            assert_eq!(app.workspace.interactive.geo.last_svg_bytes, count);
+            for old in previous.records() {
+                assert_eq!(app.workspace.context.doc.db.get(old.id), Some(old));
+            }
+        }
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 3);
+        fs::remove_dir_all(dir).unwrap();
     }
 }

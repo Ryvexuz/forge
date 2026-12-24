@@ -1,9 +1,7 @@
 use std::path::Path;
 
 use crate::DesktopStudioApp;
-use crate::path_requests::{
-    check_parent_folder, check_writable_target, write_bytes_atomic, write_file_staged,
-};
+use crate::path_requests::{check_parent_folder, check_writable_target, write_bytes_atomic};
 
 /// Length of an MP4 export, the same reel as the Media panel's MP4 button.
 const MEDIA_MP4_FRAMES: usize = 30;
@@ -16,11 +14,11 @@ impl DesktopStudioApp {
         create_missing_parents: bool,
         allow_overwrite: bool,
     ) -> Result<(), String> {
-        let len = write_file_staged(
+        let len = self.export_chosen_mp4(
             out_path,
+            MEDIA_MP4_FRAMES,
             create_missing_parents,
             allow_overwrite,
-            |staged| self.export_media_mp4(staged, MEDIA_MP4_FRAMES),
         )?;
         self.mode_status = format!("MP4 exported ({len}B)");
         Ok(())
@@ -33,21 +31,36 @@ impl DesktopStudioApp {
         create_missing_parents: bool,
         allow_overwrite: bool,
     ) -> Result<(), String> {
+        let (_, len) = self.write_media_edl(out_path, create_missing_parents, allow_overwrite)?;
+        self.mode_status = format!("EDL exported ({len}B)");
+        Ok(())
+    }
+
+    pub(crate) fn export_media_edl_to_scratch(&mut self) -> Result<(), String> {
+        let out_path = crate::modes_ui::resolve_scratch_file("media-master.edl");
+        let (uri, len) = self.write_media_edl(&out_path, true, true)?;
+        self.mode_status = format!("EDL {uri} ({len}B)");
+        Ok(())
+    }
+
+    fn write_media_edl(
+        &mut self,
+        out_path: &Path,
+        create_missing_parents: bool,
+        allow_overwrite: bool,
+    ) -> Result<(String, usize), String> {
         check_parent_folder(out_path, create_missing_parents)?;
         check_writable_target(out_path)?;
-        let (uri, edl) = self
-            .workspace
-            .interactive
-            .media
-            .export_edl_and_publish(&mut self.workspace.context.doc)?;
+        let media = &mut self.workspace.interactive.media;
+        let edl = media.encode_edl()?;
         write_bytes_atomic(
             out_path,
             edl.as_bytes(),
             create_missing_parents,
             allow_overwrite,
         )?;
-        self.workspace.context.selected_uri = Some(uri);
-        self.mode_status = format!("EDL exported ({}B)", edl.len());
-        Ok(())
+        let uri = media.publish_edl(&mut self.workspace.context.doc, &edl);
+        self.workspace.context.selected_uri = Some(uri.clone());
+        Ok((uri, edl.len()))
     }
 }

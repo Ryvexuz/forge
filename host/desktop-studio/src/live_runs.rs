@@ -130,6 +130,18 @@ fn run_bridge(
     })
 }
 
+/// Thermal results end with a pass/fail verdict. Keep that verdict intact
+/// when publishing also needs a save or recovery notice. Other live views
+/// identify the completed run by the beginning of the status line.
+fn add_publication_notice(status: &mut String, area: &str, notice: &str) {
+    if area == "eda" {
+        *status = format!("{notice} {status}");
+    } else {
+        status.push_str(". ");
+        status.push_str(notice);
+    }
+}
+
 impl DesktopStudioApp {
     /// The live verb for the open document and the arguments Studio can fill in.
     /// `true` means the verb still needs input only the user has.
@@ -282,6 +294,7 @@ impl DesktopStudioApp {
             .output;
 
         let mut index = self.artifact_index()?;
+        let old_count = index.len();
         let prev_geo_doc = if run.area == "geo" {
             let prev = self.project_doc(GEO_IMPORTED_TERRAIN_DOC_KEY);
             let _ = self.sync_remembered_geo_terrain_doc()?;
@@ -289,11 +302,13 @@ impl DesktopStudioApp {
         } else {
             None
         };
-        let publish_result = output
-            .publish(&mut index)
-            .and_then(|files| self.set_artifact_index(index).map(|()| files));
-        let files = match publish_result {
-            Ok(files) => files,
+        let publish_result = output.publish(&mut index).and_then(|(files, changed)| {
+            let added = index.len() > old_count;
+            self.set_artifact_index(index)?;
+            Ok((files, changed, added))
+        });
+        let (files, changed, added) = match publish_result {
+            Ok(result) => result,
             Err(err) => {
                 if let Some(prev) = prev_geo_doc {
                     match prev {
@@ -311,10 +326,21 @@ impl DesktopStudioApp {
         output.keep();
         self.workspace.context.doc.db = db;
         self.mode_status = status;
-        Ok(format!(
+        let mut response = format!(
             "{reply};files={files};dir={}",
             clean(run.destination.relative_dir())
-        ))
+        );
+        if changed || added {
+            let warning = if changed {
+                "Older saves may refer to previous live artifacts. Save the project to update its index."
+            } else {
+                "Save the project to keep the new artifact records. Reopening without saving leaves these files unowned."
+            };
+            add_publication_notice(&mut self.mode_status, run.area, warning);
+            response.push_str(";warning=");
+            response.push_str(warning);
+        }
+        Ok(response)
     }
 
     /// Runs the completions that are waiting. One that a completion queues runs
@@ -334,6 +360,23 @@ impl DesktopStudioApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn publication_notices_keep_the_thermal_verdict_and_the_run_name() {
+        for verdict in ["pass", "fail"] {
+            let summary = format!("Live EDA thermal board: max 98.1 C, {verdict}");
+            let mut status = summary.clone();
+            add_publication_notice(&mut status, "eda", "Save the project.");
+            add_publication_notice(&mut status, "eda", "Backup retained.");
+            assert_eq!(
+                status,
+                format!("Backup retained. Save the project. {summary}")
+            );
+        }
+        let mut status = "Live game bundle level: ready".to_owned();
+        add_publication_notice(&mut status, "game", "Save the project.");
+        assert_eq!(status, "Live game bundle level: ready. Save the project.");
+    }
 
     #[test]
     fn completions_run_in_order_and_later_ones_wait_a_frame() {

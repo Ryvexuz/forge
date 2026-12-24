@@ -6,10 +6,13 @@
 //! follow that mapping. Provenance names parents by content hash, not by ID, so
 //! it is copied unchanged.
 //!
-//! The merge only adds or updates. A source record replaces the content of a
+//! The generic merge only adds or updates. A source record replaces the content of a
 //! target record with the same URI, source provenance replaces target
 //! provenance, and target dependency edges are kept. A source record without
 //! provenance leaves any target provenance in place.
+//!
+//! Workers with complete ancestry for specific outputs can opt into
+//! [`merge_worker_assets`] with a snapshot from before the computation.
 //!
 //! This module only uses public workspace APIs so it can be compiled
 //! standalone (zero `crate::` imports).
@@ -30,6 +33,23 @@ pub type AssetIdMap = BTreeMap<AssetId, AssetId>;
 /// if a source edge would close a cycle with the edges already in `target`; the
 /// IDs in that error are the ones the merge would have assigned.
 pub fn merge_asset_db(target: &mut AssetDb, source: &AssetDb) -> Result<AssetIdMap, AssetDbError> {
+    merge_worker_assets(target, source, None)
+}
+
+/// Publish a worker database. Pass `None` for the ordinary additive merge,
+/// or `Some((base, outputs))` to replace exactly those worker IDs using the
+/// target snapshot taken at dispatch. An empty selection publishes nothing.
+/// In replacement mode the map includes selected records and the direct
+/// inputs checked against the target by [`AssetDb::replace_derived_from`].
+pub(crate) fn merge_worker_assets(
+    target: &mut AssetDb,
+    source: &AssetDb,
+    replacement: Option<(&AssetDb, &[AssetId])>,
+) -> Result<AssetIdMap, AssetDbError> {
+    if let Some((base, outputs)) = replacement {
+        return target.replace_derived_from(base, source, outputs);
+    }
+
     let mut records: Vec<&AssetRecord> = source.records().collect();
     records.sort_unstable_by_key(|record| record.id);
 

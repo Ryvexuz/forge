@@ -111,6 +111,11 @@ impl StudioDoc {
     }
 }
 
+/// Installation succeeds even when some external dependencies cannot be checked.
+pub(crate) struct OpenedProject {
+    pub(crate) artifacts: Result<crate::project_docs::artifact_index::ArtifactReport, String>,
+}
+
 /// Current project identity and the saved baselines used for dirty tracking.
 #[derive(Default)]
 pub(crate) struct ProjectState {
@@ -207,10 +212,17 @@ impl DesktopStudioApp {
 
     /// Open a project file in a fresh Studio state. Unsaved work is refused.
     pub fn open_project(&mut self, path: &Path) -> Result<PathBuf, String> {
+        self.open_project_with_report(path)?;
+        Ok(path.to_owned())
+    }
+
+    pub(crate) fn open_project_with_report(
+        &mut self,
+        path: &Path,
+    ) -> Result<OpenedProject, String> {
         self.flush_pending_paint()?;
         self.refuse_unsaved("open another project")?;
-        self.open_project_discarding(path)?;
-        Ok(path.to_owned())
+        self.install_project(path)
     }
 
     /// Start an untitled project. Unsaved work is refused.
@@ -253,16 +265,22 @@ impl DesktopStudioApp {
 
     /// Load into a fresh Studio state and only replace this one on success.
     fn open_project_discarding(&mut self, path: &Path) -> Result<(), String> {
+        self.install_project(path).map(drop)
+    }
+
+    fn install_project(&mut self, path: &Path) -> Result<OpenedProject, String> {
         if !path.is_file() {
             return Err(format!("No project file at {}", path.display()));
         }
         let mut next = self.fresh_project();
-        match next.load_session_from_path(path) {
+        match next.read_project_file(path) {
             Ok(_) => {
                 *self = next;
                 self.clear_all_document_histories(true);
                 self.mode_status = format!("Opened project {}", file_label(path));
-                Ok(())
+                Ok(OpenedProject {
+                    artifacts: self.report_project_dependencies(),
+                })
             }
             Err(error) => {
                 self.asset_sync = next.asset_sync.take();
@@ -280,7 +298,7 @@ impl DesktopStudioApp {
             self.mode_status = "No saved project or quicksave yet".into();
             return Ok(());
         }
-        match self.load_session_from_path(&path) {
+        match self.read_project_file(&path) {
             Ok(loaded) => {
                 // The reload happens in place. A document that looks the same
                 // in both projects would otherwise keep the old undo entries.
@@ -288,6 +306,7 @@ impl DesktopStudioApp {
                 if !loaded.is_settings_only() {
                     self.mode_status = format!("Reloaded project {} (F7)", file_label(&path));
                 }
+                let _ = self.report_project_dependencies();
             }
             Err(error) => self.mode_status = format!("Reload failed: {error}"),
         }

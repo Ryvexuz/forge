@@ -15,7 +15,7 @@ pub use portfolio::{export_deliverables_bundle, export_deliverables_bundle_with_
 use std::path::{Path, PathBuf};
 
 use crate::modes_ui::resolve_scratch_file;
-use crate::path_requests::{write_bytes_atomic, write_folder_staged};
+use crate::path_requests::write_bytes_atomic;
 use crate::{DesktopStudioApp, cad_workspace};
 
 /// Exports of the authored documents to a path chosen in the path prompt.
@@ -111,10 +111,7 @@ impl DesktopStudioApp {
         dir: &Path,
         create_missing_parents: bool,
     ) -> Result<(), String> {
-        write_folder_staged(dir, create_missing_parents, |staged| {
-            self.export_portable_game_package(staged, None)
-        })?;
-        self.mode_status = format!("Exported game to {}", dir.display());
+        self.mode_status = self.export_game_package_to_new_folder(dir, create_missing_parents)?;
         Ok(())
     }
 }

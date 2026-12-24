@@ -429,6 +429,197 @@ impl AssetDb {
         self.slots[idx as usize].provenance.as_ref()
     }
 
+    /// Atomically publish selected outputs of a computation started on `base`.
+    ///
+    /// IDs in `outputs` belong to `worker`. The result maps those IDs and their
+    /// immediate inputs to local IDs by URI. Include a new or modified input in
+    /// the selection to publish it too. Other inputs must match the live data,
+    /// and unrelated worker records are ignored. Changed incumbents since
+    /// `base` (including lineage-only changes) invalidate the publication.
+    ///
+    /// Each selected record supplies its complete dependency set and optional
+    /// provenance. A missing provenance record clears the prior one. When
+    /// present, its parent hashes must name exactly the immediate inputs.
+    /// Any change, including ancestry alone, advances the record version once.
+    pub fn replace_derived_from(
+        &mut self,
+        base: &Self,
+        worker: &Self,
+        outputs: &[AssetId],
+    ) -> Result<BTreeMap<AssetId, AssetId>, AssetDbError> {
+        let mut selected = BTreeMap::new();
+        for &id in outputs {
+            let record = worker
+                .get(id)
+                .ok_or_else(|| AssetDbError::NotFound(format!("{id:?}")))?;
+            selected.insert(id, record);
+        }
+        let mut ids = BTreeMap::new();
+        if selected.is_empty() {
+            return Ok(ids);
+        }
+
+        // Reserve IDs in worker ID order before resolving edges, including
+        // references to later outputs. Stage silently until the final DAG exists.
+        let mut staged = self.clone();
+        for (&id, &record) in &selected {
+            let local = match self.unchanged_asset(base, &record.uri)? {
+                Some(existing) => existing.id,
+                None => {
+                    let local = AssetId(staged.next_id);
+                    staged.next_id = staged.next_id.checked_add(1).ok_or_else(|| {
+                        AssetDbError::CorruptStore("asset ID space exhausted".into())
+                    })?;
+                    staged.insert_loaded_record(AssetRecord {
+                        id: local,
+                        version: 1,
+                        ..record.clone()
+                    })?;
+                    local
+                }
+            };
+            ids.insert(id, local);
+        }
+
+        let mut changed = Vec::new();
+        let mut edges = Vec::new();
+        let mut hashes = BTreeMap::new();
+        for (id, record) in selected {
+            let local = ids[&id];
+            let provenance = worker.provenance(id);
+            let parents = self.derived_parent_ids(base, worker, record, &mut ids, &mut hashes)?;
+
+            // Remove superseded edges for the whole batch before testing new
+            // ones. A legitimate reversal could otherwise appear cyclic.
+            let slot = staged.slot_of(local).expect("reserved output") as usize;
+            if let Some(old) = self.get(local) {
+                let mut replacement = AssetRecord {
+                    id: local,
+                    version: old.version,
+                    ..record.clone()
+                };
+                let previous = self.dependencies(local);
+                if replacement == *old
+                    && previous == parents
+                    && self.provenance(local) == provenance
+                {
+                    continue;
+                }
+                replacement.version = old.version.checked_add(1).ok_or_else(|| {
+                    AssetDbError::CorruptStore(format!("asset version exhausted for {local:?}"))
+                })?;
+                staged.slots[slot].record = Some(replacement);
+                for parent in previous {
+                    staged.remove_dependency(local, parent);
+                }
+            }
+            staged.slots[slot].provenance = provenance.cloned();
+            edges.extend(parents.into_iter().map(|parent| (local, parent)));
+            changed.push(local);
+        }
+        if !changed.is_empty() {
+            staged.add_dependencies_batch_kahn(&edges)?;
+            staged.emit_derived_changes(&mut changed)?;
+            *self = staged;
+        }
+        Ok(ids)
+    }
+
+    fn derived_parent_ids(
+        &self,
+        base: &Self,
+        worker: &Self,
+        output: &AssetRecord,
+        ids: &mut BTreeMap<AssetId, AssetId>,
+        hashes: &mut BTreeMap<AssetId, String>,
+    ) -> Result<Vec<AssetId>, AssetDbError> {
+        let provenance = worker.provenance(output.id);
+        let mut parents = Vec::new();
+        let mut parent_hashes = Vec::new();
+        for input in worker.dependencies(output.id) {
+            let parent = worker
+                .get(input)
+                .ok_or_else(|| AssetDbError::NotFound(format!("{input:?}")))?;
+            if provenance.is_some() {
+                let hash = hashes
+                    .entry(input)
+                    .or_insert_with(|| sha256_hex(&parent.payload));
+                parent_hashes.push(hash.clone());
+            }
+            if let std::collections::btree_map::Entry::Vacant(entry) = ids.entry(input) {
+                let current = self
+                    .unchanged_asset(base, &parent.uri)?
+                    .ok_or_else(|| AssetDbError::NotFound(parent.uri.clone()))?;
+                if current.kind != parent.kind
+                    || current.metadata != parent.metadata
+                    || current.payload != parent.payload
+                {
+                    return Err(AssetDbError::RevisionMismatch(current.id));
+                }
+                entry.insert(current.id);
+            }
+            parents.push(ids[&input]);
+        }
+        if let Some(prov) = provenance {
+            let mut declared = prov.parent_hashes.clone();
+            declared.sort_unstable();
+            parent_hashes.sort_unstable();
+            if parent_hashes != declared {
+                return Err(AssetDbError::CorruptStore(format!(
+                    "provenance does not match dependency hashes for '{}'",
+                    output.uri
+                )));
+            }
+        }
+        parents.sort_unstable();
+        Ok(parents)
+    }
+
+    fn unchanged_asset(
+        &self,
+        base: &Self,
+        uri: &str,
+    ) -> Result<Option<&AssetRecord>, AssetDbError> {
+        let expected = base.get_by_uri(uri);
+        let current = self.get_by_uri(uri);
+        if let Some(record) = expected.or(current)
+            && (expected != current
+                || base.dependencies(record.id) != self.dependencies(record.id)
+                || base.provenance(record.id) != self.provenance(record.id))
+        {
+            return Err(AssetDbError::RevisionMismatch(record.id));
+        }
+        Ok(current)
+    }
+
+    fn emit_derived_changes(&mut self, changed: &mut [AssetId]) -> Result<(), AssetDbError> {
+        if self.subscribers.is_empty() {
+            return Ok(());
+        }
+        // Multiple outputs can share downstream consumers. Notify each asset
+        // once, in prerequisite order, with its final version and kind.
+        changed.sort_unstable();
+        for id in self.refresh_plan(changed)?.into_iter().flatten() {
+            let record = self
+                .get(id)
+                .expect("refresh plan only includes live assets");
+            let event = AssetEvent {
+                id,
+                uri: record.uri.clone(),
+                kind: record.kind,
+                version: record.version,
+                content_hash: record.content_hash,
+                is_transitive: changed.binary_search(&id).is_err(),
+            };
+            for subscriber in &mut self.subscribers {
+                if subscriber.kind_filter.is_none_or(|kind| kind == event.kind) {
+                    subscriber.queue.push_back(event.clone());
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub fn remove_by_uri(&mut self, uri: &str) -> Option<AssetRecord> {
         let id = self.by_uri.remove(uri)?;
         let slot_idx = self.slot_of(id)?;
@@ -958,6 +1149,31 @@ pub fn migrate_manifest_v1_to_v2(text: &str) -> Result<String, AssetDbError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn derived_publish_never_wraps_a_store_id_or_revision() {
+        let mut target = AssetDb::new();
+        let id = target.upsert("out", AssetKind::Mesh, vec![1], BTreeMap::new());
+        target.get_record_mut(id).unwrap().version = u64::MAX;
+        target.next_id = u64::MAX;
+        let base = target.clone();
+        let watch = target.subscribe("studio", None);
+        // Reusing identical contents does not consume either counter.
+        target.replace_derived_from(&base, &base, &[id]).unwrap();
+        let mut worker = AssetDb::new();
+        let changed = worker.upsert("out", AssetKind::Mesh, vec![2], BTreeMap::new());
+        let new = worker.upsert("new", AssetKind::Mesh, vec![3], BTreeMap::new());
+        for output in [changed, new] {
+            assert!(matches!(
+                target.replace_derived_from(&base, &worker, &[output]),
+                Err(AssetDbError::CorruptStore(_))
+            ));
+            assert_eq!(target.get(id), base.get(id));
+            assert_eq!(target.next_id, u64::MAX);
+            assert!(target.get_by_uri("new").is_none());
+            assert!(target.drain_events(watch).is_empty());
+        }
+    }
 
     /// FNV reference vectors (Noll, `test_fnv.c`); the public `fnv1a_64` must keep matching them.
     #[test]

@@ -460,14 +460,33 @@ fn is_link(meta: &fs::Metadata) -> bool {
     meta.file_type().is_symlink()
 }
 
-/// Return false only for an absent file. Never follow links or replace a
-/// directory, device or other special file with an artifact.
-fn regular_file(path: &Path) -> Result<bool, String> {
+/// Never follow links or replace a directory, device or other special file
+/// with an artifact. Only an absent file is eligible for new publication.
+fn regular_metadata(path: &Path) -> Result<Option<fs::Metadata>, String> {
     match fs::symlink_metadata(path) {
-        Ok(meta) if meta.is_file() && !is_link(&meta) => Ok(true),
+        Ok(meta) if meta.is_file() && !is_link(&meta) => Ok(Some(meta)),
         Ok(_) => Err(format!("{} is not a regular file", path.display())),
-        Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
         Err(e) => Err(io_error(path, &e)),
+    }
+}
+
+fn regular_file(path: &Path) -> Result<bool, String> {
+    regular_metadata(path).map(|meta| meta.is_some())
+}
+
+fn same_file(old: &fs::Metadata, now: &fs::Metadata) -> bool {
+    if old.len() != now.len() || old.modified().ok() != now.modified().ok() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        old.dev() == now.dev() && old.ino() == now.ino()
+    }
+    #[cfg(not(unix))]
+    {
+        old.created().ok() == now.created().ok()
     }
 }
 
@@ -502,15 +521,20 @@ struct FileChange {
 }
 
 impl FileChange {
-    fn install(&mut self, staged: &Path, record: ArtifactRecord) -> Result<(), String> {
+    fn install(&mut self, file: StagedFile) -> Result<(), String> {
         if regular_file(&self.target)? {
             return Err(format!(
                 "{} appeared during publication",
                 self.target.display()
             ));
         }
-        fs::rename(staged, &self.target).map_err(|e| io_error(&self.target, &e))?;
-        self.installed = Some(record);
+        // Checking all incumbents can take time. Reject a substituted source
+        // at the move too. If absent, the move itself reports the failure.
+        if regular_metadata(&file.path)?.is_some_and(|meta| !same_file(&file.staged, &meta)) {
+            return Err(format!("staged artifact changed: {}", file.path.display()));
+        }
+        fs::rename(&file.path, &self.target).map_err(|e| io_error(&self.target, &e))?;
+        self.installed = Some(file.record);
         Ok(())
     }
 
@@ -542,6 +566,15 @@ impl FileChange {
     }
 }
 
+struct StagedFile {
+    record: ArtifactRecord,
+    path: PathBuf,
+    /// Identity captured by the worker at hashing time.
+    staged: fs::Metadata,
+    /// Populated only after the incumbent's URI, path, size and digest match.
+    previous: Option<fs::Metadata>,
+}
+
 /// A run's staging folder and every change it makes under the project folder.
 /// Dropping it undoes those changes unless [`Self::keep`] was called.
 ///
@@ -551,7 +584,7 @@ pub(crate) struct StagedOutput {
     destination: Destination,
     staging: PathBuf,
     /// Staged files and the index records they will have.
-    files: Vec<(ArtifactRecord, PathBuf)>,
+    files: Vec<StagedFile>,
     /// Every backup and install, including unfinished pairs.
     published: Vec<FileChange>,
     kept: bool,
@@ -609,77 +642,150 @@ impl StagedOutput {
             .file_name()
             .and_then(|name| name.to_str())
             .ok_or_else(|| format!("bad artifact path {}", staged.display()))?;
-        if !regular_file(&staged)? {
-            return Err(format!("missing artifact {}", staged.display()));
-        }
+        let metadata = regular_metadata(&staged)?
+            .ok_or_else(|| format!("missing artifact {}", staged.display()))?;
         let (bytes, sha256) = file_digest(&staged, job)?;
         let path = format!("{}/{file_name}", self.destination.dir);
         let record = ArtifactRecord::new(uri, &path, &sha256, bytes)?;
         if record.path() != path {
             return Err(format!("bad artifact file name {file_name:?}"));
         }
-        self.files.push((record, staged));
+        self.files.push(StagedFile {
+            record,
+            path: staged,
+            staged: metadata,
+            previous: None,
+        });
+        Ok(())
+    }
+
+    /// A matching stem or identical new output does not establish ownership.
+    /// An absent target can be rebuilt. A present one must match the open
+    /// project's current index, including the bytes actually on disk.
+    fn check_targets(&mut self, index: &ArtifactIndex) -> Result<(), String> {
+        for file in &mut self.files {
+            let record = &file.record;
+            let path = self.destination.root.join(record.path());
+            let Some(meta) = regular_metadata(&path)? else {
+                file.previous = None;
+                continue;
+            };
+            let old = index.by_path(record.path()).ok_or_else(|| {
+                format!(
+                    "unowned live artifact '{}'. Choose another run name",
+                    record.path()
+                )
+            })?;
+            if old.uri() != record.uri() {
+                return Err(format!(
+                    "artifact path '{}' is already indexed as '{}'",
+                    record.path(),
+                    old.uri()
+                ));
+            }
+            let (bytes, digest) = file_digest(&path, None)?;
+            if bytes != old.bytes() || digest != old.sha256() {
+                return Err(format!(
+                    "live artifact '{}' changed since it was indexed. Choose another run name",
+                    record.path()
+                ));
+            }
+            file.previous = Some(meta);
+        }
         Ok(())
     }
 
     /// Check the entire set before replacing anything, then recheck each
     /// destination at the move. The lock serializes Studio's file operations,
-    /// not concurrent mutations by another process. `index` is the caller's
-    /// private candidate and must be discarded on failure.
-    pub(crate) fn publish(&mut self, index: &mut ArtifactIndex) -> Result<usize, String> {
+    /// not concurrent mutations by another process. The returned flag warns
+    /// that older saves may still name a replaced revision. The index has no
+    /// immutable history and cannot identify every other saved copy.
+    pub(crate) fn publish(&mut self, index: &mut ArtifactIndex) -> Result<(usize, bool), String> {
         let mut created = lock_created_dirs();
         self.destination
             .check_dirs(&self.destination.path(), Some(&mut created))?;
         self.destination.check_dirs(&self.replaced_dir(), None)?;
+        self.destination.check_dirs(&self.bridge_dir(), None)?;
         let mut names = BTreeSet::new();
-        for (record, staged) in &self.files {
-            if !names.insert(record.path().to_ascii_lowercase()) {
+        let mut uris = BTreeSet::new();
+        let mut candidate = index.clone();
+        let mut changed = false;
+        for file in &self.files {
+            let record = &file.record;
+            if !names.insert(record.path().to_ascii_lowercase()) || !uris.insert(record.uri()) {
                 return Err(format!("duplicate live artifact {}", record.path()));
             }
             regular_file(&self.destination.root.join(record.path()))?;
-            if !regular_file(staged)? {
-                return Err(format!("missing artifact {}", staged.display()));
+            if !regular_metadata(&file.path)?.is_some_and(|meta| same_file(&file.staged, &meta)) {
+                return Err(format!("staged artifact changed: {}", file.path.display()));
+            }
+            if let Some(previous) = candidate.insert(record.clone())? {
+                changed |= previous.path() == record.path() && previous != *record;
             }
         }
-        for (record, _) in &self.files {
-            index.insert(record.clone())?;
-        }
-        self.install_files()
+        self.check_targets(index)?;
+        let count = self.install_files()?;
+        *index = candidate;
+        Ok((count, changed))
     }
 
     fn install_files(&mut self) -> Result<usize, String> {
         let files = std::mem::take(&mut self.files);
         let count = files.len();
         self.published.reserve(count);
-        for (record, staged) in files {
-            self.backup(&record)?.install(&staged, record)?;
+        for file in files {
+            self.destination.check_dirs(&self.bridge_dir(), None)?;
+            self.backup(&file.record, file.previous.as_ref())?
+                .install(file)?;
         }
         Ok(count)
     }
 
-    fn backup(&mut self, record: &ArtifactRecord) -> Result<&mut FileChange, String> {
+    fn backup(
+        &mut self,
+        record: &ArtifactRecord,
+        previous: Option<&fs::Metadata>,
+    ) -> Result<&mut FileChange, String> {
         self.destination
             .check_dirs(&self.destination.path(), None)?;
         let target = self.destination.root.join(record.path());
-        let backup = if regular_file(&target)? {
-            self.destination.check_dirs(&self.replaced_dir(), None)?;
-            let held = self
-                .replaced_dir()
-                .join(target.file_name().expect("artifact name"));
-            if regular_file(&held)? {
-                return Err(format!("backup path occupied: {}", held.display()));
+        let backup = match (previous, regular_metadata(&target)?) {
+            (None, None) => None,
+            (Some(old), Some(now)) if same_file(old, &now) => {
+                self.destination.check_dirs(&self.replaced_dir(), None)?;
+                let held = self
+                    .replaced_dir()
+                    .join(target.file_name().expect("artifact name"));
+                if regular_file(&held)? {
+                    return Err(format!("backup path occupied: {}", held.display()));
+                }
+                fs::rename(&target, &held).map_err(|e| io_error(&target, &e))?;
+                Some(held)
             }
-            fs::rename(&target, &held).map_err(|e| io_error(&target, &e))?;
-            Some(held)
-        } else {
-            None
+            _ => {
+                return Err(format!(
+                    "live artifact changed before publication: {}",
+                    target.display()
+                ));
+            }
         };
         self.published.push(FileChange {
             target,
             backup,
             installed: None,
         });
-        Ok(self.published.last_mut().expect("just recorded"))
+        let change = self.published.last_mut().expect("just recorded");
+        // A racing replacement caught by the move is still journalled. Abort
+        // and restore it instead of installing over somebody else's contents.
+        if let (Some(old), Some(held)) = (previous, &change.backup)
+            && !regular_metadata(held)?.is_some_and(|meta| same_file(old, &meta))
+        {
+            return Err(format!(
+                "live artifact changed during backup: {}",
+                change.target.display()
+            ));
+        }
+        Ok(change)
     }
 
     /// Roll back before returning a publication or project-index error so the
@@ -848,6 +954,19 @@ mod restore_tests {
             ))
         }
 
+        fn previous_index(&self, output: &StagedOutput) -> ArtifactIndex {
+            let mut index = ArtifactIndex::new();
+            for file in &output.files {
+                let record = &file.record;
+                if self.0.join(record.path()).is_file() {
+                    index
+                        .insert_file(&self.0, record.uri(), record.path())
+                        .unwrap();
+                }
+            }
+            index
+        }
+
         fn stage(&self) -> StagedOutput {
             let dest = Destination::new(&self.0.join("demo.bssession"), "game", "arena").unwrap();
             let mut output = StagedOutput::create(dest).unwrap();
@@ -889,6 +1008,71 @@ mod restore_tests {
     }
 
     #[test]
+    fn changes_after_preflight_abort_without_overwriting_the_new_owner() {
+        for had_previous in [false, true] {
+            let project = Project::new();
+            let mut output = project.stage();
+            let dest = output.destination.path();
+            fs::create_dir_all(&dest).unwrap();
+            fs::write(dest.join("first"), b"old first").unwrap();
+            let third = dest.join("third");
+            let saved = project.0.join("saved");
+            if had_previous {
+                fs::write(&third, b"old third").unwrap();
+            }
+            let prior = project.previous_index(&output);
+            output.check_targets(&prior).unwrap();
+            if had_previous {
+                fs::rename(&third, &saved).unwrap();
+            }
+            fs::write(&third, b"new occupant").unwrap();
+
+            let cause = output.install_files().unwrap_err();
+            assert!(cause.contains("changed before publication"), "{cause}");
+            assert_eq!(output.rollback_error(cause.clone()), cause);
+            assert_eq!(fs::read(dest.join("first")).unwrap(), b"old first");
+            assert!(!dest.join("second").exists());
+            assert_eq!(fs::read(&third).unwrap(), b"new occupant");
+            if had_previous {
+                assert_eq!(fs::read(&saved).unwrap(), b"old third");
+            }
+        }
+    }
+
+    #[test]
+    fn substituted_worker_output_is_rejected_before_any_move() {
+        let project = Project::new();
+        let mut output = project.stage();
+        let third = output.bridge_dir().join("third");
+        fs::rename(&third, project.0.join("saved-stage")).unwrap();
+        fs::write(&third, b"unrelated file").unwrap();
+
+        let mut index = ArtifactIndex::new();
+        let error = output.publish(&mut index).unwrap_err();
+        assert!(error.contains("staged artifact changed"), "{error}");
+        assert!(index.is_empty());
+        assert_eq!(fs::read_dir(output.destination.path()).unwrap().count(), 0);
+        assert_eq!(fs::read_dir(output.replaced_dir()).unwrap().count(), 0);
+        assert_eq!(fs::read(&third).unwrap(), b"unrelated file");
+    }
+
+    #[test]
+    fn duplicate_uris_cannot_leave_an_unindexed_file() {
+        let project = Project::new();
+        let mut output = project.stage();
+        let other = output.bridge_dir().join("other");
+        fs::write(&other, b"extra output").unwrap();
+        output.add_file("game://first", other, None).unwrap();
+
+        let mut index = ArtifactIndex::new();
+        let error = output.publish(&mut index).unwrap_err();
+        assert!(error.contains("duplicate live artifact"), "{error}");
+        assert!(index.is_empty());
+        assert_eq!(fs::read_dir(output.destination.path()).unwrap().count(), 0);
+        assert_eq!(fs::read_dir(output.bridge_dir()).unwrap().count(), 4);
+    }
+
+    #[test]
     fn unwind_preserves_a_blocked_backup_and_restores_every_other_file() {
         let project = Project::new();
         let mut output = project.stage();
@@ -897,7 +1081,8 @@ mod restore_tests {
         fs::write(dest.join("first"), b"old first").unwrap();
         fs::write(dest.join("third"), b"old third").unwrap();
         let backup = output.replaced_dir().join("third");
-        output.publish(&mut ArtifactIndex::new()).unwrap();
+        let mut prior = project.previous_index(&output);
+        output.publish(&mut prior).unwrap();
         assert_eq!(fs::read(&backup).unwrap(), b"old third");
 
         // Another writer occupies the last target before the index can commit.
@@ -923,7 +1108,8 @@ mod restore_tests {
         fs::create_dir_all(&dest).unwrap();
         fs::write(dest.join("first"), b"old first").unwrap();
         let backup = output.replaced_dir().join("first");
-        output.publish(&mut ArtifactIndex::new()).unwrap();
+        let mut prior = project.previous_index(&output);
+        output.publish(&mut prior).unwrap();
         // Same length as the installed files, different bytes.
         fs::write(dest.join("first"), b"his first").unwrap();
         fs::write(dest.join("second"), b"her second").unwrap();
@@ -944,6 +1130,8 @@ mod restore_tests {
                 let staging = output.staging().to_owned();
                 fs::create_dir_all(&dest).unwrap();
                 fs::write(dest.join(name), b"prior").unwrap();
+                let prior = project.previous_index(&output);
+                output.check_targets(&prior).unwrap();
                 if stop_at_backup {
                     // Earlier entries are new, so the first backup is this one.
                     fs::remove_dir(output.replaced_dir()).unwrap();
@@ -978,10 +1166,12 @@ mod restore_tests {
         fs::create_dir_all(dest.path()).unwrap();
         fs::write(&target, b"original").unwrap();
 
-        let (record, staged) = output.files.remove(0);
-        let change = output.backup(&record).unwrap();
+        let prior = project.previous_index(&output);
+        output.check_targets(&prior).unwrap();
+        let file = output.files.remove(0);
+        let change = output.backup(&file.record, file.previous.as_ref()).unwrap();
         fs::write(&target, b"new occupant").unwrap();
-        let cause = change.install(&staged, record).unwrap_err();
+        let cause = change.install(file).unwrap_err();
         let error = output.rollback_error(cause.clone());
         assert!(error.starts_with(&cause), "{error}");
         assert_names_path(&error, &backup);
@@ -1000,7 +1190,8 @@ mod restore_tests {
         fs::create_dir_all(&dest).unwrap();
         fs::write(dest.join("first"), b"original").unwrap();
         let backup = output.replaced_dir().join("first");
-        output.publish(&mut ArtifactIndex::new()).unwrap();
+        let mut prior = project.previous_index(&output);
+        output.publish(&mut prior).unwrap();
 
         let foreign = project.0.join("elsewhere");
         fs::rename(&dest, &foreign).unwrap();

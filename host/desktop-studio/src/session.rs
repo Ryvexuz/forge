@@ -681,9 +681,16 @@ pub(crate) fn check_studio_doc(
         .filter(|(key, _)| key.as_str() != name)
         .map(|(_, body)| body.len())
         .sum();
-    if others + text.len() > MAX_DOCS_BYTES || (!docs.contains_key(name) && docs.len() >= MAX_DOCS)
-    {
-        return Err("studio documents exceed the project size limit".into());
+    let count = docs.len() + usize::from(!docs.contains_key(name));
+    check_studio_doc_budget(count, others + text.len())
+}
+
+/// The same aggregate limits apply to a single edit and a complete recapture.
+pub(crate) fn check_studio_doc_budget(count: usize, bytes: usize) -> Result<(), String> {
+    if bytes > MAX_DOCS_BYTES || count > MAX_DOCS {
+        return Err(format!(
+            "studio documents exceed the project size limit ({count}/{MAX_DOCS} documents, {bytes}/{MAX_DOCS_BYTES} bytes)"
+        ));
     }
     Ok(())
 }
