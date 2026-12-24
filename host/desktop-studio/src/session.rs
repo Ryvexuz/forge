@@ -3,8 +3,8 @@
 
 use std::collections::BTreeMap;
 use std::fs::File;
-mod game_inventory;
 pub(crate) mod archive;
+mod game_inventory;
 mod members;
 pub use archive::export_portable_project;
 pub mod recovery;
@@ -508,6 +508,7 @@ pub struct StudioSessionData {
     /// project or just settings. Remember the caller's intent across clones.
     /// The header on disk stays byte-compatible with legacy settings.
     pub(crate) project_origin: bool,
+    pub(crate) separate_members: bool,
     pub active_studio_idx: usize,
     pub biome: LevelBiome,
     pub sun_angle_idx: usize,
@@ -541,6 +542,7 @@ impl PartialEq for StudioSessionData {
         fn content(data: &StudioSessionData) -> impl PartialEq + '_ {
             let StudioSessionData {
                 project_origin: _,
+                separate_members: _,
                 active_studio_idx,
                 biome,
                 sun_angle_idx,
@@ -778,7 +780,15 @@ impl StudioSessionData {
 
     /// Stores a studio document. Names are lowercase `[a-z0-9_-]`, at most 48 bytes.
     pub fn set_studio_doc(&mut self, name: &str, text: String) -> Result<(), String> {
-        check_studio_doc(&self.studio_docs, name, &text)?;
+        if self.separate_members {
+            archive::check_document(name, text.len())?;
+            check_studio_doc_budget(
+                self.studio_docs.len() + usize::from(!self.studio_docs.contains_key(name)),
+                0,
+            )?;
+        } else {
+            check_studio_doc(&self.studio_docs, name, &text)?;
+        }
         self.studio_docs.insert(name.to_owned(), text);
         Ok(())
     }
@@ -1044,6 +1054,7 @@ impl StudioSessionData {
 
         let mut data = Self {
             project_origin: true,
+            separate_members: false,
             active_studio_idx: 0,
             biome: LevelBiome::Alpine,
             sun_angle_idx: 0,

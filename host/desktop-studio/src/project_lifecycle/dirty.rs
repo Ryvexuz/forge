@@ -168,7 +168,7 @@ impl DesktopStudioApp {
         // The `audio_daw` project document holds the step pattern and the
         // whole DAW v2 project, so a project save also saves DAW v2 edits.
         let saved_audio = state.audio.borrow().clone().unwrap_or(None);
-        match project_docs::audio_daw::dirty_digest(self) {
+        match project_docs::audio_daw::tracking_digest(self) {
             Ok(current) if current == saved_audio => {}
             _ => dirty.push(StudioDoc::Daw),
         }
@@ -416,7 +416,7 @@ impl DesktopStudioApp {
         state
             .eda
             .set(project_docs::eda_board::dirty_digest(self).ok());
-        *state.audio.borrow_mut() = project_docs::audio_daw::dirty_digest(self).ok();
+        *state.audio.borrow_mut() = project_docs::audio_daw::tracking_digest(self).ok();
         *state.geo.borrow_mut() = project_docs::geo_scene::dirty_digest(self).ok();
         *state.saved_docs.borrow_mut() = docs_digest(&kept_docs(data));
     }

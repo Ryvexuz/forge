@@ -288,6 +288,7 @@ impl DesktopStudioApp {
             .unwrap_or(0);
         StudioSessionData {
             project_origin: true,
+            separate_members: false,
             active_studio_idx,
             biome: self.active_biome,
             sun_angle_idx: self.sun_angle_idx,
@@ -604,7 +605,11 @@ impl DesktopStudioApp {
     /// unassigned graph draft is kept: it is written in the `BSSESSION 5 draft=`
     /// envelope beside the live material and reopens as the same draft.
     pub(crate) fn capture_project_for_save(&self) -> Result<ProjectCapture, String> {
-        self.capture_project_to(None)
+        self.capture_project_to(
+            self.project_path()
+                .as_deref()
+                .filter(|p| session::archive::selected(p)),
+        )
     }
 
     pub(crate) fn capture_project_to(&self, path: Option<&Path>) -> Result<ProjectCapture, String> {

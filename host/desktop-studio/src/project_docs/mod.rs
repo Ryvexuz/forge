@@ -106,39 +106,52 @@ pub(crate) fn capture_all_to(
 ) -> Result<(), String> {
     // Capture everything before editing the caller's snapshot. A replacement
     // can free a slot or space needed by a different document captured earlier.
+    let separate = destination.is_some_and(crate::session::archive::selected);
     let changes = [
-        (image_doc::DOC_KEY, image_doc::capture(app)?),
+        (
+            image_doc::DOC_KEY,
+            if separate {
+                image_doc::capture_archive(app)?
+            } else {
+                image_doc::capture(app)?
+            },
+        ),
         (cad_part::DOC_KEY, cad_part::capture(app)?),
         (dcc_stage::DOC_KEY, dcc_stage::capture_to(app, destination)?),
         (media_ws::DOC_KEY, media_ws::capture(app)?),
         (sim_analysis::DOC_KEY, sim_analysis::capture(app)?),
         (dev_workspace::DOC_KEY, dev_workspace::capture(app)?),
         (eda_board::DOC_KEY, eda_board::capture(app)?),
-        (audio_daw::DOC_KEY, audio_daw::capture(app)?),
+        (
+            audio_daw::DOC_KEY,
+            if separate {
+                audio_daw::capture_archive(app)?
+            } else {
+                audio_daw::capture(app)?
+            },
+        ),
         (geo_scene::DOC_KEY, geo_scene::capture(app)?),
         (artifact_index::DOC_KEY, artifact_index::capture(app)?),
     ];
     let kept = data
         .studio_docs()
         .filter(|(key, _)| !PROJECT_DOC_KEYS.contains(key))
-        .map(|(_, text)| text.len());
+        .map(|(name, text)| (name, text.len()));
     let incoming = changes
         .iter()
-        .filter_map(|(_, value)| value.as_ref().map(String::len));
-    let separate = destination.is_some_and(crate::session::archive::selected);
-    let (count, bytes) = kept
-        .chain(incoming)
-        .fold((0, 0usize), |(count, bytes), len| {
-            (
-                count + 1,
-                if separate {
-                    bytes.max(len)
-                } else {
-                    bytes + len
-                },
-            )
-        });
+        .filter_map(|(name, value)| value.as_ref().map(|v| (*name, v.len())));
+    let mut count = 0;
+    let mut bytes = 0;
+    for (name, size) in kept.chain(incoming) {
+        count += 1;
+        if separate {
+            crate::session::archive::check_document(name, size)?;
+        } else {
+            bytes += size;
+        }
+    }
     crate::session::check_studio_doc_budget(count, bytes)?;
+    data.separate_members = separate;
     for (key, value) in changes {
         if let Some(text) = value {
             data.studio_docs.insert(key.to_owned(), text);
@@ -191,7 +204,11 @@ pub(crate) fn prepare_all_in(
     }
     let image_doc = data
         .studio_doc(image_doc::DOC_KEY)
-        .map(image_doc::prepare)
+        .map(if data.separate_members {
+            image_doc::prepare_archive
+        } else {
+            image_doc::prepare
+        })
         .transpose()
         .map_err(|e| format!("project document '{}' invalid: {e}", image_doc::DOC_KEY))?;
     let cad_part = data
@@ -238,7 +255,11 @@ pub(crate) fn prepare_all_in(
         .map_err(|e| format!("project document '{}' invalid: {e}", eda_board::DOC_KEY))?;
     let audio_daw = data
         .studio_doc(audio_daw::DOC_KEY)
-        .map(audio_daw::prepare)
+        .map(if data.separate_members {
+            audio_daw::prepare_archive
+        } else {
+            audio_daw::prepare
+        })
         .transpose()
         .map_err(|e| format!("project document '{}' invalid: {e}", audio_daw::DOC_KEY))?;
     let geo_scene = data
