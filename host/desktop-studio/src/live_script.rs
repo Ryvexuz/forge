@@ -1586,6 +1586,136 @@ mod job_tests {
         }
     }
 
+    mod snapshot_retention {
+        use super::*;
+        use crate::daw_workspace::{DAW_SAMPLE_RATE, samples_to_time};
+        use crate::studio_shell::StudioId;
+        use std::sync::Arc;
+        use timeline::time::Time;
+
+        fn song() -> (Folder, DesktopStudioApp) {
+            let folder = Folder::new();
+            let mut app = DesktopStudioApp::new_cpu_preview();
+            app.save_project_as(&folder.0.join("site.bssession"))
+                .unwrap();
+            app.select_studio(StudioId::Audio);
+            let ws = app.open_daw_workspace().unwrap();
+            ws.set_duration(samples_to_time(i64::from(DAW_SAMPLE_RATE)).unwrap())
+                .unwrap();
+            ws.import_wav_take(
+                "input",
+                Time(0),
+                include_bytes!("../../../domains/audio/daw/tests/fixtures/v2_project.master.wav"),
+            )
+            .unwrap();
+            (folder, app)
+        }
+
+        fn submit(app: &mut DesktopStudioApp) -> u64 {
+            let reply = app
+                .with_background_live_runs("daw_live_mixdown song", |app| {
+                    app.live_command(&["daw_live_mixdown", "song"])
+                })
+                .unwrap();
+            reply.strip_prefix("job=").unwrap().parse().unwrap()
+        }
+
+        fn ready(app: &mut DesktopStudioApp) {
+            let id = submit(app);
+            let jobs = app.bg_pool.join_all();
+            assert!(
+                jobs.iter().any(|j| j.job_id == id && j.succeeded),
+                "{jobs:?}"
+            );
+        }
+
+        fn edit(app: &mut DesktopStudioApp) {
+            app.daw_workspace_mut()
+                .unwrap()
+                .set_strip_gain("input", 0.5)
+                .unwrap();
+        }
+
+        fn unpublished(folder: &Folder, app: &mut DesktopStudioApp, status: &str) {
+            app.drain_completions();
+            assert!(app.mode_status.contains(status), "{}", app.mode_status);
+            assert!(app.artifact_index().unwrap().is_empty());
+            assert!(!folder.0.join("site_artifacts").exists());
+        }
+
+        #[test]
+        fn cancelling_queued_mix_releases_original_audio_before_owner_drain() {
+            let (folder, mut app) = song();
+            app.bg_pool.set_max_concurrent(1);
+            let (release, gate) = mpsc::channel::<()>();
+            let blocker = app
+                .bg_pool
+                .spawn_job("hold worker", move |_| {
+                    gate.recv_timeout(TIMEOUT).map_err(|e| e.to_string())?;
+                    Ok("released".into())
+                })
+                .unwrap();
+            let ws = app.daw_workspace().unwrap();
+            let bytes = ws.save_daw_bytes().unwrap();
+            let original = Arc::downgrade(&ws.project_snapshot());
+            let id = submit(&mut app);
+            assert_eq!(app.bg_pool.queued_count(), 1);
+            let observer = app.bg_pool.observe(id).unwrap();
+            edit(&mut app);
+            assert_eq!(original.upgrade().unwrap().save().unwrap(), bytes);
+            app.jobs_panel.refresh_jobs(&app.bg_pool);
+            assert!(app.jobs_panel.cancel_job_in_pool(id, &app.bg_pool));
+            assert_eq!(app.bg_pool.queued_count(), 0);
+            assert!(observer.cancellation_requested());
+            assert!(
+                original.upgrade().is_none(),
+                "cancelled job retained the old song"
+            );
+            release.send(()).unwrap();
+            assert!(app.bg_pool.take_job(blocker).unwrap().wait().succeeded);
+            unpublished(&folder, &mut app, "Cancelled live run");
+            assert_eq!(
+                app.daw_workspace().unwrap().strip_gain("input").unwrap(),
+                Some(0.5)
+            );
+        }
+
+        #[test]
+        fn ready_mix_releases_unloaded_song_and_rejects_identical_replacement() {
+            let (folder, mut app) = song();
+            let ws = app.daw_workspace().unwrap();
+            let bytes = ws.save_daw_bytes().unwrap();
+            let original = Arc::downgrade(&ws.project_snapshot());
+            ready(&mut app);
+            app.close_daw_workspace().unwrap();
+            assert!(
+                original.upgrade().is_none(),
+                "ready job retained a closed song"
+            );
+            let ws = app.open_daw_workspace().unwrap();
+            ws.load_daw_bytes(&bytes).unwrap();
+            assert_eq!(ws.save_daw_bytes().unwrap(), bytes);
+            unpublished(&folder, &mut app, "discarded");
+        }
+
+        #[test]
+        fn edit_after_mix_finished_discards_it_and_current_retry_publishes() {
+            let (folder, mut app) = song();
+            ready(&mut app);
+            // No test-held Arc or Weak may force copy-on-write for this edit.
+            edit(&mut app);
+            unpublished(&folder, &mut app, "discarded");
+            ready(&mut app);
+            app.drain_completions();
+            assert!(
+                !app.artifact_index().unwrap().is_empty(),
+                "{}",
+                app.mode_status
+            );
+            assert!(app.check_project_artifacts().unwrap().is_clean());
+        }
+    }
+
     mod late_publication {
         use super::*;
         use crate::geo_real_import::GEO_IMPORTED_TERRAIN_DOC_KEY as TERRAIN;

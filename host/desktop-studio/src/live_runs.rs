@@ -280,7 +280,10 @@ fn watch_live_inputs(
             use crate::live_adapters::daw_mixdown::capture_inserts;
 
             let ws = app.daw_workspace().ok_or("no DAW song is open")?;
-            let project = ws.project_snapshot();
+            // Keep allocation identity, not the PCM owned by a cancelled or
+            // finished render. This weak reference also prevents Arc::get_mut
+            // from editing a ready result's source in place before adoption.
+            let project = Arc::downgrade(&ws.project_snapshot());
             let bpm = ws.bpm().to_bits();
             let plugins = capture_inserts(ws).map_err(|e| e.to_string())?;
             Ok(Box::new(move |app| {
@@ -289,7 +292,7 @@ fn watch_live_inputs(
                 };
                 // Master controls live outside Project. Normalization absorbs
                 // positive gain, but a muted master cannot be delivered.
-                Ok(Arc::ptr_eq(&project, &ws.project_snapshot())
+                Ok(project.ptr_eq(&Arc::downgrade(&ws.project_snapshot()))
                     && bpm == ws.bpm().to_bits()
                     && !ws.master_mute()
                     && ws.master_gain() != 0.0
