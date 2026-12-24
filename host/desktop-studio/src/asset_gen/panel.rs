@@ -444,8 +444,8 @@ impl AssetGenStudioController {
                 Ok(job_id) => {
                     let state = self
                         .jobs()
-                        .iter()
-                        .find(|job| job.job_id == job_id)
+                        .last()
+                        .filter(|job| job.job_id == job_id)
                         .map_or(AssetGenJobState::Queued, |job| job.state);
                     AssetGenPanelEvent::JobSubmitted { job_id, state }
                 }
