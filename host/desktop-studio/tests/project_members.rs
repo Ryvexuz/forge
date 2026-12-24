@@ -523,3 +523,53 @@ fn a_valid_checksum_never_authorizes_an_unknown_version_or_path() {
         assert_eq!(fs::read_to_string(&project).unwrap(), root);
     }
 }
+
+#[test]
+fn only_one_concurrent_export_publishes_and_no_staging_folder_remains() {
+    let dir = Folder::new();
+    let a = dir.project("a", "first.bsproject");
+    let b = dir.project("b", "second.bsproject");
+    data(&[("notes", NOTES)]).save_to_path(&a).unwrap();
+    data(&[("notes", PLAN)]).save_to_path(&b).unwrap();
+    let out = dir.0.join("export");
+    let start = std::sync::Barrier::new(2);
+    let export = |path: &Path| {
+        start.wait();
+        export_portable_project(path, &out)
+    };
+    let (first, second) = std::thread::scope(|scope| {
+        let worker = scope.spawn(|| export(&a));
+        let second = export(&b);
+        (worker.join().unwrap(), second)
+    });
+    let (file, notes) = match (first, second) {
+        (Ok(path), Err(_)) => (path, NOTES),
+        (Err(_), Ok(path)) => (path, PLAN),
+        result => panic!("expected one published export, got {result:?}"),
+    };
+    assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 3);
+    assert_eq!(fs::read_dir(&out).unwrap().count(), 2);
+    assert_eq!(
+        StudioSessionData::load_from_path(&file)
+            .unwrap()
+            .studio_doc("notes"),
+        Some(notes)
+    );
+}
+
+#[test]
+fn retained_document_edits_removals_and_reverts_compare_with_the_saved_revision() {
+    let dir = Folder::new();
+    let project = dir.project("saved", "test.bsproject");
+    let mut app = app_with_docs();
+    app.save_project_as(&project).unwrap();
+    assert!(app.dirty_documents().is_empty());
+    app.set_project_doc("lab_notes", "new".into()).unwrap();
+    assert!(!app.dirty_documents().is_empty());
+    app.set_project_doc("lab_notes", NOTES.into()).unwrap();
+    assert!(app.dirty_documents().is_empty());
+    assert_eq!(app.remove_project_doc("lab_notes").as_deref(), Some(NOTES));
+    assert!(!app.dirty_documents().is_empty());
+    app.set_project_doc("lab_notes", NOTES.into()).unwrap();
+    assert!(app.dirty_documents().is_empty());
+}
