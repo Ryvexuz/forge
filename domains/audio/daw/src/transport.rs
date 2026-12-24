@@ -123,7 +123,9 @@ mod live {
         /// then returns the PCM16 frames captured after playback started.
         /// `capture` must be open and unstarted. The input is aligned to the
         /// first device callback after start, within one input buffer;
-        /// output latency is not compensated.
+        /// output latency is not compensated. Acquisition ends once the take
+        /// is full, before conversion or output drain. Call `capture.finish()`
+        /// to collect evidence, including any drops that occurred during it.
         pub fn record<S: Sink>(
             &mut self,
             sink: &mut S,
@@ -138,6 +140,29 @@ mod live {
             }
             let mut raw = vec![0.0_f32; frames * CHANNELS];
             capture.start()?;
+            let result = self.record_into(sink, capture, &mut raw, timeout);
+            // Stop before PCM conversion and evidence collection. Even a
+            // failed output or timed-out read must give up the input device.
+            let stopped = capture.stop();
+            let report = result?;
+            stopped?;
+            let pcm = raw
+                .as_chunks::<CHANNELS>()
+                .0
+                .iter()
+                .map(|f| [pcm16(f[0]), pcm16(f[1])])
+                .collect();
+            Ok((report, pcm))
+        }
+
+        fn record_into<S: Sink>(
+            &mut self,
+            sink: &mut S,
+            capture: &mut Capture,
+            raw: &mut [f32],
+            timeout: Duration,
+        ) -> Result<PlayReport> {
+            let frames = raw.len() / CHANNELS;
             let before = sink.xruns();
             let end = self.cursor.saturating_add(frames).min(self.frames());
             let mut report = PlayReport {
@@ -152,18 +177,17 @@ mod live {
                 self.cursor += n;
                 report.blocks += 1;
                 report.frames += n as u64;
-                let ready = (capture.available_frames() * CHANNELS).min(raw.len() - filled);
-                filled += capture.read(&mut raw[filled..filled + ready])? * CHANNELS;
+                if filled < raw.len() {
+                    let ready = (capture.available_frames() * CHANNELS).min(raw.len() - filled);
+                    filled += capture.read(&mut raw[filled..filled + ready])? * CHANNELS;
+                    if filled == raw.len() {
+                        capture.stop()?;
+                    }
+                }
             }
             capture.read_exact(&mut raw[filled..], timeout)?;
             report.xruns = sink.xruns() - before;
-            let pcm = raw
-                .as_chunks::<CHANNELS>()
-                .0
-                .iter()
-                .map(|f| [pcm16(f[0]), pcm16(f[1])])
-                .collect();
-            Ok((report, pcm))
+            Ok(report)
         }
     }
 

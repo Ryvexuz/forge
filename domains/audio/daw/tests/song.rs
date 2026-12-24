@@ -589,6 +589,37 @@ fn live_record_captures_an_overdub_take_while_playing() {
 }
 
 #[test]
+fn rejected_output_does_not_leave_the_input_running() {
+    let case = "rejected_output_does_not_leave_the_input_running";
+    if !in_child(case) {
+        assert!(child(case, "dummy").status().unwrap().success());
+        return;
+    }
+    let bounce = Bounce {
+        master: include_bytes!(
+            "../../../../platform/mediaio/tests/fixtures/wav/golden_s16_stereo_48k.wav"
+        )
+        .to_vec(),
+        stems: Vec::new(),
+    };
+    let mut transport = Transport::from_bounce(&bounce, 512).unwrap();
+    let cfg = audio_device::config::default_profile().unwrap();
+    let mut capture = audio_device::backend::Capture::open(&cfg).unwrap();
+    let mut sink = DeviceSink::open_default(44_100, 2, 512).unwrap();
+    let error = transport
+        .record(&mut sink, &mut capture, 512, Duration::from_secs(30))
+        .unwrap_err();
+    assert!(error.contains("block format"), "{error}");
+    assert_eq!(sink.frames_written(), 0);
+    assert_eq!(transport.position(), t(0));
+    assert!(
+        capture.start().is_err(),
+        "failed take still acquiring input"
+    );
+    assert_eq!(capture.finish().unwrap().frames_read, 0);
+}
+
+#[test]
 fn transport_is_generic_over_the_offline_null_sink() {
     // The transport is generic over any sink, including the offline NullSink.
     let mut transport = Transport::from_bounce(&song().bounce, 1024).unwrap();
