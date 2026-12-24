@@ -426,6 +426,58 @@ fn changed_source_during_audio_read_aborts_and_cleans_staging() {
     edit.verify_cleanup(&app, &saved, db);
 }
 
+fn occupied_during_read(cancel: bool, replace: bool) {
+    let edit = Edit::new();
+    let (mut app, gate) = Gate::setup(&edit);
+    let saved = fs::read(edit.project()).unwrap();
+    let db = app.workspace.context.doc.db.records().count();
+    let id = start(&mut app);
+    gate.during_audio_read(&mut app, id);
+    let area = edit.0.join("project/edit_artifacts/live/media");
+    let stage = fs::read_dir(&area).unwrap().next().unwrap().unwrap().path();
+    let bridge = stage.join("bridge");
+    assert_eq!(fs::read_dir(&bridge).unwrap().count(), 0);
+    if replace {
+        fs::rename(&bridge, edit.0.join("original")).unwrap();
+        fs::create_dir(&bridge).unwrap();
+    }
+    let notes = bridge.join("notes.txt");
+    fs::write(&notes, b"another writer").unwrap();
+    if cancel {
+        assert!(app.bg_pool.request_cancel(id));
+    }
+    gate.release();
+    let (ok, summary) = finish(&mut app, id);
+    assert_eq!(fs::read(&notes).unwrap(), b"another writer");
+    assert_eq!(fs::read_dir(&bridge).unwrap().count(), 1, "{summary}");
+    assert!(!ok, "wrote into occupied staging: {summary}");
+    assert!(!area.join("reel").exists());
+    assert_eq!(fs::read(edit.project()).unwrap(), saved);
+    assert!(app.artifact_index().unwrap().is_empty());
+    assert_eq!(app.workspace.context.doc.db.records().count(), db);
+    // A blocked private directory must not reserve the final run name.
+    let retry = start(&mut app);
+    let (ok, summary) = finish(&mut app, retry);
+    assert!(ok, "{summary}");
+    assert_eq!(app.check_project_artifacts().unwrap().intact, 4);
+    assert_eq!(fs::read(notes).unwrap(), b"another writer");
+}
+
+#[test]
+fn prework_cancellation_does_not_erase_an_unclaimed_file() {
+    occupied_during_read(true, false);
+}
+
+#[test]
+fn prework_rechecks_the_original_directory_before_writing() {
+    occupied_during_read(false, false);
+}
+
+#[test]
+fn prework_never_writes_into_a_replacement_directory() {
+    occupied_during_read(false, true);
+}
+
 #[test]
 fn revocation_on_the_worker_takes_precedence_over_missing_file_metadata() {
     let edit = Edit::new();

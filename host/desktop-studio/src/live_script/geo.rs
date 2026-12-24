@@ -85,7 +85,7 @@ fn terrain_run(
             let mut terrain = load()?;
             terrain.asset_name = name;
             let spec = geo_terrain::geo_terrain_spec!(geo_terrain_bridge, terrain);
-            run_geo_terrain(ctx, &spec, &source, dir, db)
+            run_geo_terrain(ctx, &spec, &source, dir.begin()?, db)
         }),
     }
 }

@@ -657,16 +657,18 @@ impl JobsPanelState {
     }
 
     /// Until the owner publishes, a successful worker can still be cancelled.
-    pub(crate) fn register_publication<T, E>(&mut self, job: &BridgeJob<T, E>)
+    pub(crate) fn register_publication<T, E>(&mut self, job: &BridgeJob<T, E>) -> JobCancelToken
     where
         T: Send + 'static,
         E: fmt::Display + Send + 'static,
     {
         let job_id = job.job_id();
         let token = job.cancel_token();
-        self.register_cancel_fn(job_id, move || token.cancel());
+        let cancel = JobCancelToken::new(move || token.cancel());
+        self.register_cancel_token(job_id, cancel.clone());
         self.publications
             .insert(job_id, Publication::Pending(job.observer()));
+        cancel
     }
 
     /// Preserve the owner's outcome across worker refreshes, until pruning.

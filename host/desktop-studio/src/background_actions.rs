@@ -1145,7 +1145,8 @@ impl DesktopStudioApp {
     /// Starts importing `path` in the background and returns the job number.
     ///
     /// A missing file or an oversized GLB is refused here, and an import that is
-    /// already running then goes on. Later failures are shown in the status line.
+    /// already running then goes on. Later failures appear in Jobs (F9), and
+    /// on the status line if no newer action has taken it over.
     pub fn start_mesh_import(&mut self, format: MeshFormat, path: &Path) -> Result<u64, String> {
         let source = check_mesh_file(format, path)?;
         let file_name = path

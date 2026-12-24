@@ -94,7 +94,7 @@ pub(super) fn prepare_media_delivery(
                     workspace.set_title(title, start)?;
                 }
             }
-            let result = run_media_delivery(ctx, &mut workspace, &options, dir, db)?;
+            let result = run_media_delivery(ctx, &mut workspace, &options, dir.begin()?, db)?;
             for file in bound.values() {
                 access.check(&file.path)?;
             }

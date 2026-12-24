@@ -177,8 +177,13 @@ impl DesktopStudioApp {
     }
 
     /// A loaded project brings its studio documents with it.
-    pub(crate) fn apply_project_docs(&self, data: &StudioSessionData) {
-        *self.project.docs.borrow_mut() = kept_docs(data);
+    pub(crate) fn apply_project_docs(&self, data: &StudioSessionData, keep_terrain: bool) {
+        let mut docs = kept_docs(data);
+        let key = crate::geo_real_import::GEO_IMPORTED_TERRAIN_DOC_KEY;
+        if keep_terrain && let Some(terrain) = self.project_doc(key) {
+            docs.insert(key.to_owned(), terrain);
+        }
+        *self.project.docs.borrow_mut() = docs;
     }
 
     /// Name a project that does not exist yet. Save creates it.
@@ -258,6 +263,7 @@ impl DesktopStudioApp {
         // Overwrite permission never carries into another project: Save As
         // replaces only the project that is open (see `write_project`).
         let mut next = Self::init_preview(self.corrupt_mode, self.gpu_vis.is_some());
+        next.bg_pool.inherit_window(&self.bg_pool);
         // The caller's grant still applies during preparation of the new project.
         next.session_files.policy = self.session_files.policy.clone();
         next.paused = self.paused;
