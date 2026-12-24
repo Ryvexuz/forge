@@ -206,7 +206,10 @@ struct ActiveAction {
 /// Changes to the contents, including the worker's own files, are expected.
 #[derive(Debug)]
 struct DirectoryIdentity {
-    metadata: fs::Metadata,
+    id: foundation::file_id::FileId,
+    // Keep creation time alongside FileId to detect reuse if the directory
+    // cannot be pinned open.
+    created: Option<std::time::SystemTime>,
     // Keep the inode from being recycled on unlink where permissions allow
     // opening the directory. A writable folder need not be readable.
     #[cfg(unix)]
@@ -214,27 +217,32 @@ struct DirectoryIdentity {
 }
 
 impl DirectoryIdentity {
-    fn new(_path: &Path, metadata: fs::Metadata) -> Self {
-        Self {
-            metadata,
+    fn new(path: &Path, metadata: &fs::Metadata) -> Result<Self, String> {
+        let id = foundation::file_id::FileId::from_path(path)
+            .map_err(|e| format!("inspect output folder {}: {e}", path.display()))?;
+        Ok(Self {
+            id,
+            created: metadata.created().ok(),
             #[cfg(unix)]
-            _pin: fs::read_dir(_path).ok(),
-        }
+            _pin: fs::read_dir(path).ok(),
+        })
     }
 
-    fn matches(&self, current: &fs::Metadata) -> bool {
-        let old = &self.metadata;
+    fn matches(&self, path: &Path, current: &fs::Metadata) -> bool {
+        let Ok(id) = foundation::file_id::FileId::from_path(path) else {
+            return false;
+        };
+        if self.id != id {
+            return false;
+        }
         #[cfg(unix)]
         {
-            use std::os::unix::fs::MetadataExt;
-            old.dev() == current.dev()
-                && old.ino() == current.ino()
-                && old.created().ok() == current.created().ok()
+            self.created == current.created().ok()
         }
         #[cfg(not(unix))]
         {
-            old.created()
-                .is_ok_and(|time| current.created().ok() == Some(time))
+            self.created
+                .is_some_and(|time| current.created().ok() == Some(time))
         }
     }
 }
@@ -270,9 +278,13 @@ impl FolderRevision {
     }
 
     pub(crate) fn capture(path: &Path) -> Result<Self, String> {
+        let identity = match Self::inspect(path)? {
+            Some(m) => Some(DirectoryIdentity::new(path, &m)?),
+            None => None,
+        };
         Ok(Self {
             path: path.to_owned(),
-            identity: Self::inspect(path)?.map(|m| DirectoryIdentity::new(path, m)),
+            identity,
         })
     }
 
@@ -283,7 +295,7 @@ impl FolderRevision {
     pub(crate) fn check(&self) -> Result<(), String> {
         match (&self.identity, Self::inspect(&self.path)?) {
             (None, None) => Ok(()),
-            (Some(old), Some(now)) if old.matches(&now) => Ok(()),
+            (Some(old), Some(now)) if old.matches(&self.path, &now) => Ok(()),
             _ => Err(format!("output folder changed: {}", self.path.display())),
         }
     }
@@ -374,7 +386,7 @@ impl StagingPlan {
         Ok(StagingDir {
             path: self.path.clone(),
             parent,
-            identity: DirectoryIdentity::new(&self.path, identity),
+            identity: DirectoryIdentity::new(&self.path, &identity)?,
             keep: Cell::new(false),
         })
     }
@@ -465,7 +477,7 @@ impl StagingDir {
 
     fn check_identity(&self, current: &fs::Metadata) -> Result<(), String> {
         let path = &self.path;
-        if !current.is_dir() || is_link(current) || !self.identity.matches(current) {
+        if !current.is_dir() || is_link(current) || !self.identity.matches(path, current) {
             return Err(format!("staging folder {} was replaced", path.display()));
         }
         Ok(())
@@ -540,38 +552,53 @@ impl State {
 /// but never follow an output leaf that was replaced by a symlink.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct FileRevision {
+    id: foundation::file_id::FileId,
     len: u64,
     modified: Option<std::time::SystemTime>,
     permissions: fs::Permissions,
     #[cfg(unix)]
-    identity: (u64, u64, i64, i64),
+    ctime: (i64, i64),
     #[cfg(not(unix))]
     created: Option<std::time::SystemTime>,
 }
 
 impl FileRevision {
-    pub(crate) fn capture(meta: &fs::Metadata) -> Self {
+    pub(crate) fn capture(id: foundation::file_id::FileId, meta: &fs::Metadata) -> Self {
         #[cfg(unix)]
         use std::os::unix::fs::MetadataExt;
         Self {
+            id,
             len: meta.len(),
             modified: meta.modified().ok(),
             permissions: meta.permissions(),
             #[cfg(unix)]
-            identity: (meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec()),
+            ctime: (meta.ctime(), meta.ctime_nsec()),
             #[cfg(not(unix))]
             created: meta.created().ok(),
         }
     }
 
+    pub(crate) fn from_file(file: &File) -> std::io::Result<Self> {
+        let meta = file.metadata()?;
+        let id = foundation::file_id::FileId::from_file(file)?;
+        Ok(Self::capture(id, &meta))
+    }
+
     pub(crate) fn unchanged(&self, path: &Path) -> bool {
-        fs::metadata(path).is_ok_and(|meta| meta.is_file() && *self == Self::capture(&meta))
+        File::open(path).is_ok_and(|file| {
+            file.metadata().is_ok_and(|meta| meta.is_file())
+                && Self::from_file(&file).is_ok_and(|now| *self == now)
+        })
     }
 }
 
 pub(crate) fn output_revision(path: &Path) -> Result<Option<FileRevision>, String> {
     match fs::symlink_metadata(path) {
-        Ok(meta) if meta.is_file() && !is_link(&meta) => Ok(Some(FileRevision::capture(&meta))),
+        Ok(meta) if meta.is_file() && !is_link(&meta) => {
+            let id = foundation::file_id::FileId::from_path(path)
+                .map_err(|e| format!("inspect output {}: {e}", path.display()))?;
+            Ok(Some(FileRevision::capture(id, &meta)))
+        }
         Ok(_) => Err(format!(
             "output changed or is not a file: {}",
             path.display()
@@ -600,18 +627,14 @@ impl StagedFiles {
             .0
             .get(path)
             .ok_or_else(|| format!("unstaged file: {}", path.display()))?;
-        let meta = file
-            .metadata()
-            .map_err(|e| format!("{}: {e}", path.display()))?;
-        Ok(FileRevision::capture(&meta))
+        FileRevision::from_file(file).map_err(|e| format!("{}: {e}", path.display()))
     }
 
     pub(crate) fn check(&self, label: &str) -> Result<(), String> {
         for (path, file) in &self.0 {
-            let meta = file
-                .metadata()
-                .map_err(|e| format!("{}: {e}", path.display()))?;
-            if output_revision(path)? != Some(FileRevision::capture(&meta)) {
+            let owned =
+                FileRevision::from_file(file).map_err(|e| format!("{}: {e}", path.display()))?;
+            if output_revision(path)? != Some(owned) {
                 return Err(format!("staged {label} changed: {}", path.display()));
             }
         }
@@ -630,19 +653,18 @@ impl StagedFiles {
                 return true;
             }
             if let Ok(meta) = file.metadata() {
-                remove_payload(path, &meta);
+                remove_payload(path, file, &meta);
             }
             false
         });
     }
 }
 
-fn remove_payload(path: &Path, meta: &fs::Metadata) {
-    #[cfg(not(unix))]
-    if meta.created().is_err() {
+fn remove_payload(path: &Path, file: &File, meta: &fs::Metadata) {
+    let Ok(id) = foundation::file_id::FileId::from_file(file) else {
         return;
-    }
-    let owned = FileRevision::capture(meta);
+    };
+    let owned = FileRevision::capture(id, meta);
     let same =
         |candidate: &Path| matches!(output_revision(candidate), Ok(Some(now)) if now == owned);
     if same(path) {
@@ -668,15 +690,19 @@ fn remove_payload(path: &Path, meta: &fs::Metadata) {
 
 /// Refuses a file that cannot be imported, without reading it.
 fn check_mesh_file(format: MeshFormat, path: &Path) -> Result<FileRevision, String> {
-    let meta =
-        std::fs::metadata(path).map_err(|e| format!("cannot open {}: {e}", path.display()))?;
+    let file = File::open(path).map_err(|e| format!("cannot open {}: {e}", path.display()))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("cannot open {}: {e}", path.display()))?;
     if !meta.is_file() {
         return Err(format!("{} is not a file", path.display()));
     }
     if format == MeshFormat::Glb {
         check_glb_size(path, meta.len(), MAX_GLB_BYTES)?;
     }
-    Ok(FileRevision::capture(&meta))
+    let id = foundation::file_id::FileId::from_file(&file)
+        .map_err(|e| format!("cannot open {}: {e}", path.display()))?;
+    Ok(FileRevision::capture(id, &meta))
 }
 
 fn check_glb_size(path: &Path, bytes: u64, max_bytes: u64) -> Result<(), String> {
@@ -715,7 +741,7 @@ fn read_mesh_bytes(
     check_size(source.len)?;
     let mut file = File::open(path).map_err(failed)?;
     let changed = || format!("{label} source changed while reading {}", path.display());
-    if source != FileRevision::capture(&file.metadata().map_err(failed)?) {
+    if source != FileRevision::from_file(&file).map_err(failed)? {
         return Err(changed());
     }
     let mut bytes = Vec::new();
@@ -733,7 +759,7 @@ fn read_mesh_bytes(
         return Err("cancelled".into());
     }
     let grew = file.read(&mut [0u8; 1]).map_err(failed)? != 0;
-    let after = FileRevision::capture(&file.metadata().map_err(failed)?);
+    let after = FileRevision::from_file(&file).map_err(failed)?;
     if grew {
         check_size(after.len.max(source.len + 1))?;
     }

@@ -396,6 +396,7 @@ impl ArtifactImporter {
             )));
         }
 
+        let meta_id = foundation::file_id::FileId::from_path(path).map_err(|err| reject(err.to_string()))?;
         let limit = MAX_SAVED_ARTIFACT_BYTES as u64;
         if meta.len() > limit {
             return Err(reject(format!(
@@ -404,7 +405,7 @@ impl ArtifactImporter {
             )));
         }
         let source = ArtifactFile::open(&canon_path).map_err(reject)?;
-        if !same_entry(&meta, &source.original) {
+        if meta_id != source.original_id {
             return Err(reject("saved artifact changed while opening".into()));
         }
         let mut bytes = Vec::new();
@@ -541,23 +542,10 @@ fn stage_artifact_bytes(
 /// or an edit to the original object, cannot change the source of a plan.
 pub(super) struct ArtifactFile {
     path: PathBuf,
-    parent: fs::Metadata,
+    parent_id: foundation::file_id::FileId,
+    original_id: foundation::file_id::FileId,
     original: fs::Metadata,
     pub(super) file: fs::File,
-}
-
-fn same_entry(old: &fs::Metadata, now: &fs::Metadata) -> bool {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        old.dev() == now.dev() && old.ino() == now.ino()
-    }
-    #[cfg(not(unix))]
-    {
-        // Stable std lacks Windows file indexes. An unavailable timestamp
-        // is not evidence that two directory entries are the same.
-        matches!((old.created(), now.created()), (Ok(a), Ok(b)) if a == b)
-    }
 }
 
 #[cfg(windows)]
@@ -581,7 +569,9 @@ fn refuse_reparse_directories(dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn artifact_meta(path: &Path) -> Result<(fs::Metadata, fs::Metadata), String> {
+fn artifact_meta(
+    path: &Path,
+) -> Result<(foundation::file_id::FileId, foundation::file_id::FileId, fs::Metadata), String> {
     let dir = path.parent().ok_or("staged path has no directory")?;
     #[cfg(windows)]
     refuse_reparse_directories(dir)?;
@@ -591,21 +581,26 @@ fn artifact_meta(path: &Path) -> Result<(fs::Metadata, fs::Metadata), String> {
     if is_link(&parent) || is_link(&meta) || !meta.is_file() {
         return Err("expected a regular artifact file without links".into());
     }
-    Ok((parent, meta))
+    let parent_id = foundation::file_id::FileId::from_path(dir).map_err(|err| err.to_string())?;
+    let meta_id = foundation::file_id::FileId::from_path(path).map_err(|err| err.to_string())?;
+    Ok((parent_id, meta_id, meta))
 }
 
 impl ArtifactFile {
     pub(super) fn open(path: &Path) -> Result<Self, String> {
         let path = std::path::absolute(path).map_err(|e| e.to_string())?;
-        let (parent, original) = artifact_meta(&path)?;
+        let (parent_id, original_id, original) = artifact_meta(&path)?;
         let file = fs::File::open(&path).map_err(|err| err.to_string())?;
         let opened = file.metadata().map_err(|err| err.to_string())?;
-        if !opened.is_file() || !same_entry(&original, &opened) {
+        let opened_id =
+            foundation::file_id::FileId::from_file(&file).map_err(|err| err.to_string())?;
+        if !opened.is_file() || original_id != opened_id {
             return Err("artifact file changed while opening".into());
         }
         Ok(Self {
             path,
-            parent,
+            parent_id,
+            original_id,
             original,
             file,
         })
@@ -616,9 +611,9 @@ impl ArtifactFile {
     }
 
     pub(super) fn check_name(&self) -> Result<(), String> {
-        let (parent, meta) = artifact_meta(&self.path)?;
-        if !same_entry(&self.parent, &parent)
-            || !same_entry(&self.original, &meta)
+        let (parent_id, meta_id, meta) = artifact_meta(&self.path)?;
+        if self.parent_id != parent_id
+            || self.original_id != meta_id
             || self.len() != meta.len()
             || self.original.modified().ok() != meta.modified().ok()
         {

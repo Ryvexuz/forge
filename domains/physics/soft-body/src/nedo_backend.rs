@@ -104,6 +104,7 @@ impl NedoSoftBodyProblem {
     }
 
     /// Builds an `(nx x ny)` planar cloth grid in XZ (`y = height_y`) with optional pinned top row.
+    #[allow(clippy::too_many_arguments)]
     #[must_use]
     pub fn cloth_grid(
         nx: usize,
@@ -164,6 +165,7 @@ impl NedoSoftBodyProblem {
     }
 
     /// Unseen-topology annular ring cloth mesh pinned along the inner circle.
+    #[allow(clippy::too_many_arguments)]
     #[must_use]
     pub fn cloth_annulus(
         n_theta: usize,
@@ -221,6 +223,7 @@ impl NedoSoftBodyProblem {
     }
 
     /// Unseen-topology cylindrical sleeve cloth mesh pinned at its upper rim.
+    #[allow(clippy::too_many_arguments)]
     #[must_use]
     pub fn cloth_cylinder(
         n_theta: usize,
@@ -277,6 +280,7 @@ impl NedoSoftBodyProblem {
     }
 
     /// Conformal 5-tet-per-hex box volume pinned at `i == 0` (`x = 0`).
+    #[allow(clippy::too_many_arguments)]
     #[must_use]
     pub fn tet_box(
         nx: usize,
@@ -1256,6 +1260,7 @@ fn build_tet_rest(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn init_gpu_pipeline(
     tier: NedoComputeTier,
     gpu_context: Option<Arc<GpuContext>>,

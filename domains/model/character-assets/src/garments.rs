@@ -251,8 +251,8 @@ fn build_camisole_straps(
                 }
             }
         }
-        for s in 1..(n_seg - 1) {
-            spine[s] = push_outside_safe(body_skin, torso_tris, spine[s], 0.0018, false);
+        for p in &mut spine[1..n_seg - 1] {
+            *p = push_outside_safe(body_skin, torso_tris, *p, 0.0018, false);
         }
 
         let mut rings = Vec::with_capacity(n_seg);

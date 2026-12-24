@@ -859,14 +859,13 @@ impl PlayerSource {
     fn capture(exe_override: Option<&Path>) -> Result<Self, String> {
         let path = resolve_broadsword_game_exe(exe_override)?;
         let path = std::path::absolute(&path).map_err(|e| io_error(&path, e))?;
-        let meta = fs::metadata(&path).map_err(|e| io_error(&path, e))?;
+        let file = fs::File::open(&path).map_err(|e| io_error(&path, e))?;
+        let meta = file.metadata().map_err(|e| io_error(&path, e))?;
         if !meta.is_file() {
             return Err(format!("game executable is not a file: {}", path.display()));
         }
-        Ok(Self {
-            path,
-            revision: FileRevision::capture(&meta),
-        })
+        let revision = FileRevision::from_file(&file).map_err(|e| io_error(&path, e))?;
+        Ok(Self { path, revision })
     }
 
     fn changed(&self) -> String {
@@ -898,7 +897,7 @@ impl PlayerSource {
         self.check()?;
         let mut input = fs::File::open(&self.path).map_err(failed)?;
         let meta = input.metadata().map_err(failed)?;
-        if self.revision != FileRevision::capture(&meta) {
+        if self.revision != FileRevision::from_file(&input).map_err(failed)? {
             return Err(self.changed());
         }
         let mut bytes = Vec::new();
@@ -917,7 +916,7 @@ impl PlayerSource {
             step(0.35 + 0.2 * progress, "copying the game")?;
         }
         if input.read(&mut [0]).map_err(failed)? != 0
-            || self.revision != FileRevision::capture(&input.metadata().map_err(failed)?)
+            || self.revision != FileRevision::from_file(&input).map_err(failed)?
         {
             return Err(self.changed());
         }
@@ -960,8 +959,7 @@ struct FileStamp {
     size: u64,
     modified: Option<std::time::SystemTime>,
     permissions: fs::Permissions,
-    #[cfg(unix)]
-    identity: (u64, u64),
+    id: foundation::file_id::FileId,
     #[cfg(not(unix))]
     created: Option<std::time::SystemTime>,
 }
@@ -1015,15 +1013,12 @@ fn stamp(file: &Path, meta: &fs::Metadata) -> Result<FileStamp, String> {
     if !meta.is_file() {
         return Err(format!("{} is not a regular package file", file.display()));
     }
+    let id = foundation::file_id::FileId::from_path(file).map_err(|e| io_error(file, e))?;
     Ok(FileStamp {
         size: meta.len(),
         modified: meta.modified().ok(),
         permissions: meta.permissions(),
-        #[cfg(unix)]
-        identity: {
-            use std::os::unix::fs::MetadataExt;
-            (meta.dev(), meta.ino())
-        },
+        id,
         #[cfg(not(unix))]
         created: meta.created().ok(),
     })

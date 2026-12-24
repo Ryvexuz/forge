@@ -1612,46 +1612,48 @@ fn ensure_target_not_symlink_or_dir(
     }
 }
 
-// Keep the original inode until registration succeeds. The backup must also
-// be tracked when installation of its replacement has not yet succeeded.
+#[derive(Clone)]
+struct TrackedFile {
+    id: foundation::file_id::FileId,
+    meta: fs::Metadata,
+}
+
+impl TrackedFile {
+    fn from_path(path: &Path) -> std::io::Result<Self> {
+        let meta = fs::symlink_metadata(path)?;
+        let id = foundation::file_id::FileId::from_path(path)?;
+        Ok(Self { id, meta })
+    }
+
+    fn from_file(file: &fs::File) -> std::io::Result<Self> {
+        let meta = file.metadata()?;
+        let id = foundation::file_id::FileId::from_file(file)?;
+        Ok(Self { id, meta })
+    }
+}
+
+// Keep the original file identity until registration succeeds. The backup must
+// also be tracked when installation of its replacement has not yet succeeded.
 struct DiagnosticSwap<'a> {
     target: PathBuf,
-    backup: Option<(PathBuf, fs::Metadata)>,
-    installed: Option<(&'a [u8], fs::Metadata)>,
+    backup: Option<(PathBuf, TrackedFile)>,
+    installed: Option<(&'a [u8], TrackedFile)>,
 }
 
-fn same_file(a: &fs::Metadata, b: &fs::Metadata) -> bool {
-    #[cfg(unix)]
-    let identity = {
-        use std::os::unix::fs::MetadataExt;
-        a.dev() == b.dev() && a.ino() == b.ino()
-    };
-    #[cfg(not(unix))]
-    let identity = a.created().ok() == b.created().ok();
-    identity && a.is_file() && b.is_file()
+fn same_file(a: &TrackedFile, b: &TrackedFile) -> bool {
+    a.id == b.id && a.meta.is_file() && b.meta.is_file()
 }
 
-fn same_artifact(a: &fs::Metadata, b: &fs::Metadata) -> bool {
+fn same_artifact(a: &TrackedFile, b: &TrackedFile) -> bool {
     same_file(a, b)
-        && a.len() == b.len()
-        && a.permissions() == b.permissions()
-        && a.modified().ok() == b.modified().ok()
+        && a.meta.len() == b.meta.len()
+        && a.meta.permissions() == b.meta.permissions()
+        && a.meta.modified().ok() == b.meta.modified().ok()
 }
 
-// NTFS can reuse a prior creation time when a name is reoccupied. Capture
-// the metadata at the new name, keeping the pre-move owner tracked until
-// this succeeds. Unix still requires the very same device and inode.
-fn capture_renamed(path: &Path, owner: &mut fs::Metadata) -> std::io::Result<()> {
-    let current = fs::symlink_metadata(path)?;
-    #[cfg(unix)]
-    let valid = same_artifact(&current, owner);
-    #[cfg(not(unix))]
-    let valid = current.is_file()
-        && owner.is_file()
-        && current.len() == owner.len()
-        && current.permissions() == owner.permissions()
-        && current.modified().ok() == owner.modified().ok();
-    if !valid {
+fn capture_renamed(path: &Path, owner: &mut TrackedFile) -> std::io::Result<()> {
+    let current = TrackedFile::from_path(path)?;
+    if !same_artifact(&current, owner) {
         return Err(std::io::Error::other("artifact changed during rename"));
     }
     *owner = current;
@@ -1661,9 +1663,9 @@ fn capture_renamed(path: &Path, owner: &mut fs::Metadata) -> std::io::Result<()>
 // Exclusively reserve the recovery name before moving the old file. A collision
 // with an earlier recovery file must never overwrite that earlier version.
 fn save_original(target: &Path, bak: &Path) -> std::io::Result<()> {
-    let reserved = fs::File::create_new(bak)?.metadata()?;
+    let reserved = TrackedFile::from_file(&fs::File::create_new(bak)?)?;
     if let Err(error) = fs::rename(target, bak) {
-        if fs::symlink_metadata(bak).is_ok_and(|meta| same_artifact(&meta, &reserved)) {
+        if TrackedFile::from_path(bak).is_ok_and(|meta| same_artifact(&meta, &reserved)) {
             let _ = fs::remove_file(bak);
         }
         return Err(error);
@@ -1674,7 +1676,7 @@ fn save_original(target: &Path, bak: &Path) -> std::io::Result<()> {
 impl DiagnosticSwap<'_> {
     fn restore(&self) -> std::io::Result<()> {
         let path = &self.target;
-        let present = match fs::symlink_metadata(path) {
+        let present = match TrackedFile::from_path(path) {
             Ok(meta) => {
                 let Some((bytes, installed)) = &self.installed else {
                     return Err(std::io::Error::other("a new occupant appeared"));
@@ -1688,7 +1690,7 @@ impl DiagnosticSwap<'_> {
             Err(err) => return Err(err),
         };
         if let Some((backup, original)) = &self.backup {
-            if !same_artifact(&fs::symlink_metadata(backup)?, original) {
+            if !same_artifact(&TrackedFile::from_path(backup)?, original) {
                 return Err(std::io::Error::other("the backup changed"));
             }
             fs::rename(backup, path)?;
@@ -1710,7 +1712,7 @@ impl CommitRollbackGuard<'_> {
         self.finalized = true;
         for entry in self.committed_entries.drain(..) {
             if let Some((path, original)) = entry.backup {
-                let cleanup = fs::symlink_metadata(&path).and_then(|meta| {
+                let cleanup = TrackedFile::from_path(&path).and_then(|meta| {
                     if !same_artifact(&meta, &original) {
                         return Err(std::io::Error::other("backup changed"));
                     }
@@ -1793,7 +1795,19 @@ fn commit_files_atomic<'a>(
     };
     let mut originals = Vec::with_capacity(entries.len());
     for &(target, _) in entries {
-        originals.push(ensure_target_not_symlink_or_dir(target)?);
+        let old = match ensure_target_not_symlink_or_dir(target)? {
+            Some(meta) => Some(TrackedFile {
+                id: foundation::file_id::FileId::from_path(target).map_err(|e| {
+                    DevDiagnosticsError::IoError {
+                        path: target.display().to_string(),
+                        message: e.to_string(),
+                    }
+                })?,
+                meta,
+            }),
+            None => None,
+        };
+        originals.push(old);
     }
 
     // Record only names that this transaction successfully created.
@@ -1820,9 +1834,9 @@ fn commit_files_atomic<'a>(
                 .open(&tmp)
                 .map_err(io_error)?;
             let written = file.write_all(bytes).and_then(|()| file.sync_all());
-            let identity = file.metadata().map_err(io_error)?;
+            let identity = TrackedFile::from_file(&file).map_err(io_error)?;
             drop(file);
-            let meta = fs::symlink_metadata(&tmp).map_err(io_error)?;
+            let meta = TrackedFile::from_path(&tmp).map_err(io_error)?;
             if !same_file(&meta, &identity) {
                 return Err(io_error(std::io::Error::other("staged artifact replaced")));
             }
@@ -1838,7 +1852,10 @@ fn commit_files_atomic<'a>(
             };
             let backup = if let Some(old) = original {
                 let current = ensure_target_not_symlink_or_dir(target)?;
-                if !current.is_some_and(|meta| same_artifact(&meta, &old)) {
+                if !current.is_some_and(|meta| {
+                    foundation::file_id::FileId::from_path(target)
+                        .is_ok_and(|id| same_artifact(&TrackedFile { id, meta }, &old))
+                }) {
                     return Err(io_error("existing artifact changed before backup".into()));
                 }
                 let seq = TEMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -1866,7 +1883,7 @@ fn commit_files_atomic<'a>(
             if ensure_target_not_symlink_or_dir(target)?.is_some() {
                 return Err(io_error("target appeared before commit".into()));
             }
-            let current = fs::symlink_metadata(tmp)
+            let current = TrackedFile::from_path(tmp)
                 .map_err(|e| io_error(format!("{}: {e}", tmp.display())))?;
             if !same_artifact(&current, staged_meta) {
                 return Err(io_error(format!(
@@ -1884,7 +1901,7 @@ fn commit_files_atomic<'a>(
     })();
     if let Err(error) = result {
         for (tmp, _, meta) in &staged[placed..] {
-            if fs::symlink_metadata(tmp).is_ok_and(|now| same_artifact(&now, meta)) {
+            if TrackedFile::from_path(tmp).is_ok_and(|now| same_artifact(&now, meta)) {
                 let _ = fs::remove_file(tmp);
             }
         }
@@ -2474,11 +2491,11 @@ mod publication_recovery_tests {
         let guard = commit_files_atomic(&dir, &files).unwrap();
         for swap in &guard.committed_entries {
             let (path, old) = swap.backup.as_ref().unwrap();
-            assert!(same_artifact(old, &fs::symlink_metadata(path).unwrap()));
+            assert!(same_artifact(old, &TrackedFile::from_path(path).unwrap()));
             let (_, new) = swap.installed.as_ref().unwrap();
             assert!(same_artifact(
                 new,
-                &fs::symlink_metadata(&swap.target).unwrap()
+                &TrackedFile::from_path(&swap.target).unwrap()
             ));
         }
         fs::write(&target, b"late edit").unwrap();

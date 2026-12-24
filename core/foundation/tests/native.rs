@@ -247,11 +247,13 @@ native_embree_dir = "shared/native/embree-4.5.0"
         resolve_with_env(NativeLib::Base, &nested, |_| None).unwrap(),
         tmp.path().join("shared").join("native")
     );
-    assert!(
-        resolve_from_manifest_or_cwd(NativeLib::Base, Some(env!("CARGO_MANIFEST_DIR")))
-            .unwrap()
-            .ends_with("native")
-    );
+    let found =
+        resolve_from_manifest_or_cwd(NativeLib::Base, Some(env!("CARGO_MANIFEST_DIR"))).unwrap();
+    // A configured root wins over the workspace's own folder.
+    match std::env::var_os("FORGE_NATIVE_ROOT") {
+        Some(root) => assert_eq!(found, std::path::Path::new(&root)),
+        None => assert!(found.ends_with("native")),
+    }
 
     assert_eq!(
         locator
