@@ -1171,25 +1171,32 @@ fn copy_to_new_file(staged: &Path, path: &Path) -> io::Result<()> {
     copied
 }
 
+/// Match the staging name to the file we opened before publishing or
+/// cleaning it up. The check and the final filesystem call are separate.
+pub(crate) fn check_owned_file(path: &Path, owner: &fs::Metadata) -> io::Result<()> {
+    let current = path.symlink_metadata()?;
+    #[cfg(unix)]
+    let same = {
+        use std::os::unix::fs::MetadataExt;
+        current.dev() == owner.dev() && current.ino() == owner.ino()
+    };
+    #[cfg(not(unix))]
+    let same = owner
+        .created()
+        .is_ok_and(|created| current.created().ok() == Some(created))
+        && owner.len() == current.len()
+        && owner.modified().ok() == current.modified().ok();
+    if !current.is_file() || !same {
+        return Err(io::Error::other("file changed, leaving it in place"));
+    }
+    Ok(())
+}
+
 /// Cleanup cannot change an already committed write into an error. Also do
 /// not remove a different file occupying the now-public staging name.
-fn cleanup_owned_file(path: &Path, owner: &fs::Metadata) {
+pub(crate) fn cleanup_owned_file(path: &Path, owner: &fs::Metadata) {
     let remove = || -> io::Result<()> {
-        let current = path.symlink_metadata()?;
-        #[cfg(unix)]
-        let same = {
-            use std::os::unix::fs::MetadataExt;
-            current.dev() == owner.dev() && current.ino() == owner.ino()
-        };
-        #[cfg(not(unix))]
-        let same = owner
-            .created()
-            .is_ok_and(|created| current.created().ok() == Some(created))
-            && owner.len() == current.len()
-            && owner.modified().ok() == current.modified().ok();
-        if !current.is_file() || !same {
-            return Err(io::Error::other("file changed, leaving it in place"));
-        }
+        check_owned_file(path, owner)?;
         fs::remove_file(path)
     };
     if let Err(e) = remove()
