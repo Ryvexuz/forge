@@ -437,6 +437,15 @@ impl StagingDir {
     }
 
     pub(crate) fn cleanup(&self) -> Result<(), String> {
+        self.cleanup_with(|path| fs::remove_dir_all(path))
+    }
+
+    /// Run a format's own cleanup under the same ownership and recovery checks
+    /// as the default. A partial cleanup must never fall back to recursive removal.
+    pub(crate) fn cleanup_with(
+        &self,
+        remove: impl FnOnce(&Path) -> std::io::Result<()>,
+    ) -> Result<(), String> {
         if self.keep.replace(true) {
             return Ok(());
         }
@@ -449,7 +458,7 @@ impl StagingDir {
         };
         self.parent.check()?;
         self.check_identity(&current)?;
-        fs::remove_dir_all(path).map_err(failed)
+        remove(path).map_err(failed)
     }
 
     pub(crate) fn check_owner(&self) -> Result<(), String> {
