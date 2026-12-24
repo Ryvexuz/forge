@@ -2495,7 +2495,6 @@ fn package_game_exports_authored_scene_and_cli_inputs_without_demo_fallback() {
     ] {
         std::fs::copy(cli_pkg_dir.join(rel), isolated_dir.join(rel)).unwrap();
     }
-    #[cfg(target_os = "linux")]
     for rel in [
         desktop_studio::PACKAGED_SDL3,
         desktop_studio::PACKAGED_SDL3_LICENSE,

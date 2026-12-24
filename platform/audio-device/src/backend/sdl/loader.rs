@@ -9,6 +9,8 @@
 //!   system directories.
 
 #[cfg(target_os = "linux")]
+pub use window_input::sdl3_library_file;
+#[cfg(target_os = "linux")]
 pub(super) use window_input::{SDL_INIT_LOCK, load_sdl3};
 
 #[cfg(target_os = "windows")]
@@ -16,13 +18,7 @@ pub(super) static SDL_INIT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(()
 
 #[cfg(target_os = "windows")]
 pub(super) fn load_sdl3() -> Result<foundation::dynlib::DynLib, String> {
-    use foundation::native::{NativeLib, resolve_from_manifest_or_cwd};
-    let native_base =
-        resolve_from_manifest_or_cwd(NativeLib::Base, option_env!("CARGO_MANIFEST_DIR")).ok();
-    let exe_dir = std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(std::path::Path::to_path_buf));
-    let found = find_sdl3_dll_with(SDL3_DLL_NAME, |k| std::env::var_os(k), native_base, exe_dir)?;
+    let found = find_sdl3_dll()?;
     foundation::dynlib::DynLib::open_in_dir(&found.dir, SDL3_DLL_NAME).map_err(|e| {
         format!(
             "failed to load {} from {}: {e}",
@@ -30,6 +26,23 @@ pub(super) fn load_sdl3() -> Result<foundation::dynlib::DynLib, String> {
             found.label
         )
     })
+}
+
+/// The SDL3 library this program would load, for shipping it with a game.
+#[cfg(target_os = "windows")]
+pub fn sdl3_library_file() -> Result<std::path::PathBuf, String> {
+    find_sdl3_dll().map(|found| found.dir.join(SDL3_DLL_NAME))
+}
+
+#[cfg(target_os = "windows")]
+fn find_sdl3_dll() -> Result<FoundDll, String> {
+    use foundation::native::{NativeLib, resolve_from_manifest_or_cwd};
+    let native_base =
+        resolve_from_manifest_or_cwd(NativeLib::Base, option_env!("CARGO_MANIFEST_DIR")).ok();
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(std::path::Path::to_path_buf));
+    find_sdl3_dll_with(SDL3_DLL_NAME, |k| std::env::var_os(k), native_base, exe_dir)
 }
 
 /// Official Windows shared-library name for SDL3.

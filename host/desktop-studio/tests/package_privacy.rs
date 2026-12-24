@@ -19,8 +19,8 @@ use timeline::time::Time;
 mod scratch;
 mod workspace_bin;
 
-/// Payload files in a package. Linux adds SDL3 and its licence.
-const FILES: usize = if cfg!(target_os = "linux") { 9 } else { 7 };
+/// Payload files in a package, with SDL3 and its licence.
+const FILES: usize = 9;
 
 struct Folder(PathBuf);
 

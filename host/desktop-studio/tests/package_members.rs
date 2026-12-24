@@ -19,8 +19,8 @@ const JSON: &str = "export_manifest.json";
 const LEVEL: &str = "assets/level.bslevel";
 const IMAGE: &str = "assets/hero_albedo.png";
 const SESSION: &str = "assets/session.bssession";
-/// Payload files in a package. Linux adds SDL3 and its licence.
-const FILES: usize = if cfg!(target_os = "linux") { 9 } else { 7 };
+/// Payload files in a package, with SDL3 and its licence.
+const FILES: usize = 9;
 
 struct Scratch(PathBuf);
 
@@ -250,7 +250,6 @@ fn inventories_bind_roles_checksums_and_destination_after_relocation() {
 
 /// SDL3 travels with its licence. An update made without SDL3 must not leave
 /// the old library behind for the launcher to load unverified.
-#[cfg(target_os = "linux")]
 #[test]
 fn sdl3_and_its_licence_are_added_checked_and_removed_together() {
     let parent = Scratch(scratch::create_dir(env!("CARGO_TARGET_TMPDIR"), "sdl3"));
@@ -275,7 +274,7 @@ fn sdl3_and_its_licence_are_added_checked_and_removed_together() {
     let pair = [PACKAGED_SDL3, PACKAGED_SDL3_LICENSE];
     assert!(!export(None).contains("SDL3 not included"));
     assert_eq!(verify_portable_game_package(&out).unwrap(), FILES);
-    let library = window_input::sdl3_library_file().unwrap();
+    let library = audio_device::backend::sdl3_library_file().unwrap();
     assert_eq!(
         fs::read(out.join(PACKAGED_SDL3)).unwrap(),
         fs::read(&library).unwrap()
@@ -283,7 +282,8 @@ fn sdl3_and_its_licence_are_added_checked_and_removed_together() {
     let licence = fs::read_to_string(out.join(PACKAGED_SDL3_LICENSE)).unwrap();
     assert!(licence.contains("Sam Lantinga"), "{licence}");
     let launcher = fs::read_to_string(out.join(LAUNCHER_SCRIPT_NAME)).unwrap();
-    assert!(launcher.contains("FORGE_SDL3_DIR"), "{launcher}");
+    // On Windows the game looks beside itself.
+    assert_eq!(launcher.contains("FORGE_SDL3_DIR"), cfg!(unix), "{launcher}");
 
     let mut accepted = Vec::new();
     let text = fs::read_to_string(out.join(TEXT)).unwrap();

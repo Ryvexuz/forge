@@ -6,7 +6,7 @@
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 mod sdl;
 #[cfg(any(target_os = "linux", target_os = "windows"))]
-pub use sdl::{Capture, Playback, Sdl3Backend};
+pub use sdl::{Capture, Playback, Sdl3Backend, sdl3_library_file};
 
 use std::fmt;
 
