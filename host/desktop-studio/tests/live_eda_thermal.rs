@@ -501,6 +501,15 @@ fn reference_regulator_document_maps_faithfully_and_runs_deterministically() {
     let config = reference_adapter_config();
 
     let mapped = eda_thermal_spec_from_document(&doc, &config).expect("map reference board");
+    let mut loads = config.clone();
+    loads.net_currents_a.clear();
+    assert_eq!(
+        loads.default_zero_amp_nets(&mapped).len(),
+        mapped.nets.len()
+    );
+    let explicit = &mapped.nets[0].name;
+    loads.net_currents_a.insert(explicit.clone(), 0.0);
+    assert!(!loads.default_zero_amp_nets(&mapped).contains(explicit));
     let expected = expected_reference_spec("power_board");
     assert_eq!(mapped, expected);
 

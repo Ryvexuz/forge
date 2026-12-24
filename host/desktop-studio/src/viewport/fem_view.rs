@@ -176,5 +176,5 @@ pub(super) fn inspector(
         let [a, b, c] = pos.map(|v| v * 1000.);
         row(8, &format!("Peak XYZ ({a:.1}, {b:.1}, {c:.1}) mm"), text);
     }
-    row(10, "Peak and safety factor depend on mesh.", accent);
+    row(10, "Peak and safety factor unverified.", accent);
 }

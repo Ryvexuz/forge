@@ -2618,17 +2618,24 @@ fn drc_json(
     o
 }
 
+/// Provenance available only for runs made from an open board document.
+pub(crate) struct BoardSource {
+    pub revision_sha256: String,
+    pub default_zero_amp_nets: Vec<String>,
+}
+
 fn hotspots_json(
     spec: &EdaThermalBridgeSpec,
     field: &ThermalField,
     s: &ThermalSummary,
     heatmap: (u32, u32),
     png: &[u8],
+    source: Option<&BoardSource>,
 ) -> String {
     let mut o = String::from("{\n  \"schema\": \"forge.eda_thermal_hotspots.v1\",\n");
     let _ = writeln!(o, "  \"name\": {},", json_quoted(&spec.name));
     let th = &spec.thermal;
-    let via_suffix = if spec.vias.is_empty() {
+    let mut via_suffix = if spec.vias.is_empty() && source.is_none() {
         String::new()
     } else {
         format!(
@@ -2637,6 +2644,19 @@ fn hotspots_json(
             s.via_heat_flow_modelled
         )
     };
+    if let Some(source) = source {
+        let defaults = source
+            .default_zero_amp_nets
+            .iter()
+            .map(|name| json_quoted(name))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let _ = write!(
+            via_suffix,
+            ", \"source\": \"authored_board\", \"board_sha256\": {}, \"current_model\": \"full_net_per_segment\", \"default_zero_amp_nets\": [{defaults}]",
+            json_quoted(&source.revision_sha256),
+        );
+    }
     let _ = writeln!(
         o,
         "  \"model\": {{\"solver\": \"jacobi_pcg_2d_steady\", \"grid\": [{}, {}], \"cell_mm\": [{}, {}], \"ambient_c\": {}, \"convection_w_m2k\": {}, \"board_conductivity_w_mk\": {}, \"mount_conductance_w_k\": {}, \"cg_iterations\": {}{}}},",
@@ -3159,7 +3179,6 @@ fn stage_and_commit(
     Err(err)
 }
 
-
 // -------------------------------------------------------------- entry point
 
 /// Runs the full EDA -> DRC/ampacity -> enclosure mesh -> thermal pipeline,
@@ -3174,6 +3193,15 @@ pub fn run_eda_cad_thermal_bridge(
     spec: &EdaThermalBridgeSpec,
     out_dir: &Path,
     db: &mut AssetDb,
+) -> Result<EdaThermalBridgeReport, EdaThermalBridgeError> {
+    run_board_thermal(spec, out_dir, db, None)
+}
+
+pub(crate) fn run_board_thermal(
+    spec: &EdaThermalBridgeSpec,
+    out_dir: &Path,
+    db: &mut AssetDb,
+    source: Option<&BoardSource>,
 ) -> Result<EdaThermalBridgeReport, EdaThermalBridgeError> {
     spec.validate()?;
     // Strip trailing `/` and `/.` so the symlink guard sees `out_dir` itself.
@@ -3198,7 +3226,14 @@ pub fn run_eda_cad_thermal_bridge(
         &enclosure_findings,
         &mesh,
     );
-    let hot_json = hotspots_json(spec, &thermal.field, &thermal.summary, heatmap_size, &png);
+    let hot_json = hotspots_json(
+        spec,
+        &thermal.field,
+        &thermal.summary,
+        heatmap_size,
+        &png,
+        source,
+    );
     let hot_csv = hotspots_csv(&thermal.summary);
 
     let mut entries: Vec<(&'static str, String, AssetKind, Vec<u8>)> = vec![
