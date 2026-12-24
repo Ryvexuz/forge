@@ -87,19 +87,38 @@ fn image_digest(doc: &crate::studio_shell::ImageDocument) -> Digest {
     sha256(&bytes)
 }
 
-/// Digest of the active multilayer Image document plus persisted interactive view settings.
+/// Digest of the editable multilayer Image document plus persisted interactive view settings.
 fn current_image_doc_digest(app: &DesktopStudioApp) -> Option<Digest> {
     let interactive = &app.workspace.interactive;
-    let doc = interactive.image_doc.as_ref()?;
+    let doc = interactive.editable_image_doc()?;
     let mut bytes = Vec::with_capacity(64);
     bytes.extend_from_slice(&image_digest(doc));
-    bytes.extend_from_slice(&(interactive.active_image_layer_index() as u64).to_le_bytes());
+    bytes.extend_from_slice(&(interactive.editable_image_layer_index() as u64).to_le_bytes());
     bytes.extend_from_slice(interactive.image_preview_channel.as_key().as_bytes());
     bytes.push(u8::from(interactive.image_stabilize));
     Some(sha256(&bytes))
 }
 
 impl DesktopStudioApp {
+    /// Only an unsaved, unedited seed may be recreated from Habit. Keep
+    /// actual documents even when they happen to look like the hero.
+    pub(crate) fn image_doc_is_fresh_habit_seed(&self) -> bool {
+        let interactive = &self.workspace.interactive;
+        let Some(doc) = interactive.editable_image_doc() else {
+            return false;
+        };
+        self.project.image_doc.get().is_none()
+            && doc.layer_count() == 1
+            && !doc.has_active_stroke()
+            && doc.undo_len() == 0
+            && crate::studio_shell::ImageDocument::from_habit_canvas_scaled(
+                &interactive.paint,
+                doc.width(),
+                doc.height(),
+            )
+            .is_ok_and(|seed| image_digest(&seed) == image_digest(doc))
+    }
+
     /// Only the authored layer data is input to the live PBR bridge.
     pub(crate) fn image_layer_digest(&self) -> Option<Digest> {
         self.workspace
@@ -138,35 +157,16 @@ impl DesktopStudioApp {
             Err(_) => dirty.push(StudioDoc::Material),
         }
         let interactive = &self.workspace.interactive;
-        match state.image_doc.get() {
-            Some(saved) => {
-                let dirty_image = match interactive.image_doc.as_ref() {
-                    Some(doc) => {
-                        doc.has_active_stroke() || current_image_doc_digest(self) != Some(saved)
-                    }
-                    None => true,
-                };
-                if dirty_image {
-                    dirty.push(StudioDoc::ImageDoc);
-                }
-            }
+        let dirty_image = match state.image_doc.get() {
+            Some(saved) => interactive.editable_image_doc().is_none_or(|doc| {
+                doc.has_active_stroke() || current_image_doc_digest(self) != Some(saved)
+            }),
             None => {
-                if let Some(doc) = interactive.image_doc.as_ref() {
-                    // When no Image document was saved yet, a fresh Habit seed is clean;
-                    // any fill, stroke, mask, layer, or property edit marks it dirty.
-                    let seed = crate::studio_shell::ImageDocument::from_habit_canvas_scaled(
-                        &interactive.paint,
-                        doc.width(),
-                        doc.height(),
-                    );
-                    if doc.has_active_stroke()
-                        || doc.undo_len() > 0
-                        || !seed.is_ok_and(|seed| image_digest(&seed) == image_digest(doc))
-                    {
-                        dirty.push(StudioDoc::ImageDoc);
-                    }
-                }
+                interactive.editable_image_doc().is_some() && !self.image_doc_is_fresh_habit_seed()
             }
+        };
+        if dirty_image {
+            dirty.push(StudioDoc::ImageDoc);
         }
         // The `audio_daw` project document holds the step pattern and the
         // whole DAW v2 project, so a project save also saves DAW v2 edits.

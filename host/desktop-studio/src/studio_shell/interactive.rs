@@ -1617,6 +1617,9 @@ pub struct StudioInteractiveState {
     pub geo: GeoStudioState,
     pub paint: TexturePaintCanvas,
     pub image_doc: Option<crate::studio_shell::ImageDocument>,
+    /// The editable source while the 64×64 Habit canvas is in view.
+    /// Only one of this and `image_doc` is populated at a time.
+    pub inactive_image_doc: Option<crate::studio_shell::ImageDocument>,
     pub image_active_layer: usize,
     pub image_preview_channel: crate::studio_shell::ImagePreviewChannel,
     pub image_preview_cache: crate::studio_shell::ImagePreviewCache,
@@ -1642,6 +1645,15 @@ impl StudioInteractiveState {
         width: u32,
         height: u32,
     ) -> Result<&mut crate::studio_shell::ImageDocument, String> {
+        if self.image_doc.is_none()
+            && self
+                .inactive_image_doc
+                .as_ref()
+                .is_some_and(|d| d.width() == width && d.height() == height)
+        {
+            self.image_doc = self.inactive_image_doc.take();
+            self.image_preview_cache.invalidate();
+        }
         if self
             .image_doc
             .as_ref()
@@ -1655,6 +1667,7 @@ impl StudioInteractiveState {
                 )
                 .map_err(|e| e.to_string())?,
             );
+            self.inactive_image_doc = None;
             self.image_active_layer = 0;
             self.image_preview_cache.invalidate();
         }
@@ -1667,36 +1680,76 @@ impl StudioInteractiveState {
         self.image_doc.is_some()
     }
 
-    /// Returns `true` when multi-layer mode is active and has strokes that would sync back to
-    /// `self.paint` on exit.
+    pub(crate) fn editable_image_doc(&self) -> Option<&crate::studio_shell::ImageDocument> {
+        self.image_doc.as_ref().or(self.inactive_image_doc.as_ref())
+    }
+
+    pub(crate) fn editable_image_layer_index(&self) -> usize {
+        self.editable_image_doc().map_or(0, |doc| {
+            self.image_active_layer
+                .min(doc.layer_count().saturating_sub(1))
+        })
+    }
+
+    /// A view switch resumes the original dimensions, including a picture
+    /// smaller than the default canvas or one with a non-square aspect ratio.
+    pub(crate) fn resume_image_doc(&mut self) -> Result<(u32, u32), String> {
+        let (width, height) = self
+            .editable_image_doc()
+            .map_or((DEFAULT_IMAGE_DOC_DIM, DEFAULT_IMAGE_DOC_DIM), |d| {
+                (d.width(), d.height())
+            });
+        self.ensure_image_doc(width, height)?;
+        Ok((width, height))
+    }
+
     pub(crate) fn image_doc_has_pending_sync(&self) -> bool {
         self.image_doc
             .as_ref()
-            .is_some_and(crate::studio_shell::ImageDocument::has_strokes)
+            .is_some_and(crate::studio_shell::ImageDocument::needs_habit_sync)
     }
 
-    /// Exits multi-layer mode after syncing the composited result back to the 64×64 Habit `paint`
-    /// canvas when strokes were drawn on the document, leaving `paint` untouched otherwise.
-    pub fn disable_image_doc(&mut self) -> Result<(), String> {
-        let _ = self.disable_image_doc_returning_synced()?;
-        Ok(())
-    }
-
-    pub(crate) fn disable_image_doc_returning_synced(&mut self) -> Result<bool, String> {
-        let mut synced = false;
-        if let Some(mut doc) = self.image_doc.take() {
-            if doc.has_active_stroke() {
-                let _ = doc.finish_interactive_stroke();
-            }
-            if doc.undo_len() > 0 {
-                synced = doc
-                    .sync_to_habit_canvas_returning_changed(&mut self.paint)
-                    .map_err(|e| e.to_string())?;
-            }
+    /// Prepare the brush sync without giving up the source document. An
+    /// import alone never implicitly flattens the artwork into the hero.
+    pub(crate) fn prepare_image_doc_exit(&mut self) -> Result<Option<TexturePaintCanvas>, String> {
+        let Some(doc) = self.image_doc.as_mut() else {
+            return Ok(None);
+        };
+        if doc.has_active_stroke() {
+            doc.finish_interactive_stroke().map_err(|e| e.to_string())?;
         }
-        self.image_active_layer = 0;
-        self.image_preview_cache.invalidate();
-        Ok(synced)
+        if !doc.needs_habit_sync() {
+            return Ok(None);
+        }
+        let mut paint = self.paint.clone();
+        let changed = doc
+            .sync_to_habit_canvas_returning_changed(&mut paint)
+            .map_err(|e| e.to_string())?;
+        Ok(changed.then_some(paint))
+    }
+
+    pub(crate) fn hide_image_doc(&mut self, close_single_layer: bool) {
+        if let Some(mut doc) = self.image_doc.take() {
+            if close_single_layer && doc.layer_count() == 1 && !doc.has_layer_history() {
+                self.inactive_image_doc = None;
+                self.image_active_layer = 0;
+            } else {
+                doc.mark_habit_synced();
+                self.inactive_image_doc = Some(doc);
+            }
+            self.image_preview_cache.invalidate();
+        }
+    }
+
+    /// Ends layer editing after syncing any completed brush work. Unlike
+    /// a view toggle, an explicit disable closes even a filled single layer
+    /// when it has no edit history.
+    pub fn disable_image_doc(&mut self) -> Result<(), String> {
+        if let Some(paint) = self.prepare_image_doc_exit()? {
+            self.paint = paint;
+        }
+        self.hide_image_doc(true);
+        Ok(())
     }
 
     /// Returns the clamped active layer index within `image_doc` (or `0` when inactive).
@@ -1743,7 +1796,7 @@ impl StudioInteractiveState {
         Ok(next)
     }
 
-    /// Adds a new layer to `image_doc` (initializing a default 256×256 document if inactive) and
+    /// Adds a new layer to `image_doc` (resuming or creating a document if inactive) and
     /// selects the newly created layer as active.
     pub fn add_image_layer(
         &mut self,
@@ -1752,7 +1805,7 @@ impl StudioInteractiveState {
         opacity: f32,
     ) -> Result<usize, String> {
         if self.image_doc.is_none() {
-            let _ = self.ensure_image_doc(DEFAULT_IMAGE_DOC_DIM, DEFAULT_IMAGE_DOC_DIM)?;
+            self.resume_image_doc()?;
         }
         let doc = self.image_doc.as_mut().expect("initialized");
         if doc.has_active_stroke() {
@@ -1825,10 +1878,13 @@ impl StudioInteractiveState {
             return Err("multi-layer ImageDocument is not active".into());
         };
         if doc.has_active_stroke() {
-            let _ = doc.finish_interactive_stroke();
+            doc.finish_interactive_stroke().map_err(|e| e.to_string())?;
         }
-        doc.sync_to_habit_canvas_returning_changed(&mut self.paint)
-            .map_err(|e| e.to_string())
+        let changed = doc
+            .sync_to_habit_canvas_returning_changed(&mut self.paint)
+            .map_err(|e| e.to_string())?;
+        doc.mark_habit_synced();
+        Ok(changed)
     }
 }
 

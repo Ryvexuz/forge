@@ -75,16 +75,16 @@ impl PreparedImageDoc {
     }
 }
 
-/// Captures the active multilayer [`ImageDocument`] and its interactive layer/channel
+/// Captures the editable multilayer [`ImageDocument`] and its interactive layer/channel
 /// settings into a compact deterministic text payload.
 ///
-/// Returns `Ok(None)` when multi-layer `image_doc` mode is inactive (`None`).
+/// Returns `Ok(None)` when there is no document in either view.
 pub fn capture(app: &DesktopStudioApp) -> Result<Option<String>, String> {
     let interactive = &app.workspace.interactive;
-    let Some(doc) = interactive.image_doc.as_ref() else {
+    let Some(doc) = interactive.editable_image_doc() else {
         return Ok(None);
     };
-    let active_layer = interactive.active_image_layer_index();
+    let active_layer = interactive.editable_image_layer_index();
     let encoded = encode_document(
         doc,
         active_layer,
@@ -298,7 +298,9 @@ pub fn prepare(payload: &str) -> Result<PreparedImageDoc, String> {
 /// keeping active layer, preview channel, stabilizer, and preview cache invariants
 /// consistent with [`crate::studio_shell::StudioInteractiveState`].
 pub fn install(app: &mut DesktopStudioApp, prepared: PreparedImageDoc) {
+    app.image_import = Default::default();
     let interactive = &mut app.workspace.interactive;
+    interactive.inactive_image_doc = None;
     interactive.image_doc = Some(prepared.document);
     interactive.image_active_layer = prepared.active_layer;
     interactive.image_preview_channel = prepared.preview_channel;
@@ -309,7 +311,9 @@ pub fn install(app: &mut DesktopStudioApp, prepared: PreparedImageDoc) {
 /// Resets multi-layer Image Studio state to its clean inactive default (e.g. when
 /// applying a session that contains no `image_doc` entry).
 pub fn reset(app: &mut DesktopStudioApp) {
+    app.image_import = Default::default();
     let interactive = &mut app.workspace.interactive;
+    interactive.inactive_image_doc = None;
     interactive.image_doc = None;
     interactive.image_active_layer = 0;
     interactive.image_preview_channel = ImagePreviewChannel::default();

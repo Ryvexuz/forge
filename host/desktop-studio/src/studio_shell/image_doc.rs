@@ -278,6 +278,9 @@ impl ImageLayer {
 
 #[derive(Clone, Debug)]
 struct TileRevision {
+    // A document-local sequence independent of layer indices and the
+    // persisted stroke counter. Survives undo and redo of the same edit.
+    id: u64,
     layer: usize,
     tiles: BTreeMap<(i32, i32), Tile>,
 }
@@ -296,6 +299,16 @@ impl TileRevision {
             tiles: self.tiles.keys().copied().collect(),
         })
     }
+}
+
+// A detached import owns all later redo strokes, including edits on
+// surviving layers. Their layer indices become valid again on reinsertion.
+#[derive(Clone, Debug)]
+struct DetachedImport {
+    index: usize,
+    id: u64,
+    layer: ImageLayer,
+    later_strokes: Vec<TileRevision>,
 }
 
 #[derive(Clone, Debug)]
@@ -321,6 +334,9 @@ pub struct ImageDocument {
     lag_recorder: LagRecorder,
     undo_stack: VecDeque<TileRevision>,
     redo_stack: Vec<TileRevision>,
+    next_brush_id: u64,
+    detached_imports: Vec<DetachedImport>,
+    pending_brush_sync: bool,
     max_undo: usize,
     active_stroke: Option<ActiveStroke>,
     stroke_count: u64,
@@ -345,6 +361,9 @@ impl ImageDocument {
             lag_recorder: LagRecorder::new(),
             undo_stack: VecDeque::new(),
             redo_stack: Vec::new(),
+            next_brush_id: 1,
+            detached_imports: Vec::new(),
+            pending_brush_sync: false,
             max_undo: DEFAULT_MAX_UNDO,
             active_stroke: None,
             stroke_count: 0,
@@ -406,6 +425,9 @@ impl ImageDocument {
             lag_recorder: LagRecorder::new(),
             undo_stack: VecDeque::new(),
             redo_stack: Vec::new(),
+            next_brush_id: 1,
+            detached_imports: Vec::new(),
+            pending_brush_sync: false,
             max_undo: DEFAULT_MAX_UNDO,
             active_stroke: None,
             stroke_count,
@@ -477,6 +499,24 @@ impl ImageDocument {
                 .is_some_and(|active| !active.before_tiles.is_empty())
     }
 
+    pub(crate) fn has_layer_history(&self) -> bool {
+        !self.undo_stack.is_empty()
+            || !self.redo_stack.is_empty()
+            || !self.detached_imports.is_empty()
+    }
+
+    pub(crate) fn needs_habit_sync(&self) -> bool {
+        (self.pending_brush_sync && !self.undo_stack.is_empty())
+            || self
+                .active_stroke
+                .as_ref()
+                .is_some_and(|stroke| !stroke.before_tiles.is_empty())
+    }
+
+    pub(crate) fn mark_habit_synced(&mut self) {
+        self.pending_brush_sync = false;
+    }
+
     /// Number of undo revisions currently available on the undo stack.
     #[must_use]
     pub fn undo_len(&self) -> usize {
@@ -500,6 +540,7 @@ impl ImageDocument {
         if !layer.default_metallic.is_finite() || !(0.0..=1.0).contains(&layer.default_metallic) {
             return Err(ImageDocError::InvalidPbrParameter("metallic"));
         }
+        self.detached_imports.clear();
         let id = self.alloc_layer_id();
         self.layers.push(layer);
         self.layer_ids.push(id);
@@ -542,6 +583,7 @@ impl ImageDocument {
         if self.layers.len() <= 1 {
             return Err(ImageDocError::LastLayerProtected);
         }
+        self.detached_imports.clear();
         let removed = self.layers.remove(index);
         self.layer_ids.remove(index);
         self.undo_stack.clear();
@@ -563,6 +605,7 @@ impl ImageDocument {
         if self.layers.len() <= 1 {
             return Err(ImageDocError::LastLayerProtected);
         }
+        self.detached_imports.clear();
         let removed = self.layers.remove(index);
         self.layer_ids.remove(index);
         remap_revisions_after_remove(&mut self.undo_stack, index);
@@ -585,6 +628,48 @@ impl ImageDocument {
         }
         self.mark_all_dirty()?;
         Ok(removed)
+    }
+
+    pub(crate) fn last_brush_id(&self) -> Option<u64> {
+        self.undo_stack.back().map(|rev| rev.id)
+    }
+
+    /// Called only for an identity-checked import. Older brush revisions
+    /// cannot refer to this layer or one after it. Later ones have to be
+    /// undone first and then travel with the removed layer.
+    pub(crate) fn undo_import_if_latest(
+        &mut self,
+        index: usize,
+        prior_brush: Option<u64>,
+    ) -> Result<bool, ImageDocError> {
+        let id = self
+            .layer_id(index)
+            .ok_or(ImageDocError::MissingLayer(index))?;
+        if self.last_brush_id() > prior_brush {
+            return Ok(false);
+        }
+        self.mark_all_dirty()?;
+        self.layer_ids.remove(index);
+        self.detached_imports.push(DetachedImport {
+            index,
+            id,
+            layer: self.layers.remove(index),
+            later_strokes: std::mem::take(&mut self.redo_stack),
+        });
+        Ok(true)
+    }
+
+    /// Restore the exact layer and ID before offering its later brush strokes.
+    pub(crate) fn redo_import_if_next(&mut self) -> Result<Option<usize>, ImageDocError> {
+        if !self.redo_stack.is_empty() || self.detached_imports.is_empty() {
+            return Ok(None);
+        }
+        self.mark_all_dirty()?;
+        let saved = self.detached_imports.pop().expect("checked above");
+        self.layers.insert(saved.index, saved.layer);
+        self.layer_ids.insert(saved.index, saved.id);
+        self.redo_stack = saved.later_strokes;
+        Ok(Some(saved.index))
     }
 
     /// Toggles a layer's visibility and marks the document dirty if changed.
@@ -869,10 +954,7 @@ impl ImageDocument {
             flushed_change = Some(self.stamp_live_dab(&mut active, endpoint, single_opts)?);
         }
         if !active.before_tiles.is_empty() {
-            self.push_revision(TileRevision {
-                layer: active.layer,
-                tiles: active.before_tiles,
-            });
+            self.push_revision(active.layer, active.before_tiles);
             self.stroke_count = self.stroke_count.saturating_add(1);
         }
         Ok(flushed_change)
@@ -987,10 +1069,7 @@ impl ImageDocument {
             before.insert(coord, prev);
         }
         *target = working;
-        self.push_revision(TileRevision {
-            layer,
-            tiles: before,
-        });
+        self.push_revision(layer, before);
         self.stroke_count = self.stroke_count.saturating_add(1);
         PaintChange {
             layer,
@@ -1073,12 +1152,19 @@ impl ImageDocument {
         Ok(())
     }
 
-    fn push_revision(&mut self, rev: TileRevision) {
+    fn push_revision(&mut self, layer: usize, tiles: BTreeMap<(i32, i32), Tile>) {
         if self.undo_stack.len() >= self.max_undo {
             self.undo_stack.pop_front();
         }
-        self.undo_stack.push_back(rev);
+        self.undo_stack.push_back(TileRevision {
+            id: self.next_brush_id,
+            layer,
+            tiles,
+        });
+        self.next_brush_id = self.next_brush_id.saturating_add(1);
         self.redo_stack.clear();
+        self.detached_imports.clear();
+        self.pending_brush_sync = true;
     }
 
     /// Undoes the last brush/smudge edit and marks affected tiles dirty.
@@ -1087,6 +1173,7 @@ impl ImageDocument {
         let change = rev.swap(&mut self.layers)?;
         let _ = change.mark_dirty(&mut self.dirty_tiles);
         self.redo_stack.push(rev);
+        self.pending_brush_sync = !self.undo_stack.is_empty();
         Some(change)
     }
 
@@ -1096,6 +1183,7 @@ impl ImageDocument {
         let change = rev.swap(&mut self.layers)?;
         let _ = change.mark_dirty(&mut self.dirty_tiles);
         self.undo_stack.push_back(rev);
+        self.pending_brush_sync = true;
         Some(change)
     }
 
