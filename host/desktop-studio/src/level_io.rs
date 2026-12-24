@@ -598,6 +598,7 @@ impl DesktopStudioApp {
         self.last_gpu_cut_stats = None;
         if let Some(ref mut vis) = self.gpu_vis {
             vis.upload_scene(&self.mutable_grid.dag, Some(&self.gi_grid));
+            vis.clear_albedo_texture();
         }
 
         self.sculpt_stamps = level.sculpt_stamps.clone();
