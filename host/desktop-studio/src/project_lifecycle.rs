@@ -177,8 +177,13 @@ impl DesktopStudioApp {
     }
 
     /// A loaded project brings its studio documents with it.
-    pub(crate) fn apply_project_docs(&self, data: &StudioSessionData) {
-        *self.project.docs.borrow_mut() = kept_docs(data);
+    pub(crate) fn apply_project_docs(&self, data: &StudioSessionData, keep_terrain: bool) {
+        let mut docs = kept_docs(data);
+        let key = crate::geo_real_import::GEO_IMPORTED_TERRAIN_DOC_KEY;
+        if keep_terrain && let Some(terrain) = self.project_doc(key) {
+            docs.insert(key.to_owned(), terrain);
+        }
+        *self.project.docs.borrow_mut() = docs;
     }
 
     /// Name a project that does not exist yet. Save creates it.
