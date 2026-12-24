@@ -7,9 +7,11 @@
 
 mod executable;
 mod session_io;
+mod staging;
 
 pub use executable::resolve_broadsword_game_exe;
 pub(crate) use session_io::ImportedMeshInfo;
+use staging::PackageStage;
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -462,45 +464,35 @@ impl PackageInputs {
         status
     }
 
-    /// Writes and verifies the package in `out_dir`. Returns its summary.
+    /// Writes and verifies a private package. Returns its summary.
     fn build(
         &mut self,
-        out_dir: &Path,
+        stage: &mut PackageStage,
         player: &PlayerSource,
         step: Step<'_>,
     ) -> Result<(String, PackageRevision), String> {
+        let out_dir = stage.create_tree(NEW_PACKAGE)?;
         let assets_dir = out_dir.join("assets");
-        fs::create_dir(out_dir).map_err(|e| io_error(out_dir, e))?;
-        fs::create_dir(&assets_dir).map_err(|e| {
-            format!(
-                "failed to create game package dir {}: {e}",
-                assets_dir.display()
-            )
-        })?;
 
         step(0.05, "writing the picture and the mesh")?;
         let png_bytes = self.paint.export_png_and_publish(&mut self.db)?;
-        std::fs::write(assets_dir.join("hero_albedo.png"), &png_bytes)
-            .map_err(|e| e.to_string())?;
+        stage.write(&assets_dir.join("hero_albedo.png"), &png_bytes)?;
 
         let glb_bytes = self.hero_glb()?;
-        std::fs::write(assets_dir.join("hero_character.glb"), &glb_bytes)
-            .map_err(|e| e.to_string())?;
+        stage.write(&assets_dir.join("hero_character.glb"), &glb_bytes)?;
 
         step(0.2, "writing the audio, level and session")?;
         let wav_bytes =
             capability_pipeline::execute_real_audio_dsp_wav(&mut self.audio, &mut self.db)?
                 .wav_bytes;
-        std::fs::write(assets_dir.join("soundtrack.wav"), &wav_bytes).map_err(|e| e.to_string())?;
+        stage.write(&assets_dir.join("soundtrack.wav"), &wav_bytes)?;
 
-        self.level
-            .save_to_path(&assets_dir.join("level.bslevel"))
-            .map_err(|e| e.to_string())?;
+        let level_text = self.level.to_text().map_err(|e| e.to_string())?;
+        stage.write(&assets_dir.join("level.bslevel"), level_text.as_bytes())?;
         let level_bytes =
             std::fs::read(assets_dir.join("level.bslevel")).map_err(|e| e.to_string())?;
 
-        self.session
-            .save_to_path(&assets_dir.join("session.bssession"))?;
+        stage.save_session(&assets_dir.join("session.bssession"), &self.session)?;
         let sess_bytes =
             std::fs::read(assets_dir.join("session.bssession")).map_err(|e| e.to_string())?;
 
@@ -514,7 +506,7 @@ impl PackageInputs {
 
         step(0.35, "copying the game")?;
         let dest_exe = out_dir.join(session::GAME_EXE_PACKAGE_NAME);
-        let exe_bytes = player.copy_to(&dest_exe, step)?;
+        let exe_bytes = player.copy_to(&dest_exe, stage.create(&dest_exe)?, step)?;
         let exe_sha = asset_db::sha256_hex(&exe_bytes);
         let exe_size = exe_bytes.len();
         let exe_name = player
@@ -532,11 +524,15 @@ impl PackageInputs {
             "#!/bin/sh\nset -eu\nDIR=$(CDPATH= cd -- \"$(dirname -- \"$0\")\" && pwd)\nexec \"$DIR/broadsword-game\" --manifest \"$DIR/export_manifest.json\" \"$@\"\n"
         };
         let launcher_path = out_dir.join(session::LAUNCHER_SCRIPT_NAME);
-        std::fs::write(&launcher_path, launcher_body.as_bytes()).map_err(|e| e.to_string())?;
+        let launcher = stage.create(&launcher_path)?;
+        launcher
+            .write_all(launcher_body.as_bytes())
+            .map_err(|e| e.to_string())?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&launcher_path, std::fs::Permissions::from_mode(0o755))
+            launcher
+                .set_permissions(std::fs::Permissions::from_mode(0o755))
                 .map_err(|e| {
                     format!(
                         "failed to set execute permission on {}: {e}",
@@ -556,8 +552,7 @@ impl PackageInputs {
         for (rel, _kind, bytes) in &manifest_entries {
             manifest.push_str(&format!("{rel}|{}|{:016x}\n", bytes.len(), fnv1a64(bytes)));
         }
-        std::fs::write(out_dir.join("PACKAGE_MANIFEST.txt"), manifest.as_bytes())
-            .map_err(|e| e.to_string())?;
+        stage.write(&out_dir.join("PACKAGE_MANIFEST.txt"), manifest.as_bytes())?;
 
         step(0.6, "writing the manifest")?;
         let invoker_exe = std::env::current_exe().ok().and_then(|p| {
@@ -576,12 +571,15 @@ impl PackageInputs {
             bundled_exe_info.as_ref(),
             invoker_exe.as_ref(),
         );
-        std::fs::write(out_dir.join("export_manifest.json"), export_json.as_bytes())
-            .map_err(|e| e.to_string())?;
+        stage.write(
+            &out_dir.join("export_manifest.json"),
+            export_json.as_bytes(),
+        )?;
 
         step(0.85, "checking the package")?;
-        let staged = inspect_stage(out_dir)?;
-        let verified = verify_owned_package(out_dir)?;
+        stage.check()?;
+        let staged = inspect_stage(&out_dir)?;
+        let verified = verify_owned_package(&out_dir)?;
         Ok((
             format!(
                 "game_pkg_ok files={verified} authored={} core_copies={}",
@@ -864,7 +862,12 @@ impl PlayerSource {
 
     /// Copy only the observed length, checking cancellation after each chunk.
     /// Both manifests and the execute bits describe this same open file.
-    fn copy_to(&self, dest: &Path, step: Step<'_>) -> Result<Vec<u8>, String> {
+    fn copy_to(
+        &self,
+        dest: &Path,
+        output: &mut fs::File,
+        step: Step<'_>,
+    ) -> Result<Vec<u8>, String> {
         let failed = |e| {
             format!(
                 "failed to copy {} to {}: {e}",
@@ -878,7 +881,6 @@ impl PlayerSource {
         if self.revision != FileRevision::capture(&meta) {
             return Err(self.changed());
         }
-        let mut output = fs::File::create_new(dest).map_err(failed)?;
         let mut bytes = Vec::new();
         while (bytes.len() as u64) < meta.len() {
             let start = bytes.len();
@@ -1227,14 +1229,13 @@ impl PackageTarget {
             })?;
         }
         step(0.04, "preparing the package")?;
-        let folder = self.staging.create()?;
-        let new = folder.file(NEW_PACKAGE);
-        let (summary, verified) = inputs.build(&new, &player, step)?;
+        let mut stage = PackageStage::new(self.staging.create()?);
+        let (summary, verified) = inputs.build(&mut stage, &player, step)?;
         step(0.99, "ready to publish the package")?;
         Ok(StagedPackage {
             target: self,
             player,
-            folder,
+            stage,
             verified,
             summary,
         })
@@ -1244,15 +1245,15 @@ impl PackageTarget {
 struct StagedPackage {
     target: PackageTarget,
     player: PlayerSource,
-    folder: StagingDir,
+    stage: PackageStage,
     verified: PackageRevision,
     summary: String,
 }
 
 impl StagedPackage {
-    fn publish(self, app: &DesktopStudioApp) -> Result<String, String> {
-        self.folder.check_owner()?;
-        let new = self.folder.file(NEW_PACKAGE);
+    fn publish(mut self, app: &DesktopStudioApp) -> Result<String, String> {
+        self.stage.check()?;
+        let new = self.stage.folder.file(NEW_PACKAGE);
         if inspect_stage(&new)? != self.verified {
             return Err("staged game package changed before publication".into());
         }
@@ -1266,15 +1267,16 @@ impl StagedPackage {
                 format!("failed to move the game package to {}: {e}", dir.display())
             })?;
         } else {
-            replace_package(
-                &self.folder,
+            self.stage.create_tree(OLD_PACKAGE)?;
+            self.stage.backups = replace_package(
+                &self.stage.folder,
                 dir,
                 &self.target.previous.files,
                 &self.verified.files,
             )?;
         }
         let mut status = self.target.prompt_status.unwrap_or(self.summary);
-        if let Err(warning) = self.folder.cleanup() {
+        if let Err(warning) = self.stage.published() {
             status.push_str(&format!(" (package published, cleanup failed: {warning})"));
         }
         Ok(status)
@@ -1289,7 +1291,7 @@ fn replace_package(
     dir: &Path,
     previous: &Files,
     staged: &Files,
-) -> Result<(), String> {
+) -> Result<BTreeMap<PathBuf, FileStamp>, String> {
     let mut change = Replacement::begin(folder, dir, previous, staged)?;
     for name in members() {
         let Some(new) = staged.get(name) else {
@@ -1302,8 +1304,7 @@ fn replace_package(
             return Err(change.rollback_error(error));
         }
     }
-    change.commit();
-    Ok(())
+    Ok(change.commit())
 }
 
 /// Track the backup separately from the install. A conflict between them
@@ -1467,9 +1468,12 @@ impl<'a> Replacement<'a> {
         error
     }
 
-    fn commit(mut self) {
-        self.changes.clear();
+    fn commit(mut self) -> BTreeMap<PathBuf, FileStamp> {
         self.created_assets = false;
+        self.changes
+            .drain(..)
+            .filter_map(|change| change.previous.map(|stamp| (change.backup, stamp)))
+            .collect()
     }
 }
 
@@ -1554,7 +1558,8 @@ mod tests {
             let player = PlayerSource::capture(Some(&source)).unwrap();
             let dest = dir.join(format!("copy-{resized}"));
             let edited = Cell::new(false);
-            let result = player.copy_to(&dest, &|_, _| {
+            let mut output = fs::File::create_new(&dest).unwrap();
+            let result = player.copy_to(&dest, &mut output, &|_, _| {
                 if !edited.replace(true) {
                     assert!(dest.metadata().unwrap().len() < length);
                     file.set_len(resized).unwrap();
@@ -1606,6 +1611,69 @@ mod tests {
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
         assert_eq!(fs::read_dir(&out).unwrap().count(), 1);
         assert_eq!(fs::read(out.join("notes")).unwrap(), b"keep");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn package_stage_does_not_overwrite_a_late_payload_or_remove_replaced_assets() {
+        let dir = scratch("package-stage-replaced-assets");
+        let root = dir.join("stage");
+        let mut stage = PackageStage::new(StagingDir::create(root.clone()).unwrap());
+        let new = stage.create_tree(NEW_PACKAGE).unwrap();
+        let assets = new.join("assets");
+        let late = assets.join("hero_albedo.png");
+        fs::write(&late, "another export").unwrap();
+        assert!(stage.write(&late, b"our export").is_err());
+        assert_eq!(fs::read(&late).unwrap(), b"another export");
+
+        let manifest = new.join("PACKAGE_MANIFEST.txt");
+        stage.write(&manifest, b"our manifest").unwrap();
+        let moved = dir.join("moved");
+        fs::rename(&assets, &moved).unwrap();
+        fs::create_dir(&assets).unwrap();
+        assert!(stage.write(&assets.join("level.bslevel"), b"ours").is_err());
+        drop(stage);
+        assert!(!manifest.exists());
+        assert_eq!(fs::read_dir(&assets).unwrap().count(), 0);
+        assert_eq!(
+            fs::read(moved.join("hero_albedo.png")).unwrap(),
+            b"another export"
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn package_stage_discards_only_unchanged_committed_backups() {
+        let dir = scratch("package-stage-committed-backups");
+        let root = dir.join("stage");
+        let out = dir.join("game");
+        fs::create_dir_all(out.join("assets")).unwrap();
+        let mut stage = PackageStage::new(StagingDir::create(root.clone()).unwrap());
+        let new = stage.create_tree(NEW_PACKAGE).unwrap();
+        let old = stage.create_tree(OLD_PACKAGE).unwrap();
+        let first = "assets/level.bslevel";
+        let last = "PACKAGE_MANIFEST.txt";
+        for name in [first, last] {
+            fs::write(out.join(name), b"old").unwrap();
+            stage.write(&new.join(name), b"new").unwrap();
+        }
+        let before = inspect_members(&out).unwrap();
+        let after = inspect_members(&new).unwrap();
+        stage.backups = replace_package(&stage.folder, &out, &before, &after).unwrap();
+        // A new file arrives at a backup name between commit and cleanup.
+        let moved = dir.join("previous level");
+        fs::rename(old.join(first), &moved).unwrap();
+        fs::write(old.join(first), b"independent edit").unwrap();
+        let warning = stage.published().unwrap_err();
+        assert!(warning.contains(&root.display().to_string()), "{warning}");
+        drop(stage);
+        assert_eq!(fs::read(old.join(first)).unwrap(), b"independent edit");
+        assert_eq!(fs::read(moved).unwrap(), b"old");
+        assert!(!old.join(last).exists());
+        assert!(!new.exists());
+        for name in [first, last] {
+            assert_eq!(fs::read(out.join(name)).unwrap(), b"new");
+        }
         fs::remove_dir_all(dir).unwrap();
     }
 
