@@ -1,5 +1,5 @@
 //! Play a quiet, half-second tone only on explicit request.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     use audio_device::backend::Playback;
     use audio_device::config::parse_config_str;
@@ -50,7 +50,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
 fn main() {
-    eprintln!("SDL3 playback is available on Linux");
+    eprintln!("SDL3 playback is available on Linux and Windows");
 }

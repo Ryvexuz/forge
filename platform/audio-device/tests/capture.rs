@@ -2,7 +2,7 @@
 //! runs in a child process so SDL's driver choice never leaks between tests
 //! and the runner's real devices are only touched by the explicit
 //! `default_driver_inspect` case.
-#![cfg(target_os = "linux")]
+#![cfg(any(target_os = "linux", target_os = "windows"))]
 
 use audio_device::backend::{
     AudioDeviceBackend, BackendError, Capture, DeviceDirection, PLAYBACK_RING_MAX_BYTES, Playback,

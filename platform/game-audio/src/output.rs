@@ -1,6 +1,6 @@
 //! Live audio output bridge built on `platform/audio-device`.
 //!
-//! On Linux, opens `audio_device::backend::Playback` (SDL3) directly on the dedicated
+//! On Linux and Windows, opens `audio_device::backend::Playback` (SDL3) directly on the dedicated
 //! `game-audio-output` owner thread (satisfying SDL3's single-owner-thread contract) and feeds
 //! it fixed-size blocks rendered by [`Mixer`]. Dropping [`LiveOutput`] signals shutdown and
 //! joins the thread cleanly without leaking audio resources or panicking.
@@ -20,11 +20,11 @@ pub struct LiveOutput {
 }
 
 impl LiveOutput {
-    /// Starts live playback using `platform/audio-device` (`SDL3` on Linux).
+    /// Starts live playback using `platform/audio-device` (`SDL3` on Linux and Windows).
     ///
     /// Note: Never call this from automated tests unless `SDL_AUDIO_DRIVER=dummy` is intentionally
     /// configured; use offline [`crate::engine::AudioEngine::new_offline`] for deterministic tests.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
     pub fn start(mut mixer: Mixer, block_frames: usize) -> Result<Self, AudioError> {
         use std::sync::mpsc;
         use std::time::Duration;
@@ -116,11 +116,12 @@ impl LiveOutput {
         }
     }
 
-    /// Unsupported platform stub for non-Linux targets (matching `platform/audio-device`).
-    #[cfg(not(target_os = "linux"))]
+    /// Unsupported platform stub for non-Linux/Windows targets (matching `platform/audio-device`).
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
     pub fn start(_mixer: Mixer, _block_frames: usize) -> Result<Self, AudioError> {
         Err(AudioError::OutputDevice(
-            "live audio playback via audio-device is currently supported on Linux only".into(),
+            "live audio playback via audio-device is currently supported on Linux and Windows only"
+                .into(),
         ))
     }
 

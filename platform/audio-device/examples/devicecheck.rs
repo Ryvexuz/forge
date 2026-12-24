@@ -207,7 +207,7 @@ fn run_negative_controls() -> Result<(), String> {
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 mod probe {
     //! Live default-route probes. These open ordinary SDL3 streams only and
     //! never the calibrated measurement endpoints.
@@ -470,7 +470,7 @@ fn main() -> ExitCode {
                 ExitCode::from(1)
             }
         },
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "windows"))]
         Some("inspect") => match probe::inspect() {
             Ok(()) => ExitCode::SUCCESS,
             Err(error) => {
@@ -478,7 +478,7 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "windows"))]
         Some("latency") => {
             let cfg_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("broadsword.toml");
             let cfg = match load_from_path(&cfg_path) {
@@ -500,9 +500,9 @@ fn main() -> ExitCode {
             }
             ExitCode::from(1)
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "windows"))]
         Some(live @ "soak") => fail_closed(live),
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", target_os = "windows")))]
         Some(live @ ("latency" | "soak" | "inspect")) => fail_closed(live),
         _ => {
             eprintln!(
