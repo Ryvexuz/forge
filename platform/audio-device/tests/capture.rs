@@ -227,6 +227,8 @@ fn capture_ring_fault_injection() {
         std::thread::sleep(Duration::from_millis(2));
     }
     assert!(cap.frames_dropped() > 0);
+    cap.stop().unwrap();
+    let before = cap.frames_dropped();
     // A consumer that asks for more than is queued gets a short read and one
     // counted underflow, and keeps whole frames.
     let mut big = vec![0.0_f32; 2 * 4096];
@@ -248,6 +250,7 @@ fn capture_ring_fault_injection() {
         "{faults:?}"
     );
     assert!(ev.ring_overflows > 0 && ev.frames_dropped > 0);
+    assert_eq!(ev.frames_dropped, before);
 
     // A healthy consumer on the same driver stays clean.
     let mut cap = Capture::open(&config()).unwrap();
@@ -257,6 +260,38 @@ fn capture_ring_fault_injection() {
     let ev = cap.finish().unwrap();
     assert!(ev.transport_continuity().is_clean(), "{ev:?}");
     assert_eq!(ev.driver, "dummy");
+}
+
+#[test]
+fn stopped_capture_keeps_only_its_pending_input_and_cannot_restart() {
+    let case = "stopped_capture_keeps_only_its_pending_input_and_cannot_restart";
+    if !in_child(case) {
+        assert!(child(case, "dummy").status().unwrap().success());
+        return;
+    }
+    let mut cap = Capture::open(&config()).unwrap();
+    assert!(cap.stop().is_err());
+    cap.start().unwrap();
+    cap.start().unwrap();
+    let wait = Instant::now();
+    while cap.available_frames() == 0 {
+        assert!(wait.elapsed() < timeout(), "no input");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    cap.stop().unwrap();
+    let pending = cap.available_frames();
+    assert!(pending > 0);
+    assert_eq!(cap.frames_captured(), pending as u64);
+    cap.stop().unwrap();
+    assert!(cap.start().is_err());
+    let mut buf = vec![0_f32; 2 * pending];
+    cap.read_exact(&mut buf, timeout()).unwrap();
+    assert_eq!(cap.available_frames(), 0);
+    assert!(cap.read_exact(&mut buf[..2], timeout()).is_err());
+    let ev = cap.finish().unwrap();
+    assert_eq!(ev.frames_read, pending as u64);
+    assert_eq!(ev.frames_pending, 0);
+    assert!(ev.transport_continuity().is_clean(), "{ev:?}");
 }
 
 #[test]

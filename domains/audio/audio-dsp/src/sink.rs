@@ -5,6 +5,11 @@ use std::time::Duration;
 /// Audio output sink receiving finished master blocks.
 pub trait Sink {
     fn write_block(&mut self, block: &Block) -> Result<(), DspError>;
+    /// Submit the last block of a finite segment. Unbuffered sinks handle it
+    /// just like any other block. Buffered sinks must release a short prefill.
+    fn write_final_block(&mut self, block: &Block) -> Result<(), DspError> {
+        self.write_block(block)
+    }
     fn xruns(&self) -> u64;
 }
 
@@ -134,14 +139,17 @@ mod device {
             cfg.sample_rate = sample_rate;
             cfg.channels = u16::try_from(channels)
                 .map_err(|_| DspError::InvalidConfig("too many channels".into()))?;
-            cfg.ring_capacity_frames = cfg.ring_capacity_frames.max(block_frames * 8);
+            let ring = block_frames
+                .checked_mul(8)
+                .ok_or_else(|| DspError::InvalidConfig("device ring size overflow".into()))?;
+            cfg.ring_capacity_frames = cfg.ring_capacity_frames.max(ring);
             Self::open(&cfg, block_frames)
         }
 
         /// Opens the default output with an explicit profile. Prefill is half
         /// the ring, rounded down to whole blocks, and at least one block.
         pub fn open(cfg: &AudioDeviceConfig, block_frames: usize) -> Result<Self, DspError> {
-            if block_frames == 0 || block_frames * 2 > cfg.ring_capacity_frames {
+            if block_frames == 0 || block_frames > cfg.ring_capacity_frames / 2 {
                 return Err(DspError::InvalidConfig(
                     "device ring must hold two blocks".into(),
                 ));
@@ -174,7 +182,7 @@ mod device {
 
         /// True once the device is consuming audio.
         pub fn is_running(&self) -> bool {
-            self.frames_written >= self.prefill_frames as u64
+            self.playback.is_running()
         }
 
         /// Starts a stream shorter than the prefill. Later calls do nothing.
@@ -186,7 +194,7 @@ mod device {
         /// Its `ring_underflows` are the final xrun count.
         pub fn finish(mut self) -> Result<PlaybackEvidence, DspError> {
             if self.frames_written > 0 {
-                self.start()?;
+                self.playback.start_drain().map_err(sink)?;
             }
             let timeout = self.stall_timeout;
             self.playback.finish(timeout).map_err(sink)
@@ -197,8 +205,8 @@ mod device {
         DspError::SinkError(e)
     }
 
-    impl Sink for DeviceSink {
-        fn write_block(&mut self, block: &Block) -> Result<(), DspError> {
+    impl DeviceSink {
+        fn submit(&mut self, block: &Block, last: bool) -> Result<(), DspError> {
             if block.channels() != self.channels || block.sample_rate() != self.sample_rate {
                 return Err(DspError::InvalidConfig(
                     "block format differs from the device stream".into(),
@@ -216,17 +224,25 @@ mod device {
                 }
                 std::thread::sleep(Duration::from_micros(250));
             }
-            if self.is_running() {
-                self.playback.write(block.samples()).map_err(sink)?;
-            } else {
-                self.playback.write_paused(block.samples()).map_err(sink)?;
-            }
+            self.playback.write_paused(block.samples()).map_err(sink)?;
             self.blocks_written += 1;
             self.frames_written += frames as u64;
-            if self.is_running() {
-                self.playback.start().map_err(sink)?;
+            if last {
+                self.playback.start_drain().map_err(sink)?;
+            } else if self.frames_written >= self.prefill_frames as u64 {
+                self.start()?;
             }
             Ok(())
+        }
+    }
+
+    impl Sink for DeviceSink {
+        fn write_block(&mut self, block: &Block) -> Result<(), DspError> {
+            self.submit(block, false)
+        }
+
+        fn write_final_block(&mut self, block: &Block) -> Result<(), DspError> {
+            self.submit(block, true)
         }
 
         fn xruns(&self) -> u64 {
