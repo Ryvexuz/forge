@@ -1,7 +1,8 @@
-//! Portable export copies what a project document embeds and the files its
-//! artifact index records ([`collect`]). A project that needs any other file
-//! is refused here, from the document text alone: nothing is opened or probed,
-//! so a missing file is refused like a present one.
+//! Portable export copies what a project document embeds, the files its
+//! artifact index records and the source files it links to ([`export`]). A
+//! project that needs a kind of file the export does not carry is refused here,
+//! from the document text alone: nothing is opened or probed, so a missing file
+//! is refused like a present one.
 //!
 //! Recorded outputs (the DCC look-dev PNG), the source editor's cached buffers
 //! and documents this build does not know are not dependencies.
@@ -11,30 +12,23 @@ use std::collections::BTreeSet;
 use nodegraph::subgraph::ASSET_PREFIX;
 
 mod copy;
-pub(crate) use copy::collect;
+pub(crate) mod sources;
+pub(crate) use sources::export;
 
-use super::{artifact_index, dcc_stage, media_ws};
+use super::{artifact_index, dcc_stage};
 use crate::geo_real_import::{GEO_IMPORTED_TERRAIN_DOC_KEY, decode_remembered_terrain};
 use crate::material_graph::MATH_GRAPH_DOC;
 use crate::session::StudioSessionData;
 
-/// Refuses `data` if any part of it depends on a file outside the project that
-/// [`collect`] does not copy, naming every such dependency and what to do
-/// about it.
-pub(crate) fn validate(data: &StudioSessionData) -> Result<(), String> {
-    let invalid = |key: &str, e: String| format!("project document '{key}' invalid: {e}");
-    let mut problems = Vec::new();
+fn invalid(key: &str, error: String) -> String {
+    format!("project document '{key}' invalid: {error}")
+}
 
-    if let Some(payload) = data.studio_doc(media_ws::DOC_KEY) {
-        for (clip, path) in
-            media_ws::footage_references(payload).map_err(|e| invalid(media_ws::DOC_KEY, e))?
-        {
-            problems.push(format!(
-                "media clip {clip} uses footage file '{}': remove that clip",
-                path.display()
-            ));
-        }
-    }
+/// Refuses `data` if any part of it depends on a file outside the project that
+/// [`export`] does not copy, naming every such dependency and what to do about
+/// it.
+pub(crate) fn validate(data: &StudioSessionData) -> Result<(), String> {
+    let mut problems = Vec::new();
 
     if let Some(payload) = data.studio_doc(dcc_stage::DOC_KEY) {
         let (state, _) =
@@ -105,6 +99,7 @@ mod tests {
     use crate::DesktopStudioApp;
     use crate::dcc_stage::DccStageState;
     use crate::geo_real_import::{RememberedGeoTerrain, encode_remembered_terrain};
+    use crate::project_docs::media_ws;
 
     fn empty() -> StudioSessionData {
         StudioSessionData::from_text("BSSESSION 1\n").expect("bare project")
@@ -128,7 +123,8 @@ mod tests {
 
     fn media_payload() -> String {
         let mut app = DesktopStudioApp::new_cpu_preview();
-        app.workspace.interactive.media.playhead_sec = 1.0;
+        // The playhead alone is not an edit.
+        app.workspace.interactive.media.clips[0].gain_db = 1.0;
         media_ws::capture(&app)
             .expect("capture media")
             .expect("edited media")
@@ -142,22 +138,6 @@ mod tests {
             Ok(())
         );
         assert_eq!(validate(&with_doc("lab_notes", "a note".into())), Ok(()));
-    }
-
-    #[test]
-    fn media_footage_is_refused_without_existing_on_disk() {
-        let payload = media_payload();
-        let clip = DesktopStudioApp::new_cpu_preview()
-            .workspace
-            .interactive
-            .media
-            .clips[0]
-            .id;
-        // "gone.mov" in the document's hex string encoding.
-        let footage = format!("footage_count=1\nfootage={clip} 0 676f6e652e6d6f76\n");
-        let payload = payload.replace("live_workspace=", &format!("{footage}live_workspace="));
-        let message = refusal(&with_doc(media_ws::DOC_KEY, payload));
-        assert_names(&message, &[&format!("media clip {clip}"), "gone.mov"]);
     }
 
     #[test]
@@ -239,7 +219,6 @@ mod tests {
     #[test]
     fn a_document_that_cannot_be_checked_is_refused() {
         for key in [
-            media_ws::DOC_KEY,
             dcc_stage::DOC_KEY,
             artifact_index::DOC_KEY,
             GEO_IMPORTED_TERRAIN_DOC_KEY,

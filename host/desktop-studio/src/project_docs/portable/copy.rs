@@ -1,10 +1,11 @@
-//! Copies the files the artifact index records into a portable folder. Only
-//! recorded paths are read. Each one must match its recorded size and SHA-256.
+//! The verified copy into a portable folder, used for the files the artifact
+//! index records ([`collect`]) and for linked sources ([`super::sources`]).
+//! Each copy must match an expected size and SHA-256.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fs::{self, File, Metadata};
 use std::io::{self, Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use foundation::sha256::Sha256Hasher;
 
@@ -21,20 +22,19 @@ pub(crate) fn collect(
     data: &StudioSessionData,
     source: &Path,
     destination: &Path,
-) -> Result<(), String> {
-    let Some(payload) = data.studio_doc(artifact_index::DOC_KEY) else {
-        return Ok(());
-    };
-    let prepared = artifact_index::prepare(payload).map_err(|e| {
-        format!(
-            "project document '{}' invalid: {e}",
-            artifact_index::DOC_KEY
-        )
-    })?;
-    let index = prepared.index();
-    if index.is_empty() {
-        return Ok(());
-    }
+) -> Result<Output, String> {
+    let index = data
+        .studio_doc(artifact_index::DOC_KEY)
+        .map(artifact_index::prepare)
+        .transpose()
+        .map_err(|e| {
+            format!(
+                "project document '{}' invalid: {e}",
+                artifact_index::DOC_KEY
+            )
+        })?
+        .map(|prepared| prepared.index().clone())
+        .unwrap_or_default();
     let project = source
         .file_name()
         .and_then(|name| name.to_str())
@@ -55,22 +55,16 @@ pub(crate) fn collect(
         files: Vec::new(),
     };
     let mut seen = Vec::new();
-    let result = index
-        .records()
-        .try_for_each(|record| {
-            output
-                .copy(&from, record, &mut seen)
-                .map_err(|e| format!("portable export of artifact '{}': {e}", record.path()))
-        })
-        .and_then(|()| {
-            output
-                .sync()
-                .map_err(|e| format!("sync portable folder: {e}"))
-        });
-    if result.is_err() {
+    let result = index.records().try_for_each(|record| {
+        output
+            .copy_record(&from, record, &mut seen)
+            .map_err(|e| format!("portable export of artifact '{}': {e}", record.path()))
+    });
+    if let Err(e) = result {
         output.discard();
+        return Err(e);
     }
-    result
+    Ok(output)
 }
 
 /// Refuses paths the exported project needs for itself, and paths that name
@@ -104,7 +98,7 @@ fn check_names<'a>(
 }
 
 /// Holds an existing folder that no link leads to.
-fn open_root(path: &Path) -> io::Result<Folder> {
+pub(super) fn open_root(path: &Path) -> io::Result<Folder> {
     let absolute = std::path::absolute(path)?;
     for ancestor in absolute.ancestors().filter(|p| p.parent().is_some()) {
         if is_link(&ancestor.symlink_metadata()?) {
@@ -116,6 +110,31 @@ fn open_root(path: &Path) -> io::Result<Folder> {
     }
     let resolved = absolute.canonicalize()?;
     Folder::open(resolved.clone(), &resolved)
+}
+
+/// Opens a regular file in `folder`, refusing links. The metadata identifies
+/// the opened object.
+pub(super) fn open_regular(folder: &Folder, name: &str) -> io::Result<(File, Metadata)> {
+    let via = folder.at(name);
+    let found = via.symlink_metadata()?;
+    // Checked before opening: opening a pipe would block.
+    if !found.is_file() || is_link(&found) {
+        return Err(io::Error::other("not a regular file, links refused"));
+    }
+    let input = File::open(&via)?;
+    let opened = input.metadata()?;
+    if !same_object(&found, &opened) {
+        return Err(io::Error::other("file changed while it was being opened"));
+    }
+    Ok((input, opened))
+}
+
+/// What a copy must turn out to hold.
+pub(super) struct Expected<'a> {
+    pub(super) bytes: u64,
+    pub(super) sha256: &'a str,
+    /// Reported when the file holds something else.
+    pub(super) differs: &'static str,
 }
 
 fn split(path: &str) -> (&str, &str) {
@@ -135,7 +154,8 @@ fn descend(root: &Folder, dir: &str) -> io::Result<Option<Folder>> {
     Ok(current)
 }
 
-struct Output {
+#[derive(Debug)]
+pub(crate) struct Output {
     root: Folder,
     /// Folders and files this export created, by relative path.
     folders: BTreeMap<String, Metadata>,
@@ -169,7 +189,7 @@ impl Output {
         Ok(current)
     }
 
-    fn copy(
+    fn copy_record(
         &mut self,
         from: &Folder,
         record: &ArtifactRecord,
@@ -178,29 +198,45 @@ impl Output {
         let (dir, name) = split(record.path());
         let held = descend(from, dir)?;
         let folder = held.as_ref().unwrap_or(from);
-        let via = folder.at(name);
-        let found = via.symlink_metadata()?;
-        // Checked before opening: opening a pipe would block.
-        if !found.is_file() || is_link(&found) {
-            return Err(io::Error::other("not a regular file, links refused"));
-        }
-        let mut input = File::open(&via)?;
-        let opened = input.metadata()?;
-        if !same_object(&found, &opened) {
-            return Err(io::Error::other("file changed while it was being opened"));
-        }
+        let expected = Expected {
+            bytes: record.bytes(),
+            sha256: record.sha256(),
+            differs: "differs from the artifact index",
+        };
+        let opened = self.copy(folder, name, dir, name, &expected)?;
+        from.check()?;
         if seen.iter().any(|other| same_object(other, &opened)) {
             return Err(io::Error::other("is the same file as another artifact"));
         }
-        if opened.len() != record.bytes() {
-            return Err(io::Error::other("size differs from the artifact index"));
+        seen.push(opened);
+        Ok(())
+    }
+
+    /// Streams `name` in `folder` to `target_name` in `target_dir`, creating
+    /// only new files, and returns what identified the source.
+    pub(super) fn copy(
+        &mut self,
+        folder: &Folder,
+        name: &str,
+        target_dir: &str,
+        target_name: &str,
+        expected: &Expected<'_>,
+    ) -> io::Result<Metadata> {
+        let via = folder.at(name);
+        let (mut input, opened) = open_regular(folder, name)?;
+        let wrong = |what: &str| io::Error::other(format!("{what} {}", expected.differs));
+        if opened.len() != expected.bytes {
+            return Err(wrong("size"));
         }
 
-        let target_folder = self.create_folders(dir)?;
+        let target_folder = self.create_folders(target_dir)?;
         let target = target_folder.as_ref().unwrap_or(&self.root);
-        let mut output = File::create_new(target.at(name))?;
-        self.files
-            .push((dir.into(), name.to_owned(), output.metadata()?));
+        let mut output = File::create_new(target.at(target_name))?;
+        self.files.push((
+            target_dir.into(),
+            target_name.to_owned(),
+            output.metadata()?,
+        ));
 
         let mut hasher = Sha256Hasher::new();
         let mut copied = 0_u64;
@@ -214,14 +250,14 @@ impl Output {
             };
             copied += read as u64;
             // A file that keeps growing must not fill the destination.
-            if copied > record.bytes() {
-                return Err(io::Error::other("size differs from the artifact index"));
+            if copied > expected.bytes {
+                return Err(wrong("size"));
             }
             hasher.update(&buffer[..read]);
             output.write_all(&buffer[..read])?;
         }
-        if copied != record.bytes() || hasher.finalize_hex() != record.sha256() {
-            return Err(io::Error::other("content differs from the artifact index"));
+        if copied != expected.bytes || hasher.finalize_hex() != expected.sha256 {
+            return Err(wrong("content"));
         }
         output.sync_all()?;
 
@@ -230,13 +266,11 @@ impl Output {
             return Err(io::Error::other("file changed while it was being read"));
         }
         folder.check()?;
-        from.check()?;
         target.check()?;
-        seen.push(opened);
-        Ok(())
+        Ok(opened)
     }
 
-    fn sync(&self) -> io::Result<()> {
+    pub(super) fn sync(&self) -> io::Result<()> {
         for dir in self.folders.keys() {
             if let Some(folder) = descend(&self.root, dir)? {
                 folder.sync()?;
@@ -247,7 +281,7 @@ impl Output {
     }
 
     /// Removes only what this export created and can still identify.
-    fn discard(&self) {
+    pub(super) fn discard(&self) {
         let remove = |dir: &str, name: &str, created: &Metadata, is_dir: bool| {
             let Ok(held) = descend(&self.root, dir) else {
                 return;
@@ -282,6 +316,7 @@ impl Output {
 mod tests {
     use super::*;
     use crate::project_docs::artifact_index::ArtifactIndex;
+    use std::path::PathBuf;
 
     fn scratch() -> PathBuf {
         crate::scratch::create_dir(

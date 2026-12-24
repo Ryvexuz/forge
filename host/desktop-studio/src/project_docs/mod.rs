@@ -119,7 +119,7 @@ pub(crate) fn capture_all_to(
         ),
         (cad_part::DOC_KEY, cad_part::capture(app)?),
         (dcc_stage::DOC_KEY, dcc_stage::capture_to(app, destination)?),
-        (media_ws::DOC_KEY, media_ws::capture(app)?),
+        (media_ws::DOC_KEY, media_ws::capture_to(app, destination)?),
         (sim_analysis::DOC_KEY, sim_analysis::capture(app)?),
         (dev_workspace::DOC_KEY, dev_workspace::capture(app)?),
         (eda_board::DOC_KEY, eda_board::capture(app)?),
@@ -235,7 +235,7 @@ pub(crate) fn prepare_all_in(
             Some(policy) => {
                 media_ws::prepare_with_check(payload, project_dir, move |path| policy.check(path))
             }
-            None => media_ws::prepare(payload),
+            None => media_ws::prepare_in(payload, project_dir),
         })
         .transpose()
         .map_err(|e| format!("project document '{}' invalid: {e}", media_ws::DOC_KEY))?;

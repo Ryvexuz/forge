@@ -92,14 +92,31 @@ broadsword-studio --export-portable-project workshop.bsproject "Workshop copy"
 
 Choose a new folder on a drive with hard-link support. Move the **whole**
 exported folder, then open `workshop.bsproject` inside it with **Ctrl+O**.
-Export reads the saved revision. It also copies every file recorded in the
-project's artifact index to the same relative path, and stops if one is missing,
-is a link or no longer matches its recorded size and SHA-256. It leaves the
-active project, recovery copies, unreferenced assets and unrecorded neighboring
-files behind. If export reports linked footage, rigs, library groups or other
-outside files, keep the originals and their dependencies together, because it
-does not copy those. A failed export never creates the destination folder, so
-you can fix the problem and run the same command again.
+Export reads the saved revision. It copies every file recorded in the
+project's artifact index to the same relative path, and copies the files the
+project links to into `sources`:
+
+- footage bound to Media clips.
+
+The exported project points at those copies by relative path, so you can move
+the folder again, save it, or export it again. Your original project and files
+are not changed. Two clips that play the same content share one copy. Files
+that have the same name get a number, and characters Windows cannot use in a
+name become `_`. Each copy's size and SHA-256 go into the artifact index, so
+opening the project tells you if a copy was damaged or replaced.
+
+Export stops and names the file if a recorded or linked file is missing,
+unreadable, a link or inside a linked folder, or changes while it is copied. A
+playlist or other list of media files is refused: bind the clip to the media
+file itself. A failed export never creates the destination folder, so you can
+fix the problem and run the same command again. Export leaves the active
+project, recovery copies, unreferenced assets and unrelated neighboring files
+behind. If it reports a DCC stage file, imported terrain or a linked library
+group, keep the originals and their dependencies together, because it does not
+copy those.
+
+A Studio build from before this change cannot find the copied footage when it
+opens an exported project. Use the same or a newer build on the other machine.
 
 Export preserves unknown documents as opaque data and cannot inspect
 links inside them. Source editor buffers keep their text, and saving those

@@ -1,0 +1,375 @@
+//! Portable export of a project that links to files outside its folder: the
+//! copies travel with it, the originals are only read, and a source that cannot
+//! be carried stops the export without leaving a folder.
+mod scratch;
+
+use desktop_studio::{
+    DesktopStudioApp as App, media_workspace::MediaWorkspaceConfig,
+    session::export_portable_project, studio_shell::StudioId,
+};
+use mediaio::{
+    codec::{CodecRegistry, ColorMetadata, Rational, VideoCodec, VideoStreamConfig},
+    pipeline::MediaStreamWriter,
+    video::VideoFrame,
+    yuv::rgb_to_yuv_bt709_limited,
+};
+use std::{
+    collections::BTreeMap,
+    fs,
+    path::{Path, PathBuf},
+};
+
+struct Root(PathBuf);
+
+impl Root {
+    fn new() -> Self {
+        Self(
+            scratch::create_dir(std::env::temp_dir(), "portable sources")
+                .canonicalize()
+                .unwrap(),
+        )
+    }
+
+    fn folder(&self, name: &str) -> PathBuf {
+        let folder = self.0.join(name);
+        fs::create_dir_all(&folder).unwrap();
+        folder
+    }
+
+    /// Exports `project` to a new folder `name` and returns that folder.
+    fn export(&self, project: &Path, name: &str) -> PathBuf {
+        let destination = self.0.join(name);
+        export_portable_project(project, &destination).unwrap();
+        destination
+    }
+
+    fn refused(&self, project: &Path, expected: &[&str]) {
+        let destination = self.0.join("refused");
+        let error = export_portable_project(project, &destination).unwrap_err();
+        for part in expected {
+            assert!(error.contains(part), "missing {part:?} in {error}");
+        }
+        assert!(!destination.exists(), "left a partial export: {error}");
+        let staged: Vec<_> = fs::read_dir(&self.0)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .filter(|name| name.contains("portable") && name.starts_with('.'))
+            .collect();
+        assert!(staged.is_empty(), "left staging folders: {staged:?}");
+    }
+}
+
+impl Drop for Root {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Every file below `folder` with its content.
+fn tree(folder: &Path) -> BTreeMap<String, Vec<u8>> {
+    let mut files = BTreeMap::new();
+    let mut folders = vec![folder.to_path_buf()];
+    while let Some(next) = folders.pop() {
+        for entry in fs::read_dir(&next).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                folders.push(path);
+            } else {
+                let name = path.strip_prefix(folder).unwrap().to_str().unwrap();
+                files.insert(name.to_owned(), fs::read(&path).unwrap());
+            }
+        }
+    }
+    files
+}
+
+fn copies(folder: &Path) -> Vec<String> {
+    tree(&folder.join("sources")).into_keys().collect()
+}
+
+fn open(folder: &Path) -> App {
+    let mut app = App::new_cpu_preview();
+    let report = app
+        .open_project_checked(&folder.join("edit.bsproject"))
+        .unwrap();
+    assert!(report.is_clean(), "{report}");
+    app.select_studio(StudioId::Media);
+    app
+}
+
+// ---------------------------------------------------------------------------
+// Media footage
+
+const CONFIG: MediaWorkspaceConfig = MediaWorkspaceConfig {
+    width: 128,
+    height: 72,
+    fps: 24,
+    sample_rate: 48_000,
+    cache_bytes: 1 << 20,
+};
+
+fn colour(tag: u8, n: u8) -> [u8; 3] {
+    [tag, 30 + n * 4, 220 - n * 4]
+}
+
+/// Two seconds of lossless footage whose pixels name the file and frame.
+fn write_video(path: &Path, tag: u8) {
+    let (w, h) = (128, 72);
+    let mut config = VideoStreamConfig::encode(VideoCodec::Ffv1, w, h, 24);
+    config.time_base = Rational::new(1, 24);
+    config.color = Some(ColorMetadata {
+        primaries: Some(1),
+        transfer: Some(1),
+        matrix: Some(1),
+        full_range: Some(false),
+    });
+    let mut writer = MediaStreamWriter::create_with_registry(
+        &CodecRegistry::royalty_free_only(),
+        path,
+        Some("matroska"),
+        Some(&config),
+        None,
+    )
+    .unwrap();
+    for n in 0..48 {
+        let [r, g, b] = colour(tag, n);
+        let (y, u, v) = rgb_to_yuv_bt709_limited(r, g, b);
+        writer
+            .write_video_frame(&VideoFrame {
+                width: w,
+                height: h,
+                y: vec![y; (w * h) as usize],
+                u: vec![u; (w * h / 4) as usize],
+                v: vec![v; (w * h / 4) as usize],
+                pts: i64::from(n),
+            })
+            .unwrap();
+    }
+    writer.finish().unwrap();
+}
+
+fn write_wave(path: &Path) {
+    let pcm: Vec<i16> = (0..96_000).map(|i| (i % 4_000) as i16).collect();
+    fs::write(path, mediaio::encode_pcm16_stereo_wav_bytes(48_000, &pcm)).unwrap();
+}
+
+/// The picture at `sec` seconds is frame `n` of the file tagged `tag`.
+#[track_caller]
+fn assert_frame(app: &mut App, sec: f32, tag: u8, n: u8) {
+    app.workspace.interactive.media.scrub_to(sec);
+    let frame = app.media_workspace_frame().expect("decode footage");
+    let at = (frame.height / 2 * frame.width + frame.width / 2) as usize;
+    let got = frame.rgba[at];
+    assert!(
+        got[..3]
+            .iter()
+            .zip(colour(tag, n))
+            .all(|(a, b)| a.abs_diff(b) <= 3),
+        "at {sec} s: got {got:?}, want {:?}",
+        colour(tag, n)
+    );
+}
+
+/// Clip 1, split after one second, and clip 2 show two different files that
+/// are both called `shot.mkv`. Clip 3 plays a sound whose name Windows cannot
+/// hold.
+struct Edit {
+    project: PathBuf,
+    sources: [PathBuf; 3],
+}
+
+fn edit(root: &Root) -> Edit {
+    let first = root.folder("raw footage").join("shot.mkv");
+    let second = root.folder("other take").join("shot.mkv");
+    let sound = root.folder("sound").join("NUL.take?.wav");
+    write_video(&first, 40);
+    write_video(&second, 160);
+    write_wave(&sound);
+    let mut app = App::new_cpu_preview();
+    app.select_studio(StudioId::Media);
+    app.open_media_workspace_with(CONFIG).unwrap();
+    for (clip, file) in [(1, &first), (2, &second), (3, &sound)] {
+        app.bind_media_clip(clip, file).unwrap();
+    }
+    let media = &mut app.workspace.interactive.media;
+    media.selected_clip_idx = 0;
+    media.scrub_to(1.0);
+    assert!(media.split_selected_at_playhead());
+    assert_eq!(app.media_footage().len(), 4);
+    let project = root.folder("My Project").join("edit.bsproject");
+    app.save_project_as(&project).unwrap();
+    Edit {
+        project,
+        sources: [first, second, sound],
+    }
+}
+
+#[track_caller]
+fn assert_plays(app: &mut App, folder: &Path) {
+    let footage = app.media_footage();
+    for clip in &footage {
+        assert_eq!(clip.problem, None, "clip {}", clip.clip_id);
+        assert!(
+            clip.footage.path.starts_with(folder.join("sources")),
+            "{}",
+            clip.footage.path.display()
+        );
+    }
+    assert_frame(app, 10.0 / 24.0, 40, 10);
+    assert_frame(app, 1.0 + 5.0 / 24.0, 40, 29);
+    assert_frame(app, 4.5 + 7.0 / 24.0, 160, 7);
+    assert!(app.media_workspace().unwrap().mixer().is_ok());
+    assert!(!app.project_is_dirty());
+}
+
+#[test]
+fn footage_travels_with_the_project_and_the_originals_are_untouched() {
+    let root = Root::new();
+    let edit = edit(&root);
+    let before: Vec<_> = edit.sources.iter().map(|p| fs::read(p).unwrap()).collect();
+    let project = tree(edit.project.parent().unwrap());
+
+    let exported = root.export(&edit.project, "Portable copy");
+    assert_eq!(tree(edit.project.parent().unwrap()), project);
+    for (path, content) in edit.sources.iter().zip(&before) {
+        assert_eq!(&fs::read(path).unwrap(), content);
+    }
+    // The split clip shares one copy, and equal names get a number.
+    assert_eq!(
+        copies(&exported),
+        ["_NUL.take_.wav", "shot-2.mkv", "shot.mkv"]
+    );
+
+    let moved = root.0.join("moved elsewhere");
+    fs::rename(&exported, &moved).unwrap();
+    for folder in ["My Project", "raw footage", "other take", "sound"] {
+        fs::remove_dir_all(root.0.join(folder)).unwrap();
+    }
+    let mut app = open(&moved);
+    assert!(
+        !app.mode_status.contains("external media"),
+        "{}",
+        app.mode_status
+    );
+    assert_plays(&mut app, &moved);
+
+    // Saving keeps the copies relative, so the folder can move again.
+    app.save_project().unwrap();
+    let again = root.0.join("moved again");
+    fs::rename(&moved, &again).unwrap();
+    assert_plays(&mut open(&again), &again);
+
+    // A single-file copy in the same folder keeps them relative too.
+    let mut app = open(&again);
+    app.save_project_as(&again.join("single.bssession"))
+        .unwrap();
+    let third = root.0.join("moved a third time");
+    fs::rename(&again, &third).unwrap();
+    let mut single = App::new_cpu_preview();
+    single
+        .open_project(&third.join("single.bssession"))
+        .unwrap();
+    single.select_studio(StudioId::Media);
+    assert_plays(&mut single, &third);
+
+    let second = root.export(&third.join("edit.bsproject"), "exported again");
+    fs::remove_dir_all(&third).unwrap();
+    assert_eq!(
+        copies(&second),
+        ["_NUL.take_.wav", "shot-2.mkv", "shot.mkv"]
+    );
+    let mut app = open(&second);
+    assert_plays(&mut app, &second);
+
+    // A copy nothing links to any more is left behind.
+    assert!(app.unbind_media_clip(2).unwrap());
+    app.save_project().unwrap();
+    let third = root.export(&second.join("edit.bsproject"), "without the take");
+    assert_eq!(copies(&third), ["_NUL.take_.wav", "shot.mkv"]);
+    assert_eq!(open(&third).media_footage().len(), 3);
+}
+
+#[test]
+fn a_damaged_copy_is_reported_on_open_and_not_exported_again() {
+    let root = Root::new();
+    let edit = edit(&root);
+    let exported = root.export(&edit.project, "Portable copy");
+    let copy = exported.join("sources/shot.mkv");
+    let mut bytes = fs::read(&copy).unwrap();
+    let middle = bytes.len() / 2;
+    bytes[middle] ^= 0xff;
+    fs::write(&copy, bytes).unwrap();
+
+    let mut app = App::new_cpu_preview();
+    let report = app
+        .open_project_checked(&exported.join("edit.bsproject"))
+        .unwrap();
+    assert_eq!(report.intact, 2, "{report}");
+    assert_eq!(report.issues.len(), 1, "{report}");
+    assert_eq!(report.issues[0].record.path(), "sources/shot.mkv");
+    assert!(
+        app.mode_status.contains("sources/shot.mkv has changed"),
+        "{}",
+        app.mode_status
+    );
+    root.refused(
+        &exported.join("edit.bsproject"),
+        &["sources/shot.mkv", "differs from the artifact index"],
+    );
+}
+
+#[test]
+fn a_source_that_cannot_be_copied_stops_the_export() {
+    let root = Root::new();
+    let edit = edit(&root);
+    let file = &edit.sources[1];
+    let name = file.to_str().unwrap();
+    let kept = root.0.join("kept.mkv");
+    fs::rename(file, &kept).unwrap();
+    root.refused(&edit.project, &["media clip 2", name, "missing"]);
+
+    fs::create_dir(file).unwrap();
+    root.refused(&edit.project, &["media clip 2", name, "not a regular file"]);
+    fs::remove_dir(file).unwrap();
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        symlink(&kept, file).unwrap();
+        root.refused(&edit.project, &["media clip 2", name, "links refused"]);
+        fs::remove_file(file).unwrap();
+
+        let folder = file.parent().unwrap();
+        let real = root.0.join("real take");
+        fs::rename(folder, &real).unwrap();
+        fs::copy(&kept, real.join("shot.mkv")).unwrap();
+        symlink(&real, folder).unwrap();
+        root.refused(&edit.project, &["media clip 2", name, "is a link"]);
+        fs::remove_file(folder).unwrap();
+        fs::rename(&real, folder).unwrap();
+
+        fs::set_permissions(file, fs::Permissions::from_mode(0o000)).unwrap();
+        // A superuser can read it anyway.
+        if fs::File::open(file).is_err() {
+            root.refused(&edit.project, &["media clip 2", name, "denied"]);
+        }
+        fs::set_permissions(file, fs::Permissions::from_mode(0o644)).unwrap();
+    }
+}
+
+#[test]
+fn a_playlist_is_not_carried_as_footage() {
+    let root = Root::new();
+    let folder = root.folder("playlist");
+    write_video(&folder.join("part.mkv"), 40);
+    let list = folder.join("list.ffconcat");
+    fs::write(&list, "ffconcat version 1.0\nfile part.mkv\n").unwrap();
+    let mut app = App::new_cpu_preview();
+    app.bind_media_clip(1, &list).unwrap();
+    let project = folder.join("edit.bsproject");
+    app.save_project_as(&project).unwrap();
+    root.refused(
+        &project,
+        &["media clip 1", "list.ffconcat", "list of other files"],
+    );
+}

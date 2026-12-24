@@ -43,6 +43,7 @@ pub(super) fn get(project: &Path, hash: &str, len: usize) -> Result<Vec<u8>, Str
 use super::storage::{is_link, same_object};
 
 /// A checked folder held open for the whole operation.
+#[derive(Debug)]
 pub(crate) struct Folder {
     path: PathBuf,
     handle: File,

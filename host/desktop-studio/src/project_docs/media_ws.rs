@@ -8,7 +8,8 @@
 //! - Files that clips are bound to (`crate::media_import`). The block is written
 //!   only when there are any, so projects without footage are unchanged and
 //!   older projects open as before. A missing file does not stop a project
-//!   from opening.
+//!   from opening. A relative path is relative to the project's folder. Studio
+//!   writes one only for the copies a portable export put beside the project.
 //! - Open streaming NLE [`crate::media_workspace::MediaWorkspace`] state
 //!   (output config, lift/gamma/gain grade, display transform / LUT, and
 //!   motion-graphics title overlay with embedded font faces).
@@ -126,10 +127,59 @@ pub fn is_authored(app: &DesktopStudioApp) -> bool {
 ///
 /// Returns `Ok(None)` when the Media Studio is at its unedited default state.
 pub fn capture(app: &DesktopStudioApp) -> Result<Option<String>, String> {
+    capture_to(app, None)
+}
+
+/// [`capture`] for a project that will be written to `destination`. A portable
+/// copy beside it is stored by relative path, so the folder can move.
+pub(super) fn capture_to(
+    app: &DesktopStudioApp,
+    destination: Option<&std::path::Path>,
+) -> Result<Option<String>, String> {
     if !is_authored(app) {
         return Ok(None);
     }
-    encode_app(app, false).map(Some)
+    let text = encode_app(app, false)?;
+    // A folder that does not exist yet holds no copies.
+    let Some(folder) = destination
+        .and_then(std::path::Path::parent)
+        .and_then(|folder| folder.canonicalize().ok())
+    else {
+        return Ok(Some(text));
+    };
+    let index = app.artifact_index()?;
+    rewrite_footage(
+        &text,
+        |path| match crate::project_docs::portable::sources::stored_form(&index, &folder, path) {
+            Some(copy) => Ok(copy),
+            None => media_import::storable_path(path).map(str::to_owned),
+        },
+    )
+    .map(Some)
+}
+
+/// The same document with every clip's footage path replaced by `path`.
+pub(super) fn rewrite_footage(
+    payload: &str,
+    path: impl Fn(&std::path::Path) -> Result<String, String>,
+) -> Result<String, String> {
+    let mut parsed = parse_document(payload)?;
+    if parsed.bound.is_empty() {
+        return Ok(payload.to_owned());
+    }
+    for footage in parsed.bound.values_mut() {
+        footage.path = path(&footage.path)?.into();
+    }
+    let mut text = payload[..parsed.footage_block.start].to_owned();
+    write_footage(&mut text, &parsed.bound)?;
+    text.push_str(&payload[parsed.footage_block.end..]);
+    if text.len() > MAX_PAYLOAD_BYTES {
+        return Err(format!(
+            "media document exceeds {} byte limit",
+            MAX_PAYLOAD_BYTES
+        ));
+    }
+    Ok(text)
 }
 
 /// Deterministic SHA-256 digest of authored Media Workspace content, ignoring
@@ -230,10 +280,37 @@ pub fn prepare(payload: &str) -> Result<PreparedMediaWs, String> {
     reconstruct(parse_document(payload)?, MediaAccess::default())
 }
 
-/// Reconstruct a document under the caller's file policy. Resolve relative
-/// references once, against the actual project folder. The check runs for
-/// the complete set before decoding and again at use, including on workers.
-/// A refusal aborts preparation instead of substituting an offline clip.
+/// [`prepare`] for a document read from a project in `project_dir`.
+pub(super) fn prepare_in(
+    payload: &str,
+    project_dir: &std::path::Path,
+) -> Result<PreparedMediaWs, String> {
+    let mut parsed = parse_document(payload)?;
+    // Only a project file has a folder of its own.
+    if project_dir.is_absolute() {
+        resolve_footage(&mut parsed, project_dir)?;
+    }
+    reconstruct(parsed, MediaAccess::default())
+}
+
+/// Resolve relative references once, against the actual project folder.
+fn resolve_footage(
+    parsed: &mut ParsedMediaWs,
+    project_dir: &std::path::Path,
+) -> Result<(), String> {
+    for file in parsed.bound.values_mut() {
+        if file.path.is_relative() {
+            file.path = project_dir.join(&file.path);
+            media_import::storable_path(&file.path)?;
+        }
+    }
+    Ok(())
+}
+
+/// Reconstruct a document under the caller's file policy. Relative references
+/// resolve against the project folder. The check runs for the complete set
+/// before decoding and again at use, including on workers. A refusal aborts
+/// preparation instead of substituting an offline clip.
 pub fn prepare_with_check(
     payload: &str,
     project_dir: &std::path::Path,
@@ -244,11 +321,8 @@ pub fn prepare_with_check(
     }
     let access = MediaAccess::new(check);
     let mut parsed = parse_document(payload)?;
-    for file in parsed.bound.values_mut() {
-        if file.path.is_relative() {
-            file.path = project_dir.join(&file.path);
-            media_import::storable_path(&file.path)?;
-        }
+    resolve_footage(&mut parsed, project_dir)?;
+    for file in parsed.bound.values() {
         access.check(&file.path)?;
     }
     reconstruct(parsed, access)
@@ -278,6 +352,8 @@ pub(super) struct ParsedMediaWs {
     timeline_zoom: u64,
     timeline_scroll: Time,
     bound: BTreeMap<u32, Footage>,
+    /// Where the footage block, possibly empty, lies in the document.
+    footage_block: std::ops::Range<usize>,
     snapshot: Option<LiveMediaSnapshot>,
 }
 
@@ -368,7 +444,9 @@ pub(super) fn parse_document(payload: &str) -> Result<ParsedMediaWs, String> {
 
     let media = build_media_studio_state(clips, selected_clip_idx, playhead_sec, timeline_len_sec);
 
+    let block_start = payload.len() - cursor.len();
     let bound = parse_footage(&mut cursor, &seen_ids)?;
+    let footage_block = block_start..payload.len() - cursor.len();
     let has_live = parse_bool_flag(take_kv(&mut cursor, "live_workspace=")?, "live_workspace")?;
     let snapshot = if has_live {
         let snapshot = parse_live_workspace(&mut cursor)?;
@@ -392,6 +470,7 @@ pub(super) fn parse_document(payload: &str) -> Result<ParsedMediaWs, String> {
         timeline_zoom,
         timeline_scroll,
         bound,
+        footage_block,
         snapshot,
     })
 }
@@ -1000,18 +1079,7 @@ fn encode_app(app: &DesktopStudioApp, zero_playhead: bool) -> Result<String, Str
     out.push_str(&timeline_text);
     out.push('\n');
 
-    let bound = app.media_import.bindings(&media.clips);
-    if !bound.is_empty() {
-        let _ = writeln!(out, "footage_count={}", bound.len());
-        for (id, footage) in &bound {
-            let _ = writeln!(
-                out,
-                "footage={id} {} {}",
-                clean_f64(footage.source_in_sec),
-                encode_hex_str(media_import::storable_path(&footage.path)?),
-            );
-        }
-    }
+    write_footage(&mut out, &app.media_import.bindings(&media.clips))?;
 
     if let Some(live) = app.media_workspace.as_deref() {
         let snapshot = live.snapshot_state();
@@ -1030,6 +1098,22 @@ fn encode_app(app: &DesktopStudioApp, zero_playhead: bool) -> Result<String, Str
         ));
     }
     Ok(out)
+}
+
+fn write_footage(out: &mut String, bound: &BTreeMap<u32, Footage>) -> Result<(), String> {
+    if bound.is_empty() {
+        return Ok(());
+    }
+    let _ = writeln!(out, "footage_count={}", bound.len());
+    for (id, footage) in bound {
+        let _ = writeln!(
+            out,
+            "footage={id} {} {}",
+            clean_f64(footage.source_in_sec),
+            encode_hex_str(media_import::storable_path(&footage.path)?),
+        );
+    }
+    Ok(())
 }
 
 fn encode_live_workspace(out: &mut String, snapshot: &LiveMediaSnapshot) -> Result<(), String> {

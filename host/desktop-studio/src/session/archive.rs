@@ -180,14 +180,15 @@ pub(super) fn decode(path: &Path, root: &str) -> Result<StudioSessionData, Strin
     Ok(data)
 }
 
-/// Create an independent, movable snapshot containing only referenced assets.
-/// The original remains the active project. Never merge into an existing folder.
+/// Create an independent, movable snapshot containing only referenced assets
+/// and linked sources. The original remains the active project. Never merge
+/// into an existing folder.
 pub fn export_portable_project(source: &Path, destination: &Path) -> Result<PathBuf, String> {
     use crate::background_actions::StagingDir;
     if !selected(source) {
         return Err("Save As .bsproject before portable export".into());
     }
-    let (data, source, _) = storage::Projects::open(source)?;
+    let (mut data, source, _) = storage::Projects::open(source)?;
     crate::project_docs::portable::validate(&data)?;
     let name = source.file_name().ok_or("missing project file name")?;
     let leaf = destination
@@ -214,7 +215,7 @@ pub fn export_portable_project(source: &Path, destination: &Path) -> Result<Path
     let guard = StagingDir::create(stage.clone())?;
     guard.check_owner()?;
     // Needs an empty folder, so it runs before the project file is written.
-    crate::project_docs::portable::collect(&data, &source, &stage)?;
+    crate::project_docs::portable::export(&mut data, &source, &stage)?;
     let file = stage.join(name);
     storage::publish(&file, &data, storage::Target::Create)?;
     crate::project_docs::validate_embedded(data)?;
