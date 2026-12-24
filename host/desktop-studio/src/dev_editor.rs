@@ -168,13 +168,15 @@ impl RenameReview {
         dev: &mut DevWorkspaceState,
         root: &Path,
     ) -> Result<Option<String>, String> {
+        // A source edit often moves the caret too. Report the unsaved work
+        // first so a user can keep it and retry after saving.
+        dev.require_clean_buffers()?;
         if root != self.root
             || dev.workspace_path()? != self.file
             || (dev.cursor_line, dev.cursor_col) != self.cursor
         {
             return Err("Workspace, source or cursor changed. Cancel and review again".into());
         }
-        dev.require_clean_buffers()?;
         let (_, original) = dev.loaded().ok_or("Select a complete saved file")?;
         if foundation::sha256::sha256(original.as_bytes()) != self.original {
             return Err("Source changed. Cancel and review again".into());
