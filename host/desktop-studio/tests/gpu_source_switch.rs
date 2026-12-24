@@ -104,6 +104,26 @@ fn cpu_preview_shows_instance_color_after_hero_and_restores_terrain() {
 }
 
 #[test]
+fn cpu_reloading_sculpt_strokes_preserves_normals_outside_and_inside_the_brush() {
+    let mut app = App::new_cpu_preview();
+    app.camera_zoom = 0.65;
+    let original = app.mutable_grid.mesh.normals.clone();
+    app.set_brush(3., 0.5);
+    assert!(app.apply_sculpt_brush(0.5, 0.5, true));
+    let level = app.export_playable_level("edited");
+    assert_eq!(level.sculpt_stamps.len(), 1);
+    let edited = &app.mutable_grid.mesh;
+    assert!(edited.normals != original);
+    assert_eq!(edited.normals[0], original[0]);
+
+    let mut reopened = App::new_cpu_preview();
+    reopened.apply_playable_level(&level).unwrap();
+    let mesh = &reopened.mutable_grid.mesh;
+    assert!(mesh.positions == edited.positions);
+    assert!(mesh.normals == edited.normals);
+}
+
+#[test]
 fn cpu_instance_debug_shading_uses_the_selected_sun_direction() {
     let mut app = setup(App::new_cpu_preview());
     app.load_instanced_scene_to_visbuffer(subject(RED));
