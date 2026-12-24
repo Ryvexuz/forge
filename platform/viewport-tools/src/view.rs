@@ -2,7 +2,7 @@
 
 use foundation::aabb::DAabb3;
 use foundation::intersect::{DRay, dray_aabb};
-use foundation::transform::DTransform;
+use foundation::mat::DMat4;
 use foundation::vec::DVec3;
 
 /// How depth changes size on screen.
@@ -127,31 +127,29 @@ impl View {
     }
 }
 
+/// `ray` in the space of an object that `to_world` places. Distances along the
+/// result stay world units. `None` if the object is flattened to nothing.
+pub fn into_object(ray: DRay, to_world: &DMat4) -> Option<DRay> {
+    let back = to_world.inverse()?;
+    let ray = DRay::new(
+        back.transform_point(ray.origin),
+        back.transform_vec(ray.dir),
+    );
+    (ray.origin.is_finite() && ray.dir.is_finite()).then_some(ray)
+}
+
 /// The nearest object under `cursor`, with its distance. Each object is a box
-/// in its own space. An object without size on an axis can still be hit.
+/// in its own space. A box without size on an axis can still be hit.
 pub fn pick<K>(
     view: &View,
     cursor: [f64; 2],
-    objects: impl IntoIterator<Item = (K, DAabb3, DTransform)>,
+    objects: impl IntoIterator<Item = (K, DAabb3, DMat4)>,
 ) -> Option<(K, f64)> {
     let ray = view.ray(cursor);
-    let mut best: Option<(K, f64)> = None;
-    for (key, bounds, at) in objects {
-        // Undoing the transform by hand keeps `t` in world units.
-        if at.scale.to_array().iter().any(|s| s.abs() < 1e-12) {
-            continue;
-        }
-        let unrotate = at.rotation.inverse();
-        let local = |v: DVec3| {
-            let v = unrotate.rotate_vec(v);
-            DVec3::new(v.x / at.scale.x, v.y / at.scale.y, v.z / at.scale.z)
-        };
-        let ray = DRay::new(local(ray.origin - at.translation), local(ray.dir));
-        if let Some(t) = dray_aabb(ray, bounds, f64::INFINITY)
-            && best.as_ref().is_none_or(|(_, nearest)| t < *nearest)
-        {
-            best = Some((key, t));
-        }
-    }
-    best
+    (objects.into_iter())
+        .filter_map(|(key, bounds, to_world)| {
+            let t = dray_aabb(into_object(ray, &to_world)?, bounds, f64::INFINITY)?;
+            Some((key, t))
+        })
+        .min_by(|(_, a), (_, b)| a.total_cmp(b))
 }

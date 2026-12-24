@@ -21,6 +21,9 @@ use viewport_tools::Change;
 
 mod prefabs;
 mod structure;
+mod viewport;
+
+pub use viewport::{Button, Keys, Shapes, Viewport};
 
 /// Undo steps kept, and roughly how much memory they may hold.
 const MAX_STEPS: usize = 1000;
@@ -403,6 +406,25 @@ impl LevelEditor {
         let part = self.level.prefabs.get(&instance.prefab)?.nodes.get(&node)?;
         part.parent?;
         Some((owner, node, part, instance.overrides.get(&node)))
+    }
+
+    /// Every entity, and every part that a prefab adds.
+    pub fn objects(&self) -> impl Iterator<Item = u64> + '_ {
+        self.level.entities.iter().flat_map(|(&id, entity)| {
+            let nodes = match &entity.content {
+                Content::Instance(instance) => self.level.prefabs.get(&instance.prefab),
+                Content::Own(_) => None,
+            };
+            let parts = (nodes.into_iter().flat_map(|prefab| &prefab.nodes))
+                .filter(|(_, node)| node.parent.is_some())
+                .map(move |(&node, _)| prefab_child_id(id, node));
+            std::iter::once(id).chain(parts)
+        })
+    }
+
+    /// The prefab copy that `id` is a part of.
+    pub fn instance_of(&self, id: u64) -> Option<u64> {
+        self.part(id).map(|(owner, ..)| owner)
     }
 
     /// The object above `id`.
