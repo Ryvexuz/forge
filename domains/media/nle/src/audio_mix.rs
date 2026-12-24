@@ -138,6 +138,9 @@ pub struct AudioMixer {
     master_gain_db: f32,
     tracks: Vec<MixTrack>,
     clips: Vec<MixClip>,
+    // First sample of each loaded buffer in the original source. MixClip
+    // remains buffer-relative so its slice and public constructor stay valid.
+    source_origins: Vec<u64>,
 }
 
 impl AudioMixer {
@@ -150,6 +153,7 @@ impl AudioMixer {
             master_gain_db: 0.0,
             tracks: Vec::new(),
             clips: Vec::new(),
+            source_origins: Vec::new(),
         })
     }
 
@@ -166,6 +170,15 @@ impl AudioMixer {
     #[must_use]
     pub fn clips(&self) -> &[MixClip] {
         &self.clips
+    }
+
+    /// Record start, original source in-point and duration in stereo samples.
+    /// Includes the offset of an already trimmed input buffer exactly once.
+    pub fn timeline_spans(&self) -> impl Iterator<Item = (u64, u64, u64)> + '_ {
+        self.clips
+            .iter()
+            .zip(&self.source_origins)
+            .map(|(clip, &first)| (clip.start, first + clip.source_in, clip.frames))
     }
 
     pub fn add_track(&mut self, track: MixTrack) -> Result<usize, String> {
@@ -227,6 +240,7 @@ impl AudioMixer {
             return Err("non-finite source samples".into());
         }
         self.clips.push(clip);
+        self.source_origins.push(0);
         Ok(self.clips.len() - 1)
     }
 
@@ -296,6 +310,28 @@ impl AudioMixer {
         fades: &BTreeMap<ClipId, (Fade, Fade)>,
         gains_db: &BTreeMap<ClipId, f32>,
     ) -> Result<Self, String> {
+        Self::from_timeline_windows(
+            edit,
+            sample_rate,
+            sources,
+            &BTreeMap::new(),
+            fades,
+            gains_db,
+        )
+    }
+
+    /// Build from sources whose leading samples may have been skipped during
+    /// decode. Each origin is the absolute sample index at the buffer's start.
+    /// An omitted origin means the entire source was loaded. The buffer must
+    /// end at the declared source end and contain the complete clip window.
+    pub fn from_timeline_windows(
+        edit: &NleTimeline,
+        sample_rate: u32,
+        sources: &BTreeMap<u32, Arc<[StereoF32]>>,
+        origins: &BTreeMap<u32, u64>,
+        fades: &BTreeMap<ClipId, (Fade, Fade)>,
+        gains_db: &BTreeMap<ClipId, f32>,
+    ) -> Result<Self, String> {
         let mut mixer = Self::new(sample_rate)?;
         let state = edit.state();
         let tps = u128::from(state.ticks_per_sec);
@@ -320,23 +356,29 @@ impl AudioMixer {
                 continue;
             };
             let source = sources.get(&clip.asset_id).ok_or("unbound audio asset")?;
-            if to_samples(clip.source_total_ticks)? != source.len() as u64 {
+            let origin = origins.get(&clip.asset_id).copied().unwrap_or(0);
+            if to_samples(clip.source_total_ticks)?.checked_sub(origin) != Some(source.len() as u64)
+            {
                 return Err("audio source length mismatch".into());
             }
+            let source_in = to_samples(clip.source_in_tick)?
+                .checked_sub(origin)
+                .ok_or("audio clip starts before the loaded source window")?;
             let (fade_in, fade_out) = fades
                 .get(&clip.id)
                 .copied()
                 .unwrap_or((Fade::NONE, Fade::NONE));
-            mixer.add_clip(MixClip {
+            let index = mixer.add_clip(MixClip {
                 track,
                 start: to_samples(clip.start_tick)?,
-                source_in: to_samples(clip.source_in_tick)?,
+                source_in,
                 frames: to_samples(clip.duration_ticks)?,
                 gain_db: gains_db.get(&clip.id).copied().unwrap_or(0.0),
                 fade_in,
                 fade_out,
                 source: source.clone(),
             })?;
+            mixer.source_origins[index] = origin;
         }
         Ok(mixer)
     }

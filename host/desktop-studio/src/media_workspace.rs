@@ -109,7 +109,7 @@ impl GeneratedSource {
 impl FrameSource for GeneratedSource {
     fn frame_count(&self, asset_id: u32) -> Option<u64> {
         match self.footage.get(&asset_id) {
-            Some(video) => Some(video.frames),
+            Some(video) => Some(video.end_frame()),
             None => self.reels.get(&asset_id).map(|r| r.frames),
         }
     }
@@ -124,7 +124,7 @@ impl FrameSource for GeneratedSource {
             }
         }
         if let Some(video) = self.footage.get_mut(&asset_id) {
-            if frame >= video.frames {
+            if !video.contains_frame(frame) {
                 return Err("footage frame out of range".into());
             }
             return video.decode(frame, w, h).map_err(err);
@@ -183,6 +183,7 @@ struct Title {
 
 struct Audio {
     sources: BTreeMap<u32, Arc<[StereoF32]>>,
+    origins: BTreeMap<u32, u64>,
     fades: BTreeMap<ClipId, (Fade, Fade)>,
     gains_db: BTreeMap<ClipId, f32>,
     /// Files of bound clips that could not be decoded. Mixing is refused while
@@ -278,6 +279,7 @@ impl<S: FrameSource + Clone + Send + 'static> MediaWorkspace<S> {
             title: None,
             audio: Audio {
                 sources: BTreeMap::new(),
+                origins: BTreeMap::new(),
                 fades: BTreeMap::new(),
                 gains_db: BTreeMap::new(),
                 offline: Vec::new(),
@@ -395,10 +397,15 @@ impl<S: FrameSource + Clone + Send + 'static> MediaWorkspace<S> {
     ) -> Result<(), String> {
         let audio = Audio {
             sources,
+            origins: BTreeMap::new(),
             fades,
             gains_db,
             offline: Vec::new(),
         };
+        self.install_audio(audio)
+    }
+
+    fn install_audio(&mut self, audio: Audio) -> Result<(), String> {
         Self::build_mixer(&self.edit, self.config.sample_rate, &audio)?;
         self.audio = audio;
         Ok(())
@@ -409,10 +416,11 @@ impl<S: FrameSource + Clone + Send + 'static> MediaWorkspace<S> {
         sample_rate: u32,
         audio: &Audio,
     ) -> Result<AudioMixer, String> {
-        AudioMixer::from_timeline(
+        AudioMixer::from_timeline_windows(
             edit,
             sample_rate,
             &audio.sources,
+            &audio.origins,
             &audio.fades,
             &audio.gains_db,
         )
@@ -492,6 +500,7 @@ impl<S: FrameSource + Clone + Send + 'static> MediaWorkspace<S> {
         copy.references = self.references.clone();
         copy.audio = Audio {
             sources: self.audio.sources.clone(),
+            origins: self.audio.origins.clone(),
             fades: self.audio.fades.clone(),
             gains_db: self.audio.gains_db.clone(),
             offline: self.audio.offline.clone(),
@@ -869,6 +878,7 @@ pub(crate) fn workspace_with_footage(
     let mut lanes: [Vec<Lane>; 2] = Default::default();
     let mut source = GeneratedSource::default();
     let mut sources = BTreeMap::new();
+    let mut origins = BTreeMap::new();
     let mut fades = BTreeMap::new();
     let mut gains = BTreeMap::new();
     let mut offline = Vec::new();
@@ -896,14 +906,31 @@ pub(crate) fn workspace_with_footage(
         let (track, used) = &mut lanes[kind][lane];
         used.push((start, start + len));
         let asset = clip.id;
-        let id = edit
-            .add_clip(*track, asset, start * step, len * step, 0, len * step)
-            .map_err(err)?;
         let footage = bound.get(&clip.id).map(|f| {
             let first = (f.source_in_sec * f64::from(fps)).round() as u64;
             (&f.path, first)
         });
+        let first = footage.map_or(0, |(_, first)| first);
+        let source_end = first
+            .checked_add(len)
+            .and_then(|end| end.checked_mul(step))
+            .ok_or("media source interval overflow")?;
+        let id = edit
+            .add_clip(
+                *track,
+                asset,
+                start * step,
+                len * step,
+                first * step,
+                source_end,
+            )
+            .map_err(err)?;
         if audio {
+            // Keep the original in-point on the edit while decoding only
+            // the audible window. The mixer addresses samples within it.
+            if first != 0 {
+                origins.insert(asset, first * step);
+            }
             let samples = len * per_frame;
             let sound = match footage {
                 Some((path, first)) => {
@@ -951,9 +978,14 @@ pub(crate) fn workspace_with_footage(
         }
     }
     let mut ws = MediaWorkspace::new(config, edit, source)?;
-    ws.set_audio(sources, fades, gains)?;
+    ws.install_audio(Audio {
+        sources,
+        origins,
+        fades,
+        gains_db: gains,
+        offline,
+    })?;
     ws.references = references;
-    ws.audio.offline = offline;
     Ok(ws)
 }
 

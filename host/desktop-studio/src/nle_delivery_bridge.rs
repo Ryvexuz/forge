@@ -2195,12 +2195,7 @@ fn prepare_live(input: LiveDeliveryInput) -> DeliveryResult<(NleDeliverySpec, As
             )));
         }
     }
-    let mut mixer_audio: Vec<_> = input
-        .mixer
-        .clips()
-        .iter()
-        .map(|c| (c.start, c.source_in, c.frames))
-        .collect();
+    let mut mixer_audio: Vec<_> = input.mixer.timeline_spans().collect();
     timeline_audio.sort_unstable();
     mixer_audio.sort_unstable();
     if timeline_audio != mixer_audio {

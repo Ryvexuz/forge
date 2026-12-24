@@ -49,8 +49,13 @@ impl DesktopStudioApp {
     ) -> Result<(String, usize), String> {
         check_parent_folder(out_path, create_missing_parents)?;
         check_writable_target(out_path)?;
+        let fps = self.media_workspace().map_or(
+            crate::media_workspace::MediaWorkspaceConfig::LIVE.fps,
+            |ws| ws.config().fps,
+        );
         let media = &mut self.workspace.interactive.media;
-        let edl = media.encode_edl()?;
+        let bound = self.media_import.bindings(&media.clips);
+        let edl = media.encode_bound_edl(fps, &bound)?;
         write_bytes_atomic(
             out_path,
             edl.as_bytes(),
