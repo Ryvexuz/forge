@@ -301,7 +301,11 @@ impl PlayableGame {
     /// Top right: run timer and sound state, with renderer statistics as a footnote.
     fn hud_clock_and_stats(&self, c: &mut Canvas) {
         let roomy = c.roomy();
-        let tenths = (self.elapsed_secs.max(0.0) * 10.0) as u32;
+        let tenths = (self
+            .mission_completed_at
+            .unwrap_or(self.elapsed_secs)
+            .max(0.0)
+            * 10.0) as u32;
         let time = format!(
             "{:02}:{:02}.{}",
             tenths / 600,
@@ -734,6 +738,26 @@ mod tests {
                 .iter()
                 .any(|&v| v != GREY)
         })
+    }
+
+    #[test]
+    fn mission_clock_stops_at_pickup_and_restarts_on_reset() {
+        let mut game = PlayableGame::new();
+        for crystal in &mut game.crystals {
+            crystal.collected = true;
+        }
+        game.step(&Default::default(), 0.02);
+        let completion = game.elapsed_secs;
+        let final_hud = hud(&game, W, H);
+        for _ in 0..10 {
+            game.step(&Default::default(), 0.02);
+        }
+        assert!(game.elapsed_secs > completion);
+        assert_eq!(game.mission_completed_at, Some(completion));
+        assert!(hud(&game, W, H) == final_hud);
+        game.reset();
+        assert_eq!(game.mission_completed_at, None);
+        assert_eq!(game.elapsed_secs, 0.);
     }
 
     #[test]

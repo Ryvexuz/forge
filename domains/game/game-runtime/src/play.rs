@@ -321,7 +321,7 @@ pub struct PlayableGame {
     combo_timer: f32,
     footstep_phase_accum: f32,
     drone_alert_cooldowns: Vec<f32>,
-    mission_complete_emitted: bool,
+    mission_completed_at: Option<f32>,
     habit: bool,
     hot_reload_toast_timer: f32,
     sim_tick: u64,
@@ -551,7 +551,7 @@ impl PlayableGame {
             combo_timer: 0.0,
             footstep_phase_accum: 0.0,
             drone_alert_cooldowns: Vec::new(),
-            mission_complete_emitted: false,
+            mission_completed_at: None,
             habit,
             contact_shadows: true,
             hot_reload_toast_timer: 0.0,
@@ -773,7 +773,7 @@ impl PlayableGame {
         self.stamina = 100.0;
         self.vfx_bursts.clear();
         self.footstep_phase_accum = 0.0;
-        self.mission_complete_emitted = false;
+        self.mission_completed_at = None;
         self.hot_reload_toast = None;
         self.hot_reload_toast_timer = 0.0;
         self.sim_tick = 0;
@@ -1183,11 +1183,11 @@ impl PlayableGame {
             self.audio.emit(self.sim_tick, GameAudioKind::CrystalPickup, c_pos, 1.0);
             self.spawn_vfx_burst(c_pos, [0.30, 0.96, 1.0], 14, 6.5);
         }
-        if !self.mission_complete_emitted
+        if self.mission_completed_at.is_none()
             && !self.crystals.is_empty()
             && self.crystals.iter().all(|c| c.collected)
         {
-            self.mission_complete_emitted = true;
+            self.mission_completed_at = Some(self.elapsed_secs);
             self.audio
                 .emit(self.sim_tick, GameAudioKind::MissionComplete, self.player_pos, 1.0);
         }
