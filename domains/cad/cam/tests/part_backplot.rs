@@ -260,7 +260,7 @@ fn offline_clean_stock_report_does_not_cover_fixtures_between_modal_holes() {
     ));
 }
 
-fn verify_plate(part: &OcctShape) -> (BrepCamPlan, f64) {
+fn backplot_plate(part: &OcctShape) -> (BrepCamPlan, f64) {
     let opts = BrepCamOptions {
         top_stock_allowance_mm: 0.,
         tool_diameter_mm: Some(4.),
@@ -304,14 +304,14 @@ fn verify_plate(part: &OcctShape) -> (BrepCamPlan, f64) {
 #[test]
 fn occt_hole_only_edits_follow_the_solid_and_reject_the_previous_program() {
     let blank = OcctShape::box_mm(48., 32., 8.).unwrap();
-    let (plain, unperforated) = verify_plate(&blank);
+    let (plain, unperforated) = backplot_plate(&blank);
     assert!(readback(&plain.gcode).holes.is_empty());
     let mut previous = None;
     for [x, y] in [[17.5, 13.25], [31.25, 21.75]] {
         let cylinder = OcctShape::cylinder_mm([x, y, -1.], [0., 0., 1.], 2., 10.).unwrap();
         let cut = blank.cut(&cylinder, false).unwrap();
         assert!(cut.is_valid().unwrap());
-        let (plan, remaining) = verify_plate(&cut);
+        let (plan, remaining) = backplot_plate(&cut);
         let mass = cut.mass_properties().unwrap();
         let blank_mass = blank.mass_properties().unwrap();
         for axis in 0..3 {
@@ -344,4 +344,53 @@ fn occt_hole_only_edits_follow_the_solid_and_reject_the_previous_program() {
         }
         previous = Some(plan.gcode);
     }
+}
+
+#[test]
+fn occt_zero_gouges_can_hide_an_omitted_hole_or_excess_material() {
+    let blank = OcctShape::box_mm(48., 32., 8.).unwrap();
+    let (_, unperforated) = backplot_plate(&blank);
+    for diameter in [3., 5.] {
+        let cylinder =
+            OcctShape::cylinder_mm([17.5, 13.25, -1.], [0., 0., 1.], diameter / 2., 10.).unwrap();
+        let part = blank.cut(&cylinder, false).unwrap();
+        let (plan, remaining) = backplot_plate(&part);
+        let hole_volume = blank.mass_properties().unwrap().volume_mm3
+            - part.mass_properties().unwrap().volume_mm3;
+        let swept = unperforated - remaining;
+        let drills = readback(&plan.gcode).holes;
+        assert_eq!(plan.tool.diameter_mm, 4.);
+        if diameter < plan.tool.diameter_mm {
+            assert!(drills.is_empty());
+            close(swept, 0., 1e-6);
+        } else {
+            assert_eq!(drills, [[17.5, 13.25, 0.]]);
+            let tool_volume = PI * 2_f64.powi(2) * 8.;
+            close(swept, tool_volume, 0.05 * tool_volume);
+        }
+        // Both fixtures leave a substantial deficit measured independently
+        // of the backplot's collision checks and the planner's feature list.
+        assert!(hole_volume - swept > 0.25 * hole_volume);
+    }
+}
+
+#[test]
+fn occt_heightmap_cannot_establish_stock_containment() {
+    let part = OcctShape::box_mm(48., 32., 8.).unwrap();
+    let (plan, _) = backplot_plate(&part);
+    let bounds = part.mass_properties().unwrap();
+    let mut clipped = plan.stock;
+    assert!(clipped.min_x <= bounds.bbox_min[0]);
+    clipped.min_x = 5.;
+    let report = simulate_and_verify_gcode_against_occt(
+        &plan.gcode,
+        &part,
+        &clipped,
+        &plan.tool,
+        &BackplotConfig::default(),
+    )
+    .unwrap();
+    assert_eq!(report.gouge_count, 0);
+    assert!(report.cut_min[0] >= clipped.min_x);
+    close(clipped.min_x - bounds.bbox_min[0], 5., 1e-5);
 }
