@@ -2766,8 +2766,8 @@ fn draw_world_triangle(
         }
         1 => {
             let i0 = inside_idx[0];
-            let o1 = outside_idx[0];
-            let o2 = outside_idx[1];
+            let o1 = (i0 + 1) % 3;
+            let o2 = (i0 + 2) % 3;
             let (p1, c1) = clip_edge_near(cv[i0], cols[i0], cv[o1], cols[o1], Z_NEAR);
             let (p2, c2) = clip_edge_near(cv[i0], cols[i0], cv[o2], cols[o2], Z_NEAR);
             raster_tri_z(
@@ -2785,17 +2785,29 @@ fn draw_world_triangle(
             );
         }
         2 => {
-            let i0 = inside_idx[0];
-            let i1 = inside_idx[1];
             let o = outside_idx[0];
+            let i0 = (o + 1) % 3;
+            let i1 = (o + 2) % 3;
             let (a, ca) = clip_edge_near(cv[i0], cols[i0], cv[o], cols[o], Z_NEAR);
             let (b, cb) = clip_edge_near(cv[i1], cols[i1], cv[o], cols[o], Z_NEAR);
             let pi0 = cam.project_cam(cv[i0]);
             let pi1 = cam.project_cam(cv[i1]);
             let pa = cam.project_cam(a);
             let pb = cam.project_cam(b);
-            raster_tri_z(buf, depth, w, h, pi0, pi1, pa, cols[i0], cols[i1], ca, texture);
-            raster_tri_z(buf, depth, w, h, pi1, pb, pa, cols[i1], cb, ca, texture);
+            // Pick the clipped-quad diagonal deterministically from the two
+            // inside vertices so both windings split the quad identically.
+            let split_i1_a = cv[i0][0]
+                .total_cmp(&cv[i1][0])
+                .then_with(|| cv[i0][1].total_cmp(&cv[i1][1]))
+                .then_with(|| cv[i0][2].total_cmp(&cv[i1][2]))
+                .is_le();
+            if split_i1_a {
+                raster_tri_z(buf, depth, w, h, pi0, pi1, pa, cols[i0], cols[i1], ca, texture);
+                raster_tri_z(buf, depth, w, h, pi1, pb, pa, cols[i1], cb, ca, texture);
+            } else {
+                raster_tri_z(buf, depth, w, h, pi0, pi1, pb, cols[i0], cols[i1], cb, texture);
+                raster_tri_z(buf, depth, w, h, pi0, pb, pa, cols[i0], cb, ca, texture);
+            }
         }
         _ => {}
     }
@@ -2809,25 +2821,119 @@ fn clip_edge_near(
     cb: [f32; 3],
     z_near: f32,
 ) -> ([f32; 3], [f32; 3]) {
-    let denom = (b[2] - a[2]).abs().max(1e-6);
-    let t = ((z_near - a[2]).abs() / denom).clamp(0.0, 1.0);
+    let dz = f64::from(a[2]) - f64::from(b[2]);
+    let t = if dz > 0.0 {
+        ((f64::from(a[2]) - f64::from(z_near)) / dz).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
     (
         [
-            a[0] + (b[0] - a[0]) * t,
-            a[1] + (b[1] - a[1]) * t,
+            (f64::from(a[0]) + (f64::from(b[0]) - f64::from(a[0])) * t) as f32,
+            (f64::from(a[1]) + (f64::from(b[1]) - f64::from(a[1])) * t) as f32,
             z_near,
         ],
         [
-            ca[0] + (cb[0] - ca[0]) * t,
-            ca[1] + (cb[1] - ca[1]) * t,
-            ca[2] + (cb[2] - ca[2]) * t,
+            (f64::from(ca[0]) + (f64::from(cb[0]) - f64::from(ca[0])) * t) as f32,
+            (f64::from(ca[1]) + (f64::from(cb[1]) - f64::from(ca[1])) * t) as f32,
+            (f64::from(ca[2]) + (f64::from(cb[2]) - f64::from(ca[2])) * t) as f32,
         ],
     )
 }
 
+const SUBPIX_BITS: u32 = 8;
+const SUBPIX_ONE_I64: i64 = 1 << SUBPIX_BITS;
+const SUBPIX_HALF_I64: i64 = SUBPIX_ONE_I64 / 2;
+const SUBPIX_ONE_I128: i128 = 1 << SUBPIX_BITS;
+const SUBPIX_HALF_I128: i128 = SUBPIX_ONE_I128 / 2;
+const SUBPIX_SCALE_F64: f64 = SUBPIX_ONE_I64 as f64;
+const SUBPIX_AREA_MIN_F32: f32 = 0.15 * 256.0 * 256.0;
+const MAX_FAST_COORD_PX: f32 = 2_000_000.0;
+const MAX_WIDE_COORD_PX: f32 = 1e14;
+const MAX_FAST_DIM: usize = 65_536;
+
 #[inline]
-fn edge2(a: (f32, f32), b: (f32, f32), c: (f32, f32)) -> f32 {
+fn snap_subpix_i64(v: f32) -> i64 {
+    (f64::from(v) * SUBPIX_SCALE_F64).round_ties_even() as i64
+}
+
+#[inline]
+fn snap_subpix_i128(v: f32) -> i128 {
+    (f64::from(v) * SUBPIX_SCALE_F64).round_ties_even() as i128
+}
+
+#[inline]
+fn edge_i64(a: (i64, i64), b: (i64, i64), c: (i64, i64)) -> i64 {
     (c.0 - a.0) * (b.1 - a.1) - (c.1 - a.1) * (b.0 - a.0)
+}
+
+#[inline]
+fn edge_i128(a: (i128, i128), b: (i128, i128), c: (i128, i128)) -> i128 {
+    (c.0 - a.0) * (b.1 - a.1) - (c.1 - a.1) * (b.0 - a.0)
+}
+
+#[inline]
+fn is_top_left_i64(a: (i64, i64), b: (i64, i64)) -> bool {
+    let dy = b.1 - a.1;
+    dy > 0 || (dy == 0 && b.0 < a.0)
+}
+
+#[inline]
+fn is_top_left_i128(a: (i128, i128), b: (i128, i128)) -> bool {
+    let dy = b.1 - a.1;
+    dy > 0 || (dy == 0 && b.0 < a.0)
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn shade_tri_pixel(
+    buf: &mut [u8],
+    depth: &mut [f32],
+    idx: usize,
+    u0: f32,
+    u1: f32,
+    u2: f32,
+    z0: f32,
+    z1: f32,
+    z2: f32,
+    inv_area: f32,
+    c0: [f32; 3],
+    c1: [f32; 3],
+    c2: [f32; 3],
+    texture: Option<&RunnerMaterial>,
+) {
+    let pw0 = u0 * z0;
+    let pw1 = u1 * z1;
+    let pw2 = u2 * z2;
+    let wz = pw0 + pw1 + pw2;
+    let inv_z = wz * inv_area;
+    if inv_z > depth[idx] {
+        depth[idx] = inv_z;
+        let inv_wz = 1.0 / wz;
+        let a0 = pw0 * inv_wz;
+        let a1 = pw1 * inv_wz;
+        let a2 = pw2 * inv_wz;
+        let rgb = if let Some(material) = texture {
+            // Clip attributes in camera space above, then recover
+            // perspective-correct UVs using reciprocal depth.
+            let u = a0 * c0[0] + a1 * c1[0] + a2 * c2[0];
+            let v = a0 * c0[1] + a1 * c1[1] + a2 * c2[1];
+            material.shade(u, v, c0[2])
+        } else {
+            // Perspective-correct vertex color interpolation.
+            [
+                a0 * c0[0] + a1 * c1[0] + a2 * c2[0],
+                a0 * c0[1] + a1 * c1[1] + a2 * c2[1],
+                a0 * c0[2] + a1 * c1[2] + a2 * c2[2],
+            ]
+        };
+        let [r, g, b] = rgb.map(|v| (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u8);
+        let off = idx * 4;
+        buf[off] = b;
+        buf[off + 1] = g;
+        buf[off + 2] = r;
+        buf[off + 3] = 255;
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2844,33 +2950,107 @@ fn raster_tri_z(
     c2: [f32; 3],
     texture: Option<&RunnerMaterial>,
 ) {
-    let min_x = (p0.0.min(p1.0).min(p2.0).floor() as i32).max(0);
-    let max_x = (p0.0.max(p1.0).max(p2.0).ceil() as i32).min(w as i32 - 1);
-    let min_y = (p0.1.min(p1.1).min(p2.1).floor() as i32).max(0);
-    let max_y = (p0.1.max(p1.1).max(p2.1).ceil() as i32).min(h as i32 - 1);
+    if w == 0 || h == 0 {
+        return;
+    }
+    if !(p0.0.is_finite()
+        && p0.1.is_finite()
+        && p1.0.is_finite()
+        && p1.1.is_finite()
+        && p2.0.is_finite()
+        && p2.1.is_finite())
+    {
+        return;
+    }
+    let max_coord = p0
+        .0
+        .abs()
+        .max(p0.1.abs())
+        .max(p1.0.abs())
+        .max(p1.1.abs())
+        .max(p2.0.abs())
+        .max(p2.1.abs());
+    if max_coord <= MAX_FAST_COORD_PX && w <= MAX_FAST_DIM && h <= MAX_FAST_DIM {
+        raster_tri_z_i64(buf, depth, w, h, p0, p1, p2, c0, c1, c2, texture);
+    } else if max_coord <= MAX_WIDE_COORD_PX {
+        raster_tri_z_i128(buf, depth, w, h, p0, p1, p2, c0, c1, c2, texture);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn raster_tri_z_i64(
+    buf: &mut [u8],
+    depth: &mut [f32],
+    w: usize,
+    h: usize,
+    p0: (f32, f32, f32),
+    p1: (f32, f32, f32),
+    p2: (f32, f32, f32),
+    c0: [f32; 3],
+    c1: [f32; 3],
+    c2: [f32; 3],
+    texture: Option<&RunnerMaterial>,
+) {
+    let s0 = (snap_subpix_i64(p0.0), snap_subpix_i64(p0.1));
+    let mut s1 = (snap_subpix_i64(p1.0), snap_subpix_i64(p1.1));
+    let mut s2 = (snap_subpix_i64(p2.0), snap_subpix_i64(p2.1));
+
+    let min_sx = s0.0.min(s1.0).min(s2.0);
+    let max_sx = s0.0.max(s1.0).max(s2.0);
+    let min_sy = s0.1.min(s1.1).min(s2.1);
+    let max_sy = s0.1.max(s1.1).max(s2.1);
+
+    let min_x = (min_sx + SUBPIX_HALF_I64 - 1)
+        .div_euclid(SUBPIX_ONE_I64)
+        .max(0);
+    let max_x = (max_sx - SUBPIX_HALF_I64)
+        .div_euclid(SUBPIX_ONE_I64)
+        .min(w as i64 - 1);
+    let min_y = (min_sy + SUBPIX_HALF_I64 - 1)
+        .div_euclid(SUBPIX_ONE_I64)
+        .max(0);
+    let max_y = (max_sy - SUBPIX_HALF_I64)
+        .div_euclid(SUBPIX_ONE_I64)
+        .min(h as i64 - 1);
     if min_x > max_x || min_y > max_y {
         return;
     }
-    let area = edge2((p0.0, p0.1), (p1.0, p1.1), (p2.0, p2.1));
-    if area.abs() < 0.15 {
+
+    let mut area = edge_i64(s0, s1, s2);
+    let z0 = p0.2;
+    let mut z1 = p1.2;
+    let mut z2 = p2.2;
+    let mut c1 = c1;
+    let mut c2 = c2;
+    if area < 0 {
+        std::mem::swap(&mut s1, &mut s2);
+        std::mem::swap(&mut z1, &mut z2);
+        std::mem::swap(&mut c1, &mut c2);
+        area = -area;
+    }
+    let area_f = area as f32;
+    if area_f < SUBPIX_AREA_MIN_F32 {
         return;
     }
-    let sign = if area > 0.0 { 1.0 } else { -1.0 };
-    let inv_area = 1.0 / area.abs();
+    let inv_area = 1.0 / area_f;
 
-    let fx0 = min_x as f32 + 0.5;
-    let fy0 = min_y as f32 + 0.5;
+    let bias0: i64 = if is_top_left_i64(s1, s2) { 0 } else { -1 };
+    let bias1: i64 = if is_top_left_i64(s2, s0) { 0 } else { -1 };
+    let bias2: i64 = if is_top_left_i64(s0, s1) { 0 } else { -1 };
 
-    let step_x0 = (p2.1 - p1.1) * sign;
-    let step_y0 = -(p2.0 - p1.0) * sign;
-    let step_x1 = (p0.1 - p2.1) * sign;
-    let step_y1 = -(p0.0 - p2.0) * sign;
-    let step_x2 = (p1.1 - p0.1) * sign;
-    let step_y2 = -(p1.0 - p0.0) * sign;
+    let fx0 = min_x * SUBPIX_ONE_I64 + SUBPIX_HALF_I64;
+    let fy0 = min_y * SUBPIX_ONE_I64 + SUBPIX_HALF_I64;
 
-    let mut w0_row = edge2((p1.0, p1.1), (p2.0, p2.1), (fx0, fy0)) * sign;
-    let mut w1_row = edge2((p2.0, p2.1), (p0.0, p0.1), (fx0, fy0)) * sign;
-    let mut w2_row = edge2((p0.0, p0.1), (p1.0, p1.1), (fx0, fy0)) * sign;
+    let step_x0 = (s2.1 - s1.1) * SUBPIX_ONE_I64;
+    let step_y0 = -(s2.0 - s1.0) * SUBPIX_ONE_I64;
+    let step_x1 = (s0.1 - s2.1) * SUBPIX_ONE_I64;
+    let step_y1 = -(s0.0 - s2.0) * SUBPIX_ONE_I64;
+    let step_x2 = (s1.1 - s0.1) * SUBPIX_ONE_I64;
+    let step_y2 = -(s1.0 - s0.0) * SUBPIX_ONE_I64;
+
+    let mut w0_row = edge_i64(s1, s2, (fx0, fy0)) + bias0;
+    let mut w1_row = edge_i64(s2, s0, (fx0, fy0)) + bias1;
+    let mut w2_row = edge_i64(s0, s1, (fx0, fy0)) + bias2;
 
     for py in min_y..=max_y {
         let mut w0 = w0_row;
@@ -2878,31 +3058,132 @@ fn raster_tri_z(
         let mut w2 = w2_row;
         let row_idx = py as usize * w;
         for px in min_x..=max_x {
-            if w0 >= 0.0 && w1 >= 0.0 && w2 >= 0.0 {
-                let b0 = w0 * inv_area;
-                let b1 = w1 * inv_area;
-                let b2 = w2 * inv_area;
-                let inv_z = b0 * p0.2 + b1 * p1.2 + b2 * p2.2;
-                let idx = row_idx + px as usize;
-                if inv_z > depth[idx] {
-                    depth[idx] = inv_z;
-                    let rgb = if let Some(material) = texture {
-                        // Clip attributes in camera space above, then recover
-                        // perspective-correct UVs using reciprocal depth.
-                        let uv = |k: usize| {
-                            (b0 * p0.2 * c0[k] + b1 * p1.2 * c1[k] + b2 * p2.2 * c2[k]) / inv_z
-                        };
-                        material.shade(uv(0), uv(1), c0[2])
-                    } else {
-                        std::array::from_fn(|k| b0 * c0[k] + b1 * c1[k] + b2 * c2[k])
-                    };
-                    let [r, g, b] = rgb.map(|v| (v.clamp(0.0, 1.0) * 255.0) as u8);
-                    let off = idx * 4;
-                    buf[off] = b;
-                    buf[off + 1] = g;
-                    buf[off + 2] = r;
-                    buf[off + 3] = 255;
-                }
+            if (w0 | w1 | w2) >= 0 {
+                shade_tri_pixel(
+                    buf,
+                    depth,
+                    row_idx + px as usize,
+                    (w0 - bias0) as f32,
+                    (w1 - bias1) as f32,
+                    (w2 - bias2) as f32,
+                    z0,
+                    z1,
+                    z2,
+                    inv_area,
+                    c0,
+                    c1,
+                    c2,
+                    texture,
+                );
+            }
+            w0 += step_x0;
+            w1 += step_x1;
+            w2 += step_x2;
+        }
+        w0_row += step_y0;
+        w1_row += step_y1;
+        w2_row += step_y2;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn raster_tri_z_i128(
+    buf: &mut [u8],
+    depth: &mut [f32],
+    w: usize,
+    h: usize,
+    p0: (f32, f32, f32),
+    p1: (f32, f32, f32),
+    p2: (f32, f32, f32),
+    c0: [f32; 3],
+    c1: [f32; 3],
+    c2: [f32; 3],
+    texture: Option<&RunnerMaterial>,
+) {
+    let s0 = (snap_subpix_i128(p0.0), snap_subpix_i128(p0.1));
+    let mut s1 = (snap_subpix_i128(p1.0), snap_subpix_i128(p1.1));
+    let mut s2 = (snap_subpix_i128(p2.0), snap_subpix_i128(p2.1));
+
+    let min_sx = s0.0.min(s1.0).min(s2.0);
+    let max_sx = s0.0.max(s1.0).max(s2.0);
+    let min_sy = s0.1.min(s1.1).min(s2.1);
+    let max_sy = s0.1.max(s1.1).max(s2.1);
+
+    let min_x = (min_sx + SUBPIX_HALF_I128 - 1)
+        .div_euclid(SUBPIX_ONE_I128)
+        .max(0);
+    let max_x = (max_sx - SUBPIX_HALF_I128)
+        .div_euclid(SUBPIX_ONE_I128)
+        .min(w as i128 - 1);
+    let min_y = (min_sy + SUBPIX_HALF_I128 - 1)
+        .div_euclid(SUBPIX_ONE_I128)
+        .max(0);
+    let max_y = (max_sy - SUBPIX_HALF_I128)
+        .div_euclid(SUBPIX_ONE_I128)
+        .min(h as i128 - 1);
+    if min_x > max_x || min_y > max_y {
+        return;
+    }
+
+    let mut area = edge_i128(s0, s1, s2);
+    let z0 = p0.2;
+    let mut z1 = p1.2;
+    let mut z2 = p2.2;
+    let mut c1 = c1;
+    let mut c2 = c2;
+    if area < 0 {
+        std::mem::swap(&mut s1, &mut s2);
+        std::mem::swap(&mut z1, &mut z2);
+        std::mem::swap(&mut c1, &mut c2);
+        area = -area;
+    }
+    let area_f = area as f32;
+    if area_f < SUBPIX_AREA_MIN_F32 {
+        return;
+    }
+    let inv_area = 1.0 / area_f;
+
+    let bias0: i128 = if is_top_left_i128(s1, s2) { 0 } else { -1 };
+    let bias1: i128 = if is_top_left_i128(s2, s0) { 0 } else { -1 };
+    let bias2: i128 = if is_top_left_i128(s0, s1) { 0 } else { -1 };
+
+    let fx0 = min_x * SUBPIX_ONE_I128 + SUBPIX_HALF_I128;
+    let fy0 = min_y * SUBPIX_ONE_I128 + SUBPIX_HALF_I128;
+
+    let step_x0 = (s2.1 - s1.1) * SUBPIX_ONE_I128;
+    let step_y0 = -(s2.0 - s1.0) * SUBPIX_ONE_I128;
+    let step_x1 = (s0.1 - s2.1) * SUBPIX_ONE_I128;
+    let step_y1 = -(s0.0 - s2.0) * SUBPIX_ONE_I128;
+    let step_x2 = (s1.1 - s0.1) * SUBPIX_ONE_I128;
+    let step_y2 = -(s1.0 - s0.0) * SUBPIX_ONE_I128;
+
+    let mut w0_row = edge_i128(s1, s2, (fx0, fy0)) + bias0;
+    let mut w1_row = edge_i128(s2, s0, (fx0, fy0)) + bias1;
+    let mut w2_row = edge_i128(s0, s1, (fx0, fy0)) + bias2;
+
+    for py in min_y..=max_y {
+        let mut w0 = w0_row;
+        let mut w1 = w1_row;
+        let mut w2 = w2_row;
+        let row_idx = py as usize * w;
+        for px in min_x..=max_x {
+            if (w0 | w1 | w2) >= 0 {
+                shade_tri_pixel(
+                    buf,
+                    depth,
+                    row_idx + px as usize,
+                    (w0 - bias0) as f32,
+                    (w1 - bias1) as f32,
+                    (w2 - bias2) as f32,
+                    z0,
+                    z1,
+                    z2,
+                    inv_area,
+                    c0,
+                    c1,
+                    c2,
+                    texture,
+                );
             }
             w0 += step_x0;
             w1 += step_x1;
@@ -3231,5 +3512,531 @@ fn glyph_5x7(ch: char) -> [u8; 7] {
         ')' => [0b01000, 0b00100, 0b00010, 0b00010, 0b00010, 0b00100, 0b01000],
         ' ' => [0b00000; 7],
         _ => [0b11111, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b11111],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_camera(w: usize, h: usize) -> CamBasis {
+        CamBasis::from_camera(
+            &CameraView {
+                eye: [0.0, 0.0, 0.0],
+                forward: [0.0, 0.0, -1.0],
+                fov_y_rad: std::f32::consts::FRAC_PI_2,
+                viewport_w: w as u32,
+                viewport_h: h as u32,
+                enable_frustum: false,
+                enable_backface: false,
+            },
+            w,
+            h,
+        )
+    }
+
+    fn sub3_f64(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+        [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+    }
+
+    fn dot3_f64(a: [f64; 3], b: [f64; 3]) -> f64 {
+        a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+    }
+
+    fn cross3_f64(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+        [
+            a[1] * b[2] - a[2] * b[1],
+            a[2] * b[0] - a[0] * b[2],
+            a[0] * b[1] - a[1] * b[0],
+        ]
+    }
+
+    /// Exact camera-ray intersection returning `(z_cam, barycentric)` for a pixel center.
+    fn intersect_pixel_ray(
+        cam: &CamBasis,
+        px: usize,
+        py: usize,
+        verts: [[f32; 3]; 3],
+    ) -> Option<(f64, [f64; 3])> {
+        let dir = [
+            f64::from((px as f32 + 0.5 - cam.cx) / cam.proj_scale),
+            f64::from((cam.cy - (py as f32 + 0.5)) / cam.proj_scale),
+            1.0_f64,
+        ];
+        let [v0, v1, v2] = verts.map(|v| {
+            let c = cam.to_cam(v);
+            [f64::from(c[0]), f64::from(c[1]), f64::from(c[2])]
+        });
+        let e1 = sub3_f64(v1, v0);
+        let e2 = sub3_f64(v2, v0);
+        let pvec = cross3_f64(dir, e2);
+        let det = dot3_f64(e1, pvec);
+        if det.abs() < 1e-12 {
+            return None;
+        }
+        let inv_det = 1.0 / det;
+        let tvec = [-v0[0], -v0[1], -v0[2]];
+        let u = dot3_f64(tvec, pvec) * inv_det;
+        let qvec = cross3_f64(tvec, e1);
+        let v = dot3_f64(dir, qvec) * inv_det;
+        let w = 1.0 - u - v;
+        let t = dot3_f64(e2, qvec) * inv_det;
+        if t > 0.0 && u >= -1e-9 && v >= -1e-9 && w >= -1e-9 {
+            Some((t, [w, u, v]))
+        } else {
+            None
+        }
+    }
+
+    fn assert_matches_analytical(
+        buf: &[u8],
+        depth: &[f32],
+        w: usize,
+        h: usize,
+        cam: &CamBasis,
+        verts: [[f32; 3]; 3],
+        cols: [[f32; 3]; 3],
+        z_near: f64,
+    ) -> usize {
+        let mut checked = 0usize;
+        for py in 0..h {
+            for px in 0..w {
+                let idx = py * w + px;
+                let inv_z = depth[idx];
+                let hit = intersect_pixel_ray(cam, px, py, verts)
+                    .filter(|(z, _)| *z >= z_near - 1e-5);
+                if inv_z > 0.0 {
+                    let (z_hit, bary) = hit.unwrap_or_else(|| {
+                        panic!("pixel ({px}, {py}) rasterized outside triangle")
+                    });
+                    assert!(
+                        inv_z <= (1.0 / z_near) as f32 + 1e-4,
+                        "pixel ({px}, {py}) bypassed near plane: inv_z={inv_z}"
+                    );
+                    assert!(
+                        (inv_z - (1.0 / z_hit) as f32).abs() < 2e-3,
+                        "pixel ({px}, {py}) depth mismatch: got {inv_z}, expected {}",
+                        1.0 / z_hit
+                    );
+                    let off = idx * 4;
+                    let got = [buf[off + 2], buf[off + 1], buf[off]];
+                    for k in 0..3 {
+                        let exp = (bary[0] * f64::from(cols[0][k])
+                            + bary[1] * f64::from(cols[1][k])
+                            + bary[2] * f64::from(cols[2][k]))
+                        .clamp(0.0, 1.0);
+                        let exp_u8 = (exp * 255.0 + 0.5) as u8;
+                        assert!(
+                            got[k].abs_diff(exp_u8) <= 1,
+                            "pixel ({px}, {py}) ch {k}: got {}, expected {} (z={z_hit:.3})",
+                            got[k],
+                            exp_u8
+                        );
+                    }
+                    assert_eq!(buf[off + 3], 255);
+                    checked += 1;
+                } else if let Some((z_hit, bary)) = hit {
+                    // Only allow unrasterized pixels right on the triangle boundary.
+                    let min_b = bary[0].min(bary[1]).min(bary[2]);
+                    assert!(
+                        min_b < 0.015 || (z_hit - z_near).abs() < 1e-3,
+                        "interior pixel ({px}, {py}) missing: min_b={min_b}, z={z_hit}"
+                    );
+                }
+            }
+        }
+        checked
+    }
+
+    #[test]
+    fn perspective_correct_oblique_color_matches_ray_intersection() {
+        let (w, h) = (64usize, 64usize);
+        let cam = test_camera(w, h);
+        // 9:1 depth ratio makes affine interpolation diverge sharply from exact perspective.
+        let verts = [
+            [-0.8, -0.6, -1.0],
+            [7.2, -5.4, -9.0],
+            [0.0, 5.4, -9.0],
+        ];
+        let cols = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+
+        let mut buf_a = vec![0u8; w * h * 4];
+        let mut depth_a = vec![0.0f32; w * h];
+        draw_world_triangle(&mut buf_a, &mut depth_a, (w, h), &cam, verts, cols, None);
+        let checked = assert_matches_analytical(&buf_a, &depth_a, w, h, &cam, verts, cols, 0.25);
+        assert!(checked > 500, "expected large triangle coverage, got {checked}");
+
+        // Sample a pixel midway between near red vertex and far green/blue vertices.
+        let (px, py) = (32usize, 42usize);
+        let (z_hit, bary) = intersect_pixel_ray(&cam, px, py, verts).unwrap();
+        assert!(z_hit < 3.0 && bary[0] > 0.65);
+        let got_r = buf_a[(py * w + px) * 4 + 2];
+        let exp_r = (bary[0].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+        assert!(got_r.abs_diff(exp_r) <= 1, "got R={got_r}, expected {exp_r}");
+
+        // Reversed winding must produce identical pixels and depth.
+        let mut buf_b = vec![0u8; w * h * 4];
+        let mut depth_b = vec![0.0f32; w * h];
+        draw_world_triangle(
+            &mut buf_b,
+            &mut depth_b,
+            (w, h),
+            &cam,
+            [verts[0], verts[2], verts[1]],
+            [cols[0], cols[2], cols[1]],
+            None,
+        );
+        assert_eq!(buf_a, buf_b);
+        assert_eq!(depth_a, depth_b);
+    }
+
+    #[test]
+    fn near_clipped_oblique_color_matches_unclipped_ray_intersection() {
+        let (w, h) = (64usize, 64usize);
+        let cam = test_camera(w, h);
+        let cases = [
+            // in_n == 1: single vertex in front of Z_NEAR = 0.25, two behind.
+            (
+                [[-0.3, -0.25, -1.2], [0.4, -0.2, 0.5], [0.0, 0.35, 0.4]],
+                [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+            ),
+            // in_n == 2: two vertices in front of Z_NEAR = 0.25, one behind.
+            (
+                [[-0.7, -0.6, -1.6], [0.9, -0.5, -1.2], [0.0, 0.25, 0.35]],
+                [[1.0, 0.1, 0.0], [0.0, 0.9, 0.2], [0.1, 0.0, 1.0]],
+            ),
+        ];
+
+        for (verts, cols) in cases {
+            let mut ref_buf = vec![0u8; w * h * 4];
+            let mut ref_depth = vec![0.0f32; w * h];
+            draw_world_triangle(
+                &mut ref_buf,
+                &mut ref_depth,
+                (w, h),
+                &cam,
+                verts,
+                cols,
+                None,
+            );
+            let checked =
+                assert_matches_analytical(&ref_buf, &ref_depth, w, h, &cam, verts, cols, 0.25);
+            assert!(checked > 100, "expected clipped coverage, got {checked}");
+
+            // All cyclic rotations and reversed winding must produce identical
+            // coverage and match depth/color within f32 permutation rounding.
+            for rot in 0..3 {
+                let rv = [verts[rot], verts[(rot + 1) % 3], verts[(rot + 2) % 3]];
+                let rc = [cols[rot], cols[(rot + 1) % 3], cols[(rot + 2) % 3]];
+                for (fv, fc) in [
+                    (rv, rc),
+                    ([rv[0], rv[2], rv[1]], [rc[0], rc[2], rc[1]]),
+                ] {
+                    let mut buf = vec![0u8; w * h * 4];
+                    let mut depth = vec![0.0f32; w * h];
+                    draw_world_triangle(&mut buf, &mut depth, (w, h), &cam, fv, fc, None);
+                    for (idx, (&d, &rd)) in depth.iter().zip(ref_depth.iter()).enumerate() {
+                        assert_eq!(
+                            d > 0.0,
+                            rd > 0.0,
+                            "rotation {rot} coverage diverged at pixel {idx}"
+                        );
+                        assert!(
+                            (d - rd).abs() <= 1e-5,
+                            "rotation {rot} depth diverged at pixel {idx}: {d} vs {rd}"
+                        );
+                        let off = idx * 4;
+                        for ch in 0..4 {
+                            assert!(
+                                buf[off + ch].abs_diff(ref_buf[off + ch]) <= 1,
+                                "rotation {rot} pixel {idx} ch {ch}: {} vs {}",
+                                buf[off + ch],
+                                ref_buf[off + ch]
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn shared_edges_have_no_gaps_or_overdraw_across_windings() {
+        let (w, h) = (32usize, 32usize);
+        let p_a = (8.5f32, 8.5f32, 1.0f32);
+        let p_b = (24.5f32, 8.5f32, 1.0f32);
+        let p_c = (24.5f32, 24.5f32, 1.0f32);
+        let p_d = (8.5f32, 24.5f32, 1.0f32);
+        let center = (16.5f32, 16.5f32, 1.0f32);
+
+        // Two triangles sharing a diagonal directly through pixel centers.
+        let tri_pairs = [
+            ([p_a, p_b, p_c], [p_a, p_c, p_d]),
+            ([p_a, p_b, p_d], [p_b, p_c, p_d]),
+        ];
+        for (t0, t1) in tri_pairs {
+            for rev0 in [false, true] {
+                for rev1 in [false, true] {
+                    let a = if rev0 { [t0[0], t0[2], t0[1]] } else { t0 };
+                    let b = if rev1 { [t1[0], t1[2], t1[1]] } else { t1 };
+                    let mut ba = vec![0u8; w * h * 4];
+                    let mut da = vec![0.0f32; w * h];
+                    let mut bb = vec![0u8; w * h * 4];
+                    let mut db = vec![0.0f32; w * h];
+                    raster_tri_z(
+                        &mut ba,
+                        &mut da,
+                        w,
+                        h,
+                        a[0],
+                        a[1],
+                        a[2],
+                        [1.0, 0.0, 0.0],
+                        [1.0, 0.0, 0.0],
+                        [1.0, 0.0, 0.0],
+                        None,
+                    );
+                    raster_tri_z(
+                        &mut bb,
+                        &mut db,
+                        w,
+                        h,
+                        b[0],
+                        b[1],
+                        b[2],
+                        [0.0, 1.0, 0.0],
+                        [0.0, 1.0, 0.0],
+                        [0.0, 1.0, 0.0],
+                        None,
+                    );
+                    for py in 0..h {
+                        for px in 0..w {
+                            let idx = py * w + px;
+                            let inside_sq = (8..24).contains(&px) && (8..24).contains(&py);
+                            let count = usize::from(da[idx] > 0.0) + usize::from(db[idx] > 0.0);
+                            assert_eq!(
+                                count,
+                                usize::from(inside_sq),
+                                "pixel ({px}, {py}) rev=({rev0},{rev1}) count={count}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        // Four-triangle fan sharing horizontal, vertical and diagonal edges plus center vertex.
+        let fan = [
+            [center, p_a, p_b],
+            [center, p_b, p_c],
+            [center, p_c, p_d],
+            [center, p_d, p_a],
+        ];
+        let mut counts = vec![0usize; w * h];
+        for (i, tri) in fan.iter().enumerate() {
+            let mut b = vec![0u8; w * h * 4];
+            let mut d = vec![0.0f32; w * h];
+            let t = if i % 2 == 1 {
+                [tri[0], tri[2], tri[1]]
+            } else {
+                *tri
+            };
+            raster_tri_z(
+                &mut b,
+                &mut d,
+                w,
+                h,
+                t[0],
+                t[1],
+                t[2],
+                [1.0, 1.0, 1.0],
+                [1.0, 1.0, 1.0],
+                [1.0, 1.0, 1.0],
+                None,
+            );
+            for (c, &dv) in counts.iter_mut().zip(d.iter()) {
+                if dv > 0.0 {
+                    *c += 1;
+                }
+            }
+        }
+        for py in 0..h {
+            for px in 0..w {
+                let inside_sq = (8..24).contains(&px) && (8..24).contains(&py);
+                assert_eq!(
+                    counts[py * w + px],
+                    usize::from(inside_sq),
+                    "fan pixel ({px}, {py}) coverage mismatch"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn near_clipped_shared_edge_is_watertight() {
+        let (w, h) = (64usize, 64usize);
+        let cam = test_camera(w, h);
+        // Quad crossing Z_NEAR = 0.25: triangle A has in_n == 2, triangle B has in_n == 1.
+        let v0 = [-0.6, -0.5, -1.5];
+        let v1 = [0.7, -0.5, -1.5];
+        let v2 = [0.7, 0.35, 0.4];
+        let v3 = [-0.6, 0.35, 0.4];
+        let c = [1.0, 0.8, 0.2];
+
+        for rev in [false, true] {
+            let ta = if rev { [v0, v2, v1] } else { [v0, v1, v2] };
+            let tb = if rev { [v0, v3, v2] } else { [v0, v2, v3] };
+            let mut ba = vec![0u8; w * h * 4];
+            let mut da = vec![0.0f32; w * h];
+            let mut bb = vec![0u8; w * h * 4];
+            let mut db = vec![0.0f32; w * h];
+            draw_world_triangle(&mut ba, &mut da, (w, h), &cam, ta, [c; 3], None);
+            draw_world_triangle(&mut bb, &mut db, (w, h), &cam, tb, [c; 3], None);
+
+            let mut covered = 0usize;
+            for py in 0..h {
+                for px in 0..w {
+                    let idx = py * w + px;
+                    let ca = da[idx] > 0.0;
+                    let cb = db[idx] > 0.0;
+                    assert!(
+                        !(ca && cb),
+                        "double-draw at ({px}, {py}) rev={rev}"
+                    );
+                    if ca || cb {
+                        covered += 1;
+                    } else if let Some((z, _)) = intersect_pixel_ray(&cam, px, py, ta)
+                        .or_else(|| intersect_pixel_ray(&cam, px, py, tb))
+                        && z > 0.251
+                    {
+                        let ha = intersect_pixel_ray(&cam, px, py, ta);
+                        let hb = intersect_pixel_ray(&cam, px, py, tb);
+                        let on_outer = match (ha, hb) {
+                            (Some((_, ba)), None) => ba[0].min(ba[1]).min(ba[2]) < 0.015,
+                            (None, Some((_, bb))) => bb[0].min(bb[1]).min(bb[2]) < 0.015,
+                            _ => false,
+                        };
+                        assert!(on_outer, "gap at interior clipped pixel ({px}, {py}) z={z}");
+                    }
+                }
+            }
+            assert!(covered > 200, "expected substantial clipped quad coverage, got {covered}");
+        }
+    }
+
+    #[test]
+    fn texture_perspective_wide_coords_and_nan_safety() {
+        let (w, h) = (64usize, 64usize);
+        let cam = test_camera(w, h);
+        let mut game = PlayableGame::new();
+        let mut doc = LiveDocument::new();
+        // 2x2 RGBA8 checkerboard: top-left red, top-right green, bottom-left blue, bottom-right white.
+        let tex_px: [u8; 16] = [
+            255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255,
+        ];
+        doc.db.upsert(
+            "textures://hero/painted_albedo.png",
+            AssetKind::Texture,
+            tex_px.to_vec(),
+            BTreeMap::from([
+                ("width".into(), "2".into()),
+                ("height".into(), "2".into()),
+                ("format".into(), "rgba8".into()),
+            ]),
+        );
+        let mat = game.prepare_runner_material(&mut doc, 0).unwrap();
+
+        let verts = [
+            [-0.8, -0.6, -1.0],
+            [7.2, -5.4, -9.0],
+            [0.0, 5.4, -9.0],
+        ];
+        let uvs = [[0.0, 1.0, 1.0], [1.0, 1.0, 1.0], [0.5, 0.0, 1.0]];
+        let mut buf = vec![0u8; w * h * 4];
+        let mut depth = vec![0.0f32; w * h];
+        draw_world_triangle(&mut buf, &mut depth, (w, h), &cam, verts, uvs, Some(&mat));
+
+        let mut tex_checked = 0usize;
+        for py in 0..h {
+            for px in 0..w {
+                let idx = py * w + px;
+                if depth[idx] > 0.0 {
+                    let (_, bary) = intersect_pixel_ray(&cam, px, py, verts).unwrap();
+                    let u = (bary[0] * f64::from(uvs[0][0])
+                        + bary[1] * f64::from(uvs[1][0])
+                        + bary[2] * f64::from(uvs[2][0])) as f32;
+                    let v = (bary[0] * f64::from(uvs[0][1])
+                        + bary[1] * f64::from(uvs[1][1])
+                        + bary[2] * f64::from(uvs[2][1])) as f32;
+                    let exp = mat.shade(u, v, 1.0).map(|c| (c.clamp(0.0, 1.0) * 255.0 + 0.5) as u8);
+                    let off = idx * 4;
+                    let got = [buf[off + 2], buf[off + 1], buf[off]];
+                    // Avoid false positives right on a 0.5 texel seam from f32 rounding.
+                    if (u - 0.5).abs() > 0.02 && (v - 0.5).abs() > 0.02 {
+                        assert_eq!(got, exp, "texel mismatch at ({px}, {py}) uv=({u:.3},{v:.3})");
+                        tex_checked += 1;
+                    }
+                }
+            }
+        }
+        assert!(tex_checked > 300);
+
+        // Wide-coordinate path (i128) shares an edge cleanly with fast path (i64).
+        let mut wide_a = vec![0u8; 32 * 32 * 4];
+        let mut wide_da = vec![0.0f32; 32 * 32];
+        let mut wide_b = vec![0u8; 32 * 32 * 4];
+        let mut wide_db = vec![0.0f32; 32 * 32];
+        raster_tri_z(
+            &mut wide_a,
+            &mut wide_da,
+            32,
+            32,
+            (0.0, 16.5, 1.0),
+            (32.0, 16.5, 1.0),
+            (16.0, 2_000_001.0, 1.0),
+            [1.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            None,
+        );
+        raster_tri_z(
+            &mut wide_b,
+            &mut wide_db,
+            32,
+            32,
+            (0.0, 16.5, 1.0),
+            (16.0, -1_999_999.0, 1.0),
+            (32.0, 16.5, 1.0),
+            [0.0, 1.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 1.0, 0.0],
+            None,
+        );
+        for px in 1..31 {
+            let idx = 16 * 32 + px;
+            assert_eq!(
+                usize::from(wide_da[idx] > 0.0) + usize::from(wide_db[idx] > 0.0),
+                1,
+                "wide/fast seam mismatch at x={px}"
+            );
+        }
+
+        // Non-finite inputs must be ignored without panicking or writing pixels.
+        let mut nan_buf = vec![0u8; 16 * 16 * 4];
+        let mut nan_depth = vec![0.0f32; 16 * 16];
+        raster_tri_z(
+            &mut nan_buf,
+            &mut nan_depth,
+            16,
+            16,
+            (f32::NAN, 0.0, 1.0),
+            (10.0, 0.0, 1.0),
+            (0.0, 10.0, 1.0),
+            [1.0; 3],
+            [1.0; 3],
+            [1.0; 3],
+            None,
+        );
+        assert!(nan_depth.iter().all(|&d| d == 0.0));
     }
 }
