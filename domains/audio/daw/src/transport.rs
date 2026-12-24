@@ -122,14 +122,13 @@ mod live {
     use std::time::Duration;
 
     impl Transport {
-        /// Plays `frames` from the playhead while recording the default input,
-        /// then returns the PCM16 frames captured after playback started.
-        /// `capture` must be open and unstarted. The input is aligned to the
-        /// first device callback after start, within one input buffer;
-        /// output latency is not compensated. The full take must fit between
-        /// the playhead and song end. Acquisition ends once the take
-        /// is full, before conversion or output drain. Call `capture.finish()`
-        /// to collect evidence, including any drops that occurred during it.
+        /// Plays `frames` from the playhead while recording stereo PCM16.
+        /// The full take must fit between the playhead and song end.
+        /// Supply a freshly opened, unstarted input. Capture starts before the
+        /// first output block is queued and begins with the first input callback.
+        /// Output prefill and device latency are uncompensated.
+        /// Acquisition ends when the take fills, before conversion or output
+        /// drain. Call `capture.finish()` for evidence, including any drops.
         pub fn record<S: Sink>(
             &mut self,
             sink: &mut S,
@@ -141,6 +140,9 @@ mod live {
                 || capture.backend().sample_rate != super::RATE
             {
                 return Err("capture must be 48 kHz stereo".into());
+            }
+            if capture.has_started() {
+                return Err("overdub needs an unstarted capture".into());
             }
             if frames == 0 || frames > self.frames().saturating_sub(self.cursor) {
                 return Err("overdub must fit the remaining song".into());

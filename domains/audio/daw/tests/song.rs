@@ -654,6 +654,34 @@ fn overdub_checks_the_whole_take_before_opening_the_capture_interval() {
 }
 
 #[test]
+fn overdub_refuses_to_adopt_input_queued_before_the_take() {
+    let case = "overdub_refuses_to_adopt_input_queued_before_the_take";
+    if !in_child(case) {
+        assert!(child(case, "dummy").status().unwrap().success());
+        return;
+    }
+    let mut transport = fixture_transport();
+    let cfg = audio_device::config::default_profile().unwrap();
+    let mut capture = audio_device::backend::Capture::open(&cfg).unwrap();
+    let mut sink = DeviceSink::open_default(RATE as u32, 2, 512).unwrap();
+    capture.start().unwrap();
+    let wait = std::time::Instant::now();
+    while capture.available_frames() < 512 {
+        assert!(wait.elapsed() < Duration::from_secs(30));
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let error = transport
+        .record(&mut sink, &mut capture, 512, Duration::from_secs(30))
+        .unwrap_err();
+    assert!(error.contains("unstarted capture"), "{error}");
+    assert_eq!(transport.position(), t(0));
+    assert_eq!(sink.blocks_written(), 0);
+    let evidence = capture.finish().unwrap();
+    assert_eq!(evidence.frames_read, 0);
+    assert!(evidence.frames_pending >= 512);
+}
+
+#[test]
 fn rejected_output_does_not_leave_the_input_running() {
     let case = "rejected_output_does_not_leave_the_input_running";
     if !in_child(case) {

@@ -141,6 +141,12 @@ impl Capture {
         })
     }
 
+    /// True once the input has been started, including after a terminal stop.
+    #[must_use]
+    pub fn has_started(&self) -> bool {
+        self.started.is_some()
+    }
+
     /// Resumes the input device. Repeated calls while running do nothing.
     pub fn start(&mut self) -> Result<(), String> {
         if self.is_device_lost() {
