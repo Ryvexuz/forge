@@ -65,8 +65,8 @@ f 1 2 3
 
 1. In **DCC** press **F9**. In **Jobs and artifacts**, click **BACKGROUND ON**. Check for **Background jobs on**.
 2. Under **FILES**, choose **Import OBJ Mesh**. Set the file field to `plate.obj` and press Enter. Leave the file unchanged while Studio reads it.
-3. Reopen **F9** if needed. Select **JOBS** and press **R** to refresh. A small import may reach **Published** before you see it running. **Ready** means the result is waiting for Studio to apply it.
+3. Reopen **F9** if needed. Select **JOBS** and press **R** to refresh. Look for `import-plate.obj`. If you browsed for the file, **Read folder** can appear as a separate **Completed** job. A small import may reach **Published** before you see it running. **Ready** means the result is waiting for Studio to apply it.
 4. After **Published**, close the panel with Esc. Click the window's close button and check that **Imported mesh** appears under **Unsaved changes**. Press Enter to keep editing, then **Ctrl+S** to save the project. Check the status for a mesh warning before continuing.
-5. To compare versions, use **Ctrl+O** from **DCC**, set the field to `desk.bssession` and press Enter. Then open `desk-copy.bssession` the same way. The original should retain your stage and timeline edits. The copy also contains the imported triangle. If asked to discard changes, press Esc and review them first.
+5. To compare versions, use **Ctrl+O** from **DCC**, set the field to `desk.bssession` and press Enter. Then open `desk-copy.bssession` the same way. The original should retain your stage and timeline edits. In the copy, look for **SRC TRIS: 1** in **DCC** to confirm the imported triangle. If asked to discard changes, press Esc and review them first.
 
 See [Files and recovery](files-and-recovery.md) for backup, conflicts, job failures and recovery after an interruption.

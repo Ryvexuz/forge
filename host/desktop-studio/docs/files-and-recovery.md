@@ -35,7 +35,7 @@ If Studio reports **The session excludes** or the close prompt still lists an ed
 | **Dev source** | A project save captures drafts. In **DEV**, save each edited source file with **Ctrl+S** to update it on disk. |
 | **Graph draft**, **Math graph** | **Graph draft stored unassigned** means you can reopen the draft. Finish and assign it before switching projects. For a pending Math graph, use **Ctrl+Shift+P**, type `math_graph_save`, select the matching command and press Enter. Then save the project again. **Math graph captured for recovery only** describes a recovery copy. |
 | **Terrain level** | Choose **DCC** → **F9** → **FILES** → **Export Level** and save a `.bslevel`. Reopen both files with `broadsword-studio --session desk.bssession --level field.bslevel`. The session keeps the biome. Terrain, dimensions, stamps, spawn and entities need the level file. |
-| **EDA board** | For a separate authored board use **Ctrl+S** or **Ctrl+O** with the board active in **EDA** (`.bspcb2`). **Ctrl+L** and **Ctrl+Shift+L** save and open the scratch grid (`eda-N.bspcb`). |
+| **EDA board** | In **EDA**, use **OPEN BOARD** for a `.bspcb2` file. [Check the active board](engineering-and-play.md#choose-the-board-before-you-route) with `query eda_doc`. The large diagram always shows the grid. **Ctrl+S** and **Ctrl+O** save and open the active board or, if none is open, the scratch grid (`eda-N.bspcb`). **Ctrl+L** and **Ctrl+Shift+L** always use the grid. |
 | **Pending Sim edit**, **Pending study edit** | Wait for the calculation to finish and check that Studio applied the change. Save the accepted Sim inputs in the project or save the Study separately. |
 | **Engineering study**, **Motor diagram** | In Study, **Ctrl+S** creates a scratch slot such as `study-0001.bs`. **Ctrl+O** opens the latest slot. The motor panel's **SAVE** and **OPEN** share `motor.bsg` in scratch. |
 
@@ -62,7 +62,7 @@ Press **F9** to open **Jobs and artifacts**. Use Tab to switch between **JOBS** 
 
 Before a major change, finish pending jobs, save the project and separate files, then copy the project folder to another location. Include any sources outside that folder. Open the backup and check a few edits and linked assets before relying on it.
 
-If another window or program changes the project, **Ctrl+S** can report **project changed since open or save. Save a copy instead**. Keep the editing window open. Use **Ctrl+Shift+S** to write an unused name in the same folder. Compare the two files before choosing which one to continue. Explicitly confirming replacement of the original can overwrite the other version.
+If another window or program changes the project, **Ctrl+S** can report **project changed since open or save. Save a copy instead**. Press **F9** if the status line cuts off the message, then Esc to close the panel. Keep the editing window open. Press **Ctrl+Shift+S** and use Backspace to replace the suggested file name with an unused one in the same folder. Compare the two files before choosing which one to continue. Explicitly confirming replacement of the original can overwrite the other version.
 
 ## Recover after an interruption
 

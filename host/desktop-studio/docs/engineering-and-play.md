@@ -130,11 +130,17 @@ Look in `mesh_artifacts/live/msh/bracket/` for `bracket.msh_study.json` and `bra
 
 ## Choose the board before you route
 
+**HEADER CONTINUITY / 2 LAYERS** always shows the two-header grid (39.10 × 23.86 mm), even when an authored board is open. The diagram shows both layers from above with +Y up. In the small editor grid, +Y points down.
+
+To check the authored board, press Ctrl+Shift+P, type `query`, press Tab, type `eda_doc` and press Enter. Look for the board name and size in the status line. If you see `BSPCB2 none`, use **OPEN BOARD** for a `.bspcb2` file or **NEW BOARD** to create one.
+
+In EDA, Ctrl+S and Ctrl+O save and open the authored board when one is active. With no authored board they save and open the scratch grid. Ctrl+L and Ctrl+Shift+L always target the grid.
+
 **Treat both boards as illustrative.** The generated `0603`, `0805`, `1206` and `SMD2` names can all produce the same pad pair. Verify package drawings, pin numbering, layer orientation and clearances independently. Passing the software checks leaves component fit, circuit behaviour and fabrication suitability open.
 
 ### Check the two-header grid
 
-The upper EDA panel is a 16 × 10 grid with +Y down. **VCC TOP** replaces the direct connection on row 2 and **GND BOTTOM** replaces the one on row 7. **DRC** checks this grid. **QUICK SAVE** and **QUICK OPEN** use `eda-….bspcb` in scratch. **BUNDLE** writes a grid review. In a fresh folder, `grid.bs` gives the outputs explicit names.
+The upper EDA panel has a 16 × 10 grid. **VCC TOP** replaces the direct connection on row 2 and **GND BOTTOM** replaces the one on row 7. **DRC** checks this grid. **QUICK SAVE** and **QUICK OPEN** use `eda-….bspcb` in scratch. **BUNDLE** writes a grid review. In a fresh folder, `grid.bs` gives the outputs explicit names.
 
 ```text
 switch_mode eda
@@ -151,7 +157,11 @@ Expect `HEADER2` and `drc=0`. Inspect `board.bspcb`, `top.gbr`, `bottom.gbr`, `o
 
 ### Route and reopen an authored board
 
-Use **NEW BOARD** below the grid. The following `sensor.bs` example matches **ADD PART**, **PLACE**, **ADD NET**, **ROUTE**, **BOARD DRC** and **SAVE AS**. Type only the arguments into each button's prompt. Dimensions and coordinates are mm. Orthogonal rotations are 0, 90, 180 or 270 degrees. The final placement argument selects `top` or `bottom`.
+Choose **NEW BOARD** below the grid. Press Ctrl+U to clear the suggested `board 60 40`, type `sensor 60 40` and press Enter. Check `query eda_doc` for `BSPCB2 name=sensor size=60.0x40.0mm`.
+
+The following `sensor.bs` script starts from the same new board. To continue by hand, use **ADD PART**, **PLACE** and **ADD NET** twice each. Clear each suggestion with Ctrl+U and type only the arguments after the command name. Dimensions and coordinates are in mm. Orthogonal rotations are 0, 90, 180 or 270 degrees. The final placement argument selects `top` or `bottom`.
+
+Run `eda_doc_erc` from the command palette, then click **ROUTE** and **BOARD DRC**. Check `query eda_doc` again. Use **SAVE AS** to write `sensor.bspcb2`. In a file prompt, use Backspace to edit the suggested path.
 
 ```text
 switch_mode eda
@@ -171,7 +181,7 @@ eda_doc_export sensor-review
 eda_doc_verify sensor-review
 ```
 
-Expect two placements, two nets, six traces, no vias, `erc=ok` and `drc=0`. ERC checks the schematic. DRC checks routing and board constraints. Moving or rotating a part can invalidate its routes. Reroute and check again. **OPEN BOARD** reads the saved document. While EDA handles input, Ctrl+S and Ctrl+O target the board document. Ctrl+L and Ctrl+Shift+L target the grid. Use `project_save_as` when you want a named Studio project.
+Expect two placements, two nets, six traces, no vias, `erc=ok` and `drc=0`. ERC checks the schematic. DRC checks routing and board constraints. Moving or rotating a part can invalidate its routes. Reroute and check again. **OPEN BOARD** reads the saved document. Use `project_save_as` when you want a named Studio project.
 
 **GERBER** uses the authored board when one is open and falls back to the grid otherwise. Confirm `query eda_doc` names your board first. The explicit `eda_doc_export` requires an open document and a new folder. Look for `board.bspcb2`, nine Gerber X2 layers, `drills_pth.drl`, `drills_npth.drl`, `bom.csv`, `centroid.csv` and `manifest.txt`. Compare the saved board with the exported board. `eda_doc_verify` checks files and their internal consistency. It cannot validate the footprint library.
 
