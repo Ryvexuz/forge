@@ -4,6 +4,7 @@
 //! They now run on a pool worker against a snapshot of the Dev selection. The
 //! live editor stays responsive and receives the log, command and exit code when
 //! the frame loop polls a finished job. One Dev Cargo job runs at a time.
+mod dead_code;
 mod output;
 mod process;
 
@@ -24,6 +25,8 @@ pub enum DevCargoKind {
     Check,
     Test,
     Clippy,
+    /// Compiler-reported unused items across the whole workspace.
+    DeadCode,
 }
 
 impl DevCargoKind {
@@ -33,6 +36,7 @@ impl DevCargoKind {
             Self::Check => "check",
             Self::Test => "test",
             Self::Clippy => "clippy",
+            Self::DeadCode => "dead code",
         }
     }
 }
@@ -347,6 +351,9 @@ fn run_command(
     process: &process::Process,
     cancelled: impl Fn() -> bool,
 ) -> Result<DevCargoOutcome, String> {
+    if kind == DevCargoKind::DeadCode {
+        return dead_code::run(repo_root, process, cancelled);
+    }
     let (mut command, description) = dev.cargo_command(repo_root, kind.label())?;
     let mut log = output::Log::cargo();
     let status = process.run(&mut command, cancelled, |stream, bytes| {

@@ -380,15 +380,22 @@ impl DesktopStudioApp {
         };
         self.dev_cargo = None;
         let result = result.and_then(|outcome| {
-            crate::dev_jobs::publish(&mut self.workspace.interactive.dev, outcome)
+            // The inspection's first row is its count; show the list at once.
+            let summary = (kind == crate::dev_jobs::DevCargoKind::DeadCode)
+                .then(|| outcome.output.first().cloned())
+                .flatten();
+            let dev = &mut self.workspace.interactive.dev;
+            let code = crate::dev_jobs::publish(dev, outcome)?;
+            if kind == crate::dev_jobs::DevCargoKind::DeadCode {
+                dev.show_output = true;
+                dev.output_scroll = 0;
+            }
+            Ok(summary.unwrap_or_else(|| format!("{} exit {code}", kind.label())))
         });
         if self.active_studio == StudioId::DevSelfHost
             && self.mode_status == format!("{} running in background", kind.label())
         {
-            self.mode_status = match result {
-                Ok(code) => format!("{} exit {code}", kind.label()),
-                Err(e) => e,
-            };
+            self.mode_status = result.unwrap_or_else(|e| e);
         }
     }
 

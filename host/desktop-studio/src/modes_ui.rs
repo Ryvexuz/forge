@@ -142,6 +142,7 @@ pub enum ModeUiAction {
     /// Review a workspace rename in Studio. Explicit programmatic execution
     /// retains the caller-supplied FIND destination for compatibility.
     DevSafeRename,
+    DevDeadCode,
     // Audio
     AudioOpenMix,
     AudioRenderMix,
@@ -608,6 +609,7 @@ const DEV_BOOKMARK: UiRect = UiRect::new(32, 385, 136, 22);
 const DEV_REOPEN: UiRect = UiRect::new(172, 385, 138, 22);
 pub const DEV_GOTO_DEF: UiRect = UiRect::new(32, 336, 136, 20);
 pub const DEV_RENAME: UiRect = UiRect::new(172, 336, 138, 20);
+pub const DEV_DEAD_CODE: UiRect = UiRect::new(32, 412, 278, 22);
 pub const DEV_CRATE_PREV_BTN: UiRect = UiRect::new(204, 142, 26, 20);
 pub const DEV_CRATE_NEXT_BTN: UiRect = UiRect::new(234, 142, 26, 20);
 pub const DEV_SCAN_BTN: UiRect = UiRect::new(264, 142, 46, 20);
@@ -845,6 +847,7 @@ fn panel_hitboxes(studio: StudioId) -> Vec<UiRect> {
             DEV_REOPEN,
             DEV_GOTO_DEF,
             DEV_RENAME,
+            DEV_DEAD_CODE,
         ],
         StudioId::Media => vec![
             MEDIA_TIMELINE_RECT,
@@ -1111,6 +1114,8 @@ pub fn hit_test_mode_ui_in(
                 Some(ModeUiAction::DevGoToDefinition)
             } else if f.rect(DEV_RENAME).contains(x, y) {
                 Some(ModeUiAction::DevSafeRename)
+            } else if f.rect(DEV_DEAD_CODE).contains(x, y) {
+                Some(ModeUiAction::DevDeadCode)
             } else {
                 None
             }
