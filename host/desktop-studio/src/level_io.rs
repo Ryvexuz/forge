@@ -647,7 +647,10 @@ impl DesktopStudioApp {
         self.imported_focus = None;
         self.hero_mesh_active = false;
         self.vis_scene_source = VisBufferSceneSource::Terrain;
-        self.last_gpu_cut_stats = None;
+        self.invalidate_preview_frame();
+        if let Some(engine) = &mut self.live_viewport {
+            engine.detach_user_scene();
+        }
         if let Some(ref mut vis) = self.gpu_vis {
             vis.upload_scene(&self.mutable_grid.dag, Some(&self.gi_grid));
             vis.clear_albedo_texture();
@@ -785,8 +788,11 @@ impl DesktopStudioApp {
             vis.set_sun_direction(sun_dir);
             vis.upload_scene(&self.mutable_grid.dag, Some(&self.gi_grid));
         }
-        let view = self.compute_camera_view();
-        self.last_cut = self.dag().select_cut(&view, &self.cut_config);
+        if self.vis_scene_source == VisBufferSceneSource::Terrain {
+            self.invalidate_preview_frame();
+            let view = self.compute_camera_view();
+            self.last_cut = self.mutable_grid.dag.select_cut(&view, &self.cut_config);
+        }
         self.show_package_edit(format!(
             "biome: {}",
             self.active_biome.as_str().to_ascii_uppercase()

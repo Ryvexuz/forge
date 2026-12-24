@@ -287,6 +287,7 @@ impl DesktopStudioApp {
             camera_zoom,
             camera_pan_offset,
             imported_focus,
+            active_instanced_scene,
             paused,
             frame_index,
             adaptive_enabled,
@@ -296,6 +297,7 @@ impl DesktopStudioApp {
             gpu_backend_label,
             gpu_rgba_scratch,
             last_gpu_cut_stats,
+            preview_warning,
             vis_scene_source,
             sculpt_mode,
             brush,
@@ -334,7 +336,10 @@ impl DesktopStudioApp {
         let keymap = workspace.keymap.clone();
         let interactive = workspace.interactive.clone();
         let db = workspace.context.doc.db.clone();
-        let dag = self.dag().clone();
+        let dag = self
+            .active_instanced_scene
+            .is_none()
+            .then(|| self.dag().clone());
         let imported = self.vis_scene_source == VisBufferSceneSource::ImportedMesh
             && self.imported_dag.is_some();
         Ok(move |app: &mut Self| {
@@ -347,10 +352,12 @@ impl DesktopStudioApp {
             app.workspace.panels = panels;
             app.workspace.interactive = interactive;
             app.workspace.context.doc.db = db;
-            if imported {
-                app.imported_dag = Some(dag);
-            } else {
-                app.mutable_grid.dag = dag;
+            if let Some(dag) = dag {
+                if imported {
+                    app.imported_dag = Some(dag);
+                } else {
+                    app.mutable_grid.dag = dag;
+                }
             }
         })
     }
@@ -496,7 +503,11 @@ impl DesktopStudioApp {
         let start = Time((f64::from(seconds) * TICKS_PER_SECOND as f64).round() as i64);
         let length = Time(length_ticks.round() as i64);
         let camera = self.compute_camera_view();
-        let cut = self.dag().select_cut(&camera, &self.cut_config);
+        let cut = if self.active_instanced_scene.is_some() {
+            Default::default()
+        } else {
+            self.dag().select_cut(&camera, &self.cut_config)
+        };
         let mut preview = super::StudioFramebuffer::new(VIEWPORT_WIDTH, VIEWPORT_HEIGHT);
         preview.set_chrome_palette(self.framebuffer.palette(), self.framebuffer.theme().clone());
         let saved = (
@@ -834,6 +845,41 @@ mod tests {
             .flat_map(|px| px.to_le_bytes())
             .collect();
         assert!(daylight == shown, "the reel must look like the window");
+    }
+
+    #[test]
+    fn copied_instances_render_the_snapshot_even_after_a_source_change() {
+        use adaptive_geom::{ClusterDag, DagScene, SourceMesh};
+
+        let mut app = DesktopStudioApp::new_cpu_preview();
+        app.select_studio(StudioId::Media);
+        let mut instances = DagScene::new();
+        let mut mesh = SourceMesh::icosphere(2, 1.);
+        mesh.colors.fill([1.; 3]);
+        let slot = instances.add_mesh("sphere", ClusterDag::build(&mesh));
+        instances
+            .add_instance_trs(3, slot, [4., 1., 5.], 0.6, 1.5, [0., 1., 0.])
+            .unwrap();
+        app.load_instanced_scene_to_visbuffer(instances);
+        let clock = ExportClock::new(1, DEFAULT_RATE).unwrap();
+        let mut expected = Vec::new();
+        app.write_media_frames(&mut expected, clock).unwrap();
+        let snapshot = app.copy_media_scene().unwrap();
+        app.restore_terrain_to_visbuffer();
+        let mut terrain = Vec::new();
+        app.write_media_frames(&mut terrain, clock).unwrap();
+        assert!(terrain != expected);
+
+        let mut worker = DesktopStudioApp::new_cpu_preview();
+        snapshot(&mut worker);
+        let scene = worker.active_instanced_scene.as_ref().unwrap();
+        assert_eq!(scene.instances[0].color_tint, [0., 1., 0.]);
+        let mut frames = Vec::new();
+        worker.write_media_frames(&mut frames, clock).unwrap();
+        assert!(
+            frames == expected,
+            "worker lost the preview source or its camera"
+        );
     }
 
     /// The raw frames show what a lossy movie could hide.

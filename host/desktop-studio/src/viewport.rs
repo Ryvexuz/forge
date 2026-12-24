@@ -11,7 +11,10 @@ use crate::shell_appearance::SharedAppearanceTheme;
 use crate::studio_shell::{
     StudioId, StudioInteractiveState, StudioMode, StudioPreset, StudioTheme, WorkflowOutcome,
 };
-use adaptive_geom::{CameraView, ClusterDag, CutSelection, VoxelBrickLod, VoxelGiGrid};
+use adaptive_geom::{
+    CameraView, ClusterDag, CutSelection, DagInstance, DagScene, InstancedCutSelection,
+    VoxelBrickLod, VoxelGiGrid,
+};
 use editor_shell::theme::Theme as EditorTheme;
 use editor_shell::viewport_state::{
     TransformGizmoMode, ViewportInspectorState, ViewportQualityMode,
@@ -947,6 +950,50 @@ impl ViewportRenderState<'_> {
 }
 
 pub fn render_studio_frame(fb: &mut StudioFramebuffer, state: &ViewportRenderState<'_>) {
+    render_frame_with_scene(fb, state, None, None);
+}
+
+/// Each instance item indexes its own mesh. Single-mesh cluster indices
+/// cannot describe this cut, even if the triangle counts happen to match.
+type InstanceItems<'a> = (&'a DagScene, &'a InstancedCutSelection);
+
+#[derive(Clone, Copy)]
+struct FrameCut<'a> {
+    instances: Option<InstanceItems<'a>>,
+    warning: Option<&'a str>,
+    source_tris: usize,
+    active_tris: usize,
+    hw: usize,
+    sw: usize,
+    voxels: usize,
+}
+
+pub(crate) fn render_frame_with_scene(
+    fb: &mut StudioFramebuffer,
+    state: &ViewportRenderState<'_>,
+    instances: Option<InstanceItems<'_>>,
+    warning: Option<&str>,
+) {
+    let cut = match instances {
+        Some((scene, selected)) => FrameCut {
+            instances,
+            warning,
+            source_tris: scene.total_instanced_tri_count(),
+            active_tris: selected.active_tris,
+            hw: selected.hw_items.len(),
+            sw: selected.sw_items.len(),
+            voxels: selected.voxel_items.len(),
+        },
+        None => FrameCut {
+            instances,
+            warning,
+            source_tris: state.dag.source_tri_count,
+            active_tris: state.cut.active_tris,
+            hw: state.cut.hw_clusters.len(),
+            sw: state.cut.sw_clusters.len(),
+            voxels: state.cut.voxel_bricks.len(),
+        },
+    };
     fb.sync_linked_theme();
     let p = fb.palette();
     let accent = p.resolve_accent(state.active_studio);
@@ -959,7 +1006,7 @@ pub fn render_studio_frame(fb: &mut StudioFramebuffer, state: &ViewportRenderSta
 
     let ui_t0 = Instant::now();
     render_top_bar(fb, state.active_studio, accent);
-    render_left_inspector(fb, state, accent);
+    render_left_inspector(fb, state, accent, cut);
     render_bottom_legend(fb, state, accent);
     let ui_chrome_elapsed = ui_t0.elapsed();
 
@@ -981,7 +1028,7 @@ pub fn render_studio_frame(fb: &mut StudioFramebuffer, state: &ViewportRenderSta
         preview.present(fb, state.paused);
         start.elapsed()
     } else {
-        render_3d_viewport(fb, state, accent)
+        render_3d_viewport(fb, state, accent, cut)
     };
     let total_ui_ms = (ui_chrome_elapsed + vp_3d_elapsed).as_secs_f64() * 1000.0;
     fb.ui.last_ui_composite_ms = total_ui_ms;
@@ -1034,7 +1081,12 @@ fn render_top_bar(fb: &mut StudioFramebuffer, active_studio: StudioId, accent: u
     }
 }
 
-fn render_left_inspector(fb: &mut StudioFramebuffer, state: &ViewportRenderState<'_>, accent: u32) {
+fn render_left_inspector(
+    fb: &mut StudioFramebuffer,
+    state: &ViewportRenderState<'_>,
+    accent: u32,
+    cut: FrameCut<'_>,
+) {
     let p = fb.palette();
     let insp = fb.layout().inspector;
     let px = insp.x + 12;
@@ -1391,32 +1443,35 @@ fn render_left_inspector(fb: &mut StudioFramebuffer, state: &ViewportRenderState
         px + 22,
         cy + 68,
         1,
-        &format!(
-            "SRC TRIS: {} | LVLS: {}",
-            state.dag.source_tri_count,
-            state.dag.levels.len()
-        ),
+        &match cut.instances {
+            Some((scene, _)) => format!(
+                "SRC TRIS: {} | INST: {}",
+                cut.source_tris,
+                scene.instances.len()
+            ),
+            None => format!(
+                "SRC TRIS: {} | LVLS: {}",
+                cut.source_tris,
+                state.dag.levels.len()
+            ),
+        },
         p.text_primary,
     );
     fb.draw_text(
         px + 22,
         cy + 83,
         1,
-        &format!("ACTIVE CUT TRIS: {}", state.cut.active_tris),
+        &format!("ACTIVE CUT TRIS: {}", cut.active_tris),
         p.text_or(rgb(238, 244, 255), p.text_primary),
     );
     fb.draw_text(
         px + 22,
         cy + 98,
         1,
-        &format!(
-            "CLUSTERS (HW/SW): {}/{}",
-            state.cut.hw_clusters.len(),
-            state.cut.sw_clusters.len()
-        ),
+        &format!("CLUSTERS (HW/SW): {}/{}", cut.hw, cut.sw),
         p.text_or(rgb(210, 220, 236), p.text_secondary),
     );
-    let vox_col = if !state.cut.voxel_bricks.is_empty() {
+    let vox_col = if cut.voxels > 0 {
         rgb(122, 232, 132)
     } else {
         p.text_muted
@@ -1425,17 +1480,23 @@ fn render_left_inspector(fb: &mut StudioFramebuffer, state: &ViewportRenderState
         px + 22,
         cy + 113,
         1,
-        &format!("VOXEL BRICKS: {}", state.cut.voxel_bricks.len()),
+        &format!("VOXEL BRICKS: {}", cut.voxels),
         vox_col,
     );
     fb.draw_text(
         px + 22,
         cy + 128,
         1,
-        &format!(
-            "CULLED (F/B/S): {}/{}/{}",
-            state.cut.culled_frustum, state.cut.culled_backface, state.cut.culled_subpixel
-        ),
+        &match cut.instances {
+            Some((_, selected)) => format!(
+                "INST VISIBLE: {} | CULLED: {}",
+                selected.visible_instances, selected.culled_instances
+            ),
+            None => format!(
+                "CULLED (F/B/S): {}/{}/{}",
+                state.cut.culled_frustum, state.cut.culled_backface, state.cut.culled_subpixel
+            ),
+        },
         p.text_muted,
     );
     fb.draw_text(
@@ -1562,6 +1623,7 @@ fn render_3d_viewport(
     fb: &mut StudioFramebuffer,
     state: &ViewportRenderState<'_>,
     accent: u32,
+    cut: FrameCut<'_>,
 ) -> std::time::Duration {
     let t_chrome = Instant::now();
     let p = fb.palette();
@@ -1652,7 +1714,7 @@ fn render_3d_viewport(
         return ui_elapsed;
     }
     if state.adaptive_enabled {
-        ui_elapsed += render_adaptive_viewport(fb, state, accent, clip);
+        ui_elapsed += render_adaptive_viewport(fb, state, accent, cut, clip);
         return ui_elapsed;
     }
 
@@ -1946,6 +2008,7 @@ fn render_adaptive_viewport(
     fb: &mut StudioFramebuffer,
     state: &ViewportRenderState<'_>,
     accent: u32,
+    cut: FrameCut<'_>,
     clip: ClipRect,
 ) -> std::time::Duration {
     let expected_bytes = (VIEWPORT_3D_W as usize) * (VIEWPORT_3D_H as usize) * 4;
@@ -1970,7 +2033,7 @@ fn render_adaptive_viewport(
             }
         }
     } else {
-        render_adaptive_cpu_fallback(fb, state, accent, clip);
+        render_adaptive_cpu_fallback(fb, state, accent, clip, cut.instances);
     }
 
     let t_ui = Instant::now();
@@ -2015,8 +2078,8 @@ fn render_adaptive_viewport(
             } else {
                 "CPU"
             },
-            state.cut.active_tris,
-            state.dag.source_tri_count
+            cut.active_tris,
+            cut.source_tris
         )
     } else {
         format!(
@@ -2028,11 +2091,11 @@ fn render_adaptive_viewport(
             },
             state.placement_tool_label,
             state.placed_entity_count,
-            state.cut.hw_clusters.len(),
-            state.cut.sw_clusters.len(),
-            state.cut.voxel_bricks.len(),
-            state.cut.active_tris,
-            state.dag.source_tri_count
+            cut.hw,
+            cut.sw,
+            cut.voxels,
+            cut.active_tris,
+            cut.source_tris
         )
     };
     let p = fb.palette();
@@ -2041,6 +2104,17 @@ fn render_adaptive_viewport(
     fb.fill_rounded_rect(hud_x, hud_y, hud_w, 20, 4, p.hud_bg);
     fb.stroke_rounded_rect(hud_x, hud_y, hud_w, 20, 4, accent);
     fb.draw_text(hud_x + 9, hud_y + 6, 1, &hud_text, p.hud_text);
+    if let Some(warning) = cut.warning {
+        // Full adapter errors can include paths and driver diagnostics.
+        // Keep the fixed, readable summary in the viewport.
+        let text = warning
+            .split_once(": ")
+            .map_or(warning, |(summary, _)| summary);
+        let width = fb.measure_text_w(text, 1) + 18;
+        fb.fill_rounded_rect(hud_x, hud_y - 24, width, 20, 4, p.hud_bg);
+        fb.stroke_rounded_rect(hud_x, hud_y - 24, width, 20, 4, accent);
+        fb.draw_text(hud_x + 9, hud_y - 18, 1, text, p.hud_text);
+    }
     t_ui.elapsed()
 }
 
@@ -2205,6 +2279,7 @@ fn render_adaptive_cpu_fallback(
     state: &ViewportRenderState<'_>,
     accent: u32,
     clip: ClipRect,
+    instances: Option<InstanceItems<'_>>,
 ) {
     let cam = CamBasis::from_camera(state.camera_view, clip);
     fb.clear_depth_rect(clip);
@@ -2243,130 +2318,184 @@ fn render_adaptive_cpu_fallback(
     let mut proj_verts: Vec<Option<(f32, f32, f32)>> = Vec::with_capacity(128);
     let mut vert_cols: Vec<[f32; 3]> = Vec::with_capacity(128);
 
-    let rasterize_cluster_list = |fb: &mut StudioFramebuffer,
-                                  cids: &[usize],
-                                  is_sw: bool,
-                                  proj_verts: &mut Vec<Option<(f32, f32, f32)>>,
-                                  vert_cols: &mut Vec<[f32; 3]>| {
-        for &cid in cids {
-            let c = &state.dag.clusters[cid];
-            let ctx = ShadeCtx {
-                cluster_id: cid,
-                is_sw,
-                is_foliage: c.is_foliage,
-                viz: state.adaptive_viz,
-                gi_grid: state.gi_grid,
-                sun_dir,
+    // Decode only the selected clusters. Never expand a shared mesh into a
+    // second full DAG or reinterpret another scene's cluster indices.
+    let mut draw = |fb: &mut StudioFramebuffer,
+                    dag: &ClusterDag,
+                    cid: usize,
+                    is_sw: bool,
+                    instance: Option<&DagInstance>| {
+        let c = &dag.clusters[cid];
+        let ctx = ShadeCtx {
+            cluster_id: cid,
+            is_sw,
+            is_foliage: c.is_foliage,
+            viz: state.adaptive_viz,
+            gi_grid: state.gi_grid,
+            sun_dir,
+        };
+        proj_verts.clear();
+        vert_cols.clear();
+        for vi in 0..c.verts_q.len() {
+            let mut pos = c.decode_vertex_pos(vi);
+            let mut norm = c.decode_vertex_normal(vi);
+            let mut albedo = c.colors.get(vi).copied().unwrap_or([0.6, 0.6, 0.6]);
+            if let Some(instance) = instance {
+                pos = world_point(instance, pos);
+                norm = world_normal(instance, norm);
+                albedo = tinted(instance, albedo);
+            }
+            proj_verts.push(cam.project(pos));
+            vert_cols.push(shade_adaptive_vertex(pos, norm, albedo, &ctx));
+        }
+        for &[ia, ib, ic] in &c.tris {
+            let (a, b, d) = (ia as usize, ib as usize, ic as usize);
+            let (Some(p0), Some(p1), Some(p2)) = (proj_verts[a], proj_verts[b], proj_verts[d])
+            else {
+                continue;
             };
-            proj_verts.clear();
-            vert_cols.clear();
-            for vi in 0..c.verts_q.len() {
-                let pos = c.decode_vertex_pos(vi);
-                let norm = c.decode_vertex_normal(vi);
-                let albedo = c.colors.get(vi).copied().unwrap_or([0.6, 0.6, 0.6]);
-                proj_verts.push(cam.project(pos));
-                vert_cols.push(shade_adaptive_vertex(pos, norm, albedo, &ctx));
-            }
-            for &[ia, ib, ic] in &c.tris {
-                let (a, b, d) = (ia as usize, ib as usize, ic as usize);
-                let (Some(p0), Some(p1), Some(p2)) = (proj_verts[a], proj_verts[b], proj_verts[d])
-                else {
-                    continue;
-                };
-                fb.fill_triangle_z_clipped(
-                    p0,
-                    p1,
-                    p2,
-                    vert_cols[a],
-                    vert_cols[b],
-                    vert_cols[d],
-                    clip,
-                );
-            }
+            fb.fill_triangle_z_clipped(p0, p1, p2, vert_cols[a], vert_cols[b], vert_cols[d], clip);
         }
     };
-
-    rasterize_cluster_list(
-        fb,
-        &state.cut.hw_clusters,
-        false,
-        &mut proj_verts,
-        &mut vert_cols,
-    );
-    rasterize_cluster_list(
-        fb,
-        &state.cut.sw_clusters,
-        true,
-        &mut proj_verts,
-        &mut vert_cols,
-    );
-
-    // Render far-field VoxelBrickLod cubes when present in the active cut;
-    // in VoxelFarField mode when no far bricks are active yet, also preview paired cluster bricks.
-    if !state.cut.voxel_bricks.is_empty() {
-        for &bi in &state.cut.voxel_bricks {
-            if let Some(brick) = state.dag.voxels.get(bi) {
-                rasterize_voxel_brick(
+    if let Some((scene, selected)) = instances {
+        for (items, sw) in [(&selected.hw_items, false), (&selected.sw_items, true)] {
+            for &(index, cid) in items {
+                let instance = &scene.instances[index];
+                draw(
                     fb,
-                    &cam,
-                    brick,
-                    bi,
-                    state.adaptive_viz,
-                    state.gi_grid,
-                    sun_dir,
-                    clip,
-                    false,
+                    &scene.meshes[instance.mesh_id].dag,
+                    cid,
+                    sw,
+                    Some(instance),
                 );
             }
         }
-    } else if state.adaptive_viz == AdaptiveVizMode::VoxelFarField {
-        for &cid in state
-            .cut
-            .hw_clusters
-            .iter()
-            .chain(state.cut.sw_clusters.iter())
+    } else {
+        for (items, sw) in [
+            (&state.cut.hw_clusters, false),
+            (&state.cut.sw_clusters, true),
+        ] {
+            for &cid in items {
+                draw(fb, state.dag, cid, sw, None);
+            }
+        }
+    }
+
+    let raster = VoxelRaster {
+        cam: &cam,
+        viz: state.adaptive_viz,
+        gi_grid: state.gi_grid,
+        sun_dir,
+        clip,
+    };
+    let mut draw_brick =
+        |dag: &ClusterDag, idx: usize, wire_only: bool, instance: Option<&DagInstance>| {
+            if let Some(brick) = dag.voxels.get(idx) {
+                rasterize_voxel_brick(fb, &raster, brick, idx, wire_only, instance);
+            }
+        };
+    // In VoxelFarField preview, show paired bricks when the cut has no
+    // far-field items. The brick and its orientation belong to the same instance.
+    if let Some((scene, selected)) = instances {
+        for &(index, brick) in &selected.voxel_items {
+            let instance = &scene.instances[index];
+            draw_brick(
+                &scene.meshes[instance.mesh_id].dag,
+                brick,
+                false,
+                Some(instance),
+            );
+        }
+        if selected.voxel_items.is_empty() && state.adaptive_viz == AdaptiveVizMode::VoxelFarField {
+            for &(index, cid) in selected.hw_items.iter().chain(&selected.sw_items) {
+                let instance = &scene.instances[index];
+                let dag = &scene.meshes[instance.mesh_id].dag;
+                if let Some(brick) = dag.clusters[cid].voxel_brick_idx {
+                    draw_brick(dag, brick, true, Some(instance));
+                }
+            }
+        }
+    } else {
+        for &bi in &state.cut.voxel_bricks {
+            draw_brick(state.dag, bi, false, None);
+        }
+        if state.cut.voxel_bricks.is_empty() && state.adaptive_viz == AdaptiveVizMode::VoxelFarField
         {
-            if let Some(bi) = state.dag.clusters[cid].voxel_brick_idx
-                && let Some(brick) = state.dag.voxels.get(bi)
-            {
-                rasterize_voxel_brick(
-                    fb,
-                    &cam,
-                    brick,
-                    bi,
-                    state.adaptive_viz,
-                    state.gi_grid,
-                    sun_dir,
-                    clip,
-                    true,
-                );
+            for &cid in state.cut.hw_clusters.iter().chain(&state.cut.sw_clusters) {
+                if let Some(bi) = state.dag.clusters[cid].voxel_brick_idx {
+                    draw_brick(state.dag, bi, true, None);
+                }
             }
         }
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn rasterize_voxel_brick(
-    fb: &mut StudioFramebuffer,
-    cam: &CamBasis,
-    brick: &VoxelBrickLod,
-    brick_idx: usize,
+// DagInstance stores a column-major translation, yaw and uniform scale.
+fn world_direction(instance: &DagInstance, v: [f32; 3]) -> [f32; 3] {
+    let m = &instance.model_matrix;
+    std::array::from_fn(|i| m[0][i] * v[0] + m[1][i] * v[1] + m[2][i] * v[2])
+}
+
+fn world_point(instance: &DagInstance, v: [f32; 3]) -> [f32; 3] {
+    let p = world_direction(instance, v);
+    std::array::from_fn(|i| p[i] + instance.model_matrix[3][i])
+}
+
+fn world_normal(instance: &DagInstance, v: [f32; 3]) -> [f32; 3] {
+    norm3(world_direction(instance, v), [0., 1., 0.])
+}
+
+fn tinted(instance: &DagInstance, color: [f32; 3]) -> [f32; 3] {
+    std::array::from_fn(|i| color[i] * instance.color_tint[i])
+}
+
+struct VoxelRaster<'a> {
+    cam: &'a CamBasis,
     viz: AdaptiveVizMode,
-    gi_grid: &VoxelGiGrid,
+    gi_grid: &'a VoxelGiGrid,
     sun_dir: [f32; 3],
     clip: ClipRect,
+}
+
+fn rasterize_voxel_brick(
+    fb: &mut StudioFramebuffer,
+    raster: &VoxelRaster<'_>,
+    local: &VoxelBrickLod,
+    brick_idx: usize,
     wire_only: bool,
+    instance: Option<&DagInstance>,
 ) {
-    let r = brick.half_extent
-        * if viz == AdaptiveVizMode::VoxelFarField {
-            0.92
-        } else {
-            0.98
+    let VoxelRaster {
+        cam,
+        viz,
+        gi_grid,
+        sun_dir,
+        clip,
+    } = *raster;
+    let transformed;
+    let brick = if let Some(inst) = instance {
+        transformed = VoxelBrickLod {
+            center: world_point(inst, local.center),
+            mean_normal: world_normal(inst, local.mean_normal),
+            mean_albedo: tinted(inst, local.mean_albedo),
+            half_extent: local.half_extent * inst.uniform_scale,
+            ..local.clone()
         };
-    if r <= 1e-4 {
+        &transformed
+    } else {
+        local
+    };
+    let factor = if viz == AdaptiveVizMode::VoxelFarField {
+        0.92
+    } else {
+        0.98
+    };
+    let world_radius = brick.half_extent * factor;
+    if world_radius <= 1e-4 {
         return;
     }
-    let c = brick.center;
+    let r = local.half_extent * factor;
+    let c = local.center;
     let corners = [
         [c[0] - r, c[1] - r, c[2] - r], // 0: ---
         [c[0] + r, c[1] - r, c[2] - r], // 1: +--
@@ -2383,7 +2512,8 @@ fn rasterize_voxel_brick(
     let mut min_y = f32::INFINITY;
     let mut max_y = f32::NEG_INFINITY;
     for i in 0..8 {
-        proj[i] = cam.project(corners[i]);
+        let point = instance.map_or(corners[i], |inst| world_point(inst, corners[i]));
+        proj[i] = cam.project(point);
         if let Some((sx, sy, _)) = proj[i] {
             min_x = min_x.min(sx);
             max_x = max_x.max(sx);
@@ -2392,6 +2522,7 @@ fn rasterize_voxel_brick(
         }
     }
 
+    let c = brick.center;
     // Sub-2px distant brick fallback: plot depth-tested center pixel so far bricks stay visible.
     if !wire_only
         && min_x.is_finite()
@@ -2427,7 +2558,8 @@ fn rasterize_voxel_brick(
     };
 
     for &(verts, face_n, face_idx) in &FACES {
-        if dot_arr(face_n, to_eye) <= r * 0.5 {
+        let face_n = instance.map_or(face_n, |inst| world_normal(inst, face_n));
+        if dot_arr(face_n, to_eye) <= world_radius * 0.5 {
             continue;
         }
         let (Some(p0), Some(p1), Some(p2), Some(p3)) = (

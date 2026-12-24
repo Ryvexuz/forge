@@ -278,6 +278,9 @@ pub struct DesktopStudioApp {
     pub use_gpu_two_pass: bool,
     pub vis_scene_source: VisBufferSceneSource,
     pub last_gpu_cut_stats: Option<GpuDagCutStats>,
+    /// The current preview's fallback reason. Never replaces a document or save message.
+    pub preview_warning: Option<String>,
+    gpu_startup_failure: Option<String>,
     pub active_instanced_scene: Option<DagScene>,
     pub imported_dag: Option<ClusterDag>,
     imported_focus: Option<([f32; 3], f32)>,
@@ -473,10 +476,17 @@ impl DesktopStudioApp {
 
         let gi_grid = build_terrain_gi_grid(&mutable_grid.dag);
 
-        let shared_gpu_ctx = if use_gpu { gpu::shared_context().ok() } else { None };
-        let mut gpu_vis = shared_gpu_ctx
-            .as_ref()
-            .and_then(|ctx| GpuVisBufferRenderer::with_context(ctx.clone()).ok());
+        let (mut gpu_vis, gpu_startup_failure) = if use_gpu {
+            match gpu::shared_context().and_then(GpuVisBufferRenderer::with_context) {
+                Ok(renderer) => (Some(renderer), None),
+                Err(error) => (
+                    None,
+                    Some(format!("CPU preview. GPU device unavailable: {error:?}")),
+                ),
+            }
+        } else {
+            (None, None)
+        };
         let gpu_backend_label = if let Some(ref mut vis) = gpu_vis {
             vis.upload_scene(&mutable_grid.dag, Some(&gi_grid));
             if vis.is_software_fallback() {
@@ -532,6 +542,8 @@ impl DesktopStudioApp {
             use_gpu_two_pass,
             vis_scene_source: VisBufferSceneSource::Terrain,
             last_gpu_cut_stats: None,
+            preview_warning: None,
+            gpu_startup_failure,
             active_instanced_scene: None,
             imported_dag: None,
             imported_focus: None,
