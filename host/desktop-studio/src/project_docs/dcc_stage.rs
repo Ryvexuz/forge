@@ -112,6 +112,24 @@ pub(super) fn capture_to(
     if let Some(path) = destination {
         state.relativize_sources(path).map_err(|e| e.to_string())?;
     }
+    Ok(Some(encode(&state, scrub_step_sec)?))
+}
+
+/// The stage document with each source path replaced by `target` of it.
+pub(super) fn rewrite_sources(
+    payload: &str,
+    target: impl Fn(&Path) -> Result<String, String>,
+) -> Result<String, String> {
+    let (mut state, scrub_step_sec) = parse_state(payload)?;
+    for path in state.source_paths() {
+        *path = target(Path::new(path))?;
+    }
+    state.validate().map_err(|e| e.to_string())?;
+    encode(&state, scrub_step_sec)
+}
+
+fn encode(state: &DccStageState, scrub_step_sec: f64) -> Result<String, String> {
+    let custom_step = (scrub_step_sec - DEFAULT_SCRUB_STEP_SEC).abs() > f64::EPSILON;
     let mut json = state.to_json_value();
     if custom_step && let JsonValue::Object(ref mut map) = json {
         map.insert(
@@ -127,7 +145,7 @@ pub(super) fn capture_to(
             encoded.len()
         ));
     }
-    Ok(Some(encoded))
+    Ok(encoded)
 }
 
 /// Parses, strictly validates, and reconstructs a [`PreparedDccStage`] without mutating app state.

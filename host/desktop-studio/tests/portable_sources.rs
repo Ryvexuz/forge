@@ -3,8 +3,10 @@
 //! be carried stops the export without leaving a folder.
 mod scratch;
 
+use agent_api::asset_gen::adapters::http::base64_decode;
 use desktop_studio::{
     DesktopStudioApp as App,
+    dcc_stage::UsdBackendKind,
     geo_real_import::{
         GEO_IMPORTED_TERRAIN_DOC_KEY, GeoImportConfig, PrintMapOptions, run_geo_real_pipeline,
     },
@@ -520,4 +522,211 @@ fn a_playlist_is_not_carried_as_footage() {
         &project,
         &["media clip 1", "list.ffconcat", "list of other files"],
     );
+}
+
+// ---------------------------------------------------------------------------
+// DCC stage
+
+fn fixture(path: &str) -> String {
+    let forge = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    forge.join(path).to_str().unwrap().to_owned()
+}
+
+/// The biped rig with its buffer and a texture in files beside it.
+fn write_rig(path: &Path) {
+    let text = fs::read_to_string(fixture(
+        "domains/model/animation-core/tests/fixtures/rigged_biped.gltf",
+    ))
+    .unwrap();
+    let start = text.find("data:").unwrap();
+    let data = &text[start..start + text[start..].find('"').unwrap()];
+    let buffer = base64_decode(data.split_once(";base64,").unwrap().1).unwrap();
+    let folder = path.parent().unwrap();
+    for beside in ["geometry", "textures"] {
+        fs::create_dir_all(folder.join(beside)).unwrap();
+    }
+    fs::write(folder.join("geometry/hero data.bin"), buffer).unwrap();
+    fs::write(folder.join("textures/skin.png"), "skin").unwrap();
+    let text = text.replace(data, "geometry/hero%20data.bin").replacen(
+        '{',
+        r#"{"images":[{"uri":"textures/skin.png"}],"#,
+        1,
+    );
+    fs::write(path, text).unwrap();
+}
+
+/// The Khronos box, naming a texture beside it.
+fn write_character(path: &Path) {
+    let glb = fs::read(fixture(
+        "domains/render/render/tests/fixtures/khronos/Box/Box.glb",
+    ))
+    .unwrap();
+    let length = u32::from_le_bytes(glb[12..16].try_into().unwrap()) as usize;
+    let mut json = String::from_utf8(glb[20..20 + length].to_vec())
+        .unwrap()
+        .replacen('{', r#"{"images":[{"uri":"coat.png"}],"#, 1)
+        .into_bytes();
+    while !json.len().is_multiple_of(4) {
+        json.push(b' ');
+    }
+    let rest = &glb[20 + length..];
+    let mut out = b"glTF".to_vec();
+    for word in [2, (20 + json.len() + rest.len()) as u32, json.len() as u32] {
+        out.extend(word.to_le_bytes());
+    }
+    out.extend(b"JSON");
+    out.extend(json);
+    out.extend(rest);
+    fs::write(path, out).unwrap();
+    fs::write(path.with_file_name("coat.png"), "coat").unwrap();
+}
+
+const STAGE_COPIES: [&str; 6] = [
+    "hero-2/coat.png",
+    "hero-2/hero.glb",
+    "hero/geometry/hero data.bin",
+    "hero/hero.gltf",
+    "hero/textures/skin.png",
+    "quad.usda",
+];
+
+/// A saved project whose stage holds a rig, a character and a USD layer.
+fn stage(root: &Root) -> PathBuf {
+    let rig = root.folder("models/rig").join("hero.gltf");
+    let character = root.folder("models/cast").join("hero.glb");
+    let set = root.folder("sets").join("quad.usda");
+    write_rig(&rig);
+    write_character(&character);
+    fs::copy(
+        fixture("core/scene/tests/fixtures/usd/transforms.usda"),
+        &set,
+    )
+    .unwrap();
+    let mut app = App::new_cpu_preview();
+    app.dcc_stage_inspect_usd(&set, Some(UsdBackendKind::PureRust), Some(12.0))
+        .unwrap();
+    app.dcc_stage_load_rig_gltf(&rig).unwrap();
+    app.dcc_stage_load_open_character(&character).unwrap();
+    let project = root.folder("My Project").join("edit.bsproject");
+    app.save_project_as(&project).unwrap();
+    project
+}
+
+/// Opens the project in `folder` and uses all three sources from the copies.
+#[track_caller]
+fn assert_stage(folder: &Path) {
+    let mut app = open(folder);
+    assert!(!app.project_is_dirty());
+    let session = app.dcc_stage_session().unwrap();
+    for (path, copy) in [
+        (&session.state.rig_asset_path, "hero/hero.gltf"),
+        (&session.state.character_asset_path, "hero-2/hero.glb"),
+        (&session.state.usd_stage_path, "quad.usda"),
+    ] {
+        let path = Path::new(path.as_deref().unwrap());
+        assert_eq!(path, folder.join("sources").join(copy));
+    }
+    let status = session.status_summary();
+    for problem in ["unverified", "missing", "changed", "not loaded", "invalid"] {
+        assert!(!status.contains(problem), "{status}");
+    }
+    session.extract_rig_geometry().unwrap();
+    session.extract_character_geometry().unwrap();
+    assert!(session.extract_usd_geometry().is_some(), "{status}");
+}
+
+#[test]
+fn stage_sources_travel_with_the_files_they_read() {
+    let root = Root::new();
+    let project = stage(&root);
+    let originals = [tree(&root.0.join("models")), tree(&root.0.join("sets"))];
+    let exported = root.export(&project, "Portable copy");
+    assert_eq!(
+        [tree(&root.0.join("models")), tree(&root.0.join("sets"))],
+        originals
+    );
+    assert_eq!(copies(&exported), STAGE_COPIES);
+
+    let moved = root.0.join("moved elsewhere");
+    fs::rename(&exported, &moved).unwrap();
+    for folder in ["My Project", "models", "sets"] {
+        fs::remove_dir_all(root.0.join(folder)).unwrap();
+    }
+    assert_stage(&moved);
+
+    // Saving keeps the copies relative, so the folder can move again.
+    open(&moved).save_project().unwrap();
+    let again = root.0.join("moved again");
+    fs::rename(&moved, &again).unwrap();
+    assert_stage(&again);
+
+    let second = root.export(&again.join("edit.bsproject"), "exported again");
+    fs::remove_dir_all(&again).unwrap();
+    assert_eq!(copies(&second), STAGE_COPIES);
+    assert_stage(&second);
+
+    fs::write(second.join("sources/hero/textures/skin.png"), "other").unwrap();
+    let report = App::new_cpu_preview()
+        .open_project_checked(&second.join("edit.bsproject"))
+        .unwrap();
+    assert_eq!(report.issues.len(), 1, "{report}");
+    root.refused(
+        &second.join("edit.bsproject"),
+        &[
+            "sources/hero/textures/skin.png",
+            "differs from the artifact",
+        ],
+    );
+}
+
+#[test]
+fn a_stage_source_that_cannot_be_carried_stops_the_export() {
+    let root = Root::new();
+    let folder = root.folder("broken");
+    let project = folder.join("edit.bsproject");
+    let stage = |usd: Option<&Path>, rig: Option<&Path>| {
+        let path = |p: &Path| p.to_str().unwrap().to_owned();
+        let mut app = App::new_cpu_preview();
+        let state = &mut app.dcc_stage_session().unwrap().state;
+        state.usd_stage_path = usd.map(path);
+        state.rig_asset_path = rig.map(path);
+        // Each case is a new project under the same name.
+        let _ = fs::remove_file(&project);
+        app.save_project_as(&project).unwrap();
+    };
+
+    let set = folder.join("set.usda");
+    for layered in [
+        "#usda 1.0\n(\n    subLayers = [@./other.usda@]\n)\n",
+        "#usda 1.0\ndef \"a\" (\n    prepend references = @other.usda@\n)\n{\n}\n",
+        "#usda 1.0\ndef \"a\"\n{\n    asset inputs:file = @skin.png@\n}\n",
+    ] {
+        fs::write(&set, layered).unwrap();
+        stage(Some(&set), None);
+        root.refused(&project, &["DCC stage usd", "other layers or textures"]);
+    }
+    fs::write(&set, b"PXR-USDC\0\0").unwrap();
+    root.refused(&project, &["DCC stage usd", "not a text .usda"]);
+    fs::remove_file(&set).unwrap();
+    root.refused(&project, &["DCC stage usd", "set.usda", "missing"]);
+
+    let rig = root.folder("broken/rig").join("hero.gltf");
+    stage(None, Some(&rig));
+    root.refused(&project, &["DCC stage rig", "hero.gltf", "missing"]);
+    write_rig(&rig);
+    let text = fs::read_to_string(&rig).unwrap();
+    fs::copy(
+        rig.with_file_name("geometry/hero data.bin"),
+        folder.join("outside.bin"),
+    )
+    .unwrap();
+    fs::write(
+        &rig,
+        text.replace("geometry/hero%20data.bin", "../outside.bin"),
+    )
+    .unwrap();
+    root.refused(&project, &["DCC stage rig", "not inside its folder"]);
+    fs::write(&rig, text).unwrap();
+    fs::remove_file(rig.with_file_name("textures/skin.png")).unwrap();
+    root.refused(&project, &["DCC stage rig", "missing texture", "skin.png"]);
 }

@@ -7,20 +7,21 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::Metadata;
-use std::io::{self, Read};
-use std::path::{Path, PathBuf};
+use std::io::{self, BufRead, Read};
+use std::path::{Component, Path, PathBuf};
 
 use foundation::sha256::sha256_reader;
 use gis_core::gdal_native::{GdalOpenFlags, GdalRuntime};
 
 use super::copy::{Expected, Output, collect, open_regular, open_root};
+use crate::dcc_stage::Subject;
 use crate::geo_real_import::{
     GEO_IMPORTED_TERRAIN_DOC_KEY, decode_remembered_terrain, encode_remembered_terrain,
 };
 use crate::media_import;
 use crate::project_docs::{
     artifact_index::{self, ArtifactIndex, ArtifactRecord},
-    media_ws,
+    dcc_stage, media_ws,
 };
 use crate::session::StudioSessionData;
 use crate::session::members::Folder;
@@ -115,7 +116,98 @@ fn linked_files(data: &StudioSessionData, folder: &Path) -> Result<Vec<Linked>, 
         file.sidecars = raster_sidecars(&file.path).map_err(|e| file.fail(e))?;
         linked.push(file);
     }
+    if let Some(payload) = data.studio_doc(dcc_stage::DOC_KEY) {
+        let (state, _) =
+            dcc_stage::parse_state(payload).map_err(|e| super::invalid(dcc_stage::DOC_KEY, e))?;
+        for subject in [Subject::Usd, Subject::Rig, Subject::Character] {
+            let Some(path) = subject.path(&state) else {
+                continue;
+            };
+            let mut file = Linked {
+                label: format!("DCC stage {}", subject.label()),
+                path: resolve(folder, path)?,
+                check: |_| Ok(()),
+                sha256: None,
+                sidecars: Vec::new(),
+                own_folder: false,
+            };
+            if subject == Subject::Usd {
+                file.check = single_layer_usda;
+            } else {
+                file.sidecars = stage_sidecars(subject, &file.path).map_err(|e| file.fail(e))?;
+                file.own_folder = !file.sidecars.is_empty();
+            }
+            linked.push(file);
+        }
+    }
     Ok(linked)
+}
+
+/// The files the DCC stage reads along with a rig or character, relative to
+/// its folder.
+fn stage_sidecars(subject: Subject, path: &Path) -> Result<Vec<String>, String> {
+    let (folder, name) = open_parent(path).map_err(|e| describe(&e))?;
+    open_regular(&folder, &name).map_err(|e| describe(&e))?;
+    let base = path.parent().ok_or("missing folder")?;
+    let mut sidecars = Vec::new();
+    for other in subject.files(path).map_err(|e| e.to_string())? {
+        if other == path {
+            continue;
+        }
+        let parts = other.strip_prefix(base).ok().and_then(|inside| {
+            inside
+                .components()
+                .map(|c| match c {
+                    Component::Normal(name) => name.to_str(),
+                    _ => None,
+                })
+                .collect::<Option<Vec<_>>>()
+        });
+        let Some(parts) = parts else {
+            return Err(format!(
+                "it also reads '{}', which is not inside its folder",
+                other.display()
+            ));
+        };
+        sidecars.push(parts.join("/"));
+    }
+    Ok(sidecars)
+}
+
+/// A USD stage composes other layers and reads textures through `@path@`
+/// asset references, and no backend lists all of them. Only a text layer
+/// without any is known to be the whole stage.
+fn single_layer_usda(path: &Path) -> Result<(), String> {
+    let (folder, name) = open_parent(path).map_err(|e| describe(&e))?;
+    let (file, _) = open_regular(&folder, &name).map_err(|e| describe(&e))?;
+    let mut reader = io::BufReader::new(file);
+    let mut line = Vec::new();
+    let mut first = true;
+    loop {
+        line.clear();
+        if reader
+            .read_until(b'\n', &mut line)
+            .map_err(|e| describe(&e))?
+            == 0
+        {
+            break;
+        }
+        if first && !line.starts_with(b"#usda") {
+            break;
+        }
+        first = false;
+        if line.contains(&b'@') || line.windows(17).any(|w| w == b"templateAssetPath") {
+            return Err(
+                "it reads other layers or textures, which the export cannot list. \
+                 Use a self-contained .usda"
+                    .into(),
+            );
+        }
+    }
+    if first {
+        return Err("it is not a text .usda layer, so what it reads cannot be listed".into());
+    }
+    Ok(())
 }
 
 /// The files GDAL reads along with a raster, all of which must sit beside it.
@@ -165,7 +257,7 @@ fn repoint(
             .ok_or_else(|| format!("no portable copy of {}", path.display()))
     };
     if let Some(payload) = data.studio_doc(media_ws::DOC_KEY) {
-        let text = media_ws::rewrite_footage(payload, target)
+        let text = media_ws::rewrite_footage(payload, &target)
             .map_err(|e| super::invalid(media_ws::DOC_KEY, e))?;
         data.studio_docs.insert(media_ws::DOC_KEY.to_owned(), text);
     }
@@ -176,6 +268,11 @@ fn repoint(
         let text = encode_remembered_terrain(&terrain).map_err(invalid)?;
         data.studio_docs
             .insert(GEO_IMPORTED_TERRAIN_DOC_KEY.to_owned(), text);
+    }
+    if let Some(payload) = data.studio_doc(dcc_stage::DOC_KEY) {
+        let text = dcc_stage::rewrite_sources(payload, target)
+            .map_err(|e| super::invalid(dcc_stage::DOC_KEY, e))?;
+        data.studio_docs.insert(dcc_stage::DOC_KEY.to_owned(), text);
     }
     Ok(())
 }
@@ -322,6 +419,14 @@ fn unchanged(before: &Metadata, now: &Metadata) -> bool {
         && before.modified().ok() == now.modified().ok()
 }
 
+/// Size, SHA-256 and extension. Readers choose a format by the extension.
+type ContentKey = (u64, String, String);
+
+fn content_key(bytes: u64, sha256: &str, name: &str) -> ContentKey {
+    let extension = folded(split_extension(name).1);
+    (bytes, sha256.to_owned(), extension)
+}
+
 struct Source {
     folder: Folder,
     name: String,
@@ -371,8 +476,8 @@ struct Carried<'a> {
     sources: String,
     /// Linked path to copy, relative to the exported project.
     placed: BTreeMap<PathBuf, String>,
-    /// Size and SHA-256 to copy, so equal content is stored once.
-    content: BTreeMap<(u64, String), String>,
+    /// Content to copy, so equal content is stored once.
+    content: BTreeMap<ContentKey, String>,
     seen: Vec<(PathBuf, Metadata)>,
 }
 
@@ -395,8 +500,9 @@ impl<'a> Carried<'a> {
                 sources = format!("{FOLDER}-files");
             }
             if record.uri().starts_with(URI_PREFIX) {
+                let name = path.rsplit('/').next().unwrap_or(path);
                 content.insert(
-                    (record.bytes(), record.sha256().to_owned()),
+                    content_key(record.bytes(), record.sha256(), name),
                     path.to_owned(),
                 );
             }
@@ -454,7 +560,8 @@ impl<'a> Carried<'a> {
         for name in &file.sidecars {
             let path = file.path.with_file_name(name);
             let source = fingerprint(&path).map_err(|e| format!("{name}: {}", describe(&e)))?;
-            let name = portable_name(name)?;
+            name.split('/')
+                .try_for_each(|part| portable_name(part).map(drop))?;
             let target = match copy.rsplit_once('/') {
                 Some((dir, _)) => format!("{dir}/{name}"),
                 None => name.to_owned(),
@@ -475,7 +582,7 @@ impl<'a> Carried<'a> {
     /// Copies a linked file into `sources`, sharing an equal file's copy.
     fn carry(&mut self, file: &Linked, source: &Source) -> Result<String, String> {
         let alone = !file.own_folder && file.sidecars.is_empty();
-        let key = (source.bytes, source.sha256.clone());
+        let key = content_key(source.bytes, &source.sha256, &source.name);
         if alone && let Some(copy) = self.content.get(&key) {
             return Ok(copy.clone());
         }
@@ -585,6 +692,20 @@ mod tests {
                 long.ends_with(".mkv"),
                 "kept {safe:?}"
             );
+        }
+    }
+
+    #[test]
+    fn a_linking_document_that_cannot_be_read_stops_the_export() {
+        for key in [
+            media_ws::DOC_KEY,
+            GEO_IMPORTED_TERRAIN_DOC_KEY,
+            dcc_stage::DOC_KEY,
+        ] {
+            let mut data = StudioSessionData::from_text("BSSESSION 1\n").unwrap();
+            data.set_studio_doc(key, "corrupted".into()).unwrap();
+            let error = linked_files(&data, Path::new("/")).map(drop).unwrap_err();
+            assert!(error.contains(&format!("'{key}' invalid")), "{error}");
         }
     }
 

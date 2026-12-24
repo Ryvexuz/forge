@@ -15,7 +15,7 @@ mod copy;
 pub(crate) mod sources;
 pub(crate) use sources::export;
 
-use super::{artifact_index, dcc_stage};
+use super::artifact_index;
 use crate::material_graph::MATH_GRAPH_DOC;
 use crate::session::StudioSessionData;
 
@@ -28,22 +28,6 @@ fn invalid(key: &str, error: String) -> String {
 /// it.
 pub(crate) fn validate(data: &StudioSessionData) -> Result<(), String> {
     let mut problems = Vec::new();
-
-    if let Some(payload) = data.studio_doc(dcc_stage::DOC_KEY) {
-        let (state, _) =
-            dcc_stage::parse_state(payload).map_err(|e| invalid(dcc_stage::DOC_KEY, e))?;
-        for (label, path) in [
-            ("USD stage", state.usd_stage_path),
-            ("rig", state.rig_asset_path),
-            ("character", state.character_asset_path),
-        ] {
-            if let Some(path) = path {
-                problems.push(format!(
-                    "DCC stage {label} is the file '{path}': clear it from the DCC stage"
-                ));
-            }
-        }
-    }
 
     if let Some(payload) = data.studio_doc(artifact_index::DOC_KEY) {
         artifact_index::prepare(payload).map_err(|e| invalid(artifact_index::DOC_KEY, e))?;
@@ -87,7 +71,6 @@ fn linked_groups(graph: &str) -> BTreeSet<&str> {
 mod tests {
     use super::*;
     use crate::DesktopStudioApp;
-    use crate::dcc_stage::DccStageState;
     use crate::project_docs::media_ws;
 
     fn empty() -> StudioSessionData {
@@ -130,29 +113,6 @@ mod tests {
     }
 
     #[test]
-    fn dcc_sources_are_refused_but_a_recorded_output_is_not() {
-        let mut state = DccStageState {
-            last_lookdev_output_png: Some("lookdev.png".into()),
-            ..Default::default()
-        };
-        let encode = |state: &DccStageState| {
-            with_doc(
-                dcc_stage::DOC_KEY,
-                state.to_json_string().expect("encode stage"),
-            )
-        };
-        assert_eq!(validate(&encode(&state)), Ok(()));
-        state.usd_stage_path = Some("set.usda".into());
-        state.rig_asset_path = Some("hero_rig.gltf".into());
-        state.character_asset_path = Some("hero.glb".into());
-        let message = refusal(&encode(&state));
-        assert_names(
-            &message,
-            &["USD stage", "set.usda", "hero_rig.gltf", "hero.glb"],
-        );
-    }
-
-    #[test]
     fn only_indexed_files_may_live_outside_the_document() {
         let record = format!(
             r#"{{"bytes":1,"path":"out/a.bin","sha256":"{}","uri":"out://a"}}"#,
@@ -191,9 +151,8 @@ mod tests {
 
     #[test]
     fn a_document_that_cannot_be_checked_is_refused() {
-        for key in [dcc_stage::DOC_KEY, artifact_index::DOC_KEY] {
-            let message = refusal(&with_doc(key, "corrupted".into()));
-            assert_names(&message, &[&format!("'{key}' invalid")]);
-        }
+        let key = artifact_index::DOC_KEY;
+        let message = refusal(&with_doc(key, "corrupted".into()));
+        assert_names(&message, &[&format!("'{key}' invalid")]);
     }
 }

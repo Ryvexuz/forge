@@ -2642,7 +2642,7 @@ impl DccStageState {
         Self::from_json_value(&val)
     }
 
-    fn source_paths(&mut self) -> impl Iterator<Item = &mut String> {
+    pub(crate) fn source_paths(&mut self) -> impl Iterator<Item = &mut String> {
         [
             &mut self.usd_stage_path,
             &mut self.rig_asset_path,
@@ -2660,12 +2660,17 @@ impl DccStageState {
         if let Some(folder) = destination.parent() {
             for path in self.source_paths() {
                 if let Ok(local) = Path::new(path).strip_prefix(folder)
-                    && !local.as_os_str().is_empty()
-                    && local
+                    && let Some(parts) = local
                         .components()
-                        .all(|c| matches!(c, Component::Normal(_)))
+                        .map(|c| match c {
+                            Component::Normal(name) => name.to_str(),
+                            _ => None,
+                        })
+                        .collect::<Option<Vec<_>>>()
+                    && !parts.is_empty()
                 {
-                    *path = local.to_string_lossy().into_owned();
+                    // `/` is read on Windows and Linux alike.
+                    *path = parts.join("/");
                 }
             }
         }
@@ -2708,14 +2713,14 @@ impl DccStageState {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
-enum Subject {
+pub(crate) enum Subject {
     Usd,
     Rig,
     Character,
 }
 
 impl Subject {
-    fn label(self) -> &'static str {
+    pub(crate) fn label(self) -> &'static str {
         match self {
             Self::Usd => "usd",
             Self::Rig => "rig",
@@ -2723,7 +2728,7 @@ impl Subject {
         }
     }
 
-    fn path(self, state: &DccStageState) -> Option<&Path> {
+    pub(crate) fn path(self, state: &DccStageState) -> Option<&Path> {
         match self {
             Self::Usd => &state.usd_stage_path,
             Self::Rig => &state.rig_asset_path,
@@ -2732,6 +2737,32 @@ impl Subject {
         .as_deref()
         .map(Path::new)
     }
+
+    /// Every file the rig or character loader reads for the source at `path`,
+    /// the source first. A USD stage composes files it does not list.
+    pub(crate) fn files(self, path: &Path) -> Result<Vec<PathBuf>, DccStageError> {
+        let context = SourceContext::default();
+        let references = match self {
+            Self::Usd => {
+                return Err(DccStageError::Usd(
+                    "a USD stage does not list the files it reads".into(),
+                ));
+            }
+            Self::Rig if is_gltf(path) => read_gltf_source(path, context)?.0,
+            Self::Rig => {
+                StageReferences::load(self, path, context, |_| load_rig_project_file(path))?.0
+            }
+            Self::Character => read_character_source(path, context)?.0,
+        };
+        references.require()?;
+        Ok(references.files.into_iter().map(|file| file.path).collect())
+    }
+}
+
+/// A `.gltf` rig is read as glTF, any other rig file as a saved rig project.
+fn is_gltf(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("gltf"))
 }
 
 #[derive(Clone, Copy, Default)]
@@ -3464,10 +3495,7 @@ impl DccStageSession {
             }
         }
         if let Some(path) = Subject::Rig.path(&session.state) {
-            let references = if path
-                .extension()
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("gltf"))
-            {
+            let references = if is_gltf(path) {
                 let (mut references, asset) = read_gltf_source(path, context)?;
                 let clip = &session.state.active_clip_name;
                 if asset.as_ref().is_some_and(|asset| {
