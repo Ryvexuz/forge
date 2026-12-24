@@ -261,6 +261,89 @@ fn export_preserves_every_stem_when_names_collide_with_generated_suffixes() {
 }
 
 #[test]
+fn bounce_targets_protect_the_current_project_before_any_member_is_written() {
+    use desktop_studio::path_requests::AuthoringPathKind;
+
+    let dir = TempDir::new("song and session");
+    let path = dir.0.join("song.daw");
+    let mut app = App::new_cpu_preview();
+    app.select_studio(StudioId::Audio);
+    let ws = app.open_daw_workspace().unwrap();
+    ws.load_daw_bytes(&song(1).save_daw_bytes().unwrap())
+        .unwrap();
+    app.save_project_as(&path).unwrap();
+    let original = fs::read(&path).unwrap();
+    let check = |error: String| {
+        assert!(
+            error.contains("project") && error.contains("song.daw"),
+            "{error}"
+        );
+        assert_eq!(fs::read(&path).unwrap(), original);
+        assert!(!dir.0.join("master.wav").exists());
+        assert!(!dir.0.join("stem-Low.wav").exists());
+    };
+    check(app.start_daw_export(&dir.0).unwrap_err());
+    check(
+        app.run_script_text(&format!("daw_export '{}'", dir.0.display()))
+            .unwrap_err(),
+    );
+    check(
+        app.run_script_text(&format!("daw_save '{}'", path.display()))
+            .unwrap_err(),
+    );
+    app.open_path_request(AuthoringPathKind::SaveDawSong, path.display().to_string());
+    app.submit_path_request().unwrap();
+    check(app.confirm_path_overwrite().unwrap_err());
+    app.save_project_as(&dir.0.join("elsewhere.bssession"))
+        .unwrap();
+    app.run_script_text(&format!("daw_export '{}'", dir.0.display()))
+        .unwrap();
+    assert_eq!(
+        fs::read(&path).unwrap(),
+        app.daw_workspace().unwrap().save_daw_bytes().unwrap()
+    );
+}
+
+#[test]
+fn bounce_targets_include_the_bound_master_and_sanitized_stem_only() {
+    use desktop_studio::path_requests::AuthoringPathKind;
+
+    let dir = TempDir::new("bound bounce inputs");
+    let pcm =
+        include_bytes!("../../../platform/mediaio/tests/fixtures/wav/golden_s16_stereo_48k.wav");
+    let mut app = App::new_cpu_preview();
+    app.select_studio(StudioId::Audio);
+    let ws = app.open_daw_workspace().unwrap();
+    ws.record_audio_take("A B", Time(0), &decode_pcm16_wav(pcm).unwrap().1)
+        .unwrap();
+    for name in ["stem-A_B.wav", "master.wav"] {
+        let path = dir.0.join(name);
+        fs::write(&path, pcm).unwrap();
+        app.bind_media_clip(3, &path).unwrap();
+        let check = |error: String| {
+            assert!(error.contains("bound") && error.contains(name), "{error}");
+            assert!(fs::read(&path).unwrap() == pcm);
+            assert!(!dir.0.join("song.daw").exists());
+        };
+        check(
+            app.run_script_text(&format!("daw_export '{}'", dir.0.display()))
+                .unwrap_err(),
+        );
+        check(app.start_daw_export(&dir.0).unwrap_err());
+        app.open_path_request(AuthoringPathKind::ExportDawWav, path.display().to_string());
+        app.submit_path_request().unwrap();
+        check(app.confirm_path_overwrite().unwrap_err());
+    }
+    let other = dir.0.join("unrelated.wav");
+    fs::write(&other, pcm).unwrap();
+    app.bind_media_clip(3, &other).unwrap();
+    app.run_script_text(&format!("daw_export '{}'", dir.0.display()))
+        .unwrap();
+    assert!(fs::read(other).unwrap() == pcm);
+    assert!(dir.0.join("song.daw").is_file());
+}
+
+#[test]
 fn exported_wavs_match_the_bounce() {
     let dir = TempDir::new("daw-io-export");
     let mut ws = song(1);
