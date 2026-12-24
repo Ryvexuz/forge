@@ -631,6 +631,55 @@ fn panel_pixel(app: &mut App) -> u32 {
     pixel(app, 12, -15)
 }
 
+fn check_light(app: &App, expected: &[[f32; 3]]) {
+    let found = &app.gi_grid.irradiance;
+    assert_eq!(found.len(), expected.len());
+    for (i, (value, reference)) in found.iter().zip(expected).enumerate() {
+        assert_eq!(value, reference, "irradiance at cell {i}");
+    }
+}
+
+#[test]
+fn cpu_sun_uses_the_same_environment_before_import_after_import_and_on_reload() {
+    let project = Project::new();
+    let path = project.file("panel.glb");
+    fs::write(&path, panel(PALETTE)).unwrap();
+    let mut reference = cpu();
+    let morning = reference.gi_grid.irradiance.clone();
+    reference.cycle_sun_angle();
+    let noon = reference.gi_grid.irradiance.clone();
+    assert!(morning != noon);
+    reference.load_glb_from_path(&path).unwrap();
+    check_light(&reference, &noon);
+    let red = panel_pixel(&mut reference);
+    drop(reference);
+
+    let mut app = cpu();
+    app.load_glb_from_path(&path).unwrap();
+    check_light(&app, &morning);
+    let earlier = panel_pixel(&mut app);
+    assert_ne!(red, earlier);
+    app.cycle_sun_angle();
+    check_light(&app, &noon);
+    assert_eq!(panel_pixel(&mut app), red);
+    app.save_project_as(&project.session()).unwrap();
+    drop(app);
+    fs::remove_file(path).unwrap();
+
+    let mut cold = cpu();
+    cold.open_project(&project.session()).unwrap();
+    check_panel(&cold);
+    assert_eq!(cold.sun_angle_idx, 1);
+    check_light(&cold, &noon);
+    assert_eq!(panel_pixel(&mut cold), red);
+    for _ in 0..3 {
+        cold.cycle_sun_angle();
+    }
+    assert_eq!(cold.sun_angle_idx, 0);
+    check_light(&cold, &morning);
+    assert_eq!(panel_pixel(&mut cold), earlier);
+}
+
 #[test]
 fn cpu_primary_stays_local_and_editable_source_bytes_survive_a_cold_open_and_failed_replacement() {
     let project = Project::new();
@@ -681,10 +730,7 @@ fn cpu_primary_stays_local_and_editable_source_bytes_survive_a_cold_open_and_fai
     assert_eq!(cold.dag().clusters[0].normals_oct, cluster.normals_oct);
     assert_eq!(cold.last_cut.hw_clusters, cut.hw_clusters);
     assert_eq!(cold.last_cut.sw_clusters, cut.sw_clusters);
-    assert_eq!(cold.gi_grid.irradiance.len(), light.len());
-    for (i, pair) in cold.gi_grid.irradiance.iter().zip(light).enumerate() {
-        assert_eq!(*pair.0, pair.1, "irradiance at cell {i}");
-    }
+    check_light(&cold, &light);
     assert_eq!(reopened, red, "first cold frame after reload");
     assert_eq!(panel_pixel(&mut cold), red);
     let big = project.file("oversized.glb");
