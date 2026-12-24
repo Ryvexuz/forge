@@ -81,6 +81,13 @@ fn pointer_down(rect: UiRect) -> HostEvent {
 #[track_caller]
 fn assert_contained(app: &mut App, ev: HostEvent, prefix: &str) {
     let before = drafts(app);
+    assert_reported(app, ev, prefix);
+    assert_eq!(drafts(app), before);
+    app.step_and_render().unwrap();
+}
+
+#[track_caller]
+fn assert_reported(app: &mut App, ev: HostEvent, prefix: &str) {
     let error = app
         .handle_event(ev)
         .expect_err("the event must really fail");
@@ -89,8 +96,6 @@ fn assert_contained(app: &mut App, ev: HostEvent, prefix: &str) {
     assert!(keep_running, "{ev:?} closed the window");
     assert!(painted.is_none());
     assert_eq!(app.mode_status, format!("{prefix}: {error}"));
-    assert_eq!(drafts(app), before);
-    app.step_and_render().unwrap();
 }
 
 /// Rerun one test in a child process whose working folder is a Forge
@@ -153,10 +158,25 @@ fn a_missing_dem_path_fails_for_callers_and_keeps_drafts() {
 fn a_failed_preset_is_status_text() {
     let mut app = app_with_drafts();
     app.select_studio(StudioId::Cad);
-    // No solid of this size can take a one metre fillet.
+    // Recovery validates the whole project, so capture the drafts before
+    // injecting a radius that cannot be saved or used to build a solid.
+    let before = drafts(&mut app);
+    let original = app.workspace.interactive.cad.fillet_r_m;
+    let mut recovery = Recovery::new(&folder("bad-preset").join("scene.bssession"));
+    recovery.checkpoint(&app).unwrap();
+    let copy = recovery.path().unwrap().to_owned();
+    let bytes = fs::read(&copy).unwrap();
     app.workspace.interactive.cad.fillet_r_m = 1.0;
-    assert_contained(&mut app, HostEvent::RunPreset, "Preset failed");
+    assert_reported(&mut app, HostEvent::RunPreset, "Preset failed");
     assert_eq!(app.workspace.interactive.cad.fillet_r_m, 1.0);
+    let error = recovery.checkpoint(&app).unwrap_err();
+    assert!(error.contains("CAD fillet_r_m"), "{error}");
+    assert_eq!(recovery.path(), Some(copy.as_path()));
+    assert_eq!(fs::read(&copy).unwrap(), bytes);
+    app.step_and_render().unwrap();
+    assert_eq!(app.workspace.interactive.cad.fillet_r_m, 1.0);
+    app.workspace.interactive.cad.fillet_r_m = original;
+    assert_eq!(drafts(&mut app), before);
 }
 
 #[test]
