@@ -768,6 +768,13 @@ impl StagedOutput {
         Ok(())
     }
 
+    pub(crate) fn target_paths(&self) -> Vec<PathBuf> {
+        self.files
+            .iter()
+            .map(|f| self.destination.root.join(f.record.path()))
+            .collect()
+    }
+
     /// A matching stem or identical new output does not establish ownership.
     /// An absent target can be rebuilt. A present one must match the open
     /// project's current index, including the bytes actually on disk.

@@ -1239,19 +1239,6 @@ impl DesktopStudioApp {
         }
     }
 
-    /// Import success may replace an ordinary Save or F6 confirmation. A
-    /// model, mesh or dependency warning appended to it takes priority.
-    fn showing_plain_project_save(&self) -> bool {
-        let Some(notice) = self.mode_status.strip_prefix("Saved project ") else {
-            return false;
-        };
-        let Some(path) = self.project_path() else {
-            return false;
-        };
-        let label = crate::path_requests::display_file_label(&path);
-        notice == label || notice.strip_suffix(" (F6)") == Some(label.as_str())
-    }
-
     fn finish_mesh_import(&mut self, job_id: u64) {
         let import = &mut self.background_actions.import;
         // A newer import may have replaced this one.
