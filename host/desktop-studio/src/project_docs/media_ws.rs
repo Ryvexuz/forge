@@ -141,9 +141,7 @@ pub(super) fn capture_to(
     }
     let text = encode_app(app, false)?;
     // A folder that does not exist yet holds no copies.
-    let Some(folder) = destination
-        .and_then(std::path::Path::parent)
-        .and_then(|folder| folder.canonicalize().ok())
+    let Some(folder) = destination.and_then(crate::project_docs::portable::sources::project_folder)
     else {
         return Ok(Some(text));
     };

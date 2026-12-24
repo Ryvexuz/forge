@@ -16,7 +16,6 @@ pub(crate) mod sources;
 pub(crate) use sources::export;
 
 use super::{artifact_index, dcc_stage};
-use crate::geo_real_import::{GEO_IMPORTED_TERRAIN_DOC_KEY, decode_remembered_terrain};
 use crate::material_graph::MATH_GRAPH_DOC;
 use crate::session::StudioSessionData;
 
@@ -48,15 +47,6 @@ pub(crate) fn validate(data: &StudioSessionData) -> Result<(), String> {
 
     if let Some(payload) = data.studio_doc(artifact_index::DOC_KEY) {
         artifact_index::prepare(payload).map_err(|e| invalid(artifact_index::DOC_KEY, e))?;
-    }
-
-    if let Some(payload) = data.studio_doc(GEO_IMPORTED_TERRAIN_DOC_KEY) {
-        let terrain = decode_remembered_terrain(payload)
-            .map_err(|e| invalid(GEO_IMPORTED_TERRAIN_DOC_KEY, e))?;
-        problems.push(format!(
-            "imported terrain reads the DEM file '{}': remove the imported terrain",
-            terrain.dem_path.display()
-        ));
     }
 
     let material_graph = data
@@ -98,7 +88,6 @@ mod tests {
     use super::*;
     use crate::DesktopStudioApp;
     use crate::dcc_stage::DccStageState;
-    use crate::geo_real_import::{RememberedGeoTerrain, encode_remembered_terrain};
     use crate::project_docs::media_ws;
 
     fn empty() -> StudioSessionData {
@@ -184,22 +173,6 @@ mod tests {
     }
 
     #[test]
-    fn imported_terrain_is_refused() {
-        let payload = encode_remembered_terrain(&RememberedGeoTerrain {
-            name: "ridge".into(),
-            dem_path: "ridge.tif".into(),
-            target_crs: None,
-            crs: "EPSG:32610".into(),
-            dims: (4, 4),
-            adapter_error: None,
-            source: None,
-        })
-        .expect("encode terrain");
-        let message = refusal(&with_doc(GEO_IMPORTED_TERRAIN_DOC_KEY, payload));
-        assert_names(&message, &["DEM file", "ridge.tif"]);
-    }
-
-    #[test]
     fn linked_material_groups_are_refused_everywhere_at_once() {
         let graph = "schema=1\nkind=graph\nnodes\n0,asset/rust.bsg,0,0\nedges\n";
         let mut data = with_doc(MATH_GRAPH_DOC, graph.replace("rust", "sum"));
@@ -218,11 +191,7 @@ mod tests {
 
     #[test]
     fn a_document_that_cannot_be_checked_is_refused() {
-        for key in [
-            dcc_stage::DOC_KEY,
-            artifact_index::DOC_KEY,
-            GEO_IMPORTED_TERRAIN_DOC_KEY,
-        ] {
+        for key in [dcc_stage::DOC_KEY, artifact_index::DOC_KEY] {
             let message = refusal(&with_doc(key, "corrupted".into()));
             assert_names(&message, &[&format!("'{key}' invalid")]);
         }

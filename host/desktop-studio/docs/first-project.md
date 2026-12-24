@@ -96,7 +96,9 @@ Export reads the saved revision. It copies every file recorded in the
 project's artifact index to the same relative path, and copies the files the
 project links to into `sources`:
 
-- footage bound to Media clips.
+- footage bound to Media clips;
+- the DEM of imported terrain, with the files GDAL reads beside it, such as a
+  `.tfw` world file or `.aux.xml`, in a folder of its own.
 
 The exported project points at those copies by relative path, so you can move
 the folder again, save it, or export it again. Your original project and files
@@ -108,15 +110,15 @@ opening the project tells you if a copy was damaged or replaced.
 Export stops and names the file if a recorded or linked file is missing,
 unreadable, a link or inside a linked folder, or changes while it is copied. A
 playlist or other list of media files is refused: bind the clip to the media
-file itself. A failed export never creates the destination folder, so you can
+file itself. A virtual raster (`.vrt`), a DEM changed since it was imported, or
+a companion file name that Windows cannot hold is refused too. A failed export never creates the destination folder, so you can
 fix the problem and run the same command again. Export leaves the active
 project, recovery copies, unreferenced assets and unrelated neighboring files
-behind. If it reports a DCC stage file, imported terrain or a linked library
-group, keep the originals and their dependencies together, because it does not
+behind. If it reports a DCC stage file or a linked library group, keep the originals and their dependencies together, because it does not
 copy those.
 
-A Studio build from before this change cannot find the copied footage when it
-opens an exported project. Use the same or a newer build on the other machine.
+A Studio build from before this change cannot find the copied footage or DEM
+when it opens an exported project. Use the same or a newer build on the other machine.
 
 Export preserves unknown documents as opaque data and cannot inspect
 links inside them. Source editor buffers keep their text, and saving those

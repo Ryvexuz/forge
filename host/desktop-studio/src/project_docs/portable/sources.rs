@@ -7,18 +7,23 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::Metadata;
-use std::io;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
 use foundation::sha256::sha256_reader;
+use gis_core::gdal_native::{GdalOpenFlags, GdalRuntime};
 
 use super::copy::{Expected, Output, collect, open_regular, open_root};
+use crate::geo_real_import::{
+    GEO_IMPORTED_TERRAIN_DOC_KEY, decode_remembered_terrain, encode_remembered_terrain,
+};
 use crate::media_import;
 use crate::project_docs::{
     artifact_index::{self, ArtifactIndex, ArtifactRecord},
     media_ws,
 };
 use crate::session::StudioSessionData;
+use crate::session::members::Folder;
 use crate::session::storage::same_object;
 
 const FOLDER: &str = "sources";
@@ -28,6 +33,15 @@ const URI_PREFIX: &str = "source://";
 const MAX_NAME_BYTES: usize = 96;
 /// Longest extension kept when a long name is cut.
 const MAX_EXTENSION_BYTES: usize = 16;
+
+/// The resolved folder of the project file `path`, if it exists.
+pub(crate) fn project_folder(path: &Path) -> Option<PathBuf> {
+    std::path::absolute(path)
+        .ok()?
+        .parent()?
+        .canonicalize()
+        .ok()
+}
 
 /// How a project in `folder` stores `path` if it is one of the copies beside
 /// it. Every other path keeps the form it already has.
@@ -46,6 +60,13 @@ struct Linked {
     path: PathBuf,
     /// Refuses a file whose dependencies the export would not carry.
     check: fn(&Path) -> Result<(), String>,
+    /// Hash the document recorded for the file, if it records one.
+    sha256: Option<String>,
+    /// Names of the files beside it that are read with it.
+    sidecars: Vec<String>,
+    /// Give the copy a folder of its own, so its reader finds only its own
+    /// companions there.
+    own_folder: bool,
 }
 
 impl Linked {
@@ -74,10 +95,60 @@ fn linked_files(data: &StudioSessionData, folder: &Path) -> Result<Vec<Linked>, 
                 label: format!("media clip {clip} footage"),
                 path: resolve(folder, &path)?,
                 check: media_import::check_self_contained,
+                sha256: None,
+                sidecars: Vec::new(),
+                own_folder: false,
             });
         }
     }
+    if let Some(payload) = data.studio_doc(GEO_IMPORTED_TERRAIN_DOC_KEY) {
+        let terrain = decode_remembered_terrain(payload)
+            .map_err(|e| super::invalid(GEO_IMPORTED_TERRAIN_DOC_KEY, e))?;
+        let mut file = Linked {
+            label: "imported terrain DEM".into(),
+            path: resolve(folder, &terrain.dem_path)?,
+            check: |_| Ok(()),
+            sha256: terrain.source.map(|source| source.sha256),
+            sidecars: Vec::new(),
+            own_folder: true,
+        };
+        file.sidecars = raster_sidecars(&file.path).map_err(|e| file.fail(e))?;
+        linked.push(file);
+    }
     Ok(linked)
+}
+
+/// The files GDAL reads along with a raster, all of which must sit beside it.
+fn raster_sidecars(path: &Path) -> Result<Vec<String>, String> {
+    let (folder, name) = open_parent(path).map_err(|e| describe(&e))?;
+    let (file, _) = open_regular(&folder, &name).map_err(|e| describe(&e))?;
+    let mut head = Vec::new();
+    file.take(512)
+        .read_to_end(&mut head)
+        .map_err(|e| describe(&e))?;
+    // A virtual raster names files whose own companions GDAL does not list.
+    if head.windows(11).any(|w| w == b"<VRTDataset") {
+        return Err("a virtual raster reads other files. Import the raster it names".into());
+    }
+    let dataset = GdalRuntime::global()
+        .and_then(|gdal| gdal.open(path, GdalOpenFlags::RASTER_READONLY))
+        .map_err(|e| e.to_string())?;
+    let mut sidecars = Vec::new();
+    for other in dataset.file_list().map_err(|e| e.to_string())? {
+        if other == path {
+            continue;
+        }
+        match other.file_name().and_then(|name| name.to_str()) {
+            Some(name) if other.parent() == path.parent() => sidecars.push(name.to_owned()),
+            _ => {
+                return Err(format!(
+                    "it also reads '{}', which is not beside it",
+                    other.display()
+                ));
+            }
+        }
+    }
+    Ok(sidecars)
 }
 
 /// Points the documents at the copies, by the path each one was found at.
@@ -97,6 +168,14 @@ fn repoint(
         let text = media_ws::rewrite_footage(payload, target)
             .map_err(|e| super::invalid(media_ws::DOC_KEY, e))?;
         data.studio_docs.insert(media_ws::DOC_KEY.to_owned(), text);
+    }
+    if let Some(payload) = data.studio_doc(GEO_IMPORTED_TERRAIN_DOC_KEY) {
+        let invalid = |e| super::invalid(GEO_IMPORTED_TERRAIN_DOC_KEY, e);
+        let mut terrain = decode_remembered_terrain(payload).map_err(invalid)?;
+        terrain.dem_path = target(&terrain.dem_path)?.into();
+        let text = encode_remembered_terrain(&terrain).map_err(invalid)?;
+        data.studio_docs
+            .insert(GEO_IMPORTED_TERRAIN_DOC_KEY.to_owned(), text);
     }
     Ok(())
 }
@@ -142,7 +221,11 @@ fn without_unused_sources(
 ) -> Result<ArtifactIndex, String> {
     let used: BTreeSet<String> = linked
         .iter()
-        .filter_map(|file| stored_form(&index, folder, &file.path))
+        .flat_map(|file| {
+            let beside = file.sidecars.iter().map(|n| file.path.with_file_name(n));
+            beside.chain([file.path.clone()])
+        })
+        .filter_map(|path| stored_form(&index, folder, &path))
         .collect();
     let unused: Vec<String> = index
         .records()
@@ -206,6 +289,17 @@ fn safe_name(name: &str) -> String {
     }
 }
 
+/// `name` itself, for a copy that other files find by name.
+fn portable_name(name: &str) -> Result<&str, String> {
+    if safe_name(name) == name {
+        Ok(name)
+    } else {
+        Err(format!(
+            "'{name}' is too long or not a name Windows can hold. Rename it"
+        ))
+    }
+}
+
 /// `("shot", ".mkv")`. A leading dot starts a name, not an extension.
 fn split_extension(name: &str) -> (&str, &str) {
     match name.rfind('.') {
@@ -229,15 +323,15 @@ fn unchanged(before: &Metadata, now: &Metadata) -> bool {
 }
 
 struct Source {
-    folder: crate::session::members::Folder,
+    folder: Folder,
     name: String,
     bytes: u64,
     sha256: String,
     seen: Metadata,
 }
 
-/// Hashes a linked file, streaming it.
-fn fingerprint(path: &Path) -> io::Result<Source> {
+/// Holds the folder of a linked file and returns its name there.
+fn open_parent(path: &Path) -> io::Result<(Folder, String)> {
     let parent = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
     let name = path
         .file_name()
@@ -245,7 +339,12 @@ fn fingerprint(path: &Path) -> io::Result<Source> {
         .to_str()
         .ok_or_else(|| io::Error::other("file name is not valid UTF-8"))?
         .to_owned();
-    let folder = open_root(parent)?;
+    Ok((open_root(parent)?, name))
+}
+
+/// Hashes a linked file, streaming it.
+fn fingerprint(path: &Path) -> io::Result<Source> {
+    let (folder, name) = open_parent(path)?;
     let (mut file, seen) = open_regular(&folder, &name)?;
     let (bytes, sha256) = sha256_reader(&mut file)?;
     if bytes != seen.len() || !unchanged(&seen, &file.metadata()?) {
@@ -340,25 +439,63 @@ impl<'a> Carried<'a> {
         // Missing, linked and unreadable files are reported before their
         // content is looked at.
         let source = fingerprint(&file.path).map_err(|e| describe(&e))?;
-        (file.check)(&file.path)?;
-        if let Some(copy) = self.recorded(&file.path) {
-            self.seen.push((file.path.clone(), source.seen));
-            self.placed.insert(file.path.clone(), copy);
-            return Ok(());
+        if file
+            .sha256
+            .as_ref()
+            .is_some_and(|sha| *sha != source.sha256)
+        {
+            return Err("it changed since it was imported. Import it again".into());
         }
-        let key = (source.bytes, source.sha256.clone());
-        let copy = match self.content.get(&key) {
-            Some(copy) => copy.clone(),
-            None => {
-                let target = self.free(&self.sources, &safe_name(&source.name));
-                self.copy(&source, &target)?;
-                self.content.insert(key, target.clone());
-                target
-            }
+        (file.check)(&file.path)?;
+        let copy = match self.recorded(&file.path) {
+            Some(copy) => copy,
+            None => self.carry(file, &source)?,
         };
+        for name in &file.sidecars {
+            let path = file.path.with_file_name(name);
+            let source = fingerprint(&path).map_err(|e| format!("{name}: {}", describe(&e)))?;
+            let name = portable_name(name)?;
+            let target = match copy.rsplit_once('/') {
+                Some((dir, _)) => format!("{dir}/{name}"),
+                None => name.to_owned(),
+            };
+            if self.recorded(&path).as_ref() != Some(&target) {
+                if self.taken.contains(&folded(&target)) {
+                    return Err(format!("its companion '{name}' collides with another copy"));
+                }
+                self.copy(&source, &target)?;
+            }
+            self.seen.push((path, source.seen));
+        }
         self.seen.push((file.path.clone(), source.seen));
         self.placed.insert(file.path.clone(), copy);
         Ok(())
+    }
+
+    /// Copies a linked file into `sources`, sharing an equal file's copy.
+    fn carry(&mut self, file: &Linked, source: &Source) -> Result<String, String> {
+        let alone = !file.own_folder && file.sidecars.is_empty();
+        let key = (source.bytes, source.sha256.clone());
+        if alone && let Some(copy) = self.content.get(&key) {
+            return Ok(copy.clone());
+        }
+        // Companions are found by name, so it cannot be changed under them.
+        let name = if file.sidecars.is_empty() {
+            safe_name(&source.name)
+        } else {
+            portable_name(&source.name)?.to_owned()
+        };
+        let dir = if file.own_folder {
+            self.free(&self.sources, split_extension(&name).0)
+        } else {
+            self.sources.clone()
+        };
+        let target = self.free(&dir, &name);
+        self.copy(source, &target)?;
+        if alone {
+            self.content.insert(key, target.clone());
+        }
+        Ok(target)
     }
 
     /// Copies `source` to `target`, relative to the export, and records it.
@@ -481,6 +618,9 @@ mod tests {
             label: "test".into(),
             path: file.clone(),
             check: |_| Ok(()),
+            sha256: None,
+            sidecars: Vec::new(),
+            own_folder: false,
         };
         carried.sources = "again".into();
         carried.place(&linked).unwrap();

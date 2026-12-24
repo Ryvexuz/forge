@@ -4,9 +4,15 @@
 mod scratch;
 
 use desktop_studio::{
-    DesktopStudioApp as App, media_workspace::MediaWorkspaceConfig,
-    session::export_portable_project, studio_shell::StudioId,
+    DesktopStudioApp as App,
+    geo_real_import::{
+        GEO_IMPORTED_TERRAIN_DOC_KEY, GeoImportConfig, PrintMapOptions, run_geo_real_pipeline,
+    },
+    media_workspace::MediaWorkspaceConfig,
+    session::export_portable_project,
+    studio_shell::StudioId,
 };
+use gis_core::gdal_native::{GdalDataType, GdalRuntime, RasterSpec};
 use mediaio::{
     codec::{CodecRegistry, ColorMetadata, Rational, VideoCodec, VideoStreamConfig},
     pipeline::MediaStreamWriter,
@@ -95,6 +101,148 @@ fn open(folder: &Path) -> App {
     assert!(report.is_clean(), "{report}");
     app.select_studio(StudioId::Media);
     app
+}
+
+// ---------------------------------------------------------------------------
+// Imported terrain
+
+/// A 5 by 4 GeoTIFF whose georeferencing lives in a world file and `.aux.xml`.
+fn write_dem(path: &Path, rise: i16) {
+    let gdal = GdalRuntime::global().unwrap();
+    let mut file = gdal
+        .create_raster(
+            "GTiff",
+            path,
+            RasterSpec {
+                width: 5,
+                height: 4,
+                bands: 1,
+                data_type: GdalDataType::Int16,
+            },
+            &["PROFILE=BASELINE", "TFW=YES"],
+        )
+        .unwrap();
+    file.set_spatial_ref(&gdal.srs_from_epsg(32610).unwrap())
+        .unwrap();
+    file.set_geo_transform(&[595_600., 20., 0., 5_181_130., 0., -20.])
+        .unwrap();
+    let pixels: Vec<i16> = (0..20).map(|i| 100 + i * rise).collect();
+    file.band(1)
+        .unwrap()
+        .write_i16(0, 0, 5, 4, &pixels)
+        .unwrap();
+    file.flush_cache().unwrap();
+    file.close().unwrap();
+}
+
+/// A saved project with imported terrain. Returns the project and its DEM.
+fn terrain(root: &Root) -> (PathBuf, PathBuf) {
+    let dem = root.folder("survey data").join("north ridge.tif");
+    write_dem(&dem, 1);
+    let mut app = App::new_cpu_preview();
+    run_geo_real_pipeline(
+        &GeoImportConfig::new(dem.clone(), vec![]),
+        &PrintMapOptions {
+            width: 480,
+            height: 360,
+            ..Default::default()
+        },
+        &mut app.workspace.context.doc,
+    )
+    .unwrap();
+    assert!(app.sync_remembered_geo_terrain_doc().unwrap());
+    let project = root.folder("My Project").join("edit.bsproject");
+    app.save_project_as(&project).unwrap();
+    (project, dem)
+}
+
+/// Opens the project in `folder` and reads its terrain from the copy there.
+#[track_caller]
+fn assert_terrain(folder: &Path, run: &str) {
+    let mut app = open(folder);
+    let saved = app.remembered_geo_terrain().unwrap().unwrap();
+    assert_eq!(
+        saved.dem_path,
+        folder.join("sources/north ridge/north ridge.tif")
+    );
+    let reply = app.run_geo_live_terrain(run, None).unwrap();
+    for part in ["identity=verified", "crs=EPSG:32610"] {
+        assert!(reply.contains(part), "{reply}");
+    }
+}
+
+#[test]
+fn imported_terrain_travels_with_its_world_file() {
+    let root = Root::new();
+    let (project, dem) = terrain(&root);
+    let before = tree(dem.parent().unwrap());
+    assert!(
+        before.contains_key("north ridge.tfw"),
+        "{:?}",
+        before.keys()
+    );
+    let exported = root.export(&project, "Portable copy");
+    assert_eq!(tree(dem.parent().unwrap()), before);
+    let names: Vec<_> = before.keys().map(|n| format!("north ridge/{n}")).collect();
+    assert_eq!(copies(&exported), names);
+
+    let moved = root.0.join("moved elsewhere");
+    fs::rename(&exported, &moved).unwrap();
+    fs::remove_dir_all(root.0.join("survey data")).unwrap();
+    fs::remove_dir_all(root.0.join("My Project")).unwrap();
+    assert_terrain(&moved, "first");
+
+    // A live run records the absolute path. Saving makes it relative again.
+    let mut app = open(&moved);
+    app.run_geo_live_terrain("saved", None).unwrap();
+    app.save_project().unwrap();
+    let again = root.0.join("moved again");
+    fs::rename(&moved, &again).unwrap();
+    assert_terrain(&again, "second");
+
+    let second = root.export(&again.join("edit.bsproject"), "exported again");
+    assert_eq!(copies(&second), names);
+
+    // Saved outside the folder, the path still reaches the copy.
+    let mut app = open(&second);
+    let elsewhere = root.folder("elsewhere").join("edit.bsproject");
+    app.save_project_as(&elsewhere).unwrap();
+    let mut app = App::new_cpu_preview();
+    app.open_project(&elsewhere).unwrap();
+    let saved = app.remembered_geo_terrain().unwrap().unwrap();
+    assert_eq!(
+        saved.dem_path,
+        second.join("sources/north ridge/north ridge.tif")
+    );
+
+    fs::remove_dir_all(&again).unwrap();
+    assert_terrain(&second, "third");
+    let copy = second.join("sources/north ridge/north ridge.tfw");
+    fs::write(copy, "damaged").unwrap();
+    let report = App::new_cpu_preview()
+        .open_project_checked(&second.join("edit.bsproject"))
+        .unwrap();
+    assert_eq!(report.issues.len(), 1, "{report}");
+}
+
+#[test]
+fn a_changed_missing_or_virtual_dem_stops_the_export() {
+    let root = Root::new();
+    let (project, dem) = terrain(&root);
+    let name = dem.to_str().unwrap();
+    write_dem(&dem, 2);
+    root.refused(&project, &["imported terrain DEM", name, "changed since"]);
+    fs::write(&dem, "<VRTDataset rasterXSize=\"5\" rasterYSize=\"4\"/>").unwrap();
+    root.refused(&project, &["imported terrain DEM", name, "virtual raster"]);
+    fs::remove_file(&dem).unwrap();
+    root.refused(&project, &["imported terrain DEM", name, "missing"]);
+
+    let mut app = App::new_cpu_preview();
+    app.set_project_doc(GEO_IMPORTED_TERRAIN_DOC_KEY, "corrupted".into())
+        .unwrap();
+    let project = root.folder("broken").join("edit.bsproject");
+    app.save_project_as(&project).unwrap();
+    root.refused(&project, &["'geo_imported_terrain' invalid"]);
 }
 
 // ---------------------------------------------------------------------------

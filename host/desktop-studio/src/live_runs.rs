@@ -439,7 +439,7 @@ impl DesktopStudioApp {
         if self.project_doc(GEO_IMPORTED_TERRAIN_DOC_KEY).as_ref() != Some(&document) {
             return;
         }
-        let Ok(info) = geo_real_import::decode_remembered_terrain(&document) else {
+        let Ok(info) = self.decode_terrain_doc(&document) else {
             return;
         };
         if info.source.is_none() || info.adapter_error.is_some() {

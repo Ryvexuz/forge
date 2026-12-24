@@ -16,6 +16,8 @@ use crate::live_adapters::geo_terrain::{
     self, DEFAULT_PRESET_GRID_DIM, ImportedTerrain, PresetTerrain,
 };
 use crate::live_runs::LiveFile;
+use crate::project_docs::portable::sources::{project_folder, stored_form};
+use crate::session::StudioSessionData;
 
 enum GeoRunSource {
     Raster {
@@ -250,9 +252,59 @@ impl DesktopStudioApp {
             return Ok(Some(info));
         }
         match self.project_doc(GEO_IMPORTED_TERRAIN_DOC_KEY) {
-            Some(payload) => geo_real_import::decode_remembered_terrain(&payload).map(Some),
+            Some(payload) => self.decode_terrain_doc(&payload).map(Some),
             None => Ok(None),
         }
+    }
+
+    /// Reads the terrain document. A relative DEM path, as a portable export
+    /// writes it, is relative to the project's folder.
+    pub(crate) fn decode_terrain_doc(&self, payload: &str) -> Result<RememberedGeoTerrain, String> {
+        let mut info = geo_real_import::decode_remembered_terrain(payload)?;
+        if info.dem_path.is_relative()
+            && let Some(folder) = self.project_path().and_then(|p| project_folder(&p))
+        {
+            info.dem_path = folder.join(&info.dem_path);
+        }
+        Ok(info)
+    }
+
+    /// Prepares the terrain document in `data` for a project written to
+    /// `destination`. A portable copy beside it is stored by relative path.
+    /// Any other relative path is made absolute before it would change meaning.
+    pub(crate) fn rebase_terrain_doc(
+        &self,
+        data: &mut StudioSessionData,
+        destination: &Path,
+    ) -> Result<(), String> {
+        let Some(payload) = data.studio_doc(GEO_IMPORTED_TERRAIN_DOC_KEY) else {
+            return Ok(());
+        };
+        // An unreadable document is saved as it is, and reported on use.
+        let Ok(mut info) = self.decode_terrain_doc(payload) else {
+            return Ok(());
+        };
+        let Ok(saved) = geo_real_import::decode_remembered_terrain(payload) else {
+            return Ok(());
+        };
+        let folder = project_folder(destination);
+        let copy = match &folder {
+            Some(folder) => stored_form(&self.artifact_index()?, folder, &info.dem_path),
+            None => None,
+        };
+        if let Some(copy) = copy {
+            info.dem_path = copy.into();
+        } else if saved.dem_path.is_relative()
+            && folder == self.project_path().and_then(|p| project_folder(&p))
+        {
+            return Ok(());
+        }
+        if info.dem_path != saved.dem_path {
+            let text = geo_real_import::encode_remembered_terrain(&info)?;
+            data.studio_docs
+                .insert(GEO_IMPORTED_TERRAIN_DOC_KEY.to_owned(), text);
+        }
+        Ok(())
     }
 
     /// Returns `true` when a real terrain has been imported in this session or

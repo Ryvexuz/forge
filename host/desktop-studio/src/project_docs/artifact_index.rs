@@ -637,7 +637,7 @@ impl DesktopStudioApp {
             .bindings(&self.workspace.interactive.media.clips);
         let folder = self
             .project_path()
-            .and_then(|path| path.parent()?.canonicalize().ok());
+            .and_then(|path| portable::sources::project_folder(&path));
         let index = self.artifact_index().unwrap_or_default();
         bound
             .values()
