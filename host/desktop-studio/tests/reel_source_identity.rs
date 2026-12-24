@@ -247,11 +247,13 @@ fn check_video(path: &Path) {
         ],
     );
     assert_eq!(frames.len(), 30 * 246 * 72);
-    for (index, frame) in frames.chunks_exact(246 * 72).enumerate() {
+    for (index, frame) in frames.as_chunks::<{ 246 * 72 }>().0.iter().enumerate() {
         let column = (0..246)
             .max_by_key(|&x| {
                 frame
-                    .chunks_exact(246)
+                    .as_chunks::<246>()
+                    .0
+                    .iter()
                     .map(|row| u32::from(row[x]))
                     .sum::<u32>()
             })
@@ -267,7 +269,9 @@ fn check_video(path: &Path) {
 fn samples(bytes: &[u8]) -> Vec<[i16; 2]> {
     assert_eq!(bytes.len(), 44_100 * 4, "two seconds at stereo 22.05 kHz");
     bytes
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .map(|s| {
             [
                 i16::from_le_bytes([s[0], s[1]]),
