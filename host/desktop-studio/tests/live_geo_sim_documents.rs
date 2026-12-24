@@ -258,6 +258,14 @@ fn geo_replacement_rejects_discarding_recorded_terrain_provenance() {
     let path = dir.project("blank");
     project.save_to_path(&path).unwrap();
     let named = desktop_studio::StudioSessionData::load_from_path(&path).unwrap();
+    assert_eq!(project, settings);
+    assert_eq!(settings, named);
+    let mut edited = named.clone();
+    edited.audio_gain[2] = edited.audio_gain[2].next_up();
+    assert_ne!(edited, settings);
+    let mut with_doc = settings.clone();
+    with_doc.set_studio_doc("notes", "terrain".into()).unwrap();
+    assert_ne!(with_doc, project);
     for replacement in [&project, &named] {
         let error = app.apply_session(replacement).unwrap_err();
         assert!(
