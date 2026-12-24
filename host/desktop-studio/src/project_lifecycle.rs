@@ -293,6 +293,7 @@ impl DesktopStudioApp {
                 *self = next;
                 self.clear_all_document_histories(true);
                 self.mode_status = format!("Opened project {}", file_label(path));
+                self.append_glb_notice();
                 Ok(OpenedProject {
                     artifacts: self.report_project_dependencies(),
                 })
@@ -320,6 +321,7 @@ impl DesktopStudioApp {
                 self.clear_all_document_histories(true);
                 if !loaded.is_settings_only() {
                     self.mode_status = format!("Reloaded project {} (F7)", file_label(&path));
+                    self.append_glb_notice();
                 }
                 let _ = self.report_project_dependencies();
             }
