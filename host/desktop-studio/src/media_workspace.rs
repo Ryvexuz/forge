@@ -12,6 +12,9 @@
 //! The Glass Orchard cut editor (`media_cut.rs`) and its MOV delivery are a
 //! separate document and are unchanged.
 
+mod playback;
+pub use playback::{MediaPlayback, MediaPlaybackReport};
+
 use crate::{
     DesktopStudioApp,
     audio_mix::local,
@@ -1000,6 +1003,11 @@ pub(crate) struct LiveMediaSnapshot {
 /// Live Media Studio workspace state held by the app.
 pub(crate) struct LiveMedia {
     ws: MediaWorkspace,
+    // An outstanding transport cannot outlive or retain its source mix.
+    mix_epoch: Arc<()>,
+    // The public seconds field is f32. Keep the exact sample while playing
+    // and across pause, including late frames of long projects.
+    at_sample: Option<(f32, u64)>,
     clips: Vec<crate::studio_shell::MediaClip>,
     missing: Vec<PathBuf>,
     shown: Option<MediaFrame>,
@@ -1010,6 +1018,8 @@ impl LiveMedia {
     fn new(media: &MediaStudioState, ws: MediaWorkspace) -> Result<Self, String> {
         Ok(Self {
             missing: ws.references.missing()?,
+            mix_epoch: Arc::new(()),
+            at_sample: None,
             ws,
             clips: media.clips.clone(),
             shown: None,
@@ -1118,6 +1128,7 @@ impl DesktopStudioApp {
     pub fn media_workspace_mut(&mut self) -> Option<&mut MediaWorkspace> {
         self.media_workspace.as_mut().map(|l| {
             l.shown = None;
+            l.mix_epoch = Arc::new(());
             &mut l.ws
         })
     }
@@ -1201,9 +1212,9 @@ impl DesktopStudioApp {
         Ok(())
     }
 
-    /// Composite the playhead frame. Invalidate the decoded picture and mix
-    /// on disappearance and return, even at an unchanged playhead.
-    pub fn media_workspace_frame(&mut self) -> Result<&MediaFrame, String> {
+    // Refresh before advancing either stream. Even a still frame or a
+    // previously queued mix must respect revoked access and missing files.
+    fn refresh_media_workspace(&mut self) -> Result<(), String> {
         let live = self
             .media_workspace
             .as_ref()
@@ -1217,6 +1228,13 @@ impl DesktopStudioApp {
                 self.media_source_status("Media sources available".into());
             }
         }
+        Ok(())
+    }
+
+    /// Composite the playhead frame. Invalidate the decoded picture and mix
+    /// on disappearance and return, even at an unchanged playhead.
+    pub fn media_workspace_frame(&mut self) -> Result<&MediaFrame, String> {
+        self.refresh_media_workspace()?;
         let media = &self.workspace.interactive.media;
         let live = self
             .media_workspace
@@ -1226,7 +1244,17 @@ impl DesktopStudioApp {
         if count == 0 {
             return Err("Media timeline is empty".into());
         }
-        let index = frames_of(media.playhead_sec, live.ws.config().fps).min(count - 1);
+        let config = live.ws.config();
+        let index = match live.at_sample {
+            Some((sec, sample)) if sec == media.playhead_sec => {
+                sample / u64::from(config.sample_rate / config.fps)
+            }
+            _ => {
+                live.at_sample = None;
+                frames_of(media.playhead_sec, config.fps)
+            }
+        }
+        .min(count - 1);
         if live.shown.as_ref().is_none_or(|f| f.index != index) {
             live.shown = Some(live.ws.render_frame(index)?);
         }
