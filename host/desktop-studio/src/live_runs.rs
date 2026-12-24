@@ -122,11 +122,12 @@ fn file_revision(policy: Option<&FilePolicy>, path: &Path) -> Result<InputFile, 
     if let Some(policy) = policy {
         policy.check(&path)?;
     }
-    let file = std::fs::File::open(&path).map_err(failed)?;
-    let meta = file.metadata().map_err(failed)?;
-    if !meta.is_file() {
+    // Checked before opening: opening a pipe would block.
+    if !path.metadata().map_err(failed)?.is_file() {
         return Err(format!("{} is no longer a file", path.display()));
     }
+    let file = std::fs::File::open(&path).map_err(failed)?;
+    let meta = file.metadata().map_err(failed)?;
     let id = foundation::file_id::FileId::from_file(&file).map_err(failed)?;
     Ok(InputFile {
         path,
@@ -619,10 +620,11 @@ impl DesktopStudioApp {
         let save_notice = self
             .showing_project_save_warning()
             .then(|| self.mode_status.clone());
-        let report = run.session == self.session_identity && save_notice.is_none();
+        let same_session = run.session == self.session_identity;
+        let report = same_session && save_notice.is_none();
         let status = match self.publish_live(run) {
             Ok(_) => {
-                if let Some(notice) = save_notice {
+                if let Some(notice) = &save_notice {
                     self.mode_status = format!("{notice}. {}", self.mode_status);
                 }
                 PublicationOutcome::Published
@@ -636,11 +638,15 @@ impl DesktopStudioApp {
             Err(LiveFailure::Discarded(message)) => PublicationOutcome::Discarded(message),
             Err(LiveFailure::Failed(message)) => PublicationOutcome::Failed(message),
         };
-        if report
+        // Losing a result is worth saying even next to a save warning.
+        if same_session
             && let PublicationOutcome::Failed(message) | PublicationOutcome::Discarded(message) =
                 &status
         {
             self.show_ui_error(&format!("Live run {title} failed"), message);
+            if let Some(notice) = &save_notice {
+                self.mode_status = format!("{notice}. {}", self.mode_status);
+            }
         }
         self.jobs_panel
             .finish_publication(job_id, status, &self.bg_pool);
