@@ -66,7 +66,7 @@ use audio::prepare_daw_mixdown;
 use engineering::{prepare_cad_fem, prepare_eda_thermal, prepare_sim_case};
 use geo::prepare_geo_terrain;
 use media::prepare_media_delivery;
-use staging::Staging;
+use staging::{BridgeTarget, Staging};
 
 /// Script verbs handled by [`DesktopStudioApp::live_command`].
 pub(crate) const LIVE_VERBS: &[&str] = &[
@@ -84,7 +84,8 @@ pub(crate) const LIVE_VERBS: &[&str] = &[
 const MAX_STAGING_ATTEMPTS: usize = 64;
 
 pub(crate) type BridgeCall = Box<
-    dyn FnOnce(&BridgeJobContext<'_>, &Path, &mut AssetDb) -> Result<LiveOutput, String> + Send,
+    dyn FnOnce(&BridgeJobContext<'_>, BridgeTarget<'_>, &mut AssetDb) -> Result<LiveOutput, String>
+        + Send,
 >;
 
 impl BridgeJobContext<'_> {
@@ -148,7 +149,7 @@ fn prepare_level_bundle(
     Ok(LiveRun {
         area: "game",
         name,
-        bridge: Box::new(move |ctx, dir, db| run_level_bundle(ctx, &spec, dir, db)),
+        bridge: Box::new(move |ctx, dir, db| run_level_bundle(ctx, &spec, dir.begin()?, db)),
     })
 }
 
@@ -207,7 +208,7 @@ fn prepare_pbr_layers(
     Ok(LiveRun {
         area: "image",
         name,
-        bridge: Box::new(move |ctx, dir, db| run_pbr_layers(ctx, &spec, dir, db)),
+        bridge: Box::new(move |ctx, dir, db| run_pbr_layers(ctx, &spec, dir.begin()?, db)),
     })
 }
 
@@ -295,7 +296,7 @@ fn prepare_model_lod(
     Ok(LiveRun {
         area: "dcc",
         name,
-        bridge: Box::new(move |ctx, dir, db| run_model_lod(ctx, &spec, &mesh, dir, db)),
+        bridge: Box::new(move |ctx, dir, db| run_model_lod(ctx, &spec, &mesh, dir.begin()?, db)),
     })
 }
 
@@ -713,7 +714,7 @@ impl StagedOutput {
     /// Verify the queued worker still owns its output before starting the bridge.
     pub(crate) fn write_bridge(
         &mut self,
-        write: impl FnOnce(&Path) -> Result<LiveOutput, String>,
+        write: impl FnOnce(BridgeTarget<'_>) -> Result<LiveOutput, String>,
     ) -> Result<LiveOutput, String> {
         self.staging.write_bridge(&self.destination, write)
     }
@@ -1730,6 +1731,7 @@ mod job_tests {
         let bridge = output.bridge_dir();
         let saved = folder.0.join("saved");
         let result = output.write_bridge(|dir| {
+            let dir = dir.begin()?;
             fs::write(dir.join("partial"), b"started").unwrap();
             fs::rename(dir, &saved).unwrap();
             fs::create_dir(dir).unwrap();
@@ -1745,7 +1747,7 @@ mod job_tests {
     #[test]
     fn a_cancelled_context_stops_the_prepared_bridge_before_it_writes() {
         let folder = Folder::new();
-        let (bridge, output) = folder.terrain();
+        let (bridge, mut output) = folder.terrain();
         let staging = output.staging().to_owned();
         let mut pool = BackgroundComputePool::new();
         let (started, ready) = mpsc::channel();
@@ -1754,7 +1756,7 @@ mod job_tests {
         let job = BridgeJob::spawn_with_context(&mut pool, "terrain", move |ctx, db| {
             started.send(()).unwrap();
             wait.recv_timeout(TIMEOUT).unwrap();
-            let result = bridge(ctx, &output.bridge_dir(), db);
+            let result = output.write_bridge(|dir| bridge(ctx, dir, db));
             let files = fs::read_dir(output.bridge_dir()).unwrap().count();
             observed
                 .send((result.as_ref().err().cloned(), files, db.asset_count()))

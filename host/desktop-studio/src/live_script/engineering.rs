@@ -42,7 +42,7 @@ pub(super) fn prepare_eda_thermal(
     Ok(LiveRun {
         area: "eda",
         name,
-        bridge: Box::new(move |ctx, dir, db| run_eda_thermal(ctx, &spec, dir, db)),
+        bridge: Box::new(move |ctx, dir, db| run_eda_thermal(ctx, &spec, dir.begin()?, db)),
     })
 }
 
@@ -135,7 +135,7 @@ pub(super) fn prepare_sim_case(
     Ok(LiveRun {
         area: "sim",
         name,
-        bridge: Box::new(move |ctx, dir, db| run_sim_case_live(ctx, &spec, dir, db)),
+        bridge: Box::new(move |ctx, dir, db| run_sim_case_live(ctx, &spec, dir.begin()?, db)),
     })
 }
 
@@ -230,10 +230,10 @@ impl CadSnapshot {
         .map_err(|e| e.to_string())
     }
 
-    fn run(
+    fn run<'a>(
         self,
         spec: &CadSolidFemSpec,
-        dir: &Path,
+        begin_write: impl FnOnce() -> Result<&'a Path, String>,
         db: &mut AssetDb,
         step: impl Fn(f32, &'static str) -> Result<(), String>,
     ) -> Result<CadSolidFemReport, String> {
@@ -249,7 +249,7 @@ impl CadSnapshot {
             };
             step(progress, summary).is_ok()
         };
-        run_cad_surface_fem_with_progress(&surface, spec, dir, db, Some(&begin))
+        run_cad_surface_fem_with_progress(&surface, spec, begin_write()?, db, Some(&begin))
             .map_err(|e| e.to_string())
     }
 }
@@ -341,10 +341,15 @@ pub(super) fn prepare_cad_fem(
     let part = app.active_cad_part().ok_or("no CAD part is open")?;
     let snapshot = CadSnapshot::capture(part)?;
 
-    let bridge = move |ctx: &BridgeJobContext<'_>, dir: &Path, db: &mut AssetDb| {
-        let out = snapshot.run(&spec, dir, db, |progress, label| {
-            ctx.live_step(progress, label)
-        })?;
+    let bridge = move |ctx: &BridgeJobContext<'_>,
+                       dir: super::BridgeTarget<'_>,
+                       db: &mut AssetDb| {
+        let out = snapshot.run(
+            &spec,
+            || dir.begin(),
+            db,
+            |progress, label| ctx.live_step(progress, label),
+        )?;
         ctx.live_step(0.8, "collecting CAD FEM results")?;
         let solution = &out.solution;
         Ok(LiveOutput {
@@ -548,14 +553,19 @@ mod analysis_worker {
             let (finished, evidence) = channel();
             let job = BridgeJob::spawn_with_context(&mut pool, "cad", move |ctx, worker_db| {
                 let seen = RefCell::new(Vec::new());
-                let result = input.run(&study(), &path, worker_db, |progress, label| {
-                    seen.borrow_mut().push((progress, label));
-                    if label == until {
-                        reached.send(thread::current().id()).unwrap();
-                        wait.recv_timeout(TIMEOUT).unwrap();
-                    }
-                    ctx.live_step(progress, label)
-                });
+                let result = input.run(
+                    &study(),
+                    || Ok(path.as_path()),
+                    worker_db,
+                    |progress, label| {
+                        seen.borrow_mut().push((progress, label));
+                        if label == until {
+                            reached.send(thread::current().id()).unwrap();
+                            wait.recv_timeout(TIMEOUT).unwrap();
+                        }
+                        ctx.live_step(progress, label)
+                    },
+                );
                 finished
                     .send((
                         seen.into_inner(),

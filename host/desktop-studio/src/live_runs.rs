@@ -782,6 +782,7 @@ mod live_generation {
             name: "late".into(),
             bridge: Box::new(move |ctx, dir, _| {
                 ctx.live_step(0.1, "writing")?;
+                let dir = dir.begin()?;
                 fs::write(dir.join("first.bin"), [17; 200]).unwrap();
                 started.send(dir.to_owned()).unwrap();
                 wait.recv_timeout(Duration::from_secs(30)).unwrap();

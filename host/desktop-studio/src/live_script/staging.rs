@@ -25,6 +25,24 @@ pub(super) struct Staging {
     writing: bool,
 }
 
+/// Input preparation may be long-running and cancellable. Until the bridge
+/// actually requests its path, none of the directory contents are its own.
+pub(crate) struct BridgeTarget<'a> {
+    staging: &'a mut Staging,
+    dest: &'a Destination,
+    path: &'a Path,
+}
+
+impl<'a> BridgeTarget<'a> {
+    pub(crate) fn begin(self) -> Result<&'a Path, String> {
+        self.staging.check_empty(self.dest, self.path)?;
+        self.staging
+            .check_empty(self.dest, &self.staging.root.join("replaced"))?;
+        self.staging.writing = true;
+        Ok(self.path)
+    }
+}
+
 impl Staging {
     pub(super) fn remember_dir(&mut self, dest: &Destination, dir: &Path) -> Result<(), String> {
         if self.dirs.contains_key(dir) {
@@ -97,13 +115,16 @@ impl Staging {
     pub(super) fn write_bridge(
         &mut self,
         dest: &Destination,
-        write: impl FnOnce(&Path) -> Result<LiveOutput, String>,
+        write: impl FnOnce(BridgeTarget<'_>) -> Result<LiveOutput, String>,
     ) -> Result<LiveOutput, String> {
         let bridge = self.root.join("bridge");
         self.check_empty(dest, &bridge)?;
         self.check_empty(dest, &self.root.join("replaced"))?;
-        self.writing = true;
-        let output = write(&bridge)?;
+        let output = write(BridgeTarget {
+            staging: self,
+            dest,
+            path: &bridge,
+        })?;
         self.writing = false;
         // Record every output before a cancellable hash. Cancellation partway
         // through a set must clean even the files not yet reached by the loop.
