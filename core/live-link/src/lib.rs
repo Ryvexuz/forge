@@ -16,11 +16,11 @@ pub use level::{
     SculptStamp, TerrainHeightfield,
 };
 pub use studio_bridges::{
-    EdlClipSpec, GlbMeshData, StepBrepSummary, count_step_advanced_faces,
+    EdlClipSpec, GlbImportReport, GlbMeshData, StepBrepSummary, count_step_advanced_faces,
     export_binary_stl_bytes, export_dem_contour_svg, export_edl_text, export_glb_bytes,
     export_glb_textured_bytes, export_parametric_gcode, export_parametric_step_ap214,
     export_pcb_excellon_drl, export_pcb_gerber_rs274x, generate_synthetic_dem_ascii,
-    import_glb_mesh_bytes, step_brep_summary,
+    import_glb_mesh_bytes, import_glb_mesh_with_report, step_brep_summary,
 };
 pub use round_trip::{
     DocumentDiff, PartDiff, PartDiffKind, PartRoundTripEntry, PartRoundTripStatus,
