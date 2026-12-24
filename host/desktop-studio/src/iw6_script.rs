@@ -197,9 +197,12 @@ pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
 }
 
 #[cfg(test)]
+type BeforeInstall = fn(&Path, usize, &Path);
+
+#[cfg(test)]
 thread_local! {
     // Tests change real directory entries between backup and rename.
-    static BEFORE_INSTALL: std::cell::Cell<Option<fn(&Path, usize, &Path)>> = const {
+    static BEFORE_INSTALL: std::cell::Cell<Option<BeforeInstall>> = const {
         std::cell::Cell::new(None)
     };
 }
