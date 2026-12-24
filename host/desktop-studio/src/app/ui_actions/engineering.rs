@@ -3,31 +3,69 @@
 use super::*;
 
 impl DesktopStudioApp {
-    /// Applies one undoable Sim edit and solves the edited beam. If it cannot be
-    /// solved, neither the beam nor its history changes.
-    pub(super) fn edit_simulation(&mut self, edit: SimEdit) -> Result<(), String> {
+    /// Stage against the latest proposed inputs. A sequence of rapid presses
+    /// produces a single accepted command, including its solved after-state.
+    fn edit_simulation(&mut self, edit: SimEdit) -> Result<bool, String> {
+        if self.sim_edit_group_active() {
+            return Err("A Sim edit group is already active".into());
+        }
+        let current = &self.workspace.interactive.sim;
+        let background = self.background_ui_actions();
+        let basis = if background {
+            self.proposed_beam().unwrap_or(current)
+        } else {
+            current
+        };
+        let target = crate::document_undo::stage_sim_edit(basis, &edit)?;
+        if crate::document_undo::sim_authored_eq(basis, &target) {
+            return Ok(background && self.proposed_beam().is_some());
+        }
+        if background {
+            self.propose_beam_edit(edit, target)?;
+            return Ok(true);
+        }
+        self.accept_sim_edit(edit, target, |sim, doc| {
+            capability_pipeline::execute_real_fem_solve(sim, doc).map(drop)
+        })?;
+        Ok(false)
+    }
+
+    /// Begin and end on the owner thread. The undo stack is touched only
+    /// after the atomic document publication has succeeded. In particular a
+    /// failed solve cannot consume an existing redo branch.
+    pub(crate) fn accept_sim_edit(
+        &mut self,
+        edit: SimEdit,
+        mut next: crate::studio_shell::SimStudioState,
+        publish: impl FnOnce(
+            &mut crate::studio_shell::SimStudioState,
+            &mut live_link::LiveDocument,
+        ) -> Result<(), String>,
+    ) -> Result<(), String> {
         self.sim_begin_undo_group("Sim edit")?;
-        let edited = self
-            .sim_apply_undoable_edit(edit)
-            .and_then(|_| self.solve_simulation());
-        if let Err(error) = edited {
+        let accepted = publish(&mut next, &mut self.workspace.context.doc)
+            .and_then(|()| self.record_sim_edit(edit, next));
+        if let Err(error) = accepted {
             self.sim_abort_undo_group()?;
             return Err(error);
         }
         self.sim_commit_undo_group()
     }
 
-    fn solve_simulation(&mut self) -> Result<(), String> {
-        let mut next = self.workspace.interactive.sim.clone();
-        capability_pipeline::execute_real_fem_solve(&mut next, &mut self.workspace.context.doc)?;
-        self.workspace.interactive.sim = next;
-        Ok(())
-    }
-
     /// Undoes or redoes the open CAD, EDA, Sim or Audio pattern document and
     /// says what happened in the status. Returns `false` for a studio that has
     /// none of them, whose own history then applies.
     pub(crate) fn step_document_history(&mut self, redo: bool) -> bool {
+        let sim_before = if self.active_undo_document() == Some(DocumentKind::Sim) {
+            if !redo && self.proposed_beam().is_some() {
+                self.cancel_background_action(BackgroundAction::SolveFem);
+                self.mode_status = "Sim proposal withdrawn".into();
+                return true;
+            }
+            Some(self.workspace.interactive.sim.clone())
+        } else {
+            None
+        };
         let (outcome, what) = if redo {
             (self.dispatch_document_redo(), "Redo failed")
         } else {
@@ -38,9 +76,14 @@ impl DesktopStudioApp {
             Ok(UndoDispatchOutcome::Applied { document }) => {
                 // The history keeps the inputs. The stress result must match them.
                 if document == DocumentKind::Sim
-                    && let Err(message) = self.solve_simulation()
+                    && let Some(before) = sim_before
+                    && let Err(message) = self.refresh_beam_after_history(redo, before.clone())
                 {
-                    self.show_ui_error("Solve failed", &message);
+                    let reason = match self.restore_beam_history(redo, before) {
+                        Ok(()) => message,
+                        Err(rollback) => format!("{message}. {rollback}"),
+                    };
+                    self.show_ui_error("Solve failed", &reason);
                 }
             }
             Ok(UndoDispatchOutcome::NothingToApply { document }) => {
@@ -276,14 +319,23 @@ impl DesktopStudioApp {
     }
 
     pub(super) fn ui_sim_cycle_preset(&mut self) -> Result<(), String> {
-        self.edit_simulation(SimEdit::CyclePreset)?;
+        if self.edit_simulation(SimEdit::CyclePreset)? {
+            return Ok(());
+        }
         self.mode_status = format!("sim: {}", self.workspace.interactive.sim.preset_name());
         Ok(())
     }
 
     pub(super) fn ui_sim_toggle_footprint(&mut self) -> Result<(), String> {
-        if self.workspace.interactive.sim.preset_idx == 1 {
-            self.edit_simulation(SimEdit::ToggleSupportedStrip)?;
+        if self
+            .proposed_beam()
+            .unwrap_or(&self.workspace.interactive.sim)
+            .preset_idx
+            == 1
+        {
+            if self.edit_simulation(SimEdit::ToggleSupportedStrip)? {
+                return Ok(());
+            }
             self.mode_status = if self.workspace.interactive.sim.supported_strip {
                 "Uniform load over middle quarter".into()
             } else {
@@ -294,13 +346,17 @@ impl DesktopStudioApp {
     }
 
     pub(super) fn ui_sim_adjust_load(&mut self, delta: f32) -> Result<(), String> {
-        self.edit_simulation(SimEdit::AdjustLoad(delta))?;
+        if self.edit_simulation(SimEdit::AdjustLoad(delta))? {
+            return Ok(());
+        }
         self.mode_status = format!("load: {:.0} kN", self.workspace.interactive.sim.load_kn);
         Ok(())
     }
 
     pub(super) fn ui_sim_adjust_stiffness(&mut self, delta: f32) -> Result<(), String> {
-        self.edit_simulation(SimEdit::AdjustStiffness(delta))?;
+        if self.edit_simulation(SimEdit::AdjustStiffness(delta))? {
+            return Ok(());
+        }
         self.mode_status = format!("E: {:.0} GPa", self.workspace.interactive.sim.stiffness_gpa);
         Ok(())
     }

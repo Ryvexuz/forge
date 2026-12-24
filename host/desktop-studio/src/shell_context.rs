@@ -266,6 +266,9 @@ impl DesktopStudioApp {
             }
         };
         if self.active_studio != studio {
+            if self.active_studio == StudioId::SimAnalysis {
+                self.leave_sim_panel();
+            }
             self.workspace.interactive.dev.code.rename = None;
             self.active_studio = studio;
             self.mode_status.clear();
@@ -280,9 +283,7 @@ impl DesktopStudioApp {
                 }
             }
             if studio == StudioId::SimAnalysis
-                && let Err(error) = crate::capability_pipeline::providers::simulation::preview_solid(
-                    &mut self.workspace.interactive.sim,
-                )
+                && let Err(error) = self.preview_on_sim_entry()
             {
                 self.mode_status = error;
             }
