@@ -1789,18 +1789,7 @@ fn eda_replacement_reopening_identical_grid_preserves_the_pcb_stack_only() {
     assert_eq!(app.workspace.interactive.eda.active_layer, 1);
 }
 
-#[test]
-fn eda_replacement_palette_open_never_undoes_to_previous_file() {
-    let dir = TempTestDir::new("palette-board");
-    let file = dir.path().join("next.bspcb2");
-    let mut app = eda_history_app();
-    app.run_script_text(&format!(
-        "eda_doc_save {}",
-        dir.path().join("old.bspcb2").display()
-    ))
-    .unwrap();
-    let other = EdaBoardDocument::new("next", 55.0, 40.0).unwrap();
-    other.save_new(&file).unwrap();
+fn palette_open_board(app: &mut DesktopStudioApp, file: &std::path::Path) {
     use desktop_studio::win32_host::HostEvent;
     use editor_shell::hotkey::Chord;
     app.handle_event(HostEvent::ToggleCommandPalette).unwrap();
@@ -1813,10 +1802,66 @@ fn eda_replacement_palette_open_never_undoes_to_previous_file() {
     );
     app.command_palette.type_text(&file.display().to_string());
     app.handle_event(HostEvent::TextEnter).unwrap();
+}
+
+#[test]
+fn eda_replacement_palette_open_never_undoes_to_previous_file() {
+    let dir = TempTestDir::new("palette-board");
+    let file = dir.path().join("next.bspcb2");
+    let mut app = eda_history_app();
+    app.run_script_text(&format!(
+        "eda_doc_save {}",
+        dir.path().join("old.bspcb2").display()
+    ))
+    .unwrap();
+    let other = EdaBoardDocument::new("next", 55.0, 40.0).unwrap();
+    other.save_new(&file).unwrap();
+    palette_open_board(&mut app, &file);
     assert!(!app.command_palette.is_open(), "{}", app.mode_status);
     assert_eq!(app.eda_board_doc(), Some(&other));
     assert_eda_replaced(&mut app);
     assert_eq!(app.eda_board_doc(), Some(&other));
+}
+
+#[test]
+fn eda_replacement_palette_preserves_an_unsaved_board_and_its_history() {
+    let dir = TempTestDir::new("palette-unsaved");
+    let file = dir.path().join("next.bspcb2");
+    EdaBoardDocument::new("next", 55.0, 40.0)
+        .unwrap()
+        .save_new(&file)
+        .unwrap();
+    let mut app = eda_history_app();
+    let before = app.document_undo_status(DocumentKind::Eda);
+    palette_open_board(&mut app, &file);
+    assert_eq!(app.eda_board_doc().unwrap().name, "old");
+    assert!(
+        app.mode_status.contains("Save the board"),
+        "{}",
+        app.mode_status
+    );
+    assert_eq!(app.document_undo_status(DocumentKind::Eda), before);
+}
+
+#[test]
+fn eda_replacement_project_installs_both_sides_of_a_matching_draft() {
+    use desktop_studio::project_docs::eda_board;
+    let mut app = eda_history_app();
+    app.eda_begin_undo_group("two edits").unwrap();
+    app.eda_apply_undoable_edit(EdaEdit::ToggleLayer).unwrap();
+    app.eda_apply_undoable_edit(EdaEdit::Board(BoardEdit::AddMountingHole(MountingHole {
+        x_mm: 10.0,
+        y_mm: 10.0,
+        drill_mm: 3.2,
+    })))
+    .unwrap();
+    let captured = eda_board::capture(&app).unwrap().unwrap();
+    eda_board::install(&mut app, eda_board::prepare(&captured).unwrap());
+    assert!(app.eda_abort_undo_group().is_err());
+    assert_eda_replaced(&mut app);
+    assert_eq!(app.workspace.interactive.eda.active_layer, 1);
+    assert_eq!(app.eda_board_doc().unwrap().board.mounting_holes.len(), 1);
+    assert_eq!(eda_board::capture(&app).unwrap().unwrap(), captured);
 }
 
 #[test]
