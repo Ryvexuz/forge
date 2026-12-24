@@ -273,9 +273,15 @@ Studio previews 128 × 128 cells with a procedural base scale of 14. The standal
 | **PKG GAME [F8]** or `--package-game` | A folder with assets and a launcher for a finite automatic check. |
 | **EXPORT GAME** in Habit | A playable collection route with a saved input recording and pinned artwork. |
 
+In the standalone game, follow the diamond on the compass toward the nearest remaining crystal. The distance measures horizontal separation in metres. A crystal on a ledge can still require a jump. The clock holds the time of the last pickup after **MISSION COMPLETE**. Press **R** to retry the same route. In the campaign, **N** also lets you switch stages before finishing one.
+
+The chase camera shortens its reach at a ridge and eases back as the ground clears. It checks terrain along the sightline. A tree or building can still hide the runner. Turn the camera to regain a clear view. The distant hills, grasses and loose stones are scenery. The level boundary and collision surfaces stay tied to the authored play area.
+
 With the loose level, approach the post and walk around it to the crystal. The runner accelerates, follows ground, resolves collisions and uses a 2.4 m three-dimensional collection radius. A general level missing crystals or patrols can receive defaults. Patrol speed has a 3.5 m/s floor and navigation may clear corridors. Check actual movement, contact and score separately from preview.
 
 For an automatic check run `broadsword-game --campaign --smoke-frames 120`. Read the score, distance, moving drones and window backend. `headless` means the test used no visible window. Replacing `--campaign` with `--level crossing.bslevel` can fail with `crystal score 0 < 1` because automatic movement can stall at the post. The manifest check below only requires some movement and rendered geometry. It can pass with zero pickups.
+
+For a repeatable rendering comparison, build the `campaign_frames` example in the `game-runtime` crate with the release profile. Run it with a new output directory as its only argument. It walks, jumps and turns through each biome, then reports the median, 95th percentile and slowest of 60 software renders at 1280 × 720 per stage. Compare the nine PNGs at the same frame numbers. Timings exclude simulation, setup, PNG encoding and window presentation. Measure input latency and display timing separately on the target machine.
 
 ### Inspect a live bundle
 
