@@ -2,7 +2,7 @@
 //! the live Studio document or repurposes the legacy CAD preset.
 use crate::{
     DesktopStudioApp,
-    background_actions::{BackgroundAction, Publication},
+    background_actions::Publication,
     engineering_project::{
         EngineeringLinkFile, EngineeringProject, ProfileProject, StudyEdit, StudySpec, Support,
     },
@@ -227,7 +227,7 @@ impl DesktopStudioApp {
         plan.push(revised(plan.spec(), &words)?)?;
         let pending = Arc::new(plan);
         let request = pending.clone();
-        let id = self.start_action(BackgroundAction::SolveFem, move |step| {
+        let id = self.start_study_action(move |step| {
             let solved = (*request)
                 .clone()
                 .solve(&|done, total| step(done as f32 / total as f32, "rebuilding CAD and FEM"))?;
@@ -264,9 +264,25 @@ impl DesktopStudioApp {
             return Err("Switch to CAD outside playtest for study commands".into());
         }
         let reply = self.study.apply(line)?;
-        if !line.trim_start().starts_with("query ") {
-            // A save, open, reset or foreground edit is an explicit choice
-            // of the accepted project even if the replacement is identical.
+        // Saving, inspecting and playing the accepted revision leave a pending
+        // edit alone. A replacement or synchronous revision supersedes it.
+        if matches!(
+            line.split_whitespace().next(),
+            Some(
+                "study_new"
+                    | "study_open"
+                    | "study_reset"
+                    | "study_link"
+                    | "study_link_reload"
+                    | "study_edit"
+                    | "study_length"
+                    | "study_depth"
+                    | "study_height"
+                    | "study_load"
+                    | "study_support"
+                    | "study_material"
+            )
+        ) {
             self.study.proposal = None;
         }
         self.mode_status = reply.clone();

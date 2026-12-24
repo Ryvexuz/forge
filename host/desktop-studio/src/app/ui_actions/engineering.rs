@@ -57,9 +57,10 @@ impl DesktopStudioApp {
     /// none of them, whose own history then applies.
     pub(crate) fn step_document_history(&mut self, redo: bool) -> bool {
         let sim_before = if self.active_undo_document() == Some(DocumentKind::Sim) {
-            if !redo && self.proposed_beam().is_some() {
-                self.cancel_background_action(BackgroundAction::SolveFem);
-                self.mode_status = "Sim proposal withdrawn".into();
+            if self.background_ui_actions() {
+                if let Err(message) = self.propose_sim_history(redo) {
+                    self.show_ui_error("Solve failed", &message);
+                }
                 return true;
             }
             Some(self.workspace.interactive.sim.clone())
@@ -77,9 +78,10 @@ impl DesktopStudioApp {
                 // The history keeps the inputs. The stress result must match them.
                 if document == DocumentKind::Sim
                     && let Some(before) = sim_before
-                    && let Err(message) = self.refresh_beam_after_history(redo, before.clone())
+                    && let Err(message) = self.refresh_beam_after_history()
                 {
-                    let reason = match self.restore_beam_history(redo, before) {
+                    let reason = match self.restore_beam_history(if redo { 1 } else { -1 }, before)
+                    {
                         Ok(()) => message,
                         Err(rollback) => format!("{message}. {rollback}"),
                     };

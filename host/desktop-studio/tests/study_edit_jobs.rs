@@ -24,6 +24,156 @@ fn model(app: &App) -> &SimStudioState {
     &app.workspace.interactive.sim
 }
 
+#[test]
+fn an_inflight_study_survives_preview_switches_and_view_commands() {
+    let mut app = rail();
+    let old = study_bytes(&app);
+    let change = edit(&mut app, Action::StudyCommand("study_length 100"));
+    app.execute_mode_ui_action(Action::StudyCommand("study_cam_hide"))
+        .unwrap();
+    app.run_script_text("query study\nstudy_step 1").unwrap();
+    app.select_studio(StudioId::SimAnalysis);
+    let preview = job(&app);
+    assert_ne!(preview, change);
+    wait(&app, change);
+    wait(&app, preview);
+    assert_eq!(study_bytes(&app), old);
+    publish(&mut app, preview);
+    assert!(model(&app).surface.is_some());
+    assert!(report(&app).is_none());
+    let study = app.study_project().unwrap();
+    assert_eq!(study.generation(), 2);
+    assert_eq!(study.spec().dims_mm[0], 1100.);
+}
+
+#[test]
+fn sim_and_study_have_independent_pending_edits_and_targeted_cancellation() {
+    for cancel_study in [false, true] {
+        let mut app = rail();
+        app.select_studio(StudioId::SimAnalysis);
+        let preview = job(&app);
+        publish(&mut app, preview);
+        let before = model(&app).clone();
+        let load = edit(&mut app, Action::SimAdjustLoad(5.));
+        app.select_studio(StudioId::Cad);
+        app.run_script_text("study_show").unwrap();
+        let height = edit(&mut app, Action::StudyCommand("study_height 10"));
+        assert_ne!(height, load);
+        wait(&app, height);
+        wait(&app, load);
+        assert_eq!(job(&app), height);
+        if !cancel_study {
+            app.select_studio(StudioId::SimAnalysis);
+            assert_eq!(job(&app), load);
+        }
+        assert!(app.cancel_background_action(JOB));
+        publish(&mut app, height);
+        let project = app.study_project().unwrap();
+        if cancel_study {
+            assert_eq!(project.generation(), 1);
+            assert_eq!(model(&app).load_kn, before.load_kn + 5.);
+            assert!(report(&app).is_some());
+            assert!(app.can_undo_document(SIM));
+        } else {
+            assert_eq!(project.generation(), 2);
+            assert_eq!(project.spec().dims_mm[2], 130.);
+            assert_unchanged(&app, &before);
+            assert!(report(&app).is_none());
+            assert!(!app.can_undo_document(SIM));
+        }
+    }
+}
+
+#[test]
+fn rapid_history_publishes_only_the_final_cursor_and_can_cancel_after_compute() {
+    let mut app = app_with_preview();
+    let initial = model(&app).clone();
+    for delta in [3., 4.] {
+        let change = edit(&mut app, Action::SimAdjustLoad(delta));
+        publish(&mut app, change);
+    }
+    let current = model(&app).clone();
+    let status = app.document_undo_status(SIM);
+    assert_eq!(status.undo_len, 2);
+    let bytes = report(&app).unwrap();
+    for cancel in [true, false] {
+        app.handle_event(HostEvent::Undo).unwrap();
+        let one = job(&app);
+        app.handle_event(HostEvent::Undo).unwrap();
+        let both = job(&app);
+        assert_ne!(one, both);
+        wait(&app, both);
+        assert_unchanged(&app, &current);
+        assert_eq!(app.document_undo_status(SIM), status);
+        assert_eq!(report(&app).unwrap(), bytes);
+        if cancel {
+            assert!(app.cancel_background_action(JOB));
+        }
+        publish(&mut app, both);
+        if cancel {
+            assert_unchanged(&app, &current);
+            assert_eq!(app.document_undo_status(SIM), status);
+            assert_eq!(report(&app).unwrap(), bytes);
+        } else {
+            assert_eq!(model(&app).load_kn, initial.load_kn);
+            assert_eq!(model(&app).max_deflection_mm, initial.max_deflection_mm);
+            assert_eq!(app.document_undo_status(SIM).redo_len, 2);
+            assert_ne!(report(&app).unwrap(), bytes);
+        }
+    }
+    app.handle_event(HostEvent::Redo).unwrap();
+    app.handle_event(HostEvent::Redo).unwrap();
+    let forward = job(&app);
+    publish(&mut app, forward);
+    assert_eq!(model(&app).load_kn, current.load_kn);
+    assert_eq!(model(&app).profile_y, current.profile_y);
+    assert_eq!(app.document_undo_status(SIM), status);
+}
+
+#[test]
+fn saving_the_accepted_beam_and_branching_from_a_pending_undo_keep_their_own_positions() {
+    let mut app = app_with_preview();
+    let first = edit(&mut app, Action::SimAdjustLoad(2.));
+    publish(&mut app, first);
+    let accepted = model(&app).clone();
+    let next = edit(&mut app, Action::SimAdjustLoad(3.));
+    app.mark_document_saved(SIM);
+    assert!(!app.document_undo_status(SIM).dirty);
+    publish(&mut app, next);
+    assert_eq!(model(&app).load_kn, accepted.load_kn + 3.);
+    assert!(app.document_undo_status(SIM).dirty);
+    app.handle_event(HostEvent::Undo).unwrap();
+    let branch = edit(&mut app, Action::SimAdjustStiffness(5.));
+    publish(&mut app, branch);
+    assert_eq!(model(&app).load_kn, accepted.load_kn);
+    assert_eq!(model(&app).stiffness_gpa, accepted.stiffness_gpa + 5.);
+    assert!(!app.can_redo_document(SIM));
+    assert_eq!(app.document_undo_status(SIM).undo_len, 2);
+    app.handle_event(HostEvent::Undo).unwrap();
+    let back = job(&app);
+    publish(&mut app, back);
+    assert!(!app.document_undo_status(SIM).dirty);
+    assert_eq!(model(&app).profile_y, accepted.profile_y);
+}
+
+#[test]
+fn opposing_edits_during_undo_keep_the_history_move_and_its_redo() {
+    let mut app = app_with_preview();
+    let original = model(&app).clone();
+    let change = edit(&mut app, Action::SimAdjustLoad(2.));
+    publish(&mut app, change);
+    app.handle_event(HostEvent::Undo).unwrap();
+    edit(&mut app, Action::SimAdjustStiffness(5.));
+    let last = edit(&mut app, Action::SimAdjustStiffness(-5.));
+    publish(&mut app, last);
+    assert_eq!(model(&app).load_kn, original.load_kn);
+    assert_eq!(model(&app).stiffness_gpa, original.stiffness_gpa);
+    assert_eq!(model(&app).profile_y, original.profile_y);
+    assert_eq!(app.document_undo_status(SIM).undo_len, 0);
+    assert_eq!(app.document_undo_status(SIM).redo_len, 1);
+    assert!(report(&app).is_some());
+}
+
 fn report(app: &App) -> Option<Vec<u8>> {
     app.workspace
         .context
