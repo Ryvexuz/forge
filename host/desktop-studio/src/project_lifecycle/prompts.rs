@@ -77,6 +77,9 @@ impl DesktopStudioApp {
     pub fn cancel_path_request(&mut self) -> bool {
         self.close_file_browser();
         if self.path_requests.cancel() {
+            // A pen press belongs to the prompt until it lifts or the prompt
+            // is dismissed. Never hand a stale drag to the underlying canvas.
+            self.cancel_contact();
             self.mode_status = "Cancelled".into();
             true
         } else {
@@ -94,6 +97,7 @@ impl DesktopStudioApp {
         let Some(req) = self.path_requests.active().cloned() else {
             return Err("No active path request".into());
         };
+        self.cancel_contact();
         let kind = PathKind::from(req.kind);
         match req.phase {
             PathRequestPhase::Editing => {
@@ -445,6 +449,9 @@ impl DesktopStudioApp {
     pub(super) fn prompt_event(&mut self, ev: HostEvent) {
         if self.project.prompt.is_none() {
             return;
+        }
+        if matches!(ev, HostEvent::TextEscape | HostEvent::TextEnter) {
+            self.cancel_contact();
         }
         match ev {
             HostEvent::TextEscape => {
