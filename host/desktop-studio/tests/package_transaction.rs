@@ -27,7 +27,11 @@ impl Scratch {
     }
 
     fn stage(&self) -> Option<PathBuf> {
-        fs::read_dir(&self.0)
+        Self::stage_in(&self.0)
+    }
+
+    fn stage_in(parent: &Path) -> Option<PathBuf> {
+        fs::read_dir(parent)
             .unwrap()
             .map(Result::unwrap)
             .find(|e| {
@@ -177,7 +181,9 @@ fn package_input_guard_rechecks_the_bound_soundtrack_at_final_publication() {
     let job = app.start_game_package(&out, Some(player())).unwrap();
     wait(&app, job);
     assert!(app.bg_pool.job_info(job).unwrap().succeeded);
-    let staged = dir.stage().unwrap().join("new/assets/soundtrack.wav");
+    let staged = Scratch::stage_in(&out)
+        .unwrap()
+        .join("new/assets/soundtrack.wav");
     assert!(fs::read(&sound).unwrap() != fs::read(&staged).unwrap());
     app.bind_media_clip(3, &sound).unwrap();
     let before = assets(&app);
@@ -190,6 +196,7 @@ fn package_input_guard_rechecks_the_bound_soundtrack_at_final_publication() {
     assert!(assets(&app) == before);
     assert_eq!(app.mode_status, status);
     assert!(dir.stage().is_none());
+    assert!(Scratch::stage_in(&out).is_none());
     let mut panel = JobsPanelState::new();
     panel.refresh_from_app(&app).unwrap();
     assert_eq!(panel.job_phase(job), Some(JobPhase::Failed));
@@ -200,6 +207,7 @@ fn package_input_guard_rechecks_the_bound_soundtrack_at_final_publication() {
     );
     assert!(files(&out) == original);
     assert!(dir.stage().is_none());
+    assert!(Scratch::stage_in(&out).is_none());
 }
 
 #[test]
