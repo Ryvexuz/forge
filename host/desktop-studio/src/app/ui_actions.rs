@@ -127,7 +127,7 @@ impl DesktopStudioApp {
         let text = path
             .to_str()
             .ok_or("this mesh path is not valid Unicode and cannot be used in a command")?;
-        let mesh = msh_study::load_msh_file(path, true).map_err(|e| e.to_string())?;
+        let mesh = msh_study::select_msh_file(path).map_err(|e| e.to_string())?;
         let stem = path.file_stem().unwrap_or_default().to_string_lossy();
         let mut name: String = stem
             .chars()
@@ -141,10 +141,14 @@ impl DesktopStudioApp {
             .ok_or("this mesh path mixes both kinds of quotes; rename the file to study it")?;
         let args = format!("{name} {path} steel unit=mm fix=x_min x_max=0:0:-1000");
         self.ask_for_arguments(MSH_STUDY_VERB, &args)?;
-        self.mode_status = format!(
-            "{} tets. Check the unit, supports and loads, then Enter",
-            mesh.tets.len()
+        let status = format!(
+            "{} | {} tets, {} DOFs. Check the assumed unit, supports and loads, then Enter",
+            msh_study::STRESS_WARNING,
+            mesh.tets,
+            mesh.dofs
         );
+        self.command_palette.bind_mesh(mesh)?;
+        self.mode_status = status;
         Ok(())
     }
 

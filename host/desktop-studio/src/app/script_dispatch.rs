@@ -246,6 +246,7 @@ pub(super) enum CommandOrigin {
 /// One tokenized script line.
 struct ScriptLine<'a> {
     origin: CommandOrigin,
+    selected_mesh: Option<&'a crate::msh_study::MeshSelection>,
     number: usize,
     /// The trimmed source text.
     text: &'a str,
@@ -281,13 +282,14 @@ impl DesktopStudioApp {
     /// Mesh imports and game packages finish before the next line, even with
     /// background UI actions enabled. CLI and agent calls use this path too.
     pub fn run_script_text(&mut self, script: &str) -> Result<ScriptOutput, String> {
-        self.run_script_from(script, CommandOrigin::Script)
+        self.run_script_from(script, CommandOrigin::Script, None)
     }
 
     pub(super) fn run_script_from(
         &mut self,
         script: &str,
         origin: CommandOrigin,
+        selected_mesh: Option<&crate::msh_study::MeshSelection>,
     ) -> Result<ScriptOutput, String> {
         self.flush_pending_paint()?;
         let mut out = ScriptOutput::default();
@@ -308,6 +310,7 @@ impl DesktopStudioApp {
             let tokens: Vec<&str> = tokens.iter().map(AsRef::as_ref).collect();
             let line = ScriptLine {
                 origin,
+                selected_mesh,
                 number,
                 text,
                 tokens: &tokens,

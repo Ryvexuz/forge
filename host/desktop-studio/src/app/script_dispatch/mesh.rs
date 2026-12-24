@@ -75,6 +75,10 @@ pub(super) fn prepare_msh_study(line: &ScriptLine<'_>) -> Result<LiveRun, String
     };
     spec.validate().map_err(|e| e.to_string())?;
     let path = std::path::absolute(path).map_err(|e| format!("bad mesh path '{path}': {e}"))?;
+    let selection = line.selected_mesh.cloned();
+    if selection.as_ref().is_some_and(|input| input.path != path) {
+        return Err("the selected MSH path changed. Choose the mesh again".into());
+    }
     if !path.is_file() {
         return Err(format!("No MSH file at {}", path.display()));
     }
@@ -83,13 +87,25 @@ pub(super) fn prepare_msh_study(line: &ScriptLine<'_>) -> Result<LiveRun, String
         name: name.to_owned(),
         bridge: Box::new(move |ctx, dir, db| {
             ctx.live_step(0.1, "loading and solving the MSH study")?;
-            let out = msh_study::run_msh_file_study(&path, &spec, dir.begin()?, db)
-                .map_err(|e| e.to_string())?;
+            let (out, source_sha256) = msh_study::run_selected_msh_study(
+                &path,
+                &spec,
+                selection.as_ref(),
+                dir.begin()?,
+                db,
+            )
+            .map_err(|e| e.to_string())?;
             ctx.live_step(0.8, "collecting MSH results")?;
             let solution = &out.solution;
             Ok(LiveOutput {
                 reply: format!(
-                    "report={};mesh={};tets={};max_displacement_mm={:.6};peak_mpa={:.3}",
+                    "mesh_warning={};source_sha256={source_sha256};input_length_unit={};\
+                     topology=tet4;dofs={};max_dofs={};report={};mesh={};tets={};\
+                     max_displacement_mm={:.6};peak_mpa={:.3}",
+                    msh_study::STRESS_WARNING,
+                    solution.input_length_unit,
+                    3 * solution.mesh.nodes.len(),
+                    msh_study::MAX_DOFS,
                     out.report.uri,
                     out.result_mesh.uri,
                     solution.mesh.tets.len(),
