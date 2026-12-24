@@ -111,6 +111,7 @@ impl DesktopStudioApp {
         target: PackageTarget,
         exe_override: Option<&Path>,
     ) -> Result<String, String> {
+        target.check_sources(self)?;
         let mut inputs = self.package_inputs()?;
         let player = PlayerSource::capture(exe_override)?;
         let package = target.stage(&mut inputs, player, &|_, _| Ok(()))?;
@@ -123,7 +124,7 @@ impl DesktopStudioApp {
         inputs: &PackageInputs,
     ) -> Result<String, String> {
         self.verify_invariants()?;
-        let status = package.publish()?;
+        let status = package.publish(self)?;
         self.record_package(inputs);
         Ok(inputs.publication_status(status))
     }
@@ -160,6 +161,7 @@ impl DesktopStudioApp {
         exe_override: Option<&Path>,
     ) -> Result<u64, String> {
         self.check_action_free(BackgroundAction::PackageGame)?;
+        target.check_sources(self)?;
         let mut inputs = self.package_inputs()?;
         // Resolve once at dispatch. A missing player still reports through
         // Jobs like other build errors, even if it appears while queued.
@@ -1131,6 +1133,14 @@ struct PackageTarget {
 }
 
 impl PackageTarget {
+    /// A verified package can itself supply Studio's open project or a clip.
+    /// Only its members are replaced. Other files beside them remain usable.
+    fn check_sources(&self, app: &DesktopStudioApp) -> Result<(), String> {
+        let paths: Vec<_> = members().map(|name| self.dir.join(name)).collect();
+        app.export_sources()
+            .check_outputs(paths.iter().map(PathBuf::as_path))
+    }
+
     fn update(path: &Path) -> Result<Self, String> {
         Self::capture(path, true, None)
     }
@@ -1240,7 +1250,7 @@ struct StagedPackage {
 }
 
 impl StagedPackage {
-    fn publish(self) -> Result<String, String> {
+    fn publish(self, app: &DesktopStudioApp) -> Result<String, String> {
         self.folder.check_owner()?;
         let new = self.folder.file(NEW_PACKAGE);
         if inspect_stage(&new)? != self.verified {
@@ -1248,6 +1258,8 @@ impl StagedPackage {
         }
         self.target.check()?;
         self.player.check()?;
+        // A binding or Save As can change even after a worker is ready.
+        self.target.check_sources(app)?;
         let dir = &self.target.dir;
         if entry(dir)?.is_none() || (cfg!(unix) && self.target.prompt_status.is_some()) {
             fs::rename(&new, dir).map_err(|e| {

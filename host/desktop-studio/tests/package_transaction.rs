@@ -27,7 +27,11 @@ impl Scratch {
     }
 
     fn stage(&self) -> Option<PathBuf> {
-        fs::read_dir(&self.0)
+        Self::stage_in(&self.0)
+    }
+
+    fn stage_in(parent: &Path) -> Option<PathBuf> {
+        fs::read_dir(parent)
             .unwrap()
             .map(Result::unwrap)
             .find(|e| {
@@ -114,6 +118,96 @@ fn wait(app: &DesktopStudioApp, job: u64) {
         );
         std::thread::sleep(Duration::from_millis(2));
     }
+}
+
+#[test]
+fn package_input_guard_keeps_its_reopened_session_until_saved_elsewhere() {
+    let dir = Scratch::new();
+    let out = dir.0.join("portable");
+    DesktopStudioApp::new_cpu_preview()
+        .export_portable_game_package(&out, Some(player()))
+        .unwrap();
+    let session = out.join("assets/session.bssession");
+    let mut app = DesktopStudioApp::new_cpu_preview();
+    app.open_project(&session).unwrap();
+    app.cycle_biome();
+    let original = files(&out);
+    let before = assets(&app);
+    let result = app.run_script_text(&format!("package_game '{}'", out.display()));
+    assert!(
+        files(&out) == original,
+        "the package replaced the open project"
+    );
+    let err = result.unwrap_err();
+    assert!(
+        err.contains("open project") && err.contains("session.bssession"),
+        "{err}"
+    );
+    let err = app.start_game_package(&out, Some(player())).unwrap_err();
+    assert!(err.contains("open project"), "{err}");
+    assert!(dir.stage().is_none());
+    assert!(assets(&app) == before);
+    assert_eq!(app.project_path(), Some(session.clone()));
+
+    // A real Save As releases the old name. Preserve that editable copy
+    // even when it lives in the package folder beside the owned files.
+    let editable = out.join("assets/editable.bssession");
+    app.save_project_as(&editable).unwrap();
+    let copy = fs::read(&editable).unwrap();
+    app.export_portable_game_package(&out, Some(player()))
+        .unwrap();
+    verify_portable_game_package(&out).unwrap();
+    assert_ne!(
+        fs::read(&session).unwrap(),
+        original[Path::new("assets/session.bssession")]
+    );
+    assert!(fs::read(&editable).unwrap() == copy);
+    assert_eq!(app.project_path(), Some(editable));
+}
+
+#[test]
+fn package_input_guard_rechecks_the_bound_soundtrack_at_final_publication() {
+    use desktop_studio::jobs_panel::{JobPhase, JobsPanelState};
+
+    let dir = Scratch::new();
+    let out = dir.0.join("portable");
+    DesktopStudioApp::new_cpu_preview()
+        .export_portable_game_package(&out, Some(player()))
+        .unwrap();
+    let original = files(&out);
+    let sound = out.join("assets/soundtrack.wav");
+    let mut app = DesktopStudioApp::new_cpu_preview();
+    app.run_script_text("set_audio_fx lowpass").unwrap();
+    let job = app.start_game_package(&out, Some(player())).unwrap();
+    wait(&app, job);
+    assert!(app.bg_pool.job_info(job).unwrap().succeeded);
+    let staged = Scratch::stage_in(&out)
+        .unwrap()
+        .join("new/assets/soundtrack.wav");
+    assert!(fs::read(&sound).unwrap() != fs::read(&staged).unwrap());
+    app.bind_media_clip(3, &sound).unwrap();
+    let before = assets(&app);
+    let status = app.mode_status.clone();
+    app.step_and_render().unwrap();
+    assert!(
+        files(&out) == original,
+        "the package replaced a clip's audio"
+    );
+    assert!(assets(&app) == before);
+    assert_eq!(app.mode_status, status);
+    assert!(dir.stage().is_none());
+    assert!(Scratch::stage_in(&out).is_none());
+    let mut panel = JobsPanelState::new();
+    panel.refresh_from_app(&app).unwrap();
+    assert_eq!(panel.job_phase(job), Some(JobPhase::Failed));
+    let err = app.start_game_package(&out, Some(player())).unwrap_err();
+    assert!(
+        err.contains("bound footage") && err.contains("soundtrack.wav"),
+        "{err}"
+    );
+    assert!(files(&out) == original);
+    assert!(dir.stage().is_none());
+    assert!(Scratch::stage_in(&out).is_none());
 }
 
 #[test]
