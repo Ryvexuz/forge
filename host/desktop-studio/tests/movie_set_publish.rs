@@ -100,7 +100,7 @@ impl Files {
                 .unwrap()
                 .map(|entry| entry.unwrap().path())
                 .collect::<Vec<_>>();
-            assert_eq!(entries, [path.clone()]);
+            assert_eq!(entries.as_slice(), std::slice::from_ref(path));
             assert!(fs::metadata(path).unwrap().len() > 0);
         }
     }
@@ -219,7 +219,7 @@ fn check_set(files: &Files, report: &DeliveryReport) {
     let movie_pcm = decode(&files.movie, &["-vn", "-c:a", "pcm_s16le", "-f", "s16le"]);
     assert_eq!(movie_pcm.len(), PER_FRAME * 2 * 4);
     assert_eq!(movie_pcm, sidecar.data);
-    for (index, sample) in movie_pcm.chunks_exact(4).enumerate() {
+    for (index, sample) in movie_pcm.as_chunks::<4>().0.iter().enumerate() {
         let left = i16::from_le_bytes(sample[..2].try_into().unwrap());
         let right = i16::from_le_bytes(sample[2..].try_into().unwrap());
         let expected = if index < PER_FRAME {
