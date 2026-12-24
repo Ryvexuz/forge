@@ -72,10 +72,12 @@ impl StudioAssetSync {
             .map_err(|e| format!("create cache root {}: {e}", cache_root.display()))?;
 
         let db_dir = cache_root.join("asset_db");
-        let db = if db_dir.join("manifest.txt").is_file() {
-            AssetDb::load_from_dir(&db_dir).unwrap_or_else(|_| AssetDb::new())
-        } else {
-            AssetDb::new()
+        let manifest = db_dir.join("manifest.txt");
+        let db = match std::fs::symlink_metadata(&manifest) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => AssetDb::new(),
+            Err(error) => return Err(format!("inspect {}: {error}", manifest.display())),
+            Ok(_) => AssetDb::load_from_dir(&db_dir)
+                .map_err(|error| format!("load watched mirror {}: {error}", db_dir.display()))?,
         };
         let derived_cache = DerivedCache::open(cache_root.join("derived_cache"))
             .map_err(|e| format!("open DerivedCache failed: {e}"))?;
@@ -109,72 +111,132 @@ impl StudioAssetSync {
         target: Option<&mut AssetDb>,
         inspector: &mut ViewportInspectorState,
     ) -> Result<Vec<(String, AssetKind, PathBuf)>, String> {
-        let mirrored = target.is_some();
-        let db: &mut AssetDb = match target {
-            Some(db) => db,
-            None => &mut self.db,
-        };
-        let change_set = self
-            .watcher
-            .poll_with_cache(db, &mut self.derived_cache)
-            .map_err(|e| format!("AssetWatcher poll failed: {e}"))?;
+        self.poll_for_project(target, inspector, false)
+    }
 
+    pub(crate) fn poll_for_project(
+        &mut self,
+        target: Option<&mut AssetDb>,
+        inspector: &mut ViewportInspectorState,
+        replay: bool,
+    ) -> Result<Vec<(String, AssetKind, PathBuf)>, String> {
+        // Poll a candidate so that even the watched file stamps and the
+        // subscribers' coalesced event queues advance only after persistence.
+        // AssetDb clones share immutable payloads with the live document.
+        let mut watcher = self.watcher.clone();
+        let mut candidate = target.as_deref().unwrap_or(&self.db).clone();
+        let changes = watcher
+            .poll_with_cache(&mut candidate, &mut self.derived_cache)
+            .map_err(|e| format!("AssetWatcher poll failed: {e}"))?;
+        let mut mirror = (target.is_some() && !changes.is_empty()).then(|| self.db.clone());
+        let mut reloaded = BTreeMap::new();
+        for change in &changes.changes {
+            if change.change == WatchChangeKind::Deleted {
+                if let Some(mirror) = &mut mirror {
+                    mirror.remove_by_uri(&change.uri);
+                }
+                continue;
+            }
+            let id = change
+                .asset_id
+                .ok_or_else(|| format!("missing watched asset {}", change.uri))?;
+            let provenance = ProvenanceRecord::new(
+                "desktop-studio",
+                "wave3",
+                "asset_watcher_ingest",
+                vec![change.sha256.clone()],
+                BTreeMap::from([("uri".to_string(), change.uri.clone())]),
+            );
+            candidate
+                .set_provenance(id, provenance.clone())
+                .map_err(|e| e.to_string())?;
+            if let Some(mirror) = &mut mirror {
+                let rec = candidate.get(id).expect("just set provenance");
+                let stored = mirror.upsert(
+                    &rec.uri,
+                    rec.kind,
+                    rec.payload.to_vec(),
+                    rec.metadata.clone(),
+                );
+                mirror
+                    .set_provenance(stored, provenance)
+                    .map_err(|e| e.to_string())?;
+            }
+            reloaded.insert(change.uri.clone(), (change.kind, change.path.clone()));
+        }
+
+        // A project replacement can retain the same watched records while
+        // losing the canvas, viewport or material that consumed them. Also
+        // repair a replacement AssetDb supplied directly to poll_changes_into.
+        if replay || target.is_some() {
+            for rec in self.db.records() {
+                let Some(state) = watcher.state(&rec.uri) else {
+                    continue;
+                };
+                if reloaded.contains_key(&rec.uri) {
+                    continue;
+                }
+                let provenance = self.db.provenance(rec.id);
+                if !replay
+                    && candidate.get_by_uri(&rec.uri).is_some_and(|current| {
+                        current.kind == rec.kind
+                            && current.content_hash == rec.content_hash
+                            && current.metadata == rec.metadata
+                            && candidate.provenance(current.id) == provenance
+                    })
+                {
+                    continue;
+                }
+                if target.is_some() {
+                    let id = candidate.upsert(
+                        &rec.uri,
+                        rec.kind,
+                        rec.payload.to_vec(),
+                        rec.metadata.clone(),
+                    );
+                    if let Some(source) = provenance {
+                        candidate
+                            .set_provenance(id, source.clone())
+                            .map_err(|e| e.to_string())?;
+                    }
+                }
+                reloaded.insert(rec.uri.clone(), (rec.kind, state.path.clone()));
+            }
+        }
+
+        if !changes.is_empty() {
+            mirror
+                .as_ref()
+                .unwrap_or(&candidate)
+                .save_to_dir(&self.db_dir)
+                .map_err(|e| {
+                    format!("AssetDb save_to_dir {} failed: {e}", self.db_dir.display())
+                })?;
+        }
+        if let Some(db) = target {
+            if !changes.is_empty() || !reloaded.is_empty() {
+                *db = candidate;
+            }
+            if let Some(mirror) = mirror {
+                self.db = mirror;
+            }
+        } else if !changes.is_empty() {
+            self.db = candidate;
+        }
+        self.watcher = watcher;
         inspector.watcher.enabled = true;
         inspector.watcher.watched_root = self.root.display().to_string();
         inspector.watcher.tracked_files = self.watcher.tracked_count();
         inspector.watcher.poll_count += 1;
-
-        let mut reloaded = Vec::new();
-        let mut mirror = Vec::new();
-        for ch in &change_set.changes {
-            if matches!(
-                ch.change,
-                WatchChangeKind::Created | WatchChangeKind::Modified
-            ) {
-                let mut pmap = BTreeMap::new();
-                pmap.insert("uri".to_string(), ch.uri.clone());
-                let prov = ProvenanceRecord::new(
-                    "desktop-studio",
-                    "wave3",
-                    "asset_watcher_ingest",
-                    vec![ch.sha256.clone()],
-                    pmap,
-                );
-                if let Some(id) = ch.asset_id {
-                    let _ = db.set_provenance(id, prov.clone());
-                    if mirrored && let Some(rec) = db.get(id) {
-                        mirror.push((
-                            ch.uri.clone(),
-                            Some((rec.kind, rec.payload.to_vec(), rec.metadata.clone(), prov)),
-                        ));
-                    }
-                }
-                inspector.watcher.reload_count += 1;
-                inspector.watcher.last_reloaded_uri = ch.uri.clone();
-                reloaded.push((ch.uri.clone(), ch.kind, ch.path.clone()));
-            } else if mirrored {
-                mirror.push((ch.uri.clone(), None));
-            }
-        }
-        for (uri, record) in mirror {
-            match record {
-                Some((kind, payload, metadata, prov)) => {
-                    let id = self.db.upsert(uri, kind, payload, metadata);
-                    let _ = self.db.set_provenance(id, prov);
-                }
-                None => {
-                    let _ = self.db.remove_by_uri(&uri);
-                }
-            }
-        }
-
-        if !change_set.is_empty() {
-            self.db
-                .save_to_dir(&self.db_dir)
-                .map_err(|e| format!("AssetDb save_to_dir failed: {e}"))?;
+        inspector.watcher.reload_count += reloaded.len() as u64;
+        if let Some((uri, _)) = reloaded.last_key_value() {
+            inspector.watcher.last_reloaded_uri.clone_from(uri);
         }
         self.sync_cache_telemetry(inspector);
-        Ok(reloaded)
+        Ok(reloaded
+            .into_iter()
+            .map(|(uri, (kind, path))| (uri, kind, path))
+            .collect())
     }
 
     pub fn sync_cache_telemetry(&self, inspector: &mut ViewportInspectorState) {

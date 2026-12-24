@@ -156,7 +156,7 @@ use adaptive_geom::{
 };
 use background_jobs::BackgroundComputePool;
 use editor_shell::viewport_state::{ViewportAovMode, ViewportInspectorState, ViewportQualityMode};
-use live_viewport::{LiveViewportEngine, StudioAssetSync, decode_ppm_rgba8};
+use live_viewport::{LiveViewportEngine, StudioAssetSync};
 use gpu::visbuffer::{GpuDagCutStats, GpuVisBufferRenderer};
 use live_link::level::{LevelBiome, LevelEntity, SculptStamp, TerrainHeightfield};
 use crate::studio_shell::{
@@ -376,6 +376,7 @@ pub struct DesktopStudioApp {
     pub viewport_inspector: ViewportInspectorState,
     pub live_viewport: Option<LiveViewportEngine>,
     pub asset_sync: Option<StudioAssetSync>,
+    watch_delivery: asset_live_sync::WatchDelivery,
     pub bg_pool: BackgroundComputePool,
     /// Pending Dev workspace Cargo run on `bg_pool` (GAP-11).
     dev_cargo: Option<dev_jobs::DevCargoJob>,
@@ -627,6 +628,7 @@ impl DesktopStudioApp {
             viewport_inspector: ViewportInspectorState::default(),
             live_viewport: None,
             asset_sync: None,
+            watch_delivery: Default::default(),
             bg_pool: BackgroundComputePool::new(),
             dev_cargo: None,
             cached_occt_cad_vis_mesh: None,
@@ -1100,61 +1102,8 @@ impl DesktopStudioApp {
         let mut sync = StudioAssetSync::open(watch_root, cache_root)?;
         let _ = sync.poll_changes(&mut self.viewport_inspector)?;
         self.asset_sync = Some(sync);
+        self.watch_delivery = asset_live_sync::WatchDelivery::attached(&self.session_identity);
         Ok(())
-    }
-
-    /// Polls `AssetWatcher`, reloads modified `.ppm`/`.png`/material files seamlessly into the GPU
-    /// viewport, invalidates `DerivedCache`, and persists `AssetDb` to disk.
-    pub fn poll_asset_watcher(&mut self) -> Result<usize, String> {
-        let Some(ref mut sync) = self.asset_sync else {
-            return Ok(0);
-        };
-        let changes = if sync.unified {
-            sync.poll_changes_into(
-                Some(&mut self.workspace.context.doc.db),
-                &mut self.viewport_inspector,
-            )?
-        } else {
-            sync.poll_changes(&mut self.viewport_inspector)?
-        };
-        if changes.is_empty() {
-            return Ok(0);
-        }
-
-        let mut applied = 0usize;
-        for (uri, kind, path) in &changes {
-            let ext = path
-                .extension()
-                .and_then(|e| e.to_str())
-                .map(|s| s.to_ascii_lowercase())
-                .unwrap_or_default();
-            if (*kind == asset_db::AssetKind::Texture || ext == "ppm")
-                && ext == "ppm"
-                && let Ok(bytes) = std::fs::read(path)
-                && let Ok((w, h, rgba)) = decode_ppm_rgba8(&bytes)
-            {
-                if let Some(ref mut engine) = self.live_viewport {
-                    engine.reload_albedo_texture_rgba8(w, h, &rgba)?;
-                }
-                self.viewport_inspector.reset_accumulation();
-                self.mode_status = format!("reloaded tex {uri}");
-                applied += 1;
-            } else if ext == "png" {
-                if self.apply_watched_png(uri, path)? {
-                    applied += 1;
-                }
-            } else if ext == "mat" || ext == "txt" {
-                if let Ok(text) = std::fs::read_to_string(path) {
-                    self.apply_watched_material_override(&text)?;
-                    self.mode_status = format!("reloaded mat {uri}");
-                    applied += 1;
-                }
-            } else {
-                self.viewport_inspector.reset_accumulation();
-                applied += 1;
-            }
-        }
-        Ok(applied)
     }
 
     fn apply_watched_material_override(&mut self, text: &str) -> Result<(), String> {
