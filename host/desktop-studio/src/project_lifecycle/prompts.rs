@@ -12,7 +12,7 @@ use crate::{
         check_parent_folder, check_writable_target, normalize_request_path, target_exists,
         validate_read_target,
     },
-    viewport::rgb,
+    viewport::{StudioFramebuffer, rgb},
     win32_host::HostEvent,
 };
 use std::path::{Path, PathBuf};
@@ -30,6 +30,68 @@ pub(super) struct Prompt {
     /// Unsaved documents named by a discard confirmation, listed once when
     /// it opens rather than on every frame.
     unsaved: String,
+}
+
+/// Keep the visual target and the event target together. A second press at
+/// the editing position must never approve an overwrite or discard.
+struct PromptLayout {
+    top: i32,
+    confirm: UiRect,
+    cancel: UiRect,
+}
+
+impl PromptLayout {
+    const STANDARD: Self = Self::at(230);
+
+    const fn at(top: i32) -> Self {
+        Self {
+            top,
+            confirm: UiRect::new(330, top + 170, 260, 40),
+            cancel: UiRect::new(610, top + 170, 200, 40),
+        }
+    }
+
+    fn for_path(phase: &PathRequestPhase) -> Self {
+        match phase {
+            PathRequestPhase::Editing => Self::STANDARD,
+            PathRequestPhase::ConfirmOverwrite { .. }
+            | PathRequestPhase::ConfirmDiscardUnsaved { .. } => Self::at(280),
+        }
+    }
+
+    fn button_event(&self, event: HostEvent) -> HostEvent {
+        // The mouse also sends Click before the down. Handle just the down,
+        // shared with pen taps, so one contact can only submit once.
+        match event {
+            HostEvent::ViewportPointerDown {
+                x,
+                y,
+                right_button: false,
+                ..
+            } => {
+                if self.confirm.contains(x, y) {
+                    HostEvent::TextEnter
+                } else if self.cancel.contains(x, y) {
+                    HostEvent::TextEscape
+                } else {
+                    event
+                }
+            }
+            _ => event,
+        }
+    }
+
+    fn draw_header(&self, fb: &mut StudioFramebuffer, header: &str, title: &str) {
+        fb.fill_rounded_rect(300, self.top, 680, 230, 12, rgb(25, 34, 49));
+        fb.stroke_rounded_rect(300, self.top, 680, 230, 12, rgb(42, 50, 68));
+        fb.draw_text(330, self.top + 24, 1, header, rgb(255, 188, 63));
+        fb.draw_text(330, self.top + 52, 2, title, rgb(237, 242, 250));
+    }
+
+    fn draw_buttons(&self, fb: &mut StudioFramebuffer, label: &str) {
+        draw_button(fb, self.confirm, label, rgb(255, 188, 63), true);
+        draw_button(fb, self.cancel, "CANCEL  [ESC]", rgb(173, 195, 221), false);
+    }
 }
 
 impl DesktopStudioApp {
@@ -430,6 +492,7 @@ impl DesktopStudioApp {
         if self.project.prompt.is_none() {
             return;
         }
+        let ev = PromptLayout::STANDARD.button_event(ev);
         if matches!(ev, HostEvent::TextEscape | HostEvent::TextEnter) {
             self.cancel_contact();
         }
@@ -451,7 +514,10 @@ impl DesktopStudioApp {
         if self.file_browser_event(ev) {
             return;
         }
-        match ev {
+        let Some(request) = self.path_requests.active() else {
+            return;
+        };
+        match PromptLayout::for_path(&request.phase).button_event(ev) {
             HostEvent::ViewportPointerDown {
                 x,
                 y,
@@ -481,23 +547,15 @@ impl DesktopStudioApp {
             let fb = &mut self.framebuffer;
             let ink = rgb(237, 242, 250);
             let muted = rgb(173, 195, 221);
-            let accent = rgb(255, 188, 63);
-            fb.fill_rounded_rect(300, 230, 680, 230, 12, rgb(25, 34, 49));
-            fb.stroke_rounded_rect(300, 230, 680, 230, 12, rgb(42, 50, 68));
-            fb.draw_text(
-                330,
-                254,
-                1,
-                "B R O A D S W O R D    /    P R O J E C T",
-                accent,
-            );
-            fb.draw_text(330, 282, 2, title, ink);
+            let layout = PromptLayout::STANDARD;
+            layout.draw_header(fb, "B R O A D S W O R D    /    P R O J E C T", title);
+            let body_y = layout.top + 92;
             match prompt.kind {
                 PromptKind::ConfirmNew => {
-                    fb.draw_text(330, 322, 1, &format!("Unsaved: {names}"), muted);
+                    fb.draw_text(330, body_y, 1, &format!("Unsaved: {names}"), muted);
                     fb.draw_text(
                         330,
-                        342,
+                        body_y + 20,
                         1,
                         "Start a new untitled project and discard them?",
                         ink,
@@ -506,22 +564,9 @@ impl DesktopStudioApp {
             }
             if let Some(error) = &prompt.error {
                 let error: String = error.chars().take(96).collect();
-                fb.draw_text(330, 370, 1, &error, rgb(255, 135, 114));
+                fb.draw_text(330, body_y + 48, 1, &error, rgb(255, 135, 114));
             }
-            draw_button(
-                fb,
-                UiRect::new(330, 400, 260, 40),
-                "CONFIRM  [ENTER]",
-                accent,
-                true,
-            );
-            draw_button(
-                fb,
-                UiRect::new(610, 400, 200, 40),
-                "CANCEL  [ESC]",
-                muted,
-                false,
-            );
+            layout.draw_buttons(fb, "CONFIRM  [ENTER]");
             return fb.fnv1a_hash();
         }
 
@@ -533,15 +578,13 @@ impl DesktopStudioApp {
         let fb = &mut self.framebuffer;
         let ink = rgb(237, 242, 250);
         let muted = rgb(173, 195, 221);
-        let accent = rgb(255, 188, 63);
-        fb.fill_rounded_rect(300, 230, 680, 230, 12, rgb(25, 34, 49));
-        fb.stroke_rounded_rect(300, 230, 680, 230, 12, rgb(42, 50, 68));
-        fb.draw_text(330, 254, 1, header, accent);
-        fb.draw_text(330, 282, 2, title, ink);
+        let layout = PromptLayout::for_path(&req.phase);
+        layout.draw_header(fb, header, title);
+        let body_y = layout.top + 92;
         let mut confirm_label = "CONFIRM  [ENTER]";
         match &req.phase {
             PathRequestPhase::Editing => {
-                fb.fill_rect(330, 322, 620, 34, rgb(13, 19, 30));
+                fb.fill_rect(330, body_y, 620, 34, rgb(13, 19, 30));
                 let shown: String = {
                     let chars: Vec<char> = req.text.chars().collect();
                     let tail = chars.len().saturating_sub(84);
@@ -552,30 +595,30 @@ impl DesktopStudioApp {
                     s.push('_');
                     s
                 };
-                fb.draw_text(342, 334, 1, &shown, ink);
+                fb.draw_text(342, body_y + 12, 1, &shown, ink);
             }
             PathRequestPhase::ConfirmOverwrite { target } => {
                 confirm_label = "OVERWRITE  [ENTER]";
                 fb.draw_text(
                     330,
-                    322,
+                    body_y,
                     1,
                     &format!("Existing file: {}", file_label(target)),
                     muted,
                 );
                 fb.draw_text(
                     330,
-                    342,
+                    body_y + 20,
                     1,
                     "Overwrite this file? Enter confirms, Esc cancels.",
                     ink,
                 );
             }
             PathRequestPhase::ConfirmDiscardUnsaved { target, unsaved } => {
-                fb.draw_text(330, 322, 1, &format!("Unsaved: {unsaved}"), muted);
+                fb.draw_text(330, body_y, 1, &format!("Unsaved: {unsaved}"), muted);
                 fb.draw_text(
                     330,
-                    342,
+                    body_y + 20,
                     1,
                     &format!("Open {} and discard them?", file_label(target)),
                     ink,
@@ -584,27 +627,20 @@ impl DesktopStudioApp {
         }
         if let Some(error) = &req.error {
             let error: String = error.chars().take(96).collect();
-            fb.draw_text(330, 370, 1, &error, rgb(255, 135, 114));
+            fb.draw_text(330, body_y + 48, 1, &error, rgb(255, 135, 114));
         } else if req.phase == PathRequestPhase::Editing {
-            fb.draw_text(330, 370, 1, "Type a path, or press Down to browse", muted);
+            fb.draw_text(
+                330,
+                body_y + 48,
+                1,
+                "Type a path, or press Down to browse",
+                muted,
+            );
         }
         if req.phase == PathRequestPhase::Editing {
             draw_button(fb, PATH_BROWSE_BTN, "BROWSE  [DOWN]", muted, false);
         }
-        draw_button(
-            fb,
-            UiRect::new(330, 400, 260, 40),
-            confirm_label,
-            accent,
-            true,
-        );
-        draw_button(
-            fb,
-            UiRect::new(610, 400, 200, 40),
-            "CANCEL  [ESC]",
-            muted,
-            false,
-        );
+        layout.draw_buttons(fb, confirm_label);
         self.draw_file_browser()
     }
 }

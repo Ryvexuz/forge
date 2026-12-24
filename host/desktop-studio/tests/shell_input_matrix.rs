@@ -488,3 +488,197 @@ fn failed_and_successful_status_keep_the_second_line_visible_in_the_palette() {
         }
     }
 }
+
+// A left press is two host events. Only the pointer down should submit a prompt.
+fn click(a: &mut App, x: i32, y: i32) {
+    dispatch(a, E::Click { x, y });
+    dispatch(
+        a,
+        E::ViewportPointerDown {
+            x,
+            y,
+            right_button: false,
+            shift: false,
+        },
+    );
+    dispatch(a, E::ViewportPointerUp);
+}
+
+#[test]
+fn prompt_cancel_with_pen_releases_the_contact_before_returning_to_paint() {
+    let mut a = app(StudioTheme::HighContrast);
+    dispatch(&mut a, E::SelectStudio(StudioId::ImageTexture));
+    let before = a.workspace.interactive.paint.pixels.clone();
+    dispatch(&mut a, E::SaveProjectAs);
+    a.step_and_render().unwrap();
+    check_button(
+        a.framebuffer(),
+        UiRect::new(610, 400, 200, 40),
+        "CANCEL  [ESC]",
+        false,
+    );
+    dispatch(&mut a, pen(PenPhase::Down, 710, 420));
+    assert!(a.project_prompt().is_none());
+    assert!(!a.pen_active);
+    dispatch(&mut a, pen(PenPhase::Move, 32, 144));
+    dispatch(&mut a, pen(PenPhase::Up, 32, 144));
+    assert_eq!(a.workspace.interactive.paint.pixels, before);
+}
+
+#[test]
+fn prompt_confirm_respects_its_edges_and_keeps_validation_errors_editable() {
+    let mut a = app(StudioTheme::DarkForge);
+    dispatch(&mut a, E::SaveProjectAs);
+    a.step_and_render().unwrap();
+    check_button(
+        a.framebuffer(),
+        UiRect::new(330, 400, 260, 40),
+        "CONFIRM  [ENTER]",
+        true,
+    );
+    for (x, y) in [
+        (329, 420),
+        (590, 420),
+        (450, 399),
+        (450, 440),
+        (609, 420),
+        (810, 420),
+    ] {
+        click(&mut a, x, y);
+        assert_eq!(a.project_prompt().unwrap().2, None);
+    }
+    dispatch(
+        &mut a,
+        E::ViewportPointerDown {
+            x: 450,
+            y: 420,
+            right_button: true,
+            shift: false,
+        },
+    );
+    dispatch(&mut a, E::ViewportPointerUp);
+    assert_eq!(a.project_prompt().unwrap().2, None);
+    click(&mut a, 330, 400);
+    let (_, text, error) = a.project_prompt().unwrap();
+    assert!(text.is_empty());
+    assert_eq!(error, Some("Type a project path"));
+    assert_eq!(error, Some(a.mode_status.as_str()));
+    committed(&mut a, "x");
+    assert_eq!(a.project_prompt(), Some(("Save project as", "x", None)));
+    click(&mut a, 809, 439);
+    assert!(a.project_prompt().is_none());
+    assert!(a.project_path().is_none());
+}
+
+#[test]
+fn prompt_new_project_cancel_keeps_changes_and_confirm_resets() {
+    let mut a = app(StudioTheme::HighContrast);
+    a.place_entity_at_norm(0.5, 0.5, live_link::level::LevelEntityKind::Crystal)
+        .unwrap();
+    assert!(a.project_is_dirty());
+    dispatch(&mut a, E::NewProject);
+    assert_eq!(a.project_prompt().unwrap().0, "Discard unsaved changes");
+    a.step_and_render().unwrap();
+    check_button(
+        a.framebuffer(),
+        UiRect::new(330, 400, 260, 40),
+        "CONFIRM  [ENTER]",
+        true,
+    );
+    check_button(
+        a.framebuffer(),
+        UiRect::new(610, 400, 200, 40),
+        "CANCEL  [ESC]",
+        false,
+    );
+    click(&mut a, 610, 400);
+    assert!(a.project_prompt().is_none());
+    assert!(a.project_is_dirty());
+    dispatch(&mut a, E::NewProject);
+    dispatch(&mut a, pen(PenPhase::Down, 450, 420));
+    dispatch(&mut a, pen(PenPhase::Up, 450, 420));
+    assert!(a.project_prompt().is_none());
+    assert!(!a.project_is_dirty());
+    assert!(a.project_path().is_none());
+}
+
+#[test]
+fn prompt_double_click_cannot_overwrite_and_browser_consumes_pointer_input_first() {
+    let dir = WorkDir::new();
+    let path = dir.0.join("existing.bssession");
+    fs::write(&path, b"existing").unwrap();
+    let mut a = app(StudioTheme::DarkForge);
+    dispatch(&mut a, E::SaveProjectAs);
+    committed(&mut a, path.to_str().unwrap());
+    click(&mut a, 890, 420);
+    assert!(a.file_browser().is_some());
+    click(&mut a, 710, 420);
+    assert!(a.file_browser().is_some());
+    dispatch(&mut a, E::TextEscape);
+    assert!(a.file_browser().is_none());
+    assert_eq!(a.project_prompt().unwrap().1, path.to_str().unwrap());
+    click(&mut a, 450, 420);
+    assert_eq!(a.project_prompt().unwrap().0, "Confirm overwrite");
+    click(&mut a, 450, 420);
+    assert_eq!(a.project_prompt().unwrap().0, "Confirm overwrite");
+    assert_eq!(fs::read(&path).unwrap(), b"existing");
+    assert!(a.project_path().is_none());
+    a.step_and_render().unwrap();
+    check_button(
+        a.framebuffer(),
+        UiRect::new(330, 450, 260, 40),
+        "OVERWRITE  [ENTER]",
+        true,
+    );
+    click(&mut a, 450, 470);
+    assert!(a.project_prompt().is_none());
+    assert_eq!(a.project_path().as_deref(), Some(path.as_path()));
+    let mut check = app(StudioTheme::DarkForge);
+    check.open_project(&path).unwrap();
+}
+
+#[test]
+fn prompt_open_requires_a_separate_discard_and_keeps_the_old_project_on_cancel() {
+    let dir = WorkDir::new();
+    let path = dir.0.join("other.bssession");
+    app(StudioTheme::DarkForge).save_project_as(&path).unwrap();
+    let mut a = app(StudioTheme::HighContrast);
+    a.place_entity_at_norm(0.5, 0.5, live_link::level::LevelEntityKind::Crystal)
+        .unwrap();
+    let dirty = a.unsaved_documents();
+    assert!(dirty.contains(&"Terrain level"));
+
+    ctrl(&mut a, 'O');
+    committed(&mut a, path.to_str().unwrap());
+    click(&mut a, 589, 439);
+    click(&mut a, 589, 439);
+    assert_eq!(a.project_prompt().unwrap().0, "Discard unsaved changes");
+    assert_eq!(a.unsaved_documents(), dirty);
+    a.step_and_render().unwrap();
+    check_button(
+        a.framebuffer(),
+        UiRect::new(330, 450, 260, 40),
+        "CONFIRM  [ENTER]",
+        true,
+    );
+    check_button(
+        a.framebuffer(),
+        UiRect::new(610, 450, 200, 40),
+        "CANCEL  [ESC]",
+        false,
+    );
+    dispatch(&mut a, pen(PenPhase::Down, 720, 470));
+    dispatch(&mut a, pen(PenPhase::Up, 720, 470));
+    assert!(a.project_prompt().is_none());
+    assert!(a.project_path().is_none());
+    assert_eq!(a.unsaved_documents(), dirty);
+    ctrl(&mut a, 'O');
+    committed(&mut a, path.to_str().unwrap());
+    key(&mut a, ENTER);
+    assert_eq!(a.project_prompt().unwrap().0, "Discard unsaved changes");
+    dispatch(&mut a, pen(PenPhase::Down, 450, 470));
+    dispatch(&mut a, pen(PenPhase::Up, 450, 470));
+    assert!(a.project_prompt().is_none());
+    assert_eq!(a.project_path().as_deref(), Some(path.as_path()));
+    assert!(!a.project_is_dirty());
+}
