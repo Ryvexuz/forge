@@ -34,8 +34,8 @@ use studio_render::{
 use crate::dcc_stage::{
     Aabb3, DccLookdevCameraState, DccStageGeometry, DccStageMesh, DccStageSession,
     MAX_LOOKDEV_DIMENSION, MAX_LOOKDEV_SPP, MAX_LOOKDEV_TURNTABLE_FRAMES, compute_vertex_normals,
-    ensure_safe_dir, next_staging_sibling_path, read_regular_file_capped,
-    validate_safe_write_target, write_safe_file,
+    ensure_safe_dir, next_staging_sibling_path, read_regular_file_capped, reject_source_alias,
+    validate_safe_write_target, write_safe_file_checked,
 };
 
 /// Maximum stitched turnaround sheet width in pixels (aligned with `DecodeLimits::standard_4k()`).
@@ -1319,9 +1319,42 @@ fn validate_sheet_dimensions(
     Ok(total_width)
 }
 
+// A bare mesh is a self-contained snapshot. A live session can additionally
+// verify its complete input set after a slow render and before each rename.
+enum RenderOrigin<'a> {
+    Snapshot(Option<&'a Path>),
+    Session(&'a mut DccStageSession),
+}
+
+impl RenderOrigin<'_> {
+    fn check_target(&self, output: &Path) -> Result<(), String> {
+        match self {
+            Self::Snapshot(None) => Ok(()),
+            Self::Snapshot(Some(source)) => reject_source_alias(source, output),
+            Self::Session(stage) => stage.check_output_path(output),
+        }
+    }
+
+    fn before_publish(&mut self, output: &Path) -> Result<(), String> {
+        match self {
+            Self::Session(stage) => stage.before_output_publish(output),
+            Self::Snapshot(_) => self.check_target(output),
+        }
+    }
+}
+
+#[cfg(test)]
+type StagedPngProbe = Box<dyn FnOnce(&Path)>;
+
+#[cfg(test)]
+thread_local! {
+    static STAGED_PNG_PROBE: std::cell::Cell<Option<StagedPngProbe>> = const { std::cell::Cell::new(None) };
+}
+
 fn with_safe_staged_png_output<T>(
     out_png: &Path,
     label: &str,
+    origin: &mut RenderOrigin<'_>,
     render_fn: impl FnOnce(&Path) -> Result<T, String>,
 ) -> Result<T, String> {
     validate_safe_write_target(out_png, label)?;
@@ -1344,6 +1377,11 @@ fn with_safe_staged_png_output<T>(
                         tmp.display()
                     ));
                 }
+                #[cfg(test)]
+                if let Some(probe) = STAGED_PNG_PROBE.take() {
+                    probe(&tmp);
+                }
+                origin.before_publish(out_png)?;
                 fs::rename(&tmp, out_png).map_err(|e| {
                     format!(
                         "failed to publish {label} PNG to {}: {e}",
@@ -1370,8 +1408,9 @@ fn render_bundle_panel_to_png(
     panel_count: u32,
     config: &LookdevTurnaroundConfig,
     out_png: &Path,
+    origin: &mut RenderOrigin<'_>,
 ) -> Result<(String, Option<String>), String> {
-    with_safe_staged_png_output(out_png, "lookdev output", |staged_png| {
+    with_safe_staged_png_output(out_png, "lookdev output", origin, |staged_png| {
         render_bundle_panel_to_staged_png(bundle, panel_index, panel_count, config, staged_png)
     })
 }
@@ -1493,14 +1532,24 @@ pub fn render_lookdev_png(
     config: &LookdevTurnaroundConfig,
     out_png: &Path,
 ) -> Result<LookdevFrameResult, String> {
+    render_frame(mesh, config, out_png, RenderOrigin::Snapshot(None))
+}
+
+fn render_frame(
+    mesh: &LookdevMeshInput,
+    config: &LookdevTurnaroundConfig,
+    out_png: &Path,
+    mut origin: RenderOrigin<'_>,
+) -> Result<LookdevFrameResult, String> {
     let t0 = Instant::now();
     config.validate()?;
     validate_safe_write_target(out_png, "lookdev output")?;
+    origin.check_target(out_png)?;
     let angles = config.effective_angles();
     let angle = angles[0];
     let built = build_lookdev_bundle(mesh, config, &[angle])?;
     let (active_backend, fallback_reason) =
-        render_bundle_panel_to_png(&built.bundle, 0, 1, config, out_png)?;
+        render_bundle_panel_to_png(&built.bundle, 0, 1, config, out_png, &mut origin)?;
     let verification = verify_rendered_png(out_png)?;
     if verification.width != config.width || verification.height != config.height {
         return Err(format!(
@@ -1600,10 +1649,12 @@ pub fn render_lookdev_turnaround_sheet(
     let bundle = &built.bundle;
     let triangle_count = built.triangle_count;
 
-    let (active_backend, fallback_reason) =
-        with_safe_staged_png_output(out_png, "turnaround sheet", |staged_png| {
-            render_turnaround_sheet_to_staged_png(bundle, config, total_width, staged_png)
-        })?;
+    let (active_backend, fallback_reason) = with_safe_staged_png_output(
+        out_png,
+        "turnaround sheet",
+        &mut RenderOrigin::Snapshot(None),
+        |staged_png| render_turnaround_sheet_to_staged_png(bundle, config, total_width, staged_png),
+    )?;
 
     let verification = verify_rendered_png(out_png)?;
     if verification.width != total_width || verification.height != config.height {
@@ -1633,6 +1684,7 @@ fn stitch_rendered_frames_to_sheet(
     active_backend: &str,
     fallback_reason: Option<String>,
     triangle_count: usize,
+    origin: &mut RenderOrigin<'_>,
 ) -> Result<LookdevTurnaroundSheetResult, String> {
     let t0 = Instant::now();
     let panel_count =
@@ -1648,6 +1700,12 @@ fn stitch_rendered_frames_to_sheet(
     for (idx, frame) in frames.iter().enumerate() {
         let raw =
             read_regular_file_capped(&frame.path, MAX_LOOKDEV_PNG_BYTES, "turnaround frame PNG")?;
+        if sha256_hex(&raw) != frame.verification.png_sha256 {
+            return Err(format!(
+                "turnaround frame {} changed before stitching",
+                frame.path.display()
+            ));
+        }
         let img = decode_png(&raw, &DecodeLimits::standard_4k()).map_err(|e| {
             format!(
                 "failed to decode rendered frame {} for sheet stitching: {e}",
@@ -1686,7 +1744,12 @@ fn stitch_rendered_frames_to_sheet(
     .map_err(|e| format!("failed to construct stitched turnaround image: {e}"))?;
     let encoded = encode_png(&sheet_img)
         .map_err(|e| format!("failed to encode stitched turnaround sheet PNG: {e}"))?;
-    write_safe_file(sheet_path, &encoded, "turnaround sheet")?;
+    write_safe_file_checked(sheet_path, &encoded, "turnaround sheet", || {
+        for frame in frames {
+            reject_source_alias(&frame.path, sheet_path)?;
+        }
+        origin.before_publish(sheet_path)
+    })?;
     let verification = verify_rendered_png(sheet_path)?;
     if verification.width != total_width || verification.height != config.height {
         return Err(format!(
@@ -1716,6 +1779,15 @@ pub fn render_lookdev_turnaround(
     config: &LookdevTurnaroundConfig,
     out_dir: &Path,
 ) -> Result<LookdevTurnaroundResult, String> {
+    render_sequence(mesh, config, out_dir, RenderOrigin::Snapshot(None))
+}
+
+fn render_sequence(
+    mesh: &LookdevMeshInput,
+    config: &LookdevTurnaroundConfig,
+    out_dir: &Path,
+    mut origin: RenderOrigin<'_>,
+) -> Result<LookdevTurnaroundResult, String> {
     let t_total = Instant::now();
     config.validate()?;
     let angles = config.effective_angles();
@@ -1733,12 +1805,17 @@ pub fn render_lookdev_turnaround(
     };
 
     ensure_safe_dir(out_dir, "turnaround")?;
+    if let Some(sheet) = &sheet_path {
+        validate_safe_write_target(sheet, "turnaround sheet")?;
+        origin.check_target(sheet)?;
+    }
     for idx in 0..angles.len() {
         let frame_path = out_dir.join(format!("frame_{idx:03}.png"));
         validate_safe_write_target(&frame_path, "turnaround frame")?;
-    }
-    if let Some(sheet) = &sheet_path {
-        validate_safe_write_target(sheet, "turnaround sheet")?;
+        origin.check_target(&frame_path)?;
+        if let Some(sheet) = &sheet_path {
+            reject_source_alias(&frame_path, sheet)?;
+        }
     }
 
     let built = build_lookdev_bundle(mesh, config, &angles)?;
@@ -1747,6 +1824,8 @@ pub fn render_lookdev_turnaround(
     let mut last_backend = String::new();
     let mut last_fallback: Option<String> = None;
 
+    // Existing sequence semantics are frame by frame. A later revision
+    // invalidates pending frames and the sheet, leaving published frames.
     for (idx, (&angle, &camera)) in angles.iter().zip(built.cameras.iter()).enumerate() {
         let t_frame = Instant::now();
         let frame_path = out_dir.join(format!("frame_{idx:03}.png"));
@@ -1756,6 +1835,7 @@ pub fn render_lookdev_turnaround(
             panel_count,
             config,
             &frame_path,
+            &mut origin,
         )?;
         let verification = verify_rendered_png(&frame_path)?;
         if verification.width != config.width || verification.height != config.height {
@@ -1788,6 +1868,7 @@ pub fn render_lookdev_turnaround(
             &last_backend,
             last_fallback.clone(),
             built.triangle_count,
+            &mut origin,
         )?)
     } else {
         None
@@ -1812,7 +1893,12 @@ pub fn render_stage_geometry_png(
     out_png: &Path,
 ) -> Result<LookdevFrameResult, String> {
     let input = LookdevMeshInput::from_stage_geometry(geom);
-    render_lookdev_png(&input, config, out_png)
+    render_frame(
+        &input,
+        config,
+        out_png,
+        RenderOrigin::Snapshot(geom.source_path.as_deref()),
+    )
 }
 
 /// Renders a multi-angle turnaround PNG sequence directly from [`DccStageGeometry`].
@@ -1822,7 +1908,24 @@ pub fn render_stage_turnaround(
     out_dir: &Path,
 ) -> Result<LookdevTurnaroundResult, String> {
     let input = LookdevMeshInput::from_stage_geometry(geom);
-    render_lookdev_turnaround(&input, config, out_dir)
+    render_sequence(
+        &input,
+        config,
+        out_dir,
+        RenderOrigin::Snapshot(geom.source_path.as_deref()),
+    )
+}
+
+pub(crate) fn render_active_turnaround(
+    session: &mut DccStageSession,
+    config: &LookdevTurnaroundConfig,
+    out_dir: &Path,
+) -> Result<LookdevTurnaroundResult, String> {
+    let geometry = session
+        .active_lookdev_geometry()
+        .map_err(|e| e.to_string())?;
+    let mesh = LookdevMeshInput::from_stage_geometry(&geometry);
+    render_sequence(&mesh, config, out_dir, RenderOrigin::Session(session))
 }
 
 /// Renders a single headless lookdev PNG directly from an active [`DccStageSession`],
@@ -1831,11 +1934,20 @@ pub fn render_stage_session_lookdev_png(
     session: &mut DccStageSession,
     out_png: &Path,
 ) -> Result<LookdevFrameResult, String> {
+    let cfg = LookdevTurnaroundConfig::from_camera_state(&session.state.lookdev);
+    render_active_frame(session, &cfg, out_png)
+}
+
+pub(crate) fn render_active_frame(
+    session: &mut DccStageSession,
+    config: &LookdevTurnaroundConfig,
+    out_png: &Path,
+) -> Result<LookdevFrameResult, String> {
     let geom = session
         .active_lookdev_geometry()
         .map_err(|e| format!("failed to extract active DCC stage geometry: {e}"))?;
-    let cfg = LookdevTurnaroundConfig::from_camera_state(&session.state.lookdev);
-    render_stage_geometry_png(&geom, &cfg, out_png)
+    let mesh = LookdevMeshInput::from_stage_geometry(&geom);
+    render_frame(&mesh, config, out_png, RenderOrigin::Session(session))
 }
 
 /// Decodes a rendered PNG from disk (regular non-symlink file, size-capped) and computes
@@ -2084,6 +2196,130 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.path);
         }
+    }
+
+    fn edit_after_render(path: PathBuf) {
+        STAGED_PNG_PROBE.set(Some(Box::new(move |staged| {
+            let png = verify_rendered_png(staged).unwrap();
+            assert_eq!((png.width, png.height), (64, 64));
+            fs::write(
+                path,
+                include_bytes!("../../../core/scene/tests/fixtures/usd/hierarchy.usda"),
+            )
+            .unwrap();
+        })));
+    }
+
+    fn tracked_usd(folder: &Path) -> PathBuf {
+        let source = folder.join("shot.usda");
+        fs::write(
+            &source,
+            include_bytes!("../../../core/scene/tests/fixtures/usd/transforms.usda"),
+        )
+        .unwrap();
+        source
+    }
+
+    #[test]
+    fn stage_publication_rechecks_session_after_staging_a_real_png() {
+        let dir = TestDir::new("source_revision");
+        let source = tracked_usd(dir.path());
+        let mut session = DccStageSession::new().unwrap();
+        session
+            .open_usd_stage(
+                &source,
+                Some(crate::dcc_stage::UsdBackendKind::PureRust),
+                None,
+            )
+            .unwrap();
+        session.state.lookdev.resolution = [64, 64];
+        let output = dir.path().join("prior.png");
+        fs::write(&output, b"prior frame").unwrap();
+        edit_after_render(source);
+        let result = render_stage_session_lookdev_png(&mut session, &output);
+        assert!(
+            STAGED_PNG_PROBE.take().is_none(),
+            "no real render: {result:?}"
+        );
+        let error = result.unwrap_err();
+        assert!(error.contains("changed"), "{error}");
+        assert_eq!(fs::read(output).unwrap(), b"prior frame");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn stage_publication_checks_each_turnaround_frame_before_replacement() {
+        let dir = TestDir::new("source_revision_turnaround");
+        let source = tracked_usd(dir.path());
+        let mut app = crate::DesktopStudioApp::new_cpu_preview();
+        app.dcc_stage_inspect_usd(
+            &source,
+            Some(crate::dcc_stage::UsdBackendKind::PureRust),
+            None,
+        )
+        .unwrap();
+        let out = dir.path().join("frames");
+        fs::create_dir(&out).unwrap();
+        let second = out.join("frame_001.png");
+        fs::write(&second, b"prior frame").unwrap();
+        STAGED_PNG_PROBE.set(Some(Box::new(move |_| edit_after_render(source))));
+        let config = LookdevTurnaroundConfig::single_angle(64, 64, 15.0).with_frame_count(3);
+        let result = app.dcc_stage_render_turnaround(&out, Some(&config));
+        assert!(
+            STAGED_PNG_PROBE.take().is_none(),
+            "no second frame: {result:?}"
+        );
+        let error = result.unwrap_err();
+        assert!(error.contains("changed"), "{error}");
+        verify_rendered_png(&out.join("frame_000.png")).unwrap();
+        assert_eq!(fs::read(second).unwrap(), b"prior frame");
+        assert_eq!(fs::read_dir(&out).unwrap().count(), 2);
+        assert!(app.workspace.interactive.dcc.last_lookdev_png.is_none());
+    }
+
+    #[test]
+    fn stage_publication_cannot_stitch_a_substituted_earlier_frame() {
+        let dir = TestDir::new("sheet_source_revision");
+        let source = tracked_usd(dir.path());
+        let mut app = crate::DesktopStudioApp::new_cpu_preview();
+        app.dcc_stage_inspect_usd(
+            &source,
+            Some(crate::dcc_stage::UsdBackendKind::PureRust),
+            None,
+        )
+        .unwrap();
+        let out = dir.path().join("frames");
+        fs::create_dir(&out).unwrap();
+        let sheet = out.join("turnaround_sheet.png");
+        fs::write(&sheet, b"prior sheet").unwrap();
+        let first = out.join("frame_000.png");
+        STAGED_PNG_PROBE.set(Some(Box::new(move |_| {
+            STAGED_PNG_PROBE.set(Some(Box::new(move |second| {
+                let a = verify_rendered_png(&first).unwrap();
+                let b = verify_rendered_png(second).unwrap();
+                assert_ne!(a.pixel_sha256, b.pixel_sha256);
+                fs::copy(second, first).unwrap();
+            })));
+        })));
+        let mut config = LookdevTurnaroundConfig::single_angle(64, 64, 0.0);
+        config.turntable_angles_deg.push(55.0);
+        config.emit_stitched_sheet = true;
+        let result = app.dcc_stage_render_turnaround(&out, Some(&config));
+        assert!(
+            STAGED_PNG_PROBE.take().is_none(),
+            "no second frame: {result:?}"
+        );
+        let error = result.unwrap_err();
+        assert!(
+            error.contains("changed") && error.contains("frame_000.png"),
+            "{error}"
+        );
+        assert_eq!(fs::read(sheet).unwrap(), b"prior sheet");
+        assert_eq!(
+            fs::read(out.join("frame_000.png")).unwrap(),
+            fs::read(out.join("frame_001.png")).unwrap()
+        );
+        assert_eq!(fs::read_dir(out).unwrap().count(), 3);
     }
 
     /// Builds a clean closed box mesh (12 triangles) for deterministic geometry tests.

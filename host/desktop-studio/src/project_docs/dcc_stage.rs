@@ -4,6 +4,7 @@
 //! and interactive scrub settings (`scrub_step_sec`) with strict fail-closed validation.
 
 use std::collections::BTreeMap;
+use std::path::Path;
 
 use foundation::json::{JsonOptions, JsonValue, parse_json_with_options, to_json_pretty};
 
@@ -61,6 +62,13 @@ fn validate_scrub_step_sec(step: f64) -> Result<(), String> {
 /// Returns `Ok(None)` when no DCC stage session has been initialized or edited beyond the fresh
 /// default state, keeping untouched project sessions compact.
 pub fn capture(app: &crate::DesktopStudioApp) -> Result<Option<String>, String> {
+    capture_to(app, None)
+}
+
+pub(super) fn capture_to(
+    app: &crate::DesktopStudioApp,
+    destination: Option<&Path>,
+) -> Result<Option<String>, String> {
     let dcc = &app.workspace.interactive.dcc;
     let scrub_step_sec = dcc.scrub_step_sec;
     validate_scrub_step_sec(scrub_step_sec)?;
@@ -100,6 +108,10 @@ pub fn capture(app: &crate::DesktopStudioApp) -> Result<Option<String>, String> 
         }
     };
 
+    let mut state = state;
+    if let Some(path) = destination {
+        state.relativize_sources(path).map_err(|e| e.to_string())?;
+    }
     let mut json = state.to_json_value();
     if custom_step && let JsonValue::Object(ref mut map) = json {
         map.insert(
@@ -133,30 +145,28 @@ pub fn prepare(payload: &str) -> Result<PreparedDccStage, String> {
 
 /// Resolve references in the project's folder before any loader can probe
 /// them relative to the Studio process. Do not grant missing files a bypass.
-pub(super) fn prepare_with_policy(
+pub(super) fn prepare_in(
     payload: &str,
-    project_dir: &std::path::Path,
-    policy: &crate::agent_studio_tools::access::FilePolicy,
+    project_dir: &Path,
+    policy: Option<&crate::agent_studio_tools::access::FilePolicy>,
+    index: Option<&super::artifact_index::ArtifactIndex>,
 ) -> Result<PreparedDccStage, String> {
     let (mut state, scrub_step_sec) = parse_state(payload)?;
-    for reference in [
-        &mut state.usd_stage_path,
-        &mut state.rig_asset_path,
-        &mut state.character_asset_path,
-        &mut state.last_lookdev_output_png,
-    ]
-    .into_iter()
-    .flatten()
+    state
+        .resolve_sources(project_dir)
+        .map_err(|e| e.to_string())?;
+    if let Some(policy) = policy
+        && let Some(output) = &mut state.last_lookdev_output_png
     {
-        let path = project_dir.join(&*reference);
+        let path = project_dir.join(&*output);
         policy.check(&path)?;
-        *reference = path
+        *output = path
             .into_os_string()
             .into_string()
             .map_err(|_| "Invalid UTF-8 in DCC asset path")?;
     }
-    let session =
-        DccStageSession::from_state_with_policy(state, Some(policy)).map_err(|e| e.to_string())?;
+    let session = DccStageSession::restore(state, policy, index.map(|index| (project_dir, index)))
+        .map_err(|e| e.to_string())?;
     Ok(PreparedDccStage {
         session,
         scrub_step_sec,

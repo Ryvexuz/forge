@@ -567,6 +567,10 @@ impl DesktopStudioApp {
     /// unassigned graph draft is kept: it is written in the `BSSESSION 5 draft=`
     /// envelope beside the live material and reopens as the same draft.
     pub(crate) fn capture_project_for_save(&self) -> Result<ProjectCapture, String> {
+        self.capture_project_to(None)
+    }
+
+    pub(crate) fn capture_project_to(&self, path: Option<&Path>) -> Result<ProjectCapture, String> {
         let dir = self.material_library_dir();
         if let Some(policy) = &self.session_files.policy {
             policy.check_folder(&dir)?;
@@ -595,7 +599,7 @@ impl DesktopStudioApp {
             data = StudioSessionData::from_text_in(&envelope, &dir)?;
         }
         data.studio_docs = self.unmanaged_project_docs();
-        project_docs::capture_all(self, &mut data)?;
+        project_docs::capture_all_to(self, &mut data, path)?;
         self.attach_imported_mesh(&mut data);
         self.note_material_capture(&data);
         let omitted_mesh = self.omitted_mesh_notice(&data);
@@ -607,7 +611,7 @@ impl DesktopStudioApp {
     /// changed on disk since it was opened or saved, and to write a project
     /// without its imported mesh.
     pub fn save_session_to_path(&self, path: &Path) -> Result<(), String> {
-        let ProjectCapture { data, omitted_mesh } = self.capture_project_for_save()?;
+        let ProjectCapture { data, omitted_mesh } = self.capture_project_to(Some(path))?;
         if let Some(notice) = omitted_mesh {
             return Err(notice);
         }
