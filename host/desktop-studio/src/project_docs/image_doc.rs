@@ -35,6 +35,56 @@ const MAX_TOTAL_MASK_TILES: usize = 256;
 const MAX_COMPRESSED_RGBA_TILE_BYTES: usize = 1_200_000;
 const MAX_COMPRESSED_MASK_TILE_BYTES: usize = 350_000;
 
+/// Upper bound on the length of any `BSIMG 1` text that satisfies the format's
+/// dimension, layer, name, tile-count and per-tile limits. An archive stores the
+/// document outside the session text, so only these limits apply to it.
+pub(crate) const ARCHIVE_BYTES: usize = max_header_bytes()
+    + MAX_LAYERS * max_layer_bytes()
+    + MAX_TOTAL_PIXEL_TILES * max_tile_line_bytes("tile=", MAX_COMPRESSED_RGBA_TILE_BYTES)
+    + MAX_TOTAL_MASK_TILES * max_tile_line_bytes("mtile=", MAX_COMPRESSED_MASK_TILE_BYTES)
+    + "end".len();
+
+const fn decimal_len(mut n: u64) -> usize {
+    let mut len = 1;
+    while n >= 10 {
+        n /= 10;
+        len += 1;
+    }
+    len
+}
+
+const fn max_header_bytes() -> usize {
+    FORMAT_HEADER.len()
+        + "\nwidth=\nheight=\n".len()
+        + 2 * decimal_len(MAX_DIM as u64)
+        + "active_layer=\n".len()
+        + decimal_len(MAX_LAYERS as u64 - 1)
+        + "preview_channel=\n".len()
+        + ImagePreviewChannel::ActiveLayer.as_key().len()
+        + "stabilize=0\nstroke_count=\n".len()
+        + decimal_len(u64::MAX)
+        + "layers=\n".len()
+        + decimal_len(MAX_LAYERS as u64)
+}
+
+const fn max_layer_bytes() -> usize {
+    "layer_start\nname=\nvisible=0\n".len()
+        + 2 * MAX_LAYER_NAME_BYTES
+        + "opacity=00000000\nblend=\n".len()
+        + blend_mode_key(BlendMode::ColorDodge).len()
+        + "roughness=00000000\nmetallic=00000000\n".len()
+        + "tiles=\n".len()
+        + decimal_len(MAX_TOTAL_PIXEL_TILES as u64)
+        + "mask=some \n".len()
+        + decimal_len(MAX_TOTAL_MASK_TILES as u64)
+        + "layer_end\n".len()
+}
+
+const fn max_tile_line_bytes(prefix: &str, compressed: usize) -> usize {
+    let last_coord = MAX_DIM.div_ceil(TILE_SIZE as u32) - 1;
+    prefix.len() + 2 * decimal_len(last_coord as u64) + ", \n".len() + compressed.div_ceil(3) * 4
+}
+
 const OP_REPEAT_SHORT_BASE: u8 = 0x80;
 const OP_REPEAT_SHORT_MAX: usize = 65;
 const OP_REPEAT_LONG: u8 = 0xC0;
@@ -80,16 +130,27 @@ impl PreparedImageDoc {
 ///
 /// Returns `Ok(None)` when there is no document in either view.
 pub fn capture(app: &DesktopStudioApp) -> Result<Option<String>, String> {
+    capture_within(app, MAX_PAYLOAD_BYTES)
+}
+
+/// Captures the same canonical text as [`capture`] for storage outside the
+/// session text, where the embedded payload size does not apply.
+pub(crate) fn capture_archive(app: &DesktopStudioApp) -> Result<Option<String>, String> {
+    capture_within(app, ARCHIVE_BYTES)
+}
+
+fn capture_within(app: &DesktopStudioApp, max_bytes: usize) -> Result<Option<String>, String> {
     let interactive = &app.workspace.interactive;
     let Some(doc) = interactive.editable_image_doc() else {
         return Ok(None);
     };
     let active_layer = interactive.editable_image_layer_index();
-    let encoded = encode_document(
+    let encoded = encode_document_within(
         doc,
         active_layer,
         interactive.image_preview_channel,
         interactive.image_stabilize,
+        max_bytes,
     )?;
     Ok(Some(encoded))
 }
@@ -108,9 +169,19 @@ pub(crate) fn validate_encoded_size(
 /// Parses and fully validates a serialized `BSIMG 1` document payload without
 /// mutating any application state.
 pub fn prepare(payload: &str) -> Result<PreparedImageDoc, String> {
-    if payload.len() > MAX_PAYLOAD_BYTES {
+    prepare_within(payload, MAX_PAYLOAD_BYTES)
+}
+
+/// Validates text from [`capture_archive`] exactly as [`prepare`] does, apart
+/// from the embedded payload size.
+pub(crate) fn prepare_archive(payload: &str) -> Result<PreparedImageDoc, String> {
+    prepare_within(payload, ARCHIVE_BYTES)
+}
+
+fn prepare_within(payload: &str, max_bytes: usize) -> Result<PreparedImageDoc, String> {
+    if payload.len() > max_bytes {
         return Err(format!(
-            "image_doc payload exceeds maximum size ({} > {MAX_PAYLOAD_BYTES} bytes)",
+            "image_doc payload exceeds maximum size ({} > {max_bytes} bytes)",
             payload.len()
         ));
     }
@@ -327,6 +398,22 @@ fn encode_document(
     preview_channel: ImagePreviewChannel,
     stabilize: bool,
 ) -> Result<String, String> {
+    encode_document_within(
+        doc,
+        active_layer,
+        preview_channel,
+        stabilize,
+        MAX_PAYLOAD_BYTES,
+    )
+}
+
+fn encode_document_within(
+    doc: &ImageDocument,
+    active_layer: usize,
+    preview_channel: ImagePreviewChannel,
+    stabilize: bool,
+    max_bytes: usize,
+) -> Result<String, String> {
     let width = doc.width();
     let height = doc.height();
     if width == 0 || height == 0 || width > MAX_DIM || height > MAX_DIM {
@@ -416,9 +503,9 @@ fn encode_document(
         for ((tx, ty), tile) in pixel_tiles {
             let compressed = encode_rle_rgba_tile(tile.pixels());
             let b64 = encode_base64(&compressed);
-            if out.len().saturating_add(b64.len()) > MAX_PAYLOAD_BYTES {
+            if out.len().saturating_add(b64.len()) > max_bytes {
                 return Err(format!(
-                    "serialized image_doc exceeds maximum size ({MAX_PAYLOAD_BYTES} bytes)"
+                    "serialized image_doc exceeds maximum size ({max_bytes} bytes)"
                 ));
             }
             let _ = writeln!(out, "tile={tx},{ty} {b64}");
@@ -446,9 +533,9 @@ fn encode_document(
             for ((tx, ty), values) in mask_tiles {
                 let compressed = encode_rle_mask_tile(values);
                 let b64 = encode_base64(&compressed);
-                if out.len().saturating_add(b64.len()) > MAX_PAYLOAD_BYTES {
+                if out.len().saturating_add(b64.len()) > max_bytes {
                     return Err(format!(
-                        "serialized image_doc exceeds maximum size ({MAX_PAYLOAD_BYTES} bytes)"
+                        "serialized image_doc exceeds maximum size ({max_bytes} bytes)"
                     ));
                 }
                 let _ = writeln!(out, "mtile={tx},{ty} {b64}");
@@ -458,17 +545,17 @@ fn encode_document(
         }
 
         out.push_str("layer_end\n");
-        if out.len() > MAX_PAYLOAD_BYTES {
+        if out.len() > max_bytes {
             return Err(format!(
-                "serialized image_doc exceeds maximum size ({MAX_PAYLOAD_BYTES} bytes)"
+                "serialized image_doc exceeds maximum size ({max_bytes} bytes)"
             ));
         }
     }
 
     out.push_str("end");
-    if out.len() > MAX_PAYLOAD_BYTES {
+    if out.len() > max_bytes {
         return Err(format!(
-            "serialized image_doc exceeds maximum size ({MAX_PAYLOAD_BYTES} bytes)"
+            "serialized image_doc exceeds maximum size ({max_bytes} bytes)"
         ));
     }
     Ok(out)
@@ -1013,11 +1100,14 @@ fn decode_base64_strict(input: &str, max_decoded_bytes: usize) -> Result<Vec<u8>
 }
 
 #[cfg(test)]
+mod archive_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use raster::paint::{BrushOptions, StylusDab};
 
-    fn assert_layers_bit_exact(a: &ImageDocument, b: &ImageDocument) {
+    pub(super) fn assert_layers_bit_exact(a: &ImageDocument, b: &ImageDocument) {
         assert_eq!(a.width(), b.width());
         assert_eq!(a.height(), b.height());
         assert_eq!(a.stroke_count(), b.stroke_count());
