@@ -36,18 +36,6 @@ pub(super) fn is_link(meta: &Metadata) -> bool {
     meta.is_symlink()
 }
 
-pub(crate) fn same_object(left: &Metadata, right: &Metadata) -> bool {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        left.dev() == right.dev() && left.ino() == right.ino()
-    }
-    #[cfg(not(unix))]
-    {
-        left.created().ok() == right.created().ok()
-    }
-}
-
 /// Flush a newly published name, so that a power loss cannot undo a save that
 /// was already reported. The file is in place by now, and some file systems
 /// cannot flush a folder, so a failure is reported without failing the save.
