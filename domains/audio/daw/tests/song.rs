@@ -558,9 +558,19 @@ fn live_record_captures_an_overdub_take_while_playing() {
         .unwrap();
     assert_eq!(report.xruns, 0);
     assert_eq!(take.len(), frames);
+    let completed = capture.frames_captured();
+    // Collecting the take and draining output can take longer than one input
+    // ring. A finished overdub must no longer collect unrelated input.
+    let playback = sink.finish().unwrap();
+    assert!(playback.transport_continuity().is_clean(), "{playback:?}");
+    std::thread::sleep(Duration::from_secs_f64(
+        2.0 * cfg.ring_capacity_frames as f64 / RATE as f64,
+    ));
     let ev = capture.finish().unwrap();
+    assert_eq!(ev.frames_captured, completed, "{ev:?}");
+    assert_eq!(ev.frames_read, frames as u64);
+    assert_eq!(ev.frames_dropped, 0, "{ev:?}");
     assert!(ev.transport_continuity().is_clean(), "{ev:?}");
-    sink.finish().unwrap();
     // The captured frames are contiguous input frames: L = c, R = -c, +1 per frame.
     let first = take.iter().position(|f| *f != [0, 0]).unwrap();
     for w in take[first..].windows(2) {
