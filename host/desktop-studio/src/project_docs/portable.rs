@@ -1,4 +1,5 @@
-//! Portable export copies only what a project document embeds. A project that
+//! Portable export copies what a project document embeds and, in collected
+//! mode, the files its artifact index records ([`collect`]). A project that
 //! needs any other file is refused here, from the document text alone: nothing
 //! is opened or probed, so a missing file is refused like a present one.
 //!
@@ -8,6 +9,9 @@
 use std::collections::BTreeSet;
 
 use nodegraph::subgraph::ASSET_PREFIX;
+
+mod copy;
+pub(crate) use copy::collect;
 
 use super::{artifact_index, dcc_stage, media_ws};
 use crate::geo_real_import::{GEO_IMPORTED_TERRAIN_DOC_KEY, decode_remembered_terrain};
@@ -20,6 +24,16 @@ const LISTED_ARTIFACTS: usize = 5;
 /// Refuses `data` if any part of it depends on a file outside the project,
 /// naming every such dependency and what to do about it.
 pub(crate) fn validate(data: &StudioSessionData) -> Result<(), String> {
+    check(data, false)
+}
+
+/// [`validate`] for an export that also runs [`collect`]: indexed files are
+/// allowed, every other outside dependency is still refused.
+pub(crate) fn validate_export(data: &StudioSessionData) -> Result<(), String> {
+    check(data, true)
+}
+
+fn check(data: &StudioSessionData, collected: bool) -> Result<(), String> {
     let invalid = |key: &str, e: String| format!("project document '{key}' invalid: {e}");
     let mut problems = Vec::new();
 
@@ -54,7 +68,7 @@ pub(crate) fn validate(data: &StudioSessionData) -> Result<(), String> {
         let prepared =
             artifact_index::prepare(payload).map_err(|e| invalid(artifact_index::DOC_KEY, e))?;
         let index = prepared.index();
-        if !index.is_empty() {
+        if !collected && !index.is_empty() {
             let mut listed: Vec<String> = index
                 .records()
                 .take(LISTED_ARTIFACTS)
@@ -215,6 +229,26 @@ mod tests {
         let message = refusal(&with_doc(artifact_index::DOC_KEY, payload));
         assert_names(&message, &["out/0.bin", "out/4.bin", "2 more"]);
         assert!(!message.contains("out/5.bin"), "{message}");
+    }
+
+    #[test]
+    fn collected_mode_allows_only_the_indexed_files() {
+        let record = format!(
+            r#"{{"bytes":1,"path":"out/a.bin","sha256":"{}","uri":"out://a"}}"#,
+            "0".repeat(64)
+        );
+        let payload = format!(
+            r#"{{"artifacts":[{record}],"format":"{}","version":1}}"#,
+            artifact_index::FORMAT_TAG
+        );
+        let mut data = with_doc(artifact_index::DOC_KEY, payload);
+        assert_eq!(validate_export(&data), Ok(()));
+        data.graph_draft = Some("nodes\n0,asset/dirt.bsg,0,0\n".into());
+        let message = validate_export(&data).expect_err("linked group");
+        assert_names(&message, &["dirt.bsg"]);
+        assert!(!message.contains("out/a.bin"), "{message}");
+        let corrupted = with_doc(artifact_index::DOC_KEY, "corrupted".into());
+        assert!(validate_export(&corrupted).is_err());
     }
 
     #[test]

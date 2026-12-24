@@ -43,14 +43,14 @@ pub(super) fn get(project: &Path, hash: &str, len: usize) -> Result<Vec<u8>, Str
 use super::storage::{is_link, same_object};
 
 /// A checked folder held open for the whole operation.
-struct Folder {
+pub(crate) struct Folder {
     path: PathBuf,
     handle: File,
 }
 
 impl Folder {
     /// `via` reaches the folder through its already held parent.
-    fn open(path: PathBuf, via: &Path) -> io::Result<Self> {
+    pub(crate) fn open(path: PathBuf, via: &Path) -> io::Result<Self> {
         let seen = via.symlink_metadata()?;
         if !seen.is_dir() || is_link(&seen) {
             return Err(io::Error::other(format!(
@@ -90,7 +90,7 @@ impl Folder {
 
     /// On Linux, names resolve inside the held folder even if its path is
     /// replaced. On Windows, the held handle keeps the path itself fixed.
-    fn at(&self, name: &str) -> PathBuf {
+    pub(crate) fn at(&self, name: &str) -> PathBuf {
         #[cfg(target_os = "linux")]
         {
             use std::os::fd::AsRawFd;
@@ -111,7 +111,11 @@ impl Folder {
 
     /// The resolved spelling also exposes a linked ancestor and, on Windows,
     /// a folder whose case differs from the portable name.
-    fn check(&self) -> io::Result<()> {
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub(crate) fn check(&self) -> io::Result<()> {
         let now = self.path.symlink_metadata()?;
         if !now.is_dir()
             || is_link(&now)
@@ -124,7 +128,7 @@ impl Folder {
     }
 
     /// Windows cannot flush a directory through this read-only handle.
-    fn sync(&self) -> io::Result<()> {
+    pub(crate) fn sync(&self) -> io::Result<()> {
         #[cfg(unix)]
         self.handle.sync_all()?;
         Ok(())
