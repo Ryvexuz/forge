@@ -7,13 +7,20 @@ use crate::{
 };
 
 impl DesktopStudioApp {
-    /// Only tab selection, function keys, clicks and close continue to the shell.
+    /// Only tab selection, function keys, clicks, close and an allowed DAW
+    /// session reload continue to the shell.
     pub(super) fn cut_or_audio_event(&mut self, ev: HostEvent) -> Result<bool, String> {
         match ev {
             HostEvent::SelectStudio(_)
             | HostEvent::FunctionKey(_)
             | HostEvent::Click { .. }
             | HostEvent::Close => {}
+            HostEvent::QuickLoadSession if self.showing_daw_workspace() => {
+                if let Err(reason) = self.check_daw_song_change() {
+                    self.mode_status = reason;
+                    return Ok(true);
+                }
+            }
             HostEvent::ViewportPointerDown {
                 x,
                 y,
