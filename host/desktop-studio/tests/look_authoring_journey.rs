@@ -682,12 +682,23 @@ fn cpu_sun_uses_the_same_environment_before_import_after_import_and_on_reload() 
 
 #[test]
 fn cpu_biome_changes_keep_the_same_mesh_environment_across_reload_and_reversal() {
+    use desktop_studio::sculpt::{
+        TERRAIN_HEIGHT_SCALE, TERRAIN_NX, TERRAIN_NZ, TERRAIN_WORLD_SIZE,
+    };
+
     let project = Project::new();
     let path = project.file("panel.glb");
     fs::write(&path, panel(PALETTE)).unwrap();
     let mut app = cpu();
     app.load_glb_from_path(&path).unwrap();
     fs::remove_file(path).unwrap();
+    let generated = SourceMesh::terrain_grid(
+        TERRAIN_NX,
+        TERRAIN_NZ,
+        TERRAIN_WORLD_SIZE,
+        TERRAIN_HEIGHT_SCALE,
+    );
+    assert!(app.mutable_grid.mesh.colors == generated.colors);
     let alpine = app.gi_grid.irradiance.clone();
     let morning = panel_pixel(&mut app);
     app.cycle_biome();
@@ -716,8 +727,44 @@ fn cpu_biome_changes_keep_the_same_mesh_environment_across_reload_and_reversal()
         cold.cycle_sun_angle();
     }
     assert_eq!(report(&mut cold, "query biome"), "alpine");
+    assert!(cold.mutable_grid.mesh.colors == generated.colors);
     check_light(&cold, &alpine);
     assert_eq!(panel_pixel(&mut cold), morning);
+}
+
+#[test]
+fn cpu_level_uses_its_saved_biome_and_the_selected_sun_from_the_first_frame() {
+    use live_link::level::{LevelBiome, PlayableLevel, TerrainHeightfield};
+
+    let mut level = PlayableLevel::new("flat");
+    level.biome = LevelBiome::Forest;
+    level.terrain_height_scale = 18.;
+    level.heightfield = Some(TerrainHeightfield {
+        ncols: 2,
+        nrows: 2,
+        heights: vec![3.; 4],
+    });
+    let mut app = cpu();
+    app.cycle_sun_angle();
+    app.apply_playable_level(&level).unwrap();
+    assert_eq!(app.active_biome, LevelBiome::Forest);
+    assert_eq!(app.sun_angle_idx, 1);
+    let forest = app.gi_grid.irradiance.clone();
+    assert_eq!(app.mutable_grid.mesh.colors[0], [0.12, 0.34, 0.14]);
+    assert_eq!(app.cycle_biome(), LevelBiome::Volcanic);
+    assert_eq!(app.mutable_grid.mesh.colors[0], [0.14, 0.13, 0.15]);
+    assert_eq!(app.cycle_biome(), LevelBiome::Alpine);
+    let elevation = 3.0 / 18.0;
+    assert_eq!(
+        app.mutable_grid.mesh.colors[0],
+        [0.16 + 0.14 * elevation, 0.38 + 0.12 * elevation, 0.14]
+    );
+    assert_eq!(app.cycle_biome(), LevelBiome::Forest);
+    check_light(&app, &forest);
+    for _ in 0..4 {
+        app.cycle_sun_angle();
+    }
+    check_light(&app, &forest);
 }
 
 #[test]
