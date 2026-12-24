@@ -136,6 +136,59 @@ fn a_ready_import_cannot_replace_a_newer_direct_mesh_or_its_status() {
 }
 
 #[test]
+fn changing_only_an_instance_tint_supersedes_a_ready_import() {
+    use adaptive_geom::{ClusterDag, DagScene, SourceMesh};
+
+    let tmp = Scratch::new();
+    let mut app = DesktopStudioApp::new_cpu_preview();
+    let mut instances = DagScene::new();
+    let mesh = instances.add_mesh("ball", ClusterDag::build(&SourceMesh::icosphere(1, 0.5)));
+    instances
+        .add_instance_trs(7, mesh, [0.0; 3], 0.0, 1.0, [1.0; 3])
+        .unwrap();
+    app.load_instanced_scene_to_visbuffer(instances.clone());
+    let path = tmp.file("third.obj", TRI);
+    let job = app.start_mesh_import(MeshFormat::Obj, &path).unwrap();
+    ready(&mut app, job);
+    let tint = [0.4, 0.7, 0.6];
+    instances.instances[0].color_tint = tint;
+    app.load_instanced_scene_to_visbuffer(instances);
+    app.mode_status = "Updated instance".into();
+    app.step_and_render().unwrap();
+    let current = app.active_instanced_scene.as_ref().expect("newer scene");
+    assert_eq!(current.instances[0].color_tint, tint);
+    assert_eq!(app.mode_status, "Updated instance");
+    assert_eq!(app.mesh_import_job(), None);
+
+    // Accept another request if the owner keeps the same selection.
+    let retry = app.start_mesh_import(MeshFormat::Obj, &path).unwrap();
+    ready(&mut app, retry);
+    app.step_and_render().unwrap();
+    assert!(app.active_instanced_scene.is_none());
+    assert_eq!(app.imported_dag.as_ref().unwrap().source_tri_count, 1);
+}
+
+#[test]
+fn switching_to_another_scene_and_back_does_not_revive_a_ready_import() {
+    let tmp = Scratch::new();
+    let mut app = DesktopStudioApp::new_cpu_preview();
+    app.restore_terrain_to_visbuffer();
+    let terrain = scene(&app);
+    let job = app
+        .start_mesh_import(MeshFormat::Obj, &tmp.file("third.obj", TRI))
+        .unwrap();
+    ready(&mut app, job);
+    app.load_parametric_cad_to_visbuffer().unwrap();
+    assert_ne!(scene(&app), terrain);
+    app.restore_terrain_to_visbuffer();
+    let notice = app.mode_status.clone();
+    app.step_and_render().unwrap();
+    assert_eq!(scene(&app), terrain);
+    assert_eq!(app.mode_status, notice);
+    assert_eq!(app.mesh_import_job(), None);
+}
+
+#[test]
 fn replacing_the_selected_file_after_decode_discards_the_stale_mesh() {
     let tmp = Scratch::new();
     let mut app = DesktopStudioApp::new_cpu_preview();
@@ -144,7 +197,8 @@ fn replacing_the_selected_file_after_decode_discards_the_stale_mesh() {
     ready(&mut app, job);
     let previous = scene(&app);
     fs::rename(&path, tmp.0.join("old.obj")).unwrap();
-    tmp.file("same.obj", TRI.replace('3', "6"));
+    // Scale the vertices without renumbering the face's three indices.
+    tmp.file("same.obj", TRI.replace("v 3 0 0", "v 6 0 0"));
     app.step_and_render().unwrap();
     assert_eq!(scene(&app), previous);
     assert!(app.mode_status.contains("changed"), "{}", app.mode_status);

@@ -588,6 +588,7 @@ impl DesktopStudioApp {
         self.sculpt_normals = grid.mesh.normals.clone();
         self.mutable_grid = grid;
         self.gi_grid = gi_grid;
+        self.background_actions.scene_replaced();
         self.active_instanced_scene = None;
         self.model_visible = false;
         self.imported_dag = None;

@@ -109,6 +109,7 @@ impl DesktopStudioApp {
         hero_active: bool,
         status: String,
     ) {
+        self.background_actions.scene_replaced();
         self.model_visible = false;
         let focus = compute_dag_focus(&dag);
         self.active_instanced_scene = None;
@@ -251,6 +252,7 @@ impl DesktopStudioApp {
 
     /// Uploads an instanced `DagScene` directly to the Studio GPU VisBuffer (`AG-8`).
     pub fn load_instanced_scene_to_visbuffer(&mut self, scene: DagScene) {
+        self.background_actions.scene_replaced();
         self.model_visible = false;
         let focus = compute_scene_focus(&scene);
         if let Some(ref mut vis) = self.gpu_vis {
@@ -271,6 +273,7 @@ impl DesktopStudioApp {
 
     /// Re-uploads `&self.mutable_grid.dag` to `gpu_vis` and restores `VisBufferSceneSource::Terrain`.
     pub fn restore_terrain_to_visbuffer(&mut self) {
+        self.background_actions.scene_replaced();
         self.model_visible = false;
         self.vis_scene_source = VisBufferSceneSource::Terrain;
         self.active_instanced_scene = None;
