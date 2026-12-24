@@ -106,7 +106,7 @@ impl DesktopStudioApp {
             .interactive
             .image_doc
             .as_ref()
-            .map(|doc| image_digest(doc))
+            .map(image_digest)
     }
 
     /// The managed entries are recaptured from the live workspace separately.

@@ -209,7 +209,9 @@ enum WorkerOutcome<T, E> {
     Ready {
         output: T,
         worker_db: AssetDb,
-        derived: Option<DerivedMerge>,
+        // Only derived jobs need a second database. Ordinary outcomes should
+        // not reserve inline space for its base revision and output list.
+        derived: Option<Box<DerivedMerge>>,
     },
     Failed(E),
     Cancelled,
@@ -594,7 +596,7 @@ where
                             WorkerOutcome::Ready {
                                 output,
                                 worker_db,
-                                derived,
+                                derived: derived.map(Box::new),
                             },
                             Some(&pool_ctx),
                         );
