@@ -261,6 +261,8 @@ impl DesktopStudioApp {
         let focus = compute_scene_focus(&scene);
         if let Some(ref mut vis) = self.gpu_vis {
             vis.upload_instanced_scene(&scene, Some(&self.gi_grid));
+            // Mesh uploads retain the overlay for animated hero poses. This is a new subject.
+            vis.clear_albedo_texture();
         }
         self.active_instanced_scene = Some(scene);
         self.mark_live_scene_stale();
