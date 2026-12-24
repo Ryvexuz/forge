@@ -340,11 +340,15 @@ fn step_with_recovery(
     app: &mut DesktopStudioApp,
     recovery: &mut Option<Recovery>,
     input: bool,
+    playback: Option<(&mut crate::media_workspace::MediaPlayback, Duration)>,
 ) -> Result<(), String> {
     // A browser result can install a project after the last window event.
     follow_project_recovery(app, recovery);
     let session = app.session_identity.clone();
-    let rendered = app.step_and_render();
+    let rendered = match playback {
+        Some((player, now)) => app.step_and_render_interactive(player, now),
+        None => app.step_and_render(),
+    };
     if session != app.session_identity {
         follow_project_recovery(app, recovery);
     }
@@ -686,6 +690,9 @@ fn run_window(options: WindowOptions<'_>) -> Result<(), String> {
     let mut presented_frames: u64 = 0;
     let mut handled_inputs: u64 = 0;
     let mut pacer = FramePacer::new(window.clock(), FRAME_INTERVAL_US);
+    let mut player = offline
+        .is_none()
+        .then(crate::media_workspace::MediaPlayback::with_output);
 
     // Always dispatch close requests, including those arriving during present.
     loop {
@@ -706,7 +713,13 @@ fn run_window(options: WindowOptions<'_>) -> Result<(), String> {
             return Ok(());
         }
         app.monitor_trail(&window, &mut trail_stream);
-        step_with_recovery(&mut app, &mut recovery, input.received != 0)?;
+        let now = Duration::from_micros(window.clock().now_us());
+        step_with_recovery(
+            &mut app,
+            &mut recovery,
+            input.received != 0,
+            player.as_mut().map(|player| (player, now)),
+        )?;
         if let Some(kind) = app.pie_audio_trigger.take()
             && let Some(ref mut ao) = audio_out
         {
@@ -826,7 +839,7 @@ mod tests {
         let id = app.start_mesh_import(MeshFormat::Obj, &mesh).unwrap();
         assert!(app.bg_pool.take_job(id).unwrap().wait().succeeded);
         // Adoption on the first frame, without a prior input batch.
-        step_with_recovery(&mut app, &mut recovery, false).unwrap();
+        step_with_recovery(&mut app, &mut recovery, false, None).unwrap();
         let mut writer = recovery.unwrap();
         let complete = writer.path().unwrap().to_owned();
         let preserved = fs::read(&complete).unwrap();
@@ -909,7 +922,7 @@ mod tests {
         .unwrap();
         assert!(app.workspace.interactive.paint.has_pending_commit());
         let mut recovery = None;
-        let message = step_with_recovery(&mut app, &mut recovery, false).unwrap_err();
+        let message = step_with_recovery(&mut app, &mut recovery, false, None).unwrap_err();
         let writer = recovery.unwrap();
         let copy = writer.path().unwrap();
         assert!(message.contains(&copy.display().to_string()), "{message}");

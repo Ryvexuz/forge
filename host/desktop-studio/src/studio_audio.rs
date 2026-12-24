@@ -238,7 +238,7 @@ mod imp {
         }
 
         pub fn is_active(&self) -> bool {
-            true
+            !self.inner.is_device_lost()
         }
 
         pub fn finish(self, timeout: Duration) -> Result<PlaybackEvidence, String> {
