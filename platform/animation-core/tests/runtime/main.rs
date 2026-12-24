@@ -6,5 +6,6 @@ mod data;
 mod events;
 mod layers;
 mod machine;
+mod retarget;
 mod root;
 mod support;
