@@ -571,14 +571,33 @@ fn both_sides_blocked_no_partial_route_can_be_exported() {
         grid_pitch_mm: 1.,
         ..RouterOptions::default()
     };
-    let Err(EdaError::RoutingFailed { unrouted_nets, .. }) = route_board(&mut board, &options)
+    // The router treats existing tracks and vias as fixed. A connectivity
+    // count alone cannot certify those tracks against a newly added wall.
+    let fixed = board.clone();
+    let summary = route_board(&mut board, &options).unwrap();
+    assert_eq!((summary.routed_nets, summary.total_nets), (2, 2));
+    assert_eq!(board, fixed);
+    refused(&board, DrcViolationKind::KeepoutViolation);
+
+    // Now force a real search from the same pads. The wall cuts the full
+    // board height on both layers and separates both pairs of terminals.
+    board.traces.clear();
+    board.vias.clear();
+    let failure = route_board(&mut board, &options).unwrap_err();
+    let EdaError::RoutingFailed {
+        mut unrouted_nets, ..
+    } = failure
     else {
-        panic!("the wall separates both nets")
+        panic!("expected two blocked nets, got {failure}")
     };
-    assert!(
-        unrouted_nets
-            .iter()
-            .any(|name| name == "FEED" || name == "RETURN")
-    );
+    unrouted_nets.sort();
+    assert_eq!(unrouted_nets, ["FEED", "RETURN"]);
+    let drc = run_drc(&board, &DesignRules::fab_ready()).unwrap();
+    assert_eq!((drc.routed_nets, drc.total_nets), (0, 2));
     refused(&board, DrcViolationKind::UnroutedNet);
+
+    board.keepouts.clear();
+    let repaired = route_board(&mut board, &options).unwrap();
+    assert_eq!((repaired.routed_nets, repaired.total_nets), (2, 2));
+    export(&board).unwrap();
 }
