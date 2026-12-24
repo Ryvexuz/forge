@@ -30,6 +30,7 @@ mod landscape;
 mod groundcover;
 mod material;
 mod runner;
+mod scenery;
 mod sky;
 pub use material::RunnerMaterial;
 
@@ -2376,45 +2377,13 @@ fn build_level_scene(
         }
     }
 
-    let mut props_mesh = SourceMesh {
-        positions: Vec::new(),
-        normals: Vec::new(),
-        colors: Vec::new(),
-        indices: Vec::new(),
-        is_foliage: false,
-    };
-    if let Some(lvl) = level {
-        for e in lvl.entities.iter().filter(|e| e.kind == LevelEntityKind::Prop) {
-            let prop_src = SourceMesh::biome_prop(theme.prop_kind, e.id.max(1));
-            let base_v = props_mesh.positions.len() as u32;
-            let ground_y = sample_heights_at_extent(
-                &terrain_heights,
-                world_size_x,
-                world_size_z,
-                e.pos[0],
-                e.pos[2],
-            );
-            let (sy, cy) = e.yaw.sin_cos();
-            for p in &prop_src.positions {
-                let rx = p[0] * cy - p[2] * sy;
-                let rz = p[0] * sy + p[2] * cy;
-                props_mesh
-                    .positions
-                    .push([e.pos[0] + rx, ground_y + p[1], e.pos[2] + rz]);
-            }
-            for n in &prop_src.normals {
-                let rx = n[0] * cy - n[2] * sy;
-                let rz = n[0] * sy + n[2] * cy;
-                props_mesh.normals.push([rx, n[1], rz]);
-            }
-            props_mesh.colors.extend_from_slice(&prop_src.colors);
-            for &[a, b, c] in &prop_src.indices {
-                props_mesh
-                    .indices
-                    .push([base_v + a, base_v + b, base_v + c]);
-            }
-        }
-    }
+    let props_mesh = scenery::build_level_props(
+        level,
+        theme,
+        &terrain_heights,
+        (world_size_x, world_size_z),
+        habit,
+    );
 
     let mut meshes = vec![&terrain];
     let surroundings;

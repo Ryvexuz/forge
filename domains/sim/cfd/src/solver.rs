@@ -44,10 +44,17 @@ pub struct MacCavity {
     pub p: Vec<f64>,
 }
 
+/// Default share of donor-cell (upwind) dissipation in the advection flux.
+pub const DEFAULT_UPWIND: f64 = 0.20;
+
 // Interpolate the advecting velocity once at the shared control-volume
-// face. Blend central transport with 20% donor-cell dissipation.
+// face. Blend central transport with donor-cell dissipation.
 pub(crate) fn flux(speed: f64, low: f64, high: f64) -> f64 {
-    0.5 * (speed * (low + high) + 0.20 * speed.abs() * (low - high))
+    blended_flux(DEFAULT_UPWIND, speed, low, high)
+}
+
+pub(crate) fn blended_flux(upwind: f64, speed: f64, low: f64, high: f64) -> f64 {
+    0.5 * (speed * (low + high) + upwind * speed.abs() * (low - high))
 }
 
 fn dimensions(nx: usize, ny: usize) -> Result<(usize, usize, usize), CfdError> {
