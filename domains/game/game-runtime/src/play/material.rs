@@ -75,10 +75,12 @@ impl RunnerMaterial {
         let x = ((u * self.width as f32) as usize).min(self.width - 1);
         let y = ((v * self.height as f32) as usize).min(self.height - 1);
         let pixel = &self.rgba[4 * (y * self.width + x)..];
+        static LINEAR: std::sync::LazyLock<[f32; 256]> =
+            std::sync::LazyLock::new(|| std::array::from_fn(|i| linear(i as f32 / 255.)));
         let alpha = f32::from(pixel[3]) / 255.0;
         std::array::from_fn(|i| {
             let base = ARMOR[i] * light;
-            let painted = linear(f32::from(pixel[i]) / 255.0) * light;
+            let painted = LINEAR[pixel[i] as usize] * light;
             let value = painted * alpha + linear(base) * (1.0 - alpha);
             if value <= 0.0031308 {
                 value * 12.92

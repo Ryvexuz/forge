@@ -104,15 +104,15 @@ impl Sky {
         mix(col, air.map(|v| v / 255.0), haze_amount(dist, pos[1]))
     }
 
-    pub(super) fn render(&self, buf: &mut [u8], w: usize, h: usize, cam: &CamBasis) {
+    pub(super) fn render(&self, buf: &mut [u8], w: usize, h: usize, cam: &CamBasis, depth: &[f32]) {
         if w == 0 || h == 0 {
             return;
         }
-        self.fill(buf, w, h, cam);
-        self.draw_sun(buf, w, h, cam);
+        self.fill(buf, w, h, cam, depth);
+        self.draw_sun(buf, w, h, cam, depth);
     }
 
-    fn fill(&self, buf: &mut [u8], w: usize, h: usize, cam: &CamBasis) {
+    fn fill(&self, buf: &mut [u8], w: usize, h: usize, cam: &CamBasis, depth: &[f32]) {
         // Keep the lattice's angular size steady in small previews. Rows are
         // finer because the horizon band is mostly a vertical gradient.
         let cell_w = (h / 45).clamp(2, 16);
@@ -128,13 +128,24 @@ impl Sky {
         let mut top = Vec::with_capacity(points);
         let mut bottom = Vec::with_capacity(points);
         let mut line: Vec<[i32; 3]> = Vec::with_capacity(points);
-        sample(&mut bottom, 0);
+        let mut sampled = None;
 
         for (py, row) in buf.chunks_exact_mut(w * 4).take(h).enumerate() {
+            let z = &depth[py * w..(py + 1) * w];
+            if !z.contains(&0.) {
+                continue;
+            }
             let sub = py % cell_h;
-            if sub == 0 {
-                std::mem::swap(&mut top, &mut bottom);
-                sample(&mut bottom, py + cell_h);
+            let base = py - sub;
+            if sampled != Some(base) {
+                // Resume on the original lattice after fully occluded rows.
+                if sampled == base.checked_sub(cell_h) && sampled.is_some() {
+                    std::mem::swap(&mut top, &mut bottom);
+                } else {
+                    sample(&mut top, base);
+                }
+                sample(&mut bottom, base + cell_h);
+                sampled = Some(base);
             }
             let t = sub as f32 / cell_h as f32;
             line.clear();
@@ -143,7 +154,11 @@ impl Sky {
                     .zip(&bottom)
                     .map(|(&a, &b)| mix(a, b, t).map(|v| v as i32)),
             );
-            for (span, ends) in row.chunks_mut(cell_w * 4).zip(line.windows(2)) {
+            for ((span, ends), mask) in row
+                .chunks_mut(cell_w * 4)
+                .zip(line.windows(2))
+                .zip(z.chunks(cell_w))
+            {
                 let mut c = ends[0];
                 // Truncating division keeps every step between the two ends, and
                 // dither stays below one level, so a channel cannot overflow.
@@ -153,12 +168,14 @@ impl Sky {
                     // cell_w need not be a multiple of four, but the pattern only
                     // has to be fixed on screen, not continuous between spans.
                     let d = DITHER[py & 3][i & 3];
-                    *px = [
-                        ((c[2] + d) >> 16) as u8,
-                        ((c[1] + d) >> 16) as u8,
-                        ((c[0] + d) >> 16) as u8,
-                        255,
-                    ];
+                    if mask[i] == 0. {
+                        *px = [
+                            ((c[2] + d) >> 16) as u8,
+                            ((c[1] + d) >> 16) as u8,
+                            ((c[0] + d) >> 16) as u8,
+                            255,
+                        ];
+                    }
                     c = std::array::from_fn(|k| c[k] + step[k]);
                 }
             }
@@ -167,7 +184,7 @@ impl Sky {
 
     /// Disc and inner corona, measured as angles so they keep their size and
     /// shape on the sky wherever they fall in the frame.
-    fn draw_sun(&self, buf: &mut [u8], w: usize, h: usize, cam: &CamBasis) {
+    fn draw_sun(&self, buf: &mut [u8], w: usize, h: usize, cam: &CamBasis, depth: &[f32]) {
         let sun = [
             dot3(self.sun, cam.right),
             dot3(self.sun, cam.up),
@@ -188,6 +205,9 @@ impl Sky {
         for py in y0..y1 {
             let v = (cam.cy - (py as f32 + 0.5)) / cam.proj_scale;
             for px in x0..x1 {
+                if depth[py * w + px] != 0. {
+                    continue;
+                }
                 let u = (px as f32 + 0.5 - cam.cx) / cam.proj_scale;
                 let inv = 1.0 / (u * u + v * v + 1.0).sqrt();
                 let d = [u * inv - sun[0], v * inv - sun[1], inv - sun[2]];
@@ -343,7 +363,7 @@ mod tests {
 
     fn rendered(sky: &Sky, cam: &CamBasis, w: usize, h: usize) -> Vec<u8> {
         let mut buf = vec![0; w * h * 4];
-        sky.render(&mut buf, w, h, cam);
+        sky.render(&mut buf, w, h, cam, &vec![0.; w * h]);
         buf
     }
 
@@ -407,7 +427,7 @@ mod tests {
                 for (yaw, pitch) in [(0.0, -0.1), (2.16, 0.25), (2.0, 0.5)] {
                     let cam = camera([0.0; 3], towards(yaw, pitch), w, h);
                     let mut buf = vec![0; w * h * 4];
-                    sky.fill(&mut buf, w, h, &cam);
+                    sky.fill(&mut buf, w, h, &cam, &vec![0.; w * h]);
                     for y in (0..h).step_by(3) {
                         for x in (0..w).step_by(7) {
                             let exact = sky.radiance(pixel_dir(&cam, x, y));
@@ -432,7 +452,7 @@ mod tests {
         for (dyaw, dpitch) in [(0.0, 0.0), (0.6, -0.3), (0.0, -0.52)] {
             let cam = camera([0.0; 3], towards(yaw + dyaw, pitch + dpitch), W, H);
             let mut air = vec![0; W * H * 4];
-            sky.fill(&mut air, W, H, &cam);
+            sky.fill(&mut air, W, H, &cam, &vec![0.; W * H]);
             let full = rendered(&sky, &cam, W, H);
             let edge = 2.0 / cam.proj_scale;
             let (mut inside, mut halo) = (0, 0);
@@ -457,7 +477,7 @@ mod tests {
         // A camera facing away must not show a mirrored sun.
         let away = camera([0.0; 3], sun_dir().map(|v| -v), W, H);
         let mut air = vec![0; W * H * 4];
-        sky.fill(&mut air, W, H, &away);
+        sky.fill(&mut air, W, H, &away, &vec![0.; W * H]);
         assert!(air == rendered(&sky, &away, W, H));
     }
 
@@ -506,12 +526,37 @@ mod tests {
     }
 
     #[test]
+    fn occluded_rows_and_partial_sun_match_background_compositing() {
+        let (w, h) = (341, 725);
+        let cam = camera([0.; 3], sun_dir(), w, h);
+        let sky = sky(LevelBiome::Alpine);
+        let reference = rendered(&sky, &cam, w, h);
+        let mut depth = vec![1.; w * h];
+        for (i, z) in depth.iter_mut().enumerate() {
+            if (i / w) % 19 < 7 && i % 3 != 0 {
+                *z = 0.;
+            }
+        }
+        let mut buf = vec![19; w * h * 4];
+        sky.render(&mut buf, w, h, &cam, &depth);
+        for (i, z) in depth.iter().enumerate() {
+            let range = 4 * i..4 * i + 4;
+            let expected = if *z == 0. {
+                &reference[range.clone()]
+            } else {
+                &[19; 4]
+            };
+            assert_eq!(&buf[range], expected);
+        }
+    }
+
+    #[test]
     fn odd_sizes_are_filled_without_touching_spare_memory() {
         let sky = sky(LevelBiome::Forest);
         for (w, h) in [(1, 1), (17, 5), (333, 187), (5, 900)] {
             let cam = camera([0.0; 3], sun_dir(), w, h);
             let mut buf = vec![7; w * h * 4 + 12];
-            sky.render(&mut buf, w, h, &cam);
+            sky.render(&mut buf, w, h, &cam, &vec![0.; w * h]);
             let (frame, spare) = buf.split_at(w * h * 4);
             assert!(frame.as_chunks::<4>().0.iter().all(|px| px[3] == 255));
             assert!(spare.iter().all(|&v| v == 7));
