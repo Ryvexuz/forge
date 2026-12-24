@@ -105,10 +105,11 @@ pub(crate) struct InsertBinding {
 /// This detects stale queued input. It cannot lock out an external writer.
 #[derive(PartialEq)]
 struct InsertRevision {
+    id: foundation::file_id::FileId,
     len: u64,
     modified: std::time::SystemTime,
     #[cfg(unix)]
-    identity: (u64, u64, i64, i64),
+    ctime: (i64, i64),
     #[cfg(not(unix))]
     created: Option<std::time::SystemTime>,
 }
@@ -117,12 +118,15 @@ fn insert_revision(path: &Path) -> Result<InsertRevision, DawMixdownError> {
     #[cfg(unix)]
     use std::os::unix::fs::MetadataExt;
     let failed = |e| song_err(&format!("inspect CLAP plugin {}", path.display()), e);
-    let meta = path.metadata().map_err(failed)?;
+    let file = std::fs::File::open(path).map_err(failed)?;
+    let meta = file.metadata().map_err(failed)?;
+    let id = foundation::file_id::FileId::from_file(&file).map_err(failed)?;
     Ok(InsertRevision {
+        id,
         len: meta.len(),
         modified: meta.modified().map_err(failed)?,
         #[cfg(unix)]
-        identity: (meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec()),
+        ctime: (meta.ctime(), meta.ctime_nsec()),
         #[cfg(not(unix))]
         created: meta.created().ok(),
     })

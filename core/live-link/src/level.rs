@@ -142,6 +142,8 @@ pub enum LevelError {
     LimitExceeded(String),
     Malformed(String),
     Io(String),
+    /// A file of the asset table is missing, different or not allowed.
+    Asset(String),
 }
 
 impl fmt::Display for LevelError {
@@ -155,6 +157,7 @@ impl fmt::Display for LevelError {
             Self::LimitExceeded(s) => write!(f, "level resource limit exceeded: {s}"),
             Self::Malformed(s) => write!(f, "malformed level record: {s}"),
             Self::Io(s) => write!(f, "level I/O error: {s}"),
+            Self::Asset(s) => write!(f, "level asset refused: {s}"),
         }
     }
 }

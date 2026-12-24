@@ -5,7 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 
 [dependencies]
-foundation = { path = "../../../core/foundation" }
+foundation = { path = "../../core/foundation" }
 
 [lints]
 workspace = true

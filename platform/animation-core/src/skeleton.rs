@@ -1,7 +1,7 @@
 //! Skeleton hierarchy, forward kinematics, and linear blend skinning.
 
-use crate::math::{Mat4, Transform, Vec3};
 use crate::AnimError;
+use crate::math::{Mat4, Transform, Vec3};
 
 /// Single skeletal joint in hierarchical topological order (parent index `< self` index).
 #[derive(Debug, Clone, PartialEq)]
@@ -39,12 +39,13 @@ impl Skeleton {
         }
         for (idx, joint) in joints.iter().enumerate() {
             if let Some(parent) = joint.parent
-                && parent >= idx {
-                    return Err(AnimError::InvalidInput(format!(
-                        "joint '{}' parent index {} must precede joint index {}",
-                        joint.name, parent, idx
-                    )));
-                }
+                && parent >= idx
+            {
+                return Err(AnimError::InvalidInput(format!(
+                    "joint '{}' parent index {} must precede joint index {}",
+                    joint.name, parent, idx
+                )));
+            }
         }
         Ok(Self { joints })
     }
@@ -60,6 +61,17 @@ impl Skeleton {
     }
 
     pub fn compute_world_transforms(&self, pose: &Pose) -> Result<Vec<Mat4>, AnimError> {
+        let mut world = Vec::with_capacity(self.joints.len());
+        self.world_transforms_into(pose, &mut world)?;
+        Ok(world)
+    }
+
+    /// Like [`Skeleton::compute_world_transforms`], reusing `world`'s storage.
+    pub fn world_transforms_into(
+        &self,
+        pose: &Pose,
+        world: &mut Vec<Mat4>,
+    ) -> Result<(), AnimError> {
         if pose.locals.len() != self.joints.len() {
             return Err(AnimError::InvalidInput(format!(
                 "pose joint count {} does not match skeleton joint count {}",
@@ -67,7 +79,7 @@ impl Skeleton {
                 self.joints.len()
             )));
         }
-        let mut world: Vec<Mat4> = Vec::with_capacity(self.joints.len());
+        world.clear();
         for (idx, joint) in self.joints.iter().enumerate() {
             let local_mat = pose.locals[idx].to_matrix();
             let world_mat = match joint.parent {
@@ -76,7 +88,7 @@ impl Skeleton {
             };
             world.push(world_mat);
         }
-        Ok(world)
+        Ok(())
     }
 
     pub fn skin_vertices(
@@ -104,11 +116,11 @@ impl Skeleton {
                         "skin vertex references out-of-range joint {idx}"
                     )));
                 }
-                acc = acc + skin_mats[idx].transform_point(v.position) * wf;
+                acc += skin_mats[idx].transform_point(v.position) * wf;
                 weight_sum += wf;
             }
             if weight_sum > 0.0 && (weight_sum - 1.0).abs() > 1e-6 {
-                acc = acc / weight_sum;
+                acc /= weight_sum;
             } else if weight_sum == 0.0 {
                 acc = v.position;
             }

@@ -1594,27 +1594,36 @@ fn backup_path(staging: &Path, file: &str) -> PathBuf {
     staging.join(format!("{file}.previous"))
 }
 
-fn same_revision(old: &fs::Metadata, current: &fs::Metadata) -> bool {
-    if !current.is_file()
-        || current.len() != old.len()
-        || !matches!((old.modified(), current.modified()), (Ok(a), Ok(b)) if a == b)
+struct Entry {
+    id: foundation::file_id::FileId,
+    meta: fs::Metadata,
+}
+
+impl Entry {
+    fn from_path(path: &Path) -> Result<Self> {
+        let meta = fs::symlink_metadata(path).map_err(|e| io_error(path, e))?;
+        let id = foundation::file_id::FileId::from_path(path).map_err(|e| io_error(path, e))?;
+        Ok(Self { id, meta })
+    }
+}
+
+fn same_revision(old: &Entry, current: &Entry) -> bool {
+    if old.id != current.id
+        || !current.meta.is_file()
+        || current.meta.len() != old.meta.len()
+        || !matches!((old.meta.modified(), current.meta.modified()), (Ok(a), Ok(b)) if a == b)
     {
         return false;
     }
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        (old.dev(), old.ino(), old.ctime(), old.ctime_nsec())
-            == (
-                current.dev(),
-                current.ino(),
-                current.ctime(),
-                current.ctime_nsec(),
-            )
+        (old.meta.ctime(), old.meta.ctime_nsec())
+            == (current.meta.ctime(), current.meta.ctime_nsec())
     }
     #[cfg(not(unix))]
     {
-        matches!((old.created(), current.created()), (Ok(a), Ok(b)) if a == b)
+        true
     }
 }
 
@@ -1623,8 +1632,8 @@ fn same_revision(old: &fs::Metadata, current: &fs::Metadata) -> bool {
 struct Placement<'a> {
     target: PathBuf,
     backup: PathBuf,
-    previous: Option<fs::Metadata>,
-    installed: Option<fs::Metadata>,
+    previous: Option<Entry>,
+    installed: Option<Entry>,
     expected: &'a [u8],
 }
 
@@ -1635,8 +1644,7 @@ impl Placement<'_> {
                 return Err(io_error(&self.backup, "backup already occupied"));
             }
             fs::rename(&self.target, &self.backup).map_err(|e| io_error(&self.target, e))?;
-            self.previous =
-                Some(fs::symlink_metadata(&self.backup).map_err(|e| io_error(&self.backup, e))?);
+            self.previous = Some(Entry::from_path(&self.backup)?);
         }
         #[cfg(test)]
         restore_tests::before_install(staging, file, &self.target);
@@ -1644,8 +1652,7 @@ impl Placement<'_> {
             return Err(io_error(&self.target, "occupied after staging"));
         }
         fs::rename(staging.join(file), &self.target).map_err(|e| io_error(&self.target, e))?;
-        self.installed =
-            Some(fs::symlink_metadata(&self.target).map_err(|e| io_error(&self.target, e))?);
+        self.installed = Some(Entry::from_path(&self.target)?);
         Ok(())
     }
 
@@ -1662,8 +1669,7 @@ impl Placement<'_> {
             let (bytes, digest) = fs::File::open(&self.target)
                 .and_then(|f| sha256_reader(&mut f.take(size + 1)))
                 .map_err(|e| io_error(&self.target, e))?;
-            let current =
-                fs::symlink_metadata(&self.target).map_err(|e| io_error(&self.target, e))?;
+            let current = Entry::from_path(&self.target)?;
             if bytes != size
                 || digest != sha256_hex(self.expected)
                 || !same_revision(installed, &current)
@@ -1672,8 +1678,7 @@ impl Placement<'_> {
             }
         }
         if let Some(original) = &self.previous {
-            let saved =
-                fs::symlink_metadata(&self.backup).map_err(|e| io_error(&self.backup, e))?;
+            let saved = Entry::from_path(&self.backup)?;
             if !same_revision(original, &saved) {
                 return Err(io_error(&self.backup, "backup changed during export"));
             }

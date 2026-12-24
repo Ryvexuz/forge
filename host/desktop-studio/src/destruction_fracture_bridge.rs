@@ -1889,67 +1889,62 @@ fn require_real_ancestors(dir: &Path) -> FractureResult<()> {
 
 /// The stage can also contain an un-restored original, or a file deposited
 /// independently during publication. Clean up only entries we still own.
+#[derive(Clone)]
+struct TrackedFile {
+    id: foundation::file_id::FileId,
+    meta: std::fs::Metadata,
+}
+
+impl TrackedFile {
+    fn from_path(path: &Path) -> std::io::Result<Self> {
+        let meta = std::fs::symlink_metadata(path)?;
+        let id = foundation::file_id::FileId::from_path(path)?;
+        Ok(Self { id, meta })
+    }
+
+    fn from_file(file: &std::fs::File) -> std::io::Result<Self> {
+        let meta = file.metadata()?;
+        let id = foundation::file_id::FileId::from_file(file)?;
+        Ok(Self { id, meta })
+    }
+}
+
 #[derive(Default)]
 struct StageCleanup {
-    files: BTreeMap<PathBuf, std::fs::Metadata>,
+    files: BTreeMap<PathBuf, TrackedFile>,
     previous: bool,
     retain: bool,
 }
 
 impl StageCleanup {
-    fn check_file(&self, path: &Path) -> FractureResult<&std::fs::Metadata> {
+    fn check_file(&self, path: &Path) -> FractureResult<&TrackedFile> {
         let changed = || io_msg(path, "staging file missing or changed");
         let ours = self.files.get(path).ok_or_else(changed)?;
-        let current = lstat(path)?.ok_or_else(changed)?;
+        let _ = lstat(path)?.ok_or_else(changed)?;
+        let current = TrackedFile::from_path(path).map_err(|_| changed())?;
         if !Self::same_file(ours, &current) {
             return Err(changed());
         }
         Ok(ours)
     }
 
-    fn same_object(ours: &std::fs::Metadata, current: &std::fs::Metadata) -> bool {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            ours.dev() == current.dev() && ours.ino() == current.ino()
-        }
-        #[cfg(not(unix))]
-        {
-            ours.created().ok() == current.created().ok()
-        }
+    fn same_object(ours: &TrackedFile, current: &TrackedFile) -> bool {
+        ours.id == current.id
     }
 
-    fn same_file(ours: &std::fs::Metadata, current: &std::fs::Metadata) -> bool {
-        current.is_file()
+    fn same_file(ours: &TrackedFile, current: &TrackedFile) -> bool {
+        current.meta.is_file()
             && Self::same_object(ours, current)
-            && ours.len() == current.len()
-            && ours.modified().ok() == current.modified().ok()
+            && ours.meta.len() == current.meta.len()
+            && ours.meta.modified().ok() == current.meta.modified().ok()
     }
 
     fn rename_tracked(
         source: &Path,
         target: &Path,
-        expected: &std::fs::Metadata,
-    ) -> std::io::Result<std::fs::Metadata> {
-        // NTFS can give a renamed file the creation time of a recent
-        // occupant. Capture the new identity from the same open object,
-        // not from a path which could already have changed hands.
-        #[cfg(windows)]
-        let handle = {
-            use std::os::windows::fs::OpenOptionsExt;
-            let file = std::fs::OpenOptions::new().access_mode(0).open(source)?;
-            if !Self::same_file(expected, &file.metadata()?) {
-                return Err(std::io::Error::other("file changed before rename"));
-            }
-            file
-        };
+        expected: &TrackedFile,
+    ) -> std::io::Result<TrackedFile> {
         std::fs::rename(source, target)?;
-        // Never turn a completed move into an unrecorded failure. If the
-        // refresh fails, retain the pre-move snapshot for strict checks.
-        #[cfg(windows)]
-        if let Ok(after) = handle.metadata() {
-            return Ok(after);
-        }
         Ok(expected.clone())
     }
 
@@ -1985,10 +1980,14 @@ fn write_new_file(path: &Path, bytes: &[u8], cleanup: &mut StageCleanup) -> Frac
     let written = f.write_all(bytes).and_then(|()| f.sync_all());
     // A path lookup after close alone might adopt another writer's file.
     // Compare against the open handle, then track the final timestamp.
-    let owned = f.metadata().map_err(|e| io_err(path, e))?;
+    let owned = TrackedFile::from_file(&f).map_err(|e| io_err(path, e))?;
     drop(f);
-    let meta = lstat(path)?.ok_or_else(|| io_msg(path, "staged file disappeared"))?;
-    if !meta.is_file() || !StageCleanup::same_object(&owned, &meta) || owned.len() != meta.len() {
+    let _ = lstat(path)?.ok_or_else(|| io_msg(path, "staged file disappeared"))?;
+    let meta = TrackedFile::from_path(path).map_err(|e| io_err(path, e))?;
+    if !meta.meta.is_file()
+        || !StageCleanup::same_object(&owned, &meta)
+        || owned.meta.len() != meta.meta.len()
+    {
         return Err(io_msg(path, "staged file changed during write"));
     }
     cleanup.files.insert(path.to_owned(), meta);
@@ -2110,7 +2109,12 @@ fn stage_and_commit(
                 if lstat(&previous)?.is_some() {
                     return Err(io_msg(&previous, "backup path occupied"));
                 }
-                let meta = StageCleanup::rename_tracked(&target, &previous, &meta)
+                let tracked = TrackedFile {
+                    id: foundation::file_id::FileId::from_path(&target)
+                        .map_err(|e| io_err(&target, e))?,
+                    meta,
+                };
+                let meta = StageCleanup::rename_tracked(&target, &previous, &tracked)
                     .map_err(|e| io_err(&target, e))?;
                 cleanup.files.insert(previous.clone(), meta);
             }
@@ -2148,10 +2152,13 @@ fn stage_and_commit(
         let mut restore = || {
             require_real_ancestors(job_dir)?;
             let current = lstat(&target)?;
-            if let Some(meta) = &current {
+            if lstat(&target)?.is_some() {
                 let changed = || io_msg(&target, "target occupied or edited");
                 let (expected, owned) = installed.as_ref().ok_or_else(changed)?;
-                if !StageCleanup::same_file(owned, meta) || meta.len() != expected.len() as u64 {
+                let meta = TrackedFile::from_path(&target).map_err(|e| io_err(&target, e))?;
+                if !StageCleanup::same_file(owned, &meta)
+                    || meta.meta.len() != expected.len() as u64
+                {
                     return Err(changed());
                 }
                 use std::io::Read as _;

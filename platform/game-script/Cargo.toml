@@ -1,0 +1,17 @@
+[package]
+name = "game-script"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+description = "Gameplay scripts in sandboxed Luau: entity hooks, events, timers and hot reload behind a host trait."
+
+[dependencies]
+foundation = { path = "../../core/foundation" }
+live-link = { path = "../../core/live-link" }
+mlua = { version = "0.12.3", default-features = false, features = ["luau"] }
+
+[dev-dependencies]
+
+[lints]
+workspace = true

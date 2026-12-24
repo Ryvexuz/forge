@@ -1,0 +1,383 @@
+//! State that the interpreters and the runtime use together: the lent host, the running script,
+//! its limits, timers and queues.
+
+use std::cell::{Cell, RefCell};
+use std::collections::{BTreeMap, BTreeSet};
+use std::ptr::NonNull;
+use std::rc::Rc;
+use std::time::{Duration, Instant};
+
+use foundation::rng::Rng;
+use mlua::{Error, Function, Lua, MultiValue, Table, Thread, Value, VmState};
+
+use crate::fault::FaultKind;
+use crate::host::{EntityId, GameHost, ScriptBinding};
+use crate::runtime::Event;
+use crate::value::ScriptValue;
+
+/// Due times are compared in microseconds, so that sums of many small steps still hit whole seconds
+/// and timers for the same moment keep the order they were made in.
+fn microseconds(seconds: f64) -> u64 {
+    // Out of range values end at the largest number, which no game reaches.
+    (seconds * 1e6).round() as u64
+}
+
+/// Reading the clock costs more than a safepoint, so it is read once per this many.
+const CLOCK_INTERVAL: u32 = 64;
+
+/// What one script may use before it is stopped.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ScriptLimits {
+    /// Bytes for one script file, all entities that run it together. A fresh interpreter needs
+    /// roughly 100 KiB of it.
+    pub memory_per_script: usize,
+    /// Work units per entity in one fixed step, and again in one frame. A function call, a loop pass
+    /// or the use of an entity's field is about one unit, expensive game calls are more. Counted,
+    /// not timed, so a script that goes too far stops at the same place on every computer.
+    pub work_per_step: u32,
+    /// Last resort against calls that spend long inside a single unit. It is measured on the
+    /// clock, so it must be far above anything a healthy script needs.
+    pub max_call_time: Duration,
+}
+
+impl Default for ScriptLimits {
+    fn default() -> Self {
+        Self {
+            memory_per_script: 16 * 1024 * 1024,
+            work_per_step: 200_000,
+            max_call_time: Duration::from_secs(2),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Phase {
+    /// The body of the script runs, before `start`.
+    Load,
+    /// Everything that belongs to a fixed step.
+    Step,
+    /// `frame_update`.
+    Frame,
+}
+
+/// What `parameters` and `persist` need while a script loads, and what they found.
+#[derive(Default)]
+pub(crate) struct Loading {
+    pub params: BTreeMap<String, ScriptValue>,
+    pub declared: Option<BTreeMap<String, ScriptValue>>,
+    /// State from before a hot reload.
+    pub kept: Option<BTreeMap<String, ScriptValue>>,
+    pub persisted: Option<Table>,
+    /// Kept entries that the new version does not declare, or declares with another type.
+    pub dropped: Vec<String>,
+}
+
+pub(crate) enum Action {
+    Call(Function, Vec<Value>),
+    Repeat(Function, f64),
+    Resume(Thread),
+}
+
+pub(crate) struct Timer {
+    pub id: u64,
+    pub entity: EntityId,
+    pub action: Action,
+}
+
+/// Waiting tasks, ordered by due time and then by age.
+#[derive(Default)]
+pub(crate) struct Timers {
+    /// By due time in microseconds and age, with the exact due time.
+    queue: BTreeMap<(u64, u64), (f64, Timer)>,
+    keys: BTreeMap<u64, (u64, u64)>,
+    next_id: u64,
+    next_age: u64,
+}
+
+impl Timers {
+    pub fn new_id(&mut self) -> u64 {
+        self.next_id += 1;
+        self.next_id
+    }
+
+    pub fn add(&mut self, due: f64, timer: Timer) {
+        let key = (microseconds(due), self.next_age);
+        self.next_age += 1;
+        self.keys.insert(timer.id, key);
+        self.queue.insert(key, (due, timer));
+    }
+
+    pub fn cancel(&mut self, id: u64, entity: EntityId) -> bool {
+        let Some(key) = self.keys.get(&id) else {
+            return false;
+        };
+        if self
+            .queue
+            .get(key)
+            .is_none_or(|(_, timer)| timer.entity != entity)
+        {
+            return false;
+        }
+        self.queue.remove(key);
+        self.keys.remove(&id);
+        true
+    }
+
+    pub fn remove_entity(&mut self, entity: EntityId) {
+        self.queue.retain(|_, (_, timer)| timer.entity != entity);
+        let queue = &self.queue;
+        self.keys.retain(|_, key| queue.contains_key(key));
+    }
+
+    /// Marks the present, so that timers added from now on wait for the next step.
+    pub fn age(&self) -> u64 {
+        self.next_age
+    }
+
+    /// Takes the next timer that is due and older than `age`.
+    pub fn take_due(&mut self, now: f64, age: u64) -> Option<(f64, Timer)> {
+        let latest = microseconds(now);
+        let key = *self
+            .queue
+            .range(..=(latest, u64::MAX))
+            .map(|(key, _)| key)
+            .find(|(_, added)| *added < age)?;
+        let (due, timer) = self.queue.remove(&key)?;
+        self.keys.remove(&timer.id);
+        Some((due, timer))
+    }
+
+    pub fn hash(&self, out: &mut foundation::hash::Fnv1a64Hasher) {
+        for (due, timer) in self.queue.values() {
+            out.update(&due.to_bits().to_le_bytes());
+            out.update(&timer.entity.to_le_bytes());
+        }
+    }
+}
+
+pub(crate) struct Shared {
+    pub limits: ScriptLimits,
+    host: Cell<Option<NonNull<dyn GameHost>>>,
+    pub phase: Cell<Phase>,
+    /// Whose hook is running.
+    pub entity: Cell<EntityId>,
+    pub script: RefCell<Rc<str>>,
+    pub time: Cell<f64>,
+    pub tick: Cell<u64>,
+    /// Work the running entity has done in this step.
+    pub work: Cell<u32>,
+    call_started: Cell<Instant>,
+    /// Set when a limit was hit. Survives a `pcall` in the script that swallows the error.
+    pub stop: RefCell<Option<(FaultKind, Error)>>,
+    pub rng: RefCell<Rng>,
+    pub timers: RefCell<Timers>,
+    /// Sent events, with their target, for the next step.
+    pub events: RefCell<Vec<(Option<EntityId>, Event)>>,
+    /// Entities that go away at the end of this step.
+    pub doomed: RefCell<BTreeSet<EntityId>>,
+    pub spawned: RefCell<Vec<(EntityId, ScriptBinding)>>,
+    pub loading: RefCell<Loading>,
+}
+
+impl Shared {
+    pub fn new(limits: ScriptLimits) -> Self {
+        Self {
+            limits,
+            host: Cell::new(None),
+            phase: Cell::new(Phase::Load),
+            entity: Cell::new(0),
+            script: RefCell::new(Rc::from("")),
+            time: Cell::new(0.0),
+            tick: Cell::new(0),
+            work: Cell::new(0),
+            call_started: Cell::new(Instant::now()),
+            stop: RefCell::new(None),
+            rng: RefCell::new(Rng::from_seed(0)),
+            timers: RefCell::new(Timers::default()),
+            events: RefCell::new(Vec::new()),
+            doomed: RefCell::new(BTreeSet::new()),
+            spawned: RefCell::new(Vec::new()),
+            loading: RefCell::new(Loading::default()),
+        }
+    }
+
+    /// Makes `host` reachable for the interpreters while `run` runs.
+    pub fn lend<R>(&self, host: &mut dyn GameHost, run: impl FnOnce() -> R) -> R {
+        /// Takes the pointer back even if `run` panics.
+        struct TakeBack<'a>(&'a Cell<Option<NonNull<dyn GameHost>>>);
+        impl Drop for TakeBack<'_> {
+            fn drop(&mut self) {
+                self.0.set(None);
+            }
+        }
+        let pointer: NonNull<dyn GameHost + '_> = NonNull::from(host);
+        // SAFETY: Only the lifetime changes. `TakeBack` clears the slot before this function
+        // returns or unwinds, so the pointer is never used after the borrow of `host` ends.
+        let pointer = unsafe {
+            std::mem::transmute::<NonNull<dyn GameHost + '_>, NonNull<dyn GameHost + 'static>>(
+                pointer,
+            )
+        };
+        let _take_back = TakeBack(&self.host);
+        self.host.set(Some(pointer));
+        run()
+    }
+
+    /// Calls the lent host.
+    pub fn host<R>(&self, call: impl FnOnce(&mut dyn GameHost) -> R) -> mlua::Result<R> {
+        /// Puts the pointer back even if the host panics.
+        struct PutBack<'a>(
+            &'a Cell<Option<NonNull<dyn GameHost>>>,
+            NonNull<dyn GameHost>,
+        );
+        impl Drop for PutBack<'_> {
+            fn drop(&mut self) {
+                self.0.set(Some(self.1));
+            }
+        }
+        let mut pointer = self
+            .host
+            .take()
+            .ok_or_else(|| Error::runtime("the game is not available right now"))?;
+        let _put_back = PutBack(&self.host, pointer);
+        // SAFETY: `lend` stored a pointer made from a `&mut` that is still borrowed there. The slot
+        // is empty while `call` runs, so no second reference can exist at the same time.
+        Ok(call(unsafe { pointer.as_mut() }))
+    }
+
+    /// Prepares the limits for one call into a script.
+    pub fn enter(&self, entity: EntityId, script: &Rc<str>, phase: Phase, work: u32) {
+        self.entity.set(entity);
+        self.script.replace(script.clone());
+        self.phase.set(phase);
+        self.work.set(work);
+        self.call_started.set(Instant::now());
+        self.stop.replace(None);
+    }
+
+    /// What went wrong in a call, if anything. A limit that was hit counts even if the script
+    /// caught the error.
+    pub fn verdict(&self, result: mlua::Result<()>) -> Option<(Option<FaultKind>, Error)> {
+        match (self.stop.take(), result) {
+            (Some((kind, error)), _) => Some((Some(kind), error)),
+            (None, Err(error)) => Some((None, error)),
+            (None, Ok(())) => None,
+        }
+    }
+
+    /// The interpreter calls this at every function call and loop pass.
+    pub fn safepoint(&self, lua: &Lua) -> mlua::Result<VmState> {
+        self.charge(lua, 1)?;
+        // Collecting early keeps garbage from being mistaken for memory in use. What remains has to
+        // leave a tenth free, so that full collections stay rare.
+        let limit = self.limits.memory_per_script;
+        let soft = limit - limit / 4;
+        if lua.used_memory() > soft {
+            lua.gc_collect()?;
+            if lua.used_memory() > soft - soft / 10 {
+                return Err(self.stop(lua, FaultKind::Memory));
+            }
+        }
+        if self.work.get().is_multiple_of(CLOCK_INTERVAL)
+            && self.call_started.get().elapsed() > self.limits.max_call_time
+        {
+            return Err(self.stop(lua, FaultKind::Stalled));
+        }
+        Ok(VmState::Continue)
+    }
+
+    /// Counts work and stops the script once it has done too much.
+    pub fn charge(&self, lua: &Lua, units: u32) -> mlua::Result<()> {
+        let work = self.work.get().saturating_add(units);
+        self.work.set(work);
+        if work > self.limits.work_per_step {
+            return Err(self.stop(lua, FaultKind::Budget));
+        }
+        Ok(())
+    }
+
+    fn stop(&self, lua: &Lua, kind: FaultKind) -> Error {
+        let message = match kind {
+            FaultKind::Budget => format!(
+                "the script did more than {} units of work in one step; look for a loop that never ends",
+                self.limits.work_per_step
+            ),
+            FaultKind::Memory => self.memory_message(),
+            _ => format!("one call ran longer than {:?}", self.limits.max_call_time),
+        };
+        // The traceback says where. Without memory for it the message alone has to do.
+        let text = lua
+            .traceback(Some(&message), 0)
+            .and_then(|text| text.to_str().map(|text| text.to_owned()))
+            .unwrap_or(message);
+        let error = Error::runtime(text);
+        self.stop.borrow_mut().get_or_insert((kind, error.clone()));
+        error
+    }
+
+    pub fn memory_message(&self) -> String {
+        format!(
+            "the script needs more than its {} KiB of memory",
+            self.limits.memory_per_script / 1024
+        )
+    }
+
+    /// Refuses game changes outside fixed steps, where replays would not repeat them.
+    pub fn need_step(&self, what: &str) -> mlua::Result<()> {
+        match self.phase.get() {
+            Phase::Step => Ok(()),
+            Phase::Load => self.need_running(what),
+            Phase::Frame => Err(Error::runtime(format!(
+                "`{what}` changes the game, so it works in fixed steps only, not in `frame_update`"
+            ))),
+        }
+    }
+
+    /// Refuses effects while the body of the script runs, because a hot reload runs it again.
+    pub fn need_running(&self, what: &str) -> mlua::Result<()> {
+        if self.phase.get() == Phase::Load {
+            return Err(Error::runtime(format!(
+                "`{what}` does not work while the script loads; call it in `start` or later"
+            )));
+        }
+        Ok(())
+    }
+
+    pub fn is_doomed(&self, entity: EntityId) -> bool {
+        self.doomed.borrow().contains(&entity)
+    }
+
+    /// Runs a task until it ends or waits, and queues it again if it waits. Returns what it
+    /// returned when it ended.
+    pub fn run_task(
+        &self,
+        id: u64,
+        thread: Thread,
+        args: Vec<Value>,
+    ) -> mlua::Result<Option<MultiValue>> {
+        let out: MultiValue = thread.resume(MultiValue::from_vec(args))?;
+        if !thread.is_resumable() {
+            return Ok(Some(out));
+        }
+        let seconds = match out.front() {
+            None | Some(Value::Nil) => 0.0,
+            Some(Value::Integer(seconds)) => *seconds as f64,
+            Some(Value::Number(seconds)) if !seconds.is_nan() => *seconds,
+            Some(other) => {
+                return Err(Error::runtime(format!(
+                    "a task can only pause with task.wait, not by yielding a {}",
+                    crate::api::kind(other)
+                )));
+            }
+        };
+        self.timers.borrow_mut().add(
+            self.time.get() + seconds.max(0.0),
+            Timer {
+                id,
+                entity: self.entity.get(),
+                action: Action::Resume(thread),
+            },
+        );
+        Ok(None)
+    }
+}

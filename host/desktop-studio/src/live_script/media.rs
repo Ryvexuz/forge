@@ -121,12 +121,13 @@ fn delivery_access(
         if let std::collections::btree_map::Entry::Vacant(entry) =
             revisions.entry(file.path.clone())
         {
-            entry.insert(footage_metadata(&file.path, &original)?);
+            let meta = footage_metadata(&file.path, &original)?;
+            entry.insert(super::Entry::from_path(&file.path, meta)?);
         }
     }
     Ok(MediaAccess::new(move |path| {
         let before = revisions.get(path).ok_or("unknown delivery source")?;
-        let now = footage_metadata(path, &original)?;
+        let now = super::Entry::from_path(path, footage_metadata(path, &original)?)?;
         if !super::same_revision(before, &now) {
             return Err(format!(
                 "media source changed during delivery: {}",

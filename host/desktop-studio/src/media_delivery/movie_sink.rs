@@ -795,7 +795,10 @@ fn spawn_stderr_tail(mut err: ChildStderr) -> JoinHandle<String> {
 #[derive(Debug)]
 struct DirectoryIdentity {
     path: PathBuf,
-    metadata: fs::Metadata,
+    id: foundation::file_id::FileId,
+    // Keep creation time alongside FileId to detect reuse if the directory
+    // cannot be pinned open.
+    created: Option<std::time::SystemTime>,
     // Keep the directory inode from being recycled on unlink where permissions
     // allow opening it.
     #[cfg(unix)]
@@ -803,28 +806,34 @@ struct DirectoryIdentity {
 }
 
 impl DirectoryIdentity {
-    fn capture(path: &Path, metadata: fs::Metadata) -> Self {
-        Self {
+    fn capture(path: &Path, metadata: &fs::Metadata) -> Result<Self, MovieSinkError> {
+        let id = foundation::file_id::FileId::from_path(path).map_err(|e| {
+            MovieSinkError::Io(format!("inspect output directory {}: {e}", path.display()))
+        })?;
+        Ok(Self {
             path: path.to_owned(),
-            metadata,
+            id,
+            created: metadata.created().ok(),
             #[cfg(unix)]
             _pin: fs::read_dir(path).ok(),
-        }
+        })
     }
 
     fn matches(&self, current: &fs::Metadata) -> bool {
-        let old = &self.metadata;
+        let Ok(id) = foundation::file_id::FileId::from_path(&self.path) else {
+            return false;
+        };
+        if self.id != id {
+            return false;
+        }
         #[cfg(unix)]
         {
-            use std::os::unix::fs::MetadataExt;
-            old.dev() == current.dev()
-                && old.ino() == current.ino()
-                && old.created().ok() == current.created().ok()
+            self.created == current.created().ok()
         }
         #[cfg(not(unix))]
         {
-            old.created()
-                .is_ok_and(|time| current.created().ok() == Some(time))
+            self.created
+                .is_some_and(|time| current.created().ok() == Some(time))
         }
     }
 
@@ -843,43 +852,44 @@ impl DirectoryIdentity {
     }
 }
 
-/// File revision captured from metadata without following symlinks.
+/// File revision captured from metadata and OS file identity without following symlinks.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct FileRevision {
+    id: foundation::file_id::FileId,
     len: u64,
     modified: Option<std::time::SystemTime>,
     permissions: fs::Permissions,
     #[cfg(unix)]
-    identity: (u64, u64, i64, i64),
+    ctime: (i64, i64),
     #[cfg(not(unix))]
     created: Option<std::time::SystemTime>,
 }
 
 impl FileRevision {
-    fn capture(meta: &fs::Metadata) -> Self {
+    fn capture(id: foundation::file_id::FileId, meta: &fs::Metadata) -> Self {
         #[cfg(unix)]
         use std::os::unix::fs::MetadataExt;
         Self {
+            id,
             len: meta.len(),
             modified: meta.modified().ok(),
             permissions: meta.permissions(),
             #[cfg(unix)]
-            identity: (meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec()),
+            ctime: (meta.ctime(), meta.ctime_nsec()),
             #[cfg(not(unix))]
             created: meta.created().ok(),
         }
     }
 
-    fn has_strong_identity(meta: &fs::Metadata) -> bool {
-        #[cfg(unix)]
-        {
-            let _ = meta;
-            true
-        }
-        #[cfg(not(unix))]
-        {
-            meta.created().is_ok()
-        }
+    fn from_file(file: &File) -> std::io::Result<Self> {
+        let meta = file.metadata()?;
+        let id = foundation::file_id::FileId::from_file(file)?;
+        Ok(Self::capture(id, &meta))
+    }
+
+    fn from_path(path: &Path, meta: &fs::Metadata) -> std::io::Result<Self> {
+        let id = foundation::file_id::FileId::from_path(path)?;
+        Ok(Self::capture(id, meta))
     }
 }
 
@@ -895,16 +905,9 @@ impl StagedFile {
         role: &str,
         expected: Option<&FileRevision>,
     ) -> Result<FileRevision, MovieSinkError> {
-        let handle_meta = self.file.metadata().map_err(|e| {
+        let owned = FileRevision::from_file(&self.file).map_err(|e| {
             MovieSinkError::Io(format!("stat staged {role} {}: {e}", self.path.display()))
         })?;
-        if !FileRevision::has_strong_identity(&handle_meta) {
-            return Err(MovieSinkError::Io(format!(
-                "staged {role} {} lacks stable file identity",
-                self.path.display()
-            )));
-        }
-        let owned = FileRevision::capture(&handle_meta);
         if let Some(expected) = expected
             && owned != *expected
         {
@@ -919,7 +922,13 @@ impl StagedFile {
                 self.path.display()
             ))
         })?;
-        if !current.is_file() || is_link(&current) || FileRevision::capture(&current) != owned {
+        let current_rev = FileRevision::from_path(&self.path, &current).map_err(|e| {
+            MovieSinkError::Io(format!(
+                "staged {role} {} missing or changed: {e}",
+                self.path.display()
+            ))
+        })?;
+        if !current.is_file() || is_link(&current) || current_rev != owned {
             return Err(MovieSinkError::Io(format!(
                 "staged {role} {} was replaced",
                 self.path.display()
@@ -931,17 +940,16 @@ impl StagedFile {
     /// Remove `self.path` only if it still names this exact owned file.
     /// Caller must have checked the parent directory's identity.
     fn remove_if_owned(&self) {
-        let Ok(handle_meta) = self.file.metadata() else {
+        let Ok(owned) = FileRevision::from_file(&self.file) else {
             return;
         };
-        if !FileRevision::has_strong_identity(&handle_meta) {
-            return;
-        }
-        let owned = FileRevision::capture(&handle_meta);
         let Ok(current) = fs::symlink_metadata(&self.path) else {
             return;
         };
-        if current.is_file() && !is_link(&current) && FileRevision::capture(&current) == owned {
+        let Ok(current_rev) = FileRevision::from_path(&self.path, &current) else {
+            return;
+        };
+        if current.is_file() && !is_link(&current) && current_rev == owned {
             let _ = fs::remove_file(&self.path);
         }
     }
@@ -1037,7 +1045,7 @@ fn validate_output(output: &Path) -> Result<(PathBuf, DirectoryIdentity), MovieS
         .filter(|p| !p.as_os_str().is_empty())
         .ok_or_else(|| unsafe_path("path has no parent directory".into()))?;
     let parent_meta = check_directory_ancestors(parent)?;
-    let parent_identity = DirectoryIdentity::capture(parent, parent_meta);
+    let parent_identity = DirectoryIdentity::capture(parent, &parent_meta)?;
     match fs::symlink_metadata(&abs) {
         Ok(meta) if meta.is_dir() => Err(MovieSinkError::Config(format!(
             "output {} is a directory",

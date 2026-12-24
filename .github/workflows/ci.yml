@@ -207,7 +207,6 @@ jobs:
           # As crates are cleaned in Stage 7, reduce or remove their entries here.
           BASELINE_CAPS = {
               "adaptive-geom": 3,
-              "animation-core": 2,
               "asset-db": 4,
               "character-assets": 2,
               "compositor": 1,
