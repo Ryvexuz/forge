@@ -202,6 +202,12 @@ fn respond(req: &Captured) -> Vec<u8> {
                 png()
             ),
         ),
+        ("POST", target) if target == format!("/v1/jobs/{GEN_JOB_ID}/cancel") => (
+            "200 OK",
+            format!(
+                r#"{{"job_id":"{GEN_JOB_ID}","operation":"generate_image","status":"cancelled"}}"#
+            ),
+        ),
         ("POST", "/v1/image_to_3d") => (
             "200 OK",
             format!(
@@ -511,6 +517,124 @@ fn studio_panel_generates_through_loopback_diffusers_and_imports_into_workspace(
     });
     assert!(matches!(event, AssetGenPanelEvent::Error(ref m) if m.contains("cad_reference")));
     assert_eq!(studio.snapshot().imported_assets.len(), 1);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Distinct provider registrations with the same provider-native job ID.
+// ---------------------------------------------------------------------------------------------
+
+fn two_services() -> (
+    LoopbackDiffusers,
+    LoopbackDiffusers,
+    AssetGenStudioController,
+) {
+    let first = LoopbackDiffusers::start();
+    let second = LoopbackDiffusers::start();
+    let mut registry = diffusers_registry(first.base_url());
+    registry.register(Box::new(DiffusersAdapter::new(DiffusersConfig::http(
+        "other",
+        second.base_url(),
+    ))));
+    let mut studio = AssetGenStudioController::with_registry(registry);
+    studio.draft_mut().prompt = "first".into();
+    (first, second, studio)
+}
+
+#[test]
+fn ambiguous_provider_job_cannot_stage_import_cancel_or_send_the_wrong_source() {
+    let (first, second, mut studio) = two_services();
+    let staging = ScratchDir::new("asset-gen-ambiguous");
+    studio.set_staging_dir(Some(staging.path().to_path_buf()));
+    let id = studio.submit_active_tab().unwrap();
+    studio.poll_active_jobs();
+    assert_eq!(studio.jobs()[0].artifacts[0].bytes, PNG_BYTES);
+    studio.select_provider("other").unwrap();
+    studio.draft_mut().prompt = "second".into();
+    let submitted = studio.dispatch(AssetGenPanelAction::Submit);
+    assert_eq!(studio.jobs()[1].job_id, id);
+    assert_eq!(studio.jobs()[1].state, AssetGenJobState::Queued);
+    let before = (first.requests(), second.requests());
+
+    let imported = studio.import_artifact(&id, 0, StudioImportTarget::MaterialTexture);
+    let cancelled = studio.cancel_job(&id);
+    let mut app = desktop_studio::DesktopStudioApp::new_cpu_preview();
+    *app.asset_gen_mut() = studio;
+    let source = app.run_script_text("asset_gen_to_3d last obj");
+    assert!(
+        imported.unwrap_err().contains("ambiguous"),
+        "the first matching PNG must not be staged"
+    );
+    assert!(cancelled.unwrap_err().message.contains("ambiguous"));
+    assert!(source.unwrap_err().contains("ambiguous"));
+    assert!(app.asset_gen().imported_assets().is_empty());
+    assert!(app.asset_gen().draft().source_image_bytes.is_empty());
+    assert!(fs::read_dir(staging.path()).unwrap().next().is_none());
+    assert_eq!((first.requests(), second.requests()), before);
+    assert_eq!(
+        submitted,
+        AssetGenPanelEvent::JobSubmitted {
+            job_id: id,
+            state: AssetGenJobState::Queued,
+        }
+    );
+}
+
+#[test]
+fn qualified_cancel_and_import_only_affect_the_selected_provider() {
+    let (first, second, mut studio) = two_services();
+    let staging = ScratchDir::new("asset-gen-qualified");
+    studio.set_staging_dir(Some(staging.path().to_path_buf()));
+    let id = studio.submit_active_tab().unwrap();
+    studio.select_provider("other").unwrap();
+    studio.draft_mut().prompt = "second".into();
+    assert_eq!(studio.submit_active_tab().unwrap(), id);
+    let first_calls = first.requests();
+    studio.cancel_job_for("other", &id).unwrap();
+    assert_eq!(studio.jobs()[0].state, AssetGenJobState::Queued);
+    assert_eq!(studio.jobs()[1].state, AssetGenJobState::Cancelled);
+    assert_eq!(first.requests(), first_calls);
+    let second_calls = second.requests();
+    assert_eq!(
+        second_calls.last().unwrap().1,
+        format!("/v1/jobs/{GEN_JOB_ID}/cancel")
+    );
+    assert_eq!(studio.clear_completed_jobs(), 1);
+    studio.poll_active_jobs();
+    assert_eq!(studio.jobs()[0].state, AssetGenJobState::Succeeded);
+    let target = StudioImportTarget::MaterialTexture;
+    let error = studio.import_artifact(&id, 0, target).unwrap_err();
+    assert!(error.contains("ambiguous"), "{error}");
+    assert!(studio.imported_assets().is_empty());
+    let imported = studio
+        .import_artifact_for(PROVIDER_ID, &id, 0, target)
+        .unwrap();
+    assert_eq!(fs::read(imported.saved_path.unwrap()).unwrap(), PNG_BYTES);
+    assert_eq!(studio.registry().active_provider_id(), Some("other"));
+    assert_eq!(second.requests(), second_calls);
+}
+
+#[test]
+fn poll_uses_the_provider_recorded_on_each_row() {
+    let (first, second, mut studio) = two_services();
+    let id = studio.submit_active_tab().unwrap();
+    studio.select_provider("other").unwrap();
+    studio.draft_mut().prompt = "second".into();
+    assert_eq!(studio.submit_active_tab().unwrap(), id);
+    studio.poll_active_jobs();
+    for (i, (provider, server)) in [(PROVIDER_ID, first), ("other", second)].iter().enumerate() {
+        let job = &studio.jobs()[i];
+        assert_eq!(job.provider_id, *provider);
+        assert_eq!(job.state, AssetGenJobState::Succeeded);
+        assert_eq!(job.artifacts[0].bytes, PNG_BYTES);
+        let requests = server.requests();
+        let polls = requests
+            .iter()
+            .filter(|(method, target, _)| {
+                method == "GET" && target == &format!("/v1/jobs/{GEN_JOB_ID}")
+            })
+            .count();
+        assert_eq!(polls, 1, "{provider}");
+    }
 }
 
 // ---------------------------------------------------------------------------------------------

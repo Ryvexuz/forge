@@ -230,16 +230,20 @@ impl DesktopStudioApp {
             .ok_or_else(|| format!("no imported asset '{uri}' (use asset_gen_import first)"))
     }
 
-    fn resolve_asset_gen_job(&self, job: &str) -> Result<String, String> {
-        let jobs = self.asset_gen.controller.jobs();
-        let found = if job == "last" {
-            jobs.last()
+    fn resolve_asset_gen_job(&self, job: &str) -> Result<&super::TrackedAssetGenJob, String> {
+        let panel = &self.asset_gen.controller;
+        let id = if job == "last" {
+            panel
+                .jobs()
+                .last()
+                .ok_or_else(|| "job 'last' not found".to_string())?
+                .job_id
+                .clone()
         } else {
-            jobs.iter().find(|j| j.job_id.0 == job)
+            AssetGenJobId::from(job)
         };
-        found
-            .map(|j| j.job_id.0.clone())
-            .ok_or_else(|| format!("job '{job}' not found"))
+        let index = panel.tracked_job_index(None, &id)?;
+        Ok(&panel.jobs()[index])
     }
 
     fn stage_asset_gen_imports(&mut self) {
@@ -473,21 +477,17 @@ impl DesktopStudioApp {
                 expect_job(panel.dispatch(AssetGenPanelAction::Submit))
             }
             ["asset_gen_to_3d", job] | ["asset_gen_to_3d", job, "glb" | "obj"] => {
-                let job = self.resolve_asset_gen_job(job)?;
-                let panel = &mut self.asset_gen.controller;
-                if let [_, _, format] = tokens {
-                    panel.draft_mut().mesh_format = (*format).to_string();
-                }
-                let source = panel
-                    .jobs()
-                    .iter()
-                    .find(|j| j.job_id.0 == job)
-                    .ok_or_else(|| format!("job '{job}' not found"))?
+                let source = self
+                    .resolve_asset_gen_job(job)?
                     .artifacts
                     .iter()
                     .find(|a| a.kind == AssetGenArtifactKind::ImagePng)
                     .ok_or_else(|| format!("job '{job}' has no PNG artifact"))?
                     .clone();
+                let panel = &mut self.asset_gen.controller;
+                if let [_, _, format] = tokens {
+                    panel.draft_mut().mesh_format = (*format).to_string();
+                }
                 for action in [
                     AssetGenPanelAction::SelectTab(AssetGenPanelTab::ImageTo3d),
                     AssetGenPanelAction::SetSourceImage {
@@ -514,7 +514,7 @@ impl DesktopStudioApp {
             }
             ["asset_gen_import", job, index, target] => {
                 let action = AssetGenPanelAction::ImportArtifact {
-                    job_id: AssetGenJobId::from(self.resolve_asset_gen_job(job)?),
+                    job_id: self.resolve_asset_gen_job(job)?.job_id.clone(),
                     artifact_index: parse_num(index, "artifact index")?,
                     target_workspace: parse_target(target)?,
                 };
