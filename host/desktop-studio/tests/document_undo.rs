@@ -1712,6 +1712,127 @@ fn project_load_drops_stale_history_and_never_restores_previous_document() {
     assert_eq!(reopened.workspace.interactive.sim.load_kn, 37.5);
 }
 
+fn eda_history_app() -> DesktopStudioApp {
+    let mut app = DesktopStudioApp::new_cpu_preview();
+    app.select_studio(StudioId::Eda);
+    app.eda_apply_undoable_edit(EdaEdit::NewBoard {
+        name: "old".into(),
+        width_mm: 60.0,
+        height_mm: 40.0,
+    })
+    .unwrap();
+    app.eda_apply_undoable_edit(EdaEdit::Board(BoardEdit::AddMountingHole(MountingHole {
+        x_mm: 10.0,
+        y_mm: 10.0,
+        drill_mm: 3.2,
+    })))
+    .unwrap();
+    assert!(app.undo_document(DocumentKind::Eda).unwrap());
+    let pcb = app.document_undo_status(DocumentKind::Eda);
+    assert_eq!((pcb.undo_len, pcb.redo_len), (1, 1));
+    app
+}
+
+fn assert_eda_replaced(app: &mut DesktopStudioApp) {
+    let state = app.document_undo_status(DocumentKind::Eda);
+    assert_eq!((state.undo_len, state.redo_len), (0, 0));
+    assert!(!app.undo_document(DocumentKind::Eda).unwrap());
+    assert!(!app.redo_document(DocumentKind::Eda).unwrap());
+}
+
+#[test]
+fn eda_replacement_reopening_identical_board_drops_both_directions() {
+    let dir = TempTestDir::new("same-board");
+    let file = dir.path().join("copy.bspcb2");
+    let mut app = eda_history_app();
+    let board = app.eda_board_doc().unwrap().clone();
+    let open = format!("eda_doc_open {}", file.display());
+    let prior = app.document_undo_status(DocumentKind::Eda);
+    assert!(app.run_script_text(&open).is_err());
+    assert_eq!(app.document_undo_status(DocumentKind::Eda), prior);
+    board.save_new(&file).unwrap();
+    app.run_script_text(&open).unwrap();
+    assert_eda_replaced(&mut app);
+    assert_eq!(app.eda_board_doc(), Some(&board));
+}
+
+#[test]
+fn eda_replacement_reopening_identical_grid_preserves_the_pcb_stack_only() {
+    let dir = TempTestDir::new("same-grid");
+    let file = dir.path().join("copy.bspcb");
+    let mut app = eda_history_app();
+    app.eda_apply_undoable_edit(EdaEdit::ToggleLayer).unwrap();
+    app.eda_apply_undoable_edit(EdaEdit::ToggleTrace { gx: 5, gy: 4 })
+        .unwrap();
+    assert!(app.undo_document(DocumentKind::Eda).unwrap());
+    let grid = app.document_undo_status(DocumentKind::Eda);
+    assert_eq!((grid.undo_len, grid.redo_len), (1, 1));
+    let open = format!("eda_open {}", file.display());
+    assert!(app.run_script_text(&open).is_err());
+    assert_eq!(app.document_undo_status(DocumentKind::Eda), grid);
+    app.run_script_text(&format!("eda_save {}", file.display()))
+        .unwrap();
+    app.run_script_text(&open).unwrap();
+    assert_eda_replaced(&mut app);
+    assert_eq!(app.workspace.interactive.eda.active_layer, 1);
+
+    app.eda_apply_undoable_edit(EdaEdit::NewBoard {
+        name: "another".into(),
+        width_mm: 45.0,
+        height_mm: 35.0,
+    })
+    .unwrap();
+    assert!(app.undo_document(DocumentKind::Eda).unwrap());
+    assert_eq!(app.eda_board_doc().unwrap().name, "old");
+    assert!(app.undo_document(DocumentKind::Eda).unwrap());
+    assert!(app.eda_board_doc().is_none());
+    assert_eq!(app.workspace.interactive.eda.active_layer, 1);
+}
+
+#[test]
+fn eda_replacement_palette_open_never_undoes_to_previous_file() {
+    let dir = TempTestDir::new("palette-board");
+    let file = dir.path().join("next.bspcb2");
+    let mut app = eda_history_app();
+    app.run_script_text(&format!(
+        "eda_doc_save {}",
+        dir.path().join("old.bspcb2").display()
+    ))
+    .unwrap();
+    let other = EdaBoardDocument::new("next", 55.0, 40.0).unwrap();
+    other.save_new(&file).unwrap();
+    use desktop_studio::win32_host::HostEvent;
+    use editor_shell::hotkey::Chord;
+    app.handle_event(HostEvent::ToggleCommandPalette).unwrap();
+    app.command_palette.type_text("eda_doc_open");
+    app.command_palette
+        .handle_chord(&Chord::parse("Tab").unwrap());
+    assert_eq!(
+        app.command_palette.argument_entry(),
+        Some(("eda_doc_open", ""))
+    );
+    app.command_palette.type_text(&file.display().to_string());
+    app.handle_event(HostEvent::TextEnter).unwrap();
+    assert!(!app.command_palette.is_open(), "{}", app.mode_status);
+    assert_eq!(app.eda_board_doc(), Some(&other));
+    assert_eda_replaced(&mut app);
+    assert_eq!(app.eda_board_doc(), Some(&other));
+}
+
+#[test]
+fn eda_replacement_same_value_host_install_drops_only_board_steps() {
+    let mut app = eda_history_app();
+    let board = app.eda_board_doc().unwrap().clone();
+    app.eda_apply_undoable_edit(EdaEdit::ToggleLayer).unwrap();
+    app.set_eda_board_doc(Some(board.clone()));
+    assert_eda_replaced(&mut app);
+    app.eda_apply_undoable_edit(EdaEdit::ToggleLayer).unwrap();
+    assert!(app.undo_document(DocumentKind::Eda).unwrap());
+    assert!(app.undo_document(DocumentKind::Eda).unwrap());
+    assert_eq!(app.workspace.interactive.eda.active_layer, 0);
+    assert_eq!(app.eda_board_doc(), Some(&board));
+}
+
 #[test]
 fn eda_doc_open_and_set_eda_board_doc_invalidate_stale_eda_history() {
     let dir = TempTestDir::new("eda-replace");
