@@ -34,6 +34,24 @@ pub fn sdl3_library_file() -> Result<std::path::PathBuf, String> {
     find_sdl3_dll().map(|found| found.dir.join(SDL3_DLL_NAME))
 }
 
+/// That library and its licence, which has to go with it.
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+pub fn sdl3_files() -> Result<[std::path::PathBuf; 2], String> {
+    let library = sdl3_library_file()?;
+    let folder = library.parent().ok_or("SDL3 lies in no folder")?;
+    let places = [
+        // Beside an exported game.
+        "SDL3-LICENSE.txt",
+        // SDL's own Windows download, and our Linux build.
+        "LICENSE.txt",
+        "../share/licenses/SDL3/LICENSE.txt",
+    ];
+    let license = (places.iter().map(|place| folder.join(place)))
+        .find(|path| path.is_file())
+        .ok_or_else(|| format!("the licence of {} is missing", library.display()))?;
+    Ok([library, license])
+}
+
 #[cfg(target_os = "windows")]
 fn find_sdl3_dll() -> Result<FoundDll, String> {
     use foundation::native::{NativeLib, resolve_from_manifest_or_cwd};

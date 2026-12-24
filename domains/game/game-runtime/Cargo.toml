@@ -23,7 +23,7 @@ text = { path = "../../../platform/text" }
 window-input = { path = "../../../platform/window-input" }
 rapier3d = { workspace = true }
 
-[target.'cfg(target_os = "linux")'.dependencies]
+[target.'cfg(any(target_os = "linux", windows))'.dependencies]
 audio-device = { path = "../../../platform/audio-device" }
 
 [dev-dependencies]

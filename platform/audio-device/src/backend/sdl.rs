@@ -10,7 +10,7 @@ use crate::config::{AudioDeviceConfig, parse_config_str};
 use crate::evidence::PlaybackEvidence;
 use crate::ring::{SpscConsumer, SpscProducer, SpscRing, StreamLifecycle};
 use foundation::dynlib::DynLib;
-pub use loader::sdl3_library_file;
+pub use loader::{sdl3_files, sdl3_library_file};
 use loader::{SDL_INIT_LOCK, load_sdl3};
 use std::ffi::{CStr, c_char, c_int, c_void};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};

@@ -66,8 +66,8 @@ have the characters of ASCII only. Nothing is drawn without a GPU.
 
 ## Packages
 
-A package has the levels, exactly the assets they list, `input.toml`, the program, SDL3 on Linux, the
-licence notices and a launcher. `export_manifest.json` lists each file with size and SHA-256. The
+A package has the levels, exactly the assets they list, `input.toml`, the program, SDL3, the licence
+notices and a launcher. `export_manifest.json` lists each file with size and SHA-256. The
 folder can be moved. Checks without `--play` read every file and name those that changed. Compressed
 sounds (FLAC and Ogg) need FFmpeg on the player's computer, which packages do not have yet. WAV works
 everywhere.

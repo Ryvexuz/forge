@@ -141,8 +141,6 @@ impl Tool {
 
 /// Most drops of rain in one step, so a huge brush stays usable.
 const MAX_DROPS: f64 = 20_000.0;
-/// Points along a side for ground that had no heights yet.
-const PLAIN_SIDE: usize = 257;
 /// No ground is higher or lower than this, in metres.
 const HIGHEST: f64 = 100_000.0;
 
@@ -173,7 +171,7 @@ impl LevelEditor {
         let painting = match tool {
             Tool::Paint { .. } | Tool::Blend { .. } => Some(Painting::new(terrain, &tool)?),
             _ => {
-                settle(terrain);
+                terrain.settle();
                 None
             }
         };
@@ -292,11 +290,8 @@ impl LevelEditor {
             let Some(terrain) = tx.terrain() else {
                 return refused("the level has no terrain");
             };
-            settle(terrain);
             let size = f64::from(terrain.size);
-            let Some(field) = &mut terrain.heightfield else {
-                return refused("the level has no terrain");
-            };
+            let field = terrain.settle();
             let mut grid = Grid::new(field, size);
             for row in 0..grid.rows() {
                 for column in 0..grid.columns() {
@@ -335,18 +330,16 @@ impl LevelEditor {
             let Some(terrain) = tx.terrain() else {
                 return refused("the level has no terrain");
             };
-            settle(terrain);
-            if let Some(field) = &mut terrain.heightfield {
-                let part = |i: usize| i as f32 / (side - 1) as f32;
-                let heights = (0..side * side)
-                    .map(|i| field.sample_bilinear(part(i % side), part(i / side)))
-                    .collect();
-                *field = TerrainHeightfield {
-                    ncols: side,
-                    nrows: side,
-                    heights,
-                };
-            }
+            let field = terrain.settle();
+            let part = |i: usize| i as f32 / (side - 1) as f32;
+            let heights = (0..side * side)
+                .map(|i| field.sample_bilinear(part(i % side), part(i / side)))
+                .collect();
+            *field = TerrainHeightfield {
+                ncols: side,
+                nrows: side,
+                heights,
+            };
             Ok(())
         })
     }
@@ -357,9 +350,8 @@ impl LevelEditor {
         look: impl FnOnce(&mut TerrainHeightfield, f64) -> R,
     ) -> Option<R> {
         let mut terrain = self.level.terrain.clone()?;
-        settle(&mut terrain);
         let size = terrain.size.into();
-        terrain.heightfield.as_mut().map(|field| look(field, size))
+        Some(look(terrain.settle(), size))
     }
 
     /// Where `ray` first meets the ground, from above or below.
@@ -381,26 +373,6 @@ impl LevelEditor {
                 .collect()
         })
         .unwrap_or_default()
-    }
-}
-
-/// Turn old round strokes into heights, which the brushes work on.
-fn settle(terrain: &mut Terrain) {
-    let field = terrain
-        .heightfield
-        .get_or_insert_with(|| TerrainHeightfield {
-            ncols: PLAIN_SIDE,
-            nrows: PLAIN_SIDE,
-            heights: vec![0.0; PLAIN_SIDE * PLAIN_SIDE],
-        });
-    let mut grid = Grid::new(field, terrain.size.into());
-    for stamp in terrain.stamps.drain(..) {
-        let centre = [f64::from(stamp.center[0]), f64::from(stamp.center[2])];
-        let radius = f64::from(stamp.radius);
-        grid.each_near(centre, radius, |old, distance| {
-            let near = 1.0 - (distance / radius).powi(2);
-            old + f64::from(stamp.delta_y) * near * near
-        });
     }
 }
 

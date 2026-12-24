@@ -26,28 +26,16 @@ const MAX_MANIFEST_BYTES: u64 = 64 * 1024 * 1024;
 pub struct Player {
     /// The game program that plays the package.
     pub program: PathBuf,
-    /// The SDL3 library and its licence, which Linux games need.
+    /// The SDL3 library and its licence, which games need on Linux and Windows.
     pub sdl3: Option<(PathBuf, PathBuf)>,
 }
 
 impl Player {
     /// This program, with the SDL3 library that it uses itself.
     pub fn current() -> Result<Self, String> {
-        #[cfg(target_os = "linux")]
-        let sdl3 = {
-            let library = window_input::sdl3_library_file()?;
-            // The SDK has libraries in `lib` and licences in `share`, a package has both together.
-            let folder = library.parent().ok_or("SDL3 lies in no folder")?;
-            let places = [
-                folder.join(PACKAGED_SDL3_LICENSE),
-                folder.join("../share/licenses/SDL3/LICENSE.txt"),
-            ];
-            let license = places.into_iter().find(|path| path.is_file());
-            let license = license
-                .ok_or_else(|| format!("the licence of {} is missing", library.display()))?;
-            Some((library, license))
-        };
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(any(target_os = "linux", windows))]
+        let sdl3 = Some(audio_device::backend::sdl3_files()?.into());
+        #[cfg(not(any(target_os = "linux", windows)))]
         let sdl3 = None;
         let program = std::env::current_exe().map_err(|e| format!("this program: {e}"))?;
         Ok(Self { program, sdl3 })

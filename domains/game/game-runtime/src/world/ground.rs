@@ -1,12 +1,10 @@
 //! The terrain of a level as a grid of heights.
 
 use foundation::vec::Vec3;
+use live_link::level::TerrainHeightfield;
 use live_link::level_document::Terrain;
 
 use super::models::Triangles;
-
-/// Points along a side for terrain that has stamps but no heights of its own.
-const PLAIN_SIDE: usize = 129;
 
 /// Heights in metres on a square around the origin. X goes along rows, Z from row to row.
 #[derive(Clone, Debug, PartialEq)]
@@ -21,30 +19,23 @@ pub struct Ground {
 
 impl Ground {
     pub fn new(terrain: &Terrain) -> Self {
-        let (columns, rows, heights) = match &terrain.heightfield {
-            Some(field) => (field.ncols, field.nrows, field.heights.clone()),
-            None if terrain.stamps.is_empty() => (2, 2, vec![0.0; 4]),
-            None => (PLAIN_SIDE, PLAIN_SIDE, vec![0.0; PLAIN_SIDE * PLAIN_SIDE]),
-        };
-        let mut ground = Self {
-            size: terrain.size,
-            columns,
-            rows,
-            heights,
-            surface: terrain.surface.clone(),
-        };
-        // Later strokes go on top of earlier ones. Same falloff as in Studio's viewport.
-        for stamp in &terrain.stamps {
-            for index in 0..ground.heights.len() {
-                let at = ground.point(index);
-                let (dx, dz) = (at.x - stamp.center[0], at.z - stamp.center[2]);
-                let near = 1.0 - (dx * dx + dz * dz) / (stamp.radius * stamp.radius);
-                if near > 0.0 {
-                    ground.heights[index] += stamp.delta_y * near * near;
-                }
+        let field = if terrain.heightfield.is_none() && terrain.stamps.is_empty() {
+            // Two triangles are enough for flat ground.
+            TerrainHeightfield {
+                ncols: 2,
+                nrows: 2,
+                heights: vec![0.0; 4],
             }
+        } else {
+            terrain.clone().settle().clone()
+        };
+        Self {
+            size: terrain.size,
+            columns: field.ncols,
+            rows: field.nrows,
+            heights: field.heights,
+            surface: terrain.surface.clone(),
         }
-        ground
     }
 
     pub fn point(&self, index: usize) -> Vec3 {
@@ -76,7 +67,7 @@ impl Ground {
 
 #[cfg(test)]
 mod tests {
-    use live_link::level::{SculptStamp, TerrainHeightfield};
+    use live_link::level::SculptStamp;
 
     use super::*;
 
@@ -96,6 +87,7 @@ mod tests {
                 radius: 5.0,
                 delta_y: 2.0,
             }],
+            ..Terrain::flat(20.0)
         };
         let ground = Ground::new(&terrain);
         assert_eq!(ground.point(1), Vec3::new(0.0, 3.0, -10.0));
@@ -107,7 +99,7 @@ mod tests {
             assert!((b - a).cross(c - a).y > 0.0);
         }
         terrain.heightfield = None;
-        assert_eq!(Ground::new(&terrain).rows, PLAIN_SIDE);
+        assert!(Ground::new(&terrain).rows > 100);
         terrain.stamps.clear();
         assert_eq!(Ground::new(&terrain).triangles().indices.len(), 2);
     }

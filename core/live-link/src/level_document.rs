@@ -193,6 +193,37 @@ impl Terrain {
             mix: None,
         }
     }
+
+    /// Turns the round strokes into heights, later ones on top of earlier ones. Ground without
+    /// heights of its own gets a fine flat grid first.
+    pub fn settle(&mut self) -> &mut TerrainHeightfield {
+        const PLAIN_SIDE: usize = 257;
+        let field = self.heightfield.get_or_insert_with(|| TerrainHeightfield {
+            ncols: PLAIN_SIDE,
+            nrows: PLAIN_SIDE,
+            heights: vec![0.0; PLAIN_SIDE * PLAIN_SIDE],
+        });
+        let size = f64::from(self.size);
+        let cell = [field.ncols, field.nrows].map(|n| size / (n - 1) as f64);
+        for stamp in self.stamps.drain(..) {
+            let radius = f64::from(stamp.radius);
+            let away = |index: usize, axis: usize| {
+                let centre = f64::from(stamp.center[axis * 2]);
+                (index as f64 * cell[axis] - size * 0.5 - centre) / radius
+            };
+            for (row, heights) in field.heights.chunks_exact_mut(field.ncols).enumerate() {
+                let z = away(row, 1);
+                for (column, height) in heights.iter_mut().enumerate() {
+                    let near = 1.0 - away(column, 0).powi(2) - z * z;
+                    if near > 0.0 {
+                        let to = f64::from(*height) + f64::from(stamp.delta_y) * near * near;
+                        *height = to as f32;
+                    }
+                }
+            }
+        }
+        field
+    }
 }
 
 /// One material of the ground, such as grass or rock.
