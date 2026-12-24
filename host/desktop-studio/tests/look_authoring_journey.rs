@@ -275,14 +275,31 @@ fn cpu_edited_floors_reach_preview_model_session_offline_png_and_exported_geomet
     assert_eq!(sha256_hex(source.as_bytes()), edited.sha256);
     assert!(source.contains("floors 4\n"));
     app.save_project_as(&project.session()).unwrap();
+    let body = fs::read_to_string(project.session()).unwrap();
+    assert!(body.starts_with(&format!("BSSESSION 4\nmodel=1 {}\n{source}", source.len())));
     let lod = report(&mut app, "dcc_live_lod tower 0.75");
     assert!(lod.contains("lods=2;triangles=48/"), "{lod}");
     let dir = project.file("edit_artifacts/live/dcc/tower");
     check_tower_obj(&dir.join("base.obj"));
     check_tower_obj(&dir.join("lod0.obj"));
     app.save_project().unwrap();
-    let body = fs::read_to_string(project.session()).unwrap();
-    assert!(body.starts_with(&format!("BSSESSION 4\nmodel=1 {}\n{source}", source.len())));
+    // Publishing the LOD adds an artifact index. Its v6 envelope must
+    // preserve the entire checksummed v4 model and its editable history.
+    let published = fs::read_to_string(project.session()).unwrap();
+    let data = StudioSessionData::from_text(&published).unwrap();
+    let index = data.studio_doc("artifact_index").unwrap();
+    assert!(index.contains("lod_manifest.json"), "{index}");
+    let envelope = format!(
+        "BSSESSION 6\ndoc=artifact_index {}\n{index}\ndocs_end\n{body}",
+        index.len()
+    );
+    assert_eq!(
+        published,
+        format!(
+            "{envelope}session_sha256={}\n",
+            sha256_hex(envelope.as_bytes())
+        )
+    );
     drop(app);
     fs::remove_file(primary).unwrap();
 
@@ -629,6 +646,10 @@ fn cpu_primary_stays_local_and_editable_source_bytes_survive_a_cold_open_and_fai
     check_panel(&app);
     let red = panel_pixel(&mut app);
     assert!(((red >> 16) & 255) > (red & 255), "{red:#x}");
+    let camera = app.compute_camera_view();
+    let light = app.gi_grid.irradiance.clone();
+    let cluster = app.dag().clusters[0].clone();
+    let cut = app.last_cut.clone();
     app.save_project_as(&project.session()).unwrap();
     drop(app);
     fs::remove_file(path).unwrap();
@@ -651,6 +672,20 @@ fn cpu_primary_stays_local_and_editable_source_bytes_survive_a_cold_open_and_fai
     let mut cold = cpu();
     cold.open_project(&project.session()).unwrap();
     check_panel(&cold);
+    let reopened = panel_pixel(&mut cold);
+    assert_eq!(cold.compute_camera_view().eye, camera.eye);
+    assert_eq!(cold.compute_camera_view().forward, camera.forward);
+    assert_eq!(cold.compute_camera_view().fov_y_rad, camera.fov_y_rad);
+    assert_eq!(cold.dag().clusters[0].colors, cluster.colors);
+    assert_eq!(cold.dag().clusters[0].verts_q, cluster.verts_q);
+    assert_eq!(cold.dag().clusters[0].normals_oct, cluster.normals_oct);
+    assert_eq!(cold.last_cut.hw_clusters, cut.hw_clusters);
+    assert_eq!(cold.last_cut.sw_clusters, cut.sw_clusters);
+    assert_eq!(cold.gi_grid.irradiance.len(), light.len());
+    for (i, pair) in cold.gi_grid.irradiance.iter().zip(light).enumerate() {
+        assert_eq!(*pair.0, pair.1, "irradiance at cell {i}");
+    }
+    assert_eq!(reopened, red, "first cold frame after reload");
     assert_eq!(panel_pixel(&mut cold), red);
     let big = project.file("oversized.glb");
     fs::File::create(&big)
