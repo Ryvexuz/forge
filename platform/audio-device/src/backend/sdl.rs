@@ -414,6 +414,18 @@ impl Playback {
     /// Drain through an additional device request. This observes delivery to
     /// SDL, not the time at which the DAC renders the last sample.
     pub fn finish(self, timeout: Duration) -> Result<PlaybackEvidence, String> {
+        self.finish_while(timeout, |_| true)
+    }
+
+    /// Drain like [`Self::finish`] while the owner wants to continue. The
+    /// observer runs on the calling thread outside the real-time callback.
+    /// Returning false stops draining. Either way, freeze callback counters
+    /// before returning the evidence, including any unwritten queued frames.
+    pub fn finish_while(
+        self,
+        timeout: Duration,
+        mut keep_playing: impl FnMut(&Self) -> bool,
+    ) -> Result<PlaybackEvidence, String> {
         let start = self.started.ok_or("no audio submitted")?;
         let counts = &self.counters;
         counts.finishing.store(true, Ordering::Release);
@@ -422,6 +434,9 @@ impl Playback {
         loop {
             if counts.lifecycle.is_device_lost() {
                 return Err("SDL audio submission failed".into());
+            }
+            if !keep_playing(&self) {
+                break;
             }
             let callbacks = counts.callbacks.load(Ordering::Acquire);
             if let Some(at) = flushed_at {
@@ -448,6 +463,9 @@ impl Playback {
         // Freeze the callback counters before reading the final snapshot.
         if !counts.lifecycle.shutdown_and_wait(self.shutdown) {
             return Err("SDL callback still active after drain".into());
+        }
+        if counts.lifecycle.is_device_lost() {
+            return Err("SDL audio submission failed".into());
         }
         self.evidence(start)
     }
@@ -638,5 +656,61 @@ impl AudioDeviceBackend for Sdl3Backend {
 
     fn open_capture(&self, cfg: &AudioDeviceConfig) -> Result<Capture, String> {
         Capture::open(cfg)
+    }
+}
+
+#[cfg(test)]
+mod playback_clock {
+    use super::*;
+
+    #[test]
+    fn final_drain_reports_timeout_and_device_loss_even_during_stop() {
+        const CASE: &str = "backend::sdl::playback_clock::final_drain_reports_timeout_and_device_loss_even_during_stop";
+        const CHILD: &str = "FORGE_SDL_DRAIN_CHILD";
+        if std::env::var(CHILD).as_deref() != Ok(CASE) {
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", CASE, "--nocapture"])
+                .env(CHILD, CASE)
+                .env_remove("SDL_DYNAMIC_API")
+                .env_remove("SDL3_DYNAMIC_API")
+                .env("SDL_AUDIO_DRIVER", "dummy")
+                .env("SDL_AUDIODRIVER", "dummy")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&result.stdout);
+            assert!(
+                result.status.success() && stdout.contains("1 passed"),
+                "{stdout}{}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+            return;
+        }
+        assert_eq!(std::env::var("SDL_AUDIO_DRIVER").unwrap(), "dummy");
+        assert_eq!(std::env::var("SDL_AUDIODRIVER").unwrap(), "dummy");
+        let fixture =
+            include_bytes!("../../../mediaio/tests/fixtures/wav/golden_s16_stereo_48k.wav");
+        assert_eq!(&fixture[36..40], b"data");
+        let pcm = fixture[44..]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|word| i16::from_le_bytes(*word))
+            .collect::<Vec<_>>();
+        let start = || {
+            let mut output = Playback::try_open(48_000, 2).unwrap();
+            assert!(output.write_pcm16(&pcm));
+            output
+        };
+        let timeout = start().finish(Duration::ZERO).unwrap_err();
+        assert!(timeout.contains("timed out"), "{timeout}");
+        let error = start()
+            .finish_while(Duration::from_secs(2), |output| {
+                // A failing callback and an owner stop can race. Exercise the
+                // same lifecycle transition as a failed SDL submission.
+                output.counters.lifecycle.signal_device_loss();
+                false
+            })
+            .unwrap_err();
+        assert!(error.contains("SDL audio submission failed"), "{error}");
     }
 }
