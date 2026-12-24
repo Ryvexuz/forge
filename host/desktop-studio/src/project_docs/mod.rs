@@ -21,6 +21,7 @@ pub mod eda_board;
 pub mod geo_scene;
 pub mod image_doc;
 pub mod media_ws;
+pub(crate) mod portable;
 pub mod sim_analysis;
 
 use crate::{DesktopStudioApp, agent_studio_tools::access::FilePolicy, session::StudioSessionData};

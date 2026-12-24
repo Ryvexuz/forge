@@ -163,6 +163,7 @@ pub fn export_portable_project(source: &Path, destination: &Path) -> Result<Path
         return Err("Save As .bsproject before portable export".into());
     }
     let (data, source, _) = storage::Projects::open(source)?;
+    crate::project_docs::portable::validate(&data)?;
     crate::project_docs::validate_embedded(data.clone())?;
     let name = source.file_name().ok_or("missing project file name")?;
     let target = destination.join(name);
