@@ -1,0 +1,463 @@
+//! Level format version 2 (`BSLEVEL 2`): levels that bring their own models, sounds and scripts.
+//!
+//! Version 1 ([`crate::level`]) describes one built-in game: four kinds of entity, three biomes.
+//! A [`LevelDocument`] instead lists the asset files it uses, gives every entity optional
+//! components, and lets entities be placed copies of a [`Prefab`]. [`LevelDocument::from_text`]
+//! also reads version 1 files and converts them.
+//!
+//! The text form is described in `docs/LEVEL2.md`.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::io::Write as _;
+use std::path::Path;
+
+use foundation::quat::Quat;
+use foundation::transform::Transform;
+use foundation::vec::Vec3;
+
+use crate::level::{LevelError, SculptStamp, TerrainHeightfield};
+
+mod assets;
+mod convert;
+mod expand;
+mod text;
+mod validate;
+
+pub use assets::{Asset, AssetKind};
+pub use expand::{ResolvedEntity, prefab_child_id};
+
+pub const LEVEL_DOCUMENT_HEADER: &str = "BSLEVEL 2";
+pub const MAX_DOCUMENT_BYTES: usize = 64 * 1024 * 1024;
+pub const MAX_DOCUMENT_ASSETS: usize = 16_384;
+pub const MAX_DOCUMENT_PREFABS: usize = 4_096;
+pub const MAX_PREFAB_NODES: usize = 1_000;
+pub const MAX_DOCUMENT_ENTITIES: usize = 100_000;
+/// Entities after every prefab has been unfolded.
+pub const MAX_RESOLVED_ENTITIES: usize = 400_000;
+pub const MAX_PARENT_DEPTH: usize = 64;
+pub const MAX_HEIGHTFIELD_SIDE: usize = 1_025;
+
+/// Largest id a level file may give an entity. Larger ids belong to prefab children
+/// ([`prefab_child_id`]) and to entities a game creates while it runs
+/// ([`FIRST_RUNTIME_ENTITY_ID`] and up). All of them fit a double exactly, so scripts can hold them.
+pub const MAX_AUTHORED_ENTITY_ID: u64 = u32::MAX as u64;
+/// Largest id of a node inside a prefab.
+pub const MAX_PREFAB_NODE_ID: u32 = u16::MAX as u32;
+/// First id free for entities created while the game runs.
+pub const FIRST_RUNTIME_ENTITY_ID: u64 = 1 << 50;
+
+/// A typed value for script parameters and free-form properties.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Value {
+    Bool(bool),
+    Number(f64),
+    Text(String),
+    Vec3([f32; 3]),
+    /// Another entity of the level. Inside a prefab it names a node of that prefab.
+    Entity(u64),
+    /// An entry of the asset table.
+    Asset(String),
+}
+
+impl Value {
+    /// The type word used in the text form.
+    pub const fn type_name(&self) -> &'static str {
+        match self {
+            Self::Bool(_) => "bool",
+            Self::Number(_) => "number",
+            Self::Text(_) => "text",
+            Self::Vec3(_) => "vec3",
+            Self::Entity(_) => "entity",
+            Self::Asset(_) => "asset",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct LevelDocument {
+    pub name: String,
+    pub world: WorldSettings,
+    pub terrain: Option<Terrain>,
+    /// Files the level uses, by the short name the rest of the level refers to.
+    pub assets: BTreeMap<String, Asset>,
+    pub prefabs: BTreeMap<String, Prefab>,
+    /// Entities by their stable id.
+    pub entities: BTreeMap<u64, Entity>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct WorldSettings {
+    /// Playable area in metres: width, height and depth, centred on the origin in x and z.
+    pub size: [f32; 3],
+    /// Metres per second squared.
+    pub gravity: [f32; 3],
+    pub sky: Sky,
+    pub sun: Option<Sun>,
+    pub fog: Option<Fog>,
+    pub properties: BTreeMap<String, Value>,
+}
+
+impl Default for WorldSettings {
+    fn default() -> Self {
+        Self {
+            size: [100.0, 100.0, 100.0],
+            gravity: [0.0, -9.81, 0.0],
+            sky: Sky::default(),
+            sun: Some(Sun::default()),
+            fog: None,
+            properties: BTreeMap::new(),
+        }
+    }
+}
+
+/// Colours are linear RGB.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Sky {
+    pub top: [f32; 3],
+    pub horizon: [f32; 3],
+    /// Strength of the light the sky itself gives.
+    pub ambient: f32,
+    /// Panorama from the asset table, drawn instead of the two colours.
+    pub texture: Option<String>,
+}
+
+impl Default for Sky {
+    fn default() -> Self {
+        Self {
+            top: [0.18, 0.36, 0.72],
+            horizon: [0.62, 0.74, 0.88],
+            ambient: 0.3,
+            texture: None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Sun {
+    /// The way the light travels. Need not have length one.
+    pub direction: [f32; 3],
+    pub color: [f32; 3],
+    pub intensity: f32,
+    pub shadows: bool,
+}
+
+impl Default for Sun {
+    fn default() -> Self {
+        Self {
+            direction: [-0.4, -1.0, -0.3],
+            color: [1.0, 0.96, 0.9],
+            intensity: 3.0,
+            shadows: true,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Fog {
+    pub color: [f32; 3],
+    /// Share of light lost per metre.
+    pub density: f32,
+    /// Distance in metres at which fog begins.
+    pub start: f32,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Terrain {
+    /// Side of the square terrain in metres.
+    pub size: f32,
+    pub height_scale: f32,
+    /// Name of the ground look, chosen by the game. Version 1 biomes land here.
+    pub surface: String,
+    pub heightfield: Option<TerrainHeightfield>,
+    pub stamps: Vec<SculptStamp>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Entity {
+    pub name: String,
+    pub parent: Option<u64>,
+    /// Relative to the parent, or to the world without one.
+    pub transform: Transform,
+    pub content: Content,
+}
+
+impl Entity {
+    pub fn new(name: impl Into<String>, components: Components) -> Self {
+        Self {
+            name: name.into(),
+            parent: None,
+            transform: Transform::IDENTITY,
+            content: Content::Own(Box::new(components)),
+        }
+    }
+
+    #[must_use]
+    pub fn at(mut self, position: [f32; 3]) -> Self {
+        self.transform.translation = Vec3::from_array(position);
+        self
+    }
+}
+
+/// An entity either carries its own components or is a placed copy of a prefab.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Content {
+    Own(Box<Components>),
+    Instance(PrefabInstance),
+}
+
+/// A reusable group of entities. Exactly one node has no parent: the root. The root carries no
+/// transform of its own, because the instance places it.
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct Prefab {
+    pub nodes: BTreeMap<u32, PrefabNode>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct PrefabNode {
+    pub name: String,
+    pub parent: Option<u32>,
+    pub transform: Transform,
+    pub components: Components,
+}
+
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct PrefabInstance {
+    pub prefab: String,
+    /// Changes for this copy only, by prefab node id.
+    pub overrides: BTreeMap<u32, Override>,
+}
+
+/// What one copy of a prefab changes on one node.
+///
+/// Removals apply first. A component in `set` replaces the prefab's whole component, while tags,
+/// properties and `params` are added to the prefab's own and win where both name the same key.
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct Override {
+    pub position: Option<[f32; 3]>,
+    pub rotation: Option<Quat>,
+    pub scale: Option<[f32; 3]>,
+    pub remove: BTreeSet<ComponentKind>,
+    pub set: Components,
+    pub params: BTreeMap<String, Value>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ComponentKind {
+    Model,
+    Collider,
+    Light,
+    Sound,
+    Camera,
+    Spawn,
+    Script,
+    Tags,
+    Properties,
+}
+
+impl ComponentKind {
+    pub const ALL: [Self; 9] = [
+        Self::Model,
+        Self::Collider,
+        Self::Light,
+        Self::Sound,
+        Self::Camera,
+        Self::Spawn,
+        Self::Script,
+        Self::Tags,
+        Self::Properties,
+    ];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Model => "model",
+            Self::Collider => "collider",
+            Self::Light => "light",
+            Self::Sound => "sound",
+            Self::Camera => "camera",
+            Self::Spawn => "spawn",
+            Self::Script => "script",
+            Self::Tags => "tags",
+            Self::Properties => "properties",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct Components {
+    pub model: Option<Model>,
+    pub collider: Option<Collider>,
+    pub light: Option<Light>,
+    pub sound: Option<Sound>,
+    pub camera: Option<Camera>,
+    /// Name of the group that starts here, for example `player`.
+    pub spawn: Option<String>,
+    pub script: Option<Script>,
+    pub tags: BTreeSet<String>,
+    /// Free-form data that scripts and tools can read.
+    pub properties: BTreeMap<String, Value>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Model {
+    pub asset: String,
+    /// Clip of the model to play from the start.
+    pub animation: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Collider {
+    pub shape: Shape,
+    pub body: Body,
+    /// Centre of the shape in the entity's own space.
+    pub offset: [f32; 3],
+    pub friction: f32,
+    /// 0 stops dead, 1 bounces back at full speed.
+    pub bounce: f32,
+}
+
+impl Collider {
+    pub fn new(shape: Shape, body: Body) -> Self {
+        Self {
+            shape,
+            body,
+            offset: [0.0; 3],
+            friction: 0.5,
+            bounce: 0.0,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Shape {
+    /// Full side lengths.
+    Box([f32; 3]),
+    Sphere {
+        radius: f32,
+    },
+    /// Upright capsule. `height` includes both round ends.
+    Capsule {
+        radius: f32,
+        height: f32,
+    },
+    /// Triangles of a model from the asset table.
+    Mesh(String),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Body {
+    Static,
+    /// Moved by physics.
+    Dynamic {
+        mass: f32,
+    },
+    /// Moved by the game, pushes others.
+    Kinematic,
+    /// Reports overlaps, blocks nothing.
+    Sensor,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Light {
+    pub kind: LightKind,
+    pub color: [f32; 3],
+    pub intensity: f32,
+    pub shadows: bool,
+}
+
+/// Lights shine along the entity's -Z axis, as in glTF.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum LightKind {
+    Directional,
+    Point {
+        range: f32,
+    },
+    /// Half angles in degrees: full brightness inside `inner`, none outside `outer`.
+    Spot {
+        range: f32,
+        inner: f32,
+        outer: f32,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Sound {
+    pub asset: String,
+    pub volume: f32,
+    pub pitch: f32,
+    /// Distance in metres at which it falls silent. Zero plays it everywhere.
+    pub range: f32,
+    pub looping: bool,
+    pub autoplay: bool,
+}
+
+/// Looks along the entity's -Z axis, as in glTF.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Camera {
+    /// Vertical field of view in degrees.
+    pub fov: f32,
+    pub near: f32,
+    pub far: f32,
+    /// The camera the level starts with.
+    pub active: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct Script {
+    pub asset: String,
+    pub params: BTreeMap<String, Value>,
+}
+
+impl LevelDocument {
+    pub fn new(name: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            world: WorldSettings::default(),
+            terrain: None,
+            assets: BTreeMap::new(),
+            prefabs: BTreeMap::new(),
+            entities: BTreeMap::new(),
+        }
+    }
+
+    /// The smallest id above every entity, for an editor to give to a new one.
+    pub fn next_entity_id(&self) -> Option<u64> {
+        let next = self.entities.keys().next_back().map_or(1, |id| id + 1);
+        (next <= MAX_AUTHORED_ENTITY_ID).then_some(next)
+    }
+
+    /// Writes the level next to `path` first and then renames it, so that a crash or a full disk
+    /// never leaves half a level.
+    pub fn save_to_path(&self, path: &Path) -> Result<(), LevelError> {
+        let text = self.to_text()?;
+        let io = |e: std::io::Error| LevelError::Io(format!("{}: {e}", path.display()));
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent).map_err(io)?;
+        }
+        let mut staged = path.as_os_str().to_owned();
+        staged.push(format!(".{}.tmp", std::process::id()));
+        let staged = Path::new(&staged);
+        let written = fs::File::create(staged)
+            .and_then(|mut file| {
+                file.write_all(text.as_bytes())?;
+                file.sync_all()
+            })
+            .and_then(|()| fs::rename(staged, path));
+        if written.is_err() {
+            // The first error is the one to report; the staged file may not exist at all.
+            let _ = fs::remove_file(staged);
+        }
+        written.map_err(io)
+    }
+
+    /// Reads a version 1 or version 2 level.
+    pub fn load_from_path(path: &Path) -> Result<Self, LevelError> {
+        let io = |e: std::io::Error| LevelError::Io(format!("{}: {e}", path.display()));
+        let bytes = assets::read_limited(path, MAX_DOCUMENT_BYTES as u64)?;
+        let text = String::from_utf8(bytes)
+            .map_err(|e| io(std::io::Error::new(std::io::ErrorKind::InvalidData, e)))?;
+        Self::from_text(&text)
+    }
+}

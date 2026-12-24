@@ -3,6 +3,7 @@
 pub mod audio_out;
 pub mod jitter_buffer;
 pub mod level;
+pub mod level_document;
 pub mod profile;
 pub mod round_trip;
 pub mod studio_bridges;

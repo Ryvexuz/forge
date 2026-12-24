@@ -1,0 +1,1113 @@
+//! The text form: one fact per line, blocks and names in a fixed order, shortest exact numbers.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
+use std::str::FromStr;
+
+use foundation::json::{parse_json, write_escaped_str};
+use foundation::quat::Quat;
+use foundation::transform::Transform;
+use foundation::vec::Vec3;
+
+use super::{
+    Asset, AssetKind, Body, Camera, Collider, ComponentKind, Components, Content, Entity, Fog,
+    LEVEL_DOCUMENT_HEADER, LevelDocument, Light, LightKind, MAX_DOCUMENT_BYTES,
+    MAX_HEIGHTFIELD_SIDE, Model, Override, Prefab, PrefabInstance, PrefabNode, Script, Shape,
+    Sound, Sun, Terrain, Value, WorldSettings,
+};
+use crate::level::{LEVEL_HEADER, LevelError, PlayableLevel, SculptStamp, TerrainHeightfield};
+
+// ---------------------------------------------------------------- writing
+
+/// The shortest text that reads back as the same number.
+fn number(value: impl std::fmt::Debug) -> String {
+    let text = format!("{value:?}");
+    match text.strip_suffix(".0") {
+        Some(whole) => whole.to_owned(),
+        None => text,
+    }
+}
+
+fn numbers(values: &[f32]) -> String {
+    let all: Vec<_> = values.iter().map(number).collect();
+    all.join(" ")
+}
+
+fn quoted(text: &str) -> String {
+    let mut out = String::new();
+    write_escaped_str(text, &mut out);
+    out
+}
+
+/// Lines of the file. `start` opens a block, `line` adds to it.
+struct Writer {
+    out: String,
+    prefix: String,
+}
+
+impl Writer {
+    fn start(&mut self, line: &str) {
+        self.out.push('\n');
+        self.out.push_str(line);
+        self.out.push('\n');
+        self.prefix.clear();
+        self.prefix.push_str("  ");
+    }
+
+    fn line(&mut self, line: &str) {
+        self.out.push_str(&self.prefix);
+        self.out.push_str(line);
+        self.out.push('\n');
+    }
+
+    fn values(&mut self, word: &str, values: &BTreeMap<String, Value>) {
+        for (key, value) in values {
+            let text = match value {
+                Value::Bool(v) => v.to_string(),
+                Value::Number(v) => number(v),
+                Value::Text(v) => quoted(v),
+                Value::Vec3(v) => numbers(v),
+                Value::Entity(v) => v.to_string(),
+                Value::Asset(v) => v.clone(),
+            };
+            self.line(&format!("{word} {key} {} {text}", value.type_name()));
+        }
+    }
+
+    fn transform(&mut self, t: &Transform) {
+        if t.translation != Vec3::ZERO {
+            self.line(&format!("position {}", numbers(&t.translation.to_array())));
+        }
+        if t.rotation != Quat::IDENTITY {
+            self.line(&format!("rotation {}", numbers(&t.rotation.to_xyzw())));
+        }
+        if t.scale != Vec3::ONE {
+            self.line(&format!("scale {}", numbers(&t.scale.to_array())));
+        }
+    }
+
+    fn components(&mut self, c: &Components) {
+        if let Some(model) = &c.model {
+            let mut line = format!("model {}", model.asset);
+            if let Some(clip) = &model.animation {
+                let _ = write!(line, " animation {}", quoted(clip));
+            }
+            self.line(&line);
+        }
+        if let Some(collider) = &c.collider {
+            self.line(&collider_line(collider));
+        }
+        if let Some(light) = &c.light {
+            let mut line = match light.kind {
+                LightKind::Directional => "light directional".to_owned(),
+                LightKind::Point { range } => format!("light point {}", number(range)),
+                LightKind::Spot {
+                    range,
+                    inner,
+                    outer,
+                } => {
+                    format!("light spot {}", numbers(&[range, inner, outer]))
+                }
+            };
+            let _ = write!(
+                line,
+                " color {} intensity {}",
+                numbers(&light.color),
+                number(light.intensity)
+            );
+            line.push_str(if light.shadows { " shadows" } else { "" });
+            self.line(&line);
+        }
+        if let Some(sound) = &c.sound {
+            let mut line = format!(
+                "sound {} volume {} pitch {} range {}",
+                sound.asset,
+                number(sound.volume),
+                number(sound.pitch),
+                number(sound.range)
+            );
+            line.push_str(if sound.looping { " loop" } else { "" });
+            line.push_str(if sound.autoplay { " autoplay" } else { "" });
+            self.line(&line);
+        }
+        if let Some(camera) = &c.camera {
+            let mut line = format!(
+                "camera fov {} near {} far {}",
+                number(camera.fov),
+                number(camera.near),
+                number(camera.far)
+            );
+            line.push_str(if camera.active { " active" } else { "" });
+            self.line(&line);
+        }
+        if let Some(group) = &c.spawn {
+            self.line(&format!("spawn {group}"));
+        }
+        if let Some(script) = &c.script {
+            self.line(&format!("script {}", script.asset));
+            self.values("param", &script.params);
+        }
+        if !c.tags.is_empty() {
+            let tags: Vec<_> = c.tags.iter().map(String::as_str).collect();
+            self.line(&format!("tags {}", tags.join(" ")));
+        }
+        self.values("property", &c.properties);
+    }
+
+    fn instance(&mut self, instance: &PrefabInstance) {
+        self.line(&format!("copy-of {}", instance.prefab));
+        for (node, change) in &instance.overrides {
+            self.prefix = format!("  override {node} ");
+            for kind in &change.remove {
+                self.line(&format!("without {}", kind.as_str()));
+            }
+            if let Some(position) = &change.position {
+                self.line(&format!("position {}", numbers(position)));
+            }
+            if let Some(rotation) = &change.rotation {
+                self.line(&format!("rotation {}", numbers(&rotation.to_xyzw())));
+            }
+            if let Some(scale) = &change.scale {
+                self.line(&format!("scale {}", numbers(scale)));
+            }
+            self.components(&change.set);
+            self.values("param", &change.params);
+            self.prefix = "  ".to_owned();
+        }
+    }
+
+    fn world(&mut self, world: &WorldSettings) {
+        self.start("world");
+        self.line(&format!("size {}", numbers(&world.size)));
+        self.line(&format!("gravity {}", numbers(&world.gravity)));
+        self.line(&format!("sky-top {}", numbers(&world.sky.top)));
+        self.line(&format!("sky-horizon {}", numbers(&world.sky.horizon)));
+        self.line(&format!("sky-ambient {}", number(world.sky.ambient)));
+        if let Some(texture) = &world.sky.texture {
+            self.line(&format!("sky-texture {texture}"));
+        }
+        if let Some(sun) = &world.sun {
+            self.line(&format!(
+                "sun {} color {} intensity {}{}",
+                numbers(&sun.direction),
+                numbers(&sun.color),
+                number(sun.intensity),
+                if sun.shadows { " shadows" } else { "" }
+            ));
+        }
+        if let Some(fog) = &world.fog {
+            self.line(&format!(
+                "fog {} density {} start {}",
+                numbers(&fog.color),
+                number(fog.density),
+                number(fog.start)
+            ));
+        }
+        self.values("property", &world.properties);
+    }
+
+    fn terrain(&mut self, terrain: &Terrain) {
+        self.start("terrain");
+        self.line(&format!("size {}", number(terrain.size)));
+        self.line(&format!("height-scale {}", number(terrain.height_scale)));
+        self.line(&format!("surface {}", terrain.surface));
+        for stamp in &terrain.stamps {
+            self.line(&format!(
+                "stamp {} radius {} raise {}",
+                numbers(&stamp.center),
+                number(stamp.radius),
+                number(stamp.delta_y)
+            ));
+        }
+        if let Some(field) = &terrain.heightfield {
+            self.line(&format!("heights {} {}", field.ncols, field.nrows));
+            for (index, row) in field.heights.chunks(field.ncols).enumerate() {
+                self.line(&format!("row {index} {}", numbers(row)));
+            }
+        }
+    }
+}
+
+fn collider_line(collider: &Collider) -> String {
+    let mut line = match &collider.shape {
+        Shape::Box(size) => format!("collider box {}", numbers(size)),
+        Shape::Sphere { radius } => format!("collider sphere {}", number(radius)),
+        Shape::Capsule { radius, height } => {
+            format!("collider capsule {}", numbers(&[*radius, *height]))
+        }
+        Shape::Mesh(asset) => format!("collider mesh {asset}"),
+    };
+    match collider.body {
+        Body::Static => line.push_str(" static"),
+        Body::Dynamic { mass } => {
+            let _ = write!(line, " dynamic {}", number(mass));
+        }
+        Body::Kinematic => line.push_str(" kinematic"),
+        Body::Sensor => line.push_str(" sensor"),
+    }
+    let _ = write!(
+        line,
+        " friction {} bounce {}",
+        number(collider.friction),
+        number(collider.bounce)
+    );
+    if collider.offset != [0.0; 3] {
+        let _ = write!(line, " offset {}", numbers(&collider.offset));
+    }
+    line
+}
+
+// ---------------------------------------------------------------- reading
+
+enum Token<'a> {
+    Word(&'a str),
+    Text(String),
+}
+
+struct Line<'a> {
+    number: usize,
+    tokens: std::iter::Peekable<std::vec::IntoIter<Token<'a>>>,
+}
+
+type Read<T> = Result<T, LevelError>;
+
+impl<'a> Line<'a> {
+    fn new(number: usize, raw: &'a str) -> Read<Self> {
+        let mut tokens = Vec::new();
+        let mut rest = raw;
+        loop {
+            rest = rest.trim_start_matches([' ', '\t']);
+            if rest.is_empty() || rest.starts_with('#') {
+                break;
+            }
+            if rest.starts_with('"') {
+                let end = closing_quote(rest).ok_or_else(|| {
+                    LevelError::Malformed(format!("line {number}: a quote is not closed"))
+                })?;
+                let (literal, after) = rest.split_at(end);
+                let text = parse_json(literal)
+                    .ok()
+                    .and_then(|value| value.as_str().map(str::to_owned))
+                    .ok_or_else(|| {
+                        LevelError::Malformed(format!("line {number}: {literal} is not valid text"))
+                    })?;
+                if !(after.is_empty() || after.starts_with([' ', '\t'])) {
+                    return Err(LevelError::Malformed(format!(
+                        "line {number}: put a space after {literal}"
+                    )));
+                }
+                tokens.push(Token::Text(text));
+                rest = after;
+            } else {
+                let end = rest.find([' ', '\t']).unwrap_or(rest.len());
+                let (word, after) = rest.split_at(end);
+                tokens.push(Token::Word(word));
+                rest = after;
+            }
+        }
+        Ok(Self {
+            number,
+            tokens: tokens.into_iter().peekable(),
+        })
+    }
+
+    fn error(&self, message: impl std::fmt::Display) -> LevelError {
+        LevelError::Malformed(format!("line {}: {message}", self.number))
+    }
+
+    fn word(&mut self, what: &str) -> Read<&'a str> {
+        match self.tokens.next() {
+            Some(Token::Word(word)) => Ok(word),
+            Some(Token::Text(_)) => {
+                Err(self.error(format!("{what} must be written without quotes")))
+            }
+            None => Err(self.error(format!("{what} is missing"))),
+        }
+    }
+
+    fn name(&mut self, what: &str) -> Read<String> {
+        self.word(what).map(str::to_owned)
+    }
+
+    fn text(&mut self, what: &str) -> Read<String> {
+        match self.tokens.next() {
+            Some(Token::Text(text)) => Ok(text),
+            Some(Token::Word(_)) => Err(self.error(format!("{what} must be in quotes"))),
+            None => Err(self.error(format!("{what} is missing"))),
+        }
+    }
+
+    fn parse<T: FromStr>(&mut self, what: &str) -> Read<T> {
+        let word = self.word(what)?;
+        word.parse()
+            .map_err(|_| self.error(format!("{what} cannot be `{}`", word.escape_debug())))
+    }
+
+    /// Accepts every float Rust does. Validation refuses the ones that are not finite.
+    fn floats<const N: usize>(&mut self, what: &str) -> Read<[f32; N]> {
+        let mut out = [0.0; N];
+        for slot in &mut out {
+            *slot = self.parse(what)?;
+        }
+        Ok(out)
+    }
+
+    /// Takes the next word if it is `word`.
+    fn take(&mut self, word: &str) -> bool {
+        self.tokens
+            .next_if(|token| matches!(token, Token::Word(found) if *found == word))
+            .is_some()
+    }
+
+    fn end(mut self) -> Read<()> {
+        match self.tokens.next() {
+            None => Ok(()),
+            Some(Token::Word(word)) => {
+                Err(self.error(format!("`{}` was not expected here", word.escape_debug())))
+            }
+            Some(Token::Text(text)) => Err(self.error(format!("{text:?} was not expected here"))),
+        }
+    }
+
+    fn value(&mut self) -> Read<Value> {
+        Ok(match self.word("a type")? {
+            "bool" => Value::Bool(self.parse("a bool")?),
+            "number" => Value::Number(self.parse("a number")?),
+            "text" => Value::Text(self.text("a text value")?),
+            "vec3" => Value::Vec3(self.floats("a vec3")?),
+            "entity" => Value::Entity(self.parse("an entity id")?),
+            "asset" => Value::Asset(self.name("an asset name")?),
+            other => {
+                let message = format!(
+                    "`{}` is not a type (bool, number, text, vec3, entity or asset)",
+                    other.escape_debug()
+                );
+                return Err(self.error(message));
+            }
+        })
+    }
+
+    fn insert_value(&mut self, into: &mut BTreeMap<String, Value>) -> Read<()> {
+        let key = self.name("a name")?;
+        let value = self.value()?;
+        if into.contains_key(&key) {
+            return Err(self.error(format!("`{key}` is given twice")));
+        }
+        into.insert(key, value);
+        Ok(())
+    }
+}
+
+/// Byte position just after the closing quote of a literal that starts with one.
+fn closing_quote(text: &str) -> Option<usize> {
+    let mut escaped = false;
+    for (at, c) in text.char_indices().skip(1) {
+        match c {
+            _ if escaped => escaped = false,
+            '\\' => escaped = true,
+            '"' => return Some(at + 1),
+            _ => {}
+        }
+    }
+    None
+}
+
+/// The block that indented lines belong to.
+enum Block {
+    /// Only at the top of the file, before the first block.
+    None,
+    World,
+    Terrain(Terrain, Option<Rows>),
+    Asset(String, Asset),
+    Prefab(String),
+    Node(String, u32, Box<PrefabNode>),
+    Entity(u64, Box<Entity>),
+}
+
+struct Rows {
+    columns: usize,
+    rows: usize,
+    heights: Vec<f32>,
+}
+
+struct Reader {
+    doc: LevelDocument,
+    block: Block,
+    /// Lines of the current block that may appear only once.
+    seen: BTreeSet<String>,
+    named: bool,
+    has_world: bool,
+}
+
+/// Reads one component line. Returns `false` if `key` is no component.
+fn component(key: &str, line: &mut Line<'_>, c: &mut Components) -> Read<bool> {
+    match key {
+        "model" => {
+            c.model = Some(Model {
+                asset: line.name("a model asset")?,
+                animation: match line.take("animation") {
+                    true => Some(line.text("a clip name")?),
+                    false => None,
+                },
+            });
+        }
+        "collider" => c.collider = Some(collider(line)?),
+        "light" => {
+            let kind = match line.word("a light type")? {
+                "directional" => LightKind::Directional,
+                "point" => LightKind::Point {
+                    range: line.parse("a range")?,
+                },
+                "spot" => {
+                    let [range, inner, outer] = line.floats("range, inner and outer angle")?;
+                    LightKind::Spot {
+                        range,
+                        inner,
+                        outer,
+                    }
+                }
+                other => {
+                    return Err(line.error(format!(
+                        "`{}` is not a light type (directional, point or spot)",
+                        other.escape_debug()
+                    )));
+                }
+            };
+            let mut light = Light {
+                kind,
+                color: [1.0; 3],
+                intensity: 1.0,
+                shadows: false,
+            };
+            if line.take("color") {
+                light.color = line.floats("a colour")?;
+            }
+            if line.take("intensity") {
+                light.intensity = line.parse("an intensity")?;
+            }
+            light.shadows = line.take("shadows");
+            c.light = Some(light);
+        }
+        "sound" => {
+            let mut sound = Sound {
+                asset: line.name("a sound asset")?,
+                volume: 1.0,
+                pitch: 1.0,
+                range: 0.0,
+                looping: false,
+                autoplay: false,
+            };
+            for (word, slot) in [
+                ("volume", &mut sound.volume),
+                ("pitch", &mut sound.pitch),
+                ("range", &mut sound.range),
+            ] {
+                if line.take(word) {
+                    *slot = line.parse(word)?;
+                }
+            }
+            sound.looping = line.take("loop");
+            sound.autoplay = line.take("autoplay");
+            c.sound = Some(sound);
+        }
+        "camera" => {
+            let mut camera = Camera {
+                fov: 60.0,
+                near: 0.1,
+                far: 1000.0,
+                active: false,
+            };
+            for (word, slot) in [
+                ("fov", &mut camera.fov),
+                ("near", &mut camera.near),
+                ("far", &mut camera.far),
+            ] {
+                if line.take(word) {
+                    *slot = line.parse(word)?;
+                }
+            }
+            camera.active = line.take("active");
+            c.camera = Some(camera);
+        }
+        "spawn" => c.spawn = Some(line.name("a spawn group")?),
+        "script" => {
+            c.script = Some(Script {
+                asset: line.name("a script asset")?,
+                params: BTreeMap::new(),
+            });
+        }
+        "tags" => {
+            while line.tokens.peek().is_some() {
+                let tag = line.name("a tag")?;
+                if !c.tags.insert(tag.clone()) {
+                    return Err(line.error(format!("tag `{tag}` is given twice")));
+                }
+            }
+            if c.tags.is_empty() {
+                return Err(line.error("a tag is missing"));
+            }
+        }
+        "property" => line.insert_value(&mut c.properties)?,
+        _ => return Ok(false),
+    }
+    Ok(true)
+}
+
+fn collider(line: &mut Line<'_>) -> Read<Collider> {
+    let shape = match line.word("a shape")? {
+        "box" => Shape::Box(line.floats("a box size")?),
+        "sphere" => Shape::Sphere {
+            radius: line.parse("a radius")?,
+        },
+        "capsule" => {
+            let [radius, height] = line.floats("a radius and a height")?;
+            Shape::Capsule { radius, height }
+        }
+        "mesh" => Shape::Mesh(line.name("a model asset")?),
+        other => {
+            return Err(line.error(format!(
+                "`{}` is not a shape (box, sphere, capsule or mesh)",
+                other.escape_debug()
+            )));
+        }
+    };
+    let body = match line.word("a body type")? {
+        "static" => Body::Static,
+        "dynamic" => Body::Dynamic {
+            mass: line.parse("a mass")?,
+        },
+        "kinematic" => Body::Kinematic,
+        "sensor" => Body::Sensor,
+        other => {
+            return Err(line.error(format!(
+                "`{}` is not a body type (static, dynamic, kinematic or sensor)",
+                other.escape_debug()
+            )));
+        }
+    };
+    let mut collider = Collider::new(shape, body);
+    if line.take("friction") {
+        collider.friction = line.parse("a friction")?;
+    }
+    if line.take("bounce") {
+        collider.bounce = line.parse("a bounce")?;
+    }
+    if line.take("offset") {
+        collider.offset = line.floats("an offset")?;
+    }
+    Ok(collider)
+}
+
+/// Reads a rotation as a quaternion, or as degrees around x, then y, then z.
+fn rotation(key: &str, line: &mut Line<'_>) -> Read<Option<Quat>> {
+    Ok(match key {
+        "rotation" => Some(Quat::from_xyzw(line.floats("a quaternion")?)),
+        "rotation-degrees" => {
+            let [x, y, z] = line.floats::<3>("three angles")?.map(f32::to_radians);
+            Some(Quat::from_euler_xyz(x, y, z))
+        }
+        _ => None,
+    })
+}
+
+fn placement(key: &str, line: &mut Line<'_>, t: &mut Transform) -> Read<bool> {
+    match key {
+        "position" => t.translation = Vec3::from_array(line.floats("a position")?),
+        "scale" => t.scale = Vec3::from_array(line.floats("a scale")?),
+        _ => match rotation(key, line)? {
+            Some(q) => t.rotation = q,
+            None => return Ok(false),
+        },
+    }
+    Ok(true)
+}
+
+/// Adds a `param` line to the script given above it.
+fn param(line: &mut Line<'_>, script: &mut Option<Script>) -> Read<()> {
+    match script {
+        Some(script) => line.insert_value(&mut script.params),
+        None => Err(line.error("`param` needs a `script` line above it")),
+    }
+}
+
+fn override_line(line: &mut Line<'_>, key: &str, change: &mut Override) -> Read<bool> {
+    match key {
+        "position" => change.position = Some(line.floats("a position")?),
+        "scale" => change.scale = Some(line.floats("a scale")?),
+        "param" => line.insert_value(&mut change.params)?,
+        "without" => {
+            let word = line.word("a component")?;
+            let kind = ComponentKind::ALL
+                .into_iter()
+                .find(|kind| kind.as_str() == word)
+                .ok_or_else(|| line.error(format!("`{}` is no component", word.escape_debug())))?;
+            if !change.remove.insert(kind) {
+                return Err(line.error(format!("`without {word}` is given twice")));
+            }
+        }
+        _ => match rotation(key, line)? {
+            Some(q) => change.rotation = Some(q),
+            None => return component(key, line, &mut change.set),
+        },
+    }
+    Ok(true)
+}
+
+/// `rotation-degrees` is another way to write `rotation`, so the two count as one.
+fn once_key(key: &str) -> &str {
+    key.strip_suffix("-degrees").unwrap_or(key)
+}
+
+fn repeats(key: &str) -> bool {
+    matches!(
+        key,
+        "property" | "param" | "override" | "stamp" | "row" | "without"
+    )
+}
+
+impl Reader {
+    fn line(&mut self, mut line: Line<'_>) -> Read<()> {
+        if line.tokens.peek().is_none() {
+            return Ok(());
+        }
+        let key = line.word("a keyword")?;
+        if self.open_block(key, &mut line)? {
+            return line.end();
+        }
+        if !repeats(key) && !self.seen.insert(once_key(key).to_owned()) {
+            return Err(line.error(format!("`{}` is given twice", key.escape_debug())));
+        }
+        let known = match &mut self.block {
+            Block::None => {
+                return Err(line.error(format!(
+                    "`{}` does not start a block (level, world, terrain, asset, prefab, node or entity)",
+                    key.escape_debug()
+                )));
+            }
+            Block::World => world_line(key, &mut line, &mut self.doc.world)?,
+            Block::Terrain(terrain, rows) => terrain_line(key, &mut line, terrain, rows)?,
+            Block::Asset(_, asset) => match key {
+                "sha256" => {
+                    asset.sha256 = line.name("a SHA-256")?;
+                    true
+                }
+                "bytes" => {
+                    asset.bytes = line.parse("a size")?;
+                    true
+                }
+                _ => false,
+            },
+            Block::Prefab(_) => return Err(line.error("start a `node` first")),
+            Block::Node(_, _, node) => match key {
+                "parent" => {
+                    node.parent = Some(line.parse("a node id")?);
+                    true
+                }
+                "param" => {
+                    param(&mut line, &mut node.components.script)?;
+                    true
+                }
+                _ => {
+                    placement(key, &mut line, &mut node.transform)?
+                        || component(key, &mut line, &mut node.components)?
+                }
+            },
+            Block::Entity(_, entity) => entity_line(key, &mut line, entity, &mut self.seen)?,
+        };
+        if !known {
+            return Err(line.error(format!("`{}` is not known here", key.escape_debug())));
+        }
+        line.end()
+    }
+
+    /// Starts a new block if `key` names one.
+    fn open_block(&mut self, key: &str, line: &mut Line<'_>) -> Read<bool> {
+        let next = match key {
+            "level" => {
+                if self.named {
+                    return Err(line.error("`level` is given twice"));
+                }
+                self.named = true;
+                self.doc.name = line.text("the level name")?;
+                Block::None
+            }
+            "world" => {
+                if self.has_world {
+                    return Err(line.error("`world` is given twice"));
+                }
+                self.has_world = true;
+                // What the file leaves out is absent, not a default sun.
+                self.doc.world.sun = None;
+                Block::World
+            }
+            "terrain" => Block::Terrain(
+                Terrain {
+                    size: self.doc.world.size[0],
+                    height_scale: 1.0,
+                    surface: "default".to_owned(),
+                    heightfield: None,
+                    stamps: Vec::new(),
+                },
+                None,
+            ),
+            "asset" => {
+                let name = line.name("an asset name")?;
+                let word = line.word("an asset kind")?;
+                let kind = AssetKind::ALL
+                    .into_iter()
+                    .find(|kind| kind.as_str() == word)
+                    .ok_or_else(|| {
+                        line.error(format!("`{}` is no asset kind", word.escape_debug()))
+                    })?;
+                let path = line.text("the asset path")?;
+                Block::Asset(
+                    name,
+                    Asset {
+                        kind,
+                        path,
+                        sha256: String::new(),
+                        bytes: 0,
+                    },
+                )
+            }
+            "prefab" => {
+                let name = line.name("a prefab name")?;
+                self.close_block()?;
+                if self.doc.prefabs.contains_key(&name) {
+                    return Err(line.error(format!("prefab `{name}` is given twice")));
+                }
+                self.doc.prefabs.insert(name.clone(), Prefab::default());
+                Block::Prefab(name)
+            }
+            "node" => {
+                let prefab = match &self.block {
+                    Block::Prefab(name) | Block::Node(name, _, _) => name.clone(),
+                    _ => return Err(line.error("`node` is only possible inside a prefab")),
+                };
+                let id = line.parse("a node id")?;
+                let node = PrefabNode {
+                    name: line.text("the node name")?,
+                    parent: None,
+                    transform: Transform::IDENTITY,
+                    components: Components::default(),
+                };
+                Block::Node(prefab, id, Box::new(node))
+            }
+            "entity" => {
+                let id = line.parse("an entity id")?;
+                let name = line.text("the entity name")?;
+                Block::Entity(id, Box::new(Entity::new(name, Components::default())))
+            }
+            _ => return Ok(false),
+        };
+        self.close_block()?;
+        self.block = next;
+        self.seen.clear();
+        Ok(true)
+    }
+
+    /// Moves the finished block into the document.
+    fn close_block(&mut self) -> Read<()> {
+        let twice = |what: String| Err(LevelError::Malformed(format!("{what} is given twice")));
+        match std::mem::replace(&mut self.block, Block::None) {
+            Block::None | Block::World | Block::Prefab(_) => {}
+            Block::Terrain(mut terrain, rows) => {
+                if let Some(rows) = rows {
+                    if rows.heights.len() != rows.columns * rows.rows {
+                        return Err(LevelError::Malformed(format!(
+                            "the terrain has {} of its {} height rows",
+                            rows.heights.len() / rows.columns,
+                            rows.rows
+                        )));
+                    }
+                    terrain.heightfield = Some(TerrainHeightfield {
+                        ncols: rows.columns,
+                        nrows: rows.rows,
+                        heights: rows.heights,
+                    });
+                }
+                if self.doc.terrain.replace(terrain).is_some() {
+                    return twice("terrain".to_owned());
+                }
+            }
+            Block::Asset(name, asset) => {
+                let what = format!("asset `{name}`");
+                if self.doc.assets.insert(name, asset).is_some() {
+                    return twice(what);
+                }
+            }
+            Block::Node(prefab, id, node) => {
+                let nodes = &mut self.doc.prefabs.entry(prefab).or_default().nodes;
+                if nodes.insert(id, *node).is_some() {
+                    return twice(format!("prefab node {id}"));
+                }
+            }
+            Block::Entity(id, entity) => {
+                if self.doc.entities.insert(id, *entity).is_some() {
+                    return twice(format!("entity {id}"));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn world_line(key: &str, line: &mut Line<'_>, world: &mut WorldSettings) -> Read<bool> {
+    match key {
+        "size" => world.size = line.floats("a size")?,
+        "gravity" => world.gravity = line.floats("a gravity")?,
+        "sky-top" => world.sky.top = line.floats("a colour")?,
+        "sky-horizon" => world.sky.horizon = line.floats("a colour")?,
+        "sky-ambient" => world.sky.ambient = line.parse("a strength")?,
+        "sky-texture" => world.sky.texture = Some(line.name("a texture asset")?),
+        "sun" => {
+            let mut sun = Sun {
+                direction: line.floats("a direction")?,
+                shadows: false,
+                ..Sun::default()
+            };
+            if line.take("color") {
+                sun.color = line.floats("a colour")?;
+            }
+            if line.take("intensity") {
+                sun.intensity = line.parse("an intensity")?;
+            }
+            sun.shadows = line.take("shadows");
+            world.sun = Some(sun);
+        }
+        "fog" => {
+            let mut fog = Fog {
+                color: line.floats("a colour")?,
+                density: 0.01,
+                start: 0.0,
+            };
+            if line.take("density") {
+                fog.density = line.parse("a density")?;
+            }
+            if line.take("start") {
+                fog.start = line.parse("a distance")?;
+            }
+            world.fog = Some(fog);
+        }
+        "property" => line.insert_value(&mut world.properties)?,
+        _ => return Ok(false),
+    }
+    Ok(true)
+}
+
+fn terrain_line(
+    key: &str,
+    line: &mut Line<'_>,
+    terrain: &mut Terrain,
+    rows: &mut Option<Rows>,
+) -> Read<bool> {
+    match key {
+        "size" => terrain.size = line.parse("a size")?,
+        "height-scale" => terrain.height_scale = line.parse("a height scale")?,
+        "surface" => terrain.surface = line.name("a surface name")?,
+        "stamp" => {
+            let center = line.floats("a centre")?;
+            if !line.take("radius") {
+                return Err(line.error("`radius` is missing"));
+            }
+            let radius = line.parse("a radius")?;
+            if !line.take("raise") {
+                return Err(line.error("`raise` is missing"));
+            }
+            terrain.stamps.push(SculptStamp {
+                center,
+                radius,
+                delta_y: line.parse("a height")?,
+            });
+        }
+        "heights" => {
+            let columns: usize = line.parse("a column count")?;
+            let count: usize = line.parse("a row count")?;
+            let sides = 2..=MAX_HEIGHTFIELD_SIDE;
+            if !sides.contains(&columns) || !sides.contains(&count) {
+                return Err(line.error(format!(
+                    "a height field has 2 to {MAX_HEIGHTFIELD_SIDE} columns and rows"
+                )));
+            }
+            *rows = Some(Rows {
+                columns,
+                rows: count,
+                heights: Vec::new(),
+            });
+        }
+        "row" => {
+            let index: usize = line.parse("a row number")?;
+            let Some(rows) = rows else {
+                return Err(line.error("`row` needs a `heights` line above it"));
+            };
+            let expected = rows.heights.len() / rows.columns;
+            if index != expected || index >= rows.rows {
+                return Err(line.error(format!(
+                    "row {index} is out of order, there are {} rows and {expected} came before",
+                    rows.rows
+                )));
+            }
+            for _ in 0..rows.columns {
+                rows.heights.push(line.parse("a height")?);
+            }
+        }
+        _ => return Ok(false),
+    }
+    Ok(true)
+}
+
+fn entity_line(
+    key: &str,
+    line: &mut Line<'_>,
+    entity: &mut Entity,
+    seen: &mut BTreeSet<String>,
+) -> Read<bool> {
+    match key {
+        "parent" => {
+            entity.parent = Some(line.parse("an entity id")?);
+            return Ok(true);
+        }
+        "copy-of" => {
+            if entity.content != Content::Own(Box::default()) {
+                return Err(line.error("`copy-of` must come before every component"));
+            }
+            entity.content = Content::Instance(PrefabInstance {
+                prefab: line.name("a prefab name")?,
+                overrides: BTreeMap::new(),
+            });
+            return Ok(true);
+        }
+        _ => {}
+    }
+    if placement(key, line, &mut entity.transform)? {
+        return Ok(true);
+    }
+    match &mut entity.content {
+        Content::Own(components) if key == "param" => {
+            param(line, &mut components.script)?;
+            Ok(true)
+        }
+        Content::Own(components) => component(key, line, components),
+        Content::Instance(instance) if key == "override" => {
+            let node: u32 = line.parse("a node id")?;
+            let inner = line.word("what to override")?;
+            if !repeats(inner) && !seen.insert(format!("{node} {}", once_key(inner))) {
+                return Err(line.error(format!(
+                    "`override {node} {}` is given twice",
+                    inner.escape_debug()
+                )));
+            }
+            let change = instance.overrides.entry(node).or_default();
+            if !override_line(line, inner, change)? {
+                return Err(line.error(format!("`{}` cannot be overridden", inner.escape_debug())));
+            }
+            Ok(true)
+        }
+        Content::Instance(instance) => Err(line.error(format!(
+            "this is a copy of `{}`; write `override <node> {} ...` to change it",
+            instance.prefab,
+            key.escape_debug()
+        ))),
+    }
+}
+
+impl LevelDocument {
+    /// Writes the version 2 text. The same document always gives the same text.
+    pub fn to_text(&self) -> Result<String, LevelError> {
+        self.validate()?;
+        let mut w = Writer {
+            out: format!("{LEVEL_DOCUMENT_HEADER}\n"),
+            prefix: String::new(),
+        };
+        w.start(&format!("level {}", quoted(&self.name)));
+        w.world(&self.world);
+        if let Some(terrain) = &self.terrain {
+            w.terrain(terrain);
+        }
+        for (name, asset) in &self.assets {
+            w.start(&format!(
+                "asset {name} {} {}",
+                asset.kind.as_str(),
+                quoted(&asset.path)
+            ));
+            w.line(&format!("sha256 {}", asset.sha256));
+            w.line(&format!("bytes {}", asset.bytes));
+        }
+        for (name, prefab) in &self.prefabs {
+            w.start(&format!("prefab {name}"));
+            for (id, node) in &prefab.nodes {
+                w.prefix = "  ".to_owned();
+                w.line(&format!("node {id} {}", quoted(&node.name)));
+                w.prefix = "    ".to_owned();
+                if let Some(parent) = node.parent {
+                    w.line(&format!("parent {parent}"));
+                }
+                w.transform(&node.transform);
+                w.components(&node.components);
+            }
+        }
+        for (id, entity) in &self.entities {
+            w.start(&format!("entity {id} {}", quoted(&entity.name)));
+            if let Some(parent) = entity.parent {
+                w.line(&format!("parent {parent}"));
+            }
+            w.transform(&entity.transform);
+            match &entity.content {
+                Content::Own(components) => w.components(components),
+                Content::Instance(instance) => w.instance(instance),
+            }
+        }
+        if w.out.len() > MAX_DOCUMENT_BYTES {
+            return Err(LevelError::LimitExceeded(format!(
+                "the level would have {} bytes, at most {MAX_DOCUMENT_BYTES} are allowed",
+                w.out.len()
+            )));
+        }
+        Ok(w.out)
+    }
+
+    /// Reads version 2 text, or version 1 text and converts it. Comments start with `#` and are
+    /// not kept.
+    pub fn from_text(input: &str) -> Result<Self, LevelError> {
+        if input.len() > MAX_DOCUMENT_BYTES {
+            return Err(LevelError::LimitExceeded(format!(
+                "the level has {} bytes, at most {MAX_DOCUMENT_BYTES} are allowed",
+                input.len()
+            )));
+        }
+        let mut lines = input.lines();
+        match lines.next() {
+            Some(LEVEL_DOCUMENT_HEADER) => {}
+            Some(LEVEL_HEADER) => return Self::from_version_1(&PlayableLevel::from_text(input)?),
+            Some(other) => {
+                if let Some(version) = other
+                    .strip_prefix("BSLEVEL ")
+                    .and_then(|version| version.parse().ok())
+                {
+                    return Err(LevelError::UnsupportedVersion(version));
+                }
+                let start: String = other.chars().take(40).collect();
+                return Err(LevelError::InvalidHeader(start.escape_debug().to_string()));
+            }
+            None => return Err(LevelError::InvalidHeader("the file is empty".to_owned())),
+        }
+        let mut reader = Reader {
+            doc: Self::new("untitled"),
+            block: Block::None,
+            seen: BTreeSet::new(),
+            named: false,
+            has_world: false,
+        };
+        for (index, raw) in lines.enumerate() {
+            reader.line(Line::new(index + 2, raw)?)?;
+        }
+        reader.close_block()?;
+        if !reader.named {
+            return Err(LevelError::Malformed(
+                "the `level \"name\"` line is missing".to_owned(),
+            ));
+        }
+        reader.doc.validate()?;
+        Ok(reader.doc)
+    }
+}
