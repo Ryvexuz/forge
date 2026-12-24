@@ -101,7 +101,7 @@ impl DesktopStudioApp {
 
     /// Stores the imported mesh in `data`, after every other document. A mesh
     /// that does not fit is left out, see [`Self::omitted_mesh_notice`].
-    pub(crate) fn attach_imported_mesh(&self, data: &mut StudioSessionData) {
+    pub(crate) fn attach_imported_mesh(&self, data: &mut StudioSessionData, separate: bool) {
         data.remove_studio_doc(session::IMPORTED_MESH_DOC);
         let Some(info) = &self.imported_mesh else {
             return;
@@ -117,7 +117,15 @@ impl DesktopStudioApp {
         if let Some(body) = body {
             let text = session::imported_mesh_text(self.imported_mesh_shown(), body);
             // Refused only for its size, which the caller reports.
-            let _ = data.set_studio_doc(session::IMPORTED_MESH_DOC, text);
+            if separate {
+                if session::check_studio_doc_budget(data.studio_docs.len() + 1, text.len()).is_ok()
+                {
+                    data.studio_docs
+                        .insert(session::IMPORTED_MESH_DOC.to_owned(), text);
+                }
+            } else {
+                let _ = data.set_studio_doc(session::IMPORTED_MESH_DOC, text);
+            }
         }
     }
 
@@ -614,8 +622,12 @@ impl DesktopStudioApp {
         }
         data.studio_docs = self.unmanaged_project_docs();
         project_docs::capture_all_to(self, &mut data, path)?;
-        self.attach_imported_mesh(&mut data);
+        let separate = path.is_some_and(session::archive::selected);
+        self.attach_imported_mesh(&mut data, separate);
         let omitted_mesh = self.omitted_mesh_notice(&data);
+        if separate && let Some(notice) = &omitted_mesh {
+            return Err(format!("Cannot save all project members. {notice}"));
+        }
         Ok(ProjectCapture { data, omitted_mesh })
     }
 

@@ -40,30 +40,7 @@ pub(super) fn get(project: &Path, hash: &str, len: usize) -> Result<Vec<u8>, Str
         .map_err(|e| format!("failed to read asset {hash} for {}: {e}", project.display()))
 }
 
-fn is_link(meta: &Metadata) -> bool {
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        if meta.file_attributes() & 0x400 != 0 {
-            return true; // FILE_ATTRIBUTE_REPARSE_POINT, including junctions.
-        }
-    }
-    meta.is_symlink()
-}
-
-/// Windows has no stable file ID in std. There, open handles without delete
-/// sharing keep folders and staging files bound to their names instead.
-fn same_object(left: &Metadata, right: &Metadata) -> bool {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        left.dev() == right.dev() && left.ino() == right.ino()
-    }
-    #[cfg(not(unix))]
-    {
-        left.created().ok() == right.created().ok()
-    }
-}
+use super::storage::{is_link, same_object};
 
 /// A checked folder held open for the whole operation.
 struct Folder {

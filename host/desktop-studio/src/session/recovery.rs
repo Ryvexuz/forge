@@ -143,9 +143,17 @@ impl Recovery {
         Some(warning)
     }
 
+    fn suffix(&self) -> &'static str {
+        if super::archive::selected(&self.project) {
+            ".bsproject"
+        } else {
+            ".bssession"
+        }
+    }
+
     fn slot(&self, index: u16) -> PathBuf {
         let mut name = self.project.as_os_str().to_owned();
-        name.push(format!(".recovery-{index:03}.bssession"));
+        name.push(format!(".recovery-{index:03}{}", self.suffix()));
         PathBuf::from(name)
     }
 
@@ -166,7 +174,7 @@ impl Recovery {
             let Some(index) = name
                 .to_str()
                 .and_then(|s| s.strip_prefix(&prefix))
-                .and_then(|s| s.strip_suffix(".bssession"))
+                .and_then(|s| s.strip_suffix(self.suffix()))
             else {
                 continue;
             };
@@ -248,7 +256,11 @@ impl Recovery {
         crate::audio_mix::local(&self.project)?;
         // Use the same live document capture as Save, including pending
         // drafts, without adopting the result as a saved project or model.
-        let capture = app.capture_project_for_save()?;
+        let capture = if super::archive::selected(&self.project) {
+            app.capture_project_to(Some(&self.project))?
+        } else {
+            app.capture_project_for_save()?
+        };
         let mut data = capture.data;
         app.capture_graph_recovery(&mut data, &self.project)?;
         let partial = capture.omitted_mesh.is_some();
@@ -289,12 +301,15 @@ impl Recovery {
         prior: Option<&OwnedCopy>,
         current: bool,
     ) -> Result<OwnedCopy, String> {
-        let digest = sha256(data.to_text().as_bytes());
         let (path, target) = if let Some((file, previous)) = prior {
             // On switching back from a partial copy, publish even identical
             // bytes so discovery on restart sees the complete copy as newer.
-            if current && *previous == digest && unchanged_copy(file, previous) {
-                return Ok((file.clone(), digest));
+            if current
+                && !super::archive::selected(file)
+                && *previous == sha256(data.to_text().as_bytes())
+                && unchanged_copy(file, previous)
+            {
+                return Ok((file.clone(), *previous));
             }
             (file.clone(), storage::Target::Matching(*previous))
         } else {
@@ -312,7 +327,7 @@ impl Recovery {
             (file, storage::Target::Create)
         };
         storage::prepare(&path)?;
-        storage::publish(&path, data, target)?;
+        let digest = storage::publish(&path, data, target)?;
         Ok((path, digest))
     }
 
@@ -368,7 +383,7 @@ fn validate_candidate(path: &Path) -> Result<bool, String> {
     let (data, _, digest) = storage::Projects::open(path)?;
     // The legacy settings reader also accepts incomplete sets of fields.
     // Our own writer always emits all settings, even for an empty project.
-    if sha256(data.to_text().as_bytes()) != digest {
+    if !super::archive::selected(path) && sha256(data.to_text().as_bytes()) != digest {
         return Err("incomplete recovery copy".into());
     }
     if let Some(body) = data.studio_doc(super::IMPORTED_MESH_DOC)

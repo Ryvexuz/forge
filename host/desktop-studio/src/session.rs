@@ -4,6 +4,9 @@
 use std::collections::BTreeMap;
 use std::fs::File;
 mod game_inventory;
+pub(crate) mod archive;
+mod members;
+pub use archive::export_portable_project;
 pub mod recovery;
 pub(crate) mod storage;
 use std::io::{BufWriter, Write};

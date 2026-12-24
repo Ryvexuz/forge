@@ -1,6 +1,6 @@
 //! Shared by normal Studio saves and automatic recovery copies.
 //! An observed project is replaceable only at its observed revision.
-use super::{MAX_FILE_BYTES, StudioSessionData};
+use super::{MAX_FILE_BYTES, StudioSessionData, archive};
 use crate::agent_studio_tools::access::FilePolicy;
 use foundation::sha256::sha256;
 use std::{
@@ -24,7 +24,7 @@ pub(crate) struct Projects {
     pub(crate) policy: Option<FilePolicy>,
 }
 
-fn is_link(meta: &Metadata) -> bool {
+pub(super) fn is_link(meta: &Metadata) -> bool {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
@@ -35,7 +35,7 @@ fn is_link(meta: &Metadata) -> bool {
     meta.is_symlink()
 }
 
-fn same_object(left: &Metadata, right: &Metadata) -> bool {
+pub(super) fn same_object(left: &Metadata, right: &Metadata) -> bool {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
@@ -189,16 +189,31 @@ impl ProjectPath {
             .map_err(|e| format!("failed to read session {}: {e}", self.path.display()))
     }
 
+    fn check_store(&self, policy: &FilePolicy) -> Result<(), String> {
+        if archive::selected(&self.path) {
+            policy.check(&self.path.with_file_name("assets"))?;
+        }
+        Ok(())
+    }
+
     /// Both graph drafts and assigned materials can load groups during parsing.
     fn parse(&self, text: &str) -> Result<StudioSessionData, String> {
         let folder = self.folder().map_err(|e| e.to_string())?;
+        if archive::selected(&self.path) {
+            return archive::decode(&self.path, text);
+        }
         StudioSessionData::from_text_in(text, folder)
     }
 
     /// Validate against the destination's material library before writing,
     /// including when a package owns the outer publication transaction.
     pub(crate) fn checked_text(&self, data: &StudioSessionData) -> Result<String, String> {
-        let text = data.to_text();
+        self.check_current().map_err(|e| e.to_string())?;
+        let text = if archive::selected(&self.path) {
+            archive::encode(&self.path, data)?
+        } else {
+            data.to_text()
+        };
         self.parse(&text)?;
         self.check_current().map_err(|e| e.to_string())?;
         Ok(text)
@@ -329,6 +344,7 @@ impl Projects {
         // Parsing can already resolve a draft or assigned .bsg group.
         if let Some(policy) = policy {
             policy.check(&project.path)?;
+            project.check_store(policy)?;
         }
         let mut data = project.parse(&text)?;
         // A named file replaces the previous project's terrain even if the
@@ -346,6 +362,7 @@ impl Projects {
     ) -> Result<(), String> {
         if let Some(policy) = &self.policy {
             policy.check(&project.path)?;
+            project.check_store(policy)?;
         }
         let expected = match self.observed.borrow().get(&project.path) {
             Some((digest, previous)) if may_replace => {
@@ -396,6 +413,7 @@ impl Projects {
     ) -> Result<(), String> {
         if let Some(policy) = &self.policy {
             policy.check(&project.path)?;
+            project.check_store(policy)?;
         }
         let digest = project.publish(data, Target::Replace)?;
         self.remember(project.path, digest);

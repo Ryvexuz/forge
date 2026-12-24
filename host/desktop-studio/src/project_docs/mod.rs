@@ -125,9 +125,19 @@ pub(crate) fn capture_all_to(
     let incoming = changes
         .iter()
         .filter_map(|(_, value)| value.as_ref().map(String::len));
+    let separate = destination.is_some_and(crate::session::archive::selected);
     let (count, bytes) = kept
         .chain(incoming)
-        .fold((0, 0), |(count, bytes), len| (count + 1, bytes + len));
+        .fold((0, 0usize), |(count, bytes), len| {
+            (
+                count + 1,
+                if separate {
+                    bytes.max(len)
+                } else {
+                    bytes + len
+                },
+            )
+        });
     crate::session::check_studio_doc_budget(count, bytes)?;
     for (key, value) in changes {
         if let Some(text) = value {

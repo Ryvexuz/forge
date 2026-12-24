@@ -322,7 +322,21 @@ impl DesktopStudioApp {
     /// recovery copy.
     pub fn set_project_doc(&mut self, name: &str, text: String) -> Result<(), String> {
         let mut docs = self.project.docs.borrow_mut();
-        crate::session::check_studio_doc(&docs, name, &text)?;
+        if self
+            .project_path()
+            .as_deref()
+            .is_some_and(crate::session::archive::selected)
+        {
+            if !crate::session::valid_doc_name(name) {
+                return Err(format!("invalid studio document name '{name}'"));
+            }
+            crate::session::check_studio_doc_budget(
+                docs.len() + usize::from(!docs.contains_key(name)),
+                text.len(),
+            )?;
+        } else {
+            crate::session::check_studio_doc(&docs, name, &text)?;
+        }
         if docs.get(name) != Some(&text) {
             docs.insert(name.to_owned(), text);
             self.project.docs_revision = self.project.docs_revision.wrapping_add(1);
