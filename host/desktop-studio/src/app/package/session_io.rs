@@ -263,6 +263,7 @@ impl DesktopStudioApp {
     pub fn capture_session(&self) -> StudioSessionData {
         let mut data = self.capture_settings();
         data.studio_docs = self.project_docs();
+        data.project_origin = !data.studio_docs.is_empty();
         data
     }
 
@@ -272,6 +273,7 @@ impl DesktopStudioApp {
             .position(|&s| s == self.active_studio)
             .unwrap_or(0);
         StudioSessionData {
+            project_origin: true,
             active_studio_idx,
             biome: self.active_biome,
             sun_angle_idx: self.sun_angle_idx,
@@ -344,10 +346,7 @@ impl DesktopStudioApp {
     pub fn apply_session(&mut self, data: &StudioSessionData) -> Result<(), String> {
         self.check_session_replacement()?;
         let library_dir = self.material_library_dir();
-        // A direct legacy header import has no incoming project or documents.
-        // A named load always resolves its own terrain, even at the same path.
-        let keep_terrain = data.is_settings_only() && data.studio_docs().next().is_none();
-        self.apply_session_in(data, &library_dir, keep_terrain)
+        self.apply_session_in(data, &library_dir)
     }
 
     /// Both entry points check pending edits before resolving files. Prepare
@@ -356,8 +355,11 @@ impl DesktopStudioApp {
         &mut self,
         data: &StudioSessionData,
         library_dir: &Path,
-        keep_terrain: bool,
     ) -> Result<(), String> {
+        // An unadorned settings import has no incoming terrain. Even a blank
+        // project capture or a named legacy file replaces the old survey.
+        let keep_terrain =
+            !data.project_origin && data.is_settings_only() && data.studio_docs().next().is_none();
         let policy = self.session_files.policy.as_ref();
         if let Some(policy) = policy {
             policy.check_folder(library_dir)?;
@@ -634,7 +636,7 @@ impl DesktopStudioApp {
         let (data, key, digest) =
             session::storage::Projects::open_with_policy(path, self.session_files.policy.as_ref())?;
         let folder = key.parent().ok_or("Missing project folder")?;
-        self.apply_session_in(&data, folder, false)?;
+        self.apply_session_in(&data, folder)?;
         self.material_panel.beside(&key);
         self.session_files.remember(key, digest);
         if let Some((_, text)) = &data.model {
