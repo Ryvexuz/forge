@@ -67,7 +67,12 @@ impl DesktopStudioApp {
         self.mark_all_documents_saved();
     }
 
-    fn saved_status(&self, path: &Path, omitted_mesh: Option<&str>) -> String {
+    fn saved_status(
+        &self,
+        path: &Path,
+        data: &StudioSessionData,
+        omitted_mesh: Option<&str>,
+    ) -> String {
         let mut status = format!("Saved project {}", file_label(path));
         if let (Some(model), Some((file, saved))) = (&self.model, &self.model_saved)
             && model.serialize() != *saved
@@ -81,9 +86,9 @@ impl DesktopStudioApp {
             status.push_str(". ");
             status.push_str(notice);
         }
-        if let Some(notice) = self.level_omission_notice() {
+        if let Some(notice) = self.session_notice(data) {
             status.push_str(". ");
-            status.push_str(notice);
+            status.push_str(&notice);
         }
         status
     }
@@ -147,7 +152,7 @@ impl DesktopStudioApp {
             self.material_panel.beside(&key);
         }
         self.adopt_project(path, &capture.data);
-        self.mode_status = self.saved_status(path, capture.omitted_mesh.as_deref());
+        self.mode_status = self.saved_status(path, &capture.data, capture.omitted_mesh.as_deref());
         let _ = self.report_project_dependencies();
         Ok(path.to_owned())
     }

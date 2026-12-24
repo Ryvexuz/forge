@@ -183,6 +183,14 @@ fn revised(original: &StudySpec, words: &[&str]) -> Result<StudySpec, String> {
 }
 
 impl DesktopStudioApp {
+    /// Only the active revision request can still replace the accepted study.
+    pub(crate) fn has_pending_study_edit(&self) -> bool {
+        self.study
+            .proposal
+            .as_ref()
+            .is_some_and(|(id, _)| self.fem_job_current(*id))
+    }
+
     pub fn study_project(&self) -> Option<&EngineeringProject> {
         self.study.project.as_ref()
     }
