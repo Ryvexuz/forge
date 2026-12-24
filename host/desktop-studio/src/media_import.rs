@@ -314,6 +314,15 @@ impl DesktopStudioApp {
         }
     }
 
+    /// Only the open level, for exports that never replace footage. They stay
+    /// usable when a clip's file is not accessible to the caller.
+    pub(crate) fn open_level_source(&self) -> ExportSources {
+        ExportSources {
+            level: self.level_destination(),
+            ..ExportSources::default()
+        }
+    }
+
     pub(crate) fn bound_footage_sources(&self) -> ExportSources {
         let clips = &self.workspace.interactive.media.clips;
         ExportSources {
