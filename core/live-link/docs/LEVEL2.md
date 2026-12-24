@@ -65,9 +65,10 @@ entity 1 "First coin"
 | `entity` that is a copy | `copy-of PREFAB`, then `override NODE ...` with any component line, a placement, `param`, or `without COMPONENT` |
 
 Components: `model ASSET [animation "clip"]`, `collider box|sphere|capsule|mesh ... static|dynamic
-MASS|kinematic|character MASS|sensor [friction] [bounce] [offset]`, `light directional|point|spot ...`, `sound
-ASSET ...`, `camera ...`, `spawn GROUP`, `script ASSET` followed by `param` lines, `tags ...`,
-`property`.
+MASS|kinematic|character MASS|sensor [friction] [bounce] [offset]`, `light
+directional|point|spot ...`, `sound ASSET ...`, `camera ...`, `spawn GROUP`, `script ASSET` followed
+by `param` lines, `tags ...`, `property`. A `character` has to be a capsule. It stays upright, and
+its game moves it.
 
 `property` and `param` values have a type: `bool`, `number`, `text`, `vec3`, `entity` or `asset`.
 Inside a prefab, `entity 2` means node 2 of the same prefab.

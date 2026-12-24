@@ -40,6 +40,7 @@ impl Transform {
 
 /// Decompose a row-major column-vector affine matrix `[row][col]` into TRS for [`Transform`],
 /// delegating matrix determinant and rotation extraction to `foundation`.
+#[cfg(feature = "openusd")]
 pub(crate) fn decompose_affine_trs(m: &[[f64; 4]; 4]) -> Transform {
     use foundation::mat::DMat3;
     use foundation::quat::DQuat;
