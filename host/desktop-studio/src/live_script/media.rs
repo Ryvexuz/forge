@@ -126,7 +126,7 @@ fn delivery_access(
     Ok(MediaAccess::new(move |path| {
         let before = revisions.get(path).ok_or("unknown delivery source")?;
         let now = footage_metadata(path, &original)?;
-        if !same_revision(before, &now) {
+        if !super::same_revision(before, &now) {
             return Err(format!(
                 "media source changed during delivery: {}",
                 path.display()
@@ -134,17 +134,6 @@ fn delivery_access(
         }
         Ok(())
     }))
-}
-
-fn same_revision(before: &std::fs::Metadata, now: &std::fs::Metadata) -> bool {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        if (before.ctime(), before.ctime_nsec()) != (now.ctime(), now.ctime_nsec()) {
-            return false;
-        }
-    }
-    super::same_file(before, now)
 }
 
 /// The media clip list as a timeline that plays bound files. Fails when one of

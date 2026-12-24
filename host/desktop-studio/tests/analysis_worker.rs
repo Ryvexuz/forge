@@ -218,3 +218,26 @@ fn queued_cancellation_preserves_the_open_part_and_allows_a_retry() {
         .unwrap();
     project.check_outputs(&app);
 }
+
+#[test]
+fn a_dimension_edit_after_computation_discards_the_stale_mesh_and_report() {
+    let (project, mut app) = Project::new();
+    let job = launch(&mut app);
+    wait_without_frame(&app, job);
+    app.cad_workspace_mut()
+        .unwrap()
+        .edit_dimension(FLANGE_EXTRUDE_ID, "flange_t", 20.0)
+        .unwrap();
+    let edited = app.active_cad_part().unwrap().state_digest().unwrap();
+    let count = app.workspace.context.doc.db.asset_count();
+    app.step_and_render().unwrap();
+    assert!(app.mode_status.contains("discarded"), "{}", app.mode_status);
+    assert_eq!(
+        app.active_cad_part().unwrap().state_digest().unwrap(),
+        edited
+    );
+    project.check_unpublished(&app, count);
+    app.run_script_text(&format!("cad_live_fem {ARGS}"))
+        .unwrap();
+    project.check_outputs(&app);
+}
