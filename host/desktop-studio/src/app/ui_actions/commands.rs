@@ -1,6 +1,7 @@
 //! Command palette, document runs and background job controls.
 
 use super::*;
+use crate::app::script_dispatch::CommandOrigin;
 
 impl DesktopStudioApp {
     /// Whether the command palette or the jobs panel has the keyboard.
@@ -57,7 +58,7 @@ impl DesktopStudioApp {
     /// failure brings the palette back, which shows the whole message.
     pub(crate) fn palette_chord(&mut self, chord: &Chord) {
         if let PaletteOutcome::Run(line) = self.command_palette.handle_chord(chord)
-            && let Err(message) = self.run_command_line(&line)
+            && let Err(message) = self.run_ui_command(&line, CommandOrigin::Palette)
         {
             self.show_ui_error("Command failed", &message);
             if !self.overlay_open() && !self.project_prompt_active() {
@@ -69,12 +70,17 @@ impl DesktopStudioApp {
     /// Runs one script line for the UI and reports its result in the status.
     /// A live verb only starts here. Its result arrives in a later frame.
     pub(crate) fn run_command_line(&mut self, line: &str) -> Result<(), String> {
+        self.run_ui_command(line, CommandOrigin::Ui)
+    }
+
+    fn run_ui_command(&mut self, line: &str, origin: CommandOrigin) -> Result<(), String> {
         // Opening a project replaces the app. The command history stays.
         let palette = std::mem::take(&mut self.command_palette);
         self.mode_status.clear();
         let verb = line.split_whitespace().next().unwrap_or_default();
+        let run = |app: &mut Self| app.run_script_from(line, origin);
         let result = if verb.starts_with("eda_doc_") || verb == "eda_route" || verb == "eda_layer" {
-            self.with_eda_history(|app| app.run_script_text(line))
+            self.with_eda_history(run)
         } else {
             // Only the live verbs named in `live_runs` run in the background,
             // so a mesh study goes by the name of the other Sim study.
@@ -83,7 +89,7 @@ impl DesktopStudioApp {
             } else {
                 line
             };
-            self.with_background_live_runs(live, |app| app.run_script_text(line))
+            self.with_background_live_runs(live, run)
         };
         self.command_palette = palette;
         let out = result.map_err(|e| {
