@@ -292,7 +292,7 @@ fn mistakes_in_names_are_reported() {
         ("entity.position = 5", "vector"),
         (
             "entity.velocity = vector.one",
-            "it needs a dynamic or kinematic collider",
+            "it needs a dynamic, kinematic or character collider",
         ),
         ("parameters({})", "belongs at the top of the script"),
         ("task.wait(1)", "task.wait only works inside"),

@@ -23,6 +23,7 @@ use crate::host::{
 };
 use crate::runtime::{Contact, ContactKind, Event, ScriptRuntime};
 use crate::shared::ScriptLimits;
+use crate::space::{place, scaled, unplace};
 use crate::value::ScriptValue;
 
 /// Length of a fixed step in seconds.
@@ -287,38 +288,6 @@ impl HeadlessGame {
     }
 }
 
-/// Places `local` in the space of `parent`. Unlike an exact product this also works for stretched
-/// and rotated parents, by leaving the shear out.
-fn place(parent: Transform, local: Transform) -> Transform {
-    Transform::new(
-        parent.transform_point(local.translation),
-        (parent.rotation * local.rotation).normalize(),
-        multiply(parent.scale, local.scale),
-    )
-}
-
-/// The opposite of [`place`].
-fn unplace(parent: Transform, world: Transform) -> Transform {
-    let back = parent.rotation.conjugate();
-    let scale = Vec3::new(
-        1.0 / parent.scale.x,
-        1.0 / parent.scale.y,
-        1.0 / parent.scale.z,
-    );
-    Transform::new(
-        multiply(
-            back.rotate_vec(world.translation - parent.translation),
-            scale,
-        ),
-        (back * world.rotation).normalize(),
-        multiply(world.scale, scale),
-    )
-}
-
-fn multiply(a: Vec3, b: Vec3) -> Vec3 {
-    Vec3::new(a.x * b.x, a.y * b.y, a.z * b.z)
-}
-
 /// Half the size of the upright box around a turned box.
 fn turned_half(half: Vec3, rotation: Quat) -> Vec3 {
     let axis = |v: Vec3| rotation.rotate_vec(v).abs();
@@ -326,7 +295,10 @@ fn turned_half(half: Vec3, rotation: Quat) -> Vec3 {
 }
 
 const fn moves(collider: &Collider) -> bool {
-    matches!(collider.body, Body::Dynamic { .. } | Body::Kinematic)
+    matches!(
+        collider.body,
+        Body::Dynamic { .. } | Body::Kinematic | Body::Character { .. }
+    )
 }
 
 fn unit(axis: usize, sign: f32) -> Vec3 {
@@ -410,12 +382,12 @@ impl World {
         let world = self.transform(id)?;
         let half = match &collider.shape {
             Shape::Box([x, y, z]) => turned_half(
-                multiply(Vec3::new(*x, *y, *z) * 0.5, world.scale.abs()),
+                scaled(Vec3::new(*x, *y, *z) * 0.5, world.scale.abs()),
                 world.rotation,
             ),
             Shape::Sphere { radius } => world.scale.abs() * *radius,
             Shape::Capsule { radius, height } => turned_half(
-                multiply(Vec3::new(*radius, height * 0.5, *radius), world.scale.abs()),
+                scaled(Vec3::new(*radius, height * 0.5, *radius), world.scale.abs()),
                 world.rotation,
             ),
             Shape::Mesh(_) => return None,
@@ -445,7 +417,10 @@ impl World {
         let movers: Vec<EntityId> = self.colliders(moves).iter().map(|(id, _)| *id).collect();
         let mut speeds = BTreeMap::new();
         for id in movers {
-            let dynamic = matches!(self.body(id), Some(Body::Dynamic { .. }));
+            let dynamic = matches!(
+                self.body(id),
+                Some(Body::Dynamic { .. } | Body::Character { .. })
+            );
             let Some(thing) = self.things.get_mut(&id) else {
                 continue;
             };
@@ -538,11 +513,11 @@ impl World {
                     let normal = unit(axis, sign);
                     let speed = |id| speeds.get(id).copied().unwrap_or(Vec3::ZERO);
                     let mass = match self.body(*a) {
-                        Some(Body::Dynamic { mass }) => mass,
+                        Some(Body::Dynamic { mass } | Body::Character { mass }) => mass,
                         _ => 1.0,
                     };
                     ContactKind::Collision {
-                        point: mover.center - multiply(normal, mover.half),
+                        point: mover.center - scaled(normal, mover.half),
                         normal,
                         impulse: (-(speed(a) - speed(b)).dot(normal)).max(0.0) * mass,
                     }
@@ -652,7 +627,7 @@ impl GameHost for World {
         let thing = self.thing(entity)?;
         if !thing.components.collider.as_ref().is_some_and(moves) {
             return Err(format!(
-                "`{}` cannot have a velocity; it needs a dynamic or kinematic collider",
+                "`{}` cannot have a velocity; it needs a dynamic, kinematic or character collider",
                 thing.name
             ));
         }

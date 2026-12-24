@@ -18,7 +18,8 @@ declare extern type Entity with
 	scale: vector
 	-- Direction of -Z, length one.
 	forward: vector
-	-- Metres per second. Can be set on dynamic and kinematic entities.
+	-- Metres per second. Can be set on dynamic, kinematic and character
+	-- entities. A character walks at it and jumps when its height part goes up.
 	velocity: vector
 	function has_tag(self, tag: string): boolean
 	-- Reads a free property from the level or an earlier set.

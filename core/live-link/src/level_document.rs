@@ -353,6 +353,11 @@ pub enum Body {
     },
     /// Moved by the game, pushes others.
     Kinematic,
+    /// An upright capsule that walks: it never tips over, climbs steps and slopes, falls, and
+    /// pushes what `mass` allows. Its velocity is where it wants to go.
+    Character {
+        mass: f32,
+    },
     /// Reports overlaps, blocks nothing.
     Sensor,
 }

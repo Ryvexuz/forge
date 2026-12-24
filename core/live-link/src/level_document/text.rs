@@ -243,6 +243,9 @@ fn collider_line(collider: &Collider) -> String {
             let _ = write!(line, " dynamic {}", number(mass));
         }
         Body::Kinematic => line.push_str(" kinematic"),
+        Body::Character { mass } => {
+            let _ = write!(line, " character {}", number(mass));
+        }
         Body::Sensor => line.push_str(" sensor"),
     }
     let _ = write!(
@@ -577,10 +580,13 @@ fn collider(line: &mut Line<'_>) -> Read<Collider> {
             mass: line.parse("a mass")?,
         },
         "kinematic" => Body::Kinematic,
+        "character" => Body::Character {
+            mass: line.parse("a mass")?,
+        },
         "sensor" => Body::Sensor,
         other => {
             return Err(line.error(format!(
-                "`{}` is not a body type (static, dynamic, kinematic or sensor)",
+                "`{}` is not a body type (static, dynamic, kinematic, character or sensor)",
                 other.escape_debug()
             )));
         }

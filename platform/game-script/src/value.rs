@@ -133,7 +133,7 @@ impl ScriptValue {
     }
 
     /// Feeds a form that differs for any two different values.
-    pub(crate) fn hash(&self, out: &mut foundation::hash::Fnv1a64Hasher) {
+    pub fn hash(&self, out: &mut foundation::hash::Fnv1a64Hasher) {
         match self {
             Self::Bool(v) => out.update(&[0, u8::from(*v)]),
             Self::Number(v) => {

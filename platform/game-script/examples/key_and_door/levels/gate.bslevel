@@ -67,7 +67,7 @@ prefab key
 
 prefab player
   node 1 "Player"
-    collider capsule 0.4 1.8 dynamic 70 friction 0 bounce 0
+    collider capsule 0.4 1.8 character 70 friction 0 bounce 0
     script player
     tags player
 
