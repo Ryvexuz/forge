@@ -3410,29 +3410,11 @@ pub(crate) fn write_bounce_wavs(
     write_bytes_atomic_safe(&master_path, &bounce.master, "master WAV")?;
 
     let mut stem_paths = Vec::with_capacity(bounce.stems.len());
-    // Reserve every preferred name before assigning suffixes. A track named
-    // "Room_Mic-2" may come before or after the second "Room Mic" variant.
-    // Sanitized names are ASCII, so folding also covers case-insensitive disks.
-    let preferred: Vec<_> = bounce
-        .stems
-        .iter()
-        .enumerate()
-        .map(|(idx, (name, _))| sanitize_stem_filename(name, idx))
-        .collect();
-    let mut reserved: HashSet<_> = preferred.iter().map(|s| s.to_ascii_lowercase()).collect();
-    let mut used_names = HashSet::new();
-    for (idx, ((track_name, wav), mut safe)) in bounce.stems.iter().zip(preferred).enumerate() {
-        let key = safe.to_ascii_lowercase();
-        if !used_names.insert(key.clone()) {
-            let mut suffix = idx;
-            while !reserved.insert(format!("{key}-{suffix}")) {
-                suffix += 1;
-            }
-            safe = format!("{safe}-{suffix}");
-        }
-        let stem_path = dir.join(format!("stem-{safe}.wav"));
+    let names = stem_names(bounce.stems.iter().map(|(name, _)| name.as_str()));
+    for ((_, wav), (track_name, leaf)) in bounce.stems.iter().zip(names) {
+        let stem_path = dir.join(leaf);
         write_bytes_atomic_safe(&stem_path, wav, "stem WAV")?;
-        stem_paths.push((track_name.clone(), stem_path));
+        stem_paths.push((track_name, stem_path));
     }
 
     let daw_path = match song {
@@ -4004,6 +3986,35 @@ fn collect_linux_so_plugins(
     }
 }
 
+/// The sanitized leaves are ASCII. Reserve portable, case-insensitive keys
+/// for all literal leaves first, including those resembling a generated suffix.
+pub(crate) fn stem_names<'a>(names: impl Iterator<Item = &'a str>) -> Vec<(String, PathBuf)> {
+    let stems: Vec<_> = names
+        .enumerate()
+        .map(|(i, name)| (name, sanitize_stem_filename(name, i)))
+        .collect();
+    let mut reserved: HashSet<_> = stems
+        .iter()
+        .map(|(_, name)| name.to_ascii_lowercase())
+        .collect();
+    let mut seen = HashSet::new();
+    stems
+        .into_iter()
+        .enumerate()
+        .map(|(i, (track, mut name))| {
+            let key = name.to_ascii_lowercase();
+            if !seen.insert(key.clone()) {
+                let mut suffix = i;
+                while !reserved.insert(format!("{key}-{suffix}")) {
+                    suffix += 1;
+                }
+                name = format!("{name}-{suffix}");
+            }
+            (track.to_owned(), PathBuf::from(format!("stem-{name}.wav")))
+        })
+        .collect()
+}
+
 fn sanitize_stem_filename(name: &str, idx: usize) -> String {
     let cleaned: String = name
         .chars()
@@ -4260,6 +4271,7 @@ impl DesktopStudioApp {
     /// into `dir` on the background pool. Returns the job id.
     pub fn start_daw_export(&mut self, dir: &Path) -> Result<u64, String> {
         self.require_audio_for_daw()?;
+        self.check_daw_export_sources(dir)?;
         let ws = self
             .daw_ws
             .as_deref_mut()
@@ -4505,6 +4517,7 @@ impl DesktopStudioApp {
             ["daw_import", _, ..] => self.import_daw_wav(Path::new(rest)),
             ["daw_export", _, ..] => {
                 self.require_audio_for_daw()?;
+                self.check_daw_export_sources(Path::new(rest))?;
                 let ws = self
                     .daw_ws
                     .as_deref_mut()
@@ -4562,6 +4575,7 @@ impl DesktopStudioApp {
                 Ok(self.mode_status.clone())
             }
             ["daw_save", path] => {
+                self.export_sources().check_outputs([Path::new(path)])?;
                 let ws = self
                     .daw_ws
                     .as_deref_mut()
