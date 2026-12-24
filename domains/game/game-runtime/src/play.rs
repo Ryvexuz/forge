@@ -52,6 +52,28 @@ const PLAYER_MASS_KG: f32 = 75.0;
 /// Cylinder half-height of the runner's capsule: `PLAYER_HEIGHT` tall with `PLAYER_RADIUS` caps.
 const PLAYER_CAPSULE_HALF_HEIGHT: f32 = PLAYER_HEIGHT * 0.5 - PLAYER_RADIUS;
 
+const CAM_TARGET_HEIGHT: f32 = 1.55;
+const CAM_TORSO_HEIGHT: f32 = 1.02;
+const CAM_DEFAULT_DIST: f32 = 9.2;
+const CAM_BASE_HEIGHT_OFFSET: f32 = 1.8;
+const CAM_MIN_FRAC: f32 = 0.26;
+const CAM_EYE_CLEARANCE: f32 = 1.20;
+const CAM_RAY_CLEARANCE: f32 = 0.30;
+const CAM_EYE_FOOTPRINT_RADIUS: f32 = 0.45;
+const CAM_RAY_SAMPLES: usize = 32;
+const CAM_MARCH_STEPS: usize = 16;
+const CAM_BINARY_ITERS: usize = 6;
+const CAM_FOLLOW_HORIZ_RATE: f32 = 12.0;
+const CAM_FOLLOW_VERT_GROUND_RATE: f32 = 10.0;
+const CAM_FOLLOW_VERT_AIR_RATE: f32 = 8.5;
+const CAM_PULL_IN_RATE: f32 = 12.0;
+const CAM_FAST_PULL_IN_RATE: f32 = 28.0;
+const CAM_RECOVER_DIST_RATE: f32 = 4.5;
+const CAM_RECOVER_LIFT_RATE: f32 = 4.0;
+const CAM_MAX_PITCH_RATIO: f32 = 2.6;
+const CAM_MAX_PIVOT_LAG_XZ: f32 = 2.5;
+const CAM_MAX_PIVOT_LAG_Y: f32 = 3.0;
+
 /// Session options for [`PlayableGame`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PlayConfig {
@@ -325,6 +347,9 @@ pub struct PlayableGame {
     habit: bool,
     hot_reload_toast_timer: f32,
     sim_tick: u64,
+    cam_pivot: [f32; 3],
+    cam_arm_frac: f32,
+    cam_lift_y: f32,
     depth_buf: Vec<f32>,
     config: PlayConfig,
     physics: Box<dyn PhysicsWorld>,
@@ -556,6 +581,9 @@ impl PlayableGame {
             contact_shadows: true,
             hot_reload_toast_timer: 0.0,
             sim_tick: 0,
+            cam_pivot: [0.0; 3],
+            cam_arm_frac: 1.0,
+            cam_lift_y: 0.0,
             depth_buf: vec![0.0; GAME_WIDTH * GAME_HEIGHT],
             config,
             // Placeholder until `reset` builds the world for the level terrain.
@@ -864,8 +892,7 @@ impl PlayableGame {
         self.world.sync_live_assets(&mut self.live_doc);
         let (sy_cam, cy_cam) = self.cam_yaw.sin_cos();
         self.audio.set_listener(self.player_pos, [cy_cam, 0.0, sy_cam]);
-        let (eye, _) = self.desired_camera();
-        self.cam_eye = eye;
+        self.reset_camera();
         let view = self.camera_view(GAME_WIDTH, GAME_HEIGHT);
         self.last_cut = self.dag.select_cut(&view, &self.cut_config);
     }
@@ -1198,16 +1225,8 @@ impl PlayableGame {
         // Step active VFX particle bursts
         self.step_vfx_bursts(dt);
 
-        // Smooth chase camera eye
-        let (desired_eye, _) = self.desired_camera();
-        let cam_blend = (10.0 * dt).min(1.0);
-        for k in 0..3 {
-            self.cam_eye[k] += (desired_eye[k] - self.cam_eye[k]) * cam_blend;
-        }
-        let cam_ground = self.terrain_height_at(self.cam_eye[0], self.cam_eye[2]) + 1.2;
-        if self.cam_eye[1] < cam_ground {
-            self.cam_eye[1] = cam_ground;
-        }
+        // Smooth chase camera with terrain occlusion avoidance and recovery
+        self.step_camera(dt);
     }
 
     fn spawn_vfx_burst(&mut self, origin: [f32; 3], color: [f32; 3], count: usize, speed: f32) {
@@ -1331,29 +1350,219 @@ impl PlayableGame {
         }
     }
 
-    fn desired_camera(&self) -> ([f32; 3], [f32; 3]) {
-        let target = [
+    fn camera_target(&self) -> [f32; 3] {
+        [
             self.player_pos[0],
-            self.player_pos[1] + 1.55,
+            self.player_pos[1] + CAM_TARGET_HEIGHT,
             self.player_pos[2],
-        ];
-        let cam_dist = 9.2_f32;
+        ]
+    }
+
+    fn desired_camera_from(&self, pivot: [f32; 3]) -> [f32; 3] {
         let (sy, cy) = self.cam_yaw.sin_cos();
         let (sp, cp) = self.cam_pitch.sin_cos();
-        let eye = [
-            target[0] - sy * cp * cam_dist,
-            target[1] + sp * cam_dist + 1.8,
-            target[2] + cy * cp * cam_dist,
-        ];
-        (eye, target)
+        [
+            pivot[0] - sy * cp * CAM_DEFAULT_DIST,
+            pivot[1] + sp * CAM_DEFAULT_DIST + CAM_BASE_HEIGHT_OFFSET,
+            pivot[2] + cy * cp * CAM_DEFAULT_DIST,
+        ]
+    }
+
+    fn reset_camera(&mut self) {
+        let target = self.camera_target();
+        self.cam_pivot = target;
+        let desired_eye = self.desired_camera_from(target);
+        let (safe_frac, safe_lift) =
+            self.resolve_camera_boom(self.player_pos, target, desired_eye);
+        self.cam_arm_frac = safe_frac;
+        self.cam_lift_y = safe_lift;
+        let mut eye = point_on_camera_boom(target, desired_eye, safe_frac, safe_lift);
+        let min_eye_y = self.terrain_height_at(eye[0], eye[2]) + CAM_EYE_CLEARANCE;
+        if eye[1] < min_eye_y {
+            eye[1] = min_eye_y;
+        }
+        self.cam_eye = eye;
+    }
+
+    fn terrain_footprint_height(&self, x: f32, z: f32, radius: f32) -> f32 {
+        self.terrain_height_at(x, z)
+            .max(self.terrain_height_at(x + radius, z))
+            .max(self.terrain_height_at(x - radius, z))
+            .max(self.terrain_height_at(x, z + radius))
+            .max(self.terrain_height_at(x, z - radius))
+    }
+
+    /// Computes the minimum vertical lift at `eye` needed so both the camera eye
+    /// (with near-plane terrain footprint) and the torso-to-eye sightline clear
+    /// terrain heightfield occlusion. Returns `0.0` when completely unobstructed.
+    fn camera_occlusion_lift_needed(&self, player_pos: [f32; 3], eye: [f32; 3]) -> f32 {
+        let torso_y = player_pos[1] + CAM_TORSO_HEIGHT;
+        let eye_ground =
+            self.terrain_footprint_height(eye[0], eye[2], CAM_EYE_FOOTPRINT_RADIUS);
+        let mut lift_needed = ((eye_ground + CAM_EYE_CLEARANCE) - eye[1]).max(0.0);
+
+        let dx = eye[0] - player_pos[0];
+        let dz = eye[2] - player_pos[2];
+        let horiz_dist = dx.hypot(dz);
+
+        for k in 1..CAM_RAY_SAMPLES {
+            let u = k as f32 / CAM_RAY_SAMPLES as f32;
+            if u * horiz_dist < 0.45 {
+                continue;
+            }
+            let sx = player_pos[0] + dx * u;
+            let sz = player_pos[2] + dz * u;
+            let g = self.terrain_height_at(sx, sz);
+            let ray_y = torso_y + (eye[1] - torso_y) * u;
+            let req_clear =
+                CAM_RAY_CLEARANCE + (CAM_EYE_CLEARANCE - CAM_RAY_CLEARANCE) * (u * u);
+            let deficit = (g + req_clear) - ray_y;
+            if deficit > 0.0 {
+                lift_needed = lift_needed.max(deficit / u);
+            }
+        }
+        lift_needed
+    }
+
+    /// Finds the farthest unobstructed boom fraction `frac in [CAM_MIN_FRAC, 1.0]`
+    /// along `target -> desired_eye`, falling back to bounded vertical lift at
+    /// `CAM_MIN_FRAC` when steep terrain rises closely behind the player.
+    fn resolve_camera_boom(
+        &self,
+        player_pos: [f32; 3],
+        target: [f32; 3],
+        desired_eye: [f32; 3],
+    ) -> (f32, f32) {
+        if self.camera_occlusion_lift_needed(player_pos, desired_eye) <= 0.0 {
+            return (1.0, 0.0);
+        }
+
+        let eye_min = point_on_camera_boom(target, desired_eye, CAM_MIN_FRAC, 0.0);
+        let lift_min = self.camera_occlusion_lift_needed(player_pos, eye_min);
+        if lift_min > 0.0 {
+            return (
+                CAM_MIN_FRAC,
+                clamp_camera_lift(target, eye_min, lift_min),
+            );
+        }
+
+        let mut lo = CAM_MIN_FRAC;
+        let mut hi = 1.0_f32;
+        for step in 1..=CAM_MARCH_STEPS {
+            let t = CAM_MIN_FRAC
+                + (1.0 - CAM_MIN_FRAC) * (step as f32 / CAM_MARCH_STEPS as f32);
+            let candidate = point_on_camera_boom(target, desired_eye, t, 0.0);
+            if self.camera_occlusion_lift_needed(player_pos, candidate) > 0.0 {
+                hi = t;
+                break;
+            }
+            lo = t;
+        }
+        for _ in 0..CAM_BINARY_ITERS {
+            let mid = 0.5 * (lo + hi);
+            let candidate = point_on_camera_boom(target, desired_eye, mid, 0.0);
+            if self.camera_occlusion_lift_needed(player_pos, candidate) > 0.0 {
+                hi = mid;
+            } else {
+                lo = mid;
+            }
+        }
+        (lo, 0.0)
+    }
+
+    fn step_camera(&mut self, dt: f32) {
+        let safe_dt = if dt.is_finite() && dt > 0.0 { dt } else { 0.0 };
+        let target = self.camera_target();
+
+        // Smooth chase pivot with softer airborne vertical follow and bounded lag.
+        let horiz_blend = 1.0 - (-CAM_FOLLOW_HORIZ_RATE * safe_dt).exp();
+        let vert_rate = if self.grounded || target[1] < self.cam_pivot[1] - 1.2 {
+            CAM_FOLLOW_VERT_GROUND_RATE
+        } else {
+            CAM_FOLLOW_VERT_AIR_RATE
+        };
+        let vert_blend = 1.0 - (-vert_rate * safe_dt).exp();
+
+        self.cam_pivot[0] += (target[0] - self.cam_pivot[0]) * horiz_blend;
+        self.cam_pivot[1] += (target[1] - self.cam_pivot[1]) * vert_blend;
+        self.cam_pivot[2] += (target[2] - self.cam_pivot[2]) * horiz_blend;
+
+        let lag_x = self.cam_pivot[0] - target[0];
+        let lag_z = self.cam_pivot[2] - target[2];
+        let lag_xz = lag_x.hypot(lag_z);
+        if lag_xz > CAM_MAX_PIVOT_LAG_XZ {
+            let s = CAM_MAX_PIVOT_LAG_XZ / lag_xz;
+            self.cam_pivot[0] = target[0] + lag_x * s;
+            self.cam_pivot[2] = target[2] + lag_z * s;
+        }
+        let lag_y =
+            (self.cam_pivot[1] - target[1]).clamp(-CAM_MAX_PIVOT_LAG_Y, CAM_MAX_PIVOT_LAG_Y);
+        self.cam_pivot[1] = target[1] + lag_y;
+
+        let raw_eye = self.desired_camera_from(self.cam_pivot);
+        let (safe_frac, safe_lift) = self.resolve_camera_boom(self.player_pos, target, raw_eye);
+
+        // Asymmetric spring-arm smoothing: pull in quickly on occlusion, recover smoothly when clear.
+        if safe_frac < self.cam_arm_frac {
+            let probe_eye =
+                point_on_camera_boom(target, raw_eye, self.cam_arm_frac, self.cam_lift_y);
+            let probe_need = self.camera_occlusion_lift_needed(self.player_pos, probe_eye);
+            let rate = if probe_need > 2.0 {
+                CAM_FAST_PULL_IN_RATE
+            } else {
+                CAM_PULL_IN_RATE
+            };
+            let blend = 1.0 - (-rate * safe_dt).exp();
+            self.cam_arm_frac += (safe_frac - self.cam_arm_frac) * blend;
+            if self.cam_arm_frac - safe_frac < 1e-4 {
+                self.cam_arm_frac = safe_frac;
+            }
+        } else {
+            let blend = 1.0 - (-CAM_RECOVER_DIST_RATE * safe_dt).exp();
+            self.cam_arm_frac += (safe_frac - self.cam_arm_frac) * blend;
+            if safe_frac - self.cam_arm_frac < 1e-4 {
+                self.cam_arm_frac = safe_frac;
+            }
+        }
+
+        let mut base_eye = point_on_camera_boom(target, raw_eye, self.cam_arm_frac, 0.0);
+        let raw_need_lift = self.camera_occlusion_lift_needed(self.player_pos, base_eye);
+        let mut cur_need_lift = clamp_camera_lift(target, base_eye, raw_need_lift);
+        if raw_need_lift > cur_need_lift + 1e-3 && self.cam_arm_frac > safe_frac {
+            // Even max elevation cannot clear the obstacle at the lagging distance;
+            // shorten straight to the resolved fraction so the player stays visible.
+            self.cam_arm_frac = safe_frac;
+            base_eye = point_on_camera_boom(target, raw_eye, self.cam_arm_frac, 0.0);
+            let tight_need_lift = self.camera_occlusion_lift_needed(self.player_pos, base_eye);
+            cur_need_lift = clamp_camera_lift(target, base_eye, tight_need_lift);
+        }
+
+        let target_lift = safe_lift.max(cur_need_lift);
+        if target_lift > self.cam_lift_y {
+            self.cam_lift_y = target_lift;
+        } else {
+            let blend = 1.0 - (-CAM_RECOVER_LIFT_RATE * safe_dt).exp();
+            self.cam_lift_y += (target_lift - self.cam_lift_y) * blend;
+            if self.cam_lift_y - target_lift < 1e-4 {
+                self.cam_lift_y = target_lift;
+            }
+        }
+
+        self.cam_lift_y = clamp_camera_lift(target, base_eye, self.cam_lift_y);
+        if cur_need_lift > self.cam_lift_y {
+            self.cam_lift_y = cur_need_lift;
+        }
+
+        let mut eye = [base_eye[0], base_eye[1] + self.cam_lift_y, base_eye[2]];
+        let min_eye_y = self.terrain_height_at(eye[0], eye[2]) + CAM_EYE_CLEARANCE;
+        if eye[1] < min_eye_y {
+            eye[1] = min_eye_y;
+        }
+        self.cam_eye = eye;
     }
 
     pub fn camera_view(&self, w: usize, h: usize) -> CameraView {
-        let target = [
-            self.player_pos[0],
-            self.player_pos[1] + 1.55,
-            self.player_pos[2],
-        ];
+        let target = self.camera_target();
         let forward = norm3(
             [
                 target[0] - self.cam_eye[0],
@@ -2266,6 +2475,31 @@ fn lerp_angle(from: f32, to: f32, t: f32) -> f32 {
         diff += std::f32::consts::TAU;
     }
     from + diff * t
+}
+
+#[inline]
+fn point_on_camera_boom(
+    target: [f32; 3],
+    desired_eye: [f32; 3],
+    frac: f32,
+    lift_y: f32,
+) -> [f32; 3] {
+    if frac >= 1.0 && lift_y <= 0.0 {
+        return desired_eye;
+    }
+    [
+        target[0] + (desired_eye[0] - target[0]) * frac,
+        target[1] + (desired_eye[1] - target[1]) * frac + lift_y,
+        target[2] + (desired_eye[2] - target[2]) * frac,
+    ]
+}
+
+#[inline]
+fn clamp_camera_lift(target: [f32; 3], eye_base: [f32; 3], lift_y: f32) -> f32 {
+    let horiz = (eye_base[0] - target[0]).hypot(eye_base[2] - target[2]);
+    let max_y = target[1] + (horiz * CAM_MAX_PITCH_RATIO).max(CAM_BASE_HEIGHT_OFFSET);
+    let max_lift = (max_y - eye_base[1]).max(0.0);
+    lift_y.clamp(0.0, max_lift)
 }
 
 #[inline]
