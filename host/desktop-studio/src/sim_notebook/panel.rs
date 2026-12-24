@@ -3,6 +3,7 @@ use crate::{
     modes_ui::{UiRect, draw_button},
     viewport::{StudioFramebuffer, rgb},
 };
+use matrix_lang::{Dialect, Figure, NotebookDocument, is_command};
 
 pub(crate) const REOPEN: UiRect = UiRect::new(144, 196, 82, 20);
 const BUTTONS: [(UiRect, &str, A); 7] = [
@@ -47,6 +48,92 @@ pub(crate) fn hit(x: i32, y: i32) -> Option<A> {
         }
     }
     None
+}
+
+fn present_figure(fb: &mut StudioFramebuffer, y: i32, figure: &Figure) {
+    let short = |label: &str, axis: &str| {
+        let text = if label.is_empty() { axis } else { label };
+        text.chars().take(17).collect::<String>()
+    };
+    let peak = (0..figure.y.len())
+        .max_by(|&a, &b| figure.y[a].total_cmp(&figure.y[b]))
+        .expect("a figure has samples");
+    let label = format!(
+        "{} vs {}   {} samples   max {:.3e} at {}",
+        short(&figure.y_label, "y"),
+        short(&figure.x_label, "x"),
+        figure.y.len(),
+        figure.y[peak],
+        figure.x[peak]
+    );
+    fb.draw_text(824, y - 29, 1, &label, MINT);
+}
+
+/// The label of a cell's value, and its first elements when nothing is plotted.
+fn present_value(
+    fb: &mut StudioFramebuffer,
+    y: i32,
+    doc: &NotebookDocument,
+    name: Option<&str>,
+    plotted: bool,
+) {
+    let Some(name) = name else {
+        fb.draw_text(824, y - 29, 1, "No value assigned", QUIET);
+        return;
+    };
+    let shown = name.chars().take(17).collect::<String>();
+    let (label, rows) = if let Some(value) = doc.value(name) {
+        let peak = value
+            .data
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.abs().total_cmp(&b.1.abs()))
+            .expect("nonempty matrix");
+        (
+            format!(
+                "{shown}   {} x {}    peak [{}]  {:.6e}",
+                value.rows, value.cols, peak.0, peak.1
+            ),
+            value
+                .data
+                .iter()
+                .take(7)
+                .map(|x| format!("{x:.10e}"))
+                .collect::<Vec<_>>(),
+        )
+    } else {
+        let value = doc.complex_value(name).expect("evaluated binding");
+        (
+            format!("{shown}   {} x {}    complex", value.re.rows, value.re.cols),
+            value
+                .re
+                .data
+                .iter()
+                .zip(&value.im.data)
+                .take(7)
+                .map(|(re, im)| format!("{re:.6e} {im:+.6e}i"))
+                .collect(),
+        )
+    };
+    fb.draw_text(824, y - 29, 1, &label, MINT);
+    if plotted {
+        return;
+    }
+    let order = if doc.value(name).is_some() {
+        "ROW-MAJOR VALUES"
+    } else {
+        "ROW-MAJOR COMPLEX VALUES"
+    };
+    fb.draw_text(824, y + 4, 1, order, QUIET);
+    for (j, x) in rows.iter().enumerate() {
+        fb.draw_text(
+            824,
+            y + 29 + j as i32 * 19,
+            1,
+            &format!("[{j}]     {x}"),
+            INK,
+        );
+    }
 }
 
 impl Editor {
@@ -128,32 +215,21 @@ impl Editor {
                 );
                 continue;
             };
-            let name = cell
-                .plot
-                .as_deref()
-                .or_else(|| {
-                    statements(lines)
-                        .last()?
-                        .split_once('=')
-                        .map(|v| v.0.trim())
-                })
-                .expect("evaluated assignment");
-            let value = doc.value(name).expect("evaluated binding");
-            let peak = value
-                .data
-                .iter()
-                .enumerate()
-                .max_by(|a, b| a.1.abs().total_cmp(&b.1.abs()))
-                .expect("nonempty matrix");
-            let label = format!(
-                "{}   {} x {}    peak [{}]  {:.6e}",
-                name.chars().take(17).collect::<String>(),
-                value.rows,
-                value.cols,
-                peak.0,
-                peak.1
-            );
-            fb.draw_text(824, y - 29, 1, &label, MINT);
+            if let Some(figure) = doc.figure(&cell.name) {
+                present_figure(fb, y, figure);
+            } else {
+                // Commands assign nothing, so take the last statement that does.
+                let name = cell.plot.clone().or_else(|| {
+                    statements(doc.dialect(), lines)
+                        .ok()?
+                        .iter()
+                        .rev()
+                        .filter(|s| !(doc.dialect() == Dialect::V2 && is_command(s)))
+                        .find_map(|s| s.split_once('=').map(|v| v.0.trim().to_owned()))
+                });
+                let plotted = doc.plot(&cell.name).is_some();
+                present_value(fb, y, doc, name.as_deref(), plotted);
+            }
             if let Some(plot) = doc.plot(&cell.name) {
                 let stride = fb.width();
                 for (row, pixels) in plot.rgba.as_chunks::<{ 400 * 4 }>().0.iter().enumerate() {
@@ -164,17 +240,6 @@ impl Editor {
                     {
                         *dst = rgb(pixel[0], pixel[1], pixel[2]);
                     }
-                }
-            } else {
-                fb.draw_text(824, y + 4, 1, "ROW-MAJOR VALUES", QUIET);
-                for (j, x) in value.data.iter().take(7).enumerate() {
-                    fb.draw_text(
-                        824,
-                        y + 29 + j as i32 * 19,
-                        1,
-                        &format!("[{j}]     {x:.10e}"),
-                        INK,
-                    );
                 }
             }
         }

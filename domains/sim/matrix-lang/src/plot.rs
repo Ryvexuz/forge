@@ -1,0 +1,327 @@
+//! Labelled x/y figures for `plot(x, y)`, drawn as SVG paths that
+//! `vector2d` can rasterize.
+use std::fmt::Write as _;
+
+pub(crate) const WIDTH: usize = 400;
+pub(crate) const HEIGHT: usize = 180;
+/// Longest axis label: what fits along the y axis.
+pub(crate) const MAX_LABEL: usize = 23;
+const TOP: f64 = 8.0;
+const RIGHT: f64 = 386.0;
+const BOTTOM: f64 = 154.0;
+
+/// One `plot(x, y)` with the labels its cell gave it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Figure {
+    pub x: Vec<f64>,
+    pub y: Vec<f64>,
+    pub x_label: String,
+    pub y_label: String,
+}
+
+/// One axis: limits widened to round numbers and the ticks between them.
+struct Axis {
+    low: f64,
+    high: f64,
+    ticks: Vec<(f64, String)>,
+}
+
+impl Axis {
+    fn new(values: &[f64], intervals: f64) -> Result<Self, String> {
+        let mut low = values.iter().copied().fold(f64::INFINITY, f64::min);
+        let mut high = values.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        if low == high {
+            let pad = (low.abs() * 1e-3).max(1.0);
+            (low, high) = (low - pad, high + pad);
+        }
+        let raw = (high - low) / intervals;
+        let magnitude = 10f64.powf(raw.log10().floor());
+        let step = magnitude
+            * [1.0, 2.0, 5.0]
+                .into_iter()
+                .find(|m| raw / magnitude <= *m)
+                .unwrap_or(10.0);
+        // The tolerance keeps a limit that is already a tick from moving out.
+        let first = (low / step + 1e-9).floor();
+        let last = (high / step - 1e-9).ceil();
+        let count = last - first;
+        if !step.is_normal() || !(1.0..=32.0).contains(&count) {
+            return Err("plot range is too large or too small to label".into());
+        }
+        let largest = low.abs().max(high.abs());
+        let scientific = largest >= 1e5 || step < 1e-4;
+        // Enough digits that neighbouring ticks read differently.
+        let digits = (largest.log10().floor() - step.log10().floor()).clamp(0.0, 15.0) as usize;
+        let decimals = (-step.log10().floor()).max(0.0) as usize;
+        let ticks = (0..=count as u32)
+            .map(|k| {
+                let value = (first + f64::from(k)) * step;
+                // `-0.0` would print as "-0".
+                let value = if value == 0.0 { 0.0 } else { value };
+                let label = if value == 0.0 {
+                    "0".to_owned()
+                } else if scientific {
+                    let text = format!("{value:.digits$e}");
+                    let (mantissa, exponent) = text.split_once('e').unwrap_or((&text, "0"));
+                    let mantissa = if mantissa.contains('.') {
+                        mantissa.trim_end_matches('0').trim_end_matches('.')
+                    } else {
+                        mantissa
+                    };
+                    format!("{mantissa}e{exponent}")
+                } else {
+                    format!("{value:.decimals$}")
+                };
+                (value, label)
+            })
+            .collect();
+        Ok(Self {
+            low: first * step,
+            high: last * step,
+            ticks,
+        })
+    }
+
+    /// Position of `value` as a fraction of the axis.
+    fn at(&self, value: f64) -> f64 {
+        (value - self.low) / (self.high - self.low)
+    }
+}
+
+impl Figure {
+    fn axes(&self) -> Result<(Axis, Axis, f64), String> {
+        let widest = |axis: &Axis| axis.ticks.iter().map(|t| t.1.len()).max().unwrap_or(1);
+        let mut x = Axis::new(&self.x, 10.0)?;
+        // Long labels need the room of half as many ticks.
+        if widest(&x) > 4 {
+            x = Axis::new(&self.x, 5.0)?;
+        }
+        let y = Axis::new(&self.y, 4.0)?;
+        let left = 22.0 + 6.0 * widest(&y) as f64;
+        Ok((x, y, left))
+    }
+
+    /// The sample whose x value is nearest to pixel column `column` of the
+    /// rendered figure.
+    #[must_use]
+    pub fn nearest_sample(&self, column: usize) -> usize {
+        let Ok((x, _, left)) = self.axes() else {
+            return 0;
+        };
+        let fraction = ((column as f64 - left) / (RIGHT - left)).clamp(0.0, 1.0);
+        let target = x.low + fraction * (x.high - x.low);
+        self.x
+            .iter()
+            .enumerate()
+            .min_by(|a, b| (a.1 - target).abs().total_cmp(&(b.1 - target).abs()))
+            .map_or(0, |(i, _)| i)
+    }
+
+    /// The figure as a 400 x 180 SVG.
+    pub(crate) fn to_svg(&self) -> Result<String, String> {
+        let (x, y, left) = self.axes()?;
+        let px = |v: f64| left + x.at(v) * (RIGHT - left);
+        let py = |v: f64| BOTTOM - y.at(v) * (BOTTOM - TOP);
+        let mut svg = format!(
+            "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{WIDTH}\" height=\"{HEIGHT}\" viewBox=\"0 0 {WIDTH} {HEIGHT}\">\n  <rect width=\"100%\" height=\"100%\" fill=\"#111822\"/>\n"
+        );
+        let mut grid = String::new();
+        let mut x_ticks = String::new();
+        let mut y_ticks = String::new();
+        for (value, label) in &x.ticks {
+            let at = px(*value).round();
+            let _ = write!(grid, "M{at} {TOP}V{BOTTOM}");
+            let width = text_width(label);
+            let start = (at - width / 2.0).round().min(WIDTH as f64 - width);
+            text(&mut x_ticks, label, start, BOTTOM + 4.0, false);
+        }
+        for (value, label) in &y.ticks {
+            let at = py(*value).round();
+            let _ = write!(grid, "M{left} {at}H{RIGHT}");
+            let start = left - 4.0 - text_width(label);
+            text(&mut y_ticks, label, start, at - 3.0, false);
+        }
+        let _ = writeln!(
+            svg,
+            "  <path id=\"grid\" fill=\"none\" stroke=\"#27364d\" stroke-width=\"1\" d=\"{grid}\"/>"
+        );
+        let _ = writeln!(
+            svg,
+            "  <rect x=\"{left}\" y=\"{TOP}\" width=\"{}\" height=\"{}\" fill=\"none\" stroke=\"#64748b\" stroke-width=\"1\"/>",
+            RIGHT - left,
+            BOTTOM - TOP
+        );
+        let points = self
+            .x
+            .iter()
+            .zip(&self.y)
+            .map(|(&a, &b)| format!("{:.2},{:.2}", px(a), py(b)))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let _ = writeln!(
+            svg,
+            "  <polyline id=\"data\" fill=\"none\" stroke=\"#38bdf8\" stroke-width=\"1\" points=\"{points}\"/>"
+        );
+        let mut x_label = String::new();
+        let start = ((left + RIGHT - text_width(&self.x_label)) / 2.0).round();
+        text(
+            &mut x_label,
+            &self.x_label,
+            start,
+            HEIGHT as f64 - 10.0,
+            false,
+        );
+        let mut y_label = String::new();
+        let start = ((TOP + BOTTOM + text_width(&self.y_label)) / 2.0).round();
+        text(&mut y_label, &self.y_label, 4.0, start, true);
+        for (id, path) in [
+            ("xticks", x_ticks),
+            ("yticks", y_ticks),
+            ("xlabel", x_label),
+            ("ylabel", y_label),
+        ] {
+            if !path.is_empty() {
+                let _ = writeln!(svg, "  <path id=\"{id}\" fill=\"#cbd5e1\" d=\"{path}\"/>");
+            }
+        }
+        svg.push_str("</svg>\n");
+        Ok(svg)
+    }
+}
+
+fn text_width(text: &str) -> f64 {
+    (6 * text.len()).saturating_sub(1) as f64
+}
+
+/// Append the lit pixels of printable ASCII `text` as path rectangles. `x, y`
+/// is the top left of the first glyph; `upward` turns the line a quarter turn
+/// counterclockwise around that point.
+fn text(path: &mut String, text: &str, x: f64, y: f64, upward: bool) {
+    for (index, byte) in text.bytes().enumerate() {
+        let Some(glyph) = GLYPHS.get(usize::from(byte.wrapping_sub(b' '))) else {
+            continue;
+        };
+        for (row, bits) in glyph.iter().enumerate() {
+            let mut column = 0;
+            while column < 5 {
+                let lit = |c: usize| c < 5 && bits & (0x10 >> c) != 0;
+                if !lit(column) {
+                    column += 1;
+                    continue;
+                }
+                let first = column;
+                while lit(column) {
+                    column += 1;
+                }
+                let along = (6 * index + first) as f64;
+                let run = (column - first) as f64;
+                let row = row as f64;
+                let _ = if upward {
+                    write!(path, "M{} {}h1v{run}h-1z", x + row, y - along - run)
+                } else {
+                    write!(path, "M{} {}h{run}v1h-{run}z", x + along, y + row)
+                };
+            }
+        }
+    }
+}
+
+/// The 5 x 7 alphabet of the Studio interface font, printable ASCII from space.
+/// Each row holds five pixels, the leftmost in bit 4.
+const GLYPHS: [[u8; 7]; 95] = [
+    [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
+    [0x04, 0x04, 0x04, 0x04, 0x04, 0x00, 0x04],
+    [0x0a, 0x0a, 0x0a, 0x00, 0x00, 0x00, 0x00],
+    [0x0a, 0x0a, 0x1f, 0x0a, 0x1f, 0x0a, 0x0a],
+    [0x04, 0x0f, 0x14, 0x0e, 0x05, 0x1e, 0x04],
+    [0x19, 0x19, 0x02, 0x04, 0x08, 0x13, 0x13],
+    [0x0c, 0x12, 0x14, 0x08, 0x15, 0x12, 0x0d],
+    [0x04, 0x04, 0x08, 0x00, 0x00, 0x00, 0x00],
+    [0x02, 0x04, 0x08, 0x08, 0x08, 0x04, 0x02],
+    [0x08, 0x04, 0x02, 0x02, 0x02, 0x04, 0x08],
+    [0x00, 0x15, 0x0e, 0x1f, 0x0e, 0x15, 0x00],
+    [0x00, 0x04, 0x04, 0x1f, 0x04, 0x04, 0x00],
+    [0x00, 0x00, 0x00, 0x00, 0x00, 0x04, 0x08],
+    [0x00, 0x00, 0x00, 0x1f, 0x00, 0x00, 0x00],
+    [0x00, 0x00, 0x00, 0x00, 0x00, 0x0c, 0x0c],
+    [0x01, 0x02, 0x02, 0x04, 0x08, 0x08, 0x10],
+    [0x0e, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0e],
+    [0x04, 0x0c, 0x04, 0x04, 0x04, 0x04, 0x0e],
+    [0x0e, 0x11, 0x01, 0x02, 0x04, 0x08, 0x1f],
+    [0x1e, 0x01, 0x01, 0x0e, 0x01, 0x01, 0x1e],
+    [0x02, 0x06, 0x0a, 0x12, 0x1f, 0x02, 0x02],
+    [0x1f, 0x10, 0x10, 0x1e, 0x01, 0x01, 0x1e],
+    [0x0e, 0x10, 0x10, 0x1e, 0x11, 0x11, 0x0e],
+    [0x1f, 0x01, 0x02, 0x04, 0x08, 0x08, 0x08],
+    [0x0e, 0x11, 0x11, 0x0e, 0x11, 0x11, 0x0e],
+    [0x0e, 0x11, 0x11, 0x0f, 0x01, 0x01, 0x0e],
+    [0x00, 0x04, 0x00, 0x00, 0x04, 0x00, 0x00],
+    [0x00, 0x04, 0x00, 0x00, 0x04, 0x04, 0x08],
+    [0x01, 0x02, 0x04, 0x08, 0x04, 0x02, 0x01],
+    [0x00, 0x00, 0x1f, 0x00, 0x1f, 0x00, 0x00],
+    [0x10, 0x08, 0x04, 0x02, 0x04, 0x08, 0x10],
+    [0x0e, 0x11, 0x01, 0x02, 0x04, 0x00, 0x04],
+    [0x0e, 0x11, 0x17, 0x15, 0x17, 0x10, 0x0e],
+    [0x0e, 0x11, 0x11, 0x1f, 0x11, 0x11, 0x11],
+    [0x1e, 0x11, 0x11, 0x1e, 0x11, 0x11, 0x1e],
+    [0x0e, 0x11, 0x10, 0x10, 0x10, 0x11, 0x0e],
+    [0x1e, 0x11, 0x11, 0x11, 0x11, 0x11, 0x1e],
+    [0x1f, 0x10, 0x10, 0x1e, 0x10, 0x10, 0x1f],
+    [0x1f, 0x10, 0x10, 0x1e, 0x10, 0x10, 0x10],
+    [0x0e, 0x11, 0x10, 0x17, 0x11, 0x11, 0x0f],
+    [0x11, 0x11, 0x11, 0x1f, 0x11, 0x11, 0x11],
+    [0x0e, 0x04, 0x04, 0x04, 0x04, 0x04, 0x0e],
+    [0x07, 0x02, 0x02, 0x02, 0x12, 0x12, 0x0c],
+    [0x11, 0x12, 0x14, 0x18, 0x14, 0x12, 0x11],
+    [0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x1f],
+    [0x11, 0x1b, 0x15, 0x15, 0x11, 0x11, 0x11],
+    [0x11, 0x19, 0x15, 0x13, 0x11, 0x11, 0x11],
+    [0x0e, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0e],
+    [0x1e, 0x11, 0x11, 0x1e, 0x10, 0x10, 0x10],
+    [0x0e, 0x11, 0x11, 0x11, 0x15, 0x12, 0x0d],
+    [0x1e, 0x11, 0x11, 0x1e, 0x14, 0x12, 0x11],
+    [0x0f, 0x10, 0x10, 0x0e, 0x01, 0x01, 0x1e],
+    [0x1f, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04],
+    [0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0e],
+    [0x11, 0x11, 0x11, 0x11, 0x11, 0x0a, 0x04],
+    [0x11, 0x11, 0x11, 0x15, 0x15, 0x15, 0x0a],
+    [0x11, 0x11, 0x0a, 0x04, 0x0a, 0x11, 0x11],
+    [0x11, 0x11, 0x0a, 0x04, 0x04, 0x04, 0x04],
+    [0x1f, 0x01, 0x02, 0x04, 0x08, 0x10, 0x1f],
+    [0x0e, 0x08, 0x08, 0x08, 0x08, 0x08, 0x0e],
+    [0x10, 0x08, 0x08, 0x04, 0x02, 0x02, 0x01],
+    [0x0e, 0x02, 0x02, 0x02, 0x02, 0x02, 0x0e],
+    [0x04, 0x0a, 0x11, 0x00, 0x00, 0x00, 0x00],
+    [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x1f],
+    [0x08, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00],
+    [0x00, 0x00, 0x0e, 0x01, 0x0f, 0x11, 0x0f],
+    [0x10, 0x10, 0x1e, 0x11, 0x11, 0x11, 0x1e],
+    [0x00, 0x00, 0x0e, 0x10, 0x10, 0x11, 0x0e],
+    [0x01, 0x01, 0x0f, 0x11, 0x11, 0x11, 0x0f],
+    [0x00, 0x00, 0x0e, 0x11, 0x1f, 0x10, 0x0e],
+    [0x06, 0x09, 0x08, 0x1c, 0x08, 0x08, 0x08],
+    [0x00, 0x0e, 0x11, 0x11, 0x0f, 0x01, 0x0e],
+    [0x10, 0x10, 0x1e, 0x11, 0x11, 0x11, 0x11],
+    [0x04, 0x00, 0x0c, 0x04, 0x04, 0x04, 0x0e],
+    [0x02, 0x00, 0x06, 0x02, 0x02, 0x12, 0x0c],
+    [0x10, 0x10, 0x12, 0x14, 0x18, 0x14, 0x12],
+    [0x0c, 0x04, 0x04, 0x04, 0x04, 0x04, 0x0e],
+    [0x00, 0x00, 0x1a, 0x15, 0x15, 0x15, 0x15],
+    [0x00, 0x00, 0x1e, 0x11, 0x11, 0x11, 0x11],
+    [0x00, 0x00, 0x0e, 0x11, 0x11, 0x11, 0x0e],
+    [0x00, 0x1e, 0x11, 0x11, 0x1e, 0x10, 0x10],
+    [0x00, 0x0f, 0x11, 0x11, 0x0f, 0x01, 0x01],
+    [0x00, 0x00, 0x16, 0x19, 0x10, 0x10, 0x10],
+    [0x00, 0x00, 0x0f, 0x10, 0x0e, 0x01, 0x1e],
+    [0x08, 0x08, 0x1c, 0x08, 0x08, 0x09, 0x06],
+    [0x00, 0x00, 0x11, 0x11, 0x11, 0x13, 0x0d],
+    [0x00, 0x00, 0x11, 0x11, 0x11, 0x0a, 0x04],
+    [0x00, 0x00, 0x11, 0x11, 0x15, 0x15, 0x0a],
+    [0x00, 0x00, 0x11, 0x0a, 0x04, 0x0a, 0x11],
+    [0x00, 0x11, 0x11, 0x11, 0x0f, 0x01, 0x0e],
+    [0x00, 0x00, 0x1f, 0x02, 0x04, 0x08, 0x1f],
+    [0x03, 0x04, 0x04, 0x08, 0x04, 0x04, 0x03],
+    [0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04],
+    [0x18, 0x04, 0x04, 0x02, 0x04, 0x04, 0x18],
+    [0x00, 0x00, 0x09, 0x15, 0x12, 0x00, 0x00],
+];
