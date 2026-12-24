@@ -38,7 +38,7 @@ use fem::{
     TetMesh, TractionFace, Vec3, read_msh_str_with, solve_tet3d_elasticity_general, tet_det6,
 };
 use foundation::json::{JsonValue, to_json_pretty};
-use foundation::sha256::sha256_hex;
+use foundation::sha256::{sha256_hex, sha256_reader};
 
 /// Schema identifier of the JSON report written by [`run_msh_file_study`] / [`run_msh_str_study`].
 pub const MSH_STUDY_SCHEMA: &str = "forge.sim.msh_study.v1";
@@ -150,7 +150,8 @@ impl fmt::Display for LengthUnit {
 }
 
 /// Why an imported-`.msh` study could not be loaded, solved or published.
-/// Nothing is written to disk or `AssetDb` on error.
+/// Failed publications do not update `AssetDb`. If restoration is blocked,
+/// the I/O diagnostic names the retained recovery files.
 #[derive(Debug, Clone, PartialEq)]
 pub enum MshStudyError {
     /// The input path is empty, invalid, or points to a directory rather than a regular file.
@@ -914,7 +915,8 @@ fn solve_with_regions(
 
 /// Loads, solves and publishes artifacts for a user-supplied `.msh` file.
 ///
-/// On error, neither `out_dir` nor `db` is modified.
+/// On error the database stays unchanged. A failed install attempts to restore
+/// both files and reports any retained backups. The pair is not crash-atomic.
 pub fn run_msh_file_study(
     path: &Path,
     spec: &MshStudySpec,
@@ -965,7 +967,7 @@ pub(crate) fn run_selected_msh_study(
 
 /// Parses, solves and publishes artifacts for inline Gmsh ASCII `.msh` text.
 ///
-/// On error, neither `out_dir` nor `db` is modified.
+/// Uses the same publication and recovery behavior as [`run_msh_file_study`].
 pub fn run_msh_str_study(
     source_label: &str,
     msh_src: &str,
@@ -1561,17 +1563,28 @@ fn write_files(out_dir: &Path, name: &str, files: &[(&str, &[u8])]) -> Result<()
                 .map_err(|e| io_error(&path, e))
         })
         .and_then(|()| commit(&staging, out_dir, files));
-    if result.is_err()
-        && files
+    if let Err(error) = &result {
+        // Retain the staging directory unless every backup is known absent.
+        let retained: Vec<_> = files
             .iter()
-            .any(|(file, _)| backup_path(&staging, file).exists())
-    {
-        return result.map_err(|e| {
-            io_error(
+            .map(|(file, _)| backup_path(&staging, file))
+            .filter(|path| {
+                !matches!(
+                    fs::symlink_metadata(path),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound
+                )
+            })
+            .map(|path| path.display().to_string())
+            .collect();
+        if !retained.is_empty() {
+            return Err(io_error(
                 &staging,
-                format!("{e}; previous files could not be restored and are kept here"),
-            )
-        });
+                format!(
+                    "{error}. Previous files could not be restored. Check {}",
+                    retained.join(", ")
+                ),
+            ));
+        }
     }
     let _ = fs::remove_dir_all(&staging);
     result
@@ -1581,25 +1594,302 @@ fn backup_path(staging: &Path, file: &str) -> PathBuf {
     staging.join(format!("{file}.previous"))
 }
 
-fn commit(staging: &Path, out_dir: &Path, files: &[(&str, &[u8])]) -> Result<()> {
-    let place = |file: &str| {
-        let target = out_dir.join(file);
-        if exists_as(&target, false)? {
-            fs::rename(&target, backup_path(staging, file)).map_err(|e| io_error(&target, e))?;
+fn same_revision(old: &fs::Metadata, current: &fs::Metadata) -> bool {
+    if !current.is_file()
+        || current.len() != old.len()
+        || !matches!((old.modified(), current.modified()), (Ok(a), Ok(b)) if a == b)
+    {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        (old.dev(), old.ino(), old.ctime(), old.ctime_nsec())
+            == (
+                current.dev(),
+                current.ino(),
+                current.ctime(),
+                current.ctime_nsec(),
+            )
+    }
+    #[cfg(not(unix))]
+    {
+        matches!((old.created(), current.created()), (Ok(a), Ok(b)) if a == b)
+    }
+}
+
+/// Record only moves this publication actually made. A pre-existing file
+/// under either name is never, by itself, authority to undo a move.
+struct Placement<'a> {
+    target: PathBuf,
+    backup: PathBuf,
+    previous: Option<fs::Metadata>,
+    installed: Option<fs::Metadata>,
+    expected: &'a [u8],
+}
+
+impl Placement<'_> {
+    fn install(&mut self, staging: &Path, file: &str) -> Result<()> {
+        if exists_as(&self.target, false)? {
+            if exists_as(&self.backup, false)? {
+                return Err(io_error(&self.backup, "backup already occupied"));
+            }
+            fs::rename(&self.target, &self.backup).map_err(|e| io_error(&self.target, e))?;
+            self.previous =
+                Some(fs::symlink_metadata(&self.backup).map_err(|e| io_error(&self.backup, e))?);
         }
-        fs::rename(staging.join(file), &target).map_err(|e| io_error(&target, e))
-    };
-    for (index, (file, _)) in files.iter().enumerate() {
-        let Err(error) = place(file) else { continue };
-        for (undone, (file, _)) in files.iter().enumerate().take(index + 1) {
-            let (target, backup) = (out_dir.join(file), backup_path(staging, file));
-            if backup.exists() {
-                let _ = fs::rename(&backup, &target);
-            } else if undone < index {
-                let _ = fs::remove_file(&target);
+        #[cfg(test)]
+        restore_tests::before_install(staging, file, &self.target);
+        if exists_as(&self.target, false)? {
+            return Err(io_error(&self.target, "occupied after staging"));
+        }
+        fs::rename(staging.join(file), &self.target).map_err(|e| io_error(&self.target, e))?;
+        self.installed =
+            Some(fs::symlink_metadata(&self.target).map_err(|e| io_error(&self.target, e))?);
+        Ok(())
+    }
+
+    fn undo(&self) -> Result<()> {
+        if self.installed.is_none() && self.previous.is_none() {
+            return Ok(());
+        }
+        let occupied = exists_as(&self.target, false)?;
+        if occupied {
+            // Even a same-size edit with a restored timestamp must survive.
+            let changed = || io_error(&self.target, "occupied or changed during export");
+            let installed = self.installed.as_ref().ok_or_else(changed)?;
+            let size = self.expected.len() as u64;
+            let (bytes, digest) = fs::File::open(&self.target)
+                .and_then(|f| sha256_reader(&mut f.take(size + 1)))
+                .map_err(|e| io_error(&self.target, e))?;
+            let current =
+                fs::symlink_metadata(&self.target).map_err(|e| io_error(&self.target, e))?;
+            if bytes != size
+                || digest != sha256_hex(self.expected)
+                || !same_revision(installed, &current)
+            {
+                return Err(changed());
             }
         }
-        return Err(error);
+        if let Some(original) = &self.previous {
+            let saved =
+                fs::symlink_metadata(&self.backup).map_err(|e| io_error(&self.backup, e))?;
+            if !same_revision(original, &saved) {
+                return Err(io_error(&self.backup, "backup changed during export"));
+            }
+            fs::rename(&self.backup, &self.target).map_err(|e| io_error(&self.backup, e))?;
+        } else if occupied {
+            fs::remove_file(&self.target).map_err(|e| io_error(&self.target, e))?;
+        }
+        Ok(())
+    }
+}
+
+/// Recoverable for ordinary I/O failures. Writers to one result pair must
+/// still serialize: checks and path-based renames are separate operations.
+/// The two moves are not atomic across a process or machine failure.
+fn commit(staging: &Path, out_dir: &Path, files: &[(&str, &[u8])]) -> Result<()> {
+    let mut moves = Vec::with_capacity(files.len());
+    for &(file, expected) in files {
+        let mut entry = Placement {
+            target: out_dir.join(file),
+            backup: backup_path(staging, file),
+            previous: None,
+            installed: None,
+            expected,
+        };
+        let result = entry.install(staging, file);
+        moves.push(entry);
+        if let Err(error) = result {
+            let failures: Vec<_> = moves
+                .iter()
+                .rev()
+                .filter_map(|entry| entry.undo().err().map(|e| e.to_string()))
+                .collect();
+            if failures.is_empty() {
+                return Err(error);
+            }
+            return Err(io_error(
+                staging,
+                format!("{error}. Rollback incomplete: {}", failures.join(". ")),
+            ));
+        }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod restore_tests {
+    use super::*;
+    use std::cell::Cell;
+
+    const REPORT: &str = "probe.msh_study.json";
+    const MESH: &str = "probe.msh_study.vtk";
+    const BRACKET: &str = include_str!("../../../domains/sim/fem/tests/fixtures/l_bracket.msh");
+
+    #[derive(Clone, Copy)]
+    enum Conflict {
+        RemoveStage,
+        OccupyReport,
+        EditMesh,
+    }
+    thread_local! {
+        static CONFLICT: Cell<Option<Conflict>> = const { Cell::new(None) };
+    }
+
+    // The first output is installed and the second original has moved to
+    // backup. Exercise real filesystem failures on this test thread only.
+    pub(super) fn before_install(staging: &Path, file: &str, target: &Path) {
+        if file != REPORT {
+            return;
+        }
+        match CONFLICT.with(Cell::take) {
+            None => {}
+            Some(Conflict::RemoveStage) => fs::remove_file(staging.join(file)).unwrap(),
+            Some(Conflict::OccupyReport) => fs::write(target, b"new owner").unwrap(),
+            Some(Conflict::EditMesh) => {
+                let mesh = target.with_extension("vtk");
+                let meta = fs::metadata(&mesh).unwrap();
+                fs::write(&mesh, vec![b'X'; meta.len() as usize]).unwrap();
+                fs::File::options()
+                    .write(true)
+                    .open(mesh)
+                    .unwrap()
+                    .set_modified(meta.modified().unwrap())
+                    .unwrap();
+                fs::create_dir(target).unwrap();
+                fs::write(target.join("held"), b"occupied").unwrap();
+            }
+        }
+    }
+
+    struct Folder(PathBuf);
+    impl Drop for Folder {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn failed_study(conflict: Conflict, prior_mesh: bool) {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let root = std::env::temp_dir().join(format!(
+            "msh-restore-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir(&root).unwrap();
+        let folder = Folder(root);
+        let dir = &folder.0;
+        let report = dir.join(REPORT);
+        let mesh = dir.join(MESH);
+        fs::write(&report, b"previous report").unwrap();
+        if prior_mesh {
+            fs::write(&mesh, b"previous mesh").unwrap();
+        }
+        let spec = MshStudySpec {
+            name: "probe".into(),
+            length_unit: LengthUnit::Meters,
+            reorient_inverted: true,
+            material_name: "steel".into(),
+            youngs_pa: 200e9,
+            poisson: 0.3,
+            supports: vec![Support::clamp("base", Region::Side(BoxSide::XMin))],
+            loads: vec![Load {
+                name: "tip".into(),
+                region: Region::Side(BoxSide::XMax),
+                force_n: [0.0, -250.0, 0.0],
+            }],
+        };
+        let mut db = AssetDb::new();
+        let sid = db.subscribe("mesh output", None);
+        CONFLICT.with(|mode| mode.set(Some(conflict)));
+        let result = run_msh_str_study("bracket.msh", BRACKET, &spec, dir, &mut db);
+        assert!(
+            CONFLICT.with(Cell::take).is_none(),
+            "second install was not reached"
+        );
+        let Err(error) = result else {
+            panic!("export replaced another writer")
+        };
+        assert_eq!(db.asset_count(), 0);
+        assert!(db.drain_events(sid).is_empty());
+        let staging: Vec<_> = fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| {
+                p.file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .starts_with(".probe.")
+            })
+            .collect();
+        if matches!(conflict, Conflict::EditMesh) {
+            let current = fs::read(&mesh).unwrap();
+            assert!(!current.is_empty() && current.iter().all(|&byte| byte == b'X'));
+            assert_eq!(fs::read(report.join("held")).unwrap(), b"occupied");
+        } else if prior_mesh {
+            assert_eq!(fs::read(&mesh).unwrap(), b"previous mesh");
+        } else {
+            assert!(!mesh.try_exists().unwrap());
+        }
+        if matches!(conflict, Conflict::RemoveStage) {
+            assert_eq!(fs::read(&report).unwrap(), b"previous report");
+            assert!(staging.is_empty());
+        } else {
+            if matches!(conflict, Conflict::OccupyReport) {
+                assert_eq!(fs::read(&report).unwrap(), b"new owner");
+            }
+            assert_eq!(staging.len(), 1, "{error}");
+            assert!(
+                error
+                    .to_string()
+                    .contains(&staging[0].display().to_string()),
+                "{error}"
+            );
+            assert_eq!(
+                fs::read(backup_path(&staging[0], REPORT)).unwrap(),
+                b"previous report"
+            );
+            assert!(
+                error
+                    .to_string()
+                    .contains(&backup_path(&staging[0], REPORT).display().to_string()),
+                "{error}"
+            );
+            if matches!(conflict, Conflict::EditMesh) && prior_mesh {
+                assert_eq!(
+                    fs::read(backup_path(&staging[0], MESH)).unwrap(),
+                    b"previous mesh"
+                );
+                assert!(
+                    error
+                        .to_string()
+                        .contains(&backup_path(&staging[0], MESH).display().to_string()),
+                    "{error}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn missing_second_stage_restores_originals_and_undoes_a_new_install() {
+        for previous in [true, false] {
+            failed_study(Conflict::RemoveStage, previous);
+        }
+    }
+
+    #[test]
+    fn competing_report_after_backup_is_preserved() {
+        failed_study(Conflict::OccupyReport, true);
+    }
+
+    #[test]
+    fn failed_restore_cannot_overwrite_changes_to_the_first_file() {
+        failed_study(Conflict::EditMesh, true);
+    }
+
+    #[test]
+    fn failed_restore_cannot_delete_changes_to_a_new_file() {
+        failed_study(Conflict::EditMesh, false);
+    }
 }
