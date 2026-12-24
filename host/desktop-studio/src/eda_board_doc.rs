@@ -407,13 +407,18 @@ impl EdaBoardDocument {
         }
     }
 
-    pub fn compile_netlist(&mut self) -> Result<Netlist, String> {
+    fn checked_schematic_netlist(&mut self) -> Result<Netlist, String> {
         let netlist = compile_netlist(&self.schematic).map_err(|e| {
             self.last_erc_passed = Some(false);
             self.last_drc_report = None;
             e.to_string()
         })?;
         self.last_erc_passed = Some(true);
+        Ok(netlist)
+    }
+
+    pub fn compile_netlist(&mut self) -> Result<Netlist, String> {
+        let netlist = self.checked_schematic_netlist()?;
         self.board.netlist = netlist.clone();
         self.board.attach_schematic_metadata(&self.schematic);
         Ok(netlist)
@@ -507,10 +512,14 @@ impl EdaBoardDocument {
 
     /// Ensures ERC passes, board netlist matches the schematic, and DRC passes with 0 violations.
     pub fn validate_for_fab(&mut self) -> Result<DrcReport, String> {
-        let expected_netlist = self.compile_netlist()?;
+        // Compare against the live ownership index before any synchronization.
+        // Explicit compile, route and DRC actions can rebuild it.
+        let expected_netlist = self.checked_schematic_netlist()?;
         if self.board.netlist != expected_netlist {
+            self.last_drc_report = None;
             return Err("board netlist is out of sync with schematic".into());
         }
+        self.board.attach_schematic_metadata(&self.schematic);
         let fab_rules = self.rules.clone().with_orphan_trace_check(true);
         let report = run_drc(&self.board, &fab_rules).map_err(err_str)?;
         self.last_drc_report = Some(report.clone());
