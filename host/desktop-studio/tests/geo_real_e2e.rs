@@ -535,11 +535,62 @@ fn replace_prompt_text(app: &mut DesktopStudioApp, text: &str) {
 }
 
 fn parse_attr<'a>(tag: &'a str, name: &str) -> Option<&'a str> {
-    let needle = format!("{name}=\"");
+    let needle = format!(" {name}=\"");
     let start = tag.find(&needle)? + needle.len();
     let rest = &tag[start..];
     let end = rest.find('"')?;
     Some(&rest[..end])
+}
+
+fn parse_bbox_mm(tag: &str) -> Option<(f64, f64, f64, f64)> {
+    let raw = parse_attr(tag, "data-bbox-mm")?;
+    let mut parts = raw.split(',');
+    Some((
+        parts.next()?.parse().ok()?,
+        parts.next()?.parse().ok()?,
+        parts.next()?.parse().ok()?,
+        parts.next()?.parse().ok()?,
+    ))
+}
+
+fn parse_png_phys_dpi(png: &[u8]) -> Option<f64> {
+    if png.len() < 8 {
+        return None;
+    }
+    let mut pos = 8usize;
+    while pos + 12 <= png.len() {
+        let len = u32::from_be_bytes(png[pos..pos + 4].try_into().ok()?) as usize;
+        let kind = &png[pos + 4..pos + 8];
+        let data_start = pos + 8;
+        let data_end = data_start + len;
+        if data_end + 4 > png.len() {
+            break;
+        }
+        if kind == b"pHYs" && len == 9 && png[data_start + 8] == 1 {
+            let ppm_x = u32::from_be_bytes(png[data_start..data_start + 4].try_into().ok()?);
+            return Some(f64::from(ppm_x) * 0.0254);
+        }
+        pos = data_end + 4;
+    }
+    None
+}
+
+fn ring_contains_pt(ring: &[(f64, f64)], px: f64, py: f64) -> bool {
+    let n = ring.len();
+    if n < 3 {
+        return false;
+    }
+    let mut inside = false;
+    let mut j = n - 1;
+    for i in 0..n {
+        let (xi, yi) = ring[i];
+        let (xj, yj) = ring[j];
+        if ((yi > py) != (yj > py)) && (px < (xj - xi) * (py - yi) / (yj - yi) + xi) {
+            inside = !inside;
+        }
+        j = i;
+    }
+    inside
 }
 
 #[test]
@@ -665,12 +716,35 @@ fn geo_window_journey_import_overlay_print_map_svg_scale_and_png() {
     assert!((width_mm - 297.0).abs() < 1e-3, "expected A4 width 297 mm");
     assert!((height_mm - 210.0).abs() < 1e-3, "expected A4 height 210 mm");
     assert_eq!(parse_attr(svg_tag, "data-paper"), Some("A4 Landscape"));
+    assert_eq!(parse_attr(svg_tag, "data-dpi"), Some("300"));
+    assert_eq!(parse_attr(svg_tag, "data-font"), Some("Inter"));
+    assert_eq!(parse_attr(svg_tag, "data-text-mode"), Some("outlines"));
+    assert!(
+        !svg.contains("<text "),
+        "SVG must emit lettering as vector outlines rather than system-dependent <text> elements"
+    );
+    assert!(
+        svg.contains("data-label=\"1\"") && svg.contains(" Q"),
+        "SVG outlined labels must contain real Inter quadratic/cubic curve outlines"
+    );
     let scale_denom: f64 = parse_attr(svg_tag, "data-scale-denominator")
         .expect("data-scale-denominator")
         .parse()
         .unwrap();
     assert!(scale_denom >= 100.0);
     assert!(svg.contains(&format!("SCALE 1:{}", scale_denom as u64)));
+    // Title must be humanized (never the raw underscored file name).
+    let chrome_start = svg.find("<g id=\"map-chrome\">").expect("map-chrome group");
+    let chrome_end = chrome_start + svg[chrome_start..].find("</g>").expect("map-chrome end");
+    let chrome_block = &svg[chrome_start..chrome_end];
+    assert!(
+        chrome_block.contains("data-text=\"Mt. Rainier Patch\""),
+        "default map title should be humanized 'Mt. Rainier Patch', got: {chrome_block}"
+    );
+    assert!(
+        !chrome_block.contains("mt_rainier_patch_utm10n"),
+        "map title must not show raw underscored filename"
+    );
     assert!(svg.contains("<g id=\"legend\">"));
     assert!(svg.contains("<g id=\"graticule\">"));
     assert!(svg.contains("<g id=\"north-arrow\">"));
@@ -689,16 +763,13 @@ fn geo_window_journey_import_overlay_print_map_svg_scale_and_png() {
     let credit_block = &svg[credit_start..credit_end];
     let mut credit_lines = 0usize;
     for line in credit_block.lines() {
-        if line.trim_start().starts_with("<text ") {
-            let x: f64 = parse_attr(line, "x").unwrap().parse().unwrap();
-            let fs: f64 = parse_attr(line, "font-size").unwrap().parse().unwrap();
-            let body_start = line.find('>').unwrap() + 1;
-            let body_end = line.rfind("</text>").unwrap();
-            let text_body = &line[body_start..body_end];
-            let est_right_mm = x + text_body.chars().count() as f64 * fs * 0.60;
+        if line.contains("data-label=\"1\"") {
+            let x: f64 = parse_attr(line, "data-x-mm").unwrap().parse().unwrap();
+            let w: f64 = parse_attr(line, "data-width-mm").unwrap().parse().unwrap();
             assert!(
-                est_right_mm < 212.0,
-                "data credit line crosses sidebar divider (x={x:.2}, est_right={est_right_mm:.2} mm): {text_body}"
+                x + w < 212.0,
+                "data credit line crosses sidebar divider (x={x:.2}, right={:.2} mm): {line}",
+                x + w
             );
             credit_lines += 1;
         }
@@ -730,11 +801,15 @@ fn geo_window_journey_import_overlay_print_map_svg_scale_and_png() {
     let cl_start = svg
         .find("<g id=\"contour-labels\"")
         .expect("contour-labels group");
-    let cl_end = cl_start + svg[cl_start..].find("</g>").expect("contour-labels end");
+    let cl_end = cl_start
+        + svg[cl_start..]
+            .find("\n</g>")
+            .expect("contour-labels end");
     let cl_block = &svg[cl_start..cl_end];
     let mut contour_label_centers: Vec<(f64, f64)> = Vec::new();
+    let mut all_map_label_boxes: Vec<(String, (f64, f64, f64, f64))> = Vec::new();
     for line in cl_block.lines() {
-        if line.trim_start().starts_with("<text ") {
+        if line.contains("data-contour-label=\"1\"") {
             let angle: f64 = parse_attr(line, "data-angle-deg").unwrap().parse().unwrap();
             assert!(
                 (-90.0..=90.0).contains(&angle),
@@ -751,6 +826,9 @@ fn geo_window_journey_import_overlay_print_map_svg_scale_and_png() {
             let cx: f64 = coords.next().unwrap().parse().unwrap();
             let cy: f64 = coords.next().unwrap().parse().unwrap();
             contour_label_centers.push((cx, cy));
+            let text = parse_attr(line, "data-text").unwrap_or("").to_string();
+            let bbox = parse_bbox_mm(line).expect("contour label must record data-bbox-mm");
+            all_map_label_boxes.push((text, bbox));
         }
     }
     assert!(
@@ -797,14 +875,115 @@ fn geo_window_journey_import_overlay_print_map_svg_scale_and_png() {
         "printed map must not contain internal 'raw m assumed/declared' wording"
     );
     assert_eq!(
-        svg.matches("metres (unit not stated in file)").count(),
+        svg.matches("data-text=\"DATA CREDIT:").count(),
         1,
-        "elevation unit note must appear once in the SVG"
+        "expected one DATA CREDIT line"
     );
     assert!(
         credit_block.contains("metres (unit not stated in file)"),
         "elevation unit note must appear in <g id=\"data-credit\">"
     );
+    // Ensure the unit note does not appear outside <g id="data-credit">.
+    let outside_credit = format!("{}{}", &svg[..credit_start], &svg[credit_end..]);
+    assert!(
+        !outside_credit.contains("unit not stated in file"),
+        "elevation unit note must appear only in data credit"
+    );
+
+    // Collect all place/area labels from <g id="osm-overlays"> and verify:
+    // - No two label boxes overlap across the entire map interior
+    // - No label box crosses the map neatline
+    // - Paradise Alpine Meadow label fits strictly inside its polygon outline
+    let ovl_start = svg.find("<g id=\"osm-overlays\"").expect("osm-overlays group");
+    let ovl_end = ovl_start + svg[ovl_start..].find("</g>").expect("osm-overlays end");
+    let ovl_block = &svg[ovl_start..ovl_end];
+    let mut meadow_ring_mm: Vec<(f64, f64)> = Vec::new();
+    let mut meadow_label_boxes: Vec<(String, (f64, f64, f64, f64))> = Vec::new();
+    let mut marker_centers: Vec<(f64, f64)> = Vec::new();
+    for line in ovl_block.lines() {
+        if line.contains("data-kind=\"feature\"") && line.contains("Paradise Alpine Meadow") {
+            if let Some(d) = parse_attr(line, "d") {
+                let toks: Vec<&str> = d.split_whitespace().collect();
+                let mut i = 0;
+                while i + 1 < toks.len() {
+                    if let Some(xs) = toks[i]
+                        .strip_prefix('M')
+                        .or_else(|| toks[i].strip_prefix('L'))
+                    {
+                        if let (Ok(x), Ok(y)) = (xs.parse::<f64>(), toks[i + 1].parse::<f64>()) {
+                            meadow_ring_mm.push((x, y));
+                        }
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+        }
+        if line.contains("data-kind=\"landmark\"") && line.contains("<polygon ") {
+            let cx: f64 = parse_attr(line, "data-cx-mm").unwrap().parse().unwrap();
+            let cy: f64 = parse_attr(line, "data-cy-mm").unwrap().parse().unwrap();
+            marker_centers.push((cx, cy));
+        }
+        if line.contains("data-label=\"1\"") {
+            let text = parse_attr(line, "data-text").unwrap_or("").to_string();
+            let bbox = parse_bbox_mm(line).expect("map-interior label must record data-bbox-mm");
+            if text.contains("Paradise") || text.contains("Alpine") || text.contains("Meadow") {
+                meadow_label_boxes.push((text.clone(), bbox));
+            }
+            all_map_label_boxes.push((text, bbox));
+        }
+    }
+    assert!(
+        !meadow_ring_mm.is_empty() && !meadow_label_boxes.is_empty(),
+        "expected Paradise Alpine Meadow polygon and wrapped label inside SVG"
+    );
+    for (text, (x0, y0, x1, y1)) in &meadow_label_boxes {
+        for &(cx, cy) in &[(*x0, *y0), (*x1, *y0), (*x1, *y1), (*x0, *y1)] {
+            assert!(
+                ring_contains_pt(&meadow_ring_mm, cx, cy),
+                "area label '{text}' corner ({cx:.2}, {cy:.2}) crossed outside Paradise Alpine Meadow polygon"
+            );
+        }
+    }
+
+    // Measure neatline frame and verify every map-interior label box lies strictly inside it
+    // and no two map-interior label boxes overlap (or overlap a marker diamond).
+    let neatline = svg
+        .lines()
+        .find(|l| l.contains("id=\"map-neatline\""))
+        .expect("map-neatline rect");
+    let neat_x_mm: f64 = parse_attr(neatline, "x").unwrap().parse().unwrap();
+    let neat_y_mm: f64 = parse_attr(neatline, "y").unwrap().parse().unwrap();
+    let neat_w_mm: f64 = parse_attr(neatline, "width").unwrap().parse().unwrap();
+    let neat_h_mm: f64 = parse_attr(neatline, "height").unwrap().parse().unwrap();
+
+    for (name, (x0, y0, x1, y1)) in &all_map_label_boxes {
+        assert!(
+            *x0 >= neat_x_mm && *x1 <= neat_x_mm + neat_w_mm && *y0 >= neat_y_mm && *y1 <= neat_y_mm + neat_h_mm,
+            "map label '{name}' bbox ({x0:.2},{y0:.2},{x1:.2},{y1:.2}) crosses map frame ({neat_x_mm:.2},{neat_y_mm:.2},{:.2},{:.2})",
+            neat_x_mm + neat_w_mm,
+            neat_y_mm + neat_h_mm
+        );
+        for &(mx, my) in &marker_centers {
+            let overlaps_marker = *x0 < mx + 1.4 && mx - 1.4 < *x1 && *y0 < my + 1.4 && my - 1.4 < *y1;
+            assert!(
+                !overlaps_marker,
+                "map label '{name}' overlaps landmark marker at ({mx:.2}, {my:.2})"
+            );
+        }
+    }
+    for i in 0..all_map_label_boxes.len() {
+        for j in (i + 1)..all_map_label_boxes.len() {
+            let (na, a) = &all_map_label_boxes[i];
+            let (nb, b) = &all_map_label_boxes[j];
+            let overlaps = a.0 < b.2 && b.0 < a.2 && a.1 < b.3 && b.1 < a.3;
+            assert!(
+                !overlaps,
+                "map labels '{na}' {a:?} and '{nb}' {b:?} overlap"
+            );
+        }
+    }
 
     // Measure drawn scale bar rectangles directly from <g id="scale-bar">.
     let sb_start = svg.find("<g id=\"scale-bar\"").expect("scale-bar group");
@@ -832,13 +1011,6 @@ fn geo_window_journey_import_overlay_print_map_svg_scale_and_png() {
         "scale bar drawn {drawn_sb_mm:.3} mm != true scale {expected_sb_mm:.3} mm (1:{scale_denom})"
     );
 
-    // Measure neatline width & height in page mm against known ground dimensions.
-    let neatline = svg
-        .lines()
-        .find(|l| l.contains("id=\"map-neatline\""))
-        .expect("map-neatline rect");
-    let neat_w_mm: f64 = parse_attr(neatline, "width").unwrap().parse().unwrap();
-    let neat_h_mm: f64 = parse_attr(neatline, "height").unwrap().parse().unwrap();
     assert!(
         (neat_w_mm - dataset.ground_width_m * 1000.0 / scale_denom).abs() < 0.05,
         "neatline width {neat_w_mm:.3} mm != true scale {:.3} mm",
@@ -905,18 +1077,97 @@ fn geo_window_journey_import_overlay_print_map_svg_scale_and_png() {
         std::fs::write(dir.join("mt_rainier_print_map.svg"), svg.as_bytes()).unwrap();
     }
     let decoded = decode_png(&png_bytes, 16_000_000).expect("decode exported PNG");
-    assert_eq!((decoded.width, decoded.height), (1485, 1050));
-    let dark_label_pixels = decoded
-        .data
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .filter(|px| px[0] < 60 && px[1] < 60 && px[2] < 70)
-        .count();
-    assert!(
-        dark_label_pixels > 5_000,
-        "expected crisp rendered chrome/text pixels in PNG, found {dark_label_pixels}"
+    assert_eq!(
+        (decoded.width, decoded.height),
+        (3508, 2480),
+        "default A4 Landscape export must be exact 300 dpi (3508x2480)"
     );
+    let phys_dpi = parse_png_phys_dpi(&png_bytes).expect("PNG must carry pHYs DPI metadata");
+    assert!(
+        (phys_dpi - 300.0).abs() < 0.5,
+        "expected PNG pHYs DPI ~300, got {phys_dpi:.2}"
+    );
+    // Verify anti-aliased Inter lettering in header band (both dark ink pixels AND smooth intermediate blended pixels).
+    let mut dark_header_px = 0usize;
+    let mut aa_header_px = 0usize;
+    for y in 120..300 {
+        for x in 140..1400 {
+            let [r, g, b, _] = decoded.pixel(x, y);
+            let luma = (u32::from(r) * 299 + u32::from(g) * 587 + u32::from(b) * 114) / 1000;
+            if luma < 70 {
+                dark_header_px += 1;
+            } else if (80..225).contains(&luma) {
+                aa_header_px += 1;
+            }
+        }
+    }
+    assert!(
+        dark_header_px > 4_000 && aa_header_px > 1_000,
+        "expected anti-aliased Inter lettering in 300 dpi PNG (dark={dark_header_px}, aa={aa_header_px})"
+    );
+
+    // 6. Test SHEET window button: set custom title, subtitle, credit, and chosen 150 dpi.
+    click_ui_rect(&mut app, geo_btn("SHEET"));
+    assert_eq!(
+        app.project_prompt().map(|(t, _, _)| t),
+        Some("Print Map Sheet Setup")
+    );
+    // First test invalid DPI fails closed and keeps prompt open.
+    let bad_sheet = "title=Bad | dpi=9999";
+    let existing_len = app
+        .project_prompt()
+        .map_or(0, |(_, txt, _)| txt.chars().count());
+    for _ in 0..existing_len {
+        app.handle_event(HostEvent::TextBackspace).unwrap();
+    }
+    for ch in bad_sheet.chars() {
+        app.handle_event(HostEvent::TextChar(ch)).unwrap();
+    }
+    app.handle_event(HostEvent::TextEnter).unwrap();
+    assert!(
+        app.project_prompt().and_then(|(_, _, err)| err).is_some(),
+        "invalid DPI must report error in SHEET prompt"
+    );
+
+    // Now enter valid custom title, subtitle, credit, and 150 dpi.
+    let custom_sheet = "title=Paradise Sector Sheet | subtitle=Cascade Alpine Topographic Study | credit=Broadsword Field Survey 2026 | dpi=150";
+    let cur_len = app
+        .project_prompt()
+        .map_or(0, |(_, txt, _)| txt.chars().count());
+    for _ in 0..cur_len {
+        app.handle_event(HostEvent::TextBackspace).unwrap();
+    }
+    for ch in custom_sheet.chars() {
+        app.handle_event(HostEvent::TextChar(ch)).unwrap();
+    }
+    app.handle_event(HostEvent::TextEnter).unwrap();
+    assert!(app.project_prompt().is_none(), "valid SHEET entry must close prompt");
+
+    let custom_svg_path = out_dir.join("custom_150dpi.svg");
+    let custom_png_path = out_dir.join("custom_150dpi.png");
+    click_ui_rect(&mut app, GEO_EXPORT_SVG_BTN);
+    replace_prompt_text(&mut app, &custom_svg_path.display().to_string());
+    app.handle_event(HostEvent::TextEnter).unwrap();
+    assert!(!app.path_requests.is_active());
+    let custom_svg = std::fs::read_to_string(&custom_svg_path).unwrap();
+    let custom_png = std::fs::read(&custom_png_path).unwrap();
+    let custom_decoded = decode_png(&custom_png, 16_000_000).expect("decode 150 dpi PNG");
+    assert_eq!(
+        (custom_decoded.width, custom_decoded.height),
+        (1754, 1240),
+        "150 dpi A4 Landscape must be 1754x1240"
+    );
+    let custom_dpi = parse_png_phys_dpi(&custom_png).expect("150 dpi PNG pHYs");
+    assert!((custom_dpi - 150.0).abs() < 0.5);
+    assert!(custom_svg.contains("data-dpi=\"150\""));
+    assert!(custom_svg.contains("data-text=\"Paradise Sector Sheet\""));
+    assert!(custom_svg.contains("data-text=\"Cascade Alpine Topographic Study\""));
+    assert!(custom_svg.contains("data-text=\"Broadsword Field Survey 2026\""));
+    if let Ok(preview_dir) = std::env::var("W33_GEOMAP_IMAGE_DIR") {
+        let dir = PathBuf::from(preview_dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("mt_rainier_custom_sheet_150dpi.png"), &custom_png).unwrap();
+    }
 
     let _ = std::fs::remove_dir_all(&out_dir);
 }
@@ -993,17 +1244,14 @@ fn geo_print_map_dynamic_legend_distinct_overlay_and_long_filename_credit() {
     let credit_block = &long_map.svg_text[credit_start..credit_end];
     let mut line_count = 0usize;
     for line in credit_block.lines() {
-        if line.trim_start().starts_with("<text ") {
-            let x: f64 = parse_attr(line, "x").unwrap().parse().unwrap();
-            let y: f64 = parse_attr(line, "y").unwrap().parse().unwrap();
-            let fs: f64 = parse_attr(line, "font-size").unwrap().parse().unwrap();
-            let body_start = line.find('>').unwrap() + 1;
-            let body_end = line.rfind("</text>").unwrap();
-            let text_body = &line[body_start..body_end];
-            let est_right_mm = x + text_body.chars().count() as f64 * fs * 0.60;
+        if line.contains("data-label=\"1\"") {
+            let x: f64 = parse_attr(line, "data-x-mm").unwrap().parse().unwrap();
+            let y: f64 = parse_attr(line, "data-y-mm").unwrap().parse().unwrap();
+            let w: f64 = parse_attr(line, "data-width-mm").unwrap().parse().unwrap();
             assert!(
-                est_right_mm < 212.0,
-                "long-filename credit line crosses sidebar divider (est_right={est_right_mm:.2} mm): {text_body}"
+                x + w < 212.0,
+                "long-filename credit line crosses sidebar divider (right={:.2} mm): {line}",
+                x + w
             );
             assert!(
                 y > 185.0 && y < 201.0,
@@ -1021,6 +1269,15 @@ fn geo_print_map_dynamic_legend_distinct_overlay_and_long_filename_credit() {
         "long-filename credit must retain elevation unit note"
     );
     assert!(!long_map.svg_text.contains("raw m assumed"));
+
+    // 4. Open project name becomes default map title when no custom title is set.
+    let mut proj_app = DesktopStudioApp::new_cpu_preview();
+    let proj_path = tmp_dir.join("cascade_field_survey.bssession");
+    proj_app.save_project_as(&proj_path).unwrap();
+    proj_app.import_dem_from_path(&dem_src).unwrap();
+    let proj_opts = proj_app.geo_print_options();
+    assert_eq!(proj_opts.title.as_deref(), Some("Cascade Field Survey"));
+    assert_eq!(proj_opts.dpi, 300);
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
