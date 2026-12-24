@@ -1049,9 +1049,7 @@ impl DesktopStudioApp {
         }
         // As for imports, the token also stops a job that is finished but not
         // published.
-        let token = job.cancel_token();
-        self.jobs_panel
-            .register_publish_cancel_fn(job_id, move || token.cancel());
+        self.jobs_panel.register_publication(&job);
         let completions = self.live_runs.completions();
         job.on_finished(move || completions.push(move |app| app.finish_action(job_id)));
         self.mode_status = format!("Started {} (job #{job_id})", action.label());
@@ -1180,9 +1178,7 @@ impl DesktopStudioApp {
         }
         // Unlike the pool's flag, the token also stops a finished import that has
         // not been installed.
-        let token = job.cancel_token();
-        self.jobs_panel
-            .register_publish_cancel_fn(job_id, move || token.cancel());
+        self.jobs_panel.register_publication(&job);
         let completions = self.live_runs.completions();
         job.on_finished(move || completions.push(move |app| app.finish_mesh_import(job_id)));
         self.mode_status = format!("Importing {file_name} (job #{job_id})");
