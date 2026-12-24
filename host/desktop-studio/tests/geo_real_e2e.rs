@@ -901,22 +901,23 @@ fn geo_window_journey_import_overlay_print_map_svg_scale_and_png() {
     let mut meadow_label_boxes: Vec<(String, (f64, f64, f64, f64))> = Vec::new();
     let mut marker_centers: Vec<(f64, f64)> = Vec::new();
     for line in ovl_block.lines() {
-        if line.contains("data-kind=\"feature\"") && line.contains("Paradise Alpine Meadow") {
-            if let Some(d) = parse_attr(line, "d") {
-                let toks: Vec<&str> = d.split_whitespace().collect();
-                let mut i = 0;
-                while i + 1 < toks.len() {
-                    if let Some(xs) = toks[i]
-                        .strip_prefix('M')
-                        .or_else(|| toks[i].strip_prefix('L'))
-                    {
-                        if let (Ok(x), Ok(y)) = (xs.parse::<f64>(), toks[i + 1].parse::<f64>()) {
-                            meadow_ring_mm.push((x, y));
-                        }
-                        i += 2;
-                    } else {
-                        i += 1;
+        if line.contains("data-kind=\"feature\"")
+            && line.contains("Paradise Alpine Meadow")
+            && let Some(d) = parse_attr(line, "d")
+        {
+            let toks: Vec<&str> = d.split_whitespace().collect();
+            let mut i = 0;
+            while i + 1 < toks.len() {
+                if let Some(xs) = toks[i]
+                    .strip_prefix('M')
+                    .or_else(|| toks[i].strip_prefix('L'))
+                {
+                    if let (Ok(x), Ok(y)) = (xs.parse::<f64>(), toks[i + 1].parse::<f64>()) {
+                        meadow_ring_mm.push((x, y));
                     }
+                    i += 2;
+                } else {
+                    i += 1;
                 }
             }
         }

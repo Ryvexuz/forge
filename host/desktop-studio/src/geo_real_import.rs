@@ -3441,10 +3441,7 @@ fn rect_fits_inside_polygon(rect: RectMm, ring: &[(f64, f64)], margin: f64) -> b
             return false;
         }
     }
-    if segment_intersects_rect(ring[ring.len() - 1], ring[0], r) {
-        return false;
-    }
-    true
+    !segment_intersects_rect(ring[ring.len() - 1], ring[0], r)
 }
 
 fn polygon_ring_mm(geom: &GeoGeometry, frame: &MapFrame) -> Option<Vec<(f64, f64)>> {
@@ -4370,7 +4367,20 @@ fn build_sheet_labels(
             continue;
         }
         let wrap_opts = wrap_area_label_candidates(&label_name);
-        let mut chosen_lines: Option<(Vec<String>, f64, f64, f64, TextAnchor, RectMm)> = None;
+        struct AreaLabelPlacement {
+            lines: Vec<String>,
+            font_mm: f64,
+            anchor_x: f64,
+            first_base: f64,
+            anchor: TextAnchor,
+            group_box: RectMm,
+        }
+        struct BesideAreaCandidate {
+            clear: bool,
+            dist: f64,
+            placement: AreaLabelPlacement,
+        }
+        let mut chosen_lines: Option<AreaLabelPlacement> = None;
 
         // Pass A: fit inside the polygon (prefer larger font, fewer lines, centered).
         'interior: for &font_mm in &[2.15 * fs, 1.95 * fs, 1.75 * fs, 1.55 * fs] {
@@ -4381,7 +4391,7 @@ fn build_sheet_labels(
                     .map(|l| measure_engine.measure_width_mm(l, font_mm, false))
                     .fold(0.0_f64, f64::max);
                 let total_h = (lines.len().saturating_sub(1) as f64) * line_step + font_mm * 1.05;
-                for &(ox, oy) in &[(0.0, 0.0), (0.0, -1.0 * sy), (0.0, 1.0 * sy)] {
+                for &(ox, oy) in &[(0.0, 0.0), (0.0, -sy), (0.0, sy)] {
                     let cx = cent_x + ox;
                     let cy_mid = cent_y + oy;
                     let group_box: RectMm = (
@@ -4413,14 +4423,14 @@ fn build_sheet_labels(
                         continue;
                     }
                     let first_baseline = cy_mid - 0.5 * total_h + font_mm * 0.82;
-                    chosen_lines = Some((
-                        lines.clone(),
+                    chosen_lines = Some(AreaLabelPlacement {
+                        lines: lines.clone(),
                         font_mm,
-                        cx,
-                        first_baseline,
-                        TextAnchor::Middle,
+                        anchor_x: cx,
+                        first_base: first_baseline,
+                        anchor: TextAnchor::Middle,
                         group_box,
-                    ));
+                    });
                     break 'interior;
                 }
             }
@@ -4441,8 +4451,7 @@ fn build_sheet_labels(
             let font_mm = 2.0 * fs;
             let line_step = font_mm * 1.32;
             let gap = 1.6 * fs;
-            let mut best_beside: Option<(bool, f64, Vec<String>, f64, f64, TextAnchor, RectMm)> =
-                None;
+            let mut best_beside: Option<BesideAreaCandidate> = None;
             for lines in wrap_opts.iter().take(2) {
                 let max_w = lines
                     .iter()
@@ -4487,30 +4496,41 @@ fn build_sheet_labels(
                     let clear = !hits_seg;
                     let better = match &best_beside {
                         None => true,
-                        Some((best_clear, best_dist, ..)) => {
-                            (clear && !best_clear) || (clear == *best_clear && dist > *best_dist)
+                        Some(prev) => {
+                            (clear && !prev.clear) || (clear == prev.clear && dist > prev.dist)
                         }
                     };
                     if better {
                         let first_baseline = cy_mid - 0.5 * total_h + font_mm * 0.82;
-                        best_beside = Some((
+                        best_beside = Some(BesideAreaCandidate {
                             clear,
                             dist,
-                            lines.clone(),
-                            anchor_x,
-                            first_baseline,
-                            anchor,
-                            group_box,
-                        ));
+                            placement: AreaLabelPlacement {
+                                lines: lines.clone(),
+                                font_mm,
+                                anchor_x,
+                                first_base: first_baseline,
+                                anchor,
+                                group_box,
+                            },
+                        });
                     }
                 }
             }
-            if let Some((_, _, lines, ax, first_base, anchor, group_box)) = best_beside {
-                chosen_lines = Some((lines, font_mm, ax, first_base, anchor, group_box));
+            if let Some(best) = best_beside {
+                chosen_lines = Some(best.placement);
             }
         }
 
-        if let Some((lines, font_mm, ax, first_base, anchor, group_box)) = chosen_lines {
+        if let Some(AreaLabelPlacement {
+            lines,
+            font_mm,
+            anchor_x: ax,
+            first_base,
+            anchor,
+            group_box,
+        }) = chosen_lines
+        {
             let line_step = font_mm * 1.32;
             placed_boxes.push(group_box);
             placed_anchor_pts.push((label_name, cent_x, cent_y));
