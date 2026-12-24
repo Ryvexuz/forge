@@ -607,7 +607,8 @@ fn geo_window_journey_import_overlay_print_map_svg_scale_and_png() {
         "expected OSM overlay features on imported terrain, got {after_osm}"
     );
 
-    // Also verify GeoPackage adds cleanly through the same OVERLAY route.
+    // Also verify GeoPackage loads cleanly through the same OVERLAY route and deduplicates
+    // identical features already loaded from OSM (counts must match what is really drawn).
     click_ui_rect(&mut app, geo_btn("OVERLAY"));
     replace_prompt_text(&mut app, &gpkg_path.display().to_string());
     app.handle_event(HostEvent::TextEnter).unwrap();
@@ -617,10 +618,16 @@ fn geo_window_journey_import_overlay_print_map_svg_scale_and_png() {
         app.path_requests.error()
     );
     let dataset = app.imported_geo_dataset().unwrap().clone();
-    assert!(
-        dataset.overlays.len() > after_osm,
-        "expected GPKG features appended to overlays"
+    assert_eq!(
+        dataset.overlays.len(),
+        after_osm,
+        "identical GPKG copies of OSM features must be merged rather than double-counted"
     );
+    assert_eq!(dataset.overlay_count(VectorOverlayKind::Road), 3);
+    assert_eq!(dataset.overlay_count(VectorOverlayKind::Waterway), 2);
+    assert_eq!(dataset.overlay_count(VectorOverlayKind::Building), 1);
+    assert_eq!(dataset.overlay_count(VectorOverlayKind::Feature), 1);
+    assert_eq!(dataset.overlay_count(VectorOverlayKind::Landmark), 2);
 
     // 3. Click EXPORT CONTOUR/PRINT MAP with imported terrain open -> opens path prompt.
     click_ui_rect(&mut app, GEO_EXPORT_SVG_BTN);
@@ -668,8 +675,136 @@ fn geo_window_journey_import_overlay_print_map_svg_scale_and_png() {
     assert!(svg.contains("<g id=\"graticule\">"));
     assert!(svg.contains("<g id=\"north-arrow\">"));
     assert!(svg.contains("<g id=\"data-credit\">"));
+    assert!(svg.contains("<g id=\"contour-labels\""));
     assert!(svg.contains("mt_rainier_patch_utm10n.tif"));
     assert!(svg.contains("mt_rainier_patch_features.osm"));
+
+    // Item 1: sidebar feature counts match deduplicated drawn counts.
+    assert!(svg.contains("ROADS: 3   WATER: 2"));
+    assert!(svg.contains("BLDGS: 1  AREAS: 1  POIS: 2"));
+
+    // Item 2: data credit lines stay strictly inside the left footer column (left of sidebar_x = 214 mm).
+    let credit_start = svg.find("<g id=\"data-credit\">").expect("data-credit group");
+    let credit_end = credit_start + svg[credit_start..].find("</g>").expect("data-credit end");
+    let credit_block = &svg[credit_start..credit_end];
+    let mut credit_lines = 0usize;
+    for line in credit_block.lines() {
+        if line.trim_start().starts_with("<text ") {
+            let x: f64 = parse_attr(line, "x").unwrap().parse().unwrap();
+            let fs: f64 = parse_attr(line, "font-size").unwrap().parse().unwrap();
+            let body_start = line.find('>').unwrap() + 1;
+            let body_end = line.rfind("</text>").unwrap();
+            let text_body = &line[body_start..body_end];
+            let est_right_mm = x + text_body.chars().count() as f64 * fs * 0.60;
+            assert!(
+                est_right_mm < 212.0,
+                "data credit line crosses sidebar divider (x={x:.2}, est_right={est_right_mm:.2} mm): {text_body}"
+            );
+            credit_lines += 1;
+        }
+    }
+    assert!(credit_lines >= 1, "expected at least one data credit line");
+
+    // Item 3: legend lists every drawn class including Meadow / open area.
+    let legend_start = svg.find("<g id=\"legend\">").expect("legend group");
+    let legend_end = legend_start + svg[legend_start..].find("</g>").expect("legend end");
+    let legend_block = &svg[legend_start..legend_end];
+    for expected_entry in [
+        "Major contour",
+        "Minor contour",
+        "Primary road",
+        "Minor road / trail",
+        "Waterway",
+        "Building",
+        "Meadow / open area",
+        "Landmark / POI",
+        "WGS84 grid",
+    ] {
+        assert!(
+            legend_block.contains(expected_entry),
+            "expected drawn class {expected_entry:?} in legend"
+        );
+    }
+
+    // Item 4: major contour elevation labels exist, are upright, have a cream halo, and carve a gap.
+    let cl_start = svg
+        .find("<g id=\"contour-labels\"")
+        .expect("contour-labels group");
+    let cl_end = cl_start + svg[cl_start..].find("</g>").expect("contour-labels end");
+    let cl_block = &svg[cl_start..cl_end];
+    let mut contour_label_centers: Vec<(f64, f64)> = Vec::new();
+    for line in cl_block.lines() {
+        if line.trim_start().starts_with("<text ") {
+            let angle: f64 = parse_attr(line, "data-angle-deg").unwrap().parse().unwrap();
+            assert!(
+                (-90.0..=90.0).contains(&angle),
+                "contour label must be upright, got angle {angle} deg"
+            );
+            assert!(
+                line.contains("stroke=\"#f8f4ea\""),
+                "contour label must carry a light halo"
+            );
+            let xform = parse_attr(line, "transform").unwrap();
+            let tr_start = xform.find("translate(").unwrap() + "translate(".len();
+            let tr_end = tr_start + xform[tr_start..].find(')').unwrap();
+            let mut coords = xform[tr_start..tr_end].split_whitespace();
+            let cx: f64 = coords.next().unwrap().parse().unwrap();
+            let cy: f64 = coords.next().unwrap().parse().unwrap();
+            contour_label_centers.push((cx, cy));
+        }
+    }
+    assert!(
+        contour_label_centers.len() >= 2,
+        "expected major contour elevation labels on Mt. Rainier map, got {}",
+        contour_label_centers.len()
+    );
+    // Verify the carved gap: no major contour segment passes near the exact center of a contour label.
+    let maj_start = svg.find("<g id=\"contours-major\"").expect("contours-major");
+    let maj_end = maj_start + svg[maj_start..].find("</g>").expect("contours-major end");
+    let maj_block = &svg[maj_start..maj_end];
+    for line in maj_block.lines() {
+        if let Some(d) = parse_attr(line, "d") {
+            let tokens: Vec<&str> = d.split_whitespace().collect();
+            let mut idx = 0;
+            while idx + 3 < tokens.len() {
+                if let (Some(x0s), Some(x1s)) = (
+                    tokens[idx].strip_prefix('M'),
+                    tokens[idx + 2].strip_prefix('L'),
+                ) {
+                    let x0: f64 = x0s.parse().unwrap();
+                    let y0: f64 = tokens[idx + 1].parse().unwrap();
+                    let x1: f64 = x1s.parse().unwrap();
+                    let y1: f64 = tokens[idx + 3].parse().unwrap();
+                    let mx = 0.5 * (x0 + x1);
+                    let my = 0.5 * (y0 + y1);
+                    for &(cx, cy) in &contour_label_centers {
+                        assert!(
+                            (mx - cx).hypot(my - cy) > 0.75,
+                            "major contour segment ({x0:.2},{y0:.2})-({x1:.2},{y1:.2}) was not gapped behind contour label at ({cx:.2},{cy:.2})"
+                        );
+                    }
+                    idx += 4;
+                } else {
+                    idx += 1;
+                }
+            }
+        }
+    }
+
+    // Item 5: never emit internal wording "raw m assumed"; state unit note once in data credit.
+    assert!(
+        !svg.contains("raw m assumed") && !svg.contains("raw m declared"),
+        "printed map must not contain internal 'raw m assumed/declared' wording"
+    );
+    assert_eq!(
+        svg.matches("metres (unit not stated in file)").count(),
+        1,
+        "elevation unit note must appear once in the SVG"
+    );
+    assert!(
+        credit_block.contains("metres (unit not stated in file)"),
+        "elevation unit note must appear in <g id=\"data-credit\">"
+    );
 
     // Measure drawn scale bar rectangles directly from <g id="scale-bar">.
     let sb_start = svg.find("<g id=\"scale-bar\"").expect("scale-bar group");
@@ -784,6 +919,110 @@ fn geo_window_journey_import_overlay_print_map_svg_scale_and_png() {
     );
 
     let _ = std::fs::remove_dir_all(&out_dir);
+}
+
+#[test]
+fn geo_print_map_dynamic_legend_distinct_overlay_and_long_filename_credit() {
+    use desktop_studio::geo_real_import::append_vector_overlay;
+
+    let data_dir = fixture_dir();
+    let dem_src = data_dir.join("mt_rainier_patch_utm10n.tif");
+    let osm_src = data_dir.join("mt_rainier_patch_features.osm");
+    let tmp_dir = unique_temp_path("legend_and_long_credit");
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+
+    // 1. Bare DEM with NO overlays: legend must omit undrawn classes.
+    let bare_cfg = GeoImportConfig::new(&dem_src, Vec::new());
+    let bare_ds = import_geo_dataset(&bare_cfg).expect("import bare DEM");
+    let bare_map = export_print_map(&bare_ds, &PrintMapOptions::default()).expect("bare print map");
+    let legend_start = bare_map.svg_text.find("<g id=\"legend\">").unwrap();
+    let legend_end = legend_start + bare_map.svg_text[legend_start..].find("</g>").unwrap();
+    let bare_legend = &bare_map.svg_text[legend_start..legend_end];
+    for drawn in ["Major contour", "Minor contour", "WGS84 grid"] {
+        assert!(
+            bare_legend.contains(drawn),
+            "bare DEM legend must include {drawn:?}"
+        );
+    }
+    for undrawn in [
+        "Primary road",
+        "Minor road / trail",
+        "Waterway",
+        "Building",
+        "Meadow / open area",
+        "Boundary / path",
+        "Landmark / POI",
+    ] {
+        assert!(
+            !bare_legend.contains(undrawn),
+            "bare DEM legend must omit undrawn class {undrawn:?}"
+        );
+    }
+    assert!(bare_legend.contains("OVERLAYS: none"));
+
+    // 2. Adding a distinct new feature increments counts, while re-adding the same file adds 0.
+    let (with_osm, added_osm) = append_vector_overlay(&bare_ds, &osm_src).unwrap();
+    assert_eq!(added_osm, 9);
+    let (with_osm_again, added_dup) = append_vector_overlay(&with_osm, &osm_src).unwrap();
+    assert_eq!(added_dup, 0);
+    assert_eq!(with_osm_again.overlays.len(), 9);
+
+    let extra_geojson = tmp_dir.join(
+        "very_long_openstreetmap_extract_mt_rainier_national_park_paradise_ridge_additional_viewpoint_features_v2026_final.geojson",
+    );
+    std::fs::write(
+        &extra_geojson,
+        r#"{"type":"FeatureCollection","features":[{"type":"Feature","properties":{"name":"Alta Vista"},"geometry":{"type":"Point","coordinates":[-121.7375,46.7865]}}]}"#,
+    )
+    .unwrap();
+    let (with_extra, added_extra) = append_vector_overlay(&with_osm_again, &extra_geojson).unwrap();
+    assert_eq!(added_extra, 1);
+    assert_eq!(with_extra.overlay_count(VectorOverlayKind::Landmark), 3);
+
+    // 3. Long DEM and overlay filenames: data credit must wrap/shorten and never cross sidebar_x (214 mm).
+    let long_dem = tmp_dir.join(
+        "very_long_survey_name_pacific_northwest_cascade_range_mt_rainier_paradise_sector_usgs_3dep_1m_utm10n_2026_clipped.tif",
+    );
+    std::fs::copy(&dem_src, &long_dem).unwrap();
+    let long_cfg = GeoImportConfig::new(&long_dem, vec![osm_src.clone(), extra_geojson.clone()]);
+    let long_ds = import_geo_dataset(&long_cfg).expect("import long-filename dataset");
+    let long_map = export_print_map(&long_ds, &PrintMapOptions::default()).expect("long-filename map");
+
+    let credit_start = long_map.svg_text.find("<g id=\"data-credit\">").unwrap();
+    let credit_end = credit_start + long_map.svg_text[credit_start..].find("</g>").unwrap();
+    let credit_block = &long_map.svg_text[credit_start..credit_end];
+    let mut line_count = 0usize;
+    for line in credit_block.lines() {
+        if line.trim_start().starts_with("<text ") {
+            let x: f64 = parse_attr(line, "x").unwrap().parse().unwrap();
+            let y: f64 = parse_attr(line, "y").unwrap().parse().unwrap();
+            let fs: f64 = parse_attr(line, "font-size").unwrap().parse().unwrap();
+            let body_start = line.find('>').unwrap() + 1;
+            let body_end = line.rfind("</text>").unwrap();
+            let text_body = &line[body_start..body_end];
+            let est_right_mm = x + text_body.chars().count() as f64 * fs * 0.60;
+            assert!(
+                est_right_mm < 212.0,
+                "long-filename credit line crosses sidebar divider (est_right={est_right_mm:.2} mm): {text_body}"
+            );
+            assert!(
+                y > 185.0 && y < 201.0,
+                "credit line y={y:.2} mm must stay inside footer box (185..201 mm)"
+            );
+            line_count += 1;
+        }
+    }
+    assert!(
+        (1..=3).contains(&line_count),
+        "expected 1..=3 wrapped credit lines, got {line_count}"
+    );
+    assert!(
+        credit_block.contains("metres (unit not stated in file)"),
+        "long-filename credit must retain elevation unit note"
+    );
+    assert!(!long_map.svg_text.contains("raw m assumed"));
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
 }
 
 #[test]
