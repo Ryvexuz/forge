@@ -78,7 +78,9 @@ impl Fixture {
         }
         assert_eq!(bytes.len(), 16 + 16 * SIZE * SIZE);
         bytes[16..]
-            .chunks_exact(16)
+            .as_chunks::<16>()
+            .0
+            .iter()
             .map(|pixel| {
                 std::array::from_fn(|i| {
                     let v = f32::from_le_bytes(pixel[4 * i..4 * i + 4].try_into().unwrap());
