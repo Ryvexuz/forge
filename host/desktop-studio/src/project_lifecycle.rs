@@ -147,6 +147,7 @@ pub(crate) struct ProjectState {
     docs_revision: u64,
     /// Digest of each studio document as last loaded or saved.
     saved_docs: RefCell<BTreeMap<String, Digest>>,
+    doc_digests: RefCell<BTreeMap<String, Digest>>,
     /// Default-view terrain as last loaded or saved as a level.
     level: RefCell<Option<level::SavedLevel>>,
     /// Revision of the `.bspcb2` board document as last opened or saved.
@@ -294,6 +295,11 @@ impl DesktopStudioApp {
         if keep_terrain && let Some(terrain) = self.project_doc(key) {
             docs.insert(key.to_owned(), terrain);
         }
+        self.replace_retained_docs(docs);
+    }
+
+    fn replace_retained_docs(&self, docs: BTreeMap<String, String>) {
+        *self.project.doc_digests.borrow_mut() = dirty::docs_digest(&docs);
         *self.project.docs.borrow_mut() = docs;
     }
 
@@ -338,6 +344,10 @@ impl DesktopStudioApp {
             crate::session::check_studio_doc(&docs, name, &text)?;
         }
         if docs.get(name) != Some(&text) {
+            self.project
+                .doc_digests
+                .borrow_mut()
+                .insert(name.to_owned(), foundation::sha256::sha256(text.as_bytes()));
             docs.insert(name.to_owned(), text);
             self.project.docs_revision = self.project.docs_revision.wrapping_add(1);
         }
@@ -347,6 +357,7 @@ impl DesktopStudioApp {
     /// Drop a studio document from the project. The next save omits it.
     pub fn remove_project_doc(&mut self, name: &str) -> Option<String> {
         let removed = self.project.docs.borrow_mut().remove(name)?;
+        self.project.doc_digests.borrow_mut().remove(name);
         self.project.docs_revision = self.project.docs_revision.wrapping_add(1);
         Some(removed)
     }

@@ -1,6 +1,6 @@
 //! Saved document baselines and comparisons with the current workspace.
 
-use super::{Digest, StudioDoc, kept_docs};
+use super::{Digest, StudioDoc};
 use crate::{DesktopStudioApp, project_docs, session::StudioSessionData};
 use foundation::sha256::{Sha256Hasher, sha256};
 use std::collections::BTreeMap;
@@ -16,21 +16,25 @@ fn material_digest(data: &StudioSessionData) -> Digest {
 /// Settings that matter to the saved project. View state (active tab, media
 /// playhead) and fields tracked by other categories are left out.
 fn settings_digest(data: &StudioSessionData) -> Digest {
-    let mut data = data.clone();
-    data.active_studio_idx = 0;
-    data.media_playhead_sec = 0.0;
-    data.cad_solid_idx = 0;
-    data.cad_fillet_r_m = 0.0;
-    data.nodegraph_blend = 0.0;
-    data.nodegraph_solid = 0.0;
-    data.material = None;
-    data.model = None;
-    data.graph_draft = None;
-    data.studio_docs.clear();
+    // Copy only the small settings fields, without duplicating a song,
+    // mesh, image or model just to discard it.
+    let data = StudioSessionData {
+        active_studio_idx: 0,
+        media_playhead_sec: 0.0,
+        cad_solid_idx: 0,
+        cad_fillet_r_m: 0.0,
+        nodegraph_blend: 0.0,
+        nodegraph_solid: 0.0,
+        material: None,
+        model: None,
+        graph_draft: None,
+        studio_docs: BTreeMap::new(),
+        ..*data
+    };
     sha256(data.to_text().as_bytes())
 }
 
-fn docs_digest(docs: &BTreeMap<String, String>) -> BTreeMap<String, Digest> {
+pub(super) fn docs_digest(docs: &BTreeMap<String, String>) -> BTreeMap<String, Digest> {
     docs.iter()
         .map(|(name, text)| (name.clone(), sha256(text.as_bytes())))
         .collect()
@@ -231,11 +235,12 @@ impl DesktopStudioApp {
         if self.imported_mesh_dirty() {
             dirty.push(StudioDoc::ImportedMesh);
         }
-        // Hash each entry once, including when earlier edits are already dirty.
-        let docs = state.docs.borrow();
+        // Retained document bodies change only on installation or explicit
+        // edits. Never scan a large saved image or song on each UI refresh.
+        let docs = state.doc_digests.borrow();
         let saved = state.saved_docs.borrow();
-        for (name, text) in docs.iter() {
-            if saved.get(name) != Some(&sha256(text.as_bytes())) {
+        for (name, digest) in docs.iter() {
+            if saved.get(name) != Some(digest) {
                 dirty.push(Self::doc_category(name));
             }
         }
@@ -391,8 +396,7 @@ impl DesktopStudioApp {
 
     /// Record the current state as the saved project baseline.
     pub(crate) fn mark_project_saved(&self) {
-        if let Ok(mut data) = self.capture_assigned_settings() {
-            data.studio_docs = self.project_docs();
+        if let Ok(data) = self.capture_assigned_settings() {
             self.project_saved_as(&data);
         }
         self.project
@@ -423,7 +427,10 @@ impl DesktopStudioApp {
             .set(project_docs::eda_board::dirty_digest(self).ok());
         *state.audio.borrow_mut() = project_docs::audio_daw::tracking_digest(self).ok();
         *state.geo.borrow_mut() = project_docs::geo_scene::dirty_digest(self).ok();
-        *state.saved_docs.borrow_mut() = docs_digest(&kept_docs(data));
+        state
+            .saved_docs
+            .borrow_mut()
+            .clone_from(&state.doc_digests.borrow());
     }
 
     pub(crate) fn note_material_capture(&self, data: &StudioSessionData) {

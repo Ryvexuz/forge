@@ -61,7 +61,7 @@ impl DesktopStudioApp {
     /// kept, and undoing back to this point is clean again.
     fn adopt_project(&mut self, path: &Path, data: &StudioSessionData) {
         *self.project.path.borrow_mut() = Some(path.to_owned());
-        *self.project.docs.borrow_mut() = kept_docs(data);
+        self.replace_retained_docs(kept_docs(data));
         self.project_saved_as(data);
         // A mesh that was too large to store is still unsaved.
         let stored = data.studio_doc(IMPORTED_MESH_DOC).is_some();
