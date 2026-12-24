@@ -2,13 +2,15 @@
 //! The input fixture is read only by a Linux child with SDL's disk driver.
 mod scratch;
 
+#[cfg(target_os = "linux")]
+use desktop_studio::path_requests::{PathRequestKind, PathRequestOutcome};
 use desktop_studio::{
     DesktopStudioApp as App,
     daw_io::RecordState,
     daw_workspace::{DawAction, DawUndoMemoryStats, DawWorkspace},
     document_undo::{DocumentKind, DocumentUndoStatus},
     modes_ui::ModeUiAction,
-    path_requests::{AuthoringPathKind, PathRequestKind, PathRequestOutcome},
+    path_requests::AuthoringPathKind,
     studio_shell::StudioId,
     win32_host::HostEvent as Event,
 };
