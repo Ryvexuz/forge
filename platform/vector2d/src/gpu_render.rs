@@ -104,8 +104,8 @@ impl GpuVectorRenderer {
         });
         let raster_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("raster-pl"),
-            bind_group_layouts: &[&raster_bgl],
-            push_constant_ranges: &[],
+            bind_group_layouts: &[Some(&raster_bgl)],
+            immediate_size: 0,
         });
         let raster_pipe = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
             label: Some("raster-pipe"),
@@ -132,8 +132,8 @@ impl GpuVectorRenderer {
         });
         let blend_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("blend-pl"),
-            bind_group_layouts: &[&blend_bgl],
-            push_constant_ranges: &[],
+            bind_group_layouts: &[Some(&blend_bgl)],
+            immediate_size: 0,
         });
         let clear_pipe = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
             label: Some("clear-pipe"),
@@ -162,8 +162,8 @@ impl GpuVectorRenderer {
         });
         let quantize_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("quantize-pl"),
-            bind_group_layouts: &[&quantize_bgl],
-            push_constant_ranges: &[],
+            bind_group_layouts: &[Some(&quantize_bgl)],
+            immediate_size: 0,
         });
         let quantize_pipe = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
             label: Some("quantize-pipe"),
@@ -184,8 +184,8 @@ impl GpuVectorRenderer {
         });
         let clip_mul_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("clip-mul-pl"),
-            bind_group_layouts: &[&clip_mul_bgl],
-            push_constant_ranges: &[],
+            bind_group_layouts: &[Some(&clip_mul_bgl)],
+            immediate_size: 0,
         });
         let clip_mul_pipe = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
             label: Some("clip-mul-pipe"),
@@ -483,12 +483,12 @@ impl GpuVectorRenderer {
         slice.map_async(wgpu::MapMode::Read, move |res| {
             let _ = tx.send(res);
         });
-        self.device.poll(wgpu::Maintain::Wait);
+        gpu::wait_idle(&self.device);
         rx.recv()
             .map_err(|_| RenderError::Gpu("GPU readback channel closed".into()))?
             .map_err(|e| RenderError::Gpu(format!("buffer map failed: {e}")))?;
 
-        let raw = slice.get_mapped_range();
+        let raw = slice.get_mapped_range().expect("the buffer is mapped");
         let mut img = Rgba8Image::new(width, height);
         img.data.copy_from_slice(&raw);
         drop(raw);

@@ -1,6 +1,8 @@
 //! Swapchain for renderers that draw straight into the window instead of uploading pixels.
 
-use crate::presenter::{NativeSurfaceTarget, choose_alpha_mode, validate_size};
+use crate::presenter::{
+    NativeSurfaceTarget, NoImage, acquired, choose_alpha_mode, validate_size,
+};
 use crate::{GpuContext, GpuContextOptions, GpuError};
 use std::sync::Arc;
 
@@ -49,6 +51,7 @@ impl RenderSurface {
         let config = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
             format,
+            color_space: wgpu::SurfaceColorSpace::Auto,
             width,
             height,
             // Every surface supports FIFO.
@@ -93,16 +96,14 @@ impl RenderSurface {
     /// Next image to draw into. `None` means the compositor had none to give, or the surface
     /// had to be rebuilt; the caller draws nothing and tries again on its next frame.
     pub fn acquire(&mut self) -> Result<Option<wgpu::SurfaceTexture>, GpuError> {
-        match self.surface.get_current_texture() {
-            // Some compositors report every image as suboptimal. It still presents correctly,
-            // and `resize` already follows the window.
+        match acquired(self.surface.get_current_texture()) {
             Ok(frame) => Ok(Some(frame)),
-            Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
+            Err(NoImage::Stale) => {
                 self.surface.configure(&self.ctx.device, &self.config);
                 Ok(None)
             }
-            Err(wgpu::SurfaceError::Timeout) => Ok(None),
-            Err(e) => Err(GpuError::BufferMap(format!("surface acquire failed: {e}"))),
+            Err(NoImage::NotNow) => Ok(None),
+            Err(e) => Err(GpuError::BufferMap(format!("surface acquire failed: {e:?}"))),
         }
     }
 }

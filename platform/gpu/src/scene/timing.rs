@@ -146,7 +146,7 @@ impl Timer {
                 continue;
             }
             let ticks: Vec<u64> = {
-                let bytes = slot.readback.slice(..).get_mapped_range();
+                let bytes = slot.readback.slice(..).get_mapped_range().expect("the buffer is mapped");
                 bytes
                     .as_chunks::<8>()
                     .0

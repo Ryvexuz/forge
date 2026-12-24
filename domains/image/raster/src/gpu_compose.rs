@@ -352,8 +352,8 @@ fn build_gpu_compositor(context: Arc<GpuContext>) -> GpuTileCompositor {
     });
     let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
         label: Some("raster-batch6-pl"),
-        bind_group_layouts: &[&bgl],
-        push_constant_ranges: &[],
+        bind_group_layouts: &[Some(&bgl)],
+        immediate_size: 0,
     });
     let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
         label: Some("raster-batch6-pipe"),
@@ -701,7 +701,7 @@ impl GpuTileCompositor {
                 ..
             } => {
                 let limits = device.limits();
-                if buf_bytes > u64::from(limits.max_storage_buffer_binding_size)
+                if buf_bytes > limits.max_storage_buffer_binding_size
                     || buf_bytes > limits.max_buffer_size
                     || total_pixels.div_ceil(256) > limits.max_compute_workgroups_per_dimension as usize
                 {
@@ -716,20 +716,19 @@ impl GpuTileCompositor {
                         mapped_at_creation: true,
                     });
                     {
-                        let mut mapped = buffer.slice(..).get_mapped_range_mut();
-                        for (slot, dst) in mapped
-                            .as_chunks_mut::<{ TILE_PIXEL_COUNT * 16 }>()
-                            .0
-                            .iter_mut()
-                            .enumerate()
+                        let mut mapped = buffer.slice(..).get_mapped_range_mut().expect("the buffer is mapped");
+                        for (slot, start) in
+                            (0..mapped.len()).step_by(TILE_PIXEL_COUNT * 16).enumerate()
                         {
-                            dst.copy_from_slice(cast_slice(initial(i, slot).pixels()));
+                            mapped
+                                .slice(start..start + TILE_PIXEL_COUNT * 16)
+                                .copy_from_slice(cast_slice(initial(i, slot).pixels()));
                         }
                     }
                     buffer.unmap();
                     // Drain deferred staging copies before mapping another layer.
                     queue.submit([]);
-                    device.poll(wgpu::Maintain::Wait);
+                    gpu::wait_idle(device);
                     layer_bufs.push(buffer);
                 }
 
@@ -915,7 +914,7 @@ impl GpuTileCompositor {
                     pass.dispatch_workgroups(wg_x, 1, 1);
                 }
                 queue.submit(Some(encoder.finish()));
-                device.poll(wgpu::Maintain::Wait);
+                gpu::wait_idle(device);
             }
             _ => unreachable!("mismatched compositor and viewport stack backend"),
         }
@@ -1148,12 +1147,12 @@ fn readback_vec4(
     slice.map_async(wgpu::MapMode::Read, move |res| {
         let _ = tx.send(res);
     });
-    device.poll(wgpu::Maintain::Wait);
+    gpu::wait_idle(device);
     rx.recv()
         .map_err(|_| "GPU readback channel closed".to_owned())?
         .map_err(|e| format!("GPU buffer map failed: {e}"))?;
 
-    let raw = slice.get_mapped_range();
+    let raw = slice.get_mapped_range().expect("the buffer is mapped");
     let floats: &[[f32; 4]] = cast_slice(&raw);
     let out = floats[..pixel_count].to_vec();
     drop(raw);
