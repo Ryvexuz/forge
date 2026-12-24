@@ -59,7 +59,7 @@ pub const MAX_MASS_KG: f64 = 1.0e7;
 pub const MAX_SPEED_MPS: f32 = 100.0;
 pub const MAX_SCALE_ABS: f64 = 64.0;
 
-const LEVEL_FILE: &str = "level.bslevel";
+pub(crate) const LEVEL_FILE: &str = "level.bslevel";
 const RUNTIME_FILE: &str = "runtime.bswgame";
 const TAPE_FILE: &str = "input_tape.bswtape";
 const REPLAY_REPORT_FILE: &str = "replay_report.json";

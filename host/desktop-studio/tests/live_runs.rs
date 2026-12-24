@@ -8,13 +8,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Sender, channel};
 use std::time::{Duration, Instant};
 
-use desktop_studio::DesktopStudioApp;
 use desktop_studio::jobs_panel::JobStatus;
 use desktop_studio::modes_ui::{JobsPanelAction, ModeUiAction};
 use desktop_studio::win32_host::{HostEvent, HostKey, translate_key_down};
+use desktop_studio::{DesktopStudioApp, StudioDoc};
 use gis_core::DemGrid;
 use gis_core::facade::GeoRaster;
-use live_link::level::{LevelEntity, LevelEntityKind, PlayableLevel};
+use live_link::level::{LevelBiome, LevelEntity, LevelEntityKind, PlayableLevel};
 use window_input::latency::FakeClock;
 
 const TIMEOUT: Duration = Duration::from_secs(120);
@@ -394,6 +394,96 @@ fn a_second_run_with_the_same_name_is_refused_while_active() {
         .run_script_text("dcc_live_bundle arena 60")
         .expect("the name is free");
     assert_eq!(host.artifacts(), 2 * BUNDLE_FILES);
+}
+
+#[test]
+fn a_bundle_never_starts_over_its_reopened_level() {
+    let dir = Scratch::new("open_level");
+    let project = dir.project("demo");
+    let folder = project.parent().unwrap();
+    let mut host = Host::with_project(&project);
+    host.app
+        .run_script_text("dcc_live_bundle arena 30")
+        .unwrap();
+    let bundled = folder.join("demo_artifacts/live/game/arena/level.bslevel");
+    host.app.load_level_from_path(&bundled).unwrap();
+    host.app.run_script_text("set_biome volcanic").unwrap();
+    assert!(host.app.dirty_documents().contains(&StudioDoc::Terrain));
+    let files = snapshot(folder);
+    let index = host.app.artifact_index().unwrap();
+    let assets = host.app.workspace.context.doc.db.asset_count();
+    let jobs = host.app.bg_pool.total_count();
+
+    let error = host
+        .app
+        .run_script_text("dcc_live_bundle arena 60")
+        .expect_err("the bundle holds the open level");
+    assert!(
+        error.contains("open level") && error.contains("level.bslevel"),
+        "{error}"
+    );
+    host.palette("dcc_live_bundle", "arena 60");
+    let status = &host.app.mode_status;
+    assert!(status.contains("open level"), "{status}");
+    // Refused before any job or staging folder exists.
+    assert_eq!(host.app.bg_pool.total_count(), jobs);
+    assert_eq!(snapshot(folder), files);
+    assert_eq!(host.app.artifact_index().unwrap(), index);
+    assert_eq!(host.app.workspace.context.doc.db.asset_count(), assets);
+
+    // Another name receives the edit, which is still not a save.
+    host.app.run_script_text("dcc_live_bundle yard 60").unwrap();
+    let yard = folder.join("demo_artifacts/live/game/yard/level.bslevel");
+    let copy = PlayableLevel::load_from_path(&yard).unwrap();
+    assert_eq!(copy.biome, LevelBiome::Volcanic);
+    assert_eq!(fs::read(&bundled).ok(), files[&bundled]);
+    assert!(host.app.dirty_documents().contains(&StudioDoc::Terrain));
+
+    // Saving the level elsewhere releases the bundled one.
+    host.app
+        .export_level_to_path(&dir.0.join("elsewhere.bslevel"))
+        .unwrap();
+    host.app
+        .run_script_text("dcc_live_bundle arena 60")
+        .expect("the bundle no longer holds the open level");
+    let replaced = PlayableLevel::load_from_path(&bundled).unwrap();
+    assert_eq!(replaced.biome, LevelBiome::Volcanic);
+}
+
+#[test]
+fn a_bundle_rechecks_the_open_level_at_publication() {
+    let dir = Scratch::new("open_level_late");
+    let project = dir.project("demo");
+    let folder = project.parent().unwrap();
+    let mut host = Host::with_project(&project);
+    host.app
+        .run_script_text("dcc_live_bundle arena 30")
+        .unwrap();
+    let bundled = folder.join("demo_artifacts/live/game/arena/level.bslevel");
+    let files = snapshot(folder);
+    let index = host.app.artifact_index().unwrap();
+
+    host.app.run_script_text("set_biome volcanic").unwrap();
+    let source = host.app.export_playable_level("arena");
+    let job = host.start_bundle("arena 60");
+    host.wait_for_worker(job);
+    // The worker is ready, but no frame has published it. Open the bundled
+    // level and repeat the edit, so that the run's own source is unchanged.
+    host.app.load_level_from_path(&bundled).unwrap();
+    host.app.run_script_text("set_biome volcanic").unwrap();
+    assert_eq!(host.app.export_playable_level("arena"), source);
+    let assets = host.app.workspace.context.doc.db.asset_count();
+
+    host.render();
+    let status = &host.app.mode_status;
+    assert!(
+        status.contains("Live run game/arena failed") && status.contains("open level"),
+        "{status}"
+    );
+    assert_eq!(snapshot(folder), files);
+    assert_eq!(host.app.artifact_index().unwrap(), index);
+    assert_eq!(host.app.workspace.context.doc.db.asset_count(), assets);
+    assert!(host.app.dirty_documents().contains(&StudioDoc::Terrain));
 }
 
 /// How far a run has got when the project changes.

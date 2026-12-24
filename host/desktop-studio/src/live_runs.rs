@@ -23,6 +23,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 use crate::agent_studio_tools::access::FilePolicy;
 use crate::bridge_jobs::{BridgeJob, BridgeJobContext, BridgeJobError};
+use crate::game_bundle_bridge::LEVEL_FILE;
 use crate::geo_real_import::{
     self, GEO_IMPORTED_TERRAIN_DOC_KEY, LAST_IMPORTED_TERRAIN_GRID_URI, LAST_IMPORTED_TERRAIN_URI,
     TerrainReference,
@@ -551,6 +552,12 @@ impl DesktopStudioApp {
                 other.job.job_id()
             ));
         }
+        // An indexed bundle can itself supply the open level. Edits to it are
+        // saved explicitly, never by exporting over it.
+        if run.area == "game" {
+            self.open_level_source()
+                .check_outputs([target.join(LEVEL_FILE).as_path()])?;
+        }
         // Publishing reads the index again. A damaged one is refused up front.
         let index = self.artifact_index()?;
         let source = watch_live_inputs(self, &run, input)?;
@@ -674,8 +681,10 @@ impl DesktopStudioApp {
         let old_count = index.len();
         let mut prev_geo_doc = None;
         // A clip can refer to a previous movie delivery, a DAW master or an
-        // individual stem. Resolve its current binding at the last owner check.
-        let media_targets = matches!(run.area, "media" | "daw").then(|| output.target_paths());
+        // individual stem. The open level can come from a previous game bundle.
+        // Resolve the current binding or level at the last owner check.
+        let guarded_targets =
+            matches!(run.area, "media" | "daw" | "game").then(|| output.target_paths());
         let before_install = || {
             // Hashing the old destinations may itself take long enough for a
             // source to change or for a detached panel token to be cancelled.
@@ -688,10 +697,15 @@ impl DesktopStudioApp {
                 return Err(LiveFailure::Cancelled);
             }
             let current = (run.source)(self).and_then(|current| {
-                // A previously indexed mix may itself be a clip in this edit.
-                if current && let Some(targets) = &media_targets {
-                    self.export_sources()
-                        .check_outputs(targets.iter().map(PathBuf::as_path))?;
+                // A previously indexed mix may itself be a clip in this edit. A
+                // bundled level may have been opened since the run started.
+                if current && let Some(targets) = &guarded_targets {
+                    let sources = if run.area == "game" {
+                        self.open_level_source()
+                    } else {
+                        self.export_sources()
+                    };
+                    sources.check_outputs(targets.iter().map(PathBuf::as_path))?;
                 }
                 Ok(current)
             });
