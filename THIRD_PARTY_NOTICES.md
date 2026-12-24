@@ -7,7 +7,7 @@ This document provides machine-verified third-party license notices, copyright a
 ## Supply-Chain Zero-GPL Summary
 
 - **Root Harness (`crates/broadsword`):** `1` workspace crate, `0` external third-party crates (pure Rust `std`-only).
-- **Forge Workspace (`projects/forge`):** `65` workspace crates, `330` resolved external third-party crates (`cargo metadata --format-version 1 --offline --locked`), **0 GPL/AGPL-only crates** (dual-licensed `r-efi 7.2.0` (`MIT OR Apache-2.0 OR LGPL-2.1-or-later`) is consumed under `MIT` / `Apache-2.0`).
+- **Forge Workspace (`projects/forge`):** `69` workspace crates, `350` resolved external third-party crates (`cargo metadata --format-version 1 --offline --locked`), **0 GPL/AGPL-only crates** (dual-licensed `r-efi 7.2.0` (`MIT OR Apache-2.0 OR LGPL-2.1-or-later`) is consumed under `MIT` / `Apache-2.0`).
 - **Native C/C++ Bundles (`shared/native/`):** `10` staged bundles (`0` GPL-linked libraries; dynamic unmodified LGPL only for `ffmpeg-lgpl`, `occt`, `proj-gdal`; `libx264`/`libx265`/`xvid` excluded; `libopenh264` enabled).
 - **Automated Gate:** `python -I -B scripts/check_licenses.py` and `python -I -B scripts/native_deps.py verify-manifest`.
 
@@ -15,9 +15,9 @@ This document provides machine-verified third-party license notices, copyright a
 
 ## 1. Forge Workspace Resolved Third-Party Rust Crates
 
-Total resolved external crate packages from `cargo metadata --format-version 1 --offline --locked`: **330**.
+Total resolved external crate packages from `cargo metadata --format-version 1 --offline --locked`: **350**.
 
-Key adopted libraries include `faer` (`0.24.4`, `MIT`), `libm` (`0.2.16`, `MIT`), `wgpu` (`24.0.5`, `MIT OR Apache-2.0`), `rapier3d` (`0.36.1`, `Apache-2.0`), `parry3d` (`0.31.1`, `Apache-2.0`), `robust` (`1.2.0`, `MIT/Apache-2.0`), `meshopt` (`0.7.0`, `MIT`), `rkyv` (`0.8.18`, `MIT`), `lz4_flex` (`0.14.2`, `MIT`), `rustfft` (`6.4.1`, `MIT OR Apache-2.0`), `tree-sitter` (`0.27.2`, `MIT`), `wasmi` (`2.0.5`, `MIT OR Apache-2.0`), `exr` (`1.74.3`, `BSD-3-Clause`), `png` (`0.17.16`, `MIT OR Apache-2.0`), `rustybuzz` (`0.20.1`, `MIT`), `ttf-parser` (`0.25.1`, `MIT OR Apache-2.0`), and `openusd` / `openusd-schemas` (`0.9.0`, `MIT OR Apache-2.0`).
+Key adopted libraries include `faer` (`0.24.4`, `MIT`), `libm` (`0.2.16`, `MIT`), `wgpu` (`24.0.5`, `MIT OR Apache-2.0`), `rapier3d` (`0.36.1`, `Apache-2.0`), `parry3d` (`0.31.1`, `Apache-2.0`), `robust` (`1.2.0`, `MIT/Apache-2.0`), `meshopt` (`0.7.0`, `MIT`), `rkyv` (`0.8.18`, `MIT`), `lz4_flex` (`0.14.2`, `MIT`), `rustfft` (`6.4.1`, `MIT OR Apache-2.0`), `tree-sitter` (`0.27.2`, `MIT`), `quinn-proto` (`0.11.19`, `MIT OR Apache-2.0`), `rustls` (`0.23.49`, `Apache-2.0 OR ISC OR MIT`), `ring` (`0.17.14`, `Apache-2.0 AND ISC`), `wasmi` (`2.0.5`, `MIT OR Apache-2.0`), `exr` (`1.74.3`, `BSD-3-Clause`), `png` (`0.17.16`, `MIT OR Apache-2.0`), `rustybuzz` (`0.20.1`, `MIT`), `ttf-parser` (`0.25.1`, `MIT OR Apache-2.0`), and `openusd` / `openusd-schemas` (`0.9.0`, `MIT OR Apache-2.0`).
 
 | Crate | Version | SPDX License | Repository / Source | Authors |
 |---|---|---|---|---|
@@ -48,12 +48,14 @@ Key adopted libraries include `faer` (`0.24.4`, `MIT`), `libm` (`0.2.16`, `MIT`)
 | `cc` | `1.13.0` | `MIT OR Apache-2.0` | https://github.com/rust-lang/cc-rs | *(not specified in Cargo metadata)* |
 | `cfg-if` | `1.0.5` | `MIT OR Apache-2.0` | https://github.com/rust-lang/cfg-if | Alex Crichton <alex@alexcrichton.com> |
 | `cfg_aliases` | `0.2.2` | `MIT` | https://github.com/katharostech/cfg_aliases | Zicklag <zicklag@katharostech.com> |
+| `chacha20` | `0.10.2` | `MIT OR Apache-2.0` | https://github.com/RustCrypto/stream-ciphers | RustCrypto Developers |
 | `codespan-reporting` | `0.11.1` | `Apache-2.0` | https://github.com/brendanzab/codespan | Brendan Zabarauskas <bjzaba@yahoo.com.au> |
 | `constant_time_eq` | `0.6.2` | `CC0-1.0 OR MIT-0 OR Apache-2.0` | https://codeberg.org/cesarb/constant_time_eq | Cesar Eduardo Barros <cesarb@cesarb.eti.br> |
 | `core-foundation` | `0.9.4` | `MIT OR Apache-2.0` | https://github.com/servo/core-foundation-rs | The Servo Project Developers |
 | `core-foundation-sys` | `0.8.7` | `MIT OR Apache-2.0` | https://github.com/servo/core-foundation-rs | The Servo Project Developers |
 | `core-graphics-types` | `0.1.3` | `MIT OR Apache-2.0` | https://github.com/servo/core-foundation-rs | The Servo Project Developers |
 | `core_maths` | `0.1.1` | `MIT` | https://github.com/robertbastian/core_maths | Robert Bastian <me@robertbastian.dev |
+| `cpufeatures` | `0.3.2` | `MIT OR Apache-2.0` | https://github.com/RustCrypto/utils | RustCrypto Developers |
 | `crc32fast` | `1.5.6` | `MIT OR Apache-2.0` | https://github.com/srijs/rust-crc32fast | Sam Rijs <srijs@airpost.net>, Alex Crichton <alex@alexcrichton.com> |
 | `crossbeam-deque` | `0.8.8` | `MIT OR Apache-2.0` | https://github.com/crossbeam-rs/crossbeam | *(not specified in Cargo metadata)* |
 | `crossbeam-epoch` | `0.9.21` | `MIT OR Apache-2.0` | https://github.com/crossbeam-rs/crossbeam | *(not specified in Cargo metadata)* |
@@ -98,6 +100,7 @@ Key adopted libraries include `faer` (`0.24.4`, `MIT`), `libm` (`0.2.16`, `MIT`)
 | `gemm-f32` | `0.19.0` | `MIT` | https://github.com/sarah-ek/gemm/ | sarah <> |
 | `gemm-f64` | `0.19.0` | `MIT` | https://github.com/sarah-ek/gemm/ | sarah <> |
 | `generativity` | `1.2.1` | `MIT OR Apache-2.0` | https://github.com/CAD97/generativity | *(not specified in Cargo metadata)* |
+| `getrandom` | `0.2.17` | `MIT OR Apache-2.0` | https://github.com/rust-random/getrandom | The Rand Project Developers |
 | `getrandom` | `0.4.4` | `MIT OR Apache-2.0` | https://github.com/rust-random/getrandom | The Rand Project Developers |
 | `gl_generator` | `0.14.0` | `Apache-2.0` | https://github.com/brendanzab/gl-rs/ | Brendan Zabarauskas <bjzaba@yahoo.com.au>, Corey Richardson, Arseny Kapoulkine |
 | `glam` | `0.30.10` | `MIT OR Apache-2.0` | https://github.com/bitshifter/glam-rs | Cameron Hart <cameron.hart@gmail.com> |
@@ -149,6 +152,7 @@ Key adopted libraries include `faer` (`0.24.4`, `MIT`), `libm` (`0.2.16`, `MIT`)
 | `logos` | `0.16.2` | `MIT OR Apache-2.0` | https://github.com/maciejhirsz/logos | Maciej Hirsz <hello@maciej.codes>, Jérome Eertmans (maintainer) <jeertmans@icloud.com> |
 | `logos-codegen` | `0.16.2` | `MIT OR Apache-2.0` | https://github.com/maciejhirsz/logos | Maciej Hirsz <hello@maciej.codes>, Jérome Eertmans (maintainer) <jeertmans@icloud.com> |
 | `logos-derive` | `0.16.2` | `MIT OR Apache-2.0` | https://github.com/maciejhirsz/logos | Maciej Hirsz <hello@maciej.codes>, Jérome Eertmans (maintainer) <jeertmans@icloud.com> |
+| `lru-slab` | `0.1.3` | `MIT OR Apache-2.0 OR Zlib` | https://github.com/Ralith/lru-slab | Benjamin Saunders <ben.e.saunders@gmail.com> |
 | `luau0-src` | `0.24.1+luau748` | `MIT` | https://github.com/mlua-rs/luau-src-rs | Aleksandr Orlenko; bundles Luau 0.748, Copyright (c) 2019-2024 Roblox Corporation, Copyright (c) 1994-2019 Lua.org, PUC-Rio |
 | `lz4_flex` | `0.14.2` | `MIT` | https://github.com/pseitz/lz4_flex | Pascal Seitz <pascal.seitz@gmail.com>, Arthur Silva <arthurprs@gmail.com>, ticki <Ticki@users.noreply.github.com> |
 | `malloc_buf` | `0.0.6` | `MIT` | https://github.com/SSheldon/malloc_buf | Steven Sheldon |
@@ -211,14 +215,19 @@ Key adopted libraries include `faer` (`0.24.4`, `MIT`), `libm` (`0.2.16`, `MIT`)
 | `pulp` | `0.22.3` | `MIT` | https://github.com/sarah-quinones/pulp/ | sarah quiñones <sarah@veganb.tw> |
 | `pulp-wasm-simd-flag` | `0.1.1` | `MIT` | https://github.com/sarah-quinones/pulp/ | sarah quiñones <sarah@veganb.tw> |
 | `qd` | `0.8.0` | `MIT` | https://github.com/sarah-quinones/qd/ | sarah <> |
+| `quinn-proto` | `0.11.19` | `MIT OR Apache-2.0` | https://github.com/quinn-rs/quinn | — |
 | `quote` | `1.0.47` | `MIT OR Apache-2.0` | https://github.com/dtolnay/quote | David Tolnay <dtolnay@gmail.com> |
 | `r-efi` | `7.2.0` | `MIT OR Apache-2.0 OR LGPL-2.1-or-later` | https://github.com/r-efi/r-efi | *(not specified in Cargo metadata)* |
 | `rancor` | `0.1.3` | `MIT` | https://github.com/rkyv/rancor | David Koloski <djkoloski@gmail.com> |
+| `rand` | `0.10.5` | `MIT OR Apache-2.0` | https://github.com/rust-random/rand | The Rand Project Developers, The Rust Project Developers |
+| `rand_core` | `0.10.1` | `MIT OR Apache-2.0` | https://github.com/rust-random/rand_core | The Rand Project Developers |
+| `rand_pcg` | `0.10.3` | `MIT OR Apache-2.0` | https://github.com/rust-random/rngs | The Rand Project Developers |
 | `range-alloc` | `0.1.5` | `MIT OR Apache-2.0` | https://github.com/gfx-rs/range-alloc | the gfx-rs Developers |
 | `rapier3d` | `0.36.1` | `Apache-2.0` | https://github.com/dimforge/rapier | Sébastien Crozet <sebcrozet@dimforge.com> |
 | `raw-cpuid` | `11.6.0` | `MIT` | https://github.com/gz/rust-cpuid | Gerd Zellweger <mail@gerdzellweger.com> |
 | `raw-window-handle` | `0.6.2` | `MIT OR Apache-2.0 OR Zlib` | https://github.com/rust-windowing/raw-window-handle | Osspial <osspial@gmail.com> |
 | `rawpointer` | `0.2.1` | `MIT/Apache-2.0` | https://github.com/bluss/rawpointer/ | bluss |
+| `rayon` | `1.12.0` | `MIT OR Apache-2.0` | https://github.com/rayon-rs/rayon | — |
 | `rayon-core` | `1.13.0` | `MIT OR Apache-2.0` | https://github.com/rayon-rs/rayon | *(not specified in Cargo metadata)* |
 | `reborrow` | `0.5.5` | `MIT` | https://github.com/sarah-ek/reborrow/ | sarah <> |
 | `redox_syscall` | `0.5.18` | `MIT` | https://gitlab.redox-os.org/redox-os/syscall | Jeremy Soller <jackpot51@gmail.com> |
@@ -228,6 +237,7 @@ Key adopted libraries include `faer` (`0.24.4`, `MIT`), `libm` (`0.2.16`, `MIT`)
 | `regex-syntax` | `0.8.12` | `MIT OR Apache-2.0` | https://github.com/rust-lang/regex | The Rust Project Developers, Andrew Gallant <jamslam@gmail.com> |
 | `rend` | `0.5.4` | `MIT` | https://github.com/djkoloski/rend | David Koloski <djkoloski@gmail.com> |
 | `renderdoc-sys` | `1.1.0` | `MIT OR Apache-2.0` | https://github.com/ebkalderon/renderdoc-rs | Eyal Kalderon <ebkalderon@gmail.com> |
+| `ring` | `0.17.14` | `Apache-2.0 AND ISC` | https://github.com/briansmith/ring | — |
 | `rkyv` | `0.8.18` | `MIT` | https://github.com/rkyv/rkyv | David Koloski <djkoloski@gmail.com> |
 | `rkyv_derive` | `0.8.18` | `MIT` | https://github.com/rkyv/rkyv | David Koloski <djkoloski@gmail.com> |
 | `robust` | `1.2.0` | `MIT OR Apache-2.0` | https://github.com/georust/robust | The Spade Developers, The GeoRust Developers |
@@ -236,6 +246,9 @@ Key adopted libraries include `faer` (`0.24.4`, `MIT`), `libm` (`0.2.16`, `MIT`)
 | `rustc-hash` | `2.1.4` | `Apache-2.0 OR MIT` | https://github.com/rust-lang/rustc-hash | The Rust Project Developers |
 | `rustc_version` | `0.4.1` | `MIT OR Apache-2.0` | https://github.com/djc/rustc-version-rs | *(not specified in Cargo metadata)* |
 | `rustfft` | `6.4.1` | `MIT OR Apache-2.0` | https://github.com/ejmahler/RustFFT | Allen Welkie <allen.welkie at gmail>, Elliott Mahler <join.together at gmail> |
+| `rustls` | `0.23.49` | `Apache-2.0 OR ISC OR MIT` | https://github.com/rustls/rustls | — |
+| `rustls-pki-types` | `1.16.0` | `MIT OR Apache-2.0` | https://github.com/rustls/pki-types | — |
+| `rustls-webpki` | `0.103.17` | `ISC` | https://github.com/rustls/webpki | — |
 | `rustversion` | `1.0.23` | `MIT OR Apache-2.0` | https://github.com/dtolnay/rustversion | David Tolnay <dtolnay@gmail.com> |
 | `rustybuzz` | `0.20.1` | `MIT` | https://github.com/harfbuzz/rustybuzz | Caleb Maclennan <caleb@alerque.com>, Laurenz Stampfl <laurenz.stampfl@gmail.com>, Yevhenii Reizner <razrfalcon@gmail.com> (+1 more) |
 | `safe_arch` | `1.2.0` | `Zlib OR Apache-2.0 OR MIT` | https://github.com/Lokathor/safe_arch | Lokathor <zefria@gmail.com> |
@@ -267,6 +280,7 @@ Key adopted libraries include `faer` (`0.24.4`, `MIT`), `libm` (`0.2.16`, `MIT`)
 | `strum` | `0.28.0` | `MIT` | https://github.com/Peternator7/strum | Peter Glotfelty <peter.glotfelty@microsoft.com> |
 | `strum_macros` | `0.26.4` | `MIT` | https://github.com/Peternator7/strum | Peter Glotfelty <peter.glotfelty@microsoft.com> |
 | `strum_macros` | `0.28.0` | `MIT` | https://github.com/Peternator7/strum | Peter Glotfelty <peter.glotfelty@microsoft.com> |
+| `subtle` | `2.6.1` | `BSD-3-Clause` | https://github.com/dalek-cryptography/subtle | Isis Lovecruft <isis@patternsinthevoid.net>, Henry de Valence <hdevalence@hdevalence.ca> |
 | `syn` | `1.0.109` | `MIT OR Apache-2.0` | https://github.com/dtolnay/syn | David Tolnay <dtolnay@gmail.com> |
 | `syn` | `2.0.119` | `MIT OR Apache-2.0` | https://github.com/dtolnay/syn | David Tolnay <dtolnay@gmail.com> |
 | `syn` | `3.0.10` | `MIT OR Apache-2.0` | https://github.com/dtolnay/syn | David Tolnay <dtolnay@gmail.com> |
@@ -280,6 +294,8 @@ Key adopted libraries include `faer` (`0.24.4`, `MIT`), `libm` (`0.2.16`, `MIT`)
 | `thiserror-impl` | `2.0.21` | `MIT OR Apache-2.0` | https://github.com/dtolnay/thiserror | David Tolnay <dtolnay@gmail.com> |
 | `tinyvec` | `1.13.3` | `Zlib OR Apache-2.0 OR MIT` | https://github.com/Lokathor/tinyvec | Lokathor <zefria@gmail.com> |
 | `tokio` | `1.54.1` | `MIT` | https://github.com/tokio-rs/tokio | Tokio Contributors <team@tokio.rs> |
+| `tracing` | `0.1.45` | `MIT` | https://github.com/tokio-rs/tracing | Eliza Weisman <eliza@buoyant.io>, Tokio Contributors <team@tokio.rs> |
+| `tracing-core` | `0.1.37` | `MIT` | https://github.com/tokio-rs/tracing | Tokio Contributors <team@tokio.rs> |
 | `transpose` | `0.2.3` | `MIT OR Apache-2.0` | https://github.com/ejmahler/transpose | Elliott Mahler <join.together@gmail.com> |
 | `tree-sitter` | `0.27.2` | `MIT` | https://github.com/tree-sitter/tree-sitter | Max Brunsfeld <maxbrunsfeld@gmail.com>, Amaan Qureshi <amaanq12@gmail.com> |
 | `tree-sitter-json` | `0.24.8` | `MIT` | https://github.com/tree-sitter/tree-sitter-json | Max Brunsfeld <maxbrunsfeld@gmail.com>, Amaan Qureshi <amaanq12@gmail.com> |
@@ -299,10 +315,12 @@ Key adopted libraries include `faer` (`0.24.4`, `MIT`), `libm` (`0.2.16`, `MIT`)
 | `unicode-width` | `0.1.14` | `MIT OR Apache-2.0` | https://github.com/unicode-rs/unicode-width | kwantam <kwantam@gmail.com>, Manish Goregaokar <manishsmail@gmail.com> |
 | `unicode-width` | `0.2.3` | `MIT OR Apache-2.0` | https://github.com/unicode-rs/unicode-width | kwantam <kwantam@gmail.com>, Manish Goregaokar <manishsmail@gmail.com> |
 | `unicode-xid` | `0.2.6` | `MIT OR Apache-2.0` | https://github.com/unicode-rs/unicode-xid | erick.tryzelaar <erick.tryzelaar@gmail.com>, kwantam <kwantam@gmail.com>, Manish Goregaokar <manishsmail@gmail.com> |
+| `untrusted` | `0.9.0` | `ISC` | https://github.com/briansmith/untrusted | Brian Smith <brian@briansmith.org> |
 | `urlencoding` | `2.1.3` | `MIT` | https://github.com/kornelski/rust_urlencoding | Kornel <kornel@geekhood.net>, Bertram Truong <b@bertramtruong.com> |
 | `uuid` | `1.29.3` | `Apache-2.0 OR MIT` | https://github.com/uuid-rs/uuid | *(not specified in Cargo metadata)* |
 | `version_check` | `0.9.5` | `MIT/Apache-2.0` | https://github.com/SergioBenitez/version_check | Sergio Benitez <sb@sergio.bz> |
 | `walkdir` | `2.5.1` | `Unlicense/MIT` | https://github.com/BurntSushi/walkdir | Andrew Gallant <jamslam@gmail.com> |
+| `wasi` | `0.11.1+wasi-snapshot-preview1` | `Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT` | https://github.com/bytecodealliance/wasi | The Cranelift Project Developers |
 | `wasm-bindgen` | `0.2.130` | `MIT OR Apache-2.0` | https://github.com/wasm-bindgen/wasm-bindgen | The wasm-bindgen Developers |
 | `wasm-bindgen-futures` | `0.4.80` | `MIT OR Apache-2.0` | https://github.com/wasm-bindgen/wasm-bindgen/tree/master/crates/futures | The wasm-bindgen Developers |
 | `wasm-bindgen-macro` | `0.2.130` | `MIT OR Apache-2.0` | https://github.com/wasm-bindgen/wasm-bindgen/tree/master/crates/macro | The wasm-bindgen Developers |
@@ -316,6 +334,7 @@ Key adopted libraries include `faer` (`0.24.4`, `MIT`), `libm` (`0.2.16`, `MIT`)
 | `wasmparser` | `0.228.0` | `Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT` | https://github.com/bytecodealliance/wasm-tools/tree/main/crates/wasmparser | Yury Delendik <ydelendik@mozilla.com> |
 | `wasmparser` | `0.262.0` | `Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT` | https://github.com/bytecodealliance/wasm-tools/tree/main/crates/wasmparser | Yury Delendik <ydelendik@mozilla.com> |
 | `web-sys` | `0.3.107` | `MIT OR Apache-2.0` | https://github.com/wasm-bindgen/wasm-bindgen/tree/master/crates/web-sys | The wasm-bindgen Developers |
+| `web-time` | `1.1.0` | `MIT OR Apache-2.0` | https://github.com/daxpedda/web-time | — |
 | `wgpu` | `24.0.5` | `MIT OR Apache-2.0` | https://github.com/gfx-rs/wgpu | gfx-rs developers |
 | `wgpu-core` | `24.0.5` | `MIT OR Apache-2.0` | https://github.com/gfx-rs/wgpu | gfx-rs developers |
 | `wgpu-hal` | `24.0.4` | `MIT OR Apache-2.0` | https://github.com/gfx-rs/wgpu | gfx-rs developers |
@@ -329,6 +348,7 @@ Key adopted libraries include `faer` (`0.24.4`, `MIT`), `libm` (`0.2.16`, `MIT`)
 | `windows-link` | `0.2.1` | `MIT OR Apache-2.0` | https://github.com/microsoft/windows-rs | *(not specified in Cargo metadata)* |
 | `windows-result` | `0.2.0` | `MIT OR Apache-2.0` | https://github.com/microsoft/windows-rs | Microsoft |
 | `windows-strings` | `0.1.0` | `MIT OR Apache-2.0` | https://github.com/microsoft/windows-rs | Microsoft |
+| `windows-sys` | `0.52.0` | `MIT OR Apache-2.0` | https://github.com/microsoft/windows-rs | Microsoft |
 | `windows-sys` | `0.61.2` | `MIT OR Apache-2.0` | https://github.com/microsoft/windows-rs | *(not specified in Cargo metadata)* |
 | `windows-targets` | `0.52.6` | `MIT OR Apache-2.0` | https://github.com/microsoft/windows-rs | Microsoft |
 | `windows_aarch64_gnullvm` | `0.52.6` | `MIT OR Apache-2.0` | https://github.com/microsoft/windows-rs | Microsoft |
