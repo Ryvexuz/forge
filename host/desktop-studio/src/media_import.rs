@@ -26,7 +26,7 @@ use mediaio::{
 };
 use nle::StereoF32;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fmt,
     io::Read as _,
     path::{Path, PathBuf},
@@ -290,6 +290,63 @@ pub(crate) fn storable_path(path: &Path) -> Result<&str, String> {
         return Err("Media file path is empty, too long or has control characters".into());
     }
     Ok(text)
+}
+
+/// Active source names, independent of any decoder or cached preview.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct BoundFootage {
+    paths: BTreeSet<PathBuf>,
+    access: MediaAccess,
+}
+
+impl DesktopStudioApp {
+    pub(crate) fn bound_footage(&self) -> BoundFootage {
+        let clips = &self.workspace.interactive.media.clips;
+        BoundFootage {
+            paths: self
+                .media_import
+                .bindings(clips)
+                .into_values()
+                .map(|f| f.path)
+                .collect(),
+            access: self.media_import.access.clone(),
+        }
+    }
+}
+
+impl BoundFootage {
+    /// Publication uses rename. Follow source links and resolve alternate
+    /// spellings, but two distinct hard links retain independent names.
+    pub(crate) fn check_outputs<'a>(
+        &self,
+        outputs: impl IntoIterator<Item = &'a Path>,
+    ) -> Result<(), String> {
+        if self.paths.is_empty() {
+            return Ok(());
+        }
+        let resolve = |path: &Path| {
+            path.canonicalize()
+                .or_else(|err| match err.kind() {
+                    std::io::ErrorKind::NotFound => std::path::absolute(path),
+                    _ => Err(err),
+                })
+                .map_err(|e| format!("check media path {}: {e}", path.display()))
+        };
+        let targets = outputs
+            .into_iter()
+            .map(|path| Ok((resolve(path)?, path)))
+            .collect::<Result<BTreeMap<_, _>, String>>()?;
+        for path in &self.paths {
+            self.access.check(path)?;
+            if let Some(target) = targets.get(&resolve(path)?) {
+                return Err(format!(
+                    "Cannot overwrite bound footage at {}. Choose a different output.",
+                    target.display()
+                ));
+            }
+        }
+        Ok(())
+    }
 }
 
 impl DesktopStudioApp {
